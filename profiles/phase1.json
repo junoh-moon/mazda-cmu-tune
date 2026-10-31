@@ -11,6 +11,13 @@
       ]
     },
     {
+      "id": "cd",
+      "reason": "CD 플레이어 없음(소유자 확인 2026-11-01). jciMMUI가 jciCD를 출발 조건으로 기다리지만, MMUI의 CD UI 모듈(UIA_CD_Open → UIA_CD_dbusOpen)은 D-Bus 연결과 SM 상태 구독만 하고 com.jci.CD로 동기 호출을 하지 않는다. MMUI보다 늦게 뜨는 DVD 모듈과 같은 구조라서 간선을 지운다. MMUI가 CD 초기화를 기다리지 않게 된다.",
+      "disable": [
+        "jciCD"
+      ]
+    },
+    {
       "id": "dab",
       "reason": "한국에는 DAB 방송이 없음. 기다리는 서비스 없음.",
       "disable": [
@@ -62,10 +69,6 @@
     }
   ],
   "deferred": [
-    {
-      "service": "jciCD",
-      "why": "jciMMUI(메인 UI)가 직접 기다림. 차에 CD 플레이어가 없다는 확인과 MMUI 런타임 영향 분석 후 2차 프로필에서 검토."
-    },
     {
       "service": "natp/jciVUI",
       "why": "natp는 TTS(jciTTSPlayer)의 선행 조건이고, TTS는 문자 읽기·전화번호부(jciMSG, jciPB, jcibteca)가 기다림. 음성 명령만 분리해서 끌 수 있는지 추가 분석 필요."

@@ -35,7 +35,7 @@
 | ID | 목표 | 상태 | 결과물 |
 |---|---|---|---|
 | G1-1 | 한국에서 못 쓰는 서비스 중단 | **오프라인 구현과 정적 검증 완료**, 실차 미검증 | `profiles/phase1.json`, `tools/sm_optimize.py` |
-| G1-2 | 없는 하드웨어 서비스 중단 | TV, DVD는 G1-1에 포함. **CD는 보류** (메인 UI가 직접 기다림) | 같음 |
+| G1-2 | 없는 하드웨어 서비스 중단 | TV, DVD, **CD(소유자 확인: CD 플레이어 없음)** 포함. 오프라인 구현과 정적 검증 완료 | 같음 |
 | G1-3 | 음성 명령 끄기 | 보류. natp → TTS → 문자/전화번호부 연쇄 의존 | - |
 | G1-4 | 로그 감소 | 대상 확인, 미구현 | §5 |
 | G1-5 | 브라우저 캐시 확대 | 대상 확인, 미구현 | §6 |
@@ -53,7 +53,7 @@
 | A (기다리는 서비스 없음) | jcitv, jcidvd, jciDAB, jciXMMGR, jcitraffic, blm_ira_pandora, blm_ira_stitcher, kapture | 없음 | `autorun="no"` |
 | A' (같은 그룹 안에서만 의존) | jciSXMS (XMMGR와 원래 꺼져 있는 2개), irs_server (Pandora), irsstitcher_server (Stitcher), offboard_service (Aha) | 같이 끄는 서비스뿐 | `autorun="no"` + 간선 제거 |
 | B (출발 조건으로 쓰임) | blm_ira_aha | stage_wifi, stage_vr, stage_gap2 → 하위 22개 서비스 | `autorun="no"` + 세 간선을 **`stage_ir`로 리디렉트** (원본 주석 "start after IR stage"의 의도 유지) |
-| C (핵심 경로) | jciCD | jciMMUI(메인 UI) → 하위 70개 | 보류 |
+| C (핵심 경로) | jciCD | jciMMUI(메인 UI) → 하위 70개 | `autorun="no"` + MMUI의 간선 제거. 근거는 아래 |
 
 ### 생성기 `tools/sm_optimize.py`
 
@@ -73,7 +73,17 @@
 - mazda-aa-dr 토큰(`/data_persist/mx5-aa-dr/`)이 없음
 - 주석 개수가 같음
 
-**결과**: 차량 `sm.conf`와 `sm_WCP.conf` 모두 22개 수정, 검증 실패 0건.
+**결과**: 차량 `sm.conf`와 `sm_WCP.conf` 모두 24개 수정, 검증 실패 0건.
+
+### CD 서비스를 꺼도 되는 근거 (libjciuiacd.so 분석)
+- MMUI는 `mmui_config.xml`에 따라 소스별 UI 모듈을 `block="true"`로 불러옵니다.
+- CD 모듈의 `UIA_CD_Open`은 등록을 마친 뒤 `UIA_CD_dbusOpen`을 호출합니다. `UIA_CD_dbusOpen`이 하는 일은 세 가지입니다.
+  - D-Bus 연결을 만들고 워커를 시작합니다.
+  - `MMUI_SM_CLIENT_Connect`로 SM에 접속합니다. 최대 8초 `sem_timedwait`가 있는데, SM 접속에 대한 대기입니다.
+  - `MMUI_SM_CLIENT_Subscribe`로 서비스 상태 알림을 구독합니다.
+- `com.jci.CD`로 보내는 동기 호출은 열기 경로에 없습니다. CD 서비스의 연결은 콜백(`UIA_CD_sm_jciBlmCD_Connect_cb`)으로만 들어옵니다.
+- DVD 모듈(`MMUI_SM_DVDCLIENT_Connect`, 같은 구조)은 순정에서도 MMUI보다 늦게 뜨는 서비스를 상대로 정상 동작합니다. 같은 구조의 CD 모듈도 서비스 부재에서 막히지 않는다고 판단합니다.
+- 남은 위험: CD 소스 선택 화면 등 런타임 경로는 실차에서 확인해야 합니다. 차에 CD 장치가 없어서 원래 쓸 수 없는 경로입니다.
 
 ### Miatafy 기준선과 비교
 - Miatafy가 밝힌 절감량은 테스트 장비 기준입니다.

@@ -1,0 +1,82 @@
+{
+  "name": "phase1-conservative",
+  "description": "1단계 서비스 비활성화 프로필. 한국 운행 2019 MX-5(ND2, NA 74.00.324A) 기준. Miatafy 공개 목록과 같은 범위에서 시작하고, 핵심 경로(MMUI가 기다리는 서비스)는 건드리지 않는다.",
+  "groups": [
+    {
+      "id": "tv_dvd",
+      "reason": "장착되지 않은 하드웨어(TV 튜너, DVD). 기다리는 서비스 없음.",
+      "disable": [
+        "jcitv",
+        "jcidvd"
+      ]
+    },
+    {
+      "id": "dab",
+      "reason": "한국에는 DAB 방송이 없음. 기다리는 서비스 없음.",
+      "disable": [
+        "jciDAB"
+      ]
+    },
+    {
+      "id": "siriusxm",
+      "reason": "북미 위성라디오. 한국 수신 불가. SXM 교통정보(jcitraffic) 포함.",
+      "disable": [
+        "jciSXMS",
+        "jciXMMGR",
+        "jcitraffic"
+      ]
+    },
+    {
+      "id": "pandora",
+      "reason": "한국 서비스 지역 아님.",
+      "disable": [
+        "blm_ira_pandora",
+        "irs_server"
+      ]
+    },
+    {
+      "id": "stitcher",
+      "reason": "2023년 서비스 종료.",
+      "disable": [
+        "blm_ira_stitcher",
+        "irsstitcher_server"
+      ]
+    },
+    {
+      "id": "aha",
+      "reason": "서비스 종료. stage_wifi, stage_vr, stage_gap2가 Aha를 출발 조건으로 기다린다(원본 주석: 'start after IR stage'). 보수 프로필은 이 간선을 지우지 않고 stage_ir로 돌려서 원래 순서 의도를 유지한다. Aha 자체의 초기화 대기만 사라진다.",
+      "disable": [
+        "blm_ira_aha",
+        "offboard_service"
+      ],
+      "redirect_dependents": {
+        "blm_ira_aha": "stage_ir"
+      }
+    },
+    {
+      "id": "benchmark",
+      "reason": "JCI 벤치마크 수집 서비스(libjcibenchmarks-kapture). 기다리는 서비스 없음, reset_board=no.",
+      "disable": [
+        "kapture"
+      ]
+    }
+  ],
+  "deferred": [
+    {
+      "service": "jciCD",
+      "why": "jciMMUI(메인 UI)가 직접 기다림. 차에 CD 플레이어가 없다는 확인과 MMUI 런타임 영향 분석 후 2차 프로필에서 검토."
+    },
+    {
+      "service": "natp/jciVUI",
+      "why": "natp는 TTS(jciTTSPlayer)의 선행 조건이고, TTS는 문자 읽기·전화번호부(jciMSG, jciPB, jcibteca)가 기다림. 음성 명령만 분리해서 끌 수 있는지 추가 분석 필요."
+    },
+    {
+      "service": "jcinavi/jciLDS/NNG",
+      "why": "AA 위치 경로(mazda-aa-dr)와 AA 터치 수정(libpatch-svcjcinavi.so)이 의존. 끄지 않음(전제 P-2)."
+    },
+    {
+      "service": "jciTestDiag",
+      "why": "딜러 진단용으로 보임. 정체 확인 전까지 유지."
+    }
+  ]
+}

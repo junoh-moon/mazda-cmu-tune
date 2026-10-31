@@ -1,0 +1,5 @@
+# OEM-derived material and generated outputs stay local (never commit)
+out/
+private/
+*.decomp.c
+__pycache__/

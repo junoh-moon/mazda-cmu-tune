@@ -1,0 +1,138 @@
+# 1단계(내부 최적화) 분석과 진행 기록
+
+- 갱신: 2026-10-31
+- 상위 문서: [GOALS_KO.md](GOALS_KO.md)
+- 근거 자료 (모두 로컬, 저장소에 넣지 않음)
+  - 차량 실물 설정: mazda-aa-dr `private-data/vehicle-logs/cmu-20261025/logs/` (`sm.conf`, `autostart`, 진단 스냅샷, OEM 로그)
+  - 순정 rootfs: `/tmp/jcidlg-clean/full` (NA 74.00.324A, 버전 문자열 확인)
+  - SM 바이너리 디컴파일: Ghidra 12.1.4 headless. 결과는 로컬에만 두고, 여기에는 함수 이름과 동작만 적습니다.
+
+---
+
+## 1. 이 차에 대해 확정된 사실
+
+| 항목 | 값 | 근거 |
+|---|---|---|
+| 펌웨어 | `MAZ_CMU-150_74.00.324`, flavor `cmu150_NA`, patch `A` | 차량 `/jci/version.ini` |
+| SM 설정 | **일반 모드 `sm.conf`** 사용 (WCP 아님). 따라서 GPS는 u-blox가 아닌 쪽 | 차량 `autostart`, 트라이얼 설정에 `GPS=UBLOX` 없음 |
+| 차량 `sm.conf` | 순정 + LD_PRELOAD 3줄 (oem-aa-mod: `libpatch-aap_service.so`, `libpatch-blmjciaapa.so`, `libpatch-svcjcinavi.so`) | 순정 rootfs와 diff |
+| AA 터치 수정 설정 | `touch=true`, `hud=true`, `hud_transport=svcnavi` | 차량 `libpatch.conf` |
+| 런타임 메모리 (부팅 약 211초 후) | 전체 764,068 kB, 여유 약 176 MB, 부하 평균 약 8 | 차량 SM 리포트 (`free`, `top`) |
+| 실행 중인 불필요 서비스 | TV, DVD, CD, DAB, SiriusXM(SXMS, XM, XMMGR), Aha, Pandora, Stitcher | 차량 `top` |
+| 메시지 순서 버그 | 차량 오류 로그에 `TypeError: 'this._isStack' is not a function` (Websockets.js 297행) 23건 | 차량 OEM 오류 로그 |
+
+## 2. Service Manager 동작 규칙 (SM 바이너리 분석)
+
+- 서비스의 기본값: `autorun="yes"`, `affinity_mask="0x01"`. 즉 **별도 지정이 없으면 모든 서비스가 CPU 0에 묶입니다.** SM 자체는 `taskset 0x02`로 CPU 1에서 돕니다. Miatafy가 말한 "첫 번째 코어에 몰림"의 직접 원인입니다.
+- `SM_CheckNodeDependencies`의 동작:
+  - 서비스 의존은 대상 서비스의 내부 상태가 "실행 중"(값 3)일 때만 풀립니다.
+  - 파일 의존은 파일을 열 수 있을 때 풀립니다.
+- **결론**: `autorun="no"`로 끈 서비스를 기다리는 서비스는 영원히 시작되지 않습니다. 서비스를 끌 때는 그 서비스를 기다리는 간선을 지우거나 다른 대상으로 돌려야 합니다.
+- `reset_board="yes"`인 서비스가 종료되면 보드가 재부팅됩니다. 처음부터 시작하지 않은 서비스는 해당이 없습니다.
+
+## 3. 목표별 상태
+
+| ID | 목표 | 상태 | 결과물 |
+|---|---|---|---|
+| G1-1 | 한국에서 못 쓰는 서비스 중단 | **오프라인 구현과 정적 검증 완료**, 실차 미검증 | `profiles/phase1.json`, `tools/sm_optimize.py` |
+| G1-2 | 없는 하드웨어 서비스 중단 | TV, DVD는 G1-1에 포함. **CD는 보류** (메인 UI가 직접 기다림) | 같음 |
+| G1-3 | 음성 명령 끄기 | 보류. natp → TTS → 문자/전화번호부 연쇄 의존 | - |
+| G1-4 | 로그 감소 | 대상 확인, 미구현 | §5 |
+| G1-5 | 브라우저 캐시 확대 | 대상 확인, 미구현 | §6 |
+| G1-6 | 메시지 순서 버그 | **오프라인 구현과 테스트 통과**, 실차 미검증 | `patches/websockets_isstack.py`, `tests/websockets_isstack_test.js` |
+| G1-7 | 부팅 단축 | 측정 도구 미구현 | §7 |
+| G1-8 | 메모리 여유 확대 | 기준선 1회분 확보(여유 약 176 MB) | §1 |
+| G1-9 후보 | CPU 코어 재배치 | 근거 확인(§2), 미착수 | - |
+
+## 4. G1-1, G1-2: 서비스 비활성화
+
+### 의존 분석 (도구: `tools/sm_graph.py`, `tools/sm_revdeps.py`)
+
+| 등급 | 서비스 | 기다리는 서비스 | 처리 |
+|---|---|---|---|
+| A (기다리는 서비스 없음) | jcitv, jcidvd, jciDAB, jciXMMGR, jcitraffic, blm_ira_pandora, blm_ira_stitcher, kapture | 없음 | `autorun="no"` |
+| A' (같은 그룹 안에서만 의존) | jciSXMS (XMMGR와 원래 꺼져 있는 2개), irs_server (Pandora), irsstitcher_server (Stitcher), offboard_service (Aha) | 같이 끄는 서비스뿐 | `autorun="no"` + 간선 제거 |
+| B (출발 조건으로 쓰임) | blm_ira_aha | stage_wifi, stage_vr, stage_gap2 → 하위 22개 서비스 | `autorun="no"` + 세 간선을 **`stage_ir`로 리디렉트** (원본 주석 "start after IR stage"의 의도 유지) |
+| C (핵심 경로) | jciCD | jciMMUI(메인 UI) → 하위 70개 | 보류 |
+
+### 생성기 `tools/sm_optimize.py`
+
+하는 일은 두 가지뿐입니다.
+- 대상 서비스 시작 태그의 `autorun` 값을 바꿉니다.
+- 대상 서비스를 가리키는 의존 간선을 지우거나 리디렉트합니다.
+- 주석이 붙은 줄은 주석을 남깁니다.
+
+출력을 원본과 대조하는 검증 항목은 다음과 같습니다.
+- 서비스 목록과 순서가 같음
+- 대상 외 서비스의 autorun이 변하지 않음
+- 켜진 서비스가 꺼진 서비스를 기다리는 새 간선이 없음
+- 정의되지 않은 서비스로 가는 간선이 없음
+- 허용된 리디렉트 외에 추가된 간선이 없음
+- autorun 외 속성이 변하지 않음
+- **LD_PRELOAD(environ_var)가 서비스별로 동일함** (oem-aa-mod 보존)
+- mazda-aa-dr 토큰(`/data_persist/mx5-aa-dr/`)이 없음
+- 주석 개수가 같음
+
+**결과**: 차량 `sm.conf`와 `sm_WCP.conf` 모두 22개 수정, 검증 실패 0건.
+
+### Miatafy 기준선과 비교
+- Miatafy가 밝힌 절감량은 테스트 장비 기준입니다.
+  - SiriusXM 46.0 MB, Aha 6.9 MB, Pandora 6.3 MB, Stitcher 5.8 MB, DAB 5.5 MB
+  - 공용 보조 프로세스 최대 12.7 MB
+  - 런타임 분석 문서 기준: 레거시 스트리밍 합계 약 39 MB, 위성라디오 약 47 MB
+- TV, DVD 절감량은 공개되지 않았습니다.
+- 이 차의 실제 절감량은 실차에서 측정해야 합니다(§7). 이 차의 진단 스냅샷은 서비스별 RSS가 아닌 VSZ만 담고 있습니다.
+
+## 5. G1-4: 로그 (대상만 확인)
+
+- 순정 로그 경로는 다음과 같습니다.
+  - 각 프로세스 → syslog-ng
+  - syslog-ng의 출력 대상: RAM 로그(`/var/log/running_log`, 512 KB 회전), 오류 로그(`/data_persist/log/error_logs`, 2 MB 회전), **시리얼 콘솔 `/dev/console`**
+- 전역 로그 레벨은 `/config/common/log/settings.txt`의 `COMMON_LOG_LEVEL=Info`입니다. `jci-log.sh level`과 `jci-log.sh console disable` 명령이 있습니다.
+- `audioMgr.lua`와 `audioAmp.lua`가 `-vvv`(최대 상세 로그)로 실행됩니다(sm.conf 인자).
+- 이 차 오류 로그의 최다 발생원은 `VBS_BUS_VDT`(534/1087줄, "Received Invalid DID = 0")입니다. RAM 로그의 최다 발생원은 `GUI_SCHEDMAINT`, `VWM`입니다.
+- 후보 조치(미구현):
+  - 레벨을 Warn으로 낮추기
+  - 시리얼 콘솔 출력 끄기
+  - audio Lua의 `-vvv` 제거
+- 효과는 실차에서 측정해야 합니다(syslog-ng CPU 사용률, 메모리).
+
+## 6. G1-5: Opera 캐시 (대상만 확인)
+
+- 설정 파일: `/jci/opera/opera_home/opera.ini`
+- 현재 값:
+  - `[Cache] Figure=8000`, `Document=1000` (KB)
+  - `[Disk Cache] Enabled=0`
+  - `[User Prefs] Video RAM Limit=98304`
+- Miatafy가 말한 "캐시 확대"는 `[Cache]` 값을 올리는 것으로 추정됩니다. 값은 G1-1로 확보할 메모리를 측정한 뒤 정합니다.
+
+## 7. 측정과 실차 적용 계획 (미구현)
+
+- **측정 도구**: Miatafy 방식과 같은 경량 프로파일러를 만듭니다.
+  - 부팅마다 `/proc/uptime` 기준 시각을 기록합니다: MMUI 시작, 터치 입력 가능, aap_service 시작, AA 세션 시작.
+  - 부팅 약 3분 뒤 메모리, 프로세스, 부하 스냅샷을 남깁니다.
+  - 순정 상태 N회, 최적화 상태 N회를 같은 차에서 측정해 비교합니다.
+- **적용 방식**: mazda-aa-dr 설치 프로그램과 같은 규칙을 따릅니다.
+  - 펌웨어를 확인한 뒤에만 수정합니다.
+  - 해시와 함께 백업합니다.
+  - 동시 수정을 검사합니다.
+  - 되돌리기 메뉴를 둡니다.
+- **mazda-aa-dr과의 순서**:
+  - mazda-aa-dr guard는 순정 `sm.conf`의 해시를 고정해 둡니다(`normal.source.sha256`). 그래서 `sm.conf`를 바꾸면 다음 부팅에 `baseline_edited`로 판단해 스스로 꺼집니다(fail-closed).
+  - 따라서 순서는 **최적화 적용 → mazda-aa-dr 메뉴 1(재설치)로 새 기준선 등록**입니다.
+  - mazda-aa-dr의 제거 메뉴는 순정 파일을 되돌리지 않고 자기 토큰만 지웁니다(uninstall.sh 확인). 최적화가 지워지지 않습니다.
+  - mazda-aa-dr의 펌웨어 고정 목록(`firmware.sha256`)은 AA와 LDS 바이너리 10개뿐입니다. `Websockets.js`, `opera.ini`, 로그 설정과 겹치지 않습니다.
+
+## 8. Miatafy 주장에 대한 독립 검증
+
+- **G1-6**: Miatafy는 "대기 중인 전환이 이제 전달된다"고 설명합니다. 하지만 순정 코드의 `_isStack`은 대기열 항목의 메시지 본문 전체를 `"focusStack"`, `"transition"`이라는 문자열과 비교합니다. 그래서 프로토타입에 붙이더라도 일치하는 항목이 없습니다.
+- Node 재현 테스트 결과:
+  - 순정: TypeError 2건
+  - 패치본: 0건
+  - **전달된 메시지 순서는 동일**
+- 따라서 두 줄 수정의 실제 효과는 다음과 같습니다.
+  - 처리되지 않은 예외와 그에 따른 오류 로그를 제거합니다.
+  - 동작 의미는 바꾸지 않습니다.
+  - "누락된 전환 복구"는 기대하지 않습니다.
+- 메시지 유형으로 비교하도록 고치는 "의도 복원" 수정은 동작을 바꾸므로 따로 검토합니다.
+- 테스트의 가정: Opera Presto가 `Uint8Array(...).buffer`를 인덱스로 읽을 수 있다고 모델링했습니다. 근거는 실차 로그에서 해당 경로가 실제로 실행된다는 점입니다.

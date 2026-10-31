@@ -34,6 +34,8 @@ sh tests/car_fixture_test.sh <차량 /jci/sm 폴더> <펌웨어 rootfs>
 
 `out/`에는 순정 파일에서 만든 결과물이 들어가므로 공유하지 마십시오.
 
+USB에 풀기만 하면 되는 ZIP은 `tools/make_release_zip.py`로 만듭니다(같은 인자, `--out cmutune-vX.Y.Z.zip`). 이 ZIP에도 순정 파일에서 만든 결과물이 들어 있으므로 **비공개 레포의 릴리즈에만** 올립니다. 이 레포를 공개로 바꾸려면 먼저 결과물을 차에서 직접 만들도록 바꿔야 합니다.
+
 ## mazda-aa-dr과 함께 쓰기
 
 [mazda-aa-dr](https://github.com/junoh-moon/mazda-aa-dr)은 순정 `sm.conf`의 해시를 고정해 둡니다. 그래서 이 도구로 1단계를 켜거나 끈 뒤에는 **반드시 mazda-aa-dr 메뉴 1(재설치)을 실행해** 새 기준선을 등록해야 합니다. 자세한 순서는 실차 절차 문서에 있습니다.

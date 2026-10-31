@@ -1,0 +1,45 @@
+# mazda-cmu-tune
+
+Gen6 Mazda Connect 헤드유닛(CMU)을 순정 펌웨어 그대로 두고 가볍게 다듬는 도구입니다. 쓰지 않는 서비스를 끄고, 알려진 버그를 고치고, 부팅과 메모리를 측정합니다.
+
+- 대상: 2019 MX-5 ND2, Mazda Connect **NA 74.00.324A**. 다른 펌웨어에서는 설치기가 스스로 거부합니다.
+- 상태: **실차 미검증.** 호스트 fixture 테스트와 원본 Service Manager를 띄운 QEMU 의존성 검증까지만 통과했습니다.
+
+## 안전 고지
+
+- 차량 시스템을 수정하는 도구입니다. **사용에 따른 책임은 전적으로 사용자에게 있습니다.** 보증은 없습니다(LICENSE 참조).
+- **주행 중에는 절대 조작하지 마십시오.** 모든 작업은 주차 상태에서 합니다.
+- 바꾸는 파일은 모두 백업하고, 메뉴 한 번으로 원래 바이트 그대로 되돌릴 수 있습니다.
+- UI 확인이 없는 부팅이 두 번 이어지면 자동으로 순정으로 되돌립니다. 다만 이것이 모든 고장을 막아 주지는 않습니다.
+
+## 무엇을 하나
+
+| 항목 | 내용 |
+|---|---|
+| 서비스 비활성화 | TV/DVD, CD, DAB, SiriusXM, Pandora, Stitcher, Aha 관련 14개 서비스를 끕니다. 의존 관계는 검증된 방식으로 정리합니다(`profiles/phase1.json`, `tools/sm_optimize.py`). |
+| Websockets.js 수정 | `_isStack`/`_delStack` 호출이 매번 TypeError를 내는 두 줄 버그를 고칩니다(`patches/`). |
+| 시리얼 콘솔 로그 | syslog-ng의 시리얼 출력 대상을 `/dev/null`로 돌립니다. |
+| 측정 도구 | 부팅 단계별 시각과 메모리 스냅샷을 기록합니다(`car/profiler.sh`). |
+
+목표와 진행 상황은 [GOALS_KO.md](GOALS_KO.md), 분석 기록은 [PHASE1_KO.md](PHASE1_KO.md), 실차 절차는 [FIELD_PHASE1_KO.md](FIELD_PHASE1_KO.md)에 있습니다.
+
+## 순정 파일은 들어 있지 않습니다
+
+이 저장소에는 Mazda 펌웨어 파일이나 그 디컴파일 결과가 없습니다. USB 설치 묶음은 사용자가 **자기 펌웨어에서 직접** 만듭니다.
+
+```sh
+python3 tools/build_package.py --car-sm <차량에서 받은 /jci/sm 폴더> --rootfs <펌웨어 rootfs> --out out/cmutune
+sh tests/car_fixture_test.sh <차량 /jci/sm 폴더> <펌웨어 rootfs>
+```
+
+`out/`에는 순정 파일에서 만든 결과물이 들어가므로 공유하지 마십시오.
+
+## mazda-aa-dr과 함께 쓰기
+
+[mazda-aa-dr](https://github.com/junoh-moon/mazda-aa-dr)은 순정 `sm.conf`의 해시를 고정해 둡니다. 그래서 이 도구로 1단계를 켜거나 끈 뒤에는 **반드시 mazda-aa-dr 메뉴 1(재설치)을 실행해** 새 기준선을 등록해야 합니다. 자세한 순서는 실차 절차 문서에 있습니다.
+
+## 라이선스
+
+[GPL-3.0](LICENSE). 단, `vm/qemu-7.2.22-cmu-gpio-readback.patch`는 QEMU를 수정하는 파일이므로 GPL-2.0-or-later입니다.
+
+Mazda, Mazda Connect, MX-5는 각 소유자의 상표입니다. 이 프로젝트는 Mazda나 다른 어떤 업체와도 관계가 없습니다.

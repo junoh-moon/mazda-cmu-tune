@@ -1,3 +1,7 @@
+QEMU 7.2.22 CMU GPIO read-back patch (diagnostic board model).
+SPDX-License-Identifier: GPL-2.0-or-later
+This file modifies QEMU and is licensed like QEMU, not under the repository GPL-3.0 license.
+
 --- a/include/hw/gpio/imx_gpio.h
 +++ b/include/hw/gpio/imx_gpio.h
 @@ -50,6 +50,8 @@

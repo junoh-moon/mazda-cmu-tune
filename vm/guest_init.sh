@@ -18,7 +18,7 @@ chmod 1777 /tmp /dev/shm
 ifconfig lo 127.0.0.1 up
 syslogd -O /tmp/cmutune/syslog.log
 conf=stock
-end=150
+end=120
 for arg in $(cat /proc/cmdline); do
     case "$arg" in cmutune=*) conf=${arg#*=};; cmutune_end=*) end=${arg#*=};; esac
 done
@@ -33,15 +33,28 @@ done
 dbus start >/tmp/cmutune/dbus.log 2>&1
 . /etc/profile
 [ -f /tmp/dbus.env ] && . /tmp/dbus.env
-/jci/vim/vim_app > /tmp/cmutune/vim.log 2>&1 &
+if [ -f "/cmutune/sm-$conf.conf.externals" ]; then
+    # Dependency-only fixture (stubify.py): fake the external PID-file services.
+    while read -r pidfile; do
+        [ -n "$pidfile" ] || continue
+        [ -s "$pidfile" ] && continue
+        mkdir -p "$(dirname "$pidfile")"
+        sleep 1000000 &
+        echo $! > "$pidfile"
+        echo "CMUTUNE_FAKE_EXTERNAL $pidfile $!"
+    done < "/cmutune/sm-$conf.conf.externals"
+else
+    /jci/vim/vim_app > /tmp/cmutune/vim.log 2>&1 &
+fi
 cp "/cmutune/sm-$conf.conf" /tmp/cmutune/sm.conf
 echo "CMUTUNE_SM_START uptime=$(cut -d' ' -f1 /proc/uptime)"
 taskset 0x02 /jci/sm/sm -f /tmp/cmutune/sm.conf -e /tmp/smevents.txt > /tmp/cmutune/sm.log 2>&1 &
 
 upi() { cut -d' ' -f1 /proc/uptime | cut -d. -f1; }
+t0=$(upi)
 t=10
 while [ "$t" -le "$end" ]; do
-    while [ "$(upi)" -lt "$t" ]; do sleep 1; done
+    while [ $(( $(upi) - t0 )) -lt "$t" ]; do sleep 1; done
     echo "CMUTUNE_SNAP t=$t uptime=$(cut -d' ' -f1 /proc/uptime) load=$(cut -d' ' -f1-3 /proc/loadavg)"
     awk '/^(MemFree|Cached|Buffers):/ {printf "CMUTUNE_MEM %s %s\n", $1, $2}' /proc/meminfo
     timeout -t 8 /jci/sm/smctl -g 2>&1 | sed 's/^/CMUTUNE_SMCTL /'

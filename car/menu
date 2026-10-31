@@ -13,7 +13,7 @@ prof_state() {
 status() {
     if check_firmware; then fw=ok; else fw=MISMATCH; fi
     nlogs=$(ls -1 "$BASE"/logs/boot-*.txt 2>/dev/null | wc -l)
-    echo "cmu-tune $(cat "$HERE/version.txt")"
+    echo "cmu-tune $(cat "$HERE/version.txt")  uptime $(cut -d' ' -f1 "$ROOT/proc/uptime" | cut -d. -f1)s"
     echo "firmware  : $fw"
     echo "profiler  : $(prof_state) ($nlogs boot logs)"
     echo "phase1    : $(item_state phase1)"
@@ -47,6 +47,8 @@ profiler_on() {
 }
 
 profiler_off() {
+    # boot.sh (probation and automatic rollback) runs from the profiler hook
+    [ "$(item_state phase1)" = off ] || fail 'turn phase1 off first (4)'
     item_off profiler
     finish_mounts
     echo 'Profiler off. Logs are kept.'

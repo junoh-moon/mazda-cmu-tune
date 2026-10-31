@@ -59,6 +59,9 @@ check 'phase1 on: only one syslog line differs' '[ "$(awk "NR==FNR {a[FNR]=\$0; 
 o=$(menu 3)
 check 'phase1 on twice: idempotent' 'echo "$o" | grep -q "phase1: already on"'
 
+o=$(menu 2)
+check 'profiler off refused while phase1 on' 'echo "$o" | grep -q "turn phase1 off first" && [ "$(m5 "$F/jci/scripts/stage_1.sh")" = "$(want /jci/scripts/stage_1.sh)" ]'
+
 o=$(menu 4)
 for p in jci/sm/sm.conf jci/sm/sm_WCP.conf jci/gui/framework/js/Websockets.js data/log/syslog-ng.conf; do
     check "phase1 off: $p byte-identical" "same $p"

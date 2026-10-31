@@ -1,0 +1,95 @@
+#!/bin/sh
+# cmu-tune boot profiler. Started in the background by /jci/scripts/stage_1.sh (first SM stage).
+# Records when key processes and ready flags first appear (seconds from power-on, /proc/uptime),
+# then a resource snapshot about 180 s after power-on. One file per boot; keeps the last 40.
+# Read-only towards the system: it only writes under $BASE/logs and /tmp.
+
+ROOT=${CMUTUNE_ROOT:-}
+BASE=$ROOT/data_persist/cmu-tune
+LOGDIR=$BASE/logs
+POLL_US=${CMUTUNE_POLL_US:-1000000}   # 1 s between polls keeps the profiler's own load low
+POLL_END=${CMUTUNE_POLL_END:-150}     # stop polling milestones at this uptime
+SNAP_AT=${CMUTUNE_SNAP_AT:-180}       # snapshot at this uptime
+[ -d "$LOGDIR" ] || exit 0
+
+up() { cut -d' ' -f1 "$ROOT/proc/uptime"; }
+upi() { up | cut -d. -f1; }
+
+bootid=$(cut -c1-8 "$ROOT/proc/sys/kernel/random/boot_id" 2>/dev/null)
+n=$(cat "$BASE/bootcount" 2>/dev/null); case "$n" in ''|*[!0-9]*) n=0;; esac
+n=$((n + 1)); echo "$n" > "$BASE/bootcount"
+state=$(cat "$BASE/state" 2>/dev/null || echo unknown)
+tmp=$ROOT/tmp/cmutune-profile.$$
+out=$LOGDIR/boot-$(printf '%04d' "$n")-$bootid.txt
+
+{
+    echo "schema=1"
+    echo "boot=$n"
+    echo "boot_id=$bootid"
+    echo "state=$state"
+    echo "profiler_start=$(up)"
+} > "$tmp"
+
+seen=' '
+mark() {
+    case "$seen" in *" $1 "*) return 0;; esac
+    seen="$seen$1 "
+    echo "milestone $1 $(up)" >> "$tmp"
+}
+
+# name:pattern pairs matched against one `ps` listing per poll
+PROCS='sm:/jci/sm/sm%-f mmui:L_jciMMUI opera:/jci/opera/opera radio:L_jciRadio bds:/jci/bds/bds
+bthf:L_jciBTHF aap_service:/usr/bin/aap_service aapa:L_jciAAPA carplay:L_jciCARPLAY navi:L_jcinavi
+lds:L_jciLDS vbs:L_jciVBS eem:L_jciEem natp:/jci/natp/bin/natp'
+FLAGS='emmc_mount:/var/run/emmc_mount.ready bds_ready:/tmp/bds_ready_flag stage_vr:/var/run/stage_vr_ready
+usb_drivers:/var/run/usb_driver_ready network:/var/run/start_network_ready audio_start:/var/run/audio_start'
+
+while [ "$(upi)" -lt "$POLL_END" ]; do
+    listing=$(ps 2>/dev/null)
+    for pair in $PROCS; do
+        name=${pair%%:*}; pat=$(echo "${pair#*:}" | tr '%' ' ')
+        case "$listing" in *"$pat"*) mark "$name";; esac
+    done
+    for pair in $FLAGS; do
+        [ -e "$ROOT${pair#*:}" ] && mark "${pair%%:*}"
+    done
+    # UI confirmation for the phase 1 probation (see boot.sh)
+    if [ -f "$BASE/probation" ]; then
+        case "$seen" in *" mmui "*) case "$seen" in *" opera "*)
+            rm -f "$BASE/probation"; sync; echo "confirmed $(up)" >> "$tmp";;
+        esac;; esac
+    fi
+    usleep "$POLL_US"
+done
+
+while [ "$(upi)" -lt "$SNAP_AT" ]; do sleep 5; done
+
+{
+    echo "snapshot_uptime=$(up)"
+    echo "loadavg=$(cat "$ROOT/proc/loadavg")"
+    echo "--- meminfo"; head -8 "$ROOT/proc/meminfo"
+    echo "--- free"; free 2>/dev/null
+    echo "--- rss_kb pid name"
+    for d in "$ROOT"/proc/[0-9]*; do
+        awk '/^Name:/ {n=$2} /^VmRSS:/ {r=$2} END {if (r != "") print r, n}' "$d/status" 2>/dev/null |
+            sed "s#^#$(basename "$d") #"
+    done | awk '{print $2, $1, $3}' | sort -rn
+    echo "--- cpu_ticks pid comm utime stime"
+    for d in "$ROOT"/proc/[0-9]*; do
+        awk '{print $1, $2, $14, $15}' "$d/stat" 2>/dev/null
+    done
+    echo "--- ps"; ps 2>/dev/null
+    echo "--- top"; top -b -n 1 2>/dev/null | head -40
+    echo "--- smctl"; timeout -t 10 /jci/sm/smctl -g 2>&1 | head -200
+    echo "--- smevents"; head -c 65536 "$ROOT/tmp/smevents.txt" 2>/dev/null
+} >> "$tmp" 2>/dev/null
+
+mv -f "$tmp" "$out" 2>/dev/null || cp "$tmp" "$out"
+rm -f "$tmp"
+# keep the newest 40 boot files
+total=$(ls -1 "$LOGDIR"/boot-*.txt 2>/dev/null | wc -l)
+if [ "$total" -gt 40 ]; then
+    ls -1 "$LOGDIR"/boot-*.txt | sort | head -n $((total - 40)) | while read -r f; do rm -f "$f"; done
+fi
+sync
+exit 0

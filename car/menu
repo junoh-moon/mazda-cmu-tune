@@ -1,0 +1,113 @@
+#!/bin/sh
+# cmu-tune USB menu. Run while parked:  sh /tmp/mnt/sda1/cmutune/menu
+# Screen rule: at most 40 columns and 14 rows per page.
+HERE=$(CDPATH= cd -P -- "$(dirname -- "$0")" && pwd -P) || exit 1
+. "$HERE/lib.sh"
+
+prof_state() {
+    s=$(item_state profiler)
+    [ "$s" = on ] && [ ! -x "$BASE/profiler.sh" ] && s=broken
+    echo "$s"
+}
+
+status() {
+    if check_firmware; then fw=ok; else fw=MISMATCH; fi
+    nlogs=$(ls -1 "$BASE"/logs/boot-*.txt 2>/dev/null | wc -l)
+    echo "cmu-tune $(cat "$HERE/version.txt")"
+    echo "firmware  : $fw"
+    echo "profiler  : $(prof_state) ($nlogs boot logs)"
+    echo "phase1    : $(item_state phase1)"
+    echo "console   : $(console_state)"
+    p=confirmed; [ -f "$BASE/probation" ] && p="pending ($(cat "$BASE/probation") boots)"
+    [ "$(item_state phase1)" = on ] || p=-
+    echo "label     : $(cat "$BASE/state" 2>/dev/null || echo none)  ui: $p"
+    ls "$BASE"/logs/rollback-*.txt >/dev/null 2>&1 && echo "ROLLBACK happened: see export"
+}
+
+# Runtime copies used at boot (boot.sh needs lib.sh and the manifest for an automatic rollback).
+install_runtime() {
+    for f in boot.sh profiler.sh lib.sh manifest.txt; do
+        cp "$HERE/$f" "$BASE/$f.new" && mv -f "$BASE/$f.new" "$BASE/$f" || fail "cannot copy $f"
+    done
+    chmod 0755 "$BASE/boot.sh" "$BASE/profiler.sh"
+    sync
+}
+
+need_fw() { check_firmware || fail 'firmware is not NA 74.00.324A'; }
+
+profiler_on() {
+    need_fw
+    lock_mounts
+    mkdir -p "$BASE/logs" || fail 'cannot create log folder'
+    install_runtime
+    [ -f "$BASE/state" ] || echo stock > "$BASE/state"
+    item_on profiler
+    finish_mounts
+    echo 'Profiler on from the next boot.'
+}
+
+profiler_off() {
+    item_off profiler
+    finish_mounts
+    echo 'Profiler off. Logs are kept.'
+}
+
+phase1_on() {
+    need_fw
+    [ "$(prof_state)" = on ] || fail 'turn the profiler on first (1)'
+    lock_mounts
+    install_runtime
+    echo 0 > "$BASE/probation"; sync
+    item_on phase1
+    console_on
+    echo phase1 > "$BASE/state"
+    finish_mounts
+    echo 'Phase 1 on from the next boot.'
+    echo 'mx5dr: run its menu 1, then reboot.'
+}
+
+phase1_off() {
+    item_off phase1
+    console_off
+    echo stock > "$BASE/state"
+    rm -f "$BASE/probation"
+    finish_mounts
+    echo 'Phase 1 off from the next boot.'
+    echo 'mx5dr: run its menu 1, then reboot.'
+}
+
+export_logs() {
+    dest=$(dirname "$HERE")/cmutune-logs
+    mkdir -p "$dest" || fail 'cannot write to USB'
+    cp "$BASE"/logs/boot-*.txt "$BASE"/logs/rollback-*.txt "$dest"/ 2>/dev/null
+    { status; echo "exported_at_uptime=$(cut -d' ' -f1 "$ROOT/proc/uptime")"; } > "$dest/status.txt"
+    sync
+    echo "Copied $(ls -1 "$dest"/boot-*.txt 2>/dev/null | wc -l) logs to USB."
+}
+
+do_reboot() {
+    sync
+    [ -z "$ROOT" ] || { echo 'fixture: reboot skipped'; return 0; }
+    /sbin/reboot
+}
+
+while :; do
+    echo '----------------------------------------'
+    status
+    echo '1 profiler on    2 profiler off'
+    echo '3 phase1 on      4 phase1 off'
+    echo '5 export logs    6 reboot'
+    echo '0 exit'
+    printf 'choice: '
+    read -r c || exit 0
+    case "$c" in
+        1) profiler_on;;
+        2) profiler_off;;
+        3) phase1_on;;
+        4) phase1_off;;
+        5) export_logs;;
+        6) do_reboot;;
+        0) finish_mounts; exit 0;;
+        *) echo 'unknown choice';;
+    esac
+done

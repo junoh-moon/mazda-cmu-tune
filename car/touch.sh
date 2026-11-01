@@ -270,24 +270,34 @@ install_ready() {
 }
 
 # Install failed after something changed: everything goes back, then one screen says so.
+# $1 = Install | Reinstall | Update (what the person pressed). An install that fails goes back
+# to the original files; so does a failed reinstall or update (the safe state), and says so.
 install_failed() {
     to_original; rc=$?
+    if [ "$1" = Install ]; then gone='Nothing was changed.'; else gone='CMU TUNE was removed; the original\nfiles are back.'; fi
     case "$rc" in
-        0) note 'Install did not finish.\nNothing was changed.\n\nLogs: cmutune-touch-log.txt';;
+        0) note "$1 did not finish.\n$gone\n\nLogs: cmutune-touch-log.txt";;
         1) do_fix;;
-        *) note "Install did not finish.\nCMU TUNE changed nothing.\n\n$(reg_msg)\n\nLogs: cmutune-touch-log.txt";;
+        *) note "$1 did not finish.\n$gone\n\n$(reg_msg)\n\nLogs: cmutune-touch-log.txt";;
     esac
 }
 
+# INSTALL, REINSTALL and UPDATE are one action: profiler on, phase 1 (and the optional items) on,
+# mazda-aa-dr registered, restart. $1 = Install | Reinstall | Update; $2 = the question's first line.
 do_install() {
+    verb=${1:-Install}
     install_ready || return 0
     extra=; [ "$UPD" = yes ] && extra="\nMX5 AA DR is updated to $(usb_version) too."
     answer=0
-    ask_two "Install CMU TUNE?\n\nThe CMU restarts when done.\nStay parked, engine running.$extra" CANCEL INSTALL || answer=$?
+    ask_two "${2:-Install CMU TUNE?}\n\nThe CMU restarts when done.\nStay parked, engine running.$extra" CANCEL "$(echo "$verb" | tr a-z A-Z)" || answer=$?
     [ "$answer" = 1 ] || return 0
-    show_progress 'Installing CMU TUNE...\n\nAbout 1 minute. Do not remove the\nUSB.'
+    case "$verb" in
+        Install) show_progress 'Installing CMU TUNE...\n\nAbout 1 minute. Do not remove the\nUSB.'; done_msg=Installed;;
+        Reinstall) show_progress 'Reinstalling CMU TUNE...\n\nAbout 1 minute. Do not remove the\nUSB.'; done_msg=Reinstalled;;
+        *) show_progress 'Updating CMU TUNE...\n\nAbout 1 minute. Do not remove the\nUSB.'; done_msg=Updated;;
+    esac
     if [ "$UPD" = yes ] && ! mx5dr_update; then
-        note "Install did not finish.\nCMU TUNE changed nothing.\n\n$(reg_msg)\n\nLogs: cmutune-touch-log.txt"
+        note "$verb did not finish.\nCMU TUNE changed nothing.\n\n$(reg_msg)\n\nLogs: cmutune-touch-log.txt"
         return 0
     fi
     prof_was=$(field "$(state 'profiler  :')")
@@ -302,18 +312,18 @@ do_install() {
     # success needs both: the menu finished the whole change and the files say on
     if [ "$p1" != on ] || [ "$ok3" != yes ]; then
         log_line "install: phase1 ended '$p1'"
-        install_failed
+        install_failed "$verb"
         return 0
     fi
     if mx5dr_rebaseline; then :
     elif [ "$REG_WHY" = unsupported_policy ]; then
-        note 'Installed.\n\nMX5 AA DR is not a permanent install\nand was not updated for CMU TUNE.'
+        note "$done_msg.\n\nMX5 AA DR is not a permanent install\nand was not updated for CMU TUNE."
     else
         log_line "install: MX5 AA DR did not follow ($REG_WHY)"
-        install_failed
+        install_failed "$verb"
         return 0
     fi
-    show_progress 'Installed. Restarting the CMU...'
+    show_progress "$done_msg. Restarting the CMU..."
     do_restart
 }
 
@@ -424,8 +434,19 @@ main_menu() {
             ask_two 'CMU TUNE is not installed.\n\nINSTALL turns off unused services\n(CD, DVD, TV, DAB, Sirius, Pandora,\nStitcher, Aha) for a faster screen.' MORE INSTALL || :
             case "$answer" in 1) do_install; return 0;; 0) do_more || continue; return 0;; *) return 0;; esac
         else
-            ask_two 'CMU TUNE is installed.' MORE REMOVE || :
-            case "$answer" in 1) do_remove; return 0;; 0) do_more || continue; return 0;; *) return 0;; esac
+            # installed: compare the version on the car (written at install, none before 0.2.0)
+            iv=$(head -n 1 "$BASE/installed-version" 2>/dev/null); uv=$(head -n 1 "$HERE/version.txt")
+            if [ -z "$iv" ] || ver_lt "$iv" "$uv"; then
+                ask_three "CMU TUNE ${iv:-(an earlier version)} is installed.\nThis USB has $uv." MORE REMOVE UPDATE || :
+                act="do_install Update 'Update CMU TUNE to $uv?'"
+            elif ver_lt "$uv" "$iv"; then
+                ask_two "CMU TUNE $iv is installed.\nThis USB has an older version ($uv)." MORE REMOVE || :
+                act=:
+            else
+                ask_three "CMU TUNE $iv is installed." MORE REMOVE REINSTALL || :
+                act="do_install Reinstall 'Reinstall CMU TUNE $uv?'"
+            fi
+            case "$answer" in 1) do_remove; return 0;; 2) eval "$act"; return 0;; 0) do_more || continue; return 0;; *) return 0;; esac
         fi
     done
 }

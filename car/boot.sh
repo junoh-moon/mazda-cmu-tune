@@ -23,7 +23,7 @@ rollback() {
             esac
         done
         if [ "$(item_state phase1)" = off ]; then
-            echo stock > "$BASE/state"; rm -f "$BASE/probation"; echo 'result=restored'
+            echo stock > "$BASE/state"; rm -f "$BASE/probation" "$BASE/installed-version"; echo 'result=restored'
         else
             echo "result=incomplete state=$(item_state phase1) (retried next boot)"
         fi

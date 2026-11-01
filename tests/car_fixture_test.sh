@@ -57,6 +57,7 @@ check 'phase1 on: sm_WCP.conf' '[ "$(m5 "$F/jci/sm/sm_WCP.conf")" = "$(want /jci
 check 'phase1 on: Websockets.js' '[ "$(m5 "$F/jci/gui/framework/js/Websockets.js")" = "$(want /jci/gui/framework/js/Websockets.js)" ]'
 check 'phase1 on: console line replaced' '! grep -q "destination(d_console);" "$F/data/log/syslog-ng.conf" && grep -q "^[[:space:]]*destination(d_dummy);" "$F/data/log/syslog-ng.conf"'
 check 'phase1 on: label' '[ "$(cat "$F/data_persist/cmu-tune/state")" = phase1 ]'
+check 'phase1 on: version recorded' '[ "$(cat "$F/data_persist/cmu-tune/installed-version")" = "$(cat "$PKG/version.txt")" ]'
 check 'phase1 on: cache raised too' '[ "$(m5 "$F/jci/opera/opera_home/opera.ini")" = "$(want /jci/opera/opera_home/opera.ini)" ] && menu | grep -q "^cache     : on"'
 check 'phase1 on: menus hidden too' '[ "$(m5 "$F/jci/gui/apps/system/js/systemApp.js")" = "$(want /jci/gui/apps/system/js/systemApp.js)" ] && menu | grep -q "^menus     : on"'
 check 'phase1 on: mx5dr reminder' 'echo "$o" | grep -q "mx5dr: run its menu 1"'
@@ -89,6 +90,7 @@ chmod 755 "$F/jci/gui/apps/system/js"
 check 'menus swap fails: phase 1 on anyway, file original, warned' 'echo "$o" | grep -q "^Phase 1 on" && echo "$o" | grep -q "WARN: menus left as it was (off)" && same jci/gui/apps/system/js/systemApp.js'
 o=$(menu 4)
 check 'phase1 off: label' '[ "$(cat "$F/data_persist/cmu-tune/state")" = stock ]'
+check 'phase1 off: version record removed' '[ ! -f "$F/data_persist/cmu-tune/installed-version" ]'
 
 # ---- failure paths: phase 1 is all or nothing, and the output says what happened ----
 P1FILES='jci/sm/sm.conf jci/sm/sm_WCP.conf jci/gui/framework/js/Websockets.js data/log/syslog-ng.conf'

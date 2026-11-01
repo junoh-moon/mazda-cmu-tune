@@ -105,6 +105,8 @@ phase1_on() {
     fi
     optional_on
     echo phase1 > "$BASE/state"
+    cp "$HERE/version.txt" "$BASE/installed-version" 2>/dev/null || echo 'WARN: installed version not recorded'
+    sync
     finish_mounts
     echo 'Phase 1 on from the next boot.'
     echo 'mx5dr: run its menu 1, then reboot.'
@@ -117,6 +119,7 @@ phase1_off() {
     console_off || echo 'WARN: syslog console line left quiet'
     optional_off
     echo stock > "$BASE/state"
+    rm -f "$BASE/installed-version"
     rm -f "$BASE/probation"
     finish_mounts
     echo 'Phase 1 off from the next boot.'

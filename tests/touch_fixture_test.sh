@@ -306,6 +306,30 @@ touch_run 0 1
 check 'save logs: no running profiler, no wait' '! grep -q "About" "$DLOG" && grep -q "Logs saved" "$DLOG"'
 rm -rf "$U/cmutune-logs"; touch_run 1 1; reset; repin
 
+# 8j. installed, same version: REINSTALL re-applies and restarts; first screen shows the version
+IV=$F/data_persist/cmu-tune/installed-version; UV=$(cat "$U/cmutune/version.txt")
+touch_run 1 1; reset
+check 'install records the version' '[ "$(cat "$IV")" = "$UV" ]'
+touch_run 2 1
+check 'same version: REINSTALL offered and done' 'grep -q "CMU TUNE $UV is installed" "$DLOG" && grep -q "Reinstall CMU TUNE $UV?" "$DLOG" && grep -q "Reinstalled. Restarting" "$DLOG" && restarted && sm_is "$P1_SM" && [ "$(cat "$PRB")" = 0 ]'
+reset
+
+# 8k. installed by an earlier version (v0.1.x has no record; 0.1.2 is older): UPDATE
+rm -f "$IV"; rm -f "$F/jci/opera/opera_home/opera.ini.x"; cp -p "$ROOTFS/jci/opera/opera_home/opera.ini" "$F/jci/opera/opera_home/opera.ini"
+touch_run 2 0
+check 'no record: shown as an earlier version, UPDATE offered, CANCEL changes nothing' 'grep -q "an earlier version" "$DLOG" && grep -q "Update CMU TUNE to $UV?" "$DLOG" && ! restarted && [ ! -f "$IV" ]'
+touch_run 2 1
+check 'UPDATE: optional items applied, version recorded, restarted' '[ "$(m5 "$F/jci/opera/opera_home/opera.ini")" = "$(want /jci/opera/opera_home/opera.ini)" ] && [ "$(cat "$IV")" = "$UV" ] && grep -q "Updated. Restarting" "$DLOG" && restarted'
+reset; echo 0.1.2 > "$IV"; touch_run 0 0
+check 'older record (0.1.2): UPDATE offered' 'grep -q "CMU TUNE 0.1.2 is installed" "$DLOG" && grep -q "This USB has $UV" "$DLOG"'
+
+# 8l. the USB is older than what is installed: no update, REMOVE still possible
+echo 9.9.9 > "$IV"; touch_run 0 0
+check 'older USB: told, only MORE and REMOVE' 'grep -q "older version ($UV)" "$DLOG" && grep -q "^--confirm|CMU TUNE 9.9.9 is installed" "$DLOG"'
+touch_run 1 1
+check 'older USB: REMOVE works and clears the record' 'sm_is "$ORIG_SM" && [ ! -f "$IV" ] && restarted'
+reset; repin
+
 # 9. MORE, BACK returns to the first screen
 touch_run 0 0 1 0
 check 'MORE, BACK: first screen again' '[ "$(grep -c "CMU TUNE is not installed" "$DLOG")" = 2 ] && grep -q "Install CMU TUNE?" "$DLOG" && sm_is "$ORIG_SM"'

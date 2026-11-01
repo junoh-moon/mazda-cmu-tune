@@ -3,7 +3,8 @@
 
 ZIP layout (USB root):
   $(...).up, CMUTUNE.ID, jci-autoupdate   the only USB entry: starts cmutune/touch.sh on insert
-  cmutune/                                touch front end, menu engine, runtime, OEM-derived payloads
+  cmutune/                                touch front end, menu engine, runtime, car-side editors and
+                                          recipes (no OEM file inside; the car edits its own files)
   CMUTUNE_START_KO.md                     field procedure
   <mazda-aa-dr bundle files>              optional (--mx5dr-zip, 1.0.4 or newer), at the root where its trial expects
                                           them, byte-identical (SHA256SUMS included) except that its own
@@ -15,7 +16,8 @@ file, touch.sh + trial + rebaseline.sh at the root (rebaseline.sh --version prin
 one version in bundle-version, build-info.json "version" and the file name. Bundles whose SHA256SUMS lists the .up entry (v1.0.2 and older; their
 own manifest check rejects that line) are refused. A bundle older than mazda-aa-dr's latest release
 only warns: pick the combination deliberately and name it in the release notes.
-The payloads are derived from Mazda/JCI firmware: attach the ZIP only to a PRIVATE repository release.
+The recipes quote short anchor lines of Mazda/JCI files: attach the ZIP only to a PRIVATE repository
+release until that is decided otherwise.
 Usage: make_release_zip.py --car-sm DIR --rootfs DIR [--mx5dr-zip Z] --out cmutune-vX.Y.Z.zip
 """
 import argparse, hashlib, json, os, re, subprocess, sys, tempfile, zipfile

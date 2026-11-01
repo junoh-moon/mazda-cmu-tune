@@ -25,18 +25,25 @@ Gen6 Mazda Connect 헤드유닛(CMU)을 순정 펌웨어 그대로 두고 가볍
 
 ## 순정 파일은 들어 있지 않습니다
 
-이 저장소에는 Mazda 펌웨어 파일이나 그 디컴파일 결과가 없습니다. USB 설치 묶음은 사용자가 **자기 펌웨어에서 직접** 만듭니다.
+이 저장소에는 Mazda 펌웨어 파일이나 그 디컴파일 결과가 없습니다.
+
+v0.4.0부터 USB 묶음에도 순정 파일에서 만든 결과물이 들어가지 않습니다. 차가 **자기 파일을 직접 고칩니다.**
+- 묶음에는 편집기(`car/smedit.awk`, `car/textedit.awk`)와 레시피(`recipes/`)만 들어 있습니다. 레시피는 끌 서비스 이름과, 고칠 줄과 바꿀 줄의 목록입니다.
+- 편집기는 레시피가 정확히 들어맞을 때만 고치고, 조금이라도 다르면 아무것도 바꾸지 않습니다.
+- 차의 `sm.conf`가 터치 모드나 다른 패치로 조금 다른 상태여도, 레시피가 들어맞으면 그대로 적용됩니다.
+
+빌드할 때는 레시피가 기존 호스트 패처(`tools/sm_optimize.py`, `patches/*.py`)와 바이트 단위로 같은 결과를 내는지 검증합니다. 그래서 차량 `/jci/sm` 폴더와 펌웨어 rootfs가 여전히 필요합니다. 검증용 결과물은 `out/cmutune-oracle/`에 남는데, 순정에서 만든 것이므로 공유하지 마십시오.
 
 ```sh
 python3 tools/build_package.py --car-sm <차량에서 받은 /jci/sm 폴더> --rootfs <펌웨어 rootfs> --out out/cmutune
+sh tests/recipe_test.sh <차량 /jci/sm 폴더> <펌웨어 rootfs>     # AWKS="awk|busybox awk|<차 BusyBox> awk"
 sh tests/car_fixture_test.sh <차량 /jci/sm 폴더> <펌웨어 rootfs>
+sh tests/touch_fixture_test.sh <차량 /jci/sm 폴더> <펌웨어 rootfs>
 ```
-
-`out/`에는 순정 파일에서 만든 결과물이 들어가므로 공유하지 마십시오.
 
 USB에 풀기만 하면 되는 ZIP은 `tools/make_release_zip.py`로 만듭니다(같은 인자에 `--mx5dr-zip <mazda-aa-dr 릴리즈 ZIP>`, `--out cmutune-vX.Y.Z.zip`).
 - 차에서는 키보드를 쓰지 않습니다. USB를 꽂으면 뜨는 화면 버튼(`car/touch.sh`)에서 `INSTALL` 또는 `REMOVE`를 누르면 됩니다. 로그 저장과 mazda-aa-dr 화면은 `MORE` 안에 있습니다.
-- 이 ZIP에도 순정 파일에서 만든 결과물이 들어 있으므로 **비공개 레포의 릴리즈에만** 올립니다. 이 레포를 공개로 바꾸려면 먼저 결과물을 차에서 직접 만들도록 바꿔야 합니다.
+- v0.4.0부터 ZIP의 `cmutune/`에는 순정 파일이 들어 있지 않습니다. 다만 레시피에 순정 코드의 짧은 줄(고칠 줄)이 들어 있으므로, 공개 여부는 따로 판단합니다. 지금은 비공개 레포의 릴리즈에만 올립니다.
 
 ## mazda-aa-dr과 함께 쓰기
 

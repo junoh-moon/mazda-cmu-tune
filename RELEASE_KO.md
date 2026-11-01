@@ -34,6 +34,7 @@ ZIP에는 순정 펌웨어에서 만든 파일이 들어 있으므로 **비공�
    - 최신이 아닌 버전을 묶을 때는 이유를 릴리즈 노트에 적습니다. 빌드는 이때 `WARNING`을 띄우고 멈추지는 않습니다.
 2. **테스트**: 모두 통과해야 합니다. 일반 sh와 busybox sh 양쪽에서 돌립니다.
    - `python3 -I tests/release_zip_test.py`
+   - `AWKS="awk|busybox awk|<차 BusyBox 1.19.2> awk" sh tests/recipe_test.sh <차량 /jci/sm 폴더> <펌웨어 rootfs>`: 차의 awk는 펌웨어의 `/bin/busybox`를 qemu-arm으로 돌립니다(`qemu-arm-static -L <rootfs> <rootfs>/bin/busybox`)
    - `sh tests/car_fixture_test.sh <차량 /jci/sm 폴더> <펌웨어 rootfs>`
    - `sh tests/touch_fixture_test.sh <같은 인자>`
 3. **Codex 리뷰**: 지난 릴리즈 태그부터 `codex review --base <태그>`로 전체를 다시 봅니다. 지적이 없을 때까지 고칩니다.
@@ -44,6 +45,7 @@ ZIP에는 순정 펌웨어에서 만든 파일이 들어 있으므로 **비공�
 6. **확인**
    - ZIP을 빈 폴더에 풉니다.
    - `.up`이 1개인지 확인합니다.
+   - `cmutune/`에 순정 파일이 없는지 확인합니다(`payload/`가 없고, 레시피와 스크립트만 있어야 함).
    - mazda-aa-dr의 `verify_bundle_manifest`가 일반 sh와 busybox sh에서 통과하는지 확인합니다.
    - `cmutune/`이 테스트한 빌드와 같은지 확인합니다.
 7. **릴리즈**

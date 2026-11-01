@@ -76,4 +76,5 @@ CMU TUNE은 쓰지 않는 서비스(CD, DVD, TV, DAB, Sirius, Pandora, Stitcher,
 ## Android Auto 터치 모드(oem-aa-mod)와의 관계
 
 - 터치 모드는 `sm.conf`의 `aap_service`, `jciAAPA`, `jcinavi` 세 서비스에 `LD_PRELOAD` 줄을 넣습니다. CMU TUNE은 이 세 서비스를 끄지 않고, 이 줄도 건드리지 않습니다.
-- 이 묶음은 터치 모드가 설치된 지금 차의 `sm.conf`(md5 `70ccd40a…`)를 기준으로 만들었습니다. 다른 상태의 `sm.conf`에는 적용을 거부합니다.
+- v0.4.0부터 CMU TUNE은 차의 파일을 **차에서 직접** 고칩니다. 그래서 터치 모드나 km/L 패치 때문에 `sm.conf`가 조금 다른 상태여도, 끌 서비스와 고칠 줄이 정확히 들어맞으면 그대로 설치됩니다. 들어맞지 않으면 아무것도 바꾸지 않습니다.
+- 설치한 **뒤에** 다른 도구가 같은 파일을 바꾸면, CMU TUNE은 그 파일을 덮어쓰지 않으려고 손대지 않습니다. 위의 "먼저 CMU TUNE을 제거" 규칙이 그래서 필요합니다.

@@ -68,6 +68,104 @@ for p in jci/sm/sm.conf jci/sm/sm_WCP.conf jci/gui/framework/js/Websockets.js da
 done
 check 'phase1 off: label' '[ "$(cat "$F/data_persist/cmu-tune/state")" = stock ]'
 
+# ---- failure paths: phase 1 is all or nothing, and the output says what happened ----
+P1FILES='jci/sm/sm.conf jci/sm/sm_WCP.conf jci/gui/framework/js/Websockets.js data/log/syslog-ng.conf'
+all_orig() { for p in $P1FILES; do same "$p" || return 1; done; }
+PROB=$F/data_persist/cmu-tune/probation
+
+# corrupt last payload: refused by the precheck before any file changes
+cp -p "$PKG/payload/Websockets.js" "$F.ws"; printf 'x' >> "$PKG/payload/Websockets.js"
+o=$(menu 3)
+check 'bad last payload: refused, all original' 'echo "$o" | grep -q "bad payload for /jci/gui/framework/js/Websockets.js; nothing done" && all_orig && [ ! -f "$PROB" ]'
+cp -p "$F.ws" "$PKG/payload/Websockets.js"; rm -f "$F.ws"
+
+# last file cannot be replaced (directory read-only): the first two are put back
+chmod 555 "$F/jci/gui/framework/js"
+o=$(menu 3)
+chmod 755 "$F/jci/gui/framework/js"
+check 'swap fails on file 3: earlier files put back' 'echo "$o" | grep -q "every file is original again" && all_orig && [ ! -f "$PROB" ]'
+check 'swap fails on file 3: state off' '[ "$(menu | grep "^phase1")" = "phase1    : off" ]'
+
+# another tool edits sm_WCP.conf while it is staged (stub sync, first call only): not overwritten
+mkdir -p "$F.cs"; cat > "$F.cs/sync" <<CS
+#!/bin/sh
+[ -f "$F.cs/done" ] && exit 0
+case "\$(ls "$F/jci/sm/" 2>/dev/null)" in *sm_WCP.conf.cmutune-new*) echo '# other tool' >> "$F/jci/sm/sm_WCP.conf"; : > "$F.cs/done";; esac
+exit 0
+CS
+chmod +x "$F.cs/sync"; cp -p "$F/jci/sm/sm_WCP.conf" "$F.wcp"
+if [ "$(PATH=$F.cs:$PATH "$SHELL_BIN" -c 'command -v sync')" != "$F.cs/sync" ]; then
+    echo "skip concurrent edit: $SHELL_BIN runs sync internally"
+else
+o=$(PATH=$F.cs:$PATH menu 3)
+check 'concurrent edit: kept, ours put back, not called original' 'echo "$o" | grep -q "concurrent edit: /jci/sm/sm_WCP.conf" && echo "$o" | grep -q "could not put every file back (state foreign)" && grep -q "^# other tool" "$F/jci/sm/sm_WCP.conf" && same jci/sm/sm.conf && same jci/gui/framework/js/Websockets.js && [ -f "$PROB" ]'
+rm -f "$PROB"
+fi
+cp -p "$F.wcp" "$F/jci/sm/sm_WCP.conf"; rm -rf "$F.cs" "$F.wcp"
+
+# retry from mixed (sm.conf already ours) and file 3 fails: the whole item ends original
+BK=$F/data_persist/cmu-tune/backup; mkdir -p "$BK"
+cp -p "$ORIG/jci/sm/sm.conf" "$BK/jci__sm__sm.conf.orig"; cp -p "$PKG/payload/sm.conf" "$F/jci/sm/sm.conf"
+chmod 555 "$F/jci/gui/framework/js"; o=$(menu 3); chmod 755 "$F/jci/gui/framework/js"
+check 'mixed retry fails: all original, probation cleared' 'echo "$o" | grep -q "every file is original again" && all_orig && [ ! -f "$PROB" ]'
+# same, but the earlier file's backup is gone: cannot be put back, so probation stays armed
+cp -p "$PKG/payload/sm.conf" "$F/jci/sm/sm.conf"; mv "$BK/jci__sm__sm.conf.orig" "$F.bk"
+chmod 555 "$F/jci/gui/framework/js"; o=$(menu 3); chmod 755 "$F/jci/gui/framework/js"
+check 'mixed retry, no backup: told, probation kept' 'echo "$o" | grep -q "could not put every file back (state mixed)" && [ -f "$PROB" ] && ! echo "$o" | grep -q "original again"'
+mv "$F.bk" "$BK/jci__sm__sm.conf.orig"; o=$(menu 4)
+check 'mixed retry, no backup: phase1 off recovers' 'all_orig && [ ! -f "$PROB" ]'
+
+# installed sm.conf edited by another tool, then file 3 fails: not "original", probation kept
+cp -p "$PKG/payload/sm.conf" "$F/jci/sm/sm.conf"; echo '# other' >> "$F/jci/sm/sm.conf"
+o=$(menu 3)
+check 'foreign before retry: refused by precheck' 'echo "$o" | grep -q "changed by another tool"'
+cp -p "$ORIG/jci/sm/sm.conf" "$F/jci/sm/sm.conf"
+
+# phase 1 on, console line restored by hand, retry fails at the console: label back to stock
+o=$(menu 3); cp -p "$ORIG/data/log/syslog-ng.conf" "$F/data/log/syslog-ng.conf"
+chmod 555 "$F/data/log"; o=$(menu 3); chmod 755 "$F/data/log"
+check 'retry fails at console: services original, label stock' 'all_orig && [ ! -f "$PROB" ] && [ "$(cat "$F/data_persist/cmu-tune/state")" = stock ]'
+
+# mixed retry, payload of an already-installed file breaks between the menu's precheck and the
+# swap: modelled by a missing backup of a mixed file plus a corrupt later payload -> refused;
+# whatever the path, probation is disarmed only when every file reads back original
+cp -p "$PKG/payload/sm.conf" "$F/jci/sm/sm.conf"
+cp -p "$PKG/payload/Websockets.js" "$F.ws"; printf 'x' >> "$PKG/payload/Websockets.js"
+echo 0 > "$PROB"; o=$(menu 3)
+cp -p "$F.ws" "$PKG/payload/Websockets.js"; rm -f "$F.ws"
+check 'mixed + refused early: probation kept, label not reset' '[ -f "$PROB" ] && [ "$(menu | grep "^phase1")" = "phase1    : mixed" ]'
+o=$(menu 4); rm -f "$PROB"
+check 'mixed + refused early: phase1 off recovers' 'all_orig'
+
+# syslog-ng.conf in an unexpected shape: refused before the service files change
+cp -p "$F/data/log/syslog-ng.conf" "$F.sl"; echo '  destination(d_dummy);' >> "$F/data/log/syslog-ng.conf"
+o=$(menu 3)
+check 'syslog shape: refused, services untouched' 'echo "$o" | grep -q "unexpected shape; nothing done" && same jci/sm/sm.conf && same jci/sm/sm_WCP.conf && same jci/gui/framework/js/Websockets.js && [ ! -f "$PROB" ]'
+cp -p "$F.sl" "$F/data/log/syslog-ng.conf"; rm -f "$F.sl"
+
+# console edit fails after the services changed: services put back, told nothing changed
+chmod 555 "$F/data/log"
+o=$(menu 3)
+chmod 755 "$F/data/log"
+check 'console fails late: services put back' 'echo "$o" | grep -q "phase1 not turned on; every file is original again" && all_orig && [ ! -f "$PROB" ]'
+check 'console fails late: no success line' '! echo "$o" | grep -q "^Phase 1 on"'
+
+# mixed (left by an interrupted run): shown as mixed, phase1 off restores everything
+cp -p "$PKG/payload/sm.conf" "$F/jci/sm/sm.conf"; mkdir -p "$F/data_persist/cmu-tune/backup"
+cp -p "$ORIG/jci/sm/sm.conf" "$F/data_persist/cmu-tune/backup/jci__sm__sm.conf.orig"
+check 'mixed: reported' '[ "$(menu | grep "^phase1")" = "phase1    : mixed" ]'
+o=$(menu 4)
+check 'mixed: phase1 off restores all' 'echo "$o" | grep -q "^Phase 1 off" && all_orig'
+
+# phase1 off with the console line edited by someone else: services restored, warning only
+o=$(menu 3)
+echo '  destination(d_dummy);' >> "$F/data/log/syslog-ng.conf"
+cp -p "$F/data/log/syslog-ng.conf" "$F.sl"
+o=$(menu 4)
+check 'off with foreign console: services original' 'same jci/sm/sm.conf && same jci/sm/sm_WCP.conf && same jci/gui/framework/js/Websockets.js && [ ! -f "$PROB" ]'
+check 'off with foreign console: warned, line kept' 'echo "$o" | grep -q "WARN: syslog console line left quiet" && echo "$o" | grep -q "^Phase 1 off" && cmp -s "$F.sl" "$F/data/log/syslog-ng.conf"'
+cp -p "$ORIG/data/log/syslog-ng.conf" "$F/data/log/syslog-ng.conf"; rm -f "$F.sl" "$F/data_persist/cmu-tune/backup/syslog-ng.conf.orig"
+
 # foreign edit: nothing may change
 printf ' ' >> "$F/jci/sm/sm.conf"
 o=$(menu 3)
@@ -116,6 +214,17 @@ check 'rollback: record written' '[ -n "$(ls "$F"/data_persist/cmu-tune/logs/rol
 check 'rollback: profiler hook kept' '[ "$(m5 "$F/jci/scripts/stage_1.sh")" = "$(want /jci/scripts/stage_1.sh)" ]'
 o=$(menu)
 check 'rollback: menu shows it' 'echo "$o" | grep -q "ROLLBACK happened"'
+rm -f "$F"/data_persist/cmu-tune/logs/rollback-*.txt
+
+# rollback that cannot finish (backup gone): probation kept, record says so, retried next boot
+o=$(menu 3)
+echo 2 > "$PROB"; mv "$F/data_persist/cmu-tune/backup/jci__sm__sm.conf.orig" "$F.bk"
+boot
+check 'rollback incomplete: probation kept' '[ -f "$PROB" ] && grep -q "^result=incomplete" "$F"/data_persist/cmu-tune/logs/rollback-*.txt'
+mv "$F.bk" "$F/data_persist/cmu-tune/backup/jci__sm__sm.conf.orig"
+rm -f "$F"/data_persist/cmu-tune/logs/rollback-*.txt
+boot
+check 'rollback retried next boot: restored' 'all_orig && [ ! -f "$PROB" ] && grep -q "^result=restored" "$F"/data_persist/cmu-tune/logs/rollback-*.txt'
 rm -f "$F"/data_persist/cmu-tune/logs/rollback-*.txt
 
 # confirmation: fake ps lists the main UI; fake usleep advances the fixture clock by 1 s

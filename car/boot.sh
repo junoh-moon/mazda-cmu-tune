@@ -4,6 +4,8 @@
 #    main UI came up. Two unconfirmed boots in a row -> at the start of the third boot, phase 1
 #    is rolled back to the original files (takes effect on the following boot). No reboot is
 #    triggered here; a false alarm therefore never restarts the unit while driving.
+#    If the rollback cannot restore every service file, probation stays and the next boot
+#    tries again.
 # 2) Then the profiler runs (milestones, confirmation, snapshot).
 ROOT=${CMUTUNE_ROOT:-}
 BASE=$ROOT/data_persist/cmu-tune
@@ -11,12 +13,18 @@ HERE=$BASE
 . "$BASE/lib.sh"
 
 rollback() {
-    msg=$1
+    rec=$BASE/logs/rollback-$(cat "$BASE/bootcount" 2>/dev/null).txt
     (
-        item_off phase1 && console_off && echo stock > "$BASE/state" && rm -f "$BASE/probation"
+        item_off phase1
+        console_off || echo 'WARN: syslog console line left quiet'
+        if [ "$(item_state phase1)" = off ]; then
+            echo stock > "$BASE/state"; rm -f "$BASE/probation"; echo 'result=restored'
+        else
+            echo "result=incomplete state=$(item_state phase1) (retried next boot)"
+        fi
         finish_mounts
-    ) > "$BASE/logs/rollback-$(cat "$BASE/bootcount" 2>/dev/null).txt" 2>&1
-    echo "reason=$msg" >> "$BASE/logs/rollback-$(cat "$BASE/bootcount" 2>/dev/null).txt"
+    ) > "$rec" 2>&1
+    echo "reason=$1" >> "$rec"
     sync
 }
 

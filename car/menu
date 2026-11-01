@@ -37,11 +37,12 @@ need_fw() { check_firmware || fail 'firmware is not NA 74.00.324A'; }
 
 profiler_on() {
     need_fw
+    item_precheck profiler on || fail 'profiler not turned on'
     lock_mounts
     mkdir -p "$BASE/logs" || fail 'cannot create log folder'
     install_runtime
     [ -f "$BASE/state" ] || echo stock > "$BASE/state"
-    item_on profiler
+    item_on profiler || fail 'profiler not turned on'
     finish_mounts
     echo 'Profiler on from the next boot.'
 }
@@ -49,28 +50,44 @@ profiler_on() {
 profiler_off() {
     # boot.sh (probation and automatic rollback) runs from the profiler hook
     [ "$(item_state phase1)" = off ] || fail 'turn phase1 off first (4)'
-    item_off profiler
+    item_off profiler || fail 'profiler not turned off'
     finish_mounts
     echo 'Profiler off. Logs are kept.'
 }
 
+# Phase 1 is all or nothing: everything is checked first; if a later step fails, the earlier
+# ones are undone. The last line says what really happened.
 phase1_on() {
     need_fw
     [ "$(prof_state)" = on ] || fail 'turn the profiler on first (1)'
+    item_precheck phase1 on || fail 'phase1 not turned on'
+    console_precheck_on || fail 'phase1 not turned on'
     lock_mounts
     install_runtime
     echo 0 > "$BASE/probation"; sync
-    item_on phase1
-    console_on
+    if ! item_on phase1; then
+        # disarm only when every file is original again (read back, not inferred)
+        [ "$(item_state phase1)" != off ] || { rm -f "$BASE/probation"; echo stock > "$BASE/state"; }
+        fail 'phase1 not turned on'
+    fi
+    if ! console_on; then
+        if item_off phase1; then
+            rm -f "$BASE/probation"; echo stock > "$BASE/state"
+            fail 'phase1 not turned on; every file is original again'
+        fi
+        fail 'phase1 not turned on and services only partly put back: use 4 (phase1 off)'
+    fi
     echo phase1 > "$BASE/state"
     finish_mounts
     echo 'Phase 1 on from the next boot.'
     echo 'mx5dr: run its menu 1, then reboot.'
 }
 
+# Towards the original files: services first (the change that matters), then the console line.
+# A console line that cannot be restored is only a warning; the services are original then.
 phase1_off() {
-    item_off phase1
-    console_off
+    item_off phase1 || fail 'phase1 not turned off completely: try 4 again'
+    console_off || echo 'WARN: syslog console line left quiet'
     echo stock > "$BASE/state"
     rm -f "$BASE/probation"
     finish_mounts

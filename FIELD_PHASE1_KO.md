@@ -1,7 +1,7 @@
 # CMU TUNE 설치 안내 (USB 하나, 화면 버튼만)
 
 대상: 2019 MX-5 ND2, Mazda Connect NA 74.00.324A.
-CMU TUNE은 쓰지 않는 서비스(CD, DVD, TV, DAB, Sirius, Pandora, Stitcher, Aha)를 꺼서 화면과 Android Auto를 더 빨리 뜨게 합니다.
+CMU TUNE은 쓰지 않는 서비스(CD, DVD, TV, DAB, Sirius, Pandora, Stitcher, Aha)를 꺼서 화면과 Android Auto를 더 빨리 뜨게 합니다. 그 서비스들의 메뉴 항목도 숨기고, 화면 엔진의 캐시를 조금 늘립니다.
 
 ## 준비 (PC)
 
@@ -23,13 +23,24 @@ CMU TUNE은 쓰지 않는 서비스(CD, DVD, TV, DAB, Sirius, Pandora, Stitcher,
 4. `Installing CMU TUNE...`이 1분쯤 뜬 뒤 CMU가 스스로 재시작합니다. 묻지 않습니다.
 5. 화면이 돌아오면 끝입니다. 1분쯤 화면을 그대로 두십시오.
    - 이것으로 정상 부팅이 확인됩니다.
-   - USB가 꽂혀 있으면 `CMU TUNE is installed.` 창이 다시 뜹니다. 그대로 두거나 아무 버튼이나 누르면 됩니다.
+   - USB가 꽂혀 있으면 `CMU TUNE … is installed.` 창이 다시 뜹니다. 그대로 두거나 아무 버튼이나 누르면 됩니다.
 6. USB를 빼고 무선 AA 동글을 꽂아 Android Auto, 터치, Naver Map과 HUD를 확인하십시오.
+
+## 업데이트와 다시 설치
+
+이미 설치된 차에 USB를 꽂으면 첫 창에 설치된 버전이 나옵니다.
+- **USB가 더 새 버전일 때**: `CMU TUNE 0.2.0 is installed. This USB has 0.3.0.` 창이 뜹니다.
+  - 오른쪽 `UPDATE` → 확인 창 `UPDATE`를 누르면 업데이트하고 스스로 재시작합니다.
+  - v0.1.x로 설치한 차는 `CMU TUNE (an earlier version) is installed.`로 나옵니다. 같은 방법으로 업데이트하면 됩니다.
+- **같은 버전일 때**: 오른쪽 `REINSTALL`이 나옵니다. 무언가 이상할 때 다시 적용하는 용도입니다.
+- **USB가 더 오래된 버전일 때**: 경고 문구와 함께 `REMOVE`만 나옵니다.
+
+설치 직후처럼, 업데이트한 뒤 첫 부팅에서도 화면을 1분 그대로 두십시오.
 
 ## 제거
 
-1. USB를 꽂으면 `CMU TUNE is installed.` 창이 뜹니다.
-2. 오른쪽 `REMOVE`를 누르고, `Remove CMU TUNE?` 창에서 다시 `REMOVE`를 누르십시오.
+1. USB를 꽂으면 `CMU TUNE … is installed.` 창이 뜹니다.
+2. `REMOVE`(가운데, USB가 오래된 버전이면 오른쪽)를 누르고, `Remove CMU TUNE?` 창에서 다시 `REMOVE`를 누르십시오.
 3. `Removing CMU TUNE...` 뒤 CMU가 스스로 재시작합니다. 원래 파일로 돌아갑니다.
 
 ## MORE
@@ -55,7 +66,8 @@ CMU TUNE은 쓰지 않는 서비스(CD, DVD, TV, DAB, Sirius, Pandora, Stitcher,
 
 ## 알아 둘 점
 
-- 메뉴의 Pandora, Aha, Stitcher, SiriusXM, DAB, CD 항목은 남아 있지만 눌러도 반응하지 않습니다. 서비스를 끈 결과입니다. 항목 숨기기는 다음 작업입니다.
+- 엔터테인먼트 메뉴에서 Aha, Stitcher, Pandora, SiriusXM, DAB, CD, DVD, TV 항목이 사라집니다. FM/AM, 블루투스, USB, Android Auto, AUX는 그대로입니다.
+  - 차의 메뉴 화면 파일이 다른 도구로 바뀌어 있으면 숨기기만 건너뜁니다. 나머지는 그대로 설치됩니다. 화면 캐시 설정 파일도 마찬가지입니다.
 - 설치하면 부팅 기록(시간, 메모리)이 계속 쌓입니다. 정상 부팅 확인과 자동 복구에 쓰입니다. 부하는 부팅 후 몇 분 동안 1초마다 프로세스 목록을 읽는 정도입니다.
 - 터치 모드나 km/L 패치를 다시 설치해야 할 때는 **먼저 CMU TUNE을 제거하십시오.**
 - 기록을 보내 주실 때는 USB의 `cmutune-logs/` 폴더 전체와 `cmutune-touch-log.txt`를 주십시오.

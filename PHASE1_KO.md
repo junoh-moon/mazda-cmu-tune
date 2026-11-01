@@ -37,12 +37,13 @@
 | G1-1 | 한국에서 못 쓰는 서비스 중단 | **오프라인 구현과 정적 검증 완료**, 실차 미검증 | `profiles/phase1.json`, `tools/sm_optimize.py` |
 | G1-2 | 없는 하드웨어 서비스 중단 | TV, DVD, **CD(소유자 확인: CD 플레이어 없음)** 포함. 오프라인 구현과 정적 검증 완료 | 같음 |
 | G1-3 | 음성 명령 끄기 | 보류. natp → TTS → 문자/전화번호부 연쇄 의존 | - |
-| G1-4 | 로그 감소 | 대상 확인, 미구현 | §5 |
-| G1-5 | 브라우저 캐시 확대 | 대상 확인, 미구현 | §6 |
+| G1-4 | 로그 감소 | **보류**(2026-11-01). 시리얼 콘솔은 1단계에서 끔. 나머지는 이득이 작고(syslog-ng 부팅 3분간 CPU 약 5 s) mazda-aa-dr 진단 로그를 줄이며, `-vvv` 제거는 설치된 sm.conf 이전 판 처리가 먼저 필요 | §5 |
+| G1-5 | 브라우저 캐시 확대 | **구현**(v0.3.0, 선택 항목): `[Cache] Figure` 8000→16000 KB, `Document` 1000→2000 KB. 실차 미검증 | `patches/opera_cache.py` |
+| G1-1b | 꺼진 서비스의 메뉴 숨기기 | **구현**(v0.3.0, 선택 항목): `systemApp.js` `_buildEntertainmentDataList` 필터. 실차 미검증 | `patches/systemapp_hide_sources.py`, `tests/systemapp_hide_sources_test.js` |
 | G1-6 | 메시지 순서 버그 | **오프라인 구현과 테스트 통과**, 실차 미검증 | `patches/websockets_isstack.py`, `tests/websockets_isstack_test.js` |
 | G1-7 | 부팅 단축 | 측정 도구 미구현 | §7 |
 | G1-8 | 메모리 여유 확대 | 기준선 1회분 확보(여유 약 176 MB) | §1 |
-| G1-9 후보 | CPU 코어 재배치 | 근거 확인(§2), 미착수 | - |
+| G1-9 후보 | CPU 코어 재배치 | 근거 확인(§2). 부팅 3분간 CPU: Opera 21 s, ffxread01 11.5 s, VBS 9.2 s, **jciCARPLAY 9.0 s**, vim_app 8.1 s, natp 7.9 s. CarPlay 끄기는 소유자 판단으로 하지 않음(과함). 코어 이동만 후보 | - |
 
 ## 4. G1-1, G1-2: 서비스 비활성화
 
@@ -119,7 +120,7 @@
 ## 7. 측정과 실차 적용 (v0.1.2 실차 설치 확인, 2026-11-01)
 
 실차 절차: [FIELD_PHASE1_KO.md](FIELD_PHASE1_KO.md). 차에서는 USB를 꽂고 화면 버튼만 씁니다(`car/touch.sh`).
-- 호스트 fixture: 메뉴 엔진 82/82(busybox 81, 동시 수정 시험 1건은 sync 내장이라 생략), 터치 66/66(busybox 65, sleep 대역 시험 1건 생략), 릴리즈 빌드 21/21.
+- 호스트 fixture: 메뉴 엔진 95/95(busybox 94, 동시 수정 시험 1건은 sync 내장이라 생략), 터치 73/73(busybox 72, sleep 대역 시험 1건 생략), 메뉴 숨김 JS 12/12, 릴리즈 빌드 21/21.
 - **첫 실차 실행 (v0.1.2, 2026-11-01)**: 설치, mazda-aa-dr 재설치, 재시작, 화면 확인까지 모두 성공했습니다.
   - 다음 부팅에서 SM이 mazda-aa-dr의 trial 설정으로 떴고, 수집기도 실행됐습니다.
   - 부팅 1회씩 비교(참고용): MMUI 시작 24.2 → 22.0 s, aap_service 시작 59.5 → 47.8 s, 3분 시점 MemFree 145 → 246 MB, 태스크 1550 → 1334, 1분 부하 10.1 → 6.8.

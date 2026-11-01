@@ -34,11 +34,16 @@ sh tests/car_fixture_test.sh <차량 /jci/sm 폴더> <펌웨어 rootfs>
 
 `out/`에는 순정 파일에서 만든 결과물이 들어가므로 공유하지 마십시오.
 
-USB에 풀기만 하면 되는 ZIP은 `tools/make_release_zip.py`로 만듭니다(같은 인자, `--out cmutune-vX.Y.Z.zip`). 이 ZIP에도 순정 파일에서 만든 결과물이 들어 있으므로 **비공개 레포의 릴리즈에만** 올립니다. 이 레포를 공개로 바꾸려면 먼저 결과물을 차에서 직접 만들도록 바꿔야 합니다.
+USB에 풀기만 하면 되는 ZIP은 `tools/make_release_zip.py`로 만듭니다(같은 인자에 `--mx5dr-zip <mazda-aa-dr 릴리즈 ZIP>`, `--out cmutune-vX.Y.Z.zip`).
+- 차에서는 키보드를 쓰지 않습니다. USB를 꽂으면 뜨는 화면 버튼(`car/touch.sh`)만으로 측정, 1단계 켜기/끄기, 로그 저장, 재시작을 합니다.
+- 이 ZIP에도 순정 파일에서 만든 결과물이 들어 있으므로 **비공개 레포의 릴리즈에만** 올립니다. 이 레포를 공개로 바꾸려면 먼저 결과물을 차에서 직접 만들도록 바꿔야 합니다.
 
 ## mazda-aa-dr과 함께 쓰기
 
-[mazda-aa-dr](https://github.com/junoh-moon/mazda-aa-dr)은 순정 `sm.conf`의 해시를 고정해 둡니다. 그래서 이 도구로 1단계를 켜거나 끈 뒤에는 **반드시 mazda-aa-dr 메뉴 1(재설치)을 실행해** 새 기준선을 등록해야 합니다. 자세한 순서는 실차 절차 문서에 있습니다.
+[mazda-aa-dr](https://github.com/junoh-moon/mazda-aa-dr)은 순정 `sm.conf`의 해시를 고정해 둡니다. 그래서 1단계를 켜거나 끄면 mazda-aa-dr도 새 `sm.conf`로 다시 등록해야 합니다.
+- 릴리즈 USB에는 mazda-aa-dr 묶음이 함께 들어 있습니다. 1단계 버튼이 다시 등록까지 이어서 처리합니다.
+- 다시 등록에 실패하면 1단계를 되돌립니다.
+- mazda-aa-dr v1.0.2 ZIP은 `SHA256SUMS`에 들어 있는 `.up` 줄 때문에 자체 설치기의 경로 검사에서 실패합니다. 그래서 릴리즈 USB에서는 그 한 줄과 mazda-aa-dr의 진입 파일을 빼고, 나머지 파일은 해시를 대조해 그대로 넣습니다(`tools/make_release_zip.py`).
 
 ## 라이선스
 

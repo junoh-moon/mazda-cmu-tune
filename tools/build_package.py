@@ -58,7 +58,7 @@ def main():
     run(['sh', '-n', st_dst])
     rows.append(('profiler', '/jci/scripts/stage_1.sh', md5(st_src), md5(st_dst), 'stage_1.sh'))
 
-    for f in ('menu', 'lib.sh', 'profiler.sh', 'boot.sh'):
+    for f in ('menu', 'lib.sh', 'profiler.sh', 'boot.sh', 'touch.sh'):
         shutil.copyfile(os.path.join(REPO, 'car', f), os.path.join(out, f))
         run(['sh', '-n', os.path.join(out, f)])
     with open(os.path.join(out, 'manifest.txt'), 'w') as m:

@@ -116,9 +116,9 @@
   - `[User Prefs] Video RAM Limit=98304`
 - Miatafy가 말한 "캐시 확대"는 `[Cache]` 값을 올리는 것으로 추정됩니다. 값은 G1-1로 확보할 메모리를 측정한 뒤 정합니다.
 
-## 7. 측정과 실차 적용 계획 (패키지 구현 완료, 실차 미실행)
+## 7. 측정과 실차 적용 계획 (터치 USB 구현 완료, 실차 미실행)
 
-실차 절차: [FIELD_PHASE1_KO.md](FIELD_PHASE1_KO.md) (USB 메뉴 `out/cmutune`, 호스트 fixture 53/53 통과).
+실차 절차: [FIELD_PHASE1_KO.md](FIELD_PHASE1_KO.md). 차에서는 USB를 꽂고 화면 버튼만 씁니다(`car/touch.sh`). 호스트 fixture: 메뉴 엔진 53/53, 터치 26/26 통과.
 
 - **측정 도구**: Miatafy 방식과 같은 경량 프로파일러를 만듭니다.
   - 부팅마다 `/proc/uptime` 기준 시각을 기록합니다: MMUI 시작, 터치 입력 가능, aap_service 시작, AA 세션 시작.

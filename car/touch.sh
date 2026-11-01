@@ -4,10 +4,17 @@
 # inserted. Every choice is a jci-dialog button; each action feeds the cmu-tune menu's own lines
 # to its stdin, so there is one implementation of every change. Nothing changes before a press.
 #
+# The screen speaks only of CMU TUNE being installed or not (INSTALL / REMOVE); the parts behind
+# it stay out of sight: install = profiler on (it confirms the first boot and drives the
+# automatic rollback) + phase 1 on; remove = phase 1 off + profiler off. Both restart the CMU
+# without asking; the restart never waits for a measurement.
+#
 # The release stick also carries the mazda-aa-dr bundle at its root (its own entry file left
-# out, so this is the only entry). Turning phase 1 on/off changes sm.conf, which mazda-aa-dr
-# pins; this script therefore re-registers mazda-aa-dr (its trial menu 1) right after, and
-# undoes a phase 1 change when that fails, so the two tools never disagree.
+# out, so this is the only entry). Phase 1 changes sm.conf, which mazda-aa-dr pins; this script
+# therefore re-registers the mazda-aa-dr installed on the car right after (its
+# tools/rebaseline.sh, mazda-aa-dr docs/INTEROP_KO.md contract 1), and undoes the change when
+# that fails, so the two tools never disagree. A car copy older than rebaseline.sh is updated
+# from this USB as part of INSTALL / REMOVE (its trial menu 1); nothing else of mazda-aa-dr is used.
 #
 # Button rule (same as mazda-aa-dr): in two-button dialogs the LEFT button is always the safe one.
 HERE=$(CDPATH= cd -P -- "$(dirname -- "$0")" && pwd -P) || exit 1
@@ -18,13 +25,17 @@ TITLE='CMU TUNE'
 DIALOG=${CMUTUNE_DIALOG:-$ROOT/jci/tools/jci-dialog}
 LOG=$USB/cmutune-touch-log.txt
 OUT=$ROOT/tmp/cmutune-touch.$$.out
-WAIT_MAX=${CMUTUNE_WAIT_MAX:-420}   # give up waiting for the boot log at this uptime
 answer=0
 
 [ -n "$ROOT" ] || mount -o rw,remount "$USB" 2>/dev/null || :
 log_line() { printf '%s\n' "$1" >> "$LOG" 2>/dev/null || :; }
-log_block() { { printf '== %s\n' "$1"; cat "$2"; } >> "$LOG" 2>/dev/null || :; }
+log_block() { { printf '== %s\n' "$1"; awk 1 "$2"; } >> "$LOG" 2>/dev/null || :; }   # awk 1: end with a newline
 [ -x "$DIALOG" ] || { log_line 'touch: jci-dialog missing; nothing changed'; exit 1; }
+
+# One screen at a time: a second start (e.g. a copied "._" twin of the entry file) leaves quietly.
+# flock is atomic and the kernel drops it when the holder exits, so a lock never goes stale.
+exec 8> "$ROOT/tmp/cmutune-touch.lock" || exit 1
+flock -n 8 || { log_line 'touch: already running; second start ignored'; exit 0; }
 
 dismiss() { killall -q jci-dialog 2>/dev/null || :; }
 show_progress() {
@@ -32,26 +43,31 @@ show_progress() {
     "$DIALOG" --info --title="$TITLE" --text="$1" --no-cancel >/dev/null 2>&1 &
 }
 ask_two() {   # left returns 0 (safe), right returns 1
-    dismiss; answer=0
+    dismiss; answer=0; shown=$(uptime_s)
     "$DIALOG" --confirm --title="$TITLE" --text="$1" --ok-label="$2" --cancel-label="$3" >/dev/null 2>&1 || answer=$?
     screen_ok
     return "$answer"
 }
 ask_three() { # 0 / 1 / 2 left to right; only navigates or leads to a two-button confirm
-    dismiss; answer=0
+    dismiss; answer=0; shown=$(uptime_s)
     "$DIALOG" --3-button-dialog --title="$TITLE" --text="$1" --ok-label="$2" --cancel-label="$3" \
         --button3-label="$4" >/dev/null 2>&1 || answer=$?
     screen_ok
     return "$answer"
 }
-note() { ask_two "$1" OK CLOSE || :; }
+note() { ask_two "$1" CLOSE OK || :; }   # either button just closes
 
-# A press of the right or middle button can only come from a person looking at a working
-# screen (an error return could look like the left button's 0), so it confirms phase 1 once.
+# Any press confirms the first boot after INSTALL once: the right or middle button can only come
+# from a person looking at a working screen; the left one counts only if the dialog stayed up for
+# 2 s or more (a failing jci-dialog returns at once and could look like the left button's 0).
 confirmed=no
 screen_ok() {
     [ "$confirmed" = no ] || return 0
-    case "$answer" in 1|2) ;; *) return 0;; esac
+    case "$answer" in
+        1|2) ;;
+        0) [ $(( $(uptime_s) - ${shown:-0} )) -ge 2 ] || return 0;;
+        *) return 0;;
+    esac
     confirmed=yes
     [ -f "$BASE/probation" ] || return 0
     run_menu 7 || :
@@ -63,41 +79,106 @@ run_menu() {  # feed cmu-tune menu lines; a trailing 0 exits the menu
     log_block "menu $* exit=$menu_rc" "$OUT"
     return "$menu_rc"
 }
+MX5=$ROOT/data_persist/mx5-aa-dr
+REBASE=$MX5/tools/rebaseline.sh
 mx5dr_present() { [ -f "$USB/trial" ] && [ -f "$USB/touch.sh" ]; }
-mx5dr_installed() { [ -f "$ROOT/data_persist/mx5-aa-dr/installed.txt" ]; }
+mx5dr_installed() { [ -f "$MX5/installed.txt" ]; }
+car_version() { sed -n 's/^version=//p' "$MX5/installed.txt" 2>/dev/null | head -n 1; }
+usb_version() { mx5dr_present && head -n 1 "$USB/bundle-version" 2>/dev/null; }
+# ver_lt A B: A is older than B. X.Y.Z, and X.Y.Z-tag.N is older than X.Y.Z; exit 2 on a non-version.
+ver_lt() {
+    awk -v a="$1" -v b="$2" 'function k(v,  p, n) {
+            if (v !~ /^[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z]+\.[0-9]+)?$/) return ""
+            n = split(v, p, /[.-]/)
+            return sprintf("%09d%09d%09d", p[1], p[2], p[3]) (n > 3 ? sprintf("0%09d", p[5]) : "1000000000")
+        }
+        BEGIN { x = k(a); y = k(b); if (x == "" || y == "") exit 2; exit !(x "" < y "") }'
+}
+# this USB carries a newer mazda-aa-dr than the car (a car copy without version= is older)
+usb_newer() {
+    u=$(usb_version); [ -n "$u" ] || return 1
+    c=$(car_version); ver_lt "${c:-0.0.0}" "$u"
+}
+# this USB carries an older mazda-aa-dr than the car (no bundle-version: older than any version=)
+usb_older() {
+    c=$(car_version); [ -n "$c" ] || return 1
+    u=$(usb_version); [ -n "$u" ] || return 0
+    ver_lt "$u" "$c"
+}
 run_trial() {
     trial_rc=0
     printf '%s\n' "$@" | sh "$USB/trial" > "$OUT" 2>&1 || trial_rc=$?
     log_block "mx5dr trial $* exit=$trial_rc" "$OUT"
     return "$trial_rc"
 }
-
-# Re-register mazda-aa-dr against the current sm.conf (its own installer, menu 1).
-# SUM_REG: sm files at the last successful registration (assumed registered at start);
-# SUM_TRIED: sm files at the last attempt; REG_FAILED: that attempt failed (a failed install
-# may leave its registration half updated).
-mx5dr_rebaseline() {
-    mx5dr_installed || return 0
-    SUM_TRIED=$(sm_sum); REG_FAILED=1
-    mx5dr_present || return 1
-    show_progress 'Updating MX5 AA DR for the new settings.\n\nKeep the engine running and the USB connected.'
-    run_trial 1 0 && grep -q '^Installation finished' "$OUT" || return 1
-    SUM_REG=$SUM_TRIED; REG_FAILED=0
+# sh rebaseline.sh [--check]: reg_rc and reg_res (its last stdout line without "result=")
+reg_call() {
+    reg_rc=0; t0=$(uptime_s)
+    sh "$REBASE" "$@" < /dev/null > "$OUT" 2> "$OUT.err" || reg_rc=$?
+    reg_res=$(tail -n 1 "$OUT")
+    case "$reg_res" in result=*) reg_res=${reg_res#result=};; *) reg_res="no-result:$reg_res";; esac
+    log_block "mx5dr rebaseline $* exit=$reg_rc uptime=$t0-$(uptime_s)" "$OUT"
+    log_block "mx5dr rebaseline $* stderr" "$OUT.err"
+    rm -f "$OUT.err"
 }
 
-# Safety net before a restart and at exit: if the sm files changed since the last attempt and
-# the registration is not known to match them, register again (never repeats an identical try).
-ensure_registered() {
+# Re-register the car's mazda-aa-dr against the current sm files. REG_WHY says why not:
+# legacy (no rebaseline.sh), unsupported_policy (not ours to update), or rebaseline's result.
+FAILED_SUM=; REG_TOUCHED=0   # REG_TOUCHED: a registration ran (a partial one may have moved pins)
+mx5dr_rebaseline() {
+    REG_WHY=
     mx5dr_installed || return 0
+    if [ ! -f "$REBASE" ]; then REG_WHY=legacy; FAILED_SUM=$(sm_sum); return 1; fi
+    REG_TOUCHED=1
+    reg_call
+    if [ "$reg_rc:$reg_res" = 0:done ]; then FAILED_SUM=; return 0; fi
+    case "$reg_rc:$reg_res" in
+        1:precheck_failed:unsupported_policy) REG_WHY=unsupported_policy; return 1;;
+    esac
+    REG_WHY=$reg_res; FAILED_SUM=$(sm_sum)
+    return 1
+}
+# After the files went back: register again only where mazda-aa-dr says it no longer matches.
+mx5dr_align() {
+    REG_WHY=
+    mx5dr_installed || return 0
+    if [ ! -f "$REBASE" ]; then REG_WHY=legacy; return 1; fi
+    reg_call --check
+    case "$reg_rc:$reg_res" in
+        0:match|1:unknown:unsupported_policy) return 0;;
+        4:*) mx5dr_rebaseline; return;;
+    esac
+    REG_WHY=$reg_res
+    return 1
+}
+reg_msg() {
+    case "$REG_WHY" in
+        legacy) printf '%s' 'MX5 AA DR on this car is too old to\nfollow the change and stays off.\nUpdate it: MX5 AA DR, MORE, REINSTALL.';;
+        update_failed) printf '%s' 'MX5 AA DR could not be updated.';;
+        tripped:*) printf '%s' "MX5 AA DR had stopped itself\n(${REG_WHY#tripped:}). It stays off until you\nREINSTALL it (MX5 AA DR, then MORE).";;
+        partial:*) printf '%s' "MX5 AA DR update stopped half way\n(${REG_WHY#partial:}). It stays off until you\nREINSTALL it (MX5 AA DR, then MORE).";;
+        *:runtime_disabled) printf '%s' 'MX5 AA DR is set to stay off at the\nnext start. REINSTALL it from its\nscreen to turn it on.';;
+        precheck_failed:locked) printf '%s' 'Another installer was busy, so\nMX5 AA DR was not updated.';;
+        *) printf '%s' "MX5 AA DR could not be updated\n(${REG_WHY:-unknown}).";;
+    esac
+}
+
+# Safety net before a restart and at exit: if this session changed the sm files or ran a
+# registration, and the car's mazda-aa-dr says it does not match the files now, register again
+# (a failure already shown for these same files is not retried).
+ensure_registered() {
+    mx5dr_installed && [ -f "$REBASE" ] || return 0
     cur=$(sm_sum)
-    [ "$cur" != "$SUM_TRIED" ] || return 0
-    [ "$REG_FAILED" = 1 ] || [ "$cur" != "$SUM_REG" ] || return 0
+    [ "$cur" != "$START_SUM" ] || [ "$REG_TOUCHED" = 1 ] || return 0
+    [ "$cur" != "$FAILED_SUM" ] || return 0
+    reg_call --check
+    [ "$reg_rc" = 4 ] || return 0
     log_line 'safety net: registering MX5 AA DR against the current files'
     if mx5dr_rebaseline; then
         note 'MX5 AA DR was updated for the\nfiles now in place.'
     else
-        log_line 'safety net: MX5 AA DR registration failed'
-        note 'MX5 AA DR could not be updated and\nstays off until you REINSTALL it\nfrom its own screen.\n\nSee cmutune-touch-log.txt.'
+        log_line "safety net: MX5 AA DR registration failed ($REG_WHY)"
+        note "$(reg_msg)\n\nSee cmutune-touch-log.txt."
     fi
 }
 
@@ -108,132 +189,57 @@ state() { run_menu >/dev/null 2>&1; awk -v k="$1" 'index($0, k)==1 {sub(/^[^:]*:
 field() { echo "$1" | awk '{print $1}'; }
 
 uptime_s() { cut -d' ' -f1 "$ROOT/proc/uptime" | cut -d. -f1; }
-boot_logged() {   # this boot's profiler file exists
-    b=$(cut -c1-8 "$ROOT/proc/sys/kernel/random/boot_id" 2>/dev/null)
-    ls "$BASE"/logs/boot-*-"$b".txt >/dev/null 2>&1
+# Update the car's mazda-aa-dr from this USB (trial menu 1, which also registers the current sm
+# files). 0 = the installer succeeded, the car records this USB's version and the new
+# rebaseline.sh --check says the files match.
+mx5dr_update() {
+    REG_TOUCHED=1
+    if run_trial 1 0 && [ -f "$REBASE" ] && [ "$(car_version)" = "$(usb_version)" ]; then
+        reg_call --check
+        if [ "$reg_rc:$reg_res" = 0:match ]; then log_line "mx5dr: updated to $(car_version)"; return 0; fi
+    fi
+    REG_WHY=update_failed; FAILED_SUM=$(sm_sum)   # shown by the caller; the safety net skips it
+    return 1
 }
+# yes when the car's mazda-aa-dr predates rebaseline.sh and this USB can update it
+mx5dr_needs_update() { mx5dr_installed && [ ! -f "$REBASE" ] && mx5dr_present && usb_newer; }
 
-# While measuring, wait until this boot's profiler file exists (written about 180 s after power-on).
-wait_boot_log() {
-    [ "$(field "$(state 'profiler  :')")" = on ] || return 0
-    rounds=$(( (WAIT_MAX - $(uptime_s)) / 10 + 1 ))   # also bounds the loop if uptime stalled
-    while ! boot_logged && [ "$(uptime_s)" -lt "$WAIT_MAX" ] && [ "$rounds" -gt 0 ]; do
-        left=$((185 - $(uptime_s))); [ "$left" -ge 10 ] || left=10
-        show_progress "Saving this boot's measurement first.\n\nAbout $left s left. Keep the engine running."
-        sleep 10
-        rounds=$((rounds - 1))
-    done
-    boot_logged || log_line 'wait: boot log still missing at the wait limit'
+# A screen that changes nothing, with the MX5 AA DR screen one press away.
+mx5dr_screen() {
+    answer=0
+    ask_two "$1" CLOSE 'MX5 AA DR' || answer=$?
+    [ "$answer" = 1 ] && do_mx5dr
 }
 
 do_restart() {
-    wait_boot_log
     ensure_registered
-    show_progress 'Restarting the CMU.\n\nKeep the engine running.'
+    log_line "restart: requested uptime=$(uptime_s) boot=$(cut -c1-8 "$ROOT/proc/sys/kernel/random/boot_id" 2>/dev/null)"
     sync
-    if mx5dr_present; then
-        run_trial 5 || note 'Restart was not requested.\n\nSee cmutune-touch-log.txt on the USB.'
-    elif [ -z "$ROOT" ]; then
-        /sbin/reboot
-    else
+    if [ -n "$ROOT" ]; then
         log_line 'fixture: reboot skipped'
+    elif ! /sbin/reboot; then
+        note 'The CMU did not restart.\n\nLogs: cmutune-touch-log.txt'
     fi
 }
 
-offer_restart() {
-    answer=0
-    ask_two "$1\n\nRestart the CMU now?\nKeep the engine running." LATER RESTART || answer=$?
-    [ "$answer" = 1 ] && do_restart
-}
-
-do_measure_on() {
-    answer=0
-    ask_two 'Start measuring boot time and memory?\n\nNothing else changes.' CANCEL START || answer=$?
-    [ "$answer" = 1 ] || return 0
-    if run_menu 1 && grep -q '^Profiler on' "$OUT"; then
-        offer_restart 'Measuring from the next boot.'
-    else
-        note 'Could not turn measuring on.\n\nNothing changed. See cmutune-touch-log.txt.'
-    fi
-}
-
-do_measure_off() {
-    answer=0
-    ask_two 'Stop measuring?\n\nSaved logs are kept.' CANCEL STOP || answer=$?
-    [ "$answer" = 1 ] || return 0
-    if run_menu 2 && grep -q '^Profiler off' "$OUT"; then note 'Measuring is off.'
-    else note 'Could not stop measuring.\n\nTurn phase 1 off first.'; fi
-}
-
-# Every result below is checked against the files (menu state), never inferred from the
-# menu's messages; mazda-aa-dr is re-registered whenever sm.conf or sm_WCP.conf changed.
-do_phase1_on() {
-    answer=0
-    ask_two 'Turn phase 1 on?\n\nUnused services off (CD, DVD, TV, DAB,\nSirius, Pandora, Stitcher, Aha).' CANCEL 'TURN ON' || answer=$?
-    [ "$answer" = 1 ] || return 0
-    show_progress 'Turning phase 1 on.\n\nKeep the engine running and the USB connected.'
-    before=$(sm_sum)
-    ok3=no; run_menu 3 && grep -q '^Phase 1 on' "$OUT" && ok3=yes
-    p1=$(state 'phase1    :')
-    if [ "$p1" = off ] && [ "$(sm_sum)" = "$before" ]; then
-        note 'Phase 1 was not turned on.\n\nNothing changed. See cmutune-touch-log.txt.'
-        return 0
-    fi
-    # success needs both: the menu finished the whole change and the files say on
-    if [ "$p1" != on ] || [ "$ok3" != yes ]; then
-        log_line "phase1 on: ended '$p1'"
-        do_restore "Phase 1 did not finish ('$p1')."
-        return 0
-    fi
-    if mx5dr_rebaseline; then
-        offer_restart 'Phase 1 is on.'
-        return 0
-    fi
-    # Back to the original files; a failed mazda-aa-dr install may have left its registration
-    # half updated, so it is registered again against them.
-    run_menu 4 || :
-    p1=$(state 'phase1    :')
-    if [ "$p1" != off ]; then
-        log_line "phase1 on: revert after mx5dr failure ended '$p1'"
-        do_restore "MX5 AA DR could not be updated and\nphase 1 could not be turned back off."
-    elif mx5dr_rebaseline; then
-        note 'MX5 AA DR could not be updated,\nso phase 1 was turned back off.\n\nSee cmutune-touch-log.txt.'
-    else
-        note 'Phase 1 was turned back off, but\nMX5 AA DR could not be updated and\nstays off until you REINSTALL it.\n\nSee cmutune-touch-log.txt.'
-    fi
-}
-
-do_phase1_off() {
-    answer=0
-    ask_two 'Turn phase 1 off?\n\nOriginal files come back.' CANCEL 'TURN OFF' || answer=$?
-    [ "$answer" = 1 ] || return 0
-    phase1_off_now 'Phase 1 is off.'
-}
-
-# Turn phase 1 off (also from mixed), re-register mazda-aa-dr if the files changed or $2=always.
-phase1_off_now() {
-    show_progress 'Putting the original files back.\n\nKeep the engine running and the USB connected.'
+# Back to the original files (phase 1 off, mazda-aa-dr following them, profiler off, rollback
+# records exported and archived). $1=update: update an old mazda-aa-dr from this USB for it.
+# 0 = done; 1 = not all back (files mixed or profiler still on); 2 = files back but mazda-aa-dr
+# not following (REG_WHY).
+to_original() {
     before=$(sm_sum)
     run_menu 4 || :
     p1=$(state 'phase1    :')
-    reg=ok
-    if [ "$(sm_sum)" != "$before" ] || [ "${2:-}" = always ]; then mx5dr_rebaseline || reg=failed; fi
-    if [ "$p1" != off ]; then
-        note "Original files are not all back ('$p1').\n\nTry again from the CMU TUNE screen.\nSee cmutune-touch-log.txt."
-    elif [ "$reg" = ok ]; then
-        archive_rollbacks
-        offer_restart "$1"
-    else
-        offer_restart "$1 MX5 AA DR could not\nbe updated and stays off until you\nREINSTALL it from its own screen."
+    if [ "$p1" != off ]; then log_line "original: phase1 '$p1'"; return 1; fi
+    reg=0
+    if [ "${1:-}" = update ] && mx5dr_needs_update; then mx5dr_update || reg=2
+    elif [ "$(sm_sum)" != "$before" ] || [ "${1:-}" = always ]; then mx5dr_align || reg=2
     fi
-}
-
-# An earlier run stopped half way (mixed): offer to put the original files back.
-do_restore() {
-    answer=0
-    ask_two "$1\n\nRESTORE puts the original files back\nand updates MX5 AA DR." LATER RESTORE || answer=$?
-    [ "$answer" = 1 ] || return 0
-    phase1_off_now 'Original files are back.' always
+    archive_rollbacks
+    if ! run_menu 2 || [ "$(field "$(state 'profiler  :')")" != off ]; then
+        log_line 'original: profiler not turned off'; return 1
+    fi
+    return "$reg"
 }
 
 # Rollback records are exported to the USB, then moved aside so the notice shows once.
@@ -243,77 +249,189 @@ archive_rollbacks() {
     mkdir -p "$BASE/logs/seen" 2>/dev/null && mv "$BASE"/logs/rollback-*.txt "$BASE/logs/seen/" 2>/dev/null
 }
 
-# After an automatic rollback sm.conf is original again, so mazda-aa-dr needs re-registering.
-# If the rollback could not finish (phase 1 still on), the original files are put back first.
-do_after_rollback() {
-    if [ "$1" != off ]; then
-        do_restore "Automatic rollback did not finish\n(phase 1 is '$1')."
-        return 0
+# Before anything changes: can the car's mazda-aa-dr follow the change? Sets UPD=yes when this
+# USB has to update it first. 1 = refused (a screen was shown, nothing changed).
+install_ready() {
+    UPD=no
+    mx5dr_installed || return 0
+    if [ ! -f "$REBASE" ]; then
+        if mx5dr_needs_update; then UPD=yes; return 0; fi
+        note 'MX5 AA DR on this car is too old\nfor CMU TUNE. Use a CMU TUNE USB\nthat carries MX5 AA DR 1.0.4 or newer.\n\nCMU TUNE changes nothing.'
+        return 1
     fi
-    answer=0
-    ask_two 'Phase 1 was rolled back automatically\n(the screen did not come up twice).\n\nUpdate MX5 AA DR and save logs?' LATER UPDATE || answer=$?
-    [ "$answer" = 1 ] || return 0
-    if mx5dr_rebaseline; then
-        archive_rollbacks
-        offer_restart 'MX5 AA DR updated. Logs saved.'
-    else
-        run_menu 5 || :
-        note 'MX5 AA DR could not be updated.\n\nSee cmutune-touch-log.txt.'
-    fi
+    reg_call --check
+    case "$reg_rc:$reg_res" in
+        0:match|4:mismatch:*|1:unknown:unsupported_policy) return 0;;
+        2:*) mx5dr_screen 'MX5 AA DR stopped itself earlier.\nReinstall it first, then install\nCMU TUNE.';;
+        *:unknown:runtime_disabled) mx5dr_screen 'MX5 AA DR is set to stay off at the\nnext start. Reinstall it first, then\ninstall CMU TUNE.';;
+        *) mx5dr_screen "MX5 AA DR is not ready ($reg_res).\nCMU TUNE changes nothing.";;
+    esac
+    return 1
 }
 
+# Install failed after something changed: everything goes back, then one screen says so.
+install_failed() {
+    to_original; rc=$?
+    case "$rc" in
+        0) note 'Install did not finish.\nNothing was changed.\n\nLogs: cmutune-touch-log.txt';;
+        1) do_fix;;
+        *) note "Install did not finish.\nCMU TUNE changed nothing.\n\n$(reg_msg)\n\nLogs: cmutune-touch-log.txt";;
+    esac
+}
+
+do_install() {
+    install_ready || return 0
+    extra=; [ "$UPD" = yes ] && extra="\nMX5 AA DR is updated to $(usb_version) too."
+    answer=0
+    ask_two "Install CMU TUNE?\n\nThe CMU restarts when done.\nStay parked, engine running.$extra" CANCEL INSTALL || answer=$?
+    [ "$answer" = 1 ] || return 0
+    show_progress 'Installing CMU TUNE...\n\nAbout 1 minute. Do not remove the\nUSB.'
+    if [ "$UPD" = yes ] && ! mx5dr_update; then
+        note "Install did not finish.\nCMU TUNE changed nothing.\n\n$(reg_msg)\n\nLogs: cmutune-touch-log.txt"
+        return 0
+    fi
+    prof_was=$(field "$(state 'profiler  :')")
+    if [ "$prof_was" != on ] && ! { run_menu 1 && grep -q '^Profiler on' "$OUT"; }; then
+        [ "$(field "$(state 'profiler  :')")" = off ] || run_menu 2 || :
+        note 'Install did not finish.\nNothing was changed.\n\nLogs: cmutune-touch-log.txt'
+        return 0
+    fi
+    before=$(sm_sum)
+    ok3=no; run_menu 3 && grep -q '^Phase 1 on' "$OUT" && ok3=yes
+    p1=$(state 'phase1    :')
+    # success needs both: the menu finished the whole change and the files say on
+    if [ "$p1" != on ] || [ "$ok3" != yes ]; then
+        log_line "install: phase1 ended '$p1'"
+        install_failed
+        return 0
+    fi
+    if mx5dr_rebaseline; then :
+    elif [ "$REG_WHY" = unsupported_policy ]; then
+        note 'Installed.\n\nMX5 AA DR is not a permanent install\nand was not updated for CMU TUNE.'
+    else
+        log_line "install: MX5 AA DR did not follow ($REG_WHY)"
+        install_failed
+        return 0
+    fi
+    show_progress 'Installed. Restarting the CMU...'
+    do_restart
+}
+
+do_remove() {
+    extra=; mx5dr_needs_update && extra="\nMX5 AA DR is updated to $(usb_version) too."
+    answer=0
+    ask_two "Remove CMU TUNE?\n\nOriginal files come back.\nThe CMU restarts when done.$extra" CANCEL REMOVE || answer=$?
+    [ "$answer" = 1 ] || return 0
+    show_progress 'Removing CMU TUNE...'
+    to_original update; rc=$?
+    case "$rc" in
+        1) do_fix; return 0;;
+        2) note "Removed.\n\n$(reg_msg)";;
+    esac
+    show_progress 'Removed. Restarting the CMU...'
+    do_restart
+}
+
+# An earlier install or removal stopped half way (or an automatic rollback could not finish).
+do_fix() {
+    answer=0
+    ask_two 'The last install or removal did not\nfinish.\n\nFIX puts the original files back.' LATER FIX || answer=$?
+    [ "$answer" = 1 ] || return 0
+    show_progress 'Putting the original files back...'
+    to_original always; rc=$?
+    case "$rc" in
+        1) note 'Fix did not finish.\n\nLogs: cmutune-touch-log.txt'; return 0;;
+        2) note "Original files are back.\n\n$(reg_msg)";;
+    esac
+    show_progress 'Fixed. Restarting the CMU...'
+    do_restart
+}
+
+# The automatic rollback finished (files original): tidy up behind the scenes, then say it once.
+after_rollback() {
+    show_progress 'Saving logs to the USB...'
+    reg=ok; mx5dr_align || reg=failed
+    if ! run_menu 2 || [ "$(field "$(state 'profiler  :')")" != off ]; then
+        log_line 'after rollback: profiler not turned off'
+        do_fix
+        return 0
+    fi
+    archive_rollbacks
+    msg='CMU TUNE was removed automatically:\nthe screen did not start twice.\n\nOriginal files are back. Logs were\nsaved to this USB.'
+    if [ "$reg" = ok ]; then note "$msg"; else mx5dr_screen "$msg\n\n$(reg_msg)"; fi
+}
+
+boot_logged() {   # this boot's profiler file is published
+    b=$(cut -c1-8 "$ROOT/proc/sys/kernel/random/boot_id" 2>/dev/null)
+    ls "$BASE"/logs/boot-*-"$b".txt >/dev/null 2>&1
+}
+# The profiler of this boot is still writing its record (published about 180 s after power-on).
+# Only a running profiler counts, so a profiler turned on this boot never makes anyone wait.
+boot_log_pending() { ls "$ROOT"/tmp/cmutune-profile.* >/dev/null 2>&1 && ! boot_logged; }
+
 do_save() {
-    wait_boot_log
-    show_progress 'Saving logs to the USB.'
-    if run_menu 5 && grep -q '^Copied' "$OUT"; then note "$(grep '^Copied' "$OUT")\n\nFolder: cmutune-logs"
-    else note 'Saving logs failed.\n\nSee cmutune-touch-log.txt.'; fi
+    n=0
+    while boot_log_pending && [ "$n" -lt 30 ] && [ "$(uptime_s)" -lt 400 ]; do
+        left=$((185 - $(uptime_s))); [ "$left" -ge 10 ] || left=10
+        show_progress "Saving logs to the USB...\n\nAbout $left s."
+        sleep 10; n=$((n + 1))
+    done
+    show_progress 'Saving logs to the USB...'
+    if run_menu 5 && grep -q 'Copied [0-9]* logs to USB' "$OUT"; then note 'Logs saved to the USB.\nFolder: cmutune-logs'
+    else note 'Saving logs did not finish.\n\nLogs: cmutune-touch-log.txt'; fi
 }
 
 do_mx5dr() {
     mx5dr_present || { note 'MX5 AA DR is not on this USB.'; return 0; }
+    if mx5dr_installed && usb_older; then
+        u=$(usb_version); answer=0
+        ask_two "This USB has an older MX5 AA DR\n(${u:-before 1.0.4}) than the car ($(car_version)).\nReinstalling from it goes back.\n\nOpen it anyway?" CANCEL OPEN || answer=$?
+        [ "$answer" = 1 ] || return 0
+    fi
     dismiss
     sh "$USB/touch.sh"
 }
 
+do_more() {
+    ask_three 'More' BACK 'SAVE LOGS' 'MX5 AA DR' || :
+    case "$answer" in 0) return 1;; 1) do_save;; 2) do_mx5dr;; esac
+    return 0
+}
+
 main_menu() {
     run_menu >/dev/null 2>&1
-    fw=$(state 'firmware  :'); prof=$(field "$(state 'profiler  :')"); p1=$(state 'phase1    :')
-    nlogs=$(ls -1 "$BASE"/logs/boot-*.txt 2>/dev/null | wc -l)
+    fw=$(state 'firmware  :'); p1=$(state 'phase1    :')
     if [ "$fw" != ok ]; then
-        note 'This CMU is not NA 74.00.324A.\n\nCMU TUNE changes nothing here.'
-        mx5dr_present && do_mx5dr
+        mx5dr_screen 'This CMU version is not supported.\nCMU TUNE changes nothing.'
         return 0
     fi
-    case "$p1" in
-        on|off) ;;
-        mixed) do_restore 'An earlier phase 1 change did not finish.'; return 0;;
-        *) note "Phase 1 files are '$p1'.\n(changed by another tool)\n\nCMU TUNE changes nothing."; return 0;;
+    prof=$(field "$(state 'profiler  :')")
+    case "$p1:$prof" in
+        on:*|off:off) ;;
+        off:*) if ls "$BASE"/logs/rollback-*.txt >/dev/null 2>&1; then :; else do_fix; return 0; fi;;
+        mixed:*) do_fix; return 0;;
+        *) note 'Another tool changed the files\nCMU TUNE needs.\nCMU TUNE changes nothing.'; return 0;;
     esac
-    if ls "$BASE"/logs/rollback-*.txt >/dev/null 2>&1; then do_after_rollback "$p1"; return 0; fi
-    info="Phase 1: $p1   Measuring: $prof\nBoot logs: $nlogs   Uptime: $(uptime_s) s"
-    if [ "$prof" != on ]; then
-        ask_three "$info\n\nChoose an action." 'MX5 AA DR' 'SAVE LOGS' MEASURE || :
-        case "$answer" in 0) do_mx5dr;; 1) do_save;; 2) do_measure_on;; esac
+    if ls "$BASE"/logs/rollback-*.txt >/dev/null 2>&1; then
+        if [ "$p1" = off ]; then after_rollback; else do_fix; fi
         return 0
     fi
-    ask_three "$info\n\nRESTART waits until this boot is saved." 'MX5 AA DR' MORE RESTART || :
-    case "$answer" in
-        0) do_mx5dr ;;
-        2) do_restart ;;
-        1)
-            if [ "$p1" = off ]; then
-                ask_three 'More actions.' 'STOP MEASURING' 'SAVE LOGS' 'PHASE 1 ON' || :
-                case "$answer" in 0) do_measure_off;; 1) do_save;; 2) do_phase1_on;; esac
-            else
-                ask_three 'More actions.' 'SAVE LOGS' 'CLOSE' 'PHASE 1 OFF' || :
-                case "$answer" in 0) do_save;; 2) do_phase1_off;; esac
-            fi
-            ;;
-    esac
+    rounds=0
+    while [ "$rounds" -lt 5 ]; do   # BACK from MORE returns here; bounded in case dialogs fail
+        rounds=$((rounds + 1))
+        answer=0
+        if [ "$p1" = off ]; then
+            ask_two 'CMU TUNE is not installed.\n\nINSTALL turns off unused services\n(CD, DVD, TV, DAB, Sirius, Pandora,\nStitcher, Aha) for a faster screen.' MORE INSTALL || :
+            case "$answer" in 1) do_install; return 0;; 0) do_more || continue; return 0;; *) return 0;; esac
+        else
+            ask_two 'CMU TUNE is installed.' MORE REMOVE || :
+            case "$answer" in 1) do_remove; return 0;; 0) do_more || continue; return 0;; *) return 0;; esac
+        fi
+    done
 }
 
 log_line "touch: started $(date 2>/dev/null) uptime=$(uptime_s)"
-SUM_REG=$(sm_sum); SUM_TRIED=$SUM_REG; REG_FAILED=0
+START_SUM=$(sm_sum)
 main_menu
 ensure_registered
 dismiss   # never leave a progress window behind

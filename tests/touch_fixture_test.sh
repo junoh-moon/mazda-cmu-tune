@@ -1,6 +1,7 @@
 #!/bin/sh
 # Host fixture test for the touch front end (car/touch.sh) and the USB entry name.
-# A stub jci-dialog answers from a script; a stub mazda-aa-dr (trial, touch.sh) records calls.
+# A stub jci-dialog answers from a script; stub mazda-aa-dr parts (USB trial and touch.sh, the
+# car's tools/rebaseline.sh) record calls.
 # Usage: sh tests/touch_fixture_test.sh <car sm dir> <stock rootfs>   (after tools/build_package.py)
 set -u
 REPO=$(CDPATH= cd -P -- "$(dirname -- "$0")/.." && pwd -P)
@@ -27,7 +28,6 @@ echo "0.1 0.2 0.3 1/100 1" > "$F/proc/loadavg"
 head -8 /proc/meminfo > "$F/proc/meminfo"
 cp -r "$PKG" "$U/cmutune"
 echo cmutune-touch-v1 > "$U/CMUTUNE.ID"
-: > "$F/data_persist/mx5-aa-dr/installed.txt"
 ORIG_SM=$(md5sum "$F/jci/sm/sm.conf" | cut -d' ' -f1)
 
 # stub dialog: --info returns 0; --confirm / --3-button-dialog return the next scripted answer
@@ -36,174 +36,330 @@ cat > "$F/jci/tools/jci-dialog" <<EOF
 #!/bin/sh
 kind=\$1; text=''
 for a in "\$@"; do case "\$a" in --text=*) text=\${a#--text=};; esac; done
-echo "\$kind|\$text" >> "$DLOG"
+echo "\$kind|\$text" >> "$DLOG"; echo "\$kind|\$text" >> "$F/alldialogs"
 [ "\$kind" = --info ] && exit 0
+if [ -f "$F/dialog.slow" ]; then u=\$(cut -d' ' -f1 "$F/proc/uptime" | cut -d. -f1); echo "\$((u + 3)).00 1.00" > "$F/proc/uptime"; fi
 a=\$(head -n 1 "$ANS" 2>/dev/null); sed -i 1d "$ANS" 2>/dev/null
 [ -n "\$a" ] || { echo NO_ANSWER >> "$DLOG"; exit 9; }
 exit "\$a"
 EOF
-# stub mazda-aa-dr at the USB root
+# stub mazda-aa-dr: trial at the USB root (menu 1 installs the rebaseline stub and pins the
+# current files); the car's tools/rebaseline.sh compares a pin file with the current sm files.
+# reb.mode: tripped | runtime | policy | "<rc> <result>" (register only); reb.fail1: one partial.
+cat > "$F/reb.stub" <<EOF
+#!/bin/sh
+sum() { cat "$F/jci/sm/sm.conf" "$F/jci/sm/sm_WCP.conf" | md5sum | cut -d' ' -f1; }
+mode=\$(cat "$F/reb.mode" 2>/dev/null)
+if [ "\${1:-}" = --check ]; then
+  echo C >> "$F/reb.calls"
+  case "\$mode" in
+    tripped) echo result=tripped:reset_reports; exit 2;;
+    runtime) echo result=unknown:runtime_disabled; exit 1;;
+    policy) echo result=unknown:unsupported_policy; exit 1;;
+  esac
+  [ "\$(sum)" = "\$(cat "$F/pin")" ] && { echo result=match; exit 0; }
+  echo result=mismatch:baseline_edited:sm.conf; exit 4
+fi
+echo R >> "$F/reb.calls"
+if [ -f "$F/reb.fail1" ]; then rm -f "$F/reb.fail1"
+  # reb.movepin: the partial run had already published pins for the current files
+  if [ -f "$F/reb.movepin" ]; then rm -f "$F/reb.movepin"; sum > "$F/pin"; chmod 555 "$F/jci/gui/framework/js"; fi
+  echo 'mx5dr: enable failed' >&2; echo result=partial:enable; exit 3; fi
+case "\$mode" in
+  tripped) echo result=tripped:reset_reports; exit 2;;
+  runtime) echo result=precheck_failed:runtime_disabled; exit 1;;
+  policy) echo result=precheck_failed:unsupported_policy; exit 1;;
+  [0-9]*) echo "result=\${mode#* }"; exit "\${mode%% *}";;
+esac
+sum > "$F/pin"; echo 'Re-registered'; echo result=done
+EOF
+MX=$F/data_persist/mx5-aa-dr
+install_mx5dr() {   # what trial menu 1 leaves behind: rebaseline.sh, version=, pins on the current files
+    mkdir -p "$MX/tools"; cp "$F/reb.stub" "$MX/tools/rebaseline.sh"
+    printf 'mode=BETA\npolicy=persistent\nversion=%s\n' "${1:-1.0.4}" > "$MX/installed.txt"
+    cat "$F/jci/sm/sm.conf" "$F/jci/sm/sm_WCP.conf" | md5sum | cut -d' ' -f1 > "$F/pin"
+}
+legacy_mx5dr() { rm -rf "$MX/tools"; printf 'mode=BETA\npolicy=persistent\n' > "$MX/installed.txt"; }
 cat > "$U/trial" <<EOF
 #!/bin/sh
 args=\$(cat | tr '\n' ' ')
 echo "\$args" >> "$F/trial.calls"
 case "\$args" in
-  '1 0 '|'1 ') if [ -f "$F/trial.fail1" ]; then   # fails once; Websockets.js dir then read-only
-                 rm -f "$F/trial.fail1"; chmod 555 "$F/jci/gui/framework/js"; echo 'FAIL: late'; exit 1; fi
-               if [ -f "$F/trial.fail" ]; then echo 'FAIL: Invalid bundle manifest path'; exit 1; fi
+  '1 0 '|'1 ') if [ -f "$F/trial.fail" ]; then echo 'FAIL: install'; exit 1; fi
+               mkdir -p "$MX/tools"; cp "$F/reb.stub" "$MX/tools/rebaseline.sh"
+               printf 'mode=BETA\npolicy=persistent\nversion=%s\n' "\$(cat "$U/bundle-version")" > "$MX/installed.txt"
+               # trial.failenable: files published, then the guard enable fails (pins not bound)
+               if [ -f "$F/trial.failenable" ]; then echo 'FAIL: Enable command failed'; exit 1; fi
+               cat "$F/jci/sm/sm.conf" "$F/jci/sm/sm_WCP.conf" | md5sum | cut -d' ' -f1 > "$F/pin"
                echo 'Installation finished';;
-  '5 ') echo 'reboot requested';;
+  *) echo "unexpected trial input"; exit 1;;
 esac
 EOF
 echo "echo mx5dr-touch >> '$F/trial.calls'" > "$U/touch.sh"
+echo 1.0.4 > "$U/bundle-version"
 chmod +x "$F/jci/tools/jci-dialog"
+install_mx5dr
 
 export CMUTUNE_ROOT=$F CMUTUNE_WAIT_MAX=0
 LOG_U=$U/cmutune-touch-log.txt
-touch_run() { : > "$DLOG"; printf '%s\n' "$@" > "$ANS"; "$SHELL_BIN" "$U/cmutune/touch.sh" >/dev/null 2>&1; }
+touch_run() { : > "$DLOG"; : > "$LOG_U"; printf '%s\n' "$@" > "$ANS"; "$SHELL_BIN" "$U/cmutune/touch.sh" >/dev/null 2>&1; }
 m5() { md5sum "$1" | cut -d' ' -f1; }
 want() { awk -v t="$1" '$2==t {print $4}' "$PKG/manifest.txt"; }
 calls() { cat "$F/trial.calls" 2>/dev/null | tr '\n' '|'; }
+regs() { n=$(grep -c "^R" "$F/reb.calls" 2>/dev/null); echo "${n:-0}"; }
+pin_ok() { [ "$(cat "$F/jci/sm/sm.conf" "$F/jci/sm/sm_WCP.conf" | md5sum | cut -d' ' -f1)" = "$(cat "$F/pin")" ]; }
+repin() { cat "$F/jci/sm/sm.conf" "$F/jci/sm/sm_WCP.conf" | md5sum | cut -d' ' -f1 > "$F/pin"; }
+reset() { rm -f "$F/trial.calls" "$F/reb.calls" "$F/reb.mode" "$F/reb.fail1"; }
+sm_is() { [ "$(m5 "$F/jci/sm/sm.conf")" = "$1" ]; }
+P1_SM=$(want /jci/sm/sm.conf)
 left() { [ ! -s "$ANS" ]; }
 
-# 1. fresh: MEASURE -> START -> LATER
-touch_run 2 1 0
-check 'measure on: profiler on' '[ "$(m5 "$F/jci/scripts/stage_1.sh")" = "$(want /jci/scripts/stage_1.sh)" ]'
-check 'measure on: no mx5dr call' '[ ! -f "$F/trial.calls" ] && left'
-check 'measure on: status shown' 'grep -q "Measuring: off" "$DLOG"'
+PROF_ON=$(want /jci/scripts/stage_1.sh)
+prof_on() { [ "$(m5 "$F/jci/scripts/stage_1.sh")" = "$PROF_ON" ]; }
+restarted() { grep -q "^restart: requested" "$LOG_U"; }
+PRB=$F/data_persist/cmu-tune/probation
+RB=$F/data_persist/cmu-tune/logs; BK=$F/data_persist/cmu-tune/backup
 
-# 2. cancel paths change nothing
-touch_run 1 2 0
-check 'phase1 cancel: sm.conf untouched' '[ "$(m5 "$F/jci/sm/sm.conf")" = "$ORIG_SM" ] && [ ! -f "$F/trial.calls" ]'
+# 1. not installed: INSTALL -> CANCEL, and a closed dialog, change nothing
+touch_run 1 0
+check 'install cancel: nothing changed' 'grep -q "CMU TUNE is not installed" "$DLOG" && sm_is "$ORIG_SM" && ! prof_on && [ "$(regs)" = 0 ] && ! restarted'
 touch_run
-check 'dialog closed: nothing changed' '[ "$(m5 "$F/jci/sm/sm.conf")" = "$ORIG_SM" ] && grep -q NO_ANSWER "$DLOG"'
+check 'dialog closed: nothing changed' 'sm_is "$ORIG_SM" && grep -q NO_ANSWER "$DLOG"'
+reset
 
-# 3. phase 1 on -> mx5dr re-registered -> RESTART (no boot log yet, wait limit 0) -> trial 5
-touch_run 1 2 1 1
-check 'phase1 on: sm.conf payload' '[ "$(m5 "$F/jci/sm/sm.conf")" = "$(want /jci/sm/sm.conf)" ]'
-check 'phase1 on: mx5dr menu 1 then restart via trial 5' '[ "$(calls)" = "1 0 |5 |" ]'
-rm -f "$F/trial.calls"
+# 2. INSTALL: profiler + payload, the car's rebaseline.sh registers, restart without asking
+touch_run 1 1
+check 'install: files in place' 'sm_is "$P1_SM" && prof_on'
+check 'install: registered once via rebaseline, no trial call' '[ "$(regs)" = 1 ] && pin_ok && [ ! -f "$F/trial.calls" ]'
+check 'install: progress, then restart without a question' 'grep -q "Installing CMU TUNE" "$DLOG" && grep -q "Installed. Restarting" "$DLOG" && restarted && left'
+check 'installed: probation armed for the next boot' '[ "$(cat "$PRB")" = 0 ]'
+reset
 
-# 3b. a press right after turning phase 1 on (no boot yet) does not confirm it
-check 'press before restart: probation kept at 0' '[ "$(cat "$F/data_persist/cmu-tune/probation")" = 0 ]'
-echo 1 > "$F/data_persist/cmu-tune/probation"; touch_run 1 1
-check 'press after a boot: screen confirmed' '[ ! -f "$F/data_persist/cmu-tune/probation" ] && grep -q "^touch_confirmed" "$F/data_persist/cmu-tune/logs/ui-confirm.txt"'
-
-# 4. SAVE LOGS from the phase 1 MORE page
-touch_run 1 0 1
-check 'phase1 on: SAVE LOGS from MORE' '[ -d "$U/cmutune-logs" ]'
+# 3. first boot after INSTALL: a press confirms it (right/middle, or a left press held 2 s)
+touch_run 0 1
+check 'press before restart: probation kept at 0' '[ "$(cat "$PRB")" = 0 ]'
+check 'MORE, SAVE LOGS: logs copied' '[ -d "$U/cmutune-logs" ] && grep -q "Logs saved to the USB" "$DLOG"'
 rm -rf "$U/cmutune-logs"
+echo 1 > "$PRB"; touch_run 0 0
+check 'quick left press (error-like): not a confirmation' '[ -f "$PRB" ]'
+: > "$F/dialog.slow"; touch_run 0 0; rm -f "$F/dialog.slow"; echo "123.45 100.00" > "$F/proc/uptime"
+check 'left press held 2 s: screen confirmed' '[ ! -f "$PRB" ] && grep -q "^touch_confirmed" "$F/data_persist/cmu-tune/logs/ui-confirm.txt"'
+echo 1 > "$PRB"; touch_run 0 1; rm -rf "$U/cmutune-logs"
+check 'middle press (SAVE LOGS): screen confirmed' '[ ! -f "$PRB" ]'
+reset
 
-# 5. phase 1 off with mx5dr failing: stays off, restart offered with the warning
-: > "$F/trial.fail"
-touch_run 1 2 1 0
-check 'phase1 off: original sm.conf' '[ "$(m5 "$F/jci/sm/sm.conf")" = "$ORIG_SM" ]'
-check 'phase1 off: warning shown' 'grep -q "stays off until you" "$DLOG"'
+# 4. REMOVE with registration stopping half way: originals back, profiler off, told, restarted
+echo '3 partial:enable' > "$F/reb.mode"
+touch_run 1 1
+check 'remove + partial: originals back, profiler off' 'sm_is "$ORIG_SM" && ! prof_on'
+check 'remove + partial: told once, still restarted' 'grep -q "stopped half way" "$DLOG" && [ "$(regs)" = 1 ] && restarted'
+reset; repin
 
-# 6. phase 1 on with mx5dr failing: rolled back to off
+# 5. install refused by rebaseline before it changed anything: all back, one screen
+echo '1 precheck_failed:locked' > "$F/reb.mode"
+touch_run 1 1
+check 'install + refused: all back to original' 'sm_is "$ORIG_SM" && ! prof_on && pin_ok'
+check 'install + refused: "nothing was changed", one try, no restart' 'grep -q "Install did not finish" "$DLOG" && grep -q "Nothing was changed" "$DLOG" && [ "$(regs)" = 1 ] && ! restarted'
+reset
+
+# 5b-5c. MX5 AA DR stopped itself / asked to stay off: refused before the question
+echo tripped > "$F/reb.mode"; touch_run 1
+check 'tripped: refused before asking' 'grep -q "stopped itself earlier" "$DLOG" && ! grep -q "Install CMU TUNE?" "$DLOG" && sm_is "$ORIG_SM" && [ "$(regs)" = 0 ]'
+touch_run 1 1
+check 'tripped: MX5 AA DR one press away' '[ "$(calls)" = "mx5dr-touch|" ]'
 rm -f "$F/trial.calls"
-touch_run 1 2 1
-check 'phase1 on + mx5dr fail: reverted to original' '[ "$(m5 "$F/jci/sm/sm.conf")" = "$ORIG_SM" ]'
-check 'phase1 on + mx5dr fail: told' 'grep -q "turned back off" "$DLOG"'
-check 'phase1 on + mx5dr fail: no restart' '! grep -q "^5 " "$F/trial.calls"'
-check 'phase1 on + mx5dr fail: registered again after the revert' '[ "$(calls)" = "1 0 |1 0 |" ]'
-rm -f "$F/trial.fail" "$F/trial.calls"
+echo runtime > "$F/reb.mode"; touch_run 1
+check 'runtime stop request: refused' 'grep -q "set to stay off" "$DLOG" && sm_is "$ORIG_SM"'
+reset
 
-# 7. mx5dr not installed: no re-registration call
-rm -f "$F/data_persist/mx5-aa-dr/installed.txt"
-touch_run 1 2 1 0
-check 'no mx5dr install: phase1 on without trial' '[ "$(m5 "$F/jci/sm/sm.conf")" = "$(want /jci/sm/sm.conf)" ] && [ ! -f "$F/trial.calls" ]'
-: > "$F/data_persist/mx5-aa-dr/installed.txt"
+# 5d. not a persistent install: installed with a notice; removed quietly
+echo policy > "$F/reb.mode"; touch_run 1 1
+check 'not persistent: installed with notice, restarted' 'sm_is "$P1_SM" && grep -q "not a permanent install" "$DLOG" && restarted'
+touch_run 1 1
+check 'not persistent: removed quietly' 'sm_is "$ORIG_SM" && ! prof_on && ! grep -q "could not" "$DLOG" && restarted'
+reset; repin
 
-# 8. automatic rollback record -> UPDATE: logs exported, mx5dr re-registered, record moved
-echo reason=test > "$F/data_persist/cmu-tune/logs/rollback-7.txt"
-touch_run 1 0
-check 'rollback: logs exported' '[ -f "$U/cmutune-logs/rollback-7.txt" ]'
-check 'rollback: mx5dr re-registered' '[ "$(calls)" = "1 0 |" ]'
-check 'rollback: record moved' '[ ! -f "$F/data_persist/cmu-tune/logs/rollback-7.txt" ] && [ -f "$F/data_persist/cmu-tune/logs/seen/rollback-7.txt" ]'
-rm -rf "$U/cmutune-logs" "$F/trial.calls"
+# 6. car copy predates rebaseline.sh: INSTALL updates it from this USB in the same press
+legacy_mx5dr; touch_run 1 1
+check 'old MX5 AA DR: the question says it is updated too' 'grep -q "updated to 1.0.4 too" "$DLOG"'
+check 'old MX5 AA DR: updated (menu 1), version recorded' '[ "$(calls)" = "1 0 |" ] && grep -q "^version=1.0.4" "$MX/installed.txt"'
+check 'old MX5 AA DR: installed and registered' 'sm_is "$P1_SM" && [ "$(regs)" = 1 ] && pin_ok && restarted'
+reset; touch_run 1 1
+check 'after update: REMOVE registers again' 'sm_is "$ORIG_SM" && [ "$(regs)" = 1 ] && pin_ok'
+reset
 
-# 8b. phase 1 fails late inside the menu (console step): files checked, truly unchanged
-SM_SUMS() { cat "$F/jci/sm/sm.conf" "$F/jci/sm/sm_WCP.conf" | md5sum; }
-chmod 555 "$F/data/log"; touch_run 1 2 1; chmod 755 "$F/data/log"
-check 'late failure: told nothing changed, no mx5dr call' 'grep -q "Nothing changed" "$DLOG" && [ "$(m5 "$F/jci/sm/sm.conf")" = "$ORIG_SM" ] && [ ! -f "$F/trial.calls" ] && left'
+# 6b. the installer publishes its files but fails at enable: not accepted, nothing installed
+legacy_mx5dr; echo stale > "$F/pin"; : > "$F/trial.failenable"; touch_run 1 1
+rm -f "$F/trial.failenable"
+check 'MX5 AA DR update failing late: install stops, CMU TUNE changed nothing' 'grep -q "could not be updated" "$DLOG" && sm_is "$ORIG_SM" && ! prof_on && [ "$(regs)" = 0 ] && ! restarted'
+install_mx5dr; reset
 
-# 8c. mixed (an earlier run stopped half way): RESTORE puts originals back and re-registers
-BK=$F/data_persist/cmu-tune/backup; mkdir -p "$BK"; cp -p "$F/jci/sm/sm.conf" "$BK/jci__sm__sm.conf.orig"
-cp -p "$U/cmutune/payload/sm.conf" "$F/jci/sm/sm.conf"
+# 6c. old MX5 AA DR and no newer bundle on this USB: refused, nothing runs
+legacy_mx5dr; mv "$U/bundle-version" "$F/bv"; touch_run 1
+check 'old MX5 AA DR, no newer USB: refused' 'grep -q "too old" "$DLOG" && [ ! -f "$F/trial.calls" ] && sm_is "$ORIG_SM"'
+mv "$F/bv" "$U/bundle-version"; install_mx5dr; reset
+
+# 6d. installed with an old MX5 AA DR (a v0.1 install): REMOVE updates it in the same press
+touch_run 1 1; reset; legacy_mx5dr
+touch_run 1 1
+check 'v0.1 install, old MX5 AA DR: REMOVE updates it and restarts' 'grep -q "updated to 1.0.4 too" "$DLOG" && [ "$(calls)" = "1 0 |" ] && sm_is "$ORIG_SM" && pin_ok && restarted'
+reset
+
+# 7. MX5 AA DR not installed: no registration calls
+mv "$MX/installed.txt" "$F/inst"
+touch_run 1 1
+check 'no MX5 AA DR: installed without it' 'sm_is "$P1_SM" && [ ! -f "$F/trial.calls" ] && [ ! -f "$F/reb.calls" ]'
+mv "$F/inst" "$MX/installed.txt"; echo stale > "$F/pin"
+
+# 8. rollback record while still installed (rollback not finished): FIX, logs out, record moved
+echo result=incomplete > "$RB/rollback-7.txt"
+touch_run 1
+check 'unfinished rollback: FIX puts originals back, registers, restarts' 'grep -q "did not" "$DLOG" && sm_is "$ORIG_SM" && ! prof_on && [ "$(regs)" = 1 ] && pin_ok && grep -q "Fixed. Restarting" "$DLOG"'
+check 'unfinished rollback: record exported and moved' '[ -f "$U/cmutune-logs/rollback-7.txt" ] && [ ! -f "$RB/rollback-7.txt" ] && [ -f "$RB/seen/rollback-7.txt" ]'
+rm -rf "$U/cmutune-logs"; reset
+
+# 8a. finished automatic rollback: tidied up before the one notice (logs, MX5 AA DR, profiler)
+touch_run 1 1; reset
+printf '4\n0\n' | "$SHELL_BIN" "$U/cmutune/menu" >/dev/null 2>&1; echo reason=test > "$RB/rollback-6.txt"
+touch_run
+check 'rollback notice: shown once, all tidied' 'grep -q "removed automatically" "$DLOG" && [ -f "$U/cmutune-logs/rollback-6.txt" ] && [ ! -f "$RB/rollback-6.txt" ] && ! prof_on && [ "$(regs)" = 1 ] && pin_ok'
+check 'rollback notice: no question, no restart' '! restarted && ! grep -q "^--3-button" "$DLOG"'
+rm -rf "$U/cmutune-logs"; reset
+
+# 8b. same, but MX5 AA DR tripped meanwhile: notice says so, its screen one press away
+touch_run 1 1; reset
+printf '4\n0\n' | "$SHELL_BIN" "$U/cmutune/menu" >/dev/null 2>&1; echo reason=test > "$RB/rollback-5.txt"
+echo tripped > "$F/reb.mode"; touch_run 1
+check 'rollback + tripped: told, record archived, MX5 AA DR opened' 'grep -q "had stopped itself" "$DLOG" && [ ! -f "$RB/rollback-5.txt" ] && [ "$(calls)" = "mx5dr-touch|" ]'
+rm -rf "$U/cmutune-logs"; reset; repin
+
+# 8b2. finished rollback but the profiler cannot be turned off: not called removed, FIX offered
+touch_run 1 1; reset
+printf '4\n0\n' | "$SHELL_BIN" "$U/cmutune/menu" >/dev/null 2>&1; echo reason=test > "$RB/rollback-4.txt"
+mv "$BK/jci__scripts__stage_1.sh.orig" "$F.pbk"
 touch_run 0
-check 'mixed, LATER: offered RESTORE, nothing changed' 'grep -q "did not finish" "$DLOG" && [ "$(m5 "$F/jci/sm/sm.conf")" = "$(want /jci/sm/sm.conf)" ] && [ ! -f "$F/trial.calls" ]'
-touch_run 1 0
-check 'mixed, RESTORE: original, mx5dr re-registered' '[ "$(m5 "$F/jci/sm/sm.conf")" = "$ORIG_SM" ] && [ "$(calls)" = "1 0 |" ] && grep -q "Original files are back" "$DLOG"'
-rm -f "$F/trial.calls"
+check 'rollback, profiler stuck on: FIX offered, not "removed"' '! grep -q "removed automatically" "$DLOG" && grep -q "did not" "$DLOG" && prof_on'
+mv "$F.pbk" "$BK/jci__scripts__stage_1.sh.orig"; touch_run 1
+check 'rollback, profiler stuck on: FIX finishes' '! prof_on && [ ! -f "$RB/rollback-4.txt" ]'
+rm -rf "$U/cmutune-logs"; reset; repin
 
-# 8d. automatic rollback could not finish (phase 1 still on): RESTORE first, then records archived
-touch_run 1 2 1 0; rm -f "$F/trial.calls"
-echo result=incomplete > "$F/data_persist/cmu-tune/logs/rollback-8.txt"
-touch_run 1 0
-check 'unfinished rollback: originals back, mx5dr updated' '[ "$(m5 "$F/jci/sm/sm.conf")" = "$ORIG_SM" ] && [ "$(calls)" = "1 0 |" ] && grep -q "rollback did not finish" "$DLOG"'
-check 'unfinished rollback: record exported and moved' '[ -f "$U/cmutune-logs/rollback-8.txt" ] && [ ! -f "$F/data_persist/cmu-tune/logs/rollback-8.txt" ]'
-rm -rf "$U/cmutune-logs" "$F/trial.calls"
+# 8c. install fails late inside the menu (console step): everything checked and put back
+chmod 555 "$F/data/log"; touch_run 1 1; chmod 755 "$F/data/log"
+check 'late failure: nothing changed, profiler back off, no registration' 'grep -q "Nothing was changed" "$DLOG" && sm_is "$ORIG_SM" && ! prof_on && [ "$(regs)" = 0 ] && ! restarted'
+reset
 
-# 8e. menu reports failure although the files read "on": not treated as success, RESTORE offered
+# 8d. half-finished state: LATER changes nothing; FIX restores and restarts
+BK=$F/data_persist/cmu-tune/backup; mkdir -p "$BK"; cp -p "$F/jci/sm/sm.conf" "$BK/jci__sm__sm.conf.orig"
+cp -p "$U/cmutune/payload/sm.conf" "$F/jci/sm/sm.conf"; echo stale > "$F/pin"
+touch_run 0
+check 'half-finished, LATER: nothing changed' 'grep -q "did not\\\\nfinish\|did not" "$DLOG" && sm_is "$P1_SM" && [ "$(regs)" = 0 ]'
+touch_run 1
+check 'half-finished, FIX: originals, registered, restarted' 'sm_is "$ORIG_SM" && [ "$(regs)" = 1 ] && pin_ok && grep -q "Fixed. Restarting" "$DLOG" && restarted'
+reset
+
+# 8e. menu reports failure although the files read "on": not installed, all put back
 mv "$U/cmutune/menu" "$U/cmutune/menu.real"
 printf '%s\n' '#!/bin/sh' 'in=$(cat); printf "%s\n" "$in" | sh "$(dirname "$0")/menu.real"; rc=$?' 'case "$in" in 3*) exit 1;; esac; exit $rc' > "$U/cmutune/menu"
-touch_run 1 2 1 1 0
+touch_run 1 1
 mv -f "$U/cmutune/menu.real" "$U/cmutune/menu"
-check 'menu failed, files on: RESTORE path, originals back' 'grep -q "did not finish" "$DLOG" && ! grep -q "Phase 1 is on" "$DLOG" && [ "$(m5 "$F/jci/sm/sm.conf")" = "$ORIG_SM" ] && [ "$(calls)" = "1 0 |" ]'
-rm -f "$F/trial.calls"
+check 'menu failed, files on: install not accepted, all back' 'grep -q "Install did not finish" "$DLOG" && ! grep -q "Installed. Restarting" "$DLOG" && sm_is "$ORIG_SM" && ! prof_on && pin_ok && [ "$(regs)" = 0 ]'
+reset
 
-# 8f. install fails once after phase 1 on, and the revert ends mixed; LATER on RESTORE:
-#     the safety net still registers mazda-aa-dr against the files now in place
-: > "$F/trial.fail1"
-touch_run 1 2 1 0
+# 8f. registration stops half way at install: put back, told plainly
+: > "$F/reb.fail1"; touch_run 1 1
+check 'install + partial: put back, "nothing was changed"' 'sm_is "$ORIG_SM" && grep -q "Nothing was changed" "$DLOG" && ! restarted'
+reset
+
+# 8g. partial registration moved the pins and the put-back ends half way (Websockets.js stuck);
+#     LATER on FIX: the exit safety net still re-registers the files now in place
+: > "$F/reb.movepin"; : > "$F/reb.fail1"; touch_run 1 1 0
 chmod 755 "$F/jci/gui/framework/js"
-check 'failed install + mixed revert: registered again at exit' '[ "$(calls)" = "1 0 |1 0 |" ] && grep -q "safety net: registering" "$LOG_U" && grep -q "could not be turned back off" "$DLOG" && grep -q "was updated for the" "$DLOG"'
-rm -f "$F/trial.calls"; touch_run 1 0; rm -f "$F/trial.calls"
-check 'failed install + mixed revert: RESTORE recovers' '[ "$(m5 "$F/jci/sm/sm.conf")" = "$ORIG_SM" ] && [ "$(m5 "$F/jci/gui/framework/js/Websockets.js")" != "$(want /jci/gui/framework/js/Websockets.js)" ]'
+check 'partial + half-way put-back: safety net re-registers at exit' 'grep -q "did not" "$DLOG" && grep -q "safety net: registering" "$LOG_U" && pin_ok && [ "$(regs)" = 2 ]'
+reset; touch_run 1
+check 'partial + half-way put-back: FIX recovers' 'sm_is "$ORIG_SM" && [ "$(m5 "$F/jci/gui/framework/js/Websockets.js")" != "$(want /jci/gui/framework/js/Websockets.js)" ] && pin_ok'
+reset
 
-# 8g. unfinished automatic rollback (probation 3, mixed) and RESTORE fails again: the button
-#     press must not end probation, so the next boot retries the rollback
-BK=$F/data_persist/cmu-tune/backup
+# 8h. unfinished automatic rollback (probation 3, half-finished) and FIX fails again: the press
+#     must not end probation, so the next boot retries the rollback
 cp -p "$U/cmutune/payload/sm.conf" "$F/jci/sm/sm.conf"; mv "$BK/jci__sm__sm.conf.orig" "$F.bk"
-echo 3 > "$F/data_persist/cmu-tune/probation"; echo result=incomplete > "$F/data_persist/cmu-tune/logs/rollback-9.txt"
+echo 3 > "$PRB"; echo result=incomplete > "$RB/rollback-9.txt"
+touch_run 1
+check 'rollback pending + FIX fails: probation kept' '[ "$(cat "$PRB")" = 3 ] && grep -q "Fix did not finish" "$DLOG"'
+mv "$F.bk" "$BK/jci__sm__sm.conf.orig"; touch_run 1
+check 'rollback pending + FIX works: probation ended' '[ ! -f "$PRB" ] && sm_is "$ORIG_SM"'
+rm -rf "$U/cmutune-logs"; reset; repin
+
+# 8i. SAVE LOGS while this boot's profiler is still writing: waits for its record first
+touch_run 1 1; reset
+: > "$F/tmp/cmutune-profile.77"; mkdir -p "$F/stub"
+printf '%s\n' '#!/bin/sh' ": > '$RB/boot-0042-01234567.txt'; rm -f '$F/tmp/cmutune-profile.77'" > "$F/stub/sleep"; chmod +x "$F/stub/sleep"
+if [ "$(PATH=$F/stub:$PATH "$SHELL_BIN" -c 'command -v sleep')" = "$F/stub/sleep" ]; then
+    PATH=$F/stub:$PATH touch_run 0 1
+    check 'save logs: waits for this boot, then copies it' 'grep -q "About" "$DLOG" && [ -f "$U/cmutune-logs/boot-0042-01234567.txt" ] && grep -q "Logs saved" "$DLOG"'
+    rm -rf "$U/cmutune-logs" "$RB/boot-0042-01234567.txt"
+else
+    echo 'skip save-logs wait (this shell has a built-in sleep)'; rm -f "$F/tmp/cmutune-profile.77"
+fi
+touch_run 0 1
+check 'save logs: no running profiler, no wait' '! grep -q "About" "$DLOG" && grep -q "Logs saved" "$DLOG"'
+rm -rf "$U/cmutune-logs"; touch_run 1 1; reset; repin
+
+# 9. MORE, BACK returns to the first screen
+touch_run 0 0 1 0
+check 'MORE, BACK: first screen again' '[ "$(grep -c "CMU TUNE is not installed" "$DLOG")" = 2 ] && grep -q "Install CMU TUNE?" "$DLOG" && sm_is "$ORIG_SM"'
+
+# 10. MX5 AA DR (under MORE) opens its own screen; an older bundle than the car's warns first
+touch_run 0 2
+check 'mx5dr button: same version opens at once' '[ "$(calls)" = "mx5dr-touch|" ] && ! grep -q "older MX5 AA DR" "$DLOG"'
+reset; echo 1.0.4-rc.1 > "$U/bundle-version"; touch_run 0 2 0
+check 'mx5dr button: older USB (rc) warns, CANCEL keeps it closed' 'grep -q "older MX5 AA DR" "$DLOG" && [ ! -f "$F/trial.calls" ]'
+reset; touch_run 0 2 1
+check 'mx5dr button: OPEN after the warning' '[ "$(calls)" = "mx5dr-touch|" ]'
+reset; install_mx5dr 1.0.10; echo 1.0.9 > "$U/bundle-version"; touch_run 0 2 0
+check 'mx5dr button: 1.0.9 is older than 1.0.10' 'grep -q "older MX5 AA DR" "$DLOG" && [ ! -f "$F/trial.calls" ]'
+reset; install_mx5dr 1.0.4; echo 1.0.10 > "$U/bundle-version"; touch_run 0 2
+check 'mx5dr button: newer USB opens at once' '[ "$(calls)" = "mx5dr-touch|" ] && ! grep -q "older MX5 AA DR" "$DLOG"'
+reset; rm -f "$U/bundle-version"; touch_run 0 2 0
+check 'mx5dr button: unversioned USB is older than a versioned car' 'grep -q "before 1.0.4" "$DLOG" && [ ! -f "$F/trial.calls" ]'
+echo 1.0.4 > "$U/bundle-version"; reset
+
+# 10b. a second start while one runs leaves quietly; a left-over lock file does not block
+( flock 8; sleep 30 ) 8> "$F/tmp/cmutune-touch.lock" & SPID=$!; sleep 1
+touch_run 1 1
+check 'second start: ignored while the first runs' '[ ! -s "$DLOG" ] && grep -q "second start ignored" "$LOG_U" && sm_is "$ORIG_SM"'
+kill $SPID 2>/dev/null; wait $SPID 2>/dev/null; pkill -P $$ sleep 2>/dev/null
 touch_run 1 0
-check 'rollback pending + RESTORE fails: probation kept' '[ "$(cat "$F/data_persist/cmu-tune/probation")" = 3 ]'
-mv "$F.bk" "$BK/jci__sm__sm.conf.orig"; touch_run 1 0
-check 'rollback pending + RESTORE works: probation ended' '[ ! -f "$F/data_persist/cmu-tune/probation" ] && [ "$(m5 "$F/jci/sm/sm.conf")" = "$ORIG_SM" ]'
-rm -rf "$U/cmutune-logs" "$F/trial.calls"
+check 'left-over lock file: runs normally' 'grep -q "Install CMU TUNE?" "$DLOG"'
 
-# 9. RESTART waits for this boot's log only when missing; with the log present it restarts at once
-touch_run 1 2 1 0       # phase1 off again (state: profiler on, phase1 off)
-rm -f "$F/trial.calls"
-: > "$F/data_persist/cmu-tune/logs/boot-0099-01234567.txt"
-CMUTUNE_WAIT_MAX=100000 touch_run 2
-check 'restart: logged boot restarts without waiting' '[ "$(calls)" = "5 |" ] && ! grep -q "Saving this boot" "$DLOG"'
-rm -f "$F/trial.calls"
-
-# 9b. without this boot's log, RESTART shows the wait first (one 10 s round, then the limit)
-rm -f "$F/data_persist/cmu-tune/logs/boot-0099-01234567.txt"
-mkdir -p "$F/stub"; printf '%s\n' '#!/bin/sh' "u=\$(cut -d' ' -f1 '$F/proc/uptime' | cut -d. -f1); echo \"\$((u + \$1)).00 1.00\" > '$F/proc/uptime'" > "$F/stub/sleep"; chmod +x "$F/stub/sleep"
-PATH=$F/stub:$PATH CMUTUNE_WAIT_MAX=124 touch_run 2
-echo "123.45 100.00" > "$F/proc/uptime"
-check 'restart: waits for the boot log first' 'grep -q "Saving this boot" "$DLOG" && [ "$(calls)" = "5 |" ]'
-rm -f "$F/trial.calls"
-
-# 10. MX5 AA DR button opens its own screen
+# 10c. measurement left on without the files (a v0.1 measure-only state): FIX screen, FIX turns it off
+printf '1\n0\n' | "$SHELL_BIN" "$U/cmutune/menu" >/dev/null 2>&1
 touch_run 0
-check 'mx5dr button: its touch.sh ran' '[ "$(calls)" = "mx5dr-touch|" ]'
-rm -f "$F/trial.calls"
+check 'profiler on, files original: shown as unfinished' 'grep -q "did not" "$DLOG" && prof_on'
+touch_run 1
+check 'profiler on, files original: FIX turns it off' '! prof_on && sm_is "$ORIG_SM" && restarted'
+reset
+
+# 10d. REMOVE cannot turn the profiler off: not reported as removed, FIX offered
+touch_run 1 1; reset
+mv "$BK/jci__scripts__stage_1.sh.orig" "$F.pbk"
+touch_run 1 1 0
+check 'remove, profiler stuck on: not "Removed", FIX offered' '! grep -q "Removed. Restarting" "$DLOG" && grep -q "did not" "$DLOG" && ! restarted'
+mv "$F.pbk" "$BK/jci__scripts__stage_1.sh.orig"; touch_run 1
+check 'remove, profiler stuck on: FIX finishes it' '! prof_on && sm_is "$ORIG_SM"'
+reset; repin
 
 # 11. foreign sm.conf / firmware mismatch: nothing changes
 printf ' ' >> "$F/jci/sm/sm.conf"; S=$(m5 "$F/jci/sm/sm.conf")
-touch_run 1 2 1 1
-check 'foreign: refused, untouched' 'grep -q "changed by another tool" "$DLOG" && [ "$(m5 "$F/jci/sm/sm.conf")" = "$S" ] && [ ! -f "$F/trial.calls" ]'
+touch_run 1 1
+check 'foreign: refused, untouched' 'grep -q "Another tool changed" "$DLOG" && [ "$(m5 "$F/jci/sm/sm.conf")" = "$S" ] && [ ! -f "$F/trial.calls" ]'
 cp "$CAR_SM/sm.conf" "$F/jci/sm/sm.conf"
 sed -i 's/74.00.324/74.00.331/' "$F/jci/version.ini"
-touch_run 0
-check 'firmware mismatch: told, mx5dr screen offered' 'grep -q "not NA 74.00.324A" "$DLOG" && [ "$(calls)" = "mx5dr-touch|" ]'
+touch_run 1
+check 'firmware mismatch: told, MX5 AA DR one press away' 'grep -q "version is not supported" "$DLOG" && [ "$(calls)" = "mx5dr-touch|" ]'
 cp "$CAR_SM/../version.ini" "$F/jci/version.ini"
 rm -f "$F/trial.calls"
+
+check 'no internal terms on any screen' '! grep -qiE "phase|measur|probation|rebaseline|boot log|uptime" "$F/alldialogs"'
 
 # 12. USB entry: the .up name expression starts touch.sh only when exactly one CMUTUNE.ID exists
 NAME=$(python3 -c "import sys; sys.path.insert(0,'$REPO/tools'); import make_entry; print(make_entry.ENTRY_NAME)")

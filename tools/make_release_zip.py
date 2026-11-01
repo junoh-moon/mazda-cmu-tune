@@ -5,13 +5,14 @@ ZIP layout (USB root):
   $(...).up, CMUTUNE.ID, jci-autoupdate   the only USB entry: starts cmutune/touch.sh on insert
   cmutune/                                touch front end, menu engine, runtime, OEM-derived payloads
   CMUTUNE_START_KO.md                     field procedure
-  <mazda-aa-dr bundle files>              optional (--mx5dr-zip), at the root where its trial expects
+  <mazda-aa-dr bundle files>              optional (--mx5dr-zip, 1.0.4 or newer), at the root where its trial expects
                                           them, byte-identical (SHA256SUMS included) except that its own
                                           .up entry is left out: one entry per stick; its screen opens from
                                           the MX5 AA DR button.
-What this build assumes about mazda-aa-dr (keep in step with its docs/INTEROP_KO.md): a release ZIP
-with a .sha256 beside it, exactly one root .up entry, a SHA256SUMS listing every other file, and
-touch.sh + trial at the root. Bundles whose SHA256SUMS lists the .up entry (v1.0.2 and older; their
+What this build assumes about mazda-aa-dr (keep in step with its docs/INTEROP_KO.md, contract 1):
+a release ZIP with a .sha256 beside it, exactly one root .up entry, a SHA256SUMS listing every other
+file, touch.sh + trial + rebaseline.sh at the root (rebaseline.sh --version prints contract=1), and
+one version in bundle-version, build-info.json "version" and the file name. Bundles whose SHA256SUMS lists the .up entry (v1.0.2 and older; their
 own manifest check rejects that line) are refused. A bundle older than mazda-aa-dr's latest release
 only warns: pick the combination deliberately and name it in the release notes.
 The payloads are derived from Mazda/JCI firmware: attach the ZIP only to a PRIVATE repository release.
@@ -51,19 +52,42 @@ def version_key(v):
     return (int(a), int(b), int(c), int(rc) if rc is not None else float('inf'))
 
 
+CONTRACT = 'contract=1'   # mazda-aa-dr docs/INTEROP_KO.md; car/touch.sh speaks this one
+
+
 def mx5dr_version(path, out):
-    """build-info.json "version" (v1.0.4+); older bundles only carry it in the file name."""
+    """The three version marks (contract 1) must agree: bundle-version (read on the car),
+    build-info.json "version" and the release file name."""
     m = re.match(r'^mazda-aa-dr-v(.+)\.zip$', os.path.basename(path))
     named = m.group(1) if m else None
     info = json.loads(out['build-info.json']) if 'build-info.json' in out else {}
     stated = info.get('version')
-    if stated is not None and named is not None and stated != named:
-        raise SystemExit(f'{path}: build-info.json says {stated}, file name says {named}')
-    v = stated or named
-    if v is None:
-        raise SystemExit(f'{path}: no version in build-info.json or the file name')
-    version_key(v)
-    return v
+    raw = out.get('bundle-version', b'').decode()
+    bundle = raw.strip() if raw.count('\n') <= 1 and raw.endswith('\n') else None
+    if not stated or not raw:
+        raise SystemExit(f'{path}: no bundle-version / build-info.json "version": car/touch.sh needs '
+                         'mazda-aa-dr 1.0.4 or newer (rebaseline.sh, contract 1)')
+    if bundle is None:
+        raise SystemExit(f'{path}: bundle-version must be exactly one line')
+    if named is None or len({stated, bundle, named}) != 1:
+        raise SystemExit(f'{path}: version marks disagree: bundle-version {bundle!r}, '
+                         f'build-info.json {stated!r}, file name {named!r}')
+    version_key(stated)
+    return stated
+
+
+def mx5dr_contract(out):
+    """Run the bundled rebaseline.sh --version (it only prints) and require contract 1."""
+    if 'rebaseline.sh' not in out:
+        raise SystemExit('mazda-aa-dr bundle has no root rebaseline.sh (contract 1)')
+    with tempfile.TemporaryDirectory() as d:
+        p = os.path.join(d, 'rebaseline.sh')
+        open(p, 'wb').write(out['rebaseline.sh'])
+        r = subprocess.run(['sh', p, '--version'], capture_output=True, text=True, timeout=30,
+                           stdin=subprocess.DEVNULL, cwd=d)
+    if r.returncode != 0 or r.stdout.strip() != CONTRACT:
+        raise SystemExit(f'mazda-aa-dr rebaseline.sh --version gave {r.stdout.strip()!r} '
+                         f'(exit {r.returncode}); car/touch.sh needs {CONTRACT}')
 
 
 def mx5dr_members(path):
@@ -100,6 +124,7 @@ def mx5dr_members(path):
         if touch not in out:
             raise SystemExit(f'mazda-aa-dr bundle has no root {touch}')
     version = mx5dr_version(path, out)
+    mx5dr_contract(out)
     del out[entries[0]]
     return out, entries, version, want
 

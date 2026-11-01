@@ -7,11 +7,11 @@ ZIP에는 순정 펌웨어에서 만든 파일이 들어 있으므로 **비공�
 
 - mazda-aa-dr은 CMU TUNE을 모릅니다. mazda-aa-dr이 책임지는 것은 공개 단독 ZIP과 두 제품 사이의 약속(아래)뿐입니다.
 - 두 제품을 한 USB에 묶는 빌드와 차에서의 실행 순서는 CMU TUNE이 맡습니다.
-- 두 제품 사이의 약속을 적은 문서는 mazda-aa-dr의 `docs/INTEROP_KO.md`입니다. 이 문서는 아직 작성 중이며, 아래 표는 합의한 내용입니다.
+- 두 제품 사이의 약속을 적은 문서는 mazda-aa-dr의 `docs/INTEROP_KO.md`(contract 1, v1.0.4부터)입니다. 아래 표는 그 가운데 CMU TUNE이 쓰는 부분입니다.
 
 ## CMU TUNE이 mazda-aa-dr에 기대는 것
 
-| 항목 | 지금(0.1.x) | 전환 뒤 |
+| 항목 | 0.1.x | 0.2.0부터 |
 |---|---|---|
 | (a) ZIP 형식: 옆에 `.sha256`, 루트 `.up` 하나, 나머지 파일을 모두 나열한 `SHA256SUMS` | 사용 | 사용 |
 | (b) USB 루트의 `touch.sh`(MX5 AA DR 버튼)와 `trial` | 사용 | 사용 |
@@ -21,9 +21,10 @@ ZIP에는 순정 펌웨어에서 만든 파일이 들어 있으므로 **비공�
 | (d) 차에 설치된 `/data_persist/mx5-aa-dr/tools/rebaseline.sh` (`--check`, `--version`) | 없음 | 사용 |
 | (e) `/data_persist/mx5-aa-dr/installed.txt` 존재와 `^version=` 줄 | 존재만 사용 | 둘 다 사용 |
 | (f) 공유 잠금 `/tmp/.mx5dr-mount.lock` (`flock -n`) | 사용 | 사용 |
-| (g) USB `build-info.json`의 최상위 `"version"` | 없음 | 사용 |
+| (g) USB `bundle-version`(차에서 읽음)과 `build-info.json`의 `"version"`, ZIP 이름의 버전이 모두 같음 | 없음 | 사용(빌드가 검사) |
+| (h) USB `rebaseline.sh --version`이 `contract=1` | 없음 | 사용(빌드가 실행해 검사) |
 
-TODO(전환): (d)(e)(g)는 mazda-aa-dr 패치 릴리즈가 나온 뒤 `car/touch.sh`에 붙입니다. 그때 빌드도 묶는 버전이 `rebaseline.sh`를 지원하는지 검사하도록 바꿉니다. 지금 빌드는 (a)(b)만 검사합니다.
+0.2.0부터 빌드는 (a)(b)(g)(h)를 검사하므로 mazda-aa-dr 1.0.4 미만은 묶을 수 없습니다. (d)(e)는 차에서만 확인할 수 있어 `tests/touch_fixture_test.sh`의 대역으로 시험합니다.
 
 ## 순서
 

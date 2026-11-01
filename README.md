@@ -35,15 +35,16 @@ sh tests/car_fixture_test.sh <차량 /jci/sm 폴더> <펌웨어 rootfs>
 `out/`에는 순정 파일에서 만든 결과물이 들어가므로 공유하지 마십시오.
 
 USB에 풀기만 하면 되는 ZIP은 `tools/make_release_zip.py`로 만듭니다(같은 인자에 `--mx5dr-zip <mazda-aa-dr 릴리즈 ZIP>`, `--out cmutune-vX.Y.Z.zip`).
-- 차에서는 키보드를 쓰지 않습니다. USB를 꽂으면 뜨는 화면 버튼(`car/touch.sh`)만으로 측정, 1단계 켜기/끄기, 로그 저장, 재시작을 합니다.
+- 차에서는 키보드를 쓰지 않습니다. USB를 꽂으면 뜨는 화면 버튼(`car/touch.sh`)에서 `INSTALL` 또는 `REMOVE`를 누르면 됩니다. 로그 저장과 mazda-aa-dr 화면은 `MORE` 안에 있습니다.
 - 이 ZIP에도 순정 파일에서 만든 결과물이 들어 있으므로 **비공개 레포의 릴리즈에만** 올립니다. 이 레포를 공개로 바꾸려면 먼저 결과물을 차에서 직접 만들도록 바꿔야 합니다.
 
 ## mazda-aa-dr과 함께 쓰기
 
-[mazda-aa-dr](https://github.com/junoh-moon/mazda-aa-dr)은 순정 `sm.conf`의 해시를 고정해 둡니다. 그래서 1단계를 켜거나 끄면 mazda-aa-dr도 새 `sm.conf`로 다시 등록해야 합니다.
-- 릴리즈 USB에는 mazda-aa-dr 묶음이 함께 들어 있습니다. 1단계 버튼이 다시 등록까지 이어서 처리합니다.
-- 다시 등록에 실패하면 1단계를 되돌립니다.
-- 릴리즈 USB에는 mazda-aa-dr v1.0.3 이후의 ZIP을 넣습니다. mazda-aa-dr의 진입 파일(`.up`) 하나만 빼고, 나머지는 `SHA256SUMS`까지 바이트 그대로 넣습니다. v1.0.2 이하는 `SHA256SUMS`에 `.up` 줄이 있어 자체 설치기가 거부하므로, 빌드가 거부합니다.
+[mazda-aa-dr](https://github.com/junoh-moon/mazda-aa-dr)은 `sm.conf`의 해시를 고정해 둡니다. 그래서 CMU TUNE을 설치하거나 제거하면 mazda-aa-dr도 새 `sm.conf`로 다시 등록해야 합니다.
+- `INSTALL`/`REMOVE`가 차에 설치된 mazda-aa-dr의 `tools/rebaseline.sh`로 다시 등록까지 이어서 처리합니다. 재설치가 아니므로 버전과 실험 기능 설정은 그대로입니다.
+- 차의 mazda-aa-dr이 이 스크립트가 없는 구버전이면, 같은 버튼으로 USB에 든 mazda-aa-dr로 먼저 업데이트합니다.
+- 다시 등록에 실패하면 설치를 되돌립니다.
+- 릴리즈 USB에는 mazda-aa-dr v1.0.4 이후의 ZIP을 넣습니다. mazda-aa-dr의 진입 파일(`.up`) 하나만 빼고, 나머지는 `SHA256SUMS`까지 바이트 그대로 넣습니다.
 - 릴리즈 절차와 두 제품 사이의 약속은 [RELEASE_KO.md](RELEASE_KO.md)에 있습니다.
 
 ## 라이선스

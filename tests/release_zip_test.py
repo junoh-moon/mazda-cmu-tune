@@ -17,11 +17,22 @@ def check(name, cond):
     ok, bad = ok + bool(cond), bad + (not cond)
 
 
-def bundle(d, name='mazda-aa-dr-v1.0.3.zip', files=None, sums=None, extra_sums=(), up=(UP,),
-           info=None, sidecar=None):
-    files = dict(files if files is not None else {'trial': b'T', 'touch.sh': b'S', 'install.sh': b'I'})
+REB = b'case "$1" in --version) echo contract=1; exit 0;; esac\necho result=precheck_failed:usage; exit 1\n'
+
+
+def bundle(d, name='mazda-aa-dr-v1.0.4.zip', files=None, sums=None, extra_sums=(), up=(UP,),
+           info='auto', sidecar=None, bv='auto'):
+    files = dict(files if files is not None else {'trial': b'T', 'touch.sh': b'S', 'install.sh': b'I',
+                                                  'rebaseline.sh': REB})
+    m_ = __import__('re').match(r'^mazda-aa-dr-v(.+)\.zip$', name)
+    if info == 'auto':
+        info = {'version': m_.group(1)} if m_ else None
+    if bv == 'auto':
+        bv = (m_.group(1) + '\n') if m_ else None
     if info is not None:
         files['build-info.json'] = json.dumps(info).encode()
+    if bv is not None:
+        files['bundle-version'] = bv.encode()
     if sums is None:
         sums = ''.join(f'{hashlib.sha256(b).hexdigest()}  {n}\n' for n, b in sorted(files.items()))
         sums += ''.join(extra_sums)
@@ -53,17 +64,26 @@ with tempfile.TemporaryDirectory() as t:
 
     p, sums = bundle(sub('ok'))
     out, entries, ver, digest = m.mx5dr_members(p)
-    check('v1.0.3 layout accepted', entries == [UP] and UP not in out)
+    check('v1.0.4 layout accepted', entries == [UP] and UP not in out)
     check('SHA256SUMS kept byte for byte', out['SHA256SUMS'] == sums.encode())
-    check('version from file name', ver == '1.0.3')
+    check('version agreed by all three marks', ver == '1.0.4')
     check('sidecar digest returned', digest == open(p + '.sha256').read().split()[0])
 
-    p, _ = bundle(sub('info'), name='mazda-aa-dr-v1.0.4.zip', info={'version': '1.0.4'})
-    check('version from build-info.json', m.mx5dr_members(p)[2] == '1.0.4')
-    p, _ = bundle(sub('clash'), name='mazda-aa-dr-v1.0.4.zip', info={'version': '1.0.5'})
-    check('build-info and file name disagree: refused', refused(p, 'build-info.json says'))
-    p, _ = bundle(sub('noname'), name='aa.zip')
-    check('no version anywhere: refused', refused(p, 'no version'))
+    p, _ = bundle(sub('v103'), name='mazda-aa-dr-v1.0.3.zip', info={}, bv=None,
+                  files={'trial': b'T', 'touch.sh': b'S'})
+    check('v1.0.3 (no version marks, no rebaseline.sh): refused', refused(p, '1.0.4 or newer'))
+    p, _ = bundle(sub('clash'), info={'version': '1.0.5'})
+    check('build-info disagrees: refused', refused(p, 'version marks disagree'))
+    p, _ = bundle(sub('bvclash'), bv='1.0.5\n')
+    check('bundle-version disagrees: refused', refused(p, 'version marks disagree'))
+    p, _ = bundle(sub('bvtwo'), bv='1.0.4\n1.0.4\n')
+    check('bundle-version of two lines: refused', refused(p, 'exactly one line'))
+    p, _ = bundle(sub('noname'), name='aa.zip', info={'version': '1.0.4'}, bv='1.0.4\n')
+    check('file name without version: refused', refused(p, 'version marks disagree'))
+    p, _ = bundle(sub('noreb'), files={'trial': b'T', 'touch.sh': b'S'})
+    check('no rebaseline.sh: refused', refused(p, 'no root rebaseline.sh'))
+    p, _ = bundle(sub('c2'), files={'trial': b'T', 'touch.sh': b'S', 'rebaseline.sh': b'echo contract=2\n'})
+    check('rebaseline.sh speaks another contract: refused', refused(p, 'needs contract=1'))
 
     p, _ = bundle(sub('old'), extra_sums=(f'{"0" * 64}  {UP}\n',))
     check('manifest listing the .up (v1.0.2): refused', refused(p, 'v1.0.2 and older'))
@@ -77,11 +97,11 @@ with tempfile.TemporaryDirectory() as t:
     check('inner digest mismatch: refused', refused(p, 'mismatch: trial'))
     files = {'trial': b'T', 'touch.sh': b'S', 'install.sh': b'I'}
     listed = ''.join(f'{hashlib.sha256(files[n]).hexdigest()}  {n}\n' for n in ('trial', 'touch.sh'))
-    p, _ = bundle(sub('unlisted'), files=files, sums=listed)
-    check('file missing from SHA256SUMS: refused', refused(p, "['install.sh']"))
+    p, _ = bundle(sub('unlisted'), files=files, sums=listed, info=None, bv=None)
+    check('file missing from SHA256SUMS: refused', refused(p, "install.sh"))
     p, _ = bundle(sub('dup'), extra_sums=(f'{hashlib.sha256(b"T").hexdigest()}  trial\n',))
     check('line listed twice: refused', refused(p, 'twice'))
-    p, _ = bundle(sub('notrial'), files={'touch.sh': b'S'})
+    p, _ = bundle(sub('notrial'), files={'touch.sh': b'S', 'rebaseline.sh': REB})
     check('no root trial: refused', refused(p, 'no root trial'))
 
     k = m.version_key

@@ -122,6 +122,10 @@ check 'swap fails on file 3: earlier files put back' 'echo "$o" | grep -q "every
 check 'swap fails on file 3: state off' '[ "$(menu | grep "^phase1")" = "phase1    : off" ]'
 mkdir -p "$F/data_persist/cmu-tune/applied"; printf '%s\n' "$(m5 "$F/jci/sm/sm.conf")" "0123 4567" > "$F/data_persist/cmu-tune/applied/jci__sm__sm.conf.rec"
 o=$(menu 4)
+printf '%s\n' "$(m5 "$F/jci/opera/opera_home/opera.ini")" "0123 4567" > "$F/data_persist/cmu-tune/applied/jci__opera__opera_home__opera.ini.rec"
+check 'stale optional record planted' '[ -f "$F/data_persist/cmu-tune/applied/jci__opera__opera_home__opera.ini.rec" ]'
+o=$(menu 4)
+check 'stale optional record: cleared by phase1 off too' '[ ! -f "$F/data_persist/cmu-tune/applied/jci__opera__opera_home__opera.ini.rec" ]'
 check 'stale record from an interrupted run: cleared by phase1 off' '[ ! -f "$F/data_persist/cmu-tune/applied/jci__sm__sm.conf.rec" ] && echo "$o" | grep -q "phase1: already off"'
 check 'swap fails on file 3: no record or backup left' '[ -z "$(ls "$F"/data_persist/cmu-tune/applied/jci__sm__* "$F"/data_persist/cmu-tune/backup/jci__sm__* 2>/dev/null)" ]'
 

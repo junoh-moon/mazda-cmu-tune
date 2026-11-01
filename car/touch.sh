@@ -60,12 +60,36 @@ run_trial() {
 }
 
 # Re-register mazda-aa-dr against the current sm.conf (its own installer, menu 1).
+# SUM_REG: sm files at the last successful registration (assumed registered at start);
+# SUM_TRIED: sm files at the last attempt; REG_FAILED: that attempt failed (a failed install
+# may leave its registration half updated).
 mx5dr_rebaseline() {
     mx5dr_installed || return 0
+    SUM_TRIED=$(sm_sum); REG_FAILED=1
     mx5dr_present || return 1
     show_progress 'Updating MX5 AA DR for the new settings.\n\nKeep the engine running and the USB connected.'
-    run_trial 1 0 && grep -q '^Installation finished' "$OUT"
+    run_trial 1 0 && grep -q '^Installation finished' "$OUT" || return 1
+    SUM_REG=$SUM_TRIED; REG_FAILED=0
 }
+
+# Safety net before a restart and at exit: if the sm files changed since the last attempt and
+# the registration is not known to match them, register again (never repeats an identical try).
+ensure_registered() {
+    mx5dr_installed || return 0
+    cur=$(sm_sum)
+    [ "$cur" != "$SUM_TRIED" ] || return 0
+    [ "$REG_FAILED" = 1 ] || [ "$cur" != "$SUM_REG" ] || return 0
+    log_line 'safety net: registering MX5 AA DR against the current files'
+    if mx5dr_rebaseline; then
+        note 'MX5 AA DR was updated for the\nfiles now in place.'
+    else
+        log_line 'safety net: MX5 AA DR registration failed'
+        note 'MX5 AA DR could not be updated and\nstays off until you REINSTALL it\nfrom its own screen.\n\nSee cmutune-touch-log.txt.'
+    fi
+}
+
+# md5 of the two files mazda-aa-dr pins; compared before and after every phase 1 action.
+sm_sum() { cat "$ROOT/jci/sm/sm.conf" "$ROOT/jci/sm/sm_WCP.conf" 2>/dev/null | md5sum | cut -d' ' -f1; }
 
 state() { run_menu >/dev/null 2>&1; awk -v k="$1" 'index($0, k)==1 {sub(/^[^:]*: */, ""); print; exit}' "$OUT"; }
 field() { echo "$1" | awk '{print $1}'; }
@@ -91,6 +115,7 @@ wait_boot_log() {
 
 do_restart() {
     wait_boot_log
+    ensure_registered
     show_progress 'Restarting the CMU.\n\nKeep the engine running.'
     sync
     if mx5dr_present; then
@@ -127,21 +152,41 @@ do_measure_off() {
     else note 'Could not stop measuring.\n\nTurn phase 1 off first.'; fi
 }
 
+# Every result below is checked against the files (menu state), never inferred from the
+# menu's messages; mazda-aa-dr is re-registered whenever sm.conf or sm_WCP.conf changed.
 do_phase1_on() {
     answer=0
     ask_two 'Turn phase 1 on?\n\nUnused services off (CD, DVD, TV, DAB,\nSirius, Pandora, Stitcher, Aha).' CANCEL 'TURN ON' || answer=$?
     [ "$answer" = 1 ] || return 0
     show_progress 'Turning phase 1 on.\n\nKeep the engine running and the USB connected.'
-    if ! { run_menu 3 && grep -q '^Phase 1 on' "$OUT"; }; then
+    before=$(sm_sum)
+    ok3=no; run_menu 3 && grep -q '^Phase 1 on' "$OUT" && ok3=yes
+    p1=$(state 'phase1    :')
+    if [ "$p1" = off ] && [ "$(sm_sum)" = "$before" ]; then
         note 'Phase 1 was not turned on.\n\nNothing changed. See cmutune-touch-log.txt.'
+        return 0
+    fi
+    # success needs both: the menu finished the whole change and the files say on
+    if [ "$p1" != on ] || [ "$ok3" != yes ]; then
+        log_line "phase1 on: ended '$p1'"
+        do_restore "Phase 1 did not finish ('$p1')."
         return 0
     fi
     if mx5dr_rebaseline; then
         offer_restart 'Phase 1 is on.'
-    else
-        run_menu 4 || :
-        mx5dr_rebaseline || :
+        return 0
+    fi
+    # Back to the original files; a failed mazda-aa-dr install may have left its registration
+    # half updated, so it is registered again against them.
+    run_menu 4 || :
+    p1=$(state 'phase1    :')
+    if [ "$p1" != off ]; then
+        log_line "phase1 on: revert after mx5dr failure ended '$p1'"
+        do_restore "MX5 AA DR could not be updated and\nphase 1 could not be turned back off."
+    elif mx5dr_rebaseline; then
         note 'MX5 AA DR could not be updated,\nso phase 1 was turned back off.\n\nSee cmutune-touch-log.txt.'
+    else
+        note 'Phase 1 was turned back off, but\nMX5 AA DR could not be updated and\nstays off until you REINSTALL it.\n\nSee cmutune-touch-log.txt.'
     fi
 }
 
@@ -149,25 +194,57 @@ do_phase1_off() {
     answer=0
     ask_two 'Turn phase 1 off?\n\nOriginal files come back.' CANCEL 'TURN OFF' || answer=$?
     [ "$answer" = 1 ] || return 0
-    show_progress 'Turning phase 1 off.\n\nKeep the engine running and the USB connected.'
-    if ! { run_menu 4 && grep -q '^Phase 1 off' "$OUT"; }; then
-        note 'Phase 1 was not turned off.\n\nSee cmutune-touch-log.txt.'
-        return 0
+    phase1_off_now 'Phase 1 is off.'
+}
+
+# Turn phase 1 off (also from mixed), re-register mazda-aa-dr if the files changed or $2=always.
+phase1_off_now() {
+    show_progress 'Putting the original files back.\n\nKeep the engine running and the USB connected.'
+    before=$(sm_sum)
+    run_menu 4 || :
+    p1=$(state 'phase1    :')
+    reg=ok
+    if [ "$(sm_sum)" != "$before" ] || [ "${2:-}" = always ]; then mx5dr_rebaseline || reg=failed; fi
+    if [ "$p1" != off ]; then
+        note "Original files are not all back ('$p1').\n\nTry again from the CMU TUNE screen.\nSee cmutune-touch-log.txt."
+    elif [ "$reg" = ok ]; then
+        archive_rollbacks
+        offer_restart "$1"
+    else
+        offer_restart "$1 MX5 AA DR could not\nbe updated and stays off until you\nREINSTALL it from its own screen."
     fi
-    if mx5dr_rebaseline; then offer_restart 'Phase 1 is off.'
-    else offer_restart 'Phase 1 is off. MX5 AA DR could not\nbe updated and stays off until you\nREINSTALL it from its own screen.'; fi
+}
+
+# An earlier run stopped half way (mixed): offer to put the original files back.
+do_restore() {
+    answer=0
+    ask_two "$1\n\nRESTORE puts the original files back\nand updates MX5 AA DR." LATER RESTORE || answer=$?
+    [ "$answer" = 1 ] || return 0
+    phase1_off_now 'Original files are back.' always
+}
+
+# Rollback records are exported to the USB, then moved aside so the notice shows once.
+archive_rollbacks() {
+    ls "$BASE"/logs/rollback-*.txt >/dev/null 2>&1 || return 0
+    run_menu 5 || :
+    mkdir -p "$BASE/logs/seen" 2>/dev/null && mv "$BASE"/logs/rollback-*.txt "$BASE/logs/seen/" 2>/dev/null
 }
 
 # After an automatic rollback sm.conf is original again, so mazda-aa-dr needs re-registering.
+# If the rollback could not finish (phase 1 still on), the original files are put back first.
 do_after_rollback() {
+    if [ "$1" != off ]; then
+        do_restore "Automatic rollback did not finish\n(phase 1 is '$1')."
+        return 0
+    fi
     answer=0
     ask_two 'Phase 1 was rolled back automatically\n(the screen did not come up twice).\n\nUpdate MX5 AA DR and save logs?' LATER UPDATE || answer=$?
     [ "$answer" = 1 ] || return 0
-    run_menu 5 || :
     if mx5dr_rebaseline; then
-        mkdir -p "$BASE/logs/seen" 2>/dev/null && mv "$BASE"/logs/rollback-*.txt "$BASE/logs/seen/" 2>/dev/null
+        archive_rollbacks
         offer_restart 'MX5 AA DR updated. Logs saved.'
     else
+        run_menu 5 || :
         note 'MX5 AA DR could not be updated.\n\nSee cmutune-touch-log.txt.'
     fi
 }
@@ -194,10 +271,12 @@ main_menu() {
         mx5dr_present && do_mx5dr
         return 0
     fi
-    case "$p1" in on|off) ;; *)
-        note "Phase 1 files are '$p1'.\n(changed by another tool)\n\nCMU TUNE changes nothing."; return 0;;
+    case "$p1" in
+        on|off) ;;
+        mixed) do_restore 'An earlier phase 1 change did not finish.'; return 0;;
+        *) note "Phase 1 files are '$p1'.\n(changed by another tool)\n\nCMU TUNE changes nothing."; return 0;;
     esac
-    if ls "$BASE"/logs/rollback-*.txt >/dev/null 2>&1; then do_after_rollback; return 0; fi
+    if ls "$BASE"/logs/rollback-*.txt >/dev/null 2>&1; then do_after_rollback "$p1"; return 0; fi
     info="Phase 1: $p1   Measuring: $prof\nBoot logs: $nlogs   Uptime: $(uptime_s) s"
     if [ "$prof" != on ]; then
         ask_three "$info\n\nChoose an action." 'MX5 AA DR' 'SAVE LOGS' MEASURE || :
@@ -221,6 +300,9 @@ main_menu() {
 }
 
 log_line "touch: started $(date 2>/dev/null) uptime=$(uptime_s)"
+SUM_REG=$(sm_sum); SUM_TRIED=$SUM_REG; REG_FAILED=0
 main_menu
+ensure_registered
+dismiss   # never leave a progress window behind
 rm -f "$OUT" 2>/dev/null || :
 sync 2>/dev/null || :

@@ -48,7 +48,9 @@ cat > "$U/trial" <<EOF
 args=\$(cat | tr '\n' ' ')
 echo "\$args" >> "$F/trial.calls"
 case "\$args" in
-  '1 0 '|'1 ') if [ -f "$F/trial.fail" ]; then echo 'FAIL: Invalid bundle manifest path'; exit 1; fi
+  '1 0 '|'1 ') if [ -f "$F/trial.fail1" ]; then   # fails once; Websockets.js dir then read-only
+                 rm -f "$F/trial.fail1"; chmod 555 "$F/jci/gui/framework/js"; echo 'FAIL: late'; exit 1; fi
+               if [ -f "$F/trial.fail" ]; then echo 'FAIL: Invalid bundle manifest path'; exit 1; fi
                echo 'Installation finished';;
   '5 ') echo 'reboot requested';;
 esac
@@ -57,6 +59,7 @@ echo "echo mx5dr-touch >> '$F/trial.calls'" > "$U/touch.sh"
 chmod +x "$F/jci/tools/jci-dialog"
 
 export CMUTUNE_ROOT=$F CMUTUNE_WAIT_MAX=0
+LOG_U=$U/cmutune-touch-log.txt
 touch_run() { : > "$DLOG"; printf '%s\n' "$@" > "$ANS"; "$SHELL_BIN" "$U/cmutune/touch.sh" >/dev/null 2>&1; }
 m5() { md5sum "$1" | cut -d' ' -f1; }
 want() { awk -v t="$1" '$2==t {print $4}' "$PKG/manifest.txt"; }
@@ -98,6 +101,7 @@ touch_run 1 2 1
 check 'phase1 on + mx5dr fail: reverted to original' '[ "$(m5 "$F/jci/sm/sm.conf")" = "$ORIG_SM" ]'
 check 'phase1 on + mx5dr fail: told' 'grep -q "turned back off" "$DLOG"'
 check 'phase1 on + mx5dr fail: no restart' '! grep -q "^5 " "$F/trial.calls"'
+check 'phase1 on + mx5dr fail: registered again after the revert' '[ "$(calls)" = "1 0 |1 0 |" ]'
 rm -f "$F/trial.fail" "$F/trial.calls"
 
 # 7. mx5dr not installed: no re-registration call
@@ -113,6 +117,45 @@ check 'rollback: logs exported' '[ -f "$U/cmutune-logs/rollback-7.txt" ]'
 check 'rollback: mx5dr re-registered' '[ "$(calls)" = "1 0 |" ]'
 check 'rollback: record moved' '[ ! -f "$F/data_persist/cmu-tune/logs/rollback-7.txt" ] && [ -f "$F/data_persist/cmu-tune/logs/seen/rollback-7.txt" ]'
 rm -rf "$U/cmutune-logs" "$F/trial.calls"
+
+# 8b. phase 1 fails late inside the menu (console step): files checked, truly unchanged
+SM_SUMS() { cat "$F/jci/sm/sm.conf" "$F/jci/sm/sm_WCP.conf" | md5sum; }
+chmod 555 "$F/data/log"; touch_run 1 2 1; chmod 755 "$F/data/log"
+check 'late failure: told nothing changed, no mx5dr call' 'grep -q "Nothing changed" "$DLOG" && [ "$(m5 "$F/jci/sm/sm.conf")" = "$ORIG_SM" ] && [ ! -f "$F/trial.calls" ] && left'
+
+# 8c. mixed (an earlier run stopped half way): RESTORE puts originals back and re-registers
+BK=$F/data_persist/cmu-tune/backup; mkdir -p "$BK"; cp -p "$F/jci/sm/sm.conf" "$BK/jci__sm__sm.conf.orig"
+cp -p "$U/cmutune/payload/sm.conf" "$F/jci/sm/sm.conf"
+touch_run 0
+check 'mixed, LATER: offered RESTORE, nothing changed' 'grep -q "did not finish" "$DLOG" && [ "$(m5 "$F/jci/sm/sm.conf")" = "$(want /jci/sm/sm.conf)" ] && [ ! -f "$F/trial.calls" ]'
+touch_run 1 0
+check 'mixed, RESTORE: original, mx5dr re-registered' '[ "$(m5 "$F/jci/sm/sm.conf")" = "$ORIG_SM" ] && [ "$(calls)" = "1 0 |" ] && grep -q "Original files are back" "$DLOG"'
+rm -f "$F/trial.calls"
+
+# 8d. automatic rollback could not finish (phase 1 still on): RESTORE first, then records archived
+touch_run 1 2 1 0; rm -f "$F/trial.calls"
+echo result=incomplete > "$F/data_persist/cmu-tune/logs/rollback-8.txt"
+touch_run 1 0
+check 'unfinished rollback: originals back, mx5dr updated' '[ "$(m5 "$F/jci/sm/sm.conf")" = "$ORIG_SM" ] && [ "$(calls)" = "1 0 |" ] && grep -q "rollback did not finish" "$DLOG"'
+check 'unfinished rollback: record exported and moved' '[ -f "$U/cmutune-logs/rollback-8.txt" ] && [ ! -f "$F/data_persist/cmu-tune/logs/rollback-8.txt" ]'
+rm -rf "$U/cmutune-logs" "$F/trial.calls"
+
+# 8e. menu reports failure although the files read "on": not treated as success, RESTORE offered
+mv "$U/cmutune/menu" "$U/cmutune/menu.real"
+printf '%s\n' '#!/bin/sh' 'in=$(cat); printf "%s\n" "$in" | sh "$(dirname "$0")/menu.real"; rc=$?' 'case "$in" in 3*) exit 1;; esac; exit $rc' > "$U/cmutune/menu"
+touch_run 1 2 1 1 0
+mv -f "$U/cmutune/menu.real" "$U/cmutune/menu"
+check 'menu failed, files on: RESTORE path, originals back' 'grep -q "did not finish" "$DLOG" && ! grep -q "Phase 1 is on" "$DLOG" && [ "$(m5 "$F/jci/sm/sm.conf")" = "$ORIG_SM" ] && [ "$(calls)" = "1 0 |" ]'
+rm -f "$F/trial.calls"
+
+# 8f. install fails once after phase 1 on, and the revert ends mixed; LATER on RESTORE:
+#     the safety net still registers mazda-aa-dr against the files now in place
+: > "$F/trial.fail1"
+touch_run 1 2 1 0
+chmod 755 "$F/jci/gui/framework/js"
+check 'failed install + mixed revert: registered again at exit' '[ "$(calls)" = "1 0 |1 0 |" ] && grep -q "safety net: registering" "$LOG_U" && grep -q "could not be turned back off" "$DLOG" && grep -q "was updated for the" "$DLOG"'
+rm -f "$F/trial.calls"; touch_run 1 0; rm -f "$F/trial.calls"
+check 'failed install + mixed revert: RESTORE recovers' '[ "$(m5 "$F/jci/sm/sm.conf")" = "$ORIG_SM" ] && [ "$(m5 "$F/jci/gui/framework/js/Websockets.js")" != "$(want /jci/gui/framework/js/Websockets.js)" ]'
 
 # 9. RESTART waits for this boot's log only when missing; with the log present it restarts at once
 touch_run 1 2 1 0       # phase1 off again (state: profiler on, phase1 off)

@@ -26,6 +26,8 @@ echo "0123456789abcdef" > "$F/proc/sys/kernel/random/boot_id"
 echo "0.1 0.2 0.3 1/100 1" > "$F/proc/loadavg"
 head -8 /proc/meminfo > "$F/proc/meminfo"
 ORIG=$F.orig; mkdir -p "$ORIG"; trap 'rm -rf "$F" "$ORIG"' EXIT
+# private copy of the package: failure tests corrupt payloads, never the shared out/cmutune
+mkdir -p "$F/usb"; cp -r "$PKG" "$F/usb/cmutune"; PKG=$F/usb/cmutune
 for p in jci/sm/sm.conf jci/sm/sm_WCP.conf jci/gui/framework/js/Websockets.js jci/scripts/stage_1.sh data/log/syslog-ng.conf; do
     mkdir -p "$ORIG/$(dirname "$p")"; cp -p "$F/$p" "$ORIG/$p"
 done

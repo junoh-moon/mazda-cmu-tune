@@ -241,6 +241,15 @@ o=$(menu)
 check 'rollback: menu shows it' 'echo "$o" | grep -q "ROLLBACK happened"'
 rm -f "$F"/data_persist/cmu-tune/logs/rollback-*.txt
 
+# rollback where an optional file cannot be restored (directory read-only): services back,
+# probation kept so the next boot retries the optional file
+o=$(menu 3); boot; boot
+chmod 555 "$F/jci/gui/apps/system/js"; boot; chmod 755 "$F/jci/gui/apps/system/js"
+check 'rollback, optional stuck: services original, probation kept' 'same jci/sm/sm.conf && [ -f "$PROB" ] && grep -q "optional_left=menus" "$F"/data_persist/cmu-tune/logs/rollback-*.txt'
+rm -f "$F"/data_persist/cmu-tune/logs/rollback-*.txt; boot
+check 'rollback, optional stuck: next boot finishes it' 'same jci/gui/apps/system/js/systemApp.js && [ ! -f "$PROB" ] && grep -q "^result=restored" "$F"/data_persist/cmu-tune/logs/rollback-*.txt'
+rm -f "$F"/data_persist/cmu-tune/logs/rollback-*.txt
+
 # rollback that cannot finish (backup gone): probation kept, record says so, retried next boot
 o=$(menu 3)
 echo 2 > "$PROB"; mv "$F/data_persist/cmu-tune/backup/jci__sm__sm.conf.orig" "$F.bk"

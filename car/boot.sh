@@ -22,10 +22,16 @@ rollback() {
                 on|mixed) item_off "$it" || echo "WARN: $it not all original ($(item_state "$it"))";;
             esac
         done
-        if [ "$(item_state phase1)" = off ]; then
+        # done only when the services and every CMU-owned optional file are original again
+        # (an optional file another tool changed is not ours to restore)
+        opt_left=
+        for it in menus cache; do
+            case "$(item_state "$it")" in on|mixed) opt_left="$opt_left $it";; esac
+        done
+        if [ "$(item_state phase1)" = off ] && [ -z "$opt_left" ]; then
             echo stock > "$BASE/state"; rm -f "$BASE/probation" "$BASE/installed-version"; echo 'result=restored'
         else
-            echo "result=incomplete state=$(item_state phase1) (retried next boot)"
+            echo "result=incomplete state=$(item_state phase1) optional_left=${opt_left# } (retried next boot)"
         fi
         finish_mounts
     ) > "$rec" 2>&1

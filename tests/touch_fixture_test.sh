@@ -15,11 +15,12 @@ check() { if eval "$2"; then ok "$1"; else bad "$1"; fi; }
 
 F=$(mktemp -d); trap 'rm -rf "$F"' EXIT
 U=$F/tmp/mnt/sda1
-mkdir -p "$F/jci/sm" "$F/jci/gui/framework/js" "$F/jci/scripts" "$F/jci/tools" "$F/data/log" \
+mkdir -p "$F/jci/sm" "$F/jci/gui/framework/js" "$F/jci/gui/apps/system/js" "$F/jci/scripts" "$F/jci/tools" "$F/data/log" \
          "$F/data_persist/mx5-aa-dr" "$F/proc/sys/kernel/random" "$U"
 cp "$CAR_SM/../version.ini" "$F/jci/version.ini"
 cp "$CAR_SM/sm.conf" "$CAR_SM/sm_WCP.conf" "$F/jci/sm/"
 cp "$ROOTFS/jci/gui/framework/js/Websockets.js" "$F/jci/gui/framework/js/"
+cp "$ROOTFS/jci/gui/apps/system/js/systemApp.js" "$F/jci/gui/apps/system/js/"
 cp "$ROOTFS/jci/scripts/stage_1.sh" "$F/jci/scripts/"
 cp "$ROOTFS/etc/syslog-ng.conf" "$F/data/log/syslog-ng.conf"
 echo "123.45 100.00" > "$F/proc/uptime"
@@ -129,7 +130,7 @@ reset
 
 # 2. INSTALL: profiler + payload, the car's rebaseline.sh registers, restart without asking
 touch_run 1 1
-check 'install: files in place' 'sm_is "$P1_SM" && prof_on'
+check 'install: files in place' 'sm_is "$P1_SM" && prof_on && [ "$(m5 "$F/jci/gui/apps/system/js/systemApp.js")" = "$(want /jci/gui/apps/system/js/systemApp.js)" ]'
 check 'install: registered once via rebaseline, no trial call' '[ "$(regs)" = 1 ] && pin_ok && [ ! -f "$F/trial.calls" ]'
 check 'install: progress, then restart without a question' 'grep -q "Installing CMU TUNE" "$DLOG" && grep -q "Installed. Restarting" "$DLOG" && restarted && left'
 check 'installed: probation armed for the next boot' '[ "$(cat "$PRB")" = 0 ]'
@@ -151,7 +152,7 @@ reset
 # 4. REMOVE with registration stopping half way: originals back, profiler off, told, restarted
 echo '3 partial:enable' > "$F/reb.mode"
 touch_run 1 1
-check 'remove + partial: originals back, profiler off' 'sm_is "$ORIG_SM" && ! prof_on'
+check 'remove + partial: originals back, profiler off' 'sm_is "$ORIG_SM" && ! prof_on && cmp -s "$F/jci/gui/apps/system/js/systemApp.js" "$ROOTFS/jci/gui/apps/system/js/systemApp.js"'
 check 'remove + partial: told once, still restarted' 'grep -q "stopped half way" "$DLOG" && [ "$(regs)" = 1 ] && restarted'
 reset; repin
 

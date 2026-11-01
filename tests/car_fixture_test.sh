@@ -14,11 +14,12 @@ check() { if eval "$2"; then ok "$1"; else bad "$1"; fi; }
 
 F=$(mktemp -d)
 trap 'rm -rf "$F"' EXIT
-mkdir -p "$F/jci/sm" "$F/jci/gui/framework/js" "$F/jci/scripts" "$F/data/log" "$F/data_persist" "$F/tmp" \
+mkdir -p "$F/jci/sm" "$F/jci/gui/framework/js" "$F/jci/gui/apps/system/js" "$F/jci/scripts" "$F/data/log" "$F/data_persist" "$F/tmp" \
          "$F/proc/sys/kernel/random"
 cp "$VERSION_INI" "$F/jci/version.ini"
 cp "$CAR_SM/sm.conf" "$CAR_SM/sm_WCP.conf" "$F/jci/sm/"
 cp "$ROOTFS/jci/gui/framework/js/Websockets.js" "$F/jci/gui/framework/js/"
+cp "$ROOTFS/jci/gui/apps/system/js/systemApp.js" "$F/jci/gui/apps/system/js/"
 cp "$ROOTFS/jci/scripts/stage_1.sh" "$F/jci/scripts/"
 cp "$ROOTFS/etc/syslog-ng.conf" "$F/data/log/syslog-ng.conf"
 echo "123.45 100.00" > "$F/proc/uptime"
@@ -28,7 +29,7 @@ head -8 /proc/meminfo > "$F/proc/meminfo"
 ORIG=$F.orig; mkdir -p "$ORIG"; trap 'rm -rf "$F" "$ORIG"' EXIT
 # private copy of the package: failure tests corrupt payloads, never the shared out/cmutune
 mkdir -p "$F/usb"; cp -r "$PKG" "$F/usb/cmutune"; PKG=$F/usb/cmutune
-for p in jci/sm/sm.conf jci/sm/sm_WCP.conf jci/gui/framework/js/Websockets.js jci/scripts/stage_1.sh data/log/syslog-ng.conf; do
+for p in jci/sm/sm.conf jci/sm/sm_WCP.conf jci/gui/framework/js/Websockets.js jci/scripts/stage_1.sh data/log/syslog-ng.conf jci/gui/apps/system/js/systemApp.js; do
     mkdir -p "$ORIG/$(dirname "$p")"; cp -p "$F/$p" "$ORIG/$p"
 done
 export CMUTUNE_ROOT=$F
@@ -55,6 +56,7 @@ check 'phase1 on: sm_WCP.conf' '[ "$(m5 "$F/jci/sm/sm_WCP.conf")" = "$(want /jci
 check 'phase1 on: Websockets.js' '[ "$(m5 "$F/jci/gui/framework/js/Websockets.js")" = "$(want /jci/gui/framework/js/Websockets.js)" ]'
 check 'phase1 on: console line replaced' '! grep -q "destination(d_console);" "$F/data/log/syslog-ng.conf" && grep -q "^[[:space:]]*destination(d_dummy);" "$F/data/log/syslog-ng.conf"'
 check 'phase1 on: label' '[ "$(cat "$F/data_persist/cmu-tune/state")" = phase1 ]'
+check 'phase1 on: menus hidden too' '[ "$(m5 "$F/jci/gui/apps/system/js/systemApp.js")" = "$(want /jci/gui/apps/system/js/systemApp.js)" ] && menu | grep -q "^menus     : on"'
 check 'phase1 on: mx5dr reminder' 'echo "$o" | grep -q "mx5dr: run its menu 1"'
 check 'phase1 on: only one syslog line differs' '[ "$(awk "NR==FNR {a[FNR]=\$0; next} a[FNR]!=\$0 {c++} END {print c+0}" "$ORIG/data/log/syslog-ng.conf" "$F/data/log/syslog-ng.conf")" = 1 ]'
 
@@ -65,9 +67,24 @@ o=$(menu 2)
 check 'profiler off refused while phase1 on' 'echo "$o" | grep -q "turn phase1 off first" && [ "$(m5 "$F/jci/scripts/stage_1.sh")" = "$(want /jci/scripts/stage_1.sh)" ]'
 
 o=$(menu 4)
-for p in jci/sm/sm.conf jci/sm/sm_WCP.conf jci/gui/framework/js/Websockets.js data/log/syslog-ng.conf; do
+for p in jci/sm/sm.conf jci/sm/sm_WCP.conf jci/gui/framework/js/Websockets.js data/log/syslog-ng.conf jci/gui/apps/system/js/systemApp.js; do
     check "phase1 off: $p byte-identical" "same $p"
 done
+
+# systemApp.js changed by another tool: phase 1 still goes on, that file is left alone
+printf ' ' >> "$F/jci/gui/apps/system/js/systemApp.js"; cp -p "$F/jci/gui/apps/system/js/systemApp.js" "$F.sa"
+o=$(menu 3)
+check 'menus foreign: phase 1 on anyway, file untouched, warned' 'echo "$o" | grep -q "^Phase 1 on" && echo "$o" | grep -q "WARN: menus skipped (foreign)" && cmp -s "$F.sa" "$F/jci/gui/apps/system/js/systemApp.js"'
+o=$(menu 4)
+check 'menus foreign: phase 1 off, file still untouched' 'echo "$o" | grep -q "^Phase 1 off" && cmp -s "$F.sa" "$F/jci/gui/apps/system/js/systemApp.js" && same jci/sm/sm.conf'
+cp -p "$ORIG/jci/gui/apps/system/js/systemApp.js" "$F/jci/gui/apps/system/js/systemApp.js"; rm -f "$F.sa"
+
+# systemApp.js cannot be replaced (directory read-only): phase 1 on, menus put back, warned
+chmod 555 "$F/jci/gui/apps/system/js"
+o=$(menu 3)
+chmod 755 "$F/jci/gui/apps/system/js"
+check 'menus swap fails: phase 1 on anyway, file original, warned' 'echo "$o" | grep -q "^Phase 1 on" && echo "$o" | grep -q "WARN: menus left as they were (off)" && same jci/gui/apps/system/js/systemApp.js'
+o=$(menu 4)
 check 'phase1 off: label' '[ "$(cat "$F/data_persist/cmu-tune/state")" = stock ]'
 
 # ---- failure paths: phase 1 is all or nothing, and the output says what happened ----
@@ -207,8 +224,9 @@ boot
 check 'probation: 1 after an unconfirmed boot' '[ "$(cat "$F/data_persist/cmu-tune/probation")" = 1 ] && [ "$(m5 "$F/jci/sm/sm.conf")" = "$(want /jci/sm/sm.conf)" ]'
 boot
 check 'probation: 2, still phase 1' '[ "$(cat "$F/data_persist/cmu-tune/probation")" = 2 ] && [ "$(m5 "$F/jci/sm/sm.conf")" = "$(want /jci/sm/sm.conf)" ]'
+check 'probation: menus hidden before the rollback' '[ "$(m5 "$F/jci/gui/apps/system/js/systemApp.js")" = "$(want /jci/gui/apps/system/js/systemApp.js)" ]'
 boot
-for p in jci/sm/sm.conf jci/sm/sm_WCP.conf jci/gui/framework/js/Websockets.js data/log/syslog-ng.conf; do
+for p in jci/sm/sm.conf jci/sm/sm_WCP.conf jci/gui/framework/js/Websockets.js data/log/syslog-ng.conf jci/gui/apps/system/js/systemApp.js; do
     check "rollback: $p byte-identical" "same $p"
 done
 check 'rollback: label stock, probation cleared' '[ "$(cat "$F/data_persist/cmu-tune/state")" = stock ] && [ ! -f "$F/data_persist/cmu-tune/probation" ]'

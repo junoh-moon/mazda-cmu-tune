@@ -3,7 +3,7 @@
 
 Inputs:
   --car-sm DIR     directory with the car's current sm.conf and sm_WCP.conf (vehicle export)
-  --rootfs DIR     stock NA 74.00.324A root filesystem (Websockets.js, stage_1.sh)
+  --rootfs DIR     stock NA 74.00.324A root filesystem (Websockets.js, systemApp.js, stage_1.sh)
   --out DIR        output folder; becomes <USB root>/cmutune
 Every payload is regenerated and validated here; the car only compares md5 values and swaps files.
 """
@@ -51,6 +51,13 @@ def main():
     run(py + [os.path.join(REPO, 'patches/websockets_isstack.py'), ws_src, ws_dst])
     run(['node', os.path.join(REPO, 'tests/websockets_isstack_test.js'), ws_src, ws_dst])
     rows.append(('phase1', '/jci/gui/framework/js/Websockets.js', md5(ws_src), md5(ws_dst), 'Websockets.js'))
+
+    # optional item: hidden entertainment entries (never blocks phase 1, see car/menu menus_on)
+    sa_src = os.path.join(a.rootfs, 'jci/gui/apps/system/js/systemApp.js')
+    sa_dst = os.path.join(pay, 'systemApp.js')
+    run(py + [os.path.join(REPO, 'patches/systemapp_hide_sources.py'), sa_src, sa_dst])
+    run(['node', os.path.join(REPO, 'tests/systemapp_hide_sources_test.js'), sa_src, sa_dst])
+    rows.append(('menus', '/jci/gui/apps/system/js/systemApp.js', md5(sa_src), md5(sa_dst), 'systemApp.js'))
 
     st_src = os.path.join(a.rootfs, 'jci/scripts/stage_1.sh')
     st_dst = os.path.join(pay, 'stage_1.sh')

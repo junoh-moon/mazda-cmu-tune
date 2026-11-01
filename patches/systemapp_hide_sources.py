@@ -1,9 +1,13 @@
 #!/usr/bin/env python3
-"""Hide entertainment sources whose services phase 1 turns off (or this car does not have).
+"""Two small edits in /jci/gui/apps/system/js/systemApp.js (the optional "menus" item).
 
-Edits only _buildEntertainmentDataList in /jci/gui/apps/system/js/systemApp.js: the list shown
-on screen skips these appNames; the master list (and the USB/CarPlay/AA index arithmetic built on
-it) is untouched. Fail-closed: every anchor must be found exactly once.
+1. Hide entertainment sources whose services phase 1 turns off (or this car does not have):
+   only _buildEntertainmentDataList changes; the master list (and the USB/CarPlay/AA index
+   arithmetic built on it) is untouched.
+2. Start-up disclaimer: its timer goes from 3500 ms to 0 when the screen first shows (it then
+   leaves through its own "Timeout" path, as if the time had run out), and to 1000 ms for the
+   retry the stock code arms when the screen did not go away (0 there would resend in a loop).
+Fail-closed: every anchor must be found exactly once.
 Usage: systemapp_hide_sources.py <in systemApp.js> <out systemApp.js>
 """
 import sys
@@ -18,7 +22,26 @@ NEW_COND = ('        if (this._masterEntertainmentDataList.items[i].appData.isVi
             '            && !cmutuneHidden[this._masterEntertainmentDataList.items[i].appData.appName])  // cmu-tune\n')
 
 
+DISC_FIRST = 'systemApp.prototype._displayedDisclaimer = function()'
+DISC_RETRY = 'systemApp.prototype._disclaimerTimedout = function()'
+DISC_LINE = '        this._disclaimerTime.remaining = 3500;\n'
+
+
+def set_disclaimer(text, func, ms):
+    if text.count(func) != 1:
+        raise SystemExit(f'expected exactly one {func!r}')
+    start = text.index(func)
+    end = text.index('\n};', start)
+    body = text[start:end]
+    if body.count(DISC_LINE) != 1:
+        raise SystemExit(f'expected exactly one 3500 ms disclaimer timer in {func!r}')
+    body = body.replace(DISC_LINE, f'        this._disclaimerTime.remaining = {ms};  // cmu-tune (was 3500)\n')
+    return text[:start] + body + text[end:]
+
+
 def patch(text):
+    text = set_disclaimer(text, DISC_FIRST, 0)
+    text = set_disclaimer(text, DISC_RETRY, 1000)
     if text.count(FUNC) != 1:
         raise SystemExit(f'expected exactly one {FUNC!r}')
     start = text.index(FUNC)
@@ -35,4 +58,4 @@ if __name__ == '__main__':
     src, dst = sys.argv[1:3]
     data = open(src, 'rb').read().decode('latin-1')  # byte-preserving round trip
     open(dst, 'wb').write(patch(data).encode('latin-1'))
-    print('hid', len(HIDDEN), 'entertainment sources')
+    print('hid', len(HIDDEN), 'entertainment sources; disclaimer timer 0 ms (retry 1000 ms)')

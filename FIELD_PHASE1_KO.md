@@ -67,6 +67,7 @@ CMU TUNE은 쓰지 않는 서비스(CD, DVD, TV, DAB, Sirius, Pandora, Stitcher,
 ## 알아 둘 점
 
 - 엔터테인먼트 메뉴에서 Aha, Stitcher, Pandora, SiriusXM, DAB, CD, DVD, TV 항목이 사라집니다. FM/AM, 블루투스, USB, Android Auto, AUX는 그대로입니다.
+- 시동 때의 경고 창(`Distraction may cause accidents...`)이 3.5초를 기다리지 않고 바로 넘어갑니다.
   - 차의 메뉴 화면 파일이 다른 도구로 바뀌어 있으면 숨기기만 건너뜁니다. 나머지는 그대로 설치됩니다. 화면 캐시 설정 파일도 마찬가지입니다.
 - 설치하면 부팅 기록(시간, 메모리)이 계속 쌓입니다. 정상 부팅 확인과 자동 복구에 쓰입니다. 부하는 부팅 후 몇 분 동안 1초마다 프로세스 목록을 읽는 정도입니다.
 - 터치 모드나 km/L 패치를 다시 설치해야 할 때는 **먼저 CMU TUNE을 제거하십시오.**

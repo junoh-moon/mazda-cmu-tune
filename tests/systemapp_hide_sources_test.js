@@ -46,4 +46,23 @@ ok(pat.app._masterEntertainmentDataList.items.length === stock.app._masterEntert
   'master list unchanged (USB/CarPlay/AA index arithmetic intact)');
 ok(pat.app._USB1EntIndex === stock.app._USB1EntIndex && pat.app._USB2EntIndex === stock.app._USB2EntIndex,
   'USB indexes unchanged');
+// Disclaimer: run the real _displayedDisclaimer / _disclaimerTimedout with a fake timer.
+function disclaimer(path) {
+  const src = fs.readFileSync(path, 'latin1');
+  const timers = [], sent = [];
+  const ctx = { log: { debug() {} }, Date, setTimeout: (f, ms) => { timers.push(ms); return timers.length; },
+    clearTimeout() {}, framework: { sendEventToMmui: (a, e) => sent.push(e) } };
+  vm.createContext(ctx);
+  vm.runInContext('function systemApp() { this._disclaimerTime = { reset: true, remaining: 0, whenStarted: 0, timeoutId: null }; this.uiaId = "system"; }', ctx);
+  ['_displayedDisclaimer', '_disclaimerTimedout'].forEach((n) => vm.runInContext(extract(src, n), ctx));
+  const app = vm.runInContext('new systemApp()', ctx);
+  app._currentContext = { ctxtId: 'Disclaimer' };
+  app._displayedDisclaimer();      // first show
+  app._disclaimerTimedout();       // timer fired, screen still there: the stock retry
+  return { timers, sent };
+}
+const ds = disclaimer(process.argv[2]), dp = disclaimer(process.argv[3]);
+ok(JSON.stringify(ds.timers) === '[3500,3500]', 'stock disclaimer: 3500 ms, retry 3500 ms');
+ok(JSON.stringify(dp.timers) === '[0,1000]', 'patched disclaimer: 0 ms, retry 1000 ms (no resend loop)');
+ok(dp.sent.includes('Timeout') && dp.sent.includes('DisposeIntroVideo'), 'patched disclaimer leaves through its own Timeout');
 process.exit(bad ? 1 : 0);

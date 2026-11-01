@@ -39,7 +39,7 @@
 | G1-3 | 음성 명령 끄기 | 보류. natp → TTS → 문자/전화번호부 연쇄 의존 | - |
 | G1-4 | 로그 감소 | **보류**(2026-11-01). 시리얼 콘솔은 1단계에서 끔. 나머지는 이득이 작고(syslog-ng 부팅 3분간 CPU 약 5 s) mazda-aa-dr 진단 로그를 줄이며, `-vvv` 제거는 설치된 sm.conf 이전 판 처리가 먼저 필요 | §5 |
 | G1-5 | 브라우저 캐시 확대 | **구현**(v0.3.0, 선택 항목): `[Cache] Figure` 8000→16000 KB, `Document` 1000→2000 KB. 실차 미검증 | `patches/opera_cache.py` |
-| G1-1b | 꺼진 서비스의 메뉴 숨기기 | **구현**(v0.3.0, 선택 항목): `systemApp.js` `_buildEntertainmentDataList` 필터. 실차 미검증 | `patches/systemapp_hide_sources.py`, `tests/systemapp_hide_sources_test.js` |
+| G1-1b | 꺼진 서비스의 메뉴 숨기기, 시동 경고 창 대기 없애기 | **구현**(v0.3.0, 선택 항목): `systemApp.js` `_buildEntertainmentDataList` 필터. 경고 창 타이머 3500→0 ms(재시도 3500→1000 ms, 0이면 재전송 루프). 실차 미검증 | `patches/systemapp_hide_sources.py`, `tests/systemapp_hide_sources_test.js` |
 | G1-6 | 메시지 순서 버그 | **오프라인 구현과 테스트 통과**, 실차 미검증 | `patches/websockets_isstack.py`, `tests/websockets_isstack_test.js` |
 | G1-7 | 부팅 단축 | 측정 도구 미구현 | §7 |
 | G1-8 | 메모리 여유 확대 | 기준선 1회분 확보(여유 약 176 MB) | §1 |

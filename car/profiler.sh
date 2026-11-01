@@ -76,9 +76,11 @@ snapshot() {
 
 # Probation counts boots since phase 1 was armed (boot.sh adds 1 at every boot start). At 0 the
 # running system still uses the old files (armed during this boot): nothing to confirm yet.
+# At 3 or more an automatic rollback was already started; only its completion (or phase 1 off)
+# ends probation, so an unfinished rollback is retried on every boot.
 armed_booted() {
     c=$(cat "$BASE/probation" 2>/dev/null); case "$c" in ''|*[!0-9]*) return 1;; esac
-    [ "$c" -ge 1 ]
+    [ "$c" -ge 1 ] && [ "$c" -le 2 ]
 }
 
 pid_of() { echo "$listing" | awk -v p="$1" 'index($0, p) {print $1; exit}'; }

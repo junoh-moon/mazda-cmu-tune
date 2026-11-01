@@ -287,6 +287,10 @@ o=$(menu 7)
 check 'touch confirm: nothing pending is harmless' 'echo "$o" | grep -q "No screen confirmation pending"'
 echo 0 > "$PROB"; o=$(menu 7)
 check 'touch confirm: armed this boot is not confirmed' '[ "$(cat "$PROB")" = 0 ] && echo "$o" | grep -q "Restart first"'
+echo 3 > "$PROB"; o=$(menu 7)
+check 'touch confirm: rollback pending is not confirmed' '[ "$(cat "$PROB")" = 3 ] && echo "$o" | grep -q "Rollback pending"'
+echo 3 > "$PROB"; uiboot_nocount 1300
+check 'profiler: rollback pending is not confirmed' '[ "$(cat "$PROB")" = 3 ] && ! grep -q "^confirmed" "$log"'
 rm -f "$PROB"
 
 o=$(menu 4 2)

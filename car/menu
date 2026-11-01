@@ -100,7 +100,10 @@ phase1_off() {
 ui_confirm() {
     [ -f "$BASE/probation" ] || { echo 'No screen confirmation pending.'; return 0; }
     # 0 = armed during this boot: the screen still runs the old files, so it proves nothing yet
-    [ "$(cat "$BASE/probation")" != 0 ] || { echo 'Restart first: phase 1 starts with the next boot.'; return 0; }
+    c=$(cat "$BASE/probation")
+    [ "$c" != 0 ] || { echo 'Restart first: phase 1 starts with the next boot.'; return 0; }
+    # 3+ = an automatic rollback already started; it is retried until it completes
+    case "$c" in 1|2) ;; *) echo 'Rollback pending: not confirmed.'; return 0;; esac
     rm -f "$BASE/probation"; sync
     echo "touch_confirmed uptime=$(cut -d' ' -f1 "$ROOT/proc/uptime") boot=$(cat "$BASE/bootcount" 2>/dev/null)" >> "$BASE/logs/ui-confirm.txt"
     echo 'Screen confirmed.'

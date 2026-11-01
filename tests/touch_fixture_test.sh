@@ -162,6 +162,17 @@ check 'failed install + mixed revert: registered again at exit' '[ "$(calls)" = 
 rm -f "$F/trial.calls"; touch_run 1 0; rm -f "$F/trial.calls"
 check 'failed install + mixed revert: RESTORE recovers' '[ "$(m5 "$F/jci/sm/sm.conf")" = "$ORIG_SM" ] && [ "$(m5 "$F/jci/gui/framework/js/Websockets.js")" != "$(want /jci/gui/framework/js/Websockets.js)" ]'
 
+# 8g. unfinished automatic rollback (probation 3, mixed) and RESTORE fails again: the button
+#     press must not end probation, so the next boot retries the rollback
+BK=$F/data_persist/cmu-tune/backup
+cp -p "$U/cmutune/payload/sm.conf" "$F/jci/sm/sm.conf"; mv "$BK/jci__sm__sm.conf.orig" "$F.bk"
+echo 3 > "$F/data_persist/cmu-tune/probation"; echo result=incomplete > "$F/data_persist/cmu-tune/logs/rollback-9.txt"
+touch_run 1 0
+check 'rollback pending + RESTORE fails: probation kept' '[ "$(cat "$F/data_persist/cmu-tune/probation")" = 3 ]'
+mv "$F.bk" "$BK/jci__sm__sm.conf.orig"; touch_run 1 0
+check 'rollback pending + RESTORE works: probation ended' '[ ! -f "$F/data_persist/cmu-tune/probation" ] && [ "$(m5 "$F/jci/sm/sm.conf")" = "$ORIG_SM" ]'
+rm -rf "$U/cmutune-logs" "$F/trial.calls"
+
 # 9. RESTART waits for this boot's log only when missing; with the log present it restarts at once
 touch_run 1 2 1 0       # phase1 off again (state: profiler on, phase1 off)
 rm -f "$F/trial.calls"

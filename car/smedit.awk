@@ -70,6 +70,8 @@ FNR == 1 { pass++; incom = 0; owner = ""; lines_in = 0 }
     if ((m ~ /<services[^A-Za-z0-9_]/ || m ~ /<services$/) && !match(m, /<services[^A-Za-z0-9_][^>]*>/))
         die("services tag not on one line " FNR)
     if (match(m, /<services[^A-Za-z0-9_][^>]*>/) && !have_default) {
+        if (index(substr(line, RSTART, RLENGTH), "'") || substr(line, RSTART, RLENGTH) ~ /[ \t]=|=[ \t]/)
+            die("unsupported attribute syntax on line " FNR)
         have_default = 1; default_auto = attr(substr(line, RSTART, RLENGTH), "autorun")
     }
     # start tag (one per line, on one line)
@@ -78,6 +80,9 @@ FNR == 1 { pass++; incom = 0; owner = ""; lines_in = 0 }
         if (gsub(/<service[^A-Za-z0-9_]/, "&", m) > 1) die("two service tags on line " FNR)
         if (!match(m, /<service[^A-Za-z0-9_][^>]*>/)) die("service tag not closed on line " FNR)
         tagpos = RSTART; taglen = RLENGTH; tag = substr(line, RSTART, RLENGTH)
+        # attributes only as name="value": other legal XML forms are refused, not half-understood
+        if (index(tag, "'") || tag ~ /[ \t]=|=[ \t]/) die("unsupported attribute syntax on line " FNR)
+        t_ = tag; if (gsub(/[ \t]autorun=/, "&", t_) > 1) die("autorun given twice on line " FNR)
         name = attr(tag, "name")
         if (!attr_found) die("service without a name on line " FNR)
         if (substr(tag, taglen - 1, 1) != "/") owner = name   # a self-closing tag owns nothing

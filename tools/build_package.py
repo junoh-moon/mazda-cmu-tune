@@ -10,7 +10,7 @@ Every payload is regenerated and validated here; the car only compares md5 value
 import argparse, hashlib, os, shutil, subprocess, sys
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-VERSION = '0.1.1'
+VERSION = '0.1.2'
 
 
 def md5(path):

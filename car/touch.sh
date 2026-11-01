@@ -34,15 +34,28 @@ show_progress() {
 ask_two() {   # left returns 0 (safe), right returns 1
     dismiss; answer=0
     "$DIALOG" --confirm --title="$TITLE" --text="$1" --ok-label="$2" --cancel-label="$3" >/dev/null 2>&1 || answer=$?
+    screen_ok
     return "$answer"
 }
 ask_three() { # 0 / 1 / 2 left to right; only navigates or leads to a two-button confirm
     dismiss; answer=0
     "$DIALOG" --3-button-dialog --title="$TITLE" --text="$1" --ok-label="$2" --cancel-label="$3" \
         --button3-label="$4" >/dev/null 2>&1 || answer=$?
+    screen_ok
     return "$answer"
 }
 note() { ask_two "$1" OK CLOSE || :; }
+
+# A press of the right or middle button can only come from a person looking at a working
+# screen (an error return could look like the left button's 0), so it confirms phase 1 once.
+confirmed=no
+screen_ok() {
+    [ "$confirmed" = no ] || return 0
+    case "$answer" in 1|2) ;; *) return 0;; esac
+    confirmed=yes
+    [ -f "$BASE/probation" ] || return 0
+    run_menu 7 || :
+}
 
 run_menu() {  # feed cmu-tune menu lines; a trailing 0 exits the menu
     menu_rc=0

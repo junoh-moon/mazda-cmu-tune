@@ -84,6 +84,11 @@ check 'phase1 on: sm.conf payload' '[ "$(m5 "$F/jci/sm/sm.conf")" = "$(want /jci
 check 'phase1 on: mx5dr menu 1 then restart via trial 5' '[ "$(calls)" = "1 0 |5 |" ]'
 rm -f "$F/trial.calls"
 
+# 3b. a press right after turning phase 1 on (no boot yet) does not confirm it
+check 'press before restart: probation kept at 0' '[ "$(cat "$F/data_persist/cmu-tune/probation")" = 0 ]'
+echo 1 > "$F/data_persist/cmu-tune/probation"; touch_run 1 1
+check 'press after a boot: screen confirmed' '[ ! -f "$F/data_persist/cmu-tune/probation" ] && grep -q "^touch_confirmed" "$F/data_persist/cmu-tune/logs/ui-confirm.txt"'
+
 # 4. SAVE LOGS from the phase 1 MORE page
 touch_run 1 0 1
 check 'phase1 on: SAVE LOGS from MORE' '[ -d "$U/cmutune-logs" ]'

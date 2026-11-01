@@ -95,10 +95,21 @@ phase1_off() {
     echo 'mx5dr: run its menu 1, then reboot.'
 }
 
+# Someone pressed a button in a CMU TUNE dialog: the screen is up and responding, which also
+# confirms phase 1 (same effect as the profiler's confirmation).
+ui_confirm() {
+    [ -f "$BASE/probation" ] || { echo 'No screen confirmation pending.'; return 0; }
+    # 0 = armed during this boot: the screen still runs the old files, so it proves nothing yet
+    [ "$(cat "$BASE/probation")" != 0 ] || { echo 'Restart first: phase 1 starts with the next boot.'; return 0; }
+    rm -f "$BASE/probation"; sync
+    echo "touch_confirmed uptime=$(cut -d' ' -f1 "$ROOT/proc/uptime") boot=$(cat "$BASE/bootcount" 2>/dev/null)" >> "$BASE/logs/ui-confirm.txt"
+    echo 'Screen confirmed.'
+}
+
 export_logs() {
     dest=$(dirname "$HERE")/cmutune-logs
     mkdir -p "$dest" || fail 'cannot write to USB'
-    cp "$BASE"/logs/boot-*.txt "$BASE"/logs/rollback-*.txt "$dest"/ 2>/dev/null
+    cp "$BASE"/logs/boot-*.txt "$BASE"/logs/rollback-*.txt "$BASE"/logs/ui-confirm.txt "$dest"/ 2>/dev/null
     { status; echo "exported_at_uptime=$(cut -d' ' -f1 "$ROOT/proc/uptime")"; } > "$dest/status.txt"
     sync
     echo "Copied $(ls -1 "$dest"/boot-*.txt 2>/dev/null | wc -l) logs to USB."
@@ -116,6 +127,7 @@ while :; do
     echo '1 profiler on    2 profiler off'
     echo '3 phase1 on      4 phase1 off'
     echo '5 export logs    6 reboot'
+    echo '7 screen ok (confirms phase 1)'
     echo '0 exit'
     printf 'choice: '
     read -r c || exit 0
@@ -126,6 +138,7 @@ while :; do
         4) phase1_off;;
         5) export_logs;;
         6) do_reboot;;
+        7) ui_confirm;;
         0) finish_mounts; exit 0;;
         *) echo 'unknown choice';;
     esac

@@ -19,6 +19,7 @@ status() {
     echo "phase1    : $(item_state phase1)"
     echo "console   : $(console_state)"
     echo "menus     : $(item_state menus)"
+    echo "cache     : $(item_state cache)"
     p=confirmed; [ -f "$BASE/probation" ] && p="pending ($(cat "$BASE/probation") boots)"
     [ "$(item_state phase1)" = on ] || p=-
     echo "label     : $(cat "$BASE/state" 2>/dev/null || echo none)  ui: $p"
@@ -56,22 +57,28 @@ profiler_off() {
     echo 'Profiler off. Logs are kept.'
 }
 
-# Hidden menu entries (systemApp.js) are optional: a file another tool changed is left alone
-# and never blocks phase 1; a failed change is put back. Only a warning either way.
-menus_on() {
-    ms=$(item_state menus)
-    case "$ms" in
-        on) return 0;;
-        off) if item_precheck menus on && item_on menus; then return 0; fi
-             [ "$(item_state menus)" = off ] || item_off menus
-             echo "WARN: menus left as they were ($(item_state menus))";;
-        *) echo "WARN: menus skipped ($ms)";;
-    esac
+# Optional items go on and off with phase 1: menus (hidden entries, systemApp.js) and cache
+# (Opera memory caches, opera.ini). A file another tool changed is left alone and never blocks
+# phase 1; a failed change is put back. Only a warning either way.
+OPTIONAL='menus cache'
+optional_on() {
+    for it in $OPTIONAL; do
+        ms=$(item_state "$it")
+        case "$ms" in
+            on) ;;
+            off) if item_precheck "$it" on && item_on "$it"; then continue; fi
+                 [ "$(item_state "$it")" = off ] || item_off "$it"
+                 echo "WARN: $it left as it was ($(item_state "$it"))";;
+            *) echo "WARN: $it skipped ($ms)";;
+        esac
+    done
 }
-menus_off() {
-    case "$(item_state menus)" in
-        on|mixed) item_off menus || echo "WARN: menus not all original ($(item_state menus))";;
-    esac
+optional_off() {
+    for it in $OPTIONAL; do
+        case "$(item_state "$it")" in
+            on|mixed) item_off "$it" || echo "WARN: $it not all original ($(item_state "$it"))";;
+        esac
+    done
 }
 
 # Phase 1 is all or nothing: everything is checked first; if a later step fails, the earlier
@@ -96,7 +103,7 @@ phase1_on() {
         fi
         fail 'phase1 not turned on and services only partly put back: use 4 (phase1 off)'
     fi
-    menus_on
+    optional_on
     echo phase1 > "$BASE/state"
     finish_mounts
     echo 'Phase 1 on from the next boot.'
@@ -108,7 +115,7 @@ phase1_on() {
 phase1_off() {
     item_off phase1 || fail 'phase1 not turned off completely: try 4 again'
     console_off || echo 'WARN: syslog console line left quiet'
-    menus_off
+    optional_off
     echo stock > "$BASE/state"
     rm -f "$BASE/probation"
     finish_mounts

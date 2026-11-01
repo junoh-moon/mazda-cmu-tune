@@ -3,7 +3,7 @@
 
 Inputs:
   --car-sm DIR     directory with the car's current sm.conf and sm_WCP.conf (vehicle export)
-  --rootfs DIR     stock NA 74.00.324A root filesystem (Websockets.js, systemApp.js, stage_1.sh)
+  --rootfs DIR     stock NA 74.00.324A root filesystem (Websockets.js, systemApp.js, opera.ini, stage_1.sh)
   --out DIR        output folder; becomes <USB root>/cmutune
 Every payload is regenerated and validated here; the car only compares md5 values and swaps files.
 """
@@ -58,6 +58,12 @@ def main():
     run(py + [os.path.join(REPO, 'patches/systemapp_hide_sources.py'), sa_src, sa_dst])
     run(['node', os.path.join(REPO, 'tests/systemapp_hide_sources_test.js'), sa_src, sa_dst])
     rows.append(('menus', '/jci/gui/apps/system/js/systemApp.js', md5(sa_src), md5(sa_dst), 'systemApp.js'))
+
+    # optional item: larger Opera memory caches (G1-5)
+    oc_src = os.path.join(a.rootfs, 'jci/opera/opera_home/opera.ini')
+    oc_dst = os.path.join(pay, 'opera.ini')
+    run(py + [os.path.join(REPO, 'patches/opera_cache.py'), oc_src, oc_dst])
+    rows.append(('cache', '/jci/opera/opera_home/opera.ini', md5(oc_src), md5(oc_dst), 'opera.ini'))
 
     st_src = os.path.join(a.rootfs, 'jci/scripts/stage_1.sh')
     st_dst = os.path.join(pay, 'stage_1.sh')

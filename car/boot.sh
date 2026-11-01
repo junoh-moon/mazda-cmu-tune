@@ -17,9 +17,11 @@ rollback() {
     (
         item_off phase1
         console_off || echo 'WARN: syslog console line left quiet'
-        case "$(item_state menus)" in
-            on|mixed) item_off menus || echo "WARN: menus not all original ($(item_state menus))";;
-        esac
+        for it in menus cache; do   # optional items (car/menu OPTIONAL)
+            case "$(item_state "$it")" in
+                on|mixed) item_off "$it" || echo "WARN: $it not all original ($(item_state "$it"))";;
+            esac
+        done
         if [ "$(item_state phase1)" = off ]; then
             echo stock > "$BASE/state"; rm -f "$BASE/probation"; echo 'result=restored'
         else

@@ -1,13 +1,13 @@
 #!/bin/sh
 # Car-side editors (car/smedit.awk, car/textedit.awk) against the host oracle (tools/sm_optimize.py
-# and patches/*.py, whose output tools/build_package.py puts in out/cmutune/payload): every recipe
+# and patches/*.py, whose output tools/build_package.py puts in out/cmutune-oracle): every recipe
 # must give byte-identical files, with each awk given. Plus fail-closed cases.
 # Usage: sh tests/recipe_test.sh <car sm dir> <stock rootfs>   (after tools/build_package.py)
 #   AWKS="awk|busybox awk|/path/carbb awk"  awk commands to try ('|' separated; default: awk)
 set -u
 REPO=$(CDPATH= cd -P -- "$(dirname -- "$0")/.." && pwd -P)
 CAR_SM=$1; ROOTFS=$2
-PAY=$REPO/out/cmutune/payload
+PAY=$REPO/out/cmutune-oracle
 AWKS=${AWKS:-awk}
 pass=0; failn=0
 ok() { pass=$((pass+1)); echo "ok   $*"; }

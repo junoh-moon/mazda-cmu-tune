@@ -31,6 +31,7 @@ head -8 /proc/meminfo > "$F/proc/meminfo"
 cp -r "$PKG" "$U/cmutune"
 echo cmutune-touch-v1 > "$U/CMUTUNE.ID"
 ORIG_SM=$(md5sum "$F/jci/sm/sm.conf" | cut -d' ' -f1)
+ORIG_WS=$ROOTFS/jci/gui/framework/js/Websockets.js
 
 # stub dialog: --info returns 0; --confirm / --3-button-dialog return the next scripted answer
 ANS=$F/answers; DLOG=$F/dialogs
@@ -106,7 +107,8 @@ export CMUTUNE_ROOT=$F CMUTUNE_WAIT_MAX=0
 LOG_U=$U/cmutune-touch-log.txt
 touch_run() { : > "$DLOG"; : > "$LOG_U"; printf '%s\n' "$@" > "$ANS"; "$SHELL_BIN" "$U/cmutune/touch.sh" >/dev/null 2>&1; }
 m5() { md5sum "$1" | cut -d' ' -f1; }
-want() { awk -v t="$1" '$2==t {print $4}' "$PKG/manifest.txt"; }
+ORACLE=$REPO/out/cmutune-oracle   # host patcher results for this car (tools/build_package.py)
+want() { awk -v t="$1" '$1==t {print $3}' "$ORACLE/expected.txt"; }
 calls() { cat "$F/trial.calls" 2>/dev/null | tr '\n' '|'; }
 regs() { n=$(grep -c "^R" "$F/reb.calls" 2>/dev/null); echo "${n:-0}"; }
 pin_ok() { [ "$(cat "$F/jci/sm/sm.conf" "$F/jci/sm/sm_WCP.conf" | md5sum | cut -d' ' -f1)" = "$(cat "$F/pin")" ]; }
@@ -248,8 +250,9 @@ rm -rf "$U/cmutune-logs"; reset; repin
 # 8b3. rollback record with the services back but an optional file still ours: FIX, never the
 #      "removed automatically" notice (that would drop the hook that retries it)
 touch_run 1 1; reset
+chmod 555 "$F/jci/gui/apps/system/js"   # the rollback restores the services but not systemApp.js
 printf '4\n0\n' | "$SHELL_BIN" "$U/cmutune/menu" >/dev/null 2>&1
-cp -p "$U/cmutune/payload/systemApp.js" "$F/jci/gui/apps/system/js/systemApp.js"
+chmod 755 "$F/jci/gui/apps/system/js"
 echo 'result=incomplete optional_left=menus' > "$RB/rollback-3.txt"; echo 4 > "$PRB"
 touch_run 0
 check 'rollback, optional left: FIX offered, no notice' 'grep -q "did not" "$DLOG" && ! grep -q "removed automatically" "$DLOG" && prof_on'
@@ -264,7 +267,7 @@ reset
 
 # 8d. half-finished state: LATER changes nothing; FIX restores and restarts
 BK=$F/data_persist/cmu-tune/backup; mkdir -p "$BK"; cp -p "$F/jci/sm/sm.conf" "$BK/jci__sm__sm.conf.orig"
-cp -p "$U/cmutune/payload/sm.conf" "$F/jci/sm/sm.conf"; echo stale > "$F/pin"
+cp -p "$ORACLE/sm.conf" "$F/jci/sm/sm.conf"; echo stale > "$F/pin"
 touch_run 0
 check 'half-finished, LATER: nothing changed' 'grep -q "did not\\\\nfinish\|did not" "$DLOG" && sm_is "$P1_SM" && [ "$(regs)" = 0 ]'
 touch_run 1
@@ -295,11 +298,14 @@ reset
 
 # 8h. unfinished automatic rollback (probation 3, half-finished) and FIX fails again: the press
 #     must not end probation, so the next boot retries the rollback
-cp -p "$U/cmutune/payload/sm.conf" "$F/jci/sm/sm.conf"; mv "$BK/jci__sm__sm.conf.orig" "$F.bk"
+touch_run 1 1; reset
+cp -p "$ORIG_WS" "$F/jci/gui/framework/js/Websockets.js"   # half-finished: one file back
+chmod 555 "$F/jci/sm"
 echo 3 > "$PRB"; echo result=incomplete > "$RB/rollback-9.txt"
 touch_run 1
+chmod 755 "$F/jci/sm"
 check 'rollback pending + FIX fails: probation kept' '[ "$(cat "$PRB")" = 3 ] && grep -q "Fix did not finish" "$DLOG"'
-mv "$F.bk" "$BK/jci__sm__sm.conf.orig"; touch_run 1
+touch_run 1
 check 'rollback pending + FIX works: probation ended' '[ ! -f "$PRB" ] && sm_is "$ORIG_SM"'
 rm -rf "$U/cmutune-logs"; reset; repin
 
@@ -386,11 +392,12 @@ mv "$F.pbk" "$BK/jci__scripts__stage_1.sh.orig"; touch_run 1
 check 'remove, profiler stuck on: FIX finishes it' '! prof_on && sm_is "$ORIG_SM"'
 reset; repin
 
-# 11. foreign sm.conf / firmware mismatch: nothing changes
-printf ' ' >> "$F/jci/sm/sm.conf"; S=$(m5 "$F/jci/sm/sm.conf")
+# 11. sm.conf changed by another tool after install / firmware mismatch: nothing changes
+touch_run 1 1; reset
+echo '<!-- other tool -->' >> "$F/jci/sm/sm.conf"; S=$(m5 "$F/jci/sm/sm.conf")
 touch_run 1 1
 check 'foreign: refused, untouched' 'grep -q "Another tool changed" "$DLOG" && [ "$(m5 "$F/jci/sm/sm.conf")" = "$S" ] && [ ! -f "$F/trial.calls" ]'
-cp "$CAR_SM/sm.conf" "$F/jci/sm/sm.conf"
+cp "$ORACLE/sm.conf" "$F/jci/sm/sm.conf"; touch_run 1 1; reset; repin
 sed -i 's/74.00.324/74.00.331/' "$F/jci/version.ini"
 touch_run 1
 check 'firmware mismatch: told, MX5 AA DR one press away' 'grep -q "version is not supported" "$DLOG" && [ "$(calls)" = "mx5dr-touch|" ]'

@@ -27,8 +27,17 @@ status() {
 }
 
 # Runtime copies used at boot (boot.sh needs lib.sh and the manifest for an automatic rollback).
+# Order matters for an interrupted copy: legacy.txt first (an older lib ignores it), then lib.sh
+# (it reads only the target column of either manifest format, and recognises 0.1.x-0.3.0 files
+# through legacy.txt), then the manifest and the scripts that call them.
 install_runtime() {
-    for f in boot.sh profiler.sh lib.sh manifest.txt; do
+    # a 0.1.x-0.3.0 runtime manifest records what that release wrote: keep it before replacing it
+    if [ -f "$BASE/manifest.txt" ] && [ ! -f "$BASE/legacy-manifest.txt" ] &&
+        awk '!/^#/ && NF == 5 && length($3) == 32 {f=1} END {exit !f}' "$BASE/manifest.txt"; then
+        cp "$BASE/manifest.txt" "$BASE/legacy-manifest.txt.new" && mv -f "$BASE/legacy-manifest.txt.new" "$BASE/legacy-manifest.txt" ||
+            fail 'cannot keep the old manifest'
+    fi
+    for f in legacy.txt lib.sh manifest.txt profiler.sh boot.sh; do
         cp "$HERE/$f" "$BASE/$f.new" && mv -f "$BASE/$f.new" "$BASE/$f" || fail "cannot copy $f"
     done
     chmod 0755 "$BASE/boot.sh" "$BASE/profiler.sh"
@@ -66,9 +75,8 @@ optional_on() {
     for it in $OPTIONAL; do
         ms=$(item_state "$it")
         case "$ms" in
-            on) ;;
-            off) if item_precheck "$it" on && item_on "$it"; then continue; fi
-                 [ "$(item_state "$it")" = off ] || item_off "$it"
+            on|off) if item_precheck "$it" on && item_on "$it"; then continue; fi   # on: updates
+                 [ "$ms" = on ] || [ "$(item_state "$it")" = off ] || item_off "$it"
                  echo "WARN: $it left as it was ($(item_state "$it"))";;
             *) echo "WARN: $it skipped ($ms)";;
         esac

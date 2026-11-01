@@ -1,0 +1,6 @@
+/jci/sm/sm.conf 70ccd40a5ce80c5bae416c0617f4013a 8643e2b2037aa72960d3c831057b4307 phase1
+/jci/sm/sm_WCP.conf 9ed4aec34c6cbdfcf07f087552fe0c52 db5f1d19129336f190fbe9ef2307e702 phase1
+/jci/gui/framework/js/Websockets.js 426032e998ca371914360217fff01993 03d374492fa16a12c8eca6f83da69c47 phase1
+/jci/gui/apps/system/js/systemApp.js 383d7e688256e09b825ced9e3eb69ee9 3b6d97ff96641d7bdfab2eb729fcb4a8 phase1
+/jci/opera/opera_home/opera.ini 0b231a90ab646755155b5e49b8a57934 09c746ae6f8112e4da125d6c8b6977a2 phase1
+/jci/scripts/stage_1.sh d740449dea568696660a62fce0fb35bd 513691248eac3aa0d20cacf899694aff profiler

@@ -61,20 +61,94 @@ check_firmware() {
 # A failed step prints one FAIL line and returns 1 (callers decide); fail() above exits.
 err() { echo "FAIL: $*"; return 1; }
 
-# manifest line: <item> <target path> <original md5> <new md5> <payload file>
+# manifest line: <item> <target path> <recipe kind: sm | text> <recipe file in recipes/>
+# Nothing OEM-derived is shipped: each target is edited on the car by car/smedit.awk or
+# car/textedit.awk from its recipe. What was done is recorded per target in $BASE/applied/*.rec:
+#   line 1: md5 of the original (also kept as the backup file)
+#   then one or more "<md5 we wrote> <md5 of the recipe that made it>" lines; the last is current
+#   (a new line is added before an update swaps the file, so a crash in between is still ours).
 manifest_lines() { grep -v '^#' "$HERE/manifest.txt" | awk -v i="$1" '$1==i'; }
+backup_name() { echo "$BASE/backup/$(echo "$1" | sed 's#^/##; s#/#__#g').orig"; }
+rec_name() { echo "$BASE/applied/$(echo "$1" | sed 's#^/##; s#/#__#g').rec"; }
 
-# State of one item: on | off | mixed | foreign (some file matches neither side).
-# mixed is only ever left by this tool (every file is either original or ours) and is
-# recoverable with item_off; foreign means another tool changed a file and nothing is touched.
+# Our record for $1: sets r_orig, r_new (the md5 the file has now if it is ours, else the latest)
+# and r_recipe; returns 1 when the file is not ours. Installs by 0.1.x-0.3.0 (whole-file payloads,
+# no record) are recognised from legacy.txt, but only with the matching backup as proof; such a
+# file without its backup is foreign (refused), never "original". legacy.txt lists every file
+# those releases could write: they were built only from this car's export (cmu-20261025) and the
+# stock rootfs, and each release wrote exactly these bytes; any other content was not written by
+# them and is treated as the car's own file.
+read_rec() {
+    r_orig=; r_new=; r_recipe=; rr_cur=$(md5 "$ROOT$1"); rr_f=$(rec_name "$1")
+    if [ -f "$rr_f" ]; then
+        r_orig=$(head -n 1 "$rr_f")
+        rr_line=$(sed 1d "$rr_f" | awk -v c="$rr_cur" '$1==c {m=$0} {l=$0} END {print (m != "" ? m : l)}')
+        r_new=${rr_line%% *}; r_recipe=${rr_line#* }
+        [ -n "$r_orig" ] && [ -n "$r_new" ] && return 0
+    fi
+    r_orig=; r_new=; r_recipe=; rr_legacy=0
+    rr_b=$(backup_name "$1"); rr_bm=$(md5 "$rr_b")
+    rr_when=$(awk -v t="$1" '$2==t {print ($1=="profiler" ? "profiler" : "phase1"); exit}' "$HERE/manifest.txt" 2>/dev/null)
+    # an earlier install (any release) still labelled installed, with its backup, but the file is
+    # neither that backup nor anything we know we wrote: changed by another tool
+    if [ -n "$rr_bm" ] && [ "$rr_cur" != "$rr_bm" ] && legacy_installed "$rr_when"; then rr_legacy=1; fi
+    legacy_pairs > "$ROOT/tmp/cmutune.l.$$" 2>/dev/null
+    while read -r rr_t rr_o rr_n rr_when; do
+        [ "$rr_t" = "$1" ] || continue
+        if [ "$rr_cur" = "$rr_n" ]; then
+            rr_legacy=1
+            [ "$rr_bm" = "$rr_o" ] || continue
+            r_orig=$rr_o; r_new=$rr_n; r_recipe=legacy; break
+        fi
+        # an old release's install still in place (its label says so, its original backup is
+        # there) but the file is neither that original nor what it wrote: changed by another tool
+        if [ "$rr_bm" = "$rr_o" ] && [ "$rr_cur" != "$rr_o" ] && legacy_installed "$rr_when"; then rr_legacy=1; fi
+    done < "$ROOT/tmp/cmutune.l.$$"
+    rm -f "$ROOT/tmp/cmutune.l.$$"
+    [ -n "$r_new" ]
+}
+# What 0.1.x-0.3.0 wrote: legacy.txt (shipped) plus the runtime manifest the old release left on
+# the car ("<item> <target> <orig> <new> <file>"; install_runtime keeps it as legacy-manifest.txt
+# before the new manifest replaces it).
+legacy_pairs() {
+    [ ! -f "$HERE/legacy.txt" ] || cat "$HERE/legacy.txt"
+    # the kept copy, and the runtime manifest itself while it is still the old format
+    for lm in "$BASE/legacy-manifest.txt" "$BASE/manifest.txt"; do
+        [ ! -f "$lm" ] ||
+            awk '!/^#/ && NF == 5 && $3 ~ /^[0-9a-f]+$/ && length($3) == 32 {print $2, $3, $4, ($1 == "profiler" ? "profiler" : "phase1")}' "$lm"
+    done
+}
+# Did a 0.1.x-0.3.0 release leave this kind of item installed? (they kept only a label)
+legacy_installed() {
+    case "$1" in
+        phase1) [ "$(cat "$BASE/state" 2>/dev/null)" = phase1 ];;
+        profiler) [ -f "$BASE/state" ];;
+        *) false;;
+    esac
+}
+# fs = on | off | foreign for one target (r_* set as read_rec does; no subshell, callers use them)
+file_state_set() {
+    if read_rec "$1"; then
+        if [ "$rr_cur" = "$r_new" ]; then fs=on
+        elif [ "$rr_cur" = "$r_orig" ]; then fs=off
+        else fs=foreign; fi
+    elif [ "$rr_legacy" = 1 ]; then fs=foreign
+    else fs=off; fi
+}
+file_state() { file_state_set "$1"; echo "$fs"; }
+write_rec() {   # path orig "new recipe"...   (atomic)
+    wr_f=$(rec_name "$1"); shift
+    mkdir -p "$BASE/applied" && printf '%s\n' "$@" > "$wr_f.new" && mv -f "$wr_f.new" "$wr_f" && sync
+}
+
+# State of one item: on | off | mixed | foreign.
+# mixed is only ever left by this tool (every file is original or ours) and is recoverable with
+# item_off; foreign means another tool changed a file since we wrote it, and nothing is touched.
 item_state() {
     on=0; off=0; other=0
     manifest_lines "$1" > "$ROOT/tmp/cmutune.m.$$"
-    while read -r _ path orig new _; do
-        cur=$(md5 "$ROOT$path")
-        if [ "$cur" = "$new" ]; then on=$((on+1))
-        elif [ "$cur" = "$orig" ]; then off=$((off+1))
-        else other=$((other+1)); fi
+    while read -r _ path _ _; do
+        case "$(file_state "$path")" in on) on=$((on+1));; off) off=$((off+1));; *) other=$((other+1));; esac
     done < "$ROOT/tmp/cmutune.m.$$"
     rm -f "$ROOT/tmp/cmutune.m.$$"
     if [ "$other" -gt 0 ]; then echo foreign
@@ -83,7 +157,23 @@ item_state() {
     else echo off; fi
 }
 
-backup_name() { echo "$BASE/backup/$(echo "$1" | sed 's#^/##; s#/#__#g').orig"; }
+# $1 kind, $2 recipe, $3 input, $4 output. The input must end with a newline. 1 on any refusal
+# (the editor's reason is printed).
+apply_recipe() {
+    ae=$ROOT/tmp/cmutune.e.$$
+    [ -f "$3" ] && [ -r "$3" ] && [ -s "$3" ] || { err "cannot read $3"; return 1; }
+    [ -z "$(tail -c 1 "$3")" ] || { err "$3 does not end with a newline"; return 1; }
+    case "$1" in
+        sm) awk -v RECIPE="$2" -f "$HERE/smedit.awk" "$3" "$3" > "$4" 2> "$ae" &&
+            awk -v MODE=check -v RECIPE="$2" -f "$HERE/smedit.awk" "$4" 2>> "$ae";;
+        text) awk -v RECIPE="$2" -f "$HERE/textedit.awk" "$3" > "$4" 2> "$ae";;
+        *) echo "unknown recipe kind $1" > "$ae"; false;;
+    esac
+    ar_rc=$?
+    grep -v '^smedit: [0-9]* edits$' "$ae" 2>/dev/null | sed 's/^/  /'
+    rm -f "$ae"
+    [ "$ar_rc" = 0 ] || { rm -f "$4"; return 1; }
+}
 
 # Write $2 over $ROOT$1 atomically (mode and owner kept) and verify md5 $3, but only while the
 # target still has md5 $4 (rechecked right before the rename, so a concurrent edit by another
@@ -104,59 +194,84 @@ put_file() {
     [ "$(md5 "$ROOT$1")" = "$3" ] || err "verify after replace failed: $1"
 }
 
-# Replace one file after checking its current md5 ($2). $3 source, $4 expected new md5.
-swap_file() { put_file "$1" "$3" "$4" "$2"; }
+# Is target $1 ours with the current recipe ($2 = its md5)?
+up_to_date() { file_state_set "$1"; [ "$fs" = on ] && [ "$r_recipe" = "$2" ]; }
 
 # Check everything an item change needs before the first file is touched ($2 = on | off):
-# no foreign file, every payload (on) or backup (off) present and intact. Returns 1 if not.
+# no foreign file; on: every recipe applies (to the file, or for an update to its original);
+# off: every backup present and intact. Returns 1 if not.
 item_precheck() {
     st=$(item_state "$1")
     [ "$st" != foreign ] || { err "$1: a target was changed by another tool; nothing done"; return 1; }
     pc_rc=0
     manifest_lines "$1" > "$ROOT/tmp/cmutune.p.$$"
-    while read -r _ path orig new payload; do
-        cur=$(md5 "$ROOT$path")
+    while read -r _ path kind recipe; do
         if [ "$2" = on ]; then
-            [ "$cur" != "$new" ] || continue
-            [ "$(md5 "$HERE/payload/$payload")" = "$new" ] || { err "bad payload for $path; nothing done"; pc_rc=1; break; }
-            [ -f "$ROOT$path" ] && [ -r "$ROOT$path" ] || { err "cannot read $path; nothing done"; pc_rc=1; break; }
+            rmd5=$(md5 "$HERE/recipes/$recipe")
+            [ -n "$rmd5" ] || { err "missing recipe $recipe; nothing done"; pc_rc=1; break; }
+            ! up_to_date "$path" "$rmd5" || continue
+            src=$ROOT$path
+            if [ "$fs" = on ]; then   # update (up_to_date set fs): the new recipe goes on the original
+                src=$(backup_name "$path")
+                [ "$(md5 "$src")" = "$r_orig" ] || { err "backup missing or changed: $path; nothing done"; pc_rc=1; break; }
+            fi
+            apply_recipe "$kind" "$HERE/recipes/$recipe" "$src" "$ROOT/tmp/cmutune.dry.$$" ||
+                { err "recipe $recipe does not fit $path; nothing done"; pc_rc=1; break; }
+            rm -f "$ROOT/tmp/cmutune.dry.$$"
         else
-            [ "$cur" != "$orig" ] || continue
+            file_state_set "$path"; [ "$fs" = on ] || continue
             b=$(backup_name "$path")
-            [ -f "$b" ] && [ "$(md5 "$b")" = "$orig" ] || { err "backup missing or changed: $path; nothing done"; pc_rc=1; break; }
+            [ -f "$b" ] && [ "$(md5 "$b")" = "$r_orig" ] || { err "backup missing or changed: $path; nothing done"; pc_rc=1; break; }
         fi
     done < "$ROOT/tmp/cmutune.p.$$"
     rm -f "$ROOT/tmp/cmutune.p.$$"
     return $pc_rc
 }
 
-# All or nothing: after the precheck, every file is backed up and swapped; if any step fails,
-# every file holding our content is put back from its backup. Callers read item_state after.
+# All or nothing: after the precheck, every file is backed up (first install) and replaced by the
+# recipe's result; an update re-applies the new recipe to the original. If any step fails, every
+# file holding our content is put back from its backup. Callers read item_state after.
 item_on() {
     item_precheck "$1" on || return 1
-    [ "$st" != on ] || { say "$1: already on"; return 0; }
     root_rw
-    mkdir -p "$BASE/backup" || { err 'cannot create backup folder; nothing done'; return 1; }
-    on_rc=0
+    mkdir -p "$BASE/backup" "$BASE/applied" || { err 'cannot create backup folder; nothing done'; return 1; }
+    on_rc=0; did=0
     manifest_lines "$1" > "$ROOT/tmp/cmutune.m.$$"
-    while read -r _ path orig new payload; do
-        [ "$(md5 "$ROOT$path")" != "$new" ] || continue
-        b=$(backup_name "$path")
-        if [ ! -f "$b" ] || [ "$(md5 "$b")" != "$orig" ]; then
+    while read -r _ path kind recipe; do
+        rmd5=$(md5 "$HERE/recipes/$recipe")
+        ! up_to_date "$path" "$rmd5" || continue
+        cur=$rr_cur; b=$(backup_name "$path")   # the content the state was judged on
+        # another tool may have changed it since the precheck: never back that up as an original
+        [ "$fs" != foreign ] || { err "changed by another tool meanwhile: $path"; on_rc=1; break; }
+        if [ "$fs" = on ]; then   # set by up_to_date: an update
+            orig=$r_orig; src=$b; keep="$r_new $r_recipe"
+        else
+            orig=$cur; src=$ROOT$path; keep=
             { cp -p "$ROOT$path" "$b.tmp" && [ "$(md5 "$b.tmp")" = "$orig" ] && mv -f "$b.tmp" "$b"; } 2>/dev/null ||
                 { rm -f "$b.tmp"; err "backup failed: $path"; on_rc=1; break; }
         fi
-        swap_file "$path" "$orig" "$HERE/payload/$payload" "$new" || { on_rc=1; break; }
-        say "on : $path"
+        out=$ROOT/tmp/cmutune.out.$$
+        apply_recipe "$kind" "$HERE/recipes/$recipe" "$src" "$out" || { err "recipe failed: $path"; on_rc=1; break; }
+        new=$(md5 "$out")
+        # record before the swap: whatever happens next, the file is recognised as original or ours
+        if [ -n "$keep" ]; then write_rec "$path" "$orig" "$keep" "$new $rmd5"; else write_rec "$path" "$orig" "$new $rmd5"; fi ||
+            { rm -f "$out"; err "cannot record $path"; on_rc=1; break; }
+        put_file "$path" "$out" "$new" "$cur" || { rm -f "$out"; on_rc=1; break; }
+        rm -f "$out"
+        write_rec "$path" "$orig" "$new $rmd5" || :
+        say "on : $path"; did=1
     done < "$ROOT/tmp/cmutune.m.$$"
     rm -f "$ROOT/tmp/cmutune.m.$$"
     if [ "$on_rc" != 0 ]; then
         # Put back every file of the item that holds our content (also ones left by an earlier
         # interrupted run), so the item ends fully original; anything else was never ours.
         manifest_lines "$1" > "$ROOT/tmp/cmutune.m.$$"
-        while read -r _ path orig new _; do
-            [ "$(md5 "$ROOT$path")" = "$new" ] || continue
-            put_file "$path" "$(backup_name "$path")" "$orig" "$new" || :
+        while read -r _ path _ _; do
+            file_state_set "$path"
+            # a file that is original again (also one never swapped) keeps no record or backup
+            if [ "$fs" = off ]; then rm -f "$(rec_name "$path")" "$(backup_name "$path")"; continue; fi
+            [ "$fs" = on ] || continue
+            put_file "$path" "$(backup_name "$path")" "$r_orig" "$r_new" && rm -f "$(rec_name "$path")" "$(backup_name "$path")" || :
         done < "$ROOT/tmp/cmutune.m.$$"
         rm -f "$ROOT/tmp/cmutune.m.$$"
         # read back: only every file original counts as undone
@@ -164,23 +279,36 @@ item_on() {
         else err "$1: not turned on and could not put every file back (state $(item_state "$1"))"; fi
         return 1
     fi
+    [ "$did" = 1 ] || say "$1: already on"
 }
 
-# Towards the original files, the safe direction: after the precheck every file is restored
-# from its backup; a failing file does not stop the others. Returns 1 unless all are original.
+# Towards the original files, the safe direction: after the precheck every file of ours is
+# restored from its backup; a failing file does not stop the others. Returns 1 unless all are
+# original.
 item_off() {
     item_precheck "$1" off || return 1
-    [ "$st" != off ] || { say "$1: already off"; return 0; }
-    root_rw
-    off_rc=0
+    # no early return when already off: records and backups left by an interrupted run are
+    # cleared too, so a later change by another tool is not mistaken for ours
+    # the shared lock first, also when nothing is to be restored: an install holding it may be
+    # between recording a target and swapping it, and its record and backup must stay
+    if [ "$st" = off ]; then lock_mounts; else root_rw; fi
+    off_rc=0; restored=0
     manifest_lines "$1" > "$ROOT/tmp/cmutune.m.$$"
-    while read -r _ path orig new _; do
-        cur=$(md5 "$ROOT$path")
-        [ "$cur" != "$orig" ] || continue
-        if swap_file "$path" "$new" "$(backup_name "$path")" "$orig"; then say "off: $path"; else off_rc=1; fi
+    while read -r _ path _ _; do
+        file_state_set "$path"
+        case "$fs" in
+            off) [ ! -f "$(rec_name "$path")" ] || rm -f "$(rec_name "$path")" "$(backup_name "$path")"; continue;;
+            foreign) err "changed by another tool meanwhile: $path"; off_rc=1; continue;;
+        esac
+        if put_file "$path" "$(backup_name "$path")" "$r_orig" "$r_new"; then
+            # original again: no record and no backup left (a stale backup would make a later
+            # change by another tool look like an old release's install)
+            rm -f "$(rec_name "$path")" "$(backup_name "$path")"; say "off: $path"; restored=1
+        else off_rc=1; fi
     done < "$ROOT/tmp/cmutune.m.$$"
     rm -f "$ROOT/tmp/cmutune.m.$$"
-    [ "$off_rc" = 0 ] || err "$1: not every file is original yet (state $(item_state "$1"))"
+    [ "$off_rc" = 0 ] || { err "$1: not every file is original yet (state $(item_state "$1"))"; return 1; }
+    [ "$restored" = 1 ] || say "$1: already off"
 }
 
 # syslog-ng serial console output (G1-4). The car's /data/log/syslog-ng.conf is not shipped, so

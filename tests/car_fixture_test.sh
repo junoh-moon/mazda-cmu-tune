@@ -28,7 +28,7 @@ echo "0123456789abcdef" > "$F/proc/sys/kernel/random/boot_id"
 echo "0.1 0.2 0.3 1/100 1" > "$F/proc/loadavg"
 head -8 /proc/meminfo > "$F/proc/meminfo"
 ORIG=$F.orig; mkdir -p "$ORIG"; trap 'rm -rf "$F" "$ORIG"' EXIT
-# private copy of the package: failure tests corrupt payloads, never the shared out/cmutune
+# private copy of the package: failure tests break recipes, never the shared out/cmutune
 mkdir -p "$F/usb"; cp -r "$PKG" "$F/usb/cmutune"; PKG=$F/usb/cmutune
 for p in jci/sm/sm.conf jci/sm/sm_WCP.conf jci/gui/framework/js/Websockets.js jci/scripts/stage_1.sh data/log/syslog-ng.conf jci/gui/apps/system/js/systemApp.js jci/opera/opera_home/opera.ini; do
     mkdir -p "$ORIG/$(dirname "$p")"; cp -p "$F/$p" "$ORIG/$p"
@@ -37,7 +37,8 @@ export CMUTUNE_ROOT=$F
 menu() { printf '%s\n' "$@" 0 | "$SHELL_BIN" "$PKG/menu" 2>&1; }
 same() { cmp -s "$F/$1" "$ORIG/$1"; }
 m5() { md5sum "$1" | cut -d' ' -f1; }
-want() { awk -v t="$1" '$2==t {print $4}' "$PKG/manifest.txt"; }
+ORACLE=$REPO/out/cmutune-oracle   # host patcher results for this car (tools/build_package.py)
+want() { awk -v t="$1" '$1==t {print $3}' "$ORACLE/expected.txt"; }
 
 o=$(menu)
 check 'initial: profiler off' 'echo "$o" | grep -q "^profiler  : off"'
@@ -74,14 +75,24 @@ for p in jci/sm/sm.conf jci/sm/sm_WCP.conf jci/gui/framework/js/Websockets.js da
     check "phase1 off: $p byte-identical" "same $p"
 done
 
-# systemApp.js changed by another tool: phase 1 still goes on, that file is left alone
-printf ' ' >> "$F/jci/gui/apps/system/js/systemApp.js"; cp -p "$F/jci/gui/apps/system/js/systemApp.js" "$F.sa"
+# systemApp.js changed by another tool BEFORE install: edited on the car, the recipe goes on top
+# of that version, and off brings exactly that version back
+printf '// other tool\n' >> "$F/jci/gui/apps/system/js/systemApp.js"; cp -p "$F/jci/gui/apps/system/js/systemApp.js" "$F.sa"
+o=$(menu 3)
+check 'menus on a changed file: recipe applied on top' 'echo "$o" | grep -q "^Phase 1 on" && ! echo "$o" | grep -q "WARN: menus" && grep -q "cmutuneHidden" "$F/jci/gui/apps/system/js/systemApp.js" && tail -n 1 "$F/jci/gui/apps/system/js/systemApp.js" | grep -q "other tool"'
+o=$(menu 4)
+check 'menus on a changed file: off brings that version back' 'echo "$o" | grep -q "^Phase 1 off" && cmp -s "$F.sa" "$F/jci/gui/apps/system/js/systemApp.js" && same jci/sm/sm.conf'
+cp -p "$ORIG/jci/gui/apps/system/js/systemApp.js" "$F/jci/gui/apps/system/js/systemApp.js"; rm -f "$F.sa"
+
+# systemApp.js changed by another tool AFTER install: foreign, left alone, never blocks phase 1
+o=$(menu 3); printf '// later tool\n' >> "$F/jci/gui/apps/system/js/systemApp.js"; cp -p "$F/jci/gui/apps/system/js/systemApp.js" "$F.sa"
+o=$(menu 4)
+check 'menus foreign: phase 1 off, that file untouched' 'echo "$o" | grep -q "^Phase 1 off" && cmp -s "$F.sa" "$F/jci/gui/apps/system/js/systemApp.js" && same jci/sm/sm.conf'
 o=$(menu 3)
 check 'menus foreign: phase 1 on anyway, file untouched, warned' 'echo "$o" | grep -q "^Phase 1 on" && echo "$o" | grep -q "WARN: menus skipped (foreign)" && cmp -s "$F.sa" "$F/jci/gui/apps/system/js/systemApp.js"'
 check 'menus foreign: the other optional item still applied' '[ "$(m5 "$F/jci/opera/opera_home/opera.ini")" = "$(want /jci/opera/opera_home/opera.ini)" ]'
 o=$(menu 4)
-check 'menus foreign: phase 1 off, file still untouched' 'echo "$o" | grep -q "^Phase 1 off" && cmp -s "$F.sa" "$F/jci/gui/apps/system/js/systemApp.js" && same jci/sm/sm.conf'
-cp -p "$ORIG/jci/gui/apps/system/js/systemApp.js" "$F/jci/gui/apps/system/js/systemApp.js"; rm -f "$F.sa"
+cp -p "$ORIG/jci/gui/apps/system/js/systemApp.js" "$F/jci/gui/apps/system/js/systemApp.js"; rm -f "$F.sa" "$F"/data_persist/cmu-tune/applied/jci__gui__apps__system__js__systemApp.js.rec
 
 # systemApp.js cannot be replaced (directory read-only): phase 1 on, menus put back, warned
 chmod 555 "$F/jci/gui/apps/system/js"
@@ -97,11 +108,11 @@ P1FILES='jci/sm/sm.conf jci/sm/sm_WCP.conf jci/gui/framework/js/Websockets.js da
 all_orig() { for p in $P1FILES; do same "$p" || return 1; done; }
 PROB=$F/data_persist/cmu-tune/probation
 
-# corrupt last payload: refused by the precheck before any file changes
-cp -p "$PKG/payload/Websockets.js" "$F.ws"; printf 'x' >> "$PKG/payload/Websockets.js"
+# broken last recipe: refused by the precheck before any file changes
+cp -p "$PKG/recipes/websockets.txt" "$F.ws"; printf 'sub\t-\t-\tno such text\tx\n' >> "$PKG/recipes/websockets.txt"
 o=$(menu 3)
-check 'bad last payload: refused, all original' 'echo "$o" | grep -q "bad payload for /jci/gui/framework/js/Websockets.js; nothing done" && all_orig && [ ! -f "$PROB" ]'
-cp -p "$F.ws" "$PKG/payload/Websockets.js"; rm -f "$F.ws"
+check 'bad last recipe: refused, all original' 'echo "$o" | grep -q "recipe websockets.txt does not fit /jci/gui/framework/js/Websockets.js; nothing done" && all_orig && [ ! -f "$PROB" ]'
+cp -p "$F.ws" "$PKG/recipes/websockets.txt"; rm -f "$F.ws"
 
 # last file cannot be replaced (directory read-only): the first two are put back
 chmod 555 "$F/jci/gui/framework/js"
@@ -109,6 +120,10 @@ o=$(menu 3)
 chmod 755 "$F/jci/gui/framework/js"
 check 'swap fails on file 3: earlier files put back' 'echo "$o" | grep -q "every file is original again" && all_orig && [ ! -f "$PROB" ]'
 check 'swap fails on file 3: state off' '[ "$(menu | grep "^phase1")" = "phase1    : off" ]'
+mkdir -p "$F/data_persist/cmu-tune/applied"; printf '%s\n' "$(m5 "$F/jci/sm/sm.conf")" "0123 4567" > "$F/data_persist/cmu-tune/applied/jci__sm__sm.conf.rec"
+o=$(menu 4)
+check 'stale record from an interrupted run: cleared by phase1 off' '[ ! -f "$F/data_persist/cmu-tune/applied/jci__sm__sm.conf.rec" ] && echo "$o" | grep -q "phase1: already off"'
+check 'swap fails on file 3: no record or backup left' '[ -z "$(ls "$F"/data_persist/cmu-tune/applied/jci__sm__* "$F"/data_persist/cmu-tune/backup/jci__sm__* 2>/dev/null)" ]'
 
 # another tool edits sm_WCP.conf while it is staged (stub sync, first call only): not overwritten
 mkdir -p "$F.cs"; cat > "$F.cs/sync" <<CS
@@ -129,34 +144,37 @@ cp -p "$F.wcp" "$F/jci/sm/sm_WCP.conf"; rm -rf "$F.cs" "$F.wcp"
 
 # retry from mixed (sm.conf already ours) and file 3 fails: the whole item ends original
 BK=$F/data_persist/cmu-tune/backup; mkdir -p "$BK"
-cp -p "$ORIG/jci/sm/sm.conf" "$BK/jci__sm__sm.conf.orig"; cp -p "$PKG/payload/sm.conf" "$F/jci/sm/sm.conf"
+cp -p "$ORIG/jci/sm/sm.conf" "$BK/jci__sm__sm.conf.orig"; cp -p "$ORACLE/sm.conf" "$F/jci/sm/sm.conf"
 chmod 555 "$F/jci/gui/framework/js"; o=$(menu 3); chmod 755 "$F/jci/gui/framework/js"
 check 'mixed retry fails: all original, probation cleared' 'echo "$o" | grep -q "every file is original again" && all_orig && [ ! -f "$PROB" ]'
-# same, but the earlier file's backup is gone: cannot be put back, so probation stays armed
-cp -p "$PKG/payload/sm.conf" "$F/jci/sm/sm.conf"; mv "$BK/jci__sm__sm.conf.orig" "$F.bk"
-chmod 555 "$F/jci/gui/framework/js"; o=$(menu 3); chmod 755 "$F/jci/gui/framework/js"
-check 'mixed retry, no backup: told, probation kept' 'echo "$o" | grep -q "could not put every file back (state mixed)" && [ -f "$PROB" ] && ! echo "$o" | grep -q "original again"'
-mv "$F.bk" "$BK/jci__sm__sm.conf.orig"; o=$(menu 4)
-check 'mixed retry, no backup: phase1 off recovers' 'all_orig && [ ! -f "$PROB" ]'
-
-# installed sm.conf edited by another tool, then file 3 fails: not "original", probation kept
-cp -p "$PKG/payload/sm.conf" "$F/jci/sm/sm.conf"; echo '# other' >> "$F/jci/sm/sm.conf"
+# an old (0.1.x-0.3.0) install whose backup is gone: our old file cannot be proven, so it is
+# foreign and nothing is touched (never treated as an original to edit on top of)
+cp -p "$ORACLE/sm.conf" "$F/jci/sm/sm.conf"; rm -f "$BK/jci__sm__sm.conf.orig"; cp -p "$ORIG/jci/sm/sm.conf" "$F.bk"
 o=$(menu 3)
-check 'foreign before retry: refused by precheck' 'echo "$o" | grep -q "changed by another tool"'
-cp -p "$ORIG/jci/sm/sm.conf" "$F/jci/sm/sm.conf"
+check 'old install, no backup: refused as changed by another tool' 'echo "$o" | grep -q "changed by another tool" && [ "$(m5 "$F/jci/sm/sm.conf")" = "$(want /jci/sm/sm.conf)" ] && [ ! -f "$PROB" ]'
+mv "$F.bk" "$BK/jci__sm__sm.conf.orig"; o=$(menu 4)
+check 'old install, backup back: phase1 off recovers' 'all_orig && [ ! -f "$PROB" ]'
+
+# installed sm.conf edited by another tool afterwards: foreign, on and off both refused
+o=$(menu 3); cp -p "$F/jci/sm/sm.conf" "$F.ours"; echo '# other' >> "$F/jci/sm/sm.conf"
+o=$(menu 3)
+check 'foreign after install: on refused' 'echo "$o" | grep -q "changed by another tool"'
+o=$(menu 4)
+check 'foreign after install: off refused, file kept' 'echo "$o" | grep -q "changed by another tool" && grep -q "^# other" "$F/jci/sm/sm.conf"'
+cp -p "$F.ours" "$F/jci/sm/sm.conf"; rm -f "$F.ours"; o=$(menu 4)
+check 'foreign after install: our file back, off works' 'all_orig'
 
 # phase 1 on, console line restored by hand, retry fails at the console: label back to stock
 o=$(menu 3); cp -p "$ORIG/data/log/syslog-ng.conf" "$F/data/log/syslog-ng.conf"
 chmod 555 "$F/data/log"; o=$(menu 3); chmod 755 "$F/data/log"
 check 'retry fails at console: services original, label stock' 'all_orig && [ ! -f "$PROB" ] && [ "$(cat "$F/data_persist/cmu-tune/state")" = stock ]'
 
-# mixed retry, payload of an already-installed file breaks between the menu's precheck and the
-# swap: modelled by a missing backup of a mixed file plus a corrupt later payload -> refused;
+# mixed retry with a broken later recipe -> refused before any change;
 # whatever the path, probation is disarmed only when every file reads back original
-cp -p "$PKG/payload/sm.conf" "$F/jci/sm/sm.conf"
-cp -p "$PKG/payload/Websockets.js" "$F.ws"; printf 'x' >> "$PKG/payload/Websockets.js"
+cp -p "$ORACLE/sm.conf" "$F/jci/sm/sm.conf"; cp -p "$ORIG/jci/sm/sm.conf" "$BK/jci__sm__sm.conf.orig"
+cp -p "$PKG/recipes/websockets.txt" "$F.ws"; printf 'sub\t-\t-\tno such text\tx\n' >> "$PKG/recipes/websockets.txt"
 echo 0 > "$PROB"; o=$(menu 3)
-cp -p "$F.ws" "$PKG/payload/Websockets.js"; rm -f "$F.ws"
+cp -p "$F.ws" "$PKG/recipes/websockets.txt"; rm -f "$F.ws"
 check 'mixed + refused early: probation kept, label not reset' '[ -f "$PROB" ] && [ "$(menu | grep "^phase1")" = "phase1    : mixed" ]'
 o=$(menu 4); rm -f "$PROB"
 check 'mixed + refused early: phase1 off recovers' 'all_orig'
@@ -175,7 +193,7 @@ check 'console fails late: services put back' 'echo "$o" | grep -q "phase1 not t
 check 'console fails late: no success line' '! echo "$o" | grep -q "^Phase 1 on"'
 
 # mixed (left by an interrupted run): shown as mixed, phase1 off restores everything
-cp -p "$PKG/payload/sm.conf" "$F/jci/sm/sm.conf"; mkdir -p "$F/data_persist/cmu-tune/backup"
+cp -p "$ORACLE/sm.conf" "$F/jci/sm/sm.conf"; mkdir -p "$F/data_persist/cmu-tune/backup"
 cp -p "$ORIG/jci/sm/sm.conf" "$F/data_persist/cmu-tune/backup/jci__sm__sm.conf.orig"
 check 'mixed: reported' '[ "$(menu | grep "^phase1")" = "phase1    : mixed" ]'
 o=$(menu 4)
@@ -190,13 +208,23 @@ check 'off with foreign console: services original' 'same jci/sm/sm.conf && same
 check 'off with foreign console: warned, line kept' 'echo "$o" | grep -q "WARN: syslog console line left quiet" && echo "$o" | grep -q "^Phase 1 off" && cmp -s "$F.sl" "$F/data/log/syslog-ng.conf"'
 cp -p "$ORIG/data/log/syslog-ng.conf" "$F/data/log/syslog-ng.conf"; rm -f "$F.sl" "$F/data_persist/cmu-tune/backup/syslog-ng.conf.orig"
 
-# foreign edit: nothing may change
+# sm.conf of a shape the editor does not accept (no final newline): nothing may change
 printf ' ' >> "$F/jci/sm/sm.conf"
 o=$(menu 3)
-check 'foreign: refused' 'echo "$o" | grep -q "changed by another tool"'
-check 'foreign: Websockets.js untouched' 'same jci/gui/framework/js/Websockets.js'
-check 'foreign: syslog untouched' 'same data/log/syslog-ng.conf'
+check 'unsupported shape: refused' 'echo "$o" | grep -q "recipe phase1.sm does not fit /jci/sm/sm.conf; nothing done"'
+check 'unsupported shape: Websockets.js untouched' 'same jci/gui/framework/js/Websockets.js'
+check 'unsupported shape: syslog untouched' 'same data/log/syslog-ng.conf'
 cp -p "$ORIG/jci/sm/sm.conf" "$F/jci/sm/sm.conf"
+
+# sm.conf already changed by another tool before install (e.g. a touch mod variant): the recipe
+# is applied to that file on the car, and off returns exactly that file
+sed 's#<service type="process" name="kapture"#<!-- other tool --><service type="process" name="kapture"#' "$ORIG/jci/sm/sm.conf" > "$F/jci/sm/sm.conf"
+cp -p "$F/jci/sm/sm.conf" "$F.var"
+o=$(menu 3)
+check 'variant sm.conf: phase 1 on, edited on the car' 'echo "$o" | grep -q "^Phase 1 on" && grep -q "other tool --><service type=\"process\" name=\"kapture\" path=\"/jci/jci\" autorun=\"no\"" "$F/jci/sm/sm.conf"'
+o=$(menu 4)
+check 'variant sm.conf: off returns that file' 'cmp -s "$F.var" "$F/jci/sm/sm.conf"'
+cp -p "$ORIG/jci/sm/sm.conf" "$F/jci/sm/sm.conf"; rm -f "$F.var"
 
 # firmware mismatch
 sed -i 's/74.00.324/74.00.331/' "$F/jci/version.ini"
@@ -217,6 +245,57 @@ rm -rf "$(dirname "$PKG")/cmutune-logs"
 o=$(menu 2)
 check 'profiler off: stage_1 byte-identical' 'same jci/scripts/stage_1.sh'
 check 'profiler off: logs kept' '[ -n "$(ls "$F"/data_persist/cmu-tune/logs/boot-*.txt 2>/dev/null)" ]'
+
+# ---- installs by 0.1.x-0.3.0 (whole files, no records) and recipe updates ----
+AP=$F/data_persist/cmu-tune/applied; BK=$F/data_persist/cmu-tune/backup; mkdir -p "$BK"
+o=$(menu 1)   # profiler on (new engine), then make it look like an old install
+legacy_install() {
+    for p in jci/sm/sm.conf jci/sm/sm_WCP.conf jci/gui/framework/js/Websockets.js jci/scripts/stage_1.sh jci/gui/apps/system/js/systemApp.js jci/opera/opera_home/opera.ini; do
+        cp -p "$ORIG/$p" "$BK/$(echo "$p" | sed 's#/#__#g').orig"
+        cp -p "$ORACLE/$(basename "$p")" "$F/$p"
+    done
+    rm -rf "$AP"
+}
+legacy_install
+check 'old install: recognised as on' 'menu | grep -q "^phase1    : on" && menu | grep -q "^menus     : on" && menu | grep -q "^profiler  : on"'
+o=$(menu 3)
+check 'old install, phase1 on again: records written, files unchanged' '[ -f "$AP/jci__sm__sm.conf.rec" ] && [ -f "$AP/jci__gui__apps__system__js__systemApp.js.rec" ] && [ "$(m5 "$F/jci/sm/sm.conf")" = "$(want /jci/sm/sm.conf)" ] && [ "$(head -n 1 "$AP/jci__sm__sm.conf.rec")" = "$(m5 "$ORIG/jci/sm/sm.conf")" ]'
+o=$(menu 4)
+check 'old install: off restores the originals' 'all_orig && same jci/gui/apps/system/js/systemApp.js && same jci/opera/opera_home/opera.ini'
+legacy_install; o=$(menu 4)
+check 'old install: off straight away also restores' 'all_orig && same jci/opera/opera_home/opera.ini'
+# an old install that another tool changed afterwards: foreign, never taken as an original
+legacy_install; echo phase1 > "$F/data_persist/cmu-tune/state"; echo '<!-- other tool -->' >> "$F/jci/sm/sm.conf"
+check 'old install changed later: foreign' 'menu | grep -q "^phase1    : foreign"'
+o=$(menu 3)
+check 'old install changed later: on refused, original backup kept' 'echo "$o" | grep -q "changed by another tool" && cmp -s "$BK/jci__sm__sm.conf.orig" "$ORIG/jci/sm/sm.conf"'
+cp -p "$ORACLE/sm.conf" "$F/jci/sm/sm.conf"; o=$(menu 4)
+check 'old install changed later: our file back, off restores' 'all_orig'
+
+# an old release built from another sm.conf (not in legacy.txt): recognised through the runtime
+# manifest it left on the car, which install_runtime keeps as legacy-manifest.txt
+o=$(menu 4)
+sed 's#</services>#<!-- variant -->\n</services>#' "$ORIG/jci/sm/sm.conf" > "$F.vo"
+python3 -I "$REPO/tools/sm_optimize.py" "$F.vo" "$REPO/profiles/phase1.json" "$F.vn" >/dev/null 2>&1
+cp "$F.vo" "$BK/jci__sm__sm.conf.orig"; cp "$F.vn" "$F/jci/sm/sm.conf"; rm -rf "$AP" "$F/data_persist/cmu-tune/legacy-manifest.txt"
+printf '# item target original_md5 new_md5 payload\nphase1 /jci/sm/sm.conf %s %s sm.conf\n' "$(m5 "$F.vo")" "$(m5 "$F.vn")" > "$F/data_persist/cmu-tune/manifest.txt"
+echo phase1 > "$F/data_persist/cmu-tune/state"
+o=$(menu 3)
+check 'old release from another baseline: kept its manifest, taken over' '[ -f "$F/data_persist/cmu-tune/legacy-manifest.txt" ] && cmp -s "$F.vn" "$F/jci/sm/sm.conf" && [ "$(head -n 1 "$AP/jci__sm__sm.conf.rec")" = "$(m5 "$F.vo")" ]'
+o=$(menu 4)
+check 'old release from another baseline: off returns its original' 'cmp -s "$F.vo" "$F/jci/sm/sm.conf"'
+cp -p "$ORIG/jci/sm/sm.conf" "$F/jci/sm/sm.conf"; rm -f "$F.vo" "$F.vn" "$F/data_persist/cmu-tune/legacy-manifest.txt"
+
+# a new recipe (an update): applied to the original, not on top of the old result
+o=$(menu 3); cp -p "$PKG/recipes/opera.txt" "$F.op"
+sed 's/Figure=16000/Figure=24000/' "$F.op" > "$PKG/recipes/opera.txt"
+check 'recipe changed: still on until updated' 'menu | grep -q "^cache     : on" && grep -q "^Figure=16000$" "$F/jci/opera/opera_home/opera.ini"'
+o=$(menu 3)
+check 'recipe changed: phase1 on applies the new one' 'grep -q "^Figure=24000$" "$F/jci/opera/opera_home/opera.ini" && ! grep -q "Figure=16000" "$F/jci/opera/opera_home/opera.ini" && [ "$(wc -l < "$AP/jci__opera__opera_home__opera.ini.rec")" = 2 ]'
+o=$(menu 4)
+check 'recipe changed: off restores the original' 'same jci/opera/opera_home/opera.ini && all_orig'
+cp -p "$F.op" "$PKG/recipes/opera.txt"; rm -f "$F.op"
+o=$(menu 2)
 
 # ---- probation and automatic rollback (boot.sh) ----
 o=$(menu 3)

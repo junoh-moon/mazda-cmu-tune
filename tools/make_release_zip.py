@@ -6,14 +6,18 @@ ZIP layout (USB root):
   cmutune/                                touch front end, menu engine, runtime, OEM-derived payloads
   CMUTUNE_START_KO.md                     field procedure
   <mazda-aa-dr bundle files>              optional (--mx5dr-zip), at the root where its trial expects
-                                          them, byte-identical except:
-    - its own .up entry is left out (one entry per stick; its screen opens from the MX5 AA DR button)
-    - SHA256SUMS drops the .up line, which mazda-aa-dr v1.0.2's own manifest check rejects as an
-      invalid path (so its installer could not run); every remaining line is verified here.
+                                          them, byte-identical (SHA256SUMS included) except that its own
+                                          .up entry is left out: one entry per stick; its screen opens from
+                                          the MX5 AA DR button.
+What this build assumes about mazda-aa-dr (keep in step with its docs/INTEROP_KO.md): a release ZIP
+with a .sha256 beside it, exactly one root .up entry, a SHA256SUMS listing every other file, and
+touch.sh + trial at the root. Bundles whose SHA256SUMS lists the .up entry (v1.0.2 and older; their
+own manifest check rejects that line) are refused. A bundle older than mazda-aa-dr's latest release
+only warns: pick the combination deliberately and name it in the release notes.
 The payloads are derived from Mazda/JCI firmware: attach the ZIP only to a PRIVATE repository release.
 Usage: make_release_zip.py --car-sm DIR --rootfs DIR [--mx5dr-zip Z] --out cmutune-vX.Y.Z.zip
 """
-import argparse, hashlib, os, re, subprocess, sys, tempfile, zipfile
+import argparse, hashlib, json, os, re, subprocess, sys, tempfile, zipfile
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(REPO, 'tools'))
@@ -34,6 +38,34 @@ def put(z, arc, data, mode=0o644):
     z.writestr(info, data)
 
 
+MX5DR_REPO = 'junoh-moon/mazda-aa-dr'
+VERSION = re.compile(r'^(\d+)\.(\d+)\.(\d+)(?:-rc\.(\d+))?$')
+
+
+def version_key(v):
+    """'1.0.4' > '1.0.4-rc.2' > '1.0.4-rc.1' > '1.0.3' (mazda-aa-dr's version rule)."""
+    m = VERSION.match(v)
+    if not m:
+        raise SystemExit(f'not a mazda-aa-dr version: {v!r}')
+    a, b, c, rc = m.groups()
+    return (int(a), int(b), int(c), int(rc) if rc is not None else float('inf'))
+
+
+def mx5dr_version(path, out):
+    """build-info.json "version" (v1.0.4+); older bundles only carry it in the file name."""
+    m = re.match(r'^mazda-aa-dr-v(.+)\.zip$', os.path.basename(path))
+    named = m.group(1) if m else None
+    info = json.loads(out['build-info.json']) if 'build-info.json' in out else {}
+    stated = info.get('version')
+    if stated is not None and named is not None and stated != named:
+        raise SystemExit(f'{path}: build-info.json says {stated}, file name says {named}')
+    v = stated or named
+    if v is None:
+        raise SystemExit(f'{path}: no version in build-info.json or the file name')
+    version_key(v)
+    return v
+
+
 def mx5dr_members(path):
     side = path + '.sha256'
     want = open(side).read().split()[0]
@@ -45,22 +77,45 @@ def mx5dr_members(path):
         for n in z.namelist():
             if not n.endswith('/'):
                 out[n] = z.read(n)
-    sums, dropped = [], []
+    if 'SHA256SUMS' not in out:
+        raise SystemExit('mazda-aa-dr bundle has no SHA256SUMS')
+    entries = [n for n in out if n.endswith('.up')]
+    if len(entries) != 1 or '/' in entries[0]:
+        raise SystemExit(f'expected exactly one root .up entry in mazda-aa-dr, found {entries}')
+    listed = set()
     for line in out['SHA256SUMS'].decode().splitlines():
         digest, rel = line.split(None, 1)
-        if not VALID_PATH.match(rel):
-            dropped.append(rel)
-            continue
+        if not VALID_PATH.match(rel) or rel.endswith('.up'):
+            raise SystemExit(f'mazda-aa-dr SHA256SUMS lists {rel!r}: its own check refuses that line '
+                             '(v1.0.2 and older); bundle v1.0.3 or newer')
+        if rel in listed:
+            raise SystemExit(f'mazda-aa-dr SHA256SUMS lists {rel} twice')
         if rel not in out or sha256(out[rel]) != digest:
             raise SystemExit(f'mazda-aa-dr SHA256SUMS mismatch: {rel}')
-        sums.append(line)
-    entries = [n for n in out if n.endswith('.up')]
-    if dropped != entries:
-        raise SystemExit(f'unexpected manifest lines {dropped} vs entries {entries}')
-    for n in entries:
-        del out[n]
-    out['SHA256SUMS'] = ('\n'.join(sums) + '\n').encode()
-    return out, entries
+        listed.add(rel)
+    unlisted = sorted(set(out) - listed - {'SHA256SUMS'} - set(entries))
+    if unlisted:
+        raise SystemExit(f'mazda-aa-dr files missing from its SHA256SUMS: {unlisted}')
+    for touch in ('touch.sh', 'trial'):
+        if touch not in out:
+            raise SystemExit(f'mazda-aa-dr bundle has no root {touch}')
+    version = mx5dr_version(path, out)
+    del out[entries[0]]
+    return out, entries, version, want
+
+
+def latest_mx5dr():
+    """Latest non-prerelease tag without the v, or None when GitHub cannot be asked."""
+    try:
+        r = subprocess.run(['gh', 'release', 'list', '-R', MX5DR_REPO, '--exclude-pre-releases', '--exclude-drafts',
+                            '-L', '1', '--json', 'tagName', '-q', '.[0].tagName'],
+                           capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    tag = r.stdout.strip()
+    if r.returncode != 0 or not tag.startswith('v') or not VERSION.match(tag[1:]):
+        return None
+    return tag[1:]
 
 
 def main():
@@ -81,8 +136,13 @@ def main():
                 p = os.path.join(root, f)
                 files['cmutune/' + os.path.relpath(p, pkg)] = (open(p, 'rb').read(), 0o755 if os.access(p, os.X_OK) else 0o644)
     if a.mx5dr_zip:
-        members, dropped = mx5dr_members(a.mx5dr_zip)
+        members, dropped, mx5dr_ver, mx5dr_sum = mx5dr_members(a.mx5dr_zip)
         print(f'mazda-aa-dr: {len(members)} files, left out {len(dropped)} entry file(s)')
+        latest = latest_mx5dr()
+        if latest is None:
+            print(f'WARNING: could not ask GitHub for the latest {MX5DR_REPO} release', file=sys.stderr)
+        elif version_key(mx5dr_ver) < version_key(latest):
+            print(f'WARNING: bundling mazda-aa-dr {mx5dr_ver}; latest release is {latest}', file=sys.stderr)
         for n, b in members.items():
             if n in files:
                 raise SystemExit(f'name clash with mazda-aa-dr: {n}')
@@ -106,6 +166,10 @@ def main():
     digest = sha256(open(a.out, 'rb').read())
     open(a.out + '.sha256', 'w').write(f'{digest}  {os.path.basename(a.out)}\n')
     print(f'{a.out}: {len(files)} files, sha256 {digest}')
+    if a.mx5dr_zip:
+        commit = json.loads(members.get('build-info.json', b'{}')).get('source_commit', 'unknown')
+        print(f'release notes: bundled mazda-aa-dr v{mx5dr_ver} (commit {commit}), '
+              f'{os.path.basename(a.mx5dr_zip)} sha256 {mx5dr_sum}')
 
 
 if __name__ == '__main__':

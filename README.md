@@ -43,7 +43,8 @@ USB에 풀기만 하면 되는 ZIP은 `tools/make_release_zip.py`로 만듭니�
 [mazda-aa-dr](https://github.com/junoh-moon/mazda-aa-dr)은 순정 `sm.conf`의 해시를 고정해 둡니다. 그래서 1단계를 켜거나 끄면 mazda-aa-dr도 새 `sm.conf`로 다시 등록해야 합니다.
 - 릴리즈 USB에는 mazda-aa-dr 묶음이 함께 들어 있습니다. 1단계 버튼이 다시 등록까지 이어서 처리합니다.
 - 다시 등록에 실패하면 1단계를 되돌립니다.
-- mazda-aa-dr v1.0.2 ZIP은 `SHA256SUMS`에 들어 있는 `.up` 줄 때문에 자체 설치기의 경로 검사에서 실패합니다. 그래서 릴리즈 USB에서는 그 한 줄과 mazda-aa-dr의 진입 파일을 빼고, 나머지 파일은 해시를 대조해 그대로 넣습니다(`tools/make_release_zip.py`).
+- 릴리즈 USB에는 mazda-aa-dr v1.0.3 이후의 ZIP을 넣습니다. mazda-aa-dr의 진입 파일(`.up`) 하나만 빼고, 나머지는 `SHA256SUMS`까지 바이트 그대로 넣습니다. v1.0.2 이하는 `SHA256SUMS`에 `.up` 줄이 있어 자체 설치기가 거부하므로, 빌드가 거부합니다.
+- 릴리즈 절차와 두 제품 사이의 약속은 [RELEASE_KO.md](RELEASE_KO.md)에 있습니다.
 
 ## 라이선스
 

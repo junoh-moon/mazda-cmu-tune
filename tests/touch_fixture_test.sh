@@ -245,6 +245,18 @@ mv "$F.pbk" "$BK/jci__scripts__stage_1.sh.orig"; touch_run 1
 check 'rollback, profiler stuck on: FIX finishes' '! prof_on && [ ! -f "$RB/rollback-4.txt" ]'
 rm -rf "$U/cmutune-logs"; reset; repin
 
+# 8b3. rollback record with the services back but an optional file still ours: FIX, never the
+#      "removed automatically" notice (that would drop the hook that retries it)
+touch_run 1 1; reset
+printf '4\n0\n' | "$SHELL_BIN" "$U/cmutune/menu" >/dev/null 2>&1
+cp -p "$U/cmutune/payload/systemApp.js" "$F/jci/gui/apps/system/js/systemApp.js"
+echo 'result=incomplete optional_left=menus' > "$RB/rollback-3.txt"; echo 4 > "$PRB"
+touch_run 0
+check 'rollback, optional left: FIX offered, no notice' 'grep -q "did not" "$DLOG" && ! grep -q "removed automatically" "$DLOG" && prof_on'
+touch_run 1
+check 'rollback, optional left: FIX restores it' 'cmp -s "$F/jci/gui/apps/system/js/systemApp.js" "$ROOTFS/jci/gui/apps/system/js/systemApp.js" && ! prof_on && [ ! -f "$RB/rollback-3.txt" ]'
+rm -rf "$U/cmutune-logs"; reset; repin
+
 # 8c. install fails late inside the menu (console step): everything checked and put back
 chmod 555 "$F/data/log"; touch_run 1 1; chmod 755 "$F/data/log"
 check 'late failure: nothing changed, profiler back off, no registration' 'grep -q "Nothing was changed" "$DLOG" && sm_is "$ORIG_SM" && ! prof_on && [ "$(regs)" = 0 ] && ! restarted'

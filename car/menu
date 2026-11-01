@@ -52,6 +52,7 @@ profiler_on() {
 profiler_off() {
     # boot.sh (probation and automatic rollback) runs from the profiler hook
     [ "$(item_state phase1)" = off ] || fail 'turn phase1 off first (4)'
+    [ -z "$(optional_left)" ] || fail "optional files not original yet ($(optional_left)): use 4 first"
     item_off profiler || fail 'profiler not turned off'
     finish_mounts
     echo 'Profiler off. Logs are kept.'
@@ -74,10 +75,18 @@ optional_on() {
     done
 }
 optional_off() {
+    oo_rc=0
     for it in $OPTIONAL; do
         case "$(item_state "$it")" in
-            on|mixed) item_off "$it" || echo "WARN: $it not all original ($(item_state "$it"))";;
+            on|mixed) item_off "$it" || { echo "WARN: $it not all original ($(item_state "$it"))"; oo_rc=1; };;
         esac
+    done
+    return $oo_rc
+}
+# CMU-owned optional files not yet original (a file another tool changed is not ours)
+optional_left() {
+    for it in $OPTIONAL; do
+        case "$(item_state "$it")" in on|mixed) printf '%s ' "$it";; esac
     done
 }
 
@@ -117,7 +126,12 @@ phase1_on() {
 phase1_off() {
     item_off phase1 || fail 'phase1 not turned off completely: try 4 again'
     console_off || echo 'WARN: syslog console line left quiet'
-    optional_off
+    if ! optional_off; then
+        # rollback pending (3): every boot retries until these files are original; a screen
+        # confirmation cannot end it (it counts only 1-2)
+        echo 3 > "$BASE/probation"; sync
+        fail "optional files not all original ($(optional_left)): the next boots retry; or use 4 again"
+    fi
     echo stock > "$BASE/state"
     rm -f "$BASE/installed-version"
     rm -f "$BASE/probation"

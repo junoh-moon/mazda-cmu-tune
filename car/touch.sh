@@ -231,6 +231,7 @@ to_original() {
     run_menu 4 || :
     p1=$(state 'phase1    :')
     if [ "$p1" != off ]; then log_line "original: phase1 '$p1'"; return 1; fi
+    if optional_left_screen; then log_line 'original: optional files not original yet'; return 1; fi
     reg=0
     if [ "${1:-}" = update ] && mx5dr_needs_update; then mx5dr_update || reg=2
     elif [ "$(sm_sum)" != "$before" ] || [ "${1:-}" = always ]; then mx5dr_align || reg=2
@@ -408,6 +409,14 @@ do_more() {
     return 0
 }
 
+# CMU-owned optional files (menus, cache) still changed: on or mixed in the menu status
+optional_left_screen() {
+    for k in 'menus     :' 'cache     :'; do
+        case "$(state "$k")" in on|mixed) return 0;; esac
+    done
+    return 1
+}
+
 main_menu() {
     run_menu >/dev/null 2>&1
     fw=$(state 'firmware  :'); p1=$(state 'phase1    :')
@@ -418,7 +427,7 @@ main_menu() {
     prof=$(field "$(state 'profiler  :')")
     case "$p1:$prof" in
         on:*|off:off) ;;
-        off:*) if ls "$BASE"/logs/rollback-*.txt >/dev/null 2>&1; then :; else do_fix; return 0; fi;;
+        off:*) if optional_left_screen || ! ls "$BASE"/logs/rollback-*.txt >/dev/null 2>&1; then do_fix; return 0; fi;;
         mixed:*) do_fix; return 0;;
         *) note 'Another tool changed the files\nCMU TUNE needs.\nCMU TUNE changes nothing.'; return 0;;
     esac

@@ -250,6 +250,16 @@ rm -f "$F"/data_persist/cmu-tune/logs/rollback-*.txt; boot
 check 'rollback, optional stuck: next boot finishes it' 'same jci/gui/apps/system/js/systemApp.js && [ ! -f "$PROB" ] && grep -q "^result=restored" "$F"/data_persist/cmu-tune/logs/rollback-*.txt'
 rm -f "$F"/data_persist/cmu-tune/logs/rollback-*.txt
 
+# phase1 off with an optional file stuck: refused as incomplete, rollback pending (3) so the
+# next boot retries, and the profiler hook cannot be removed meanwhile
+o=$(menu 3); chmod 555 "$F/jci/gui/apps/system/js"; o=$(menu 4)
+check 'off, optional stuck: not reported off, rollback pending' 'echo "$o" | grep -q "optional files not all original (menus" && [ "$(cat "$PROB")" = 3 ] && same jci/sm/sm.conf'
+o=$(menu 2)
+check 'off, optional stuck: profiler kept' 'echo "$o" | grep -q "optional files not original yet" && [ "$(m5 "$F/jci/scripts/stage_1.sh")" = "$(want /jci/scripts/stage_1.sh)" ]'
+chmod 755 "$F/jci/gui/apps/system/js"; boot
+check 'off, optional stuck: next boot restores it' 'same jci/gui/apps/system/js/systemApp.js && [ ! -f "$PROB" ] && grep -q "^result=restored" "$F"/data_persist/cmu-tune/logs/rollback-*.txt'
+rm -f "$F"/data_persist/cmu-tune/logs/rollback-*.txt
+
 # rollback that cannot finish (backup gone): probation kept, record says so, retried next boot
 o=$(menu 3)
 echo 2 > "$PROB"; mv "$F/data_persist/cmu-tune/backup/jci__sm__sm.conf.orig" "$F.bk"

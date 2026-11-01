@@ -1,0 +1,67 @@
+#!/usr/bin/env python3
+"""Write the car-side edit recipes (no OEM bytes inside): what car/smedit.awk and car/textedit.awk
+apply on the car. Built from the same definitions as the host patchers, which stay as the oracle
+(tests/recipe_test.sh requires byte-identical results).
+Usage: make_recipes.py <out dir>
+"""
+import json, os, sys
+
+REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(REPO, 'patches'))
+import websockets_isstack as ws     # noqa: E402
+import systemapp_hide_sources as sa  # noqa: E402
+import opera_cache as oc            # noqa: E402
+
+
+def esc(s):
+    return s.replace('\\', '\\\\').replace('\n', '\\n').replace('\t', '\\t')
+
+
+def row(op, start, end, old, new):
+    return '\t'.join([op, esc(start), end, esc(old), esc(new)]) + '\n'
+
+
+def sm_recipe():
+    p = json.load(open(os.path.join(REPO, 'profiles/phase1.json'), encoding='utf-8'))
+    out = [f'# {p["name"]}: services phase 1 does not start (car/smedit.awk)\n']
+    for g in p['groups']:
+        out += [f'disable {s}\n' for s in g['disable']]
+        out += [f'redirect {a} {b}\n' for a, b in g.get('redirect_dependents', {}).items()]
+    return ''.join(out)
+
+
+def websockets_recipe():
+    return '# G1-6 Websockets.js (car/textedit.awk)\n' + ''.join(row('sub', '-', '-', o, n) for o, n in ws.EDITS)
+
+
+def systemapp_recipe():
+    first = sa.DISC_LINE.rstrip('\n')
+    return ('# hidden sources and disclaimer timer in systemApp.js (car/textedit.awk)\n'
+            + row('line', '=' + sa.DISC_FIRST, '^};', first, '        this._disclaimerTime.remaining = 0;  // cmu-tune (was 3500)')
+            + row('line', '=' + sa.DISC_RETRY, '^};', first, '        this._disclaimerTime.remaining = 1000;  // cmu-tune (was 3500)')
+            + row('line', '=' + sa.FUNC, '^};', sa.LOOP.rstrip('\n'), (sa.DECL + sa.LOOP).rstrip('\n'))
+            + row('line', '=' + sa.FUNC, '^};', sa.COND.rstrip('\n'), sa.NEW_COND.rstrip('\n')))
+
+
+def opera_recipe():
+    return '# G1-5 opera.ini [Cache] (car/textedit.awk)\n' + ''.join(row('line', '=[Cache]', '^[', o, n) for o, n in oc.EDITS)
+
+
+def stage1_recipe():
+    ours = open(os.path.join(REPO, 'car/stage_1.sh'), encoding='utf-8').read()
+    # stock stage_1.sh is exactly "#!/bin/sh" and one empty line; anything else is refused
+    assert ours.startswith('#!/bin/sh\n') and ours.endswith('\n')
+    return ('# profiler hook in /jci/scripts/stage_1.sh (car/textedit.awk)\n'
+            + row('file', '-', '-', '#!/bin/sh\n', ours[:-1]))
+
+
+RECIPES = {'phase1.sm': sm_recipe, 'websockets.txt': websockets_recipe, 'systemapp.txt': systemapp_recipe,
+           'opera.txt': opera_recipe, 'stage1.txt': stage1_recipe}
+
+if __name__ == '__main__':
+    out = sys.argv[1]
+    os.makedirs(out, exist_ok=True)
+    for name, fn in RECIPES.items():
+        with open(os.path.join(out, name), 'w', encoding='utf-8', newline='') as f:
+            f.write(fn())
+        print('recipe', name)

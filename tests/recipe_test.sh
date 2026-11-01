@@ -1,0 +1,84 @@
+#!/bin/sh
+# Car-side editors (car/smedit.awk, car/textedit.awk) against the host oracle (tools/sm_optimize.py
+# and patches/*.py, whose output tools/build_package.py puts in out/cmutune/payload): every recipe
+# must give byte-identical files, with each awk given. Plus fail-closed cases.
+# Usage: sh tests/recipe_test.sh <car sm dir> <stock rootfs>   (after tools/build_package.py)
+#   AWKS="awk|busybox awk|/path/carbb awk"  awk commands to try ('|' separated; default: awk)
+set -u
+REPO=$(CDPATH= cd -P -- "$(dirname -- "$0")/.." && pwd -P)
+CAR_SM=$1; ROOTFS=$2
+PAY=$REPO/out/cmutune/payload
+AWKS=${AWKS:-awk}
+pass=0; failn=0
+ok() { pass=$((pass+1)); echo "ok   $*"; }
+bad() { failn=$((failn+1)); echo "FAIL $*"; }
+T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
+python3 -I "$REPO/tools/make_recipes.py" "$T/rec" >/dev/null || { echo 'FAIL recipes'; exit 1; }
+
+sm() {   # awk-cmd recipe in out
+    $1 -v RECIPE="$2" -f "$REPO/car/smedit.awk" "$3" "$3" > "$4" 2> "$T/err" &&
+        $1 -v MODE=check -v RECIPE="$2" -f "$REPO/car/smedit.awk" "$4" 2>> "$T/err"
+}
+te() { $1 -v RECIPE="$2" -f "$REPO/car/textedit.awk" "$3" > "$4" 2> "$T/err"; }
+same() { if cmp -s "$1" "$2"; then ok "$3"; else bad "$3 ($(head -c 200 "$T/err"))"; fi; }
+refused() { if [ "$1" != 0 ] && grep -q "$2" "$T/err"; then ok "$3"; else bad "$3 (rc=$1: $(head -c 200 "$T/err"))"; fi; }
+
+OLDIFS=$IFS; IFS='|'; set -- $AWKS; IFS=$OLDIFS
+for A in "$@"; do
+    tag=$(echo "$A" | sed 's#^.*/##')
+    for f in sm.conf sm_WCP.conf; do
+        if sm "$A" "$T/rec/phase1.sm" "$CAR_SM/$f" "$T/out"; then same "$T/out" "$PAY/$f" "[$tag] $f identical to the oracle, check passed"
+        else bad "[$tag] $f edit or check failed: $(head -c 200 "$T/err")"; fi
+    done
+    te "$A" "$T/rec/websockets.txt" "$ROOTFS/jci/gui/framework/js/Websockets.js" "$T/out" || bad "[$tag] websockets rc"; same "$T/out" "$PAY/Websockets.js" "[$tag] Websockets.js identical"
+    te "$A" "$T/rec/systemapp.txt" "$ROOTFS/jci/gui/apps/system/js/systemApp.js" "$T/out" || bad "[$tag] systemapp rc"; same "$T/out" "$PAY/systemApp.js" "[$tag] systemApp.js identical"
+    te "$A" "$T/rec/opera.txt" "$ROOTFS/jci/opera/opera_home/opera.ini" "$T/out" || bad "[$tag] opera rc"; same "$T/out" "$PAY/opera.ini" "[$tag] opera.ini identical"
+    te "$A" "$T/rec/stage1.txt" "$ROOTFS/jci/scripts/stage_1.sh" "$T/out" || bad "[$tag] stage1 rc"; same "$T/out" "$PAY/stage_1.sh" "[$tag] stage_1.sh identical"
+
+    # another baseline: the stock rootfs sm.conf (no touch mod) against sm_optimize.py on it
+    python3 -I "$REPO/tools/sm_optimize.py" "$ROOTFS/jci/sm/sm.conf" "$REPO/profiles/phase1.json" "$T/oracle" >/dev/null 2>&1
+    if sm "$A" "$T/rec/phase1.sm" "$ROOTFS/jci/sm/sm.conf" "$T/out"; then same "$T/out" "$T/oracle" "[$tag] stock rootfs sm.conf identical to its oracle, check passed"
+    else bad "[$tag] stock rootfs sm.conf edit or check failed: $(head -c 200 "$T/err")"; fi
+
+    # fail closed
+    printf 'disable no_such_service\n' > "$T/bad.sm"
+    sm "$A" "$T/bad.sm" "$CAR_SM/sm.conf" "$T/out"; refused $? 'not found in config' "[$tag] unknown service refused"
+    sed 's/name="jcitv"/name="jcitv" x="1"><service name="y"/' "$CAR_SM/sm.conf" > "$T/two.conf"
+    sm "$A" "$T/rec/phase1.sm" "$T/two.conf" "$T/out"; refused $? 'two service tags' "[$tag] two tags on a line refused"
+    awk '{print} /name="jcitv"/ && !d {print; d=1}' "$CAR_SM/sm.conf" > "$T/dup.conf"
+    sm "$A" "$T/rec/phase1.sm" "$T/dup.conf" "$T/out"; refused $? 'duplicate service' "[$tag] duplicate service refused"
+    sed 's/autorun="no"/autorun="yes"/' "$PAY/sm.conf" > /dev/null
+    awk '/name="jcitv"/ {sub(/autorun="no"/, "autorun=\"yes\"")} {print}' "$PAY/sm.conf" > "$T/half.conf"
+    $A -v MODE=check -v RECIPE="$T/rec/phase1.sm" -f "$REPO/car/smedit.awk" "$T/half.conf" 2> "$T/err"; refused $? 'jcitv is not autorun=no' "[$tag] check catches a service left on"
+    sed 's#</service>#    <dependency type="service" value="jciCD"/>\n        </service>#' "$PAY/sm.conf" > "$T/dep.conf"
+    $A -v MODE=check -v RECIPE="$T/rec/phase1.sm" -f "$REPO/car/smedit.awk" "$T/dep.conf" 2> "$T/err"; refused $? 'dependency on disabled jciCD' "[$tag] check catches a dependency left"
+    sed 's/Figure=8000/Figure=9000/' "$ROOTFS/jci/opera/opera_home/opera.ini" > "$T/o.ini"
+    te "$A" "$T/rec/opera.txt" "$T/o.ini" "$T/out"; refused $? 'found 0 times' "[$tag] changed opera.ini refused"
+    cat "$ROOTFS/jci/gui/framework/js/Websockets.js" "$ROOTFS/jci/gui/framework/js/Websockets.js" > "$T/w2.js"
+    te "$A" "$T/rec/websockets.txt" "$T/w2.js" "$T/out"; refused $? 'found 2 times' "[$tag] doubled anchor refused"
+    printf '#!/bin/sh\nexit 0\n\n' > "$T/s.sh"
+    te "$A" "$T/rec/stage1.txt" "$T/s.sh" "$T/out"; refused $? 'not the expected shape' "[$tag] stage_1.sh of another shape refused"
+    sed 's/name="stage_ir"\(.*\)autorun="yes"/name="stage_ir"\1autorun="no"/' "$CAR_SM/sm.conf" > "$T/irno.conf"
+    grep -q 'name="stage_ir".*autorun="no"' "$T/irno.conf" || awk '/name="stage_ir"/ {sub(/name="stage_ir"/, "name=\"stage_ir\" autorun=\"no\"")} {print}' "$CAR_SM/sm.conf" > "$T/irno.conf"
+    sm "$A" "$T/rec/phase1.sm" "$T/irno.conf" "$T/out"; refused $? 'redirect target does not start' "[$tag] redirect to a service that does not start refused"
+    awk '/name="stage_wifi"/ && !d {print "        </service> <service type=\"process\" name=\"zz_extra\">"; d=1} {print}' "$CAR_SM/sm.conf" > "$T/close.conf"
+    sm "$A" "$T/rec/phase1.sm" "$T/close.conf" "$T/out"; refused $? 'start and end tags on one line' "[$tag] start and end tags on one line refused"
+    awk '/name="stage_ir"/ {sub(/ autorun="[^"]*"/, "")} /<services / {sub(/autorun="yes"/, "autorun=\"no\"")} {print}' "$CAR_SM/sm.conf" > "$T/inh.conf"
+    sm "$A" "$T/rec/phase1.sm" "$T/inh.conf" "$T/out"; refused $? 'redirect target does not start' "[$tag] redirect to a service off by the inherited default refused"
+    awk '/<dependency type="service" value="jciCD"\/>/ && !d {print "            <!-- note"; sub(/<dependency/, "--> <dependency"); d=1} {print}' "$CAR_SM/sm.conf" > "$T/cb.conf"
+    sm "$A" "$T/rec/phase1.sm" "$T/cb.conf" "$T/out"; refused $? 'comment boundary on an edited line' "[$tag] edited line closing a comment refused"
+    awk '/<services / && !d {sub(/ autorun=/, "\n    autorun="); d=1} {print}' "$CAR_SM/sm.conf" > "$T/ms.conf"
+    sm "$A" "$T/rec/phase1.sm" "$T/ms.conf" "$T/out"; refused $? 'services tag not on one line' "[$tag] services tag over two lines refused"
+    awk '/<dependency type="service" value="jciCD"\/>/ && !d {sub(/\/>/, "/><dependency type=\"service\" value=\"jciRM\"/>"); d=1} {print}' "$CAR_SM/sm.conf" > "$T/two.dep"
+    sm "$A" "$T/rec/phase1.sm" "$T/two.dep" "$T/out"; refused $? 'more than one dependency' "[$tag] two dependencies on a line refused"
+    awk '/value="jciCD"\/>/ && !d {sub(/value="jciCD"\/>/, ""); print; print "                value=\"jciCD\"/>"; d=1; next} {print}' "$CAR_SM/sm.conf" > "$T/split.conf"
+    sm "$A" "$T/rec/phase1.sm" "$T/split.conf" "$T/out"; refused $? 'not on one line' "[$tag] dependency split over lines refused"
+    printf 'disable jcitv\ndisable blm_ira_aha\nredirect blm_ira_aha no_such_target\n' > "$T/red.sm"
+    sm "$A" "$T/red.sm" "$CAR_SM/sm.conf" "$T/out"; refused $? 'redirect target not defined' "[$tag] redirect to an undefined service refused"
+    sed 's/value="stage_ir"/value="no_such_target"/' "$PAY/sm.conf" > "$T/undef.conf"
+    $A -v MODE=check -v RECIPE="$T/rec/phase1.sm" -f "$REPO/car/smedit.awk" "$T/undef.conf" 2> "$T/err"; refused $? 'dependency on undefined' "[$tag] check catches an undefined dependency"
+    sed 's/^\[Cache\]$/; [Cache]/' "$ROOTFS/jci/opera/opera_home/opera.ini" > "$T/c.ini"
+    te "$A" "$T/rec/opera.txt" "$T/c.ini" "$T/out"; refused $? 'region start found 0 times' "[$tag] commented [Cache] header refused"
+done
+echo "$pass passed, $failn failed"
+[ "$failn" = 0 ]

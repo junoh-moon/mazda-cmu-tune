@@ -22,6 +22,7 @@ rollback() {
                 on|mixed|off) item_off "$it" || echo "WARN: $it not all original ($(item_state "$it"))";;
             esac
         done
+        [ "$(item_state meters)" != off ] || meters_stop
         # done only when the services and every CMU-owned optional file are original again
         # (an optional file another tool changed is not ours to restore)
         opt_left=

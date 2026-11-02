@@ -10,7 +10,7 @@ Inputs (used only to prove the recipes; their results stay in <out>-oracle for t
                    mazda-aa-dr docs/toolchain.md). Without it the package has no daemon binary and
                    tools/make_release_zip.py refuses it; host tests do not need it.
 """
-import argparse, hashlib, os, shutil, subprocess, sys
+import argparse, hashlib, os, re, shutil, subprocess, sys
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 VERSION = '0.5.0'
@@ -109,7 +109,7 @@ def main():
         if 'ARM' not in info:
             raise SystemExit('meters daemon is not an ARM binary')
         syms = subprocess.run(['readelf', '-sW', '--dyn-syms', exe], capture_output=True, text=True).stdout
-        newest = max((tuple(int(x) for x in v.split('.')) for v in __import__('re').findall(r'@GLIBC_([0-9.]+)', syms)), default=(0,))
+        newest = max((tuple(int(x) for x in v.split('.')) for v in re.findall(r'@GLIBC_([0-9.]+)', syms)), default=(0,))
         if newest > (2, 11):
             raise SystemExit(f'meters daemon needs GLIBC {newest}; the CMU has 2.11')
         os.chmod(exe, 0o755)

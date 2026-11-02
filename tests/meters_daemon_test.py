@@ -58,6 +58,19 @@ class Smdb:
             open(self.path, 'wb').write(b)
 
 
+def poke(path, name, value):
+    """Write one int field in place (same inode), like the stock writer, without touching the table."""
+    b = open(path, 'rb').read()
+    n = struct.unpack_from('<I', b, 4)[0]
+    for i in range(n):
+        no, sz, ty, do = struct.unpack_from('<4I', b, 16 + 16 * i)
+        if b[no:b.index(0, no)] == name.encode():
+            with open(path, 'r+b') as fh:
+                fh.seek(do); fh.write(struct.pack('<i', value))
+            return
+    raise KeyError(name)
+
+
 class Ws:
     def __init__(self, port, key='dGhlIHNhbXBsZSBub25jZQ=='):
         self.s = socket.create_connection(('127.0.0.1', port), timeout=3)
@@ -137,7 +150,8 @@ def main():
     shm = os.path.join(tmp, 'smdb')
     log = os.path.join(tmp, 'logs', 'meters.txt'); state = os.path.join(tmp, 'meters', 'state.txt')   # folders not created here
     s = socket.socket(); s.bind(('127.0.0.1', 0)); port = s.getsockname()[1]; s.close()
-    d = subprocess.Popen([exe, '--shm', shm, '--port', str(port), '--log', log, '--state', state, '--period-ms', '50'])
+    pid = os.path.join(tmp, 'cmumetersd.pid')
+    d = subprocess.Popen([exe, '--shm', shm, '--port', str(port), '--log', log, '--state', state, '--pid', pid, '--period-ms', '50'])
     try:
         time.sleep(0.3)
         ws = Ws(port)
@@ -152,18 +166,33 @@ def main():
                         'BrakePressure': 152, 'EngClnt_Te_Actl': 128, 'DR_IntakeAirTemp': 70, 'Out-CarTemperature': 0,
                         'LongitudinalAccelerometer': 4000})
         db.write()
+        wait_for(ws, lambda j: j['smdb'] == 1, 3)
+        # a mapped database becomes live only when values move (an idling engine jitters)
+        j0 = ws.latest()
+        check(j0 and j0['smdb'] == 1 and j0['live'] == 0, 'mapped but unchanged values are not live yet')
+        for k in range(4):
+            db.vals['EngineSpeed'] = 1726 if k % 2 == 0 else 1725; db.write(); time.sleep(0.1)
         j = wait_for(ws, lambda j: j['smdb'] == 1 and j['live'] == 1)
         check(j and j['smdb'] == 1, 'SMDB mapped within the retry period')
         check(j and abs(j['v'] - 64.21) < 1e-6, f'speed raw 6421 -> 64.21 km/h ({j and j["v"]})')
-        check(j and j['rpm'] == 3450, f'rpm raw 1725 -> 3450 ({j and j["rpm"]})')
+        check(j and j['rpm'] in (3450, 3452), f'rpm raw 1725/1726 -> 3450/3452 ({j and j["rpm"]})')
         check(j and j['gear'] == 3, f'64.21 km/h at 3450 rpm -> gear 3 ({j and j["gear"]})')
         check(j and abs(j['ay'] - (64.21 / 3.6) * (10 * 3.141592653589793 / 180) / 9.80665) < 0.002,
               f'yaw +10 deg/s -> centripetal ay ({j and j["ay"]})')
         check(j and j['ct'] == 88 and j['it'] == 30 and j['ot'] is None, 'temperatures raw-40, raw 0 -> null')
-        check(j and abs(j['thr'] - 12.3) < 1e-6, 'throttle 0.1 %/count (assumed scale)')
+        check(j and abs(j['thr'] - 123 / 2.5) < 1e-6, f'throttle: one byte so far -> byte/2.5 ({j and j["thr"]})')
         check(j and j['brk'] == 0.0, 'brake at rest -> 0 %')
         check(j and j['volt'] is None, 'voltage not implemented -> null')
 
+        # a raw value above one byte switches to the 16-bit scale (1/640 % per count) for good
+        db.vals['AccelPedalPosition'] = 32000; db.vals['EngineSpeed'] = 1726; db.write()
+        j = wait_for(ws, lambda j: j['thr'] is not None and abs(j['thr'] - 50.0) < 1e-6, 3)
+        check(j and abs(j['thr'] - 50.0) < 1e-6, 'throttle 16-bit field: 32000 -> 50 %')
+        db.vals['AccelPedalPosition'] = 200; db.vals['EngineSpeed'] = 1725; db.write()
+        time.sleep(0.3)
+        j = ws.latest()
+        check(j and j['thr'] is not None and abs(j['thr'] - 200 / 640) < 0.06, f'after that, small values stay on the 16-bit scale ({j and j["thr"]})')
+        db.vals['AccelPedalPosition'] = 123
         # values frozen for more than 1.5 s -> not live, motion values null
         j = wait_for(ws, lambda j: j['live'] == 0, 3.5)
         check(j and j['live'] == 0 and j['v'] is None and j['rpm'] is None and j['ct'] == 88,
@@ -232,11 +261,40 @@ def main():
                 break
         check(op == 10, 'ping answered with pong')
 
+        # a frozen database that is re-mapped is not live (its values did not change)
+        frozen_t = time.time()
+        j = wait_for(ws, lambda j: j['live'] == 0, 4)
+        db.write(new_inode=True)
+        j2 = wait_for(ws, lambda j: j['smdb'] == 1, 4)
+        time.sleep(2.5)
+        j3 = ws.latest()
+        check(j and j['live'] == 0 and j3 and j3['live'] == 0 and j3['v'] is None, 'frozen values after a re-map do not look live')
         # re-created database (new inode) is re-mapped with new values
         db.vals['VehicleSpeed'] = 1234; db.vals['EngineSpeed'] += 3; db.write(new_inode=True)
         j = wait_for(ws, lambda j: j['v'] is not None and abs(j['v'] - 12.34) < 1e-6, 5)
         check(j and abs(j['v'] - 12.34) < 1e-6, 'database re-created -> re-mapped')
 
+        check(open(pid).read().strip() == str(d.pid), 'pid file written')
+        # a frame sent in the same segment as the handshake is not lost
+        q = socket.create_connection(('127.0.0.1', port), timeout=3)
+        p = b'hello'; mk = b'\x05\x06\x07\x08'
+        q.sendall(b'GET / HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n'
+                  b'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n'
+                  + bytes([0x89, 0x80 | len(p)]) + mk + bytes(c ^ mk[i % 4] for i, c in enumerate(p)))
+        got_pong = False
+        q.settimeout(3)
+        buf = b''
+        try:
+            while not got_pong:
+                chunk = q.recv(4096)
+                if not chunk:
+                    break
+                buf += chunk
+                got_pong = b'\x8a\x05hello' in buf
+        except socket.timeout:
+            pass
+        check(got_pong, 'ping pipelined with the handshake is answered')
+        q.close()
         # bad handshake is closed; a fourth client is refused
         b = socket.create_connection(('127.0.0.1', port), timeout=2)
         b.sendall(b'GET / HTTP/1.1\r\nHost: x\r\n\r\n')
@@ -247,14 +305,19 @@ def main():
         check(got == b'', 'request without a key is closed')
         b.close()
         extra = [Ws(port, key='AAAAAAAAAAAAAAAAAAAAAA==') for _ in range(2)]
-        fourth = socket.create_connection(('127.0.0.1', port), timeout=2)
-        try:
-            got = fourth.recv(10)
-        except socket.timeout:
-            got = b'timeout'
-        check(got == b'', 'connection beyond three clients is refused')
+        newest = Ws(port, key='GGGGGGGGGGGGGGGGGGGGGG==')   # all three slots hold open pages
+        check(b'101 Switching Protocols' in newest.head, 'a new page gets a slot when three are open')
+        oldest_closed = False
+        for _ in range(400):   # the oldest open page (ws) was dropped for it
+            op, _d = ws.frame(timeout=0.5)
+            if op is None:
+                oldest_closed = True
+                break
+        check(oldest_closed, 'the oldest page made room')
         for e in extra:
             e.s.close()
+        newest.s.close()
+        time.sleep(0.5)   # let the daemon notice the closed pages before the idle-socket test
         # idle connections that never send a handshake do not block a dashboard
         idle = [socket.create_connection(('127.0.0.1', port), timeout=2) for _ in range(3)]
         late = Ws(port, key='FFFFFFFFFFFFFFFFFFFFFF==')
@@ -271,10 +334,11 @@ def main():
                 pass
             sk.close()
         check(closed == 3, f'unfinished handshakes expire ({closed}/3)')
-        ws.send_text('', op=8)
+        wc = Ws(port, key='IIIIIIIIIIIIIIIIIIIIII==')
+        wc.send_text('', op=8)
         op = 1
         while op == 1:
-            op, _ = ws.frame()
+            op, _ = wc.frame()
         check(op == 8, 'close frame answered')
         # file truncated in place under the mapping: no SIGBUS crash, values become null
         with open(shm, 'r+b') as fh:
@@ -291,6 +355,20 @@ def main():
         ws3 = Ws(port, key='DDDDDDDDDDDDDDDDDDDDDD==')
         j = wait_for(ws3, lambda j: j['smdb'] == 1 and j['v'] is not None, 5)
         check(j and j['smdb'] == 1, 'entries filled after the header -> mapped on retry')
+        # a data offset still 0 (table being built) is not taken as a field
+        b = bytearray(open(shm, 'rb').read())
+        n = struct.unpack_from('<I', b, 4)[0]
+        for i in range(n):
+            no = struct.unpack_from('<I', b, 16 + 16 * i)[0]
+            if bytes(b[no:b.index(0, no)]) == b'VehicleSpeed':
+                struct.pack_into('<I', b, 16 + 16 * i + 12, 0)
+        open(shm + '.z', 'wb').write(b); os.replace(shm + '.z', shm)
+        time.sleep(2.5)
+        wz = Ws(port, key='HHHHHHHHHHHHHHHHHHHHHH==')
+        j = wait_for(wz, lambda j: True, 2)
+        check(j and j['smdb'] == 0, 'speed entry with data offset 0 -> not mapped (no header read as speed)')
+        wz.s.close()
+        db.write(new_inode=True)
         # speed and rpm entries present but the rest not yet: filled in later without a restart
         FIELDS_LATE = ('EngClnt_Te_Actl', 'YawRate')
         b = bytearray(open(shm, 'rb').read())
@@ -302,7 +380,12 @@ def main():
                 struct.pack_into('<I', b, 16 + 16 * i + 8, 0)   # type 0: not usable yet
         open(shm + '.p', 'wb').write(b); os.replace(shm + '.p', shm)
         ws4 = Ws(port, key='EEEEEEEEEEEEEEEEEEEEEE==')
-        j = wait_for(ws4, lambda j: j['smdb'] == 1 and j['v'] is not None and j['ct'] is None, 6)
+        j = None
+        for k in range(60):   # keep the engine "idling" (values move) while the daemon re-maps
+            poke(shm, 'EngineSpeed', 1725 + (k % 2)); time.sleep(0.1)
+            j = ws4.latest()
+            if j and j['smdb'] == 1 and j['v'] is not None and j['ct'] is None:
+                break
         check(j and j['ct'] is None and j['v'] is not None, 'coolant entry not ready -> null, speed shown')
         db.vals['EngineSpeed'] += 5; db.write()   # same inode, entries complete
         j = wait_for(ws4, lambda j: j['ct'] is not None, 6)

@@ -45,6 +45,7 @@ install_runtime() {
     # Meters (app files and daemon): a complete new copy replaces the old folder in one rename;
     # the Applications link (item meters) points at it. Learned values live outside it.
     if [ -d "$HERE/meters" ]; then
+        meters_stop
         meters_recover
         rm -rf "$BASE/meters.new" "$BASE/meters.old"
         { cp -r "$HERE/meters" "$BASE/meters.new" && chmod -R a+rX "$BASE/meters.new"; } ||
@@ -103,6 +104,7 @@ optional_off() {
             on|mixed|off) item_off "$it" >/dev/null || { echo "WARN: $it not all original ($(item_state "$it"))"; oo_rc=1; };;
         esac
     done
+    [ "$(item_state meters)" != off ] || meters_stop
     return $oo_rc
 }
 # CMU-owned optional files not yet original (a file another tool changed is not ours)

@@ -144,7 +144,9 @@ function cmuFmt(v, decimals, unit)
     if (v === null || v === undefined) { return "--"; }
     var s = decimals > 0 ? v.toFixed(decimals) : String(Math.round(v));
     if (decimals === 0 && Math.abs(v) >= 1000) { s = s.replace(/\B(?=(\d{3})+(?!\d))/g, ","); }
-    if (v < 0) { s = "\u2212" + s.substring(1); }
+    if (s.charAt(0) === "-") {
+        s = (/[1-9]/.test(s) ? "\u2212" : "") + s.substring(1);   // "-0" and "-0.00" show without a sign
+    }
     return unit ? s + unit : s;
 }
 

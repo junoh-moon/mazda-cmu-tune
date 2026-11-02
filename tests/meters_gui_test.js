@@ -227,5 +227,14 @@ function el() {
   check(calls.fillText.length === 0, 'cleanUp stops drawing');
 }
 
+{
+  const c2 = { log: { addSrcFile() {} }, framework: { registerTmpltLoaded() {} }, window: {}, Math, isFinite, String, JSON };
+  vm.createContext(c2);
+  vm.runInContext(fs.readFileSync(path.join(ROOT, 'templates/CmuMeters/js/CmuMetersTmplt.js'), 'utf8'), c2);
+  const fmt = vm.runInContext('cmuFmt', c2);
+  check(fmt(-0.3, 0) === '0' && fmt(-0.001, 2) === '0.00', 'values that round to zero show without a sign');
+  check(fmt(-1.4, 0) === '\u22121' && fmt(-0.3, 2) === '\u22120.30' && fmt(7250, 0) === '7,250' && fmt(null, 0) === '--', 'cmuFmt signs, grouping, no value');
+}
+
 console.log(`${fails} failed`);
 process.exit(fails ? 1 : 0);

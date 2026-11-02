@@ -17,7 +17,7 @@
  *   { u32 name_offset, u32 size, u32 type (1 = int, 3 = binary), u32 data_offset }.
  * Entries are looked up by name; nothing depends on fixed offsets.
  *
- * Usage: cmumetersd [--shm PATH] [--port N] [--log PATH] [--state PATH] [--period-ms N]
+ * Usage: cmumetersd [--shm PATH] [--port N] [--log PATH] [--state PATH] [--pid PATH] [--period-ms N]
  */
 #define _GNU_SOURCE
 #include <arpa/inet.h>
@@ -48,6 +48,7 @@
 /* ---------- small utilities ---------- */
 
 static const char *g_log_path = "/data_persist/cmu-tune/logs/meters.txt";
+static const char *g_pid_path = "/tmp/cmumetersd.pid";
 static const char *g_state_path = "/data_persist/cmu-tune/meters-state.txt";   /* outside meters/, which an update replaces */
 
 static uint64_t now_ms(void)
@@ -202,6 +203,9 @@ static void discover(const unsigned char *m, uint32_t total, uint32_t count)
         const unsigned char *r = m + 16 + 16 * e;
         uint32_t no = rd32(r), sz = rd32(r + 4), ty = rd32(r + 8), dof = rd32(r + 12);
         if (no >= total || dof > total || sz > total - dof) continue;
+        /* values live after the entry table; while the writer is still building the table a
+         * data offset is 0 (filled in last), which would read the header as a value */
+        if (dof < 16u + 16u * count) continue;
         if (!memchr(m + no, 0, total - no)) continue;
         if (ty != 1 || sz != 4 || (dof & 3)) continue;
         for (i = 0; i < F_COUNT; i++)
@@ -295,14 +299,20 @@ static int smdb_read(int f, int32_t *v)
  *   YawRate 12-bit, centre 2047, 26.5 counts per deg/s, count increases in a left turn; 4094/4095 invalid
  *   temperatures raw-40 degC, raw 0 = no value (community MZD-AIO convention)
  *   BrakePressure unitless; about 150-152 released on this car
- *   AccelPedalPosition: scale NOT verified on the car. 0.1 %/count is assumed (Ford-style
- *     ApedPos_Pc_ActlArb, the name the firmware uses); the largest raw value seen is logged so the
- *     next exported log settles it. */
+ *   AccelPedalPosition: written from the 0x15B group (CAN 0x202 bytes 4-5). Scale NOT verified on
+ *     the car: the public ND DBC and RaceChrono give 1/640 %/count for the 16-bit field, or
+ *     byte/2.5 when only one byte arrives. Which one applies is decided by the largest raw value
+ *     seen (above 255 = the 16-bit field); that maximum is logged so an exported log settles it. */
 #define G0 9.80665
 #define YAW_CENTRE 2047.0
 #define YAW_COUNTS_PER_DPS 26.5
-#define THR_PCT_PER_COUNT 0.1          /* TODO(verify on car): see the comment above */
+#define THR_PCT_PER_COUNT_16BIT (1.0 / 640.0)   /* TODO(verify on car): see the comment above */
+#define THR_PCT_PER_COUNT_8BIT (1.0 / 2.5)
 #define BRK_REST_DEFAULT 152.0
+#define K_MIN 15.0                     /* plausible range of the learned factors; the state file */
+#define K_MAX 40.0                     /* is read with the same limits */
+#define BRK_K_MIN 0.0005
+#define BRK_K_MAX 0.01
 #define BRK_REST_MIN 120
 #define BRK_REST_MAX 200
 
@@ -314,6 +324,7 @@ static double g_brk_rest = BRK_REST_DEFAULT;
 
 typedef struct {
     int have;
+    int seen;           /* a value was read before (since start) */
     int32_t raw;
     uint64_t changed;   /* monotonic ms of the last change */
 } field_t;
@@ -342,8 +353,8 @@ static void load_state(void)
     double k, b;
     if (!f) return;
     if (fscanf(f, "k_rpm_per_kmh %lf brk_g_per_count %lf", &k, &b) == 2) {
-        if (k > 15 && k < 40) g_k_rpm_per_kmh = k;
-        if (b > 0.0005 && b < 0.01) g_brk_g_per_count = b;
+        if (k >= K_MIN && k <= K_MAX) g_k_rpm_per_kmh = k;
+        if (b >= BRK_K_MIN && b <= BRK_K_MAX) g_brk_g_per_count = b;
     }
     fclose(f);
 }
@@ -404,6 +415,8 @@ static int gear_from(double kmh, double rpm, int learn)
     if (learn && best < 0.04) {                 /* slowly follow the real final drive and tyre */
         double obs = rpm / kmh / GEAR_RATIO[gi - 1];
         g_k_rpm_per_kmh += (obs - g_k_rpm_per_kmh) * 0.002;
+        if (g_k_rpm_per_kmh < K_MIN) g_k_rpm_per_kmh = K_MIN;
+        if (g_k_rpm_per_kmh > K_MAX) g_k_rpm_per_kmh = K_MAX;
     }
     return gi;
 }
@@ -419,8 +432,10 @@ static int build_frame(char *buf, size_t cap, uint64_t t)
 
     for (f = 0; f < F_COUNT; f++) {
         if (smdb_read(f, &raw)) {
-            if (!g_fld[f].have || raw != g_fld[f].raw) g_fld[f].changed = t;
-            g_fld[f].have = 1; g_fld[f].raw = raw;
+            /* only a real change counts: a field that just became readable again (start-up, a
+             * re-created database) with a frozen value must not look live */
+            if (g_fld[f].seen && raw != g_fld[f].raw) g_fld[f].changed = t;
+            g_fld[f].have = 1; g_fld[f].seen = 1; g_fld[f].raw = raw;
         } else {
             g_fld[f].have = 0;
         }
@@ -446,7 +461,7 @@ static int build_frame(char *buf, size_t cap, uint64_t t)
     if (have_yaw) yaw_dps = (g_fld[F_YAW].raw - YAW_CENTRE) / YAW_COUNTS_PER_DPS;   /* + = left */
     if (have_thr) {
         if (g_fld[F_THR].raw > g_thr_max) g_thr_max = g_fld[F_THR].raw;
-        thr = g_fld[F_THR].raw * THR_PCT_PER_COUNT;
+        thr = g_fld[F_THR].raw * (g_thr_max > 255 ? THR_PCT_PER_COUNT_16BIT : THR_PCT_PER_COUNT_8BIT);
         if (thr > 100) thr = 100;
     }
 
@@ -473,7 +488,8 @@ static int build_frame(char *buf, size_t cap, uint64_t t)
     if (have_brk) {
         double above;
         if (g_fld[F_BRK].raw > g_brk_max) g_brk_max = g_fld[F_BRK].raw;
-        /* released level: follows lower readings at once, higher ones only within a few counts
+        /* released level: moves quickly (5 % per tick) toward lower readings, toward higher ones
+         * slowly and only within a few counts
          * (a pedal held while stopped must not become the new "released") */
         /* only plausible released readings (this car: about 150-152) move it; zero-filled or
          * default data at start-up must not */
@@ -486,6 +502,8 @@ static int build_frame(char *buf, size_t cap, uint64_t t)
         if (g_ax_ok && kmh > 15 && above > 30 && g_ax_filt < -0.08) {
             double obs = -g_ax_filt / above;
             g_brk_g_per_count += (obs - g_brk_g_per_count) * 0.01;
+            if (g_brk_g_per_count < BRK_K_MIN) g_brk_g_per_count = BRK_K_MIN;
+            if (g_brk_g_per_count > BRK_K_MAX) g_brk_g_per_count = BRK_K_MAX;
         }
         brk = above * g_brk_g_per_count * 100.0;
         if (brk > 100) brk = 100;
@@ -513,7 +531,8 @@ static int build_frame(char *buf, size_t cap, uint64_t t)
                      (unsigned long long)t, g_map != NULL, live, sv, sr, sg, say, sax, sth, sbr, sct, sit, sot);
     }
 #undef NUM
-    if (t - g_last_stats_log > 600000) {   /* every 10 min while a page is open */
+    if (g_last_stats_log == 0) g_last_stats_log = t;
+    if (t - g_last_stats_log > 120000) {   /* every 2 min while a page is open (power-off sends no signal) */
         g_last_stats_log = t;
         logf_("stats thr_raw_max=%d brk_raw_max=%d brk_rest=%.1f k_rpm_per_kmh=%.3f brk_g_per_count=%.5f",
               g_thr_max, g_brk_max, g_brk_rest, g_k_rpm_per_kmh, g_brk_g_per_count);
@@ -577,25 +596,32 @@ static void cl_send_frame(client_t *c, int opcode, const char *payload, size_t l
     cl_flush(c);
 }
 
+static char g_page_report[256];
+static uint64_t g_last_page_log;
 static void handle_text(const char *s, size_t n)
 {
-    /* the page reports its drawing rate: {"fps":x,"page":"DRIVE",...}; logged as is (bounded) */
-    char line[256];
-    size_t i, m = n < sizeof line - 1 ? n : sizeof line - 1;
-    for (i = 0; i < m; i++) line[i] = (s[i] >= 32 && s[i] < 127) ? s[i] : '?';
-    line[m] = 0;
-    logf_("page %s", line);
+    /* the page reports its drawing rate every 10 s ({"fps":x,"page":"DRIVE",...}). The latest
+     * report is kept; it reaches the (flash) log at most every 5 minutes, and the first one at once */
+    size_t i, m = n < sizeof g_page_report - 1 ? n : sizeof g_page_report - 1;
+    uint64_t t = now_ms();
+    for (i = 0; i < m; i++) g_page_report[i] = (s[i] >= 32 && s[i] < 127) ? s[i] : '?';
+    g_page_report[m] = 0;
+    if (g_last_page_log == 0 || t - g_last_page_log >= 300000) {
+        g_last_page_log = t;
+        logf_("page %s", g_page_report);
+    }
 }
 
 static int handshake(client_t *c)
 {
-    char *req = (char *)c->rx, *k, *e, accept[64], resp[256];
+    char *req = (char *)c->rx, *k, *e, *end, accept[64], resp[256];
     unsigned char dig[20];
     char src[128];
     static const char GUID[] = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
     int n;
     c->rx[c->rxn] = 0;
-    if (!strstr(req, "\r\n\r\n")) return c->rxn >= RX_MAX - 1 ? -1 : 0;
+    end = strstr(req, "\r\n\r\n");
+    if (!end) return c->rxn >= RX_MAX - 1 ? -1 : 0;
     k = strcasestr(req, "\nSec-WebSocket-Key:");
     if (strncmp(req, "GET ", 4) != 0 || !k) return -1;
     k += 19;
@@ -609,7 +635,12 @@ static int handshake(client_t *c)
                  "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
                  "Sec-WebSocket-Accept: %s\r\n\r\n", accept);
     if (send(c->fd, resp, (size_t)n, MSG_NOSIGNAL) != n) return -1;
-    c->open = 1; c->rxn = 0;
+    c->open = 1;
+    {   /* bytes after the request (a frame sent at once) stay for the frame parser */
+        size_t used = (size_t)(end + 4 - req);
+        memmove(c->rx, c->rx + used, c->rxn - used);
+        c->rxn -= used;
+    }
     logf_("client open");
     return 1;
 }
@@ -653,7 +684,7 @@ static void cl_read(client_t *c)
         if (h < 0) { cl_close(c, "bad handshake"); return; }
         if (h == 0) return;
     }
-    parse_frames(c);
+    if (c->rxn) parse_frames(c);
 }
 
 static volatile sig_atomic_t g_stop;
@@ -677,6 +708,7 @@ int main(int argc, char **argv)
         else if (!strcmp(argv[i], "--port")) port = atoi(argv[i + 1]);
         else if (!strcmp(argv[i], "--log")) g_log_path = argv[i + 1];
         else if (!strcmp(argv[i], "--state")) g_state_path = argv[i + 1];
+        else if (!strcmp(argv[i], "--pid")) g_pid_path = argv[i + 1];
         else if (!strcmp(argv[i], "--period-ms")) period = atoi(argv[i + 1]);
         else { fprintf(stderr, "unknown argument %s\n", argv[i]); return 2; }
     }
@@ -702,6 +734,10 @@ int main(int argc, char **argv)
         return 1;
     }
     logf_("start port=%d period=%dms shm=%s", port, period, g_shm_path);
+    {   /* for "meters off" (car/lib.sh meters_stop) */
+        FILE *pf = fopen(g_pid_path, "w");
+        if (pf) { fprintf(pf, "%d\n", (int)getpid()); fclose(pf); }
+    }
 
     while (!g_stop) {
         struct pollfd pf[2 + MAX_CLIENTS];
@@ -728,7 +764,11 @@ int main(int argc, char **argv)
             tick_wait = (int)(next_tick - t);
             if (timeout < 0 || tick_wait < timeout) timeout = tick_wait;
         } else {
-            if (next_tick) motion_reset();   /* sampling stops: what follows a gap must not use old history */
+            if (next_tick) {   /* the last page left */
+                motion_reset();   /* what follows a gap must not use old history */
+                save_state();
+                if (g_page_report[0]) logf_("page last %s", g_page_report);
+            }
             next_tick = 0;
         }
         if (poll(pf, (nfds_t)np, timeout) < 0 && errno != EINTR) { logf_("poll errno=%d", errno); break; }
@@ -739,10 +779,15 @@ int main(int argc, char **argv)
             if (fd >= 0) {
                 int slot = -1;
                 for (i = 0; i < MAX_CLIENTS; i++) if (g_cl[i].fd < 0) { slot = i; break; }
-                if (slot < 0) {   /* full: make room by dropping the oldest unfinished handshake */
+                if (slot < 0) {   /* full: drop the oldest unfinished handshake, else the oldest page
+                                   * (one dashboard at a time is expected; a left-over socket must not
+                                   * lock the newest one out) */
                     for (i = 0; i < MAX_CLIENTS; i++)
                         if (!g_cl[i].open && (slot < 0 || g_cl[i].since < g_cl[slot].since)) slot = i;
-                    if (slot >= 0) cl_close(&g_cl[slot], "replaced unfinished handshake");
+                    if (slot < 0)
+                        for (i = 0; i < MAX_CLIENTS; i++)
+                            if (slot < 0 || g_cl[i].since < g_cl[slot].since) slot = i;
+                    if (slot >= 0) cl_close(&g_cl[slot], "replaced by a newer connection");
                 }
                 if (slot < 0) close(fd);
                 else {
@@ -777,6 +822,7 @@ int main(int argc, char **argv)
     }
     for (i = 0; i < MAX_CLIENTS; i++) if (g_cl[i].fd >= 0) cl_close(&g_cl[i], "stop");
     save_state();
+    unlink(g_pid_path);
     logf_("stop");
     smdb_unmap();
     return 0;

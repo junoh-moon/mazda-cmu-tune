@@ -164,6 +164,17 @@ meters_recover() {
     fi
 }
 
+# Stop this boot's Meters daemon (car only): after "meters off" its page is gone, and before an
+# update replaces its folder. Only a process whose command line is our daemon is signalled; it
+# saves its learned values on SIGTERM. The new copy starts with the next boot.
+meters_stop() {
+    [ -z "$ROOT" ] || return 0
+    ms_pid=$(cat /tmp/cmumetersd.pid 2>/dev/null)
+    case "$ms_pid" in ''|*[!0-9]*) return 0;; esac
+    tr '\000' ' ' < "/proc/$ms_pid/cmdline" 2>/dev/null | grep -q '/meters/cmumetersd' || return 0
+    kill "$ms_pid" 2>/dev/null || :
+}
+
 # State of one item: on | off | mixed | foreign.
 # mixed is only ever left by this tool (every file is original or ours) and is recoverable with
 # item_off; foreign means another tool changed a file since we wrote it, and nothing is touched.

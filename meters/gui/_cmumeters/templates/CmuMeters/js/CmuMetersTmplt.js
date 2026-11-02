@@ -595,7 +595,6 @@ CmuMetersTmplt.prototype._rpmScale = function (y)   // ticks every 500 rpm, numb
                        k === 0 ? "left" : (k === CMUMETERS.RPM_MAX ? "right" : "center"));
         }
     }
-    this._text(776, y + 48, track ? "\u00d71000 rpm \u00b7 TRACK" : "\u00d71000 rpm", 12, C.dim, "right");
 };
 
 // the shift beep point on the rpm bar: line and triangle (none when the shift beep is off)
@@ -701,6 +700,8 @@ CmuMetersTmplt.prototype._drawEngine = function ()
     this._coolChip();
     this._rpmBar(56, 64, s.rpm, 40, this._track());
     this._rpmScale(122);
+    // the unit sits on the title line: under the scale it crowded the THROTTLE row
+    this._text(112, 36, this._track() ? "\u00d71000 rpm \u00b7 TRACK" : "\u00d71000 rpm", 12, C.dim);
     this._shiftMark(56, 64);
     this._text(24, 200, "RPM", 15, C.dim);
     this._text(24, 250, cmuFmt(d.rpm, 0), 48, d.rpm === null ? C.dim : C.ink, "left", true);

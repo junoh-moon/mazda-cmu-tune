@@ -307,7 +307,7 @@ button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
       s += '<rect x="' + (x - 1) + '" y="' + y + '" width="2" height="' + (major ? 9 : 5) + '" fill="' + col + '"/>';
       if (major) s += t(x, y + 28, String(k / 1000), 16, col, k === 0 ? "start" : k === 8000 ? "end" : "middle");
     }
-    return s + t(776, y + 48, "×1000 rpm", 12, C.dim, "end");
+    return s;
   }
   // TRACK scale (GR86 style): 0-4k -> 20 %, 4k-8k -> 80 % of the bar
   function trackF(r) { r = Math.max(0, Math.min(8000, r)); return r <= 4000 ? 0.2 * r / 4000 : 0.2 + 0.8 * (r - 4000) / 4000; }
@@ -328,7 +328,7 @@ button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
       s += '<rect x="' + (x - 1) + '" y="' + y + '" width="' + (k === 4000 ? 3 : 2) + '" height="' + (k === 4000 ? 14 : major ? 9 : 5) + '" fill="' + (k === 4000 ? C.ink : col) + '"/>';
       if (major && (k >= 4000 || k % 2000 === 0)) s += t(x, y + 28, String(k / 1000), 16, col, k === 0 ? "start" : k === 8000 ? "end" : "middle");
     }
-    return s + t(776, y + 48, "×1000 rpm · TRACK", 12, C.dim, "end");
+    return s;
   }
   function shiftMarkT(y, h, rpm) {
     var x = 24 + trackF(rpm) * 752;
@@ -362,7 +362,7 @@ button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
     return s;
   }
   function engine(opts) {
-    return '<rect width="800" height="480" fill="' + C.bg + '"/>' + title("ENGINE") +
+    return '<rect width="800" height="480" fill="' + C.bg + '"/>' + title("ENGINE") + t(112, 36, opts && opts.track ? "×1000 rpm · TRACK" : "×1000 rpm", 12, C.dim, "start") +
       (opts && opts.track ? rpmBarT(56, 64, opts.rpm || 6850, 40) + rpmScaleT(122) + shiftMarkT(56, 64, 7200)
                           : rpmBar(56, 64, (opts && opts.rpm) || 6850, 40) + rpmScale(122) + (opts && opts.mark ? shiftMark(56, 64, 7200) : "")) +
       t(24, 200, "RPM", 15, C.dim) + t(24, 250, ((opts && opts.rpm) || 6850).toLocaleString("en-US"), 48, C.ink) +

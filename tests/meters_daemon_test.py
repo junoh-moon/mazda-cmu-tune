@@ -312,8 +312,18 @@ def main():
     tmp = tempfile.mkdtemp(prefix='cmumeters-test-')
     exe = os.path.join(tmp, 'cmumetersd')
     extra = os.environ.get('METERS_CFLAGS', '').split()   # e.g. -g -fsanitize=address,undefined
-    subprocess.check_call(['gcc', '-std=gnu99', '-O2', '-Wall', '-Wextra', '-Werror'] + extra + ['-o', exe,
-                           os.path.join(REPO, 'meters/daemon/cmumetersd.c'), '-lm'])
+    if os.environ.get('METERS_EXE'):
+        # a prebuilt binary, e.g. the ARM release build run by qemu on the firmware's libraries:
+        #   METERS_EXE=out/cmutune/meters/cmumetersd METERS_RUN="qemu-arm-static -L <rootfs>"
+        import shlex
+        run = shlex.split(os.environ.get('METERS_RUN', ''))
+        wrapper = os.path.join(tmp, 'cmumetersd')
+        with open(wrapper, 'w') as w:
+            w.write('#!/bin/sh\nexec ' + shlex.join(run + [os.path.abspath(os.environ['METERS_EXE'])]) + ' "$@"\n')
+        os.chmod(wrapper, 0o755)
+    else:
+        subprocess.check_call(['gcc', '-std=gnu99', '-O2', '-Wall', '-Wextra', '-Werror'] + extra + ['-o', exe,
+                               os.path.join(REPO, 'meters/daemon/cmumetersd.c'), '-lm'])
     shm = os.path.join(tmp, 'smdb')
     log = os.path.join(tmp, 'logs', 'meters.txt'); state = os.path.join(tmp, 'meters', 'state.txt')   # folders not created here
     s = socket.socket(); s.bind(('127.0.0.1', 0)); port = s.getsockname()[1]; s.close()
@@ -428,6 +438,18 @@ def main():
                 break
         check(op == 10, 'ping answered with pong')
 
+        # values that changed while no page was open, then froze: not live when a page comes back
+        wtmp = Ws(port, key='JJJJJJJJJJJJJJJJJJJJJJ==')
+        ws.s.close(); wtmp.s.close()
+        time.sleep(0.4)                      # no page: sampling stops
+        poke(shm, 'EngineSpeed', 1999); poke(shm, 'YawRate', 2100)
+        db.vals['EngineSpeed'] = 1999; db.vals['YawRate'] = 2100
+        time.sleep(1.8)                      # changed, then frozen, unseen
+        ws = Ws(port, key='KKKKKKKKKKKKKKKKKKKKKK==')
+        j = wait_for(ws, lambda j: True, 2)
+        time.sleep(0.3)
+        j = ws.latest()
+        check(j and j['live'] == 0 and j['rpm'] is None and j['ct'] is None, 'reopened on frozen values: not live, no temperatures')
         # a frozen database that is re-mapped is not live (its values did not change)
         frozen_t = time.time()
         j = wait_for(ws, lambda j: j['live'] == 0, 4)
@@ -438,7 +460,12 @@ def main():
         check(j and j['live'] == 0 and j3 and j3['live'] == 0 and j3['v'] is None, 'frozen values after a re-map do not look live')
         # re-created database (new inode) is re-mapped with new values
         db.vals['VehicleSpeed'] = 1234; db.vals['EngineSpeed'] += 3; db.write(new_inode=True)
-        j = wait_for(ws, lambda j: j['v'] is not None and abs(j['v'] - 12.34) < 1e-6, 5)
+        j = None
+        for k in range(60):   # live again once values move after the re-map
+            poke(shm, 'EngineSpeed', db.vals['EngineSpeed'] + (k % 2)); time.sleep(0.1)
+            j = ws.latest()
+            if j and j['v'] is not None and abs(j['v'] - 12.34) < 1e-6:
+                break
         check(j and abs(j['v'] - 12.34) < 1e-6, 'database re-created -> re-mapped')
 
         check(open(pid).read().strip() == str(d.pid), 'pid file written')

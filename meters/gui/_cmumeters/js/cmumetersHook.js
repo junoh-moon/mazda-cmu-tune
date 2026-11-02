@@ -33,13 +33,16 @@
             break;
         case 'focusStack':
             var ours = false, i;
+            var claim = state.active || (state.pending && now - state.pending < PENDING_MS);
             if (m.appIdList && m.appIdList.length) {
                 for (i = 0; i < m.appIdList.length; i++) {
                     var e = m.appIdList[i];
                     if (!e) { continue; }
-                    if (state.active && e.id === PROXY_APP) { e.id = NAME; }
+                    // also when the stack comes before the context change of our selection
+                    if (claim && e.id === PROXY_APP) { e.id = NAME; }
                     if (e.id === NAME) { ours = true; }
                 }
+                if (ours) { state.active = true; }
                 // our screen left the stack (BACK, HOME, another app): real Drive Record screens
                 // from now on are not ours
                 if (!ours) { state.active = false; }

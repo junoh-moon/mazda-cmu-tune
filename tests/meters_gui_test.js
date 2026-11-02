@@ -112,6 +112,16 @@ function makeFramework() {
   check(env.sent.routed.pop().uiaId === 'vdt', 'after leaving, vdt screens pass through again');
   env.fw.sendEventToMmui('system', 'SelectX', {}, false);
   check(env.sent.mmui.pop()[0] === 'orig', 'other apps use the stock sendEventToMmui');
+  // MMUI may send the focus stack before the context change: both orders open Meters
+  env.sys._contextTable.Applications.controlProperties.List2Ctrl.selectCallback({}, items[0].appData, {});
+  clock += 300;
+  env.fw.routeMmuiMsg({ msgType: 'focusStack', appIdList: [{ id: 'vdt' }, { id: 'system' }] });
+  check(env.sent.routed.pop().appIdList[0].id === '_cmumeters', 'stack first: our selection claims the vdt entry');
+  env.fw.routeMmuiMsg({ msgType: 'ctxtChg', uiaId: 'vdt', ctxtId: 'DriveChartDetails' });
+  m = env.sent.routed.pop();
+  check(m.uiaId === '_cmumeters' && m.ctxtId === 'Start', 'stack first, then context: shown as Meters');
+  env.fw.routeMmuiMsg({ msgType: 'focusStack', appIdList: [{ id: 'system' }] });
+  env.sent.routed.pop();
   // a selection that MMUI never answered expires
   env.sys._contextTable.Applications.controlProperties.List2Ctrl.selectCallback({}, items[0].appData, {});
   clock += 11000;

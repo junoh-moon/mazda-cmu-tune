@@ -188,9 +188,12 @@ static void on_bus(int s)
 
 static void motion_reset(void);
 
+static void reset_baseline(void);
+
 static void smdb_unmap(void)
 {
     motion_reset();   /* another database (or none): speed history from the old one is meaningless */
+    reset_baseline(); /* and its first values are a new baseline, not changes */
     if (g_map) munmap((void *)g_map, g_map_len);
     g_map = NULL; g_map_len = 0;
 }
@@ -562,6 +565,13 @@ static double g_vh_t[HIST], g_vh_v[HIST];
 static int g_vh_n;
 static double g_ax_filt;
 static int g_ax_ok;
+
+static void reset_baseline(void)
+{
+    int f;
+    for (f = 0; f < F_COUNT; f++) g_fld[f].seen = 0;
+    g_last_live = 0;
+}
 
 static void motion_reset(void)
 {
@@ -998,6 +1008,9 @@ int main(int argc, char **argv)
         } else {
             if (next_tick) {   /* the last page left */
                 motion_reset();   /* what follows a gap must not use old history */
+                /* values that changed while nobody looked are not "fresh changes" when a page
+                 * comes back: the first sample after the gap is only a new baseline */
+                reset_baseline();
                 if (g_db_fd >= 0) { db_close("no page"); g_db_next_try = 0; }   /* idle again: no bus traffic */
                 save_state();
                 if (g_page_report[0]) logf_("page last %s", g_page_report);

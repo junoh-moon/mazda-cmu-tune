@@ -27,7 +27,11 @@ var CMUMETERS = {
     STALE_MS: 600,            // no message for this long: every value is "--"
     FPS_REPORT_MS: 10000,
     RPM_MAX: 8000, RPM_WARN: 7000, RPM_RED: 7500,
-    COOL_HOT_ON: 105, COOL_HOT_OFF: 102, COOL_RED: 110, COOL_OK: 80, COOL_COLD: 60,
+    // coolant (Mazda service data for the SKYACTIV-G 2.0, each with ~3 degC hysteresis like Mazda's own):
+    // blue cluster light off at 55 / on at 50; thermostat opens 86.5-89.5 (OK from 85); low fan
+    // 100/97, high fan 108/105 (HIGH from 105); red cluster light flashes at 122 (HOT from 120)
+    COOL_COLD_OFF: 55, COOL_COLD_ON: 50, COOL_OK_ON: 85, COOL_OK_OFF: 82,
+    COOL_HIGH_ON: 105, COOL_HIGH_OFF: 102, COOL_HOT_ON: 120, COOL_HOT_OFF: 117,
     VOLT_LOW: 12.0, VOLT_CRIT: 11.8,   // colour only (cranking dips below these for a moment)
     G_TRAIL_MS: 1500, G_SECTORS: 24,
     C: { bg: "#0b0d0e", ink: "#e8ecea", dim: "#7d8783", line: "#262c2e", cold: "#5aa7e0",
@@ -49,7 +53,7 @@ function CmuMetersModel(nowFn)
     this.digitsAt = 0;
     this.trail = [];           // [{t, x, y}]
     this.gmax = [];
-    this.coolHot = false;
+    this.cool = null;          // COLD, WARMING, OK, HIGH, HOT (with hysteresis), null = no value
     this.lastStep = 0;
     // shift alert: kept by the daemon (echoed in every message); a local change wins for 3 s
     this.cfg = { shift: 7000, shon: 1, beep: 1, scale: 0 };
@@ -162,11 +166,20 @@ CmuMetersModel.prototype.step = function ()
     }
     while (this.trail.length && t - this.trail[0].t > CMUMETERS.G_TRAIL_MS) { this.trail.shift(); }
 
-    // coolant warning with hysteresis
-    var ct = this.val("ct");
-    if (ct !== null) {
-        if (ct >= CMUMETERS.COOL_HOT_ON) { this.coolHot = true; }
-        else if (ct <= CMUMETERS.COOL_HOT_OFF) { this.coolHot = false; }
+    // coolant state with hysteresis at every boundary
+    var ct = this.val("ct"), K = CMUMETERS, st = this.cool;
+    if (ct === null) { this.cool = null; }
+    else {
+        if (st === null) {   // first value: plain thresholds
+            st = ct >= K.COOL_HOT_ON ? "HOT" : ct >= K.COOL_HIGH_ON ? "HIGH" : ct >= K.COOL_OK_ON ? "OK" : ct >= K.COOL_COLD_OFF ? "WARMING" : "COLD";
+        }
+        if (ct >= K.COOL_HOT_ON) { st = "HOT"; }
+        else if (st === "HOT" && ct > K.COOL_HOT_OFF) { st = "HOT"; }
+        else if (ct >= K.COOL_HIGH_ON || ((st === "HOT" || st === "HIGH") && ct > K.COOL_HIGH_OFF)) { st = "HIGH"; }
+        else if (ct >= K.COOL_OK_ON || ((st === "HOT" || st === "HIGH" || st === "OK") && ct > K.COOL_OK_OFF)) { st = "OK"; }
+        else if (ct >= K.COOL_COLD_OFF || (st !== "COLD" && ct > K.COOL_COLD_ON)) { st = "WARMING"; }
+        else { st = "COLD"; }
+        this.cool = st;
     }
 
     if (!this.digits || t - this.digitsAt >= CMUMETERS.DIGIT_MS) {
@@ -188,13 +201,7 @@ CmuMetersModel.prototype.step = function ()
 
 CmuMetersModel.prototype.coolState = function ()
 {
-    var ct = this.val("ct");
-    if (ct === null) { return null; }
-    if (ct >= CMUMETERS.COOL_RED) { return "HOT"; }
-    if (this.coolHot) { return "HOT"; }
-    if (ct < CMUMETERS.COOL_COLD) { return "COLD"; }
-    if (ct < CMUMETERS.COOL_OK) { return "WARMING"; }
-    return "OK";
+    return this.val("ct") === null ? null : this.cool;
 };
 
 function cmuRound(v, step)
@@ -628,15 +635,17 @@ CmuMetersTmplt.prototype._coolChip = function ()
 {
     var st = this.model.coolState();
     if (st === "COLD" || st === "WARMING") { this._text(776, 36, st, 18, CMUMETERS.C.cold, "right", true); }
+    // HIGH and HOT show as the band over the top (_warning)
 };
 
 CmuMetersTmplt.prototype._warning = function ()
 {
-    if (this.model.coolState() !== "HOT") { return; }
-    var C = CMUMETERS.C, ct = this.model.val("ct");
-    this._rect(0, 0, CMUMETERS.W, 78, C.crit);
-    this._text(24, 50, "COOLANT HOT", 30, "#ffffff", "left", true);
-    this._text(776, 50, cmuFmt(ct, 0, " \u00b0C"), 30, "#ffffff", "right", true);
+    var st = this.model.coolState();
+    if (st !== "HIGH" && st !== "HOT") { return; }
+    var C = CMUMETERS.C, ct = this.model.val("ct"), hot = st === "HOT", ink = hot ? "#ffffff" : "#111111";
+    this._rect(0, 0, CMUMETERS.W, 78, hot ? C.crit : C.warn);
+    this._text(24, 50, hot ? "COOLANT HOT" : "COOLANT HIGH", 30, ink, "left", true);
+    this._text(776, 50, cmuFmt(ct, 0, " \u00b0C"), 30, ink, "right", true);
 };
 
 CmuMetersTmplt.prototype._drawDrive = function ()
@@ -710,7 +719,7 @@ CmuMetersTmplt.prototype._drawEngine = function ()
 CmuMetersTmplt.prototype._drawVitals = function ()
 {
     var C = CMUMETERS.C, m = this.model, d = m.digits || {};
-    var x0 = 24, w = 752, lo = 20, hi = 120;
+    var x0 = 24, w = 752, lo = 20, hi = 130;
     function px(v) { return x0 + (v - lo) / (hi - lo) * w; }
     this._text(24, 36, "VITALS", 18, C.dim);
     this._text(24, 96, "COOLANT", 18, C.dim);
@@ -718,7 +727,7 @@ CmuMetersTmplt.prototype._drawVitals = function ()
     this._text(24 + (d.ct === null ? 120 : (String(Math.round(d.ct)).length * 66)), 214, "\u00b0C", 40, C.dim);
     var st = m.coolState();
     if (st) {
-        var col = st === "HOT" ? C.crit : (st === "OK" ? C.dim : C.cold);
+        var col = st === "HOT" ? C.crit : st === "HIGH" ? C.warn : (st === "OK" ? C.dim : C.cold);
         var c = this.ctx;
         c.strokeStyle = col; c.lineWidth = 2;
         c.beginPath();
@@ -726,19 +735,19 @@ CmuMetersTmplt.prototype._drawVitals = function ()
         c.lineTo(590, 180); c.arc(590, 150, 30, Math.PI / 2, 3 * Math.PI / 2, false); c.stroke();
         this._text(668, 160, st, 26, col, "center", true);
     }
-    this._rect(px(20), 262, px(60) - px(20), 14, "rgba(90,167,224,0.55)");
-    this._rect(px(60), 262, px(80) - px(60), 14, "rgba(90,167,224,0.25)");
-    this._rect(px(80), 262, px(105) - px(80), 14, C.line);
-    this._rect(px(105), 262, px(110) - px(105), 14, C.warn);
-    this._rect(px(110), 262, px(120) - px(110), 14, C.crit);
+    this._rect(px(20), 262, px(55) - px(20), 14, "rgba(90,167,224,0.55)");
+    this._rect(px(55), 262, px(85) - px(55), 14, "rgba(90,167,224,0.25)");
+    this._rect(px(85), 262, px(105) - px(85), 14, C.line);
+    this._rect(px(105), 262, px(120) - px(105), 14, C.warn);
+    this._rect(px(120), 262, px(130) - px(120), 14, C.crit);
     if (d.ct !== null && d.ct !== undefined) {
         var mx = px(Math.max(lo, Math.min(hi, d.ct))), cc = this.ctx;
         cc.beginPath(); cc.moveTo(mx, 254); cc.lineTo(mx - 10, 238); cc.lineTo(mx + 10, 238); cc.closePath();
         cc.fillStyle = C.ink; cc.fill();
     }
-    this._text(px(20), 300, "20", 14, C.dim); this._text(px(60), 300, "60", 14, C.dim, "center");
-    this._text(px(80), 300, "80", 14, C.dim, "center"); this._text(px(105), 300, "105", 14, C.dim, "center");
-    this._text(px(120), 300, "120", 14, C.dim, "right");
+    this._text(px(20), 300, "20", 14, C.dim); this._text(px(55), 300, "55", 14, C.dim, "center");
+    this._text(px(85), 300, "85", 14, C.dim, "center"); this._text(px(105), 300, "105", 14, C.dim, "center");
+    this._text(px(120), 300, "120", 14, C.dim, "center"); this._text(px(130), 300, "130", 14, C.dim, "right");
     this._rect(24, 330, 752, 1, C.line);
     this._text(24, 368, "INTAKE", 15, C.dim); this._text(24, 410, cmuFmt(d.it, 0, " \u00b0C"), 36, d.it === null ? C.dim : C.ink, "left", true);
     this._text(214, 368, "GEAR", 15, C.dim); this._text(214, 410, d.gear ? String(d.gear) : "--", 36, d.gear ? C.ink : C.dim, "left", true);

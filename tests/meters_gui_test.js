@@ -226,13 +226,18 @@ function el() {
   check(calls.fillText.indexOf('64') < 0 && calls.fillText.indexOf('ENGINE') < 0, 'ccw goes back to QUIET (no numbers)');
   t.handleControllerEvent('cw');
   check(t.handleControllerEvent('back') === 'ignored', 'BACK is left to the stock handling');
-  // coolant warning with hysteresis
-  feed(Object.assign({}, full, { ct: 106 })); calls.fillText.length = 0; advance(40);
-  check(calls.fillText.indexOf('COOLANT HOT') >= 0, 'coolant 106 -> warning band');
-  feed(Object.assign({}, full, { ct: 104 })); calls.fillText.length = 0; advance(40);
-  check(calls.fillText.indexOf('COOLANT HOT') >= 0, 'still on at 104 (clears at 102)');
-  feed(Object.assign({}, full, { ct: 101 })); calls.fillText.length = 0; advance(40);
-  check(calls.fillText.indexOf('COOLANT HOT') < 0, 'cleared at 101');
+  // coolant: HIGH (amber) from 105, off at 102; HOT (red) from 120, off at 117 (Mazda service data)
+  const cool = (c) => { feed(Object.assign({}, full, { ct: c })); calls.fillText.length = 0; advance(40); return t.model.coolState(); };
+  check(cool(104) === 'OK' && calls.fillText.indexOf('COOLANT HIGH') < 0, 'coolant 104 -> OK, no band');
+  check(cool(106) === 'HIGH' && calls.fillText.indexOf('COOLANT HIGH') >= 0, 'coolant 106 -> amber COOLANT HIGH');
+  check(cool(103) === 'HIGH', 'still HIGH at 103 (clears at 102)');
+  check(cool(121) === 'HOT' && calls.fillText.indexOf('COOLANT HOT') >= 0, 'coolant 121 -> red COOLANT HOT');
+  check(cool(118) === 'HOT', 'still HOT at 118 (clears at 117)');
+  check(cool(116) === 'HIGH', 'HOT -> HIGH at 116');
+  check(cool(101) === 'OK' && calls.fillText.indexOf('COOLANT HIGH') < 0 && calls.fillText.indexOf('COOLANT HOT') < 0, 'cleared at 101');
+  check(cool(83) === 'OK' && cool(81) === 'WARMING', 'OK holds to 82, WARMING at 81 (thermostat opens ~88)');
+  check(cool(52) === 'WARMING' && cool(51) === 'WARMING' && cool(50) === 'COLD' && cool(54) === 'COLD' && cool(55) === 'WARMING',
+        'COLD below 50 falling, WARMING from 55 rising (blue cluster light 50/55)');
   feed(Object.assign({}, full, { ct: 70 })); calls.fillText.length = 0; advance(300);
   check(calls.fillText.indexOf('WARMING') >= 0, 'coolant 70 -> WARMING chip');
   // daemon silent -> everything "--"

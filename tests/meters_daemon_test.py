@@ -357,18 +357,18 @@ def main():
         check(j and abs(j['ay'] - (64.21 / 3.6) * (10 * 3.141592653589793 / 180) / 9.80665) < 0.002,
               f'yaw +10 deg/s -> centripetal ay ({j and j["ay"]})')
         check(j and j['ct'] == 88 and j['it'] == 30 and j['ot'] is None, 'temperatures raw-40, raw 0 -> null')
-        check(j and abs(j['thr'] - 123 / 2.5) < 1e-6, f'throttle: one byte so far -> byte/2.5 ({j and j["thr"]})')
+        check(j and abs(j['thr'] - 12.3) < 1e-6, f'throttle raw 123 -> 12.3 % (0.1 %/count) ({j and j["thr"]})')
         check(j and j['brk'] == 0.0, 'brake at rest -> 0 %')
         check(j and j['volt'] is None, 'no D-Bus: voltage null')
 
-        # a raw value above one byte switches to the 16-bit scale (1/640 % per count) for good
-        db.vals['AccelPedalPosition'] = 32000; db.vals['EngineSpeed'] = 1726; db.write()
-        j = wait_for(ws, lambda j: j['thr'] is not None and abs(j['thr'] - 50.0) < 1e-6, 3)
-        check(j and abs(j['thr'] - 50.0) < 1e-6, 'throttle 16-bit field: 32000 -> 50 %')
-        db.vals['AccelPedalPosition'] = 200; db.vals['EngineSpeed'] = 1725; db.write()
-        time.sleep(0.3)
-        j = ws.latest()
-        check(j and j['thr'] is not None and abs(j['thr'] - 200 / 640) < 0.06, f'after that, small values stay on the 16-bit scale ({j and j["thr"]})')
+        # the field is 10 bits (VDM rejects more): 275 -> 27.5 %, 1000 -> 100 %, above 1023 -> null
+        for raw, want in ((275, 27.5), (1000, 100.0), (1023, 100.0)):
+            db.vals['AccelPedalPosition'] = raw; db.vals['EngineSpeed'] += 1; db.write()
+            j = wait_for(ws, lambda j, w=want: j['thr'] is not None and abs(j['thr'] - w) < 1e-6, 3)
+            check(j and abs(j['thr'] - want) < 1e-6, f'throttle raw {raw} -> {want} %')
+        db.vals['AccelPedalPosition'] = 5000; db.vals['EngineSpeed'] += 1; db.write()
+        j = wait_for(ws, lambda j: j['thr'] is None, 3)
+        check(j and j['thr'] is None, 'throttle raw above 1023 -> null')
         db.vals['AccelPedalPosition'] = 123
         # values frozen for more than 1.5 s -> not live, motion values null
         j = wait_for(ws, lambda j: j['live'] == 0, 3.5)

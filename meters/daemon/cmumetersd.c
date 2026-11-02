@@ -523,15 +523,15 @@ static void db_read(void)
  *   YawRate 12-bit, centre 2047, 26.5 counts per deg/s, count increases in a left turn; 4094/4095 invalid
  *   temperatures raw-40 degC, raw 0 = no value (community MZD-AIO convention)
  *   BrakePressure unitless; about 150-152 released on this car
- *   AccelPedalPosition: written from the 0x15B group (CAN 0x202 bytes 4-5). Scale NOT verified on
- *     the car: the public ND DBC and RaceChrono give 1/640 %/count for the 16-bit field, or
- *     byte/2.5 when only one byte arrives. Which one applies is decided by the largest raw value
- *     seen (above 255 = the 16-bit field); that maximum is logged so an exported log settles it. */
+ *   AccelPedalPosition 0.1 %/count, 0..1023: the top 10 bits of CAN 0x202 bytes 4-5 (the VIP
+ *     sends (b4 << 2) | (b5 >> 6) in the 0x15B group; VDM writes it unscaled and rejects values
+ *     above 0x3FF). The 16-bit CAN field is 1/640 %/count (public ND DBC), so 64/640 = 0.1 %.
+ *     This car at idle: light blips 205 and 275 (20.5 / 27.5 %). Full pedal (about 1000) is not
+ *     yet seen; the maximum stays in the log. */
 #define G0 9.80665
 #define YAW_CENTRE 2047.0
 #define YAW_COUNTS_PER_DPS 26.5
-#define THR_PCT_PER_COUNT_16BIT (1.0 / 640.0)   /* TODO(verify on car): see the comment above */
-#define THR_PCT_PER_COUNT_8BIT (1.0 / 2.5)
+#define THR_PCT_PER_COUNT 0.1
 #define BRK_REST_DEFAULT 152.0
 #define K_MIN 15.0                     /* plausible range of the learned factors; the state file */
 #define K_MAX 40.0                     /* is read with the same limits */
@@ -685,14 +685,14 @@ static int build_frame(char *buf, size_t cap, uint64_t t)
     have_kmh = live && g_fld[F_SPEED].have && g_fld[F_SPEED].raw >= 0 && g_fld[F_SPEED].raw < 40000;
     have_rpm = live && g_fld[F_RPM].have && g_fld[F_RPM].raw >= 0 && g_fld[F_RPM].raw < 6000;
     have_yaw = live && g_fld[F_YAW].have && g_fld[F_YAW].raw > 0 && g_fld[F_YAW].raw < 4094;
-    have_thr = live && g_fld[F_THR].have && g_fld[F_THR].raw >= 0;
+    have_thr = live && g_fld[F_THR].have && g_fld[F_THR].raw >= 0 && g_fld[F_THR].raw <= 1023;
     have_brk = live && g_fld[F_BRK].have && g_fld[F_BRK].raw >= 0 && g_fld[F_BRK].raw < 8192;
     if (have_kmh) kmh = g_fld[F_SPEED].raw / 100.0;
     if (have_rpm) rpm = g_fld[F_RPM].raw * 2.0;
     if (have_yaw) yaw_dps = (g_fld[F_YAW].raw - YAW_CENTRE) / YAW_COUNTS_PER_DPS;   /* + = left */
     if (have_thr) {
         if (g_fld[F_THR].raw > g_thr_max) g_thr_max = g_fld[F_THR].raw;
-        thr = g_fld[F_THR].raw * (g_thr_max > 255 ? THR_PCT_PER_COUNT_16BIT : THR_PCT_PER_COUNT_8BIT);
+        thr = g_fld[F_THR].raw * THR_PCT_PER_COUNT;
         if (thr > 100) thr = 100;
     }
 

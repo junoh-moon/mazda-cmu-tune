@@ -152,10 +152,11 @@ function el() {
   FakeWs.prototype.close = function () { this.closed = true; };
   const doc = { createElement(tag) { const e = el(); if (tag === 'canvas') e.getContext = () => ctx2d; return e; } };
   let registered = null;
+  const goBack = [];
   const ctx = {
     document: doc, WebSocket: FakeWs, JSON, Math, isFinite, String,
     log: { addSrcFile() {}, info() {}, debug() {} },
-    framework: { registerTmpltLoaded(n) { registered = n; } },
+    framework: { registerTmpltLoaded(n) { registered = n; }, sendEventToMmui(a, e) { goBack.push(a + '/' + e); } },
     setTimeout(f, ms) { timers.push({ f, at: clock + ms, id: timers.length + 1 }); return timers.length; },
     clearTimeout(id) { const t = timers.find((x) => x.id === id); if (t) t.f = null; },
     Date: function () { return { getTime: () => clock }; },
@@ -227,9 +228,28 @@ function el() {
   check(ws.sent.length > before && /"fps":[0-9.]+/.test(ws.sent[ws.sent.length - 1]), 'fps reported to the daemon');
   check(calls.errors === 0, 'no non-finite numbers or non-string text drawn');
   // tap a page dot
-  parent.children[0].listeners.click({ clientX: 410, clientY: 462 });
+  const L = parent.children[0].listeners;
+  function touch(x0, y0, x1, y1, ms) { L.mousedown({ clientX: x0, clientY: y0 }); clock += ms || 100; L.mouseup({ clientX: x1, clientY: y1 }); }
+  touch(410, 462, 410, 462);
   calls.fillText.length = 0; feed(full); advance(40);
   check(calls.fillText.indexOf('VITALS') >= 0, 'tapping the third dot opens VITALS');
+  // swipes: left = next page, right = previous; slow drags and vertical moves do nothing
+  touch(600, 240, 400, 250, 200);
+  check(vm.runInContext('CMUMETERS.page', ctx) === 3, 'swipe left -> next page (QUIET)');
+  touch(300, 240, 520, 230, 200);
+  check(vm.runInContext('CMUMETERS.page', ctx) === 2, 'swipe right -> previous page (VITALS)');
+  touch(600, 240, 400, 250, 1500);
+  check(vm.runInContext('CMUMETERS.page', ctx) === 2, 'a slow drag is not a swipe');
+  touch(400, 100, 440, 400, 200);
+  check(vm.runInContext('CMUMETERS.page', ctx) === 2, 'a vertical move is not a swipe');
+  // BACK in the lower left corner, drawn on every page
+  calls.fillText.length = 0; advance(40);
+  check(calls.fillText.indexOf('\u2039 BACK') >= 0, 'BACK drawn in the corner');
+  goBack.length = 0;
+  touch(50, 460, 52, 458);
+  check(goBack.length === 1 && goBack[0] === 'common/Global.GoBack', 'tapping BACK sends Global.GoBack');
+  touch(400, 240, 402, 242);
+  check(goBack.length === 1, 'a tap elsewhere does not go back');
   // reconnect after the daemon goes away, nothing after cleanUp
   ws.onclose(); advance(2100);
   check(sockets.length === 2, 'reconnects 2 s after the socket closes');

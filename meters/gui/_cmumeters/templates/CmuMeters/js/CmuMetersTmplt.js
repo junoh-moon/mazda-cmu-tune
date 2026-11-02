@@ -8,7 +8,8 @@
  * shows "--". The drawing rate is measured and reported to the daemon's log every 10 s.
  *
  * Commander: rotate = next/previous page, press = clear the G maxima (DRIVE), other keys go to
- * the stock handling (BACK leaves). Touch: the page dots at the bottom.
+ * the stock handling (BACK leaves). Touch (mouse events, as the stock main menu): swipe left or
+ * right = next/previous page, tap a page dot = that page, "< BACK" in the lower left corner leaves.
  */
 log.addSrcFile("CmuMetersTmplt.js", "_cmumeters");
 
@@ -16,7 +17,9 @@ var CMUMETERS = {
     URL: "ws://127.0.0.1:52764/",
     W: 800, H: 480,
     PAGES: ["DRIVE", "ENGINE", "VITALS", "QUIET"],
-    TAU_MS: 70,               // bars and dot follow the data with this time constant
+    TAU_MS: 70,
+    SWIPE_PX: 80, SWIPE_MS: 800,  // a page swipe: at least this far, at most this long
+    BACK_W: 130, BACK_H: 64,      // touch area of "< BACK" in the lower left corner               // bars and dot follow the data with this time constant
     DIGIT_MS: 250,            // numbers change at most 4 times a second
     STALE_MS: 600,            // no message for this long: every value is "--"
     FPS_REPORT_MS: 10000,
@@ -182,8 +185,11 @@ function CmuMetersTmplt(uiaId, parentDiv, templateID, controlProperties)
     this.frames = 0;
     this.drawMs = 0;
     this.fpsSince = new Date().getTime();
-    this._tapHandler = this._onTap.bind(this);
-    this.divElt.addEventListener("click", this._tapHandler, false);
+    this._down = null;
+    this._downHandler = this._onDown.bind(this);
+    this._upHandler = this._onUp.bind(this);
+    this.divElt.addEventListener("mousedown", this._downHandler, false);
+    this.divElt.addEventListener("mouseup", this._upHandler, false);
     this._connect();
     this._loop();
 }
@@ -235,11 +241,41 @@ CmuMetersTmplt.prototype._setPage = function (p)
     CMUMETERS.page = ((p % n) + n) % n;
 };
 
-CmuMetersTmplt.prototype._onTap = function (ev)
+CmuMetersTmplt.prototype._point = function (ev)
 {
     var rect = this.canvas.getBoundingClientRect ? this.canvas.getBoundingClientRect() : { left: 0, top: 0, width: CMUMETERS.W, height: CMUMETERS.H };
-    var x = (ev.clientX - rect.left) * CMUMETERS.W / (rect.width || CMUMETERS.W);
-    var y = (ev.clientY - rect.top) * CMUMETERS.H / (rect.height || CMUMETERS.H);
+    return { x: (ev.clientX - rect.left) * CMUMETERS.W / (rect.width || CMUMETERS.W),
+             y: (ev.clientY - rect.top) * CMUMETERS.H / (rect.height || CMUMETERS.H) };
+};
+
+CmuMetersTmplt.prototype._onDown = function (ev)
+{
+    var p = this._point(ev);
+    this._down = { x: p.x, y: p.y, t: new Date().getTime() };
+};
+
+CmuMetersTmplt.prototype._onUp = function (ev)
+{
+    var d = this._down, p = this._point(ev);
+    this._down = null;
+    if (!d) { return; }
+    var dx = p.x - d.x, dy = p.y - d.y;
+    // swipe: mostly sideways, far enough, not a slow drag (the finger moves the page like a phone)
+    if (Math.abs(dx) >= CMUMETERS.SWIPE_PX && Math.abs(dx) > 1.5 * Math.abs(dy) &&
+            new Date().getTime() - d.t <= CMUMETERS.SWIPE_MS) {
+        this._setPage(CMUMETERS.page + (dx < 0 ? 1 : -1));
+        return;
+    }
+    if (Math.abs(dx) > 20 || Math.abs(dy) > 20) { return; }   // neither a swipe nor a tap
+    this._onTap(p.x, p.y);
+};
+
+CmuMetersTmplt.prototype._onTap = function (x, y)
+{
+    if (x < CMUMETERS.BACK_W && y > CMUMETERS.H - CMUMETERS.BACK_H) {   // lower left corner
+        framework.sendEventToMmui("common", "Global.GoBack");   // what the BACK key sends
+        return;
+    }
     if (y > 430) {   // page dots: 4 targets of 60 px around x = 370..430
         var i = Math.round((x - 370) / 20);
         if (i >= 0 && i < CMUMETERS.PAGES.length && Math.abs(x - (370 + i * 20)) < 30) { this._setPage(i); }
@@ -279,6 +315,11 @@ CmuMetersTmplt.prototype._hbar = function (x, y, w, h, frac, color)
 {
     this._rect(x, y, w, h, CMUMETERS.C.line);
     if (frac !== null) { this._rect(x, y, w * Math.max(0, Math.min(1, frac)), h, color); }
+};
+
+CmuMetersTmplt.prototype._back = function (quiet)
+{
+    this._text(24, 462, "\u2039 BACK", 16, quiet ? "#5c6461" : CMUMETERS.C.dim, "left", true);
 };
 
 CmuMetersTmplt.prototype._dots = function ()
@@ -440,6 +481,7 @@ CmuMetersTmplt.prototype._draw = function ()
     else if (page === "VITALS") { this._drawVitals(); }
     else { this._drawQuiet(); }
     if (page !== "QUIET") { this._dots(); }
+    this._back(page === "QUIET");
     this._warning();
 };
 
@@ -477,7 +519,10 @@ CmuMetersTmplt.prototype.cleanUp = function ()
         try { this.ws.close(); } catch (e) { /* already closed */ }
         this.ws = null;
     }
-    if (this.divElt) { this.divElt.removeEventListener("click", this._tapHandler, false); }
+    if (this.divElt) {
+        this.divElt.removeEventListener("mousedown", this._downHandler, false);
+        this.divElt.removeEventListener("mouseup", this._upHandler, false);
+    }
 };
 
 framework.registerTmpltLoaded("CmuMetersTmplt");

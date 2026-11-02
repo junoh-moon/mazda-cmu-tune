@@ -299,9 +299,11 @@ function el() {
   check(t.model.cfg.shift === 3100 && ws.sent[ws.sent.length - 1] === '{"set":1,"shift":3100}', 'panel + -> 3,100');
   check(t.handleControllerEvent('ccw') === 'consumed' && t.model.cfg.shift === 3000, 'knob in the panel: -100');
   touch(280, 245, 280, 245);
-  check(t.model.cfg.beep === 0 && ws.sent[ws.sent.length - 1] === '{"set":1,"beep":0}', 'panel BEEP -> off');
+  check(t.model.cfg.beep === 0 && t.model.cfg.shon === 0 && ws.sent[ws.sent.length - 1] === '{"set":1,"shon":0,"beep":0}',
+        'panel SHIFT BEEP -> off (one switch: mark, beep and flash)');
   calls.fillText.length = 0; advance(40);
-  check(calls.fillText.indexOf('SHIFT ALERT') >= 0 && calls.fillText.indexOf('BEEP OFF') >= 0, 'panel drawn');
+  check(calls.fillText.indexOf('SHIFT BEEP') >= 0 && calls.fillText.indexOf('SHIFT BEEP OFF') >= 0 && calls.fillText.indexOf('ALERT ON') < 0,
+        'panel drawn with one SHIFT BEEP switch');
   touch(60, 300, 60, 300);
   check(t.panel === false && vm.runInContext('CMUMETERS.page', ctx) === 1, 'tap outside closes the panel');
   // knob press on ENGINE opens the panel, press again closes it
@@ -321,9 +323,12 @@ function el() {
   check(!t._track(), 'AUTO with a 3,000 shift point: LINEAR');
   t.model.setCfg('shift', 5000);
   check(t._track(), 'AUTO with a 5,000 shift point: TRACK');
+  t.model.setCfg('shon', 0); t.model.setCfg('beep', 0); calls.fillText.length = 0;
+  L.mousedown({ clientX: t._markX(), clientY: 90 }); L.mousemove({ clientX: t._markX() - 60, clientY: 90 }); L.mouseup({ clientX: t._markX() - 60, clientY: 90 });
+  check(t.model.cfg.shift === 5000, 'shift beep off: no mark to drag');
   check(Math.abs(t._xRpm(t._rpmX(6300)) - 6300) < 0.01 && Math.abs(t._xRpm(t._rpmX(2500)) - 2500) < 0.01, 'TRACK x <-> rpm round trip');
   // AUTO: a drag from 5,100 to 4,900 keeps the TRACK mapping until released (no jump to another value)
-  t.model.setCfg('shift', 5100);
+  t.model.setCfg('shift', 5100); t.model.setCfg('shon', 1); t.model.setCfg('beep', 1);
   const x51 = t._rpmX(5100), x49 = t._rpmX(4900);
   L.mousedown({ clientX: x51, clientY: 90 }); L.mousemove({ clientX: x49, clientY: 92 }); L.mouseup({ clientX: x49, clientY: 92 });
   check(t.model.cfg.shift === 4900 && !t._track(), 'AUTO drag 5,100 -> 4,900 saves 4,900, then LINEAR');
@@ -336,8 +341,9 @@ function el() {
   // knob long press (selectStart ... 1 s ... select): beep on/off on any page; its release is not a press
   vm.runInContext('CMUMETERS.page = 0', ctx);
   const hold = (ms) => { t.handleControllerEvent('selectStart'); advance(ms); t.handleControllerEvent('selectStart'); return t.handleControllerEvent('select'); };
+  t.model.setCfg('shon', 0); t.model.setCfg('beep', 0);
   t.model.gmax[0] = 0.5;
-  check(hold(1100) === 'consumed' && t.model.cfg.beep === 1, 'knob held 1.1 s -> beep on');
+  check(hold(1100) === 'consumed' && t.model.cfg.beep === 1 && t.model.cfg.shon === 1, 'knob held 1.1 s -> shift beep on');
   check(t.model.gmax[0] === 0.5, 'the release after a hold does not clear MAX');
   hold(1100);
   calls.fillText.length = 0; advance(40);
@@ -354,7 +360,7 @@ function el() {
   advance(3500); live(1000, { shift: 7000, shon: 1, beep: 1 });
   check(t.model.cfg.beep === 0, 'offline: an old echo does not undo it');
   ws.readyState = 1; ws.onopen && ws.onopen();
-  check(ws.sent[ws.sent.length - 1] === '{"set":1,"shon":1,"beep":0}', 'reconnected: the pending change is sent');
+  check(ws.sent[ws.sent.length - 1] === '{"set":1,"shon":0,"beep":0}', 'reconnected: the pending change is sent');
   hold(1100);   // beep on again
   // a gap in the data is not a rise: 6,000, 5 s nothing, 7,200 -> no beep
   advance(3500); beeps.length = 0;
@@ -381,7 +387,7 @@ function el() {
   const t2 = new T('_cmumeters', el(), 'tmpl2', {});
   check(t2.model.cfg.beep === wanted, 'reopened: the unsent change is still shown');
   const ws2 = sockets[sockets.length - 1]; ws2.onopen && ws2.onopen();
-  check(ws2.sent[ws2.sent.length - 1] === '{"set":1,"shon":1,"beep":' + wanted + '}', 'reopened: the unsent change is sent');
+  check(ws2.sent[ws2.sent.length - 1] === '{"set":1,"shon":' + wanted + ',"beep":' + wanted + '}', 'reopened: the unsent change is sent');
   t2.cleanUp();
   // only the unsent setting is kept: the others follow the daemon at once
   const t3 = new T('_cmumeters', el(), 'tmpl3', {});

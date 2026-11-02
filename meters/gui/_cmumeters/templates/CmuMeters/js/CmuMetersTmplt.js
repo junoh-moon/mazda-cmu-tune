@@ -84,11 +84,19 @@ CmuMetersModel.prototype.onMessage = function (text)
     return true;
 };
 
+/* shift beep: one switch. On = the mark on the ENGINE bar, a beep when the rpm rises through it
+ * and the QUIET strip flashing above it; off = none of these. (The daemon keeps two flags, shon
+ * and beep; both follow this switch.) */
+CmuMetersModel.prototype.shiftOn = function ()
+{
+    return !!(this.cfg.shon && this.cfg.beep);
+};
+
 /* one beep when the rpm rises through the set point; armed again only below it by SHIFT_REARM */
 CmuMetersModel.prototype._shiftCheck = function (rpm)
 {
     var c = this.cfg, t = this.now();
-    if (rpm === null || !c.shon) { this.armed = false; this.fired = false; return; }
+    if (rpm === null || !this.shiftOn()) { this.armed = false; this.fired = false; return; }
     if (rpm < c.shift) {
         if (this.fired && rpm < c.shift - CMUMETERS.SHIFT_REARM) { this.fired = false; }
         if (!this.fired) { this.armed = true; }
@@ -97,7 +105,7 @@ CmuMetersModel.prototype._shiftCheck = function (rpm)
     if (this.armed) {
         this.armed = false;
         this.fired = true;
-        if (c.beep && t - this.lastBeep >= CMUMETERS.BEEP_GAP_MS) { this.lastBeep = t; this.beepPending = true; }
+        if (t - this.lastBeep >= CMUMETERS.BEEP_GAP_MS) { this.lastBeep = t; this.beepPending = true; }
     }
 };
 
@@ -362,11 +370,10 @@ CmuMetersTmplt.prototype._toast = function (text)
 
 CmuMetersTmplt.prototype._toggleBeep = function ()
 {
-    var c = this.model.cfg;
-    if (!c.shon) { this.model.setCfg("shon", 1); this.model.setCfg("beep", 1); }
-    else { this.model.setCfg("beep", c.beep ? 0 : 1); }
-    this._send({ shon: this.model.cfg.shon, beep: this.model.cfg.beep });
-    this._toast(this.model.cfg.beep ? "SHIFT BEEP ON" : "SHIFT BEEP OFF");
+    var on = this.model.shiftOn() ? 0 : 1;
+    this.model.setCfg("shon", on); this.model.setCfg("beep", on);
+    this._send({ shon: on, beep: on });
+    this._toast(on ? "SHIFT BEEP ON" : "SHIFT BEEP OFF");
 };
 
 // ENGINE uses TRACK when chosen, or in AUTO when the shift point is 5,000 or more (the TRACK knee
@@ -399,7 +406,7 @@ CmuMetersTmplt.prototype._onDown = function (ev)
     var p = this._point(ev), self = this, page = CMUMETERS.PAGES[CMUMETERS.page];
     this._down = { x: p.x, y: p.y, t: new Date().getTime() };
     if (this.panel || page !== "ENGINE") { return; }
-    if (this.model.cfg.shon && p.y > 30 && p.y < 150 && Math.abs(p.x - this._markX()) < 40) {
+    if (this.model.shiftOn() && p.y > 30 && p.y < 150 && Math.abs(p.x - this._markX()) < 40) {
         this.drag = { moved: false, track: this._track() };   // plan B: the mark follows the finger
     } else if (p.y > 40 && p.y < 136) {     // plan A: hold the bar for the panel
         this._holdTimer = setTimeout(function () { self._holdTimer = null; self._down = null; self.panel = true; }, CMUMETERS.HOLD_MS);
@@ -447,7 +454,7 @@ CmuMetersTmplt.prototype._onUp = function (ev)
 
 // panel layout (plan A): - and + change 100 rpm, BEEP on/off, ALERT on/off; outside closes
 var CMU_PANEL = { x: 150, y: 30, w: 500, h: 400,
-                  minus: [180, 90, 110, 84], plus: [510, 90, 110, 84], beep: [180, 210, 210, 70], alert: [410, 210, 210, 70],
+                  minus: [180, 90, 110, 84], plus: [510, 90, 110, 84], beep: [180, 210, 440, 70],
                   scale: [[180, 330, 140, 64], [330, 330, 140, 64], [480, 330, 140, 64]] };   // LINEAR, AUTO, TRACK
 var CMU_SCALES = [1, 0, 2];   // the scale value of each button (0 auto, 1 linear, 2 track)
 
@@ -459,8 +466,7 @@ CmuMetersTmplt.prototype._onPanelTap = function (x, y)
     if (!cmuIn([P.x, P.y, P.w, P.h], x, y)) { this.panel = false; return; }
     if (cmuIn(P.minus, x, y)) { this._setShift(c.shift - CMUMETERS.SHIFT_STEP, true); }
     else if (cmuIn(P.plus, x, y)) { this._setShift(c.shift + CMUMETERS.SHIFT_STEP, true); }
-    else if (cmuIn(P.beep, x, y)) { this.model.setCfg("beep", c.beep ? 0 : 1); this._send({ beep: this.model.cfg.beep }); }
-    else if (cmuIn(P.alert, x, y)) { this.model.setCfg("shon", c.shon ? 0 : 1); this._send({ shon: this.model.cfg.shon }); }
+    else if (cmuIn(P.beep, x, y)) { this._toggleBeep(); }
     else {
         for (var i = 0; i < P.scale.length; i++) {
             if (cmuIn(P.scale[i], x, y)) { this.model.setCfg("scale", CMU_SCALES[i]); this._send({ scale: CMU_SCALES[i] }); }
@@ -585,14 +591,14 @@ CmuMetersTmplt.prototype._rpmScale = function (y)   // ticks every 500 rpm, numb
     this._text(776, y + 48, track ? "\u00d71000 rpm \u00b7 TRACK" : "\u00d71000 rpm", 12, C.dim, "right");
 };
 
-// the shift alert point on the rpm bar: line and triangle (hollow when the beep is off)
+// the shift beep point on the rpm bar: line and triangle (none when the shift beep is off)
 CmuMetersTmplt.prototype._shiftMark = function (y, h)
 {
     var c = this.ctx, m = this.model.cfg, C = CMUMETERS.C, x = this._markX();
-    if (!m.shon) { return; }
+    if (!this.model.shiftOn()) { return; }
     this._rect(Math.round(x) - 1, y - 8, 3, h + 16, C.ink);
     c.beginPath(); c.moveTo(x - 8, y - 18); c.lineTo(x + 8, y - 18); c.lineTo(x, y - 8); c.closePath();
-    if (m.beep) { c.fillStyle = C.ink; c.fill(); } else { c.strokeStyle = C.ink; c.lineWidth = 2; c.stroke(); }
+    c.fillStyle = C.ink; c.fill();
     if (this.drag && this.drag.moved) {   // the value while dragging, under the finger's side
         this._text(Math.max(80, Math.min(720, x)), y + h + 70, cmuFmt(m.shift, 0) + " rpm", 28, C.ink, "center", true);
     }
@@ -608,12 +614,11 @@ CmuMetersTmplt.prototype._drawPanel = function ()
         else { self.ctx.strokeStyle = C.dim; self.ctx.lineWidth = 2; self.ctx.strokeRect(r[0], r[1], r[2], r[3]); }
         self._text(r[0] + r[2] / 2, r[1] + r[3] / 2 + 9, label, 24, on ? C.bg : C.ink, "center", true);
     }
-    this._text(400, 70, "SHIFT ALERT", 20, C.dim, "center");
+    this._text(400, 70, "SHIFT BEEP", 20, C.dim, "center");
     button(P.minus, "\u2212", false); button(P.plus, "+", false);
-    this._text(400, 150, cmuFmt(m.shift, 0), 60, m.shon ? C.ink : C.dim, "center", true);
+    this._text(400, 150, cmuFmt(m.shift, 0), 60, this.model.shiftOn() ? C.ink : C.dim, "center", true);
     this._text(400, 176, "rpm", 16, C.dim, "center");
-    button(P.beep, m.beep ? "BEEP ON" : "BEEP OFF", !!m.beep);
-    button(P.alert, m.shon ? "ALERT ON" : "ALERT OFF", !!m.shon);
+    button(P.beep, this.model.shiftOn() ? "SHIFT BEEP ON" : "SHIFT BEEP OFF", this.model.shiftOn());
     this._text(400, 318, "RPM SCALE", 16, C.dim, "center");
     var names = ["LINEAR", "AUTO", "TRACK"], i;
     for (i = 0; i < names.length; i++) { button(P.scale[i], names[i], m.scale === CMU_SCALES[i]); }
@@ -745,7 +750,7 @@ CmuMetersTmplt.prototype._drawVitals = function ()
 CmuMetersTmplt.prototype._drawQuiet = function ()
 {
     var m = this.model, s = m.shown, d = m.digits || {};
-    var flash = m.cfg.shon && s.rpm !== null && s.rpm >= m.cfg.shift && (Math.floor(m.now() / 250) % 2 === 0);
+    var flash = m.shiftOn() && s.rpm !== null && s.rpm >= m.cfg.shift && (Math.floor(m.now() / 250) % 2 === 0);
     if (flash) { this._rect(0, 0, CMUMETERS.W, 14, CMUMETERS.C.warn); }
     else { this._rpmBar(0, 14, s.rpm, 60); }
     this._text(776, 456, d.gear ? String(d.gear) : "", 54, "#5c6461", "right", true);

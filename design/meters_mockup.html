@@ -131,6 +131,38 @@ button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
   </div>
 </section>
 
+<section aria-labelledby="ps">
+  <h2 id="ps"><span class="tag">결정 필요</span>변속 알림(beep)과 변속 시점 조정</h2>
+  <p class="lede">아직 구현하지 않았습니다. 아래에서 방식을 고르시면 그대로 만듭니다.</p>
+  <h3>소리는 어떻게 내나 (펌웨어로 확인)</h3>
+  <ul class="notes">
+    <li>순정 터치·노브 "삑"과 같은 경로를 씁니다(순정 오디오 설정 서비스의 짧은 beep). 오디오 스트림이 아니라서 <b>AA 음악을 끊거나 줄이지 않습니다</b>.</li>
+    <li>짧은 beep은 순정 <b>Settings → Sound → Beep</b>이 꺼져 있거나 통화·음성 인식 중이면 순정이 막습니다. 음 높이와 볼륨은 순정 고정값입니다.</li>
+    <li>데몬이 직접 요청하므로 Meters 화면이 떠 있을 때만 납니다. 실차에서 아직 울려 보지 않았습니다(첫 시험 항목).</li>
+  </ul>
+  <h3>울리는 규칙(제안)</h3>
+  <ul class="notes">
+    <li>회전수가 설정값을 <b>아래에서 위로 넘을 때 한 번</b>. 설정값보다 300 rpm 아래로 내려가야 다시 울릴 준비가 됩니다(변속 직후 반복 방지). 연속 beep은 최소 0.5초 간격.</li>
+    <li>값이 끊기거나(<code>--</code>) 오래되면 울리지 않습니다.</li>
+    <li>회전수 막대에 설정값 위치를 흰 선과 ▼로 표시합니다. QUIET 화면의 깜빡임도 같은 값을 씁니다.</li>
+    <li>범위 4,000~7,500 rpm(ND2 레드라인 7,500), 100 rpm 단위. 기본 7,000. 설정은 차에 저장되어 다음에도 유지됩니다.</li>
+  </ul>
+  <div class="screen"><svg id="s-shift-on" viewBox="0 0 800 480" role="img" aria-label="ENGINE 화면에 변속 시점 표시(7,200 rpm)"></svg></div>
+  <p class="cap">ENGINE: 새 눈금(500마다 눈금, 1,000마다 숫자), 그라데이션 막대, 변속 시점 표시(7,200).</p>
+  <h3>설정 방법: 두 안</h3>
+  <div class="two">
+    <div><div class="screen"><svg id="s-shift-a" viewBox="0 0 800 480" role="img" aria-label="안 A: 설정 창"></svg></div>
+      <p class="cap"><b>안 A(권장): 설정 창.</b> ENGINE에서 회전수 막대를 길게(1초) 누르면 창이 뜹니다. −/+로 100 rpm씩, 노브를 돌려도 바뀝니다. <code>OFF</code>는 알림 끄기, 창 밖을 누르거나 BACK이면 닫힘. 버튼이 커서 정확하고, 실수로 바뀌지 않습니다.</p></div>
+    <div><div class="screen"><svg id="s-shift-b" viewBox="0 0 800 480" role="img" aria-label="안 B: 막대 위 표시를 끌어서 조정"></svg></div>
+      <p class="cap"><b>안 B: 막대에서 직접.</b> ▼ 표시를 좌우로 끌어 조정, 표시를 탭하면 끄기/켜기. 빠르지만 손가락이 막대를 가리고, 화면 넘기는 스와이프와 헷갈릴 수 있어 100 rpm 단위로 맞추기 어렵습니다.</p></div>
+  </div>
+  <h3>함께 정할 것</h3>
+  <ul class="notes">
+    <li>beep이 울리는 화면: <b>Meters 모든 화면</b>(제안) 또는 ENGINE에서만.</li>
+    <li>beep 길이: 짧게(순정 Beep 설정을 따름, 제안) 또는 길게(순정 설정과 무관하게 울림).</li>
+  </ul>
+</section>
+
 <section aria-labelledby="pn">
   <h2 id="pn">노브와 터치</h2>
   <table>
@@ -187,15 +219,36 @@ button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
       '<rect x="' + x + '" y="' + (y + h * (1 - frac)) + '" width="' + w + '" height="' + (h * frac) + '" fill="' + color + '" rx="3"/>' +
       t(x + w / 2, y + h + 26, label, 16, C.dim, "middle");
   }
+  var STOPS = [[0, [60, 127, 108]], [4500, [232, 236, 234]], [6200, [240, 210, 122]], [7000, [240, 163, 58]], [7500, [229, 72, 59]], [8000, [229, 72, 59]]];
+  function rpmColor(r) {   // same as the car code (cmuRpmColor)
+    for (var i = 1; i < STOPS.length; i++) {
+      var a = STOPS[i - 1], b = STOPS[i];
+      if (r <= b[0]) { var f = (r - a[0]) / (b[0] - a[0]); return "rgb(" + [0, 1, 2].map(function (k) { return Math.round(a[1][k] + (b[1][k] - a[1][k]) * f); }).join(",") + ")"; }
+    }
+    return "rgb(229,72,59)";
+  }
   function rpmBar(y, h, rpm, segs) {
     var s = "", n = segs || 40, max = 8000;
     for (var i = 0; i < n; i++) {
       var lo = i / n * max, w = 752 / n;
-      var col = lo >= 7500 ? C.crit : lo >= 7000 ? C.warn : C.ink;
       var lit = lo < rpm;
-      s += '<rect x="' + (24 + i * w + 1) + '" y="' + y + '" width="' + (w - 3) + '" height="' + h + '" fill="' + (lit ? col : C.line) + '" opacity="' + (lit ? 1 : 0.9) + '"/>';
+      s += '<rect x="' + (24 + i * w + 1) + '" y="' + y + '" width="' + (w - 3) + '" height="' + h + '" fill="' + (lit ? rpmColor((i + 0.5) / n * max) : (lo >= 7500 ? "#3a2422" : C.line)) + '"/>';
     }
     return s;
+  }
+  function rpmScale(y) {
+    var s = "";
+    for (var k = 0; k <= 8000; k += 500) {
+      var x = 24 + k / 8000 * 752, major = k % 1000 === 0, col = k >= 7500 ? C.crit : C.dim;
+      s += '<rect x="' + (x - 1) + '" y="' + y + '" width="2" height="' + (major ? 9 : 5) + '" fill="' + col + '"/>';
+      if (major) s += t(x, y + 28, String(k / 1000), 16, col, k === 0 ? "start" : k === 8000 ? "end" : "middle");
+    }
+    return s + t(776, y + 48, "×1000 rpm", 12, C.dim, "end");
+  }
+  function shiftMark(y, h, rpm) {   // proposal: where the shift alert sits on the bar
+    var x = 24 + rpm / 8000 * 752;
+    return '<rect x="' + (x - 1.5) + '" y="' + (y - 8) + '" width="3" height="' + (h + 16) + '" fill="' + C.ink + '"/>' +
+      '<polygon points="' + (x - 7) + ',' + (y - 16) + ' ' + (x + 7) + ',' + (y - 16) + ' ' + x + ',' + (y - 7) + '" fill="' + C.ink + '"/>';
   }
   var peak = [];
   for (var k = 0; k < 24; k++) { var a = k / 24 * Math.PI * 2; peak.push(0.55 + 0.35 * Math.abs(Math.cos(a)) * (Math.cos(a) < 0 ? 1.05 : 0.95) + (Math.sin(a) > 0 ? 0.18 * Math.sin(a) : 0.02)); }
@@ -215,11 +268,10 @@ button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
       t(24, 50, "COOLANT HOT", 30, "#fff", "start", 700) + t(776, 50, "107 °C", 30, "#fff", "end", 700);
     return s;
   }
-  function engine() {
+  function engine(opts) {
     return '<rect width="800" height="480" fill="' + C.bg + '"/>' + title("ENGINE") +
-      rpmBar(56, 64, 7250, 40) +
-      t(24, 146, "0", 14, C.dim) + t(400, 146, "4000", 14, C.dim, "middle") + t(776, 146, "8000", 14, C.dim, "end") +
-      t(24, 200, "RPM", 15, C.dim) + t(24, 250, "7,250", 48, C.ink) +
+      rpmBar(56, 64, 6850, 40) + rpmScale(122) + (opts && opts.mark ? shiftMark(56, 64, 7200) : "") +
+      t(24, 200, "RPM", 15, C.dim) + t(24, 250, "6,850", 48, C.ink) +
       t(270, 390, "4", 220, C.ink, "middle", 700) + t(270, 420, "GEAR", 15, C.dim, "middle") +
       '<rect x="470" y="190" width="300" height="22" fill="' + C.line + '" rx="3"/><rect x="470" y="190" width="282" height="22" fill="' + C.thr + '" rx="3"/>' +
       t(470, 182, "THROTTLE", 15, C.dim) + t(770, 182, "94 %", 15, C.ink, "end") +
@@ -259,6 +311,22 @@ button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
   document.getElementById("s-engine").innerHTML = engine();
   document.getElementById("s-vitals").innerHTML = vitals();
   document.getElementById("s-quiet").innerHTML = quiet();
+  function panel(inner) {   // dimmed ENGINE with a settings panel on top
+    return engine({ mark: true }) + '<rect width="800" height="480" fill="#000" opacity=".62"/>' +
+      '<rect x="150" y="70" width="500" height="340" rx="10" fill="#15191a" stroke="' + C.line + '" stroke-width="2"/>' + inner;
+  }
+  function btn(x, y, w, h, label, on) {
+    return '<rect x="' + x + '" y="' + y + '" width="' + w + '" height="' + h + '" rx="8" fill="' + (on ? C.ink : "none") + '" stroke="' + (on ? C.ink : C.dim) + '" stroke-width="2"/>' +
+      t(x + w / 2, y + h / 2 + 9, label, 24, on ? C.bg : C.ink, "middle", 700);
+  }
+  document.getElementById("s-shift-on").innerHTML = engine({ mark: true });
+  document.getElementById("s-shift-a").innerHTML = panel(
+    t(400, 116, "SHIFT ALERT", 20, C.dim, "middle") +
+    btn(180, 160, 110, 90, "−") + t(400, 222, "7,200", 64, C.ink, "middle", 700) + t(400, 250, "rpm", 16, C.dim, "middle") + btn(510, 160, 110, 90, "+") +
+    btn(180, 290, 210, 80, "BEEP ON", true) + btn(410, 290, 210, 80, "OFF") );
+  document.getElementById("s-shift-b").innerHTML = engine({ mark: true }) +
+    '<circle cx="' + (24 + 7200 / 8000 * 752) + '" cy="88" r="34" fill="none" stroke="' + C.ink + '" stroke-width="3" stroke-dasharray="6 6"/>' +
+    t(24 + 7200 / 8000 * 752, 186, "← drag →", 16, C.ink, "middle", 700) + t(24 + 7200 / 8000 * 752, 206, "tap = OFF", 14, C.dim, "middle");
   document.getElementById("s-warn").innerHTML = drive(true);
 
   // demo: same 10 Hz stream, drawn raw vs smoothed

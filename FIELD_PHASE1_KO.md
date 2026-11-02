@@ -45,12 +45,12 @@ CMU TUNE은 쓰지 않는 서비스(CD, DVD, TV, DAB, Sirius, Pandora, Stitcher,
 
 ## MORE
 
-첫 창의 왼쪽 `MORE`를 누르면 다음 기능이 나옵니다.
-- `SAVE LOGS`: 기록을 USB의 `cmutune-logs` 폴더에 저장합니다.
-  - 부팅 후 3분 안에 누르면 이번 부팅의 기록이 완성될 때까지 남은 시간을 보여 주며 기다립니다.
-- `MX5 AA DR`: mazda-aa-dr 자체 화면(CHECK, SAVE LOGS, MORE)을 엽니다. 사용법은 USB의 `INSTALL_KO.md`를 보십시오.
-  - USB의 mazda-aa-dr이 차에 설치된 것보다 오래된 버전이면 먼저 경고합니다.
+첫 창의 왼쪽 `MORE`를 누르면 `BACK`, `CLOSE`, `TOOLS`가 나옵니다.
 - `BACK`: 첫 창으로 돌아갑니다.
+- `CLOSE`: 아무것도 하지 않고 창을 닫습니다. USB를 꽂아 둔 채 창만 없앨 때 씁니다.
+- `TOOLS`: 아래 두 기능과 `BACK`(More로 돌아감)이 나옵니다.
+  - `SAVE LOGS`: 기록을 USB의 `cmutune-logs` 폴더에 저장합니다. 부팅 후 3분 안에 누르면 이번 부팅의 기록이 완성될 때까지 남은 시간을 보여 주며 기다립니다.
+  - `MX5 AA DR`: mazda-aa-dr 자체 화면(CHECK, SAVE LOGS, MORE)을 엽니다. 사용법은 USB의 `INSTALL_KO.md`를 보십시오. USB의 mazda-aa-dr이 차에 설치된 것보다 오래된 버전이면 먼저 경고합니다.
 
 ## 문제가 생겼을 때
 
@@ -84,7 +84,7 @@ CMU TUNE은 쓰지 않는 서비스(CD, DVD, TV, DAB, Sirius, Pandora, Stitcher,
   - 흡기 온도는 이 차에서 들어오지 않아 `--`일 수 있습니다. 외기 온도는 시동 뒤 약 1 km를 달린 뒤부터 보입니다.
   - 단수는 회전수와 속도의 비로 계산합니다. 클러치를 밟거나 중립이면 `-`입니다.
   - 전압은 순정 시스템이 약 1초마다 받는 값(0.25 V 단위)입니다. 시동을 거는 순간에는 잠깐 낮게 보입니다.
-- 계기판의 초당 그리기 횟수와 학습값은 `SAVE LOGS`의 `meters.txt`에 남습니다.
+- 계기판의 초당 그리기 횟수와 학습값은 `SAVE LOGS`(MORE → TOOLS)의 `meters.txt`에 남습니다.
 
 ## 알아 둘 점
 

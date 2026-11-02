@@ -140,16 +140,16 @@ check 'installed: probation armed for the next boot' '[ "$(cat "$PRB")" = 0 ]'
 reset
 
 # 3. first boot after INSTALL: a press confirms it (right/middle, or a left press held 2 s)
-touch_run 0 1
+touch_run 0 2 1
 check 'press before restart: probation kept at 0' '[ "$(cat "$PRB")" = 0 ]'
-check 'MORE, SAVE LOGS: logs copied' '[ -d "$U/cmutune-logs" ] && grep -q "Logs saved to the USB" "$DLOG"'
+check 'MORE, TOOLS, SAVE LOGS: logs copied' '[ -d "$U/cmutune-logs" ] && grep -q "Logs saved to the USB" "$DLOG"'
 rm -rf "$U/cmutune-logs"
 echo 1 > "$PRB"; touch_run 0 0
 check 'quick left press (error-like): not a confirmation' '[ -f "$PRB" ]'
 : > "$F/dialog.slow"; touch_run 0 0; rm -f "$F/dialog.slow"; echo "123.45 100.00" > "$F/proc/uptime"
 check 'left press held 2 s: screen confirmed' '[ ! -f "$PRB" ] && grep -q "^touch_confirmed" "$F/data_persist/cmu-tune/logs/ui-confirm.txt"'
 echo 1 > "$PRB"; touch_run 0 1; rm -rf "$U/cmutune-logs"
-check 'middle press (SAVE LOGS): screen confirmed' '[ ! -f "$PRB" ]'
+check 'middle press (CLOSE in More): screen confirmed' '[ ! -f "$PRB" ]'
 reset
 
 # 4. REMOVE with registration stopping half way: originals back, profiler off, told, restarted
@@ -314,13 +314,13 @@ touch_run 1 1; reset
 : > "$F/tmp/cmutune-profile.77"; mkdir -p "$F/stub"
 printf '%s\n' '#!/bin/sh' ": > '$RB/boot-0042-01234567.txt'; rm -f '$F/tmp/cmutune-profile.77'" > "$F/stub/sleep"; chmod +x "$F/stub/sleep"
 if [ "$(PATH=$F/stub:$PATH "$SHELL_BIN" -c 'command -v sleep')" = "$F/stub/sleep" ]; then
-    PATH=$F/stub:$PATH touch_run 0 1
+    PATH=$F/stub:$PATH touch_run 0 2 1
     check 'save logs: waits for this boot, then copies it' 'grep -q "About" "$DLOG" && [ -f "$U/cmutune-logs/boot-0042-01234567.txt" ] && grep -q "Logs saved" "$DLOG"'
     rm -rf "$U/cmutune-logs" "$RB/boot-0042-01234567.txt"
 else
     echo 'skip save-logs wait (this shell has a built-in sleep)'; rm -f "$F/tmp/cmutune-profile.77"
 fi
-touch_run 0 1
+touch_run 0 2 1
 check 'save logs: no running profiler, no wait' '! grep -q "About" "$DLOG" && grep -q "Logs saved" "$DLOG"'
 rm -rf "$U/cmutune-logs"; touch_run 1 1; reset; repin
 
@@ -352,18 +352,24 @@ reset; repin
 touch_run 0 0 1 0
 check 'MORE, BACK: first screen again' '[ "$(grep -c "CMU TUNE is not installed" "$DLOG")" = 2 ] && grep -q "Install CMU TUNE?" "$DLOG" && sm_is "$ORIG_SM"'
 
-# 10. MX5 AA DR (under MORE) opens its own screen; an older bundle than the car's warns first
-touch_run 0 2
+# 9b. MORE, CLOSE: leaves at once, nothing changed, no other screen
+touch_run 0 1
+check 'MORE, CLOSE: closed, nothing changed' '[ "$(grep -c "CMU TUNE is not installed" "$DLOG")" = 1 ] && [ "$(grep -c "^--" "$DLOG")" = 2 ] && left && sm_is "$ORIG_SM" && [ ! -f "$F/trial.calls" ]'
+# 9c. TOOLS, BACK returns to More; More, BACK to the first screen
+touch_run 0 2 0 0 1 0
+check 'TOOLS, BACK: More again, then the first screen' '[ "$(grep -c "|Tools" "$DLOG")" = 1 ] && [ "$(grep -c "|More" "$DLOG")" = 2 ] && [ "$(grep -c "CMU TUNE is not installed" "$DLOG")" = 2 ] && grep -q "Install CMU TUNE?" "$DLOG" && sm_is "$ORIG_SM"'
+# 10. MX5 AA DR (under MORE, TOOLS) opens its own screen; an older bundle than the car's warns first
+touch_run 0 2 2
 check 'mx5dr button: same version opens at once' '[ "$(calls)" = "mx5dr-touch|" ] && ! grep -q "older MX5 AA DR" "$DLOG"'
-reset; echo 1.0.4-rc.1 > "$U/bundle-version"; touch_run 0 2 0
+reset; echo 1.0.4-rc.1 > "$U/bundle-version"; touch_run 0 2 2 0
 check 'mx5dr button: older USB (rc) warns, CANCEL keeps it closed' 'grep -q "older MX5 AA DR" "$DLOG" && [ ! -f "$F/trial.calls" ]'
-reset; touch_run 0 2 1
+reset; touch_run 0 2 2 1
 check 'mx5dr button: OPEN after the warning' '[ "$(calls)" = "mx5dr-touch|" ]'
-reset; install_mx5dr 1.0.10; echo 1.0.9 > "$U/bundle-version"; touch_run 0 2 0
+reset; install_mx5dr 1.0.10; echo 1.0.9 > "$U/bundle-version"; touch_run 0 2 2 0
 check 'mx5dr button: 1.0.9 is older than 1.0.10' 'grep -q "older MX5 AA DR" "$DLOG" && [ ! -f "$F/trial.calls" ]'
-reset; install_mx5dr 1.0.4; echo 1.0.10 > "$U/bundle-version"; touch_run 0 2
+reset; install_mx5dr 1.0.4; echo 1.0.10 > "$U/bundle-version"; touch_run 0 2 2
 check 'mx5dr button: newer USB opens at once' '[ "$(calls)" = "mx5dr-touch|" ] && ! grep -q "older MX5 AA DR" "$DLOG"'
-reset; rm -f "$U/bundle-version"; touch_run 0 2 0
+reset; rm -f "$U/bundle-version"; touch_run 0 2 2 0
 check 'mx5dr button: unversioned USB is older than a versioned car' 'grep -q "before 1.0.4" "$DLOG" && [ ! -f "$F/trial.calls" ]'
 echo 1.0.4 > "$U/bundle-version"; reset
 

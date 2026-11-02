@@ -153,10 +153,10 @@ mx5dr_align() {
 }
 reg_msg() {
     case "$REG_WHY" in
-        legacy) printf '%s' 'MX5 AA DR on this car is too old to\nfollow the change and stays off.\nUpdate it: MX5 AA DR, MORE, REINSTALL.';;
+        legacy) printf '%s' 'MX5 AA DR on this car is too old to\nfollow the change and stays off.\nUpdate it: MORE, TOOLS, MX5 AA DR,\nthen its MORE, REINSTALL.';;
         update_failed) printf '%s' 'MX5 AA DR could not be updated.';;
-        tripped:*) printf '%s' "MX5 AA DR had stopped itself\n(${REG_WHY#tripped:}). It stays off until you\nREINSTALL it (MX5 AA DR, then MORE).";;
-        partial:*) printf '%s' "MX5 AA DR update stopped half way\n(${REG_WHY#partial:}). It stays off until you\nREINSTALL it (MX5 AA DR, then MORE).";;
+        tripped:*) printf '%s' "MX5 AA DR had stopped itself\n(${REG_WHY#tripped:}). It stays off until you\nREINSTALL it (MORE, TOOLS,\nMX5 AA DR, then its MORE).";;
+        partial:*) printf '%s' "MX5 AA DR update stopped half way\n(${REG_WHY#partial:}). It stays off until you\nREINSTALL it (MORE, TOOLS,\nMX5 AA DR, then its MORE).";;
         *:runtime_disabled) printf '%s' 'MX5 AA DR is set to stay off at the\nnext start. REINSTALL it from its\nscreen to turn it on.';;
         precheck_failed:locked) printf '%s' 'Another installer was busy, so\nMX5 AA DR was not updated.';;
         *) printf '%s' "MX5 AA DR could not be updated\n(${REG_WHY:-unknown}).";;
@@ -403,8 +403,24 @@ do_mx5dr() {
     sh "$USB/touch.sh"
 }
 
+# More: BACK (first screen again: return 1), CLOSE (leave, nothing changed), TOOLS (below).
+# jci-dialog has at most three buttons, so the rarely used tools are one level deeper.
 do_more() {
-    ask_three 'More' BACK 'SAVE LOGS' 'MX5 AA DR' || :
+    more_rounds=0
+    while [ "$more_rounds" -lt 5 ]; do   # BACK from TOOLS returns here; bounded in case dialogs fail
+        more_rounds=$((more_rounds + 1))
+        ask_three 'More' BACK CLOSE TOOLS || :
+        case "$answer" in
+            0) return 1;;
+            2) do_tools || continue;;
+        esac
+        return 0
+    done
+    return 0
+}
+
+do_tools() {   # return 1 = BACK to More
+    ask_three 'Tools' BACK 'SAVE LOGS' 'MX5 AA DR' || :
     case "$answer" in 0) return 1;; 1) do_save;; 2) do_mx5dr;; esac
     return 0
 }

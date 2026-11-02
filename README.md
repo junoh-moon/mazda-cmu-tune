@@ -47,7 +47,7 @@ node tests/meters_gui_test.js
 계기판 데몬은 ARM으로 빌드해야 합니다. `build_package.py`와 `make_release_zip.py`에 `--arm-cc <m3 툴체인 gcc>`를 줍니다(mazda-aa-dr `docs/toolchain.md`의 고정 툴체인). 릴리즈 ZIP은 데몬 없이는 만들어지지 않습니다.
 
 USB에 풀기만 하면 되는 ZIP은 `tools/make_release_zip.py`로 만듭니다(같은 인자에 `--mx5dr-zip <mazda-aa-dr 릴리즈 ZIP>`, `--out cmutune-vX.Y.Z.zip`).
-- 차에서는 키보드를 쓰지 않습니다. USB를 꽂으면 뜨는 화면 버튼(`car/touch.sh`)에서 `INSTALL` 또는 `REMOVE`를 누르면 됩니다. 로그 저장과 mazda-aa-dr 화면은 `MORE` 안에 있습니다.
+- 차에서는 키보드를 쓰지 않습니다. USB를 꽂으면 뜨는 화면 버튼(`car/touch.sh`)에서 `INSTALL` 또는 `REMOVE`를 누르면 됩니다. 창을 그냥 닫는 `CLOSE`는 `MORE` 안에, 로그 저장과 mazda-aa-dr 화면은 `MORE` → `TOOLS` 안에 있습니다.
 - v0.4.0부터 ZIP의 `cmutune/`에는 순정 파일이 들어 있지 않습니다. 다만 레시피에 순정 코드의 짧은 줄(고칠 줄)이 들어 있으므로, 공개 여부는 따로 판단합니다. 지금은 비공개 레포의 릴리즈에만 올립니다.
 
 ## mazda-aa-dr과 함께 쓰기

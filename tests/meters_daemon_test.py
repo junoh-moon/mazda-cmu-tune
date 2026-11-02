@@ -7,7 +7,8 @@ import base64, json, os, socket, struct, subprocess, sys, tempfile, time
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 FIELDS = ['LatitudeByGPS', 'VehicleSpeed', 'EngineSpeed', 'AccelPedalPosition', 'LongitudinalAccelerometer',
-          'YawRate', 'BrakePressure', 'EngClnt_Te_Actl', 'DR_IntakeAirTemp', 'Out-CarTemperature', 'SomeBinary']
+          'YawRate', 'BrakePressure', 'EngClnt_Te_Actl', 'DR_IntakeAirTemp', 'Out-CarTemperature', 'SomeBinary',
+          'LateralAcceleration', 'LongitudinalAccelerometer_Qf', 'LateralAccelaration_Qf']
 fails = 0
 
 
@@ -341,7 +342,8 @@ def main():
         db = Smdb(shm)
         db.vals.update({'VehicleSpeed': 6421, 'EngineSpeed': 1725, 'YawRate': 2047 + 265, 'AccelPedalPosition': 123,
                         'BrakePressure': 152, 'EngClnt_Te_Actl': 128, 'DR_IntakeAirTemp': 70, 'Out-CarTemperature': 0,
-                        'LongitudinalAccelerometer': 4000})
+                        'LongitudinalAccelerometer': 4000, 'LateralAcceleration': 4000,
+                        'LongitudinalAccelerometer_Qf': 1, 'LateralAccelaration_Qf': 1})
         db.write()
         wait_for(ws, lambda j: j['smdb'] == 1, 3)
         # a mapped database becomes live only when values move (an idling engine jitters)
@@ -392,6 +394,40 @@ def main():
             last = ws.latest()
         check(last and last['ax'] < -0.3, f'braking -> ax negative ({last and last["ax"]})')
         check(last and abs(last['brk'] - (352 * 0.32768 - 50)) < 0.06, f'brake raw 352 -> 65.3 bar ({last and last["brk"]})')
+        check(last and abs(last['ax'] - (-0.57)) < 0.25, f'quality flag 1: ax still from the speed slope ({last and last["ax"]})')
+        # accelerometers with a good quality flag: used once their sign agrees with the computed values.
+        # The sign is learned from 1 s changes, so a constant offset (a slope: +0.2 g here) cannot
+        # teach it wrong; the sensor leads the speed slope by ~0.4 s and is lined up before comparing.
+        # 30 s of a 2 s speed-up/braking sine and alternating left/right turns.
+        db.vals['LongitudinalAccelerometer_Qf'] = 1; db.vals['LateralAccelaration_Qf'] = 1; db.write()
+        db.vals['LongitudinalAccelerometer_Qf'] = 3; db.vals['LateralAccelaration_Qf'] = 3
+        v = 8000
+        import math
+        for k in range(300):
+            # speed: a 2 s sine of +-0.25 g (the case where an unaligned 0.5 s lag flips the sign)
+            acc = 0.25 * 9.80665 * math.sin(2 * math.pi * k / 20)
+            v += acc * 0.1 * 3.6 * 100; db.vals['VehicleSpeed'] = int(v)
+            db.vals['LongitudinalAccelerometer'] = int(4000 + acc * 100 + 196 + (k % 2))   # + offset 1.96 m/s^2 (0.2 g)
+            turn = math.sin(2 * math.pi * k / 30)      # 3 s left-right weave
+            db.vals['YawRate'] = int(2047 + 265 * turn)
+            db.vals['LateralAcceleration'] = int(4000 - 350 * turn) + (k % 2)          # this sensor counts the other way
+            db.vals['EngineSpeed'] += 1 if k % 2 else -1; db.write()
+            time.sleep(0.1)
+        lg = open(log).read()
+        check('lat=sensor-' in lg, 'lateral sensor counting the other way: sign learned as -')
+        check('lon=sensor+' in lg, 'longitudinal sign learned as + despite a +0.2 g slope offset')
+        last = ws.latest()
+        check(last and last['ay'] is not None and abs(last['ay']) < 0.5, f'lateral from the sensor ({last and last["ay"]})')
+        # a sensor that freezes (quality flag still 3) is dropped after 1.5 s: the speed slope again
+        db.vals['LongitudinalAccelerometer'] = 4000 + 196
+        for k in range(30):
+            v -= 60; db.vals['VehicleSpeed'] = int(v); db.vals['EngineSpeed'] += 1 if k % 2 else -1; db.write()
+            time.sleep(0.1)
+        last = ws.latest()
+        check(last and last['ax'] < -0.1, f'frozen accelerometer: back to the speed slope ({last and last["ax"]})')
+        check('lon=speed' in open(log).read().split('lon=sensor+')[-1], 'frozen accelerometer: source change logged')
+        db.vals['LongitudinalAccelerometer_Qf'] = 1; db.vals['LateralAccelaration_Qf'] = 1; db.vals['YawRate'] = 2047 + 265
+        db.vals['LongitudinalAccelerometer'] = 4000; db.vals['LateralAcceleration'] = 4000; db.write()
         # constant speed: slope settles to 0
         for _ in range(12):
             db.vals['EngineSpeed'] += 1 if _ % 2 else -1; db.vals['BrakePressure'] = 152; db.write()

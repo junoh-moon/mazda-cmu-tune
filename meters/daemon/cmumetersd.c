@@ -161,10 +161,11 @@ static void base64(const unsigned char *in, size_t len, char *out)
 
 /* ---------- SMDB (read-only, lock-free) ---------- */
 
-enum { F_SPEED, F_RPM, F_YAW, F_THR, F_BRK, F_LONG, F_COOL, F_INTAKE, F_OUTSIDE, F_COUNT };
+enum { F_SPEED, F_RPM, F_YAW, F_THR, F_BRK, F_LONG, F_COOL, F_INTAKE, F_OUTSIDE, F_LAT, F_LONG_QF, F_LAT_QF, F_COUNT };
 static const char *const FIELD_NAMES[F_COUNT] = {
     "VehicleSpeed", "EngineSpeed", "YawRate", "AccelPedalPosition", "BrakePressure",
-    "LongitudinalAccelerometer", "EngClnt_Te_Actl", "DR_IntakeAirTemp", "Out-CarTemperature"
+    "LongitudinalAccelerometer", "EngClnt_Te_Actl", "DR_IntakeAirTemp", "Out-CarTemperature",
+    "LateralAcceleration", "LongitudinalAccelerometer_Qf", "LateralAccelaration_Qf"   /* sic: the stock name */
 };
 
 static const char *g_shm_path = "/dev/shm/smdb_vdm_vdt_current_data";
@@ -562,6 +563,36 @@ static int g_vh_n;
 static double g_ax_filt;
 static int g_ax_ok;
 
+/* measured accelerations (the car's own sensors, written to SMDB with yaw and brake at ~10 Hz):
+ * 13-bit, 4000 = 0, 0.01 m/s^2 per count (public ND DBC; two sensors agree in the public log).
+ * Used when the quality flag is 3 and its sign is known. The sign comes from the correlation, over
+ * 1 s windows, between the sensor (delayed by the lag of the computed value) and the computed
+ * value (speed slope: about 0.4 s behind; speed x yaw: about one sample). Correlation, not levels,
+ * so a slope or road camber (an offset in the sensor) cannot teach a wrong sign; only windows with
+ * clear movement and |r| >= 0.7 vote, so a timing mismatch gives no vote rather than a wrong one.
+ * The score keeps running: a sign that stops agreeing is dropped and the computed value is shown. */
+#define ACC_ZERO 4000
+#define ACC_MS2_PER_COUNT 0.01
+#define ACC_QF_OK 3
+#define ACC_SCORE_ON 20     /* this many more agreeing than disagreeing changes: sign known */
+#define ACC_SCORE_OFF 10    /* below this again: not known */
+#define ACC_SCORE_MAX 40
+#define ACC_WINDOW_MS 1000
+#define ACC_FILTER_MS 150
+#define ACC_STALE_MS 1500   /* a sensor that has not changed for this long is not used */
+#define ACC_DELAY_MAX 32    /* ticks: 400 ms at the shortest period, 20 ms */
+#define ACC_MIN_R 0.7
+typedef struct {
+    double filt; int ok; int sign; int score;
+    int delay_ms;                           /* how far the computed value lags the sensor */
+    int32_t last_raw; uint64_t raw_changed; /* to notice a sensor that stopped moving */
+    double hist[ACC_DELAY_MAX]; int hn, hi; /* recent sensor values, for the delay */
+    int n; double sx, sy, sxx, syy, sxy;    /* the current window */
+} accel_t;
+static accel_t g_acc_lon = { .delay_ms = 400 }, g_acc_lat = { .delay_ms = 50 };
+static int g_period_ms = 50;   /* the sampling period (--period-ms) */
+static int g_src_logged = -1;
+
 static void reset_baseline(void)
 {
     int f;
@@ -569,9 +600,75 @@ static void reset_baseline(void)
     g_last_live = 0;
 }
 
+static void acc_window_reset(accel_t *a)
+{
+    a->n = 0; a->sx = a->sy = a->sxx = a->syy = a->sxy = 0;
+}
+
+static void acc_vote(accel_t *a, double meas, double ref, double min_sd)
+{
+    double x, n, vx, vy, r;
+    int delay = (a->delay_ms + g_period_ms / 2) / g_period_ms;   /* in ticks */
+    int window = (ACC_WINDOW_MS + g_period_ms / 2) / g_period_ms;
+    if (delay >= ACC_DELAY_MAX) delay = ACC_DELAY_MAX - 1;
+    /* the sensor value from `delay` ticks ago lines up with the computed value now */
+    a->hist[a->hi] = meas; a->hi = (a->hi + 1) % ACC_DELAY_MAX;
+    if (a->hn < ACC_DELAY_MAX) a->hn++;
+    if (a->hn <= delay) return;
+    x = a->hist[(a->hi - 1 - delay + 2 * ACC_DELAY_MAX) % ACC_DELAY_MAX];
+    a->sx += x; a->sy += ref; a->sxx += x * x; a->syy += ref * ref; a->sxy += x * ref;
+    if (++a->n < window) return;
+    n = a->n;
+    vx = a->sxx / n - (a->sx / n) * (a->sx / n);
+    vy = a->syy / n - (a->sy / n) * (a->sy / n);
+    r = (vx > 0 && vy > 0) ? (a->sxy / n - (a->sx / n) * (a->sy / n)) / sqrt(vx * vy) : 0;
+    acc_window_reset(a);
+    if (vy < min_sd * min_sd) return;   /* the computed value did not move: nothing to compare */
+    if (vx < min_sd * min_sd / 4) {     /* it moved and the sensor did not: lose trust */
+        if (a->score > 0) a->score -= a->score > 1 ? 2 : 1;
+        else if (a->score < 0) a->score += a->score < -1 ? 2 : 1;
+        if (a->score > -ACC_SCORE_OFF && a->score < ACC_SCORE_OFF) a->sign = 0;
+        return;
+    }
+    if (fabs(r) < ACC_MIN_R) return;    /* timing or noise: no clear vote */
+    a->score += r > 0 ? 1 : -1;
+    if (a->score > ACC_SCORE_MAX) a->score = ACC_SCORE_MAX;
+    if (a->score < -ACC_SCORE_MAX) a->score = -ACC_SCORE_MAX;
+    if (a->score >= ACC_SCORE_ON) a->sign = 1;
+    else if (a->score <= -ACC_SCORE_ON) a->sign = -1;
+    else if (a->score > -ACC_SCORE_OFF && a->score < ACC_SCORE_OFF) a->sign = 0;
+}
+
+/* one sensor sample per tick: filtered (about 150 ms), ok only with a good quality flag */
+static void acc_step(accel_t *a, int fv, int fq, double ref, int ref_ok, double min_ref)
+{
+    double g;
+    if (!g_fld[fv].have || g_fld[fv].raw <= 0 || g_fld[fv].raw >= 8192 || !g_fld[fq].have || g_fld[fq].raw != ACC_QF_OK) {
+        a->ok = 0; a->hn = 0;
+        acc_window_reset(a);   /* a window never spans a gap */
+        return;
+    }
+    {
+        uint64_t t = now_ms();
+        if (!a->raw_changed || g_fld[fv].raw != a->last_raw) { a->last_raw = g_fld[fv].raw; a->raw_changed = t; }
+        if (t - a->raw_changed > ACC_STALE_MS) {   /* a live sensor always jitters: this one stopped */
+            a->ok = 0; a->hn = 0;
+            acc_window_reset(a);
+            return;
+        }
+    }
+    g = (g_fld[fv].raw - ACC_ZERO) * ACC_MS2_PER_COUNT / G0;
+    if (ref_ok) acc_vote(a, g, ref, min_ref); else { a->hn = 0; acc_window_reset(a); }
+    if (!a->ok) a->filt = g;
+    a->filt += (g - a->filt) * (1.0 - exp(-(double)g_period_ms / ACC_FILTER_MS));
+    a->ok = 1;
+}
+
 static void motion_reset(void)
 {
     g_vh_n = 0; g_ax_ok = 0; g_ax_filt = 0;
+    g_acc_lon.ok = 0; g_acc_lat.ok = 0; g_acc_lon.hn = 0; g_acc_lat.hn = 0;
+    acc_window_reset(&g_acc_lon); acc_window_reset(&g_acc_lat);
 }
 
 /* shift alert, set on the page (the page beeps; the daemon only keeps the setting) */
@@ -671,8 +768,8 @@ static int build_frame(char *buf, size_t cap, uint64_t t)
 {
     int32_t raw;
     int f, live, gear = 0, n, temps_ok;
-    double kmh = 0, rpm = 0, yaw_dps = 0, ay = 0, thr = 0, brk = 0;
-    int have_kmh, have_rpm, have_yaw, have_thr, have_brk;
+    double kmh = 0, rpm = 0, yaw_dps = 0, ay = 0, ax_out = 0, thr = 0, brk = 0;
+    int have_kmh, have_rpm, have_yaw, have_thr, have_brk, have_ax = 0, have_ay = 0;
     char sct[16] = "null", sit[16] = "null", sot[16] = "null";
 
     for (f = 0; f < F_COUNT; f++) {
@@ -728,6 +825,25 @@ static int build_frame(char *buf, size_t cap, uint64_t t)
     /* lateral: centripetal from speed and yaw rate (+ = toward the left) */
     if (have_kmh && have_yaw) ay = (kmh / 3.6) * (yaw_dps * M_PI / 180.0) / G0;
 
+    /* the car's accelerometers replace the computed values once they are known to be good */
+    {
+        int lon_s, lat_s, src;
+        acc_step(&g_acc_lon, F_LONG, F_LONG_QF, g_ax_filt, live && have_kmh && g_ax_ok && kmh > 10, 0.04);
+        acc_step(&g_acc_lat, F_LAT, F_LAT_QF, ay, live && have_kmh && have_yaw && kmh > 20, 0.04);
+        lon_s = live && g_acc_lon.ok && g_acc_lon.sign;
+        lat_s = live && g_acc_lat.ok && g_acc_lat.sign;
+        if (lon_s) { ax_out = g_acc_lon.sign * g_acc_lon.filt; have_ax = 1; }
+        else { ax_out = g_ax_filt; have_ax = have_kmh && g_ax_ok; }
+        if (lat_s) { ay = g_acc_lat.sign * g_acc_lat.filt; have_ay = 1; }
+        else have_ay = have_kmh && have_yaw;
+        src = lon_s * 2 + lat_s;
+        if (src != g_src_logged) {
+            g_src_logged = src;
+            logf_("g source lon=%s lat=%s", lon_s ? (g_acc_lon.sign > 0 ? "sensor+" : "sensor-") : "speed",
+                  lat_s ? (g_acc_lat.sign > 0 ? "sensor+" : "sensor-") : "yaw");
+        }
+    }
+
     /* brake: master cylinder pressure in bar, with the stock firmware's own conversion
      * (libjcivdm VDM_UpdateCVD_BrkLevel: raw * 0.032768 - 5.0 MPa; released about 152 = 0) */
     if (have_brk) {
@@ -747,8 +863,8 @@ static int build_frame(char *buf, size_t cap, uint64_t t)
         NUM(have_kmh, "%.2f", kmh, sv);
         NUM(have_rpm, "%.0f", rpm, sr);
         NUM(gear > 0, "%d", gear, sg);
-        NUM(have_kmh && have_yaw, "%.3f", ay, say);
-        NUM(have_kmh && g_ax_ok, "%.3f", g_ax_filt, sax);
+        NUM(have_ay, "%.3f", ay, say);
+        NUM(have_ax, "%.3f", ax_out, sax);
         NUM(have_thr, "%.1f", thr, sth);
         NUM(have_brk, "%.1f", brk, sbr);
         char svo[24];
@@ -987,6 +1103,7 @@ int main(int argc, char **argv)
         logf_("bind/listen 127.0.0.1:%d failed errno=%d", port, errno);
         return 1;
     }
+    g_period_ms = period;
     logf_("start port=%d period=%dms shm=%s", port, period, g_shm_path);
     {   /* for "meters off" (car/lib.sh meters_stop) */
         FILE *pf = fopen(g_pid_path, "w");

@@ -438,6 +438,16 @@ def main():
                 break
         check(op == 10, 'ping answered with pong')
 
+        # a page that reconnects right after the last change (within 1.5 s) on now frozen values:
+        # the old change times do not count
+        for k in range(5):
+            poke(shm, 'EngineSpeed', db.vals['EngineSpeed'] + (k % 2)); time.sleep(0.1)
+        wq = Ws(port, key='LLLLLLLLLLLLLLLLLLLLLL==')
+        ws.s.close(); wq.s.close()
+        time.sleep(0.3)
+        ws = Ws(port, key='MMMMMMMMMMMMMMMMMMMMMM==')
+        j = wait_for(ws, lambda j: True, 2)
+        check(j and j['live'] == 0, f'quick reconnect on frozen values: first frame not live ({j and j["live"]})')
         # values that changed while no page was open, then froze: not live when a page comes back
         wtmp = Ws(port, key='JJJJJJJJJJJJJJJJJJJJJJ==')
         ws.s.close(); wtmp.s.close()

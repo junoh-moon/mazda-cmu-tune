@@ -569,7 +569,7 @@ static int g_ax_ok;
 static void reset_baseline(void)
 {
     int f;
-    for (f = 0; f < F_COUNT; f++) g_fld[f].seen = 0;
+    for (f = 0; f < F_COUNT; f++) { g_fld[f].seen = 0; g_fld[f].changed = 0; }   /* a change must be seen again */
     g_last_live = 0;
 }
 

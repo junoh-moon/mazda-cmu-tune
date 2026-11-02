@@ -48,7 +48,7 @@
 /* ---------- small utilities ---------- */
 
 static const char *g_log_path = "/data_persist/cmu-tune/logs/meters.txt";
-static const char *g_state_path = "/data_persist/cmu-tune/meters/state.txt";
+static const char *g_state_path = "/data_persist/cmu-tune/meters-state.txt";   /* outside meters/, which an update replaces */
 
 static uint64_t now_ms(void)
 {

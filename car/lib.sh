@@ -141,14 +141,37 @@ write_rec() {   # path orig "new recipe"...   (atomic)
     mkdir -p "$BASE/applied" && printf '%s\n' "$@" > "$wr_f.new" && mv -f "$wr_f.new" "$wr_f" && sync
 }
 
+# Link targets (manifest kind "link"; the recipe column is what the link points to): a symbolic
+# link this tool adds to the root filesystem (the Meters app folder). on = our link, off = nothing
+# at the path, foreign = anything else there (never touched).
+link_state() {
+    if [ -L "$ROOT$1" ]; then
+        if [ "$(readlink "$ROOT$1")" = "$2" ]; then echo on; else echo foreign; fi
+    elif [ -e "$ROOT$1" ]; then echo foreign
+    else echo off; fi
+}
+target_state() {   # path kind recipe
+    if [ "$2" = link ]; then link_state "$1" "$3"; else file_state "$1"; fi
+}
+
+# The Meters folder is replaced by two renames (install_runtime). If that was interrupted,
+# $BASE/meters is missing: put back the new copy when it is complete (.complete is written last),
+# else the old one. Called at boot and before every install.
+meters_recover() {
+    [ ! -d "$BASE/meters" ] || return 0
+    if [ -f "$BASE/meters.new/.complete" ]; then mv "$BASE/meters.new" "$BASE/meters" && echo 'meters: interrupted update finished'
+    elif [ -d "$BASE/meters.old" ]; then mv "$BASE/meters.old" "$BASE/meters" && echo 'meters: interrupted update undone'
+    fi
+}
+
 # State of one item: on | off | mixed | foreign.
 # mixed is only ever left by this tool (every file is original or ours) and is recoverable with
 # item_off; foreign means another tool changed a file since we wrote it, and nothing is touched.
 item_state() {
     on=0; off=0; other=0
     manifest_lines "$1" > "$ROOT/tmp/cmutune.m.$$"
-    while read -r _ path _ _; do
-        case "$(file_state "$path")" in on) on=$((on+1));; off) off=$((off+1));; *) other=$((other+1));; esac
+    while read -r _ path kind recipe; do
+        case "$(target_state "$path" "$kind" "$recipe")" in on) on=$((on+1));; off) off=$((off+1));; *) other=$((other+1));; esac
     done < "$ROOT/tmp/cmutune.m.$$"
     rm -f "$ROOT/tmp/cmutune.m.$$"
     if [ "$other" -gt 0 ]; then echo foreign
@@ -206,6 +229,10 @@ item_precheck() {
     pc_rc=0
     manifest_lines "$1" > "$ROOT/tmp/cmutune.p.$$"
     while read -r _ path kind recipe; do
+        if [ "$kind" = link ]; then   # foreign is refused above; on needs what it points to
+            if [ "$2" = on ] && [ ! -d "$ROOT$recipe" ]; then err "missing $recipe; nothing done"; pc_rc=1; break; fi
+            continue
+        fi
         if [ "$2" = on ]; then
             rmd5=$(md5 "$HERE/recipes/$recipe")
             [ -n "$rmd5" ] || { err "missing recipe $recipe; nothing done"; pc_rc=1; break; }
@@ -238,6 +265,16 @@ item_on() {
     on_rc=0; did=0
     manifest_lines "$1" > "$ROOT/tmp/cmutune.m.$$"
     while read -r _ path kind recipe; do
+        if [ "$kind" = link ]; then
+            case "$(link_state "$path" "$recipe")" in
+                on) continue;;
+                foreign) err "changed by another tool meanwhile: $path"; on_rc=1; break;;
+            esac
+            { ln -s "$recipe" "$ROOT$path" && sync; } 2>/dev/null
+            [ "$(link_state "$path" "$recipe")" = on ] || { err "cannot create link $path"; on_rc=1; break; }
+            say "on : $path"; did=1
+            continue
+        fi
         rmd5=$(md5 "$HERE/recipes/$recipe")
         ! up_to_date "$path" "$rmd5" || continue
         cur=$rr_cur; b=$(backup_name "$path")   # the content the state was judged on
@@ -266,7 +303,11 @@ item_on() {
         # Put back every file of the item that holds our content (also ones left by an earlier
         # interrupted run), so the item ends fully original; anything else was never ours.
         manifest_lines "$1" > "$ROOT/tmp/cmutune.m.$$"
-        while read -r _ path _ _; do
+        while read -r _ path kind recipe; do
+            if [ "$kind" = link ]; then
+                [ "$(link_state "$path" "$recipe")" != on ] || rm -f "$ROOT$path"
+                continue
+            fi
             file_state_set "$path"
             # a file that is original again (also one never swapped) keeps no record or backup
             if [ "$fs" = off ]; then rm -f "$(rec_name "$path")" "$(backup_name "$path")"; continue; fi
@@ -294,7 +335,17 @@ item_off() {
     if [ "$st" = off ]; then lock_mounts; else root_rw; fi
     off_rc=0; restored=0
     manifest_lines "$1" > "$ROOT/tmp/cmutune.m.$$"
-    while read -r _ path _ _; do
+    while read -r _ path kind recipe; do
+        if [ "$kind" = link ]; then
+            case "$(link_state "$path" "$recipe")" in
+                off) continue;;
+                foreign) err "changed by another tool meanwhile: $path"; off_rc=1; continue;;
+            esac
+            rm -f "$ROOT$path" 2>/dev/null; sync
+            if [ "$(link_state "$path" "$recipe")" = off ]; then say "off: $path"; restored=1
+            else err "cannot remove link $path"; off_rc=1; fi
+            continue
+        fi
         file_state_set "$path"
         case "$fs" in
             off) [ ! -f "$(rec_name "$path")" ] || rm -f "$(rec_name "$path")" "$(backup_name "$path")"; continue;;

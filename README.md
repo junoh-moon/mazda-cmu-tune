@@ -20,6 +20,7 @@ Gen6 Mazda Connect 헤드유닛(CMU)을 순정 펌웨어 그대로 두고 가볍
 | Websockets.js 수정 | `_isStack`/`_delStack` 호출이 매번 TypeError를 내는 두 줄 버그를 고칩니다(`patches/`). |
 | 시리얼 콘솔 로그 | syslog-ng의 시리얼 출력 대상을 `/dev/null`로 돌립니다. |
 | 측정 도구 | 부팅 단계별 시각과 메모리 스냅샷을 기록합니다(`car/profiler.sh`). |
+| 계기판 (Meters) | `Applications`에 `Meters`를 더합니다. 데이터 데몬(`meters/daemon`)이 순정 SMDB를 잠금 없이 읽어 로컬 WebSocket으로 보내고, 화면 앱(`meters/gui`)이 캔버스로 그립니다. 근거와 설계는 [PHASE2_KO.md](PHASE2_KO.md). |
 
 목표와 진행 상황은 [GOALS_KO.md](GOALS_KO.md), 분석 기록은 [PHASE1_KO.md](PHASE1_KO.md), 실차 절차는 [FIELD_PHASE1_KO.md](FIELD_PHASE1_KO.md)에 있습니다.
 
@@ -39,7 +40,11 @@ python3 tools/build_package.py --car-sm <차량에서 받은 /jci/sm 폴더> --r
 sh tests/recipe_test.sh <차량 /jci/sm 폴더> <펌웨어 rootfs>     # AWKS="awk|busybox awk|<차 BusyBox> awk"
 sh tests/car_fixture_test.sh <차량 /jci/sm 폴더> <펌웨어 rootfs>
 sh tests/touch_fixture_test.sh <차량 /jci/sm 폴더> <펌웨어 rootfs>
+python3 tests/meters_daemon_test.py      # METERS_CFLAGS="-g -fsanitize=address,undefined" 로도
+node tests/meters_gui_test.js
 ```
+
+계기판 데몬은 ARM으로 빌드해야 합니다. `build_package.py`와 `make_release_zip.py`에 `--arm-cc <m3 툴체인 gcc>`를 줍니다(mazda-aa-dr `docs/toolchain.md`의 고정 툴체인). 릴리즈 ZIP은 데몬 없이는 만들어지지 않습니다.
 
 USB에 풀기만 하면 되는 ZIP은 `tools/make_release_zip.py`로 만듭니다(같은 인자에 `--mx5dr-zip <mazda-aa-dr 릴리즈 ZIP>`, `--out cmutune-vX.Y.Z.zip`).
 - 차에서는 키보드를 쓰지 않습니다. USB를 꽂으면 뜨는 화면 버튼(`car/touch.sh`)에서 `INSTALL` 또는 `REMOVE`를 누르면 됩니다. 로그 저장과 mazda-aa-dr 화면은 `MORE` 안에 있습니다.

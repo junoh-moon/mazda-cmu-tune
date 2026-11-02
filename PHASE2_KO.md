@@ -177,6 +177,28 @@ jciVBS의 모듈들이 같은 값을 D-Bus 신호로도 내보냅니다. 각 모
 - 화면: Opera 안의 앱(ES5 + Canvas). 메뉴 항목은 `systemApp.js`를 차량 편집으로 더합니다.
 - 실험 R1에서 Canvas가 30 fps에 못 미치면 Wayland 네이티브 화면을 검토합니다.
 
+## 4-1. 구현 (v0.5.0, 2026-11-02, 실차 미검증)
+
+- 데이터 데몬 `meters/daemon/cmumetersd.c`
+  - SMDB를 읽기 전용으로 매핑하고, 항목표에서 이름으로 찾습니다. 세마포어는 열지 않습니다.
+  - 파일이 바뀌거나 줄면 다시 매핑합니다(SIGBUS 보호).
+  - 50 ms마다 JSON을 `127.0.0.1:52764` WebSocket으로 보냅니다. 페이지가 없으면 잠듭니다.
+  - 계산
+    - 단수: 회전수/차속 비, ND2 6MT 기어비. 종감속·타이어 계수는 학습합니다.
+    - 횡 G: 속도×yaw. 종 G: 속도 기울기.
+    - 브레이크 %: 해제 기준값 위 카운트를 감속으로 학습한 계수로 환산합니다.
+  - 공급이 멈추면 운동 값은 1.5초, 온도는 5초 뒤 null입니다.
+  - 미검증·미구현은 코드에 표시했습니다. 가속 페달 배율 0.1 %/count는 미검증이고, 전압은 미구현입니다.
+- 화면 `meters/gui/_cmumeters`
+  - `cmumetersHook.js`: Applications 항목을 더하고, 순정 Drive Record(`vdt`) 이벤트로 MMUI 화면 전환을 받아 우리 앱으로 돌립니다(MZD-AIO와 같은 방식, 독립 구현).
+  - `CmuMetersTmplt.js`: 시안의 4장 화면을 캔버스로 그립니다. 초당 그리기 횟수를 데몬 로그에 남깁니다.
+  - 시안과 다른 점: ENGINE의 LOAD 자리는 OUTSIDE, VITALS의 VOLTAGE 자리는 ENGINE(rpm)입니다. 배율을 확인하지 못한 값(엔진 부하)이나 아직 없는 값(전압)을 보여 주지 않기 위해서입니다.
+- 설치
+  - `systemApp.js` 레시피(menus 항목)에 훅 로더 한 줄을 더했습니다.
+  - 새 항목 `meters`: `/jci/gui/apps/_cmumeters` → `/data_persist/cmu-tune/meters/gui/_cmumeters` 심볼릭 링크(manifest 종류 `link`).
+  - 설치·제거·자동 복구가 다른 선택 항목과 같이 다룹니다. 데몬은 `boot.sh`가 링크가 우리 것일 때만 띄웁니다.
+- 실차에서 처음 확인할 것: Applications에 `Meters`가 보이는지, 열리는지(`vdt` 대리 전환), 초당 그리기 횟수(`meters.txt`), 가속 페달 최대 raw.
+
 ## 5. 실차 실험 (미구현)
 - **D1 데이터 측정**: SMDB 잠금을 건드리지 않는 방법만 씁니다.
   - (가) 순정 `dbus-monitor`로 서비스 버스에서 `com.jci.vbs.vdt`/`vwm`/`bcm` 신호만 60초 기록합니다. 신호별 개수(=주기)와 값 범위를 봅니다. 듣기만 하므로 중간에 꺼져도 다른 프로세스에 영향이 없습니다.

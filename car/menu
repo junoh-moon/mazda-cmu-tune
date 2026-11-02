@@ -20,6 +20,7 @@ status() {
     echo "console   : $(console_state)"
     echo "menus     : $(item_state menus)"
     echo "cache     : $(item_state cache)"
+    echo "meters    : $(item_state meters)"
     p=confirmed; [ -f "$BASE/probation" ] && p="pending ($(cat "$BASE/probation") boots)"
     [ "$(item_state phase1)" = on ] || p=-
     echo "label     : $(cat "$BASE/state" 2>/dev/null || echo none)  ui: $p"
@@ -41,6 +42,19 @@ install_runtime() {
         cp "$HERE/$f" "$BASE/$f.new" && mv -f "$BASE/$f.new" "$BASE/$f" || fail "cannot copy $f"
     done
     chmod 0755 "$BASE/boot.sh" "$BASE/profiler.sh"
+    # Meters (app files and daemon): a complete new copy replaces the old folder in one rename;
+    # the Applications link (item meters) points at it. Learned values live outside it.
+    if [ -d "$HERE/meters" ]; then
+        meters_recover
+        rm -rf "$BASE/meters.new" "$BASE/meters.old"
+        { cp -r "$HERE/meters" "$BASE/meters.new" && chmod -R a+rX "$BASE/meters.new"; } ||
+            { rm -rf "$BASE/meters.new"; fail 'cannot copy meters'; }
+        [ ! -f "$BASE/meters.new/cmumetersd" ] || chmod 0755 "$BASE/meters.new/cmumetersd"
+        { sync && : > "$BASE/meters.new/.complete" && sync; } || { rm -rf "$BASE/meters.new"; fail 'cannot copy meters'; }
+        if [ -d "$BASE/meters" ]; then mv "$BASE/meters" "$BASE/meters.old" || fail 'cannot replace meters'; fi
+        mv "$BASE/meters.new" "$BASE/meters" || { [ ! -d "$BASE/meters.old" ] || mv "$BASE/meters.old" "$BASE/meters"; fail 'cannot replace meters'; }
+        rm -rf "$BASE/meters.old"
+    fi
     sync
 }
 
@@ -67,10 +81,10 @@ profiler_off() {
     echo 'Profiler off. Logs are kept.'
 }
 
-# Optional items go on and off with phase 1: menus (hidden entries, systemApp.js) and cache
-# (Opera memory caches, opera.ini). A file another tool changed is left alone and never blocks
+# Optional items go on and off with phase 1: menus (hidden entries and the Meters entry hook,
+# systemApp.js), cache (Opera memory caches, opera.ini) and meters (the Applications app folder link). A file another tool changed is left alone and never blocks
 # phase 1; a failed change is put back. Only a warning either way.
-OPTIONAL='menus cache'
+OPTIONAL='menus cache meters'
 optional_on() {
     for it in $OPTIONAL; do
         ms=$(item_state "$it")
@@ -165,7 +179,7 @@ ui_confirm() {
 export_logs() {
     dest=$(dirname "$HERE")/cmutune-logs
     mkdir -p "$dest" || fail 'cannot write to USB'
-    cp "$BASE"/logs/boot-*.txt "$BASE"/logs/rollback-*.txt "$BASE"/logs/ui-confirm.txt "$dest"/ 2>/dev/null
+    cp "$BASE"/logs/boot-*.txt "$BASE"/logs/rollback-*.txt "$BASE"/logs/ui-confirm.txt "$BASE"/logs/meters.txt* "$dest"/ 2>/dev/null
     { status; echo "exported_at_uptime=$(cut -d' ' -f1 "$ROOT/proc/uptime")"; } > "$dest/status.txt"
     sync
     echo "Copied $(ls -1 "$dest"/boot-*.txt 2>/dev/null | wc -l) logs to USB."

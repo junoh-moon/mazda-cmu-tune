@@ -6,11 +6,16 @@ Inputs (used only to prove the recipes; their results stay in <out>-oracle for t
   --car-sm DIR     directory with the car's current sm.conf and sm_WCP.conf (vehicle export)
   --rootfs DIR     stock NA 74.00.324A root filesystem (Websockets.js, systemApp.js, opera.ini, stage_1.sh)
   --out DIR        output folder; becomes <USB root>/cmutune
+  --arm-cc CC      ARM cross compiler for the Meters daemon (the pinned m3 toolchain's gcc, see
+                   mazda-aa-dr docs/toolchain.md). Without it the package has no daemon binary and
+                   tools/make_release_zip.py refuses it; host tests do not need it.
 """
 import argparse, hashlib, os, shutil, subprocess, sys
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-VERSION = '0.4.0'
+VERSION = '0.5.0'
+# Meters: the app folder is linked into the GUI apps directory (manifest kind "link")
+METERS_LINK = ('meters', '/jci/gui/apps/_cmumeters', 'link', '/data_persist/cmu-tune/meters/gui/_cmumeters')
 
 
 def md5(path):
@@ -40,6 +45,7 @@ def main():
     ap.add_argument('--car-sm', required=True)
     ap.add_argument('--rootfs', required=True)
     ap.add_argument('--out', required=True)
+    ap.add_argument('--arm-cc')
     a = ap.parse_args()
 
     out = os.path.abspath(a.out)
@@ -91,6 +97,24 @@ def main():
         m.write('# item target recipe_kind recipe (edited on the car; nothing OEM-derived is shipped)\n')
         for item, target, kind, recipe, _ in TARGETS:
             m.write(f'{item} {target} {kind} {recipe}\n')
+        m.write(' '.join(METERS_LINK) + '\n')
+
+    # Meters: GUI files as they are, the daemon built for the CMU (glibc 2.11, ARMv7 softfp)
+    shutil.copytree(os.path.join(REPO, 'meters/gui'), os.path.join(out, 'meters/gui'))
+    if a.arm_cc:
+        exe = os.path.join(out, 'meters/cmumetersd')
+        run([a.arm_cc, '-std=gnu99', '-O2', '-Wall', '-Wextra', '-Werror', '-o', exe,
+             os.path.join(REPO, 'meters/daemon/cmumetersd.c'), '-lm', '-lrt'])
+        info = subprocess.run(['readelf', '-hA', exe], capture_output=True, text=True).stdout
+        if 'ARM' not in info:
+            raise SystemExit('meters daemon is not an ARM binary')
+        syms = subprocess.run(['readelf', '-sW', '--dyn-syms', exe], capture_output=True, text=True).stdout
+        newest = max((tuple(int(x) for x in v.split('.')) for v in __import__('re').findall(r'@GLIBC_([0-9.]+)', syms)), default=(0,))
+        if newest > (2, 11):
+            raise SystemExit(f'meters daemon needs GLIBC {newest}; the CMU has 2.11')
+        os.chmod(exe, 0o755)
+    else:
+        print('WARNING: no --arm-cc: package without the Meters daemon (not releasable)')
     with open(os.path.join(out, 'version.txt'), 'w') as v:
         v.write(VERSION + '\n')
     for line in expected:

@@ -150,6 +150,7 @@ def main():
     ap.add_argument('--car-sm', required=True)
     ap.add_argument('--rootfs', required=True)
     ap.add_argument('--mx5dr-zip')
+    ap.add_argument('--arm-cc', required=True, help='ARM cross compiler for the Meters daemon (see build_package.py)')
     ap.add_argument('--out', required=True)
     a = ap.parse_args()
     make_entry.check_name()
@@ -157,7 +158,9 @@ def main():
     with tempfile.TemporaryDirectory() as tmp:
         pkg = os.path.join(tmp, 'cmutune')
         subprocess.run([sys.executable, os.path.join(REPO, 'tools/build_package.py'),
-                        '--car-sm', a.car_sm, '--rootfs', a.rootfs, '--out', pkg], check=True)
+                        '--car-sm', a.car_sm, '--rootfs', a.rootfs, '--out', pkg, '--arm-cc', a.arm_cc], check=True)
+        if not os.access(os.path.join(pkg, 'meters/cmumetersd'), os.X_OK):
+            raise SystemExit('package has no Meters daemon: not releasable')
         for root, dirs, fs in os.walk(pkg):
             for f in fs:
                 p = os.path.join(root, f)

@@ -36,11 +36,12 @@ def websockets_recipe():
 
 def systemapp_recipe():
     first = sa.DISC_LINE.rstrip('\n')
-    return ('# hidden sources and disclaimer timer in systemApp.js (car/textedit.awk)\n'
+    return ('# hidden sources, disclaimer timer and the Meters hook loader in systemApp.js (car/textedit.awk)\n'
             + row('line', '=' + sa.DISC_FIRST, '^};', first, '        this._disclaimerTime.remaining = 0;  // cmu-tune (was 3500)')
             + row('line', '=' + sa.DISC_RETRY, '^};', first, '        this._disclaimerTime.remaining = 1000;  // cmu-tune (was 3500)')
             + row('line', '=' + sa.FUNC, '^};', sa.LOOP.rstrip('\n'), (sa.DECL + sa.LOOP).rstrip('\n'))
-            + row('line', '=' + sa.FUNC, '^};', sa.COND.rstrip('\n'), sa.NEW_COND.rstrip('\n')))
+            + row('line', '=' + sa.FUNC, '^};', sa.COND.rstrip('\n'), sa.NEW_COND.rstrip('\n'))
+            + row('line', '=' + sa.APPS_FUNC, '^};', sa.APPS_LINE.rstrip('\n'), (sa.APPS_LINE + sa.APPS_HOOK).rstrip('\n')))
 
 
 def opera_recipe():

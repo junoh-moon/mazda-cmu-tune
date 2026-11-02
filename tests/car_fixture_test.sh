@@ -62,6 +62,11 @@ check 'phase1 on: version recorded' '[ "$(cat "$F/data_persist/cmu-tune/installe
 check 'phase1 on: cache raised too' '[ "$(m5 "$F/jci/opera/opera_home/opera.ini")" = "$(want /jci/opera/opera_home/opera.ini)" ] && menu | grep -q "^cache     : on"'
 check 'phase1 on: menus hidden too' '[ "$(m5 "$F/jci/gui/apps/system/js/systemApp.js")" = "$(want /jci/gui/apps/system/js/systemApp.js)" ] && menu | grep -q "^menus     : on"'
 check 'phase1 on: mx5dr reminder' 'echo "$o" | grep -q "mx5dr: run its menu 1"'
+ML=$F/jci/gui/apps/_cmumeters; MT=/data_persist/cmu-tune/meters/gui/_cmumeters
+check 'phase1 on: meters app copied' '[ -f "$F$MT/js/cmumetersHook.js" ] && [ -f "$F$MT/templates/CmuMeters/js/CmuMetersTmplt.js" ]'
+check 'phase1 on: meters link in the GUI apps folder' '[ -L "$ML" ] && [ "$(readlink "$ML")" = "$MT" ] && menu | grep -q "^meters    : on"'
+check 'phase1 on: menus hook loads the meters entry' 'grep -q "apps/_cmumeters/js/cmumetersHook.js" "$F/jci/gui/apps/system/js/systemApp.js"'
+check 'phase1 on: meters daemon copied executable (when built)' '[ ! -f "$PKG/meters/cmumetersd" ] || [ -x "$F/data_persist/cmu-tune/meters/cmumetersd" ]'
 check 'phase1 on: only one syslog line differs' '[ "$(awk "NR==FNR {a[FNR]=\$0; next} a[FNR]!=\$0 {c++} END {print c+0}" "$ORIG/data/log/syslog-ng.conf" "$F/data/log/syslog-ng.conf")" = 1 ]'
 
 o=$(menu 3)
@@ -74,6 +79,34 @@ o=$(menu 4)
 for p in jci/sm/sm.conf jci/sm/sm_WCP.conf jci/gui/framework/js/Websockets.js data/log/syslog-ng.conf jci/gui/apps/system/js/systemApp.js jci/opera/opera_home/opera.ini; do
     check "phase1 off: $p byte-identical" "same $p"
 done
+check 'phase1 off: meters link removed' '[ ! -e "$ML" ] && [ ! -L "$ML" ] && menu | grep -q "^meters    : off"'
+
+# something else at the meters path (another tool): never touched, phase 1 still on, warned
+mkdir "$ML"; : > "$ML/theirs"
+o=$(menu 3)
+check 'meters foreign: phase 1 on anyway, folder untouched, warned' 'echo "$o" | grep -q "^Phase 1 on" && echo "$o" | grep -q "WARN: meters skipped (foreign)" && [ -d "$ML" ] && [ ! -L "$ML" ] && [ -f "$ML/theirs" ]'
+o=$(menu 4)
+check 'meters foreign: phase 1 off, folder untouched' 'echo "$o" | grep -q "^Phase 1 off" && [ -f "$ML/theirs" ]'
+rm -rf "$ML"
+# a link to somewhere else is foreign too
+ln -s /elsewhere "$ML"
+o=$(menu 3)
+check 'meters foreign link: left alone' 'echo "$o" | grep -q "WARN: meters skipped (foreign)" && [ "$(readlink "$ML")" = /elsewhere ]'
+o=$(menu 4); rm -f "$ML"
+# an update replaces the app folder in one piece; learned values stay
+o=$(menu 3); echo 'k_rpm_per_kmh 25.0 brk_g_per_count 0.002' > "$F/data_persist/cmu-tune/meters-state.txt"
+: > "$F$MT/js/stale-from-old-version.js"
+o=$(menu 3)
+check 'meters update: old files gone, state kept, link on' '[ ! -f "$F$MT/js/stale-from-old-version.js" ] && [ -f "$F$MT/js/cmumetersHook.js" ] && [ -f "$F/data_persist/cmu-tune/meters-state.txt" ] && [ ! -d "$F/data_persist/cmu-tune/meters.old" ] && [ "$(readlink "$ML")" = "$MT" ]'
+# an update interrupted between its two renames: the next run (or boot) puts a folder back
+mv "$F/data_persist/cmu-tune/meters" "$F/data_persist/cmu-tune/meters.old"; cp -r "$PKG/meters" "$F/data_persist/cmu-tune/meters.new"; : > "$F/data_persist/cmu-tune/meters.new/.complete"
+o=$(menu 3)
+check 'meters interrupted swap: recovered by the next install' '[ -f "$F$MT/js/cmumetersHook.js" ] && [ ! -d "$F/data_persist/cmu-tune/meters.new" ] && [ ! -d "$F/data_persist/cmu-tune/meters.old" ]'
+mv "$F/data_persist/cmu-tune/meters" "$F/data_persist/cmu-tune/meters.old"
+( . "$PKG/lib.sh"; meters_recover ) > /dev/null
+check 'meters interrupted swap, incomplete new copy: old one put back' '[ -f "$F$MT/js/cmumetersHook.js" ] && [ ! -d "$F/data_persist/cmu-tune/meters.old" ]'
+o=$(menu 4)
+check 'meters: off again' '[ ! -L "$ML" ]'
 
 # systemApp.js changed by another tool BEFORE install: edited on the car, the recipe goes on top
 # of that version, and off brings exactly that version back
@@ -258,6 +291,8 @@ legacy_install() {
         cp -p "$ORIG/$p" "$BK/$(echo "$p" | sed 's#/#__#g').orig"
         cp -p "$ORACLE/$(basename "$p")" "$F/$p"
     done
+    # what 0.1.x-0.3.0 wrote had no Meters hook line (v0.5.0 added it to the systemApp recipe)
+    grep -v 'apps/_cmumeters/js/cmumetersHook.js' "$ORACLE/systemApp.js" > "$F/jci/gui/apps/system/js/systemApp.js"
     rm -rf "$AP"
 }
 legacy_install
@@ -312,6 +347,7 @@ boot
 check 'probation: 1 after an unconfirmed boot' '[ "$(cat "$F/data_persist/cmu-tune/probation")" = 1 ] && [ "$(m5 "$F/jci/sm/sm.conf")" = "$(want /jci/sm/sm.conf)" ]'
 boot
 check 'probation: 2, still phase 1' '[ "$(cat "$F/data_persist/cmu-tune/probation")" = 2 ] && [ "$(m5 "$F/jci/sm/sm.conf")" = "$(want /jci/sm/sm.conf)" ]'
+check 'probation: meters link there before the rollback' '[ -L "$F/jci/gui/apps/_cmumeters" ]'
 check 'probation: menus hidden before the rollback' '[ "$(m5 "$F/jci/gui/apps/system/js/systemApp.js")" = "$(want /jci/gui/apps/system/js/systemApp.js)" ]'
 boot
 for p in jci/sm/sm.conf jci/sm/sm_WCP.conf jci/gui/framework/js/Websockets.js data/log/syslog-ng.conf jci/gui/apps/system/js/systemApp.js jci/opera/opera_home/opera.ini; do
@@ -320,6 +356,7 @@ done
 check 'rollback: label stock, probation cleared' '[ "$(cat "$F/data_persist/cmu-tune/state")" = stock ] && [ ! -f "$F/data_persist/cmu-tune/probation" ]'
 check 'rollback: record written' '[ -n "$(ls "$F"/data_persist/cmu-tune/logs/rollback-*.txt 2>/dev/null)" ]'
 check 'rollback: profiler hook kept' '[ "$(m5 "$F/jci/scripts/stage_1.sh")" = "$(want /jci/scripts/stage_1.sh)" ]'
+check 'rollback: meters link removed' '[ ! -L "$F/jci/gui/apps/_cmumeters" ] && [ ! -e "$F/jci/gui/apps/_cmumeters" ]'
 o=$(menu)
 check 'rollback: menu shows it' 'echo "$o" | grep -q "ROLLBACK happened"'
 rm -f "$F"/data_persist/cmu-tune/logs/rollback-*.txt

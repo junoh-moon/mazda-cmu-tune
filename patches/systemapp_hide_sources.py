@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Two small edits in /jci/gui/apps/system/js/systemApp.js (the optional "menus" item).
+"""Three small edits in /jci/gui/apps/system/js/systemApp.js (the optional "menus" item).
 
 1. Hide entertainment sources whose services phase 1 turns off (or this car does not have):
    only _buildEntertainmentDataList changes; the master list (and the USB/CarPlay/AA index
@@ -20,6 +20,13 @@ COND = '        if (this._masterEntertainmentDataList.items[i].appData.isVisible
 DECL = '    var cmutuneHidden = { ' + ', '.join(f'{n}: true' for n in HIDDEN) + ' };  // cmu-tune\n'
 NEW_COND = ('        if (this._masterEntertainmentDataList.items[i].appData.isVisible\n'
             '            && !cmutuneHidden[this._masterEntertainmentDataList.items[i].appData.appName])  // cmu-tune\n')
+
+
+# 3. Meters: load the Applications entry hook (meters/gui/_cmumeters/js/cmumetersHook.js). A missing
+#    file (Meters not installed) only fails that script load; the menu is unchanged then.
+APPS_FUNC = 'systemApp.prototype._initApplicationsDataList = function()'
+APPS_LINE = '    this._updateApplicationStructure(this._vehicleConfigurationType);\n'
+APPS_HOOK = '    utility.loadScript("apps/_cmumeters/js/cmumetersHook.js");  // cmu-tune meters\n'
 
 
 DISC_FIRST = 'systemApp.prototype._displayedDisclaimer = function()'
@@ -51,6 +58,15 @@ def patch(text):
         if body.count(anchor) != 1:
             raise SystemExit(f'expected exactly one {anchor.strip()!r} in _buildEntertainmentDataList')
     body = body.replace(LOOP, DECL + LOOP).replace(COND, NEW_COND)
+    text = text[:start] + body + text[end:]
+    if text.count(APPS_FUNC) != 1:
+        raise SystemExit(f'expected exactly one {APPS_FUNC!r}')
+    start = text.index(APPS_FUNC)
+    end = text.index('\n};', start)
+    body = text[start:end]
+    if body.count(APPS_LINE) != 1:
+        raise SystemExit('expected exactly one _updateApplicationStructure call in _initApplicationsDataList')
+    body = body.replace(APPS_LINE, APPS_LINE + APPS_HOOK)
     return text[:start] + body + text[end:]
 
 
@@ -58,4 +74,4 @@ if __name__ == '__main__':
     src, dst = sys.argv[1:3]
     data = open(src, 'rb').read().decode('latin-1')  # byte-preserving round trip
     open(dst, 'wb').write(patch(data).encode('latin-1'))
-    print('hid', len(HIDDEN), 'entertainment sources; disclaimer timer 0 ms (retry 1000 ms)')
+    print('hid', len(HIDDEN), 'entertainment sources; disclaimer timer 0 ms (retry 1000 ms); meters hook loader')

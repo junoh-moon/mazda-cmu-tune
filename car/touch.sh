@@ -409,9 +409,9 @@ do_more() {
     return 0
 }
 
-# CMU-owned optional files (menus, cache) still changed: on or mixed in the menu status
+# CMU-owned optional files (menus, cache, meters) still changed: on or mixed in the menu status
 optional_left_screen() {
-    for k in 'menus     :' 'cache     :'; do
+    for k in 'menus     :' 'cache     :' 'meters    :'; do
         case "$(state "$k")" in on|mixed) return 0;; esac
     done
     return 1

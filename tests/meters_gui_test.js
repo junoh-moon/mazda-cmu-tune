@@ -206,8 +206,8 @@ function el() {
   check(t.handleControllerEvent('cw') === 'consumed', 'rotate is consumed');
   calls.fillText.length = 0; feed(full); advance(300);
   check(calls.fillText.indexOf('ENGINE') >= 0 && calls.fillText.indexOf('7,250') >= 0, 'ENGINE page with rpm 7,250');
-  check(['0', '1', '2', '3', '4', '5', '6', '7', '8'].every((k) => calls.fillText.indexOf(k) >= 0) && calls.fillText.indexOf('\u00d71000 rpm') >= 0,
-        'ENGINE rpm scale: a number every 1000');
+  check(['0', '1', '2', '3', '4', '5', '6', '7', '8'].every((k) => calls.fillText.indexOf(k) >= 0) && calls.fillText.indexOf('\u00d71000 rpm') < 0 && calls.fillText.indexOf('TRACK') < 0,
+        'ENGINE rpm scale: a number every 1000, no unit label, no TRACK name on LINEAR');
   const rc = vm.runInContext('[cmuRpmColor(0), cmuRpmColor(4500), cmuRpmColor(7000), cmuRpmColor(8000)]', ctx);
   check(rc[0] !== rc[1] && rc[1] === 'rgb(232,236,234)' && rc[2] === 'rgb(240,163,58)' && rc[3] === 'rgb(229,72,59)',
         'rpm bar colour runs green, white, amber, red');
@@ -321,7 +321,7 @@ function el() {
   touch(550, 362, 550, 362);
   check(t.model.cfg.scale === 2 && ws.sent[ws.sent.length - 1] === '{"set":1,"scale":2}', 'panel TRACK -> scale 2 sent');
   t.panel = false; calls.fillText.length = 0; advance(40);
-  check(calls.fillText.indexOf('\u00d71000 rpm \u00b7 TRACK') >= 0, 'TRACK scale drawn');
+  check(calls.fillText.indexOf('TRACK') >= 0, 'TRACK scale drawn');
   t.model.setCfg('shift', 7200);
   check(Math.abs(t._markX() - (24 + (0.2 + 0.8 * 3200 / 4000) * 752)) < 0.01, 'mark 7,200 placed on the TRACK scale (84 %)');
   t.model.setCfg('scale', 0); t.model.setCfg('shift', 3000);

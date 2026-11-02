@@ -700,10 +700,8 @@ CmuMetersTmplt.prototype._drawEngine = function ()
     this._coolChip();
     this._rpmBar(56, 64, s.rpm, 40, this._track());
     this._rpmScale(122);
-    // the unit sits at the right of the title line (under the scale it crowded the THROTTLE row);
-    // a COLD/WARMING chip takes the corner, then the unit goes left of it
-    var chip = m.coolState(), ux = (chip === "COLD" || chip === "WARMING") ? 660 : 776;
-    this._text(ux, 36, this._track() ? "\u00d71000 rpm \u00b7 TRACK" : "\u00d71000 rpm", 12, C.dim, "right");
+    // no unit label (x1000 rpm is obvious); only the TRACK scale is named, next to the title
+    if (this._track()) { this._text(112, 36, "TRACK", 12, C.dim); }
     this._shiftMark(56, 64);
     this._text(24, 200, "RPM", 15, C.dim);
     this._text(24, 250, cmuFmt(d.rpm, 0), 48, d.rpm === null ? C.dim : C.ink, "left", true);

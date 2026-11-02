@@ -1,0 +1,783 @@
+/*
+ * cmu-tune meters daemon (CMU, ARMv7, glibc of firmware 74.00.324; also builds on a host for tests).
+ *
+ * Reads vehicle values from the stock SMDB shared memory "vdm_vdt_current_data" and serves them to
+ * the dashboard page (Opera) over a WebSocket on 127.0.0.1.
+ *
+ * Safety rules (see PHASE2_KO.md):
+ *   - The SMDB is only mapped read-only. Its POSIX semaphore is never opened or taken: a reader that
+ *     dies while holding it blocks the VDT writer and the Service Manager resets the unit (mazda-aa-dr
+ *     field trial 2026-10-04). Aligned 32-bit reads cannot tear on ARM; values from one tick are not
+ *     guaranteed to come from one writer update, which is fine for a display.
+ *   - No fork/exec, no other process is signalled, nothing is written outside our own log and state.
+ *   - With no page connected the daemon sleeps in poll() without a timeout (no SMDB reads).
+ *
+ * SMDB layout (checked in the firmware VM with the stock smdb-write, PHASE2_KO.md):
+ *   u32 total_size, u32 entry_count, u32, u32, then entry_count records of
+ *   { u32 name_offset, u32 size, u32 type (1 = int, 3 = binary), u32 data_offset }.
+ * Entries are looked up by name; nothing depends on fixed offsets.
+ *
+ * Usage: cmumetersd [--shm PATH] [--port N] [--log PATH] [--state PATH] [--period-ms N]
+ */
+#define _GNU_SOURCE
+#include <arpa/inet.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <math.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <poll.h>
+#include <setjmp.h>
+#include <signal.h>
+#include <stdarg.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <time.h>
+#include <unistd.h>
+
+#define MAX_CLIENTS 3
+#define RX_MAX 2048
+#define TX_MAX 4096
+#define LOG_MAX_BYTES 65536
+
+/* ---------- small utilities ---------- */
+
+static const char *g_log_path = "/data_persist/cmu-tune/logs/meters.txt";
+static const char *g_state_path = "/data_persist/cmu-tune/meters/state.txt";
+
+static uint64_t now_ms(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000u + (uint64_t)(ts.tv_nsec / 1000000);
+}
+
+/* mkdir -p of the folder that holds path (our own files only) */
+static void mkdir_parent(const char *path)
+{
+    char d[512];
+    size_t i, n = strlen(path);
+    if (n >= sizeof d) return;
+    memcpy(d, path, n + 1);
+    for (i = n; i > 0 && d[i] != '/'; i--) ;
+    if (i == 0) return;
+    d[i] = 0;
+    for (i = 1; d[i]; i++)
+        if (d[i] == '/') { d[i] = 0; mkdir(d, 0755); d[i] = '/'; }
+    mkdir(d, 0755);
+}
+
+static void logf_(const char *fmt, ...)
+{
+    struct stat st;
+    FILE *f;
+    va_list ap;
+    if (stat(g_log_path, &st) == 0 && st.st_size > LOG_MAX_BYTES) {
+        char old[512];
+        snprintf(old, sizeof old, "%s.1", g_log_path);
+        rename(g_log_path, old);   /* keep one previous file */
+    }
+    f = fopen(g_log_path, "a");
+    if (!f) return;
+    fprintf(f, "%llu ", (unsigned long long)now_ms());
+    va_start(ap, fmt);
+    vfprintf(f, fmt, ap);
+    va_end(ap);
+    fputc('\n', f);
+    fclose(f);
+}
+
+/* ---------- SHA-1 and base64 (WebSocket handshake only) ---------- */
+
+typedef struct { uint32_t h[5]; uint64_t len; unsigned char buf[64]; unsigned n; } sha1_t;
+
+static uint32_t rol(uint32_t v, int s) { return (v << s) | (v >> (32 - s)); }
+
+static void sha1_block(sha1_t *c, const unsigned char *p)
+{
+    uint32_t w[80], a, b, d, e, f, k, t, cc;
+    int i;
+    for (i = 0; i < 16; i++)
+        w[i] = (uint32_t)p[4 * i] << 24 | (uint32_t)p[4 * i + 1] << 16 | (uint32_t)p[4 * i + 2] << 8 | p[4 * i + 3];
+    for (; i < 80; i++) w[i] = rol(w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16], 1);
+    a = c->h[0]; b = c->h[1]; cc = c->h[2]; d = c->h[3]; e = c->h[4];
+    for (i = 0; i < 80; i++) {
+        if (i < 20) { f = (b & cc) | (~b & d); k = 0x5A827999; }
+        else if (i < 40) { f = b ^ cc ^ d; k = 0x6ED9EBA1; }
+        else if (i < 60) { f = (b & cc) | (b & d) | (cc & d); k = 0x8F1BBCDC; }
+        else { f = b ^ cc ^ d; k = 0xCA62C1D6; }
+        t = rol(a, 5) + f + e + k + w[i];
+        e = d; d = cc; cc = rol(b, 30); b = a; a = t;
+    }
+    c->h[0] += a; c->h[1] += b; c->h[2] += cc; c->h[3] += d; c->h[4] += e;
+}
+
+static void sha1(const unsigned char *data, size_t len, unsigned char out[20])
+{
+    sha1_t c = {{0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476, 0xC3D2E1F0}, 0, {0}, 0};
+    size_t i;
+    uint64_t bits = (uint64_t)len * 8;
+    for (i = 0; i < len; i++) {
+        c.buf[c.n++] = data[i];
+        if (c.n == 64) { sha1_block(&c, c.buf); c.n = 0; }
+    }
+    c.buf[c.n++] = 0x80;
+    if (c.n > 56) { while (c.n < 64) c.buf[c.n++] = 0; sha1_block(&c, c.buf); c.n = 0; }
+    while (c.n < 56) c.buf[c.n++] = 0;
+    for (i = 0; i < 8; i++) c.buf[56 + i] = (unsigned char)(bits >> (56 - 8 * i));
+    sha1_block(&c, c.buf);
+    for (i = 0; i < 5; i++) {
+        out[4 * i] = (unsigned char)(c.h[i] >> 24); out[4 * i + 1] = (unsigned char)(c.h[i] >> 16);
+        out[4 * i + 2] = (unsigned char)(c.h[i] >> 8); out[4 * i + 3] = (unsigned char)c.h[i];
+    }
+}
+
+static void base64(const unsigned char *in, size_t len, char *out)
+{
+    static const char t[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    size_t i, o = 0;
+    for (i = 0; i + 2 < len; i += 3) {
+        out[o++] = t[in[i] >> 2]; out[o++] = t[((in[i] & 3) << 4) | (in[i + 1] >> 4)];
+        out[o++] = t[((in[i + 1] & 15) << 2) | (in[i + 2] >> 6)]; out[o++] = t[in[i + 2] & 63];
+    }
+    if (i < len) {
+        out[o++] = t[in[i] >> 2];
+        if (i + 1 < len) { out[o++] = t[((in[i] & 3) << 4) | (in[i + 1] >> 4)]; out[o++] = t[(in[i + 1] & 15) << 2]; }
+        else { out[o++] = t[(in[i] & 3) << 4]; out[o++] = '='; }
+        out[o++] = '=';
+    }
+    out[o] = 0;
+}
+
+/* ---------- SMDB (read-only, lock-free) ---------- */
+
+enum { F_SPEED, F_RPM, F_YAW, F_THR, F_BRK, F_LONG, F_COOL, F_INTAKE, F_OUTSIDE, F_COUNT };
+static const char *const FIELD_NAMES[F_COUNT] = {
+    "VehicleSpeed", "EngineSpeed", "YawRate", "AccelPedalPosition", "BrakePressure",
+    "LongitudinalAccelerometer", "EngClnt_Te_Actl", "DR_IntakeAirTemp", "Out-CarTemperature"
+};
+
+static const char *g_shm_path = "/dev/shm/smdb_vdm_vdt_current_data";
+static const unsigned char *g_map;
+static size_t g_map_len;
+static int32_t g_off[F_COUNT];      /* data offset, -1 = not in this database */
+static uint64_t g_next_map_try, g_next_inode_check;
+static ino_t g_map_ino;
+
+/* A mapping whose file shrank faults with SIGBUS on access: reads run under this guard and a
+ * fault drops the mapping instead of ending the daemon. */
+static sigjmp_buf g_bus_jmp;
+static volatile sig_atomic_t g_bus_armed;
+static void on_bus(int s)
+{
+    (void)s;
+    if (g_bus_armed) siglongjmp(g_bus_jmp, 1);
+    signal(SIGBUS, SIG_DFL);
+    raise(SIGBUS);
+}
+
+static void motion_reset(void);
+
+static void smdb_unmap(void)
+{
+    motion_reset();   /* another database (or none): speed history from the old one is meaningless */
+    if (g_map) munmap((void *)g_map, g_map_len);
+    g_map = NULL; g_map_len = 0;
+}
+
+static uint32_t rd32(const unsigned char *p) { uint32_t v; memcpy(&v, p, 4); return v; }
+
+/* Fill in the data offset of every field still unknown (-1). Called while the SIGBUS guard is armed. */
+static void discover(const unsigned char *m, uint32_t total, uint32_t count)
+{
+    uint32_t e;
+    int i;
+    if (count == 0 || count > 4096 || 16u + 16u * count > total) return;   /* table must fit the mapping */
+    for (e = 0; e < count; e++) {
+        const unsigned char *r = m + 16 + 16 * e;
+        uint32_t no = rd32(r), sz = rd32(r + 4), ty = rd32(r + 8), dof = rd32(r + 12);
+        if (no >= total || dof > total || sz > total - dof) continue;
+        if (!memchr(m + no, 0, total - no)) continue;
+        if (ty != 1 || sz != 4 || (dof & 3)) continue;
+        for (i = 0; i < F_COUNT; i++)
+            if (g_off[i] < 0 && strcmp((const char *)(m + no), FIELD_NAMES[i]) == 0) g_off[i] = (int32_t)dof;
+    }
+}
+
+/* Map and validate the database; on any doubt leave it unmapped (the page then shows --). */
+static int smdb_map(void)
+{
+    struct stat st;
+    int fd, i;
+    uint32_t total, count;
+    const unsigned char *m;
+    fd = open(g_shm_path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return -1;
+    if (fstat(fd, &st) != 0 || st.st_size < 16 || st.st_size > (1 << 20)) { close(fd); return -1; }
+    m = mmap(NULL, (size_t)st.st_size, PROT_READ, MAP_SHARED, fd, 0);
+    close(fd);
+    if (m == MAP_FAILED) return -1;
+    g_bus_armed = 1;
+    if (sigsetjmp(g_bus_jmp, 1)) {
+        g_bus_armed = 0;
+        munmap((void *)m, (size_t)st.st_size);
+        return -1;
+    }
+    total = rd32(m); count = rd32(m + 4);
+    if (total != (uint32_t)st.st_size || count == 0 || count > 4096 || 16u + 16u * count > total) {
+        g_bus_armed = 0;
+        munmap((void *)m, (size_t)st.st_size);
+        return -1;
+    }
+    for (i = 0; i < F_COUNT; i++) g_off[i] = -1;
+    discover(m, total, count);
+    g_bus_armed = 0;
+    /* a database still being filled (or another layout) has no speed or rpm entry yet: retry */
+    if (g_off[F_SPEED] < 0 || g_off[F_RPM] < 0) {
+        munmap((void *)m, (size_t)st.st_size);
+        return -1;
+    }
+    g_map = m; g_map_len = (size_t)st.st_size; g_map_ino = st.st_ino;
+    logf_("smdb mapped size=%u entries=%u speed@%d rpm@%d", total, count, g_off[F_SPEED], g_off[F_RPM]);
+    return 0;
+}
+
+/* 1 and *v set when the field is present. A database that was removed or re-created (another
+ * inode at the path) is dropped and mapped again, so stale memory is never read for long. */
+static int smdb_read(int f, int32_t *v)
+{
+    struct stat st;
+    uint64_t t0 = now_ms();
+    if (g_map && t0 >= g_next_inode_check) {
+        g_next_inode_check = t0 + 2000;
+        if (stat(g_shm_path, &st) != 0 || st.st_ino != g_map_ino || (size_t)st.st_size != g_map_len) {
+            logf_("smdb changed or gone; re-mapping");
+            smdb_unmap();
+        } else {
+            int i, missing = 0;
+            for (i = 0; i < F_COUNT; i++) if (g_off[i] < 0) missing = 1;
+            if (missing) {   /* entries written after we mapped: look again */
+                g_bus_armed = 1;
+                if (sigsetjmp(g_bus_jmp, 1)) { g_bus_armed = 0; smdb_unmap(); }
+                else { discover(g_map, (uint32_t)g_map_len, rd32(g_map + 4)); g_bus_armed = 0; }
+            }
+        }
+    }
+    if (!g_map) {
+        uint64_t t = now_ms();
+        if (t < g_next_map_try) return 0;
+        g_next_map_try = t + 1000;
+        if (smdb_map() != 0) return 0;
+    }
+    if (g_off[f] < 0) return 0;
+    g_bus_armed = 1;
+    if (sigsetjmp(g_bus_jmp, 1)) {
+        g_bus_armed = 0;
+        logf_("smdb read fault (file shrank); re-mapping");
+        smdb_unmap();
+        return 0;
+    }
+    *v = *(volatile const int32_t *)(g_map + g_off[f]);
+    g_bus_armed = 0;
+    return 1;
+}
+
+/* ---------- derived values ---------- */
+
+/* Scales (PHASE2_KO.md):
+ *   VehicleSpeed raw/100 km/h (checked on this car against the wheel average, ratio 1.000)
+ *   EngineSpeed raw*2 rpm (CAN 0x202 13-bit field; community MZD-AIO uses the same)
+ *   YawRate 12-bit, centre 2047, 26.5 counts per deg/s, count increases in a left turn; 4094/4095 invalid
+ *   temperatures raw-40 degC, raw 0 = no value (community MZD-AIO convention)
+ *   BrakePressure unitless; about 150-152 released on this car
+ *   AccelPedalPosition: scale NOT verified on the car. 0.1 %/count is assumed (Ford-style
+ *     ApedPos_Pc_ActlArb, the name the firmware uses); the largest raw value seen is logged so the
+ *     next exported log settles it. */
+#define G0 9.80665
+#define YAW_CENTRE 2047.0
+#define YAW_COUNTS_PER_DPS 26.5
+#define THR_PCT_PER_COUNT 0.1          /* TODO(verify on car): see the comment above */
+#define BRK_REST_DEFAULT 152.0
+#define BRK_REST_MIN 120
+#define BRK_REST_MAX 200
+
+/* ND2 6MT gear ratios; the overall factor (final drive and tyre) is learned, default 2.866 x 16.667 / 1.90 m */
+static const double GEAR_RATIO[6] = {5.087, 2.991, 2.035, 1.594, 1.286, 1.000};
+static double g_k_rpm_per_kmh = 25.1;   /* rpm per km/h in a gear with ratio 1.000 */
+static double g_brk_g_per_count = 0.0023; /* learned: g of deceleration per count above rest */
+static double g_brk_rest = BRK_REST_DEFAULT;
+
+typedef struct {
+    int have;
+    int32_t raw;
+    uint64_t changed;   /* monotonic ms of the last change */
+} field_t;
+
+static field_t g_fld[F_COUNT];
+static int32_t g_thr_max, g_brk_max;
+static uint64_t g_last_live;   /* last tick at which the fast fields were still changing */
+static uint64_t g_last_stats_log;
+
+/* speed history for the longitudinal acceleration (the slope of the speed, not the sensor: its
+ * scale and zero are not verified, the speed is) */
+#define HIST 24   /* >= 500 ms at the shortest period that keeps several samples */
+static double g_vh_t[HIST], g_vh_v[HIST];
+static int g_vh_n;
+static double g_ax_filt;
+static int g_ax_ok;
+
+static void motion_reset(void)
+{
+    g_vh_n = 0; g_ax_ok = 0; g_ax_filt = 0;
+}
+
+static void load_state(void)
+{
+    FILE *f = fopen(g_state_path, "r");
+    double k, b;
+    if (!f) return;
+    if (fscanf(f, "k_rpm_per_kmh %lf brk_g_per_count %lf", &k, &b) == 2) {
+        if (k > 15 && k < 40) g_k_rpm_per_kmh = k;
+        if (b > 0.0005 && b < 0.01) g_brk_g_per_count = b;
+    }
+    fclose(f);
+}
+
+static void save_state(void)
+{
+    char tmp[512];
+    FILE *f;
+    snprintf(tmp, sizeof tmp, "%s.new", g_state_path);
+    f = fopen(tmp, "w");
+    if (!f) return;
+    fprintf(f, "k_rpm_per_kmh %.4f brk_g_per_count %.6f\n", g_k_rpm_per_kmh, g_brk_g_per_count);
+    if (fclose(f) == 0) rename(tmp, g_state_path);
+}
+
+static void push_speed(double t, double v)
+{
+    if (g_vh_n == HIST) {
+        memmove(g_vh_t, g_vh_t + 1, sizeof(double) * (HIST - 1));
+        memmove(g_vh_v, g_vh_v + 1, sizeof(double) * (HIST - 1));
+        g_vh_n--;
+    }
+    g_vh_t[g_vh_n] = t; g_vh_v[g_vh_n] = v; g_vh_n++;
+}
+
+/* least-squares slope (km/h per s) of the speed samples (one per tick, changed or not) in the
+ * last 500 ms */
+static int speed_slope(double tnow, double *slope)
+{
+    double st = 0, sv = 0, stt = 0, stv = 0;
+    int n = 0, i;
+    for (i = 0; i < g_vh_n; i++) {
+        double dt;
+        if (tnow - g_vh_t[i] > 500.0) continue;
+        dt = (g_vh_t[i] - tnow) / 1000.0;
+        st += dt; sv += g_vh_v[i]; stt += dt * dt; stv += dt * g_vh_v[i]; n++;
+    }
+    if (n < 3) return 0;
+    {
+        double den = n * stt - st * st;
+        if (den < 1e-6) return 0;
+        *slope = (n * stv - st * sv) / den;
+    }
+    return 1;
+}
+
+static int gear_from(double kmh, double rpm, int learn)
+{
+    double ratio, best = 1e9;
+    int g, gi = 0;
+    if (kmh < 5.0 || rpm < 600.0) return 0;
+    ratio = rpm / kmh / g_k_rpm_per_kmh;
+    for (g = 0; g < 6; g++) {
+        double d = fabs(log(ratio / GEAR_RATIO[g]));
+        if (d < best) { best = d; gi = g + 1; }
+    }
+    if (best > 0.08) return 0;                 /* clutch pressed, neutral or wheel slip */
+    if (learn && best < 0.04) {                 /* slowly follow the real final drive and tyre */
+        double obs = rpm / kmh / GEAR_RATIO[gi - 1];
+        g_k_rpm_per_kmh += (obs - g_k_rpm_per_kmh) * 0.002;
+    }
+    return gi;
+}
+
+/* Build the JSON for one tick into buf; returns its length. */
+static int build_frame(char *buf, size_t cap, uint64_t t)
+{
+    int32_t raw;
+    int f, live, gear = 0, n, temps_ok;
+    double kmh = 0, rpm = 0, yaw_dps = 0, ay = 0, thr = 0, brk = 0;
+    int have_kmh, have_rpm, have_yaw, have_thr, have_brk;
+    char sct[16] = "null", sit[16] = "null", sot[16] = "null";
+
+    for (f = 0; f < F_COUNT; f++) {
+        if (smdb_read(f, &raw)) {
+            if (!g_fld[f].have || raw != g_fld[f].raw) g_fld[f].changed = t;
+            g_fld[f].have = 1; g_fld[f].raw = raw;
+        } else {
+            g_fld[f].have = 0;
+        }
+    }
+    /* motion values are live while any fast field keeps changing (they jitter even at a standstill
+     * with the engine running); frozen values, e.g. engine off, show as no value */
+    live = 0;
+    {
+        static const int fast[] = {F_RPM, F_YAW, F_SPEED, F_BRK, F_LONG};
+        unsigned i;
+        for (i = 0; i < sizeof fast / sizeof fast[0]; i++)
+            if (g_fld[fast[i]].have && t - g_fld[fast[i]].changed < 1500) live = 1;
+    }
+    if (live) g_last_live = t;
+    temps_ok = g_last_live && t - g_last_live < 5000;   /* temperatures expire 5 s after the feed stops */
+    have_kmh = live && g_fld[F_SPEED].have && g_fld[F_SPEED].raw >= 0 && g_fld[F_SPEED].raw < 40000;
+    have_rpm = live && g_fld[F_RPM].have && g_fld[F_RPM].raw >= 0 && g_fld[F_RPM].raw < 6000;
+    have_yaw = live && g_fld[F_YAW].have && g_fld[F_YAW].raw > 0 && g_fld[F_YAW].raw < 4094;
+    have_thr = live && g_fld[F_THR].have && g_fld[F_THR].raw >= 0;
+    have_brk = live && g_fld[F_BRK].have && g_fld[F_BRK].raw >= 0 && g_fld[F_BRK].raw < 8192;
+    if (have_kmh) kmh = g_fld[F_SPEED].raw / 100.0;
+    if (have_rpm) rpm = g_fld[F_RPM].raw * 2.0;
+    if (have_yaw) yaw_dps = (g_fld[F_YAW].raw - YAW_CENTRE) / YAW_COUNTS_PER_DPS;   /* + = left */
+    if (have_thr) {
+        if (g_fld[F_THR].raw > g_thr_max) g_thr_max = g_fld[F_THR].raw;
+        thr = g_fld[F_THR].raw * THR_PCT_PER_COUNT;
+        if (thr > 100) thr = 100;
+    }
+
+    /* longitudinal: slope of the speed, low-passed (about 3 Hz) */
+    if (have_kmh) {
+        double slope;
+        push_speed((double)t, kmh);
+        if (speed_slope((double)t, &slope)) {
+            double ax = slope / 3.6 / G0;
+            if (!g_ax_ok) g_ax_filt = ax;   /* start the filter from the first good slope */
+            g_ax_filt += (ax - g_ax_filt) * 0.35;
+            g_ax_ok = 1;
+        } else {
+            g_ax_ok = 0; g_ax_filt = 0;     /* too few samples in the window (e.g. after a stall) */
+        }
+    } else {
+        g_vh_n = 0; g_ax_ok = 0; g_ax_filt = 0;
+    }
+    /* lateral: centripetal from speed and yaw rate (+ = toward the left) */
+    if (have_kmh && have_yaw) ay = (kmh / 3.6) * (yaw_dps * M_PI / 180.0) / G0;
+
+    /* brake: percent of about 1 g of deceleration; the counts-to-g factor is learned from braking
+     * with the speed slope; until then a default from this car's raw range */
+    if (have_brk) {
+        double above;
+        if (g_fld[F_BRK].raw > g_brk_max) g_brk_max = g_fld[F_BRK].raw;
+        /* released level: follows lower readings at once, higher ones only within a few counts
+         * (a pedal held while stopped must not become the new "released") */
+        /* only plausible released readings (this car: about 150-152) move it; zero-filled or
+         * default data at start-up must not */
+        if (g_fld[F_BRK].raw >= BRK_REST_MIN && g_fld[F_BRK].raw <= BRK_REST_MAX) {
+            if (g_fld[F_BRK].raw < g_brk_rest) g_brk_rest += (g_fld[F_BRK].raw - g_brk_rest) * 0.05;
+            else if (have_kmh && kmh < 0.5 && g_fld[F_BRK].raw - g_brk_rest < 5) g_brk_rest += (g_fld[F_BRK].raw - g_brk_rest) * 0.01;
+        }
+        above = g_fld[F_BRK].raw - g_brk_rest;
+        if (above < 3) above = 0;
+        if (g_ax_ok && kmh > 15 && above > 30 && g_ax_filt < -0.08) {
+            double obs = -g_ax_filt / above;
+            g_brk_g_per_count += (obs - g_brk_g_per_count) * 0.01;
+        }
+        brk = above * g_brk_g_per_count * 100.0;
+        if (brk > 100) brk = 100;
+    }
+    if (have_kmh && have_rpm) gear = gear_from(kmh, rpm, g_ax_ok && fabs(g_ax_filt) < 0.05);
+
+    if (temps_ok && g_fld[F_COOL].have && g_fld[F_COOL].raw > 0 && g_fld[F_COOL].raw < 256) snprintf(sct, sizeof sct, "%d", g_fld[F_COOL].raw - 40);
+    if (temps_ok && g_fld[F_INTAKE].have && g_fld[F_INTAKE].raw > 0 && g_fld[F_INTAKE].raw < 256) snprintf(sit, sizeof sit, "%d", g_fld[F_INTAKE].raw - 40);
+    if (temps_ok && g_fld[F_OUTSIDE].have && g_fld[F_OUTSIDE].raw > 0 && g_fld[F_OUTSIDE].raw < 256) snprintf(sot, sizeof sot, "%d", g_fld[F_OUTSIDE].raw - 40);
+
+#define NUM(have, fmt, v, s) do { if (have) snprintf(s, sizeof s, fmt, v); else strcpy(s, "null"); } while (0)
+    {
+        char sv[24], sr[24], sg[16], say[24], sax[24], sth[24], sbr[24];
+        NUM(have_kmh, "%.2f", kmh, sv);
+        NUM(have_rpm, "%.0f", rpm, sr);
+        NUM(gear > 0, "%d", gear, sg);
+        NUM(have_kmh && have_yaw, "%.3f", ay, say);
+        NUM(have_kmh && g_ax_ok, "%.3f", g_ax_filt, sax);
+        NUM(have_thr, "%.1f", thr, sth);
+        NUM(have_brk, "%.1f", brk, sbr);
+        /* volt: not implemented yet (stock settings service, not SMDB) -> always null */
+        n = snprintf(buf, cap,
+                     "{\"t\":%llu,\"smdb\":%d,\"live\":%d,\"v\":%s,\"rpm\":%s,\"gear\":%s,\"ay\":%s,\"ax\":%s,"
+                     "\"thr\":%s,\"brk\":%s,\"ct\":%s,\"it\":%s,\"ot\":%s,\"volt\":null}",
+                     (unsigned long long)t, g_map != NULL, live, sv, sr, sg, say, sax, sth, sbr, sct, sit, sot);
+    }
+#undef NUM
+    if (t - g_last_stats_log > 600000) {   /* every 10 min while a page is open */
+        g_last_stats_log = t;
+        logf_("stats thr_raw_max=%d brk_raw_max=%d brk_rest=%.1f k_rpm_per_kmh=%.3f brk_g_per_count=%.5f",
+              g_thr_max, g_brk_max, g_brk_rest, g_k_rpm_per_kmh, g_brk_g_per_count);
+        save_state();
+    }
+    return (n > 0 && (size_t)n < cap) ? n : 0;
+}
+
+/* ---------- WebSocket server (RFC 6455, text frames, one direction of data) ---------- */
+
+#define HANDSHAKE_MS 3000
+
+typedef struct {
+    int fd;
+    int open;                  /* handshake done */
+    uint64_t since;            /* accept time; a handshake must finish within HANDSHAKE_MS */
+    unsigned char rx[RX_MAX];
+    size_t rxn;
+    unsigned char tx[TX_MAX];
+    size_t txn;
+} client_t;
+
+static client_t g_cl[MAX_CLIENTS];
+
+static void cl_close(client_t *c, const char *why)
+{
+    if (c->fd >= 0) {
+        close(c->fd);
+        logf_("client closed (%s)", why);
+    }
+    c->fd = -1; c->open = 0; c->rxn = 0; c->txn = 0;
+}
+
+static void cl_flush(client_t *c)
+{
+    while (c->txn > 0) {
+        ssize_t w = send(c->fd, c->tx, c->txn, MSG_NOSIGNAL | MSG_DONTWAIT);
+        if (w < 0) {
+            if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) return;
+            cl_close(c, "send");
+            return;
+        }
+        memmove(c->tx, c->tx + w, c->txn - (size_t)w);
+        c->txn -= (size_t)w;
+    }
+}
+
+/* Queue one frame; a page that does not keep up loses frames rather than growing a buffer. */
+static void cl_send_frame(client_t *c, int opcode, const char *payload, size_t len)
+{
+    unsigned char hdr[4];
+    size_t hl;
+    if (c->fd < 0 || len > 65535) return;
+    hdr[0] = (unsigned char)(0x80 | opcode);
+    if (len < 126) { hdr[1] = (unsigned char)len; hl = 2; }
+    else { hdr[1] = 126; hdr[2] = (unsigned char)(len >> 8); hdr[3] = (unsigned char)len; hl = 4; }
+    if (c->txn + hl + len > TX_MAX) return;
+    memcpy(c->tx + c->txn, hdr, hl);
+    memcpy(c->tx + c->txn + hl, payload, len);
+    c->txn += hl + len;
+    cl_flush(c);
+}
+
+static void handle_text(const char *s, size_t n)
+{
+    /* the page reports its drawing rate: {"fps":x,"page":"DRIVE",...}; logged as is (bounded) */
+    char line[256];
+    size_t i, m = n < sizeof line - 1 ? n : sizeof line - 1;
+    for (i = 0; i < m; i++) line[i] = (s[i] >= 32 && s[i] < 127) ? s[i] : '?';
+    line[m] = 0;
+    logf_("page %s", line);
+}
+
+static int handshake(client_t *c)
+{
+    char *req = (char *)c->rx, *k, *e, accept[64], resp[256];
+    unsigned char dig[20];
+    char src[128];
+    static const char GUID[] = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+    int n;
+    c->rx[c->rxn] = 0;
+    if (!strstr(req, "\r\n\r\n")) return c->rxn >= RX_MAX - 1 ? -1 : 0;
+    k = strcasestr(req, "\nSec-WebSocket-Key:");
+    if (strncmp(req, "GET ", 4) != 0 || !k) return -1;
+    k += 19;
+    while (*k == ' ') k++;
+    e = strstr(k, "\r\n");
+    if (!e || e - k > 64 || e - k < 16) return -1;
+    n = snprintf(src, sizeof src, "%.*s%s", (int)(e - k), k, GUID);
+    sha1((unsigned char *)src, (size_t)n, dig);
+    base64(dig, 20, accept);
+    n = snprintf(resp, sizeof resp,
+                 "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                 "Sec-WebSocket-Accept: %s\r\n\r\n", accept);
+    if (send(c->fd, resp, (size_t)n, MSG_NOSIGNAL) != n) return -1;
+    c->open = 1; c->rxn = 0;
+    logf_("client open");
+    return 1;
+}
+
+/* Parse client frames (always masked); text is logged, ping answered, close closes. */
+static void parse_frames(client_t *c)
+{
+    for (;;) {
+        unsigned char *p = c->rx;
+        size_t need = 2, len, i;
+        int op, masked;
+        if (c->rxn < 2) return;
+        op = p[0] & 0x0f; masked = p[1] & 0x80; len = p[1] & 0x7f;
+        if (len == 126) { need = 4; if (c->rxn < 4) return; len = (size_t)p[2] << 8 | p[3]; }
+        else if (len == 127) { cl_close(c, "frame too large"); return; }
+        if (!masked) { cl_close(c, "unmasked frame"); return; }
+        if (len > RX_MAX - 8) { cl_close(c, "frame too large"); return; }
+        if (c->rxn < need + 4 + len) return;
+        for (i = 0; i < len; i++) p[need + 4 + i] ^= p[need + (i & 3)];
+        if (op == 8) { cl_send_frame(c, 8, "", 0); cl_close(c, "close frame"); return; }
+        if (op == 9) {
+            cl_send_frame(c, 10, (const char *)p + need + 4, len);
+            if (c->fd < 0) return;           /* the send closed the connection: buffers are reset */
+        }
+        if (op == 1) handle_text((const char *)p + need + 4, len);
+        memmove(c->rx, c->rx + need + 4 + len, c->rxn - (need + 4 + len));
+        c->rxn -= need + 4 + len;
+    }
+}
+
+static void cl_read(client_t *c)
+{
+    ssize_t r;
+    if (c->rxn >= RX_MAX - 1) { cl_close(c, "rx full"); return; }
+    r = recv(c->fd, c->rx + c->rxn, RX_MAX - 1 - c->rxn, MSG_DONTWAIT);
+    if (r == 0) { cl_close(c, "eof"); return; }
+    if (r < 0) { if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) cl_close(c, "recv"); return; }
+    c->rxn += (size_t)r;
+    if (!c->open) {
+        int h = handshake(c);
+        if (h < 0) { cl_close(c, "bad handshake"); return; }
+        if (h == 0) return;
+    }
+    parse_frames(c);
+}
+
+static volatile sig_atomic_t g_stop;
+static int g_wake[2] = {-1, -1};   /* self-pipe: a signal between the g_stop check and poll() still wakes it */
+static void on_term(int s)
+{
+    int e = errno;
+    (void)s;
+    g_stop = 1;
+    if (g_wake[1] >= 0) { ssize_t w = write(g_wake[1], "x", 1); (void)w; }
+    errno = e;
+}
+
+int main(int argc, char **argv)
+{
+    int port = 52764, period = 50, ls, i, one = 1;
+    struct sockaddr_in a;
+    uint64_t next_tick = 0;
+    for (i = 1; i + 1 < argc; i += 2) {
+        if (!strcmp(argv[i], "--shm")) g_shm_path = argv[i + 1];
+        else if (!strcmp(argv[i], "--port")) port = atoi(argv[i + 1]);
+        else if (!strcmp(argv[i], "--log")) g_log_path = argv[i + 1];
+        else if (!strcmp(argv[i], "--state")) g_state_path = argv[i + 1];
+        else if (!strcmp(argv[i], "--period-ms")) period = atoi(argv[i + 1]);
+        else { fprintf(stderr, "unknown argument %s\n", argv[i]); return 2; }
+    }
+    /* the speed slope needs several samples inside its 500 ms window */
+    if (period < 20 || period > 200 || port < 1024 || port > 65535) { fprintf(stderr, "bad arguments\n"); return 2; }
+    if (pipe2(g_wake, O_NONBLOCK | O_CLOEXEC) != 0) { fprintf(stderr, "pipe failed\n"); return 1; }
+    mkdir_parent(g_log_path);
+    mkdir_parent(g_state_path);
+    signal(SIGPIPE, SIG_IGN);
+    signal(SIGBUS, on_bus);
+    signal(SIGTERM, on_term);
+    signal(SIGINT, on_term);
+    for (i = 0; i < MAX_CLIENTS; i++) g_cl[i].fd = -1;
+    load_state();
+
+    ls = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (ls < 0) { logf_("socket failed errno=%d", errno); return 1; }
+    setsockopt(ls, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+    memset(&a, 0, sizeof a);
+    a.sin_family = AF_INET; a.sin_port = htons((uint16_t)port); a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    if (bind(ls, (struct sockaddr *)&a, sizeof a) != 0 || listen(ls, 4) != 0) {
+        logf_("bind/listen 127.0.0.1:%d failed errno=%d", port, errno);
+        return 1;
+    }
+    logf_("start port=%d period=%dms shm=%s", port, period, g_shm_path);
+
+    while (!g_stop) {
+        struct pollfd pf[2 + MAX_CLIENTS];
+        int np = 0, any_open = 0, timeout = -1;
+        uint64_t t;
+        pf[np].fd = ls; pf[np].events = POLLIN; np++;
+        pf[np].fd = g_wake[0]; pf[np].events = POLLIN; np++;
+        for (i = 0; i < MAX_CLIENTS; i++) {
+            if (g_cl[i].fd < 0) continue;
+            pf[np].fd = g_cl[i].fd;
+            pf[np].events = (short)(POLLIN | (g_cl[i].txn ? POLLOUT : 0));
+            np++;
+            if (g_cl[i].open) any_open = 1;
+        }
+        t = now_ms();
+        for (i = 0; i < MAX_CLIENTS; i++) {   /* handshake deadlines also bound the wait */
+            if (g_cl[i].fd < 0 || g_cl[i].open) continue;
+            if (t >= g_cl[i].since + HANDSHAKE_MS) timeout = 0;
+            else if (timeout < 0 || (int)(g_cl[i].since + HANDSHAKE_MS - t) < timeout) timeout = (int)(g_cl[i].since + HANDSHAKE_MS - t);
+        }
+        if (any_open) {
+            int tick_wait;
+            if (next_tick == 0 || next_tick < t) next_tick = t;
+            tick_wait = (int)(next_tick - t);
+            if (timeout < 0 || tick_wait < timeout) timeout = tick_wait;
+        } else {
+            if (next_tick) motion_reset();   /* sampling stops: what follows a gap must not use old history */
+            next_tick = 0;
+        }
+        if (poll(pf, (nfds_t)np, timeout) < 0 && errno != EINTR) { logf_("poll errno=%d", errno); break; }
+        if (g_stop) break;
+
+        if (pf[0].revents & POLLIN) {
+            int fd = accept4(ls, NULL, NULL, SOCK_NONBLOCK | SOCK_CLOEXEC);
+            if (fd >= 0) {
+                int slot = -1;
+                for (i = 0; i < MAX_CLIENTS; i++) if (g_cl[i].fd < 0) { slot = i; break; }
+                if (slot < 0) {   /* full: make room by dropping the oldest unfinished handshake */
+                    for (i = 0; i < MAX_CLIENTS; i++)
+                        if (!g_cl[i].open && (slot < 0 || g_cl[i].since < g_cl[slot].since)) slot = i;
+                    if (slot >= 0) cl_close(&g_cl[slot], "replaced unfinished handshake");
+                }
+                if (slot < 0) close(fd);
+                else {
+                    setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
+                    g_cl[slot].fd = fd; g_cl[slot].open = 0; g_cl[slot].rxn = 0; g_cl[slot].txn = 0;
+                    g_cl[slot].since = now_ms();
+                }
+            }
+        }
+        for (i = 0; i < MAX_CLIENTS; i++) {
+            int j;
+            if (g_cl[i].fd < 0) continue;
+            for (j = 2; j < np; j++) {
+                if (pf[j].fd != g_cl[i].fd) continue;
+                if (pf[j].revents & (POLLERR | POLLHUP | POLLNVAL)) { cl_close(&g_cl[i], "hangup"); break; }
+                if (pf[j].revents & POLLOUT) cl_flush(&g_cl[i]);
+                if (g_cl[i].fd >= 0 && (pf[j].revents & POLLIN)) cl_read(&g_cl[i]);
+                break;
+            }
+        }
+        t = now_ms();
+        for (i = 0; i < MAX_CLIENTS; i++)
+            if (g_cl[i].fd >= 0 && !g_cl[i].open && t >= g_cl[i].since + HANDSHAKE_MS) cl_close(&g_cl[i], "handshake timeout");
+        if (any_open && next_tick && t >= next_tick) {
+            char frame[512];
+            int n = build_frame(frame, sizeof frame, t);
+            for (i = 0; i < MAX_CLIENTS; i++)
+                if (g_cl[i].fd >= 0 && g_cl[i].open && n > 0) cl_send_frame(&g_cl[i], 1, frame, (size_t)n);
+            next_tick += (uint64_t)period;
+            if (next_tick < t) next_tick = t + (uint64_t)period;
+        }
+    }
+    for (i = 0; i < MAX_CLIENTS; i++) if (g_cl[i].fd >= 0) cl_close(&g_cl[i], "stop");
+    save_state();
+    logf_("stop");
+    smdb_unmap();
+    return 0;
+}

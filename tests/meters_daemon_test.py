@@ -1,0 +1,332 @@
+#!/usr/bin/env python3
+"""Host test for meters/daemon/cmumetersd.c: a fake SMDB file in the layout the firmware VM showed,
+the real daemon built with the host compiler, and a small WebSocket client.
+Usage: python3 tests/meters_daemon_test.py   (needs gcc)
+"""
+import base64, json, os, socket, struct, subprocess, sys, tempfile, time
+
+REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+FIELDS = ['LatitudeByGPS', 'VehicleSpeed', 'EngineSpeed', 'AccelPedalPosition', 'LongitudinalAccelerometer',
+          'YawRate', 'BrakePressure', 'EngClnt_Te_Actl', 'DR_IntakeAirTemp', 'Out-CarTemperature', 'SomeBinary']
+fails = 0
+
+
+def check(cond, what):
+    global fails
+    print(('ok   ' if cond else 'FAIL ') + what)
+    if not cond:
+        fails += 1
+
+
+class Smdb:
+    """vdm_vdt_current_data-like file: header, 16-byte entries, names, then int data."""
+    def __init__(self, path):
+        self.path = path
+        self.vals = {n: 0 for n in FIELDS}
+
+    def layout(self):
+        n = len(FIELDS)
+        names = b''.join(f.encode() + b'\0' for f in FIELDS)
+        names_off = 16 + 16 * n
+        data_off = (names_off + len(names) + 3) & ~3
+        total = data_off + 4 * (n - 1) + 8
+        return n, names, names_off, data_off, total
+
+    def write(self, new_inode=False):
+        n, names, names_off, data_off, total = self.layout()
+        b = bytearray(total)
+        struct.pack_into('<4I', b, 0, total, n, names_off + len(names), 0)
+        no, do = names_off, data_off
+        for i, f in enumerate(FIELDS):
+            if f == 'SomeBinary':
+                struct.pack_into('<4I', b, 16 + 16 * i, no, 8, 3, do)
+                do += 8
+            else:
+                struct.pack_into('<4I', b, 16 + 16 * i, no, 4, 1, do)
+                struct.pack_into('<i', b, do, self.vals[f])
+                do += 4
+            no += len(f) + 1
+        b[names_off:names_off + len(names)] = names
+        if new_inode:
+            tmp = self.path + '.new'
+            open(tmp, 'wb').write(b)
+            os.replace(tmp, self.path)
+        elif os.path.exists(self.path):
+            with open(self.path, 'r+b') as fh:   # in place, like the writer (same inode, same mapping)
+                fh.write(b)
+        else:
+            open(self.path, 'wb').write(b)
+
+
+class Ws:
+    def __init__(self, port, key='dGhlIHNhbXBsZSBub25jZQ=='):
+        self.s = socket.create_connection(('127.0.0.1', port), timeout=3)
+        self.s.sendall(('GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n'
+                        f'Sec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n').encode())
+        resp = b''
+        while b'\r\n\r\n' not in resp:
+            chunk = self.s.recv(1024)
+            if not chunk:
+                break
+            resp += chunk
+        self.head, _, self.buf = resp.partition(b'\r\n\r\n')
+
+    def frame(self, timeout=3):
+        self.s.settimeout(timeout)
+        while True:
+            ready = len(self.buf) >= 2
+            if ready:
+                ln, hl = self.buf[1] & 0x7f, 2
+                if ln == 126:
+                    ready = len(self.buf) >= 4
+                    if ready:
+                        ln, hl = struct.unpack('>H', self.buf[2:4])[0], 4
+                ready = ready and len(self.buf) >= hl + ln
+            if ready:
+                op = self.buf[0] & 0x0f
+                data = self.buf[hl:hl + ln]
+                self.buf = self.buf[hl + ln:]
+                return op, data
+            try:
+                chunk = self.s.recv(4096)
+            except socket.timeout:
+                return None, b''
+            if not chunk:
+                return None, b''
+            self.buf += chunk
+
+    def json(self):
+        while True:
+            op, data = self.frame()
+            if op is None:
+                return None
+            if op == 1:
+                return json.loads(data)
+
+    def latest(self):
+        """Newest data frame: read one, then drain whatever else is already queued."""
+        last = self.json()
+        while True:
+            op, data = self.frame(timeout=0.02)
+            if op is None:
+                return last
+            if op == 1:
+                last = json.loads(data)
+
+    def send_text(self, text, op=1):
+        p = text.encode(); mask = b'\x01\x02\x03\x04'
+        self.s.sendall(bytes([0x80 | op, 0x80 | len(p)]) + mask + bytes(c ^ mask[i % 4] for i, c in enumerate(p)))
+
+
+def wait_for(ws, pred, secs=4.0):
+    end = time.time() + secs
+    last = None
+    while time.time() < end:
+        last = ws.json()
+        if last is not None and pred(last):
+            return last
+    return last
+
+
+def main():
+    tmp = tempfile.mkdtemp(prefix='cmumeters-test-')
+    exe = os.path.join(tmp, 'cmumetersd')
+    extra = os.environ.get('METERS_CFLAGS', '').split()   # e.g. -g -fsanitize=address,undefined
+    subprocess.check_call(['gcc', '-std=gnu99', '-O2', '-Wall', '-Wextra', '-Werror'] + extra + ['-o', exe,
+                           os.path.join(REPO, 'meters/daemon/cmumetersd.c'), '-lm'])
+    shm = os.path.join(tmp, 'smdb')
+    log = os.path.join(tmp, 'logs', 'meters.txt'); state = os.path.join(tmp, 'meters', 'state.txt')   # folders not created here
+    s = socket.socket(); s.bind(('127.0.0.1', 0)); port = s.getsockname()[1]; s.close()
+    d = subprocess.Popen([exe, '--shm', shm, '--port', str(port), '--log', log, '--state', state, '--period-ms', '50'])
+    try:
+        time.sleep(0.3)
+        ws = Ws(port)
+        check(b'101 Switching Protocols' in ws.head, 'handshake 101')
+        # RFC 6455 sample key -> sample accept
+        check(b's3pPLMBiTxaQ9kYGzzhZRbK+xOo=' in ws.head, 'Sec-WebSocket-Accept is the RFC 6455 sample value')
+        j = ws.json()
+        check(j is not None and j['smdb'] == 0 and j['v'] is None and j['live'] == 0, 'no SMDB: smdb 0, values null')
+
+        db = Smdb(shm)
+        db.vals.update({'VehicleSpeed': 6421, 'EngineSpeed': 1725, 'YawRate': 2047 + 265, 'AccelPedalPosition': 123,
+                        'BrakePressure': 152, 'EngClnt_Te_Actl': 128, 'DR_IntakeAirTemp': 70, 'Out-CarTemperature': 0,
+                        'LongitudinalAccelerometer': 4000})
+        db.write()
+        j = wait_for(ws, lambda j: j['smdb'] == 1 and j['live'] == 1)
+        check(j and j['smdb'] == 1, 'SMDB mapped within the retry period')
+        check(j and abs(j['v'] - 64.21) < 1e-6, f'speed raw 6421 -> 64.21 km/h ({j and j["v"]})')
+        check(j and j['rpm'] == 3450, f'rpm raw 1725 -> 3450 ({j and j["rpm"]})')
+        check(j and j['gear'] == 3, f'64.21 km/h at 3450 rpm -> gear 3 ({j and j["gear"]})')
+        check(j and abs(j['ay'] - (64.21 / 3.6) * (10 * 3.141592653589793 / 180) / 9.80665) < 0.002,
+              f'yaw +10 deg/s -> centripetal ay ({j and j["ay"]})')
+        check(j and j['ct'] == 88 and j['it'] == 30 and j['ot'] is None, 'temperatures raw-40, raw 0 -> null')
+        check(j and abs(j['thr'] - 12.3) < 1e-6, 'throttle 0.1 %/count (assumed scale)')
+        check(j and j['brk'] == 0.0, 'brake at rest -> 0 %')
+        check(j and j['volt'] is None, 'voltage not implemented -> null')
+
+        # values frozen for more than 1.5 s -> not live, motion values null
+        j = wait_for(ws, lambda j: j['live'] == 0, 3.5)
+        check(j and j['live'] == 0 and j['v'] is None and j['rpm'] is None and j['ct'] == 88,
+              'frozen motion values -> live 0, motion null, temperature kept for a while')
+        j = wait_for(ws, lambda j: j['ct'] is None, 6)
+        check(j and j['ct'] is None and j['it'] is None, 'feed stopped for 5 s -> temperatures null too')
+
+        # acceleration from the speed slope: +2 km/h every 100 ms = 20 km/h/s = 0.57 g
+        v = 5000
+        last = None
+        for _ in range(20):
+            v += 200; db.vals['VehicleSpeed'] = v; db.vals['EngineSpeed'] += 7; db.write()
+            time.sleep(0.1)
+            last = ws.latest()
+        check(last and last['live'] == 1 and 0.4 < last['ax'] < 0.7, f'accelerating -> ax about +0.57 g ({last and last["ax"]})')
+        # braking with pressure: deceleration and brake percent
+        for _ in range(20):
+            v -= 200; db.vals['VehicleSpeed'] = v; db.vals['BrakePressure'] = 352; db.vals['EngineSpeed'] -= 7; db.write()
+            time.sleep(0.1)
+            last = ws.latest()
+        check(last and last['ax'] < -0.4, f'braking -> ax negative ({last and last["ax"]})')
+        check(last and 30 < last['brk'] <= 100, f'brake 200 counts above rest -> a percentage ({last and last["brk"]})')
+        # constant speed: slope settles to 0
+        for _ in range(12):
+            db.vals['EngineSpeed'] += 1 if _ % 2 else -1; db.vals['BrakePressure'] = 152; db.write()
+            time.sleep(0.1)
+            last = ws.latest()
+        check(last and abs(last['ax']) < 0.1, f'constant speed -> ax near 0 ({last and last["ax"]})')
+
+        # pedal held while stopped stays a brake reading (the released level is not learned upwards)
+        db.vals['VehicleSpeed'] = 0
+        for _ in range(40):
+            db.vals['BrakePressure'] = 252; db.vals['EngineSpeed'] += 1 if _ % 2 else -1; db.write()
+            time.sleep(0.1)
+            last = ws.latest()
+        check(last and last['brk'] > 10, f'brake held at a stop keeps its percentage ({last and last["brk"]})')
+        db.vals['BrakePressure'] = 152; db.write()
+        # ping on a connection the peer has already closed: the daemon must survive
+        z = Ws(port, key='BBBBBBBBBBBBBBBBBBBBBB==')
+        p = b'zz'; mask = b'\x01\x02\x03\x04'
+        z.s.sendall(bytes([0x89, 0x80 | len(p)]) + mask + bytes(c ^ mask[i % 4] for i, c in enumerate(p)) * 1)
+        z.s.close()
+        time.sleep(0.3)
+        check(d.poll() is None, 'ping from a closed peer does not crash the daemon')
+        # one small step after a constant stretch is still seen as acceleration
+        for _ in range(8):
+            db.vals['EngineSpeed'] += 1 if _ % 2 else -1; db.write(); time.sleep(0.1)
+        db.vals['VehicleSpeed'] += 35; db.write()   # +0.35 km/h in one update
+        peak = 0
+        for _ in range(6):
+            time.sleep(0.05)
+            j = ws.latest()
+            if j and j['ax'] is not None:
+                peak = max(peak, j['ax'])
+        check(peak > 0.005, f'a single small speed step shows as acceleration ({peak})')
+        # page report is logged
+        ws.send_text('{"fps":27.5,"page":"DRIVE"}')
+        time.sleep(0.3)
+        check('page {"fps":27.5,"page":"DRIVE"}' in open(log).read(), 'page text frame logged')
+        # ping -> pong
+        ws.send_text('hi', op=9)
+        op = None
+        for _ in range(200):
+            op, data = ws.frame()
+            if op == 10:
+                break
+        check(op == 10, 'ping answered with pong')
+
+        # re-created database (new inode) is re-mapped with new values
+        db.vals['VehicleSpeed'] = 1234; db.vals['EngineSpeed'] += 3; db.write(new_inode=True)
+        j = wait_for(ws, lambda j: j['v'] is not None and abs(j['v'] - 12.34) < 1e-6, 5)
+        check(j and abs(j['v'] - 12.34) < 1e-6, 'database re-created -> re-mapped')
+
+        # bad handshake is closed; a fourth client is refused
+        b = socket.create_connection(('127.0.0.1', port), timeout=2)
+        b.sendall(b'GET / HTTP/1.1\r\nHost: x\r\n\r\n')
+        try:
+            got = b.recv(100)
+        except socket.timeout:
+            got = b'timeout'
+        check(got == b'', 'request without a key is closed')
+        b.close()
+        extra = [Ws(port, key='AAAAAAAAAAAAAAAAAAAAAA==') for _ in range(2)]
+        fourth = socket.create_connection(('127.0.0.1', port), timeout=2)
+        try:
+            got = fourth.recv(10)
+        except socket.timeout:
+            got = b'timeout'
+        check(got == b'', 'connection beyond three clients is refused')
+        for e in extra:
+            e.s.close()
+        # idle connections that never send a handshake do not block a dashboard
+        idle = [socket.create_connection(('127.0.0.1', port), timeout=2) for _ in range(3)]
+        late = Ws(port, key='FFFFFFFFFFFFFFFFFFFFFF==')
+        check(b'101 Switching Protocols' in late.head, 'a dashboard gets a slot despite idle sockets')
+        late.s.close()
+        time.sleep(3.3)
+        closed = 0
+        for sk in idle:
+            try:
+                closed += sk.recv(10) == b''   # EOF only; a timeout means it was not closed
+            except ConnectionResetError:
+                closed += 1
+            except socket.timeout:
+                pass
+            sk.close()
+        check(closed == 3, f'unfinished handshakes expire ({closed}/3)')
+        ws.send_text('', op=8)
+        op = 1
+        while op == 1:
+            op, _ = ws.frame()
+        check(op == 8, 'close frame answered')
+        # file truncated in place under the mapping: no SIGBUS crash, values become null
+        with open(shm, 'r+b') as fh:
+            fh.truncate(16)
+        j = wait_for(ws2_pre := Ws(port, key='CCCCCCCCCCCCCCCCCCCCCC=='), lambda j: j['smdb'] == 0, 5)
+        check(d.poll() is None and j and j['smdb'] == 0, 'truncated database: no crash, unmapped')
+        ws2_pre.s.close()
+        # header first, entries later (same inode): mapped once the entries are there
+        db.write(new_inode=True)
+        with open(shm, 'r+b') as fh:
+            hdr = fh.read(8); fh.seek(0); fh.write(hdr + bytes(os.path.getsize(shm) - 8))
+        time.sleep(1.5)
+        db.vals['EngineSpeed'] += 5; db.write()
+        ws3 = Ws(port, key='DDDDDDDDDDDDDDDDDDDDDD==')
+        j = wait_for(ws3, lambda j: j['smdb'] == 1 and j['v'] is not None, 5)
+        check(j and j['smdb'] == 1, 'entries filled after the header -> mapped on retry')
+        # speed and rpm entries present but the rest not yet: filled in later without a restart
+        FIELDS_LATE = ('EngClnt_Te_Actl', 'YawRate')
+        b = bytearray(open(shm, 'rb').read())
+        n = struct.unpack_from('<I', b, 4)[0]
+        for i in range(n):
+            no = struct.unpack_from('<I', b, 16 + 16 * i)[0]
+            name = bytes(b[no:b.index(0, no)]).decode()
+            if name in FIELDS_LATE:
+                struct.pack_into('<I', b, 16 + 16 * i + 8, 0)   # type 0: not usable yet
+        open(shm + '.p', 'wb').write(b); os.replace(shm + '.p', shm)
+        ws4 = Ws(port, key='EEEEEEEEEEEEEEEEEEEEEE==')
+        j = wait_for(ws4, lambda j: j['smdb'] == 1 and j['v'] is not None and j['ct'] is None, 6)
+        check(j and j['ct'] is None and j['v'] is not None, 'coolant entry not ready -> null, speed shown')
+        db.vals['EngineSpeed'] += 5; db.write()   # same inode, entries complete
+        j = wait_for(ws4, lambda j: j['ct'] is not None, 6)
+        check(j and j['ct'] == 88, 'late entries found without a restart')
+        ws4.s.close()
+        ws3.s.close()
+        # corrupt header -> not mapped (values null, no crash)
+        open(shm + '.bad', 'wb').write(b'\xff' * 64)
+        os.replace(shm + '.bad', shm)
+        ws2 = Ws(port)
+        j = wait_for(ws2, lambda j: j['smdb'] == 0, 5)
+        check(j and j['smdb'] == 0 and j['v'] is None, 'corrupt database is refused')
+        check(d.poll() is None, 'daemon still running')
+    finally:
+        d.terminate()
+        try:
+            d.wait(3)
+        except subprocess.TimeoutExpired:
+            d.kill()
+    check(d.returncode == 0, f'clean exit on SIGTERM (rc={d.returncode})')
+    check(os.path.exists(state) and 'k_rpm_per_kmh' in open(state).read(), 'learned factors saved')
+    print(f'{fails} failed')
+    sys.exit(1 if fails else 0)
+
+
+if __name__ == '__main__':
+    main()

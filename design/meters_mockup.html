@@ -82,6 +82,7 @@ button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
   <ul class="notes">
     <li>위쪽 전체 폭 회전수 막대: 0~8,000, ND2 레드라인 7,500. 7,000부터 주황, 7,500부터 빨강. 레드라인 값은 설정으로 바꿉니다.</li>
     <li>숫자 회전수는 50 단위로 반올림하고 초당 4번만 바꿉니다.</li>
+    <li>가속 페달 아래에 브레이크 막대와 %를 둡니다. 차가 보내는 브레이크 압력은 단위 없는 값이라, %는 강한 제동(약 1 g)을 100으로 잡은 상대값입니다(실차 보정 필요).</li>
     <li>예시로 흡기 온도를 <code>--</code>로 그렸습니다. 새 값이 5초 넘게 없을 때 이렇게 보입니다.</li>
   </ul>
 </section>
@@ -216,10 +217,12 @@ button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
       t(270, 390, "4", 220, C.ink, "middle", 700) + t(270, 420, "GEAR", 15, C.dim, "middle") +
       '<rect x="470" y="190" width="300" height="22" fill="' + C.line + '" rx="3"/><rect x="470" y="190" width="282" height="22" fill="' + C.thr + '" rx="3"/>' +
       t(470, 182, "THROTTLE", 15, C.dim) + t(770, 182, "94 %", 15, C.ink, "end") +
-      t(470, 262, "LOAD", 15, C.dim) + t(470, 298, "88 %", 36, C.ink) +
-      t(640, 262, "INTAKE", 15, C.dim) + t(640, 298, "--", 36, C.dim) +
-      t(470, 352, "SPEED", 15, C.dim) + t(470, 388, "118", 36, C.ink) +
-      t(640, 352, "COOLANT", 15, C.dim) + t(640, 388, "92 °C", 36, C.ink) + dots(1);
+      '<rect x="470" y="248" width="300" height="22" fill="' + C.line + '" rx="3"/>' +
+      t(470, 240, "BRAKE", 15, C.dim) + t(770, 240, "0 %", 15, C.ink, "end") +
+      t(470, 312, "LOAD", 15, C.dim) + t(470, 348, "88 %", 36, C.ink) +
+      t(640, 312, "INTAKE", 15, C.dim) + t(640, 348, "--", 36, C.dim) +
+      t(470, 392, "SPEED", 15, C.dim) + t(470, 428, "118", 36, C.ink) +
+      t(640, 392, "COOLANT", 15, C.dim) + t(640, 428, "92 °C", 36, C.ink) + dots(1);
   }
   function vitals() {
     var x0 = 24, w = 752, lo = 20, hi = 120;

@@ -333,14 +333,51 @@ CmuMetersTmplt.prototype._dots = function ()
     }
 };
 
+// colour of a lit rpm segment: cool green low, white in the middle, amber to red at the top
+var CMU_RPM_STOPS = [[0, [60, 127, 108]], [4500, [232, 236, 234]], [6200, [240, 210, 122]],
+                     [7000, [240, 163, 58]], [7500, [229, 72, 59]], [8000, [229, 72, 59]]];
+
+function cmuRpmColor(rpm)
+{
+    var i, a, b, f;
+    for (i = 1; i < CMU_RPM_STOPS.length; i++) {
+        a = CMU_RPM_STOPS[i - 1]; b = CMU_RPM_STOPS[i];
+        if (rpm <= b[0]) {
+            f = (rpm - a[0]) / (b[0] - a[0]);
+            return "rgb(" + Math.round(a[1][0] + (b[1][0] - a[1][0]) * f) + "," + Math.round(a[1][1] + (b[1][1] - a[1][1]) * f) +
+                   "," + Math.round(a[1][2] + (b[1][2] - a[1][2]) * f) + ")";
+        }
+    }
+    return "rgb(229,72,59)";
+}
+
 CmuMetersTmplt.prototype._rpmBar = function (y, h, rpm, segs)
 {
     var C = CMUMETERS.C, i, w = 752 / segs;
+    if (!this._rpmCols || this._rpmCols.length !== segs) {   // colours per segment, computed once
+        this._rpmCols = [];
+        for (i = 0; i < segs; i++) { this._rpmCols.push(cmuRpmColor((i + 0.5) / segs * CMUMETERS.RPM_MAX)); }
+    }
     for (i = 0; i < segs; i++) {
         var lo = i / segs * CMUMETERS.RPM_MAX;
-        var col = lo >= CMUMETERS.RPM_RED ? C.crit : lo >= CMUMETERS.RPM_WARN ? C.warn : C.ink;
-        this._rect(24 + i * w + 1, y, w - 3, h, (rpm !== null && lo < rpm) ? col : C.line);
+        var off = lo >= CMUMETERS.RPM_RED ? "#3a2422" : C.line;   // the red zone stays visible when unlit
+        this._rect(24 + i * w + 1, y, w - 3, h, (rpm !== null && lo < rpm) ? this._rpmCols[i] : off);
     }
+};
+
+CmuMetersTmplt.prototype._rpmScale = function (y)   // ticks every 500 rpm, numbers every 1000
+{
+    var C = CMUMETERS.C, k, x;
+    for (k = 0; k <= CMUMETERS.RPM_MAX; k += 500) {
+        x = 24 + k / CMUMETERS.RPM_MAX * 752;
+        var major = k % 1000 === 0;
+        this._rect(Math.round(x) - 1, y, 2, major ? 9 : 5, k >= CMUMETERS.RPM_RED ? C.crit : C.dim);
+        if (major) {
+            this._text(x, y + 28, String(k / 1000), 16, k >= CMUMETERS.RPM_RED ? C.crit : C.dim,
+                       k === 0 ? "left" : (k === CMUMETERS.RPM_MAX ? "right" : "center"));
+        }
+    }
+    this._text(776, y + 48, "\u00d71000 rpm", 12, C.dim, "right");
 };
 
 CmuMetersTmplt.prototype._coolChip = function ()
@@ -408,7 +445,7 @@ CmuMetersTmplt.prototype._drawEngine = function ()
     this._text(24, 36, "ENGINE", 18, C.dim);
     this._coolChip();
     this._rpmBar(56, 64, s.rpm, 40);
-    this._text(24, 146, "0", 14, C.dim); this._text(400, 146, "4000", 14, C.dim, "center"); this._text(776, 146, "8000", 14, C.dim, "right");
+    this._rpmScale(122);
     this._text(24, 200, "RPM", 15, C.dim);
     this._text(24, 250, cmuFmt(d.rpm, 0), 48, d.rpm === null ? C.dim : C.ink, "left", true);
     this._text(270, 390, d.gear ? String(d.gear) : "-", 220, d.gear ? C.ink : C.dim, "center", true);

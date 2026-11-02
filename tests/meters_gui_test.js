@@ -196,6 +196,11 @@ function el() {
   check(t.handleControllerEvent('cw') === 'consumed', 'rotate is consumed');
   calls.fillText.length = 0; feed(full); advance(300);
   check(calls.fillText.indexOf('ENGINE') >= 0 && calls.fillText.indexOf('7,250') >= 0, 'ENGINE page with rpm 7,250');
+  check(['0', '1', '2', '3', '4', '5', '6', '7', '8'].every((k) => calls.fillText.indexOf(k) >= 0) && calls.fillText.indexOf('\u00d71000 rpm') >= 0,
+        'ENGINE rpm scale: a number every 1000');
+  const rc = vm.runInContext('[cmuRpmColor(0), cmuRpmColor(4500), cmuRpmColor(7000), cmuRpmColor(8000)]', ctx);
+  check(rc[0] !== rc[1] && rc[1] === 'rgb(232,236,234)' && rc[2] === 'rgb(240,163,58)' && rc[3] === 'rgb(229,72,59)',
+        'rpm bar colour runs green, white, amber, red');
   check(calls.fillText.indexOf('94 %') >= 0 && calls.fillText.indexOf('12 %') >= 0, 'throttle and brake percentages');
   t.handleControllerEvent('cw');
   calls.fillText.length = 0; feed(full); advance(300);

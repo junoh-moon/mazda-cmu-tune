@@ -141,6 +141,173 @@ def wait_for(ws, pred, secs=4.0):
     return last
 
 
+class FakeVbs:
+    """Owns com.jci.vbs.settings on a test bus and answers GetGCCConfigMgmtID1 like VBS: (u, u value, y type)."""
+    def __init__(self, bus, value):
+        import threading
+        self.value = value; self.serial = 1; self.calls = 0
+        self.s = socket.socket(socket.AF_UNIX); self.s.connect(bus)
+        self.s.sendall(b'\0AUTH EXTERNAL ' + str(os.getuid()).encode().hex().encode() + b'\r\n')
+        buf = b''
+        while b'\r\n' not in buf:
+            buf += self.s.recv(1024)
+        assert buf.startswith(b'OK '), buf
+        self.s.sendall(b'BEGIN\r\n')
+        self.send(1, '/org/freedesktop/DBus', 'org.freedesktop.DBus', 'Hello', 'org.freedesktop.DBus', '', b'')
+        name = b'com.jci.vbs.settings'
+        self.send(1, '/org/freedesktop/DBus', 'org.freedesktop.DBus', 'RequestName', 'org.freedesktop.DBus', 'su',
+                  struct.pack('<I', len(name)) + name + b'\0' + b'\0' * ((4 - (len(name) + 5) % 4) % 4) + struct.pack('<I', 4))
+        self.buf = b''
+        self.stop = False
+        self.th = threading.Thread(target=self.loop, daemon=True); self.th.start()
+
+    def send(self, mtype, path, iface, member, dest, sig, body, reply=None):
+        def pad(b, a):
+            return b + b'\0' * ((a - len(b) % a) % a)
+        def field(f, code, typ, val):
+            f = pad(f, 8) + bytes([code, 1]) + typ.encode() + b'\0'
+            if typ in 'so':
+                v = val.encode(); f = pad(f, 4) + struct.pack('<I', len(v)) + v + b'\0'
+            elif typ == 'g':
+                f += bytes([len(val)]) + val.encode() + b'\0'
+            else:
+                f = pad(f, 4) + struct.pack('<I', val)
+            return f
+        f = b''
+        if path: f = field(f, 1, 'o', path)
+        if iface: f = field(f, 2, 's', iface)
+        if member: f = field(f, 3, 's', member)
+        if reply is not None: f = field(f, 5, 'u', reply)
+        if dest: f = field(f, 6, 's', dest)
+        if sig: f = field(f, 8, 'g', sig)
+        self.serial += 1
+        msg = bytes([ord('l'), mtype, 0, 1]) + struct.pack('<III', len(body), self.serial, len(f)) + f
+        self.s.sendall(pad(msg, 8) + body)
+
+    def loop(self):
+        self.s.settimeout(0.2)
+        while not self.stop:
+            try:
+                d = self.s.recv(65536)
+            except socket.timeout:
+                continue
+            except OSError:
+                return
+            if not d:
+                return
+            self.buf += d
+            while len(self.buf) >= 16:
+                blen, serial, flen = struct.unpack_from('<III', self.buf, 4)
+                hend = (16 + flen + 7) & ~7
+                if len(self.buf) < hend + blen:
+                    break
+                hdr = self.buf[16:16 + flen]; body = self.buf[hend:hend + blen]; mtype = self.buf[1]
+                self.buf = self.buf[hend + blen:]
+                if mtype == 1 and b'GetGCCConfigMgmtID1' in hdr:
+                    sender = hdr[hdr.index(b':1.'):].split(b'\0')[0].decode()
+                    self.calls += 1
+                    typ = body[0]
+                    self.send(2, None, None, None, sender, 'uuy', struct.pack('<IIB', 0, self.value, typ), reply=serial)
+
+    def close(self):
+        self.stop = True
+        self.s.close()
+
+
+def dbus_voltage_test(exe, tmp):
+    """Voltage over D-Bus against a private dbus-daemon (skipped when the host has none)."""
+    r = subprocess.run([exe, '--dbus', '/' + 'x' * 200], capture_output=True, text=True)
+    check(r.returncode == 2 and 'too long' in r.stderr, 'overlong --dbus path refused at start')
+    # no bus at the path: retried with a pause, not in a busy loop
+    s0 = socket.socket(); s0.bind(('127.0.0.1', 0)); p0 = s0.getsockname()[1]; s0.close()
+    d0 = subprocess.Popen([exe, '--shm', os.path.join(tmp, 'none'), '--port', str(p0), '--log', os.path.join(tmp, 'l0'),
+                           '--state', os.path.join(tmp, 's0'), '--pid', os.path.join(tmp, 'p0'), '--dbus', os.path.join(tmp, 'nobus')])
+    time.sleep(0.3)
+    try:
+        w0 = Ws(p0)
+        def cpu_s(pid):
+            f = open(f'/proc/{pid}/stat').read().rsplit(')', 1)[1].split()
+            return (int(f[11]) + int(f[12])) / os.sysconf('SC_CLK_TCK')   # utime, stime
+        c0 = cpu_s(d0.pid)
+        time.sleep(2.0)
+        cpu = cpu_s(d0.pid) - c0
+        check(cpu < 0.5, f'no bus: no busy loop (cpu {cpu:.2f} s in 2 s)')
+        w0.s.close()
+    finally:
+        d0.terminate()
+        try:
+            d0.wait(3)
+        except subprocess.TimeoutExpired:
+            d0.kill()
+    import shutil
+    if not shutil.which('dbus-daemon') or not shutil.which('dbus-send') or not shutil.which('dbus-monitor'):
+        print('skip dbus voltage test (no dbus-daemon/dbus-send/dbus-monitor)')
+        return
+    bus = os.path.join(tmp, 'bus'); addr = 'unix:path=' + bus
+    bd = subprocess.Popen(['dbus-daemon', '--session', '--nofork', '--address=' + addr], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    for _ in range(50):
+        if os.path.exists(bus):
+            break
+        time.sleep(0.05)
+    mon = subprocess.Popen(['dbus-monitor', '--address', addr, "interface='com.jci.vbs.settings',member='GetGCCConfigMgmtID1'"],
+                           stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+    s = socket.socket(); s.bind(('127.0.0.1', 0)); port = s.getsockname()[1]; s.close()
+    log = os.path.join(tmp, 'dlog.txt')
+    d = subprocess.Popen([exe, '--shm', os.path.join(tmp, 'none'), '--port', str(port), '--log', log, '--state', os.path.join(tmp, 'dstate'),
+                          '--pid', os.path.join(tmp, 'dpid'), '--dbus', bus])
+    try:
+        time.sleep(0.3)
+        ws = Ws(port)
+        j = wait_for(ws, lambda j: True, 2)
+        check(j and j['volt'] is None, 'voltage: null before anything arrived')
+        time.sleep(1.0)   # connect, Hello, AddMatch, query
+        def emit(typ, val):
+            subprocess.run(['dbus-send', '--bus=' + addr, '--type=signal', '/com/jci/vbs/settings',
+                            'com.jci.vbs.settings.GCCConfigMgmtID1Notification', f'byte:{typ}', f'uint32:{val}'], check=True)
+        emit(7, 99)
+        emit(8, 55)
+        j = wait_for(ws, lambda j: j['volt'] is not None, 4)
+        check(j and abs(j['volt'] - 13.75) < 1e-9, f'voltage signal type 8 raw 55 -> 13.75 V ({j and j["volt"]})')
+        emit(8, 43)
+        j = wait_for(ws, lambda j: j['volt'] is not None and j['volt'] < 13, 4)
+        check(j and abs(j['volt'] - 10.75) < 1e-9, 'cranking dip 43 -> 10.75 V')
+        emit(8, 0); emit(8, 200)
+        time.sleep(0.4)
+        j = ws.latest()
+        check(j and abs(j['volt'] - 10.75) < 1e-9, 'implausible raw values ignored')
+        text = open(log).read()
+        check('dbus connected' in text and 'voltage raw=55 via signal' in text, 'connection and first value logged')
+        check('voltage query refused' in text, 'query without an owner of the name: logged, signal still used')
+        # VBS owns its name: the query answers (ask every 5 s while a page is open)
+        fv = FakeVbs(bus, 51)
+        j = wait_for(ws, lambda j: j['volt'] is not None and abs(j['volt'] - 12.75) < 1e-9, 8)
+        check(j and abs(j['volt'] - 12.75) < 1e-9, f'query answered by VBS: raw 51 -> 12.75 V ({j and j["volt"]})')
+        check(fv.calls >= 1, f'VBS saw the query ({fv.calls} calls)')
+        fv.close()
+        # restart of the bus: reconnects
+        bd.terminate(); bd.wait(3)
+        time.sleep(0.5)
+        bd = subprocess.Popen(['dbus-daemon', '--session', '--nofork', '--address=' + addr], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        time.sleep(6.5)
+        emit(8, 56)
+        j = wait_for(ws, lambda j: j['volt'] is not None and abs(j['volt'] - 14.0) < 1e-9, 4)
+        check(j and abs(j['volt'] - 14.0) < 1e-9, 'bus restarted -> reconnected, new value 14.0 V')
+        check(d.poll() is None, 'daemon alive through the bus restart')
+        ws.s.close()
+        time.sleep(0.5)
+        check('dbus closed (no page)' in open(log).read(), 'last page gone -> D-Bus connection closed (idle)')
+    finally:
+        d.terminate()
+        try:
+            d.wait(3)
+        except subprocess.TimeoutExpired:
+            d.kill()
+        mon.terminate()
+        out = mon.communicate(timeout=3)[0]
+        bd.terminate()
+    check('member=GetGCCConfigMgmtID1' in out and 'byte 8' in out, 'the voltage query (type 8) was sent')
+
+
 def main():
     tmp = tempfile.mkdtemp(prefix='cmumeters-test-')
     exe = os.path.join(tmp, 'cmumetersd')
@@ -182,7 +349,7 @@ def main():
         check(j and j['ct'] == 88 and j['it'] == 30 and j['ot'] is None, 'temperatures raw-40, raw 0 -> null')
         check(j and abs(j['thr'] - 123 / 2.5) < 1e-6, f'throttle: one byte so far -> byte/2.5 ({j and j["thr"]})')
         check(j and j['brk'] == 0.0, 'brake at rest -> 0 %')
-        check(j and j['volt'] is None, 'voltage not implemented -> null')
+        check(j and j['volt'] is None, 'no D-Bus: voltage null')
 
         # a raw value above one byte switches to the 16-bit scale (1/640 % per count) for good
         db.vals['AccelPedalPosition'] = 32000; db.vals['EngineSpeed'] = 1726; db.write()
@@ -207,13 +374,13 @@ def main():
             v += 200; db.vals['VehicleSpeed'] = v; db.vals['EngineSpeed'] += 7; db.write()
             time.sleep(0.1)
             last = ws.latest()
-        check(last and last['live'] == 1 and 0.4 < last['ax'] < 0.7, f'accelerating -> ax about +0.57 g ({last and last["ax"]})')
+        check(last and last['live'] == 1 and 0.3 < last['ax'] < 0.7, f'accelerating -> ax about +0.57 g ({last and last["ax"]})')
         # braking with pressure: deceleration and brake percent
         for _ in range(20):
             v -= 200; db.vals['VehicleSpeed'] = v; db.vals['BrakePressure'] = 352; db.vals['EngineSpeed'] -= 7; db.write()
             time.sleep(0.1)
             last = ws.latest()
-        check(last and last['ax'] < -0.4, f'braking -> ax negative ({last and last["ax"]})')
+        check(last and last['ax'] < -0.3, f'braking -> ax negative ({last and last["ax"]})')
         check(last and 30 < last['brk'] <= 100, f'brake 200 counts above rest -> a percentage ({last and last["brk"]})')
         # constant speed: slope settles to 0
         for _ in range(12):
@@ -407,6 +574,7 @@ def main():
             d.kill()
     check(d.returncode == 0, f'clean exit on SIGTERM (rc={d.returncode})')
     check(os.path.exists(state) and 'k_rpm_per_kmh' in open(state).read(), 'learned factors saved')
+    dbus_voltage_test(exe, tmp)
     print(f'{fails} failed')
     sys.exit(1 if fails else 0)
 

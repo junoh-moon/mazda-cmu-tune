@@ -189,6 +189,9 @@ function el() {
   t.handleControllerEvent('cw');
   calls.fillText.length = 0; feed(full); advance(300);
   check(calls.fillText.indexOf('VITALS') >= 0 && calls.fillText.indexOf('OK') >= 0, 'VITALS with coolant state OK at 92');
+  check(calls.fillText.indexOf('VOLTAGE') >= 0 && calls.fillText.indexOf('--') >= 0, 'VITALS voltage "--" without a value');
+  feed(Object.assign({}, full, { volt: 13.75 })); calls.fillText.length = 0; advance(300);
+  check(calls.fillText.indexOf('13.8 V') >= 0, 'voltage 13.75 shown as 13.8 V');
   t.handleControllerEvent('cw'); t.handleControllerEvent('cw');
   calls.fillText.length = 0; feed(full); advance(40);
   check(calls.fillText.indexOf('DRIVE') >= 0, 'four pages, then back to DRIVE');

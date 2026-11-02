@@ -205,11 +205,18 @@ jciVBS의 모듈들이 같은 값을 D-Bus 신호로도 내보냅니다. 각 모
     - 횡 G: 속도×yaw. 종 G: 속도 기울기.
     - 브레이크 %: 해제 기준값 위 카운트를 감속으로 학습한 계수로 환산합니다.
   - 공급이 멈추면 운동 값은 1.5초, 온도는 5초 뒤 null입니다.
-  - 미검증·미구현은 코드에 표시했습니다. 가속 페달 배율은 최대 raw로 고르며(1/640 %/count 또는 ÷2.5) 미검증이고, 전압은 미구현입니다.
+  - 미검증·미구현은 코드에 표시했습니다. 가속 페달 배율은 최대 raw로 고르며(1/640 %/count 또는 ÷2.5) 미검증입니다.
+- 전압(2026-11-02 추가): SMDB에 없어 순정 서비스 D-Bus에서 듣습니다.
+  - VBS 신호 `com.jci.vbs.settings.GCCConfigMgmtID1Notification(y type, u value)`의 type 8(raw×0.25 V)입니다.
+  - 순정 설정 서비스도 같은 값을 `GetGCCConfigMgmtID1(type=8)`로 조회하고 이 신호로 구독합니다. 그 구독은 D-Bus match rule 추가뿐이고 서버 등록이 없으므로, 신호는 방송입니다.
+  - 데몬에는 필요한 만큼만 D-Bus 프로토콜을 넣었습니다(EXTERNAL 인증, Hello, AddMatch, 조회 1개). 페이지가 열려 있을 때만 연결하고, 5초마다 다시 조회합니다. 15초 넘게 새 값이 없으면 null입니다.
+  - 이 차 로그 근거: 시동 전 50~52(12.5~13.0 V), 크랭킹 43(10.75 V), 주행 54~56(13.5~14.0 V).
+  - 미확인: 조회의 목적지 이름(`com.jci.vbs.settings`). 틀리면 오류를 한 번 기록하고 신호만으로 받습니다. 실차에서 신호가 몇 초마다 오는지도 미확인입니다.
+  - 순정 `settingsc`는 값 조회 도구가 아니라 설정 서비스의 자체 시험 프로그램이라(시험 값을 쓸 수 있음) 쓰지 않습니다.
 - 화면 `meters/gui/_cmumeters`
   - `cmumetersHook.js`: Applications 항목을 더하고, 순정 Drive Record(`vdt`) 이벤트로 MMUI 화면 전환을 받아 우리 앱으로 돌립니다(MZD-AIO와 같은 방식, 독립 구현).
   - `CmuMetersTmplt.js`: 시안의 4장 화면을 캔버스로 그립니다. 초당 그리기 횟수를 데몬 로그에 남깁니다.
-  - 시안과 다른 점: ENGINE의 LOAD 자리는 OUTSIDE, VITALS의 VOLTAGE 자리는 ENGINE(rpm)입니다. 배율을 확인하지 못한 값(엔진 부하)이나 아직 없는 값(전압)을 보여 주지 않기 위해서입니다.
+  - 시안과 다른 점: ENGINE의 LOAD 자리는 OUTSIDE입니다. 배율을 확인하지 못한 값(엔진 부하)을 보여 주지 않기 위해서입니다.
 - 설치
   - `systemApp.js` 레시피(menus 항목)에 훅 로더 한 줄을 더했습니다.
   - 새 항목 `meters`: `/jci/gui/apps/_cmumeters` → `/data_persist/cmu-tune/meters/gui/_cmumeters` 심볼릭 링크(manifest 종류 `link`).

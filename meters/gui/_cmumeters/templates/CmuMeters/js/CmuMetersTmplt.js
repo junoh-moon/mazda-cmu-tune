@@ -22,6 +22,7 @@ var CMUMETERS = {
     FPS_REPORT_MS: 10000,
     RPM_MAX: 8000, RPM_WARN: 7000, RPM_RED: 7500, SHIFT_AT: 7200,
     COOL_HOT_ON: 105, COOL_HOT_OFF: 102, COOL_RED: 110, COOL_OK: 80, COOL_COLD: 60,
+    VOLT_LOW: 12.0, VOLT_CRIT: 11.8,   // colour only (cranking dips below these for a moment)
     G_TRAIL_MS: 1500, G_SECTORS: 24,
     C: { bg: "#0b0d0e", ink: "#e8ecea", dim: "#7d8783", line: "#262c2e", cold: "#5aa7e0",
          warn: "#f0a33a", crit: "#e5483b", thr: "#7fcf8f" },
@@ -118,7 +119,8 @@ CmuMetersModel.prototype.step = function ()
             lon: round(self.val("ax"), 0.02),
             thr: round(self.val("thr"), 1),
             brk: round(self.val("brk"), 1),
-            ct: self.val("ct"), it: self.val("it"), ot: self.val("ot")
+            ct: self.val("ct"), it: self.val("it"), ot: self.val("ot"),
+            volt: round(self.val("volt"), 0.1)
         };
     }
 };
@@ -416,7 +418,8 @@ CmuMetersTmplt.prototype._drawVitals = function ()
     this._text(24, 368, "INTAKE", 15, C.dim); this._text(24, 410, cmuFmt(d.it, 0, " \u00b0C"), 36, d.it === null ? C.dim : C.ink, "left", true);
     this._text(214, 368, "GEAR", 15, C.dim); this._text(214, 410, d.gear ? String(d.gear) : "--", 36, d.gear ? C.ink : C.dim, "left", true);
     this._text(404, 368, "OUTSIDE", 15, C.dim); this._text(404, 410, cmuFmt(d.ot, 0, " \u00b0C"), 36, d.ot === null ? C.dim : C.ink, "left", true);
-    this._text(594, 368, "ENGINE", 15, C.dim); this._text(594, 410, cmuFmt(d.rpm, 0), 36, d.rpm === null ? C.dim : C.ink, "left", true);
+    var vcol = d.volt === null || d.volt === undefined ? C.dim : (d.volt <= CMUMETERS.VOLT_CRIT ? C.crit : (d.volt < CMUMETERS.VOLT_LOW ? C.warn : C.ink));
+    this._text(594, 368, "VOLTAGE", 15, C.dim); this._text(594, 410, cmuFmt(d.volt, 1, " V"), 36, vcol, "left", true);
 };
 
 CmuMetersTmplt.prototype._drawQuiet = function ()

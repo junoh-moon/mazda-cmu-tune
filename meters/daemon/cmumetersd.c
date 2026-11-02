@@ -4,6 +4,8 @@
  * Reads vehicle values from the stock SMDB shared memory "vdm_vdt_current_data" and serves them to
  * the dashboard page (Opera) over a WebSocket on 127.0.0.1.
  *
+ * Battery voltage is not in the SMDB: it is listened to on the service D-Bus (see "battery voltage").
+ *
  * Safety rules (see PHASE2_KO.md):
  *   - The SMDB is only mapped read-only. Its POSIX semaphore is never opened or taken: a reader that
  *     dies while holding it blocks the VDT writer and the Service Manager resets the unit (mazda-aa-dr
@@ -17,7 +19,8 @@
  *   { u32 name_offset, u32 size, u32 type (1 = int, 3 = binary), u32 data_offset }.
  * Entries are looked up by name; nothing depends on fixed offsets.
  *
- * Usage: cmumetersd [--shm PATH] [--port N] [--log PATH] [--state PATH] [--pid PATH] [--period-ms N]
+ * Usage: cmumetersd [--shm PATH] [--port N] [--log PATH] [--state PATH] [--pid PATH] [--dbus SOCKET]
+ *                   [--period-ms N]
  */
 #define _GNU_SOURCE
 #include <arpa/inet.h>
@@ -36,6 +39,7 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
+#include <sys/un.h>
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
@@ -291,6 +295,223 @@ static int smdb_read(int f, int32_t *v)
     return 1;
 }
 
+/* ---------- battery voltage from the stock VBS (minimal D-Bus client) ----------
+ * The voltage is not in the SMDB. The stock settings service gets it from VBS as
+ * com.jci.vbs.settings GCCConfigMgmtID1 type 8 (raw x 0.25 V; this car: about 50 with the engine
+ * off, 43 while cranking, 54-56 running). VBS broadcasts the signal GCCConfigMgmtID1Notification
+ * (y type, u value): the stock subscription is only a match rule, so listening is enough. The
+ * method GetGCCConfigMgmtID1(y type, u userInfo) -> (u, u value, y type) gives the current value;
+ * it is asked once after connecting and every 5 s while a page is open. Only what is needed of
+ * the D-Bus wire protocol is implemented (EXTERNAL auth, Hello, AddMatch, one call, two message
+ * shapes); anything unexpected drops the connection and it is tried again later. Nothing here
+ * waits on another process. */
+#define VOLT_PER_COUNT 0.25
+#define VOLT_TYPE 8
+#define VOLT_STALE_MS 15000
+#define DB_RX_MAX 65536
+
+static const char *g_dbus_path = "/tmp/dbus_service_socket";
+static int g_db_fd = -1, g_db_running;       /* running: authenticated, Hello sent */
+static unsigned char g_db_rx[DB_RX_MAX];
+static size_t g_db_rxn;
+static uint32_t g_db_serial = 1, g_get_serial;
+static uint64_t g_db_next_try, g_db_next_get, g_volt_at;
+static double g_volt;
+static int g_volt_logged, g_get_err_logged;
+
+static void db_close(const char *why)
+{
+    if (g_db_fd >= 0) { close(g_db_fd); logf_("dbus closed (%s)", why); }
+    g_db_fd = -1; g_db_running = 0; g_db_rxn = 0;
+    g_db_next_try = now_ms() + 5000;
+}
+
+/* --- marshalling (little endian) --- */
+typedef struct { unsigned char b[1024]; size_t n; int bad; } mbuf_t;
+static void mb_pad(mbuf_t *m, size_t a) { while (m->n % a) { if (m->n >= sizeof m->b) { m->bad = 1; return; } m->b[m->n++] = 0; } }
+static void mb_put(mbuf_t *m, const void *p, size_t len)
+{
+    if (!len) return;
+    if (m->n + len > sizeof m->b) { m->bad = 1; return; }
+    memcpy(m->b + m->n, p, len); m->n += len;
+}
+static void mb_u32(mbuf_t *m, uint32_t v) { unsigned char x[4]; mb_pad(m, 4); x[0] = (unsigned char)v; x[1] = (unsigned char)(v >> 8); x[2] = (unsigned char)(v >> 16); x[3] = (unsigned char)(v >> 24); mb_put(m, x, 4); }
+static void mb_str(mbuf_t *m, const char *s) { size_t l = strlen(s); mb_u32(m, (uint32_t)l); mb_put(m, s, l + 1); }
+static void mb_sig(mbuf_t *m, const char *s) { unsigned char l = (unsigned char)strlen(s); mb_put(m, &l, 1); mb_put(m, s, (size_t)l + 1); }
+static void mb_field(mbuf_t *m, unsigned char code, char type, const char *v)
+{
+    char sig[2] = {type, 0};
+    mb_pad(m, 8); mb_put(m, &code, 1); mb_sig(m, sig);
+    if (type == 'g') mb_sig(m, v); else mb_str(m, v);
+}
+
+/* method call; body (already marshalled, starting 8-aligned) of signature sig */
+static uint32_t db_call(const char *dest, const char *path, const char *iface, const char *member,
+                        const char *sig, const unsigned char *body, size_t blen)
+{
+    mbuf_t m;
+    size_t fl_at, fl_start;
+    uint32_t serial = g_db_serial++;
+    m.n = 0; m.bad = 0;
+    { unsigned char h[4] = {'l', 1 /* method call */, 0, 1}; mb_put(&m, h, 4); }
+    mb_u32(&m, (uint32_t)blen);
+    mb_u32(&m, serial);
+    fl_at = m.n; mb_u32(&m, 0); fl_start = m.n;
+    mb_field(&m, 1, 'o', path);
+    if (iface) mb_field(&m, 2, 's', iface);
+    mb_field(&m, 3, 's', member);
+    mb_field(&m, 6, 's', dest);
+    if (sig && *sig) mb_field(&m, 8, 'g', sig);
+    {
+        uint32_t fl = (uint32_t)(m.n - fl_start);
+        m.b[fl_at] = (unsigned char)fl; m.b[fl_at + 1] = (unsigned char)(fl >> 8);
+        m.b[fl_at + 2] = (unsigned char)(fl >> 16); m.b[fl_at + 3] = (unsigned char)(fl >> 24);
+    }
+    mb_pad(&m, 8);
+    mb_put(&m, body, blen);
+    if (m.bad || send(g_db_fd, m.b, m.n, MSG_NOSIGNAL | MSG_DONTWAIT) != (ssize_t)m.n) { db_close("send"); return 0; }
+    return serial;
+}
+
+static void db_ask_voltage(void)
+{
+    unsigned char body[8] = {VOLT_TYPE, 0, 0, 0, 0, 0, 0, 0};   /* y type, (pad), u userInfoIn = 0 */
+    g_get_serial = db_call("com.jci.vbs.settings", "/com/jci/vbs/settings", "com.jci.vbs.settings",
+                           "GetGCCConfigMgmtID1", "yu", body, sizeof body);
+}
+
+static void db_connect(void)
+{
+    struct sockaddr_un a;
+    char auth[64], uid[24];
+    size_t i, n;
+    int fd;
+    g_db_next_try = now_ms() + 5000;   /* every failure below waits before the next attempt */
+    if (strlen(g_dbus_path) >= sizeof a.sun_path) return;
+    /* nonblocking from the start: a full listen backlog makes connect() fail at once (EAGAIN) instead
+     * of stalling the only event loop; it is simply tried again later */
+    fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+    if (fd < 0) return;
+    memset(&a, 0, sizeof a);
+    a.sun_family = AF_UNIX;
+    strcpy(a.sun_path, g_dbus_path);
+    if (connect(fd, (struct sockaddr *)&a, sizeof a) != 0) { close(fd); return; }
+    snprintf(uid, sizeof uid, "%u", (unsigned)getuid());
+    n = (size_t)snprintf(auth, sizeof auth, "%cAUTH EXTERNAL ", 0);
+    for (i = 0; uid[i] && n + 3 < sizeof auth; i++) n += (size_t)snprintf(auth + n, sizeof auth - n, "%02x", (unsigned char)uid[i]);
+    n += (size_t)snprintf(auth + n, sizeof auth - n, "\r\n");
+    if (send(fd, auth, n, MSG_NOSIGNAL | MSG_DONTWAIT) != (ssize_t)n) { close(fd); return; }
+    g_db_fd = fd; g_db_running = 0; g_db_rxn = 0;
+}
+
+static uint32_t rd_u32e(const unsigned char *p, int be)
+{
+    return be ? ((uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3])
+              : ((uint32_t)p[3] << 24 | (uint32_t)p[2] << 16 | (uint32_t)p[1] << 8 | p[0]);
+}
+
+static void set_volt(uint32_t raw, const char *via)
+{
+    if (raw == 0 || raw > 80) return;                /* 0.25 .. 20 V */
+    g_volt = raw * VOLT_PER_COUNT; g_volt_at = now_ms();
+    if (!g_volt_logged) { g_volt_logged = 1; logf_("voltage raw=%u via %s", raw, via); }
+}
+
+/* one complete message at g_db_rx; returns its length, 0 = incomplete, -1 = malformed */
+static long db_message(void)
+{
+    const unsigned char *p = g_db_rx;
+    int be, type;
+    uint32_t blen, flen, hend, total, off, reply = 0;
+    char member[64] = "", iface[64] = "", sig[16] = "";
+    if (g_db_rxn < 16) return 0;
+    if (p[0] != 'l' && p[0] != 'B') return -1;
+    be = p[0] == 'B'; type = p[1];
+    blen = rd_u32e(p + 4, be); flen = rd_u32e(p + 12, be);
+    if (flen > 4096 || blen > 32768) return -1;
+    hend = 16 + flen; hend = (hend + 7) & ~7u; total = hend + blen;
+    if (g_db_rxn < total) return 0;
+    for (off = 16; off < 16 + flen; ) {
+        unsigned char code, sl;
+        char ft;
+        off = (off + 7) & ~7u;
+        if (off + 4 > 16 + flen) break;
+        code = p[off]; sl = p[off + 1];
+        if (sl != 1) return -1;                       /* only single-type variants in headers */
+        ft = (char)p[off + 2];
+        off += 4;
+        if (ft == 's' || ft == 'o') {
+            uint32_t l;
+            off = (off + 3) & ~3u;
+            if (off + 4 > 16 + flen) return -1;
+            l = rd_u32e(p + off, be); off += 4;
+            if (off + l + 1 > 16 + flen) return -1;
+            if (code == 3 && l < sizeof member) { memcpy(member, p + off, l); member[l] = 0; }
+            if (code == 2 && l < sizeof iface) { memcpy(iface, p + off, l); iface[l] = 0; }
+            off += l + 1;
+        } else if (ft == 'g') {
+            uint32_t l = p[off]; off += 1;
+            if (off + l + 1 > 16 + flen) return -1;
+            if (code == 8 && l < sizeof sig) { memcpy(sig, p + off, l); sig[l] = 0; }
+            off += l + 1;
+        } else if (ft == 'u') {
+            off = (off + 3) & ~3u;
+            if (off + 4 > 16 + flen) return -1;
+            if (code == 5) reply = rd_u32e(p + off, be);
+            off += 4;
+        } else {
+            return -1;
+        }
+    }
+    if (type == 4 && !strcmp(member, "GCCConfigMgmtID1Notification") && !strcmp(iface, "com.jci.vbs.settings") &&
+        !strcmp(sig, "yu") && blen >= 8) {
+        if (p[hend] == VOLT_TYPE) set_volt(rd_u32e(p + hend + 4, be), "signal");
+    } else if (type == 2 && reply && reply == g_get_serial && !strcmp(sig, "uuy") && blen >= 9) {
+        if (p[hend + 8] == VOLT_TYPE) set_volt(rd_u32e(p + hend + 4, be), "get");
+    } else if (type == 3 && reply && reply == g_get_serial && !g_get_err_logged) {
+        g_get_err_logged = 1;
+        logf_("voltage query refused (D-Bus error); listening to the signal only");
+    }
+    return (long)total;
+}
+
+static void db_read(void)
+{
+    ssize_t r;
+    if (g_db_rxn >= DB_RX_MAX) { db_close("rx full"); return; }
+    r = recv(g_db_fd, g_db_rx + g_db_rxn, DB_RX_MAX - g_db_rxn, MSG_DONTWAIT);
+    if (r == 0) { db_close("eof"); return; }
+    if (r < 0) { if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) db_close("recv"); return; }
+    g_db_rxn += (size_t)r;
+    if (!g_db_running) {   /* SASL: "OK <guid>\r\n", then BEGIN and the first messages */
+        unsigned char *nl = memchr(g_db_rx, '\n', g_db_rxn);
+        static const char rule[] =
+            "type='signal',interface='com.jci.vbs.settings',member='GCCConfigMgmtID1Notification'";
+        unsigned char body[256];
+        size_t used, l;
+        if (!nl) return;
+        if (g_db_rxn < 3 || memcmp(g_db_rx, "OK ", 3) != 0) { db_close("auth refused"); return; }
+        used = (size_t)(nl - g_db_rx) + 1;
+        if (send(g_db_fd, "BEGIN\r\n", 7, MSG_NOSIGNAL) != 7) { db_close("send"); return; }
+        memmove(g_db_rx, g_db_rx + used, g_db_rxn - used); g_db_rxn -= used;
+        g_db_running = 1;
+        db_call("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "Hello", "", NULL, 0);
+        l = strlen(rule);
+        body[0] = (unsigned char)l; body[1] = (unsigned char)(l >> 8); body[2] = 0; body[3] = 0;
+        memcpy(body + 4, rule, l + 1);
+        if (g_db_fd >= 0) db_call("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "AddMatch", "s", body, 4 + l + 1);
+        if (g_db_fd >= 0) { db_ask_voltage(); g_db_next_get = now_ms() + 5000; logf_("dbus connected"); }
+        if (g_db_fd < 0) return;
+    }
+    for (;;) {
+        long n = db_message();
+        if (n < 0) { db_close("malformed message"); return; }
+        if (n == 0) return;
+        memmove(g_db_rx, g_db_rx + n, g_db_rxn - (size_t)n);
+        g_db_rxn -= (size_t)n;
+    }
+}
+
 /* ---------- derived values ---------- */
 
 /* Scales (PHASE2_KO.md):
@@ -524,11 +745,12 @@ static int build_frame(char *buf, size_t cap, uint64_t t)
         NUM(have_kmh && g_ax_ok, "%.3f", g_ax_filt, sax);
         NUM(have_thr, "%.1f", thr, sth);
         NUM(have_brk, "%.1f", brk, sbr);
-        /* volt: not implemented yet (stock settings service, not SMDB) -> always null */
+        char svo[24];
+        NUM(g_volt_at && t - g_volt_at < VOLT_STALE_MS, "%.2f", g_volt, svo);   /* from VBS over D-Bus */
         n = snprintf(buf, cap,
                      "{\"t\":%llu,\"smdb\":%d,\"live\":%d,\"v\":%s,\"rpm\":%s,\"gear\":%s,\"ay\":%s,\"ax\":%s,"
-                     "\"thr\":%s,\"brk\":%s,\"ct\":%s,\"it\":%s,\"ot\":%s,\"volt\":null}",
-                     (unsigned long long)t, g_map != NULL, live, sv, sr, sg, say, sax, sth, sbr, sct, sit, sot);
+                     "\"thr\":%s,\"brk\":%s,\"ct\":%s,\"it\":%s,\"ot\":%s,\"volt\":%s}",
+                     (unsigned long long)t, g_map != NULL, live, sv, sr, sg, say, sax, sth, sbr, sct, sit, sot, svo);
     }
 #undef NUM
     if (g_last_stats_log == 0) g_last_stats_log = t;
@@ -709,10 +931,12 @@ int main(int argc, char **argv)
         else if (!strcmp(argv[i], "--log")) g_log_path = argv[i + 1];
         else if (!strcmp(argv[i], "--state")) g_state_path = argv[i + 1];
         else if (!strcmp(argv[i], "--pid")) g_pid_path = argv[i + 1];
+        else if (!strcmp(argv[i], "--dbus")) g_dbus_path = argv[i + 1];
         else if (!strcmp(argv[i], "--period-ms")) period = atoi(argv[i + 1]);
         else { fprintf(stderr, "unknown argument %s\n", argv[i]); return 2; }
     }
     /* the speed slope needs several samples inside its 500 ms window */
+    if (strlen(g_dbus_path) >= sizeof(((struct sockaddr_un *)0)->sun_path)) { fprintf(stderr, "--dbus path too long\n"); return 2; }
     if (period < 20 || period > 200 || port < 1024 || port > 65535) { fprintf(stderr, "bad arguments\n"); return 2; }
     if (pipe2(g_wake, O_NONBLOCK | O_CLOEXEC) != 0) { fprintf(stderr, "pipe failed\n"); return 1; }
     mkdir_parent(g_log_path);
@@ -740,11 +964,12 @@ int main(int argc, char **argv)
     }
 
     while (!g_stop) {
-        struct pollfd pf[2 + MAX_CLIENTS];
+        struct pollfd pf[3 + MAX_CLIENTS];
         int np = 0, any_open = 0, timeout = -1;
         uint64_t t;
         pf[np].fd = ls; pf[np].events = POLLIN; np++;
         pf[np].fd = g_wake[0]; pf[np].events = POLLIN; np++;
+        pf[np].fd = g_db_fd; pf[np].events = POLLIN; np++;   /* -1 while not connected: ignored by poll */
         for (i = 0; i < MAX_CLIENTS; i++) {
             if (g_cl[i].fd < 0) continue;
             pf[np].fd = g_cl[i].fd;
@@ -758,6 +983,13 @@ int main(int argc, char **argv)
             if (t >= g_cl[i].since + HANDSHAKE_MS) timeout = 0;
             else if (timeout < 0 || (int)(g_cl[i].since + HANDSHAKE_MS - t) < timeout) timeout = (int)(g_cl[i].since + HANDSHAKE_MS - t);
         }
+        /* voltage: connect while a page is open (retry every 5 s); ask again every 5 s */
+        if (any_open && g_db_fd < 0 && t >= g_db_next_try) db_connect();
+        if (any_open && g_db_running && t >= g_db_next_get) { db_ask_voltage(); g_db_next_get = t + 5000; }
+        if (any_open && g_db_fd < 0) {
+            int w = (int)(g_db_next_try > t ? g_db_next_try - t : 0);
+            if (timeout < 0 || w < timeout) timeout = w;
+        }
         if (any_open) {
             int tick_wait;
             if (next_tick == 0 || next_tick < t) next_tick = t;
@@ -766,6 +998,7 @@ int main(int argc, char **argv)
         } else {
             if (next_tick) {   /* the last page left */
                 motion_reset();   /* what follows a gap must not use old history */
+                if (g_db_fd >= 0) { db_close("no page"); g_db_next_try = 0; }   /* idle again: no bus traffic */
                 save_state();
                 if (g_page_report[0]) logf_("page last %s", g_page_report);
             }
@@ -773,6 +1006,7 @@ int main(int argc, char **argv)
         }
         if (poll(pf, (nfds_t)np, timeout) < 0 && errno != EINTR) { logf_("poll errno=%d", errno); break; }
         if (g_stop) break;
+        if (g_db_fd >= 0 && (pf[2].revents & (POLLIN | POLLERR | POLLHUP))) db_read();
 
         if (pf[0].revents & POLLIN) {
             int fd = accept4(ls, NULL, NULL, SOCK_NONBLOCK | SOCK_CLOEXEC);
@@ -800,7 +1034,7 @@ int main(int argc, char **argv)
         for (i = 0; i < MAX_CLIENTS; i++) {
             int j;
             if (g_cl[i].fd < 0) continue;
-            for (j = 2; j < np; j++) {
+            for (j = 3; j < np; j++) {
                 if (pf[j].fd != g_cl[i].fd) continue;
                 if (pf[j].revents & (POLLERR | POLLHUP | POLLNVAL)) { cl_close(&g_cl[i], "hangup"); break; }
                 if (pf[j].revents & POLLOUT) cl_flush(&g_cl[i]);

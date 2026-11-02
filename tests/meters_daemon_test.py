@@ -358,7 +358,7 @@ def main():
               f'yaw +10 deg/s -> centripetal ay ({j and j["ay"]})')
         check(j and j['ct'] == 88 and j['it'] == 30 and j['ot'] is None, 'temperatures raw-40, raw 0 -> null')
         check(j and abs(j['thr'] - 12.3) < 1e-6, f'throttle raw 123 -> 12.3 % (0.1 %/count) ({j and j["thr"]})')
-        check(j and j['brk'] == 0.0, 'brake at rest -> 0 %')
+        check(j and j['brk'] == 0.0, 'brake released (152) -> 0 bar (negative clamped)')
         check(j and j['volt'] is None, 'no D-Bus: voltage null')
 
         # the field is 10 bits (VDM rejects more): 275 -> 27.5 %, 1000 -> 100 %, above 1023 -> null
@@ -391,7 +391,7 @@ def main():
             time.sleep(0.1)
             last = ws.latest()
         check(last and last['ax'] < -0.3, f'braking -> ax negative ({last and last["ax"]})')
-        check(last and 30 < last['brk'] <= 100, f'brake 200 counts above rest -> a percentage ({last and last["brk"]})')
+        check(last and abs(last['brk'] - (352 * 0.32768 - 50)) < 0.06, f'brake raw 352 -> 65.3 bar ({last and last["brk"]})')
         # constant speed: slope settles to 0
         for _ in range(12):
             db.vals['EngineSpeed'] += 1 if _ % 2 else -1; db.vals['BrakePressure'] = 152; db.write()
@@ -405,7 +405,10 @@ def main():
             db.vals['BrakePressure'] = 252; db.vals['EngineSpeed'] += 1 if _ % 2 else -1; db.write()
             time.sleep(0.1)
             last = ws.latest()
-        check(last and last['brk'] > 10, f'brake held at a stop keeps its percentage ({last and last["brk"]})')
+        check(last and abs(last['brk'] - (252 * 0.32768 - 50)) < 0.06, f'brake held at a stop: raw 252 -> 32.6 bar ({last and last["brk"]})')
+        db.vals['BrakePressure'] = 532; db.vals['EngineSpeed'] += 1; db.write(); time.sleep(0.3)
+        last = ws.latest()
+        check(last and abs(last['brk'] - 124.3) < 0.1, f'firm press raw 532 -> 124.3 bar, not capped ({last and last["brk"]})')
         db.vals['BrakePressure'] = 152; db.write()
         # ping on a connection the peer has already closed: the daemon must survive
         z = Ws(port, key='BBBBBBBBBBBBBBBBBBBBBB==')

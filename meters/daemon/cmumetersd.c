@@ -522,7 +522,8 @@ static void db_read(void)
  *   EngineSpeed raw*2 rpm (CAN 0x202 13-bit field; community MZD-AIO uses the same)
  *   YawRate 12-bit, centre 2047, 26.5 counts per deg/s, count increases in a left turn; 4094/4095 invalid
  *   temperatures raw-40 degC, raw 0 = no value (community MZD-AIO convention)
- *   BrakePressure unitless; about 150-152 released on this car
+ *   BrakePressure 13-bit (CAN 0x078); bar = raw * 0.32768 - 50, the stock firmware's conversion
+ *     (VDM_UpdateCVD_BrkLevel, MPa); released about 152 = 0 bar; this car, firm press at a stop 532 = 124 bar
  *   AccelPedalPosition 0.1 %/count, 0..1023: the top 10 bits of CAN 0x202 bytes 4-5 (the VIP
  *     sends (b4 << 2) | (b5 >> 6) in the 0x15B group; VDM writes it unscaled and rejects values
  *     above 0x3FF). The 16-bit CAN field is 1/640 %/count (public ND DBC), so 64/640 = 0.1 %.
@@ -532,19 +533,14 @@ static void db_read(void)
 #define YAW_CENTRE 2047.0
 #define YAW_COUNTS_PER_DPS 26.5
 #define THR_PCT_PER_COUNT 0.1
-#define BRK_REST_DEFAULT 152.0
+#define BRK_BAR_PER_COUNT 0.32768   /* 0.032768 MPa */
+#define BRK_BAR_OFFSET 50.0        /* 5.0 MPa */
 #define K_MIN 15.0                     /* plausible range of the learned factors; the state file */
 #define K_MAX 40.0                     /* is read with the same limits */
-#define BRK_K_MIN 0.0005
-#define BRK_K_MAX 0.01
-#define BRK_REST_MIN 120
-#define BRK_REST_MAX 200
 
 /* ND2 6MT gear ratios; the overall factor (final drive and tyre) is learned, default 2.866 x 16.667 / 1.90 m */
 static const double GEAR_RATIO[6] = {5.087, 2.991, 2.035, 1.594, 1.286, 1.000};
 static double g_k_rpm_per_kmh = 25.1;   /* rpm per km/h in a gear with ratio 1.000 */
-static double g_brk_g_per_count = 0.0023; /* learned: g of deceleration per count above rest */
-static double g_brk_rest = BRK_REST_DEFAULT;
 
 typedef struct {
     int have;
@@ -595,9 +591,9 @@ static void load_state(void)
     double k, b;
     int r, on, bp;
     if (!f) return;
+    /* brk_g_per_count is from versions that learned the brake scale; read and ignored */
     if (fscanf(f, "k_rpm_per_kmh %lf brk_g_per_count %lf ", &k, &b) == 2) {
         if (k >= K_MIN && k <= K_MAX) g_k_rpm_per_kmh = k;
-        if (b >= BRK_K_MIN && b <= BRK_K_MAX) g_brk_g_per_count = b;
         if (fscanf(f, "shift %d on %d beep %d", &r, &on, &bp) == 3) {   /* absent in older files */
             g_shift_rpm = shift_clamp(r); g_shift_on = on != 0; g_beep_on = bp != 0;
         }
@@ -612,7 +608,7 @@ static void save_state(void)
     snprintf(tmp, sizeof tmp, "%s.new", g_state_path);
     f = fopen(tmp, "w");
     if (!f) return;
-    fprintf(f, "k_rpm_per_kmh %.4f brk_g_per_count %.6f\nshift %d on %d beep %d\n", g_k_rpm_per_kmh, g_brk_g_per_count,
+    fprintf(f, "k_rpm_per_kmh %.4f brk_g_per_count 0\nshift %d on %d beep %d\n", g_k_rpm_per_kmh,
             g_shift_rpm, g_shift_on, g_beep_on);
     if (fclose(f) == 0) rename(tmp, g_state_path);
 }
@@ -730,30 +726,12 @@ static int build_frame(char *buf, size_t cap, uint64_t t)
     /* lateral: centripetal from speed and yaw rate (+ = toward the left) */
     if (have_kmh && have_yaw) ay = (kmh / 3.6) * (yaw_dps * M_PI / 180.0) / G0;
 
-    /* brake: percent of about 1 g of deceleration; the counts-to-g factor is learned from braking
-     * with the speed slope; until then a default from this car's raw range */
+    /* brake: master cylinder pressure in bar, with the stock firmware's own conversion
+     * (libjcivdm VDM_UpdateCVD_BrkLevel: raw * 0.032768 - 5.0 MPa; released about 152 = 0) */
     if (have_brk) {
-        double above;
         if (g_fld[F_BRK].raw > g_brk_max) g_brk_max = g_fld[F_BRK].raw;
-        /* released level: moves quickly (5 % per tick) toward lower readings, toward higher ones
-         * slowly and only within a few counts
-         * (a pedal held while stopped must not become the new "released") */
-        /* only plausible released readings (this car: about 150-152) move it; zero-filled or
-         * default data at start-up must not */
-        if (g_fld[F_BRK].raw >= BRK_REST_MIN && g_fld[F_BRK].raw <= BRK_REST_MAX) {
-            if (g_fld[F_BRK].raw < g_brk_rest) g_brk_rest += (g_fld[F_BRK].raw - g_brk_rest) * 0.05;
-            else if (have_kmh && kmh < 0.5 && g_fld[F_BRK].raw - g_brk_rest < 5) g_brk_rest += (g_fld[F_BRK].raw - g_brk_rest) * 0.01;
-        }
-        above = g_fld[F_BRK].raw - g_brk_rest;
-        if (above < 3) above = 0;
-        if (g_ax_ok && kmh > 15 && above > 30 && g_ax_filt < -0.08) {
-            double obs = -g_ax_filt / above;
-            g_brk_g_per_count += (obs - g_brk_g_per_count) * 0.01;
-            if (g_brk_g_per_count < BRK_K_MIN) g_brk_g_per_count = BRK_K_MIN;
-            if (g_brk_g_per_count > BRK_K_MAX) g_brk_g_per_count = BRK_K_MAX;
-        }
-        brk = above * g_brk_g_per_count * 100.0;
-        if (brk > 100) brk = 100;
+        brk = g_fld[F_BRK].raw * BRK_BAR_PER_COUNT - BRK_BAR_OFFSET;
+        if (brk < 0) brk = 0;
     }
     if (have_kmh && have_rpm) gear = gear_from(kmh, rpm, g_ax_ok && fabs(g_ax_filt) < 0.05);
 
@@ -783,8 +761,8 @@ static int build_frame(char *buf, size_t cap, uint64_t t)
     if (g_last_stats_log == 0) g_last_stats_log = t;
     if (t - g_last_stats_log > 120000) {   /* every 2 min while a page is open (power-off sends no signal) */
         g_last_stats_log = t;
-        logf_("stats thr_raw_max=%d brk_raw_max=%d brk_rest=%.1f k_rpm_per_kmh=%.3f brk_g_per_count=%.5f",
-              g_thr_max, g_brk_max, g_brk_rest, g_k_rpm_per_kmh, g_brk_g_per_count);
+        logf_("stats thr_raw_max=%d brk_raw_max=%d brk_bar_max=%.1f k_rpm_per_kmh=%.3f",
+              g_thr_max, g_brk_max, g_brk_max * BRK_BAR_PER_COUNT - BRK_BAR_OFFSET, g_k_rpm_per_kmh);
         save_state();
     }
     return (n > 0 && (size_t)n < cap) ? n : 0;

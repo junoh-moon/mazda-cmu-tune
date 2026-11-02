@@ -211,7 +211,7 @@ function el() {
   const rc = vm.runInContext('[cmuRpmColor(0), cmuRpmColor(4500), cmuRpmColor(7000), cmuRpmColor(8000)]', ctx);
   check(rc[0] !== rc[1] && rc[1] === 'rgb(232,236,234)' && rc[2] === 'rgb(240,163,58)' && rc[3] === 'rgb(229,72,59)',
         'rpm bar colour runs green, white, amber, red');
-  check(calls.fillText.indexOf('94 %') >= 0 && calls.fillText.indexOf('12 %') >= 0, 'throttle and brake percentages');
+  check(calls.fillText.indexOf('94 %') >= 0 && calls.fillText.indexOf('12 bar') >= 0, 'throttle % and brake bar');
   t.handleControllerEvent('cw');
   calls.fillText.length = 0; feed(full); advance(300);
   check(calls.fillText.indexOf('VITALS') >= 0 && calls.fillText.indexOf('OK') >= 0, 'VITALS with coolant state OK at 92');

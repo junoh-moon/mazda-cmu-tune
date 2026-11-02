@@ -19,6 +19,7 @@ var CMUMETERS = {
     PAGES: ["DRIVE", "ENGINE", "VITALS", "QUIET"],
     TAU_MS: 70,
     SWIPE_PX: 80, SWIPE_MS: 800,  // a page swipe: at least this far, at most this long
+    BRK_FULL_BAR: 130,           // brake gauges are full at 130 bar (this car, a firm press at a stop: 124)
     SHIFT_MIN: 2000, SHIFT_MAX: 7500, SHIFT_STEP: 100, SHIFT_REARM: 300, BEEP_GAP_MS: 500,
     HOLD_MS: 1000,                // long press on the rpm bar opens the shift alert panel
     BACK_W: 130, BACK_H: 64,      // touch area of "< BACK" in the lower left corner               // bars and dot follow the data with this time constant
@@ -633,7 +634,9 @@ CmuMetersTmplt.prototype._drawDrive = function ()
         c.fillStyle = C.ink; c.fill();
     }
     this._vbar(520, 90, 46, 250, s.thr === null ? null : s.thr / 100, C.thr, "THR");
-    this._vbar(600, 90, 46, 250, s.brk === null ? null : s.brk / 100, C.crit, "BRK");
+    this._vbar(600, 90, 46, 250, s.brk === null ? null : s.brk / CMUMETERS.BRK_FULL_BAR, C.crit, "BRK");
+    this._text(543, 80, cmuFmt(d.thr, 0, " %"), 15, d.thr === null || d.thr === undefined ? C.dim : C.ink, "center", true);
+    this._text(623, 80, cmuFmt(d.brk, 0, " bar"), 15, d.brk === null || d.brk === undefined ? C.dim : C.ink, "center", true);
     this._text(690, 120, "LAT", 15, C.dim); this._text(690, 156, cmuFmt(d.lat === null || d.lat === undefined ? null : Math.abs(d.lat), 2), 36, d.lat === null ? C.dim : C.ink, "left", true);
     this._text(690, 210, "LONG", 15, C.dim); this._text(690, 246, cmuFmt(d.lon, 2), 36, d.lon === null ? C.dim : C.ink, "left", true);
     this._text(690, 300, "SPEED", 15, C.dim); this._text(690, 336, cmuFmt(d.v, 0), 36, d.v === null ? C.dim : C.ink, "left", true);
@@ -654,8 +657,8 @@ CmuMetersTmplt.prototype._drawEngine = function ()
     this._text(270, 420, "GEAR", 15, C.dim, "center");
     this._text(470, 182, "THROTTLE", 15, C.dim); this._text(770, 182, cmuFmt(d.thr, 0, " %"), 15, C.ink, "right");
     this._hbar(470, 190, 300, 22, s.thr === null ? null : s.thr / 100, C.thr);
-    this._text(470, 240, "BRAKE", 15, C.dim); this._text(770, 240, cmuFmt(d.brk, 0, " %"), 15, C.ink, "right");
-    this._hbar(470, 248, 300, 22, s.brk === null ? null : s.brk / 100, C.crit);
+    this._text(470, 240, "BRAKE", 15, C.dim); this._text(770, 240, cmuFmt(d.brk, 0, " bar"), 15, C.ink, "right");
+    this._hbar(470, 248, 300, 22, s.brk === null ? null : s.brk / CMUMETERS.BRK_FULL_BAR, C.crit);
     this._text(470, 312, "OUTSIDE", 15, C.dim); this._text(470, 348, cmuFmt(d.ot, 0, " \u00b0C"), 36, d.ot === null ? C.dim : C.ink, "left", true);
     this._text(640, 312, "INTAKE", 15, C.dim); this._text(640, 348, cmuFmt(d.it, 0, " \u00b0C"), 36, d.it === null ? C.dim : C.ink, "left", true);
     this._text(470, 392, "SPEED", 15, C.dim); this._text(470, 428, cmuFmt(d.v, 0), 36, d.v === null ? C.dim : C.ink, "left", true);

@@ -429,6 +429,19 @@ def main():
         ws.send_text('{"fps":27.5,"page":"DRIVE"}')
         time.sleep(0.3)
         check('page {"fps":27.5,"page":"DRIVE"}' in open(log).read(), 'page text frame logged')
+        # shift alert settings from the page: kept, rounded and clamped, echoed, saved
+        j = ws.latest()
+        check(j and j['shift'] == 7000 and j['shon'] == 1 and j['beep'] == 1, 'shift alert defaults 7000, on, beep on')
+        ws.send_text('{"set":1,"shift":3049,"beep":0}')
+        j = wait_for(ws, lambda j: j['shift'] == 3000, 2)
+        check(j and j['shift'] == 3000 and j['beep'] == 0 and j['shon'] == 1, 'set shift 3049 -> 3000, beep off')
+        check('shift 3000 on 1 beep 0' in open(state).read(), 'shift settings saved at once')
+        ws.send_text('{"set":1,"shift":99999,"shon":0}')
+        j = wait_for(ws, lambda j: j['shift'] == 7500, 2)
+        check(j and j['shift'] == 7500 and j['shon'] == 0, 'shift clamped to 7500, alert off')
+        ws.send_text('{"set":1,"shift":-5,"shon":1,"beep":1}')
+        j = wait_for(ws, lambda j: j['shift'] == 2000, 2)
+        check(j and j['shift'] == 2000 and j['shon'] == 1 and j['beep'] == 1, 'shift clamped to 2000')
         # ping -> pong
         ws.send_text('hi', op=9)
         op = None
@@ -611,6 +624,7 @@ def main():
             d.kill()
     check(d.returncode == 0, f'clean exit on SIGTERM (rc={d.returncode})')
     check(os.path.exists(state) and 'k_rpm_per_kmh' in open(state).read(), 'learned factors saved')
+    check('shift 2000 on 1 beep 1' in open(state).read(), 'shift settings kept in the state file')
     dbus_voltage_test(exe, tmp)
     print(f'{fails} failed')
     sys.exit(1 if fails else 0)

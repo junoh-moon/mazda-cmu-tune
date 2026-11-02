@@ -32,7 +32,7 @@ for (const f of FILES) {
 
 // ---------- hook ----------
 function makeFramework() {
-  const sent = { mmui: [], routed: [], selected: [] };
+  const sent = { mmui: [], routed: [], selected: [], ctrl: [] };
   const sys = {
     uiaId: 'system',
     _masterApplicationDataList: { items: [{ appData: { appName: 'androidauto', isVisible: false, mmuiEvent: 'SelectAndroidAuto' } }] },
@@ -52,7 +52,7 @@ function makeFramework() {
     sendEventToMmui(uiaId, eventId) { sent.mmui.push(['orig', uiaId, eventId]); },
     websockets: { sendEventMsg(uiaId, eventId, params, fromVui, cu, cc) { sent.mmui.push(['ws', uiaId, eventId, cu, cc]); } },
     debug: { triggerEvtToMmuiCallbacks() {} },
-    common: { _contextCategory: { _contextCategoryTable: {} } },
+    common: { _contextCategory: { _contextCategoryTable: {} }, handleControllerEvent(e) { sent.ctrl.push(e); } },
   };
   return { fw, sys, sent, setCurrent(c) { current = c; } };
 }
@@ -102,6 +102,15 @@ function makeFramework() {
   env.fw.sendEventToMmui('common', 'Global.GoBack', {}, false);
   const ev = env.sent.mmui.pop();
   check(ev[0] === 'ws' && ev[1] === 'common' && ev[3] === 'vdt' && ev[4] === 'DriveChartDetails', 'BACK reported as from vdt/DriveChartDetails');
+  // BACK with a panel open closes the panel instead of reaching the stock handling (Global.GoBack)
+  let panelOpen = true;
+  ctx.CMUMETERS = { interceptBack() { if (!panelOpen) return false; panelOpen = false; return true; } };
+  env.fw.common.handleControllerEvent('goBack', false);
+  check(env.sent.ctrl.length === 0 && !panelOpen, 'BACK with the panel open: panel closed, stock BACK not run');
+  env.fw.common.handleControllerEvent('goBack', false);
+  check(env.sent.ctrl[0] === 'goBack', 'BACK without a panel: stock handling');
+  env.fw.common.handleControllerEvent('cw', false);
+  check(env.sent.ctrl[1] === 'cw', 'other keys: stock handling');
   env.fw.sendEventToMmui('_cmumeters', 'Something', {}, false);
   check(env.sent.mmui.pop()[1] === 'vdt', 'events to our own uiaId go to vdt');
   // left (focus stack without us) -> later vdt screens are not ours
@@ -152,11 +161,12 @@ function el() {
   FakeWs.prototype.close = function () { this.closed = true; };
   const doc = { createElement(tag) { const e = el(); if (tag === 'canvas') e.getContext = () => ctx2d; return e; } };
   let registered = null;
-  const goBack = [];
+  const goBack = []; const beeps = [];
   const ctx = {
     document: doc, WebSocket: FakeWs, JSON, Math, isFinite, String,
     log: { addSrcFile() {}, info() {}, debug() {} },
-    framework: { registerTmpltLoaded(n) { registered = n; }, sendEventToMmui(a, e) { goBack.push(a + '/' + e); } },
+    framework: { registerTmpltLoaded(n) { registered = n; }, sendEventToMmui(a, e) { goBack.push(a + '/' + e); },
+                 common: { beep(a, b) { beeps.push(a + '/' + b); } } },
     setTimeout(f, ms) { timers.push({ f, at: clock + ms, id: timers.length + 1 }); return timers.length; },
     clearTimeout(id) { const t = timers.find((x) => x.id === id); if (t) t.f = null; },
     Date: function () { return { getTime: () => clock }; },
@@ -255,6 +265,81 @@ function el() {
   check(goBack.length === 1 && goBack[0] === 'common/Global.GoBack', 'tapping BACK sends Global.GoBack');
   touch(400, 240, 402, 242);
   check(goBack.length === 1, 'a tap elsewhere does not go back');
+  // shift alert: one beep when the rpm rises through the set point, re-armed 300 rpm below it
+  const live = (rpm, extra) => feed(Object.assign({}, full, { rpm, shift: 7000, shon: 1, beep: 1 }, extra || {}));
+  beeps.length = 0;
+  live(5000, { shift: 7000, shon: 1, beep: 1 }); advance(100);
+  live(7100); advance(100);
+  check(beeps.length === 1 && beeps[0] === 'Short/Touch', 'rpm rises through 7000 -> one stock touch beep');
+  live(7300); advance(100); live(6800); advance(100); live(7100); advance(600);
+  check(beeps.length === 1, 'no second beep without falling 300 rpm below the point');
+  live(6600); advance(100); live(7050); advance(100);
+  check(beeps.length === 2, 'below 6700, then above 7000 again -> second beep');
+  live(6000, { beep: 0 }); advance(100); live(7200, { beep: 0 }); advance(600);
+  check(beeps.length === 2, 'beep off -> silent');
+  live(6000, { shon: 0 }); advance(100); live(7200, { shon: 0 }); advance(600);
+  check(beeps.length === 2, 'alert off -> silent');
+  live(6000, { live: 0 }); advance(100); live(7200); advance(100);
+  check(beeps.length === 2, 'no beep right after values that were not live');
+  // plan B: drag the mark on ENGINE to 3,000 rpm; saved on release
+  vm.runInContext('CMUMETERS.page = 1', ctx);
+  live(1000, { shift: 7000, shon: 1, beep: 1 }); advance(3100); live(1000, { shift: 7000, shon: 1, beep: 1 });
+  const mx = 24 + 7000 / 8000 * 752, x3 = 24 + 3000 / 8000 * 752;
+  L.mousedown({ clientX: mx, clientY: 90 }); L.mousemove({ clientX: (mx + x3) / 2, clientY: 92 });
+  L.mousemove({ clientX: x3 + 3, clientY: 95 }); L.mouseup({ clientX: x3 + 3, clientY: 95 });
+  check(ws.sent[ws.sent.length - 1] === '{"set":1,"shift":3000}' && t.model.cfg.shift === 3000, 'drag the mark to 3,000 -> saved');
+  check(vm.runInContext('CMUMETERS.page', ctx) === 1, 'dragging the mark does not swipe the page');
+  live(1000, { shift: 7000 }); advance(50);
+  check(t.model.cfg.shift === 3000, 'the local change wins over an old echo for a while');
+  // plan A: tap the mark -> panel; + and the knob change it; BEEP toggles; outside closes
+  const m3 = 24 + 3000 / 8000 * 752;
+  touch(m3, 90, m3, 90);
+  check(t.panel === true, 'tap on the mark opens the panel');
+  touch(560, 200, 560, 200);
+  check(t.model.cfg.shift === 3100 && ws.sent[ws.sent.length - 1] === '{"set":1,"shift":3100}', 'panel + -> 3,100');
+  check(t.handleControllerEvent('ccw') === 'consumed' && t.model.cfg.shift === 3000, 'knob in the panel: -100');
+  touch(280, 320, 280, 320);
+  check(t.model.cfg.beep === 0 && ws.sent[ws.sent.length - 1] === '{"set":1,"beep":0}', 'panel BEEP -> off');
+  calls.fillText.length = 0; advance(40);
+  check(calls.fillText.indexOf('SHIFT ALERT') >= 0 && calls.fillText.indexOf('BEEP OFF') >= 0, 'panel drawn');
+  touch(60, 60, 60, 60);
+  check(t.panel === false && vm.runInContext('CMUMETERS.page', ctx) === 1, 'tap outside closes the panel');
+  // plan A by holding the bar
+  L.mousedown({ clientX: 120, clientY: 90 }); advance(1100); L.mouseup({ clientX: 120, clientY: 90 });
+  check(t.panel === true, 'hold the rpm bar 1 s -> panel');
+  check(vm.runInContext('CMUMETERS.interceptBack()', ctx) === true && t.panel === false, 'BACK (via the hook) closes the panel');
+  check(vm.runInContext('CMUMETERS.interceptBack()', ctx) === false, 'BACK without a panel is not intercepted');
+  // knob long press (selectStart ... 1 s ... select): beep on/off on any page; its release is not a press
+  vm.runInContext('CMUMETERS.page = 0', ctx);
+  const hold = (ms) => { t.handleControllerEvent('selectStart'); advance(ms); t.handleControllerEvent('selectStart'); return t.handleControllerEvent('select'); };
+  t.model.gmax[0] = 0.5;
+  check(hold(1100) === 'consumed' && t.model.cfg.beep === 1, 'knob held 1.1 s -> beep on');
+  check(t.model.gmax[0] === 0.5, 'the release after a hold does not clear MAX');
+  hold(1100);
+  calls.fillText.length = 0; advance(40);
+  check(t.model.cfg.beep === 0 && calls.fillText.indexOf('SHIFT BEEP OFF') >= 0, 'second hold -> beep off, shown');
+  hold(4000);
+  check(t.model.cfg.beep === 1 && t.model.gmax[0] === 0.5, 'a 4 s hold toggles once and still keeps MAX');
+  hold(200);
+  check(t.model.cfg.beep === 1 && t.model.gmax[0] === 0, 'a short press is a press: MAX cleared, beep unchanged');
+  // a change while the daemon is unreachable waits and goes out on reconnect
+  ws.readyState = 0;
+  const nsent = ws.sent.length;
+  hold(1100);
+  check(ws.sent.length === nsent && t.model.cfg.beep === 0, 'offline: beep off kept locally, nothing sent');
+  advance(3500); live(1000, { shift: 7000, shon: 1, beep: 1 });
+  check(t.model.cfg.beep === 0, 'offline: an old echo does not undo it');
+  ws.readyState = 1; ws.onopen && ws.onopen();
+  check(ws.sent[ws.sent.length - 1] === '{"set":1,"shon":1,"beep":0}', 'reconnected: the pending change is sent');
+  hold(1100);   // beep on again
+  // a gap in the data is not a rise: 6,000, 5 s nothing, 7,200 -> no beep
+  advance(3500); beeps.length = 0;
+  live(6000); advance(5000); live(7200); advance(100);
+  check(beeps.length === 0, 'rpm before and after a data gap is not a rise');
+  live(6800); advance(100); live(7100); advance(100);
+  check(beeps.length === 1, 'first rise after a gap: 6,800 then 7,100 beeps (no 300 rpm needed the first time)');
+  advance(3500); live(1000, { shift: 7000, shon: 1, beep: 1 });
+  check(t.model.cfg.shift === 7000, 'after 3 s the daemon setting is used again');
   // reconnect after the daemon goes away, nothing after cleanUp
   ws.onclose(); advance(2100);
   check(sockets.length === 2, 'reconnects 2 s after the socket closes');
@@ -263,6 +348,28 @@ function el() {
   check(sockets[n - 1].closed && sockets.length === n, 'cleanUp closes the socket and stops reconnecting');
   calls.fillText.length = 0; advance(1000);
   check(calls.fillText.length === 0, 'cleanUp stops drawing');
+  // a change made offline survives closing the screen and goes out from the next one
+  const t1 = new T('_cmumeters', el(), 'tmpl1b', {});
+  const ws1 = sockets[sockets.length - 1]; ws1.readyState = 0;
+  t1.handleControllerEvent('selectStart'); advance(1100); t1.handleControllerEvent('select');
+  const wanted = t1.model.cfg.beep;
+  t1.cleanUp();
+  const t2 = new T('_cmumeters', el(), 'tmpl2', {});
+  check(t2.model.cfg.beep === wanted, 'reopened: the unsent change is still shown');
+  const ws2 = sockets[sockets.length - 1]; ws2.onopen && ws2.onopen();
+  check(ws2.sent[ws2.sent.length - 1] === '{"set":1,"shon":1,"beep":' + wanted + '}', 'reopened: the unsent change is sent');
+  t2.cleanUp();
+  // only the unsent setting is kept: the others follow the daemon at once
+  const t3 = new T('_cmumeters', el(), 'tmpl3', {});
+  const ws3 = sockets[sockets.length - 1]; ws3.readyState = 0;
+  t3.model.setCfg('shift', 5000); t3._send({ shift: 5000 });
+  t3.cleanUp();
+  const t4 = new T('_cmumeters', el(), 'tmpl4', {});
+  const ws4 = sockets[sockets.length - 1]; ws4.readyState = 0;
+  ws4.onmessage({ data: JSON.stringify(Object.assign({}, full, { shift: 7000, shon: 0, beep: 0 })) });
+  check(t4.model.cfg.shift === 5000 && t4.model.cfg.shon === 0 && t4.model.cfg.beep === 0,
+        'reopened with an unsent shift: shift kept, alert/beep off taken from the daemon at once');
+  t4.cleanUp();
 }
 
 {

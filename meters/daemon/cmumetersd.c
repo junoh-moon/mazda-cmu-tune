@@ -578,14 +578,29 @@ static void motion_reset(void)
     g_vh_n = 0; g_ax_ok = 0; g_ax_filt = 0;
 }
 
+/* shift alert, set on the page (the page beeps; the daemon only keeps the setting) */
+#define SHIFT_MIN 2000
+#define SHIFT_MAX 7500
+static int g_shift_rpm = 7000, g_shift_on = 1, g_beep_on = 1;
+
+static int shift_clamp(long r)
+{
+    r = (r + 50) / 100 * 100;
+    return r < SHIFT_MIN ? SHIFT_MIN : r > SHIFT_MAX ? SHIFT_MAX : (int)r;
+}
+
 static void load_state(void)
 {
     FILE *f = fopen(g_state_path, "r");
     double k, b;
+    int r, on, bp;
     if (!f) return;
-    if (fscanf(f, "k_rpm_per_kmh %lf brk_g_per_count %lf", &k, &b) == 2) {
+    if (fscanf(f, "k_rpm_per_kmh %lf brk_g_per_count %lf ", &k, &b) == 2) {
         if (k >= K_MIN && k <= K_MAX) g_k_rpm_per_kmh = k;
         if (b >= BRK_K_MIN && b <= BRK_K_MAX) g_brk_g_per_count = b;
+        if (fscanf(f, "shift %d on %d beep %d", &r, &on, &bp) == 3) {   /* absent in older files */
+            g_shift_rpm = shift_clamp(r); g_shift_on = on != 0; g_beep_on = bp != 0;
+        }
     }
     fclose(f);
 }
@@ -597,7 +612,8 @@ static void save_state(void)
     snprintf(tmp, sizeof tmp, "%s.new", g_state_path);
     f = fopen(tmp, "w");
     if (!f) return;
-    fprintf(f, "k_rpm_per_kmh %.4f brk_g_per_count %.6f\n", g_k_rpm_per_kmh, g_brk_g_per_count);
+    fprintf(f, "k_rpm_per_kmh %.4f brk_g_per_count %.6f\nshift %d on %d beep %d\n", g_k_rpm_per_kmh, g_brk_g_per_count,
+            g_shift_rpm, g_shift_on, g_beep_on);
     if (fclose(f) == 0) rename(tmp, g_state_path);
 }
 
@@ -759,8 +775,9 @@ static int build_frame(char *buf, size_t cap, uint64_t t)
         NUM(g_volt_at && t - g_volt_at < VOLT_STALE_MS, "%.2f", g_volt, svo);   /* from VBS over D-Bus */
         n = snprintf(buf, cap,
                      "{\"t\":%llu,\"smdb\":%d,\"live\":%d,\"v\":%s,\"rpm\":%s,\"gear\":%s,\"ay\":%s,\"ax\":%s,"
-                     "\"thr\":%s,\"brk\":%s,\"ct\":%s,\"it\":%s,\"ot\":%s,\"volt\":%s}",
-                     (unsigned long long)t, g_map != NULL, live, sv, sr, sg, say, sax, sth, sbr, sct, sit, sot, svo);
+                     "\"thr\":%s,\"brk\":%s,\"ct\":%s,\"it\":%s,\"ot\":%s,\"volt\":%s,\"shift\":%d,\"shon\":%d,\"beep\":%d}",
+                     (unsigned long long)t, g_map != NULL, live, sv, sr, sg, say, sax, sth, sbr, sct, sit, sot, svo,
+                     g_shift_rpm, g_shift_on, g_beep_on);
     }
 #undef NUM
     if (g_last_stats_log == 0) g_last_stats_log = t;
@@ -830,8 +847,30 @@ static void cl_send_frame(client_t *c, int opcode, const char *payload, size_t l
 
 static char g_page_report[256];
 static uint64_t g_last_page_log;
+static int json_int(const char *s, size_t n, const char *key, long *out)   /* "key":<int> in a short flat object */
+{
+    char buf[256], *p, *e;
+    size_t m = n < sizeof buf - 1 ? n : sizeof buf - 1;
+    memcpy(buf, s, m); buf[m] = 0;
+    p = strstr(buf, key);
+    if (!p) return 0;
+    p += strlen(key);
+    *out = strtol(p, &e, 10);
+    return e != p;
+}
+
 static void handle_text(const char *s, size_t n)
 {
+    long v;
+    /* settings from the page: {"set":1,"shift":7200,"shon":1,"beep":0} (any subset) */
+    if (n >= 8 && !memcmp(s, "{\"set\":1", 8)) {
+        if (json_int(s, n, "\"shift\":", &v)) g_shift_rpm = shift_clamp(v);
+        if (json_int(s, n, "\"shon\":", &v)) g_shift_on = v != 0;
+        if (json_int(s, n, "\"beep\":", &v)) g_beep_on = v != 0;
+        save_state();
+        logf_("shift %d on %d beep %d", g_shift_rpm, g_shift_on, g_beep_on);
+        return;
+    }
     /* the page reports its drawing rate every 10 s ({"fps":x,"page":"DRIVE",...}). The latest
      * report is kept; it reaches the (flash) log at most every 5 minutes, and the first one at once */
     size_t i, m = n < sizeof g_page_report - 1 ? n : sizeof g_page_report - 1;

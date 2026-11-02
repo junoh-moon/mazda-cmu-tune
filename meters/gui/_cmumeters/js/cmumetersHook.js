@@ -114,6 +114,19 @@
             }
             return origSend.call(framework, uiaId, eventId, params, fromVui);
         };
+        // 5) BACK while our screen shows a panel closes the panel: the stock Common sends
+        //    Global.GoBack before the template sees the key, so ask the template first
+        if (framework.common && typeof framework.common.handleControllerEvent === 'function') {
+            var origCtrl = framework.common.handleControllerEvent;
+            framework.common.handleControllerEvent = function (eventId, firstEvent) {
+                if (eventId === 'goBack' && !firstEvent && framework.getCurrentApp && framework.getCurrentApp() === NAME &&
+                        typeof CMUMETERS === 'object' && CMUMETERS && typeof CMUMETERS.interceptBack === 'function' &&
+                        CMUMETERS.interceptBack()) {
+                    return;
+                }
+                return origCtrl.apply(this, arguments);
+            };
+        }
         if (typeof log === 'object' && log && log.info) { log.info('cmu-tune meters: Applications entry installed'); }
         return true;
     }

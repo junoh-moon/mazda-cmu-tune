@@ -19,18 +19,21 @@ var CMUMETERS = {
     PAGES: ["DRIVE", "ENGINE", "VITALS", "QUIET"],
     TAU_MS: 70,
     SWIPE_PX: 80, SWIPE_MS: 800,  // a page swipe: at least this far, at most this long
+    SHIFT_MIN: 2000, SHIFT_MAX: 7500, SHIFT_STEP: 100, SHIFT_REARM: 300, BEEP_GAP_MS: 500,
+    HOLD_MS: 1000,                // long press on the rpm bar opens the shift alert panel
     BACK_W: 130, BACK_H: 64,      // touch area of "< BACK" in the lower left corner               // bars and dot follow the data with this time constant
     DIGIT_MS: 250,            // numbers change at most 4 times a second
     STALE_MS: 600,            // no message for this long: every value is "--"
     FPS_REPORT_MS: 10000,
-    RPM_MAX: 8000, RPM_WARN: 7000, RPM_RED: 7500, SHIFT_AT: 7200,
+    RPM_MAX: 8000, RPM_WARN: 7000, RPM_RED: 7500,
     COOL_HOT_ON: 105, COOL_HOT_OFF: 102, COOL_RED: 110, COOL_OK: 80, COOL_COLD: 60,
     VOLT_LOW: 12.0, VOLT_CRIT: 11.8,   // colour only (cranking dips below these for a moment)
     G_TRAIL_MS: 1500, G_SECTORS: 24,
     C: { bg: "#0b0d0e", ink: "#e8ecea", dim: "#7d8783", line: "#262c2e", cold: "#5aa7e0",
          warn: "#f0a33a", crit: "#e5483b", thr: "#7fcf8f" },
     FONT: "Tipperary, Arial, Helvetica, sans-serif",
-    page: 0                    // kept while the GUI runs, so the dashboard reopens on the same page
+    page: 0,                   // kept while the GUI runs, so the dashboard reopens on the same page
+    pending: null              // shift alert settings not yet sent to the daemon (kept across screens)
 };
 
 /* ---------- data model (no DOM; unit-tested in node) ---------- */
@@ -47,6 +50,13 @@ function CmuMetersModel(nowFn)
     this.gmax = [];
     this.coolHot = false;
     this.lastStep = 0;
+    // shift alert: kept by the daemon (echoed in every message); a local change wins for 3 s
+    this.cfg = { shift: 7000, shon: 1, beep: 1 };
+    this.localAt = {};         // per setting: when it was last changed here
+    this.armed = false;        // a valid sample below the point was seen: the next rise beeps
+    this.fired = false;        // beeped; ready again only SHIFT_REARM below the point
+    this.lastBeep = 0;
+    this.beepPending = false;
     var i;
     for (i = 0; i < CMUMETERS.G_SECTORS; i++) { this.gmax.push(0); }
 }
@@ -56,9 +66,48 @@ CmuMetersModel.prototype.onMessage = function (text)
     var d;
     try { d = JSON.parse(text); } catch (e) { return false; }
     if (!d || typeof d !== "object") { return false; }
+    var prevAt = this.dataAt;
     this.data = d;
     this.dataAt = this.now();
+    if (prevAt && this.dataAt - prevAt > CMUMETERS.STALE_MS) { this.armed = false; this.fired = false; }   // a gap is not a rise
+    // each setting follows the daemon unless it was changed here in the last 3 s or is not sent yet
+    var keys = ["shift", "shon", "beep"], i, k, q = CMUMETERS.pending;
+    for (i = 0; i < keys.length; i++) {
+        k = keys[i];
+        if (typeof d[k] !== "number") { continue; }
+        if (q && q.hasOwnProperty(k)) { continue; }
+        if (this.dataAt - (this.localAt[k] || 0) <= 3000) { continue; }
+        this.cfg[k] = k === "shift" ? d[k] : (d[k] ? 1 : 0);
+    }
+    this._shiftCheck(typeof d.rpm === "number" && isFinite(d.rpm) && d.live ? d.rpm : null);
     return true;
+};
+
+/* one beep when the rpm rises through the set point; armed again only below it by SHIFT_REARM */
+CmuMetersModel.prototype._shiftCheck = function (rpm)
+{
+    var c = this.cfg, t = this.now();
+    if (rpm === null || !c.shon) { this.armed = false; this.fired = false; return; }
+    if (rpm < c.shift) {
+        if (this.fired && rpm < c.shift - CMUMETERS.SHIFT_REARM) { this.fired = false; }
+        if (!this.fired) { this.armed = true; }
+        return;
+    }
+    if (this.armed) {
+        this.armed = false;
+        this.fired = true;
+        if (c.beep && t - this.lastBeep >= CMUMETERS.BEEP_GAP_MS) { this.lastBeep = t; this.beepPending = true; }
+    }
+};
+
+CmuMetersModel.prototype.setCfg = function (k, v)
+{
+    if (k === "shift") {
+        v = Math.round(v / CMUMETERS.SHIFT_STEP) * CMUMETERS.SHIFT_STEP;
+        v = Math.max(CMUMETERS.SHIFT_MIN, Math.min(CMUMETERS.SHIFT_MAX, v));
+    }
+    this.cfg[k] = v;
+    this.localAt[k] = this.now();
 };
 
 /* value of key, or null when missing, stale or not a number */
@@ -190,6 +239,26 @@ function CmuMetersTmplt(uiaId, parentDiv, templateID, controlProperties)
     this._upHandler = this._onUp.bind(this);
     this.divElt.addEventListener("mousedown", this._downHandler, false);
     this.divElt.addEventListener("mouseup", this._upHandler, false);
+    this._moveHandler = this._onMove.bind(this);
+    this.divElt.addEventListener("mousemove", this._moveHandler, false);
+    this.panel = false;          // shift alert panel (plan A) is open
+    this.drag = null;            // dragging the shift mark (plan B)
+    this.toast = null;           // { text, until }
+    this._holdTimer = null;
+    this._knobDown = false;      // the knob is pressed (selectStart came, select not yet)
+    this._knobTimer = null;
+    this._holdFired = false;     // this press already became a long press
+    var me = this;
+    // the stock BACK key is handled by the framework before templates see it; the hook asks this
+    // first, so BACK closes an open panel instead of leaving Meters
+    CMUMETERS.interceptBack = function () {
+        if (!me.panel) { return false; }
+        me.panel = false;
+        return true;
+    };
+    if (CMUMETERS.pending) {   // changes not yet sent from an earlier screen
+        for (var pk in CMUMETERS.pending) { if (CMUMETERS.pending.hasOwnProperty(pk)) { this.model.setCfg(pk, CMUMETERS.pending[pk]); } }
+    }
     this._connect();
     this._loop();
 }
@@ -205,7 +274,12 @@ CmuMetersTmplt.prototype._connect = function ()
         this._reconnectTimer = setTimeout(function () { self._connect(); }, 2000);
         return;
     }
-    this.ws.onmessage = function (ev) { self.model.onMessage(ev.data); };
+    this.ws.onopen = function () { self._flush(); };
+    this.ws.onmessage = function (ev) {
+        self._flush();
+        self.model.onMessage(ev.data);
+        if (self.model.beepPending) { self.model.beepPending = false; self._beep(); }
+    };
     this.ws.onclose = function () {
         self.ws = null;
         if (self.alive) { self._reconnectTimer = setTimeout(function () { self._connect(); }, 2000); }
@@ -248,18 +322,98 @@ CmuMetersTmplt.prototype._point = function (ev)
              y: (ev.clientY - rect.top) * CMUMETERS.H / (rect.height || CMUMETERS.H) };
 };
 
+CmuMetersTmplt.prototype._beep = function ()
+{
+    // the stock touch beep (system beep, no audio stream: music is not interrupted). It follows
+    // Settings > Sound > Beep and is held back by the system during calls and voice recognition
+    try { if (framework.common && framework.common.beep) { framework.common.beep("Short", "Touch"); } } catch (e) { /* no beep */ }
+};
+
+// settings go to the daemon (which keeps them); while it is not reachable they wait here and
+// win over what the daemon echoes, then go out as soon as the socket is open again
+CmuMetersTmplt.prototype._send = function (obj)
+{
+    var k;
+    if (!CMUMETERS.pending) { CMUMETERS.pending = {}; }   // outlives the screen: sent on the next connection
+    for (k in obj) { if (obj.hasOwnProperty(k)) { CMUMETERS.pending[k] = obj[k]; } }
+    this._flush();
+};
+
+CmuMetersTmplt.prototype._flush = function ()
+{
+    var k, parts = [], q = CMUMETERS.pending;
+    if (!q) { return; }
+    if (!this.ws || this.ws.readyState !== 1) { return; }
+    for (k in q) { if (q.hasOwnProperty(k)) { parts.push('"' + k + '":' + q[k]); } }
+    try { this.ws.send('{"set":1,' + parts.join(",") + "}"); CMUMETERS.pending = null; } catch (e) { /* next message */ }
+};
+
+CmuMetersTmplt.prototype._setShift = function (rpm, save)
+{
+    this.model.setCfg("shift", rpm);
+    if (save) { this._send({ shift: this.model.cfg.shift }); }
+};
+
+CmuMetersTmplt.prototype._toast = function (text)
+{
+    this.toast = { text: text, until: new Date().getTime() + 1500 };
+};
+
+CmuMetersTmplt.prototype._toggleBeep = function ()
+{
+    var c = this.model.cfg;
+    if (!c.shon) { this.model.setCfg("shon", 1); this.model.setCfg("beep", 1); }
+    else { this.model.setCfg("beep", c.beep ? 0 : 1); }
+    this._send({ shon: this.model.cfg.shon, beep: this.model.cfg.beep });
+    this._toast(this.model.cfg.beep ? "SHIFT BEEP ON" : "SHIFT BEEP OFF");
+};
+
+CmuMetersTmplt.prototype._markX = function ()
+{
+    return 24 + this.model.cfg.shift / CMUMETERS.RPM_MAX * 752;
+};
+
 CmuMetersTmplt.prototype._onDown = function (ev)
 {
-    var p = this._point(ev);
+    var p = this._point(ev), self = this, page = CMUMETERS.PAGES[CMUMETERS.page];
     this._down = { x: p.x, y: p.y, t: new Date().getTime() };
+    if (this.panel || page !== "ENGINE") { return; }
+    if (this.model.cfg.shon && p.y > 30 && p.y < 150 && Math.abs(p.x - this._markX()) < 40) {
+        this.drag = { moved: false };       // plan B: the mark follows the finger
+    } else if (p.y > 40 && p.y < 136) {     // plan A: hold the bar for the panel
+        this._holdTimer = setTimeout(function () { self._holdTimer = null; self._down = null; self.panel = true; }, CMUMETERS.HOLD_MS);
+    }
+};
+
+CmuMetersTmplt.prototype._onMove = function (ev)
+{
+    var p = this._point(ev), d = this._down;
+    if (!d) { return; }
+    if (this._holdTimer && (Math.abs(p.x - d.x) > 20 || Math.abs(p.y - d.y) > 20)) { clearTimeout(this._holdTimer); this._holdTimer = null; }
+    if (this.drag && Math.abs(p.x - d.x) > 8) {
+        this.drag.moved = true;
+        this._setShift((p.x - 24) / 752 * CMUMETERS.RPM_MAX, false);
+    }
 };
 
 CmuMetersTmplt.prototype._onUp = function (ev)
 {
     var d = this._down, p = this._point(ev);
     this._down = null;
+    if (this._holdTimer) { clearTimeout(this._holdTimer); this._holdTimer = null; }
+    if (this.drag) {
+        var moved = this.drag.moved;
+        this.drag = null;
+        if (moved) { this._setShift((p.x - 24) / 752 * CMUMETERS.RPM_MAX, true); }
+        else { this.panel = true; }        // a tap on the mark opens the panel
+        return;
+    }
     if (!d) { return; }
     var dx = p.x - d.x, dy = p.y - d.y;
+    if (this.panel) {
+        if (Math.abs(dx) <= 20 && Math.abs(dy) <= 20) { this._onPanelTap(p.x, p.y); }
+        return;
+    }
     // swipe: mostly sideways, far enough, not a slow drag (the finger moves the page like a phone)
     if (Math.abs(dx) >= CMUMETERS.SWIPE_PX && Math.abs(dx) > 1.5 * Math.abs(dy) &&
             new Date().getTime() - d.t <= CMUMETERS.SWIPE_MS) {
@@ -268,6 +422,22 @@ CmuMetersTmplt.prototype._onUp = function (ev)
     }
     if (Math.abs(dx) > 20 || Math.abs(dy) > 20) { return; }   // neither a swipe nor a tap
     this._onTap(p.x, p.y);
+};
+
+// panel layout (plan A): - and + change 100 rpm, BEEP on/off, ALERT on/off; outside closes
+var CMU_PANEL = { x: 150, y: 70, w: 500, h: 340,
+                  minus: [180, 160, 110, 90], plus: [510, 160, 110, 90], beep: [180, 290, 210, 80], alert: [410, 290, 210, 80] };
+
+function cmuIn(r, x, y) { return x >= r[0] && x <= r[0] + r[2] && y >= r[1] && y <= r[1] + r[3]; }
+
+CmuMetersTmplt.prototype._onPanelTap = function (x, y)
+{
+    var P = CMU_PANEL, c = this.model.cfg;
+    if (!cmuIn([P.x, P.y, P.w, P.h], x, y)) { this.panel = false; return; }
+    if (cmuIn(P.minus, x, y)) { this._setShift(c.shift - CMUMETERS.SHIFT_STEP, true); }
+    else if (cmuIn(P.plus, x, y)) { this._setShift(c.shift + CMUMETERS.SHIFT_STEP, true); }
+    else if (cmuIn(P.beep, x, y)) { this.model.setCfg("beep", c.beep ? 0 : 1); this._send({ beep: this.model.cfg.beep }); }
+    else if (cmuIn(P.alert, x, y)) { this.model.setCfg("shon", c.shon ? 0 : 1); this._send({ shon: this.model.cfg.shon }); }
 };
 
 CmuMetersTmplt.prototype._onTap = function (x, y)
@@ -380,6 +550,37 @@ CmuMetersTmplt.prototype._rpmScale = function (y)   // ticks every 500 rpm, numb
     this._text(776, y + 48, "\u00d71000 rpm", 12, C.dim, "right");
 };
 
+// the shift alert point on the rpm bar: line and triangle (hollow when the beep is off)
+CmuMetersTmplt.prototype._shiftMark = function (y, h)
+{
+    var c = this.ctx, m = this.model.cfg, C = CMUMETERS.C, x = this._markX();
+    if (!m.shon) { return; }
+    this._rect(Math.round(x) - 1, y - 8, 3, h + 16, C.ink);
+    c.beginPath(); c.moveTo(x - 8, y - 18); c.lineTo(x + 8, y - 18); c.lineTo(x, y - 8); c.closePath();
+    if (m.beep) { c.fillStyle = C.ink; c.fill(); } else { c.strokeStyle = C.ink; c.lineWidth = 2; c.stroke(); }
+    if (this.drag && this.drag.moved) {   // the value while dragging, under the finger's side
+        this._text(Math.max(80, Math.min(720, x)), y + h + 70, cmuFmt(m.shift, 0) + " rpm", 28, C.ink, "center", true);
+    }
+};
+
+CmuMetersTmplt.prototype._drawPanel = function ()
+{
+    var P = CMU_PANEL, C = CMUMETERS.C, m = this.model.cfg, self = this;
+    this.ctx.globalAlpha = 0.62; this._rect(0, 0, CMUMETERS.W, CMUMETERS.H, "#000000"); this.ctx.globalAlpha = 1;
+    this._rect(P.x, P.y, P.w, P.h, "#15191a");
+    function button(r, label, on) {
+        if (on) { self._rect(r[0], r[1], r[2], r[3], C.ink); }
+        else { self.ctx.strokeStyle = C.dim; self.ctx.lineWidth = 2; self.ctx.strokeRect(r[0], r[1], r[2], r[3]); }
+        self._text(r[0] + r[2] / 2, r[1] + r[3] / 2 + 9, label, 24, on ? C.bg : C.ink, "center", true);
+    }
+    this._text(400, 116, "SHIFT ALERT", 20, C.dim, "center");
+    button(P.minus, "\u2212", false); button(P.plus, "+", false);
+    this._text(400, 222, cmuFmt(m.shift, 0), 64, m.shon ? C.ink : C.dim, "center", true);
+    this._text(400, 250, "rpm", 16, C.dim, "center");
+    button(P.beep, m.beep ? "BEEP ON" : "BEEP OFF", !!m.beep);
+    button(P.alert, m.shon ? "ALERT ON" : "ALERT OFF", !!m.shon);
+};
+
 CmuMetersTmplt.prototype._coolChip = function ()
 {
     var st = this.model.coolState();
@@ -446,6 +647,7 @@ CmuMetersTmplt.prototype._drawEngine = function ()
     this._coolChip();
     this._rpmBar(56, 64, s.rpm, 40);
     this._rpmScale(122);
+    this._shiftMark(56, 64);
     this._text(24, 200, "RPM", 15, C.dim);
     this._text(24, 250, cmuFmt(d.rpm, 0), 48, d.rpm === null ? C.dim : C.ink, "left", true);
     this._text(270, 390, d.gear ? String(d.gear) : "-", 220, d.gear ? C.ink : C.dim, "center", true);
@@ -503,7 +705,7 @@ CmuMetersTmplt.prototype._drawVitals = function ()
 CmuMetersTmplt.prototype._drawQuiet = function ()
 {
     var m = this.model, s = m.shown, d = m.digits || {};
-    var flash = s.rpm !== null && s.rpm >= CMUMETERS.SHIFT_AT && (Math.floor(m.now() / 250) % 2 === 0);
+    var flash = m.cfg.shon && s.rpm !== null && s.rpm >= m.cfg.shift && (Math.floor(m.now() / 250) % 2 === 0);
     if (flash) { this._rect(0, 0, CMUMETERS.W, 14, CMUMETERS.C.warn); }
     else { this._rpmBar(0, 14, s.rpm, 60); }
     this._text(776, 456, d.gear ? String(d.gear) : "", 54, "#5c6461", "right", true);
@@ -519,6 +721,14 @@ CmuMetersTmplt.prototype._draw = function ()
     else { this._drawQuiet(); }
     if (page !== "QUIET") { this._dots(); }
     this._back(page === "QUIET");
+    if (this.panel) { this._drawPanel(); }
+    if (this.toast) {
+        if (new Date().getTime() > this.toast.until) { this.toast = null; }
+        else {
+            this._rect(250, 200, 300, 64, "#15191a");
+            this._text(400, 242, this.toast.text, 24, CMUMETERS.C.ink, "center", true);
+        }
+    }
     this._warning();
 };
 
@@ -526,6 +736,34 @@ CmuMetersTmplt.prototype._draw = function ()
 
 CmuMetersTmplt.prototype.handleControllerEvent = function (eventID)
 {
+    var self = this;
+    // the knob sends selectStart when pressed and select when released (no hold event): a press
+    // held HOLD_MS toggles the shift beep, and its release is then not a press of its own
+    if (eventID === "selectStart") {
+        if (!this._knobDown) {   // key repeat sends more selectStart while held
+            this._knobDown = true;
+            this._holdFired = false;
+            this._knobTimer = setTimeout(function () {
+                self._knobTimer = null;
+                if (self._knobDown) { self._holdFired = true; self._toggleBeep(); }
+            }, CMUMETERS.HOLD_MS);
+        }
+        return "consumed";
+    }
+    if (eventID === "select") {
+        var held = this._holdFired;
+        this._knobDown = false; this._holdFired = false;
+        if (this._knobTimer) { clearTimeout(this._knobTimer); this._knobTimer = null; }
+        if (held) { return "consumed"; }
+    }
+    if (this.panel) {   // the knob adjusts the open panel
+        switch (eventID) {
+        case "cw": case "right": this._setShift(this.model.cfg.shift + CMUMETERS.SHIFT_STEP, true); return "consumed";
+        case "ccw": case "left": this._setShift(this.model.cfg.shift - CMUMETERS.SHIFT_STEP, true); return "consumed";
+        case "select": this.panel = false; return "consumed";
+        default: break;
+        }
+    }
     switch (eventID) {
     case "cw":
     case "right":
@@ -538,7 +776,7 @@ CmuMetersTmplt.prototype.handleControllerEvent = function (eventID)
     case "select":
         if (CMUMETERS.PAGES[CMUMETERS.page] === "DRIVE") { this.model.resetMax(); }
         return "consumed";
-    case "selectStart": case "leftStart": case "rightStart": case "up": case "down": case "upStart": case "downStart":
+    case "leftStart": case "rightStart": case "up": case "down": case "upStart": case "downStart":
         return "consumed";
     default:
         return "ignored";   // BACK, HOME and the rest: stock handling
@@ -551,6 +789,9 @@ CmuMetersTmplt.prototype.cleanUp = function ()
     if (this._timer) { clearTimeout(this._timer); }
     if (this._raf && window.cancelAnimationFrame) { window.cancelAnimationFrame(this._raf); }
     if (this._reconnectTimer) { clearTimeout(this._reconnectTimer); }
+    if (this._holdTimer) { clearTimeout(this._holdTimer); }
+    if (this._knobTimer) { clearTimeout(this._knobTimer); }
+    CMUMETERS.interceptBack = null;
     if (this.ws) {
         this.ws.onclose = null;
         try { this.ws.close(); } catch (e) { /* already closed */ }
@@ -559,6 +800,7 @@ CmuMetersTmplt.prototype.cleanUp = function ()
     if (this.divElt) {
         this.divElt.removeEventListener("mousedown", this._downHandler, false);
         this.divElt.removeEventListener("mouseup", this._upHandler, false);
+        this.divElt.removeEventListener("mousemove", this._moveHandler, false);
     }
 };
 

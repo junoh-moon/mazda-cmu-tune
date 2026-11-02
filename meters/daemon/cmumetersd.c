@@ -578,6 +578,7 @@ static void motion_reset(void)
 #define SHIFT_MIN 2000
 #define SHIFT_MAX 7500
 static int g_shift_rpm = 7000, g_shift_on = 1, g_beep_on = 1;
+static int g_scale = 0;   /* ENGINE rpm scale: 0 auto (TRACK from a 5,000 shift point), 1 linear, 2 track */
 
 static int shift_clamp(long r)
 {
@@ -589,13 +590,14 @@ static void load_state(void)
 {
     FILE *f = fopen(g_state_path, "r");
     double k, b;
-    int r, on, bp;
+    int r, on, bp, sc;
     if (!f) return;
     /* brk_g_per_count is from versions that learned the brake scale; read and ignored */
     if (fscanf(f, "k_rpm_per_kmh %lf brk_g_per_count %lf ", &k, &b) == 2) {
         if (k >= K_MIN && k <= K_MAX) g_k_rpm_per_kmh = k;
         if (fscanf(f, "shift %d on %d beep %d", &r, &on, &bp) == 3) {   /* absent in older files */
             g_shift_rpm = shift_clamp(r); g_shift_on = on != 0; g_beep_on = bp != 0;
+            if (fscanf(f, " scale %d", &sc) == 1 && sc >= 0 && sc <= 2) g_scale = sc;   /* absent before */
         }
     }
     fclose(f);
@@ -608,8 +610,8 @@ static void save_state(void)
     snprintf(tmp, sizeof tmp, "%s.new", g_state_path);
     f = fopen(tmp, "w");
     if (!f) return;
-    fprintf(f, "k_rpm_per_kmh %.4f brk_g_per_count 0\nshift %d on %d beep %d\n", g_k_rpm_per_kmh,
-            g_shift_rpm, g_shift_on, g_beep_on);
+    fprintf(f, "k_rpm_per_kmh %.4f brk_g_per_count 0\nshift %d on %d beep %d scale %d\n", g_k_rpm_per_kmh,
+            g_shift_rpm, g_shift_on, g_beep_on, g_scale);
     if (fclose(f) == 0) rename(tmp, g_state_path);
 }
 
@@ -753,9 +755,9 @@ static int build_frame(char *buf, size_t cap, uint64_t t)
         NUM(g_volt_at && t - g_volt_at < VOLT_STALE_MS, "%.2f", g_volt, svo);   /* from VBS over D-Bus */
         n = snprintf(buf, cap,
                      "{\"t\":%llu,\"smdb\":%d,\"live\":%d,\"v\":%s,\"rpm\":%s,\"gear\":%s,\"ay\":%s,\"ax\":%s,"
-                     "\"thr\":%s,\"brk\":%s,\"ct\":%s,\"it\":%s,\"ot\":%s,\"volt\":%s,\"shift\":%d,\"shon\":%d,\"beep\":%d}",
+                     "\"thr\":%s,\"brk\":%s,\"ct\":%s,\"it\":%s,\"ot\":%s,\"volt\":%s,\"shift\":%d,\"shon\":%d,\"beep\":%d,\"scale\":%d}",
                      (unsigned long long)t, g_map != NULL, live, sv, sr, sg, say, sax, sth, sbr, sct, sit, sot, svo,
-                     g_shift_rpm, g_shift_on, g_beep_on);
+                     g_shift_rpm, g_shift_on, g_beep_on, g_scale);
     }
 #undef NUM
     if (g_last_stats_log == 0) g_last_stats_log = t;
@@ -845,8 +847,9 @@ static void handle_text(const char *s, size_t n)
         if (json_int(s, n, "\"shift\":", &v)) g_shift_rpm = shift_clamp(v);
         if (json_int(s, n, "\"shon\":", &v)) g_shift_on = v != 0;
         if (json_int(s, n, "\"beep\":", &v)) g_beep_on = v != 0;
+        if (json_int(s, n, "\"scale\":", &v) && v >= 0 && v <= 2) g_scale = (int)v;
         save_state();
-        logf_("shift %d on %d beep %d", g_shift_rpm, g_shift_on, g_beep_on);
+        logf_("shift %d on %d beep %d scale %d", g_shift_rpm, g_shift_on, g_beep_on, g_scale);
         return;
     }
     /* the page reports its drawing rate every 10 s ({"fps":x,"page":"DRIVE",...}). The latest

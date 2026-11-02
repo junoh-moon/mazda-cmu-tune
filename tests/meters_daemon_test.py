@@ -445,6 +445,13 @@ def main():
         ws.send_text('{"set":1,"shift":-5,"shon":1,"beep":1}')
         j = wait_for(ws, lambda j: j['shift'] == 2000, 2)
         check(j and j['shift'] == 2000 and j['shon'] == 1 and j['beep'] == 1, 'shift clamped to 2000')
+        check(j and j['scale'] == 0, 'rpm scale default AUTO (0)')
+        ws.send_text('{"set":1,"scale":2}')
+        j = wait_for(ws, lambda j: j['scale'] == 2, 2)
+        check(j and j['scale'] == 2, 'rpm scale set to TRACK')
+        ws.send_text('{"set":1,"scale":7}')
+        time.sleep(0.3)
+        check(ws.latest()['scale'] == 2, 'an unknown rpm scale is ignored')
         # ping -> pong
         ws.send_text('hi', op=9)
         op = None
@@ -627,7 +634,7 @@ def main():
             d.kill()
     check(d.returncode == 0, f'clean exit on SIGTERM (rc={d.returncode})')
     check(os.path.exists(state) and 'k_rpm_per_kmh' in open(state).read(), 'learned factors saved')
-    check('shift 2000 on 1 beep 1' in open(state).read(), 'shift settings kept in the state file')
+    check('shift 2000 on 1 beep 1 scale 2' in open(state).read(), 'shift and scale settings kept in the state file')
     dbus_voltage_test(exe, tmp)
     print(f'{fails} failed')
     sys.exit(1 if fails else 0)

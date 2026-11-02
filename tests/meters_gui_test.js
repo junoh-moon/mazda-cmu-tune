@@ -194,7 +194,7 @@ function el() {
   advance(100);
   check(calls.fillText.indexOf('--') >= 0, 'no data yet -> "--"');
   function feed(d) { ws.onmessage({ data: JSON.stringify(d) }); }
-  const full = { t: 1, smdb: 1, live: 1, v: 64.21, rpm: 7250, gear: 4, ay: 0.48, ax: -0.3, thr: 94, brk: 12, ct: 92, it: 30, ot: 21, volt: null };
+  const full = { t: 1, smdb: 1, live: 1, v: 64.21, rpm: 7250, gear: 4, ay: 0.48, ax: -0.3, thr: 94, brk: 12, ct: 92, it: 30, ot: 21, volt: null, scale: 1 };
   feed(full); advance(300);
   calls.fillText.length = 0; feed(full); advance(40);
   check(calls.fillText.indexOf('64') >= 0 && calls.fillText.indexOf('0.48') >= 0, 'DRIVE shows speed 64 and LAT 0.48');
@@ -295,15 +295,39 @@ function el() {
   const m3 = 24 + 3000 / 8000 * 752;
   touch(m3, 90, m3, 90);
   check(t.panel === true, 'tap on the mark opens the panel');
-  touch(560, 200, 560, 200);
+  touch(560, 130, 560, 130);
   check(t.model.cfg.shift === 3100 && ws.sent[ws.sent.length - 1] === '{"set":1,"shift":3100}', 'panel + -> 3,100');
   check(t.handleControllerEvent('ccw') === 'consumed' && t.model.cfg.shift === 3000, 'knob in the panel: -100');
-  touch(280, 320, 280, 320);
+  touch(280, 245, 280, 245);
   check(t.model.cfg.beep === 0 && ws.sent[ws.sent.length - 1] === '{"set":1,"beep":0}', 'panel BEEP -> off');
   calls.fillText.length = 0; advance(40);
   check(calls.fillText.indexOf('SHIFT ALERT') >= 0 && calls.fillText.indexOf('BEEP OFF') >= 0, 'panel drawn');
-  touch(60, 60, 60, 60);
+  touch(60, 300, 60, 300);
   check(t.panel === false && vm.runInContext('CMUMETERS.page', ctx) === 1, 'tap outside closes the panel');
+  // knob press on ENGINE opens the panel, press again closes it
+  check(t.handleControllerEvent('selectStart') === 'consumed' && t.handleControllerEvent('select') === 'consumed' && t.panel === true,
+        'knob press on ENGINE opens the panel');
+  t.handleControllerEvent('selectStart'); t.handleControllerEvent('select');
+  check(t.panel === false, 'knob press in the panel closes it');
+  // rpm scale: LINEAR / AUTO / TRACK buttons in the panel; AUTO is TRACK from a 5,000 shift point
+  t.panel = true;
+  touch(550, 362, 550, 362);
+  check(t.model.cfg.scale === 2 && ws.sent[ws.sent.length - 1] === '{"set":1,"scale":2}', 'panel TRACK -> scale 2 sent');
+  t.panel = false; calls.fillText.length = 0; advance(40);
+  check(calls.fillText.indexOf('\u00d71000 rpm \u00b7 TRACK') >= 0, 'TRACK scale drawn');
+  t.model.setCfg('shift', 7200);
+  check(Math.abs(t._markX() - (24 + (0.2 + 0.8 * 3200 / 4000) * 752)) < 0.01, 'mark 7,200 placed on the TRACK scale (84 %)');
+  t.model.setCfg('scale', 0); t.model.setCfg('shift', 3000);
+  check(!t._track(), 'AUTO with a 3,000 shift point: LINEAR');
+  t.model.setCfg('shift', 5000);
+  check(t._track(), 'AUTO with a 5,000 shift point: TRACK');
+  check(Math.abs(t._xRpm(t._rpmX(6300)) - 6300) < 0.01 && Math.abs(t._xRpm(t._rpmX(2500)) - 2500) < 0.01, 'TRACK x <-> rpm round trip');
+  // AUTO: a drag from 5,100 to 4,900 keeps the TRACK mapping until released (no jump to another value)
+  t.model.setCfg('shift', 5100);
+  const x51 = t._rpmX(5100), x49 = t._rpmX(4900);
+  L.mousedown({ clientX: x51, clientY: 90 }); L.mousemove({ clientX: x49, clientY: 92 }); L.mouseup({ clientX: x49, clientY: 92 });
+  check(t.model.cfg.shift === 4900 && !t._track(), 'AUTO drag 5,100 -> 4,900 saves 4,900, then LINEAR');
+  t.model.setCfg('scale', 1); t._send({ scale: 1 }); t.model.setCfg('shift', 3000); t._send({ shift: 3000 });
   // plan A by holding the bar
   L.mousedown({ clientX: 120, clientY: 90 }); advance(1100); L.mouseup({ clientX: 120, clientY: 90 });
   check(t.panel === true, 'hold the rpm bar 1 s -> panel');

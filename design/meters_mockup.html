@@ -1,0 +1,292 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>CMU 계기판 화면 시안</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Saira+Semi+Condensed:wght@400;600;700&family=IBM+Plex+Sans+KR:wght@400;600&display=swap" rel="stylesheet">
+<style>
+:root {
+  /* layout: a reading column of design notes; each car screen is an 800x480 frame drawn as SVG */
+  --page: #f3f4f2; --ink: #1d2224; --muted: #5d6669; --rule: #d5d9d6; --accent: #2f6f7a;
+  --car-bg: #0b0d0e; --car-ink: #e8ecea; --car-dim: #7d8783; --car-line: #262c2e;
+  --ok: #8fbf9a; --cold: #5aa7e0; --warn: #f0a33a; --crit: #e5483b; --thr: #7fcf8f;
+  --display: "Saira Semi Condensed", "Arial Narrow", sans-serif;
+  --body: "IBM Plex Sans KR", "Apple SD Gothic Neo", "Noto Sans KR", sans-serif;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) { --page: #15191a; --ink: #e3e7e5; --muted: #9aa4a1; --rule: #2c3335; --accent: #7cc0c9; color-scheme: dark; }
+}
+:root[data-theme="dark"] { --page: #15191a; --ink: #e3e7e5; --muted: #9aa4a1; --rule: #2c3335; --accent: #7cc0c9; color-scheme: dark; }
+html, body { background: var(--page); color: var(--ink); margin: 0; }
+body { font-family: var(--body); line-height: 1.6; }
+main { max-width: 880px; margin: 0 auto; padding: 32px 16px 64px; display: grid; gap: 40px; }
+h1 { font-size: 1.7rem; margin: 0; text-wrap: balance; }
+h2 { font-size: 1.2rem; margin: 0 0 8px; text-wrap: balance; }
+p, li { max-width: 68ch; }
+.lede { color: var(--muted); margin: 6px 0 0; }
+section { display: grid; gap: 12px; }
+.screen { width: 100%; max-width: 800px; aspect-ratio: 800 / 480; background: var(--car-bg); border-radius: 6px; box-shadow: 0 0 0 1px var(--rule); }
+.screen svg { width: 100%; height: 100%; display: block; }
+.notes { margin: 0; padding-left: 20px; }
+.notes li { margin: 2px 0; }
+.tag { display: inline-block; font-size: .78rem; padding: 1px 8px; border-radius: 999px; border: 1px solid var(--rule); color: var(--muted); margin-right: 6px; }
+table { border-collapse: collapse; width: 100%; font-size: .92rem; }
+th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--rule); vertical-align: top; }
+th { color: var(--muted); font-weight: 600; }
+.demo { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+button { font: inherit; padding: 6px 14px; border-radius: 6px; border: 1px solid var(--accent); background: transparent; color: var(--accent); cursor: pointer; }
+button[aria-pressed="true"] { background: var(--accent); color: var(--page); }
+button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.two { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+@media (max-width: 640px) { .two { grid-template-columns: 1fr; } }
+.cap { font-size: .85rem; color: var(--muted); margin: 4px 0 0; }
+</style>
+</head>
+<body>
+<main>
+<header>
+  <h1>CMU 계기판 화면 시안</h1>
+  <p class="lede">2019 MX-5 ND2 센터 화면(800×480)용 계기판 앱의 첫 시안입니다. 값은 예시이며, 아직 아무것도 구현하지 않았습니다. 차 화면 문구는 영어로 둡니다.</p>
+</header>
+
+<section>
+  <h2>원칙</h2>
+  <ul class="notes">
+    <li><b>계기판에 없는 것을 보여 줍니다.</b> 회전계와 속도계는 이미 계기판에 있습니다. 센터 화면의 주인공은 G, 페달, 냉각수·흡기 온도처럼 계기판에 없는 값입니다.</li>
+    <li><b>한 화면에 주인공 하나, 보조 값은 4개 이하.</b> 시선이 한 번에 2초를 넘지 않게 합니다.</li>
+    <li><b>그리는 속도와 숫자 바뀌는 속도를 나눕니다.</b> 막대·바늘·G 점은 매 프레임 부드럽게 움직이고, 숫자는 초당 4번만 바꿉니다. 10 Hz로 숫자를 바꾸면 깜빡임처럼 시선을 끕니다.</li>
+    <li><b>빨리 변하는 값은 모양으로, 천천히 변하는 값은 숫자로.</b> 회전수·페달·G는 막대와 점, 온도는 숫자.</li>
+    <li><b>색은 상태에만 씁니다.</b> 평소에는 흑백이고, 차가움(파랑)·주의(주황)·위험(빨강)일 때만 색이 납니다.</li>
+    <li><b>오래된 값은 붙들지 않습니다.</b> 운동 신호는 0.3초, 온도는 5초 넘게 새 값이 없으면 회색 <code>--</code>로 바꿉니다.</li>
+    <li><b>운전 중에는 노브만.</b> 돌리면 화면 넘김, 누르면 그 화면의 한 가지 동작(MAX 초기화). 설정은 정차 중 터치로만.</li>
+    <li><b>위치는 늘 같습니다.</b> 같은 값은 늘 같은 자리에 있어 보지 않고도 찾게 합니다. 숫자는 고정폭이라 옆으로 흔들리지 않습니다.</li>
+  </ul>
+</section>
+
+<section aria-labelledby="p1">
+  <h2 id="p1"><span class="tag">1 / 4</span>DRIVE: 주행 중 기본 화면</h2>
+  <div class="screen"><svg id="s-drive" viewBox="0 0 800 480" role="img" aria-label="DRIVE 화면: G 원과 페달 막대"></svg></div>
+  <ul class="notes">
+    <li>왼쪽 G 원: 점은 몸이 쏠리는 방향으로 움직입니다(제동하면 위로). 1.5초 꼬리와 방향별 최대값(MAX 윤곽선)을 함께 그립니다. 노브를 누르면 MAX를 지웁니다.</li>
+    <li>G는 약 3 Hz 저역 필터를 거칩니다. 요철 순간값이 튀어 MAX가 부풀지 않게 하려는 것입니다. 횡 G는 차가 보내는 값(속도×yaw에 가까움)이라 미끄러질 때는 실제와 다를 수 있습니다.</li>
+    <li>오른쪽: 가속 페달과 브레이크 막대. 브레이크는 단위 없는 상대값이라 눈금 숫자를 달지 않습니다.</li>
+    <li>속도·단수는 작게 둡니다. 맥락용이지 주인공이 아닙니다.</li>
+  </ul>
+</section>
+
+<section aria-labelledby="p2">
+  <h2 id="p2"><span class="tag">2 / 4</span>ENGINE: 회전수와 단수</h2>
+  <div class="screen"><svg id="s-engine" viewBox="0 0 800 480" role="img" aria-label="ENGINE 화면: 회전수 막대와 단수"></svg></div>
+  <ul class="notes">
+    <li>위쪽 전체 폭 회전수 막대: 0~8,000, ND2 레드라인 7,500. 7,000부터 주황, 7,500부터 빨강. 레드라인 값은 설정으로 바꿉니다.</li>
+    <li>숫자 회전수는 50 단위로 반올림하고 초당 4번만 바꿉니다.</li>
+    <li>예시로 흡기 온도를 <code>--</code>로 그렸습니다. 새 값이 5초 넘게 없을 때 이렇게 보입니다.</li>
+  </ul>
+</section>
+
+<section aria-labelledby="p3">
+  <h2 id="p3"><span class="tag">3 / 4</span>VITALS: 시동 직후와 평소 상태</h2>
+  <div class="screen"><svg id="s-vitals" viewBox="0 0 800 480" role="img" aria-label="VITALS 화면: 냉각수 온도와 예열 상태"></svg></div>
+  <ul class="notes">
+    <li>ND 계기판에는 냉각수 온도계가 없고 저온·과열 경고등만 있습니다. 숫자 냉각수 온도와 예열 상태가 이 화면의 존재 이유입니다.</li>
+    <li>예열 단계(예시 경계): COLD 60 °C 미만, WARMING 60~80, OK 80~104, HOT 105 이상(주황), 110 이상(빨강). 오일 온도는 CMU로 들어오지 않아 냉각수로 대신합니다.</li>
+    <li>전압·외기온은 SMDB에 없어 다른 경로를 찾아야 합니다. 시안에는 자리만 두었습니다.</li>
+    <li>엔진이 COLD/WARMING이면 다른 화면 오른쪽 위에도 작은 파란 표시가 뜹니다.</li>
+  </ul>
+</section>
+
+<section aria-labelledby="p4">
+  <h2 id="p4"><span class="tag">4 / 4</span>QUIET: 야간·서킷용 최소 화면</h2>
+  <div class="screen"><svg id="s-quiet" viewBox="0 0 800 480" role="img" aria-label="QUIET 화면: 위쪽 가는 회전수 띠와 단수만"></svg></div>
+  <ul class="notes">
+    <li>거의 검은 화면에 위쪽 가장자리 회전수 띠와 작은 단수만 둡니다. BMW가 서킷 모드에서 센터 화면을 끄는 것과 같은 생각입니다.</li>
+    <li>변속 시점에는 띠 전체가 초당 2번 깜빡여 곁눈으로 보이게 합니다.</li>
+  </ul>
+</section>
+
+<section aria-labelledby="pw">
+  <h2 id="pw"><span class="tag">경고</span>어느 화면에서든 위쪽을 덮는 경고</h2>
+  <div class="screen"><svg id="s-warn" viewBox="0 0 800 480" role="img" aria-label="경고 예: 냉각수 과열 띠가 DRIVE 화면 위를 덮음"></svg></div>
+  <ul class="notes">
+    <li>경고는 계기판 경고등을 보조할 뿐 대신하지 않습니다. 켜짐과 꺼짐 사이에 간격(예: 105 °C에 켜고 102 °C에 끔)을 두어 경계에서 깜빡이지 않게 합니다.</li>
+  </ul>
+</section>
+
+<section aria-labelledby="pd">
+  <h2 id="pd">10 Hz 데이터를 어떻게 보여 줄까</h2>
+  <p>CMU가 받는 차속·회전수·G·yaw는 모두 약 10 Hz입니다(실차 기록). 아래 두 그림은 같은 10 Hz 데이터를 받아 왼쪽은 그대로, 오른쪽은 부드럽게 그립니다.</p>
+  <div class="demo">
+    <button id="play" aria-pressed="false" type="button">재생</button>
+    <span class="cap">재생을 누르면 가상의 코너 주행 데이터가 10 Hz로 들어옵니다.</span>
+  </div>
+  <div class="two">
+    <div><div class="screen"><svg id="d-raw" viewBox="0 0 400 240" role="img" aria-label="10 Hz 그대로"></svg></div><p class="cap">10 Hz 그대로: 점이 0.1초마다 뛰고, 숫자가 깜빡입니다.</p></div>
+    <div><div class="screen"><svg id="d-smooth" viewBox="0 0 400 240" role="img" aria-label="부드럽게"></svg></div><p class="cap">부드럽게: 점은 매 프레임 따라가고(지연 약 70 ms), 숫자는 초당 4번.</p></div>
+  </div>
+</section>
+
+<section aria-labelledby="pn">
+  <h2 id="pn">노브와 터치</h2>
+  <table>
+    <thead><tr><th>입력</th><th>동작</th></tr></thead>
+    <tbody>
+      <tr><td>노브 돌리기</td><td>DRIVE → ENGINE → VITALS → QUIET → DRIVE 순환</td></tr>
+      <tr><td>노브 누르기</td><td>DRIVE: MAX 지우기. 다른 화면: 없음</td></tr>
+      <tr><td>BACK</td><td>앱 나가기(홈)</td></tr>
+      <tr><td>터치(정차 중)</td><td>아래 점을 눌러 화면 선택. 설정(레드라인, 단위)은 후속</td></tr>
+      <tr><td>다시 열 때</td><td>마지막에 보던 화면으로. 후방 카메라·AA에서 돌아와도 같은 화면</td></tr>
+    </tbody>
+  </table>
+</section>
+</main>
+
+<script>
+(function () {
+  var C = { bg: "#0b0d0e", ink: "#e8ecea", dim: "#7d8783", line: "#262c2e", ok: "#8fbf9a", cold: "#5aa7e0", warn: "#f0a33a", crit: "#e5483b", thr: "#7fcf8f" };
+  var F = "Saira Semi Condensed, Arial Narrow, sans-serif";
+  function t(x, y, s, size, fill, anchor, weight) {
+    return '<text x="' + x + '" y="' + y + '" font-family="' + F + '" font-size="' + size + '" fill="' + fill + '" text-anchor="' + (anchor || "start") + '" font-weight="' + (weight || 600) + '" style="font-variant-numeric: tabular-nums">' + s + '</text>';
+  }
+  function dots(active) {
+    var s = "";
+    for (var i = 0; i < 4; i++) s += '<circle cx="' + (370 + i * 20) + '" cy="462" r="4" fill="' + (i === active ? C.ink : C.line) + '"/>';
+    return s;
+  }
+  function title(name) { return t(24, 36, name, 18, C.dim, "start", 600); }
+  function gCircle(cx, cy, r, gx, gy, trail, peak) {
+    var s = '<circle cx="' + cx + '" cy="' + cy + '" r="' + r + '" fill="none" stroke="' + C.line + '" stroke-width="2"/>' +
+      '<circle cx="' + cx + '" cy="' + cy + '" r="' + r / 2 + '" fill="none" stroke="' + C.line + '" stroke-width="1.5"/>' +
+      '<line x1="' + (cx - r) + '" y1="' + cy + '" x2="' + (cx + r) + '" y2="' + cy + '" stroke="' + C.line + '"/>' +
+      '<line x1="' + cx + '" y1="' + (cy - r) + '" x2="' + cx + '" y2="' + (cy + r) + '" stroke="' + C.line + '"/>';
+    if (peak) {
+      var pts = [];
+      for (var i = 0; i < peak.length; i++) {
+        var a = i / peak.length * Math.PI * 2;
+        pts.push((cx + Math.cos(a) * peak[i] * r).toFixed(1) + "," + (cy - Math.sin(a) * peak[i] * r).toFixed(1));
+      }
+      s += '<polygon points="' + pts.join(" ") + '" fill="none" stroke="' + C.dim + '" stroke-width="1.5" stroke-dasharray="5 4"/>';
+    }
+    if (trail) for (var j = 0; j < trail.length; j++) {
+      var p = trail[j];
+      s += '<circle cx="' + (cx + p[0] * r) + '" cy="' + (cy - p[1] * r) + '" r="' + (4 + j) + '" fill="' + C.ink + '" opacity="' + (0.12 + j * 0.08) + '"/>';
+    }
+    s += '<circle cx="' + (cx + gx * r) + '" cy="' + (cy - gy * r) + '" r="14" fill="' + C.ink + '"/>';
+    return s;
+  }
+  function vbar(x, y, w, h, frac, color, label) {
+    return '<rect x="' + x + '" y="' + y + '" width="' + w + '" height="' + h + '" fill="' + C.line + '" rx="3"/>' +
+      '<rect x="' + x + '" y="' + (y + h * (1 - frac)) + '" width="' + w + '" height="' + (h * frac) + '" fill="' + color + '" rx="3"/>' +
+      t(x + w / 2, y + h + 26, label, 16, C.dim, "middle");
+  }
+  function rpmBar(y, h, rpm, segs) {
+    var s = "", n = segs || 40, max = 8000;
+    for (var i = 0; i < n; i++) {
+      var lo = i / n * max, w = 752 / n;
+      var col = lo >= 7500 ? C.crit : lo >= 7000 ? C.warn : C.ink;
+      var lit = lo < rpm;
+      s += '<rect x="' + (24 + i * w + 1) + '" y="' + y + '" width="' + (w - 3) + '" height="' + h + '" fill="' + (lit ? col : C.line) + '" opacity="' + (lit ? 1 : 0.9) + '"/>';
+    }
+    return s;
+  }
+  var peak = [];
+  for (var k = 0; k < 24; k++) { var a = k / 24 * Math.PI * 2; peak.push(0.55 + 0.35 * Math.abs(Math.cos(a)) * (Math.cos(a) < 0 ? 1.05 : 0.95) + (Math.sin(a) > 0 ? 0.18 * Math.sin(a) : 0.02)); }
+
+  function drive(warn) {
+    var s = '<rect width="800" height="480" fill="' + C.bg + '"/>' + title("DRIVE") +
+      gCircle(250, 245, 185, 0.48, 0.30, [[0.20, 0.42], [0.28, 0.40], [0.36, 0.37], [0.43, 0.33]], peak) +
+      t(250, 52, "BRAKE", 14, C.dim, "middle") + t(250, 452, "ACCEL", 14, C.dim, "middle") +
+      t(52, 250, "L", 16, C.dim, "middle") + t(448, 250, "R", 16, C.dim, "middle") +
+      t(412, 85, "MAX", 14, C.dim, "start") + t(412, 106, "1.0 g", 14, C.dim, "start") +
+      vbar(520, 90, 46, 250, 0.08, C.thr, "THR") + vbar(600, 90, 46, 250, 0.55, C.crit, "BRK") +
+      t(690, 120, "LAT", 15, C.dim) + t(690, 156, "0.48", 36, C.ink) +
+      t(690, 210, "LONG", 15, C.dim) + t(690, 246, "−0.30", 36, C.ink) +
+      t(690, 300, "SPEED", 15, C.dim) + t(690, 336, "64", 36, C.ink) +
+      t(690, 390, "GEAR", 15, C.dim) + t(690, 426, "3", 36, C.ink) + dots(0);
+    if (warn) s += '<rect x="0" y="0" width="800" height="78" fill="' + C.crit + '"/>' +
+      t(24, 50, "COOLANT HOT", 30, "#fff", "start", 700) + t(776, 50, "107 °C", 30, "#fff", "end", 700);
+    return s;
+  }
+  function engine() {
+    return '<rect width="800" height="480" fill="' + C.bg + '"/>' + title("ENGINE") +
+      rpmBar(56, 64, 7250, 40) +
+      t(24, 146, "0", 14, C.dim) + t(400, 146, "4000", 14, C.dim, "middle") + t(776, 146, "8000", 14, C.dim, "end") +
+      t(24, 200, "RPM", 15, C.dim) + t(24, 250, "7,250", 48, C.ink) +
+      t(270, 390, "4", 220, C.ink, "middle", 700) + t(270, 420, "GEAR", 15, C.dim, "middle") +
+      '<rect x="470" y="190" width="300" height="22" fill="' + C.line + '" rx="3"/><rect x="470" y="190" width="282" height="22" fill="' + C.thr + '" rx="3"/>' +
+      t(470, 182, "THROTTLE", 15, C.dim) + t(770, 182, "94 %", 15, C.ink, "end") +
+      t(470, 262, "LOAD", 15, C.dim) + t(470, 298, "88 %", 36, C.ink) +
+      t(640, 262, "INTAKE", 15, C.dim) + t(640, 298, "--", 36, C.dim) +
+      t(470, 352, "SPEED", 15, C.dim) + t(470, 388, "118", 36, C.ink) +
+      t(640, 352, "COOLANT", 15, C.dim) + t(640, 388, "92 °C", 36, C.ink) + dots(1);
+  }
+  function vitals() {
+    var x0 = 24, w = 752, lo = 20, hi = 120;
+    function px(v) { return x0 + (v - lo) / (hi - lo) * w; }
+    var band = '<rect x="' + px(20) + '" y="262" width="' + (px(60) - px(20)) + '" height="14" fill="' + C.cold + '" opacity=".55"/>' +
+      '<rect x="' + px(60) + '" y="262" width="' + (px(80) - px(60)) + '" height="14" fill="' + C.cold + '" opacity=".25"/>' +
+      '<rect x="' + px(80) + '" y="262" width="' + (px(105) - px(80)) + '" height="14" fill="' + C.line + '"/>' +
+      '<rect x="' + px(105) + '" y="262" width="' + (px(110) - px(105)) + '" height="14" fill="' + C.warn + '"/>' +
+      '<rect x="' + px(110) + '" y="262" width="' + (px(120) - px(110)) + '" height="14" fill="' + C.crit + '"/>' +
+      '<polygon points="' + px(67) + ',254 ' + (px(67) - 10) + ',238 ' + (px(67) + 10) + ',238" fill="' + C.ink + '"/>';
+    return '<rect width="800" height="480" fill="' + C.bg + '"/>' + title("VITALS") +
+      t(24, 96, "COOLANT", 18, C.dim) + t(24, 214, "67", 120, C.ink, "start", 700) + t(178, 214, "°C", 40, C.dim) +
+      '<rect x="560" y="120" width="216" height="60" rx="30" fill="none" stroke="' + C.cold + '" stroke-width="2"/>' +
+      t(668, 160, "WARMING", 26, C.cold, "middle", 700) +
+      band + t(px(20), 300, "20", 14, C.dim) + t(px(60), 300, "60", 14, C.dim, "middle") + t(px(80), 300, "80", 14, C.dim, "middle") +
+      t(px(105), 300, "105", 14, C.dim, "middle") + t(px(120), 300, "120", 14, C.dim, "end") +
+      '<line x1="24" y1="330" x2="776" y2="330" stroke="' + C.line + '"/>' +
+      t(24, 368, "INTAKE", 15, C.dim) + t(24, 410, "24 °C", 36, C.ink) +
+      t(214, 368, "GEAR", 15, C.dim) + t(214, 410, "N", 36, C.ink) +
+      t(404, 368, "VOLTAGE", 15, C.dim) + t(404, 410, "--", 36, C.dim) +
+      t(594, 368, "OUTSIDE", 15, C.dim) + t(594, 410, "--", 36, C.dim) + dots(2);
+  }
+  function quiet() {
+    return '<rect width="800" height="480" fill="#000"/>' + rpmBar(0, 14, 5200, 60) +
+      t(776, 456, "3", 54, "#5c6461", "end", 700) + dots(3);
+  }
+  document.getElementById("s-drive").innerHTML = drive(false);
+  document.getElementById("s-engine").innerHTML = engine();
+  document.getElementById("s-vitals").innerHTML = vitals();
+  document.getElementById("s-quiet").innerHTML = quiet();
+  document.getElementById("s-warn").innerHTML = drive(true);
+
+  // demo: same 10 Hz stream, drawn raw vs smoothed
+  var raw = document.getElementById("d-raw"), sm = document.getElementById("d-smooth");
+  function mini(svg, gx, gy, lat) {
+    svg.innerHTML = '<rect width="400" height="240" fill="' + C.bg + '"/>' + gCircle(120, 120, 95, gx, gy, null, null) +
+      t(250, 100, "LAT", 13, C.dim) + t(250, 140, lat, 34, C.ink);
+  }
+  var t0 = 0, prev = 0, sample = [0, 0], shown = [0, 0], digits = "0.00", rawDigits = "0.00", lastDigit = 0, lastSample = 0, timer = null;
+  function signal(time) {
+    var lat = 0.75 * Math.sin(time * 0.9) + 0.06 * Math.sin(time * 23);
+    var lon = 0.35 * Math.cos(time * 0.9) + 0.05 * Math.sin(time * 17);
+    return [lat, lon];
+  }
+  function frame(now) {
+    if (!t0) { t0 = now; prev = now; }
+    var dt = Math.min(now - prev, 100); prev = now;
+    var time = (now - t0) / 1000;
+    if (now - lastSample >= 100) { sample = signal(time); lastSample = now; rawDigits = Math.abs(sample[0]).toFixed(2); }
+    var k = 1 - Math.exp(-dt / 70);
+    shown[0] += (sample[0] - shown[0]) * k; shown[1] += (sample[1] - shown[1]) * k;
+    if (now - lastDigit >= 250) { digits = (Math.round(Math.abs(shown[0]) * 50) / 50).toFixed(2); lastDigit = now; }
+    mini(raw, sample[0], sample[1], rawDigits);
+    mini(sm, shown[0], shown[1], digits);
+    timer = requestAnimationFrame(frame);
+  }
+  mini(raw, 0.48, 0.30, "0.48"); mini(sm, 0.46, 0.29, "0.46");
+  var btn = document.getElementById("play");
+  var reduce = window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+  btn.addEventListener("click", function () {
+    var on = btn.getAttribute("aria-pressed") !== "true";
+    btn.setAttribute("aria-pressed", on ? "true" : "false");
+    btn.textContent = on ? "멈춤" : "재생";
+    if (on && !reduce) { t0 = 0; timer = requestAnimationFrame(frame); }
+    else if (timer) { cancelAnimationFrame(timer); timer = null; }
+  });
+})();
+</script>
+</body>
+</html>

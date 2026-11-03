@@ -314,6 +314,51 @@ def dbus_voltage_test(exe, tmp):
     check('member=GetGCCConfigMgmtID1' in out and 'byte 8' in out, 'the voltage query (type 8) was sent')
 
 
+def background_test(exe, tmp):
+    """After the boot delay the daemon samples without a page: a page opened later gets a full history."""
+    def cpu_s(pid):
+        f = open(f'/proc/{pid}/stat').read().rsplit(')', 1)[1].split()
+        return (int(f[11]) + int(f[12])) / os.sysconf('SC_CLK_TCK')
+    for idle, name in (('0', 'bg'), ('100000', 'boot')):
+        shm = os.path.join(tmp, 'smdb_' + name); log = os.path.join(tmp, 'log_' + name)
+        db = Smdb(shm)
+        db.vals.update({'VehicleSpeed': 3000, 'EngineSpeed': 1725, 'YawRate': 2047, 'AccelPedalPosition': 123,
+                        'BrakePressure': 252, 'EngClnt_Te_Actl': 128, 'LongitudinalAccelerometer_Qf': 1,
+                        'LateralAccelaration_Qf': 1})
+        db.write()
+        s = socket.socket(); s.bind(('127.0.0.1', 0)); port = s.getsockname()[1]; s.close()
+        d = subprocess.Popen([exe, '--shm', shm, '--port', str(port), '--log', log, '--state', os.path.join(tmp, 'st_' + name),
+                              '--pid', os.path.join(tmp, 'pid_' + name), '--dbus', os.path.join(tmp, 'nobus'), '--idle-after-ms', idle])
+        try:
+            time.sleep(0.5)
+            c0 = cpu_s(d.pid)
+            for k in range(20):   # driving with no page open: an idling engine jitters
+                poke(shm, 'EngineSpeed', 1725 + (k % 2)); time.sleep(0.1)
+            cpu = cpu_s(d.pid) - c0
+            w = Ws(port, key='PPPPPPPPPPPPPPPPPPPPPP==')
+            h = w.json(hist=True)
+            ok = h is not None and h.get('hist') == 1
+            thr = [int(h['thr'][i:i + 2], 16) for i in range(0, 1200, 2)] if ok else []
+            brk = [int(h['brk'][i:i + 2], 16) for i in range(0, 1200, 2)] if ok else []
+            if name == 'bg':
+                check(ok and thr[-15:].count(12) >= 10 and brk[-15:].count(33) >= 10,
+                      f'no page, after the boot delay: sampled, the first page gets the history ({thr[-15:]})')
+                check(cpu < 0.3, f'background sampling is cheap (cpu {cpu:.2f} s in 2 s)')
+                check(not os.path.exists(os.path.join(tmp, 'st_' + name)), 'no page, no change: state file not written')
+            else:
+                check(h is not None and 'hist' not in h, 'no page during the boot delay: nothing sampled (no history sent)')
+            j = wait_for(w, lambda j: 'thr' in j, 3)
+            check(j is not None, f'{name}: frames as usual once a page is open')
+            w.s.close()
+            check(d.poll() is None, f'{name}: daemon running')
+        finally:
+            d.terminate()
+            try:
+                d.wait(3)
+            except subprocess.TimeoutExpired:
+                d.kill()
+
+
 def main():
     tmp = tempfile.mkdtemp(prefix='cmumeters-test-')
     exe = os.path.join(tmp, 'cmumetersd')
@@ -334,7 +379,8 @@ def main():
     log = os.path.join(tmp, 'logs', 'meters.txt'); state = os.path.join(tmp, 'meters', 'state.txt')   # folders not created here
     s = socket.socket(); s.bind(('127.0.0.1', 0)); port = s.getsockname()[1]; s.close()
     pid = os.path.join(tmp, 'cmumetersd.pid')
-    d = subprocess.Popen([exe, '--shm', shm, '--port', str(port), '--log', log, '--state', state, '--pid', pid, '--period-ms', '50'])
+    d = subprocess.Popen([exe, '--shm', shm, '--port', str(port), '--log', log, '--state', state, '--pid', pid, '--period-ms', '50',
+                          '--idle-after-ms', '-1'])   # only with a page (the gap rules); background_test covers the rest
     try:
         time.sleep(0.3)
         ws = Ws(port)
@@ -707,6 +753,7 @@ def main():
     check(os.path.exists(state) and 'k_rpm_per_kmh' in open(state).read(), 'learned factors saved')
     check('shift 2000 on 1 beep 1 scale 2' in open(state).read(), 'shift and scale settings kept in the state file')
     dbus_voltage_test(exe, tmp)
+    background_test(exe, tmp)
     print(f'{fails} failed')
     sys.exit(1 if fails else 0)
 

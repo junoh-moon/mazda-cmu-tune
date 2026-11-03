@@ -12,14 +12,16 @@
  *     field trial 2026-10-04). Aligned 32-bit reads cannot tear on ARM; values from one tick are not
  *     guaranteed to come from one writer update, which is fine for a display.
  *   - No fork/exec, no other process is signalled, nothing is written outside our own log and state.
- *   - With no page connected the daemon sleeps in poll() without a timeout (no SMDB reads).
+ *   - For the first 60 s after start (the boot) the daemon reads nothing without a page. After that it
+ *     samples the SMDB without a page too (TRACE history, learning); frames, D-Bus and flash writes
+ *     stay page-only, apart from the 2-minute log and a changed state file.
  *
  * SMDB layout (checked in the firmware VM with the stock smdb-write, PHASE2_KO.md):
  *   u32 total_size, u32 entry_count, u32, u32, then entry_count records of
  *   { u32 name_offset, u32 size, u32 type (1 = int, 3 = binary), u32 data_offset }.
  * Entries are looked up by name; nothing depends on fixed offsets.
  *
- * Usage: cmumetersd [--shm PATH] [--port N] [--log PATH] [--state PATH] [--pid PATH] [--dbus SOCKET]
+ * Usage: cmumetersd [--shm PATH] [--port N] [--log PATH] [--state PATH] [--pid PATH] [--dbus SOCKET] [--idle-after-ms N]
  *                   [--period-ms N]
  */
 #define _GNU_SOURCE
@@ -732,14 +734,17 @@ static void load_state(void)
 
 static void save_state(void)
 {
-    char tmp[512];
+    static char last[256];   /* what is on flash: the same content is not written again */
+    char tmp[512], text[256];
     FILE *f;
+    snprintf(text, sizeof text, "k_rpm_per_kmh %.4f brk_g_per_count 0\nshift %d on %d beep %d scale %d\n", g_k_rpm_per_kmh,
+             g_shift_rpm, g_shift_on, g_beep_on, g_scale);
+    if (!strcmp(text, last)) return;
     snprintf(tmp, sizeof tmp, "%s.new", g_state_path);
     f = fopen(tmp, "w");
     if (!f) return;
-    fprintf(f, "k_rpm_per_kmh %.4f brk_g_per_count 0\nshift %d on %d beep %d scale %d\n", g_k_rpm_per_kmh,
-            g_shift_rpm, g_shift_on, g_beep_on, g_scale);
-    if (fclose(f) == 0) rename(tmp, g_state_path);
+    fputs(text, f);
+    if (fclose(f) == 0 && rename(tmp, g_state_path) == 0) snprintf(last, sizeof last, "%s", text);
 }
 
 static void push_speed(double t, double v)
@@ -797,8 +802,8 @@ static int gear_from(double kmh, double rpm, int learn)
 /* ---------- pedal history for the TRACE page ----------
  * The last TR_N slots of 100 ms (60 s) of throttle (0-100 %) and brake (0-254 bar, whole units),
  * kept in memory while the daemon runs so the graph survives page changes and reopening Meters.
- * Samples exist only while a page is open (the daemon reads nothing otherwise); TR_NONE marks
- * slots without a value. A new page gets the whole history once, right after its handshake. */
+ * Sampled while a page is open and, after the boot delay (--idle-after-ms), without one; TR_NONE
+ * marks slots without a value. A new page gets the whole history once, right after its handshake. */
 #define TR_N 600
 #define TR_SLOT_MS 100
 #define TR_NONE 255
@@ -844,6 +849,34 @@ static int tr_message(char *buf, size_t cap)
     for (i = 0; i < TR_N; i++) { unsigned char v = g_tr_brk[(g_tr_slot + 1 + i) % TR_N]; buf[n++] = hx[v >> 4]; buf[n++] = hx[v & 15]; }
     memcpy(buf + n, "\"}", 2); n += 2;
     return (int)n;
+}
+
+static double cpu_ms(void)
+{
+    struct timespec ts;
+    if (clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &ts) != 0) return 0;
+    return ts.tv_sec * 1000.0 + ts.tv_nsec / 1e6;
+}
+
+/* every 2 min (power-off sends no signal): maxima, G learning, own CPU use; the state file only
+ * when it changed. Without a page only intervals in which the car was live are logged. */
+static void stats_tick(uint64_t t, int page)
+{
+    static double cpu0;
+    static int any_live;
+    double c;
+    if (g_last_live && t - g_last_live < 1000) any_live = 1;
+    if (g_last_stats_log == 0) { g_last_stats_log = t; cpu0 = cpu_ms(); return; }
+    if (t - g_last_stats_log <= 120000) return;
+    c = cpu_ms();
+    if (page || any_live) {
+        logf_("stats thr_raw_max=%d brk_raw_max=%d brk_bar_max=%.1f k_rpm_per_kmh=%.3f cpu=%.2f%% page=%d",
+              g_thr_max, g_brk_max, g_brk_max * BRK_BAR_PER_COUNT - BRK_BAR_OFFSET, g_k_rpm_per_kmh,
+              (c - cpu0) * 100.0 / (double)(t - g_last_stats_log), page);
+        acc_report("lon", &g_acc_lon); acc_report("lat", &g_acc_lat);
+        save_state();
+    }
+    g_last_stats_log = t; cpu0 = c; any_live = 0;
 }
 
 static int build_frame(char *buf, size_t cap, uint64_t t)
@@ -936,6 +969,8 @@ static int build_frame(char *buf, size_t cap, uint64_t t)
     if (have_kmh && have_rpm) gear = gear_from(kmh, rpm, g_ax_ok && fabs(g_ax_filt) < 0.05);
     tr_put(t, have_thr, thr, have_brk, brk);
 
+    if (!buf) { stats_tick(t, 0); return 0; }   /* no page: sampled for the history and learning only */
+
     if (temps_ok && g_fld[F_COOL].have && g_fld[F_COOL].raw > 0 && g_fld[F_COOL].raw < 256) snprintf(sct, sizeof sct, "%d", g_fld[F_COOL].raw - 40);
     if (temps_ok && g_fld[F_INTAKE].have && g_fld[F_INTAKE].raw > 0 && g_fld[F_INTAKE].raw < 256) snprintf(sit, sizeof sit, "%d", g_fld[F_INTAKE].raw - 40);
     if (temps_ok && g_fld[F_OUTSIDE].have && g_fld[F_OUTSIDE].raw > 0 && g_fld[F_OUTSIDE].raw < 256) snprintf(sot, sizeof sot, "%d", g_fld[F_OUTSIDE].raw - 40);
@@ -959,14 +994,7 @@ static int build_frame(char *buf, size_t cap, uint64_t t)
                      g_shift_rpm, g_shift_on, g_beep_on, g_scale);
     }
 #undef NUM
-    if (g_last_stats_log == 0) g_last_stats_log = t;
-    if (t - g_last_stats_log > 120000) {   /* every 2 min while a page is open (power-off sends no signal) */
-        g_last_stats_log = t;
-        logf_("stats thr_raw_max=%d brk_raw_max=%d brk_bar_max=%.1f k_rpm_per_kmh=%.3f",
-              g_thr_max, g_brk_max, g_brk_max * BRK_BAR_PER_COUNT - BRK_BAR_OFFSET, g_k_rpm_per_kmh);
-        acc_report("lon", &g_acc_lon); acc_report("lat", &g_acc_lat);
-        save_state();
-    }
+    stats_tick(t, buf != NULL);
     return (n > 0 && (size_t)n < cap) ? n : 0;
 }
 
@@ -1157,9 +1185,10 @@ static void on_term(int s)
 
 int main(int argc, char **argv)
 {
-    int port = 52764, period = 50, ls, i, one = 1;
+    int port = 52764, period = 50, ls, i, one = 1, was_open = 0;
+    long idle_after = 60000;   /* ms after start: from then on sampled without a page too (boot first) */
     struct sockaddr_in a;
-    uint64_t next_tick = 0;
+    uint64_t next_tick = 0, started;
     for (i = 1; i + 1 < argc; i += 2) {
         if (!strcmp(argv[i], "--shm")) g_shm_path = argv[i + 1];
         else if (!strcmp(argv[i], "--port")) port = atoi(argv[i + 1]);
@@ -1168,6 +1197,7 @@ int main(int argc, char **argv)
         else if (!strcmp(argv[i], "--pid")) g_pid_path = argv[i + 1];
         else if (!strcmp(argv[i], "--dbus")) g_dbus_path = argv[i + 1];
         else if (!strcmp(argv[i], "--period-ms")) period = atoi(argv[i + 1]);
+        else if (!strcmp(argv[i], "--idle-after-ms")) idle_after = atol(argv[i + 1]);   /* < 0: only with a page */
         else { fprintf(stderr, "unknown argument %s\n", argv[i]); return 2; }
     }
     /* the speed slope needs several samples inside its 500 ms window */
@@ -1194,7 +1224,8 @@ int main(int argc, char **argv)
         return 1;
     }
     g_period_ms = period;
-    logf_("start port=%d period=%dms shm=%s", port, period, g_shm_path);
+    started = now_ms();
+    logf_("start port=%d period=%dms idle_after=%ldms shm=%s", port, period, idle_after, g_shm_path);
     {   /* for "meters off" (car/lib.sh meters_stop) */
         FILE *pf = fopen(g_pid_path, "w");
         if (pf) { fprintf(pf, "%d\n", (int)getpid()); fclose(pf); }
@@ -1202,7 +1233,7 @@ int main(int argc, char **argv)
 
     while (!g_stop) {
         struct pollfd pf[3 + MAX_CLIENTS];
-        int np = 0, any_open = 0, timeout = -1;
+        int np = 0, any_open = 0, timeout = -1, sampling;
         uint64_t t;
         pf[np].fd = ls; pf[np].events = POLLIN; np++;
         pf[np].fd = g_wake[0]; pf[np].events = POLLIN; np++;
@@ -1227,23 +1258,33 @@ int main(int argc, char **argv)
             int w = (int)(g_db_next_try > t ? g_db_next_try - t : 0);
             if (timeout < 0 || w < timeout) timeout = w;
         }
-        if (any_open) {
+        if (was_open && !any_open) {   /* the last page left */
+            if (g_db_fd >= 0) { db_close("no page"); g_db_next_try = 0; }   /* idle again: no bus traffic */
+            save_state();
+            if (g_page_report[0]) logf_("page last %s", g_page_report);
+            acc_report("lon", &g_acc_lon); acc_report("lat", &g_acc_lat);   /* what the drive taught */
+        }
+        was_open = any_open;
+        /* sampled while a page is open, and without one once the boot is over: the TRACE history and
+         * the learning then cover the whole drive (shared memory reads only, no bus, no flash) */
+        sampling = any_open || (idle_after >= 0 && t >= started + (uint64_t)idle_after);
+        if (sampling) {
             int tick_wait;
             if (next_tick == 0 || next_tick < t) next_tick = t;
             tick_wait = (int)(next_tick - t);
             if (timeout < 0 || tick_wait < timeout) timeout = tick_wait;
         } else {
-            if (next_tick) {   /* the last page left */
+            if (next_tick) {   /* sampling stopped (before the end of the boot delay) */
                 motion_reset();   /* what follows a gap must not use old history */
                 /* values that changed while nobody looked are not "fresh changes" when a page
                  * comes back: the first sample after the gap is only a new baseline */
                 reset_baseline();
-                if (g_db_fd >= 0) { db_close("no page"); g_db_next_try = 0; }   /* idle again: no bus traffic */
-                save_state();
-                if (g_page_report[0]) logf_("page last %s", g_page_report);
-                acc_report("lon", &g_acc_lon); acc_report("lat", &g_acc_lat);   /* what the drive taught */
             }
             next_tick = 0;
+            if (idle_after >= 0) {   /* wake up when the boot delay ends */
+                int w = (int)(started + (uint64_t)idle_after - t);
+                if (timeout < 0 || w < timeout) timeout = w;
+            }
         }
         if (poll(pf, (nfds_t)np, timeout) < 0 && errno != EINTR) { logf_("poll errno=%d", errno); break; }
         if (g_stop) break;
@@ -1286,9 +1327,9 @@ int main(int argc, char **argv)
         t = now_ms();
         for (i = 0; i < MAX_CLIENTS; i++)
             if (g_cl[i].fd >= 0 && !g_cl[i].open && t >= g_cl[i].since + HANDSHAKE_MS) cl_close(&g_cl[i], "handshake timeout");
-        if (any_open && next_tick && t >= next_tick) {
+        if (sampling && next_tick && t >= next_tick) {
             char frame[512];
-            int n = build_frame(frame, sizeof frame, t);
+            int n = build_frame(any_open ? frame : NULL, sizeof frame, t);
             for (i = 0; i < MAX_CLIENTS; i++)
                 if (g_cl[i].fd >= 0 && g_cl[i].open && n > 0) cl_send_frame(&g_cl[i], 1, frame, (size_t)n);
             next_tick += (uint64_t)period;

@@ -588,6 +588,12 @@ typedef struct {
     int32_t last_raw; uint64_t raw_changed; /* to notice a sensor that stopped moving */
     double hist[ACC_DELAY_MAX]; int hn, hi; /* recent sensor values, for the delay */
     int n; double sx, sy, sxx, syy, sxy;    /* the current window */
+    /* diagnostics for meters.txt, since the last report: ticks with a usable sample / bad quality
+     * flag or no value / a stopped sensor; windows compared, of which the computed value did not
+     * move, the sensor did not move, |r| was too small, and the votes; r and the window means of
+     * the moving windows; the last quality flag seen */
+    int d_ok, d_qf, d_stale, d_win, d_still, d_flat, d_weak, d_pos, d_neg, d_rn, d_qf_last;
+    double d_rsum, d_rbest, d_ms, d_mr;
 } accel_t;
 static accel_t g_acc_lon = { .delay_ms = 400 }, g_acc_lat = { .delay_ms = 50 };
 static int g_period_ms = 50;   /* the sampling period (--period-ms) */
@@ -622,15 +628,22 @@ static void acc_vote(accel_t *a, double meas, double ref, double min_sd)
     vx = a->sxx / n - (a->sx / n) * (a->sx / n);
     vy = a->syy / n - (a->sy / n) * (a->sy / n);
     r = (vx > 0 && vy > 0) ? (a->sxy / n - (a->sx / n) * (a->sy / n)) / sqrt(vx * vy) : 0;
+    a->d_win++;
+    if (vy >= min_sd * min_sd) {
+        a->d_rn++; a->d_rsum += r; a->d_ms += a->sx / n; a->d_mr += a->sy / n;
+        if (fabs(r) > fabs(a->d_rbest)) a->d_rbest = r;
+    }
     acc_window_reset(a);
-    if (vy < min_sd * min_sd) return;   /* the computed value did not move: nothing to compare */
+    if (vy < min_sd * min_sd) { a->d_still++; return; }   /* the computed value did not move: nothing to compare */
     if (vx < min_sd * min_sd / 4) {     /* it moved and the sensor did not: lose trust */
+        a->d_flat++;
         if (a->score > 0) a->score -= a->score > 1 ? 2 : 1;
         else if (a->score < 0) a->score += a->score < -1 ? 2 : 1;
         if (a->score > -ACC_SCORE_OFF && a->score < ACC_SCORE_OFF) a->sign = 0;
         return;
     }
-    if (fabs(r) < ACC_MIN_R) return;    /* timing or noise: no clear vote */
+    if (fabs(r) < ACC_MIN_R) { a->d_weak++; return; }   /* timing or noise: no clear vote */
+    if (r > 0) a->d_pos++; else a->d_neg++;
     a->score += r > 0 ? 1 : -1;
     if (a->score > ACC_SCORE_MAX) a->score = ACC_SCORE_MAX;
     if (a->score < -ACC_SCORE_MAX) a->score = -ACC_SCORE_MAX;
@@ -643,7 +656,9 @@ static void acc_vote(accel_t *a, double meas, double ref, double min_sd)
 static void acc_step(accel_t *a, int fv, int fq, double ref, int ref_ok, double min_ref)
 {
     double g;
+    if (g_fld[fq].have) a->d_qf_last = g_fld[fq].raw;
     if (!g_fld[fv].have || g_fld[fv].raw <= 0 || g_fld[fv].raw >= 8192 || !g_fld[fq].have || g_fld[fq].raw != ACC_QF_OK) {
+        a->d_qf++;
         a->ok = 0; a->hn = 0;
         acc_window_reset(a);   /* a window never spans a gap */
         return;
@@ -652,16 +667,31 @@ static void acc_step(accel_t *a, int fv, int fq, double ref, int ref_ok, double 
         uint64_t t = now_ms();
         if (!a->raw_changed || g_fld[fv].raw != a->last_raw) { a->last_raw = g_fld[fv].raw; a->raw_changed = t; }
         if (t - a->raw_changed > ACC_STALE_MS) {   /* a live sensor always jitters: this one stopped */
+            a->d_stale++;
             a->ok = 0; a->hn = 0;
             acc_window_reset(a);
             return;
         }
     }
     g = (g_fld[fv].raw - ACC_ZERO) * ACC_MS2_PER_COUNT / G0;
+    a->d_ok++;
     if (ref_ok) acc_vote(a, g, ref, min_ref); else { a->hn = 0; acc_window_reset(a); }
     if (!a->ok) a->filt = g;
     a->filt += (g - a->filt) * (1.0 - exp(-(double)g_period_ms / ACC_FILTER_MS));
     a->ok = 1;
+}
+
+/* one line per sensor for meters.txt, then the counters start again (only when something happened) */
+static void acc_report(const char *name, accel_t *a)
+{
+    if (!a->d_ok && !a->d_qf && !a->d_stale) return;
+    logf_("g learn %s score=%d sign=%d qf=%d ticks ok=%d badqf=%d stale=%d windows=%d still=%d flat=%d weak=%d "
+          "votes +%d -%d r_avg=%.2f r_best=%.2f sensor_avg=%.3f ref_avg=%.3f",
+          name, a->score, a->sign, a->d_qf_last, a->d_ok, a->d_qf, a->d_stale, a->d_win, a->d_still, a->d_flat,
+          a->d_weak, a->d_pos, a->d_neg, a->d_rn ? a->d_rsum / a->d_rn : 0.0, a->d_rbest,
+          a->d_rn ? a->d_ms / a->d_rn : 0.0, a->d_rn ? a->d_mr / a->d_rn : 0.0);
+    a->d_ok = a->d_qf = a->d_stale = a->d_win = a->d_still = a->d_flat = a->d_weak = a->d_pos = a->d_neg = a->d_rn = 0;
+    a->d_rsum = a->d_rbest = a->d_ms = a->d_mr = 0;
 }
 
 static void motion_reset(void)
@@ -934,6 +964,7 @@ static int build_frame(char *buf, size_t cap, uint64_t t)
         g_last_stats_log = t;
         logf_("stats thr_raw_max=%d brk_raw_max=%d brk_bar_max=%.1f k_rpm_per_kmh=%.3f",
               g_thr_max, g_brk_max, g_brk_max * BRK_BAR_PER_COUNT - BRK_BAR_OFFSET, g_k_rpm_per_kmh);
+        acc_report("lon", &g_acc_lon); acc_report("lat", &g_acc_lat);
         save_state();
     }
     return (n > 0 && (size_t)n < cap) ? n : 0;
@@ -1210,6 +1241,7 @@ int main(int argc, char **argv)
                 if (g_db_fd >= 0) { db_close("no page"); g_db_next_try = 0; }   /* idle again: no bus traffic */
                 save_state();
                 if (g_page_report[0]) logf_("page last %s", g_page_report);
+                acc_report("lon", &g_acc_lon); acc_report("lat", &g_acc_lat);   /* what the drive taught */
             }
             next_tick = 0;
         }

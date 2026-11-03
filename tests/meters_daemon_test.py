@@ -3,7 +3,7 @@
 the real daemon built with the host compiler, and a small WebSocket client.
 Usage: python3 tests/meters_daemon_test.py   (needs gcc)
 """
-import base64, json, os, socket, struct, subprocess, sys, tempfile, time
+import base64, json, os, re, socket, struct, subprocess, sys, tempfile, time
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 FIELDS = ['LatitudeByGPS', 'VehicleSpeed', 'EngineSpeed', 'AccelPedalPosition', 'LongitudinalAccelerometer',
@@ -529,6 +529,19 @@ def main():
         ws = Ws(port, key='MMMMMMMMMMMMMMMMMMMMMM==')
         j = wait_for(ws, lambda j: True, 2)
         check(j and j['live'] == 0, f'quick reconnect on frozen values: first frame not live ({j and j["live"]})')
+        # all pages closed above: the G learning since the last report is in the log
+        lg = open(log).read()
+        gl = re.findall(r'g learn (lon|lat) score=(-?\d+) sign=(-?\d+) qf=(\d+) ticks ok=(\d+) badqf=(\d+) stale=(\d+) '
+                        r'windows=(\d+) still=(\d+) flat=(\d+) weak=(\d+) votes \+(\d+) -(\d+) r_avg=(-?[0-9.]+) r_best=(-?[0-9.]+) '
+                        r'sensor_avg=(-?[0-9.]+) ref_avg=(-?[0-9.]+)', lg)
+        lon = [g for g in gl if g[0] == 'lon']; lat = [g for g in gl if g[0] == 'lat']
+        check(lon and lat, 'G learning report per sensor when the last page closes')
+        if lon and lat:
+            check(int(lon[0][1]) >= 20 and int(lon[0][11]) > int(lon[0][12]) and float(lon[0][14]) > 0.7 and lon[0][3] in ('1', '3'),
+                  f'lon report: score, more + votes, r_best, the last quality flag ({lon[0][1:4]}, votes {lon[0][11]}/{lon[0][12]})')
+            check(int(lat[0][1]) <= -20 and int(lat[0][12]) > int(lat[0][11]) and float(lat[0][14]) < -0.7,
+                  f'lat report: the sensor counting the other way gets - votes ({lat[0][1:4]})')
+            check(float(lon[0][15]) - float(lon[0][16]) > 0.1, f'lon report shows the +0.2 g slope offset (sensor_avg - ref_avg {lon[0][15]} {lon[0][16]})')
         # values that changed while no page was open, then froze: not live when a page comes back
         wtmp = Ws(port, key='JJJJJJJJJJJJJJJJJJJJJJ==')
         ws.s.close(); wtmp.s.close()

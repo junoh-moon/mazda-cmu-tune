@@ -3,15 +3,12 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>CMU 계기판 화면 시안</title>
-<link rel="preconnect" href="https://fonts.googleapis.com">
-<link href="https://fonts.googleapis.com/css2?family=Saira+Semi+Condensed:wght@400;600;700&family=IBM+Plex+Sans+KR:wght@400;600&display=swap" rel="stylesheet">
+<title>Meters 화면 설계 (0.7.3)</title>
 <style>
 :root {
   /* layout: a reading column of design notes; each car screen is an 800x480 frame drawn as SVG */
   --page: #f3f4f2; --ink: #1d2224; --muted: #5d6669; --rule: #d5d9d6; --accent: #2f6f7a;
-  --car-bg: #0b0d0e; --car-ink: #e8ecea; --car-dim: #7d8783; --car-line: #262c2e;
-  --ok: #8fbf9a; --cold: #5aa7e0; --warn: #f0a33a; --crit: #e5483b; --thr: #7fcf8f;
+  --car-bg: #0b0d0e;
   --display: "Saira Semi Condensed", "Arial Narrow", sans-serif;
   --body: "IBM Plex Sans KR", "Apple SD Gothic Neo", "Noto Sans KR", sans-serif;
 }
@@ -21,435 +18,428 @@
 :root[data-theme="dark"] { --page: #15191a; --ink: #e3e7e5; --muted: #9aa4a1; --rule: #2c3335; --accent: #7cc0c9; color-scheme: dark; }
 html, body { background: var(--page); color: var(--ink); margin: 0; }
 body { font-family: var(--body); line-height: 1.6; }
-main { max-width: 880px; margin: 0 auto; padding: 32px 16px 64px; display: grid; gap: 40px; }
+main { max-width: 880px; margin: 0 auto; padding: 32px 16px 64px; display: grid; gap: 44px; }
 h1 { font-size: 1.7rem; margin: 0; text-wrap: balance; }
-h2 { font-size: 1.2rem; margin: 0 0 8px; text-wrap: balance; }
+h2 { font-size: 1.2rem; margin: 0 0 4px; text-wrap: balance; }
+h3 { font-size: 1rem; margin: 8px 0 0; }
 p, li { max-width: 68ch; }
+p { margin: 0; }
 .lede { color: var(--muted); margin: 6px 0 0; }
 section { display: grid; gap: 12px; }
 .screen { width: 100%; max-width: 800px; aspect-ratio: 800 / 480; background: var(--car-bg); border-radius: 6px; box-shadow: 0 0 0 1px var(--rule); }
 .screen svg { width: 100%; height: 100%; display: block; }
 .notes { margin: 0; padding-left: 20px; }
 .notes li { margin: 2px 0; }
-.tag { display: inline-block; font-size: .78rem; padding: 1px 8px; border-radius: 999px; border: 1px solid var(--rule); color: var(--muted); margin-right: 6px; }
+.tag { display: inline-block; font-size: .78rem; padding: 1px 8px; border-radius: 999px; border: 1px solid var(--rule); color: var(--muted); margin-right: 6px; vertical-align: 2px; }
+.tag.new { border-color: var(--accent); color: var(--accent); }
 table { border-collapse: collapse; width: 100%; font-size: .92rem; }
 th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--rule); vertical-align: top; }
-th { color: var(--muted); font-weight: 600; }
-.demo { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
-button { font: inherit; padding: 6px 14px; border-radius: 6px; border: 1px solid var(--accent); background: transparent; color: var(--accent); cursor: pointer; }
-button[aria-pressed="true"] { background: var(--accent); color: var(--page); }
-button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+th { color: var(--muted); font-weight: 600; white-space: nowrap; }
 .two { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
 @media (max-width: 640px) { .two { grid-template-columns: 1fr; } }
 .cap { font-size: .85rem; color: var(--muted); margin: 4px 0 0; }
+nav ol { margin: 8px 0 0; padding-left: 20px; columns: 2; font-size: .92rem; }
+a { color: var(--accent); }
 </style>
 </head>
 <body>
 <main>
 <header>
-  <h1>CMU 계기판 화면 시안</h1>
-  <p class="lede">2019 MX-5 ND2 센터 화면(800×480)용 계기판 앱의 첫 시안입니다. 값은 예시이며, 아직 아무것도 구현하지 않았습니다. 차 화면 문구는 영어로 둡니다.</p>
+  <h1>Meters 화면 설계 (0.7.3)</h1>
+  <p class="lede">2019 MX-5 ND2 센터 화면(800×480)에 띄우는 Meters의 화면 설계입니다. 0.7.3에서 보일 모습 그대로 그렸고, 값은 예시입니다. 차 화면 문구는 영어로 짧게 둡니다.</p>
+  <nav aria-label="목차"><ol>
+    <li><a href="#principles">원칙</a></li>
+    <li><a href="#controls">페이지 순서와 조작</a></li>
+    <li><a href="#drive">DRIVE</a></li>
+    <li><a href="#engine">ENGINE (변속 알림, RPM 눈금)</a></li>
+    <li><a href="#trace">TRACE</a></li>
+    <li><a href="#vitals">VITALS (냉각수 경고)</a></li>
+    <li><a href="#quiet">QUIET</a></li>
+    <li><a href="#states">값이 없을 때</a></li>
+    <li><a href="#changes">0.7.3에서 바뀌는 것</a></li>
+    <li><a href="#decisions">결정 기록</a></li>
+  </ol></nav>
 </header>
 
-<section>
-  <h2>원칙</h2>
+<section aria-labelledby="principles">
+  <h2 id="principles">원칙</h2>
   <ul class="notes">
-    <li><b>계기판에 없는 것을 보여 줍니다.</b> 회전계와 속도계는 이미 계기판에 있습니다. 센터 화면의 주인공은 G, 페달, 냉각수·흡기 온도처럼 계기판에 없는 값입니다.</li>
-    <li><b>한 화면에 주인공 하나, 보조 값은 4개 이하.</b> 시선이 한 번에 2초를 넘지 않게 합니다.</li>
-    <li><b>그리는 속도와 숫자 바뀌는 속도를 나눕니다.</b> 막대·바늘·G 점은 매 프레임 부드럽게 움직이고, 숫자는 초당 4번만 바꿉니다. 10 Hz로 숫자를 바꾸면 깜빡임처럼 시선을 끕니다.</li>
-    <li><b>빨리 변하는 값은 모양으로, 천천히 변하는 값은 숫자로.</b> 회전수·페달·G는 막대와 점, 온도는 숫자.</li>
-    <li><b>색은 상태에만 씁니다.</b> 평소에는 흑백이고, 차가움(파랑)·주의(주황)·위험(빨강)일 때만 색이 납니다.</li>
-    <li><b>오래된 값은 붙들지 않습니다.</b> 운동 신호는 0.3초, 온도는 5초 넘게 새 값이 없으면 회색 <code>--</code>로 바꿉니다.</li>
-    <li><b>운전 중에는 노브가 기본.</b> 돌리면 화면 넘김, 누르면 그 화면의 한 가지 동작(MAX 초기화). 터치도 됩니다: 좌우로 밀어 화면 넘김, 왼쪽 아래 <code>‹ BACK</code>으로 나가기.</li>
-    <li><b>위치는 늘 같습니다.</b> 같은 값은 늘 같은 자리에 있어 보지 않고도 찾게 합니다. 숫자는 고정폭이라 옆으로 흔들리지 않습니다.</li>
+    <li><b>계기판에 없는 것을 보여 줍니다.</b> G, 페달, 냉각수 온도, 힐앤토처럼 계기판에 없는 값이 주인공입니다.</li>
+    <li><b>그리는 속도와 숫자 바뀌는 속도를 나눕니다.</b> 데이터는 약 10 Hz로 옵니다. 막대와 G 점은 매 프레임 따라가고(시간상수 70 ms), 숫자는 초당 4번만 바꿉니다. RPM은 50 단위, G는 0.02 단위로 반올림합니다.</li>
+    <li><b>색은 상태에만 씁니다.</b> 평소에는 흑백이고 차가움(파랑), 주의(주황), 위험(빨강)일 때만 색이 납니다. 예외는 페달 색(액셀 초록, 브레이크 빨강)과 RPM 막대 그라데이션입니다.</li>
+    <li><b>믿을 수 없는 값은 비웁니다.</b> 값이 없으면 회색 <code>--</code>, 막대는 비우고 점은 그리지 않습니다. 계산한 값으로 채우지 않습니다(단수만 예외, <a href="#states">값이 없을 때</a>).</li>
+    <li><b>위치는 늘 같습니다.</b> 같은 값은 모든 페이지에서 같은 자리에 두고, 숫자는 고정폭이라 옆으로 흔들리지 않습니다.</li>
   </ul>
 </section>
 
-<section aria-labelledby="p1">
-  <h2 id="p1"><span class="tag">1 / 4</span>DRIVE: 주행 중 기본 화면</h2>
-  <div class="screen"><svg id="s-drive" viewBox="0 0 800 480" role="img" aria-label="DRIVE 화면: G 원과 페달 막대"></svg></div>
-  <ul class="notes">
-    <li>왼쪽 G 원: 점은 몸이 쏠리는 방향으로 움직입니다(제동하면 위로). 1.5초 꼬리와 방향별 최대값(MAX 윤곽선)을 함께 그립니다. 노브를 누르면 MAX를 지웁니다.</li>
-    <li>G는 약 3 Hz 저역 필터를 거칩니다. 요철 순간값이 튀어 MAX가 부풀지 않게 하려는 것입니다. 횡 G는 차가 보내는 값(속도×yaw에 가까움)이라 미끄러질 때는 실제와 다를 수 있습니다.</li>
-    <li>오른쪽: 가속 페달과 브레이크 막대. 브레이크는 단위 없는 상대값이라 눈금 숫자를 달지 않습니다.</li>
-    <li>속도·단수는 작게 둡니다. 맥락용이지 주인공이 아닙니다.</li>
-  </ul>
-</section>
-
-<section aria-labelledby="p2">
-  <h2 id="p2"><span class="tag">2 / 4</span>ENGINE: 회전수와 단수</h2>
-  <div class="screen"><svg id="s-engine" viewBox="0 0 800 480" role="img" aria-label="ENGINE 화면: 회전수 막대와 단수"></svg></div>
-  <ul class="notes">
-    <li>위쪽 전체 폭 회전수 막대: 0~8,000, ND2 레드라인 7,500. 7,000부터 주황, 7,500부터 빨강. 레드라인 값은 설정으로 바꿉니다.</li>
-    <li>숫자 회전수는 50 단위로 반올림하고 초당 4번만 바꿉니다.</li>
-    <li>가속 페달 아래에 브레이크 막대와 %를 둡니다. 차가 보내는 브레이크 압력은 단위 없는 값이라, %는 강한 제동(약 1 g)을 100으로 잡은 상대값입니다(주행하며 학습).</li>
-    <li>가속 페달 %는 차가 보내는 10비트 값을 0.1 %씩 그대로 씁니다(펌웨어 코드로 확인, 정차 공회전 실측 20~28 %).</li>
-    <li>부하 대신 외기 온도를 둡니다. 시동 뒤 약 1 km를 달려야 첫 값이 들어옵니다.</li>
-    <li>예시로 흡기 온도를 <code>--</code>로 그렸습니다. 새 값이 5초 넘게 없을 때 이렇게 보입니다.</li>
-  </ul>
-</section>
-
-<section aria-labelledby="p3">
-  <h2 id="p3"><span class="tag">3 / 4</span>VITALS: 시동 직후와 평소 상태</h2>
-  <div class="screen"><svg id="s-vitals" viewBox="0 0 800 480" role="img" aria-label="VITALS 화면: 냉각수 온도와 예열 상태"></svg></div>
-  <ul class="notes">
-    <li>ND 계기판에는 냉각수 온도계가 없고 저온·과열 경고등만 있습니다. 숫자 냉각수 온도와 예열 상태가 이 화면의 존재 이유입니다.</li>
-    <li>예열 단계(Mazda 정비 매뉴얼 근거, 경계마다 약 3 °C 히스테리시스): <b>COLD 55 °C 미만</b>(계기판 파란 등이 55에서 꺼짐) · <b>WARMING 55~85</b>(서모스탯이 86.5~89.5에서 열리기 시작) · <b>OK 85~104</b>(95에서 완전 개방, 냉각팬 저속 100 켜짐/97 꺼짐) · <b>HOT 105 이상 주황</b>(고속 팬 영역 105~108) · <b>120 이상 빨강</b>(계기판 빨간 경고가 122에서 깜빡이고 127에서 켜짐). 오일 온도는 CMU로 들어오지 않아 냉각수로 대신합니다.</li>
-    <li>출처: Mazda ESI(Mazda3/Mazda6의 SKYACTIV-G 2.0 항목), MX-5 사용자 설명서("정상 주행 중 100 °C 이하에서 안정"). ND 전용 정비 매뉴얼은 찾지 못해, 같은 엔진 계열 값을 씁니다.</li>
-    <li>전압은 순정 차량 신호 서비스에서 D-Bus로 받습니다(0.25 V 단위). 실차 공회전 14.0 V, 같은 때 OBD 동글 13.8 V. 12.0 V 미만 주황, 11.8 V 이하 빨강.</li>
-    <li>엔진이 COLD/WARMING이면 다른 화면 오른쪽 위에도 작은 파란 표시가 뜹니다.</li>
-  </ul>
-</section>
-
-<section aria-labelledby="p4">
-  <h2 id="p4"><span class="tag">4 / 4</span>QUIET: 야간·서킷용 최소 화면</h2>
-  <div class="screen"><svg id="s-quiet" viewBox="0 0 800 480" role="img" aria-label="QUIET 화면: 위쪽 가는 회전수 띠와 단수만"></svg></div>
-  <ul class="notes">
-    <li>거의 검은 화면에 위쪽 가장자리 회전수 띠와 작은 단수만 둡니다. BMW가 서킷 모드에서 센터 화면을 끄는 것과 같은 생각입니다.</li>
-    <li>변속 시점에는 띠 전체가 초당 2번 깜빡여 곁눈으로 보이게 합니다.</li>
-    <li>페이지 점은 그리지 않고, <code>‹ BACK</code>만 더 어둡게 남깁니다.</li>
-  </ul>
-</section>
-
-<section aria-labelledby="pw">
-  <h2 id="pw"><span class="tag">경고</span>어느 화면에서든 위쪽을 덮는 경고</h2>
-  <div class="two">
-    <div><div class="screen"><svg id="s-warn" viewBox="0 0 800 480" role="img" aria-label="주의: 냉각수 높음 띠(주황)"></svg></div>
-      <p class="cap"><b>주의(주황) 105 °C 이상, 102에서 꺼짐.</b> 냉각팬 저속으로 부족해 고속 팬이 도는 영역. 부하를 줄이라는 뜻.</p></div>
-    <div><div class="screen"><svg id="s-warn2" viewBox="0 0 800 480" role="img" aria-label="위험: 냉각수 과열 띠(빨강)"></svg></div>
-      <p class="cap"><b>위험(빨강) 120 °C 이상, 117에서 꺼짐.</b> 계기판 빨간 경고(122에서 깜빡임)보다 조금 먼저.</p></div>
-  </div>
-  <ul class="notes">
-    <li>경고는 계기판 경고등을 보조할 뿐 대신하지 않습니다. 켜짐과 꺼짐 사이에 3 °C 간격을 두어 경계에서 깜빡이지 않게 합니다(Mazda도 팬·경고등에 같은 방식).</li>
-  </ul>
-</section>
-
-<section aria-labelledby="pd">
-  <h2 id="pd">10 Hz 데이터를 어떻게 보여 줄까</h2>
-  <p>CMU가 받는 차속·회전수·G·yaw는 모두 약 10 Hz입니다(실차 기록). 아래 두 그림은 같은 10 Hz 데이터를 받아 왼쪽은 그대로, 오른쪽은 부드럽게 그립니다.</p>
-  <div class="demo">
-    <button id="play" aria-pressed="false" type="button">재생</button>
-    <span class="cap">재생을 누르면 가상의 코너 주행 데이터가 10 Hz로 들어옵니다.</span>
-  </div>
-  <div class="two">
-    <div><div class="screen"><svg id="d-raw" viewBox="0 0 400 240" role="img" aria-label="10 Hz 그대로"></svg></div><p class="cap">10 Hz 그대로: 점이 0.1초마다 뛰고, 숫자가 깜빡입니다.</p></div>
-    <div><div class="screen"><svg id="d-smooth" viewBox="0 0 400 240" role="img" aria-label="부드럽게"></svg></div><p class="cap">부드럽게: 점은 매 프레임 따라가고(지연 약 70 ms), 숫자는 초당 4번.</p></div>
-  </div>
-</section>
-
-<section aria-labelledby="ps">
-  <h2 id="ps"><span class="tag">결정됨 · 구현 중</span>변속 알림(beep)과 변속 시점 조정</h2>
-  <p class="lede">A안과 B안을 함께 씁니다. 터치로 크게 옮기고(B), 정확한 값은 설정 창에서 맞춥니다(A). 예: 연비 주행 3,000, 서킷 7,200.</p>
-  <h3>소리 (펌웨어로 확인)</h3>
-  <ul class="notes">
-    <li>순정 터치음과 같은 짧은 "삑"(순정 함수 <code>common.beep("Short","Touch")</code>). 오디오 스트림이 아니라서 <b>AA 음악을 끊거나 줄이지 않습니다</b>.</li>
-    <li>순정 <b>Settings → Sound → Beep</b>이 꺼져 있거나 통화·음성 인식 중이면 순정이 막습니다. 음 높이와 볼륨은 순정 고정값입니다.</li>
-    <li>Meters가 화면에 떠 있을 때 어느 페이지에서든 울립니다. 실차에서는 아직 울려 보지 않았습니다(첫 시험 항목).</li>
-  </ul>
-  <h3>울리는 규칙</h3>
-  <ul class="notes">
-    <li>회전수가 설정값을 <b>아래에서 위로 넘을 때 한 번</b>. 설정값보다 300 rpm 아래로 내려가야 다시 울립니다. 연속 beep은 최소 0.5초 간격. 값이 끊기면(<code>--</code>) 울리지 않습니다.</li>
-    <li>범위 <b>2,000~7,500 rpm</b>, 100 rpm 단위, 기본 7,000. 설정은 차에 저장됩니다.</li>
-    <li>회전수 막대에 흰 선과 ▼로 표시합니다. ▼가 속이 빈 모양이면 beep이 꺼진 상태입니다. QUIET 화면의 깜빡임도 같은 값을 씁니다.</li>
-  </ul>
-  <div class="screen"><svg id="s-shift-on" viewBox="0 0 800 480" role="img" aria-label="ENGINE 화면에 변속 시점 표시(7,200 rpm)"></svg></div>
-  <p class="cap">ENGINE: 500마다 눈금, 1,000마다 숫자, 그라데이션 막대, 변속 시점 표시(7,200).</p>
-  <h3>조작</h3>
-  <div class="two">
-    <div><div class="screen"><svg id="s-shift-b" viewBox="0 0 800 480" role="img" aria-label="B: 막대 위 표시를 끌어서 조정"></svg></div>
-      <p class="cap"><b>B: ▼ 끌기.</b> 좌우로 끌면 100 rpm 단위로 따라오고, 끄는 동안 값이 크게 보입니다. 손을 떼면 저장. 끄는 동안은 화면 넘김이 일어나지 않습니다.</p></div>
-    <div><div class="screen"><svg id="s-shift-a" viewBox="0 0 800 480" role="img" aria-label="A: 설정 창"></svg></div>
-      <p class="cap"><b>A: 설정 창.</b> ▼를 탭하거나 막대를 1초 누르면 뜹니다. −/+ 또는 노브 돌리기로 100 rpm씩, <code>SHIFT BEEP</code> 하나로 켜기·끄기(켜면 ▼·삑·QUIET 깜빡임 모두, 끄면 모두 없음), <code>RPM SCALE</code>에서 LINEAR / AUTO / TRACK. ENGINE에서 노브를 짧게 눌러도 열림. 창 밖 탭, 노브 누르기, BACK으로 닫힘.</p></div>
-  </div>
+<section aria-labelledby="controls">
+  <h2 id="controls">페이지 순서와 조작</h2>
+  <p>페이지는 <b>DRIVE → ENGINE → TRACE → VITALS → QUIET</b> 다섯 개이고 끝에서 처음으로 돌아갑니다. 아래 점 다섯 개가 지금 페이지를 보입니다(QUIET에는 점이 없습니다).</p>
   <table>
     <thead><tr><th>입력</th><th>동작</th></tr></thead>
     <tbody>
-      <tr><td>노브 1초 누르기</td><td>어느 페이지에서든 SHIFT BEEP 켜기·끄기. 화면 가운데에 <code>SHIFT BEEP ON/OFF</code>가 1.5초 보임</td></tr>
-      <tr><td>노브 짧게 누르기</td><td>DRIVE: MAX 지우기. ENGINE: 설정 창 열기(창 안에서 누르면 닫기). 길게 누른 뒤 손을 뗄 때 오는 누름은 무시</td></tr>
+      <tr><td>노브 돌리기</td><td>다음·이전 페이지. 변속 알림 설정 창이 열려 있으면 변속 시점 ±100 rpm</td></tr>
+      <tr><td>노브 짧게 누르기</td><td>DRIVE: G 최대값(MAX) 지우기 · ENGINE: 설정 창 열기, 창 안에서는 닫기 · TRACE: 시간 폭 10 → 20 → 60 s · VITALS, QUIET: 없음</td></tr>
+      <tr><td>노브 1초 누르기</td><td>어느 페이지에서든 변속 알림 켜기·끄기. 가운데에 <code>SHIFT BEEP ON/OFF</code>가 1.5초 보입니다. 손을 뗄 때의 누름은 무시합니다</td></tr>
+      <tr><td>BACK 키</td><td>설정 창이 열려 있으면 닫기, 아니면 Meters 나가기</td></tr>
+      <tr><td>좌우로 밀기</td><td>왼쪽으로 밀면 다음, 오른쪽이면 이전 페이지. 0.8초 안에 80 px 이상, 세로보다 1.5배 넘게 옆으로 민 경우만</td></tr>
+      <tr><td>아래 점 탭</td><td>그 페이지로 바로 이동</td></tr>
+      <tr><td><code>‹ BACK</code> 탭</td><td>왼쪽 아래 130×64 px. BACK 키와 같습니다. 모든 페이지에 있고 QUIET에서는 더 어둡습니다</td></tr>
+      <tr><td>ENGINE 막대</td><td>▼ 끌기: 변속 시점 조정 · ▼ 탭 또는 막대 1초 누르기: 설정 창</td></tr>
+      <tr><td>TRACE 오른쪽 위</td><td><code>10 s · 20 s · 60 s</code> 탭: 시간 폭</td></tr>
+      <tr><td>다시 열 때</td><td>마지막에 보던 페이지와 시간 폭 그대로. 후방 카메라, AA에서 돌아와도 같습니다</td></tr>
     </tbody>
   </table>
 </section>
 
-<section aria-labelledby="prpm">
-  <h2 id="prpm"><span class="tag">제안</span>TRACE에 RPM과 힐앤토 판정 (2026-11-03)</h2>
-  <p class="lede">힐앤토를 돌아볼 때 궁금한 건 "액셀을 얼마나 밟았나"보다 "블립으로 몇 rpm까지 올렸고, 내린 단에 필요한 rpm에 맞았나"입니다. 실차에서 순정 단수 신호(0 = N, 1~6, 14 = R)가 들어오는 것을 확인했고, 데몬에는 ND2 변속비와 이 차에서 학습한 계수가 있어서 "지금 속도로 아래 단에 물리면 몇 rpm"을 계산할 수 있습니다.</p>
-  <div class="two">
-    <div><div class="screen"><svg id="s-trpm-a" viewBox="0 0 800 480" role="img" aria-label="A안: 한 그래프에 RPM 겹치기"></svg></div><p class="cap"><b>A안: 겹치기.</b> 지금 그래프에 RPM 선(흰색, 오른쪽 눈금 0~8000)을 얹고 액셀은 옅게. 그래프 높이는 그대로지만 눈금이 둘이라 읽을 때 헷갈릴 수 있습니다.</p></div>
-    <div><div class="screen"><svg id="s-trpm-b" viewBox="0 0 800 480" role="img" aria-label="B안: 위 RPM, 아래 페달"></svg></div><p class="cap"><b>B안: 위 RPM / 아래 페달 (추천).</b> 위 칸에 RPM(1000~8000), 아래 칸에 지금의 액셀·브레이크. 블립의 높이와 브레이크를 유지했는지가 같은 세로선 위에 보입니다.</p></div>
-  </div>
-  <h3>힐앤토 판정 표시</h3>
+<section aria-labelledby="drive">
+  <h2 id="drive"><span class="tag">1 / 5</span>DRIVE</h2>
+  <div class="screen"><svg id="s-drive" viewBox="0 0 800 480" role="img" aria-label="DRIVE: G 원, 페달 막대, LAT, LONG, SPEED, GEAR"></svg></div>
+  <p class="cap">왼쪽으로 돌며 가볍게 제동하는 순간(횡 0.48 g, 종 −0.30 g, 브레이크 22 bar, 3단 64 km/h).</p>
   <ul class="notes">
-    <li>내림 변속(단수 신호가 4→3처럼 줄어듦)마다, 새 단이 물린 순간의 <b>필요 rpm</b>(속도 × 새 단 변속비 × 학습 계수)을 짧은 주황 가로줄로 그립니다. 블립 꼭대기가 그 줄에 닿았는지가 바로 보입니다.</li>
-    <li>줄 위 작은 숫자는 <b>블립 최고 − 필요 rpm</b>. ±100 rpm 안이면 초록, 그보다 모자라거나(−) 넘치면(+) 주황입니다. 기준 폭은 실차로 조정합니다.</li>
-    <li>오른쪽 <b>DOWNSHIFT</b>는 마지막 내림 변속(예: 3→2)과 그 차이. <b>RPM</b>은 지금 값. B안은 페달 칸 옆에 작은 줄 셋: 지금 <b>THROTTLE</b> %, 지금 <b>BRAKE</b> bar, 창 안 최대 브레이크 <b>PEAK</b>(색 막대가 그래프 선 색).</li>
-    <li>예시 장면(10초): 4단 가속 → 강한 제동 → 4→3 힐앤토(블립 140 rpm 부족) → 3→2 힐앤토(60 rpm 넘침, 맞음) → 2단으로 탈출 → 3단 변속.</li>
-  </ul>
-  <h3>구현 메모</h3>
-  <ul class="notes">
-    <li>데몬의 60초 기록에 RPM을 더합니다(100 ms 칸마다 그 칸의 <b>최대값</b>: 0.2~0.3초짜리 블립 꼭대기를 놓치지 않게). 기록 크기는 약 2.5 KB → 3.7 KB.</li>
-    <li>내림 변속 순간과 단수는 순정 단수 신호(D-Bus, 바뀔 때만 옴)를 데몬이 시각과 함께 기록해 화면에 넘깁니다. 0(중립·클러치 중)은 건너뛰고 앞뒤 단을 비교합니다.</li>
-    <li>필요 rpm은 새 단이 들어온 직후 0.3초의 바퀴 속도로 계산합니다. 블립 최고는 클러치를 밟은 구간(단수 0 또는 직전 단 신호부터 새 단까지)의 최대 rpm입니다.</li>
+    <li>G 원: 점은 몸이 쏠리는 쪽으로 움직입니다(제동하면 위, 왼쪽으로 돌면 오른쪽). 안쪽 원 0.5 g, 바깥 원 1.0 g. 1.5초 꼬리와 방향별 최대값(24방향 점선 호)을 함께 그립니다.</li>
+    <li>G는 차의 가속도 센서 값만 씁니다(약 150 ms 필터). <code>LAT</code>는 크기만, <code>LONG</code>은 부호까지(제동 −) 보입니다. 센서 값이 없으면 <a href="#states">비웁니다</a>.</li>
+    <li>오른쪽: 액셀(<code>THR</code>, %)과 브레이크(<code>BRK</code>, bar) 막대. 브레이크 막대는 100 bar에서 가득 차고 숫자는 그 위도 그대로 보입니다.</li>
+    <li>속도와 단수는 맥락용으로 작게 둡니다.</li>
   </ul>
 </section>
 
-<section aria-labelledby="ptr">
-  <h2 id="ptr"><span class="tag">결정</span>TRACE: 페달 입력 시간 그래프 (구현: 한 그래프 + 1안 + PEAK)</h2>
-  <p class="lede">심레이싱의 입력 텔레메트리처럼, 방금 몇 초 동안 액셀과 브레이크를 어떻게 밟았는지 흐르는 선으로 봅니다. 오른쪽 끝이 지금입니다.</p>
-  <div class="screen"><svg id="s-trace" viewBox="0 0 800 480" role="img" aria-label="TRACE 화면: 위 액셀, 아래 브레이크, 10초"></svg></div>
-  <p class="cap">예시 10초: 직선 전개 → 발 떼고 강한 제동(최대 82 bar) → 제동을 풀며 감기(트레일 브레이킹) 중 힐앤토 두 번(위쪽 짧은 액셀 튐) → 다시 전개.</p>
-  <div class="two">
-    <div><div class="screen"><svg id="s-trace60" viewBox="0 0 800 480" role="img" aria-label="TRACE 60초"></svg></div><p class="cap">60초 폭: 코너 몇 개의 리듬. 선이 촘촘해 자세한 겹침보다는 흐름을 봅니다.</p></div>
-    <div><div class="screen"><svg id="s-tracegap" viewBox="0 0 800 480" role="img" aria-label="TRACE 기록 공백"></svg></div><p class="cap">Meters를 닫았던 동안은 기록이 없어 선이 끊기고 빗금으로 표시합니다.</p></div>
-  </div>
-  <h3>대안: 한 그래프에 합치기</h3>
-  <p class="lede">브레이크 눈금이 0~100 bar가 되어 액셀 0~100 %와 같은 축에 올릴 수 있습니다. 심레이싱 입력 위젯과 같은 모양이고, 그래프 높이가 약 두 배(340 px)가 됩니다. 브레이크는 선 아래를 옅게 칠해 겹쳐도 구분됩니다.</p>
-  <div class="screen"><svg id="s-tracem" viewBox="0 0 800 480" role="img" aria-label="TRACE 합친 그래프, 10초"></svg></div>
-  <p class="cap">같은 10초 예시를 한 그래프에. 브레이크가 빠지는 선과 액셀이 올라오는 선이 한 곳에서 만나 넘어가는 순간이 바로 보입니다.</p>
-  <h3>브레이크가 100 bar를 넘을 때 (같은 장면, 최대 118 bar)</h3>
-  <div class="two">
-    <div><div class="screen"><svg id="s-tracem-o1" viewBox="0 0 800 480" role="img" aria-label="100 bar 초과: 위에서 자르고 빨간 띠"></svg></div><p class="cap"><b>1안: 자르고 표시.</b> 100 위는 선을 맨 위에 붙이고, 그 구간 위 테두리에 빨간 띠. 얼마나 넘었는지는 오른쪽 PEAK 숫자로. 축은 그대로 0~100.</p></div>
-    <div><div class="screen"><svg id="s-tracem-o2" viewBox="0 0 800 480" role="img" aria-label="100 bar 초과: 위 여유 칸 100~130"></svg></div><p class="cap"><b>2안: 위 여유 칸.</b> 100 선 위에 얇은 칸(100~130 bar)을 두고 눌러 담습니다. 넘은 정도가 선으로 보이지만, 100에서 축이 꺾이고 본 그래프가 그만큼(44 px) 낮아집니다.</p></div>
-  </div>
-  <h3>구성</h3>
+<section aria-labelledby="engine">
+  <h2 id="engine"><span class="tag">2 / 5</span>ENGINE</h2>
+  <div class="screen"><svg id="s-engine" viewBox="0 0 800 480" role="img" aria-label="ENGINE: TRACK 눈금 회전수 막대, 변속 시점 표시, 큰 단수"></svg></div>
+  <p class="cap">기본 설정(변속 시점 7,000 rpm, 눈금 AUTO → TRACK). 3단 6,850 rpm, 134 km/h.</p>
   <ul class="notes">
-    <li><b>위: 액셀</b> 0~100 %(초록), <b>아래: 브레이크</b> 0~100 bar(빨강, 넘으면 막대는 꽉 차고 숫자는 그대로). 위아래로 나눠서, 둘을 겹쳐 밟는 순간(힐앤토, 트레일 브레이킹)이 같은 세로선 위에 보입니다.</li>
-    <li>오른쪽 큰 숫자는 지금 값. 브레이크 눈금 50·100 bar, 액셀 50 %에 옅은 기준선.</li>
-    <li>시간 폭: 오른쪽 위 <code>10 s · 20 s · 60 s</code>를 탭해 고릅니다(기본 10초). 화면을 좌우로 미는 동작은 지금처럼 페이지 넘김입니다.</li>
-    <li>위치: ENGINE 다음 페이지(DRIVE → ENGINE → <b>TRACE</b> → VITALS → QUIET).</li>
+    <li>위쪽 전체 폭 회전수 막대(40칸, 0~8,000). 아래는 초록, 가운데 흰색, 7,000부터 주황, 7,500부터 빨강. 켜지지 않은 레드존 칸도 어두운 빨강으로 남깁니다. 숫자 RPM은 50 단위.</li>
+    <li>가운데 큰 단수. 1~6, N, R을 보입니다.</li>
+    <li><code>THROTTLE</code>은 차가 보내는 10비트 값을 0.1 %씩 그대로, <code>BRAKE</code>는 마스터 실린더 압력(bar, 순정 펌웨어의 변환식). 막대는 100 bar에서 가득 찹니다.</li>
+    <li><code>OUTSIDE</code>는 시동 뒤 약 1 km를 달려야 첫 값이 들어옵니다. <code>INTAKE</code>, <code>SPEED</code>, <code>COOLANT</code>.</li>
+    <li>냉각수가 COLD나 WARMING이면 DRIVE와 ENGINE 오른쪽 위에 작은 파란 글자로 상태가 뜹니다.</li>
   </ul>
+
+  <h3>변속 알림 (SHIFT BEEP)</h3>
+  <ul class="notes">
+    <li>회전수가 설정값을 <b>아래에서 위로 넘을 때 한 번</b> 순정 터치음 "삑"이 납니다. 오디오 스트림이 아니라 AA 음악을 끊지 않습니다. 순정 Settings → Sound → Beep이 꺼져 있거나 통화, 음성 인식 중이면 순정이 막습니다.</li>
+    <li>설정값보다 300 rpm 아래로 내려가야 다시 울립니다. 연속 삑은 0.5초 간격 이상. 회전수가 없거나 끊긴 뒤의 첫 값은 넘음으로 치지 않습니다.</li>
+    <li>범위 2,000~7,500 rpm, 100 rpm 단위, 기본 7,000. 설정은 데몬이 차에 저장합니다.</li>
+    <li>스위치는 하나입니다. 켜면 막대 위 ▼ 표시, 삑, QUIET 깜빡임이 모두 있고, 끄면 모두 없습니다.</li>
+  </ul>
+  <div class="screen"><svg id="s-panel" viewBox="0 0 800 480" role="img" aria-label="설정 창: 변속 시점, SHIFT BEEP 스위치, RPM SCALE"></svg></div>
+  <p class="cap">설정 창. −/+ 또는 노브로 100 rpm씩, <code>SHIFT BEEP</code>로 켜기·끄기, <code>RPM SCALE</code>로 눈금 방식. 창 밖 탭, 노브 누르기, BACK으로 닫힙니다.</p>
+  <div class="two">
+    <div><div class="screen"><svg id="s-drag" viewBox="0 0 800 480" role="img" aria-label="▼를 끌어 7,200 rpm으로 옮기는 중"></svg></div>
+      <p class="cap">▼ 끌기. 100 rpm 단위로 따라오고 끄는 동안 값이 크게 보입니다. 손을 떼면 저장. 끄는 동안 눈금 방식은 바뀌지 않습니다.</p></div>
+    <div><div class="screen"><svg id="s-beepoff" viewBox="0 0 800 480" role="img" aria-label="노브 1초 누르기로 변속 알림 끔"></svg></div>
+      <p class="cap">노브 1초 누르기로 끈 직후. ▼ 표시가 사라집니다.</p></div>
+  </div>
+
+  <h3>RPM 눈금: LINEAR · AUTO · TRACK</h3>
+  <ul class="notes">
+    <li><b>TRACK</b>(GR86·BRZ 트랙 모드와 같은 생각): 0~4,000을 막대의 20 %, 4,000~8,000을 80 %에 둡니다. 쓰는 영역의 해상도가 1.6배이고, 4,000에 조금 긴 흰 눈금을 둡니다. 제목 옆에 <code>TRACK</code>이라고 씁니다.</li>
+    <li><b>LINEAR</b>: 0~8,000 고르게.</li>
+    <li><b>AUTO</b>(기본): 변속 시점이 5,000 이상이면 TRACK, 아래면 LINEAR. 연비 주행 3,000은 LINEAR, 서킷 7,000은 TRACK이 됩니다. 눈금은 설정을 바꿀 때만 바뀝니다.</li>
+    <li>ENGINE만 해당합니다. QUIET의 얇은 띠는 늘 LINEAR입니다.</li>
+  </ul>
+  <div class="two">
+    <div><div class="screen"><svg id="s-linear" viewBox="0 0 800 480" role="img" aria-label="LINEAR, 6,850 rpm"></svg></div>
+      <p class="cap">LINEAR, 위 ENGINE과 같은 6,850 rpm. 7,000까지 남은 거리가 TRACK의 약 60 %입니다.</p></div>
+    <div><div class="screen"><svg id="s-track-low" viewBox="0 0 800 480" role="img" aria-label="TRACK, 2,600 rpm"></svg></div>
+      <p class="cap">TRACK, 시내 2,600 rpm. 4,000 아래는 막대가 거의 비어 보여 숫자로 읽습니다.</p></div>
+  </div>
+</section>
+
+<section aria-labelledby="trace">
+  <h2 id="trace"><span class="tag">3 / 5</span>TRACE <span class="tag new">0.7.3</span></h2>
+  <p>방금 몇 초 동안의 회전수와 페달을 흐르는 선으로 봅니다. 오른쪽 끝이 지금입니다. 힐앤토를 돌아볼 때 궁금한 "블립으로 몇 rpm까지 올렸고, 내린 단에 필요한 rpm에 맞았나"를 바로 보이게 합니다.</p>
+  <div class="screen"><svg id="s-trace" viewBox="0 0 800 480" role="img" aria-label="TRACE 10초: 위 RPM, 아래 액셀과 브레이크, 내림 변속 판정"></svg></div>
+  <p class="cap">10초 예시: 4단 가속 → 강한 제동(최대 82 bar) → 4→3 힐앤토(블립 140 rpm 부족, 주황) → 3→2 힐앤토(60 rpm 넘침, 맞음, 초록) → 2단으로 탈출 → 3단.</p>
+  <ul class="notes">
+    <li><b>위 칸: RPM</b> 1,000~8,000(흰 선, 2,000·4,000·6,000에 기준선). <b>아래 칸: 페달</b> 0~100(액셀 %, 초록 선 · 브레이크 bar, 빨간 선과 옅은 채움, 50에 기준선). 블립의 높이와 브레이크를 유지했는지가 같은 세로선 위에 보입니다.</li>
+    <li><b>내림 변속 판정</b>: 단수가 줄 때마다(예: 4→3) 새 단이 물린 순간의 필요 rpm(속도 × 새 단 변속비 × 학습 계수)에 짧은 주황 가로줄을 긋고, 그 위에 <b>블립 최고 − 필요 rpm</b>을 씁니다. ±100 rpm 안이면 초록, 모자라거나(−) 넘치면(+) 주황. 칸 아래쪽에 작은 <code>4→3</code>.</li>
+    <li>필요 rpm은 새 단이 들어온 직후 0.3초의 속도로, 블립 최고는 앞 단을 뺀 때부터 새 단이 들어올 때까지의 최대 rpm으로 계산합니다.</li>
+    <li>오른쪽: <code>RPM</code>(지금), <code>DOWNSHIFT</code>(창 안 마지막 내림 변속과 그 차이, 없으면 <code>--</code>). 페달 칸 높이에 작은 줄 셋: 지금 <code>THROTTLE</code> %, 지금 <code>BRAKE</code> bar, 창 안 최대 브레이크 <code>PEAK</code>(100 bar를 넘으면 빨강).</li>
+    <li>시간 폭은 오른쪽 위 버튼이나 노브 누르기로 고릅니다(기본 10초). 판정 숫자끼리 겹치면 최근 것만 숫자를 쓰고, 앞의 것은 주황 줄만 남깁니다.</li>
+  </ul>
+  <div class="two">
+    <div><div class="screen"><svg id="s-trace60" viewBox="0 0 800 480" role="img" aria-label="TRACE 60초"></svg></div>
+      <p class="cap">60초: 코너 몇 개의 리듬을 봅니다. 판정 숫자는 겹치지 않는 것만.</p></div>
+    <div><div class="screen"><svg id="s-tracegap" viewBox="0 0 800 480" role="img" aria-label="TRACE 20초, 기록 없는 구간 빗금"></svg></div>
+      <p class="cap">20초, 기록이 없는 구간(Meters를 닫았던 동안)은 선을 끊고 빗금.</p></div>
+  </div>
+  <div class="screen"><svg id="s-traceover" viewBox="0 0 800 480" role="img" aria-label="브레이크 100 bar 초과: 선을 위에 붙이고 빨간 띠"></svg></div>
+  <p class="cap">같은 장면에서 브레이크가 118 bar까지 간 경우. 100 위는 선을 칸 위 테두리에 붙이고 그 구간 테두리를 빨갛게 칠합니다. 얼마나 넘었는지는 <code>PEAK</code> 숫자로 봅니다. 축은 그대로 0~100입니다.</p>
   <h3>기록</h3>
   <ul class="notes">
-    <li>데몬이 메모리에 최근 60초(10 Hz, 600점)를 둡니다. 페이지를 넘기거나 Meters를 잠깐 나갔다 와도 그대로입니다.</li>
-    <li>데몬은 Meters가 열려 있을 때만 값을 읽으므로, 닫혀 있던 동안은 공백입니다(오른쪽 시안). 플래시에는 쓰지 않습니다.</li>
-    <li>그래프는 새 값이 올 때(10 Hz)만 다시 그립니다.</li>
-  </ul>
-  <h3>나중에 더할 수 있는 것</h3>
-  <ul class="notes">
-    <li>변속 순간 세로 표시와 단수, 속도 선. 조향각은 순정 신호 경로를 확인한 뒤.</li>
+    <li>데몬이 메모리에 최근 60초를 100 ms 칸으로 둡니다(액셀, 브레이크, RPM, 내림 변속 시각과 단). 페이지가 연결되면 한 번에 보내고 그 뒤로는 새 값으로 이어 붙입니다. 페이지를 넘기거나 잠깐 나갔다 와도 그대로이고, 플래시에는 쓰지 않습니다.</li>
+    <li>RPM 칸은 그 100 ms 안의 최대값입니다. 0.2~0.3초짜리 블립 꼭대기를 놓치지 않으려는 것입니다.</li>
+    <li>데몬은 Meters가 열려 있을 때만 값을 읽습니다. 0.3초 이하로 빠진 칸은 다음 값으로 채우고, 그보다 긴 공백은 빗금입니다. 데이터가 끊겨도 시간축은 계속 흘러 공백이 "지금" 쪽에 쌓입니다.</li>
   </ul>
 </section>
 
-<section aria-labelledby="pt">
-  <h2 id="pt"><span class="tag">검토용 시안</span>GR86식 비균일 눈금(TRACK)</h2>
-  <p class="lede">GR86·BRZ는 트랙 모드에서 둥근 회전계를 막대로 바꾸고, 0~4,000을 막대의 약 15 %, 4,000~8,000을 약 76 %에 배치합니다(사진 실측). Subaru 설명: "스포츠 주행에서 많이 쓰는 고회전 영역을 직관적으로 파악하게". 같은 생각을 ND2에 맞춰 0~4,000 → 20 %, 4,000~8,000 → 80 %로 그렸습니다. 4,000은 ND2 최대 토크 회전수이고, 7,200에서 올려 변속하면 다음 단이 약 4,900~5,800으로 떨어져 서킷 주행이 대부분 이 위에 있습니다.</p>
+<section aria-labelledby="vitals">
+  <h2 id="vitals"><span class="tag">4 / 5</span>VITALS</h2>
+  <div class="screen"><svg id="s-vitals" viewBox="0 0 800 480" role="img" aria-label="VITALS: 냉각수 67 °C WARMING, 단수 N"></svg></div>
+  <p class="cap">시동 직후 정차 중(중립). 외기 온도는 아직 첫 값이 없습니다.</p>
+  <ul class="notes">
+    <li>ND 계기판에는 냉각수 온도계가 없고 저온, 과열 경고등만 있습니다. 숫자 냉각수 온도와 예열 상태가 이 페이지의 이유입니다. 오일 온도는 CMU로 들어오지 않습니다.</li>
+    <li>상태(경계마다 약 3 °C 히스테리시스): <b>COLD</b> 55 °C 미만(계기판 파란 등이 55에서 꺼짐) · <b>WARMING</b> 55~85(서모스탯 86.5~89.5에서 열림) · <b>OK</b> 85~105(저속 팬 100 켜짐) · <b>HIGH</b> 105 이상(고속 팬 영역) · <b>HOT</b> 120 이상(계기판 빨간 경고가 122에서 깜빡임). 출처는 Mazda 정비 자료(같은 SKYACTIV-G 2.0 계열)와 MX-5 사용자 설명서입니다.</li>
+    <li>아래 줄: <code>INTAKE</code>, <code>GEAR</code>, <code>OUTSIDE</code>, <code>VOLTAGE</code>. 전압은 순정 차량 신호 서비스 값(0.25 V 단위)이고 12.0 V 미만 주황, 11.8 V 이하 빨강입니다.</li>
+  </ul>
+  <h3>냉각수 경고: 어느 페이지에서든 위를 덮는 띠</h3>
   <div class="two">
-    <div><div class="screen"><svg id="s-lin-a" viewBox="0 0 800 480" role="img" aria-label="LINEAR 6,850 rpm"></svg></div><p class="cap">LINEAR(지금), 6,850 rpm, 변속 7,200</p></div>
-    <div><div class="screen"><svg id="s-trk-a" viewBox="0 0 800 480" role="img" aria-label="TRACK 6,850 rpm"></svg></div><p class="cap">TRACK, 같은 6,850 rpm. 7,200까지 남은 거리가 약 1.6배 넓어 보입니다.</p></div>
-    <div><div class="screen"><svg id="s-lin-b" viewBox="0 0 800 480" role="img" aria-label="LINEAR 2,600 rpm"></svg></div><p class="cap">LINEAR, 시내 2,600 rpm</p></div>
-    <div><div class="screen"><svg id="s-trk-b" viewBox="0 0 800 480" role="img" aria-label="TRACK 2,600 rpm"></svg></div><p class="cap">TRACK, 같은 2,600 rpm. 막대가 거의 비어 보입니다.</p></div>
+    <div><div class="screen"><svg id="s-warn" viewBox="0 0 800 480" role="img" aria-label="주의: COOLANT HIGH 띠(주황) DRIVE 위"></svg></div>
+      <p class="cap"><b>HIGH(주황)</b> 105 °C에서 켜지고 102에서 꺼짐. 부하를 줄이라는 뜻입니다.</p></div>
+    <div><div class="screen"><svg id="s-warn2" viewBox="0 0 800 480" role="img" aria-label="위험: COOLANT HOT 띠(빨강) ENGINE 위"></svg></div>
+      <p class="cap"><b>HOT(빨강)</b> 120 °C에서 켜지고 117에서 꺼짐. 계기판 빨간 경고보다 조금 먼저입니다.</p></div>
   </div>
-  <h3>장점</h3>
+  <p class="cap">경고는 계기판 경고등을 보조할 뿐 대신하지 않습니다. QUIET과 설정 창 위에도 뜹니다.</p>
+</section>
+
+<section aria-labelledby="quiet">
+  <h2 id="quiet"><span class="tag">5 / 5</span>QUIET</h2>
+  <div class="two">
+    <div><div class="screen"><svg id="s-quiet" viewBox="0 0 800 480" role="img" aria-label="QUIET: 위쪽 가는 회전수 띠와 작은 단수"></svg></div>
+      <p class="cap">평소: 위쪽 가장자리 회전수 띠(LINEAR, 60칸)와 오른쪽 아래 작은 단수.</p></div>
+    <div><div class="screen"><svg id="s-quiet-flash" viewBox="0 0 800 480" role="img" aria-label="QUIET: 변속 시점 위에서 띠가 주황으로 깜빡임"></svg></div>
+      <p class="cap">변속 시점 위: 띠 전체가 주황으로 초당 2번 깜빡여 곁눈으로 보입니다(변속 알림이 켜져 있을 때만).</p></div>
+  </div>
   <ul class="notes">
-    <li>쓰는 영역(4,000~8,000)의 해상도가 지금보다 1.6배. 같은 40칸 중 32칸이 이 영역(칸당 125 rpm, 0~4,000은 칸당 500).</li>
-    <li>변속 시점에 다가갈 때 막대가 더 빨리 차올라 곁눈으로 "얼마나 빨리 오르는지"를 읽기 쉽습니다. 변속 표시와 레드존이 픽셀로 더 멀리 떨어집니다.</li>
-  </ul>
-  <h3>단점</h3>
-  <ul class="notes">
-    <li>4,000 아래는 정확히 읽기 어렵습니다. 숫자 rpm이 같이 있어 보완됩니다.</li>
-    <li>4,000을 넘는 순간 막대가 갑자기 빨라져 보입니다(의도된 것). 익숙하지 않으면 회전이 튄 것처럼 보일 수 있습니다. "막대 절반 = 4,000" 같은 감각이 사라집니다.</li>
-    <li><b>낮은 변속 시점(연비 3,000)과 상극입니다.</b> 3,000이 막대의 15 % 지점에 몰려 다가가는 길이가 약 110 px뿐입니다.</li>
-    <li>GR86 오너들 사이에서도 의견이 갈립니다(저회전이 안 읽힌다 / 서킷에서는 3,000 아래를 거의 안 쓴다).</li>
-  </ul>
-  <h3>제안</h3>
-  <ul class="notes">
-    <li>ENGINE 페이지만, 고를 수 있게(기본 LINEAR). QUIET의 얇은 띠는 늘 LINEAR.</li>
-    <li>설정을 늘리기 싫다면: <b>변속 시점이 5,000 이상이면 TRACK, 아래면 LINEAR</b>로 자동. 연비 3,000은 자동으로 LINEAR, 서킷 7,200은 TRACK. 눈금은 설정을 바꿀 때만 바뀌고 주행 중에는 바뀌지 않습니다.</li>
-    <li>4,000 경계에는 조금 긴 흰 눈금을 둬 밀도가 바뀐다는 것을 보이게 합니다(시안의 4 위치).</li>
+    <li>야간과 서킷용으로 거의 검은 화면입니다. 페이지 점은 없고 <code>‹ BACK</code>만 어둡게 남깁니다. 단수를 모르면 아무것도 쓰지 않습니다.</li>
   </ul>
 </section>
 
-<section aria-labelledby="pn">
-  <h2 id="pn">노브와 터치</h2>
+<section aria-labelledby="states">
+  <h2 id="states">값이 없을 때</h2>
+  <div class="two">
+    <div><div class="screen"><svg id="s-nog" viewBox="0 0 800 480" role="img" aria-label="DRIVE: G 센서 값 없음"></svg></div>
+      <p class="cap">G 센서 값이 없을 때: <code>LAT</code>, <code>LONG</code>은 <code>--</code>, 점과 꼬리는 그리지 않습니다. 다른 값은 그대로입니다.</p></div>
+    <div><div class="screen"><svg id="s-stale" viewBox="0 0 800 480" role="img" aria-label="ENGINE: 데이터 끊김, 모든 값 --"></svg></div>
+      <p class="cap">데이터가 끊겼을 때: 모든 숫자가 <code>--</code>, 막대는 비고 큰 단수는 <code>-</code>.</p></div>
+  </div>
   <table>
-    <thead><tr><th>입력</th><th>동작</th></tr></thead>
+    <thead><tr><th>상황</th><th>화면</th></tr></thead>
     <tbody>
-      <tr><td>노브 돌리기</td><td>DRIVE → ENGINE → TRACE → VITALS → QUIET → DRIVE 순환</td></tr>
-      <tr><td>노브 누르기</td><td>DRIVE: MAX 지우기. 다른 화면: 없음</td></tr>
-      <tr><td>BACK 키</td><td>앱 나가기</td></tr>
-      <tr><td>터치: 좌우로 밀기</td><td>왼쪽으로 밀면 다음 화면, 오른쪽으로 밀면 이전 화면(노브 돌리기와 같은 순환). 0.8초 안에 80 px 이상, 옆으로 민 경우만. 느린 끌기와 세로 움직임은 무시</td></tr>
-      <tr><td>터치: <code>‹ BACK</code></td><td>왼쪽 아래 구석(130×64 px). BACK 키와 같은 동작. 모든 화면에 있고 QUIET에서는 더 어둡게</td></tr>
-      <tr><td>터치: 아래 점</td><td>그 화면으로 바로 이동(QUIET에는 점이 없음)</td></tr>
-      <tr><td>다시 열 때</td><td>마지막에 보던 화면으로. 후방 카메라·AA에서 돌아와도 같은 화면</td></tr>
+      <tr><td>값 하나가 없음</td><td>그 값만 회색 <code>--</code>, 그 막대만 빔</td></tr>
+      <tr><td>데몬 메시지가 0.6초 넘게 없음</td><td>모든 값 <code>--</code>. 2초마다 다시 연결합니다. 변속 알림은 다시 이어진 첫 값에서 울리지 않습니다</td></tr>
+      <tr><td>차 신호가 멈춤(시동 꺼짐 등)</td><td>빠른 신호(회전수, 속도, 브레이크, 가속도 등)가 1.5초 동안 하나도 바뀌지 않으면 속도, RPM, 단수, 페달, G를 비우고, 온도는 5초 뒤에 비웁니다</td></tr>
+      <tr><td>G 센서 값 없음</td><td>센서 품질 플래그가 정상이 아니거나 값이 1.5초 넘게 멈추면 G를 비웁니다. 속도나 yaw로 계산해 채우지 않습니다</td></tr>
+      <tr><td>단수</td><td>차의 단수 신호(1~6, N, R)를 씁니다. 신호가 없으면 회전수÷속도로 추정한 단(1~6)을 쓰고, 둘 다 없으면 DRIVE·VITALS <code>--</code>, ENGINE <code>-</code>, QUIET 빈칸</td></tr>
+      <tr><td>TRACE 기록 없음</td><td>선을 끊고 빗금(<a href="#trace">TRACE</a>)</td></tr>
     </tbody>
   </table>
+</section>
+
+<section aria-labelledby="changes">
+  <h2 id="changes">0.7.3에서 바뀌는 것</h2>
+  <ul class="notes">
+    <li><b>TRACE</b>: 한 축(액셀·브레이크 0~100) 그래프에서 위 RPM / 아래 페달 두 칸으로. 내림 변속마다 필요 rpm 줄과 블립 차이, 오른쪽에 <code>RPM</code>, <code>DOWNSHIFT</code>와 작은 <code>THROTTLE</code>·<code>BRAKE</code>·<code>PEAK</code> 줄. 데몬 기록에 RPM과 내림 변속을 더합니다.</li>
+    <li><b>GEAR</b>: 회전수÷속도 추정 대신 차의 단수 신호. N과 R이 보이고, 클러치를 밟은 동안에도 맞습니다. 신호가 없을 때만 추정값.</li>
+    <li><b>G</b>: 차의 가속도 센서 값만. 속도×yaw, 속도 기울기로 계산하던 대체값과 방향 학습을 없앴습니다(방향은 실차 주행으로 확인해 고정). 센서 값이 없으면 비웁니다.</li>
+  </ul>
+</section>
+
+<section aria-labelledby="decisions">
+  <h2 id="decisions">결정 기록</h2>
+  <ul class="notes">
+    <li>페이지 다섯 개, 한 페이지에 주인공 하나: 한 번 볼 때 2초를 넘지 않게.</li>
+    <li>숫자는 초당 4번: 10 Hz로 바꾸면 깜빡임처럼 시선을 끕니다.</li>
+    <li>브레이크는 bar, 막대는 100 bar에서 가득: Civic Type R의 0~100 bar 게이지와 같고, ABS 제동이 대략 55~85 bar입니다.</li>
+    <li>100 bar를 넘는 브레이크는 선을 위에 붙이고 빨간 띠: 축을 꺾거나 그래프를 줄이지 않으려고.</li>
+    <li>TRACE는 위 RPM / 아래 페달: 블립 높이와 브레이크 유지를 같은 세로선 위에서 보려고(눈금 둘을 겹치는 방식은 읽기 헷갈려 버림).</li>
+    <li>변속 알림은 순정 터치음 한 번: 음악을 끊지 않고 순정 Beep 설정을 따르려고.</li>
+    <li>변속 알림 스위치는 하나(표시·삑·깜빡임 함께): 반쯤 켜진 상태를 없애려고.</li>
+    <li>변속 시점은 ▼ 끌기와 설정 창 둘 다: 크게는 손으로, 정확한 값은 노브로.</li>
+    <li>RPM 눈금 기본 AUTO: 연비용 낮은 변속 시점에서는 TRACK이 맞지 않아서.</li>
+    <li>단수는 차의 신호 우선: N, R과 클러치 중을 추정으로는 알 수 없어서.</li>
+    <li>G는 센서만: 계산값은 미끄러질 때 틀리고, 틀린 값보다 빈칸이 낫습니다.</li>
+    <li>TRACE 기록은 메모리 60초만: 플래시를 쓰지 않으려고.</li>
+  </ul>
 </section>
 </main>
 
 <script>
 (function () {
-  var C = { bg: "#0b0d0e", ink: "#e8ecea", dim: "#7d8783", line: "#262c2e", ok: "#8fbf9a", cold: "#5aa7e0", warn: "#f0a33a", crit: "#e5483b", thr: "#7fcf8f" };
+  "use strict";
+  /* palette and font as the car code (CMUMETERS.C); every screen is an 800x480 SVG */
+  var C = { bg: "#0b0d0e", ink: "#e8ecea", dim: "#7d8783", line: "#262c2e", ok: "#8fbf9a", cold: "#5aa7e0",
+            warn: "#f0a33a", crit: "#e5483b", thr: "#7fcf8f", faint: "#5c6461", panel: "#15191a", plot: "#0f1213" };
   var F = "Saira Semi Condensed, Arial Narrow, sans-serif";
+  var PAGES = ["DRIVE", "ENGINE", "TRACE", "VITALS", "QUIET"];
+  var K = 25.1, GR = [5.087, 2.991, 2.035, 1.594, 1.286, 1.0];   // rpm per km/h at ratio 1.000 (learned), ND2 6MT
+
   function t(x, y, s, size, fill, anchor, weight) {
-    return '<text x="' + x + '" y="' + y + '" font-family="' + F + '" font-size="' + size + '" fill="' + fill + '" text-anchor="' + (anchor || "start") + '" font-weight="' + (weight || 600) + '" style="font-variant-numeric: tabular-nums">' + s + '</text>';
+    return '<text x="' + x + '" y="' + y + '" font-family="' + F + '" font-size="' + size + '" fill="' + fill +
+      '" text-anchor="' + (anchor || "start") + '" font-weight="' + (weight || 600) + '" style="font-variant-numeric: tabular-nums">' + s + '</text>';
   }
-  function dots(active) {
-    var s = "";
-    for (var i = 0; i < 4; i++) s += '<circle cx="' + (370 + i * 20) + '" cy="462" r="4" fill="' + (i === active ? C.ink : C.line) + '"/>';
+  function rect(x, y, w, h, fill, extra) {
+    return '<rect x="' + x + '" y="' + y + '" width="' + w + '" height="' + h + '" fill="' + fill + '"' + (extra || "") + '/>';
+  }
+  function fmt(v, dec, unit) {   // as cmuFmt: "--" for no value, thousands comma, real minus
+    if (v === null || v === undefined) return "--";
+    var s = dec > 0 ? v.toFixed(dec) : String(Math.round(v));
+    if (!dec && Math.abs(v) >= 1000) s = s.replace(/\B(?=(\d{3})+(?!\d))/g, ",");
+    if (s.charAt(0) === "-") s = (/[1-9]/.test(s) ? "−" : "") + s.substring(1);
+    return unit ? s + unit : s;
+  }
+  function col(v) { return v === null || v === undefined ? C.dim : C.ink; }
+  function bg(quiet) { return rect(0, 0, 800, 480, quiet ? "#000" : C.bg); }
+  function title(name) { return t(24, 36, name, 18, C.dim); }
+  function dots(page) {
+    var s = "", i;
+    for (i = 0; i < PAGES.length; i++) s += '<circle cx="' + (400 - (PAGES.length - 1) * 10 + i * 20) + '" cy="462" r="4" fill="' + (PAGES[i] === page ? C.ink : C.line) + '"/>';
     return s;
   }
-  function back(quiet) { return t(24, 462, "‹ BACK", 16, quiet ? "#5c6461" : C.dim, "start", 700); }
-  function title(name) { return t(24, 36, name, 18, C.dim, "start", 600); }
-  function gCircle(cx, cy, r, gx, gy, trail, peak) {
-    var s = '<circle cx="' + cx + '" cy="' + cy + '" r="' + r + '" fill="none" stroke="' + C.line + '" stroke-width="2"/>' +
-      '<circle cx="' + cx + '" cy="' + cy + '" r="' + r / 2 + '" fill="none" stroke="' + C.line + '" stroke-width="1.5"/>' +
-      '<line x1="' + (cx - r) + '" y1="' + cy + '" x2="' + (cx + r) + '" y2="' + cy + '" stroke="' + C.line + '"/>' +
-      '<line x1="' + cx + '" y1="' + (cy - r) + '" x2="' + cx + '" y2="' + (cy + r) + '" stroke="' + C.line + '"/>';
-    if (peak) {
-      var pts = [];
-      for (var i = 0; i < peak.length; i++) {
-        var a = i / peak.length * Math.PI * 2;
-        pts.push((cx + Math.cos(a) * peak[i] * r).toFixed(1) + "," + (cy - Math.sin(a) * peak[i] * r).toFixed(1));
-      }
-      s += '<polygon points="' + pts.join(" ") + '" fill="none" stroke="' + C.dim + '" stroke-width="1.5" stroke-dasharray="5 4"/>';
-    }
-    if (trail) for (var j = 0; j < trail.length; j++) {
-      var p = trail[j];
-      s += '<circle cx="' + (cx + p[0] * r) + '" cy="' + (cy - p[1] * r) + '" r="' + (4 + j) + '" fill="' + C.ink + '" opacity="' + (0.12 + j * 0.08) + '"/>';
-    }
-    s += '<circle cx="' + (cx + gx * r) + '" cy="' + (cy - gy * r) + '" r="14" fill="' + C.ink + '"/>';
-    return s;
+  function back(quiet) { return t(24, 462, "‹ BACK", 16, quiet ? C.faint : C.dim, "start", 700); }
+  function chrome(page) { return dots(page) + back(false); }
+  function coolChip(st) { return st ? t(776, 36, st, 18, C.cold, "end", 700) : ""; }
+  function warning(st, ct) {
+    if (!st) return "";
+    var hot = st === "HOT", ink = hot ? "#fff" : "#111";
+    return rect(0, 0, 800, 78, hot ? C.crit : C.warn) + t(24, 50, hot ? "COOLANT HOT" : "COOLANT HIGH", 30, ink, "start", 700) +
+      t(776, 50, fmt(ct, 0, " °C"), 30, ink, "end", 700);
   }
   function vbar(x, y, w, h, frac, color, label) {
-    return '<rect x="' + x + '" y="' + y + '" width="' + w + '" height="' + h + '" fill="' + C.line + '" rx="3"/>' +
-      '<rect x="' + x + '" y="' + (y + h * (1 - frac)) + '" width="' + w + '" height="' + (h * frac) + '" fill="' + color + '" rx="3"/>' +
-      t(x + w / 2, y + h + 26, label, 16, C.dim, "middle");
+    var s = rect(x, y, w, h, C.line);
+    if (frac !== null) { frac = Math.max(0, Math.min(1, frac)); s += rect(x, y + h * (1 - frac), w, h * frac, color); }
+    return s + t(x + w / 2, y + h + 26, label, 16, C.dim, "middle");
   }
+  function hbar(x, y, w, h, frac, color) {
+    return rect(x, y, w, h, C.line) + (frac === null ? "" : rect(x, y, w * Math.max(0, Math.min(1, frac)), h, color));
+  }
+
+  /* ---------- rpm bar (as _rpmBar, _rpmScale, _shiftMark) ---------- */
   var STOPS = [[0, [60, 127, 108]], [4500, [232, 236, 234]], [6200, [240, 210, 122]], [7000, [240, 163, 58]], [7500, [229, 72, 59]], [8000, [229, 72, 59]]];
-  function rpmColor(r) {   // same as the car code (cmuRpmColor)
+  function rpmColor(r) {
     for (var i = 1; i < STOPS.length; i++) {
       var a = STOPS[i - 1], b = STOPS[i];
       if (r <= b[0]) { var f = (r - a[0]) / (b[0] - a[0]); return "rgb(" + [0, 1, 2].map(function (k) { return Math.round(a[1][k] + (b[1][k] - a[1][k]) * f); }).join(",") + ")"; }
     }
     return "rgb(229,72,59)";
   }
-  function rpmBar(y, h, rpm, segs) {
-    var s = "", n = segs || 40, max = 8000;
-    for (var i = 0; i < n; i++) {
-      var lo = i / n * max, w = 752 / n;
-      var lit = lo < rpm;
-      s += '<rect x="' + (24 + i * w + 1) + '" y="' + y + '" width="' + (w - 3) + '" height="' + h + '" fill="' + (lit ? rpmColor((i + 0.5) / n * max) : (lo >= 7500 ? "#3a2422" : C.line)) + '"/>';
-    }
-    return s;
-  }
-  function rpmScale(y) {
-    var s = "";
-    for (var k = 0; k <= 8000; k += 500) {
-      var x = 24 + k / 8000 * 752, major = k % 1000 === 0, col = k >= 7500 ? C.crit : C.dim;
-      s += '<rect x="' + (x - 1) + '" y="' + y + '" width="2" height="' + (major ? 9 : 5) + '" fill="' + col + '"/>';
-      if (major) s += t(x, y + 28, String(k / 1000), 16, col, k === 0 ? "start" : k === 8000 ? "end" : "middle");
-    }
-    return s;
-  }
-  // TRACK scale (GR86 style): 0-4k -> 20 %, 4k-8k -> 80 % of the bar
   function trackF(r) { r = Math.max(0, Math.min(8000, r)); return r <= 4000 ? 0.2 * r / 4000 : 0.2 + 0.8 * (r - 4000) / 4000; }
-  function trackInv(f) { return f <= 0.2 ? f / 0.2 * 4000 : 4000 + (f - 0.2) / 0.8 * 4000; }
-  function rpmBarT(y, h, rpm, segs) {
-    var s = "", n = segs || 40;
-    for (var i = 0; i < n; i++) {
-      var lo = trackInv(i / n), mid = trackInv((i + 0.5) / n), w = 752 / n;
-      s += '<rect x="' + (24 + i * w + 1) + '" y="' + y + '" width="' + (w - 3) + '" height="' + h + '" fill="' + (lo < rpm ? rpmColor(mid) : (lo >= 7500 ? "#3a2422" : C.line)) + '"/>';
+  function trackInv(f) { f = Math.max(0, Math.min(1, f)); return f <= 0.2 ? f / 0.2 * 4000 : 4000 + (f - 0.2) / 0.8 * 4000; }
+  function rpmX(r, track) { return 24 + (track ? trackF(r) : Math.max(0, Math.min(1, r / 8000))) * 752; }
+  function rpmBar(y, h, rpm, segs, track) {
+    var s = "", w = 752 / segs, i;
+    function at(f) { return track ? trackInv(f) : f * 8000; }
+    for (i = 0; i < segs; i++) {
+      var lo = at(i / segs);
+      s += rect((24 + i * w + 1).toFixed(1), y, (w - 3).toFixed(1), h, rpm !== null && lo < rpm ? rpmColor(at((i + 0.5) / segs)) : (lo >= 7500 ? "#3a2422" : C.line));
     }
     return s;
   }
-  function rpmScaleT(y) {
+  function rpmScale(y, track) {
     var s = "", k;
     for (k = 0; k <= 8000; k += 500) {
-      if (k < 4000 && k % 1000) continue;
-      var x = 24 + trackF(k) * 752, major = k % 1000 === 0, col = k >= 7500 ? C.crit : C.dim;
-      s += '<rect x="' + (x - 1) + '" y="' + y + '" width="' + (k === 4000 ? 3 : 2) + '" height="' + (k === 4000 ? 14 : major ? 9 : 5) + '" fill="' + (k === 4000 ? C.ink : col) + '"/>';
-      if (major && (k >= 4000 || k % 2000 === 0)) s += t(x, y + 28, String(k / 1000), 16, col, k === 0 ? "start" : k === 8000 ? "end" : "middle");
+      if (track && k < 4000 && k % 1000) continue;
+      var x = rpmX(k, track), major = k % 1000 === 0, knee = track && k === 4000, c = k >= 7500 ? C.crit : C.dim;
+      s += rect(Math.round(x) - 1, y, knee ? 3 : 2, knee ? 14 : (major ? 9 : 5), knee ? C.ink : c);
+      if (major && (!track || k >= 4000 || k % 2000 === 0)) s += t(x.toFixed(1), y + 28, String(k / 1000), 16, c, k === 0 ? "start" : k === 8000 ? "end" : "middle");
     }
     return s;
   }
-  function shiftMarkT(y, h, rpm) {
-    var x = 24 + trackF(rpm) * 752;
-    return '<rect x="' + (x - 1.5) + '" y="' + (y - 8) + '" width="3" height="' + (h + 16) + '" fill="' + C.ink + '"/>' +
-      '<polygon points="' + (x - 7) + ',' + (y - 16) + ' ' + (x + 7) + ',' + (y - 16) + ' ' + x + ',' + (y - 7) + '" fill="' + C.ink + '"/>';
+  function shiftMark(y, h, rpm, track) {
+    var x = rpmX(rpm, track);
+    return rect(Math.round(x) - 1, y - 8, 3, h + 16, C.ink) +
+      '<polygon points="' + (x - 8) + ',' + (y - 18) + ' ' + (x + 8) + ',' + (y - 18) + ' ' + x + ',' + (y - 8) + '" fill="' + C.ink + '"/>';
   }
-  function shiftMark(y, h, rpm) {   // proposal: where the shift alert sits on the bar
-    var x = 24 + rpm / 8000 * 752;
-    return '<rect x="' + (x - 1.5) + '" y="' + (y - 8) + '" width="3" height="' + (h + 16) + '" fill="' + C.ink + '"/>' +
-      '<polygon points="' + (x - 7) + ',' + (y - 16) + ' ' + (x + 7) + ',' + (y - 16) + ' ' + x + ',' + (y - 7) + '" fill="' + C.ink + '"/>';
-  }
-  var peak = [];
-  for (var k = 0; k < 24; k++) { var a = k / 24 * Math.PI * 2; peak.push(0.55 + 0.35 * Math.abs(Math.cos(a)) * (Math.cos(a) < 0 ? 1.05 : 0.95) + (Math.sin(a) > 0 ? 0.18 * Math.sin(a) : 0.02)); }
 
-  function drive(warn) {
-    var s = '<rect width="800" height="480" fill="' + C.bg + '"/>' + title("DRIVE") +
-      gCircle(250, 245, 185, 0.48, 0.30, [[0.20, 0.42], [0.28, 0.40], [0.36, 0.37], [0.43, 0.33]], peak) +
-      t(250, 52, "BRAKE", 14, C.dim, "middle") + t(250, 452, "ACCEL", 14, C.dim, "middle") +
+  /* ---------- DRIVE ---------- */
+  function gmaxShape() {   // per 24 directions (screen angle, up = braking): an outline from earlier corners
+    var out = [], i;
+    for (i = 0; i < 24; i++) {
+      var a = (i + 0.3) / 24 * 2 * Math.PI, cx = Math.cos(a), sy = Math.sin(a), ry = sy > 0 ? 1.0 : 0.36;
+      out.push(1 / Math.sqrt(cx * cx / (0.92 * 0.92) + sy * sy / (ry * ry)));
+    }
+    return out;
+  }
+  function gCircle(o) {
+    var cx = 250, cy = 245, r = 185, s = "", i;
+    s += '<circle cx="' + cx + '" cy="' + cy + '" r="' + r + '" fill="none" stroke="' + C.line + '" stroke-width="2"/>' +
+      '<circle cx="' + cx + '" cy="' + cy + '" r="' + r / 2 + '" fill="none" stroke="' + C.line + '" stroke-width="1.5"/>' +
+      '<path d="M' + (cx - r) + ' ' + cy + 'H' + (cx + r) + 'M' + cx + ' ' + (cy - r) + 'V' + (cy + r) + '" stroke="' + C.line + '" stroke-width="1.5"/>';
+    if (o.gmax) for (i = 0; i < o.gmax.length; i++) {   // as the car: an arc over 60 % of each direction's sector
+      var a0 = i / 24 * 2 * Math.PI, a1 = (i + 0.6) / 24 * 2 * Math.PI, rr = Math.min(o.gmax[i], 1.2) * r;
+      s += '<path d="M' + (cx + Math.cos(a0) * rr).toFixed(1) + ' ' + (cy - Math.sin(a0) * rr).toFixed(1) + 'A' + rr.toFixed(1) + ' ' + rr.toFixed(1) +
+        ' 0 0 0 ' + (cx + Math.cos(a1) * rr).toFixed(1) + ' ' + (cy - Math.sin(a1) * rr).toFixed(1) + '" fill="none" stroke="' + C.dim + '" stroke-width="1.5"/>';
+    }
+    s += t(cx, 52, "BRAKE", 14, C.dim, "middle") + t(cx, 452, "ACCEL", 14, C.dim, "middle") +
       t(52, 250, "L", 16, C.dim, "middle") + t(448, 250, "R", 16, C.dim, "middle") +
-      t(412, 85, "MAX", 14, C.dim, "start") + t(412, 106, "1.0 g", 14, C.dim, "start") +
-      vbar(520, 90, 46, 250, 0.08, C.thr, "THR") + vbar(600, 90, 46, 250, 72 / 100, C.crit, "BRK") +
-      t(543, 80, "8 %", 15, C.ink, "middle", 700) + t(623, 80, "72 bar", 15, C.ink, "middle", 700) +
-      t(690, 120, "LAT", 15, C.dim) + t(690, 156, "0.48", 36, C.ink) +
-      t(690, 210, "LONG", 15, C.dim) + t(690, 246, "−0.30", 36, C.ink) +
-      t(690, 300, "SPEED", 15, C.dim) + t(690, 336, "64", 36, C.ink) +
-      t(690, 390, "GEAR", 15, C.dim) + t(690, 426, "3", 36, C.ink) + dots(0) + back();
-    if (warn === "red") s += '<rect x="0" y="0" width="800" height="78" fill="' + C.crit + '"/>' +
-      t(24, 50, "COOLANT HOT", 30, "#fff", "start", 700) + t(776, 50, "121 °C", 30, "#fff", "end", 700);
-    else if (warn) s += '<rect x="0" y="0" width="800" height="78" fill="' + C.warn + '"/>' +
-      t(24, 50, "COOLANT HIGH", 30, "#111", "start", 700) + t(776, 50, "108 °C", 30, "#111", "end", 700);
+      t(412, 85, "MAX", 14, C.dim) + t(412, 106, "1.0 g", 14, C.dim);
+    if (o.g) {   // o.g = [ay, ax]: left turn (ay > 0) pushes the dot right, braking (ax < 0) up
+      var gx = o.g[0], gy = o.g[1], n = 10;
+      for (i = 0; i < n; i++) {   // 1.5 s trail: easing in from a gentler point
+        var f = i / n, tx = gx * (0.35 + 0.65 * f), ty = gy * (0.1 + 0.9 * f * f);
+        s += '<circle cx="' + (cx + tx * r).toFixed(1) + '" cy="' + (cy + ty * r).toFixed(1) + '" r="5" fill="' + C.ink + '" opacity="' + (0.12 + 0.5 * f).toFixed(2) + '"/>';
+      }
+      s += '<circle cx="' + (cx + gx * r).toFixed(1) + '" cy="' + (cy + gy * r).toFixed(1) + '" r="14" fill="' + C.ink + '"/>';
+    }
     return s;
   }
-  function engine(opts) {
-    return '<rect width="800" height="480" fill="' + C.bg + '"/>' + title("ENGINE") + (opts && opts.track ? t(112, 36, "TRACK", 12, C.dim, "start") : "") +
-      (opts && opts.track ? rpmBarT(56, 64, opts.rpm || 6850, 40) + rpmScaleT(122) + shiftMarkT(56, 64, 7200)
-                          : rpmBar(56, 64, (opts && opts.rpm) || 6850, 40) + rpmScale(122) + (opts && opts.mark ? shiftMark(56, 64, 7200) : "")) +
-      t(24, 200, "RPM", 15, C.dim) + t(24, 250, ((opts && opts.rpm) || 6850).toLocaleString("en-US"), 48, C.ink) +
-      t(270, 390, "4", 220, C.ink, "middle", 700) + t(270, 420, "GEAR", 15, C.dim, "middle") +
-      '<rect x="470" y="190" width="300" height="22" fill="' + C.line + '" rx="3"/><rect x="470" y="190" width="282" height="22" fill="' + C.thr + '" rx="3"/>' +
-      t(470, 182, "THROTTLE", 15, C.dim) + t(770, 182, "94 %", 15, C.ink, "end") +
-      '<rect x="470" y="248" width="300" height="22" fill="' + C.line + '" rx="3"/>' +
-      t(470, 240, "BRAKE", 15, C.dim) + t(770, 240, "0 bar", 15, C.ink, "end") +
-      t(470, 312, "OUTSIDE", 15, C.dim) + t(470, 348, "18 °C", 36, C.ink) +
-      t(640, 312, "INTAKE", 15, C.dim) + t(640, 348, "--", 36, C.dim) +
-      t(470, 392, "SPEED", 15, C.dim) + t(470, 428, "118", 36, C.ink) +
-      t(640, 392, "COOLANT", 15, C.dim) + t(640, 428, "92 °C", 36, C.ink) + dots(1) + back();
+  function drive(o) {
+    var lat = o.g ? Math.abs(o.g[0]) : null, lon = o.g ? o.g[1] : null;
+    return bg() + title("DRIVE") + coolChip(o.chip) + gCircle(o) +
+      vbar(520, 90, 46, 250, o.thr / 100, C.thr, "THR") + vbar(600, 90, 46, 250, o.brk / 100, C.crit, "BRK") +
+      t(543, 80, fmt(o.thr, 0, " %"), 15, C.ink, "middle", 700) + t(623, 80, fmt(o.brk, 0, " bar"), 15, C.ink, "middle", 700) +
+      t(690, 120, "LAT", 15, C.dim) + t(690, 156, fmt(lat, 2), 36, col(lat), "start", 700) +
+      t(690, 210, "LONG", 15, C.dim) + t(690, 246, fmt(lon, 2), 36, col(lon), "start", 700) +
+      t(690, 300, "SPEED", 15, C.dim) + t(690, 336, fmt(o.v, 0), 36, col(o.v), "start", 700) +
+      t(690, 390, "GEAR", 15, C.dim) + t(690, 426, o.gear || "--", 36, col(o.gear), "start", 700) +
+      chrome("DRIVE") + warning(o.warn, o.ct);
   }
-  function vitals() {
-    var x0 = 24, w = 752, lo = 20, hi = 130;
-    function px(v) { return x0 + (v - lo) / (hi - lo) * w; }
-    var band = '<rect x="' + px(20) + '" y="262" width="' + (px(55) - px(20)) + '" height="14" fill="' + C.cold + '" opacity=".55"/>' +
-      '<rect x="' + px(55) + '" y="262" width="' + (px(85) - px(55)) + '" height="14" fill="' + C.cold + '" opacity=".25"/>' +
-      '<rect x="' + px(85) + '" y="262" width="' + (px(105) - px(85)) + '" height="14" fill="' + C.line + '"/>' +
-      '<rect x="' + px(105) + '" y="262" width="' + (px(120) - px(105)) + '" height="14" fill="' + C.warn + '"/>' +
-      '<rect x="' + px(120) + '" y="262" width="' + (px(130) - px(120)) + '" height="14" fill="' + C.crit + '"/>' +
-      '<polygon points="' + px(67) + ',254 ' + (px(67) - 10) + ',238 ' + (px(67) + 10) + ',238" fill="' + C.ink + '"/>';
-    return '<rect width="800" height="480" fill="' + C.bg + '"/>' + title("VITALS") +
-      t(24, 96, "COOLANT", 18, C.dim) + t(24, 214, "67", 120, C.ink, "start", 700) + t(178, 214, "°C", 40, C.dim) +
-      '<rect x="560" y="120" width="216" height="60" rx="30" fill="none" stroke="' + C.cold + '" stroke-width="2"/>' +
-      t(668, 160, "WARMING", 26, C.cold, "middle", 700) +
-      band + t(px(20), 300, "20", 14, C.dim) + t(px(55), 300, "55", 14, C.dim, "middle") + t(px(85), 300, "85", 14, C.dim, "middle") +
-      t(px(105), 300, "105", 14, C.dim, "middle") + t(px(120), 300, "120", 14, C.dim, "middle") + t(px(130), 300, "130", 14, C.dim, "end") +
-      '<line x1="24" y1="330" x2="776" y2="330" stroke="' + C.line + '"/>' +
-      t(24, 368, "INTAKE", 15, C.dim) + t(24, 410, "24 °C", 36, C.ink) +
-      t(214, 368, "GEAR", 15, C.dim) + t(214, 410, "N", 36, C.ink) +
-      t(404, 368, "OUTSIDE", 15, C.dim) + t(404, 410, "--", 36, C.dim) +
-      t(594, 368, "VOLTAGE", 15, C.dim) + t(594, 410, "14.0 V", 36, C.ink) + dots(2) + back();
+
+  /* ---------- ENGINE ---------- */
+  var ENG = { rpm: 6850, gear: "3", thr: 94, brk: 0, ot: 18, it: 31, v: 134, ct: 92, shift: 7000, track: true };
+  function engine(p) {
+    var o = {}, k;
+    for (k in ENG) o[k] = ENG[k];
+    for (k in p || {}) o[k] = p[k];
+    var s = bg() + title("ENGINE") + coolChip(o.chip) + rpmBar(56, 64, o.rpm, 40, o.track) + rpmScale(122, o.track) +
+      (o.track ? t(112, 36, "TRACK", 12, C.dim) : "") + (o.shift ? shiftMark(56, 64, o.shift, o.track) : "") +
+      t(24, 200, "RPM", 15, C.dim) + t(24, 250, fmt(o.rpm === null ? null : Math.round(o.rpm / 50) * 50, 0), 48, col(o.rpm), "start", 700) +
+      t(270, 390, o.gear || "-", 220, col(o.gear), "middle", 700) + t(270, 420, "GEAR", 15, C.dim, "middle") +
+      t(470, 182, "THROTTLE", 15, C.dim) + t(770, 182, fmt(o.thr, 0, " %"), 15, C.ink, "end") + hbar(470, 190, 300, 22, o.thr === null ? null : o.thr / 100, C.thr) +
+      t(470, 240, "BRAKE", 15, C.dim) + t(770, 240, fmt(o.brk, 0, " bar"), 15, C.ink, "end") + hbar(470, 248, 300, 22, o.brk === null ? null : o.brk / 100, C.crit) +
+      t(470, 312, "OUTSIDE", 15, C.dim) + t(470, 348, fmt(o.ot, 0, " °C"), 36, col(o.ot), "start", 700) +
+      t(640, 312, "INTAKE", 15, C.dim) + t(640, 348, fmt(o.it, 0, " °C"), 36, col(o.it), "start", 700) +
+      t(470, 392, "SPEED", 15, C.dim) + t(470, 428, fmt(o.v, 0), 36, col(o.v), "start", 700) +
+      t(640, 392, "COOLANT", 15, C.dim) + t(640, 428, fmt(o.ct, 0, " °C"), 36, col(o.ct), "start", 700) + chrome("ENGINE");
+    if (o.drag) s += t(Math.max(80, Math.min(720, rpmX(o.shift, o.track))).toFixed(1), 190, fmt(o.shift, 0, " rpm"), 28, C.ink, "middle", 700) +
+      '<circle cx="' + rpmX(o.shift, o.track).toFixed(1) + '" cy="86" r="30" fill="none" stroke="' + C.dim + '" stroke-width="2" stroke-dasharray="5 5"/>';   // the finger (not drawn in the car)
+    return s;
   }
-  function quiet() {
-    return '<rect width="800" height="480" fill="#000"/>' + rpmBar(0, 14, 5200, 60) +
-      t(776, 456, "3", 54, "#5c6461", "end", 700) + back(true);
+  function panel(shift, scale) {   // as _drawPanel (CMU_PANEL), over a dimmed ENGINE
+    function button(x, y, w, h, label, on) {
+      return (on ? rect(x, y, w, h, C.ink) : rect(x + 1, y + 1, w - 2, h - 2, "none", ' stroke="' + C.dim + '" stroke-width="2"')) +
+        t(x + w / 2, y + h / 2 + 9, label, 24, on ? C.bg : C.ink, "middle", 700);
+    }
+    return engine({ shift: shift }) + rect(0, 0, 800, 480, "#000", ' opacity=".62"') + rect(150, 30, 500, 400, C.panel) +
+      t(400, 70, "SHIFT BEEP", 20, C.dim, "middle") + button(180, 90, 110, 84, "−") + button(510, 90, 110, 84, "+") +
+      t(400, 150, fmt(shift, 0), 60, C.ink, "middle", 700) + t(400, 176, "rpm", 16, C.dim, "middle") +
+      button(180, 210, 440, 70, "SHIFT BEEP ON", true) + t(400, 318, "RPM SCALE", 16, C.dim, "middle") +
+      button(180, 330, 140, 64, "LINEAR", scale === "LINEAR") + button(330, 330, 140, 64, "AUTO", scale === "AUTO") + button(480, 330, 140, 64, "TRACK", scale === "TRACK");
   }
-  document.getElementById("s-drive").innerHTML = drive(false);
-  document.getElementById("s-engine").innerHTML = engine();
-  document.getElementById("s-vitals").innerHTML = vitals();
-  document.getElementById("s-quiet").innerHTML = quiet();
-  function panel(inner) {   // dimmed ENGINE with a settings panel on top
-    return engine({ mark: true }) + '<rect width="800" height="480" fill="#000" opacity=".62"/>' +
-      '<rect x="150" y="30" width="500" height="400" rx="10" fill="#15191a" stroke="' + C.line + '" stroke-width="2"/>' + inner;
+  function toast(text) { return rect(250, 200, 300, 64, C.panel) + t(400, 242, text, 24, C.ink, "middle", 700); }
+
+  /* ---------- TRACE scene: a 10 s corner repeated (throttle %, brake bar, rpm, downshifts) ---------- */
+  var SHIFTS = [{ a: 3.3, b: 3.55, from: 4, to: 3, off: -140 }, { a: 4.3, b: 4.55, from: 3, to: 2, off: 60 }];
+  function speed(tt) {
+    if (tt < 2.5) return 95 + 8 * tt;
+    if (tt < 5.6) return 115 - (tt - 2.5) * 17.7;
+    if (tt < 6.2) return 60.1 + 2 * (tt - 5.6);
+    return 61.3 + 8.9 * (tt - 6.2);
   }
-  function btn(x, y, w, h, label, on) {
-    return '<rect x="' + x + '" y="' + y + '" width="' + w + '" height="' + h + '" rx="8" fill="' + (on ? C.ink : "none") + '" stroke="' + (on ? C.ink : C.dim) + '" stroke-width="2"/>' +
-      t(x + w / 2, y + h / 2 + 9, label, 24, on ? C.bg : C.ink, "middle", 700);
+  function need(v, g) { return v * K * GR[g - 1]; }
+  function gearAt(tt) {
+    if (tt < 1.0) return 3;
+    if (tt < 3.55) return 4;
+    if (tt < 4.55) return 3;
+    return need(speed(tt), 2) < 7000 ? 2 : 3;
   }
-  document.getElementById("s-shift-on").innerHTML = engine({ mark: true });
-  // TRACE: throttle (top) and brake (bottom) over time
-  function traceData(seconds, seed) {
-    var n = seconds * 10, thr = [], brk = [], i;
+  function scene(seconds, seed, brkPeak, gap) {
+    var n = seconds * 10, d = { thr: [], brk: [], rpm: [], ev: [] }, kb = (brkPeak || 82) / 82, i, k, seen = {};
     for (i = 0; i < n; i++) {
-      var tt = (i / 10 + seed) % 10, th, bk;
+      var abs = i / 10 + seed, tt = abs % 10, cyc = Math.floor(abs / 10), th, bk, r;
+      if (gap && i >= n * gap[0] && i < n * gap[1]) { d.thr.push(null); d.brk.push(null); d.rpm.push(null); continue; }
       if (tt < 2.2) { th = Math.min(100, 30 + tt * 60); bk = 0; }
       else if (tt < 2.5) { th = 100 * (2.5 - tt) / 0.3; bk = 0; }
       else if (tt < 2.9) { th = 0; bk = 82 * (tt - 2.5) / 0.4; }
@@ -458,236 +448,156 @@ button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
       else if (tt < 6.2) { th = 8 + (tt - 5.6) * 20; bk = 0; }
       else { th = Math.min(100, 20 + (tt - 6.2) * 32); bk = 0; }
       if ((tt > 3.3 && tt < 3.55) || (tt > 4.3 && tt < 4.55)) th = 38;   // heel-and-toe blips
-      thr.push(th); brk.push(bk);
-    }
-    return { thr: thr, brk: brk };
-  }
-  function trace(seconds, seed, gap) {
-    var d = traceData(seconds, seed), n = d.thr.length, x0 = 24, x1 = 640, s = '<rect width="800" height="480" fill="' + C.bg + '"/>' + title("TRACE");
-    var lanes = [{ key: "thr", y: 70, h: 150, max: 100, col: C.thr, label: "THROTTLE", unit: " %", grid: [50] },
-                 { key: "brk", y: 260, h: 150, max: 100, col: C.crit, label: "BRAKE", unit: " bar", grid: [50] }];
-    ["10 s", "20 s", "60 s"].forEach(function (w, k) {
-      var on = parseInt(w, 10) === seconds, bx = 560 + k * 74;
-      s += '<rect x="' + bx + '" y="16" width="66" height="30" rx="15" fill="' + (on ? C.ink : "none") + '" stroke="' + (on ? C.ink : C.line) + '" stroke-width="2"/>' + t(bx + 33, 37, w, 15, on ? C.bg : C.dim, "middle", 700);
-    });
-    lanes.forEach(function (L) {
-      var v = d[L.key], pts = [], i, x, y, last = v[n - 1];
-      s += '<rect x="' + x0 + '" y="' + L.y + '" width="' + (x1 - x0) + '" height="' + L.h + '" fill="#0f1213"/>';
-      L.grid.forEach(function (g) { var gy = L.y + L.h * (1 - g / L.max); s += '<line x1="' + x0 + '" y1="' + gy + '" x2="' + x1 + '" y2="' + gy + '" stroke="' + C.line + '"/>' + t(x0 + 4, gy - 4, String(g), 12, C.dim); });
-      var segs = [[]];
-      for (i = 0; i < n; i++) {
-        x = x0 + (x1 - x0) * i / (n - 1); y = L.y + L.h * (1 - Math.min(v[i], L.max) / L.max);
-        if (gap && i > n * 0.35 && i < n * 0.55) { if (segs[segs.length - 1].length) segs.push([]); continue; }
-        segs[segs.length - 1].push(x.toFixed(1) + "," + y.toFixed(1));
-      }
-      segs.forEach(function (sg) {
-        if (sg.length < 2) return;
-        var first = sg[0].split(","), lastp = sg[sg.length - 1].split(",");
-        s += '<polygon points="' + first[0] + ',' + (L.y + L.h) + ' ' + sg.join(" ") + ' ' + lastp[0] + ',' + (L.y + L.h) + '" fill="' + L.col + '" opacity=".18"/>';
-        s += '<polyline points="' + sg.join(" ") + '" fill="none" stroke="' + L.col + '" stroke-width="2.5" stroke-linejoin="round"/>';
-      });
-      if (gap) {
-        var gx0 = x0 + (x1 - x0) * 0.35, gx1 = x0 + (x1 - x0) * 0.55;
-        for (var k = gx0; k < gx1; k += 12) s += '<line x1="' + k + '" y1="' + (L.y + L.h) + '" x2="' + Math.min(k + 12, gx1) + '" y2="' + L.y + '" stroke="' + C.line + '" stroke-width="1"/>';
-      }
-      s += t(x0, L.y - 8, L.label, 15, C.dim) +
-        t(776, L.y + 46, String(Math.round(last)) + L.unit, 34, C.ink, "end", 700) +
-        '<rect x="660" y="' + (L.y + 64) + '" width="116" height="10" fill="' + C.line + '"/><rect x="660" y="' + (L.y + 64) + '" width="' + (116 * Math.min(last, L.max) / L.max) + '" height="10" fill="' + L.col + '"/>';
-    });
-    for (var q = 0; q <= 4; q++) { var tx = x0 + (x1 - x0) * q / 4, sec = seconds * (4 - q) / 4; s += t(tx, 432, q === 4 ? "now" : "−" + sec + " s", 13, C.dim, q === 0 ? "start" : q === 4 ? "end" : "middle"); }
-    s += '<line x1="' + x1 + '" y1="64" x2="' + x1 + '" y2="414" stroke="' + C.ink + '" stroke-width="1" opacity=".5"/>';
-    var dd = ""; for (var j = 0; j < 5; j++) dd += '<circle cx="' + (360 + j * 20) + '" cy="462" r="4" fill="' + (j === 2 ? C.ink : C.line) + '"/>';
-    return s + dd + back();
-  }
-  // merged TRACE: both pedals on one 0-100 axis (throttle %, brake bar)
-  // over: 0 = clamp only, 1 = clamp + red band at the top edge, 2 = headroom band 100-130 above the 100 line
-  function traceM(seconds, seed, over, peak) {
-    var d = traceData(seconds, seed), n = d.thr.length, x0 = 24, x1 = 640, i, x, y;
-    var k = peak ? peak / 82 : 1, brk = d.brk.map(function (b) { return b * k; }), thr = d.thr;
-    var top = 70, bot = 410, head = over === 2 ? 44 : 0, y100 = top + head;
-    function yv(v) {
-      if (v <= 100 || over !== 2) return bot - (bot - y100) * Math.min(v, 100) / 100;
-      return y100 - head * Math.min(v - 100, 30) / 30;
-    }
-    var s = '<rect width="800" height="480" fill="' + C.bg + '"/>' + title("TRACE");
-    ["10 s", "20 s", "60 s"].forEach(function (w, j) {
-      var on = parseInt(w, 10) === seconds, bx = 560 + j * 74;
-      s += '<rect x="' + bx + '" y="16" width="66" height="30" rx="15" fill="' + (on ? C.ink : "none") + '" stroke="' + (on ? C.ink : C.line) + '" stroke-width="2"/>' + t(bx + 33, 37, w, 15, on ? C.bg : C.dim, "middle", 700);
-    });
-    s += '<rect x="' + x0 + '" y="' + top + '" width="' + (x1 - x0) + '" height="' + (bot - top) + '" fill="#0f1213"/>';
-    if (over === 2) {
-      s += '<rect x="' + x0 + '" y="' + top + '" width="' + (x1 - x0) + '" height="' + head + '" fill="#1a1112"/>' +
-        t(x0 + 4, top + 16, "100–130 bar", 12, C.dim);
-    }
-    [50, 100].forEach(function (g) { var gy = yv(g); s += '<line x1="' + x0 + '" y1="' + gy + '" x2="' + x1 + '" y2="' + gy + '" stroke="' + (g === 100 && over === 2 ? C.dim : C.line) + '"/>' + t(x0 + 4, gy - 4, String(g), 12, C.dim); });
-    function pts(v) { var a = []; for (i = 0; i < n; i++) { x = x0 + (x1 - x0) * i / (n - 1); a.push(x.toFixed(1) + "," + yv(v[i]).toFixed(1)); } return a; }
-    var pb = pts(brk), pt = pts(thr);
-    s += '<polygon points="' + x0 + ',' + bot + ' ' + pb.join(" ") + ' ' + x1 + ',' + bot + '" fill="' + C.crit + '" opacity=".22"/>';
-    s += '<polyline points="' + pb.join(" ") + '" fill="none" stroke="' + C.crit + '" stroke-width="2.5" stroke-linejoin="round"/>';
-    s += '<polyline points="' + pt.join(" ") + '" fill="none" stroke="' + C.thr + '" stroke-width="2.5" stroke-linejoin="round"/>';
-    if (over === 1) {   // where the brake is above 100: a red band on the top edge and a thick line along it
-      var run = null;
-      for (i = 0; i <= n; i++) {
-        var hi = i < n && brk[i] > 100; x = x0 + (x1 - x0) * Math.min(i, n - 1) / (n - 1);
-        if (hi && run === null) run = x;
-        if (!hi && run !== null) { s += '<rect x="' + run + '" y="' + (top - 8) + '" width="' + Math.max(3, x - run) + '" height="8" fill="' + C.crit + '"/><rect x="' + run + '" y="' + top + '" width="' + Math.max(3, x - run) + '" height="4" fill="' + C.crit + '"/>'; run = null; }
-      }
-    }
-    var lt = thr[n - 1], lb = brk[n - 1], pk = Math.max.apply(null, brk);
-    var rows = [{ y: 110, label: "THROTTLE", v: lt, unit: " %", col: C.thr, frac: lt / 100 },
-                { y: 250, label: "BRAKE", v: lb, unit: " bar", col: C.crit, frac: lb / 100 }];
-    rows.forEach(function (r) {
-      s += t(660, r.y - 30, r.label, 15, C.dim) + t(776, r.y + 16, String(Math.round(r.v)) + r.unit, 34, C.ink, "end", 700) +
-        '<rect x="660" y="' + (r.y + 34) + '" width="116" height="10" fill="' + C.line + '"/><rect x="660" y="' + (r.y + 34) + '" width="' + (116 * Math.max(0, Math.min(1, r.frac))) + '" height="10" fill="' + r.col + '"/>';
-    });
-    if (peak) s += t(660, 340, "PEAK", 15, C.dim) + t(776, 376, String(Math.round(pk)) + " bar", 28, pk > 100 ? C.crit : C.ink, "end", 700);
-    for (var q = 0; q <= 4; q++) { var tx = x0 + (x1 - x0) * q / 4, sec = seconds * (4 - q) / 4; s += t(tx, 432, q === 4 ? "now" : "−" + sec + " s", 13, C.dim, q === 0 ? "start" : q === 4 ? "end" : "middle"); }
-    s += '<line x1="' + x1 + '" y1="64" x2="' + x1 + '" y2="414" stroke="' + C.ink + '" stroke-width="1" opacity=".5"/>';
-    var dd = ""; for (var j = 0; j < 5; j++) dd += '<circle cx="' + (360 + j * 20) + '" cy="462" r="4" fill="' + (j === 2 ? C.ink : C.line) + '"/>';
-    return s + dd + back();
-  }
-  // TRACE with RPM (proposal 2026-11-03): same 10 s scene as traceData(10, 1.2), with speed, gear and rpm
-  var K = 25.4, GR = [5.087, 2.991, 2.035, 1.594, 1.286, 1.0];
-  function need(v, g) { return v * K * GR[g - 1]; }
-  function rpmScene(seconds, seed) {
-    var n = seconds * 10, out = { rpm: [], ev: [] }, i;
-    var shifts = [{ a: 3.3, b: 3.55, from: 4, to: 3, off: -140 }, { a: 4.3, b: 4.55, from: 3, to: 2, off: 60 }];
-    function speed(tt) {
-      if (tt < 2.5) return 95 + 8 * tt;
-      if (tt < 5.6) return 115 - (tt - 2.5) * 17.7;
-      if (tt < 6.2) return 60.1 + 2 * (tt - 5.6);
-      return 61.3 + 8.9 * (tt - 6.2);
-    }
-    function gear(tt) {
-      if (tt < 1.0) return 3;
-      if (tt < 3.55) return 4;
-      if (tt < 4.55) return 3;
-      if (speed(tt) * K * GR[1] < 7000) return 2;
-      return 3;
-    }
-    for (i = 0; i < n; i++) {
-      var tt = (i / 10 + seed) % 10, r = need(speed(tt), gear(tt)), k;
+      r = need(speed(tt), gearAt(tt));
       if (tt >= 5.6 && tt < 6.2) r = Math.max(r, 1500);
-      for (k = 0; k < shifts.length; k++) {
-        var S = shifts[k];
-        if (tt >= S.a && tt < S.b) {
+      for (k = 0; k < SHIFTS.length; k++) {
+        var S = SHIFTS[k];
+        if (tt >= S.a && tt < S.b) {   // clutch in: rpm rises to the blip peak, then falls to the new gear
           var pre = need(speed(S.a), S.from), post = need(speed(S.b), S.to), pk = post + S.off, u = (tt - S.a) / (S.b - S.a);
           r = u < 0.45 ? pre + (pk - pre) * (u / 0.45) : pk + (post - pk) * ((u - 0.45) / 0.55);
         }
-        if (tt >= S.b && !S.done) S.done = out.ev.push({ i: i, from: S.from, to: S.to, need: need(speed(S.b), S.to), diff: S.off });
+        if (tt >= S.b && !seen[cyc + "/" + k] && i > 0 && d.rpm[i - 1] !== null) {
+          seen[cyc + "/" + k] = 1;
+          d.ev.push({ i: i, from: S.from, to: S.to, need: need(speed(S.b), S.to), diff: S.off });
+        }
       }
-      out.rpm.push(r);
+      d.thr.push(th); d.brk.push(bk * kb); d.rpm.push(r);
+    }
+    return d;
+  }
+  function runs(v, ok) {   // [first, last] index pairs where ok(i)
+    var out = [], a = -1, i;
+    for (i = 0; i <= v.length; i++) {
+      if (i < v.length && ok(i)) { if (a < 0) a = i; }
+      else if (a >= 0) { out.push([a, i - 1]); a = -1; }
     }
     return out;
   }
-  function traceR(variant) {
-    var seconds = 10, d = traceData(seconds, 1.2), R = rpmScene(seconds, 1.2), n = d.thr.length, x0 = 24, x1 = 640, i, x;
-    var s = '<rect width="800" height="480" fill="' + C.bg + '"/>' + title("TRACE");
-    ["10 s", "20 s", "60 s"].forEach(function (w, j) {
-      var on = parseInt(w, 10) === seconds, bx = 560 + j * 74;
-      s += '<rect x="' + bx + '" y="16" width="66" height="30" rx="15" fill="' + (on ? C.ink : "none") + '" stroke="' + (on ? C.ink : C.line) + '" stroke-width="2"/>' + t(bx + 33, 37, w, 15, on ? C.bg : C.dim, "middle", 700);
-    });
-    function xi(i) { return x0 + (x1 - x0) * i / (n - 1); }
-    var rTop, rBot, rLo, rHi, pTop, pBot;
-    if (variant === "a") { rTop = pTop = 70; rBot = pBot = 410; rLo = 0; rHi = 8000; }
-    else { rTop = 70; rBot = 250; rLo = 1000; rHi = 8000; pTop = 274; pBot = 410; }
-    function yr(v) { return rBot - (rBot - rTop) * (Math.max(rLo, Math.min(rHi, v)) - rLo) / (rHi - rLo); }
+  function trace(o) {
+    var sec = o.sec, d = scene(sec, o.seed, o.brkPeak, o.gap), n = d.thr.length, x0 = 24, x1 = 640, i, k;
+    var rTop = 70, rBot = 250, pTop = 274, pBot = 410;
+    function xi(j) { return x0 + (x1 - x0) * j / (n - 1); }
+    function yr(v) { return rBot - (rBot - rTop) * (Math.max(1000, Math.min(8000, v)) - 1000) / 7000; }
     function yp(v) { return pBot - (pBot - pTop) * Math.max(0, Math.min(100, v)) / 100; }
-    s += '<rect x="' + x0 + '" y="' + rTop + '" width="' + (x1 - x0) + '" height="' + (rBot - rTop) + '" fill="#0f1213"/>';
-    if (variant === "b") s += '<rect x="' + x0 + '" y="' + pTop + '" width="' + (x1 - x0) + '" height="' + (pBot - pTop) + '" fill="#0f1213"/>';
-    // grids
-    [2000, 4000, 6000].forEach(function (g) { var gy = yr(g); s += '<line x1="' + x0 + '" y1="' + gy + '" x2="' + x1 + '" y2="' + gy + '" stroke="' + C.line + '"/>' + t(variant === "a" ? x1 - 4 : x0 + 4, gy - 4, String(g), 12, C.dim, variant === "a" ? "end" : "start"); });
-    if (variant === "b") { s += t(x0, pTop - 6, "THROTTLE · BRAKE", 12, C.dim) + t(x0, rTop - 6, "RPM", 12, C.dim); [50].forEach(function (g) { var gy = yp(g); s += '<line x1="' + x0 + '" y1="' + gy + '" x2="' + x1 + '" y2="' + gy + '" stroke="' + C.line + '"/>' + t(x0 + 4, gy - 4, "50", 12, C.dim); }); }
-    else s += t(x0 + 4, yp(50) - 4, "50 %·bar", 12, C.dim);
-    function poly(v, f) { var a = []; for (i = 0; i < n; i++) a.push(xi(i).toFixed(1) + "," + f(v[i]).toFixed(1)); return a; }
-    var pb = poly(d.brk, yp), pt = poly(d.thr, yp), pr = poly(R.rpm, yr);
-    s += '<polygon points="' + x0 + ',' + pBot + ' ' + pb.join(" ") + ' ' + x1 + ',' + pBot + '" fill="' + C.crit + '" opacity=".22"/>';
-    s += '<polyline points="' + pb.join(" ") + '" fill="none" stroke="' + C.crit + '" stroke-width="2.5" stroke-linejoin="round"/>';
-    s += '<polyline points="' + pt.join(" ") + '" fill="none" stroke="' + C.thr + '" stroke-width="' + (variant === "a" ? 2 : 2.5) + '" stroke-linejoin="round" opacity="' + (variant === "a" ? 0.55 : 1) + '"/>';
-    s += '<polyline points="' + pr.join(" ") + '" fill="none" stroke="' + C.ink + '" stroke-width="2.5" stroke-linejoin="round"/>';
-    // downshift marks: the needed rpm as a short amber bar, the blip difference above it
-    R.ev.forEach(function (e) {
-      var ex = xi(e.i), ey = yr(e.need), good = Math.abs(e.diff) <= 100, col = good ? C.ok : C.warn;
-      var bi = Math.max(0, e.i - 3), pk = Math.max.apply(null, R.rpm.slice(bi, e.i + 1));
-      s += '<line x1="' + (ex - 26) + '" y1="' + ey + '" x2="' + (ex + 10) + '" y2="' + ey + '" stroke="' + C.warn + '" stroke-width="3"/>';
-      s += t(ex - 8, yr(pk) - 10, (e.diff > 0 ? "+" : "−") + Math.abs(e.diff), 15, col, "middle", 700);
-      s += t(ex - 8, (variant === "b" ? rBot : pBot) - 8, e.from + "→" + e.to, 13, C.dim, "middle", 700);
-    });
-    var last = R.ev[R.ev.length - 1], lr = R.rpm[n - 1], pkb = Math.max.apply(null, d.brk);
-    s += t(660, 80, "RPM", 15, C.dim) + t(776, 126, Math.round(lr / 10) * 10 >= 1000 ? (Math.round(lr / 10) * 10).toLocaleString("en-US") : String(Math.round(lr)), 34, C.ink, "end", 700);
-    s += t(660, 196, "DOWNSHIFT", 15, C.dim) + t(660, 238, last.from + "→" + last.to, 30, C.ink, "start", 700) +
-      t(776, 238, (last.diff > 0 ? "+" : "−") + Math.abs(last.diff), 26, Math.abs(last.diff) <= 100 ? C.ok : C.warn, "end", 700) + t(776, 260, "rpm vs need", 12, C.dim, "end");
-    if (variant === "b") {   // small rows level with the pedal lane: now (throttle, brake) and the window's brake peak
-      var lt = d.thr[n - 1], lb = d.brk[n - 1];
-      [{ y: 314, l: "THROTTLE", v: Math.round(lt) + " %", c: C.thr }, { y: 360, l: "BRAKE", v: Math.round(lb) + " bar", c: C.crit },
-       { y: 406, l: "PEAK", v: Math.round(pkb) + " bar", c: C.dim }].forEach(function (r) {
-        s += '<rect x="660" y="' + (r.y - 33) + '" width="4" height="11" fill="' + r.c + '"/>' + t(669, r.y - 23, r.l, 12, C.dim) + t(776, r.y, r.v, 22, C.ink, "end", 700);
-      });
+    function line(v, f, color, rr) {
+      var p = [];
+      for (var j = rr[0]; j <= rr[1]; j++) p.push(xi(j).toFixed(1) + "," + f(v[j]).toFixed(1));
+      return '<polyline points="' + p.join(" ") + '" fill="none" stroke="' + color + '" stroke-width="2.5" stroke-linejoin="round"/>';
     }
-    else s += t(660, 350, "PEAK", 15, C.dim) + t(776, 386, Math.round(pkb) + " bar", 28, C.ink, "end", 700);
-    for (var q = 0; q <= 4; q++) { var tx = x0 + (x1 - x0) * q / 4, sec = seconds * (4 - q) / 4; s += t(tx, 432, q === 4 ? "now" : "−" + sec + " s", 13, C.dim, q === 0 ? "start" : q === 4 ? "end" : "middle"); }
-    s += '<line x1="' + x1 + '" y1="64" x2="' + x1 + '" y2="414" stroke="' + C.ink + '" stroke-width="1" opacity=".5"/>';
-    var dd = ""; for (var j = 0; j < 5; j++) dd += '<circle cx="' + (360 + j * 20) + '" cy="462" r="4" fill="' + (j === 2 ? C.ink : C.line) + '"/>';
-    return s + dd + back();
+    var s = bg() + title("TRACE");
+    [10, 20, 60].forEach(function (w, j) {   // window buttons (square, as the car)
+      var on = w === sec, bx = 560 + j * 74;
+      s += (on ? rect(bx, 16, 66, 30, C.ink) : rect(bx + 1, 17, 64, 28, "none", ' stroke="' + C.line + '" stroke-width="2"')) +
+        t(bx + 33, 37, w + " s", 15, on ? C.bg : C.dim, "middle", 700);
+    });
+    s += rect(x0, rTop, x1 - x0, rBot - rTop, C.plot) + rect(x0, pTop, x1 - x0, pBot - pTop, C.plot);
+    s += t(x0, rTop - 6, "RPM", 12, C.dim) + t(x0, pTop - 6, "THROTTLE · BRAKE", 12, C.dim);
+    var gridLabels = "";   // drawn last, on a small backing, so the lines never cross them
+    [2000, 4000, 6000].forEach(function (g) { s += rect(x0, yr(g), x1 - x0, 1, C.line); gridLabels += rect(x0, yr(g) - 17, 34, 16, C.plot) + t(x0 + 4, yr(g) - 4, String(g), 12, C.dim); });
+    s += rect(x0, yp(50), x1 - x0, 1, C.line); gridLabels += rect(x0, yp(50) - 17, 22, 16, C.plot) + t(x0 + 4, yp(50) - 4, "50", 12, C.dim);
+    // no record: hatched over both lanes (45 degree lines, clipped by hand)
+    runs(d.thr, function (j) { return d.thr[j] === null; }).forEach(function (g) {
+      var gx0 = xi(g[0]), gx1 = xi(g[1]);
+      [[rTop, rBot], [pTop, pBot]].forEach(function (L) {
+        var h = L[1] - L[0], j;
+        for (j = gx0 - h; j < gx1; j += 16) {
+          var s0 = Math.max(0, gx0 - j), s1 = Math.min(h, gx1 - j);
+          if (s1 > s0) s += '<line x1="' + (j + s0).toFixed(1) + '" y1="' + (L[1] - s0).toFixed(1) + '" x2="' + (j + s1).toFixed(1) + '" y2="' + (L[1] - s1).toFixed(1) + '" stroke="' + C.line + '"/>';
+        }
+      });
+    });
+    // brake: filled, then its line; throttle on top; rpm in its own lane
+    runs(d.brk, function (j) { return d.brk[j] !== null; }).forEach(function (rr) {
+      var p = [xi(rr[0]).toFixed(1) + "," + pBot];
+      for (var j = rr[0]; j <= rr[1]; j++) p.push(xi(j).toFixed(1) + "," + yp(d.brk[j]).toFixed(1));
+      p.push(xi(rr[1]).toFixed(1) + "," + pBot);
+      s += '<polygon points="' + p.join(" ") + '" fill="' + C.crit + '" opacity=".22"/>' + line(d.brk, yp, C.crit, rr);
+    });
+    runs(d.thr, function (j) { return d.thr[j] !== null; }).forEach(function (rr) { s += line(d.thr, yp, C.thr, rr); });
+    // above 100 bar: the line sits on the lane's top edge, which turns red there
+    runs(d.brk, function (j) { return d.brk[j] !== null && d.brk[j] > 100; }).forEach(function (rr) {
+      s += rect(xi(rr[0]).toFixed(1), pTop, Math.max(3, xi(rr[1]) - xi(rr[0])).toFixed(1), 6, C.crit);
+    });
+    runs(d.rpm, function (j) { return d.rpm[j] !== null; }).forEach(function (rr) { s += line(d.rpm, yr, C.ink, rr); });
+    // downshifts: the needed rpm as a short amber bar; the newest labels win where they would overlap
+    var lastLabelX = Infinity;
+    for (k = d.ev.length - 1; k >= 0; k--) {
+      var e = d.ev[k], ex = xi(e.i), pk = Math.max.apply(null, d.rpm.slice(Math.max(0, e.i - 4), e.i + 1));
+      s += '<line x1="' + (ex - 26).toFixed(1) + '" y1="' + yr(e.need).toFixed(1) + '" x2="' + (ex + 10).toFixed(1) + '" y2="' + yr(e.need).toFixed(1) + '" stroke="' + C.warn + '" stroke-width="3"/>';
+      if (lastLabelX - ex >= 44) {
+        lastLabelX = ex;
+        s += t((ex - 8).toFixed(1), Math.max(rTop + 16, yr(pk) - 10).toFixed(1), (e.diff > 0 ? "+" : "−") + Math.abs(e.diff), 15, Math.abs(e.diff) <= 100 ? C.ok : C.warn, "middle", 700) +
+          t((ex - 8).toFixed(1), rBot - 8, e.from + "→" + e.to, 13, C.dim, "middle", 700);
+      }
+    }
+    s += gridLabels;
+    for (i = 0; i <= 4; i++) s += t((x0 + (x1 - x0) * i / 4).toFixed(1), 432, i === 4 ? "now" : "−" + (sec * (4 - i) / 4) + " s", 13, C.dim, i === 0 ? "start" : i === 4 ? "end" : "middle");
+    s += rect(x1, 64, 1, 350, C.faint);   // "now"
+    // right panel
+    var lr = d.rpm[n - 1], lt = d.thr[n - 1], lb = d.brk[n - 1], last = d.ev[d.ev.length - 1] || null;
+    var pkb = null; d.brk.forEach(function (b) { if (b !== null && (pkb === null || b > pkb)) pkb = b; });
+    s += t(660, 80, "RPM", 15, C.dim) + t(776, 126, fmt(lr === null ? null : Math.round(lr / 50) * 50, 0), 34, col(lr), "end", 700);
+    s += t(660, 196, "DOWNSHIFT", 15, C.dim);
+    if (last) s += t(660, 238, last.from + "→" + last.to, 30, C.ink, "start", 700) +
+      t(776, 238, (last.diff > 0 ? "+" : "−") + Math.abs(last.diff), 26, Math.abs(last.diff) <= 100 ? C.ok : C.warn, "end", 700) + t(776, 260, "rpm vs need", 12, C.dim, "end");
+    else s += t(660, 238, "--", 30, C.dim, "start", 700);
+    [{ y: 314, l: "THROTTLE", v: fmt(lt, 0, " %"), c: C.thr, raw: lt }, { y: 360, l: "BRAKE", v: fmt(lb, 0, " bar"), c: C.crit, raw: lb },
+     { y: 406, l: "PEAK", v: fmt(pkb, 0, " bar"), c: C.dim, raw: pkb, hot: pkb !== null && pkb > 100 }].forEach(function (r) {
+      s += rect(660, r.y - 33, 4, 11, r.c) + t(669, r.y - 23, r.l, 12, C.dim) + t(776, r.y, r.v, 22, r.hot ? C.crit : col(r.raw), "end", 700);
+    });
+    return s + chrome("TRACE");
   }
-  document.getElementById("s-trpm-a").innerHTML = traceR("a");
-  document.getElementById("s-trpm-b").innerHTML = traceR("b");
-  document.getElementById("s-tracem").innerHTML = traceM(10, 1.2, 0, 0);
-  document.getElementById("s-tracem-o1").innerHTML = traceM(10, 1.2, 1, 118);
-  document.getElementById("s-tracem-o2").innerHTML = traceM(10, 1.2, 2, 118);
-  document.getElementById("s-trace").innerHTML = trace(10, 1.2, false);
-  document.getElementById("s-trace60").innerHTML = trace(60, 0.4, false);
-  document.getElementById("s-tracegap").innerHTML = trace(20, 0.7, true);
-  document.getElementById("s-lin-a").innerHTML = engine({ mark: true });
-  document.getElementById("s-trk-a").innerHTML = engine({ track: true });
-  document.getElementById("s-lin-b").innerHTML = engine({ mark: true, rpm: 2600 });
-  document.getElementById("s-trk-b").innerHTML = engine({ track: true, rpm: 2600 });
-  document.getElementById("s-shift-a").innerHTML = panel(
-    t(400, 70, "SHIFT BEEP", 20, C.dim, "middle") +
-    btn(180, 90, 110, 84, "−") + t(400, 150, "7,200", 60, C.ink, "middle", 700) + t(400, 176, "rpm", 16, C.dim, "middle") + btn(510, 90, 110, 84, "+") +
-    btn(180, 210, 440, 70, "SHIFT BEEP ON", true) +
-    t(400, 318, "RPM SCALE", 16, C.dim, "middle") +
-    btn(180, 330, 140, 64, "LINEAR") + btn(330, 330, 140, 64, "AUTO", true) + btn(480, 330, 140, 64, "TRACK") );
-  document.getElementById("s-shift-b").innerHTML = engine({ mark: true }) +
-    '<circle cx="' + (24 + 7200 / 8000 * 752) + '" cy="88" r="34" fill="none" stroke="' + C.ink + '" stroke-width="3" stroke-dasharray="6 6"/>' +
-    t(24 + 7200 / 8000 * 752, 186, "← drag →", 16, C.ink, "middle", 700) + t(24 + 7200 / 8000 * 752, 206, "tap = panel", 14, C.dim, "middle");
-  document.getElementById("s-warn").innerHTML = drive(true);
-  document.getElementById("s-warn2").innerHTML = drive("red");
 
-  // demo: same 10 Hz stream, drawn raw vs smoothed
-  var raw = document.getElementById("d-raw"), sm = document.getElementById("d-smooth");
-  function mini(svg, gx, gy, lat) {
-    svg.innerHTML = '<rect width="400" height="240" fill="' + C.bg + '"/>' + gCircle(120, 120, 95, gx, gy, null, null) +
-      t(250, 100, "LAT", 13, C.dim) + t(250, 140, lat, 34, C.ink);
+  /* ---------- VITALS ---------- */
+  function vitals(o) {
+    var lo = 20, hi = 130, s;
+    function px(v) { return 24 + (v - lo) / (hi - lo) * 752; }
+    var stc = o.state === "HOT" ? C.crit : o.state === "HIGH" ? C.warn : o.state === "OK" ? C.dim : C.cold;
+    s = bg() + title("VITALS") + t(24, 96, "COOLANT", 18, C.dim) + t(24, 214, fmt(o.ct, 0), 120, col(o.ct), "start", 700) +
+      t(24 + (o.ct === null ? 120 : String(Math.round(o.ct)).length * 66), 214, "°C", 40, C.dim);
+    if (o.state) s += rect(561, 121, 214, 58, "none", ' rx="29" stroke="' + stc + '" stroke-width="2"') + t(668, 160, o.state, 26, stc, "middle", 700);
+    s += rect(px(20), 262, px(55) - px(20), 14, C.cold, ' opacity=".55"') + rect(px(55), 262, px(85) - px(55), 14, C.cold, ' opacity=".25"') +
+      rect(px(85), 262, px(105) - px(85), 14, C.line) + rect(px(105), 262, px(120) - px(105), 14, C.warn) + rect(px(120), 262, px(130) - px(120), 14, C.crit);
+    if (o.ct !== null) { var mx = px(Math.max(lo, Math.min(hi, o.ct))); s += '<polygon points="' + mx + ',254 ' + (mx - 10) + ',238 ' + (mx + 10) + ',238" fill="' + C.ink + '"/>'; }
+    s += t(px(20), 300, "20", 14, C.dim) + t(px(55), 300, "55", 14, C.dim, "middle") + t(px(85), 300, "85", 14, C.dim, "middle") +
+      t(px(105), 300, "105", 14, C.dim, "middle") + t(px(120), 300, "120", 14, C.dim, "middle") + t(px(130), 300, "130", 14, C.dim, "end") +
+      rect(24, 330, 752, 1, C.line) +
+      t(24, 368, "INTAKE", 15, C.dim) + t(24, 410, fmt(o.it, 0, " °C"), 36, col(o.it), "start", 700) +
+      t(214, 368, "GEAR", 15, C.dim) + t(214, 410, o.gear || "--", 36, col(o.gear), "start", 700) +
+      t(404, 368, "OUTSIDE", 15, C.dim) + t(404, 410, fmt(o.ot, 0, " °C"), 36, col(o.ot), "start", 700) +
+      t(594, 368, "VOLTAGE", 15, C.dim) + t(594, 410, fmt(o.volt, 1, " V"), 36, o.volt === null ? C.dim : o.volt <= 11.8 ? C.crit : o.volt < 12 ? C.warn : C.ink, "start", 700);
+    return s + chrome("VITALS");
   }
-  var t0 = 0, prev = 0, sample = [0, 0], shown = [0, 0], digits = "0.00", rawDigits = "0.00", lastDigit = 0, lastSample = 0, timer = null;
-  function signal(time) {
-    var lat = 0.75 * Math.sin(time * 0.9) + 0.06 * Math.sin(time * 23);
-    var lon = 0.35 * Math.cos(time * 0.9) + 0.05 * Math.sin(time * 17);
-    return [lat, lon];
+
+  /* ---------- QUIET ---------- */
+  function quiet(o) {
+    return bg(true) + (o.flash ? rect(0, 0, 800, 14, C.warn) : rpmBar(0, 14, o.rpm, 60, false)) +
+      (o.gear ? t(776, 456, o.gear, 54, C.faint, "end", 700) : "") + back(true);
   }
-  function frame(now) {
-    if (!t0) { t0 = now; prev = now; }
-    var dt = Math.min(now - prev, 100); prev = now;
-    var time = (now - t0) / 1000;
-    if (now - lastSample >= 100) { sample = signal(time); lastSample = now; rawDigits = Math.abs(sample[0]).toFixed(2); }
-    var k = 1 - Math.exp(-dt / 70);
-    shown[0] += (sample[0] - shown[0]) * k; shown[1] += (sample[1] - shown[1]) * k;
-    if (now - lastDigit >= 250) { digits = (Math.round(Math.abs(shown[0]) * 50) / 50).toFixed(2); lastDigit = now; }
-    mini(raw, sample[0], sample[1], rawDigits);
-    mini(sm, shown[0], shown[1], digits);
-    timer = requestAnimationFrame(frame);
-  }
-  mini(raw, 0.48, 0.30, "0.48"); mini(sm, 0.46, 0.29, "0.46");
-  var btn = document.getElementById("play");
-  var reduce = window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-  btn.addEventListener("click", function () {
-    var on = btn.getAttribute("aria-pressed") !== "true";
-    btn.setAttribute("aria-pressed", on ? "true" : "false");
-    btn.textContent = on ? "멈춤" : "재생";
-    if (on && !reduce) { t0 = 0; timer = requestAnimationFrame(frame); }
-    else if (timer) { cancelAnimationFrame(timer); timer = null; }
-  });
+
+  /* ---------- the screens on this page ---------- */
+  var GMAX = gmaxShape();
+  var screens = {
+    "s-drive": drive({ g: [0.48, -0.30], thr: 0, brk: 22, v: 64, gear: "3", gmax: GMAX }),
+    "s-engine": engine(),
+    "s-panel": panel(7000, "AUTO"),
+    "s-drag": engine({ shift: 7200, drag: true }),
+    "s-beepoff": engine({ shift: null }) + toast("SHIFT BEEP OFF"),
+    "s-linear": engine({ track: false }),
+    "s-track-low": engine({ rpm: 2600, v: 51, thr: 18 }),
+    "s-trace": trace({ sec: 10, seed: 1.2 }),
+    "s-trace60": trace({ sec: 60, seed: 0.4 }),
+    "s-tracegap": trace({ sec: 20, seed: 0.7, gap: [0.35, 0.55] }),
+    "s-traceover": trace({ sec: 10, seed: 1.2, brkPeak: 118 }),
+    "s-vitals": vitals({ ct: 67, state: "WARMING", it: 24, gear: "N", ot: null, volt: 14.0 }),
+    "s-warn": drive({ g: [0.62, 0.05], thr: 71, brk: 0, v: 97, gear: "3", gmax: GMAX, warn: "HIGH", ct: 108 }),
+    "s-warn2": engine({ rpm: 4100, v: 80, thr: 40, ct: 121 }) + warning("HOT", 121),
+    "s-quiet": quiet({ rpm: 5200, gear: "3" }),
+    "s-quiet-flash": quiet({ rpm: 7100, gear: "3", flash: true }),
+    "s-nog": drive({ g: null, thr: 0, brk: 0, v: 42, gear: "2", gmax: null }),
+    "s-stale": engine({ rpm: null, gear: null, thr: null, brk: null, ot: null, it: null, v: null, ct: null })
+  };
+  for (var id in screens) document.getElementById(id).innerHTML = screens[id];
 })();
 </script>
 </body>

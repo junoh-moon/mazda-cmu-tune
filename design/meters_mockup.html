@@ -170,6 +170,28 @@ button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
   </table>
 </section>
 
+<section aria-labelledby="prpm">
+  <h2 id="prpm"><span class="tag">제안</span>TRACE에 RPM과 힐앤토 판정 (2026-11-03)</h2>
+  <p class="lede">힐앤토를 돌아볼 때 궁금한 건 "액셀을 얼마나 밟았나"보다 "블립으로 몇 rpm까지 올렸고, 내린 단에 필요한 rpm에 맞았나"입니다. 실차에서 순정 단수 신호(0 = N, 1~6, 14 = R)가 들어오는 것을 확인했고, 데몬에는 ND2 변속비와 이 차에서 학습한 계수가 있어서 "지금 속도로 아래 단에 물리면 몇 rpm"을 계산할 수 있습니다.</p>
+  <div class="two">
+    <div><div class="screen"><svg id="s-trpm-a" viewBox="0 0 800 480" role="img" aria-label="A안: 한 그래프에 RPM 겹치기"></svg></div><p class="cap"><b>A안: 겹치기.</b> 지금 그래프에 RPM 선(흰색, 오른쪽 눈금 0~8000)을 얹고 액셀은 옅게. 그래프 높이는 그대로지만 눈금이 둘이라 읽을 때 헷갈릴 수 있습니다.</p></div>
+    <div><div class="screen"><svg id="s-trpm-b" viewBox="0 0 800 480" role="img" aria-label="B안: 위 RPM, 아래 페달"></svg></div><p class="cap"><b>B안: 위 RPM / 아래 페달 (추천).</b> 위 칸에 RPM(1000~8000), 아래 칸에 지금의 액셀·브레이크. 블립의 높이와 브레이크를 유지했는지가 같은 세로선 위에 보입니다.</p></div>
+  </div>
+  <h3>힐앤토 판정 표시</h3>
+  <ul class="notes">
+    <li>내림 변속(단수 신호가 4→3처럼 줄어듦)마다, 새 단이 물린 순간의 <b>필요 rpm</b>(속도 × 새 단 변속비 × 학습 계수)을 짧은 주황 가로줄로 그립니다. 블립 꼭대기가 그 줄에 닿았는지가 바로 보입니다.</li>
+    <li>줄 위 작은 숫자는 <b>블립 최고 − 필요 rpm</b>. ±100 rpm 안이면 초록, 그보다 모자라거나(−) 넘치면(+) 주황입니다. 기준 폭은 실차로 조정합니다.</li>
+    <li>오른쪽 <b>DOWNSHIFT</b>는 마지막 내림 변속(예: 3→2)과 그 차이. <b>RPM</b>은 지금 값. B안은 페달 칸 옆에 작은 줄 셋: 지금 <b>THROTTLE</b> %, 지금 <b>BRAKE</b> bar, 창 안 최대 브레이크 <b>PEAK</b>(색 막대가 그래프 선 색).</li>
+    <li>예시 장면(10초): 4단 가속 → 강한 제동 → 4→3 힐앤토(블립 140 rpm 부족) → 3→2 힐앤토(60 rpm 넘침, 맞음) → 2단으로 탈출 → 3단 변속.</li>
+  </ul>
+  <h3>구현 메모</h3>
+  <ul class="notes">
+    <li>데몬의 60초 기록에 RPM을 더합니다(100 ms 칸마다 그 칸의 <b>최대값</b>: 0.2~0.3초짜리 블립 꼭대기를 놓치지 않게). 기록 크기는 약 2.5 KB → 3.7 KB.</li>
+    <li>내림 변속 순간과 단수는 순정 단수 신호(D-Bus, 바뀔 때만 옴)를 데몬이 시각과 함께 기록해 화면에 넘깁니다. 0(중립·클러치 중)은 건너뛰고 앞뒤 단을 비교합니다.</li>
+    <li>필요 rpm은 새 단이 들어온 직후 0.3초의 바퀴 속도로 계산합니다. 블립 최고는 클러치를 밟은 구간(단수 0 또는 직전 단 신호부터 새 단까지)의 최대 rpm입니다.</li>
+  </ul>
+</section>
+
 <section aria-labelledby="ptr">
   <h2 id="ptr"><span class="tag">결정</span>TRACE: 페달 입력 시간 그래프 (구현: 한 그래프 + 1안 + PEAK)</h2>
   <p class="lede">심레이싱의 입력 텔레메트리처럼, 방금 몇 초 동안 액셀과 브레이크를 어떻게 밟았는지 흐르는 선으로 봅니다. 오른쪽 끝이 지금입니다.</p>
@@ -524,6 +546,92 @@ button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
     var dd = ""; for (var j = 0; j < 5; j++) dd += '<circle cx="' + (360 + j * 20) + '" cy="462" r="4" fill="' + (j === 2 ? C.ink : C.line) + '"/>';
     return s + dd + back();
   }
+  // TRACE with RPM (proposal 2026-11-03): same 10 s scene as traceData(10, 1.2), with speed, gear and rpm
+  var K = 25.4, GR = [5.087, 2.991, 2.035, 1.594, 1.286, 1.0];
+  function need(v, g) { return v * K * GR[g - 1]; }
+  function rpmScene(seconds, seed) {
+    var n = seconds * 10, out = { rpm: [], ev: [] }, i;
+    var shifts = [{ a: 3.3, b: 3.55, from: 4, to: 3, off: -140 }, { a: 4.3, b: 4.55, from: 3, to: 2, off: 60 }];
+    function speed(tt) {
+      if (tt < 2.5) return 95 + 8 * tt;
+      if (tt < 5.6) return 115 - (tt - 2.5) * 17.7;
+      if (tt < 6.2) return 60.1 + 2 * (tt - 5.6);
+      return 61.3 + 8.9 * (tt - 6.2);
+    }
+    function gear(tt) {
+      if (tt < 1.0) return 3;
+      if (tt < 3.55) return 4;
+      if (tt < 4.55) return 3;
+      if (speed(tt) * K * GR[1] < 7000) return 2;
+      return 3;
+    }
+    for (i = 0; i < n; i++) {
+      var tt = (i / 10 + seed) % 10, r = need(speed(tt), gear(tt)), k;
+      if (tt >= 5.6 && tt < 6.2) r = Math.max(r, 1500);
+      for (k = 0; k < shifts.length; k++) {
+        var S = shifts[k];
+        if (tt >= S.a && tt < S.b) {
+          var pre = need(speed(S.a), S.from), post = need(speed(S.b), S.to), pk = post + S.off, u = (tt - S.a) / (S.b - S.a);
+          r = u < 0.45 ? pre + (pk - pre) * (u / 0.45) : pk + (post - pk) * ((u - 0.45) / 0.55);
+        }
+        if (tt >= S.b && !S.done) S.done = out.ev.push({ i: i, from: S.from, to: S.to, need: need(speed(S.b), S.to), diff: S.off });
+      }
+      out.rpm.push(r);
+    }
+    return out;
+  }
+  function traceR(variant) {
+    var seconds = 10, d = traceData(seconds, 1.2), R = rpmScene(seconds, 1.2), n = d.thr.length, x0 = 24, x1 = 640, i, x;
+    var s = '<rect width="800" height="480" fill="' + C.bg + '"/>' + title("TRACE");
+    ["10 s", "20 s", "60 s"].forEach(function (w, j) {
+      var on = parseInt(w, 10) === seconds, bx = 560 + j * 74;
+      s += '<rect x="' + bx + '" y="16" width="66" height="30" rx="15" fill="' + (on ? C.ink : "none") + '" stroke="' + (on ? C.ink : C.line) + '" stroke-width="2"/>' + t(bx + 33, 37, w, 15, on ? C.bg : C.dim, "middle", 700);
+    });
+    function xi(i) { return x0 + (x1 - x0) * i / (n - 1); }
+    var rTop, rBot, rLo, rHi, pTop, pBot;
+    if (variant === "a") { rTop = pTop = 70; rBot = pBot = 410; rLo = 0; rHi = 8000; }
+    else { rTop = 70; rBot = 250; rLo = 1000; rHi = 8000; pTop = 274; pBot = 410; }
+    function yr(v) { return rBot - (rBot - rTop) * (Math.max(rLo, Math.min(rHi, v)) - rLo) / (rHi - rLo); }
+    function yp(v) { return pBot - (pBot - pTop) * Math.max(0, Math.min(100, v)) / 100; }
+    s += '<rect x="' + x0 + '" y="' + rTop + '" width="' + (x1 - x0) + '" height="' + (rBot - rTop) + '" fill="#0f1213"/>';
+    if (variant === "b") s += '<rect x="' + x0 + '" y="' + pTop + '" width="' + (x1 - x0) + '" height="' + (pBot - pTop) + '" fill="#0f1213"/>';
+    // grids
+    [2000, 4000, 6000].forEach(function (g) { var gy = yr(g); s += '<line x1="' + x0 + '" y1="' + gy + '" x2="' + x1 + '" y2="' + gy + '" stroke="' + C.line + '"/>' + t(variant === "a" ? x1 - 4 : x0 + 4, gy - 4, String(g), 12, C.dim, variant === "a" ? "end" : "start"); });
+    if (variant === "b") { s += t(x0, pTop - 6, "THROTTLE · BRAKE", 12, C.dim) + t(x0, rTop - 6, "RPM", 12, C.dim); [50].forEach(function (g) { var gy = yp(g); s += '<line x1="' + x0 + '" y1="' + gy + '" x2="' + x1 + '" y2="' + gy + '" stroke="' + C.line + '"/>' + t(x0 + 4, gy - 4, "50", 12, C.dim); }); }
+    else s += t(x0 + 4, yp(50) - 4, "50 %·bar", 12, C.dim);
+    function poly(v, f) { var a = []; for (i = 0; i < n; i++) a.push(xi(i).toFixed(1) + "," + f(v[i]).toFixed(1)); return a; }
+    var pb = poly(d.brk, yp), pt = poly(d.thr, yp), pr = poly(R.rpm, yr);
+    s += '<polygon points="' + x0 + ',' + pBot + ' ' + pb.join(" ") + ' ' + x1 + ',' + pBot + '" fill="' + C.crit + '" opacity=".22"/>';
+    s += '<polyline points="' + pb.join(" ") + '" fill="none" stroke="' + C.crit + '" stroke-width="2.5" stroke-linejoin="round"/>';
+    s += '<polyline points="' + pt.join(" ") + '" fill="none" stroke="' + C.thr + '" stroke-width="' + (variant === "a" ? 2 : 2.5) + '" stroke-linejoin="round" opacity="' + (variant === "a" ? 0.55 : 1) + '"/>';
+    s += '<polyline points="' + pr.join(" ") + '" fill="none" stroke="' + C.ink + '" stroke-width="2.5" stroke-linejoin="round"/>';
+    // downshift marks: the needed rpm as a short amber bar, the blip difference above it
+    R.ev.forEach(function (e) {
+      var ex = xi(e.i), ey = yr(e.need), good = Math.abs(e.diff) <= 100, col = good ? C.ok : C.warn;
+      var bi = Math.max(0, e.i - 3), pk = Math.max.apply(null, R.rpm.slice(bi, e.i + 1));
+      s += '<line x1="' + (ex - 26) + '" y1="' + ey + '" x2="' + (ex + 10) + '" y2="' + ey + '" stroke="' + C.warn + '" stroke-width="3"/>';
+      s += t(ex - 8, yr(pk) - 10, (e.diff > 0 ? "+" : "−") + Math.abs(e.diff), 15, col, "middle", 700);
+      s += t(ex - 8, (variant === "b" ? rBot : pBot) - 8, e.from + "→" + e.to, 13, C.dim, "middle", 700);
+    });
+    var last = R.ev[R.ev.length - 1], lr = R.rpm[n - 1], pkb = Math.max.apply(null, d.brk);
+    s += t(660, 80, "RPM", 15, C.dim) + t(776, 126, Math.round(lr / 10) * 10 >= 1000 ? (Math.round(lr / 10) * 10).toLocaleString("en-US") : String(Math.round(lr)), 34, C.ink, "end", 700);
+    s += t(660, 196, "DOWNSHIFT", 15, C.dim) + t(660, 238, last.from + "→" + last.to, 30, C.ink, "start", 700) +
+      t(776, 238, (last.diff > 0 ? "+" : "−") + Math.abs(last.diff), 26, Math.abs(last.diff) <= 100 ? C.ok : C.warn, "end", 700) + t(776, 260, "rpm vs need", 12, C.dim, "end");
+    if (variant === "b") {   // small rows level with the pedal lane: now (throttle, brake) and the window's brake peak
+      var lt = d.thr[n - 1], lb = d.brk[n - 1];
+      [{ y: 314, l: "THROTTLE", v: Math.round(lt) + " %", c: C.thr }, { y: 360, l: "BRAKE", v: Math.round(lb) + " bar", c: C.crit },
+       { y: 406, l: "PEAK", v: Math.round(pkb) + " bar", c: C.dim }].forEach(function (r) {
+        s += '<rect x="660" y="' + (r.y - 33) + '" width="4" height="11" fill="' + r.c + '"/>' + t(669, r.y - 23, r.l, 12, C.dim) + t(776, r.y, r.v, 22, C.ink, "end", 700);
+      });
+    }
+    else s += t(660, 350, "PEAK", 15, C.dim) + t(776, 386, Math.round(pkb) + " bar", 28, C.ink, "end", 700);
+    for (var q = 0; q <= 4; q++) { var tx = x0 + (x1 - x0) * q / 4, sec = seconds * (4 - q) / 4; s += t(tx, 432, q === 4 ? "now" : "−" + sec + " s", 13, C.dim, q === 0 ? "start" : q === 4 ? "end" : "middle"); }
+    s += '<line x1="' + x1 + '" y1="64" x2="' + x1 + '" y2="414" stroke="' + C.ink + '" stroke-width="1" opacity=".5"/>';
+    var dd = ""; for (var j = 0; j < 5; j++) dd += '<circle cx="' + (360 + j * 20) + '" cy="462" r="4" fill="' + (j === 2 ? C.ink : C.line) + '"/>';
+    return s + dd + back();
+  }
+  document.getElementById("s-trpm-a").innerHTML = traceR("a");
+  document.getElementById("s-trpm-b").innerHTML = traceR("b");
   document.getElementById("s-tracem").innerHTML = traceM(10, 1.2, 0, 0);
   document.getElementById("s-tracem-o1").innerHTML = traceM(10, 1.2, 1, 118);
   document.getElementById("s-tracem-o2").innerHTML = traceM(10, 1.2, 2, 118);

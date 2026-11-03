@@ -440,8 +440,7 @@ def main():
         check(j and abs(j['v'] - 64.21) < 1e-6, f'speed raw 6421 -> 64.21 km/h ({j and j["v"]})')
         check(j and j['rpm'] in (3450, 3452), f'rpm raw 1725/1726 -> 3450/3452 ({j and j["rpm"]})')
         check(j and j['gear'] == 3, f'64.21 km/h at 3450 rpm -> gear 3 ({j and j["gear"]})')
-        check(j and abs(j['ay'] - (64.21 / 3.6) * (10 * 3.141592653589793 / 180) / 9.80665) < 0.002,
-              f'yaw +10 deg/s -> centripetal ay ({j and j["ay"]})')
+        check(j and j['ay'] is None and j['ax'] is None, f'accelerometer quality flag 1: no G (sensor only) ({j and (j["ax"], j["ay"])})')
         check(j and j['ct'] == 88 and j['it'] == 30 and j['ot'] is None, 'temperatures raw-40, raw 0 -> null')
         check(j and abs(j['thr'] - 12.3) < 1e-6, f'throttle raw 123 -> 12.3 % (0.1 %/count) ({j and j["thr"]})')
         check(j and j['brk'] == 0.0, 'brake released (152) -> 0 bar (negative clamped)')
@@ -463,61 +462,40 @@ def main():
         j = wait_for(ws, lambda j: j['ct'] is None, 6)
         check(j and j['ct'] is None and j['it'] is None, 'feed stopped for 5 s -> temperatures null too')
 
-        # acceleration from the speed slope: +2 km/h every 100 ms = 20 km/h/s = 0.57 g
+        # speeding up: G stays empty without a good accelerometer (no computed fallback)
         v = 5000
         last = None
         for _ in range(20):
             v += 200; db.vals['VehicleSpeed'] = v; db.vals['EngineSpeed'] += 7; db.write()
             time.sleep(0.1)
             last = ws.latest()
-        check(last and last['live'] == 1 and 0.3 < last['ax'] < 0.7, f'accelerating -> ax about +0.57 g ({last and last["ax"]})')
+        check(last and last['live'] == 1 and last['ax'] is None, f'accelerating, quality flag 1 -> no ax ({last and last["ax"]})')
         # braking with pressure: deceleration and brake percent
         for _ in range(20):
             v -= 200; db.vals['VehicleSpeed'] = v; db.vals['BrakePressure'] = 352; db.vals['EngineSpeed'] -= 7; db.write()
             time.sleep(0.1)
             last = ws.latest()
-        check(last and last['ax'] < -0.3, f'braking -> ax negative ({last and last["ax"]})')
         check(last and abs(last['brk'] - (352 * 0.32768 - 50)) < 0.06, f'brake raw 352 -> 65.3 bar ({last and last["brk"]})')
-        check(last and abs(last['ax'] - (-0.57)) < 0.25, f'quality flag 1: ax still from the speed slope ({last and last["ax"]})')
-        # accelerometers with a good quality flag: used once their sign agrees with the computed values.
-        # The sign is learned from 1 s changes, so a constant offset (a slope: +0.2 g here) cannot
-        # teach it wrong; the sensor leads the speed slope by ~0.4 s and is lined up before comparing.
-        # 30 s of a 2 s speed-up/braking sine and alternating left/right turns.
-        db.vals['LongitudinalAccelerometer_Qf'] = 1; db.vals['LateralAccelaration_Qf'] = 1; db.write()
+        # accelerometers with a good quality flag: shown as they are (sign fixed +, checked on this car)
         db.vals['LongitudinalAccelerometer_Qf'] = 3; db.vals['LateralAccelaration_Qf'] = 3
-        v = 8000
-        import math
-        for k in range(300):
-            # speed: a 2 s sine of +-0.25 g (the case where an unaligned 0.5 s lag flips the sign)
-            acc = 0.25 * 9.80665 * math.sin(2 * math.pi * k / 20)
-            v += acc * 0.1 * 3.6 * 100; db.vals['VehicleSpeed'] = int(v)
-            db.vals['LongitudinalAccelerometer'] = int(4000 + acc * 100 + 196 + (k % 2))   # + offset 1.96 m/s^2 (0.2 g)
-            turn = math.sin(2 * math.pi * k / 30)      # 3 s left-right weave
-            db.vals['YawRate'] = int(2047 + 265 * turn)
-            db.vals['LateralAcceleration'] = int(4000 - 350 * turn) + (k % 2)          # this sensor counts the other way
+        for k in range(20):
+            db.vals['LongitudinalAccelerometer'] = 4000 + 196 + (k % 2)     # +1.96 m/s^2 = +0.2 g
+            db.vals['LateralAcceleration'] = 4000 - 350 + (k % 2)           # -3.5 m/s^2 = -0.357 g
             db.vals['EngineSpeed'] += 1 if k % 2 else -1; db.write()
             time.sleep(0.1)
-        lg = open(log).read()
-        check('lat=sensor-' in lg, 'lateral sensor counting the other way: sign learned as -')
-        check('lon=sensor+' in lg, 'longitudinal sign learned as + despite a +0.2 g slope offset')
         last = ws.latest()
-        check(last and last['ay'] is not None and abs(last['ay']) < 0.5, f'lateral from the sensor ({last and last["ay"]})')
-        # a sensor that freezes (quality flag still 3) is dropped after 1.5 s: the speed slope again
-        db.vals['LongitudinalAccelerometer'] = 4000 + 196
-        for k in range(30):
-            v -= 60; db.vals['VehicleSpeed'] = int(v); db.vals['EngineSpeed'] += 1 if k % 2 else -1; db.write()
+        check(last and last['ax'] is not None and abs(last['ax'] - 0.2) < 0.01, f'longitudinal sensor +196 -> +0.2 g ({last and last["ax"]})')
+        check(last and last['ay'] is not None and abs(last['ay'] + 0.357) < 0.01, f'lateral sensor -350 -> -0.357 g, sign kept ({last and last["ay"]})')
+        check('g sensor in use lon=1 lat=1' in open(log).read(), 'sensor use logged')
+        # a sensor that freezes (quality flag still 3) is dropped after 1.5 s: no value
+        for k in range(25):
+            db.vals['LateralAcceleration'] = 4000 - 350 + (k % 2); db.vals['EngineSpeed'] += 1 if k % 2 else -1; db.write()
             time.sleep(0.1)
         last = ws.latest()
-        check(last and last['ax'] < -0.1, f'frozen accelerometer: back to the speed slope ({last and last["ax"]})')
-        check('lon=speed' in open(log).read().split('lon=sensor+')[-1], 'frozen accelerometer: source change logged')
-        db.vals['LongitudinalAccelerometer_Qf'] = 1; db.vals['LateralAccelaration_Qf'] = 1; db.vals['YawRate'] = 2047 + 265
+        check(last and last['ax'] is None and last['ay'] is not None, f'frozen longitudinal sensor -> no ax, lateral kept ({last and (last["ax"], last["ay"])})')
+        check('g sensor in use lon=0 lat=1' in open(log).read(), 'frozen sensor: change logged')
+        db.vals['LongitudinalAccelerometer_Qf'] = 1; db.vals['LateralAccelaration_Qf'] = 1
         db.vals['LongitudinalAccelerometer'] = 4000; db.vals['LateralAcceleration'] = 4000; db.write()
-        # constant speed: slope settles to 0
-        for _ in range(12):
-            db.vals['EngineSpeed'] += 1 if _ % 2 else -1; db.vals['BrakePressure'] = 152; db.write()
-            time.sleep(0.1)
-            last = ws.latest()
-        check(last and abs(last['ax']) < 0.1, f'constant speed -> ax near 0 ({last and last["ax"]})')
 
         # pedal held while stopped stays a brake reading (the released level is not learned upwards)
         db.vals['VehicleSpeed'] = 0
@@ -554,17 +532,6 @@ def main():
         z.s.close()
         time.sleep(0.3)
         check(d.poll() is None, 'ping from a closed peer does not crash the daemon')
-        # one small step after a constant stretch is still seen as acceleration
-        for _ in range(8):
-            db.vals['EngineSpeed'] += 1 if _ % 2 else -1; db.write(); time.sleep(0.1)
-        db.vals['VehicleSpeed'] += 35; db.write()   # +0.35 km/h in one update
-        peak = 0
-        for _ in range(6):
-            time.sleep(0.05)
-            j = ws.latest()
-            if j and j['ax'] is not None:
-                peak = max(peak, j['ax'])
-        check(peak > 0.005, f'a single small speed step shows as acceleration ({peak})')
         # page report is logged
         ws.send_text('{"fps":27.5,"page":"DRIVE"}')
         time.sleep(0.3)
@@ -610,23 +577,16 @@ def main():
         check(j and j['live'] == 0, f'quick reconnect on frozen values: first frame not live ({j and j["live"]})')
         # all pages closed above: the G learning since the last report is in the log
         lg = open(log).read()
-        gl = re.findall(r'g learn (lon|lat) score=(-?\d+) sign=(-?\d+) qf=(\d+) ticks ok=(\d+) badqf=(\d+) stale=(\d+) '
-                        r'windows=(\d+) still=(\d+) flat=(\d+) weak=(\d+) votes \+(\d+) -(\d+) r_avg=(-?[0-9.]+) r_best=(-?[0-9.]+) '
-                        r'sensor_avg=(-?[0-9.]+) ref_avg=(-?[0-9.]+)', lg)
-        lon = [g for g in gl if g[0] == 'lon']; lat = [g for g in gl if g[0] == 'lat']
-        check(lon and lat, 'G learning report per sensor when the last page closes')
+        gs = re.findall(r'g sensor (lon|lat) qf=(\d+) ticks ok=(\d+) badqf=(\d+) stale=(\d+)', lg)
+        check({g[0] for g in gs} == {'lon', 'lat'} and any(int(g[2]) > 0 for g in gs) and any(int(g[3]) > 0 for g in gs)
+              and any(g[0] == 'lon' and int(g[4]) > 0 for g in gs),
+              f'G sensor report per sensor when the last page closes: good, bad-flag and frozen ticks ({gs[:2]})')
         check(re.search(r'probe steer_smdb n=\d+ every=\d+ms lo=32766 hi=32766', lg) is not None and
               re.search(r'probe fuel_smdb n=\d+ every=\d+ms lo=41 hi=41', lg) is not None and
               re.search(r'probe clutch_sw n=\d+ every=\d+ms lo=1 hi=1 last=1 chg=0', lg) is not None and
               re.search(r'probe neutral_sw n=\d+ every=\d+ms lo=0 hi=0', lg) is not None and
               re.search(r'probe engine_load n=\d+ every=\d+ms lo=23 hi=23', lg) is not None,
               'probe: SMDB steering, fuel gauge, clutch/neutral switches and engine load recorded')
-        if lon and lat:
-            check(int(lon[0][1]) >= 20 and int(lon[0][11]) > int(lon[0][12]) and float(lon[0][14]) > 0.7 and lon[0][3] in ('1', '3'),
-                  f'lon report: score, more + votes, r_best, the last quality flag ({lon[0][1:4]}, votes {lon[0][11]}/{lon[0][12]})')
-            check(int(lat[0][1]) <= -20 and int(lat[0][12]) > int(lat[0][11]) and float(lat[0][14]) < -0.7,
-                  f'lat report: the sensor counting the other way gets - votes ({lat[0][1:4]})')
-            check(float(lon[0][15]) - float(lon[0][16]) > 0.1, f'lon report shows the +0.2 g slope offset (sensor_avg - ref_avg {lon[0][15]} {lon[0][16]})')
         # a switch that changes once between two report windows is still counted
         ws.s.close(); time.sleep(0.5)        # the report above was written; no page now
         poke(shm, 'DR_ClutchSW', 0); db.vals['DR_ClutchSW'] = 0

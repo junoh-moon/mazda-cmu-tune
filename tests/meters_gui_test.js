@@ -222,6 +222,70 @@ function el() {
         'rpm bar colour runs green, white, amber, red');
   check(calls.fillText.indexOf('94 %') >= 0 && calls.fillText.indexOf('12 bar') >= 0, 'throttle % and brake bar');
   t.handleControllerEvent('cw');
+  // TRACE: throttle and brake on one 0-100 axis; the daemon's 60 s history first, frames extend it
+  calls.fillText.length = 0; feed(full); advance(300);
+  check(calls.fillText.indexOf('TRACE') >= 0 && calls.fillText.indexOf('PEAK') >= 0 && calls.fillText.indexOf('10 s') >= 0 &&
+        calls.fillText.indexOf('now') >= 0 && calls.fillText.indexOf('\u221210 s') >= 0, 'TRACE page after ENGINE: window buttons, time axis, PEAK');
+  const hx = (v) => (v === null ? 'ff' : (v < 16 ? '0' : '') + v.toString(16));
+  const H = 600, slot0 = 50000;   // 5,000 s of daemon time
+  const hthr = [], hbrk = [];
+  for (let i = 0; i < H; i++) {
+    hthr.push(i < 300 ? null : (i % 50 < 25 ? 100 : 0));
+    hbrk.push(i < 300 ? null : (i === 560 ? 118 : (i % 50 >= 25 ? 60 : 0)));
+  }
+  feed({ hist: 1, slot: slot0, ms: 100, thr: hthr.map(hx).join(''), brk: hbrk.map(hx).join('') });
+  const tail = t.model.traceTail(600);
+  check(t.model.tr.slot === slot0 && tail.brk[560] === 118 && tail.thr[0] === null && tail.brk[299] === null && tail.thr[300] === 100,
+        'history loaded: slots in order, ff = no value');
+  check(t.model.val('rpm') === 7250, 'the history message does not replace the live values');
+  calls.fillText.length = 0; advance(40);
+  check(calls.fillText.indexOf('118 bar') >= 0, 'PEAK: the highest brake in the 10 s window (118 bar, above the 100 bar axis)');
+  const ok100 = vm.runInContext('CMUMETERS.traceSec', ctx) === 10;
+  feed(Object.assign({}, full, { t: (slot0 + 1) * 100 + 30, thr: 42, brk: 7 }));
+  let tl = t.model.traceTail(2);
+  check(ok100 && t.model.tr.slot === slot0 + 1 && tl.thr[1] === 42 && tl.brk[1] === 7, 'a frame adds the next 100 ms slot');
+  feed(Object.assign({}, full, { t: (slot0 + 3) * 100 + 10, thr: 50, brk: 0 }));
+  tl = t.model.traceTail(3);
+  check(tl.thr[1] === 50 && tl.thr[2] === 50, 'a short skip (200 ms) is filled with the new value');
+  feed(Object.assign({}, full, { t: (slot0 + 30) * 100, thr: 20, brk: 0 }));
+  tl = t.model.traceTail(28);
+  check(tl.thr[0] === 50 && tl.thr[1] === null && tl.thr[26] === null && tl.thr[27] === 20, 'a longer gap (2.7 s) stays empty');
+  feed(Object.assign({}, full, { t: (slot0 + 31) * 100, thr: null, brk: null, live: 0 }));
+  check(t.model.traceTail(1).thr[0] === null, 'no value -> an empty slot');
+  feed(Object.assign({}, full, { t: (slot0 + 10) * 100, thr: 99 }));
+  check(t.model.tr.slot === slot0 + 31, 'an older frame does not rewrite the history');
+  feed({ hist: 1, slot: slot0 - 5, ms: 100, thr: hthr.map(hx).join(''), brk: hbrk.map(hx).join('') });
+  check(t.model.tr.slot === slot0 + 31, 'an older history does not replace newer slots');
+  check(t.model.onMessage(JSON.stringify({ hist: 1, slot: slot0 + 40, thr: 'zz', brk: '' })) === false && t.model.tr.slot === slot0 + 31,
+        'a malformed history is ignored');
+  // window: tap 20 s, the knob cycles 20 -> 60 -> 10
+  const Lt = parent.children[0].listeners;
+  Lt.mousedown({ clientX: 667, clientY: 30 }); clock += 80; Lt.mouseup({ clientX: 667, clientY: 30 });
+  check(vm.runInContext('CMUMETERS.traceSec', ctx) === 20 && vm.runInContext('CMUMETERS.page', ctx) === 2, 'tap "20 s": a 20 s window, same page');
+  calls.fillText.length = 0; advance(40);
+  check(calls.fillText.indexOf('\u221220 s') >= 0 && calls.fillText.indexOf('\u22125 s') >= 0, '20 s time axis');
+  t.handleControllerEvent('selectStart'); t.handleControllerEvent('select');
+  check(vm.runInContext('CMUMETERS.traceSec', ctx) === 60, 'knob press on TRACE: next window (60 s)');
+  t.handleControllerEvent('selectStart'); t.handleControllerEvent('select');
+  check(vm.runInContext('CMUMETERS.traceSec', ctx) === 10, 'and around to 10 s');
+  calls.fillText.length = 0; feed(Object.assign({}, full, { t: (slot0 + 32) * 100 })); advance(40);
+  check(calls.errors === 0, 'TRACE draws only finite numbers');
+  // the data stops: the axis keeps moving, old values leave "now" (a gap instead)
+  const endNow = t.model.traceEnd();
+  advance(2000);
+  const te = t.model.traceEnd(), tt2 = t.model.traceTail(te - endNow + 1, te);
+  check(endNow === slot0 + 32 && te >= slot0 + 50 && tt2.thr[0] === 94 && tt2.thr.slice(1).every((v) => v === null),
+        'no data for 2 s: "now" moves on, the last 2 s are a gap');
+  calls.fillText.length = 0; advance(40);
+  check(calls.errors === 0 && calls.fillText.indexOf('PEAK') >= 0, 'TRACE still draws while the data is stopped');
+  // a page opened in the first minute after boot: the slot is the boot clock, below 600
+  const M = vm.runInContext('CmuMetersModel', ctx), early = new M(() => clock);
+  const eh = [], eb = [];
+  for (let i = 0; i < 600; i++) { eh.push(i >= 500 ? 33 : null); eb.push(null); }
+  check(early.onMessage(JSON.stringify({ hist: 1, slot: 300, ms: 100, thr: eh.map(hx).join(''), brk: eb.map(hx).join('') })) === true &&
+        early.tr.slot === 300 && early.traceTail(100)["thr"][99] === 33 && early.traceTail(100)["thr"][0] === 33 && early.traceTail(300)["thr"][0] === null,
+        'history right after boot (slot 300) is kept; slots before the clock started are skipped');
+  t.handleControllerEvent('cw');
   calls.fillText.length = 0; feed(full); advance(300);
   check(calls.fillText.indexOf('VITALS') >= 0 && calls.fillText.indexOf('OK') >= 0, 'VITALS with coolant state OK at 92');
   check(calls.fillText.indexOf('VOLTAGE') >= 0 && calls.fillText.indexOf('--') >= 0, 'VITALS voltage "--" without a value');
@@ -229,7 +293,7 @@ function el() {
   check(calls.fillText.indexOf('13.8 V') >= 0, 'voltage 13.75 shown as 13.8 V');
   t.handleControllerEvent('cw'); t.handleControllerEvent('cw');
   calls.fillText.length = 0; feed(full); advance(40);
-  check(calls.fillText.indexOf('DRIVE') >= 0, 'four pages, then back to DRIVE');
+  check(calls.fillText.indexOf('DRIVE') >= 0, 'five pages, then back to DRIVE');
   t.handleControllerEvent('ccw');
   calls.fillText.length = 0; feed(full); advance(40);
   check(calls.fillText.indexOf('64') < 0 && calls.fillText.indexOf('ENGINE') < 0, 'ccw goes back to QUIET (no numbers)');
@@ -259,18 +323,18 @@ function el() {
   // tap a page dot
   const L = parent.children[0].listeners;
   function touch(x0, y0, x1, y1, ms) { L.mousedown({ clientX: x0, clientY: y0 }); clock += ms || 100; L.mouseup({ clientX: x1, clientY: y1 }); }
-  touch(410, 462, 410, 462);
+  touch(420, 462, 420, 462);
   calls.fillText.length = 0; feed(full); advance(40);
-  check(calls.fillText.indexOf('VITALS') >= 0, 'tapping the third dot opens VITALS');
+  check(calls.fillText.indexOf('VITALS') >= 0, 'tapping the fourth dot opens VITALS (5 dots centred on 400)');
   // swipes: left = next page, right = previous; slow drags and vertical moves do nothing
   touch(600, 240, 400, 250, 200);
-  check(vm.runInContext('CMUMETERS.page', ctx) === 3, 'swipe left -> next page (QUIET)');
+  check(vm.runInContext('CMUMETERS.page', ctx) === 4, 'swipe left -> next page (QUIET)');
   touch(300, 240, 520, 230, 200);
-  check(vm.runInContext('CMUMETERS.page', ctx) === 2, 'swipe right -> previous page (VITALS)');
+  check(vm.runInContext('CMUMETERS.page', ctx) === 3, 'swipe right -> previous page (VITALS)');
   touch(600, 240, 400, 250, 1500);
-  check(vm.runInContext('CMUMETERS.page', ctx) === 2, 'a slow drag is not a swipe');
+  check(vm.runInContext('CMUMETERS.page', ctx) === 3, 'a slow drag is not a swipe');
   touch(400, 100, 440, 400, 200);
-  check(vm.runInContext('CMUMETERS.page', ctx) === 2, 'a vertical move is not a swipe');
+  check(vm.runInContext('CMUMETERS.page', ctx) === 3, 'a vertical move is not a swipe');
   // BACK in the lower left corner, drawn on every page
   calls.fillText.length = 0; advance(40);
   check(calls.fillText.indexOf('\u2039 BACK') >= 0, 'BACK drawn in the corner');

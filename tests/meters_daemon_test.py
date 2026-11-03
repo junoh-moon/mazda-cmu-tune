@@ -109,13 +109,16 @@ class Ws:
                 return None, b''
             self.buf += chunk
 
-    def json(self):
+    def json(self, hist=False):
+        """Next data frame; the TRACE history message a new page gets first is skipped unless hist."""
         while True:
             op, data = self.frame()
             if op is None:
                 return None
             if op == 1:
-                return json.loads(data)
+                j = json.loads(data)
+                if hist or not (isinstance(j, dict) and 'hist' in j):
+                    return j
 
     def latest(self):
         """Newest data frame: read one, then drain whatever else is already queued."""
@@ -125,7 +128,9 @@ class Ws:
             if op is None:
                 return last
             if op == 1:
-                last = json.loads(data)
+                j = json.loads(data)
+                if not (isinstance(j, dict) and 'hist' in j):
+                    last = j
 
     def send_text(self, text, op=1):
         p = text.encode(); mask = b'\x01\x02\x03\x04'
@@ -445,6 +450,23 @@ def main():
         db.vals['BrakePressure'] = 532; db.vals['EngineSpeed'] += 1; db.write(); time.sleep(0.3)
         last = ws.latest()
         check(last and abs(last['brk'] - 124.3) < 0.1, f'firm press raw 532 -> 124.3 bar, not capped ({last and last["brk"]})')
+        # TRACE history: a page that connects gets the last 60 s of pedals first (100 ms slots).
+        # (after the accelerometer section: a second page opened earlier upsets its timing)
+        time.sleep(2.0)   # nothing moves: not live after 1.5 s -> empty slots
+        w2 = Ws(port, key='HHHHHHHHHHHHHHHHHHHHHH==')
+        h = w2.json(hist=True)
+        check(h is not None and h.get('hist') == 1 and len(h['thr']) == 1200 and len(h['brk']) == 1200 and h['ms'] == 100,
+              'new page: first message is the 60 s pedal history (600 slots of 100 ms)')
+        if h and h.get('hist') == 1:
+            thr = [int(h['thr'][i:i + 2], 16) for i in range(0, 1200, 2)]
+            brk = [int(h['brk'][i:i + 2], 16) for i in range(0, 1200, 2)]
+            check(124 in brk[-30:] and 33 in brk[-80:], 'history has the held brake (33 bar) and the firm press (124 bar)')
+            check(12 in thr[-30:], 'and the throttle (12 %)')
+            check(brk[-1] == 255 and thr[-1] == 255, 'frozen (not live) time is empty slots (ff)')
+            check(abs(h['slot'] * 100 - last['t']) < 3000, f'history slot on the frame clock ({h["slot"]}, {last["t"]})')
+        j2 = w2.json()
+        check(j2 is not None and 'hist' not in j2 and 'thr' in j2, 'then ordinary frames follow')
+        w2.s.close()
         db.vals['BrakePressure'] = 152; db.write()
         # ping on a connection the peer has already closed: the daemon must survive
         z = Ws(port, key='BBBBBBBBBBBBBBBBBBBBBB==')

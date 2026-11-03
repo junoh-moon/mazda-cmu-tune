@@ -7,16 +7,24 @@
  * every frame (time constant 70 ms); numbers change 4 times a second. A value with no fresh data
  * shows "--". The drawing rate is measured and reported to the daemon's log every 10 s.
  *
- * Commander: rotate = next/previous page, press = clear the G maxima (DRIVE), other keys go to
- * the stock handling (BACK leaves). Touch (mouse events, as the stock main menu): swipe left or
- * right = next/previous page, tap a page dot = that page, "< BACK" in the lower left corner leaves.
+ * Commander: rotate = next/previous page, press = clear the G maxima (DRIVE), open the shift panel
+ * (ENGINE), change the time window (TRACE); other keys go to the stock handling (BACK leaves).
+ * Touch (mouse events, as the stock main menu): swipe left or right = next/previous page, tap a
+ * page dot = that page, "< BACK" in the lower left corner leaves.
+ *
+ * TRACE: throttle (%) and brake (bar) on one 0-100 axis over the last 10/20/60 s. The daemon keeps
+ * 60 s of 100 ms slots and sends them when a page connects ({"hist":1,...}); frames extend it.
  */
 log.addSrcFile("CmuMetersTmplt.js", "_cmumeters");
 
 var CMUMETERS = {
     URL: "ws://127.0.0.1:52764/",
     W: 800, H: 480,
-    PAGES: ["DRIVE", "ENGINE", "VITALS", "QUIET"],
+    PAGES: ["DRIVE", "ENGINE", "TRACE", "VITALS", "QUIET"],
+    TRACE_N: 600, TRACE_SLOT_MS: 100,   // history: 60 s of 100 ms slots (as the daemon)
+    TRACE_FILL_MS: 300,          // skipped slots up to this gap take the new value; longer gaps stay empty
+    TRACE_WINDOWS: [10, 20, 60],  // seconds shown, chosen by touch or the knob
+    traceSec: 10,                // kept while the GUI runs, like the page
     TAU_MS: 70,
     SWIPE_PX: 80, SWIPE_MS: 800,  // a page swipe: at least this far, at most this long
     BRK_FULL_BAR: 100,           // brake gauges are full at 100 bar (as the Civic Type R's 0-100 bar gauge;
@@ -63,7 +71,10 @@ function CmuMetersModel(nowFn)
     this.fired = false;        // beeped; ready again only SHIFT_REARM below the point
     this.lastBeep = 0;
     this.beepPending = false;
+    this.tr = { slot: 0, thr: [], brk: [], ver: 0, at: 0 };   // TRACE history, index slot % TRACE_N; null = none;
+                                                              // at = local time of the newest slot
     var i;
+    for (i = 0; i < CMUMETERS.TRACE_N; i++) { this.tr.thr.push(null); this.tr.brk.push(null); }
     for (i = 0; i < CMUMETERS.G_SECTORS; i++) { this.gmax.push(0); }
 }
 
@@ -72,6 +83,7 @@ CmuMetersModel.prototype.onMessage = function (text)
     var d;
     try { d = JSON.parse(text); } catch (e) { return false; }
     if (!d || typeof d !== "object") { return false; }
+    if (d.hist) { return this._loadHist(d); }   // the history a new connection gets first
     var prevAt = this.dataAt;
     this.data = d;
     this.dataAt = this.now();
@@ -86,7 +98,76 @@ CmuMetersModel.prototype.onMessage = function (text)
         this.cfg[k] = (k === "shift" || k === "scale") ? d[k] : (d[k] ? 1 : 0);
     }
     this._shiftCheck(typeof d.rpm === "number" && isFinite(d.rpm) && d.live ? d.rpm : null);
+    if (typeof d.t === "number" && isFinite(d.t)) {
+        this._trPut(Math.floor(d.t / CMUMETERS.TRACE_SLOT_MS), cmuNum(d.thr), cmuNum(d.brk));
+    }
     return true;
+};
+
+function cmuNum(v) { return (typeof v === "number" && isFinite(v)) ? v : null; }
+
+/* one 100 ms slot of the pedal history (the same rules as the daemon's) */
+CmuMetersModel.prototype._trPut = function (slot, thr, brk)
+{
+    var T = this.tr, N = CMUMETERS.TRACE_N, k, fill;
+    if (T.slot && slot < T.slot) { return; }
+    if (T.slot && slot > T.slot + 1) {
+        fill = (slot - T.slot) * CMUMETERS.TRACE_SLOT_MS <= CMUMETERS.TRACE_FILL_MS;
+        for (k = T.slot + 1; k < slot && k < T.slot + 1 + N; k++) {
+            T.thr[k % N] = fill ? thr : null;
+            T.brk[k % N] = fill ? brk : null;
+        }
+    }
+    T.thr[slot % N] = thr;
+    T.brk[slot % N] = brk;
+    T.slot = slot;
+    T.at = this.now();
+    T.ver += 1;
+};
+
+/* {"hist":1,"slot":S,"thr":"..","brk":".."}: TRACE_N slots oldest first, two hex digits each, ff = none */
+CmuMetersModel.prototype._loadHist = function (d)
+{
+    var T = this.tr, N = CMUMETERS.TRACE_N, i, s, a, b;
+    if (typeof d.slot !== "number" || !isFinite(d.slot) || d.slot < 1 || Math.floor(d.slot) !== d.slot || typeof d.thr !== "string" ||
+            typeof d.brk !== "string" || d.thr.length !== 2 * N || d.brk.length !== 2 * N) { return false; }
+    if (T.slot && d.slot < T.slot) { return true; }   // already newer here
+    for (i = 0; i < N; i++) {
+        s = d.slot - N + 1 + i;
+        a = parseInt(d.thr.substr(2 * i, 2), 16);
+        b = parseInt(d.brk.substr(2 * i, 2), 16);
+        if (s < 1) { continue; }   // before the clock started (a page opened in the first minute)
+        T.thr[s % N] = (isFinite(a) && a !== 255) ? a : null;
+        T.brk[s % N] = (isFinite(b) && b !== 255) ? b : null;
+    }
+    T.slot = d.slot;
+    T.at = this.now();
+    T.ver += 1;
+    return true;
+};
+
+/* the slot shown as "now": the newest one, or later when the data stopped (the axis keeps
+ * moving and the missing time shows as a gap instead of old values sitting at "now") */
+CmuMetersModel.prototype.traceEnd = function ()
+{
+    var T = this.tr, lag;
+    if (!T.slot) { return 0; }
+    lag = this.now() - T.at;
+    return lag <= CMUMETERS.STALE_MS ? T.slot : T.slot + Math.floor(lag / CMUMETERS.TRACE_SLOT_MS);
+};
+
+/* the n slots ending at slot end (default: the newest), oldest first ({thr, brk}; null = none) */
+CmuMetersModel.prototype.traceTail = function (n, end)
+{
+    var T = this.tr, N = CMUMETERS.TRACE_N, out = { thr: [], brk: [] }, i, s, ok;
+    if (end === undefined) { end = T.slot; }
+    for (i = 0; i < n; i++) {
+        s = end - n + 1 + i;
+        ok = T.slot && s > 0 && s <= T.slot && s > T.slot - N;
+        out.thr.push(ok ? T.thr[s % N] : null);
+        out.brk.push(ok ? T.brk[s % N] : null);
+    }
+    return out;
 };
 
 /* shift beep: one switch. On = the mark on the ENGINE bar, a beep when the rpm rises through it
@@ -488,9 +569,14 @@ CmuMetersTmplt.prototype._onTap = function (x, y)
         framework.sendEventToMmui("common", "Global.GoBack");   // what the BACK key sends
         return;
     }
-    if (y > 430) {   // page dots: 4 targets of 60 px around x = 370..430
-        var i = Math.round((x - 370) / 20);
-        if (i >= 0 && i < CMUMETERS.PAGES.length && Math.abs(x - (370 + i * 20)) < 30) { this._setPage(i); }
+    if (CMUMETERS.PAGES[CMUMETERS.page] === "TRACE" && y < 60 && x >= 556) {   // 10 s / 20 s / 60 s
+        var w = Math.floor((x - 556) / 74);
+        if (w >= 0 && w < CMUMETERS.TRACE_WINDOWS.length) { CMUMETERS.traceSec = CMUMETERS.TRACE_WINDOWS[w]; }
+        return;
+    }
+    if (y > 430) {   // page dots: a target of 20 px around each
+        var i = Math.round((x - cmuDotX(0)) / 20);
+        if (i >= 0 && i < CMUMETERS.PAGES.length && Math.abs(x - cmuDotX(i)) <= 10) { this._setPage(i); }
     }
 };
 
@@ -534,12 +620,14 @@ CmuMetersTmplt.prototype._back = function (quiet)
     this._text(24, 462, "\u2039 BACK", 16, quiet ? "#5c6461" : CMUMETERS.C.dim, "left", true);
 };
 
+function cmuDotX(i) { return 400 - (CMUMETERS.PAGES.length - 1) * 10 + i * 20; }   // centred row
+
 CmuMetersTmplt.prototype._dots = function ()
 {
     var c = this.ctx, i;
     for (i = 0; i < CMUMETERS.PAGES.length; i++) {
         c.beginPath();
-        c.arc(370 + i * 20, 462, 4, 0, 2 * Math.PI, false);
+        c.arc(cmuDotX(i), 462, 4, 0, 2 * Math.PI, false);
         c.fillStyle = i === CMUMETERS.page ? CMUMETERS.C.ink : CMUMETERS.C.line;
         c.fill();
     }
@@ -718,6 +806,111 @@ CmuMetersTmplt.prototype._drawEngine = function ()
     this._text(640, 392, "COOLANT", 15, C.dim); this._text(640, 428, cmuFmt(d.ct, 0, " \u00b0C"), 36, d.ct === null ? C.dim : C.ink, "left", true);
 };
 
+/* TRACE plot area (x 24-640, y 70-410): drawn into a cache canvas only when the history or the
+ * window changes (10 times a second at most), copied to the screen every frame */
+var CMU_TR = { x0: 24, x1: 640, top: 70, bot: 410 };
+
+CmuMetersTmplt.prototype._tracePlot = function (c, sec, end)
+{
+    var C = CMUMETERS.C, P = CMU_TR, n = sec * 1000 / CMUMETERS.TRACE_SLOT_MS, d = this.model.traceTail(n, end);
+    var i, j, k, peak = null;
+    function xi(i) { return P.x0 + (P.x1 - P.x0) * i / (n - 1); }
+    function yv(v) { return P.bot - (P.bot - P.top) * Math.max(0, Math.min(100, v)) / 100; }
+    function runs(ok) {   // [start, end] index pairs where ok(i)
+        var r = [], a = -1;
+        for (i = 0; i <= n; i++) {
+            if (i < n && ok(i)) { if (a < 0) { a = i; } }
+            else if (a >= 0) { r.push([a, i - 1]); a = -1; }
+        }
+        return r;
+    }
+    function line(v, color, r) {
+        c.beginPath();
+        c.moveTo(xi(r[0]), yv(v[r[0]]));
+        for (j = r[0] + 1; j <= r[1]; j++) { c.lineTo(xi(j), yv(v[j])); }
+        c.strokeStyle = color; c.lineWidth = 2.5; c.lineJoin = "round"; c.stroke();
+    }
+    c.clearRect(0, 0, CMUMETERS.W, CMUMETERS.H);
+    c.fillStyle = "#0f1213"; c.fillRect(P.x0, P.top, P.x1 - P.x0, P.bot - P.top);
+    c.fillStyle = C.line; c.fillRect(P.x0, yv(50), P.x1 - P.x0, 1); c.fillRect(P.x0, yv(100), P.x1 - P.x0, 1);
+    c.font = "12px " + CMUMETERS.FONT; c.fillStyle = C.dim; c.textAlign = "left"; c.textBaseline = "alphabetic";
+    c.fillText("50", P.x0 + 4, yv(50) - 4); c.fillText("100", P.x0 + 4, yv(100) - 4);
+    // no record (Meters closed, no data): hatched
+    var gaps = runs(function (i) { return d.thr[i] === null && d.brk[i] === null; });
+    c.strokeStyle = C.line; c.lineWidth = 1;
+    for (k = 0; k < gaps.length; k++) {   // 45 degree lines, clipped to the gap
+        var gx0 = xi(gaps[k][0]), gx1 = Math.max(gx0 + 2, xi(gaps[k][1])), gh = P.bot - P.top;
+        c.save();
+        c.beginPath(); c.rect(gx0, P.top, gx1 - gx0, gh); c.clip();
+        c.beginPath();
+        for (j = gx0 - gh; j < gx1; j += 16) { c.moveTo(j, P.bot); c.lineTo(j + gh, P.top); }
+        c.stroke();
+        c.restore();
+    }
+    // brake: filled under the line, then the line; throttle on top
+    var br = runs(function (i) { return d.brk[i] !== null; });
+    for (k = 0; k < br.length; k++) {
+        c.beginPath();
+        c.moveTo(xi(br[k][0]), P.bot);
+        for (j = br[k][0]; j <= br[k][1]; j++) { c.lineTo(xi(j), yv(d.brk[j])); if (peak === null || d.brk[j] > peak) { peak = d.brk[j]; } }
+        c.lineTo(xi(br[k][1]), P.bot); c.closePath();
+        c.globalAlpha = 0.22; c.fillStyle = C.crit; c.fill(); c.globalAlpha = 1;
+        line(d.brk, C.crit, br[k]);
+    }
+    var th = runs(function (i) { return d.thr[i] !== null; });
+    for (k = 0; k < th.length; k++) { line(d.thr, C.thr, th[k]); }
+    // above 100 bar the line stays on the top edge; a red band over it says so (PEAK has the value)
+    var over = runs(function (i) { return d.brk[i] !== null && d.brk[i] > 100; });
+    c.fillStyle = C.crit;
+    for (k = 0; k < over.length; k++) {
+        var ox = xi(over[k][0]), ow = Math.max(3, xi(over[k][1]) - ox);
+        c.fillRect(ox, P.top - 8, ow, 8); c.fillRect(ox, P.top, ow, 4);
+    }
+    return peak;
+};
+
+CmuMetersTmplt.prototype._drawTrace = function ()
+{
+    var C = CMUMETERS.C, P = CMU_TR, m = this.model, s = m.shown, d = m.digits || {}, sec = CMUMETERS.traceSec, k;
+    var end = m.traceEnd(), key = m.tr.ver + "/" + sec + "/" + end;
+    if (this._trKey !== key) {
+        if (this._trCanvas === undefined) {   // one cache canvas; without one, draw straight to the screen
+            try {
+                this._trCanvas = document.createElement("canvas");
+                this._trCanvas.width = CMUMETERS.W; this._trCanvas.height = CMUMETERS.H;
+                this._trCtx = this._trCanvas.getContext("2d");
+            } catch (e) { this._trCanvas = null; }
+            if (!this._trCtx) { this._trCanvas = null; }
+        }
+        if (this._trCanvas) { this._trPeak = this._tracePlot(this._trCtx, sec, end); this._trKey = key; }
+    }
+    if (this._trCanvas) { this.ctx.drawImage(this._trCanvas, 0, 0); }
+    else { this._trPeak = this._tracePlot(this.ctx, sec, end); }
+
+    this._text(24, 36, "TRACE", 18, C.dim);
+    for (k = 0; k < CMUMETERS.TRACE_WINDOWS.length; k++) {   // window buttons
+        var w = CMUMETERS.TRACE_WINDOWS[k], bx = 560 + k * 74, on = w === sec;
+        if (on) { this._rect(bx, 16, 66, 30, C.ink); }
+        else { this.ctx.strokeStyle = C.line; this.ctx.lineWidth = 2; this.ctx.strokeRect(bx, 16, 66, 30); }
+        this._text(bx + 33, 37, w + " s", 15, on ? C.bg : C.dim, "center", true);
+    }
+    for (k = 0; k <= 4; k++) {   // time axis
+        var tx = P.x0 + (P.x1 - P.x0) * k / 4;
+        this._text(tx, 432, k === 4 ? "now" : "\u2212" + (sec * (4 - k) / 4) + " s", 13, C.dim, k === 0 ? "left" : (k === 4 ? "right" : "center"));
+    }
+    this._rect(P.x1, 64, 1, 350, "#5c6461");   // "now"
+    // numbers: now (throttle, brake) and the highest brake in the window
+    this._text(660, 80, "THROTTLE", 15, C.dim);
+    this._text(776, 126, cmuFmt(d.thr, 0, " %"), 34, d.thr === null || d.thr === undefined ? C.dim : C.ink, "right", true);
+    this._hbar(660, 144, 116, 10, s.thr === null ? null : s.thr / 100, C.thr);
+    this._text(660, 220, "BRAKE", 15, C.dim);
+    this._text(776, 266, cmuFmt(d.brk, 0, " bar"), 34, d.brk === null || d.brk === undefined ? C.dim : C.ink, "right", true);
+    this._hbar(660, 284, 116, 10, s.brk === null ? null : s.brk / CMUMETERS.BRK_FULL_BAR, C.crit);
+    var pk = this._trPeak === undefined ? null : this._trPeak;
+    this._text(660, 350, "PEAK", 15, C.dim);
+    this._text(776, 386, cmuFmt(pk, 0, " bar"), 28, pk === null ? C.dim : (pk > 100 ? C.crit : C.ink), "right", true);
+};
+
 CmuMetersTmplt.prototype._drawVitals = function ()
 {
     var C = CMUMETERS.C, m = this.model, d = m.digits || {};
@@ -773,6 +966,7 @@ CmuMetersTmplt.prototype._draw = function ()
     this._rect(0, 0, CMUMETERS.W, CMUMETERS.H, page === "QUIET" ? "#000000" : CMUMETERS.C.bg);
     if (page === "DRIVE") { this._drawDrive(); }
     else if (page === "ENGINE") { this._drawEngine(); }
+    else if (page === "TRACE") { this._drawTrace(); }
     else if (page === "VITALS") { this._drawVitals(); }
     else { this._drawQuiet(); }
     if (page !== "QUIET") { this._dots(); }
@@ -832,6 +1026,10 @@ CmuMetersTmplt.prototype.handleControllerEvent = function (eventID)
     case "select":
         if (CMUMETERS.PAGES[CMUMETERS.page] === "DRIVE") { this.model.resetMax(); }
         else if (CMUMETERS.PAGES[CMUMETERS.page] === "ENGINE") { this.panel = true; }   // shift alert panel
+        else if (CMUMETERS.PAGES[CMUMETERS.page] === "TRACE") {   // next time window
+            var ws = CMUMETERS.TRACE_WINDOWS, wi = ws.indexOf(CMUMETERS.traceSec);
+            CMUMETERS.traceSec = ws[(wi + 1) % ws.length];
+        }
         return "consumed";
     case "leftStart": case "rightStart": case "up": case "down": case "upStart": case "downStart":
         return "consumed";

@@ -171,7 +171,7 @@ button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 </section>
 
 <section aria-labelledby="ptr">
-  <h2 id="ptr"><span class="tag">검토용 시안</span>TRACE: 페달 입력 시간 그래프</h2>
+  <h2 id="ptr"><span class="tag">결정</span>TRACE: 페달 입력 시간 그래프 (구현: 한 그래프 + 1안 + PEAK)</h2>
   <p class="lede">심레이싱의 입력 텔레메트리처럼, 방금 몇 초 동안 액셀과 브레이크를 어떻게 밟았는지 흐르는 선으로 봅니다. 오른쪽 끝이 지금입니다.</p>
   <div class="screen"><svg id="s-trace" viewBox="0 0 800 480" role="img" aria-label="TRACE 화면: 위 액셀, 아래 브레이크, 10초"></svg></div>
   <p class="cap">예시 10초: 직선 전개 → 발 떼고 강한 제동(최대 82 bar) → 제동을 풀며 감기(트레일 브레이킹) 중 힐앤토 두 번(위쪽 짧은 액셀 튐) → 다시 전개.</p>
@@ -241,7 +241,7 @@ button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
   <table>
     <thead><tr><th>입력</th><th>동작</th></tr></thead>
     <tbody>
-      <tr><td>노브 돌리기</td><td>DRIVE → ENGINE → VITALS → QUIET → DRIVE 순환</td></tr>
+      <tr><td>노브 돌리기</td><td>DRIVE → ENGINE → TRACE → VITALS → QUIET → DRIVE 순환</td></tr>
       <tr><td>노브 누르기</td><td>DRIVE: MAX 지우기. 다른 화면: 없음</td></tr>
       <tr><td>BACK 키</td><td>앱 나가기</td></tr>
       <tr><td>터치: 좌우로 밀기</td><td>왼쪽으로 밀면 다음 화면, 오른쪽으로 밀면 이전 화면(노브 돌리기와 같은 순환). 0.8초 안에 80 px 이상, 옆으로 민 경우만. 느린 끌기와 세로 움직임은 무시</td></tr>

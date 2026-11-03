@@ -46,7 +46,7 @@
 
 #define MAX_CLIENTS 3
 #define RX_MAX 2048
-#define TX_MAX 4096
+#define TX_MAX 8192        /* fits the TRACE history message (about 2.5 KB) and frames behind it */
 #define LOG_MAX_BYTES 65536
 
 /* ---------- small utilities ---------- */
@@ -764,6 +764,58 @@ static int gear_from(double kmh, double rpm, int learn)
 }
 
 /* Build the JSON for one tick into buf; returns its length. */
+/* ---------- pedal history for the TRACE page ----------
+ * The last TR_N slots of 100 ms (60 s) of throttle (0-100 %) and brake (0-254 bar, whole units),
+ * kept in memory while the daemon runs so the graph survives page changes and reopening Meters.
+ * Samples exist only while a page is open (the daemon reads nothing otherwise); TR_NONE marks
+ * slots without a value. A new page gets the whole history once, right after its handshake. */
+#define TR_N 600
+#define TR_SLOT_MS 100
+#define TR_NONE 255
+#define TR_FILL_MS 300            /* skipped slots up to this gap take the new value, longer gaps stay empty */
+static unsigned char g_tr_thr[TR_N], g_tr_brk[TR_N];
+static uint64_t g_tr_slot;        /* newest slot written (t / TR_SLOT_MS); 0 = none yet */
+
+static void tr_init(void) { memset(g_tr_thr, TR_NONE, sizeof g_tr_thr); memset(g_tr_brk, TR_NONE, sizeof g_tr_brk); g_tr_slot = 0; }
+
+static void tr_put(uint64_t t, int have_thr, double thr, int have_brk, double brk)
+{
+    uint64_t slot = t / TR_SLOT_MS, k;
+    unsigned char a = TR_NONE, b = TR_NONE;
+    if (have_thr) a = (unsigned char)(thr < 0 ? 0 : thr > 100 ? 100 : (int)(thr + 0.5));
+    if (have_brk) b = (unsigned char)(brk < 0 ? 0 : brk > 254 ? 254 : (int)(brk + 0.5));
+    if (g_tr_slot && slot < g_tr_slot) return;   /* the clock is monotonic; never rewrite the past */
+    if (g_tr_slot && slot > g_tr_slot + 1) {
+        int fill = (slot - g_tr_slot) * TR_SLOT_MS <= TR_FILL_MS;
+        for (k = g_tr_slot + 1; k < slot && k < g_tr_slot + 1 + TR_N; k++) {
+            g_tr_thr[k % TR_N] = fill ? a : TR_NONE;
+            g_tr_brk[k % TR_N] = fill ? b : TR_NONE;
+        }
+        if (slot - g_tr_slot > TR_N) { memset(g_tr_thr, TR_NONE, sizeof g_tr_thr); memset(g_tr_brk, TR_NONE, sizeof g_tr_brk); }
+    }
+    g_tr_thr[slot % TR_N] = a;
+    g_tr_brk[slot % TR_N] = b;
+    g_tr_slot = slot;
+}
+
+/* {"hist":1,"slot":S,"thr":"..","brk":".."}: two hex digits per slot, oldest first, ff = none */
+static int tr_message(char *buf, size_t cap)
+{
+    static const char hx[] = "0123456789abcdef";
+    size_t n, i;
+    int w;
+    if (!g_tr_slot) return 0;
+    w = snprintf(buf, cap, "{\"hist\":1,\"slot\":%llu,\"ms\":%d,\"thr\":\"", (unsigned long long)g_tr_slot, TR_SLOT_MS);
+    if (w <= 0 || (size_t)w >= cap) return 0;
+    n = (size_t)w;
+    if (n + 4 * TR_N + 16 >= cap) return 0;
+    for (i = 0; i < TR_N; i++) { unsigned char v = g_tr_thr[(g_tr_slot + 1 + i) % TR_N]; buf[n++] = hx[v >> 4]; buf[n++] = hx[v & 15]; }
+    memcpy(buf + n, "\",\"brk\":\"", 9); n += 9;
+    for (i = 0; i < TR_N; i++) { unsigned char v = g_tr_brk[(g_tr_slot + 1 + i) % TR_N]; buf[n++] = hx[v >> 4]; buf[n++] = hx[v & 15]; }
+    memcpy(buf + n, "\"}", 2); n += 2;
+    return (int)n;
+}
+
 static int build_frame(char *buf, size_t cap, uint64_t t)
 {
     int32_t raw;
@@ -852,6 +904,7 @@ static int build_frame(char *buf, size_t cap, uint64_t t)
         if (brk < 0) brk = 0;
     }
     if (have_kmh && have_rpm) gear = gear_from(kmh, rpm, g_ax_ok && fabs(g_ax_filt) < 0.05);
+    tr_put(t, have_thr, thr, have_brk, brk);
 
     if (temps_ok && g_fld[F_COOL].have && g_fld[F_COOL].raw > 0 && g_fld[F_COOL].raw < 256) snprintf(sct, sizeof sct, "%d", g_fld[F_COOL].raw - 40);
     if (temps_ok && g_fld[F_INTAKE].have && g_fld[F_INTAKE].raw > 0 && g_fld[F_INTAKE].raw < 256) snprintf(sit, sizeof sit, "%d", g_fld[F_INTAKE].raw - 40);
@@ -1010,6 +1063,11 @@ static int handshake(client_t *c)
         c->rxn -= used;
     }
     logf_("client open");
+    {
+        static char hist[4 * TR_N + 128];
+        int hn = tr_message(hist, sizeof hist);
+        if (hn > 0) cl_send_frame(c, 1, hist, (size_t)hn);
+    }
     return 1;
 }
 
@@ -1092,6 +1150,7 @@ int main(int argc, char **argv)
     signal(SIGTERM, on_term);
     signal(SIGINT, on_term);
     for (i = 0; i < MAX_CLIENTS; i++) g_cl[i].fd = -1;
+    tr_init();
     load_state();
 
     ls = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);

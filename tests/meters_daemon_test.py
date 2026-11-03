@@ -8,7 +8,8 @@ import base64, json, os, re, socket, struct, subprocess, sys, tempfile, time
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 FIELDS = ['LatitudeByGPS', 'VehicleSpeed', 'EngineSpeed', 'AccelPedalPosition', 'LongitudinalAccelerometer',
           'YawRate', 'BrakePressure', 'EngClnt_Te_Actl', 'DR_IntakeAirTemp', 'Out-CarTemperature', 'SomeBinary',
-          'LateralAcceleration', 'LongitudinalAccelerometer_Qf', 'LateralAccelaration_Qf', 'SteeringWheel', 'FuelGaugePosition']
+          'LateralAcceleration', 'LongitudinalAccelerometer_Qf', 'LateralAccelaration_Qf', 'SteeringWheel', 'FuelGaugePosition',
+          'DR_ClutchSW', 'DR_NeutralSW', 'EngineLoad']
 fails = 0
 
 
@@ -295,11 +296,20 @@ def dbus_voltage_test(exe, tmp):
                     struct.pack('<6H4xQ', 10000 + k, 10010, 10020, 10030, 7, 8, 123456789012 + k))
             fv.send(4, '/com/jci/vbs/bcm', 'com.jci.vbs.bcm', 'GearPosNotification', None, 'y', bytes([3 + (k == 2) + 16 * (k == 1)]))
             fv.send(4, '/com/jci/vbs/vdt', 'com.jci.vbs.vdt', 'SteWhlComp_An_Est', None, 'q', struct.pack('<H', 32000 + 100 * k))
+            fv.send(4, '/com/jci/vbs/vwm', 'com.jci.vbs.vwm', 'DrvSlipCtlLamp_D_Rq', None, 'y', bytes([2 * (k == 1)]))
+            fv.send(4, '/com/jci/vbs/vwm', 'com.jci.vbs.vwm', 'BrkLamp_B_Rq', None, 'b', struct.pack('<I', k == 2))
+            fv.send(4, '/com/jci/vbs/bcm', 'com.jci.vbs.bcm', 'BrakePedalDepressedStatus', None, 'y', bytes([k]))
+            # same member on another interface or with another signature: ignored
+            fv.send(4, '/com/jci/vbs/bcm', 'com.jci.vbs.bcm', 'DrvAntiLckLamp_D_Rq', None, 'y', bytes([9]))
+            fv.send(4, '/com/jci/vbs/vwm', 'com.jci.vbs.vwm', 'DrvAntiLckLamp_D_Rq', None, 'q', struct.pack('<H', 9))
             time.sleep(0.1)
         time.sleep(0.3)
         text = open(log).read()
         check('probe first wheel via signal: 10000 10010 10020 10030 7 8 t=123456789012' in text, 'probe: first wheel message logged with all six values')
         check('probe first gear via signal: 3' in text and 'probe first steering signal: 32000' in text, 'probe: first gear and steering logged')
+        check('probe first DrvSlipCtlLamp_D_Rq: 0' in text and 'probe first BrkLamp_B_Rq: 0' in text and
+              'probe first BrakePedalDepressedStatus: 0' in text and 'DrvAntiLckLamp' not in text,
+              'probe: first lamp and pedal values logged; wrong interface or signature ignored')
         check('probe wheel query refused' in text and 'probe gear query refused' in text, 'probe: getters without an owner are logged once, nothing else happens')
         fv.close()
         # restart of the bus: reconnects
@@ -317,7 +327,11 @@ def dbus_voltage_test(exe, tmp):
         text = open(log).read()
         check(re.search(r'probe wheel_id n=3 every=\d+ms lo=10000 hi=10002 last=10002', text) is not None and
               'probe wheel_fr n=3' in text and 'probe gear values 3:1 4:1 19:1' in text and
-              re.search(r'probe steer_sig n=3 every=\d+ms lo=32000 hi=32200', text) is not None,
+              re.search(r'probe steer_sig n=3 every=\d+ms lo=32000 hi=32200', text) is not None and
+              re.search(r'probe slip_lamp n=3 every=\d+ms lo=0 hi=2 last=0 chg=2', text) is not None and
+              re.search(r'probe brake_lamp n=3 every=\d+ms lo=0 hi=1 last=1 chg=1', text) is not None and
+              re.search(r'probe brake_pedal n=3 every=\d+ms lo=0 hi=2 last=2 chg=2', text) is not None and
+              'probe abs_lamp' not in text,
               'probe report when the last page closes: counts, ranges, gear values')
     finally:
         d.terminate()
@@ -412,7 +426,8 @@ def main():
                         'BrakePressure': 152, 'EngClnt_Te_Actl': 128, 'DR_IntakeAirTemp': 70, 'Out-CarTemperature': 0,
                         'LongitudinalAccelerometer': 4000, 'LateralAcceleration': 4000,
                         'LongitudinalAccelerometer_Qf': 1, 'LateralAccelaration_Qf': 1,
-                        'SteeringWheel': 32766, 'FuelGaugePosition': 41})
+                        'SteeringWheel': 32766, 'FuelGaugePosition': 41,
+                        'DR_ClutchSW': 1, 'DR_NeutralSW': 0, 'EngineLoad': 23})
         db.write()
         wait_for(ws, lambda j: j['smdb'] == 1, 3)
         # a mapped database becomes live only when values move (an idling engine jitters)
@@ -601,14 +616,27 @@ def main():
         lon = [g for g in gl if g[0] == 'lon']; lat = [g for g in gl if g[0] == 'lat']
         check(lon and lat, 'G learning report per sensor when the last page closes')
         check(re.search(r'probe steer_smdb n=\d+ every=\d+ms lo=32766 hi=32766', lg) is not None and
-              re.search(r'probe fuel_smdb n=\d+ every=\d+ms lo=41 hi=41', lg) is not None,
-              'probe: SMDB steering and fuel gauge recorded')
+              re.search(r'probe fuel_smdb n=\d+ every=\d+ms lo=41 hi=41', lg) is not None and
+              re.search(r'probe clutch_sw n=\d+ every=\d+ms lo=1 hi=1 last=1 chg=0', lg) is not None and
+              re.search(r'probe neutral_sw n=\d+ every=\d+ms lo=0 hi=0', lg) is not None and
+              re.search(r'probe engine_load n=\d+ every=\d+ms lo=23 hi=23', lg) is not None,
+              'probe: SMDB steering, fuel gauge, clutch/neutral switches and engine load recorded')
         if lon and lat:
             check(int(lon[0][1]) >= 20 and int(lon[0][11]) > int(lon[0][12]) and float(lon[0][14]) > 0.7 and lon[0][3] in ('1', '3'),
                   f'lon report: score, more + votes, r_best, the last quality flag ({lon[0][1:4]}, votes {lon[0][11]}/{lon[0][12]})')
             check(int(lat[0][1]) <= -20 and int(lat[0][12]) > int(lat[0][11]) and float(lat[0][14]) < -0.7,
                   f'lat report: the sensor counting the other way gets - votes ({lat[0][1:4]})')
             check(float(lon[0][15]) - float(lon[0][16]) > 0.1, f'lon report shows the +0.2 g slope offset (sensor_avg - ref_avg {lon[0][15]} {lon[0][16]})')
+        # a switch that changes once between two report windows is still counted
+        ws.s.close(); time.sleep(0.5)        # the report above was written; no page now
+        poke(shm, 'DR_ClutchSW', 0); db.vals['DR_ClutchSW'] = 0
+        wc = Ws(port, key='NNNNNNNNNNNNNNNNNNNNNN==')
+        wait_for(wc, lambda j: True, 2); time.sleep(0.3)
+        wc.s.close(); time.sleep(0.5)
+        check(re.search(r'probe clutch_sw n=\d+ every=\d+ms lo=0 hi=0 last=0 chg=1', open(log).read()) is not None,
+              'probe: a change across two reports counts (chg=1)')
+        ws = Ws(port, key='MMMMMMMMMMMMMMMMMMMMMM==')
+        wait_for(ws, lambda j: True, 2)
         # values that changed while no page was open, then froze: not live when a page comes back
         wtmp = Ws(port, key='JJJJJJJJJJJJJJJJJJJJJJ==')
         ws.s.close(); wtmp.s.close()

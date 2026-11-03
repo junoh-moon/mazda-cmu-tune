@@ -164,12 +164,12 @@ static void base64(const unsigned char *in, size_t len, char *out)
 /* ---------- SMDB (read-only, lock-free) ---------- */
 
 enum { F_SPEED, F_RPM, F_YAW, F_THR, F_BRK, F_LONG, F_COOL, F_INTAKE, F_OUTSIDE, F_LAT, F_LONG_QF, F_LAT_QF,
-       F_STEER, F_FUEL, F_COUNT };   /* the last two: probe only (logged, not shown) */
+       F_STEER, F_FUEL, F_CLUTCH, F_NEUTRAL, F_LOAD, F_COUNT };   /* from F_STEER on: probe only (logged, not shown) */
 static const char *const FIELD_NAMES[F_COUNT] = {
     "VehicleSpeed", "EngineSpeed", "YawRate", "AccelPedalPosition", "BrakePressure",
     "LongitudinalAccelerometer", "EngClnt_Te_Actl", "DR_IntakeAirTemp", "Out-CarTemperature",
     "LateralAcceleration", "LongitudinalAccelerometer_Qf", "LateralAccelaration_Qf",   /* sic: the stock name */
-    "SteeringWheel", "FuelGaugePosition"
+    "SteeringWheel", "FuelGaugePosition", "DR_ClutchSW", "DR_NeutralSW", "EngineLoad"
 };
 
 static const char *g_shm_path = "/dev/shm/smdb_vdm_vdt_current_data";
@@ -336,21 +336,45 @@ static int g_volt_logged, g_get_err_logged;
  *   com.jci.vbs.bcm GearPosNotification (y) / GetGearPos: GearPos_D_TrgMt from VIM 0x103, sent on change
  *     (stock PASCD mapping for an MT: 0 neutral, 1-8 gear, 14 reverse)
  *   com.jci.vbs.vdt SteWhlComp_An_Est (q): steering angle estimate
- *   SMDB SteeringWheel, FuelGaugePosition */
-typedef struct { long n; int32_t lo, hi, last; uint64_t first, at; } probe_t;
-enum { PR_W0, PR_W1, PR_W2, PR_W3, PR_W4, PR_W5, PR_GEAR, PR_STEER_SIG, PR_STEER, PR_FUEL, PR_COUNT };
+ *   com.jci.vbs.vwm DrvSlipCtlLamp_D_Rq (y), DrvAntiLckLamp_D_Rq (y), BrkLamp_B_Rq (b): lamp requests
+ *     from CAN 0x415 via VIM 0x104; the slip lamp flashes while TCS/DSC intervenes. Sent on change.
+ *   com.jci.vbs.bcm BrakePedalDepressedStatus (y): CAN 0x165 via VIM 0x103, sent on change
+ *   SMDB SteeringWheel, FuelGaugePosition, DR_ClutchSW, DR_NeutralSW, EngineLoad (CAN 0x4FA via VIM 0x11A)
+ * chg counts value changes (a switch toggling, a lamp flashing). */
+typedef struct { long n, chg; int32_t lo, hi, last; uint64_t first, at; } probe_t;
+enum { PR_W0, PR_W1, PR_W2, PR_W3, PR_W4, PR_W5, PR_GEAR, PR_STEER_SIG, PR_STEER, PR_FUEL,
+       PR_CLUTCH, PR_NEUTRAL, PR_LOAD, PR_SLIP, PR_ABS, PR_BRKLAMP, PR_PEDAL, PR_COUNT };
+/* the one-byte (or boolean) D-Bus probes: member, interface, signature, probe */
+static const struct { const char *member, *iface, *sig; int pr; } g_dbprobe[] = {
+    {"DrvSlipCtlLamp_D_Rq", "com.jci.vbs.vwm", "y", PR_SLIP},
+    {"DrvAntiLckLamp_D_Rq", "com.jci.vbs.vwm", "y", PR_ABS},
+    {"BrkLamp_B_Rq", "com.jci.vbs.vwm", "b", PR_BRKLAMP},
+    {"BrakePedalDepressedStatus", "com.jci.vbs.bcm", "y", PR_PEDAL},
+};
 static probe_t g_pr[PR_COUNT];
 static long g_gear_hist[256];   /* every raw byte value: the encoding is unknown */
 static uint64_t g_wheel_t;      /* the u64 of the last wheel message */
 static uint32_t g_wheel_serial, g_gear_serial;
 static int g_probe_first;       /* bit per source: first value already logged */
+static int32_t g_prev[PR_COUNT];  /* the last value ever seen, kept across reports: chg must count a */
+static unsigned char g_prev_ok[PR_COUNT];   /* change that falls between two report windows */
 static void probe_put(int i, int32_t v, uint64_t t)
 {
     probe_t *p = &g_pr[i];
     if (!p->n) { p->lo = p->hi = v; p->first = t; }
+    if (g_prev_ok[i] && v != g_prev[i]) p->chg++;
+    g_prev[i] = v; g_prev_ok[i] = 1;
     if (v < p->lo) p->lo = v;
     if (v > p->hi) p->hi = v;
     p->last = v; p->at = t; p->n++;
+}
+
+static int dbprobe_match(const char *member, const char *iface, const char *sig)
+{
+    int k;
+    for (k = 0; k < (int)(sizeof g_dbprobe / sizeof g_dbprobe[0]); k++)
+        if (!strcmp(member, g_dbprobe[k].member) && !strcmp(iface, g_dbprobe[k].iface) && !strcmp(sig, g_dbprobe[k].sig)) return k;
+    return -1;
 }
 
 static void db_close(const char *why)
@@ -528,6 +552,11 @@ static long db_message(void)
     } else if (type == 4 && !strcmp(member, "SteWhlComp_An_Est") && !strcmp(iface, "com.jci.vbs.vdt") && !strcmp(sig, "q") && blen >= 2) {
         probe_put(PR_STEER_SIG, be ? (p[hend] << 8 | p[hend + 1]) : (p[hend + 1] << 8 | p[hend]), now_ms());
         if (!(g_probe_first & 4)) { g_probe_first |= 4; logf_("probe first steering signal: %d", g_pr[PR_STEER_SIG].last); }
+    } else if (type == 4 && dbprobe_match(member, iface, sig) >= 0 && blen >= (sig[0] == 'b' ? 4u : 1u)) {
+        int k = dbprobe_match(member, iface, sig);
+        int32_t v = sig[0] == 'b' ? (int32_t)rd_u32e(p + hend, be) : p[hend];
+        probe_put(g_dbprobe[k].pr, v, now_ms());
+        if (!(g_probe_first & (8 << k))) { g_probe_first |= 8 << k; logf_("probe first %s: %d", g_dbprobe[k].member, v); }
     } else if (type == 3 && reply && (reply == g_wheel_serial || reply == g_gear_serial)) {
         logf_("probe %s query refused (D-Bus error)", reply == g_wheel_serial ? "wheel" : "gear");
         if (reply == g_wheel_serial) g_wheel_serial = 0; else g_gear_serial = 0;
@@ -549,7 +578,11 @@ static void db_read(void)
             "type='signal',interface='com.jci.vbs.settings',member='GCCConfigMgmtID1Notification'",
             "type='signal',interface='com.jci.vbs.bcm',member='WheelSpeedNotification'",   /* probe */
             "type='signal',interface='com.jci.vbs.bcm',member='GearPosNotification'",
-            "type='signal',interface='com.jci.vbs.vdt',member='SteWhlComp_An_Est'"
+            "type='signal',interface='com.jci.vbs.vdt',member='SteWhlComp_An_Est'",
+            "type='signal',interface='com.jci.vbs.vwm',member='DrvSlipCtlLamp_D_Rq'",
+            "type='signal',interface='com.jci.vbs.vwm',member='DrvAntiLckLamp_D_Rq'",
+            "type='signal',interface='com.jci.vbs.vwm',member='BrkLamp_B_Rq'",
+            "type='signal',interface='com.jci.vbs.bcm',member='BrakePedalDepressedStatus'"
         };
         unsigned char body[256];
         size_t used, l, k;
@@ -925,13 +958,15 @@ static void probe_report(void)
 {
     /* struct order from the stock introspection annotation: id (frame counter), len, FL, FR, RL, RR, TimeStamp */
     static const char *const name[PR_COUNT] = {"wheel_id", "wheel_len", "wheel_fl", "wheel_fr", "wheel_rl", "wheel_rr",
-                                               "gear", "steer_sig", "steer_smdb", "fuel_smdb"};
+                                               "gear", "steer_sig", "steer_smdb", "fuel_smdb",
+                                               "clutch_sw", "neutral_sw", "engine_load", "slip_lamp", "abs_lamp",
+                                               "brake_lamp", "brake_pedal"};
     int i;
     for (i = 0; i < PR_COUNT; i++) {
         probe_t *p = &g_pr[i];
         if (!p->n) continue;
-        logf_("probe %s n=%ld every=%.0fms lo=%d hi=%d last=%d", name[i], p->n,
-              p->n > 1 ? (double)(p->at - p->first) / (double)(p->n - 1) : 0.0, p->lo, p->hi, p->last);
+        logf_("probe %s n=%ld every=%.0fms lo=%d hi=%d last=%d chg=%ld", name[i], p->n,
+              p->n > 1 ? (double)(p->at - p->first) / (double)(p->n - 1) : 0.0, p->lo, p->hi, p->last, p->chg);
     }
     if (g_pr[PR_GEAR].n) {
         char h[480];
@@ -987,6 +1022,9 @@ static int build_frame(char *buf, size_t cap, uint64_t t)
     }
     if (g_fld[F_STEER].have) probe_put(PR_STEER, g_fld[F_STEER].raw, t);
     if (g_fld[F_FUEL].have) probe_put(PR_FUEL, g_fld[F_FUEL].raw, t);
+    if (g_fld[F_CLUTCH].have) probe_put(PR_CLUTCH, g_fld[F_CLUTCH].raw, t);
+    if (g_fld[F_NEUTRAL].have) probe_put(PR_NEUTRAL, g_fld[F_NEUTRAL].raw, t);
+    if (g_fld[F_LOAD].have) probe_put(PR_LOAD, g_fld[F_LOAD].raw, t);
     /* motion values are live while any fast field keeps changing (they jitter even at a standstill
      * with the engine running); frozen values, e.g. engine off, show as no value */
     live = 0;

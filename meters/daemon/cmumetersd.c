@@ -1243,7 +1243,7 @@ static int build_frame(char *buf, size_t cap, uint64_t t)
     /* shown gear: the car's own signal while it is known (page open: D-Bus), else the estimate.
      * Frame: 1-6, 0 = N, -1 = R, null = none (the estimate never gives N or R) */
     {
-        int eg = g_ecu_gear;
+        int eg = live ? g_ecu_gear : -1;   /* frozen feed: no gear either, like the other values */
         if (eg >= 0 && eg <= 6) gear = eg;
         else if (eg == 14) gear = -1;
         else if (gear == 0) gear = -2;   /* nothing known */

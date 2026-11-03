@@ -333,9 +333,12 @@ def dbus_voltage_test(exe, tmp):
                 time.sleep(0.03)
         # the car's gear wins over the estimate (60 km/h at 3450 rpm fits no gear): 1-6, 0 = N, 14 = R -> -1
         for raw, want in ((14, -1), (0, 0), (7, None), (3, 3)):
+            ddb.vals['BrakePressure'] = 152 + (ddb.vals['BrakePressure'] == 152); ddb.write()   # a live feed
             fv.send(4, '/com/jci/vbs/bcm', 'com.jci.vbs.bcm', 'GearPosNotification', None, 'y', bytes([raw]))
-            j = wait_for(ws, lambda j, w=want: j['gear'] == w, 2)
+            j = wait_for(ws, lambda j, w=want: j['gear'] == w and j['live'] == 1, 1.2)
             check(j is not None and j['gear'] == want, f'car gear {raw} -> frame gear {want}')
+        j = wait_for(ws, lambda j: j['live'] == 0, 3)   # the feed freezes: the gear goes with the other values
+        check(j is not None and j['gear'] is None and j['v'] is None, f'frozen feed: no car gear either ({j and j["gear"]})')
         fv.send(4, '/com/jci/vbs/vwm', 'com.jci.vbs.vwm', 'DrvSlipCtlLamp_D_Rq', None, 'y', bytes([0]))
         fv.send(4, '/com/jci/vbs/vwm', 'com.jci.vbs.vwm', 'DrvSlipCtlLamp_D_Rq', None, 'q', struct.pack('<H', 9))   # wrong signature
         rows((60, 60, 60, 60), 15)                    # cruising at 10 % throttle: noise only

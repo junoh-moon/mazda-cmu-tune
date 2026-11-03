@@ -315,8 +315,8 @@ def dbus_voltage_test(exe, tmp):
         time.sleep(0.5)
         check('dbus closed (no page)' in open(log).read(), 'last page gone -> D-Bus connection closed (idle)')
         text = open(log).read()
-        check(re.search(r'probe wheel0 n=3 every=\d+ms lo=10000 hi=10002 last=10002', text) is not None and
-              'probe wheel3 n=3' in text and 'probe gear values 3:1 4:1 19:1' in text and
+        check(re.search(r'probe wheel_id n=3 every=\d+ms lo=10000 hi=10002 last=10002', text) is not None and
+              'probe wheel_fr n=3' in text and 'probe gear values 3:1 4:1 19:1' in text and
               re.search(r'probe steer_sig n=3 every=\d+ms lo=32000 hi=32200', text) is not None,
               'probe report when the last page closes: counts, ranges, gear values')
     finally:

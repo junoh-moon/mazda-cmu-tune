@@ -331,8 +331,10 @@ static int g_volt_logged, g_get_err_logged;
  * Listened to while a page is open (D-Bus) or sampled (SMDB); count, interval and range go to the
  * log every 2 min. Nothing is shown and nothing is sent anywhere but the two getters below, asked
  * once per connection like the voltage:
- *   com.jci.vbs.bcm WheelSpeedNotification (qqqqqqt) / GetWheelSpeed: four wheel speeds and more
- *   com.jci.vbs.bcm GearPosNotification (y) / GetGearPos: a gear from the BCM (6MT meaning unknown)
+ *   com.jci.vbs.bcm WheelSpeedNotification (qqqqqqt) / GetWheelSpeed: frame counter, 0, FL, FR, RL, RR
+ *     (raw 0.01 km/h, 10000 = 0, from VIM 0x100 about every 100 ms), VIM 0x33 time stamp
+ *   com.jci.vbs.bcm GearPosNotification (y) / GetGearPos: GearPos_D_TrgMt from VIM 0x103, sent on change
+ *     (stock PASCD mapping for an MT: 0 neutral, 1-8 gear, 14 reverse)
  *   com.jci.vbs.vdt SteWhlComp_An_Est (q): steering angle estimate
  *   SMDB SteeringWheel, FuelGaugePosition */
 typedef struct { long n; int32_t lo, hi, last; uint64_t first, at; } probe_t;
@@ -921,7 +923,8 @@ static double cpu_ms(void)
 /* one line per source that delivered something (count, average interval, range, last) */
 static void probe_report(void)
 {
-    static const char *const name[PR_COUNT] = {"wheel0", "wheel1", "wheel2", "wheel3", "wheel4", "wheel5",
+    /* struct order from the stock introspection annotation: id (frame counter), len, FL, FR, RL, RR, TimeStamp */
+    static const char *const name[PR_COUNT] = {"wheel_id", "wheel_len", "wheel_fl", "wheel_fr", "wheel_rl", "wheel_rr",
                                                "gear", "steer_sig", "steer_smdb", "fuel_smdb"};
     int i;
     for (i = 0; i < PR_COUNT; i++) {

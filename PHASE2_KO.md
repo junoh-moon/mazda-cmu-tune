@@ -224,6 +224,11 @@ jciVBS의 모듈들이 같은 값을 D-Bus 신호로도 내보냅니다. 각 모
   - SMDB: `SteeringWheel`(VDT가 `VDM_UpdateCVD_SteeringWheelAngle`로 씀, 기본값 32766), `FuelGaugePosition`(연료 게이지 위치로 추정).
   - 첫 값은 `probe first ...` 줄로, 2분마다와 마지막 페이지가 닫힐 때 `probe <이름> n= every= lo= hi= last=` 줄과 단수 값 분포(`probe gear values`)를 남깁니다.
   - 흡기 압력(MAP)은 CMU 쪽 경로를 찾지 못했고, 흡기 온도는 자동 공조 경로뿐이라 제외했습니다. 공기압은 경고등 제어 값만 CMU에 들어옵니다.
+  - 정적 분석 결과(2026-11-03, 실차 미확인):
+    - 바퀴 속도(확정): `(qqqqqqt)`는 순정 정의상 `id, len, FrontLeft, FrontRight, RearLeft, RearRight, TimeStamp`입니다. VIM 0x100(VIP가 CAN 0x215를 창 평균)에서 오며 배율 없는 원시값(0.01 km/h, 10000 = 0)입니다. `id`는 프레임마다 1 오르는 카운터라 신호가 0x100마다(약 10 Hz) 나갑니다. 시각은 VIM 0x33 값(단위 미확인). 순정 PASCD가 같은 원시값을 `(평균 − 10000)/360` m/s로 씁니다. 받는 쪽 등록이 없는 방송입니다.
+    - 단수(강한 근거): VIM 0x103의 `GearPos_D_TrgMt`. 바뀔 때만 보냅니다(부팅 직후 중립이면 신호 없음, `GetGearPos`로 보완). 순정 PASCD 변환상 MT에서 0 = 중립, 1~8 = 단, 14 = 후진.
+    - 조향각(강한 근거, 사용 불가): `SteeringWheel`과 `SteWhlComp_An_Est`는 VIM 0x119(CAN 0x240, EPAS)의 마스크 비트 0일 때만 갱신되는데, VIP는 이 비트를 켜지 않는 것으로 기록돼 있습니다(mazda-aa-dr 분석). CAN 누락 기본값 32766에 머무를 것으로 봅니다. CAN 0x082(절대 조향각)는 VIP가 받지 않습니다.
+    - 연료 게이지(확정: 경로, 추정: 단위): VIM 0x11B의 `INDICATED_FUEL_LEVEL`(PID 0xD912) 1바이트를 그대로 씁니다. CAN 0x09E 바이트 5(0.2 L/count)일 가능성이 큽니다.
   - 이 차 로그 근거: 시동 전 50~52(12.5~13.0 V), 크랭킹 43(10.75 V), 주행 54~56(13.5~14.0 V).
   - 실차(2026-11-02, 공회전): 조회가 성공해 raw 56 = 14.0 V. 같은 때 OBD 동글 기록 13.8 V와 0.25 V 단위 안에서 맞음. 목적지 이름 `com.jci.vbs.settings` 확정. 신호가 몇 초마다 오는지는 기록하지 않아 미확인입니다.
   - 순정 `settingsc`는 값 조회 도구가 아니라 설정 서비스의 자체 시험 프로그램이라(시험 값을 쓸 수 있음) 쓰지 않습니다.

@@ -390,6 +390,54 @@ def background_test(exe, tmp):
                 d.kill()
 
 
+def busy_port_test(exe, tmp):
+    """A port someone else holds at start: the daemon waits (logging who holds it), then serves."""
+    log = os.path.join(tmp, 'log_busy'); shm = os.path.join(tmp, 'smdb_busy')
+    Smdb(shm).write()
+    hold = socket.socket(); hold.bind(('127.0.0.1', 0)); hold.listen(1); port = hold.getsockname()[1]
+    args = [exe, '--shm', shm, '--port', str(port), '--log', log, '--state', os.path.join(tmp, 'st_busy'),
+            '--pid', os.path.join(tmp, 'pid_busy'), '--dbus', os.path.join(tmp, 'nobus')]
+    d = subprocess.Popen(args)
+    try:
+        time.sleep(1.0)
+        text = open(log).read() if os.path.exists(log) else ''
+        check(d.poll() is None, 'busy port: the daemon keeps waiting instead of exiting')
+        check(f'bind/listen 127.0.0.1:{port} busy' in text and
+              re.search(rf'port {port} held: tcp local=0100007F:{port:04X} remote=00000000:0000 state=0A uid=\d+ inode=\d+', text) is not None,
+              'busy port: the holder is logged (listening socket, uid, inode)')
+        check(os.path.exists(os.path.join(tmp, 'pid_busy')), 'busy port: pid file already written (meters off can stop it)')
+        hold.close()
+        ws = None
+        for _ in range(80):   # retried every 5 s
+            time.sleep(0.1)
+            if '(after a busy port)' in open(log).read():
+                ws = Ws(port, key='QQQQQQQQQQQQQQQQQQQQQQ==')
+                break
+        check(ws is not None and ws.json() is not None, 'port freed: the daemon starts and serves a page')
+        if ws: ws.s.close()
+        # a second start (same pid file): leaves the running daemon and its pid file alone
+        d2 = subprocess.Popen(args)
+        try: rc2 = d2.wait(3)
+        except subprocess.TimeoutExpired: d2.kill(); rc2 = None
+        pid_now = open(os.path.join(tmp, 'pid_busy')).read().strip()
+        check(rc2 == 0 and f'already running (pid {d.pid})' in open(log).read() and pid_now == str(d.pid) and d.poll() is None,
+              f'second start: exits at once, the pid file keeps the running daemon (rc={rc2}, pid {pid_now} vs {d.pid})')
+    finally:
+        d.terminate()
+        try: d.wait(3)
+        except subprocess.TimeoutExpired: d.kill()
+    # stopped while waiting: exits at once
+    hold = socket.socket(); hold.bind(('127.0.0.1', 0)); hold.listen(1); port = hold.getsockname()[1]
+    args[args.index('--port') + 1] = str(port)
+    d = subprocess.Popen(args)
+    time.sleep(0.5)
+    t0 = time.time(); d.terminate()
+    try: d.wait(3)
+    except subprocess.TimeoutExpired: d.kill()
+    check(d.returncode == 0 and time.time() - t0 < 1.0, f'SIGTERM while waiting for the port: clean, quick exit (rc={d.returncode})')
+    hold.close()
+
+
 def main():
     tmp = tempfile.mkdtemp(prefix='cmumeters-test-')
     exe = os.path.join(tmp, 'cmumetersd')
@@ -763,6 +811,7 @@ def main():
     check('shift 2000 on 1 beep 1 scale 2' in open(state).read(), 'shift and scale settings kept in the state file')
     dbus_voltage_test(exe, tmp)
     background_test(exe, tmp)
+    busy_port_test(exe, tmp)
     print(f'{fails} failed')
     sys.exit(1 if fails else 0)
 

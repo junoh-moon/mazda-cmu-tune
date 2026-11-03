@@ -34,6 +34,7 @@
 #include <poll.h>
 #include <setjmp.h>
 #include <signal.h>
+#include <sys/file.h>
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -1222,12 +1223,52 @@ static void on_term(int s)
     errno = e;
 }
 
+/* The port is inside Linux's ephemeral range (32768-60999): a stock process's own connection can
+ * hold it at boot. Log every socket on it (state 0A = listening, 01 = connected), as /proc shows. */
+static void port_holders(int port)
+{
+    static const char *const files[] = {"/proc/net/tcp", "/proc/net/tcp6"};
+    char line[512], local[64], rem[64], st[8], uid[16], ino[24];
+    unsigned k;
+    int found = 0;
+    for (k = 0; k < 2; k++) {
+        FILE *f = fopen(files[k], "r");
+        if (!f) continue;
+        if (!fgets(line, sizeof line, f)) { fclose(f); continue; }   /* header */
+        while (fgets(line, sizeof line, f)) {
+            char *c;
+            unsigned lp;
+            /* sl local rem st tx:rx tr:when retrnsmt uid timeout inode */
+            if (sscanf(line, " %*s %63s %63s %7s %*s %*s %*s %15s %*s %23s", local, rem, st, uid, ino) != 5) continue;
+            c = strrchr(local, ':');
+            if (!c || sscanf(c + 1, "%x", &lp) != 1 || (int)lp != port) continue;
+            logf_("port %d held: %s local=%s remote=%s state=%s uid=%s inode=%s", port, k ? "tcp6" : "tcp", local, rem, st, uid, ino);
+            found++;
+        }
+        fclose(f);
+    }
+    if (!found) logf_("port %d held: no socket on it in /proc/net/tcp*", port);
+}
+
+/* bind and listen on 127.0.0.1:port; -1 (errno kept) when it fails */
+static int open_listener(int port)
+{
+    struct sockaddr_in a;
+    int one = 1, e, ls = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (ls < 0) return -1;
+    setsockopt(ls, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+    memset(&a, 0, sizeof a);
+    a.sin_family = AF_INET; a.sin_port = htons((uint16_t)port); a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    if (bind(ls, (struct sockaddr *)&a, sizeof a) == 0 && listen(ls, 4) == 0) return ls;
+    e = errno; close(ls); errno = e;
+    return -1;
+}
+
 int main(int argc, char **argv)
 {
-    int port = 52764, period = 50, ls, i, one = 1, was_open = 0;
+    int port = 52764, period = 50, ls, i, one = 1, was_open = 0, tries = 0;
     long idle_after = 60000;   /* ms after start: from then on sampled without a page too (boot first) */
-    struct sockaddr_in a;
-    uint64_t next_tick = 0, started;
+    uint64_t next_tick = 0, started, fail_at = 0;
     for (i = 1; i + 1 < argc; i += 2) {
         if (!strcmp(argv[i], "--shm")) g_shm_path = argv[i + 1];
         else if (!strcmp(argv[i], "--port")) port = atoi(argv[i + 1]);
@@ -1253,22 +1294,47 @@ int main(int argc, char **argv)
     tr_init();
     load_state();
 
-    ls = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
-    if (ls < 0) { logf_("socket failed errno=%d", errno); return 1; }
-    setsockopt(ls, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
-    memset(&a, 0, sizeof a);
-    a.sin_family = AF_INET; a.sin_port = htons((uint16_t)port); a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    if (bind(ls, (struct sockaddr *)&a, sizeof a) != 0 || listen(ls, 4) != 0) {
-        logf_("bind/listen 127.0.0.1:%d failed errno=%d", port, errno);
-        return 1;
+    {   /* one daemon only: the pid file is locked for our lifetime (the fd stays open). A second start
+         * leaves the running one and its pid file alone. Written before the port is bound, so a
+         * daemon waiting for a busy port can be stopped too ("meters off", car/lib.sh meters_stop). */
+        char pid[24];
+        int pfd = -1, n, k;
+        for (k = 0; k < 5; k++) {   /* a stopping daemon unlinks the file: lock the file the path names */
+            struct stat sf, sp;
+            pfd = open(g_pid_path, O_RDWR | O_CREAT | O_CLOEXEC, 0644);
+            if (pfd < 0) break;
+            if (flock(pfd, LOCK_EX | LOCK_NB) != 0) {
+                n = (int)read(pfd, pid, sizeof pid - 1);
+                pid[n > 0 ? n : 0] = 0; pid[strcspn(pid, "\n")] = 0;
+                logf_("already running (pid %s): not started", pid);
+                return 0;
+            }
+            if (fstat(pfd, &sf) == 0 && stat(g_pid_path, &sp) == 0 && sf.st_dev == sp.st_dev && sf.st_ino == sp.st_ino) break;
+            close(pfd); pfd = -1;   /* unlinked under us: open the new one */
+        }
+        if (pfd >= 0) {
+            n = snprintf(pid, sizeof pid, "%d\n", (int)getpid());
+            if (ftruncate(pfd, 0) != 0 || write(pfd, pid, (size_t)n) != n) logf_("pid file not written errno=%d", errno);
+        }
+    }
+    /* a busy port is waited for (every 5 s), not given up: the page keeps trying to connect */
+    while ((ls = open_listener(port)) < 0) {
+        uint64_t t = now_ms();
+        struct pollfd w = { g_wake[0], POLLIN, 0 };
+        if (errno != EADDRINUSE) { logf_("bind/listen 127.0.0.1:%d failed errno=%d", port, errno); return 1; }
+        if (tries == 0 || t - fail_at >= 60000) {   /* the first failure, then once a minute */
+            logf_("bind/listen 127.0.0.1:%d busy (errno=%d, try %d); retrying every 5 s", port, EADDRINUSE, tries + 1);
+            port_holders(port);
+            fail_at = t;
+        }
+        tries++;
+        poll(&w, 1, 5000);
+        if (g_stop) return 0;
     }
     g_period_ms = period;
     started = now_ms();
-    logf_("start port=%d period=%dms idle_after=%ldms shm=%s", port, period, idle_after, g_shm_path);
-    {   /* for "meters off" (car/lib.sh meters_stop) */
-        FILE *pf = fopen(g_pid_path, "w");
-        if (pf) { fprintf(pf, "%d\n", (int)getpid()); fclose(pf); }
-    }
+    logf_("start port=%d period=%dms idle_after=%ldms shm=%s%s", port, period, idle_after, g_shm_path,
+          tries ? " (after a busy port)" : "");
 
     while (!g_stop) {
         struct pollfd pf[3 + MAX_CLIENTS];

@@ -8,7 +8,7 @@ import base64, json, os, re, socket, struct, subprocess, sys, tempfile, time
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 FIELDS = ['LatitudeByGPS', 'VehicleSpeed', 'EngineSpeed', 'AccelPedalPosition', 'LongitudinalAccelerometer',
           'YawRate', 'BrakePressure', 'EngClnt_Te_Actl', 'DR_IntakeAirTemp', 'Out-CarTemperature', 'SomeBinary',
-          'LateralAcceleration', 'LongitudinalAccelerometer_Qf', 'LateralAccelaration_Qf']
+          'LateralAcceleration', 'LongitudinalAccelerometer_Qf', 'LateralAccelaration_Qf', 'SteeringWheel', 'FuelGaugePosition']
 fails = 0
 
 
@@ -289,6 +289,18 @@ def dbus_voltage_test(exe, tmp):
         j = wait_for(ws, lambda j: j['volt'] is not None and abs(j['volt'] - 12.75) < 1e-9, 8)
         check(j and abs(j['volt'] - 12.75) < 1e-9, f'query answered by VBS: raw 51 -> 12.75 V ({j and j["volt"]})')
         check(fv.calls >= 1, f'VBS saw the query ({fv.calls} calls)')
+        # probe: wheel speeds, gear and steering are only recorded (count, interval, range in the log)
+        for k in range(3):
+            fv.send(4, '/com/jci/vbs/bcm', 'com.jci.vbs.bcm', 'WheelSpeedNotification', None, '(qqqqqqt)',
+                    struct.pack('<6H4xQ', 10000 + k, 10010, 10020, 10030, 7, 8, 123456789012 + k))
+            fv.send(4, '/com/jci/vbs/bcm', 'com.jci.vbs.bcm', 'GearPosNotification', None, 'y', bytes([3 + (k == 2) + 16 * (k == 1)]))
+            fv.send(4, '/com/jci/vbs/vdt', 'com.jci.vbs.vdt', 'SteWhlComp_An_Est', None, 'q', struct.pack('<H', 32000 + 100 * k))
+            time.sleep(0.1)
+        time.sleep(0.3)
+        text = open(log).read()
+        check('probe first wheel via signal: 10000 10010 10020 10030 7 8 t=123456789012' in text, 'probe: first wheel message logged with all six values')
+        check('probe first gear via signal: 3' in text and 'probe first steering signal: 32000' in text, 'probe: first gear and steering logged')
+        check('probe wheel query refused' in text and 'probe gear query refused' in text, 'probe: getters without an owner are logged once, nothing else happens')
         fv.close()
         # restart of the bus: reconnects
         bd.terminate(); bd.wait(3)
@@ -302,6 +314,11 @@ def dbus_voltage_test(exe, tmp):
         ws.s.close()
         time.sleep(0.5)
         check('dbus closed (no page)' in open(log).read(), 'last page gone -> D-Bus connection closed (idle)')
+        text = open(log).read()
+        check(re.search(r'probe wheel0 n=3 every=\d+ms lo=10000 hi=10002 last=10002', text) is not None and
+              'probe wheel3 n=3' in text and 'probe gear values 3:1 4:1 19:1' in text and
+              re.search(r'probe steer_sig n=3 every=\d+ms lo=32000 hi=32200', text) is not None,
+              'probe report when the last page closes: counts, ranges, gear values')
     finally:
         d.terminate()
         try:
@@ -394,7 +411,8 @@ def main():
         db.vals.update({'VehicleSpeed': 6421, 'EngineSpeed': 1725, 'YawRate': 2047 + 265, 'AccelPedalPosition': 123,
                         'BrakePressure': 152, 'EngClnt_Te_Actl': 128, 'DR_IntakeAirTemp': 70, 'Out-CarTemperature': 0,
                         'LongitudinalAccelerometer': 4000, 'LateralAcceleration': 4000,
-                        'LongitudinalAccelerometer_Qf': 1, 'LateralAccelaration_Qf': 1})
+                        'LongitudinalAccelerometer_Qf': 1, 'LateralAccelaration_Qf': 1,
+                        'SteeringWheel': 32766, 'FuelGaugePosition': 41})
         db.write()
         wait_for(ws, lambda j: j['smdb'] == 1, 3)
         # a mapped database becomes live only when values move (an idling engine jitters)
@@ -582,6 +600,9 @@ def main():
                         r'sensor_avg=(-?[0-9.]+) ref_avg=(-?[0-9.]+)', lg)
         lon = [g for g in gl if g[0] == 'lon']; lat = [g for g in gl if g[0] == 'lat']
         check(lon and lat, 'G learning report per sensor when the last page closes')
+        check(re.search(r'probe steer_smdb n=\d+ every=\d+ms lo=32766 hi=32766', lg) is not None and
+              re.search(r'probe fuel_smdb n=\d+ every=\d+ms lo=41 hi=41', lg) is not None,
+              'probe: SMDB steering and fuel gauge recorded')
         if lon and lat:
             check(int(lon[0][1]) >= 20 and int(lon[0][11]) > int(lon[0][12]) and float(lon[0][14]) > 0.7 and lon[0][3] in ('1', '3'),
                   f'lon report: score, more + votes, r_best, the last quality flag ({lon[0][1:4]}, votes {lon[0][11]}/{lon[0][12]})')

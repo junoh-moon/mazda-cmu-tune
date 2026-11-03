@@ -218,6 +218,12 @@ jciVBS의 모듈들이 같은 값을 D-Bus 신호로도 내보냅니다. 각 모
   - VBS 신호 `com.jci.vbs.settings.GCCConfigMgmtID1Notification(y type, u value)`의 type 8(raw×0.25 V)입니다.
   - 순정 설정 서비스도 같은 값을 `GetGCCConfigMgmtID1(type=8)`로 조회하고 이 신호로 구독합니다. 그 구독은 D-Bus match rule 추가뿐이고 서버 등록이 없으므로, 신호는 방송입니다.
   - 데몬에는 필요한 만큼만 D-Bus 프로토콜을 넣었습니다(EXTERNAL 인증, Hello, AddMatch, 조회 1개). 페이지가 열려 있을 때만 연결하고, 5초마다 다시 조회합니다. 15초 넘게 새 값이 없으면 null입니다.
+- 후보 값 기록(probe, 2026-11-03 추가, 화면 표시 없음): 공개 ND DBC에서 쓸 만한 값 중 CMU 안에 경로가 보이는 것만 듣고 `meters.txt`에 남깁니다.
+  - D-Bus 신호(페이지가 열려 있을 때): `com.jci.vbs.bcm.WheelSpeedNotification`(`(qqqqqqt)`, 네 바퀴 속도 추정, 보내는 함수 `VBS_BCM_Send_WheelSpeed_Info` 확인), `com.jci.vbs.bcm.GearPosNotification`(`y`, 6MT용 처리 `GearPos_D_TrgMt` 있음, 의미 미확인), `com.jci.vbs.vdt.SteWhlComp_An_Est`(`q`).
+  - 연결 직후 한 번만 `GetWheelSpeed`, `GetGearPos`를 조회합니다(전압과 같은 읽기 전용 조회).
+  - SMDB: `SteeringWheel`(VDT가 `VDM_UpdateCVD_SteeringWheelAngle`로 씀, 기본값 32766), `FuelGaugePosition`(연료 게이지 위치로 추정).
+  - 첫 값은 `probe first ...` 줄로, 2분마다와 마지막 페이지가 닫힐 때 `probe <이름> n= every= lo= hi= last=` 줄과 단수 값 분포(`probe gear values`)를 남깁니다.
+  - 흡기 압력(MAP)은 CMU 쪽 경로를 찾지 못했고, 흡기 온도는 자동 공조 경로뿐이라 제외했습니다. 공기압은 경고등 제어 값만 CMU에 들어옵니다.
   - 이 차 로그 근거: 시동 전 50~52(12.5~13.0 V), 크랭킹 43(10.75 V), 주행 54~56(13.5~14.0 V).
   - 실차(2026-11-02, 공회전): 조회가 성공해 raw 56 = 14.0 V. 같은 때 OBD 동글 기록 13.8 V와 0.25 V 단위 안에서 맞음. 목적지 이름 `com.jci.vbs.settings` 확정. 신호가 몇 초마다 오는지는 기록하지 않아 미확인입니다.
   - 순정 `settingsc`는 값 조회 도구가 아니라 설정 서비스의 자체 시험 프로그램이라(시험 값을 쓸 수 있음) 쓰지 않습니다.

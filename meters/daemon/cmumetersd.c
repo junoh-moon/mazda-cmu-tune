@@ -163,11 +163,13 @@ static void base64(const unsigned char *in, size_t len, char *out)
 
 /* ---------- SMDB (read-only, lock-free) ---------- */
 
-enum { F_SPEED, F_RPM, F_YAW, F_THR, F_BRK, F_LONG, F_COOL, F_INTAKE, F_OUTSIDE, F_LAT, F_LONG_QF, F_LAT_QF, F_COUNT };
+enum { F_SPEED, F_RPM, F_YAW, F_THR, F_BRK, F_LONG, F_COOL, F_INTAKE, F_OUTSIDE, F_LAT, F_LONG_QF, F_LAT_QF,
+       F_STEER, F_FUEL, F_COUNT };   /* the last two: probe only (logged, not shown) */
 static const char *const FIELD_NAMES[F_COUNT] = {
     "VehicleSpeed", "EngineSpeed", "YawRate", "AccelPedalPosition", "BrakePressure",
     "LongitudinalAccelerometer", "EngClnt_Te_Actl", "DR_IntakeAirTemp", "Out-CarTemperature",
-    "LateralAcceleration", "LongitudinalAccelerometer_Qf", "LateralAccelaration_Qf"   /* sic: the stock name */
+    "LateralAcceleration", "LongitudinalAccelerometer_Qf", "LateralAccelaration_Qf",   /* sic: the stock name */
+    "SteeringWheel", "FuelGaugePosition"
 };
 
 static const char *g_shm_path = "/dev/shm/smdb_vdm_vdt_current_data";
@@ -325,6 +327,30 @@ static uint64_t g_db_next_try, g_db_next_get, g_volt_at;
 static double g_volt;
 static int g_volt_logged, g_get_err_logged;
 
+/* ---------- probe: values that may be worth a display, recorded only ----------
+ * Listened to while a page is open (D-Bus) or sampled (SMDB); count, interval and range go to the
+ * log every 2 min. Nothing is shown and nothing is sent anywhere but the two getters below, asked
+ * once per connection like the voltage:
+ *   com.jci.vbs.bcm WheelSpeedNotification (qqqqqqt) / GetWheelSpeed: four wheel speeds and more
+ *   com.jci.vbs.bcm GearPosNotification (y) / GetGearPos: a gear from the BCM (6MT meaning unknown)
+ *   com.jci.vbs.vdt SteWhlComp_An_Est (q): steering angle estimate
+ *   SMDB SteeringWheel, FuelGaugePosition */
+typedef struct { long n; int32_t lo, hi, last; uint64_t first, at; } probe_t;
+enum { PR_W0, PR_W1, PR_W2, PR_W3, PR_W4, PR_W5, PR_GEAR, PR_STEER_SIG, PR_STEER, PR_FUEL, PR_COUNT };
+static probe_t g_pr[PR_COUNT];
+static long g_gear_hist[256];   /* every raw byte value: the encoding is unknown */
+static uint64_t g_wheel_t;      /* the u64 of the last wheel message */
+static uint32_t g_wheel_serial, g_gear_serial;
+static int g_probe_first;       /* bit per source: first value already logged */
+static void probe_put(int i, int32_t v, uint64_t t)
+{
+    probe_t *p = &g_pr[i];
+    if (!p->n) { p->lo = p->hi = v; p->first = t; }
+    if (v < p->lo) p->lo = v;
+    if (v > p->hi) p->hi = v;
+    p->last = v; p->at = t; p->n++;
+}
+
 static void db_close(const char *why)
 {
     if (g_db_fd >= 0) { close(g_db_fd); logf_("dbus closed (%s)", why); }
@@ -477,6 +503,32 @@ static long db_message(void)
     } else if (type == 3 && reply && reply == g_get_serial && !g_get_err_logged) {
         g_get_err_logged = 1;
         logf_("voltage query refused (D-Bus error); listening to the signal only");
+    } else if (((type == 4 && !strcmp(member, "WheelSpeedNotification") && !strcmp(iface, "com.jci.vbs.bcm")) ||
+                (type == 2 && reply && reply == g_wheel_serial)) && !strcmp(sig, "(qqqqqqt)") && blen >= 24) {
+        uint64_t t = now_ms();
+        int i;
+        for (i = 0; i < 6; i++) {
+            const unsigned char *q = p + hend + 2 * i;
+            probe_put(PR_W0 + i, be ? (q[0] << 8 | q[1]) : (q[1] << 8 | q[0]), t);
+        }
+        g_wheel_t = (uint64_t)rd_u32e(p + hend + (be ? 20 : 16), be) | (uint64_t)rd_u32e(p + hend + (be ? 16 : 20), be) << 32;
+        if (!(g_probe_first & 1)) {
+            g_probe_first |= 1;
+            logf_("probe first wheel via %s: %d %d %d %d %d %d t=%llu", type == 4 ? "signal" : "get", g_pr[PR_W0].last,
+                  g_pr[PR_W1].last, g_pr[PR_W2].last, g_pr[PR_W3].last, g_pr[PR_W4].last, g_pr[PR_W5].last,
+                  (unsigned long long)g_wheel_t);
+        }
+    } else if (((type == 4 && !strcmp(member, "GearPosNotification") && !strcmp(iface, "com.jci.vbs.bcm")) ||
+                (type == 2 && reply && reply == g_gear_serial)) && !strcmp(sig, "y") && blen >= 1) {
+        probe_put(PR_GEAR, p[hend], now_ms());
+        g_gear_hist[p[hend]]++;
+        if (!(g_probe_first & 2)) { g_probe_first |= 2; logf_("probe first gear via %s: %d", type == 4 ? "signal" : "get", p[hend]); }
+    } else if (type == 4 && !strcmp(member, "SteWhlComp_An_Est") && !strcmp(iface, "com.jci.vbs.vdt") && !strcmp(sig, "q") && blen >= 2) {
+        probe_put(PR_STEER_SIG, be ? (p[hend] << 8 | p[hend + 1]) : (p[hend + 1] << 8 | p[hend]), now_ms());
+        if (!(g_probe_first & 4)) { g_probe_first |= 4; logf_("probe first steering signal: %d", g_pr[PR_STEER_SIG].last); }
+    } else if (type == 3 && reply && (reply == g_wheel_serial || reply == g_gear_serial)) {
+        logf_("probe %s query refused (D-Bus error)", reply == g_wheel_serial ? "wheel" : "gear");
+        if (reply == g_wheel_serial) g_wheel_serial = 0; else g_gear_serial = 0;
     }
     return (long)total;
 }
@@ -491,10 +543,14 @@ static void db_read(void)
     g_db_rxn += (size_t)r;
     if (!g_db_running) {   /* SASL: "OK <guid>\r\n", then BEGIN and the first messages */
         unsigned char *nl = memchr(g_db_rx, '\n', g_db_rxn);
-        static const char rule[] =
-            "type='signal',interface='com.jci.vbs.settings',member='GCCConfigMgmtID1Notification'";
+        static const char *const rules[] = {
+            "type='signal',interface='com.jci.vbs.settings',member='GCCConfigMgmtID1Notification'",
+            "type='signal',interface='com.jci.vbs.bcm',member='WheelSpeedNotification'",   /* probe */
+            "type='signal',interface='com.jci.vbs.bcm',member='GearPosNotification'",
+            "type='signal',interface='com.jci.vbs.vdt',member='SteWhlComp_An_Est'"
+        };
         unsigned char body[256];
-        size_t used, l;
+        size_t used, l, k;
         if (!nl) return;
         if (g_db_rxn < 3 || memcmp(g_db_rx, "OK ", 3) != 0) { db_close("auth refused"); return; }
         used = (size_t)(nl - g_db_rx) + 1;
@@ -502,11 +558,15 @@ static void db_read(void)
         memmove(g_db_rx, g_db_rx + used, g_db_rxn - used); g_db_rxn -= used;
         g_db_running = 1;
         db_call("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "Hello", "", NULL, 0);
-        l = strlen(rule);
-        body[0] = (unsigned char)l; body[1] = (unsigned char)(l >> 8); body[2] = 0; body[3] = 0;
-        memcpy(body + 4, rule, l + 1);
-        if (g_db_fd >= 0) db_call("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "AddMatch", "s", body, 4 + l + 1);
+        for (k = 0; k < sizeof rules / sizeof rules[0] && g_db_fd >= 0; k++) {
+            l = strlen(rules[k]);
+            body[0] = (unsigned char)l; body[1] = (unsigned char)(l >> 8); body[2] = 0; body[3] = 0;
+            memcpy(body + 4, rules[k], l + 1);
+            db_call("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "AddMatch", "s", body, 4 + l + 1);
+        }
         if (g_db_fd >= 0) { db_ask_voltage(); g_db_next_get = now_ms() + 5000; logf_("dbus connected"); }
+        if (g_db_fd >= 0) g_wheel_serial = db_call("com.jci.vbs.bcm", "/com/jci/vbs/bcm", "com.jci.vbs.bcm", "GetWheelSpeed", "", NULL, 0);
+        if (g_db_fd >= 0) g_gear_serial = db_call("com.jci.vbs.bcm", "/com/jci/vbs/bcm", "com.jci.vbs.bcm", "GetGearPos", "", NULL, 0);
         if (g_db_fd < 0) return;
     }
     for (;;) {
@@ -858,6 +918,29 @@ static double cpu_ms(void)
     return ts.tv_sec * 1000.0 + ts.tv_nsec / 1e6;
 }
 
+/* one line per source that delivered something (count, average interval, range, last) */
+static void probe_report(void)
+{
+    static const char *const name[PR_COUNT] = {"wheel0", "wheel1", "wheel2", "wheel3", "wheel4", "wheel5",
+                                               "gear", "steer_sig", "steer_smdb", "fuel_smdb"};
+    int i;
+    for (i = 0; i < PR_COUNT; i++) {
+        probe_t *p = &g_pr[i];
+        if (!p->n) continue;
+        logf_("probe %s n=%ld every=%.0fms lo=%d hi=%d last=%d", name[i], p->n,
+              p->n > 1 ? (double)(p->at - p->first) / (double)(p->n - 1) : 0.0, p->lo, p->hi, p->last);
+    }
+    if (g_pr[PR_GEAR].n) {
+        char h[480];
+        size_t n = 0;
+        for (i = 0; i < 256; i++)
+            if (g_gear_hist[i] && n < sizeof h - 24) n += (size_t)snprintf(h + n, sizeof h - n, " %d:%ld", i, g_gear_hist[i]);
+        logf_("probe gear values%s", n ? h : " none");
+    }
+    if (g_pr[PR_W0].n) logf_("probe wheel last t=%llu", (unsigned long long)g_wheel_t);
+    memset(g_pr, 0, sizeof g_pr); memset(g_gear_hist, 0, sizeof g_gear_hist);
+}
+
 /* every 2 min (power-off sends no signal): maxima, G learning, own CPU use; the state file only
  * when it changed. Without a page only intervals in which the car was live are logged. */
 static void stats_tick(uint64_t t, int page)
@@ -874,8 +957,10 @@ static void stats_tick(uint64_t t, int page)
               g_thr_max, g_brk_max, g_brk_max * BRK_BAR_PER_COUNT - BRK_BAR_OFFSET, g_k_rpm_per_kmh,
               (c - cpu0) * 100.0 / (double)(t - g_last_stats_log), page);
         acc_report("lon", &g_acc_lon); acc_report("lat", &g_acc_lat);
+        probe_report();
         save_state();
     }
+    else { memset(g_pr, 0, sizeof g_pr); memset(g_gear_hist, 0, sizeof g_gear_hist); }   /* a quiet interval */
     g_last_stats_log = t; cpu0 = c; any_live = 0;
 }
 
@@ -897,6 +982,8 @@ static int build_frame(char *buf, size_t cap, uint64_t t)
             g_fld[f].have = 0;
         }
     }
+    if (g_fld[F_STEER].have) probe_put(PR_STEER, g_fld[F_STEER].raw, t);
+    if (g_fld[F_FUEL].have) probe_put(PR_FUEL, g_fld[F_FUEL].raw, t);
     /* motion values are live while any fast field keeps changing (they jitter even at a standstill
      * with the engine running); frozen values, e.g. engine off, show as no value */
     live = 0;
@@ -1263,6 +1350,7 @@ int main(int argc, char **argv)
             save_state();
             if (g_page_report[0]) logf_("page last %s", g_page_report);
             acc_report("lon", &g_acc_lon); acc_report("lat", &g_acc_lat);   /* what the drive taught */
+            probe_report();
         }
         was_open = any_open;
         /* sampled while a page is open, and without one once the boot is over: the TRACE history and

@@ -304,7 +304,7 @@ def dbus_voltage_test(exe, tmp):
         gear(0); time.sleep(0.15); rpm(3800); time.sleep(0.15); rpm(3500); time.sleep(0.1)
         gear(3); time.sleep(0.3); rpm(4500)              # later than 150 ms after the gear: not the blip
         j = wait_for(ws, lambda j: 'ds' in j, 2)
-        check(j is not None and j['ds'][1:] == [4, 3, 3065, 3800] and abs(j['ds'][0] * 100 - j['t']) < 1000,
+        check(j is not None and len(j['ds']) == 1 and j['ds'][0][1:] == [4, 3, 3065, 3800] and abs(j['ds'][0][0] * 100 - j['t']) < 1000,
               f'downshift 4->3 announced once in a frame: [slot, from, to, need 3065, peak 3800] ({j and j.get("ds")})')
         time.sleep(0.4)
         check(re.search(r'downshift 4->3 v=60\.0 need=3065 peak=3800 diff=\+735 peak_at_gear=3800 pre=3500', open(log).read()) is not None,
@@ -323,6 +323,18 @@ def dbus_voltage_test(exe, tmp):
         # no valid rpm through the shift: logged, nothing shown
         gear(3); time.sleep(0.2); rpm(14000); time.sleep(0.2); gear(2); time.sleep(0.4)
         check('downshift 3->2 v=60.0: no rpm, not shown' in open(log).read(), 'a downshift without any rpm sample is not shown')
+        # 3 -> 2 -> 1 sent back to back (both between two ticks): each change is handled as it arrives
+        rpm(3500); time.sleep(0.2); gear(3); time.sleep(0.2)
+        ws.latest()                                     # skip what is queued
+        gear(2); gear(1)
+        got, t_end = [], time.time() + 0.8
+        while time.time() < t_end:                      # every frame (frames come every 50 ms)
+            jj = ws.json()
+            if jj and jj.get('ds'): got += [tuple(e[1:3]) for e in jj['ds']]
+        check(got == [(3, 2), (2, 1)], f'both reach the open page in frames, once each ({got})')
+        lg = open(log).read()
+        check(lg.count('downshift 3->2 v=60.0 need=4504') == 2 and lg.count('downshift 2->1 v=60.0 need=7661') == 2,
+              'two gear notifications between ticks: both downshifts kept')
         rpm(3450); time.sleep(0.2); gear(3); time.sleep(0.2)
         # slip study: every wheel message is a row; spin, rear left-right, lock and lamp changes are
         # written as events (1 s before to 1 s after) to <log>.slip, the cruising noise to the log

@@ -538,9 +538,9 @@ a { color: var(--accent); }
     var pkb = null; d.brk.forEach(function (b) { if (b !== null && (pkb === null || b > pkb)) pkb = b; });
     s += t(660, 80, "RPM", 15, C.dim) + t(776, 126, fmt(lr === null ? null : Math.round(lr / 50) * 50, 0), 34, col(lr), "end", 700);
     s += t(660, 196, "DOWNSHIFT", 15, C.dim);
-    if (last) s += t(660, 238, last.from + "→" + last.to, 30, C.ink, "start", 700) +
-      t(776, 238, (last.diff > 0 ? "+" : "−") + Math.abs(last.diff), 26, Math.abs(last.diff) <= 100 ? C.ok : C.warn, "end", 700) + t(776, 260, "rpm vs need", 12, C.dim, "end");
-    else s += t(660, 238, "--", 30, C.dim, "start", 700);
+    if (last) s += t(660, 232, last.from + "→" + last.to, 26, C.ink, "start", 700) + t(776, 232, "vs need", 12, C.dim, "end") +
+      t(776, 266, (last.diff > 0 ? "+" : "−") + Math.abs(last.diff), 26, Math.abs(last.diff) <= 100 ? C.ok : C.warn, "end", 700);
+    else s += t(660, 232, "--", 26, C.dim, "start", 700);
     [{ y: 314, l: "THROTTLE", v: fmt(lt, 0, " %"), c: C.thr, raw: lt }, { y: 360, l: "BRAKE", v: fmt(lb, 0, " bar"), c: C.crit, raw: lb },
      { y: 406, l: "PEAK", v: fmt(pkb, 0, " bar"), c: C.dim, raw: pkb, hot: pkb !== null && pkb > 100 }].forEach(function (r) {
       s += rect(660, r.y - 33, 4, 11, r.c) + t(669, r.y - 23, r.l, 12, C.dim) + t(776, r.y, r.v, 22, r.hot ? C.crit : col(r.raw), "end", 700);

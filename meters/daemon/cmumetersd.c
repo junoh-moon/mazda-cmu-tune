@@ -339,6 +339,7 @@ static void slip_wheels(const int raw[4]);
 static void slip_lamp(int v);
 static void slip_gap(void);
 static void slip_lamp_unknown(void);
+static void ds_gear(int eg, uint64_t t);
 
 static void db_close(const char *why)
 {
@@ -346,6 +347,7 @@ static void db_close(const char *why)
     g_db_fd = -1; g_db_running = 0; g_db_rxn = 0;
     g_db_next_try = now_ms() + 5000;
     g_ecu_gear = -1;   /* sent on change only: unknown until the next connection asks */
+    ds_gear(-1, now_ms());
     slip_gap();
     slip_lamp_unknown();
 }
@@ -506,6 +508,7 @@ static long db_message(void)
     } else if (((type == 4 && !strcmp(member, "GearPosNotification") && !strcmp(iface, "com.jci.vbs.bcm")) ||
                 (type == 2 && reply && reply == g_gear_serial)) && !strcmp(sig, "y") && blen >= 1) {
         g_ecu_gear = p[hend];
+        ds_gear(g_ecu_gear, now_ms());   /* every change on its own, not only the one a tick sees */
     } else if (type == 4 && !strcmp(member, "DrvSlipCtlLamp_D_Rq") && !strcmp(iface, "com.jci.vbs.vwm") && !strcmp(sig, "y") && blen >= 1) {
         slip_lamp(p[hend]);
     } else if (type == 3 && reply && reply == g_gear_serial) {
@@ -819,9 +822,11 @@ static void tr_put(uint64_t t, int have_thr, double thr, int have_brk, double br
 #define DS_POST_MS 150
 typedef struct { uint64_t slot; int from, to, need, peak; } ds_t;
 static ds_t g_ds[DS_MAX];
-static int g_ds_n, g_ds_i, g_ds_new = -1;   /* ring of the newest; g_ds_new: announce in the next frame */
+static int g_ds_n, g_ds_i, g_ds_unsent;   /* ring of the newest; g_ds_unsent: the newest not yet in a frame */
 static int g_ds_gear, g_ds_prev = -1, g_ds_track, g_ds_pending, g_ds_from, g_ds_to, g_ds_seen;   /* seen: a valid rpm */
 static double g_ds_peak, g_ds_pre, g_ds_need, g_ds_peak_arr, g_ds_kmh;
+static double g_ds_now_rpm, g_ds_now_kmh;   /* the latest sample (a gear change between ticks uses it) */
+static int g_ds_now_have_rpm, g_ds_now_have_kmh;
 static uint64_t g_ds_at;
 
 static void ds_finish(void)
@@ -834,36 +839,44 @@ static void ds_finish(void)
     }
     e->slot = g_ds_at / TR_SLOT_MS; e->from = g_ds_from; e->to = g_ds_to;
     e->need = (int)(g_ds_need + 0.5); e->peak = (int)(g_ds_peak + 0.5);
-    g_ds_new = g_ds_i; g_ds_i = (g_ds_i + 1) % DS_MAX;
+    g_ds_i = (g_ds_i + 1) % DS_MAX;
     if (g_ds_n < DS_MAX) g_ds_n++;
+    if (g_ds_unsent < DS_MAX) g_ds_unsent++;
     logf_("downshift %d->%d v=%.1f need=%d peak=%d diff=%+d peak_at_gear=%.0f pre=%.0f", e->from, e->to, g_ds_kmh,
           e->need, e->peak, e->peak - e->need, g_ds_peak_arr, g_ds_pre);
     g_ds_pending = 0; g_ds_track = 0;
 }
 
+/* a gear notification (called as each one arrives, with the latest rpm and speed sample) */
+static void ds_gear(int eg, uint64_t t)
+{
+    int have_rpm = g_ds_now_have_rpm, have_kmh = g_ds_now_have_kmh;
+    double rpm = g_ds_now_rpm, kmh = g_ds_now_kmh;
+    if (eg == g_ds_prev) return;
+    if (g_ds_pending) ds_finish();   /* the next shift came within the window: the first one ends here */
+    if (g_ds_gear && eg != g_ds_gear && !g_ds_track) {   /* the old gear was left: watch the rpm */
+        g_ds_track = 1; g_ds_peak = g_ds_pre = have_rpm ? rpm : 0; g_ds_seen = have_rpm;
+    }
+    if (eg >= 1 && eg <= 6) {
+        if (g_ds_gear && eg < g_ds_gear && g_ds_track && have_kmh && kmh > 5) {
+            if (have_rpm) { if (!g_ds_seen || rpm > g_ds_peak) g_ds_peak = rpm; g_ds_seen = 1; }   /* the sample at the new gear */
+            g_ds_pending = 1; g_ds_at = t; g_ds_from = g_ds_gear; g_ds_to = eg; g_ds_kmh = kmh;
+            g_ds_need = kmh * g_k_rpm_per_kmh * GEAR_RATIO[eg - 1];
+            g_ds_peak_arr = g_ds_peak;
+        }
+        if (!g_ds_pending) g_ds_track = 0;
+        g_ds_gear = eg;
+    } else if (eg != 0) {   /* reverse or not known: start again */
+        g_ds_gear = 0; g_ds_track = 0; g_ds_pending = 0;
+    }
+    g_ds_prev = eg;
+}
+
+/* every sampling tick: the rpm while a downshift is watched, and its end */
 static void ds_step(uint64_t t, int have_rpm, double rpm, int have_kmh, double kmh)
 {
-    int eg = g_ecu_gear;
+    g_ds_now_have_rpm = have_rpm; g_ds_now_rpm = rpm; g_ds_now_have_kmh = have_kmh; g_ds_now_kmh = kmh;
     if (g_ds_pending && t - g_ds_at > DS_POST_MS) ds_finish();   /* a late tick: its sample is past the window */
-    if (eg != g_ds_prev) {
-        if (g_ds_pending) ds_finish();   /* the next shift came within the window: the first one ends here */
-        if (g_ds_gear && eg != g_ds_gear && !g_ds_track) {   /* the old gear was left: watch the rpm */
-            g_ds_track = 1; g_ds_peak = g_ds_pre = have_rpm ? rpm : 0; g_ds_seen = have_rpm;
-        }
-        if (eg >= 1 && eg <= 6) {
-            if (g_ds_gear && eg < g_ds_gear && g_ds_track && !g_ds_pending && have_kmh && kmh > 5) {
-                if (have_rpm) { g_ds_seen = 1; if (rpm > g_ds_peak) g_ds_peak = rpm; }   /* the sample at the new gear counts */
-                g_ds_pending = 1; g_ds_at = t; g_ds_from = g_ds_gear; g_ds_to = eg; g_ds_kmh = kmh;
-                g_ds_need = kmh * g_k_rpm_per_kmh * GEAR_RATIO[eg - 1];
-                g_ds_peak_arr = g_ds_peak;
-            }
-            if (!g_ds_pending) g_ds_track = 0;
-            g_ds_gear = eg;
-        } else if (eg != 0) {   /* reverse or not known: start again */
-            g_ds_gear = 0; g_ds_track = 0; g_ds_pending = 0;
-        }
-        g_ds_prev = eg;
-    }
     if ((g_ds_track || g_ds_pending) && have_rpm) {
         if (!g_ds_seen || rpm > g_ds_peak) g_ds_peak = rpm;
         g_ds_seen = 1;
@@ -871,16 +884,17 @@ static void ds_step(uint64_t t, int have_rpm, double rpm, int have_kmh, double k
     if (g_ds_pending && t - g_ds_at >= DS_POST_MS) ds_finish();
 }
 
-/* the downshifts still inside the history, oldest first: [slot,from,to,need,peak],... */
-static size_t ds_list(char *buf, size_t cap, int only)
+/* downshifts, oldest first: [slot,from,to,need,peak],... The newest `newest` of them, or (newest < 0)
+ * all still inside the history */
+static size_t ds_list(char *buf, size_t cap, int newest)
 {
     size_t n = 0;
     int k;
     for (k = 0; k < g_ds_n; k++) {
         int i = (g_ds_i - g_ds_n + k + DS_MAX) % DS_MAX, w;
         const ds_t *e = &g_ds[i];
-        if (only >= 0 && i != only) continue;
-        if (only < 0 && e->slot + TR_N <= g_tr_slot) continue;
+        if (newest >= 0 && k < g_ds_n - newest) continue;
+        if (newest < 0 && e->slot + TR_N <= g_tr_slot) continue;
         w = snprintf(buf + n, cap - n, "%s[%llu,%d,%d,%d,%d]", n ? "," : "", (unsigned long long)e->slot, e->from, e->to, e->need, e->peak);
         if (w <= 0 || (size_t)w >= cap - n) break;
         n += (size_t)w;
@@ -1269,11 +1283,13 @@ static int build_frame(char *buf, size_t cap, uint64_t t)
         NUM(have_brk, "%.1f", brk, sbr);
         char svo[24];
         NUM(g_volt_at && t - g_volt_at < VOLT_STALE_MS, "%.2f", g_volt, svo);   /* from VBS over D-Bus */
-        char sds[64] = "";
-        if (g_ds_new >= 0) {   /* a downshift that just finished: announced once, then in the history */
-            memcpy(sds, ",\"ds\":", 6);
-            ds_list(sds + 6, sizeof sds - 6, g_ds_new);
-            g_ds_new = -1;
+        char sds[DS_MAX * 48 + 16] = "";
+        if (g_ds_unsent > 0) {   /* downshifts finished since the last frame: announced once, then in the history */
+            size_t m;
+            memcpy(sds, ",\"ds\":[", 7);
+            m = 7 + ds_list(sds + 7, sizeof sds - 9, g_ds_unsent);
+            sds[m] = ']'; sds[m + 1] = 0;
+            g_ds_unsent = 0;
         }
         n = snprintf(buf, cap,
                      "{\"t\":%llu,\"smdb\":%d,\"live\":%d,\"v\":%s,\"rpm\":%s,\"gear\":%s,\"ay\":%s,\"ax\":%s,"
@@ -1683,7 +1699,7 @@ int main(int argc, char **argv)
         for (i = 0; i < MAX_CLIENTS; i++)
             if (g_cl[i].fd >= 0 && !g_cl[i].open && t >= g_cl[i].since + HANDSHAKE_MS) cl_close(&g_cl[i], "handshake timeout");
         if (sampling && next_tick && t >= next_tick) {
-            char frame[512];
+            char frame[512 + DS_MAX * 48];
             int n = build_frame(any_open ? frame : NULL, sizeof frame, t);
             for (i = 0; i < MAX_CLIENTS; i++)
                 if (g_cl[i].fd >= 0 && g_cl[i].open && n > 0) cl_send_frame(&g_cl[i], 1, frame, (size_t)n);

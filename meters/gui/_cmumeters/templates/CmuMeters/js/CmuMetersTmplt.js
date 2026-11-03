@@ -103,7 +103,7 @@ CmuMetersModel.prototype.onMessage = function (text)
     if (typeof d.t === "number" && isFinite(d.t)) {
         this._trPut(Math.floor(d.t / CMUMETERS.TRACE_SLOT_MS), cmuNum(d.thr), cmuNum(d.brk), d.live ? cmuNum(d.rpm) : null);
     }
-    if (d.ds) { this._dsAdd(d.ds); }
+    if (d.ds && d.ds.length) { for (i = 0; i < d.ds.length; i++) { this._dsAdd(d.ds[i]); } }   // [[slot,from,to,need,peak],...]
     return true;
 };
 
@@ -979,11 +979,12 @@ CmuMetersTmplt.prototype._drawTrace = function ()
     this._text(660, 196, "DOWNSHIFT", 15, C.dim);
     if (last && last.slot > end - sec * 1000 / CMUMETERS.TRACE_SLOT_MS && last.slot <= end) {
         var diff = last.peak - last.need;
-        this._text(660, 238, last.from + "\u2192" + last.to, 30, C.ink, "left", true);
-        this._text(776, 238, (diff > 0 ? "+" : (diff < 0 ? "\u2212" : "")) + Math.abs(diff), 26, Math.abs(diff) <= CMUMETERS.DS_OK_RPM ? C.ok : C.warn, "right", true);
-        this._text(776, 260, "rpm vs need", 12, C.dim, "right");
+        // two lines: the gears (and what the number means), then the difference on its own
+        this._text(660, 232, last.from + "\u2192" + last.to, 26, C.ink, "left", true);
+        this._text(776, 232, "vs need", 12, C.dim, "right");
+        this._text(776, 266, (diff > 0 ? "+" : (diff < 0 ? "\u2212" : "")) + Math.abs(diff), 26, Math.abs(diff) <= CMUMETERS.DS_OK_RPM ? C.ok : C.warn, "right", true);
     } else {
-        this._text(660, 238, "--", 30, C.dim, "left", true);
+        this._text(660, 232, "--", 26, C.dim, "left", true);
     }
     var pk = this._trPeak === undefined ? null : this._trPeak;
     var rows = [[314, "THROTTLE", cmuFmt(d.thr, 0, " %"), C.thr, d.thr === null || d.thr === undefined ? C.dim : C.ink],

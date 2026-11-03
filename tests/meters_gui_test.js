@@ -296,14 +296,14 @@ function el() {
     check(t.model.traceTail(1).rpm[0] === 50 * hr[H - 1] && t.model.tr.ds.length === 2, 'history rpm (x 50) and two downshifts loaded');
     advance(40);
     check(calls.fillText.indexOf('DOWNSHIFT') >= 0 && calls.fillText.indexOf('4\u21923') >= 0 && calls.fillText.indexOf('\u2212120') >= 0 &&
-          calls.fillText.indexOf('rpm vs need') >= 0, 'DOWNSHIFT: the last one, 4->3, blip 120 rpm short');
+          calls.fillText.indexOf('vs need') >= 0, 'DOWNSHIFT: the last one, 4->3, blip 120 rpm short');
     check(calls.fillText.indexOf('5\u21924') < 0 && calls.fillText.indexOf('+150') < 0,
           'two downshifts 3 slots apart: only the newest gets its numbers on the graph');
     check(calls.fillRect.filter((r) => r[2] === 36 && r[3] === 3).length === 2, 'both get the amber needed-rpm bar');
     check(calls.fillText.indexOf('THROTTLE') >= 0 && calls.fillText.indexOf('BRAKE') >= 0 && calls.fillText.indexOf('PEAK') >= 0 &&
           calls.fillText.indexOf('RPM') >= 0, 'right panel: RPM, DOWNSHIFT, THROTTLE, BRAKE, PEAK');
-    feed(Object.assign({}, full, { t: (s2 + 1) * 100, ds: [s2 - 27, 4, 3, 4000, 3880] }));
-    feed(Object.assign({}, full, { t: (s2 + 1) * 100 + 50, ds: [s2 + 1, 3, 2, 5000, 5060] }));
+    feed(Object.assign({}, full, { t: (s2 + 1) * 100, ds: [[s2 - 27, 4, 3, 4000, 3880]] }));
+    feed(Object.assign({}, full, { t: (s2 + 1) * 100 + 50, ds: [[s2 + 1, 3, 2, 5000, 5060]] }));
     check(t.model.tr.ds.length === 3 && t.model.tr.ds[2].to === 2, 'a frame adds a downshift once (a repeat is ignored)');
     calls.fillText.length = 0; advance(40);
     check(calls.fillText.indexOf('3\u21922') >= 0 && calls.fillText.indexOf('+60') >= 0, 'DOWNSHIFT 3->2, +60: within 100 rpm');

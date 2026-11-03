@@ -286,6 +286,39 @@ function el() {
         'no data for 2 s: "now" moves on, the last 2 s are a gap');
   calls.fillText.length = 0; advance(40);
   check(calls.errors === 0 && calls.fillText.indexOf('PEAK') >= 0, 'TRACE still draws while the data is stopped');
+  // RPM lane and downshifts: the history brings rpm (rpm / 50) and the downshifts; the newest label wins
+  {
+    const s2 = slot0 + 80, hr = [];
+    for (let i = 0; i < H; i++) hr.push(i < 500 ? null : 70 + (i % 10));   // 3500-3950 rpm
+    calls.fillText.length = 0; calls.fillRect.length = 0;
+    feed({ hist: 1, slot: s2, ms: 100, thr: hthr.map(hx).join(''), brk: hbrk.map(hx).join(''), rpm: hr.map(hx).join(''),
+           ds: [[s2 - 30, 5, 4, 3000, 3150], [s2 - 27, 4, 3, 4000, 3880]] });
+    check(t.model.traceTail(1).rpm[0] === 50 * hr[H - 1] && t.model.tr.ds.length === 2, 'history rpm (x 50) and two downshifts loaded');
+    advance(40);
+    check(calls.fillText.indexOf('DOWNSHIFT') >= 0 && calls.fillText.indexOf('4\u21923') >= 0 && calls.fillText.indexOf('\u2212120') >= 0 &&
+          calls.fillText.indexOf('rpm vs need') >= 0, 'DOWNSHIFT: the last one, 4->3, blip 120 rpm short');
+    check(calls.fillText.indexOf('5\u21924') < 0 && calls.fillText.indexOf('+150') < 0,
+          'two downshifts 3 slots apart: only the newest gets its numbers on the graph');
+    check(calls.fillRect.filter((r) => r[2] === 36 && r[3] === 3).length === 2, 'both get the amber needed-rpm bar');
+    check(calls.fillText.indexOf('THROTTLE') >= 0 && calls.fillText.indexOf('BRAKE') >= 0 && calls.fillText.indexOf('PEAK') >= 0 &&
+          calls.fillText.indexOf('RPM') >= 0, 'right panel: RPM, DOWNSHIFT, THROTTLE, BRAKE, PEAK');
+    feed(Object.assign({}, full, { t: (s2 + 1) * 100, ds: [s2 - 27, 4, 3, 4000, 3880] }));
+    feed(Object.assign({}, full, { t: (s2 + 1) * 100 + 50, ds: [s2 + 1, 3, 2, 5000, 5060] }));
+    check(t.model.tr.ds.length === 3 && t.model.tr.ds[2].to === 2, 'a frame adds a downshift once (a repeat is ignored)');
+    calls.fillText.length = 0; advance(40);
+    check(calls.fillText.indexOf('3\u21922') >= 0 && calls.fillText.indexOf('+60') >= 0, 'DOWNSHIFT 3->2, +60: within 100 rpm');
+    check(t.model.onMessage(JSON.stringify({ hist: 1, slot: s2 + 90, thr: hthr.map(hx).join(''), brk: hbrk.map(hx).join(''), rpm: 'ff' })) === false,
+          'a history with a short rpm string is ignored');
+    const R = new (vm.runInContext('CmuMetersModel', ctx))(() => clock);
+    R._trPut(100, 10, 0, 3000); R._trPut(100, 12, 0, 2500); R._trPut(101, 12, 0, 2600);
+    check(R.traceTail(2, 101).rpm[0] === 3000 && R.traceTail(2, 101).rpm[1] === 2600 && R.traceTail(2, 101).thr[0] === 12,
+          'rpm keeps the highest sample of a slot (a blip top), pedals the latest');
+    calls.fillText.length = 0; advance(40);
+    check(calls.errors === 0, 'TRACE with rpm and downshifts draws only finite numbers');
+    advance(11000); calls.fillText.length = 0; advance(40);
+    check(calls.fillText.indexOf('3\u21922') < 0 && calls.fillText.indexOf('DOWNSHIFT') >= 0,
+          'the downshift readout goes with its mark when it leaves the 10 s window (data stopped too)');
+  }
   // a page opened in the first minute after boot: the slot is the boot clock, below 600
   const M = vm.runInContext('CmuMetersModel', ctx), early = new M(() => clock);
   const eh = [], eb = [];
@@ -372,8 +405,14 @@ function el() {
   live(1000, { shift: 7000, shon: 1, beep: 1 }); advance(3100); live(1000, { shift: 7000, shon: 1, beep: 1 });
   const mx = 24 + 7000 / 8000 * 752, x3 = 24 + 3000 / 8000 * 752;
   L.mousedown({ clientX: mx, clientY: 90 }); L.mousemove({ clientX: (mx + x3) / 2, clientY: 92 });
-  L.mousemove({ clientX: x3 + 3, clientY: 95 }); L.mouseup({ clientX: x3 + 3, clientY: 95 });
+  L.mousemove({ clientX: x3 + 3, clientY: 95 });
+  calls.fillText.length = 0; advance(40);
+  check(calls.fillText.indexOf('SHIFT BEEP') >= 0 && calls.fillText.indexOf('3,000') >= 0 && calls.fillText.indexOf('RPM') < 0,
+        'while dragging, the value takes the rpm readout\'s place (nothing drawn over THROTTLE)');
+  L.mouseup({ clientX: x3 + 3, clientY: 95 });
   check(ws.sent[ws.sent.length - 1] === '{"set":1,"shift":3000}' && t.model.cfg.shift === 3000, 'drag the mark to 3,000 -> saved');
+  calls.fillText.length = 0; advance(40);
+  check(calls.fillText.indexOf('RPM') >= 0 && calls.fillText.indexOf('SHIFT BEEP') < 0, 'released: the rpm readout is back');
   check(vm.runInContext('CMUMETERS.page', ctx) === 1, 'dragging the mark does not swipe the page');
   live(1000, { shift: 7000 }); advance(50);
   check(t.model.cfg.shift === 3000, 'the local change wins over an old echo for a while');

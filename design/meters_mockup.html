@@ -127,7 +127,7 @@ a { color: var(--accent); }
   <p class="cap">설정 창. −/+ 또는 노브로 100 rpm씩, <code>SHIFT BEEP</code>로 켜기·끄기, <code>RPM SCALE</code>로 눈금 방식. 창 밖 탭, 노브 누르기, BACK으로 닫힙니다.</p>
   <div class="two">
     <div><div class="screen"><svg id="s-drag" viewBox="0 0 800 480" role="img" aria-label="▼를 끌어 7,200 rpm으로 옮기는 중"></svg></div>
-      <p class="cap">▼ 끌기. 100 rpm 단위로 따라오고 끄는 동안 값이 크게 보입니다. 손을 떼면 저장. 끄는 동안 눈금 방식은 바뀌지 않습니다.</p></div>
+      <p class="cap">▼ 끌기. 100 rpm 단위로 따라오고, 끄는 동안 왼쪽 RPM 자리에 SHIFT BEEP 값이 크게 보입니다(0.7.3: 예전에는 THROTTLE 막대 위에 겹쳐 그려졌음). 손을 떼면 저장. 끄는 동안 눈금 방식은 바뀌지 않습니다.</p></div>
     <div><div class="screen"><svg id="s-beepoff" viewBox="0 0 800 480" role="img" aria-label="노브 1초 누르기로 변속 알림 끔"></svg></div>
       <p class="cap">노브 1초 누르기로 끈 직후. ▼ 표시가 사라집니다.</p></div>
   </div>
@@ -395,7 +395,8 @@ a { color: var(--accent); }
     for (k in p || {}) o[k] = p[k];
     var s = bg() + title("ENGINE") + coolChip(o.chip) + rpmBar(56, 64, o.rpm, 40, o.track) + rpmScale(122, o.track) +
       (o.track ? t(112, 36, "TRACK", 12, C.dim) : "") + (o.shift ? shiftMark(56, 64, o.shift, o.track) : "") +
-      t(24, 200, "RPM", 15, C.dim) + t(24, 250, fmt(o.rpm === null ? null : Math.round(o.rpm / 50) * 50, 0), 48, col(o.rpm), "start", 700) +
+      (o.drag ? t(24, 200, "SHIFT BEEP", 15, C.dim) + t(24, 250, fmt(o.shift, 0), 48, C.ink, "start", 700)
+              : t(24, 200, "RPM", 15, C.dim) + t(24, 250, fmt(o.rpm === null ? null : Math.round(o.rpm / 50) * 50, 0), 48, col(o.rpm), "start", 700)) +
       t(270, 390, o.gear || "-", 220, col(o.gear), "middle", 700) + t(270, 420, "GEAR", 15, C.dim, "middle") +
       t(470, 182, "THROTTLE", 15, C.dim) + t(770, 182, fmt(o.thr, 0, " %"), 15, C.ink, "end") + hbar(470, 190, 300, 22, o.thr === null ? null : o.thr / 100, C.thr) +
       t(470, 240, "BRAKE", 15, C.dim) + t(770, 240, fmt(o.brk, 0, " bar"), 15, C.ink, "end") + hbar(470, 248, 300, 22, o.brk === null ? null : o.brk / 100, C.crit) +
@@ -403,8 +404,7 @@ a { color: var(--accent); }
       t(640, 312, "INTAKE", 15, C.dim) + t(640, 348, fmt(o.it, 0, " °C"), 36, col(o.it), "start", 700) +
       t(470, 392, "SPEED", 15, C.dim) + t(470, 428, fmt(o.v, 0), 36, col(o.v), "start", 700) +
       t(640, 392, "COOLANT", 15, C.dim) + t(640, 428, fmt(o.ct, 0, " °C"), 36, col(o.ct), "start", 700) + chrome("ENGINE");
-    if (o.drag) s += t(Math.max(80, Math.min(720, rpmX(o.shift, o.track))).toFixed(1), 190, fmt(o.shift, 0, " rpm"), 28, C.ink, "middle", 700) +
-      '<circle cx="' + rpmX(o.shift, o.track).toFixed(1) + '" cy="86" r="30" fill="none" stroke="' + C.dim + '" stroke-width="2" stroke-dasharray="5 5"/>';   // the finger (not drawn in the car)
+    if (o.drag) s += '<circle cx="' + rpmX(o.shift, o.track).toFixed(1) + '" cy="86" r="30" fill="none" stroke="' + C.dim + '" stroke-width="2" stroke-dasharray="5 5"/>';   // the finger (not drawn in the car)
     return s;
   }
   function panel(shift, scale) {   // as _drawPanel (CMU_PANEL), over a dimmed ENGINE

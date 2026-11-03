@@ -294,6 +294,36 @@ def dbus_voltage_test(exe, tmp):
         j = wait_for(ws, lambda j: j['volt'] is not None and abs(j['volt'] - 12.75) < 1e-9, 8)
         check(j and abs(j['volt'] - 12.75) < 1e-9, f'query answered by VBS: raw 51 -> 12.75 V ({j and j["volt"]})')
         check(fv.calls >= 1, f'VBS saw the query ({fv.calls} calls)')
+        # TRACE downshifts from the car's gear: 3 -> 4 (up: nothing), 4 -> 0 -> 3 with a blip at 60 km/h.
+        # need = 60 x 25.1 x 2.035 = 3065; peak = the highest rpm from leaving 4th to 150 ms after 3rd
+        def rpm(r):
+            ddb.vals['EngineSpeed'] = r // 2; ddb.vals['BrakePressure'] = 152 + (ddb.vals['BrakePressure'] == 152); ddb.write()
+        def gear(g):
+            fv.send(4, '/com/jci/vbs/bcm', 'com.jci.vbs.bcm', 'GearPosNotification', None, 'y', bytes([g]))
+        rpm(3500); time.sleep(0.2); gear(4); time.sleep(0.3)
+        gear(0); time.sleep(0.15); rpm(3800); time.sleep(0.15); rpm(3500); time.sleep(0.1)
+        gear(3); time.sleep(0.3); rpm(4500)              # later than 150 ms after the gear: not the blip
+        j = wait_for(ws, lambda j: 'ds' in j, 2)
+        check(j is not None and j['ds'][1:] == [4, 3, 3065, 3800] and abs(j['ds'][0] * 100 - j['t']) < 1000,
+              f'downshift 4->3 announced once in a frame: [slot, from, to, need 3065, peak 3800] ({j and j.get("ds")})')
+        time.sleep(0.4)
+        check(re.search(r'downshift 4->3 v=60\.0 need=3065 peak=3800 diff=\+735 peak_at_gear=3800 pre=3500', open(log).read()) is not None,
+              'downshift logged with the peak at the gear and the rpm before')
+        check('downshift 3->4' not in open(log).read(), 'upshift: no mark')
+        wh = Ws(port, key='RRRRRRRRRRRRRRRRRRRRRR==')
+        h = wh.json(hist=True)
+        rp = [int(h['rpm'][i:i + 2], 16) for i in range(0, 1200, 2)] if h and len(h.get('rpm', '')) == 1200 else []
+        check(rp and 76 in rp and 90 in rp and len(h.get('ds', [])) == 1 and h['ds'][0][1:] == [4, 3, 3065, 3800],
+              f'history: rpm per slot as rpm/50 (blip 3800 -> 76, 4500 -> 90) and the downshift ({h and h.get("ds")})')
+        wh.s.close()
+        # two downshifts 60 ms apart: both kept (the first ends when the second comes)
+        rpm(3500); time.sleep(0.2); gear(2); time.sleep(0.06); gear(1); time.sleep(0.4)
+        lg = open(log).read()
+        check('downshift 3->2 v=60.0 need=4504' in lg and 'downshift 2->1 v=60.0 need=7661' in lg, 'quick 3->2->1: both downshifts kept')
+        # no valid rpm through the shift: logged, nothing shown
+        gear(3); time.sleep(0.2); rpm(14000); time.sleep(0.2); gear(2); time.sleep(0.4)
+        check('downshift 3->2 v=60.0: no rpm, not shown' in open(log).read(), 'a downshift without any rpm sample is not shown')
+        rpm(3450); time.sleep(0.2); gear(3); time.sleep(0.2)
         # slip study: every wheel message is a row; spin, rear left-right, lock and lamp changes are
         # written as events (1 s before to 1 s after) to <log>.slip, the cruising noise to the log
         def rows(ws4, n, vbs=None):

@@ -49,7 +49,7 @@
 
 #define MAX_CLIENTS 3
 #define RX_MAX 2048
-#define TX_MAX 8192        /* fits the TRACE history message (about 2.5 KB) and frames behind it */
+#define TX_MAX 8192        /* fits the TRACE history message (about 3.7 KB) and frames behind it */
 #define LOG_MAX_BYTES 65536
 
 /* ---------- small utilities ---------- */
@@ -761,41 +761,136 @@ static int gear_from(double kmh, double rpm, int learn)
 }
 
 /* Build the JSON for one tick into buf; returns its length. */
-/* ---------- pedal history for the TRACE page ----------
- * The last TR_N slots of 100 ms (60 s) of throttle (0-100 %) and brake (0-254 bar, whole units),
- * kept in memory while the daemon runs so the graph survives page changes and reopening Meters.
+/* ---------- history for the TRACE page ----------
+ * The last TR_N slots of 100 ms (60 s) of throttle (0-100 %), brake (0-254 bar, whole units) and
+ * rpm (the highest sample in the slot, so a short blip keeps its top; one byte = rpm / 50, up to
+ * 12,700), kept in memory while the daemon runs so the graph survives page changes and reopening.
  * Sampled while a page is open and, after the boot delay (--idle-after-ms), without one; TR_NONE
  * marks slots without a value. A new page gets the whole history once, right after its handshake. */
 #define TR_N 600
 #define TR_SLOT_MS 100
 #define TR_NONE 255
 #define TR_FILL_MS 300            /* skipped slots up to this gap take the new value, longer gaps stay empty */
-static unsigned char g_tr_thr[TR_N], g_tr_brk[TR_N];
+static unsigned char g_tr_thr[TR_N], g_tr_brk[TR_N], g_tr_rpm[TR_N];
 static uint64_t g_tr_slot;        /* newest slot written (t / TR_SLOT_MS); 0 = none yet */
 
-static void tr_init(void) { memset(g_tr_thr, TR_NONE, sizeof g_tr_thr); memset(g_tr_brk, TR_NONE, sizeof g_tr_brk); g_tr_slot = 0; }
+static void tr_init(void)
+{
+    memset(g_tr_thr, TR_NONE, sizeof g_tr_thr); memset(g_tr_brk, TR_NONE, sizeof g_tr_brk); memset(g_tr_rpm, TR_NONE, sizeof g_tr_rpm);
+    g_tr_slot = 0;
+}
 
-static void tr_put(uint64_t t, int have_thr, double thr, int have_brk, double brk)
+static void tr_put(uint64_t t, int have_thr, double thr, int have_brk, double brk, int have_rpm, double rpm)
 {
     uint64_t slot = t / TR_SLOT_MS, k;
-    unsigned char a = TR_NONE, b = TR_NONE;
+    unsigned char a = TR_NONE, b = TR_NONE, r = TR_NONE;
     if (have_thr) a = (unsigned char)(thr < 0 ? 0 : thr > 100 ? 100 : (int)(thr + 0.5));
     if (have_brk) b = (unsigned char)(brk < 0 ? 0 : brk > 254 ? 254 : (int)(brk + 0.5));
+    if (have_rpm) r = (unsigned char)(rpm < 0 ? 0 : rpm > 254 * 50 ? 254 : (int)(rpm / 50 + 0.5));
     if (g_tr_slot && slot < g_tr_slot) return;   /* the clock is monotonic; never rewrite the past */
+    if (g_tr_slot && slot == g_tr_slot) {        /* a second sample in the slot: rpm keeps the highest */
+        unsigned char o = g_tr_rpm[slot % TR_N];
+        if (o != TR_NONE && (r == TR_NONE || o > r)) r = o;
+    }
     if (g_tr_slot && slot > g_tr_slot + 1) {
         int fill = (slot - g_tr_slot) * TR_SLOT_MS <= TR_FILL_MS;
         for (k = g_tr_slot + 1; k < slot && k < g_tr_slot + 1 + TR_N; k++) {
             g_tr_thr[k % TR_N] = fill ? a : TR_NONE;
             g_tr_brk[k % TR_N] = fill ? b : TR_NONE;
+            g_tr_rpm[k % TR_N] = fill ? r : TR_NONE;
         }
-        if (slot - g_tr_slot > TR_N) { memset(g_tr_thr, TR_NONE, sizeof g_tr_thr); memset(g_tr_brk, TR_NONE, sizeof g_tr_brk); }
+        if (slot - g_tr_slot > TR_N) tr_init();
     }
     g_tr_thr[slot % TR_N] = a;
     g_tr_brk[slot % TR_N] = b;
+    g_tr_rpm[slot % TR_N] = r;
     g_tr_slot = slot;
 }
 
-/* {"hist":1,"slot":S,"thr":"..","brk":".."}: two hex digits per slot, oldest first, ff = none */
+/* ---------- downshifts for the TRACE page ----------
+ * From the car's own gear (page open: D-Bus). A downshift is a new gear (1-6) below the last one;
+ * the way between may pass through 0 (neutral). The blip peak is the highest rpm from the moment
+ * the old gear was left until DS_POST_MS after the new one arrived (the lever is in before the
+ * clutch comes up; later than that the clutch drags the engine to the road speed and the peak
+ * would only show that). The needed rpm is the road speed in the new gear when it arrives: speed
+ * x k_rpm_per_kmh x the gear's ratio. Each one is logged with the peak at arrival as well, so the
+ * window can be checked against the car. Upshifts are not marked. */
+#define DS_MAX 16
+#define DS_POST_MS 150
+typedef struct { uint64_t slot; int from, to, need, peak; } ds_t;
+static ds_t g_ds[DS_MAX];
+static int g_ds_n, g_ds_i, g_ds_new = -1;   /* ring of the newest; g_ds_new: announce in the next frame */
+static int g_ds_gear, g_ds_prev = -1, g_ds_track, g_ds_pending, g_ds_from, g_ds_to, g_ds_seen;   /* seen: a valid rpm */
+static double g_ds_peak, g_ds_pre, g_ds_need, g_ds_peak_arr, g_ds_kmh;
+static uint64_t g_ds_at;
+
+static void ds_finish(void)
+{
+    ds_t *e = &g_ds[g_ds_i];
+    if (!g_ds_seen) {   /* no rpm in the whole window: no numbers to show */
+        logf_("downshift %d->%d v=%.1f: no rpm, not shown", g_ds_from, g_ds_to, g_ds_kmh);
+        g_ds_pending = 0; g_ds_track = 0;
+        return;
+    }
+    e->slot = g_ds_at / TR_SLOT_MS; e->from = g_ds_from; e->to = g_ds_to;
+    e->need = (int)(g_ds_need + 0.5); e->peak = (int)(g_ds_peak + 0.5);
+    g_ds_new = g_ds_i; g_ds_i = (g_ds_i + 1) % DS_MAX;
+    if (g_ds_n < DS_MAX) g_ds_n++;
+    logf_("downshift %d->%d v=%.1f need=%d peak=%d diff=%+d peak_at_gear=%.0f pre=%.0f", e->from, e->to, g_ds_kmh,
+          e->need, e->peak, e->peak - e->need, g_ds_peak_arr, g_ds_pre);
+    g_ds_pending = 0; g_ds_track = 0;
+}
+
+static void ds_step(uint64_t t, int have_rpm, double rpm, int have_kmh, double kmh)
+{
+    int eg = g_ecu_gear;
+    if (g_ds_pending && t - g_ds_at > DS_POST_MS) ds_finish();   /* a late tick: its sample is past the window */
+    if (eg != g_ds_prev) {
+        if (g_ds_pending) ds_finish();   /* the next shift came within the window: the first one ends here */
+        if (g_ds_gear && eg != g_ds_gear && !g_ds_track) {   /* the old gear was left: watch the rpm */
+            g_ds_track = 1; g_ds_peak = g_ds_pre = have_rpm ? rpm : 0; g_ds_seen = have_rpm;
+        }
+        if (eg >= 1 && eg <= 6) {
+            if (g_ds_gear && eg < g_ds_gear && g_ds_track && !g_ds_pending && have_kmh && kmh > 5) {
+                if (have_rpm) { g_ds_seen = 1; if (rpm > g_ds_peak) g_ds_peak = rpm; }   /* the sample at the new gear counts */
+                g_ds_pending = 1; g_ds_at = t; g_ds_from = g_ds_gear; g_ds_to = eg; g_ds_kmh = kmh;
+                g_ds_need = kmh * g_k_rpm_per_kmh * GEAR_RATIO[eg - 1];
+                g_ds_peak_arr = g_ds_peak;
+            }
+            if (!g_ds_pending) g_ds_track = 0;
+            g_ds_gear = eg;
+        } else if (eg != 0) {   /* reverse or not known: start again */
+            g_ds_gear = 0; g_ds_track = 0; g_ds_pending = 0;
+        }
+        g_ds_prev = eg;
+    }
+    if ((g_ds_track || g_ds_pending) && have_rpm) {
+        if (!g_ds_seen || rpm > g_ds_peak) g_ds_peak = rpm;
+        g_ds_seen = 1;
+    }
+    if (g_ds_pending && t - g_ds_at >= DS_POST_MS) ds_finish();
+}
+
+/* the downshifts still inside the history, oldest first: [slot,from,to,need,peak],... */
+static size_t ds_list(char *buf, size_t cap, int only)
+{
+    size_t n = 0;
+    int k;
+    for (k = 0; k < g_ds_n; k++) {
+        int i = (g_ds_i - g_ds_n + k + DS_MAX) % DS_MAX, w;
+        const ds_t *e = &g_ds[i];
+        if (only >= 0 && i != only) continue;
+        if (only < 0 && e->slot + TR_N <= g_tr_slot) continue;
+        w = snprintf(buf + n, cap - n, "%s[%llu,%d,%d,%d,%d]", n ? "," : "", (unsigned long long)e->slot, e->from, e->to, e->need, e->peak);
+        if (w <= 0 || (size_t)w >= cap - n) break;
+        n += (size_t)w;
+    }
+    buf[n] = 0;
+    return n;
+}
+
+/* {"hist":1,"slot":S,"ms":100,"thr":"..","brk":"..","rpm":"..","ds":[[slot,from,to,need,peak],...]}:
+ * two hex digits per slot, oldest first, ff = none; rpm digits are rpm / 50 */
 static int tr_message(char *buf, size_t cap)
 {
     static const char hx[] = "0123456789abcdef";
@@ -805,11 +900,15 @@ static int tr_message(char *buf, size_t cap)
     w = snprintf(buf, cap, "{\"hist\":1,\"slot\":%llu,\"ms\":%d,\"thr\":\"", (unsigned long long)g_tr_slot, TR_SLOT_MS);
     if (w <= 0 || (size_t)w >= cap) return 0;
     n = (size_t)w;
-    if (n + 4 * TR_N + 16 >= cap) return 0;
+    if (n + 6 * TR_N + 64 + DS_MAX * 48 >= cap) return 0;
     for (i = 0; i < TR_N; i++) { unsigned char v = g_tr_thr[(g_tr_slot + 1 + i) % TR_N]; buf[n++] = hx[v >> 4]; buf[n++] = hx[v & 15]; }
     memcpy(buf + n, "\",\"brk\":\"", 9); n += 9;
     for (i = 0; i < TR_N; i++) { unsigned char v = g_tr_brk[(g_tr_slot + 1 + i) % TR_N]; buf[n++] = hx[v >> 4]; buf[n++] = hx[v & 15]; }
-    memcpy(buf + n, "\"}", 2); n += 2;
+    memcpy(buf + n, "\",\"rpm\":\"", 9); n += 9;
+    for (i = 0; i < TR_N; i++) { unsigned char v = g_tr_rpm[(g_tr_slot + 1 + i) % TR_N]; buf[n++] = hx[v >> 4]; buf[n++] = hx[v & 15]; }
+    memcpy(buf + n, "\",\"ds\":[", 8); n += 8;
+    n += ds_list(buf + n, cap - n - 4, -1);
+    memcpy(buf + n, "]}", 2); n += 2;
     return (int)n;
 }
 
@@ -1149,7 +1248,8 @@ static int build_frame(char *buf, size_t cap, uint64_t t)
         else if (eg == 14) gear = -1;
         else if (gear == 0) gear = -2;   /* nothing known */
     }
-    tr_put(t, have_thr, thr, have_brk, brk);
+    tr_put(t, have_thr, thr, have_brk, brk, have_rpm, rpm);
+    ds_step(t, have_rpm, rpm, have_kmh, kmh);
 
     if (!buf) { stats_tick(t, 0); return 0; }   /* no page: sampled for the history and learning only */
 
@@ -1169,11 +1269,17 @@ static int build_frame(char *buf, size_t cap, uint64_t t)
         NUM(have_brk, "%.1f", brk, sbr);
         char svo[24];
         NUM(g_volt_at && t - g_volt_at < VOLT_STALE_MS, "%.2f", g_volt, svo);   /* from VBS over D-Bus */
+        char sds[64] = "";
+        if (g_ds_new >= 0) {   /* a downshift that just finished: announced once, then in the history */
+            memcpy(sds, ",\"ds\":", 6);
+            ds_list(sds + 6, sizeof sds - 6, g_ds_new);
+            g_ds_new = -1;
+        }
         n = snprintf(buf, cap,
                      "{\"t\":%llu,\"smdb\":%d,\"live\":%d,\"v\":%s,\"rpm\":%s,\"gear\":%s,\"ay\":%s,\"ax\":%s,"
-                     "\"thr\":%s,\"brk\":%s,\"ct\":%s,\"it\":%s,\"ot\":%s,\"volt\":%s,\"shift\":%d,\"shon\":%d,\"beep\":%d,\"scale\":%d}",
+                     "\"thr\":%s,\"brk\":%s,\"ct\":%s,\"it\":%s,\"ot\":%s,\"volt\":%s,\"shift\":%d,\"shon\":%d,\"beep\":%d,\"scale\":%d%s}",
                      (unsigned long long)t, g_map != NULL, live, sv, sr, sg, say, sax, sth, sbr, sct, sit, sot, svo,
-                     g_shift_rpm, g_shift_on, g_beep_on, g_scale);
+                     g_shift_rpm, g_shift_on, g_beep_on, g_scale, sds);
     }
 #undef NUM
     stats_tick(t, buf != NULL);
@@ -1305,7 +1411,7 @@ static int handshake(client_t *c)
     }
     logf_("client open");
     {
-        static char hist[4 * TR_N + 128];
+        static char hist[6 * TR_N + 256 + DS_MAX * 48];
         int hn = tr_message(hist, sizeof hist);
         if (hn > 0) cl_send_frame(c, 1, hist, (size_t)hn);
     }

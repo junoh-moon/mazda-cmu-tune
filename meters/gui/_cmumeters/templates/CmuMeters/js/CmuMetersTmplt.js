@@ -24,6 +24,7 @@ var CMUMETERS = {
     TRACE_N: 600, TRACE_SLOT_MS: 100,   // history: 60 s of 100 ms slots (as the daemon)
     TRACE_FILL_MS: 300,          // skipped slots up to this gap take the new value; longer gaps stay empty
     TRACE_WINDOWS: [10, 20, 60],  // seconds shown, chosen by touch or the knob
+    DS_OK_RPM: 100,              // TRACE downshift: blip peak within this of the needed rpm is green
     traceSec: 10,                // kept while the GUI runs, like the page
     TAU_MS: 70,
     SWIPE_PX: 80, SWIPE_MS: 800,  // a page swipe: at least this far, at most this long
@@ -44,7 +45,7 @@ var CMUMETERS = {
     VOLT_LOW: 12.0, VOLT_CRIT: 11.8,   // colour only (cranking dips below these for a moment)
     G_TRAIL_MS: 1500, G_SECTORS: 24,
     C: { bg: "#0b0d0e", ink: "#e8ecea", dim: "#7d8783", line: "#262c2e", cold: "#5aa7e0",
-         warn: "#f0a33a", crit: "#e5483b", thr: "#7fcf8f" },
+         warn: "#f0a33a", crit: "#e5483b", thr: "#7fcf8f", ok: "#8fbf9a" },
     FONT: "Tipperary, Arial, Helvetica, sans-serif",
     page: 0,                   // kept while the GUI runs, so the dashboard reopens on the same page
     pending: null              // shift alert settings not yet sent to the daemon (kept across screens)
@@ -71,10 +72,11 @@ function CmuMetersModel(nowFn)
     this.fired = false;        // beeped; ready again only SHIFT_REARM below the point
     this.lastBeep = 0;
     this.beepPending = false;
-    this.tr = { slot: 0, thr: [], brk: [], ver: 0, at: 0 };   // TRACE history, index slot % TRACE_N; null = none;
-                                                              // at = local time of the newest slot
+    // TRACE history, index slot % TRACE_N; null = none; at = local time of the newest slot;
+    // ds = downshifts [{slot, from, to, need, peak}] oldest first
+    this.tr = { slot: 0, thr: [], brk: [], rpm: [], ds: [], ver: 0, at: 0 };
     var i;
-    for (i = 0; i < CMUMETERS.TRACE_N; i++) { this.tr.thr.push(null); this.tr.brk.push(null); }
+    for (i = 0; i < CMUMETERS.TRACE_N; i++) { this.tr.thr.push(null); this.tr.brk.push(null); this.tr.rpm.push(null); }
     for (i = 0; i < CMUMETERS.G_SECTORS; i++) { this.gmax.push(0); }
 }
 
@@ -99,9 +101,23 @@ CmuMetersModel.prototype.onMessage = function (text)
     }
     this._shiftCheck(typeof d.rpm === "number" && isFinite(d.rpm) && d.live ? d.rpm : null);
     if (typeof d.t === "number" && isFinite(d.t)) {
-        this._trPut(Math.floor(d.t / CMUMETERS.TRACE_SLOT_MS), cmuNum(d.thr), cmuNum(d.brk));
+        this._trPut(Math.floor(d.t / CMUMETERS.TRACE_SLOT_MS), cmuNum(d.thr), cmuNum(d.brk), d.live ? cmuNum(d.rpm) : null);
     }
+    if (d.ds) { this._dsAdd(d.ds); }
     return true;
+};
+
+/* one downshift [slot, from, to, need, peak] (from a frame or the history); kept once, in order */
+CmuMetersModel.prototype._dsAdd = function (e)
+{
+    var T = this.tr, i;
+    if (!e || e.length !== 5) { return; }
+    for (i = 0; i < 5; i++) { if (typeof e[i] !== "number" || !isFinite(e[i])) { return; } }
+    for (i = 0; i < T.ds.length; i++) { if (T.ds[i].slot === e[0] && T.ds[i].from === e[1] && T.ds[i].to === e[2]) { return; } }
+    T.ds.push({ slot: e[0], from: e[1], to: e[2], need: e[3], peak: e[4] });
+    T.ds.sort(function (a, b) { return a.slot - b.slot; });
+    while (T.ds.length > 16) { T.ds.shift(); }
+    T.ver += 1;
 };
 
 function cmuNum(v) { return (typeof v === "number" && isFinite(v)) ? v : null; }
@@ -115,40 +131,52 @@ function cmuGear(g)
     return (g >= 1 && g <= 6) ? String(g) : null;
 }
 
-/* one 100 ms slot of the pedal history (the same rules as the daemon's) */
-CmuMetersModel.prototype._trPut = function (slot, thr, brk)
+/* one 100 ms slot of the history (the same rules as the daemon's: rpm keeps the slot's highest) */
+CmuMetersModel.prototype._trPut = function (slot, thr, brk, rpm)
 {
-    var T = this.tr, N = CMUMETERS.TRACE_N, k, fill;
+    var T = this.tr, N = CMUMETERS.TRACE_N, k, fill, o;
+    if (rpm === undefined) { rpm = null; }
     if (T.slot && slot < T.slot) { return; }
+    if (T.slot && slot === T.slot) {
+        o = T.rpm[slot % N];
+        if (o !== null && (rpm === null || o > rpm)) { rpm = o; }
+    }
     if (T.slot && slot > T.slot + 1) {
         fill = (slot - T.slot) * CMUMETERS.TRACE_SLOT_MS <= CMUMETERS.TRACE_FILL_MS;
         for (k = T.slot + 1; k < slot && k < T.slot + 1 + N; k++) {
             T.thr[k % N] = fill ? thr : null;
             T.brk[k % N] = fill ? brk : null;
+            T.rpm[k % N] = fill ? rpm : null;
         }
     }
     T.thr[slot % N] = thr;
     T.brk[slot % N] = brk;
+    T.rpm[slot % N] = rpm;
     T.slot = slot;
     T.at = this.now();
     T.ver += 1;
 };
 
-/* {"hist":1,"slot":S,"thr":"..","brk":".."}: TRACE_N slots oldest first, two hex digits each, ff = none */
+/* {"hist":1,"slot":S,"thr":"..","brk":"..","rpm":"..","ds":[[slot,from,to,need,peak],...]}: TRACE_N
+ * slots oldest first, two hex digits each, ff = none; rpm digits are rpm / 50 */
 CmuMetersModel.prototype._loadHist = function (d)
 {
-    var T = this.tr, N = CMUMETERS.TRACE_N, i, s, a, b;
+    var T = this.tr, N = CMUMETERS.TRACE_N, i, s, a, b, r, hasR = typeof d.rpm === "string";
     if (typeof d.slot !== "number" || !isFinite(d.slot) || d.slot < 1 || Math.floor(d.slot) !== d.slot || typeof d.thr !== "string" ||
-            typeof d.brk !== "string" || d.thr.length !== 2 * N || d.brk.length !== 2 * N) { return false; }
+            typeof d.brk !== "string" || d.thr.length !== 2 * N || d.brk.length !== 2 * N ||
+            (hasR && d.rpm.length !== 2 * N)) { return false; }
     if (T.slot && d.slot < T.slot) { return true; }   // already newer here
     for (i = 0; i < N; i++) {
         s = d.slot - N + 1 + i;
         a = parseInt(d.thr.substr(2 * i, 2), 16);
         b = parseInt(d.brk.substr(2 * i, 2), 16);
+        r = hasR ? parseInt(d.rpm.substr(2 * i, 2), 16) : NaN;
         if (s < 1) { continue; }   // before the clock started (a page opened in the first minute)
         T.thr[s % N] = (isFinite(a) && a !== 255) ? a : null;
         T.brk[s % N] = (isFinite(b) && b !== 255) ? b : null;
+        T.rpm[s % N] = (isFinite(r) && r !== 255) ? r * 50 : null;
     }
+    if (d.ds && d.ds.length) { for (i = 0; i < d.ds.length; i++) { this._dsAdd(d.ds[i]); } }
     T.slot = d.slot;
     T.at = this.now();
     T.ver += 1;
@@ -165,16 +193,17 @@ CmuMetersModel.prototype.traceEnd = function ()
     return lag <= CMUMETERS.STALE_MS ? T.slot : T.slot + Math.floor(lag / CMUMETERS.TRACE_SLOT_MS);
 };
 
-/* the n slots ending at slot end (default: the newest), oldest first ({thr, brk}; null = none) */
+/* the n slots ending at slot end (default: the newest), oldest first ({thr, brk, rpm}; null = none) */
 CmuMetersModel.prototype.traceTail = function (n, end)
 {
-    var T = this.tr, N = CMUMETERS.TRACE_N, out = { thr: [], brk: [] }, i, s, ok;
+    var T = this.tr, N = CMUMETERS.TRACE_N, out = { thr: [], brk: [], rpm: [] }, i, s, ok;
     if (end === undefined) { end = T.slot; }
     for (i = 0; i < n; i++) {
         s = end - n + 1 + i;
         ok = T.slot && s > 0 && s <= T.slot && s > T.slot - N;
         out.thr.push(ok ? T.thr[s % N] : null);
         out.brk.push(ok ? T.brk[s % N] : null);
+        out.rpm.push(ok ? T.rpm[s % N] : null);
     }
     return out;
 };
@@ -698,14 +727,11 @@ CmuMetersTmplt.prototype._rpmScale = function (y)   // ticks every 500 rpm, numb
 // the shift beep point on the rpm bar: line and triangle (none when the shift beep is off)
 CmuMetersTmplt.prototype._shiftMark = function (y, h)
 {
-    var c = this.ctx, m = this.model.cfg, C = CMUMETERS.C, x = this._markX();
+    var c = this.ctx, C = CMUMETERS.C, x = this._markX();
     if (!this.model.shiftOn()) { return; }
     this._rect(Math.round(x) - 1, y - 8, 3, h + 16, C.ink);
     c.beginPath(); c.moveTo(x - 8, y - 18); c.lineTo(x + 8, y - 18); c.lineTo(x, y - 8); c.closePath();
     c.fillStyle = C.ink; c.fill();
-    if (this.drag && this.drag.moved) {   // the value while dragging, under the finger's side
-        this._text(Math.max(80, Math.min(720, x)), y + h + 70, cmuFmt(m.shift, 0) + " rpm", 28, C.ink, "center", true);
-    }
 };
 
 CmuMetersTmplt.prototype._drawPanel = function ()
@@ -802,8 +828,13 @@ CmuMetersTmplt.prototype._drawEngine = function ()
     // no unit label (x1000 rpm is obvious); only the TRACK scale is named, next to the title
     if (this._track()) { this._text(112, 36, "TRACK", 12, C.dim); }
     this._shiftMark(56, 64);
-    this._text(24, 200, "RPM", 15, C.dim);
-    this._text(24, 250, cmuFmt(d.rpm, 0), 48, d.rpm === null ? C.dim : C.ink, "left", true);
+    if (this.drag && this.drag.moved) {   // dragging the mark: its value takes the rpm readout's place
+        this._text(24, 200, "SHIFT BEEP", 15, C.dim);
+        this._text(24, 250, cmuFmt(m.cfg.shift, 0), 48, C.ink, "left", true);
+    } else {
+        this._text(24, 200, "RPM", 15, C.dim);
+        this._text(24, 250, cmuFmt(d.rpm, 0), 48, d.rpm === null ? C.dim : C.ink, "left", true);
+    }
     var gg = cmuGear(d.gear);
     this._text(270, 390, gg !== null ? gg : "-", 220, gg !== null ? C.ink : C.dim, "center", true);
     this._text(270, 420, "GEAR", 15, C.dim, "center");
@@ -817,16 +848,18 @@ CmuMetersTmplt.prototype._drawEngine = function ()
     this._text(640, 392, "COOLANT", 15, C.dim); this._text(640, 428, cmuFmt(d.ct, 0, " \u00b0C"), 36, d.ct === null ? C.dim : C.ink, "left", true);
 };
 
-/* TRACE plot area (x 24-640, y 70-410): drawn into a cache canvas only when the history or the
- * window changes (10 times a second at most), copied to the screen every frame */
-var CMU_TR = { x0: 24, x1: 640, top: 70, bot: 410 };
+/* TRACE plot (x 24-640): rpm lane y 70-250 (1,000-8,000), pedal lane y 274-410 (throttle %, brake
+ * bar, 0-100). Drawn into a cache canvas only when the history or the window changes (10 times a
+ * second at most), copied to the screen every frame. Returns the highest brake in the window. */
+var CMU_TR = { x0: 24, x1: 640, rTop: 70, rBot: 250, pTop: 274, pBot: 410, rLo: 1000, rHi: 8000 };
 
 CmuMetersTmplt.prototype._tracePlot = function (c, sec, end)
 {
     var C = CMUMETERS.C, P = CMU_TR, n = sec * 1000 / CMUMETERS.TRACE_SLOT_MS, d = this.model.traceTail(n, end);
-    var i, j, k, peak = null;
+    var first = end - n + 1, i, j, k, peak = null, ds = this.model.tr.ds;
     function xi(i) { return P.x0 + (P.x1 - P.x0) * i / (n - 1); }
-    function yv(v) { return P.bot - (P.bot - P.top) * Math.max(0, Math.min(100, v)) / 100; }
+    function yr(v) { return P.rBot - (P.rBot - P.rTop) * (Math.max(P.rLo, Math.min(P.rHi, v)) - P.rLo) / (P.rHi - P.rLo); }
+    function yp(v) { return P.pBot - (P.pBot - P.pTop) * Math.max(0, Math.min(100, v)) / 100; }
     function runs(ok) {   // [start, end] index pairs where ok(i)
         var r = [], a = -1;
         for (i = 0; i <= n; i++) {
@@ -835,54 +868,83 @@ CmuMetersTmplt.prototype._tracePlot = function (c, sec, end)
         }
         return r;
     }
-    function line(v, color, r) {
+    function line(v, f, color, r) {
         c.beginPath();
-        c.moveTo(xi(r[0]), yv(v[r[0]]));
-        for (j = r[0] + 1; j <= r[1]; j++) { c.lineTo(xi(j), yv(v[j])); }
+        c.moveTo(xi(r[0]), f(v[r[0]]));
+        for (j = r[0] + 1; j <= r[1]; j++) { c.lineTo(xi(j), f(v[j])); }
         c.strokeStyle = color; c.lineWidth = 2.5; c.lineJoin = "round"; c.stroke();
     }
+    function label(x, y, s, size, color, align) {
+        c.font = "bold " + size + "px " + CMUMETERS.FONT; c.fillStyle = color; c.textAlign = align; c.textBaseline = "alphabetic";
+        c.fillText(s, x, y);
+    }
     c.clearRect(0, 0, CMUMETERS.W, CMUMETERS.H);
-    c.fillStyle = "#0f1213"; c.fillRect(P.x0, P.top, P.x1 - P.x0, P.bot - P.top);
-    c.fillStyle = C.line; c.fillRect(P.x0, yv(50), P.x1 - P.x0, 1); c.fillRect(P.x0, yv(100), P.x1 - P.x0, 1);
-    c.font = "12px " + CMUMETERS.FONT; c.fillStyle = C.dim; c.textAlign = "left"; c.textBaseline = "alphabetic";
-    c.fillText("50", P.x0 + 4, yv(50) - 4); c.fillText("100", P.x0 + 4, yv(100) - 4);
-    // no record (Meters closed, no data): hatched
-    var gaps = runs(function (i) { return d.thr[i] === null && d.brk[i] === null; });
+    c.fillStyle = "#0f1213";
+    c.fillRect(P.x0, P.rTop, P.x1 - P.x0, P.rBot - P.rTop); c.fillRect(P.x0, P.pTop, P.x1 - P.x0, P.pBot - P.pTop);
+    label(P.x0, P.rTop - 6, "RPM", 12, C.dim, "left"); label(P.x0, P.pTop - 6, "THROTTLE \u00b7 BRAKE", 12, C.dim, "left");
+    c.fillStyle = C.line;
+    c.fillRect(P.x0, yr(2000), P.x1 - P.x0, 1); c.fillRect(P.x0, yr(4000), P.x1 - P.x0, 1); c.fillRect(P.x0, yr(6000), P.x1 - P.x0, 1);
+    c.fillRect(P.x0, yp(50), P.x1 - P.x0, 1);
+    // no record (Meters closed, no data): hatched in both lanes
+    var gaps = runs(function (i) { return d.thr[i] === null && d.brk[i] === null && d.rpm[i] === null; });
     c.strokeStyle = C.line; c.lineWidth = 1;
     for (k = 0; k < gaps.length; k++) {   // 45 degree lines, clipped to the gap
-        var gx0 = xi(gaps[k][0]), gx1 = Math.max(gx0 + 2, xi(gaps[k][1])), gh = P.bot - P.top;
-        c.save();
-        c.beginPath(); c.rect(gx0, P.top, gx1 - gx0, gh); c.clip();
-        c.beginPath();
-        for (j = gx0 - gh; j < gx1; j += 16) { c.moveTo(j, P.bot); c.lineTo(j + gh, P.top); }
-        c.stroke();
-        c.restore();
+        var gx0 = xi(gaps[k][0]), gx1 = Math.max(gx0 + 2, xi(gaps[k][1])), L, lanes = [[P.rTop, P.rBot], [P.pTop, P.pBot]];
+        for (L = 0; L < 2; L++) {
+            var gt = lanes[L][0], gb = lanes[L][1], gh = gb - gt;
+            c.save();
+            c.beginPath(); c.rect(gx0, gt, gx1 - gx0, gh); c.clip();
+            c.beginPath();
+            for (j = gx0 - gh; j < gx1; j += 16) { c.moveTo(j, gb); c.lineTo(j + gh, gt); }
+            c.stroke();
+            c.restore();
+        }
     }
     // brake: filled under the line, then the line; throttle on top
     var br = runs(function (i) { return d.brk[i] !== null; });
     for (k = 0; k < br.length; k++) {
         c.beginPath();
-        c.moveTo(xi(br[k][0]), P.bot);
-        for (j = br[k][0]; j <= br[k][1]; j++) { c.lineTo(xi(j), yv(d.brk[j])); if (peak === null || d.brk[j] > peak) { peak = d.brk[j]; } }
-        c.lineTo(xi(br[k][1]), P.bot); c.closePath();
+        c.moveTo(xi(br[k][0]), P.pBot);
+        for (j = br[k][0]; j <= br[k][1]; j++) { c.lineTo(xi(j), yp(d.brk[j])); if (peak === null || d.brk[j] > peak) { peak = d.brk[j]; } }
+        c.lineTo(xi(br[k][1]), P.pBot); c.closePath();
         c.globalAlpha = 0.22; c.fillStyle = C.crit; c.fill(); c.globalAlpha = 1;
-        line(d.brk, C.crit, br[k]);
+        line(d.brk, yp, C.crit, br[k]);
     }
     var th = runs(function (i) { return d.thr[i] !== null; });
-    for (k = 0; k < th.length; k++) { line(d.thr, C.thr, th[k]); }
-    // above 100 bar the line stays on the top edge; a red band over it says so (PEAK has the value)
+    for (k = 0; k < th.length; k++) { line(d.thr, yp, C.thr, th[k]); }
+    // above 100 bar the line stays on the lane's top edge, which turns red there (PEAK has the value)
     var over = runs(function (i) { return d.brk[i] !== null && d.brk[i] > 100; });
     c.fillStyle = C.crit;
-    for (k = 0; k < over.length; k++) {
-        var ox = xi(over[k][0]), ow = Math.max(3, xi(over[k][1]) - ox);
-        c.fillRect(ox, P.top - 8, ow, 8); c.fillRect(ox, P.top, ow, 4);
+    for (k = 0; k < over.length; k++) { var ox = xi(over[k][0]); c.fillRect(ox, P.pTop, Math.max(3, xi(over[k][1]) - ox), 6); }
+    var rr = runs(function (i) { return d.rpm[i] !== null; });
+    for (k = 0; k < rr.length; k++) { line(d.rpm, yr, C.ink, rr[k]); }
+    // downshifts: the needed rpm as a short amber bar; the blip's difference and the gears above it,
+    // only for the newest of labels closer than 44 px
+    var lastX = Infinity;
+    for (k = ds.length - 1; k >= 0; k--) {
+        var e = ds[k], ei = e.slot - first, ex, diff;
+        if (ei < 0 || ei >= n) { continue; }
+        ex = xi(ei); diff = e.peak - e.need;
+        c.fillStyle = C.warn; c.fillRect(ex - 26, yr(e.need) - 1.5, 36, 3);
+        if (lastX - ex >= 44) {
+            lastX = ex;
+            label(ex - 8, Math.max(P.rTop + 16, yr(e.peak) - 10), (diff > 0 ? "+" : (diff < 0 ? "\u2212" : "")) + Math.abs(diff), 15,
+                  Math.abs(diff) <= CMUMETERS.DS_OK_RPM ? C.ok : C.warn, "center");
+            label(ex - 8, P.rBot - 8, e.from + "\u2192" + e.to, 13, C.dim, "center");
+        }
+    }
+    // grid numbers last, on a small backing, so the lines never cross them
+    var gl = [[2000, yr(2000), 34], [4000, yr(4000), 34], [6000, yr(6000), 34], [50, yp(50), 22]];
+    for (k = 0; k < gl.length; k++) {
+        c.fillStyle = "#0f1213"; c.fillRect(P.x0, gl[k][1] - 17, gl[k][2], 16);
+        c.font = "12px " + CMUMETERS.FONT; c.fillStyle = C.dim; c.textAlign = "left"; c.fillText(String(gl[k][0]), P.x0 + 4, gl[k][1] - 4);
     }
     return peak;
 };
 
 CmuMetersTmplt.prototype._drawTrace = function ()
 {
-    var C = CMUMETERS.C, P = CMU_TR, m = this.model, s = m.shown, d = m.digits || {}, sec = CMUMETERS.traceSec, k;
+    var C = CMUMETERS.C, P = CMU_TR, m = this.model, d = m.digits || {}, sec = CMUMETERS.traceSec, k;
     var end = m.traceEnd(), key = m.tr.ver + "/" + sec + "/" + end;
     if (this._trKey !== key) {
         if (this._trCanvas === undefined) {   // one cache canvas; without one, draw straight to the screen
@@ -910,16 +972,28 @@ CmuMetersTmplt.prototype._drawTrace = function ()
         this._text(tx, 432, k === 4 ? "now" : "\u2212" + (sec * (4 - k) / 4) + " s", 13, C.dim, k === 0 ? "left" : (k === 4 ? "right" : "center"));
     }
     this._rect(P.x1, 64, 1, 350, "#5c6461");   // "now"
-    // numbers: now (throttle, brake) and the highest brake in the window
-    this._text(660, 80, "THROTTLE", 15, C.dim);
-    this._text(776, 126, cmuFmt(d.thr, 0, " %"), 34, d.thr === null || d.thr === undefined ? C.dim : C.ink, "right", true);
-    this._hbar(660, 144, 116, 10, s.thr === null ? null : s.thr / 100, C.thr);
-    this._text(660, 220, "BRAKE", 15, C.dim);
-    this._text(776, 266, cmuFmt(d.brk, 0, " bar"), 34, d.brk === null || d.brk === undefined ? C.dim : C.ink, "right", true);
-    this._hbar(660, 284, 116, 10, s.brk === null ? null : s.brk / CMUMETERS.BRK_FULL_BAR, C.crit);
+    // right: rpm now, the last downshift (blip peak against the needed rpm), then small pedal rows
+    this._text(660, 80, "RPM", 15, C.dim);
+    this._text(776, 126, cmuFmt(d.rpm, 0), 34, d.rpm === null || d.rpm === undefined ? C.dim : C.ink, "right", true);
+    var last = m.tr.ds.length ? m.tr.ds[m.tr.ds.length - 1] : null;   // shown while it is on the graph
+    this._text(660, 196, "DOWNSHIFT", 15, C.dim);
+    if (last && last.slot > end - sec * 1000 / CMUMETERS.TRACE_SLOT_MS && last.slot <= end) {
+        var diff = last.peak - last.need;
+        this._text(660, 238, last.from + "\u2192" + last.to, 30, C.ink, "left", true);
+        this._text(776, 238, (diff > 0 ? "+" : (diff < 0 ? "\u2212" : "")) + Math.abs(diff), 26, Math.abs(diff) <= CMUMETERS.DS_OK_RPM ? C.ok : C.warn, "right", true);
+        this._text(776, 260, "rpm vs need", 12, C.dim, "right");
+    } else {
+        this._text(660, 238, "--", 30, C.dim, "left", true);
+    }
     var pk = this._trPeak === undefined ? null : this._trPeak;
-    this._text(660, 350, "PEAK", 15, C.dim);
-    this._text(776, 386, cmuFmt(pk, 0, " bar"), 28, pk === null ? C.dim : (pk > 100 ? C.crit : C.ink), "right", true);
+    var rows = [[314, "THROTTLE", cmuFmt(d.thr, 0, " %"), C.thr, d.thr === null || d.thr === undefined ? C.dim : C.ink],
+                [360, "BRAKE", cmuFmt(d.brk, 0, " bar"), C.crit, d.brk === null || d.brk === undefined ? C.dim : C.ink],
+                [406, "PEAK", cmuFmt(pk, 0, " bar"), C.dim, pk === null ? C.dim : (pk > 100 ? C.crit : C.ink)]];
+    for (k = 0; k < rows.length; k++) {
+        this._rect(660, rows[k][0] - 33, 4, 11, rows[k][3]);
+        this._text(669, rows[k][0] - 23, rows[k][1], 12, C.dim);
+        this._text(776, rows[k][0], rows[k][2], 22, rows[k][4], "right", true);
+    }
 };
 
 CmuMetersTmplt.prototype._drawVitals = function ()

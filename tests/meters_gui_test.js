@@ -149,10 +149,11 @@ function el() {
 {
   let clock = 5000000;
   const timers = [];
-  const calls = { fillText: [], errors: 0 };
+  const calls = { fillText: [], fillRect: [], errors: 0 };
   const ctx2d = new Proxy({}, { get(t, k) {
     if (k in t) return t[k];
     if (k === 'fillText') return (s) => { if (typeof s !== 'string') calls.errors++; calls.fillText.push(s); };
+    if (k === 'fillRect') return function () { for (const x of arguments) if (!isFinite(x)) calls.errors++; calls.fillRect.push(Array.from(arguments)); };
     return function () { for (const a of arguments) if (typeof a === 'number' && !isFinite(a)) calls.errors++; };
   }, set(t, k, v) { t[k] = v; return true; } });
   const sockets = [];
@@ -208,6 +209,14 @@ function el() {
   check(calls.fillText.indexOf('ENGINE') >= 0 && calls.fillText.indexOf('7,250') >= 0, 'ENGINE page with rpm 7,250');
   check(['0', '1', '2', '3', '4', '5', '6', '7', '8'].every((k) => calls.fillText.indexOf(k) >= 0) && calls.fillText.indexOf('\u00d71000 rpm') < 0 && calls.fillText.indexOf('TRACK') < 0,
         'ENGINE rpm scale: a number every 1000, no unit label, no TRACK name on LINEAR');
+  feed(Object.assign({}, full, { brk: 124 })); advance(1500);
+  calls.fillText.length = 0; calls.fillRect.length = 0; feed(Object.assign({}, full, { brk: 124 })); advance(200);
+  const brkRects = calls.fillRect.filter((r) => r[0] === 470 && r[1] === 248);
+  check(calls.fillText.indexOf('124 bar') >= 0 && brkRects.length >= 2 && brkRects.every((r) => r[2] === 300),
+        'brake 124 bar: number unclamped, ENGINE bar full at 100 bar');
+  calls.fillText.length = 0; calls.fillRect.length = 0; feed(Object.assign({}, full, { brk: 50 })); advance(1500);
+  check(calls.fillRect.some((r) => r[0] === 470 && r[1] === 248 && Math.abs(r[2] - 150) < 1), 'brake 50 bar fills half the ENGINE bar');
+  feed(full); advance(1500);
   const rc = vm.runInContext('[cmuRpmColor(0), cmuRpmColor(4500), cmuRpmColor(7000), cmuRpmColor(8000)]', ctx);
   check(rc[0] !== rc[1] && rc[1] === 'rgb(232,236,234)' && rc[2] === 'rgb(240,163,58)' && rc[3] === 'rgb(229,72,59)',
         'rpm bar colour runs green, white, amber, red');

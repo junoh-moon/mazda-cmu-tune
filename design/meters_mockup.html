@@ -181,7 +181,7 @@ button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
   </div>
   <h3>구성</h3>
   <ul class="notes">
-    <li><b>위: 액셀</b> 0~100 %(초록), <b>아래: 브레이크</b> 0~130 bar(빨강). 위아래로 나눠서, 둘을 겹쳐 밟는 순간(힐앤토, 트레일 브레이킹)이 같은 세로선 위에 보입니다.</li>
+    <li><b>위: 액셀</b> 0~100 %(초록), <b>아래: 브레이크</b> 0~100 bar(빨강, 넘으면 막대는 꽉 차고 숫자는 그대로). 위아래로 나눠서, 둘을 겹쳐 밟는 순간(힐앤토, 트레일 브레이킹)이 같은 세로선 위에 보입니다.</li>
     <li>오른쪽 큰 숫자는 지금 값. 브레이크 눈금 50·100 bar, 액셀 50 %에 옅은 기준선.</li>
     <li>시간 폭: 오른쪽 위 <code>10 s · 20 s · 60 s</code>를 탭해 고릅니다(기본 10초). 화면을 좌우로 미는 동작은 지금처럼 페이지 넘김입니다.</li>
     <li>위치: ENGINE 다음 페이지(DRIVE → ENGINE → <b>TRACE</b> → VITALS → QUIET).</li>
@@ -349,7 +349,7 @@ button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
       t(250, 52, "BRAKE", 14, C.dim, "middle") + t(250, 452, "ACCEL", 14, C.dim, "middle") +
       t(52, 250, "L", 16, C.dim, "middle") + t(448, 250, "R", 16, C.dim, "middle") +
       t(412, 85, "MAX", 14, C.dim, "start") + t(412, 106, "1.0 g", 14, C.dim, "start") +
-      vbar(520, 90, 46, 250, 0.08, C.thr, "THR") + vbar(600, 90, 46, 250, 72 / 130, C.crit, "BRK") +
+      vbar(520, 90, 46, 250, 0.08, C.thr, "THR") + vbar(600, 90, 46, 250, 72 / 100, C.crit, "BRK") +
       t(543, 80, "8 %", 15, C.ink, "middle", 700) + t(623, 80, "72 bar", 15, C.ink, "middle", 700) +
       t(690, 120, "LAT", 15, C.dim) + t(690, 156, "0.48", 36, C.ink) +
       t(690, 210, "LONG", 15, C.dim) + t(690, 246, "−0.30", 36, C.ink) +
@@ -434,7 +434,7 @@ button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
   function trace(seconds, seed, gap) {
     var d = traceData(seconds, seed), n = d.thr.length, x0 = 24, x1 = 640, s = '<rect width="800" height="480" fill="' + C.bg + '"/>' + title("TRACE");
     var lanes = [{ key: "thr", y: 70, h: 150, max: 100, col: C.thr, label: "THROTTLE", unit: " %", grid: [50] },
-                 { key: "brk", y: 260, h: 150, max: 130, col: C.crit, label: "BRAKE", unit: " bar", grid: [50, 100] }];
+                 { key: "brk", y: 260, h: 150, max: 100, col: C.crit, label: "BRAKE", unit: " bar", grid: [50] }];
     ["10 s", "20 s", "60 s"].forEach(function (w, k) {
       var on = parseInt(w, 10) === seconds, bx = 560 + k * 74;
       s += '<rect x="' + bx + '" y="16" width="66" height="30" rx="15" fill="' + (on ? C.ink : "none") + '" stroke="' + (on ? C.ink : C.line) + '" stroke-width="2"/>' + t(bx + 33, 37, w, 15, on ? C.bg : C.dim, "middle", 700);

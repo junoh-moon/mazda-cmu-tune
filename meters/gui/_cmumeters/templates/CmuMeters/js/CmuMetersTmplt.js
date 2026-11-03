@@ -19,7 +19,8 @@ var CMUMETERS = {
     PAGES: ["DRIVE", "ENGINE", "VITALS", "QUIET"],
     TAU_MS: 70,
     SWIPE_PX: 80, SWIPE_MS: 800,  // a page swipe: at least this far, at most this long
-    BRK_FULL_BAR: 130,           // brake gauges are full at 130 bar (this car, a firm press at a stop: 124)
+    BRK_FULL_BAR: 100,           // brake gauges are full at 100 bar (as the Civic Type R's 0-100 bar gauge;
+                                 // ABS braking is roughly 55-85 bar); the number is shown unclamped
     SHIFT_MIN: 2000, SHIFT_MAX: 7500, SHIFT_STEP: 100, SHIFT_REARM: 300, BEEP_GAP_MS: 500,
     HOLD_MS: 1000,                // long press on the rpm bar opens the shift alert panel
     BACK_W: 130, BACK_H: 64,      // touch area of "< BACK" in the lower left corner               // bars and dot follow the data with this time constant

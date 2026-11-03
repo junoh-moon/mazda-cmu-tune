@@ -179,6 +179,15 @@ button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
     <div><div class="screen"><svg id="s-trace60" viewBox="0 0 800 480" role="img" aria-label="TRACE 60초"></svg></div><p class="cap">60초 폭: 코너 몇 개의 리듬. 선이 촘촘해 자세한 겹침보다는 흐름을 봅니다.</p></div>
     <div><div class="screen"><svg id="s-tracegap" viewBox="0 0 800 480" role="img" aria-label="TRACE 기록 공백"></svg></div><p class="cap">Meters를 닫았던 동안은 기록이 없어 선이 끊기고 빗금으로 표시합니다.</p></div>
   </div>
+  <h3>대안: 한 그래프에 합치기</h3>
+  <p class="lede">브레이크 눈금이 0~100 bar가 되어 액셀 0~100 %와 같은 축에 올릴 수 있습니다. 심레이싱 입력 위젯과 같은 모양이고, 그래프 높이가 약 두 배(340 px)가 됩니다. 브레이크는 선 아래를 옅게 칠해 겹쳐도 구분됩니다.</p>
+  <div class="screen"><svg id="s-tracem" viewBox="0 0 800 480" role="img" aria-label="TRACE 합친 그래프, 10초"></svg></div>
+  <p class="cap">같은 10초 예시를 한 그래프에. 브레이크가 빠지는 선과 액셀이 올라오는 선이 한 곳에서 만나 넘어가는 순간이 바로 보입니다.</p>
+  <h3>브레이크가 100 bar를 넘을 때 (같은 장면, 최대 118 bar)</h3>
+  <div class="two">
+    <div><div class="screen"><svg id="s-tracem-o1" viewBox="0 0 800 480" role="img" aria-label="100 bar 초과: 위에서 자르고 빨간 띠"></svg></div><p class="cap"><b>1안: 자르고 표시.</b> 100 위는 선을 맨 위에 붙이고, 그 구간 위 테두리에 빨간 띠. 얼마나 넘었는지는 오른쪽 PEAK 숫자로. 축은 그대로 0~100.</p></div>
+    <div><div class="screen"><svg id="s-tracem-o2" viewBox="0 0 800 480" role="img" aria-label="100 bar 초과: 위 여유 칸 100~130"></svg></div><p class="cap"><b>2안: 위 여유 칸.</b> 100 선 위에 얇은 칸(100~130 bar)을 두고 눌러 담습니다. 넘은 정도가 선으로 보이지만, 100에서 축이 꺾이고 본 그래프가 그만큼(44 px) 낮아집니다.</p></div>
+  </div>
   <h3>구성</h3>
   <ul class="notes">
     <li><b>위: 액셀</b> 0~100 %(초록), <b>아래: 브레이크</b> 0~100 bar(빨강, 넘으면 막대는 꽉 차고 숫자는 그대로). 위아래로 나눠서, 둘을 겹쳐 밟는 순간(힐앤토, 트레일 브레이킹)이 같은 세로선 위에 보입니다.</li>
@@ -468,6 +477,56 @@ button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
     var dd = ""; for (var j = 0; j < 5; j++) dd += '<circle cx="' + (360 + j * 20) + '" cy="462" r="4" fill="' + (j === 2 ? C.ink : C.line) + '"/>';
     return s + dd + back();
   }
+  // merged TRACE: both pedals on one 0-100 axis (throttle %, brake bar)
+  // over: 0 = clamp only, 1 = clamp + red band at the top edge, 2 = headroom band 100-130 above the 100 line
+  function traceM(seconds, seed, over, peak) {
+    var d = traceData(seconds, seed), n = d.thr.length, x0 = 24, x1 = 640, i, x, y;
+    var k = peak ? peak / 82 : 1, brk = d.brk.map(function (b) { return b * k; }), thr = d.thr;
+    var top = 70, bot = 410, head = over === 2 ? 44 : 0, y100 = top + head;
+    function yv(v) {
+      if (v <= 100 || over !== 2) return bot - (bot - y100) * Math.min(v, 100) / 100;
+      return y100 - head * Math.min(v - 100, 30) / 30;
+    }
+    var s = '<rect width="800" height="480" fill="' + C.bg + '"/>' + title("TRACE");
+    ["10 s", "20 s", "60 s"].forEach(function (w, j) {
+      var on = parseInt(w, 10) === seconds, bx = 560 + j * 74;
+      s += '<rect x="' + bx + '" y="16" width="66" height="30" rx="15" fill="' + (on ? C.ink : "none") + '" stroke="' + (on ? C.ink : C.line) + '" stroke-width="2"/>' + t(bx + 33, 37, w, 15, on ? C.bg : C.dim, "middle", 700);
+    });
+    s += '<rect x="' + x0 + '" y="' + top + '" width="' + (x1 - x0) + '" height="' + (bot - top) + '" fill="#0f1213"/>';
+    if (over === 2) {
+      s += '<rect x="' + x0 + '" y="' + top + '" width="' + (x1 - x0) + '" height="' + head + '" fill="#1a1112"/>' +
+        t(x0 + 4, top + 16, "100–130 bar", 12, C.dim);
+    }
+    [50, 100].forEach(function (g) { var gy = yv(g); s += '<line x1="' + x0 + '" y1="' + gy + '" x2="' + x1 + '" y2="' + gy + '" stroke="' + (g === 100 && over === 2 ? C.dim : C.line) + '"/>' + t(x0 + 4, gy - 4, String(g), 12, C.dim); });
+    function pts(v) { var a = []; for (i = 0; i < n; i++) { x = x0 + (x1 - x0) * i / (n - 1); a.push(x.toFixed(1) + "," + yv(v[i]).toFixed(1)); } return a; }
+    var pb = pts(brk), pt = pts(thr);
+    s += '<polygon points="' + x0 + ',' + bot + ' ' + pb.join(" ") + ' ' + x1 + ',' + bot + '" fill="' + C.crit + '" opacity=".22"/>';
+    s += '<polyline points="' + pb.join(" ") + '" fill="none" stroke="' + C.crit + '" stroke-width="2.5" stroke-linejoin="round"/>';
+    s += '<polyline points="' + pt.join(" ") + '" fill="none" stroke="' + C.thr + '" stroke-width="2.5" stroke-linejoin="round"/>';
+    if (over === 1) {   // where the brake is above 100: a red band on the top edge and a thick line along it
+      var run = null;
+      for (i = 0; i <= n; i++) {
+        var hi = i < n && brk[i] > 100; x = x0 + (x1 - x0) * Math.min(i, n - 1) / (n - 1);
+        if (hi && run === null) run = x;
+        if (!hi && run !== null) { s += '<rect x="' + run + '" y="' + (top - 8) + '" width="' + Math.max(3, x - run) + '" height="8" fill="' + C.crit + '"/><rect x="' + run + '" y="' + top + '" width="' + Math.max(3, x - run) + '" height="4" fill="' + C.crit + '"/>'; run = null; }
+      }
+    }
+    var lt = thr[n - 1], lb = brk[n - 1], pk = Math.max.apply(null, brk);
+    var rows = [{ y: 110, label: "THROTTLE", v: lt, unit: " %", col: C.thr, frac: lt / 100 },
+                { y: 250, label: "BRAKE", v: lb, unit: " bar", col: C.crit, frac: lb / 100 }];
+    rows.forEach(function (r) {
+      s += t(660, r.y - 30, r.label, 15, C.dim) + t(776, r.y + 16, String(Math.round(r.v)) + r.unit, 34, C.ink, "end", 700) +
+        '<rect x="660" y="' + (r.y + 34) + '" width="116" height="10" fill="' + C.line + '"/><rect x="660" y="' + (r.y + 34) + '" width="' + (116 * Math.max(0, Math.min(1, r.frac))) + '" height="10" fill="' + r.col + '"/>';
+    });
+    if (peak) s += t(660, 340, "PEAK", 15, C.dim) + t(776, 376, String(Math.round(pk)) + " bar", 28, pk > 100 ? C.crit : C.ink, "end", 700);
+    for (var q = 0; q <= 4; q++) { var tx = x0 + (x1 - x0) * q / 4, sec = seconds * (4 - q) / 4; s += t(tx, 432, q === 4 ? "now" : "−" + sec + " s", 13, C.dim, q === 0 ? "start" : q === 4 ? "end" : "middle"); }
+    s += '<line x1="' + x1 + '" y1="64" x2="' + x1 + '" y2="414" stroke="' + C.ink + '" stroke-width="1" opacity=".5"/>';
+    var dd = ""; for (var j = 0; j < 5; j++) dd += '<circle cx="' + (360 + j * 20) + '" cy="462" r="4" fill="' + (j === 2 ? C.ink : C.line) + '"/>';
+    return s + dd + back();
+  }
+  document.getElementById("s-tracem").innerHTML = traceM(10, 1.2, 0, 0);
+  document.getElementById("s-tracem-o1").innerHTML = traceM(10, 1.2, 1, 118);
+  document.getElementById("s-tracem-o2").innerHTML = traceM(10, 1.2, 2, 118);
   document.getElementById("s-trace").innerHTML = trace(10, 1.2, false);
   document.getElementById("s-trace60").innerHTML = trace(60, 0.4, false);
   document.getElementById("s-tracegap").innerHTML = trace(20, 0.7, true);

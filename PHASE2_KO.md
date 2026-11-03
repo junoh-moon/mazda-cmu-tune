@@ -219,23 +219,24 @@ jciVBS의 모듈들이 같은 값을 D-Bus 신호로도 내보냅니다. 각 모
   - VBS 신호 `com.jci.vbs.settings.GCCConfigMgmtID1Notification(y type, u value)`의 type 8(raw×0.25 V)입니다.
   - 순정 설정 서비스도 같은 값을 `GetGCCConfigMgmtID1(type=8)`로 조회하고 이 신호로 구독합니다. 그 구독은 D-Bus match rule 추가뿐이고 서버 등록이 없으므로, 신호는 방송입니다.
   - 데몬에는 필요한 만큼만 D-Bus 프로토콜을 넣었습니다(EXTERNAL 인증, Hello, AddMatch, 조회 1개). 페이지가 열려 있을 때만 연결하고, 5초마다 다시 조회합니다. 15초 넘게 새 값이 없으면 null입니다.
-- 후보 값 기록(probe, 2026-11-03 추가, 화면 표시 없음): 공개 ND DBC에서 쓸 만한 값 중 CMU 안에 경로가 보이는 것만 듣고 `meters.txt`에 남깁니다.
-  - D-Bus 신호(페이지가 열려 있을 때): `com.jci.vbs.bcm.WheelSpeedNotification`(`(qqqqqqt)`, 네 바퀴 속도 추정, 보내는 함수 `VBS_BCM_Send_WheelSpeed_Info` 확인), `com.jci.vbs.bcm.GearPosNotification`(`y`, 6MT용 처리 `GearPos_D_TrgMt` 있음, 의미 미확인), `com.jci.vbs.vdt.SteWhlComp_An_Est`(`q`).
-  - 0.7.2 추가 D-Bus 신호: `com.jci.vbs.vwm.DrvSlipCtlLamp_D_Rq`(`y`, 미끄럼 제어 경고등 요청), `DrvAntiLckLamp_D_Rq`(`y`, ABS 경고등), `BrkLamp_B_Rq`(`b`, 브레이크 경고등), `com.jci.vbs.bcm.BrakePedalDepressedStatus`(`y`, 브레이크 페달). 경고등 셋은 CAN 0x415 → VIM 0x104, 페달은 CAN 0x165 → VIM 0x103. 모두 바뀔 때만 옵니다. 미끄럼 경고등은 TCS/DSC 개입 중 깜빡이므로 개입 구간 표시 후보입니다.
-  - 연결 직후 한 번만 `GetWheelSpeed`, `GetGearPos`를 조회합니다(전압과 같은 읽기 전용 조회).
-  - SMDB: `SteeringWheel`(VDT가 `VDM_UpdateCVD_SteeringWheelAngle`로 씀, 기본값 32766), `FuelGaugePosition`(연료 게이지 위치로 추정). 0.7.2 추가: `DR_ClutchSW`, `DR_NeutralSW`(CAN 0x4FA 바이트 5의 비트 5/6 → VIM 0x11A, 0/1), `EngineLoad`(같은 프레임 7비트, 배율 미확인).
-  - 첫 값은 `probe first ...` 줄로, 2분마다와 마지막 페이지가 닫힐 때 `probe <이름> n= every= lo= hi= last= chg=` 줄(`chg` = 값이 바뀐 횟수, 0.7.2부터)과 단수 값 분포(`probe gear values`)를 남깁니다.
-  - 흡기 압력(MAP)은 CMU 쪽 경로를 찾지 못했고, 흡기 온도는 자동 공조 경로뿐이라 제외했습니다. 공기압은 경고등 제어 값만 CMU에 들어옵니다.
-  - 정적 분석 결과(2026-11-03, 실차 미확인):
-    - 바퀴 속도(확정): `(qqqqqqt)`는 순정 정의상 `id, len, FrontLeft, FrontRight, RearLeft, RearRight, TimeStamp`입니다. VIM 0x100(VIP가 CAN 0x215를 창 평균)에서 오며 배율 없는 원시값(0.01 km/h, 10000 = 0)입니다. `id`는 프레임마다 1 오르는 카운터라 신호가 0x100마다(약 10 Hz) 나갑니다. 시각은 VIM 0x33 값(단위 미확인). 순정 PASCD가 같은 원시값을 `(평균 − 10000)/360` m/s로 씁니다. 받는 쪽 등록이 없는 방송입니다.
-    - 단수(강한 근거): VIM 0x103의 `GearPos_D_TrgMt`. 독립 검토에서 VIP가 CAN 0x165의 4비트(`(b3&1)<<3 | b4>>5`)로 채우는 것을 찾았습니다(공개 DBC의 실제 단수 바이트 0x0FD 바이트 2는 VIP가 읽지 않음). 바뀔 때만 보냅니다(부팅 직후 중립이면 신호 없음, `GetGearPos`로 보완). 순정 PASCD 변환상 MT에서 0 = 중립, 1~8 = 단, 14 = 후진.
-    - 조향각(강한 근거, 사용 불가): `SteeringWheel`과 `SteWhlComp_An_Est`는 VIM 0x119(CAN 0x240, EPAS)의 마스크 비트 0일 때만 갱신되는데, VIP는 이 비트를 켜지 않는 것으로 기록돼 있습니다(mazda-aa-dr 분석). CAN 누락 기본값 32766에 머무를 것으로 봅니다. CAN 0x082(절대 조향각)는 VIP가 받지 않습니다. 독립 검토(2026-11-03)에서 세 군데가 따로 막혀 있음을 확인: VIP가 CAN 0x086 조향 바이트를 읽지 않음, 0x119 마스크가 항상 0x7E, CMU `EPAS_Control`에 해당 PID 처리 없음.
-    - ABS/TCS 작동 비트(CAN 0x211, 독립 검토): VDT 안의 이벤트 기록·드라이브 레코더에만 쓰이고 SMDB·D-Bus로 나오지 않습니다. 실시간으로 볼 수 있는 것은 위 경고등 요청뿐입니다.
-    - 클러치 페달 위치(CAN 0x130 바이트 7 → VIM 0x15A): CMU 모듈 어디서도 처리하지 않아 버려집니다. 스위치(`DR_ClutchSW`)만 씁니다.
-    - 연료 게이지(확정: 경로, 추정: 단위): VIM 0x11B의 `INDICATED_FUEL_LEVEL`(PID 0xD912) 1바이트를 그대로 씁니다. CAN 0x09E 바이트 5(0.2 L/count)일 가능성이 큽니다.
   - 이 차 로그 근거: 시동 전 50~52(12.5~13.0 V), 크랭킹 43(10.75 V), 주행 54~56(13.5~14.0 V).
   - 실차(2026-11-02, 공회전): 조회가 성공해 raw 56 = 14.0 V. 같은 때 OBD 동글 기록 13.8 V와 0.25 V 단위 안에서 맞음. 목적지 이름 `com.jci.vbs.settings` 확정. 신호가 몇 초마다 오는지는 기록하지 않아 미확인입니다.
   - 순정 `settingsc`는 값 조회 도구가 아니라 설정 서비스의 자체 시험 프로그램이라(시험 값을 쓸 수 있음) 쓰지 않습니다.
+- 실차 확인(0.7.2 주행, 2026-11-03, 약 22분, `probe` 기록. 0.7.3에서 이 기록은 없애고 아래 미끄러짐 기록으로 바꿈)
+  - 바퀴 속도 `com.jci.vbs.bcm.WheelSpeedNotification`(`(qqqqqqt)` = 프레임 번호, 0, FL, FR, RL, RR, 시각): 약 102 ms마다 빠짐없이 옴. 정지 10000, 최대 19894(98.9 km/h), 네 바퀴가 함께 움직여 0.01 km/h·순서 확인. 시각 칸은 늘 0. 연결 직후 `GetWheelSpeed` 조회는 시동 직후의 묵은 값(전부 10000)을 돌려줌.
+  - 단수 `GearPosNotification`(`y`, 바뀔 때만): 0~5와 14(주차 직전 후진)만 나옴 → 0 = N, 1~6, 14 = R. CAN 0x165의 4비트를 VIP가 VIM 0x103으로 보냄(독립 검토).
+  - 조향각 `SteeringWheel`: 내내 32766. VIP가 CAN 0x086 조향 바이트를 읽지 않고, 0x119 마스크가 항상 0x7E이며, CMU `EPAS_Control`에 처리가 없음(독립 검토). 사용 불가.
+  - `DR_ClutchSW`·`DR_NeutralSW`: 수동 변속 중에도 늘 0. `EngineLoad`: 0/1뿐. 출처 CAN 0x4FA가 이 차에 없거나 뜻이 다른 것으로 봄. 사용 불가.
+  - `FuelGaugePosition`: 2분에 수백 번 바뀌며 61~182(한 번 16). 최대 182 × 0.25 L ≈ 45 L(탱크)과 맞지만 출렁임을 거르지 않은 값. 보류.
+  - 브레이크 페달 `BrakePedalDepressedStatus`: 1/2(2 = 밟음으로 보임). 브레이크 압력이 있어 쓰지 않음.
+  - 미끄럼 제어 경고등 `com.jci.vbs.vwm.DrvSlipCtlLamp_D_Rq`: 한 번 3이 되었다가 0.22초 만에 0. 이 주행은 TC를 꺼서 개입 표시인지 판단 못 함. ABS·브레이크 경고등은 내내 0(고장 경고용이라 제외).
+  - ABS/TCS 작동 비트(CAN 0x211)는 VDT 안 기록에만 쓰이고 SMDB·D-Bus로 나오지 않음. 클러치 페달 위치(CAN 0x130 → VIM 0x15A)는 CMU가 버림(독립 검토).
+- 미끄러짐 기록(0.7.3, 화면 표시 없음): 바퀴 속도로 헛돎·LSD·잠김을 가를 수 있는지 보는 실험 기록입니다. 페이지가 열려 있을 때만 D-Bus로 듣습니다(바퀴 속도, 단수, 미끄럼 제어 경고등; 조회는 `GetGearPos` 한 번).
+  - 바퀴 속도 신호마다 한 줄: 네 바퀴 + 그 순간의 SMDB 값(속도, yaw, 횡·종 G, 액셀, 브레이크) + 단수 + 경고등.
+  - 이벤트 조건: `spin` 뒷바퀴 평균이 앞바퀴보다 5 % 넘게 빠름 / `lr` 액셀 30 % 이상에서 뒷바퀴 좌우 차이가 회전으로 생기는 몫(yaw × 뒤 윤거 1.505 m)보다 5 % 넘게 큼(안쪽 한 바퀴 헛돎 = 오픈 디퍼렌셜, 둘이 같이 = LSD) / `lock` 10 bar 이상 제동에서 한 바퀴가 네 바퀴 평균보다 8 % 넘게 느림 / `lamp` 경고등 값이 바뀜.
+  - 이벤트는 첫 조건 줄 1초 전부터 마지막 조건 줄 1초 뒤까지를 `meters.txt.slip`에 씁니다(`ev N start why=… rows=… t0=<첫 조건 줄 시각> peak …` 다음 `ev N +ms …` 줄, 조건 줄 끝에 `*이유`). 60줄이 넘게 이어지면 같은 번호의 `ev N cont …`로 나눠 씁니다. 바퀴 신호가 0.5초 넘게 끊기면 그때까지를 쓰고, 다음 이벤트는 끊긴 뒤의 줄만 앞 맥락으로 씁니다. 첫 이벤트부터 2분 동안 6건까지(페이지를 다시 열어도 그대로), 넘으면 개수만 셉니다. 연결 직후 경고등 첫 값이 0이 아니면 그것도 이벤트입니다. 파일은 192 KB에서 `.1` 하나를 남기고 넘깁니다. SAVE LOGS가 `meters.txt*`로 함께 가져갑니다.
+  - 2분마다와 마지막 페이지가 닫힐 때 `meters.txt`에 `slip noise …`(이벤트가 아닌 평속 줄의 spin·lr·lock 평균·표준편차·극값 = 기준이 넘어야 할 잡음)와 `slip rows= events= dropped=`, 경고등 변화는 바로 `slip lamp a -> b` 줄로 남깁니다.
+  - 기준값(5 %, 5 %, 8 %)은 잡기 위한 넉넉한 값입니다. 실차 잡음과 이벤트를 보고 화면 기능의 기준을 정합니다.
 - 화면 `meters/gui/_cmumeters`
   - `cmumetersHook.js`: Applications 항목을 더하고, 순정 Drive Record(`vdt`) 이벤트로 MMUI 화면 전환을 받아 우리 앱으로 돌립니다(MZD-AIO와 같은 방식, 독립 구현).
   - `CmuMetersTmplt.js`: 시안의 4장 화면을 캔버스로 그립니다. 초당 그리기 횟수를 데몬 로그에 남깁니다.

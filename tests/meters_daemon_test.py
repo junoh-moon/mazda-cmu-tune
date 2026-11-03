@@ -8,8 +8,7 @@ import base64, json, os, re, socket, struct, subprocess, sys, tempfile, time
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 FIELDS = ['LatitudeByGPS', 'VehicleSpeed', 'EngineSpeed', 'AccelPedalPosition', 'LongitudinalAccelerometer',
           'YawRate', 'BrakePressure', 'EngClnt_Te_Actl', 'DR_IntakeAirTemp', 'Out-CarTemperature', 'SomeBinary',
-          'LateralAcceleration', 'LongitudinalAccelerometer_Qf', 'LateralAccelaration_Qf', 'SteeringWheel', 'FuelGaugePosition',
-          'DR_ClutchSW', 'DR_NeutralSW', 'EngineLoad']
+          'LateralAcceleration', 'LongitudinalAccelerometer_Qf', 'LateralAccelaration_Qf']
 fails = 0
 
 
@@ -260,7 +259,12 @@ def dbus_voltage_test(exe, tmp):
                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
     s = socket.socket(); s.bind(('127.0.0.1', 0)); port = s.getsockname()[1]; s.close()
     log = os.path.join(tmp, 'dlog.txt')
-    d = subprocess.Popen([exe, '--shm', os.path.join(tmp, 'none'), '--port', str(port), '--log', log, '--state', os.path.join(tmp, 'dstate'),
+    dshm = os.path.join(tmp, 'dsmdb')
+    ddb = Smdb(dshm)
+    ddb.vals.update({'VehicleSpeed': 6000, 'EngineSpeed': 1725, 'YawRate': 2047, 'AccelPedalPosition': 100,
+                     'BrakePressure': 152, 'LongitudinalAccelerometer_Qf': 1, 'LateralAccelaration_Qf': 1})
+    ddb.write()
+    d = subprocess.Popen([exe, '--shm', dshm, '--port', str(port), '--log', log, '--state', os.path.join(tmp, 'dstate'),
                           '--pid', os.path.join(tmp, 'dpid'), '--dbus', bus])
     try:
         time.sleep(0.3)
@@ -290,27 +294,60 @@ def dbus_voltage_test(exe, tmp):
         j = wait_for(ws, lambda j: j['volt'] is not None and abs(j['volt'] - 12.75) < 1e-9, 8)
         check(j and abs(j['volt'] - 12.75) < 1e-9, f'query answered by VBS: raw 51 -> 12.75 V ({j and j["volt"]})')
         check(fv.calls >= 1, f'VBS saw the query ({fv.calls} calls)')
-        # probe: wheel speeds, gear and steering are only recorded (count, interval, range in the log)
-        for k in range(3):
-            fv.send(4, '/com/jci/vbs/bcm', 'com.jci.vbs.bcm', 'WheelSpeedNotification', None, '(qqqqqqt)',
-                    struct.pack('<6H4xQ', 10000 + k, 10010, 10020, 10030, 7, 8, 123456789012 + k))
-            fv.send(4, '/com/jci/vbs/bcm', 'com.jci.vbs.bcm', 'GearPosNotification', None, 'y', bytes([3 + (k == 2) + 16 * (k == 1)]))
-            fv.send(4, '/com/jci/vbs/vdt', 'com.jci.vbs.vdt', 'SteWhlComp_An_Est', None, 'q', struct.pack('<H', 32000 + 100 * k))
-            fv.send(4, '/com/jci/vbs/vwm', 'com.jci.vbs.vwm', 'DrvSlipCtlLamp_D_Rq', None, 'y', bytes([2 * (k == 1)]))
-            fv.send(4, '/com/jci/vbs/vwm', 'com.jci.vbs.vwm', 'BrkLamp_B_Rq', None, 'b', struct.pack('<I', k == 2))
-            fv.send(4, '/com/jci/vbs/bcm', 'com.jci.vbs.bcm', 'BrakePedalDepressedStatus', None, 'y', bytes([k]))
-            # same member on another interface or with another signature: ignored
-            fv.send(4, '/com/jci/vbs/bcm', 'com.jci.vbs.bcm', 'DrvAntiLckLamp_D_Rq', None, 'y', bytes([9]))
-            fv.send(4, '/com/jci/vbs/vwm', 'com.jci.vbs.vwm', 'DrvAntiLckLamp_D_Rq', None, 'q', struct.pack('<H', 9))
-            time.sleep(0.1)
+        # slip study: every wheel message is a row; spin, rear left-right, lock and lamp changes are
+        # written as events (1 s before to 1 s after) to <log>.slip, the cruising noise to the log
+        def rows(ws4, n, vbs=None):
+            for _ in range(n):
+                (vbs or fv).send(4, '/com/jci/vbs/bcm', 'com.jci.vbs.bcm', 'WheelSpeedNotification', None, '(qqqqqqt)',
+                        struct.pack('<6H4xQ', 1, 0, *[10000 + int(x * 100) for x in ws4], 0))
+                time.sleep(0.03)
+        fv.send(4, '/com/jci/vbs/bcm', 'com.jci.vbs.bcm', 'GearPosNotification', None, 'y', bytes([3]))
+        fv.send(4, '/com/jci/vbs/vwm', 'com.jci.vbs.vwm', 'DrvSlipCtlLamp_D_Rq', None, 'y', bytes([0]))
+        fv.send(4, '/com/jci/vbs/vwm', 'com.jci.vbs.vwm', 'DrvSlipCtlLamp_D_Rq', None, 'q', struct.pack('<H', 9))   # wrong signature
+        rows((60, 60, 60, 60), 15)                    # cruising at 10 % throttle: noise only
+        rows((60, 60, 66, 66), 65)                    # rears 10 % ahead for 2 s: spin, longer than one part
+        rows((60, 60, 60, 60), 12)
+        ddb.vals['AccelPedalPosition'] = 500; ddb.write(); time.sleep(0.2)
+        rows((60, 60, 60, 66), 3)                     # 50 % throttle, right rear 10 % ahead, no turn: lr
+        rows((60, 60, 60, 60), 12)
+        # turning left at 10 deg/s: the outer (right) rear runs 0.95 km/h ahead by geometry -> no lr event
+        ddb.vals['YawRate'] = 2047 + 265; ddb.write(); time.sleep(0.2)
+        rows((60, 60, 60, 60.95), 3)
+        rows((60, 60, 60, 60), 2)
+        ddb.vals['YawRate'] = 2047
+        ddb.vals['AccelPedalPosition'] = 0; ddb.vals['BrakePressure'] = 244; ddb.write(); time.sleep(0.2)
+        rows((60, 60, 60, 50), 3)                     # 30 bar, one rear behind: lock
+        rows((60, 60, 60, 60), 12)
+        ddb.vals['BrakePressure'] = 152; ddb.write(); time.sleep(0.2)
+        fv.send(4, '/com/jci/vbs/vwm', 'com.jci.vbs.vwm', 'DrvSlipCtlLamp_D_Rq', None, 'y', bytes([3]))
+        rows((60, 60, 60, 60), 2)
+        fv.send(4, '/com/jci/vbs/vwm', 'com.jci.vbs.vwm', 'DrvSlipCtlLamp_D_Rq', None, 'y', bytes([0]))
+        rows((60, 60, 60, 60), 12)
+        time.sleep(0.8)                               # the wheel messages pause: no old rows as context,
+        rows((60, 60, 66, 66), 1)                     # and when they stop again the event is written
+        time.sleep(1.0)
+        sl5 = open(log + '.slip').read()
+        check(re.search(r'ev 5 start why=spin rows=1 ', sl5) is not None,
+              'after a pause: no rows before the trigger; wheel messages stopping write the event (1 row)')
         time.sleep(0.3)
         text = open(log).read()
-        check('probe first wheel via signal: 10000 10010 10020 10030 7 8 t=123456789012' in text, 'probe: first wheel message logged with all six values')
-        check('probe first gear via signal: 3' in text and 'probe first steering signal: 32000' in text, 'probe: first gear and steering logged')
-        check('probe first DrvSlipCtlLamp_D_Rq: 0' in text and 'probe first BrkLamp_B_Rq: 0' in text and
-              'probe first BrakePedalDepressedStatus: 0' in text and 'DrvAntiLckLamp' not in text,
-              'probe: first lamp and pedal values logged; wrong interface or signature ignored')
-        check('probe wheel query refused' in text and 'probe gear query refused' in text, 'probe: getters without an owner are logged once, nothing else happens')
+        sl = open(log + '.slip').read() if os.path.exists(log + '.slip') else ''
+        heads = re.findall(r'ev (\d+) start why=(\w+(?:,\w+)*) rows=(\d+)', sl)
+        check([h[1] for h in heads] == ['spin', 'lr', 'lock', 'lamp', 'spin'], f'slip events: spin, lr, lock, lamp, spin; none for the turn ({heads})')
+        cont = re.findall(r'ev 1 cont why=spin rows=(\d+) t0=(\d+)', sl)
+        t01 = re.findall(r'ev 1 start why=spin rows=\d+ t0=(\d+)', sl)
+        check(heads and heads[0][2] == '60' and cont and cont[0][0] == '25' and t01 and cont[0][1] == t01[0] and int(t01[0]) > 0,
+              f'long spin event: 10 rows before, 65, 10 after, written as 60 + 25 rows of one event with its trigger time ({heads[:1]}, {cont})')
+        check(re.search(r'ev 1 -\d+ v=60\.0 w=60\.00,60\.00,60\.00,60\.00 yaw=0\.0 ay=- ax=- thr=10 brk=0 gear=3 lamp=0 spin=0\.0 lr=0\.0 lock=0\.0\n', sl) is not None and
+              re.search(r'ev 1 \+0 v=60\.0 w=60\.00,60\.00,66\.00,66\.00 .* spin=10\.0 lr=0\.0 lock=-4\.8 \*spin\n', sl) is not None,
+              'event rows: time from the trigger, wheels, SMDB values, gear, lamp, the numbers and why')
+        check(re.search(r'ev 2 \+0 .*thr=50 .* lr=9\.5 .* \*lr\n', sl) is not None and
+              re.search(r'ev 3 \+0 .*thr=0 brk=30 .* lock=-13\.0 \*lock\n', sl) is not None,
+              'lr needs throttle (rear right +6 km/h -> 9.5 %), lock needs the brake (30 bar, -13 %)')
+        check('slip lamp first 0' in text and 'slip lamp 0 -> 3' in text and 'slip lamp 3 -> 0' in text and 'lamp 0 -> 9' not in text,
+              'lamp changes logged with time; wrong signature ignored')
+        check('gear query refused' in text, 'gear query without an owner: logged once, nothing else happens')
+        fv.close()
         fv.close()
         # restart of the bus: reconnects
         bd.terminate(); bd.wait(3)
@@ -321,18 +358,25 @@ def dbus_voltage_test(exe, tmp):
         j = wait_for(ws, lambda j: j['volt'] is not None and abs(j['volt'] - 14.0) < 1e-9, 4)
         check(j and abs(j['volt'] - 14.0) < 1e-9, 'bus restarted -> reconnected, new value 14.0 V')
         check(d.poll() is None, 'daemon alive through the bus restart')
+        # after the reconnection the lamp is unknown: a first value other than 0 is an event
+        fv2 = FakeVbs(bus, 56)
+        time.sleep(0.3)
+        fv2.send(4, '/com/jci/vbs/vwm', 'com.jci.vbs.vwm', 'DrvSlipCtlLamp_D_Rq', None, 'y', bytes([3]))
+        rows((60, 60, 60, 60), 12, fv2)
+        rows((60, 60, 66, 66), 1, fv2); rows((60, 60, 60, 60), 11, fv2)   # the 7th event in 2 min: only counted
+        time.sleep(0.3)
+        sl = open(log + '.slip').read()
+        check(re.search(r'ev 6 start why=lamp rows=11 ', sl) is not None and 'slip lamp first 3' in open(log).read(),
+              'reconnected: the lamp is unknown again; a first value of 3 is an event')
+        check('ev 7 ' not in sl, 'six events in 2 min, the 7th is not written')
+        fv2.close()
         ws.s.close()
         time.sleep(0.5)
         check('dbus closed (no page)' in open(log).read(), 'last page gone -> D-Bus connection closed (idle)')
         text = open(log).read()
-        check(re.search(r'probe wheel_id n=3 every=\d+ms lo=10000 hi=10002 last=10002', text) is not None and
-              'probe wheel_fr n=3' in text and 'probe gear values 3:1 4:1 19:1' in text and
-              re.search(r'probe steer_sig n=3 every=\d+ms lo=32000 hi=32200', text) is not None and
-              re.search(r'probe slip_lamp n=3 every=\d+ms lo=0 hi=2 last=0 chg=2', text) is not None and
-              re.search(r'probe brake_lamp n=3 every=\d+ms lo=0 hi=1 last=1 chg=1', text) is not None and
-              re.search(r'probe brake_pedal n=3 every=\d+ms lo=0 hi=2 last=2 chg=2', text) is not None and
-              'probe abs_lamp' not in text,
-              'probe report when the last page closes: counts, ranges, gear values')
+        m = re.search(r'slip noise spin n=(\d+) avg=0\.00 sd=0\.00 ext=0\.00 lr n=\d+ avg=0\.00 sd=0\.00 ext=0\.00 lock n=\d+', text)
+        check(m is not None and int(m.group(1)) >= 15, f'slip report: cruising noise ({m and m.group(0)})')
+        check(re.search(r'slip rows=\d+ events=6 dropped=1', text) is not None, 'slip report: rows, events, and the 7th event in the window only counted')
     finally:
         d.terminate()
         try:
@@ -473,9 +517,7 @@ def main():
         db.vals.update({'VehicleSpeed': 6421, 'EngineSpeed': 1725, 'YawRate': 2047 + 265, 'AccelPedalPosition': 123,
                         'BrakePressure': 152, 'EngClnt_Te_Actl': 128, 'DR_IntakeAirTemp': 70, 'Out-CarTemperature': 0,
                         'LongitudinalAccelerometer': 4000, 'LateralAcceleration': 4000,
-                        'LongitudinalAccelerometer_Qf': 1, 'LateralAccelaration_Qf': 1,
-                        'SteeringWheel': 32766, 'FuelGaugePosition': 41,
-                        'DR_ClutchSW': 1, 'DR_NeutralSW': 0, 'EngineLoad': 23})
+                        'LongitudinalAccelerometer_Qf': 1, 'LateralAccelaration_Qf': 1})
         db.write()
         wait_for(ws, lambda j: j['smdb'] == 1, 3)
         # a mapped database becomes live only when values move (an idling engine jitters)
@@ -623,28 +665,12 @@ def main():
         ws = Ws(port, key='MMMMMMMMMMMMMMMMMMMMMM==')
         j = wait_for(ws, lambda j: True, 2)
         check(j and j['live'] == 0, f'quick reconnect on frozen values: first frame not live ({j and j["live"]})')
-        # all pages closed above: the G learning since the last report is in the log
+        # all pages closed above: the G sensor counts since the last report are in the log
         lg = open(log).read()
         gs = re.findall(r'g sensor (lon|lat) qf=(\d+) ticks ok=(\d+) badqf=(\d+) stale=(\d+)', lg)
         check({g[0] for g in gs} == {'lon', 'lat'} and any(int(g[2]) > 0 for g in gs) and any(int(g[3]) > 0 for g in gs)
               and any(g[0] == 'lon' and int(g[4]) > 0 for g in gs),
               f'G sensor report per sensor when the last page closes: good, bad-flag and frozen ticks ({gs[:2]})')
-        check(re.search(r'probe steer_smdb n=\d+ every=\d+ms lo=32766 hi=32766', lg) is not None and
-              re.search(r'probe fuel_smdb n=\d+ every=\d+ms lo=41 hi=41', lg) is not None and
-              re.search(r'probe clutch_sw n=\d+ every=\d+ms lo=1 hi=1 last=1 chg=0', lg) is not None and
-              re.search(r'probe neutral_sw n=\d+ every=\d+ms lo=0 hi=0', lg) is not None and
-              re.search(r'probe engine_load n=\d+ every=\d+ms lo=23 hi=23', lg) is not None,
-              'probe: SMDB steering, fuel gauge, clutch/neutral switches and engine load recorded')
-        # a switch that changes once between two report windows is still counted
-        ws.s.close(); time.sleep(0.5)        # the report above was written; no page now
-        poke(shm, 'DR_ClutchSW', 0); db.vals['DR_ClutchSW'] = 0
-        wc = Ws(port, key='NNNNNNNNNNNNNNNNNNNNNN==')
-        wait_for(wc, lambda j: True, 2); time.sleep(0.3)
-        wc.s.close(); time.sleep(0.5)
-        check(re.search(r'probe clutch_sw n=\d+ every=\d+ms lo=0 hi=0 last=0 chg=1', open(log).read()) is not None,
-              'probe: a change across two reports counts (chg=1)')
-        ws = Ws(port, key='MMMMMMMMMMMMMMMMMMMMMM==')
-        wait_for(ws, lambda j: True, 2)
         # values that changed while no page was open, then froze: not live when a page comes back
         wtmp = Ws(port, key='JJJJJJJJJJJJJJJJJJJJJJ==')
         ws.s.close(); wtmp.s.close()

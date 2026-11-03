@@ -1140,7 +1140,15 @@ static int build_frame(char *buf, size_t cap, uint64_t t)
         brk = g_fld[F_BRK].raw * BRK_BAR_PER_COUNT - BRK_BAR_OFFSET;
         if (brk < 0) brk = 0;
     }
-    if (have_kmh && have_rpm) gear = gear_from(kmh, rpm, g_ax_ok && fabs(g_ax_filt) < 0.05);
+    if (have_kmh && have_rpm) gear = gear_from(kmh, rpm, g_ax_ok && fabs(g_ax_filt) < 0.05);   /* also learns k */
+    /* shown gear: the car's own signal while it is known (page open: D-Bus), else the estimate.
+     * Frame: 1-6, 0 = N, -1 = R, null = none (the estimate never gives N or R) */
+    {
+        int eg = g_ecu_gear;
+        if (eg >= 0 && eg <= 6) gear = eg;
+        else if (eg == 14) gear = -1;
+        else if (gear == 0) gear = -2;   /* nothing known */
+    }
     tr_put(t, have_thr, thr, have_brk, brk);
 
     if (!buf) { stats_tick(t, 0); return 0; }   /* no page: sampled for the history and learning only */
@@ -1154,7 +1162,7 @@ static int build_frame(char *buf, size_t cap, uint64_t t)
         char sv[24], sr[24], sg[16], say[24], sax[24], sth[24], sbr[24];
         NUM(have_kmh, "%.2f", kmh, sv);
         NUM(have_rpm, "%.0f", rpm, sr);
-        NUM(gear > 0, "%d", gear, sg);
+        NUM(gear >= -1, "%d", gear, sg);
         NUM(have_ay, "%.3f", ay, say);
         NUM(have_ax, "%.3f", ax_out, sax);
         NUM(have_thr, "%.1f", thr, sth);

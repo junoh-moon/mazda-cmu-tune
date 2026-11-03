@@ -106,6 +106,15 @@ CmuMetersModel.prototype.onMessage = function (text)
 
 function cmuNum(v) { return (typeof v === "number" && isFinite(v)) ? v : null; }
 
+/* the gear as shown: 1-6, N (0) and R (-1) from the car's own signal, else the daemon's estimate */
+function cmuGear(g)
+{
+    if (g === null || g === undefined) { return null; }
+    if (g === 0) { return "N"; }
+    if (g === -1) { return "R"; }
+    return (g >= 1 && g <= 6) ? String(g) : null;
+}
+
 /* one 100 ms slot of the pedal history (the same rules as the daemon's) */
 CmuMetersModel.prototype._trPut = function (slot, thr, brk)
 {
@@ -779,7 +788,8 @@ CmuMetersTmplt.prototype._drawDrive = function ()
     this._text(690, 120, "LAT", 15, C.dim); this._text(690, 156, cmuFmt(d.lat === null || d.lat === undefined ? null : Math.abs(d.lat), 2), 36, d.lat === null ? C.dim : C.ink, "left", true);
     this._text(690, 210, "LONG", 15, C.dim); this._text(690, 246, cmuFmt(d.lon, 2), 36, d.lon === null ? C.dim : C.ink, "left", true);
     this._text(690, 300, "SPEED", 15, C.dim); this._text(690, 336, cmuFmt(d.v, 0), 36, d.v === null ? C.dim : C.ink, "left", true);
-    this._text(690, 390, "GEAR", 15, C.dim); this._text(690, 426, d.gear ? String(d.gear) : "--", 36, d.gear ? C.ink : C.dim, "left", true);
+    var eg = cmuGear(d.gear);
+    this._text(690, 390, "GEAR", 15, C.dim); this._text(690, 426, eg !== null ? eg : "--", 36, eg !== null ? C.ink : C.dim, "left", true);
 };
 
 CmuMetersTmplt.prototype._drawEngine = function ()
@@ -794,7 +804,8 @@ CmuMetersTmplt.prototype._drawEngine = function ()
     this._shiftMark(56, 64);
     this._text(24, 200, "RPM", 15, C.dim);
     this._text(24, 250, cmuFmt(d.rpm, 0), 48, d.rpm === null ? C.dim : C.ink, "left", true);
-    this._text(270, 390, d.gear ? String(d.gear) : "-", 220, d.gear ? C.ink : C.dim, "center", true);
+    var gg = cmuGear(d.gear);
+    this._text(270, 390, gg !== null ? gg : "-", 220, gg !== null ? C.ink : C.dim, "center", true);
     this._text(270, 420, "GEAR", 15, C.dim, "center");
     this._text(470, 182, "THROTTLE", 15, C.dim); this._text(770, 182, cmuFmt(d.thr, 0, " %"), 15, C.ink, "right");
     this._hbar(470, 190, 300, 22, s.thr === null ? null : s.thr / 100, C.thr);
@@ -945,7 +956,8 @@ CmuMetersTmplt.prototype._drawVitals = function ()
     this._text(px(120), 300, "120", 14, C.dim, "center"); this._text(px(130), 300, "130", 14, C.dim, "right");
     this._rect(24, 330, 752, 1, C.line);
     this._text(24, 368, "INTAKE", 15, C.dim); this._text(24, 410, cmuFmt(d.it, 0, " \u00b0C"), 36, d.it === null ? C.dim : C.ink, "left", true);
-    this._text(214, 368, "GEAR", 15, C.dim); this._text(214, 410, d.gear ? String(d.gear) : "--", 36, d.gear ? C.ink : C.dim, "left", true);
+    var vg = cmuGear(d.gear);
+    this._text(214, 368, "GEAR", 15, C.dim); this._text(214, 410, vg !== null ? vg : "--", 36, vg !== null ? C.ink : C.dim, "left", true);
     this._text(404, 368, "OUTSIDE", 15, C.dim); this._text(404, 410, cmuFmt(d.ot, 0, " \u00b0C"), 36, d.ot === null ? C.dim : C.ink, "left", true);
     var vcol = d.volt === null || d.volt === undefined ? C.dim : (d.volt <= CMUMETERS.VOLT_CRIT ? C.crit : (d.volt < CMUMETERS.VOLT_LOW ? C.warn : C.ink));
     this._text(594, 368, "VOLTAGE", 15, C.dim); this._text(594, 410, cmuFmt(d.volt, 1, " V"), 36, vcol, "left", true);
@@ -957,7 +969,8 @@ CmuMetersTmplt.prototype._drawQuiet = function ()
     var flash = m.shiftOn() && s.rpm !== null && s.rpm >= m.cfg.shift && (Math.floor(m.now() / 250) % 2 === 0);
     if (flash) { this._rect(0, 0, CMUMETERS.W, 14, CMUMETERS.C.warn); }
     else { this._rpmBar(0, 14, s.rpm, 60); }
-    this._text(776, 456, d.gear ? String(d.gear) : "", 54, "#5c6461", "right", true);
+    var qg = cmuGear(d.gear);
+    this._text(776, 456, qg !== null ? qg : "", 54, "#5c6461", "right", true);
 };
 
 CmuMetersTmplt.prototype._draw = function ()

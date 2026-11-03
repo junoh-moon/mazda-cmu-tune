@@ -221,6 +221,14 @@ function el() {
   check(rc[0] !== rc[1] && rc[1] === 'rgb(232,236,234)' && rc[2] === 'rgb(240,163,58)' && rc[3] === 'rgb(229,72,59)',
         'rpm bar colour runs green, white, amber, red');
   check(calls.fillText.indexOf('94 %') >= 0 && calls.fillText.indexOf('12 bar') >= 0, 'throttle % and brake bar');
+  // GEAR: the car's own N (0) and R (-1), nothing for an unknown value
+  for (const [g, want] of [[0, 'N'], [-1, 'R'], [6, '6'], [null, '-'], [9, '-']]) {
+    feed(Object.assign({}, full, { gear: g })); advance(300);
+    calls.fillText.length = 0; feed(Object.assign({}, full, { gear: g })); advance(40);
+    check(calls.fillText.indexOf(want) >= 0 && (want === '-' ? calls.fillText.indexOf('N') < 0 && calls.fillText.indexOf('R') < 0 : true),
+          `ENGINE gear ${g} -> "${want}"`);
+  }
+  feed(full); advance(300);
   t.handleControllerEvent('cw');
   // TRACE: throttle and brake on one 0-100 axis; the daemon's 60 s history first, frames extend it
   calls.fillText.length = 0; feed(full); advance(300);

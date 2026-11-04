@@ -29,25 +29,34 @@ answer=0
 [ -n "$ROOT" ] || mount -o rw,remount "$USB" 2>/dev/null || :
 log_line() { printf '%s\n' "$1" >> "$LOG" 2>/dev/null || :; }
 log_block() { { printf '== %s\n' "$1"; awk 1 "$2"; } >> "$LOG" 2>/dev/null || :; }   # awk 1: end with a newline
-[ -x "$DIALOG" ] || { log_line 'touch: jci-dialog missing; nothing changed'; exit 1; }
 
 # One screen at a time: a second start (e.g. a copied "._" twin of the entry file) leaves quietly.
 # flock is atomic and the kernel drops it when the holder exits, so a lock never goes stale.
 exec 8> "$ROOT/tmp/cmutune-touch.lock" || exit 1
 flock -n 8 || { log_line 'touch: already running; second start ignored'; exit 0; }
 
-dismiss() { killall -q jci-dialog 2>/dev/null || :; }
+# CMUTUNE-RESTORE at the USB root: no dialog at all, straight back to the original files
+# (no_dialog_restore below). Decided here, before anything could show a screen.
+NO_DIALOG=0; [ ! -f "$USB/CMUTUNE-RESTORE" ] || NO_DIALOG=1
+[ "$NO_DIALOG" = 1 ] || [ -x "$DIALOG" ] || { log_line 'touch: jci-dialog missing; nothing changed'; exit 1; }
+
+# Without dialogs (NO_DIALOG=1) a screen is only logged and every question gets the safe answer.
+no_screen() { [ "$NO_DIALOG" = 1 ] || return 1; log_line "screen not shown: $1"; answer=0; }
+dismiss() { [ "$NO_DIALOG" = 1 ] || killall -q jci-dialog 2>/dev/null || :; }
 show_progress() {
+    ! no_screen "$1" || return 0
     dismiss
     "$DIALOG" --info --title="$TITLE" --text="$1" --no-cancel >/dev/null 2>&1 &
 }
 ask_two() {   # left returns 0 (safe), right returns 1
+    ! no_screen "$1" || return 0
     dismiss; answer=0; shown=$(uptime_s)
     "$DIALOG" --confirm --title="$TITLE" --text="$1" --ok-label="$2" --cancel-label="$3" >/dev/null 2>&1 || answer=$?
     screen_ok
     return "$answer"
 }
 ask_three() { # 0 / 1 / 2 left to right; only navigates or leads to a two-button confirm
+    ! no_screen "$1" || return 0
     dismiss; answer=0; shown=$(uptime_s)
     "$DIALOG" --3-button-dialog --title="$TITLE" --text="$1" --ok-label="$2" --cancel-label="$3" \
         --button3-label="$4" >/dev/null 2>&1 || answer=$?
@@ -445,6 +454,34 @@ optional_left_screen() {
     return 1
 }
 
+# CMUTUNE-RESTORE (an empty file at the USB root): back to the original files with no dialog,
+# for a screen that keeps restarting. The trigger is renamed first, so a stick left in does not
+# repeat it. The work is FIX's (to_original always): every step is atomic and recognised again
+# on the next run, so a power cut part way is finished by running it once more. Restarts only
+# when something changed and everything is back (as FIX).
+restore_snapshot() {   # what the menu reports for every item, and the two pinned sm files
+    run_menu > /dev/null 2>&1
+    awk '/^(profiler|phase1|console|menus|cache|meters) *:/ {sub(/ *\(.*$/, ""); printf "%s;", $0}' "$OUT"
+    sm_sum
+}
+no_dialog_restore() {
+    NO_DIALOG=1
+    if mv -f "$USB/CMUTUNE-RESTORE" "$USB/CMUTUNE-RESTORE.done" 2>/dev/null; then sync
+    else log_line 'restore: could not rename CMUTUNE-RESTORE (it will run again next time)'; fi
+    log_line 'restore: CMUTUNE-RESTORE found; putting the original files back, no dialog'
+    rs_before=$(restore_snapshot)
+    to_original always; rs_rc=$?
+    rs_after=$(restore_snapshot)
+    log_line "restore: result=$rs_rc"
+    if [ "$rs_before" = "$rs_after" ]; then
+        log_line 'restore: nothing changed; no restart'
+    elif [ "$rs_rc" = 1 ]; then
+        log_line 'restore: not every file is original yet; no restart (run it again, or FIX)'
+    else
+        do_restart
+    fi
+}
+
 main_menu() {
     run_menu >/dev/null 2>&1
     fw=$(state 'firmware  :'); p1=$(state 'phase1    :')
@@ -490,7 +527,7 @@ main_menu() {
 
 log_line "touch: started $(date 2>/dev/null) uptime=$(uptime_s)"
 START_SUM=$(sm_sum)
-main_menu
+if [ "$NO_DIALOG" = 1 ]; then no_dialog_restore; else main_menu; fi
 ensure_registered
 ro_report
 dismiss   # never leave a progress window behind

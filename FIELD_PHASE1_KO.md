@@ -57,6 +57,15 @@ CMU TUNE은 쓰지 않는 서비스(CD, DVD, TV, DAB, Sirius, Pandora, Stitcher,
 - **화면이 아예 안 뜨거나, 떴다가 꺼지거나, 재시작이 반복될 때**: 손대지 마십시오.
   - 정상 부팅이 두 번 이어서 확인되지 않으면, 세 번째 부팅에서 원래 파일로 자동 복구됩니다.
   - 그 뒤 USB를 꽂으면 `CMU TUNE was removed automatically` 창이 한 번 뜹니다. 로그 저장과 mazda-aa-dr 재등록은 그 전에 이미 끝나 있습니다.
+- **화면이 계속 재시작되어 CMU TUNE 창을 누를 수 없을 때 (창 없이 원래대로)**:
+  1. PC에서 CMU TUNE USB **최상위**에 `CMUTUNE-RESTORE`라는 이름의 **빈 파일**을 만드십시오. 확장자를 붙이지 마십시오.
+     - Windows: 메모장에서 아무것도 쓰지 않고 저장할 때 파일 형식을 `모든 파일`로 고르고 이름을 `CMUTUNE-RESTORE`로 하십시오. 탐색기에서 `.txt`가 붙지 않았는지 확인하십시오.
+     - Mac/Linux: 터미널에서 `touch /Volumes/<USB 이름>/CMUTUNE-RESTORE`(Linux는 USB가 연결된 경로)를 실행하십시오.
+  2. 주차하고 엔진을 켠 상태에서 USB를 꽂으십시오. 창은 뜨지 않습니다. `REMOVE`와 같은 방법으로 원래 파일로 되돌리고, 바뀐 것이 있으면 CMU가 스스로 재시작합니다.
+  3. 시작하자마자 파일 이름이 `CMUTUNE-RESTORE.done`으로 바뀝니다. 그래서 USB를 꽂아 둔 채여도 되풀이되지 않습니다. 다시 하려면 이름을 `CMUTUNE-RESTORE`로 되돌리십시오.
+  4. 진행 기록은 USB의 `cmutune-touch-log.txt`에 남습니다. 이미 원래 상태였으면 아무것도 바꾸지 않고 재시작도 하지 않습니다.
+  5. 중간에 전원이 꺼져도 파일은 원래 것 아니면 CMU TUNE 것으로 남습니다. 그럴 때는 `CMUTUNE-RESTORE.done`의 이름을 `CMUTUNE-RESTORE`로 되돌려 한 번 더 하십시오.
+  - 화면이 정상으로 돌아오면 이 파일을 지우거나 `.done` 상태로 두십시오. 평소 설치와 제거는 화면의 `INSTALL`과 `REMOVE`로 하십시오.
 - **`The last install or removal did not finish.` 창이 뜰 때**: 오른쪽 `FIX`를 누르십시오. 원래 파일로 되돌리고 재시작합니다.
 - **`Install did not finish. Nothing was changed.` 창이 뜰 때**: 아무것도 바뀌지 않은 상태입니다. `cmutune-touch-log.txt`를 보내 주십시오.
 - **mazda-aa-dr 때문에 설치를 거부할 때**: 예를 들어 `MX5 AA DR stopped itself earlier.` 창입니다.

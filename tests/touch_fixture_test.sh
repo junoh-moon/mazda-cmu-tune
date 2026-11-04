@@ -438,6 +438,33 @@ rm -f "$F/trial.calls"
 
 check 'no internal terms on any screen' '! grep -qiE "phase|measur|probation|rebaseline|boot log|uptime" "$F/alldialogs"'
 
+# 13. CMUTUNE-RESTORE at the USB root: back to the original files with no dialog at all
+RT=$U/CMUTUNE-RESTORE
+orig_all() { sm_is "$ORIG_SM" && ! prof_on && cmp -s "$F/jci/gui/framework/js/Websockets.js" "$ORIG_WS" && cmp -s "$F/jci/gui/apps/system/js/systemApp.js" "$ROOTFS/jci/gui/apps/system/js/systemApp.js"; }
+reset; repin; : > "$RT"; touch_run
+check 'restore, not installed: no dialog, nothing changed, no restart' '[ ! -s "$DLOG" ] && orig_all && ! restarted && grep -q "^restore: nothing changed" "$LOG_U"'
+check 'restore: trigger renamed first' '[ ! -e "$RT" ] && [ -f "$RT.done" ]'
+touch_run
+check 'restore: .done only -> the normal first screen' 'grep -q "CMU TUNE is not installed" "$DLOG"'
+touch_run 1 1; reset
+check 'restore: installed for the next checks' 'sm_is "$P1_SM" && prof_on'
+: > "$RT"; touch_run
+check 'restore, installed: originals back, no dialog, restarted' 'orig_all && [ ! -s "$DLOG" ] && restarted && grep -q "^restore: CMUTUNE-RESTORE found" "$LOG_U" && pin_ok'
+check 'restore, installed: trigger renamed' '[ ! -e "$RT" ] && [ -f "$RT.done" ]'
+: > "$RT"; touch_run
+check 'restore again: nothing changed, no restart (idempotent)' 'orig_all && [ ! -s "$DLOG" ] && ! restarted && grep -q "^restore: nothing changed" "$LOG_U"'
+# cut off half way (Websockets.js already back, the rest still ours): finished by the next run
+touch_run 1 1; reset
+cp "$ORIG_WS" "$F/jci/gui/framework/js/Websockets.js"
+: > "$RT"; touch_run
+check 'restore after a half-finished removal: all original, restarted' 'orig_all && [ ! -s "$DLOG" ] && restarted'
+# a dialog program that is missing or broken does not matter
+touch_run 1 1; reset; mv "$F/jci/tools/jci-dialog" "$F/jci-dialog.away"
+: > "$RT"; touch_run
+mv "$F/jci-dialog.away" "$F/jci/tools/jci-dialog"
+check 'restore without jci-dialog: originals back, restarted' 'orig_all && restarted'
+rm -f "$RT" "$RT.done"; reset; repin
+
 # 12. USB entry: the .up name expression starts touch.sh only when exactly one CMUTUNE.ID exists
 NAME=$(python3 -c "import sys; sys.path.insert(0,'$REPO/tools'); import make_entry; print(make_entry.ENTRY_NAME)")
 cat > "$U/cmutune/touch.sh.real" < "$U/cmutune/touch.sh"

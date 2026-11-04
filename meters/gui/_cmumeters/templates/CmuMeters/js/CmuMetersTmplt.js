@@ -14,13 +14,16 @@
  *
  * TRACE: throttle (%) and brake (bar) on one 0-100 axis over the last 10/20/60 s. The daemon keeps
  * 60 s of 100 ms slots and sends them when a page connects ({"hist":1,...}); frames extend it.
+ *
+ * FUEL (design/meters_next_mockup.html): this drive's economy from the ECU's fuel and distance
+ * counters. The daemon sends the values once a second ({"fuel":1,...}); "cut" comes with every frame.
  */
 log.addSrcFile("CmuMetersTmplt.js", "_cmumeters");
 
 var CMUMETERS = {
     URL: "ws://127.0.0.1:52764/",
     W: 800, H: 480,
-    PAGES: ["DRIVE", "ENGINE", "TRACE", "VITALS", "QUIET"],
+    PAGES: ["DRIVE", "ENGINE", "TRACE", "VITALS", "FUEL", "QUIET"],
     TRACE_N: 600, TRACE_SLOT_MS: 100,   // history: 60 s of 100 ms slots (as the daemon)
     TRACE_FILL_MS: 300,          // skipped slots up to this gap take the new value; longer gaps stay empty
     TRACE_WINDOWS: [10, 20, 60],  // seconds shown, chosen by touch or the knob
@@ -44,9 +47,12 @@ var CMUMETERS = {
     COOL_HIGH_ON: 105, COOL_HIGH_OFF: 102, COOL_HOT_ON: 120, COOL_HOT_OFF: 117,
     VOLT_LOW: 12.0, VOLT_CRIT: 11.8,   // colour only (cranking dips below these for a moment)
     FUEL_STALE_MS: 3000,          // the FUEL message comes once a second: older than this is "--"
+    FUEL_BAR_FULL: 30,            // INSTANT bar 0-30 km/L
+    FUEL_CHART_MIN: 25,           // the 60-minute chart is 0-25 km/L at least
     G_TRAIL_MS: 1500, G_SECTORS: 24,
     C: { bg: "#0b0d0e", ink: "#e8ecea", dim: "#7d8783", line: "#262c2e", cold: "#5aa7e0",
-         warn: "#f0a33a", crit: "#e5483b", thr: "#7fcf8f", ok: "#8fbf9a" },
+         warn: "#f0a33a", crit: "#e5483b", thr: "#7fcf8f", ok: "#8fbf9a",
+         faint: "#5c6461", plot: "#0f1213", ref: "#aab2ae", good: "#7fcf8f" },
     FONT: "Tipperary, Arial, Helvetica, sans-serif",
     page: 0,                   // kept while the GUI runs, so the dashboard reopens on the same page
     pending: null              // shift alert settings not yet sent to the daemon (kept across screens)
@@ -1058,6 +1064,122 @@ CmuMetersTmplt.prototype._drawVitals = function ()
     this._text(594, 368, "VOLTAGE", 15, C.dim); this._text(594, 410, cmuFmt(d.volt, 1, " V"), 36, vcol, "left", true);
 };
 
+/* FUEL (design/meters_next_mockup.html, B4): DRIVE AVG, INSTANT bar (0-30 km/L, white tick = DRIVE
+ * AVG, grey triangle = TOTAL AVG), the 60-minute chart (six 5-minute bars, dimmer, then thirty 1-minute
+ * bars, one pitch; the current minute rightmost and lighter; DRIVE AVG dashed) and five tiles. The
+ * daemon sends the values once a second ({"fuel":1,...}); the CUT state comes with every frame. */
+var CMU_FUEL = { x0: 484, x1: 776, yT: 84, yB: 214, pitch: (776 - 484) / 30,   // chart: 1-min bars at x 484-776
+                 bx0: 24, bx1: 560, by: 290, bh: 26 };                            // INSTANT bar
+
+function cmuHm(sec)   // uptime as h:mm
+{
+    if (sec === null || sec === undefined) { return "--"; }
+    var m = Math.floor(sec / 60);
+    return Math.floor(m / 60) + ":" + (m % 60 < 10 ? "0" : "") + (m % 60);
+}
+
+// the chart's top: 25 km/L, or more in steps of 5 with about 8 % room over the highest bar or the line
+function cmuFuelTop(f)
+{
+    var top = cmuNum(f.avg) || 0, all = (f.bars || []).concat(f.coarse || []), i;
+    for (i = 0; i < all.length; i++) { if (cmuNum(all[i]) !== null && all[i] > top) { top = all[i]; } }
+    return Math.max(CMUMETERS.FUEL_CHART_MIN, Math.ceil(top * 1.08 / 5) * 5);
+}
+
+CmuMetersTmplt.prototype._measure = function (s, size)
+{
+    var w = this.ctx.measureText ? this.ctx.measureText(s) : null;
+    return w && isFinite(w.width) && w.width > 0 ? w.width : s.length * size * 0.6;
+};
+
+// a value with a small dim unit after it (none for "--"); a value wider than maxw shrinks, never spills
+CmuMetersTmplt.prototype._valUnit = function (x, y, s, unit, size, color, align, maxw)
+{
+    var c = this.ctx, us = Math.round(size * 0.42), u = unit && s !== "--" ? " " + unit : "", sw, uw, k;
+    c.font = "bold " + size + "px " + CMUMETERS.FONT; sw = this._measure(s, size);
+    c.font = "bold " + us + "px " + CMUMETERS.FONT; uw = u ? this._measure(u, us) : 0;
+    if (maxw && sw + uw > maxw) {
+        k = maxw / (sw + uw);
+        size = Math.floor(size * k * 10) / 10; us = Math.floor(us * k * 10) / 10; sw *= k; uw *= k;
+    }
+    if (align === "right") { x -= sw + uw; }
+    this._text(x, y, s, size, color, "left", true);
+    if (u) { this._text(x + sw, y, u, us, CMUMETERS.C.dim, "left", true); }
+};
+
+CmuMetersTmplt.prototype._tri = function (x0, y0, x1, y1, x2, y2, color)
+{
+    var c = this.ctx;
+    c.beginPath(); c.moveTo(x0, y0); c.lineTo(x1, y1); c.lineTo(x2, y2); c.closePath();
+    c.fillStyle = color; c.fill();
+};
+
+CmuMetersTmplt.prototype._dash = function (x0, x1, y)   // a 2 px dashed line (6 on, 4 off) from rectangles
+{
+    var x;
+    for (x = x0; x < x1; x += 10) { this._rect(x, y - 1, Math.min(6, x1 - x), 2, CMUMETERS.C.ink); }
+};
+
+CmuMetersTmplt.prototype._fuelChart = function (f)
+{
+    var C = CMUMETERS.C, P = CMU_FUEL, xo0 = P.x0 - 6 * P.pitch, max = f ? cmuFuelTop(f) : CMUMETERS.FUEL_CHART_MIN, i, g, v;
+    var avg = f ? cmuNum(f.avg) : null, self = this;
+    function y(v) { return P.yB - (P.yB - P.yT) * Math.min(max, v) / max; }
+    function bar(x, v, color) { if (cmuNum(v) !== null) { self._rect(x + 1.5, y(v), P.pitch - 3, P.yB - y(v), color); } }
+    this._text(xo0, 74, "5 min", 13, C.dim);
+    this._text(P.x0, 74, "1 min \u00b7 km/L", 13, C.dim);
+    this._rect(xo0, P.yT, P.x1 - xo0, P.yB - P.yT, C.plot);
+    for (g = 10; g < max; g += 10) { this._rect(xo0, y(g), P.x1 - xo0, 1, C.line); }
+    if (f && f.coarse) { for (i = 0; i < 6; i++) { bar(xo0 + i * P.pitch, f.coarse[i], C.faint); } }   // older: dimmer
+    if (f && f.bars) { for (i = 0; i < 30; i++) { v = f.bars[i]; bar(P.x0 + i * P.pitch, v, i === 29 ? C.faint : C.dim); } }
+    if (avg !== null) { this._dash(xo0, P.x1, y(avg)); }
+    this._text(xo0, 232, "\u221260", 13, C.dim);
+    this._text(P.x0, 232, "\u221230", 13, C.dim);
+    if (avg !== null) { this._dash(600, 622, 228); this._text(628, 232, "DRIVE", 13, C.dim); }
+    this._text(P.x1, 232, "now", 13, C.dim, "right");
+};
+
+CmuMetersTmplt.prototype._drawFuel = function ()
+{
+    var C = CMUMETERS.C, P = CMU_FUEL, m = this.model, f = m.fuelData(), cut = m.cut(), K = CMUMETERS.FUEL_BAR_FULL;
+    var avg = f ? cmuNum(f.avg) : null, inst = f ? cmuNum(f.inst) : null, total = f ? cmuNum(f.total) : null, i;
+    function bx(v) { return P.bx0 + (P.bx1 - P.bx0) * Math.max(0, Math.min(K, v)) / K; }
+    function col(v) { return v === null ? C.dim : C.ink; }
+    this._text(24, 36, "FUEL", 18, C.dim);
+    this._text(24, 96, "DRIVE AVG", 18, C.dim);
+    this._valUnit(24, 214, cmuFmt(avg, 1), "km/L", 120, col(avg), "left", 390);   // ends by x 414, clear of the chart
+    this._fuelChart(f);
+    // INSTANT
+    // the TOTAL marker runs along the label row: a label it would cover is left out (only at TOTAL
+    // AVG below about 5 or above about 21 km/L). Label spans allow for the wider car font.
+    var tx = total !== null ? bx(total) : null, self = this;
+    function free(x0, x1) { return tx === null || tx + 9 < x0 || tx - 9 > x1; }
+    if (free(24, 100)) { this._text(24, 276, "INSTANT", 15, C.dim); }
+    this._rect(P.bx0, P.by, P.bx1 - P.bx0, P.bh, C.line);
+    if (free(P.bx1 - 154, P.bx1 - 94)) {
+        this._rect(P.bx1 - 152, 266, 2, 12, C.ink); this._text(P.bx1 - 144, 276, "DRIVE", 13, C.dim);
+    }
+    if (free(P.bx1 - 66, P.bx1)) {
+        this._tri(P.bx1 - 66, 267, P.bx1 - 54, 267, P.bx1 - 60, 276, C.ref); this._text(P.bx1, 276, "TOTAL", 13, C.dim, "right");
+    }
+    if (cut) { this._rect(P.bx0, P.by, P.bx1 - P.bx0, P.bh, C.good); }
+    else if (inst !== null) { this._rect(P.bx0, P.by, bx(inst) - P.bx0, P.bh, C.ink); }
+    if (avg !== null) { this._rect(bx(avg) - 2, P.by - 8, 4, P.bh + 16, C.bg); this._rect(bx(avg) - 1, P.by - 8, 2, P.bh + 16, C.ink); }
+    if (tx !== null) { self._tri(tx - 7, P.by - 20, tx + 7, P.by - 20, tx, P.by - 9, C.ref); }
+    for (i = 0; i <= K; i += 10) { this._text(bx(i), P.by + P.bh + 22, String(i), 13, C.dim, i === 0 ? "left" : (i === K ? "right" : "center")); }
+    if (cut) { this._text(776, P.by + P.bh - 2, "CUT", 40, C.good, "right", true); }
+    else { this._valUnit(776, P.by + P.bh - 2, cmuFmt(inst, 1), "km/L", 40, col(inst), "right", 196); }
+    // tiles
+    var X = [24, 174, 324, 474, 624], tiles = [["TOTAL AVG", total, 1, "km/L"], ["USED", f ? cmuNum(f.used) : null, 2, "L"],
+                 ["CUT", f ? cmuNum(f.cutpct) : null, 0, "%"], ["TIME", null, 0, ""], ["DISTANCE", f ? cmuNum(f.dist) : null, 1, "km"]];
+    this._rect(24, 364, 752, 1, C.line);
+    for (i = 0; i < tiles.length; i++) {
+        var s = i === 3 ? cmuHm(f ? cmuNum(f.up) : null) : cmuFmt(tiles[i][1], tiles[i][2]);
+        this._text(X[i], 390, tiles[i][0], 15, C.dim);
+        this._valUnit(X[i], 427, s, tiles[i][3], 32, s === "--" ? C.dim : C.ink, "left", i === 4 ? 152 : 144);
+    }
+};
+
 CmuMetersTmplt.prototype._drawQuiet = function ()
 {
     var m = this.model, s = m.shown, d = m.digits || {};
@@ -1076,6 +1198,7 @@ CmuMetersTmplt.prototype._draw = function ()
     else if (page === "ENGINE") { this._drawEngine(); }
     else if (page === "TRACE") { this._drawTrace(); }
     else if (page === "VITALS") { this._drawVitals(); }
+    else if (page === "FUEL") { this._drawFuel(); }
     else { this._drawQuiet(); }
     if (page !== "QUIET") { this._dots(); }
     this._back(page === "QUIET");

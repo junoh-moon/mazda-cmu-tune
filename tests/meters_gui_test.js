@@ -149,12 +149,12 @@ function el() {
 {
   let clock = 5000000;
   const timers = [];
-  const calls = { fillText: [], fillRect: [], errors: 0 };
+  const calls = { fillText: [], fillRect: [], rectStyle: [], textStyle: [], errors: 0 };
   const ctx2d = new Proxy({}, { get(t, k) {
     if (k in t) return t[k];
-    if (k === 'fillText') return (s, x) => { if (typeof s !== 'string') calls.errors++; calls.fillText.push(s); calls.textX = calls.textX || {}; calls.textX[s] = x; };
+    if (k === 'fillText') return (s, x) => { if (typeof s !== 'string') calls.errors++; calls.fillText.push(s); calls.textStyle.push(t.fillStyle); calls.textX = calls.textX || {}; calls.textX[s] = x; };
     if (k === 'measureText') return (s) => ({ width: String(s).length * 80 });   // wider than Arial, like the car font
-    if (k === 'fillRect') return function () { for (const x of arguments) if (!isFinite(x)) calls.errors++; calls.fillRect.push(Array.from(arguments)); };
+    if (k === 'fillRect') return function () { for (const x of arguments) if (!isFinite(x)) calls.errors++; calls.fillRect.push(Array.from(arguments)); calls.rectStyle.push(t.fillStyle); };
     return function () { for (const a of arguments) if (typeof a === 'number' && !isFinite(a)) calls.errors++; };
   }, set(t, k, v) { t[k] = v; return true; } });
   const sockets = [];
@@ -338,9 +338,12 @@ function el() {
   check(calls.fillText.indexOf('VOLTAGE') >= 0 && calls.fillText.indexOf('--') >= 0, 'VITALS voltage "--" without a value');
   feed(Object.assign({}, full, { volt: 13.75 })); calls.fillText.length = 0; advance(300);
   check(calls.fillText.indexOf('13.8 V') >= 0, 'voltage 13.75 shown as 13.8 V');
+  t.handleControllerEvent('cw');
+  calls.fillText.length = 0; feed(full); advance(40);
+  check(calls.fillText.indexOf('FUEL') >= 0 && calls.fillText.indexOf('DRIVE AVG') >= 0, 'FUEL after VITALS');
   t.handleControllerEvent('cw'); t.handleControllerEvent('cw');
   calls.fillText.length = 0; feed(full); advance(40);
-  check(calls.fillText.indexOf('DRIVE') >= 0, 'five pages, then back to DRIVE');
+  check(calls.fillText.indexOf('DRIVE') >= 0 && calls.fillText.indexOf('FUEL') < 0, 'six pages (FUEL, QUIET), then back to DRIVE');
   t.handleControllerEvent('ccw');
   calls.fillText.length = 0; feed(full); advance(40);
   check(calls.fillText.indexOf('64') < 0 && calls.fillText.indexOf('ENGINE') < 0, 'ccw goes back to QUIET (no numbers)');
@@ -370,12 +373,12 @@ function el() {
   // tap a page dot
   const L = parent.children[0].listeners;
   function touch(x0, y0, x1, y1, ms) { L.mousedown({ clientX: x0, clientY: y0 }); clock += ms || 100; L.mouseup({ clientX: x1, clientY: y1 }); }
-  touch(420, 462, 420, 462);
+  touch(410, 462, 410, 462);
   calls.fillText.length = 0; feed(full); advance(40);
-  check(calls.fillText.indexOf('VITALS') >= 0, 'tapping the fourth dot opens VITALS (5 dots centred on 400)');
+  check(calls.fillText.indexOf('VITALS') >= 0, 'tapping the fourth dot opens VITALS (6 dots centred on 400)');
   // swipes: left = next page, right = previous; slow drags and vertical moves do nothing
   touch(600, 240, 400, 250, 200);
-  check(vm.runInContext('CMUMETERS.page', ctx) === 4, 'swipe left -> next page (QUIET)');
+  check(vm.runInContext('CMUMETERS.page', ctx) === 4, 'swipe left -> next page (FUEL)');
   touch(300, 240, 520, 230, 200);
   check(vm.runInContext('CMUMETERS.page', ctx) === 3, 'swipe right -> previous page (VITALS)');
   touch(600, 240, 400, 250, 1500);
@@ -501,6 +504,94 @@ function el() {
   check(beeps.length === 1, 'first rise after a gap: 6,800 then 7,100 beeps (no 300 rpm needed the first time)');
   advance(3500); live(1000, { shift: 7000, shon: 1, beep: 1 });
   check(t.model.cfg.shift === 7000, 'after 3 s the daemon setting is used again');
+  // FUEL (design/meters_next_mockup.html B4): values once a second from the daemon, CUT with every frame
+  {
+    vm.runInContext('CMUMETERS.page = 4', ctx);
+    const ink = '#e8ecea', good = '#7fcf8f', faint = '#5c6461', dim = '#7d8783';
+    const near = (a, b) => Math.abs(a - b) < 0.05;
+    const draw = () => {   // one frame on its own
+      advance(40);
+      calls.fillText.length = 0; calls.fillRect.length = 0; calls.rectStyle.length = 0; calls.textStyle.length = 0;
+      t.model.step(); t._draw();
+    };
+    t.model.fuel = null;
+    feed(Object.assign({}, full, { cut: 0 })); draw();
+    check(['FUEL', 'DRIVE AVG', 'INSTANT', 'TOTAL AVG', 'USED', 'CUT', 'TIME', 'DISTANCE', '5 min', '1 min · km/L', '−60', '−30', 'now']
+          .every((k) => calls.fillText.indexOf(k) >= 0), 'FUEL: title, labels, tiles and the chart axis');
+    check(calls.fillText.filter((k) => k === '--').length === 7 && calls.fillText.indexOf(' km/L') < 0 && calls.fillText.filter((k) => k === 'DRIVE').length === 1,
+          'FUEL without values: seven "--" (no units), no DRIVE legend in the chart');
+    const bars = [11.2, 12.5, 9.8, 14.1, 15.6, 16.2, 15.9, 17.0, 16.4, 13.2, 8.7, 7.9, 10.5, 12.8, 14.6, 15.1, 18.3, 27.5, 17.2, 16.0,
+                  14.4, 13.6, 12.1, 11.4, 9.6, 13.8, 15.2, 16.8, 16.1, 16.4];
+    const msg = { fuel: 1, up: 2730, avg: 13.43, inst: 15.81, total: 12.6, used: 2.523, cutpct: 10.4, dist: 33.812, bars,
+                  coarse: [null, null, null, 9.4, 12.2, 13.5] };
+    feed(msg); draw();
+    check(['13.4', '15.8', '12.6', '2.52', '10', '0:45', '33.8'].every((k) => calls.fillText.indexOf(k) >= 0) &&
+          calls.fillText.filter((k) => k === ' km/L').length === 3 && calls.fillText.indexOf(' L') >= 0 && calls.fillText.indexOf(' %') >= 0 &&
+          calls.fillText.indexOf(' km') >= 0, 'FUEL values: DRIVE AVG, INSTANT, TOTAL AVG, USED, CUT %, TIME h:mm, DISTANCE with units');
+    const pitch = (776 - 484) / 30;
+    const barRects = calls.fillRect.map((r, i) => [r, calls.rectStyle[i]]).filter(([r]) => near(r[2], pitch - 3));
+    check(barRects.length === 33 && barRects.filter(([, c]) => c === faint).length === 4 && barRects[32][1] === faint &&
+          near(barRects[32][0][0], 484 + 29 * pitch + 1.5) && near(barRects[0][0][0], 484 - 6 * pitch + 3 * pitch + 1.5),
+          `chart: 3 five-minute bars (dimmer) and 30 one-minute bars, one pitch, the current minute lighter (${barRects.length})`);
+    // scale: 27.5 is the highest -> 0-30 km/L; the DRIVE AVG line dashed at 13.43
+    const y = (v, max) => 214 - 130 * v / max;
+    const tall = barRects.find(([r]) => near(r[0], 484 + 17 * pitch + 1.5));
+    check(tall && near(tall[0][1], y(27.5, 30)), 'chart scale 0-30 when a bar reaches 27.5');
+    check(calls.fillRect.filter((r) => r[3] === 2 && r[2] <= 6 && near(r[1], y(13.43, 30) - 1)).length >= 30, 'DRIVE AVG dashed across the chart');
+    const top = vm.runInContext('cmuFuelTop', ctx);
+    check(top({ avg: 13.4, bars: [20.1], coarse: [] }) === 25 && top({ avg: 23.4, bars: [33.5], coarse: [null] }) === 40 &&
+          top({ avg: 24, bars: [], coarse: [] }) === 30, 'chart top: 25, else steps of 5 with room over the highest bar or line');
+    // INSTANT: white bar to 15.8 of 30, DRIVE tick at 13.4, TOTAL triangle at 12.6
+    const bx = (v) => 24 + 536 * v / 30;
+    check(calls.fillRect.some((r, i) => r[0] === 24 && r[1] === 290 && near(r[2], bx(15.81) - 24) && calls.rectStyle[i] === ink),
+          'INSTANT bar filled to 15.8 of 30 km/L');
+    check(calls.fillRect.some((r, i) => near(r[0], bx(13.43) - 1) && r[1] === 282 && r[2] === 2 && r[3] === 42 && calls.rectStyle[i] === ink),
+          'white DRIVE AVG tick on the INSTANT bar');
+    feed(Object.assign({}, msg, { inst: 45 })); draw();
+    check(calls.fillRect.some((r) => r[0] === 24 && r[1] === 290 && r[2] === 536) && calls.fillText.indexOf('45.0') >= 0,
+          'INSTANT above 30: the bar is full, the number is not clamped');
+    // CUT: the bar full green, green "CUT" in the readout's place (the tile label is the other "CUT")
+    feed(Object.assign({}, full, { cut: 1 })); draw();
+    check(calls.fillRect.some((r, i) => r[0] === 24 && r[1] === 290 && r[2] === 536 && calls.rectStyle[i] === good) &&
+          calls.fillText.filter((k) => k === 'CUT').length === 2 && calls.textStyle[calls.fillText.indexOf('CUT')] === good &&
+          calls.fillText.indexOf('45.0') < 0, 'fuel cut: INSTANT bar full green, readout "CUT" only');
+    feed(Object.assign({}, full, { cut: 0 })); draw();
+    check(calls.fillText.filter((k) => k === 'CUT').length === 1 && calls.fillText.indexOf('45.0') >= 0, 'cut over: the number is back');
+    // stopped: INSTANT "--", the bar empty, DRIVE tick and TOTAL kept
+    feed(Object.assign({}, msg, { inst: null })); draw();
+    check(!calls.fillRect.some((r, i) => r[1] === 290 && r[0] === 24 && calls.rectStyle[i] === ink) &&
+          calls.fillRect.some((r) => near(r[0], bx(13.43) - 1) && r[1] === 282) && calls.fillText.indexOf('12.6') >= 0 &&
+          calls.fillText.filter((k) => k === '--').length === 1, 'stopped: INSTANT "--", empty bar, DRIVE tick and TOTAL stay');
+    // the TOTAL marker never covers a label: the one under it is left out
+    feed(Object.assign({}, msg, { total: 24 })); draw();
+    check(calls.fillText.filter((k) => k === 'DRIVE').length === 1 && calls.fillText.indexOf('INSTANT') >= 0 && calls.fillText.indexOf('TOTAL') >= 0,
+          'TOTAL AVG 24: the DRIVE legend under the marker is left out');
+    feed(Object.assign({}, msg, { total: 29 })); draw();
+    check(calls.fillText.indexOf('TOTAL') < 0 && calls.fillText.filter((k) => k === 'DRIVE').length === 2, 'TOTAL AVG 29: the TOTAL legend is left out');
+    feed(Object.assign({}, msg, { total: 3 })); draw();
+    check(calls.fillText.indexOf('INSTANT') < 0 && calls.fillText.indexOf('TOTAL') >= 0, 'TOTAL AVG 3: the INSTANT label is left out');
+    feed(msg); draw();
+    check(calls.fillText.indexOf('INSTANT') >= 0 && calls.fillText.indexOf('TOTAL') >= 0 && calls.fillText.filter((k) => k === 'DRIVE').length === 2,
+          'TOTAL AVG 12.6: all labels');
+    // a long drive: TIME in h:mm
+    feed(Object.assign({}, msg, { up: 5430 })); draw();
+    check(calls.fillText.indexOf('1:30') >= 0, 'TIME 5,430 s -> 1:30');
+    check(vm.runInContext('cmuHm(59)', ctx) === '0:00' && vm.runInContext('cmuHm(36000)', ctx) === '10:00' && vm.runInContext('cmuHm(null)', ctx) === '--',
+          'h:mm format');
+    // the daemon stops sending: "--" after 3 s, the frames' CUT does not matter
+    advance(3100); feed(Object.assign({}, full, { cut: 0 })); draw();
+    check(calls.fillText.filter((k) => k === '--').length === 7, 'no FUEL message for 3 s -> "--"');
+    check(calls.errors === 0, 'FUEL draws only finite numbers');
+    // knob: rotate to the neighbours, press does nothing here
+    check(t.handleControllerEvent('selectStart') === 'consumed' && t.handleControllerEvent('select') === 'consumed' &&
+          vm.runInContext('CMUMETERS.page', ctx) === 4, 'knob press on FUEL: nothing changes');
+    t.handleControllerEvent('cw');
+    check(vm.runInContext('CMUMETERS.page', ctx) === 5, 'FUEL -> QUIET');
+    t.handleControllerEvent('ccw'); t.handleControllerEvent('ccw');
+    check(vm.runInContext('CMUMETERS.page', ctx) === 3, 'FUEL <- VITALS');
+    vm.runInContext('CMUMETERS.page = 0', ctx);
+    void dim;
+  }
   // reconnect after the daemon goes away, nothing after cleanUp
   ws.onclose(); advance(2100);
   check(sockets.length === 2, 'reconnects 2 s after the socket closes');

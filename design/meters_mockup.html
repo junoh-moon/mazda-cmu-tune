@@ -54,6 +54,7 @@ a { color: var(--accent); }
     <li><a href="#engine">ENGINE (변속 알림, RPM 눈금)</a></li>
     <li><a href="#trace">TRACE</a></li>
     <li><a href="#vitals">VITALS (냉각수 경고)</a></li>
+    <li><a href="#fuel">FUEL</a></li>
     <li><a href="#quiet">QUIET</a></li>
     <li><a href="#states">값이 없을 때</a></li>
     <li><a href="#changes">0.7.3에서 바뀌는 것</a></li>
@@ -74,12 +75,12 @@ a { color: var(--accent); }
 
 <section aria-labelledby="controls">
   <h2 id="controls">페이지 순서와 조작</h2>
-  <p>페이지는 <b>DRIVE → ENGINE → TRACE → VITALS → QUIET</b> 다섯 개이고 끝에서 처음으로 돌아갑니다. 아래 점 다섯 개가 지금 페이지를 보입니다(QUIET에는 점이 없습니다).</p>
+  <p>페이지는 <b>DRIVE → ENGINE → TRACE → VITALS → FUEL → QUIET</b> 여섯 개이고 끝에서 처음으로 돌아갑니다. 아래 점 여섯 개가 지금 페이지를 보입니다(QUIET에는 점이 없습니다).</p>
   <table>
     <thead><tr><th>입력</th><th>동작</th></tr></thead>
     <tbody>
       <tr><td>노브 돌리기</td><td>다음·이전 페이지. 변속 알림 설정 창이 열려 있으면 변속 시점 ±100 rpm</td></tr>
-      <tr><td>노브 짧게 누르기</td><td>DRIVE: G 최대값(MAX) 지우기 · ENGINE: 설정 창 열기, 창 안에서는 닫기 · TRACE: 시간 폭 10 → 20 → 60 s · VITALS, QUIET: 없음</td></tr>
+      <tr><td>노브 짧게 누르기</td><td>DRIVE: G 최대값(MAX) 지우기 · ENGINE: 설정 창 열기, 창 안에서는 닫기 · TRACE: 시간 폭 10 → 20 → 60 s · VITALS, FUEL, QUIET: 없음</td></tr>
       <tr><td>노브 1초 누르기</td><td>어느 페이지에서든 변속 알림 켜기·끄기. 가운데에 <code>SHIFT BEEP ON/OFF</code>가 1.5초 보입니다. 손을 뗄 때의 누름은 무시합니다</td></tr>
       <tr><td>BACK 키</td><td>설정 창이 열려 있으면 닫기, 아니면 Meters 나가기</td></tr>
       <tr><td>좌우로 밀기</td><td>왼쪽으로 밀면 다음, 오른쪽이면 이전 페이지. 0.8초 안에 80 px 이상, 세로보다 1.5배 넘게 옆으로 민 경우만</td></tr>
@@ -93,7 +94,7 @@ a { color: var(--accent); }
 </section>
 
 <section aria-labelledby="drive">
-  <h2 id="drive"><span class="tag">1 / 5</span>DRIVE</h2>
+  <h2 id="drive"><span class="tag">1 / 6</span>DRIVE</h2>
   <div class="screen"><svg id="s-drive" viewBox="0 0 800 480" role="img" aria-label="DRIVE: G 원, 페달 막대, LAT, LONG, SPEED, GEAR"></svg></div>
   <p class="cap">왼쪽으로 돌며 가볍게 제동하는 순간(횡 0.48 g, 종 −0.30 g, 브레이크 22 bar, 3단 64 km/h).</p>
   <ul class="notes">
@@ -105,7 +106,7 @@ a { color: var(--accent); }
 </section>
 
 <section aria-labelledby="engine">
-  <h2 id="engine"><span class="tag">2 / 5</span>ENGINE</h2>
+  <h2 id="engine"><span class="tag">2 / 6</span>ENGINE</h2>
   <div class="screen"><svg id="s-engine" viewBox="0 0 800 480" role="img" aria-label="ENGINE: TRACK 눈금 회전수 막대, 변속 시점 표시, 큰 단수"></svg></div>
   <p class="cap">기본 설정(변속 시점 7,000 rpm, 눈금 AUTO → TRACK). 3단 6,850 rpm, 134 km/h.</p>
   <ul class="notes">
@@ -148,7 +149,7 @@ a { color: var(--accent); }
 </section>
 
 <section aria-labelledby="trace">
-  <h2 id="trace"><span class="tag">3 / 5</span>TRACE <span class="tag new">0.7.3</span></h2>
+  <h2 id="trace"><span class="tag">3 / 6</span>TRACE <span class="tag new">0.7.3</span></h2>
   <p>방금 몇 초 동안의 회전수와 페달을 흐르는 선으로 봅니다. 오른쪽 끝이 지금입니다. 힐앤토를 돌아볼 때 궁금한 "블립으로 몇 rpm까지 올렸고, 내린 단에 필요한 rpm에 맞았나"를 바로 보이게 합니다.</p>
   <div class="screen"><svg id="s-trace" viewBox="0 0 800 480" role="img" aria-label="TRACE 10초: 위 RPM, 아래 액셀과 브레이크, 내림 변속 판정"></svg></div>
   <p class="cap">10초 예시: 4단 가속 → 강한 제동(최대 82 bar) → 4→3 힐앤토(블립 140 rpm 부족, 주황) → 3→2 힐앤토(60 rpm 넘침, 맞음, 초록) → 2단으로 탈출 → 3단.</p>
@@ -176,7 +177,7 @@ a { color: var(--accent); }
 </section>
 
 <section aria-labelledby="vitals">
-  <h2 id="vitals"><span class="tag">4 / 5</span>VITALS</h2>
+  <h2 id="vitals"><span class="tag">4 / 6</span>VITALS</h2>
   <div class="screen"><svg id="s-vitals" viewBox="0 0 800 480" role="img" aria-label="VITALS: 냉각수 67 °C WARMING, 단수 N"></svg></div>
   <p class="cap">시동 직후 정차 중(중립). 외기 온도는 아직 첫 값이 없습니다.</p>
   <ul class="notes">
@@ -194,8 +195,13 @@ a { color: var(--accent); }
   <p class="cap">경고는 계기판 경고등을 보조할 뿐 대신하지 않습니다. QUIET과 설정 창 위에도 뜹니다.</p>
 </section>
 
+<section aria-labelledby="fuel">
+  <h2 id="fuel"><span class="tag">5 / 6</span>FUEL <span class="tag new">0.7.5</span></h2>
+  <p>이번 시동의 연비(ECU 연료·거리 카운터)입니다. 화면과 값은 <a href="meters_next_mockup.html">meters_next_mockup.html</a>(최종안 B4)에 있습니다.</p>
+</section>
+
 <section aria-labelledby="quiet">
-  <h2 id="quiet"><span class="tag">5 / 5</span>QUIET</h2>
+  <h2 id="quiet"><span class="tag">6 / 6</span>QUIET</h2>
   <div class="two">
     <div><div class="screen"><svg id="s-quiet" viewBox="0 0 800 480" role="img" aria-label="QUIET: 위쪽 가는 회전수 띠와 작은 단수"></svg></div>
       <p class="cap">평소: 위쪽 가장자리 회전수 띠(LINEAR, 60칸)와 오른쪽 아래 작은 단수.</p></div>
@@ -240,7 +246,7 @@ a { color: var(--accent); }
 <section aria-labelledby="decisions">
   <h2 id="decisions">결정 기록</h2>
   <ul class="notes">
-    <li>페이지 다섯 개, 한 페이지에 주인공 하나: 한 번 볼 때 2초를 넘지 않게.</li>
+    <li>페이지 여섯 개, 한 페이지에 주인공 하나: 한 번 볼 때 2초를 넘지 않게.</li>
     <li>숫자는 초당 4번: 10 Hz로 바꾸면 깜빡임처럼 시선을 끕니다.</li>
     <li>브레이크는 bar, 막대는 100 bar에서 가득: Civic Type R의 0~100 bar 게이지와 같고, ABS 제동이 대략 55~85 bar입니다.</li>
     <li>100 bar를 넘는 브레이크는 선을 위에 붙이고 빨간 띠: 축을 꺾거나 그래프를 줄이지 않으려고.</li>
@@ -263,7 +269,7 @@ a { color: var(--accent); }
   var C = { bg: "#0b0d0e", ink: "#e8ecea", dim: "#7d8783", line: "#262c2e", ok: "#8fbf9a", cold: "#5aa7e0",
             warn: "#f0a33a", crit: "#e5483b", thr: "#7fcf8f", faint: "#5c6461", panel: "#15191a", plot: "#0f1213" };
   var F = "Saira Semi Condensed, Arial Narrow, sans-serif";
-  var PAGES = ["DRIVE", "ENGINE", "TRACE", "VITALS", "QUIET"];
+  var PAGES = ["DRIVE", "ENGINE", "TRACE", "VITALS", "FUEL", "QUIET"];
   var K = 25.1, GR = [5.087, 2.991, 2.035, 1.594, 1.286, 1.0];   // rpm per km/h at ratio 1.000 (learned), ND2 6MT
 
   function t(x, y, s, size, fill, anchor, weight) {

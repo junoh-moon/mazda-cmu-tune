@@ -301,7 +301,7 @@ function el() {
     check(t.model.traceTail(1).rpm[0] === 50 * hr[H - 1] && t.model.tr.ds.length === 2, 'history rpm (x 50) and two downshifts loaded');
     advance(40);
     check(calls.fillText.indexOf('DOWNSHIFT') >= 0 && calls.fillText.indexOf('4\u21923') >= 0 && calls.fillText.indexOf('\u2212120') >= 0 &&
-          calls.fillText.indexOf('vs need') >= 0, 'DOWNSHIFT: the last one, 4->3, blip 120 rpm short');
+          calls.fillText.indexOf('vs need') >= 0, 'DOWNSHIFT: the last one, 4->3, 120 rpm short of the need');
     check(calls.fillText.indexOf('5\u21924') < 0 && calls.fillText.indexOf('+150') < 0,
           'two downshifts 3 slots apart: only the newest gets its numbers on the graph');
     check(calls.fillRect.filter((r) => r[2] === 36 && r[3] === 3).length === 2, 'both get the amber needed-rpm bar');

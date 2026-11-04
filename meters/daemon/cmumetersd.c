@@ -30,6 +30,7 @@
  *   --report-ms N:     the period of the meters.txt report (default 120000; shorter for tests)
  *   --shm-history, --shm-vdm: the stock EEM databases read for FUEL (TOTAL AVG; per-drive values, log only)
  *   --minute-ms N:     the length of a FUEL chart minute (default 60000; shorter for tests)
+ *   --ds-replay FILE:  tests only: the downshift rules over recorded samples, then exit (see ds_replay)
  */
 #define _GNU_SOURCE
 #include <arpa/inet.h>
@@ -858,80 +859,440 @@ static void tr_put(uint64_t t, int have_thr, double thr, int have_brk, double br
 }
 
 /* ---------- downshifts for the TRACE page ----------
- * From the car's own gear (page open: D-Bus). A downshift is a new gear (1-6) below the last one;
- * the way between may pass through 0 (neutral). The blip peak is the highest rpm from the moment
- * the old gear was left until DS_POST_MS after the new one arrived (the lever is in before the
- * clutch comes up; later than that the clutch drags the engine to the road speed and the peak
- * would only show that). The needed rpm is the road speed in the new gear when it arrives: speed
- * x k_rpm_per_kmh x the gear's ratio. Each one is logged with the peak at arrival as well, so the
- * window can be checked against the car. Upshifts are not marked. */
+ * The car has no lever sensor: its gear (GearPosNotification, page open) follows the rpm / speed
+ * ratio. It goes to 0 (N) while the clutch is down and moving, and shows the new gear only once the
+ * clutch has brought the engine to the road speed of that gear. So the highest rpm "until the new
+ * gear" (0.7.3-0.7.5) was always at least the need: the clutch had already pulled it there.
+ *
+ * A downshift (0.7.6): gear a (1-6), an optional 0 (N), then gear b < a. What counts is the rpm the
+ * engine had when the clutch took up again, against the need at that moment: under heavy braking the
+ * car can lose 15 km/h while the clutch is down, so the need at clutch-in or at the blip top is not it.
+ * The coupling is found in the samples themselves (the gear signal may come later): from leaving a up
+ * to b's arrival, the start of the last run of samples whose rpm / (speed x k_rpm_per_kmh) is within
+ * DS_ENG_PCT of the ratio of b, a run that still fits when b arrives and lasts DS_ENG_HOLD_MS (two rpm
+ * updates). 2 % rather than a wider band: a blip that is right enters the band as the car slows into
+ * it, and the reading is taken at the band's edge. The sample before the run is the free
+ * engine at the end of the blip: rpm_end. Without such a point the last sample before b appeared is
+ * used (eng=gear in the log, eng=ratio otherwise). err = rpm_end - need, need = speed x
+ * k_rpm_per_kmh x ratio of b, the speed taken at the take-up (the moment the first coupled rpm value
+ * appeared; without a take-up, that of rpm_end), between the speed values around it (it falls about 3 km/h per 0.1 s under hard braking, 150 rpm of need in
+ * 3rd): ds_speed_at. The TRACE mark sits at the coupling sample. A candidate is rejected (logged and
+ * recorded, never shown):
+ *   stop  - the speed went below DS_MIN_KMH between leaving a and b: stopping and pulling away again
+ *   gap   - more than DS_GAP_MS between leaving a and b
+ *   nodata - no rpm or speed sample to measure with
+ * and shown on the page only at DS_SHOW_KMH and DS_SHOW_NEED or more (a slow 3->1 at walking pace
+ * is logged only). ht=1 (heel-and-toe) when the brake reached DS_HT_BAR in the window and the
+ * throttle rose by DS_HT_THR_RISE over its value when a was left; it is logged, shown the same way.
+ * The 0.7.5 number (highest rpm from leaving a to DS_POST_MS after b, against the need at b's
+ * arrival) stays in the log as peak= / peak_diff= for comparison. Upshifts are not marked.
+ *
+ * Gear source: the car's signal while D-Bus is connected (a page is open). Without a page there is
+ * no car gear (the SMDB TransmissionGearPosition, DR_ClutchSW and DR_NeutralSW are always 0 on this
+ * car), so the same rules run on the rpm / speed estimate (gear_from: also 0 while the ratio fits no
+ * gear); those are logged and recorded with src=est and never shown.
+ *
+ * Every candidate is also written to <log>.ds: rows from 1 s before a was left (at most DS_GAP_MS +
+ * 1 s before b) to 1 s after b appeared, at the sampling period, with both gears (car, estimate). */
 #define DS_MAX 16
-#define DS_POST_MS 150
-typedef struct { uint64_t slot; int from, to, need, peak; } ds_t;
+#define DS_POST_MS 150            /* the 0.7.5 peak window after b; also when the result is made */
+#define DS_GAP_MS 3000            /* leaving a to b: a heel-and-toe downshift takes well under 2 s */
+#define DS_MIN_KMH 10.0           /* below this between a and b: a stop, not a downshift */
+#define DS_SHOW_KMH 15.0
+#define DS_SHOW_NEED 1300.0
+#define DS_OK_RPM 100.0           /* the page's green band (CMUMETERS.DS_OK_RPM) */
+#define DS_HT_BAR 5.0
+#define DS_HT_THR_RISE 5.0        /* % */
+#define DS_ENG_PCT 2.0             /* coupled: rpm / speed within this of the gear's ratio, */
+#define DS_ENG_RPM 60.0           /* and at most this far from the need (2 % of 5,000 rpm would be 100) ... */
+#define DS_UNSURE_PCT 8.0          /* without a take-up found, a sample this close to the need may be coupled already */
+#define DS_RAMP_MS 600            /* the longest slow take-up walked back */
+#define DS_RAMP_THR 3.0           /* % throttle: above this a rising rpm may be the driver's */
+#define DS_IN_GEAR_MS 300         /* a straight a -> b change: a was in gear while it fitted this long */
+#define DS_TRACK_RPM 50.0         /* the need moved this much while the rpm stood still (under a quarter of it): not coupled */
+#define DS_ENG_HOLD_MS 100        /* ... and still so this long after (two rpm updates at 10 Hz) */
+#define DS_SPEED_SPAN_MS 300      /* speed values further apart than this are not interpolated */
+#define DS_RPM_UPDATE_MS 100      /* the SMDB rpm and speed change about every 100 ms and are held between */
+#define DS_RING 320               /* samples: 1 s + DS_GAP_MS + 1 s + the result delay at the shortest period (20 ms) */
+#define DS_REC_PRE_MS 1000
+#define DS_REC_POST_MS 1000
+#define DS_REC_PENDING 4
+#define DS_REC_QUOTA 12           /* records per DS_REC_QUOTA_MS */
+#define DS_REC_QUOTA_MS 120000
+#define DS_FILE_MAX 196608
+#define DS_LOG_LINES 60           /* downshift lines per report period */
+typedef struct { uint64_t slot; int from, to, need, rpm; } ds_t;
 static ds_t g_ds[DS_MAX];
-static int g_ds_n, g_ds_i, g_ds_unsent;   /* ring of the newest; g_ds_unsent: the newest not yet in a frame */
-static int g_ds_gear, g_ds_prev = -1, g_ds_track, g_ds_pending, g_ds_from, g_ds_to, g_ds_seen;   /* seen: a valid rpm */
-static double g_ds_peak, g_ds_pre, g_ds_need, g_ds_peak_arr, g_ds_kmh;
-static double g_ds_now_rpm, g_ds_now_kmh;   /* the latest sample (a gear change between ticks uses it) */
-static int g_ds_now_have_rpm, g_ds_now_have_kmh;
-static uint64_t g_ds_at;
+static int g_ds_n, g_ds_i, g_ds_unsent;   /* ring of the newest shown; g_ds_unsent: the newest not yet in a frame */
+typedef struct {
+    uint64_t t;
+    float rpm, v, thr, brk;
+    signed char car, est;                 /* the car's gear (-1 none) and the estimate at this sample */
+    unsigned char has;                    /* 1 rpm, 2 speed, 4 throttle, 8 brake */
+} ds_smp_t;
+static ds_smp_t g_dsr[DS_RING];
+static int g_dsr_n, g_dsr_i;              /* samples kept, next write index */
+static int g_ds_src;                      /* 1 car, 2 estimate: the source the state below follows */
+static int g_ds_gear, g_ds_prev = -1, g_ds_out, g_ds_pending, g_ds_from, g_ds_to, g_ds_id, g_ds_lines, g_ds_dropped;
+static int g_ds_clipped, g_ds_kneed;     /* g_ds_kneed: the sample whose moment gives the need */                  /* the take-up run reached back past the window start */
+static uint64_t g_ds_leave, g_ds_arr, g_ds_since;   /* since: when the current gear's signal came */
+typedef struct { uint64_t t0, t1, mark, eng, leave, arr; int id; char head[280]; } ds_rec_t;
+static ds_rec_t g_ds_rec[DS_REC_PENDING];
+static int g_ds_rec_n, g_ds_rec_quota, g_ds_rec_dropped;
+static uint64_t g_ds_rec_quota_t0;
+static char g_ds_path[600];
 
-static void ds_finish(void)
+static void dsf_(const char *fmt, ...)
 {
-    ds_t *e = &g_ds[g_ds_i];
-    if (!g_ds_seen) {   /* no rpm in the whole window: no numbers to show */
-        logf_("downshift %d->%d v=%.1f: no rpm, not shown", g_ds_from, g_ds_to, g_ds_kmh);
-        g_ds_pending = 0; g_ds_track = 0;
-        return;
-    }
-    e->slot = g_ds_at / TR_SLOT_MS; e->from = g_ds_from; e->to = g_ds_to;
-    e->need = (int)(g_ds_need + 0.5); e->peak = (int)(g_ds_peak + 0.5);
-    g_ds_i = (g_ds_i + 1) % DS_MAX;
-    if (g_ds_n < DS_MAX) g_ds_n++;
-    if (g_ds_unsent < DS_MAX) g_ds_unsent++;
-    logf_("downshift %d->%d v=%.1f need=%d peak=%d diff=%+d peak_at_gear=%.0f pre=%.0f", e->from, e->to, g_ds_kmh,
-          e->need, e->peak, e->peak - e->need, g_ds_peak_arr, g_ds_pre);
-    g_ds_pending = 0; g_ds_track = 0;
+    va_list ap;
+    va_start(ap, fmt);
+    vlog_to(g_ds_path, DS_FILE_MAX, fmt, ap);
+    va_end(ap);
 }
 
-/* a gear notification (called as each one arrives, with the latest rpm and speed sample) */
-static void ds_gear(int eg, uint64_t t)
+static const ds_smp_t *ds_smp(int k)   /* k = 0 the oldest kept */
 {
-    int have_rpm = g_ds_now_have_rpm, have_kmh = g_ds_now_have_kmh;
-    double rpm = g_ds_now_rpm, kmh = g_ds_now_kmh;
-    if (eg == g_ds_prev) return;
-    if (g_ds_pending) ds_finish();   /* the next shift came within the window: the first one ends here */
-    if (g_ds_gear && eg != g_ds_gear && !g_ds_track) {   /* the old gear was left: watch the rpm */
-        g_ds_track = 1; g_ds_peak = g_ds_pre = have_rpm ? rpm : 0; g_ds_seen = have_rpm;
-    }
-    if (eg >= 1 && eg <= 6) {
-        if (g_ds_gear && eg < g_ds_gear && g_ds_track && have_kmh && kmh > 5) {
-            if (have_rpm) { if (!g_ds_seen || rpm > g_ds_peak) g_ds_peak = rpm; g_ds_seen = 1; }   /* the sample at the new gear */
-            g_ds_pending = 1; g_ds_at = t; g_ds_from = g_ds_gear; g_ds_to = eg; g_ds_kmh = kmh;
-            g_ds_need = kmh * g_k_rpm_per_kmh * GEAR_RATIO[eg - 1];
-            g_ds_peak_arr = g_ds_peak;
+    return &g_dsr[(g_dsr_i - g_dsr_n + k + DS_RING) % DS_RING];
+}
+
+/* the newest sample taken at or before t (-1: none) */
+static int ds_before(uint64_t t)
+{
+    int k;
+    for (k = g_dsr_n - 1; k >= 0; k--) if (ds_smp(k)->t <= t) return k;
+    return -1;
+}
+
+/* the speed at time t: between the speed value seen at or before t (from the sample where it first
+ * appeared) and the next different one, if that came within DS_SPEED_SPAN_MS; else the value held at t */
+static int ds_speed_at(uint64_t t, double *v)
+{
+    int k = ds_before(t), a, b;
+    const ds_smp_t *s;
+    if (k < 0 || !(ds_smp(k)->has & 2)) return 0;
+    s = ds_smp(k);
+    for (a = k; a > 0 && (ds_smp(a - 1)->has & 2) && ds_smp(a - 1)->v == s->v; a--) ;
+    for (b = k + 1; b < g_dsr_n && (ds_smp(b)->has & 2) && ds_smp(b)->v == s->v; b++) ;
+    *v = s->v;
+    if (b < g_dsr_n && (ds_smp(b)->has & 2) && ds_smp(b)->t - ds_smp(a)->t <= DS_SPEED_SPAN_MS && t > ds_smp(a)->t)
+        *v = s->v + (ds_smp(b)->v - s->v) * (double)(t - ds_smp(a)->t) / (double)(ds_smp(b)->t - ds_smp(a)->t);
+    return 1;
+}
+
+static void ds_rec_flush(uint64_t now, int all)
+{
+    int i = 0, k;
+    while (i < g_ds_rec_n) {
+        ds_rec_t *r = &g_ds_rec[i];
+        if (!all && now < r->t1) { i++; continue; }
+        dsf_("%s", r->head);
+        for (k = 0; k < g_dsr_n; k++) {
+            const ds_smp_t *s = ds_smp(k);
+            char a[4][16];
+            if (s->t < r->t0 || s->t > r->t1) continue;
+            snprintf(a[0], 16, (s->has & 1) ? "%.0f" : "-", s->rpm); snprintf(a[1], 16, (s->has & 2) ? "%.2f" : "-", s->v);
+            snprintf(a[2], 16, (s->has & 4) ? "%.1f" : "-", s->thr); snprintf(a[3], 16, (s->has & 8) ? "%.1f" : "-", s->brk);
+            dsf_("ds %d %+lld g=%d e=%d rpm=%s v=%s thr=%s brk=%s%s%s", r->id, (long long)s->t - (long long)r->arr, s->car, s->est,
+                 a[0], a[1], a[2], a[3], s->t == r->mark ? " *end" : s->t == r->eng ? " *eng" : "", s->t >= r->leave && (k == 0 || ds_smp(k - 1)->t < r->leave) ? " *leave" : "");
         }
-        if (!g_ds_pending) g_ds_track = 0;
-        g_ds_gear = eg;
-    } else if (eg != 0) {   /* reverse or not known: start again */
-        g_ds_gear = 0; g_ds_track = 0; g_ds_pending = 0;
+        g_ds_rec[i] = g_ds_rec[--g_ds_rec_n];
+    }
+}
+
+/* the moment the rpm value of sample k appeared: a value is held for up to one update, so it is looked
+ * for less than DS_RPM_UPDATE_MS - half a period back (one sample at 50 ms, with room for a late tick) */
+static uint64_t ds_rpm_time(int k)
+{
+    const ds_smp_t *s = ds_smp(k);
+    int a;
+    for (a = k; a > 0 && (ds_smp(a - 1)->has & 1) && ds_smp(a - 1)->rpm == s->rpm &&
+                s->t - ds_smp(a - 1)->t < (uint64_t)(DS_RPM_UPDATE_MS - g_period_ms / 2); a--) ;
+    return ds_smp(a)->t;
+}
+
+/* rpm / speed of sample k is within pct % (at most DS_ENG_RPM when pct is the coupling band) of the need
+ * in gear b (1-6). The speed is taken at the moment the rpm value appeared (the two may be updated at
+ * different times; under hard braking that alone is more than the band); either value is seen up to one
+ * period after it was written, so (win) any need from one period before to one period after counts. */
+static int ds_near(int k, int b, double pct, int win)
+{
+    const ds_smp_t *s = ds_smp(k);
+    uint64_t tr;
+    double v, v0, v2, lo, hi, band;
+    if (!(s->has & 1) || s->rpm < 300) return 0;
+    tr = ds_rpm_time(k);
+    if (!ds_speed_at(tr, &v) || v < 5.0) return 0;
+    if (!win || tr < (uint64_t)g_period_ms || !ds_speed_at(tr - (uint64_t)g_period_ms, &v0)) v0 = v;
+    if (!win || !ds_speed_at(tr + (uint64_t)g_period_ms, &v2)) v2 = v;
+    lo = fmin(v, fmin(v0, v2));
+    hi = fmax(v, fmax(v0, v2));
+    lo *= g_k_rpm_per_kmh * GEAR_RATIO[b - 1]; hi *= g_k_rpm_per_kmh * GEAR_RATIO[b - 1];
+    band = v * g_k_rpm_per_kmh * GEAR_RATIO[b - 1] * pct / 100.0;
+    if (pct == DS_ENG_PCT && band > DS_ENG_RPM) band = DS_ENG_RPM;
+    return s->rpm >= lo - band && s->rpm <= hi + band;
+}
+
+static int ds_fits(int k, int b) { return ds_near(k, b, DS_ENG_PCT, 1); }
+
+/* the need in gear b at the moment sample k's rpm value appeared */
+static int ds_need_at(int k, int b, double *n)
+{
+    double v;
+    if (!(ds_smp(k)->has & 1) || !ds_speed_at(ds_rpm_time(k), &v)) return 0;
+    *n = v * g_k_rpm_per_kmh * GEAR_RATIO[b - 1];
+    return 1;
+}
+
+/* the coupling sample: the start of the run of samples that fit b and still fits at b's arrival (the
+ * clutch stays up once it has taken up); the run must reach DS_ENG_HOLD_MS. A free engine that only
+ * passes through the band during the blip does not end in such a run. -1 when none. */
+static int ds_coupling(int b)
+{
+    int k = ds_before(g_ds_arr), j;
+    if (k < 0 || ds_smp(k)->t < g_ds_leave || !ds_fits(k, b)) return -1;
+    while (k > 0 && ds_smp(k - 1)->t >= g_ds_leave && ds_fits(k - 1, b)) k--;
+    g_ds_clipped = k > 0 && ds_fits(k - 1, b);   /* it fitted already before a was reported left: no free sample */
+    {   /* a free engine held still while the falling need passes through the band merges into the run: the
+         * part where the rpm stood still while the need moved is not coupled (a closer test of following the
+         * need does not hold up against a period of timing doubt) */
+        int st = k, e;
+        for (e = k + 1; e < g_dsr_n && ds_fits(e, b) && ds_smp(e)->t <= g_ds_arr + DS_ENG_HOLD_MS; e++) {
+            double ns, ne;
+            while (st < e && ds_need_at(st, b, &ns) && ds_need_at(e, b, &ne) && fabs(ne - ns) >= DS_TRACK_RPM &&
+                   fabs(ds_smp(e)->rpm - ds_smp(st)->rpm) < 0.25 * fabs(ne - ns)) st++;   /* the rpm stood still */
+        }
+        if (st != k) { k = st; g_ds_clipped = 0; }
+    }
+    for (j = k + 1; j < g_dsr_n && ds_fits(j, b); j++) {
+        if (ds_smp(j)->t >= ds_smp(k)->t + DS_ENG_HOLD_MS) {
+            /* the run allows a period of timing doubt either way; under hard braking that is about 100 rpm
+             * of need, so the need is taken at the run's first sample that also fits without the doubt,
+             * looked for over one period only (later the clutch has long been up). The free engine is
+             * still the sample before the run. */
+            g_ds_kneed = -1;   /* none: the run's start (the doubt is weighed in ds_finish) */
+            for (j = k; j < g_dsr_n && ds_smp(j)->t <= g_ds_arr && ds_smp(j)->t <= ds_smp(k)->t + (uint64_t)g_period_ms; j++)
+                if (ds_near(j, b, DS_ENG_PCT, 0)) { g_ds_kneed = j; break; }
+            return k;
+        }
+    }
+    return -1;
+}
+
+/* a clutch taking up slowly pulls the rpm toward the need over several samples, so the sample before the
+ * fitting run is already part way there. From below that is plain to see: the rpm rises with the throttle
+ * closed (a free engine only rises with the throttle open, held or not). Walk back over such a rise, at
+ * most DS_RAMP_MS, to the sample where it began; a sample with the throttle above DS_RAMP_THR (or not
+ * known) ends the walk. A value held over several samples (one rpm update spans 100 ms) is crossed as
+ * one step. (From above a slow take-up and a free engine falling after the blip look the same; that side
+ * is not walked back.) */
+static int ds_ramp_start(int ke, int kc, int b)
+{
+    int j = ke;
+    double v;
+    /* below the need of its own moment (the need falls while braking: not against the coupled rpm) */
+    if (!(ds_smp(ke)->has & 1) || !(ds_smp(kc)->has & 1) || !ds_speed_at(ds_rpm_time(ke), &v) ||
+        ds_smp(ke)->rpm >= v * g_k_rpm_per_kmh * GEAR_RATIO[b - 1]) return ke;
+    while (j > 0) {
+        const ds_smp_t *c = ds_smp(j);
+        int q = j - 1;
+        if (!(c->has & 4) || c->thr > DS_RAMP_THR) break;   /* the throttle may be driving it: the driver's blip */
+        while (q > 0 && (ds_smp(q)->has & 1) && ds_smp(q)->rpm == c->rpm && c->t - ds_smp(q)->t < DS_RPM_UPDATE_MS) {   /* the held value */
+            if (!(ds_smp(q)->has & 4) || ds_smp(q)->thr > DS_RAMP_THR) return j;   /* the pedal on any sample of it */
+            q--;
+        }
+        if (ds_smp(q)->t < g_ds_leave || ds_smp(kc)->t - ds_smp(q)->t > DS_RAMP_MS || !(ds_smp(q)->has & 1) || ds_smp(q)->rpm >= c->rpm) break;
+        if (!(ds_smp(q)->has & 4) || ds_smp(q)->thr > DS_RAMP_THR) break;
+        j = q;
+    }
+    return j;   /* the lowest value of the rise (ds_rpm_time finds when it appeared) */
+}
+
+/* when gear a was left, for a change straight from a to b (no 0 in between): just after the newest run
+ * of samples that fit a for DS_IN_GEAR_MS (a free engine can pass through a's band for a moment while the
+ * car slows). Looked for back to when a's signal came (since) and at most DS_GAP_MS + DS_IN_GEAR_MS + one
+ * period. Without such a run: a's signal time when that is within the search (a was only just set: a
+ * quick 3 -> 2 -> 1), else the end of the search, so the candidate is rejected as too long (gap). */
+static uint64_t ds_left(int a, uint64_t t, uint64_t since)
+{
+    uint64_t lim = DS_GAP_MS + DS_IN_GEAR_MS + (uint64_t)g_period_ms;
+    int k = ds_before(t), end = -1;
+    for (; k >= 0 && t - ds_smp(k)->t <= lim && ds_smp(k)->t >= since; k--) {
+        if (!ds_fits(k, a)) { end = -1; continue; }
+        if (end < 0) end = k;
+        if (ds_smp(end)->t - ds_smp(k)->t >= DS_IN_GEAR_MS) return end + 1 < g_dsr_n && ds_smp(end + 1)->t <= t ? ds_smp(end + 1)->t : t;
+    }
+    if (t - since <= lim) return since;
+    return t > lim ? t - lim : 0;
+}
+
+/* the rpm rose into the take-up band with the throttle open: the driver's blip reaching the need and the
+ * clutch pulling a short blip up look the same, so it is not graded */
+static int ds_blip_entry(int ke, int kc)
+{
+    const ds_smp_t *e = ds_smp(ke), *c = ds_smp(kc);
+    if (!(e->has & 1) || !(c->has & 1) || e->rpm >= c->rpm) return 0;
+    return !(e->has & 4) || e->thr > DS_RAMP_THR || !(c->has & 4) || c->thr > DS_RAMP_THR;
+}
+
+/* the result of a candidate (called DS_POST_MS after b appeared, or when the next gear comes first) */
+static void ds_finish(void)
+{
+    int k, kc = ds_coupling(g_ds_to), ke, ramped = 0, gapped = 0, kl = ds_before(g_ds_leave), have_v = 1, have_rpm = 0, ht, shown = 0;
+    double vmin = 1e9, brk_max = -1, thr_peak = -1, thr0 = -1, v_leave = -1, peak = -1, rpm_end = 0, v_end = 0, need = 0, v_arr = 0;
+    uint64_t t_end = 0, t_rpm = 0, t_eng;
+    const char *rej = NULL;
+    char line[240], spk[16], sb[16], st[16], sdv[16];
+    g_ds_pending = 0;
+    ke = kc > 0 ? kc - 1 : ds_before(g_ds_arr - 1);   /* the free engine just before the coupling */
+    if (kc > 0) { ke = ds_ramp_start(ke, kc, g_ds_to); ramped = ke != kc - 1; }
+    for (k = 1; k < g_dsr_n; k++) {   /* samples missing in the window (sampling paused): the run may join unseen time */
+        const ds_smp_t *p = ds_smp(k - 1), *c = ds_smp(k);
+        if (c->t >= g_ds_leave && p->t <= g_ds_arr + DS_POST_MS && c->t - p->t > 3 * (uint64_t)g_period_ms) gapped = 1;
+    }
+    t_eng = kc > 0 ? ds_smp(ramped ? ke + 1 : kc)->t : g_ds_arr;   /* a slow take-up: where the clutch began to pull (the mark, win_ms) */
+    if (kl >= 0) {
+        const ds_smp_t *s = ds_smp(kl);
+        if (s->has & 4) thr0 = s->thr;
+        if (s->has & 2) { v_leave = s->v; vmin = s->v; } else have_v = 0;   /* the speed held when a was left counts too */
+    }
+    for (k = 0; k < g_dsr_n; k++) {   /* from leaving a to b (and the sample measured); the 0.7.5 peak to DS_POST_MS after b */
+        const ds_smp_t *s = ds_smp(k);
+        if (s->t < g_ds_leave && k != ke) continue;
+        if (s->t <= g_ds_arr + DS_POST_MS && (s->has & 1) && s->rpm > peak) peak = s->rpm;
+        if (s->t > g_ds_arr && k != ke) continue;   /* the stop check includes the arrival */
+        if (s->has & 2) { if (s->v < vmin) vmin = s->v; } else have_v = 0;
+        if ((s->has & 8) && s->brk > brk_max) brk_max = s->brk;
+        if ((s->has & 4) && s->thr > thr_peak) thr_peak = s->thr;
+    }
+    if (ke >= 0 && (ds_smp(ke)->has & 1)) {
+        const ds_smp_t *s = ds_smp(ke);
+        have_rpm = 1; rpm_end = s->rpm; t_end = s->t;
+        /* the need is the one at the take-up: the speed at the moment the first coupled rpm value appeared
+         * (the free engine's value before it is what the driver brought there). Without a take-up found,
+         * the moment of the measured value itself. */
+        t_rpm = ds_rpm_time(kc > 0 && !ramped ? (g_ds_kneed >= 0 ? g_ds_kneed : kc) : ke);   /* a slow take-up: when it began */
+    }
+    if (!have_rpm || !ds_speed_at(t_rpm, &v_end) || gapped) rej = "nodata";
+    else if (!have_v) rej = "nodata";   /* a gap in the speed feed: not known to be a stop */
+    else if (vmin < DS_MIN_KMH) rej = "stop";
+    else if (g_ds_arr - g_ds_leave > DS_GAP_MS) rej = "gap";
+    else if (kc > 0 && g_ds_clipped) rej = "unsure";   /* coupled before the window began: nothing free to measure */
+    else if (kc <= 0 && ds_near(ke, g_ds_to, DS_UNSURE_PCT, 1)) rej = "unsure";   /* no take-up found and the sample may already be pulled */
+    else if (kc > 0 && ke == kc - 1 && ds_blip_entry(ke, kc)) rej = "unsure";   /* the pedal or the clutch brought it there */
+    if (!ds_speed_at(g_ds_arr, &v_arr)) v_arr = 0;
+    need = v_end * g_k_rpm_per_kmh * GEAR_RATIO[g_ds_to - 1];
+    if (!rej) {
+        /* the take-up moment (and when each value was written) is only known within a sampling period either
+         * way; under hard braking in a low gear that is about 100 rpm of need. Graded only when every need
+         * in that span gives the same verdict: all within DS_OK_RPM (green), or all short, or all over. The
+         * span reaches back to the free sample too: a blip held near the falling need may have been taken
+         * up at any moment between the two. */
+        double v0, v2, lo, hi, elo, ehi;
+        uint64_t ta = ds_rpm_time(ke) < t_rpm ? ds_rpm_time(ke) : t_rpm;
+        if (ta < (uint64_t)g_period_ms || !ds_speed_at(ta - (uint64_t)g_period_ms, &v0)) v0 = v_end;
+        if (!ds_speed_at(t_rpm + (uint64_t)g_period_ms, &v2)) v2 = v_end;
+        lo = fmin(v_end, fmin(v0, v2)) * g_k_rpm_per_kmh * GEAR_RATIO[g_ds_to - 1];
+        hi = fmax(v_end, fmax(v0, v2)) * g_k_rpm_per_kmh * GEAR_RATIO[g_ds_to - 1];
+        elo = rpm_end - hi; ehi = rpm_end - lo;
+        if (!((elo >= -DS_OK_RPM && ehi <= DS_OK_RPM) || elo > DS_OK_RPM || ehi < -DS_OK_RPM)) rej = "unsure";
+    }
+    ht = brk_max >= DS_HT_BAR && thr0 >= 0 && thr_peak - thr0 >= DS_HT_THR_RISE;
+    if (!rej && g_ds_src == 1 && v_end >= DS_SHOW_KMH && need >= DS_SHOW_NEED) {
+        ds_t *e = &g_ds[g_ds_i];
+        shown = 1;
+        e->slot = t_eng / TR_SLOT_MS; e->from = g_ds_from; e->to = g_ds_to;
+        e->need = (int)(need + 0.5); e->rpm = (int)(rpm_end + 0.5);
+        g_ds_i = (g_ds_i + 1) % DS_MAX;
+        if (g_ds_n < DS_MAX) g_ds_n++;
+        if (g_ds_unsent < DS_MAX) g_ds_unsent++;
+    }
+    g_ds_id++;
+    snprintf(spk, sizeof spk, peak >= 0 ? "%.0f" : "-", peak);
+    snprintf(sb, sizeof sb, brk_max >= 0 ? "%.0f" : "-", brk_max);
+    snprintf(st, sizeof st, thr_peak >= 0 ? "%.0f" : "-", thr_peak);
+    snprintf(sdv, sizeof sdv, v_leave >= 0 && have_rpm ? "%.1f" : "-", v_leave - v_end);
+    if (have_rpm)
+        snprintf(line, sizeof line, "downshift %d->%d v=%.1f need=%.0f rpm_end=%.0f err=%+.0f eng=%s peak=%s peak_diff=%+.0f ht=%d brk_max=%s "
+                 "thr_peak=%s dv=%s win_ms=%llu gap_ms=%llu end_ms=%lld shown=%d src=%s id=%d%s%s", g_ds_from, g_ds_to, v_end, need, rpm_end,
+                 rpm_end - need, kc > 0 ? "ratio" : "gear", spk, peak >= 0 ? peak - v_arr * g_k_rpm_per_kmh * GEAR_RATIO[g_ds_to - 1] : 0.0, ht,
+                 sb, st, sdv, (unsigned long long)(t_eng > g_ds_leave ? t_eng - g_ds_leave : 0), (unsigned long long)(g_ds_arr - g_ds_leave),
+                 (long long)g_ds_arr - (long long)t_end, shown, g_ds_src == 1 ? "car" : "est", g_ds_id, rej ? " rej=" : "", rej ? rej : "");
+    else
+        snprintf(line, sizeof line, "downshift %d->%d no rpm gap_ms=%llu shown=0 src=%s id=%d rej=%s", g_ds_from, g_ds_to,
+                 (unsigned long long)(g_ds_arr - g_ds_leave), g_ds_src == 1 ? "car" : "est", g_ds_id, rej);
+    if (g_ds_lines < DS_LOG_LINES) { g_ds_lines++; logf_("%s", line); } else g_ds_dropped++;
+    /* the record (1 s before a was left to 1 s after b), written once the second after b has been sampled */
+    if (!g_ds_rec_quota_t0 || g_ds_arr - g_ds_rec_quota_t0 >= DS_REC_QUOTA_MS) { g_ds_rec_quota_t0 = g_ds_arr; g_ds_rec_quota = 0; }
+    if (g_ds_rec_quota < DS_REC_QUOTA && g_ds_rec_n < DS_REC_PENDING) {
+        ds_rec_t *r = &g_ds_rec[g_ds_rec_n++];
+        uint64_t t0 = g_ds_leave > DS_REC_PRE_MS ? g_ds_leave - DS_REC_PRE_MS : 0;
+        uint64_t lim = g_ds_arr > DS_GAP_MS + DS_REC_PRE_MS ? g_ds_arr - DS_GAP_MS - DS_REC_PRE_MS : 0;
+        g_ds_rec_quota++;
+        r->t0 = t0 > lim ? t0 : lim; r->t1 = g_ds_arr + DS_REC_POST_MS; r->mark = have_rpm ? t_end : 0;
+        r->eng = kc > 0 ? t_eng : 0; r->leave = g_ds_leave; r->arr = g_ds_arr; r->id = g_ds_id;
+        snprintf(r->head, sizeof r->head, "%s t=%llu", line, (unsigned long long)g_ds_arr);
+    } else g_ds_rec_dropped++;
+}
+
+/* the gear from the current source changed (the car's signal as it arrives, or the estimate per sample) */
+static void ds_change(int eg, uint64_t t)
+{
+    if (eg == g_ds_prev) return;
+    if (g_ds_pending) ds_finish();   /* the next change came within DS_POST_MS: the first one ends here */
+    if (eg >= 1 && eg <= 6) {
+        if (g_ds_gear && eg < g_ds_gear) {   /* a lower gear: a candidate */
+            if (!g_ds_out) g_ds_leave = ds_left(g_ds_gear, t, g_ds_since);   /* straight from a to b: when a stopped fitting */
+            g_ds_pending = 1; g_ds_arr = t; g_ds_from = g_ds_gear; g_ds_to = eg;
+        }
+        if (eg != g_ds_gear || g_ds_out) g_ds_since = t;
+        g_ds_gear = eg; g_ds_out = 0;
+    } else if (eg == 0) {
+        if (g_ds_gear && !g_ds_out) { g_ds_out = 1; g_ds_leave = t; }   /* a was left */
+    } else {   /* reverse or not known: start again */
+        g_ds_gear = 0; g_ds_out = 0;
     }
     g_ds_prev = eg;
 }
 
-/* every sampling tick: the rpm while a downshift is watched, and its end */
-static void ds_step(uint64_t t, int have_rpm, double rpm, int have_kmh, double kmh)
+static void ds_source(int src)
 {
-    g_ds_now_have_rpm = have_rpm; g_ds_now_rpm = rpm; g_ds_now_have_kmh = have_kmh; g_ds_now_kmh = kmh;
-    if (g_ds_pending && t - g_ds_at > DS_POST_MS) ds_finish();   /* a late tick: its sample is past the window */
-    if ((g_ds_track || g_ds_pending) && have_rpm) {
-        if (!g_ds_seen || rpm > g_ds_peak) g_ds_peak = rpm;
-        g_ds_seen = 1;
-    }
-    if (g_ds_pending && t - g_ds_at >= DS_POST_MS) ds_finish();
+    if (src == g_ds_src) return;
+    if (g_ds_pending) ds_finish();
+    g_ds_src = src; g_ds_gear = 0; g_ds_out = 0; g_ds_prev = -1;
 }
 
-/* downshifts, oldest first: [slot,from,to,need,peak],... The newest `newest` of them, or (newest < 0)
+/* the car's gear signal (D-Bus): -1 = the connection closed */
+static void ds_gear(int eg, uint64_t t)
+{
+    if (eg < 0) { ds_source(0); return; }
+    ds_source(1);
+    ds_change(eg, t);
+}
+
+/* every sampling tick: the sample for the measurement and the record; without the car's gear the
+ * estimate drives the same rules */
+static void ds_step(uint64_t t, int have_rpm, double rpm, int have_kmh, double kmh, int have_thr, double thr, int have_brk, double brk,
+                    int car, int est)
+{
+    ds_smp_t *s = &g_dsr[g_dsr_i];
+    s->t = t; s->rpm = (float)rpm; s->v = (float)kmh; s->thr = (float)thr; s->brk = (float)brk;
+    s->car = (signed char)(car >= -1 && car < 100 ? car : -1); s->est = (signed char)est;
+    s->has = (unsigned char)((have_rpm ? 1 : 0) | (have_kmh ? 2 : 0) | (have_thr ? 4 : 0) | (have_brk ? 8 : 0));
+    g_dsr_i = (g_dsr_i + 1) % DS_RING;
+    if (g_dsr_n < DS_RING) g_dsr_n++;
+    if (g_ds_src != 1) { ds_source(2); ds_change(est, t); }
+    if (g_ds_pending && t >= g_ds_arr + DS_POST_MS) ds_finish();
+    ds_rec_flush(t, 0);
+}
+
+/* every report: what did not fit */
+static void ds_report(void)
+{
+    if (g_ds_dropped || g_ds_rec_dropped) logf_("downshift dropped lines=%d records=%d", g_ds_dropped, g_ds_rec_dropped);
+    g_ds_lines = 0; g_ds_dropped = 0; g_ds_rec_dropped = 0;
+}
+
+/* downshifts shown, oldest first: [slot,from,to,need,rpm_end],... The newest `newest` of them, or (newest < 0)
  * all still inside the history */
 static size_t ds_list(char *buf, size_t cap, int newest)
 {
@@ -941,8 +1302,8 @@ static size_t ds_list(char *buf, size_t cap, int newest)
         int i = (g_ds_i - g_ds_n + k + DS_MAX) % DS_MAX, w;
         const ds_t *e = &g_ds[i];
         if (newest >= 0 && k < g_ds_n - newest) continue;
-        if (newest < 0 && e->slot + TR_N <= g_tr_slot) continue;
-        w = snprintf(buf + n, cap - n, "%s[%llu,%d,%d,%d,%d]", n ? "," : "", (unsigned long long)e->slot, e->from, e->to, e->need, e->peak);
+        if (newest == -1 && e->slot + TR_N <= g_tr_slot) continue;   /* -2: all kept */
+        w = snprintf(buf + n, cap - n, "%s[%llu,%d,%d,%d,%d]", n ? "," : "", (unsigned long long)e->slot, e->from, e->to, e->need, e->rpm);
         if (w <= 0 || (size_t)w >= cap - n) break;
         n += (size_t)w;
     }
@@ -950,7 +1311,7 @@ static size_t ds_list(char *buf, size_t cap, int newest)
     return n;
 }
 
-/* {"hist":1,"slot":S,"ms":100,"thr":"..","brk":"..","rpm":"..","ds":[[slot,from,to,need,peak],...]}:
+/* {"hist":1,"slot":S,"ms":100,"thr":"..","brk":"..","rpm":"..","ds":[[slot,from,to,need,rpm_end],...]}:
  * two hex digits per slot, oldest first, ff = none; rpm digits are rpm / 50 */
 static int tr_message(char *buf, size_t cap)
 {
@@ -1588,6 +1949,7 @@ static void stats_tick(uint64_t t, int page)
               (c - cpu0) * 100.0 / (double)(t - g_last_stats_log), page);
         acc_report("lon", &g_acc_lon); acc_report("lat", &g_acc_lat);
         slip_report(0);
+        ds_report();
         fuel_report();
         save_state_when_allowed();
     }
@@ -1597,7 +1959,7 @@ static void stats_tick(uint64_t t, int page)
 static int build_frame(char *buf, size_t cap, uint64_t t)
 {
     int32_t raw;
-    int f, live, gear = 0, n, temps_ok;
+    int f, live, gear = 0, est = 0, n, temps_ok;
     double kmh = 0, rpm = 0, ay = 0, ax_out = 0, thr = 0, brk = 0;
     int have_kmh, have_rpm, have_thr, have_brk, have_ax = 0, have_ay = 0;
     char sct[16] = "null", sit[16] = "null", sot[16] = "null";
@@ -1673,6 +2035,7 @@ static int build_frame(char *buf, size_t cap, uint64_t t)
         if (brk < 0) brk = 0;
     }
     if (have_kmh && have_rpm) gear = gear_from(kmh, rpm, g_ax_ok && fabs(g_ax_filt) < 0.05);   /* also learns k */
+    est = gear;
     /* shown gear: the car's own signal while it is known (page open: D-Bus), else the estimate.
      * Frame: 1-6, 0 = N, -1 = R, null = none (the estimate never gives N or R) */
     {
@@ -1682,7 +2045,7 @@ static int build_frame(char *buf, size_t cap, uint64_t t)
         else if (gear == 0) gear = -2;   /* nothing known */
     }
     tr_put(t, have_thr, thr, have_brk, brk, have_rpm, rpm);
-    ds_step(t, have_rpm, rpm, have_kmh, kmh);
+    ds_step(t, have_rpm, rpm, have_kmh, kmh, have_thr, thr, have_brk, brk, live ? g_ecu_gear : -1, est);
     fuel_tick(t, have_kmh, kmh, have_rpm, rpm, have_thr, thr, gear);
     fuel_second(t, have_kmh, kmh);
 
@@ -1721,6 +2084,36 @@ static int build_frame(char *buf, size_t cap, uint64_t t)
 #undef NUM
     stats_tick(t, buf != NULL);
     return (n > 0 && (size_t)n < cap) ? n : 0;
+}
+
+/* --ds-replay FILE (tests): the downshift rules over recorded samples, no SMDB, no clients. Lines:
+ *   s T RPM KMH THR BRK   a sampling tick at T ms ("-" = no value; the estimate is made from rpm and speed)
+ *   g T GEAR              the car's gear signal at T ms
+ * The log and the .ds record are written as on the car; stdout gets the shown list as in the frames. */
+static int ds_replay(const char *path)
+{
+    FILE *f = fopen(path, "r");
+    char ln[256], b[DS_MAX * 48 + 8];
+    unsigned long long rep = 0;   /* the report period, on the replay's clock (the line quota) */
+    if (!f) { fprintf(stderr, "cannot open %s\n", path); return 2; }
+    while (fgets(ln, sizeof ln, f)) {
+        char k[4], v[5][32];
+        unsigned long long t;
+        int n = sscanf(ln, "%3s %llu %31s %31s %31s %31s %31s", k, &t, v[0], v[1], v[2], v[3], v[4]);
+        if (n >= 2 && (!rep || t - rep > g_report_ms)) { if (rep) ds_report(); rep = t; }
+        if (n >= 3 && k[0] == 'g') { g_ecu_gear = atoi(v[0]); ds_gear(g_ecu_gear, t); }
+        else if (n >= 6 && k[0] == 's') {
+            int hr = strcmp(v[0], "-") != 0, hv = strcmp(v[1], "-") != 0, ht = strcmp(v[2], "-") != 0, hb = strcmp(v[3], "-") != 0;
+            double r = hr ? atof(v[0]) : 0, kmh = hv ? atof(v[1]) : 0;
+            ds_step(t, hr, r, hv, kmh, ht, ht ? atof(v[2]) : 0, hb, hb ? atof(v[3]) : 0, g_ecu_gear, hr && hv ? gear_from(kmh, r, 0) : 0);
+        }
+    }
+    fclose(f);
+    if (g_ds_pending) ds_finish();
+    ds_rec_flush(0, 1);
+    ds_list(b, sizeof b, -2);
+    printf("shown [%s]\n", b);
+    return 0;
 }
 
 /* ---------- WebSocket server (RFC 6455, text frames, one direction of data) ---------- */
@@ -1959,6 +2352,7 @@ int main(int argc, char **argv)
     int port = 52764, period = 50, ls, i, one = 1, was_open = 0, tries = 0;
     long idle_after = 60000;   /* < 0: page only; else no state-file writes before start + this (boot first) */
     long report_ms = 120000, minute_ms = 60000;
+    const char *replay = NULL;   /* --ds-replay (tests) */
     int smdb_ready = 0;        /* the SMDB was mapped and valid once: sampled without a page from then on */
     uint64_t next_tick = 0, started, fail_at = 0, next_ready_poll = 0, fuel_sent = 0;
     for (i = 1; i + 1 < argc; i += 2) {
@@ -1974,15 +2368,19 @@ int main(int argc, char **argv)
         else if (!strcmp(argv[i], "--period-ms")) period = atoi(argv[i + 1]);
         else if (!strcmp(argv[i], "--idle-after-ms")) idle_after = atol(argv[i + 1]);   /* < 0: only with a page */
         else if (!strcmp(argv[i], "--report-ms")) report_ms = atol(argv[i + 1]);
+        else if (!strcmp(argv[i], "--ds-replay")) replay = argv[i + 1];
         else { fprintf(stderr, "unknown argument %s\n", argv[i]); return 2; }
     }
     snprintf(g_slip_path, sizeof g_slip_path, "%s.slip", g_log_path);   /* exported with meters.txt* */
+    snprintf(g_ds_path, sizeof g_ds_path, "%s.ds", g_log_path);
     /* the speed slope needs several samples inside its 500 ms window */
     if (strlen(g_dbus_path) >= sizeof(((struct sockaddr_un *)0)->sun_path)) { fprintf(stderr, "--dbus path too long\n"); return 2; }
     if (period < 20 || period > 200 || port < 1024 || port > 65535 || report_ms < 100 || minute_ms < 500) {
         fprintf(stderr, "bad arguments\n"); return 2;
     }
+    g_period_ms = period;
     g_report_ms = (uint64_t)report_ms; g_minute_ms = (uint64_t)minute_ms;
+    if (replay) { load_state(); return ds_replay(replay); }   /* the calibration the car would use */
     if (pipe2(g_wake, O_NONBLOCK | O_CLOEXEC) != 0) { fprintf(stderr, "pipe failed\n"); return 1; }
     mkdir_parent(g_log_path);
     mkdir_parent(g_state_path);
@@ -2171,6 +2569,8 @@ int main(int argc, char **argv)
     for (i = 0; i < MAX_CLIENTS; i++) if (g_cl[i].fd >= 0) cl_close(&g_cl[i], "stop");
     save_state_when_allowed();
     slip_report(1);   /* an event still being collected is written, not lost */
+    if (g_ds_pending) ds_finish();   /* and a downshift and its record, with the samples there are */
+    ds_rec_flush(0, 1);
     unlink(g_pid_path);
     logf_("stop");
     smdb_unmap(&g_cur); smdb_unmap(&g_hist); smdb_unmap(&g_vdm);

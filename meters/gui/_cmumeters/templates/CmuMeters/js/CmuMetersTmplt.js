@@ -82,7 +82,7 @@ function CmuMetersModel(nowFn)
     this.lastBeep = 0;
     this.beepPending = false;
     // TRACE history, index slot % TRACE_N; null = none; at = local time of the newest slot;
-    // ds = downshifts [{slot, from, to, need, peak}] oldest first
+    // ds = downshifts [{slot, from, to, need, rpm}] (rpm: the engine when the clutch took up) oldest first
     this.tr = { slot: 0, thr: [], brk: [], rpm: [], ds: [], ver: 0, at: 0, drawn: null };   // drawn: the newest slot as last drawn
     this.fuel = null;          // the last FUEL message
     this.fuelAt = 0;
@@ -115,18 +115,18 @@ CmuMetersModel.prototype.onMessage = function (text)
     if (typeof d.t === "number" && isFinite(d.t)) {
         this._trPut(Math.floor(d.t / CMUMETERS.TRACE_SLOT_MS), cmuNum(d.thr), cmuNum(d.brk), d.live ? cmuNum(d.rpm) : null);
     }
-    if (d.ds && d.ds.length) { for (i = 0; i < d.ds.length; i++) { this._dsAdd(d.ds[i]); } }   // [[slot,from,to,need,peak],...]
+    if (d.ds && d.ds.length) { for (i = 0; i < d.ds.length; i++) { this._dsAdd(d.ds[i]); } }   // [[slot,from,to,need,rpm],...]
     return true;
 };
 
-/* one downshift [slot, from, to, need, peak] (from a frame or the history); kept once, in order */
+/* one downshift [slot, from, to, need, rpm] (from a frame or the history); kept once, in order */
 CmuMetersModel.prototype._dsAdd = function (e)
 {
     var T = this.tr, i;
     if (!e || e.length !== 5) { return; }
     for (i = 0; i < 5; i++) { if (typeof e[i] !== "number" || !isFinite(e[i])) { return; } }
     for (i = 0; i < T.ds.length; i++) { if (T.ds[i].slot === e[0] && T.ds[i].from === e[1] && T.ds[i].to === e[2]) { return; } }
-    T.ds.push({ slot: e[0], from: e[1], to: e[2], need: e[3], peak: e[4] });
+    T.ds.push({ slot: e[0], from: e[1], to: e[2], need: e[3], rpm: e[4] });
     T.ds.sort(function (a, b) { return a.slot - b.slot; });
     while (T.ds.length > 16) { T.ds.shift(); }
     T.ver += 1;
@@ -181,7 +181,7 @@ CmuMetersModel.prototype._trPut = function (slot, thr, brk, rpm)
     T.ver += 1;
 };
 
-/* {"hist":1,"slot":S,"thr":"..","brk":"..","rpm":"..","ds":[[slot,from,to,need,peak],...]}: TRACE_N
+/* {"hist":1,"slot":S,"thr":"..","brk":"..","rpm":"..","ds":[[slot,from,to,need,rpm],...]}: TRACE_N
  * slots oldest first, two hex digits each, ff = none; rpm digits are rpm / 50 */
 CmuMetersModel.prototype._loadHist = function (d)
 {
@@ -973,11 +973,11 @@ CmuMetersTmplt.prototype._tracePlot = function (c, sec, end)
     for (k = ds.length - 1; k >= 0; k--) {
         var e = ds[k], ei = e.slot - first, ex, diff;
         if (ei < 0 || ei >= n) { continue; }
-        ex = xi(ei); diff = e.peak - e.need;
+        ex = xi(ei); diff = e.rpm - e.need;
         c.fillStyle = C.warn; c.fillRect(ex - 26, yr(e.need) - 1.5, 36, 3);
         if (lastX - ex >= 44) {
             lastX = ex;
-            label(ex - 8, Math.max(P.rTop + 16, yr(e.peak) - 10), (diff > 0 ? "+" : (diff < 0 ? "\u2212" : "")) + Math.abs(diff), 15,
+            label(ex - 8, Math.min(P.rBot - 26, Math.max(P.rTop + 16, yr(e.rpm) - 10)), (diff > 0 ? "+" : (diff < 0 ? "\u2212" : "")) + Math.abs(diff), 15,
                   Math.abs(diff) <= CMUMETERS.DS_OK_RPM ? C.ok : C.warn, "center");
             label(ex - 8, P.rBot - 8, e.from + "\u2192" + e.to, 13, C.dim, "center");
         }
@@ -1021,13 +1021,13 @@ CmuMetersTmplt.prototype._drawTrace = function ()
         this._text(tx, 432, k === 4 ? "now" : "\u2212" + (sec * (4 - k) / 4) + " s", 13, C.dim, k === 0 ? "left" : (k === 4 ? "right" : "center"));
     }
     this._rect(P.x1, 64, 1, 350, "#5c6461");   // "now"
-    // right: rpm now, the last downshift (blip peak against the needed rpm), then small pedal rows
+    // right: rpm now, the last downshift (the rpm when the clutch took up against the need then), then small pedal rows
     this._text(660, 80, "RPM", 15, C.dim);
     this._text(776, 126, cmuFmt(d.rpm, 0), 34, d.rpm === null || d.rpm === undefined ? C.dim : C.ink, "right", true);
     var last = m.tr.ds.length ? m.tr.ds[m.tr.ds.length - 1] : null;   // shown while it is on the graph
     this._text(660, 196, "DOWNSHIFT", 15, C.dim);
     if (last && last.slot > end - sec * 1000 / CMUMETERS.TRACE_SLOT_MS && last.slot <= end) {
-        var diff = last.peak - last.need;
+        var diff = last.rpm - last.need;
         // two lines: the gears (and what the number means), then the difference on its own
         this._text(660, 232, last.from + "\u2192" + last.to, 26, C.ink, "left", true);
         this._text(776, 232, "vs need", 12, C.dim, "right");

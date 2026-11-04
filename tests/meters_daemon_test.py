@@ -1019,7 +1019,8 @@ def fuel_test(exe, tmp):
         lg = open(log).read()
         check('fuel total raw=794 via smdb' in lg and 'fuel total raw=800 via smdb' in lg, 'TOTAL AVG raw changes logged')
         cf = re.findall(r'fuel ctr fuel n=(\d+) chg=(\d+) int=(\d+)/(\d+)/(\d+) max=(\d+) s254=(\d+) s255=(\d+) wraps=(\d+) wrap_int=(\d+) resync=(\d+)', lg)
-        check(cf and any(int(c[5]) == 254 and int(c[8]) >= 1 for c in cf) and sum(int(c[7]) for c in cf) >= 1 and
+        # 254 and the wrap after it can fall in neighbouring 3 s reports: each is checked over all of them
+        check(cf and any(int(c[5]) == 254 for c in cf) and any(int(c[8]) >= 1 for c in cf) and sum(int(c[7]) for c in cf) >= 1 and
               all(int(c[5]) <= 254 for c in cf) and any(int(c[10]) >= 1 for c in cf),
               f'counter report: counts, change intervals, max 254, the skipped 255, wraps, resyncs ({cf[:2]})')
         check(re.search(r'fuel ctr odo n=\d+ chg=\d+ int=\d+/\d+/\d+ max=\d+', lg) is not None, 'odo counter report')

@@ -554,7 +554,7 @@ a { color: var(--accent); }
     function px(v) { return 24 + (v - lo) / (hi - lo) * 752; }
     var stc = o.state === "HOT" ? C.crit : o.state === "HIGH" ? C.warn : o.state === "OK" ? C.dim : C.cold;
     s = bg() + title("VITALS") + t(24, 96, "COOLANT", 18, C.dim) + t(24, 214, fmt(o.ct, 0), 120, col(o.ct), "start", 700) +
-      t(24 + (o.ct === null ? 120 : String(Math.round(o.ct)).length * 66), 214, "°C", 40, C.dim);
+      t(24 + (o.ct === null ? 120 : String(Math.round(o.ct)).length * 72) + 14, 214, "°C", 40, C.dim);
     if (o.state) s += rect(561, 121, 214, 58, "none", ' rx="29" stroke="' + stc + '" stroke-width="2"') + t(668, 160, o.state, 26, stc, "middle", 700);
     s += rect(px(20), 262, px(55) - px(20), 14, C.cold, ' opacity=".55"') + rect(px(55), 262, px(85) - px(55), 14, C.cold, ' opacity=".25"') +
       rect(px(85), 262, px(105) - px(85), 14, C.line) + rect(px(105), 262, px(120) - px(105), 14, C.warn) + rect(px(120), 262, px(130) - px(120), 14, C.crit);

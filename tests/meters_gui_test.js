@@ -152,7 +152,8 @@ function el() {
   const calls = { fillText: [], fillRect: [], errors: 0 };
   const ctx2d = new Proxy({}, { get(t, k) {
     if (k in t) return t[k];
-    if (k === 'fillText') return (s) => { if (typeof s !== 'string') calls.errors++; calls.fillText.push(s); };
+    if (k === 'fillText') return (s, x) => { if (typeof s !== 'string') calls.errors++; calls.fillText.push(s); calls.textX = calls.textX || {}; calls.textX[s] = x; };
+    if (k === 'measureText') return (s) => ({ width: String(s).length * 80 });   // wider than Arial, like the car font
     if (k === 'fillRect') return function () { for (const x of arguments) if (!isFinite(x)) calls.errors++; calls.fillRect.push(Array.from(arguments)); };
     return function () { for (const a of arguments) if (typeof a === 'number' && !isFinite(a)) calls.errors++; };
   }, set(t, k, v) { t[k] = v; return true; } });
@@ -329,6 +330,7 @@ function el() {
   t.handleControllerEvent('cw');
   calls.fillText.length = 0; feed(full); advance(300);
   check(calls.fillText.indexOf('VITALS') >= 0 && calls.fillText.indexOf('OK') >= 0, 'VITALS with coolant state OK at 92');
+  check(calls.textX['\u00b0C'] >= 24 + 2 * 80 + 10, 'VITALS: the coolant unit sits after the measured digits (x=' + calls.textX['\u00b0C'] + ')');
   check(calls.fillText.indexOf('VOLTAGE') >= 0 && calls.fillText.indexOf('--') >= 0, 'VITALS voltage "--" without a value');
   feed(Object.assign({}, full, { volt: 13.75 })); calls.fillText.length = 0; advance(300);
   check(calls.fillText.indexOf('13.8 V') >= 0, 'voltage 13.75 shown as 13.8 V');

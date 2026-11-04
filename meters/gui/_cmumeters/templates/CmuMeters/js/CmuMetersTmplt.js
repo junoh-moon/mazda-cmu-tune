@@ -1004,8 +1004,12 @@ CmuMetersTmplt.prototype._drawVitals = function ()
     function px(v) { return x0 + (v - lo) / (hi - lo) * w; }
     this._text(24, 36, "VITALS", 18, C.dim);
     this._text(24, 96, "COOLANT", 18, C.dim);
-    this._text(24, 214, cmuFmt(d.ct, 0), 120, d.ct === null ? C.dim : C.ink, "left", true);
-    this._text(24 + (d.ct === null ? 120 : (String(Math.round(d.ct)).length * 66)), 214, "\u00b0C", 40, C.dim);
+    var cts = cmuFmt(d.ct, 0);
+    this._text(24, 214, cts, 120, d.ct === null ? C.dim : C.ink, "left", true);
+    // place the unit after the measured width: the car's Tipperary digits are wider than Arial's
+    var ctw = this.ctx.measureText ? this.ctx.measureText(cts) : null;
+    ctw = ctw && isFinite(ctw.width) && ctw.width > 0 ? ctw.width : cts.length * 72;
+    this._text(24 + ctw + 14, 214, "\u00b0C", 40, C.dim);
     var st = m.coolState();
     if (st) {
         var col = st === "HOT" ? C.crit : st === "HIGH" ? C.warn : (st === "OK" ? C.dim : C.cold);

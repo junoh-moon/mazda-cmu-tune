@@ -7,6 +7,7 @@ BASE=$ROOT/data_persist/cmu-tune
 MOUNT_LOCK=$ROOT/tmp/.mx5dr-mount.lock   # shared with mazda-aa-dr's installer menus
 REMOUNTED=''
 LOCKED=0
+MOUNT_CMD=mount; [ -z "$ROOT" ] || MOUNT_CMD=${CMUTUNE_MOUNT:-}   # fixture: only a fake one
 
 say() { echo "$*"; }
 
@@ -15,11 +16,32 @@ finish_mounts() {
     if [ -n "$REMOUNTED" ]; then
         sync || rc=1
         for mp in $REMOUNTED; do
-            mount -o remount,ro "$mp" || { echo "READ-ONLY RESTORE FAILED: $mp"; rc=1; }
+            # busy for a moment (a writer just closing): one retry; then say what holds it
+            "$MOUNT_CMD" -o remount,ro "$mp" 2>/dev/null || { sleep 1; sync; "$MOUNT_CMD" -o remount,ro "$mp"; } ||
+                { echo "READ-ONLY RESTORE FAILED: $mp"; deleted_open "$mp"; rc=1; }
         done
         REMOUNTED=''
     fi
     return $rc
+}
+
+# Why a filesystem cannot go read-only: files deleted while still open (e.g. a replaced library
+# a process still maps through an fd). Lists every /proc/<pid>/fd link that ends in "(deleted)"
+# and lies on mount point $1 (longest matching mount point in /proc/mounts), with pid and comm.
+# Read only: nothing is signalled.
+deleted_open() {
+    for do_fd in "$ROOT"/proc/[0-9]*/fd/*; do
+        do_l=$(readlink "$do_fd" 2>/dev/null) || continue
+        case "$do_l" in /*' (deleted)') ;; *) continue;; esac
+        do_pid=${do_fd#"$ROOT"/proc/}; do_pid=${do_pid%%/*}
+        printf '%s\t%s\t%s\n' "$do_pid" "$(cat "$ROOT/proc/$do_pid/comm" 2>/dev/null || echo '?')" "$do_l"
+    done | awk -v mp="$1" -v mounts="$ROOT/proc/mounts" '
+        BEGIN { FS = "\t"; while ((getline l < mounts) > 0) { split(l, f, " "); m[f[2]] = 1 } }
+        function on(p, t) { return t == "/" || p == t || index(p, t "/") == 1 }
+        { p = $3; sub(/ \(deleted\)$/, "", p)
+          best = ""; for (t in m) if (on(p, t) && length(t) > length(best)) best = t
+          if (best == "") best = "/"
+          if (best == mp) print "  open deleted file: pid=" $1 " comm=" $2 " " $3 }'
 }
 
 # Restart the CMU the stock way: SafeReboot on the system service bus turns screen and sound
@@ -108,13 +130,14 @@ lock_mounts() {
     LOCKED=1
 }
 
-# Make the root filesystem writable for the duration of the command (car only).
+# Make the root filesystem writable for the duration of the command (car only; a host fixture
+# remounts nothing unless the test supplies a fake mount command and $ROOT/proc/mounts).
 root_rw() {
     lock_mounts
-    [ -z "$ROOT" ] || return 0
-    opts=$(awk '$2=="/" {o=$4} END {print o}' /proc/mounts)
+    [ -n "$MOUNT_CMD" ] || return 0
+    opts=$(awk '$2=="/" {o=$4} END {print o}' "$ROOT/proc/mounts" 2>/dev/null)
     case ",$opts," in
-        *,ro,*) mount -o remount,rw / || fail 'cannot remount / read-write'; REMOUNTED="/ $REMOUNTED";;
+        *,ro,*) "$MOUNT_CMD" -o remount,rw / || fail 'cannot remount / read-write'; REMOUNTED="/ $REMOUNTED";;
     esac
 }
 

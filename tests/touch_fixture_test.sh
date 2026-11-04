@@ -178,6 +178,20 @@ check 'install + refused: all back to original' 'sm_is "$ORIG_SM" && ! prof_on &
 check 'install + refused: "nothing was changed", one try, no restart' 'grep -q "Install did not finish" "$DLOG" && grep -q "Nothing was changed" "$DLOG" && [ "$(regs)" = 1 ] && ! restarted'
 reset
 
+# 5r. the root filesystem cannot go read-only again (a fake mount; / read-only in proc/mounts)
+printf '#!/bin/sh\n[ "$2" != remount,ro ]\n' > "$F/fakemount"; chmod +x "$F/fakemount"
+printf 'rootfs / rootfs ro 0 0\n' > "$F/proc/mounts"
+echo '1 precheck_failed:locked' > "$F/reb.mode"
+CMUTUNE_MOUNT=$F/fakemount touch_run 1 1
+check 'read-only not restored, no restart follows: told at the end' 'sm_is "$ORIG_SM" && ! restarted && grep -q "Install did not finish" "$DLOG" && grep -q "One last step did not finish" "$DLOG" && grep -q "^readonly: root stays writable" "$LOG_U"'
+reset
+CMUTUNE_MOUNT=$F/fakemount touch_run 1 1
+check 'read-only not restored, a restart follows: installed, only logged' 'sm_is "$P1_SM" && prof_on && restarted && grep -q "^restart: root stayed writable" "$LOG_U" && ! grep -q "One last step" "$DLOG"'
+reset
+touch_run 1 1
+check 'read-only: removed again for the next tests' 'sm_is "$ORIG_SM" && ! prof_on'
+rm -f "$F/fakemount" "$F/proc/mounts"; reset; repin
+
 # 5b-5c. MX5 AA DR stopped itself / asked to stay off: refused before the question
 echo tripped > "$F/reb.mode"; touch_run 1
 check 'tripped: refused before asking' 'grep -q "stopped itself earlier" "$DLOG" && ! grep -q "Install CMU TUNE?" "$DLOG" && sm_is "$ORIG_SM" && [ "$(regs)" = 0 ]'

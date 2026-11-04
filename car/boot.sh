@@ -34,7 +34,7 @@ rollback() {
         else
             echo "result=incomplete state=$(item_state phase1) optional_left=${opt_left# } (retried next boot)"
         fi
-        finish_mounts
+        finish_mounts || echo 'WARN: root stays writable until the next restart'
     ) > "$rec" 2>&1
     echo "reason=$1" >> "$rec"
     sync

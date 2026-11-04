@@ -59,6 +59,11 @@ install_runtime() {
     sync
 }
 
+# A finished change: its line only once the root filesystem is read-only again. Otherwise the
+# same line marked RO-FAIL (the files are in place; / stays writable until the next restart,
+# which makes it read-only again).
+done_say() { if finish_mounts; then echo "$1"; else echo "RO-FAIL: $1"; fi; }
+
 need_fw() { check_firmware || fail 'firmware is not NA 74.00.324A'; }
 
 profiler_on() {
@@ -69,8 +74,7 @@ profiler_on() {
     install_runtime
     [ -f "$BASE/state" ] || echo stock > "$BASE/state"
     item_on profiler || fail 'profiler not turned on'
-    finish_mounts
-    echo 'Profiler on from the next boot.'
+    done_say 'Profiler on from the next boot.'
 }
 
 profiler_off() {
@@ -78,8 +82,7 @@ profiler_off() {
     [ "$(item_state phase1)" = off ] || fail 'turn phase1 off first (4)'
     [ -z "$(optional_left)" ] || fail "optional files not original yet ($(optional_left)): use 4 first"
     item_off profiler || fail 'profiler not turned off'
-    finish_mounts
-    echo 'Profiler off. Logs are kept.'
+    done_say 'Profiler off. Logs are kept.'
 }
 
 # Optional items go on and off with phase 1: menus (hidden entries and the Meters entry hook,
@@ -140,8 +143,7 @@ phase1_on() {
     echo phase1 > "$BASE/state"
     cp "$HERE/version.txt" "$BASE/installed-version" 2>/dev/null || echo 'WARN: installed version not recorded'
     sync
-    finish_mounts
-    echo 'Phase 1 on from the next boot.'
+    done_say 'Phase 1 on from the next boot.'
     echo 'mx5dr: run its menu 1, then reboot.'
 }
 
@@ -159,8 +161,7 @@ phase1_off() {
     echo stock > "$BASE/state"
     rm -f "$BASE/installed-version"
     rm -f "$BASE/probation"
-    finish_mounts
-    echo 'Phase 1 off from the next boot.'
+    done_say 'Phase 1 off from the next boot.'
     echo 'mx5dr: run its menu 1, then reboot.'
 }
 

@@ -506,5 +506,35 @@ o=$(CMUTUNE_REBOOT_WAIT=1 menu 6); sleep 2
 check 'menu 6: SafeReboot, watcher logs to the touch log' 'echo "$o" | grep -q "reboot: SafeReboot accepted" && grep -q "^reboot: still up 1 s" "$F/usb/cmutune-touch-log.txt"'
 rm -rf "$F/usr" "$F/dbus.mode" "$F/dbus.calls" "$F/dbus.pid"
 
+# ---- read-only restore (lib.sh finish_mounts): one retry, then what keeps / writable ----
+# A fake mount command (CMUTUNE_MOUNT) and $F/proc/mounts with / read-only; mount.fail = how
+# many remount,ro calls fail next.
+cat > "$F/fakemount" <<EOF
+#!/bin/sh
+echo "\$*" >> "$F/mount.calls"
+[ "\$2" = remount,ro ] || exit 0
+n=\$(cat "$F/mount.fail" 2>/dev/null || echo 0)
+[ "\$n" -gt 0 ] || exit 0
+echo \$((n - 1)) > "$F/mount.fail"; echo 'mount: / is busy' >&2; exit 1
+EOF
+chmod +x "$F/fakemount"
+printf 'rootfs / rootfs ro 0 0\ntmpfs /tmp tmpfs rw 0 0\n' > "$F/proc/mounts"
+mkdir -p "$F/proc/4242/fd" "$F/proc/4243/fd" "$F/proc/4244/fd"
+echo opera > "$F/proc/4242/comm"; ln -s '/jci/lib/libx.so (deleted)' "$F/proc/4242/fd/7"
+echo 'my tool' > "$F/proc/4243/comm"; ln -s '/tmp/scratch (deleted)' "$F/proc/4243/fd/3"
+echo keeper > "$F/proc/4244/comm"; ln -s /jci/version.ini "$F/proc/4244/fd/1"
+rm -f "$F/mount.calls"; echo 1 > "$F/mount.fail"
+o=$(CMUTUNE_MOUNT=$F/fakemount menu 1)
+check 'read-only: busy once, the retry restores it' '[ "$(grep -c "remount,ro /" "$F/mount.calls")" = 2 ] && grep -q "remount,rw /" "$F/mount.calls" && echo "$o" | grep -q "^Profiler on from the next boot" && ! echo "$o" | grep -q "READ-ONLY RESTORE FAILED"'
+echo 2 > "$F/mount.fail"
+o=$(CMUTUNE_MOUNT=$F/fakemount menu 2)
+check 'read-only: still busy -> said, no success line' 'echo "$o" | grep -q "^READ-ONLY RESTORE FAILED: /" && echo "$o" | grep -q "^RO-FAIL: Profiler off. Logs are kept." && ! echo "$o" | grep -q "^Profiler off"'
+check 'read-only: open deleted files on / listed with pid and comm' 'echo "$o" | grep -qx "  open deleted file: pid=4242 comm=opera /jci/lib/libx.so (deleted)" && [ "$(echo "$o" | grep -c "open deleted file")" = 1 ]'
+check 'read-only: nothing was signalled, the change itself done' '[ -L "$F/proc/4242/fd/7" ] && echo "$o" | grep -q "^profiler  : off"'
+nmc=$(wc -l < "$F/mount.calls"); echo 2 > "$F/mount.fail"
+o=$(menu 1 2)
+check 'read-only: no fake mount -> nothing remounted on the host' '! echo "$o" | grep -q "READ-ONLY" && [ "$(wc -l < "$F/mount.calls")" = "$nmc" ] && echo "$o" | grep -q "^Profiler off"'
+rm -rf "$F/proc/mounts" "$F/proc/4242" "$F/proc/4243" "$F/proc/4244" "$F/fakemount" "$F/mount.calls" "$F/mount.fail"
+
 echo "$pass passed, $failn failed"
 [ "$failn" = 0 ]

@@ -76,8 +76,15 @@ run_menu() {  # feed cmu-tune menu lines; a trailing 0 exits the menu
     menu_rc=0
     printf '%s\n' "$@" 0 | sh "$HERE/menu" > "$OUT" 2>&1 || menu_rc=$?
     log_block "menu $* exit=$menu_rc" "$OUT"
+    # the root filesystem stayed writable: harmless when a restart follows (it comes back
+    # read-only), reported at the end otherwise
+    if grep -q '^READ-ONLY RESTORE FAILED' "$OUT"; then RO_FAILED=1; fi
     return "$menu_rc"
 }
+RO_FAILED=0; RESTARTED=0
+# The menu finished this change ($1 = start of its last line); also when only the read-only
+# restore failed (RO-FAIL: the files are in place; RO_FAILED is set).
+menu_said() { grep -q "^$1" "$OUT" || grep -q "^RO-FAIL: $1" "$OUT"; }
 MX5=$ROOT/data_persist/mx5-aa-dr
 REBASE=$MX5/tools/rebaseline.sh
 mx5dr_present() { [ -f "$USB/trial" ] && [ -f "$USB/touch.sh" ]; }
@@ -213,12 +220,18 @@ mx5dr_screen() {
 do_restart() {
     ensure_registered
     log_line "restart: requested uptime=$(uptime_s) boot=$(cut -c1-8 "$ROOT/proc/sys/kernel/random/boot_id" 2>/dev/null)"
+    [ "$RO_FAILED" = 0 ] || log_line 'restart: root stayed writable; the restart makes it read-only again'
     # an unwritable log never blocks the restart (tried in a subshell: a failed redirection
     # of a special built-in would end this shell)
     rs_out=$LOG; ( : >> "$LOG" ) 2>/dev/null || rs_out=/dev/null
-    if ! safe_reboot "$LOG" >> "$rs_out" 2>&1; then
-        note 'The CMU did not restart.\n\nLogs: cmutune-touch-log.txt'
-    fi
+    if safe_reboot "$LOG" >> "$rs_out" 2>&1; then RESTARTED=1
+    else note 'The CMU did not restart.\n\nLogs: cmutune-touch-log.txt'; fi
+}
+# The root filesystem stayed writable and no restart follows: say so once at the end.
+ro_report() {
+    [ "$RO_FAILED" = 1 ] && [ "$RESTARTED" = 0 ] || return 0
+    log_line 'readonly: root stays writable until the next restart'
+    note 'One last step did not finish.\nTurn the car off and on again.\n\nLogs: cmutune-touch-log.txt'
 }
 
 # Back to the original files (phase 1 off, mazda-aa-dr following them, profiler off, rollback
@@ -301,13 +314,13 @@ do_install() {
         return 0
     fi
     prof_was=$(field "$(state 'profiler  :')")
-    if [ "$prof_was" != on ] && ! { run_menu 1 && grep -q '^Profiler on' "$OUT"; }; then
+    if [ "$prof_was" != on ] && ! { run_menu 1 && menu_said 'Profiler on'; }; then
         [ "$(field "$(state 'profiler  :')")" = off ] || run_menu 2 || :
         note 'Install did not finish.\nNothing was changed.\n\nLogs: cmutune-touch-log.txt'
         return 0
     fi
     before=$(sm_sum)
-    ok3=no; run_menu 3 && grep -q '^Phase 1 on' "$OUT" && ok3=yes
+    ok3=no; run_menu 3 && menu_said 'Phase 1 on' && ok3=yes
     p1=$(state 'phase1    :')
     # success needs both: the menu finished the whole change and the files say on
     if [ "$p1" != on ] || [ "$ok3" != yes ]; then
@@ -479,6 +492,7 @@ log_line "touch: started $(date 2>/dev/null) uptime=$(uptime_s)"
 START_SUM=$(sm_sum)
 main_menu
 ensure_registered
+ro_report
 dismiss   # never leave a progress window behind
 rm -f "$OUT" 2>/dev/null || :
 sync 2>/dev/null || :

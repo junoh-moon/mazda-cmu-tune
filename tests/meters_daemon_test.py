@@ -8,7 +8,7 @@ import base64, json, os, re, socket, struct, subprocess, sys, tempfile, time
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 FIELDS = ['LatitudeByGPS', 'VehicleSpeed', 'EngineSpeed', 'AccelPedalPosition', 'LongitudinalAccelerometer',
           'YawRate', 'BrakePressure', 'EngClnt_Te_Actl', 'DR_IntakeAirTemp', 'Out-CarTemperature', 'SomeBinary',
-          'LateralAcceleration', 'LongitudinalAccelerometer_Qf', 'LateralAccelaration_Qf']
+          'LateralAcceleration', 'LongitudinalAccelerometer_Qf', 'LateralAccelaration_Qf', 'FuelPulse', 'Odocount']
 fails = 0
 
 
@@ -21,13 +21,14 @@ def check(cond, what):
 
 class Smdb:
     """vdm_vdt_current_data-like file: header, 16-byte entries, names, then int data."""
-    def __init__(self, path):
+    def __init__(self, path, fields=None):
         self.path = path
-        self.vals = {n: 0 for n in FIELDS}
+        self.fields = fields or FIELDS
+        self.vals = {n: 0 for n in self.fields}
 
     def layout(self):
-        n = len(FIELDS)
-        names = b''.join(f.encode() + b'\0' for f in FIELDS)
+        n = len(self.fields)
+        names = b''.join(f.encode() + b'\0' for f in self.fields)
         names_off = 16 + 16 * n
         data_off = (names_off + len(names) + 3) & ~3
         total = data_off + 4 * (n - 1) + 8
@@ -38,7 +39,7 @@ class Smdb:
         b = bytearray(total)
         struct.pack_into('<4I', b, 0, total, n, names_off + len(names), 0)
         no, do = names_off, data_off
-        for i, f in enumerate(FIELDS):
+        for i, f in enumerate(self.fields):
             if f == 'SomeBinary':
                 struct.pack_into('<4I', b, 16 + 16 * i, no, 8, 3, do)
                 do += 8
@@ -109,15 +110,17 @@ class Ws:
                 return None, b''
             self.buf += chunk
 
-    def json(self, hist=False):
-        """Next data frame; the TRACE history message a new page gets first is skipped unless hist."""
+    def json(self, hist=False, fuel=False):
+        """Next data frame; the TRACE history (sent first) and the FUEL message (once a second) are skipped
+        unless asked for."""
         while True:
             op, data = self.frame()
             if op is None:
                 return None
             if op == 1:
                 j = json.loads(data)
-                if hist or not (isinstance(j, dict) and 'hist' in j):
+                kind = 'hist' if 'hist' in j else 'fuel' if 'fuel' in j else None
+                if kind is None or (hist and kind == 'hist') or (fuel and kind == 'fuel'):
                     return j
 
     def latest(self):
@@ -129,7 +132,7 @@ class Ws:
                 return last
             if op == 1:
                 j = json.loads(data)
-                if not (isinstance(j, dict) and 'hist' in j):
+                if not ('hist' in j or 'fuel' in j):
                     last = j
 
     def send_text(self, text, op=1):
@@ -264,8 +267,9 @@ def dbus_voltage_test(exe, tmp):
     ddb.vals.update({'VehicleSpeed': 6000, 'EngineSpeed': 1725, 'YawRate': 2047, 'AccelPedalPosition': 100,
                      'BrakePressure': 152, 'LongitudinalAccelerometer_Qf': 1, 'LateralAccelaration_Qf': 1})
     ddb.write()
+    dh = Smdb(os.path.join(tmp, 'dhist'), ['HVD_CumAvgFuelEff_curr']); dh.vals['HVD_CumAvgFuelEff_curr'] = 794; dh.write()
     d = subprocess.Popen([exe, '--shm', dshm, '--port', str(port), '--log', log, '--state', os.path.join(tmp, 'dstate'),
-                          '--pid', os.path.join(tmp, 'dpid'), '--dbus', bus])
+                          '--pid', os.path.join(tmp, 'dpid'), '--dbus', bus, '--shm-history', dh.path])
     try:
         time.sleep(0.3)
         ws = Ws(port)
@@ -286,7 +290,39 @@ def dbus_voltage_test(exe, tmp):
         time.sleep(0.4)
         j = ws.latest()
         check(j and abs(j['volt'] - 10.75) < 1e-9, 'implausible raw values ignored')
+        # TOTAL AVG: the cluster's cumulative average, listened to (raw 0.01 L/100km; 0xfffe = reset)
+        def total(raw):
+            subprocess.run(['dbus-send', '--bus=' + addr, '--type=signal', '/com/jci/vbs/eem',
+                            'com.jci.vbs.eem.CmltAvlFuelE_D_HEC', f'uint16:{raw}'], check=True)
+            ws.json(fuel=True)   # a message made before the signal may be queued: take the one after
+            end = time.time() + 3
+            while time.time() < end:
+                f = ws.json(fuel=True)
+                if f is not None and 'fuel' in f:
+                    return f
+            return None
+        def total_latest():
+            last, end = None, time.time() + 3
+            while time.time() < end and last is None:
+                while True:
+                    op, data = ws.frame(timeout=0.01)
+                    if op is None:
+                        break
+                    if op == 1 and b'"fuel"' in data:
+                        last = json.loads(data)
+            return last
+        f = total(800)
+        check(f is not None and f['total'] is not None and abs(f['total'] - 12.5) < 1e-6, f'TOTAL AVG signal raw 800 -> 12.5 km/L ({f and f["total"]})')
+        f = total(0xfffe)
+        check(f is not None and f['total'] is None, 'TOTAL AVG reset (0xfffe) -> no value')
+        poke(dh.path, 'HVD_CumAvgFuelEff_curr', 800)   # the stock copy's late echo of the 800 before the reset
+        time.sleep(1.5)
+        f = total_latest()
+        check(f is not None and f['total'] is None, f'a late stock echo of an older average does not undo the reset ({f and f["total"]})')
+        f = total(16101)
+        check(f is not None and f['total'] is None, 'TOTAL AVG above 16100 -> no value')
         text = open(log).read()
+        check('fuel total raw=800 via dbus' in text and 'fuel total raw=65534 via dbus' in text, 'TOTAL AVG raw values logged')
         check('dbus connected' in text and 'voltage raw=55 via signal' in text, 'connection and first value logged')
         check('voltage query refused' in text, 'query without an owner of the name: logged, signal still used')
         # VBS owns its name: the query answers (ask every 5 s while a page is open)
@@ -422,6 +458,17 @@ def dbus_voltage_test(exe, tmp):
         ws.s.close()
         time.sleep(0.5)
         check('dbus closed (no page)' in open(log).read(), 'last page gone -> D-Bus connection closed (idle)')
+        # the bus closed: the signal's last word (invalid) stays until the stock copy changes, then that counts
+        poke(dh.path, 'HVD_CumAvgFuelEff_curr', 805)
+        wt = Ws(port, key='TTTTTTTTTTTTTTTTTTTTTT==')
+        ft, end = None, time.time() + 3
+        while time.time() < end and (ft is None or ft['total'] is None):
+            j = wt.json(fuel=True)
+            if j is not None and 'fuel' in j:
+                ft = j
+        check(ft is not None and ft['total'] is not None and abs(ft['total'] - 10000 / 805) < 0.01,
+              f'D-Bus closed: a new value in the stock copy is used again ({ft and ft["total"]})')
+        wt.s.close(); time.sleep(0.3)
         text = open(log).read()
         m = re.search(r'slip noise spin n=(\d+) avg=0\.00 sd=0\.00 ext=0\.00 lr n=\d+ avg=0\.00 sd=0\.00 ext=0\.00 lock n=\d+', text)
         check(m is not None and int(m.group(1)) >= 15, f'slip report: cruising noise ({m and m.group(0)})')
@@ -536,6 +583,316 @@ def background_test(exe, tmp):
             stop(d)
         if not want:
             check(not os.path.exists(os.path.join(tmp, 'st_' + name)), f'{name}: stopped during the boot delay: no state-file write')
+
+
+def fuel_test(exe, tmp):
+    """FUEL: the counters from the SMDB, the values and the minute chart, the fuel cut, TOTAL AVG from the
+    stock EEM copy and the calibration log. Minutes are 500 ms here (--minute-ms), reports every 3 s."""
+    shm = os.path.join(tmp, 'smdb_fuel'); hshm = os.path.join(tmp, 'smdb_fuel_hist'); vshm = os.path.join(tmp, 'smdb_fuel_vdm')
+    log = os.path.join(tmp, 'log_fuel')
+    db = Smdb(shm)
+    db.vals.update({'VehicleSpeed': 6000, 'EngineSpeed': 1000, 'YawRate': 2047, 'AccelPedalPosition': 150,
+                    'BrakePressure': 152, 'EngClnt_Te_Actl': 128, 'LongitudinalAccelerometer_Qf': 1, 'LateralAccelaration_Qf': 1})
+    db.write()   # FuelPulse and Odocount still the database default 0
+    hdb = Smdb(hshm, ['TotIstpTime', 'HVD_CumAvgFuelEff_curr']); hdb.vals['HVD_CumAvgFuelEff_curr'] = 794; hdb.write()
+    vdb = Smdb(vshm, ['PID_Drv1AmntFuel_curr', 'PID_Drv1Dstnc_curr', 'Drv1AvlFuelE'])
+    vdb.vals.update({'PID_Drv1AmntFuel_curr': 1234, 'PID_Drv1Dstnc_curr': 567, 'Drv1AvlFuelE': 89}); vdb.write()
+    s = socket.socket(); s.bind(('127.0.0.1', 0)); port = s.getsockname()[1]; s.close()
+    d = subprocess.Popen([exe, '--shm', shm, '--shm-history', hshm, '--shm-vdm', vshm, '--port', str(port), '--log', log,
+                          '--state', os.path.join(tmp, 'st_fuel'), '--pid', os.path.join(tmp, 'pid_fuel'),
+                          '--dbus', os.path.join(tmp, 'nobus'), '--idle-after-ms', '0', '--minute-ms', '500', '--report-ms', '3000'])
+    ctr = {'f': 0, 'o': 0, 'k': 0}   # the ECU's 8-bit counters
+    shown = {'f': 0, 'o': 0}         # what VDM wrote: 255 is dropped (the SMDB keeps the value before)
+
+    def step(df, do, rpm=1000, speed=6000):
+        """100 ms of driving; the yaw jitters like a live feed"""
+        for key, dv in (('f', df), ('o', do)):
+            ctr[key] = (ctr[key] + dv) % 256
+            if ctr[key] != 255:
+                shown[key] = ctr[key]
+        ctr['k'] += 1
+        poke(shm, 'YawRate', 2047 + (ctr['k'] % 2)); poke(shm, 'EngineSpeed', rpm); poke(shm, 'VehicleSpeed', speed)
+        poke(shm, 'FuelPulse', shown['f']); poke(shm, 'Odocount', shown['o'])
+        time.sleep(0.1)
+
+    def drain_fuel(ws):
+        """the newest FUEL message already received (None if none)"""
+        last = None
+        while True:
+            op, data = ws.frame(timeout=0.01)
+            if op is None:
+                return last
+            if op == 1:
+                j = json.loads(data)
+                if 'fuel' in j:
+                    last = j
+
+    def fuel_msg(ws):
+        """the next FUEL message made after this call"""
+        drain_fuel(ws)
+        end = time.time() + 3
+        while time.time() < end:
+            j = ws.json(fuel=True)
+            if j is not None and 'fuel' in j:
+                return j
+        return None
+    try:
+        time.sleep(0.3)
+        ws = Ws(port, key='UUUUUUUUUUUUUUUUUUUUUU==')
+        f0 = fuel_msg(ws)
+        check(f0 is not None and f0['avg'] is None and f0['used'] is None and f0['dist'] is None and f0['inst'] is None and
+              f0['cutpct'] is None and isinstance(f0['up'], int) and f0['bars'] == [None] * 30 and f0['coarse'] == [None] * 6,
+              f'FUEL before the counters move: no values, uptime only ({f0})')
+        check(f0 is not None and f0['total'] is not None and abs(f0['total'] - 10000 / 794) < 0.01,
+              f'TOTAL AVG from the stock EEM copy: raw 794 -> 12.59 km/L ({f0 and f0["total"]})')
+        # the writer's first values (default 0 -> 137 / 40) are a baseline, not 137 counts
+        # parked, idling: the Odocount stays at the database default; the fuel counts from its first change
+        ctr['f'] = 137
+        for _ in range(10):
+            step(1, 0, speed=0)
+        fi = fuel_msg(ws)
+        check(fi is not None and fi['used'] is not None and abs(fi['used'] * 4985 - 9) < 0.5 and fi['avg'] == 0.0 and fi['dist'] == 0.0,
+              f'parked at the start: fuel counted from its first change (9 of 10 counts), no distance ({fi and (fi["used"], fi["avg"])})')
+        ctr['o'] = 40   # the writer's first Odocount: a baseline, not 40 counts
+        f1 = None
+        for i in range(170):   # 17 s: 10 fuel counts and 80 odo counts a second (~57 km/h, 7.94 km/L)
+            step(1, 8)
+            if i >= 158:
+                f1 = drain_fuel(ws) or f1   # a message from while driving
+        want = (80 * 0.1992 / 1000) / (10 / 4985)
+        used_counts = f1['used'] * 4985 if f1 and f1['used'] is not None else -1
+        odo_counts = f1['dist'] * 1000 / 0.1992 if f1 and f1['dist'] is not None else -1
+        check(f1 is not None and 165 <= used_counts <= 185 and abs(odo_counts - (used_counts - 9 - 1) * 8) <= 16,
+              f'USED and DISTANCE from the counters ({used_counts:.0f} fuel, {odo_counts:.0f} odo counts)')
+        check(f1 is not None and abs(f1['avg'] - (odo_counts * 0.1992 / 1000) / (used_counts / 4985)) < 0.05 and 7.2 < f1['avg'] < 7.8,
+              f'DRIVE AVG = all distance / all fuel, the idle included ({f1 and f1["avg"]})')
+        check(f1 is not None and f1['inst'] is not None and abs(f1['inst'] - want) < 0.5, f'INSTANT over the last seconds ({f1 and f1["inst"]} vs {want:.2f})')
+        check(f1 is not None and f1['cutpct'] == 0.0, f'CUT 0 % without a cut ({f1 and f1["cutpct"]})')
+        bars = f1['bars'] if f1 else []
+        check(len(bars) == 30 and all(b is not None and 5.5 < b < 10.5 for b in bars[:29]) and (bars[29] is None or 5.5 < bars[29] < 10.5),
+              f'30 one-minute bars, each distance / fuel of its minute; the current one may have just begun ({bars})')
+        cs = f1['coarse'] if f1 else []
+        check(len(cs) == 6 and cs[0] is None and cs[5] is not None and 5.5 < cs[5] < 10.5 and all(c is None or 0 <= c < 10.5 for c in cs),
+              f'five-minute blocks before them; the idle minutes pull theirs down ({cs})')
+        # fuel cut: no fuel count for 1.5 s while moving above 1200 rpm and 15 km/h, the Odocount advancing
+        ws.latest()
+        cut_seen, k, t_last = False, 0, time.time()   # the last fuel count was the step before
+        while k < 30:
+            step(0, 8, rpm=1000)
+            k += 1
+            j = ws.latest()
+            if j and j.get('cut') == 1:
+                cut_seen = True
+                break
+        el = time.time() - t_last
+        check(cut_seen and 1.2 <= el <= 2.3, f'CUT after about 1.5 s without a fuel count ({el:.2f} s)')
+        for _ in range(5):
+            step(0, 8, rpm=1000)
+        step(1, 8, rpm=1000)
+        j = wait_for(ws, lambda j: j.get('cut') == 0, 0.5)
+        check(j is not None and j['cut'] == 0, 'the next fuel count ends the CUT at once')
+        lg = open(log).read()
+        m = re.search(r'fuel cut t=(\d+)-(\d+) dur=(\d+) nofuel=(\d+) rpm=2000->2000 v=60\.0->60\.0 gear=-?\d+ pedal=15->15 end=fuel', lg)
+        check(m is not None and int(m.group(4)) >= 1500, f'the CUT episode is logged with its ends ({m and m.group(0)})')
+        f2 = fuel_msg(ws)
+        check(f2 is not None and f2['cutpct'] is not None and 1.0 < f2['cutpct'] < 20.0, f'CUT %: distance in the cut / all distance ({f2 and f2["cutpct"]})')
+        # a stall that does not qualify (1100 rpm): logged as a stall, no CUT
+        for _ in range(5):
+            step(1, 8, rpm=550)
+        got_cut = False
+        for _ in range(22):
+            step(0, 8, rpm=550)
+            j = ws.latest()
+            got_cut = got_cut or (j and j.get('cut') == 1)
+        step(1, 8, rpm=550); step(1, 8, rpm=550)
+        lg = open(log).read()
+        check(not got_cut and re.search(r'fuel stall t=\d+-\d+ dur=\d+ nofuel=\d+ rpm=1100->1100 v=60\.0->60\.0 .* end=fuel', lg) is not None,
+              'no CUT at 1100 rpm; the stall is logged (the resume rpm for later)')
+        # a jump the counters cannot make in one read: a new start, not counted
+        before = fuel_msg(ws)['used']
+        step(100, 8)
+        for _ in range(3):
+            step(1, 8)
+        after = fuel_msg(ws)['used']
+        check((after - before) * 4985 < 8, f'an implausible step (100 counts) is not counted ({(after - before) * 4985:.1f} counts)')
+        # stopped: INSTANT has no value, idle fuel is counted for the log
+        for _ in range(25):
+            step(1, 0, rpm=400, speed=0)
+        f3 = fuel_msg(ws)
+        check(f3 is not None and f3['inst'] is None and f3['avg'] is not None, f'stopped: INSTANT "--", DRIVE AVG kept ({f3 and f3["inst"]})')
+        # TOTAL AVG: a new value in the stock copy; 0 (nothing stored) is no value
+        poke(hshm, 'HVD_CumAvgFuelEff_curr', 800)
+        for _ in range(12):
+            step(1, 0, rpm=400, speed=0)
+        f4 = fuel_msg(ws)
+        check(f4 is not None and abs(f4['total'] - 12.5) < 0.01, f'TOTAL AVG follows the stock copy (800 -> 12.5) ({f4 and f4["total"]})')
+        time.sleep(3.2)
+        lg = open(log).read()
+        check('fuel total raw=794 via smdb' in lg and 'fuel total raw=800 via smdb' in lg, 'TOTAL AVG raw changes logged')
+        cf = re.findall(r'fuel ctr fuel n=(\d+) chg=(\d+) int=(\d+)/(\d+)/(\d+) max=(\d+) s254=(\d+) s255=(\d+) wraps=(\d+) wrap_int=(\d+) resync=(\d+)', lg)
+        check(cf and any(int(c[5]) == 254 and int(c[8]) >= 1 for c in cf) and all(c[7] == '0' for c in cf) and any(int(c[10]) >= 1 for c in cf),
+              f'counter report: counts, change intervals, max 254, 255 never read, wraps, resyncs ({cf[:2]})')
+        check(re.search(r'fuel ctr odo n=\d+ chg=\d+ int=\d+/\d+/\d+ max=\d+', lg) is not None, 'odo counter report')
+        mi = re.findall(r'fuel idle ms=(\d+) counts=(\d+) per_min=([\d.]+)', lg)
+        check(any(int(x[0]) > 1000 and float(x[2]) > 100 for x in mi), f'idle fuel per minute at speed 0 ({mi})')
+        check(re.search(r'fuel drive fuel=\d+ odo=\d+ L=[\d.]+ km=[\d.]+ cut_odo=\d+ cuts=\d+ stalls=\d+ dropped=0 total_raw=800 '
+                        r'stock fuel=1234 dist=567 avl=89', lg) is not None,
+              'drive report with the stock per-drive values (log only)')
+        # a page opened later gets the FUEL values right after the TRACE history
+        w2 = Ws(port, key='VVVVVVVVVVVVVVVVVVVVVV==')
+        h = w2.json(hist=True)
+        n2 = w2.json(fuel=True)
+        check(h is not None and 'hist' in h and n2 is not None and 'fuel' in n2 and n2['avg'] is not None,
+              'new page: the FUEL values come right after the history')
+        w2.s.close()
+        ws.s.close()
+        check(d.poll() is None, 'FUEL: daemon running')
+    finally:
+        d.terminate()
+        try:
+            d.wait(3)
+        except subprocess.TimeoutExpired:
+            d.kill()
+
+
+def fuel_no_odo_test(exe, tmp):
+    """A database without Odocount: USED is counted, nothing that needs the distance gets a value."""
+    shm = os.path.join(tmp, 'smdb_noodo'); log = os.path.join(tmp, 'log_noodo')
+    db = Smdb(shm, [f for f in FIELDS if f != 'Odocount'])
+    db.vals.update({'VehicleSpeed': 6000, 'EngineSpeed': 1000, 'YawRate': 2047, 'AccelPedalPosition': 150, 'FuelPulse': 10})
+    db.write()
+    s = socket.socket(); s.bind(('127.0.0.1', 0)); port = s.getsockname()[1]; s.close()
+    d = subprocess.Popen([exe, '--shm', shm, '--shm-history', os.path.join(tmp, 'none_h'), '--shm-vdm', os.path.join(tmp, 'none_v'),
+                          '--port', str(port), '--log', log, '--state', os.path.join(tmp, 'st_noodo'), '--pid', os.path.join(tmp, 'pid_noodo'),
+                          '--dbus', os.path.join(tmp, 'nobus'), '--idle-after-ms', '0', '--minute-ms', '500'])
+    try:
+        time.sleep(0.3)
+        for k in range(20):
+            poke(shm, 'FuelPulse', 11 + k); poke(shm, 'YawRate', 2047 + (k % 2)); time.sleep(0.1)
+        ws = Ws(port, key='WWWWWWWWWWWWWWWWWWWWWW==')
+        f = None
+        end = time.time() + 3
+        while time.time() < end and f is None:
+            j = ws.json(fuel=True)
+            if j is not None and 'fuel' in j:
+                f = j
+        check(f is not None and f['used'] is not None and f['used'] > 0 and f['avg'] is None and f['dist'] is None and f['cutpct'] is None
+              and f['inst'] is None and f['bars'] == [None] * 30, f'no Odocount: USED only, no distance values or bars ({f})')
+        ws.s.close()
+    finally:
+        d.terminate()
+        try:
+            d.wait(3)
+        except subprocess.TimeoutExpired:
+            d.kill()
+
+
+def fuel_gap_test(exe, tmp):
+    """Gaps: an unwatched pause (page-only mode) gives no CUT from the time nobody looked; after the database
+    is re-created INSTANT waits for three counted seconds instead of reaching across the gap."""
+    def run(name, idle):
+        shm = os.path.join(tmp, 'smdb_' + name)
+        db = Smdb(shm)
+        db.vals.update({'VehicleSpeed': 6000, 'EngineSpeed': 1000, 'YawRate': 2047, 'AccelPedalPosition': 150, 'FuelPulse': 3, 'Odocount': 5})
+        db.write()
+        s = socket.socket(); s.bind(('127.0.0.1', 0)); port = s.getsockname()[1]; s.close()
+        d = subprocess.Popen([exe, '--shm', shm, '--shm-history', os.path.join(tmp, 'none_h'), '--shm-vdm', os.path.join(tmp, 'none_v'),
+                              '--port', str(port), '--log', os.path.join(tmp, 'log_' + name), '--state', os.path.join(tmp, 'st_' + name),
+                              '--pid', os.path.join(tmp, 'pid_' + name), '--dbus', os.path.join(tmp, 'nobus'), '--idle-after-ms', idle])
+        return db, shm, port, d
+    def stop(d):
+        d.terminate()
+        try:
+            d.wait(3)
+        except subprocess.TimeoutExpired:
+            d.kill()
+    c = {'f': 3, 'o': 5, 'k': 0}
+    def step(shm, df, do):
+        c['f'] = (c['f'] + df) % 255; c['o'] = (c['o'] + do) % 255; c['k'] += 1
+        poke(shm, 'YawRate', 2047 + c['k'] % 2); poke(shm, 'FuelPulse', c['f']); poke(shm, 'Odocount', c['o'])
+        time.sleep(0.1)
+    # page-only mode: drive, close the page (no sampling), the car moves on; reopen with the fuel counter
+    # unchanged and the Odocount advancing: no CUT before 1.5 s of watching
+    db, shm, port, d = run('gapcut', '-1')
+    try:
+        time.sleep(0.3)
+        ws = Ws(port, key='XXXXXXXXXXXXXXXXXXXXXX==')
+        for _ in range(15):
+            step(shm, 1, 8)
+        ws.s.close()
+        time.sleep(2.5)
+        step(shm, 0, 80)
+        ws = Ws(port, key='YYYYYYYYYYYYYYYYYYYYYY==')
+        t0, cut = time.time(), False
+        while time.time() - t0 < 1.0:
+            step(shm, 0, 8)
+            j = ws.latest()
+            cut = cut or (j is not None and j.get('cut') == 1)
+        check(not cut, 'after an unwatched pause: no CUT from the time nobody looked')
+        ws.s.close()
+    finally:
+        stop(d)
+    # page-only mode: a short unwatched pause (1.2 s) loses counts: INSTANT starts its window again
+    db, shm, port, d = run('gapshort', '-1')
+    try:
+        time.sleep(0.3)
+        ws = Ws(port, key='QRQRQRQRQRQRQRQRQRQRQQ==')
+        for _ in range(45):
+            step(shm, 1, 8)
+        ws.s.close()
+        for _ in range(12):   # the car goes on while nobody samples
+            c['f'] = (c['f'] + 1) % 255; c['o'] = (c['o'] + 8) % 255
+            poke(shm, 'FuelPulse', c['f']); poke(shm, 'Odocount', c['o']); time.sleep(0.1)
+        ws = Ws(port, key='RQRQRQRQRQRQRQRQRQRQRQ==')
+        insts, t0 = [], time.time()
+        while time.time() - t0 < 2.0:   # a counted window needs 3 s after the pause
+            step(shm, 1, 8)
+            while time.time() - t0 < 2.0:
+                op, data = ws.frame(timeout=0.01)
+                if op is None:
+                    break
+                if op == 1 and b'"fuel"' in data:
+                    insts.append(json.loads(data)['inst'])
+        check(insts and all(v is None for v in insts), f'after a short unwatched pause: no INSTANT across it ({insts})')
+        ws.s.close()
+    finally:
+        stop(d)
+    # the database re-created (new inode): INSTANT only after three counted seconds again
+    db, shm, port, d = run('gapinst', '0')
+    try:
+        time.sleep(0.3)
+        for _ in range(40):
+            step(shm, 1, 8)
+        ws = Ws(port, key='ZZZZZZZZZZZZZZZZZZZZZZ==')
+        f = None
+        while f is None:
+            j = ws.json(fuel=True)
+            if j is None:
+                break
+            if 'fuel' in j:
+                f = j
+        check(f is not None and f['inst'] is not None, f'INSTANT while driving ({f and f["inst"]})')
+        db.vals['FuelPulse'] = c['f']; db.vals['Odocount'] = c['o']; db.write(new_inode=True)
+        log = os.path.join(tmp, 'log_gapinst')
+        for _ in range(40):
+            step(shm, 1, 8)
+            if 'changed or gone' in open(log).read():
+                break
+        while ws.frame(timeout=0.01)[0] is not None:   # what was queued before the re-map
+            pass
+        insts, t0 = [], time.time()
+        while time.time() - t0 < 2.4:
+            step(shm, 1, 8)
+            while True:
+                op, data = ws.frame(timeout=0.01)
+                if op is None:
+                    break
+                if op == 1 and b'"fuel"' in data:
+                    insts.append(json.loads(data)['inst'])
+        check(insts and all(v is None for v in insts), f'after the re-map: no INSTANT across the gap ({insts})')
+        ws.s.close()
+    finally:
+        stop(d)
 
 
 def busy_port_test(exe, tmp):
@@ -941,6 +1298,9 @@ def main():
     check('shift 2000 on 1 beep 1 scale 2' in open(state).read(), 'shift and scale settings kept in the state file')
     dbus_voltage_test(exe, tmp)
     background_test(exe, tmp)
+    fuel_test(exe, tmp)
+    fuel_no_odo_test(exe, tmp)
+    fuel_gap_test(exe, tmp)
     busy_port_test(exe, tmp)
     print(f'{fails} failed')
     sys.exit(1 if fails else 0)

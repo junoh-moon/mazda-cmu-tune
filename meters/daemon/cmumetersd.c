@@ -5,6 +5,7 @@
  * the dashboard page (Opera) over a WebSocket on 127.0.0.1.
  *
  * Battery voltage is not in the SMDB: it is listened to on the service D-Bus (see "battery voltage").
+ * FUEL reads two more stock databases the same way (vdm_history_data, vdm; see "FUEL page").
  *
  * Safety rules (see PHASE2_KO.md):
  *   - The SMDB is only mapped read-only. Its POSIX semaphore is never opened or taken: a reader that
@@ -23,10 +24,12 @@
  * Entries are looked up by name; nothing depends on fixed offsets.
  *
  * Usage: cmumetersd [--shm PATH] [--port N] [--log PATH] [--state PATH] [--pid PATH] [--dbus SOCKET] [--idle-after-ms N]
- *                   [--period-ms N] [--report-ms N]
+ *                   [--period-ms N] [--report-ms N] [--shm-history PATH] [--shm-vdm PATH] [--minute-ms N]
  *   --idle-after-ms N: < 0 = sample only while a page is open; >= 0 = also without a page from the
  *                      moment the SMDB is ready, with no state-file writes before start + N ms
  *   --report-ms N:     the period of the meters.txt report (default 120000; shorter for tests)
+ *   --shm-history, --shm-vdm: the stock EEM databases read for FUEL (TOTAL AVG; per-drive values, log only)
+ *   --minute-ms N:     the length of a FUEL chart minute (default 60000; shorter for tests)
  */
 #define _GNU_SOURCE
 #include <arpa/inet.h>
@@ -53,7 +56,7 @@
 
 #define MAX_CLIENTS 3
 #define RX_MAX 2048
-#define TX_MAX 8192        /* fits the TRACE history message (about 3.7 KB) and frames behind it */
+#define TX_MAX 8192        /* fits the TRACE history message (about 3.7 KB), the FUEL message and frames behind it */
 #define LOG_MAX_BYTES 65536
 
 /* ---------- small utilities ---------- */
@@ -174,19 +177,40 @@ static void base64(const unsigned char *in, size_t len, char *out)
 /* ---------- SMDB (read-only, lock-free) ---------- */
 
 enum { F_SPEED, F_RPM, F_YAW, F_THR, F_BRK, F_LONG, F_COOL, F_INTAKE, F_OUTSIDE, F_LAT, F_LONG_QF, F_LAT_QF,
-       F_COUNT };
+       F_FUEL, F_ODO, F_COUNT };
 static const char *const FIELD_NAMES[F_COUNT] = {
     "VehicleSpeed", "EngineSpeed", "YawRate", "AccelPedalPosition", "BrakePressure",
     "LongitudinalAccelerometer", "EngClnt_Te_Actl", "DR_IntakeAirTemp", "Out-CarTemperature",
-    "LateralAcceleration", "LongitudinalAccelerometer_Qf", "LateralAccelaration_Qf"   /* sic: the stock name */
+    "LateralAcceleration", "LongitudinalAccelerometer_Qf", "LateralAccelaration_Qf",   /* sic: the stock name */
+    "FuelPulse", "Odocount"   /* 8-bit rolling counters, written by VDM_UpdateCVD_FuelPulse / _Odocount */
 };
+/* vdm_history_data (EEM, persisted on flash by the stock SMDB): the cluster's cumulative average as the
+ * stock EEM service stores it on every valid CmltAvlFuelE_D_HEC (VDM_UpdateCurrCumAvgFuelEff) */
+enum { H_TOTAL, H_COUNT };
+static const char *const HIST_NAMES[H_COUNT] = { "HVD_CumAvgFuelEff_curr" };
+/* vdm (EEM): the stock per-drive fuel and distance, logged for comparison only */
+enum { V_FUEL, V_DIST, V_AVL, V_COUNT };
+static const char *const VDM_NAMES[V_COUNT] = { "PID_Drv1AmntFuel_curr", "PID_Drv1Dstnc_curr", "Drv1AvlFuelE" };
 
-static const char *g_shm_path = "/dev/shm/smdb_vdm_vdt_current_data";
-static const unsigned char *g_map;
-static size_t g_map_len;
-static int32_t g_off[F_COUNT];      /* data offset, -1 = not in this database */
-static uint64_t g_next_map_try, g_next_inode_check;
-static ino_t g_map_ino;
+#define DB_MAXF 16
+typedef struct {
+    const char *path, *tag;
+    const char *const *names;
+    int n, nreq;                       /* names; the first nreq must be present to map */
+    void (*on_unmap)(void);
+    const unsigned char *map;
+    size_t len;
+    ino_t ino;
+    int32_t off[DB_MAXF];              /* data offset, -1 = not in this database */
+    uint64_t next_map_try, next_inode_check;
+} smdb_t;
+
+static void main_unmapped(void);
+static smdb_t g_cur = { "/dev/shm/smdb_vdm_vdt_current_data", "current", FIELD_NAMES, F_COUNT, 2, main_unmapped,
+                        NULL, 0, 0, {0}, 0, 0 };
+static smdb_t g_hist = { "/dev/shm/smdb_vdm_history_data", "history", HIST_NAMES, H_COUNT, 1, NULL,
+                         NULL, 0, 0, {0}, 0, 0 };
+static smdb_t g_vdm = { "/dev/shm/smdb_vdm", "vdm", VDM_NAMES, V_COUNT, 1, NULL, NULL, 0, 0, {0}, 0, 0 };
 
 /* A mapping whose file shrank faults with SIGBUS on access: reads run under this guard and a
  * fault drops the mapping instead of ending the daemon. */
@@ -200,22 +224,17 @@ static void on_bus(int s)
     raise(SIGBUS);
 }
 
-static void motion_reset(void);
-
-static void reset_baseline(void);
-
-static void smdb_unmap(void)
+static void smdb_unmap(smdb_t *db)
 {
-    motion_reset();   /* another database (or none): speed history from the old one is meaningless */
-    reset_baseline(); /* and its first values are a new baseline, not changes */
-    if (g_map) munmap((void *)g_map, g_map_len);
-    g_map = NULL; g_map_len = 0;
+    if (db->on_unmap) db->on_unmap();
+    if (db->map) munmap((void *)db->map, db->len);
+    db->map = NULL; db->len = 0;
 }
 
 static uint32_t rd32(const unsigned char *p) { uint32_t v; memcpy(&v, p, 4); return v; }
 
 /* Fill in the data offset of every field still unknown (-1). Called while the SIGBUS guard is armed. */
-static void discover(const unsigned char *m, uint32_t total, uint32_t count)
+static void discover(smdb_t *db, const unsigned char *m, uint32_t total, uint32_t count)
 {
     uint32_t e;
     int i;
@@ -229,19 +248,19 @@ static void discover(const unsigned char *m, uint32_t total, uint32_t count)
         if (dof < 16u + 16u * count) continue;
         if (!memchr(m + no, 0, total - no)) continue;
         if (ty != 1 || sz != 4 || (dof & 3)) continue;
-        for (i = 0; i < F_COUNT; i++)
-            if (g_off[i] < 0 && strcmp((const char *)(m + no), FIELD_NAMES[i]) == 0) g_off[i] = (int32_t)dof;
+        for (i = 0; i < db->n; i++)
+            if (db->off[i] < 0 && strcmp((const char *)(m + no), db->names[i]) == 0) db->off[i] = (int32_t)dof;
     }
 }
 
 /* Map and validate the database; on any doubt leave it unmapped (the page then shows --). */
-static int smdb_map(void)
+static int smdb_map(smdb_t *db)
 {
     struct stat st;
     int fd, i;
     uint32_t total, count;
     const unsigned char *m;
-    fd = open(g_shm_path, O_RDONLY | O_CLOEXEC);
+    fd = open(db->path, O_RDONLY | O_CLOEXEC);
     if (fd < 0) return -1;
     if (fstat(fd, &st) != 0 || st.st_size < 16 || st.st_size > (1 << 20)) { close(fd); return -1; }
     m = mmap(NULL, (size_t)st.st_size, PROT_READ, MAP_SHARED, fd, 0);
@@ -259,55 +278,61 @@ static int smdb_map(void)
         munmap((void *)m, (size_t)st.st_size);
         return -1;
     }
-    for (i = 0; i < F_COUNT; i++) g_off[i] = -1;
-    discover(m, total, count);
+    for (i = 0; i < db->n; i++) db->off[i] = -1;
+    discover(db, m, total, count);
     g_bus_armed = 0;
-    /* a database still being filled (or another layout) has no speed or rpm entry yet: retry */
-    if (g_off[F_SPEED] < 0 || g_off[F_RPM] < 0) {
-        munmap((void *)m, (size_t)st.st_size);
-        return -1;
+    /* a database still being filled (or another layout) has not got its key entries yet: retry */
+    for (i = 0; i < db->nreq; i++) {
+        if (db->off[i] < 0) {
+            munmap((void *)m, (size_t)st.st_size);
+            return -1;
+        }
     }
-    g_map = m; g_map_len = (size_t)st.st_size; g_map_ino = st.st_ino;
-    logf_("smdb mapped size=%u entries=%u speed@%d rpm@%d", total, count, g_off[F_SPEED], g_off[F_RPM]);
+    db->map = m; db->len = (size_t)st.st_size; db->ino = st.st_ino;
+    if (db == &g_cur)
+        logf_("smdb mapped size=%u entries=%u speed@%d rpm@%d fuel@%d odo@%d", total, count, db->off[F_SPEED], db->off[F_RPM],
+              db->off[F_FUEL], db->off[F_ODO]);
+    else
+        logf_("smdb %s mapped size=%u entries=%u %s@%d", db->tag, total, count, db->names[0], db->off[0]);
     return 0;
 }
 
 /* 1 and *v set when the field is present. A database that was removed or re-created (another
  * inode at the path) is dropped and mapped again, so stale memory is never read for long. */
-static int smdb_read(int f, int32_t *v)
+static int smdb_read(smdb_t *db, int f, int32_t *v)
 {
     struct stat st;
     uint64_t t0 = now_ms();
-    if (g_map && t0 >= g_next_inode_check) {
-        g_next_inode_check = t0 + 2000;
-        if (stat(g_shm_path, &st) != 0 || st.st_ino != g_map_ino || (size_t)st.st_size != g_map_len) {
-            logf_("smdb changed or gone; re-mapping");
-            smdb_unmap();
+    if (db->map && t0 >= db->next_inode_check) {
+        db->next_inode_check = t0 + 2000;
+        if (stat(db->path, &st) != 0 || st.st_ino != db->ino || (size_t)st.st_size != db->len) {
+            logf_("smdb %s changed or gone; re-mapping", db->tag);
+            smdb_unmap(db);
         } else {
             int i, missing = 0;
-            for (i = 0; i < F_COUNT; i++) if (g_off[i] < 0) missing = 1;
+            for (i = 0; i < db->n; i++) if (db->off[i] < 0) missing = 1;
             if (missing) {   /* entries written after we mapped: look again */
                 g_bus_armed = 1;
-                if (sigsetjmp(g_bus_jmp, 1)) { g_bus_armed = 0; smdb_unmap(); }
-                else { discover(g_map, (uint32_t)g_map_len, rd32(g_map + 4)); g_bus_armed = 0; }
+                if (sigsetjmp(g_bus_jmp, 1)) { g_bus_armed = 0; smdb_unmap(db); }
+                else { discover(db, db->map, (uint32_t)db->len, rd32(db->map + 4)); g_bus_armed = 0; }
             }
         }
     }
-    if (!g_map) {
+    if (!db->map) {
         uint64_t t = now_ms();
-        if (t < g_next_map_try) return 0;
-        g_next_map_try = t + 1000;
-        if (smdb_map() != 0) return 0;
+        if (t < db->next_map_try) return 0;
+        db->next_map_try = t + 1000;
+        if (smdb_map(db) != 0) return 0;
     }
-    if (g_off[f] < 0) return 0;
+    if (db->off[f] < 0) return 0;
     g_bus_armed = 1;
     if (sigsetjmp(g_bus_jmp, 1)) {
         g_bus_armed = 0;
-        logf_("smdb read fault (file shrank); re-mapping");
-        smdb_unmap();
+        logf_("smdb %s read fault (file shrank); re-mapping", db->tag);
+        smdb_unmap(db);
         return 0;
     }
-    *v = *(volatile const int32_t *)(g_map + g_off[f]);
+    *v = *(volatile const int32_t *)(db->map + db->off[f]);
     g_bus_armed = 0;
     return 1;
 }
@@ -344,6 +369,8 @@ static void slip_lamp(int v);
 static void slip_gap(void);
 static void slip_lamp_unknown(void);
 static void ds_gear(int eg, uint64_t t);
+static void fuel_total_dbus(int raw);
+static void fuel_dbus_closed(void);
 
 static void db_close(const char *why)
 {
@@ -354,6 +381,7 @@ static void db_close(const char *why)
     ds_gear(-1, now_ms());
     slip_gap();
     slip_lamp_unknown();
+    fuel_dbus_closed();
 }
 
 /* --- marshalling (little endian) --- */
@@ -518,6 +546,8 @@ static long db_message(void)
     } else if (type == 3 && reply && reply == g_gear_serial) {
         logf_("gear query refused (D-Bus error)");
         g_gear_serial = 0;
+    } else if (type == 4 && !strcmp(member, "CmltAvlFuelE_D_HEC") && !strcmp(iface, "com.jci.vbs.eem") && !strcmp(sig, "q") && blen >= 2) {
+        fuel_total_dbus(be ? (p[hend] << 8 | p[hend + 1]) : (p[hend + 1] << 8 | p[hend]));   /* FUEL: TOTAL AVG */
     }
     return (long)total;
 }
@@ -536,7 +566,8 @@ static void db_read(void)
             "type='signal',interface='com.jci.vbs.settings',member='GCCConfigMgmtID1Notification'",
             "type='signal',interface='com.jci.vbs.bcm',member='WheelSpeedNotification'",   /* slip study */
             "type='signal',interface='com.jci.vbs.bcm',member='GearPosNotification'",
-            "type='signal',interface='com.jci.vbs.vwm',member='DrvSlipCtlLamp_D_Rq'"
+            "type='signal',interface='com.jci.vbs.vwm',member='DrvSlipCtlLamp_D_Rq'",
+            "type='signal',interface='com.jci.vbs.eem',member='CmltAvlFuelE_D_HEC'"   /* FUEL: TOTAL AVG */
         };
         unsigned char body[256];
         size_t used, l, k;
@@ -1169,6 +1200,366 @@ static void slip_report(int end)
     memset(g_nz_ss, 0, sizeof g_nz_ss); memset(g_nz_ext, 0, sizeof g_nz_ext);
 }
 
+/* ---------- FUEL page (this drive = this CMU boot; nothing is kept on flash) ----------
+ * Sources (PHASE2_KO.md, FUEL):
+ *   SMDB FuelPulse and Odocount: 8-bit rolling counters of the ECU (CAN 0x420 bytes 2 and 1, VIP group
+ *     0x107), written by VBS before it sends them on D-Bus; sent on change only. VDM drops the raw 0xff
+ *     (VDM_UpdateCVD_FuelPulse/_Odocount: "invalid"), so 255 should never be seen here. One read gives
+ *     delta = (new - old) & 0xff. The stock trip computer wraps with 255 (VDM_UpdatePID_Drv1AmntFuel);
+ *     256 is used here and the report counts what the wraps look like, for the car log to settle.
+ *   Scales: FUEL_COUNTS_PER_L (public ND calibration: 4985 counts per litre over 5 fill-ups, 144 L;
+ *     about 0.2006 mL per count) and ODO_M_PER_COUNT (0.1992 m, against the odometer).
+ *   A counter is trusted from its first change after mapping (the first value may be the database
+ *     default 0, and a jump from it would count hundreds of counts); a step above *_STEP_MAX in one
+ *     read or a pause of more than CTR_GAP_MS starts it again without counting (logged as resync).
+ *   TOTAL AVG: the cluster's cumulative average, raw 0.01 L/100km (km/L = 10000 / raw); 0xfffe =
+ *     reset, 0xfffd = out of range, above 16100 invalid. From the stock EEM service's SMDB copy
+ *     (vdm_history_data HVD_CumAvgFuelEff_curr, kept across boots) and, while a page is open, the
+ *     VBS signal com.jci.vbs.eem CmltAvlFuelE_D_HEC; the newest of the two wins.
+ * Values: DRIVE AVG = all odo counts / all fuel counts; INSTANT = the last 3 s, longer (up to 10 s, in
+ * whole seconds) until the window holds INST_MIN_FUEL fuel counts, none while stopped; the 60-min
+ * chart = per-minute buckets (minutes of uptime), each bar the distance over the fuel of its period.
+ * Fuel cut (simple rule, logged for a better one): moving faster than CUT_MIN_KMH above CUT_MIN_RPM,
+ * the Odocount still advancing, and no FuelPulse change for CUT_STALL_MS; it ends at the next fuel
+ * count or when rpm or speed drop to the limits. */
+#define FUEL_COUNTS_PER_L 4985.0
+#define ODO_M_PER_COUNT 0.1992
+#define CTR_MASK 0xff               /* modulus 256 */
+#define FUEL_STEP_MAX 60            /* per read; full load is about 4 counts per 100 ms */
+#define ODO_STEP_MAX 160            /* per read; 250 km/h is about 35 counts per 100 ms */
+#define CTR_GAP_MS 1000
+#define CUT_MIN_KMH 15.0
+#define CUT_MIN_RPM 1200.0
+#define CUT_STALL_MS 1500
+#define ODO_ADVANCE_MS 600          /* "advancing": the Odocount changed this recently */
+#define INST_MIN_S 3
+#define INST_MAX_S 10
+#define INST_MIN_FUEL 20
+#define KML_MAX 99.9                /* DRIVE AVG and INSTANT are capped here */
+#define BAR_KML_MAX 50.0            /* a chart bar (a coasting minute would stretch the scale) */
+#define TOTAL_RAW_MAX 16100
+#define MIN_RING 64                 /* per-minute buckets: 60 minutes back and a little more */
+#define SEC_RING 16
+#define FUEL_EV_LINES 30            /* cut and stall lines per report period */
+#define TOTAL_LINES 20              /* TOTAL AVG raw changes logged per report period */
+
+typedef struct {
+    int state;                      /* 0 nothing yet, 1 first value (not trusted), 2 counting */
+    int32_t first, prev;
+    uint64_t prev_t, chg_t;         /* the last read; the last change */
+    uint64_t total;                 /* counts since counting started (this boot) */
+    uint32_t r_counts, r_chg, r_int_min, r_int_max, r_wraps, r_resync, r_s254, r_s255;   /* for the report */
+    uint64_t r_int_sum, r_wrap_int_sum;
+    int32_t r_max;
+    int gap_restart;                /* after a pause the time since the last change starts again (FuelPulse) */
+} ctr_t;
+static ctr_t g_cf, g_co;            /* FuelPulse, Odocount */
+static int g_fuel_started;          /* both counters counted once: the drive values exist */
+static uint64_t g_minute_ms = 60000;   /* --minute-ms (tests) */
+typedef struct { int64_t min; uint32_t fuel, odo; int odo_ok; } minute_t;   /* odo_ok: the Odocount was readable */
+static minute_t g_min[MIN_RING];
+typedef struct { uint64_t sec, fuel, odo; int ok; } persec_t;
+static persec_t g_ps[SEC_RING];
+static uint64_t g_fuel_sec;         /* the second of the last 1 Hz step */
+static int g_inst_ok;
+static double g_inst;
+static int g_cut;                   /* in a fuel cut now */
+static uint64_t g_cut_odo;          /* odo counts driven in a cut */
+typedef struct { int on; uint64_t t0, since; double rpm, v, thr; int has_rpm, has_v, has_thr, gear; uint64_t cut_ms; } fev_t;
+static fev_t g_fc, g_fs;            /* the cut and the stall (no fuel count while moving) being watched */
+static int g_total_raw = -1, g_total_logged = -1, g_total_lines;   /* -1: no value */
+static int32_t g_total_smdb = -1;   /* the last value read from the SMDB copy */
+static int g_total_dbus;            /* a signal came on this D-Bus connection: it is the newer source */
+static uint32_t g_r_cut, g_r_stall, g_r_lines, g_r_dropped, g_r_idle_counts;
+static uint64_t g_r_idle_ms, g_fuel_last_t;
+
+static void fuel_init(void)
+{
+    int i;
+    for (i = 0; i < MIN_RING; i++) g_min[i].min = -1;
+    g_cf.r_int_min = g_co.r_int_min = UINT32_MAX;
+    g_cf.gap_restart = 1;
+}
+
+/* counts were missed (a pause, a jump, another database): INSTANT starts its window again */
+static void fuel_window_clear(void)
+{
+    int i;
+    for (i = 0; i < SEC_RING; i++) g_ps[i].ok = 0;
+    g_inst_ok = 0;
+}
+
+/* the current database is gone: its counters are trusted again only after a new first change */
+static void fuel_unmapped(void)
+{
+    g_cf.state = 0; g_co.state = 0;
+    fuel_window_clear();   /* INSTANT does not reach across the gap */
+}
+
+static void main_unmapped(void)
+{
+    motion_reset();   /* another database (or none): speed history from the old one is meaningless */
+    reset_baseline(); /* and its first values are a new baseline, not changes */
+    fuel_unmapped();
+}
+
+/* one read of a counter; returns the counts it advanced (0 when not counted) */
+static int ctr_step(ctr_t *c, int have, int32_t raw, uint64_t t, int step_max)
+{
+    int d, gap;
+    uint64_t dt;
+    if (!have || raw < 0 || raw > 255) return 0;
+    if (raw == 255) c->r_s255++;
+    else if (raw == 254) c->r_s254++;
+    if (raw > c->r_max) c->r_max = raw;
+    if (c->state == 0) { c->state = 1; c->first = c->prev = raw; c->prev_t = t; return 0; }
+    if (c->state == 1) {
+        if (raw != c->first) { c->state = 2; c->chg_t = t; }   /* the writer's own values from here on */
+        c->prev = raw; c->prev_t = t;
+        return 0;
+    }
+    gap = t - c->prev_t > CTR_GAP_MS;
+    c->prev_t = t;
+    if (gap) {   /* not watched for a while (no page, page-only mode): what happened meanwhile is unknown */
+        if (raw != c->prev || c->gap_restart) c->chg_t = t;   /* no "no fuel for 1.5 s" from an unwatched time */
+        if (raw != c->prev) c->r_resync++;
+        c->prev = raw;
+        fuel_window_clear();
+        return 0;
+    }
+    if (raw == c->prev) return 0;
+    d = (raw - c->prev) & CTR_MASK;
+    dt = t - c->chg_t;
+    if (d > step_max) { c->r_resync++; c->prev = raw; c->chg_t = t; fuel_window_clear(); return 0; }
+    c->r_chg++; c->r_int_sum += dt;
+    if (dt < c->r_int_min) c->r_int_min = (uint32_t)dt;
+    if (dt > c->r_int_max) c->r_int_max = (uint32_t)dt;
+    if (raw < c->prev) { c->r_wraps++; c->r_wrap_int_sum += dt; }
+    c->prev = raw; c->chg_t = t; c->total += (uint64_t)d; c->r_counts += (uint32_t)d;
+    return d;
+}
+
+static double fuel_kml(uint64_t odo, uint64_t fuel)
+{
+    return (odo * ODO_M_PER_COUNT / 1000.0) / (fuel / FUEL_COUNTS_PER_L);
+}
+
+static minute_t *fuel_minute(uint64_t t)
+{
+    int64_t m = (int64_t)(t / g_minute_ms);
+    minute_t *b = &g_min[m % MIN_RING];
+    if (b->min != m) { b->min = m; b->fuel = 0; b->odo = 0; b->odo_ok = 0; }
+    return b;
+}
+
+static void fuel_total_set(int raw, const char *via)
+{
+    g_total_raw = (raw >= 1 && raw <= TOTAL_RAW_MAX) ? raw : -1;   /* 0xfffe reset, 0xfffd out of range */
+    if (raw == g_total_logged) return;
+    g_total_logged = raw;
+    if (g_total_lines++ < TOTAL_LINES) logf_("fuel total raw=%d via %s", raw, via);
+}
+
+/* the D-Bus connection closed: the stock copy is the source again (from its next change) */
+static void fuel_dbus_closed(void)
+{
+    g_total_dbus = 0;
+}
+
+/* the signal: the newest word while connected. The stock copy only echoes valid values (a reset is
+ * never stored), so while signals come it is only followed, not used: a late echo of an older
+ * average must not undo a newer reset. After the connection closes, its next change counts again. */
+static void fuel_total_dbus(int raw)
+{
+    g_total_dbus = 1;
+    fuel_total_set(raw, "dbus");
+}
+
+static void fev_start(fev_t *e, uint64_t t, uint64_t since, int has_rpm, double rpm, int has_v, double v, int has_thr, double thr, int gear)
+{
+    e->on = 1; e->t0 = t; e->since = since; e->cut_ms = 0;
+    e->has_rpm = has_rpm; e->rpm = rpm; e->has_v = has_v; e->v = v; e->has_thr = has_thr; e->thr = thr; e->gear = gear;
+}
+
+/* one line per episode: times (uptime ms), the time without fuel counts when it began, rpm, speed and
+ * pedal at both ends, the gear at the start, why it ended */
+static void fev_end(fev_t *e, const char *kind, uint64_t t, int has_rpm, double rpm, int has_v, double v, int has_thr, double thr, const char *why)
+{
+    char r0[16], r1[16], v0[16], v1[16], p0[16], p1[16];
+    e->on = 0;
+    if (g_r_lines >= FUEL_EV_LINES) { g_r_dropped++; return; }
+    g_r_lines++;
+    snprintf(r0, sizeof r0, e->has_rpm ? "%.0f" : "-", e->rpm); snprintf(r1, sizeof r1, has_rpm ? "%.0f" : "-", rpm);
+    snprintf(v0, sizeof v0, e->has_v ? "%.1f" : "-", e->v); snprintf(v1, sizeof v1, has_v ? "%.1f" : "-", v);
+    snprintf(p0, sizeof p0, e->has_thr ? "%.0f" : "-", e->thr); snprintf(p1, sizeof p1, has_thr ? "%.0f" : "-", thr);
+    logf_("fuel %s t=%llu-%llu dur=%llu nofuel=%llu rpm=%s->%s v=%s->%s gear=%d pedal=%s->%s end=%s", kind,
+          (unsigned long long)e->t0, (unsigned long long)t, (unsigned long long)(t - e->t0), (unsigned long long)e->since,
+          r0, r1, v0, v1, e->gear, p0, p1, why);
+}
+
+/* every sampling tick: the counters, the minute buckets, the fuel cut */
+static void fuel_tick(uint64_t t, int have_kmh, double kmh, int have_rpm, double rpm, int have_thr, double thr, int gear)
+{
+    int df = ctr_step(&g_cf, g_fld[F_FUEL].have, g_fld[F_FUEL].raw, t, FUEL_STEP_MAX);
+    int dob = ctr_step(&g_co, g_fld[F_ODO].have, g_fld[F_ODO].raw, t, ODO_STEP_MAX);
+    int counting = g_cf.state == 2 && g_co.state == 2, stalled, moving, cutc;
+    const char *why;
+    uint64_t dt = g_fuel_last_t ? t - g_fuel_last_t : 0;
+    g_fuel_last_t = t;
+    /* each counter counts on its own: parked at the start, the Odocount does not move (and is not
+     * trusted yet) while the idling engine already uses fuel */
+    if (g_cf.state == 2) {
+        minute_t *b = fuel_minute(t);   /* a minute with the counters running, even without counts */
+        g_fuel_started = 1;
+        b->fuel += (uint32_t)df; b->odo += (uint32_t)dob;
+        if (g_co.state > 0) b->odo_ok = 1;
+        if (have_kmh && kmh < 0.5 && have_rpm && rpm > 300 && dt < 500) { g_r_idle_ms += dt; g_r_idle_counts += (uint32_t)df; }
+    }
+    if (!counting) {   /* no cut without both counters */
+        if (g_fc.on) { g_r_cut++; fev_end(&g_fc, "cut", t, have_rpm, rpm, have_kmh, kmh, have_thr, thr, "gap"); }
+        g_fs.on = 0;
+        g_cut = 0;
+        return;
+    }
+    stalled = t - g_cf.chg_t >= CUT_STALL_MS;
+    moving = have_kmh && kmh >= 1.0 && t - g_co.chg_t <= ODO_ADVANCE_MS;
+    cutc = stalled && moving && kmh > CUT_MIN_KMH && have_rpm && rpm > CUT_MIN_RPM;
+    why = df ? "fuel" : !moving ? "stop" : (!have_rpm || rpm <= CUT_MIN_RPM) ? "rpm" : "speed";
+    if (g_cut && !cutc) {
+        g_cut = 0;
+        if (g_fs.on) g_fs.cut_ms += t - g_fc.t0;
+        g_r_cut++;
+        fev_end(&g_fc, "cut", t, have_rpm, rpm, have_kmh, kmh, have_thr, thr, why);
+    }
+    if (g_fs.on && !(stalled && moving)) {
+        if (g_fs.cut_ms == 0) { g_r_stall++; fev_end(&g_fs, "stall", t, have_rpm, rpm, have_kmh, kmh, have_thr, thr, why); }
+        g_fs.on = 0;
+    }
+    if (!g_fs.on && stalled && moving) fev_start(&g_fs, t, t - g_cf.chg_t, have_rpm, rpm, have_kmh, kmh, have_thr, thr, gear);
+    if (!g_cut && cutc) { g_cut = 1; fev_start(&g_fc, t, t - g_cf.chg_t, have_rpm, rpm, have_kmh, kmh, have_thr, thr, gear); }
+    if (g_cut) g_cut_odo += (uint64_t)dob;
+}
+
+/* once a second: INSTANT and the TOTAL AVG from the SMDB copy */
+static void fuel_second(uint64_t t, int have_kmh, double kmh)
+{
+    uint64_t sec = t / 1000;
+    persec_t *now;
+    int32_t raw;
+    int k, counting = g_cf.state == 2 && g_co.state == 2;   /* INSTANT needs both */
+    if (sec == g_fuel_sec) return;
+    g_fuel_sec = sec;
+    now = &g_ps[sec % SEC_RING];
+    now->sec = sec; now->fuel = g_cf.total; now->odo = g_co.total; now->ok = counting;
+    g_inst_ok = 0;
+    if (counting && have_kmh && kmh >= 1.0) {
+        uint64_t f = 0, o = 0;
+        int found = 0;
+        for (k = 1; k <= INST_MAX_S; k++) {   /* every second of the window must have been counted */
+            const persec_t *e = &g_ps[(sec - (uint64_t)k) % SEC_RING];
+            if (sec < (uint64_t)k || e->sec != sec - (uint64_t)k || !e->ok) break;
+            if (k < INST_MIN_S) continue;
+            f = now->fuel - e->fuel; o = now->odo - e->odo; found = 1;
+            if (f >= INST_MIN_FUEL) break;
+        }
+        if (found && (f || o)) {
+            g_inst_ok = 1;
+            g_inst = f ? fuel_kml(o, f) : KML_MAX;
+            if (g_inst > KML_MAX) g_inst = KML_MAX;
+        }
+    }
+    if (smdb_read(&g_hist, H_TOTAL, &raw) && raw != g_total_smdb) {   /* stored by the stock EEM service */
+        g_total_smdb = raw;
+        if (!g_total_dbus) fuel_total_set(raw, "smdb");
+    }
+}
+
+static int fuel_bar(char *b, size_t n, uint64_t odo, uint64_t fuel, int seen)
+{
+    double v;
+    if (!seen || (!odo && !fuel)) return snprintf(b, n, "null");
+    v = fuel ? fuel_kml(odo, fuel) : BAR_KML_MAX;
+    return snprintf(b, n, "%.1f", v > BAR_KML_MAX ? BAR_KML_MAX : v);
+}
+
+/* {"fuel":1,"up":s,"avg":..,"inst":..,"total":..,"used":L,"cutpct":%,"dist":km,"bars":[30],"coarse":[6]}
+ * (null = no value). bars: the 30 minutes up to the current one (rightmost, still running); coarse:
+ * the six 5-minute blocks before them, on 5-minute boundaries of the uptime (the newest of them can be
+ * shorter: it ends where the 1-minute bars begin). */
+static int fuel_message(char *buf, size_t cap, uint64_t t)
+{
+    char avg[16] = "null", inst[16] = "null", tot[16] = "null", used[16] = "null", cut[16] = "null", dist[16] = "null";
+    int64_t m = (int64_t)(t / g_minute_ms), e = m - 30, lb = e >= 0 ? e - e % 5 : 0;
+    size_t n;
+    int i, w;
+    if (g_fuel_started) snprintf(used, sizeof used, "%.4f", g_cf.total / FUEL_COUNTS_PER_L);
+    if (g_fuel_started && g_co.state > 0) {   /* no Odocount in the database: nothing that needs the distance */
+        if (g_cf.total) { double a = fuel_kml(g_co.total, g_cf.total); snprintf(avg, sizeof avg, "%.2f", a > KML_MAX ? KML_MAX : a); }
+        snprintf(dist, sizeof dist, "%.4f", g_co.total * ODO_M_PER_COUNT / 1000.0);
+        if (g_co.total) snprintf(cut, sizeof cut, "%.1f", 100.0 * (double)g_cut_odo / (double)g_co.total);
+    }
+    if (g_inst_ok) snprintf(inst, sizeof inst, "%.2f", g_inst);
+    if (g_total_raw > 0) snprintf(tot, sizeof tot, "%.2f", 10000.0 / g_total_raw);
+    w = snprintf(buf, cap, "{\"fuel\":1,\"up\":%llu,\"avg\":%s,\"inst\":%s,\"total\":%s,\"used\":%s,\"cutpct\":%s,\"dist\":%s,\"bars\":[",
+                 (unsigned long long)(t / 1000), avg, inst, tot, used, cut, dist);
+    if (w <= 0 || (size_t)w >= cap) return 0;
+    n = (size_t)w;
+    for (i = 0; i < 30; i++) {
+        int64_t mm = m - 29 + i;
+        const minute_t *b = mm >= 0 ? &g_min[mm % MIN_RING] : NULL;
+        if (n + 16 >= cap) return 0;
+        if (i) buf[n++] = ',';
+        n += (size_t)fuel_bar(buf + n, cap - n, b ? b->odo : 0, b ? b->fuel : 0, b && b->min == mm && b->odo_ok);
+    }
+    memcpy(buf + n, "],\"coarse\":[", 12); n += 12;
+    for (i = 0; i < 6; i++) {
+        int64_t s = lb - 5 * (5 - i), end = i == 5 ? e : s + 4, mm;
+        uint64_t fo = 0, od = 0;
+        int seen = 0;
+        for (mm = s < 0 ? 0 : s; e >= 0 && mm <= end; mm++) {
+            const minute_t *b = &g_min[mm % MIN_RING];
+            if (b->min == mm && b->odo_ok) { seen = 1; fo += b->fuel; od += b->odo; }
+        }
+        if (n + 16 >= cap) return 0;
+        if (i) buf[n++] = ',';
+        n += (size_t)fuel_bar(buf + n, cap - n, od, fo, seen);
+    }
+    if (n + 3 >= cap) return 0;
+    memcpy(buf + n, "]}", 2); n += 2;
+    buf[n] = 0;
+    return (int)n;
+}
+
+static void ctr_report(const char *name, ctr_t *c)
+{
+    logf_("fuel ctr %s n=%u chg=%u int=%u/%u/%u max=%d s254=%u s255=%u wraps=%u wrap_int=%u resync=%u", name, c->r_counts, c->r_chg,
+          c->r_chg ? c->r_int_min : 0, c->r_chg ? (unsigned)(c->r_int_sum / c->r_chg) : 0, c->r_int_max, c->r_max, c->r_s254,
+          c->r_s255, c->r_wraps, c->r_wraps ? (unsigned)(c->r_wrap_int_sum / c->r_wraps) : 0, c->r_resync);
+    c->r_counts = c->r_chg = c->r_int_max = c->r_wraps = c->r_resync = c->r_s254 = c->r_s255 = 0;
+    c->r_int_sum = c->r_wrap_int_sum = 0; c->r_int_min = UINT32_MAX; c->r_max = 0;
+}
+
+/* every report: counter statistics (change intervals min/avg/max ms, the highest raw value, how often
+ * 254 and 255 were read, wraps and their interval), idle use, the drive so far and the stock per-drive
+ * values from the vdm database (for comparison only, never shown) */
+static void fuel_report(void)
+{
+    char sv[V_COUNT][16];
+    int i;
+    for (i = 0; i < V_COUNT; i++) {
+        int32_t v;
+        if (smdb_read(&g_vdm, i, &v)) snprintf(sv[i], sizeof sv[i], "%d", v); else snprintf(sv[i], sizeof sv[i], "-");
+    }
+    ctr_report("fuel", &g_cf); ctr_report("odo", &g_co);
+    logf_("fuel idle ms=%llu counts=%u per_min=%.1f", (unsigned long long)g_r_idle_ms, g_r_idle_counts,
+          g_r_idle_ms ? g_r_idle_counts * 60000.0 / (double)g_r_idle_ms : 0.0);
+    logf_("fuel drive fuel=%llu odo=%llu L=%.3f km=%.3f cut_odo=%llu cuts=%u stalls=%u dropped=%u total_raw=%d stock fuel=%s dist=%s avl=%s",
+          (unsigned long long)g_cf.total, (unsigned long long)g_co.total, g_cf.total / FUEL_COUNTS_PER_L,
+          g_co.total * ODO_M_PER_COUNT / 1000.0, (unsigned long long)g_cut_odo, g_r_cut, g_r_stall, g_r_dropped, g_total_raw,
+          sv[V_FUEL], sv[V_DIST], sv[V_AVL]);
+    g_r_idle_ms = 0; g_r_idle_counts = 0; g_r_cut = g_r_stall = g_r_lines = g_r_dropped = 0; g_total_lines = 0;
+}
+
 /* every 2 min (power-off sends no signal): maxima, G sensor use, slip study, own CPU use; the state file only
  * when it changed, and not during the boot (g_flash_after). Without a page only intervals in which the car
  * was live are logged. */
@@ -1187,6 +1578,7 @@ static void stats_tick(uint64_t t, int page)
               (c - cpu0) * 100.0 / (double)(t - g_last_stats_log), page);
         acc_report("lon", &g_acc_lon); acc_report("lat", &g_acc_lat);
         slip_report(0);
+        fuel_report();
         save_state_when_allowed();
     }
     g_last_stats_log = t; cpu0 = c; any_live = 0;
@@ -1201,7 +1593,7 @@ static int build_frame(char *buf, size_t cap, uint64_t t)
     char sct[16] = "null", sit[16] = "null", sot[16] = "null";
 
     for (f = 0; f < F_COUNT; f++) {
-        if (smdb_read(f, &raw)) {
+        if (smdb_read(&g_cur, f, &raw)) {
             /* only a real change counts: a field that just became readable again (start-up, a
              * re-created database) with a frozen value must not look live */
             if (g_fld[f].seen && raw != g_fld[f].raw) g_fld[f].changed = t;
@@ -1281,6 +1673,8 @@ static int build_frame(char *buf, size_t cap, uint64_t t)
     }
     tr_put(t, have_thr, thr, have_brk, brk, have_rpm, rpm);
     ds_step(t, have_rpm, rpm, have_kmh, kmh);
+    fuel_tick(t, have_kmh, kmh, have_rpm, rpm, have_thr, thr, gear);
+    fuel_second(t, have_kmh, kmh);
 
     if (!buf) { stats_tick(t, 0); return 0; }   /* no page: sampled for the history and learning only */
 
@@ -1310,9 +1704,9 @@ static int build_frame(char *buf, size_t cap, uint64_t t)
         }
         n = snprintf(buf, cap,
                      "{\"t\":%llu,\"smdb\":%d,\"live\":%d,\"v\":%s,\"rpm\":%s,\"gear\":%s,\"ay\":%s,\"ax\":%s,"
-                     "\"thr\":%s,\"brk\":%s,\"ct\":%s,\"it\":%s,\"ot\":%s,\"volt\":%s,\"shift\":%d,\"shon\":%d,\"beep\":%d,\"scale\":%d%s}",
-                     (unsigned long long)t, g_map != NULL, live, sv, sr, sg, say, sax, sth, sbr, sct, sit, sot, svo,
-                     g_shift_rpm, g_shift_on, g_beep_on, g_scale, sds);
+                     "\"thr\":%s,\"brk\":%s,\"ct\":%s,\"it\":%s,\"ot\":%s,\"volt\":%s,\"shift\":%d,\"shon\":%d,\"beep\":%d,\"scale\":%d,\"cut\":%d%s}",
+                     (unsigned long long)t, g_cur.map != NULL, live, sv, sr, sg, say, sax, sth, sbr, sct, sit, sot, svo,
+                     g_shift_rpm, g_shift_on, g_beep_on, g_scale, live && g_cut, sds);
     }
 #undef NUM
     stats_tick(t, buf != NULL);
@@ -1447,6 +1841,11 @@ static int handshake(client_t *c)
         static char hist[6 * TR_N + 256 + DS_MAX * 48];
         int hn = tr_message(hist, sizeof hist);
         if (hn > 0) cl_send_frame(c, 1, hist, (size_t)hn);
+        if (g_fuel_sec) {
+            char fm[640];
+            int fn = fuel_message(fm, sizeof fm, now_ms());
+            if (fn > 0) cl_send_frame(c, 1, fm, (size_t)fn);
+        }
     }
     return 1;
 }
@@ -1549,11 +1948,14 @@ int main(int argc, char **argv)
 {
     int port = 52764, period = 50, ls, i, one = 1, was_open = 0, tries = 0;
     long idle_after = 60000;   /* < 0: page only; else no state-file writes before start + this (boot first) */
-    long report_ms = 120000;
+    long report_ms = 120000, minute_ms = 60000;
     int smdb_ready = 0;        /* the SMDB was mapped and valid once: sampled without a page from then on */
-    uint64_t next_tick = 0, started, fail_at = 0, next_ready_poll = 0;
+    uint64_t next_tick = 0, started, fail_at = 0, next_ready_poll = 0, fuel_sent = 0;
     for (i = 1; i + 1 < argc; i += 2) {
-        if (!strcmp(argv[i], "--shm")) g_shm_path = argv[i + 1];
+        if (!strcmp(argv[i], "--shm")) g_cur.path = argv[i + 1];
+        else if (!strcmp(argv[i], "--shm-history")) g_hist.path = argv[i + 1];
+        else if (!strcmp(argv[i], "--shm-vdm")) g_vdm.path = argv[i + 1];
+        else if (!strcmp(argv[i], "--minute-ms")) minute_ms = atol(argv[i + 1]);
         else if (!strcmp(argv[i], "--port")) port = atoi(argv[i + 1]);
         else if (!strcmp(argv[i], "--log")) g_log_path = argv[i + 1];
         else if (!strcmp(argv[i], "--state")) g_state_path = argv[i + 1];
@@ -1567,8 +1969,10 @@ int main(int argc, char **argv)
     snprintf(g_slip_path, sizeof g_slip_path, "%s.slip", g_log_path);   /* exported with meters.txt* */
     /* the speed slope needs several samples inside its 500 ms window */
     if (strlen(g_dbus_path) >= sizeof(((struct sockaddr_un *)0)->sun_path)) { fprintf(stderr, "--dbus path too long\n"); return 2; }
-    if (period < 20 || period > 200 || port < 1024 || port > 65535 || report_ms < 100) { fprintf(stderr, "bad arguments\n"); return 2; }
-    g_report_ms = (uint64_t)report_ms;
+    if (period < 20 || period > 200 || port < 1024 || port > 65535 || report_ms < 100 || minute_ms < 500) {
+        fprintf(stderr, "bad arguments\n"); return 2;
+    }
+    g_report_ms = (uint64_t)report_ms; g_minute_ms = (uint64_t)minute_ms;
     if (pipe2(g_wake, O_NONBLOCK | O_CLOEXEC) != 0) { fprintf(stderr, "pipe failed\n"); return 1; }
     mkdir_parent(g_log_path);
     mkdir_parent(g_state_path);
@@ -1578,6 +1982,7 @@ int main(int argc, char **argv)
     signal(SIGINT, on_term);
     for (i = 0; i < MAX_CLIENTS; i++) g_cl[i].fd = -1;
     tr_init();
+    fuel_init();
     load_state();
 
     {   /* one daemon only: the pid file is locked for our lifetime (the fd stays open). A second start
@@ -1620,7 +2025,7 @@ int main(int argc, char **argv)
     g_period_ms = period;
     started = now_ms();
     g_flash_after = started + (uint64_t)(idle_after > 0 ? idle_after : 0);
-    logf_("start port=%d period=%dms idle_after=%ldms report=%ldms shm=%s%s", port, period, idle_after, report_ms, g_shm_path,
+    logf_("start port=%d period=%dms idle_after=%ldms report=%ldms shm=%s%s", port, period, idle_after, report_ms, g_cur.path,
           tries ? " (after a busy port)" : "");
 
     while (!g_stop) {
@@ -1662,11 +2067,11 @@ int main(int argc, char **argv)
          * so FUEL counts from the start of the drive; the TRACE history and the learning then cover the
          * whole drive (shared memory reads only, no bus; flash writes wait for g_flash_after) */
         if (!smdb_ready && idle_after >= 0) {
-            if (!g_map && !any_open && t >= next_ready_poll) {
+            if (!g_cur.map && !any_open && t >= next_ready_poll) {
                 next_ready_poll = t + 2000;
-                smdb_map();
+                smdb_map(&g_cur);
             }
-            if (g_map) {
+            if (g_cur.map) {
                 smdb_ready = 1;
                 logf_("smdb ready %llu ms after start: sampling without a page", (unsigned long long)(t - started));
             }
@@ -1683,6 +2088,7 @@ int main(int argc, char **argv)
                 /* values that changed while nobody looked are not "fresh changes" when a page
                  * comes back: the first sample after the gap is only a new baseline */
                 reset_baseline();
+                fuel_window_clear();   /* and INSTANT has no value until it is sampled again */
             }
             next_tick = 0;
             if (idle_after >= 0) {   /* wake up for the next look at the SMDB */
@@ -1741,6 +2147,13 @@ int main(int argc, char **argv)
             int n = build_frame(any_open ? frame : NULL, sizeof frame, t);
             for (i = 0; i < MAX_CLIENTS; i++)
                 if (g_cl[i].fd >= 0 && g_cl[i].open && n > 0) cl_send_frame(&g_cl[i], 1, frame, (size_t)n);
+            if (any_open && g_fuel_sec != fuel_sent) {   /* the FUEL values, once a second */
+                char fm[640];
+                int fn = fuel_message(fm, sizeof fm, t);
+                fuel_sent = g_fuel_sec;
+                for (i = 0; i < MAX_CLIENTS; i++)
+                    if (g_cl[i].fd >= 0 && g_cl[i].open && fn > 0) cl_send_frame(&g_cl[i], 1, fm, (size_t)fn);
+            }
             next_tick += (uint64_t)period;
             if (next_tick < t) next_tick = t + (uint64_t)period;
         }
@@ -1750,6 +2163,6 @@ int main(int argc, char **argv)
     slip_report(1);   /* an event still being collected is written, not lost */
     unlink(g_pid_path);
     logf_("stop");
-    smdb_unmap();
+    smdb_unmap(&g_cur); smdb_unmap(&g_hist); smdb_unmap(&g_vdm);
     return 0;
 }

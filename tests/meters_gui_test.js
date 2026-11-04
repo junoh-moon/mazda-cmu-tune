@@ -247,6 +247,10 @@ function el() {
   check(t.model.tr.slot === slot0 && tail.brk[560] === 118 && tail.thr[0] === null && tail.brk[299] === null && tail.thr[300] === 100,
         'history loaded: slots in order, ff = no value');
   check(t.model.val('rpm') === 7250, 'the history message does not replace the live values');
+  const shiftState = [t.model.armed, t.model.fired, t.model.data];
+  check(t.model.onMessage(JSON.stringify({ fuel: 1, up: 60, avg: 12.5, bars: [], coarse: [] })) === true && t.model.val('rpm') === 7250 &&
+        t.model.fuelData().avg === 12.5 && t.model.armed === shiftState[0] && t.model.fired === shiftState[1] && t.model.data === shiftState[2],
+        'the FUEL message is kept apart: live values and the shift alert stay');
   calls.fillText.length = 0; advance(40);
   check(calls.fillText.indexOf('118 bar') >= 0, 'PEAK: the highest brake in the 10 s window (118 bar, above the 100 bar axis)');
   const ok100 = vm.runInContext('CMUMETERS.traceSec', ctx) === 10;

@@ -43,6 +43,7 @@ var CMUMETERS = {
     COOL_COLD_OFF: 55, COOL_COLD_ON: 50, COOL_OK_ON: 85, COOL_OK_OFF: 82,
     COOL_HIGH_ON: 105, COOL_HIGH_OFF: 102, COOL_HOT_ON: 120, COOL_HOT_OFF: 117,
     VOLT_LOW: 12.0, VOLT_CRIT: 11.8,   // colour only (cranking dips below these for a moment)
+    FUEL_STALE_MS: 3000,          // the FUEL message comes once a second: older than this is "--"
     G_TRAIL_MS: 1500, G_SECTORS: 24,
     C: { bg: "#0b0d0e", ink: "#e8ecea", dim: "#7d8783", line: "#262c2e", cold: "#5aa7e0",
          warn: "#f0a33a", crit: "#e5483b", thr: "#7fcf8f", ok: "#8fbf9a" },
@@ -75,6 +76,8 @@ function CmuMetersModel(nowFn)
     // TRACE history, index slot % TRACE_N; null = none; at = local time of the newest slot;
     // ds = downshifts [{slot, from, to, need, peak}] oldest first
     this.tr = { slot: 0, thr: [], brk: [], rpm: [], ds: [], ver: 0, at: 0 };
+    this.fuel = null;          // the last FUEL message
+    this.fuelAt = 0;
     var i;
     for (i = 0; i < CMUMETERS.TRACE_N; i++) { this.tr.thr.push(null); this.tr.brk.push(null); this.tr.rpm.push(null); }
     for (i = 0; i < CMUMETERS.G_SECTORS; i++) { this.gmax.push(0); }
@@ -86,6 +89,7 @@ CmuMetersModel.prototype.onMessage = function (text)
     try { d = JSON.parse(text); } catch (e) { return false; }
     if (!d || typeof d !== "object") { return false; }
     if (d.hist) { return this._loadHist(d); }   // the history a new connection gets first
+    if (d.fuel) { this.fuel = d; this.fuelAt = this.now(); return true; }   // FUEL values, once a second
     var prevAt = this.dataAt;
     this.data = d;
     this.dataAt = this.now();
@@ -249,6 +253,18 @@ CmuMetersModel.prototype.val = function (key)
     if (!this.data || this.now() - this.dataAt > CMUMETERS.STALE_MS) { return null; }
     var v = this.data[key];
     return (typeof v === "number" && isFinite(v)) ? v : null;
+};
+
+/* the FUEL values, or null when none came for FUEL_STALE_MS */
+CmuMetersModel.prototype.fuelData = function ()
+{
+    return this.fuel && this.now() - this.fuelAt <= CMUMETERS.FUEL_STALE_MS ? this.fuel : null;
+};
+
+/* in a fuel cut now (from the newest frame) */
+CmuMetersModel.prototype.cut = function ()
+{
+    return this.val("cut") === 1;
 };
 
 CmuMetersModel.prototype.resetMax = function ()

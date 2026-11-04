@@ -601,15 +601,14 @@ def fuel_test(exe, tmp):
     d = subprocess.Popen([exe, '--shm', shm, '--shm-history', hshm, '--shm-vdm', vshm, '--port', str(port), '--log', log,
                           '--state', os.path.join(tmp, 'st_fuel'), '--pid', os.path.join(tmp, 'pid_fuel'),
                           '--dbus', os.path.join(tmp, 'nobus'), '--idle-after-ms', '0', '--minute-ms', '500', '--report-ms', '3000'])
-    ctr = {'f': 0, 'o': 0, 'k': 0}   # the ECU's 8-bit counters
-    shown = {'f': 0, 'o': 0}         # what VDM wrote: 255 is dropped (the SMDB keeps the value before)
+    ctr = {'f': 0, 'o': 0, 'k': 0}   # the ECU's rolling counters: 0..254, then 0 (the stock trip code wraps at 255)
+    shown = {'f': 0, 'o': 0}         # what VDM wrote
 
     def step(df, do, rpm=1000, speed=6000):
         """100 ms of driving; the yaw jitters like a live feed"""
         for key, dv in (('f', df), ('o', do)):
-            ctr[key] = (ctr[key] + dv) % 256
-            if ctr[key] != 255:
-                shown[key] = ctr[key]
+            ctr[key] = (ctr[key] + dv) % 255
+            shown[key] = ctr[key]
         ctr['k'] += 1
         poke(shm, 'YawRate', 2047 + (ctr['k'] % 2)); poke(shm, 'EngineSpeed', rpm); poke(shm, 'VehicleSpeed', speed)
         poke(shm, 'FuelPulse', shown['f']); poke(shm, 'Odocount', shown['o'])
@@ -651,7 +650,7 @@ def fuel_test(exe, tmp):
         for _ in range(10):
             step(1, 0, speed=0)
         fi = fuel_msg(ws)
-        check(fi is not None and fi['used'] is not None and abs(fi['used'] * 4985 - 9) < 0.5 and fi['avg'] == 0.0 and fi['dist'] == 0.0,
+        check(fi is not None and fi['used'] is not None and abs(fi['used'] * 5000 - 9) < 0.5 and fi['avg'] == 0.0 and fi['dist'] == 0.0,
               f'parked at the start: fuel counted from its first change (9 of 10 counts), no distance ({fi and (fi["used"], fi["avg"])})')
         ctr['o'] = 40   # the writer's first Odocount: a baseline, not 40 counts
         f1 = None
@@ -659,12 +658,12 @@ def fuel_test(exe, tmp):
             step(1, 8)
             if i >= 158:
                 f1 = drain_fuel(ws) or f1   # a message from while driving
-        want = (80 * 0.1992 / 1000) / (10 / 4985)
-        used_counts = f1['used'] * 4985 if f1 and f1['used'] is not None else -1
-        odo_counts = f1['dist'] * 1000 / 0.1992 if f1 and f1['dist'] is not None else -1
+        want = (80 * 0.2 / 1000) / (10 / 5000)   # 0.2 m and 0.2 mL a count: km/L = odo counts / fuel counts (the stock ratio)
+        used_counts = f1['used'] * 5000 if f1 and f1['used'] is not None else -1
+        odo_counts = f1['dist'] * 1000 / 0.2 if f1 and f1['dist'] is not None else -1
         check(f1 is not None and 165 <= used_counts <= 185 and abs(odo_counts - (used_counts - 9 - 1) * 8) <= 16,
               f'USED and DISTANCE from the counters ({used_counts:.0f} fuel, {odo_counts:.0f} odo counts)')
-        check(f1 is not None and abs(f1['avg'] - (odo_counts * 0.1992 / 1000) / (used_counts / 4985)) < 0.05 and 7.2 < f1['avg'] < 7.8,
+        check(f1 is not None and abs(f1['avg'] - odo_counts / used_counts) < 0.05 and 7.2 < f1['avg'] < 7.9,
               f'DRIVE AVG = all distance / all fuel, the idle included ({f1 and f1["avg"]})')
         check(f1 is not None and f1['inst'] is not None and abs(f1['inst'] - want) < 0.5, f'INSTANT over the last seconds ({f1 and f1["inst"]} vs {want:.2f})')
         check(f1 is not None and f1['cutpct'] == 0.0, f'CUT 0 % without a cut ({f1 and f1["cutpct"]})')
@@ -714,7 +713,18 @@ def fuel_test(exe, tmp):
         for _ in range(3):
             step(1, 8)
         after = fuel_msg(ws)['used']
-        check((after - before) * 4985 < 8, f'an implausible step (100 counts) is not counted ({(after - before) * 4985:.1f} counts)')
+        check((after - before) * 5000 < 8, f'an implausible step (100 counts) is not counted ({(after - before) * 5000:.1f} counts)')
+        # the counters run 0..254: across the wrap each step is counted once (mod 255, not 256); a raw 255
+        # (never written by VDM) is skipped, not a value
+        b0 = fuel_msg(ws)
+        for i in range(40):
+            step(1, 8)
+            if i == 20:   # one stray 255 between two reads: skipped
+                poke(shm, 'FuelPulse', 255); time.sleep(0.1); poke(shm, 'FuelPulse', shown['f'])
+        b1 = fuel_msg(ws)
+        dodo = round((b1['dist'] - b0['dist']) * 1000 / 0.2) if b0 and b1 else -1
+        dfuel = round((b1['used'] - b0['used']) * 5000) if b0 and b1 else -1
+        check(dodo == 320 and dfuel == 40, f'across wraps (320 odo counts pass 254 -> 0): exactly 320 and 40 counted ({dodo}, {dfuel})')
         # stopped: INSTANT has no value, idle fuel is counted for the log
         for _ in range(25):
             step(1, 0, rpm=400, speed=0)
@@ -730,8 +740,9 @@ def fuel_test(exe, tmp):
         lg = open(log).read()
         check('fuel total raw=794 via smdb' in lg and 'fuel total raw=800 via smdb' in lg, 'TOTAL AVG raw changes logged')
         cf = re.findall(r'fuel ctr fuel n=(\d+) chg=(\d+) int=(\d+)/(\d+)/(\d+) max=(\d+) s254=(\d+) s255=(\d+) wraps=(\d+) wrap_int=(\d+) resync=(\d+)', lg)
-        check(cf and any(int(c[5]) == 254 and int(c[8]) >= 1 for c in cf) and all(c[7] == '0' for c in cf) and any(int(c[10]) >= 1 for c in cf),
-              f'counter report: counts, change intervals, max 254, 255 never read, wraps, resyncs ({cf[:2]})')
+        check(cf and any(int(c[5]) == 254 and int(c[8]) >= 1 for c in cf) and sum(int(c[7]) for c in cf) >= 1 and
+              all(int(c[5]) <= 254 for c in cf) and any(int(c[10]) >= 1 for c in cf),
+              f'counter report: counts, change intervals, max 254, the skipped 255, wraps, resyncs ({cf[:2]})')
         check(re.search(r'fuel ctr odo n=\d+ chg=\d+ int=\d+/\d+/\d+ max=\d+', lg) is not None, 'odo counter report')
         mi = re.findall(r'fuel idle ms=(\d+) counts=(\d+) per_min=([\d.]+)', lg)
         check(any(int(x[0]) > 1000 and float(x[2]) > 100 for x in mi), f'idle fuel per minute at speed 0 ({mi})')

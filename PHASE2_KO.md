@@ -253,21 +253,24 @@ jciVBS의 모듈들이 같은 값을 D-Bus 신호로도 내보냅니다. 각 모
 화면: [design/meters_next_mockup.html](design/meters_next_mockup.html) 최종안 B4. 페이지 순서는 DRIVE → ENGINE → TRACE → VITALS → FUEL → QUIET(점 6개)입니다. 조작은 다른 페이지와 같고, FUEL에서 노브를 누르면 아무 일도 없습니다.
 
 ### 출처
-- **연료·거리 카운터**: SMDB `vdm_vdt_current_data`의 `FuelPulse`, `Odocount`(스키마 `jci/smdb/vdm_vdt_current_data.xml`에서 이름 확인, int). ECU의 8비트 순환 카운터(CAN 0x420 바이트 2·1, VIP 0x107 묶음)이고 바뀔 때만 옵니다. VBS가 D-Bus로 보내기 전에 `VDM_UpdateCVD_FuelPulse`/`_Odocount`로 SMDB에 씁니다. 두 함수는 원시 값 0xFF를 "invalid"로 버리므로 **SMDB에서 255는 보이지 않아야 합니다**.
+- **연료·거리 카운터**: SMDB `vdm_vdt_current_data`의 `FuelPulse`, `Odocount`(스키마 `jci/smdb/vdm_vdt_current_data.xml`에서 이름 확인, int). ECU의 순환 카운터(CAN 0x420 바이트 2·1, VIP 0x107 묶음)이고 바뀔 때만 옵니다. VBS가 D-Bus로 보내기 전에 `VDM_UpdateCVD_FuelPulse`/`_Odocount`로 SMDB에 씁니다. 두 함수는 원시 값 0xFF를 "invalid"로 버립니다. **카운터는 0~254로 돕니다(0.7.6에서 확정)**: 0.7.5 실차 기록에서 두 카운터 모두 최대 254, 255는 한 번도 읽히지 않았고(`s255=0`), 256으로 감아 센 연료가 순정 `PID_Drv1AmntFuel_curr`보다 감길 때마다 약 1카운트씩 많았으며(약 32번 감기는 동안 8309 대 8278), 감기는 변화의 간격(`wrap_int`)이 평소 간격과 같았습니다(256으로 돈다면 두 배가 됨). 순정 트립 계산도 255로 감습니다.
   - 페이지가 없어도 TRACE와 같은 배경 표본(50 ms)에서 읽습니다. 잠금 없이 읽기 전용 매핑으로만 읽고, D-Bus나 smdb-read는 쓰지 않습니다.
 - **TOTAL AVG**(계기판 누적 평균): 원시 값 0.01 L/100km, km/L = 10000 ÷ 원시 값. 0xFFFE = 리셋, 0xFFFD = 범위 밖, 16100 초과 = 무효(`--`).
   - SMDB `vdm_history_data`의 `HVD_CumAvgFuelEff_curr`: 순정 EEM 서비스(`svcjcieem.so`)가 VBS 신호 `CmltAvlFuelE_D_HEC`를 받을 때마다(유효 값일 때만) `VDM_UpdateCurrCumAvgFuelEff`로 여기에 씁니다(`libjcivdm.so`, 펌웨어 확인). 이 DB는 플래시 이미지(`path="/data"`)에서 불러오므로 **시동 직후에도 지난번 값이 있습니다**. 듣기만 하는 경로이고, 주행 중 값이 바뀌지 않아도 값이 있습니다. 1초마다 읽습니다.
   - 페이지가 열려 있을 때는 D-Bus 신호 `com.jci.vbs.eem.CmltAvlFuelE_D_HEC`(q)도 듣습니다(AddMatch만). 연결되어 신호가 한 번이라도 오면 그 연결 동안은 신호가 새 값이고, SMDB 복사본은 따라 읽기만 합니다. 순정 복사본은 유효 값만 늦게 따라 쓰므로(리셋은 저장되지 않음), 리셋 뒤에 늦게 온 옛 평균이 리셋을 되돌리지 않게 하기 위해서입니다. 연결이 닫히면(페이지를 닫음) SMDB 복사본이 다음에 바뀔 때부터 다시 그 값을 씁니다. 리셋(0xFFFE)은 신호로만 오므로, 페이지가 닫혀 있을 때의 리셋은 다음 유효 값이 SMDB에 올 때까지 옛 값으로 남습니다.
   - 조회 메서드는 없습니다. `com.jci.vbs.eem`의 메서드(`AvgFuelEco_Rst_CMU`, `CstmzRq_Trip_Rst_Mde`, `BLM_Startup_Initiated`)와 `com.jci.eem`의 `SetEEMUpdateScreenEnable` 등은 모두 부작용이 있어 부르지 않습니다. `GetEquippedData`는 장착 정보만 줍니다.
-- **순정 주행 값(기록만)**: SMDB `vdm`의 `PID_Drv1AmntFuel_curr`(순정 트립 연료, 카운트 누계, 255로 감음), `PID_Drv1Dstnc_curr`, `Drv1AvlFuelE`. 2분 보고에만 남기고 화면에는 쓰지 않습니다.
+- **순정 주행 값(기록만)**: SMDB `vdm`의 `PID_Drv1AmntFuel_curr`(순정 트립 연료, `FuelPulse` 카운트 누계, 255로 감음), `PID_Drv1Dstnc_curr`(`Odocount` 누계 ÷ 100, 정수. 0.2 m/카운트면 20 m 단위), `Drv1AvlFuelE`(0.1 km/L 단위). 2분 보고에만 남기고 화면에는 쓰지 않습니다.
 - GPS·위치는 읽지도 남기지도 않습니다.
 
 ### 계산
-- 배율(코드 상수): `FUEL_COUNTS_PER_L` = **4985 카운트/L**(약 0.2006 mL/카운트. 공개 ND 자료가 주유 5번, 144 L로 맞춘 값), `ODO_M_PER_COUNT` = **0.1992 m**(주행거리계와 맞춘 값). 실차 주유량·거리로 다시 맞춥니다.
-- 읽을 때마다 증가량 = (새 값 − 옛 값) & 0xFF(**256으로 감음**). 순정 트립 계산(`VDM_UpdatePID_Drv1AmntFuel`)은 255로 감습니다. ECU 카운터가 0~254로 돈다면 감길 때마다 1카운트(약 0.4 %)를 더 세게 되므로, 보고 줄의 `wraps`·`wrap_int`로 실차에서 가립니다.
+- 배율(코드 상수, 0.7.6): `ODO_M_PER_COUNT` = **0.2 m**, `FUEL_COUNTS_PER_L` = **5000 카운트/L**(0.2 mL/카운트).
+  - 근거(펌웨어 `libjcivdm.so` 정적 분석): 순정 주행 평균 `VDM_UpdatePID_Drv1AvlFuelE` = 1000 × `PID_Drv1Dstnc_curr` ÷ `PID_Drv1AmntFuel_curr`(정수 나눗셈, 0.1 km/L, 600 상한)이고, `VDM_UpdatePID_Drv1Dstnc`는 `Odocount` 누계를 100으로 나눈 값, `VDM_UpdatePID_Drv1AmntFuel`은 `FuelPulse` 누계 그대로입니다. 곧 **순정 km/L = 거리 카운트 ÷ 연료 카운트**입니다. 펌웨어에 리터 상수는 따로 없고 이 비만 정해져 있습니다. 거리 카운트를 0.2 m로 두면 같은 비가 되는 연료 배율은 0.2 mL/카운트(5000/L)이므로, DRIVE AVG가 차의 트립 평균과 같은 방식으로 계산됩니다.
+  - 0.7.5의 0.1992 m는 0.2 × 255/256이었습니다. 256으로 감아 생긴 오차가 배율에 들어가 있던 것입니다. 실차 기록의 순정 `PID_Drv1Dstnc_curr` 1113 ↔ 이번 계산 22.27 km로 20 m 단위와 맞습니다.
+  - 다른 값: 공개 ND 자료가 주유 5번(144 L)으로 맞춘 **4985 카운트/L**(약 0.2006 mL/카운트)입니다. 5000과 0.3 % 차이입니다. 리터(`USED`) 자체의 정확도는 둘 다 ECU 분사량 추정에 달려 있고, 실제 주유량과 맞춘 것이 아닙니다.
+- 읽을 때마다 증가량 = (새 값 − 옛 값) mod 255(새 값이 작으면 + 255, 순정 트립 계산과 같음). 원시 값 255가 혹시 읽히면 값이 아닌 것으로 보고 건너뜁니다(`s255`로 셈).
 - 카운터는 매핑 뒤 **처음 바뀐 순간부터** 셉니다. 첫 값은 DB 기본값 0일 수 있어 0 → 137 같은 첫 변화를 137카운트로 세지 않기 위해서입니다(첫 증가 1~2카운트만 잃음). 한 번에 연료 60, 거리 160카운트를 넘는 변화나 1초 넘는 읽기 공백은 세지 않고 새 기준으로 삼습니다(`resync`). 공백 뒤에는 "연료 카운트 없음" 시간을 다시 재므로, 보지 못한 시간 때문에 CUT이 되지 않습니다. DB를 다시 매핑하면 INSTANT는 다시 3초를 센 뒤에 나옵니다. 두 카운터는 따로 셉니다(시동 직후 정차 공회전 중에는 `Odocount`가 움직이지 않음).
 - "이번 주행" = 이번 CMU 부팅. 아무것도 저장하지 않습니다. `TIME` = `CLOCK_MONOTONIC` 가동 시간(h:mm).
-- `DRIVE AVG` = 전체 거리 카운트 ÷ 전체 연료 카운트(km/L, 99.9 상한). `USED` = 연료 ÷ 4985 L, `DISTANCE` = 거리 × 0.1992 m.
+- `DRIVE AVG` = 전체 거리 카운트 ÷ 전체 연료 카운트(km/L, 99.9 상한). `USED` = 연료 ÷ 5000 L, `DISTANCE` = 거리 × 0.2 m. 0.2 m와 0.2 mL가 같은 비율이라 DRIVE AVG는 순정 트립 평균(`Drv1AvlFuelE`)과 같은 거리 ÷ 연료 카운트 비입니다(순정은 거리를 100카운트 단위로 버림하고 0.1 km/L로 버림하므로 그만큼 다를 수 있음).
 - `INSTANT`: 1초마다 누계를 남기고, 최근 3초 창에서 연료가 20카운트 미만이면 1초씩 늘려 최대 10초까지 봅니다(20카운트 = 양자화 오차 약 5 %. 60 km/h 정속 약 4카운트/초면 5초 창). 차속 1 km/h 미만이거나 값이 없으면 `--`. 막대 0~30 km/L(넘으면 꽉 참, 숫자는 그대로), 흰 눈금 = DRIVE AVG, 회색 ▼ = TOTAL AVG.
 - 60분 막대: 가동 시간 기준 분마다 거리·연료 카운트를 메모리에 둡니다(64칸). 1분 막대 30개 = 지금 분(가장 오른쪽, 아직 진행 중)까지 30분. 5분 막대 6개 = 그 앞, 가동 시간 5분 경계로 묶은 칸(가장 최근 칸은 1분 막대가 시작하는 곳까지라 1~5분). 막대 = 그 구간의 거리 ÷ 연료(분 값의 평균이 아님), 막대 하나는 50 km/L 상한(관성 주행 1분이 눈금을 늘리지 않게). 거리·연료가 모두 0인 분(엔진 정지 등)은 비웁니다.
 - 세로 눈금: 0~25 km/L, 가장 높은 막대나 DRIVE AVG 점선이 넘으면 약 8 % 여유를 두고 5 단위로 늘립니다. 10마다 글씨 없는 가로선.
@@ -279,7 +282,7 @@ jciVBS의 모듈들이 같은 값을 D-Bus 신호로도 내보냅니다. 각 모
 - 상태 파일(플래시) 쓰기는 예전처럼 시작 + `--idle-after-ms`(기본 60초) 전에는 하지 않습니다. 그 사이 화면에서 바꾼 설정은 그때 쓰고, 그 전에 꺼지면 쓰지 않습니다. `--idle-after-ms`가 음수이면 여전히 페이지가 열려 있을 때만 읽습니다.
 
 ### meters.txt 기록 줄 (실차 보정용)
-- `fuel ctr fuel|odo n= chg= int=최소/평균/최대 ms max= s254= s255= wraps= wrap_int= resync=`(2분마다): 센 카운트, 값이 바뀐 횟수와 간격(SMDB는 바뀐 값만 보이므로 도착 간격이 아니라 변화 간격, 50 ms 단위), 가장 큰 원시 값, 254·255를 읽은 횟수, 감긴 횟수와 감길 때의 간격 평균, 새 기준 횟수.
+- `fuel ctr fuel|odo n= chg= int=최소/평균/최대 ms max= s254= s255= wraps= wrap_int= resync=`(2분마다): 센 카운트, 값이 바뀐 횟수와 간격(SMDB는 바뀐 값만 보이므로 도착 간격이 아니라 변화 간격, 50 ms 단위), 가장 큰 원시 값, 254를 읽은 횟수, 255를 읽어 건너뛴 횟수(0이어야 정상), 감긴 횟수(254 → 0을 지난 변화)와 그 간격 평균(평소 간격과 비슷해야 255 주기가 맞음), 새 기준 횟수.
 - `fuel idle ms= counts= per_min=`(2분마다): 정차(차속 0, 회전수 > 300) 중 연료 카운트와 분당 값.
 - `fuel drive fuel= odo= L= km= cut_odo= cuts= stalls= dropped= total_raw= stock fuel= dist= avl=`(2분마다): 이번 주행 누계, 계기판 누적 평균 원시 값, 순정 주행 값(`-` = 읽지 못함).
 - `fuel cut t=시작-끝 dur= nofuel= rpm=a->b v=a->b gear= pedal=a->b end=fuel|rpm|speed|stop|gap`: CUT 하나마다(시각은 가동 시간 ms, `nofuel` = 시작할 때 연료 카운트가 멈춰 있던 시간, `gear` = 차 단수 또는 추정, −2 = 모름).
@@ -296,7 +299,7 @@ jciVBS의 모듈들이 같은 값을 D-Bus 신호로도 내보냅니다. 각 모
 
 ### 한계와 실차로 확인할 것
 - 모든 값은 ECU 추정 분사량 기반입니다(트립 컴퓨터와 같은 출처). 주유량과 맞춘 독립 값이 아닙니다.
-- 카운터가 255에서 감기는지 254에서 감기는지(`s255`, `wraps`, `wrap_int`), 바뀌는 주기(`int=`), 1 L·1 km당 카운트(주유량·거리계와 비교), 정차 공회전 카운트(`fuel idle`).
+- 0.7.6부터: `fuel drive`의 우리 `fuel=`이 순정 `stock fuel=`과 감길 때마다 벌어지지 않는지(시작 시점 차이 몇 카운트만 남아야 함), DRIVE AVG가 `avl=`÷10과 맞는지. 바뀌는 주기(`int=`), 주유량·거리계와의 비교, 정차 공회전 카운트(`fuel idle`).
 - CUT 중 연료 카운터가 멈춰 있는 길이와 재분사 회전수(`fuel cut`/`fuel stall` 줄), 1.5초 판정이 맞는지.
 - `HVD_CumAvgFuelEff_curr`가 이 차에서 실제로 채워지는지, 계기판 값과 같은지, D-Bus 신호가 얼마나 자주 오는지(`fuel total` 줄).
 - 순정 `PID_Drv1AmntFuel_curr`·`PID_Drv1Dstnc_curr`가 시동마다 0부터인지(`fuel drive … stock` 줄). 깨끗하면 나중에 부팅 직후 놓친 구간을 채우는 데 쓸 수 있습니다.

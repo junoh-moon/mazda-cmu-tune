@@ -1202,13 +1202,21 @@ static void slip_report(int end)
 
 /* ---------- FUEL page (this drive = this CMU boot; nothing is kept on flash) ----------
  * Sources (PHASE2_KO.md, FUEL):
- *   SMDB FuelPulse and Odocount: 8-bit rolling counters of the ECU (CAN 0x420 bytes 2 and 1, VIP group
- *     0x107), written by VBS before it sends them on D-Bus; sent on change only. VDM drops the raw 0xff
- *     (VDM_UpdateCVD_FuelPulse/_Odocount: "invalid"), so 255 should never be seen here. One read gives
- *     delta = (new - old) & 0xff. The stock trip computer wraps with 255 (VDM_UpdatePID_Drv1AmntFuel);
- *     256 is used here and the report counts what the wraps look like, for the car log to settle.
- *   Scales: FUEL_COUNTS_PER_L (public ND calibration: 4985 counts per litre over 5 fill-ups, 144 L;
- *     about 0.2006 mL per count) and ODO_M_PER_COUNT (0.1992 m, against the odometer).
+ *   SMDB FuelPulse and Odocount: rolling counters of the ECU (CAN 0x420 bytes 2 and 1, VIP group 0x107),
+ *     written by VBS before it sends them on D-Bus; sent on change only. They run 0..254 and then 0 again:
+ *     VDM drops a raw 0xff as invalid (VDM_UpdateCVD_FuelPulse/_Odocount) and the stock trip computer
+ *     counts a wrap as + 255 (VDM_UpdatePID_Drv1AmntFuel, VDM_UpdatePID_Drv1Dstnc: new < old -> new - old
+ *     + 255). The 0.7.5 car log agrees: 254 is the highest value read, 255 never; a count of 256 ran ahead
+ *     of the stock PID_Drv1AmntFuel_curr by one per wrap (8309 against 8278 over about 32 wraps), and a
+ *     change that wraps comes after the usual interval, not a doubled one. So one read gives
+ *     delta = (new - old) mod 255; a raw 255, should it ever be read, is skipped (not a value).
+ *   Scales: the stock per-drive average (VDM_UpdatePID_Drv1AvlFuelE) is 1000 x PID_Drv1Dstnc_curr /
+ *     PID_Drv1AmntFuel_curr in 0.1 km/L, where Drv1Dstnc is the Odocount total / 100
+ *     (VDM_UpdatePID_Drv1Dstnc) and Drv1AmntFuel the FuelPulse total: km/L = Odocount counts / FuelPulse
+ *     counts. With ODO_M_PER_COUNT = 0.2 m (against the odometer; the 0.1992 used before was 0.2 x
+ *     255/256, the wrap error taken into the scale) the same ratio means 0.2 mL per FuelPulse count:
+ *     FUEL_COUNTS_PER_L = 5000, so DRIVE AVG agrees with the car's own trip average. (A public ND
+ *     calibration from 5 fill-ups, 144 L, gave 4985 counts per litre: 0.3 % apart.)
  *   A counter is trusted from its first change after mapping (the first value may be the database
  *     default 0, and a jump from it would count hundreds of counts); a step above *_STEP_MAX in one
  *     read or a pause of more than CTR_GAP_MS starts it again without counting (logged as resync).
@@ -1222,9 +1230,9 @@ static void slip_report(int end)
  * Fuel cut (simple rule, logged for a better one): moving faster than CUT_MIN_KMH above CUT_MIN_RPM,
  * the Odocount still advancing, and no FuelPulse change for CUT_STALL_MS; it ends at the next fuel
  * count or when rpm or speed drop to the limits. */
-#define FUEL_COUNTS_PER_L 4985.0
-#define ODO_M_PER_COUNT 0.1992
-#define CTR_MASK 0xff               /* modulus 256 */
+#define FUEL_COUNTS_PER_L 5000.0     /* the stock trip average's ratio (see above) */
+#define ODO_M_PER_COUNT 0.2
+#define CTR_MOD 255                 /* the counters run 0..254 */
 #define FUEL_STEP_MAX 60            /* per read; full load is about 4 counts per 100 ms */
 #define ODO_STEP_MAX 160            /* per read; 250 km/h is about 35 counts per 100 ms */
 #define CTR_GAP_MS 1000
@@ -1309,8 +1317,8 @@ static int ctr_step(ctr_t *c, int have, int32_t raw, uint64_t t, int step_max)
     int d, gap;
     uint64_t dt;
     if (!have || raw < 0 || raw > 255) return 0;
-    if (raw == 255) c->r_s255++;
-    else if (raw == 254) c->r_s254++;
+    if (raw == 255) { c->r_s255++; return 0; }   /* not a counter value (VDM never writes it): skipped */
+    if (raw == 254) c->r_s254++;
     if (raw > c->r_max) c->r_max = raw;
     if (c->state == 0) { c->state = 1; c->first = c->prev = raw; c->prev_t = t; return 0; }
     if (c->state == 1) {
@@ -1328,7 +1336,8 @@ static int ctr_step(ctr_t *c, int have, int32_t raw, uint64_t t, int step_max)
         return 0;
     }
     if (raw == c->prev) return 0;
-    d = (raw - c->prev) & CTR_MASK;
+    d = raw - c->prev;
+    if (d < 0) d += CTR_MOD;   /* through 254 -> 0 */
     dt = t - c->chg_t;
     if (d > step_max) { c->r_resync++; c->prev = raw; c->chg_t = t; fuel_window_clear(); return 0; }
     c->r_chg++; c->r_int_sum += dt;
@@ -1540,7 +1549,8 @@ static void ctr_report(const char *name, ctr_t *c)
 }
 
 /* every report: counter statistics (change intervals min/avg/max ms, the highest raw value, how often
- * 254 and 255 were read, wraps and their interval), idle use, the drive so far and the stock per-drive
+ * 254 was read, raw 255 reads skipped as invalid, wraps (changes through 254 -> 0) and their mean interval:
+ * about the usual one when the modulus is right), idle use, the drive so far and the stock per-drive
  * values from the vdm database (for comparison only, never shown) */
 static void fuel_report(void)
 {

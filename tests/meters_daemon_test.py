@@ -998,8 +998,8 @@ def fuel_test(exe, tmp):
         b0 = fuel_msg(ws)
         for i in range(40):
             step(1, 8)
-            if i == 20:   # one stray 255 between two reads: skipped
-                poke(shm, 'FuelPulse', 255); time.sleep(0.1); poke(shm, 'FuelPulse', shown['f'])
+            if i == 20:   # a stray 255 (held 0.35 s so a slow emulated run reads it too): skipped
+                poke(shm, 'FuelPulse', 255); time.sleep(0.35); poke(shm, 'FuelPulse', shown['f'])
         b1 = fuel_msg(ws)
         dodo = round((b1['dist'] - b0['dist']) * 1000 / 0.2) if b0 and b1 else -1
         dfuel = round((b1['used'] - b0['used']) * 5000) if b0 and b1 else -1

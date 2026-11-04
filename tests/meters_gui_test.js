@@ -149,13 +149,13 @@ function el() {
 {
   let clock = 5000000;
   const timers = [];
-  const calls = { fillText: [], fillRect: [], rectStyle: [], textStyle: [], errors: 0 };
+  const calls = { fillText: [], fillRect: [], rectStyle: [], textStyle: [], errors: 0, ops: {} };
   const ctx2d = new Proxy({}, { get(t, k) {
     if (k in t) return t[k];
     if (k === 'fillText') return (s, x) => { if (typeof s !== 'string') calls.errors++; calls.fillText.push(s); calls.textStyle.push(t.fillStyle); calls.textX = calls.textX || {}; calls.textX[s] = x; };
     if (k === 'measureText') return (s) => ({ width: String(s).length * 80 });   // wider than Arial, like the car font
     if (k === 'fillRect') return function () { for (const x of arguments) if (!isFinite(x)) calls.errors++; calls.fillRect.push(Array.from(arguments)); calls.rectStyle.push(t.fillStyle); };
-    return function () { for (const a of arguments) if (typeof a === 'number' && !isFinite(a)) calls.errors++; };
+    return function () { calls.ops[k] = (calls.ops[k] || 0) + 1; for (const a of arguments) if (typeof a === 'number' && !isFinite(a)) calls.errors++; };
   }, set(t, k, v) { t[k] = v; return true; } });
   const sockets = [];
   function FakeWs(url) { this.url = url; this.readyState = 1; this.sent = []; this.closed = false; sockets.push(this); }
@@ -323,6 +323,73 @@ function el() {
     advance(11000); calls.fillText.length = 0; advance(40);
     check(calls.fillText.indexOf('3\u21922') < 0 && calls.fillText.indexOf('DOWNSHIFT') >= 0,
           'the downshift readout goes with its mark when it leaves the 10 s window (data stopped too)');
+  }
+  // the 60 s window: the plot is redrawn only when the history changed, and a level stretch (a released
+  // pedal) is one segment, so a drive's minute costs far fewer path points than 4 x 600
+  {
+    while (vm.runInContext('CMUMETERS.traceSec', ctx) !== 60) { t.handleControllerEvent('selectStart'); t.handleControllerEvent('select'); }
+    const s3 = slot0 + 2000, ht = [], hb = [], hr = [];
+    for (let i = 0; i < H; i++) {
+      const ph = i % 100;                                   // 10 s cycles: 6 s on the throttle, 1 s coasting, 3 s braking
+      ht.push(ph < 60 ? 20 + (i % 7) : 0);
+      hb.push(ph >= 70 ? 30 + (i % 5) : 0);
+      hr.push(40 + (i % 13));                               // rpm moves all the time
+    }
+    feed({ hist: 1, slot: s3, ms: 100, thr: ht.map(hx).join(''), brk: hb.map(hx).join(''), rpm: hr.map(hx).join('') });
+    calls.ops = {}; advance(40);
+    check(calls.ops.lineTo > 0, 'a new history redraws the plot');
+    const cnt = {}, counter = new Proxy({}, { get(o, k) { return k in o ? o[k] : function () { cnt[k] = (cnt[k] || 0) + 1; }; },
+                                              set(o, k, v) { o[k] = v; return true; } });
+    t._tracePlot(counter, 60, s3);
+    const lines = cnt.lineTo || 0, strokes = cnt.stroke || 0, fills = cnt.fill || 0;
+    // brake: 6 x 30 braking points + the ends of 6 level stretches, in the fill and the line; throttle: 6 x 60
+    // + level ends; rpm: 599; and the gap hatching (none here)
+    check(lines > 0 && lines < 1700 && strokes === 3 && fills === 1,
+          `60 s TRACE plot: ${lines} path points (was 4 x 600), one stroke per series (${strokes}) and one brake fill (${fills})`);
+    calls.ops = {}; advance(40);
+    check(!calls.ops.lineTo, 'no new data: the cached plot is only copied, not drawn again');
+    const t3 = (s3 + 1) * 100;
+    feed(Object.assign({}, full, { t: t3, thr: 30, brk: 0, rpm: 3000 })); calls.ops = {}; advance(40);
+    const l1 = calls.ops.lineTo || 0;
+    feed(Object.assign({}, full, { t: t3 + 50, thr: 30, brk: 0, rpm: 2900 })); calls.ops = {}; advance(40);
+    check(l1 > 0 && !calls.ops.lineTo, `the second frame of a slot with the same values (rpm keeps the higher) does not redraw (${l1}, ${calls.ops.lineTo || 0})`);
+    feed(Object.assign({}, full, { t: t3 + 70, thr: 31, brk: 0, rpm: 2900 })); calls.ops = {}; advance(40);
+    check(calls.ops.lineTo > 0 && t.model.traceTail(1).thr[0] === 31, 'a changed value in the same slot redraws');
+    feed(Object.assign({}, full, { t: t3 + 90, thr: 31.1, brk: 0, rpm: 2905 })); calls.ops = {}; advance(40);
+    check(!calls.ops.lineTo && t.model.traceTail(1).thr[0] === 31.1 && t.model.traceTail(1).rpm[0] === 3000,
+          'a change below 0.3 px (0.1 %) is stored but does not redraw on its own');
+    feed(Object.assign({}, full, { t: t3 + 100, thr: 31.1, brk: 0, rpm: 2905 })); calls.ops = {}; advance(40);
+    check(calls.ops.lineTo > 0, 'the next slot redraws');
+    {   // the left-out points stay within the tolerance of the line drawn
+      const R3 = new (vm.runInContext('CmuMetersModel', ctx))(() => clock);
+      for (let i = 1; i <= 100; i++) R3._trPut(2000 + i, 30 + (i % 3) * 0.1, 0, 2500 + (i % 4) * 2 + (i > 60 ? 600 : 0));
+      const P3 = [], c3 = new Proxy({ moveTo(x, y) { P3.push([x, y]); }, lineTo(x, y) { P3.push([x, y]); } },
+                                   { get(o, k) { return k in o ? o[k] : function () {}; }, set() { return true; } });
+      const sv = t.model; t.model = R3; t._tracePlot(c3, 10, 2100); t.model = sv;
+      const yr = (v) => 250 - 180 * (v - 1000) / 7000, xs = (i) => 24 + 616 * (i - 1) / 99;
+      const rp = P3.filter((p) => p[1] >= 70 && p[1] <= 250);   // rpm lane
+      let worst = 0;
+      for (let i = 1; i <= 100; i++) {                        // the drawn polyline at each slot against the value
+        const x = xs(i), v = R3.traceTail(100, 2100).rpm[i - 1];
+        for (let k = 1; k < rp.length; k++) if (rp[k - 1][0] <= x + 1e-9 && x <= rp[k][0] + 1e-9) {
+          const f = rp[k][0] === rp[k - 1][0] ? 0 : (x - rp[k - 1][0]) / (rp[k][0] - rp[k - 1][0]);
+          worst = Math.max(worst, Math.abs(rp[k - 1][1] + f * (rp[k][1] - rp[k - 1][1]) - yr(v))); break;
+        }
+      }
+      check(rp.length < 20 && worst <= 0.31, `steady rpm with a 2-6 rpm jitter: ${rp.length} points, the line within ${worst.toFixed(2)} px of every value`);
+    }
+    // a level stretch keeps its two ends (the line's shape is unchanged)
+    const R2 = new (vm.runInContext('CmuMetersModel', ctx))(() => clock);
+    for (let i = 1; i <= 20; i++) R2._trPut(1000 + i, i <= 5 || i > 15 ? 10 * i : 50, 0, 2000);
+    const pts = [], cx = { moveTo(x, y) { pts.push(['M', x, y]); }, lineTo(x, y) { pts.push(['L', x, y]); } };
+    const proxy = new Proxy(cx, { get(o, k) { return k in o ? o[k] : function () {}; }, set() { return true; } });
+    const saved = t.model; t.model = R2;
+    vm.runInContext('CMUMETERS', ctx).traceSec = 10;
+    t._tracePlot(proxy, 10, 1020);
+    t.model = saved;
+    const ys = pts.map((p) => p[2]);
+    const y50 = 410 - 136 * 50 / 100, flat = ys.filter((y) => Math.abs(y - y50) < 1e-9).length;
+    check(flat === 2 && pts.length > 20, `a level stretch (slots 5-15 at 50 %) is drawn from its first to its last point (${flat} points at 50 %)`);
   }
   // a page opened in the first minute after boot: the slot is the boot clock, below 600
   const M = vm.runInContext('CmuMetersModel', ctx), early = new M(() => clock);

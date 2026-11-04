@@ -27,7 +27,9 @@ var CMUMETERS = {
     TRACE_N: 600, TRACE_SLOT_MS: 100,   // history: 60 s of 100 ms slots (as the daemon)
     TRACE_FILL_MS: 300,          // skipped slots up to this gap take the new value; longer gaps stay empty
     TRACE_WINDOWS: [10, 20, 60],  // seconds shown, chosen by touch or the knob
-    DS_OK_RPM: 100,              // TRACE downshift: blip peak within this of the needed rpm is green
+    DS_OK_RPM: 100,              // TRACE downshift: the rpm at the end of the blip within this of the needed rpm is green
+    TRACE_TOL_PX: 0.3,           // TRACE plot: a point this close (px) to a level line is left out of the path
+    TRACE_REDRAW_RPM: 12, TRACE_REDRAW_PCT: 0.2,   // a newest-slot change below these (< 0.3 px) does not redraw
     traceSec: 10,                // kept while the GUI runs, like the page
     TAU_MS: 70,
     SWIPE_PX: 80, SWIPE_MS: 800,  // a page swipe: at least this far, at most this long
@@ -81,7 +83,7 @@ function CmuMetersModel(nowFn)
     this.beepPending = false;
     // TRACE history, index slot % TRACE_N; null = none; at = local time of the newest slot;
     // ds = downshifts [{slot, from, to, need, peak}] oldest first
-    this.tr = { slot: 0, thr: [], brk: [], rpm: [], ds: [], ver: 0, at: 0 };
+    this.tr = { slot: 0, thr: [], brk: [], rpm: [], ds: [], ver: 0, at: 0, drawn: null };   // drawn: the newest slot as last drawn
     this.fuel = null;          // the last FUEL message
     this.fuelAt = 0;
     var i;
@@ -141,7 +143,11 @@ function cmuGear(g)
     return (g >= 1 && g <= 6) ? String(g) : null;
 }
 
-/* one 100 ms slot of the history (the same rules as the daemon's: rpm keeps the slot's highest) */
+/* one 100 ms slot of the history (the same rules as the daemon's: rpm keeps the slot's highest).
+ * The version (which redraws the TRACE plot) moves with a new slot, and within a slot only when a
+ * value moved by a visible amount against what was last drawn (the plot's scales: 7,000 rpm in 180 px,
+ * 100 % in 136 px); a smaller change is stored and drawn with the next redraw. */
+function cmuMoved(a, b, tol) { return (a === null) !== (b === null) || (a !== null && Math.abs(a - b) >= tol); }
 CmuMetersModel.prototype._trPut = function (slot, thr, brk, rpm)
 {
     var T = this.tr, N = CMUMETERS.TRACE_N, k, fill, o;
@@ -150,6 +156,13 @@ CmuMetersModel.prototype._trPut = function (slot, thr, brk, rpm)
     if (T.slot && slot === T.slot) {
         o = T.rpm[slot % N];
         if (o !== null && (rpm === null || o > rpm)) { rpm = o; }
+        T.thr[slot % N] = thr; T.brk[slot % N] = brk; T.rpm[slot % N] = rpm;
+        T.at = this.now();
+        if (T.drawn && !cmuMoved(T.drawn[0], thr, CMUMETERS.TRACE_REDRAW_PCT) && !cmuMoved(T.drawn[1], brk, CMUMETERS.TRACE_REDRAW_PCT) &&
+                !cmuMoved(T.drawn[2], rpm, CMUMETERS.TRACE_REDRAW_RPM)) { return; }
+        T.drawn = [thr, brk, rpm];
+        T.ver += 1;
+        return;
     }
     if (T.slot && slot > T.slot + 1) {
         fill = (slot - T.slot) * CMUMETERS.TRACE_SLOT_MS <= CMUMETERS.TRACE_FILL_MS;
@@ -164,6 +177,7 @@ CmuMetersModel.prototype._trPut = function (slot, thr, brk, rpm)
     T.rpm[slot % N] = rpm;
     T.slot = slot;
     T.at = this.now();
+    T.drawn = [thr, brk, rpm];
     T.ver += 1;
 };
 
@@ -189,6 +203,7 @@ CmuMetersModel.prototype._loadHist = function (d)
     if (d.ds && d.ds.length) { for (i = 0; i < d.ds.length; i++) { this._dsAdd(d.ds[i]); } }
     T.slot = d.slot;
     T.at = this.now();
+    T.drawn = null;
     T.ver += 1;
     return true;
 };
@@ -458,7 +473,8 @@ CmuMetersTmplt.prototype._loop = function ()
     if (t1 - this.fpsSince >= CMUMETERS.FPS_REPORT_MS) {
         var secs = (t1 - this.fpsSince) / 1000;
         var report = '{"fps":' + (this.frames / secs).toFixed(1) + ',"draw_ms":' + (this.drawMs / this.frames).toFixed(1) +
-                     ',"page":"' + CMUMETERS.PAGES[CMUMETERS.page] + '"}';
+                     ',"page":"' + CMUMETERS.PAGES[CMUMETERS.page] + '"' +
+                     (CMUMETERS.PAGES[CMUMETERS.page] === "TRACE" ? ',"win":' + CMUMETERS.traceSec : "") + '}';
         try { if (this.ws && this.ws.readyState === 1) { this.ws.send(report); } } catch (e) { /* next time */ }
         this.frames = 0; this.drawMs = 0; this.fpsSince = t1;
     }
@@ -873,7 +889,8 @@ CmuMetersTmplt.prototype._drawEngine = function ()
 /* TRACE plot (x 24-640): rpm lane y 70-250 (1,000-8,000), pedal lane y 274-410 (throttle %, brake
  * bar, 0-100). Drawn into a cache canvas only when the history or the window changes (10 times a
  * second at most), copied to the screen every frame. Returns the highest brake in the window. */
-var CMU_TR = { x0: 24, x1: 640, rTop: 70, rBot: 250, pTop: 274, pBot: 410, rLo: 1000, rHi: 8000 };
+var CMU_TR = { x0: 24, x1: 640, rTop: 70, rBot: 250, pTop: 274, pBot: 410, rLo: 1000, rHi: 8000,
+               cx1: 658, cy0: 44, cy1: 422 };   // what the plot draws on (lane labels, downshift marks): copied each frame
 
 CmuMetersTmplt.prototype._tracePlot = function (c, sec, end)
 {
@@ -890,10 +907,21 @@ CmuMetersTmplt.prototype._tracePlot = function (c, sec, end)
         }
         return r;
     }
-    function line(v, f, color, r) {
+    // the points of run r as one subpath. Along a level stretch (a released pedal, a steady rpm) a
+    // point whose own y and next y are within TRACE_TOL_PX of the last point drawn is left out: the
+    // line moves by less than that, and a 60 s window has 600 points per series to stroke
+    function trace(v, f, r, from) {
+        var yl = f(v[r[0]]), y1, tol = CMUMETERS.TRACE_TOL_PX;
+        if (from === undefined) { c.moveTo(xi(r[0]), yl); } else { c.lineTo(xi(r[0]), yl); }
+        for (j = r[0] + 1; j <= r[1]; j++) {
+            y1 = f(v[j]);
+            if (j < r[1] && Math.abs(y1 - yl) <= tol && Math.abs(f(v[j + 1]) - yl) <= tol) { continue; }
+            c.lineTo(xi(j), y1); yl = y1;
+        }
+    }
+    function line(v, f, color, rs) {   // all runs of a series in one stroke
         c.beginPath();
-        c.moveTo(xi(r[0]), f(v[r[0]]));
-        for (j = r[0] + 1; j <= r[1]; j++) { c.lineTo(xi(j), f(v[j])); }
+        for (k = 0; k < rs.length; k++) { trace(v, f, rs[k]); }
         c.strokeStyle = color; c.lineWidth = 2.5; c.lineJoin = "round"; c.stroke();
     }
     function label(x, y, s, size, color, align) {
@@ -924,22 +952,21 @@ CmuMetersTmplt.prototype._tracePlot = function (c, sec, end)
     }
     // brake: filled under the line, then the line; throttle on top
     var br = runs(function (i) { return d.brk[i] !== null; });
+    c.beginPath();
     for (k = 0; k < br.length; k++) {
-        c.beginPath();
         c.moveTo(xi(br[k][0]), P.pBot);
-        for (j = br[k][0]; j <= br[k][1]; j++) { c.lineTo(xi(j), yp(d.brk[j])); if (peak === null || d.brk[j] > peak) { peak = d.brk[j]; } }
+        trace(d.brk, yp, br[k], P.pBot);
         c.lineTo(xi(br[k][1]), P.pBot); c.closePath();
-        c.globalAlpha = 0.22; c.fillStyle = C.crit; c.fill(); c.globalAlpha = 1;
-        line(d.brk, yp, C.crit, br[k]);
+        for (j = br[k][0]; j <= br[k][1]; j++) { if (peak === null || d.brk[j] > peak) { peak = d.brk[j]; } }
     }
-    var th = runs(function (i) { return d.thr[i] !== null; });
-    for (k = 0; k < th.length; k++) { line(d.thr, yp, C.thr, th[k]); }
+    c.globalAlpha = 0.22; c.fillStyle = C.crit; c.fill(); c.globalAlpha = 1;
+    line(d.brk, yp, C.crit, br);
+    line(d.thr, yp, C.thr, runs(function (i) { return d.thr[i] !== null; }));
     // above 100 bar the line stays on the lane's top edge, which turns red there (PEAK has the value)
     var over = runs(function (i) { return d.brk[i] !== null && d.brk[i] > 100; });
     c.fillStyle = C.crit;
     for (k = 0; k < over.length; k++) { var ox = xi(over[k][0]); c.fillRect(ox, P.pTop, Math.max(3, xi(over[k][1]) - ox), 6); }
-    var rr = runs(function (i) { return d.rpm[i] !== null; });
-    for (k = 0; k < rr.length; k++) { line(d.rpm, yr, C.ink, rr[k]); }
+    line(d.rpm, yr, C.ink, runs(function (i) { return d.rpm[i] !== null; }));
     // downshifts: the needed rpm as a short amber bar; the blip's difference and the gears above it,
     // only for the newest of labels closer than 44 px
     var lastX = Infinity;
@@ -979,7 +1006,7 @@ CmuMetersTmplt.prototype._drawTrace = function ()
         }
         if (this._trCanvas) { this._trPeak = this._tracePlot(this._trCtx, sec, end); this._trKey = key; }
     }
-    if (this._trCanvas) { this.ctx.drawImage(this._trCanvas, 0, 0); }
+    if (this._trCanvas) { this.ctx.drawImage(this._trCanvas, 0, CMU_TR.cy0, CMU_TR.cx1, CMU_TR.cy1 - CMU_TR.cy0, 0, CMU_TR.cy0, CMU_TR.cx1, CMU_TR.cy1 - CMU_TR.cy0); }
     else { this._trPeak = this._tracePlot(this.ctx, sec, end); }
 
     this._text(24, 36, "TRACE", 18, C.dim);

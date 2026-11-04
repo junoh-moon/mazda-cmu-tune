@@ -22,6 +22,74 @@ finish_mounts() {
     return $rc
 }
 
+# Restart the CMU the stock way: SafeReboot on the system service bus turns screen and sound
+# off, saves settings, stops the services and commits NVRAM before it resets. Its 100 only
+# means accepted (a reset thread started), so a detached watcher in its own session (it
+# survives our shell being stopped) runs /sbin/reboot if the unit is still up SAFE_REBOOT_WAIT s
+# later: a save step that fails leaves the stock path screen-off for good. dbus-send missing,
+# failing, silent or a refusal: /sbin/reboot at once. 109 = a shutdown is already under way:
+# nothing more. $1 = log file for the watcher (it writes after we return); what happens now
+# goes to stdout. On the host fixture nothing restarts; a fake $ROOT/usr/bin/dbus-send drives
+# the decision. Returns 1 only when /sbin/reboot itself failed.
+SAFE_REBOOT_WAIT=${CMUTUNE_REBOOT_WAIT:-120}
+DBUS_WAIT=${CMUTUNE_DBUS_WAIT:-15}
+hard_reboot() {
+    echo "reboot: $1; /sbin/reboot"
+    sync
+    if [ -n "$ROOT" ]; then echo 'fixture: reboot skipped'; return 0; fi
+    /sbin/reboot
+}
+safe_reboot() {
+    sr_log=${1:-/dev/null}; sr_bin=$ROOT/usr/bin/dbus-send; sr_out=$ROOT/tmp/cmutune.sr.$$
+    sync
+    [ -x "$sr_bin" ] || { hard_reboot 'dbus-send missing'; return; }
+    rm -f "$sr_out" "$sr_out.pid" "$sr_out.rc" "$sr_out.rc.new"
+    # dbus-send in the background, polled, so a bus that never answers cannot hang us
+    (
+        "$sr_bin" --address=unix:path=/tmp/dbus_service_socket --dest=com.jci.blm.system \
+            --type=method_call --print-reply --reply-timeout=10000 \
+            /com/jci/blm/system com.jci.blmsystem.Interface.SafeReboot > "$sr_out" 2>&1 &
+        echo $! > "$sr_out.pid"
+        wait $!
+        echo $? > "$sr_out.rc.new" && mv -f "$sr_out.rc.new" "$sr_out.rc"
+    ) &
+    sr_sub=$!
+    sr_n=0
+    while [ ! -f "$sr_out.rc" ] && [ "$sr_n" -lt "$DBUS_WAIT" ]; do sleep 1; sr_n=$((sr_n + 1)); done
+    if [ ! -f "$sr_out.rc" ]; then
+        sr_p=$(cat "$sr_out.pid" 2>/dev/null)
+        # our own dbus-send; KILL, as a stuck one may ignore TERM and the wait below needs it gone
+        case "$sr_p" in ''|*[!0-9]*) ;; *) kill -9 "$sr_p" 2>/dev/null;; esac
+        wait "$sr_sub" 2>/dev/null
+        rm -f "$sr_out" "$sr_out.pid" "$sr_out.rc" "$sr_out.rc.new"
+        hard_reboot "SafeReboot gave no answer in $DBUS_WAIT s"; return
+    fi
+    wait "$sr_sub" 2>/dev/null
+    sr_rc=$(cat "$sr_out.rc")
+    sr_val=$(awk '$1 == "int32" {print $2; exit}' "$sr_out")
+    sr_err=$(head -n 1 "$sr_out" | cut -c1-120)
+    rm -f "$sr_out" "$sr_out.pid" "$sr_out.rc"
+    if [ "$sr_rc" != 0 ] || [ -z "$sr_val" ]; then
+        hard_reboot "SafeReboot call failed (exit $sr_rc: $sr_err)"; return
+    fi
+    case "$sr_val" in
+        100)
+            echo "reboot: SafeReboot accepted; /sbin/reboot after $SAFE_REBOOT_WAIT s if still up"
+            # shellcheck disable=SC2016
+            sr_cmd='sleep "$1"; echo "reboot: still up $1 s after SafeReboot; /sbin/reboot" >> "$2"; sync
+                if [ -n "$3" ]; then echo "fixture: reboot skipped" >> "$2"; else /sbin/reboot; fi'
+            # 8 and 9 (touch screen lock, shared mount lock) are not held by the watcher
+            if command -v setsid > /dev/null 2>&1; then
+                setsid sh -c "$sr_cmd" cmutune-reboot-watch "$SAFE_REBOOT_WAIT" "$sr_log" "$ROOT" < /dev/null > /dev/null 2>&1 8>&- 9>&- &
+            else
+                nohup sh -c "$sr_cmd" cmutune-reboot-watch "$SAFE_REBOOT_WAIT" "$sr_log" "$ROOT" < /dev/null > /dev/null 2>&1 8>&- 9>&- &
+            fi
+            return 0;;
+        109) echo 'reboot: a shutdown is already under way (SafeReboot 109); nothing more'; return 0;;
+        *) hard_reboot "SafeReboot refused ($sr_val)";;
+    esac
+}
+
 fail() {
     echo "FAIL: $*"
     finish_mounts

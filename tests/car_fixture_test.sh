@@ -460,5 +460,51 @@ for p in jci/sm/sm.conf jci/sm/sm_WCP.conf jci/gui/framework/js/Websockets.js da
     check "final off: $p byte-identical" "same $p"
 done
 
+# ---- restart: stock SafeReboot first, /sbin/reboot as the fallback (lib.sh safe_reboot) ----
+# A fake dbus-send at $F/usr/bin/dbus-send answers as dbus.mode says; nothing ever restarts here.
+RBL=$F/rb.log
+sr() { : > "$RBL"; "$SHELL_BIN" -c '. "$1/lib.sh"; safe_reboot "$2"; echo "rc=$?"' sr "$PKG" "$RBL" 2>&1; }
+o=$(sr)
+check 'reboot: no dbus-send -> /sbin/reboot at once' 'echo "$o" | grep -q "^reboot: dbus-send missing; /sbin/reboot" && echo "$o" | grep -q "^fixture: reboot skipped" && echo "$o" | grep -q "^rc=0"'
+mkdir -p "$F/usr/bin"
+cat > "$F/usr/bin/dbus-send" <<EOF
+#!/bin/sh
+echo "\$*" >> "$F/dbus.calls"
+case "\$(cat "$F/dbus.mode")" in
+  err) echo 'Error org.freedesktop.DBus.Error.ServiceUnknown: no such name' >&2; exit 1;;
+  hang) trap "" TERM; echo \$\$ > "$F/dbus.pid"; exec sleep 30;;
+  junk) echo 'method return sender=:1.5 -> dest=:1.9 reply_serial=2'; exit 0;;
+  *) echo 'method return sender=:1.5 -> dest=:1.9 reply_serial=2'; echo "   int32 \$(cat "$F/dbus.mode")";;
+esac
+EOF
+chmod +x "$F/usr/bin/dbus-send"
+echo 100 > "$F/dbus.mode"; rm -f "$F/dbus.calls"
+o=$(CMUTUNE_REBOOT_WAIT=2 sr)
+check 'reboot: SafeReboot on the service bus' 'grep -qx -- "--address=unix:path=/tmp/dbus_service_socket --dest=com.jci.blm.system --type=method_call --print-reply --reply-timeout=10000 /com/jci/blm/system com.jci.blmsystem.Interface.SafeReboot" "$F/dbus.calls"'
+check 'reboot: 100 -> accepted, no immediate /sbin/reboot' 'echo "$o" | grep -q "^reboot: SafeReboot accepted; /sbin/reboot after 2 s" && ! echo "$o" | grep -q "fixture: reboot skipped" && echo "$o" | grep -q "^rc=0"'
+wpid=$(pgrep -f "cmutune-reboot-watch 2 $RBL" | head -n 1)
+check 'reboot: 100 -> watcher runs in its own session' '[ -n "$wpid" ] && [ "$(ps -o sid= -p "$wpid" | tr -d " ")" != "$(ps -o sid= -p $$ | tr -d " ")" ]'
+check 'reboot: watcher holds neither lock fd' '[ -n "$wpid" ] && [ ! -e "/proc/$wpid/fd/8" ] && [ ! -e "/proc/$wpid/fd/9" ]'
+n=0; while ! grep -q 'fixture: reboot skipped' "$RBL" 2>/dev/null && [ "$n" -lt 10 ]; do sleep 1; n=$((n + 1)); done
+check 'reboot: still up after the wait -> watcher forces /sbin/reboot, logged' 'grep -q "^reboot: still up 2 s after SafeReboot; /sbin/reboot" "$RBL" && grep -q "^fixture: reboot skipped" "$RBL"'
+echo 109 > "$F/dbus.mode"
+o=$(CMUTUNE_REBOOT_WAIT=1 sr); sleep 2
+check 'reboot: 109 -> shutdown under way, nothing more' 'echo "$o" | grep -q "already under way (SafeReboot 109)" && ! echo "$o" | grep -q "fixture: reboot skipped" && [ ! -s "$RBL" ]'
+echo 110 > "$F/dbus.mode"; o=$(sr)
+check 'reboot: 110 -> /sbin/reboot at once' 'echo "$o" | grep -q "^reboot: SafeReboot refused (110); /sbin/reboot" && echo "$o" | grep -q "^fixture: reboot skipped"'
+echo 7 > "$F/dbus.mode"; o=$(sr)
+check 'reboot: other value -> /sbin/reboot at once' 'echo "$o" | grep -q "refused (7)" && echo "$o" | grep -q "^fixture: reboot skipped"'
+echo err > "$F/dbus.mode"; o=$(sr)
+check 'reboot: dbus error -> /sbin/reboot at once' 'echo "$o" | grep -q "^reboot: SafeReboot call failed (exit 1: Error org.freedesktop.DBus.Error.ServiceUnknown" && echo "$o" | grep -q "^fixture: reboot skipped"'
+echo junk > "$F/dbus.mode"; o=$(sr)
+check 'reboot: no int32 in the reply -> /sbin/reboot at once' 'echo "$o" | grep -q "call failed (exit 0" && echo "$o" | grep -q "^fixture: reboot skipped"'
+echo hang > "$F/dbus.mode"; rm -f "$F/dbus.pid"; o=$(CMUTUNE_DBUS_WAIT=2 sr)
+check 'reboot: no answer (TERM ignored) -> stopped after the wait, /sbin/reboot' 'echo "$o" | grep -q "^reboot: SafeReboot gave no answer in 2 s; /sbin/reboot" && echo "$o" | grep -q "^fixture: reboot skipped" && ! kill -0 "$(cat "$F/dbus.pid")" 2>/dev/null'
+check 'reboot: no temporary files left' '! ls "$F"/tmp/cmutune.sr.* >/dev/null 2>&1'
+echo 100 > "$F/dbus.mode"; mkdir -p "$F/usb"; : > "$F/usb/cmutune-touch-log.txt"
+o=$(CMUTUNE_REBOOT_WAIT=1 menu 6); sleep 2
+check 'menu 6: SafeReboot, watcher logs to the touch log' 'echo "$o" | grep -q "reboot: SafeReboot accepted" && grep -q "^reboot: still up 1 s" "$F/usb/cmutune-touch-log.txt"'
+rm -rf "$F/usr" "$F/dbus.mode" "$F/dbus.calls" "$F/dbus.pid"
+
 echo "$pass passed, $failn failed"
 [ "$failn" = 0 ]

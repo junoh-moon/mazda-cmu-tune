@@ -132,11 +132,23 @@ check 'dialog closed: nothing changed' 'sm_is "$ORIG_SM" && grep -q NO_ANSWER "$
 reset
 
 # 2. INSTALL: profiler + payload, the car's rebaseline.sh registers, restart without asking
-touch_run 1 1
+# (the restart goes through SafeReboot: a fake dbus-send accepts it, the watcher forces it later)
+mkdir -p "$F/usr/bin"; printf '#!/bin/sh\necho "   int32 100"\n' > "$F/usr/bin/dbus-send"; chmod +x "$F/usr/bin/dbus-send"
+CMUTUNE_REBOOT_WAIT=1 touch_run 1 1
+check 'install: restart via SafeReboot, no screen about it' 'grep -q "^reboot: SafeReboot accepted" "$LOG_U" && ! grep -q "did not restart" "$DLOG"'
+n=0; while ! grep -q "fixture: reboot skipped" "$LOG_U" && [ "$n" -lt 10 ]; do sleep 1; n=$((n + 1)); done
+check 'install: watcher logs to the touch log' 'grep -q "^reboot: still up 1 s after SafeReboot" "$LOG_U"'
+rm -rf "$F/usr"
 check 'install: files in place' 'sm_is "$P1_SM" && prof_on && [ "$(m5 "$F/jci/gui/apps/system/js/systemApp.js")" = "$(want /jci/gui/apps/system/js/systemApp.js)" ] && [ "$(m5 "$F/jci/opera/opera_home/opera.ini")" = "$(want /jci/opera/opera_home/opera.ini)" ]'
 check 'install: registered once via rebaseline, no trial call' '[ "$(regs)" = 1 ] && pin_ok && [ ! -f "$F/trial.calls" ]'
 check 'install: progress, then restart without a question' 'grep -q "Installing CMU TUNE" "$DLOG" && grep -q "Installed. Restarting" "$DLOG" && restarted && left'
 check 'installed: probation armed for the next boot' '[ "$(cat "$PRB")" = 0 ]'
+# a touch log that cannot be written never blocks the restart (REINSTALL; 109 starts no watcher)
+mkdir -p "$F/usr/bin"; printf '#!/bin/sh\necho call >> "%s"\necho "   int32 109"\n' "$F/dbus.calls" > "$F/usr/bin/dbus-send"; chmod +x "$F/usr/bin/dbus-send"
+: > "$DLOG"; printf '2\n1\n' > "$ANS"; chmod 444 "$LOG_U"
+"$SHELL_BIN" "$U/cmutune/touch.sh" >/dev/null 2>&1; chmod 644 "$LOG_U"
+check 'reinstall: restart requested although the touch log is read-only' '[ "$(cat "$F/dbus.calls" 2>/dev/null)" = call ] && sm_is "$P1_SM"'
+rm -rf "$F/usr" "$F/dbus.calls"
 reset
 
 # 3. first boot after INSTALL: a press confirms it (right/middle, or a left press held 2 s)

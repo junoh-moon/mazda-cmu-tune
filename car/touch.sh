@@ -19,8 +19,7 @@
 # Button rule (same as mazda-aa-dr): in two-button dialogs the LEFT button is always the safe one.
 HERE=$(CDPATH= cd -P -- "$(dirname -- "$0")" && pwd -P) || exit 1
 USB=$(dirname "$HERE")
-ROOT=${CMUTUNE_ROOT:-}
-BASE=$ROOT/data_persist/cmu-tune
+. "$HERE/lib.sh"   # ROOT, BASE and safe_reboot (the menu's own functions)
 TITLE='CMU TUNE'
 DIALOG=${CMUTUNE_DIALOG:-$ROOT/jci/tools/jci-dialog}
 LOG=$USB/cmutune-touch-log.txt
@@ -214,10 +213,10 @@ mx5dr_screen() {
 do_restart() {
     ensure_registered
     log_line "restart: requested uptime=$(uptime_s) boot=$(cut -c1-8 "$ROOT/proc/sys/kernel/random/boot_id" 2>/dev/null)"
-    sync
-    if [ -n "$ROOT" ]; then
-        log_line 'fixture: reboot skipped'
-    elif ! /sbin/reboot; then
+    # an unwritable log never blocks the restart (tried in a subshell: a failed redirection
+    # of a special built-in would end this shell)
+    rs_out=$LOG; ( : >> "$LOG" ) 2>/dev/null || rs_out=/dev/null
+    if ! safe_reboot "$LOG" >> "$rs_out" 2>&1; then
         note 'The CMU did not restart.\n\nLogs: cmutune-touch-log.txt'
     fi
 }

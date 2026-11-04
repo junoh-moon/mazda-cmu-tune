@@ -188,9 +188,8 @@ export_logs() {
 }
 
 do_reboot() {
-    sync
-    [ -z "$ROOT" ] || { echo 'fixture: reboot skipped'; return 0; }
-    /sbin/reboot
+    finish_mounts
+    safe_reboot "$(dirname "$HERE")/cmutune-touch-log.txt" || echo 'FAIL: the CMU did not restart'
 }
 
 while :; do

@@ -12,9 +12,10 @@
  *     field trial 2026-10-04). Aligned 32-bit reads cannot tear on ARM; values from one tick are not
  *     guaranteed to come from one writer update, which is fine for a display.
  *   - No fork/exec, no other process is signalled, nothing is written outside our own log and state.
- *   - For the first 60 s after start (the boot) the daemon reads nothing without a page. After that it
- *     samples the SMDB without a page too (TRACE history, learning); frames, D-Bus and flash writes
- *     stay page-only, apart from the 2-minute log and a changed state file.
+ *   - Without a page the daemon samples the SMDB (TRACE history, learning, FUEL) as soon as the
+ *     database is mapped and valid (looked for every 2 s); frames and D-Bus stay page-only. Flash
+ *     writes of the state file wait until 60 s after start (--idle-after-ms, the boot); the log gets
+ *     the 2-minute report, the moment the SMDB became ready and a few rate-limited event lines.
  *
  * SMDB layout (checked in the firmware VM with the stock smdb-write, PHASE2_KO.md):
  *   u32 total_size, u32 entry_count, u32, u32, then entry_count records of
@@ -22,7 +23,10 @@
  * Entries are looked up by name; nothing depends on fixed offsets.
  *
  * Usage: cmumetersd [--shm PATH] [--port N] [--log PATH] [--state PATH] [--pid PATH] [--dbus SOCKET] [--idle-after-ms N]
- *                   [--period-ms N]
+ *                   [--period-ms N] [--report-ms N]
+ *   --idle-after-ms N: < 0 = sample only while a page is open; >= 0 = also without a page from the
+ *                      moment the SMDB is ready, with no state-file writes before start + N ms
+ *   --report-ms N:     the period of the meters.txt report (default 120000; shorter for tests)
  */
 #define _GNU_SOURCE
 #include <arpa/inet.h>
@@ -598,6 +602,9 @@ static field_t g_fld[F_COUNT];
 static int32_t g_thr_max, g_brk_max;
 static uint64_t g_last_live;   /* last tick at which the fast fields were still changing */
 static uint64_t g_last_stats_log;
+static uint64_t g_report_ms = 120000;   /* --report-ms */
+static uint64_t g_flash_after;          /* no state-file writes before this (start + --idle-after-ms) */
+static int g_state_pending;             /* a change waits for g_flash_after */
 
 /* speed history for the longitudinal acceleration (the slope of the speed, not the sensor: its
  * scale and zero are not verified, the speed is) */
@@ -710,6 +717,15 @@ static void save_state(void)
     if (!f) return;
     fputs(text, f);
     if (fclose(f) == 0 && rename(tmp, g_state_path) == 0) snprintf(last, sizeof last, "%s", text);
+}
+
+/* every state-file write goes through here: none during the boot (before g_flash_after); a change
+ * made then is written once the boot delay is over, or lost if the unit stops before that */
+static void save_state_when_allowed(void)
+{
+    if (now_ms() < g_flash_after) { g_state_pending = 1; return; }
+    g_state_pending = 0;
+    save_state();
 }
 
 static void push_speed(double t, double v)
@@ -1154,7 +1170,8 @@ static void slip_report(int end)
 }
 
 /* every 2 min (power-off sends no signal): maxima, G sensor use, slip study, own CPU use; the state file only
- * when it changed. Without a page only intervals in which the car was live are logged. */
+ * when it changed, and not during the boot (g_flash_after). Without a page only intervals in which the car
+ * was live are logged. */
 static void stats_tick(uint64_t t, int page)
 {
     static double cpu0;
@@ -1162,7 +1179,7 @@ static void stats_tick(uint64_t t, int page)
     double c;
     if (g_last_live && t - g_last_live < 1000) any_live = 1;
     if (g_last_stats_log == 0) { g_last_stats_log = t; cpu0 = cpu_ms(); return; }
-    if (t - g_last_stats_log <= 120000) return;
+    if (t - g_last_stats_log <= g_report_ms) return;
     c = cpu_ms();
     if (page || any_live) {
         logf_("stats thr_raw_max=%d brk_raw_max=%d brk_bar_max=%.1f k_rpm_per_kmh=%.3f cpu=%.2f%% page=%d",
@@ -1170,7 +1187,7 @@ static void stats_tick(uint64_t t, int page)
               (c - cpu0) * 100.0 / (double)(t - g_last_stats_log), page);
         acc_report("lon", &g_acc_lon); acc_report("lat", &g_acc_lat);
         slip_report(0);
-        save_state();
+        save_state_when_allowed();
     }
     g_last_stats_log = t; cpu0 = c; any_live = 0;
 }
@@ -1380,7 +1397,7 @@ static void handle_text(const char *s, size_t n)
         if (json_int(s, n, "\"shon\":", &v)) g_shift_on = v != 0;
         if (json_int(s, n, "\"beep\":", &v)) g_beep_on = v != 0;
         if (json_int(s, n, "\"scale\":", &v) && v >= 0 && v <= 2) g_scale = (int)v;
-        save_state();
+        save_state_when_allowed();
         logf_("shift %d on %d beep %d scale %d", g_shift_rpm, g_shift_on, g_beep_on, g_scale);
         return;
     }
@@ -1531,8 +1548,10 @@ static int open_listener(int port)
 int main(int argc, char **argv)
 {
     int port = 52764, period = 50, ls, i, one = 1, was_open = 0, tries = 0;
-    long idle_after = 60000;   /* ms after start: from then on sampled without a page too (boot first) */
-    uint64_t next_tick = 0, started, fail_at = 0;
+    long idle_after = 60000;   /* < 0: page only; else no state-file writes before start + this (boot first) */
+    long report_ms = 120000;
+    int smdb_ready = 0;        /* the SMDB was mapped and valid once: sampled without a page from then on */
+    uint64_t next_tick = 0, started, fail_at = 0, next_ready_poll = 0;
     for (i = 1; i + 1 < argc; i += 2) {
         if (!strcmp(argv[i], "--shm")) g_shm_path = argv[i + 1];
         else if (!strcmp(argv[i], "--port")) port = atoi(argv[i + 1]);
@@ -1542,12 +1561,14 @@ int main(int argc, char **argv)
         else if (!strcmp(argv[i], "--dbus")) g_dbus_path = argv[i + 1];
         else if (!strcmp(argv[i], "--period-ms")) period = atoi(argv[i + 1]);
         else if (!strcmp(argv[i], "--idle-after-ms")) idle_after = atol(argv[i + 1]);   /* < 0: only with a page */
+        else if (!strcmp(argv[i], "--report-ms")) report_ms = atol(argv[i + 1]);
         else { fprintf(stderr, "unknown argument %s\n", argv[i]); return 2; }
     }
     snprintf(g_slip_path, sizeof g_slip_path, "%s.slip", g_log_path);   /* exported with meters.txt* */
     /* the speed slope needs several samples inside its 500 ms window */
     if (strlen(g_dbus_path) >= sizeof(((struct sockaddr_un *)0)->sun_path)) { fprintf(stderr, "--dbus path too long\n"); return 2; }
-    if (period < 20 || period > 200 || port < 1024 || port > 65535) { fprintf(stderr, "bad arguments\n"); return 2; }
+    if (period < 20 || period > 200 || port < 1024 || port > 65535 || report_ms < 100) { fprintf(stderr, "bad arguments\n"); return 2; }
+    g_report_ms = (uint64_t)report_ms;
     if (pipe2(g_wake, O_NONBLOCK | O_CLOEXEC) != 0) { fprintf(stderr, "pipe failed\n"); return 1; }
     mkdir_parent(g_log_path);
     mkdir_parent(g_state_path);
@@ -1598,7 +1619,8 @@ int main(int argc, char **argv)
     }
     g_period_ms = period;
     started = now_ms();
-    logf_("start port=%d period=%dms idle_after=%ldms shm=%s%s", port, period, idle_after, g_shm_path,
+    g_flash_after = started + (uint64_t)(idle_after > 0 ? idle_after : 0);
+    logf_("start port=%d period=%dms idle_after=%ldms report=%ldms shm=%s%s", port, period, idle_after, report_ms, g_shm_path,
           tries ? " (after a busy port)" : "");
 
     while (!g_stop) {
@@ -1630,15 +1652,26 @@ int main(int argc, char **argv)
         }
         if (was_open && !any_open) {   /* the last page left */
             if (g_db_fd >= 0) { db_close("no page"); g_db_next_try = 0; }   /* idle again: no bus traffic */
-            save_state();
+            save_state_when_allowed();
             if (g_page_report[0]) logf_("page last %s", g_page_report);
             acc_report("lon", &g_acc_lon); acc_report("lat", &g_acc_lat);
             slip_report(1);
         }
         was_open = any_open;
-        /* sampled while a page is open, and without one once the boot is over: the TRACE history and
-         * the learning then cover the whole drive (shared memory reads only, no bus, no flash) */
-        sampling = any_open || (idle_after >= 0 && t >= started + (uint64_t)idle_after);
+        /* without a page: sampled from the moment the SMDB is mapped and valid (looked for every 2 s),
+         * so FUEL counts from the start of the drive; the TRACE history and the learning then cover the
+         * whole drive (shared memory reads only, no bus; flash writes wait for g_flash_after) */
+        if (!smdb_ready && idle_after >= 0) {
+            if (!g_map && !any_open && t >= next_ready_poll) {
+                next_ready_poll = t + 2000;
+                smdb_map();
+            }
+            if (g_map) {
+                smdb_ready = 1;
+                logf_("smdb ready %llu ms after start: sampling without a page", (unsigned long long)(t - started));
+            }
+        }
+        sampling = any_open || smdb_ready;
         if (sampling) {
             int tick_wait;
             if (next_tick == 0 || next_tick < t) next_tick = t;
@@ -1652,12 +1685,17 @@ int main(int argc, char **argv)
                 reset_baseline();
             }
             next_tick = 0;
-            if (idle_after >= 0) {   /* wake up when the boot delay ends */
-                int w = (int)(started + (uint64_t)idle_after - t);
+            if (idle_after >= 0) {   /* wake up for the next look at the SMDB */
+                int w = (int)(next_ready_poll > t ? next_ready_poll - t : 0);
                 if (timeout < 0 || w < timeout) timeout = w;
             }
         }
+        if (g_state_pending) {   /* a change from the boot: written when the delay is over */
+            int w = (int)(g_flash_after > t ? g_flash_after - t : 0);
+            if (timeout < 0 || w < timeout) timeout = w;
+        }
         if (poll(pf, (nfds_t)np, timeout) < 0 && errno != EINTR) { logf_("poll errno=%d", errno); break; }
+        if (g_state_pending && now_ms() >= g_flash_after) save_state_when_allowed();
         if (g_stop) break;
         if (g_db_fd >= 0 && (pf[2].revents & (POLLIN | POLLERR | POLLHUP))) db_read();
 
@@ -1708,7 +1746,7 @@ int main(int argc, char **argv)
         }
     }
     for (i = 0; i < MAX_CLIENTS; i++) if (g_cl[i].fd >= 0) cl_close(&g_cl[i], "stop");
-    save_state();
+    save_state_when_allowed();
     slip_report(1);   /* an event still being collected is written, not lost */
     unlink(g_pid_path);
     logf_("stop");

@@ -439,48 +439,103 @@ def dbus_voltage_test(exe, tmp):
 
 
 def background_test(exe, tmp):
-    """After the boot delay the daemon samples without a page: a page opened later gets a full history."""
+    """Without a page the daemon samples as soon as the SMDB is ready (looked for every 2 s): a page opened
+    later gets a full history. The state file is not written before start + --idle-after-ms (the boot)."""
     def cpu_s(pid):
         f = open(f'/proc/{pid}/stat').read().rsplit(')', 1)[1].split()
         return (int(f[11]) + int(f[12])) / os.sysconf('SC_CLK_TCK')
-    for idle, name in (('0', 'bg'), ('100000', 'boot')):
+    def start(name, idle, report=None):
         shm = os.path.join(tmp, 'smdb_' + name); log = os.path.join(tmp, 'log_' + name)
+        s = socket.socket(); s.bind(('127.0.0.1', 0)); port = s.getsockname()[1]; s.close()
+        args = [exe, '--shm', shm, '--port', str(port), '--log', log, '--state', os.path.join(tmp, 'st_' + name),
+                '--pid', os.path.join(tmp, 'pid_' + name), '--dbus', os.path.join(tmp, 'nobus'), '--idle-after-ms', idle]
+        if report:
+            args += ['--report-ms', report]
+        return shm, log, port, subprocess.Popen(args)
+    def make_db(shm):
         db = Smdb(shm)
         db.vals.update({'VehicleSpeed': 3000, 'EngineSpeed': 1725, 'YawRate': 2047, 'AccelPedalPosition': 123,
                         'BrakePressure': 252, 'EngClnt_Te_Actl': 128, 'LongitudinalAccelerometer_Qf': 1,
                         'LateralAccelaration_Qf': 1})
         db.write()
-        s = socket.socket(); s.bind(('127.0.0.1', 0)); port = s.getsockname()[1]; s.close()
-        d = subprocess.Popen([exe, '--shm', shm, '--port', str(port), '--log', log, '--state', os.path.join(tmp, 'st_' + name),
-                              '--pid', os.path.join(tmp, 'pid_' + name), '--dbus', os.path.join(tmp, 'nobus'), '--idle-after-ms', idle])
+        return db
+    def stop(d):
+        d.terminate()
+        try:
+            d.wait(3)
+        except subprocess.TimeoutExpired:
+            d.kill()
+    def history(port, key):
+        w = Ws(port, key=key)
+        h = w.json(hist=True)
+        ok = h is not None and h.get('hist') == 1
+        thr = [int(h['thr'][i:i + 2], 16) for i in range(0, 1200, 2)] if ok else []
+        brk = [int(h['brk'][i:i + 2], 16) for i in range(0, 1200, 2)] if ok else []
+        return w, h, thr, brk
+    # SMDB there from the start: sampled at once, whatever the boot delay for flash writes
+    for idle, name in (('0', 'bg'), ('100000', 'boot')):
+        make_db(os.path.join(tmp, 'smdb_' + name))
+        shm, log, port, d = start(name, idle)
         try:
             time.sleep(0.5)
             c0 = cpu_s(d.pid)
             for k in range(20):   # driving with no page open: an idling engine jitters
                 poke(shm, 'EngineSpeed', 1725 + (k % 2)); time.sleep(0.1)
             cpu = cpu_s(d.pid) - c0
-            w = Ws(port, key='PPPPPPPPPPPPPPPPPPPPPP==')
-            h = w.json(hist=True)
-            ok = h is not None and h.get('hist') == 1
-            thr = [int(h['thr'][i:i + 2], 16) for i in range(0, 1200, 2)] if ok else []
-            brk = [int(h['brk'][i:i + 2], 16) for i in range(0, 1200, 2)] if ok else []
+            w, h, thr, brk = history(port, 'PPPPPPPPPPPPPPPPPPPPPP==')
+            check(h is not None and h.get('hist') == 1 and thr[-15:].count(12) >= 10 and brk[-15:].count(33) >= 10,
+                  f'{name}: no page, SMDB ready: sampled, the first page gets the history ({thr[-15:]})')
+            check(re.search(r'smdb ready \d+ ms after start: sampling without a page', open(log).read()) is not None,
+                  f'{name}: the moment the SMDB became ready is logged')
             if name == 'bg':
-                check(ok and thr[-15:].count(12) >= 10 and brk[-15:].count(33) >= 10,
-                      f'no page, after the boot delay: sampled, the first page gets the history ({thr[-15:]})')
                 check(cpu < 0.3, f'background sampling is cheap (cpu {cpu:.2f} s in 2 s)')
                 check(not os.path.exists(os.path.join(tmp, 'st_' + name)), 'no page, no change: state file not written')
-            else:
-                check(h is not None and 'hist' not in h, 'no page during the boot delay: nothing sampled (no history sent)')
             j = wait_for(w, lambda j: 'thr' in j, 3)
             check(j is not None, f'{name}: frames as usual once a page is open')
             w.s.close()
             check(d.poll() is None, f'{name}: daemon running')
         finally:
-            d.terminate()
-            try:
-                d.wait(3)
-            except subprocess.TimeoutExpired:
-                d.kill()
+            stop(d)
+    # no SMDB at start: nothing sampled; it appears later and is found within the 2 s poll
+    shm, log, port, d = start('late', '100000')
+    try:
+        time.sleep(1.0)
+        check('smdb ready' not in (open(log).read() if os.path.exists(log) else ''), 'late: no SMDB, not ready')
+        make_db(shm)
+        for _ in range(40):
+            time.sleep(0.1)
+            if 'smdb ready' in open(log).read():
+                break
+        check('smdb ready' in open(log).read(), 'late: the SMDB is found by the 2 s poll without a page')
+        for k in range(15):
+            poke(shm, 'EngineSpeed', 1725 + (k % 2)); time.sleep(0.1)
+        w, h, thr, brk = history(port, 'OOOOOOOOOOOOOOOOOOOOOO==')
+        check(h is not None and h.get('hist') == 1 and thr[-10:].count(12) >= 6, f'late: sampled from then on ({thr[-10:]})')
+        w.s.close()
+    finally:
+        stop(d)
+    # state file: no flash write during the boot delay, written after it (report every 300 ms here)
+    for idle, name, want in (('100000', 'flashboot', False), ('0', 'flashok', True)):
+        make_db(os.path.join(tmp, 'smdb_' + name))   # there before the start: ready at once
+        shm, log, port, d = start(name, idle, '300')
+        try:
+            for k in range(15):
+                poke(shm, 'EngineSpeed', 1725 + (k % 2)); time.sleep(0.1)
+            text = open(log).read()
+            st = os.path.exists(os.path.join(tmp, 'st_' + name))
+            check('stats thr_raw_max=' in text and st == want,
+                  f'{name}: reports logged; state file {"written" if want else "not written during the boot delay"} ({st})')
+            w = Ws(port, key='SSSSSSSSSSSSSSSSSSSSSS==')
+            w.send_text('{"set":1,"shift":5000}')
+            time.sleep(0.4)
+            w.s.close(); time.sleep(0.3)
+            sp = os.path.join(tmp, 'st_' + name)
+            got = os.path.exists(sp) and 'shift 5000' in open(sp).read()
+            check(got == want, f'{name}: a setting from the page {"saved" if want else "not written during the boot delay"} ({got})')
+        finally:
+            stop(d)
+        if not want:
+            check(not os.path.exists(os.path.join(tmp, 'st_' + name)), f'{name}: stopped during the boot delay: no state-file write')
 
 
 def busy_port_test(exe, tmp):

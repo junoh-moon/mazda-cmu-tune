@@ -49,9 +49,11 @@ def payloads(tt=None, oem=None):
 
 files = rb.stage_third_party(payloads())
 names = set(files)
-check('TouchTune entry, autoupdate marker and macOS helper left out',
-      not any(n.endswith('.up') for n in names) and 'third_party/touchtune/jci-autoupdate' not in names
+check('TouchTune kept whole (its payload check hashes its .up and jci-autoupdate), macOS helper left out',
+      'third_party/touchtune/' + UP in names and 'third_party/touchtune/jci-autoupdate' in names
       and 'third_party/touchtune/macos-usb-eject.sh' not in names)
+tt = {k: v for k, v in TT.items() if k != UP}
+check('TouchTune without its .up: refused', raises(lambda: rb.stage_third_party(payloads(tt=tt)), 'exactly one .up'))
 check('TouchTune installer, helpers and license kept',
       {'third_party/touchtune/install-patches.sh', 'third_party/touchtune/lib/touchtune-helpers.sh',
        'third_party/touchtune/patches/touch-while-driving.sh', 'third_party/touchtune/LICENSE',

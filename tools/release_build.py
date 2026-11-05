@@ -36,9 +36,12 @@ THIRD_PARTY = [
          url='https://raw.githubusercontent.com/VitaliyKurokhtin/oem-aa-mod/0.9.1/LICENSE',
          sha256='d8de517917a591daa447d6be28ffb2fac866703e4feb65e86221be9a22d3033a'),
 ]
-# TouchTune files left out: its own scanner entry (one .up per stick), its empty autoupdate
-# marker (we ship one at the root) and a macOS helper that has no use on the car.
-TOUCHTUNE_SKIP = re.compile(r'(\.up$|^jci-autoupdate$|^macos-usb-eject\.sh$)')
+# TouchTune is kept whole except a macOS helper with no use on the car: its own payload check
+# (PAYLOAD.SHA256) hashes its scanner entry (.up) and empty jci-autoupdate, so both stay in its
+# folder. That .up can never start anything there: it looks for TOUCHTUNE.ID at the USB root,
+# and the root carries only CMUTUNE.ID.
+TOUCHTUNE_SKIP = re.compile(r'^macos-usb-eject\.sh$')
+TOUCHTUNE_ENTRY_DIR = 'third_party/touchtune/'
 OEM_AA_MOD_KEEP = ('libpatch-blmjciaapa.so', 'libpatch-svcjcinavi.so', 'libpatch-aap_service.so',
                    'resources/libpatch.conf', 'resources/aap_system_attributes.xml',
                    'resources/aap_system_attributes_UCP.xml')
@@ -86,9 +89,12 @@ def stage_third_party(payloads):
                 raise SystemExit(f'unexpected TouchTune path {n!r}: check the pin')
             mode = 0o755 if n.endswith('.sh') else 0o644
             files['third_party/touchtune/' + n] = (z.read(n), mode)
-    for need in ('install-patches.sh', 'LICENSE', 'NOTICE', 'SOURCE.txt', 'PAYLOAD.SHA256', 'TOUCHTUNE.ID'):
+    for need in ('install-patches.sh', 'LICENSE', 'NOTICE', 'SOURCE.txt', 'PAYLOAD.SHA256', 'TOUCHTUNE.ID',
+                 'LAUNCHER.NAME', 'jci-autoupdate'):
         if 'third_party/touchtune/' + need not in files:
             raise SystemExit(f'TouchTune archive has no {need}')
+    if sum(n.endswith('.up') for n in files) != 1:
+        raise SystemExit('TouchTune archive must carry exactly one .up entry')
     files['third_party/touchtune/BUNDLED.txt'] = (source_note(by_name['touchtune']).encode(), 0o644)
     item = by_name['oem-aa-mod']
     top = f"oem-aa-mod-{item['version']}/"

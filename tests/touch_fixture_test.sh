@@ -405,6 +405,12 @@ touch_run 0 2 2 1
 check 'remove, no AA DR on the stick: told AA DR stays' 'grep -q "AA DR is not on this USB" "$DLOG" && [ -f "$MX/installed.txt" ] && ! prof_on && restarted'
 mv "$F/trial.away" "$U/trial"; reset
 
+# 19. review round 3 (codex): AA DR not ready (e.g. pending) with a newer AA DR on the stick: blocked
+echo 1.0.9 > "$U/bundle-version"; echo pending > "$F/reb.mode"; ct_off_car
+touch_run 0 1
+check 'aa dr not ready, newer on the stick: screen C, nothing changed' 'grep -q "not ready" "$DLOG" && grep -q "Cannot install" "$DLOG" && [ ! -f "$F/trial.calls" ] && sm_is "$CAR_SUM" && ! prof_on'
+echo "$(car_v)" > "$U/bundle-version"; reset
+
 # 13. a second start while one runs leaves quietly; a left-over lock file does not block
 ( flock 8; sleep 30 ) 8> "$F/tmp/cmutune-touch.lock" & SPID=$!; sleep 1
 touch_run 1

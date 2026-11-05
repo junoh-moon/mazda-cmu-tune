@@ -291,16 +291,21 @@ plan() {
                 if ! mx5dr_present || usb_older; then BLOCK='AA DR stopped itself, and this USB\nhas no AA DR as new as the car.'
                 else DR_DO=repair; dr="$(car_version) again"; BLOCK=; fi
             fi
-        elif mx5dr_present && usb_newer; then DR_DO=update; dr="$(car_version) > $u"
-        elif [ "$health" = legacy ]; then DR_DO=block; dr='too old'; BLOCK='AA DR on this car is too old for\nthis USB.'
         else
             case "$health" in
                 0:match|1:unknown:unsupported_policy) DR_DO=none; dr=$(car_version);;
                 4:mismatch:*) DR_DO=register; dr="$(car_version) off";;   # the car's own tool, no stick needed
+                legacy) DR_DO=block; dr='too old'; BLOCK='AA DR on this car is too old for\nthis USB.';;
                 *) DR_DO=block; dr='not ready'; BLOCK="AA DR is not ready (${health#*:}).";;
             esac
-            if ! mx5dr_present; then [ "$DR_DO" = block ] || dr="$dr (not on USB)"
-            elif usb_older; then [ "$DR_DO" = block ] || dr="$dr (USB older)"
+            # a newer AA DR on the stick replaces a healthy, unregistered or too old copy; a copy
+            # that is not ready (e.g. pending) stays blocked: its installer refuses that state
+            if [ "$DR_DO" != block ] || [ "$health" = legacy ]; then
+                if mx5dr_present && usb_newer; then DR_DO=update; dr="$(car_version) > $u"; BLOCK=; fi
+            fi
+            if [ "$DR_DO" = update ] || [ "$DR_DO" = block ]; then :
+            elif ! mx5dr_present; then dr="$dr (not on USB)"
+            elif usb_older; then dr="$dr (USB older)"
             elif [ -n "$force" ]; then case "$DR_DO" in none|register) DR_DO=repair; dr="$(car_version) again";; esac
             fi
         fi

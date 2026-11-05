@@ -27,7 +27,7 @@ python3 tools/release_build.py --version 1.1.0 \
   --car-sm aa-dr/private-data/vehicle-logs/cmu-20261025/logs/jci/sm \
   --rootfs private/firmware/na-74.00.324A/rootfs \
   --arm-cc aa-dr/tools/m3-toolchain/bin/arm-cortexa9_neon-linux-gnueabi-gcc \
-  --mx5dr-zip mazda-aa-dr-v1.0.6.zip --out out/release-v1.1.0
+  --mx5dr-zip out/mazda-aa-dr-v1.0.6.zip --out out/release-v1.1.0   # out/ is ignored: the tree stays clean
 ```
 결과: `mazda-cmu-tune-v<버전>.zip`, `.sha256`, `RELEASE_NOTES.md` 초안. 게시는 하지 않습니다.
 지금 구현된 aa-dr 경로는 "바뀌지 않음"뿐입니다(검증된 aa-dr ZIP을 그대로 넣음). aa-dr이 바뀐 릴리즈의 빌드와 게이트는 아직 구현하지 않았습니다.

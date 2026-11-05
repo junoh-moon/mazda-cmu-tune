@@ -129,6 +129,13 @@ with tempfile.TemporaryDirectory() as t:
     check('tree state: an edit is dirty', 'car/touch.sh' in rb.tree_state())
     g('checkout', '--', 'car/touch.sh'); g('update-index', '--assume-unchanged', 'car/touch.sh')
     write('car/touch.sh', 'hidden edit\n')
+    g('update-index', '--no-assume-unchanged', 'car/touch.sh'); g('checkout', '--', 'car/touch.sh')
+    write('.gitignore', 'private/\n'); g('add', '.gitignore'); g('commit', '-qm', 'ignore')
+    write('meters/gui/private/calibration.js', 'x\n')
+    check('tree state: an ignored file inside a shipped folder counts as dirty',
+          'ignored but shipped: meters/gui/private/calibration.js' in rb.tree_state())
+    import shutil as _sh; _sh.rmtree(os.path.join(t, 'meters'))
+    g('update-index', '--assume-unchanged', 'car/touch.sh'); write('car/touch.sh', 'hidden edit\n')
     check('tree state: an index-flagged file counts as dirty (status alone hides the edit)',
           g('status', '--porcelain') == '' and 'index flag: car/touch.sh' in rb.tree_state())
 

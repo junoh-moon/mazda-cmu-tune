@@ -43,7 +43,7 @@ ZIP의 레시피에 순정 코드 몇 줄이 들어 있으므로, 공개 여부�
    ```sh
    python3 tools/release_build.py --version X.Y.Z --car-sm <…> --rootfs <…> \
      --arm-cc aa-dr/tools/m3-toolchain/bin/arm-cortexa9_neon-linux-gnueabi-gcc \
-     --mx5dr-zip <AA DR ZIP> --out out/release-vX.Y.Z
+     --mx5dr-zip out/<AA DR ZIP> --out out/release-vX.Y.Z   # 받은 ZIP은 out/ 아래에(무시 경로): 작업 트리가 깨끗해야 함
    ```
    결과: ZIP, `.sha256`, `RELEASE_NOTES.md` 초안(구성요소 버전, 외부 패키지 고정값, 구성요소별 변경).
 6. **확인**

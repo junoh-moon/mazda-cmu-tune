@@ -71,7 +71,7 @@ mazda-aa-dr([`aa-dr/`](aa-dr/))은 `sm.conf`의 해시를 고정해 둡니다. �
 [MIT](LICENSE). `aa-dr/` 포함 저장소 전체에 적용됩니다. 예외는 [NOTICE.md](NOTICE.md)에 있습니다.
 - `vm/qemu-7.2.22-cmu-gpio-readback.patch`는 QEMU를 수정하는 파일이므로 GPL-2.0-or-later입니다.
 - `aa-dr/packaging/usb-entry/`의 `run.js`는 라이선스가 없는 외부 저장소에서 온 것이라 MIT로 다시 허락하지 않습니다.
-- OSM 터널 데이터는 ODbL 1.0입니다.
+- OSM 터널 데이터(ODbL 1.0)는 `aa-dr-candidates` 브랜치에만 있습니다. v1.1.0의 AA DR 1.0.6에는 지도 데이터가 없습니다.
 
 v0.7.7까지는 GPL-3.0이었습니다. 저작자가 한 사람이라 2026-11-05에 MIT로 바꿨습니다.
 

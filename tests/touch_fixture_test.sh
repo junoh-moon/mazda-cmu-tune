@@ -60,12 +60,15 @@ if [ "\${1:-}" = --check ]; then
   echo C >> "$F/reb.calls"
   # as the real rebaseline.sh: a pending transaction is reported before any stop state
   [ -e "$F/data_persist/mx5-aa-dr/pending" ] && { echo result=unknown:pending; exit 1; }
+  # reb.tripct: AA DR stops itself once the sm files differ from its pins (during this INSTALL)
+  [ -f "$F/reb.tripct" ] && [ "\$(sum)" != "\$(cat "$F/pin")" ] && { echo result=tripped:reset_reports; exit 2; }
   case "\$mode" in
     tripped) echo result=tripped:reset_reports; exit 2;;
     runtime) echo result=unknown:runtime_disabled; exit 1;;
     policy) echo result=unknown:unsupported_policy; exit 1;;
     pending) echo result=unknown:pending; exit 1;;
     notenabled) echo result=unknown:not_enabled; exit 1;;
+    rdpending) echo result=unknown:runtime_disabled_pending; exit 1;;
   esac
   [ "\$(sum)" = "\$(cat "$F/pin")" ] && { echo result=match; exit 0; }
   echo result=mismatch:baseline_edited:sm.conf; exit 4
@@ -162,7 +165,7 @@ calls() { cat "$F/trial.calls" 2>/dev/null | tr '\n' '|'; }
 regs() { n=$(grep -c "^R" "$F/reb.calls" 2>/dev/null); echo "${n:-0}"; }
 pin_ok() { [ "$(cat "$F/jci/sm/sm.conf" "$F/jci/sm/sm_WCP.conf" | md5sum | cut -d' ' -f1)" = "$(cat "$F/pin")" ]; }
 repin() { cat "$F/jci/sm/sm.conf" "$F/jci/sm/sm_WCP.conf" | md5sum | cut -d' ' -f1 > "$F/pin"; }
-reset() { rm -f "$F/trial.calls" "$F/trial.calls.kind" "$F/reb.calls" "$F/reb.mode" "$F/reb.fail1" "$F/tt.calls" "$F/tt.fail" "$F/tt.norestart" "$F/tt.failkey" "$F/trial.fail" "$F/trial.rmfail" "$F/trial.savefail"; }
+reset() { rm -f "$F/trial.calls" "$F/trial.calls.kind" "$F/reb.calls" "$F/reb.mode" "$F/reb.fail1" "$F/tt.calls" "$F/tt.fail" "$F/tt.norestart" "$F/tt.failkey" "$F/reb.tripct" "$F/trial.fail" "$F/trial.rmfail" "$F/trial.savefail"; }
 sm_is() { [ "$(m5 "$F/jci/sm/sm.conf")" = "$1" ]; }
 P1_SM=$(want /jci/sm/sm.conf)
 left() { [ ! -s "$ANS" ]; }
@@ -359,13 +362,14 @@ echo tripped > "$F/reb.mode"; : > "$F/trial.savefail"
 touch_run 0 2 1 1
 check 'stopped aa dr, logs not saved: not installed again, nothing changed' 'grep -q "could not be saved" "$DLOG" && [ "$(kinds)" = "3 |" ] && [ "$(car_v)" != 1.0.9 ] && ! restarted'
 rm -rf "$U"/logs-* "$U"/mx5dr-logs-*; echo "$(car_v)" > "$U/bundle-version"; reset
-# 17c. AA DR reports a pending transaction: recovered (menu 4, then 1), never "restart the car"
+# 17c. an installed AA DR whose check says "pending" (marker or not): treated as stopped, since a stop
+#      cannot be ruled out: INSTALL refuses; REINSTALL saves its logs, then recovers (4) and installs (1)
 echo pending > "$F/reb.mode"
 touch_run 0 0
-check 'pending aa dr: shown as interrupted, REPAIR, no restart advice' 'grep -qE "AA DR +interrupted > [0-9.]+ +REPAIR" "$DLOG" && ! grep -q "waits for a restart" "$DLOG"'
-echo pending > "$F/reb.mode"; touch_run 1
-check 'pending aa dr: INSTALL runs menu 4 then 1 and restarts' '[ "$(kinds)" = "4 |1 0 |" ] && pin_ok && restarted'
-install_mx5dr "$(cat "$U/bundle-version")"; reset
+check 'pending aa dr: screen C "cut off while updating", nothing ran' 'grep -q "cut off while updating" "$DLOG" && [ ! -f "$F/trial.calls" ]'
+echo pending > "$F/reb.mode"; touch_run 0 2 1 1
+check 'pending aa dr, REINSTALL: logs, then 4 and 1, restarted' '[ "$(kinds)" = "3 |4 |1 0 |" ] && pin_ok && restarted'
+rm -rf "$U"/logs-* "$U"/mx5dr-logs-*; install_mx5dr "$(cat "$U/bundle-version")"; reset
 # 17c2. AA DR not ready otherwise (not_enabled): INSTALL refuses and points to REINSTALL, which repairs it
 echo notenabled > "$F/reb.mode"
 touch_run 0 0
@@ -424,7 +428,7 @@ mv "$F/trial.away" "$U/trial"; reset
 # 19. review round 3 (codex): AA DR not ready (e.g. pending) with a newer AA DR on the stick: blocked
 echo 1.0.9 > "$U/bundle-version"; echo pending > "$F/reb.mode"; ct_off_car
 touch_run 0 0
-check 'aa dr pending, newer on the stick: recovered first, not a blind update' 'grep -qE "AA DR +interrupted > 1\.0\.9 +REPAIR" "$DLOG" && [ ! -f "$F/trial.calls" ] && sm_is "$CAR_SUM" && ! prof_on'
+check 'aa dr pending, newer on the stick: refused, not a blind update' 'grep -q "cut off while updating" "$DLOG" && [ ! -f "$F/trial.calls" ] && sm_is "$CAR_SUM" && ! prof_on'
 echo "$(car_v)" > "$U/bundle-version"; reset
 
 # 20. live paths kept from v0.7.7 (review round 3): first-boot press, read-only warning, rollback, FIX
@@ -575,6 +579,29 @@ rm -f "$F/proc/mounts"; reset
 dt_off; touch_run 0 1 1
 check 'save logs from MORE with work pending: saved, both tools' 'grep -q "DRIVE TOUCH +not set +ADD\|INSTALL does the marked" "$DLOG" && ls -d "$U"/logs-*/cmu-tune >/dev/null 2>&1'
 rm -rf "$U"/logs-* "$U"/mx5dr-logs-*; dt_on; reset
+
+# 28. review round 7 (codex): AA DR stops itself during INSTALL, after the re-plan, before its step
+ct_off_car; echo 1.0.9 > "$U/bundle-version"; : > "$F/reb.tripct"
+touch_run 1 0
+check 'aa dr stops during INSTALL: not armed again (no trial 1), rolled back, no restart' 'grep -q "Stopped at: AA DR (stopped_meanwhile)" "$DLOG" && [ ! -f "$F/trial.calls" ] && sm_is "$CAR_SUM" && ! restarted'
+echo "$(car_v)" > "$U/bundle-version"; reset; repin
+
+# 29. review round 7 (code-review): one AA DR classifier
+# 29a. runtime_disabled_pending is a stop request, not an interrupted install: INSTALL refuses
+echo rdpending > "$F/reb.mode"
+touch_run 0 0
+check 'runtime_disabled_pending: screen C stopped, not "interrupted", nothing ran' 'grep -q "stopped itself" "$DLOG" && ! grep -q "interrupted" "$DLOG" && [ ! -f "$F/trial.calls" ]'
+reset
+# 29b. SAVE LOGS with a running pre-rebaseline AA DR: RESTART offered (a restart does bring it back)
+legacy_mx5dr
+touch_run 0 1 0
+check 'save logs, legacy aa dr: LATER/RESTART offered, not "not running"' 'grep -q "Restart now to turn it back on" "$DLOG" && ! grep -q "was not running" "$DLOG"'
+rm -rf "$U"/logs-* "$U"/mx5dr-logs-*; install_mx5dr "$(cat "$U/bundle-version")"; reset; repin
+# 29c. REMOVE with neither CMU TUNE nor AA DR installed: nothing to do, no restart
+printf '4\n2\n0\n' | $SHELL_BIN "$U/cmutune/menu" >/dev/null 2>&1; rm -f "$MX/installed.txt"; repin
+touch_run 0 2 2 1
+check 'remove with nothing installed: told, nothing changed, no restart' 'grep -q "Nothing was changed" "$DLOG" && ! restarted'
+install_mx5dr "$(cat "$U/bundle-version")"; reset; touch_run 1; reset
 
 # 13. a second start while one runs leaves quietly; a left-over lock file does not block
 ( flock 8; sleep 30 ) 8> "$F/tmp/cmutune-touch.lock" & SPID=$!; sleep 1

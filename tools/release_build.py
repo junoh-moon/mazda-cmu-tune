@@ -117,6 +117,11 @@ def tree_state():
     """What makes this checkout differ from HEAD ('' when clean): status lines, plus files whose
     index flags (assume-unchanged / skip-worktree) would hide edits from status."""
     state = git('status', '--porcelain', '--untracked-files=normal').strip()
+    # ignored files inside folders the package build copies whole (the Meters GUI) would ship too
+    ignored = git('status', '--porcelain', '--ignored', '--untracked-files=all', '--', *CMUTUNE_SHIPPED).splitlines()
+    ignored = [l for l in ignored if l.startswith('!!') and '__pycache__' not in l]
+    if ignored:
+        state = (state + '\n' if state else '') + '\n'.join(f'ignored but shipped: {l[3:]}' for l in ignored)
     flagged = [l[2:] for l in git('ls-files', '-v').splitlines() if l[:1].islower() or l[:1] == 'S']
     if flagged:
         state = (state + '\n' if state else '') + '\n'.join(f'index flag: {f}' for f in flagged)

@@ -52,6 +52,12 @@ ZIP의 레시피에 순정 코드 몇 줄이 들어 있으므로, 공개 여부�
    - mazda-aa-dr의 `verify_bundle_manifest`가 일반 sh와 busybox sh에서 통과하는지 확인합니다.
    - `third_party/touchtune/`을 복사해 `LAUNCHER.bin`을 `LAUNCHER.NAME`의 이름으로 바꾼 뒤 TouchTune의 `mzd_verify_payload`가 통과하는지 확인합니다.
 7. **릴리즈**
-   - `gh release create vX.Y.Z -R junoh-moon/mazda-cmu-tune --prerelease`로 ZIP과 `.sha256`을 올립니다. 실차에서 확인하기 전까지는 시험판입니다.
+   - 먼저 빌드한 커밋에 태그를 답니다. ZIP의 `cmutune/build-info.txt`에 있는 `commit=`과 같아야 합니다.
+     ```sh
+     c=$(unzip -p out/release-vX.Y.Z/<ZIP> cmutune/build-info.txt | sed -n 's/^commit=//p')
+     [ "$c" = "$(git rev-parse HEAD)" ] && git tag -a vX.Y.Z -m vX.Y.Z "$c" && git push origin vX.Y.Z
+     ```
+     태그 없이 `gh release create`를 실행하면 gh가 기본 브랜치 끝에 태그를 만들어, ZIP과 다른 커밋을 가리키게 됩니다. 다음 릴리즈의 버전 확인과 변경 노트도 그 태그에서 계산됩니다.
+   - `gh release create vX.Y.Z -R junoh-moon/mazda-cmu-tune --verify-tag --prerelease`로 ZIP과 `.sha256`을 올립니다(`--verify-tag`: 태그가 없으면 만들지 않고 멈춤). 실차에서 확인하기 전까지는 시험판입니다.
    - 노트는 5단계 초안에 게이트 결과를 채워 씁니다.
 8. **재확인**: 올린 ZIP을 다시 받아 sha256을 대조합니다.

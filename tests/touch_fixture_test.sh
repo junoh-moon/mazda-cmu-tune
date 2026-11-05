@@ -69,6 +69,8 @@ if [ "\${1:-}" = --check ]; then
     pending) echo result=unknown:pending; exit 1;;
     notenabled) echo result=unknown:not_enabled; exit 1;;
     rdpending) echo result=unknown:runtime_disabled_pending; exit 1;;
+    guard) echo result=unknown:guard; exit 1;;
+    broken) exit 2;;   # a truncated rebaseline.sh: sh exits 2 with no output
   esac
   [ "\$(sum)" = "\$(cat "$F/pin")" ] && { echo result=match; exit 0; }
   echo result=mismatch:baseline_edited:sm.conf; exit 4
@@ -102,7 +104,8 @@ case "\$args" in
                if [ -e "$MX/pending" ]; then echo 'FAIL: an interrupted transaction is pending'; exit 1; fi
                rm -f "$F/reb.mode"   # a reinstall clears a trip or a stop request
                mkdir -p "$MX/tools"; cp "$F/reb.stub" "$MX/tools/rebaseline.sh"
-               printf 'mode=BETA\npolicy=persistent\nversion=%s\n' "\$(cat "$U/bundle-version")" > "$MX/installed.txt"
+               # as install.sh: a fresh backup=<time>-<pid> line, so each install rewrites the file differently
+               printf 'mode=BETA\npolicy=persistent\nbackup=%s\nversion=%s\n' "\$\$" "\$(cat "$U/bundle-version")" > "$MX/installed.txt"
                # trial.failenable: files published, then the guard enable fails (pins not bound)
                if [ -f "$F/trial.failenable" ]; then echo 'FAIL: Enable command failed'; exit 1; fi
                cat "$F/jci/sm/sm.conf" "$F/jci/sm/sm_WCP.conf" | md5sum | cut -d' ' -f1 > "$F/pin"
@@ -375,7 +378,8 @@ echo notenabled > "$F/reb.mode"
 touch_run 0 0
 check 'not-ready aa dr: screen C points to REINSTALL' 'grep -q "not ready" "$DLOG" && grep -q "TOOLS, REINSTALL" "$DLOG" && [ ! -f "$F/trial.calls" ]'
 echo notenabled > "$F/reb.mode"; touch_run 0 2 1 1
-check 'not-ready aa dr, REINSTALL: installed again, restarted' '[ "$(kinds)" = "1 0 |" ] && pin_ok && restarted'
+check 'not-ready aa dr, REINSTALL: logs saved first, installed again, restarted' '[ "$(kinds)" = "3 |1 0 |" ] && pin_ok && restarted'
+rm -rf "$U"/logs-* "$U"/mx5dr-logs-*
 reset
 # 17d. AA TOUCH missing while the car has a newer CMU TUNE than the stick: not added (no downgrade)
 ct_stock_on; echo 9.9.9 > "$F/data_persist/cmu-tune/installed-version"; CT_STOCK=$(m5 "$F/jci/sm/sm.conf")
@@ -595,13 +599,60 @@ reset
 # 29b. SAVE LOGS with a running pre-rebaseline AA DR: RESTART offered (a restart does bring it back)
 legacy_mx5dr
 touch_run 0 1 0
-check 'save logs, legacy aa dr: LATER/RESTART offered, not "not running"' 'grep -q "Restart now to turn it back on" "$DLOG" && ! grep -q "was not running" "$DLOG"'
+check 'save logs, legacy aa dr (state unknown): LATER/RESTART offered, not "not running"' 'grep -q "a restart turns it back on" "$DLOG" && ! grep -q "was not running" "$DLOG"'
 rm -rf "$U"/logs-* "$U"/mx5dr-logs-*; install_mx5dr "$(cat "$U/bundle-version")"; reset; repin
 # 29c. REMOVE with neither CMU TUNE nor AA DR installed: nothing to do, no restart
 printf '4\n2\n0\n' | $SHELL_BIN "$U/cmutune/menu" >/dev/null 2>&1; rm -f "$MX/installed.txt"; repin
 touch_run 0 2 2 1
 check 'remove with nothing installed: told, nothing changed, no restart' 'grep -q "Nothing was changed" "$DLOG" && ! restarted'
 install_mx5dr "$(cat "$U/bundle-version")"; reset; touch_run 1; reset
+
+# 30. review round 8 (codex): a pre-rebaseline AA DR cannot report a stop: INSTALL refuses,
+#     REINSTALL saves its logs first, then updates it
+legacy_mx5dr
+touch_run 0 0
+check 'legacy aa dr: INSTALL refuses (state unreadable), nothing ran' 'grep -q "too old to" "$DLOG" && [ ! -f "$F/trial.calls" ]'
+legacy_mx5dr; touch_run 0 2 1 1
+check 'legacy aa dr, REINSTALL: logs first, then trial 1, restarted' '[ "$(kinds)" = "3 |1 0 |" ] && [ -f "$MX/tools/rebaseline.sh" ] && restarted'
+rm -rf "$U"/logs-* "$U"/mx5dr-logs-*; reset
+
+# 31. review round 8 (code-review)
+# 31a. "not ready" may hide a stop: REINSTALL saves the logs first, then installs
+echo guard > "$F/reb.mode"; touch_run 0 2 1 1
+check 'not ready (guard): REINSTALL saves logs first, then trial 1' '[ "$(kinds)" = "3 |1 0 |" ] && restarted'
+rm -rf "$U"/logs-* "$U"/mx5dr-logs-*; reset; repin
+# 31b. a broken rebaseline.sh: "not ready", REINSTALL logs then trial 1 (which puts the tool back)
+echo broken > "$F/reb.mode"; touch_run 0 0
+check 'broken rebaseline: screen says not ready, not "stopped itself"' 'grep -q "not ready (no-result)" "$DLOG" && ! grep -q "stopped itself" "$DLOG"'
+echo broken > "$F/reb.mode"; touch_run 0 2 1 1
+check 'broken rebaseline, REINSTALL: logs, trial 1, no stopped_meanwhile' '[ "$(kinds)" = "3 |1 0 |" ] && ! grep -q stopped_meanwhile "$DLOG" && restarted'
+rm -rf "$U"/logs-* "$U"/mx5dr-logs-*; reset; repin
+# 31c. REMOVE with CMU TUNE off and AA DR not on this stick: nothing changes, no restart
+printf '4\n2\n0\n' | $SHELL_BIN "$U/cmutune/menu" >/dev/null 2>&1; repin; mv "$U/bundle-version" "$F/bv.away"
+touch_run 0 2 2 1
+check 'remove, CMU TUNE off, AA DR not on stick: nothing changed, no restart' 'grep -q "Nothing was changed" "$DLOG" && [ -f "$MX/installed.txt" ] && ! restarted'
+mv "$F/bv.away" "$U/bundle-version"; reset
+# 31d. REMOVE of a stopped AA DR saves its logs first; a failed save removes nothing
+echo tripped > "$F/reb.mode"; : > "$F/trial.savefail"; touch_run 0 2 2 1
+check 'remove stopped aa dr, save fails: nothing removed, no restart' '[ "$(kinds)" = "3 |" ] && [ -f "$MX/installed.txt" ] && ! restarted'
+rm -f "$F/trial.savefail" "$F/trial.calls" "$U"/mx5dr-logs-*; echo tripped > "$F/reb.mode"; touch_run 0 2 2 1
+[ "$(kinds)" = "3 |4 |" ] || echo "  (31d trial calls: $(kinds); dialog: $(tr '\n' ' ' < "$DLOG" | tail -c 300))"
+check 'remove stopped aa dr: logs saved, then removed' '[ "$(kinds)" = "3 |4 |" ] && [ ! -f "$MX/installed.txt" ] && ls "$U"/logs-*/aa-dr/mx5dr-logs-*.sha256 >/dev/null 2>&1'
+rm -rf "$U"/logs-* "$U"/mx5dr-logs-*; reset; touch_run 1; reset; repin
+# 31e. same-version REINSTALL whose trial 1 fails before writing: reported as failed, not done
+: > "$F/trial.fail"; touch_run 0 2 1 1
+check 'same-version reinstall, trial 1 fails: Stopped at AA DR, not Done' 'grep -q "Stopped at: AA DR" "$DLOG" && ! grep -q "^Done" "$DLOG"'
+reset; touch_run 1; reset; repin
+# 31f. REINSTALL with nothing on the stick to reinstall (car has newer CMU TUNE and AA DR): told, no restart
+v_car=$(car_v); sed -i "s/^version=.*/version=9.9.9/" "$MX/installed.txt"; echo 9.9.9 > "$F/data_persist/cmu-tune/installed-version"
+touch_run 0 2 1 1
+check 'reinstall, car newer on both: "Nothing on this USB", nothing ran, no restart' 'grep -q "Nothing on this USB can be" "$DLOG" && [ ! -f "$F/trial.calls" ] && ! restarted'
+sed -i "s/^version=.*/version=$v_car/" "$MX/installed.txt"; cat "$U/cmutune/version.txt" > "$F/data_persist/cmu-tune/installed-version"; reset
+# 31g. an interrupted first install is recovered before anything changes; a failed recovery changes nothing
+rm -f "$MX/installed.txt"; : > "$MX/pending"; : > "$F/trial.rmfail"; CT0=$(m5 "$F/jci/sm/sm.conf")
+touch_run 1 0
+check 'interrupted first install, recovery fails: trial 4 first, sm untouched' '[ "$(kinds)" = "4 |" ] && [ "$(m5 "$F/jci/sm/sm.conf")" = "$CT0" ] && ! restarted'
+rm -f "$MX/pending" "$F/trial.rmfail"; install_mx5dr "$(cat "$U/bundle-version")"; reset; repin
 
 # 13. a second start while one runs leaves quietly; a left-over lock file does not block
 ( flock 8; sleep 30 ) 8> "$F/tmp/cmutune-touch.lock" & SPID=$!; sleep 1

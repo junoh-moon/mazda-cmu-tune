@@ -312,9 +312,17 @@ class SourceModifiedTests(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory(prefix='mx5dr-source-check-')
         self.addCleanup(temporary.cleanup)
-        self.repo = Path(temporary.name) / 'repo'
+        # Clone the whole work tree; inside the monorepo this project is the
+        # aa-dr/ subfolder, so the checkout under test is clone/<prefix>.
+        top = subprocess.check_output(['git', 'rev-parse', '--show-toplevel'], cwd=REPO, text=True).strip()
+        prefix = subprocess.check_output(['git', 'rev-parse', '--show-prefix'], cwd=REPO, text=True).strip()
+        clone = Path(temporary.name) / 'repo'
         subprocess.run(['git', 'clone', '--quiet', '--shared', '--no-checkout',
-                        str(REPO), str(self.repo)], check=True)
+                        top, str(clone)], check=True)
+        self.top = clone
+        self.prefix = prefix
+        self.repo = clone / prefix
+        self.repo.mkdir(parents=True, exist_ok=True)
         self.paths = ['src', 'packaging', *make_usb_zip.EXTRA_SOURCES]
         self.git('checkout', 'HEAD', '--', *self.paths)
         self.commit = self.git('rev-parse', 'HEAD').strip()
@@ -354,7 +362,7 @@ class SourceModifiedTests(unittest.TestCase):
         self.assertTrue(self.modified())
 
     def test_ignored_source_is_still_modified(self):
-        (self.repo / '.git/info/exclude').write_text('src/ignored-input.c\n')
+        (self.top / '.git/info/exclude').write_text(self.prefix + 'src/ignored-input.c\n')
         (self.repo / 'src/ignored-input.c').write_text('/* ignored compilation input */\n')
         self.assert_status_clean()
         self.assertTrue(self.modified())
@@ -365,7 +373,7 @@ class SourceModifiedTests(unittest.TestCase):
 
     def test_git_replace_cannot_hide_changed_commit_input(self):
         name = 'src/core/dr_core.c'
-        original = self.git('rev-parse', self.commit + ':' + name).strip()
+        original = self.git('rev-parse', self.commit + ':' + self.prefix + name).strip()
         with (self.repo / name).open('a') as stream:
             stream.write('\n/* different from the original commit */\n')
         replacement = self.git('hash-object', '-w', name).strip()

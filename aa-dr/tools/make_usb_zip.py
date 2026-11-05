@@ -40,17 +40,30 @@ def source_files(shell_only=False):
     return source
 
 
+def repo_prefix():
+    # Where REPO sits inside its Git work tree: '' when mazda-aa-dr is the
+    # repository root, 'aa-dr/' inside the mazda-cmu-tune monorepo.
+    return subprocess.check_output(['git', 'rev-parse', '--show-prefix'], cwd=REPO, text=True).strip()
+
+
 def source_modified(source, commit, shell_only=False):
     # Compare captured input bytes with the pinned commit, independently of
     # index flags, ignore rules and status.showUntrackedFiles configuration.
+    # --full-tree paths are relative to the repository root, so they carry
+    # REPO's prefix; names are compared without it.
+    prefix = repo_prefix()
     tree = subprocess.check_output(['git', '--no-replace-objects', 'ls-tree', '-r', '-z', '--full-tree',
-                                    commit, '--', 'src', 'packaging', *EXTRA_SOURCES], cwd=REPO)
+                                    commit, '--', *(prefix + path for path in ('src', 'packaging', *EXTRA_SOURCES))],
+                                   cwd=REPO)
     tracked = {}
     for entry in tree.split(b'\0'):
         if entry:
             metadata, raw_name = entry.split(b'\t', 1)
             _, kind, object_id = metadata.split()
             name = os.fsdecode(raw_name)
+            if not name.startswith(prefix):
+                return True
+            name = name[len(prefix):]
             if shell_only and entry_source(name):
                 continue
             if kind == b'blob' and '__pycache__' not in Path(name).parts:

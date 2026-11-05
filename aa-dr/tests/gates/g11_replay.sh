@@ -10,8 +10,9 @@
 #                      in drive order (the logs dir holds trace.N.jsonl and the
 #                      collector journal of the exported vehicle tree). It is
 #                      never copied into the repository; outputs stay in WORK.
-# G11_BASE_COMMIT      previous release commit (default: v1.0.0-beta.17,
-#                      2a154eeb6ce629760c17ea6ec31cdc00929e131a)
+# G11_BASE_COMMIT      previous release commit (default: the v1.0.0-beta.17
+#                      tag, standalone hash 2a154eeb6ce629760c17ea6ec31cdc00929e131a;
+#                      see docs/MONOREPO_COMMIT_MAP.txt inside the monorepo)
 # G11_COMMON_ARGS      replay flags for both (default: --real-only --g3 on --g3-send on)
 # G11_BASE_ARGS        experimental-off flags for the baseline (default: --g3-garage off)
 # G11_CAND_ARGS        experimental-off flags for the candidate (default: --g3-garage off)
@@ -31,7 +32,10 @@ if [ -z "$chain" ] || [ ! -s "$chain" ]; then echo 'SKIP: MX5DR_REPLAY_CHAIN uns
 work=${1:-$(mktemp -d "${TMPDIR:-/tmp}/mx5dr-g11.XXXXXX")}
 mkdir -p "$work" || exit 1
 work=$(CDPATH= cd -- "$work" && pwd)
-base_commit=${G11_BASE_COMMIT:-2a154eeb6ce629760c17ea6ec31cdc00929e131a}
+# The tag is aa-dr/v1.0.0-beta.17 in the monorepo and v1.0.0-beta.17 standalone.
+prefix=$(git -C "$repo" rev-parse --show-prefix 2>/dev/null)
+base_tag=v1.0.0-beta.17; [ -n "$prefix" ] && base_tag=aa-dr/$base_tag
+base_commit=${G11_BASE_COMMIT:-$(git -C "$repo" rev-parse -q --verify "$base_tag^{commit}" 2>/dev/null || echo 2a154eeb6ce629760c17ea6ec31cdc00929e131a)}
 common=${G11_COMMON_ARGS:---real-only --g3 on --g3-send on}
 base_args=${G11_BASE_ARGS:---g3-garage off}
 cand_args=${G11_CAND_ARGS:---g3-garage off}
@@ -51,7 +55,7 @@ if [ ! -x "$work/base-build/replay_beta" ]; then
     rm -rf "$work/base-src" && mkdir -p "$work/base-src" || exit 1
     git -C "$repo" cat-file -e "$base_commit^{commit}" 2>/dev/null || git -C "$repo" fetch -q origin "$base_commit" || {
         say "FAIL: baseline commit $base_commit not available"; exit 1; }
-    git -C "$repo" archive "$base_commit" | tar -x -C "$work/base-src" || exit 1
+    git -C "$(git -C "$repo" rev-parse --show-toplevel)" archive "$base_commit:${prefix%/}" | tar -x -C "$work/base-src" || exit 1
     wait_load
     nice -n 10 make -s -C "$work/base-src" BUILD="$work/base-build" "$work/base-build/replay_beta" >> "$log" 2>&1 || {
         say 'FAIL: baseline replay_beta build'; exit 1; }

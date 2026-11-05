@@ -41,3 +41,32 @@ __pycache__/
 
 # Claude Code agent worktrees (full repository copies).
 /.claude/worktrees/
+
+# Local reverse-engineering inputs and decompiler outputs (APKs, dex, jadx,
+# Ghidra and other third-party tools). Formerly kept only in the local
+# .git/info/exclude of mazda-aa-dr; never commit them.
+/tools/ghidra/
+/tools/rea/
+/tools/livi-patch/
+/tools/jadx/
+*.apkm
+*.apk
+/tools/naver-apk/
+/tools/naver-jadx/
+/tools/aa-apk/
+/tools/aa-jadx/
+/tools/tmap-apk/
+/tools/tmap-dex/
+/tools/tmap-jadx/
+/tools/tmap-lib/
+/tools/kakao-apk/
+/tools/kakao-dex/
+/tools/kakao-jadx/
+/tools/kakao-lib/
+/tools/kakaonavi-apk/
+/tools/kakaonavi-dex/
+/tools/kakaonavi-jadx/
+/tools/kakaonavi-lib/
+/tools/naver611-apk/
+/tools/naver611-dex/
+/tools/naver611-jadx/

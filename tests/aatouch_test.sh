@@ -36,10 +36,27 @@ check 'install: sm_WCP.conf equals the car export' '[ "$(m5 "$F/jci/sm/sm_WCP.co
 check 'install: DSOs and libpatch.conf copied byte for byte' \
     'for f in libpatch-blmjciaapa.so libpatch-svcjcinavi.so libpatch-aap_service.so; do [ "$(m5 "$D/$f")" = "$(m5 "$PKG/$f")" ] || exit 1; done; [ "$(m5 "$D/libpatch.conf")" = "$(m5 "$PKG/resources/libpatch.conf")" ]'
 check 'install: attribute XMLs replaced' '[ "$(m5 "$F/etc/aap_system_attributes.xml")" = "$(m5 "$PKG/resources/aap_system_attributes.xml")" ] && [ "$(m5 "$F/etc/aap_system_attributes_UCP.xml")" = "$(m5 "$PKG/resources/aap_system_attributes_UCP.xml")" ]'
-check 'install: originals backed up' '[ "$(m5 "$BK/jci__sm__sm.conf.orig")" = "$STOCK_SM" ] && [ "$(m5 "$BK/jci__sm__sm_WCP.conf.orig")" = "$STOCK_WCP" ] && [ "$(m5 "$BK/etc__aap_system_attributes.xml.orig")" = "$STOCK_XML" ]'
+R=$(ls -d "$BK"/run-* | tail -n 1)
+check 'install: originals backed up in this run'"'"'s folder, with what it wrote' '[ "$(m5 "$R/jci__sm__sm.conf.orig")" = "$STOCK_SM" ] && [ "$(m5 "$R/jci__sm__sm_WCP.conf.orig")" = "$STOCK_WCP" ] && [ "$(m5 "$R/etc__aap_system_attributes.xml.orig")" = "$STOCK_XML" ] && grep -q " /jci/sm/sm.conf$" "$R/written.md5"'
 check 'install: no scratch or staging left' '! ls "$F"/tmp/cmutune-aatouch.* "$F"/jci/sm/*.cmutune-new "$F"/etc/*.cmutune-new >/dev/null 2>&1'
+out=$(run check)
+check 'check when on: refused' 'echo "$out" | grep -q "FAIL: AA touch is on"'
 out=$(run install)
 check 'already on: install refused, nothing changed' 'echo "$out" | grep -q "FAIL: AA touch is on" && [ "$(m5 "$F/jci/sm/sm.conf")" = "$(m5 "$CAR_SM/sm.conf")" ]'
+
+out=$(run remove)
+check 'remove: back to stock files, libraries gone, off' 'echo "$out" | grep -q "^AA touch off$" && [ "$(m5 "$F/jci/sm/sm.conf")" = "$STOCK_SM" ] && [ "$(m5 "$F/etc/aap_system_attributes.xml")" = "$STOCK_XML" ] && [ ! -e "$D" ] && [ "$(run status)" = "aatouch: off" ]'
+out=$(run check)
+check 'check when off: can be added, nothing changed' 'echo "$out" | grep -q "^AA touch can be added$" && [ ! -e "$D" ] && [ "$(m5 "$F/jci/sm/sm.conf")" = "$STOCK_SM" ]'
+run install >/dev/null; echo "<!-- later -->" >> "$F/jci/sm/sm.conf"
+out=$(run remove)
+check 'remove after another change: refused, nothing taken back' 'echo "$out" | grep -q "changed since AA touch was added" && [ -f "$D/libpatch-blmjciaapa.so" ]'
+
+# a retry after another tool changed the files: a failure puts back what this run saw, not an older backup
+fresh; run install >/dev/null; run remove >/dev/null
+echo "<!-- other tool -->" >> "$F/etc/aap_system_attributes.xml"; OTHER_XML=$(m5 "$F/etc/aap_system_attributes.xml")
+chmod 555 "$F/jci/sm"; out=$(run install); chmod 755 "$F/jci/sm"
+check 'retry fails half way: the XML goes back to what this run found' 'echo "$out" | grep -q "^FAIL:" && [ "$(m5 "$F/etc/aap_system_attributes.xml")" = "$OTHER_XML" ] && ! echo "$out" | grep -q "UNDO FAILED"'
 
 fresh; cp "$CAR_SM/sm.conf" "$CAR_SM/sm_WCP.conf" "$F/jci/sm/"
 check 'sm lines without libraries: partial' '[ "$(run status)" = "aatouch: partial" ]'

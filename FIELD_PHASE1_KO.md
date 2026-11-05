@@ -57,6 +57,8 @@
 - **`Cannot install` 창이 뜰 때**: 아무것도 바꾸지 않았습니다.
   - `This CMU version is not supported.`: 펌웨어가 NA 74.00.324A가 아닙니다.
   - `Another tool changed the files CMU TUNE needs.`: 다른 도구가 같은 파일을 바꿨습니다. 알려 주십시오.
+  - `AA DR stopped itself.`: AA DR이 안전장치로 스스로 멈춘 상태입니다. `SAVE LOGS`로 기록을 남긴 뒤 `MORE` → `TOOLS` → `REINSTALL`을 하십시오. REINSTALL은 AA DR 기록을 먼저 저장하고 다시 설치합니다.
+  - `AA DR on this car is too old for this USB.`: 차의 AA DR을 이 USB로 따라오게 할 수 없습니다. 알려 주십시오.
 - **화면이 아예 안 뜨거나, 떴다가 꺼지거나, 재시작이 반복될 때**: 손대지 마십시오.
   - 정상 부팅이 두 번 이어서 확인되지 않으면, 세 번째 부팅에서 CMU TUNE이 원래 파일로 자동 복구됩니다.
   - 그 뒤 USB를 꽂으면 `CMU TUNE was removed automatically` 창이 한 번 뜹니다.
@@ -68,7 +70,6 @@
   3. 시작하자마자 파일 이름이 `CMUTUNE-RESTORE.done`으로 바뀌어 되풀이되지 않습니다. 다시 하려면 이름을 되돌리십시오.
   4. 진행 기록은 USB의 `cmutune-touch-log.txt`에 남습니다.
 - **`The last install or removal did not finish.` 창이 뜰 때**: 오른쪽 `FIX`를 누르십시오. 원래 파일로 되돌리고 재시작합니다.
-- **AA DR이 멈춰 있다는 창이 뜰 때**: `MORE` → `TOOLS` → `REINSTALL`을 하십시오.
 
 ## 계기판 (Meters, v0.5.0부터)
 

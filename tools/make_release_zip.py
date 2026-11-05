@@ -140,11 +140,6 @@ COMMIT_MAP = os.path.join(REPO, 'aa-dr/docs/MONOREPO_COMMIT_MAP.txt')
 MX5DR_SHIPPED = ('aa-dr/src', 'aa-dr/packaging', 'aa-dr/Makefile', 'aa-dr/tools/analyze_logs.py')
 
 
-# The one folder whose own .up may stay (TouchTune's payload check needs it; it only acts when
-# TOUCHTUNE.ID sits at the USB root, which never happens on this stick).
-THIRD_PARTY_ENTRY_DIR = 'third_party/touchtune/'
-
-
 def git(*args):
     return subprocess.run(['git', *args], cwd=REPO, capture_output=True, text=True)
 
@@ -242,8 +237,8 @@ def main():
                 arc = os.path.relpath(p, a.add_tree).replace(os.sep, '/')
                 if arc in files:
                     raise SystemExit(f'name clash with --add-tree: {arc}')
-                if arc.endswith('.up') and not (arc.startswith(THIRD_PARTY_ENTRY_DIR) and '/' not in arc[len(THIRD_PARTY_ENTRY_DIR):]):
-                    raise SystemExit(f'--add-tree carries a scanner entry outside {THIRD_PARTY_ENTRY_DIR}: {arc}')
+                if arc.endswith('.up'):
+                    raise SystemExit(f'--add-tree carries a scanner entry: {arc}')
                 files[arc] = (open(p, 'rb').read(), 0o755 if os.access(p, os.X_OK) else 0o644)
     files[make_entry.ENTRY_NAME] = (make_entry.entry_bytes(), 0o644)
     files['CMUTUNE.ID'] = (open(os.path.join(REPO, 'car/CMUTUNE.ID'), 'rb').read(), 0o644)
@@ -251,8 +246,8 @@ def main():
         raise SystemExit('jci-autoupdate from mazda-aa-dr is not empty')
     files['jci-autoupdate'] = (b'', 0o644)
     files['CMUTUNE_START_KO.md'] = (open(os.path.join(REPO, 'FIELD_PHASE1_KO.md'), 'rb').read(), 0o644)
-    if sum(n.endswith('.up') and '/' not in n for n in files) != 1:
-        raise SystemExit('the stick root must carry exactly one .up entry')
+    if sum(n.endswith('.up') for n in files) != 1 or any(n.endswith('.up') and '/' in n for n in files):
+        raise SystemExit('the stick must carry exactly one .up entry, at its root')
     partial = a.out + '.partial'
     with zipfile.ZipFile(partial, 'w') as z:
         for arc in sorted(files):

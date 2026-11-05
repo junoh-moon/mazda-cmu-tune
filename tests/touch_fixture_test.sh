@@ -90,15 +90,17 @@ args=\$(cat | tr '\n' ' ')
 echo "\$args" >> "$F/trial.calls"
 case "\$args" in
   '1 0 '|'1 ') if [ -f "$F/trial.fail" ]; then echo 'FAIL: install'; exit 1; fi
+               rm -f "$F/reb.mode"   # a reinstall clears a trip or a stop request
                mkdir -p "$MX/tools"; cp "$F/reb.stub" "$MX/tools/rebaseline.sh"
                printf 'mode=BETA\npolicy=persistent\nversion=%s\n' "\$(cat "$U/bundle-version")" > "$MX/installed.txt"
                # trial.failenable: files published, then the guard enable fails (pins not bound)
                if [ -f "$F/trial.failenable" ]; then echo 'FAIL: Enable command failed'; exit 1; fi
                cat "$F/jci/sm/sm.conf" "$F/jci/sm/sm_WCP.conf" | md5sum | cut -d' ' -f1 > "$F/pin"
                echo 'Installation finished';;
-  '3 ') echo save >> "$F/trial.calls.kind"; [ -f "$F/trial.savefail" ] && { echo 'FAIL: export'; exit 1; }
-       : > "$U/mx5dr-logs-20261105-1.tar.gz"; echo x > "$U/mx5dr-logs-20261105-1.tar.gz.sha256"; echo 'Saved';;
-  '4 ') rm -f "$MX/installed.txt"; echo 'Removed';;
+  '3 ') n=\$(ls "$U"/mx5dr-logs-*.sha256 2>/dev/null | wc -l)
+       if [ -f "$F/trial.savefail" ]; then : > "$U/mx5dr-logs-x\$n.tar.gz.partial"; echo 'FAIL: export'; exit 0; fi
+       : > "$U/mx5dr-logs-x\$n.tar.gz"; echo x > "$U/mx5dr-logs-x\$n.tar.gz.sha256"; echo 'Saved';;
+  '4 ') [ -f "$F/trial.rmfail" ] || rm -f "$MX/installed.txt"; echo 'Removed';;
   *) echo "unexpected trial input"; exit 1;;
 esac
 EOF
@@ -121,14 +123,20 @@ cp "$ROOTFS/jci/gui/common/js/Common.js" "$F/jci/gui/common/js/Common.js"
 awk '$0 == "        \"Global.AtSpeed\" : this._AtSpeedMsgHandler.bind(this)," { print "        // MZD_TOUCH_WHILE_DRIVING \"Global.AtSpeed\" : this._AtSpeedMsgHandler.bind(this),"; next } { print }' \
     "$ROOTFS/jci/gui/common/js/Common.js" > "$F/Common.patched.js"
 echo disable > "$F/sys/class/nvram/nv-config/keys/lvds_speed_restriction"   # as the owner's car: LVDS only
-TTD=$U/third_party/touchtune; mkdir -p "$TTD"
+TTD=$U/third_party/touchtune; mkdir -p "$TTD/lib" "$TTD/patches"
+TT_UP='$(S=${HOME%root};echo touchtune-entry).up'
+echo "$TT_UP" > "$TTD/LAUNCHER.NAME"; echo entry > "$TTD/LAUNCHER.bin"
+for f in PAYLOAD.SHA256 TOUCHTUNE.ID VERSION lib/touchtune-helpers.sh patches/touch-while-driving.sh; do echo "$f" > "$TTD/$f"; done
+: > "$TTD/jci-autoupdate"
 cat > "$TTD/install-patches.sh" <<EOF
 #!/bin/sh
 echo "\$*" >> "$F/tt.calls"
+here=\$(dirname "\$0"); [ -f "\$here/\$(cat "\$here/LAUNCHER.NAME")" ] && echo staged-entry >> "$F/tt.calls"
 [ -f "$F/tt.fail" ] && exit 1
 cp "$F/Common.patched.js" "$F/jci/gui/common/js/Common.js"
 echo disable > "$F/sys/class/nvram/nv-config/keys/lvds_speed_restriction"
 echo disable > "$F/sys/class/nvram/nv-config/keys/bus_bcm_speed_restriction"
+[ -f "$F/tt.norestart" ] && exit 1
 echo safereboot >> "$F/tt.calls"
 EOF
 dt_on() { cp "$F/Common.patched.js" "$F/jci/gui/common/js/Common.js"; echo disable > "$F/sys/class/nvram/nv-config/keys/bus_bcm_speed_restriction"; echo disable > "$F/sys/class/nvram/nv-config/keys/lvds_speed_restriction"; }
@@ -145,7 +153,7 @@ calls() { cat "$F/trial.calls" 2>/dev/null | tr '\n' '|'; }
 regs() { n=$(grep -c "^R" "$F/reb.calls" 2>/dev/null); echo "${n:-0}"; }
 pin_ok() { [ "$(cat "$F/jci/sm/sm.conf" "$F/jci/sm/sm_WCP.conf" | md5sum | cut -d' ' -f1)" = "$(cat "$F/pin")" ]; }
 repin() { cat "$F/jci/sm/sm.conf" "$F/jci/sm/sm_WCP.conf" | md5sum | cut -d' ' -f1 > "$F/pin"; }
-reset() { rm -f "$F/trial.calls" "$F/trial.calls.kind" "$F/reb.calls" "$F/reb.mode" "$F/reb.fail1" "$F/tt.calls" "$F/tt.fail" "$F/trial.fail"; }
+reset() { rm -f "$F/trial.calls" "$F/trial.calls.kind" "$F/reb.calls" "$F/reb.mode" "$F/reb.fail1" "$F/tt.calls" "$F/tt.fail" "$F/tt.norestart" "$F/trial.fail" "$F/trial.rmfail" "$F/trial.savefail"; }
 sm_is() { [ "$(m5 "$F/jci/sm/sm.conf")" = "$1" ]; }
 P1_SM=$(want /jci/sm/sm.conf)
 left() { [ ! -s "$ANS" ]; }
@@ -175,15 +183,17 @@ reset
 touch_run 1
 check 'install: no question after INSTALL, progress shown' 'grep -q "Installing 1 of 3" "$DLOG" && grep -q "Installing 3 of 3" "$DLOG" && left'
 check 'install: CMU TUNE on, AA DR follows the new files' 'ct_on && [ "$(regs)" -ge 1 ] && pin_ok'
-check 'install: TouchTune ran last and set drive touch' 'tt_ran && dt_is_on'
-check 'install: no second restart after TouchTune' '! restarted && grep -q "Done. Restarting" "$DLOG"'
+check 'install: TouchTune ran last from a /tmp copy with its entry restored, and set drive touch' 'tt_ran && grep -q "^staged-entry$" "$F/tt.calls" && dt_is_on'
+check 'install: no second restart after TouchTune, but its restart is watched' '! restarted && grep -q "Done. Restarting" "$DLOG" && grep -q "^touchtune: it requested the restart; watcher armed" "$LOG_U"'
+n=0; while ! grep -q "fixture: reboot skipped" "$LOG_U" && [ "$n" -lt 10 ]; do sleep 1; n=$((n + 1)); done
+check 'install: watcher fires if the unit is still up' 'grep -q "still up 1 s after SafeReboot" "$LOG_U"'
 reset
 
 # 3. screen B: everything current; SAVE LOGS puts both tools' logs in one folder, LATER keeps running
 touch_run 1 0
 check 'screen B: up to date, SAVE LOGS offered' 'grep -q "Everything is up to date" "$DLOG" && grep -qE "DRIVE TOUCH +set +OK" "$DLOG"'
 LD=$(ls -d "$U"/logs-* 2>/dev/null | tail -n 1)
-check 'save: one folder with cmu-tune and aa-dr' '[ -n "$LD" ] && [ -d "$LD/cmu-tune" ] && [ -f "$LD/aa-dr/mx5dr-logs-20261105-1.tar.gz" ] && [ -f "$LD/aa-dr/mx5dr-logs-20261105-1.tar.gz.sha256" ]'
+check 'save: one folder with cmu-tune and aa-dr' '[ -n "$LD" ] && [ -d "$LD/cmu-tune" ] && [ -f "$LD/aa-dr/mx5dr-logs-x0.tar.gz" ] && [ -f "$LD/aa-dr/mx5dr-logs-x0.tar.gz.sha256" ]'
 check 'save: AA DR stop told, LATER does not restart' 'grep -q "AA DR stopped for this drive" "$DLOG" && ! restarted && left'
 touch_run 1 1
 check 'save: RESTART restarts' 'restarted && [ "$(ls -d "$U"/logs-* | wc -l)" = 2 ]'
@@ -262,6 +272,72 @@ echo '<!-- other tool -->' >> "$F/jci/sm/sm.conf"; SX=$(m5 "$F/jci/sm/sm.conf")
 touch_run 0 1
 check 'foreign sm.conf: screen C, untouched' 'grep -q "Another tool changed" "$DLOG" && [ "$(m5 "$F/jci/sm/sm.conf")" = "$SX" ] && [ ! -f "$F/trial.calls" ]'
 cp "$ORACLE/sm.conf" "$F/jci/sm/sm.conf"; repin; reset
+
+# 16. findings of the v1.1.0 review (code-review and codex)
+ct_off_car() { printf '4\n2\n0\n' | sh "$U/cmutune/menu" >/dev/null 2>&1; cp "$CAR_SM/sm.conf" "$CAR_SM/sm_WCP.conf" "$F/jci/sm/"; aa_on; dt_on; repin; }
+# 16a. AA DR cannot follow and this stick cannot update it: screen C before anything changes
+ct_off_car; legacy_mx5dr; mv "$U/bundle-version" "$F/bv.away"
+touch_run 0 1
+check 'aa dr too old, no update on the stick: screen C, nothing changed' 'grep -q "Cannot install" "$DLOG" && grep -q "too old" "$DLOG" && sm_is "$CAR_SUM" && ! prof_on && [ ! -f "$F/trial.calls" ]'
+mv "$F/bv.away" "$U/bundle-version"; install_mx5dr "$(cat "$U/bundle-version")"; reset
+# 16b. AA DR stopped itself: INSTALL refuses (contract 1: records first); REINSTALL saves them, then installs
+echo tripped > "$F/reb.mode"
+touch_run 0 1
+check 'aa dr stopped: screen C, nothing changed' 'grep -q "stopped itself" "$DLOG" && sm_is "$CAR_SUM" && [ ! -f "$F/trial.calls" ]'
+echo tripped > "$F/reb.mode"
+touch_run 0 2 1
+check 'aa dr stopped, REINSTALL: its logs saved first, then installed, CMU TUNE on, restarted' '[ "$(kinds)" = "3 |1 0 |" ] && ct_on && pin_ok && restarted'
+reset
+# 16c. registration lost earlier (pins on other files), everything else current: REPAIR, not "up to date"
+echo stale > "$F/pin"
+touch_run 0 1
+check 'lost registration: AA DR row says REPAIR' 'grep -qE "AA DR +[0-9.]+ off +REPAIR" "$DLOG" && ! grep -q "up to date" "$DLOG"'
+echo stale > "$F/pin"; touch_run 1
+check 'lost registration: INSTALL registers again and restarts' 'pin_ok && [ "$(regs)" -ge 1 ] && restarted'
+reset
+# 16d. AA DR cannot register after CMU TUNE went on: CMU TUNE taken back, AA DR matches again
+ct_off_car; echo '1 precheck_failed:locked' > "$F/reb.mode"
+touch_run 1 0
+check 'aa dr fails after cmu tune: stopped, CMU TUNE back to original, AA DR matches, no restart' 'grep -q "Stopped at: AA DR" "$DLOG" && grep -q "Earlier steps were put back" "$DLOG" && sm_is "$CAR_SUM" && ! prof_on && pin_ok && ! restarted'
+reset
+# 16e. same after AA TOUCH and CMU TUNE (CMU TUNE was on): everything back as before INSTALL
+ct_stock_on; CT_STOCK=$(m5 "$F/jci/sm/sm.conf"); echo '1 precheck_failed:locked' > "$F/reb.mode"
+touch_run 1 0
+check 'aa dr fails after aa touch: AA TOUCH out, CMU TUNE on as before, AA DR matches' 'grep -q "Earlier steps were put back" "$DLOG" && sm_is "$CT_STOCK" && prof_on && [ ! -f "$OA/libpatch-blmjciaapa.so" ] && pin_ok && ! restarted'
+reset
+# 16f. AA TOUCH would be refused: CMU TUNE is not turned off for nothing
+CT_STOCK=$(m5 "$F/jci/sm/sm.conf"); mv "$AP/libpatch-svcjcinavi.so" "$F/svcjcinavi.away"
+touch_run 1 0
+mv "$F/svcjcinavi.away" "$AP/libpatch-svcjcinavi.so"
+check 'aa touch refused up front: CMU TUNE never turned off' 'grep -q "Stopped at: AA TOUCH" "$DLOG" && grep -q "cannot be added" "$DLOG" && sm_is "$CT_STOCK" && prof_on && ! grep -q "^== menu 4" "$LOG_U"'
+reset
+# 16g. REMOVE: AA DR's uninstall leaves it installed (its menu still exits 0): said so
+ct_off_car; touch_run 1; reset
+: > "$F/trial.rmfail"; touch_run 0 2 2 1
+check 'remove, aa dr uninstall fails: told, not called removed' 'grep -q "AA DR could not be removed" "$DLOG" && [ -f "$MX/installed.txt" ] && restarted'
+reset; install_mx5dr "$(cat "$U/bundle-version")"
+# 16h. SAVE LOGS takes exactly what this save made: an older save-002 stays; a partial AA DR archive is not "saved"
+touch_run 1; reset
+mkdir -p "$U/cmutune-logs/save-002"; : > "$U/cmutune-logs/save-002/OLD"; : > "$U/trial.savefail.dummy"
+: > "$F/trial.savefail"; touch_run 1 0
+LD=$(ls -d "$U"/logs-* 2>/dev/null | tail -n 1)
+check 'save: the new cmu-tune folder moved, the old save-002 left' '[ -d "$LD/cmu-tune" ] && [ ! -f "$LD/cmu-tune/OLD" ] && [ -f "$U/cmutune-logs/save-002/OLD" ]'
+check 'save: a failed AA DR export is not filed or called saved' '! ls "$LD"/aa-dr/* >/dev/null 2>&1 && grep -qE "AA DR +failed" "$DLOG"'
+rm -rf "$U"/logs-* "$U"/mx5dr-logs-* "$U/cmutune-logs/save-002" "$U/trial.savefail.dummy"; reset
+# 16i. REINSTALL never installs an older CMU TUNE than the car has
+echo 9.9.9 > "$F/data_persist/cmu-tune/installed-version"
+touch_run 0 2 1
+check 'reinstall with an older stick: CMU TUNE row says so, the car keeps its version' 'grep -q "9.9.9 (USB older)" "$DLOG" && [ "$(cat "$F/data_persist/cmu-tune/installed-version")" = 9.9.9 ]'
+cat "$U/cmutune/version.txt" > "$F/data_persist/cmu-tune/installed-version"; reset
+# 16j. a stick without the third-party packages never plans to add them
+mv "$U/third_party" "$F/tp.away"; dt_off
+touch_run 0 1
+check 'no packages on the stick: DRIVE TOUCH not on this USB, OK' 'grep -qE "DRIVE TOUCH +not on this USB +OK" "$DLOG" && grep -q "up to date" "$DLOG"'
+mv "$F/tp.away" "$U/third_party"; reset
+# 16k. TouchTune patched but could not request the restart: done, and we restart
+: > "$F/tt.norestart"; touch_run 1
+check 'touchtune without its restart: drive touch on, our restart' 'dt_is_on && restarted && ! grep -q "Stopped at" "$DLOG"'
+reset
 
 # 13. a second start while one runs leaves quietly; a left-over lock file does not block
 ( flock 8; sleep 30 ) 8> "$F/tmp/cmutune-touch.lock" & SPID=$!; sleep 1

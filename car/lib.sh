@@ -61,6 +61,19 @@ hard_reboot() {
     if [ -n "$ROOT" ]; then echo 'fixture: reboot skipped'; return 0; fi
     /sbin/reboot
 }
+# A detached watcher in its own session: /sbin/reboot if the unit is still up SAFE_REBOOT_WAIT s
+# from now. For an accepted SafeReboot, ours or one another installer (TouchTune) requested.
+# $1 = log file. 8 and 9 (touch screen lock, shared mount lock) are not held by the watcher.
+reboot_watch() {
+    # shellcheck disable=SC2016
+    rw_cmd='sleep "$1"; echo "reboot: still up $1 s after SafeReboot; /sbin/reboot" >> "$2"; sync
+        if [ -n "$3" ]; then echo "fixture: reboot skipped" >> "$2"; else /sbin/reboot; fi'
+    if command -v setsid > /dev/null 2>&1; then
+        setsid sh -c "$rw_cmd" cmutune-reboot-watch "$SAFE_REBOOT_WAIT" "${1:-/dev/null}" "$ROOT" < /dev/null > /dev/null 2>&1 8>&- 9>&- &
+    else
+        nohup sh -c "$rw_cmd" cmutune-reboot-watch "$SAFE_REBOOT_WAIT" "${1:-/dev/null}" "$ROOT" < /dev/null > /dev/null 2>&1 8>&- 9>&- &
+    fi
+}
 safe_reboot() {
     sr_log=${1:-/dev/null}; sr_bin=$ROOT/usr/bin/dbus-send; sr_out=$ROOT/tmp/cmutune.sr.$$
     sync
@@ -97,15 +110,7 @@ safe_reboot() {
     case "$sr_val" in
         100)
             echo "reboot: SafeReboot accepted; /sbin/reboot after $SAFE_REBOOT_WAIT s if still up"
-            # shellcheck disable=SC2016
-            sr_cmd='sleep "$1"; echo "reboot: still up $1 s after SafeReboot; /sbin/reboot" >> "$2"; sync
-                if [ -n "$3" ]; then echo "fixture: reboot skipped" >> "$2"; else /sbin/reboot; fi'
-            # 8 and 9 (touch screen lock, shared mount lock) are not held by the watcher
-            if command -v setsid > /dev/null 2>&1; then
-                setsid sh -c "$sr_cmd" cmutune-reboot-watch "$SAFE_REBOOT_WAIT" "$sr_log" "$ROOT" < /dev/null > /dev/null 2>&1 8>&- 9>&- &
-            else
-                nohup sh -c "$sr_cmd" cmutune-reboot-watch "$SAFE_REBOOT_WAIT" "$sr_log" "$ROOT" < /dev/null > /dev/null 2>&1 8>&- 9>&- &
-            fi
+            reboot_watch "$sr_log"
             return 0;;
         109) echo 'reboot: a shutdown is already under way (SafeReboot 109); nothing more'; return 0;;
         *) hard_reboot "SafeReboot refused ($sr_val)";;

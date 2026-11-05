@@ -34,7 +34,7 @@ def zbytes(files):
 
 
 UP = '$(S=${HOME%root};sh x).up'
-TT = {UP: b'entry', 'jci-autoupdate': b'', 'macos-usb-eject.sh': b'mac', 'LAUNCHER.NAME': b'n',
+TT = {UP: b'entry', 'jci-autoupdate': b'', 'macos-usb-eject.sh': b'mac', 'LAUNCHER.NAME': UP.encode() + b'\n',
       'LICENSE': b'GPL', 'NOTICE': b'notice', 'PAYLOAD.SHA256': b'sums', 'SOURCE.txt': b'src',
       'TOUCHTUNE.ID': b'id', 'VERSION': b'1.2.1\n', 'install-patches.sh': b'#!/bin/sh\n',
       'lib/touchtune-helpers.sh': b'h', 'patches/touch-while-driving.sh': b'p'}
@@ -49,11 +49,13 @@ def payloads(tt=None, oem=None):
 
 files = rb.stage_third_party(payloads())
 names = set(files)
-check('TouchTune kept whole (its payload check hashes its .up and jci-autoupdate), macOS helper left out',
-      'third_party/touchtune/' + UP in names and 'third_party/touchtune/jci-autoupdate' in names
-      and 'third_party/touchtune/macos-usb-eject.sh' not in names)
+check('TouchTune entry shipped as LAUNCHER.bin (no .up below the root), jci-autoupdate kept, macOS helper left out',
+      not any(n.endswith('.up') for n in names) and files['third_party/touchtune/LAUNCHER.bin'][0] == b'entry'
+      and 'third_party/touchtune/jci-autoupdate' in names and 'third_party/touchtune/macos-usb-eject.sh' not in names)
 tt = {k: v for k, v in TT.items() if k != UP}
 check('TouchTune without its .up: refused', raises(lambda: rb.stage_third_party(payloads(tt=tt)), 'exactly one .up'))
+tt = dict(TT, **{'LAUNCHER.NAME': b'other.up\n'})
+check('TouchTune .up name not the declared one: refused', raises(lambda: rb.stage_third_party(payloads(tt=tt)), 'differs from LAUNCHER.NAME'))
 check('TouchTune installer, helpers and license kept',
       {'third_party/touchtune/install-patches.sh', 'third_party/touchtune/lib/touchtune-helpers.sh',
        'third_party/touchtune/patches/touch-while-driving.sh', 'third_party/touchtune/LICENSE',

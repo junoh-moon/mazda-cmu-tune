@@ -1,9 +1,19 @@
 #!/bin/sh
 # Touch while driving (TouchTune), for the unified INSTALL (UNIFIED_RELEASE_KO.md section 5).
 #   sh drivetouch.sh status    prints one line: "drivetouch: on | off | unknown <why>"
-#   sh drivetouch.sh install   runs TouchTune's own installer from the stick (it verifies itself,
-#                              changes Common.js and two NVRAM keys, and on success requests the
-#                              SafeReboot; on failure it rolls back and does not restart)
+#   sh drivetouch.sh install   runs TouchTune's own installer; exit status:
+#     0  drive touch on and TouchTune's SafeReboot requested (the caller must not restart again,
+#        but watches that the restart happens)
+#     3  drive touch on, but TouchTune could not request the restart (the caller restarts)
+#     1  failed before or while changing; TouchTune rolled back, drive touch off
+#     4  failed and the state is not off (the caller must not call it undone)
+#
+# TouchTune verifies its own payload (PAYLOAD.SHA256), including its scanner entry whose name is
+# 253 characters. On a stick that name lives deep in a folder, which Windows cannot copy (path
+# limit 260), so the release keeps the entry's bytes as LAUNCHER.bin and this script rebuilds the
+# payload under /tmp (name from LAUNCHER.NAME) and runs it there. Its log is copied back to the
+# stick as third_party/touchtune/touchtune.log. The shared mount lock is held for the whole call,
+# so no other installer menu changes files while TouchTune runs (TouchTune itself does not know it).
 #
 # The state follows TouchTune 1.2.1's own rules (lib/touchtune-helpers.sh): on = Common.js is the
 # TouchTune file and both speed-restriction keys read "disable" (a key not created yet is the
@@ -14,7 +24,7 @@
 set -u
 HERE=$(CDPATH= cd -P -- "$(dirname -- "$0")" && pwd -P) || exit 1
 USB=$(dirname "$HERE")
-ROOT=${CMUTUNE_ROOT:-}
+. "$HERE/lib.sh"   # ROOT, lock_mounts / finish_mounts
 TT=${CMUTUNE_TOUCHTUNE_DIR:-$USB/third_party/touchtune}
 COMMON=$ROOT/jci/gui/common/js/Common.js
 KEYS=$ROOT/sys/class/nvram/nv-config/keys
@@ -43,16 +53,40 @@ dt_status() {
     esac
 }
 
+# The payload as TouchTune expects it, under /tmp: every file, and the entry named as declared.
+stage() {
+    for f in install-patches.sh LAUNCHER.NAME LAUNCHER.bin PAYLOAD.SHA256 TOUCHTUNE.ID VERSION jci-autoupdate \
+             lib/touchtune-helpers.sh patches/touch-while-driving.sh; do
+        [ -f "$TT/$f" ] || { echo "FAIL: TouchTune on this stick has no $f"; return 1; }
+    done
+    name=$(head -n 1 "$TT/LAUNCHER.NAME" | tr -d '\r')
+    case "$name" in *.up) ;; *) echo 'FAIL: TouchTune LAUNCHER.NAME is not an .up name'; return 1;; esac
+    W=$ROOT/tmp/cmutune-touchtune
+    rm -rf "$W" && mkdir -p "$W/lib" "$W/patches" || { echo 'FAIL: no scratch for TouchTune'; return 1; }
+    for f in install-patches.sh LAUNCHER.NAME PAYLOAD.SHA256 TOUCHTUNE.ID VERSION jci-autoupdate \
+             lib/touchtune-helpers.sh patches/touch-while-driving.sh LICENSE NOTICE SOURCE.txt; do
+        [ ! -f "$TT/$f" ] || cp "$TT/$f" "$W/$f" || { echo "FAIL: cannot stage $f"; return 1; }
+    done
+    cp "$TT/LAUNCHER.bin" "$W/$name" || { echo 'FAIL: cannot stage the TouchTune entry'; return 1; }
+}
+
 case "${1:-}" in
     status) echo "drivetouch: $(dt_status)";;
     install)
-        [ -f "$TT/install-patches.sh" ] || { echo 'FAIL: TouchTune is not on this stick'; exit 1; }
         case "$(dt_status)" in
             off) ;;
             *) echo "FAIL: drive touch is $(dt_status), not off"; exit 1;;
         esac
-        rc=0; sh "$TT/install-patches.sh" touch-while-driving || rc=$?
-        if [ "$rc" = 0 ] && [ "$(dt_status)" = on ]; then echo 'Drive touch on'
-        else echo "FAIL: TouchTune exit $rc, state $(dt_status) (see third_party/touchtune/touchtune.log)"; exit 1; fi;;
+        stage || exit 1
+        lock_mounts
+        tt_rc=0; sh "$W/install-patches.sh" touch-while-driving || tt_rc=$?   # not rc: finish_mounts sets rc
+        cp "$W/touchtune.log" "$TT/touchtune.log" 2>/dev/null || :
+        finish_mounts || :
+        st=$(dt_status)
+        echo "TouchTune exit $tt_rc, drive touch $st (log: third_party/touchtune/touchtune.log)"
+        if [ "$st" = on ] && [ "$tt_rc" = 0 ]; then echo 'Drive touch on'; exit 0; fi
+        if [ "$st" = on ]; then echo 'Drive touch on; restart not requested'; exit 3; fi
+        if [ "$st" = off ]; then echo 'FAIL: TouchTune did not finish; drive touch off'; exit 1; fi
+        echo "FAIL: TouchTune did not finish; drive touch $st"; exit 4;;
     *) echo 'usage: drivetouch.sh status | install' >&2; exit 2;;
 esac

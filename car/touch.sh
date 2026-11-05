@@ -273,63 +273,86 @@ archive_rollbacks() {
 #   when missing; its installer requests the one SafeReboot) -> otherwise our SafeReboot.
 # Order rule: AA TOUCH edits sm.conf, so CMU TUNE phase 1 is turned off first and on again after
 # (CMU TUNE refuses files another tool changed), and AA DR is registered after every sm change.
+# AA DR must be able to follow before anything changes (contract 1: the two never disagree); if
+# its step still fails, the sm changes of this run are taken back so it matches again.
 aa_state() { sh "$HERE/aatouch.sh" status 2>/dev/null | sed -n 's/^aatouch: //p'; }
 dt_state() { sh "$HERE/drivetouch.sh" status 2>/dev/null | sed -n 's/^drivetouch: //p'; }
+aa_on_stick() { [ -f "$USB/third_party/oem-aa-mod/libpatch-blmjciaapa.so" ]; }
+dt_on_stick() { [ -f "$USB/third_party/touchtune/install-patches.sh" ]; }
 row() { printf '%-12s %-18s %s\n' "$1" "$2" "$3"; }
 
-# Sets CT_DO, DR_DO, AT_DO, DT_DO (what INSTALL would do: add | update | repair | none | check),
-# ROWS (the first-screen table) and TODO (how many parts change). $1=reinstall forces CMU TUNE
-# and AA DR to be installed again.
+# Sets CT_DO, DR_DO (add | update | repair | register | none | block), AT_DO, DT_DO (add | none |
+# check), ROWS (the first-screen table), TODO (how many parts change) and BLOCK (why INSTALL
+# cannot run; empty when it can). $1=reinstall: CMU TUNE and AA DR again, never older than the car.
 plan() {
-    force=${1:-}
+    force=${1:-}; BLOCK=
     p1=$(state 'phase1    :'); uv=$(head -n 1 "$HERE/version.txt")
     iv=$(head -n 1 "$BASE/installed-version" 2>/dev/null)
     if [ "$p1" = off ]; then CT_DO=add; ct="not installed > $uv"
+    elif [ -n "$iv" ] && ver_lt "$uv" "$iv"; then CT_DO=none; ct="$iv (USB older)"
     elif [ -n "$force" ]; then CT_DO=update; ct="$iv again"
     elif [ -z "$iv" ] || ver_lt "$iv" "$uv"; then CT_DO=update; ct="${iv:-old} > $uv"
     else CT_DO=none; ct=$iv; fi
-    u=$(usb_version)
+    u=$(usb_version); DR_STOPPED=
     if ! mx5dr_present; then DR_DO=none; dr='not on this USB'
     elif ! mx5dr_installed; then DR_DO=add; dr="not installed > $u"
-    elif [ -n "$force" ]; then DR_DO=repair; dr="$(car_version) again"
     elif usb_newer; then DR_DO=update; dr="$(car_version) > $u"
-    elif [ ! -f "$REBASE" ]; then DR_DO=check; dr='too old, no update'
-    elif usb_older; then DR_DO=none; dr="$(car_version)"
+    elif [ ! -f "$REBASE" ]; then DR_DO=block; dr='too old'; BLOCK='AA DR on this car is too old for\nthis USB.'
+    elif usb_older; then DR_DO=none; dr="$(car_version) (USB older)"
     else
         reg_call --check
         case "$reg_rc:$reg_res" in
-            0:match|4:mismatch:*|1:unknown:unsupported_policy) DR_DO=none; dr=$(car_version);;
-            2:*|*:unknown:runtime_disabled) DR_DO=repair; dr="$(car_version) stopped";;
-            *) DR_DO=check; dr="not ready";;
+            0:match|1:unknown:unsupported_policy) DR_DO=none; dr=$(car_version);;
+            4:mismatch:*) DR_DO=register; dr="$(car_version) off";;
+            2:*|*:unknown:runtime_disabled) DR_STOPPED=$reg_res; DR_DO=block; dr="$(car_version) stopped"
+               BLOCK='AA DR stopped itself. SAVE LOGS,\nthen MORE, TOOLS, REINSTALL.';;
+            *) DR_DO=block; dr='not ready'; BLOCK="AA DR is not ready ($reg_res).";;
         esac
+        if [ -n "$force" ]; then   # REINSTALL: same version again; a stopped one too (logs first)
+            case "$DR_DO" in
+                none|register) DR_DO=repair; dr="$(car_version) again";;
+                block) [ -z "$DR_STOPPED" ] || { DR_DO=repair; dr="$(car_version) again"; BLOCK=; };;
+            esac
+        fi
     fi
-    case "$(aa_state)" in on) AT_DO=none; at=installed;; off) AT_DO=add; at='not installed';; *) AT_DO=check; at='partly installed';; esac
-    case "$(dt_state)" in on) DT_DO=none; dt=set;; off) DT_DO=add; dt='not set';; *) DT_DO=check; dt='changed by a tool';; esac
+    case "$(aa_state)" in
+        on) AT_DO=none; at=installed;;
+        off) if aa_on_stick; then AT_DO=add; at='not installed'; else AT_DO=none; at='not on this USB'; fi;;
+        *) AT_DO=check; at='partly installed';;
+    esac
+    case "$(dt_state)" in
+        on) DT_DO=none; dt=set;;
+        off) if dt_on_stick; then DT_DO=add; dt='not set'; else DT_DO=none; dt='not on this USB'; fi;;
+        *) DT_DO=check; dt='changed by a tool';;
+    esac
     TODO=0; ROWS=
     for c in "CMU TUNE|$ct|$CT_DO" "AA DR|$dr|$DR_DO" "AA TOUCH|$at|$AT_DO" "DRIVE TOUCH|$dt|$DT_DO"; do
         n=${c%%|*}; r=${c#*|}; t=${r%|*}; d=${r##*|}
         case "$d" in add) w=ADD; TODO=$((TODO + 1));; update) w=UPDATE; TODO=$((TODO + 1));;
-                     repair) w=REPAIR; TODO=$((TODO + 1));; check) w=CHECK;; *) w=OK;; esac
+                     repair|register) w=REPAIR; TODO=$((TODO + 1));; check|block) w=CHECK;; *) w=OK;; esac
         ROWS="$ROWS$(row "$n" "$t" "$w")\n"
     done
-    log_line "plan: CT=$CT_DO DR=$DR_DO AT=$AT_DO DT=$DT_DO todo=$TODO"
+    log_line "plan: CT=$CT_DO DR=$DR_DO AT=$AT_DO DT=$DT_DO todo=$TODO block=${BLOCK:+yes}"
 }
 
 STEPS=; STEP_N=0; STEP_M=0; DONE_LIST=
-step_begin() {   # $1 = label; the progress window lists done, current and coming steps
+lbl() { echo "$1" | tr '_' ' '; }
+step_begin() {   # $1 = step; the progress window lists done, current and coming steps
     STEP_N=$((STEP_N + 1)); cur=$1
     list=; for x in $STEPS; do
-        lbl=$(echo "$x" | tr '_' ' ')
-        case " $DONE_LIST " in *" $x "*) list="$list[x] $lbl\n";; *) if [ "$x" = "$cur" ]; then list="$list[>] $lbl\n"; else list="$list[ ] $lbl\n"; fi;; esac
+        case " $DONE_LIST " in *" $x "*) m=x;; *) if [ "$x" = "$cur" ]; then m='>'; else m=' '; fi;; esac
+        list="$list[$m] $(lbl "$x")\n"
     done
     show_progress "Installing $STEP_N of $STEP_M\n\n$list\nDo not remove the USB.\nDo not turn the car off."
 }
-step_done() { DONE_LIST="$DONE_LIST $1"; RESULT="$RESULT$(row "$(echo "$1" | tr '_' ' ')" done '')\n"; }
-step_fail() {   # $1 = label, $2 = what the screen says about it; then the failure screen
-    RESULT="$RESULT$(row "$(echo "$1" | tr '_' ' ')" "$2" '')\n"
+step_done() { DONE_LIST="$DONE_LIST $1"; RESULT="$RESULT$(row "$(lbl "$1")" done '')\n"; }
+# $1 = step, $2 = what happened to it; $3 = what happened to the steps before (optional line).
+# A part not put back fully leads to FIX (which takes CMU TUNE back to the original files).
+step_fail() {
+    RESULT="$RESULT$(row "$(lbl "$1")" "$2" '')\n"
     log_line "install: stopped at $1 ($2)"
     answer=0
-    ask_two "Stopped at: $(echo "$1" | tr '_' ' ')\n\n${RESULT}\nThe unit was not restarted.\nLogs: cmutune-touch-log.txt" CLOSE 'SAVE LOGS' || answer=$?
+    ask_two "Stopped at: $(lbl "$1")\n\n${RESULT}${3:+$3\n}The unit was not restarted.\nLogs: cmutune-touch-log.txt" CLOSE 'SAVE LOGS' || answer=$?
     [ "$answer" = 1 ] && do_save_all
 }
 
@@ -344,20 +367,43 @@ ct_apply() {
     [ "$(state 'phase1    :')" = on ] && [ "$ok3" = yes ]
 }
 # AA DR follows the sm files now in place: installed or updated from the stick (trial 1, which
-# registers), or just registered again when the files changed.
+# registers the current files), or just registered again. Success is judged by the contract
+# (installed.txt version= and rebaseline.sh --check), not by trial's wording.
 dr_apply() {
+    REG_WHY=
     case "$DR_DO" in
         add|update|repair) REG_TOUCHED=1
-            run_trial 1 0 && grep -q '^Installation finished' "$OUT" && [ -f "$REBASE" ] &&
-                [ "$(car_version)" = "$(usb_version)" ] || { REG_WHY=update_failed; return 1; }
-            reg_call --check; [ "$reg_rc:$reg_res" = 0:match ] || { REG_WHY=$reg_res; return 1; };;
+            run_trial 1 0
+            if [ -f "$REBASE" ] && [ "$(car_version)" = "$(usb_version)" ]; then reg_call --check
+            else reg_rc=x; reg_res=not_installed; fi
+            [ "$reg_rc:$reg_res" = 0:match ] || { REG_WHY=update_failed; FAILED_SUM=$(sm_sum); return 1; };;
+        register) mx5dr_rebaseline || return 1;;
         *) if [ "$(sm_sum)" != "$START_SUM" ]; then mx5dr_rebaseline || [ "$REG_WHY" = unsupported_policy ] || return 1; fi;;
     esac
     return 0
 }
+aa_ok() {   # the AA TOUCH script's last run ($OUT) finished; a read-only restore failure is noted
+    if grep -q "^RO-FAIL: $1" "$OUT"; then RO_FAILED=1; return 0; fi
+    grep -q "^$1" "$OUT"
+}
+
+# AA DR could not follow: take back this run's sm changes (CMU TUNE off, AA TOUCH out, CMU TUNE on
+# again if it was on) so the files are again those AA DR is registered for. Prints a short line.
+undo_sm_changes() {
+    u_ok=yes
+    if [ "$CT_RAN" = yes ] || [ "$AT_RAN" = yes ]; then to_original >/dev/null; [ $? = 1 ] && u_ok=no; fi
+    if [ "$AT_RAN" = yes ]; then
+        sh "$HERE/aatouch.sh" remove > "$OUT" 2>&1; log_block 'aatouch remove' "$OUT"
+        aa_ok 'AA touch off' || u_ok=no
+    fi
+    if [ "$ct_was" = on ] && [ "$(state 'phase1    :')" != on ]; then ct_apply || u_ok=no; fi
+    reg_call --check
+    if [ "$u_ok" = yes ] && { [ "$reg_rc" = 0 ] || [ "$reg_rc" = 1 ]; }; then echo 'Earlier steps were put back.'
+    else echo 'Earlier steps could not all be put\nback. Use MORE, TOOLS, REINSTALL.'; fi
+}
 
 do_all() {   # $1 = reinstall (TOOLS) or empty (INSTALL)
-    RESULT=; DONE_LIST=; STEP_N=0
+    RESULT=; DONE_LIST=; STEP_N=0; CT_RAN=no; AT_RAN=no
     ct_was=$p1   # to_original below sets p1; this keeps what the car had when INSTALL was pressed
     STEPS=
     [ "$AT_DO" = add ] && STEPS="$STEPS AA_TOUCH"
@@ -367,37 +413,56 @@ do_all() {   # $1 = reinstall (TOOLS) or empty (INSTALL)
     STEP_M=$(echo $STEPS | wc -w)
     if [ "$AT_DO" = add ]; then
         step_begin AA_TOUCH
+        # everything AA TOUCH would refuse is checked before CMU TUNE is turned off for it
+        sh "$HERE/aatouch.sh" check > "$OUT" 2>&1; log_block 'aatouch check' "$OUT"
+        if ! grep -q '^AA touch can be added' "$OUT"; then step_fail AA_TOUCH 'cannot be added'; return 0; fi
         if [ "$ct_was" = on ]; then   # CMU TUNE refuses sm files another tool changed: off first
             to_original; tr=$?
-            if [ "$tr" = 1 ]; then step_fail AA_TOUCH 'CMU TUNE not off'; return 0; fi
+            if [ "$tr" = 1 ]; then step_fail AA_TOUCH 'not started' 'CMU TUNE could not be turned off\nfor it. Use FIX.'; do_fix; return 0; fi
         fi
         sh "$HERE/aatouch.sh" install > "$OUT" 2>&1; log_block 'aatouch install' "$OUT"
-        if ! grep -q '^AA touch on' "$OUT"; then
+        if ! aa_ok 'AA touch on'; then
             # back to how the car was: CMU TUNE on again if it was, AA DR following the files
-            if [ "$ct_was" = on ]; then ct_apply || log_line 'aatouch failed: CMU TUNE could not be put back'; fi
-            mx5dr_align || :
-            step_fail AA_TOUCH 'failed, undone'; return 0
+            back=yes
+            grep -q 'UNDO FAILED' "$OUT" && back=no
+            if [ "$ct_was" = on ]; then ct_apply || back=no; fi
+            mx5dr_align || back=no
+            if [ "$back" = yes ]; then step_fail AA_TOUCH 'failed, undone'
+            else step_fail AA_TOUCH 'failed' 'Not everything could be put back.\nUse MORE, TOOLS, REINSTALL.'; fi
+            return 0
         fi
-        step_done AA_TOUCH
+        AT_RAN=yes; step_done AA_TOUCH
     fi
     case " $STEPS " in *' CMU_TUNE '*)
         step_begin CMU_TUNE
+        CT_RAN=yes
         if ! ct_apply; then
-            to_original; mx5dr_align || :
-            step_fail CMU_TUNE 'failed, removed'; return 0
+            to_original; tr=$?; mx5dr_align || :
+            if [ "$tr" = 1 ]; then step_fail CMU_TUNE 'failed' 'CMU TUNE files are mixed. Use FIX.'; do_fix
+            else step_fail CMU_TUNE 'failed, removed'; fi
+            return 0
         fi
         step_done CMU_TUNE;;
     esac
     step_begin AA_DR
-    if ! dr_apply; then step_fail AA_DR "failed ($REG_WHY)"; return 0; fi
+    if ! dr_apply; then
+        why=$REG_WHY; back=$(undo_sm_changes)
+        step_fail AA_DR "failed (${why:-unknown})" "$back"; return 0
+    fi
     step_done AA_DR
     if [ "$DT_DO" = add ]; then
         step_begin DRIVE_TOUCH
-        sh "$HERE/drivetouch.sh" install > "$OUT" 2>&1; dt_rc=$?
+        dt_rc=0; sh "$HERE/drivetouch.sh" install > "$OUT" 2>&1 || dt_rc=$?
         log_block "drivetouch install exit=$dt_rc" "$OUT"
-        if [ "$dt_rc" != 0 ]; then step_fail DRIVE_TOUCH 'failed, undone'; return 0; fi
-        # TouchTune requested the SafeReboot itself: nothing else may restart the unit
-        RESTARTED=1; show_progress 'Done. Restarting...'
+        case "$dt_rc" in
+            0)  # TouchTune's SafeReboot was accepted: no second request, but watch that it happens
+                RESTARTED=1; show_progress 'Done. Restarting...'
+                log_line 'touchtune: it requested the restart; watcher armed'
+                reboot_watch "$LOG"; return 0;;
+            3)  step_done DRIVE_TOUCH; show_progress 'Done. Restarting...'; do_restart; return 0;;
+            1)  step_fail DRIVE_TOUCH 'failed, undone' 'The parts above are installed and\nstart with the next restart.';;
+            *)  step_fail DRIVE_TOUCH 'failed' 'Its state is unknown. SAVE LOGS and\nsend them.';;
+        esac
         return 0
     fi
     show_progress 'Done. Restarting...'
@@ -413,7 +478,11 @@ do_remove() {
     to_original; rc=$?
     if [ "$rc" = 1 ]; then do_fix; return 0; fi
     if mx5dr_installed && mx5dr_present; then
-        run_trial 4 || { note "CMU TUNE was removed.\nAA DR could not be removed.\n\nLogs: cmutune-touch-log.txt"; return 0; }
+        run_trial 4 || :   # its menu 4 ends with exit 0 whatever happened: judged by installed.txt
+        if mx5dr_installed; then
+            note "CMU TUNE was removed.\nAA DR could not be removed.\n\nLogs: cmutune-touch-log.txt"
+            show_progress 'Restarting...'; do_restart; return 0
+        fi
     fi
     show_progress 'Removed. Restarting...'
     do_restart
@@ -456,6 +525,9 @@ boot_logged() {   # this boot's profiler file is published
 # Only a running profiler counts, so a profiler turned on this boot never makes anyone wait.
 boot_log_pending() { ls "$ROOT"/tmp/cmutune-profile.* >/dev/null 2>&1 && ! boot_logged; }
 
+# stdin lines that are not lines of $1 (what a save made: the names after minus those before)
+not_in() { awk -v b="$1" 'BEGIN { n = split(b, a, "\n"); for (i = 1; i <= n; i++) seen[a[i]] = 1 } !($0 in seen)'; }
+
 # SAVE LOGS: CMU TUNE (menu 5) and AA DR (trial 3) into one folder logs-<date>/ on the USB.
 # AA DR's export stops it for this drive (its own rule), so a RESTART is offered after.
 do_save_all() {
@@ -470,17 +542,20 @@ do_save_all() {
     mkdir -p "$dir" || { note 'Saving logs did not finish:\nthe USB is not writable.'; return 0; }
     ct=failed; dr=skipped; dr_ran=0
     show_progress 'Saving logs...\n\nCMU TUNE  saving\nAA DR     waiting'
+    before=$(ls -d "$USB"/cmutune-logs/save-* 2>/dev/null)
     if run_menu 5 && grep -q 'Copied [0-9]* logs to USB' "$OUT"; then
-        last=$(ls -d "$USB"/cmutune-logs/save-* 2>/dev/null | tail -n 1)
-        if [ -n "$last" ] && mv "$last" "$dir/cmu-tune"; then ct=saved; fi
+        # the one folder this save made (menu 5 takes the first free number, not the highest)
+        new=$(ls -d "$USB"/cmutune-logs/save-* 2>/dev/null | not_in "$before")
+        if [ -n "$new" ] && [ "$(echo "$new" | wc -l)" = 1 ] && mv "$new" "$dir/cmu-tune"; then ct=saved; fi
     fi
     if mx5dr_installed && mx5dr_present; then
         show_progress "Saving logs...\n\nCMU TUNE  $ct\nAA DR     saving"
         dr=failed; dr_ran=1
-        if run_trial 3; then
-            last=$(ls -t "$USB"/mx5dr-logs-*.tar* 2>/dev/null | grep -v '\.sha256$' | head -n 1)
-            if [ -n "$last" ] && mkdir -p "$dir/aa-dr" && mv "$last" "$dir/aa-dr/" && { [ ! -f "$last.sha256" ] || mv "$last.sha256" "$dir/aa-dr/"; }; then dr=saved; fi
-        fi
+        before=$(ls "$USB"/mx5dr-logs-* 2>/dev/null)
+        run_trial 3 || :   # its menu 3 ends with exit 0: judged by the finished archive it left
+        new=$(ls "$USB"/mx5dr-logs-*.tar* 2>/dev/null | grep -v -e '\.sha256$' -e '\.partial' | not_in "$before")
+        if [ -n "$new" ] && [ "$(echo "$new" | wc -l)" = 1 ] && [ -f "$new.sha256" ] &&
+           mkdir -p "$dir/aa-dr" && mv "$new" "$new.sha256" "$dir/aa-dr/"; then dr=saved; fi
     fi
     sync
     log_line "save: $dir cmu-tune=$ct aa-dr=$dr"
@@ -508,10 +583,16 @@ do_more() {
 }
 
 do_tools() {   # return 1 = BACK to More
-    ask_three 'Tools\n\nREINSTALL installs CMU TUNE and\nAA DR again, even when current.' BACK REINSTALL REMOVE || :
+    ask_three 'Tools\n\nREINSTALL installs CMU TUNE and\nAA DR again (never older than the\ncar), and adds what is missing.' BACK REINSTALL REMOVE || :
     case "$answer" in
         0) return 1;;
-        1) [ "$p1" = on ] || [ "$p1" = off ] || return 0; plan reinstall; do_all reinstall;;
+        1) [ "$p1" = on ] || [ "$p1" = off ] || return 0
+           plan reinstall
+           if [ -n "$DR_STOPPED" ]; then   # its trip records go to the USB before it is armed again
+               show_progress 'Saving AA DR logs first...'
+               run_trial 3 || :
+           fi
+           do_all reinstall;;
         2) do_remove;;
     esac
     return 0
@@ -574,6 +655,7 @@ main_menu() {
     while [ "$rounds" -lt 5 ]; do   # BACK from MORE returns here; bounded in case dialogs fail
         rounds=$((rounds + 1))
         plan
+        if [ -n "$BLOCK" ]; then cannot "$BLOCK"; return 0; fi
         head="MAZDA CMU TUNE  v$(head -n 1 "$HERE/release.txt" 2>/dev/null || head -n 1 "$HERE/version.txt")\n\n$ROWS\n"
         answer=0
         if [ "$TODO" -gt 0 ]; then

@@ -47,10 +47,10 @@ ZIP의 레시피에 순정 코드 몇 줄이 들어 있으므로, 공개 여부�
    ```
    결과: ZIP, `.sha256`, `RELEASE_NOTES.md` 초안(구성요소 버전, 외부 패키지 고정값, 구성요소별 변경).
 6. **확인**
-   - ZIP을 빈 폴더에 풉니다. 루트의 `.up`이 1개인지 확인합니다(`third_party/touchtune/` 안의 것은 TouchTune 자체 검증용).
+   - ZIP을 빈 폴더에 풉니다. `.up`이 루트에 1개만 있는지 확인합니다. TouchTune의 진입 파일은 `third_party/touchtune/LAUNCHER.bin`으로 들어 있고, 차에서 `car/drivetouch.sh`가 `/tmp` 사본에 원래 이름으로 되살려 실행합니다(이름이 253자라 USB 깊은 경로에 두면 Windows에서 복사되지 않음).
    - `cmutune/`에 순정 파일이 없는지 확인합니다(레시피와 스크립트만).
    - mazda-aa-dr의 `verify_bundle_manifest`가 일반 sh와 busybox sh에서 통과하는지 확인합니다.
-   - TouchTune의 `mzd_verify_payload`가 `third_party/touchtune/`에서 통과하는지 확인합니다.
+   - `third_party/touchtune/`을 복사해 `LAUNCHER.bin`을 `LAUNCHER.NAME`의 이름으로 바꾼 뒤 TouchTune의 `mzd_verify_payload`가 통과하는지 확인합니다.
 7. **릴리즈**
    - `gh release create vX.Y.Z -R junoh-moon/mazda-cmu-tune --prerelease`로 ZIP과 `.sha256`을 올립니다. 실차에서 확인하기 전까지는 시험판입니다.
    - 노트는 5단계 초안에 게이트 결과를 채워 씁니다.

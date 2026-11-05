@@ -36,12 +36,13 @@ THIRD_PARTY = [
          url='https://raw.githubusercontent.com/VitaliyKurokhtin/oem-aa-mod/0.9.1/LICENSE',
          sha256='d8de517917a591daa447d6be28ffb2fac866703e4feb65e86221be9a22d3033a'),
 ]
-# TouchTune is kept whole except a macOS helper with no use on the car: its own payload check
-# (PAYLOAD.SHA256) hashes its scanner entry (.up) and empty jci-autoupdate, so both stay in its
-# folder. That .up can never start anything there: it looks for TOUCHTUNE.ID at the USB root,
-# and the root carries only CMUTUNE.ID.
+# TouchTune is kept whole except a macOS helper with no use on the car. Its payload check
+# (PAYLOAD.SHA256) hashes its scanner entry (.up) and empty jci-autoupdate, so both are shipped.
+# The entry's name is 253 characters: under third_party/touchtune/ on a Windows-copied stick that
+# exceeds the 260-character path limit, so its bytes ship as LAUNCHER.bin and car/drivetouch.sh
+# restores the declared name (LAUNCHER.NAME) in a /tmp copy before running TouchTune.
 TOUCHTUNE_SKIP = re.compile(r'^macos-usb-eject\.sh$')
-TOUCHTUNE_ENTRY_DIR = 'third_party/touchtune/'
+TOUCHTUNE_ENTRY = 'LAUNCHER.bin'
 OEM_AA_MOD_KEEP = ('libpatch-blmjciaapa.so', 'libpatch-svcjcinavi.so', 'libpatch-aap_service.so',
                    'resources/libpatch.conf', 'resources/aap_system_attributes.xml',
                    'resources/aap_system_attributes_UCP.xml')
@@ -82,19 +83,22 @@ def stage_third_party(payloads):
     files = {}
     with zipfile.ZipFile(io.BytesIO(payloads['touchtune'])) as z:
         names = [n for n in z.namelist() if not n.endswith('/')]
+        entries = [n for n in names if n.endswith('.up')]
+        if len(entries) != 1 or 'LAUNCHER.NAME' not in names:
+            raise SystemExit('TouchTune archive must carry exactly one .up entry and LAUNCHER.NAME')
+        if z.read('LAUNCHER.NAME').decode().strip() != entries[0]:
+            raise SystemExit('TouchTune .up name differs from LAUNCHER.NAME')
         for n in names:
             if TOUCHTUNE_SKIP.search(n):
                 continue
             if '/' in n and not n.startswith(('lib/', 'patches/')):
                 raise SystemExit(f'unexpected TouchTune path {n!r}: check the pin')
-            mode = 0o755 if n.endswith('.sh') else 0o644
-            files['third_party/touchtune/' + n] = (z.read(n), mode)
+            arc = TOUCHTUNE_ENTRY if n == entries[0] else n
+            files['third_party/touchtune/' + arc] = (z.read(n), 0o755 if n.endswith('.sh') else 0o644)
     for need in ('install-patches.sh', 'LICENSE', 'NOTICE', 'SOURCE.txt', 'PAYLOAD.SHA256', 'TOUCHTUNE.ID',
                  'LAUNCHER.NAME', 'jci-autoupdate'):
         if 'third_party/touchtune/' + need not in files:
             raise SystemExit(f'TouchTune archive has no {need}')
-    if sum(n.endswith('.up') for n in files) != 1:
-        raise SystemExit('TouchTune archive must carry exactly one .up entry')
     files['third_party/touchtune/BUNDLED.txt'] = (source_note(by_name['touchtune']).encode(), 0o644)
     item = by_name['oem-aa-mod']
     top = f"oem-aa-mod-{item['version']}/"
@@ -152,12 +156,24 @@ def aadr_base(prev, mx5dr_version):
     return tag
 
 
-def notes(version, prev, cmutune_version, mx5dr_version, mx5dr_line, payload_items, zip_name, zip_sha):
+# cmu-tune inputs that reach the car (the package build reads them); a change here needs a new
+# tools/build_package.py VERSION, or cars that have the same version keep the old code.
+CMUTUNE_SHIPPED = ('car', 'meters', 'patches', 'profiles', 'tools/build_package.py', 'tools/make_recipes.py',
+                   'tools/sm_optimize.py', 'tools/make_entry.py', 'FIELD_PHASE1_KO.md')
+
+
+def cmutune_version_at(rev):
+    m = re.search(r"^VERSION = '([^']+)'", git('show', f'{rev}:tools/build_package.py'), re.M)
+    return m.group(1) if m else None
+
+
+def notes(version, prev, cmutune_version, mx5dr_version, mx5dr_line, payload_items, zip_name, zip_sha, commit, dirty):
     third = '\n'.join(f"| {p['name']} | {p['version']} | {p['license']} | `{p['sha256']}` |"
                       for p in payload_items if p['name'] != 'oem-aa-mod-license')
     return f"""# mazda-cmu-tune v{version} (draft)
 
 ZIP `{zip_name}` sha256 `{zip_sha}`
+Built from commit `{commit}`{' **with uncommitted changes (development build, not releasable)**' if dirty else ''}.
 
 ## Components
 
@@ -210,6 +226,11 @@ def main():
     prev = a.prev_tag or previous_tag(a.version)
     if prev is None:
         raise SystemExit('no previous release tag; pass --prev-tag')
+    if git('diff', '--name-only', prev, 'HEAD', '--', *CMUTUNE_SHIPPED).strip() and \
+            cmutune_version == cmutune_version_at(prev):
+        raise SystemExit(f'CMU TUNE inputs changed since {prev} but tools/build_package.py VERSION is still '
+                         f'{cmutune_version}: cars on that version would keep the old code')
+    commit = git('rev-parse', 'HEAD').strip()
 
     payloads = {p['name']: fetch(p, a.cache) for p in THIRD_PARTY}
     extra = stage_third_party(payloads)
@@ -218,6 +239,7 @@ def main():
     zip_path = os.path.join(a.out, ZIP_NAME.format(a.version))
     with tempfile.TemporaryDirectory() as tmp:
         tree = os.path.join(tmp, 'extra')
+        extra['cmutune/release.txt'] = (f'{a.version}\n'.encode(), 0o644)   # the first screen's title
         for arc, (data, mode) in extra.items():
             p = os.path.join(tree, arc)
             os.makedirs(os.path.dirname(p), exist_ok=True)
@@ -239,7 +261,7 @@ def main():
     zip_sha = open(zip_path + '.sha256').read().split()[0]
     with open(os.path.join(a.out, 'RELEASE_NOTES.md'), 'w') as f:
         f.write(notes(a.version, prev, cmutune_version, mx5dr_version, mx5dr_line, THIRD_PARTY,
-                      os.path.basename(zip_path), zip_sha))
+                      os.path.basename(zip_path), zip_sha, commit, bool(dirty)))
     print(f'{zip_path}\nsha256 {zip_sha}\nnotes {os.path.join(a.out, "RELEASE_NOTES.md")} (previous {prev})')
 
 

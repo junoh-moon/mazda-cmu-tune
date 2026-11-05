@@ -110,7 +110,8 @@ aa_install() {
     for f in $SMS $XMLS; do eval "was_$(basename "$f" | tr '.-' '__')=$(md5 "$ROOT$f")"; done
     root_rw
     RUN=$BK/run-$(date +%Y%m%d%H%M%S 2>/dev/null)-$$
-    mkdir -p "$RUN" || give_up 'cannot create the backup folder'
+    n=0; while [ -e "$RUN" ]; do n=$((n + 1)); RUN=$BK/run-$(date +%Y%m%d%H%M%S 2>/dev/null)-$$-$n; done
+    mkdir -p "$BK" && mkdir "$RUN" || give_up 'cannot create the backup folder'
     : > "$RUN/written.md5"
     # 1. the libraries and config (nothing loads them before sm.conf names them)
     mkdir -p "$ROOT$DEST" || give_up "cannot create $DEST"
@@ -135,6 +136,8 @@ aa_install() {
     done
     rm -rf "$tmp"
     [ "$(aa_status)" = on ] || give_up 'AA touch not on after the write'
+    # the install "remove" takes back: named here, not found by sorting (the clock can reset)
+    echo "$RUN" > "$BK/last.tmp" && mv -f "$BK/last.tmp" "$BK/last" || give_up 'cannot record the install'
     sync
     finish_mounts || { echo "RO-FAIL: AA touch on"; exit 0; }
     echo 'AA touch on'
@@ -143,7 +146,8 @@ aa_install() {
 # Take back the newest install: only when every file it wrote still has the bytes it wrote.
 aa_remove() {
     lock_mounts
-    RUN=$(ls -d "$BK"/run-* 2>/dev/null | tail -n 1)
+    RUN=$(cat "$BK/last" 2>/dev/null)
+    case "$RUN" in "$BK"/run-*) ;; *) RUN=;; esac
     [ -n "$RUN" ] && [ -s "$RUN/written.md5" ] || { finish_mounts; echo 'FAIL: no AA touch install to take back'; exit 1; }
     while read -r w p; do
         [ "$(md5 "$ROOT$p")" = "$w" ] || { finish_mounts; echo "FAIL: $p changed since AA touch was added"; exit 1; }
@@ -152,7 +156,7 @@ aa_remove() {
     UNDO=; while read -r w p; do case "$p" in "$DEST"/*) UNDO="d:$p $UNDO";; *) UNDO="f:$p $UNDO";; esac; done < "$RUN/written.md5"
     out=$(undo); echo "$out"
     if echo "$out" | grep -q 'UNDO FAILED'; then finish_mounts; echo 'FAIL: AA touch not fully taken back'; exit 1; fi
-    mv -f "$RUN" "$RUN.removed" 2>/dev/null || :
+    rm -f "$BK/last"; mv -f "$RUN" "$RUN.removed" 2>/dev/null || :
     sync
     finish_mounts || { echo "RO-FAIL: AA touch off"; exit 0; }
     echo 'AA touch off'

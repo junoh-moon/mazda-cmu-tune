@@ -60,6 +60,7 @@ if [ "\${1:-}" = --check ]; then
     tripped) echo result=tripped:reset_reports; exit 2;;
     runtime) echo result=unknown:runtime_disabled; exit 1;;
     policy) echo result=unknown:unsupported_policy; exit 1;;
+    pending) echo result=unknown:pending; exit 1;;
   esac
   [ "\$(sum)" = "\$(cat "$F/pin")" ] && { echo result=match; exit 0; }
   echo result=mismatch:baseline_edited:sm.conf; exit 4
@@ -133,6 +134,7 @@ cat > "$TTD/install-patches.sh" <<EOF
 echo "\$*" >> "$F/tt.calls"
 here=\$(dirname "\$0"); [ -f "\$here/\$(cat "\$here/LAUNCHER.NAME")" ] && echo staged-entry >> "$F/tt.calls"
 [ -f "$F/tt.fail" ] && exit 1
+[ -f "$F/tt.failkey" ] && { echo disable > "$F/sys/class/nvram/nv-config/keys/bus_bcm_speed_restriction"; exit 1; }
 cp "$F/Common.patched.js" "$F/jci/gui/common/js/Common.js"
 echo disable > "$F/sys/class/nvram/nv-config/keys/lvds_speed_restriction"
 echo disable > "$F/sys/class/nvram/nv-config/keys/bus_bcm_speed_restriction"
@@ -153,7 +155,7 @@ calls() { cat "$F/trial.calls" 2>/dev/null | tr '\n' '|'; }
 regs() { n=$(grep -c "^R" "$F/reb.calls" 2>/dev/null); echo "${n:-0}"; }
 pin_ok() { [ "$(cat "$F/jci/sm/sm.conf" "$F/jci/sm/sm_WCP.conf" | md5sum | cut -d' ' -f1)" = "$(cat "$F/pin")" ]; }
 repin() { cat "$F/jci/sm/sm.conf" "$F/jci/sm/sm_WCP.conf" | md5sum | cut -d' ' -f1 > "$F/pin"; }
-reset() { rm -f "$F/trial.calls" "$F/trial.calls.kind" "$F/reb.calls" "$F/reb.mode" "$F/reb.fail1" "$F/tt.calls" "$F/tt.fail" "$F/tt.norestart" "$F/trial.fail" "$F/trial.rmfail" "$F/trial.savefail"; }
+reset() { rm -f "$F/trial.calls" "$F/trial.calls.kind" "$F/reb.calls" "$F/reb.mode" "$F/reb.fail1" "$F/tt.calls" "$F/tt.fail" "$F/tt.norestart" "$F/tt.failkey" "$F/trial.fail" "$F/trial.rmfail" "$F/trial.savefail"; }
 sm_is() { [ "$(m5 "$F/jci/sm/sm.conf")" = "$1" ]; }
 P1_SM=$(want /jci/sm/sm.conf)
 left() { [ ! -s "$ANS" ]; }
@@ -338,6 +340,34 @@ mv "$F/tp.away" "$U/third_party"; reset
 : > "$F/tt.norestart"; touch_run 1
 check 'touchtune without its restart: drive touch on, our restart' 'dt_is_on && restarted && ! grep -q "Stopped at" "$DLOG"'
 reset
+
+# 17. findings of review round 2 (codex)
+# 17a. a stopped AA DR is not armed again by a newer AA DR on the stick either
+echo 1.0.9 > "$U/bundle-version"; echo tripped > "$F/reb.mode"
+touch_run 0 1
+check 'stopped aa dr, newer on the stick: screen C, not updated' 'grep -q "stopped itself" "$DLOG" && [ ! -f "$F/trial.calls" ] && [ "$(car_v)" != 1.0.9 ]'
+reset
+# 17b. REINSTALL of a stopped AA DR when its logs cannot be saved: nothing changes
+echo tripped > "$F/reb.mode"; : > "$F/trial.savefail"
+touch_run 0 2 1
+check 'stopped aa dr, logs not saved: not installed again, nothing changed' 'grep -q "could not be saved" "$DLOG" && [ "$(kinds)" = "3 |" ] && [ "$(car_v)" != 1.0.9 ] && ! restarted'
+rm -rf "$U"/logs-* "$U"/mx5dr-logs-*; echo "$(car_v)" > "$U/bundle-version"; reset
+# 17c. REINSTALL while AA DR is not ready (not stopped): screen C, nothing runs
+echo pending > "$F/reb.mode"
+touch_run 0 2 1 0 1
+check 'reinstall, aa dr not ready: screen C, nothing ran' 'grep -q "not ready" "$DLOG" && grep -q "Cannot install" "$DLOG" && [ ! -f "$F/trial.calls" ] && ! restarted'
+reset
+# 17d. AA TOUCH missing while the car has a newer CMU TUNE than the stick: not added (no downgrade)
+ct_stock_on; echo 9.9.9 > "$F/data_persist/cmu-tune/installed-version"; CT_STOCK=$(m5 "$F/jci/sm/sm.conf")
+touch_run 0 1
+check 'newer cmu tune on the car: AA TOUCH needs a newer USB, CMU TUNE untouched' 'grep -qE "AA TOUCH +needs newer USB +CHECK" "$DLOG" && sm_is "$CT_STOCK" && [ "$(cat "$F/data_persist/cmu-tune/installed-version")" = 9.9.9 ] && ! grep -q "^== menu 4" "$LOG_U"'
+cat "$U/cmutune/version.txt" > "$F/data_persist/cmu-tune/installed-version"; reset
+touch_run 1; reset   # AA TOUCH added for the next checks
+# 17e. TouchTune changes a key and cannot put it back: not called undone
+dt_off; : > "$F/tt.failkey"
+touch_run 1 0
+check 'touchtune leaves a key changed: reported as unknown, not undone' 'grep -q "Stopped at: DRIVE TOUCH" "$DLOG" && grep -q "state is unknown" "$DLOG" && ! grep -q "failed, undone" "$DLOG"'
+reset; dt_on
 
 # 13. a second start while one runs leaves quietly; a left-over lock file does not block
 ( flock 8; sleep 30 ) 8> "$F/tmp/cmutune-touch.lock" & SPID=$!; sleep 1

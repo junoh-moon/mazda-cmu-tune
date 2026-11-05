@@ -52,6 +52,12 @@ run install >/dev/null; echo "<!-- later -->" >> "$F/jci/sm/sm.conf"
 out=$(run remove)
 check 'remove after another change: refused, nothing taken back' 'echo "$out" | grep -q "changed since AA touch was added" && [ -f "$D/libpatch-blmjciaapa.so" ]'
 
+# remove takes back the install it recorded, even when another run folder sorts after it (clock reset)
+fresh; run install >/dev/null
+mkdir -p "$BK/run-99999999999999-1"; echo "0 /jci/sm/sm.conf" > "$BK/run-99999999999999-1/written.md5"
+out=$(run remove)
+check 'remove follows the recorded install, not the newest name' 'echo "$out" | grep -q "^AA touch off$" && [ "$(m5 "$F/jci/sm/sm.conf")" = "$STOCK_SM" ]'
+
 # a retry after another tool changed the files: a failure puts back what this run saw, not an older backup
 fresh; run install >/dev/null; run remove >/dev/null
 echo "<!-- other tool -->" >> "$F/etc/aap_system_attributes.xml"; OTHER_XML=$(m5 "$F/etc/aap_system_attributes.xml")

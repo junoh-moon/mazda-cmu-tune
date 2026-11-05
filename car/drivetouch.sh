@@ -78,6 +78,8 @@ case "${1:-}" in
             *) echo "FAIL: drive touch is $(dt_status), not off"; exit 1;;
         esac
         stage || exit 1
+        # what TouchTune starts from: "undone" later means all three are back to exactly this
+        entry_sha=$(sha "$COMMON"); entry_bus=$(key bus_bcm_speed_restriction); entry_lvds=$(key lvds_speed_restriction)
         lock_mounts
         tt_rc=0; sh "$W/install-patches.sh" touch-while-driving || tt_rc=$?   # not rc: finish_mounts sets rc
         cp "$W/touchtune.log" "$TT/touchtune.log" 2>/dev/null || :
@@ -86,7 +88,10 @@ case "${1:-}" in
         echo "TouchTune exit $tt_rc, drive touch $st (log: third_party/touchtune/touchtune.log)"
         if [ "$st" = on ] && [ "$tt_rc" = 0 ]; then echo 'Drive touch on'; exit 0; fi
         if [ "$st" = on ]; then echo 'Drive touch on; restart not requested'; exit 3; fi
-        if [ "$st" = off ]; then echo 'FAIL: TouchTune did not finish; drive touch off'; exit 1; fi
+        if [ "$(sha "$COMMON")" = "$entry_sha" ] && [ "$(key bus_bcm_speed_restriction)" = "$entry_bus" ] &&
+           [ "$(key lvds_speed_restriction)" = "$entry_lvds" ]; then
+            echo 'FAIL: TouchTune did not finish; Common.js and both keys are as before'; exit 1
+        fi
         echo "FAIL: TouchTune did not finish; drive touch $st"; exit 4;;
     *) echo 'usage: drivetouch.sh status | install' >&2; exit 2;;
 esac

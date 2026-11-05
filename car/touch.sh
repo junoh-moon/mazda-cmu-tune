@@ -467,10 +467,18 @@ step_fail() {
     [ "$mixed" = no ] || what="$what\nCMU TUNE files are mixed: use FIX."
     answer=0
     paused=
-    [ "${DR_EXPORTED:-no}" != yes ] || paused='AA DR is paused since its logs were\nsaved; a restart turns it back on.\n'
+    # saving the logs paused AA DR; a restart brings it back only for a copy that was running (one
+    # whose state could not be read: legacy, one-boot) and is still installed. A stopped or not-ready
+    # one stays off after a restart too, and REINSTALL is how it comes back.
+    if [ "${DR_EXPORTED:-no}" = yes ] && mx5dr_installed && ! mx5dr_pending; then
+        case "$DR_STOPPED" in
+            legacy|policy) paused='AA DR is paused since its logs were\nsaved; a restart turns it back on.\n';;
+            *) paused=; what="$what\nAA DR stays off: use REINSTALL.";;
+        esac
+    fi
     ask_two "Stopped at: $(lbl "$1") ($2)\n\n$what\n${paused}The unit was not restarted.\nLogs: cmutune-touch-log.txt" CLOSE 'SAVE LOGS' || answer=$?
-    [ "$answer" = 1 ] && do_save_all
-    if [ -n "$paused" ] && [ "$mixed" = no ] && [ "$RESTARTED" = 0 ]; then
+    saved=no; [ "$answer" = 1 ] && { do_save_all; saved=yes; }   # SAVE LOGS asks about a restart itself
+    if [ -n "$paused" ] && [ "$saved" = no ] && [ "$mixed" = no ] && [ "$RESTARTED" = 0 ]; then
         answer=0
         ask_two 'AA DR is paused for this drive.\nRestart now to turn it back on?' LATER RESTART || answer=$?
         [ "$answer" = 1 ] && do_restart
@@ -601,7 +609,7 @@ do_remove() {
     fi
     if [ "$dr_removable" = yes ] && mx5dr_installed; then
         dr_health
-        case "$DRH" in stopped|legacy|notready)   # its records reach the USB before it is removed
+        case "$DRH" in stopped|legacy|notready|policy)   # its records reach the USB before it is removed
             show_progress 'Saving AA DR logs first...'
             d=$(logs_dir) && mx5dr_export "$d" ||
                 { export_failed 'nothing was removed'; return 0; };;

@@ -59,14 +59,16 @@ wait_load() {
 say "G11 replay identity: baseline $base_commit vs candidate $(git -C "$cand_src" rev-parse HEAD 2>/dev/null || echo "$cand_src")"
 say "boots: $(wc -l < "$chain"); common: $common; base: $base_args; candidate: $cand_args"
 # Build the baseline replay_beta from the release commit (git archive, scratch only).
-if [ ! -x "$work/base-build/replay_beta" ]; then
-    rm -rf "$work/base-src" && mkdir -p "$work/base-src" || exit 1
+# A cached build is reused only when it was built from this same commit.
+if [ ! -x "$work/base-build/replay_beta" ] || [ "$(cat "$work/base-build/.commit" 2>/dev/null)" != "$base_commit" ]; then
+    rm -rf "$work/base-src" "$work/base-build" && mkdir -p "$work/base-src" || exit 1
     git -C "$repo" cat-file -e "$base_commit^{commit}" 2>/dev/null || git -C "$repo" fetch -q origin "$base_commit" || {
         say "FAIL: baseline commit $base_commit not available"; exit 1; }
     git -C "$(git -C "$repo" rev-parse --show-toplevel)" archive "$base_commit:${prefix%/}" | tar -x -C "$work/base-src" || exit 1
     wait_load
     nice -n 10 make -s -C "$work/base-src" BUILD="$work/base-build" "$work/base-build/replay_beta" >> "$log" 2>&1 || {
         say 'FAIL: baseline replay_beta build'; exit 1; }
+    echo "$base_commit" > "$work/base-build/.commit" || exit 1
 fi
 wait_load
 nice -n 10 make -s -C "$cand_src" BUILD="$work/cand-build" "$work/cand-build/replay_beta" >> "$log" 2>&1 || {
@@ -91,7 +93,7 @@ say "replaying with the baseline ($(date +%H:%M:%S))"
 run_chain "$work/base-build/replay_beta" "$work/base" "$base_args"
 say "replaying with the candidate ($(date +%H:%M:%S))"
 run_chain "$work/cand-build/replay_beta" "$work/cand" "$cand_args"
-python3 - "$work/base" "$work/cand" <<'EOF' | tee -a "$log"
+python3 - "$work/base" "$work/cand" > "$work/compare.txt" <<'EOF'
 import os, re, sys
 a, b = sys.argv[1], sys.argv[2]
 norm = lambda s: re.sub(r'"(lat_ms|start_ns|end_ns)":[0-9.]+', r'"\1":X', s)
@@ -114,7 +116,8 @@ for n in diff:
 print(f'G11: {same}/{len(names)} files identical')
 sys.exit(0 if not diff and names else 1)
 EOF
-rc=$?
+rc=$?   # the comparator's status (no pipe in between)
+tee -a "$log" < "$work/compare.txt"
 cmp -s "$work/base/exits.txt" "$work/cand/exits.txt" || { say 'exit codes differ:'; diff "$work/base/exits.txt" "$work/cand/exits.txt" | tee -a "$log"; rc=1; }
 say "G11 exit $rc (work: $work)"
 exit $rc

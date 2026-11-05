@@ -675,11 +675,19 @@ echo tripped > "$F/reb.mode"; : > "$F/trial.savefail"; touch_run 0 2 2 1 1
 check 'remove, export fails: "may be paused", RESTART restarts, nothing removed' 'grep -q "may be paused" "$DLOG" && [ -f "$MX/installed.txt" ] && restarted'
 rm -rf "$U"/logs-* "$U"/mx5dr-logs-*; reset; repin
 
-# 34. review round 10 (codex): REINSTALL saved the logs (AA DR paused), then a step failed:
-#     the failure screen says so and a RESTART is offered
+# 34. review round 10: REINSTALL saved the logs, then trial 1 failed
+# 34a. a stopped (tripped) AA DR stays off after a restart: told to use REINSTALL, no restart offered
 echo tripped > "$F/reb.mode"; : > "$F/trial.fail"; touch_run 0 2 1 1 0 1
-check 'reinstall, export ok then trial 1 fails: "paused" shown, RESTART restarts' '[ "$(kinds)" = "3 |1 0 |" ] && grep -q "Stopped at: AA DR" "$DLOG" && grep -q "AA DR is paused since its logs" "$DLOG" && restarted'
+check 'reinstall stopped, export ok, trial 1 fails: "stays off", no restart offered' '[ "$(kinds)" = "3 |1 0 |" ] && grep -q "AA DR stays off: use REINSTALL" "$DLOG" && ! grep -q "is paused" "$DLOG" && ! restarted'
 rm -rf "$U"/logs-* "$U"/mx5dr-logs-*; reset; touch_run 1; reset; repin
+# 34b. a legacy AA DR (possibly running) is paused by the export: said so, RESTART restarts
+echo 1.0.9 > "$U/bundle-version"; legacy_mx5dr; : > "$F/trial.fail"; touch_run 0 2 1 1 0 1
+check 'reinstall legacy, export ok, trial 1 fails: "paused", RESTART restarts' '[ "$(kinds)" = "3 |1 0 |" ] && grep -q "AA DR is paused since its logs" "$DLOG" && restarted'
+rm -rf "$U"/logs-* "$U"/mx5dr-logs-*; reset; echo 1.0.4 > "$U/bundle-version"; install_mx5dr 1.0.4; touch_run 1; reset; repin
+# 34c. REMOVE of a one-boot AA DR saves its logs first
+echo policy > "$F/reb.mode"; touch_run 0 2 2 1
+check 'remove one-boot aa dr: logs saved, then removed' '[ "$(kinds)" = "3 |4 |" ] && [ ! -f "$MX/installed.txt" ]'
+rm -rf "$U"/logs-* "$U"/mx5dr-logs-*; reset; install_mx5dr "$(cat "$U/bundle-version")"; touch_run 1; reset; repin
 
 # 13. a second start while one runs leaves quietly; a left-over lock file does not block
 ( flock 8; sleep 30 ) 8> "$F/tmp/cmutune-touch.lock" & SPID=$!; sleep 1

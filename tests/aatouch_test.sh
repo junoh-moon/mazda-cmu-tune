@@ -1,0 +1,70 @@
+#!/bin/sh
+# Host fixture test for car/aatouch.sh (AA touch from the oem-aa-mod package).
+# The expected sm files are the car's own export: stock firmware plus the three LD_PRELOAD lines
+# that oem-aa-mod's installer put there.
+# Usage: sh tests/aatouch_test.sh <car sm dir> <stock rootfs> <third_party/oem-aa-mod dir>
+set -u
+REPO=$(CDPATH= cd -P -- "$(dirname -- "$0")/.." && pwd -P)
+CAR_SM=$1; ROOTFS=$2; PKG=$3
+SHELL_BIN=${TEST_SHELL:-sh}
+pass=0; failn=0
+ok() { pass=$((pass+1)); echo "ok   $*"; }
+bad() { failn=$((failn+1)); echo "FAIL $*"; }
+check() { if eval "$2"; then ok "$1"; else bad "$1"; fi; }
+m5() { md5sum "$1" | cut -d' ' -f1; }
+
+F=$(mktemp -d); trap 'chmod -R u+w "$F" 2>/dev/null; rm -rf "$F"' EXIT
+fresh() {
+    chmod -R u+w "$F" 2>/dev/null; rm -rf "$F"/*
+    mkdir -p "$F/jci/sm" "$F/etc" "$F/tmp" "$F/data_persist" "$F/car"
+    cp "$CAR_SM/../version.ini" "$F/jci/version.ini"
+    cp "$ROOTFS/jci/sm/sm.conf" "$ROOTFS/jci/sm/sm_WCP.conf" "$F/jci/sm/"
+    cp "$ROOTFS/etc/aap_system_attributes.xml" "$ROOTFS/etc/aap_system_attributes_UCP.xml" "$F/etc/"
+    cp "$REPO/car/aatouch.sh" "$REPO/car/lib.sh" "$F/car/"
+}
+run() { CMUTUNE_ROOT=$F CMUTUNE_AATOUCH_PKG=$PKG $SHELL_BIN "$F/car/aatouch.sh" "$@" 2>&1; }
+STOCK_SM=$(m5 "$ROOTFS/jci/sm/sm.conf"); STOCK_WCP=$(m5 "$ROOTFS/jci/sm/sm_WCP.conf")
+STOCK_XML=$(m5 "$ROOTFS/etc/aap_system_attributes.xml")
+D=$F/data_persist/oem-aa-mod; BK=$F/data_persist/cmu-tune/aatouch-backup
+
+fresh
+check 'stock car: off' '[ "$(run status)" = "aatouch: off" ]'
+out=$(run install)
+check 'install: reports on' 'echo "$out" | grep -q "^AA touch on$" && [ "$(run status)" = "aatouch: on" ]'
+check 'install: sm.conf equals the car export (stock + 3 lines)' '[ "$(m5 "$F/jci/sm/sm.conf")" = "$(m5 "$CAR_SM/sm.conf")" ]'
+check 'install: sm_WCP.conf equals the car export' '[ "$(m5 "$F/jci/sm/sm_WCP.conf")" = "$(m5 "$CAR_SM/sm_WCP.conf")" ]'
+check 'install: DSOs and libpatch.conf copied byte for byte' \
+    'for f in libpatch-blmjciaapa.so libpatch-svcjcinavi.so libpatch-aap_service.so; do [ "$(m5 "$D/$f")" = "$(m5 "$PKG/$f")" ] || exit 1; done; [ "$(m5 "$D/libpatch.conf")" = "$(m5 "$PKG/resources/libpatch.conf")" ]'
+check 'install: attribute XMLs replaced' '[ "$(m5 "$F/etc/aap_system_attributes.xml")" = "$(m5 "$PKG/resources/aap_system_attributes.xml")" ] && [ "$(m5 "$F/etc/aap_system_attributes_UCP.xml")" = "$(m5 "$PKG/resources/aap_system_attributes_UCP.xml")" ]'
+check 'install: originals backed up' '[ "$(m5 "$BK/jci__sm__sm.conf.orig")" = "$STOCK_SM" ] && [ "$(m5 "$BK/jci__sm__sm_WCP.conf.orig")" = "$STOCK_WCP" ] && [ "$(m5 "$BK/etc__aap_system_attributes.xml.orig")" = "$STOCK_XML" ]'
+check 'install: no scratch or staging left' '! ls "$F"/tmp/cmutune-aatouch.* "$F"/jci/sm/*.cmutune-new "$F"/etc/*.cmutune-new >/dev/null 2>&1'
+out=$(run install)
+check 'already on: install refused, nothing changed' 'echo "$out" | grep -q "FAIL: AA touch is on" && [ "$(m5 "$F/jci/sm/sm.conf")" = "$(m5 "$CAR_SM/sm.conf")" ]'
+
+fresh; cp "$CAR_SM/sm.conf" "$CAR_SM/sm_WCP.conf" "$F/jci/sm/"
+check 'sm lines without libraries: partial' '[ "$(run status)" = "aatouch: partial" ]'
+out=$(run install)
+check 'partial: install refused, nothing changed' 'echo "$out" | grep -q "FAIL: AA touch is partial" && [ ! -d "$D" ]'
+
+fresh; mkdir -p "$D"; : > "$D/libpatch.conf"
+check 'leftover libpatch.conf only: partial' '[ "$(run status)" = "aatouch: partial" ]'
+
+# a write that fails half way (sm_WCP.conf cannot be replaced): everything this run did goes back
+fresh; chmod 555 "$F/jci/sm"
+out=$(run install)
+chmod 755 "$F/jci/sm"
+check 'failed write: reported' 'echo "$out" | grep -q "^FAIL:"'
+check 'failed write: sm files and XMLs back to stock, libraries removed, status off' \
+    '[ "$(m5 "$F/jci/sm/sm.conf")" = "$STOCK_SM" ] && [ "$(m5 "$F/jci/sm/sm_WCP.conf")" = "$STOCK_WCP" ] && [ "$(m5 "$F/etc/aap_system_attributes.xml")" = "$STOCK_XML" ] && [ ! -e "$D" ] && [ "$(run status)" = "aatouch: off" ]'
+check 'failed write: no undo failure' '! echo "$out" | grep -q "UNDO FAILED"'
+
+fresh; sed -i 's/name="jcinavi"/name="jcinavi2"/' "$F/jci/sm/sm.conf"
+out=$(run install)
+check 'unexpected service lines: refused before any change' 'echo "$out" | grep -q "service lines not as expected" && [ ! -d "$D" ] && [ "$(m5 "$F/etc/aap_system_attributes.xml")" = "$STOCK_XML" ]'
+
+fresh; sed -i 's/^JCI_SW_VER_PATCH=.*/JCI_SW_VER_PATCH="B"/' "$F/jci/version.ini"
+out=$(run install)
+check 'other firmware: refused' 'echo "$out" | grep -q "firmware is not" && [ ! -d "$D" ]'
+
+echo "$pass passed, $failn failed"
+[ "$failn" = 0 ]

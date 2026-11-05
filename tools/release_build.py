@@ -259,6 +259,7 @@ def main():
                 f.write(data)
             os.chmod(p, mode)
         env = dict(os.environ)
+        env.pop('CMUTUNE_BUILD_VERSION', None)   # only this script decides it, never the caller's shell
         if dirty:   # the car records it below the release version, so the release replaces it later
             env['CMUTUNE_BUILD_VERSION'] = f'{cmutune_version}-dev.1'
         r = subprocess.run([sys.executable, os.path.join(REPO, 'tools/make_release_zip.py'),

@@ -143,6 +143,7 @@ reg_call() {
     case "$reg_res" in result=*) reg_res=${reg_res#result=};; *) reg_res="no-result:$reg_res";; esac
     log_block "mx5dr rebaseline $* exit=$reg_rc uptime=$t0-$(uptime_s)" "$OUT"
     log_block "mx5dr rebaseline $* stderr" "$OUT.err"
+    note_ro
     rm -f "$OUT.err"
 }
 
@@ -293,9 +294,14 @@ plan() {
     elif [ -z "$iv" ] || ver_lt "$iv" "$uv"; then CT_DO=update; ct="${iv:-old} > $uv"
     else CT_DO=none; ct=$iv; fi
     u=$(usb_version); DR_STOPPED=
-    if ! mx5dr_installed; then
+    if mx5dr_pending; then
+        # cut off mid-install/update (power loss): its pending marker or install lock stays and every
+        # later install or registration refuses; only its own menu 4 recovers it (a restart does not)
+        if mx5dr_present && ! { mx5dr_installed && usb_older; }; then DR_DO=recover; dr="interrupted > $u"
+        else DR_DO=block; dr='interrupted'
+             BLOCK="AA DR was cut off while installing.\nIt needs a USB with AA DR\n$(car_version) or newer to recover."; fi
+    elif ! mx5dr_installed; then
         if ! mx5dr_present; then DR_DO=none; dr='not on this USB'
-        elif mx5dr_pending; then DR_DO=add; dr="interrupted > $u"   # dr_apply recovers it first
         else DR_DO=add; dr="not installed > $u"; fi
     else
         # health first, whatever the stick carries: a stopped AA DR is never armed again by a
@@ -314,16 +320,21 @@ plan() {
                 0:match|1:unknown:unsupported_policy) DR_DO=none; dr=$(car_version);;
                 4:mismatch:*) DR_DO=register; dr="$(car_version) off";;   # the car's own tool, no stick needed
                 legacy) DR_DO=block; dr='too old'; BLOCK='AA DR on this car is too old for\nthis USB.';;
-                *:*pending*) DR_DO=block; dr='waiting'; BLOCK='AA DR waits for a restart.\nTurn the car off and on, then\ninsert the USB again.';;
-                *) DR_DO=block; dr='not ready'; BLOCK="AA DR is not ready (${health#*:}).\nUse MORE, TOOLS, REINSTALL."
+                *:*pending*)   # a transaction left pending: recovered by its menu 4, never by a restart
+                   if mx5dr_present && ! usb_older; then DR_DO=recover; dr="interrupted > $u"
+                   else DR_DO=block; dr='interrupted'
+                        BLOCK="AA DR was cut off while installing.\nIt needs a USB with AA DR\n$(car_version) or newer to recover."; fi;;
+                *) DR_DO=block; dr='not ready'
+                   if mx5dr_present && ! usb_older; then BLOCK="AA DR is not ready (${health#*:}).\nUse MORE, TOOLS, REINSTALL."
+                   else BLOCK="AA DR is not ready (${health#*:}).\nIt needs a USB with AA DR\n$(car_version) or newer to repair it."; fi
                    # REINSTALL is the repair AA DR itself recommends (its installer refuses only pending)
                    if [ -n "$force" ] && mx5dr_present && ! usb_older; then DR_DO=repair; dr="$(car_version) again"; BLOCK=; fi;;
             esac
             # a newer AA DR on the stick replaces a healthy, unregistered or too old copy; a copy
             # that is not ready (e.g. pending) stays blocked: its installer refuses that state
-            if [ "$DR_DO" != block ] || [ "$health" = legacy ]; then
-                if mx5dr_present && usb_newer; then DR_DO=update; dr="$(car_version) > $u"; BLOCK=; fi
-            fi
+            case "$DR_DO:$health" in none:*|register:*|block:legacy)
+                if mx5dr_present && usb_newer; then DR_DO=update; dr="$(car_version) > $u"; BLOCK=; fi;;
+            esac
             if [ "$DR_DO" = update ] || [ "$DR_DO" = block ]; then :
             elif ! mx5dr_present; then dr="$dr (not on USB)"
             elif usb_older; then dr="$dr (USB older)"
@@ -349,7 +360,7 @@ plan() {
     for c in "CMU TUNE|$ct|$CT_DO" "AA DR|$dr|$DR_DO" "AA TOUCH|$at|$AT_DO" "DRIVE TOUCH|$dt|$DT_DO"; do
         n=${c%%|*}; r=${c#*|}; t=${r%|*}; d=${r##*|}
         case "$d" in add) w=ADD; TODO=$((TODO + 1));; update) w=UPDATE; TODO=$((TODO + 1));;
-                     repair|register) w=REPAIR; TODO=$((TODO + 1));; check|block) w=CHECK;; *) w=OK;; esac
+                     repair|register|recover) w=REPAIR; TODO=$((TODO + 1));; check|block) w=CHECK;; *) w=OK;; esac
         ROWS="$ROWS$(row "$n" "$t" "$w")\n"
     done
     log_line "plan: CT=$CT_DO DR=$DR_DO AT=$AT_DO DT=$DT_DO todo=$TODO block=${BLOCK:+yes}"
@@ -373,6 +384,7 @@ step_done() { DONE_LIST="$DONE_LIST $1"; }
 snap() {
     s_p1=$(state 'phase1    :')
     case "$s_p1" in on) s_ct="on $(head -n 1 "$BASE/installed-version" 2>/dev/null)";; *) s_ct=$s_p1;; esac
+    s_ct="$s_ct, profiler $(field "$(state 'profiler  :')")"
     if ! mx5dr_installed; then s_dr=none
     elif [ ! -f "$REBASE" ]; then s_dr="$(car_version) unknown"
     else
@@ -387,17 +399,21 @@ snap() {
         v=$(cat "$ROOT/sys/class/nvram/nv-config/keys/$k" 2>/dev/null | tr -d '\r\n'); s_keys="$s_keys ${k%%_*}=${v:-enable}"
     done
     printf 'CMU_TUNE|%s\nAA_DR|%s\nAA_TOUCH|%s\nDRIVE_TOUCH|%s\nsm|%s\n' \
-        "$s_ct" "$s_dr" "$(aa_state)" "$(dt_state | cut -d' ' -f1)$s_keys" "$(sm_sum)"
+        "$s_ct" "$s_dr" "$(aa_state)" "$(dt_state | cut -d' ' -f1) Common.js=$(sh "$HERE/drivetouch.sh" common 2>/dev/null)$s_keys" "$(sm_sum)"
 }
 # Compared with $SNAP0 (taken when INSTALL was pressed): one screen line per part that changed.
-# Sets CHANGED (lines) and DR_FOLLOWS (yes when AA DR is absent or registered for the files now).
+# Sets CHANGED (screen lines) and DR_NOTE (what AA DR's new state means, when it changed for the worse).
 compare_to_start() {
     snap > "$OUT.snap1"
     CHANGED=$(awk -F'|' 'NR == FNR {was[$1] = $2; next}
         $1 != "sm" && was[$1] != $2 {k = $1; gsub(/_/, " ", k); printf "%s: %s > %s\\n", k, (was[$1] == "" ? "?" : was[$1]), $2}' \
         "$OUT.snap0" "$OUT.snap1")
-    DR_FOLLOWS=yes
-    awk -F'|' '$1 == "AA_DR" && $2 != "none" && $2 !~ / follows$/ {bad = 1} END {exit !bad}' "$OUT.snap1" && DR_FOLLOWS=no
+    # AA DR's line when it changed and does not follow now: what that state means for the user
+    DR_NOTE=$(awk -F'|' 'NR == FNR {was[$1] = $2; next}
+        $1 == "AA_DR" && was[$1] != $2 && $2 != "none" && $2 !~ / follows$/ {
+            if ($2 ~ / not-registered$/) print "AA DR does not match the files now\nand stays off until MORE, TOOLS,\nREINSTALL."
+            else if ($2 ~ / stopped$/) print "AA DR stopped itself. Use MORE,\nTOOLS, REINSTALL."
+            else print "AA DR is not ready now. Use MORE,\nTOOLS, REINSTALL." }' "$OUT.snap0" "$OUT.snap1")
 }
 
 # Any step that fails: back toward the start (CMU TUNE off, AA TOUCH out if this run added it,
@@ -411,7 +427,10 @@ step_fail() {
         if [ "$AT_RAN" = yes ]; then
             sh "$HERE/aatouch.sh" remove > "$OUT" 2>&1; log_block 'aatouch remove' "$OUT"; note_ro
         fi
-        if [ "$ct_was" = on ] && [ "$mixed" = no ] && [ "$(state 'phase1    :')" != on ]; then ct_apply || :; fi
+        if [ "$ct_was" = on ] && [ "$mixed" = no ] && [ "$(state 'phase1    :')" != on ] && ! ct_apply; then
+            # it failed again: all the way off (profiler too), or FIX when even that leaves it mixed
+            to_original >/dev/null; [ $? = 1 ] && mixed=yes
+        fi
     fi
     # AA DR follows whatever files are in place now, if this run changed them (a failed AA DR
     # registration alone is not retried)
@@ -420,7 +439,7 @@ step_fail() {
     log_block 'install: compared with the start' "$OUT.snap1"
     if [ -z "$CHANGED" ]; then what='Nothing was changed.'
     else what="Changed from before:\n${CHANGED}These start with the next restart."; fi
-    [ "$DR_FOLLOWS" = yes ] || what="$what\n$(reg_msg)"
+    [ -z "$DR_NOTE" ] || what="$what\n$DR_NOTE"
     [ "$mixed" = no ] || what="$what\nCMU TUNE files are mixed: use FIX."
     answer=0
     ask_two "Stopped at: $(lbl "$1") ($2)\n\n$what\nThe unit was not restarted.\nLogs: cmutune-touch-log.txt" CLOSE 'SAVE LOGS' || answer=$?
@@ -444,8 +463,8 @@ ct_apply() {
 dr_apply() {
     REG_WHY=
     case "$DR_DO" in
-        add|update|repair) REG_TOUCHED=1
-            if ! mx5dr_installed && mx5dr_pending; then   # an interrupted install: its menu 4 recovers it
+        add|update|repair|recover) REG_TOUCHED=1
+            if [ "$DR_DO" = recover ] || mx5dr_pending; then   # a cut-off transaction: its menu 4 recovers it, then a clean install
                 run_trial 4 || :
                 if mx5dr_pending; then REG_WHY=recovery_failed; return 1; fi
             fi
@@ -524,11 +543,16 @@ do_remove() {
     [ "$answer" = 1 ] || return 0
     show_progress 'Removing CMU TUNE and AA DR...'
     # AA DR is uninstalled next: no registration for the files in between
-    if { mx5dr_installed || mx5dr_pending; } && mx5dr_present; then to_original noalign; else to_original; fi; rc=$?
+    if { mx5dr_installed || mx5dr_pending; } && mx5dr_present && ! { mx5dr_installed && usb_older; }; then to_original noalign
+    else to_original; fi; rc=$?
     if [ "$rc" = 1 ]; then do_fix; return 0; fi
     if mx5dr_installed && ! mx5dr_present; then
         if [ "$rc" = 2 ]; then note "CMU TUNE was removed.\nAA DR is not on this USB, so it stays.\n\n$(reg_msg)"
         else note 'CMU TUNE was removed.\nAA DR is not on this USB, so it\nstays installed.'; fi
+        show_progress 'Restarting...'; do_restart; return 0
+    fi
+    if mx5dr_installed && mx5dr_present && usb_older; then
+        note "CMU TUNE was removed.\nAA DR on the car ($(car_version)) is newer than\nthis USB's, so it stays installed."
         show_progress 'Restarting...'; do_restart; return 0
     fi
     if { mx5dr_installed || mx5dr_pending; } && mx5dr_present; then

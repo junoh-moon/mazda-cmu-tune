@@ -48,17 +48,23 @@
 - CMU TUNE과 AA DR의 기록을 USB의 `logs-<날짜>-<시각>` 폴더 하나에 모읍니다(`cmu-tune/`, `aa-dr/`). 이전 저장은 덮어쓰지 않습니다.
 - 복사한 파일을 다시 확인한 뒤에만 CMU에서 지난 기록을 지웁니다.
 - 부팅 후 3분 안에 누르면 이번 부팅의 기록이 완성될 때까지 기다립니다.
-- AA DR 기록을 저장하면 이번 주행 동안 AA DR이 멈춥니다. 그래서 끝나면 `LATER | RESTART`를 묻습니다. `RESTART`를 누르면 다시 켜집니다.
+- AA DR 기록을 저장하면 이번 주행 동안 AA DR이 멈춥니다. 그래서 끝나면 `LATER | RESTART`를 묻습니다. `RESTART`를 누르면 다시 켜집니다. AA DR이 안전장치로 멈춘 상태였다면 재시작해도 켜지지 않으므로, 그 대신 `MORE` → `TOOLS` → `REINSTALL`을 안내합니다.
 - 기록을 보내 주실 때는 `logs-…` 폴더 전체와 `cmutune-touch-log.txt`를 주십시오.
 
 ## 문제가 생겼을 때
 
-- **`Stopped at: …` 창이 뜰 때**: 그 단계에서 멈추고 그 단계에서 바꾼 것은 되돌린 상태입니다. 앞 단계에서 끝난 것은 그대로이고 재시작하지 않았습니다. `SAVE LOGS`를 누르고 기록을 보내 주십시오.
+- **`Stopped at: …` 창이 뜰 때**: 그 단계에서 멈춘 것입니다. 멈춘 뒤 CMU TUNE과 AA TOUCH를 INSTALL 전 상태로 되돌리려고 시도합니다. 단, DRIVE TOUCH 단계에서 멈췄을 때는 앞 단계를 그대로 둡니다. 창에는 INSTALL을 누르기 전과 비교해 **실제로 달라진 것만** 차에서 다시 읽어 보여 줍니다.
+  - `Nothing was changed.`: INSTALL 전과 같은 상태입니다.
+  - `Changed from before:` 아래 줄들: 남은 변경입니다. 다음 재시작부터 적용됩니다.
+  - 재시작하지 않았습니다. `SAVE LOGS`를 누르고 기록을 보내 주십시오.
 - **`Cannot install` 창이 뜰 때**: 아무것도 바꾸지 않았습니다.
   - `This CMU version is not supported.`: 펌웨어가 NA 74.00.324A가 아닙니다.
   - `Another tool changed the files CMU TUNE needs.`: 다른 도구가 같은 파일을 바꿨습니다. 알려 주십시오.
-  - `AA DR stopped itself.`: AA DR이 안전장치로 스스로 멈춘 상태입니다. `SAVE LOGS`로 기록을 남긴 뒤 `MORE` → `TOOLS` → `REINSTALL`을 하십시오. REINSTALL은 AA DR 기록을 먼저 저장하고 다시 설치합니다.
-  - `AA DR on this car is too old for this USB.`: 차의 AA DR을 이 USB로 따라오게 할 수 없습니다. 알려 주십시오.
+  - `AA DR stopped itself.`: AA DR이 안전장치로 스스로 멈춘 상태입니다. `MORE` → `TOOLS` → `REINSTALL`을 하십시오. REINSTALL은 AA DR 기록을 먼저 USB에 저장하고 다시 설치하며, 저장에 실패하면 아무것도 바꾸지 않습니다.
+  - `AA DR is not ready (…)`: `MORE` → `TOOLS` → `REINSTALL`로 다시 설치합니다. 차에 있는 것보다 오래된 AA DR이 든 USB로는 할 수 없으며, 그때는 필요한 버전을 화면이 알려 줍니다.
+  - `AA DR waits for a restart.`: 차를 껐다 켠 뒤 USB를 다시 꽂으십시오.
+  - `AA DR was cut off while installing.`: 설치 도중 전원이 끊긴 상태입니다. 같은 버전 이상의 AA DR이 든 USB의 INSTALL이 복구한 뒤 다시 설치합니다(첫 화면에 `interrupted`, `REPAIR`로 표시).
+  - `AA DR on this car is too old for this USB.`: 알려 주십시오.
 - **화면이 아예 안 뜨거나, 떴다가 꺼지거나, 재시작이 반복될 때**: 손대지 마십시오.
   - 정상 부팅이 두 번 이어서 확인되지 않으면, 세 번째 부팅에서 CMU TUNE이 원래 파일로 자동 복구됩니다.
   - 그 뒤 USB를 꽂으면 `CMU TUNE was removed automatically` 창이 한 번 뜹니다.

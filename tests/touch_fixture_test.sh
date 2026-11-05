@@ -103,7 +103,7 @@ case "\$args" in
   '3 ') n=\$(ls "$U"/mx5dr-logs-*.sha256 2>/dev/null | wc -l)
        if [ -f "$F/trial.savefail" ]; then : > "$U/mx5dr-logs-x\$n.tar.gz.partial"; echo 'FAIL: export'; exit 0; fi
        : > "$U/mx5dr-logs-x\$n.tar.gz"; echo x > "$U/mx5dr-logs-x\$n.tar.gz.sha256"; echo 'Saved';;
-  '4 ') [ -f "$F/trial.rmfail" ] || rm -f "$MX/installed.txt" "$MX/pending"; echo 'Removed';;
+  '4 ') [ -f "$F/trial.rmfail" ] || rm -f "$MX/installed.txt" "$MX/pending"; [ -f "$F/trial4.hook" ] && sh "$F/trial4.hook"; echo 'Removed';;
   *) echo "unexpected trial input"; exit 1;;
 esac
 EOF
@@ -135,6 +135,7 @@ cat > "$TTD/install-patches.sh" <<EOF
 #!/bin/sh
 echo "\$*" >> "$F/tt.calls"
 here=\$(dirname "\$0"); [ -f "\$here/\$(cat "\$here/LAUNCHER.NAME")" ] && echo staged-entry >> "$F/tt.calls"
+[ -f "$F/tt.hook" ] && sh "$F/tt.hook"
 [ -f "$F/tt.fail" ] && exit 1
 [ -f "$F/tt.failkey" ] && { echo disable > "$F/sys/class/nvram/nv-config/keys/bus_bcm_speed_restriction"; exit 1; }
 cp "$F/Common.patched.js" "$F/jci/gui/common/js/Common.js"
@@ -354,11 +355,13 @@ echo tripped > "$F/reb.mode"; : > "$F/trial.savefail"
 touch_run 0 2 1
 check 'stopped aa dr, logs not saved: not installed again, nothing changed' 'grep -q "could not be saved" "$DLOG" && [ "$(kinds)" = "3 |" ] && [ "$(car_v)" != 1.0.9 ] && ! restarted'
 rm -rf "$U"/logs-* "$U"/mx5dr-logs-*; echo "$(car_v)" > "$U/bundle-version"; reset
-# 17c. AA DR waits for a restart (pending): INSTALL and REINSTALL both refuse, saying so
+# 17c. AA DR reports a pending transaction: recovered (menu 4, then 1), never "restart the car"
 echo pending > "$F/reb.mode"
-touch_run 0 2 1 0 1
-check 'pending aa dr: screen C names the restart, REINSTALL refuses too, nothing ran' 'grep -q "waits for a restart" "$DLOG" && [ ! -f "$F/trial.calls" ] && ! restarted'
-reset
+touch_run 0 1
+check 'pending aa dr: shown as interrupted, REPAIR, no restart advice' 'grep -qE "AA DR +interrupted > [0-9.]+ +REPAIR" "$DLOG" && ! grep -q "waits for a restart" "$DLOG"'
+echo pending > "$F/reb.mode"; touch_run 1
+check 'pending aa dr: INSTALL runs menu 4 then 1 and restarts' '[ "$(kinds)" = "4 |1 0 |" ] && pin_ok && restarted'
+install_mx5dr "$(cat "$U/bundle-version")"; reset
 # 17c2. AA DR not ready otherwise (not_enabled): INSTALL refuses and points to REINSTALL, which repairs it
 echo notenabled > "$F/reb.mode"
 touch_run 0 1
@@ -375,7 +378,7 @@ touch_run 1; reset   # AA TOUCH added for the next checks
 # 17e. TouchTune changes a key and cannot put it back: not called undone
 dt_off; : > "$F/tt.failkey"
 touch_run 1 0
-check 'touchtune leaves a key changed: the screen shows the changed key' 'grep -q "Stopped at: DRIVE TOUCH" "$DLOG" && grep -q "DRIVE TOUCH: off bus=enable" "$DLOG" && ! grep -q "Nothing was changed" "$DLOG"'
+check 'touchtune leaves a key changed: the screen shows the changed key' 'grep -q "Stopped at: DRIVE TOUCH" "$DLOG" && grep -q "DRIVE TOUCH: off Common.js=stock bus=enable" "$DLOG" && ! grep -q "Nothing was changed" "$DLOG"'
 reset; dt_on
 
 # 18. findings of review round 2 (code-review)
@@ -417,7 +420,7 @@ mv "$F/trial.away" "$U/trial"; reset
 # 19. review round 3 (codex): AA DR not ready (e.g. pending) with a newer AA DR on the stick: blocked
 echo 1.0.9 > "$U/bundle-version"; echo pending > "$F/reb.mode"; ct_off_car
 touch_run 0 1
-check 'aa dr pending, newer on the stick: screen C, nothing changed' 'grep -q "waits for a restart" "$DLOG" && grep -q "Cannot install" "$DLOG" && [ ! -f "$F/trial.calls" ] && sm_is "$CAR_SUM" && ! prof_on'
+check 'aa dr pending, newer on the stick: recovered first, not a blind update' 'grep -qE "AA DR +interrupted > 1\.0\.9 +REPAIR" "$DLOG" && [ ! -f "$F/trial.calls" ] && sm_is "$CAR_SUM" && ! prof_on'
 echo "$(car_v)" > "$U/bundle-version"; reset
 
 # 20. live paths kept from v0.7.7 (review round 3): first-boot press, read-only warning, rollback, FIX
@@ -465,18 +468,18 @@ reset; repin
 touch_run 1; reset   # everything current first, so AA DR is the only step
 echo stale > "$F/pin"; echo '1 precheck_failed:locked' > "$F/reb.mode"
 touch_run 1 0
-check 'only AA DR, fails: nothing changed, AA DR named, one registration try' 'grep -q "Nothing was changed" "$DLOG" && grep -q "Another installer was busy" "$DLOG" && [ "$(regs)" = 1 ] && ! restarted'
+check 'only AA DR, fails: nothing changed, the reason in the title, one registration try' 'grep -q "Stopped at: AA DR (precheck_failed:locked)" "$DLOG" && grep -q "Nothing was changed" "$DLOG" && [ "$(regs)" = 1 ] && ! restarted'
 reset; repin
 # 21b. AA DR fails after a CMU TUNE UPDATE: CMU TUNE comes back at the stick's version, said so
 echo 0.0.1 > "$F/data_persist/cmu-tune/installed-version"; echo 9.9.9 > "$U/bundle-version"; : > "$F/trial.fail"
 touch_run 1 0
-check 'aa dr fails after a cmu tune update: the screen shows CMU TUNE at the new version' 'grep -q "CMU TUNE: on 0.0.1 > on $(cat "$U/cmutune/version.txt")" "$DLOG" && pin_ok && ! restarted'
+check 'aa dr fails after a cmu tune update: the screen shows CMU TUNE at the new version' 'grep -q "CMU TUNE: on 0.0.1, profiler on > on $(cat "$U/cmutune/version.txt"), profiler on" "$DLOG" && pin_ok && ! restarted'
 echo "$(car_v)" > "$U/bundle-version"; reset
 
 # 22. review round 3 (codex): an AA DR install cut off before installed.txt (pending marker left)
 rm -f "$MX/installed.txt"; : > "$MX/pending"
 touch_run 0 1
-check 'interrupted aa dr install: shown as interrupted, ADD' 'grep -qE "AA DR +interrupted > [0-9.]+ +ADD" "$DLOG"'
+check 'interrupted aa dr install: shown as interrupted, REPAIR' 'grep -qE "AA DR +interrupted > [0-9.]+ +REPAIR" "$DLOG"'
 touch_run 1
 check 'interrupted aa dr install: INSTALL recovers it (menu 4) then installs, restarted' '[ "$(kinds)" = "4 |1 0 |" ] && [ -f "$MX/installed.txt" ] && [ ! -e "$MX/pending" ] && pin_ok && restarted'
 reset
@@ -484,6 +487,43 @@ rm -f "$MX/installed.txt"; : > "$MX/pending"
 touch_run 0 2 2 1
 check 'interrupted aa dr install: REMOVE recovers it, not called removed before that' '[ "$(kinds)" = "4 |" ] && [ ! -e "$MX/pending" ] && ! grep -q "could not be removed" "$DLOG" && restarted'
 install_mx5dr "$(cat "$U/bundle-version")"; reset
+
+# 23. review round 4 (code-review)
+# 23a. an installed AA DR whose update was cut off (pending marker): recovered (menu 4) and installed again
+: > "$MX/pending"
+touch_run 0 1
+check 'installed aa dr cut off mid-update: shown as interrupted, REPAIR' 'grep -qE "AA DR +interrupted > [0-9.]+ +REPAIR" "$DLOG"'
+touch_run 1
+check 'installed aa dr cut off mid-update: menu 4 then 1, installed, restarted' '[ "$(kinds)" = "4 |1 0 |" ] && [ -f "$MX/installed.txt" ] && [ ! -e "$MX/pending" ] && pin_ok && restarted'
+reset
+# 23b. a leftover install lock is recovered the same way
+mkdir -p "$F/data_persist/.mx5dr-install-lock"
+cat > "$F/trial4.hook" <<EOF
+rmdir "$F/data_persist/.mx5dr-install-lock" 2>/dev/null
+EOF
+touch_run 1
+rmdir "$F/data_persist/.mx5dr-install-lock" 2>/dev/null
+check 'leftover install lock: recovered via menu 4 first' 'grep -q "^4 $" "$F/trial.calls"'
+rm -f "$F/trial4.hook"; reset; repin
+# 23c. REMOVE from a stick whose AA DR is older than the car's: AA DR is left alone, said so
+echo 0.0.1 > "$U/bundle-version"
+touch_run 0 2 2 1
+check 'remove, older AA DR on the stick: not uninstalled, told' 'grep -q "newer than" "$DLOG" && [ -f "$MX/installed.txt" ] && [ ! -f "$F/trial.calls" ] && restarted'
+echo "$(car_v)" > "$U/bundle-version"; reset; touch_run 1; reset
+# 23d. AA DR not ready and this stick cannot repair it: the screen says what is needed (no loop)
+echo notenabled > "$F/reb.mode"; echo 0.0.1 > "$U/bundle-version"
+touch_run 0 1
+check 'not ready, older stick: screen C names the USB it needs' 'grep -q "needs a USB with AA DR" "$DLOG" && [ ! -f "$F/trial.calls" ]'
+echo "$(car_v)" > "$U/bundle-version"; reset
+
+# 24. review round 4 (codex): TouchTune leaves Common.js patched but both keys as before
+dt_off; cat > "$F/tt.hook" <<EOF
+cp "$F/Common.patched.js" "$F/jci/gui/common/js/Common.js"
+EOF
+: > "$F/tt.fail"
+touch_run 1 0
+check 'touchtune leaves Common.js patched, keys restored: the screen shows Common.js changed' 'grep -q "Stopped at: DRIVE TOUCH" "$DLOG" && grep -q "Common.js=stock" "$DLOG" && grep -q "Common.js=patched" "$DLOG" && ! grep -q "Nothing was changed" "$DLOG"'
+rm -f "$F/tt.hook"; reset; dt_on
 
 # 13. a second start while one runs leaves quietly; a left-over lock file does not block
 ( flock 8; sleep 30 ) 8> "$F/tmp/cmutune-touch.lock" & SPID=$!; sleep 1

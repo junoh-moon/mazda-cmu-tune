@@ -1,6 +1,7 @@
 #!/bin/sh
 # Touch while driving (TouchTune), for the unified INSTALL (UNIFIED_RELEASE_KO.md section 5).
 #   sh drivetouch.sh status    prints one line: "drivetouch: on | off | unknown <why>"
+#   sh drivetouch.sh common    prints Common.js as TouchTune knows it: stock | patched | other
 #   sh drivetouch.sh install   runs TouchTune's own installer; exit status:
 #     0  drive touch on and TouchTune's SafeReboot requested (the caller must not restart again,
 #        but watches that the restart happens)
@@ -72,6 +73,7 @@ stage() {
 
 case "${1:-}" in
     status) echo "drivetouch: $(dt_status)";;
+    common) case "$(sha "$COMMON")" in "$STOCK_SHA") echo stock;; "$PATCHED_SHA") echo patched;; *) echo other;; esac;;
     install)
         case "$(dt_status)" in
             off) ;;
@@ -93,5 +95,5 @@ case "${1:-}" in
             echo 'FAIL: TouchTune did not finish; Common.js and both keys are as before'; exit 1
         fi
         echo "FAIL: TouchTune did not finish; drive touch $st"; exit 4;;
-    *) echo 'usage: drivetouch.sh status | install' >&2; exit 2;;
+    *) echo 'usage: drivetouch.sh status | common | install' >&2; exit 2;;
 esac

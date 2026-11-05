@@ -49,7 +49,7 @@ CMU TUNE은 쓰지 않는 서비스(CD, DVD, TV, DAB, Sirius, Pandora, Stitcher,
 - `BACK`: 첫 창으로 돌아갑니다.
 - `CLOSE`: 아무것도 하지 않고 창을 닫습니다. USB를 꽂아 둔 채 창만 없앨 때 씁니다.
 - `TOOLS`: 아래 두 기능과 `BACK`(More로 돌아감)이 나옵니다.
-  - `SAVE LOGS`: 기록을 USB의 `cmutune-logs` 폴더에 저장합니다. 부팅 후 3분 안에 누르면 이번 부팅의 기록이 완성될 때까지 남은 시간을 보여 주며 기다립니다.
+  - `SAVE LOGS`: 기록을 USB의 `cmutune-logs` 폴더 안 새 폴더(`save-001`, `save-002`, …)에 저장합니다. 이전 저장은 덮어쓰지 않습니다. 복사한 파일을 다시 읽어 맞는지 확인한 뒤, USB에 옮겨진 지난 기록만 CMU에서 지웁니다(지금 쓰는 기록은 남김). 복사가 하나라도 실패하면(USB가 가득 찬 경우 등) 아무것도 지우지 않습니다. 부팅 후 3분 안에 누르면 이번 부팅의 기록이 완성될 때까지 남은 시간을 보여 주며 기다립니다. CMU에는 압축(gzip)한 기록이 가장 많이 쓰는 경우에도 10시간 넘게 남습니다(전체 약 18 MB까지). 저장된 `.gz` 파일은 그대로 보내 주시면 됩니다.
   - `MX5 AA DR`: mazda-aa-dr 자체 화면(CHECK, SAVE LOGS, MORE)을 엽니다. 사용법은 USB의 `INSTALL_KO.md`를 보십시오. USB의 mazda-aa-dr이 차에 설치된 것보다 오래된 버전이면 먼저 경고합니다.
 
 ## 문제가 생겼을 때
@@ -116,7 +116,7 @@ CMU TUNE은 쓰지 않는 서비스(CD, DVD, TV, DAB, Sirius, Pandora, Stitcher,
   - 차의 메뉴 화면 파일이 다른 도구로 바뀌어 있으면 숨기기만 건너뜁니다. 나머지는 그대로 설치됩니다. 화면 캐시 설정 파일도 마찬가지입니다.
 - 설치하면 부팅 기록(시간, 메모리)이 계속 쌓입니다. 정상 부팅 확인과 자동 복구에 쓰입니다. 부하는 부팅 후 몇 분 동안 1초마다 프로세스 목록을 읽는 정도입니다.
 - 터치 모드나 km/L 패치를 다시 설치해야 할 때는 **먼저 CMU TUNE을 제거하십시오.**
-- 기록을 보내 주실 때는 USB의 `cmutune-logs/` 폴더 전체와 `cmutune-touch-log.txt`를 주십시오.
+- 기록을 보내 주실 때는 USB의 `cmutune-logs/` 폴더 전체(안의 `save-…` 폴더 모두)와 `cmutune-touch-log.txt`를 주십시오.
 
 ## Android Auto 터치 모드(oem-aa-mod)와의 관계
 

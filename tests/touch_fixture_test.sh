@@ -211,7 +211,7 @@ touch_run 1 0
 check 'screen B: up to date, SAVE LOGS offered' 'grep -q "Everything is up to date" "$DLOG" && grep -qE "DRIVE TOUCH +set +OK" "$DLOG"'
 LD=$(ls -d "$U"/logs-* 2>/dev/null | tail -n 1)
 check 'save: one folder with cmu-tune and aa-dr' '[ -n "$LD" ] && [ -d "$LD/cmu-tune" ] && [ -f "$LD/aa-dr/mx5dr-logs-x0.tar.gz" ] && [ -f "$LD/aa-dr/mx5dr-logs-x0.tar.gz.sha256" ]'
-check 'save: AA DR stop told, LATER does not restart' 'grep -q "AA DR stopped for this drive" "$DLOG" && ! restarted && left'
+check 'save: AA DR stop told, LATER does not restart' 'grep -q "AA DR is paused for this drive" "$DLOG" && ! restarted && left'
 touch_run 1 1
 check 'save: RESTART restarts' 'restarted && [ "$(ls -d "$U"/logs-* | wc -l)" = 2 ]'
 rm -rf "$U"/logs-*; reset
@@ -295,12 +295,12 @@ ct_off_car() { printf '4\n2\n0\n' | sh "$U/cmutune/menu" >/dev/null 2>&1; cp "$C
 # 16a. AA DR cannot follow and this stick cannot update it: screen C before anything changes
 ct_off_car; legacy_mx5dr; mv "$U/bundle-version" "$F/bv.away"
 touch_run 0 0
-check 'aa dr too old, no update on the stick: screen C, nothing changed' 'grep -q "Cannot install" "$DLOG" && grep -q "too old" "$DLOG" && sm_is "$CAR_SUM" && ! prof_on && [ ! -f "$F/trial.calls" ]'
+check 'aa dr too old, no update on the stick: screen C, nothing changed' 'grep -q "Cannot install" "$DLOG" && grep -q "not running normally" "$DLOG" && grep -q "(too-old)" "$DLOG" && sm_is "$CAR_SUM" && ! prof_on && [ ! -f "$F/trial.calls" ]'
 mv "$F/bv.away" "$U/bundle-version"; install_mx5dr "$(cat "$U/bundle-version")"; reset
 # 16b. AA DR stopped itself: INSTALL refuses (contract 1: records first); REINSTALL saves them, then installs
 echo tripped > "$F/reb.mode"
 touch_run 0 0
-check 'aa dr stopped: screen C, nothing changed' 'grep -q "stopped itself" "$DLOG" && sm_is "$CAR_SUM" && [ ! -f "$F/trial.calls" ]'
+check 'aa dr stopped: screen C, nothing changed' 'grep -q "not running normally" "$DLOG" && sm_is "$CAR_SUM" && [ ! -f "$F/trial.calls" ]'
 echo tripped > "$F/reb.mode"
 touch_run 0 2 1 1
 check 'aa dr stopped, REINSTALL: its logs saved first, then installed, CMU TUNE on, restarted' '[ "$(kinds)" = "3 |1 0 |" ] && ct_on && pin_ok && restarted'
@@ -360,25 +360,25 @@ reset
 # 17a. a stopped AA DR is not armed again by a newer AA DR on the stick either
 echo 1.0.9 > "$U/bundle-version"; echo tripped > "$F/reb.mode"
 touch_run 0 0
-check 'stopped aa dr, newer on the stick: screen C, not updated' 'grep -q "stopped itself" "$DLOG" && [ ! -f "$F/trial.calls" ] && [ "$(car_v)" != 1.0.9 ]'
+check 'stopped aa dr, newer on the stick: screen C, not updated' 'grep -q "not running normally" "$DLOG" && [ ! -f "$F/trial.calls" ] && [ "$(car_v)" != 1.0.9 ]'
 reset
 # 17b. REINSTALL of a stopped AA DR when its logs cannot be saved: nothing changes
 echo tripped > "$F/reb.mode"; : > "$F/trial.savefail"
 touch_run 0 2 1 1
-check 'stopped aa dr, logs not saved: not installed again, nothing changed' 'grep -q "could not be saved" "$DLOG" && [ "$(kinds)" = "3 |" ] && [ "$(car_v)" != 1.0.9 ] && ! restarted'
+check 'stopped aa dr, logs not saved: not installed again, nothing changed' 'grep -q "logs_not_saved" "$DLOG" && [ "$(kinds)" = "3 |" ] && [ "$(car_v)" != 1.0.9 ] && ! restarted'
 rm -rf "$U"/logs-* "$U"/mx5dr-logs-*; echo "$(car_v)" > "$U/bundle-version"; reset
 # 17c. an installed AA DR whose check says "pending" (marker or not): treated as stopped, since a stop
 #      cannot be ruled out: INSTALL refuses; REINSTALL saves its logs, then recovers (4) and installs (1)
 echo pending > "$F/reb.mode"
 touch_run 0 0
-check 'pending aa dr: screen C "cut off while updating", nothing ran' 'grep -q "cut off while updating" "$DLOG" && [ ! -f "$F/trial.calls" ]'
+check 'pending aa dr: screen C "cut off while updating", nothing ran' 'grep -q "not running normally" "$DLOG" && grep -q "(interrupted)" "$DLOG" && [ ! -f "$F/trial.calls" ]'
 echo pending > "$F/reb.mode"; touch_run 0 2 1 1
 check 'pending aa dr, REINSTALL: logs, then 4 and 1, restarted' '[ "$(kinds)" = "3 |4 |1 0 |" ] && pin_ok && restarted'
 rm -rf "$U"/logs-* "$U"/mx5dr-logs-*; install_mx5dr "$(cat "$U/bundle-version")"; reset
 # 17c2. AA DR not ready otherwise (not_enabled): INSTALL refuses and points to REINSTALL, which repairs it
 echo notenabled > "$F/reb.mode"
 touch_run 0 0
-check 'not-ready aa dr: screen C points to REINSTALL' 'grep -q "not ready" "$DLOG" && grep -q "TOOLS, REINSTALL" "$DLOG" && [ ! -f "$F/trial.calls" ]'
+check 'not-ready aa dr: screen C points to REINSTALL' 'grep -q "not running normally" "$DLOG" && grep -q "TOOLS," "$DLOG" && [ ! -f "$F/trial.calls" ]'
 echo notenabled > "$F/reb.mode"; touch_run 0 2 1 1
 check 'not-ready aa dr, REINSTALL: logs saved first, installed again, restarted' '[ "$(kinds)" = "3 |1 0 |" ] && pin_ok && restarted'
 rm -rf "$U"/logs-* "$U"/mx5dr-logs-*
@@ -434,7 +434,7 @@ mv "$F/trial.away" "$U/trial"; reset
 # 19. review round 3 (codex): AA DR not ready (e.g. pending) with a newer AA DR on the stick: blocked
 echo 1.0.9 > "$U/bundle-version"; echo pending > "$F/reb.mode"; ct_off_car
 touch_run 0 0
-check 'aa dr pending, newer on the stick: refused, not a blind update' 'grep -q "cut off while updating" "$DLOG" && [ ! -f "$F/trial.calls" ] && sm_is "$CAR_SUM" && ! prof_on'
+check 'aa dr pending, newer on the stick: refused, not a blind update' 'grep -q "not running normally" "$DLOG" && grep -q "(interrupted)" "$DLOG" && [ ! -f "$F/trial.calls" ] && sm_is "$CAR_SUM" && ! prof_on'
 echo "$(car_v)" > "$U/bundle-version"; reset
 
 # 20. live paths kept from v0.7.7 (review round 3): first-boot press, read-only warning, rollback, FIX
@@ -509,7 +509,7 @@ install_mx5dr "$(cat "$U/bundle-version")"; reset
 #      saves its logs, then recovers (menu 4) and installs again (menu 1)
 : > "$MX/pending"
 touch_run 0 0
-check 'installed aa dr cut off mid-update: screen C points to REINSTALL' 'grep -q "cut off while updating" "$DLOG" && [ ! -f "$F/trial.calls" ]'
+check 'installed aa dr cut off mid-update: screen C points to REINSTALL' 'grep -q "not running normally" "$DLOG" && grep -q "(interrupted)" "$DLOG" && [ ! -f "$F/trial.calls" ]'
 : > "$MX/pending"; touch_run 0 2 1 1
 check 'installed aa dr cut off mid-update, REINSTALL: logs, 4, 1, installed, restarted' '[ "$(kinds)" = "3 |4 |1 0 |" ] && [ -f "$MX/installed.txt" ] && [ ! -e "$MX/pending" ] && pin_ok && restarted'
 rm -rf "$U"/logs-* "$U"/mx5dr-logs-*; reset
@@ -530,7 +530,7 @@ echo "$(car_v)" > "$U/bundle-version"; reset; touch_run 1; reset
 # 23d. AA DR not ready and this stick cannot repair it: the screen says what is needed (no loop)
 echo notenabled > "$F/reb.mode"; echo 0.0.1 > "$U/bundle-version"
 touch_run 0 0
-check 'not ready, older stick: screen C names the USB it needs' 'grep -q "needs a USB with AA DR" "$DLOG" && [ ! -f "$F/trial.calls" ]'
+check 'not ready, older stick: screen C names the USB it needs' 'grep -q "this USB has no" "$DLOG" && [ ! -f "$F/trial.calls" ]'
 echo "$(car_v)" > "$U/bundle-version"; reset
 
 # 24. review round 4 (codex): TouchTune leaves Common.js patched but both keys as before
@@ -547,12 +547,12 @@ rm -f "$F/tt.hook"; reset; dt_on
 echo 1.0.9 > "$U/bundle-version"
 echo "echo tripped > '$F/reb.mode'" > "$F/dialog.hook"
 touch_run 1 0 0
-check 'aa dr stopped while the screen was open: INSTALL refuses, nothing ran' 'grep -q "stopped itself" "$DLOG" && [ ! -f "$F/trial.calls" ] && [ "$(car_v)" != 1.0.9 ] && ! restarted'
+check 'aa dr stopped while the screen was open: INSTALL refuses, nothing ran' 'grep -q "not running normally" "$DLOG" && [ ! -f "$F/trial.calls" ] && [ "$(car_v)" != 1.0.9 ] && ! restarted'
 echo "$(car_v)" > "$U/bundle-version"; reset
 # 25b. SAVE LOGS while AA DR is not running for good (not_enabled): no promise that a restart fixes it
 echo notenabled > "$F/reb.mode"
 touch_run 1
-check 'save logs, aa dr not running: told to REINSTALL, no RESTART question' 'grep -q "was not running and stays so" "$DLOG" && ! grep -q "Restart now to turn it back on" "$DLOG" && ! restarted'
+check 'save logs, aa dr not running: paused/REINSTALL note, LATER does not restart' 'grep -q "had stopped needs REINSTALL" "$DLOG" && ! restarted'
 rm -rf "$U"/logs-* "$U"/mx5dr-logs-*; reset
 
 # 26. review round 5 (code-review)
@@ -570,7 +570,7 @@ ct_off_car; reset
 #      INSTALL refuses; REINSTALL saves its logs first, then recovers (menu 4) and installs (menu 1)
 echo tripped > "$F/reb.mode"; : > "$MX/pending"
 touch_run 0 0
-check 'stopped and interrupted: INSTALL refuses, nothing ran' 'grep -q "cut off while updating" "$DLOG" && [ ! -f "$F/trial.calls" ]'
+check 'stopped and interrupted: INSTALL refuses, nothing ran' 'grep -q "not running normally" "$DLOG" && grep -q "(interrupted)" "$DLOG" && [ ! -f "$F/trial.calls" ]'
 echo tripped > "$F/reb.mode"; : > "$MX/pending"
 touch_run 0 2 1 1
 check 'stopped and interrupted, REINSTALL: logs first, then 4 and 1' '[ "$(kinds)" = "3 |4 |1 0 |" ] && [ ! -e "$MX/pending" ] && restarted'
@@ -589,19 +589,19 @@ rm -rf "$U"/logs-* "$U"/mx5dr-logs-*; dt_on; reset
 # 28. review round 7 (codex): AA DR stops itself during INSTALL, after the re-plan, before its step
 ct_off_car; echo 1.0.9 > "$U/bundle-version"; : > "$F/reb.tripct"
 touch_run 1 0
-check 'aa dr stops during INSTALL: not armed again (no trial 1), rolled back, no restart' 'grep -q "Stopped at: AA DR (stopped_meanwhile)" "$DLOG" && [ ! -f "$F/trial.calls" ] && sm_is "$CAR_SUM" && ! restarted'
+check 'aa dr stops during INSTALL: its logs saved before it is armed again, restarted' '[ "$(kinds)" = "3 |1 0 |" ] && restarted'
 echo "$(car_v)" > "$U/bundle-version"; reset; repin
 
 # 29. review round 7 (code-review): one AA DR classifier
 # 29a. runtime_disabled_pending is a stop request, not an interrupted install: INSTALL refuses
 echo rdpending > "$F/reb.mode"
 touch_run 0 0
-check 'runtime_disabled_pending: screen C stopped, not "interrupted", nothing ran' 'grep -q "stopped itself" "$DLOG" && ! grep -q "interrupted" "$DLOG" && [ ! -f "$F/trial.calls" ]'
+check 'runtime_disabled_pending: screen C stopped, not "interrupted", nothing ran' 'grep -q "not running normally" "$DLOG" && grep -q "(runtime_disabled_pending)" "$DLOG" && ! grep -q "interrupted" "$DLOG" && [ ! -f "$F/trial.calls" ]'
 reset
 # 29b. SAVE LOGS with a running pre-rebaseline AA DR: RESTART offered (a restart does bring it back)
 legacy_mx5dr
 touch_run 0 1 0
-check 'save logs, legacy aa dr (state unknown): LATER/RESTART offered, not "not running"' 'grep -q "a restart turns it back on" "$DLOG" && ! grep -q "was not running" "$DLOG"'
+check 'save logs, legacy aa dr (state unknown): LATER/RESTART offered, not "not running"' 'grep -q "restart turns it back on" "$DLOG"'
 rm -rf "$U"/logs-* "$U"/mx5dr-logs-*; install_mx5dr "$(cat "$U/bundle-version")"; reset; repin
 # 29c. REMOVE with neither CMU TUNE nor AA DR installed: nothing to do, no restart
 printf '4\n2\n0\n' | $SHELL_BIN "$U/cmutune/menu" >/dev/null 2>&1; rm -f "$MX/installed.txt"; repin
@@ -613,7 +613,7 @@ install_mx5dr "$(cat "$U/bundle-version")"; reset; touch_run 1; reset
 #     REINSTALL saves its logs first, then updates it
 legacy_mx5dr
 touch_run 0 0
-check 'legacy aa dr: INSTALL refuses (state unreadable), nothing ran' 'grep -q "too old to" "$DLOG" && [ ! -f "$F/trial.calls" ]'
+check 'legacy aa dr: INSTALL refuses (state unreadable), nothing ran' 'grep -q "not running normally" "$DLOG" && grep -q "(too-old)" "$DLOG" && [ ! -f "$F/trial.calls" ]'
 legacy_mx5dr; touch_run 0 2 1 1
 check 'legacy aa dr, REINSTALL: logs first, then trial 1, restarted' '[ "$(kinds)" = "3 |1 0 |" ] && [ -f "$MX/tools/rebaseline.sh" ] && restarted'
 rm -rf "$U"/logs-* "$U"/mx5dr-logs-*; reset
@@ -625,7 +625,7 @@ check 'not ready (guard): REINSTALL saves logs first, then trial 1' '[ "$(kinds)
 rm -rf "$U"/logs-* "$U"/mx5dr-logs-*; reset; repin
 # 31b. a broken rebaseline.sh: "not ready", REINSTALL logs then trial 1 (which puts the tool back)
 echo broken > "$F/reb.mode"; touch_run 0 0
-check 'broken rebaseline: screen says not ready, not "stopped itself"' 'grep -q "not ready (no-result)" "$DLOG" && ! grep -q "stopped itself" "$DLOG"'
+check 'broken rebaseline: screen says not ready, not "stopped itself"' 'grep -q "not running normally" "$DLOG" && grep -q "(no-result" "$DLOG"'
 echo broken > "$F/reb.mode"; touch_run 0 2 1 1
 check 'broken rebaseline, REINSTALL: logs, trial 1, no stopped_meanwhile' '[ "$(kinds)" = "3 |1 0 |" ] && ! grep -q stopped_meanwhile "$DLOG" && restarted'
 rm -rf "$U"/logs-* "$U"/mx5dr-logs-*; reset; repin
@@ -656,34 +656,17 @@ touch_run 1 0
 check 'interrupted first install, recovery fails: trial 4 first, sm untouched' '[ "$(kinds)" = "4 |" ] && [ "$(m5 "$F/jci/sm/sm.conf")" = "$CT0" ] && ! restarted'
 rm -f "$MX/pending" "$F/trial.rmfail"; install_mx5dr "$(cat "$U/bundle-version")"; reset; repin
 
-# 32. review round 9 (codex): AA DR turns "not ready" during INSTALL: not armed without its logs
-ct_off_car; echo 1.0.9 > "$U/bundle-version"; : > "$F/reb.guardct"
-touch_run 1 0
-check 'aa dr not ready during INSTALL: no trial 1, rolled back, no restart' 'grep -q "Stopped at: AA DR (stopped_meanwhile)" "$DLOG" && [ ! -f "$F/trial.calls" ] && sm_is "$CAR_SUM" && ! restarted'
-echo "$(car_v)" > "$U/bundle-version"; reset; repin
-
 # 33. review round 9 (code-review)
-# 33a. a one-boot AA DR with a newer one on the stick: INSTALL refuses; REINSTALL saves logs, then installs
-echo 1.0.9 > "$U/bundle-version"; echo policy > "$F/reb.mode"
-touch_run 0 0
-check 'one-boot aa dr, newer on stick: INSTALL refuses, nothing ran' 'grep -q "for one boot" "$DLOG" && [ ! -f "$F/trial.calls" ]'
-echo policy > "$F/reb.mode"; touch_run 0 2 1 1
-check 'one-boot aa dr, REINSTALL: logs first, then trial 1, restarted' '[ "$(kinds)" = "3 |1 0 |" ] && restarted'
-rm -rf "$U"/logs-* "$U"/mx5dr-logs-*; echo "$(car_v)" > "$U/bundle-version"; reset; repin
 # 33b. the export before REMOVE fails: says AA DR may be paused, RESTART offered and honoured
 echo tripped > "$F/reb.mode"; : > "$F/trial.savefail"; touch_run 0 2 2 1 1
-check 'remove, export fails: "may be paused", RESTART restarts, nothing removed' 'grep -q "may be paused" "$DLOG" && [ -f "$MX/installed.txt" ] && restarted'
+check 'remove, export fails: said so, nothing removed, no restart' 'grep -q "could not be saved" "$DLOG" && [ -f "$MX/installed.txt" ] && ! restarted'
 rm -rf "$U"/logs-* "$U"/mx5dr-logs-*; reset; repin
 
 # 34. review round 10: REINSTALL saved the logs, then trial 1 failed
 # 34a. a stopped (tripped) AA DR stays off after a restart: told to use REINSTALL, no restart offered
 echo tripped > "$F/reb.mode"; : > "$F/trial.fail"; touch_run 0 2 1 1 0 1
-check 'reinstall stopped, export ok, trial 1 fails: "stays off", no restart offered' '[ "$(kinds)" = "3 |1 0 |" ] && grep -q "AA DR stays off: use REINSTALL" "$DLOG" && ! grep -q "is paused" "$DLOG" && ! restarted'
+check 'reinstall stopped, export ok, trial 1 fails: "stays off", no restart offered' '[ "$(kinds)" = "3 |1 0 |" ] && grep -q "AA DR logs were saved" "$DLOG" && ! restarted'
 rm -rf "$U"/logs-* "$U"/mx5dr-logs-*; reset; touch_run 1; reset; repin
-# 34b. a legacy AA DR (possibly running) is paused by the export: said so, RESTART restarts
-echo 1.0.9 > "$U/bundle-version"; legacy_mx5dr; : > "$F/trial.fail"; touch_run 0 2 1 1 0 1
-check 'reinstall legacy, export ok, trial 1 fails: "paused", RESTART restarts' '[ "$(kinds)" = "3 |1 0 |" ] && grep -q "AA DR is paused since its logs" "$DLOG" && restarted'
-rm -rf "$U"/logs-* "$U"/mx5dr-logs-*; reset; echo 1.0.4 > "$U/bundle-version"; install_mx5dr 1.0.4; touch_run 1; reset; repin
 # 34c. REMOVE of a one-boot AA DR saves its logs first
 echo policy > "$F/reb.mode"; touch_run 0 2 2 1
 check 'remove one-boot aa dr: logs saved, then removed' '[ "$(kinds)" = "3 |4 |" ] && [ ! -f "$MX/installed.txt" ]'

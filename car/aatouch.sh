@@ -120,8 +120,8 @@ aa_install() {
         t=$DEST/$(basename "$f")
         cp "$PKG/$f" "$ROOT$t.tmp" && chmod 0644 "$ROOT$t.tmp" && mv -f "$ROOT$t.tmp" "$ROOT$t" ||
             { rm -f "$ROOT$t.tmp"; give_up "cannot copy $t"; }
-        UNDO="d:$t $UNDO"; echo "$(md5 "$ROOT$t") $t" >> "$RUN/written.md5"
-        [ "$(md5 "$ROOT$t")" = "$(md5 "$PKG/$f")" ] || give_up "verify failed: $t"
+        m=$(md5 "$ROOT$t"); UNDO="d:$t $UNDO"; echo "$m $t" >> "$RUN/written.md5"
+        [ "$m" = "$(md5 "$PKG/$f")" ] || give_up "verify failed: $t"
     done
     # 2. the AA system attribute files, 3. the service lines
     for f in $XMLS $SMS; do
@@ -130,9 +130,9 @@ aa_install() {
         [ "$(md5 "$ROOT$f")" = "$was" ] || give_up "concurrent edit: $f"
         backup "$f" || give_up "backup $f"
         [ "$(md5 "$(backup_name_aa "$RUN" "$f")")" = "$was" ] || give_up "backup differs: $f"
-        echo "$(md5 "$src") $f" >> "$RUN/written.md5"; sync
+        m=$(md5 "$src"); echo "$m $f" >> "$RUN/written.md5"; sync
         UNDO="f:$f $UNDO"
-        put_file "$f" "$src" "$(md5 "$src")" "$was" || give_up "write $f"
+        put_file "$f" "$src" "$m" "$was" || give_up "write $f"
     done
     rm -rf "$tmp"
     [ "$(aa_status)" = on ] || give_up 'AA touch not on after the write'
@@ -148,14 +148,14 @@ aa_remove() {
     lock_mounts
     RUN=$(cat "$BK/last" 2>/dev/null)
     case "$RUN" in "$BK"/run-*) ;; *) RUN=;; esac
-    [ -n "$RUN" ] && [ -s "$RUN/written.md5" ] || { finish_mounts; echo 'FAIL: no AA touch install to take back'; exit 1; }
+    [ -n "$RUN" ] && [ -s "$RUN/written.md5" ] || fail 'no AA touch install to take back'
     while read -r w p; do
-        [ "$(md5 "$ROOT$p")" = "$w" ] || { finish_mounts; echo "FAIL: $p changed since AA touch was added"; exit 1; }
+        [ "$(md5 "$ROOT$p")" = "$w" ] || fail "$p changed since AA touch was added"
     done < "$RUN/written.md5"
     root_rw
     UNDO=; while read -r w p; do case "$p" in "$DEST"/*) UNDO="d:$p $UNDO";; *) UNDO="f:$p $UNDO";; esac; done < "$RUN/written.md5"
     out=$(undo); echo "$out"
-    if echo "$out" | grep -q 'UNDO FAILED'; then finish_mounts; echo 'FAIL: AA touch not fully taken back'; exit 1; fi
+    if echo "$out" | grep -q 'UNDO FAILED'; then fail 'AA touch not fully taken back'; fi
     rm -f "$BK/last"; mv -f "$RUN" "$RUN.removed" 2>/dev/null || :
     sync
     finish_mounts || { echo "RO-FAIL: AA touch off"; exit 0; }

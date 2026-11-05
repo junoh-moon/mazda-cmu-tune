@@ -12,7 +12,7 @@ aa-dr: only the "unchanged" path exists. The bundled aa-dr ZIP must be the verif
 of exactly the aa-dr in this tree (make_release_zip.py refuses any drift). Building and gating a
 changed aa-dr in this flow is not implemented yet; until then release aa-dr first.
 """
-import argparse, atexit, hashlib, io, os, re, shutil, subprocess, sys, tempfile, urllib.request, zipfile
+import argparse, io, os, re, shutil, subprocess, sys, tempfile, urllib.request, zipfile
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(REPO, 'tools'))
@@ -48,8 +48,7 @@ OEM_AA_MOD_KEEP = ('libpatch-blmjciaapa.so', 'libpatch-svcjcinavi.so', 'libpatch
                    'resources/aap_system_attributes_UCP.xml')
 
 
-def sha256(b):
-    return hashlib.sha256(b).hexdigest()
+sha256 = mrz.sha256
 
 
 def fetch(item, cache):
@@ -121,18 +120,9 @@ AA_DR_PUBLISHED = {
 
 
 def tree_state():
-    """What makes this checkout differ from HEAD ('' when clean): status lines, plus files whose
-    index flags (assume-unchanged / skip-worktree) would hide edits from status."""
-    state = git('status', '--porcelain', '--untracked-files=normal').strip()
-    # ignored files inside folders the package build copies whole (the Meters GUI) would ship too
-    ignored = git('status', '--porcelain', '--ignored', '--untracked-files=all', '--', *CMUTUNE_SHIPPED).splitlines()
-    ignored = [l for l in ignored if l.startswith('!!') and '__pycache__' not in l]
-    if ignored:
-        state = (state + '\n' if state else '') + '\n'.join(f'ignored but shipped: {l[3:]}' for l in ignored)
-    flagged = [l[2:] for l in git('ls-files', '-v').splitlines() if l[:1].islower() or l[:1] == 'S']
-    if flagged:
-        state = (state + '\n' if state else '') + '\n'.join(f'index flag: {f}' for f in flagged)
-    return state
+    """'' when the working tree matches HEAD. Decides release vs dev build; a release is then built
+    from a fresh worktree of the commit, so ignored or hidden edits here never reach it."""
+    return git('status', '--porcelain', '--untracked-files=normal').strip()
 
 
 def git(*args):
@@ -144,7 +134,7 @@ def git(*args):
 
 def previous_tag(version):
     """Latest release tag vX.Y.Z (cmu-tune's own tags; not aa-dr/...) lower than this version."""
-    key = lambda v: tuple(int(x) for x in v.split('.'))
+    key = mrz.version_key
     tags = [t[1:] for t in git('tag', '--list', 'v*').split() if RELEASE_VERSION.match(t[1:])]
     lower = [t for t in tags if key(t) < key(version)]
     return 'v' + max(lower, key=key) if lower else None
@@ -192,6 +182,7 @@ def cmutune_version_at(rev):
 def notes(version, prev, cmutune_version, mx5dr_version, mx5dr_line, payload_items, zip_name, zip_sha, commit, dirty):
     third = '\n'.join(f"| {p['name']} | {p['version']} | {p['license']} | `{p['sha256']}` |"
                       for p in payload_items if p['name'] != 'oem-aa-mod-license')
+    base = aadr_base(prev, mx5dr_version)
     return f"""# mazda-cmu-tune v{version} (draft)
 
 ZIP `{zip_name}` sha256 `{zip_sha}`
@@ -215,8 +206,8 @@ Built from commit `{commit}`{' **with uncommitted changes (development build, no
 ### CMU TUNE
 {changes(prev, ['.'], exclude=['aa-dr'])}
 
-### AA DR (since {aadr_base(prev, mx5dr_version)})
-{aadr_changes(aadr_base(prev, mx5dr_version))}
+### AA DR (since {base})
+{aadr_changes(base)}
 
 ## Gates
 TODO: fill in from the gate run (UNIFIED_RELEASE_KO.md section 7).
@@ -263,17 +254,7 @@ def main():
     # minutes since 1970: 8 digits, fits car/touch.sh ver_lt (9-digit fields) and grows per build
     built_version = f'{cmutune_version}-dev.{int(__import__("time").time()) // 60}' if dirty else cmutune_version
 
-    # the AA DR ZIP is read once into a private copy: what is checked here is what gets packed
-    held = tempfile.mkdtemp(prefix='cmutune-aadr-')
-    atexit.register(shutil.rmtree, held, True)
-    data = open(a.mx5dr_zip, 'rb').read()
-    side = open(a.mx5dr_zip + '.sha256', 'rb').read()
-    a.mx5dr_zip = os.path.join(held, os.path.basename(a.mx5dr_zip))
-    open(a.mx5dr_zip, 'wb').write(data); open(a.mx5dr_zip + '.sha256', 'wb').write(side)
-    mx5dr_sha = hashlib.sha256(data).hexdigest()
-    if not dirty and mx5dr_sha not in AA_DR_PUBLISHED.values():
-        raise SystemExit(f'{a.mx5dr_zip} (sha256 {mx5dr_sha}) is not a published mazda-aa-dr release ZIP '
-                         '(AA_DR_PUBLISHED); a release bundles the published one')
+    mx5dr_sha = sha256(open(a.mx5dr_zip, 'rb').read())
     payloads = {p['name']: fetch(p, a.cache) for p in THIRD_PARTY}
     extra = stage_third_party(payloads)
 
@@ -300,7 +281,7 @@ def main():
         cc = subprocess.run([cc_path, '-dumpversion'], capture_output=True, text=True).stdout.strip()
         if not cc:
             raise SystemExit(f'--arm-cc {cc_path} -dumpversion gave nothing')
-        cc_sha = hashlib.sha256(open(cc_path, 'rb').read()).hexdigest()
+        cc_sha = sha256(open(cc_path, 'rb').read())
         extra['cmutune/build-info.txt'] = (
             f'release={a.version}\ncommit={commit}\ndirty={"yes" if dirty else "no"}\n'
             f'cmutune={built_version}\naa_dr_zip_sha256={mx5dr_sha}\narm_cc={os.path.basename(a.arm_cc)} {cc} sha256={cc_sha}\n'.encode(), 0o644)
@@ -331,18 +312,12 @@ def main():
     if not m:
         raise SystemExit('make_release_zip.py printed no bundled mazda-aa-dr line')
     mx5dr_version = m.group(1)
-    if m.group(3) != mx5dr_sha:   # the child packed other bytes than the ones checked above
-        os.remove(zip_path); os.remove(zip_path + '.sha256')
-        raise SystemExit(f'make_release_zip.py bundled AA DR sha256 {m.group(3)}, not {mx5dr_sha}; the ZIP was deleted')
     mx5dr_line = f'{mx5dr_version} (commit {m.group(2)[:12]}, ZIP sha256 {mx5dr_sha})'
-    if not dirty and AA_DR_PUBLISHED.get(mx5dr_version) != mx5dr_sha:
+    # what was packed is what was hashed above, and a release packs the published ZIP of that version
+    if m.group(3) != mx5dr_sha or (not dirty and AA_DR_PUBLISHED.get(mx5dr_version) != mx5dr_sha):
         os.remove(zip_path); os.remove(zip_path + '.sha256')
-        raise SystemExit(f'bundled AA DR reports {mx5dr_version}, but its ZIP is not the published '
-                         f'{mx5dr_version}; the ZIP was deleted')
-    # nothing may have changed while it was built: the provenance recorded above must still hold
-    if git('rev-parse', 'HEAD').strip() != commit or tree_state() != dirty:
-        os.remove(zip_path); os.remove(zip_path + '.sha256')
-        raise SystemExit('the working tree or HEAD changed while building; the ZIP was deleted. Build again.')
+        raise SystemExit(f'bundled AA DR {mx5dr_version} (sha256 {m.group(3)}) is not the published ZIP of '
+                         f'that version (AA_DR_PUBLISHED); the ZIP was deleted')
     zip_sha = open(zip_path + '.sha256').read().split()[0]
     with open(os.path.join(a.out, 'RELEASE_NOTES.md'), 'w') as f:
         f.write(notes(a.version, prev, built_version, mx5dr_version, mx5dr_line, THIRD_PARTY,

@@ -77,6 +77,27 @@ START_KO.md                             사용 안내
 
 **REMOVE**(MORE 안): cmu-tune과 aa-dr만 원래대로 되돌립니다. AA 터치와 주행 중 터치는 남깁니다(결정 필요).
 
+## 5a. 화면 (2026-11-05 확정)
+
+순정 `jci-dialog`만 씁니다. 화면 글자는 ASCII(영어)이고, 2버튼 창은 왼쪽이 안전한 쪽입니다.
+
+| 화면 | 내용 | 버튼 |
+|---|---|---|
+| 첫 화면 A (할 일 있음) | 구성요소별 `현재 -> USB`와 할 일(UPDATE/ADD/OK) | `MORE` / `INSTALL` |
+| 첫 화면 B (모두 최신) | 같은 표 + "Everything is up to date." | `MORE` / `SAVE LOGS` |
+| 첫 화면 C (진행 불가) | 이유 한두 줄 + "Nothing was changed." | `MORE` / `SAVE LOGS` |
+| 진행 | `Installing N of M`, 단계 체크 표시, USB를 빼거나 시동을 끄지 말라는 안내 | 없음 |
+| 성공 | `Done. Restarting...` | 없음 (재부팅) |
+| 실패 | 멈춘 단계, 단계별 done/failed, undone, 재부팅 안 함 | `CLOSE` / `SAVE LOGS` |
+| MORE | | `BACK` / `CLOSE` / `TOOLS` |
+| TOOLS | | `BACK` / `REINSTALL` / `REMOVE` |
+| REMOVE 확인 | cmu-tune과 aa-dr만 지우고 AA TOUCH, DRIVE TOUCH는 남는다는 안내 | `CANCEL` / `REMOVE` |
+| SAVE LOGS 결과 | 저장 폴더, aa-dr이 이번 주행 동안 멈췄다는 안내 | `LATER` / `RESTART` |
+
+- INSTALL 전에 따로 확인 창을 두지 않습니다. 첫 화면 A가 할 일을 이미 보여 줍니다.
+- aa-dr 자체 메뉴(CHECK, 고급 스위치)로 가는 버튼은 두지 않습니다. 상태는 첫 화면이, 로그는 SAVE LOGS가 맡습니다.
+- REINSTALL은 같은 판이어도 cmu-tune과 aa-dr을 다시 설치합니다.
+
 ## 6. SAVE LOGS
 
 - 버튼 하나로 cmu-tune(menu 5)과 aa-dr(trial 3)을 차례로 실행합니다. USB에는 `logs-<날짜시각>/` 아래 `cmu-tune/`, `aa-dr/`로 모읍니다.

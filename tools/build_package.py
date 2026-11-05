@@ -118,7 +118,7 @@ def main():
     # release_build.py sets CMUTUNE_BUILD_VERSION=<VERSION>-dev.1 for a build from a dirty tree:
     # the car records it, and car/touch.sh ver_lt ranks it below <VERSION>, so the release replaces it
     built = os.environ.get('CMUTUNE_BUILD_VERSION', VERSION)
-    if built != VERSION and not re.fullmatch(re.escape(VERSION) + r'-dev\.[0-9]+', built):
+    if built != VERSION and not re.fullmatch(re.escape(VERSION) + r'-dev\.[0-9]{1,9}', built):
         raise SystemExit(f'CMUTUNE_BUILD_VERSION {built!r} is not {VERSION}-dev.N')
     with open(os.path.join(out, 'version.txt'), 'w') as v:
         v.write(built + '\n')

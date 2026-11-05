@@ -74,7 +74,7 @@ def fetch(item, cache):
 def source_note(item):
     return (f"{item['name']} {item['version']} ({item['license']})\n"
             f"Source: {item['source']}\nArchive: {item['url']}\nsha256: {item['sha256']}\n"
-            'Bundled unmodified by mazda-cmu-tune; see NOTICE.md at the repository root.\n')
+            'Bundled unmodified by mazda-cmu-tune; see NOTICE.md at the root of this USB.\n')
 
 
 def stage_third_party(payloads):
@@ -219,6 +219,10 @@ def main():
     if os.path.exists(a.out):
         raise SystemExit(f'{a.out} exists: use a new output directory')
     dirty = git('status', '--porcelain', '--untracked-files=normal').strip()
+    # index flags hide edits from status: a flagged file makes the tree count as dirty
+    flagged = [l[2:] for l in git('ls-files', '-v').splitlines() if l[:1].islower() or l[:1] == 'S']
+    if flagged:
+        dirty = (dirty + '\n' if dirty else '') + '\n'.join(f'index flag (assume-unchanged/skip-worktree): {f}' for f in flagged)
     if dirty and not a.allow_dirty:
         raise SystemExit('working tree is not clean:\n' + dirty)
     import build_package
@@ -231,6 +235,10 @@ def main():
         raise SystemExit(f'CMU TUNE inputs changed since {prev} but tools/build_package.py VERSION is still '
                          f'{cmutune_version}: cars on that version would keep the old code')
     commit = git('rev-parse', 'HEAD').strip()
+    # what the car will record: a dirty build gets a version below the release that still grows
+    # with every build (ver_lt compares the number after -dev.)
+    # minutes since 1970: 8 digits, fits car/touch.sh ver_lt (9-digit fields) and grows per build
+    built_version = f'{cmutune_version}-dev.{int(__import__("time").time()) // 60}' if dirty else cmutune_version
 
     payloads = {p['name']: fetch(p, a.cache) for p in THIRD_PARTY}
     extra = stage_third_party(payloads)
@@ -242,6 +250,9 @@ def main():
         # the first screen's title, and where this build came from (inside the ZIP, not only the notes)
         title = a.version + ('-dev' if dirty else '')
         extra['cmutune/release.txt'] = (f'{title}\n'.encode(), 0o644)
+        # this repository's license and notices travel with the code they cover
+        extra['LICENSE.txt'] = (open(os.path.join(REPO, 'LICENSE'), 'rb').read(), 0o644)
+        extra['NOTICE.md'] = (open(os.path.join(REPO, 'NOTICE.md'), 'rb').read(), 0o644)
         cc_path = a.arm_cc if os.sep in a.arm_cc else (shutil.which(a.arm_cc) or '')
         if not os.path.isfile(cc_path):
             raise SystemExit(f'--arm-cc {a.arm_cc!r} not found')
@@ -251,7 +262,7 @@ def main():
         cc_sha = hashlib.sha256(open(cc_path, 'rb').read()).hexdigest()
         extra['cmutune/build-info.txt'] = (
             f'release={a.version}\ncommit={commit}\ndirty={"yes" if dirty else "no"}\n'
-            f'cmutune={cmutune_version}\narm_cc={os.path.basename(a.arm_cc)} {cc} sha256={cc_sha}\n'.encode(), 0o644)
+            f'cmutune={built_version}\narm_cc={os.path.basename(a.arm_cc)} {cc} sha256={cc_sha}\n'.encode(), 0o644)
         for arc, (data, mode) in extra.items():
             p = os.path.join(tree, arc)
             os.makedirs(os.path.dirname(p), exist_ok=True)
@@ -261,7 +272,7 @@ def main():
         env = dict(os.environ)
         env.pop('CMUTUNE_BUILD_VERSION', None)   # only this script decides it, never the caller's shell
         if dirty:   # the car records it below the release version, so the release replaces it later
-            env['CMUTUNE_BUILD_VERSION'] = f'{cmutune_version}-dev.1'
+            env['CMUTUNE_BUILD_VERSION'] = built_version
         r = subprocess.run([sys.executable, os.path.join(REPO, 'tools/make_release_zip.py'),
                             '--car-sm', a.car_sm, '--rootfs', a.rootfs, '--arm-cc', a.arm_cc,
                             '--mx5dr-zip', a.mx5dr_zip, '--add-tree', tree, '--out', zip_path],
@@ -276,7 +287,7 @@ def main():
     mx5dr_version, mx5dr_line = m.group(1), f'{m.group(1)} (commit {m.group(2)[:12]})'
     zip_sha = open(zip_path + '.sha256').read().split()[0]
     with open(os.path.join(a.out, 'RELEASE_NOTES.md'), 'w') as f:
-        f.write(notes(a.version, prev, cmutune_version, mx5dr_version, mx5dr_line, THIRD_PARTY,
+        f.write(notes(a.version, prev, built_version, mx5dr_version, mx5dr_line, THIRD_PARTY,
                       os.path.basename(zip_path), zip_sha, commit, bool(dirty)))
     print(f'{zip_path}\nsha256 {zip_sha}\nnotes {os.path.join(a.out, "RELEASE_NOTES.md")} (previous {prev})')
 

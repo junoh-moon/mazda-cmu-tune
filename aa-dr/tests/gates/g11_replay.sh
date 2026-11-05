@@ -38,7 +38,8 @@ base_tag=v1.0.0-beta.17; [ -n "$prefix" ] && base_tag=aa-dr/$base_tag
 base_commit=${G11_BASE_COMMIT:-$(git -C "$repo" rev-parse -q --verify "$base_tag^{commit}" 2>/dev/null || echo 2a154eeb6ce629760c17ea6ec31cdc00929e131a)}
 # inside the monorepo a standalone hash (the documented default, or one quoted in a record) is
 # translated through the history-rewrite map; one that is neither here nor in the map is named
-if [ -n "$prefix" ] && ! git -C "$repo" cat-file -e "$base_commit^{commit}" 2>/dev/null; then
+if [ -n "$prefix" ] && ! git -C "$repo" cat-file -e "$base_commit^{commit}" 2>/dev/null &&
+   ! { git -C "$repo" fetch -q origin "$base_commit" 2>/dev/null && git -C "$repo" cat-file -e "$base_commit^{commit}" 2>/dev/null; }; then
     mapped=$(awk -v h="$base_commit" 'index($1, h) == 1 {print $2; exit}' "$repo/docs/MONOREPO_COMMIT_MAP.txt" 2>/dev/null)
     if [ -n "$mapped" ]; then base_commit=$mapped
     else echo "FAIL: baseline $base_commit is a standalone mazda-aa-dr hash not in docs/MONOREPO_COMMIT_MAP.txt"; exit 1; fi

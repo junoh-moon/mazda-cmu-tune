@@ -42,6 +42,8 @@ kind=\$1; text=''
 for a in "\$@"; do case "\$a" in --text=*) text=\${a#--text=};; esac; done
 echo "\$kind|\$text" >> "$DLOG"; echo "\$kind|\$text" >> "$F/alldialogs"
 [ "\$kind" = --info ] && exit 0
+# dialog.hook: something changes on the car while this screen is open (runs once)
+if [ -f "$F/dialog.hook" ]; then sh "$F/dialog.hook"; rm -f "$F/dialog.hook"; fi
 if [ -f "$F/dialog.slow" ]; then u=\$(cut -d' ' -f1 "$F/proc/uptime" | cut -d. -f1); echo "\$((u + 3)).00 1.00" > "$F/proc/uptime"; fi
 a=\$(head -n 1 "$ANS" 2>/dev/null); sed -i 1d "$ANS" 2>/dev/null
 [ -n "\$a" ] || { echo NO_ANSWER >> "$DLOG"; exit 9; }
@@ -213,7 +215,7 @@ check 'update: trial 1 ran, car records 1.0.6, files match, restarted' '[ "$(kin
 reset
 
 # 5. TOOLS, REINSTALL: CMU TUNE and AA DR again although current
-touch_run 0 2 1
+touch_run 0 2 1 1
 check 'reinstall: AA DR installed again, CMU TUNE on, restarted' '[ "$(kinds)" = "1 0 |" ] && ct_on && pin_ok && restarted'
 reset
 
@@ -250,7 +252,7 @@ reset
 ct_stock_on; mv "$AP/libpatch-svcjcinavi.so" "$F/svcjcinavi.away"
 touch_run 1 0
 mv "$F/svcjcinavi.away" "$AP/libpatch-svcjcinavi.so"
-check 'aa touch fails: told where it stopped, not restarted' 'grep -q "Stopped at: AA TOUCH" "$DLOG" && grep -q "not restarted" "$DLOG" && ! restarted'
+check 'incomplete aa touch package: planned as cannot be added, not a failure' 'grep -qE "AA TOUCH +cannot be added +CHECK" "$DLOG" && ! grep -q "Stopped at" "$DLOG" && ! restarted'
 check 'aa touch fails: CMU TUNE back on over the same files, AA DR follows' 'sm_is "$CT_STOCK" && prof_on && [ ! -d "$OA" ] && pin_ok'
 reset
 
@@ -290,7 +292,7 @@ echo tripped > "$F/reb.mode"
 touch_run 0 1
 check 'aa dr stopped: screen C, nothing changed' 'grep -q "stopped itself" "$DLOG" && sm_is "$CAR_SUM" && [ ! -f "$F/trial.calls" ]'
 echo tripped > "$F/reb.mode"
-touch_run 0 2 1
+touch_run 0 2 1 1
 check 'aa dr stopped, REINSTALL: its logs saved first, then installed, CMU TUNE on, restarted' '[ "$(kinds)" = "3 |1 0 |" ] && ct_on && pin_ok && restarted'
 reset
 # 16c. registration lost earlier (pins on other files), everything else current: REPAIR, not "up to date"
@@ -314,7 +316,7 @@ reset
 CT_STOCK=$(m5 "$F/jci/sm/sm.conf"); mv "$AP/libpatch-svcjcinavi.so" "$F/svcjcinavi.away"
 touch_run 1 0
 mv "$F/svcjcinavi.away" "$AP/libpatch-svcjcinavi.so"
-check 'aa touch refused up front: CMU TUNE never turned off' 'grep -q "Stopped at: AA TOUCH" "$DLOG" && grep -q "cannot be added" "$DLOG" && sm_is "$CT_STOCK" && prof_on && ! grep -q "^== menu 4" "$LOG_U"'
+check 'aa touch refused up front: CMU TUNE never turned off' 'grep -qE "AA TOUCH +cannot be added +CHECK" "$DLOG" && sm_is "$CT_STOCK" && prof_on && ! grep -q "^== menu 4" "$LOG_U"'
 reset
 # 16g. REMOVE: AA DR's uninstall leaves it installed (its menu still exits 0): said so
 ct_off_car; touch_run 1; reset
@@ -331,7 +333,7 @@ check 'save: a failed AA DR export is not filed or called saved' '! ls "$LD"/aa-
 rm -rf "$U"/logs-* "$U"/mx5dr-logs-* "$U/cmutune-logs/save-002" "$U/trial.savefail.dummy"; reset
 # 16i. REINSTALL never installs an older CMU TUNE than the car has
 echo 9.9.9 > "$F/data_persist/cmu-tune/installed-version"
-touch_run 0 2 1
+touch_run 0 2 1 1
 check 'reinstall with an older stick: CMU TUNE row says so, the car keeps its version' 'grep -q "9.9.9 (USB older)" "$DLOG" && [ "$(cat "$F/data_persist/cmu-tune/installed-version")" = 9.9.9 ]'
 cat "$U/cmutune/version.txt" > "$F/data_persist/cmu-tune/installed-version"; reset
 # 16j. a stick without the third-party packages never plans to add them
@@ -352,7 +354,7 @@ check 'stopped aa dr, newer on the stick: screen C, not updated' 'grep -q "stopp
 reset
 # 17b. REINSTALL of a stopped AA DR when its logs cannot be saved: nothing changes
 echo tripped > "$F/reb.mode"; : > "$F/trial.savefail"
-touch_run 0 2 1
+touch_run 0 2 1 1
 check 'stopped aa dr, logs not saved: not installed again, nothing changed' 'grep -q "could not be saved" "$DLOG" && [ "$(kinds)" = "3 |" ] && [ "$(car_v)" != 1.0.9 ] && ! restarted'
 rm -rf "$U"/logs-* "$U"/mx5dr-logs-*; echo "$(car_v)" > "$U/bundle-version"; reset
 # 17c. AA DR reports a pending transaction: recovered (menu 4, then 1), never "restart the car"
@@ -366,7 +368,7 @@ install_mx5dr "$(cat "$U/bundle-version")"; reset
 echo notenabled > "$F/reb.mode"
 touch_run 0 1
 check 'not-ready aa dr: screen C points to REINSTALL' 'grep -q "not ready" "$DLOG" && grep -q "TOOLS, REINSTALL" "$DLOG" && [ ! -f "$F/trial.calls" ]'
-echo notenabled > "$F/reb.mode"; touch_run 0 2 1
+echo notenabled > "$F/reb.mode"; touch_run 0 2 1 1
 check 'not-ready aa dr, REINSTALL: installed again, restarted' '[ "$(kinds)" = "1 0 |" ] && pin_ok && restarted'
 reset
 # 17d. AA TOUCH missing while the car has a newer CMU TUNE than the stick: not added (no downgrade)
@@ -439,11 +441,13 @@ ct_off_car; echo '1 precheck_failed:locked' > "$F/reb.mode"
 CMUTUNE_MOUNT=$F/fakemount touch_run 1 0
 check 'read-only not restored (menu said so), no restart: told at the end' '! restarted && grep -q "One last step did not finish" "$DLOG" && grep -q "^readonly: root stays writable" "$LOG_U"'
 rm -f "$F/fakemount"; reset; repin
-printf 'rootfs / rootfs rw 0 0\n' > "$F/proc/mounts"; touch_run 1; reset   # CMU TUNE on again
+rm -f "$F/proc/mounts"; touch_run 1; reset   # CMU TUNE on again
+printf 'rootfs / rootfs ro 0 0\n' > "$F/proc/mounts"
+echo "printf 'rootfs / rootfs rw 0 0\\n' > '$F/proc/mounts'" > "$F/tt.hook"   # TouchTune leaves / rw, says so only in its log
 dt_off; : > "$F/tt.fail"
 touch_run 1 0
 check 'root still rw after a failure (no helper said so): told at the end' '! restarted && grep -q "Stopped at: DRIVE TOUCH" "$DLOG" && grep -q "One last step did not finish" "$DLOG"'
-rm -f "$F/proc/mounts"; reset; dt_on
+rm -f "$F/proc/mounts" "$F/tt.hook"; reset; dt_on
 # finished automatic rollback: tidied up behind one notice
 printf '4\n0\n' | $SHELL_BIN "$U/cmutune/menu" >/dev/null 2>&1; echo reason=test > "$RB/rollback-6.txt"
 touch_run
@@ -525,6 +529,40 @@ touch_run 1 0
 check 'touchtune leaves Common.js patched, keys restored: the screen shows Common.js changed' 'grep -q "Stopped at: DRIVE TOUCH" "$DLOG" && grep -q "Common.js=stock" "$DLOG" && grep -q "Common.js=patched" "$DLOG" && ! grep -q "Nothing was changed" "$DLOG"'
 rm -f "$F/tt.hook"; reset; dt_on
 
+# 25. review round 5 (codex)
+# 25a. AA DR stops itself while the first screen is open: INSTALL plans again and refuses
+echo 1.0.9 > "$U/bundle-version"
+echo "echo tripped > '$F/reb.mode'" > "$F/dialog.hook"
+touch_run 1 0 1
+check 'aa dr stopped while the screen was open: INSTALL refuses, nothing ran' 'grep -q "stopped itself" "$DLOG" && [ ! -f "$F/trial.calls" ] && [ "$(car_v)" != 1.0.9 ] && ! restarted'
+echo "$(car_v)" > "$U/bundle-version"; reset
+# 25b. SAVE LOGS while AA DR is not running for good (not_enabled): no promise that a restart fixes it
+echo notenabled > "$F/reb.mode"
+touch_run 1
+check 'save logs, aa dr not running: told to REINSTALL, no RESTART question' 'grep -q "was not running and stays so" "$DLOG" && ! grep -q "Restart now to turn it back on" "$DLOG" && ! restarted'
+rm -rf "$U"/logs-* "$U"/mx5dr-logs-*; reset
+
+# 26. review round 5 (code-review)
+# 26a. REINSTALL asks first; CANCEL changes nothing
+touch_run 0 2 1 0
+check 'reinstall: asks first, CANCEL changes nothing' 'grep -q "Reinstall CMU TUNE and AA DR?" "$DLOG" && grep -q "options go back" "$DLOG" && [ ! -f "$F/trial.calls" ] && ! restarted'
+reset
+# 26b. AA TOUCH that cannot be added does not hold back the other parts
+ct_off_car; rm -rf "$OA"; cp "$STOCK_SM/sm.conf" "$STOCK_SM/sm_WCP.conf" "$F/jci/sm/"
+sed -i 's/name="jcinavi"/name="jcinavi2"/' "$F/jci/sm/sm.conf"; repin
+touch_run 0 1
+check 'aa touch cannot be added: CHECK, not ADD, INSTALL still offered' 'grep -qE "AA TOUCH +cannot be added +CHECK" "$DLOG" && grep -q "INSTALL does the marked" "$DLOG"'
+ct_off_car; reset
+# 26c. AA DR stopped and also interrupted: stopped wins (records first), not recovered by INSTALL
+echo tripped > "$F/reb.mode"; : > "$MX/pending"
+touch_run 0 1
+check 'stopped and interrupted: screen C stopped, nothing ran' 'grep -q "stopped itself" "$DLOG" && [ ! -f "$F/trial.calls" ]'
+rm -f "$MX/pending"; reset
+# 26d. a root that was already writable before the stick went in is not reported as our failure
+printf 'rootfs / rootfs rw 0 0\n' > "$F/proc/mounts"
+touch_run 0 1
+check 'root rw from before: no "one last step" notice' '! grep -q "One last step did not finish" "$DLOG"'
+rm -f "$F/proc/mounts"; reset
 # 13. a second start while one runs leaves quietly; a left-over lock file does not block
 ( flock 8; sleep 30 ) 8> "$F/tmp/cmutune-touch.lock" & SPID=$!; sleep 1
 touch_run 1

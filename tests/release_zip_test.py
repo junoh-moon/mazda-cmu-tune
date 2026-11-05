@@ -112,5 +112,70 @@ with tempfile.TemporaryDirectory() as t:
     except SystemExit:
         check('tag with v is not a version', True)
 
+
+def raises(f, text):
+    try:
+        f()
+    except SystemExit as e:
+        return text in str(e)
+    return False
+
+
+# Where the bundled mazda-aa-dr came from in this repository (synthetic Git repository, no OEM data).
+with tempfile.TemporaryDirectory() as t:
+    import subprocess
+
+    def g(*args):
+        return subprocess.run(['git', '-c', 'user.name=t', '-c', 'user.email=t@example.invalid', *args],
+                              cwd=t, check=True, capture_output=True, text=True).stdout.strip()
+
+    def write(rel, text):
+        p = os.path.join(t, rel)
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        open(p, 'w').write(text)
+
+    g('init', '-q')
+    write('aa-dr/src/core.c', 'int x;\n')
+    write('aa-dr/packaging/trial', 'menu\n')
+    write('aa-dr/tools/make_usb_zip.py', 'tool\n')
+    write('car/touch.sh', 'cmu-tune\n')
+    g('add', '.')
+    g('commit', '-qm', 'one')
+    c1 = g('rev-parse', 'HEAD')
+    old = 'a' * 40
+    write('map.txt', f'# header\n{old} {c1}\n')
+    m.REPO, m.COMMIT_MAP = t, os.path.join(t, 'map.txt')
+
+    check('monorepo commit taken as is', m.mx5dr_commit_here(c1) == c1)
+    check('standalone hash translated through the commit map', m.mx5dr_commit_here(old) == c1)
+    check('unknown hash: refused', raises(lambda: m.mx5dr_commit_here('b' * 40), 'neither in this repository'))
+    check('short or missing source_commit: refused', raises(lambda: m.mx5dr_commit_here(c1[:12]), 'no full')
+          and raises(lambda: m.mx5dr_commit_here(None), 'no full'))
+    check('unchanged aa-dr: no drift', m.mx5dr_drift(c1) == [])
+
+    write('aa-dr/tools/make_usb_zip.py', 'tool v2\n')
+    write('car/touch.sh', 'cmu-tune v2\n')
+    g('commit', '-qam', 'tooling and cmu-tune only')
+    check('build tooling and cmu-tune changes are not drift', m.mx5dr_drift(c1) == [])
+    write('aa-dr/src/core.c', 'int y;\n')
+    check('uncommitted shipped source change is drift', m.mx5dr_drift(c1) == ['aa-dr/src/core.c'])
+    g('commit', '-qam', 'source')
+    write('aa-dr/packaging/new.sh', 'new\n')
+    check('committed change and new untracked file are drift',
+          m.mx5dr_drift(c1) == ['aa-dr/packaging/new.sh', 'aa-dr/src/core.c'])
+    g('checkout', '-q', '-b', 'side', c1)
+    write('aa-dr/src/core.c', 'int z;\n')
+    g('commit', '-qam', 'side')
+    side = g('rev-parse', 'HEAD')
+    g('checkout', '-q', '-')
+    check('bundle commit not an ancestor of HEAD: refused',
+          raises(lambda: m.mx5dr_drift(side), 'not an ancestor'))
+
+    check('no aa-dr tag: latest unknown', m.latest_mx5dr() is None)
+    for tag in ('aa-dr/v1.0.5', 'aa-dr/v1.0.6', 'aa-dr/v1.0.7-rc.1', 'aa-dr/v1.0.0-beta.17', 'v0.7.7'):
+        g('tag', tag, c1)
+    check('latest release from aa-dr/ tags, release candidates and cmu-tune tags ignored',
+          m.latest_mx5dr() == '1.0.6')
+
 print(f'{ok}/{ok + bad} passed')
 sys.exit(1 if bad else 0)

@@ -14,8 +14,12 @@ What this build assumes about mazda-aa-dr (keep in step with its docs/INTEROP_KO
 a release ZIP with a .sha256 beside it, exactly one root .up entry, a SHA256SUMS listing every other
 file, touch.sh + trial + rebaseline.sh at the root (rebaseline.sh --version prints contract=1), and
 one version in bundle-version, build-info.json "version" and the file name. Bundles whose SHA256SUMS lists the .up entry (v1.0.2 and older; their
-own manifest check rejects that line) are refused. A bundle older than mazda-aa-dr's latest release
+own manifest check rejects that line) are refused. A bundle older than the latest aa-dr/vX.Y.Z tag
 only warns: pick the combination deliberately and name it in the release notes.
+mazda-aa-dr lives in aa-dr/ of this repository; its ZIP still comes from its own gated release.
+The bundle's build-info source_commit (a standalone hash is translated with
+aa-dr/docs/MONOREPO_COMMIT_MAP.txt) must be an ancestor of HEAD, and aa-dr's shipped inputs
+(MX5DR_SHIPPED) must not have changed since; --mx5dr-drift-ok bundles such a combination anyway.
 The recipes quote short anchor lines of Mazda/JCI files: attach the ZIP only to a PRIVATE repository
 release until that is decided otherwise.
 Usage: make_release_zip.py --car-sm DIR --rootfs DIR [--mx5dr-zip Z] --out cmutune-vX.Y.Z.zip
@@ -41,7 +45,6 @@ def put(z, arc, data, mode=0o644):
     z.writestr(info, data)
 
 
-MX5DR_REPO = 'junoh-moon/mazda-aa-dr'
 VERSION = re.compile(r'^(\d+)\.(\d+)\.(\d+)(?:-rc\.(\d+))?$')
 
 
@@ -131,25 +134,60 @@ def mx5dr_members(path):
     return out, entries, version, want
 
 
+COMMIT_MAP = os.path.join(REPO, 'aa-dr/docs/MONOREPO_COMMIT_MAP.txt')
+# aa-dr inputs that end up in its bundle (compiled or copied as is). Build tooling such as
+# make_usb_zip.py or build_arm.py is not shipped, so a change there does not stale a bundle.
+MX5DR_SHIPPED = ('aa-dr/src', 'aa-dr/packaging', 'aa-dr/Makefile', 'aa-dr/tools/analyze_logs.py')
+
+
+def git(*args):
+    return subprocess.run(['git', *args], cwd=REPO, capture_output=True, text=True)
+
+
+def mx5dr_commit_here(source_commit):
+    """The bundle's source commit as a commit of this repository: as is when the bundle was built
+    in the monorepo, through the git-filter-repo map when it was built in standalone mazda-aa-dr."""
+    if not re.fullmatch(r'[0-9a-f]{40}', source_commit or ''):
+        raise SystemExit(f'mazda-aa-dr build-info.json has no full source_commit: {source_commit!r}')
+    if git('cat-file', '-e', source_commit + '^{commit}').returncode == 0:
+        return source_commit
+    if os.path.exists(COMMIT_MAP):
+        for line in open(COMMIT_MAP):
+            old, _, new = line.strip().partition(' ')
+            if old == source_commit:
+                return new
+    raise SystemExit(f'mazda-aa-dr source commit {source_commit} is neither in this repository '
+                     f'nor in {os.path.relpath(COMMIT_MAP, REPO)}')
+
+
+def mx5dr_drift(commit):
+    """aa-dr shipped inputs in this checkout that differ from the bundle's commit (tracked changes,
+    committed or not, and new untracked files). Empty when the bundle is current."""
+    if git('merge-base', '--is-ancestor', commit, 'HEAD').returncode != 0:
+        raise SystemExit(f'mazda-aa-dr bundle commit {commit[:12]} is not an ancestor of HEAD')
+    diff = git('diff', '--name-only', commit, '--', *MX5DR_SHIPPED)
+    new = git('ls-files', '--others', '--exclude-standard', '--', *MX5DR_SHIPPED)
+    if diff.returncode or new.returncode:
+        raise SystemExit(f'git could not compare aa-dr with {commit[:12]}: {diff.stderr}{new.stderr}')
+    return sorted(set(diff.stdout.split()) | set(new.stdout.split()))
+
+
 def latest_mx5dr():
-    """Latest non-prerelease tag without the v, or None when GitHub cannot be asked."""
-    try:
-        r = subprocess.run(['gh', 'release', 'list', '-R', MX5DR_REPO, '--exclude-pre-releases', '--exclude-drafts',
-                            '-L', '1', '--json', 'tagName', '-q', '.[0].tagName'],
-                           capture_output=True, text=True, timeout=30)
-    except (OSError, subprocess.TimeoutExpired):
-        return None
-    tag = r.stdout.strip()
-    if r.returncode != 0 or not tag.startswith('v') or not VERSION.match(tag[1:]):
-        return None
-    return tag[1:]
+    """Latest released mazda-aa-dr version from this repository's aa-dr/vX.Y.Z tags (release
+    candidates excluded), or None when there is none."""
+    r = git('tag', '--list', 'aa-dr/v*')
+    versions = [t[len('aa-dr/v'):] for t in r.stdout.split()
+                if VERSION.match(t[len('aa-dr/v'):]) and '-rc.' not in t]
+    return max(versions, key=version_key) if versions else None
 
 
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--car-sm', required=True)
     ap.add_argument('--rootfs', required=True)
-    ap.add_argument('--mx5dr-zip')
+    ap.add_argument('--mx5dr-zip', help='verified mazda-aa-dr release ZIP (its own release gates), .sha256 beside it')
+    ap.add_argument('--mx5dr-drift-ok', action='store_true',
+                    help='bundle it even though aa-dr shipped inputs changed since its commit (name it in the notes)')
     ap.add_argument('--arm-cc', required=True, help='ARM cross compiler for the Meters daemon (see build_package.py)')
     ap.add_argument('--out', required=True)
     a = ap.parse_args()
@@ -168,9 +206,22 @@ def main():
     if a.mx5dr_zip:
         members, dropped, mx5dr_ver, mx5dr_sum = mx5dr_members(a.mx5dr_zip)
         print(f'mazda-aa-dr: {len(members)} files, left out {len(dropped)} entry file(s)')
+        info = json.loads(members.get('build-info.json', b'{}'))
+        if info.get('source_modified') is not False:
+            raise SystemExit('mazda-aa-dr bundle was not built from a clean commit (build-info source_modified)')
+        mx5dr_here = mx5dr_commit_here(info.get('source_commit'))
+        drift = mx5dr_drift(mx5dr_here)
+        if drift:
+            shown = ', '.join(drift[:8]) + (' ...' if len(drift) > 8 else '')
+            if not a.mx5dr_drift_ok:
+                raise SystemExit(f'aa-dr changed since the bundled mazda-aa-dr {mx5dr_ver} '
+                                 f'({mx5dr_here[:12]}): {shown}. Release aa-dr first, or pass '
+                                 '--mx5dr-drift-ok to bundle this combination deliberately')
+            print(f'WARNING: bundling mazda-aa-dr {mx5dr_ver} although aa-dr changed since: {shown}',
+                  file=sys.stderr)
         latest = latest_mx5dr()
         if latest is None:
-            print(f'WARNING: could not ask GitHub for the latest {MX5DR_REPO} release', file=sys.stderr)
+            print('WARNING: no aa-dr/vX.Y.Z release tag in this repository', file=sys.stderr)
         elif version_key(mx5dr_ver) < version_key(latest):
             print(f'WARNING: bundling mazda-aa-dr {mx5dr_ver}; latest release is {latest}', file=sys.stderr)
         for n, b in members.items():
@@ -197,8 +248,9 @@ def main():
     open(a.out + '.sha256', 'w').write(f'{digest}  {os.path.basename(a.out)}\n')
     print(f'{a.out}: {len(files)} files, sha256 {digest}')
     if a.mx5dr_zip:
-        commit = json.loads(members.get('build-info.json', b'{}')).get('source_commit', 'unknown')
-        print(f'release notes: bundled mazda-aa-dr v{mx5dr_ver} (commit {commit}), '
+        built = info.get('source_commit')
+        where = mx5dr_here if mx5dr_here == built else f'{mx5dr_here}, standalone {built}'
+        print(f'release notes: bundled mazda-aa-dr v{mx5dr_ver} (commit {where}), '
               f'{os.path.basename(a.mx5dr_zip)} sha256 {mx5dr_sum}')
 
 

@@ -1,5 +1,7 @@
 # Project guidance for automated contributors
 
+Monorepo (since 2026-11-05): this project is the `aa-dr/` folder of the mazda-cmu-tune repository; run its commands from here. Every commit hash quoted below or in docs/validation is a standalone mazda-aa-dr hash: translate it with `docs/MONOREPO_COMMIT_MAP.txt` (the archived standalone repository still resolves the old ones). Release tags here are `aa-dr/vX.Y.Z`. The combined cmu-tune release checks a bundled aa-dr ZIP against this tree (`../tools/make_release_zip.py`). License: MIT (`../LICENSE`, exceptions in `../NOTICE.md`).
+
 Read `docs/STATUS_KO.md`, `docs/REVIEW_2026-09-28_KO.md`, and the relevant source before proposing a change. Those current status documents supersede historical design and installation GO statements.
 
 For release work, read `docs/RELEASING_KO.md`. **Release ZIPs must be self-contained:** include the `mp3/`, `js/` shell-entry files and `USB_ENTRY_NOTICE.md` (build without `--shell-only`) so the user can install from the ZIP alone; shell-only ZIPs are only for an explicit owner request. Review/Ready/LGTM, merge and release publication are separate requested actions; do not infer one from another. A request that already authorizes publication does not require duplicate approval. Pin the commit and verify the published installation ZIP; source merging alone is not deployment.

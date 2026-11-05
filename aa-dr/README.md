@@ -1,5 +1,10 @@
 # mazda-aa-dr
 
+> Since 2026-11-05 this project lives in the `aa-dr/` folder of the
+> [mazda-cmu-tune](https://github.com/junoh-moon/mazda-cmu-tune) repository, with its full history.
+> Commit hashes quoted in these docs are the standalone ones; find the new ones in
+> [docs/MONOREPO_COMMIT_MAP.txt](docs/MONOREPO_COMMIT_MAP.txt). Release tags are `aa-dr/vX.Y.Z`.
+
 Experimental **Android Auto (AA) / Dead Reckoning (DR)** research for first-generation Mazda Connect, targeting **NA 74.00.324A** and a 2019 MX-5 ND2.
 
 ## Current release: v1.0.0 stable (final)
@@ -126,7 +131,7 @@ The packaging identity tests require separately obtained matching stock firmware
 
 This repository contains authored source, tests, technical interpretation, and validation records. OEM firmware, extracted libraries/maps, disassembly dumps, personal download links, vehicle location logs, the toolchain, and prebuilt installation bundles are omitted. Firmware hashes and narrow compatibility signatures remain so the target can be identified. The historical archive and imported-source identities are recorded in `validation/source-import.json`.
 
-No project license has been selected yet. See [provenance](docs/PROVENANCE.md) for referenced projects and the limits of the imported evidence.
+License: MIT, see the repository [LICENSE](../LICENSE) and the exceptions in [NOTICE.md](../NOTICE.md) (the third-party USB entry `run.js`; the ODbL tunnel database). See [provenance](docs/PROVENANCE.md) for referenced projects and the limits of the imported evidence.
 
 ## Merged source: live sensor SHADOW calculation
 

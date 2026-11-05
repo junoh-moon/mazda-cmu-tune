@@ -2,6 +2,13 @@
 
 Gen6 Mazda Connect 헤드유닛(CMU)을 순정 펌웨어 그대로 두고 가볍게 다듬는 도구입니다. 쓰지 않는 서비스를 끄고, 알려진 버그를 고치고, 부팅과 메모리를 측정합니다.
 
+이 저장소에는 두 프로젝트가 함께 있습니다. 릴리즈 USB 하나에 둘을 같이 담기 때문입니다.
+
+| 폴더 | 내용 |
+|---|---|
+| 루트 (`car/`, `tools/`, `meters/` 등) | CMU TUNE |
+| [`aa-dr/`](aa-dr/) | mazda-aa-dr: Android Auto 터널 추측 항법. 2026-11-05에 별도 저장소의 히스토리를 그대로 옮겨 왔습니다. 문서에 적힌 예전 커밋 해시는 [`aa-dr/docs/MONOREPO_COMMIT_MAP.txt`](aa-dr/docs/MONOREPO_COMMIT_MAP.txt)에서 새 해시를 찾을 수 있습니다. 태그는 `aa-dr/vX.Y.Z`입니다. |
+
 - 대상: 2019 MX-5 ND2, Mazda Connect **NA 74.00.324A**. 다른 펌웨어에서는 설치기가 스스로 거부합니다.
 - 상태: **실차 미검증.** 호스트 fixture 테스트와 원본 Service Manager를 띄운 QEMU 의존성 검증까지만 통과했습니다.
 
@@ -44,15 +51,17 @@ python3 tests/meters_daemon_test.py      # METERS_CFLAGS="-g -fsanitize=address,
 node tests/meters_gui_test.js
 ```
 
-계기판 데몬은 ARM으로 빌드해야 합니다. `build_package.py`와 `make_release_zip.py`에 `--arm-cc <m3 툴체인 gcc>`를 줍니다(mazda-aa-dr `docs/toolchain.md`의 고정 툴체인). 릴리즈 ZIP은 데몬 없이는 만들어지지 않습니다.
+계기판 데몬은 ARM으로 빌드해야 합니다. `build_package.py`와 `make_release_zip.py`에 `--arm-cc <m3 툴체인 gcc>`를 줍니다([`aa-dr/docs/toolchain.md`](aa-dr/docs/toolchain.md)의 고정 툴체인, 받아 두면 `aa-dr/tools/m3-toolchain/`). 릴리즈 ZIP은 데몬 없이는 만들어지지 않습니다.
 
 USB에 풀기만 하면 되는 ZIP은 `tools/make_release_zip.py`로 만듭니다(같은 인자에 `--mx5dr-zip <mazda-aa-dr 릴리즈 ZIP>`, `--out cmutune-vX.Y.Z.zip`).
+- mazda-aa-dr ZIP은 aa-dr 자체 릴리즈 절차(고정 툴체인 빌드, QEMU·리플레이 게이트)로 만든 것을 씁니다.
+- 그 ZIP이 이 저장소의 어느 커밋에서 빌드됐는지 확인하고, 그 뒤로 aa-dr의 제품 입력(`aa-dr/src`, `aa-dr/packaging`, `aa-dr/Makefile`, `aa-dr/tools/analyze_logs.py`)이 바뀌었으면 빌드를 멈춥니다. 알고 묶을 때만 `--mx5dr-drift-ok`를 주고, 릴리즈 노트에 적습니다.
 - 차에서는 키보드를 쓰지 않습니다. USB를 꽂으면 뜨는 화면 버튼(`car/touch.sh`)에서 `INSTALL` 또는 `REMOVE`를 누르면 됩니다. 창을 그냥 닫는 `CLOSE`는 `MORE` 안에, 로그 저장과 mazda-aa-dr 화면은 `MORE` → `TOOLS` 안에 있습니다.
 - v0.4.0부터 ZIP의 `cmutune/`에는 순정 파일이 들어 있지 않습니다. 다만 레시피에 순정 코드의 짧은 줄(고칠 줄)이 들어 있으므로, 공개 여부는 따로 판단합니다. 지금은 비공개 레포의 릴리즈에만 올립니다.
 
 ## mazda-aa-dr과 함께 쓰기
 
-[mazda-aa-dr](https://github.com/junoh-moon/mazda-aa-dr)은 `sm.conf`의 해시를 고정해 둡니다. 그래서 CMU TUNE을 설치하거나 제거하면 mazda-aa-dr도 새 `sm.conf`로 다시 등록해야 합니다.
+mazda-aa-dr([`aa-dr/`](aa-dr/))은 `sm.conf`의 해시를 고정해 둡니다. 그래서 CMU TUNE을 설치하거나 제거하면 mazda-aa-dr도 새 `sm.conf`로 다시 등록해야 합니다.
 - `INSTALL`/`REMOVE`가 차에 설치된 mazda-aa-dr의 `tools/rebaseline.sh`로 다시 등록까지 이어서 처리합니다. 재설치가 아니므로 버전과 실험 기능 설정은 그대로입니다.
 - 차의 mazda-aa-dr이 이 스크립트가 없는 구버전이면, 같은 버튼으로 USB에 든 mazda-aa-dr로 먼저 업데이트합니다.
 - 다시 등록에 실패하면 설치를 되돌립니다.
@@ -61,6 +70,11 @@ USB에 풀기만 하면 되는 ZIP은 `tools/make_release_zip.py`로 만듭니�
 
 ## 라이선스
 
-[GPL-3.0](LICENSE). 단, `vm/qemu-7.2.22-cmu-gpio-readback.patch`는 QEMU를 수정하는 파일이므로 GPL-2.0-or-later입니다.
+[MIT](LICENSE). `aa-dr/` 포함 저장소 전체에 적용됩니다. 예외는 [NOTICE.md](NOTICE.md)에 있습니다.
+- `vm/qemu-7.2.22-cmu-gpio-readback.patch`는 QEMU를 수정하는 파일이므로 GPL-2.0-or-later입니다.
+- `aa-dr/packaging/usb-entry/`의 `run.js`는 라이선스가 없는 외부 저장소에서 온 것이라 MIT로 다시 허락하지 않습니다.
+- OSM 터널 데이터는 ODbL 1.0입니다.
+
+v0.7.7까지는 GPL-3.0이었습니다. 저작자가 한 사람이라 2026-11-05에 MIT로 바꿨습니다.
 
 Mazda, Mazda Connect, MX-5는 각 소유자의 상표입니다. 이 프로젝트는 Mazda나 다른 어떤 업체와도 관계가 없습니다.

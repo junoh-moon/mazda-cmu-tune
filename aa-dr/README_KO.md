@@ -1,5 +1,8 @@
 # mazda-aa-dr
 
+> 2026-11-05부터 이 프로젝트는 [mazda-cmu-tune](https://github.com/junoh-moon/mazda-cmu-tune) 저장소의 `aa-dr/` 폴더에 히스토리째 들어 있다.
+> 문서에 적힌 커밋 해시는 별도 저장소 시절의 것이며, 새 해시는 [docs/MONOREPO_COMMIT_MAP.txt](docs/MONOREPO_COMMIT_MAP.txt)에서 찾는다. 릴리즈 태그는 `aa-dr/vX.Y.Z`다.
+
 **AA = Android Auto, DR = Dead Reckoning(추측항법).** 2019 MX-5 ND2의 1세대 Mazda Connect **NA 74.00.324A**에서 차량 위치 전달과 터널 내 추측항법을 연구한다.
 
 ## 현재판: v1.0.0 안정판 (마지막 판)
@@ -111,4 +114,4 @@ ZIP에 동봉한 [전원 상태·설치·재부팅·USB 교체·회수 안내](p
 
 Linux 호스트에 C/C++ 컴파일러, make, Python 3, Git, pkg-config, D-Bus 개발 파일을 준비한 뒤 `make test`를 실행한다. 원본 펌웨어가 필요한 설치 fixture는 공개하지 않으며, 없으면 해당 시험은 skip으로 표시된다. 상세 방법은 [CONTRIBUTING.md](CONTRIBUTING.md)와 [ARM 도구체인](docs/toolchain.md)에 있다.
 
-소스·설계·검증 기록을 공개한다. 원본 펌웨어·라이브러리·지도·디스어셈블 덤프·개인 공유 링크·실차 이동 로그·빌드된 설치 묶음은 포함하지 않는다. 과거 설치 문서는 검토용 기록이며 현재 설치 안내가 아니다. 프로젝트 라이선스는 아직 선택하지 않았다.
+소스·설계·검증 기록을 공개한다. 원본 펌웨어·라이브러리·지도·디스어셈블 덤프·개인 공유 링크·실차 이동 로그·빌드된 설치 묶음은 포함하지 않는다. 과거 설치 문서는 검토용 기록이며 현재 설치 안내가 아니다. 라이선스는 MIT다. 저장소의 [LICENSE](../LICENSE)와 예외를 적은 [NOTICE.md](../NOTICE.md)(외부 USB 진입 파일 `run.js`, ODbL 터널 DB)를 본다.

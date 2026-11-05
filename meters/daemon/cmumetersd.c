@@ -12,7 +12,8 @@
  *     dies while holding it blocks the VDT writer and the Service Manager resets the unit (mazda-aa-dr
  *     field trial 2026-10-04). Aligned 32-bit reads cannot tear on ARM; values from one tick are not
  *     guaranteed to come from one writer update, which is fine for a display.
- *   - No fork/exec, no other process is signalled, nothing is written outside our own log and state.
+ *   - The only child is the log gzip (sh + busybox gzip, nice 19; see "log files"); no other process is
+ *     signalled; nothing is written outside our own logs and state.
  *   - Without a page the daemon samples the SMDB (TRACE history, learning, FUEL) as soon as the
  *     database is mapped and valid (looked for every 2 s); frames and D-Bus stay page-only. Flash
  *     writes of the state file wait until 60 s after start (--idle-after-ms, the boot); the log gets
@@ -31,9 +32,11 @@
  *   --shm-history, --shm-vdm: the stock EEM databases read for FUEL (TOTAL AVG; per-drive values, log only)
  *   --minute-ms N:     the length of a FUEL chart minute (default 60000; shorter for tests)
  *   --ds-replay FILE:  tests only: the downshift rules over recorded samples, then exit (see ds_replay)
+ *   --log-segment N, --log-budget N (bytes, every log), --log-floor-mb N, --log-mark-ms N: tests only (see "log files")
  */
 #define _GNU_SOURCE
 #include <arpa/inet.h>
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <math.h>
@@ -49,16 +52,19 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
+#include <sys/syscall.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
 #define MAX_CLIENTS 3
 #define RX_MAX 2048
 #define TX_MAX 8192        /* fits the TRACE history message (about 3.7 KB), the FUEL message and frames behind it */
-#define LOG_MAX_BYTES 65536
 
 /* ---------- small utilities ---------- */
 
@@ -88,16 +94,168 @@ static void mkdir_parent(const char *path)
     mkdir(d, 0755);
 }
 
-static void vlog_to(const char *path, off_t max, const char *fmt, va_list ap)
+/* ---------- log files ----------
+ * meters.txt, meters.txt.slip and meters.txt.ds are each appended to a live file. Past its segment
+ * size the live file is renamed to a closed segment <log>.NNNNNN (6 digits, counting up; the
+ * highest is the newest). Closed segments are gzipped one at a time by a child (sh and the
+ * firmware's busybox gzip at nice 19, idle I/O class; the 20 Hz loop only reaps it with WNOHANG):
+ * the copy goes to <seg>.gz.tmp.PID, is tested, read back and compared with the segment, synced,
+ * renamed to <seg>.gz and synced; only then is the plain segment removed. A power cut at any step
+ * leaves the plain segment (gzipped again) and at most a stray temp file (removed at start).
+ * When a log's closed segments (plain and .gz) exceed its budget, the oldest are deleted.
+ * SAVE LOGS (car/menu) creates <dir>/.saving: while it is there (at most LOG_MARK_MS) nothing
+ * is rotated, gzipped or deleted; a gzip child that started before stops on seeing it.
+ * Below LOG_FLOOR_MB free on the log partition (data_persist, shared with the stock system and
+ * mazda-aa-dr) lines are counted and dropped instead of written, until LOG_RESUME_MB is free.
+ * Budgets (closed segments, .gz): meters.txt 1.5 MB, .slip 5 MB, .ds 10 MB (PHASE2_KO.md, logs). */
+enum { LG_MAIN, LG_SLIP, LG_DS, LG_N };
+typedef struct { char path[600]; long long seg, budget; } lg_t;
+static lg_t g_lg[LG_N] = {
+    {"", 65536, 1536LL * 1024}, {"", 131072, 5LL * 1024 * 1024}, {"", 262144, 10LL * 1024 * 1024}
+};
+#define LOG_FLOOR_MB 64
+#define LOG_RESUME_MB 72
+#define LOG_MARK_MS 600000        /* a SAVE LOGS mark older than this is left over from a cut-off run */
+#define LOG_MAINT_MS 30000        /* budget and gzip look at the folder this often (and after a rotation) */
+#define LOG_GZ_MAX_MS 300000      /* a gzip child running longer is stopped (the segment stays plain) */
+#define LOG_GZ_HOLD_MS 600000     /* after a failed gzip */
+static char g_log_dir[600], g_mark_path[640];
+static long long g_floor = (long long)LOG_FLOOR_MB << 20, g_resume = (long long)LOG_RESUME_MB << 20;
+static uint64_t g_mark_ms = LOG_MARK_MS, g_mark_seen, g_space_t, g_maint_next, g_gz_t0, g_gz_hold;
+static int g_low, g_maint_now, g_mark_stale;
+static long g_low_dropped;
+static pid_t g_gz_pid;
+static char g_gz_seg[640];
+
+static const char *base_name(const char *p) { const char *s = strrchr(p, '/'); return s ? s + 1 : p; }
+
+static void lg_write(int k, const char *fmt, va_list ap);
+static void lg_line(int k, const char *fmt, ...)
+{
+    va_list ap;
+    va_start(ap, fmt);
+    lg_write(k, fmt, ap);
+    va_end(ap);
+}
+
+/* SAVE LOGS is copying: its mark is there (a mark seen for LOG_MARK_MS is a left-over: removed) */
+static int log_saving(void)
+{
+    struct stat st;
+    uint64_t t = now_ms();
+    if (stat(g_mark_path, &st) != 0) { g_mark_seen = 0; return 0; }
+    if (!g_mark_seen) { g_mark_seen = t ? t : 1; return 1; }
+    if (t - g_mark_seen < g_mark_ms) return 1;
+    unlink(g_mark_path);
+    g_mark_seen = 0; g_mark_stale = 1;   /* logged by log_maint */
+    return 0;
+}
+
+/* enough room on the log partition (looked at every 10 s); the pause and the resume are logged */
+static int log_space_ok(void)
+{
+    struct statvfs v;
+    uint64_t t = now_ms();
+    if (g_space_t && t - g_space_t < 10000) return !g_low;
+    g_space_t = t ? t : 1;
+    if (statvfs(g_log_dir, &v) == 0) {
+        long long fr = (long long)v.f_bavail * (long long)v.f_frsize;
+        if (!g_low && fr < g_floor) {
+            g_low = 1; g_low_dropped = 0;
+            lg_line(LG_MAIN, "logs paused: %lld MB free on the log partition (below %lld MB)", fr >> 20, g_floor >> 20);
+        } else if (g_low && fr >= g_resume) {
+            g_low = 0;
+            lg_line(LG_MAIN, "logs resumed: %lld MB free; %ld lines were dropped", fr >> 20, g_low_dropped);
+        }
+    }
+    return !g_low;
+}
+
+typedef struct { unsigned seq; long long plain, gz; unsigned char has_plain, has_gz; } seg_t;   /* plain, gz: bytes */
+static int seg_cmp(const void *a, const void *b)
+{
+    unsigned x = ((const seg_t *)a)->seq, y = ((const seg_t *)b)->seq;
+    return x < y ? -1 : x > y;
+}
+
+/* the closed segments of log k by number (oldest first): *out is malloc'd (NULL when none).
+ * clean: also remove gzip temp files a stopped child left (at start only). -1 when unreadable. */
+static int seg_list(int k, seg_t **out, int clean)
+{
+    const char *base = base_name(g_lg[k].path);
+    size_t bl = strlen(base);
+    DIR *d;
+    struct dirent *e;
+    seg_t *v = NULL;
+    int n = 0, cap = 0, i, j;
+    *out = NULL;
+    if (!(d = opendir(g_log_dir))) return -1;
+    while ((e = readdir(d))) {
+        const char *p = e->d_name, *q;
+        char full[1300];
+        struct stat st;
+        int gz;
+        if (strncmp(p, base, bl) || p[bl] != '.') continue;
+        q = p + bl + 1;
+        for (i = 0; i < 6 && q[i] >= '0' && q[i] <= '9'; i++) ;
+        if (i < 6) continue;
+        snprintf(full, sizeof full, "%s/%s", g_log_dir, p);
+        if (!strncmp(q + 6, ".gz.tmp.", 8)) { if (clean) unlink(full); continue; }
+        if (q[6] == 0) gz = 0;
+        else if (!strcmp(q + 6, ".gz")) gz = 1;
+        else continue;
+        if (stat(full, &st) != 0 || !S_ISREG(st.st_mode)) continue;
+        if (n == cap) {
+            seg_t *nv = realloc(v, (size_t)(cap = cap ? cap * 2 : 64) * sizeof *v);
+            if (!nv) break;
+            v = nv;
+        }
+        memset(&v[n], 0, sizeof v[n]);
+        v[n].seq = (unsigned)strtoul(q, NULL, 10);
+        if (gz) { v[n].gz = (long long)st.st_size; v[n].has_gz = 1; }
+        else { v[n].plain = (long long)st.st_size; v[n].has_plain = 1; }
+        n++;
+    }
+    closedir(d);
+    if (!n) { free(v); return 0; }
+    qsort(v, (size_t)n, sizeof *v, seg_cmp);
+    for (i = 0, j = 0; i < n; i++) {   /* a plain segment and its .gz (a cut-off gzip): one entry */
+        if (j && v[j - 1].seq == v[i].seq) {
+            v[j - 1].plain += v[i].plain; v[j - 1].gz += v[i].gz;
+            v[j - 1].has_plain |= v[i].has_plain; v[j - 1].has_gz |= v[i].has_gz;
+        }
+        else v[j++] = v[i];
+    }
+    *out = v;
+    return j;
+}
+
+/* the live file of log k becomes the next closed segment (never over an existing one) */
+static void lg_rotate(int k)
+{
+    seg_t *s;
+    int n = seg_list(k, &s, 0), tries;
+    unsigned seq = n > 0 ? s[n - 1].seq + 1 : 1;
+    char seg[640], gz[650];
+    struct stat st;
+    free(s);
+    if (n < 0) return;
+    for (tries = 0; tries < 100; tries++, seq++) {
+        if (seq > 999999) return;   /* numbers used up: the live file just grows (and is still exported) */
+        snprintf(seg, sizeof seg, "%.600s.%06u", g_lg[k].path, seq);
+        snprintf(gz, sizeof gz, "%s.gz", seg);
+        if (stat(seg, &st) != 0 && stat(gz, &st) != 0) break;
+    }
+    if (tries < 100 && rename(g_lg[k].path, seg) == 0) g_maint_now = 1;
+}
+
+static void lg_write(int k, const char *fmt, va_list ap)
 {
     struct stat st;
     FILE *f;
-    if (stat(path, &st) == 0 && st.st_size > max) {
-        char old[600];
-        snprintf(old, sizeof old, "%s.1", path);
-        rename(path, old);   /* keep one previous file */
-    }
-    f = fopen(path, "a");
+    if (!g_lg[k].path[0]) return;
+    if (stat(g_lg[k].path, &st) == 0 && st.st_size >= g_lg[k].seg && !log_saving()) lg_rotate(k);
+    f = fopen(g_lg[k].path, "a");
     if (!f) return;
     fprintf(f, "%llu ", (unsigned long long)now_ms());
     vfprintf(f, fmt, ap);
@@ -105,12 +263,150 @@ static void vlog_to(const char *path, off_t max, const char *fmt, va_list ap)
     fclose(f);
 }
 
+static void vlog_to(int k, const char *fmt, va_list ap)
+{
+    if (!log_space_ok()) { g_low_dropped++; return; }
+    lg_write(k, fmt, ap);
+}
+
 static void logf_(const char *fmt, ...)
 {
     va_list ap;
     va_start(ap, fmt);
-    vlog_to(g_log_path, LOG_MAX_BYTES, fmt, ap);
+    vlog_to(LG_MAIN, fmt, ap);
     va_end(ap);
+}
+
+/* the paths of the three logs, from --log */
+static void log_init(const char *log)
+{
+    static const char *const ext[LG_N] = {"", ".slip", ".ds"};
+    const char *sl = strrchr(log, '/');
+    int k;
+    if (!sl) snprintf(g_log_dir, sizeof g_log_dir, ".");
+    else if (sl == log) snprintf(g_log_dir, sizeof g_log_dir, "/");
+    else snprintf(g_log_dir, sizeof g_log_dir, "%.*s", (int)(sl - log), log);
+    snprintf(g_mark_path, sizeof g_mark_path, "%s/.saving", g_log_dir);
+    for (k = 0; k < LG_N; k++) snprintf(g_lg[k].path, sizeof g_lg[k].path, "%s%s", log, ext[k]);
+}
+
+/* once the pid file is ours: the old single previous file (<log>.1, up to 0.7.6) becomes a closed
+ * segment; temp files of a stopped gzip go; then the folder is looked at */
+static void log_start(void)
+{
+    int k;
+    for (k = 0; k < LG_N; k++) {
+        char old[620], seg[640];
+        struct stat st;
+        seg_t *s;
+        int n = seg_list(k, &s, 1), i;
+        unsigned seq = 1;
+        snprintf(old, sizeof old, "%.600s.1", g_lg[k].path);
+        if (n >= 0 && stat(old, &st) == 0 && S_ISREG(st.st_mode)) {
+            for (i = 0; i < n; i++) if (s[i].seq == seq) seq++;   /* the first free number (they are sorted) */
+            snprintf(seg, sizeof seg, "%.600s.%06u", g_lg[k].path, seq);
+            if (stat(seg, &st) != 0) rename(old, seg);
+        }
+        free(s);
+    }
+    g_maint_now = 1;
+}
+
+/* the gzip child (see "log files"): $1 the segment, $2 the SAVE LOGS mark. Exit 3: SAVE LOGS runs. */
+static const char GZ_SH[] =
+    "PATH=/bin:/usr/bin:/sbin:/usr/sbin:$PATH\n"
+    "f=$1; t=$f.gz.tmp.$$\n"
+    ": > \"$t\" || exit 1\n"
+    "if [ -e \"$2\" ]; then rm -f \"$t\"; exit 3; fi\n"
+    "if gzip -c \"$f\" > \"$t\" && gzip -t \"$t\" && gzip -dc \"$t\" | cmp -s - \"$f\" &&\n"
+    "    { fsync \"$t\" 2>/dev/null || sync; } && mv -f \"$t\" \"$f.gz\" && sync; then\n"
+    "    rm -f \"$f\"; exit 0\n"
+    "fi\n"
+    "rm -f \"$t\"; exit 1\n";
+
+static void gz_start(const char *seg)
+{
+    pid_t p = fork();
+    if (p < 0) { g_gz_hold = now_ms() + 60000; return; }
+    if (p == 0) {   /* only async-signal-safe calls until exec */
+        int fd;
+        setpgid(0, 0);   /* sh and its gzip: stopped together if they hang */
+        setpriority(PRIO_PROCESS, 0, 19);
+#ifdef SYS_ioprio_set
+        syscall(SYS_ioprio_set, 1, 0, 3 << 13);   /* IOPRIO_WHO_PROCESS, this process: IOPRIO_CLASS_IDLE */
+#endif
+        fd = open("/dev/null", O_RDWR);
+        if (fd >= 0) { dup2(fd, 0); dup2(fd, 1); dup2(fd, 2); }
+        for (fd = 3; fd < 1024; fd++) close(fd);
+        signal(SIGPIPE, SIG_DFL); signal(SIGTERM, SIG_DFL); signal(SIGINT, SIG_DFL); signal(SIGBUS, SIG_DFL);
+        execl("/bin/sh", "sh", "-c", GZ_SH, "cmutune-gz", seg, g_mark_path, (char *)NULL);
+        _exit(127);
+    }
+    g_gz_pid = p; g_gz_t0 = now_ms();
+    snprintf(g_gz_seg, sizeof g_gz_seg, "%s", seg);
+}
+
+/* from the main loop: reap the gzip child (never waits), keep the budgets, start the next gzip */
+static void log_maint(uint64_t t)
+{
+    int k;
+    if (g_gz_pid > 0) {
+        int st;
+        pid_t r = waitpid(g_gz_pid, &st, WNOHANG);
+        if (r == 0) {
+            if (t - g_gz_t0 < LOG_GZ_MAX_MS) return;
+            kill(-g_gz_pid, SIGKILL);   /* hung: the segment stays plain, its temp file goes at the next start */
+            logf_("log gzip of %s stopped after %d s", base_name(g_gz_seg), LOG_GZ_MAX_MS / 1000);
+            g_gz_hold = t + LOG_GZ_HOLD_MS;
+            g_gz_t0 = t;   /* reaped by a later call */
+            return;
+        }
+        if (r == g_gz_pid) {
+            int rc = WIFEXITED(st) ? WEXITSTATUS(st) : 128 + WTERMSIG(st);
+            if (rc != 0 && rc != 3 && rc != 128 + SIGKILL) {
+                logf_("log gzip of %s failed (exit %d): kept plain, tried again in %d min", base_name(g_gz_seg), rc,
+                      LOG_GZ_HOLD_MS / 60000);
+                g_gz_hold = t + LOG_GZ_HOLD_MS;
+            }
+        }
+        g_gz_pid = 0; g_maint_now = 1;
+    }
+    if (g_mark_stale) {
+        g_mark_stale = 0;
+        logf_("log: a SAVE LOGS mark older than %llu s was removed", (unsigned long long)(g_mark_ms / 1000));
+    }
+    if (!g_maint_now && t < g_maint_next) return;
+    g_maint_now = 0; g_maint_next = t + LOG_MAINT_MS;
+    if (log_saving()) return;
+    for (k = 0; k < LG_N; k++) {
+        seg_t *s;
+        int n = seg_list(k, &s, 0), i, first = 0;
+        long long sum = 0, freed = 0, cost;
+        /* a plain segment waiting for gzip counts as a quarter (what it becomes), unless gzip fails */
+#define SEG_COST(x) ((x).gz + (!(x).has_gz && t >= g_gz_hold ? (x).plain / 4 : (x).plain))
+        for (i = 0; i < n; i++) sum += SEG_COST(s[i]);
+        while (first < n - 1 && sum > g_lg[k].budget) {   /* the oldest go; the newest closed one stays */
+            char seg[640], gz[650];
+            snprintf(seg, sizeof seg, "%.600s.%06u", g_lg[k].path, s[first].seq);
+            snprintf(gz, sizeof gz, "%s.gz", seg);
+            unlink(seg); unlink(gz);
+            cost = SEG_COST(s[first]);
+            sum -= cost; freed += s[first].plain + s[first].gz; first++;
+        }
+#undef SEG_COST
+        if (first)
+            logf_("log %s: %d oldest segments deleted (%lld bytes; budget %lld)", base_name(g_lg[k].path), first, freed,
+                  g_lg[k].budget);
+        if (!g_gz_pid && t >= g_gz_hold)
+            for (i = first; i < n; i++)
+                if (s[i].has_plain) {
+                    char seg[640];
+                    snprintf(seg, sizeof seg, "%.600s.%06u", g_lg[k].path, s[i].seq);
+                    gz_start(seg);
+                    break;
+                }
+        free(s);
+    }
 }
 
 /* ---------- SHA-1 and base64 (WebSocket handshake only) ---------- */
@@ -917,9 +1213,8 @@ static void tr_put(uint64_t t, int have_thr, double thr, int have_brk, double br
 #define DS_REC_PRE_MS 1000
 #define DS_REC_POST_MS 1000
 #define DS_REC_PENDING 4
-#define DS_REC_QUOTA 12           /* records per DS_REC_QUOTA_MS */
+#define DS_REC_QUOTA 16           /* records per DS_REC_QUOTA_MS (one per 7.5 s: a winding road) */
 #define DS_REC_QUOTA_MS 120000
-#define DS_FILE_MAX 196608
 #define DS_LOG_LINES 60           /* downshift lines per report period */
 typedef struct { uint64_t slot; int from, to, need, rpm; } ds_t;
 static ds_t g_ds[DS_MAX];
@@ -940,13 +1235,12 @@ typedef struct { uint64_t t0, t1, mark, eng, leave, arr; int id; char head[280];
 static ds_rec_t g_ds_rec[DS_REC_PENDING];
 static int g_ds_rec_n, g_ds_rec_quota, g_ds_rec_dropped;
 static uint64_t g_ds_rec_quota_t0;
-static char g_ds_path[600];
 
 static void dsf_(const char *fmt, ...)
 {
     va_list ap;
     va_start(ap, fmt);
-    vlog_to(g_ds_path, DS_FILE_MAX, fmt, ap);
+    vlog_to(LG_DS, fmt, ap);
     va_end(ap);
 }
 
@@ -1365,10 +1659,11 @@ static double cpu_ms(void)
 #define SLIP_POST 10
 #define SLIP_MAX_ROWS 60
 #define SLIP_EVENTS_MAX 6        /* per SLIP_QUOTA_MS from the first event (page changes do not reset it) */
+#define SLIP_ROWS_MAX 360         /* rows written per SLIP_QUOTA_MS (3 a second): a wheel that reads off for good
+                                   * (spare tyre) makes one endless event; this bounds the file for the log budget */
 #define SLIP_SPIN_PCT 5.0
 #define SLIP_LR_PCT 5.0
 #define SLIP_LOCK_PCT 8.0
-#define SLIP_FILE_MAX 196608
 #define SLIP_LAMP_LINES 30       /* lamp changes logged per window */
 typedef struct {
     uint64_t t;
@@ -1380,6 +1675,9 @@ static slip_row_t g_pre[SLIP_PRE], g_ev[SLIP_MAX_ROWS];
 static int g_pre_n, g_pre_i, g_ev_n, g_ev_post, g_ev_on, g_ev_why, g_ev_id, g_ev_count, g_ev_dropped, g_prev_why;
 static int g_ev_quota;               /* events written in the quota window (not reset by reports) */
 static int g_ev_part;                /* a long event is written in parts of SLIP_MAX_ROWS: 1, 2, ... */
+static int g_rows_quota;             /* rows written in the rows window */
+static long g_rows_cut;              /* rows not written for SLIP_ROWS_MAX (reported every 2 min) */
+static uint64_t g_rows_quota_t0;
 static uint64_t g_ev_t0;             /* the first triggering row (same clock as the log lines) */
 static uint64_t g_ev_quota_t0, g_slip_last_t;   /* quota window start; the last wheel row */
 #define SLIP_QUOTA_MS 120000
@@ -1387,13 +1685,12 @@ static uint64_t g_ev_quota_t0, g_slip_last_t;   /* quota window start; the last 
 static int g_lamp = -1, g_lamp_changed, g_lamp_lines;
 static long g_slip_rows, g_nz_n[3];
 static double g_nz_s[3], g_nz_ss[3], g_nz_ext[3];   /* spin, lr, lock while cruising: sum, squares, extreme */
-static char g_slip_path[600];
 
 static void slipf_(const char *fmt, ...)
 {
     va_list ap;
     va_start(ap, fmt);
-    vlog_to(g_slip_path, SLIP_FILE_MAX, fmt, ap);
+    vlog_to(LG_SLIP, fmt, ap);
     va_end(ap);
 }
 
@@ -1414,9 +1711,13 @@ static void slip_write(int final)
 {
     char why[32], a[7][16];
     double pspin = 0, plr = 0, plock = 0;
-    uint64_t t0 = g_ev_t0;
-    int i;
+    uint64_t t0 = g_ev_t0, t = now_ms();
+    int i, n;
     if (!g_ev_on) return;
+    if (!g_rows_quota_t0 || t - g_rows_quota_t0 >= SLIP_QUOTA_MS) { g_rows_quota_t0 = t; g_rows_quota = 0; }
+    n = g_ev_n < SLIP_ROWS_MAX - g_rows_quota ? g_ev_n : SLIP_ROWS_MAX - g_rows_quota;   /* the first rows of the part */
+    g_rows_cut += g_ev_n - n;
+    g_rows_quota += n;
     for (i = 0; i < g_ev_n; i++) {
         const slip_row_t *r = &g_ev[i];
         if (r->ok_spin && r->spin > pspin) pspin = r->spin;
@@ -1424,9 +1725,10 @@ static void slip_write(int final)
         if (r->ok_lock && r->lock < plock) plock = r->lock;
     }
     slip_why(why, sizeof why, g_ev_why);
-    slipf_("ev %d %s why=%s rows=%d t0=%llu peak spin=%.1f lr=%.1f lock=%.1f", g_ev_id, g_ev_part > 1 ? "cont" : "start", why,
-           g_ev_n, (unsigned long long)t0, pspin, plr, plock);
-    for (i = 0; i < g_ev_n; i++) {
+    if (n > 0)
+        slipf_("ev %d %s why=%s rows=%d t0=%llu peak spin=%.1f lr=%.1f lock=%.1f%s", g_ev_id, g_ev_part > 1 ? "cont" : "start", why,
+               n, (unsigned long long)t0, pspin, plr, plock, n < g_ev_n ? " cut" : "");
+    for (i = 0; i < n; i++) {
         const slip_row_t *r = &g_ev[i];
         slip_why(why, sizeof why, r->why);
         slipf_("ev %d %+lld v=%s w=%.2f,%.2f,%.2f,%.2f yaw=%s ay=%s ax=%s thr=%s brk=%s gear=%d lamp=%d spin=%.1f lr=%s lock=%.1f%s%s",
@@ -1555,8 +1857,8 @@ static void slip_report(int end)
         snprintf(b[k], sizeof b[k], "%s n=%ld avg=%.2f sd=%.2f ext=%.2f", nm[k], g_nz_n[k], m, v > 0 ? sqrt(v) : 0, g_nz_ext[k]);
     }
     logf_("slip noise %s %s %s", b[0], b[1], b[2]);
-    logf_("slip rows=%ld events=%d dropped=%d", g_slip_rows, g_ev_count, g_ev_dropped);
-    g_slip_rows = 0; g_ev_count = 0; g_ev_dropped = 0; g_lamp_lines = 0;
+    logf_("slip rows=%ld events=%d dropped=%d rows_cut=%ld", g_slip_rows, g_ev_count, g_ev_dropped, g_rows_cut);
+    g_slip_rows = 0; g_ev_count = 0; g_ev_dropped = 0; g_lamp_lines = 0; g_rows_cut = 0;
     memset(g_nz_n, 0, sizeof g_nz_n); memset(g_nz_s, 0, sizeof g_nz_s);
     memset(g_nz_ss, 0, sizeof g_nz_ss); memset(g_nz_ext, 0, sizeof g_nz_ext);
 }
@@ -2353,6 +2655,7 @@ int main(int argc, char **argv)
     long idle_after = 60000;   /* < 0: page only; else no state-file writes before start + this (boot first) */
     long report_ms = 120000, minute_ms = 60000;
     const char *replay = NULL;   /* --ds-replay (tests) */
+    long long log_seg = 0, log_budget = 0, log_floor = -1;   /* tests: --log-segment, --log-budget, --log-floor-mb */
     int smdb_ready = 0;        /* the SMDB was mapped and valid once: sampled without a page from then on */
     uint64_t next_tick = 0, started, fail_at = 0, next_ready_poll = 0, fuel_sent = 0;
     for (i = 1; i + 1 < argc; i += 2) {
@@ -2369,10 +2672,18 @@ int main(int argc, char **argv)
         else if (!strcmp(argv[i], "--idle-after-ms")) idle_after = atol(argv[i + 1]);   /* < 0: only with a page */
         else if (!strcmp(argv[i], "--report-ms")) report_ms = atol(argv[i + 1]);
         else if (!strcmp(argv[i], "--ds-replay")) replay = argv[i + 1];
+        else if (!strcmp(argv[i], "--log-segment")) log_seg = atoll(argv[i + 1]);   /* tests: every log */
+        else if (!strcmp(argv[i], "--log-budget")) log_budget = atoll(argv[i + 1]);
+        else if (!strcmp(argv[i], "--log-floor-mb")) log_floor = atoll(argv[i + 1]);
+        else if (!strcmp(argv[i], "--log-mark-ms")) g_mark_ms = (uint64_t)atoll(argv[i + 1]);
         else { fprintf(stderr, "unknown argument %s\n", argv[i]); return 2; }
     }
-    snprintf(g_slip_path, sizeof g_slip_path, "%s.slip", g_log_path);   /* exported with meters.txt* */
-    snprintf(g_ds_path, sizeof g_ds_path, "%s.ds", g_log_path);
+    log_init(g_log_path);   /* meters.txt, .slip and .ds (exported together by car/menu) */
+    for (i = 0; i < LG_N; i++) {
+        if (log_seg > 0) g_lg[i].seg = log_seg;
+        if (log_budget > 0) g_lg[i].budget = log_budget;
+    }
+    if (log_floor >= 0) { g_floor = log_floor << 20; g_resume = g_floor + ((long long)(LOG_RESUME_MB - LOG_FLOOR_MB) << 20); }
     /* the speed slope needs several samples inside its 500 ms window */
     if (strlen(g_dbus_path) >= sizeof(((struct sockaddr_un *)0)->sun_path)) { fprintf(stderr, "--dbus path too long\n"); return 2; }
     if (period < 20 || period > 200 || port < 1024 || port > 65535 || report_ms < 100 || minute_ms < 500) {
@@ -2388,6 +2699,7 @@ int main(int argc, char **argv)
     signal(SIGBUS, on_bus);
     signal(SIGTERM, on_term);
     signal(SIGINT, on_term);
+    signal(SIGCHLD, SIG_DFL);   /* the gzip child is reaped with waitpid (an inherited SIG_IGN would reap it) */
     for (i = 0; i < MAX_CLIENTS; i++) g_cl[i].fd = -1;
     tr_init();
     fuel_init();
@@ -2416,6 +2728,7 @@ int main(int argc, char **argv)
             if (ftruncate(pfd, 0) != 0 || write(pfd, pid, (size_t)n) != n) logf_("pid file not written errno=%d", errno);
         }
     }
+    log_start();   /* one daemon only from here: the old .1 files and stray gzip temp files */
     /* a busy port is waited for (every 5 s), not given up: the page keeps trying to connect */
     while ((ls = open_listener(port)) < 0) {
         uint64_t t = now_ms();
@@ -2504,6 +2817,7 @@ int main(int argc, char **argv)
                 if (timeout < 0 || w < timeout) timeout = w;
             }
         }
+        if ((g_gz_pid > 0 || g_maint_now) && (timeout < 0 || timeout > 500)) timeout = 500;   /* reap / start gzip */
         if (g_state_pending) {   /* a change from the boot: written when the delay is over */
             int w = (int)(g_flash_after > t ? g_flash_after - t : 0);
             if (timeout < 0 || w < timeout) timeout = w;
@@ -2511,6 +2825,7 @@ int main(int argc, char **argv)
         if (poll(pf, (nfds_t)np, timeout) < 0 && errno != EINTR) { logf_("poll errno=%d", errno); break; }
         if (g_state_pending && now_ms() >= g_flash_after) save_state_when_allowed();
         if (g_stop) break;
+        log_maint(now_ms());
         if (g_db_fd >= 0 && (pf[2].revents & (POLLIN | POLLERR | POLLHUP))) db_read();
 
         if (pf[0].revents & POLLIN) {

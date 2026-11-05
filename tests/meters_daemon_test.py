@@ -1186,6 +1186,192 @@ def fuel_gap_test(exe, tmp):
         stop(d)
 
 
+def slip_rows_cap_test(exe, tmp):
+    """A wheel that reads off for good (spare tyre) makes one endless slip event: at most SLIP_ROWS_MAX
+    (360) rows are written per 2 min, the rest is counted (rows_cut=) so the log budget holds."""
+    import shutil
+    if not shutil.which('dbus-daemon'):
+        print('skip slip rows cap test (no dbus-daemon)')
+        return
+    bus = os.path.join(tmp, 'bus_cap'); addr = 'unix:path=' + bus
+    bd = subprocess.Popen(['dbus-daemon', '--session', '--nofork', '--address=' + addr], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    for _ in range(50):
+        if os.path.exists(bus):
+            break
+        time.sleep(0.05)
+    shm = os.path.join(tmp, 'smdb_cap'); log = os.path.join(tmp, 'log_cap')
+    db = Smdb(shm)
+    db.vals.update({'VehicleSpeed': 6000, 'EngineSpeed': 1725, 'YawRate': 2047, 'AccelPedalPosition': 100,
+                    'BrakePressure': 152, 'LongitudinalAccelerometer_Qf': 1, 'LateralAccelaration_Qf': 1})
+    db.write()
+    s = socket.socket(); s.bind(('127.0.0.1', 0)); port = s.getsockname()[1]; s.close()
+    d = subprocess.Popen([exe, '--shm', shm, '--port', str(port), '--log', log, '--state', os.path.join(tmp, 'st_cap'),
+                          '--pid', os.path.join(tmp, 'pid_cap'), '--dbus', bus])
+    try:
+        time.sleep(0.3)
+        ws = Ws(port)
+        wait_for(ws, lambda j: True, 2)
+        end = time.time() + 5
+        while time.time() < end and 'dbus connected' not in (open(log).read() if os.path.exists(log) else ''):
+            time.sleep(0.1)
+        fv = FakeVbs(bus, 56)
+        time.sleep(0.3)
+        for _ in range(400):   # the rears 10 % ahead the whole time: one spin event that never ends
+            fv.send(4, '/com/jci/vbs/bcm', 'com.jci.vbs.bcm', 'WheelSpeedNotification', None, '(qqqqqqt)',
+                    struct.pack('<6H4xQ', 1, 0, *[10000 + int(x * 100) for x in (60, 60, 66, 66)], 0))
+            time.sleep(0.01)
+        time.sleep(0.3)
+        ws.s.close()   # the last page closes: the event ends, the report is written
+        end = time.time() + 3
+        while time.time() < end and 'rows_cut=' not in open(log).read():
+            time.sleep(0.1)
+        fv.close()
+    finally:
+        d.terminate()
+        try:
+            d.wait(3)
+        except subprocess.TimeoutExpired:
+            d.kill()
+        bd.terminate(); bd.wait(3)
+    sl = open(log + '.slip').read() if os.path.exists(log + '.slip') else ''
+    rows = re.findall(r'^\d+ ev 1 [-+]\d+ ', sl, re.M)
+    m = re.search(r'slip rows=(\d+) events=1 dropped=0 rows_cut=(\d+)', open(log).read())
+    check(len(rows) == 360 and m and int(m.group(1)) == 400 and int(m.group(2)) == 40,
+          f'slip: an endless event writes 360 rows in 2 min, the other 40 are counted ({len(rows)} rows, {m and m.group(0)})')
+
+def log_files_test(exe, tmp):
+    """Logs: numbered segments, gzipped by a child (tested, compared, synced, renamed), oldest first
+    within a budget; the 0.7.6 .1 files and a cut-off gzip are taken over; SAVE LOGS' mark pauses all
+    of it (a left-over mark is removed); below the free-space floor lines are dropped."""
+    import gzip, shutil
+    d0 = os.path.join(tmp, 'lg'); os.makedirs(d0)
+    log = os.path.join(d0, 'meters.txt')
+    def start(*extra, name='lg'):
+        shm = os.path.join(tmp, 'smdb_' + name)
+        db = Smdb(shm)
+        db.vals.update({'VehicleSpeed': 3000, 'EngineSpeed': 1725, 'YawRate': 2047, 'AccelPedalPosition': 123,
+                        'BrakePressure': 252, 'LongitudinalAccelerometer_Qf': 1, 'LateralAccelaration_Qf': 1})
+        db.write()
+        shm_live[0] = shm
+        s = socket.socket(); s.bind(('127.0.0.1', 0)); port = s.getsockname()[1]; s.close()
+        return subprocess.Popen([exe, '--shm', shm, '--port', str(port), '--log', log, '--state', os.path.join(tmp, 'st_' + name),
+                                 '--pid', os.path.join(tmp, 'pid_' + name), '--dbus', os.path.join(tmp, 'nobus'),
+                                 '--idle-after-ms', '0', '--report-ms', '100'] + list(extra))
+    def stop(d):
+        d.terminate()
+        try:
+            d.wait(5)
+        except subprocess.TimeoutExpired:
+            d.kill(); d.wait()
+    shm_live = [None, 0]
+    def pump(secs):   # keep the engine "running" (values move): the 2-min report (here every 100 ms) logs
+        end = time.time() + secs
+        while True:
+            if shm_live[0]:
+                shm_live[1] += 1
+                poke(shm_live[0], 'EngineSpeed', 1725 + shm_live[1] % 2)
+            if time.time() >= end:
+                break
+            time.sleep(0.05)
+    def names():
+        return sorted(os.listdir(d0))
+    def segs(prefix):
+        return sorted(n for n in names() if re.fullmatch(re.escape(prefix) + r'\.\d{6}(\.gz)?', n))
+    def wait(pred, secs):
+        end = time.time() + secs
+        while time.time() < end:
+            if pred():
+                return True
+            pump(0.1)
+        return pred()
+    # left by 0.7.6 and by a power cut: .1 files, a temp file, a plain segment, a segment with its .gz too
+    open(log + '.1', 'w').write('1 old meters\n')
+    open(log + '.ds.1', 'w').write('1 old ds\n')
+    open(log + '.slip.000003.gz.tmp.99', 'wb').write(b'\x1f\x8bpartial')
+    open(log + '.ds.000005', 'w').write('5 closed ds\n' * 50)
+    open(log + '.slip.000002', 'w').write('2 closed slip\n')
+    open(log + '.slip.000002.gz', 'wb').write(gzip.compress(b'2 closed slip\n'))
+    d = start('--log-segment', '2000', '--log-budget', '2500')
+    try:
+        ok = wait(lambda: any(n >= 'meters.txt.000006' for n in segs('meters.txt')) and not any(n.endswith(('.ds.000005', '.000001')) or '.tmp.' in n
+                                                                    for n in names()), 20)
+        pump(0.6)
+        check(ok and d.poll() is None, f'logs: rotated and gzipped while running ({names()})')
+        nm = names()
+        check(not any(n.endswith('.1') for n in nm) and not any('.tmp.' in n for n in nm),
+              'logs: old .1 files taken over, stray gzip temp file removed')
+        check(gzip.decompress(open(log + '.ds.000005.gz', 'rb').read()) == b'5 closed ds\n' * 50 and
+              not os.path.exists(log + '.ds.000005'), 'logs: a plain closed segment is gzipped (same bytes), then removed')
+        check(gzip.decompress(open(log + '.slip.000002.gz', 'rb').read()) == b'2 closed slip\n' and
+              not os.path.exists(log + '.slip.000002'), 'logs: a segment cut off after its .gz was renamed is done again')
+        check(os.path.exists(log + '.ds.000001.gz') and gzip.decompress(open(log + '.ds.000001.gz', 'rb').read()) == b'1 old ds\n',
+              'logs: the old .ds.1 became segment 000001 (gzipped)')
+        ms = segs('meters.txt')
+        nums = [int(n.split('.')[2]) for n in ms]
+        text = ''.join(open(os.path.join(d0, n), 'rb').read().decode() if not n.endswith('.gz') else
+                       gzip.decompress(open(os.path.join(d0, n), 'rb').read()).decode() for n in ms + ['meters.txt'])
+        check(re.search(r'log meters.txt: \d+ oldest segments deleted \(\d+ bytes; budget 2500\)', text) and 1 not in nums,
+              f'logs: over the budget the oldest segments are deleted ({ms})')
+        gzs = [n for n in ms if n.endswith('.gz')]
+        total = sum(os.path.getsize(os.path.join(d0, n)) for n in gzs)
+        check(total <= 2500, f'logs: gzipped segments within the budget ({total} bytes)')
+        def stamps(n):
+            b = open(os.path.join(d0, n), 'rb').read()
+            b = gzip.decompress(b) if n.endswith('.gz') else b
+            return [int(l.split(b' ', 1)[0]) for l in b.splitlines() if l]
+        seq = [stamps(n) for n in ms] + [stamps('meters.txt')]
+        flat = [x for s in seq for x in s]
+        check(len(gzs) >= 3 and flat == sorted(flat) and all(s for s in seq),
+              'logs: segments in number order hold the lines in time order, none empty')
+        check(all(os.path.getsize(os.path.join(d0, n)) < 2000 + 400 for n in ms if not n.endswith('.gz')),
+              'logs: a segment is closed near its size')
+        # SAVE LOGS' mark: nothing rotated, gzipped or deleted while it is there
+        open(os.path.join(d0, '.saving'), 'w').close()
+        pump(0.3)
+        before = segs('meters.txt')
+        pump(2.0)
+        check(segs('meters.txt') == before and os.path.getsize(log) > 2000,
+              'logs: while SAVE LOGS runs nothing is rotated, gzipped or deleted (the live file grows)')
+        os.unlink(os.path.join(d0, '.saving'))
+        check(wait(lambda: os.path.getsize(log) < 2100 and segs('meters.txt') != before, 5), 'logs: after SAVE LOGS rotation goes on')
+    finally:
+        stop(d)
+    # a SAVE LOGS cut off (no one removes its mark): removed after --log-mark-ms, logged
+    open(os.path.join(d0, '.saving'), 'w').close()
+    d = start('--log-segment', '2000', '--log-budget', '1500', '--log-mark-ms', '1500')
+    try:
+        ok = wait(lambda: not os.path.exists(os.path.join(d0, '.saving')), 8)
+        check(ok and wait(lambda: 'SAVE LOGS mark older than 1 s was removed' in open(log).read(), 3),
+              'logs: a left-over SAVE LOGS mark is removed and logged')
+    finally:
+        stop(d)
+    # a segment gzip cannot read: kept plain, logged, not retried at once
+    bad = log + '.ds.000090'
+    open(bad, 'w').write('cannot read\n'); os.chmod(bad, 0)
+    readable = os.access(bad, os.R_OK)   # root reads it anyway
+    d = start('--log-segment', '2000', '--log-budget', '100000')
+    try:
+        if readable:
+            print('skip unreadable-segment check (running as root)')
+        else:
+            ok = wait(lambda: 'log gzip of meters.txt.ds.000090 failed (exit 1): kept plain' in open(log).read(), 8)
+            check(ok and os.path.exists(bad) and not os.path.exists(bad + '.gz') and not any('.tmp.' in n for n in names()),
+                  'logs: a failed gzip keeps the plain segment and leaves no temp file')
+    finally:
+        stop(d)
+        os.chmod(bad, 0o644)
+    # below the free-space floor: one line says so, nothing else is written
+    shutil.rmtree(d0); os.makedirs(d0)
+    d = start('--log-floor-mb', str(1 << 40))
+    try:
+        pump(1.5)
+    finally:
+        stop(d)
+    lines = open(log).read().splitlines() if os.path.exists(log) else []
+    check(len(lines) == 1 and 'logs paused:' in lines[0] and 'MB free on the log partition (below' in lines[0],
+          f'logs: below the free-space floor only the pause line is written ({lines[:3]})')
+
+
 def busy_port_test(exe, tmp):
     """A port someone else holds at start: the daemon waits (logging who holds it), then serves."""
     log = os.path.join(tmp, 'log_busy'); shm = os.path.join(tmp, 'smdb_busy')
@@ -1594,6 +1780,8 @@ def main():
     fuel_no_odo_test(exe, tmp)
     fuel_gap_test(exe, tmp)
     busy_port_test(exe, tmp)
+    log_files_test(exe, tmp)
+    slip_rows_cap_test(exe, tmp)
     print(f'{fails} failed')
     sys.exit(1 if fails else 0)
 

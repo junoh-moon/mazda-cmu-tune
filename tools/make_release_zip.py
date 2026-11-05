@@ -209,6 +209,11 @@ def main():
         members, dropped, mx5dr_ver, mx5dr_sum = mx5dr_members(a.mx5dr_zip)
         print(f'mazda-aa-dr: {len(members)} files, left out {len(dropped)} entry file(s)')
         info = json.loads(members.get('build-info.json', b'{}'))
+        # car/touch.sh accepts an installed AA DR only when rebaseline.sh --check says match, which
+        # only a persistent BETA install can say: a one-boot bundle could never install from this stick
+        if info.get('default_mode') != 'BETA' or info.get('install_policy') != 'persistent':
+            raise SystemExit(f"mazda-aa-dr bundle is {info.get('default_mode')}/{info.get('install_policy')}, "
+                             'not a persistent BETA install')
         if info.get('source_modified') is not False:
             raise SystemExit('mazda-aa-dr bundle was not built from a clean commit (build-info source_modified)')
         mx5dr_here = mx5dr_commit_here(info.get('source_commit'))

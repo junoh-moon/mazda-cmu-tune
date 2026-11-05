@@ -103,8 +103,8 @@ START_KO.md                             사용 안내
 | 진행 | `Installing N of M`, 단계 체크 표시, USB를 빼거나 시동을 끄지 말라는 안내 | 없음 |
 | 성공 | `Done. Restarting...` | 없음 (재부팅) |
 | 실패 | 멈춘 단계, 단계별 done/failed, undone, 재부팅 안 함 | `CLOSE` / `SAVE LOGS` |
-| MORE | | `BACK` / `CLOSE` / `TOOLS` |
-| TOOLS | | `BACK` / `REINSTALL` / `REMOVE` |
+| MORE | (v1.1.0 리뷰 6라운드에서 변경: 설치할 것이 남아 있어도 기록을 저장할 수 있게) | `CLOSE` / `SAVE LOGS` / `TOOLS` |
+| TOOLS | REINSTALL은 확인 창(`CANCEL` / `REINSTALL`, AA DR 옵션이 기본값으로 돌아간다는 안내)을 거칩니다 | `BACK` / `REINSTALL` / `REMOVE` |
 | REMOVE 확인 | cmu-tune과 aa-dr만 지우고 AA TOUCH, DRIVE TOUCH는 남는다는 안내 | `CANCEL` / `REMOVE` |
 | SAVE LOGS 결과 | 저장 폴더, aa-dr이 이번 주행 동안 멈췄다는 안내 | `LATER` / `RESTART` |
 

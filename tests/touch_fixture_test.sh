@@ -58,6 +58,8 @@ sum() { cat "$F/jci/sm/sm.conf" "$F/jci/sm/sm_WCP.conf" | md5sum | cut -d' ' -f1
 mode=\$(cat "$F/reb.mode" 2>/dev/null)
 if [ "\${1:-}" = --check ]; then
   echo C >> "$F/reb.calls"
+  # as the real rebaseline.sh: a pending transaction is reported before any stop state
+  [ -e "$F/data_persist/mx5-aa-dr/pending" ] && { echo result=unknown:pending; exit 1; }
   case "\$mode" in
     tripped) echo result=tripped:reset_reports; exit 2;;
     runtime) echo result=unknown:runtime_disabled; exit 1;;
@@ -179,7 +181,7 @@ kinds() { cat "$F/trial.calls" 2>/dev/null | tr '\n' '|'; }
 STOCK_SM=$ROOTFS/jci/sm; CAR_SUM=$(m5 "$CAR_SM/sm.conf")
 
 # 1. first screen A (the car as it is: AA touch on, LVDS only, CMU TUNE off, AA DR current)
-touch_run 0 1
+touch_run 0 0
 check 'screen A: one row per part with what INSTALL does' 'grep -q "MAZDA CMU TUNE" "$DLOG" && grep -qE "CMU TUNE +not installed > [0-9.]+ +ADD" "$DLOG" && grep -qE "AA DR +1\.0\.4 +OK" "$DLOG" && grep -qE "AA TOUCH +installed +OK" "$DLOG" && grep -qE "DRIVE TOUCH +not set +ADD" "$DLOG" && grep -q "INSTALL does the marked items" "$DLOG"'
 check 'screen A: MORE, CLOSE changes nothing' 'sm_is "$CAR_SUM" && ! prof_on && [ ! -f "$F/tt.calls" ] && ! restarted && left'
 touch_run
@@ -208,7 +210,7 @@ rm -rf "$U"/logs-*; reset
 
 # 4. AA DR update from the stick (USB newer): trial 1, no TouchTune (already set), our restart
 echo 1.0.6 > "$U/bundle-version"
-touch_run 0 1
+touch_run 0 0
 check 'update: AA DR row says UPDATE' 'grep -qE "AA DR +1\.0\.4 > 1\.0\.6 +UPDATE" "$DLOG"'
 touch_run 1
 check 'update: trial 1 ran, car records 1.0.6, files match, restarted' '[ "$(kinds)" = "1 0 |" ] && [ "$(car_v)" = 1.0.6 ] && pin_ok && restarted && [ ! -f "$F/tt.calls" ]'
@@ -228,7 +230,7 @@ reset
 
 # 7. AA TOUCH missing, CMU TUNE off: AA TOUCH first, then CMU TUNE, then AA DR
 install_mx5dr 1.0.6; cp "$STOCK_SM/sm.conf" "$STOCK_SM/sm_WCP.conf" "$F/jci/sm/"; rm -rf "$OA"; repin
-touch_run 0 1
+touch_run 0 0
 check 'screen A: AA TOUCH not installed, ADD' 'grep -qE "AA TOUCH +not installed +ADD" "$DLOG"'
 touch_run 1
 check 'aa touch: installed (stock + its lines = the car export), then CMU TUNE on top' 'ct_on && [ -f "$OA/libpatch-blmjciaapa.so" ] && [ "$(m5 "$F/etc/aap_system_attributes.xml")" = "$(m5 "$AP/resources/aap_system_attributes.xml")" ]'
@@ -272,11 +274,11 @@ reset; dt_on
 
 # 12. cannot install: firmware or files changed by another tool -> screen C, nothing changes
 sed -i 's/74.00.324/74.00.331/' "$F/jci/version.ini"
-touch_run 0 1
+touch_run 0 0
 check 'other firmware: screen C, nothing changed' 'grep -q "Cannot install" "$DLOG" && grep -q "not supported" "$DLOG" && ct_on && [ ! -f "$F/trial.calls" ]'
 cp "$CAR_SM/../version.ini" "$F/jci/version.ini"
 echo '<!-- other tool -->' >> "$F/jci/sm/sm.conf"; SX=$(m5 "$F/jci/sm/sm.conf")
-touch_run 0 1
+touch_run 0 0
 check 'foreign sm.conf: screen C, untouched' 'grep -q "Another tool changed" "$DLOG" && [ "$(m5 "$F/jci/sm/sm.conf")" = "$SX" ] && [ ! -f "$F/trial.calls" ]'
 cp "$ORACLE/sm.conf" "$F/jci/sm/sm.conf"; repin; reset
 
@@ -284,12 +286,12 @@ cp "$ORACLE/sm.conf" "$F/jci/sm/sm.conf"; repin; reset
 ct_off_car() { printf '4\n2\n0\n' | sh "$U/cmutune/menu" >/dev/null 2>&1; cp "$CAR_SM/sm.conf" "$CAR_SM/sm_WCP.conf" "$F/jci/sm/"; aa_on; dt_on; repin; }
 # 16a. AA DR cannot follow and this stick cannot update it: screen C before anything changes
 ct_off_car; legacy_mx5dr; mv "$U/bundle-version" "$F/bv.away"
-touch_run 0 1
+touch_run 0 0
 check 'aa dr too old, no update on the stick: screen C, nothing changed' 'grep -q "Cannot install" "$DLOG" && grep -q "too old" "$DLOG" && sm_is "$CAR_SUM" && ! prof_on && [ ! -f "$F/trial.calls" ]'
 mv "$F/bv.away" "$U/bundle-version"; install_mx5dr "$(cat "$U/bundle-version")"; reset
 # 16b. AA DR stopped itself: INSTALL refuses (contract 1: records first); REINSTALL saves them, then installs
 echo tripped > "$F/reb.mode"
-touch_run 0 1
+touch_run 0 0
 check 'aa dr stopped: screen C, nothing changed' 'grep -q "stopped itself" "$DLOG" && sm_is "$CAR_SUM" && [ ! -f "$F/trial.calls" ]'
 echo tripped > "$F/reb.mode"
 touch_run 0 2 1 1
@@ -297,7 +299,7 @@ check 'aa dr stopped, REINSTALL: its logs saved first, then installed, CMU TUNE 
 reset
 # 16c. registration lost earlier (pins on other files), everything else current: REPAIR, not "up to date"
 echo stale > "$F/pin"
-touch_run 0 1
+touch_run 0 0
 check 'lost registration: AA DR row says REPAIR' 'grep -qE "AA DR +[0-9.]+ off +REPAIR" "$DLOG" && ! grep -q "up to date" "$DLOG"'
 echo stale > "$F/pin"; touch_run 1
 check 'lost registration: INSTALL registers again and restarts' 'pin_ok && [ "$(regs)" -ge 1 ] && restarted'
@@ -338,7 +340,7 @@ check 'reinstall with an older stick: CMU TUNE row says so, the car keeps its ve
 cat "$U/cmutune/version.txt" > "$F/data_persist/cmu-tune/installed-version"; reset
 # 16j. a stick without the third-party packages never plans to add them
 mv "$U/third_party" "$F/tp.away"; dt_off
-touch_run 0 1
+touch_run 0 0
 check 'no packages on the stick: DRIVE TOUCH not on this USB, OK' 'grep -qE "DRIVE TOUCH +not on this USB +OK" "$DLOG" && grep -q "up to date" "$DLOG"'
 mv "$F/tp.away" "$U/third_party"; reset
 # 16k. TouchTune patched but could not request the restart: done, and we restart
@@ -349,7 +351,7 @@ reset
 # 17. findings of review round 2 (codex)
 # 17a. a stopped AA DR is not armed again by a newer AA DR on the stick either
 echo 1.0.9 > "$U/bundle-version"; echo tripped > "$F/reb.mode"
-touch_run 0 1
+touch_run 0 0
 check 'stopped aa dr, newer on the stick: screen C, not updated' 'grep -q "stopped itself" "$DLOG" && [ ! -f "$F/trial.calls" ] && [ "$(car_v)" != 1.0.9 ]'
 reset
 # 17b. REINSTALL of a stopped AA DR when its logs cannot be saved: nothing changes
@@ -359,21 +361,21 @@ check 'stopped aa dr, logs not saved: not installed again, nothing changed' 'gre
 rm -rf "$U"/logs-* "$U"/mx5dr-logs-*; echo "$(car_v)" > "$U/bundle-version"; reset
 # 17c. AA DR reports a pending transaction: recovered (menu 4, then 1), never "restart the car"
 echo pending > "$F/reb.mode"
-touch_run 0 1
+touch_run 0 0
 check 'pending aa dr: shown as interrupted, REPAIR, no restart advice' 'grep -qE "AA DR +interrupted > [0-9.]+ +REPAIR" "$DLOG" && ! grep -q "waits for a restart" "$DLOG"'
 echo pending > "$F/reb.mode"; touch_run 1
 check 'pending aa dr: INSTALL runs menu 4 then 1 and restarts' '[ "$(kinds)" = "4 |1 0 |" ] && pin_ok && restarted'
 install_mx5dr "$(cat "$U/bundle-version")"; reset
 # 17c2. AA DR not ready otherwise (not_enabled): INSTALL refuses and points to REINSTALL, which repairs it
 echo notenabled > "$F/reb.mode"
-touch_run 0 1
+touch_run 0 0
 check 'not-ready aa dr: screen C points to REINSTALL' 'grep -q "not ready" "$DLOG" && grep -q "TOOLS, REINSTALL" "$DLOG" && [ ! -f "$F/trial.calls" ]'
 echo notenabled > "$F/reb.mode"; touch_run 0 2 1 1
 check 'not-ready aa dr, REINSTALL: installed again, restarted' '[ "$(kinds)" = "1 0 |" ] && pin_ok && restarted'
 reset
 # 17d. AA TOUCH missing while the car has a newer CMU TUNE than the stick: not added (no downgrade)
 ct_stock_on; echo 9.9.9 > "$F/data_persist/cmu-tune/installed-version"; CT_STOCK=$(m5 "$F/jci/sm/sm.conf")
-touch_run 0 1
+touch_run 0 0
 check 'newer cmu tune on the car: AA TOUCH needs a newer USB, CMU TUNE untouched' 'grep -qE "AA TOUCH +needs newer USB +CHECK" "$DLOG" && sm_is "$CT_STOCK" && [ "$(cat "$F/data_persist/cmu-tune/installed-version")" = 9.9.9 ] && ! grep -q "^== menu 4" "$LOG_U"'
 cat "$U/cmutune/version.txt" > "$F/data_persist/cmu-tune/installed-version"; reset
 touch_run 1; reset   # AA TOUCH added for the next checks
@@ -386,7 +388,7 @@ reset; dt_on
 # 18. findings of review round 2 (code-review)
 # 18a. a lost registration is repaired whatever the stick carries (older AA DR, or none)
 echo stale > "$F/pin"; echo 0.0.1 > "$U/bundle-version"
-touch_run 0 1
+touch_run 0 0
 check 'lost registration, older stick: REPAIR, not up to date' 'grep -qE "AA DR +[0-9.]+ off \(USB older\) +REPAIR" "$DLOG"'
 mv "$U/trial" "$F/trial.away"; touch_run 1
 check 'lost registration, no AA DR on the stick: registered with the car'"'"'s own tool' 'pin_ok && restarted'
@@ -421,7 +423,7 @@ mv "$F/trial.away" "$U/trial"; reset
 
 # 19. review round 3 (codex): AA DR not ready (e.g. pending) with a newer AA DR on the stick: blocked
 echo 1.0.9 > "$U/bundle-version"; echo pending > "$F/reb.mode"; ct_off_car
-touch_run 0 1
+touch_run 0 0
 check 'aa dr pending, newer on the stick: recovered first, not a blind update' 'grep -qE "AA DR +interrupted > 1\.0\.9 +REPAIR" "$DLOG" && [ ! -f "$F/trial.calls" ] && sm_is "$CAR_SUM" && ! prof_on'
 echo "$(car_v)" > "$U/bundle-version"; reset
 
@@ -429,10 +431,10 @@ echo "$(car_v)" > "$U/bundle-version"; reset
 ct_off_car; touch_run 1; reset; repin
 echo 1 > "$PRB"; touch_run 0 0
 check 'quick left press (error-like): not a first-boot confirmation' '[ -f "$PRB" ]'
-: > "$F/dialog.slow"; touch_run 0 1; rm -f "$F/dialog.slow"; echo "123.45 100.00" > "$F/proc/uptime"
+: > "$F/dialog.slow"; touch_run 0 0; rm -f "$F/dialog.slow"; echo "123.45 100.00" > "$F/proc/uptime"
 check 'left press held 2 s: first boot confirmed' '[ ! -f "$PRB" ]'
-echo 1 > "$PRB"; touch_run 0 1
-check 'middle press (CLOSE in More): first boot confirmed' '[ ! -f "$PRB" ]'
+echo 1 > "$PRB"; touch_run 0 1; rm -rf "$U"/logs-* "$U"/mx5dr-logs-*   # middle = SAVE LOGS
+check 'middle press (SAVE LOGS in More): first boot confirmed' '[ ! -f "$PRB" ]'
 reset
 # read-only not restored and no restart follows: told at the end (helper wording, then real mount state)
 printf '#!/bin/sh\n[ "$2" != remount,ro ]\n' > "$F/fakemount"; chmod +x "$F/fakemount"
@@ -482,7 +484,7 @@ echo "$(car_v)" > "$U/bundle-version"; reset
 
 # 22. review round 3 (codex): an AA DR install cut off before installed.txt (pending marker left)
 rm -f "$MX/installed.txt"; : > "$MX/pending"
-touch_run 0 1
+touch_run 0 0
 check 'interrupted aa dr install: shown as interrupted, REPAIR' 'grep -qE "AA DR +interrupted > [0-9.]+ +REPAIR" "$DLOG"'
 touch_run 1
 check 'interrupted aa dr install: INSTALL recovers it (menu 4) then installs, restarted' '[ "$(kinds)" = "4 |1 0 |" ] && [ -f "$MX/installed.txt" ] && [ ! -e "$MX/pending" ] && pin_ok && restarted'
@@ -493,22 +495,23 @@ check 'interrupted aa dr install: REMOVE recovers it, not called removed before 
 install_mx5dr "$(cat "$U/bundle-version")"; reset
 
 # 23. review round 4 (code-review)
-# 23a. an installed AA DR whose update was cut off (pending marker): recovered (menu 4) and installed again
+# 23a. an installed AA DR whose update was cut off (pending marker): INSTALL refuses; REINSTALL
+#      saves its logs, then recovers (menu 4) and installs again (menu 1)
 : > "$MX/pending"
-touch_run 0 1
-check 'installed aa dr cut off mid-update: shown as interrupted, REPAIR' 'grep -qE "AA DR +interrupted > [0-9.]+ +REPAIR" "$DLOG"'
-touch_run 1
-check 'installed aa dr cut off mid-update: menu 4 then 1, installed, restarted' '[ "$(kinds)" = "4 |1 0 |" ] && [ -f "$MX/installed.txt" ] && [ ! -e "$MX/pending" ] && pin_ok && restarted'
-reset
-# 23b. a leftover install lock is recovered the same way
+touch_run 0 0
+check 'installed aa dr cut off mid-update: screen C points to REINSTALL' 'grep -q "cut off while updating" "$DLOG" && [ ! -f "$F/trial.calls" ]'
+: > "$MX/pending"; touch_run 0 2 1 1
+check 'installed aa dr cut off mid-update, REINSTALL: logs, 4, 1, installed, restarted' '[ "$(kinds)" = "3 |4 |1 0 |" ] && [ -f "$MX/installed.txt" ] && [ ! -e "$MX/pending" ] && pin_ok && restarted'
+rm -rf "$U"/logs-* "$U"/mx5dr-logs-*; reset
+# 23b. a leftover install lock with AA DR installed is handled the same way (REINSTALL: logs, 4, 1)
 mkdir -p "$F/data_persist/.mx5dr-install-lock"
 cat > "$F/trial4.hook" <<EOF
 rmdir "$F/data_persist/.mx5dr-install-lock" 2>/dev/null
 EOF
-touch_run 1
+touch_run 0 2 1 1
 rmdir "$F/data_persist/.mx5dr-install-lock" 2>/dev/null
-check 'leftover install lock: recovered via menu 4 first' 'grep -q "^4 $" "$F/trial.calls"'
-rm -f "$F/trial4.hook"; reset; repin
+check 'leftover install lock: REINSTALL saves logs, recovers via menu 4, installs' '[ "$(kinds)" = "3 |4 |1 0 |" ]'
+rm -rf "$F/trial4.hook" "$U"/logs-* "$U"/mx5dr-logs-*; reset; repin
 # 23c. REMOVE from a stick whose AA DR is older than the car's: AA DR is left alone, said so
 echo 0.0.1 > "$U/bundle-version"
 touch_run 0 2 2 1
@@ -516,7 +519,7 @@ check 'remove, older AA DR on the stick: not uninstalled, told' 'grep -q "newer 
 echo "$(car_v)" > "$U/bundle-version"; reset; touch_run 1; reset
 # 23d. AA DR not ready and this stick cannot repair it: the screen says what is needed (no loop)
 echo notenabled > "$F/reb.mode"; echo 0.0.1 > "$U/bundle-version"
-touch_run 0 1
+touch_run 0 0
 check 'not ready, older stick: screen C names the USB it needs' 'grep -q "needs a USB with AA DR" "$DLOG" && [ ! -f "$F/trial.calls" ]'
 echo "$(car_v)" > "$U/bundle-version"; reset
 
@@ -533,7 +536,7 @@ rm -f "$F/tt.hook"; reset; dt_on
 # 25a. AA DR stops itself while the first screen is open: INSTALL plans again and refuses
 echo 1.0.9 > "$U/bundle-version"
 echo "echo tripped > '$F/reb.mode'" > "$F/dialog.hook"
-touch_run 1 0 1
+touch_run 1 0 0
 check 'aa dr stopped while the screen was open: INSTALL refuses, nothing ran' 'grep -q "stopped itself" "$DLOG" && [ ! -f "$F/trial.calls" ] && [ "$(car_v)" != 1.0.9 ] && ! restarted'
 echo "$(car_v)" > "$U/bundle-version"; reset
 # 25b. SAVE LOGS while AA DR is not running for good (not_enabled): no promise that a restart fixes it
@@ -550,25 +553,35 @@ reset
 # 26b. AA TOUCH that cannot be added does not hold back the other parts
 ct_off_car; rm -rf "$OA"; cp "$STOCK_SM/sm.conf" "$STOCK_SM/sm_WCP.conf" "$F/jci/sm/"
 sed -i 's/name="jcinavi"/name="jcinavi2"/' "$F/jci/sm/sm.conf"; repin
-touch_run 0 1
+touch_run 0 0
 check 'aa touch cannot be added: CHECK, not ADD, INSTALL still offered' 'grep -qE "AA TOUCH +cannot be added +CHECK" "$DLOG" && grep -q "INSTALL does the marked" "$DLOG"'
 ct_off_car; reset
-# 26c. AA DR stopped and also interrupted: stopped wins (records first), not recovered by INSTALL
+# 26c. installed AA DR stopped and cut off mid-update (its check says "pending" first, as the real one):
+#      INSTALL refuses; REINSTALL saves its logs first, then recovers (menu 4) and installs (menu 1)
 echo tripped > "$F/reb.mode"; : > "$MX/pending"
-touch_run 0 1
-check 'stopped and interrupted: screen C stopped, nothing ran' 'grep -q "stopped itself" "$DLOG" && [ ! -f "$F/trial.calls" ]'
-rm -f "$MX/pending"; reset
+touch_run 0 0
+check 'stopped and interrupted: INSTALL refuses, nothing ran' 'grep -q "cut off while updating" "$DLOG" && [ ! -f "$F/trial.calls" ]'
+echo tripped > "$F/reb.mode"; : > "$MX/pending"
+touch_run 0 2 1 1
+check 'stopped and interrupted, REINSTALL: logs first, then 4 and 1' '[ "$(kinds)" = "3 |4 |1 0 |" ] && [ ! -e "$MX/pending" ] && restarted'
+rm -rf "$U"/logs-* "$U"/mx5dr-logs-*; install_mx5dr "$(cat "$U/bundle-version")"; reset
+
 # 26d. a root that was already writable before the stick went in is not reported as our failure
 printf 'rootfs / rootfs rw 0 0\n' > "$F/proc/mounts"
-touch_run 0 1
+touch_run 0 0
 check 'root rw from before: no "one last step" notice' '! grep -q "One last step did not finish" "$DLOG"'
 rm -f "$F/proc/mounts"; reset
+# 27. SAVE LOGS from MORE while parts still need INSTALL (review round 6)
+dt_off; touch_run 0 1 1
+check 'save logs from MORE with work pending: saved, both tools' 'grep -q "DRIVE TOUCH +not set +ADD\|INSTALL does the marked" "$DLOG" && ls -d "$U"/logs-*/cmu-tune >/dev/null 2>&1'
+rm -rf "$U"/logs-* "$U"/mx5dr-logs-*; dt_on; reset
+
 # 13. a second start while one runs leaves quietly; a left-over lock file does not block
 ( flock 8; sleep 30 ) 8> "$F/tmp/cmutune-touch.lock" & SPID=$!; sleep 1
 touch_run 1
 check 'second start: ignored while the first runs' '[ ! -s "$DLOG" ] && grep -q "second start ignored" "$LOG_U"'
 kill $SPID 2>/dev/null; wait $SPID 2>/dev/null; pkill -P $$ sleep 2>/dev/null
-touch_run 0 1
+touch_run 0 0
 check 'left-over lock file: runs normally' 'grep -q "MAZDA CMU TUNE" "$DLOG"'
 reset
 
@@ -581,7 +594,7 @@ printf '4\n2\n0\n' | sh "$U/cmutune/menu" >/dev/null 2>&1; reset; repin
 : > "$RT"; touch_run
 check 'restore, not installed: no dialog, nothing changed, no restart' '[ ! -s "$DLOG" ] && orig_all && ! restarted && grep -q "^restore: nothing changed" "$LOG_U"'
 check 'restore: trigger renamed first' '[ ! -e "$RT" ] && [ -f "$RT.done" ]'
-touch_run 0 1
+touch_run 0 0
 check 'restore: .done only -> the normal first screen' 'grep -q "MAZDA CMU TUNE" "$DLOG"'
 touch_run 1; reset
 check 'restore: installed for the next checks' 'sm_is "$P1_SM" && prof_on'

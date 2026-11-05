@@ -113,6 +113,16 @@ def stage_third_party(payloads):
     return files
 
 
+def tree_state():
+    """What makes this checkout differ from HEAD ('' when clean): status lines, plus files whose
+    index flags (assume-unchanged / skip-worktree) would hide edits from status."""
+    state = git('status', '--porcelain', '--untracked-files=normal').strip()
+    flagged = [l[2:] for l in git('ls-files', '-v').splitlines() if l[:1].islower() or l[:1] == 'S']
+    if flagged:
+        state = (state + '\n' if state else '') + '\n'.join(f'index flag: {f}' for f in flagged)
+    return state
+
+
 def git(*args):
     r = subprocess.run(['git', *args], cwd=REPO, capture_output=True, text=True)
     if r.returncode:
@@ -218,11 +228,7 @@ def main():
         raise SystemExit(f'release version must be X.Y.Z: {a.version!r}')
     if os.path.exists(a.out):
         raise SystemExit(f'{a.out} exists: use a new output directory')
-    dirty = git('status', '--porcelain', '--untracked-files=normal').strip()
-    # index flags hide edits from status: a flagged file makes the tree count as dirty
-    flagged = [l[2:] for l in git('ls-files', '-v').splitlines() if l[:1].islower() or l[:1] == 'S']
-    if flagged:
-        dirty = (dirty + '\n' if dirty else '') + '\n'.join(f'index flag (assume-unchanged/skip-worktree): {f}' for f in flagged)
+    dirty = tree_state()
     if dirty and not a.allow_dirty:
         raise SystemExit('working tree is not clean:\n' + dirty)
     import build_package
@@ -285,6 +291,10 @@ def main():
     if not m:
         raise SystemExit('make_release_zip.py printed no bundled mazda-aa-dr line')
     mx5dr_version, mx5dr_line = m.group(1), f'{m.group(1)} (commit {m.group(2)[:12]})'
+    # nothing may have changed while it was built: the provenance recorded above must still hold
+    if git('rev-parse', 'HEAD').strip() != commit or tree_state() != dirty:
+        os.remove(zip_path); os.remove(zip_path + '.sha256')
+        raise SystemExit('the working tree or HEAD changed while building; the ZIP was deleted. Build again.')
     zip_sha = open(zip_path + '.sha256').read().split()[0]
     with open(os.path.join(a.out, 'RELEASE_NOTES.md'), 'w') as f:
         f.write(notes(a.version, prev, built_version, mx5dr_version, mx5dr_line, THIRD_PARTY,

@@ -35,16 +35,16 @@
 
 ## MORE와 TOOLS
 
-첫 창의 왼쪽 `MORE`를 누르면 `BACK`, `CLOSE`, `TOOLS`가 나옵니다.
-- `BACK`: 첫 창으로 돌아갑니다.
+첫 창의 왼쪽 `MORE`를 누르면 `CLOSE`, `SAVE LOGS`, `TOOLS`가 나옵니다.
 - `CLOSE`: 아무것도 하지 않고 창을 닫습니다.
+- `SAVE LOGS`: 아래 SAVE LOGS와 같습니다. 설치할 것이 남아 있을 때도 여기서 기록을 저장할 수 있습니다.
 - `TOOLS`: `BACK`, `REINSTALL`, `REMOVE`가 나옵니다.
   - `REINSTALL`: 최신이어도 CMU TUNE과 AA DR을 다시 설치합니다. 무언가 이상할 때 씁니다.
   - `REMOVE`: CMU TUNE과 AA DR을 원래대로 되돌립니다. AA TOUCH와 DRIVE TOUCH는 그대로 둡니다. 확인 창에서 다시 `REMOVE`를 누르면 진행하고 재시작합니다.
 
 ## SAVE LOGS
 
-- 모두 최신일 때 첫 창의 오른쪽 버튼, 또는 실패 창의 오른쪽 버튼입니다.
+- `MORE` 안의 가운데 버튼은 언제나 쓸 수 있습니다. 모두 최신일 때는 첫 창의 오른쪽 버튼, 실패나 `Cannot install` 창에서도 오른쪽 버튼입니다.
 - CMU TUNE과 AA DR의 기록을 USB의 `logs-<날짜>-<시각>` 폴더 하나에 모읍니다(`cmu-tune/`, `aa-dr/`). 이전 저장은 덮어쓰지 않습니다.
 - 복사한 파일을 다시 확인한 뒤에만 CMU에서 지난 기록을 지웁니다.
 - 부팅 후 3분 안에 누르면 이번 부팅의 기록이 완성될 때까지 기다립니다.
@@ -62,8 +62,7 @@
   - `Another tool changed the files CMU TUNE needs.`: 다른 도구가 같은 파일을 바꿨습니다. 알려 주십시오.
   - `AA DR stopped itself.`: AA DR이 안전장치로 스스로 멈춘 상태입니다. `MORE` → `TOOLS` → `REINSTALL`을 하십시오. REINSTALL은 AA DR 기록을 먼저 USB에 저장하고 다시 설치하며, 저장에 실패하면 아무것도 바꾸지 않습니다.
   - `AA DR is not ready (…)`: `MORE` → `TOOLS` → `REINSTALL`로 다시 설치합니다. 차에 있는 것보다 오래된 AA DR이 든 USB로는 할 수 없으며, 그때는 필요한 버전을 화면이 알려 줍니다.
-  - `AA DR waits for a restart.`: 차를 껐다 켠 뒤 USB를 다시 꽂으십시오.
-  - `AA DR was cut off while installing.`: 설치 도중 전원이 끊긴 상태입니다. 같은 버전 이상의 AA DR이 든 USB의 INSTALL이 복구한 뒤 다시 설치합니다(첫 화면에 `interrupted`, `REPAIR`로 표시).
+  - `AA DR was cut off while installing.` / `... while updating.`: 설치나 업데이트 도중 전원이 끊긴 상태입니다. 처음 설치가 끊긴 경우에는 INSTALL이 복구한 뒤 다시 설치합니다(첫 화면에 `interrupted`, `REPAIR`). 이미 설치돼 있던 AA DR의 업데이트가 끊긴 경우에는 멈춘 상태인지 알 수 없어서, `MORE` → `TOOLS` → `REINSTALL`이 기록을 먼저 저장한 뒤 복구합니다. 차에 있는 것보다 오래된 AA DR이 든 USB로는 할 수 없으며, 필요한 버전을 화면이 알려 줍니다.
   - `AA DR on this car is too old for this USB.`: 알려 주십시오.
 - **화면이 아예 안 뜨거나, 떴다가 꺼지거나, 재시작이 반복될 때**: 손대지 마십시오.
   - 정상 부팅이 두 번 이어서 확인되지 않으면, 세 번째 부팅에서 CMU TUNE이 원래 파일로 자동 복구됩니다.

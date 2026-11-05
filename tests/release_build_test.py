@@ -124,6 +124,13 @@ with tempfile.TemporaryDirectory() as t:
     g('tag', 'v1.1.0')
     check('aa-dr notes base: previous release once it carries aa-dr/', rb.aadr_base('v1.1.0', '1.0.6') == 'v1.1.0')
     check('aa-dr notes base: missing bundled tag refused', raises(lambda: rb.aadr_base('v0.7.7', '9.9.9'), 'git rev-parse'))
+    check('tree state: clean checkout is clean', rb.tree_state() == '')
+    write('car/touch.sh', 'edited\n')
+    check('tree state: an edit is dirty', 'car/touch.sh' in rb.tree_state())
+    g('checkout', '--', 'car/touch.sh'); g('update-index', '--assume-unchanged', 'car/touch.sh')
+    write('car/touch.sh', 'hidden edit\n')
+    check('tree state: an index-flagged file counts as dirty (status alone hides the edit)',
+          g('status', '--porcelain') == '' and 'index flag: car/touch.sh' in rb.tree_state())
 
 print(f'{ok}/{ok + bad} passed')
 sys.exit(1 if bad else 0)

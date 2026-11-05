@@ -301,12 +301,23 @@ plan() {
     fi
     if mx5dr_pending && [ -z "$pre_stopped" ] && ! mx5dr_installed && ! mx5dr_present; then
         DR_DO=none; dr='interrupted, not on USB'   # nothing installed has to follow anything
+    elif mx5dr_pending && mx5dr_installed; then
+        # an installed AA DR whose update was cut off: its --check answers "pending" before it looks at
+        # a stop marker, so whether it had stopped itself is unknown. Treated like a stopped one:
+        # INSTALL refuses; REINSTALL saves its records first, then menu 4 recovers and menu 1 installs.
+        DR_STOPPED=interrupted; DR_DO=block; dr="$(car_version) interrupted"
+        BLOCK='AA DR was cut off while updating.\nUse MORE, TOOLS, REINSTALL\n(it saves AA DR logs first).'
+        if [ -n "$force" ]; then
+            if ! mx5dr_present || usb_older; then BLOCK="AA DR was cut off while updating.\nIt needs a USB with AA DR\n$(car_version) or newer to recover."
+            else DR_DO=recover; dr="$(car_version) again"; BLOCK=; fi
+        fi
     elif mx5dr_pending && [ -z "$pre_stopped" ]; then
         # cut off mid-install/update (power loss): its pending marker or install lock stays and every
         # later install or registration refuses; only its own menu 4 recovers it (a restart does not)
         if mx5dr_present && ! { mx5dr_installed && usb_older; }; then DR_DO=recover; dr="interrupted > $u"
         else DR_DO=block; dr='interrupted'
-             BLOCK="AA DR was cut off while installing.\nIt needs a USB with AA DR\n${u:+$u or newer}${u:-newer} to recover."; fi
+             need=$(car_version); need=${need:-$u}
+             BLOCK="AA DR was cut off while installing.\nIt needs a USB with AA DR\n${need:+$need or newer}${need:-newer} to recover."; fi
     elif ! mx5dr_installed; then
         if ! mx5dr_present; then DR_DO=none; dr='not on this USB'
         else DR_DO=add; dr="not installed > $u"; fi
@@ -444,7 +455,7 @@ step_fail() {
     # AA DR follows whatever files are in place now, if this run changed them (a failed AA DR
     # registration alone is not retried)
     if [ "$mixed" = no ] && { [ "$CT_RAN" = yes ] || [ "$AT_RAN" = yes ]; }; then
-        if ! mx5dr_align && [ "$(state 'phase1    :')" = on ]; then
+        if ! mx5dr_align && [ "$ct_was" != on ] && [ "$(state 'phase1    :')" = on ]; then
             to_original noalign >/dev/null; [ $? = 1 ] && mixed=yes
             [ "$mixed" = yes ] || mx5dr_align || :
         fi
@@ -499,6 +510,9 @@ do_all() {   # $1 = reinstall (TOOLS) or empty (INSTALL)
     # plan again from the car as it is now, and refuse what the new plan refuses
     plan "${1:-}"
     if [ -n "$BLOCK" ]; then cannot "$BLOCK"; return 0; fi
+    if [ -n "$DR_STOPPED" ] && [ "${DR_EXPORTED:-no}" != yes ]; then
+        cannot 'AA DR stopped itself just now.\nUse MORE, TOOLS, REINSTALL\n(it saves AA DR logs first).'; return 0
+    fi
     DONE_LIST=; STEP_N=0; CT_RAN=no; AT_RAN=no
     ct_was=$p1   # to_original below sets p1; this keeps what the car had when INSTALL was pressed
     snap > "$OUT.snap0"; log_block 'install: start' "$OUT.snap0"   # what every failure is compared with
@@ -680,14 +694,14 @@ do_save_all() {
     else note "$msg"; fi
 }
 
-# MORE: BACK (first screen again: return 1), CLOSE (leave), TOOLS (below).
+# MORE: CLOSE (leave, nothing changed), SAVE LOGS (from any state), TOOLS (below).
 do_more() {
     more_rounds=0
     while [ "$more_rounds" -lt 5 ]; do   # BACK from TOOLS returns here; bounded in case dialogs fail
         more_rounds=$((more_rounds + 1))
-        ask_three 'More' BACK CLOSE TOOLS || :
+        ask_three 'More' CLOSE 'SAVE LOGS' TOOLS || :
         case "$answer" in
-            0) return 1;;
+            1) do_save_all;;
             2) do_tools || continue;;
         esac
         return 0
@@ -705,11 +719,12 @@ do_tools() {   # return 1 = BACK to More
            [ "$answer" = 1 ] || return 0
            plan reinstall
            if [ -n "$BLOCK" ]; then cannot "$BLOCK"; return 0; fi
-           if [ "$DR_DO" = repair ] && [ -n "$DR_STOPPED" ]; then
+           if { [ "$DR_DO" = repair ] || [ "$DR_DO" = recover ]; } && [ -n "$DR_STOPPED" ]; then
                # contract 1: a stopped AA DR's records reach the USB before it is armed again
                show_progress 'Saving AA DR logs first...'
                d=$(logs_dir) && mx5dr_export "$d" ||
                    { note 'AA DR logs could not be saved,\nso AA DR was not installed again.\nNothing was changed.'; return 0; }
+               DR_EXPORTED=yes
            fi
            do_all reinstall;;
         2) do_remove;;

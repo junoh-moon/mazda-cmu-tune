@@ -1,77 +1,74 @@
-# CMU TUNE 설치 안내 (USB 하나, 화면 버튼만)
+# 설치 안내 (USB 하나, 화면 버튼만)
 
 대상: 2019 MX-5 ND2, Mazda Connect NA 74.00.324A.
-CMU TUNE은 쓰지 않는 서비스(CD, DVD, TV, DAB, Sirius, Pandora, Stitcher, Aha)를 꺼서 화면과 Android Auto를 더 빨리 뜨게 합니다. 그 서비스들의 메뉴 항목도 숨기고, 화면 엔진의 캐시를 조금 늘립니다. v0.5.0부터 `Applications`에 계기판 `Meters`를 더합니다.
+이 USB 하나로 네 가지를 설치하고 관리합니다. 이미 설치돼 있고 최신인 것은 건너뜁니다.
+
+| 화면 이름 | 내용 |
+|---|---|
+| CMU TUNE | 쓰지 않는 서비스(CD, DVD, TV, DAB, Sirius, Pandora, Stitcher, Aha)를 꺼서 화면과 Android Auto를 더 빨리 뜨게 합니다. 그 메뉴 항목을 숨기고, 화면 캐시를 조금 늘리고, `Applications`에 계기판 `Meters`를 더합니다. |
+| AA DR | 터널과 지하주차장에서 Android Auto 지도 위치를 차 센서로 이어 줍니다(mazda-aa-dr). |
+| AA TOUCH | Android Auto 화면 터치(oem-aa-mod 0.9.1). 없을 때만 설치합니다. |
+| DRIVE TOUCH | 주행 중 화면 터치(TouchTune 1.2.1). 적용돼 있지 않을 때만 적용합니다. |
 
 ## 준비 (PC)
 
-1. 릴리즈의 `cmutune-v*.zip`을 받아 `.sha256`과 대조하십시오.
+1. 릴리즈의 `mazda-cmu-tune-v*.zip`을 받아 `.sha256`과 대조하십시오.
 2. ZIP 안의 **파일 전부**를 빈 FAT32 USB **최상위**에 복사하십시오. 폴더째 넣지 마십시오.
-   - USB 최상위에 `cmutune` 폴더, `CMUTUNE.ID`, `$(`로 시작하는 긴 이름의 `.up` 파일이 바로 보여야 합니다.
-   - mazda-aa-dr도 이 ZIP에 들어 있습니다. mazda-aa-dr용 USB를 따로 만들 필요가 없습니다.
+   - USB 최상위에 `cmutune` 폴더, `third_party` 폴더, `CMUTUNE.ID`, `$(`로 시작하는 긴 이름의 `.up` 파일이 바로 보여야 합니다.
    - Mac에서 복사하면 `._`로 시작하는 파일이 생깁니다. 두어도 됩니다.
-3. 이 ZIP에는 순정 펌웨어에서 만든 파일이 들어 있습니다. 다른 사람과 공유하지 마십시오.
+3. 이 ZIP은 다른 사람과 공유하지 마십시오. 레시피에 순정 코드 몇 줄이 들어 있습니다.
 
-## 설치
+## 설치, 업데이트
 
 주차하고 엔진을 켠 상태에서 하십시오. 끝날 때까지 시동 버튼은 누르지 마십시오.
 
-1. USB를 꽂으십시오. 30초 안에 `CMU TUNE is not installed.` 창이 뜹니다.
-2. 오른쪽 `INSTALL`을 누르십시오.
-3. `Install CMU TUNE?` 창에서 오른쪽 `INSTALL`을 누르십시오.
-   - 차의 mazda-aa-dr이 오래된 버전이면 이 창에 `MX5 AA DR is updated to … too.`가 함께 나옵니다. 같은 버튼으로 함께 업데이트됩니다.
-4. `Installing CMU TUNE...`이 1분쯤 뜬 뒤 CMU가 스스로 재시작합니다. 묻지 않습니다.
-5. 화면이 돌아오면 끝입니다. 1분쯤 화면을 그대로 두십시오.
-   - 이것으로 정상 부팅이 확인됩니다.
-   - USB가 꽂혀 있으면 `CMU TUNE … is installed.` 창이 다시 뜹니다. 그대로 두거나 아무 버튼이나 누르면 됩니다.
-6. USB를 빼고 무선 AA 동글을 꽂아 Android Auto, 터치, Naver Map과 HUD를 확인하십시오.
+1. USB를 꽂으십시오. 30초 안에 `MAZDA CMU TUNE` 창이 뜹니다.
+   - 네 줄에 각각 지금 상태와 할 일이 나옵니다. `ADD`(새로 설치), `UPDATE`(새 버전으로), `REPAIR`(멈춘 것을 다시 설치), `OK`(그대로), `CHECK`(손댈 수 없어 건너뜀)입니다.
+2. 오른쪽 `INSTALL`을 누르십시오. 더 묻지 않고 바로 진행합니다.
+3. `Installing 1 of 3` 같은 창이 단계를 보여 줍니다. USB를 빼거나 시동을 끄지 마십시오.
+4. 끝나면 `Done. Restarting...` 뒤에 CMU가 한 번 재시작합니다.
+5. 화면이 돌아오면 1분쯤 그대로 두십시오. 이것으로 정상 부팅이 확인됩니다.
+   - USB가 꽂혀 있으면 첫 창이 다시 뜨고 `Everything is up to date.`가 나옵니다. 아무 버튼이나 눌러도 됩니다.
+6. USB를 빼고 무선 AA 동글로 Android Auto, 터치, 지도, HUD를 확인하십시오.
 
-## 업데이트와 다시 설치
+모두 최신이면 첫 창에 `Everything is up to date.`와 `SAVE LOGS` 버튼이 나옵니다.
 
-이미 설치된 차에 USB를 꽂으면 첫 창에 설치된 버전이 나옵니다.
-- **USB가 더 새 버전일 때**: `CMU TUNE 0.2.0 is installed. This USB has 0.3.0.` 창이 뜹니다.
-  - 오른쪽 `UPDATE` → 확인 창 `UPDATE`를 누르면 업데이트하고 스스로 재시작합니다.
-  - v0.1.x로 설치한 차는 `CMU TUNE (an earlier version) is installed.`로 나옵니다. 같은 방법으로 업데이트하면 됩니다.
-- **같은 버전일 때**: 오른쪽 `REINSTALL`이 나옵니다. 무언가 이상할 때 다시 적용하는 용도입니다.
-- **USB가 더 오래된 버전일 때**: 경고 문구와 함께 `REMOVE`만 나옵니다.
-
-설치 직후처럼, 업데이트한 뒤 첫 부팅에서도 화면을 1분 그대로 두십시오.
-
-## 제거
-
-1. USB를 꽂으면 `CMU TUNE … is installed.` 창이 뜹니다.
-2. `REMOVE`(가운데, USB가 오래된 버전이면 오른쪽)를 누르고, `Remove CMU TUNE?` 창에서 다시 `REMOVE`를 누르십시오.
-3. `Removing CMU TUNE...` 뒤 CMU가 스스로 재시작합니다. 원래 파일로 돌아갑니다.
-
-## MORE
+## MORE와 TOOLS
 
 첫 창의 왼쪽 `MORE`를 누르면 `BACK`, `CLOSE`, `TOOLS`가 나옵니다.
 - `BACK`: 첫 창으로 돌아갑니다.
-- `CLOSE`: 아무것도 하지 않고 창을 닫습니다. USB를 꽂아 둔 채 창만 없앨 때 씁니다.
-- `TOOLS`: 아래 두 기능과 `BACK`(More로 돌아감)이 나옵니다.
-  - `SAVE LOGS`: 기록을 USB의 `cmutune-logs` 폴더 안 새 폴더(`save-001`, `save-002`, …)에 저장합니다. 이전 저장은 덮어쓰지 않습니다. 복사한 파일을 다시 읽어 맞는지 확인한 뒤, USB에 옮겨진 지난 기록만 CMU에서 지웁니다(지금 쓰는 기록은 남김). 복사가 하나라도 실패하면(USB가 가득 찬 경우 등) 아무것도 지우지 않습니다. 부팅 후 3분 안에 누르면 이번 부팅의 기록이 완성될 때까지 남은 시간을 보여 주며 기다립니다. CMU에는 압축(gzip)한 기록이 가장 많이 쓰는 경우에도 10시간 넘게 남습니다(전체 약 18 MB까지). 저장된 `.gz` 파일은 그대로 보내 주시면 됩니다.
-  - `MX5 AA DR`: mazda-aa-dr 자체 화면(CHECK, SAVE LOGS, MORE)을 엽니다. 사용법은 USB의 `INSTALL_KO.md`를 보십시오. USB의 mazda-aa-dr이 차에 설치된 것보다 오래된 버전이면 먼저 경고합니다.
+- `CLOSE`: 아무것도 하지 않고 창을 닫습니다.
+- `TOOLS`: `BACK`, `REINSTALL`, `REMOVE`가 나옵니다.
+  - `REINSTALL`: 최신이어도 CMU TUNE과 AA DR을 다시 설치합니다. 무언가 이상할 때 씁니다.
+  - `REMOVE`: CMU TUNE과 AA DR을 원래대로 되돌립니다. AA TOUCH와 DRIVE TOUCH는 그대로 둡니다. 확인 창에서 다시 `REMOVE`를 누르면 진행하고 재시작합니다.
+
+## SAVE LOGS
+
+- 모두 최신일 때 첫 창의 오른쪽 버튼, 또는 실패 창의 오른쪽 버튼입니다.
+- CMU TUNE과 AA DR의 기록을 USB의 `logs-<날짜>-<시각>` 폴더 하나에 모읍니다(`cmu-tune/`, `aa-dr/`). 이전 저장은 덮어쓰지 않습니다.
+- 복사한 파일을 다시 확인한 뒤에만 CMU에서 지난 기록을 지웁니다.
+- 부팅 후 3분 안에 누르면 이번 부팅의 기록이 완성될 때까지 기다립니다.
+- AA DR 기록을 저장하면 이번 주행 동안 AA DR이 멈춥니다. 그래서 끝나면 `LATER | RESTART`를 묻습니다. `RESTART`를 누르면 다시 켜집니다.
+- 기록을 보내 주실 때는 `logs-…` 폴더 전체와 `cmutune-touch-log.txt`를 주십시오.
 
 ## 문제가 생겼을 때
 
+- **`Stopped at: …` 창이 뜰 때**: 그 단계에서 멈추고 그 단계에서 바꾼 것은 되돌린 상태입니다. 앞 단계에서 끝난 것은 그대로이고 재시작하지 않았습니다. `SAVE LOGS`를 누르고 기록을 보내 주십시오.
+- **`Cannot install` 창이 뜰 때**: 아무것도 바꾸지 않았습니다.
+  - `This CMU version is not supported.`: 펌웨어가 NA 74.00.324A가 아닙니다.
+  - `Another tool changed the files CMU TUNE needs.`: 다른 도구가 같은 파일을 바꿨습니다. 알려 주십시오.
 - **화면이 아예 안 뜨거나, 떴다가 꺼지거나, 재시작이 반복될 때**: 손대지 마십시오.
-  - 정상 부팅이 두 번 이어서 확인되지 않으면, 세 번째 부팅에서 원래 파일로 자동 복구됩니다.
-  - 그 뒤 USB를 꽂으면 `CMU TUNE was removed automatically` 창이 한 번 뜹니다. 로그 저장과 mazda-aa-dr 재등록은 그 전에 이미 끝나 있습니다.
-- **화면이 계속 재시작되어 CMU TUNE 창을 누를 수 없을 때 (창 없이 원래대로)**:
-  1. PC에서 CMU TUNE USB **최상위**에 `CMUTUNE-RESTORE`라는 이름의 **빈 파일**을 만드십시오. 확장자를 붙이지 마십시오.
-     - Windows: 메모장에서 아무것도 쓰지 않고 저장할 때 파일 형식을 `모든 파일`로 고르고 이름을 `CMUTUNE-RESTORE`로 하십시오. 탐색기에서 `.txt`가 붙지 않았는지 확인하십시오.
-     - Mac/Linux: 터미널에서 `touch /Volumes/<USB 이름>/CMUTUNE-RESTORE`(Linux는 USB가 연결된 경로)를 실행하십시오.
-  2. 주차하고 엔진을 켠 상태에서 USB를 꽂으십시오. 창은 뜨지 않습니다. `REMOVE`와 같은 방법으로 원래 파일로 되돌리고, 바뀐 것이 있으면 CMU가 스스로 재시작합니다.
-  3. 시작하자마자 파일 이름이 `CMUTUNE-RESTORE.done`으로 바뀝니다. 그래서 USB를 꽂아 둔 채여도 되풀이되지 않습니다. 다시 하려면 이름을 `CMUTUNE-RESTORE`로 되돌리십시오.
-  4. 진행 기록은 USB의 `cmutune-touch-log.txt`에 남습니다. 이미 원래 상태였으면 아무것도 바꾸지 않고 재시작도 하지 않습니다.
-  5. 중간에 전원이 꺼져도 파일은 원래 것 아니면 CMU TUNE 것으로 남습니다. 그럴 때는 `CMUTUNE-RESTORE.done`의 이름을 `CMUTUNE-RESTORE`로 되돌려 한 번 더 하십시오.
-  - 화면이 정상으로 돌아오면 이 파일을 지우거나 `.done` 상태로 두십시오. 평소 설치와 제거는 화면의 `INSTALL`과 `REMOVE`로 하십시오.
+  - 정상 부팅이 두 번 이어서 확인되지 않으면, 세 번째 부팅에서 CMU TUNE이 원래 파일로 자동 복구됩니다.
+  - 그 뒤 USB를 꽂으면 `CMU TUNE was removed automatically` 창이 한 번 뜹니다.
+- **화면이 계속 재시작되어 창을 누를 수 없을 때 (창 없이 원래대로)**:
+  1. PC에서 USB **최상위**에 `CMUTUNE-RESTORE`라는 이름의 **빈 파일**을 만드십시오. 확장자를 붙이지 마십시오.
+     - Windows: 메모장에서 아무것도 쓰지 않고 저장할 때 파일 형식을 `모든 파일`로 고르고 이름을 `CMUTUNE-RESTORE`로 하십시오.
+     - Mac/Linux: `touch /Volumes/<USB 이름>/CMUTUNE-RESTORE`
+  2. 주차하고 엔진을 켠 상태에서 USB를 꽂으십시오. 창은 뜨지 않고 CMU TUNE을 원래 파일로 되돌린 뒤, 바뀐 것이 있으면 재시작합니다.
+  3. 시작하자마자 파일 이름이 `CMUTUNE-RESTORE.done`으로 바뀌어 되풀이되지 않습니다. 다시 하려면 이름을 되돌리십시오.
+  4. 진행 기록은 USB의 `cmutune-touch-log.txt`에 남습니다.
 - **`The last install or removal did not finish.` 창이 뜰 때**: 오른쪽 `FIX`를 누르십시오. 원래 파일로 되돌리고 재시작합니다.
-- **`Install did not finish. Nothing was changed.` 창이 뜰 때**: 아무것도 바뀌지 않은 상태입니다. `cmutune-touch-log.txt`를 보내 주십시오.
-- **mazda-aa-dr 때문에 설치를 거부할 때**: 예를 들어 `MX5 AA DR stopped itself earlier.` 창입니다.
-  - 오른쪽 `MX5 AA DR`을 눌러 mazda-aa-dr 화면에서 `MORE` → `REINSTALL`을 하십시오.
-  - 그다음 CMU TUNE을 설치하십시오.
-- **`Another tool changed the files CMU TUNE needs.` 창이 뜰 때**: 다른 도구가 같은 파일을 바꾼 상태라 아무것도 하지 않습니다. 터치 모드나 km/L 패치를 다시 설치한 경우입니다. 알려 주십시오.
+- **AA DR이 멈춰 있다는 창이 뜰 때**: `MORE` → `TOOLS` → `REINSTALL`을 하십시오.
 
 ## 계기판 (Meters, v0.5.0부터)
 
@@ -113,13 +110,13 @@ CMU TUNE은 쓰지 않는 서비스(CD, DVD, TV, DAB, Sirius, Pandora, Stitcher,
 
 - 엔터테인먼트 메뉴에서 Aha, Stitcher, Pandora, SiriusXM, DAB, CD, DVD, TV 항목이 사라집니다. FM/AM, 블루투스, USB, Android Auto, AUX는 그대로입니다.
 - 시동 때의 경고 창(`Distraction may cause accidents...`)이 3.5초를 기다리지 않고 바로 넘어갑니다.
-  - 차의 메뉴 화면 파일이 다른 도구로 바뀌어 있으면 숨기기만 건너뜁니다. 나머지는 그대로 설치됩니다. 화면 캐시 설정 파일도 마찬가지입니다.
-- 설치하면 부팅 기록(시간, 메모리)이 계속 쌓입니다. 정상 부팅 확인과 자동 복구에 쓰입니다. 부하는 부팅 후 몇 분 동안 1초마다 프로세스 목록을 읽는 정도입니다.
-- 터치 모드나 km/L 패치를 다시 설치해야 할 때는 **먼저 CMU TUNE을 제거하십시오.**
-- 기록을 보내 주실 때는 USB의 `cmutune-logs/` 폴더 전체(안의 `save-…` 폴더 모두)와 `cmutune-touch-log.txt`를 주십시오.
+- 설치하면 부팅 기록(시간, 메모리)이 계속 쌓입니다. 정상 부팅 확인과 자동 복구에 쓰입니다.
+- DRIVE TOUCH는 주행 중 화면 제한을 풉니다(TouchTune: `Common.js` 한 줄과 속도 제한 설정 두 개). 주행 중 순정 메뉴도 열리고, Android Auto에도 주행 제한이 약하게 전달됩니다. 운전에 주의하십시오.
+- AA TOUCH와 DRIVE TOUCH의 원본 저작권과 라이선스는 USB의 `third_party/` 폴더에 있습니다.
 
-## Android Auto 터치 모드(oem-aa-mod)와의 관계
+## 순서에 대해 (AA TOUCH, CMU TUNE, AA DR)
 
-- 터치 모드는 `sm.conf`의 `aap_service`, `jciAAPA`, `jcinavi` 세 서비스에 `LD_PRELOAD` 줄을 넣습니다. CMU TUNE은 이 세 서비스를 끄지 않고, 이 줄도 건드리지 않습니다.
-- v0.4.0부터 CMU TUNE은 차의 파일을 **차에서 직접** 고칩니다. 그래서 터치 모드나 km/L 패치 때문에 `sm.conf`가 조금 다른 상태여도, 끌 서비스와 고칠 줄이 정확히 들어맞으면 그대로 설치됩니다. 들어맞지 않으면 아무것도 바꾸지 않습니다.
-- 설치한 **뒤에** 다른 도구가 같은 파일을 바꾸면, CMU TUNE은 그 파일을 덮어쓰지 않으려고 손대지 않습니다. 위의 "먼저 CMU TUNE을 제거" 규칙이 그래서 필요합니다.
+- AA TOUCH는 `sm.conf`의 `aap_service`, `jciAAPA`, `jcinavi` 세 서비스에 `LD_PRELOAD` 줄을 넣습니다. CMU TUNE은 이 줄을 건드리지 않습니다.
+- CMU TUNE은 설치한 뒤 다른 도구가 바꾼 파일을 덮어쓰지 않습니다. 그래서 INSTALL은 AA TOUCH가 필요하면 CMU TUNE을 잠깐 끄고 AA TOUCH를 넣은 뒤 다시 켭니다.
+- AA DR은 `sm.conf`가 바뀔 때마다 그 파일로 다시 등록해야 해서, INSTALL이 마지막에 처리합니다.
+- 다른 도구(옛 터치 모드 설치기, km/L 패치 등)를 따로 쓰시려면 먼저 `REMOVE`를 하십시오.

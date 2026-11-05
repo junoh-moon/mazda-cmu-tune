@@ -53,20 +53,18 @@ node tests/meters_gui_test.js
 
 계기판 데몬은 ARM으로 빌드해야 합니다. `build_package.py`와 `make_release_zip.py`에 `--arm-cc <m3 툴체인 gcc>`를 줍니다([`aa-dr/docs/toolchain.md`](aa-dr/docs/toolchain.md)의 고정 툴체인, 받아 두면 `aa-dr/tools/m3-toolchain/`). 릴리즈 ZIP은 데몬 없이는 만들어지지 않습니다.
 
-USB에 풀기만 하면 되는 ZIP은 `tools/make_release_zip.py`로 만듭니다(같은 인자에 `--mx5dr-zip <mazda-aa-dr 릴리즈 ZIP>`, `--out cmutune-vX.Y.Z.zip`).
-- mazda-aa-dr ZIP은 aa-dr 자체 릴리즈 절차(고정 툴체인 빌드, QEMU·리플레이 게이트)로 만든 것을 씁니다.
-- 그 ZIP이 이 저장소의 어느 커밋에서 빌드됐는지 확인하고, 그 뒤로 aa-dr의 제품 입력(`aa-dr/src`, `aa-dr/packaging`, `aa-dr/Makefile`, `aa-dr/tools/analyze_logs.py`)이 바뀌었으면 빌드를 멈춥니다. 알고 묶을 때만 `--mx5dr-drift-ok`를 주고, 릴리즈 노트에 적습니다.
-- 차에서는 키보드를 쓰지 않습니다. USB를 꽂으면 뜨는 화면 버튼(`car/touch.sh`)에서 `INSTALL` 또는 `REMOVE`를 누르면 됩니다. 창을 그냥 닫는 `CLOSE`는 `MORE` 안에, 로그 저장과 mazda-aa-dr 화면은 `MORE` → `TOOLS` 안에 있습니다.
-- v0.4.0부터 ZIP의 `cmutune/`에는 순정 파일이 들어 있지 않습니다. 다만 레시피에 순정 코드의 짧은 줄(고칠 줄)이 들어 있으므로, 공개 여부는 따로 판단합니다. 지금은 비공개 레포의 릴리즈에만 올립니다.
+릴리즈는 USB ZIP 하나입니다(`tools/release_build.py`, v1.1.0부터). CMU TUNE, mazda-aa-dr, AA TOUCH(oem-aa-mod 0.9.1), DRIVE TOUCH(TouchTune 1.2.1)가 함께 들어 있습니다. 절차는 [RELEASE_KO.md](RELEASE_KO.md), 설계는 [UNIFIED_RELEASE_KO.md](UNIFIED_RELEASE_KO.md)에 있습니다.
+- 외부 패키지는 빌드할 때 받고 sha256으로 고정합니다. 저장소에는 넣지 않습니다.
+- mazda-aa-dr은 자체 검증을 거친 ZIP을 넣습니다. 그 ZIP이 이 저장소의 어느 커밋에서 빌드됐는지 확인하고, 그 뒤로 aa-dr의 제품 입력이 바뀌었으면 빌드를 멈춥니다.
+- 차에서는 키보드를 쓰지 않습니다. USB를 꽂으면 첫 화면이 네 구성요소의 상태를 보여 주고, `INSTALL` 한 번으로 필요한 것만 설치·업데이트한 뒤 한 번 재시작합니다. `SAVE LOGS`는 두 도구의 기록을 한 폴더에 모읍니다. 사용 안내는 [FIELD_PHASE1_KO.md](FIELD_PHASE1_KO.md)(ZIP 안의 `CMUTUNE_START_KO.md`)입니다.
+- ZIP의 `cmutune/`에는 순정 파일이 없습니다. 다만 레시피에 순정 코드의 짧은 줄이 들어 있어, 지금은 비공개 저장소의 릴리즈에만 올립니다.
 
 ## mazda-aa-dr과 함께 쓰기
 
-mazda-aa-dr([`aa-dr/`](aa-dr/))은 `sm.conf`의 해시를 고정해 둡니다. 그래서 CMU TUNE을 설치하거나 제거하면 mazda-aa-dr도 새 `sm.conf`로 다시 등록해야 합니다.
-- `INSTALL`/`REMOVE`가 차에 설치된 mazda-aa-dr의 `tools/rebaseline.sh`로 다시 등록까지 이어서 처리합니다. 재설치가 아니므로 버전과 실험 기능 설정은 그대로입니다.
-- 차의 mazda-aa-dr이 이 스크립트가 없는 구버전이면, 같은 버튼으로 USB에 든 mazda-aa-dr로 먼저 업데이트합니다.
-- 다시 등록에 실패하면 설치를 되돌립니다.
-- 릴리즈 USB에는 mazda-aa-dr v1.0.4 이후의 ZIP을 넣습니다. mazda-aa-dr의 진입 파일(`.up`) 하나만 빼고, 나머지는 `SHA256SUMS`까지 바이트 그대로 넣습니다.
-- 릴리즈 절차와 두 제품 사이의 약속은 [RELEASE_KO.md](RELEASE_KO.md)에 있습니다.
+mazda-aa-dr([`aa-dr/`](aa-dr/))은 `sm.conf`의 해시를 고정해 둡니다. 그래서 `sm.conf`가 바뀌면 다시 등록해야 합니다.
+- INSTALL은 `sm.conf`를 바꾸는 단계(AA TOUCH, CMU TUNE)를 모두 마친 뒤 mazda-aa-dr을 설치하거나 다시 등록합니다(`tools/rebaseline.sh`, `aa-dr/docs/INTEROP_KO.md` contract 1).
+- 등록에 실패하면 그 단계에서 멈추고 화면에 알립니다.
+- 릴리즈 USB의 mazda-aa-dr은 진입 파일(`.up`) 하나만 빼고 `SHA256SUMS`까지 바이트 그대로 넣습니다.
 
 ## 라이선스
 

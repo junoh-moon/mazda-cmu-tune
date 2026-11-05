@@ -4,7 +4,7 @@
 - 상위 문서: [GOALS_KO.md](GOALS_KO.md)
 - 근거 자료 (모두 로컬, 저장소에 넣지 않음)
   - 차량 실물 설정: mazda-aa-dr `private-data/vehicle-logs/cmu-20261025/logs/` (`sm.conf`, `autostart`, 진단 스냅샷, OEM 로그)
-  - 순정 rootfs: `/tmp/jcidlg-clean/full` (NA 74.00.324A, 버전 문자열 확인)
+  - 순정 rootfs: `private/firmware/na-74.00.324A/rootfs` (`.gitignore`, 커밋하지 않음) (NA 74.00.324A, 버전 문자열 확인)
   - SM 바이너리 디컴파일: Ghidra 12.1.4 headless. 결과는 로컬에만 두고, 여기에는 함수 이름과 동작만 적습니다.
 
 ---

@@ -74,7 +74,7 @@ def main():
     shutil.copyfile(os.path.join(REPO, 'car/stage_1.sh'), os.path.join(oracle, 'stage_1.sh'))
 
     # the car-side editors must reproduce the oracle byte for byte (also: tests/recipe_test.sh)
-    for f in ('menu', 'lib.sh', 'profiler.sh', 'boot.sh', 'touch.sh', 'aatouch.sh', 'smedit.awk', 'textedit.awk', 'legacy.txt'):
+    for f in ('menu', 'lib.sh', 'profiler.sh', 'boot.sh', 'touch.sh', 'aatouch.sh', 'drivetouch.sh', 'smedit.awk', 'textedit.awk', 'legacy.txt'):
         shutil.copyfile(os.path.join(REPO, 'car', f), os.path.join(out, f))
         if not f.endswith(('.awk', '.txt')):
             run(['sh', '-n', os.path.join(out, f)])

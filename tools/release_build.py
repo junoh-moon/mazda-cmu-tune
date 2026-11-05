@@ -12,7 +12,7 @@ aa-dr: only the "unchanged" path exists. The bundled aa-dr ZIP must be the verif
 of exactly the aa-dr in this tree (make_release_zip.py refuses any drift). Building and gating a
 changed aa-dr in this flow is not implemented yet; until then release aa-dr first.
 """
-import argparse, hashlib, io, os, re, subprocess, sys, tempfile, urllib.request, zipfile
+import argparse, hashlib, io, os, re, shutil, subprocess, sys, tempfile, urllib.request, zipfile
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(REPO, 'tools'))
@@ -242,8 +242,13 @@ def main():
         # the first screen's title, and where this build came from (inside the ZIP, not only the notes)
         title = a.version + ('-dev' if dirty else '')
         extra['cmutune/release.txt'] = (f'{title}\n'.encode(), 0o644)
-        cc = subprocess.run([a.arm_cc, '-dumpversion'], capture_output=True, text=True).stdout.strip()
-        cc_sha = hashlib.sha256(open(a.arm_cc, 'rb').read()).hexdigest() if os.path.isfile(a.arm_cc) else 'missing'
+        cc_path = a.arm_cc if os.sep in a.arm_cc else (shutil.which(a.arm_cc) or '')
+        if not os.path.isfile(cc_path):
+            raise SystemExit(f'--arm-cc {a.arm_cc!r} not found')
+        cc = subprocess.run([cc_path, '-dumpversion'], capture_output=True, text=True).stdout.strip()
+        if not cc:
+            raise SystemExit(f'--arm-cc {cc_path} -dumpversion gave nothing')
+        cc_sha = hashlib.sha256(open(cc_path, 'rb').read()).hexdigest()
         extra['cmutune/build-info.txt'] = (
             f'release={a.version}\ncommit={commit}\ndirty={"yes" if dirty else "no"}\n'
             f'cmutune={cmutune_version}\narm_cc={os.path.basename(a.arm_cc)} {cc} sha256={cc_sha}\n'.encode(), 0o644)
@@ -253,10 +258,13 @@ def main():
             with open(p, 'wb') as f:
                 f.write(data)
             os.chmod(p, mode)
+        env = dict(os.environ)
+        if dirty:   # the car records it below the release version, so the release replaces it later
+            env['CMUTUNE_BUILD_VERSION'] = f'{cmutune_version}-dev.1'
         r = subprocess.run([sys.executable, os.path.join(REPO, 'tools/make_release_zip.py'),
                             '--car-sm', a.car_sm, '--rootfs', a.rootfs, '--arm-cc', a.arm_cc,
                             '--mx5dr-zip', a.mx5dr_zip, '--add-tree', tree, '--out', zip_path],
-                           capture_output=True, text=True)
+                           capture_output=True, text=True, env=env)
     sys.stderr.write(r.stderr)
     if r.returncode:
         sys.stdout.write(r.stdout)

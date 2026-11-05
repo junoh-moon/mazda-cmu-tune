@@ -115,8 +115,13 @@ def main():
         os.chmod(exe, 0o755)
     else:
         print('WARNING: no --arm-cc: package without the Meters daemon (not releasable)')
+    # release_build.py sets CMUTUNE_BUILD_VERSION=<VERSION>-dev.1 for a build from a dirty tree:
+    # the car records it, and car/touch.sh ver_lt ranks it below <VERSION>, so the release replaces it
+    built = os.environ.get('CMUTUNE_BUILD_VERSION', VERSION)
+    if built != VERSION and not re.fullmatch(re.escape(VERSION) + r'-dev\.[0-9]+', built):
+        raise SystemExit(f'CMUTUNE_BUILD_VERSION {built!r} is not {VERSION}-dev.N')
     with open(os.path.join(out, 'version.txt'), 'w') as v:
-        v.write(VERSION + '\n')
+        v.write(built + '\n')
     for line in expected:
         print(line)
     print('built', out, '(oracle:', oracle + ')')

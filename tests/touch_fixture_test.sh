@@ -61,6 +61,7 @@ if [ "\${1:-}" = --check ]; then
     runtime) echo result=unknown:runtime_disabled; exit 1;;
     policy) echo result=unknown:unsupported_policy; exit 1;;
     pending) echo result=unknown:pending; exit 1;;
+    notenabled) echo result=unknown:not_enabled; exit 1;;
   esac
   [ "\$(sum)" = "\$(cat "$F/pin")" ] && { echo result=match; exit 0; }
   echo result=mismatch:baseline_edited:sm.conf; exit 4
@@ -91,6 +92,7 @@ args=\$(cat | tr '\n' ' ')
 echo "\$args" >> "$F/trial.calls"
 case "\$args" in
   '1 0 '|'1 ') if [ -f "$F/trial.fail" ]; then echo 'FAIL: install'; exit 1; fi
+               if [ -e "$MX/pending" ]; then echo 'FAIL: an interrupted transaction is pending'; exit 1; fi
                rm -f "$F/reb.mode"   # a reinstall clears a trip or a stop request
                mkdir -p "$MX/tools"; cp "$F/reb.stub" "$MX/tools/rebaseline.sh"
                printf 'mode=BETA\npolicy=persistent\nversion=%s\n' "\$(cat "$U/bundle-version")" > "$MX/installed.txt"
@@ -101,7 +103,7 @@ case "\$args" in
   '3 ') n=\$(ls "$U"/mx5dr-logs-*.sha256 2>/dev/null | wc -l)
        if [ -f "$F/trial.savefail" ]; then : > "$U/mx5dr-logs-x\$n.tar.gz.partial"; echo 'FAIL: export'; exit 0; fi
        : > "$U/mx5dr-logs-x\$n.tar.gz"; echo x > "$U/mx5dr-logs-x\$n.tar.gz.sha256"; echo 'Saved';;
-  '4 ') [ -f "$F/trial.rmfail" ] || rm -f "$MX/installed.txt"; echo 'Removed';;
+  '4 ') [ -f "$F/trial.rmfail" ] || rm -f "$MX/installed.txt" "$MX/pending"; echo 'Removed';;
   *) echo "unexpected trial input"; exit 1;;
 esac
 EOF
@@ -145,7 +147,7 @@ dt_on() { cp "$F/Common.patched.js" "$F/jci/gui/common/js/Common.js"; echo disab
 dt_off() { cp "$ROOTFS/jci/gui/common/js/Common.js" "$F/jci/gui/common/js/Common.js"; rm -f "$F/sys/class/nvram/nv-config/keys/bus_bcm_speed_restriction"; }
 mkdir -p "$F/usr/bin"; printf '#!/bin/sh\necho "   int32 100"\n' > "$F/usr/bin/dbus-send"; chmod +x "$F/usr/bin/dbus-send"
 
-export CMUTUNE_ROOT=$F CMUTUNE_WAIT_MAX=0 CMUTUNE_REBOOT_WAIT=1 CMUTUNE_OPENSSL=$(command -v openssl)
+export CMUTUNE_ROOT=$F CMUTUNE_WAIT_MAX=0 CMUTUNE_REBOOT_WAIT=1 CMUTUNE_TT_SETTLE=0 CMUTUNE_OPENSSL=$(command -v openssl)
 LOG_U=$U/cmutune-touch-log.txt
 touch_run() { : > "$DLOG"; : > "$LOG_U"; printf '%s\n' "$@" > "$ANS"; $SHELL_BIN "$U/cmutune/touch.sh" >/dev/null 2>&1; }
 m5() { md5sum "$1" | cut -d' ' -f1; }
@@ -300,12 +302,12 @@ reset
 # 16d. AA DR cannot register after CMU TUNE went on: CMU TUNE taken back, AA DR matches again
 ct_off_car; echo '1 precheck_failed:locked' > "$F/reb.mode"
 touch_run 1 0
-check 'aa dr fails after cmu tune: stopped, CMU TUNE back to original, AA DR matches, no restart' 'grep -q "Stopped at: AA DR" "$DLOG" && grep -q "Earlier steps were put back" "$DLOG" && sm_is "$CAR_SUM" && ! prof_on && pin_ok && ! restarted'
+check 'aa dr fails after cmu tune: stopped, CMU TUNE back to original, AA DR matches, no restart' 'grep -q "Stopped at: AA DR" "$DLOG" && grep -q "Nothing was changed" "$DLOG" && sm_is "$CAR_SUM" && ! prof_on && pin_ok && ! restarted'
 reset
 # 16e. same after AA TOUCH and CMU TUNE (CMU TUNE was on): everything back as before INSTALL
 ct_stock_on; CT_STOCK=$(m5 "$F/jci/sm/sm.conf"); echo '1 precheck_failed:locked' > "$F/reb.mode"
 touch_run 1 0
-check 'aa dr fails after aa touch: AA TOUCH out, CMU TUNE on as before, AA DR matches' 'grep -q "Earlier steps were put back" "$DLOG" && sm_is "$CT_STOCK" && prof_on && [ ! -f "$OA/libpatch-blmjciaapa.so" ] && pin_ok && ! restarted'
+check 'aa dr fails after aa touch: AA TOUCH out, CMU TUNE on as before, AA DR matches' 'grep -q "Nothing was changed" "$DLOG" && sm_is "$CT_STOCK" && prof_on && [ ! -f "$OA/libpatch-blmjciaapa.so" ] && pin_ok && ! restarted'
 reset
 # 16f. AA TOUCH would be refused: CMU TUNE is not turned off for nothing
 CT_STOCK=$(m5 "$F/jci/sm/sm.conf"); mv "$AP/libpatch-svcjcinavi.so" "$F/svcjcinavi.away"
@@ -352,10 +354,17 @@ echo tripped > "$F/reb.mode"; : > "$F/trial.savefail"
 touch_run 0 2 1
 check 'stopped aa dr, logs not saved: not installed again, nothing changed' 'grep -q "could not be saved" "$DLOG" && [ "$(kinds)" = "3 |" ] && [ "$(car_v)" != 1.0.9 ] && ! restarted'
 rm -rf "$U"/logs-* "$U"/mx5dr-logs-*; echo "$(car_v)" > "$U/bundle-version"; reset
-# 17c. REINSTALL while AA DR is not ready (not stopped): screen C, nothing runs
+# 17c. AA DR waits for a restart (pending): INSTALL and REINSTALL both refuse, saying so
 echo pending > "$F/reb.mode"
 touch_run 0 2 1 0 1
-check 'reinstall, aa dr not ready: screen C, nothing ran' 'grep -q "not ready" "$DLOG" && grep -q "Cannot install" "$DLOG" && [ ! -f "$F/trial.calls" ] && ! restarted'
+check 'pending aa dr: screen C names the restart, REINSTALL refuses too, nothing ran' 'grep -q "waits for a restart" "$DLOG" && [ ! -f "$F/trial.calls" ] && ! restarted'
+reset
+# 17c2. AA DR not ready otherwise (not_enabled): INSTALL refuses and points to REINSTALL, which repairs it
+echo notenabled > "$F/reb.mode"
+touch_run 0 1
+check 'not-ready aa dr: screen C points to REINSTALL' 'grep -q "not ready" "$DLOG" && grep -q "TOOLS, REINSTALL" "$DLOG" && [ ! -f "$F/trial.calls" ]'
+echo notenabled > "$F/reb.mode"; touch_run 0 2 1
+check 'not-ready aa dr, REINSTALL: installed again, restarted' '[ "$(kinds)" = "1 0 |" ] && pin_ok && restarted'
 reset
 # 17d. AA TOUCH missing while the car has a newer CMU TUNE than the stick: not added (no downgrade)
 ct_stock_on; echo 9.9.9 > "$F/data_persist/cmu-tune/installed-version"; CT_STOCK=$(m5 "$F/jci/sm/sm.conf")
@@ -366,7 +375,7 @@ touch_run 1; reset   # AA TOUCH added for the next checks
 # 17e. TouchTune changes a key and cannot put it back: not called undone
 dt_off; : > "$F/tt.failkey"
 touch_run 1 0
-check 'touchtune leaves a key changed: reported as unknown, not undone' 'grep -q "Stopped at: DRIVE TOUCH" "$DLOG" && grep -q "state is unknown" "$DLOG" && ! grep -q "failed, undone" "$DLOG"'
+check 'touchtune leaves a key changed: the screen shows the changed key' 'grep -q "Stopped at: DRIVE TOUCH" "$DLOG" && grep -q "DRIVE TOUCH: off bus=enable" "$DLOG" && ! grep -q "Nothing was changed" "$DLOG"'
 reset; dt_on
 
 # 18. findings of review round 2 (code-review)
@@ -380,12 +389,12 @@ mv "$F/trial.away" "$U/trial"; echo "$(car_v)" > "$U/bundle-version"; reset
 # 18b. AA DR not on the car, its install fails after CMU TUNE went on: all back, said so truthfully
 ct_off_car; rm -f "$MX/installed.txt"; rm -rf "$MX/tools"; : > "$F/trial.fail"
 touch_run 1 0
-check 'aa dr install fails, none on the car: CMU TUNE back to original, "put back"' 'grep -q "Stopped at: AA DR" "$DLOG" && grep -q "Earlier steps were put back" "$DLOG" && sm_is "$CAR_SUM" && ! prof_on && ! restarted'
+check 'aa dr install fails, none on the car: CMU TUNE back to original, nothing changed' 'grep -q "Stopped at: AA DR" "$DLOG" && grep -q "Nothing was changed" "$DLOG" && sm_is "$CAR_SUM" && ! prof_on && ! restarted'
 install_mx5dr "$(cat "$U/bundle-version")"; reset
 # 18c. AA DR update fails after AA TOUCH + CMU TUNE: files back as before, said so (not "could not")
 ct_stock_on; CT_STOCK=$(m5 "$F/jci/sm/sm.conf"); echo 9.9.9 > "$U/bundle-version"; : > "$F/trial.fail"
 touch_run 1 0
-check 'aa dr update fails after aa touch: everything back, "put back"' 'grep -q "Earlier steps were put back" "$DLOG" && sm_is "$CT_STOCK" && prof_on && [ ! -f "$OA/libpatch-blmjciaapa.so" ] && pin_ok'
+check 'aa dr update fails after aa touch: everything back, nothing changed' 'grep -q "Nothing was changed" "$DLOG" && sm_is "$CT_STOCK" && prof_on && [ ! -f "$OA/libpatch-blmjciaapa.so" ] && pin_ok'
 echo "$(car_v)" > "$U/bundle-version"; reset
 touch_run 1; reset   # AA TOUCH and CMU TUNE on for the next checks
 # 18d. AA TOUCH went in (sm changed), then CMU TUNE fails and AA DR cannot follow: the screen says so
@@ -395,7 +404,7 @@ cp "$ROOTFS/etc/aap_system_attributes.xml" "$ROOTFS/etc/aap_system_attributes_UC
 chmod 555 "$F/jci/gui/framework/js"; echo '1 precheck_failed:locked' > "$F/reb.mode"
 touch_run 1 0
 chmod 755 "$F/jci/gui/framework/js"
-check 'aa touch in, cmu tune fails, aa dr locked: failure screen names AA DR' 'grep -q "Stopped at: CMU TUNE" "$DLOG" && grep -q "Another installer was busy" "$DLOG" && ! restarted'
+check 'aa touch in, cmu tune fails, aa dr locked: AA TOUCH and CMU TUNE taken back, AA DR still matches, nothing changed' 'grep -q "Stopped at: CMU TUNE" "$DLOG" && grep -q "Nothing was changed" "$DLOG" && [ ! -f "$OA/libpatch-blmjciaapa.so" ] && pin_ok && ! restarted'
 rm -f "$F/reb.mode"; repin; reset
 
 # 18e. REMOVE with no AA DR on the stick: CMU TUNE removed, AA DR said to stay
@@ -408,8 +417,73 @@ mv "$F/trial.away" "$U/trial"; reset
 # 19. review round 3 (codex): AA DR not ready (e.g. pending) with a newer AA DR on the stick: blocked
 echo 1.0.9 > "$U/bundle-version"; echo pending > "$F/reb.mode"; ct_off_car
 touch_run 0 1
-check 'aa dr not ready, newer on the stick: screen C, nothing changed' 'grep -q "not ready" "$DLOG" && grep -q "Cannot install" "$DLOG" && [ ! -f "$F/trial.calls" ] && sm_is "$CAR_SUM" && ! prof_on'
+check 'aa dr pending, newer on the stick: screen C, nothing changed' 'grep -q "waits for a restart" "$DLOG" && grep -q "Cannot install" "$DLOG" && [ ! -f "$F/trial.calls" ] && sm_is "$CAR_SUM" && ! prof_on'
 echo "$(car_v)" > "$U/bundle-version"; reset
+
+# 20. live paths kept from v0.7.7 (review round 3): first-boot press, read-only warning, rollback, FIX
+ct_off_car; touch_run 1; reset; repin
+echo 1 > "$PRB"; touch_run 0 0
+check 'quick left press (error-like): not a first-boot confirmation' '[ -f "$PRB" ]'
+: > "$F/dialog.slow"; touch_run 0 1; rm -f "$F/dialog.slow"; echo "123.45 100.00" > "$F/proc/uptime"
+check 'left press held 2 s: first boot confirmed' '[ ! -f "$PRB" ]'
+echo 1 > "$PRB"; touch_run 0 1
+check 'middle press (CLOSE in More): first boot confirmed' '[ ! -f "$PRB" ]'
+reset
+# read-only not restored and no restart follows: told at the end (helper wording, then real mount state)
+printf '#!/bin/sh\n[ "$2" != remount,ro ]\n' > "$F/fakemount"; chmod +x "$F/fakemount"
+printf 'rootfs / rootfs ro 0 0\n' > "$F/proc/mounts"
+ct_off_car; echo '1 precheck_failed:locked' > "$F/reb.mode"
+CMUTUNE_MOUNT=$F/fakemount touch_run 1 0
+check 'read-only not restored (menu said so), no restart: told at the end' '! restarted && grep -q "One last step did not finish" "$DLOG" && grep -q "^readonly: root stays writable" "$LOG_U"'
+rm -f "$F/fakemount"; reset; repin
+printf 'rootfs / rootfs rw 0 0\n' > "$F/proc/mounts"; touch_run 1; reset   # CMU TUNE on again
+dt_off; : > "$F/tt.fail"
+touch_run 1 0
+check 'root still rw after a failure (no helper said so): told at the end' '! restarted && grep -q "Stopped at: DRIVE TOUCH" "$DLOG" && grep -q "One last step did not finish" "$DLOG"'
+rm -f "$F/proc/mounts"; reset; dt_on
+# finished automatic rollback: tidied up behind one notice
+printf '4\n0\n' | $SHELL_BIN "$U/cmutune/menu" >/dev/null 2>&1; echo reason=test > "$RB/rollback-6.txt"
+touch_run
+check 'automatic rollback: one notice, record archived, profiler off, AA DR follows, no restart' 'grep -q "removed automatically" "$DLOG" && [ ! -f "$RB/rollback-6.txt" ] && ! prof_on && pin_ok && ! restarted'
+rm -rf "$U/cmutune-logs"; reset
+# rollback record while still installed (unfinished rollback): FIX puts originals back and restarts
+touch_run 1; reset; echo result=incomplete > "$RB/rollback-7.txt"
+touch_run 1
+check 'unfinished rollback: FIX restores, AA DR follows, restarted' 'sm_is "$ORIG_SM" && ! prof_on && pin_ok && grep -q "Fixed. Restarting" "$DLOG" && restarted && [ ! -f "$RB/rollback-7.txt" ]'
+rm -rf "$U/cmutune-logs"; reset
+# half-finished files: LATER changes nothing; FIX restores and restarts
+mkdir -p "$BK"; cp -p "$F/jci/sm/sm.conf" "$BK/jci__sm__sm.conf.orig"
+cp -p "$ORACLE/sm.conf" "$F/jci/sm/sm.conf"; echo stale > "$F/pin"
+touch_run 0
+check 'half-finished, LATER: nothing changed' 'grep -q "did not" "$DLOG" && sm_is "$P1_SM" && [ "$(regs)" = 0 ]'
+touch_run 1
+check 'half-finished, FIX: originals, AA DR follows, restarted' 'sm_is "$ORIG_SM" && pin_ok && grep -q "Fixed. Restarting" "$DLOG" && restarted'
+reset; repin
+
+# 21. truthful rollback messages (review round 3)
+# 21a. AA DR was the only step and failed: nothing else changed, no retried registration
+touch_run 1; reset   # everything current first, so AA DR is the only step
+echo stale > "$F/pin"; echo '1 precheck_failed:locked' > "$F/reb.mode"
+touch_run 1 0
+check 'only AA DR, fails: nothing changed, AA DR named, one registration try' 'grep -q "Nothing was changed" "$DLOG" && grep -q "Another installer was busy" "$DLOG" && [ "$(regs)" = 1 ] && ! restarted'
+reset; repin
+# 21b. AA DR fails after a CMU TUNE UPDATE: CMU TUNE comes back at the stick's version, said so
+echo 0.0.1 > "$F/data_persist/cmu-tune/installed-version"; echo 9.9.9 > "$U/bundle-version"; : > "$F/trial.fail"
+touch_run 1 0
+check 'aa dr fails after a cmu tune update: the screen shows CMU TUNE at the new version' 'grep -q "CMU TUNE: on 0.0.1 > on $(cat "$U/cmutune/version.txt")" "$DLOG" && pin_ok && ! restarted'
+echo "$(car_v)" > "$U/bundle-version"; reset
+
+# 22. review round 3 (codex): an AA DR install cut off before installed.txt (pending marker left)
+rm -f "$MX/installed.txt"; : > "$MX/pending"
+touch_run 0 1
+check 'interrupted aa dr install: shown as interrupted, ADD' 'grep -qE "AA DR +interrupted > [0-9.]+ +ADD" "$DLOG"'
+touch_run 1
+check 'interrupted aa dr install: INSTALL recovers it (menu 4) then installs, restarted' '[ "$(kinds)" = "4 |1 0 |" ] && [ -f "$MX/installed.txt" ] && [ ! -e "$MX/pending" ] && pin_ok && restarted'
+reset
+rm -f "$MX/installed.txt"; : > "$MX/pending"
+touch_run 0 2 2 1
+check 'interrupted aa dr install: REMOVE recovers it, not called removed before that' '[ "$(kinds)" = "4 |" ] && [ ! -e "$MX/pending" ] && ! grep -q "could not be removed" "$DLOG" && restarted'
+install_mx5dr "$(cat "$U/bundle-version")"; reset
 
 # 13. a second start while one runs leaves quietly; a left-over lock file does not block
 ( flock 8; sleep 30 ) 8> "$F/tmp/cmutune-touch.lock" & SPID=$!; sleep 1

@@ -1,0 +1,289 @@
+#!/usr/bin/env python3
+"""End-to-end emulation of the owner's car for the v1.1.0 release ZIP.
+
+Car side runs exactly as shipped: the release ZIP's files, the CMU's own BusyBox 1.19 (ash, awk,
+sed, md5sum ... every applet) and openssl under qemu-arm, the real mazda-aa-dr scripts (trial,
+install.sh, rebaseline.sh, export_logs.sh, uninstall.sh) in their fixture mode on a full copy of
+the stock NA 74.00.324A rootfs, overlaid with the car's own export (sm files, autostart,
+data_persist/mx5-aa-dr from 2026-10-25).
+
+Stand-ins (things a PC cannot run as on the car), each said in the report:
+  - jci-dialog: answers from a script, logs every screen
+  - dbus-send (SafeReboot): logs the request
+  - mx5dr-guard: the same source built with MX5DR_GUARD_TESTING (the production build refuses a
+    non-root user); the boot is emulated as autostart does it: enable after menu 1, then
+    select + confirm on the next boot
+  - sha256: the CMU has no sha256sum, so AA DR uses its ARM helper; here a sha256sum is on PATH
+  - TouchTune's installer: a stub (it has no root prefix); DRIVE TOUCH is already set on the car
+  - install.sh: in fixture mode it stages only; one line is changed so it runs the guard's enable
+    as on the car (the test bundle's SHA256SUMS follows)
+
+Manual pre-release check (about 15 minutes; RELEASE_KO.md step 6). Needs the private inputs
+under private/ and aa-dr/private-data/ (not in Git); without them it says SKIP and exits 0.
+Usage: python3 tests/e2e_release_test.py <release ZIP> <previous release ZIP the car has> [work dir]
+"""
+import hashlib, os, shutil, subprocess, sys, tempfile, time, zipfile
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parents[1]
+if len(sys.argv) not in (3, 4):
+    sys.exit(__doc__.strip().splitlines()[-1])
+REL_ZIP = Path(sys.argv[1]).resolve()          # e.g. out/release-v1.1.0/mazda-cmu-tune-v1.1.0.zip
+OLD_ZIP = Path(sys.argv[2]).resolve()          # e.g. the published cmutune-v0.7.7.zip
+WORK = Path(sys.argv[3] if len(sys.argv) == 4 else tempfile.mkdtemp(prefix='cmutune-e2e-')).resolve()
+ROOTFS = REPO / 'private/firmware/na-74.00.324A/rootfs'
+EXPORT = REPO / 'aa-dr/private-data/vehicle-logs/cmu-20261025/logs'
+QEMU = REPO / 'private/tools/qemu/bin/qemu-arm'
+missing = [str(p) for p in (ROOTFS / 'bin/busybox', EXPORT / 'jci/sm/sm.conf', QEMU) if not p.exists()]
+if missing:
+    print('SKIP: private inputs missing: ' + ', '.join(missing)); sys.exit(0)
+
+results = []
+def check(name, cond, detail=''):
+    results.append((bool(cond), name))
+    print(('ok   ' if cond else 'FAIL ') + name + ('' if cond or not detail else f'\n     {detail}'), flush=True)
+
+def sh(cmd, **kw):
+    return subprocess.run(cmd, shell=True, text=True, capture_output=True, **kw)
+
+def md5(p):
+    return hashlib.md5(Path(p).read_bytes()).hexdigest()
+
+# ---------------------------------------------------------------- tools
+if WORK.exists():
+    shutil.rmtree(WORK)
+WORK.mkdir(parents=True)
+BIN = WORK / 'bb119'; (BIN / 'bin').mkdir(parents=True)
+apps = subprocess.run([str(QEMU), '-L', str(ROOTFS), str(ROOTFS / 'bin/busybox'), '--list'],
+                      text=True, capture_output=True, check=True).stdout.split()
+for a in apps:
+    if a in ('reboot', 'halt', 'poweroff', '[', '[['):
+        continue
+    w = BIN / 'bin' / a
+    w.write_text(f'#!/bin/sh\nexec {QEMU} -L {ROOTFS} {ROOTFS}/bin/busybox {a} "$@"\n'); w.chmod(0o755)
+# the one deviation on PATH: a sha256sum (the car hashes with AA DR's ARM helper instead)
+(BIN / 'bin/sha256sum').write_text('#!/bin/sh\nexec /usr/bin/sha256sum "$@"\n'); (BIN / 'bin/sha256sum').chmod(0o755)
+CMU_SH = BIN / 'cmu-sh'
+CMU_SH.write_text(f'#!/bin/sh\nPATH={BIN}/bin; export PATH\nexec {QEMU} -L {ROOTFS} {ROOTFS}/bin/busybox sh "$@"\n')
+CMU_SH.chmod(0o755)
+OPENSSL = BIN / 'openssl'
+OPENSSL.write_text(f'#!/bin/sh\nexec {QEMU} -L {ROOTFS} {ROOTFS}/usr/bin/openssl "$@"\n'); OPENSSL.chmod(0o755)
+GUARD = WORK / 'guard-testing'
+subprocess.run(['g++', '-std=c++11', '-O1', '-DMX5DR_GUARD_TESTING', str(REPO / 'aa-dr/src/guard/guard.cpp'),
+                str(REPO / 'aa-dr/src/runtime/sha256.cpp'), '-o', str(GUARD)], check=True)
+
+# ---------------------------------------------------------------- the car
+F = WORK / 'car'
+shutil.copytree(ROOTFS, F, symlinks=True)
+for d in ('data', 'data_persist', 'tmp', 'var', 'mnt', 'media', 'resources', 'root'):
+    p = F / d
+    if p.is_symlink() or p.is_file():
+        p.unlink()
+    p.mkdir(exist_ok=True)
+(F / '.mx5dr-fixture').touch()
+shutil.copytree(EXPORT / 'tmp/mnt/data_persist/mx5-aa-dr', F / 'data_persist/mx5-aa-dr', symlinks=True)
+for n in ('sm.conf', 'sm_WCP.conf'):
+    shutil.copy(EXPORT / 'jci/sm' / n, F / 'jci/sm' / n)
+shutil.copy(EXPORT / 'usr/bin/autostart', F / 'usr/bin/autostart')
+# /data is the car's persistent /mnt/data; its syslog-ng.conf starts as the stock one
+(F / 'data/log').mkdir(parents=True); shutil.copy(ROOTFS / 'etc/syslog-ng.conf', F / 'data/log/syslog-ng.conf')
+STOCK_AUTOSTART = md5(ROOTFS / 'usr/bin/autostart')
+# AA TOUCH as on the car: oem-aa-mod's files (its lines are already in the exported sm files)
+oa = F / 'data_persist/oem-aa-mod'; oa.mkdir()
+with zipfile.ZipFile(REL_ZIP) as z:
+    for m in z.namelist():
+        if m.startswith('third_party/oem-aa-mod/') and m.endswith('.so'):
+            (oa / Path(m).name).write_bytes(z.read(m))
+        if m == 'third_party/oem-aa-mod/resources/libpatch.conf':
+            (oa / 'libpatch.conf').write_bytes(z.read(m))
+        if m.startswith('third_party/oem-aa-mod/resources/aap_system_attributes'):
+            (F / 'etc' / Path(m).name).write_bytes(z.read(m))
+# DRIVE TOUCH as on the car (TouchTune's Common.js edit and both keys)
+cj = F / 'jci/gui/common/js/Common.js'
+cj.write_text(cj.read_text().replace('        "Global.AtSpeed" : this._AtSpeedMsgHandler.bind(this),',
+                                     '        // MZD_TOUCH_WHILE_DRIVING "Global.AtSpeed" : this._AtSpeedMsgHandler.bind(this),'))
+keys = F / 'sys/class/nvram/nv-config/keys'; keys.mkdir(parents=True, exist_ok=True)
+for k in ('bus_bcm_speed_restriction', 'lvds_speed_restriction'):
+    (keys / k).write_text('disable\n')
+# /proc as the CMU shows it
+proc = F / 'proc'; shutil.rmtree(proc); (proc / 'self').mkdir(parents=True)
+(proc / 'sys/kernel/random').mkdir(parents=True)
+USB = F / 'tmp/mnt/sda1'; USB.mkdir(parents=True)
+(proc / 'self/mounts').write_text(f'rootfs / rootfs rw 0 0\n/dev/root / ext3 ro,relatime 0 0\n'
+                                  f'/dev/sda1 {USB} vfat rw,relatime 0 0\n')
+(proc / 'mounts').symlink_to('self/mounts')
+(proc / 'uptime').write_text('400.00 100.00\n')
+(proc / 'loadavg').write_text('0.1 0.2 0.3 1/100 1\n')
+shutil.copy('/proc/meminfo', proc / 'meminfo')
+boot_n = [0]
+def new_boot():
+    boot_n[0] += 1
+    (proc / 'sys/kernel/random/boot_id').write_text('%08x-1234-1234-1234-0123456789ab\n' % (0x87650000 + boot_n[0]))
+new_boot()
+# stand-ins: jci-dialog and dbus-send
+ANS = WORK / 'answers'; DLOG = WORK / 'dialogs'; RLOG = WORK / 'reboots'
+dlg = F / 'jci/tools/jci-dialog'
+if dlg.exists() or dlg.is_symlink():
+    dlg.unlink()
+dlg.write_text(f'''#!/bin/sh
+kind=$1; text=''
+for a in "$@"; do case "$a" in --text=*) text=${{a#--text=}};; esac; done
+echo "$kind|$text" >> {DLOG}
+[ "$kind" = --info ] && exit 0
+a=$(head -n 1 {ANS} 2>/dev/null); sed -i 1d {ANS} 2>/dev/null
+[ -n "$a" ] || {{ echo NO_ANSWER >> {DLOG}; exit 9; }}
+exit "$a"
+''')
+dlg.chmod(0o755)
+ds = F / 'usr/bin/dbus-send'
+ds.unlink()
+ds.write_text(f'#!/bin/sh\necho "$*" >> {RLOG}\necho "   int32 100"\n'); ds.chmod(0o755)
+
+ENV = dict(os.environ, CMUTUNE_ROOT=str(F), MX5DR_FIXTURE_ROOT=str(F), MX5DR_FIXTURE_FINISH_WAIT='0',
+           MX5DR_FIXTURE_GUARD=str(GUARD), MX5DR_GUARD_ROOT=str(F),
+           CMUTUNE_WAIT_MAX='0', CMUTUNE_REBOOT_WAIT='1', CMUTUNE_TT_SETTLE='0', CMUTUNE_OPENSSL=str(OPENSSL))
+
+def guard(*args):
+    return subprocess.run([str(GUARD), *args], env=ENV, text=True, capture_output=True)
+
+def put_usb(zip_path):
+    shutil.rmtree(USB); USB.mkdir()
+    with zipfile.ZipFile(zip_path) as z:
+        z.extractall(USB)
+    # TouchTune stand-in (its installer has no root prefix): records the call
+    # install.sh in fixture mode stages only; on the car it then runs the guard's enable. Do that
+    # here too (the one edited line), and keep the bundle manifest true for the edited file.
+    ins = USB / 'install.sh'
+    a = "    echo 'Fixture staged only; target guard not executed.'"
+    t = ins.read_text(); assert t.count(a) == 1
+    ins.write_text(t.replace(a, '    if [ "$POLICY" = persistent ]; then MX5DR_GUARD_ROOT=$ROOT "$MX5DR_FIXTURE_GUARD" enable || '
+                                "fail 'Enable command failed'; fi"))
+    sums = USB / 'SHA256SUMS'
+    new = hashlib.sha256(ins.read_bytes()).hexdigest()
+    sums.write_text(''.join((new + '  install.sh\n') if l.split()[1:] == ['install.sh'] else l + '\n'
+                            for l in sums.read_text().splitlines()))
+    tt = USB / 'third_party/touchtune/install-patches.sh'
+    if tt.exists():
+        tt.write_text(f'#!/bin/sh\necho touchtune "$*" >> {RLOG}\nexit 1\n')
+
+def run_touch(*answers, label):
+    DLOG.write_text(''); ANS.write_text(''.join(f'{a}\n' for a in answers))
+    before = RLOG.read_text() if RLOG.exists() else ''
+    t0 = time.time()
+    r = subprocess.run([str(CMU_SH), str(USB / 'cmutune/touch.sh')], env=ENV, text=True,
+                       capture_output=True, cwd=str(F), timeout=3600)
+    after = RLOG.read_text() if RLOG.exists() else ''
+    dialogs = DLOG.read_text()
+    (WORK / f'{label}.dialogs').write_text(dialogs)
+    log = USB / 'cmutune-touch-log.txt'
+    if log.exists():
+        shutil.copy(log, WORK / f'{label}.touch-log.txt')
+    print(f'---- {label}: exit={r.returncode} {time.time() - t0:.0f}s', flush=True)
+    for line in dialogs.splitlines():
+        print('     | ' + line.replace('\\n', ' / ')[:230])
+    return r, dialogs, after[len(before):]
+
+def boot(enable):
+    """A restart as the car does it: menu 1's enable (skipped by install.sh in fixture mode), a new
+    boot id, then autostart's select and (90 s later) confirm while the SM runs the trial."""
+    out = []
+    if enable:
+        e = guard('enable'); out.append(f'enable={e.returncode} {e.stderr.strip()}')
+    new_boot()
+    s = guard('select', '/jci/sm/sm.conf'); out.append(f'select={s.returncode} {s.stdout.strip()} {s.stderr.strip()}')
+    trial = s.stdout.strip()
+    if s.returncode == 0 and trial:
+        p = proc / '266'; p.mkdir(exist_ok=True)
+        (p / 'cmdline').write_bytes(b'\0'.join([b'/jci/sm/sm', b'-f', trial[len(str(F)):].encode(), b'-e', b'/tmp/smevents.txt']) + b'\0')
+        c = guard('confirm'); out.append(f'confirm={c.returncode} {c.stderr.strip()}')
+    print('     boot: ' + '; '.join(out), flush=True)
+
+def rebaseline_check():
+    r = subprocess.run([str(CMU_SH), str(F / 'data_persist/mx5-aa-dr/tools/rebaseline.sh'), '--check'],
+                       env=ENV, text=True, capture_output=True, stdin=subprocess.DEVNULL)
+    return r.returncode, (r.stdout.strip().splitlines() or [''])[-1]
+
+def installed():
+    p = F / 'data_persist/mx5-aa-dr/installed.txt'
+    return p.read_text() if p.exists() else ''
+
+def ct_version():
+    p = F / 'data_persist/cmu-tune/installed-version'
+    return p.read_text().strip() if p.exists() else ''
+
+print(f'car root {F}', flush=True)
+SM0 = md5(F / 'jci/sm/sm.conf')
+check('start: car has AA DR without version= (the 2026-10-25 export)', 'version=' not in installed())
+boot(enable=False)
+
+# ---------------------------------------------------------------- history: v0.7.7 as the owner installed it
+put_usb(OLD_ZIP)
+r, d, rb = run_touch(1, 1, 1, 1, 1, 0, 0, label='v077-install')
+print(f'     reboots: {rb.strip()!r}; CMU TUNE {ct_version()!r}; AA DR {installed().splitlines()[-1:]}', flush=True)
+boot(enable=False)
+check('v0.7.7 put CMU TUNE 0.7.7 on the car', ct_version() == '0.7.7', ct_version())
+check('v0.7.7 put AA DR 1.0.6 on the car', 'version=1.0.6' in installed(), installed())
+rc, res = rebaseline_check()
+check('after v0.7.7 and a restart: AA DR follows the files (check = match)', (rc, res) == (0, 'result=match'), f'{rc} {res}')
+SM_077 = md5(F / 'jci/sm/sm.conf')
+
+# ---------------------------------------------------------------- v1.1.0
+put_usb(REL_ZIP)
+r, d, rb = run_touch(0, 0, label='v110-first-screen-more-close')
+check('v1.1.0 first screen: CMU TUNE 0.7.7 > 1.1.0 UPDATE', 'CMU TUNE     0.7.7 > 1.1.0' in d and 'UPDATE' in d, d)
+check('v1.1.0 first screen: AA DR 1.0.6 OK', 'AA DR        1.0.6' in d, d)
+check('v1.1.0 first screen: AA TOUCH installed, DRIVE TOUCH set', 'AA TOUCH     installed' in d and 'DRIVE TOUCH  set' in d, d)
+check('MORE, CLOSE changes nothing', md5(F / 'jci/sm/sm.conf') == SM_077 and not rb.strip())
+
+r, d, rb = run_touch(1, label='v110-install')
+check('INSTALL: no failure screen', 'Stopped at' not in d and 'Cannot install' not in d, d)
+check('INSTALL: CMU TUNE 1.1.0', ct_version() == '1.1.0', ct_version())
+check('INSTALL: exactly one SafeReboot request', rb.count('SafeReboot') == 1, rb)
+rc, res = rebaseline_check()
+check('INSTALL: AA DR follows the new files (check = match)', (rc, res) == (0, 'result=match'), f'{rc} {res}')
+check('INSTALL: AA TOUCH lines still in sm.conf', (F / 'jci/sm/sm.conf').read_text().count('/data_persist/oem-aa-mod/') == 3)
+boot(enable=False)
+rc, res = rebaseline_check()
+check('after the restart: AA DR still matches', (rc, res) == (0, 'result=match'), f'{rc} {res}')
+
+r, d, rb = run_touch(1, 0, label='v110-again-save-logs')
+check('second run: Everything is up to date', 'Everything is up to date' in d, d)
+logs = sorted(USB.glob('logs-*'))
+check('SAVE LOGS: one logs folder with cmu-tune/ and aa-dr/', len(logs) == 1 and (logs[0] / 'cmu-tune').is_dir()
+      and any((logs[0] / 'aa-dr').glob('mx5dr-logs-*.sha256')), [str(p) for p in logs])
+check('SAVE LOGS: LATER did not restart', not rb.strip(), rb)
+if logs:
+    arch = [p for p in (logs[0] / 'aa-dr').glob('mx5dr-logs-*') if not p.name.endswith('.sha256')]
+    ok = len(arch) == 1 and hashlib.sha256(arch[0].read_bytes()).hexdigest() == \
+        (arch[0].parent / (arch[0].name + '.sha256')).read_text().split()[0]
+    check('SAVE LOGS: AA DR archive matches its .sha256', ok)
+boot(enable=False)
+
+r, d, rb = run_touch(0, 2, 1, 1, label='v110-reinstall')
+check('REINSTALL: no failure screen', 'Stopped at' not in d and 'Cannot install' not in d, d)
+check('REINSTALL: one SafeReboot request', rb.count('SafeReboot') == 1, rb)
+boot(enable=False)
+rc, res = rebaseline_check()
+check('REINSTALL: AA DR matches after the restart', (rc, res) == (0, 'result=match'), f'{rc} {res}')
+
+r, d, rb = run_touch(0, 2, 2, 1, label='v110-remove')
+check('REMOVE: no failure screen', 'did not finish' not in d and 'could not' not in d, d)
+check('REMOVE: CMU TUNE off (sm.conf back to the files before CMU TUNE)', md5(F / 'jci/sm/sm.conf') == SM0,
+      f'{md5(F / "jci/sm/sm.conf")} vs {SM0}')
+check('REMOVE: AA DR uninstalled', not (F / 'data_persist/mx5-aa-dr/installed.txt').exists())
+check('REMOVE: autostart back to stock', md5(F / 'usr/bin/autostart') == STOCK_AUTOSTART)
+check('REMOVE: AA TOUCH and DRIVE TOUCH stay', (F / 'jci/sm/sm.conf').read_text().count('/data_persist/oem-aa-mod/') == 3
+      and 'MZD_TOUCH_WHILE_DRIVING' in cj.read_text())
+check('REMOVE: one SafeReboot request', rb.count('SafeReboot') == 1, rb)
+boot(enable=False)
+
+r, d, rb = run_touch(1, label='v110-install-after-remove')
+check('INSTALL after REMOVE: no failure screen', 'Stopped at' not in d and 'Cannot install' not in d, d)
+check('INSTALL after REMOVE: CMU TUNE 1.1.0 and AA DR 1.0.6', ct_version() == '1.1.0' and 'version=1.0.6' in installed())
+boot(enable=False)
+rc, res = rebaseline_check()
+check('INSTALL after REMOVE: AA DR matches after the restart', (rc, res) == (0, 'result=match'), f'{rc} {res}')
+
+bad = [n for okk, n in results if not okk]
+print(f'\n{len(results) - len(bad)}/{len(results)} passed')
+sys.exit(1 if bad else 0)

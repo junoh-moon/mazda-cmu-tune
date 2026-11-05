@@ -160,7 +160,7 @@ dt_on() { cp "$F/Common.patched.js" "$F/jci/gui/common/js/Common.js"; echo disab
 dt_off() { cp "$ROOTFS/jci/gui/common/js/Common.js" "$F/jci/gui/common/js/Common.js"; rm -f "$F/sys/class/nvram/nv-config/keys/bus_bcm_speed_restriction"; }
 mkdir -p "$F/usr/bin"; printf '#!/bin/sh\necho "   int32 100"\n' > "$F/usr/bin/dbus-send"; chmod +x "$F/usr/bin/dbus-send"
 
-export CMUTUNE_ROOT=$F CMUTUNE_WAIT_MAX=0 CMUTUNE_REBOOT_WAIT=1 CMUTUNE_TT_SETTLE=0 CMUTUNE_OPENSSL=$(command -v openssl)
+export CMUTUNE_ROOT=$F CMUTUNE_WAIT_MAX=0 CMUTUNE_REBOOT_WAIT=1 CMUTUNE_TT_SETTLE=0 CMUTUNE_OPENSSL=${TEST_OPENSSL:-$(command -v openssl)}
 LOG_U=$U/cmutune-touch-log.txt
 touch_run() { : > "$DLOG"; : > "$LOG_U"; printf '%s\n' "$@" > "$ANS"; $SHELL_BIN "$U/cmutune/touch.sh" >/dev/null 2>&1; }
 m5() { md5sum "$1" | cut -d' ' -f1; }

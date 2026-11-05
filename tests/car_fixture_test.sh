@@ -270,14 +270,90 @@ check 'firmware mismatch: refused' 'echo "$o" | grep -q "firmware is not NA 74.0
 check 'firmware mismatch: sm.conf untouched' 'same jci/sm/sm.conf'
 cp "$VERSION_INI" "$F/jci/version.ini"
 
-# profiler run (no waiting in the fixture)
+# profiler run (no waiting in the fixture); boot records of earlier boots are gzipped
+L=$F/data_persist/cmu-tune/logs
+echo 10 > "$F/data_persist/cmu-tune/bootcount"
+head -c 150000 /dev/urandom | base64 > "$L/boot-0003-aaaa0003.txt"   # does not compress much
+for n in 5 10; do i=0; while [ "$i" -lt 200 ]; do echo "boot $n line $i"; i=$((i + 1)); done > "$L/boot-00$(printf '%02d' $n)-aaaa00$(printf '%02d' $n).txt"; done
+mkdir -p "$F/orig-boots"; cp "$L"/boot-*.txt "$F/orig-boots/"
 CMUTUNE_POLL_END=0 CMUTUNE_SNAP_AT=0 "$SHELL_BIN" "$F/data_persist/cmu-tune/profiler.sh"
 log=$(ls "$F"/data_persist/cmu-tune/logs/boot-*.txt 2>/dev/null | head -1)
 check 'profiler: wrote a boot log' '[ -n "$log" ] && grep -q "^schema=1" "$log" && grep -q "^state=stock" "$log" && grep -q "^snapshot_uptime=123.45" "$log"'
+gz_same() { [ -f "$L/$1.gz" ] && [ ! -e "$L/$1" ] && gzip -dc "$L/$1.gz" | cmp -s - "$F/orig-boots/$1"; }
+check 'profiler: earlier boot records gzipped (same bytes), this boot plain, no temp file' 'gz_same boot-0003-aaaa0003.txt && gz_same boot-0005-aaaa0005.txt && gz_same boot-0010-aaaa0010.txt && [ "$log" = "$L/boot-0011-01234567.txt" ] && ! ls "$L" | grep -q tmp'
+# over the budget the oldest records go; this boot's stays even alone over it
+sz() { wc -c < "$1" | tr -d ' '; }
+budget=$(( $(sz "$L/boot-0005-aaaa0005.txt.gz") + $(sz "$L/boot-0010-aaaa0010.txt.gz") + 3 * $(sz "$log") ))
+CMUTUNE_BOOT_BUDGET=$budget CMUTUNE_POLL_END=0 CMUTUNE_SNAP_AT=0 "$SHELL_BIN" "$F/data_persist/cmu-tune/profiler.sh"
+check 'profiler: over the budget the oldest record is deleted first' '[ ! -e "$L/boot-0003-aaaa0003.txt.gz" ] && [ -f "$L/boot-0005-aaaa0005.txt.gz" ] && [ -f "$L/boot-0010-aaaa0010.txt.gz" ] && [ -f "$L/boot-0011-01234567.txt.gz" ] && [ -f "$L/boot-0012-01234567.txt" ]'
+CMUTUNE_BOOT_BUDGET=1 CMUTUNE_POLL_END=0 CMUTUNE_SNAP_AT=0 "$SHELL_BIN" "$F/data_persist/cmu-tune/profiler.sh"
+check 'profiler: this boot record stays even over the budget' '[ "$(ls "$L" | grep -c "^boot-")" = 1 ] && [ -f "$L/boot-0013-01234567.txt" ]'
+# a mark at boot is left from a cut-off SAVE LOGS (it cannot run before the profiler): removed
+: > "$L/.saving"; : > "$L/boot-0008-aaaa0008.txt.gz.tmp.4242"; printf 'boot 9\n' > "$L/boot-0009-aaaa0009.txt"
+CMUTUNE_POLL_END=0 CMUTUNE_SNAP_AT=0 "$SHELL_BIN" "$F/data_persist/cmu-tune/profiler.sh"
+check 'profiler: a left-over SAVE LOGS mark and gzip temp file are removed at boot' '[ ! -e "$L/.saving" ] && [ ! -e "$L/boot-0008-aaaa0008.txt.gz.tmp.4242" ] && [ -f "$L/boot-0009-aaaa0009.txt.gz" ] && [ -f "$L/boot-0013-01234567.txt.gz" ] && [ -f "$L/boot-0014-01234567.txt" ]'
+rm -f "$L/boot-0009-aaaa0009.txt.gz"
+# SAVE LOGS starting while the profiler gzips (a stub nice makes its mark): that gzip finishes,
+# nothing more is gzipped or deleted
+mkdir -p "$F/stub"; printf '#!/bin/sh\n: > "%s/.saving"\nPATH=%s exec nice "$@"\n' "$L" "$PATH" > "$F/stub/nice"; chmod +x "$F/stub/nice"
+if [ "$(PATH=$F/stub:$PATH "$SHELL_BIN" -c 'command -v nice')" = "$F/stub/nice" ]; then
+    printf 'boot 12\n' > "$L/boot-0012-aaaa0012.txt"
+    PATH=$F/stub:$PATH CMUTUNE_BOOT_BUDGET=1 CMUTUNE_POLL_END=0 CMUTUNE_SNAP_AT=0 "$SHELL_BIN" "$F/data_persist/cmu-tune/profiler.sh"
+    check 'profiler: SAVE LOGS starting: the gzip under way ends, nothing more is gzipped or deleted' '[ -f "$L/boot-0012-aaaa0012.txt.gz" ] && [ -f "$L/boot-0013-01234567.txt.gz" ] && [ -f "$L/boot-0014-01234567.txt" ] && [ -f "$L/boot-0015-01234567.txt" ] && [ -e "$L/.saving" ] && ! ls "$L" | grep -q tmp'
+    rm -f "$L/.saving" "$L/boot-0012-aaaa0012.txt.gz" "$L/boot-0015-01234567.txt"
+else
+    echo 'skip profiler-meets-SAVE-LOGS check (this shell has a built-in nice)'
+fi
+rm -rf "$F/stub"
 
+# SAVE LOGS: a new folder per save; closed logs deleted from the CMU only once their copies match
+USB_LOGS=$(dirname "$PKG")/cmutune-logs
+printf 'old boot\n' | gzip > "$L/boot-0002-aaaa0002.txt.gz"
+printf 'live meters\n' > "$L/meters.txt"; printf 'live slip\n' > "$L/meters.txt.slip"; printf 'live ds\n' > "$L/meters.txt.ds"
+printf 'seg 1\n' | gzip > "$L/meters.txt.000001.gz"; printf 'seg 2\n' > "$L/meters.txt.000002"
+printf 'ds 7\n' | gzip > "$L/meters.txt.ds.000007.gz"; printf 'old 0.7.6\n' > "$L/meters.txt.slip.1"
+printf 'x' > "$L/meters.txt.000003.gz.tmp.999999"; : > "$L/meters.txt.000003.gz.busy.999999"   # a stopped gzip: not copied, not waited for
+printf 'touch_confirmed\n' > "$L/ui-confirm.txt"
+cp -r "$L" "$F/orig-logs"
 o=$(menu 5)
-check 'export: logs on USB' '[ -f "$(dirname "$PKG")/cmutune-logs/status.txt" ]'
-rm -rf "$(dirname "$PKG")/cmutune-logs"
+S1=$USB_LOGS/save-001
+same_log() { cmp -s "$F/orig-logs/$1" "$S1/$1"; }
+check 'export: every log copied to save-001 with status.txt' 'same_log meters.txt && same_log meters.txt.slip && same_log meters.txt.ds && same_log meters.txt.000001.gz && same_log meters.txt.000002 && same_log meters.txt.ds.000007.gz && same_log meters.txt.slip.1 && same_log boot-0002-aaaa0002.txt.gz && same_log boot-0014-01234567.txt && same_log ui-confirm.txt && [ -f "$S1/status.txt" ] && [ ! -e "$S1/meters.txt.000003.gz.tmp.999999" ] && [ ! -e "$S1/meters.txt.000003.gz.busy.999999" ]'
+check 'export: verified closed logs deleted from the CMU' '[ ! -e "$L/meters.txt.000001.gz" ] && [ ! -e "$L/meters.txt.000002" ] && [ ! -e "$L/meters.txt.ds.000007.gz" ] && [ ! -e "$L/boot-0002-aaaa0002.txt.gz" ] && [ ! -e "$L/boot-0013-01234567.txt.gz" ]'
+check 'export: live logs, a 0.7.6 .1 file (its writer may still run), this boot record and ui-confirm stay; mark removed' '[ -f "$L/meters.txt.slip.1" ] && [ -f "$L/meters.txt" ] && [ -f "$L/meters.txt.slip" ] && [ -f "$L/meters.txt.ds" ] && [ -f "$L/boot-0014-01234567.txt" ] && [ -f "$L/ui-confirm.txt" ] && [ ! -e "$L/.saving" ]'
+check 'export: says how many were copied and deleted' 'echo "$o" | grep -q "Copied 11 logs to USB.$" && echo "$o" | grep -q "Deleted 5 saved logs from the CMU.$"'
+printf 'seg 4\n' | gzip > "$L/meters.txt.000004.gz"; printf 'more\n' >> "$L/meters.txt"
+o=$(menu 5)
+check 'export again: a new folder; the first save is not overwritten' '[ -f "$USB_LOGS/save-002/meters.txt.000004.gz" ] && [ ! -e "$L/meters.txt.000004.gz" ] && same_log meters.txt && [ ! -e "$S1/meters.txt.000004.gz" ] && cmp -s "$L/meters.txt" "$USB_LOGS/save-002/meters.txt"'
+# another SAVE LOGS running (it holds the lock): refused, nothing deleted, its mark left alone
+printf 'seg 8\n' | gzip > "$L/meters.txt.000008.gz"
+if command -v flock > /dev/null 2>&1; then
+    flock "$F/tmp/cmutune-save.lock" sh -c ': > "$1/.saving"; sleep 5' x "$L" & holder=$!
+    n=0; while [ ! -e "$L/.saving" ] && [ "$n" -lt 50 ]; do sleep 0.1; n=$((n + 1)); done
+    o=$(menu 5)
+    check 'export: a second SAVE LOGS at the same time is refused; nothing deleted, the mark stays' 'echo "$o" | grep -q "FAIL: another SAVE LOGS is running" && [ -f "$L/meters.txt.000008.gz" ] && [ -e "$L/.saving" ]'
+    wait "$holder"; rm -f "$L/.saving"
+else
+    echo 'skip concurrent SAVE LOGS check (no flock)'
+fi
+rm -f "$L/meters.txt.000008.gz"
+# a gzip still running (its busy file names a live process): waited for, then given up; nothing deleted
+printf 'seg 5\n' | gzip > "$L/meters.txt.000005.gz"
+sleep 30 & busy=$!
+: > "$L/meters.txt.000006.gz.busy.$busy"
+o=$(CMUTUNE_SAVE_WAIT=1 menu 5)
+kill "$busy" 2>/dev/null; wait "$busy" 2>/dev/null; rm -f "$L/meters.txt.000006.gz.busy.$busy"
+check 'export: a gzip under way that does not end: FAIL, nothing deleted' 'echo "$o" | grep -q "FAIL: logs are being compressed" && ! echo "$o" | grep -q "Copied" && [ -f "$L/meters.txt.000005.gz" ] && [ ! -e "$L/.saving" ]'
+# a copy that fails (as on a full USB): FAIL, nothing deleted, the save folder says it is incomplete
+printf 'seg 6\n' > "$L/meters.txt.000006"; chmod 000 "$L/meters.txt.000006"
+if [ -r "$L/meters.txt.000006" ]; then echo 'skip unreadable-log export check (running as root)'
+else
+    o=$(menu 5)
+    last=$(ls -1d "$USB_LOGS"/save-* | tail -1)
+    check 'export: a failed copy: FAIL, nothing deleted from the CMU' 'echo "$o" | grep -q "FAIL: copy failed: meters.txt.000006" && [ -f "$L/meters.txt.000005.gz" ] && [ -f "$L/meters.txt.000006" ] && [ -f "$last/INCOMPLETE.txt" ] && [ ! -e "$L/.saving" ]'
+fi
+chmod 644 "$L/meters.txt.000006"
+rm -rf "$USB_LOGS" "$F/orig-logs" "$F/orig-boots"
 
 o=$(menu 2)
 check 'profiler off: stage_1 byte-identical' 'same jci/scripts/stage_1.sh'

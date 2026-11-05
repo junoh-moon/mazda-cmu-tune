@@ -12,7 +12,7 @@ prof_state() {
 
 status() {
     if check_firmware; then fw=ok; else fw=MISMATCH; fi
-    nlogs=$(ls -1 "$BASE"/logs/boot-*.txt 2>/dev/null | wc -l)
+    nlogs=$(ls -1 "$BASE"/logs/boot-*.txt "$BASE"/logs/boot-*.txt.gz 2>/dev/null | wc -l)
     echo "cmu-tune $(cat "$HERE/version.txt")  uptime $(cut -d' ' -f1 "$ROOT/proc/uptime" | cut -d. -f1)s"
     echo "firmware  : $fw"
     echo "profiler  : $(prof_state) ($nlogs boot logs)"
@@ -179,13 +179,91 @@ ui_confirm() {
     echo 'Screen confirmed.'
 }
 
+# SAVE LOGS (also touch.sh): every log goes to a new folder cmutune-logs/save-NNN on the USB, so an
+# earlier save is never overwritten. After a sync each copy is read back and compared (.gz also
+# tested); only when every copy matches are the closed files deleted from the CMU: the closed
+# meters segments (meters.txt.NNNNNN[.gz], .slip.*, .ds.*) and the boot records
+# of earlier boots. The live meters logs, 0.7.6 .1 files, this boot's record, rollback records and ui-confirm.txt
+# stay. A failed copy (a full USB) or a mismatch deletes nothing.
+# While it runs, logs/.saving keeps the meters daemon and the profiler from rotating, gzipping and
+# deleting. They create logs/*.busy.PID before they look for the mark and remove it when done, so
+# a gzip or pruning already under way (a busy file of a running process) is waited for.
 export_logs() {
-    dest=$(dirname "$HERE")/cmutune-logs
-    mkdir -p "$dest" || fail 'cannot write to USB'
-    cp "$BASE"/logs/boot-*.txt "$BASE"/logs/rollback-*.txt "$BASE"/logs/ui-confirm.txt "$BASE"/logs/meters.txt* "$dest"/ 2>/dev/null
-    { status; echo "exported_at_uptime=$(cut -d' ' -f1 "$ROOT/proc/uptime")"; } > "$dest/status.txt"
+    L=$BASE/logs
+    # one save at a time (menu and touch screen): the folder number and the mark are this one's
+    exec 7> "$ROOT/tmp/cmutune-save.lock" && flock -n 7 || fail 'another SAVE LOGS is running; nothing deleted'
+    top=$(dirname "$HERE")/cmutune-logs
+    mkdir -p "$top" || fail 'cannot write to USB'
+    n=1
+    while [ -e "$top/save-$(printf '%03d' "$n")" ]; do n=$((n + 1)); done
+    dest=$top/save-$(printf '%03d' "$n")
+    mkdir "$dest" || fail 'cannot write to USB'
+    EX_N=0; EX_DEL=0
+    # first, while nothing is deleted yet (a USB that fills up here costs nothing)
+    { status; echo "saved_to=${dest##*/}"; echo "exported_at_uptime=$(cut -d' ' -f1 "$ROOT/proc/uptime")"; } > "$dest/status.txt" &&
+        sync || fail 'cannot write status.txt to USB; nothing deleted from the CMU'
+    if [ -d "$L" ]; then
+        : > "$L/.saving" || fail 'cannot mark the logs for saving'
+        if ! export_copy; then
+            rm -f "$L/.saving"
+            echo "incomplete ($EX_WHY): nothing was deleted from the CMU" > "$dest/INCOMPLETE.txt" 2>/dev/null
+            fail "$EX_WHY; nothing deleted from the CMU"
+        fi
+        rm -f "$L/.saving"
+    fi
+    exec 7>&-
+    echo "Copied $EX_N logs to USB."
+    echo "Deleted $EX_DEL saved logs from the CMU."
+}
+
+# 0: every file copied and verified, the closed ones deleted (EX_N, EX_DEL); 1: EX_WHY says why
+export_copy() {
+    EX_WHY=''
+    w=0
+    while :; do   # a gzip or pruning that began before the mark ends within seconds
+        busy=''
+        for t in "$L"/*.busy.*; do
+            [ -e "$t" ] || continue
+            ! kill -0 "${t##*.}" 2>/dev/null || busy=$t   # left by a stopped process: not waited for
+        done
+        [ -n "$busy" ] || break
+        [ "$w" -lt "${CMUTUNE_SAVE_WAIT:-60}" ] || { EX_WHY="logs are being compressed (${busy##*/})"; return 1; }
+        sleep 1; w=$((w + 1))
+    done
+    cur=$(cut -c1-8 "$ROOT/proc/sys/kernel/random/boot_id" 2>/dev/null)
+    [ -n "$cur" ] || cur='*'   # boot unknown: every plain boot record counts as this boot's
+    list=$ROOT/tmp/cmutune.save.$$
+    : > "$list" || { EX_WHY='cannot write /tmp'; return 1; }
+    for f in "$L"/boot-*.txt "$L"/boot-*.txt.gz "$L"/rollback-*.txt "$L"/ui-confirm.txt "$L"/meters.txt "$L"/meters.txt.*; do
+        [ -f "$f" ] || continue
+        b=${f##*/}
+        case "$b" in *.tmp.*|*.busy.*) continue;; esac
+        cp "$f" "$dest/$b" || { EX_WHY="copy failed: $b (USB full?)"; rm -f "$list"; return 1; }
+        EX_N=$((EX_N + 1))
+        # live: still written (or kept on the CMU); closed: deleted once verified. The .1 files of a
+        # 0.7.6 daemon that may still run (it knows no mark) stay; 0.7.7 takes them over at start.
+        case "$b" in
+            meters.txt|meters.txt.slip|meters.txt.ds|meters.txt.1|meters.txt.slip.1|meters.txt.ds.1) echo "live $b";;
+            rollback-*|ui-confirm.txt|boot-*-$cur.txt) echo "live $b";;
+            *) echo "closed $b";;
+        esac >> "$list"
+    done
     sync
-    echo "Copied $(ls -1 "$dest"/boot-*.txt 2>/dev/null | wc -l) logs to USB."
+    while read -r kind b; do
+        if [ "$kind" = closed ]; then
+            cmp -s "$L/$b" "$dest/$b"
+        else   # the copy holds what the file held then
+            sz=$(wc -c < "$dest/$b") && head -c $((sz)) "$L/$b" | cmp -s - "$dest/$b"
+        fi || { EX_WHY="copy differs: $b"; rm -f "$list"; return 1; }
+        case "$b" in *.gz) gzip -t "$dest/$b" 2>/dev/null || { EX_WHY="copy is not a whole gzip file: $b"; rm -f "$list"; return 1; };; esac
+    done < "$list"
+    while read -r kind b; do
+        [ "$kind" = closed ] || continue
+        rm -f "$L/$b" && EX_DEL=$((EX_DEL + 1))
+    done < "$list"
+    rm -f "$list"
+    sync
+    return 0
 }
 
 do_reboot() {

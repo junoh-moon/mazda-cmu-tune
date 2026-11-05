@@ -245,14 +245,14 @@ mv "$F/inst" "$MX/installed.txt"; echo stale > "$F/pin"
 echo result=incomplete > "$RB/rollback-7.txt"
 touch_run 1
 check 'unfinished rollback: FIX puts originals back, registers, restarts' 'grep -q "did not" "$DLOG" && sm_is "$ORIG_SM" && ! prof_on && [ "$(regs)" = 1 ] && pin_ok && grep -q "Fixed. Restarting" "$DLOG"'
-check 'unfinished rollback: record exported and moved' '[ -f "$U/cmutune-logs/rollback-7.txt" ] && [ ! -f "$RB/rollback-7.txt" ] && [ -f "$RB/seen/rollback-7.txt" ]'
+check 'unfinished rollback: record exported and moved' '[ -f "$U/cmutune-logs/save-001/rollback-7.txt" ] && [ ! -f "$RB/rollback-7.txt" ] && [ -f "$RB/seen/rollback-7.txt" ]'
 rm -rf "$U/cmutune-logs"; reset
 
 # 8a. finished automatic rollback: tidied up before the one notice (logs, MX5 AA DR, profiler)
 touch_run 1 1; reset
 printf '4\n0\n' | "$SHELL_BIN" "$U/cmutune/menu" >/dev/null 2>&1; echo reason=test > "$RB/rollback-6.txt"
 touch_run
-check 'rollback notice: shown once, all tidied' 'grep -q "removed automatically" "$DLOG" && [ -f "$U/cmutune-logs/rollback-6.txt" ] && [ ! -f "$RB/rollback-6.txt" ] && ! prof_on && [ "$(regs)" = 1 ] && pin_ok'
+check 'rollback notice: shown once, all tidied' 'grep -q "removed automatically" "$DLOG" && [ -f "$U/cmutune-logs/save-001/rollback-6.txt" ] && [ ! -f "$RB/rollback-6.txt" ] && ! prof_on && [ "$(regs)" = 1 ] && pin_ok'
 check 'rollback notice: no question, no restart' '! restarted && ! grep -q "^--3-button" "$DLOG"'
 rm -rf "$U/cmutune-logs"; reset
 
@@ -341,13 +341,32 @@ touch_run 1 1; reset
 printf '%s\n' '#!/bin/sh' ": > '$RB/boot-0042-01234567.txt'; rm -f '$F/tmp/cmutune-profile.77'" > "$F/stub/sleep"; chmod +x "$F/stub/sleep"
 if [ "$(PATH=$F/stub:$PATH "$SHELL_BIN" -c 'command -v sleep')" = "$F/stub/sleep" ]; then
     PATH=$F/stub:$PATH touch_run 0 2 1
-    check 'save logs: waits for this boot, then copies it' 'grep -q "About" "$DLOG" && [ -f "$U/cmutune-logs/boot-0042-01234567.txt" ] && grep -q "Logs saved" "$DLOG"'
+    check 'save logs: waits for this boot, then copies it' 'grep -q "About" "$DLOG" && [ -f "$U/cmutune-logs/save-001/boot-0042-01234567.txt" ] && grep -q "Logs saved" "$DLOG"'
     rm -rf "$U/cmutune-logs" "$RB/boot-0042-01234567.txt"
 else
     echo 'skip save-logs wait (this shell has a built-in sleep)'; rm -f "$F/tmp/cmutune-profile.77"
 fi
 touch_run 0 2 1
 check 'save logs: no running profiler, no wait' '! grep -q "About" "$DLOG" && grep -q "Logs saved" "$DLOG"'
+# SAVE LOGS keeps every save (save-001, save-002, ...); closed logs leave the CMU only once their
+# copies match; the live logs and this boot's record stay; a failed copy deletes nothing
+rm -rf "$U/cmutune-logs"
+printf 'old boot\n' | gzip > "$RB/boot-0040-aaaa0040.txt.gz"; printf 'this boot\n' > "$RB/boot-0041-01234567.txt"
+printf 'live\n' > "$RB/meters.txt"; printf 'seg 1\n' | gzip > "$RB/meters.txt.000001.gz"; printf 'ds 2\n' > "$RB/meters.txt.ds.000002"
+touch_run 0 2 1
+S1=$U/cmutune-logs/save-001
+check 'save logs: closed logs copied, then deleted from the CMU' 'grep -q "Logs saved to the USB" "$DLOG" && [ "$(gzip -dc "$S1/meters.txt.000001.gz")" = "seg 1" ] && [ "$(cat "$S1/meters.txt.ds.000002")" = "ds 2" ] && [ -f "$S1/boot-0040-aaaa0040.txt.gz" ] && [ ! -e "$RB/meters.txt.000001.gz" ] && [ ! -e "$RB/meters.txt.ds.000002" ] && [ ! -e "$RB/boot-0040-aaaa0040.txt.gz" ]'
+check 'save logs: the live log and this boot record stay on the CMU' '[ "$(cat "$RB/meters.txt")" = live ] && [ -f "$RB/boot-0041-01234567.txt" ] && [ -f "$S1/meters.txt" ] && [ -f "$S1/boot-0041-01234567.txt" ] && [ ! -e "$RB/.saving" ]'
+printf 'seg 3\n' | gzip > "$RB/meters.txt.000003.gz"
+touch_run 0 2 1
+check 'save logs again: a new folder, the first one untouched' 'grep -q "Logs saved to the USB" "$DLOG" && [ -f "$U/cmutune-logs/save-002/meters.txt.000003.gz" ] && [ ! -e "$S1/meters.txt.000003.gz" ] && [ -f "$S1/meters.txt.000001.gz" ]'
+printf 'seg 4\n' | gzip > "$RB/meters.txt.000004.gz"; printf 'seg 5\n' > "$RB/meters.txt.000005"; chmod 000 "$RB/meters.txt.000005"
+if [ -r "$RB/meters.txt.000005" ]; then echo 'skip failed-copy save check (running as root)'
+else
+    touch_run 0 2 1
+    check 'save logs: a failed copy deletes nothing and says it did not finish' 'grep -q "Saving logs did not finish" "$DLOG" && ! grep -q "Logs saved to the USB" "$DLOG" && [ -f "$RB/meters.txt.000004.gz" ] && [ -f "$RB/meters.txt.000005" ] && [ -f "$U/cmutune-logs/save-003/INCOMPLETE.txt" ] && [ ! -e "$RB/.saving" ]'
+fi
+chmod 644 "$RB/meters.txt.000005"; rm -f "$RB"/meters.txt* "$RB"/boot-0040-* "$RB"/boot-0041-*
 rm -rf "$U/cmutune-logs"; touch_run 1 1; reset; repin
 
 # 8j. installed, same version: REINSTALL re-applies and restarts; first screen shows the version

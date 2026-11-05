@@ -1,7 +1,8 @@
 #!/bin/sh
 # cmu-tune boot profiler. Started in the background by /jci/scripts/stage_1.sh (first SM stage).
 # Records when key processes and ready flags first appear (seconds from power-on, /proc/uptime),
-# then a resource snapshot about 180 s after power-on. One file per boot; keeps the last 40.
+# then a resource snapshot about 180 s after power-on. One file per boot; earlier ones are gzipped
+# and kept within BOOT_BUDGET (oldest first; see the end).
 # Read-only towards the system: it only writes under $BASE/logs and /tmp.
 
 ROOT=${CMUTUNE_ROOT:-}
@@ -13,6 +14,9 @@ SNAP_AT=${CMUTUNE_SNAP_AT:-180}       # snapshot at this uptime
 HOLD=${CMUTUNE_CONFIRM_HOLD:-60}      # UI must stay up this long (same PIDs) to confirm phase 1
 CONFIRM_END=${CMUTUNE_CONFIRM_END:-300}   # keep watching for confirmation until this uptime
 [ -d "$LOGDIR" ] || exit 0
+# SAVE LOGS (car/menu) cannot run before this first stage: its mark is left from a cut-off run,
+# and so are temp and busy files of the boot-record gzip and pruning (see the end)
+rm -f "$LOGDIR/.saving" "$LOGDIR"/boot-*.gz.tmp.* "$LOGDIR"/boot-*.gz.busy.* "$LOGDIR"/boot.prune.busy.*
 
 up() { cut -d' ' -f1 "$ROOT/proc/uptime"; }
 upi() { up | cut -d. -f1; }
@@ -125,10 +129,44 @@ done
 ! armed_booted || echo "unconfirmed $(up)" >> "$tmp"
 
 [ "$snapped" = 1 ] || { while [ "$(upi)" -lt "$SNAP_AT" ]; do sleep 5; done; snapshot; }
-# keep the newest 40 boot files
-total=$(ls -1 "$LOGDIR"/boot-*.txt 2>/dev/null | wc -l)
-if [ "$total" -gt 40 ]; then
-    ls -1 "$LOGDIR"/boot-*.txt | sort | head -n $((total - 40)) | while read -r f; do rm -f "$f"; done
+# Earlier boot files are gzipped (this boot's stays plain: lines may still be added) with the
+# meters daemon's steps: a temp file, tested, read back and compared, synced, renamed, synced;
+# only then the plain file goes, so a power cut never loses one. Then the oldest go while all
+# of them exceed BOOT_BUDGET. Nothing while SAVE LOGS copies them (logs/.saving, car/menu): each
+# step first makes a busy file, then looks for the mark, and removes the busy file when done
+# (SAVE LOGS makes its mark, then waits for busy files of running processes).
+saving() { [ -e "$LOGDIR/.saving" ]; }
+gz_one() {
+    t=$1.gz.tmp.$$; b=$1.gz.busy.$$
+    : > "$b" || return 1
+    if saving; then rm -f "$b"; return 1; fi
+    rc=1
+    if nice -n 19 gzip -c "$1" > "$t" && gzip -t "$t" && gzip -dc "$t" | cmp -s - "$1" &&
+        { fsync "$t" 2>/dev/null || sync; } && mv -f "$t" "$1.gz" && sync; then
+        rm -f "$1" && rc=0
+    fi
+    rm -f "$t" "$b"; return $rc
+}
+BOOT_BUDGET=${CMUTUNE_BOOT_BUDGET:-1572864}   # 1.5 MB: about 130 boots at 11-12 KB gzipped
+for f in "$LOGDIR"/boot-*.txt; do
+    [ -f "$f" ] && [ "$f" != "$out" ] || continue
+    gz_one "$f" || break
+done
+pb=$LOGDIR/boot.prune.busy.$$
+: > "$pb"
+if ! saving; then
+    lst=$ROOT/tmp/cmutune-boots.$$
+    # boot-NNNN-id.txt[.gz], oldest (lowest boot number) first
+    (cd "$LOGDIR" && ls -1 boot-*.txt boot-*.txt.gz 2>/dev/null) | sort -t- -k2,2n > "$lst"
+    total=0
+    while read -r f; do total=$((total + $(wc -c < "$LOGDIR/$f"))); done < "$lst"
+    while read -r f; do   # this boot's file stays
+        [ "$total" -gt "$BOOT_BUDGET" ] || break
+        [ "$LOGDIR/$f" != "$out" ] || continue
+        s=$(wc -c < "$LOGDIR/$f") && rm -f "$LOGDIR/$f" && total=$((total - s))
+    done < "$lst"
+    rm -f "$lst"
 fi
+rm -f "$pb"
 sync
 exit 0

@@ -204,21 +204,6 @@ state() { run_menu >/dev/null 2>&1; awk -v k="$1" 'index($0, k)==1 {sub(/^[^:]*:
 field() { echo "$1" | awk '{print $1}'; }
 
 uptime_s() { cut -d' ' -f1 "$ROOT/proc/uptime" | cut -d. -f1; }
-# Update the car's mazda-aa-dr from this USB (trial menu 1, which also registers the current sm
-# files). 0 = the installer succeeded, the car records this USB's version and the new
-# rebaseline.sh --check says the files match.
-mx5dr_update() {
-    REG_TOUCHED=1
-    if run_trial 1 0 && [ -f "$REBASE" ] && [ "$(car_version)" = "$(usb_version)" ]; then
-        reg_call --check
-        if [ "$reg_rc:$reg_res" = 0:match ]; then log_line "mx5dr: updated to $(car_version)"; return 0; fi
-    fi
-    REG_WHY=update_failed; FAILED_SUM=$(sm_sum)   # shown by the caller; the safety net skips it
-    return 1
-}
-# yes when the car's mazda-aa-dr predates rebaseline.sh and this USB can update it
-mx5dr_needs_update() { mx5dr_installed && [ ! -f "$REBASE" ] && mx5dr_present && usb_newer; }
-
 # A screen that changes nothing (kept name: callers below still use it).
 mx5dr_screen() { note "$1"; }
 
@@ -240,7 +225,7 @@ ro_report() {
 }
 
 # Back to the original files (phase 1 off, mazda-aa-dr following them, profiler off, rollback
-# records exported and archived). $1=update: update an old mazda-aa-dr from this USB for it.
+# records exported and archived). $1=always: align mazda-aa-dr even when the files did not change.
 # 0 = done; 1 = not all back (files mixed or profiler still on); 2 = files back but mazda-aa-dr
 # not following (REG_WHY).
 to_original() {
@@ -250,9 +235,7 @@ to_original() {
     if [ "$p1" != off ]; then log_line "original: phase1 '$p1'"; return 1; fi
     if optional_left_screen; then log_line 'original: optional files not original yet'; return 1; fi
     reg=0
-    if [ "${1:-}" = update ] && mx5dr_needs_update; then mx5dr_update || reg=2
-    elif [ "$(sm_sum)" != "$before" ] || [ "${1:-}" = always ]; then mx5dr_align || reg=2
-    fi
+    if [ "$(sm_sum)" != "$before" ] || [ "${1:-}" = always ]; then mx5dr_align || reg=2; fi
     archive_rollbacks
     if ! run_menu 2 || [ "$(field "$(state 'profiler  :')")" != off ]; then
         log_line 'original: profiler not turned off'; return 1
@@ -294,29 +277,32 @@ plan() {
     elif [ -z "$iv" ] || ver_lt "$iv" "$uv"; then CT_DO=update; ct="${iv:-old} > $uv"
     else CT_DO=none; ct=$iv; fi
     u=$(usb_version); DR_STOPPED=
-    if ! mx5dr_present; then DR_DO=none; dr='not on this USB'
-    elif ! mx5dr_installed; then DR_DO=add; dr="not installed > $u"
+    if ! mx5dr_installed; then
+        if mx5dr_present; then DR_DO=add; dr="not installed > $u"; else DR_DO=none; dr='not on this USB'; fi
     else
-        # health first: a stopped AA DR is never armed again by a version change either
+        # health first, whatever the stick carries: a stopped AA DR is never armed again by a
+        # version change, and a lost registration is never shown as up to date
         if [ -f "$REBASE" ]; then reg_call --check; health=$reg_rc:$reg_res; else health=legacy; fi
         case "$health" in 2:*|*:unknown:runtime_disabled) DR_STOPPED=${health#*:};; esac
         if [ -n "$DR_STOPPED" ]; then
             DR_DO=block; dr="$(car_version) stopped"
             BLOCK='AA DR stopped itself. SAVE LOGS,\nthen MORE, TOOLS, REINSTALL.'
             if [ -n "$force" ]; then   # REINSTALL: its records are saved first (do_tools)
-                if usb_older; then BLOCK='AA DR stopped itself, and this USB\nhas an older AA DR than the car.'
+                if ! mx5dr_present || usb_older; then BLOCK='AA DR stopped itself, and this USB\nhas no AA DR as new as the car.'
                 else DR_DO=repair; dr="$(car_version) again"; BLOCK=; fi
             fi
-        elif usb_newer; then DR_DO=update; dr="$(car_version) > $u"
+        elif mx5dr_present && usb_newer; then DR_DO=update; dr="$(car_version) > $u"
         elif [ "$health" = legacy ]; then DR_DO=block; dr='too old'; BLOCK='AA DR on this car is too old for\nthis USB.'
-        elif usb_older; then DR_DO=none; dr="$(car_version) (USB older)"
         else
             case "$health" in
                 0:match|1:unknown:unsupported_policy) DR_DO=none; dr=$(car_version);;
-                4:mismatch:*) DR_DO=register; dr="$(car_version) off";;
+                4:mismatch:*) DR_DO=register; dr="$(car_version) off";;   # the car's own tool, no stick needed
                 *) DR_DO=block; dr='not ready'; BLOCK="AA DR is not ready (${health#*:}).";;
             esac
-            if [ -n "$force" ]; then case "$DR_DO" in none|register) DR_DO=repair; dr="$(car_version) again";; esac; fi
+            if ! mx5dr_present; then [ "$DR_DO" = block ] || dr="$dr (not on USB)"
+            elif usb_older; then [ "$DR_DO" = block ] || dr="$dr (USB older)"
+            elif [ -n "$force" ]; then case "$DR_DO" in none|register) DR_DO=repair; dr="$(car_version) again";; esac
+            fi
         fi
     fi
     case "$(aa_state)" in
@@ -410,8 +396,10 @@ undo_sm_changes() {
         aa_ok 'AA touch off' || u_ok=no
     fi
     if [ "$ct_was" = on ] && [ "$(state 'phase1    :')" != on ]; then ct_apply || u_ok=no; fi
-    reg_call --check
-    if [ "$u_ok" = yes ] && { [ "$reg_rc" = 0 ] || [ "$reg_rc" = 1 ]; }; then UNDO_MSG='Earlier steps were put back.'
+    # AA DR follows the files now in place (to_original may have registered it for the files in
+    # between); no AA DR on the car counts as following
+    mx5dr_align || u_ok=no
+    if [ "$u_ok" = yes ]; then UNDO_MSG='Earlier steps were put back.'
     else UNDO_MSG='Earlier steps could not all be put\nback. Use MORE, TOOLS, REINSTALL.'; fi
 }
 
@@ -450,9 +438,10 @@ do_all() {   # $1 = reinstall (TOOLS) or empty (INSTALL)
         step_begin CMU_TUNE
         CT_RAN=yes
         if ! ct_apply; then
-            to_original; tr=$?; mx5dr_align || :
+            to_original; tr=$?
             if [ "$tr" = 1 ]; then step_fail CMU_TUNE 'failed' 'CMU TUNE files are mixed. Use FIX.'; do_fix
-            else step_fail CMU_TUNE 'failed, removed'; fi
+            elif mx5dr_align; then step_fail CMU_TUNE 'failed, removed'
+            else step_fail CMU_TUNE 'failed, removed' "$(reg_msg)"; fi
             return 0
         fi
         step_done CMU_TUNE;;
@@ -490,6 +479,11 @@ do_remove() {
     show_progress 'Removing CMU TUNE and AA DR...'
     to_original; rc=$?
     if [ "$rc" = 1 ]; then do_fix; return 0; fi
+    if mx5dr_installed && ! mx5dr_present; then
+        if [ "$rc" = 2 ]; then note "CMU TUNE was removed.\nAA DR is not on this USB, so it stays.\n\n$(reg_msg)"
+        else note 'CMU TUNE was removed.\nAA DR is not on this USB, so it\nstays installed.'; fi
+        show_progress 'Restarting...'; do_restart; return 0
+    fi
     if mx5dr_installed && mx5dr_present; then
         run_trial 4 || :   # its menu 4 ends with exit 0 whatever happened: judged by installed.txt
         if mx5dr_installed; then
@@ -503,6 +497,7 @@ do_remove() {
 
 # An earlier install or removal stopped half way (or an automatic rollback could not finish).
 do_fix() {
+    [ "$RESTARTED" = 0 ] || return 0   # SAVE LOGS, RESTART on a failure screen already restarts
     answer=0
     ask_two 'The last install or removal did not\nfinish.\n\nFIX puts the original files back.' LATER FIX || answer=$?
     [ "$answer" = 1 ] || return 0

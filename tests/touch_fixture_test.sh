@@ -369,6 +369,42 @@ touch_run 1 0
 check 'touchtune leaves a key changed: reported as unknown, not undone' 'grep -q "Stopped at: DRIVE TOUCH" "$DLOG" && grep -q "state is unknown" "$DLOG" && ! grep -q "failed, undone" "$DLOG"'
 reset; dt_on
 
+# 18. findings of review round 2 (code-review)
+# 18a. a lost registration is repaired whatever the stick carries (older AA DR, or none)
+echo stale > "$F/pin"; echo 0.0.1 > "$U/bundle-version"
+touch_run 0 1
+check 'lost registration, older stick: REPAIR, not up to date' 'grep -qE "AA DR +[0-9.]+ off \(USB older\) +REPAIR" "$DLOG"'
+mv "$U/trial" "$F/trial.away"; touch_run 1
+check 'lost registration, no AA DR on the stick: registered with the car'"'"'s own tool' 'pin_ok && restarted'
+mv "$F/trial.away" "$U/trial"; echo "$(car_v)" > "$U/bundle-version"; reset
+# 18b. AA DR not on the car, its install fails after CMU TUNE went on: all back, said so truthfully
+ct_off_car; rm -f "$MX/installed.txt"; rm -rf "$MX/tools"; : > "$F/trial.fail"
+touch_run 1 0
+check 'aa dr install fails, none on the car: CMU TUNE back to original, "put back"' 'grep -q "Stopped at: AA DR" "$DLOG" && grep -q "Earlier steps were put back" "$DLOG" && sm_is "$CAR_SUM" && ! prof_on && ! restarted'
+install_mx5dr "$(cat "$U/bundle-version")"; reset
+# 18c. AA DR update fails after AA TOUCH + CMU TUNE: files back as before, said so (not "could not")
+ct_stock_on; CT_STOCK=$(m5 "$F/jci/sm/sm.conf"); echo 9.9.9 > "$U/bundle-version"; : > "$F/trial.fail"
+touch_run 1 0
+check 'aa dr update fails after aa touch: everything back, "put back"' 'grep -q "Earlier steps were put back" "$DLOG" && sm_is "$CT_STOCK" && prof_on && [ ! -f "$OA/libpatch-blmjciaapa.so" ] && pin_ok'
+echo "$(car_v)" > "$U/bundle-version"; reset
+touch_run 1; reset   # AA TOUCH and CMU TUNE on for the next checks
+# 18d. AA TOUCH went in (sm changed), then CMU TUNE fails and AA DR cannot follow: the screen says so
+printf '4\n2\n0\n' | sh "$U/cmutune/menu" >/dev/null 2>&1
+cp "$STOCK_SM/sm.conf" "$STOCK_SM/sm_WCP.conf" "$F/jci/sm/"; rm -rf "$OA" "$F/data_persist/cmu-tune/aatouch-backup"
+cp "$ROOTFS/etc/aap_system_attributes.xml" "$ROOTFS/etc/aap_system_attributes_UCP.xml" "$F/etc/"; repin
+chmod 555 "$F/jci/gui/framework/js"; echo '1 precheck_failed:locked' > "$F/reb.mode"
+touch_run 1 0
+chmod 755 "$F/jci/gui/framework/js"
+check 'aa touch in, cmu tune fails, aa dr locked: failure screen names AA DR' 'grep -q "Stopped at: CMU TUNE" "$DLOG" && grep -q "Another installer was busy" "$DLOG" && ! restarted'
+rm -f "$F/reb.mode"; repin; reset
+
+# 18e. REMOVE with no AA DR on the stick: CMU TUNE removed, AA DR said to stay
+touch_run 1; reset
+mv "$U/trial" "$F/trial.away"
+touch_run 0 2 2 1
+check 'remove, no AA DR on the stick: told AA DR stays' 'grep -q "AA DR is not on this USB" "$DLOG" && [ -f "$MX/installed.txt" ] && ! prof_on && restarted'
+mv "$F/trial.away" "$U/trial"; reset
+
 # 13. a second start while one runs leaves quietly; a left-over lock file does not block
 ( flock 8; sleep 30 ) 8> "$F/tmp/cmutune-touch.lock" & SPID=$!; sleep 1
 touch_run 1

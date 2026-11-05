@@ -173,7 +173,7 @@ def notes(version, prev, cmutune_version, mx5dr_version, mx5dr_line, payload_ite
     return f"""# mazda-cmu-tune v{version} (draft)
 
 ZIP `{zip_name}` sha256 `{zip_sha}`
-Built from commit `{commit}`{' **with uncommitted changes (development build, not releasable)**' if dirty else ''}.
+Built from commit `{commit}`{' **with uncommitted changes (development build, not releasable; the car shows -dev)**' if dirty else ''}.
 
 ## Components
 
@@ -239,7 +239,14 @@ def main():
     zip_path = os.path.join(a.out, ZIP_NAME.format(a.version))
     with tempfile.TemporaryDirectory() as tmp:
         tree = os.path.join(tmp, 'extra')
-        extra['cmutune/release.txt'] = (f'{a.version}\n'.encode(), 0o644)   # the first screen's title
+        # the first screen's title, and where this build came from (inside the ZIP, not only the notes)
+        title = a.version + ('-dev' if dirty else '')
+        extra['cmutune/release.txt'] = (f'{title}\n'.encode(), 0o644)
+        cc = subprocess.run([a.arm_cc, '-dumpversion'], capture_output=True, text=True).stdout.strip()
+        cc_sha = hashlib.sha256(open(a.arm_cc, 'rb').read()).hexdigest() if os.path.isfile(a.arm_cc) else 'missing'
+        extra['cmutune/build-info.txt'] = (
+            f'release={a.version}\ncommit={commit}\ndirty={"yes" if dirty else "no"}\n'
+            f'cmutune={cmutune_version}\narm_cc={os.path.basename(a.arm_cc)} {cc} sha256={cc_sha}\n'.encode(), 0o644)
         for arc, (data, mode) in extra.items():
             p = os.path.join(tree, arc)
             os.makedirs(os.path.dirname(p), exist_ok=True)

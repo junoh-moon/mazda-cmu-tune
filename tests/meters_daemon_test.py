@@ -1288,18 +1288,19 @@ def log_files_test(exe, tmp):
     open(log + '.1', 'w').write('1 old meters\n')
     open(log + '.ds.1', 'w').write('1 old ds\n')
     open(log + '.slip.000003.gz.tmp.99', 'wb').write(b'\x1f\x8bpartial')
+    open(log + '.ds.000004.gz.busy.77', 'w').close(); open(log + '.prune.busy.55', 'w').close()   # cut-off gzip, pruning
     open(log + '.ds.000005', 'w').write('5 closed ds\n' * 50)
     open(log + '.slip.000002', 'w').write('2 closed slip\n')
     open(log + '.slip.000002.gz', 'wb').write(gzip.compress(b'2 closed slip\n'))
     d = start('--log-segment', '2000', '--log-budget', '2500')
     try:
-        ok = wait(lambda: any(n >= 'meters.txt.000006' for n in segs('meters.txt')) and not any(n.endswith(('.ds.000005', '.000001')) or '.tmp.' in n
+        ok = wait(lambda: any(n >= 'meters.txt.000006' for n in segs('meters.txt')) and not any(n.endswith(('.ds.000005', '.000001')) or '.tmp.' in n or '.busy.' in n
                                                                     for n in names()), 20)
         pump(0.6)
         check(ok and d.poll() is None, f'logs: rotated and gzipped while running ({names()})')
         nm = names()
-        check(not any(n.endswith('.1') for n in nm) and not any('.tmp.' in n for n in nm),
-              'logs: old .1 files taken over, stray gzip temp file removed')
+        check(not any(n.endswith('.1') for n in nm) and not any(n.endswith(('.tmp.99', '.busy.77', '.busy.55')) for n in nm),
+              'logs: old .1 files taken over, stray gzip and pruning temp files removed')
         check(gzip.decompress(open(log + '.ds.000005.gz', 'rb').read()) == b'5 closed ds\n' * 50 and
               not os.path.exists(log + '.ds.000005'), 'logs: a plain closed segment is gzipped (same bytes), then removed')
         check(gzip.decompress(open(log + '.slip.000002.gz', 'rb').read()) == b'2 closed slip\n' and
@@ -1355,7 +1356,7 @@ def log_files_test(exe, tmp):
             print('skip unreadable-segment check (running as root)')
         else:
             ok = wait(lambda: 'log gzip of meters.txt.ds.000090 failed (exit 1): kept plain' in open(log).read(), 8)
-            check(ok and os.path.exists(bad) and not os.path.exists(bad + '.gz') and not any('.tmp.' in n for n in names()),
+            check(ok and os.path.exists(bad) and not os.path.exists(bad + '.gz') and not any(n.startswith('meters.txt.ds.000090.gz.') for n in names()),
                   'logs: a failed gzip keeps the plain segment and leaves no temp file')
     finally:
         stop(d)

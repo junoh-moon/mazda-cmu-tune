@@ -101,17 +101,19 @@ static void mkdir_parent(const char *path)
  * firmware's busybox gzip at nice 19, idle I/O class; the 20 Hz loop only reaps it with WNOHANG):
  * the copy goes to <seg>.gz.tmp.PID, is tested, read back and compared with the segment, synced,
  * renamed to <seg>.gz and synced; only then is the plain segment removed. A power cut at any step
- * leaves the plain segment (gzipped again) and at most a stray temp file (removed at start).
+ * leaves the plain segment (gzipped again) and at most stray temp files (removed at start).
  * When a log's closed segments (plain and .gz) exceed its budget, the oldest are deleted.
  * SAVE LOGS (car/menu) creates <dir>/.saving: while it is there (at most LOG_MARK_MS) nothing
- * is rotated, gzipped or deleted; a gzip child that started before stops on seeing it.
+ * is rotated, gzipped or deleted. Each rotation, gzip and pruning first creates a *.busy.PID file,
+ * then looks for the mark (stops if it is there) and removes the busy file only when done:
+ * SAVE LOGS makes its mark first, then waits until no busy file of a live process is left.
  * Below LOG_FLOOR_MB free on the log partition (data_persist, shared with the stock system and
  * mazda-aa-dr) lines are counted and dropped instead of written, until LOG_RESUME_MB is free.
  * Budgets (closed segments, .gz): meters.txt 1.5 MB, .slip 5 MB, .ds 10 MB (PHASE2_KO.md, logs). */
 enum { LG_MAIN, LG_SLIP, LG_DS, LG_N };
-typedef struct { char path[600]; long long seg, budget; } lg_t;
+typedef struct { char path[600]; long long seg, budget; unsigned last; } lg_t;   /* last: the newest number given */
 static lg_t g_lg[LG_N] = {
-    {"", 65536, 1536LL * 1024}, {"", 131072, 5LL * 1024 * 1024}, {"", 262144, 10LL * 1024 * 1024}
+    {"", 65536, 1536LL * 1024, 0}, {"", 131072, 5LL * 1024 * 1024, 0}, {"", 262144, 10LL * 1024 * 1024, 0}
 };
 #define LOG_FLOOR_MB 64
 #define LOG_RESUME_MB 72
@@ -197,10 +199,15 @@ static int seg_list(int k, seg_t **out, int clean)
         int gz;
         if (strncmp(p, base, bl) || p[bl] != '.') continue;
         q = p + bl + 1;
+        if (clean && (!strncmp(q, "prune.busy.", 11) || !strncmp(q, "rotate.busy.", 12))) {   /* cut off */
+            snprintf(full, sizeof full, "%s/%s", g_log_dir, p);
+            unlink(full);
+            continue;
+        }
         for (i = 0; i < 6 && q[i] >= '0' && q[i] <= '9'; i++) ;
         if (i < 6) continue;
         snprintf(full, sizeof full, "%s/%s", g_log_dir, p);
-        if (!strncmp(q + 6, ".gz.tmp.", 8)) { if (clean) unlink(full); continue; }
+        if (!strncmp(q + 6, ".gz.tmp.", 8) || !strncmp(q + 6, ".gz.busy.", 9)) { if (clean) unlink(full); continue; }
         if (q[6] == 0) gz = 0;
         else if (!strcmp(q + 6, ".gz")) gz = 1;
         else continue;
@@ -237,6 +244,7 @@ static void lg_rotate(int k)
     int n = seg_list(k, &s, 0), tries;
     unsigned seq = n > 0 ? s[n - 1].seq + 1 : 1;
     char seg[640], gz[650];
+    if (seq <= g_lg[k].last) seq = g_lg[k].last + 1;   /* never a number again after SAVE LOGS took them all */
     struct stat st;
     free(s);
     if (n < 0) return;
@@ -246,7 +254,7 @@ static void lg_rotate(int k)
         snprintf(gz, sizeof gz, "%s.gz", seg);
         if (stat(seg, &st) != 0 && stat(gz, &st) != 0) break;
     }
-    if (tries < 100 && rename(g_lg[k].path, seg) == 0) g_maint_now = 1;
+    if (tries < 100 && rename(g_lg[k].path, seg) == 0) { g_lg[k].last = seq; g_maint_now = 1; }
 }
 
 static void lg_write(int k, const char *fmt, va_list ap)
@@ -254,7 +262,14 @@ static void lg_write(int k, const char *fmt, va_list ap)
     struct stat st;
     FILE *f;
     if (!g_lg[k].path[0]) return;
-    if (stat(g_lg[k].path, &st) == 0 && st.st_size >= g_lg[k].seg && !log_saving()) lg_rotate(k);
+    if (stat(g_lg[k].path, &st) == 0 && st.st_size >= g_lg[k].seg && !log_saving()) {   /* busy file, then the mark again */
+        char busy[700];
+        FILE *bf;
+        snprintf(busy, sizeof busy, "%s.rotate.busy.%d", g_lg[LG_MAIN].path, (int)getpid());
+        if ((bf = fopen(busy, "w"))) fclose(bf);
+        if (!log_saving()) lg_rotate(k);
+        unlink(busy);
+    }
     f = fopen(g_lg[k].path, "a");
     if (!f) return;
     fprintf(f, "%llu ", (unsigned long long)now_ms());
@@ -315,14 +330,15 @@ static void log_start(void)
 /* the gzip child (see "log files"): $1 the segment, $2 the SAVE LOGS mark. Exit 3: SAVE LOGS runs. */
 static const char GZ_SH[] =
     "PATH=/bin:/usr/bin:/sbin:/usr/sbin:$PATH\n"
-    "f=$1; t=$f.gz.tmp.$$\n"
-    ": > \"$t\" || exit 1\n"
-    "if [ -e \"$2\" ]; then rm -f \"$t\"; exit 3; fi\n"
+    "f=$1; t=$f.gz.tmp.$$; b=$f.gz.busy.$$\n"
+    ": > \"$b\" || exit 1\n"
+    "if [ -e \"$2\" ]; then rm -f \"$b\"; exit 3; fi\n"
+    "rc=1\n"
     "if gzip -c \"$f\" > \"$t\" && gzip -t \"$t\" && gzip -dc \"$t\" | cmp -s - \"$f\" &&\n"
     "    { fsync \"$t\" 2>/dev/null || sync; } && mv -f \"$t\" \"$f.gz\" && sync; then\n"
-    "    rm -f \"$f\"; exit 0\n"
+    "    rm -f \"$f\" && rc=0\n"
     "fi\n"
-    "rm -f \"$t\"; exit 1\n";
+    "rm -f \"$t\" \"$b\"; exit $rc\n";
 
 static void gz_start(const char *seg)
 {
@@ -346,6 +362,30 @@ static void gz_start(const char *seg)
     snprintf(g_gz_seg, sizeof g_gz_seg, "%s", seg);
 }
 
+/* the child's temp file (sh's $$ is the child's pid): gone with it, also when it was killed */
+static void gz_reaped(void)
+{
+    char t[700];
+    snprintf(t, sizeof t, "%s.gz.tmp.%d", g_gz_seg, (int)g_gz_pid);
+    unlink(t);
+    snprintf(t, sizeof t, "%s.gz.busy.%d", g_gz_seg, (int)g_gz_pid);
+    unlink(t);
+    g_gz_pid = 0;
+}
+
+/* at stop: the gzip child goes with the daemon (its segment stays plain), waited for up to 2 s */
+static void gz_stop(void)
+{
+    int st, k;
+    if (g_gz_pid <= 0) return;
+    kill(-g_gz_pid, SIGKILL); kill(g_gz_pid, SIGKILL);   /* the group: sh and its gzip */
+    for (k = 0; k < 100; k++) {
+        pid_t r = waitpid(g_gz_pid, &st, WNOHANG);
+        if (r == g_gz_pid || r < 0) { gz_reaped(); return; }
+        usleep(20000);
+    }
+}
+
 /* from the main loop: reap the gzip child (never waits), keep the budgets, start the next gzip */
 static void log_maint(uint64_t t)
 {
@@ -355,7 +395,7 @@ static void log_maint(uint64_t t)
         pid_t r = waitpid(g_gz_pid, &st, WNOHANG);
         if (r == 0) {
             if (t - g_gz_t0 < LOG_GZ_MAX_MS) return;
-            kill(-g_gz_pid, SIGKILL);   /* hung: the segment stays plain, its temp file goes at the next start */
+            kill(-g_gz_pid, SIGKILL); kill(g_gz_pid, SIGKILL);   /* hung: the segment stays plain; temp file removed when reaped */
             logf_("log gzip of %s stopped after %d s", base_name(g_gz_seg), LOG_GZ_MAX_MS / 1000);
             g_gz_hold = t + LOG_GZ_HOLD_MS;
             g_gz_t0 = t;   /* reaped by a later call */
@@ -369,7 +409,7 @@ static void log_maint(uint64_t t)
                 g_gz_hold = t + LOG_GZ_HOLD_MS;
             }
         }
-        g_gz_pid = 0; g_maint_now = 1;
+        gz_reaped(); g_maint_now = 1;
     }
     if (g_mark_stale) {
         g_mark_stale = 0;
@@ -385,13 +425,21 @@ static void log_maint(uint64_t t)
         /* a plain segment waiting for gzip counts as a quarter (what it becomes), unless gzip fails */
 #define SEG_COST(x) ((x).gz + (!(x).has_gz && t >= g_gz_hold ? (x).plain / 4 : (x).plain))
         for (i = 0; i < n; i++) sum += SEG_COST(s[i]);
-        while (first < n - 1 && sum > g_lg[k].budget) {   /* the oldest go; the newest closed one stays */
-            char seg[640], gz[650];
-            snprintf(seg, sizeof seg, "%.600s.%06u", g_lg[k].path, s[first].seq);
-            snprintf(gz, sizeof gz, "%s.gz", seg);
-            unlink(seg); unlink(gz);
-            cost = SEG_COST(s[first]);
-            sum -= cost; freed += s[first].plain + s[first].gz; first++;
+        if (n > 1 && sum > g_lg[k].budget) {   /* busy file, then the mark (see "log files") */
+            char busy[700];
+            snprintf(busy, sizeof busy, "%s.prune.busy.%d", g_lg[LG_MAIN].path, (int)getpid());
+            FILE *bf = fopen(busy, "w");
+            if (bf) fclose(bf);
+            if (log_saving()) { unlink(busy); free(s); return; }
+            while (first < n - 1 && sum > g_lg[k].budget) {   /* the oldest go; the newest closed one stays */
+                char seg[640], gz[650];
+                snprintf(seg, sizeof seg, "%.600s.%06u", g_lg[k].path, s[first].seq);
+                snprintf(gz, sizeof gz, "%s.gz", seg);
+                unlink(seg); unlink(gz);
+                cost = SEG_COST(s[first]);
+                sum -= cost; freed += s[first].plain + s[first].gz; first++;
+            }
+            unlink(busy);
         }
 #undef SEG_COST
         if (first)
@@ -2886,6 +2934,7 @@ int main(int argc, char **argv)
     slip_report(1);   /* an event still being collected is written, not lost */
     if (g_ds_pending) ds_finish();   /* and a downshift and its record, with the samples there are */
     ds_rec_flush(0, 1);
+    gz_stop();   /* before the pid file goes: a new daemon's start-up cleanup never meets a live gzip */
     unlink(g_pid_path);
     logf_("stop");
     smdb_unmap(&g_cur); smdb_unmap(&g_hist); smdb_unmap(&g_vdm);

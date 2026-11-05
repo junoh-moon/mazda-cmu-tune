@@ -52,11 +52,10 @@ def write_exec(path, text):
 
 
 class Run:
-    def __init__(self, trial_calls, blocking, log, mark_after=False):
+    def __init__(self, trial_calls, blocking, log):
         self.trial_calls = trial_calls
         self.blocking = blocking
         self.log = log
-        self.mark_after = mark_after
 
 
 class TouchRouteTests(unittest.TestCase):
@@ -88,8 +87,8 @@ class TouchRouteTests(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
-    def run_touch(self, answers, *, installed=False, residue=False, mark=False,
-                  outputs=None, codes=None, dialog=True, expect_rc=0):
+    def run_touch(self, answers, *, installed=False, residue=False, outputs=None,
+                  codes=None, dialog=True, expect_rc=0):
         for log in (self.trial_log, self.dialog_log):
             log.unlink(missing_ok=True)
         self.answers.write_text(''.join('%d\n' % answer for answer in answers))
@@ -103,9 +102,6 @@ class TouchRouteTests(unittest.TestCase):
             # Uninstall keeps the mapped library and the logs; purge removes them.
             (self.package / 'libmx5dr.so').write_bytes(b'\x7fELF residue')
             (self.package / 'logs').mkdir(exist_ok=True)
-        marker = self.usb / 'delete-pending'
-        if mark:
-            marker.write_text('')
         if not dialog:
             self.dialog.unlink()
         result = subprocess.run(['sh', str(self.usb / 'touch.sh')], env=self.env,
@@ -115,7 +111,7 @@ class TouchRouteTests(unittest.TestCase):
         dialog_lines = self.dialog_log.read_text().splitlines() if self.dialog_log.exists() else []
         blocking = [line for line in dialog_lines if not line.startswith('--info')]
         log_path = self.usb / 'touch-log.txt'
-        return Run(calls, blocking, log_path.read_text() if log_path.exists() else '', marker.exists())
+        return Run(calls, blocking, log_path.read_text() if log_path.exists() else '')
 
     # --- FRESH ------------------------------------------------------------
     def test_fresh_cancel_changes_nothing(self):
@@ -182,24 +178,17 @@ class TouchRouteTests(unittest.TestCase):
         self.assertEqual(self.run_touch([2, 1, 1], installed=True).trial_calls, ['5'])
         self.assertEqual(self.run_touch([2, 1, 0], installed=True).trial_calls, [])
 
-    # DELETE is one merged action: uninstall (4), mark the USB, reboot (5). The
-    # trial stub does not really reboot, so a defensive fallback dialog appears
-    # (dismissed by the trailing 0); on the car the reboot ends the script here.
-    def test_installed_delete_uninstalls_marks_and_reboots(self):
-        run = self.run_touch([2, 2, 1, 0], installed=True)
+    def test_installed_remove_then_restart_feeds_four_and_five(self):
+        run = self.run_touch([2, 2, 1, 1], installed=True)
         self.assertEqual(run.trial_calls, ['4', '5'])
-        self.assertTrue(run.mark_after)   # delete-pending left for the next boot
 
-    def test_installed_delete_cancel_changes_nothing(self):
+    def test_installed_remove_later_feeds_four_only(self):
+        run = self.run_touch([2, 2, 1, 0], installed=True)
+        self.assertEqual(run.trial_calls, ['4'])
+
+    def test_installed_remove_cancel_changes_nothing(self):
         run = self.run_touch([2, 2, 0], installed=True)
         self.assertEqual(run.trial_calls, [])
-        self.assertFalse(run.mark_after)
-
-    def test_installed_delete_uninstall_failure_no_reboot_no_mark(self):
-        run = self.run_touch([2, 2, 1, 0], installed=True, codes={'4': 1})
-        self.assertEqual(run.trial_calls, ['4'])
-        self.assertFalse(run.mark_after)
-        self.assertIn('Delete did not start', run.blocking[-1])
 
     # --- RESIDUE: save logs / reinstall / delete files --------------------
     def test_residue_state_is_detected(self):
@@ -215,35 +204,23 @@ class TouchRouteTests(unittest.TestCase):
         run = self.run_touch([1, 1, 1], residue=True, outputs={'1': INSTALL_OK})
         self.assertEqual(run.trial_calls, ['1', '5'])
 
-    def test_residue_delete_one_confirm_feeds_six_six(self):
-        run = self.run_touch([2, 1, 0], residue=True)
+    def test_residue_delete_two_confirms_feeds_six_six(self):
+        run = self.run_touch([2, 1, 1], residue=True)
         self.assertEqual(run.trial_calls, ['6 6'])
-        self.assertIn('Finish deleting', run.blocking[1])
+        self.assertIn('Really delete everything?', run.blocking[2])
 
-    def test_residue_delete_cancel_changes_nothing(self):
+    def test_residue_delete_cancel_at_either_confirm_changes_nothing(self):
         self.assertEqual(self.run_touch([2, 0], residue=True).trial_calls, [])
-
-    # DELETE armed the marker before the reboot: the residue state finishes the
-    # deletion with one confirm, no menu, and clears the marker on success.
-    def test_residue_marker_auto_finishes_and_clears(self):
-        run = self.run_touch([1, 0], residue=True, mark=True)
-        self.assertEqual(run.trial_calls, ['6 6'])
-        self.assertIn('finishing deletion', run.log)
-        self.assertFalse(run.mark_after)
-
-    def test_residue_marker_cancel_clears_mark(self):
-        run = self.run_touch([0], residue=True, mark=True)
-        self.assertEqual(run.trial_calls, [])
-        self.assertFalse(run.mark_after)
+        self.assertEqual(self.run_touch([2, 1, 0], residue=True).trial_calls, [])
 
     def test_residue_delete_refused_while_live_offers_restart(self):
-        run = self.run_touch([2, 1, 1], residue=True, codes={'6': 1},
+        run = self.run_touch([2, 1, 1, 1], residue=True, codes={'6': 1},
                              outputs={'6': REBOOT_REFUSAL})
         self.assertEqual(run.trial_calls, ['6 6', '5'])
         self.assertIn('still live', run.blocking[-1])
 
     def test_residue_delete_other_failure_is_reported(self):
-        run = self.run_touch([2, 1, 0], residue=True, codes={'6': 1},
+        run = self.run_touch([2, 1, 1], residue=True, codes={'6': 1},
                              outputs={'6': 'mx5dr: unexpected\n'})
         self.assertEqual(run.trial_calls, ['6 6'])
         self.assertIn('Delete did not run', run.blocking[-1])
@@ -368,7 +345,7 @@ class TouchEntryTests(unittest.TestCase):
 class TouchGuideTests(unittest.TestCase):
     def test_guide_types_nothing_and_quotes_only_real_screen_texts(self):
         self.assertNotIn('```', GUIDE)
-        for quoted in ('INSTALL', 'RESTART', 'LATER', 'CHECK', 'DELETE', 'MORE', 'SAVE LOGS',
+        for quoted in ('INSTALL', 'RESTART', 'LATER', 'CHECK', 'REMOVE', 'MORE', 'SAVE LOGS',
                        'REINSTALL', 'DELETE FILES', 'Check: GO', 'Installed.',
                        'MX5 AA DR is installed.', 'Install MX5 AA DR (BETA)?',
                        'Installing MX5 AA DR.', 'NO-GO', 'WAIT 60 s, then run 2 again',

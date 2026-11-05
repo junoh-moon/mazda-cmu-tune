@@ -438,9 +438,6 @@ struct Options {
     // store request), so the third-review C1 case can be replayed.
     uint64_t writer_lag_ns;
     std::string g3_send_out;
-    // --g3-request-out FILE: one JSON line per store request at its request
-    // tick (seed state, break causes, anchor gates; see g3_request_record).
-    std::string g3_request_out;
     // --g3-rt S: the CLOCK_REALTIME seconds the tracker sees at worker start
     // (the product reads it; default 0 = unknown, the record-only replays).
     uint64_t g3_rt;
@@ -635,104 +632,6 @@ void g3_send_record(const Fix& f, uint64_t t, const SendRecord& r) {
         g3send.heading());
     g3_send_lines.push_back(line);
 }
-// --g3-request-out (validation/G3_REQUEST_TRACE_2026-10-28.md): one line per
-// store request the tracker hands out, written at the request tick (the G3
-// journal shows the request snapshot only at the completion tick). Watched
-// every G3 turn: when the G3 sample's BETA heading becomes valid/invalid,
-// every yaw-chain break with its cause (a pipeline reset, a rule F taint end,
-// otherwise a yaw window lost while moving) and the BETA anchor gate counts.
-// Replay-only observation: it reads the pipeline and the tracker and changes
-// no decision (parent only).
-struct G3RequestWatch {
-    bool ok;
-    uint64_t first_ok_ns, last_ok_ns, last_lost_ns;
-    const char* last_lost_cause;
-    uint32_t breaks, discards, lost;
-    uint64_t resets, anchor_seen, anchors_missed;
-    unsigned causes[3];   // reset, rule_f, yaw_gap
-    uint64_t last_break_ns;
-    const char* last_break_cause;
-    unsigned gates[32];
-} g3_req;
-std::vector<std::string> g3_request_lines;
-const char* const G3_BREAK_CAUSES[] = {"reset", "rule_f", "yaw_gap"};
-void g3_request_watch(uint64_t now, const R::G3Sample& s) {
-    G3RequestWatch& w = g3_req;
-    const uint64_t resets = nav.status().resets;
-    const N::G3Motion& m = s.motion;
-    const bool reset = resets != w.resets, taint = m.discards != w.discards;
-    if (m.breaks != w.breaks) {
-        const unsigned c = reset ? 0 : taint ? 1 : 2;
-        w.causes[c] += m.breaks > w.breaks ? m.breaks - w.breaks : 1;
-        w.last_break_ns = now; w.last_break_cause = G3_BREAK_CAUSES[c];
-    }
-    if (s.heading_valid && !w.ok) { if (!w.first_ok_ns) w.first_ok_ns = now; }
-    if (!s.heading_valid && w.ok) {
-        ++w.lost; w.last_lost_ns = now;
-        w.last_lost_cause = reset ? "reset" : !nav.beta_seeded() ? "unseeded" :
-                            nav.beta_estimate().reason != MX5_DR_OK ? "core_reason" : "budget";
-    }
-    if (s.heading_valid) w.last_ok_ns = now;
-    w.ok = s.heading_valid; w.resets = resets; w.breaks = m.breaks; w.discards = m.discards;
-    const uint64_t latest = nav.beta_anchor_sequence();
-    if (latest < w.anchor_seen) w.anchor_seen = 0;
-    for (uint64_t seq = w.anchor_seen + 1; seq <= latest; ++seq) {
-        N::BetaAnchorRecord r;
-        if (!nav.beta_anchor_record(seq, &r)) { ++w.anchors_missed; continue; }
-        if (unsigned(r.gate) < 32) ++w.gates[r.gate];
-    }
-    w.anchor_seen = latest;
-}
-void g3_request_record(uint64_t now, const R::G3Sample& s) {
-    if (!count_latch) return;
-    const G3RequestWatch& w = g3_req;
-    std::string line;
-    char b[256];
-    auto sec = [](uint64_t ns) {
-        char t[32];
-        if (ns) snprintf(t, sizeof t, "%.2f", ns / 1e9);
-        else strcpy(t, "null");
-        return std::string(t);
-    };
-    char st = 0; unsigned hv = 0;
-    if (g3_job.target == R::G3_TARGET_STORE) {
-        R::G3Record rec;
-        if (R::g3_decode(g3_job.line, g3_job.n, &rec) == R::G3_LOAD_OK) {
-            st = rec.state; hv = (rec.flags & R::G3_FLAG_HEADING) ? 1 : 0;
-        }
-    }
-    snprintf(b, sizeof b, "{\"t_s\":%.2f,\"seq\":%lu,\"target\":\"%s\",\"sync\":%s,\"st\":", now / 1e9,
-             (unsigned long)g3_job.seq, g3_job.target == R::G3_TARGET_TOKEN ? "token" : "store",
-             g3_job.sync ? "true" : "false");
-    line += b;
-    if (st) { snprintf(b, sizeof b, "\"%c\",\"hv\":%u", st, hv); line += b; }
-    else line += "null,\"hv\":null";
-    snprintf(b, sizeof b, ",\"beta_ok\":%s,\"seeded\":%s,\"seed_first_s\":%s,\"seed_last_s\":%s,\"lost\":%u,"
-             "\"last_lost_s\":%s,\"last_lost\":", s.heading_valid ? "true" : "false",
-             nav.beta_seeded() ? "true" : "false", sec(w.first_ok_ns).c_str(), sec(w.last_ok_ns).c_str(),
-             w.lost, sec(w.last_lost_ns).c_str());
-    line += b;
-    line += w.last_lost_cause ? std::string("\"") + w.last_lost_cause + "\"" : "null";
-    snprintf(b, sizeof b, ",\"breaks\":%u,\"causes\":{\"reset\":%u,\"rule_f\":%u,\"yaw_gap\":%u},"
-             "\"last_break_s\":%s,\"last_break\":", s.motion.breaks, w.causes[0], w.causes[1], w.causes[2],
-             sec(w.last_break_ns).c_str());
-    line += b;
-    line += w.last_break_cause ? std::string("\"") + w.last_break_cause + "\"" : "null";
-    snprintf(b, sizeof b, ",\"moving_s\":%.1f,\"distance_m\":%.1f,\"anchors_missed\":%llu,\"gates\":{",
-             std::isfinite(s.motion.moving_s) ? s.motion.moving_s : 0.0,
-             std::isfinite(s.motion.distance_m) ? s.motion.distance_m : 0.0,
-             (unsigned long long)w.anchors_missed);
-    line += b;
-    bool first = true;
-    for (unsigned g = 0; g < 32; ++g) {
-        if (!w.gates[g]) continue;
-        snprintf(b, sizeof b, "%s\"%s\":%u", first ? "" : ",", N::beta_anchor_gate_name(N::BetaAnchorGate(g)),
-                 w.gates[g]);
-        line += b; first = false;
-    }
-    line += "}}";
-    g3_request_lines.push_back(line);
-}
 // --record-out: the drive data rows in their own file (no gate: every row
 // is written).
 R::DriveRecordLog record;
@@ -750,7 +649,6 @@ void g3_turn(uint64_t now) {
     sample.beta_replacing = g3_replacing(beta->state());
     sample.writer_lag_ns = opt.writer_lag_ns;
     if (g3.token_wanted()) sample.token_why = g3_watch.check(now);
-    if (!opt.g3_request_out.empty()) g3_request_watch(now, sample);
     // --g3-garage on: the runtime's garage idle rule (a write without fsync
     // may run while BETA replaces; the tracker requests no fsync then).
     // The runtime's g3_io_block with a store thread, a current journal, a
@@ -792,7 +690,6 @@ void g3_turn(uint64_t now) {
                                           &g3_job.target)) {
         g3_job.active = true;
         g3_job.due = now + (opt.g3 == "slow" ? 3000000000ULL : 0);
-        if (!opt.g3_request_out.empty()) g3_request_record(now, sample);
     }
     // runtime.cpp: the bearing send after the tracker (journal always current here).
     if (opt.g3_send) {
@@ -802,7 +699,7 @@ void g3_turn(uint64_t now) {
         v.adapter_ok = !A::faulted() && A::mode() == A::BETA && !A::beta_held();
         v.source_epoch = shared.source_epoch.load(); v.session_epoch = shared.storage_epoch.load();
         v.cadence_fences = beta->cadence_fences();
-        g3send.tick(g3_journal, g3, sample, v, beta->state() == R::BETA_SPEED_ENGAGED);
+        g3send.tick(g3_journal, g3, sample, v);
     }
 }
 // One worker turn at the tick grid, in runtime order: pop observations,
@@ -981,9 +878,9 @@ bool start_product(uint64_t t) {
 //   FIX    mode 1/2 with utc_s > 0
 //   OTHER  mode 3, undecodable, anything else
 // What may change per class (the checker, independent of what the product
-// currently implements): LOST the BETA replacement fields; NO_FIX the speed
-// fields and, only for choice 7, bearing; FIX only choice 6 bearing; OTHER
-// nothing. NO_FIX position, accuracy and timestamps always stay original.
+// currently implements): LOST the BETA replacement fields; NO_FIX only the
+// speed (bytes 32..39, the planned speed overlay; position/accuracy/bearing
+// never); FIX and OTHER nothing.
 enum FixClass { CLASS_LOST = 0, CLASS_NO_FIX, CLASS_FIX, CLASS_OTHER, CLASS_COUNT };
 const char* class_name(int c) {
     static const char* const names[] = {"LOST", "NO_FIX", "FIX", "OTHER"};
@@ -996,9 +893,7 @@ int classify(int32_t mode, uint64_t utc) {
 }
 // change: 0 unchanged, 1 speed only (bytes 32..39), 2 replacement.
 // 3: bearing only (bytes 40, 44..47; the G3 bearing overlay, FIX class).
-// 4: choice-7 speed and bearing overlay, including byte-identical payloads.
-enum Change { CHANGE_NONE = 0, CHANGE_SPEED = 1, CHANGE_REPLACED = 2, CHANGE_BEARING = 3,
-              CHANGE_SPEED_BEARING = 4 };
+enum Change { CHANGE_NONE = 0, CHANGE_SPEED = 1, CHANGE_REPLACED = 2, CHANGE_BEARING = 3 };
 struct SendEval {
     int32_t window;
     double t_s, elapsed_s;
@@ -1073,29 +968,18 @@ SendEval evaluate(const SendRecord& r, int window, uint64_t t0, uint64_t end_ns,
     if (s.replaced && opt.corrupt == "payload") out[0] ^= 1;       // checker self-test only
     if (s.replaced && opt.corrupt == "accuracy") put32(out + 20, 41000);
     if (s.replaced && opt.corrupt == "mode") { s.mode = 1; s.cls = CLASS_FIX; }
-    // A selected speed can already equal the original; it still has to
-    // satisfy the speed overlay's class and fresh-wheel contract.
-    bool speed_only = s.replaced || r.choice == int32_t(A::BETA_SPEED_OVERLAY);
+    bool speed_only = s.replaced;
     for (unsigned i = 0; i < 48; ++i)
         if (out[i] != r.original[i] && (i < 32 || i > 39)) speed_only = false;
     bool bearing_only = s.replaced;
     for (unsigned i = 0; i < 48; ++i)
         if (out[i] != r.original[i] && i != 40 && (i < 44 || i > 47)) bearing_only = false;
-    const bool nofix_bearing = r.choice == int32_t(A::BETA_NOFIX_BEARING);
-    bool speed_bearing = nofix_bearing;
-    for (unsigned i = 0; i < 48; ++i)
-        if (out[i] != r.original[i] && i != 32 && (i < 36 || i > 40) && (i < 44 || i > 47))
-            speed_bearing = false;
-    s.change = speed_bearing ? CHANGE_SPEED_BEARING : speed_only ? CHANGE_SPEED :
-               !s.replaced ? CHANGE_NONE : bearing_only ? CHANGE_BEARING : CHANGE_REPLACED;
+    s.change = !s.replaced ? CHANGE_NONE : speed_only ? CHANGE_SPEED : bearing_only ? CHANGE_BEARING :
+               CHANGE_REPLACED;
     // Each change must report its own choice (BETA replacement / overlay).
     s.contract_ok = r.one_call && (s.change != CHANGE_REPLACED || r.choice == int32_t(A::BETA_REPLACEMENT)) &&
-                    (s.change != CHANGE_SPEED ||
-                     (r.choice == int32_t(A::BETA_SPEED_OVERLAY) && s.cls == CLASS_NO_FIX)) &&
+                    (s.change != CHANGE_SPEED || r.choice == int32_t(A::BETA_SPEED_OVERLAY)) &&
                     (s.change != CHANGE_BEARING || r.choice == int32_t(A::BETA_BEARING_OVERLAY)) &&
-                    (s.change != CHANGE_SPEED_BEARING ||
-                     (s.cls == CLASS_NO_FIX && r.reason == int32_t(A::PASS) && out[40] == 1 &&
-                      int32_t(get32(out + 44)) > 10000 && int32_t(get32(out + 44)) <= 359990000)) &&
                     // A bearing overlay may equal the stock bearing byte for byte.
                     (s.change != CHANGE_NONE || r.choice == int32_t(A::ORIGINAL) ||
                      r.choice == int32_t(A::BETA_BEARING_OVERLAY));
@@ -1104,19 +988,16 @@ SendEval evaluate(const SendRecord& r, int window, uint64_t t0, uint64_t end_ns,
         if (out[i] == r.original[i]) continue;
         // FIX: only the G3 bearing overlay may change hasBearing/bearing.
         const bool allowed = s.cls == CLASS_LOST ? allowed_byte(i) :
-                             s.cls == CLASS_NO_FIX ?
-                                 (i == 32 || (i >= 36 && i <= 39) ||
-                                  (nofix_bearing && (i == 40 || (i >= 44 && i <= 47)))) :
+                             s.cls == CLASS_NO_FIX ? (i >= 32 && i <= 39) :
                              s.cls == CLASS_FIX && r.choice == int32_t(A::BETA_BEARING_OVERLAY) ?
                                  (i == 40 || (i >= 44 && i <= 47)) : false;
         if (!allowed) s.payload_ok = 0;
     }
     s.speed_ok = 1;
-    if (s.change == CHANGE_SPEED || s.change == CHANGE_SPEED_BEARING) {
+    if (s.change == CHANGE_SPEED) {
         s.accuracy_ok = 1;
         s.accuracy_m = s.error_m = s.bearing_deg = NAN;
-        s.speed_mps = out[32] ? int32_t(get32(out + 36)) / 1000.0 : NAN;
-        if (s.change == CHANGE_SPEED_BEARING) s.bearing_deg = int32_t(get32(out + 44)) / 1e6;
+        s.speed_mps = int32_t(get32(out + 36)) / 1000.0;
     } else if (!s.replaced || s.change == CHANGE_BEARING) {
         s.accuracy_ok = 1;
         s.accuracy_m = s.error_m = s.speed_mps = s.bearing_deg = NAN;
@@ -1150,10 +1031,9 @@ SendEval evaluate(const SendRecord& r, int window, uint64_t t0, uint64_t end_ns,
     }
     double w;
     if (wheel_at(r.t, &w)) { s.has_wheel = 1; s.wheel_mps = w; }
-    if (s.change == CHANGE_SPEED || s.change == CHANGE_SPEED_BEARING)
-        s.speed_ok = s.has_wheel &&
-            ((out[32] == 1 && std::fabs(s.speed_mps - s.wheel_mps) <= std::max(0.5, 0.05 * s.wheel_mps)) ||
-             (s.change == CHANGE_SPEED_BEARING && !out[32] && s.wheel_mps == 0));
+    if (s.change == CHANGE_SPEED)
+        s.speed_ok = out[32] == 1 && s.has_wheel &&
+                     std::fabs(s.speed_mps - s.wheel_mps) <= std::max(0.5, 0.05 * s.wheel_mps);
     return s;
 }
 
@@ -1421,7 +1301,6 @@ void usage() {
         "                   [--journal FILE] [--self-test-corrupt payload|accuracy|mode]\n"
         "                   [--g3 off|on|slow] [--g3-store DIR] [--g3-out FILE]\n"
         "                   [--g3-send off|on] [--g3-send-out FILE] [--g3-rt S] [--g3-garage off|on]\n"
-        "                   [--g3-request-out FILE]\n"
         "                   [--writer-lag-ms N]\n"
         "                   [--stopped-accuracy-m A] [--stopped-honest-max-m H] [--crawl-speed-mps V]\n"
         "                   [--assume-forward on|off] [--seed-report] [--reverse-fence feed|runtime]\n"
@@ -1490,7 +1369,6 @@ int main(int argc, char** argv) {
             opt.g3_send = v == "on";
         }
         else if (a == "--g3-send-out" && more) opt.g3_send_out = argv[++i];
-        else if (a == "--g3-request-out" && more) opt.g3_request_out = argv[++i];
         else if (a == "--g3-garage" && more) {
             const std::string v = argv[++i];
             if (v != "on" && v != "off") { usage(); return 2; }
@@ -1623,7 +1501,7 @@ int main(int argc, char** argv) {
             p = semi + 1;
         }
     }
-    struct ClassCount { size_t sends, speed_only, replaced, speed_bearing; };
+    struct ClassCount { size_t sends, speed_only, replaced; };
     ClassCount classes[CLASS_COUNT] = {};
     std::vector<double> no_fix_speed_err;
     std::vector<SendEval> all = baseline;
@@ -1640,10 +1518,8 @@ int main(int argc, char** argv) {
             ClassCount& c = classes[s.cls];
             ++c.sends;
             if (s.change == CHANGE_SPEED) ++c.speed_only;
-            else if (s.change == CHANGE_SPEED_BEARING) ++c.speed_bearing;
             else if (s.change == CHANGE_REPLACED) ++c.replaced;
-            if (s.cls == CLASS_NO_FIX && (s.change == CHANGE_SPEED || s.change == CHANGE_SPEED_BEARING) &&
-                s.has_wheel && std::isfinite(s.speed_mps))
+            if (s.cls == CLASS_NO_FIX && s.change == CHANGE_SPEED && s.has_wheel)
                 no_fix_speed_err.push_back(std::fabs(s.speed_mps - s.wheel_mps));
         }
         if (s.change == CHANGE_REPLACED && s.cls != CLASS_LOST)
@@ -1781,14 +1657,10 @@ int main(int argc, char** argv) {
         first = false;
     }
     j += "},\"recorded_classes\":{";
-    for (int c = 0; c < CLASS_COUNT; ++c) {
+    for (int c = 0; c < CLASS_COUNT; ++c)
         j += std::string(c ? "," : "") + "\"" + class_name(c) + "\":{\"sends\":" + std::to_string(classes[c].sends) +
              ",\"speed_only\":" + std::to_string(classes[c].speed_only) + ",\"replaced\":" +
-             std::to_string(classes[c].replaced);
-        // Keep old reports byte-identical when no new overlay was selected.
-        if (classes[c].speed_bearing) j += ",\"speed_bearing\":" + std::to_string(classes[c].speed_bearing);
-        j += "}";
-    }
+             std::to_string(classes[c].replaced) + "}";
     j += "},\"no_fix_speed_error_vs_wheel_mps\":" + stat_json(stat(no_fix_speed_err));
     j += ",\"beta_transitions\":[";
     {
@@ -1859,12 +1731,6 @@ int main(int argc, char** argv) {
         if (!f) { perror(opt.g3_send_out.c_str()); return 2; }
         for (size_t i = 0; i < g3_send_lines.size(); ++i) fprintf(f, "%s\n", g3_send_lines[i].c_str());
         if (fclose(f)) { perror(opt.g3_send_out.c_str()); return 2; }
-    }
-    if (!opt.g3_request_out.empty()) {
-        FILE* f = fopen(opt.g3_request_out.c_str(), "w");
-        if (!f) { perror(opt.g3_request_out.c_str()); return 2; }
-        for (size_t i = 0; i < g3_request_lines.size(); ++i) fprintf(f, "%s\n", g3_request_lines[i].c_str());
-        if (fclose(f)) { perror(opt.g3_request_out.c_str()); return 2; }
     }
     if (!opt.record_out.empty()) {
         FILE* f = fopen(opt.record_out.c_str(), "w");

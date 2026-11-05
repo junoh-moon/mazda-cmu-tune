@@ -21,12 +21,6 @@ TITLE='MX5 AA DR'
 DIALOG=$ROOT/jci/tools/jci-dialog
 LOG=$HERE/touch-log.txt
 OUT=$ROOT/tmp/mx5dr-touch.$$.out
-# DELETE is one concept but the firmware needs a reboot between removing the
-# live product and deleting its still-mapped files, and that reboot kills this
-# script. So DELETE uninstalls, drops this marker on the USB, and reboots; on
-# re-insert the marker makes the residue state finish the deletion with one
-# confirm. The marker lives on the USB so it survives the CMU reboot.
-MARK=$HERE/delete-pending
 answer=0
 rc=0
 verdict=''
@@ -41,10 +35,6 @@ log_block() { { printf '== %s\n' "$1"; cat "$2"; } >> "$LOG" 2>/dev/null || :; }
 [ -x "$DIALOG" ] || { log_line 'touch: jci-dialog is missing; nothing changed'; exit 1; }
 
 dismiss_popups() { killall -q jci-dialog 2>/dev/null || :; }
-
-set_mark() { : > "$MARK" 2>/dev/null && sync 2>/dev/null || :; }
-clear_mark() { rm -f "$MARK" 2>/dev/null && sync 2>/dev/null || :; }
-have_mark() { [ -f "$MARK" ] && [ ! -L "$MARK" ]; }
 
 # Non-blocking progress text. The next dialog replaces it.
 show_progress() {
@@ -148,46 +138,41 @@ do_save() {
     fi
 }
 
-# DELETE, one concept: remove the product AND its logs/files. The firmware
-# cannot delete files still mapped into the live product, so this uninstalls,
-# marks the USB and reboots in one press; the residue state then finishes the
-# deletion automatically on re-insert. Logs and backups are deleted too, so the
-# confirm points at SAVE LOGS first.
-do_delete() {
+# Step 1 of full removal: uninstall, then guide to the mandatory restart. After
+# the restart the stick is in RESIDUE and offers DELETE FILES to finish.
+do_remove() {
     answer=0
-    ask_two 'Delete MX5 AA DR and its logs?\n\nThe CMU restarts once; re-insert to finish.\nSave logs first if you need them.' CANCEL DELETE || answer=$?
+    ask_two 'Remove MX5 AA DR? (step 1 of 2)\n\nLogs are kept. Stock returns after a restart.\nThen re-insert the USB to delete files.' CANCEL REMOVE || answer=$?
     [ "$answer" = 1 ] || return 0
-    show_progress 'Removing MX5 AA DR, then restarting.\n\nKeep the engine running and the USB connected.'
+    show_progress 'Removing MX5 AA DR.\n\nKeep the engine running and the USB connected.'
     rc=0; run_trial 4 || rc=$?
     if [ "$rc" != 0 ]; then
-        ask_two 'Delete did not start.\n\nRead touch-log.txt on the USB.\nNo restart was requested.' OK CLOSE || :
+        ask_two 'Removal did not finish.\n\nRead touch-log.txt on the USB.' OK CLOSE || :
         return 0
     fi
-    set_mark                         # survives the reboot on the USB
-    do_restart                       # kills this script; residue state finishes on re-insert
-    # Only reached if the reboot was not requested (fixture / failure).
-    ask_two 'Removed, files remain.\n\nRestart, then re-insert to delete the files.' OK CLOSE || :
+    answer=0
+    ask_two 'Removed. (step 2)\n\nRestart, then re-insert the USB to delete files\nor leave them for logs.' LATER RESTART || answer=$?
+    if [ "$answer" = 1 ]; then do_restart; fi
 }
 
-# Finish the deletion: delete the logs/files the live product had held. Reached
-# automatically in the residue state when the USB carries the delete marker,
-# or manually from the residue menu. The marker is cleared on success or
-# cancel, and kept only if the product is somehow still live (retry next boot).
+# Final deletion, reachable only in RESIDUE. The firmware refuses while the
+# product is still live, so detect that and send the user back to restart.
 do_finish_delete() {
     answer=0
-    ask_two 'Finish deleting MX5 AA DR?\n\nLogs and backups go too. Cannot be undone.\nSave logs first if you still need them.' CANCEL DELETE || answer=$?
-    [ "$answer" = 1 ] || { clear_mark; return 0; }
-    show_progress 'Deleting MX5 AA DR files.\n\nKeep the USB connected.'
+    ask_two 'Delete all MX5 AA DR files?\n\nLogs and backups go too. Save logs first if\nyou still need them.' CANCEL DELETE || answer=$?
+    [ "$answer" = 1 ] || return 0
+    answer=0
+    ask_two 'Really delete everything?\n\nThis cannot be undone.' CANCEL DELETE || answer=$?
+    [ "$answer" = 1 ] || return 0
+    show_progress 'Deleting MX5 AA DR.\n\nKeep the USB connected.'
     rc=0; run_trial 6 6 || rc=$?
     if [ "$rc" = 0 ]; then
-        clear_mark
         ask_two 'Deleted.\n\nThe USB keeps the installer.' OK CLOSE || :
     elif grep -qE 'run 4, then 5|reboot with 5|collector is running|install lock' "$OUT"; then
         answer=0
-        ask_two 'Not yet deleted.\n\nThe product is still live. Restart first,\nthen re-insert to finish.' LATER RESTART || answer=$?
+        ask_two 'Not yet deleted.\n\nThe product is still live. Restart first,\nthen re-insert and delete.' LATER RESTART || answer=$?
         if [ "$answer" = 1 ]; then do_restart; fi
     else
-        clear_mark
         ask_two 'Delete did not run.\n\nRead touch-log.txt on the USB.' OK CLOSE || :
     fi
 }
@@ -214,27 +199,20 @@ menu_installed() {
         1) do_save ;;
         2)
             answer=0
-            ask_three 'Manage MX5 AA DR.\n\nREINSTALL: re-enable or update.\nRESTART: restart the CMU.\nDELETE: remove it and its logs.' \
-                REINSTALL RESTART DELETE || answer=$?
+            ask_three 'Manage MX5 AA DR.\n\nREINSTALL: re-enable or update.\nRESTART: restart the CMU.\nREMOVE: uninstall (step 1 of delete).' \
+                REINSTALL RESTART REMOVE || answer=$?
             case "$answer" in
                 0) do_reinstall ;;
                 1) do_restart_confirm ;;
-                2) do_delete ;;
+                2) do_remove ;;
             esac
             ;;
         *) log_line 'dialog closed without a choice; nothing changed' ;;
     esac
 }
 
-# RESIDUE: uninstalled, files remain. If DELETE armed the marker before the
-# reboot, finish the deletion straight away (one confirm) so DELETE feels like a
-# single action. Without the marker (a plain uninstall), offer the menu.
+# RESIDUE: uninstalled, files remain. Offer the finish-delete and recovery paths.
 menu_residue() {
-    if have_mark; then
-        log_line 'residue: delete marker present; finishing deletion'
-        do_finish_delete
-        return
-    fi
     answer=0
     ask_three 'MX5 AA DR is removed; files remain.\n\nSAVE LOGS before deleting if needed.\nDELETE FILES finishes removal.' \
         'SAVE LOGS' REINSTALL 'DELETE FILES' || answer=$?
@@ -258,7 +236,6 @@ elif { [ -e "$BASE/libmx5dr.so" ] || [ -d "$BASE/logs" ]; } && [ ! -L "$BASE" ];
     menu_residue
 else
     log_line 'state: fresh'
-    clear_mark                       # self-heal a stale marker (deletion already done)
     menu_fresh
 fi
 rm -f "$OUT" 2>/dev/null || :

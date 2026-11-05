@@ -213,12 +213,6 @@ startup_verdict() {
         }
         # Menu 10 tunnel ceiling: shown only when switched off (not a GO condition).
         if (field("acc_cap_marker=")=="present") print "CAP 25 m tunnel cap OFF (menu 10)"
-        # Map constraint (BETA only): a missing database is a silent ordinary-DR
-        # fallback, so surface it even though it is not a startup GO condition.
-        if (beta) {
-            if (field("tunnel_map_db=")!="present") print "MAP no tunnel db"
-            else if (field("tunnel_map_marker=")=="present") print "MAP tunnel map OFF (menu 13)"
-        }
         # Experimental features switched ON (menus 11 and 12); not a GO condition.
         v=field("experimental_on=")
         if (v=="none") print "EXP none (11, 12 off)"
@@ -538,50 +532,6 @@ garage_toggle() {
     experimental_toggle 12 g3-garage-off 'Garage heading'
 }
 
-# Menu 13 (2026-10-22, validation/TUNNEL_MAP_CONSTRAINT_2026-10-22.md): the
-# owner switch of the map-constrained tunnel DR. ON by default inside the
-# BETA tunnel replacement; while BASE/tunnelmap-off exists (any type) the
-# worker keeps the ordinary dead-reckoned position and heading. Read once at
-# CMU start. Never touches mx5dr.conf. Shows the state first, then one numeric
-# confirmation (13 again).
-tunnelmap_toggle() {
-    marker=$BASE/tunnelmap-off
-    if [ ! -d "$BASE" ] || [ -L "$BASE" ]; then
-        echo 'Tunnel map constraint: package not installed;'
-        echo 'nothing changed.'
-        return 0
-    fi
-    if [ -d "$marker" ] && [ ! -L "$marker" ]; then
-        echo 'Tunnel map constraint: OFF (marker is a dir).'
-        echo 'Not changed here; menu 6 removes it.'
-        return 0
-    fi
-    if [ -e "$marker" ] || [ -L "$marker" ]; then state=OFF; next=ON
-    else state=ON; next=OFF; fi
-    printf '%s\n' "Tunnel map constraint now: $state" \
-        'BETA only. OFF = ordinary tunnel DR.' \
-        "Enter 13 again to switch it $next," \
-        'anything else cancels.'
-    printf 'Number, then Enter: '
-    if ! IFS= read -r confirm; then echo 'Cancelled; nothing changed.'; return 1; fi
-    if [ "$confirm" != 13 ]; then echo 'Cancelled; nothing changed.'; return 0; fi
-    if [ "$next" = OFF ]; then
-        marker_tmp=$BASE/tunnelmap-off.new.$$
-        rm -f "$marker_tmp" || fail 'Cannot stage the tunnelmap-off marker'
-        if ! printf 'off\n' > "$marker_tmp" || ! mv -f "$marker_tmp" "$marker"; then
-            rm -f "$marker_tmp" || :
-            fail 'Cannot write the tunnelmap-off marker'
-        fi
-    else
-        rm -f "$marker" || fail 'Cannot remove the tunnelmap-off marker'
-    fi
-    sync
-    echo "Tunnel map constraint set to $next."
-    echo 'Read once at CMU start: choose 5'
-    echo '(parked reboot) for it to take effect.'
-    return 0
-}
-
 # Display only: install.sh validates the same marker again before any write.
 bundle_mode() {
     marker=$HERE/bundle-default-mode
@@ -595,59 +545,43 @@ bundle_mode() {
 }
 BUNDLE_MODE=$(bundle_mode)
 case "$BUNDLE_MODE" in
-    BETA) mode_text='GPS loss: BETA LOCATION replacement.';;
-    SHADOW) mode_text='Capture only; LOCATION never replaced.';;
-    OBSERVE) mode_text='Observation only; no replacement.';;
-    *) mode_text='Invalid mode; install will refuse.';;
+    BETA) mode_text='BETA = SHADOW capture + dead-reckoned LOCATION only while GPS is lost';;
+    SHADOW) mode_text='SHADOW = capture only; LOCATION is never replaced';;
+    OBSERVE) mode_text='OBSERVE = observation only; LOCATION is never replaced';;
+    *) mode_text='invalid bundle mode; menu 1 will refuse to install';;
 esac
 # BETA installs the persistent product (every boot); others stay one-boot.
 install_text="1 Install $BUNDLE_MODE for the next boot"
+start_text='After install choose 5; keep this USB connected. After restart reopen this menu and choose 2 before switching to AA. For recovery choose 3 without reinstalling or rearming.'
 installed_text='Installation finished. Choose 5 to request a CMU reboot; ignition off/on is not a reboot check.'
 if [ "$BUNDLE_MODE" = BETA ]; then
     install_text='1 Install or re-enable BETA, every boot'
+    start_text='BETA runs on every boot once installed. After install choose 5 once, then 2 before switching to AA. 2 shows status, 3 saves logs (then 5), 4 removes BETA (then 5); after 4 and a reboot with 5, 6 deletes every file it left. 11 and 12 are experimental and OFF after every 1.'
     installed_text='Installation finished. Choose 5 to start the first BETA boot; later boots start it by themselves.'
 fi
-print_menu() (
-    # One row per item, at most 40 columns. Keep recovery numbers 0..6;
-    # old switch numbers still work directly, but are listed only under 99.
-    printf '\n'
-    if [ "$menu_page" = advanced ]; then
-        set -- "Advanced switches ($BUNDLE_MODE)" \
-            '7 VIM channel log on/off' \
-            '8 G3 log and start bearing on/off' \
-            '10 Tunnel 25 m cap on/off (BETA)' \
-            '11 Phone Bluetooth on/off' \
-            '12 Garage heading on/off'
-        [ "$BUNDLE_MODE" = BETA ] && set -- "$@" '13 Tunnel map constraint on/off (BETA)'
-        set -- "$@" '11/12 experimental; default OFF.' '0 Back'
-    else
-        set -- "Parked USB trial menu ($BUNDLE_MODE)" "$mode_text" \
-            "$install_text" \
-            '2 Check status' \
-            '3 Save logs (stops this boot)' \
-            '4 Uninstall (keeps logs)' \
-            '5 Reboot CMU' \
-            '6 Delete all (after 4, then 5)' \
-            '99 Advanced switches' \
-            '0 Exit' \
-            'Install: 1, 5, 2. Keep USB connected.' \
-            'Parked, engine RUNNING. Not ACC.'
-    fi
-    printf '%s\n' "$@"
-)
 last_rc=0
 short_menu=0
-menu_page=main
 while :; do
     if [ "$short_menu" = 1 ]; then
         short_menu=0
-        if [ "$menu_page" = advanced ]; then
-            printf '\n%s\n' '0 Back (99 shows switches again)'
-        else
-            printf '\n%s\n' '0 Exit (1-6, 99 more)'
-        fi
+        printf '\n%s\n' '0 Exit (1-8, 10-12 as listed before)'
     else
-        print_menu
+        printf '\n%s\n' 'Parked USB trial menu' \
+            "This USB installs mode $BUNDLE_MODE: $mode_text" \
+            "$install_text" \
+            '2 Check CMU reboot, current capture and retained records' \
+            '3 Finish capture and save logs plus startup diagnostics to this USB' \
+            '4 Uninstall, also recovers an interrupted install (keeps collected logs)' \
+            '5 Reboot CMU now through the original system reboot command' \
+            '6 Delete everything this package left on the CMU (run 4, then 5, first)' \
+            '7 VIM side-channel log on/off (log only)' \
+            '8 Heading (G3) log and start bearing on/off' \
+            '10 Tunnel 25 m cap on/off (BETA)' \
+            '11 Phone Bluetooth: turn on/off (experimental, default OFF)' \
+            '12 Garage heading: turn on/off (experimental, default OFF)' \
+            '0 Exit'
+        echo "$start_text"
+        echo 'Installation and CMU reboot: remain parked with the engine actually running (not ACC or engine-off ON). Do not press the engine start/stop button during these steps.'
     fi
     printf 'Number, then Enter: '
     if ! IFS= read -r choice; then exit "$last_rc"; fi
@@ -674,13 +608,7 @@ while :; do
         10) if ! acc_cap_toggle; then exit "$last_rc"; fi;;
         11) if ! bt_toggle; then exit "$last_rc"; fi;;
         12) if ! garage_toggle; then exit "$last_rc"; fi;;
-        13) if [ "$BUNDLE_MODE" != BETA ]; then
-                echo 'Menu 13 is only for the BETA bundle; nothing changed.'
-                last_rc=1
-            elif ! tunnelmap_toggle; then exit "$last_rc"; fi;;
-        99) menu_page=advanced;;
-        0) if [ "$menu_page" = advanced ]; then menu_page=main
-           else exit "$last_rc"; fi;;
+        0) exit "$last_rc";;
         *) echo 'Enter one of the listed numbers; no action taken.';;
     esac
 done

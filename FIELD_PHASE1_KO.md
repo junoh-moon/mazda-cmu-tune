@@ -28,7 +28,7 @@
 3. `Installing 1 of 3` 같은 창이 단계를 보여 줍니다. USB를 빼거나 시동을 끄지 마십시오.
 4. 끝나면 `Done. Restarting...` 뒤에 CMU가 한 번 재시작합니다.
 5. 화면이 돌아오면 1분쯤 그대로 두십시오. 이것으로 정상 부팅이 확인됩니다.
-   - USB가 꽂혀 있으면 첫 창이 다시 뜨고 `Everything is up to date.`가 나옵니다. 아무 버튼이나 눌러도 됩니다.
+   - USB가 꽂혀 있으면 첫 창이 다시 뜨고 `Everything is up to date.`가 나옵니다. 왼쪽 `MORE` → `CLOSE`로 닫으십시오. 오른쪽 `SAVE LOGS`는 기록을 저장하면서 이번 주행 동안 AA DR을 멈춥니다(재시작하면 다시 켜짐).
 6. USB를 빼고 무선 AA 동글로 Android Auto, 터치, 지도, HUD를 확인하십시오.
 
 모두 최신이면 첫 창에 `Everything is up to date.`와 `SAVE LOGS` 버튼이 나옵니다.

@@ -62,6 +62,8 @@ if [ "\${1:-}" = --check ]; then
   [ -e "$F/data_persist/mx5-aa-dr/pending" ] && { echo result=unknown:pending; exit 1; }
   # reb.tripct: AA DR stops itself once the sm files differ from its pins (during this INSTALL)
   [ -f "$F/reb.tripct" ] && [ "\$(sum)" != "\$(cat "$F/pin")" ] && { echo result=tripped:reset_reports; exit 2; }
+  # reb.guardct: the guard turns unreadable once the sm files differ from its pins
+  [ -f "$F/reb.guardct" ] && [ "\$(sum)" != "\$(cat "$F/pin")" ] && { echo result=unknown:guard; exit 1; }
   case "\$mode" in
     tripped) echo result=tripped:reset_reports; exit 2;;
     runtime) echo result=unknown:runtime_disabled; exit 1;;
@@ -168,7 +170,7 @@ calls() { cat "$F/trial.calls" 2>/dev/null | tr '\n' '|'; }
 regs() { n=$(grep -c "^R" "$F/reb.calls" 2>/dev/null); echo "${n:-0}"; }
 pin_ok() { [ "$(cat "$F/jci/sm/sm.conf" "$F/jci/sm/sm_WCP.conf" | md5sum | cut -d' ' -f1)" = "$(cat "$F/pin")" ]; }
 repin() { cat "$F/jci/sm/sm.conf" "$F/jci/sm/sm_WCP.conf" | md5sum | cut -d' ' -f1 > "$F/pin"; }
-reset() { rm -f "$F/trial.calls" "$F/trial.calls.kind" "$F/reb.calls" "$F/reb.mode" "$F/reb.fail1" "$F/tt.calls" "$F/tt.fail" "$F/tt.norestart" "$F/tt.failkey" "$F/reb.tripct" "$F/trial.fail" "$F/trial.rmfail" "$F/trial.savefail"; }
+reset() { rm -f "$F/trial.calls" "$F/trial.calls.kind" "$F/reb.calls" "$F/reb.mode" "$F/reb.fail1" "$F/tt.calls" "$F/tt.fail" "$F/tt.norestart" "$F/tt.failkey" "$F/reb.tripct" "$F/reb.guardct" "$F/trial.fail" "$F/trial.rmfail" "$F/trial.savefail"; }
 sm_is() { [ "$(m5 "$F/jci/sm/sm.conf")" = "$1" ]; }
 P1_SM=$(want /jci/sm/sm.conf)
 left() { [ ! -s "$ANS" ]; }
@@ -653,6 +655,25 @@ rm -f "$MX/installed.txt"; : > "$MX/pending"; : > "$F/trial.rmfail"; CT0=$(m5 "$
 touch_run 1 0
 check 'interrupted first install, recovery fails: trial 4 first, sm untouched' '[ "$(kinds)" = "4 |" ] && [ "$(m5 "$F/jci/sm/sm.conf")" = "$CT0" ] && ! restarted'
 rm -f "$MX/pending" "$F/trial.rmfail"; install_mx5dr "$(cat "$U/bundle-version")"; reset; repin
+
+# 32. review round 9 (codex): AA DR turns "not ready" during INSTALL: not armed without its logs
+ct_off_car; echo 1.0.9 > "$U/bundle-version"; : > "$F/reb.guardct"
+touch_run 1 0
+check 'aa dr not ready during INSTALL: no trial 1, rolled back, no restart' 'grep -q "Stopped at: AA DR (stopped_meanwhile)" "$DLOG" && [ ! -f "$F/trial.calls" ] && sm_is "$CAR_SUM" && ! restarted'
+echo "$(car_v)" > "$U/bundle-version"; reset; repin
+
+# 33. review round 9 (code-review)
+# 33a. a one-boot AA DR with a newer one on the stick: INSTALL refuses; REINSTALL saves logs, then installs
+echo 1.0.9 > "$U/bundle-version"; echo policy > "$F/reb.mode"
+touch_run 0 0
+check 'one-boot aa dr, newer on stick: INSTALL refuses, nothing ran' 'grep -q "for one boot" "$DLOG" && [ ! -f "$F/trial.calls" ]'
+echo policy > "$F/reb.mode"; touch_run 0 2 1 1
+check 'one-boot aa dr, REINSTALL: logs first, then trial 1, restarted' '[ "$(kinds)" = "3 |1 0 |" ] && restarted'
+rm -rf "$U"/logs-* "$U"/mx5dr-logs-*; echo "$(car_v)" > "$U/bundle-version"; reset; repin
+# 33b. the export before REMOVE fails: says AA DR may be paused, RESTART offered and honoured
+echo tripped > "$F/reb.mode"; : > "$F/trial.savefail"; touch_run 0 2 2 1 1
+check 'remove, export fails: "may be paused", RESTART restarts, nothing removed' 'grep -q "may be paused" "$DLOG" && [ -f "$MX/installed.txt" ] && restarted'
+rm -rf "$U"/logs-* "$U"/mx5dr-logs-*; reset; repin
 
 # 13. a second start while one runs leaves quietly; a left-over lock file does not block
 ( flock 8; sleep 30 ) 8> "$F/tmp/cmutune-touch.lock" & SPID=$!; sleep 1

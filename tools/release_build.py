@@ -113,6 +113,13 @@ def stage_third_party(payloads):
     return files
 
 
+# Published mazda-aa-dr release ZIPs (the release asset's own .sha256). A release bundles one of
+# these byte for byte, never a local rebuild: the bundled AA DR is the one its gates ran on.
+AA_DR_PUBLISHED = {
+    '1.0.6': '0b6c3c64246fd9d907a0dd2cb6af0860f8e79cbe9a90de94994298ae8a0982c7',
+}
+
+
 def tree_state():
     """What makes this checkout differ from HEAD ('' when clean): status lines, plus files whose
     index flags (assume-unchanged / skip-worktree) would hide edits from status."""
@@ -228,6 +235,11 @@ def main():
     ap.add_argument('--prev-tag', help='previous release tag (default: highest vX.Y.Z below --version)')
     ap.add_argument('--allow-dirty', action='store_true', help='development builds only')
     a = ap.parse_args()
+    # inputs from outside the repository: absolute, since a clean build runs in a separate checkout
+    for k in ('car_sm', 'rootfs', 'mx5dr_zip', 'out', 'cache'):
+        setattr(a, k, os.path.abspath(getattr(a, k)))
+    if os.sep in a.arm_cc:
+        a.arm_cc = os.path.abspath(a.arm_cc)
 
     if not RELEASE_VERSION.match(a.version):
         raise SystemExit(f'release version must be X.Y.Z: {a.version!r}')
@@ -251,19 +263,30 @@ def main():
     # minutes since 1970: 8 digits, fits car/touch.sh ver_lt (9-digit fields) and grows per build
     built_version = f'{cmutune_version}-dev.{int(__import__("time").time()) // 60}' if dirty else cmutune_version
 
+    mx5dr_sha = hashlib.sha256(open(a.mx5dr_zip, 'rb').read()).hexdigest()
+    if not dirty and mx5dr_sha not in AA_DR_PUBLISHED.values():
+        raise SystemExit(f'{a.mx5dr_zip} (sha256 {mx5dr_sha}) is not a published mazda-aa-dr release ZIP '
+                         '(AA_DR_PUBLISHED); a release bundles the published one')
     payloads = {p['name']: fetch(p, a.cache) for p in THIRD_PARTY}
     extra = stage_third_party(payloads)
 
     os.makedirs(a.out)
     zip_path = os.path.join(a.out, ZIP_NAME.format(a.version))
     with tempfile.TemporaryDirectory() as tmp:
+        # A release is built from a fresh checkout of the recorded commit, so the ZIP holds that
+        # commit's bytes whatever happens to the working tree meanwhile (an edit made and undone
+        # during the build would pass any before/after status check). Dev builds use the tree.
+        src = REPO
+        if not dirty:
+            src = os.path.join(tmp, 'src')
+            git('worktree', 'add', '--detach', src, commit)
         tree = os.path.join(tmp, 'extra')
         # the first screen's title, and where this build came from (inside the ZIP, not only the notes)
         title = a.version + ('-dev' if dirty else '')
         extra['cmutune/release.txt'] = (f'{title}\n'.encode(), 0o644)
         # this repository's license and notices travel with the code they cover
-        extra['LICENSE.txt'] = (open(os.path.join(REPO, 'LICENSE'), 'rb').read(), 0o644)
-        extra['NOTICE.md'] = (open(os.path.join(REPO, 'NOTICE.md'), 'rb').read(), 0o644)
+        extra['LICENSE.txt'] = (open(os.path.join(src, 'LICENSE'), 'rb').read(), 0o644)
+        extra['NOTICE.md'] = (open(os.path.join(src, 'NOTICE.md'), 'rb').read(), 0o644)
         cc_path = a.arm_cc if os.sep in a.arm_cc else (shutil.which(a.arm_cc) or '')
         if not os.path.isfile(cc_path):
             raise SystemExit(f'--arm-cc {a.arm_cc!r} not found')
@@ -273,7 +296,7 @@ def main():
         cc_sha = hashlib.sha256(open(cc_path, 'rb').read()).hexdigest()
         extra['cmutune/build-info.txt'] = (
             f'release={a.version}\ncommit={commit}\ndirty={"yes" if dirty else "no"}\n'
-            f'cmutune={built_version}\narm_cc={os.path.basename(a.arm_cc)} {cc} sha256={cc_sha}\n'.encode(), 0o644)
+            f'cmutune={built_version}\naa_dr_zip_sha256={mx5dr_sha}\narm_cc={os.path.basename(a.arm_cc)} {cc} sha256={cc_sha}\n'.encode(), 0o644)
         for arc, (data, mode) in extra.items():
             p = os.path.join(tree, arc)
             os.makedirs(os.path.dirname(p), exist_ok=True)
@@ -284,10 +307,14 @@ def main():
         env.pop('CMUTUNE_BUILD_VERSION', None)   # only this script decides it, never the caller's shell
         if dirty:   # the car records it below the release version, so the release replaces it later
             env['CMUTUNE_BUILD_VERSION'] = built_version
-        r = subprocess.run([sys.executable, os.path.join(REPO, 'tools/make_release_zip.py'),
-                            '--car-sm', a.car_sm, '--rootfs', a.rootfs, '--arm-cc', a.arm_cc,
-                            '--mx5dr-zip', a.mx5dr_zip, '--add-tree', tree, '--out', zip_path],
-                           capture_output=True, text=True, env=env)
+        try:
+            r = subprocess.run([sys.executable, os.path.join(src, 'tools/make_release_zip.py'),
+                                '--car-sm', a.car_sm, '--rootfs', a.rootfs, '--arm-cc', a.arm_cc,
+                                '--mx5dr-zip', a.mx5dr_zip, '--add-tree', tree, '--out', zip_path],
+                               capture_output=True, text=True, env=env, cwd=src)
+        finally:
+            if src != REPO:
+                git('worktree', 'remove', '--force', src)
     sys.stderr.write(r.stderr)
     if r.returncode:
         sys.stdout.write(r.stdout)
@@ -295,7 +322,12 @@ def main():
     m = re.search(r'^release notes: bundled mazda-aa-dr v(\S+) \(commit ([0-9a-f]+)', r.stdout, re.M)
     if not m:
         raise SystemExit('make_release_zip.py printed no bundled mazda-aa-dr line')
-    mx5dr_version, mx5dr_line = m.group(1), f'{m.group(1)} (commit {m.group(2)[:12]})'
+    mx5dr_version = m.group(1)
+    mx5dr_line = f'{mx5dr_version} (commit {m.group(2)[:12]}, ZIP sha256 {mx5dr_sha})'
+    if not dirty and AA_DR_PUBLISHED.get(mx5dr_version) != mx5dr_sha:
+        os.remove(zip_path); os.remove(zip_path + '.sha256')
+        raise SystemExit(f'bundled AA DR reports {mx5dr_version}, but its ZIP is not the published '
+                         f'{mx5dr_version}; the ZIP was deleted')
     # nothing may have changed while it was built: the provenance recorded above must still hold
     if git('rev-parse', 'HEAD').strip() != commit or tree_state() != dirty:
         os.remove(zip_path); os.remove(zip_path + '.sha256')

@@ -327,6 +327,11 @@ plan() {
             elif usb_newer; then DR_DO=update; dr="$(car_version) > $u"
             elif usb_older; then dr="$dr (USB older)"
             elif [ -n "$force" ]; then DR_DO=repair; dr="$(car_version) again"
+            fi
+            # a one-boot trial reports its policy before any stop state: replaced only after its logs
+            if [ "$DRH" = policy ] && [ "$DR_DO" != none ]; then
+                DR_STOPPED=policy
+                if [ -z "$force" ]; then DR_DO=block; BLOCK='AA DR is installed for one boot\nonly. Use MORE, TOOLS, REINSTALL\n(it saves AA DR logs first).'; fi
             fi;;
     esac
     case "$(aa_state)" in
@@ -487,7 +492,8 @@ dr_apply() {
             # a stopped one is armed again only after its records were exported in this session
             if [ "${DR_EXPORTED:-no}" != yes ]; then
                 dr_health
-                case "$DRH" in stopped|legacy) REG_WHY=stopped_meanwhile; return 1;; esac
+                # anything that cannot rule out a stop: armed only after an export in this session
+                case "$DRH" in stopped|legacy|notready|policy) REG_WHY=stopped_meanwhile; return 1;; esac
             fi
             if mx5dr_pending || { [ "$DR_DO" = recover ] && [ "${DR_RECOVERED:-no}" != yes ]; }; then   # a cut-off transaction: its menu 4 recovers it, then a clean install
                 run_trial 4 || :
@@ -591,7 +597,7 @@ do_remove() {
         case "$DRH" in stopped|legacy|notready)   # its records reach the USB before it is removed
             show_progress 'Saving AA DR logs first...'
             d=$(logs_dir) && mx5dr_export "$d" ||
-                { note 'AA DR logs could not be saved,\nso nothing was removed.'; return 0; };;
+                { export_failed 'nothing was removed'; return 0; };;
         esac
     fi
     show_progress 'Removing CMU TUNE and AA DR...'
@@ -676,6 +682,15 @@ logs_dir() {   # a new logs-<date> folder on the USB; prints its path
     mkdir -p "$d" && echo "$d"
 }
 
+# The export before REMOVE or REINSTALL failed: nothing was removed or installed, but trial 3 may
+# already have paused AA DR for this drive (it freezes capture before archiving).
+export_failed() {   # $1: what was not done
+    answer=0
+    ask_two "AA DR logs could not be saved,\nso $1.\n\nAA DR may be paused until the\nunit restarts." LATER RESTART || answer=$?
+    [ "$answer" = 1 ] && do_restart
+    return 0
+}
+
 # SAVE LOGS: CMU TUNE (menu 5) and AA DR (trial 3) into one folder logs-<date>/ on the USB.
 # AA DR's export stops it for this drive (its own rule), so a RESTART is offered after.
 do_save_all() {
@@ -746,7 +761,7 @@ do_tools() {   # return 1 = BACK to More
                # contract 1: a stopped AA DR's records reach the USB before it is armed again
                show_progress 'Saving AA DR logs first...'
                d=$(logs_dir) && mx5dr_export "$d" ||
-                   { note 'AA DR logs could not be saved,\nso AA DR was not installed again.\nNothing was changed.'; return 0; }
+                   { export_failed 'AA DR was not installed again'; return 0; }
                DR_EXPORTED=yes
            fi
            do_all reinstall;;

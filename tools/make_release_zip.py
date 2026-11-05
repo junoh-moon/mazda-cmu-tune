@@ -188,6 +188,8 @@ def main():
     ap.add_argument('--mx5dr-zip', help='verified mazda-aa-dr release ZIP (its own release gates), .sha256 beside it')
     ap.add_argument('--mx5dr-drift-ok', action='store_true',
                     help='bundle it even though aa-dr shipped inputs changed since its commit (name it in the notes)')
+    ap.add_argument('--add-tree', help='directory whose files are added as is, at their relative paths '
+                                       '(release_build.py stages third_party/ here)')
     ap.add_argument('--arm-cc', required=True, help='ARM cross compiler for the Meters daemon (see build_package.py)')
     ap.add_argument('--out', required=True)
     a = ap.parse_args()
@@ -228,6 +230,16 @@ def main():
             if n in files:
                 raise SystemExit(f'name clash with mazda-aa-dr: {n}')
             files[n] = (b, 0o644)
+    if a.add_tree:
+        for root, dirs, fs in os.walk(a.add_tree):
+            for f in fs:
+                p = os.path.join(root, f)
+                arc = os.path.relpath(p, a.add_tree).replace(os.sep, '/')
+                if arc in files:
+                    raise SystemExit(f'name clash with --add-tree: {arc}')
+                if arc.endswith('.up'):
+                    raise SystemExit(f'--add-tree carries a scanner entry: {arc}')
+                files[arc] = (open(p, 'rb').read(), 0o755 if os.access(p, os.X_OK) else 0o644)
     files[make_entry.ENTRY_NAME] = (make_entry.entry_bytes(), 0o644)
     files['CMUTUNE.ID'] = (open(os.path.join(REPO, 'car/CMUTUNE.ID'), 'rb').read(), 0o644)
     if files.get('jci-autoupdate', (b'',))[0] != b'':

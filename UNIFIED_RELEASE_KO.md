@@ -20,7 +20,17 @@
   - 내용이 바뀐 구성요소만 버전을 올립니다. 빌드는 "직전 릴리즈 대비 제품 입력이 바뀌었는데 버전이 같다"를 오류로 막습니다.
 - 앞으로 `aa-dr/vX.Y.Z` 태그는 새로 만들지 않습니다. 직전 판은 저장소 태그 `vX.Y.Z`와 그 릴리즈의 구성요소 버전 기록으로 찾습니다. 예전 태그는 기록으로 남깁니다.
 
-## 3. 빌드 (`tools/release_build.py`, 신규)
+## 3. 빌드 (`tools/release_build.py`)
+
+```sh
+python3 tools/release_build.py --version 1.1.0 \
+  --car-sm aa-dr/private-data/vehicle-logs/cmu-20261025/logs/jci/sm \
+  --rootfs private/firmware/na-74.00.324A/rootfs \
+  --arm-cc aa-dr/tools/m3-toolchain/bin/arm-cortexa9_neon-linux-gnueabi-gcc \
+  --mx5dr-zip mazda-aa-dr-v1.0.6.zip --out out/release-v1.1.0
+```
+결과: `mazda-cmu-tune-v<버전>.zip`, `.sha256`, `RELEASE_NOTES.md` 초안. 게시는 하지 않습니다.
+지금 구현된 aa-dr 경로는 "바뀌지 않음"뿐입니다(검증된 aa-dr ZIP을 그대로 넣음). aa-dr이 바뀐 릴리즈의 빌드와 게이트는 아직 구현하지 않았습니다.
 
 같은 커밋에서 한 번에 만듭니다.
 
@@ -62,7 +72,11 @@ START_KO.md                             사용 안내
 1. 사전 확인: 펌웨어, 잠금, 공간, 각 구성요소의 현재 상태와 할 일 계산. 할 일이 없으면 "이미 최신"을 띄우고 끝냅니다.
 2. **AA 터치**가 필요하면(`sm.conf`에 libpatch `LD_PRELOAD` 줄이 없을 때):
    1. cmu-tune이 켜져 있으면 먼저 원래 파일로 되돌립니다(기존 `to_original`).
-   2. oem-aa-mod 파일을 `/data_persist/oem-aa-mod/`에 넣고, `sm.conf`와 `sm_WCP.conf`의 3개 서비스에 `LD_PRELOAD`를 넣습니다. 백업하고, 실패하면 원래대로 되돌립니다.
+   2. oem-aa-mod 0.9.1 설치기(`run.sh`)가 하는 일과 같게 합니다(코드는 가져오지 않고 동작만 따름).
+      - DSO와 `libpatch.conf`를 `/data_persist/oem-aa-mod/`에 넣습니다. `aap_service`용 DSO는 `use_protocol_v1_6`이 켜져 있을 때만 넣습니다.
+      - `sm.conf`와 `sm_WCP.conf`에서 `jciAAPA`, `jcinavi`(그리고 v1.6이면 `aap_service`) 여는 줄 바로 다음에 `LD_PRELOAD` 줄을 넣습니다.
+      - `/etc/aap_system_attributes.xml`과 `_UCP.xml`을 패키지 것으로 바꿉니다.
+      - 바꾸는 파일은 모두 백업하고, 실패하면 원래대로 되돌립니다.
 3. **cmu-tune**: 꺼져 있거나 판이 다르면 적용합니다(기존 menu 1/3 경로).
 4. **aa-dr**
    - 미설치이거나 판이 낮으면: trial 1(설치). 지금 `sm.conf`로 등록까지 됩니다.

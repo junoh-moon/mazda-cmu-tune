@@ -675,6 +675,12 @@ echo tripped > "$F/reb.mode"; : > "$F/trial.savefail"; touch_run 0 2 2 1 1
 check 'remove, export fails: "may be paused", RESTART restarts, nothing removed' 'grep -q "may be paused" "$DLOG" && [ -f "$MX/installed.txt" ] && restarted'
 rm -rf "$U"/logs-* "$U"/mx5dr-logs-*; reset; repin
 
+# 34. review round 10 (codex): REINSTALL saved the logs (AA DR paused), then a step failed:
+#     the failure screen says so and a RESTART is offered
+echo tripped > "$F/reb.mode"; : > "$F/trial.fail"; touch_run 0 2 1 1 0 1
+check 'reinstall, export ok then trial 1 fails: "paused" shown, RESTART restarts' '[ "$(kinds)" = "3 |1 0 |" ] && grep -q "Stopped at: AA DR" "$DLOG" && grep -q "AA DR is paused since its logs" "$DLOG" && restarted'
+rm -rf "$U"/logs-* "$U"/mx5dr-logs-*; reset; touch_run 1; reset; repin
+
 # 13. a second start while one runs leaves quietly; a left-over lock file does not block
 ( flock 8; sleep 30 ) 8> "$F/tmp/cmutune-touch.lock" & SPID=$!; sleep 1
 touch_run 1

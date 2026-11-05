@@ -466,8 +466,15 @@ step_fail() {
     [ -z "$DR_NOTE" ] || what="$what\n$DR_NOTE"
     [ "$mixed" = no ] || what="$what\nCMU TUNE files are mixed: use FIX."
     answer=0
-    ask_two "Stopped at: $(lbl "$1") ($2)\n\n$what\nThe unit was not restarted.\nLogs: cmutune-touch-log.txt" CLOSE 'SAVE LOGS' || answer=$?
+    paused=
+    [ "${DR_EXPORTED:-no}" != yes ] || paused='AA DR is paused since its logs were\nsaved; a restart turns it back on.\n'
+    ask_two "Stopped at: $(lbl "$1") ($2)\n\n$what\n${paused}The unit was not restarted.\nLogs: cmutune-touch-log.txt" CLOSE 'SAVE LOGS' || answer=$?
     [ "$answer" = 1 ] && do_save_all
+    if [ -n "$paused" ] && [ "$mixed" = no ] && [ "$RESTARTED" = 0 ]; then
+        answer=0
+        ask_two 'AA DR is paused for this drive.\nRestart now to turn it back on?' LATER RESTART || answer=$?
+        [ "$answer" = 1 ] && do_restart
+    fi
     [ "$mixed" = no ] || do_fix
 }
 

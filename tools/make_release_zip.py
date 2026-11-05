@@ -24,7 +24,7 @@ The recipes quote short anchor lines of Mazda/JCI files: attach the ZIP only to 
 release until that is decided otherwise.
 Usage: make_release_zip.py --car-sm DIR --rootfs DIR [--mx5dr-zip Z] --out cmutune-vX.Y.Z.zip
 """
-import argparse, hashlib, json, os, re, subprocess, sys, tempfile, zipfile
+import argparse, hashlib, io, json, os, re, subprocess, sys, tempfile, zipfile
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(REPO, 'tools'))
@@ -102,7 +102,7 @@ def mx5dr_members(path):
     if sha256(data) != want:
         raise SystemExit(f'{path}: sha256 does not match {side}')
     out = {}
-    with zipfile.ZipFile(path) as z:
+    with zipfile.ZipFile(io.BytesIO(data)) as z:   # the bytes just checked, not the path again
         for n in z.namelist():
             if not n.endswith('/'):
                 out[n] = z.read(n)

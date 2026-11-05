@@ -12,7 +12,7 @@ aa-dr: only the "unchanged" path exists. The bundled aa-dr ZIP must be the verif
 of exactly the aa-dr in this tree (make_release_zip.py refuses any drift). Building and gating a
 changed aa-dr in this flow is not implemented yet; until then release aa-dr first.
 """
-import argparse, hashlib, io, os, re, shutil, subprocess, sys, tempfile, urllib.request, zipfile
+import argparse, atexit, hashlib, io, os, re, shutil, subprocess, sys, tempfile, urllib.request, zipfile
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(REPO, 'tools'))
@@ -263,7 +263,14 @@ def main():
     # minutes since 1970: 8 digits, fits car/touch.sh ver_lt (9-digit fields) and grows per build
     built_version = f'{cmutune_version}-dev.{int(__import__("time").time()) // 60}' if dirty else cmutune_version
 
-    mx5dr_sha = hashlib.sha256(open(a.mx5dr_zip, 'rb').read()).hexdigest()
+    # the AA DR ZIP is read once into a private copy: what is checked here is what gets packed
+    held = tempfile.mkdtemp(prefix='cmutune-aadr-')
+    atexit.register(shutil.rmtree, held, True)
+    data = open(a.mx5dr_zip, 'rb').read()
+    side = open(a.mx5dr_zip + '.sha256', 'rb').read()
+    a.mx5dr_zip = os.path.join(held, os.path.basename(a.mx5dr_zip))
+    open(a.mx5dr_zip, 'wb').write(data); open(a.mx5dr_zip + '.sha256', 'wb').write(side)
+    mx5dr_sha = hashlib.sha256(data).hexdigest()
     if not dirty and mx5dr_sha not in AA_DR_PUBLISHED.values():
         raise SystemExit(f'{a.mx5dr_zip} (sha256 {mx5dr_sha}) is not a published mazda-aa-dr release ZIP '
                          '(AA_DR_PUBLISHED); a release bundles the published one')
@@ -319,10 +326,14 @@ def main():
     if r.returncode:
         sys.stdout.write(r.stdout)
         raise SystemExit(f'make_release_zip.py failed ({r.returncode})')
-    m = re.search(r'^release notes: bundled mazda-aa-dr v(\S+) \(commit ([0-9a-f]+)', r.stdout, re.M)
+    m = re.search(r'^release notes: bundled mazda-aa-dr v(\S+) \(commit ([0-9a-f]+).*sha256 ([0-9a-f]{64})$',
+                  r.stdout, re.M)
     if not m:
         raise SystemExit('make_release_zip.py printed no bundled mazda-aa-dr line')
     mx5dr_version = m.group(1)
+    if m.group(3) != mx5dr_sha:   # the child packed other bytes than the ones checked above
+        os.remove(zip_path); os.remove(zip_path + '.sha256')
+        raise SystemExit(f'make_release_zip.py bundled AA DR sha256 {m.group(3)}, not {mx5dr_sha}; the ZIP was deleted')
     mx5dr_line = f'{mx5dr_version} (commit {m.group(2)[:12]}, ZIP sha256 {mx5dr_sha})'
     if not dirty and AA_DR_PUBLISHED.get(mx5dr_version) != mx5dr_sha:
         os.remove(zip_path); os.remove(zip_path + '.sha256')

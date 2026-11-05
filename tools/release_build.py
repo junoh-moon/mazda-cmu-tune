@@ -140,20 +140,20 @@ def previous_tag(version):
     return 'v' + max(lower, key=key) if lower else None
 
 
-def aadr_changes(base):
+def aadr_changes(base, head='HEAD'):
     """aa-dr part of the notes, judged by the shipped inputs, not by the commit list: a range
     can hold commits that a later revert cancelled (the unreleased candidates before v1.1.0)."""
     shipped = list(mrz.MX5DR_SHIPPED)
-    if not git('diff', '--name-only', base, 'HEAD', '--', *shipped).strip():
-        other = len(git('log', '--no-merges', '--format=%h', f'{base}..HEAD', '--', 'aa-dr').split())
+    if not git('diff', '--name-only', base, head, '--', *shipped).strip():
+        other = len(git('log', '--no-merges', '--format=%h', f'{base}..{head}', '--', 'aa-dr').split())
         return (f'- No product change: the shipped AA DR inputs are identical to {base}.\n'
                 f'- Repository-only commits under aa-dr/ (docs, tests, tooling): {other}')
-    return changes(base, shipped)
+    return changes(base, shipped, head=head)
 
 
-def changes(prev, paths, exclude=()):
+def changes(prev, paths, exclude=(), head='HEAD'):
     spec = [*paths, *(f':(exclude){e}' for e in exclude)]
-    out = git('log', '--no-merges', '--format=- %s (%h)', f'{prev}..HEAD', '--', *spec).strip()
+    out = git('log', '--no-merges', '--format=- %s (%h)', f'{prev}..{head}', '--', *spec).strip()
     return out or '- no changes'
 
 
@@ -204,10 +204,10 @@ Built from commit `{commit}`{' **with uncommitted changes (development build, no
 ## Changes since {prev}
 
 ### CMU TUNE
-{changes(prev, ['.'], exclude=['aa-dr'])}
+{changes(prev, ['.'], exclude=['aa-dr'], head=commit)}
 
 ### AA DR (since {base})
-{aadr_changes(base)}
+{aadr_changes(base, commit)}
 
 ## Gates
 TODO: fill in from the gate run (UNIFIED_RELEASE_KO.md section 7).

@@ -363,9 +363,9 @@ touch_run 0 0
 check 'stopped aa dr, newer on the stick: screen C, not updated' 'grep -q "not running normally" "$DLOG" && [ ! -f "$F/trial.calls" ] && [ "$(car_v)" != 1.0.9 ]'
 reset
 # 17b. REINSTALL of a stopped AA DR when its logs cannot be saved: nothing changes
-echo tripped > "$F/reb.mode"; : > "$F/trial.savefail"
+echo tripped > "$F/reb.mode"; : > "$F/trial.savefail"; SM17=$(m5 "$F/jci/sm/sm.conf")
 touch_run 0 2 1 1
-check 'stopped aa dr, logs not saved: not installed again, nothing changed' 'grep -q "logs_not_saved" "$DLOG" && [ "$(kinds)" = "3 |" ] && [ "$(car_v)" != 1.0.9 ] && ! restarted'
+check 'stopped aa dr, logs not saved: not installed again, nothing changed' 'grep -q "logs_not_saved" "$DLOG" && grep -q "Nothing was changed" "$DLOG" && [ "$(kinds)" = "3 |" ] && [ "$(m5 "$F/jci/sm/sm.conf")" = "$SM17" ] && [ "$(car_v)" != 1.0.9 ] && ! restarted'
 rm -rf "$U"/logs-* "$U"/mx5dr-logs-*; echo "$(car_v)" > "$U/bundle-version"; reset
 # 17c. an installed AA DR whose check says "pending" (marker or not): treated as stopped, since a stop
 #      cannot be ruled out: INSTALL refuses; REINSTALL saves its logs, then recovers (4) and installs (1)

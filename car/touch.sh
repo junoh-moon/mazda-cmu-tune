@@ -431,7 +431,7 @@ step_fail() {
     else what="Changed from before:\n${CHANGED}These start with the next restart."; fi
     [ -z "$DR_NOTE" ] || what="$what\n$DR_NOTE"
     [ "$mixed" = no ] || what="$what\nCMU TUNE files are mixed: use FIX."
-    [ "${DR_EXPORTED:-no}" != yes ] || what="$what\nAA DR logs were saved, which pauses\nit until a restart (REINSTALL if it\nhad stopped)."
+    [ "${DR_EXPORTED:-no}" != yes ] || ! mx5dr_installed || what="$what\nAA DR logs were saved, which pauses\nit until a restart (REINSTALL if it\nhad stopped)."
     answer=0
     ask_two "Stopped at: $(lbl "$1") ($2)\n\n$what\nThe unit was not restarted.\nLogs: cmutune-touch-log.txt" CLOSE 'SAVE LOGS' || answer=$?
     [ "$answer" = 1 ] && do_save_all
@@ -448,6 +448,15 @@ ct_apply() {
     ok3=no; run_menu 3 && menu_said 'Phase 1 on' && ok3=yes
     [ "$(state 'phase1    :')" = on ] && [ "$ok3" = yes ]
 }
+# Contract 1: an AA DR that cannot rule out a stop has its logs saved before it is armed again.
+# Once per session; sets DRH (dr_health) for the caller.
+dr_save_first() {
+    dr_health
+    [ "$DRH" = unknown ] && [ "${DR_EXPORTED:-no}" != yes ] || return 0
+    show_progress 'Saving AA DR logs first...'
+    d=$(logs_dir) && mx5dr_export "$d" || return 1
+    DR_EXPORTED=yes
+}
 # AA DR follows the sm files now in place: installed or updated from the stick (trial 1, which
 # registers the current files), or just registered again. Success is judged by the contract
 # (installed.txt version= and rebaseline.sh --check), not by trial's wording.
@@ -455,14 +464,9 @@ dr_apply() {
     REG_WHY=
     case "$DR_DO" in
         add|update|repair) REG_TOUCHED=1
-            # contract 1, at the last moment before it is armed (it can stop itself at any time, also
-            # during this INSTALL): one that cannot rule out a stop has its logs saved first
-            dr_health
-            if [ "$DRH" = unknown ] && [ "${DR_EXPORTED:-no}" != yes ]; then
-                show_progress 'Saving AA DR logs first...'
-                d=$(logs_dir) && mx5dr_export "$d" || { REG_WHY=logs_not_saved; return 1; }
-                DR_EXPORTED=yes
-            fi
+            # contract 1, again at the last moment before it is armed (it can stop itself at any
+            # time, also during this INSTALL)
+            dr_save_first || { REG_WHY=logs_not_saved; return 1; }
             if mx5dr_pending || [ "$DRH_WHY" = interrupted ]; then   # a cut-off transaction: its menu 4 first
                 run_trial 4 || :
                 if mx5dr_pending; then REG_WHY=recovery_failed; return 1; fi
@@ -489,6 +493,8 @@ do_all() {   # $1 = reinstall (TOOLS) or empty (INSTALL)
     DONE_LIST=; STEP_N=0; CT_RAN=no; AT_RAN=no
     ct_was=$p1   # to_original below sets p1; this keeps what the car had when INSTALL was pressed
     snap > "$OUT.snap0"; log_block 'install: start' "$OUT.snap0"   # what every failure is compared with
+    # REINSTALL of an AA DR that is not running normally: its logs first, before anything changes
+    case "$DR_DO" in update|repair) dr_save_first || { step_fail AA_DR logs_not_saved; return 0; };; esac
     STEPS=
     [ "$AT_DO" = add ] && STEPS="$STEPS AA_TOUCH"
     case "$CT_DO" in add|update) STEPS="$STEPS CMU_TUNE";; *) [ "$AT_DO" = add ] && [ "$ct_was" = on ] && STEPS="$STEPS CMU_TUNE";; esac

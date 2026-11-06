@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""End-to-end emulation of the owner's car for the v1.1.0 release ZIP.
+"""End-to-end emulation of the owner's car for a unified release ZIP (v1.1.0 or later).
 
 Car side runs exactly as shipped: the release ZIP's files, the CMU's own BusyBox 1.19 (ash, awk,
 sed, md5sum ... every applet) and openssl under qemu-arm, the real mazda-aa-dr scripts (trial,
@@ -23,7 +23,11 @@ Stand-ins (things a PC cannot run as on the car), each said in the report:
 
 Manual pre-release check (about 15 minutes; RELEASE_KO.md step 6). Needs the private inputs
 under private/ and aa-dr/private-data/ (not in Git); without them it says SKIP and exits 0.
-Usage: python3 tests/e2e_release_test.py <release ZIP> <previous release ZIP the car has> [work dir]
+The car's history is one or more previous release ZIPs, installed in order (comma-separated). It
+must start with v0.7.7: the export's AA DR predates 1.0.4, which a unified release refuses. After
+v0.7.7 alone the car has the stock LVDS-only touch-while-driving state, so TouchTune runs during
+INSTALL; after a unified release (e.g. v0.7.7,v1.1.0 as on the owner's car) it is already on.
+Usage: python3 tests/e2e_release_test.py <release ZIP> <previous ZIP>[,<previous ZIP>...] [work dir]
 """
 import hashlib, os, shutil, subprocess, sys, tempfile, time, zipfile
 from pathlib import Path
@@ -31,8 +35,14 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parents[1]
 if len(sys.argv) not in (3, 4):
     sys.exit(__doc__.strip().splitlines()[-1])
-REL_ZIP = Path(sys.argv[1]).resolve()          # e.g. out/release-v1.1.0/mazda-cmu-tune-v1.1.0.zip
-OLD_ZIP = Path(sys.argv[2]).resolve()          # e.g. the published cmutune-v0.7.7.zip
+REL_ZIP = Path(sys.argv[1]).resolve()          # e.g. out/release-v1.1.1/mazda-cmu-tune-v1.1.1.zip
+OLD_ZIPS = [Path(z).resolve() for z in sys.argv[2].split(',')]   # e.g. cmutune-v0.7.7.zip,mazda-cmu-tune-v1.1.0.zip
+def zip_version(z):
+    with zipfile.ZipFile(z) as f:
+        unified = 'cmutune/release.txt' in f.namelist()
+        return f.read('cmutune/version.txt').decode().split()[0], unified
+NEW, _ = zip_version(REL_ZIP)
+OLD, OLD_UNIFIED = zip_version(OLD_ZIPS[-1])
 WORK = Path(sys.argv[3] if len(sys.argv) == 4 else tempfile.mkdtemp(prefix='cmutune-e2e-')).resolve()
 ROOTFS = REPO / 'private/firmware/na-74.00.324A/rootfs'
 EXPORT = REPO / 'aa-dr/private-data/vehicle-logs/cmu-20261025/logs'
@@ -234,44 +244,49 @@ SM0 = md5(F / 'jci/sm/sm.conf')
 check('start: car has AA DR without version= (the 2026-10-25 export)', 'version=' not in installed())
 boot(enable=False)
 
-# ---------------------------------------------------------------- history: v0.7.7 as the owner installed it
-put_usb(OLD_ZIP)
-r, d, rb = run_touch(1, 1, 1, 1, 1, 0, 0, label='v077-install')
-print(f'     reboots: {rb.strip()!r}; CMU TUNE {ct_version()!r}; AA DR {installed().splitlines()[-1:]}', flush=True)
-boot(enable=False)
-check('v0.7.7 put CMU TUNE 0.7.7 on the car', ct_version() == '0.7.7', ct_version())
-check('v0.7.7 put AA DR 1.0.6 on the car', 'version=1.0.6' in installed(), installed())
-rc, res = rebaseline_check()
-check('after v0.7.7 and a restart: AA DR follows the files (check = match)', (rc, res) == (0, 'result=match'), f'{rc} {res}')
-SM_077 = md5(F / 'jci/sm/sm.conf')
+# ---------------------------------------------------------------- history: the previous releases as the owner installed them
+for z in OLD_ZIPS:
+    v, unified = zip_version(z)
+    put_usb(z)
+    r, d, rb = run_touch(*((1,) if unified else (1, 1, 1, 1, 1, 0, 0)), label=f'v{v}-install')
+    print(f'     reboots: {rb.strip()!r}; CMU TUNE {ct_version()!r}; AA DR {installed().splitlines()[-1:]}', flush=True)
+    boot(enable=False)
+    check(f'v{v} put CMU TUNE {v} on the car', ct_version() == v, ct_version())
+    check(f'v{v} put AA DR 1.0.6 on the car', 'version=1.0.6' in installed(), installed())
+    rc, res = rebaseline_check()
+    check(f'after v{v} and a restart: AA DR follows the files (check = match)', (rc, res) == (0, 'result=match'), f'{rc} {res}')
+SM_OLD = md5(F / 'jci/sm/sm.conf')
+DT_BEFORE = 'MZD_TOUCH_WHILE_DRIVING' in cj.read_text()   # a unified release already ran TouchTune
+check(f'v{OLD}: DRIVE TOUCH ' + ('on (TouchTune ran)' if OLD_UNIFIED else 'LVDS only'), DT_BEFORE == OLD_UNIFIED)
 
-# ---------------------------------------------------------------- v1.1.0
+# ---------------------------------------------------------------- the new release
 put_usb(REL_ZIP)
-r, d, rb = run_touch(0, 0, label='v110-first-screen-more-close')
-check('v1.1.0 first screen: CMU TUNE 0.7.7 > 1.1.0 UPDATE', 'CMU TUNE     0.7.7 > 1.1.0' in d and 'UPDATE' in d, d)
-check('v1.1.0 first screen: AA DR 1.0.6 OK', 'AA DR        1.0.6' in d, d)
-check('v1.1.0 first screen: AA TOUCH installed OK, DRIVE TOUCH not set ADD (LVDS only)', 'AA TOUCH     installed' in d
-      and 'DRIVE TOUCH  not set' in d, d)
-check('MORE, CLOSE changes nothing', md5(F / 'jci/sm/sm.conf') == SM_077 and not rb.strip())
+r, d, rb = run_touch(0, 0, label=f'v{NEW}-first-screen-more-close')
+check(f'v{NEW} first screen: CMU TUNE {OLD} > {NEW} UPDATE', f'CMU TUNE     {OLD} > {NEW}' in d and 'UPDATE' in d, d)
+check(f'v{NEW} first screen: AA DR 1.0.6 OK', 'AA DR        1.0.6' in d, d)
+dt = 'DRIVE TOUCH  set' if DT_BEFORE else 'DRIVE TOUCH  not set'
+check(f'v{NEW} first screen: AA TOUCH installed OK, {dt.split("  ")[1]}', 'AA TOUCH     installed' in d and dt in d, d)
+check('MORE, CLOSE changes nothing', md5(F / 'jci/sm/sm.conf') == SM_OLD and not rb.strip())
 
-r, d, rb = run_touch(1, label='v110-install')
+r, d, rb = run_touch(1, label=f'v{NEW}-install')
 check('INSTALL: no failure screen', 'Stopped at' not in d and 'Cannot install' not in d, d)
-check('INSTALL: CMU TUNE 1.1.0', ct_version() == '1.1.0', ct_version())
+check(f'INSTALL: CMU TUNE {NEW}', ct_version() == NEW, ct_version())
 check('INSTALL: exactly one SafeReboot request', rb.count('SafeReboot') == 1, rb)
 rc, res = rebaseline_check()
 check('INSTALL: AA DR follows the new files (check = match)', (rc, res) == (0, 'result=match'), f'{rc} {res}')
 check('INSTALL: AA TOUCH lines still in sm.conf', (F / 'jci/sm/sm.conf').read_text().count('/data_persist/oem-aa-mod/') == 3)
-check('INSTALL: TouchTune ran (its own log on the stick)', (USB / 'third_party/touchtune/touchtune.log').exists())
+check('INSTALL: TouchTune ' + ('not run (already on)' if DT_BEFORE else 'ran (its own log on the stick)'),
+      (USB / 'third_party/touchtune/touchtune.log').exists() != DT_BEFORE)
 check('INSTALL: DRIVE TOUCH on (Common.js patched, BCM and LVDS keys disable)',
       'MZD_TOUCH_WHILE_DRIVING' in cj.read_text() and (nv / 'keys/bus_bcm_speed_restriction').read_text().strip() == 'disable'
       and (nv / 'keys/lvds_speed_restriction').read_text().strip() == 'disable', cj.read_text().count('MZD_TOUCH'))
-check('INSTALL: TouchTune kept its backup on the persistent partition', any((F / 'data/touchtune/backups').glob('**/Common.js')))
+check('TouchTune kept its backup on the persistent partition', any((F / 'data/touchtune/backups').glob('**/Common.js')))
 check('INSTALL: root read-only again', ' / ext3 ro' in (proc / 'self/mounts').read_text(), (proc / 'self/mounts').read_text())
 boot(enable=False)
 rc, res = rebaseline_check()
 check('after the restart: AA DR still matches', (rc, res) == (0, 'result=match'), f'{rc} {res}')
 
-r, d, rb = run_touch(1, 0, label='v110-again-save-logs')
+r, d, rb = run_touch(1, 0, label=f'v{NEW}-again-save-logs')
 check('second run: Everything is up to date', 'Everything is up to date' in d, d)
 logs = sorted(USB.glob('logs-*'))
 check('SAVE LOGS: one logs folder with cmu-tune/ and aa-dr/', len(logs) == 1 and (logs[0] / 'cmu-tune').is_dir()
@@ -284,14 +299,14 @@ if logs:
     check('SAVE LOGS: AA DR archive matches its .sha256', ok)
 boot(enable=False)
 
-r, d, rb = run_touch(0, 2, 1, 1, label='v110-reinstall')
+r, d, rb = run_touch(0, 2, 1, 1, label=f'v{NEW}-reinstall')
 check('REINSTALL: no failure screen', 'Stopped at' not in d and 'Cannot install' not in d, d)
 check('REINSTALL: one SafeReboot request', rb.count('SafeReboot') == 1, rb)
 boot(enable=False)
 rc, res = rebaseline_check()
 check('REINSTALL: AA DR matches after the restart', (rc, res) == (0, 'result=match'), f'{rc} {res}')
 
-r, d, rb = run_touch(0, 2, 2, 1, label='v110-remove')
+r, d, rb = run_touch(0, 2, 2, 1, label=f'v{NEW}-remove')
 check('REMOVE: no failure screen', 'did not finish' not in d and 'could not' not in d, d)
 check('REMOVE: CMU TUNE off (sm.conf back to the files before CMU TUNE)', md5(F / 'jci/sm/sm.conf') == SM0,
       f'{md5(F / "jci/sm/sm.conf")} vs {SM0}')
@@ -302,9 +317,9 @@ check('REMOVE: AA TOUCH and DRIVE TOUCH stay', (F / 'jci/sm/sm.conf').read_text(
 check('REMOVE: one SafeReboot request', rb.count('SafeReboot') == 1, rb)
 boot(enable=False)
 
-r, d, rb = run_touch(1, label='v110-install-after-remove')
+r, d, rb = run_touch(1, label=f'v{NEW}-install-after-remove')
 check('INSTALL after REMOVE: no failure screen', 'Stopped at' not in d and 'Cannot install' not in d, d)
-check('INSTALL after REMOVE: CMU TUNE 1.1.0 and AA DR 1.0.6', ct_version() == '1.1.0' and 'version=1.0.6' in installed())
+check(f'INSTALL after REMOVE: CMU TUNE {NEW} and AA DR 1.0.6', ct_version() == NEW and 'version=1.0.6' in installed())
 boot(enable=False)
 rc, res = rebaseline_check()
 check('INSTALL after REMOVE: AA DR matches after the restart', (rc, res) == (0, 'result=match'), f'{rc} {res}')

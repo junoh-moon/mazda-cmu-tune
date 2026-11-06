@@ -69,6 +69,9 @@ stage() {
         [ ! -f "$TT/$f" ] || cp "$TT/$f" "$W/$f" || { echo "FAIL: cannot stage $f"; return 1; }
     done
     cp "$TT/LAUNCHER.bin" "$W/$name" || { echo 'FAIL: cannot stage the TouchTune entry'; return 1; }
+    # TouchTune logs next to itself; its own restart can come before we copy anything back, so
+    # the staged log is a link to the stick's (written as it goes)
+    ln -sf "$TT/touchtune.log" "$W/touchtune.log" || { echo 'FAIL: cannot link the TouchTune log'; return 1; }
 }
 
 case "${1:-}" in
@@ -84,7 +87,6 @@ case "${1:-}" in
         entry_sha=$(sha "$COMMON"); entry_bus=$(key bus_bcm_speed_restriction); entry_lvds=$(key lvds_speed_restriction)
         lock_mounts
         tt_rc=0; sh "$W/install-patches.sh" touch-while-driving || tt_rc=$?   # not rc: finish_mounts sets rc
-        cp "$W/touchtune.log" "$TT/touchtune.log" 2>/dev/null || :
         finish_mounts || :
         st=$(dt_status)
         echo "TouchTune exit $tt_rc, drive touch $st (log: third_party/touchtune/touchtune.log)"

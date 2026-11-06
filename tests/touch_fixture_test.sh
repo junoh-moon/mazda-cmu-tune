@@ -190,7 +190,7 @@ STOCK_SM=$ROOTFS/jci/sm; CAR_SUM=$(m5 "$CAR_SM/sm.conf")
 
 # 1. first screen A (the car as it is: AA touch on, LVDS only, CMU TUNE off, AA DR current)
 touch_run 0 0
-check 'screen A: one row per part with what INSTALL does' 'grep -q "MAZDA CMU TUNE" "$DLOG" && grep -qE "CMU TUNE +not installed > [0-9.]+ +ADD" "$DLOG" && grep -qE "AA DR +1\.0\.4 +OK" "$DLOG" && grep -qE "AA TOUCH +installed +OK" "$DLOG" && grep -qE "DRIVE TOUCH +not set +ADD" "$DLOG" && grep -q "INSTALL does the marked items" "$DLOG"'
+check 'screen A: one row per part with what INSTALL does' 'grep -qE "CMU TUNE +not installed > [0-9.]+ +ADD" "$DLOG" && grep -qE "AA DR +1\.0\.4 +OK" "$DLOG" && grep -qE "AA TOUCH +installed +OK" "$DLOG" && grep -qE "DRIVE TOUCH +not set +ADD" "$DLOG" && grep -q "INSTALL: marked items" "$DLOG"'
 check 'screen A: MORE, CLOSE changes nothing' 'sm_is "$CAR_SUM" && ! prof_on && [ ! -f "$F/tt.calls" ] && ! restarted && left'
 touch_run
 check 'dialog closed: nothing changed' 'sm_is "$CAR_SUM" && grep -q NO_ANSWER "$DLOG"'
@@ -211,7 +211,7 @@ touch_run 1 0
 check 'screen B: up to date, SAVE LOGS offered' 'grep -q "Everything is up to date" "$DLOG" && grep -qE "DRIVE TOUCH +set +OK" "$DLOG"'
 LD=$(ls -d "$U"/logs-* 2>/dev/null | tail -n 1)
 check 'save: one folder with cmu-tune and aa-dr' '[ -n "$LD" ] && [ -d "$LD/cmu-tune" ] && [ -f "$LD/aa-dr/mx5dr-logs-x0.tar.gz" ] && [ -f "$LD/aa-dr/mx5dr-logs-x0.tar.gz.sha256" ]'
-check 'save: AA DR stop told, LATER does not restart' 'grep -q "AA DR is paused for this drive" "$DLOG" && ! restarted && left'
+check 'save: AA DR stop told, LATER does not restart' 'grep -q "AA DR paused until a restart" "$DLOG" && ! restarted && left'
 touch_run 1 1
 check 'save: RESTART restarts' 'restarted && [ "$(ls -d "$U"/logs-* | wc -l)" = 2 ]'
 rm -rf "$U"/logs-*; reset
@@ -392,7 +392,7 @@ touch_run 1; reset   # AA TOUCH added for the next checks
 # 17e. TouchTune changes a key and cannot put it back: not called undone
 dt_off; : > "$F/tt.failkey"
 touch_run 1 0
-check 'touchtune leaves a key changed: the screen shows the changed key' 'grep -q "Stopped at: DRIVE TOUCH" "$DLOG" && grep -q "DRIVE TOUCH: off Common.js=stock bus=enable" "$DLOG" && ! grep -q "Nothing was changed" "$DLOG"'
+check 'touchtune leaves a key changed: the screen shows the changed key' 'grep -q "Stopped at: DRIVE TOUCH" "$DLOG" && grep -q "Changed: DRIVE TOUCH" "$DLOG" && grep -q "DRIVE TOUCH: off Common.js=stock bus=enable" "$LOG_U"'
 reset; dt_on
 
 # 18. findings of review round 2 (code-review)
@@ -428,7 +428,7 @@ rm -f "$F/reb.mode"; repin; reset
 touch_run 1; reset
 mv "$U/trial" "$F/trial.away"
 touch_run 0 2 2 1
-check 'remove, no AA DR on the stick: told AA DR stays' 'grep -q "AA DR is not on this USB" "$DLOG" && [ -f "$MX/installed.txt" ] && ! prof_on && restarted'
+check 'remove, no AA DR on the stick: told AA DR stays' 'grep -q "AA DR stays (not on this USB)" "$DLOG" && [ -f "$MX/installed.txt" ] && ! prof_on && restarted'
 mv "$F/trial.away" "$U/trial"; reset
 
 # 19. review round 3 (codex): AA DR not ready (e.g. pending) with a newer AA DR on the stick: blocked
@@ -463,7 +463,7 @@ rm -f "$F/proc/mounts" "$F/tt.hook"; reset; dt_on
 # finished automatic rollback: tidied up behind one notice
 printf '4\n0\n' | $SHELL_BIN "$U/cmutune/menu" >/dev/null 2>&1; echo reason=test > "$RB/rollback-6.txt"
 touch_run
-check 'automatic rollback: one notice, record archived, profiler off, AA DR follows, no restart' 'grep -q "removed automatically" "$DLOG" && [ ! -f "$RB/rollback-6.txt" ] && ! prof_on && pin_ok && ! restarted'
+check 'automatic rollback: one notice, record archived, profiler off, AA DR follows, no restart' 'grep -q "CMU TUNE removed itself" "$DLOG" && [ ! -f "$RB/rollback-6.txt" ] && ! prof_on && pin_ok && ! restarted'
 rm -rf "$U/cmutune-logs"; reset
 # rollback record while still installed (unfinished rollback): FIX puts originals back and restarts
 touch_run 1; reset; echo result=incomplete > "$RB/rollback-7.txt"
@@ -489,7 +489,7 @@ reset; repin
 # 21b. AA DR fails after a CMU TUNE UPDATE: CMU TUNE comes back at the stick's version, said so
 echo 0.0.1 > "$F/data_persist/cmu-tune/installed-version"; echo 9.9.9 > "$U/bundle-version"; : > "$F/trial.fail"
 touch_run 1 0
-check 'aa dr fails after a cmu tune update: the screen shows CMU TUNE at the new version' 'grep -q "CMU TUNE: on 0.0.1, profiler on > on $(cat "$U/cmutune/version.txt"), profiler on" "$DLOG" && pin_ok && ! restarted'
+check 'aa dr fails after a cmu tune update: the screen shows CMU TUNE at the new version' 'grep -q "Changed: CMU TUNE" "$DLOG" && grep -q "CMU TUNE: on 0.0.1, profiler on > on $(cat "$U/cmutune/version.txt"), profiler on" "$LOG_U" && pin_ok && ! restarted'
 echo "$(car_v)" > "$U/bundle-version"; reset
 
 # 22. review round 3 (codex): an AA DR install cut off before installed.txt (pending marker left)
@@ -525,7 +525,7 @@ rm -rf "$F/trial4.hook" "$U"/logs-* "$U"/mx5dr-logs-*; reset; repin
 # 23c. REMOVE from a stick whose AA DR is older than the car's: AA DR is left alone, said so
 echo 0.0.1 > "$U/bundle-version"
 touch_run 0 2 2 1
-check 'remove, older AA DR on the stick: not uninstalled, told' 'grep -q "newer than" "$DLOG" && [ -f "$MX/installed.txt" ] && [ ! -f "$F/trial.calls" ] && restarted'
+check 'remove, older AA DR on the stick: not uninstalled, told' 'grep -q "AA DR stays (car has" "$DLOG" && [ -f "$MX/installed.txt" ] && [ ! -f "$F/trial.calls" ] && restarted'
 echo "$(car_v)" > "$U/bundle-version"; reset; touch_run 1; reset
 # 23d. AA DR not ready and this stick cannot repair it: the screen says what is needed (no loop)
 echo notenabled > "$F/reb.mode"; echo 0.0.1 > "$U/bundle-version"
@@ -539,7 +539,7 @@ cp "$F/Common.patched.js" "$F/jci/gui/common/js/Common.js"
 EOF
 : > "$F/tt.fail"
 touch_run 1 0
-check 'touchtune leaves Common.js patched, keys restored: the screen shows Common.js changed' 'grep -q "Stopped at: DRIVE TOUCH" "$DLOG" && grep -q "Common.js=stock" "$DLOG" && grep -q "Common.js=patched" "$DLOG" && ! grep -q "Nothing was changed" "$DLOG"'
+check 'touchtune leaves Common.js patched, keys restored: the screen shows Common.js changed' 'grep -q "Stopped at: DRIVE TOUCH" "$DLOG" && grep -q "Changed: DRIVE TOUCH" "$DLOG" && grep "changed from the start" "$LOG_U" | grep -q "Common.js=stock.*Common.js=patched"'
 rm -f "$F/tt.hook"; reset; dt_on
 
 # 25. review round 5 (codex)
@@ -564,7 +564,7 @@ reset
 ct_off_car; rm -rf "$OA"; cp "$STOCK_SM/sm.conf" "$STOCK_SM/sm_WCP.conf" "$F/jci/sm/"
 sed -i 's/name="jcinavi"/name="jcinavi2"/' "$F/jci/sm/sm.conf"; repin
 touch_run 0 0
-check 'aa touch cannot be added: CHECK, not ADD, INSTALL still offered' 'grep -qE "AA TOUCH +cannot be added +CHECK" "$DLOG" && grep -q "INSTALL does the marked" "$DLOG"'
+check 'aa touch cannot be added: CHECK, not ADD, INSTALL still offered' 'grep -qE "AA TOUCH +cannot be added +CHECK" "$DLOG" && grep -q "INSTALL: marked items" "$DLOG"'
 ct_off_car; reset
 # 26c. installed AA DR stopped and cut off mid-update (its check says "pending" first, as the real one):
 #      INSTALL refuses; REINSTALL saves its logs first, then recovers (menu 4) and installs (menu 1)
@@ -583,7 +583,7 @@ check 'root rw from before: no "one last step" notice' '! grep -q "One last step
 rm -f "$F/proc/mounts"; reset
 # 27. SAVE LOGS from MORE while parts still need INSTALL (review round 6)
 dt_off; touch_run 0 1 1
-check 'save logs from MORE with work pending: saved, both tools' 'grep -q "DRIVE TOUCH +not set +ADD\|INSTALL does the marked" "$DLOG" && ls -d "$U"/logs-*/cmu-tune >/dev/null 2>&1'
+check 'save logs from MORE with work pending: saved, both tools' 'grep -q "DRIVE TOUCH +not set +ADD\|INSTALL: marked items" "$DLOG" && ls -d "$U"/logs-*/cmu-tune >/dev/null 2>&1'
 rm -rf "$U"/logs-* "$U"/mx5dr-logs-*; dt_on; reset
 
 # 28. review round 7 (codex): AA DR stops itself during INSTALL, after the re-plan, before its step
@@ -601,7 +601,7 @@ reset
 # 29b. SAVE LOGS with a running pre-rebaseline AA DR: RESTART offered (a restart does bring it back)
 legacy_mx5dr
 touch_run 0 1 0
-check 'save logs, legacy aa dr (state unknown): LATER/RESTART offered, not "not running"' 'grep -q "restart turns it back on" "$DLOG"'
+check 'save logs, legacy aa dr (state unknown): LATER/RESTART offered, not "not running"' 'grep -q "AA DR paused until a restart" "$DLOG"'
 rm -rf "$U"/logs-* "$U"/mx5dr-logs-*; install_mx5dr "$(cat "$U/bundle-version")"; reset; repin
 # 29c. REMOVE with neither CMU TUNE nor AA DR installed: nothing to do, no restart
 printf '4\n2\n0\n' | $SHELL_BIN "$U/cmutune/menu" >/dev/null 2>&1; rm -f "$MX/installed.txt"; repin
@@ -665,7 +665,7 @@ rm -rf "$U"/logs-* "$U"/mx5dr-logs-*; reset; repin
 # 34. review round 10: REINSTALL saved the logs, then trial 1 failed
 # 34a. a stopped (tripped) AA DR stays off after a restart: told to use REINSTALL, no restart offered
 echo tripped > "$F/reb.mode"; : > "$F/trial.fail"; touch_run 0 2 1 1 0 1
-check 'reinstall stopped, export ok, trial 1 fails: "stays off", no restart offered' '[ "$(kinds)" = "3 |1 0 |" ] && grep -q "AA DR logs were saved" "$DLOG" && ! restarted'
+check 'reinstall stopped, export ok, trial 1 fails: "stays off", no restart offered' '[ "$(kinds)" = "3 |1 0 |" ] && grep -q "AA DR paused until a restart" "$DLOG" && ! restarted'
 rm -rf "$U"/logs-* "$U"/mx5dr-logs-*; reset; touch_run 1; reset; repin
 # 34c. REMOVE of a one-boot AA DR saves its logs first
 echo policy > "$F/reb.mode"; touch_run 0 2 2 1
@@ -678,10 +678,16 @@ touch_run 1
 check 'second start: ignored while the first runs' '[ ! -s "$DLOG" ] && grep -q "second start ignored" "$LOG_U"'
 kill $SPID 2>/dev/null; wait $SPID 2>/dev/null; pkill -P $$ sleep 2>/dev/null
 touch_run 0 0
-check 'left-over lock file: runs normally' 'grep -q "MAZDA CMU TUNE" "$DLOG"'
+check 'left-over lock file: runs normally' 'grep -qE "CMU TUNE +[a-z0-9]" "$DLOG"'
 reset
 
 check 'no internal terms on any screen' '! grep -qiE "phase|measur|probation|rebaseline|boot log|uptime|trial|LD_PRELOAD" "$F/alldialogs"'
+# The CMU shows five lines of a dialog body and does not scroll (v1.1.0 on the car): every screen
+# that appeared in this whole run fits. Offenders are printed.
+too_long() { awk '{ body = substr($0, index($0, "|") + 1); n = gsub(/\\n/, "&", body) + 1
+                    if (n > 5) { print "  " n " lines: " substr($0, 1, 150); bad = 1 } } END { exit !bad }' "$F/alldialogs"; }
+too_long
+check 'every screen fits the five visible lines' '! too_long >/dev/null'
 
 # 14. CMUTUNE-RESTORE at the USB root: back to the original files with no dialog at all
 RT=$U/CMUTUNE-RESTORE
@@ -691,7 +697,7 @@ printf '4\n2\n0\n' | sh "$U/cmutune/menu" >/dev/null 2>&1; reset; repin
 check 'restore, not installed: no dialog, nothing changed, no restart' '[ ! -s "$DLOG" ] && orig_all && ! restarted && grep -q "^restore: nothing changed" "$LOG_U"'
 check 'restore: trigger renamed first' '[ ! -e "$RT" ] && [ -f "$RT.done" ]'
 touch_run 0 0
-check 'restore: .done only -> the normal first screen' 'grep -q "MAZDA CMU TUNE" "$DLOG"'
+check 'restore: .done only -> the normal first screen' 'grep -qE "CMU TUNE +[a-z0-9]" "$DLOG"'
 touch_run 1; reset
 check 'restore: installed for the next checks' 'sm_is "$P1_SM" && prof_on'
 : > "$RT"; touch_run

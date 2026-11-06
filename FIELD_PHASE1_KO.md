@@ -22,11 +22,11 @@
 
 주차하고 엔진을 켠 상태에서 하십시오. 끝날 때까지 시동 버튼은 누르지 마십시오.
 
-1. USB를 꽂으십시오. 30초 안에 `MAZDA CMU TUNE` 창이 뜹니다.
+1. USB를 꽂으십시오. 30초 안에 제목이 `CMU TUNE v…`인 창이 뜹니다. 창 본문은 다섯 줄까지만 보이므로(스크롤 안 됨) 모든 창을 다섯 줄 안에 맞췄습니다.
    - 네 줄에 각각 지금 상태와 할 일이 나옵니다. `ADD`(새로 설치), `UPDATE`(새 버전으로), `REPAIR`(멈춘 것을 다시 설치), `OK`(그대로), `CHECK`(손댈 수 없어 건너뜀)입니다.
 2. 오른쪽 `INSTALL`을 누르십시오. 더 묻지 않고 바로 진행합니다.
-3. `Installing 1 of 3` 같은 창이 단계를 보여 줍니다. USB를 빼거나 시동을 끄지 마십시오.
-4. 끝나면 `Done. Restarting...` 뒤에 CMU가 한 번 재시작합니다.
+3. `Installing 1 of 3. Keep the USB in.` 창이 단계를 보여 줍니다. USB를 빼거나 시동을 끄지 마십시오.
+4. 끝나면 `Done. Restarting...` 뒤에 CMU가 한 번 재시작합니다. DRIVE TOUCH가 있으면(목록에 `(restarts by itself)`) 마지막 단계에서 TouchTune이 스스로 재시작하므로 화면이 갑자기 꺼집니다. 정상입니다. TouchTune의 기록은 USB의 `third_party/touchtune/touchtune.log`에 남습니다.
 5. 화면이 돌아오면 1분쯤 그대로 두십시오. 이것으로 정상 부팅이 확인됩니다.
    - USB가 꽂혀 있으면 첫 창이 다시 뜨고 `Everything is up to date.`가 나옵니다. 왼쪽 `MORE` → `CLOSE`로 닫으십시오. 오른쪽 `SAVE LOGS`는 기록을 저장하면서 이번 주행 동안 AA DR을 멈춥니다(재시작하면 다시 켜짐).
 6. USB를 빼고 무선 AA 동글로 Android Auto, 터치, 지도, HUD를 확인하십시오.
@@ -55,7 +55,7 @@
 
 - **`Stopped at: …` 창이 뜰 때**: 그 단계에서 멈춘 것입니다. 멈춘 뒤 CMU TUNE과 AA TOUCH를 INSTALL 전 상태로 되돌리려고 시도합니다. 단, DRIVE TOUCH 단계에서 멈췄을 때는 앞 단계를 그대로 둡니다. 창에는 INSTALL을 누르기 전과 비교해 **실제로 달라진 것만** 차에서 다시 읽어 보여 줍니다.
   - `Nothing was changed.`: INSTALL 전과 같은 상태입니다.
-  - `Changed from before:` 아래 줄들: 남은 변경입니다. 다음 재시작부터 적용됩니다.
+  - `Changed: …`: 남은 변경이 있는 부분입니다(다음 재시작부터 적용). 자세한 값은 `cmutune-touch-log.txt`의 `install: changed from the start` 줄에 있습니다.
   - 재시작하지 않았습니다. `SAVE LOGS`를 누르고 기록을 보내 주십시오.
 - **`Cannot install` 창이 뜰 때**: 아무것도 바꾸지 않았습니다.
   - `This CMU version is not supported.`: 펌웨어가 NA 74.00.324A가 아닙니다.
@@ -64,7 +64,7 @@
   - 처음 설치가 끊긴 AA DR은 첫 화면에 `interrupted`, `REPAIR`로 나오며, INSTALL이 복구한 뒤 다시 설치합니다.
 - **화면이 아예 안 뜨거나, 떴다가 꺼지거나, 재시작이 반복될 때**: 손대지 마십시오.
   - 정상 부팅이 두 번 이어서 확인되지 않으면, 세 번째 부팅에서 CMU TUNE이 원래 파일로 자동 복구됩니다.
-  - 그 뒤 USB를 꽂으면 `CMU TUNE was removed automatically` 창이 한 번 뜹니다.
+  - 그 뒤 USB를 꽂으면 `CMU TUNE removed itself` 창이 한 번 뜹니다.
 - **화면이 계속 재시작되어 창을 누를 수 없을 때 (창 없이 원래대로)**:
   1. PC에서 USB **최상위**에 `CMUTUNE-RESTORE`라는 이름의 **빈 파일**을 만드십시오. 확장자를 붙이지 마십시오.
      - Windows: 메모장에서 아무것도 쓰지 않고 저장할 때 파일 형식을 `모든 파일`로 고르고 이름을 `CMUTUNE-RESTORE`로 하십시오.

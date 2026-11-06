@@ -14,7 +14,10 @@ Stand-ins (things a PC cannot run as on the car), each said in the report:
     non-root user); the boot is emulated as autostart does it: enable after menu 1, then
     select + confirm on the next boot
   - sha256: the CMU has no sha256sum, so AA DR uses its ARM helper; here a sha256sum is on PATH
-  - TouchTune's installer: a stub (it has no root prefix); DRIVE TOUCH is already set on the car
+  - TouchTune runs for real with its own root prefix (MZD_ROOT); its NVRAM setters are the stock
+    /jci/scripts ones with the /sys path moved under the car root; `mount -o rw|ro,remount /` edits
+    the car root's mount table. Its SafeReboot goes to an absolute /usr/bin/dbus-send that qemu
+    cannot redirect, so it is not accepted here and the installer requests the restart itself
   - install.sh: in fixture mode it stages only; one line is changed so it runs the guard's enable
     as on the car (the test bundle's SHA256SUMS follows)
 
@@ -98,19 +101,36 @@ with zipfile.ZipFile(REL_ZIP) as z:
             (oa / 'libpatch.conf').write_bytes(z.read(m))
         if m.startswith('third_party/oem-aa-mod/resources/aap_system_attributes'):
             (F / 'etc' / Path(m).name).write_bytes(z.read(m))
-# DRIVE TOUCH as on the car (TouchTune's Common.js edit and both keys)
+# Touch while driving as on the owner's car: only the stock diagnostic menu's LVDS SPEED TOGG
+# (lvds key disable); Common.js stock; the BCM key not created yet (factory "enable")
 cj = F / 'jci/gui/common/js/Common.js'
-cj.write_text(cj.read_text().replace('        "Global.AtSpeed" : this._AtSpeedMsgHandler.bind(this),',
-                                     '        // MZD_TOUCH_WHILE_DRIVING "Global.AtSpeed" : this._AtSpeedMsgHandler.bind(this),'))
-keys = F / 'sys/class/nvram/nv-config/keys'; keys.mkdir(parents=True, exist_ok=True)
-for k in ('bus_bcm_speed_restriction', 'lvds_speed_restriction'):
-    (keys / k).write_text('disable\n')
+STOCK_COMMON = md5(cj)
+nv = F / 'sys/class/nvram/nv-config'; (nv / 'keys').mkdir(parents=True, exist_ok=True)
+(nv / 'keys/lvds_speed_restriction').write_text('disable\n')
+(nv / 'add').write_text(''); (nv / 'commit').write_text('')
+wd = F / 'sys/class/gpio/Watchdog Disable'; wd.mkdir(parents=True, exist_ok=True); (wd / 'value').write_text('0\n')
+# the stock NVRAM setters, with their /sys paths under the car root (TouchTune calls them)
+SETTERS = WORK / 'jci-scripts'; SETTERS.mkdir()
+for n in ('set_speed_restriction_config.sh', 'set_lvds_speed_restriction_config.sh'):
+    # run by the car's shell, as /bin/sh is on the CMU (they use ash's `==`)
+    body = (ROOTFS / 'jci/scripts' / n).read_text().replace('/sys/class/nvram', f'{F}/sys/class/nvram')
+    (SETTERS / n).write_text(body.replace('#!/bin/sh', f'#!{CMU_SH}', 1))
+    (SETTERS / n).chmod(0o755)
 # /proc as the CMU shows it
 proc = F / 'proc'; shutil.rmtree(proc); (proc / 'self').mkdir(parents=True)
 (proc / 'sys/kernel/random').mkdir(parents=True)
 USB = F / 'tmp/mnt/sda1'; USB.mkdir(parents=True)
 (proc / 'self/mounts').write_text(f'rootfs / rootfs rw 0 0\n/dev/root / ext3 ro,relatime 0 0\n'
                                   f'/dev/sda1 {USB} vfat rw,relatime 0 0\n')
+# mount: only the root remounts change anything, as on the car (other remounts are no-ops here)
+(BIN / 'bin/mount').write_text(f'''#!/bin/sh
+echo "mount $*" >> {WORK}/mount.calls
+[ "$1" = -o ] || exit 0
+case "$2" in rw,remount|remount,rw) m=rw;; ro,remount|remount,ro) m=ro;; *) exit 0;; esac
+[ "$3" = / ] || exit 0
+/usr/bin/awk -v m="$m" '$2 == "/" && $1 != "rootfs" {{ sub(/^r[ow]/, m, $4) }} {{ print }}' {proc}/self/mounts > {proc}/self/mounts.new &&
+    /usr/bin/mv {proc}/self/mounts.new {proc}/self/mounts
+'''); (BIN / 'bin/mount').chmod(0o755)
 (proc / 'mounts').symlink_to('self/mounts')
 (proc / 'uptime').write_text('400.00 100.00\n')
 (proc / 'loadavg').write_text('0.1 0.2 0.3 1/100 1\n')
@@ -141,7 +161,8 @@ ds.write_text(f'#!/bin/sh\necho "$*" >> {RLOG}\necho "   int32 100"\n'); ds.chmo
 
 ENV = dict(os.environ, CMUTUNE_ROOT=str(F), MX5DR_FIXTURE_ROOT=str(F), MX5DR_FIXTURE_FINISH_WAIT='0',
            MX5DR_FIXTURE_GUARD=str(GUARD), MX5DR_GUARD_ROOT=str(F),
-           CMUTUNE_WAIT_MAX='0', CMUTUNE_REBOOT_WAIT='1', CMUTUNE_TT_SETTLE='0', CMUTUNE_OPENSSL=str(OPENSSL))
+           CMUTUNE_WAIT_MAX='0', CMUTUNE_REBOOT_WAIT='1', CMUTUNE_TT_SETTLE='0', CMUTUNE_OPENSSL=str(OPENSSL),
+           MZD_ROOT=str(F), MZD_OPENSSL=str(OPENSSL), MZD_FSYNC=str(BIN / 'bin/fsync'), MZD_JCI_SCRIPTS=str(SETTERS))
 
 def guard(*args):
     return subprocess.run([str(GUARD), *args], env=ENV, text=True, capture_output=True)
@@ -162,9 +183,6 @@ def put_usb(zip_path):
     new = hashlib.sha256(ins.read_bytes()).hexdigest()
     sums.write_text(''.join((new + '  install.sh\n') if l.split()[1:] == ['install.sh'] else l + '\n'
                             for l in sums.read_text().splitlines()))
-    tt = USB / 'third_party/touchtune/install-patches.sh'
-    if tt.exists():
-        tt.write_text(f'#!/bin/sh\necho touchtune "$*" >> {RLOG}\nexit 1\n')
 
 def run_touch(*answers, label):
     DLOG.write_text(''); ANS.write_text(''.join(f'{a}\n' for a in answers))
@@ -232,7 +250,8 @@ put_usb(REL_ZIP)
 r, d, rb = run_touch(0, 0, label='v110-first-screen-more-close')
 check('v1.1.0 first screen: CMU TUNE 0.7.7 > 1.1.0 UPDATE', 'CMU TUNE     0.7.7 > 1.1.0' in d and 'UPDATE' in d, d)
 check('v1.1.0 first screen: AA DR 1.0.6 OK', 'AA DR        1.0.6' in d, d)
-check('v1.1.0 first screen: AA TOUCH installed, DRIVE TOUCH set', 'AA TOUCH     installed' in d and 'DRIVE TOUCH  set' in d, d)
+check('v1.1.0 first screen: AA TOUCH installed OK, DRIVE TOUCH not set ADD (LVDS only)', 'AA TOUCH     installed' in d
+      and 'DRIVE TOUCH  not set' in d, d)
 check('MORE, CLOSE changes nothing', md5(F / 'jci/sm/sm.conf') == SM_077 and not rb.strip())
 
 r, d, rb = run_touch(1, label='v110-install')
@@ -242,6 +261,12 @@ check('INSTALL: exactly one SafeReboot request', rb.count('SafeReboot') == 1, rb
 rc, res = rebaseline_check()
 check('INSTALL: AA DR follows the new files (check = match)', (rc, res) == (0, 'result=match'), f'{rc} {res}')
 check('INSTALL: AA TOUCH lines still in sm.conf', (F / 'jci/sm/sm.conf').read_text().count('/data_persist/oem-aa-mod/') == 3)
+check('INSTALL: TouchTune ran (its own log on the stick)', (USB / 'third_party/touchtune/touchtune.log').exists())
+check('INSTALL: DRIVE TOUCH on (Common.js patched, BCM and LVDS keys disable)',
+      'MZD_TOUCH_WHILE_DRIVING' in cj.read_text() and (nv / 'keys/bus_bcm_speed_restriction').read_text().strip() == 'disable'
+      and (nv / 'keys/lvds_speed_restriction').read_text().strip() == 'disable', cj.read_text().count('MZD_TOUCH'))
+check('INSTALL: TouchTune kept its backup on the persistent partition', any((F / 'data/touchtune/backups').glob('**/Common.js')))
+check('INSTALL: root read-only again', ' / ext3 ro' in (proc / 'self/mounts').read_text(), (proc / 'self/mounts').read_text())
 boot(enable=False)
 rc, res = rebaseline_check()
 check('after the restart: AA DR still matches', (rc, res) == (0, 'result=match'), f'{rc} {res}')

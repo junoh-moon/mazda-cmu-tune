@@ -89,5 +89,32 @@ fresh; sed -i 's/^JCI_SW_VER_PATCH=.*/JCI_SW_VER_PATCH="B"/' "$F/jci/version.ini
 out=$(run install)
 check 'other firmware: refused' 'echo "$out" | grep -q "firmware is not" && [ ! -d "$D" ]'
 
+# an earlier oem-aa-mod release installed (its libraries known by md5): UPDATE replaces only them
+DSOS='libpatch-blmjciaapa.so libpatch-svcjcinavi.so libpatch-aap_service.so'
+make_old() {   # the installed libraries made "0.9.1" (other bytes, listed in a known-releases file)
+    : > "$F/known"
+    for f in $DSOS; do echo "old $f" > "$D/$f"; echo "0.9.1 $(m5 "$D/$f") $f" >> "$F/known"; done
+}
+runk() { CMUTUNE_AATOUCH_KNOWN=$F/known run "$@"; }
+fresh; run install >/dev/null; make_old
+SM1=$(m5 "$F/jci/sm/sm.conf"); CONF1=$(m5 "$D/libpatch.conf"); XML1=$(m5 "$F/etc/aap_system_attributes.xml")
+check 'earlier release installed: status old 0.9.1' '[ "$(runk status)" = "aatouch: old 0.9.1" ]'
+out=$(runk update)
+check 'update: reported with both versions' 'echo "$out" | grep -q "^AA touch updated (0.9.1 -> [0-9]"'
+check 'update: libraries are the package'"'"'s, status on' \
+    'for f in $DSOS; do [ "$(m5 "$D/$f")" = "$(m5 "$PKG/$f")" ] || exit 1; done; [ "$(runk status)" = "aatouch: on" ]'
+check 'update: sm files, XMLs and libpatch.conf untouched' '[ "$(m5 "$F/jci/sm/sm.conf")" = "$SM1" ] && [ "$(m5 "$D/libpatch.conf")" = "$CONF1" ] && [ "$(m5 "$F/etc/aap_system_attributes.xml")" = "$XML1" ]'
+check 'update: originals kept in its run folder, no temp left' 'ls "$BK"/run-*-update/libpatch-blmjciaapa.so.orig >/dev/null 2>&1 && ! ls "$D"/*.tmp >/dev/null 2>&1'
+out=$(runk update)
+check 'update when already current: refused' 'echo "$out" | grep -q "FAIL: AA touch is on"'
+fresh; run install >/dev/null; make_old; echo "hand edit" >> "$D/libpatch-svcjcinavi.so"
+check 'a library changed by hand: not an earlier release, left alone' '[ "$(runk status)" = "aatouch: on" ]'
+fresh; run install >/dev/null; make_old
+P2=$F/pkg2; mkdir -p "$P2"; cp -R "$PKG"/. "$P2"/; rm -f "$P2/libpatch-svcjcinavi.so"
+OLD1=$(m5 "$D/libpatch-blmjciaapa.so")
+out=$(CMUTUNE_AATOUCH_KNOWN=$F/known CMUTUNE_ROOT=$F CMUTUNE_AATOUCH_PKG=$P2 $SHELL_BIN "$F/car/aatouch.sh" update 2>&1)
+check 'update fails half way: reported, the replaced library put back, still old' \
+    'echo "$out" | grep -q "^FAIL:" && [ "$(m5 "$D/libpatch-blmjciaapa.so")" = "$OLD1" ] && [ "$(runk status)" = "aatouch: old 0.9.1" ] && ! echo "$out" | grep -q "UNDO FAILED"'
+
 echo "$pass passed, $failn failed"
 [ "$failn" = 0 ]

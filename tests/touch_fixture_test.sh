@@ -128,6 +128,7 @@ install_mx5dr
 AP=$U/third_party/oem-aa-mod; mkdir -p "$AP/resources" "$F/etc"
 for f in libpatch-blmjciaapa.so libpatch-svcjcinavi.so libpatch-aap_service.so; do echo "$f" > "$AP/$f"; done
 printf 'touch = true\nuse_protocol_v1_6 = true\n' > "$AP/resources/libpatch.conf"
+printf 'oem-aa-mod 0.10.0 (AGPL-3.0)\n' > "$AP/SOURCE.txt"
 for f in aap_system_attributes.xml aap_system_attributes_UCP.xml; do echo "pkg $f" > "$AP/resources/$f"; cp "$ROOTFS/etc/$f" "$F/etc/$f"; done
 OA=$F/data_persist/oem-aa-mod
 aa_on() { mkdir -p "$OA"; for f in libpatch-blmjciaapa.so libpatch-svcjcinavi.so libpatch-aap_service.so libpatch.conf; do echo x > "$OA/$f"; done; }
@@ -212,8 +213,10 @@ check 'screen B: up to date, SAVE LOGS offered' 'grep -q "Everything is up to da
 LD=$(ls -d "$U"/logs-* 2>/dev/null | tail -n 1)
 check 'save: one folder with cmu-tune and aa-dr' '[ -n "$LD" ] && [ -d "$LD/cmu-tune" ] && [ -f "$LD/aa-dr/mx5dr-logs-x0.tar.gz" ] && [ -f "$LD/aa-dr/mx5dr-logs-x0.tar.gz.sha256" ]'
 check 'save: AA DR stop told, LATER does not restart' 'grep -q "AA DR paused until a restart" "$DLOG" && ! restarted && left'
+check 'save: folder named by boot number and boot id (the 1970 clock repeats)' 'case "${LD##*/}" in logs-b[0-9][0-9][0-9][0-9]-01234567) true;; *) false;; esac'
 touch_run 1 1
 check 'save: RESTART restarts' 'restarted && [ "$(ls -d "$U"/logs-* | wc -l)" = 2 ]'
+check 'save: a second save in the same boot gets -1, the first is kept' '[ -d "$LD" ] && [ -d "$LD-1" ]'
 rm -rf "$U"/logs-*; reset
 
 # 4. AA DR update from the stick (USB newer): trial 1, no TouchTune (already set), our restart
@@ -566,6 +569,18 @@ sed -i 's/name="jcinavi"/name="jcinavi2"/' "$F/jci/sm/sm.conf"; repin
 touch_run 0 0
 check 'aa touch cannot be added: CHECK, not ADD, INSTALL still offered' 'grep -qE "AA TOUCH +cannot be added +CHECK" "$DLOG" && grep -q "INSTALL: marked items" "$DLOG"'
 ct_off_car; reset
+# 26b2. an earlier oem-aa-mod release on the car: UPDATE replaces its libraries, nothing else of AA TOUCH
+: > "$F/aaknown"   # ct_off_car above: the car export sm files, AA touch on
+for f in libpatch-blmjciaapa.so libpatch-svcjcinavi.so libpatch-aap_service.so; do
+    echo "old $f" > "$OA/$f"; echo "0.9.1 $(md5sum "$OA/$f" | cut -d' ' -f1) $f" >> "$F/aaknown"
+done
+AACONF=$(md5sum "$OA/libpatch.conf" | cut -d' ' -f1)
+export CMUTUNE_AATOUCH_KNOWN=$F/aaknown
+touch_run 0 0
+check 'aa touch of an earlier release: UPDATE offered with both versions' 'grep -qE "AA TOUCH +0\.9\.1 > 0\.10\.0 +UPDATE" "$DLOG"'
+touch_run 1
+check 'aa touch update: libraries replaced, libpatch.conf kept, one restart' 'grep -q "AA touch updated (0.9.1 -> 0.10.0)" "$LOG_U" && [ "$(cat "$OA/libpatch-blmjciaapa.so")" = libpatch-blmjciaapa.so ] && [ "$(md5sum "$OA/libpatch.conf" | cut -d" " -f1)" = "$AACONF" ] && restarted && ! grep -q "Stopped at" "$DLOG"'
+unset CMUTUNE_AATOUCH_KNOWN; ct_off_car; reset
 # 26c. installed AA DR stopped and cut off mid-update (its check says "pending" first, as the real one):
 #      INSTALL refuses; REINSTALL saves its logs first, then recovers (menu 4) and installs (menu 1)
 echo tripped > "$F/reb.mode"; : > "$MX/pending"

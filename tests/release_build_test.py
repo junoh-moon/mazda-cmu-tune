@@ -38,8 +38,9 @@ TT = {UP: b'entry', 'jci-autoupdate': b'', 'macos-usb-eject.sh': b'mac', 'LAUNCH
       'LICENSE': b'GPL', 'NOTICE': b'notice', 'PAYLOAD.SHA256': b'sums', 'SOURCE.txt': b'src',
       'TOUCHTUNE.ID': b'id', 'VERSION': b'1.2.1\n', 'install-patches.sh': b'#!/bin/sh\n',
       'lib/touchtune-helpers.sh': b'h', 'patches/touch-while-driving.sh': b'p'}
-OEM = {f'oem-aa-mod-0.9.1/{r}': r.encode() for r in rb.OEM_AA_MOD_KEEP}
-OEM['oem-aa-mod-0.9.1/resources/unused.txt'] = b'x'
+OEM_TOP = 'oem-aa-mod-' + next(p['version'] for p in rb.THIRD_PARTY if p['name'] == 'oem-aa-mod')
+OEM = {f'{OEM_TOP}/{r}': r.encode() for r in rb.OEM_AA_MOD_KEEP}
+OEM[f'{OEM_TOP}/resources/unused.txt'] = b'x'
 
 
 def payloads(tt=None, oem=None):

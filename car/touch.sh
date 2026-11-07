@@ -310,8 +310,12 @@ plan() {
             elif [ -n "$force" ]; then DR_DO=repair; dr="$(car_version) again"
             fi;;
     esac
-    case "$(aa_state)" in
+    s=$(aa_state)
+    case "$s" in
         on) AT_DO=none; at=installed;;
+        old\ *)   # an earlier oem-aa-mod release: its libraries are replaced (UPDATE), nothing else
+            if aa_on_stick; then AT_DO=update; at="${s#old } > $(sed -n '1s/^oem-aa-mod \([0-9][0-9.]*\).*/\1/p' "$USB/third_party/oem-aa-mod/SOURCE.txt" 2>/dev/null)"
+            else AT_DO=none; at=installed; fi;;
         off) if ! aa_on_stick; then AT_DO=none; at='not on this USB'
              elif [ "$p1" = on ] && [ -n "$iv" ] && ver_lt "$uv" "$iv"; then
                  # adding it turns CMU TUNE off and on again from this stick: never an older one
@@ -508,6 +512,7 @@ do_all() {   # $1 = reinstall (TOOLS) or empty (INSTALL)
     [ "$AT_DO" = add ] && STEPS="$STEPS AA_TOUCH"
     case "$CT_DO" in add|update) STEPS="$STEPS CMU_TUNE";; *) [ "$AT_DO" = add ] && [ "$ct_was" = on ] && STEPS="$STEPS CMU_TUNE";; esac
     STEPS="$STEPS AA_DR"
+    [ "$AT_DO" = update ] && STEPS="$STEPS AA_TOUCH"   # libraries only: after AA DR, nothing to undo when an earlier step fails
     [ "$DT_DO" = add ] && STEPS="$STEPS DRIVE_TOUCH"
     STEP_M=$(echo $STEPS | wc -w)
     if [ "$AT_DO" = add ]; then
@@ -530,6 +535,12 @@ do_all() {   # $1 = reinstall (TOOLS) or empty (INSTALL)
     step_begin AA_DR
     if ! dr_apply; then step_fail AA_DR "${REG_WHY:-failed}"; return 0; fi
     step_done AA_DR
+    if [ "$AT_DO" = update ]; then   # puts its own originals back when it fails
+        step_begin AA_TOUCH
+        sh "$HERE/aatouch.sh" update > "$OUT" 2>&1; log_block 'aatouch update' "$OUT"
+        if ! aa_ok 'AA touch updated'; then step_fail AA_TOUCH failed; return 0; fi
+        step_done AA_TOUCH
+    fi
     if [ "$DT_DO" = add ]; then
         step_begin DRIVE_TOUCH
         log_line 'drivetouch: TouchTune starts; when done it restarts the unit itself'; sync
@@ -641,9 +652,15 @@ mx5dr_export() {
     [ -n "$new" ] && [ "$(echo "$new" | wc -l)" = 1 ] && [ -f "$new.sha256" ] &&
         mkdir -p "$1/aa-dr" && mv "$new" "$new.sha256" "$1/aa-dr/"
 }
-logs_dir() {   # a new logs-<date> folder on the USB; prints its path
-    stamp=$(date +%Y%m%d-%H%M 2>/dev/null); d=$USB/logs-${stamp:-0}
-    i=0; while [ -e "$d" ]; do i=$((i + 1)); d=$USB/logs-${stamp:-0}-$i; done
+# A new logs-b<boot number>-<boot id> folder on the USB; prints its path. The CMU clock starts at
+# 1970 on every boot, so a date names minutes since the boot and repeats from day to day; the
+# kernel's boot id is random per boot (the CMU TUNE boot records carry the same two values).
+logs_dir() {
+    n=$(cat "$BASE/bootcount" 2>/dev/null); case "$n" in ''|*[!0-9]*) n=0;; esac
+    b=$(cut -c1-8 "$ROOT/proc/sys/kernel/random/boot_id" 2>/dev/null)
+    case "$b" in ''|*[!0-9a-f]*) b=$(od -An -N4 -tx1 /dev/urandom 2>/dev/null | tr -d ' \n');; esac
+    stamp=$(printf 'b%04d-%s' "$n" "${b:-0}"); d=$USB/logs-$stamp
+    i=0; while [ -e "$d" ]; do i=$((i + 1)); d=$USB/logs-$stamp-$i; done
     mkdir -p "$d" && echo "$d"
 }
 

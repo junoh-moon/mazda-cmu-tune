@@ -27,13 +27,13 @@ THIRD_PARTY = [
          source='https://github.com/Miatafy/TouchTune',
          url='https://github.com/Miatafy/TouchTune/releases/download/v1.2.1/TouchTune-1.2.1.zip',
          sha256='3397a541aacebb1c0a4476c12eeb3479a643990ba67521745c7de47ad072dc68'),
-    dict(name='oem-aa-mod', version='0.9.1', license='AGPL-3.0',
-         source='https://github.com/VitaliyKurokhtin/oem-aa-mod/tree/0.9.1',
-         url='https://github.com/VitaliyKurokhtin/oem-aa-mod/releases/download/0.9.1/oem-aa-mod-0.9.1.zip',
-         sha256='06d5a64dba426a6dd53cdedaee3f533580f7ec37c228f038367989b7dadd9e33'),
+    dict(name='oem-aa-mod', version='0.10.0', license='AGPL-3.0',
+         source='https://github.com/VitaliyKurokhtin/oem-aa-mod/tree/0.10.0',
+         url='https://github.com/VitaliyKurokhtin/oem-aa-mod/releases/download/0.10.0/oem-aa-mod-0.10.0.zip',
+         sha256='ba7a0c285269a87e8a199e38517de05da749a67df7ca016abb6d15e65112dc6a'),
     # The oem-aa-mod release assets carry no license file; ship the repository's at that tag.
-    dict(name='oem-aa-mod-license', version='0.9.1', license='AGPL-3.0', source='',
-         url='https://raw.githubusercontent.com/VitaliyKurokhtin/oem-aa-mod/0.9.1/LICENSE',
+    dict(name='oem-aa-mod-license', version='0.10.0', license='AGPL-3.0', source='',
+         url='https://raw.githubusercontent.com/VitaliyKurokhtin/oem-aa-mod/0.10.0/LICENSE',
          sha256='d8de517917a591daa447d6be28ffb2fac866703e4feb65e86221be9a22d3033a'),
 ]
 # TouchTune is kept whole except a macOS helper with no use on the car. Its payload check

@@ -376,8 +376,8 @@ function el() {
       for (let i = 1; i <= 100; i++) R3._trPut(2000 + i, 30 + (i % 3) * 0.1, 0, 2500 + (i % 4) * 2 + (i > 60 ? 600 : 0));
       const P3 = [], c3 = new Proxy({ moveTo(x, y) { P3.push([x, y]); }, lineTo(x, y) { P3.push([x, y]); } },
                                    { get(o, k) { return k in o ? o[k] : function () {}; }, set() { return true; } });
-      const sv = t.model; t.model = R3; t._tracePlot(c3, 10, 2100); t.model = sv;
-      const yr = (v) => 250 - 180 * (v - 1000) / 7000, xs = (i) => 24 + 616 * (i - 1) / 99;
+      const sv = t.model; t.model = R3; t._trAxis = undefined; t._tracePlot(c3, 10, 2100); t.model = sv;
+      const ax = t._trAxis, yr = (v) => 250 - 180 * (v - ax.lo) / (ax.hi - ax.lo), xs = (i) => 24 + 616 * (i - 1) / 99;
       const rp = P3.filter((p) => p[1] >= 70 && p[1] <= 250);   // rpm lane
       let worst = 0;
       for (let i = 1; i <= 100; i++) {                        // the drawn polyline at each slot against the value
@@ -387,7 +387,24 @@ function el() {
           worst = Math.max(worst, Math.abs(rp[k - 1][1] + f * (rp[k][1] - rp[k - 1][1]) - yr(v))); break;
         }
       }
-      check(rp.length < 20 && worst <= 0.31, `steady rpm with a 2-6 rpm jitter: ${rp.length} points, the line within ${worst.toFixed(2)} px of every value`);
+      check(rp.length <= 100 && worst <= 0.31, `rpm with a 2-6 rpm jitter on the zoomed axis ${ax.lo}-${ax.hi}: ${rp.length} points, the line within ${worst.toFixed(2)} px of every value`);
+      // the axis follows the window: town rpm gets a narrow axis, it widens at once and narrows only after 5 s
+      t._trAxis = undefined;
+      const town = Array.from({ length: 100 }, (_, i) => 1500 + (i % 10) * 100);   // 1500-2400
+      const a1 = t._traceAxis(town, 1000);
+      check(a1.lo === 1000 && a1.hi === 3000, `town rpm 1500-2400: axis 1000-3000, not 1000-8000 (${a1.lo}-${a1.hi})`);
+      const a2 = t._traceAxis(town.concat([6000]), 1001);
+      check(a2.lo === 1000 && a2.hi === 6500, `a 6000 rpm blip: the axis widens at once (${a2.lo}-${a2.hi})`);
+      const a3 = t._traceAxis(town, 1040);
+      check(a3.hi === 6500, `the blip out of the window: still wide before 5 s (${a3.lo}-${a3.hi})`);
+      const a4 = t._traceAxis(town, 1051);
+      check(a4.lo === 1000 && a4.hi === 3000, `narrow again after 5 s (${a4.lo}-${a4.hi})`);
+      const a5 = t._traceAxis(Array(50).fill(850), 1200);
+      check(a5.hi - a5.lo >= 2000, `idle: at least 2000 rpm wide, the jitter is not blown up (${a5.lo}-${a5.hi})`);
+      t._trAxis = undefined;
+      const a6 = t._traceAxis(Array(10).fill(null), 5);
+      check(a6.lo === 1000 && a6.hi === 8000, `no rpm yet: 1000-8000 (${a6.lo}-${a6.hi})`);
+      t._trAxis = undefined;
     }
     // a level stretch keeps its two ends (the line's shape is unchanged)
     const R2 = new (vm.runInContext('CmuMetersModel', ctx))(() => clock);

@@ -887,18 +887,43 @@ CmuMetersTmplt.prototype._drawEngine = function ()
     this._text(640, 392, "COOLANT", 15, C.dim); this._text(640, 428, cmuFmt(d.ct, 0, " \u00b0C"), 36, d.ct === null ? C.dim : C.ink, "left", true);
 };
 
-/* TRACE plot (x 24-640): rpm lane y 70-250 (1,000-8,000), pedal lane y 274-410 (throttle %, brake
- * bar, 0-100). Drawn into a cache canvas only when the history or the window changes (10 times a
+/* TRACE plot (x 24-640): rpm lane y 70-250, pedal lane y 274-410 (throttle %, brake bar, 0-100).
+ * The rpm axis follows the window (_traceAxis): the lowest and highest rpm shown plus TRACE_RPM_PAD,
+ * on TRACE_RPM_STEP boundaries, at least TRACE_RPM_SPAN wide (an idle trace is not blown up). It widens
+ * at once when the line would leave it and narrows only after the narrower axis has been enough for
+ * TRACE_SHRINK_MS, so it does not jump about while driving. 1,000-8,000 until there is an rpm. Drawn into a cache canvas only when the history or the window changes (10 times a
  * second at most), copied to the screen every frame. Returns the highest brake in the window. */
 var CMU_TR = { x0: 24, x1: 640, rTop: 70, rBot: 250, pTop: 274, pBot: 410, rLo: 1000, rHi: 8000,
                cx1: 658, cy0: 44, cy1: 422 };   // what the plot draws on (lane labels, downshift marks): copied each frame
+var TRACE_RPM_PAD = 200, TRACE_RPM_STEP = 500, TRACE_RPM_SPAN = 2000, TRACE_SHRINK_MS = 5000;
+
+/* the rpm axis for the window ending at slot `end` ({lo, hi}); kept on this so it can lag when narrowing */
+CmuMetersTmplt.prototype._traceAxis = function (rpm, end)
+{
+    var lo = Infinity, hi = -Infinity, i, R = this._trAxis, S = TRACE_RPM_STEP;
+    for (i = 0; i < rpm.length; i++) { if (rpm[i] !== null && rpm[i] !== undefined) { lo = Math.min(lo, rpm[i]); hi = Math.max(hi, rpm[i]); } }
+    if (lo > hi) { return R ? { lo: R.lo, hi: R.hi } : { lo: CMU_TR.rLo, hi: CMU_TR.rHi }; }
+    var wlo = Math.max(0, Math.floor((lo - TRACE_RPM_PAD) / S) * S), whi = Math.ceil((hi + TRACE_RPM_PAD) / S) * S;
+    if (whi - wlo < TRACE_RPM_SPAN) {   // grow around the middle, on step boundaries
+        wlo = Math.max(0, Math.floor(((wlo + whi) / 2 - TRACE_RPM_SPAN / 2) / S) * S); whi = wlo + TRACE_RPM_SPAN;
+    }
+    var hold = TRACE_SHRINK_MS / CMUMETERS.TRACE_SLOT_MS;
+    if (!R || end < R.at) { R = { lo: wlo, hi: whi, at: end }; }   // first, or the window was moved back
+    else if (wlo < R.lo || whi > R.hi) { R = { lo: Math.min(R.lo, wlo), hi: Math.max(R.hi, whi), at: end }; }   // widen now
+    else if (wlo === R.lo && whi === R.hi) { R.at = end; }   // still needed as it is
+    else if (end - R.at >= hold) { R = { lo: wlo, hi: whi, at: end }; }   // narrower for long enough
+    this._trAxis = R;
+    return { lo: R.lo, hi: R.hi };
+};
 
 CmuMetersTmplt.prototype._tracePlot = function (c, sec, end)
 {
     var C = CMUMETERS.C, P = CMU_TR, n = sec * 1000 / CMUMETERS.TRACE_SLOT_MS, d = this.model.traceTail(n, end);
-    var first = end - n + 1, i, j, k, peak = null, ds = this.model.tr.ds;
+    var first = end - n + 1, i, j, k, peak = null, ds = this.model.tr.ds, A = this._traceAxis(d.rpm, end);
+    var gstep = A.hi - A.lo <= 2500 ? 500 : (A.hi - A.lo <= 5000 ? 1000 : 2000), grid = [];
+    for (k = Math.floor(A.lo / gstep) * gstep + gstep; k < A.hi; k += gstep) { grid.push(k); }
     function xi(i) { return P.x0 + (P.x1 - P.x0) * i / (n - 1); }
-    function yr(v) { return P.rBot - (P.rBot - P.rTop) * (Math.max(P.rLo, Math.min(P.rHi, v)) - P.rLo) / (P.rHi - P.rLo); }
+    function yr(v) { return P.rBot - (P.rBot - P.rTop) * (Math.max(A.lo, Math.min(A.hi, v)) - A.lo) / (A.hi - A.lo); }
     function yp(v) { return P.pBot - (P.pBot - P.pTop) * Math.max(0, Math.min(100, v)) / 100; }
     function runs(ok) {   // [start, end] index pairs where ok(i)
         var r = [], a = -1;
@@ -934,7 +959,7 @@ CmuMetersTmplt.prototype._tracePlot = function (c, sec, end)
     c.fillRect(P.x0, P.rTop, P.x1 - P.x0, P.rBot - P.rTop); c.fillRect(P.x0, P.pTop, P.x1 - P.x0, P.pBot - P.pTop);
     label(P.x0, P.rTop - 6, "RPM", 12, C.dim, "left"); label(P.x0, P.pTop - 6, "THROTTLE \u00b7 BRAKE", 12, C.dim, "left");
     c.fillStyle = C.line;
-    c.fillRect(P.x0, yr(2000), P.x1 - P.x0, 1); c.fillRect(P.x0, yr(4000), P.x1 - P.x0, 1); c.fillRect(P.x0, yr(6000), P.x1 - P.x0, 1);
+    for (k = 0; k < grid.length; k++) { c.fillRect(P.x0, yr(grid[k]), P.x1 - P.x0, 1); }
     c.fillRect(P.x0, yp(50), P.x1 - P.x0, 1);
     // no record (Meters closed, no data): hatched in both lanes
     var gaps = runs(function (i) { return d.thr[i] === null && d.brk[i] === null && d.rpm[i] === null; });
@@ -982,7 +1007,8 @@ CmuMetersTmplt.prototype._tracePlot = function (c, sec, end)
         }
     }
     // grid numbers last, on a small backing, so the lines never cross them
-    var gl = [[2000, yr(2000), 34], [4000, yr(4000), 34], [6000, yr(6000), 34], [50, yp(50), 22]];
+    var gl = [[50, yp(50), 22]];
+    for (k = 0; k < grid.length; k++) { gl.push([grid[k], yr(grid[k]), 34]); }
     for (k = 0; k < gl.length; k++) {
         c.fillStyle = "#0f1213"; c.fillRect(P.x0, gl[k][1] - 17, gl[k][2], 16);
         c.font = "12px " + CMUMETERS.FONT; c.fillStyle = C.dim; c.textAlign = "left"; c.fillText(String(gl[k][0]), P.x0 + 4, gl[k][1] - 4);

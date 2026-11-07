@@ -331,34 +331,34 @@ def dbus_voltage_test(exe, tmp):
         check(j and abs(j['volt'] - 12.75) < 1e-9, f'query answered by VBS: raw 51 -> 12.75 V ({j and j["volt"]})')
         check(fv.calls >= 1, f'VBS saw the query ({fv.calls} calls)')
         # TRACE downshifts from the car's gear: 3 -> 4 (up: nothing), 4 -> 0 -> 3 with a blip at 60 km/h.
-        # need = 60 x 25.1 x 2.035 = 3065. No sample fits 3rd (the clutch never takes up here), so the rpm is the
-        # last sample before the gear signal (3500): +435; the 0.7.5 peak (3800) stays in the log
+        # need = 60 x 25.1 x 2.035 = 3065. The engine stays above it (3500, 3800, 3500): over or unknown
         def rpm(r):
             ddb.vals['EngineSpeed'] = r // 2; ddb.vals['BrakePressure'] = 152 + (ddb.vals['BrakePressure'] == 152); ddb.write()
         def gear(g):
             fv.send(4, '/com/jci/vbs/bcm', 'com.jci.vbs.bcm', 'GearPosNotification', None, 'y', bytes([g]))
         rpm(3500); time.sleep(0.2); gear(4); time.sleep(0.3)
         gear(0); time.sleep(0.15); rpm(3800); time.sleep(0.15); rpm(3500); time.sleep(0.1)
-        gear(3); time.sleep(0.3); rpm(4500)              # later than 150 ms after the gear: not the blip
+        gear(3); time.sleep(0.4); rpm(4500)              # after the 300 ms window
         j = wait_for(ws, lambda j: 'ds' in j, 2)
-        check(j is not None and len(j['ds']) == 1 and j['ds'][0][1:] == [4, 3, 3065, 3500] and abs(j['ds'][0][0] * 100 - j['t']) < 1000,
-              f'downshift 4->3 announced once in a frame: [slot, from, to, need 3065, rpm at the end 3500] ({j and j.get("ds")})')
+        check(j is not None and len(j['ds']) == 1 and len(j['ds'][0]) == 4 and j['ds'][0][1:3] == [4, 3] and j['ds'][0][3] in (0, 1)
+              and abs(j['ds'][0][0] * 100 - j['t']) < 1000,
+              f'downshift 4->3 announced once in a frame: [slot, from, to, grade over or unknown] ({j and j.get("ds")})')
         time.sleep(0.4)
-        check(re.search(r'downshift 4->3 v=60\.0 need=3065 rpm_end=3500 err=\+435 eng=gear peak=3800 peak_diff=\+735 ht=0 .* shown=1 src=car',
-                        open(log).read()) is not None, 'downshift logged: the measured rpm and error, and the 0.7.5 peak for comparison')
+        check(re.search(r'downshift 4->3 v=60\.0 need=3065 grade=(over|unknown) rule=\S+ .*peak=3800 ht=0 .* shown=1 src=car',
+                        open(log).read()) is not None, 'downshift logged: need, grade, the rule and the peak')
         check('downshift 3->4' not in open(log).read(), 'upshift: no mark')
         wh = Ws(port, key='RRRRRRRRRRRRRRRRRRRRRR==')
         h = wh.json(hist=True)
         rp = [int(h['rpm'][i:i + 2], 16) for i in range(0, 1200, 2)] if h and len(h.get('rpm', '')) == 1200 else []
-        check(rp and 76 in rp and 90 in rp and len(h.get('ds', [])) == 1 and h['ds'][0][1:] == [4, 3, 3065, 3500],
+        check(rp and 76 in rp and 90 in rp and len(h.get('ds', [])) == 1 and j and h['ds'][0] == j['ds'][0],
               f'history: rpm per slot as rpm/50 (blip 3800 -> 76, 4500 -> 90) and the downshift ({h and h.get("ds")})')
         wh.s.close()
         # two downshifts 60 ms apart: both kept (the first ends when the second comes)
         rpm(3066); time.sleep(0.4); gear(2); time.sleep(0.06); gear(1); time.sleep(0.4)   # in 3rd (3066 fits), then straight down
         lg = open(log).read()
         check('downshift 3->2 v=60.0 need=4504' in lg and 'downshift 2->1 v=60.0 need=7661' in lg, 'quick 3->2->1: both downshifts kept')
-        # no valid rpm through the shift: logged, nothing shown
-        gear(3); time.sleep(0.2); rpm(14000); time.sleep(0.2); gear(2); time.sleep(0.4)
+        # no valid rpm through the shift (from 3rd's signal to 300 ms after 2nd): logged, nothing shown
+        rpm(14000); time.sleep(0.2); gear(3); time.sleep(0.2); gear(2); time.sleep(0.5)
         check(re.search(r'downshift 3->2 no rpm .*rej=nodata', open(log).read()) is not None, 'a downshift without any rpm sample is not shown')
         # 3 -> 2 -> 1 sent back to back (both between two ticks): each change is handled as it arrives
         rpm(3500); time.sleep(0.2); gear(3); time.sleep(0.2)
@@ -508,10 +508,10 @@ def ds_scenario(end, v_of, rpm_of, gears, thr_of=lambda t: 0, brk_of=lambda t: 0
     return '\n'.join(out) + '\n'
 
 
-def ds_run(exe, tmp, name, text, period=50):
+def ds_run(exe, tmp, name, text, period=50, state=None):
     path = os.path.join(tmp, 'ds_' + name + '.txt'); log = os.path.join(tmp, 'dslog_' + name)
     open(path, 'w').write(text)
-    r = subprocess.run([exe, '--ds-replay', path, '--log', log, '--state', os.path.join(tmp, 'none_state'),
+    r = subprocess.run([exe, '--ds-replay', path, '--log', log, '--state', state or os.path.join(tmp, 'none_state'),
                         '--pid', os.path.join(tmp, 'dspid_' + name), '--period-ms', str(period)], capture_output=True, text=True, timeout=20)
     lines = [dict(kv.split('=', 1) for kv in l.split()[3:] if '=' in kv) | {'ab': l.split()[2]}
              for l in (open(log).read().splitlines() if os.path.exists(log) else []) if ' downshift ' in l and '->' in l]
@@ -520,190 +520,142 @@ def ds_run(exe, tmp, name, text, period=50):
 
 
 def downshift_test(exe, tmp):
-    """Downshift rules (--ds-replay): the coupling found in rpm / speed, the need at that moment, rejects."""
-    # heel-and-toe 4 -> 3 braking from 72.5 km/h at 12.5 km/h/s: 4th left at 1.0 s (60 km/h), the clutch takes up
-    # at 2.2 s (45 km/h), the car's gear says 3 only 150 ms later
+    """Downshift rules (--ds-replay): every downshift of the car's gear at 15 km/h or more is shown, graded
+    OVER / UNDER (a take-up reading found, clearly off the need, pedal closed), OK (no take-up seen, at the need
+    around the arrival, pedal closed) or unknown; only stops and shifts without data are rejected."""
+    # heel-and-toe 4 -> 3 braking from 72.5 km/h at 12.5 km/h/s: 4th left at 1.0 s (60 km/h), blipped to 3500
+    # (pedal 1.3-1.8 s), falling free from 1.8 s; the clutch takes up at 2.2 s (45 km/h, need 2299), the car's
+    # gear says 3 only 150 ms later. A free engine's rpm moves a little with every update (wiggle): a value held
+    # for several updates spreads its step over them
     v = lambda t: 72.5 - 12.5 * t / 1000
     gears = [(0, 4), (1010, 0), (2350, 3)]
     brk = lambda t: 40 if 300 <= t <= 2600 else 0
-    thr = lambda t: 30 if 1300 <= t <= 2100 else 0
+    thr = lambda t: 30 if 1300 <= t <= 1800 else 0
+
+    def wiggle(t):
+        return 2 * ((t // 100) % 2)
 
     def eng(free):   # in 4th until 1.0 s, the free engine until 2.2 s, then coupled in 3rd
-        return lambda t: need(v(t), 4) if t < 1000 else (free(t) if t < 2200 else need(v(t), 3))
-    over = eng(lambda t: min(3065, need(60, 4) + (t - 1000) * 2))   # blipped to the need at clutch-in (3065)
+        return lambda t: need(v(t), 4) if t < 1000 else (free(t) + wiggle(t) if t < 2200 else need(v(t), 3))
+    over = eng(lambda t: min(3500, need(60, 4) + max(0, t - 1300) * 3.5) if t < 1800 else 3500 - 1.6 * (t - 1800))
     r, ls, rec = ds_run(exe, tmp, 'over', ds_scenario(3400, v, over, gears, thr, brk))
     d = ls[0] if len(ls) == 1 else {}
-    check(r.returncode == 0 and d.get('ab') == '4->3' and d.get('eng') == 'ratio' and d.get('shown') == '1' and int(d.get('err', '0')) > 500
-          and abs(float(d.get('need', 0)) - need(45.6, 3)) < 60 and d.get('ht') == '1' and float(d.get('dv', 0)) > 13,
-          f'heel-and-toe, blip to the need at clutch-in: too high for the need at coupling (lower speed): + ({d})')
-    check('[' in r.stdout and re.search(r'shown \[\[(\d+),4,3,(\d+),3065\]\]', r.stdout) is not None and
-          int(re.search(r'shown \[\[(\d+),', r.stdout).group(1)) == (1000000 + 2200) // 100,
-          f'the mark sits at the coupling (slot of 2.2 s) with that need and the rpm at the end ({r.stdout.strip()})')
-    check(int(d.get('peak', 0)) == 3065 and int(d.get('win_ms', 0)) in range(1150, 1260) and d.get('gap_ms') == '1340',
-          f'0.7.5 peak kept for comparison; window to the coupling and to the gear signal ({d.get("peak")}, {d.get("win_ms")}, {d.get("gap_ms")})')
-    rows = re.findall(r'ds 1 ([-+]\d+) g=(-?\d+) e=\d+ rpm=(\d+) v=[\d.]+ thr=[\d.]+ brk=[\d.]+( \*\w+)?', rec)
+    check(r.returncode == 0 and d.get('ab') == '4->3' and d.get('grade') == 'over' and d.get('rule') == 'fall' and d.get('shown') == '1'
+          and d.get('f_ms') == '-250' and d.get('t_ms') == '-150' and int(d.get('mid', '0')) > 250 and d.get('ht') == '1'
+          and abs(float(d.get('need', 0)) - need(v(2100), 3)) < 3,
+          f'heel-and-toe, blip falling free above the need at take-up: OVER, the fall found (F 2.1 s, T 2.2 s) ({d})')
+    check(r.stdout.strip() == f'shown [[{(1000000 + 2350) // 100},4,3,1]]',
+          f'the frame entry [slot where 3rd appeared, 4, 3, grade 1 = over] ({r.stdout.strip()})')
+    check(int(d.get('peak', 0)) in (3500, 3502) and d.get('gap_ms') == '1340', f'peak and gap kept in the log ({d.get("peak")}, {d.get("gap_ms")})')
+    rows = re.findall(r'ds 1 ([-+]\d+) g=(-?\d+) e=\d+ rpm=(\d+) v=[\d.]+ thr=[\d.]+ brk=[\d.]+((?: \*\w+)*)', rec)
     marks = {m[3].strip(): int(m[0]) for m in rows if m[3]}
     check(rows and int(rows[0][0]) == -2300 and int(rows[-1][0]) == 1000 and len(rows) == 67 and
-          marks == {'*leave': -1300, '*end': -200, '*eng': -150},
-          f'record: 1 s before 4th was left to 1 s after 3rd, every 50 ms; leave, end and coupling marked ({len(rows)} rows, {marks})')
-    # the revs held at what the road speed will need when the clutch takes up: green (within 100 rpm)
-    match =eng(lambda t: need(45, 3))   # the revs held where the road speed will be when the clutch takes up
-    r, ls, rec = ds_run(exe, tmp, 'match', ds_scenario(3400, v, match, gears, thr, brk))
+          marks == {'*leave': -1300, '*F': -250, '*T': -150},
+          f'record: 1 s before 4th was left to 1 s after 3rd, every 50 ms; leave, F and T marked ({len(rows)} rows, {marks})')
+    # the revs held where the road speed will need them at take-up, pedal closed from 1.7 s: OK
+    thr_ok = lambda t: 30 if 1300 <= t <= 1700 else 0
+    r, ls, rec = ds_run(exe, tmp, 'match', ds_scenario(3400, v, eng(lambda t: need(45, 3)), gears, thr_ok, brk))
     d = ls[0] if len(ls) == 1 else {}
-    check(d.get('shown') == '1' and abs(int(d.get('err', '999'))) <= 100, f'blip that ends at the need at coupling: within 100 rpm ({d})')
-    # the same at 100 km/h at take-up (need above 5,000 rpm): still green (the band is at most 60 rpm wide)
+    check(d.get('grade') == 'ok' and d.get('rule') == 'none' and d.get('shown') == '1' and int(d.get('near', 999)) <= 150 and
+          r.stdout.strip().endswith(',4,3,3]]'), f'blip that ends at the need at take-up: OK, grade 3 ({d}, {r.stdout.strip()})')
+    # the same at 100 km/h at take-up (need above 5,000 rpm): still OK
     vh = lambda t: v(t) + 55
     mh = lambda t: need(vh(t), 4) if t < 1000 else (need(100, 3) if t < 2200 else need(vh(t), 3))
-    r, ls, rec = ds_run(exe, tmp, 'matchhigh', ds_scenario(3400, vh, mh, gears, thr, brk))
+    r, ls, rec = ds_run(exe, tmp, 'matchhigh', ds_scenario(3400, vh, mh, gears, thr_ok, brk))
     d = ls[0] if len(ls) == 1 else {}
-    check(d.get('shown') == '1' and abs(int(d.get('err', '999'))) <= 100, f'matched at 5,100 rpm: within 100 rpm ({d})')
-    # under-blip: the free engine at 1900, the clutch pulls it up to 2300: - ; brake and throttle together fine
+    check(d.get('grade') == 'ok' and d.get('shown') == '1', f'matched at 5,100 rpm: OK ({d})')
+    # no blip: the free engine at 1900, the clutch pulls it up to 2300: UNDER
     under = eng(lambda t: 1900)
-    r, ls, rec = ds_run(exe, tmp, 'under', ds_scenario(3400, v, under, gears, thr, brk))
+    r, ls, rec = ds_run(exe, tmp, 'under', ds_scenario(3400, v, under, gears, brk_of=brk))
     d = ls[0] if len(ls) == 1 else {}
-    check(d.get('eng') == 'ratio' and int(d.get('err', '0')) < -300 and d.get('shown') == '1', f'too little blip: - ({d})')
-    # the same with rpm and speed updated 50 ms apart: the coupling is still found (the speed is taken at the
-    # moment of each rpm value), so the error stays negative
-    r, ls, rec = ds_run(exe, tmp, 'under_off', ds_scenario(3400, v, under, gears, thr, brk, rpm_phase=0, v_phase=50))
-    d = ls[0] if len(ls) == 1 else {}
-    check(d.get('eng') == 'ratio' and int(d.get('err', '0')) < -300, f'too little blip, rpm and speed out of step: still - ({d})')
-    r, ls, rec = ds_run(exe, tmp, 'under_jit', ds_scenario(3400, v, under, gears, thr, brk, rpm_phase=0, v_phase=50, jitter=3))
-    d = ls[0] if len(ls) == 1 else {}
-    check(d.get('eng') == 'ratio' and int(d.get('err', '0')) < -300, f'... and with every other tick 3 ms late: still - ({d})')
-    # a slow take-up: the clutch drags the rpm from 1900 to the need over 0.4 s with the pedal off; the error is
-    # measured where that rise began, not on its last step
-    slow = lambda t: need(v(t), 4) if t < 1000 else (1900 if t < 1800 else
-                                                      (1900 + (need(v(t), 3) - 1900) * min(1.0, (t - 1800) / 400) if t < 2200 else need(v(t), 3)))
-    r, ls, rec = ds_run(exe, tmp, 'slowtake', ds_scenario(3400, v, slow, gears, lambda t: 30 if 1300 <= t <= 1700 else 0, brk))
-    d = ls[0] if len(ls) == 1 else {}
-    check(d.get('eng') == 'ratio' and d.get('rpm_end') == '1900' and int(d.get('err', '0')) < -300,
-          f'slow clutch take-up from below: measured before the clutch began to pull ({d})')
-    r, ls, rec = ds_run(exe, tmp, 'slowtake20', ds_scenario(3400, v, slow, gears, lambda t: 30 if 1300 <= t <= 1700 else 0, brk, step=20), period=20)
-    d = ls[0] if len(ls) == 1 else {}
-    check(d.get('eng') == 'ratio' and d.get('rpm_end') == '1900', f'... the same at a 20 ms sampling period ({d})')
-    r, ls, rec = ds_run(exe, tmp, 'slowtake_ph', ds_scenario(3400, v, slow, gears, lambda t: 30 if 1300 <= t <= 1700 else 0, brk, rpm_phase=50))
-    d = ls[0] if len(ls) == 1 else {}
-    check(d.get('eng') == 'ratio' and d.get('rpm_end') == '1900', f'... and with rpm and speed updated 50 ms apart ({d})')
-    # straight 4 -> 3 near the 3 s limit: 4th left at 1.0 s, the clutch takes up at 3.8 s, the signal at 3.9 s
-    v60 = lambda t: 60.0
-    near = lambda t: need(60, 4) if t < 1000 else (1900 if t < 3800 else need(60, 3))
-    r, ls, rec = ds_run(exe, tmp, 'direct_near', ds_scenario(4800, v60, near, [(0, 4), (3900, 3)]))
-    d = ls[0] if len(ls) == 1 else {}
-    check(d.get('eng') == 'ratio' and int(d.get('err', '0')) < -1000 and 2800 <= int(d.get('gap_ms', 0)) <= 3000,
-          f'straight 4 -> 3 after 2.9 s: 4th still found, the real window ({d})')
-    # straight 4 -> 3 after 3.1 s: too long, rejected (not measured from the signal)
-    far = lambda t: need(60, 4) if t < 1000 else (1900 if t < 4000 else need(60, 3))
-    r, ls, rec = ds_run(exe, tmp, 'direct_far', ds_scenario(5200, v60, far, [(0, 4), (4100, 3)]))
-    d = ls[0] if len(ls) == 1 else {}
-    check(d.get('rej') == 'gap' and d.get('shown') == '0', f'straight 4 -> 3 after 3.1 s: rejected as too long ({d})')
-    # a pedal blip held for one rpm value (1900 -> 2500 at 30 %, 2500 again with the pedal off): not the clutch
-    pb = lambda t: need(v(t), 4) if t < 1000 else (1900 if t < 2000 else (2200 if t < 2100 else need(v(t), 3)))
-    r, ls, rec = ds_run(exe, tmp, 'pedalheld', ds_scenario(3400, v, pb, [(0, 4), (1010, 0), (2350, 3)],
-                                                          lambda t: 30 if 2000 <= t < 2050 else 0, brk))
-    d = ls[0] if len(ls) == 1 else {}
-    check(d.get('rpm_end') != '1900', f'a rise under the pedal is not walked back, even over a held value ({d})')
-    # a blip held open: the rpm rises on its own with the throttle steady, up to the need; not walked back
-    held = lambda t: need(v(t), 4) if t < 1000 else (min(need(v(t), 3), 1900 + 0.35 * (t - 1000)) if t < 2200 else need(v(t), 3))
-    r, ls, rec = ds_run(exe, tmp, 'heldblip', ds_scenario(3400, v, held, gears, lambda t: 30 if 1300 <= t <= 2300 else 0, brk))
-    d = ls[0] if len(ls) == 1 else {}
-    check(d.get('rpm_end') != '1900' and d.get('rej') == 'unsure' and d.get('shown') == '0',
-          f'a blip held open that reaches the need: not walked back to 1900, and not graded (pedal or clutch?) ({d})')
-    # the car's gear straight from 4 to 3 (no N in between): the window starts where 4th stopped fitting
-    r, ls, rec = ds_run(exe, tmp, 'direct', ds_scenario(3400, v, under, [(0, 4), (2350, 3)], thr, brk))
-    d = ls[0] if len(ls) == 1 else {}
-    check(d.get('eng') == 'ratio' and int(d.get('err', '0')) < -300 and 1300 <= int(d.get('gap_ms', 0)) <= 1400,
-          f'straight 4 -> 3 without N: the same result, the window from where 4th stopped fitting ({d})')
-    # replay uses the calibration in the state file, as the car does
-    st = os.path.join(tmp, 'ds_state26'); open(st, 'w').write('k_rpm_per_kmh 26.0000 brk_g_per_count 0\n')
-    path = os.path.join(tmp, 'ds_k26.txt'); open(path, 'w').write(ds_scenario(3400, v, under, gears, thr, brk))
-    rk = subprocess.run([exe, '--ds-replay', path, '--log', os.path.join(tmp, 'dslog_k26'), '--state', st, '--pid', os.path.join(tmp, 'dspid_k26')],
-                        capture_output=True, text=True, timeout=20)
-    mk = re.search(r'downshift 4->3 v=([\d.]+) need=(\d+)', open(os.path.join(tmp, 'dslog_k26')).read())
-    check(rk.returncode == 0 and mk is not None and abs(int(mk.group(2)) - float(mk.group(1)) * 26 * 2.035) < 4,
-          f'replay with the learned factor from the state file ({mk and mk.group(0)})')
-    # braking at 30 km/h/s with rpm written 1 ms after a tick and speed on the tick (the rpm is seen 49 ms late):
-    # the take-up is still found, the under-blip still -
+    check(d.get('grade') == 'under' and int(d.get('mid', '0')) < -250 and d.get('shown') == '1' and r.stdout.strip().endswith(',4,3,2]]'),
+          f'too little blip: UNDER, grade 2 ({d})')
+    # the same with rpm and speed updated 50 ms apart, every other tick 3 ms late, or under hard braking with the
+    # rpm and speed updated at different phases: still UNDER
+    for name, txt in (('under_off', ds_scenario(3400, v, under, gears, brk_of=brk, rpm_phase=0, v_phase=50)),
+                      ('under_jit', ds_scenario(3400, v, under, gears, brk_of=brk, rpm_phase=0, v_phase=50, jitter=3))):
+        r, ls, rec = ds_run(exe, tmp, name, txt)
+        d = ls[0] if len(ls) == 1 else {}
+        check(d.get('grade') == 'under', f'too little blip, {name}: still UNDER ({d})')
     vb = lambda t: 81 - 30 * t / 1000
     ub = lambda t: need(vb(t), 4) if t < 1000 else (1900 if t < 1200 else need(vb(t), 3))
     for rph, vph in ((1, 0), (25, 0), (49, 0), (0, 1), (0, 25), (0, 49)):
         r, ls, rec = ds_run(exe, tmp, f'phase{rph}_{vph}', ds_scenario(2400, vb, ub, [(0, 4), (1010, 0), (1350, 3)], rpm_phase=rph, v_phase=vph))
         d = ls[0] if len(ls) == 1 else {}
-        check(d.get('eng') == 'ratio' and int(d.get('err', '0')) < -250 and d.get('shown') == '1',
-              f'hard braking, rpm / speed updated at {rph} / {vph} ms: take-up found, - ({d})')
-    # matched 3 -> 2 under hard braking with the rpm value held across the take-up: green
-    vh2 = lambda t: 96 - 30 * t / 1000           # 60 km/h at 1.2 s
-    m2 = lambda t: need(vh2(t), 3) if t < 1000 else (need(60, 2) if t < 1200 else need(vh2(t), 2))
-    r, ls, rec = ds_run(exe, tmp, 'heldtake', ds_scenario(2400, vh2, m2, [(0, 3), (1010, 0), (1450, 2)]))
+        check(d.get('grade') == 'under' and d.get('shown') == '1', f'hard braking, rpm / speed updated at {rph} / {vph} ms: UNDER ({d})')
+    # the pedal held open through the take-up: the step may be the driver's: unknown, still shown
+    r, ls, rec = ds_run(exe, tmp, 'pedalheld', ds_scenario(3400, v, under, gears, lambda t: 30 if 1300 <= t <= 2300 else 0, brk))
     d = ls[0] if len(ls) == 1 else {}
-    check((d.get('shown') == '1' and abs(int(d.get('err', '999'))) <= 100) or d.get('rej') == 'unsure',
-          f'matched 3 -> 2 at 30 km/h/s, rpm held into the take-up: green, or not graded (one period is 112 rpm of need here) ({d})')
-    vh3 = lambda t: 96 - 30 * t / 1000
-    m3 = lambda t: need(vh3(t), 3) if t < 1000 else (need(60, 2) + 2 if t < 1150 else need(vh3(t), 2))
-    r, ls, rec = ds_run(exe, tmp, 'heldtake2', ds_scenario(2400, vh3, m3, [(0, 3), (1010, 0), (1450, 2)]))
+    check(d.get('grade') == 'unknown' and d.get('shown') == '1' and r.stdout.strip().endswith(',4,3,0]]'),
+          f'pedal held through the take-up: ?, grade 0, shown ({d})')
+    # straight 4 -> 3 (no N): the window from where 4th stopped fitting
+    r, ls, rec = ds_run(exe, tmp, 'direct', ds_scenario(3400, v, under, [(0, 4), (2350, 3)], brk_of=brk))
     d = ls[0] if len(ls) == 1 else {}
-    check((d.get('shown') == '1' and abs(int(d.get('err', '999'))) <= 100) or d.get('rej') == 'unsure',
-          f'... and 2 rpm off before the take-up: never orange ({d})')
-    for rph in (1, 25, 50):
-        r, ls, rec = ds_run(exe, tmp, f'heldtake_{rph}', ds_scenario(2400, vh2, m2, [(0, 3), (1010, 0), (1450, 2)], rpm_phase=rph))
-        d = ls[0] if len(ls) == 1 else {}
-        check((d.get('shown') == '1' and abs(int(d.get('err', '999'))) <= 100) or d.get('rej') == 'unsure',
-              f'matched, rpm updated {rph} ms off: never an orange verdict ({d})')
-    r, ls, rec = ds_run(exe, tmp, 'heldtake3', ds_scenario(2400, vh2, m2, [(0, 3), (1010, 0), (1450, 2)], rpm_phase=1))
+    check(d.get('grade') == 'under' and 1300 <= int(d.get('gap_ms', 0)) <= 1400,
+          f'straight 4 -> 3 without N: the same result, the window from where 4th stopped fitting ({d})')
+    # replay uses the calibration in the state file, as the car does
+    st = os.path.join(tmp, 'ds_state26'); open(st, 'w').write('k_rpm_per_kmh 26.0000 brk_g_per_count 0\n')
+    r, ls, rec = ds_run(exe, tmp, 'k26', ds_scenario(3400, v, under, gears, brk_of=brk), state=st)
     d = ls[0] if len(ls) == 1 else {}
-    check(d.get('shown') == '0' or abs(int(d.get('err', '999'))) <= 100,
-          f'... with the rpm seen 49 ms late: green or, when the moment cannot be told, not graded ({d})')
+    check(r.returncode == 0 and d and abs(int(d['need']) - float(d['v']) * 26 * 2.035) < 4, f'replay with the learned factor from the state file ({d})')
+    # the need uses the speed HELD at the reading (no interpolation): rpm on even ticks, speed on odd ones; no
+    # take-up seen, so the need is the one at the arrival (1210 ms): the speed value of 1150 ms (25.5), not 24.6
+    vs = lambda t: 60 - 30 * t / 1000
+    freeze = lambda t: need(vs(t), 4) if t < 500 else 2500 + 2 * ((t // 100) % 2)
+    r, ls, rec = ds_run(exe, tmp, 'held', ds_scenario(1600, vs, freeze, [(0, 4), (510, 0), (1210, 3)], rpm_phase=0, v_phase=50))
+    d = ls[0] if len(ls) == 1 else {}
+    check(d.get('rule') == 'none' and d.get('v') == '25.5', f'the speed held at the moment, not interpolated ({d.get("v")} vs 25.5)')
     # 9.8 km/h when 2nd is left between two ticks: a stop even though the next sample is 10.05
     vl = lambda t: 9.8 if t < 600 else 10.05 + (t - 600) * 0.01
     rl = lambda t: need(vl(t), 2) if t < 560 else (900 if t < 1100 else need(vl(t), 1))
     r, ls, rec = ds_run(exe, tmp, 'leaveslow', ds_scenario(1800, vl, rl, [(0, 2), (560, 0), (1250, 1)]))
     d = ls[0] if len(ls) == 1 else {}
-    check(d.get('rej') == 'stop', f'below 10 km/h when the old gear was left: a stop ({d})')
-    # a missing speed value in the window: nodata, not a stop
-    r, ls, rec = ds_run(exe, tmp, 'vgap', ds_scenario(3000, lambda t: None if 1400 <= t < 1500 else 60.0,
-                                                      lambda t: need(60, 4) if t < 1000 else (2800 if t < 2000 else need(60, 3)),
-                                                      [(0, 4), (1010, 0), (2100, 3)]))
-    d = ls[0] if len(ls) == 1 else {}
-    check(d.get('rej') == 'nodata', f'a gap in the speed feed: nodata ({d})')
-    # a blip held flat while the need falls onto it: where it stood still for 150 ms or more against a need moving
-    # 50 rpm it is the free engine, not the take-up. Held for 500 ms at 12.5 km/h/s and 151 rpm high: over
-    vp = lambda t: 75 - 12.5 * t / 1000          # 60 km/h at 1.2 s
-    hp = lambda t: need(vp(t), 4) if t < 700 else (need(60, 3) + 151 if t < 1200 else need(vp(t), 3))
-    r, ls, rec = ds_run(exe, tmp, 'plateau', ds_scenario(2400, vp, hp, [(0, 4), (710, 0), (1350, 3)]))
-    d = ls[0] if len(ls) == 1 else {}
-    check(d.get('rej') == 'unsure' or (d.get('shown') == '1' and int(d.get('err', '0')) > 0),
-          f'a blip held 151 rpm high: over or not graded, never short (a flat blip within ~60 rpm of the need for the last'
-          f' 0.1-0.2 s cannot be told from the take-up: the known limit) ({d})')
-    # a slow take-up while braking (72 -> 60 km/h over 0.4 s, free engine 2500): the need when it began
-    vq = lambda t: 84 - 30 * t / 1000           # 72 at 400, 60 at 800
-    sq = lambda t: need(vq(t), 4) if t < 0 else (2500 if t < 400 else (2500 + (need(vq(t), 3) - 2500) * (t - 400) / 400 if t < 800 else need(vq(t), 3)))
-    r, ls, rec = ds_run(exe, tmp, 'slowbrake', ds_scenario(1800, vq, sq, [(0, 4), (10, 0), (900, 3)]))
-    d = ls[0] if len(ls) == 1 else {}
-    check(d.get('rpm_end') == '2500' and int(d.get('err', '0')) < -900, f'slow take-up under braking: the need when it began ({d})')
-    check(re.search(r'shown \[\[(\d+),4,3,', r.stdout) is not None and int(re.search(r'shown \[\[(\d+),', r.stdout).group(1)) in
-          ((1000000 + 400) // 100, (1000000 + 500) // 100), f'... and the mark sits where the clutch began to pull ({r.stdout.strip()})')
-    # sampling paused inside the window: not graded
-    txt = ds_scenario(3000, v60, lambda t: need(60, 4) if t < 1000 else (1900 if t < 2200 else need(60, 3)), [(0, 4), (1010, 0), (2300, 3)])
-    txt = '\n'.join(l for l in txt.splitlines() if not (l.startswith('s ') and 1001350 <= int(l.split()[1]) < 1002150)) + '\n'
-    r, ls, rec = ds_run(exe, tmp, 'paused', txt)
-    d = ls[0] if len(ls) == 1 else {}
-    check(d.get('rej') == 'nodata' and d.get('shown') == '0', f'sampling paused during the shift: nodata ({d})')
-    # the N signal comes only after the take-up: nothing free inside the window, not graded
-    late_n = lambda t: 2800 if t < 1200 else need(60, 3)
-    r, ls, rec = ds_run(exe, tmp, 'lateN', ds_scenario(2400, v60, late_n, [(0, 4), (1210, 0), (1350, 3)]))
-    d = ls[0] if len(ls) == 1 else {}
-    check(d.get('shown') == '0' and d.get('rej') == 'unsure', f'N reported after the take-up: unsure, not shown ({d})')
+    check(d.get('rej') == 'stop' and d.get('shown') == '0', f'below 10 km/h when the old gear was left: a stop ({d})')
     # below 10 km/h exactly at the gear signal: still a stop
     vs2 = lambda t: 20 - 10.5 * t / 1000        # 10.55 at 900, 9.5 at 1000 (the gear signal)
     st2 = lambda t: need(vs2(t), 2) if t < 300 else (700 if t < 600 else need(vs2(t), 1))
     r, ls, rec = ds_run(exe, tmp, 'stoparr', ds_scenario(1500, vs2, st2, [(0, 2), (310, 0), (1000, 1)]))
     d = ls[0] if len(ls) == 1 else {}
     check(d.get('rej') == 'stop', f'speed under 10 km/h at the gear signal itself: rejected as a stop ({d})')
-    # rpm seen 49 ms late, the braking eases right after the take-up: the free engine is still the one before it
-    ve = lambda t: (81 - 30 * t / 1000) if t < 1200 else max(42.0, 45 - 30 * (t - 1200) / 1000)
-    ue = lambda t: need(ve(t), 4) if t < 1000 else (1900 if t < 1200 else need(ve(t), 3))
-    r, ls, rec = ds_run(exe, tmp, 'ease', ds_scenario(2400, ve, ue, [(0, 4), (1010, 0), (1350, 3)], rpm_phase=1))
+    # stop and pull away: 2 -> 0 down to 0 km/h -> 1 when rolling again: not a downshift
+    vr = lambda t: max(0.0, 14 - 14 * t / 800) if t < 1800 else 8 * (t - 1800) / 1000
+    rr = lambda t: need(vr(t), 2) if t < 300 else (800 if t < 2300 else need(vr(t), 1))
+    r, ls, rec = ds_run(exe, tmp, 'relaunch', ds_scenario(3500, vr, rr, [(0, 2), (310, 0), (2700, 1)]))
     d = ls[0] if len(ls) == 1 else {}
-    check(d.get('rpm_end') == '1900' and int(d.get('err', '0')) < -250, f'braking eases after the take-up: still the free 1900 ({d})')
+    check(d.get('rej') == 'stop' and d.get('shown') == '0' and r.stdout.strip() == 'shown []', f'stop and pull away (2->0->1): rejected ({d})')
+    check(re.search(r'^\d+ downshift 2->1 .*rej=stop t=\d+\n(\d+ ds \d+ [-+]\d+ g=-?\d+ e=\d+ rpm=\d+ v=[\d.]+ thr=[\d.]+ brk=[\d.]+.*\n){20,}', rec, re.M)
+          is not None and ' *leave' in rec, 'the reject is recorded too: header and rows to the .ds file')
+    # no rpm through the shift: nodata
+    v60 = lambda t: 60.0
+    r, ls, rec = ds_run(exe, tmp, 'norpm', ds_scenario(3000, v60, lambda t: need(60, 4) if t < 900 else None, [(0, 4), (1010, 0), (2100, 3)]))
+    d = ls[0] if len(ls) == 1 else {}
+    check(d.get('rej') == 'nodata' and d.get('shown') == '0', f'no rpm reading in the window: nodata ({d})')
+    # a missing speed value or paused sampling in the window: logged, still shown
+    r, ls, rec = ds_run(exe, tmp, 'vgap', ds_scenario(3000, lambda t: None if 1400 <= t < 1500 else 60.0,
+                                                      lambda t: need(60, 4) if t < 1000 else (2800 if t < 2000 else need(60, 3)),
+                                                      [(0, 4), (1010, 0), (2100, 3)]))
+    d = ls[0] if len(ls) == 1 else {}
+    check('rej' not in d and d.get('shown') == '1', f'a gap in the speed feed: still shown ({d})')
+    txt = ds_scenario(3000, v60, lambda t: need(60, 4) if t < 1000 else (1900 if t < 2200 else need(60, 3)), [(0, 4), (1010, 0), (2300, 3)])
+    txt = '\n'.join(l for l in txt.splitlines() if not (l.startswith('s ') and 1001350 <= int(l.split()[1]) < 1002150)) + '\n'
+    r, ls, rec = ds_run(exe, tmp, 'paused', txt)
+    d = ls[0] if len(ls) == 1 else {}
+    check('rej' not in d and d.get('paused') == '1' and d.get('shown') == '1', f'sampling paused during the shift: logged paused=1, shown ({d})')
+    # clutch down 3.5 s before 3rd at 50 km/h: shown (no time limit any more)
+    v50 = lambda t: 50.0
+    r, ls, _ = ds_run(exe, tmp, 'gap', ds_scenario(5500, v50, lambda t: need(50, 4) if t < 800 else (1200 if t < 4300 else need(50, 3)),
+                                                  [(0, 4), (810, 0), (4400, 3)]))
+    d = ls[0] if len(ls) == 1 else {}
+    check('rej' not in d and d.get('shown') == '1' and d.get('gap_ms') == '3590', f'3.6 s from leaving 4th to 3rd: still shown ({d})')
+    # slow 3 -> 1 at 8 km/h (a stop) and 3 -> 2 at 12 km/h (under 15 km/h): logged, not shown
+    v8 = lambda t: 8.0
+    r1, ls1, _ = ds_run(exe, tmp, 'slow31', ds_scenario(2500, v8, lambda t: need(8, 3) if t < 800 else (1100 if t < 1400 else need(8, 1)),
+                                                         [(0, 3), (810, 0), (1550, 1)]))
+    v12 = lambda t: 12.0
+    r2, ls2, _ = ds_run(exe, tmp, 'slow32', ds_scenario(2500, v12, lambda t: need(12, 3) if t < 800 else (950 if t < 1400 else need(12, 2)),
+                                                         [(0, 3), (810, 0), (1550, 2)]))
+    check(len(ls1) == 1 and ls1[0].get('shown') == '0' and len(ls2) == 1 and ls2[0].get('shown') == '0' and 'rej' not in ls2[0] and
+          r1.stdout.strip() == 'shown []' and r2.stdout.strip() == 'shown []', f'slow downshifts logged, not shown ({ls1}, {ls2})')
     # many shifts in one replay: the line quota follows the replay's clock like the 2-minute report
     lines = []
     for i in range(70):
@@ -713,56 +665,74 @@ def downshift_test(exe, tmp):
             lines.append(' '.join([kk, str(int(tt) + i * 3000)] + rest))
     r, ls, rec = ds_run(exe, tmp, 'many', '\n'.join(lines) + '\n')
     check(len(ls) == 70, f'70 shifts 3 s apart: all logged (the quota resets every report period) ({len(ls)})')
-    # the pedal takes the engine up into the band (4,000 rpm/s to the need, held): not graded (the clutch could
-    # have done the same to a short blip)
-    pu = lambda t: need(60, 4) if t < 1000 else (min(need(60, 3), 2400 + 4 * (t - 1000)) if t < 2000 else need(60, 3))
-    r, ls, rec = ds_run(exe, tmp, 'pedalup', ds_scenario(3000, v60, pu, [(0, 4), (1010, 0), (2100, 3)], lambda t: 40 if 1000 <= t < 2000 else 0))
-    d = ls[0] if len(ls) == 1 else {}
-    check(d.get('rej') == 'unsure' and d.get('shown') == '0', f'rising into the need with the pedal open: logged as unsure, not shown ({d})')
-    # the clutch pulls the rpm up only after the gear signal: not counted (the last sample before the gear)
-    late = lambda t: need(v(t), 4) if t < 1000 else (1900 if t < 2400 else need(v(t), 3))
-    r, ls, rec = ds_run(exe, tmp, 'late', ds_scenario(3400, v, late, [(0, 4), (1010, 0), (2350, 3)], thr, brk))
-    d = ls[0] if len(ls) == 1 else {}
-    check(d.get('eng') == 'gear' and d.get('rpm_end') == '1900' and int(d.get('err', '0')) < -300,
-          f'rpm pulled up by the clutch after the gear appeared is not counted ({d})')
-    # speed timing: rpm updated on even ticks, speed on odd ones; the need uses the speed between the values around it
-    vs = lambda t: 60 - 30 * t / 1000          # 3 km/h per 0.1 s
-    freeze = lambda t: need(vs(t), 4) if t < 500 else 2500 + 2 * ((t // 100) % 2)   # a live rpm always moves a little
-    r, ls, rec = ds_run(exe, tmp, 'interp', ds_scenario(1600, vs, freeze, [(0, 4), (510, 0), (1210, 3)], rpm_phase=0, v_phase=50))
-    d = ls[0] if len(ls) == 1 else {}
-    # the last sample before 1210 ms is at 1200, its rpm new there; the speed values around it came at 1150 (25.5)
-    # and 1250 (22.5): 24.0 at 1200, not the 25.5 held
-    check(d.get('eng') == 'gear' and abs(float(d.get('v', 0)) - vs(1200)) < 0.11,
-          f'speed taken at the moment of the rpm sample, between the speed values around it ({d.get("v")} vs {vs(1200):.1f})')
-    # stop and pull away: 2 -> 0 down to 0 km/h -> 1 when rolling again: not a downshift
-    vr = lambda t: max(0.0, 14 - 14 * t / 800) if t < 1800 else 8 * (t - 1800) / 1000
-    rr = lambda t: need(vr(t), 2) if t < 300 else (800 if t < 2300 else need(vr(t), 1))
-    r, ls, rec = ds_run(exe, tmp, 'relaunch', ds_scenario(3500, vr, rr, [(0, 2), (310, 0), (2700, 1)]))
-    d = ls[0] if len(ls) == 1 else {}
-    check(d.get('rej') == 'stop' and d.get('shown') == '0' and r.stdout.strip() == 'shown []', f'stop and pull away (2->0->1): rejected ({d})')
-    check(re.search(r'^\d+ downshift 2->1 .*rej=stop t=\d+\n(\d+ ds \d+ [-+]\d+ g=-?\d+ e=\d+ rpm=\d+ v=[\d.]+ thr=[\d.]+ brk=[\d.]+.*\n){20,}', rec, re.M)
-          is not None and ' *leave' in rec and ' *end' in rec, 'the reject is recorded too: header and rows to the .ds file')
-    # slow 3 -> 1 at 8 km/h and 3 -> 2 at 12 km/h: logged, not shown (speed below 10 / need below 1300)
-    v8 = lambda t: 8.0
-    r1, ls1, _ = ds_run(exe, tmp, 'slow31', ds_scenario(2500, v8, lambda t: need(8, 3) if t < 800 else (1100 if t < 1400 else need(8, 1)),
-                                                         [(0, 3), (810, 0), (1550, 1)]))
-    v12 = lambda t: 12.0
-    r2, ls2, _ = ds_run(exe, tmp, 'slow32', ds_scenario(2500, v12, lambda t: need(12, 3) if t < 800 else (950 if t < 1400 else need(12, 2)),
-                                                         [(0, 3), (810, 0), (1550, 2)]))
-    check(len(ls1) == 1 and ls1[0].get('shown') == '0' and len(ls2) == 1 and ls2[0].get('shown') == '0' and 'rej' not in ls2[0] and
-          r1.stdout.strip() == 'shown []' and r2.stdout.strip() == 'shown []', f'slow downshifts logged, not shown ({ls1}, {ls2})')
-    # clutch down too long (3.5 s) before 3rd at 50 km/h: rejected as a gap
-    v50 = lambda t: 50.0
-    r, ls, _ = ds_run(exe, tmp, 'gap', ds_scenario(5500, v50, lambda t: need(50, 4) if t < 800 else (1200 if t < 4300 else need(50, 3)),
-                                                  [(0, 4), (810, 0), (4400, 3)]))
-    d = ls[0] if len(ls) == 1 else {}
-    check(d.get('rej') == 'gap' and d.get('shown') == '0', f'more than 3 s from leaving 4th to 3rd: rejected ({d})')
     # no car gear (no page): the estimate from rpm / speed drives the same rules, logged as src=est, never shown
     r, ls, rec = ds_run(exe, tmp, 'est', ds_scenario(3400, v, over, []))
     d = ls[0] if ls else {}
     check(d.get('ab') == '4->3' and d.get('src') == 'est' and all(x.get('shown') == '0' for x in ls) and r.stdout.strip() == 'shown []',
           f'without the car gear: the estimate drives the same rules, logged only ({ls})')
-    check(re.search(r'ds \d+ [-+]\d+ g=-1 e=4 ', rec) is not None and ' *end' in rec, 'record rows carry both gears (car -1, estimate)')
+    check(re.search(r'ds \d+ [-+]\d+ g=-1 e=4 ', rec) is not None, 'record rows carry both gears (car -1, estimate)')
+    # boundary of the fall rule (faster than 1.3 x the free decay + 20 rpm): at 60 km/h the free engine waits
+    # above the need (3065), then lands on it in one 100 ms step of m x free + 20
+    for m, take in ((1.2, False), (1.4, True)):
+        rf = (3085 + 100 * m) / (1 - 0.02 * m)       # rf - 3065 = m x (100 + 0.02 rf) + 20
+        fr = lambda t, rf=rf: need(60, 4) if t < 1000 else (rf + 2 * ((t // 100) % 2) if t < 1500 else need(60, 3))   # 1400: rf
+        r, ls, rec = ds_run(exe, tmp, f'fall{m}', ds_scenario(2700, v60, fr, [(0, 4), (1010, 0), (1650, 3)]))
+        d = ls[0] if len(ls) == 1 else {}
+        check((d.get('rule') == 'fall' and d.get('t_ms') == '-150') if take else (d.get('rule') == 'none' and d.get('grade') == 'ok'),
+              f'a fall of {m} x the free decay (+20): ' + ('a take-up' if take else 'a free engine, not a take-up') + f' ({d})')
+    # boundary of the pedal window (400 ms): the pedal open to 1.5 s, the free engine rising 150 per update from
+    # 1500, then a rise of 200 X ms after the pedal closed (not faster than the steps before by 80: not rise-accel),
+    # and the take-up 100 ms later. At 350 ms the rise is still the pedal's (T is the take-up after it); at 450 ms
+    # it is the clutch (T is the rise)
+    for x, clutch in ((350, False), (450, True)):
+        R = 1500 + x
+        pr = lambda t, R=R: need(60, 4) if t < 1000 else (1500 + 150 * ((t - 1050) // 100) if t < R else
+                                                           (1500 + 150 * ((R - 1150) // 100) + 200 if t < R + 100 else need(60, 3)))
+        r, ls, rec = ds_run(exe, tmp, f'pedal{x}', ds_scenario(R + 1200, v60, pr, [(0, 4), (1010, 0), (R + 150, 3)],
+                                                               lambda t: 30 if 1000 <= t <= 1500 else 0, rpm_phase=50))
+        d = ls[0] if len(ls) == 1 else {}
+        check(d.get('rule') == 'rise' and d.get('t_ms') == ('-150' if clutch else '-50'),
+              f'a rise {x} ms after the pedal closed: ' + ('the clutch' if clutch else 'the pedal') + f' ({d})')
+
+
+def downshift_replay_test(exe, tmp):
+    """The 14 page-open downshifts of the 2026-11-07 drive (tests/meters_ds_14.txt: their .ds records), replayed
+    with the k the daemon had then: the grades the rules were chosen for."""
+    expect = {717446: 'over', 723507: 'over', 6077483: 'over', 10587222: 'under',
+              1449311: 'ok', 3167587: 'ok', 3629877: 'ok', 9215319: 'ok', 9219765: 'ok', 10585961: 'ok',
+              1200059: 'unknown', 6264122: 'unknown', 10199268: 'unknown', 10201250: 'unknown'}
+    code = {'unknown': 0, 'over': 1, 'under': 2, 'ok': 3}
+    evs, k = [], None
+    for l in open(os.path.join(REPO, 'tests', 'meters_ds_14.txt')):
+        p = l.split()
+        if not p or p[0] == '#':
+            continue
+        if p[0] == 'k':
+            k = float(p[2])
+        elif p[1] == 'downshift':
+            kv = dict(x.split('=', 1) for x in p[3:] if '=' in x)
+            a, b = map(int, p[2].split('->'))
+            evs.append(dict(a=a, b=b, arr=int(kv['t']), gap=int(kv['gap_ms']), k=k, rows={}))
+        elif p[1] == 'ds':
+            evs[-1]['rows'].setdefault(int(p[3]), dict(x.split('=', 1) for x in p[4:] if '=' in x))
+    got = {}
+    for e in evs:   # the car's gear: a, 0 when a was left (gap_ms before b), b at the arrival
+        rows = sorted(e['rows'].items())
+        gs = [(e['arr'] - e['gap'], 0), (e['arr'], e['b'])]
+        out = [f'g {e["arr"] + rows[0][0] - 1} {e["a"]}']
+        for off, f in rows:
+            while gs and gs[0][0] <= e['arr'] + off:
+                out.append('g %d %d' % gs.pop(0))
+            out.append(f's {e["arr"] + off} {f["rpm"]} {f["v"]} {f["thr"]} {f["brk"]}')
+        st = os.path.join(tmp, f'ds14_state_{e["arr"]}'); open(st, 'w').write(f'k_rpm_per_kmh {e["k"]:.4f} brk_g_per_count 0\n')
+        r, ls, rec = ds_run(exe, tmp, f'real{e["arr"]}', '\n'.join(out) + '\n', state=st)
+        car = [d for d in ls if d.get('src') == 'car']
+        d = car[0] if len(car) == 1 else {}
+        got[e['arr']] = d.get('grade')
+        ok = (d.get('grade') == expect.get(e['arr']) and d.get('shown') == '1' and 'rej' not in d and
+              r.stdout.strip().endswith(f',{e["a"]},{e["b"]},{code[expect.get(e["arr"], "unknown")]}]]'))
+        check(ok, f'real downshift t={e["arr"]} {e["a"]}->{e["b"]}: {expect.get(e["arr"])} ({d.get("grade")} {d.get("rule")} mid={d.get("mid")} near={d.get("near")})')
+    check(len(evs) == 14 and got == expect, f'the 14 real downshifts: 3 over, 1 under, 6 ok, 4 unknown ({got})')
 
 def background_test(exe, tmp):
     """Without a page the daemon samples as soon as the SMDB is ready (looked for every 2 s): a page opened
@@ -1788,6 +1758,7 @@ def main():
     dbus_voltage_test(exe, tmp)
     background_test(exe, tmp)
     downshift_test(exe, tmp)
+    downshift_replay_test(exe, tmp)
     fuel_test(exe, tmp)
     fuel_no_odo_test(exe, tmp)
     fuel_gap_test(exe, tmp)

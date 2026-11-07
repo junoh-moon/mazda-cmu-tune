@@ -295,23 +295,34 @@ function el() {
   {
     const s2 = slot0 + 80, hr = [];
     for (let i = 0; i < H; i++) hr.push(i < 500 ? null : 70 + (i % 10));   // 3500-3950 rpm
-    calls.fillText.length = 0; calls.fillRect.length = 0;
+    calls.fillText.length = 0; calls.fillRect.length = 0; calls.textStyle.length = 0;
     feed({ hist: 1, slot: s2, ms: 100, thr: hthr.map(hx).join(''), brk: hbrk.map(hx).join(''), rpm: hr.map(hx).join(''),
-           ds: [[s2 - 30, 5, 4, 3000, 3150], [s2 - 27, 4, 3, 4000, 3880]] });
-    check(t.model.traceTail(1).rpm[0] === 50 * hr[H - 1] && t.model.tr.ds.length === 2, 'history rpm (x 50) and two downshifts loaded');
+           ds: [[s2 - 30, 5, 4, 1], [s2 - 27, 4, 3, 2], [s2 - 20, 3, 2, 3000, 3100], [s2 - 15, 3, 2]] });
+    check(t.model.traceTail(1).rpm[0] === 50 * hr[H - 1] && t.model.tr.ds.length === 2 && t.model.tr.ds[1].grade === 2,
+          'history rpm (x 50) and two downshifts loaded; entries of another length (an older daemon) ignored');
     advance(40);
-    check(calls.fillText.indexOf('DOWNSHIFT') >= 0 && calls.fillText.indexOf('4\u21923') >= 0 && calls.fillText.indexOf('\u2212120') >= 0 &&
-          calls.fillText.indexOf('vs need') >= 0, 'DOWNSHIFT: the last one, 4->3, 120 rpm short of the need');
-    check(calls.fillText.indexOf('5\u21924') < 0 && calls.fillText.indexOf('+150') < 0,
-          'two downshifts 3 slots apart: only the newest gets its numbers on the graph');
-    check(calls.fillRect.filter((r) => r[2] === 36 && r[3] === 3).length === 2, 'both get the amber needed-rpm bar');
+    const C = vm.runInContext('CMUMETERS.C', ctx);
+    const styled = (w) => calls.fillText.map((x, i) => [x, calls.textStyle[i]]).filter((x) => x[0] === w).map((x) => x[1]);
+    const both = (gears, w, col) => styled(gears).includes(C.dim) && styled(gears).includes(C.ink) &&   // the mark (grey) and the panel
+      styled(w).length >= 2 && styled(w).every((c) => c === col);
+    check(calls.fillText.indexOf('DOWNSHIFT') >= 0 && both('4\u21923', 'UNDER', C.crit) && calls.fillText.indexOf('vs need') < 0 && !calls.fillText.some((x) => /^[+\u2212]\d+$/.test(x)),
+          'DOWNSHIFT and the mark: 4->3 and UNDER in red, no rpm numbers');
+    check(calls.fillText.indexOf('5\u21924') < 0 && calls.fillText.indexOf('OVER') < 0,
+          'two downshifts 3 slots apart: only the newest gets its label on the graph');
+    check(calls.fillRect.filter((r) => r[2] === 36 && r[3] === 3).length === 0, 'no needed-rpm bar (the entry carries no need)');
     check(calls.fillText.indexOf('THROTTLE') >= 0 && calls.fillText.indexOf('BRAKE') >= 0 && calls.fillText.indexOf('PEAK') >= 0 &&
           calls.fillText.indexOf('RPM') >= 0, 'right panel: RPM, DOWNSHIFT, THROTTLE, BRAKE, PEAK');
-    feed(Object.assign({}, full, { t: (s2 + 1) * 100, ds: [[s2 - 27, 4, 3, 4000, 3880]] }));
-    feed(Object.assign({}, full, { t: (s2 + 1) * 100 + 50, ds: [[s2 + 1, 3, 2, 5000, 5060]] }));
+    feed(Object.assign({}, full, { t: (s2 + 1) * 100, ds: [[s2 - 27, 4, 3, 2]] }));
+    feed(Object.assign({}, full, { t: (s2 + 1) * 100 + 50, ds: [[s2 + 1, 3, 2, 3]] }));
     check(t.model.tr.ds.length === 3 && t.model.tr.ds[2].to === 2, 'a frame adds a downshift once (a repeat is ignored)');
-    calls.fillText.length = 0; advance(40);
-    check(calls.fillText.indexOf('3\u21922') >= 0 && calls.fillText.indexOf('+60') >= 0, 'DOWNSHIFT 3->2, +60: within 100 rpm');
+    calls.fillText.length = 0; calls.textStyle.length = 0; advance(40);
+    check(both('3\u21922', 'OK', C.ok), 'DOWNSHIFT 3->2 OK in green, on the mark and in the panel');
+    for (const [g, w, col, from, i] of [[1, 'OVER', C.crit, 5, 1], [0, '?', C.dim, 6, 2], [7, '?', C.dim, 4, 3]]) {   // 7: not a grade
+      feed(Object.assign({}, full, { t: (s2 + 1) * 100 + 50 + 10 * i, ds: [[s2 + 1, from, 1, g]] }));
+      calls.fillText.length = 0; calls.textStyle.length = 0; advance(40);
+      check(both(from + '\u21921', w, col),
+            `grade ${g}: "${w}" in ${col} on the mark and in the panel`);
+    }
     check(t.model.onMessage(JSON.stringify({ hist: 1, slot: s2 + 90, thr: hthr.map(hx).join(''), brk: hbrk.map(hx).join(''), rpm: 'ff' })) === false,
           'a history with a short rpm string is ignored');
     const R = new (vm.runInContext('CmuMetersModel', ctx))(() => clock);

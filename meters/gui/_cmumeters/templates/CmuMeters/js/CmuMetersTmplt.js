@@ -27,7 +27,7 @@ var CMUMETERS = {
     TRACE_N: 600, TRACE_SLOT_MS: 100,   // history: 60 s of 100 ms slots (as the daemon)
     TRACE_FILL_MS: 300,          // skipped slots up to this gap take the new value; longer gaps stay empty
     TRACE_WINDOWS: [10, 20, 60],  // seconds shown, chosen by touch or the knob
-    DS_OK_RPM: 100,              // TRACE downshift: the rpm at the end of the blip within this of the needed rpm is green
+    DS_GRADES: [["?", "dim"], ["OVER", "crit"], ["UNDER", "crit"], ["OK", "ok"]],   // TRACE downshift grade (daemon: 0-3): word, colour
     TRACE_TOL_PX: 0.3,           // TRACE plot: a point this close (px) to a level line is left out of the path
     TRACE_REDRAW_RPM: 12, TRACE_REDRAW_PCT: 0.2,   // a newest-slot change below these (< 0.3 px) does not redraw
     traceSec: 10,                // kept while the GUI runs, like the page
@@ -82,7 +82,7 @@ function CmuMetersModel(nowFn)
     this.lastBeep = 0;
     this.beepPending = false;
     // TRACE history, index slot % TRACE_N; null = none; at = local time of the newest slot;
-    // ds = downshifts [{slot, from, to, need, rpm}] (rpm: the engine when the clutch took up) oldest first
+    // ds = downshifts [{slot, from, to, grade}] (slot: where the new gear appeared; grade 1 over, 2 under, 3 ok, 0 ?) oldest first
     this.tr = { slot: 0, thr: [], brk: [], rpm: [], ds: [], ver: 0, at: 0, drawn: null };   // drawn: the newest slot as last drawn
     this.fuel = null;          // the last FUEL message
     this.fuelAt = 0;
@@ -115,18 +115,19 @@ CmuMetersModel.prototype.onMessage = function (text)
     if (typeof d.t === "number" && isFinite(d.t)) {
         this._trPut(Math.floor(d.t / CMUMETERS.TRACE_SLOT_MS), cmuNum(d.thr), cmuNum(d.brk), d.live ? cmuNum(d.rpm) : null);
     }
-    if (d.ds && d.ds.length) { for (i = 0; i < d.ds.length; i++) { this._dsAdd(d.ds[i]); } }   // [[slot,from,to,need,rpm],...]
+    if (d.ds && d.ds.length) { for (i = 0; i < d.ds.length; i++) { this._dsAdd(d.ds[i]); } }   // [[slot,from,to,grade],...]
     return true;
 };
 
-/* one downshift [slot, from, to, need, rpm] (from a frame or the history); kept once, in order */
+/* one downshift [slot, from, to, grade] (from a frame or the history); kept once, in order. Entries of
+ * another length (an older daemon) are ignored */
 CmuMetersModel.prototype._dsAdd = function (e)
 {
     var T = this.tr, i;
-    if (!e || e.length !== 5) { return; }
-    for (i = 0; i < 5; i++) { if (typeof e[i] !== "number" || !isFinite(e[i])) { return; } }
+    if (!e || e.length !== 4) { return; }
+    for (i = 0; i < 4; i++) { if (typeof e[i] !== "number" || !isFinite(e[i])) { return; } }
     for (i = 0; i < T.ds.length; i++) { if (T.ds[i].slot === e[0] && T.ds[i].from === e[1] && T.ds[i].to === e[2]) { return; } }
-    T.ds.push({ slot: e[0], from: e[1], to: e[2], need: e[3], rpm: e[4] });
+    T.ds.push({ slot: e[0], from: e[1], to: e[2], grade: (e[3] === 1 || e[3] === 2 || e[3] === 3) ? e[3] : 0 });
     T.ds.sort(function (a, b) { return a.slot - b.slot; });
     while (T.ds.length > 16) { T.ds.shift(); }
     T.ver += 1;
@@ -181,7 +182,7 @@ CmuMetersModel.prototype._trPut = function (slot, thr, brk, rpm)
     T.ver += 1;
 };
 
-/* {"hist":1,"slot":S,"thr":"..","brk":"..","rpm":"..","ds":[[slot,from,to,need,rpm],...]}: TRACE_N
+/* {"hist":1,"slot":S,"thr":"..","brk":"..","rpm":"..","ds":[[slot,from,to,grade],...]}: TRACE_N
  * slots oldest first, two hex digits each, ff = none; rpm digits are rpm / 50 */
 CmuMetersModel.prototype._loadHist = function (d)
 {
@@ -967,18 +968,16 @@ CmuMetersTmplt.prototype._tracePlot = function (c, sec, end)
     c.fillStyle = C.crit;
     for (k = 0; k < over.length; k++) { var ox = xi(over[k][0]); c.fillRect(ox, P.pTop, Math.max(3, xi(over[k][1]) - ox), 6); }
     line(d.rpm, yr, C.ink, runs(function (i) { return d.rpm[i] !== null; }));
-    // downshifts: the needed rpm as a short amber bar; the blip's difference and the gears above it,
-    // only for the newest of labels closer than 44 px
+    // downshifts, where the new gear appeared: the gears and the grade above them (OVER / UNDER red, OK
+    // green, ? grey; no number: the take-up moment cannot be pinned), only for the newest of labels closer than 44 px
     var lastX = Infinity;
     for (k = ds.length - 1; k >= 0; k--) {
-        var e = ds[k], ei = e.slot - first, ex, diff;
+        var e = ds[k], ei = e.slot - first, ex, g = CMUMETERS.DS_GRADES[e.grade];
         if (ei < 0 || ei >= n) { continue; }
-        ex = xi(ei); diff = e.rpm - e.need;
-        c.fillStyle = C.warn; c.fillRect(ex - 26, yr(e.need) - 1.5, 36, 3);
+        ex = xi(ei);
         if (lastX - ex >= 44) {
             lastX = ex;
-            label(ex - 8, Math.min(P.rBot - 26, Math.max(P.rTop + 16, yr(e.rpm) - 10)), (diff > 0 ? "+" : (diff < 0 ? "\u2212" : "")) + Math.abs(diff), 15,
-                  Math.abs(diff) <= CMUMETERS.DS_OK_RPM ? C.ok : C.warn, "center");
+            label(ex - 8, P.rBot - 26, g[0], 15, C[g[1]], "center");
             label(ex - 8, P.rBot - 8, e.from + "\u2192" + e.to, 13, C.dim, "center");
         }
     }
@@ -1021,17 +1020,16 @@ CmuMetersTmplt.prototype._drawTrace = function ()
         this._text(tx, 432, k === 4 ? "now" : "\u2212" + (sec * (4 - k) / 4) + " s", 13, C.dim, k === 0 ? "left" : (k === 4 ? "right" : "center"));
     }
     this._rect(P.x1, 64, 1, 350, "#5c6461");   // "now"
-    // right: rpm now, the last downshift (the rpm when the clutch took up against the need then), then small pedal rows
+    // right: rpm now, the last downshift (its gears and grade), then small pedal rows
     this._text(660, 80, "RPM", 15, C.dim);
     this._text(776, 126, cmuFmt(d.rpm, 0), 34, d.rpm === null || d.rpm === undefined ? C.dim : C.ink, "right", true);
     var last = m.tr.ds.length ? m.tr.ds[m.tr.ds.length - 1] : null;   // shown while it is on the graph
     this._text(660, 196, "DOWNSHIFT", 15, C.dim);
     if (last && last.slot > end - sec * 1000 / CMUMETERS.TRACE_SLOT_MS && last.slot <= end) {
-        var diff = last.rpm - last.need;
-        // two lines: the gears (and what the number means), then the difference on its own
+        var lg = CMUMETERS.DS_GRADES[last.grade];
+        // two lines: the gears, then the grade in its colour
         this._text(660, 232, last.from + "\u2192" + last.to, 26, C.ink, "left", true);
-        this._text(776, 232, "vs need", 12, C.dim, "right");
-        this._text(776, 266, (diff > 0 ? "+" : (diff < 0 ? "\u2212" : "")) + Math.abs(diff), 26, Math.abs(diff) <= CMUMETERS.DS_OK_RPM ? C.ok : C.warn, "right", true);
+        this._text(776, 266, lg[0], 26, C[lg[1]], "right", true);
     } else {
         this._text(660, 232, "--", 26, C.dim, "left", true);
     }

@@ -1174,7 +1174,8 @@ CmuMetersTmplt.prototype._drawFuel = function ()
     function col(v) { return v === null ? C.dim : C.ink; }
     this._text(24, 36, "FUEL", 18, C.dim);
     this._text(24, 96, "DRIVE AVG", 18, C.dim);
-    this._valUnit(24, 214, cmuFmt(avg, 1), "km/L", 120, col(avg), "left", 390);   // ends by x 414, clear of the chart
+    // DRIVE AVG cut to 0.1 like the car's Fuel Efficiency Monitor (14.39 shows 14.3), not rounded
+    this._valUnit(24, 214, cmuFmt(avg === null ? null : Math.floor(avg * 10 + 1e-6) / 10, 1), "km/L", 120, col(avg), "left", 390);   // ends by x 414, clear of the chart
     this._fuelChart(f);
     // INSTANT
     // the TOTAL marker runs along the label row: a label it would cover is left out (only at TOTAL

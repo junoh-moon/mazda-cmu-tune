@@ -1957,6 +1957,7 @@ static void slip_report(int end)
 #define KML_MAX 99.9                /* DRIVE AVG and INSTANT are capped here */
 #define BAR_KML_MAX 50.0            /* a chart bar (a coasting minute would stretch the scale) */
 #define TOTAL_RAW_MAX 16100
+#define TRIP_NEW_DROP 50            /* the car's per-drive fuel total fell by more: it started a new drive */
 #define MIN_RING 64                 /* per-minute buckets: 60 minutes back and a little more */
 #define SEC_RING 16
 #define FUEL_EV_LINES 30            /* cut and stall lines per report period */
@@ -1987,6 +1988,8 @@ static uint64_t g_cut_odo;          /* odo counts driven in a cut */
 typedef struct { int on; uint64_t t0, since; double rpm, v, thr; int has_rpm, has_v, has_thr, gear; uint64_t cut_ms; } fev_t;
 static fev_t g_fc, g_fs;            /* the cut and the stall (no fuel count while moving) being watched */
 static int g_total_raw = -1, g_total_logged = -1, g_total_lines;   /* -1: no value */
+static int32_t g_trip_fuel = -1;    /* the car's per-drive fuel total last read (PID_Drv1AmntFuel_curr) */
+static uint64_t g_drive_t0;         /* when this drive began: the daemon's start, or the car's new drive */
 static int32_t g_total_smdb = -1;   /* the last value read from the SMDB copy */
 static int g_total_dbus;            /* a signal came on this D-Bus connection: it is the newer source */
 static uint32_t g_r_cut, g_r_stall, g_r_lines, g_r_dropped, g_r_idle_counts;
@@ -2169,6 +2172,17 @@ static void fuel_second(uint64_t t, int have_kmh, double kmh)
     int k, counting = g_cf.state == 2 && g_co.state == 2;   /* INSTANT needs both */
     if (sec == g_fuel_sec) return;
     g_fuel_sec = sec;
+    /* the engine restarted while the CMU stayed on: the car's own drive values (its Fuel Efficiency
+     * Monitor) start again, so DRIVE AVG, USED, DISTANCE, CUT % and TIME do too */
+    if (smdb_read(&g_vdm, V_FUEL, &raw)) {
+        if (g_trip_fuel >= 0 && raw + TRIP_NEW_DROP < g_trip_fuel) {
+            logf_("fuel drive new: car trip fuel %d -> %d; drive values start again (were fuel=%llu odo=%llu)", g_trip_fuel, raw,
+                  (unsigned long long)g_cf.total, (unsigned long long)g_co.total);
+            g_cf.total = 0; g_co.total = 0; g_cut_odo = 0; g_drive_t0 = t;
+            fuel_window_clear();
+        }
+        g_trip_fuel = raw;
+    }
     now = &g_ps[sec % SEC_RING];
     now->sec = sec; now->fuel = g_cf.total; now->odo = g_co.total; now->ok = counting;
     g_inst_ok = 0;
@@ -2221,7 +2235,7 @@ static int fuel_message(char *buf, size_t cap, uint64_t t)
     if (g_inst_ok) snprintf(inst, sizeof inst, "%.2f", g_inst);
     if (g_total_raw > 0) snprintf(tot, sizeof tot, "%.2f", 10000.0 / g_total_raw);
     w = snprintf(buf, cap, "{\"fuel\":1,\"up\":%llu,\"avg\":%s,\"inst\":%s,\"total\":%s,\"used\":%s,\"cutpct\":%s,\"dist\":%s,\"bars\":[",
-                 (unsigned long long)(t / 1000), avg, inst, tot, used, cut, dist);
+                 (unsigned long long)((t - g_drive_t0) / 1000), avg, inst, tot, used, cut, dist);
     if (w <= 0 || (size_t)w >= cap) return 0;
     n = (size_t)w;
     for (i = 0; i < 30; i++) {

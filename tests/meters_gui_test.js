@@ -595,6 +595,9 @@ function el() {
     check(['13.4', '15.8', '12.6', '2.52', '10', '0:45', '33.8'].every((k) => calls.fillText.indexOf(k) >= 0) &&
           calls.fillText.filter((k) => k === ' km/L').length === 3 && calls.fillText.indexOf(' L') >= 0 && calls.fillText.indexOf(' %') >= 0 &&
           calls.fillText.indexOf(' km') >= 0, 'FUEL values: DRIVE AVG, INSTANT, TOTAL AVG, USED, CUT %, TIME h:mm, DISTANCE with units');
+    feed(Object.assign({}, msg, { avg: 14.39 })); draw();
+    check(calls.fillText.indexOf('14.3') >= 0 && calls.fillText.indexOf('14.4') < 0, 'DRIVE AVG cut to 0.1 like the Fuel Efficiency Monitor: 14.39 shows 14.3');
+    feed(msg); draw();
     const pitch = (776 - 484) / 30;
     const barRects = calls.fillRect.map((r, i) => [r, calls.rectStyle[i]]).filter(([r]) => near(r[2], pitch - 3));
     check(barRects.length === 33 && barRects.filter(([, c]) => c === faint).length === 4 && barRects[32][1] === faint &&

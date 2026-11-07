@@ -1029,6 +1029,17 @@ def fuel_test(exe, tmp):
         check(re.search(r'fuel drive fuel=\d+ odo=\d+ L=[\d.]+ km=[\d.]+ cut_odo=\d+ cuts=\d+ stalls=\d+ dropped=0 total_raw=800 '
                         r'stock fuel=1234 dist=567 avl=89', lg) is not None,
               'drive report with the stock per-drive values (log only)')
+        # the engine restarted with the CMU on: the car's drive total starts again, and so do the drive values
+        before = fuel_msg(ws)
+        poke(vshm, 'PID_Drv1AmntFuel_curr', 3)
+        for _ in range(15):
+            step(1, 8)
+        fn = fuel_msg(ws)
+        check(before is not None and fn is not None and before['used'] * 5000 > 200 and fn['used'] * 5000 < 20 and
+              fn['up'] < 5 and before['up'] > 20 and 7.0 < fn['avg'] < 8.6,
+              f'a new drive in the car (its fuel total 1234 -> 3): DRIVE AVG, USED and TIME start again '
+              f'({before and (before["used"], before["up"])} -> {fn and (fn["used"], fn["up"], fn["avg"])})')
+        check('fuel drive new: car trip fuel 1234 -> 3' in open(log).read(), 'the new drive is logged')
         # a page opened later gets the FUEL values right after the TRACE history
         w2 = Ws(port, key='VVVVVVVVVVVVVVVVVVVVVV==')
         h = w2.json(hist=True)

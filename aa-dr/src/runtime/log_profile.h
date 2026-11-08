@@ -135,6 +135,8 @@ public:
     // The BETA controller's honest budget of its latest publication (-1:
     // none), before each observation (exit_jump "honest").
     void set_beta_honest(double m) { rec_honest_=m; }
+    // v1.0.7: the pipeline's newest GPS outage for the exit_jump row.
+    void set_wheel_episode(const navigation::WheelEpisode& e) { rec_.set_wheel_episode(e); }
     // Yaw-zero data rows and digest fields (default on).
     void set_yaw_rows(bool on) { yaw_rows_=on; }
     // VIM side-channel rows (default on; written only after channels() input).

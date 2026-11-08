@@ -83,15 +83,16 @@ static void jump_rules() {
 // ---- a synthetic drive through the recorder ----
 struct Drive {
     DriveRecordLog log;uint64_t t,utc;uint32_t call;double lat,lon,heading,kmh,yaw_mean;double honest;bool yaw_on;
+    int fd,rd;   // v1.0.7: half the front (slot 0 - 1) and rear (slot 2 - 3) differences, raw counts
     Drive():t(100*SEC),utc(1000),call(0),lat(37.5),lon(127.0),heading(90.0),kmh(36.0),yaw_mean(2048.0),honest(-1),
-            yaw_on(true) {
+            yaw_on(true),fd(0),rd(0) {
         log.set_model(model());log.set_zero_in_use(2048.0);
     }
     void motion(double seconds) {   // 10 Hz wheels and yaw windows of 5 samples
         const uint64_t end=t+uint64_t(seconds*1e9+0.5);
         while(t<end) {
             N::RawEvent w=N::RawEvent();w.kind=N::WHEELS;w.received_ns=t;
-            for(unsigned i=0;i<4;++i)w.raw[i]=uint16_t(lround(kmh*100+10000));
+            for(unsigned i=0;i<4;++i)w.raw[i]=uint16_t(lround(kmh*100+10000)+(i==0?fd:i==1?-fd:i==2?rd:-rd));
             log.motion(w,model());
             N::RawEvent y=N::RawEvent();y.kind=N::YAW;y.received_ns=t+MS;y.count=5;
             y.raw[0]=uint16_t(lround(yaw_mean*5));
@@ -169,6 +170,9 @@ static void exit_jump_row() {
     assert(fabs(field(r,"along_m")-40.0)<0.2 && fabs(field(r,"cross_m")-10.0)<0.2 && fabs(field(r,"jump_m")-41.2)<0.2);
     // 41 m < 50 m: R1 off for the distance only; R2 off (148 km/h).
     assert(has(r,"\"r1\":false,\"r1_acc\":true,\"r1_dt\":true,\"r1_dist\":false,\"r1_speed\":true,\"r2\":false,"));
+    // v1.0.7 schema 2: no pipeline outage was handed over: no headings.
+    assert(has(r,"{\"kind\":\"exit_jump\",\"schema\":2,") &&
+           has(r,"\"wheel_brg\":null,\"gyro_brg\":null,\"wheel_dbrg\":null,\"gyro_dbrg\":null,\"wheel_steps\":0,\"gyro_steps\":0}"));
     // The next fixes end nothing; a later episode without replacement gives no row.
     d.motion(1.0);d.fix();d.motion(1.0);
     A::Observation p=d.position(0,A::POSITION_LOST,d.utc);d.log.observation(p,-1,d.t,sink,0);
@@ -183,6 +187,28 @@ static void exit_jump_row() {
     const std::vector<std::string> u=rows("exit_jump");
     assert(u.size()==1 && has(u[0],"\"ep\":2,") && has(u[0],"\"fix_acc\":null,") && has(u[0],"\"fix_send_ms\":null,") &&
            has(u[0],"\"r1\":true,"));
+    // v1.0.7: the pipeline outage that started at this episode's loss time
+    // (or later) gives both exit headings and the step counts; one that
+    // started before the loss (an older outage) gives none; a failed shadow
+    // gives only the wheel heading.
+    for(unsigned c=0;c<3;++c) {
+        out.clear();
+        Drive e;
+        for(unsigned k=0;k<3;++k) { e.fix();e.motion(1.0); }
+        N::WheelEpisode w;memset(&w,0,sizeof w);
+        w.start_ns=c==1?e.t-SEC:e.t;w.end_ns=e.t+3*SEC;w.shadow_ok=c!=2;w.active=true;
+        w.wheel_heading_rad=92.0*PI/180.0;w.gyro_heading_rad=-280.0*PI/180.0;   // 80 deg
+        w.wheel_steps=55;w.gyro_steps=5;
+        e.honest=20;
+        for(unsigned k=0;k<3;++k) { e.log.set_wheel_episode(w);e.lost(e.lat,e.lon,92.0,10.0,20000);e.motion(1.0); }
+        w.active=false;e.log.set_wheel_episode(w);
+        e.heading=95.0;e.fix();
+        const std::vector<std::string> x=rows("exit_jump");
+        assert(x.size()==1);
+        if(c==0) assert(has(x[0],"\"wheel_brg\":92.0,\"gyro_brg\":80.0,\"wheel_dbrg\":3.0,\"gyro_dbrg\":15.0,\"wheel_steps\":55,\"gyro_steps\":5}"));
+        if(c==1) assert(has(x[0],"\"wheel_brg\":null,\"gyro_brg\":null,\"wheel_dbrg\":null,\"gyro_dbrg\":null,\"wheel_steps\":0,\"gyro_steps\":0}"));
+        if(c==2) assert(has(x[0],"\"wheel_brg\":92.0,\"gyro_brg\":null,\"wheel_dbrg\":3.0,\"gyro_dbrg\":null,\"wheel_steps\":55,"));
+    }
     puts("drive rows: exit_jump at the first stock fix after a replacement episode, paired and unpaired, passed");
 }
 
@@ -230,7 +256,7 @@ static void fix1_rows() {
     // t_ms, mode, lat/lon e7, speed mm/s, bearing e6, accuracy mm, satellites,
     // window ms, yaw sum (10 windows x 5 samples x +1), samples, wheel km/h e1, wheel events.
     char want[256];
-    snprintf(want,sizeof want,"{\"kind\":\"fix1\",\"d\":[%llu,1,375123456,1270654321,10000,123456789,4321,-1,1000,50,50,360,10]}",
+    snprintf(want,sizeof want,"{\"kind\":\"fix1\",\"d\":[%llu,1,375123456,1270654321,10000,123456789,4321,-1,1000,50,50,360,10,0,0]}",
              (unsigned long long)(d.t/MS));
     if(f[0]!=want)fprintf(stderr,"got  %s\nwant %s\n",f[0].c_str(),want);
     assert(f[0]==want);
@@ -241,7 +267,11 @@ static void fix1_rows() {
     d.log.observation(again,-1,d.t,sink,0);
     d.motion(1.0);d.fix(1000);
     f=rows("fix1");
-    assert(f.size()==2 && has(f[1],",2000,100,100,360,20]}"));
+    assert(f.size()==2 && has(f[1],",2000,100,100,360,20,0,0]}"));
+    // v1.0.7: front and rear difference sums over the same 10 wheel events
+    // (slot 0 - 1 = +6 counts, slot 2 - 3 = -4 counts each); the mean stays.
+    d.fd=3;d.rd=-2;d.motion(1.0);d.fix(1000);d.fd=d.rd=0;
+    assert(has(rows("fix1").back(),",1000,50,50,360,10,60,-40]}"));
     // A bearing that rounds to 360 deg is 0 (as the adapter encodes it).
     d.motion(1.0);d.heading=359.9999996;d.fix();
     assert(has(rows("fix1").back(),",11111,0,4000,") || has(rows("fix1").back(),",10000,0,4000,"));
@@ -436,7 +466,10 @@ static void sizes() {
     out.clear();gate_open=true;
     // Extreme values still give complete rows.
     Drive d;d.t=9999999*SEC;d.lat=-89.9999999;d.lon=-179.9999999;d.heading=359.999999;d.kmh=399.0;d.honest=99999.0;
-    d.yaw_mean=0.2;d.motion(30.0);d.fix();   // 116 days of uptime, a yaw rail and a 30 s window
+    d.yaw_mean=0.2;d.fd=15000;d.rd=-15000;    // v1.0.7: large difference sums (raw stays in u16)
+    d.motion(30.0);d.fix();   // 116 days of uptime, a yaw rail and a 30 s window
+    N::WheelEpisode w;memset(&w,0,sizeof w);w.start_ns=d.t;w.shadow_ok=true;w.wheel_heading_rad=-1e-9;
+    w.gyro_heading_rad=6.2831;w.wheel_steps=w.gyro_steps=4294967295U;d.log.set_wheel_episode(w);
     d.lost(89.9999999,179.9999999,359.999999,999.0,4000000000U);d.motion(0.1);
     d.fix(4000000000U);d.motion(2.0);
     const std::vector<std::string> e=rows("exit_jump"),f=rows("fix1");
@@ -446,7 +479,8 @@ static void sizes() {
         if(starts(out[i],"{\"kind\":\"yaw_learn\""))assert(out[i].size()+1<=DriveRecordLog::max_row_bytes(DriveRecordLog::LEARN));
     printf("drive rows: longest synthetic exit_jump %zu B, fix1 %zu B (buffer %zu); sizeof(DriveRecordLog) %zu B\n",
            e[0].size(),f[0].size(),DriveRecordLog::ROW_CAPACITY,sizeof(DriveRecordLog));
-    assert(e[0].size()<DriveRecordLog::ROW_CAPACITY && sizeof(DriveRecordLog)<=32768);
+    assert(e[0].size()+1<=DriveRecordLog::max_row_bytes(DriveRecordLog::EXIT) && e[0].size()<DriveRecordLog::ROW_CAPACITY &&
+           sizeof(DriveRecordLog)<=32768);
 }
 
 // GPS flapping every second (LOST/FIX) for an hour with a LOCATION every
@@ -480,7 +514,9 @@ static void flapping_budget() {
            (unsigned long long)exit_rate,(unsigned long long)lost_rate);
     fflush(stdout);
     assert(n[1]<=63 && n[2]<=63+61 && n[1]+exit_rate==1799 && lost_rate>=1700);
-    assert(bytes<=worst && worst<600000.0);
+    // v1.0.7: the wider fix1 (172 B) and exit_jump (660 B) rows raise the
+    // bound from 576 KB/h to 729 KB/h (validation/WHEEL_HEADING_V107_2026-11-08.md).
+    assert(bytes<=worst && worst<750000.0);
 }
 
 int main() {

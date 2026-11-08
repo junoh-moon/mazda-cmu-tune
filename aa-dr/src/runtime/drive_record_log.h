@@ -24,6 +24,10 @@
 //    fixes >= 10 km/h, course deviation <= 10 deg, rate corrected), written
 //    at each GPS-lost episode start and every 60 s while it is valid. It is
 //    never used by the DR (the BETA zero stays the profile constant);
+//  * v1.0.7 (validation/WHEEL_HEADING_V107_2026-11-08.md): fix1 also sums
+//    the front (slot 0 - 1) and rear (slot 2 - 3) wheel differences;
+//    exit_jump (schema 2) also carries the pipeline's outage headings (the
+//    product's front-wheel heading and the gyro shadow) and step counts;
 //  * rec_drop: counts of the rows above that the gate refused (with the
 //    reason) or a rate limit suppressed, at most one row per 60 s.
 // Every row kind has a rate limit, so the worst case (GPS flapping every
@@ -64,7 +68,7 @@ public:
     // fix1: the 1 Hz GPS rate with a burst for receipt jitter.
     static uint64_t refill_ns(unsigned l) { return l==L_FIX1?SEC:60*SEC; }
     static unsigned burst(unsigned l) { return l==L_FIX1?8:3; }
-    static const size_t ROW_CAPACITY=640;
+    static const size_t ROW_CAPACITY=768;
     static double moving_kmh() { return 5.0; }
     static double learn_kmh() { return 10.0; }
     static double learn_dev_deg() { return 10.0; }
@@ -73,7 +77,9 @@ public:
     // with extreme values) and the upper bound of the bytes per hour from
     // the rate limits: the periodic yaw_learn rows are at most one per
     // LEARN_PERIOD_NS, rec_drop one per DROP_PERIOD_NS.
-    static size_t max_row_bytes(unsigned r) { return r==FIX1?130:r==EXIT?ROW_CAPACITY:360; }
+    // v1.0.7: fix1 130 -> 172 (two int64 difference sums), exit_jump 640 ->
+    // 660 (the outage headings; the buffer is ROW_CAPACITY).
+    static size_t max_row_bytes(unsigned r) { return r==FIX1?172:r==EXIT?660:360; }
     static double worst_case_bytes_per_hour() {
         double rows[LIMITS];
         for(unsigned l=0;l<LIMITS;++l)rows[l]=3600.0*SEC/double(refill_ns(l))+burst(l);
@@ -88,6 +94,7 @@ public:
         acc_=Acc();fix_n_=fix_head_=0;learn_=Learn();learn_ok_=0;last_learn_row_=0;
         pending_=Pending();ep_=Episode();episodes_=0;sent_=Sent();
         have_cls_=false;last_cls_=0;have_key_=false;memset(&key_,0,sizeof key_);
+        memset(&wheel_ep_,0,sizeof wheel_ep_);
         diag_seen_=false;zero_in_use_=2048.0;rad_per_count_=-0.000658615;
         for(unsigned l=0;l<LIMITS;++l) { tokens_[l]=burst(l)*1000ULL;refilled_[l]=0;rate_[l]=0; }
         for(unsigned r=0;r<ROWS;++r)drops_[r]=0;
@@ -96,6 +103,9 @@ public:
     }
     // The yaw zero the BETA dead reckoning uses (journaled as "used").
     void set_zero_in_use(double counts) { zero_in_use_=counts; }
+    // The pipeline's newest GPS outage (Pipeline::wheel_episode()), set by
+    // the worker before each observation/poll; read only by exit_jump.
+    void set_wheel_episode(const navigation::WheelEpisode& e) { wheel_ep_=e; }
     // The model's signed yaw scale (rad per count) for the rate correction.
     void set_model(const navigation::ModelProfile& m) { rad_per_count_=m.yaw_rad_per_count; }
     static const char* name(unsigned r) {
@@ -116,6 +126,7 @@ public:
             double v=0;
             for(unsigned i=0;i<4;++i)v+=(e.raw[i]*model.wheel_kmh_per_count+model.wheel_zero_kmh)*0.25;
             acc_.wsum+=v;++acc_.wn;
+            acc_.fdiff+=int64_t(e.raw[0])-int64_t(e.raw[1]);acc_.rdiff+=int64_t(e.raw[2])-int64_t(e.raw[3]);
             return;
         }
         if(e.kind!=navigation::YAW)return;
@@ -238,7 +249,7 @@ public:
 
 private:
     struct Bin { uint64_t idx; int64_t ysum; uint64_t yn; uint64_t cover; };
-    struct Acc { int64_t ysum; uint64_t yn; double wsum; uint64_t wn; uint64_t since; };
+    struct Acc { int64_t ysum; uint64_t yn; double wsum; uint64_t wn; uint64_t since; int64_t fdiff,rdiff; };
     struct Fix { uint64_t t; double course,kmh; bool valid; };
     struct Key { uint64_t utc; double lat,lon,heading; };
     // The last LOCATION (type 1) sent, as it left (outgoing bytes).
@@ -252,6 +263,10 @@ private:
         bool have,paired,repoll,exit; uint32_t call; uint64_t t,send_t; int32_t mode; int64_t sat;
         double lat,lon,heading,kmh,acc_m; Acc acc; Episode ep; Sent anchor;
     };
+    static double deg360(double rad) {
+        double d=fmod(rad*180.0/3.14159265358979323846,360.0);if(d<0)d+=360.0;
+        return d;
+    }
     static bool is_finite(double v) { return v==v && v<1e300 && v>-1e300; }
     static uint32_t get32(const uint8_t* p) {
         return uint32_t(p[0])|(uint32_t(p[1])<<8)|(uint32_t(p[2])<<16)|(uint32_t(p[3])<<24);
@@ -405,7 +420,9 @@ private:
     // fix1 "d": [t_ms, mode, lat_e7, lon_e7, speed_mm_s, bearing_e6,
     // accuracy_mm (-1 unpaired), satellites (-1 unknown), acc_ms (window of
     // the sums below, ms), yaw_sum (sum of counts - 2048 per sample), yaw_n
-    // (samples), wheel_kmh_e1 (mean, -1 none), wheel_n (events)].
+    // (samples), wheel_kmh_e1 (mean, -1 none), wheel_n (events), front_diff
+    // (sum of raw slot 0 - slot 1 over the wheel_n events, 0.01 km/h),
+    // rear_diff (the same for slot 2 - slot 3)].
     void write_fix1(const Pending& p,Sink sink,void* context) {
         const int sat=p.sat>=0 && p.sat<=255?int(p.sat):-1;
         const double wheel=p.acc.wn?p.acc.wsum/double(p.acc.wn):-1;
@@ -415,13 +432,13 @@ private:
         if(brg_e6>=360000000LL)brg_e6-=360000000LL;   // 359.9999996 rounds to 360: 0 (as the adapter)
         char row[ROW_CAPACITY];
         const int n=snprintf(row,sizeof row,
-            "{\"kind\":\"fix1\",\"d\":[%llu,%d,%lld,%lld,%lld,%lld,%lld,%d,%llu,%lld,%llu,%lld,%llu]}",
+            "{\"kind\":\"fix1\",\"d\":[%llu,%d,%lld,%lld,%lld,%lld,%lld,%d,%llu,%lld,%llu,%lld,%llu,%lld,%lld]}",
             (unsigned long long)(p.t/MS),int(p.mode),scaled(p.lat,1e7),scaled(p.lon,1e7),
             is_finite(p.kmh) && p.kmh>=0?scaled(p.kmh/3.6,1000.0):-1LL,brg_e6,
             p.paired && p.acc_m>=0?scaled(p.acc_m,1000.0):-1LL,sat,
             (unsigned long long)(p.acc.since && p.t>p.acc.since?(p.t-p.acc.since)/MS:0),
             (long long)p.acc.ysum,(unsigned long long)p.acc.yn,wheel>=0?scaled(wheel,10.0):-1LL,
-            (unsigned long long)p.acc.wn);
+            (unsigned long long)p.acc.wn,(long long)p.acc.fdiff,(long long)p.acc.rdiff);
         if(n>0 && size_t(n)<sizeof row)emit(FIX1,row,sink,context);
     }
     // dt_ms: POSITION hook time of the fix minus the hook time of the last
@@ -439,20 +456,30 @@ private:
         num(sa,a.acc_m,a.acc_m>=0,"%.2f");num(hon,q.honest,q.reps && q.honest>=0,"%.2f");
         num(imp,j.implied_kmh,j.implied_kmh>=0);
         if(p.paired)snprintf(fs,sizeof fs,"%llu",(unsigned long long)(p.send_t/MS));else strcpy(fs,"null");
+        // v1.0.7: the newest pipeline outage that started in this episode.
+        const navigation::WheelEpisode& w=wheel_ep_;
+        const bool have_w=w.start_ns && q.lost_ns && w.start_ns>=q.lost_ns && w.start_ns<=p.t;
+        const bool have_g=have_w && w.shadow_ok;
+        const bool fix_ok=is_finite(p.heading);
+        char wb[24],gb[24],wd[24],gd[24];
+        num(wb,have_w?deg360(w.wheel_heading_rad):0,have_w);num(gb,have_g?deg360(w.gyro_heading_rad):0,have_g);
+        num(wd,have_w?wrap180(p.heading-deg360(w.wheel_heading_rad)):0,have_w && fix_ok);
+        num(gd,have_g?wrap180(p.heading-deg360(w.gyro_heading_rad)):0,have_g && fix_ok);
         char row[ROW_CAPACITY];
         const int n=snprintf(row,sizeof row,
-            "{\"kind\":\"exit_jump\",\"schema\":1,\"mono_ns\":%llu,\"ep\":%u,\"fix_ms\":%llu,\"fix_send_ms\":%s,"
+            "{\"kind\":\"exit_jump\",\"schema\":2,\"mono_ns\":%llu,\"ep\":%u,\"fix_ms\":%llu,\"fix_send_ms\":%s,"
             "\"mode\":%d,\"lost_ms\":%llu,\"reps\":%u,\"rep_ms\":%llu,\"stock\":%u,\"stock_after\":%u,"
             "\"sent_choice\":%d,\"sent_ms\":%llu,\"dt_ms\":%.0f,\"jump_m\":%.1f,\"along_m\":%s,"
             "\"cross_m\":%s,\"sent_brg\":%s,\"fix_brg\":%s,\"dbrg\":%s,\"sent_kmh\":%s,\"fix_kmh\":%s,"
             "\"sent_acc\":%s,\"fix_acc\":%s,\"honest\":%s,\"r1\":%s,\"r1_acc\":%s,\"r1_dt\":%s,\"r1_dist\":%s,"
-            "\"r1_speed\":%s,\"r2\":%s,\"r2_kmh\":%s}",
+            "\"r1_speed\":%s,\"r2\":%s,\"r2_kmh\":%s,\"wheel_brg\":%s,\"gyro_brg\":%s,\"wheel_dbrg\":%s,"
+            "\"gyro_dbrg\":%s,\"wheel_steps\":%u,\"gyro_steps\":%u}",
             (unsigned long long)now,episodes_,(unsigned long long)(p.t/MS),fs,int(p.mode),
             (unsigned long long)(p.t>q.lost_ns?(p.t-q.lost_ns)/MS:0),q.reps,
             (unsigned long long)(q.last_rep>q.first_rep?(q.last_rep-q.first_rep)/MS:0),q.stock,q.stock_after,
             a.choice,(unsigned long long)(a.t/MS),dt_ms,j.jump_m,
             along,cross,sb,fixb,dbrg,sk,fixk,sa,fixa,hon,b(j.r1),b(j.r1_acc),b(j.r1_dt),b(j.r1_dist),
-            b(j.r1_speed),b(j.r2),imp);
+            b(j.r1_speed),b(j.r2),imp,wb,gb,wd,gd,have_w?unsigned(w.wheel_steps):0U,have_w?unsigned(w.gyro_steps):0U);
         if(n>0 && size_t(n)<sizeof row)emit(EXIT,row,sink,context);
     }
     static const char* b(bool v) { return v?"true":"false"; }
@@ -493,6 +520,7 @@ private:
     bool have_key_; Key key_;
     bool diag_seen_;
     double zero_in_use_,rad_per_count_;
+    navigation::WheelEpisode wheel_ep_;
     uint64_t tokens_[LIMITS],refilled_[LIMITS],rate_[LIMITS];
     uint64_t drops_[ROWS],why_[GATES],next_drop_;
 };

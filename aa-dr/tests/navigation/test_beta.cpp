@@ -40,6 +40,10 @@ struct Plan {
     unsigned end_ms;
     std::function<double(unsigned)> wheel;      // km/h at ms
     std::function<unsigned(unsigned)> yaw;      // raw mean at ms
+    // v1.0.7: the body turn rate (rad/s, clockwise) the front wheels
+    // report at ms. run() sets the front difference so that the outage
+    // wheel rate under the eps fallback is this rate (0: straight).
+    std::function<double(unsigned)> turn;
     std::vector<std::pair<unsigned,int> > reverse;
     std::vector<Fix> fixes;
     std::function<void(Pipeline&,unsigned)> each;
@@ -48,10 +52,12 @@ struct Plan {
     Plan():end_ms(0),epoch(1),yaw_count(1) {
         wheel=[](unsigned){return 36.0;};
         yaw=[](unsigned){return STRAIGHT;};
+        turn=[](unsigned){return 0.0;};
     }
     // A change-only producer that has been seen leaving reverse (3.4).
     void boot_reverse() { reverse.push_back(std::make_pair(0u,1)); reverse.push_back(std::make_pair(100u,0)); }
 };
+static double angle_error(double a,double b) { return std::fabs(std::remainder(a-b,360.0)); }
 static uint64_t utc_at(unsigned ms) { return 1700000000ULL+ms/1000; }
 static Fix fix(unsigned ms,int mode=1,double kmh=36,double heading=0) {
     Fix f; f.ms=ms; f.mode=mode; f.kmh=kmh; f.heading=heading; f.hdop=1.0; f.utc=utc_at(ms); f.lon=135;
@@ -89,6 +95,12 @@ static void run(Pipeline& p,const Plan& plan,unsigned from=0) {
         }
         RawEvent w=raw(WHEELS,ms,++seq,plan.epoch);
         for(unsigned i=0;i<4;++i) w.raw[i]=uint16_t(wheel_raw(plan.wheel(ms)));
+        // v1.0.7: the front difference (km/h) whose wheel rate under the eps
+        // fallback is the plan's turn rate, rounded once to 0.01 km/h.
+        const double v=plan.wheel(ms),d=v>0?(plan.turn(ms)*WHEEL_TRACK_M+WHEEL_EPS_FALLBACK*v/3.6)*3.6:0.0;
+        if(::lround(d*100)!=0) {
+            w.raw[0]=uint16_t(wheel_raw(plan.wheel(ms)+d/2)); w.raw[1]=uint16_t(w.raw[0]-::lround(d*100));
+        }
         CHECK(p.enqueue_raw(w)==PIPELINE_OK);
         RawEvent y=raw(YAW,ms,++seq,plan.epoch); y.raw[0]=uint16_t(plan.yaw(ms)); y.count=uint16_t(plan.yaw_count);
         const PipelineResult yr=p.enqueue_raw(y);
@@ -141,9 +153,17 @@ static void latch_seeds_from_change_only_stream() {
     adapter::DrSnapshot s; BetaModelInput in;
     CHECK(publish(p,end,&s,&in)==runtime::CORE_BRIDGE_OK);
     CHECK(s.ready&&s.beta&&!s.profile_verified&&!s.input_quality_verified&&!s.speed_only);
-    CHECK(std::fabs(s.speed_mps-10)<1e-6 && std::fabs(s.travel_bearing_deg)<1e-6);
+    // v1.0.7: the 1.4 s outage at the end uses the front-wheel rate. The
+    // synthetic wheels are straight under the eps fallback up to the 0.01
+    // km/h rounding, so the bearing is within 0.01 deg of the gyro's 0.
+    const WheelEpisode& w=p.wheel_episode();
+    CHECK(w.wheel_steps>0 && w.gyro_steps==0 && w.shadow_ok && w.gyro_heading_rad==0);
+    CHECK(std::fabs(s.speed_mps-10)<1e-6 && std::fabs(angle_error(s.travel_bearing_deg,0))<0.01 &&
+          std::fabs(angle_error(s.travel_bearing_deg,w.wheel_heading_rad*180/std::acos(-1.0)))<1e-6);
     CHECK(s.valid_until_mono_ns==in.snapshot.frontier_ns+500000000ULL);
-    CHECK(in.rotation_rad==0 && in.rotation_budget_m==0); // yaw 2048 is straight for BETA
+    // yaw 2048 is straight for BETA; v1.0.7: the rotation part counts the
+    // wheel rate actually integrated (the rounding residual above).
+    CHECK(in.rotation_rad<2e-4 && in.rotation_budget_m<0.01);
 
     // The same stream without the latch keeps the original 250 ms lease.
     Pipeline lease; init(lease,false,false);
@@ -480,7 +500,9 @@ static void budget_formula_and_limit() {
             CHECK(std::fabs(in.snapshot.error_budget_m-core)<0.05);
             const double lease=double(s.valid_until_mono_ns-in.snapshot.frontier_ns)/1e9;
             CHECK(std::fabs(lease-0.5)<1e-12);
-            CHECK(in.rotation_rad==0 && in.rotation_budget_m==0);
+            // v1.0.7: the outage integrates the wheel rate; the straight
+            // synthetic wheels leave a rounding residual (before: exactly 0).
+            CHECK(in.rotation_rad<5e-5*t+1e-9);
             CHECK(s.accuracy_m==in.snapshot.error_budget_m+in.rotation_budget_m+
                   (s.speed_mps+b.speed_error_mps)*lease+
                   s.speed_mps*b.rotation_budget_per_rad*in.rotation_rad*(age+lease));
@@ -552,6 +574,9 @@ static void accuracy_boundary_and_heading_withdrawal() {
     Plan plan=straight(ANCHOR_MS+14000,20);
     plan.wheel=[](unsigned){return 20.0;};
     plan.yaw=[](unsigned ms){return ms>=LOST_MS+80?yaw_raw(0.3):STRAIGHT;};
+    // v1.0.7: the wheels turn from the same instant as the yaw window that
+    // closes at LOST_MS+80 (it covers LOST_MS-20 on).
+    plan.turn=[](unsigned ms){return ms>=LOST_MS-20?0.3:0.0;};
     runtime::CoreBridgeResult last=runtime::CORE_BRIDGE_OK; unsigned withdrawn=0;
     double rotation_budget=0;
     plan.each=[&](Pipeline& q,unsigned ms) {
@@ -692,7 +717,6 @@ static void beta_location_bearing_normalised() {
 // from the dead-reckoned estimate only inside the bounded envelope (60 s since
 // that position, honest budget <= 40 m) and when every rejected data-valid fix
 // in between agreed with the estimate; otherwise REFUSED (stock outage).
-static double angle_error(double a,double b) { return std::fabs(std::remainder(a-b,360.0)); }
 static bool last_entry(const Pipeline& p,BetaAnchorRecord* out) {
     for(uint64_t q=p.beta_anchor_sequence();q>0;--q)
         if(p.beta_anchor_record(q,out)&&(out->gate==BETA_GATE_ENTRY_FRESH||
@@ -1004,6 +1028,7 @@ static void tunnel_keeps_data_validity_and_accepts_turns() {
         Plan plan; plan.boot_reverse(); plan.end_ms=6000;
         plan.wheel=[](unsigned){return 5.0;};
         plan.yaw=[](unsigned){return yaw_raw(0.2);}; // turning is not a veto
+        plan.turn=[](unsigned){return 0.2;}; // v1.0.7: the wheels turn too
         plan.fixes.push_back(fix(410,1,5,350));
         plan.fixes.push_back(fix(1410,1,5,354));
         plan.fixes.push_back(fix(2410,1,5,356));
@@ -1375,7 +1400,11 @@ static void yaw_window_mean_is_exact() {
         if(ms<ANCHOR_MS+8000 || heading>=0) return;
         adapter::DrSnapshot s; BetaModelInput in;
         CHECK(publish(q,ms,&s,&in)==runtime::CORE_BRIDGE_OK);
-        heading=in.snapshot.body_heading_rad;
+        // v1.0.7: the outage heading follows the wheels; the gyro path is
+        // the shadow (the shipped rule from the same start, same frontier).
+        CHECK(q.wheel_episode().active && q.wheel_episode().shadow_ok &&
+              q.wheel_episode().end_ns==in.snapshot.frontier_ns);
+        heading=q.wheel_episode().gyro_heading_rad;
     };
     run(p,plan);
     const double expected=0.5*0.000658615*(8.0+0.01);   // 0.5 count * rad/s per count * ~8 s
@@ -1646,7 +1675,12 @@ static void tunnel_zero_wheel_yaw_holds_heading() {
     CHECK(p.beta_core_failure()==MX5_DR_OK);
     adapter::DrSnapshot out;
     CHECK(runtime::map_model_publication(p.model_publication(T(plan.end_ms)),profile,&out)==runtime::CORE_BRIDGE_OK);
-    CHECK(out.speed_mps==0 && out.travel_bearing_deg==0);
+    // v1.0.7: the 400 ms of outage motion used the (straight) front-wheel
+    // rate; the stop holds that heading, a rounding residual from the gyro's
+    // exact 0, and the gyro shadow stays at 0.
+    const WheelEpisode& w=p.wheel_episode();
+    CHECK(w.wheel_steps>0 && w.shadow_ok && w.gyro_heading_rad==0 && std::fabs(std::remainder(w.wheel_heading_rad,2*std::acos(-1.0)))<1e-4);
+    CHECK(out.speed_mps==0 && std::fabs(angle_error(out.travel_bearing_deg,w.wheel_heading_rad*180/std::acos(-1.0)))<1e-9);
     CHECK(p.status().core_result==MX5_DR_E_FRAME); // default SHADOW unchanged
 }
 // Body heading of the BETA core estimate (degrees, 0..360).
@@ -1667,6 +1701,9 @@ static void tunnel_restart_with_yaw_leading_the_wheels_stays_engaged() {
         plan.reverse.push_back(std::make_pair(LOST_MS+9000,1));
         plan.wheel=[=](unsigned ms){return ms<stop_ms?36.0:ms<go_ms?0.0:2.0;};
         plan.yaw=[=](unsigned ms){return ms<yaw_ms?STRAIGHT:yaw_raw(0.2);};
+        // v1.0.7: the outage heading follows the front wheels, so the steering
+        // start turns them too (0.2 rad/s at a 1.50 m track).
+        plan.turn=[=](unsigned ms){return ms<go_ms?0.0:0.2;};
         unsigned dropped=0,still=0,moving=0;
         double before=-1,at_go=-1;
         plan.each=[&](Pipeline& q,unsigned ms) {
@@ -2244,7 +2281,9 @@ static const double RAIL_LOW_RATE=(0.0-2048.0)*-0.000658615;      // ... and at 
 static const double RAIL_EXCESS=runtime::BETA_YAW_RAIL_EXCESS_DEG_S*3.14159265358979323846/180.0;
 struct RailRun {
     bool seeded, latched;
-    double heading, budget, error_m, turn, excess;
+    // v1.0.7: heading is the gyro path (the outage's gyro shadow, the
+    // shipped rule); wheel_heading is the product heading (front wheels).
+    double heading, wheel_heading, budget, error_m, turn, excess;
     uint64_t resets; uint32_t breaks; mx5_dr_result core_result;
     YawRailCounts rail;
 };
@@ -2260,7 +2299,9 @@ static RailRun rail_run(unsigned policy,unsigned sum,unsigned from_ms,unsigned t
     run(p,plan);
     RailRun r;
     r.seeded=p.beta_seeded(); r.latched=p.reverse_latched();
-    r.heading=p.beta_estimate().body_heading_rad; r.budget=p.beta_heading_budget_rad();
+    CHECK(p.wheel_episode().shadow_ok);
+    r.heading=p.wheel_episode().gyro_heading_rad; r.wheel_heading=p.beta_estimate().body_heading_rad;
+    r.budget=p.beta_heading_budget_rad();
     r.error_m=p.beta_estimate().error_budget_m+p.beta_rotation_budget_m();
     r.turn=p.g3_motion().turn_rad; r.excess=p.g3_motion().rail_excess_rad;
     r.resets=p.status().resets; r.breaks=p.g3_motion().breaks; r.core_result=p.status().core_result;
@@ -2299,8 +2340,11 @@ static void yaw_rail_saturation_while_driving_keeps_the_chain() {
     CHECK(std::fabs(wrapped(high.heading-ref.heading)-RAIL_HIGH_RATE*1.0)<1e-6);
     CHECK(std::fabs(high.turn-ref.turn-RAIL_HIGH_RATE*1.0)<1e-9);
     CHECK(std::fabs(high.excess-RAIL_EXCESS*1.0)<1e-9 && near.excess==0 && ref.excess==0);
-    const double rotation_extra=0.10*(std::fabs(RAIL_HIGH_RATE)-(4093.0-2048.0)*0.000658615);
-    CHECK(std::fabs(high.budget-near.budget-RAIL_EXCESS-rotation_extra)<1e-6);
+    // v1.0.7: the product integrates the (identical) wheel rate, so its
+    // heading and rotation budget do not see the rail; the core still adds
+    // the rail encoding's excess allowance.
+    CHECK(high.wheel_heading==near.wheel_heading && high.wheel_heading==ref.wheel_heading);
+    CHECK(std::fabs(high.budget-near.budget-RAIL_EXCESS)<1e-6);
     CHECK(high.error_m>near.error_m);                 // the heading allowance reaches the position budget
     CHECK(high.rail.moving==10 && high.rail.parked==0 && high.rail.reset==0);
     CHECK(std::fabs(high.rail.rail_s-1.0)<1e-9 && !near.rail.moving && !ref.rail.moving);
@@ -2399,6 +2443,156 @@ static void g3_taint_ends_on_every_unconfirmed_origin_loss() {
         CHECK(origin);
     }
 }
+
+// ---- v1.0.7 front-wheel outage heading (validation/WHEEL_HEADING_V107_2026-11-08.md)
+static void wheel_rate_sign_and_scale() {
+    const double pi=std::acos(-1.0);
+    // 1 km/h of left-minus-right front difference at eps 0: +10.61 deg/s,
+    // clockwise positive like the product gyro rate (a raw mean below 2048
+    // gives a positive gyro rate; the vehicle data pair a positive gyro rate
+    // with slot 0 faster than slot 1).
+    const double r=wheel_yaw_rate(1/3.6,10,0);
+    CHECK(r>0 && std::fabs(r*180/pi-10.6103)<1e-3 && wheel_yaw_rate(-1/3.6,10,0)==-r);
+    CHECK((yaw_raw(0.1)-2048.0)*research_model_profile().yaw_rad_per_count>0);
+    // eps: a straight car reads w0-w1 = eps*v.
+    CHECK(std::fabs(wheel_yaw_rate(WHEEL_EPS_FALLBACK*20,20,WHEEL_EPS_FALLBACK))<1e-15);
+    CHECK(WHEEL_EPS_FALLBACK==-0.00055 && WHEEL_TRACK_M==1.50);
+    // Pipeline: a left-faster front pair in the outage turns the BETA heading
+    // clockwise at the wheel rate while the straight gyro shadow stays at 0.
+    Pipeline p; init(p,true,false); CHECK(p.enable_beta(runtime::beta_profile_tunnel()));
+    Plan plan=straight(LOST_MS+5000);
+    plan.turn=[](unsigned ms){return ms>=LOST_MS+80?0.1:0.0;};
+    run(p,plan);
+    const WheelEpisode& w=p.wheel_episode();
+    CHECK(w.active && w.shadow_ok && w.gyro_steps==0 && w.wheel_steps>=45 && w.gyro_heading_rad==0);
+    CHECK(!w.eps_learned && w.eps==WHEEL_EPS_FALLBACK);
+    CHECK(std::fabs(w.wheel_heading_rad-0.1*double(w.end_ns-T(LOST_MS+80))/1e9)<0.002 && p.beta_estimate().body_heading_rad==w.wheel_heading_rad);
+}
+static void wheel_rate_fallback_conditions() {
+    const uint64_t end=T(5000);
+    CHECK(wheel_rate_usable(true,end-WHEEL_STALE_NS,end,false,0,1.0,0.1,2.0));
+    CHECK(!wheel_rate_usable(false,end,end,false,0,1.0,0.1,2.0));                     // no wheel event
+    CHECK(!wheel_rate_usable(true,end-WHEEL_STALE_NS-1,end,false,0,1.0,0.1,2.0));     // stale
+    CHECK(!wheel_rate_usable(true,end+1,end,false,0,1.0,0.1,2.0));                    // from the future
+    CHECK(!wheel_rate_usable(true,end,end,true,0,1.0,0.1,2.0));                       // zero conflict
+    CHECK(!wheel_rate_usable(true,end,end,false,1,1.0,0.1,2.0));                      // reverse
+    CHECK(!wheel_rate_usable(true,end,end,false,0,WHEEL_FRONT_STOP_MPS,0.1,2.0));      // a front wheel stopped
+    CHECK(wheel_rate_usable(true,end,end,false,0,WHEEL_FRONT_STOP_MPS+1e-9,0.1,2.0));
+    CHECK(!wheel_rate_usable(true,end,end,false,0,1.0,2.0001,2.0));                   // not physical
+    CHECK(!wheel_rate_usable(true,end,end,false,0,1.0,::nan(""),2.0));
+    // In the pipeline: reverse latched 1 and a stopped front wheel give gyro
+    // intervals (counted), the moving forward intervals use the wheels.
+    {
+        Pipeline p; init(p,true,false); CHECK(p.enable_beta(runtime::beta_profile_tunnel()));
+        Plan plan=straight(LOST_MS+3000);
+        plan.reverse.push_back(std::make_pair(LOST_MS+1080,1));
+        plan.wheel=[](unsigned ms){return ms<LOST_MS+1080?36.0:5.0;};   // slow, not a 3.4 contradiction
+        run(p,plan);
+        const WheelEpisode& w=p.wheel_episode();
+        CHECK(w.wheel_steps>=8 && w.wheel_steps<=12 && w.gyro_steps>=15 && w.shadow_ok);
+    }
+    {
+        // One front wheel at 0 while the others move (not the 3-equal-wheel
+        // conflict: the rears differ): the gyro rate is used.
+        Pipeline p; init(p,true,false); CHECK(p.enable_beta(runtime::beta_profile_tunnel()));
+        Plan plan=straight(LOST_MS+2000);
+        plan.turn=[](unsigned ms){return ms>=LOST_MS+980?-1.0:0.0;};   // -5.4 km/h: slot 0 at 0 at 2.7 km/h mean
+        plan.wheel=[](unsigned ms){return ms>=LOST_MS+980?2.7:36.0;};
+        run(p,plan);
+        const WheelEpisode& w=p.wheel_episode();
+        CHECK(w.wheel_steps>=8 && w.wheel_steps<=11 && w.gyro_steps>=8 && w.shadow_ok);
+    }
+}
+static void eps_learner_converges_and_falls_back() {
+    const double pi=std::acos(-1.0),eps_true=-0.0004,v=15.0;
+    WheelEps e;
+    CHECK(e.eps()==WHEEL_EPS_FALLBACK && !e.learned() && e.blocks()==0);
+    double course=0.0;
+    unsigned learned_at=0;
+    for(unsigned k=0;k<=4000;++k) {          // 400 s, 10 Hz wheels, 1 Hz fixes
+        const double t=k*0.1,omega=0.05*std::sin(t/7.0);
+        e.wheel(T(k*100),eps_true*v+WHEEL_TRACK_M*omega,v);
+        if(k%10==0) e.fix(T(k*100),1700000000ULL+k/10,true,std::fmod(course*180/pi+3600,360.0));
+        course+=omega*0.1;
+        if(e.blocks()<WHEEL_EPS_MIN_BLOCKS) CHECK(e.eps()==WHEEL_EPS_FALLBACK && !e.learned());
+        else if(!learned_at) learned_at=k;
+    }
+    CHECK(learned_at>=450 && learned_at<=560);    // 10 blocks of 5 fix intervals
+    CHECK(e.learned() && e.blocks()==80);
+    CHECK(std::fabs(e.eps()-eps_true)<2e-6);
+    // A re-polled fix (same utc) neither breaks nor counts; a bad fix and a
+    // wheel gap break the open block.
+    WheelEps g;
+    for(unsigned k=0;k<=60;++k) {
+        g.wheel(T(k*100),0,v);
+        if(k%10==0) { g.fix(T(k*100),1700000000ULL+k/10,true,0); g.fix(T(k*100+5),1700000000ULL+k/10,false,0); }
+    }
+    CHECK(g.blocks()==1);
+    WheelEps b;
+    for(unsigned k=0;k<=60;++k) { b.wheel(T(k*100),0,v); if(k%10==0) b.fix(T(k*100),1700000000ULL+k/10,k!=30,0); }
+    CHECK(b.blocks()==0);
+    WheelEps gap;
+    for(unsigned k=0;k<=60;++k) { if(k!=25&&k!=26&&k!=27&&k!=28&&k!=29) gap.wheel(T(k*100),0,v);
+                                  if(k%10==0) gap.fix(T(k*100),1700000000ULL+k/10,true,0); }
+    CHECK(gap.blocks()==0);
+    // The pipeline learns from its own GPS fixes (>= 10 km/h, HDOP <= 3):
+    // 60 s of 1 Hz straight fixes at 36 km/h fill more than 10 blocks.
+    Pipeline p; init(p,true,false); CHECK(p.enable_beta(runtime::beta_profile_tunnel()));
+    Plan plan; plan.boot_reverse(); plan.end_ms=62000;
+    for(unsigned ms=410;ms<=61410;ms+=1000) plan.fixes.push_back(fix(ms,1,36));
+    run(p,plan);
+    CHECK(p.wheel_eps().learned() && p.wheel_eps().blocks()>=10 && std::fabs(p.wheel_eps().eps()-WHEEL_EPS_FALLBACK)<2e-5);
+    Pipeline slow; init(slow,true,false); CHECK(slow.enable_beta(runtime::beta_profile_tunnel()));
+    Plan crawl; crawl.boot_reverse(); crawl.end_ms=62000; crawl.wheel=[](unsigned){return 9.0;};
+    for(unsigned ms=410;ms<=61410;ms+=1000) crawl.fixes.push_back(fix(ms,1,9));
+    run(slow,crawl);
+    CHECK(slow.wheel_eps().blocks()==0);
+}
+static void gyro_shadow_never_changes_the_output() {
+    // The same wheels with a straight and a turning gyro in the outage: the
+    // BETA output is identical, only the shadow differs (record only).
+    BetaModelInput in[2]; WheelEpisode w[2];
+    for(unsigned g=0;g<2;++g) {
+        Pipeline p; init(p,true,false); CHECK(p.enable_beta(runtime::beta_profile_tunnel()));
+        Plan plan=straight(LOST_MS+6000);
+        plan.turn=[](unsigned ms){return ms>=LOST_MS+80?0.05:0.0;};
+        // The gyro differs only in windows wholly inside the outage (the
+        // window closing at LOST_MS+80 began before the GPS loss).
+        plan.yaw=[=](unsigned ms){return ms>=LOST_MS+180&&g?yaw_raw(0.3):STRAIGHT;};
+        run(p,plan);
+        in[g]=p.model_publication(T(plan.end_ms)); w[g]=p.wheel_episode();
+    }
+    CHECK(in[0].result==MX5_DR_OK && in[1].result==MX5_DR_OK);
+    CHECK(in[0].snapshot.body_heading_rad==in[1].snapshot.body_heading_rad &&
+          in[0].snapshot.latitude_deg==in[1].snapshot.latitude_deg &&
+          in[0].snapshot.longitude_deg==in[1].snapshot.longitude_deg &&
+          in[0].rotation_rad==in[1].rotation_rad && in[0].snapshot.error_budget_m==in[1].snapshot.error_budget_m);
+    CHECK(w[0].wheel_heading_rad==w[1].wheel_heading_rad && std::fabs(w[0].gyro_heading_rad)<1e-12 &&
+          std::fabs(w[1].gyro_heading_rad-0.3*double(w[1].end_ns-T(LOST_MS+80))/1e9)<0.01);
+    // While the GPS is valid, the wheels change nothing: a turning front pair
+    // with a straight gyro and no outage keeps the gyro heading exactly.
+    mx5_dr_snapshot v[2];
+    for(unsigned k=0;k<2;++k) {
+        Pipeline p; init(p,true,false); CHECK(p.enable_beta(runtime::beta_profile_tunnel()));
+        Plan plan=straight(ANCHOR_MS+1500); plan.fixes.pop_back();    // no GPS loss
+        if(k) plan.turn=[](unsigned){return 0.2;};
+        run(p,plan);
+        CHECK(p.beta_seeded());
+        v[k]=p.beta_estimate();
+        CHECK(!p.wheel_episode().start_ns && !p.wheel_episode().active);
+    }
+    // (The rounded difference moves the wheel mean by up to 0.005 km/h, so
+    // positions may differ in the last digits; the heading may not.)
+    CHECK(v[0].frontier_ns==v[1].frontier_ns && v[0].frontier_ns>=T(ANCHOR_MS+1300) &&
+          v[0].body_heading_rad==v[1].body_heading_rad && v[0].heading_budget_rad==v[1].heading_budget_rad);
+    // The episode ends at the GPS return; its record stays for the exit row.
+    Pipeline p; init(p,true,false); CHECK(p.enable_beta(runtime::beta_profile_tunnel()));
+    Plan plan=straight(LOST_MS+4000);
+    plan.fixes.push_back(fix(LOST_MS+2000,1,36));
+    run(p,plan);
+    CHECK(!p.wheel_episode().active && p.wheel_episode().start_ns==T(LOST_MS) &&
+          p.wheel_episode().end_ns<=T(LOST_MS+2000) && p.wheel_episode().wheel_steps>=15);
+}
 int main() {
     beta_location_bearing_normalised();
     tunnel_zero_wheel_yaw_holds_heading();
@@ -2458,6 +2652,10 @@ int main() {
     yaw_rail_saturation_while_driving_keeps_the_chain();
     yaw_rail_parked_window_is_a_hold();
     yaw_rail_policy_off_is_beta12();
+    wheel_rate_sign_and_scale();
+    wheel_rate_fallback_conditions();
+    eps_learner_converges_and_falls_back();
+    gyro_shadow_never_changes_the_output();
     std::printf("beta tests passed (%u checks)\n",checks);
     return 0;
 }

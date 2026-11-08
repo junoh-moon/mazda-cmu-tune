@@ -474,7 +474,9 @@ struct Options {
     // 0). --heading-trace FROM:TO:FILE writes one line per worker tick with
     // FROM <= t <= TO (journal monotonic seconds): BETA seed state, body
     // heading and honest heading/position budgets, the G3 yaw integral and
-    // breaks, pipeline resets and the rail counters. Default reports unchanged.
+    // breaks, pipeline resets and the rail counters, and (v1.0.7) whether a
+    // GPS outage is open, its gyro shadow heading and the eps learner state.
+    // Default reports unchanged.
     bool yaw_rail;
     double trace_from, trace_to;
     std::string trace_out;
@@ -712,7 +714,10 @@ void worker_turn(uint64_t now) {
         const A::Observation& o = pending[i];
         // runtime.cpp: the PersistentLog sees the observation before the
         // BETA controller (honest budget of its latest publication).
-        if (record_on) record.observation(o, beta->last_honest_accuracy(), now, record_sink, 0);
+        if (record_on) {
+            record.set_wheel_episode(nav.wheel_episode());
+            record.observation(o, beta->last_honest_accuracy(), now, record_sink, 0);
+        }
         if (o.kind == A::Observation::SEND) beta->send(o);
         if (o.kind == A::Observation::SEND && g3.active()) g3.send(o);
         if (o.kind == A::Observation::SEND && g3send.active()) g3send.send(g3_journal, o, now);
@@ -798,13 +803,16 @@ void heading_trace(uint64_t now) {
     const N::G3Motion& m = nav.g3_motion();
     const N::YawRailCounts& r = nav.yaw_rail();
     fprintf(out, "%.2f seeded=%d heading=%.1f hb=%.1f err=%.1f g3_turn=%.1f g3_breaks=%u resets=%llu "
-            "latched=%d rail=%llu/%llu/%llu\n", t, int(nav.beta_seeded()),
+            "latched=%d rail=%llu/%llu/%llu outage=%d shadow=%.3f eps=%.6f eps_blocks=%u\n", t, int(nav.beta_seeded()),
             nav.beta_seeded() ? e.body_heading_rad * 180 / PI : NAN,
             nav.beta_seeded() ? nav.beta_heading_budget_rad() * 180 / PI : NAN,
             nav.beta_seeded() ? e.error_budget_m + nav.beta_rotation_budget_m() : NAN,
             m.turn_rad * 180 / PI, m.breaks, (unsigned long long)nav.status().resets,
             int(nav.reverse_latched()), (unsigned long long)r.moving, (unsigned long long)r.parked,
-            (unsigned long long)r.reset);
+            (unsigned long long)r.reset, int(nav.wheel_episode().active),
+            nav.wheel_episode().active && nav.wheel_episode().shadow_ok ?
+                nav.wheel_episode().gyro_heading_rad * 180 / PI : NAN,
+            nav.wheel_eps().eps(), nav.wheel_eps().blocks());
     fflush(out);
 }
 

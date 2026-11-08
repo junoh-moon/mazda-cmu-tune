@@ -102,6 +102,22 @@ class DriveRows(unittest.TestCase):
         self.assertIn("zero 2049.33 (BETA uses 2048.00)", out)
         self.assertIn("reported acc: the accuracy in the last LOCATION sent, authoritative", out)
 
+    def test_v107_rows(self):
+        # v1.0.7 (validation/WHEEL_HEADING_V107_2026-11-08.md): fix1 with the
+        # front/rear difference sums, exit_jump schema 2 with both headings.
+        f = dict(fix1(100000), d=fix1(100000)["d"] + [60, -40])
+        e = dict(exit_jump(1, 165000), schema=2, wheel_brg=92.0, gyro_brg=80.0, wheel_dbrg=3.0, gyro_dbrg=15.0,
+                 wheel_steps=55, gyro_steps=5)
+        n = dict(exit_jump(2, 210000), schema=2, wheel_brg=None, gyro_brg=None, wheel_dbrg=None, gyro_dbrg=None,
+                 wheel_steps=0, gyro_steps=0)
+        report = consume([boot(), f, e, n])
+        self.assertNotIn("malformed_drive_row", codes(report))
+        exits = report["drive_data"]["exits"]
+        self.assertEqual((exits[0]["wheel_dbrg"], exits[0]["gyro_dbrg"], exits[0]["wheel_steps"]), (3.0, 15.0, 55))
+        self.assertIsNone(exits[1]["gyro_dbrg"])
+        for row in (dict(f, d=f["d"][:14]), dict(e, wheel_steps=None), dict(e, gyro_dbrg="x")):
+            self.assertIn("malformed_drive_row", codes(consume([boot(), row])), row)
+
     def test_malformed_rows(self):
         bad = [dict(fix1(1000), d=[1, 1, 2]), dict(fix1(1000), d=[1000, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
                dict(fix1(1000), d=[1000, 1, 0, 0, 0, 360000000, 0, 0, 0, 0, 0, 0, 0]),

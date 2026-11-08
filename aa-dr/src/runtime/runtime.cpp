@@ -1837,7 +1837,10 @@ void* run_worker_association(const char* root,const char* motion_channel,const c
     unsigned drained = 0;
     while (drained++ < 256 && pop(&o)) {
       if(!format_observation(line,sizeof line,o)) { j.fail();continue; }
-      if(j.filter)j.filter->set_beta_honest(beta.last_honest_accuracy());
+      if(j.filter) {
+        j.filter->set_beta_honest(beta.last_honest_accuracy());
+        j.filter->set_wheel_episode(navigation.wheel_episode());
+      }
       j.observation_line(line,o);
       if(o.kind==A::Observation::SEND)beta.send(o);
       if(o.kind==A::Observation::SEND && g3.active())g3.send(o);

@@ -55,6 +55,7 @@ Pipeline::Pipeline() : size_(0), watermark_(0), raw_epoch_(0),
     beta_record_seq_(0), beta_yaw_size_(0), beta_yaw_next_(0) {
     std::memset(beta_records_,0,sizeof beta_records_);
     std::memset(&g3_,0,sizeof g3_); g3_.first_move_reverse=-1;
+    std::memset(&shadow_core_,0,sizeof shadow_core_); std::memset(&wheel_ep_,0,sizeof wheel_ep_);
     std::memset(latch_clears_,0,sizeof latch_clears_);
     std::memset(af_run_,0,sizeof af_run_); std::memset(&assumption_,0,sizeof assumption_);
     std::memset(&core_,0,sizeof core_); std::memset(&status_,0,sizeof status_);
@@ -372,6 +373,7 @@ PipelineResult Pipeline::enqueue_raw_event(const RawEvent& r) {
             if (wheels[j]>high) high=wheels[j];
         }
         e.wheel_spread=high-low;e.wheel_max=high;
+        e.front_diff=wheels[0]-wheels[1];e.front_low=wheels[0]<wheels[1]?wheels[0]:wheels[1];
         unsigned stopped=0;
         double moving_low=std::numeric_limits<double>::max(),moving_high=0,moving_sum=0;
         for(unsigned j=0;j<4;++j) {
@@ -969,6 +971,7 @@ void Pipeline::reset_beta(mx5_dr_context x) {
     beta_have_heading_ref_=false; beta_resync_count_=0; beta_resync_innovation_=0; beta_resync_ns_=0;
     beta_fix_ns_=0; beta_fix_agrees_=false;
     af_count_=0; af_last_ns_=0;  // rule F run (the assumption itself stays like the latch)
+    wheel_ep_.active=false;      // v1.0.7: the outage record stays, its integration ends
     end_assumed_origin(false);   // the seed is gone (unconfirmed: G3 taint ends)
     if (!beta_enabled_) return;
     const mx5_dr_config c=runtime::beta_core_config(beta_);
@@ -1002,13 +1005,46 @@ void Pipeline::beta_step(const mx5_dr_interval& base,double rate) {
     mx5_dr_interval b=base; b.context=beta_core_.estimate.context;
     // Rule 4 zero and unscaled wheel speed: no learned calibration in BETA.
     b.speed_mps=speed_.value; b.yaw_rad_s=rate;
+    // v1.0.7 (validation/WHEEL_HEADING_V107_2026-11-08.md): in a GPS outage
+    // the front-wheel differential replaces the gyro rate, except for this
+    // interval when the wheel event is stale, conflicting, reversing, a front
+    // wheel is stopped or the rate is not physical.
+    const bool outage=wheel_ep_.active&&beta_mode_==0;
+    bool wheel=false;
+    if (outage) {
+        const double eps=wheel_eps_.eps();
+        const double w=wheel_yaw_rate(speed_.front_diff,speed_.value,eps);
+        wheel=wheel_rate_usable(status_.have_speed,speed_.time,b.end_ns,speed_.wheel_zero_conflict,
+            b.reverse_active,speed_.front_low,w,beta_core_.config.physical_yaw_max_rad_s);
+        if (wheel) { b.yaw_rad_s=w; wheel_ep_.eps=eps; wheel_ep_.eps_learned=wheel_eps_.learned(); }
+        // The rate may now change within one yaw window, which the core
+        // rejects for one yaw evidence (same producer sequence). In the
+        // outage every interval restates the yaw evidence with a fresh local
+        // sequence (as latch_evidence does for reverse); its timing is
+        // unchanged, so the yaw window age and lease checks still apply. A
+        // GPS return reseeds the core, which clears its interval history.
+        if (beta_core_.have_interval) b.yaw.producer_seq=beta_core_.last_interval.yaw.producer_seq+1;
+    }
     if (beta_core_.have_interval)
         b.received_ns=max64(b.received_ns,beta_core_.last_interval.received_ns);
     beta_core_result_=mx5_dr_step(&beta_core_,&b);
+    if (outage) {
+        if (wheel) ++wheel_ep_.wheel_steps; else ++wheel_ep_.gyro_steps;
+        if (wheel_ep_.shadow_ok) {
+            // Gyro shadow: the same interval with the shipped rate. Record only.
+            mx5_dr_interval g=b; g.yaw_rad_s=rate;
+            if (shadow_core_.have_interval) g.received_ns=max64(g.received_ns,shadow_core_.last_interval.received_ns);
+            if (mx5_dr_step(&shadow_core_,&g)==MX5_DR_OK) wheel_ep_.gyro_heading_rad=shadow_core_.estimate.body_heading_rad;
+            else wheel_ep_.shadow_ok=false;
+        }
+        if (beta_core_result_==MX5_DR_OK) {
+            wheel_ep_.wheel_heading_rad=beta_core_.estimate.body_heading_rad; wheel_ep_.end_ns=b.end_ns;
+        }
+    }
     if (beta_core_result_!=MX5_DR_OK) beta_core_failure_=beta_core_result_;
     if (beta_core_result_==MX5_DR_OK) {
         const double dt=double(b.end_ns-b.start_ns)/1e9;
-        beta_rotation_rad_+=std::fabs(rate)*dt;
+        beta_rotation_rad_+=std::fabs(b.yaw_rad_s)*dt;
         // 3.3: the rotation part of hb(tau) in the position budget. R at the
         // interval end bounds R(tau) inside it (R only grows).
         beta_rotation_budget_m_+=b.speed_mps*beta_.rotation_budget_per_rad*beta_rotation_rad_*dt;
@@ -1462,6 +1498,15 @@ void Pipeline::beta_assume_forward(const adapter::Observation& o) {
 void Pipeline::beta_position(const adapter::Observation& o) {
     if (!beta_enabled_||!beta_core_.configured) return;
     const int mode=o.position.mode;
+    {
+        // v1.0.7 eps learner: good fixes only (a forward GPS course).
+        const adapter::PositionInput& p=o.position;
+        const bool good=valid_gps_position(o)&&finite(p.heading_deg)&&p.heading_deg>=0&&p.heading_deg<360&&
+            p.velocity_kmh>=WheelEps::min_kmh()&&finite(p.horizontal)&&p.horizontal>0&&
+            p.horizontal<=beta_.anchor_hdop_max&&!(reverse_latch_&&latch_valid_&&latch_value_==1);
+        wheel_eps_.fix(o.mono_ns,p.utc_seconds,good,p.heading_deg);
+    }
+    if (mode!=0) wheel_ep_.active=false;
     if (mode==0||mode==3) {
         if (beta_mode_!=mode) {
             bool refuse=false;
@@ -1484,6 +1529,16 @@ void Pipeline::beta_position(const adapter::Observation& o) {
                 beta_have_heading_ref_=false; beta_resync_count_=0; return;
             }
             beta_control(mode==0?MX5_DR_GAP:MX5_DR_NATIVE_POSITION);
+            if (mode==0&&beta_core_result_==MX5_DR_OK&&beta_core_.seeded) {
+                // v1.0.7: the outage starts; the gyro shadow is a copy of
+                // the BETA core that keeps the shipped gyro rule.
+                shadow_core_=beta_core_;
+                std::memset(&wheel_ep_,0,sizeof wheel_ep_);
+                wheel_ep_.start_ns=o.mono_ns; wheel_ep_.end_ns=beta_core_.estimate.frontier_ns;
+                wheel_ep_.active=true; wheel_ep_.shadow_ok=true;
+                wheel_ep_.wheel_heading_rad=wheel_ep_.gyro_heading_rad=beta_core_.estimate.body_heading_rad;
+                wheel_ep_.eps=wheel_eps_.eps(); wheel_ep_.eps_learned=wheel_eps_.learned();
+            }
         }
         beta_mode_=mode; beta_have_prev_=false; beta_streak_=false;
         beta_have_heading_ref_=false; beta_resync_count_=0; return;
@@ -1664,6 +1719,7 @@ PipelineResult Pipeline::drain(uint64_t watermark) {
         case SPEED_EVENT:
             g3_speed(e);
             speed_=e; status_.have_speed=true;
+            if(beta_enabled_)wheel_eps_.wheel(e.time,e.front_diff,e.value);
             if(model_)remember(wheel_history_,e);
             gps_wheel_.wheels(e.time,e.received,e.value,e.wheel_spread); break;
         case REVERSE_EVENT:

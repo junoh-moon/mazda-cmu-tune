@@ -3,6 +3,7 @@
 #include "adapter/adapter.h"
 #include "navigation/gyro_bias.h"
 #include "navigation/gps_wheel.h"
+#include "navigation/wheel_heading.h"
 #include "core/dr_core.h"
 #include "runtime/core_bridge.h"
 #include <stddef.h>
@@ -388,6 +389,11 @@ public:
         return beta_core_.estimate.heading_budget_rad+beta_.rotation_budget_per_rad*beta_rotation_rad_;
     }
     const runtime::BetaProfile& beta_profile_in_use() const { return beta_; }
+    // v1.0.7 (validation/WHEEL_HEADING_V107_2026-11-08.md): the same-drive
+    // eps learner and the newest BETA GPS outage with its gyro shadow. Read
+    // by the record rows only.
+    const WheelEps& wheel_eps() const { return wheel_eps_; }
+    const WheelEpisode& wheel_episode() const { return wheel_ep_; }
     GpsAnchorGate anchor_gate() const { return gps_wheel_.gate(); }
     mx5_dr_context context() const { return core_.estimate.context; }
     uint64_t reorder_ns() const { return profile_.reorder_ns; }
@@ -398,6 +404,9 @@ private:
         uint64_t time, received, window_end;
         mx5_dr_evidence evidence;
         double value, wheel_spread, wheel_max;
+        // SPEED_EVENT: front (slot 0 - slot 1, left - right) difference and
+        // the slower front wheel, m/s (v1.0.7 outage heading).
+        double front_diff, front_low;
         bool wheel_zero_conflict;
         uint16_t raw, count;
         // Exact window mean (sum/count). raw is the truncated integer kept
@@ -504,6 +513,11 @@ private:
     YawRecord beta_yaw_[HISTORY_CAPACITY];
     size_t beta_yaw_size_, beta_yaw_next_;
     G3Motion g3_;
+    // v1.0.7 outage heading: eps learner (process lifetime, never reset),
+    // the gyro shadow core of the current outage and its episode record.
+    WheelEps wheel_eps_;
+    mx5_dr_core shadow_core_;
+    WheelEpisode wheel_ep_;
     void g3_speed(const Event&);
     void g3_yaw(const Event&,double rate);
     PipelineResult enqueue_raw_event(const RawEvent&);

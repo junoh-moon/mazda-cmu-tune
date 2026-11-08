@@ -4539,6 +4539,10 @@ def chan_report(rows, speeds, stops, side_states=(), spans=None):
 DRIVE_KINDS = ("fix1", "exit_jump", "yaw_learn", "rec_drop")
 FIX1_FIELDS = ("t_ms", "mode", "lat_e7", "lon_e7", "speed_mm_s", "bearing_e6", "accuracy_mm", "satellites",
                "window_ms", "yaw_sum", "yaw_n", "wheel_kmh_e1", "wheel_n")
+# v1.0.7 (validation/WHEEL_HEADING_V107_2026-11-08.md) appends the front and
+# rear wheel difference sums (0.01 km/h); older rows have 13 elements.
+FIX1_FIELDS_V107 = FIX1_FIELDS + ("front_diff", "rear_diff")
+EXIT_V107_NUMBERS = ("wheel_brg", "gyro_brg", "wheel_dbrg", "gyro_dbrg")
 EXIT_NUMBERS = ("along_m", "cross_m", "sent_brg", "fix_brg", "dbrg", "sent_kmh", "fix_kmh", "sent_acc", "fix_acc",
                 "honest", "r2_kmh")
 DROP_COUNTS = ("fix1", "exit_jump", "yaw_learn", "rec_drop", "fix1_rate", "exit_rate", "lost_rate")
@@ -4550,17 +4554,23 @@ def drive_row_valid(row):
     kind = row.get("kind")
     if kind == "fix1":
         d = row.get("d")
-        if not isinstance(d, list) or len(d) != len(FIX1_FIELDS) or not all(integer(v) for v in d):
+        if (not isinstance(d, list) or len(d) not in (len(FIX1_FIELDS), len(FIX1_FIELDS_V107)) or
+                not all(integer(v) for v in d)):
             return False
-        f = dict(zip(FIX1_FIELDS, d))
+        f = dict(zip(FIX1_FIELDS_V107, d))
         return (0 <= f["t_ms"] < 2**63 and f["mode"] in (1, 2, 3) and abs(f["lat_e7"]) <= 900000000 and
                 abs(f["lon_e7"]) <= 1800000000 and -1 <= f["bearing_e6"] < 360000000 and
                 f["speed_mm_s"] >= -1 and f["accuracy_mm"] >= -1 and -1 <= f["satellites"] <= 255 and
                 f["window_ms"] >= 0 and f["yaw_n"] >= 0 and f["wheel_kmh_e1"] >= -1 and f["wheel_n"] >= 0 and
                 abs(f["yaw_sum"]) < 2**63)
-    if not bounded_int(row.get("schema"), 1, 1) or not bounded_int(row.get("mono_ns"), 0, 2**64-1):
+    if not bounded_int(row.get("schema"), 1, 2 if kind == "exit_jump" else 1) or \
+            not bounded_int(row.get("mono_ns"), 0, 2**64-1):
         return False
     if kind == "exit_jump":
+        if row["schema"] == 2 and not (all(_num_or_none(row.get(k)) for k in EXIT_V107_NUMBERS) and
+                                       bounded_int(row.get("wheel_steps"), 0, 2**32-1) and
+                                       bounded_int(row.get("gyro_steps"), 0, 2**32-1)):
+            return False
         return (all(bounded_int(row.get(k), 0, 2**63-1)
                     for k in ("ep", "fix_ms", "lost_ms", "reps", "rep_ms", "stock", "stock_after", "sent_ms")) and
                 _int_or_none(row.get("fix_send_ms"), 0, 2**63-1) and bounded_int(row.get("sent_choice"), 0, 255) and
@@ -4612,7 +4622,9 @@ def drive_report(rows):
                           jump_m=r["jump_m"], along_m=r["along_m"], cross_m=r["cross_m"],
                           dbrg=r["dbrg"], reported_acc=r["sent_acc"], fix_acc=r["fix_acc"], honest=r["honest"],
                           r1=r["r1"], r1_parts=[r["r1_acc"], r["r1_dt"], r["r1_dist"], r["r1_speed"]],
-                          r2=r["r2"], r2_kmh=r["r2_kmh"]))
+                          r2=r["r2"], r2_kmh=r["r2_kmh"],
+                          **({k: r[k] for k in EXIT_V107_NUMBERS + ("wheel_steps", "gyro_steps")}
+                             if r["schema"] == 2 else {})))
     learn = []
     for session, r in rows:
         if r["kind"] != "yaw_learn":

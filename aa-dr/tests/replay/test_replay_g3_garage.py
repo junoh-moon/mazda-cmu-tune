@@ -112,9 +112,8 @@ def write_trip(directory, boot, speed, yaw, heading0, end, fix_from, lost_from, 
                 if k == int(round(at * 10)):
                     seq += 1
                     events.append([3, seq, ns(t - 0.05), 0, 0, 0, 0, 0, 0, value])
-            raw = int(round(speed(t) * 100 + 10000))
             seq += 1
-            events.append([1, seq, ns(t), 0, raw, raw, raw, raw, 0, 0])
+            events.append([1, seq, ns(t), 0] + base.wheel_raws(speed(t), yaw(t)) + [0, 0])
             seq += 1
             mean = 2048 + yaw(t - 0.05) / base.YAW_RAD_PER_COUNT
             events.append([2, seq, ns(t + 0.001), 0, int(round(5 * mean)), 0, 0, 0, 5, 0])

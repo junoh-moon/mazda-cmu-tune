@@ -42,6 +42,22 @@ def yaw_rate(t):
     return math.pi / 2 / 10 if 100 <= t < 110 else 0.0
 
 
+# v1.0.7 (validation/WHEEL_HEADING_V107_2026-11-08.md): in a GPS outage BETA
+# turns with the front wheels (slot 0 - slot 1, 1.50 m track, eps fallback
+# -0.055 %), so the synthetic wheels report the same turn as the yaw.
+WHEEL_TRACK_M, WHEEL_EPS = 1.50, -0.00055
+
+
+def wheel_raws(kmh, rate):
+    """Four VIM wheel raws (0.01 km/h + 10000) for a car at kmh turning at rate rad/s."""
+    raw = int(round(kmh * 100 + 10000))
+    if kmh <= 0:
+        return [raw] * 4
+    d = (rate * WHEEL_TRACK_M + WHEEL_EPS * kmh / 3.6) * 3.6 * 100  # front difference, raw counts
+    front = int(round(raw + d / 2))
+    return [front, front - int(round(d)), raw, raw]
+
+
 def meters_per_degree(lat):
     m = 111132.954 - 559.822 * math.cos(2 * math.radians(lat))
     p = 111412.84 * math.cos(math.radians(lat))
@@ -82,8 +98,7 @@ def write_fixture(directory, tunnel=True, speed=speed_kmh, window=TUNNEL, end=EN
                 events.append([3, seq, ns(t - 0.05), 0, 0, 0, 0, 0, 0, 1 if k == 120 else 0])
             kmh = speed(t)
             seq += 1
-            raw = int(round(kmh * 100 + 10000))
-            events.append([1, seq, ns(t), 0, raw, raw, raw, raw, 0, 0])
+            events.append([1, seq, ns(t), 0] + wheel_raws(kmh, yaw_rate(t)) + [0, 0])
             seq += 1
             # The yaw callback at t closes the mean window that began 100 ms earlier.
             # Straight is the fixed BETA yaw zero 2048 (BETA_DECISIONS 3.5).

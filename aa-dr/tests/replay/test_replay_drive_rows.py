@@ -81,7 +81,7 @@ class DriveRowsReplay(unittest.TestCase):
         self.assertEqual(len(fix1), int(base.END) - 30 - int(base.TUNNEL[1] - base.TUNNEL[0]))
         states = base.truth()
         for r in fix1:
-            tm, mode, lat, lon, mm_s, brg, acc, sat, window, ysum, yn, wkmh, wn = r["d"]
+            tm, mode, lat, lon, mm_s, brg, acc, sat, window, ysum, yn, wkmh, wn, fdiff, rdiff = r["d"]
             s = states[int(round(tm / 1000.0 / 0.01))]
             self.assertEqual((mode, acc, sat), (1, 5000, -1))
             self.assertLess(abs(lat / 1e7 - s[1]) * 111000, 0.5)
@@ -94,6 +94,9 @@ class DriveRowsReplay(unittest.TestCase):
                 self.assertLess(abs(wkmh / 10.0 - s[4]), 3.0, r)
             if 120000 < tm < 200000:   # straight after the curve: the fixture's zero is 2048
                 self.assertEqual(ysum, 0, r)
+                # v1.0.7: straight at 40 km/h under the eps fallback: slot 0 - 1 is
+                # round(-0.055 % x 4000) = -2 counts per event; the rears are equal.
+                self.assertEqual((fdiff, rdiff), (-2 * wn, 0), r)
         # exit_jump: the first fix after the tunnel, the last replaced send 1 s before.
         (e,) = kinds["exit_jump"]
         self.assertEqual((e["ep"], e["mode"], e["dt_ms"]), (1, 1, 1000))
@@ -101,6 +104,11 @@ class DriveRowsReplay(unittest.TestCase):
         self.assertGreaterEqual(e["reps"], 20)
         self.assertLess(e["jump_m"], 30.0)
         self.assertLess(abs(e["dbrg"]), 5.0)
+        # v1.0.7 schema 2: the straight tunnel's wheel and gyro exit headings.
+        self.assertEqual(e["schema"], 2)
+        self.assertGreater(e["wheel_steps"], 100)
+        self.assertLess(abs(e["wheel_dbrg"]), 5.0)
+        self.assertLess(abs(e["gyro_dbrg"]), 5.0)
         self.assertEqual((e["sent_acc"], e["fix_acc"], e["sent_choice"], e["stock_after"]), (25.0, 5.0, 3, 0))
         self.assertGreater(e["honest"], 25.0)
         self.assertFalse(e["r1"] or e["r2"])

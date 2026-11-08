@@ -116,6 +116,7 @@ def stage_third_party(payloads):
 # these byte for byte, never a local rebuild: the bundled AA DR is the one its gates ran on.
 AA_DR_PUBLISHED = {
     '1.0.6': '0b6c3c64246fd9d907a0dd2cb6af0860f8e79cbe9a90de94994298ae8a0982c7',
+    '1.0.7': 'e4a42e77fb0ed1fac684e5868ca7db00fc2599b0c18504331d065317e819f2f7',
 }
 
 

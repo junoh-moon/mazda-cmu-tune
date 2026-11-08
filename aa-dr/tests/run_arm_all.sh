@@ -185,7 +185,7 @@ for fixture in reset input; do
     qemu-arm -L "$QEMU_SYSROOT" "$build/model-session-$fixture-test"
     if [ "$fixture" = reset ]; then qemu-arm -L "$QEMU_SYSROOT" "$build/model-session-$fixture-test" bus; fi
 done
-"${CROSS_COMPILE}g++" -std=c++11 $warn $arch $dbus tests/collector/test_journal.cpp src/runtime/config.cpp -ldbus-1 -pthread -lrt -o "$build/collector-journal-test"
+"${CROSS_COMPILE}g++" -std=c++11 $warn $arch $dbus tests/collector/test_journal.cpp src/runtime/config.cpp -ldbus-1 -ldl -pthread -lrt -o "$build/collector-journal-test"
 qemu-arm -L "$QEMU_SYSROOT" "$build/collector-journal-test"
 for scenario in startup during query invalid healthy; do
     qemu-arm -L "$QEMU_SYSROOT" "$build/collector-journal-test" --storage "$scenario"

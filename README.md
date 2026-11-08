@@ -53,7 +53,7 @@ node tests/meters_gui_test.js
 
 계기판 데몬은 ARM으로 빌드해야 합니다. `build_package.py`와 `make_release_zip.py`에 `--arm-cc <m3 툴체인 gcc>`를 줍니다([`aa-dr/docs/toolchain.md`](aa-dr/docs/toolchain.md)의 고정 툴체인, 받아 두면 `aa-dr/tools/m3-toolchain/`). 릴리즈 ZIP은 데몬 없이는 만들어지지 않습니다.
 
-릴리즈는 USB ZIP 하나입니다(`tools/release_build.py`, v1.1.0부터). CMU TUNE, mazda-aa-dr, AA TOUCH(oem-aa-mod 0.9.1), DRIVE TOUCH(TouchTune 1.2.1)가 함께 들어 있습니다. 절차는 [RELEASE_KO.md](RELEASE_KO.md), 설계는 [UNIFIED_RELEASE_KO.md](UNIFIED_RELEASE_KO.md)에 있습니다.
+릴리즈는 USB ZIP 하나입니다(`tools/release_build.py`, v1.1.0부터). CMU TUNE, mazda-aa-dr, AA TOUCH(oem-aa-mod 0.10.0), DRIVE TOUCH(TouchTune 1.2.1)가 함께 들어 있습니다. 절차는 [RELEASE_KO.md](RELEASE_KO.md), 설계는 [UNIFIED_RELEASE_KO.md](UNIFIED_RELEASE_KO.md)에 있습니다.
 - 외부 패키지는 빌드할 때 받고 sha256으로 고정합니다. 저장소에는 넣지 않습니다.
 - mazda-aa-dr은 자체 검증을 거친 ZIP을 넣습니다. 그 ZIP이 이 저장소의 어느 커밋에서 빌드됐는지 확인하고, 그 뒤로 aa-dr의 제품 입력이 바뀌었으면 빌드를 멈춥니다.
 - 차에서는 키보드를 쓰지 않습니다. USB를 꽂으면 첫 화면이 네 구성요소의 상태를 보여 주고, `INSTALL` 한 번으로 필요한 것만 설치·업데이트한 뒤 한 번 재시작합니다. `SAVE LOGS`는 두 도구의 기록을 한 폴더에 모읍니다. 사용 안내는 [FIELD_PHASE1_KO.md](FIELD_PHASE1_KO.md)(ZIP 안의 `CMUTUNE_START_KO.md`)입니다.

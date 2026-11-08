@@ -72,7 +72,7 @@ START_KO.md                             사용 안내
 1. 사전 확인: 펌웨어, 잠금, 공간, 각 구성요소의 현재 상태와 할 일 계산. 할 일이 없으면 "이미 최신"을 띄우고 끝냅니다.
 2. **AA 터치**가 필요하면(`sm.conf`에 libpatch `LD_PRELOAD` 줄이 없을 때):
    1. cmu-tune이 켜져 있으면 먼저 원래 파일로 되돌립니다(기존 `to_original`).
-   2. oem-aa-mod 0.9.1 설치기(`run.sh`)가 하는 일과 같게 합니다(코드는 가져오지 않고 동작만 따름).
+   2. oem-aa-mod 설치기(`run.sh`, 0.9.1과 0.10.0이 같음)가 하는 일과 같게 합니다(코드는 가져오지 않고 동작만 따름).
       - DSO와 `libpatch.conf`를 `/data_persist/oem-aa-mod/`에 넣습니다. `aap_service`용 DSO는 `use_protocol_v1_6`이 켜져 있을 때만 넣습니다.
       - `sm.conf`와 `sm_WCP.conf`에서 `jciAAPA`, `jcinavi`(그리고 v1.6이면 `aap_service`) 여는 줄 바로 다음에 `LD_PRELOAD` 줄을 넣습니다.
       - `/etc/aap_system_attributes.xml`과 `_UCP.xml`을 패키지 것으로 바꿉니다.
@@ -139,7 +139,7 @@ START_KO.md                             사용 안내
 
 1. **aa-dr은 공개 v1.0.6과 같은 내용으로 냅니다.** master에 있던 미발행 후보(터널 지도 보정, G3 방위 창, GPS 없는 주차장 출발 방위, 고급 메뉴 정리, 버튼 한 번 DELETE)와 그 뒤의 연구 기록은 `aa-dr-candidates` 브랜치에 보존합니다. 10/25 기록(`aa-dr-candidates`의 validation)에 따라 이 후보들은 기본 ON으로 낼 수 없다고 판단했던 것들입니다.
 2. **무거운 게이트**: 제품 입력이 바뀐 릴리즈에서만 돌립니다. v1.1.0의 aa-dr은 v1.0.6과 제품 입력이 같고, 다시 빌드한 산출물 6개가 공개 v1.0.6 ZIP과 바이트 동일한지로 확인합니다.
-3. **AA 터치를 새로 넣을 때**: oem-aa-mod 0.9.1(지금 차의 `libpatch.conf`와 같은 템플릿, aa-dr G7 기준판).
+3. **AA 터치를 새로 넣을 때**: oem-aa-mod 0.9.1(지금 차의 `libpatch.conf`와 같은 템플릿, aa-dr G7 기준판). 2026-11-08(v1.2.0): 0.10.0으로 올림(AA 시작·종료 음성 끊김 수정, 설정은 주석만 다름). 알려진 이전 릴리즈(0.7.0~0.9.1)가 깔린 차는 라이브러리 3개만 바꾸는 UPDATE.
 4. **REMOVE**: cmu-tune과 aa-dr만 원래대로 되돌립니다. AA 터치와 주행 중 터치는 남깁니다.
 5. **주행 중 터치**: TouchTune 방식(LVDS, BCM 두 키와 `Common.js`)을 씁니다.
 6. **릴리즈 ZIP 공개 여부**: 아직 미정. 저장소 공개 전환 때 정합니다. 그때까지 Release는 비공개 저장소에만 올립니다.

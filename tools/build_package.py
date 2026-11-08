@@ -13,7 +13,7 @@ Inputs (used only to prove the recipes; their results stay in <out>-oracle for t
 import argparse, hashlib, os, re, shutil, subprocess, sys
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-VERSION = '1.1.1'
+VERSION = '1.2.0'
 # Meters: the app folder is linked into the GUI apps directory (manifest kind "link")
 METERS_LINK = ('meters', '/jci/gui/apps/_cmumeters', 'link', '/data_persist/cmu-tune/meters/gui/_cmumeters')
 

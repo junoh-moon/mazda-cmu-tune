@@ -109,6 +109,11 @@ out=$(runk update)
 check 'update when already current: refused' 'echo "$out" | grep -q "FAIL: AA touch is on"'
 fresh; run install >/dev/null; make_old; echo "hand edit" >> "$D/libpatch-svcjcinavi.so"
 check 'a library changed by hand: not an earlier release, left alone' '[ "$(runk status)" = "aatouch: on" ]'
+fresh; run install >/dev/null; make_old; cp "$PKG/libpatch-blmjciaapa.so" "$D/libpatch-blmjciaapa.so"
+check 'update cut off by power loss (one library already new): still old 0.9.1' '[ "$(runk status)" = "aatouch: old 0.9.1" ]'
+out=$(runk update)
+check 'update after the cut finishes it: status on' \
+    'echo "$out" | grep -q "^AA touch updated" && for f in $DSOS; do [ "$(m5 "$D/$f")" = "$(m5 "$PKG/$f")" ] || exit 1; done; [ "$(runk status)" = "aatouch: on" ]'
 fresh; run install >/dev/null; make_old
 P2=$F/pkg2; mkdir -p "$P2"; cp -R "$PKG"/. "$P2"/; rm -f "$P2/libpatch-svcjcinavi.so"
 OLD1=$(m5 "$D/libpatch-blmjciaapa.so")

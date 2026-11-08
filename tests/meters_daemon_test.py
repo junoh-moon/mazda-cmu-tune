@@ -1010,6 +1010,26 @@ def fuel_test(exe, tmp):
               f'a new drive in the car (its fuel total 1234 -> 3): DRIVE AVG, USED and TIME start again '
               f'({before and (before["used"], before["up"])} -> {fn and (fn["used"], fn["up"], fn["avg"])})')
         check('fuel drive new: car trip fuel 1234 -> 3' in open(log).read(), 'the new drive is logged')
+        # a fall from near 65535 to near 0 is the counter wrapping (if it is 16-bit), not a new drive
+        poke(vshm, 'PID_Drv1AmntFuel_curr', 65400)
+        for _ in range(15):
+            step(1, 8)
+        mid = fuel_msg(ws)
+        poke(vshm, 'PID_Drv1AmntFuel_curr', 20)
+        for _ in range(15):
+            step(1, 8)
+        fw = fuel_msg(ws)
+        check(mid is not None and fw is not None and fw['up'] > mid['up'] and fw['used'] >= mid['used'] and
+              'car trip fuel 65400 -> 20' not in open(log).read(),
+              f'a 16-bit wrap 65400 -> 20 keeps the drive values ({mid and (mid["used"], mid["up"])} -> {fw and (fw["used"], fw["up"])})')
+        # from above 65535 the counter is wider than 16 bits: a fall is a new drive again
+        poke(vshm, 'PID_Drv1AmntFuel_curr', 70000)
+        for _ in range(15):
+            step(1, 8)
+        poke(vshm, 'PID_Drv1AmntFuel_curr', 59)
+        for _ in range(15):
+            step(1, 8)
+        check('fuel drive new: car trip fuel 70000 -> 59' in open(log).read(), 'a fall from 70000 (wider than 16 bits) -> 59 is a new drive')
         # a page opened later gets the FUEL values right after the TRACE history
         w2 = Ws(port, key='VVVVVVVVVVVVVVVVVVVVVV==')
         h = w2.json(hist=True)

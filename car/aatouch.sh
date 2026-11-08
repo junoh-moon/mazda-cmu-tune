@@ -61,8 +61,9 @@ aa_status() {
     else echo partial; fi
 }
 
-# the earlier release whose libraries every installed one is (none differs from the package's
-# then); empty when any is unknown, changed by hand, or already the package's
+# the earlier release whose libraries every installed one that is not yet the package's is (an
+# update cut off by power loss leaves some already new); empty when any is unknown, changed by
+# hand, or all are already the package's
 old_version() {
     same=yes
     for f in $DSOS; do
@@ -75,7 +76,8 @@ old_version() {
         ok=yes; seen=0
         for f in $DSOS; do
             [ -f "$ROOT$DEST/$f" ] || continue
-            seen=$((seen + 1)); m=$(md5 "$ROOT$DEST/$f")
+            m=$(md5 "$ROOT$DEST/$f"); [ "$m" = "$(md5 "$PKG/$f")" ] && continue
+            seen=$((seen + 1))
             known | awk -v v="$v" -v m="$m" -v f="$f" '$1==v && $2==m && $3==f {x=1} END {exit !x}' || { ok=no; break; }
         done
         [ "$ok" = yes ] && [ "$seen" -gt 0 ] && { echo "$v"; return 0; }

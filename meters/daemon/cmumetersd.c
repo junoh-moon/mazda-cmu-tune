@@ -1931,6 +1931,8 @@ static void slip_report(int end)
 #define KML_MAX 99.9                /* DRIVE AVG and INSTANT are capped here */
 #define BAR_KML_MAX 50.0            /* a chart bar (a coasting minute would stretch the scale) */
 #define TOTAL_RAW_MAX 16100
+#define TRIP_WRAP_HI 65000          /* above this a fall to below TRIP_WRAP_LO is taken as a 16-bit wrap */
+#define TRIP_WRAP_LO 1000
 #define TRIP_NEW_DROP 50            /* the car's per-drive fuel total fell by more: it started a new drive */
 #define MIN_RING 64                 /* per-minute buckets: 60 minutes back and a little more */
 #define SEC_RING 16
@@ -2149,7 +2151,9 @@ static void fuel_second(uint64_t t, int have_kmh, double kmh)
     /* the engine restarted while the CMU stayed on: the car's own drive values (its Fuel Efficiency
      * Monitor) start again, so DRIVE AVG, USED, DISTANCE, CUT % and TIME do too */
     if (smdb_read(&g_vdm, V_FUEL, &raw)) {
-        if (g_trip_fuel >= 0 && raw + TRIP_NEW_DROP < g_trip_fuel) {
+        /* a fall from 65001..65535 to near 0 is the counter wrapping (should it be 16-bit; about 13 L), not a new drive;
+         * from above 65535 the counter is wider and the fall is a new drive */
+        if (g_trip_fuel >= 0 && raw + TRIP_NEW_DROP < g_trip_fuel && !(g_trip_fuel > TRIP_WRAP_HI && g_trip_fuel <= 65535 && raw < TRIP_WRAP_LO)) {
             logf_("fuel drive new: car trip fuel %d -> %d; drive values start again (were fuel=%llu odo=%llu)", g_trip_fuel, raw,
                   (unsigned long long)g_cf.total, (unsigned long long)g_co.total);
             g_cf.total = 0; g_co.total = 0; g_cut_odo = 0; g_drive_t0 = t;
@@ -2202,7 +2206,7 @@ static int fuel_message(char *buf, size_t cap, uint64_t t)
     int i, w;
     if (g_fuel_started) snprintf(used, sizeof used, "%.4f", g_cf.total / FUEL_COUNTS_PER_L);
     if (g_fuel_started && g_co.state > 0) {   /* no Odocount in the database: nothing that needs the distance */
-        if (g_cf.total) { double a = fuel_kml(g_co.total, g_cf.total); snprintf(avg, sizeof avg, "%.2f", a > KML_MAX ? KML_MAX : a); }
+        if (g_cf.total) { double a = fuel_kml(g_co.total, g_cf.total); snprintf(avg, sizeof avg, "%.4f", a > KML_MAX ? KML_MAX : a); }   /* the GUI truncates to 0.1: no rounding here first */
         snprintf(dist, sizeof dist, "%.4f", g_co.total * ODO_M_PER_COUNT / 1000.0);
         if (g_co.total) snprintf(cut, sizeof cut, "%.1f", 100.0 * (double)g_cut_odo / (double)g_co.total);
     }

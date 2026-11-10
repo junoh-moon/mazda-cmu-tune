@@ -117,6 +117,7 @@ def stage_third_party(payloads):
 AA_DR_PUBLISHED = {
     '1.0.6': '0b6c3c64246fd9d907a0dd2cb6af0860f8e79cbe9a90de94994298ae8a0982c7',
     '1.0.7': 'e4a42e77fb0ed1fac684e5868ca7db00fc2599b0c18504331d065317e819f2f7',
+    '1.0.8': 'c3a8ac9a51188c7e6cc4aa99445f8dab9afedfbe6a2407a4eb94fc6c36b24739',
 }
 
 

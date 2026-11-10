@@ -276,9 +276,9 @@ echo "g3_marker=$g3_marker (read at CMU start; present = heading log and start b
 acc_cap_marker=absent
 if [ -e "$BASE/acc-cap-off" ] || [ -L "$BASE/acc-cap-off" ]; then acc_cap_marker=present; fi
 echo "acc_cap_marker=$acc_cap_marker (read at CMU start; present = 25 m tunnel cap off)"
-# Experimental owner switch of the G3 garage heading carry (menu 12; v1.0
-# default OFF: menu 1 writes the marker); read once at start. Any marker type
-# counts as present (beta.16 G3 rules).
+# Owner switch of the G3 garage heading carry (menu 12; default ON: menu 1
+# clears the marker, validation/G3_GARAGE_DEFAULT_ON_2026-11-10.md); read once
+# at start. Any marker type counts as present (beta.16 G3 rules).
 g3_garage_marker=absent
 if [ -e "$BASE/g3-garage-off" ] || [ -L "$BASE/g3-garage-off" ]; then g3_garage_marker=present; fi
 echo "g3_garage_marker=$g3_garage_marker (read at CMU start; present = garage heading off)"

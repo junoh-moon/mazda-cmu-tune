@@ -324,23 +324,41 @@ class TrialMenuTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertFalse(marker.exists())
 
-    def test_menu_twelve_turns_the_experimental_garage_heading_on_and_off(self):
-        # v1.0 stable: the garage heading carry is experimental, default OFF.
-        # Menu 1 writes g3-garage-off on every installation; menu 12 turns it
-        # ON by removing the marker and OFF by writing it again, each after
-        # the same number twice; 40-column text, mx5dr.conf untouched; menu 2
-        # names it on the EXP line only while ON; menu 4 removes the marker.
+    def test_menu_twelve_turns_the_garage_heading_off_and_on(self):
+        # Default ON (validation/G3_GARAGE_DEFAULT_ON_2026-11-10.md): menu 1
+        # writes no g3-garage-off and clears one an earlier installation or
+        # menu 12 left; menu 12 turns the carry OFF by writing the marker and
+        # ON by removing it, each after the same number twice; 40-column
+        # text, mx5dr.conf untouched; menu 2 names it on the EXP line while
+        # ON; menu 4 removes the marker.
         marker = self.base / 'g3-garage-off'
         result = self.menu('12\n0\n')
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn('12 Garage heading: turn on/off (experimental, default OFF)', result.stdout)
+        self.assertIn('12 Garage heading: turn on/off (unverified on the car, default ON)', result.stdout)
         self.assertIn('Garage heading: package not installed;', result.stdout)
         result = self.menu('1\n0\n')
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertEqual(marker.read_bytes(), b'off\n')
-        self.assertIn('Experimental features are OFF:', result.stdout)
-        self.assertIn('11 phone Bluetooth, 12 garage heading.', result.stdout)
-        self.assertIn('실험 기능 2개는 꺼짐입니다.', result.stdout)
+        self.assertFalse(marker.exists())
+        self.assertEqual((self.base / 'bt-off').read_bytes(), b'off\n')
+        self.assertIn('Experimental: 11 phone Bluetooth OFF.', result.stdout)
+        self.assertIn('12 garage heading: ON (unverified).', result.stdout)
+        self.assertIn('지하 출구 방위 이월은 켜짐입니다.', result.stdout)
+        self.assertNotIn('Cleared g3-garage-off', result.stdout)
+        for line in result.stdout[result.stdout.index('Experimental: 11'):].splitlines()[:6]:
+            self.assertLessEqual(sum(2 if ord(c) > 0x1100 else 1 for c in line), 40, line)
+        status = self.menu('2\n0\n')
+        self.assertIn('g3_garage_marker=absent', status.stdout)
+        self.assertIn('experimental_on=garage', status.stdout)
+        self.assertIn('EXP ON: 12 garage', status.stdout)
+        # The marker of an earlier installation (v1.0.0 to 1.0.7 wrote it on
+        # every menu 1) is cleared by the reinstall.
+        marker.write_text('off\n')
+        result = self.menu('1\n0\n')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn('Cleared g3-garage-off (garage heading on from the next start).', result.stdout)
+        self.assertFalse(marker.exists())
+        # The switched-OFF state, from which the flow below starts.
+        marker.write_text('off\n')
         config = (self.base / 'mx5dr.conf').read_bytes()
         status = self.menu('2\n0\n')
         self.assertIn('g3_garage_marker=present', status.stdout)
@@ -387,28 +405,33 @@ class TrialMenuTests(unittest.TestCase):
         result = self.menu('12\n12\n0\n')
         self.assertIn('Garage heading: OFF (marker is a dir).', result.stdout)
         self.assertTrue(marker.is_dir())
-        # Menu 1 leaves a directory (already OFF) for menu 6.
-        self.assertEqual(self.menu('1\n0\n').returncode, 0)
+        # Menu 1 leaves a directory (the carry stays OFF) for menu 6.
+        result = self.menu('1\n0\n')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertTrue(marker.is_dir())
+        self.assertIn('Garage heading stays OFF (g3-garage-off is a directory; menu 6 removes it).', result.stdout)
+        self.assertIn('12 garage heading OFF (marker is a dir).', result.stdout)
+        self.assertNotIn('12 garage heading: ON', result.stdout)
         marker.rmdir()
-        # A symlink in its place: ON removes the link itself; menu 1 replaces
-        # it with a marker file, never writing into the linked directory.
+        # A symlink in its place: menu 1 and ON remove the link itself and
+        # never write into the linked directory.
         outside = self.base.parent / 'garage-outside-dir'
         outside.mkdir()
         marker.symlink_to(outside, target_is_directory=True)
         self.assertEqual(self.menu('1\n0\n').returncode, 0)
-        self.assertFalse(marker.is_symlink())
-        self.assertEqual(marker.read_bytes(), b'off\n')
+        self.assertFalse(marker.is_symlink() or marker.exists())
         self.assertEqual(list(outside.iterdir()), [])
-        marker.unlink()
+        self.assertTrue(outside.is_dir())
         marker.symlink_to(outside, target_is_directory=True)
         result = self.menu('12\n12\n0\n')
         self.assertIn('Garage heading turned ON 켜짐(실험).', result.stdout)
         self.assertFalse(marker.is_symlink() or marker.exists())
         self.assertTrue(outside.is_dir())
-        # Reinstall resets an ON choice to OFF; menu 4 removes the marker.
+        # Reinstall resets an OFF choice to ON; menu 4 removes a marker.
+        marker.write_text('off\n')
         result = self.menu('1\n0\n')
-        self.assertEqual(marker.read_bytes(), b'off\n')
+        self.assertFalse(marker.exists())
+        marker.write_text('off\n')
         result = self.menu('4\n')
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertFalse(marker.exists())

@@ -40,10 +40,10 @@ def main():
     ap.add_argument('--previous-sha256', default=os.environ.get('MX5DR_GATE_PREVIOUS_SHA256'))
     ap.add_argument('--candidate', default=os.environ.get('MX5DR_GATE_CANDIDATE'))
     ap.add_argument('--libpatch', default=os.environ.get('MX5DR_LIBPATCH_DIR'))
-    ap.add_argument('--cleared', default=os.environ.get('MX5DR_GATE_CLEARED', 'vimchan-off,g3-off,acc-cap-off'))
+    ap.add_argument('--cleared', default=os.environ.get('MX5DR_GATE_CLEARED', 'vimchan-off,g3-off,acc-cap-off,g3-garage-off'))
     ap.add_argument('--exp-markers', default=os.environ.get('MX5DR_GATE_EXP_MARKERS', 'skip'),
                     choices=('skip', 'present', 'absent'))
-    ap.add_argument('--exp-names', default=os.environ.get('MX5DR_GATE_EXP_NAMES', 'g3-garage-off,bt-off'))
+    ap.add_argument('--exp-names', default=os.environ.get('MX5DR_GATE_EXP_NAMES', 'bt-off'))
     ap.add_argument('--token-cleared', default=os.environ.get('MX5DR_GATE_TOKEN_CLEARED', 'yes'),
                     choices=('skip', 'yes', 'no'))
     ap.add_argument('--trace-cleanup', default=os.environ.get('MX5DR_GATE_TRACE_CLEANUP', 'skip'),

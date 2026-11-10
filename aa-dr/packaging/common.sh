@@ -378,10 +378,12 @@ prune_backup_sets() {
     done
 }
 # Owner switches (markers in the package directory, read once at CMU start by
-# the guard, runtime and collector). Experimental features are OFF while their
-# marker exists: bt-off (phone Bluetooth channel; the guard then starts the
-# stock bds arguments) and g3-garage-off (garage heading carry).
-EXPERIMENTAL_MARKERS='bt-off g3-garage-off'
+# the guard, runtime and collector). The experimental feature menu 1 switches
+# OFF on every installation: bt-off (phone Bluetooth channel; the guard then
+# starts the stock bds arguments). g3-garage-off (garage heading carry) is an
+# owner switch only: menu 1 clears it (default ON,
+# validation/G3_GARAGE_DEFAULT_ON_2026-11-10.md), menu 12 writes it.
+EXPERIMENTAL_MARKERS='bt-off'
 OWNER_MARKERS='vimchan-off g3-off acc-cap-off diag bt-off g3-garage-off'
 # The garage heading chain files in logs/ (runtime g3_heading.h): the
 # previous-product-boot token and the worker-boot file. Menu 4 removes both;

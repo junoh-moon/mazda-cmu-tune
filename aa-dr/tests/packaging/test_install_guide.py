@@ -45,7 +45,7 @@ class InstallGuideTests(unittest.TestCase):
         self.assertEqual(numbers, {'0', '1', '2', '3', '4', '5', '6', '7', '8', '10', '11', '12'})
         self.assertIn('9번은 없습니다', GUIDE)
         self.assertIn('꺼짐', rows['11'])
-        self.assertIn('꺼짐', rows['12'])
+        self.assertIn('켜짐', rows['12'])     # default ON (validation/G3_GARAGE_DEFAULT_ON_2026-11-10.md)
         self.assertIn('`5`', rows['3'])
         for n in ('0', '1', '2', '3', '4', '5', '6', '7', '8', '10', '11', '12'):
             self.assertRegex(SCRIPTS, r"\n\s+%s\) " % n)

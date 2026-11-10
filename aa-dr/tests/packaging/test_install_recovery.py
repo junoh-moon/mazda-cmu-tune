@@ -126,8 +126,8 @@ class InstallRecoveryTests(unittest.TestCase):
                     installed = self.script('install.sh', '--mode=BETA', shell=shell)
                     self.assertEqual(installed.returncode, 0, context + installed.stderr)
                     self.assertTrue((self.base / 'installed.txt').exists(), context)
-                    for name in ('bt-off', 'g3-garage-off'):
-                        self.assertEqual((self.base / name).read_bytes(), b'off\n', context)
+                    self.assertEqual((self.base / 'bt-off').read_bytes(), b'off\n', context)
+                    self.assertFalse((self.base / 'g3-garage-off').exists(), context)
                     self.assertFalse(self.lock.exists(), context)
                     self.assertIn(b'MX5DR ONE-BOOT BEGIN', self.fixture.autostart.read_bytes(), context)
                     self.assert_stock_configs(context)

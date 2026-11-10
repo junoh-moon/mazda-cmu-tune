@@ -479,8 +479,10 @@ experimental_toggle() {
     else
         state='  ON (experimental) 켜짐(실험)'; next=OFF; verb='turn it OFF'
     fi
+    default_text='Experimental, default OFF after menu 1.'
+    if [ "$2" = g3-garage-off ]; then default_text='Unverified, default ON after menu 1.'; fi
     printf '%s\n' "$3 now:" "$state" \
-        'Experimental, default OFF after menu 1.' \
+        "$default_text" \
         "Enter $1 again to $verb," \
         'anything else cancels.'
     if [ "$2" = g3-garage-off ] && { [ -e "$BASE/g3-off" ] || [ -L "$BASE/g3-off" ]; }; then
@@ -527,7 +529,8 @@ bt_toggle() {
 
 # Menu 12 (validation/G3_GARAGE_EXIT_FIX_2026-10-17.md): the G3 garage
 # heading carry. OFF (g3-garage-off present): the beta.16 G3 rules. Menu 8
-# (g3-off) turns the whole G3 heading off, including this.
+# (g3-off) turns the whole G3 heading off, including this. Default ON: menu 1
+# clears the marker (validation/G3_GARAGE_DEFAULT_ON_2026-11-10.md).
 garage_toggle() {
     experimental_toggle 12 g3-garage-off 'Garage heading'
 }
@@ -556,7 +559,7 @@ start_text='After install choose 5; keep this USB connected. After restart reope
 installed_text='Installation finished. Choose 5 to request a CMU reboot; ignition off/on is not a reboot check.'
 if [ "$BUNDLE_MODE" = BETA ]; then
     install_text='1 Install or re-enable BETA, every boot'
-    start_text='BETA runs on every boot once installed. After install choose 5 once, then 2 before switching to AA. 2 shows status, 3 saves logs (then 5), 4 removes BETA (then 5); after 4 and a reboot with 5, 6 deletes every file it left. 11 and 12 are experimental and OFF after every 1.'
+    start_text='BETA runs on every boot once installed. After install choose 5 once, then 2 before switching to AA. 2 shows status, 3 saves logs (then 5), 4 removes BETA (then 5); after 4 and a reboot with 5, 6 deletes every file it left. 11 is experimental and OFF after every 1; 12 (garage heading, unverified on the car) is ON after every 1.'
     installed_text='Installation finished. Choose 5 to start the first BETA boot; later boots start it by themselves.'
 fi
 last_rc=0
@@ -578,7 +581,7 @@ while :; do
             '8 Heading (G3) log and start bearing on/off' \
             '10 Tunnel 25 m cap on/off (BETA)' \
             '11 Phone Bluetooth: turn on/off (experimental, default OFF)' \
-            '12 Garage heading: turn on/off (experimental, default OFF)' \
+            '12 Garage heading: turn on/off (unverified on the car, default ON)' \
             '0 Exit'
         echo "$start_text"
         echo 'Installation and CMU reboot: remain parked with the engine actually running (not ACC or engine-off ON). Do not press the engine start/stop button during these steps.'

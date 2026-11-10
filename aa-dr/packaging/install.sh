@@ -177,8 +177,9 @@ rm -f "$BASE/guard/arm" "$BASE/guard/persist"
 clear_capture_markers
 # Menu 1 returns every owner switch to the v1.0 default: the stable features
 # on (vimchan-off, g3-off and acc-cap-off cleared; the removed diagnostic
-# marker diag cleared too) and both experimental features OFF (bt-off and
-# g3-garage-off written), whatever an earlier menu 7-12 set.
+# marker diag cleared too), the phone Bluetooth channel OFF (bt-off written)
+# and the garage heading carry ON (g3-garage-off cleared, below), whatever an
+# earlier menu 7-12 set.
 for name in vimchan-off g3-off diag acc-cap-off; do
     if [ -e "$BASE/$name" ] || [ -L "$BASE/$name" ]; then
         if [ -d "$BASE/$name" ] && [ ! -L "$BASE/$name" ]; then fail "Cannot clear $name: it is a directory"; fi
@@ -189,6 +190,16 @@ done
 for name in $EXPERIMENTAL_MARKERS; do
     write_off_marker "$name" || fail "Cannot write the $name marker"
 done
+# Garage heading carry: default ON (validation/G3_GARAGE_DEFAULT_ON_2026-11-10.md).
+# The marker an earlier installation or menu 12 wrote is cleared (the marker
+# itself, also a symlink; nothing is written through it). A real directory of
+# that name keeps the carry OFF and is left for menu 6, as before.
+if [ -d "$BASE/g3-garage-off" ] && [ ! -L "$BASE/g3-garage-off" ]; then
+    echo 'Garage heading stays OFF (g3-garage-off is a directory; menu 6 removes it).'
+elif [ -e "$BASE/g3-garage-off" ] || [ -L "$BASE/g3-garage-off" ]; then
+    rm -f "$BASE/g3-garage-off" || fail 'Cannot clear the g3-garage-off marker'
+    echo 'Cleared g3-garage-off (garage heading on from the next start).'
+fi
 # The garage heading chain (validation/G3_GARAGE_EXIT_FIX_2026-10-17.md,
 # fourth fix): an installation may follow days in which this package did not
 # run, so a heading stored before it is never carried across it. Removing the
@@ -319,12 +330,20 @@ ARM_PENDING=0
 if [ "$BT" = 1 ]; then
     echo 'Phone Bluetooth channel prepared, OFF (experimental; menu 11 turns it on).'
 fi
-# Experimental features: OFF after every menu 1 (bt-off, g3-garage-off).
-printf '%s\n' 'Experimental features are OFF:' \
-    '11 phone Bluetooth, 12 garage heading.' \
-    'To turn one on: menu 11 or 12, then 5.' \
-    '실험 기능 2개는 꺼짐입니다.' \
-    '켜려면 메뉴 11 또는 12, 그다음 5.'
+# After every menu 1: the phone Bluetooth channel OFF (bt-off), the garage
+# heading carry ON unless a directory marker keeps it off.
+printf '%s\n' 'Experimental: 11 phone Bluetooth OFF.' \
+    'To turn it on: menu 11, then 5.' \
+    '실험 기능 휴대폰 블루투스는 꺼짐입니다.' \
+    '켜려면 메뉴 11, 그다음 5.'
+if [ -d "$BASE/g3-garage-off" ] && [ ! -L "$BASE/g3-garage-off" ]; then
+    printf '%s\n' '12 garage heading OFF (marker is a dir).'
+else
+    printf '%s\n' '12 garage heading: ON (unverified).' \
+        'To turn it off: menu 12, then 5.' \
+        '지하 출구 방위 이월은 켜짐입니다.' \
+        '끄려면 메뉴 12, 그다음 5.'
+fi
 if [ "$POLICY" = persistent ]; then
     echo "Installed $MODE persistent: the guard starts it on every CMU boot. Persistent service configs retain existing touch only. No processes restarted."
     echo 'Automatic fallback: after 2 CMU resets since the last confirmed boot, the guard starts stock only and keeps the logs. Menu 1 re-enables, menu 4 removes.'

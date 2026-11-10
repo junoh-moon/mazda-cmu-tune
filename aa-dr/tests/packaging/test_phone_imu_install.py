@@ -383,7 +383,7 @@ class MenuEleven(unittest.TestCase):
         config = (t.base / 'mx5dr.conf').read_bytes()
         status = t.menu('2\n0\n')
         self.assertIn('bt_marker=present', status.stdout)
-        self.assertIn('EXP none (11, 12 off)', status.stdout)
+        self.assertIn('EXP ON: 12 garage', status.stdout)   # the garage carry is ON after menu 1
         self.assertNotIn('BT phone IMU OFF', status.stdout)
         for keys in ('11\n0\n', '11\n\n0\n', '11\n1\n0\n', '11\n110\n0\n', '11\n12\n0\n'):
             result = t.menu(keys)
@@ -402,7 +402,7 @@ class MenuEleven(unittest.TestCase):
             self.assertLessEqual(sum(2 if ord(c) > 0x1100 else 1 for c in line), 40, line)
         status = t.menu('2\n0\n')
         self.assertIn('bt_marker=absent', status.stdout)
-        self.assertIn('experimental_on=phone_bt,garage', t.menu('12\n12\n2\n0\n').stdout)
+        self.assertIn('experimental_on=phone_bt,garage', status.stdout)
         self.assertIn('EXP ON: 11 phone bt, 12 garage', t.menu('2\n0\n').stdout)
         result = t.menu('11\n11\n0\n')
         self.assertIn('Phone Bluetooth now:\n  ON (experimental) 켜짐(실험)', result.stdout)
@@ -436,7 +436,7 @@ class MenuEleven(unittest.TestCase):
         self.assertIn('Not prepared on this CMU (stock', result.stdout)
         self.assertNotIn('turned ON', result.stdout)
         self.assertTrue((t.base / 'bt-off').exists())
-        self.assertIn('experimental_on=none', t.menu('2\n0\n').stdout)
+        self.assertIn('experimental_on=garage', t.menu('2\n0\n').stdout)
 
 
 if __name__ == '__main__':

@@ -193,6 +193,30 @@ static const double G3_GARAGE_YAW_ERROR_RAD_S=0.0023;
 static const double G3_GARAGE_UNC_MAX_DEG=60.0;
 static const uint64_t G3_GARAGE_REPLACING_S_GAP_NS=30000000000ULL;
 static const uint64_t G3_GARAGE_REPLACING_MARK_LAG_NS=100000000ULL;
+// Ignition-off write (validation/G3_IGNITION_OFF_2026-11-10.md). When the
+// ignition goes off the yaw stream ends at once while the wheel stream and the
+// CMU live on (84-185 s in 14 private boots). The pipeline then resets within
+// its sample age (0.38 s in the journals, then about 2.5 times per second)
+// and discards every later wheel event undrained: the stop never becomes
+// "parked" and the heading reference ends at the first reset (a yaw chain
+// break). 8 of 17 private final parks stood less than 15 s before that (6
+// less than 5 s), so no rule that waits can cover them. A chain break seen
+// while the car stood (a fresh exact-zero stop with a valid heading at most
+// G3_OFF_BLIND_MAX_NS before, no moving wheel drained since, no rule F
+// discard) therefore keeps the heading and position of the last standing tick
+// for ONE S record: the record a parked stop writes, requested at once, with
+// the fsync (the car stands; never while BETA replaces) and not cancelled for
+// the stale wheel stream (its content is the state at the break, like the
+// static requests). It is dropped when a moving wheel or another stop is
+// drained, G3_OFF_WRITE_MAX_NS after the break, or when the record on disk
+// already says the same and is synced. The 60 s fsync rewrite of a parked
+// stop never replaces this record at the same stop (after the break the
+// tracker has no heading; the rewrite would drop a true one). The request
+// waits for the idle rule: the RAW window drain the first reset triggers
+// takes about 7 s (1100 rows at 150 rows/s). G3_OFF_BLIND_MAX_NS: the
+// start-up bound (too short to start, turn and stop again).
+static const uint64_t G3_OFF_BLIND_MAX_NS=navigation::G3_BOOT_GAP_MAX_NS;
+static const uint64_t G3_OFF_WRITE_MAX_NS=60000000000ULL;
 // Previous-product-boot token (review P1): <root>/logs/g3-last-start.
 static const char G3_LAST_START_NAME[]="g3-last-start";
 static const char G3_LAST_START_TEMP[]=".g3-last-start.tmp";
@@ -1145,6 +1169,8 @@ public:
     // cancelled for a moving wheel or a stale stream.
     bool in_flight_static() const { return in_flight_ && (pending_mark_ || pending_token_); }
     bool in_flight_token() const { return in_flight_ && pending_token_; }
+    // Ignition-off write (G3_OFF_*): not cancelled for a stale wheel stream.
+    bool in_flight_off() const { return in_flight_ && pending_off_; }
     bool in_flight_sync() const { return in_flight_ && pending_sync_; }
     // The store thread's mailbox refused the request: nothing in flight; the
     // stop may try again (not counted as a write failure).
@@ -1152,6 +1178,7 @@ public:
         if(!in_flight_)return;
         in_flight_=false;
         if(pending_token_) { pending_token_=false;return; }   // requested again (token_why_ stays)
+        if(pending_off_) { pending_off_=false;return; }       // requested again while off_valid_
         if(pending_sync_)episode_synced_=false;
         if(!episode_stored_)episode_done_=false;
     }
@@ -1182,13 +1209,15 @@ public:
             // Departure mark: the S record is gone; the motion reference of
             // the last S record (g3_since, the 2 m rule) stays.
             failures_=0;disk_=pending_rec_.state;disk_flags_=pending_rec_.flags;disk_cdeg_=0;written_=true;
-            disk_synced_=false;++writes_;
+            disk_synced_=false;disk_off_stop_=0;++writes_;
         } else if(published) {
             failures_=0;disk_=pending_rec_.state;
             m_ref_=pending_m_;turn_ref_=pending_turn_;aturn_ref_=pending_aturn_;written_ns_=now?now:1;
             disk_flags_=pending_rec_.flags;disk_cdeg_=pending_rec_.heading_cdeg;written_=true;
             disk_discards_=pending_discards_;
-            disk_synced_=pending_sync_;episode_stored_=true;
+            disk_synced_=pending_sync_;
+            if(pending_off_) { off_valid_=false;disk_off_stop_=off_at_.motion.zero_since_ns; }
+            else { episode_stored_=true;disk_off_stop_=0; }
             ++writes_;
         } else if(pending_mark_) {
             // A departure mark that did not land is requested again (rate limit).
@@ -1196,9 +1225,12 @@ public:
             if(r.stage==G3_IO_STOPPED)store_on_=false;
         } else {
             // This stop may retry after the rate limit (the short write, or
-            // the fsync write once the stop is long).
-            if(pending_sync_)episode_synced_=false;
-            if(!episode_stored_)episode_done_=false;
+            // the fsync write once the stop is long); the ignition-off write
+            // while off_valid_.
+            if(!pending_off_) {
+                if(pending_sync_)episode_synced_=false;
+                if(!episode_stored_)episode_done_=false;
+            }
             if(cancelled) { if(r.stage==G3_IO_STOPPED)store_on_=false; }
             else if(++failures_>=G3_WRITE_FAILURES_MAX)store_on_=false;
         }
@@ -1224,7 +1256,9 @@ public:
             pending_rec_.state,pending_rec_.flags&G3_FLAG_HEADING,lround(pending_rec_.heading_cdeg/10.0),
             lround(pending_rec_.unc_cdeg/10.0),pending_sync_?1:0,pending_m_,pending_wait_s_,r.latency_ns/1e6,
             (unsigned long long)r.start_ns,(unsigned long long)r.end_ns,ref,extra,
-            garage_?(pending_mark_?",\"garage\":1,\"mark\":1":",\"garage\":1"):"");
+            garage_?(pending_mark_?",\"garage\":1,\"mark\":1":pending_off_?",\"garage\":1,\"off\":1":",\"garage\":1"):
+                pending_off_?",\"off\":1":"");
+        pending_off_=false;
     }
     // No store thread: the store is off for this boot (never written inline).
     template<class J> void store_unavailable(J& j,uint64_t now,const char* why) {
@@ -1315,6 +1349,15 @@ private:
     uint32_t pending_discards_, disk_discards_;
     uint64_t ref_ns_, pending_ref_ns_;
     double head_deg_, head_unc_, pending_beta_deg_, pending_beta_unc_;
+    // Ignition-off write (G3_OFF_*). stood_*: the newest tick at which the car
+    // stood (fresh exact-zero stop) with a valid heading: that tick's sample,
+    // heading and reference time. off_*: the same values kept at a chain
+    // break, until their one record is published or dropped.
+    bool stood_, off_valid_, pending_off_;
+    G3Sample stood_at_, off_at_;
+    double stood_deg_, stood_unc_, off_deg_, off_unc_;
+    uint64_t stood_ref_ns_, off_ref_ns_, off_ns_;
+    uint64_t disk_off_stop_;   // the stop whose ignition-off record is on disk (0: none)
 
     void clear() {
         state_=G3_OFF;reason_="not_started";chain_="none";age_src_="none";pos_check_="none";
@@ -1338,6 +1381,10 @@ private:
         ref_deg_=ref_unc_=ref_turn_=ref_aturn_=ref_moving_s_=ref_rail_=0;ref_breaks_=0;ref_ns_=pending_ref_ns_=0;
         pending_discards_=disk_discards_=0;
         head_deg_=head_unc_=pending_beta_deg_=pending_beta_unc_=0;
+        stood_=off_valid_=pending_off_=false;
+        memset(&stood_at_,0,sizeof stood_at_);memset(&off_at_,0,sizeof off_at_);
+        stood_deg_=stood_unc_=off_deg_=off_unc_=0;stood_ref_ns_=off_ref_ns_=off_ns_=0;
+        disk_off_stop_=0;
     }
     static void copy(char* out,size_t cap,const char* in) {
         size_t n=strlen(in);if(n>=cap)n=cap-1;
@@ -1379,7 +1426,16 @@ private:
     // it until the next valid BETA sample: never seeded or broken = no heading.
     void reference(const G3Sample& s) {
         const navigation::G3Motion& m=s.motion;
-        if(ref_valid_ && m.breaks!=ref_breaks_)ref_valid_=false;
+        if(ref_valid_ && m.breaks!=ref_breaks_) {
+            // Ignition-off write: the break came while the car stood.
+            if(stood_ && m.zero_since_ns==stood_at_.motion.zero_since_ns && !s.wheels_moving &&
+               m.discards==stood_at_.motion.discards && s.now>=stood_at_.now &&
+               s.now-stood_at_.now<=G3_OFF_BLIND_MAX_NS) {
+                off_valid_=true;off_at_=stood_at_;off_deg_=stood_deg_;off_unc_=stood_unc_;
+                off_ref_ns_=stood_ref_ns_;off_ns_=s.now;
+            }
+            ref_valid_=false;stood_=false;
+        }
         const double turn=std::isfinite(m.turn_rad)?m.turn_rad:0;
         const double aturn=std::isfinite(m.abs_turn_rad)?m.abs_turn_rad:0;
         const double moving=std::isfinite(m.moving_s)?m.moving_s:0;
@@ -1399,6 +1455,12 @@ private:
             ref_valid_=true;ref_deg_=g3_wrap360(s.heading_deg);ref_unc_=s.unc_deg;
             ref_turn_=turn;ref_aturn_=aturn;ref_moving_s_=moving;ref_rail_=rail;ref_breaks_=m.breaks;ref_ns_=s.now?s.now:1;
             head_valid_=true;head_deg_=ref_deg_;head_unc_=ref_unc_;
+        }
+        // The newest standing tick with a heading; a stale wheel stream keeps
+        // it (the bound is G3_OFF_BLIND_MAX_NS at the break).
+        if(!head_valid_ || !m.zero_since_ns || s.wheels_moving)stood_=false;
+        else if(s.wheels_fresh) {
+            stood_=true;stood_at_=s;stood_deg_=head_deg_;stood_unc_=head_unc_;stood_ref_ns_=ref_ns_;
         }
     }
     // Heading uncertainty growth terms. chain: the garage chain (the stored
@@ -1520,6 +1582,8 @@ private:
             if(!token_why_ && std::isfinite(m.distance_m) && m.distance_m>=G3_TOKEN_MOVED_M)token_why_="moved";
             if(token_why_ && token_request(s,io_block))return;
         }
+        // Ignition-off write (G3_OFF_*): the heading kept at a chain break.
+        if(off_valid_ && off_store(s,io_block))return;
         if(!parked) { if(garage_)depart(s,io_block);return; }
         const bool long_stop=m.last_speed_ns-stop_id>=G3_FSYNC_MIN_STOP_NS;
         // Garage carry: no fsync while BETA replaces (the write itself may run).
@@ -1540,7 +1604,8 @@ private:
         }
         // The stop passed 60 s: the record written in this boot without fsync
         // is written once more with the fsync.
-        if(!want && long_stop && written_ && !disk_synced_ && !episode_synced_ && sync_ok) { want=true;sync=true; }
+        if(!want && long_stop && written_ && !disk_synced_ && !episode_synced_ && sync_ok &&
+           disk_off_stop_!=stop_id) { want=true;sync=true; }
         if(!want)return;
         if(!store_on_) {
             // Review P3: this boot wants an S record the store cannot write;
@@ -1591,36 +1656,71 @@ private:
             token_request(s,io_block,true);
             episode_block_="token";return;
         }
-        const char state='S';
+        if(!request_s(s,s,head_valid_,head_deg_,head_unc_,ref_ns_,sync,
+                      (m.last_speed_ns>stop_id+parked_ns?m.last_speed_ns-stop_id-parked_ns:0)/1e9))return;
+        episode_done_=true;if(sync)episode_synced_=true;
+    }
+    // One S record request. at: the sample whose position and BETA values the
+    // record carries (this tick, or the last standing tick before a break).
+    bool request_s(const G3Sample& s,const G3Sample& at,bool head,double deg,double unc_deg,uint64_t ref_ns,
+                   bool sync,double wait_s) {
+        const navigation::G3Motion& m=s.motion;
         G3Record r=g3_record();
         r.seq=next_seq_++;if(!next_seq_)next_seq_=1;
-        copy(r.boot_id,sizeof r.boot_id,boot_id_);r.state=state;
+        copy(r.boot_id,sizeof r.boot_id,boot_id_);r.state='S';
         if(garage_)r.flags|=G3_FLAG_DEPART;
-        if(head_valid_) {
+        if(head) {
             r.flags|=G3_FLAG_HEADING;
-            r.heading_cdeg=int32_t(lround(g3_wrap360(head_deg_)*100))%36000;
-            const double unc=head_unc_*100;
+            r.heading_cdeg=int32_t(lround(g3_wrap360(deg)*100))%36000;
+            const double unc=unc_deg*100;
             r.unc_cdeg=unc>18000?18000:int32_t(lround(unc));
         }
-        pending_beta_valid_=s.heading_valid;pending_beta_deg_=s.heading_deg;pending_beta_unc_=s.unc_deg;
+        pending_beta_valid_=at.heading_valid;pending_beta_deg_=at.heading_deg;pending_beta_unc_=at.unc_deg;
         pending_discards_=m.discards;
-        pending_ref_ns_=head_valid_?ref_ns_:0;
-        if(s.position_valid) {
+        pending_ref_ns_=head?ref_ns:0;
+        if(at.position_valid) {
             r.flags|=G3_FLAG_POSITION;
-            r.lat_e7=int32_t(lround(s.lat*1e7));r.lon_e7=int32_t(lround(s.lon*1e7));
-            const double e=s.pos_err_m*10;
+            r.lat_e7=int32_t(lround(at.lat*1e7));r.lon_e7=int32_t(lround(at.lon*1e7));
+            const double e=at.pos_err_m*10;
             r.pos_err_dm=e>4294967295.0?4294967295u:uint32_t(lround(e));
         }
         if(have_utc_ && s.now>=last_utc_mono_)r.utc_s=last_utc_s_+(s.now-last_utc_mono_)/1000000000ULL;
         r.rt_s=s.rt_s;r.mono_ms=s.now/1000000ULL;
         copy(r.chain,sizeof r.chain,chain_now_);
         const size_t n=g3_encode(r,pending_line_,sizeof pending_line_);
-        if(!n)return;
-        pending_len_=n;pending_rec_=r;pending_=true;pending_mark_=false;pending_token_=false;pending_m_=m.distance_m;
-        pending_turn_=m.turn_rad;pending_aturn_=m.abs_turn_rad;
-        pending_wait_s_=(m.last_speed_ns>stop_id+parked_ns?m.last_speed_ns-stop_id-parked_ns:0)/1e9;
-        last_request_ns_=s.now?s.now:1;episode_done_=true;last_s_request_ns_=last_request_ns_;
-        pending_sync_=sync;if(sync)episode_synced_=true;
+        if(!n)return false;
+        pending_len_=n;pending_rec_=r;pending_=true;pending_mark_=false;pending_token_=false;pending_off_=false;
+        pending_m_=m.distance_m;pending_turn_=m.turn_rad;pending_aturn_=m.abs_turn_rad;
+        pending_wait_s_=wait_s;
+        last_request_ns_=s.now?s.now:1;last_s_request_ns_=last_request_ns_;
+        pending_sync_=sync;
+        return true;
+    }
+    // Ignition-off write (G3_OFF_*). True: this tick's request is taken (the
+    // S record, or the lazy token that must land before it).
+    bool off_store(const G3Sample& s,const char* io_block) {
+        const navigation::G3Motion& m=s.motion;
+        if(!store_on_ || s.wheels_moving || m.zero_since_ns!=off_at_.motion.zero_since_ns ||
+           m.discards!=off_at_.motion.discards || s.now<off_ns_ || s.now-off_ns_>G3_OFF_WRITE_MAX_NS) {
+            off_valid_=false;return false;
+        }
+        if(pending_ || in_flight_)return false;
+        // Nothing new (the parked rule), unless the record of this boot on
+        // disk still lacks its fsync.
+        const bool moved=std::isfinite(m.distance_m) && m.distance_m-m_ref_>=G3_MOVING_MARK_M;
+        const bool turned=!(disk_flags_&G3_FLAG_HEADING) ||
+            fabs(g3_wrap180(off_deg_-disk_cdeg_/100.0))>=G3_HEADING_CHANGE_DEG;
+        if(!moved && !turned && !(written_ && disk_=='S' && !disk_synced_)) { off_valid_=false;return false; }
+        if(last_request_ns_ && s.now>=last_request_ns_ && s.now-last_request_ns_<G3_WRITE_MIN_NS)return false;
+        if(io_block) { episode_block_=io_block;return false; }
+        // Lazy token first, as for a parked S request (its gate).
+        if(token_lazy_ && !token_done_ && !token_closed_) {
+            if(!token_why_)token_why_="record";
+            return token_request(s,io_block,true);
+        }
+        if(!request_s(s,off_at_,true,off_deg_,off_unc_,off_ref_ns_,!s.beta_replacing,0))return false;
+        pending_off_=true;
+        return true;
     }
     // Lazy token request: the same gate as the departure mark (store on,
     // nothing pending or in flight, the 5 s request spacing, the idle rule;
@@ -1638,7 +1738,7 @@ private:
         if(!n)return false;
         pending_len_=n;pending_rec_=g3_record();pending_rec_.seq=token_seq_++;
         if(token_seq_<G3_TOKEN_SEQ_BASE)token_seq_=G3_TOKEN_SEQ_BASE;
-        pending_=true;pending_token_=true;pending_mark_=false;pending_sync_=false;
+        pending_=true;pending_token_=true;pending_mark_=false;pending_off_=false;pending_sync_=false;
         pending_m_=s.motion.distance_m;pending_turn_=s.motion.turn_rad;pending_aturn_=s.motion.abs_turn_rad;
         pending_wait_s_=0;pending_beta_valid_=false;pending_ref_ns_=0;pending_discards_=s.motion.discards;
         token_prev_request_ns_=last_request_ns_;last_request_ns_=s.now?s.now:1;
@@ -1681,7 +1781,8 @@ private:
         copy(r.chain,sizeof r.chain,chain_now_);
         const size_t n=g3_encode(r,pending_line_,sizeof pending_line_);
         if(!n)return;
-        pending_len_=n;pending_rec_=r;pending_=true;pending_mark_=true;pending_token_=false;pending_sync_=false;
+        pending_len_=n;pending_rec_=r;pending_=true;pending_mark_=true;pending_token_=false;pending_off_=false;
+        pending_sync_=false;
         pending_m_=m.distance_m;pending_turn_=m.turn_rad;pending_aturn_=m.abs_turn_rad;pending_wait_s_=0;
         pending_beta_valid_=s.heading_valid;pending_beta_deg_=s.heading_deg;pending_beta_unc_=s.unc_deg;
         pending_discards_=m.discards;pending_ref_ns_=0;
@@ -1697,7 +1798,7 @@ inline bool g3_cancel_ignores_replacing(const G3Tracker& g3) { return g3.garage(
 inline const char* g3_cancel_reason(const char* io_cancel,const G3Sample& s,const G3Tracker& g3) {
     if(io_cancel)return io_cancel;
     if(s.wheels_moving && !g3.in_flight_static())return "wheels_moving";
-    if(!s.wheels_fresh && !g3.in_flight_static())return "wheels_stale";
+    if(!s.wheels_fresh && !g3.in_flight_static() && !g3.in_flight_off())return "wheels_stale";
     return g3.discard_cancel(s);   // rule F taint end (v4)
 }
 template<class J> void G3Tracker::row(J& j,const char* fmt,const char* kind,...) {

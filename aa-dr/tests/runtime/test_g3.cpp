@@ -723,6 +723,141 @@ static void park_rules() {
       CHECK(st.written.empty());
       st.tick(park(31*S,30,2*S));CHECK(st.written.size()==1); }
 }
+// Ignition-off write (validation/G3_IGNITION_OFF_2026-11-10.md): a yaw chain
+// break seen while the car stood keeps the heading and position of the last
+// standing tick for one S record, without the parked wait.
+// The tick after the break: the wheel stream is stale (the pipeline discards
+// it undrained), BETA is unseeded, the stop of `stop_ns` is still the newest
+// drained state.
+static G3Sample broken(uint64_t now,double distance,uint64_t stop_ns,uint64_t last_wheel_ns,uint32_t breaks) {
+    G3Sample s=park(now,distance,stop_ns);
+    s.motion.breaks=breaks;s.motion.last_speed_ns=last_wheel_ns;s.wheels_fresh=false;
+    s.heading_valid=false;s.position_valid=false;
+    return s;
+}
+static Store standing(double heading=200,bool garage=false,const char* swap=0) {
+    Store st;st.dir=temp_dir();
+    st.t.start(0,true,"m",BOOT_B,"none",RT,G3_LOAD_MISSING,g3_record(),garage,"none",swap);
+    st.tick(drive(59*S,160,heading));
+    // Stopped at 60 s; standing ticks until 61.3 s (1.3 s: the shortest private park).
+    for(unsigned k=0;k<=13;++k)st.tick(park(60*S+k*S/10,160,60*S,heading));
+    CHECK(st.written.empty());
+    return st;
+}
+static void ignition_off() {
+    const uint64_t last=60*S+13*S/10;
+    // The break 0.4 s after the last wheel event: one record at once, with the
+    // heading and position of the last standing tick and the fsync.
+    { Store st=standing();
+      st.tick(broken(last+4*S/10,160,60*S,last,1));
+      CHECK(st.written.size()==1 && st.t.disk_state()=='S');
+      G3Record d;CHECK(g3_load(st.dir.c_str(),&d)==G3_LOAD_OK);
+      CHECK(d.state=='S' && d.flags==3 && d.heading_cdeg==20000 && d.unc_cdeg==500 && d.lat_e7==355000000 &&
+            d.pos_err_dm==120);
+      const std::string row=st.j.last("\"event\":\"written\"");
+      CHECK(has(row,"\"hv\":1,\"h\":2000,\"unc\":50") && has(row,"\"sync\":1") && has(row,"\"off\":1") &&
+            has(row,"\"beta\":[2000,50]"));
+      // The resets go on (2.5 per second in the journals): nothing more.
+      for(unsigned k=1;k<=300;++k)st.tick(broken(last+4*S/10+k*S/2,160,60*S,last,1+k));
+      CHECK(st.written.size()==1); }
+    // Not while a wheel moves at the break, and not when the car was last
+    // seen standing more than G3_OFF_BLIND_MAX_NS before it.
+    { Store st=standing();
+      G3Sample b=broken(last+4*S/10,160.2,0,last+3*S/10,1);b.wheels_moving=true;b.motion.last_moving_ns=last+3*S/10;
+      st.tick(b);
+      for(unsigned k=1;k<=10;++k)st.tick(broken(last+4*S/10+k*S,160.2,0,last+3*S/10,1+k));
+      CHECK(st.written.empty()); }
+    { Store st=standing();
+      st.tick(broken(last+G3_OFF_BLIND_MAX_NS+S/10,160,60*S,last,1));
+      for(unsigned k=1;k<=10;++k)st.tick(broken(last+G3_OFF_BLIND_MAX_NS+S/10+k*S,160,60*S,last,1+k));
+      CHECK(st.written.empty()); }
+    { Store st=standing();   // exactly at the bound: kept
+      st.tick(broken(last+G3_OFF_BLIND_MAX_NS,160,60*S,last,1));
+      CHECK(st.written.size()==1); }
+    // A rule F discard at the break: the heading may come from a wrong seed.
+    { Store st=standing();
+      G3Sample b=broken(last+4*S/10,160,60*S,last,1);b.motion.discards=1;st.tick(b);
+      for(unsigned k=1;k<=10;++k) { b.now+=S;++b.motion.breaks;st.tick(b); }
+      CHECK(st.written.empty()); }
+    // The idle rule holds the request (a RAW window drain starts at the first
+    // reset); it lands when the journal is idle ...
+    { Store st=standing();
+      for(unsigned k=0;k<=40;++k)st.tick(broken(last+4*S/10+k*S,160,60*S,last,1+k),"journal_draining");
+      CHECK(st.written.empty());
+      st.tick(broken(last+4*S/10+41*S,160,60*S,last,42));
+      CHECK(st.written.size()==1 && has(st.j.last("\"event\":\"written\""),"\"off\":1")); }
+    // ... but not later than G3_OFF_WRITE_MAX_NS after the break ...
+    { Store st=standing();
+      for(unsigned k=0;k<=61;++k)st.tick(broken(last+4*S/10+k*S,160,60*S,last,1+k),"journal_draining");
+      for(unsigned k=62;k<=80;++k)st.tick(broken(last+4*S/10+k*S,160,60*S,last,1+k));
+      CHECK(st.written.empty()); }
+    // ... and not after a moving wheel or another stop was drained (the
+    // sensors came back and the car left).
+    { Store st=standing();
+      st.tick(broken(last+4*S/10,160,60*S,last,1),"journal_draining");
+      G3Sample go=drive(last+2*S,160.3);go.motion.breaks=3;go.heading_valid=false;st.tick(go,"journal_draining");
+      G3Sample again=park(last+3*S,160.3,last+25*S/10);again.motion.breaks=3;again.heading_valid=false;
+      for(unsigned k=0;k<=20;++k) { again.now=last+3*S+k*S;again.motion.last_speed_ns=again.now;st.tick(again); }
+      // The later parked write of the new stop carries no heading (never
+      // seeded again), as before; the kept heading was not used.
+      CHECK(st.written.size()==1);
+      G3Record d;CHECK(g3_load(st.dir.c_str(),&d)==G3_LOAD_OK && !(d.flags&G3_FLAG_HEADING));
+      CHECK(!has(st.j.last("\"event\":\"written\""),"\"off\":1")); }
+    // A stop already recorded: 20 s (no fsync yet) -> the same record once
+    // more with the fsync; 70 s (fsync done) -> nothing.
+    { Store st=standing();
+      for(unsigned k=14;k<=200;++k)st.tick(park(60*S+k*S/10,160,60*S));
+      CHECK(st.written.size()==1 && has(st.j.last("\"event\":\"written\""),"\"sync\":0"));
+      st.tick(broken(80*S+4*S/10,160,60*S,80*S,1));
+      CHECK(st.written.size()==2 && has(st.j.last("\"event\":\"written\""),"\"sync\":1") &&
+            has(st.j.last("\"event\":\"written\""),"\"off\":1")); }
+    { Store st=standing();
+      for(unsigned k=14;k<=700;++k)st.tick(park(60*S+k*S/10,160,60*S));
+      CHECK(st.written.size()==2 && has(st.j.last("\"event\":\"written\""),"\"sync\":1"));
+      for(unsigned k=0;k<=10;++k)st.tick(broken(130*S+4*S/10+k*S,160,60*S,130*S,1+k));
+      CHECK(st.written.size()==2); }
+    // A failed write is tried again after the request spacing.
+    { Store st=standing();
+      st.tick(broken(last+4*S/10,160,60*S,last,1),0,G3_IO_WRITE);
+      CHECK(st.written.empty());
+      for(unsigned k=1;k<=6;++k)st.tick(broken(last+4*S/10+k*S,160,60*S,last,1+k));
+      CHECK(st.written.size()==1 && has(st.j.last("\"event\":\"written\""),"\"off\":1")); }
+    // The worker's cancel rule: the stale wheel stream does not cancel this
+    // write (its content is the state at the break); a moving wheel does.
+    { Store st=standing();
+      const G3Sample b=broken(last+4*S/10,160,60*S,last,1);
+      st.t.tick(st.j,b,0,0);
+      char line[G3_RECORD_MAX];size_t n;uint32_t seq;bool sync=false;
+      CHECK(st.t.take_request(line,sizeof line,&n,&seq,&sync) && sync && st.t.in_flight_off());
+      CHECK(!g3_cancel_reason(0,b,st.t));
+      G3Sample go=b;go.wheels_moving=true;
+      CHECK(same(g3_cancel_reason(0,go,st.t),"wheels_moving"));
+      CHECK(same(g3_cancel_reason("journal_draining",b,st.t),"journal_draining"));
+      G3IoResult c={G3_IO_CANCELLED,0,0,G3_STEP_FSYNC,b.now,b.now};
+      st.t.note_cancel("journal_draining");st.t.store_result(st.j,b.now,seq,c);
+      CHECK(!st.t.in_flight_off()); }
+    // An ordinary parked write is still cancelled for a stale stream.
+    { Store st=standing();
+      for(unsigned k=14;k<=150;++k)st.t.tick(st.j,park(60*S+k*S/10,160,60*S),0,0);
+      char line[G3_RECORD_MAX];size_t n;uint32_t seq;
+      CHECK(st.t.take_request(line,sizeof line,&n,&seq) && !st.t.in_flight_off());
+      G3Sample stale=park(76*S,160,60*S);stale.wheels_fresh=false;
+      CHECK(same(g3_cancel_reason(0,stale,st.t),"wheels_stale")); }
+    // Garage carry: the record carries flag 4; no fsync while BETA replaces.
+    { Store st=standing(200,true);
+      G3Sample b=broken(last+4*S/10,160,60*S,last,1);b.beta_replacing=true;st.tick(b);
+      CHECK(st.written.size()==1);
+      G3Record d;CHECK(g3_load(st.dir.c_str(),&d)==G3_LOAD_OK && d.flags==7 && d.heading_cdeg==20000);
+      const std::string row=st.j.last("\"event\":\"written\"");
+      CHECK(has(row,"\"sync\":0") && has(row,"\"garage\":1,\"off\":1"));
+      // The sensors come back at the same stop (the zero run goes on) and it
+      // passes 60 s: the fsync rewrite must not replace the record by one
+      // without heading (the tracker has none after the break).
+      for(unsigned k=20;k<=1300;++k) {
+          G3Sample p=park(60*S+k*S/10,160,60*S);p.motion.breaks=1;p.heading_valid=false;st.tick(p);
+      }
+      CHECK(st.written.size()==1 && g3_load(st.dir.c_str(),&d)==G3_LOAD_OK && d.flags==7); }
+}
 static unsigned hook_ms;
 static G3Mailbox* hook_mailbox;
 static int hook_action;   // 0 nothing, 1 cancel during the fsync step, 2 stop during it
@@ -2424,6 +2559,7 @@ int main(int argc,char** argv) {
     store_policy();
     carried_reference();
     park_rules();
+    ignition_off();
     fsync_policy();
     gated_write();
     store_thread();

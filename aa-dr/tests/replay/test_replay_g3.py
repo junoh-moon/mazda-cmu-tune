@@ -159,6 +159,62 @@ class G3BearingSendReplay(unittest.TestCase):
         self.assertIn(end[0]["reason"], ("conflict", "rejected"))
 
 
+STOP_AT, YAW_END, OFF_END = 190.0, 191.5, 215.0
+
+
+def stop_and_switch_off(t):
+    """40 km/h, brakes from 180 s, stands from 190 s; the ignition goes off
+    1.5 s later (the yaw stream ends, the wheel stream runs on)."""
+    if t >= STOP_AT:
+        return 0.0
+    if t >= 180:
+        return 4.0 * (STOP_AT - t)
+    return 40.0 if t >= 15 else base.speed_kmh(t)
+
+
+@unittest.skipUnless(os.path.exists(base.TOOL), "build/replay_beta missing")
+class G3IgnitionOffReplay(unittest.TestCase):
+    """Ignition-off write (validation/G3_IGNITION_OFF_2026-11-10.md) through the
+    real pipeline: the car stands 1.5 s, the yaw stream ends, the pipeline
+    resets and discards the wheel stream. One S record with the heading of the
+    last standing tick is written at once; no send changes."""
+
+    def test_record_at_the_break_and_sends_identical(self):
+        with tempfile.TemporaryDirectory() as trip, tempfile.TemporaryDirectory() as out, \
+                tempfile.TemporaryDirectory() as store:
+            base.write_fixture(trip, tunnel=False, speed=stop_and_switch_off, end=OFF_END, yaw_end=YAW_END)
+            runs = {}
+            for mode in ("off", "on"):
+                result = replay(trip, os.path.join(out, mode), mode, store if mode == "on" else None)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                runs[mode] = tuple(read(os.path.join(out, mode + ext)) for ext in (".json", ".csv", ".jsonl"))
+            self.assertEqual(runs["off"], runs["on"])
+            rows = g3_rows(os.path.join(out, "on.g3.jsonl"))
+            written = [r for r in rows if r["kind"] == "g3_store" and r["event"] == "written"]
+            self.assertEqual(len(written), 1, rows)
+            w = written[0]
+            self.assertEqual((w["st"], w["hv"], w["sync"], w.get("off")), ("S", 1, 1, 1), w)
+            # At the first pipeline reset after the yaw stream ended (sample
+            # age 250 ms plus the tick), long before any parked wait.
+            self.assertGreater(w["mono_ns"], int(YAW_END * 1e9))
+            self.assertLess(w["mono_ns"], int((YAW_END + 1.0) * 1e9))
+            # East, then the 90 degree right curve: the car stands heading south.
+            self.assertLess(abs(w["h"] / 10.0 - 180.0), 3.0, w)
+            self.assertLessEqual(w["unc"] / 10.0, 30.0, w)
+            with open(os.path.join(store, "g3-heading.v1")) as f:
+                text = f.read()
+            self.assertTrue(text.startswith("mx5g3 1 1 " + base.BOOT + " S 3 "), text)
+
+    def test_no_record_when_the_yaw_stream_ends_while_moving(self):
+        with tempfile.TemporaryDirectory() as trip, tempfile.TemporaryDirectory() as out, \
+                tempfile.TemporaryDirectory() as store:
+            base.write_fixture(trip, tunnel=False, speed=stop_and_switch_off, end=OFF_END, yaw_end=185.0)
+            result = replay(trip, os.path.join(out, "on"), "on", store)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            rows = g3_rows(os.path.join(out, "on.g3.jsonl"))
+            self.assertEqual([r for r in rows if r["kind"] == "g3_store" and r["event"] == "written"], [])
+
+
 TRIPS = [d for d in os.environ.get("MX5DR_G3_TRIPS", "").split(":") if d]
 
 

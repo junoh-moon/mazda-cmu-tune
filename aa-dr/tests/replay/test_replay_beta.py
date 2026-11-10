@@ -79,7 +79,9 @@ def truth(speed=speed_kmh, end=END):
     return out
 
 
-def write_fixture(directory, tunnel=True, speed=speed_kmh, window=TUNNEL, end=END):
+def write_fixture(directory, tunnel=True, speed=speed_kmh, window=TUNNEL, end=END, yaw_end=None):
+    """yaw_end: the yaw stream stops after this time (ignition off) while the
+    wheel stream goes on to `end`."""
     states = truth(speed, end)
     ns = lambda t: int(round(t * 1e9))
     with open(os.path.join(directory, "trace.0.jsonl"), "w") as f:
@@ -99,6 +101,8 @@ def write_fixture(directory, tunnel=True, speed=speed_kmh, window=TUNNEL, end=EN
             kmh = speed(t)
             seq += 1
             events.append([1, seq, ns(t), 0] + wheel_raws(kmh, yaw_rate(t)) + [0, 0])
+            if yaw_end is not None and t > yaw_end:
+                continue
             seq += 1
             # The yaw callback at t closes the mean window that began 100 ms earlier.
             # Straight is the fixed BETA yaw zero 2048 (BETA_DECISIONS 3.5).

@@ -99,7 +99,8 @@ def integrate(speed, yaw, heading0, end, lat0=base.LAT0, lon0=base.LON0):
 
 
 def write_trip(directory, boot, speed, yaw, heading0, end, fix_from, lost_from, reverse_at=(),
-               lat0=base.LAT0, lon0=base.LON0, utc0=1700000000):
+               lat0=base.LAT0, lon0=base.LON0, utc0=1700000000, yaw_end=None):
+    """yaw_end: no yaw event after this time (ignition off; the wheel stream runs on)."""
     states = integrate(speed, yaw, heading0, end, lat0, lon0)
     ns = lambda t: int(round(t * 1e9))
     with open(os.path.join(directory, "trace.0.jsonl"), "w") as f:
@@ -114,6 +115,8 @@ def write_trip(directory, boot, speed, yaw, heading0, end, fix_from, lost_from, 
                     events.append([3, seq, ns(t - 0.05), 0, 0, 0, 0, 0, 0, value])
             seq += 1
             events.append([1, seq, ns(t), 0] + base.wheel_raws(speed(t), yaw(t)) + [0, 0])
+            if yaw_end is not None and t > yaw_end:
+                continue
             seq += 1
             mean = 2048 + yaw(t - 0.05) / base.YAW_RAD_PER_COUNT
             events.append([2, seq, ns(t + 0.001), 0, int(round(5 * mean)), 0, 0, 0, 5, 0])
@@ -311,6 +314,80 @@ class G3GarageChainReplay(unittest.TestCase):
                     self.assertEqual(y["sent"], y["orig"])
                 else:
                     self.assertEqual(x["sent"], y["sent"])
+
+
+A_OFF = 134.0           # ignition off 2 s after the stop at 132 s (below the 5 s garage park)
+
+
+@unittest.skipUnless(os.access(base.TOOL, os.X_OK), "build/replay_beta not built")
+class G3GarageIgnitionOffChain(unittest.TestCase):
+    """The default the installer now leaves (validation/G3_GARAGE_DEFAULT_ON_2026-11-10.md):
+    garage carry on, and the final garage park ends by ignition-off before the
+    5 s park rule. Boot A's record is the ignition-off write
+    (validation/G3_IGNITION_OFF_2026-11-10.md); boot B carries it."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory(prefix="mx5dr-g3-garage-off-")
+        root = cls.tmp.name
+        trips = {}
+        for name in ("a", "b"):
+            trips[name] = os.path.join(root, name)
+            os.mkdir(trips[name])
+        states_a = write_trip(trips["a"], BOOT_A, speed_a, yaw_a, 90.0, A_END, 0.0, A_LOST,
+                              reverse_at=((12.0, 1), (12.1, 0)), yaw_end=A_OFF)
+        cls.park_heading = states_a[-1][3]
+        cls.states_b = write_trip(trips["b"], BOOT_B, speed_b, yaw_b, cls.park_heading, B_END, B_EXIT, None,
+                                  lat0=states_a[-1][1], lon0=states_a[-1][2], utc0=1700003600)
+        store = os.path.join(root, "store")
+        os.mkdir(store)
+        cls.out = {}
+        for name in ("a", "b"):
+            prefix = os.path.join(root, name + "-run")
+            p = subprocess.run(
+                [base.TOOL, "--trip", trips[name], "--real-only", "--report", prefix + ".json", "--csv", prefix + ".csv",
+                 "--journal", prefix + ".jsonl", "--g3", "on", "--g3-store", store, "--g3-garage", "on",
+                 "--g3-send", "on", "--g3-out", prefix + ".g3.jsonl", "--g3-send-out", prefix + ".sends.jsonl"],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True, timeout=600)
+            assert p.returncode == 0, p.stderr
+            with open(os.path.join(store, "g3-heading.v1")) as f:
+                record = f.read()
+            cls.out[name] = dict(g3=rows(prefix + ".g3.jsonl"), sends=rows(prefix + ".sends.jsonl"), store=record)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.tmp.cleanup()
+
+    def test_boot_a_stores_the_park_at_ignition_off(self):
+        a = self.out["a"]
+        written = [r for r in a["g3"] if r["kind"] == "g3_store" and r["event"] == "written"]
+        self.assertTrue(written, a["g3"])
+        last = written[-1]
+        # With fsync: the pipeline fault at the break ended BETA's replacement
+        # (the park rule's "no fsync while BETA replaces" no longer applies).
+        self.assertEqual((last["st"], last["hv"], last["sync"], last.get("off")), ("S", 1, 1, 1), last)
+        # At the break (the yaw stream ended at 134 s), not at the 5 s park (137 s).
+        self.assertGreaterEqual(last["mono_ns"], int(A_OFF * 1e9))
+        self.assertLess(last["mono_ns"], int((A_OFF + 2.0) * 1e9))
+        fields = a["store"].split()
+        self.assertEqual((fields[4], fields[5]), ("S", "7"))
+        stored = int(fields[6]) / 100.0
+        self.assertLess(abs(wrap180(stored - self.park_heading)), 3.0, (stored, self.park_heading))
+        self.assertLessEqual(int(fields[7]), 6000)
+
+    def test_boot_b_carries_it_and_overlays_the_exit_fixes(self):
+        b = self.out["b"]
+        loaded = [r for r in b["g3"] if r["kind"] == "g3_store" and r["event"] == "loaded"]
+        self.assertEqual([(r["g3"], r["reason"], r["prev"]) for r in loaded], [("CARRIED", "chain_depart", BOOT_A[:8])])
+        overlaid = [s for s in b["sends"] if s["choice"] == 6]
+        self.assertGreaterEqual(len(overlaid), 1, b["g3"])
+        for s in overlaid:
+            self.assertGreaterEqual(s["t_ns"], int(B_EXIT * 1e9))
+            err = wrap180(s["sent"][1] / 1e6 - self.states_b[int(round(s["t_ns"] / 1e9 / 0.01))][3])
+            self.assertLess(abs(err), 5.0, s)
+        end = [r for r in b["g3"] if r["kind"] == "g3_send" and r["event"] == "end"]
+        self.assertEqual([r["reason"] for r in end], ["trusted"])
+        self.assertEqual(b["store"].split()[4], "M")          # departure mark when boot B left
 
 
 if __name__ == "__main__":

@@ -3,3 +3,6 @@ out/
 private/
 *.decomp.c
 __pycache__/
+
+# Local Graphify graph, reports, and extraction cache.
+/graphify-out/

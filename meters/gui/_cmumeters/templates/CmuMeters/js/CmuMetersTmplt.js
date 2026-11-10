@@ -5,7 +5,8 @@
  * Data: the cmu-tune meters daemon on ws://127.0.0.1:52764 sends a JSON object about every 50 ms
  * (values about 10 Hz; null = no trustworthy value). Bars, needles and the G dot follow the data
  * every frame (time constant 70 ms); numbers change 4 times a second. A value with no fresh data
- * shows "--". The drawing rate is measured and reported to the daemon's log every 10 s.
+ * shows "--". A frame is painted only when it would look different from the one on the screen (see
+ * _sig). The frame rate and the frames painted are reported to the daemon's log every 10 s.
  *
  * Commander: rotate = next/previous page, press = clear the G maxima (DRIVE), open the shift panel
  * (ENGINE), change the time window (TRACE); other keys go to the stock handling (BACK leaves).
@@ -41,6 +42,7 @@ var CMUMETERS = {
     DIGIT_MS: 250,            // numbers change at most 4 times a second
     STALE_MS: 600,            // no message for this long: every value is "--"
     FPS_REPORT_MS: 10000,
+    REPAINT_MS: 2000,         // an unchanged page is still painted this often (what _sig cannot see heals itself)
     RPM_MAX: 8000, RPM_WARN: 7000, RPM_RED: 7500,
     // coolant (Mazda service data for the SKYACTIV-G 2.0, each with ~3 degC hysteresis like Mazda's own):
     // blue cluster light off at 55 / on at 50; thermostat opens 86.5-89.5 (OK from 85); low fan
@@ -51,7 +53,7 @@ var CMUMETERS = {
     FUEL_STALE_MS: 3000,          // the FUEL message comes once a second: older than this is "--"
     FUEL_BAR_FULL: 30,            // INSTANT bar 0-30 km/L
     FUEL_CHART_MIN: 25,           // the 60-minute chart is 0-25 km/L at least
-    G_TRAIL_MS: 1500, G_SECTORS: 24,
+    G_TRAIL_MS: 1500, G_TRAIL_STEP_MS: 40, G_SECTORS: 24,
     C: { bg: "#0b0d0e", ink: "#e8ecea", dim: "#7d8783", line: "#262c2e", cold: "#5aa7e0",
          warn: "#f0a33a", crit: "#e5483b", thr: "#7fcf8f", ok: "#8fbf9a",
          faint: "#5c6461", plot: "#0f1213", ref: "#aab2ae", good: "#7fcf8f" },
@@ -316,7 +318,11 @@ CmuMetersModel.prototype.step = function ()
     follow("gx", ay);
     follow("gy", ax === null ? null : ax);
     if (s.gx !== null && s.gy !== null) {
-        this.trail.push({ t: t, x: s.gx, y: s.gy });
+        // a trail point per frame at the painting rates seen on the car (13-23 a second), not per
+        // turn of an idle loop (60 a second)
+        if (!this.trail.length || t - this.trail[this.trail.length - 1].t >= CMUMETERS.G_TRAIL_STEP_MS) {
+            this.trail.push({ t: t, x: s.gx, y: s.gy });
+        }
         var r = Math.sqrt(s.gx * s.gx + s.gy * s.gy);
         var a = Math.atan2(-s.gy, s.gx);          // screen up = braking
         var sec = Math.floor(((a + 2 * Math.PI) % (2 * Math.PI)) / (2 * Math.PI) * CMUMETERS.G_SECTORS) % CMUMETERS.G_SECTORS;
@@ -402,11 +408,19 @@ function CmuMetersTmplt(uiaId, parentDiv, templateID, controlProperties)
     parentDiv.appendChild(this.divElt);
     this.ctx = this.canvas.getContext("2d");
 
-    this.model = new CmuMetersModel();
+    var me = this;
+    // inside a frame the model reads the frame's one clock value: the step, the signature and the
+    // drawing see the same instant, so what is painted is what the signature describes
+    this._frameT = 0;
+    this.model = new CmuMetersModel(function () { return me._frameT || new Date().getTime(); });
     this.ws = null;
     this.alive = true;
-    this.frames = 0;
+    this.frames = 0;             // loop turns since the last report
     this.drawMs = 0;
+    this.paints = 0;             // and those of them that painted
+    this.paintMs = 0;
+    this._onScreen = null;       // signature of the frame on the screen (null: paint the next frame)
+    this._paintedAt = 0;
     this.fpsSince = new Date().getTime();
     this._down = null;
     this._downHandler = this._onDown.bind(this);
@@ -422,7 +436,6 @@ function CmuMetersTmplt(uiaId, parentDiv, templateID, controlProperties)
     this._knobDown = false;      // the knob is pressed (selectStart came, select not yet)
     this._knobTimer = null;
     this._holdFired = false;     // this press already became a long press
-    var me = this;
     // the stock BACK key is handled by the framework before templates see it; the hook asks this
     // first, so BACK closes an open panel instead of leaving Meters
     CMUMETERS.interceptBack = function () {
@@ -448,7 +461,7 @@ CmuMetersTmplt.prototype._connect = function ()
         this._reconnectTimer = setTimeout(function () { self._connect(); }, 2000);
         return;
     }
-    this.ws.onopen = function () { self._flush(); };
+    this.ws.onopen = function () { self._onScreen = null; self._flush(); };
     this.ws.onmessage = function (ev) {
         self._flush();
         self.model.onMessage(ev.data);
@@ -456,6 +469,7 @@ CmuMetersTmplt.prototype._connect = function ()
     };
     this.ws.onclose = function () {
         self.ws = null;
+        self._onScreen = null;
         if (self.alive) { self._reconnectTimer = setTimeout(function () { self._connect(); }, 2000); }
     };
     this.ws.onerror = function () { /* onclose follows */ };
@@ -463,21 +477,34 @@ CmuMetersTmplt.prototype._connect = function ()
 
 CmuMetersTmplt.prototype._loop = function ()
 {
-    var self = this;
+    var self = this, sig, painted = false;
     if (!this.alive) { return; }
     var t0 = new Date().getTime();
-    this.model.step();
-    this._draw();
+    this._frameT = t0;
+    try {
+        this.model.step();
+        sig = this._sig();
+        // paint when the frame would look different from the one on the screen, and every REPAINT_MS anyway
+        if (sig !== this._onScreen || t0 - this._paintedAt >= CMUMETERS.REPAINT_MS) {
+            this._draw();
+            this._onScreen = sig; this._paintedAt = t0;
+            painted = true;
+        }
+    } finally { this._frameT = 0; }
     var t1 = new Date().getTime();
     this.frames += 1;
     this.drawMs += t1 - t0;
+    if (painted) { this.paints += 1; this.paintMs += t1 - t0; }
+    // every 10 s: fps = loop turns a second (how often the page looks at the data) and draw_ms = time
+    // per turn, as ever; paints = the turns that painted, paint_ms = time per painting turn
     if (t1 - this.fpsSince >= CMUMETERS.FPS_REPORT_MS) {
         var secs = (t1 - this.fpsSince) / 1000;
         var report = '{"fps":' + (this.frames / secs).toFixed(1) + ',"draw_ms":' + (this.drawMs / this.frames).toFixed(1) +
                      ',"page":"' + CMUMETERS.PAGES[CMUMETERS.page] + '"' +
-                     (CMUMETERS.PAGES[CMUMETERS.page] === "TRACE" ? ',"win":' + CMUMETERS.traceSec : "") + '}';
+                     (CMUMETERS.PAGES[CMUMETERS.page] === "TRACE" ? ',"win":' + CMUMETERS.traceSec : "") +
+                     ',"paints":' + this.paints + ',"paint_ms":' + (this.paints ? this.paintMs / this.paints : 0).toFixed(1) + '}';
         try { if (this.ws && this.ws.readyState === 1) { this.ws.send(report); } } catch (e) { /* next time */ }
-        this.frames = 0; this.drawMs = 0; this.fpsSince = t1;
+        this.frames = 0; this.drawMs = 0; this.paints = 0; this.paintMs = 0; this.fpsSince = t1;
     }
     var raf = window.requestAnimationFrame || window.oRequestAnimationFrame;
     if (raf) { this._raf = raf.call(window, function () { self._loop(); }); }
@@ -732,19 +759,28 @@ function cmuRpmColor(rpm)
     return "rgb(229,72,59)";
 }
 
+function cmuRpmAt(f, track) { return track ? cmuTrackInv(f) : f * CMUMETERS.RPM_MAX; }   // rpm at a bar fraction
+
+// lit segments of an rpm bar: those whose lower edge is below the rpm (the drawing and _sig both use this)
+function cmuRpmLit(rpm, segs, track)
+{
+    var i = 0;
+    if (rpm === null) { return 0; }
+    while (i < segs && cmuRpmAt(i / segs, track) < rpm) { i++; }
+    return i;
+}
+
 CmuMetersTmplt.prototype._rpmBar = function (y, h, rpm, segs, track)
 {
-    var C = CMUMETERS.C, i, w = 752 / segs, key = segs + (track ? "t" : "l");
-    function at(f) { return track ? cmuTrackInv(f) : f * CMUMETERS.RPM_MAX; }   // rpm at a bar fraction
+    var C = CMUMETERS.C, i, w = 752 / segs, key = segs + (track ? "t" : "l"), lit = cmuRpmLit(rpm, segs, track);
     if (!this._rpmCols) { this._rpmCols = {}; }
     if (!this._rpmCols[key]) {   // colours per segment, computed once per layout
         this._rpmCols[key] = [];
-        for (i = 0; i < segs; i++) { this._rpmCols[key].push(cmuRpmColor(at((i + 0.5) / segs))); }
+        for (i = 0; i < segs; i++) { this._rpmCols[key].push(cmuRpmColor(cmuRpmAt((i + 0.5) / segs, track))); }
     }
     for (i = 0; i < segs; i++) {
-        var lo = at(i / segs);
-        var off = lo >= CMUMETERS.RPM_RED ? "#3a2422" : C.line;   // the red zone stays visible when unlit
-        this._rect(24 + i * w + 1, y, w - 3, h, (rpm !== null && lo < rpm) ? this._rpmCols[key][i] : off);
+        var off = cmuRpmAt(i / segs, track) >= CMUMETERS.RPM_RED ? "#3a2422" : C.line;   // the red zone stays visible when unlit
+        this._rect(24 + i * w + 1, y, w - 3, h, i < lit ? this._rpmCols[key][i] : off);
     }
 };
 
@@ -810,10 +846,12 @@ CmuMetersTmplt.prototype._warning = function ()
     this._text(776, 50, cmuFmt(ct, 0, " \u00b0C"), 30, ink, "right", true);
 };
 
+var CMU_G_R = 185;   // DRIVE: radius of the 1.0 g circle
+
 CmuMetersTmplt.prototype._drawDrive = function ()
 {
     var C = CMUMETERS.C, c = this.ctx, m = this.model, s = m.shown, d = m.digits || {};
-    var cx = 250, cy = 245, r = 185, i;
+    var cx = 250, cy = 245, r = CMU_G_R, i;
     this._text(24, 36, "DRIVE", 18, C.dim);
     this._coolChip();
     c.strokeStyle = C.line; c.lineWidth = 2;
@@ -892,9 +930,9 @@ CmuMetersTmplt.prototype._drawEngine = function ()
  * on TRACE_RPM_STEP boundaries, at least TRACE_RPM_SPAN wide (an idle trace is not blown up). It widens
  * at once when the line would leave it and narrows only after the narrower axis has been enough for
  * TRACE_SHRINK_MS, so it does not jump about while driving. 1,000-8,000 until there is an rpm. Drawn into a cache canvas only when the history or the window changes (10 times a
- * second at most), copied to the screen every frame. Returns the highest brake in the window. */
+ * second at most), copied to the screen with every painted frame. Returns the highest brake in the window. */
 var CMU_TR = { x0: 24, x1: 640, rTop: 70, rBot: 250, pTop: 274, pBot: 410, rLo: 1000, rHi: 8000,
-               cx1: 658, cy0: 44, cy1: 422 };   // what the plot draws on (lane labels, downshift marks): copied each frame
+               cx1: 658, cy0: 44, cy1: 422 };   // what the plot draws on (lane labels, downshift marks): copied with each painted frame
 var TRACE_RPM_PAD = 200, TRACE_RPM_STEP = 500, TRACE_RPM_SPAN = 2000, TRACE_SHRINK_MS = 5000;
 
 /* the rpm axis for the window ending at slot `end` ({lo, hi}); kept on this so it can lag when narrowing */
@@ -1016,10 +1054,15 @@ CmuMetersTmplt.prototype._tracePlot = function (c, sec, end)
     return peak;
 };
 
+CmuMetersTmplt.prototype._traceKey = function ()   // changes when the plot does: the history, the window, "now"
+{
+    return this.model.tr.ver + "/" + CMUMETERS.traceSec + "/" + this.model.traceEnd();
+};
+
 CmuMetersTmplt.prototype._drawTrace = function ()
 {
     var C = CMUMETERS.C, P = CMU_TR, m = this.model, d = m.digits || {}, sec = CMUMETERS.traceSec, k;
-    var end = m.traceEnd(), key = m.tr.ver + "/" + sec + "/" + end;
+    var end = m.traceEnd(), key = this._traceKey();
     if (this._trKey !== key) {
         if (this._trCanvas === undefined) {   // one cache canvas; without one, draw straight to the screen
             try {
@@ -1232,11 +1275,17 @@ CmuMetersTmplt.prototype._drawFuel = function ()
     }
 };
 
+// QUIET: at or above the shift point the strip is amber every other 250 ms
+CmuMetersTmplt.prototype._flash = function ()
+{
+    var m = this.model, rpm = m.shown.rpm;
+    return m.shiftOn() && rpm !== null && rpm >= m.cfg.shift && (Math.floor(m.now() / 250) % 2 === 0);
+};
+
 CmuMetersTmplt.prototype._drawQuiet = function ()
 {
     var m = this.model, s = m.shown, d = m.digits || {};
-    var flash = m.shiftOn() && s.rpm !== null && s.rpm >= m.cfg.shift && (Math.floor(m.now() / 250) % 2 === 0);
-    if (flash) { this._rect(0, 0, CMUMETERS.W, 14, CMUMETERS.C.warn); }
+    if (this._flash()) { this._rect(0, 0, CMUMETERS.W, 14, CMUMETERS.C.warn); }
     else { this._rpmBar(0, 14, s.rpm, 60); }
     var qg = cmuGear(d.gear);
     this._text(776, 456, qg !== null ? qg : "", 54, "#5c6461", "right", true);
@@ -1256,13 +1305,72 @@ CmuMetersTmplt.prototype._draw = function ()
     this._back(page === "QUIET");
     if (this.panel) { this._drawPanel(); }
     if (this.toast) {
-        if (new Date().getTime() > this.toast.until) { this.toast = null; }
+        if (this.model.now() > this.toast.until) { this.toast = null; }
         else {
             this._rect(250, 200, 300, 64, "#15191a");
             this._text(400, 242, this.toast.text, 24, CMUMETERS.C.ink, "center", true);
         }
     }
     this._warning();
+};
+
+/* ---------- what a frame would show ---------- */
+
+/* The browser shares one core with Android Auto and a painted frame costs tens of ms of it, so a
+ * frame is painted only when it would look different. _sig describes the frame _draw would paint
+ * now: the values the drawing uses, read the same way and rounded as far as the screen can show
+ * (pixels, lit segments, the numbers as text). _loop paints when it differs from the frame on the
+ * screen. Everything a _draw function shows that can change belongs in here, the clock included
+ * (stale data, the toast's end, the QUIET flash, the trail and "now" on TRACE moving on). */
+function cmuPx(v, full, px) { return v === null ? "" : Math.round(Math.max(0, Math.min(1, v / full)) * px); }   // a bar's length
+
+// FUEL: what one message shows, worked out once per message ("up" counts seconds, shown as h:mm)
+CmuMetersTmplt.prototype._fuelSig = function (f)
+{
+    if (this._fuelOf !== f) {
+        this._fuelOf = f;
+        this._fuelStr = JSON.stringify([f.avg, f.inst, f.total, f.used, f.cutpct, cmuHm(cmuNum(f.up)), f.dist, f.bars, f.coarse]);
+    }
+    return this._fuelStr;
+};
+
+CmuMetersTmplt.prototype._sig = function ()
+{
+    var K = CMUMETERS, m = this.model, s = m.shown, d = m.digits || {}, page = K.PAGES[K.page], st = m.coolState();
+    var a, i, n, x, y, dx = null, dy = null, g = "", tr = "", f;
+    function q(v) { return Math.round(Math.max(-1.2, Math.min(1.2, v)) * CMU_G_R); }   // G in pixels
+    // every page: the panel and its settings, the toast, the coolant chip and band
+    a = [page, this.panel ? 1 : 0, m.cfg.shift, m.shiftOn() ? 1 : 0, m.cfg.scale,
+         this.toast && m.now() <= this.toast.until ? this.toast.text : "",
+         st, st === "HIGH" || st === "HOT" ? cmuFmt(m.val("ct"), 0) : ""];
+    if (page === "DRIVE") {
+        for (i = 0; i < m.gmax.length; i++) { g += (m.gmax[i] > 0 ? Math.round(Math.min(m.gmax[i], 1.2) * CMU_G_R) : "") + ","; }
+        if (s.gx !== null && s.gy !== null) { dx = q(s.gx); dy = q(s.gy); }
+        // the trail: the drawn points that are not under the dot (a steady G leaves none, however many there are)
+        for (i = 0, n = m.trail.length; i < n; i += 3) {
+            x = q(m.trail[i].x); y = q(m.trail[i].y);
+            if (x !== dx || y !== dy) { tr += i + ":" + x + "," + y + ";"; }
+        }
+        a.push(g, dx, dy, tr ? n + ";" + tr : "", cmuPx(s.thr, 100, 250), cmuPx(s.brk, K.BRK_FULL_BAR, 250),
+               cmuFmt(d.thr, 0), cmuFmt(d.brk, 0), cmuFmt(d.lat === null || d.lat === undefined ? null : Math.abs(d.lat), 2),
+               cmuFmt(d.lon, 2), cmuFmt(d.v, 0), cmuGear(d.gear));
+    } else if (page === "ENGINE") {
+        f = this._track();
+        a.push(f ? "T" : "L", cmuRpmLit(s.rpm, 40, f), this.drag && this.drag.moved ? "drag" : cmuFmt(d.rpm, 0), cmuGear(d.gear),
+               cmuFmt(d.thr, 0), cmuFmt(d.brk, 0), cmuPx(s.thr, 100, 300), cmuPx(s.brk, K.BRK_FULL_BAR, 300),
+               cmuFmt(d.ot, 0), cmuFmt(d.it, 0), cmuFmt(d.v, 0), cmuFmt(d.ct, 0));
+    } else if (page === "TRACE") {
+        a.push(this._traceKey(), cmuFmt(d.rpm, 0), cmuFmt(d.thr, 0), cmuFmt(d.brk, 0));
+    } else if (page === "VITALS") {
+        a.push(cmuFmt(d.ct, 0), d.ct === null || d.ct === undefined ? "" : Math.round((Math.max(20, Math.min(130, d.ct)) - 20) / 110 * 752),
+               cmuFmt(d.it, 0), cmuGear(d.gear), cmuFmt(d.ot, 0), cmuFmt(d.volt, 1));
+    } else if (page === "FUEL") {
+        f = m.fuelData();
+        a.push(f ? this._fuelSig(f) : "", m.cut() ? 1 : 0);
+    } else {
+        a.push(this._flash() ? "F" : cmuRpmLit(s.rpm, 60, false), cmuGear(d.gear));
+    }
+    return a.join("|");
 };
 
 /* ---------- standard template API ---------- */

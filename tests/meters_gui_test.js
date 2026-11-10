@@ -193,12 +193,26 @@ function el() {
   check(t.properties.statusBarVisible === false && parent.children.length === 1, 'full-screen template attached');
   check(sockets.length === 1 && sockets[0].url === 'ws://127.0.0.1:52764/', 'connects to the local daemon');
   const ws = sockets[0];
+  // a frame is painted only when it would look different. Counted here: paints (_draw) and loop turns (_sig)
+  let paints = 0, turns = 0, paintLog = null;
+  const s0sig = t._sig;
+  {
+    const d0 = t._draw;
+    t._draw = function () {
+      const x0 = calls.fillText.length, r0 = calls.fillRect.length;
+      d0.call(this); paints++;
+      if (paintLog) paintLog.push({ at: clock, text: calls.fillText.slice(x0),
+        amber: calls.fillRect.slice(r0).some((r, i) => r[2] === 800 && r[3] === 14 && calls.rectStyle[r0 + i] === '#f0a33a') });
+    };
+    t._sig = function () { turns++; return s0sig.call(this); };
+  }
+  function redraw() { t._onScreen = null; }   // the next frame paints anyway (to read a screen that did not change)
   advance(100);
   check(calls.fillText.indexOf('--') >= 0, 'no data yet -> "--"');
   function feed(d) { ws.onmessage({ data: JSON.stringify(d) }); }
   const full = { t: 1, smdb: 1, live: 1, v: 64.21, rpm: 7250, gear: 4, ay: 0.48, ax: -0.3, thr: 94, brk: 12, ct: 92, it: 30, ot: 21, volt: null, scale: 1 };
   feed(full); advance(300);
-  calls.fillText.length = 0; feed(full); advance(40);
+  calls.fillText.length = 0; redraw(); feed(full); advance(40);
   check(calls.fillText.indexOf('64') >= 0 && calls.fillText.indexOf('0.48') >= 0, 'DRIVE shows speed 64 and LAT 0.48');
   check(calls.fillText.indexOf('−0.30') >= 0, 'LONG -0.30 shown with a minus sign');
   check(t.model.gmax.some((g) => g > 0.4), 'G maximum recorded');
@@ -225,7 +239,7 @@ function el() {
   // GEAR: the car's own N (0) and R (-1), nothing for an unknown value
   for (const [g, want] of [[0, 'N'], [-1, 'R'], [6, '6'], [null, '-'], [9, '-']]) {
     feed(Object.assign({}, full, { gear: g })); advance(300);
-    calls.fillText.length = 0; feed(Object.assign({}, full, { gear: g })); advance(40);
+    calls.fillText.length = 0; redraw(); feed(Object.assign({}, full, { gear: g })); advance(40);
     check(calls.fillText.indexOf(want) >= 0 && (want === '-' ? calls.fillText.indexOf('N') < 0 && calls.fillText.indexOf('R') < 0 : true),
           `ENGINE gear ${g} -> "${want}"`);
   }
@@ -289,7 +303,7 @@ function el() {
   const te = t.model.traceEnd(), tt2 = t.model.traceTail(te - endNow + 1, te);
   check(endNow === slot0 + 32 && te >= slot0 + 50 && tt2.thr[0] === 94 && tt2.thr.slice(1).every((v) => v === null),
         'no data for 2 s: "now" moves on, the last 2 s are a gap');
-  calls.fillText.length = 0; advance(40);
+  calls.fillText.length = 0; redraw(); advance(40);
   check(calls.errors === 0 && calls.fillText.indexOf('PEAK') >= 0, 'TRACE still draws while the data is stopped');
   // RPM lane and downshifts: the history brings rpm (rpm / 50) and the downshifts; the newest label wins
   {
@@ -456,7 +470,7 @@ function el() {
   check(cool(83) === 'OK' && cool(81) === 'WARMING', 'OK holds to 82, WARMING at 81 (thermostat opens ~88)');
   check(cool(52) === 'WARMING' && cool(51) === 'WARMING' && cool(50) === 'COLD' && cool(54) === 'COLD' && cool(55) === 'WARMING',
         'COLD below 50 falling, WARMING from 55 rising (blue cluster light 50/55)');
-  feed(Object.assign({}, full, { ct: 70 })); calls.fillText.length = 0; advance(300);
+  feed(Object.assign({}, full, { ct: 70 })); calls.fillText.length = 0; redraw(); advance(300);
   check(calls.fillText.indexOf('WARMING') >= 0, 'coolant 70 -> WARMING chip');
   // daemon silent -> everything "--"
   feed(full); advance(50); advance(1000); calls.fillText.length = 0; advance(40);
@@ -464,6 +478,8 @@ function el() {
   // drawing-rate report every 10 s
   const before = ws.sent.length; advance(10500);
   check(ws.sent.length > before && /"fps":[0-9.]+/.test(ws.sent[ws.sent.length - 1]), 'fps reported to the daemon');
+  check(/^\{"fps":[0-9.]+,"draw_ms":[0-9.]+,"page":"DRIVE","paints":[0-9]+,"paint_ms":[0-9.]+\}$/.test(ws.sent[ws.sent.length - 1]),
+        'the report keeps fps, draw_ms and page and adds paints and paint_ms (' + ws.sent[ws.sent.length - 1] + ')');
   check(calls.errors === 0, 'no non-finite numbers or non-string text drawn');
   // tap a page dot
   const L = parent.children[0].listeners;
@@ -575,7 +591,7 @@ function el() {
   check(hold(1100) === 'consumed' && t.model.cfg.beep === 1 && t.model.cfg.shon === 1, 'knob held 1.1 s -> shift beep on');
   check(t.model.gmax[0] === 0.5, 'the release after a hold does not clear MAX');
   hold(1100);
-  calls.fillText.length = 0; advance(40);
+  calls.fillText.length = 0; redraw(); advance(40);
   check(t.model.cfg.beep === 0 && calls.fillText.indexOf('SHIFT BEEP OFF') >= 0, 'second hold -> beep off, shown');
   hold(4000);
   check(t.model.cfg.beep === 1 && t.model.gmax[0] === 0.5, 'a 4 s hold toggles once and still keeps MAX');
@@ -690,8 +706,211 @@ function el() {
     vm.runInContext('CMUMETERS.page = 0', ctx);
     void dim;
   }
+  // ---------- a frame is painted only when it would look different ----------
+  {
+    const K = vm.runInContext('CMUMETERS', ctx);
+    const base = Object.assign({}, full, { rpm: 3000, volt: 13.8, cut: 0, shift: 7000, shon: 1, beep: 1, scale: 1 });
+    const fuelMsg = { fuel: 1, up: 2730, avg: 13.43, inst: 15.81, total: 12.6, used: 2.523, cutpct: 10.4, dist: 33.812,
+                      bars: [11.2, 12.5, 9.8], coarse: [null, 9.4, 12.2] };
+    let dt = (t.model.tr.slot + 10) * 100, sec = 0;   // the daemon's clock (TRACE slots); seconds of FUEL messages
+    // the daemon as on the car: a frame every 50 ms (two per 100 ms TRACE slot), the FUEL values once a second
+    // ("up" counts on within its minute). hold: the frames stay in one TRACE slot. Returns the paints.
+    function run(ms, d, hold) {
+      const p0 = paints;
+      for (let e = 0; e < ms; e += 50) {
+        if (!hold) dt += 50;
+        feed(Object.assign({}, d, { t: dt }));
+        if (e % 1000 === 0) feed(Object.assign({}, fuelMsg, { up: fuelMsg.up + (sec++ % 25) }));
+        advance(50);
+      }
+      return paints - p0;
+    }
+    const afterPaint = (d, hold) => { let n = 0; while (run(50, d, hold) === 0 && n++ < 100) { /* to the next repaint */ } };
+    calls.fillRect.length = 0; calls.rectStyle.length = 0;
+    advance(3100); t.panel = false;   // local settings follow the daemon again
+    // (1) steady data: only the 2 s repaint is left, on every page; (2) a change is painted by the next frame
+    const changes = { DRIVE: [{ brk: 60 }, 20], ENGINE: [{ rpm: 6000 }, 20], VITALS: [{ ct: 97 }, 270], FUEL: [{ cut: 1 }, 20], QUIET: [{ rpm: 6000 }, 20] };
+    for (const name of Object.keys(changes)) {
+      K.page = K.PAGES.indexOf(name);
+      run(2500, base);                               // settled: the easing, the G trail (1.5 s), the numbers
+      const f0 = turns, n10 = run(10000, base), fr = turns - f0;
+      afterPaint(base);
+      const n19 = run(1900, base);
+      check(n10 >= 4 && n10 <= 6 && n19 === 0 && fr > 500,
+            `${name}: steady data -> ${n10} paints in 10 s (${fr} frames): only the 2 s repaint, none in the 1.9 s after one`);
+      const p0 = paints; paintLog = [];
+      feed(Object.assign({}, base, changes[name][0], { t: dt })); advance(changes[name][1]);
+      check(paints > p0, `${name}: a change (${JSON.stringify(changes[name][0])}) is painted within ${changes[name][1]} ms`);
+      if (name === 'VITALS') check(paintLog[paintLog.length - 1].text.indexOf('97') >= 0, 'VITALS: the new number is on the screen (numbers change 4 times a second)');
+      paintLog = null;
+    }
+    // FUEL: the once-a-second message paints when what it shows changed
+    K.page = 4; run(2500, base); afterPaint(base);
+    let p1 = paints; paintLog = [];
+    feed(Object.assign({}, fuelMsg, { up: fuelMsg.up + 29 })); advance(20);
+    const sameMinute = paints - p1;
+    feed(Object.assign({}, fuelMsg, { up: fuelMsg.up + 30 })); advance(20);
+    check(sameMinute === 0 && paints === p1 + 1 && paintLog[0].text.indexOf('0:46') >= 0, 'FUEL: a message that shows the same paints nothing; the next minute (0:46) is painted at once');
+    p1 = paints; fuelMsg.inst = 9.94; feed(fuelMsg); advance(20);
+    check(paints === p1 + 1 && paintLog[1].text.indexOf('9.9') >= 0, 'FUEL: a new INSTANT value is painted by the next frame');
+    p1 = paints; advance(3100);
+    check(paints > p1 && paintLog[paintLog.length - 1].text.filter((x) => x === '--').length === 7, 'FUEL: no message for 3 s -> "--" is painted without any input');
+    paintLog = null;
+    // stale data ("--") appears on time with nothing arriving
+    K.page = 3; run(2500, base); afterPaint(base);
+    p1 = paints; paintLog = []; advance(900);
+    check(paints > p1 && paintLog[paintLog.length - 1].text.indexOf('--') >= 0 && paintLog[paintLog.length - 1].text.indexOf('92') < 0,
+          'VITALS: the data stops -> "--" within 0.9 s (600 ms + the numbers\' 250 ms)');
+    paintLog = null;
+    // (3) QUIET shift flash: 250 ms amber, 250 ms the bar, each change painted by the next frame, nothing between
+    K.page = 5; run(1000, Object.assign({}, base, { rpm: 7250 }));
+    paintLog = []; run(2000, Object.assign({}, base, { rpm: 7250 }));
+    const blk = paintLog.map((e) => Math.floor(e.at / 250));
+    check(paintLog.length >= 7 && paintLog.length <= 9 && paintLog.every((e, i) => e.amber === (blk[i] % 2 === 0) && e.at % 250 < 17 && (i === 0 || blk[i] === blk[i - 1] + 1)),
+          `QUIET at the shift point: one paint per 250 ms flash step (${paintLog.length} in 2 s), amber and bar in turn, none missed`);
+    paintLog = []; run(1000, base);
+    const fl = paintLog.length; afterPaint(base);
+    check(fl > 0 && !paintLog[fl - 1].amber && paintLog.slice(1).every((e) => !e.amber) && run(1900, base) === 0, 'below the shift point: the flash ends with the next frame, then no paints');
+    // (3) the toast: painted when it comes, not while it stays, painted away when its 1.5 s end
+    K.page = 3; run(2500, base); afterPaint(base);
+    paintLog = []; const tt0 = clock; t._toast('SHIFT BEEP ON');
+    const shown = run(1450, base), gone = run(100, base), after = run(1000, base);
+    check(shown === 1 && paintLog[0].at - tt0 <= 16 && paintLog[0].text.indexOf('SHIFT BEEP ON') >= 0, 'toast: painted by the next frame, then not again while it shows');
+    check(gone === 1 && paintLog[1].at > tt0 + 1500 && paintLog[1].at <= tt0 + 1517 && paintLog[1].text.indexOf('SHIFT BEEP ON') < 0 && after === 0,
+          `toast: painted away ${paintLog[1].at - tt0} ms after it came (1.5 s), with nothing else changing`);
+    // (4) a page change, the panel, the socket opening again
+    paintLog = []; p1 = paints; t.handleControllerEvent('cw'); advance(20);
+    check(paints === p1 + 1 && paintLog[0].text.indexOf('DRIVE AVG') >= 0, 'a page change is painted by the next frame');
+    K.page = 1; run(2500, base); afterPaint(base);
+    paintLog = []; t.handleControllerEvent('selectStart'); t.handleControllerEvent('select'); run(50, base);
+    t.handleControllerEvent('cw'); run(50, base);
+    check(paintLog.length === 2 && paintLog[0].text.indexOf('RPM SCALE') >= 0 && paintLog[1].text.indexOf('7,100') >= 0, 'the panel opening and a setting changed in it are painted');
+    vm.runInContext('CMUMETERS.interceptBack()', ctx); run(50, base);
+    check(paintLog.length === 3 && paintLog[2].text.indexOf('RPM SCALE') < 0, 'the panel closing (BACK) is painted');
+    t._setShift(7000, true); run(2500, base); afterPaint(base);
+    p1 = paints; ws.onopen(); const reopened = run(50, base);
+    check(reopened === 1 && run(1000, base) === 0, 'the socket opening again paints the next frame, whatever the data');
+    paintLog = null;
+    // (5) TRACE: one paint per new 100 ms sample (two frames each), not per frame; none without a new sample
+    K.page = 2; K.traceSec = 10; run(2500, base);
+    let f1 = turns; let n = run(2000, base);
+    check(n >= 19 && n <= 21 && turns - f1 > 100, `TRACE: ${n} paints for 20 new samples in 2 s (${turns - f1} frames)`);
+    p1 = paints; t.handleControllerEvent('selectStart'); t.handleControllerEvent('select'); advance(20);
+    check(K.traceSec === 20 && paints === p1 + 1, 'TRACE: another window is painted by the next frame');
+    K.traceSec = 10; run(1000, base, true); afterPaint(base, true);
+    check(run(1900, base, true) === 0, 'TRACE: frames without a new sample or a changed value paint nothing');
+    advance(700); f1 = turns; p1 = paints; advance(2000);
+    check(paints - p1 >= 19 && paints - p1 <= 22, `TRACE: the data stops -> "now" still moves on, a paint per 100 ms (${paints - p1} in 2 s, ${turns - f1} frames)`);
+    dt = (t.model.traceEnd() + 10) * 100;
+    // (6) the 10 s report: fps = loop turns a second (as before, when every turn painted), paints = frames painted
+    function toReport(d) {   // a frame of data and one loop turn at a time, up to the next report
+      const sent = ws.sent.length;
+      for (let i = 0; ws.sent.length === sent && i < 2000; i++) { dt += 16; feed(Object.assign({}, base, d(i), { t: dt })); advance(16); }
+      return JSON.parse(ws.sent[ws.sent.length - 1]);
+    }
+    K.page = 5; toReport(() => ({}));
+    p1 = paints; f1 = turns; let r = toReport(() => ({}));
+    check(r.page === 'QUIET' && r.paints === paints - p1 && r.paints <= 6 && Math.abs(r.fps - (turns - f1) / 10) < 0.2 && r.fps > 50 && r.paint_ms === 0 && r.draw_ms === 0,
+          `report on a steady page: fps ${r.fps} (loop turns), paints ${r.paints} in 10 s`);
+    K.page = 1; p1 = paints; f1 = turns;
+    r = toReport((i) => ({ rpm: 1000 + 300 * Math.abs(i % 40 - 20) }));   // the rpm sweeps up and down
+    check(r.page === 'ENGINE' && r.paints === paints - p1 && r.paints > 0.8 * (turns - f1) && Math.abs(r.fps - (turns - f1) / 10) < 0.2,
+          `report with the rpm moving: paints ${r.paints} of ${turns - f1} frames`);
+    // the frame's clock: time passing between the signature and the drawing is not seen by the drawing
+    {
+      K.page = 5; run(200, base);
+      const sig0 = t._sig, draw0 = t._draw; let atSig = 0, atDraw = 0;
+      t._sig = function () { const s = sig0.call(this); atSig = this.model.now(); clock += 7; return s; };
+      t._draw = function () { atDraw = this.model.now(); draw0.call(this); };
+      redraw(); advance(16);
+      t._sig = sig0; t._draw = draw0;
+      check(atSig > 0 && atDraw === atSig && t.model.now() === clock, 'one clock value for the signature and the drawing of a frame; the real clock outside frames');
+    }
+    // the signature has everything the drawing shows: frames with the same signature are the same drawing
+    // calls (positions within a pixel). Random pages, settings and time steps; data that changes one value
+    // at a time, with a jitter below what the screen shows (some values sit where the shown number rounds
+    // either way). The calls are recorded from canvases of their own; a TRACE frame is compared with the
+    // frame before it, plot cache included (its rpm axis remembers earlier plots).
+    {
+      const rec = [], plot = [];
+      const recorder = (to, isPlot) => new Proxy({}, {
+        get(o, k) {
+          if (k in o) return o[k];
+          if (k === 'measureText') return (x) => ({ width: String(x).length * 80 });
+          return function () { if (isPlot && k === 'clearRect') to.length = 0; to.push([k].concat(Array.from(arguments))); };
+        },
+        set(o, k, v) { o[k] = v; to.push(['=' + k, v]); return true; } });
+      const realCtx = t.ctx;
+      t.ctx = recorder(rec); t._trCanvas = {}; t._trCtx = recorder(plot, true); t._trKey = undefined;
+      function picture() {   // one frame as _loop runs it: [signature, drawing calls]
+        t._frameT = clock; t.model.step();
+        const sig = s0sig.call(t);
+        rec.length = 0; t._draw(); t._frameT = 0; paints--;
+        // G trail points under the dot cannot be seen: left out (each is alpha, beginPath, arc r = 5, fillStyle, fill)
+        const dot = rec.find((c) => c[0] === 'arc' && c[3] === 14), out = [];
+        for (let i = 0; i < rec.length; i++) {
+          const a = rec[i + 2];
+          if (dot && rec[i][0] === '=globalAlpha' && a && a[0] === 'arc' && a[3] === 5 &&
+              Math.round(a[1]) === Math.round(dot[1]) && Math.round(a[2]) === Math.round(dot[2])) { i += 4; continue; }
+          out.push(rec[i]);
+        }
+        return [sig, K.page === 2 ? out.concat(plot) : out];
+      }
+      const same = (a, b) => a.length === b.length && a.every((c, i) => c.length === b[i].length && c.every((x, j) => {
+        const y = b[i][j];
+        return typeof x === 'number' && typeof y === 'number' ? Math.abs(x - y) <= (c[0] === '=globalAlpha' ? 1e-9 : 1) : x === y;
+      }));
+      let seed = 20261110;
+      const rnd = () => { seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0; return seed / 4294967296; };
+      const pick = (a) => a[Math.floor(rnd() * a.length)];
+      const jit = (v, j) => (v === null ? null : v + (rnd() - 0.5) * j);
+      const vals = { rpm: [null, 900, 3000, 3025, 7250], thr: [null, 0, 49.5, 94], brk: [0, 12.5, 124], ay: [null, 0, 0.47, 0.48], ax: [0, -0.3, -0.31],
+                     v: [null, 0, 64.5], gear: [null, 0, 4, -1], ct: [null, 40, 70, 92.5, 106, 110, 121, 125], it: [null, 30, 30.5], ot: [21, 20.5, -3],
+                     volt: [null, 11.7, 11.85, 13.8], cut: [0, 1] };
+      const fvals = { avg: [13.43, 14.39, null], inst: [15.81, 9.94, null], total: [12.6, 24, null], used: [2.523, 3.1], cutpct: [10.4, 55], dist: [33.812, 40.2],
+                      bars: [[11.2, 12.5, 9.8], [11.2, 12.5, 30.5]], coarse: [[null, 9.4, 12.2], [5, 9.4, 12.2]], up: [2730, 5430] };
+      const seen = new Map(), hits = {};
+      let bad = 0, firstBad = '', st = base, fm = fuelMsg, last = ['', null], k;
+      for (let it = 0; it < 12000; it++) {
+        const x = rnd(), pg = K.PAGES[K.page];
+        if (x < 0.05) K.page = Math.floor(rnd() * 6);
+        else if (x < 0.17) { k = pick(Object.keys(vals)); st = Object.assign({}, st, { [k]: pick(vals[k]) }); }
+        else if (x < 0.23) { k = pick(Object.keys(fvals)); fm = Object.assign({}, fm, { [k]: pick(fvals[k]) }); }
+        else if (x < 0.27) t.panel = pg === 'ENGINE' && !t.panel;
+        else if (x < 0.29) t._toast(pick(['SHIFT BEEP ON', 'SHIFT BEEP OFF']));
+        else if (x < 0.31) t.model.setCfg('shift', pick([3000, 5200, 7000]));
+        else if (x < 0.33) t.model.setCfg('scale', pick([0, 1, 2]));
+        else if (x < 0.35) { k = pick([0, 1]); t.model.setCfg('shon', k); t.model.setCfg('beep', k); }
+        else if (x < 0.38) t.drag = pg === 'ENGINE' && rnd() < 0.5 ? { moved: rnd() < 0.5, track: rnd() < 0.5 } : null;
+        else if (x < 0.40) K.traceSec = pick([10, 20, 60]);
+        else if (x < 0.41) t.model.resetMax();
+        else if (x < 0.44) clock += pick([700, 1600, 3100]);   // long enough for the data, the toast or FUEL to run out
+        if (K.page !== 1) { t.panel = false; t.drag = null; }
+        if (rnd() < 0.85) {
+          if (K.page !== 2 || rnd() < 0.5) dt += 100;   // TRACE: also frames within one slot (no new sample)
+          feed(Object.assign({}, st, { t: dt, rpm: jit(st.rpm, 4), thr: jit(st.thr, 0.1), brk: jit(st.brk, 0.1), ay: jit(st.ay, 0.004), ax: jit(st.ax, 0.004),
+                                       v: jit(st.v, 0.4), ct: jit(st.ct, 0.4), it: jit(st.it, 0.4), ot: jit(st.ot, 0.4), volt: jit(st.volt, 0.04),
+                                       shift: t.model.cfg.shift, shon: t.model.cfg.shon, beep: t.model.cfg.beep, scale: t.model.cfg.scale }));
+          if (rnd() < 0.3) feed(Object.assign({}, fm, { up: fm.up + Math.floor(rnd() * 20) }));
+        }
+        clock += pick([16, 16, 40, 90]);
+        const now = picture(), name = K.PAGES[K.page], old = name === 'TRACE' ? (last[0] === now[0] ? last[1] : null) : seen.get(now[0]);
+        last = now;
+        if (!old) { seen.set(now[0], now[1]); continue; }
+        hits[name] = (hits[name] || 0) + 1;
+        if (!same(old, now[1])) { bad++; firstBad = firstBad || now[0]; }
+      }
+      check(bad === 0, `same signature -> same drawing calls (${bad} differ${firstBad ? ', first: ' + firstBad : ''})`);
+      check(K.PAGES.every((pg) => hits[pg] >= 100), 'and every page was compared often enough: ' + JSON.stringify(hits));
+      t.ctx = realCtx; t._trCanvas = undefined; t._trCtx = undefined; t._trKey = undefined; t._trAxis = undefined;
+      t.panel = false; t.drag = null; t.toast = null; K.traceSec = 10; K.page = 0;
+    }
+    clock += 3100; dt = (t.model.traceEnd() + 10) * 100;
+    run(2500, base); afterPaint(base);   // DRIVE, steady, just painted (for the socket closing below)
+  }
   // reconnect after the daemon goes away, nothing after cleanUp
-  ws.onclose(); advance(2100);
+  { const pc = paints; ws.onclose(); advance(20); check(paints === pc + 1, 'the socket closing paints the next frame'); }
+  advance(2100);
   check(sockets.length === 2, 'reconnects 2 s after the socket closes');
   t.cleanUp();
   const n = sockets.length; advance(5000);
@@ -699,7 +918,9 @@ function el() {
   calls.fillText.length = 0; advance(1000);
   check(calls.fillText.length === 0, 'cleanUp stops drawing');
   // a change made offline survives closing the screen and goes out from the next one
+  calls.fillText.length = 0;
   const t1 = new T('_cmumeters', el(), 'tmpl1b', {});
+  check(calls.fillText.indexOf('DRIVE') >= 0 && calls.fillText.indexOf('\u2039 BACK') >= 0, 'shown again (a new template): the first frame is painted');
   const ws1 = sockets[sockets.length - 1]; ws1.readyState = 0;
   t1.handleControllerEvent('selectStart'); advance(1100); t1.handleControllerEvent('select');
   const wanted = t1.model.cfg.beep;

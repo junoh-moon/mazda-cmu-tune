@@ -93,13 +93,15 @@ class Drive:
     """Synthetic trace: path(s) -> (x, y, heading); constant speed v (m/s).
     Positions at 1 Hz, wheels at 10 Hz, GPS lost in [lost_s, ret_s) of path
     length; replacement sends during the loss dead-reckon straight from the
-    loss point with heading drifting by drift_deg_s (the product's error)."""
+    loss point with heading drifting by drift_deg_s (the product's error);
+    with follow=True the replacement heading is the true path heading plus
+    that drift (a sensor that feels the turns)."""
 
     def __init__(self, boot="b00tcafe", t0=100.0):
         self.boot, self.t0, self.rows, self.t, self.seq = boot, t0, [], t0, 0
         self.rows.append(dict(kind="boot", schema=1, mono_ns=int(t0 * 1e9) - 1, boot_id=boot + "-0000"))
 
-    def drive(self, path, length, v, lost=None, drift_deg_s=0.0, open_end=False):
+    def drive(self, path, length, v, lost=None, drift_deg_s=0.0, open_end=False, follow=False):
         t_end = self.t + length / v
         dr = None
         k = 0
@@ -121,7 +123,7 @@ class Drive:
                     if dr is None:
                         dr = [x, y, h, self.t]
                     dt = self.t - dr[3]
-                    hd = dr[2] + drift_deg_s * dt
+                    hd = (h if follow else dr[2]) + drift_deg_s * dt
                     dr[0] += v * 1.0 * math.sin(math.radians(hd)) if dt > 0 else 0.0
                     dr[1] += v * 1.0 * math.cos(math.radians(hd)) if dt > 0 else 0.0
                     dlat, dlon = ll(dr[0], dr[1])
@@ -344,6 +346,90 @@ class EvaluatorTest(unittest.TestCase):
         self.assertGreater(stats["off"], 0)                      # the Opus 20 m gate matches it
         self.assertEqual(len(sites), 1)
 
+    def test_release_not_triggered_in_true_tunnels(self):
+        # straight tunnel, sensor drifting 0.2 deg/s: 2 deg per window, no release, TANG == TAN
+        net = Net()
+        net.way(1, line(0, 0, 0, 800), oneway="yes")
+        d = Drive()
+        d.drive(straight_path(3.0, -300.0, 0.0), 1250.0, 20.0, lost=(270.0, 1150.0), drift_deg_s=0.2, follow=True)
+        with tempfile.TemporaryDirectory() as tmp:
+            rep = evaluate(d, net, tmp)
+        [ep] = [r for r in rep["episodes"] if r["match"] == "unique"]
+        self.assertIsNone(ep["TANG"]["released_s"])
+        self.assertLess(ep["TANG"]["max_dev"], 4.0)
+        self.assertLess(ep["TANG"]["jump"], 6.0)             # sensor heading only past the chain end
+        # 90 deg bend of r 400 m, simplified to chords: still no release
+        net = Net()
+        net.way(1, arc(400.0, 0.0, 400.0, -90.0, 0.0), oneway="yes")
+        d = Drive()
+        path, length = poly_path(line(0, -200, 0, 0) + arc(400.0, 0.0, 400.0, -90.0, 0.0, step=2.0)[1:] +
+                                 line(400, 400, 500, 400)[1:])
+        d.drive(path, length, 15.0, lost=(220.0, length - 90.0), follow=True)
+        with tempfile.TemporaryDirectory() as tmp:
+            rep = evaluate(d, net, tmp)
+        [ep] = [r for r in rep["episodes"] if r["match"] == "unique"]
+        self.assertIsNone(ep["TANG"]["released_s"])
+        self.assertLess(ep["TANG"]["max_dev"], 20.0)
+        self.assertLess(ep["TANG"]["jump"], 6.0)
+
+    def test_release_when_the_map_is_wrong(self):
+        # the map says straight for 800 m; the road really bends 60 deg right 300 m in
+        net = Net()
+        net.way(1, line(0, 0, 0, 800), oneway="yes")
+        d = Drive()
+        bend = (300.0 * 0 + 0.0, 300.0)
+        far = (bend[0] + 600.0 * math.sin(math.radians(60)), bend[1] + 600.0 * math.cos(math.radians(60)))
+        path, length = poly_path([(0.0, -300.0), bend, far])
+        d.drive(path, length, 20.0, lost=(270.0, length - 100.0), follow=True)
+        with tempfile.TemporaryDirectory() as tmp:
+            rep = evaluate(d, net, tmp)
+        [ep] = [r for r in rep["episodes"] if r["match"] == "unique"]
+        self.assertGreater(ep["TAN"]["jump"], 200.0)         # dragged straight on
+        self.assertIsNotNone(ep["TANG"]["released_s"])
+        self.assertLess(ep["TANG"]["jump"], 30.0)            # the first second of the turn is all that is lost
+        self.assertLess(abs(ep["TANG"]["heading_err"]), 2.0)
+        g = rep["decision"]["guarded"]["TANG"]
+        self.assertEqual((g["evaluable"], g["below"], g["met"]), (0, 0, False))   # 40 s: not a long episode
+
+    def test_sensor_heading_past_the_chain_end(self):
+        # 400 m tunnel, then a 40 deg bend while GPS is still lost
+        net = Net()
+        net.way(1, line(0, 0, 0, 400), oneway="yes")
+        d = Drive()
+        far = (400.0 * math.sin(math.radians(40)), 450.0 + 400.0 * math.cos(math.radians(40)))
+        path, length = poly_path([(0.0, -300.0), (0.0, 450.0), far])
+        d.drive(path, length, 20.0, lost=(270.0, length - 50.0), follow=True)
+        with tempfile.TemporaryDirectory() as tmp:
+            rep = evaluate(d, net, tmp)
+        [ep] = [r for r in rep["episodes"] if r["match"] == "unique"]
+        self.assertGreater(ep["TAN"]["jump"], 100.0)
+        self.assertIsNotNone(ep["TANG"]["past_end_s"])
+        self.assertIsNone(ep["TANG"]["released_s"])
+        self.assertLess(ep["TANG"]["jump"], 15.0)
+
+    def test_scan_with_release(self):
+        # GPS valid on the chain, then a 60 deg left turn off it 80 m in (a junction above an underpass)
+        net = Net()
+        net.way(1, line(0, 0, 0, 208), oneway="yes")
+        d = Drive()
+        far = (-400.0 * math.sin(math.radians(60)), 80.0 + 400.0 * math.cos(math.radians(60)))
+        path, length = poly_path([(0.0, -300.0), (0.0, 80.0), far])
+        d.drive(path, length, 5.0)
+        with tempfile.TemporaryDirectory() as tmp:
+            rep = evaluate(d, net, tmp)
+        self.assertEqual(rep["false_match_scan"]["off_sites"], 1)       # the old scan counts the site
+        g = rep["guarded_scan"]["TANG"]
+        self.assertGreater(g["off_cases"], 0)
+        self.assertEqual(g["off_released"], g["off_cases"])
+        self.assertEqual(g["off_fail_sites"], 0)
+        self.assertLess(g["off_max_excess"], 25.0)
+        self.assertEqual(rep["decision"]["guarded"]["TANG"]["scan_fail_sites"], 0)
+        text = json.dumps(rep)
+        self.assertNotIn('"lat"', text)
+        out = io.StringIO()
+        M.print_report(rep, out=out)
+        self.assertIn("Yaw-mismatch release", out.getvalue())
+
     def test_garage_loss_not_matched(self):
         net = Net()
         net.way(1, line(0, 0, 0, 600), oneway="yes")
@@ -446,7 +532,15 @@ class PrivateRegressionTest(unittest.TestCase):
         unique = [r for r in report["episodes"] if r["match"] == "unique"]
         self.assertGreaterEqual(len(unique), 8)                                            # 9 tunnel losses in the studies
         self.assertFalse([r["id"] for r in report["episodes"] if r.get("open_end") and r["match"].startswith("unique")])
-        self.assertEqual(report["false_match_scan"]["off_sites"], 0)
+        # 0 with the October recordings; 8 with the drives up to 2026-11-12, all on chains
+        # shorter than 600 m (validation/MAP_AID_YAW_RELEASE_2026-11-12.md)
+        self.assertGreaterEqual(report["false_match_scan"]["off_sites"], 8)
+        tang = report["decision"]["guarded"]["TANG"]
+        self.assertGreaterEqual(tang["below"], 6)
+        self.assertEqual(tang["regressed"], 0)
+        self.assertFalse(tang["met"])
+        released = [r["id"] for r in unique if r.get("TANG") and r["TANG"]["released_s"] is not None]
+        self.assertFalse(released)                                                         # no release in a real tunnel
         self.assertFalse(report["decision"]["verdict"].startswith("met"))
 
 

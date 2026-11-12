@@ -37,6 +37,19 @@ a synthetic loss; a unique match is a false match when the following fixes
 (40 s, up to min(L, 300) m along) leave the chain by more than 20 m without
 any mode-0 sample.
 
+Yaw-mismatch release (validation/MAP_AID_YAW_RELEASE_2026-11-12.md):
+  TANG    TAN, but every second the change of the sensor heading over the
+          last 10 s is compared with the change of the chain tangent over the
+          same stretch; when they differ by more than 20 deg the map is
+          dropped for the rest of the episode and the heading continues as
+          tangent(window start) + sensor rotation. Past the chain end the
+          heading is the last tangent + sensor rotation. TANG15 is the same
+          with 15 deg (shown for sensitivity only). The sensor heading is the
+          bearing of the product's replacement LOCATIONs (real episodes) or
+          the GPS course (synthetic losses of the scan).
+  The scan follows every synthetic match that did not become a real loss for
+  40 s with TANG and compares it with a sensor-only path against the fixes.
+
 Privacy: the default text and JSON outputs carry no coordinates, tunnel
 names or OSM ids; episodes are named <boot prefix>@<return time s>. --private
 prints those details to the terminal only.
@@ -82,6 +95,11 @@ SCAN_OFF_M = 20.0
 SCAN_MAX_ALONG_M = 300.0
 GRID_DEG = 0.005
 VARIANTS = ("TAN", "REL", "SNAP")
+# Yaw-mismatch release (validation/MAP_AID_YAW_RELEASE_2026-11-12.md section 2).
+RELEASE_WINDOW_S = 10.0
+RELEASE_CHECK_S = 1.0
+GUARDED = (("TANG", 20.0), ("TANG15", 15.0))
+SCAN_FIX_GAP_S = 2.5
 WHEEL_HOLD_S = 0.5
 SEND_HOLD_S = 1.5
 FIX_HOLD_S = 1.5
@@ -467,6 +485,109 @@ def run_variant(name, ch, s0, seed_course, steps):
     return (x, y), h, s
 
 
+class Heading:
+    """Unwrapped heading samples (t, deg) with clamped linear interpolation."""
+
+    def __init__(self, samples):
+        self.t, self.h = [], []
+        for t, h in samples:
+            if self.t and t <= self.t[-1]:
+                continue
+            self.h.append(h if not self.h else self.h[-1] + ang(h - self.h[-1]))
+            self.t.append(t)
+
+    def __bool__(self):
+        return len(self.t) >= 2
+
+    def at(self, t):
+        i = bisect.bisect_right(self.t, t)
+        if i <= 0:
+            return self.h[0]
+        if i >= len(self.t):
+            return self.h[-1]
+        w = (t - self.t[i - 1]) / (self.t[i] - self.t[i - 1])
+        return self.h[i - 1] + (self.h[i] - self.h[i - 1]) * w
+
+
+def run_guarded(ch, s0, t0, steps, sensor, limit, trace=None):
+    """TAN with the yaw-mismatch release and the sensor heading past the
+    chain end. steps: metres per STEP_S from t0. Returns the end (x, y), the
+    end heading, the end s and what the rule did. trace collects (t, x, y)."""
+    x = y = 0.0
+    s, t = s0, t0
+    anchor = None                      # (heading, sensor heading) where the map was dropped
+    hist = [(t0, s0)]
+    info = dict(max_dev=0.0, released_s=None, release_dev=None, past_end_s=None)
+    next_check = t0 + RELEASE_CHECK_S
+    h = ch.tangent(s0)
+    for ds in steps:
+        tm = t + STEP_S / 2.0
+        if anchor is None and s + ds / 2.0 > ch.length:
+            anchor = (ch.tangent(ch.length), sensor.at(tm))
+            info["past_end_s"] = round(tm - t0, 1)
+        h = ch.tangent(s + ds / 2.0) if anchor is None else anchor[0] + sensor.at(tm) - anchor[1]
+        x += ds * math.sin(math.radians(h))
+        y += ds * math.cos(math.radians(h))
+        s += ds
+        t += STEP_S
+        if trace is not None:
+            trace.append((t, x, y))
+        if anchor is None and t >= next_check - 1e-9:
+            next_check += RELEASE_CHECK_S
+            hist.append((t, s))
+            tw, sw = next(q for q in hist if q[0] >= t - RELEASE_WINDOW_S - 1e-9)
+            dev = (sensor.at(t) - sensor.at(tw)) - ang(ch.tangent(s) - ch.tangent(sw))
+            info["max_dev"] = max(info["max_dev"], abs(dev))
+            if abs(dev) > limit:
+                anchor = (ch.tangent(sw) + sensor.at(t) - sensor.at(tw), sensor.at(t))
+                info["released_s"] = round(t - t0, 1)
+                info["release_dev"] = round(dev, 1)
+    return (x, y), h % 360.0, s, info
+
+
+def run_sensor(t0, steps, sensor, trace):
+    """Sensor-only path from the origin (the scan's baseline)."""
+    x = y = 0.0
+    t = t0
+    for ds in steps:
+        h = sensor.at(t + STEP_S / 2.0)
+        x += ds * math.sin(math.radians(h))
+        y += ds * math.cos(math.radians(h))
+        t += STEP_S
+        trace.append((t, x, y))
+
+
+def trace_at(trace, t):
+    i = min(max(bisect.bisect_left(trace, (t,)), 0), len(trace) - 1)
+    return trace[i][1], trace[i][2]
+
+
+def guarded_scan_case(b, ch, c, window, limit):
+    """A synthetic loss that did not become a real one, followed with the
+    release rule (sensor heading = GPS course) against the window's fixes.
+    Returns None when the window has no usable sensor heading."""
+    sensor = Heading([(g[0], g[3]) for g in window])
+    if not sensor:
+        return None
+    t0 = window[0][0]
+    steps, _ = distance_steps(b, t0, window[-1][0])
+    if not steps:
+        return None
+    aided, base = [], []
+    _, _, _, info = run_guarded(ch, c["s"], t0, steps, sensor, limit, trace=aided)
+    run_sensor(t0, steps, sensor, base)
+    origin = (window[0][1], window[0][2])
+    excess = err_max = 0.0
+    for g in window[1:]:
+        fx, fy = osm_tunnels.local_xy(origin, (g[1], g[2]))
+        ax, ay = trace_at(aided, g[0])
+        bx, by = trace_at(base, g[0])
+        e = math.hypot(fx - ax, fy - ay)
+        err_max = max(err_max, e)
+        excess = max(excess, e - math.hypot(fx - bx, fy - by))
+    return dict(excess=excess, err=err_max, released=info["released_s"] is not None, max_dev=info["max_dev"])
+
+
 def jump_parts(fix_xy, est_xy, course):
     jx, jy = fix_xy[0] - est_xy[0], fix_xy[1] - est_xy[1]
     u = (math.sin(math.radians(course)), math.cos(math.radians(course)))
@@ -593,12 +714,28 @@ def evaluate_episode(index, b, ep):
         res["beyond_end_m"] = round(max(0.0, s_end - ch.length))
         res["fork_passed"] = bool(ch.rec.get("end") == "fork" and s_end > ch.length)
         row[name] = res
+    sensor = Heading([(r[0], r[4]) for r in reps])
+    if sensor:
+        for name, limit in GUARDED:
+            est, h, s_end, info = run_guarded(ch, c["s"], pre[0], steps, sensor, limit)
+            res = jump_parts(fix_xy, est, course)
+            res["heading_err"] = round(ang(h - course), 1)
+            res.update(max_dev=round(info["max_dev"], 1), released_s=info["released_s"],
+                       release_dev=info["release_dev"], past_end_s=info["past_end_s"])
+            row[name] = res
     private = dict(pre=(round(pre[1], 6), round(pre[2], 6)), post=(round(post[1], 6), round(post[2], 6)),
                    chain=ch.rec.get("id"), ways=ch.rec.get("ways"), name=ch.rec.get("name"))
     return row, private
 
 
-def false_match_scan(index, b, lateral=GATE_LATERAL_M):
+def new_guard_stats():
+    return {name: dict(off_cases=0, off_released=0, off_max_excess=0.0, off_fail_sites=set(), on_cases=0,
+                       on_released=0, on_max_dev=0.0, on_max_excess=0.0) for name, _ in GUARDED}
+
+
+def false_match_scan(index, b, lateral=GATE_LATERAL_M, guard=None):
+    """guard: a new_guard_stats() dict that receives the yaw-mismatch release
+    results of the matches that did not become a real loss."""
     stats = dict(fixes=0, unique=0, ambiguous=0, on=0, lost=0, off=0, none=0)
     off_sites = set()
     fixes = []
@@ -647,10 +784,34 @@ def false_match_scan(index, b, lateral=GATE_LATERAL_M):
             stats["on"] += 1
         else:
             stats["none"] += 1
+            continue
+        if guard is None or any(m[1] == 0 for m in b.mode_list[j0:j1]):
+            continue
+        window = [f]
+        for g in fixes[i + 1:]:
+            if g[0] > f[0] + SCAN_WINDOW_S or g[0] - window[-1][0] > SCAN_FIX_GAP_S:
+                break
+            window.append(g)
+        for name, limit in GUARDED:
+            res = guarded_scan_case(b, ch, c, window, limit)
+            if res is None:
+                continue
+            gs = guard[name]
+            if off:
+                gs["off_cases"] += 1
+                gs["off_released"] += int(res["released"])
+                gs["off_max_excess"] = max(gs["off_max_excess"], res["excess"])
+                if res["excess"] > JUMP_OK_M:
+                    gs["off_fail_sites"].add(c["index"])
+            else:
+                gs["on_cases"] += 1
+                gs["on_released"] += int(res["released"])
+                gs["on_max_dev"] = max(gs["on_max_dev"], res["max_dev"])
+                gs["on_max_excess"] = max(gs["on_max_excess"], res["excess"])
     return stats, off_sites
 
 
-def decide(rows, false_sites, min_long=MIN_LONG_STRICT):
+def decide(rows, false_sites, min_long=MIN_LONG_STRICT, guarded_scan=None):
     long_rows = [r for r in rows if r.get("match") == "unique" and r.get("decision_eligible")]
     per = {}
     for name in VARIANTS + ("current",):
@@ -669,9 +830,18 @@ def decide(rows, false_sites, min_long=MIN_LONG_STRICT):
     else:
         verdict = "not met with current data: best %s below %.0f m in %d of %d long tunnels (%d needed)" % (
             best, JUMP_OK_M, per[best]["below"], per[best]["evaluable"], min_long)
+    guarded = {}
+    for name, limit in GUARDED:
+        pairs = [(r["TAN"]["jump"], r[name]["jump"]) for r in long_rows if name in r and "TAN" in r]
+        sites = None if guarded_scan is None else guarded_scan[name]["off_fail_sites"]
+        below = sum(1 for _, v in pairs if v < JUMP_OK_M)
+        regressed = sum(1 for a, v in pairs if a < JUMP_OK_M <= v)
+        guarded[name] = dict(limit_deg=limit, evaluable=len(pairs), below=below, regressed=regressed,
+                             scan_fail_sites=sites,
+                             met=bool(below >= min_long and regressed == 0 and sites == 0))
     return dict(rule=dict(long_episode_s=LONG_EPISODE_S, jump_ok_m=JUMP_OK_M, min_long=min_long,
                           false_matches_allowed=0),
-                long_matched=len(long_rows), per_variant=per,
+                long_matched=len(long_rows), per_variant=per, guarded=guarded,
                 loose_rule_met=bool(not false_sites and per[best]["below"] >= MIN_LONG_LOOSE),
                 verdict=verdict)
 
@@ -687,6 +857,7 @@ def evaluate(paths, db_path, min_long=MIN_LONG_STRICT, scan=True, logs=None):
     rows, private = [], {}
     scan_total = dict(fixes=0, unique=0, ambiguous=0, on=0, lost=0, off=0, none=0)
     off_sites = set()
+    guard = new_guard_stats() if scan else None
     for bid in sorted(logs.boots):
         b = logs.boots[bid]
         for ep in episodes(b):
@@ -695,19 +866,26 @@ def evaluate(paths, db_path, min_long=MIN_LONG_STRICT, scan=True, logs=None):
             if priv:
                 private[row["id"]] = priv
         if scan:
-            stats, sites = false_match_scan(index, b)
+            stats, sites = false_match_scan(index, b, guard=guard)
             for k, v in stats.items():
                 scan_total[k] += v
             off_sites |= sites
     rows.sort(key=lambda r: (r["boot"], r["lost_s"]))
     scan_total["off_sites"] = len(off_sites)
-    decision = decide(rows, len(off_sites), min_long)
+    guarded_scan = None
+    if guard is not None:
+        guarded_scan = {name: dict(g, off_fail_sites=len(g["off_fail_sites"]),
+                                   off_max_excess=round(g["off_max_excess"], 1),
+                                   on_max_excess=round(g["on_max_excess"], 1), on_max_dev=round(g["on_max_dev"], 1))
+                        for name, g in guard.items()}
+    decision = decide(rows, len(off_sites), min_long, guarded_scan)
     if not scan:
         decision["verdict"] += " (false-match scan skipped)"
     db_info = dict(source=db.get("source", {}).get("file"), osm_timestamp=db.get("source", {}).get("osm_timestamp"),
                    md5=db.get("source", {}).get("md5"), chains=db.get("counts", {}).get("chains"))
     report = dict(scope="record_only_counterfactual_not_product_behaviour", database=db_info,
                   boots=len(logs.boots), episodes=rows, false_match_scan=scan_total if scan else None,
+                  guarded_scan=guarded_scan,
                   decision=decision, attribution=db.get("attribution"),
                   reference="first returned GPS fix (a reference, not ground truth)")
     return report, private, off_sites
@@ -762,6 +940,30 @@ def print_report(report, private=None, out=sys.stdout):
         ", ".join("%s %d/%d" % (n, per[n]["below"], per[n]["evaluable"]) for n in VARIANTS + ("current",))))
     w("  verdict: %s (Opus form >= %d: %s)" % (d["verdict"], MIN_LONG_LOOSE, "met" if d["loose_rule_met"] else
                                                  "not met"))
+    guarded_rows = [r for r in matched if GUARDED[0][0] in r]
+    if guarded_rows or report.get("guarded_scan"):
+        w("Yaw-mismatch release (window %.0f s; TANG limit %.0f deg, TANG15 %.0f deg; sensor past the chain end):" %
+          (RELEASE_WINDOW_S, GUARDED[0][1], GUARDED[1][1]))
+    for r in guarded_rows:
+        g, g15 = r["TANG"], r["TANG15"]
+        w("  %-20s TAN %5.1f | TANG %5.1f/%5.1f/%5.1f hdg %5.1f max dev %4.1f deg%s%s | TANG15 %5.1f%s" %
+          (r["id"], r["TAN"]["jump"], g["jump"], g["along"], g["cross"], g["heading_err"], g["max_dev"],
+           "" if g["released_s"] is None else " RELEASED at %.0f s (dev %.1f)" % (g["released_s"], g["release_dev"]),
+           "" if g["past_end_s"] is None else " past end at %.0f s" % g["past_end_s"], g15["jump"],
+           "" if g15["released_s"] is None else " released at %.0f s" % g15["released_s"]))
+    for name, _ in GUARDED:
+        gs = (report.get("guarded_scan") or {}).get(name)
+        if gs:
+            w("  scan %s: left the chain %d (released %d, max excess over sensor-only %.1f m, fail sites %d); "
+              "stayed on the chain %d (released %d, max dev %.1f deg, max excess %.1f m)" %
+              (name, gs["off_cases"], gs["off_released"], gs["off_max_excess"], gs["off_fail_sites"],
+               gs["on_cases"], gs["on_released"], gs["on_max_dev"], gs["on_max_excess"]))
+    for name, _ in GUARDED:
+        gd = (d.get("guarded") or {}).get(name)
+        if gd and (gd["evaluable"] or gd["scan_fail_sites"] is not None):
+            w("  %s rule (A long below %.0f m >= %d, B none pushed above, C scan fail sites 0): A %d/%d, B %d, C %s"
+              " -> %s" % (name, d["rule"]["jump_ok_m"], d["rule"]["min_long"], gd["below"], gd["evaluable"],
+                          gd["regressed"], fmt(gd["scan_fail_sites"], "%d"), "met" if gd["met"] else "not met"))
     w("Reference = first returned GPS fix, not ground truth. Counterfactual only; the product is unchanged.")
     if private:
         w("PRIVATE details (terminal only; do not publish):")

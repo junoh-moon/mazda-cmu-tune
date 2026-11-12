@@ -39,6 +39,10 @@ coordinates, tunnel names or OSM ids (episodes are `<boot>@<return time>`);
 `--private` prints those to the terminal only. Never paste `--private`
 output into the repository or a public place.
 
+The report also carries the yaw-mismatch release counterfactual (TANG, TANG15)
+and its scan (`validation/MAP_AID_YAW_RELEASE_2026-11-12.md`): the pre-registered
+rule was not met on the drives up to 2026-11-12.
+
 Tests: `tests/tools/test_map_aid.py` (synthetic fixtures; the pyosmium
 fixture test is skipped without pyosmium). Private regression:
 `MX5DR_MAP_AID_LOGS=private-data/vehicle-logs MX5DR_MAP_AID_DB=private-data/osm/tunnels-v1.json.gz make test-tools`.

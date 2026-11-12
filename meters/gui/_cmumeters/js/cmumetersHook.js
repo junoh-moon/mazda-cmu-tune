@@ -7,6 +7,17 @@
  * screen change MMUI answers with is shown as our app instead. Real Drive Record screens (never
  * requested through our entry) pass through untouched. The same idea is used by the community
  * MZD-AIO "additional apps"; this is an independent implementation.
+ *
+ * Diagnostics (2026-11: one boot in which the entry beeped but the screen never opened, and nothing
+ * was recorded): every selection of the entry leaves lines in the daemon log (meters.txt, "hook ..."),
+ * each through its own short WebSocket to cmumetersd's /hook path:
+ *   tap n=N app=A active=0|1          the entry was selected (A = the app shown then)
+ *   open ms=M app=A seen=...          MMUI's proxy context change came after M ms; A = the app shown 3 s later
+ *   timeout app=A seen=...            no proxy context change within 10 s
+ *   again ms=M app=A seen=...         selected again M ms after a selection that had no result yet
+ * seen = the MMUI messages since the selection, "ms:c:app.context" (context change), "ms:f:app" (focus
+ * stack, its first entry), "ms:m:id" (a message for the proxy app), at most 12, then "+N" more.
+ * Nothing here changes the routing; without a daemon the lines are lost.
  */
 (function () {
     var NAME = '_cmumeters';
@@ -16,12 +27,66 @@
     var PROXY_CTXT = 'DriveChartDetails';
     var START_CTXT = 'Start';
     var PENDING_MS = 10000;                 // a proxy screen change must follow our selection
+    var NOTE_URL = 'ws://127.0.0.1:52764/hook';   // cmumetersd: one text frame = one log line
+    var SHOWN_MS = 3000;                    // the app shown this long after the context change is reported
+    var SEEN_MAX = 12;
 
     var state = { pending: 0, active: false };
+    var taps = 0;
+    var watch = null;                       // diagnostics of the newest selection
+
+    function word(v) {
+        return String(v === undefined || v === null ? '-' : v).replace(/[^A-Za-z0-9_.\-]/g, '?').slice(0, 24);
+    }
+    function shownApp() {
+        try { return word(framework.getCurrentApp()); } catch (e) { return 'err'; }
+    }
+    function note(text) {
+        try {
+            var ws = new WebSocket(NOTE_URL);
+            ws.onopen = function () { try { ws.send(text); } catch (e) { /* diagnostics only */ } };
+            ws.onerror = function () {};
+        } catch (e2) { /* diagnostics only */ }
+    }
+    function report(w, kind) {
+        if (w.done) { return; }
+        w.done = true;
+        note(kind + ' app=' + shownApp() + ' seen=' + (w.seen.length ? w.seen.join(',') : '-') + (w.more ? '+' + w.more : ''));
+    }
+    function see(m, now) {
+        var w = watch, what;
+        if (!w || w.done) { return; }
+        switch (m.msgType) {
+        case 'ctxtChg': what = 'c:' + word(m.uiaId) + '.' + word(m.ctxtId); break;
+        case 'focusStack': what = 'f:' + word(m.appIdList && m.appIdList[0] ? m.appIdList[0].id : '-'); break;
+        case 'msg':
+            if (m.uiaId !== PROXY_APP) { return; }
+            what = 'm:' + word(m.msgId);
+            break;
+        default: what = word(m.msgType) + ':' + word(m.uiaId); break;
+        }
+        if (w.seen.length < SEEN_MAX) { w.seen.push((now - w.t0) + ':' + what); } else { w.more += 1; }
+    }
+    function watchSelection(now) {
+        var w = { t0: now, seen: [], more: 0, done: false, opened: false };
+        if (watch && !watch.opened) { report(watch, 'again ms=' + (now - watch.t0)); }
+        taps += 1;
+        note('tap n=' + taps + ' app=' + shownApp() + ' active=' + (state.active ? 1 : 0));
+        watch = w;
+        setTimeout(function () { if (!w.opened) { report(w, 'timeout'); } }, PENDING_MS);
+    }
+    function watchOpened(now) {
+        var w = watch;
+        if (!w || w.done || w.opened) { return; }
+        w.opened = true;
+        var ms = now - w.t0;
+        setTimeout(function () { report(w, 'open ms=' + ms); }, SHOWN_MS);
+    }
 
     function rewriteForUs(m) {
         if (!m || typeof m !== 'object') { return; }
         var now = new Date().getTime();
+        try { see(m, now); } catch (e0) { /* diagnostics only */ }
         switch (m.msgType) {
         case 'ctxtChg':
             if (m.uiaId === PROXY_APP && (state.active || (state.pending && now - state.pending < PENDING_MS))) {
@@ -29,6 +94,7 @@
                 m.ctxtId = START_CTXT;
                 state.active = true;
                 state.pending = 0;
+                try { watchOpened(now); } catch (e1) { /* diagnostics only */ }
             }
             break;
         case 'focusStack':
@@ -91,7 +157,10 @@
         var ctrl = sys._contextTable.Applications.controlProperties.List2Ctrl;
         var origSelect = ctrl.selectCallback;
         ctrl.selectCallback = function (listCtrlObj, appData, params) {
-            if (appData && appData.appName === NAME) { state.pending = new Date().getTime(); }
+            if (appData && appData.appName === NAME) {
+                state.pending = new Date().getTime();
+                try { watchSelection(state.pending); } catch (e) { /* diagnostics only */ }
+            }
             return origSelect(listCtrlObj, appData, params);
         };
 

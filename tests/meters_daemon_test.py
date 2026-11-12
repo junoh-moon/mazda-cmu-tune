@@ -74,9 +74,9 @@ def poke(path, name, value):
 
 
 class Ws:
-    def __init__(self, port, key='dGhlIHNhbXBsZSBub25jZQ=='):
+    def __init__(self, port, key='dGhlIHNhbXBsZSBub25jZQ==', path='/'):
         self.s = socket.create_connection(('127.0.0.1', port), timeout=3)
-        self.s.sendall(('GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n'
+        self.s.sendall((f'GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n'
                         f'Sec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n').encode())
         resp = b''
         while b'\r\n\r\n' not in resp:
@@ -1422,6 +1422,60 @@ def busy_port_test(exe, tmp):
     hold.close()
 
 
+def hook_note_test(exe, tmp):
+    """The Applications entry (cmumetersHook.js) leaves diagnostic lines through ws://.../hook: one text
+    frame becomes one "hook ..." log line and the connection is closed. Such a connection is not a page:
+    no "client open", no history, no data frames, no bus connection."""
+    log = os.path.join(tmp, 'log_hook'); shm = os.path.join(tmp, 'smdb_hook')
+    Smdb(shm).write()
+    s = socket.socket(); s.bind(('127.0.0.1', 0)); port = s.getsockname()[1]; s.close()
+    d = subprocess.Popen([exe, '--shm', shm, '--port', str(port), '--log', log, '--state', os.path.join(tmp, 'st_hook'),
+                          '--pid', os.path.join(tmp, 'pid_hook'), '--dbus', os.path.join(tmp, 'nobus'),
+                          '--period-ms', '50', '--idle-after-ms', '-1'])
+    def text():
+        return open(log).read() if os.path.exists(log) else ''
+    try:
+        time.sleep(0.3)
+        n = Ws(port, path='/hook')
+        check(b'101 Switching Protocols' in n.head, 'hook note: handshake 101')
+        n.send_text('tap n=1 app=system active=0')
+        op, data = n.frame(timeout=2)
+        check(op in (8, None) and data == b'', f'hook note: no data frame, the daemon closes after the line (op={op})')
+        n.s.close()
+        t = text()
+        check(re.search(r'^\d+ hook tap n=1 app=system active=0$', t, re.M) is not None, 'hook note: the line is in the log')
+        check('client open' not in t and 'client closed' not in t and 'dbus' not in t and 'page' not in t.replace('without a page', ''),
+              'hook note: not counted as a page (no client, bus or page lines)')
+        n = Ws(port, path='/hook')
+        n.send_text('open ms=5 app="x"\nfake 1 line\x7f')
+        n.frame(timeout=2); n.s.close()
+        check(re.search(r'^\d+ hook open ms=5 app=\?x\?\?fake 1 line\?$', text(), re.M) is not None,
+              'hook note: quotes and control characters are replaced (one log line per note)')
+        # a page is not disturbed by notes, and a note is not taken for the page's report
+        ws = Ws(port, key='QQQQQQQQQQQQQQQQQQQQQQ==')
+        check(ws.json() is not None, 'hook note: a page still gets its frames')
+        n = Ws(port, path='/hook'); n.send_text('timeout app=system seen=-'); n.frame(timeout=2); n.s.close()
+        check(ws.json() is not None and 'hook timeout app=system seen=-' in text() and 'page timeout' not in text(),
+              'hook note with a page open: logged as a note, the page keeps running')
+        ws.s.close()
+        # a note connection that says nothing is dropped (it must not hold one of the three slots)
+        n = Ws(port, path='/hook')
+        t0 = time.time(); op, data = n.frame(timeout=5)
+        check(op in (8, None) and time.time() - t0 < 4.5, f'hook note: a silent connection is closed within 3 s ({time.time() - t0:.1f} s)')
+        n.s.close()
+        # the log budget: at most 30 notes per 2 min reach the (flash) log
+        before = len(re.findall(r'^\d+ hook ', text(), re.M))
+        for k in range(40):
+            n = Ws(port, path='/hook'); n.send_text(f'tap n={100 + k} app=system active=0'); n.frame(timeout=2); n.s.close()
+        after = len(re.findall(r'^\d+ hook ', text(), re.M))
+        check(before == 3 and after == 30, f'hook note: 30 lines per 2 min, the rest is dropped ({before} -> {after})')
+        check(d.poll() is None, 'hook note: the daemon keeps running')
+    finally:
+        d.terminate()
+        try: d.wait(3)
+        except subprocess.TimeoutExpired: d.kill()
+
+
 def main():
     tmp = tempfile.mkdtemp(prefix='cmumeters-test-')
     exe = os.path.join(tmp, 'cmumetersd')
@@ -1785,6 +1839,7 @@ def main():
     busy_port_test(exe, tmp)
     log_files_test(exe, tmp)
     slip_rows_cap_test(exe, tmp)
+    hook_note_test(exe, tmp)
     print(f'{fails} failed')
     sys.exit(1 if fails else 0)
 

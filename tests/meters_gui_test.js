@@ -138,6 +138,95 @@ function makeFramework() {
   check(env.sent.routed.pop().uiaId === 'vdt', 'stale selection (over 10 s) does not capture a later vdt screen');
 }
 
+// ---------- hook diagnostics ----------
+// Each selection of the entry leaves lines in the daemon log (one short WebSocket to .../hook per
+// line): the tap, then either what MMUI answered and which app is shown 3 s later, or a timeout.
+{
+  const env = makeFramework();
+  let clock = 2000000;
+  const timers = [], socks = [], notes = [];
+  let wsThrows = false;
+  function advance(ms) {
+    const end = clock + ms;
+    for (;;) {
+      const due = timers.filter((t) => t.at <= end).sort((a, b) => a.at - b.at)[0];
+      if (!due) break;
+      timers.splice(timers.indexOf(due), 1);
+      clock = due.at; due.f();
+    }
+    clock = end;
+    for (const w of socks.splice(0)) { if (w.onopen) w.onopen(); }   // the daemon accepts
+  }
+  const ctx = { framework: env.fw, log: { info() {} }, setTimeout(f, ms) { timers.push({ at: clock + ms, f }); },
+    Date: function () { return { getTime: () => clock }; },
+    WebSocket: function (url) { if (wsThrows) throw new Error('no socket'); this.url = url; this.send = (t) => notes.push([url, t]); socks.push(this); } };
+  ctx.window = ctx;
+  vm.createContext(ctx);
+  vm.runInContext(fs.readFileSync(path.join(ROOT, 'js/cmumetersHook.js'), 'utf8'), ctx);
+  const item = env.sys._masterApplicationDataList.items.filter((i) => i.appData.appName === '_cmumeters')[0];
+  const tap = () => env.sys._contextTable.Applications.controlProperties.List2Ctrl.selectCallback({}, item.appData, {});
+  const texts = () => notes.splice(0).map((n) => n[1]);
+
+  // opened: the tap at once, the result 3 s after MMUI's context change
+  tap(); advance(0);
+  check(notes.length === 1 && notes[0][0] === 'ws://127.0.0.1:52764/hook' && notes[0][1] === 'tap n=1 app=system active=0',
+    `diagnostics: the tap is reported at once (${JSON.stringify(notes)})`);
+  notes.length = 0;
+  advance(300);
+  env.fw.routeMmuiMsg({ msgType: 'focusStack', appIdList: [{ id: 'vdt' }, { id: 'system' }] });
+  advance(200);
+  env.fw.routeMmuiMsg({ msgType: 'ctxtChg', uiaId: 'vdt', ctxtId: 'DriveChartDetails' });
+  check(env.sent.routed.pop().uiaId === '_cmumeters', 'diagnostics: the screen still opens');
+  env.setCurrent('_cmumeters');
+  advance(2900);
+  check(notes.length === 0, 'diagnostics: the result waits 3 s for the screen');
+  advance(100);
+  let t = texts();
+  check(t.length === 1 && t[0] === 'open ms=500 app=_cmumeters seen=300:f:vdt,500:c:vdt.DriveChartDetails',
+    `diagnostics: opened, with what MMUI sent and the app shown (${t})`);
+  advance(10000);
+  check(texts().length === 0, 'diagnostics: no timeout line after an opened selection');
+
+  // MMUI does not answer: timeout after 10 s, with whatever else arrived
+  env.setCurrent('system');
+  env.fw.routeMmuiMsg({ msgType: 'focusStack', appIdList: [{ id: 'system' }] });
+  tap(); advance(1000);
+  env.fw.routeMmuiMsg({ msgType: 'ctxtChg', uiaId: 'system', ctxtId: 'Applications' });
+  env.fw.routeMmuiMsg({ msgType: 'msg', uiaId: 'audio', msgId: 'Noise' });      // other apps' messages are not listed
+  env.fw.routeMmuiMsg({ msgType: 'msg', uiaId: 'vdt', msgId: 'Bad "id"\n' });    // the proxy app's are, made log-safe
+  advance(8999);
+  t = texts();
+  check(t.length === 1 && t[0] === 'tap n=2 app=system active=0', `diagnostics: second tap counted (${t})`);
+  advance(1);
+  t = texts();
+  check(t.length === 1 && t[0] === 'timeout app=system seen=1000:c:system.Applications,1000:m:Bad??id??',
+    `diagnostics: timeout after 10 s with the messages seen (${t})`);
+  env.fw.routeMmuiMsg({ msgType: 'ctxtChg', uiaId: 'system', ctxtId: 'Applications' });
+  advance(20000);
+  check(texts().length === 0, 'diagnostics: nothing more after the timeout');
+
+  // a second tap before the first one resolved closes the first report
+  tap(); advance(2000); tap(); advance(0);
+  t = texts();
+  check(t.length === 3 && t[0] === 'tap n=3 app=system active=0' && t[1] === 'again ms=2000 app=system seen=-' &&
+    t[2] === 'tap n=4 app=system active=0', `diagnostics: a repeated tap ends the earlier report (${t})`);
+  // many messages: 12 are listed, the rest counted
+  for (let k = 0; k < 15; k++) env.fw.routeMmuiMsg({ msgType: 'ctxtChg', uiaId: 'system', ctxtId: 'C' + k });
+  advance(10000);
+  t = texts();
+  check(t.length === 1 && t[0].split(',').length === 12 && /C11\+3$/.test(t[0]), `diagnostics: at most 12 messages listed (${t})`);
+
+  // no WebSocket (or it throws): the selection works as before
+  wsThrows = true;
+  tap();
+  check(env.sent.selected.pop() === 'SelectDriveRecord', 'diagnostics: a failing log connection does not stop the selection');
+  advance(500);
+  env.fw.routeMmuiMsg({ msgType: 'ctxtChg', uiaId: 'vdt', ctxtId: 'DriveChartDetails' });
+  check(env.sent.routed.pop().uiaId === '_cmumeters', 'diagnostics: and the screen opens');
+  advance(15000);
+  check(notes.length === 0, 'diagnostics: nothing sent without a connection');
+}
+
 // ---------- template ----------
 function el() {
   const e = { children: [], style: {}, listeners: {}, className: '', id: '',

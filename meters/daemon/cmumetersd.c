@@ -2462,9 +2462,15 @@ static int ds_replay(const char *path)
 
 #define HANDSHAKE_MS 3000
 
+#define NOTE_MAX 30            /* "hook" lines per NOTE_WINDOW_MS (the flash log budget) */
+#define NOTE_WINDOW_MS 120000
+
 typedef struct {
     int fd;
     int open;                  /* handshake done */
+    int note;                  /* GET /hook: the Applications entry's diagnostics (cmumetersHook.js), not a
+                                * page: no history, no frames, no bus; one text frame = one "hook" log
+                                * line, then closed; closed anyway HANDSHAKE_MS after the accept */
     uint64_t since;            /* accept time; a handshake must finish within HANDSHAKE_MS */
     unsigned char rx[RX_MAX];
     size_t rxn;
@@ -2478,9 +2484,9 @@ static void cl_close(client_t *c, const char *why)
 {
     if (c->fd >= 0) {
         close(c->fd);
-        logf_("client closed (%s)", why);
+        if (!c->note) logf_("client closed (%s)", why);
     }
-    c->fd = -1; c->open = 0; c->rxn = 0; c->txn = 0;
+    c->fd = -1; c->open = 0; c->note = 0; c->rxn = 0; c->txn = 0;
 }
 
 static void cl_flush(client_t *c)
@@ -2552,6 +2558,22 @@ static void handle_text(const char *s, size_t n)
     }
 }
 
+/* a diagnostic line of the Applications entry: printable ASCII without quotes, capped per 2 min */
+static void handle_note(const char *s, size_t n)
+{
+    static uint64_t win;
+    static int count;
+    char line[900];
+    size_t i, m = n < sizeof line - 1 ? n : sizeof line - 1;
+    uint64_t t = now_ms();
+    if (win == 0 || t - win >= NOTE_WINDOW_MS) { win = t ? t : 1; count = 0; }
+    if (count >= NOTE_MAX) return;
+    count++;
+    for (i = 0; i < m; i++) line[i] = (s[i] >= 32 && s[i] < 127 && s[i] != '"') ? s[i] : '?';
+    line[m] = 0;
+    logf_("hook %s", line);
+}
+
 static int handshake(client_t *c)
 {
     char *req = (char *)c->rx, *k, *e, *end, accept[64], resp[256];
@@ -2564,6 +2586,7 @@ static int handshake(client_t *c)
     if (!end) return c->rxn >= RX_MAX - 1 ? -1 : 0;
     k = strcasestr(req, "\nSec-WebSocket-Key:");
     if (strncmp(req, "GET ", 4) != 0 || !k) return -1;
+    c->note = !strncmp(req + 4, "/hook ", 6);
     k += 19;
     while (*k == ' ') k++;
     e = strstr(k, "\r\n");
@@ -2581,6 +2604,7 @@ static int handshake(client_t *c)
         memmove(c->rx, c->rx + used, c->rxn - used);
         c->rxn -= used;
     }
+    if (c->note) return 1;
     logf_("client open");
     {
         static char hist[6 * TR_N + 256 + DS_MAX * 48];
@@ -2614,6 +2638,12 @@ static void parse_frames(client_t *c)
         if (op == 9) {
             cl_send_frame(c, 10, (const char *)p + need + 4, len);
             if (c->fd < 0) return;           /* the send closed the connection: buffers are reset */
+        }
+        if (op == 1 && c->note) {
+            handle_note((const char *)p + need + 4, len);
+            cl_send_frame(c, 8, "", 0);
+            cl_close(c, "note");
+            return;
         }
         if (op == 1) handle_text((const char *)p + need + 4, len);
         memmove(c->rx, c->rx + need + 4 + len, c->rxn - (need + 4 + len));
@@ -2801,11 +2831,11 @@ int main(int argc, char **argv)
             pf[np].fd = g_cl[i].fd;
             pf[np].events = (short)(POLLIN | (g_cl[i].txn ? POLLOUT : 0));
             np++;
-            if (g_cl[i].open) any_open = 1;
+            if (g_cl[i].open && !g_cl[i].note) any_open = 1;
         }
         t = now_ms();
         for (i = 0; i < MAX_CLIENTS; i++) {   /* handshake deadlines also bound the wait */
-            if (g_cl[i].fd < 0 || g_cl[i].open) continue;
+            if (g_cl[i].fd < 0 || (g_cl[i].open && !g_cl[i].note)) continue;
             if (t >= g_cl[i].since + HANDSHAKE_MS) timeout = 0;
             else if (timeout < 0 || (int)(g_cl[i].since + HANDSHAKE_MS - t) < timeout) timeout = (int)(g_cl[i].since + HANDSHAKE_MS - t);
         }
@@ -2873,11 +2903,11 @@ int main(int argc, char **argv)
             if (fd >= 0) {
                 int slot = -1;
                 for (i = 0; i < MAX_CLIENTS; i++) if (g_cl[i].fd < 0) { slot = i; break; }
-                if (slot < 0) {   /* full: drop the oldest unfinished handshake, else the oldest page
+                if (slot < 0) {   /* full: drop the oldest unfinished handshake or note, else the oldest page
                                    * (one dashboard at a time is expected; a left-over socket must not
                                    * lock the newest one out) */
                     for (i = 0; i < MAX_CLIENTS; i++)
-                        if (!g_cl[i].open && (slot < 0 || g_cl[i].since < g_cl[slot].since)) slot = i;
+                        if ((!g_cl[i].open || g_cl[i].note) && (slot < 0 || g_cl[i].since < g_cl[slot].since)) slot = i;
                     if (slot < 0)
                         for (i = 0; i < MAX_CLIENTS; i++)
                             if (slot < 0 || g_cl[i].since < g_cl[slot].since) slot = i;
@@ -2886,7 +2916,7 @@ int main(int argc, char **argv)
                 if (slot < 0) close(fd);
                 else {
                     setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
-                    g_cl[slot].fd = fd; g_cl[slot].open = 0; g_cl[slot].rxn = 0; g_cl[slot].txn = 0;
+                    g_cl[slot].fd = fd; g_cl[slot].open = 0; g_cl[slot].note = 0; g_cl[slot].rxn = 0; g_cl[slot].txn = 0;
                     g_cl[slot].since = now_ms();
                 }
             }
@@ -2904,18 +2934,19 @@ int main(int argc, char **argv)
         }
         t = now_ms();
         for (i = 0; i < MAX_CLIENTS; i++)
-            if (g_cl[i].fd >= 0 && !g_cl[i].open && t >= g_cl[i].since + HANDSHAKE_MS) cl_close(&g_cl[i], "handshake timeout");
+            if (g_cl[i].fd >= 0 && (!g_cl[i].open || g_cl[i].note) && t >= g_cl[i].since + HANDSHAKE_MS)
+                cl_close(&g_cl[i], g_cl[i].note ? "note timeout" : "handshake timeout");
         if (sampling && next_tick && t >= next_tick) {
             char frame[512 + DS_MAX * 48];
             int n = build_frame(any_open ? frame : NULL, sizeof frame, t);
             for (i = 0; i < MAX_CLIENTS; i++)
-                if (g_cl[i].fd >= 0 && g_cl[i].open && n > 0) cl_send_frame(&g_cl[i], 1, frame, (size_t)n);
+                if (g_cl[i].fd >= 0 && g_cl[i].open && !g_cl[i].note && n > 0) cl_send_frame(&g_cl[i], 1, frame, (size_t)n);
             if (any_open && g_fuel_sec != fuel_sent) {   /* the FUEL values, once a second */
                 char fm[640];
                 int fn = fuel_message(fm, sizeof fm, t);
                 fuel_sent = g_fuel_sec;
                 for (i = 0; i < MAX_CLIENTS; i++)
-                    if (g_cl[i].fd >= 0 && g_cl[i].open && fn > 0) cl_send_frame(&g_cl[i], 1, fm, (size_t)fn);
+                    if (g_cl[i].fd >= 0 && g_cl[i].open && !g_cl[i].note && fn > 0) cl_send_frame(&g_cl[i], 1, fm, (size_t)fn);
             }
             next_tick += (uint64_t)period;
             if (next_tick < t) next_tick = t + (uint64_t)period;

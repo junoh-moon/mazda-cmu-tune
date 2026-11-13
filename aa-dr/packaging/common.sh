@@ -297,8 +297,13 @@ require_trial_space() {
         done
     fi
     space_free=$((space_free + space_reclaim / 1024))
-    space_need=$((8192 + 64 + 1024 + (space_missing + $1 + 1023) / 1024))
-    echo "storage_available_kib=$space_free required_kib=$space_need remaining_log_kib=$(((space_missing + 1023) / 1024)) reserve_kib=8192 reclaimed_old_trace_kib=$((space_reclaim / 1024))"
+    # The BETA bundle carries the ODbL tunnel database (under 1 MiB) next to
+    # the worker (validation/TUNNEL_MAP_STEER_2026-11-14.md); it is copied into
+    # the persistent directory, so it counts in the same free-space decision.
+    space_map=0
+    [ "${MODE:-}" != BETA ] || space_map=1024
+    space_need=$((8192 + 64 + 1024 + space_map + (space_missing + $1 + 1023) / 1024))
+    echo "storage_available_kib=$space_free required_kib=$space_need remaining_log_kib=$(((space_missing + 1023) / 1024)) reserve_kib=8192 map_db_kib=$space_map reclaimed_old_trace_kib=$((space_reclaim / 1024))"
     [ "$space_free" -ge "$space_need" ] || fail 'Insufficient persistent space; installation/rearm not started. Export existing logs and inspect storage while parked.'
 }
 # Persistent installs only: rotated trace files above the persistent cap (the
@@ -387,8 +392,11 @@ prune_backup_sets() {
 # starts the stock bds arguments). g3-garage-off (garage heading carry) is an
 # owner switch only: menu 1 clears it (default ON,
 # validation/G3_GARAGE_DEFAULT_ON_2026-11-10.md), menu 12 writes it.
+# tunnelmap-off (map-aided tunnel heading, default ON,
+# validation/TUNNEL_MAP_STEER_2026-11-14.md) has no menu: a file of that name
+# in the package directory turns the map off; menu 1 clears it.
 EXPERIMENTAL_MARKERS='bt-off'
-OWNER_MARKERS='vimchan-off g3-off acc-cap-off diag bt-off g3-garage-off'
+OWNER_MARKERS='vimchan-off g3-off acc-cap-off diag bt-off g3-garage-off tunnelmap-off'
 # The garage heading chain files in logs/ (runtime g3_heading.h): the
 # previous-product-boot token and the worker-boot file. Menu 4 removes both;
 # menu 1 only the token (a running worker may still use its boot file).

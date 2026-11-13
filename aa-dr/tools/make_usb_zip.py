@@ -77,7 +77,7 @@ def source_modified(source, commit, shell_only=False):
     return False
 
 
-def write_verified_zip(bundle, output, sidecar, shell_only=False):
+def write_verified_zip(bundle, output, sidecar, shell_only=False, beta=False):
     if shell_only:
         names = [p.relative_to(bundle).as_posix() for p in bundle.rglob('*')]
         if any(n.split('/')[0] in ('mp3', 'js', 'USB_ENTRY_NOTICE.md', 'USB_START_KO.md') for n in names):
@@ -107,8 +107,19 @@ def write_verified_zip(bundle, output, sidecar, shell_only=False):
             required |= {'trial', 'INSTALL_KO.md', 'build-info.json'} if shell_only else {'js/run.js', 'mp3/a.mp3'}
             if shell_only:
                 required |= set(ARTIFACTS) | {name + '.sha256' for name in ARTIFACTS}
-            if not required <= set(archive.namelist()):
-                raise RuntimeError('Missing USB root entry')
+            if beta:
+                # A BETA install turns the map-aided tunnel heading on, so the
+                # ODbL database, its checksum, its manifest and the notice
+                # travel in the same ZIP (validation/TUNNEL_MAP_STEER_2026-11-14.md).
+                required |= {'tunnels-v1.bin', 'tunnels-v1.bin.sha256',
+                             'tunnels-v1.manifest.json', 'MAP_DATA_NOTICE.md'}
+            missing = required - set(archive.namelist())
+            if missing:
+                raise RuntimeError('Missing USB root entry: ' + ', '.join(sorted(missing)))
+            if beta:
+                side = archive.read('tunnels-v1.bin.sha256').decode().split()
+                if not side or side[0] != hashlib.sha256(archive.read('tunnels-v1.bin')).hexdigest():
+                    raise RuntimeError('tunnel database checksum file does not match')
         checksum_line = digest(Path(partial.name)) + '  ' + output.name + '\n'
         checksum.write(checksum_line.encode())
         checksum.flush()
@@ -185,7 +196,8 @@ def main():
                            for rel in (p.relative_to(bundle).as_posix(),)
                            if safe.match(rel))
         (bundle / 'SHA256SUMS').write_text(manifest)
-        checksum_line = write_verified_zip(bundle, output, sidecar, args.shell_only)
+        checksum_line = write_verified_zip(bundle, output, sidecar, args.shell_only,
+                                           beta=args.default_mode == 'BETA')
         print(output)
         print(checksum_line, end='')
 

@@ -101,6 +101,13 @@ def main():
         if a.commit:
             check('build-info source_commit == pinned commit', commit == a.commit, f'{commit} vs {a.commit}')
         check(f'bundle-default-mode {a.mode}', (u / 'bundle-default-mode').read_text().strip() == a.mode)
+        if a.mode == 'BETA':
+            # The map-aided tunnel heading is on by default in BETA: the database travels in the ZIP.
+            db, side = u / 'tunnels-v1.bin', u / 'tunnels-v1.bin.sha256'
+            check('tunnels-v1.bin with a matching checksum file', db.is_file() and side.is_file() and
+                  (side.read_text().split() or [''])[0] == hashlib.sha256(db.read_bytes()).hexdigest())
+            check('tunnels-v1.manifest.json and MAP_DATA_NOTICE.md present',
+                  (u / 'tunnels-v1.manifest.json').is_file() and (u / 'MAP_DATA_NOTICE.md').is_file())
         # Interop contract 1 (docs/INTEROP_KO.md): the installed rebaseline
         # command and a one-line release identity that other tools compare.
         check('rebaseline.sh present', (u / 'rebaseline.sh').is_file())

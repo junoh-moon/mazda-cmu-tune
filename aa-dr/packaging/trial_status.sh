@@ -276,6 +276,22 @@ echo "g3_marker=$g3_marker (read at CMU start; present = heading log and start b
 acc_cap_marker=absent
 if [ -e "$BASE/acc-cap-off" ] || [ -L "$BASE/acc-cap-off" ]; then acc_cap_marker=present; fi
 echo "acc_cap_marker=$acc_cap_marker (read at CMU start; present = 25 m tunnel cap off)"
+# Map-aided tunnel heading (validation/TUNNEL_MAP_STEER_2026-11-14.md): ON by
+# default for BETA; a marker of any type turns it off. A BETA worker falls back
+# to the ordinary tunnel DR without a readable database: shown while parked.
+tunnel_map_marker=absent
+if [ -e "$BASE/tunnelmap-off" ] || [ -L "$BASE/tunnelmap-off" ]; then tunnel_map_marker=present; fi
+tunnel_map_db=missing
+tunnel_map_db_bytes=0
+if [ -e "$BASE/tunnels-v1.bin" ] || [ -L "$BASE/tunnels-v1.bin" ]; then
+    if [ -f "$BASE/tunnels-v1.bin" ] && [ ! -L "$BASE/tunnels-v1.bin" ] && [ -r "$BASE/tunnels-v1.bin" ]; then
+        tunnel_map_db=present
+        tunnel_map_db_bytes=$(wc -c < "$BASE/tunnels-v1.bin" 2>/dev/null || echo 0)
+    else
+        tunnel_map_db=unreadable
+    fi
+fi
+echo "tunnel_map_marker=$tunnel_map_marker tunnel_map_db=$tunnel_map_db bytes=$tunnel_map_db_bytes (read at CMU start; marker present or database missing/unreadable = ordinary tunnel DR)"
 # Owner switch of the G3 garage heading carry (menu 12; default ON: menu 1
 # clears the marker, validation/G3_GARAGE_DEFAULT_ON_2026-11-10.md); read once
 # at start. Any marker type counts as present (beta.16 G3 rules).

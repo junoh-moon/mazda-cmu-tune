@@ -179,8 +179,8 @@ clear_capture_markers
 # on (vimchan-off, g3-off and acc-cap-off cleared; the removed diagnostic
 # marker diag cleared too), the phone Bluetooth channel OFF (bt-off written)
 # and the garage heading carry ON (g3-garage-off cleared, below), whatever an
-# earlier menu 7-12 set.
-for name in vimchan-off g3-off diag acc-cap-off; do
+# earlier menu 7-12 set. tunnelmap-off (map-aided tunnel heading) is cleared too.
+for name in vimchan-off g3-off diag acc-cap-off tunnelmap-off; do
     if [ -e "$BASE/$name" ] || [ -L "$BASE/$name" ]; then
         if [ -d "$BASE/$name" ] && [ ! -L "$BASE/$name" ]; then fail "Cannot clear $name: it is a directory"; fi
         rm -f "$BASE/$name" || fail "Cannot clear the $name marker"
@@ -271,6 +271,31 @@ for name in libmx5dr.so libmx5dr-vimtap.so libmx5dr-ldstap.so mx5dr-guard mx5dr-
     if [ -z "$ROOT" ]; then chown 0 "$dest.new.$$"; fi
     mv -f "$dest.new.$$" "$dest"
 done
+# Map-aided tunnel heading (validation/TUNNEL_MAP_STEER_2026-11-14.md): the
+# BETA bundle carries tunnels-v1.bin next to the worker. It is verified before
+# it is staged; without it the worker keeps the ordinary tunnel DR. The ODbL
+# notice and the manifest travel with the derived database. Another mode
+# removes stale copies.
+if [ "$MODE" = BETA ]; then
+    regular "$HERE/tunnels-v1.bin"
+    regular "$HERE/tunnels-v1.bin.sha256"
+    [ "$(wc -c < "$HERE/tunnels-v1.bin")" -ge 24 ] || fail 'Truncated tunnel map'
+    [ "$(hash "$HERE/tunnels-v1.bin")" = "$(awk 'NR==1{print $1}' "$HERE/tunnels-v1.bin.sha256")" ] || fail 'Tunnel map checksum mismatch'
+    for name in tunnels-v1.bin MAP_DATA_NOTICE.md tunnels-v1.manifest.json; do
+        regular "$HERE/$name"
+        cp "$HERE/$name" "$BASE/$name.new.$$"
+        chmod 0644 "$BASE/$name.new.$$"
+        if [ -z "$ROOT" ]; then chown 0 "$BASE/$name.new.$$"; fi
+        mv -f "$BASE/$name.new.$$" "$BASE/$name"
+    done
+else
+    for name in tunnels-v1.bin MAP_DATA_NOTICE.md tunnels-v1.manifest.json; do
+        if [ -e "$BASE/$name" ] || [ -L "$BASE/$name" ]; then
+            [ ! -d "$BASE/$name" ] || [ -L "$BASE/$name" ] || fail "Cannot remove a stale $name: it is a directory"
+            rm -f "$BASE/$name" || fail "Cannot remove a stale $name"
+        fi
+    done
+fi
 set_config
 [ ! -L "$BASE/tools" ] || fail 'Symlink tools directory'
 mkdir -p "$BASE/tools"

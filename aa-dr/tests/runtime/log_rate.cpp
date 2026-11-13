@@ -436,7 +436,8 @@ int main(int argc,char** argv) {
         if(now-last_shadow>=100000000ULL) {
             last_shadow=now;journal_shadow(j,now,navigation,model_session,model_bus,drain_calls);
         }
-        if(beta.cadence_fence(j,now))navigation.fence_beta();
+        if(beta.cadence_fence(j,now)==mx5::runtime::BETA_CADENCE_RESET)navigation.fence_beta();
+        if(beta.take_cadence_reset(now))navigation.fence_beta();
         uint64_t tick_motion_ns=navigation.status().last_received_ns;
         const unsigned probe_second=unsigned(ms/1000);
         if(!probe.empty() && !probe_t0) {

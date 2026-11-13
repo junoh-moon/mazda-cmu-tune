@@ -114,6 +114,18 @@ static const uint64_t BETA_NO_FIX_STORAGE_SETTLE_NS=5000000000ULL;
 // reset, so BETA needs the normal re-qualification (a POSITION of the new
 // generation; a new valid GPS pair and continuous motion evidence).
 static const uint64_t BETA_CADENCE_GAP_NS=3000000000ULL;
+// Cadence resume (validation/TUNNEL_MAP_STEER_2026-11-14.md, "Cadence
+// resume"): on the owner's car the POSITION stream also paused 6.4 s and
+// 8.8 s inside tunnels and then went on (still LOST). A fence in a LOST
+// episode (ENGAGED or GPS_LOST) still withdraws at once, but holds the
+// pipeline's BETA anchor state: the first POSITION after the gap resumes the
+// episode when it is LOST, comes within this time of the gap start and the
+// session storage epoch is unchanged. Otherwise the anchor state is reset as
+// before, only then (reconnects were silent 16.8-18.8 s).
+static const uint64_t BETA_CADENCE_RESUME_NS=10000000000ULL;
+// cadence_fence(): nothing due; the caller resets the BETA anchor state
+// (Pipeline::fence_beta) now; or holds it until take_cadence_reset().
+enum BetaCadence { BETA_CADENCE_NONE=0, BETA_CADENCE_RESET, BETA_CADENCE_HOLD };
 
 // Worker-owned. J must provide line(const char*), fail() and a bool failed.
 class BetaController {
@@ -135,7 +147,9 @@ public:
           seen_latch_clears_(0),seen_assumptions_(0),seen_contradictions_(0),last_core_(MX5_DR_OK),rearm_pending_(false),
           rearm_needs_hold_clear_(false),rearm_not_before_(0),rearm_reason_("none"),
           last_position_ns_(0),last_send_ns_(0),position_gap_(false),send_gap_(false),
-          position_gap_seen_ns_(0),send_gap_seen_ns_(0),cadence_fences_(0) {}
+          position_gap_seen_ns_(0),send_gap_seen_ns_(0),cadence_fences_(0),
+          cadence_hold_(false),cadence_reset_due_(false),cadence_gap_start_(0),cadence_fenced_at_(0),
+          cadence_epoch_(0) {}
     BetaState state() const { return state_; }
     // Replay/test hook: the product keeps beta_profile_tunnel(). Only before
     // enable(); the pipeline's own profile is set by Pipeline::enable_beta.
@@ -180,6 +194,15 @@ public:
         // UNDECODED (including a concurrent classification), UTC_STALL, LOST
         // or NO_FIX callback does not, so a transient class cannot re-arm an
         // exhausted budget or a failed session.
+        if(cadence_hold_) {
+            // The first POSITION after a held cadence gap decides it.
+            cadence_hold_=false;
+            const bool resume=cls==adapter::POSITION_LOST && o.mono_ns>=cadence_gap_start_ &&
+                o.mono_ns-cadence_gap_start_<=BETA_CADENCE_RESUME_NS &&
+                shared_.storage_epoch.load(std::memory_order_acquire)==cadence_epoch_;
+            if(!resume)cadence_reset_due_=true;
+            else if(state_==BETA_WITHDRAWN) { transition(j,now,BETA_GPS_LOST,"cadence_resumed");return; }
+        }
         if(state_==BETA_WITHDRAWN) {
             if(cls==adapter::POSITION_FIX) { rearm_pending_=false;transition(j,now,BETA_ARMED,"gps_returned"); }
             else if(cls==adapter::POSITION_NATIVE_DR) { rearm_pending_=false;transition(j,now,BETA_ARMED,"native_dr"); }
@@ -234,13 +257,25 @@ public:
     // is found either while it lasts (no observation for longer than the
     // limit at `now`) or when the first observation after it arrives. Once
     // per gap and stream; the next observation of that stream re-arms it.
-    // true: the caller must reset the BETA anchor state of its pipeline
-    // (Pipeline::fence_beta) before the next POSITION is handed to it.
-    template<class J> bool cadence_fence(J& j,uint64_t now) {
-        if(!live())return false;
+    // BETA_CADENCE_RESET: the caller must reset the BETA anchor state of its
+    // pipeline (Pipeline::fence_beta) before the next POSITION is handed to
+    // it. BETA_CADENCE_HOLD (a LOST episode, see BETA_CADENCE_RESUME_NS): the
+    // caller keeps it and polls take_cadence_reset() every worker turn.
+    template<class J> BetaCadence cadence_fence(J& j,uint64_t now) {
+        if(!live())return BETA_CADENCE_NONE;
+        // The stream's last observation before the gap (a gap found at an
+        // arrival is measured back from that arrival).
+        const uint64_t pos_start=last_position_ns_-(position_gap_seen_ns_<=last_position_ns_?position_gap_seen_ns_:0);
+        const uint64_t send_start=last_send_ns_-(send_gap_seen_ns_<=last_send_ns_?send_gap_seen_ns_:0);
         const bool position=gap_due(now,last_position_ns_,&position_gap_,&position_gap_seen_ns_);
         const bool sent=gap_due(now,last_send_ns_,&send_gap_,&send_gap_seen_ns_);
-        if(!position && !sent)return false;
+        if(!position && !sent)return BETA_CADENCE_NONE;
+        // The other stream of the same pause (its silence began before the
+        // held fence) extends nothing; any other gap while held resets.
+        const bool same_pause=cadence_hold_ &&
+            (!position || (pos_start && pos_start<=cadence_fenced_at_)) &&
+            (!sent || (send_start && send_start<=cadence_fenced_at_));
+        const bool lost=state_==BETA_ENGAGED || state_==BETA_GPS_LOST;
         if(position)fence_row(j,now,"position",&position_gap_seen_ns_);
         if(sent)fence_row(j,now,"send",&send_gap_seen_ns_);
         // Any stored candidate becomes unselectable at once; an engaged
@@ -251,7 +286,29 @@ public:
         else if(state_==BETA_WITHDRAWN && rearm_pending_)
             rearm_not_before_=later(rearm_not_before_,after(now,BETA_NO_FIX_STORAGE_SETTLE_NS));
         ++cadence_fences_;
-        return true;
+        if(same_pause)return BETA_CADENCE_HOLD;
+        if(cadence_hold_ || !lost) { cadence_hold_=false;return BETA_CADENCE_RESET; }
+        cadence_hold_=true;cadence_fenced_at_=now;
+        // The earlier start when both streams went silent together.
+        cadence_gap_start_=position?pos_start:send_start;
+        if(position && sent && send_start<pos_start)cadence_gap_start_=send_start;
+        cadence_epoch_=shared_.storage_epoch.load(std::memory_order_acquire);
+        return BETA_CADENCE_HOLD;
+    }
+    // Worker, right after cadence_fence(): true once when a held gap ended
+    // without a resume (no POSITION by the deadline, a changed storage epoch,
+    // or a first POSITION that is not LOST); the caller then runs
+    // Pipeline::fence_beta(), as an immediate fence would have.
+    bool take_cadence_reset(uint64_t now) {
+        if(cadence_hold_ && now>cadence_gap_start_ && now-cadence_gap_start_>BETA_CADENCE_RESUME_NS) {
+            cadence_hold_=false;cadence_reset_due_=true;
+        }
+        if(cadence_hold_ && shared_.storage_epoch.load(std::memory_order_acquire)!=cadence_epoch_) {
+            cadence_hold_=false;cadence_reset_due_=true;
+        }
+        const bool due=cadence_reset_due_;
+        cadence_reset_due_=false;
+        return due;
     }
     uint64_t cadence_fences() const { return cadence_fences_; }
     // One worker tick. input_ready: MODEL input admitted (session+bus fences).
@@ -321,6 +378,11 @@ private:
     bool position_gap_,send_gap_;
     uint64_t position_gap_seen_ns_,send_gap_seen_ns_;
     uint64_t cadence_fences_;
+    // Cadence resume: a held fence (gap start, fence time, storage epoch at
+    // the fence) and a reset decided but not yet taken by the worker.
+    bool cadence_hold_,cadence_reset_due_;
+    uint64_t cadence_gap_start_,cadence_fenced_at_;
+    uint32_t cadence_epoch_;
     // An observation of one stream: a gap found at its arrival waits for
     // the next cadence_fence() unless this silence was already fenced while
     // it lasted. Hook times only grow per stream; an older one is ignored.
@@ -587,7 +649,9 @@ private:
             if(storage==UINT32_MAX) { fault(j,now,"session_epoch_exhausted");return; }
             // The send-time reader already revoked the generation; also drop
             // the stored values and keep this outage withdrawn (decision 8).
-            if(state_==BETA_ENGAGED || state_==BETA_SPEED_ENGAGED)
+            // A cadence resume that has not engaged yet is the same episode.
+            if(state_==BETA_ENGAGED || state_==BETA_SPEED_ENGAGED ||
+               (state_==BETA_GPS_LOST && !strcmp(reason_,"cadence_resumed")))
                 withdraw_episode(j,now,"session_storage_changed");
             // Another reconnect while a NO_FIX re-arm waits restarts the settle.
             else if(state_==BETA_WITHDRAWN && rearm_pending_)

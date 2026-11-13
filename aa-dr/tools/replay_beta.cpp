@@ -815,8 +815,10 @@ void worker_turn(uint64_t now) {
         const char* fault = journal.failed ? "journal_failed" :
             A::faulted() ? "adapter_fault" :
             A::mode() != A::BETA ? "adapter_mode_changed" : 0;
-        // runtime.cpp: the cadence fence (POSITION/SEND gap > 3 s) first.
-        if (!fault && beta->cadence_fence(journal, now)) nav.fence_beta();
+        // runtime.cpp: the cadence fence (POSITION/SEND gap > 3 s) first; a
+        // held LOST episode resets only when it does not resume.
+        if (!fault && beta->cadence_fence(journal, now) == R::BETA_CADENCE_RESET) nav.fence_beta();
+        if (beta->take_cadence_reset(now)) nav.fence_beta();
         beta->tick(journal, now, nav, true, nav.status().last_received_ns, 1, fault);
         if (g3.active()) g3_turn(now);
         if (!opt.trace_out.empty()) heading_trace(now);

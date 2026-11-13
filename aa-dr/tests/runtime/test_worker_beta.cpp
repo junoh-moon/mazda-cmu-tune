@@ -286,6 +286,7 @@ int main(int argc,char** argv) {
     assert(scenario=="main"||scenario=="silence"||scenario=="disable"||scenario=="budget"||
            scenario=="fault"||scenario=="no_anchor"||scenario=="nofix"||scenario=="withdrawn_class"||
            scenario=="nofix_rearm"||scenario=="cadence_gap"||scenario=="cadence_gap_speed"||
+           scenario=="cadence_gap_resume"||scenario=="cadence_gap_resume_storage"||
            scenario=="contradict"||g3_scenario(scenario)||g3_send_scenario(scenario)||token_scenario(scenario));
     // contradict (rule F v3): no REVERSE message at boot (the BETA seed comes
     // from the assumed forward state), GPS lost from t 3.2 s (ENGAGED), then a
@@ -516,10 +517,18 @@ int main(int argc,char** argv) {
     // GPS return at t=7500 (the former 3 s / 2.5 s fix phases are too short).
     const unsigned PRELUDE=8000,PRELUDE2=10000; // >= 1 s margin over the 10 s rule
     const bool nofix=scenario=="nofix" || scenario=="nofix_rearm" || scenario=="cadence_gap_speed";
-    const bool cadence=scenario=="cadence_gap" || scenario=="cadence_gap_speed";
+    // cadence_gap: an 11 s POSITION/SEND gap in a LOST episode (longer than
+    // BETA_CADENCE_RESUME_NS: no resume); cadence_gap_resume: 6.5 s, then the
+    // GPS is still lost (validation/TUNNEL_MAP_STEER_2026-11-14.md, "Cadence
+    // resume"); cadence_gap_resume_storage: the same 6.5 s with a session
+    // storage change during it (no resume).
+    const bool resume_case=scenario=="cadence_gap_resume" || scenario=="cadence_gap_resume_storage";
+    const bool lost_gap=scenario=="cadence_gap" || resume_case;
+    const unsigned gap_end=scenario=="cadence_gap"?23000:18500;
+    const bool cadence=lost_gap || scenario=="cadence_gap_speed";
     const bool shifted=!nofix && !cadence && scenario!="no_anchor" && !g3_send_case;
     const unsigned scenario_end=scenario=="budget"?20000:scenario=="main"?9600:
-                                scenario=="nofix_rearm"?17000:scenario=="cadence_gap"?30400:
+                                scenario=="nofix_rearm"?17000:lost_gap?gap_end+14400:
                                 scenario=="cadence_gap_speed"?16000:scenario=="g3_park"?68000:scenario=="g3_garage"?72000:scenario=="g3_cancel" || scenario=="g3_move"?70000:scenario=="g3_stop"?63000:scenario=="g3_fault"?66000:g3_send_case?14000:6400;
     const unsigned end_ms=scenario_end+(shifted?PRELUDE:0)+(scenario=="main"?PRELUDE2:0);
     const uint64_t start=clock_ns(0);
@@ -538,6 +547,8 @@ int main(int argc,char** argv) {
     // after a new 11.5 s fix phase (re-qualified); overlays per phase for
     // cadence_gap_speed (before, right after, after the 5 s settle).
     unsigned cadence_before=0,cadence_after_gap=0,cadence_requalified=0;
+    // The last replaced send before the gap and the first after it (ms, lat).
+    unsigned resume_a_ms=0,resume_b_ms=0;double resume_a_lat=0,resume_b_lat=0;
     unsigned cadence_phase[3]={0,0,0};
     for(unsigned ms=0;ms<=end_ms;ms+=20) {
         until(start+uint64_t(ms)*1000000ULL);
@@ -632,25 +643,31 @@ int main(int argc,char** argv) {
         }
         // GPS mode per scenario.
         int mode=-1;
-        if(scenario=="cadence_gap") {
+        if(lost_gap) {
             // 2 Hz fixes for 11 s (a gated anchor), GPS lost at 11.2 s
-            // (replaced), then no POSITION and no SEND for 4 s (a dongle
-            // reconnect; motion continues), GPS still lost: the old anchor
-            // must not be used. Fixes again for 11.5 s, then lost: replaced.
+            // (replaced), then no POSITION and no SEND until gap_end (motion
+            // continues), GPS still lost after it. Fixes again for 11.5 s,
+            // then lost: replaced.
             unsigned period=0;int m=-1;
             if(ms<=11000) { period=500;m=1; }
             else if(ms<12000) { period=200;m=0; }
-            else if(ms<16000) continue;                     // the gap
-            else if(ms<18000) { period=200;m=0; }
-            else if(ms<=29500) { period=500;m=1; }
-            else if(ms<30200) { period=200;m=0; }
+            else if(ms<gap_end) {                           // the gap
+                if(scenario=="cadence_gap_resume_storage" && ms==15000)storage=&storage_b_object;
+                continue;
+            }
+            else if(ms<gap_end+2000) { period=200;m=0; }
+            else if(ms<=gap_end+13500) { period=500;m=1; }
+            else if(ms<gap_end+14200) { period=200;m=0; }
             else { period=200;m=1; }                        // a fix ends the outage
             if(ms%period)continue;
             const bool replaced=oem_call(ms,m);
             if(replaced) {
                 last_replaced_ms=ms;
                 assert(m==0);
-                if(ms<12000)++cadence_before;else if(ms<18000)++cadence_after_gap;else ++cadence_requalified;
+                const double lat=int32_t(get32(calls.back().sent_bytes+8))/1e7;
+                if(ms<12000) { ++cadence_before;resume_a_ms=ms;resume_a_lat=lat; }
+                else if(ms<gap_end+2000) { if(!cadence_after_gap++) { resume_b_ms=ms;resume_b_lat=lat; } }
+                else ++cadence_requalified;
             }
             continue;
         }
@@ -1078,14 +1095,38 @@ int main(int argc,char** argv) {
         }
         assert(cleared_ns && rearm_hold_ns>=cleared_ns+2000000000ULL);
         assert(storage_ns && rearm_storage_ns>=storage_ns+5000000000ULL);
-    } else if(scenario=="cadence_gap") {
-        // The storage pointer did not change (as on the drive); the cadence
-        // fence alone withdraws and resets the anchor: no replacement after
-        // the gap until a new gated anchor.
+    } else if(scenario=="cadence_gap_resume") {
+        // The first POSITION after the 6.5 s gap is LOST and the storage is
+        // unchanged: the episode resumes and the replaced position continues
+        // the dead reckoning (no reset to the anchor).
+        const double advance=(resume_b_lat-resume_a_lat)*111320.0,expect=kmh/3.6*(resume_b_ms-resume_a_ms)/1000.0;
+        printf("cadence resume: before=%u after_gap=%u requalified=%u first after %u ms, advance %.1f m "
+               "(expected %.1f m)\n",cadence_before,cadence_after_gap,cadence_requalified,resume_b_ms,advance,expect);
+        assert(cadence_before>=2 && cadence_after_gap>=5 && cadence_requalified>=2);
+        assert(resume_b_ms>=gap_end && std::fabs(advance-expect)<=3.0+0.01*expect);
+        assert(rows.storage_rows==1);
+        std::vector<std::string> expected;
+        expected.push_back("DISABLED>ARMED:enabled");
+        expected.push_back("ARMED>GPS_LOST:gps_lost");
+        expected.push_back("GPS_LOST>ENGAGED:published");
+        expected.push_back("ENGAGED>WITHDRAWN:cadence_gap");
+        expected.push_back("WITHDRAWN>GPS_LOST:cadence_resumed");
+        expected.push_back("GPS_LOST>ENGAGED:published");
+        expected.push_back("ENGAGED>ARMED:gps_returned");
+        expected.push_back("ARMED>GPS_LOST:gps_lost");
+        expected.push_back("GPS_LOST>ENGAGED:published");
+        expected.push_back("ENGAGED>ARMED:gps_returned");
+        expected.push_back("ARMED>DISABLED:capture_stop");
+        assert(ordered(rows,expected) && rows.transitions.size()==expected.size());
+    } else if(scenario=="cadence_gap" || scenario=="cadence_gap_resume_storage") {
+        // cadence_gap: the storage pointer did not change (as on the drive);
+        // the 11 s gap passes the resume deadline, so the anchor is reset:
+        // no replacement after the gap until a new gated anchor. The storage
+        // variant: a reconnect during a short gap never resumes.
         printf("cadence: before=%u after_gap=%u requalified=%u\n",cadence_before,cadence_after_gap,
                cadence_requalified);
         assert(cadence_before>=2 && !cadence_after_gap && cadence_requalified>=2);
-        assert(rows.storage_rows==1);
+        assert(rows.storage_rows==(scenario=="cadence_gap"?1u:2u));
         std::vector<std::string> expected;
         expected.push_back("DISABLED>ARMED:enabled");
         expected.push_back("ARMED>GPS_LOST:gps_lost");

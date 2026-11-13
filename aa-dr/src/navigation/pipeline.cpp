@@ -1623,7 +1623,9 @@ double Pipeline::tunnel_steer(const mx5_dr_interval& b,double sensor_rate) {
     // second, the sensor heading change since t_w = max(t - 10 s, lock) minus
     // the tangent change over the same along-distance.
     if (tunnel_.mode==TUNNEL_MAP&&b.end_ns>=tunnel_.next_check_ns) {
-        tunnel_.next_check_ns=add(tunnel_.next_check_ns,uint64_t(TUNNEL_MAP_RELEASE_CHECK_S*1e9));
+        // One second after this check (not after the missed due time): a
+        // pause in the intervals must not make every following one a check.
+        tunnel_.next_check_ns=add(b.end_ns,uint64_t(TUNNEL_MAP_RELEASE_CHECK_S*1e9));
         TunnelSample& n=tunnel_.samples[tunnel_.next_sample];
         n.t=b.end_ns; n.s=s_end; n.turn=tunnel_.sens_turn_rad;
         tunnel_.next_sample=(tunnel_.next_sample+1)%TUNNEL_SAMPLES;

@@ -73,6 +73,9 @@ int main() {
         // No fence within 3 s of the last observation; then one, held.
         assert(c.cadence_fence(j, 8 * S) == R::BETA_CADENCE_NONE);
         assert(c.cadence_fence(j, 8 * S + 2000000) == R::BETA_CADENCE_HOLD);
+        // Held in GPS_LOST: withdrawn too (tick() publishes only in GPS_LOST
+        // or ENGAGED, so nothing can be published during the pause).
+        assert(c.state() == R::BETA_WITHDRAWN && has(j, "\"to\":\"WITHDRAWN\",\"reason\":\"cadence_gap\""));
         assert(c.cadence_fences() >= 1 && has(j, "\"kind\":\"beta_cadence_fence\""));
         // Both streams went silent together: one fence, nothing more.
         assert(c.cadence_fence(j, 8 * S + 3000000) == R::BETA_CADENCE_NONE && c.cadence_fences() == 1);
@@ -83,7 +86,7 @@ int main() {
             assert(c.take_cadence_reset(15 * S + 2000000));
             assert(!c.take_cadence_reset(16 * S));
             c.position(j, position(17 * S, A::POSITION_LOST), 17 * S);   // late: no resume
-            assert(!c.take_cadence_reset(17 * S) && c.state() == R::BETA_GPS_LOST);
+            assert(!c.take_cadence_reset(17 * S) && c.state() == R::BETA_WITHDRAWN);
         } else if (k == 1) {
             // The first POSITION after the gap is a fix: the reset path, ARMED as today.
             c.position(j, position(9 * S, A::POSITION_FIX), 9 * S);
@@ -92,7 +95,7 @@ int main() {
         } else if (k == 2) {
             // LOST within 10 s, storage unchanged: resumed, no reset ever.
             c.position(j, position(11 * S, A::POSITION_LOST), 11 * S);
-            assert(c.state() == R::BETA_GPS_LOST);
+            assert(c.state() == R::BETA_GPS_LOST && has(j, "\"from\":\"WITHDRAWN\",\"to\":\"GPS_LOST\",\"reason\":\"cadence_resumed\""));
             assert(!c.take_cadence_reset(11 * S) && !c.take_cadence_reset(30 * S));
         } else if (k == 3) {
             // A storage epoch change during the pause: reset at the next turn.
@@ -115,6 +118,38 @@ int main() {
         }
         c.disable(j, 40 * S, "test_end");
         assert(!j.failed);
+    }
+    {
+        // A SEND-only gap (POSITION callbacks still coming): reset at once,
+        // as before the resume rule; the episode stays GPS_LOST.
+        R::BetaShared shared; shared.active.store(0); shared.storage.store(0); shared.storage_epoch.store(0);
+        shared.source_epoch.store(0);
+        R::BetaController c(shared);
+        Journal j;
+        assert(c.enable(j, S / 2, 0));
+        lost_until(c, j, 5);
+        for (unsigned k = 6; k <= 9; ++k) c.position(j, position(k * S, A::POSITION_LOST), k * S);
+        assert(c.cadence_fence(j, 8 * S + 2000000) == R::BETA_CADENCE_RESET);
+        assert(c.state() == R::BETA_GPS_LOST && !c.take_cadence_reset(9 * S) && !c.take_cadence_reset(20 * S));
+        c.disable(j, 40 * S, "test_end");
+    }
+    {
+        // A new session's SEND bumps the storage epoch in the turn that
+        // detects the gap (before the controller journaled it): the hold
+        // keeps the epoch from before the gap, so it ends with one reset and
+        // a later LOST POSITION does not resume.
+        R::BetaShared shared; shared.active.store(0); shared.storage.store(0); shared.storage_epoch.store(0);
+        shared.source_epoch.store(0);
+        R::BetaController c(shared);
+        Journal j;
+        assert(c.enable(j, S / 2, 0));
+        lost_until(c, j, 5);
+        shared.storage_epoch.store(1);
+        assert(c.cadence_fence(j, 8 * S + 2000000) == R::BETA_CADENCE_HOLD);
+        assert(c.take_cadence_reset(8 * S + 2000000) && !c.take_cadence_reset(9 * S));
+        c.position(j, position(9 * S, A::POSITION_LOST), 9 * S);
+        assert(c.state() == R::BETA_WITHDRAWN && !c.take_cadence_reset(9 * S) && !has(j, "cadence_resumed"));
+        c.disable(j, 40 * S, "test_end");
     }
     puts("beta cadence resume tests passed");
     return 0;

@@ -76,6 +76,8 @@ static const double TUNNEL_MAP_MAX_AGE_S=2.0;
 // Shorter chains are never candidates (nor counted for the uniqueness check);
 // tools/osm_tunnels.py --min-length-m leaves them out of the shipped file.
 static const double TUNNEL_MAP_MIN_LENGTH_M=500.0;
+// Loader limit on the points of one chain (the real database: at most 55).
+static const uint16_t TUNNEL_MAP_MAX_POINTS=4096;
 static const uint16_t TUNNEL_MAP_FLAG_ONEWAY=1u;
 // Yaw-mismatch release (tools/map_aid_eval.py RELEASE_WINDOW_S,
 // RELEASE_CHECK_S and the TANG limit): once per second, the sensor heading
@@ -274,6 +276,26 @@ inline TunnelMap* tunnel_map_load(const char* path) {
         if (q.lat_e7< -850000000||q.lat_e7>850000000||q.lon_e7< -1800000000||q.lon_e7>1800000000) {
             tunnel_map_free(m); return 0;
         }
+    }
+    // The stored length drives the s gates and the chain end: it must be the
+    // chain's own (within 5 % + 5 m of its summed segments; the builder sums
+    // the unsimplified way). A chain is short (the real database's longest
+    // has 55 points), which also bounds the per-interval tangent search.
+    for (uint32_t i=0;i<nc;++i) {
+        const TunnelMapChain& c=m->chains[i];
+        if (c.count>TUNNEL_MAP_MAX_POINTS||!std::isfinite(c.length_m)||!(c.length_m>0.0f)) {
+            tunnel_map_free(m); return 0;
+        }
+        const TunnelMapPoint& p0=m->points[c.first];
+        const double mLat=tunnel_map_m_per_deg_lat(p0.lat()),mLon=tunnel_map_m_per_deg_lon(p0.lat());
+        double sum=0.0;
+        for (uint32_t k=0;k+1<c.count;++k) {
+            const TunnelMapPoint& a=m->points[c.first+k];
+            const TunnelMapPoint& b=m->points[c.first+k+1];
+            const double dx=(double(b.lon_e7)-a.lon_e7)*1e-7*mLon, dy=(double(b.lat_e7)-a.lat_e7)*1e-7*mLat;
+            sum+=sqrt(dx*dx+dy*dy);
+        }
+        if (!(fabs(double(c.length_m)-sum)<=0.05*sum+5.0)) { tunnel_map_free(m); return 0; }
     }
     return m;
 }

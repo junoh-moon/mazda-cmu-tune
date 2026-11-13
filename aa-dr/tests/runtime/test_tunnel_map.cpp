@@ -125,7 +125,8 @@ void write_db(const char* path, const ChainSpec* chains, uint32_t nchains) {
 }
 
 // Corrupt-header writer for load-failure cases: valid-looking records that
-// may violate the bounds, then zeros for the npoints 8-byte point slots.
+// may violate the bounds, then npoints points 800 m apart due north from
+// (0, 0), so a 2-point chain of length 800 m matches its segment.
 void write_corrupt_db(const char* path, const char* magic, uint32_t version, uint32_t pad,
                       const BadRecord* recs, uint32_t nrecs, uint32_t npoints) {
     FILE* f = fopen(path, "wb");
@@ -143,8 +144,9 @@ void write_corrupt_db(const char* path, const char* magic, uint32_t version, uin
         put_e7(f, 0.0); put_e7(f, 0.0); put_e7(f, 0.0); put_e7(f, 0.0);
         put_u32(f, 0);
     }
+    const double step = 800.0 / N::tunnel_map_m_per_deg_lat(0.0);
     for (uint32_t i = 0; i < npoints; ++i) {
-        put_e7(f, 0.0);
+        put_e7(f, i * step);
         put_e7(f, 0.0);
     }
     assert(fclose(f) == 0);
@@ -407,6 +409,35 @@ void load_failure_cases(const char* root) {
     path_join(path, sizeof path, root, "overshoot.bin");
     write_corrupt_db(path, "MX5TUN02", 2, 0, &overshoot, 1, 2);     // first+count > npoints
     assert(!N::tunnel_map_load(path));
+
+    // The stored length must be finite, > 0 and within 5 % + 5 m of the
+    // summed segments (800 m here: 756-844 m load, 754 m and 846 m do not).
+    {
+        BadRecord len = valid;
+        const float good[] = {844.0f, 756.0f, 800.0f};
+        for (unsigned k = 0; k < 3; ++k) {
+            len.length_m = good[k];
+            write_corrupt_db(path, "MX5TUN02", 2, 0, &len, 1, 2);
+            N::TunnelMap* m = N::tunnel_map_load(path);
+            assert(m);
+            N::tunnel_map_free(m);
+        }
+        const float bad[] = {846.0f, 754.0f, 0.0f, -800.0f, NAN, INFINITY};
+        for (unsigned k = 0; k < 6; ++k) {
+            len.length_m = bad[k];
+            write_corrupt_db(path, "MX5TUN02", 2, 0, &len, 1, 2);
+            assert(!N::tunnel_map_load(path));
+        }
+        // More than TUNNEL_MAP_MAX_POINTS (4096) points in one chain; 4096 loads.
+        BadRecord big = {0, 4097, 1, 800.0f * 4096};
+        write_corrupt_db(path, "MX5TUN02", 2, 0, &big, 1, 4097);
+        assert(!N::tunnel_map_load(path));
+        big.count = 4096; big.length_m = 800.0f * 4095;
+        write_corrupt_db(path, "MX5TUN02", 2, 0, &big, 1, 4096);
+        N::TunnelMap* m = N::tunnel_map_load(path);
+        assert(m && m->chains[0].count == 4096);
+        N::tunnel_map_free(m);
+    }
 
     // A point outside the coordinate range (|lat| > 85 deg).
     write_corrupt_db(path, "MX5TUN02", 2, 0, &valid, 1, 2);

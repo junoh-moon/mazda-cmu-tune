@@ -202,6 +202,7 @@ public:
                 shared_.storage_epoch.load(std::memory_order_acquire)==cadence_epoch_;
             if(!resume)cadence_reset_due_=true;
             else if(state_==BETA_WITHDRAWN) { transition(j,now,BETA_GPS_LOST,"cadence_resumed");return; }
+            // (A held episode is always WITHDRAWN, see cadence_fence.)
         }
         if(state_==BETA_WITHDRAWN) {
             if(cls==adapter::POSITION_FIX) { rearm_pending_=false;transition(j,now,BETA_ARMED,"gps_returned"); }
@@ -275,14 +276,20 @@ public:
         const bool same_pause=cadence_hold_ &&
             (!position || (pos_start && pos_start<=cadence_fenced_at_)) &&
             (!sent || (send_start && send_start<=cadence_fenced_at_));
-        const bool lost=state_==BETA_ENGAGED || state_==BETA_GPS_LOST;
+        // Only a pause of the POSITION stream can be held: with POSITION
+        // callbacks still coming (a SEND-only gap) nothing could resume it.
+        const bool lost=(state_==BETA_ENGAGED || state_==BETA_GPS_LOST) && position;
         if(position)fence_row(j,now,"position",&position_gap_seen_ns_);
         if(sent)fence_row(j,now,"send",&send_gap_seen_ns_);
         // Any stored candidate becomes unselectable at once; an engaged
         // state ends its episode (WITHDRAWN until FIX/NATIVE_DR; a speed
         // overlay re-arms after the storage settle, as for a reconnect).
         adapter::invalidate();
-        if(state_==BETA_ENGAGED || state_==BETA_SPEED_ENGAGED) withdraw_episode(j,now,"cadence_gap");
+        // A held GPS_LOST episode is withdrawn too: nothing is published
+        // while the streams are silent, and a resume always passes the
+        // "cadence_resumed" checks below.
+        if(state_==BETA_ENGAGED || state_==BETA_SPEED_ENGAGED || (lost && !same_pause && !cadence_hold_))
+            withdraw_episode(j,now,"cadence_gap");
         else if(state_==BETA_WITHDRAWN && rearm_pending_)
             rearm_not_before_=later(rearm_not_before_,after(now,BETA_NO_FIX_STORAGE_SETTLE_NS));
         ++cadence_fences_;
@@ -292,7 +299,10 @@ public:
         // The earlier start when both streams went silent together.
         cadence_gap_start_=position?pos_start:send_start;
         if(position && sent && send_start<pos_start)cadence_gap_start_=send_start;
-        cadence_epoch_=shared_.storage_epoch.load(std::memory_order_acquire);
+        // The epoch the controller had processed before the gap
+        // (journal_events), not the live one: a SEND of a new session in the
+        // turn that detects the gap must not be adopted by the hold.
+        cadence_epoch_=seen_storage_epoch_;
         return BETA_CADENCE_HOLD;
     }
     // Worker, right after cadence_fence(): true once when a held gap ended

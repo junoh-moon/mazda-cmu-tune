@@ -465,6 +465,18 @@ class EvaluatorTest(unittest.TestCase):
         self.assertEqual(json.dumps(one["episodes"]), json.dumps(both["episodes"]))
         self.assertEqual(len(one["episodes"]), 1)
 
+    def test_rounded_collector_fixes_are_not_position_references(self):
+        self.assertTrue(M.coarse_coordinate(37.123, 127.456))
+        self.assertFalse(M.coarse_coordinate(37.1234567, 127.456))
+        logs = M.LogSet()
+        boot = logs.boot("b")
+        for n, (lat, lon) in enumerate(((37.123, 127.456), (37.1234567, 127.4567891))):
+            logs._row(boot, "position_poll", dict(receipt_ns=(n + 1) * 10 ** 9, mode=1, lat=lat, lon=lon,
+                                                  heading=10.0, kmh=50.0, utc_s=1))
+        logs.finish()
+        self.assertEqual(len(boot.mode_list), 2)
+        self.assertEqual([f[1] for f in boot.fix_list], [37.1234567])
+
     def test_on_car_gzip_archives_are_read(self):
         # trace.N.jsonl.gz / collector.N.jsonl.gz (validation/LOG_RETENTION_10H_2026-11-13.md)
         net = Net()

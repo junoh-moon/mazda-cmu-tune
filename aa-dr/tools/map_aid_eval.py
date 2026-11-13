@@ -113,6 +113,11 @@ LOG_NAME = re.compile(r"(?:^|/)(trace|collector)\.(\d+)\.jsonl(?:\.gz)?$")
 
 
 # ---------------------------------------------------------------- geometry
+def coarse_coordinate(lat, lon):
+    """True for a latitude/longitude pair written with at most 3 decimals."""
+    return all(abs(v * 1000.0 - round(v * 1000.0)) < 1e-6 for v in (lat, lon))
+
+
 def ang(a):
     return (a + 180.0) % 360.0 - 180.0
 
@@ -397,7 +402,11 @@ class LogSet:
                 t = r["receipt_ns"] / 1e9
                 mode = r.get("mode")
                 b.modes[("c", r["receipt_ns"])] = (t, mode)
-                if mode in (1, 2) and r.get("lat") is not None and r.get("utc_s", 1):
+                # Since v1.0 the collector rounds coordinates to 3 decimals
+                # (about 100 m, V1_STABLE_PRIVACY_2026-10-18): such a fix is
+                # no position reference here; only its mode is used.
+                if (mode in (1, 2) and r.get("lat") is not None and r.get("utc_s", 1)
+                        and not coarse_coordinate(r["lat"], r["lon"])):
                     b.fixes[("c", r["receipt_ns"])] = (t, r["lat"], r["lon"], float(r.get("heading") or 0),
                                                       float(r.get("kmh") or 0), None, "collector")
             elif kind == "beta_anchor":

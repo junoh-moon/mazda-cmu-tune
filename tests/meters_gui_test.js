@@ -210,11 +210,11 @@ function makeFramework() {
   t = texts();
   check(t.length === 3 && t[0] === 'tap n=3 app=system active=0' && t[1] === 'again ms=2000 app=system seen=-' &&
     t[2] === 'tap n=4 app=system active=0', `diagnostics: a repeated tap ends the earlier report (${t})`);
-  // many messages: 12 are listed, the rest counted
+  // many messages: 8 are listed, the rest counted
   for (let k = 0; k < 15; k++) env.fw.routeMmuiMsg({ msgType: 'ctxtChg', uiaId: 'system', ctxtId: 'C' + k });
   advance(10000);
   t = texts();
-  check(t.length === 1 && t[0].split(',').length === 12 && /C11\+3$/.test(t[0]), `diagnostics: at most 12 messages listed (${t})`);
+  check(t.length === 1 && t[0].split(',').length === 8 && /C7\+7$/.test(t[0]), `diagnostics: at most 8 messages listed (${t})`);
 
   // no WebSocket (or it throws): the selection works as before
   wsThrows = true;

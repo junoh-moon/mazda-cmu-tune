@@ -1463,12 +1463,12 @@ def hook_note_test(exe, tmp):
         t0 = time.time(); op, data = n.frame(timeout=5)
         check(op in (8, None) and time.time() - t0 < 4.5, f'hook note: a silent connection is closed within 3 s ({time.time() - t0:.1f} s)')
         n.s.close()
-        # the log budget: at most 30 notes per 2 min reach the (flash) log
+        # the log budget: at most 10 notes per 2 min reach the (flash) log
         before = len(re.findall(r'^\d+ hook ', text(), re.M))
         for k in range(40):
             n = Ws(port, path='/hook'); n.send_text(f'tap n={100 + k} app=system active=0'); n.frame(timeout=2); n.s.close()
         after = len(re.findall(r'^\d+ hook ', text(), re.M))
-        check(before == 3 and after == 30, f'hook note: 30 lines per 2 min, the rest is dropped ({before} -> {after})')
+        check(before == 3 and after == 10, f'hook note: 10 lines per 2 min, the rest is dropped ({before} -> {after})')
         check(d.poll() is None, 'hook note: the daemon keeps running')
     finally:
         d.terminate()

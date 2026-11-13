@@ -2462,7 +2462,8 @@ static int ds_replay(const char *path)
 
 #define HANDSHAKE_MS 3000
 
-#define NOTE_MAX 30            /* "hook" lines per NOTE_WINDOW_MS (the flash log budget) */
+#define NOTE_MAX 10            /* "hook" lines of at most 400 bytes per NOTE_WINDOW_MS: at most 120 KB/h,
+                                * so meters.txt keeps its 10 h in the worst case (PHASE2_KO.md) */
 #define NOTE_WINDOW_MS 120000
 
 typedef struct {
@@ -2563,7 +2564,7 @@ static void handle_note(const char *s, size_t n)
 {
     static uint64_t win;
     static int count;
-    char line[900];
+    char line[400];
     size_t i, m = n < sizeof line - 1 ? n : sizeof line - 1;
     uint64_t t = now_ms();
     if (win == 0 || t - win >= NOTE_WINDOW_MS) { win = t ? t : 1; count = 0; }

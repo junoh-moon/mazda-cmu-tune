@@ -16,7 +16,7 @@
  *   timeout app=A seen=...            no proxy context change within 10 s
  *   again ms=M app=A seen=...         selected again M ms after a selection that had no result yet
  * seen = the MMUI messages since the selection, "ms:c:app.context" (context change), "ms:f:app" (focus
- * stack, its first entry), "ms:m:id" (a message for the proxy app), at most 12, then "+N" more.
+ * stack, its first entry), "ms:m:id" (a message for the proxy app), at most 8, then "+N" more.
  * Nothing here changes the routing; without a daemon the lines are lost.
  */
 (function () {
@@ -29,7 +29,7 @@
     var PENDING_MS = 10000;                 // a proxy screen change must follow our selection
     var NOTE_URL = 'ws://127.0.0.1:52764/hook';   // cmumetersd: one text frame = one log line
     var SHOWN_MS = 3000;                    // the app shown this long after the context change is reported
-    var SEEN_MAX = 12;
+    var SEEN_MAX = 8;
 
     var state = { pending: 0, active: false };
     var taps = 0;

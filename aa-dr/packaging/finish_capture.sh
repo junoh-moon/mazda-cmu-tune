@@ -38,6 +38,14 @@ while :; do
         ack=1
     fi
     if [ "$ack" = 1 ] && [ ! -e "$BASE/logs/collector.pid" ] && [ ! -L "$BASE/logs/collector.pid" ]; then
+        # The trace archive loop (start_collector.sh) renames files in logs/
+        # only while its marker exists (milliseconds). Wait for it, at most
+        # 5 s: a marker left by a killed loop must not block the export.
+        archiving=0
+        while [ -e "$BASE/logs/trace.archiving" ] && [ "$archiving" -lt 5 ]; do
+            sleep 1
+            archiving=$((archiving + 1))
+        done
         echo 'Current-boot capture freeze acknowledged and collector PID marker absent. Export logs now, before another boot.'
         exit 0
     fi

@@ -42,7 +42,8 @@ class StorageTests(unittest.TestCase):
         logs.mkdir(parents=True)
         # Files already at the per-file caps (trace 40 MiB x3, collector 4 MiB x2,
         # phone IMU 1 MiB x2).
-        for stream, count, size in (('trace', 3, 40 * 1024 * 1024),
+        # (trace.3 is the closed file start_collector.sh takes out of the ring while it archives it.)
+        for stream, count, size in (('trace', 4, 40 * 1024 * 1024),
                                     ('collector', 2, 4 * 1024 * 1024),
                                     ('pimu', 2, 1024 * 1024)):
             for i in range(count):
@@ -83,10 +84,10 @@ class StorageTests(unittest.TestCase):
         # LOG_RETENTION_10H_2026-11-13).
         with self.free_space(10 ** 7):
             beta = self.fixture.run_script('install.sh', '--mode=BETA')
-        self.assertEqual(self.field(beta.stdout, 'remaining_log_kib'), 96 * 1024)
+        self.assertEqual(self.field(beta.stdout, 'remaining_log_kib'), 112 * 1024)
         need = self.field(beta.stdout, 'required_kib')
         self.assertEqual(self.field(beta.stdout, 'map_db_kib'), 1024)   # the tunnel database
-        self.assertEqual(need, 8192 + 64 + 1024 + 1024 + 96 * 1024 + 1)
+        self.assertEqual(need, 8192 + 64 + 1024 + 1024 + 112 * 1024 + 1)
         conf = (self.base / 'mx5dr.conf').read_text()
         self.assertIn('max_log_bytes=16777216\nmax_log_files=3\n', conf)
         with self.free_space(need):
@@ -97,7 +98,7 @@ class StorageTests(unittest.TestCase):
         # One-boot trials keep their larger caps (3 x 40 MiB, 2 x 4 MiB, plus the 4 + 40 MiB of archives).
         with self.free_space(10 ** 7):
             shadow = self.fixture.run_script('install.sh', '--mode=SHADOW')
-        self.assertEqual(self.field(shadow.stdout, 'remaining_log_kib'), 174 * 1024)
+        self.assertEqual(self.field(shadow.stdout, 'remaining_log_kib'), 214 * 1024)
         with self.free_space(need):
             self.fixture.run_script('install.sh', '--mode=SHADOW', ok=False)
 
@@ -114,9 +115,10 @@ class StorageTests(unittest.TestCase):
         self.assertNotIn('Removed old', r.stdout)
         logs = self.base / 'logs'
         self.assertEqual((logs / 'trace.1.jsonl').stat().st_size, big)
-        # Free space without the reclaimed file would be too little (46 MiB:
-        # the 4 MiB of before plus the 42 MiB the archive budgets added).
-        with self.free_space(46 * 1024):
+        # Free space without the reclaimed file would be too little (62 MiB:
+        # the 4 MiB of before plus the 42 MiB the archive budgets and the
+        # 16 MiB the trace.3 slot added).
+        with self.free_space(62 * 1024):
             r = self.fixture.run_script('install.sh', '--mode=BETA')
         self.assertIn('reclaimed_old_trace_kib=40960', r.stdout)
         self.assertIn('Removed old trace.1.jsonl (41943040 bytes, above the 16 MiB cap of this version).', r.stdout)

@@ -265,7 +265,10 @@ require_trial_space() {
     fi
     if [ "$MODE" != OFF ]; then
         [ ! -L "$BASE" ] && [ ! -L "$BASE/logs" ] || fail 'Symlink log storage'
+        # trace.3.jsonl: the closed file start_collector.sh takes out of the
+        # ring while it is being archived (LOG_RETENTION_10H_2026-11-13).
         for entry in trace.0.jsonl:$space_trace trace.1.jsonl:$space_trace trace.2.jsonl:$space_trace \
+                     trace.3.jsonl:$space_trace \
                      collector.0.jsonl:$space_collector collector.1.jsonl:$space_collector \
                      pimu.0.jsonl:1048576 pimu.1.jsonl:1048576; do
             name=${entry%:*}; cap=${entry#*:}; bytes=0

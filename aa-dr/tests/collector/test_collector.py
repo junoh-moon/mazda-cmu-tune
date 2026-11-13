@@ -429,6 +429,10 @@ class TraceArchiveTests(unittest.TestCase):
         return ''.join('{"kind":"health","tag":"%s","n":%d}\n' % (tag, n) for n in range(count)).encode()
 
     def names(self):
+        # The loop renames and prunes inside its marker (finish_capture.sh waits for it too).
+        deadline = time.monotonic() + 2
+        while (self.logs / 'trace.archiving').exists() and time.monotonic() < deadline:
+            time.sleep(.01)
         return sorted(p.name for p in self.logs.iterdir())
 
     def test_oldest_closed_file_is_archived_and_the_ring_is_left_alone(self):
@@ -472,7 +476,7 @@ class TraceArchiveTests(unittest.TestCase):
             (self.logs / 'trace.2.jsonl').write_bytes(self.rows(tag))
             self.assertTrue(self.wait(lambda: not (self.logs / 'trace.2.jsonl').exists() and
                                       not (self.logs / 'trace.3.jsonl').exists()), self.names())
-        self.assertEqual(self.names(), ['trace.4.jsonl.gz'])
+        self.assertTrue(self.wait(lambda: self.names() == ['trace.4.jsonl.gz']), self.names())
         self.assertEqual(gzip.decompress((self.logs / 'trace.4.jsonl.gz').read_bytes()), self.rows('three'))
 
     def test_failed_gzip_keeps_the_plain_file_and_retries(self):
@@ -486,10 +490,34 @@ class TraceArchiveTests(unittest.TestCase):
         time.sleep(.3)
         self.assertEqual(self.names(), ['trace.3.jsonl'])
         self.assertEqual((self.logs / 'trace.3.jsonl').read_bytes(), a)
-        self.assertEqual(list((self.fixture / 'tmp').glob('mx5dr-trace-archive.*')), [])
         helper.unlink(); helper.write_bytes(real); helper.chmod(0o700)
         self.assertTrue(self.wait(lambda: (self.logs / 'trace.4.jsonl.gz').exists()), self.names())
         self.assertEqual(gzip.decompress((self.logs / 'trace.4.jsonl.gz').read_bytes()), a)
+        self.assertEqual(self.names(), ['trace.4.jsonl.gz'])
+        # nothing is left under /tmp once the loop is idle (each attempt uses and removes one file)
+        self.assertTrue(self.wait(lambda: not list((self.fixture / 'tmp').glob('mx5dr-trace-archive.*'))))
+
+    def test_unarchived_file_never_adds_more_than_one_to_the_ring(self):
+        helper = self.base / 'mx5dr-collector'
+        helper.write_text('#!/bin/sh\nexit 69\n')
+        first, second = self.rows('first'), self.rows('second')
+        (self.logs / 'trace.2.jsonl').write_bytes(first)
+        self.start()
+        self.assertTrue(self.wait(lambda: (self.logs / 'trace.3.jsonl').exists()), self.names())
+        # the runtime rotates again while the taken file is still not archived:
+        # the taken one goes (as the rotation dropped it before), then the next is taken
+        (self.logs / 'trace.2.jsonl').write_bytes(second)
+        self.assertTrue(self.wait(lambda: self.names() == ['trace.3.jsonl'] and
+                                  (self.logs / 'trace.3.jsonl').read_bytes() == second), self.names())
+
+    def test_nothing_is_taken_without_the_helper(self):
+        (self.base / 'mx5dr-collector').unlink()
+        a = self.rows('stays')
+        (self.logs / 'trace.2.jsonl').write_bytes(a)
+        self.start()
+        time.sleep(.4)
+        self.assertEqual(self.names(), ['trace.2.jsonl'])
+        self.assertEqual((self.logs / 'trace.2.jsonl').read_bytes(), a)
 
     def test_stop_marker_ends_the_loop_and_a_second_loop_does_not_start(self):
         first = self.start()

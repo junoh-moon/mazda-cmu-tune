@@ -26,34 +26,52 @@ if [ -n "$ROOT" ]; then   # fixtures only: fast loops and a small budget
 fi
 archive_trace_once() {
     taken=$logs/trace.3.jsonl
+    oldest=$logs/trace.2.jsonl
+    out=$ROOT/tmp/mx5dr-trace-archive.$$
     if [ ! -e "$taken" ] && [ ! -L "$taken" ]; then
-        [ -f "$logs/trace.2.jsonl" ] && [ ! -L "$logs/trace.2.jsonl" ] || return 0
-        mv "$logs/trace.2.jsonl" "$taken" || return 1
+        [ -f "$oldest" ] && [ ! -L "$oldest" ] || return 0
+        # Nothing leaves the ring unless it can be archived now: the helper
+        # is there and, worst case (an archive as large as its source), the
+        # runtime's own reserve (8 MiB + 64 KiB) stays free.
+        [ -x "$BASE/mx5dr-collector" ] || return 1
+        size=$(wc -c < "$oldest") || return 1
+        free=$(storage_free_kib "$logs") || return 1
+        [ "$free" -gt $((size / 1024 + 8192 + 64)) ] || return 1
+        mv "$oldest" "$taken" || return 1
     fi
     [ -f "$taken" ] && [ ! -L "$taken" ] || return 1
-    size=$(wc -c < "$taken") || return 1
-    # Worst case the archive is as large as its source; the runtime's own
-    # reserve (8 MiB + 64 KiB) stays free.
-    free=$(storage_free_kib "$logs") || return 1
-    [ "$free" -gt $((size / 1024 + 8192 + 64)) ] || return 1
-    out=$ROOT/tmp/mx5dr-trace-archive.$$
-    rm -f "$out"
-    if ! $archive_nice "$BASE/mx5dr-collector" --gzip < "$taken" > "$out" || [ ! -s "$out" ]; then
-        rm -f "$out"; return 1
+    rm -f "$out" "$logs/trace.archive.tmp"
+    if ! $archive_nice "$BASE/mx5dr-collector" --gzip < "$taken" > "$out" || [ ! -s "$out" ] ||
+       ! free=$(storage_free_kib "$logs") || [ "$free" -le $(($(wc -c < "$out") / 1024 + 8192 + 64)) ] ||
+       ! cp "$out" "$logs/trace.archive.tmp" || ! sync; then
+        rm -f "$out" "$logs/trace.archive.tmp"
+        # Not archived (no zlib, no space). The ring never grows beyond one
+        # extra file: once the runtime has rotated again, the taken file goes,
+        # as the rotation would have dropped it before this loop existed.
+        if [ -e "$oldest" ]; then rm -f "$taken"; fi
+        return 1
     fi
-    # Stopped, or exported and deleted meanwhile: logs/ stays as it is.
-    if [ -e "$logs/collector.stop" ] || [ ! -f "$taken" ]; then rm -f "$out"; return 0; fi
+    rm -f "$out"
+    # The names in logs/ change only inside this marker (renames, a few
+    # milliseconds); finish_capture.sh waits for it to go before an export
+    # reads the directory. Stopped, or exported and deleted meanwhile: logs/
+    # stays as it is.
+    mkdir "$logs/trace.archiving" 2>/dev/null || :
+    if [ -e "$logs/collector.stop" ] || [ ! -f "$taken" ]; then
+        rm -f "$logs/trace.archive.tmp"; rmdir "$logs/trace.archiving" 2>/dev/null || :
+        return 0
+    fi
     index=$((TRACE_ARCHIVE_LAST - 1))
     while [ "$index" -ge 4 ]; do
         if [ -f "$logs/trace.$index.jsonl.gz" ]; then
-            mv "$logs/trace.$index.jsonl.gz" "$logs/trace.$((index + 1)).jsonl.gz" || { rm -f "$out"; return 1; }
+            mv "$logs/trace.$index.jsonl.gz" "$logs/trace.$((index + 1)).jsonl.gz" ||
+                { rm -f "$logs/trace.archive.tmp"; rmdir "$logs/trace.archiving" 2>/dev/null || :; return 1; }
         fi
         index=$((index - 1))
     done
-    if ! cp "$out" "$logs/trace.archive.tmp" || ! sync || ! mv "$logs/trace.archive.tmp" "$logs/trace.4.jsonl.gz"; then
-        rm -f "$out" "$logs/trace.archive.tmp"; return 1
-    fi
-    rm -f "$out" "$taken"
+    mv "$logs/trace.archive.tmp" "$logs/trace.4.jsonl.gz" ||
+        { rm -f "$logs/trace.archive.tmp"; rmdir "$logs/trace.archiving" 2>/dev/null || :; return 1; }
+    rm -f "$taken"
     # Newest first; the newest is always kept. From the first archive over the
     # budget on, every older one goes, so the kept history has no gap.
     total=0; over=0; index=4
@@ -69,6 +87,7 @@ archive_trace_once() {
         fi
         index=$((index + 1))
     done
+    rmdir "$logs/trace.archiving" 2>/dev/null || :
     return 0
 }
 if [ "${1:-}" = --archive-traces ]; then
@@ -82,6 +101,7 @@ if [ "${1:-}" = --archive-traces ]; then
     archive_nice=''
     ! command -v nice >/dev/null 2>&1 || archive_nice='nice -n 19'
     rm -f "$logs/trace.archive.tmp" "$ROOT"/tmp/mx5dr-trace-archive.*
+    rmdir "$logs/trace.archiving" 2>/dev/null || :
     # The first wait also lets the collector clear a stop marker of the last boot.
     while sleep "$TRACE_ARCHIVE_PERIOD" && [ -d "$logs" ] && [ ! -L "$logs" ] && [ ! -e "$logs/collector.stop" ]; do
         archive_trace_once || :

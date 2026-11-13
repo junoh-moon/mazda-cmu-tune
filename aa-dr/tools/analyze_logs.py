@@ -149,7 +149,9 @@ def gunzip_bounded(fileobj, limit):
 def trace_group(name):
     """Only the actual trace.N.jsonl rotation family shares AA row identity."""
     p = PurePosixPath(name)
-    return (str(p.parent), "trace" if re.fullmatch(r"trace\.\d+\.jsonl", p.name) else p.name)
+    # trace.N.jsonl.gz: closed trace files archived by start_collector.sh
+    # (validation/LOG_RETENTION_10H_2026-11-13.md), older than the plain ring.
+    return (str(p.parent), "trace" if re.fullmatch(r"trace\.\d+\.jsonl(?:\.gz)?", p.name) else p.name)
 
 
 def strict_object(pairs):

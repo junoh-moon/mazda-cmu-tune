@@ -52,8 +52,11 @@ const char *zlib_path() {
 // is overwritten by a rotation it is gzipped to collector.2.jsonl.gz; older
 // archives shift up (collector.3.jsonl.gz, ...). Bounded by count and bytes;
 // the newest archive is always kept. Without zlib the old two-file ring stays.
-const unsigned ARCHIVE_LAST = 65;               // collector.2 .. collector.65
-unsigned long long archive_budget_bytes = 2097152ULL;   // tests shrink it
+// validation/LOG_RETENTION_10H_2026-11-13.md: 4 MiB holds 10 h of the 1 Hz
+// stream (about 2.6 MB/h plain) down to a 6.5x gzip ratio (measured 14.7x), and
+// 98 archives leave room for 70 boots in those 10 h (every start rotates).
+const unsigned ARCHIVE_LAST = 99;               // collector.2 .. collector.99
+unsigned long long archive_budget_bytes = 4194304ULL;   // tests shrink it
 void stop_signal(int) { stop_requested = 1; }
 uint64_t clock_ns(void *) {
   struct timespec t;

@@ -9,6 +9,7 @@ MX5DR_MAP_AID_DB (a database built by tools/osm_tunnels.py from the
 2026-10-13 Geofabrik extract) are set; it reads the archives in memory and
 unpacks nothing to disk.
 """
+import gzip
 import io
 import json
 import math
@@ -463,6 +464,32 @@ class EvaluatorTest(unittest.TestCase):
             both, _, _ = M.evaluate([tar, z, src], db)          # overlapping exports deduplicate
         self.assertEqual(json.dumps(one["episodes"]), json.dumps(both["episodes"]))
         self.assertEqual(len(one["episodes"]), 1)
+
+    def test_on_car_gzip_archives_are_read(self):
+        # trace.N.jsonl.gz / collector.N.jsonl.gz (validation/LOG_RETENTION_10H_2026-11-13.md)
+        net = Net()
+        net.way(1, line(0, 0, 0, 800), oneway="yes")
+        d = Drive()
+        d.drive(straight_path(0.0, -300.0, 0.0), 1210.0, 20.0, lost=(270.0, 1150.0))
+        with tempfile.TemporaryDirectory() as tmp:
+            db = os.path.join(tmp, "db.json.gz")
+            net.db(db)
+            src = d.write(os.path.join(tmp, "logs"))
+            plain, _, _ = M.evaluate([src], db)
+            moved = 0
+            for folder, _, names in os.walk(src):
+                for name in names:
+                    if name == "trace.0.jsonl":
+                        with open(os.path.join(folder, name), "rb") as f:
+                            data = f.read()
+                        with gzip.open(os.path.join(folder, "trace.4.jsonl.gz"), "wb") as f:
+                            f.write(data)
+                        os.unlink(os.path.join(folder, name))
+                        moved += 1
+            archived, _, _ = M.evaluate([src], db)
+        self.assertEqual(moved, 1)
+        self.assertEqual(len(plain["episodes"]), 1)
+        self.assertEqual(json.dumps(plain["episodes"]), json.dumps(archived["episodes"]))
 
     def test_decision_rule(self):
         def row(j):

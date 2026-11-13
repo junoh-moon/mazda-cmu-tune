@@ -398,7 +398,7 @@ case "$startup_state" in
     guard_selected_same_boot_as_arm) echo 'Guard selected in the arming Linux boot: a new boot was not observed.';;
 esac
 if [ "$quiet_profile" = 1 ]; then
-    echo 'Persistent profile: every boot appends to trace.0 until it is full, so restarts no longer push a drive out; the trace ring keeps the newest 32-48 MiB of rows. At about 2 KB/s on an ordinary drive and 4.3 KB/s in tunnel mode that is about 4.6-6.9 h (tunnel mode about 2.2-3.2 h) of newer logs before a drive is lost. Collector files still rotate per boot. Export with 3 soon after the drive, before restarting the CMU if possible. Reboot may leave incomplete final rows; do not repeat a drive just to obtain a status pass.'
+    echo 'Persistent profile: every boot appends to trace.0 until it is full, so restarts no longer push a drive out; the trace ring keeps the newest 32-48 MiB of rows plain, and older closed files stay as gzip archives (trace.4.jsonl.gz and up, 40 MiB): at least 10 h of driving at the highest trace rate (7.5 KB/s), days at ordinary rates. The collector keeps 4 MiB of archives, also 10 h or more. Export with 3 before more than about 10 h of driving have passed since the last export. Reboot may leave incomplete final rows; do not repeat a drive just to obtain a status pass.'
 else
     echo 'Measured SHADOW rate (2026-10-05 drive) is about 28 KB/s on average and 36 KB/s with AA connected, so the 120 MiB trace can rotate out its oldest data after about 58 minutes. Park and export within about 50 minutes, at the first parked USB return, without reinstalling or rearming. Reboot may leave incomplete final rows; do not repeat a drive just to obtain a status pass.'
 fi

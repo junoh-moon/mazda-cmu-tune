@@ -805,7 +805,10 @@ class TrialMenuTests(unittest.TestCase):
 
     # ---- v1.0.5: delete exported journals (validation/PRUNE_EXPORTED_LOGS_2026-11-03.md) ----
     def journals(self):
-        names = ('trace.0.jsonl', 'trace.1.jsonl', 'collector.0.jsonl', 'collector.1.jsonl', 'pimu.0.jsonl')
+        # trace.3.jsonl and trace.N.jsonl.gz: a closed trace file taken out of the ring and the
+        # archives made of earlier ones (validation/LOG_RETENTION_10H_2026-11-13.md).
+        names = ('trace.0.jsonl', 'trace.1.jsonl', 'collector.0.jsonl', 'collector.1.jsonl', 'pimu.0.jsonl',
+                 'trace.3.jsonl', 'trace.4.jsonl.gz', 'trace.12.jsonl.gz')
         for name in names[1:]:
             (self.logs / name).write_text(name + ' rows\n')
         kept = {'g3-heading.v1': 'heading\n', 'g3-last-start': 'token\n'}
@@ -823,7 +826,7 @@ class TrialMenuTests(unittest.TestCase):
         result = self.menu('3\n')
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         report = self.assert_export()
-        self.assertIn('prune=done files=5', report)
+        self.assertIn('prune=done files=8', report)
         self.assertIn('prune_exit=0', report)
         self.assertIn('prune=done', result.stdout)
         archive, = list(self.usb.glob('mx5dr-logs-*.tar')) + list(self.usb.glob('mx5dr-logs-*.tar.gz'))
@@ -1163,7 +1166,7 @@ class CompressedExportTests(TrialMenuTests):
         result = self.menu('3\n')
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         report = self.assert_export()
-        self.assertIn('prune=done files=7', report)
+        self.assertIn('prune=done files=10', report)
         members = self.members(self.archive())
         logs = {k.rsplit('/', 1)[-1]: v for k, v in members.items() if '/mx5-aa-dr/logs/' in k}
         for name, data in archived.items():

@@ -48,15 +48,20 @@ class StorageTests(unittest.TestCase):
             for i in range(count):
                 with (logs / f'{stream}.{i}.jsonl').open('wb') as f:
                     f.truncate(size)
-        # v1.0.6: the collector's gzip archives (2 MiB budget) count as well;
-        # an existing full archive set reuses its space the same way.
+        # The gzip archives count as well (collector 4 MiB, v1.0.6; trace
+        # 40 MiB, validation/LOG_RETENTION_10H_2026-11-13.md); existing full
+        # archive sets reuse their space the same way.
         archive = logs / 'collector.2.jsonl.gz'
         with archive.open('wb') as f:
-            f.truncate(2 * 1024 * 1024)
+            f.truncate(4 * 1024 * 1024)
+        for name, size in (('trace.4.jsonl.gz', 30 * 1024 * 1024), ('trace.12.jsonl.gz', 10 * 1024 * 1024)):
+            with (logs / name).open('wb') as f:
+                f.truncate(size)
         with self.free_space(16 * 1024):
             r = self.fixture.run_script('install.sh')
         self.assertIn('remaining_log_kib=0', r.stdout)
-        self.assertEqual(archive.stat().st_size, 2 * 1024 * 1024)
+        self.assertEqual(archive.stat().st_size, 4 * 1024 * 1024)
+        self.assertEqual((logs / 'trace.12.jsonl.gz').stat().st_size, 10 * 1024 * 1024)
         self.assertEqual((logs / 'trace.0.jsonl').stat().st_size, 40 * 1024 * 1024)
 
     def sparse(self, name, size):
@@ -73,13 +78,14 @@ class StorageTests(unittest.TestCase):
         # v1.0 stable: the persistent BETA install writes 3 x 16 MiB trace
         # (mx5dr.conf), the collector keeps 2 x 1 MiB in that profile and the
         # phone channel 2 x 1 MiB: 52 MiB of logs, not the 130 MiB one-boot
-        # bound that refused installs needlessly. v1.0.6 adds the collector's
-        # 2 MiB of gzip archives (validation/LOG_COMPRESSION_2026-11-04.md).
+        # bound that refused installs needlessly. The gzip archives add 4 MiB
+        # (collector, LOG_COMPRESSION_2026-11-04) and 40 MiB (trace,
+        # LOG_RETENTION_10H_2026-11-13).
         with self.free_space(10 ** 7):
             beta = self.fixture.run_script('install.sh', '--mode=BETA')
-        self.assertEqual(self.field(beta.stdout, 'remaining_log_kib'), 54 * 1024)
+        self.assertEqual(self.field(beta.stdout, 'remaining_log_kib'), 96 * 1024)
         need = self.field(beta.stdout, 'required_kib')
-        self.assertEqual(need, 8192 + 64 + 1024 + 54 * 1024 + 1)
+        self.assertEqual(need, 8192 + 64 + 1024 + 96 * 1024 + 1)
         conf = (self.base / 'mx5dr.conf').read_text()
         self.assertIn('max_log_bytes=16777216\nmax_log_files=3\n', conf)
         with self.free_space(need):
@@ -87,10 +93,10 @@ class StorageTests(unittest.TestCase):
         with self.free_space(need - 1):
             r = self.fixture.run_script('install.sh', '--mode=BETA', ok=False)
         self.assertIn('Insufficient persistent space', r.stderr)
-        # One-boot trials keep their larger caps (3 x 40 MiB, 2 x 4 MiB, plus 2 MiB of collector archives).
+        # One-boot trials keep their larger caps (3 x 40 MiB, 2 x 4 MiB, plus the 4 + 40 MiB of archives).
         with self.free_space(10 ** 7):
             shadow = self.fixture.run_script('install.sh', '--mode=SHADOW')
-        self.assertEqual(self.field(shadow.stdout, 'remaining_log_kib'), 132 * 1024)
+        self.assertEqual(self.field(shadow.stdout, 'remaining_log_kib'), 174 * 1024)
         with self.free_space(need):
             self.fixture.run_script('install.sh', '--mode=SHADOW', ok=False)
 
@@ -107,8 +113,9 @@ class StorageTests(unittest.TestCase):
         self.assertNotIn('Removed old', r.stdout)
         logs = self.base / 'logs'
         self.assertEqual((logs / 'trace.1.jsonl').stat().st_size, big)
-        # Free space without the reclaimed file would be too little.
-        with self.free_space(4 * 1024):
+        # Free space without the reclaimed file would be too little (46 MiB:
+        # the 4 MiB of before plus the 42 MiB the archive budgets added).
+        with self.free_space(46 * 1024):
             r = self.fixture.run_script('install.sh', '--mode=BETA')
         self.assertIn('reclaimed_old_trace_kib=40960', r.stdout)
         self.assertIn('Removed old trace.1.jsonl (41943040 bytes, above the 16 MiB cap of this version).', r.stdout)

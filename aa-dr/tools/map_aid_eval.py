@@ -56,6 +56,7 @@ prints those details to the terminal only.
 """
 import argparse
 import bisect
+import gzip
 import io
 import json
 import math
@@ -108,7 +109,7 @@ STEP_S = 0.05
 # of its distance come from coarse speed (log_digest mean, fix speed, none);
 # the 244 s beta.3 tunnel (153 s sensor hole) is excluded, as Fable did.
 MAX_COARSE_SPEED_S = 10.0
-LOG_NAME = re.compile(r"(?:^|/)(trace|collector)\.(\d+)\.jsonl$")
+LOG_NAME = re.compile(r"(?:^|/)(trace|collector)\.(\d+)\.jsonl(?:\.gz)?$")
 
 
 # ---------------------------------------------------------------- geometry
@@ -325,15 +326,20 @@ class LogSet:
             if member.name.startswith("/") or ".." in member.name.split("/"):
                 continue
             stream = archive.extractfile(member)
-            parsed.append((member.name, self._parse(stream)))
+            parsed.append((member.name, self._parse(self._plain(member.name, stream))))
         self._apply(parsed, label)
 
     def _read_group(self, named_streams, label):
         parsed = []
         for name, stream in named_streams:
             with stream:
-                parsed.append((name, self._parse(stream)))
+                parsed.append((name, self._parse(self._plain(name, stream))))
         self._apply(parsed, label)
+
+    @staticmethod
+    def _plain(name, stream):
+        """collector.N.jsonl.gz and trace.N.jsonl.gz are the on-car gzip archives."""
+        return gzip.GzipFile(fileobj=stream) if name.endswith(".gz") else stream
 
     @staticmethod
     def _order(name):

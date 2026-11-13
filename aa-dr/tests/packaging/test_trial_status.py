@@ -718,8 +718,8 @@ exec "$MX5DR_REAL_OD" "$@"
         out = self.run_status().stdout
         self.assertIn('trace_cap_bytes=50331648 collector_cap_bytes=2097152 (48+2 MiB, rotates)', out)
         self.assertIn('every boot appends to trace.0 until it is full, so restarts no longer push a drive out', out)
-        self.assertIn('about 4.6-6.9 h (tunnel mode about 2.2-3.2 h)', out)
-        self.assertIn('Collector files still rotate per boot', out)
+        self.assertIn('gzip archives (trace.4.jsonl.gz and up, 40 MiB): at least 10 h', out)
+        self.assertIn('The collector keeps 4 MiB of archives', out)
         self.assertNotIn('120 MiB', out)
         # One-boot trial config: 3 x 40 MiB and the collector's 2 x 4 MiB.
         (self.base / 'mx5dr.conf').write_text('mode=SHADOW\nmax_log_bytes=41943040\nmax_log_files=3\nsample_ms=1000\n')

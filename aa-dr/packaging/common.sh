@@ -249,8 +249,9 @@ require_trial_space() {
     # filesystem overhead. $1 is the new binary payload size; existing mapped
     # binaries may persist. The caps are the ones this installation writes to
     # mx5dr.conf (set_config) and the collector's own caps for that profile:
-    # persistent BETA 3 x 16 MiB trace, collector 2 x 1 MiB plus 2 MiB of gzip
-    # archives, phone channel
+    # persistent BETA 3 x 16 MiB trace plus 40 MiB of gzip archives
+    # (start_collector.sh), collector 2 x 1 MiB plus 4 MiB of gzip archives,
+    # phone channel
     # 2 x 1 MiB (counted although it is off by default: menu 11 can turn it on
     # without a new check); one-boot trials 3 x 40 MiB and collector 2 x 4 MiB.
     validate_persist
@@ -282,15 +283,18 @@ require_trial_space() {
             fi
             space_missing=$((space_missing + cap - bytes))
         done
-        # Collector gzip archives (LOG_COMPRESSION_2026-11-04): 2 MiB budget.
-        archive_bytes=0
-        for archive_path in "$BASE"/logs/collector.[0-9].jsonl.gz "$BASE"/logs/collector.[0-9][0-9].jsonl.gz; do
-            [ -e "$archive_path" ] || [ -L "$archive_path" ] || continue
-            regular "$archive_path"
-            archive_bytes=$((archive_bytes + $(wc -c < "$archive_path")))
+        # Gzip archives (LOG_COMPRESSION_2026-11-04, LOG_RETENTION_10H_2026-11-13):
+        # collector 4 MiB, trace 40 MiB.
+        for archive_set in collector:4194304 trace:41943040; do
+            archive_bytes=0
+            for archive_path in "$BASE"/logs/${archive_set%:*}.[0-9].jsonl.gz "$BASE"/logs/${archive_set%:*}.[0-9][0-9].jsonl.gz; do
+                [ -e "$archive_path" ] || [ -L "$archive_path" ] || continue
+                regular "$archive_path"
+                archive_bytes=$((archive_bytes + $(wc -c < "$archive_path")))
+            done
+            [ "$archive_bytes" -le "${archive_set#*:}" ] || archive_bytes=${archive_set#*:}
+            space_missing=$((space_missing + ${archive_set#*:} - archive_bytes))
         done
-        [ "$archive_bytes" -le 2097152 ] || archive_bytes=2097152
-        space_missing=$((space_missing + 2097152 - archive_bytes))
     fi
     space_free=$((space_free + space_reclaim / 1024))
     space_need=$((8192 + 64 + 1024 + (space_missing + $1 + 1023) / 1024))

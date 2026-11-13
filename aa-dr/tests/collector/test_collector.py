@@ -1,4 +1,5 @@
 """Independent-process host fixtures; no OEM firmware or vehicle is executed."""
+import gzip
 import json
 import os
 from pathlib import Path
@@ -6,6 +7,7 @@ import signal
 import shutil
 import socket
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -373,6 +375,147 @@ class CollectorTests(unittest.TestCase):
         self.assertTrue((base / 'logs/collector.stop').is_dir())
         result = subprocess.run(['sh', str(tools / 'start_collector.sh'), '0'], env=environment, capture_output=True)
         self.assertNotEqual(result.returncode, 0)
+
+
+class TraceArchiveTests(unittest.TestCase):
+    """start_collector.sh --archive-traces (validation/LOG_RETENTION_10H_2026-11-13.md): the oldest
+    closed trace file leaves the runtime's ring as a gzip archive instead of being overwritten."""
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        fixture = Path(self.tmp.name) / 'fixture'
+        fixture.mkdir()
+        (fixture / '.mx5dr-fixture').touch()
+        self.fixture = fixture
+        self.base = fixture / 'data_persist/mx5-aa-dr'
+        self.logs = self.base / 'logs'
+        self.logs.mkdir(parents=True)
+        (self.base / 'mx5dr.conf').write_text('mode=BETA\n')
+        tools = self.base / 'tools'
+        tools.mkdir()
+        for name in ('start_collector.sh', 'common.sh'):
+            shutil.copyfile(REPO / 'packaging' / name, tools / name)
+        shutil.copyfile(COLLECTOR, self.base / 'mx5dr-collector')
+        (self.base / 'mx5dr-collector').chmod(0o700)
+        self.script = tools / 'start_collector.sh'
+        self.loops = []
+
+    def tearDown(self):
+        (self.logs / 'collector.stop').mkdir(exist_ok=True)
+        for loop in self.loops:
+            try:
+                loop.wait(5)
+            except subprocess.TimeoutExpired:
+                loop.kill()
+        self.tmp.cleanup()
+
+    def start(self, budget=None):
+        env = dict(os.environ, MX5DR_FIXTURE_ROOT=str(self.fixture), MX5DR_FIXTURE_ARCHIVE_PERIOD='0.05')
+        if budget is not None:
+            env['MX5DR_FIXTURE_ARCHIVE_BYTES'] = str(budget)
+        loop = subprocess.Popen(['sh', str(self.script), '--archive-traces'], env=env,
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.loops.append(loop)
+        return loop
+
+    def wait(self, predicate, seconds=10):
+        deadline = time.monotonic() + seconds
+        while time.monotonic() < deadline:
+            if predicate():
+                return True
+            time.sleep(.02)
+        return predicate()
+
+    def rows(self, tag, count=2000):
+        return ''.join('{"kind":"health","tag":"%s","n":%d}\n' % (tag, n) for n in range(count)).encode()
+
+    def names(self):
+        return sorted(p.name for p in self.logs.iterdir())
+
+    def test_oldest_closed_file_is_archived_and_the_ring_is_left_alone(self):
+        a, b = self.rows('a'), self.rows('b')
+        (self.logs / 'trace.2.jsonl').write_bytes(a)
+        (self.logs / 'trace.1.jsonl').write_bytes(b)
+        (self.logs / 'trace.0.jsonl').write_bytes(b'{"kind":"live"}\n')
+        self.start()
+        self.assertTrue(self.wait(lambda: (self.logs / 'trace.4.jsonl.gz').exists() and
+                                  not (self.logs / 'trace.3.jsonl').exists()), self.names())
+        self.assertEqual(gzip.decompress((self.logs / 'trace.4.jsonl.gz').read_bytes()), a)
+        self.assertEqual(self.names(), ['trace.0.jsonl', 'trace.1.jsonl', 'trace.4.jsonl.gz'])
+        self.assertEqual((self.logs / 'trace.1.jsonl').read_bytes(), b)
+        self.assertEqual(os.stat(self.logs / 'trace.4.jsonl.gz').st_mode & 0o777, 0o600)
+        # the next rotation: the newest archive is trace.4, the older one moves up
+        (self.logs / 'trace.1.jsonl').rename(self.logs / 'trace.2.jsonl')
+        self.assertTrue(self.wait(lambda: (self.logs / 'trace.5.jsonl.gz').exists() and
+                                  not (self.logs / 'trace.3.jsonl').exists()), self.names())
+        self.assertEqual(gzip.decompress((self.logs / 'trace.4.jsonl.gz').read_bytes()), b)
+        self.assertEqual(gzip.decompress((self.logs / 'trace.5.jsonl.gz').read_bytes()), a)
+        self.assertEqual(list((self.fixture / 'tmp').glob('mx5dr-trace-archive.*')), [])
+        # the analyzer reads oldest first: archives (higher number first), then the plain ring
+        sys.path.insert(0, str(REPO / 'tools'))
+        import analyze_logs
+        order = sorted(self.names(), key=analyze_logs.rotation_key)
+        self.assertEqual(order, ['trace.5.jsonl.gz', 'trace.4.jsonl.gz', 'trace.0.jsonl'])
+        self.assertEqual(len({analyze_logs.trace_group(n) for n in order}), 1)
+
+    def test_a_file_taken_before_a_power_cut_is_archived_first(self):
+        a = self.rows('taken')
+        (self.logs / 'trace.3.jsonl').write_bytes(a)
+        (self.logs / 'trace.2.jsonl').write_bytes(self.rows('next'))
+        (self.logs / 'trace.archive.tmp').write_bytes(b'half')
+        self.start()
+        self.assertTrue(self.wait(lambda: self.names() == ['trace.4.jsonl.gz', 'trace.5.jsonl.gz']), self.names())
+        self.assertEqual(gzip.decompress((self.logs / 'trace.5.jsonl.gz').read_bytes()), a)
+
+    def test_budget_drops_the_oldest_archives_but_keeps_the_newest(self):
+        self.start(budget=1)
+        for tag in ('one', 'two', 'three'):
+            (self.logs / 'trace.2.jsonl').write_bytes(self.rows(tag))
+            self.assertTrue(self.wait(lambda: not (self.logs / 'trace.2.jsonl').exists() and
+                                      not (self.logs / 'trace.3.jsonl').exists()), self.names())
+        self.assertEqual(self.names(), ['trace.4.jsonl.gz'])
+        self.assertEqual(gzip.decompress((self.logs / 'trace.4.jsonl.gz').read_bytes()), self.rows('three'))
+
+    def test_failed_gzip_keeps_the_plain_file_and_retries(self):
+        helper = self.base / 'mx5dr-collector'
+        real = helper.read_bytes()
+        helper.write_text('#!/bin/sh\nexit 69\n')
+        a = self.rows('kept')
+        (self.logs / 'trace.2.jsonl').write_bytes(a)
+        self.start()
+        self.assertTrue(self.wait(lambda: (self.logs / 'trace.3.jsonl').exists()), self.names())
+        time.sleep(.3)
+        self.assertEqual(self.names(), ['trace.3.jsonl'])
+        self.assertEqual((self.logs / 'trace.3.jsonl').read_bytes(), a)
+        self.assertEqual(list((self.fixture / 'tmp').glob('mx5dr-trace-archive.*')), [])
+        helper.unlink(); helper.write_bytes(real); helper.chmod(0o700)
+        self.assertTrue(self.wait(lambda: (self.logs / 'trace.4.jsonl.gz').exists()), self.names())
+        self.assertEqual(gzip.decompress((self.logs / 'trace.4.jsonl.gz').read_bytes()), a)
+
+    def test_stop_marker_ends_the_loop_and_a_second_loop_does_not_start(self):
+        first = self.start()
+        self.assertTrue(self.wait(lambda: (self.fixture / 'tmp/mx5dr-trace-archiver.pid').exists()))
+        second = self.start()
+        self.assertEqual(second.wait(5), 0)          # the first loop holds this boot
+        self.assertIsNone(first.poll())
+        (self.logs / 'collector.stop').mkdir()
+        self.assertEqual(first.wait(5), 0)
+        (self.logs / 'trace.2.jsonl').write_bytes(self.rows('after'))
+        time.sleep(.3)
+        self.assertEqual(self.names(), ['collector.stop', 'trace.2.jsonl'])
+
+    def test_session_default_covers_a_day_also_for_the_old_autostart_line(self):
+        helper = self.base / 'mx5dr-collector'
+        helper.unlink()
+        helper.write_text('#!/bin/sh\ncase "$1" in --gzip) exit 69;; esac\necho "$*" >> "' +
+                          str(self.logs / 'launched') + '"\n')
+        helper.chmod(0o700)
+        env = dict(os.environ, MX5DR_FIXTURE_ROOT=str(self.fixture), MX5DR_FIXTURE_ARCHIVE_PERIOD='0.05')
+        for argument in ([], ['28800'], ['3600']):
+            subprocess.run(['sh', str(self.script)] + argument, env=env, capture_output=True, check=True)
+        self.assertTrue(self.wait(lambda: (self.logs / 'launched').exists() and
+                                  len((self.logs / 'launched').read_text().splitlines()) == 3))
+        self.assertEqual(sorted((self.logs / 'launched').read_text().splitlines()),
+                         ['--session-seconds 3600', '--session-seconds 86400', '--session-seconds 86400'])
 
 
 class GzipHelperTests(unittest.TestCase):

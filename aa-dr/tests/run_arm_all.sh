@@ -273,6 +273,16 @@ MX5DR_SHADOW_FIXTURE="qemu-arm -L $QEMU_SYSROOT $build/shadow-log-test" \
 # thread against the wall clock (summary cadence, lag guard): timing class.
 "${CROSS_COMPILE}g++" -std=c++11 $warn $arch -Isrc tests/runtime/test_g3.cpp src/navigation/pipeline.cpp src/navigation/holdout.cpp src/navigation/channel.cpp src/runtime/core_bridge.cpp src/adapter/adapter.cpp src/adapter/arm_entry.cpp src/adapter/v74_install.cpp src/adapter/arm_veneer.S src/adapter/bus_hooks.cpp src/adapter/session_hooks.cpp src/adapter/request_hooks.cpp src/adapter/request_veneer.S src/runtime/request_observer.cpp src/runtime/request_trace.cpp "$build/core.o" -lm -ldl -pthread -lrt -o "$build/g3-test"
 $timing "g3-test" env TMPDIR="$build" qemu-arm -L "$QEMU_SYSROOT" "$build/g3-test"
+# Map-steered tunnel heading and the cadence resume (validation/TUNNEL_MAP_STEER_2026-11-14.md):
+# the loader and matcher, the BETA pipeline cases (steering, release, chain end) and the controller's
+# hold/resume decisions with the vehicle's floating-point ABI. No wall-clock assertions.
+"${CROSS_COMPILE}g++" -std=c++11 $warn $arch -Isrc tests/runtime/test_tunnel_map.cpp -lm -o "$build/tunnel-map-test"
+env TMPDIR="$build" qemu-arm -L "$QEMU_SYSROOT" "$build/tunnel-map-test"
+for name in navigation/test_beta runtime/test_beta_cadence; do
+    out=$build/$(basename "$name" | tr _ -)
+    "${CROSS_COMPILE}g++" -std=c++11 $warn $arch -Isrc "tests/$name.cpp" src/navigation/pipeline.cpp src/navigation/holdout.cpp src/navigation/channel.cpp src/runtime/core_bridge.cpp src/adapter/adapter.cpp src/adapter/arm_entry.cpp src/adapter/v74_install.cpp src/adapter/arm_veneer.S src/adapter/bus_hooks.cpp src/adapter/session_hooks.cpp src/adapter/request_hooks.cpp src/adapter/request_veneer.S src/runtime/request_observer.cpp src/runtime/request_trace.cpp "$build/core.o" -lm -ldl -pthread -lrt -o "$out"
+    env TMPDIR="$build" qemu-arm -L "$QEMU_SYSROOT" "$out"
+done
 "${CROSS_COMPILE}g++" -std=c++11 $warn $arch -Isrc src/runtime/assist_worker.cpp src/runtime/config.cpp src/runtime/sha256.cpp src/runtime/lds_sideband.cpp src/runtime/lds_request_source.cpp src/runtime/lds_association_channel.cpp src/adapter/adapter.cpp src/adapter/arm_entry.cpp src/adapter/v74_install.cpp src/adapter/arm_veneer.S src/adapter/bus_hooks.cpp src/adapter/session_hooks.cpp src/adapter/request_hooks.cpp src/adapter/request_veneer.S src/runtime/request_observer.cpp src/runtime/request_trace.cpp src/navigation/pipeline.cpp src/navigation/channel.cpp src/navigation/holdout.cpp src/runtime/core_bridge.cpp "$build/core.o" src/runtime/loader.cpp tests/runtime/test_worker_beta.cpp -ldl -pthread -lrt -lm -o "$build/worker-beta-test"
 for scenario in g3_park g3_garage g3_cancel g3_move g3_stop g3_fault g3_send g3_send_conflict g3_send_off g3_send_abort g3_send_fence g3_idle g3_restart g3_blind g3_unadmitted g3_token_dir; do
     $timing "worker-beta-test $scenario" qemu-arm -L "$QEMU_SYSROOT" "$build/worker-beta-test" "$scenario"

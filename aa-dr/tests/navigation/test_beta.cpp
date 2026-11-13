@@ -58,7 +58,7 @@ struct Plan {
     // A change-only producer that has been seen leaving reverse (3.4).
     void boot_reverse() { reverse.push_back(std::make_pair(0u,1)); reverse.push_back(std::make_pair(100u,0)); }
 };
-static double angle_error(double a,double b) { return std::fabs(std::remainder(a-b,360.0)); }
+static double angle_error(double a,double b) { return std::fabs(::remainder(a-b,360.0)); }
 static uint64_t utc_at(unsigned ms) { return 1700000000ULL+ms/1000; }
 static Fix fix(unsigned ms,int mode=1,double kmh=36,double heading=0) {
     Fix f; f.ms=ms; f.mode=mode; f.kmh=kmh; f.heading=heading; f.hdop=1.0; f.utc=utc_at(ms); f.lon=135;
@@ -1680,7 +1680,7 @@ static void tunnel_zero_wheel_yaw_holds_heading() {
     // rate; the stop holds that heading, a rounding residual from the gyro's
     // exact 0, and the gyro shadow stays at 0.
     const WheelEpisode& w=p.wheel_episode();
-    CHECK(w.wheel_steps>0 && w.shadow_ok && w.gyro_heading_rad==0 && std::fabs(std::remainder(w.wheel_heading_rad,2*std::acos(-1.0)))<1e-4);
+    CHECK(w.wheel_steps>0 && w.shadow_ok && w.gyro_heading_rad==0 && std::fabs(::remainder(w.wheel_heading_rad,2*std::acos(-1.0)))<1e-4);
     CHECK(out.speed_mps==0 && std::fabs(angle_error(out.travel_bearing_deg,w.wheel_heading_rad*180/std::acos(-1.0)))<1e-9);
     CHECK(p.status().core_result==MX5_DR_E_FRAME); // default SHADOW unchanged
 }
@@ -1806,7 +1806,7 @@ static void collect(const Pipeline& p,Rows* r) {
     for(uint64_t q=r->seen+1;q<=p.beta_anchor_sequence();++q) {
         BetaAnchorRecord a; CHECK(p.beta_anchor_record(q,&a));
         char line[96];
-        std::snprintf(line,sizeof line,"%llu %s %s %.3f",(unsigned long long)((a.mono_ns-T(0))/1000000ULL),
+        snprintf(line,sizeof line,"%llu %s %s %.3f",(unsigned long long)((a.mono_ns-T(0))/1000000ULL),
                       beta_anchor_gate_name(a.gate),a.heading_source?a.heading_source:"-",a.heading_deg);
         r->rows.push_back(line);
     }
@@ -1814,7 +1814,7 @@ static void collect(const Pipeline& p,Rows* r) {
 }
 static uint64_t first_seed_ms(const Rows& r) {
     for(size_t i=0;i<r.rows.size();++i)
-        if(r.rows[i].find(" ACCEPTED seed")!=std::string::npos) return std::strtoull(r.rows[i].c_str(),0,10);
+        if(r.rows[i].find(" ACCEPTED seed")!=std::string::npos) return strtoull(r.rows[i].c_str(),0,10);
     return 0;
 }
 // 1 Hz fixes from 410 ms at kmh with course 0 (north), wheels at wheel_kmh.
@@ -2016,7 +2016,7 @@ static void reverse_start_is_corrected_by_resync() {
     CHECK(p.reverse_assumptions()>=1 && p.last_reverse_assumption().mono_ns<T(5000));
     uint64_t seed=0,resync=0;
     for(size_t i=0;i<rows.rows.size();++i) {
-        const uint64_t ms=std::strtoull(rows.rows[i].c_str(),0,10);
+        const uint64_t ms=strtoull(rows.rows[i].c_str(),0,10);
         if(!seed&&rows.rows[i].find(" ACCEPTED seed")!=std::string::npos) seed=ms;
         if(!resync&&rows.rows[i].find(" ACCEPTED resync")!=std::string::npos) resync=ms;
     }
@@ -2222,7 +2222,7 @@ static void reverse_unsure_is_observation_only() {
                 runtime::map_model_publication(q.model_publication(T(ms)),runtime::beta_profile_tunnel(),&s);
             if(res==runtime::CORE_BRIDGE_OK) ++published[c];
             char line[320];
-            std::snprintf(line,sizeof line,"%u st %d %d %llu %llu %llu %llu %d%d%d gate %d seeded %d af %llu %d "
+            snprintf(line,sizeof line,"%u st %d %d %llu %llu %llu %llu %d%d%d gate %d seeded %d af %llu %d "
                           "latch %d %d contra %llu pub %d %.9f %.9f %.6f %.6f %.3f %d %d diag %d %d",
                           ms,int(st.result),int(st.core_result),(unsigned long long)st.events,
                           (unsigned long long)st.resets,(unsigned long long)st.rejected,
@@ -2410,7 +2410,7 @@ static void yaw_rail_policy_off_is_beta12() {
             const BetaModelInput in=q.model_publication(T(ms));
             const Diagnostic d=q.diagnostic(T(ms));
             char line[400];
-            std::snprintf(line,sizeof line,"%u %d %d %.17g %.17g %.17g %.17g %.17g %.17g %d %.17g %.17g %llu %llu",
+            snprintf(line,sizeof line,"%u %d %d %.17g %.17g %.17g %.17g %.17g %.17g %d %.17g %.17g %llu %llu",
                 ms,int(in.result),int(q.beta_seeded()),in.snapshot.latitude_deg,in.snapshot.longitude_deg,
                 in.snapshot.body_heading_rad,in.snapshot.error_budget_m,in.heading_budget_rad,in.rotation_budget_m,
                 int(d.result),d.snapshot.latitude_deg,d.snapshot.heading_budget_rad,
@@ -2617,7 +2617,7 @@ struct SynthMap {
             if(!i) { c.lat_min_e7=c.lat_max_e7=q.lat_e7; c.lon_min_e7=c.lon_max_e7=q.lon_e7; }
             c.lat_min_e7=std::min(c.lat_min_e7,q.lat_e7); c.lat_max_e7=std::max(c.lat_max_e7,q.lat_e7);
             c.lon_min_e7=std::min(c.lon_min_e7,q.lon_e7); c.lon_max_e7=std::max(c.lon_max_e7,q.lon_e7);
-            if(i) len+=std::hypot(en[i].first-en[i-1].first,en[i].second-en[i-1].second);
+            if(i) len+=::hypot(en[i].first-en[i-1].first,en[i].second-en[i-1].second);
         }
         c.length_m=float(len);
     }
@@ -2631,7 +2631,7 @@ struct SynthMap {
         add(en,flags);
     }
     double metres(double lat_a,double lon_a,double lat_b,double lon_b) const {
-        return std::hypot((lat_b-lat_a)*mlat,(lon_b-lon_a)*mlon);
+        return ::hypot((lat_b-lat_a)*mlat,(lon_b-lon_a)*mlon);
     }
     // Distance of (lat, lon) from chain c.
     double off(unsigned c,double lat,double lon) const {

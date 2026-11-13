@@ -17,6 +17,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <algorithm>
 #include <cstring>
 #include <functional>
 #include <string>
@@ -2593,6 +2594,352 @@ static void gyro_shadow_never_changes_the_output() {
     CHECK(!p.wheel_episode().active && p.wheel_episode().start_ns==T(LOST_MS) &&
           p.wheel_episode().end_ns<=T(LOST_MS+2000) && p.wheel_episode().wheel_steps>=15);
 }
+// ---- Tunnel centreline steering (validation/TUNNEL_MAP_STEER_2026-11-14.md)
+// Synthetic chains in metres east/north of the straight plans' anchor fix
+// (fix(ANCHOR_MS), 135 E). The plans drive north at 36 km/h; the GPS is lost
+// at LOST_MS. Stored points are 1e-7 degree integers (about 1 cm).
+struct SynthMap {
+    TunnelMapPoint pts[256]; TunnelMapChain ch[4]; TunnelMap map;
+    double lat0,lon0,mlat,mlon;
+    SynthMap() {
+        std::memset(pts,0,sizeof pts); std::memset(ch,0,sizeof ch); std::memset(&map,0,sizeof map);
+        map.chains=ch; map.points=pts;
+        lat0=fix(ANCHOR_MS).lat; lon0=135.0;
+        mlat=tunnel_map_m_per_deg_lat(lat0); mlon=tunnel_map_m_per_deg_lon(lat0);
+    }
+    void add(const std::vector<std::pair<double,double> >& en,uint16_t flags=0) {
+        TunnelMapChain& c=ch[map.nchains++];
+        c.first=map.npoints; c.count=uint16_t(en.size()); c.flags=flags;
+        double len=0;
+        for(size_t i=0;i<en.size();++i) {
+            TunnelMapPoint& q=pts[map.npoints++];
+            q.lat_e7=int32_t(::lround((lat0+en[i].second/mlat)*1e7)); q.lon_e7=int32_t(::lround((lon0+en[i].first/mlon)*1e7));
+            if(!i) { c.lat_min_e7=c.lat_max_e7=q.lat_e7; c.lon_min_e7=c.lon_max_e7=q.lon_e7; }
+            c.lat_min_e7=std::min(c.lat_min_e7,q.lat_e7); c.lat_max_e7=std::max(c.lat_max_e7,q.lat_e7);
+            c.lon_min_e7=std::min(c.lon_min_e7,q.lon_e7); c.lon_max_e7=std::max(c.lon_max_e7,q.lon_e7);
+            if(i) len+=std::hypot(en[i].first-en[i-1].first,en[i].second-en[i-1].second);
+        }
+        c.length_m=float(len);
+    }
+    // A straight chain at bearing deg; the anchor is s_anchor along it and
+    // `right` metres to its right.
+    void straight(double deg,double s_anchor,double right,double length,uint16_t flags=0) {
+        const double b=deg*3.14159265358979323846/180,ue=std::sin(b),un=std::cos(b),ne=std::cos(b),nn=-std::sin(b);
+        std::vector<std::pair<double,double> > en;
+        const double e0=-s_anchor*ue-right*ne,n0=-s_anchor*un-right*nn;
+        en.push_back(std::make_pair(e0,n0)); en.push_back(std::make_pair(e0+length*ue,n0+length*un));
+        add(en,flags);
+    }
+    double metres(double lat_a,double lon_a,double lat_b,double lon_b) const {
+        return std::hypot((lat_b-lat_a)*mlat,(lon_b-lon_a)*mlon);
+    }
+    // Distance of (lat, lon) from chain c.
+    double off(unsigned c,double lat,double lon) const {
+        double s,d,t;
+        CHECK(tunnel_map_project(&map,ch[c],lat,lon,tunnel_map_m_per_deg_lat(lat),tunnel_map_m_per_deg_lon(lat),&s,&d,&t));
+        return d;
+    }
+};
+static double deg_of(double rad) { double d=std::fmod(rad*180/3.14159265358979323846,360.0); return d<0?d+360:d; }
+// Consecutive BETA core estimates never move more than the wheel distance of
+// their interval (36 km/h, 10 m/s) plus a small epsilon: no position jump.
+struct NoJump {
+    bool have; double lat,lon; uint64_t t; double worst;
+    NoJump():have(false),lat(0),lon(0),t(0),worst(0) {}
+    void step(const SynthMap& m,const Pipeline& q,double mps=10.0) {
+        const mx5_dr_snapshot& e=q.beta_estimate();
+        if(!q.beta_seeded()) { have=false; return; }
+        if(have&&e.frontier_ns>t) {
+            const double d=m.metres(lat,lon,e.latitude_deg,e.longitude_deg),lim=mps*double(e.frontier_ns-t)/1e9+0.05;
+            worst=std::max(worst,d-lim);
+        }
+        have=true; lat=e.latitude_deg; lon=e.longitude_deg; t=e.frontier_ns;
+    }
+};
+static void tunnel_map_straight_offset_and_records() {
+    const BetaProfile profile=runtime::beta_profile_tunnel();
+    SynthMap m; m.straight(10.0,50.0,6.0,800.0);
+    BetaModelInput in[2]; WheelEpisode w[2]; double lock_off=-1;
+    for(unsigned k=0;k<2;++k) {
+        Pipeline p; init(p,true,false); CHECK(p.enable_beta(profile));
+        if(k) p.set_tunnel_map(&m.map);
+        Plan plan=straight(LOST_MS+50000);
+        plan.each=[&](Pipeline& q,unsigned ms){
+            if(k&&ms==LOST_MS+380) { CHECK(q.tunnel_mode()==Pipeline::TUNNEL_MAP);
+                                     lock_off=m.off(0,q.beta_estimate().latitude_deg,q.beta_estimate().longitude_deg); }
+        };
+        run(p,plan);
+        in[k]=p.model_publication(T(plan.end_ms)); w[k]=p.wheel_episode();
+        CHECK(in[k].result==MX5_DR_OK && p.beta_core_failure()==MX5_DR_OK);
+        if(k) {
+            CHECK(p.tunnel_mode()==Pipeline::TUNNEL_MAP);
+            adapter::DrSnapshot out;
+            CHECK(runtime::map_model_publication(in[k],profile,&out)==runtime::CORE_BRIDGE_OK);
+            CHECK(std::fabs(out.travel_bearing_deg-10.0)<0.3);
+        }
+    }
+    // The steered core: heading = tangent, the lateral offset of the lock kept.
+    const mx5_dr_snapshot& a=in[1].snapshot;
+    std::printf("tunnel map straight: heading %.3f, lateral at lock %.2f m, at the end %.2f m\n",deg_of(a.body_heading_rad),
+                lock_off,m.off(0,a.latitude_deg,a.longitude_deg));
+    CHECK(angle_error(deg_of(a.body_heading_rad),10.0)<0.2);
+    CHECK(lock_off>4.0 && lock_off<7.5 && std::fabs(m.off(0,a.latitude_deg,a.longitude_deg)-lock_off)<0.6);
+    // Budgets and rotation exactly as without the map; only the heading and
+    // position differ.
+    CHECK(in[0].rotation_rad==in[1].rotation_rad && in[0].rotation_budget_m==in[1].rotation_budget_m &&
+          in[0].snapshot.error_budget_m==in[1].snapshot.error_budget_m &&
+          in[0].snapshot.heading_budget_rad==in[1].snapshot.heading_budget_rad && in[0].heading_budget_rad==in[1].heading_budget_rad);
+    CHECK(in[0].snapshot.latitude_deg!=a.latitude_deg);
+    // Record: the sensor-only heading (straight north) and shadow, which is
+    // the no-map core exactly; the steered core at the same end.
+    CHECK(!w[0].map && w[1].map && w[1].sens_ok && w[1].map_rel==TUNNEL_REL_NONE && w[1].map_rel_ns==0);
+    CHECK(w[0].wheel_heading_rad==w[1].wheel_heading_rad && w[0].wheel_steps==w[1].wheel_steps &&
+          w[0].gyro_heading_rad==w[1].gyro_heading_rad);
+    CHECK(std::fabs(w[1].sens_lat-in[0].snapshot.latitude_deg)<1e-9 && std::fabs(w[1].sens_lon-in[0].snapshot.longitude_deg)<1e-9);
+    CHECK(w[1].core_lat==a.latitude_deg && w[1].core_lon==a.longitude_deg && w[1].core_heading_rad==a.body_heading_rad);
+    CHECK(m.off(0,w[1].sens_lat,w[1].sens_lon)>60.0);
+    CHECK(std::fabs(w[1].map_len_m-800.0)<0.5 && w[1].map_s_m>540 && w[1].map_s_m<570 && w[1].map_dev_deg<0.5);
+}
+static void tunnel_map_curve_with_sensor_bias(double chord) {
+    // North 50 m to the anchor, then a right arc of radius 1000 m (700 m in
+    // chords of `chord` m). The car's front wheels report the arc rate plus
+    // a 0.004 rad/s bias.
+    SynthMap m;
+    std::vector<std::pair<double,double> > en;
+    double e=0,n=-50,h=0;
+    const double step=chord/1000.0;
+    en.push_back(std::make_pair(e,n)); n=0; en.push_back(std::make_pair(e,n));
+    for(int i=0;i<int(700/chord+0.5);++i) { h+=step; e+=chord*std::sin(h-step/2); n+=chord*std::cos(h-step/2); en.push_back(std::make_pair(e,n)); }
+    m.add(en);
+    // Tangent noise of the stored points: each chord's tangent against the
+    // exact chord bearing (the f32 MX5TUN01 points gave about +-8 deg here
+    // with 10 m chords).
+    double noise=0,cum=50;
+    for(size_t i=2;i<en.size();++i) {
+        const double exact=std::atan2(en[i].first-en[i-1].first,en[i].second-en[i-1].second)*180/3.14159265358979323846;
+        const double got=tunnel_map_tangent_deg(&m.map,0,cum+chord/2,m.mlat,m.mlon);
+        noise=std::max(noise,angle_error(got,exact)); cum+=chord;
+    }
+    const BetaProfile profile=runtime::beta_profile_tunnel();
+    Pipeline p; init(p,true,false); CHECK(p.enable_beta(profile)); p.set_tunnel_map(&m.map);
+    Plan plan=straight(LOST_MS+62000);
+    plan.turn=[](unsigned ms){return ms>=LOST_MS?0.014:0.0;};
+    NoJump nj;
+    plan.each=[&](Pipeline& q,unsigned){ nj.step(m,q); };
+    run(p,plan);
+    CHECK(p.tunnel_mode()==Pipeline::TUNNEL_MAP && p.beta_core_failure()==MX5_DR_OK);
+    const mx5_dr_snapshot& a=p.beta_estimate();
+    const WheelEpisode& w=p.wheel_episode();
+    const double map_err=m.off(0,a.latitude_deg,a.longitude_deg),sens_err=m.off(0,w.sens_lat,w.sens_lon);
+    std::printf("tunnel map curve, %.0f m chords: tangent noise %.3f deg; steered %.1f m, sensor-only %.1f m off the "
+                "centreline, max dev %.1f deg\n",chord,noise,map_err,sens_err,w.map_dev_deg);
+    CHECK(noise<0.1);
+    CHECK(map_err<2.0 && sens_err>40.0 && w.map_dev_deg>1.0 && w.map_dev_deg<6.0 && nj.worst<=0);
+    // The sensor-only heading is 0.004 rad/s ahead of the arc.
+    CHECK(angle_error(deg_of(w.wheel_heading_rad),deg_of(a.body_heading_rad))>10.0);
+}
+static void tunnel_map_yaw_release_follows_the_sensor() {
+    // The car turns 28.6 deg off a straight chain 20 s into the outage.
+    SynthMap m; m.straight(0.0,50.0,0.0,1000.0);
+    const BetaProfile profile=runtime::beta_profile_tunnel();
+    Pipeline p; init(p,true,false); CHECK(p.enable_beta(profile)); p.set_tunnel_map(&m.map);
+    Plan plan=straight(LOST_MS+40000);
+    plan.turn=[](unsigned ms){return ms>=LOST_MS+20000&&ms<LOST_MS+25000?0.1:0.0;};
+    NoJump nj; bool pub=false; adapter::DrSnapshot prev; double pub_worst=0; unsigned prev_ms=0;
+    plan.each=[&](Pipeline& q,unsigned ms){
+        nj.step(m,q);
+        adapter::DrSnapshot out;
+        if(ms<LOST_MS||runtime::map_model_publication(q.model_publication(T(ms)),profile,&out)!=runtime::CORE_BRIDGE_OK) { pub=false; return; }
+        if(pub) pub_worst=std::max(pub_worst,m.metres(prev.latitude_deg,prev.longitude_deg,out.latitude_deg,out.longitude_deg)-
+                                             10.0*(ms-prev_ms)/1000.0-0.05);
+        pub=true; prev=out; prev_ms=ms;
+    };
+    run(p,plan);
+    const WheelEpisode& w=p.wheel_episode();
+    const mx5_dr_snapshot& a=p.beta_estimate();
+    CHECK(p.tunnel_mode()==Pipeline::TUNNEL_FREE && w.map_rel==TUNNEL_REL_YAW && w.map_dev_deg>20.0);
+    const double rel_s=double(w.map_rel_ns-w.start_ns)/1e9;
+    CHECK(rel_s>22.5 && rel_s<25.5);
+    // The core follows the sensor heading (28.6 deg); position never jumps.
+    CHECK(angle_error(deg_of(a.body_heading_rad),deg_of(w.wheel_heading_rad))<0.05);
+    CHECK(angle_error(deg_of(a.body_heading_rad),0.5*180/3.14159265358979323846)<0.5);
+    CHECK(nj.worst<=0 && pub_worst<=0.5);
+}
+static void tunnel_map_chain_end_and_fork() {
+    // A 520 m chain at 10 deg: the end is reached about 47 s into the
+    // outage; after it the core turns with the sensor from the last tangent.
+    // A fork/loop end (flag bit1) is the same case.
+    mx5_dr_snapshot end[2]; WheelEpisode w[2];
+    for(unsigned f=0;f<2;++f) {
+        SynthMap m; m.straight(10.0,50.0,0.0,520.0,f?3:1);
+        const BetaProfile profile=runtime::beta_profile_tunnel();
+        Pipeline p; init(p,true,false); CHECK(p.enable_beta(profile)); p.set_tunnel_map(&m.map);
+        Plan plan=straight(LOST_MS+60000);
+        plan.turn=[](unsigned ms){return ms>=LOST_MS+50000&&ms<LOST_MS+55000?0.05:0.0;};
+        NoJump nj;
+        plan.each=[&](Pipeline& q,unsigned){ nj.step(m,q); };
+        run(p,plan);
+        end[f]=p.beta_estimate(); w[f]=p.wheel_episode();
+        CHECK(p.tunnel_mode()==Pipeline::TUNNEL_END && w[f].map_rel==TUNNEL_REL_END && nj.worst<=0);
+        const double rel_s=double(w[f].map_rel_ns-w[f].start_ns)/1e9;
+        CHECK(rel_s>45.0 && rel_s<49.0 && w[f].map_s_m>520.0);
+        CHECK(angle_error(deg_of(end[f].body_heading_rad),10.0+0.25*180/3.14159265358979323846)<0.3);
+    }
+    CHECK(end[0].latitude_deg==end[1].latitude_deg && end[0].longitude_deg==end[1].longitude_deg &&
+          end[0].body_heading_rad==end[1].body_heading_rad);
+}
+static void tunnel_map_reverse_and_stop() {
+    SynthMap m; m.straight(0.0,50.0,0.0,800.0);
+    const BetaProfile profile=runtime::beta_profile_tunnel();
+    {
+        // Reverse latched while locked: FREE (the along-position runs forward only).
+        Pipeline p; init(p,true,false); CHECK(p.enable_beta(profile)); p.set_tunnel_map(&m.map);
+        Plan plan=straight(LOST_MS+8000);
+        plan.reverse.push_back(std::make_pair(LOST_MS+5080,1));
+        plan.wheel=[](unsigned ms){return ms<LOST_MS+5080?36.0:5.0;};
+        run(p,plan);
+        CHECK(p.tunnel_mode()==Pipeline::TUNNEL_FREE && p.wheel_episode().map_rel==TUNNEL_REL_REV);
+    }
+    {
+        // A 10 s stop with a gyro bias inside the tunnel: no core fault, the lock stays.
+        Pipeline p; init(p,true,false); CHECK(p.enable_beta(profile)); p.set_tunnel_map(&m.map);
+        Plan plan=straight(LOST_MS+30000);
+        plan.wheel=[](unsigned ms){return ms>=LOST_MS+3000&&ms<LOST_MS+13000?0.0:36.0;};
+        plan.yaw=[](unsigned ms){return ms>=LOST_MS+3500&&ms<LOST_MS+12500?yaw_raw(0.005):STRAIGHT;};
+        bool stopped=false;
+        plan.each=[&](Pipeline& q,unsigned ms){ if(ms==LOST_MS+9980) stopped=q.beta_estimate().stopped!=0; };
+        run(p,plan);
+        CHECK(stopped && p.beta_core_failure()==MX5_DR_OK && p.beta_seeded());
+        CHECK(p.tunnel_mode()==Pipeline::TUNNEL_MAP && p.wheel_episode().map_rel==TUNNEL_REL_NONE);
+        CHECK(angle_error(deg_of(p.beta_estimate().body_heading_rad),0.0)<0.2);
+    }
+}
+// No lock: identical outputs to no map at every step.
+static void tunnel_map_no_lock_is_identical(const SynthMap& m,const char* what) {
+    const BetaProfile profile=runtime::beta_profile_tunnel();
+    std::vector<BetaModelInput> in[2]; WheelEpisode w[2];
+    for(unsigned k=0;k<2;++k) {
+        Pipeline p; init(p,true,false); CHECK(p.enable_beta(profile));
+        if(k) p.set_tunnel_map(&m.map);
+        Plan plan=straight(LOST_MS+20000);
+        plan.turn=[](unsigned ms){return ms>=LOST_MS+5000?0.02:0.0;};
+        plan.each=[&](Pipeline& q,unsigned ms){ in[k].push_back(q.model_publication(T(ms))); CHECK(q.tunnel_mode()==Pipeline::TUNNEL_OFF); };
+        run(p,plan);
+        w[k]=p.wheel_episode();
+    }
+    CHECK(in[0].size()==in[1].size());
+    for(size_t i=0;i<in[0].size();++i) {
+        const BetaModelInput& a=in[0][i]; const BetaModelInput& b=in[1][i];
+        CHECK(a.result==b.result && !std::memcmp(&a.snapshot,&b.snapshot,sizeof a.snapshot) &&
+              a.rotation_rad==b.rotation_rad && a.rotation_budget_m==b.rotation_budget_m &&
+              a.heading_budget_rad==b.heading_budget_rad && a.query_mono_ns==b.query_mono_ns);
+    }
+    CHECK(!std::memcmp(&w[0],&w[1],sizeof w[0]) && !w[1].map);
+    std::printf("tunnel map: %s, no lock, %zu publications identical\n",what,in[0].size());
+}
+static void tunnel_map_no_match_cases() {
+    {   // 499 m: shorter than TUNNEL_MAP_MIN_LENGTH_M.
+        SynthMap m; m.straight(0.0,50.0,0.0,499.0); tunnel_map_no_lock_is_identical(m,"499 m chain");
+    }
+    {   // Two parallel same-direction chains 8 m apart: ambiguous.
+        SynthMap m; m.straight(0.0,50.0,-4.0,800.0); m.straight(0.0,50.0,4.0,800.0);
+        tunnel_map_no_lock_is_identical(m,"two parallel chains");
+    }
+    {   // Opposite direction, too far sideways, too far along.
+        SynthMap m; m.straight(180.0,500.0,0.0,800.0); m.straight(0.0,50.0,16.0,800.0); m.straight(0.0,160.0,0.0,800.0);
+        tunnel_map_no_lock_is_identical(m,"gates");
+    }
+    {   // A matching chain is only accepted with an entry fix >= 5 km/h (the
+        // slow plans' anchor is about 50 m along the chain).
+        SynthMap m;
+        m.straight(0.0,50.0-(fix(ANCHOR_MS,1,5.0).lat-m.lat0)*m.mlat,0.0,800.0);
+        Pipeline p; init(p,true,false); CHECK(p.enable_beta(runtime::beta_profile_tunnel())); p.set_tunnel_map(&m.map);
+        Plan plan=straight(LOST_MS+1000,4.5);
+        plan.wheel=[](unsigned){return 4.5;};
+        run(p,plan);
+        CHECK(p.beta_seeded() && p.tunnel_mode()==Pipeline::TUNNEL_OFF);
+        Pipeline q; init(q,true,false); CHECK(q.enable_beta(runtime::beta_profile_tunnel())); q.set_tunnel_map(&m.map);
+        Plan slow=straight(LOST_MS+1000,5.5);
+        slow.wheel=[](unsigned){return 5.5;};
+        run(q,slow);
+        CHECK(q.beta_seeded() && q.tunnel_mode()==Pipeline::TUNNEL_MAP);
+    }
+}
+static void tunnel_map_episodes() {
+    SynthMap m; m.straight(0.0,58.0,0.0,600.0);
+    const BetaProfile profile=runtime::beta_profile_tunnel();
+    {
+        // Three return fixes re-seed; the second loss locks afresh.
+        Pipeline p; init(p,true,false); CHECK(p.enable_beta(profile)); p.set_tunnel_map(&m.map);
+        Plan plan=straight(ANCHOR_MS+9000);
+        for(unsigned ms=12620;ms<=14620;ms+=1000) plan.fixes.push_back(fix(ms,1,36,0));
+        plan.fixes.push_back(fix(15620,0,36,0));
+        bool first=false,between=true;
+        plan.each=[&](Pipeline& q,unsigned ms){
+            if(ms==LOST_MS+480) first=q.tunnel_mode()==Pipeline::TUNNEL_MAP;
+            if(ms>=12800&&ms<15700&&q.tunnel_mode()!=Pipeline::TUNNEL_OFF) between=false;
+        };
+        run(p,plan);
+        CHECK(first && between && p.tunnel_mode()==Pipeline::TUNNEL_MAP && p.wheel_episode().start_ns==T(15620));
+    }
+    {
+        // Mode 3 inside the outage clears the lock; the later loss does not
+        // re-lock (the core is unseeded until a new fix).
+        Pipeline p; init(p,true,false); CHECK(p.enable_beta(profile)); p.set_tunnel_map(&m.map);
+        Plan plan=straight(ANCHOR_MS+2500);
+        plan.fixes.push_back(fix(LOST_MS+200,3,36,0));
+        plan.fixes.push_back(fix(LOST_MS+600,0,36,0));
+        bool after3=true,later=true;
+        plan.each=[&](Pipeline& q,unsigned ms){
+            if(ms==LOST_MS+480) after3=q.tunnel_mode()!=Pipeline::TUNNEL_OFF;
+            if(ms==LOST_MS+1380) later=q.tunnel_mode()!=Pipeline::TUNNEL_OFF;
+        };
+        run(p,plan);
+        CHECK(!after3 && !later);
+    }
+    {
+        // GPS return, cadence fence: the lock ends, the record stays.
+        Pipeline p; init(p,true,false); CHECK(p.enable_beta(profile)); p.set_tunnel_map(&m.map);
+        Plan plan=straight(ANCHOR_MS+2000);
+        run(p,plan);
+        CHECK(p.tunnel_mode()==Pipeline::TUNNEL_MAP);
+        p.fence_beta();
+        CHECK(p.tunnel_mode()==Pipeline::TUNNEL_OFF && p.wheel_episode().map);
+        Pipeline q; init(q,true,false); CHECK(q.enable_beta(profile)); q.set_tunnel_map(&m.map);
+        plan.fixes.push_back(fix(LOST_MS+1500,1,36,0));
+        run(q,plan);
+        CHECK(q.tunnel_mode()==Pipeline::TUNNEL_OFF && q.wheel_episode().map);
+    }
+}
+// Fix-age gate: measured from the newest valid fix before the loss, accepted
+// by the BETA gate or not (the evaluator's GATE_MAX_AGE_S). The anchor (the
+// last accepted fix) gives the position, course and catch-up.
+static void tunnel_map_fix_age_from_the_last_valid_fix() {
+    SynthMap m; m.straight(0.0,50.0,0.0,800.0);
+    const BetaProfile profile=runtime::beta_profile_tunnel();
+    struct Case { bool degraded; unsigned lost; bool lock; };
+    // degraded: the 11410 fix is valid but HDOP 6 (not accepted: the anchor
+    // stays at 10410). Without it the newest valid fix is 10410.
+    const Case cases[]={{true,12460,true},{false,12460,false},{false,12400,true}};
+    for(unsigned c=0;c<3;++c) {
+        Pipeline p; init(p,true,false); CHECK(p.enable_beta(profile)); p.set_tunnel_map(&m.map);
+        Plan plan; plan.end_ms=cases[c].lost+1000; plan.boot_reverse();
+        for(unsigned ms=410;ms<=10410;ms+=1000) plan.fixes.push_back(fix(ms,1,36));
+        if(cases[c].degraded) { Fix d=fix(11410,1,36); d.hdop=6.0; plan.fixes.push_back(d); }
+        plan.fixes.push_back(fix(cases[c].lost,0,36));
+        double anchor_age=-1; bool seeded=false;
+        plan.each=[&](Pipeline& q,unsigned ms){
+            if(ms+100>cases[c].lost&&ms<=cases[c].lost) {   // the tick before the loss is drained
+                seeded=q.beta_seeded(); anchor_age=double(T(cases[c].lost)-q.beta_estimate().frontier_ns)/1e9+q.beta_estimate().elapsed_s;
+            }
+        };
+        run(p,plan);
+        std::printf("tunnel map fix age case %u: anchor %.2f s old at the loss, lock %d\n",c,anchor_age,p.tunnel_mode());
+        CHECK(seeded && anchor_age>1.95 && anchor_age<2.1);
+        CHECK((p.tunnel_mode()==Pipeline::TUNNEL_MAP)==cases[c].lock);
+        if(cases[c].lock) CHECK(p.wheel_episode().map && std::fabs(p.wheel_episode().map_len_m-800.0)<0.5);
+    }
+}
 int main() {
     beta_location_bearing_normalised();
     tunnel_zero_wheel_yaw_holds_heading();
@@ -2656,6 +3003,15 @@ int main() {
     wheel_rate_fallback_conditions();
     eps_learner_converges_and_falls_back();
     gyro_shadow_never_changes_the_output();
+    tunnel_map_straight_offset_and_records();
+    tunnel_map_curve_with_sensor_bias(50.0);
+    tunnel_map_curve_with_sensor_bias(10.0);
+    tunnel_map_yaw_release_follows_the_sensor();
+    tunnel_map_chain_end_and_fork();
+    tunnel_map_reverse_and_stop();
+    tunnel_map_no_match_cases();
+    tunnel_map_episodes();
+    tunnel_map_fix_age_from_the_last_valid_fix();
     std::printf("beta tests passed (%u checks)\n",checks);
     return 0;
 }

@@ -109,7 +109,20 @@ struct WheelEpisode {
     uint32_t wheel_steps, gyro_steps;
     double eps;                 // eps in use at the last wheel interval
     bool eps_learned;
+    // Tunnel centreline steering (validation/TUNNEL_MAP_STEER_2026-11-14.md),
+    // set only when a chain was locked in this outage (map). wheel_heading_rad
+    // then stays the sensor-only heading (the parallel sensor heading), not
+    // the steered core. map_s_m is the along-position at end_ns; the two
+    // positions are the steered core and the sensor-only shadow at end_ns
+    // (sens_ok: the shadow integrated every interval).
+    bool map, sens_ok;
+    uint8_t map_rel;            // TunnelRelease
+    uint64_t map_rel_ns;        // interval end at the release (0: none)
+    double map_len_m, map_s_m, map_dev_deg;
+    double core_lat, core_lon, core_heading_rad;
+    double sens_lat, sens_lon;
 };
+enum TunnelRelease { TUNNEL_REL_NONE=0, TUNNEL_REL_YAW=1, TUNNEL_REL_END=2, TUNNEL_REL_REV=3 };
 
 } }
 #endif

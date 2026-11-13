@@ -118,6 +118,38 @@ class DriveRows(unittest.TestCase):
         for row in (dict(f, d=f["d"][:14]), dict(e, wheel_steps=None), dict(e, gyro_dbrg="x")):
             self.assertIn("malformed_drive_row", codes(consume([boot(), row])), row)
 
+    def test_tunnel_map_keys(self):
+        # Tunnel centreline steering (validation/TUNNEL_MAP_STEER_2026-11-14.md):
+        # optional keys on schema 2 exit_jump rows of a locked outage.
+        base = dict(exit_jump(1, 165000), schema=2, wheel_brg=92.0, gyro_brg=80.0, wheel_dbrg=3.0, gyro_dbrg=15.0,
+                    wheel_steps=55, gyro_steps=5)
+        m1 = dict(base, map=1, map_len=812, map_s=640.3, map_rel="yaw", map_rel_ms=12300, map_dev=23.4,
+                  sens_jump_m=75.0, sens_cross_m=-70.1, jump_m=12.0)
+        m2 = dict(base, ep=2, fix_ms=265000, map=1, map_len=1500, map_s=1510.2, map_rel="end", map_rel_ms=90000,
+                  map_dev=3.1, sens_jump_m=None, sens_cross_m=None, jump_m=20.0)
+        m3 = dict(base, ep=3, fix_ms=365000, map=1, map_len=900, map_s=400.0, map_rel="none", map_rel_ms=0,
+                  map_dev=1.0, sens_jump_m=105.0, sens_cross_m=100.0, jump_m=16.0)
+        plain = dict(base, ep=4, fix_ms=465000)
+        report = consume([boot(), m1, m2, m3, plain])
+        self.assertNotIn("malformed_drive_row", codes(report))
+        d = report["drive_data"]
+        self.assertEqual(d["summary"]["map"], dict(exits=3, releases=dict(yaw=1, end=1, none=1),
+                                                   jump_m=dict(n=3, median=16.0, max=20.0),
+                                                   sens_jump_m=dict(n=2, median=90.0, max=105.0)))
+        self.assertEqual((d["exits"][0]["map_rel"], d["exits"][0]["sens_jump_m"]), ("yaw", 75.0))
+        self.assertNotIn("map", d["exits"][3])
+        text = io.StringIO()
+        with contextlib.redirect_stdout(text):
+            audit.print_drive_data(d)
+        self.assertIn("tunnel map: 3 of 4 exits steered by the map; releases end 1, none 1, yaw 1; "
+                      "jump median 16.0 max 20.0 m (n 3); sensor-only jump median 90.0 max 105.0 m (n 2)",
+                      text.getvalue())
+        for row in (dict(m1, map=2), dict(m1, map=True), dict(m1, map_rel="other"), dict(m1, map_rel_ms=-1),
+                    dict(m1, sens_jump_m="x"), dict(m1, map_rel_ms=None)):
+            self.assertIn("malformed_drive_row", codes(consume([boot(), row])), row)
+        # No mapped exit: no map summary at all.
+        self.assertNotIn("map", consume([boot(), plain])["drive_data"]["summary"])
+
     def test_malformed_rows(self):
         bad = [dict(fix1(1000), d=[1, 1, 2]), dict(fix1(1000), d=[1000, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
                dict(fix1(1000), d=[1000, 1, 0, 0, 0, 360000000, 0, 0, 0, 0, 0, 0, 0]),

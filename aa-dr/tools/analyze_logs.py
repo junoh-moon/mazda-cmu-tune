@@ -4547,6 +4547,10 @@ FIX1_FIELDS_V107 = FIX1_FIELDS + ("front_diff", "rear_diff")
 EXIT_V107_NUMBERS = ("wheel_brg", "gyro_brg", "wheel_dbrg", "gyro_dbrg")
 EXIT_NUMBERS = ("along_m", "cross_m", "sent_brg", "fix_brg", "dbrg", "sent_kmh", "fix_kmh", "sent_acc", "fix_acc",
                 "honest", "r2_kmh")
+# Tunnel centreline steering (validation/TUNNEL_MAP_STEER_2026-11-14.md):
+# optional exit_jump keys, present only when a chain was locked in the outage.
+EXIT_MAP_RELEASES = ("none", "yaw", "end", "rev")
+EXIT_MAP_NUMBERS = ("map_len", "map_s", "map_dev", "sens_jump_m", "sens_cross_m")
 DROP_COUNTS = ("fix1", "exit_jump", "yaw_learn", "rec_drop", "fix1_rate", "exit_rate", "lost_rate")
 DROP_REASONS = ("journal", "no_writer", "lag", "queue")
 EXIT_FLAGS = ("r1", "r1_acc", "r1_dt", "r1_dist", "r1_speed", "r2")
@@ -4573,6 +4577,11 @@ def drive_row_valid(row):
                                        bounded_int(row.get("wheel_steps"), 0, 2**32-1) and
                                        bounded_int(row.get("gyro_steps"), 0, 2**32-1)):
             return False
+        if "map" in row and not (row["map"] == 1 and type(row["map"]) is int and
+                                 row.get("map_rel") in EXIT_MAP_RELEASES and
+                                 bounded_int(row.get("map_rel_ms"), 0, 2**63-1) and
+                                 all(_num_or_none(row.get(k)) for k in EXIT_MAP_NUMBERS)):
+            return False
         return (all(bounded_int(row.get(k), 0, 2**63-1)
                     for k in ("ep", "fix_ms", "lost_ms", "reps", "rep_ms", "stock", "stock_after", "sent_ms")) and
                 _int_or_none(row.get("fix_send_ms"), 0, 2**63-1) and bounded_int(row.get("sent_choice"), 0, 255) and
@@ -4590,6 +4599,14 @@ def drive_row_valid(row):
         return (all(bounded_int(row.get(k), 0, 2**63-1) for k in DROP_COUNTS) and isinstance(why, dict) and
                 sorted(why) == sorted(DROP_REASONS) and all(bounded_int(why[k], 0, 2**63-1) for k in DROP_REASONS))
     return False
+
+
+def _median_max(values):
+    if not values:
+        return None
+    v = sorted(values)
+    mid = len(v) // 2
+    return dict(n=len(v), median=round(v[mid] if len(v) % 2 else (v[mid - 1] + v[mid]) / 2.0, 1), max=v[-1])
 
 
 def drive_report(rows):
@@ -4626,7 +4643,9 @@ def drive_report(rows):
                           r1=r["r1"], r1_parts=[r["r1_acc"], r["r1_dt"], r["r1_dist"], r["r1_speed"]],
                           r2=r["r2"], r2_kmh=r["r2_kmh"],
                           **({k: r[k] for k in EXIT_V107_NUMBERS + ("wheel_steps", "gyro_steps")}
-                             if r["schema"] == 2 else {})))
+                             if r["schema"] == 2 else {}),
+                          **({k: r[k] for k in ("map", "map_rel", "map_rel_ms") + EXIT_MAP_NUMBERS}
+                             if "map" in r else {})))
     learn = []
     for session, r in rows:
         if r["kind"] != "yaw_learn":
@@ -4652,6 +4671,14 @@ def drive_report(rows):
                    lower_bound=("record-only diagnostic rows, refused while the journal writer is behind or absent "
                                 "(counted in rec_drop, itself droppable), every kind rate-limited; persistent profile "
                                 "only"))
+    # Tunnel centreline steering: only when an exit used the map (reports of
+    # logs without such rows stay as they were).
+    mapped = [e for e in exits if e.get("map")]
+    if mapped:
+        summary["map"] = dict(exits=len(mapped), releases=dict(Counter(e["map_rel"] for e in mapped)),
+                              jump_m=_median_max([e["jump_m"] for e in mapped]),
+                              sens_jump_m=_median_max([e["sens_jump_m"] for e in mapped
+                                                       if e["sens_jump_m"] is not None]))
     return dict(summary=summary, fix1_sessions={str(k): v for k, v in sorted(sessions.items())}, exits=exits,
                 learn=learn, scope="record_only_not_product_decisions")
 
@@ -4849,6 +4876,12 @@ def print_drive_data(drive, limit=40):
                f(e["dt_send_ms"], "%.0f"), e["jump_m"], f(e["along_m"]), f(e["cross_m"]),
                f(e["dbrg"]), f(e["reported_acc"]), f(e["fix_acc"]), f(e["honest"]), e["r1"],
                "".join("1" if p else "0" for p in e["r1_parts"]), e["r2"], f(e["r2_kmh"])))
+    m = summary.get("map")
+    if m and m["exits"]:
+        f = lambda s: "-" if s is None else "median %.1f max %.1f m (n %d)" % (s["median"], s["max"], s["n"])
+        print("   tunnel map: %d of %d exits steered by the map; releases %s; jump %s; sensor-only jump %s" %
+              (m["exits"], summary["exits"], ", ".join("%s %d" % kv for kv in sorted(m["releases"].items())),
+               f(m["jump_m"]), f(m["sens_jump_m"])))
     if drive["exits"]:
         print("   (reported acc: the accuracy in the last LOCATION sent, authoritative; honest: the BETA honest "
               "budget the worker read with the last replacement, possibly one tick newer; dt by hook receive time, "

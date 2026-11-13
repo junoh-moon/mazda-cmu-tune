@@ -212,6 +212,43 @@ static void exit_jump_row() {
     puts("drive rows: exit_jump at the first stock fix after a replacement episode, paired and unpaired, passed");
 }
 
+// Tunnel centreline steering (validation/TUNNEL_MAP_STEER_2026-11-14.md):
+// a locked outage adds the optional map keys; wheel_brg is the sensor-only
+// heading the pipeline hands over; the sensor-only jump moves the last sent
+// LOCATION by the shadow's offset from the steered core.
+static void exit_jump_map_keys() {
+    for(unsigned c=0;c<3;++c) {
+        out.clear();gate_open=true;
+        Drive e;
+        for(unsigned k=0;k<3;++k) { e.fix();e.motion(1.0); }
+        const double lat0=e.lat,lon0=e.lon,east30=30.0/(M_PER_DEG*cos(lat0*PI/180.0));
+        N::WheelEpisode w;memset(&w,0,sizeof w);
+        w.start_ns=e.t;w.end_ns=e.t+3*SEC;w.shadow_ok=true;w.active=true;
+        w.wheel_heading_rad=100.0*PI/180.0;w.gyro_heading_rad=80.0*PI/180.0;w.wheel_steps=30;w.gyro_steps=2;
+        w.map=true;w.sens_ok=c!=1;w.map_len_m=812.4;w.map_s_m=640.3;w.map_dev_deg=c==2?0.0:23.4;
+        w.map_rel=uint8_t(c==2?N::TUNNEL_REL_NONE:N::TUNNEL_REL_YAW);w.map_rel_ns=c==2?0:e.t+12300*MS;
+        // The steered core ends 2 km away from what was sent (only the offset
+        // counts); the sensor-only shadow 30 m east of it, heading 8 deg more.
+        w.core_lat=lat0+0.02;w.core_lon=lon0;w.core_heading_rad=92.0*PI/180.0;
+        w.sens_lat=w.core_lat;w.sens_lon=w.core_lon+east30;
+        e.honest=20;
+        for(unsigned k=0;k<3;++k) { e.log.set_wheel_episode(w);e.lost(lat0,lon0,92.0,10.0,20000);e.motion(1.0); }
+        w.active=false;e.log.set_wheel_episode(w);
+        e.lat=lat0;e.lon=lon0+east30;e.heading=95.0;e.fix();
+        const std::vector<std::string> x=rows("exit_jump");
+        assert(x.size()==1);
+        const std::string& r=x[0];
+        assert(has(r,"\"wheel_brg\":100.0,\"gyro_brg\":80.0,\"wheel_dbrg\":-5.0,\"gyro_dbrg\":15.0,\"wheel_steps\":30,\"gyro_steps\":2,\"map\":1,"));
+        assert(has(r,"\"map_len\":812,\"map_s\":640.3,") && r[r.size()-1]=='}');
+        assert(fabs(field(r,"jump_m")-30.0)<0.2);
+        if(c==0) assert(has(r,"\"map_rel\":\"yaw\",\"map_rel_ms\":12300,\"map_dev\":23.4,\"sens_jump_m\":") &&
+                        field(r,"sens_jump_m")<0.2 && fabs(field(r,"sens_cross_m"))<0.2);
+        if(c==1) assert(has(r,"\"sens_jump_m\":null,\"sens_cross_m\":null}"));
+        if(c==2) assert(has(r,"\"map_rel\":\"none\",\"map_rel_ms\":0,\"map_dev\":0.0,"));
+    }
+    puts("drive rows: exit_jump optional map keys and the sensor-only jump passed");
+}
+
 // The 111 s tunnel case: BETA withdrew after 3 replacements, the stock
 // LOCATION kept going out with the frozen entry coordinates; the phone last
 // received one of those, so the jump and dt are measured from it.
@@ -469,11 +506,16 @@ static void sizes() {
     d.yaw_mean=0.2;d.fd=15000;d.rd=-15000;    // v1.0.7: large difference sums (raw stays in u16)
     d.motion(30.0);d.fix();   // 116 days of uptime, a yaw rail and a 30 s window
     N::WheelEpisode w;memset(&w,0,sizeof w);w.start_ns=d.t;w.shadow_ok=true;w.wheel_heading_rad=-1e-9;
-    w.gyro_heading_rad=6.2831;w.wheel_steps=w.gyro_steps=4294967295U;d.log.set_wheel_episode(w);
+    w.gyro_heading_rad=6.2831;w.wheel_steps=w.gyro_steps=4294967295U;
+    // Tunnel steering keys at their widest (num() limits, the longest reason).
+    w.map=true;w.sens_ok=true;w.map_rel=N::TUNNEL_REL_YAW;w.map_rel_ns=UINT64_MAX;w.map_len_m=999999999999.0;
+    w.map_s_m=-999999999999.0;w.map_dev_deg=999999999999.0;w.core_lat=-89.9999999;w.core_lon=-179.9999999;
+    w.sens_lat=89.9999999;w.sens_lon=179.9999999;w.core_heading_rad=3.0;d.log.set_wheel_episode(w);
     d.lost(89.9999999,179.9999999,359.999999,999.0,4000000000U);d.motion(0.1);
     d.fix(4000000000U);d.motion(2.0);
     const std::vector<std::string> e=rows("exit_jump"),f=rows("fix1");
-    assert(e.size()==1 && f.size()==2 && e[0][e[0].size()-1]=='}' && f[0][f[0].size()-1]=='}');
+    assert(e.size()==1 && f.size()==2 && e[0][e[0].size()-1]=='}' && f[0][f[0].size()-1]=='}' &&
+           has(e[0],"\"map\":1,") && has(e[0],"\"sens_cross_m\":"));
     for(size_t i=0;i<f.size();++i)assert(f[i].size()+1<=DriveRecordLog::max_row_bytes(DriveRecordLog::FIX1));
     for(size_t i=0;i<out.size();++i)
         if(starts(out[i],"{\"kind\":\"yaw_learn\""))assert(out[i].size()+1<=DriveRecordLog::max_row_bytes(DriveRecordLog::LEARN));
@@ -515,13 +557,15 @@ static void flapping_budget() {
     fflush(stdout);
     assert(n[1]<=63 && n[2]<=63+61 && n[1]+exit_rate==1799 && lost_rate>=1700);
     // v1.0.7: the wider fix1 (172 B) and exit_jump (660 B) rows raise the
-    // bound from 576 KB/h to 729 KB/h (validation/WHEEL_HEADING_V107_2026-11-08.md).
+    // bound from 576 KB/h to 729 KB/h (validation/WHEEL_HEADING_V107_2026-11-08.md);
+    // the tunnel steering keys (exit_jump 850 B) to 741 KB/h.
     assert(bytes<=worst && worst<750000.0);
 }
 
 int main() {
     jump_rules();
     exit_jump_row();
+    exit_jump_map_keys();
     exit_after_withdrawal();
     fix1_rows();
     yaw_learn_rows();

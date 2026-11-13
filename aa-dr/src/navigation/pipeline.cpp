@@ -52,8 +52,10 @@ Pipeline::Pipeline() : size_(0), watermark_(0), raw_epoch_(0),
     beta_streak_(false), beta_streak_mono_(0), beta_streak_utc_(0),
     reverse_exit_seen_(false), beta_reverse_suspect_(false), reverse_any_seen_(false),
     keep_latch_on_reset_(false), last_latch_clear_(LATCH_CLEAR_RESET), beta_reverse_fast_since_(0),
-    beta_record_seq_(0), beta_yaw_size_(0), beta_yaw_next_(0) {
+    beta_record_seq_(0), beta_yaw_size_(0), beta_yaw_next_(0), tunnel_map_(0),
+    tunnel_fix_ns_(0), tunnel_fix_utc_(0) {
     std::memset(beta_records_,0,sizeof beta_records_);
+    std::memset(&tunnel_,0,sizeof tunnel_); std::memset(&sensor_core_,0,sizeof sensor_core_);
     std::memset(&g3_,0,sizeof g3_); g3_.first_move_reverse=-1;
     std::memset(&shadow_core_,0,sizeof shadow_core_); std::memset(&wheel_ep_,0,sizeof wheel_ep_);
     std::memset(latch_clears_,0,sizeof latch_clears_);
@@ -972,6 +974,8 @@ void Pipeline::reset_beta(mx5_dr_context x) {
     beta_fix_ns_=0; beta_fix_agrees_=false;
     af_count_=0; af_last_ns_=0;  // rule F run (the assumption itself stays like the latch)
     wheel_ep_.active=false;      // v1.0.7: the outage record stays, its integration ends
+    tunnel_.mode=TUNNEL_OFF;     // the lock ends with the outage (its record stays)
+    tunnel_fix_ns_=tunnel_fix_utc_=0;
     end_assumed_origin(false);   // the seed is gone (unconfirmed: G3 taint ends)
     if (!beta_enabled_) return;
     const mx5_dr_config c=runtime::beta_core_config(beta_);
@@ -987,6 +991,9 @@ mx5_dr_result Pipeline::beta_control(mx5_dr_control_kind kind) {
         beta_core_result_=MX5_DR_E_SEQUENCE; return beta_core_result_;
     }
     ++x.generation; ++beta_position_seq_;
+    // Any control but the outage start ends a tunnel lock (GPS return,
+    // native position, disable).
+    if (kind!=MX5_DR_GAP) tunnel_.mode=TUNNEL_OFF;
     beta_core_result_=mx5_dr_control(&beta_core_,kind,x,beta_position_seq_);
     return beta_core_result_;
 }
@@ -1027,6 +1034,15 @@ void Pipeline::beta_step(const mx5_dr_interval& base,double rate) {
     }
     if (beta_core_.have_interval)
         b.received_ns=max64(b.received_ns,beta_core_.last_interval.received_ns);
+    // The sensor rate (wheel or gyro) this interval would integrate without a
+    // map. Tunnel centreline steering (validation/TUNNEL_MAP_STEER_2026-11-14.md)
+    // only replaces the rate the BETA core integrates; budgets and records
+    // keep the sensor rate.
+    const double sensor_rate=b.yaw_rad_s;
+    if (tunnel_.mode!=TUNNEL_OFF) {
+        if (outage) b.yaw_rad_s=tunnel_steer(b,sensor_rate);
+        else tunnel_.mode=TUNNEL_OFF;
+    }
     beta_core_result_=mx5_dr_step(&beta_core_,&b);
     if (outage) {
         if (wheel) ++wheel_ep_.wheel_steps; else ++wheel_ep_.gyro_steps;
@@ -1039,12 +1055,25 @@ void Pipeline::beta_step(const mx5_dr_interval& base,double rate) {
         }
         if (beta_core_result_==MX5_DR_OK) {
             wheel_ep_.wheel_heading_rad=beta_core_.estimate.body_heading_rad; wheel_ep_.end_ns=b.end_ns;
+            if (wheel_ep_.map) {
+                // The record keeps the sensor-only heading; the steered
+                // core and the sensor-only shadow positions at the same end.
+                const mx5_dr_snapshot& e=beta_core_.estimate;
+                wheel_ep_.wheel_heading_rad=tunnel_.sens_heading_rad;
+                wheel_ep_.core_lat=e.latitude_deg; wheel_ep_.core_lon=e.longitude_deg;
+                wheel_ep_.core_heading_rad=e.body_heading_rad;
+                wheel_ep_.map_s_m=tunnel_.s_anchor+e.distance_m;
+                if (wheel_ep_.sens_ok) {
+                    wheel_ep_.sens_lat=sensor_core_.estimate.latitude_deg;
+                    wheel_ep_.sens_lon=sensor_core_.estimate.longitude_deg;
+                }
+            }
         }
     }
-    if (beta_core_result_!=MX5_DR_OK) beta_core_failure_=beta_core_result_;
+    if (beta_core_result_!=MX5_DR_OK) { beta_core_failure_=beta_core_result_; tunnel_.mode=TUNNEL_OFF; }
     if (beta_core_result_==MX5_DR_OK) {
         const double dt=double(b.end_ns-b.start_ns)/1e9;
-        beta_rotation_rad_+=std::fabs(b.yaw_rad_s)*dt;
+        beta_rotation_rad_+=std::fabs(sensor_rate)*dt;
         // 3.3: the rotation part of hb(tau) in the position budget. R at the
         // interval end bounds R(tau) inside it (R only grows).
         beta_rotation_budget_m_+=b.speed_mps*beta_.rotation_budget_per_rad*beta_rotation_rad_*dt;
@@ -1495,6 +1524,124 @@ void Pipeline::beta_assume_forward(const adapter::Observation& o) {
     for (unsigned k=0;k<3;++k) assumption_.fixes[k]=af_run_[k];
     af_count_=0;
 }
+// ---- Tunnel centreline steering (validation/TUNNEL_MAP_STEER_2026-11-14.md)
+// Lock once per outage, at the GPS-loss transition: the last accepted fix
+// (the BETA core's anchor) must match exactly one chain with the evaluator's
+// entry gates (tunnel_map.h). No match leaves the ordinary BETA DR untouched.
+void Pipeline::tunnel_lock(const adapter::Observation& o) {
+    tunnel_.mode=TUNNEL_OFF;
+    if (!tunnel_map_||!beta_core_.seeded||!beta_fix_ns_) return;
+    const mx5_dr_anchor& a=beta_core_.anchor;
+    if (!finite(a.latitude_deg)||!finite(a.longitude_deg)||!finite(a.body_heading_rad)) return;
+    // Entry speed provenance: the evaluator uses the pre-loss fix speed. Use
+    // the last observation's GPS speed only when it is the accepted fix that
+    // seeded the core (beta_fix_ns_); otherwise the core's (wheel) speed. A
+    // gate-rejected fix must not lend its speed to a different anchor.
+    double speed_kmh=beta_core_.estimate.speed_mps*3.6;
+    if (beta_have_prev_&&beta_prev_.mono_ns==beta_fix_ns_&&finite(beta_prev_.position.velocity_kmh))
+        speed_kmh=beta_prev_.position.velocity_kmh;
+    // Fix age: from the newest valid fix before the loss, accepted by the
+    // BETA gate or not (the evaluator's GATE_MAX_AGE_S on its pre-loss fix);
+    // the fix just before a portal is often degraded and not accepted, which
+    // leaves the anchor about 2 s old. Position, course and catch-up stay the
+    // anchor's.
+    const double age_s=tunnel_fix_ns_&&o.mono_ns>=tunnel_fix_ns_?double(o.mono_ns-tunnel_fix_ns_)/1e9:-1.0;
+    TunnelMatch m;
+    if (!tunnel_map_match(tunnel_map_,a.latitude_deg,a.longitude_deg,a.body_heading_rad*180.0/PI,
+                          speed_kmh,age_s,&m)) return;
+    // The core's distance counts from the anchor (mx5_dr_seed zeroes it), so
+    // s = s_anchor + distance also catches up the wheel distance travelled
+    // between the anchor fix and the loss transition.
+    const double d0=beta_core_.estimate.distance_m;
+    const double mlat=tunnel_map_m_per_deg_lat(a.latitude_deg),mlon=tunnel_map_m_per_deg_lon(a.latitude_deg);
+    if (!finite(d0)||d0<0||!(mlat>1.0)||!(mlon>1.0)) return;
+    tunnel_.mode=TUNNEL_MAP; tunnel_.chain=m.chain_index; tunnel_.s_anchor=m.s_m;
+    tunnel_.length_m=tunnel_map_->chains[m.chain_index].length_m;
+    tunnel_.m_lat=mlat; tunnel_.m_lon=mlon;
+    tunnel_.sens_heading_rad=beta_core_.estimate.body_heading_rad; tunnel_.sens_turn_rad=0;
+    const uint64_t t0=beta_core_.estimate.frontier_ns;
+    tunnel_.next_check_ns=add(t0,uint64_t(TUNNEL_MAP_RELEASE_CHECK_S*1e9));
+    tunnel_.samples[0].t=t0; tunnel_.samples[0].s=m.s_m+d0; tunnel_.samples[0].turn=0;
+    tunnel_.nsamples=1; tunnel_.next_sample=1;
+    // Sensor-only shadow (record only): the same core, never steered.
+    sensor_core_=beta_core_;
+    wheel_ep_.map=true; wheel_ep_.sens_ok=true; wheel_ep_.map_rel=TUNNEL_REL_NONE; wheel_ep_.map_rel_ns=0;
+    wheel_ep_.map_len_m=tunnel_.length_m; wheel_ep_.map_s_m=m.s_m+d0; wheel_ep_.map_dev_deg=0;
+    const mx5_dr_snapshot& e=beta_core_.estimate;
+    wheel_ep_.core_lat=wheel_ep_.sens_lat=e.latitude_deg; wheel_ep_.core_lon=wheel_ep_.sens_lon=e.longitude_deg;
+    wheel_ep_.core_heading_rad=e.body_heading_rad;
+}
+void Pipeline::tunnel_release(int mode,unsigned why,uint64_t at) {
+    tunnel_.mode=mode;
+    if (wheel_ep_.map_rel==TUNNEL_REL_NONE) { wheel_ep_.map_rel=uint8_t(why); wheel_ep_.map_rel_ns=at?at:1; }
+}
+// The yaw rate the BETA core integrates over interval b while locked. MAP:
+// turn the core onto the chain tangent at the interval's end (the core keeps
+// its own position, so the entry lateral offset stays); FREE: follow the
+// parallel sensor heading; END: the sensor rate from the heading it has.
+// Advances the sensor-only shadow and the 1 Hz yaw-mismatch release check.
+double Pipeline::tunnel_steer(const mx5_dr_interval& b,double sensor_rate) {
+    const double dt=double(b.end_ns-b.start_ns)/1e9;
+    if (!tunnel_map_||tunnel_.chain>=tunnel_map_->nchains||!(dt>0)) { tunnel_.mode=TUNNEL_OFF; return sensor_rate; }
+    // The parallel sensor heading: the sensor-only shadow's heading (the
+    // core's own stop rules), else the plain integral of the sensor rate.
+    double sens=tunnel_.sens_heading_rad+(b.speed_mps>0?sensor_rate*dt:0.0);
+    if (wheel_ep_.sens_ok) {
+        mx5_dr_interval v=b; v.yaw_rad_s=sensor_rate;
+        if (sensor_core_.have_interval) v.received_ns=max64(v.received_ns,sensor_core_.last_interval.received_ns);
+        if (mx5_dr_step(&sensor_core_,&v)==MX5_DR_OK) sens=sensor_core_.estimate.body_heading_rad;
+        else wheel_ep_.sens_ok=false;
+    }
+    tunnel_.sens_turn_rad+=::remainder(sens-tunnel_.sens_heading_rad,2*PI);
+    sens=std::fmod(sens,2*PI); if (sens<0) sens+=2*PI;
+    tunnel_.sens_heading_rad=sens;
+    const double d=beta_core_.estimate.distance_m+b.speed_mps*dt;
+    const double s_end=tunnel_.s_anchor+(finite(d)?d:0.0);
+    if (tunnel_.mode==TUNNEL_MAP) {
+        // Reverse: the core distance is unsigned, the along-position would
+        // run forward. Past the chain end (a fork or loop end alike): no
+        // extrapolation, the sensor rate from the last tangent.
+        if (b.reverse_active==1) tunnel_release(TUNNEL_FREE,TUNNEL_REL_REV,b.end_ns);
+        else if (s_end>tunnel_.length_m) tunnel_release(TUNNEL_END,TUNNEL_REL_END,b.end_ns);
+    }
+    double rate=sensor_rate;
+    // Stopped or zero speed: the sensor rate, exactly as without the map (the
+    // core holds the heading and budgets this rate; the stop rules see the
+    // same input).
+    const bool moving=b.speed_mps>0&&!(beta_core_.estimate.stopped&&b.speed_mps<beta_core_.config.stop_exit_mps);
+    if (moving&&(tunnel_.mode==TUNNEL_MAP||tunnel_.mode==TUNNEL_FREE)) {
+        const double target=tunnel_.mode==TUNNEL_MAP?
+            tunnel_map_tangent_deg(tunnel_map_,tunnel_.chain,s_end,tunnel_.m_lat,tunnel_.m_lon)*PI/180.0:
+            tunnel_.sens_heading_rad;
+        const double lim=beta_core_.config.physical_yaw_max_rad_s;
+        rate=::remainder(target-beta_core_.estimate.body_heading_rad,2*PI)/dt;
+        if (!finite(rate)) rate=sensor_rate;
+        if (rate>lim) rate=lim;
+        if (rate< -lim) rate=-lim;
+    }
+    // Yaw-mismatch release (tools/map_aid_eval.py run_guarded): once per
+    // second, the sensor heading change since t_w = max(t - 10 s, lock) minus
+    // the tangent change over the same along-distance.
+    if (tunnel_.mode==TUNNEL_MAP&&b.end_ns>=tunnel_.next_check_ns) {
+        tunnel_.next_check_ns=add(tunnel_.next_check_ns,uint64_t(TUNNEL_MAP_RELEASE_CHECK_S*1e9));
+        TunnelSample& n=tunnel_.samples[tunnel_.next_sample];
+        n.t=b.end_ns; n.s=s_end; n.turn=tunnel_.sens_turn_rad;
+        tunnel_.next_sample=(tunnel_.next_sample+1)%TUNNEL_SAMPLES;
+        if (tunnel_.nsamples<TUNNEL_SAMPLES) ++tunnel_.nsamples;
+        const uint64_t window=uint64_t(TUNNEL_MAP_RELEASE_WINDOW_S*1e9);
+        const TunnelSample* w=&n;
+        for (unsigned k=0;k<tunnel_.nsamples;++k) {
+            const TunnelSample& c=tunnel_.samples[k];
+            if (c.t+window>=b.end_ns&&c.t<w->t) w=&c;
+        }
+        const double tan_now=tunnel_map_tangent_deg(tunnel_map_,tunnel_.chain,s_end,tunnel_.m_lat,tunnel_.m_lon);
+        const double tan_w=tunnel_map_tangent_deg(tunnel_map_,tunnel_.chain,w->s,tunnel_.m_lat,tunnel_.m_lon);
+        const double dev=(tunnel_.sens_turn_rad-w->turn)*180.0/PI-tunnel_map_ang_deg(tan_now-tan_w);
+        if (std::fabs(dev)>wheel_ep_.map_dev_deg) wheel_ep_.map_dev_deg=std::fabs(dev);
+        if (std::fabs(dev)>TUNNEL_MAP_RELEASE_DEG) tunnel_release(TUNNEL_FREE,TUNNEL_REL_YAW,b.end_ns);
+    }
+    return rate;
+}
 void Pipeline::beta_position(const adapter::Observation& o) {
     if (!beta_enabled_||!beta_core_.configured) return;
     const int mode=o.position.mode;
@@ -1505,8 +1652,9 @@ void Pipeline::beta_position(const adapter::Observation& o) {
             p.velocity_kmh>=WheelEps::min_kmh()&&finite(p.horizontal)&&p.horizontal>0&&
             p.horizontal<=beta_.anchor_hdop_max&&!(reverse_latch_&&latch_valid_&&latch_value_==1);
         wheel_eps_.fix(o.mono_ns,p.utc_seconds,good,p.heading_deg);
+        if (valid_gps_position(o)&&p.utc_seconds!=tunnel_fix_utc_) { tunnel_fix_ns_=o.mono_ns; tunnel_fix_utc_=p.utc_seconds; }
     }
-    if (mode!=0) wheel_ep_.active=false;
+    if (mode!=0) { wheel_ep_.active=false; tunnel_.mode=TUNNEL_OFF; }
     if (mode==0||mode==3) {
         if (beta_mode_!=mode) {
             bool refuse=false;
@@ -1538,6 +1686,7 @@ void Pipeline::beta_position(const adapter::Observation& o) {
                 wheel_ep_.active=true; wheel_ep_.shadow_ok=true;
                 wheel_ep_.wheel_heading_rad=wheel_ep_.gyro_heading_rad=beta_core_.estimate.body_heading_rad;
                 wheel_ep_.eps=wheel_eps_.eps(); wheel_ep_.eps_learned=wheel_eps_.learned();
+                if (beta_.unbounded&&beta_.continuous_anchor) tunnel_lock(o);
             }
         }
         beta_mode_=mode; beta_have_prev_=false; beta_streak_=false;

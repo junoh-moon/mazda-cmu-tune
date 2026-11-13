@@ -21,6 +21,13 @@
 // independent and a crash inside the product path is reported, not hidden.
 // Recorded mode-0 callbacks (real outages) are replayed as recorded.
 //
+// --map FILE (validation/TUNNEL_MAP_STEER_2026-11-14.md): the tunnel database
+// the worker loads from <root>/tunnels-v1.bin, read the same way (a
+// tunnelmap-off marker next to FILE, or an invalid file: no map). Default: no
+// map. The report's real_outage_list gives, per recorded outage, the return
+// jump and cross-track computed like the exit_jump row, the lock, the release
+// and the sensor-only jump.
+//
 // GPS is not ground truth and receipt time is not fix time. This is offline
 // MODEL evidence only; it is not vehicle, phone or DHU validation.
 #include "adapter/adapter.h"
@@ -33,6 +40,7 @@
 #include "runtime/g3_heading.h"
 #include "runtime/g3_send.h"
 #include "runtime/motion_gap.h"
+#include "runtime/tunnel_map_switch.h"
 #include "runtime/worker_tick.h"
 #include <algorithm>
 #include <cerrno>
@@ -200,16 +208,42 @@ std::vector<std::string> journal_files(const std::string& dir, const char* prefi
     return out;
 }
 
-// Rows attributed to the latest boot row of their file. Rows before any boot
-// row are accepted only when a single boot is present.
+// Rows attributed to the latest boot row of their file. Rows before the first
+// boot row of a file continue the boot that was current at the end of the
+// next older rotation (<prefix>.N+1.jsonl, when present: a long boot spans
+// rotated files). Rows before any boot row are otherwise accepted only when a
+// single boot is present.
 struct Row { std::string boot; std::string line; };
+long rotation_index(const std::string& path) {
+    const size_t end = path.rfind(".jsonl"), dot = end == std::string::npos ? end : path.rfind('.', end - 1);
+    if (dot == std::string::npos || dot + 1 >= end) return -1;
+    char* stop = 0;
+    const long n = strtol(path.c_str() + dot + 1, &stop, 10);
+    return stop == path.c_str() + end ? n : -1;
+}
 // newest_boot (optional): the last boot row of the first (newest) file.
 std::vector<Row> read_rows(const std::vector<std::string>& files, const char* boot_kind,
                            std::vector<std::string>* boots, std::string* newest_boot = 0) {
+    // The boot current at the end of each file, oldest rotation first.
+    std::map<long, std::string> end_boot;
+    std::vector<size_t> order;
+    for (size_t i = 0; i < files.size(); ++i) order.push_back(i);
+    std::sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+        return rotation_index(files[a]) > rotation_index(files[b]); });
+    for (size_t k = 0; k < order.size(); ++k) {
+        const long n = rotation_index(files[order[k]]);
+        std::string boot = n >= 0 && end_boot.count(n + 1) ? end_boot[n + 1] : std::string();
+        std::ifstream f(files[order[k]].c_str());
+        std::string line, id;
+        while (std::getline(f, line))
+            if (!line.empty() && line[0] == '{' && kind_of(line) == boot_kind && str_field(line, "boot_id", &id)) boot = id;
+        if (n >= 0) end_boot[n] = boot;
+    }
     std::vector<Row> rows;
     for (size_t i = 0; i < files.size(); ++i) {
         std::ifstream f(files[i].c_str());
-        std::string line, boot;
+        const long n = rotation_index(files[i]);
+        std::string line, boot = n >= 0 && end_boot.count(n + 1) ? end_boot[n + 1] : std::string();
         while (std::getline(f, line)) {
             if (line.empty() || line[0] != '{') continue;
             if (kind_of(line) == boot_kind && str_field(line, "boot_id", &boot)) {
@@ -485,6 +519,7 @@ struct Options {
     // fed like the runtime's PersistentLog. Every other output is the same
     // with or without it.
     std::string record_out;
+    std::string map_file;   // --map FILE (default: no map)
     bool stopped_rule_set() const {
         return !std::isnan(stopped_accuracy_m) || !std::isnan(stopped_honest_max_m) || !std::isnan(crawl_speed_mps);
     }
@@ -546,6 +581,10 @@ struct SendRecord {
     int32_t mode, choice, reason, result;
     bool synthetic, one_call;
     uint8_t original[48], outgoing[48];
+    // The POSITION of this call and the pipeline's newest outage when it
+    // came (real_outage_list).
+    double lat, lon, heading, kmh;
+    N::WheelEpisode episode;
 };
 std::vector<SendRecord> sends;
 
@@ -580,6 +619,8 @@ void oem_call(const Fix& f, bool synthetic, uint64_t t, const uint8_t* original_
         memcpy(r.original, original, 48);
         memcpy(r.outgoing, fake_sent_valid ? fake_sent : original, 48);
         r.choice = -1; r.reason = -1;
+        r.lat = f.lat; r.lon = f.lon; r.heading = f.heading; r.kmh = f.kmh;
+        r.episode = nav.wheel_episode();
         for (size_t i = before; i < pending.size(); ++i)
             if (pending[i].kind == A::Observation::SEND) {
                 r.choice = int32_t(pending[i].choice); r.reason = int32_t(pending[i].reason);
@@ -1314,6 +1355,7 @@ void usage() {
         "                   [--assume-forward on|off] [--seed-report] [--reverse-fence feed|runtime]\n"
         "                   [--acc-cap on|off]\n"
         "                   [--yaw-rail on|off] [--heading-trace FROM:TO:FILE] [--record-out FILE]\n"
+        "                   [--map tunnels-v1.bin]\n"
         "Times are journal monotonic seconds. Without --t0/--sweep only recorded\n"
         "(real) outages are replayed.\n");
     exit(2);
@@ -1416,6 +1458,7 @@ int main(int argc, char** argv) {
             opt.acc_cap_off = v == "off";
         }
         else if (a == "--record-out" && more) opt.record_out = argv[++i];
+        else if (a == "--map" && more) opt.map_file = argv[++i];
         else if (a == "--check") opt.check = true;
         else if (a == "--real-only") opt.real_only = true;
         else usage();
@@ -1450,6 +1493,15 @@ int main(int argc, char** argv) {
     const uint64_t start = std::min(in.raws.front().t, in.calls.front().t);
     const uint64_t first_tick = (start / TICK_NS) * TICK_NS;
     if (!start_product(first_tick)) { fprintf(stderr, "replay_beta: product start failed\n"); return 2; }
+    // --map: runtime.cpp's worker-start load (marker next to the file).
+    N::TunnelMap* tunnel_map = 0;
+    if (!opt.map_file.empty()) {
+        const size_t slash = opt.map_file.rfind('/');
+        const std::string root = slash == std::string::npos ? "." : opt.map_file.substr(0, slash ? slash : 1);
+        if (!R::tunnel_map_off_marker(root.c_str())) tunnel_map = N::tunnel_map_load(opt.map_file.c_str());
+        fprintf(stderr, "replay_beta: map %s\n", tunnel_map ? "loaded" : "none (missing, invalid or tunnelmap-off)");
+        nav.set_tunnel_map(tunnel_map);
+    }
     if (!opt.record_out.empty()) {
         record_on = true;
         record.set_model(N::research_model_profile());
@@ -1591,6 +1643,49 @@ int main(int argc, char** argv) {
                 return_jumps.push_back(dist_m(lat, lon, baseline[i].lat, baseline[i].lon));
         }
 
+    // Per recorded outage (a run of mode-0 sends): the jump from the last
+    // LOCATION sent to the first fix after it, split like the exit_jump row
+    // (drive_record_log.h), and the tunnel lock of that outage.
+    std::string outage_list;
+    for (size_t i = 0; i < sends.size();) {
+        if (sends[i].mode != 0) { ++i; continue; }
+        size_t k = i;
+        while (k < sends.size() && sends[k].mode == 0) ++k;
+        const SendRecord& lost = sends[i];
+        const SendRecord& last = sends[k - 1];
+        std::string e = "{\"loss_s\":" + num(lost.t / 1e9);
+        if (k < sends.size() && classify(sends[k].mode, sends[k].utc) == CLASS_FIX) {
+            const SendRecord& fx = sends[k];
+            const uint8_t* b = last.outgoing;
+            const double lat = int32_t(get32(b + 8)) / 1e7, lon = int32_t(get32(b + 12)) / 1e7;
+            const double acc = b[16] ? get32(b + 20) / 1000.0 : -1, mps = b[32] ? int32_t(get32(b + 36)) / 1000.0 : -1;
+            const bool has_brg = b[40] != 0;
+            const double brg = get32(b + 44) / 1e6;
+            const double dt_ms = fx.t > last.t ? double((fx.t - last.t) / 1000000ULL) : 0;
+            const double fix_mps = std::isfinite(fx.kmh) && fx.kmh > 0 ? fx.kmh / 3.6 : 0;
+            const R::DriveRecordLog::Jump jp = R::DriveRecordLog::jump(lat, lon, fx.lat, fx.lon, has_brg, brg, fx.heading,
+                                                                       acc, mps > 0 ? mps : 0, fix_mps, dt_ms);
+            const N::WheelEpisode& w = fx.episode;
+            const bool locked = w.start_ns && w.start_ns >= lost.t && w.start_ns <= fx.t && w.map;
+            static const char* const rel[] = {"none", "yaw", "end", "rev"};
+            e += ",\"duration_s\":" + num((fx.t - lost.t) / 1e9) + ",\"jump_m\":" + num(jp.jump_m) +
+                 ",\"cross_m\":" + (jp.has_brg ? num(jp.cross_m) : std::string("null")) +
+                 ",\"map\":" + (locked ? "1" : "0");
+            if (locked) {
+                bool ok = false;
+                const R::DriveRecordLog::Jump js = R::DriveRecordLog::sensor_jump(
+                    w, lat, lon, has_brg, brg, fx.lat, fx.lon, fx.heading, acc, mps > 0 ? mps : 0, fix_mps, dt_ms, &ok);
+                e += ",\"release\":\"" + std::string(rel[w.map_rel < 4 ? w.map_rel : 0]) + "\",\"release_s\":" +
+                     (w.map_rel_ns > lost.t ? num((w.map_rel_ns - lost.t) / 1e9) : std::string("null")) +
+                     ",\"map_len_m\":" + num(w.map_len_m) + ",\"map_dev_deg\":" + num(w.map_dev_deg) +
+                     ",\"sens_jump_m\":" + (ok ? num(js.jump_m) : std::string("null")) +
+                     ",\"sens_cross_m\":" + (ok && js.has_brg ? num(js.cross_m) : std::string("null"));
+            }
+        } else e += ",\"duration_s\":null,\"jump_m\":null,\"cross_m\":null,\"map\":0";
+        outage_list += std::string(outage_list.empty() ? "" : ",") + e + "}";
+        i = k;
+    }
+
     std::string j = "{\"tool\":\"replay_beta\",\"schema\":1,\"domain\":\"beta_model_replay\","
         "\"note\":\"GPS is not ground truth; offline MODEL replay, not vehicle evidence\",";
     j += "\"input\":{\"boot_id\":\"" + json_escape(in.boot_id) + "\",\"files\":" + std::to_string(in.files) +
@@ -1689,6 +1784,7 @@ int main(int argc, char** argv) {
          std::to_string(real_mode0) + ",\"replaced\":" + std::to_string(real_replaced) +
          ",\"longest_engaged_s\":" + num(baseline_longest) + ",\"return_jump_m\":" +
          (return_jumps.empty() ? std::string("null") : stat_json(stat(return_jumps))) + "},";
+    j += "\"real_outage_list\":[" + outage_list + "],";
     j += "\"worst_margin\":[";
     for (size_t i = 0; i < worst.size() && i < 5; ++i)
         j += std::string(i ? "," : "") + "{\"t0_s\":" + num(worst[i].t0) + ",\"d_s\":" + num(worst[i].d) +
@@ -1746,6 +1842,7 @@ int main(int argc, char** argv) {
         for (size_t i = 0; i < record_lines.size(); ++i) fprintf(f, "%s\n", record_lines[i].c_str());
         if (fclose(f)) { perror(opt.record_out.c_str()); return 2; }
     }
+    N::tunnel_map_free(tunnel_map);
     if (opt.check && !violations.empty()) {
         fprintf(stderr, "replay_beta --check failed: %zu violation(s)\n", violations.size());
         for (size_t i = 0; i < violations.size() && i < 20; ++i) fprintf(stderr, "  %s\n", violations[i].c_str());

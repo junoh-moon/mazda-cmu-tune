@@ -1,8 +1,10 @@
 # Map-aided tunnel counterfactual (host tools)
 
 Record-only evidence for the map-aided tunnel heading idea
-(`validation/MAP_AID_EVALUATOR_2026-10-14.md`). Nothing here changes the
-product or runs on the CMU.
+(`validation/MAP_AID_EVALUATOR_2026-10-14.md`) and the database of the BETA
+tunnel centreline steering (`validation/TUNNEL_MAP_STEER_2026-11-14.md`).
+Nothing here runs on the CMU; the `.bin` this document describes is data,
+not code.
 
 ## 1. Tunnel database (`tools/osm_tunnels.py`)
 
@@ -15,8 +17,29 @@ python3 -m venv /tmp/osm-venv
 /tmp/osm-venv/bin/pip install osmium          # pyosmium 4.x (tested 4.3.1)
 curl -LO https://download.geofabrik.de/asia/south-korea-latest.osm.pbf
 /tmp/osm-venv/bin/python tools/osm_tunnels.py south-korea-latest.osm.pbf
-# -> private-data/osm/tunnels-v1.json.gz and tunnels-v1.manifest.json
+# -> private-data/osm/tunnels-v1.json.gz, tunnels-v1.manifest.json
+#    and tunnels-v1.bin (compact on-device database)
+python3 tools/osm_tunnels.py --from-db private-data/osm/tunnels-v1.json.gz --bin /tmp/x/tunnels-v1.bin
+# -> only the .bin, from an existing database (no extract needed)
 ```
+
+The `.bin` is the little-endian `MX5TUN02` v2 format (int32 1e-7 degree points; v1 float files are rejected) described in
+`src/navigation/tunnel_map.h`. `--bin PATH` places it elsewhere, `--no-bin`
+skips it. `--min-length-m` (default 500) leaves out chains the device matcher
+never uses (`TUNNEL_MAP_MIN_LENGTH_M`). The `.bin` is not committed; it is
+generated for a release bundle, where the worker loads `tunnels-v1.bin` from
+the package root once at start (`src/runtime/tunnel_map_switch.h`: the owner
+marker `tunnelmap-off` skips it; a missing or invalid file means no map and
+the ordinary BETA DR). Record its md5 in the release record; the manifest
+describes the `json.gz` only. The evaluator reads the `json.gz`, the CMU only
+the `.bin`: a rebuilt database replaces both together.
+
+Legal: the `json.gz`, the manifest and the `.bin` are an ODbL 1.0 derived
+database of OpenStreetMap data. Any distribution must carry the ODbL notice
+("Contains information from OpenStreetMap, (c) OpenStreetMap contributors"),
+point to the machine-readable provenance, and declare the derived-database
+status of the `.bin` (attribution string in `tunnels-v1.manifest.json`).
+The `.osm.pbf` source itself is not redistributed.
 
 Two streaming passes (tunnel ways, then only their nodes): about 3 minutes
 and under 100 MB RSS for the 2026-10-13 extract (276 MB). Do not replace the
@@ -42,6 +65,11 @@ output into the repository or a public place.
 The report also carries the yaw-mismatch release counterfactual (TANG, TANG15)
 and its scan (`validation/MAP_AID_YAW_RELEASE_2026-11-12.md`): the pre-registered
 rule was not met on the drives up to 2026-11-12.
+
+Replay with the device map: `build/replay_beta --trip DIR --real-only --map
+tunnels-v1.bin --report r.json` adds `real_outage_list` (per recorded
+outage: duration, return jump, cross-track, lock, release, chain length and
+the sensor-only jump); without `--map` it is the ordinary BETA DR.
 
 Tests: `tests/tools/test_map_aid.py` (synthetic fixtures; the pyosmium
 fixture test is skipped without pyosmium). Private regression:

@@ -28,6 +28,10 @@
 //    the front (slot 0 - 1) and rear (slot 2 - 3) wheel differences;
 //    exit_jump (schema 2) also carries the pipeline's outage headings (the
 //    product's front-wheel heading and the gyro shadow) and step counts;
+//  * tunnel centreline steering (validation/TUNNEL_MAP_STEER_2026-11-14.md):
+//    exit_jump (still schema 2) adds optional map_* and sens_* keys when a
+//    tunnel chain was locked in that outage; wheel_brg is then the
+//    sensor-only heading, not the steered one;
 //  * rec_drop: counts of the rows above that the gate refused (with the
 //    reason) or a rate limit suppressed, at most one row per 60 s.
 // Every row kind has a rate limit, so the worst case (GPS flapping every
@@ -68,7 +72,7 @@ public:
     // fix1: the 1 Hz GPS rate with a burst for receipt jitter.
     static uint64_t refill_ns(unsigned l) { return l==L_FIX1?SEC:60*SEC; }
     static unsigned burst(unsigned l) { return l==L_FIX1?8:3; }
-    static const size_t ROW_CAPACITY=768;
+    static const size_t ROW_CAPACITY=1024;
     static double moving_kmh() { return 5.0; }
     static double learn_kmh() { return 10.0; }
     static double learn_dev_deg() { return 10.0; }
@@ -78,8 +82,9 @@ public:
     // the rate limits: the periodic yaw_learn rows are at most one per
     // LEARN_PERIOD_NS, rec_drop one per DROP_PERIOD_NS.
     // v1.0.7: fix1 130 -> 172 (two int64 difference sums), exit_jump 640 ->
-    // 660 (the outage headings; the buffer is ROW_CAPACITY).
-    static size_t max_row_bytes(unsigned r) { return r==FIX1?172:r==EXIT?660:360; }
+    // 660 (the outage headings; the buffer is ROW_CAPACITY). Tunnel steering:
+    // exit_jump 660 -> 850 (the optional map keys).
+    static size_t max_row_bytes(unsigned r) { return r==FIX1?172:r==EXIT?850:360; }
     static double worst_case_bytes_per_hour() {
         double rows[LIMITS];
         for(unsigned l=0;l<LIMITS;++l)rows[l]=3600.0*SEC/double(refill_ns(l))+burst(l);
@@ -235,6 +240,22 @@ public:
         j.implied_kmh=dt_ms>0?j.jump_m/(dt_ms/1000.0)*3.6:-1;
         j.r2=dt_ms>0 && dt_ms<=3000 && j.implied_kmh>200.0;
         return j;
+    }
+    // Tunnel centreline steering (validation/TUNNEL_MAP_STEER_2026-11-14.md):
+    // the sensor-only exit jump of a locked outage w. It is jump() with the
+    // last LOCATION sent moved by the sensor-only shadow's offset from the
+    // steered core at the same interval end, and its bearing turned by their
+    // heading difference. *ok: the shadow integrated every interval.
+    static Jump sensor_jump(const navigation::WheelEpisode& w,double dr_lat,double dr_lon,bool has_brg,
+                            double dr_brg_deg,double fix_lat,double fix_lon,double fix_brg_deg,double dr_acc_m,
+                            double dr_mps,double fix_mps,double dt_ms,bool* ok) {
+        *ok=w.map && w.sens_ok && is_finite(w.sens_lat) && is_finite(w.sens_lon) &&
+            is_finite(w.core_lat) && is_finite(w.core_lon);
+        double dlon=w.sens_lon-w.core_lon;
+        if(dlon>180)dlon-=360;else if(dlon<-180)dlon+=360;
+        const double dh=wrap180(deg360(w.wheel_heading_rad)-deg360(w.core_heading_rad));
+        return jump(dr_lat+(w.sens_lat-w.core_lat),dr_lon+dlon,fix_lat,fix_lon,has_brg,
+                    has_brg?fmod(dr_brg_deg+dh+360.0,360.0):0,fix_brg_deg,dr_acc_m,dr_mps,fix_mps,dt_ms);
     }
     static double wrap180(double d) {
         if(!is_finite(d))return d;
@@ -465,6 +486,22 @@ private:
         num(wb,have_w?deg360(w.wheel_heading_rad):0,have_w);num(gb,have_g?deg360(w.gyro_heading_rad):0,have_g);
         num(wd,have_w?wrap180(p.heading-deg360(w.wheel_heading_rad)):0,have_w && fix_ok);
         num(gd,have_g?wrap180(p.heading-deg360(w.gyro_heading_rad)):0,have_g && fix_ok);
+        // Tunnel centreline steering: optional keys only when a chain was
+        // locked in this outage (no chain id, no extra coordinates).
+        char mapk[400];mapk[0]=0;
+        if(have_w && w.map) {
+            static const char* const rel[]={"none","yaw","end","rev"};
+            bool sens=false;
+            const Jump js=sensor_jump(w,a.lat,a.lon,a.has_brg,a.brg,p.lat,p.lon,p.heading,a.acc_m,a.mps>0?a.mps:0,
+                                      fix_mps,dt_ms,&sens);
+            char ml[24],ms[24],md[24],sj[24],sc[24];
+            num(ml,w.map_len_m,true,"%.0f");num(ms,w.map_s_m,true);num(md,w.map_dev_deg,true);
+            num(sj,js.jump_m,sens);num(sc,js.cross_m,sens && js.has_brg);
+            snprintf(mapk,sizeof mapk,",\"map\":1,\"map_len\":%s,\"map_s\":%s,\"map_rel\":\"%s\",\"map_rel_ms\":%llu,"
+                     "\"map_dev\":%s,\"sens_jump_m\":%s,\"sens_cross_m\":%s",ml,ms,rel[w.map_rel<4?w.map_rel:0],
+                     (unsigned long long)(w.map_rel!=navigation::TUNNEL_REL_NONE && w.map_rel_ns>w.start_ns?
+                                          (w.map_rel_ns-w.start_ns)/MS:0),md,sj,sc);
+        }
         char row[ROW_CAPACITY];
         const int n=snprintf(row,sizeof row,
             "{\"kind\":\"exit_jump\",\"schema\":2,\"mono_ns\":%llu,\"ep\":%u,\"fix_ms\":%llu,\"fix_send_ms\":%s,"
@@ -473,13 +510,13 @@ private:
             "\"cross_m\":%s,\"sent_brg\":%s,\"fix_brg\":%s,\"dbrg\":%s,\"sent_kmh\":%s,\"fix_kmh\":%s,"
             "\"sent_acc\":%s,\"fix_acc\":%s,\"honest\":%s,\"r1\":%s,\"r1_acc\":%s,\"r1_dt\":%s,\"r1_dist\":%s,"
             "\"r1_speed\":%s,\"r2\":%s,\"r2_kmh\":%s,\"wheel_brg\":%s,\"gyro_brg\":%s,\"wheel_dbrg\":%s,"
-            "\"gyro_dbrg\":%s,\"wheel_steps\":%u,\"gyro_steps\":%u}",
+            "\"gyro_dbrg\":%s,\"wheel_steps\":%u,\"gyro_steps\":%u%s}",
             (unsigned long long)now,episodes_,(unsigned long long)(p.t/MS),fs,int(p.mode),
             (unsigned long long)(p.t>q.lost_ns?(p.t-q.lost_ns)/MS:0),q.reps,
             (unsigned long long)(q.last_rep>q.first_rep?(q.last_rep-q.first_rep)/MS:0),q.stock,q.stock_after,
             a.choice,(unsigned long long)(a.t/MS),dt_ms,j.jump_m,
             along,cross,sb,fixb,dbrg,sk,fixk,sa,fixa,hon,b(j.r1),b(j.r1_acc),b(j.r1_dt),b(j.r1_dist),
-            b(j.r1_speed),b(j.r2),imp,wb,gb,wd,gd,have_w?unsigned(w.wheel_steps):0U,have_w?unsigned(w.gyro_steps):0U);
+            b(j.r1_speed),b(j.r2),imp,wb,gb,wd,gd,have_w?unsigned(w.wheel_steps):0U,have_w?unsigned(w.gyro_steps):0U,mapk);
         if(n>0 && size_t(n)<sizeof row)emit(EXIT,row,sink,context);
     }
     static const char* b(bool v) { return v?"true":"false"; }

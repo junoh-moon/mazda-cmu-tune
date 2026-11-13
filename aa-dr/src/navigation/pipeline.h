@@ -3,6 +3,7 @@
 #include "adapter/adapter.h"
 #include "navigation/gyro_bias.h"
 #include "navigation/gps_wheel.h"
+#include "navigation/tunnel_map.h"
 #include "navigation/wheel_heading.h"
 #include "core/dr_core.h"
 #include "runtime/core_bridge.h"
@@ -394,6 +395,13 @@ public:
     // by the record rows only.
     const WheelEps& wheel_eps() const { return wheel_eps_; }
     const WheelEpisode& wheel_episode() const { return wheel_ep_; }
+    // Tunnel centreline steering (validation/TUNNEL_MAP_STEER_2026-11-14.md):
+    // the read-only tunnel database loaded once at worker start; null (the
+    // default) is the ordinary BETA DR exactly. tunnel_mode(): the current
+    // outage's lock (TUNNEL_OFF: none), for the record and the tests.
+    void set_tunnel_map(const TunnelMap* map) { tunnel_map_=map; }
+    enum TunnelMode { TUNNEL_OFF=0, TUNNEL_MAP, TUNNEL_FREE, TUNNEL_END };
+    int tunnel_mode() const { return tunnel_.mode; }
     GpsAnchorGate anchor_gate() const { return gps_wheel_.gate(); }
     mx5_dr_context context() const { return core_.estimate.context; }
     uint64_t reorder_ns() const { return profile_.reorder_ns; }
@@ -518,6 +526,30 @@ private:
     WheelEps wheel_eps_;
     mx5_dr_core shadow_core_;
     WheelEpisode wheel_ep_;
+    // Tunnel centreline steering: the lock of the current outage (mode
+    // TUNNEL_OFF: none), s = s_anchor + the BETA core's distance, the parallel
+    // sensor heading (wrapped, and its unwrapped change since the lock), and
+    // the 1 Hz samples of the release check (newest TUNNEL_SAMPLES).
+    static const unsigned TUNNEL_SAMPLES=16;
+    struct TunnelSample { uint64_t t; double s,turn; };
+    struct TunnelLock {
+        int mode;
+        uint32_t chain;
+        double s_anchor,length_m,m_lat,m_lon;
+        double sens_heading_rad,sens_turn_rad;
+        uint64_t next_check_ns;
+        TunnelSample samples[TUNNEL_SAMPLES];
+        unsigned nsamples,next_sample;
+    };
+    const TunnelMap* tunnel_map_;
+    TunnelLock tunnel_;
+    // Receipt time and utc of the newest valid GPS fix (first call of its utc
+    // second), accepted by the BETA gate or not: the lock's fix-age gate.
+    uint64_t tunnel_fix_ns_, tunnel_fix_utc_;
+    mx5_dr_core sensor_core_;   // sensor-only shadow of a locked outage (record only)
+    void tunnel_lock(const adapter::Observation&);
+    double tunnel_steer(const mx5_dr_interval&,double sensor_rate);
+    void tunnel_release(int mode,unsigned why,uint64_t at);
     void g3_speed(const Event&);
     void g3_yaw(const Event&,double rate);
     PipelineResult enqueue_raw_event(const RawEvent&);

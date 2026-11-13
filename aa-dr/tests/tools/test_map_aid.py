@@ -262,6 +262,124 @@ class BuilderTest(unittest.TestCase):
             self.assertEqual(db["source"]["tunnel_ways"], 1)
 
 
+class BinImageTest(unittest.TestCase):
+    """bin_image()/write_bin()/bin_path(): the compact little-endian
+    MX5TUN02 (v2, int32 1e-7 degree) database read on the device by src/navigation/tunnel_map.h.
+    Synthetic coordinates only (37.0 N / 127.0 E)."""
+
+    @staticmethod
+    def _synthetic_db():
+        # Minimal dict with the keys bin_image() reads: pts as 1e-7-degree
+        # integer pairs, len_m, oneway, end. The 1-point chain is dropped;
+        # the fork chain sets flag bit1 (written for the record; the device
+        # treats every chain end alike).
+        return {"chains": [
+            dict(id=0, pts=[[370000000, 1270000000], [370080000, 1270000000]],
+                 len_m=800.0, oneway=True, end="portal"),
+            dict(id=1, pts=[[370100000, 1270100000], [370110000, 1270150000],
+                            [370200000, 1270200000]], len_m=1350.0, oneway=False,
+                 end="portal"),
+            dict(id=2, pts=[[370300000, 1270300000], [370340000, 1270300000]],
+                 len_m=400.0, oneway=False, end="fork"),
+            dict(id=3, pts=[[372000000, 1270300000]], len_m=0.0, oneway=False),
+        ]}
+
+    def test_image_layout(self):
+        db = self._synthetic_db()
+        img = T.bin_image(db)
+        self.assertEqual((img[:8], T.BIN_VERSION), (b"MX5TUN02", 2))
+        version, nchains, npoints, pad = struct.unpack_from("<IIII", img, 8)
+        self.assertEqual((version, nchains, npoints, pad), (T.BIN_VERSION, 3, 7, 0))
+        self.assertEqual(len(img), 24 + 32 * 3 + 8 * 7)
+        first = 0
+        for i, chain in enumerate(db["chains"][:3]):
+            (rec_first, count, flags, length, lat_min, lat_max, lon_min, lon_max,
+             rec_pad) = struct.unpack_from("<IHHfiiiiI", img, 24 + 32 * i)
+            pts = chain["pts"]
+            self.assertEqual(rec_first, first)
+            self.assertEqual(count, len(pts))
+            expected_flags = (1 if chain["oneway"] else 0) | (
+                2 if chain.get("end", "portal") != "portal" else 0)
+            self.assertEqual(flags, expected_flags)
+            self.assertAlmostEqual(length, chain["len_m"], delta=1e-3)
+            self.assertEqual(lat_min, min(p[0] for p in pts))
+            self.assertEqual(lat_max, max(p[0] for p in pts))
+            self.assertEqual(lon_min, min(p[1] for p in pts))
+            self.assertEqual(lon_max, max(p[1] for p in pts))
+            self.assertEqual(rec_pad, 0)
+            first += count
+        base = 24 + 32 * 3
+        flat = [p for chain in db["chains"][:3] for p in chain["pts"]]
+        for k, p in enumerate(flat):
+            # Version 2: the json.gz integers exactly (1e-7 degrees).
+            self.assertEqual(struct.unpack_from("<ii", img, base + 8 * k), (p[0], p[1]))
+
+    def test_write_bin_is_exact(self):
+        db = self._synthetic_db()
+        img = T.bin_image(db)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "tunnels-v1.bin")
+            self.assertEqual(T.write_bin(db, path), path)
+            with open(path, "rb") as f:
+                self.assertEqual(f.read(), img)
+
+    def test_bin_path(self):
+        self.assertEqual(T.bin_path("x/tunnels-v1.json.gz"), "x/tunnels-v1.bin")
+        self.assertEqual(T.bin_path("tunnels-v1.json.gz"), "tunnels-v1.bin")
+        self.assertEqual(T.bin_path("x/tunnels-v1.json"), "x/tunnels-v1.json.bin")
+
+    def test_chain_point_limit(self):
+        big = dict(chains=[dict(id=9, pts=[[370000000, 1270000000]] * 0x10000,
+                                len_m=1.0, oneway=True)])
+        self.assertRaises(ValueError, T.bin_image, big)   # > 65535 points
+
+    def test_bin_from_built_network(self):
+        net = Net()
+        net.way(1, line(0, 0, 0, 500), oneway="yes")
+        chains = T.build(net.ways, net.coords)
+        img = T.bin_image(dict(chains=chains))
+        npoints = sum(len(c["pts"]) for c in chains)
+        self.assertEqual(struct.unpack_from("<IIII", img, 8),
+                         (T.BIN_VERSION, len(chains), npoints, 0))
+        self.assertEqual(len(img), 24 + 32 * len(chains) + 8 * npoints)
+        c = chains[0]
+        (first, count, flags, length, lat_min, lat_max, lon_min, lon_max,
+         pad) = struct.unpack_from("<IHHfiiiiI", img, 24)
+        self.assertEqual((first, count, flags, pad), (0, len(c["pts"]), 1, 0))
+        self.assertAlmostEqual(length, c["len_m"], delta=0.5)
+        lats = [p[0] for p in c["pts"]]
+        lons = [p[1] for p in c["pts"]]
+        self.assertEqual((lat_min, lat_max, lon_min, lon_max), (min(lats), max(lats), min(lons), max(lons)))
+
+    def test_min_length_filter(self):
+        # --min-length-m (default 500 m, tunnel_map.h TUNNEL_MAP_MIN_LENGTH_M):
+        # the 400 m fork chain is left out; the points are renumbered.
+        db = self._synthetic_db()
+        img = T.bin_image(db, T.BIN_MIN_LENGTH_M)
+        self.assertEqual(struct.unpack_from("<IIII", img, 8), (T.BIN_VERSION, 2, 5, 0))
+        self.assertEqual(len(img), 24 + 32 * 2 + 8 * 5)
+        lengths = [struct.unpack_from("<IHHf", img, 24 + 32 * i) for i in range(2)]
+        self.assertEqual([(r[0], r[1]) for r in lengths], [(0, 2), (2, 3)])
+        self.assertEqual([round(r[3]) for r in lengths], [800, 1350])
+        self.assertEqual(T.bin_image(db, 0.0), T.bin_image(db))
+
+    def test_cli_from_db(self):
+        chains = [dict(c, start="portal", end=c.get("end", "portal")) for c in self._synthetic_db()["chains"]]
+        db = T.make_db(chains, dict(file="synthetic"), dict())
+        with tempfile.TemporaryDirectory() as tmp:
+            src = os.path.join(tmp, "tunnels-v1.json.gz")
+            T.write_db(db, src)
+            with open(os.path.join(tmp, "tunnels-v1.manifest.json"), encoding="utf-8") as f:
+                self.assertIn("Open Database License", json.load(f)["attribution"])
+            self.assertEqual(T.main(["--from-db", src]), 0)
+            with open(os.path.join(tmp, "tunnels-v1.bin"), "rb") as f:
+                self.assertEqual(f.read(), T.bin_image(T.load_db(src), 500.0))
+            out = os.path.join(tmp, "all.bin")
+            self.assertEqual(T.main(["--from-db", src, "--bin", out, "--min-length-m", "0"]), 0)
+            with open(out, "rb") as f:
+                self.assertEqual(struct.unpack_from("<IIII", f.read(), 8)[1], 3)
+
+
 class EvaluatorTest(unittest.TestCase):
     def test_straight_tunnel_offset_kept(self):
         net = Net()

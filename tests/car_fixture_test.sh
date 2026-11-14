@@ -22,6 +22,8 @@ cp "$ROOTFS/jci/gui/framework/js/Websockets.js" "$F/jci/gui/framework/js/"
 cp "$ROOTFS/jci/gui/apps/system/js/systemApp.js" "$F/jci/gui/apps/system/js/"
 cp "$ROOTFS/jci/opera/opera_home/opera.ini" "$F/jci/opera/opera_home/"
 cp "$ROOTFS/jci/scripts/stage_1.sh" "$F/jci/scripts/"
+mkdir -p "$F/jci/mmui/uia"   # the MMUI system library (item noradio edits one instruction)
+cp -p "$ROOTFS/jci/mmui/uia/libjciuiasystem.so" "$F/jci/mmui/uia/"
 mkdir -p "$F/jci/vui/plugins"   # the two XM voice plugins (item xmvoice renames them)
 cp "$ROOTFS/jci/vui/plugins/vui_plugin_satradio.so" "$ROOTFS/jci/vui/plugins/vui_plugin_xmaudio.so" "$F/jci/vui/plugins/"
 cp "$ROOTFS/etc/syslog-ng.conf" "$F/data/log/syslog-ng.conf"
@@ -32,7 +34,7 @@ head -8 /proc/meminfo > "$F/proc/meminfo"
 ORIG=$F.orig; mkdir -p "$ORIG"; trap 'rm -rf "$F" "$ORIG"' EXIT
 # private copy of the package: failure tests break recipes, never the shared out/cmutune
 mkdir -p "$F/usb"; cp -r "$PKG" "$F/usb/cmutune"; PKG=$F/usb/cmutune
-for p in jci/sm/sm.conf jci/sm/sm_WCP.conf jci/gui/framework/js/Websockets.js jci/scripts/stage_1.sh data/log/syslog-ng.conf jci/gui/apps/system/js/systemApp.js jci/opera/opera_home/opera.ini; do
+for p in jci/sm/sm.conf jci/sm/sm_WCP.conf jci/gui/framework/js/Websockets.js jci/scripts/stage_1.sh data/log/syslog-ng.conf jci/gui/apps/system/js/systemApp.js jci/opera/opera_home/opera.ini jci/mmui/uia/libjciuiasystem.so; do
     mkdir -p "$ORIG/$(dirname "$p")"; cp -p "$F/$p" "$ORIG/$p"
 done
 export CMUTUNE_ROOT=$F
@@ -72,6 +74,8 @@ ML=$F/jci/gui/apps/_cmumeters; MT=/data_persist/cmu-tune/meters/gui/_cmumeters
 check 'phase1 on: meters app copied' '[ -f "$F$MT/js/cmumetersHook.js" ] && [ -f "$F$MT/templates/CmuMeters/js/CmuMetersTmplt.js" ]'
 check 'phase1 on: meters link in the GUI apps folder' '[ -L "$ML" ] && [ "$(readlink "$ML")" = "$MT" ] && menu | grep -q "^meters    : on"'
 check 'phase1 on: menus hook loads the meters entry' 'grep -q "apps/_cmumeters/js/cmumetersHook.js" "$F/jci/gui/apps/system/js/systemApp.js"'
+NR=$F/jci/mmui/uia/libjciuiasystem.so
+check 'phase1 on: no-radio edit in the MMUI library (pinned result, one byte differs, mode kept, original kept)' '[ "$(m5 "$NR")" = "$(want /jci/mmui/uia/libjciuiasystem.so)" ] && [ "$(cmp -l "$ORIG/jci/mmui/uia/libjciuiasystem.so" "$NR" | wc -l)" = 1 ] && [ "$(stat -c %a "$NR")" = "$(stat -c %a "$ORIG/jci/mmui/uia/libjciuiasystem.so")" ] && cmp -s "$F/data_persist/cmu-tune/backup/jci__mmui__uia__libjciuiasystem.so.orig" "$ORIG/jci/mmui/uia/libjciuiasystem.so" && menu | grep -q "^noradio   : on"'
 check 'phase1 on: XM voice plugins renamed, same bytes, no ".so" name left for the loader' 'xm_hidden && ! ls "$XP" | grep -q "\.so" && menu | grep -q "^xmvoice   : on"'
 check 'phase1 on: meters daemon copied executable (when built)' '[ ! -f "$PKG/meters/cmumetersd" ] || [ -x "$F/data_persist/cmu-tune/meters/cmumetersd" ]'
 check 'phase1 on: only one syslog line differs' '[ "$(awk "NR==FNR {a[FNR]=\$0; next} a[FNR]!=\$0 {c++} END {print c+0}" "$ORIG/data/log/syslog-ng.conf" "$F/data/log/syslog-ng.conf")" = 1 ]'
@@ -83,7 +87,7 @@ o=$(menu 2)
 check 'profiler off refused while phase1 on' 'echo "$o" | grep -q "turn phase1 off first" && [ "$(m5 "$F/jci/scripts/stage_1.sh")" = "$(want /jci/scripts/stage_1.sh)" ]'
 
 o=$(menu 4)
-for p in jci/sm/sm.conf jci/sm/sm_WCP.conf jci/gui/framework/js/Websockets.js data/log/syslog-ng.conf jci/gui/apps/system/js/systemApp.js jci/opera/opera_home/opera.ini; do
+for p in jci/sm/sm.conf jci/sm/sm_WCP.conf jci/gui/framework/js/Websockets.js data/log/syslog-ng.conf jci/gui/apps/system/js/systemApp.js jci/opera/opera_home/opera.ini jci/mmui/uia/libjciuiasystem.so; do
     check "phase1 off: $p byte-identical" "same $p"
 done
 check 'phase1 off: XM voice plugins back under their names' 'xm_stock && menu | grep -q "^xmvoice   : off"'
@@ -101,6 +105,24 @@ ln -s /elsewhere "$ML"
 o=$(menu 3)
 check 'meters foreign link: left alone' 'echo "$o" | grep -q "WARN: meters skipped (foreign)" && [ "$(readlink "$ML")" = /elsewhere ]'
 o=$(menu 4); rm -f "$ML"
+# an MMUI library that is not the pinned stock file (another firmware or tool): not edited, phase 1 still on, warned
+echo x >> "$NR"; cp -p "$NR" "$F.nr"
+o=$(menu 3)
+check 'noradio on another library: phase 1 on anyway, the file untouched, warned, no backup or record kept' 'echo "$o" | grep -q "^Phase 1 on" && echo "$o" | grep -q "WARN: noradio left as it was (off)" && cmp -s "$NR" "$F.nr" && [ ! -e "$F/data_persist/cmu-tune/backup/jci__mmui__uia__libjciuiasystem.so.orig" ] && [ ! -e "$F/data_persist/cmu-tune/applied/jci__mmui__uia__libjciuiasystem.so.rec" ] && ! ls "$F/jci/mmui/uia" | grep -q cmutune'
+o=$(menu 4)
+check 'noradio on another library: phase 1 off, the file untouched' 'echo "$o" | grep -q "^Phase 1 off" && cmp -s "$NR" "$F.nr"'
+cp -p "$ORIG/jci/mmui/uia/libjciuiasystem.so" "$NR"; rm -f "$F.nr"
+# the edited library changed by another tool afterwards: foreign, left alone, never blocks phase 1
+o=$(menu 3); echo y >> "$NR"; cp -p "$NR" "$F.nr"
+o=$(menu 4)
+check 'noradio foreign after install: phase 1 off, that file untouched' 'echo "$o" | grep -q "^Phase 1 off" && cmp -s "$NR" "$F.nr" && menu | grep -q "^noradio   : foreign"'
+cp -p "$ORIG/jci/mmui/uia/libjciuiasystem.so" "$NR"; rm -f "$F.nr" "$F/data_persist/cmu-tune/backup/jci__mmui__uia__libjciuiasystem.so.orig" "$F/data_persist/cmu-tune/applied/jci__mmui__uia__libjciuiasystem.so.rec"
+# the edited library without its record and backup (an older stick's REMOVE deleted them and left the
+# file): the original is rebuilt from the file, so off puts the stock library back
+o=$(menu 3); rm -f "$F/data_persist/cmu-tune/backup/jci__mmui__uia__libjciuiasystem.so.orig" "$F/data_persist/cmu-tune/applied/jci__mmui__uia__libjciuiasystem.so.rec"
+check 'noradio without a record: reads off although the file carries the edit' '[ "$(m5 "$NR")" = "$(want /jci/mmui/uia/libjciuiasystem.so)" ] && menu | grep -q "^noradio   : off"'
+o=$(menu 4)
+check 'noradio without a record: adopted, then the stock library is back and nothing is kept' 'echo "$o" | grep -q "^Phase 1 off" && cmp -s "$NR" "$ORIG/jci/mmui/uia/libjciuiasystem.so" && [ ! -e "$F/data_persist/cmu-tune/backup/jci__mmui__uia__libjciuiasystem.so.orig" ] && [ ! -e "$F/data_persist/cmu-tune/applied/jci__mmui__uia__libjciuiasystem.so.rec" ]'
 # an XM voice plugin with other bytes (another firmware or tool): never renamed, phase 1 still on, warned
 echo x >> "$XP/vui_plugin_xmaudio.so"
 o=$(menu 3)
@@ -461,10 +483,11 @@ check 'probation: 1 after an unconfirmed boot' '[ "$(cat "$F/data_persist/cmu-tu
 boot
 check 'probation: 2, still phase 1' '[ "$(cat "$F/data_persist/cmu-tune/probation")" = 2 ] && [ "$(m5 "$F/jci/sm/sm.conf")" = "$(want /jci/sm/sm.conf)" ]'
 check 'probation: meters link there before the rollback' '[ -L "$F/jci/gui/apps/_cmumeters" ]'
+check 'probation: no-radio edit in place before the rollback' '[ "$(m5 "$NR")" = "$(want /jci/mmui/uia/libjciuiasystem.so)" ]'
 check 'probation: XM voice plugins renamed before the rollback' 'xm_hidden'
 check 'probation: menus hidden before the rollback' '[ "$(m5 "$F/jci/gui/apps/system/js/systemApp.js")" = "$(want /jci/gui/apps/system/js/systemApp.js)" ]'
 boot
-for p in jci/sm/sm.conf jci/sm/sm_WCP.conf jci/gui/framework/js/Websockets.js data/log/syslog-ng.conf jci/gui/apps/system/js/systemApp.js jci/opera/opera_home/opera.ini; do
+for p in jci/sm/sm.conf jci/sm/sm_WCP.conf jci/gui/framework/js/Websockets.js data/log/syslog-ng.conf jci/gui/apps/system/js/systemApp.js jci/opera/opera_home/opera.ini jci/mmui/uia/libjciuiasystem.so; do
     check "rollback: $p byte-identical" "same $p"
 done
 check 'rollback: XM voice plugins back under their names' 'xm_stock'
@@ -571,7 +594,7 @@ check 'profiler: rollback pending is not confirmed' '[ "$(cat "$PROB")" = 3 ] &&
 rm -f "$PROB"
 
 o=$(menu 4 2)
-for p in jci/sm/sm.conf jci/sm/sm_WCP.conf jci/gui/framework/js/Websockets.js data/log/syslog-ng.conf jci/scripts/stage_1.sh; do
+for p in jci/sm/sm.conf jci/sm/sm_WCP.conf jci/gui/framework/js/Websockets.js data/log/syslog-ng.conf jci/scripts/stage_1.sh jci/mmui/uia/libjciuiasystem.so; do
     check "final off: $p byte-identical" "same $p"
 done
 
@@ -638,13 +661,20 @@ mkdir -p "$F/proc/4242/fd" "$F/proc/4243/fd" "$F/proc/4244/fd"
 echo opera > "$F/proc/4242/comm"; ln -s '/jci/lib/libx.so (deleted)' "$F/proc/4242/fd/7"
 echo 'my tool' > "$F/proc/4243/comm"; ln -s '/tmp/scratch (deleted)' "$F/proc/4243/fd/3"
 echo keeper > "$F/proc/4244/comm"; ln -s /jci/version.ini "$F/proc/4244/fd/1"
+# a replaced library that a process only maps (no fd): listed too; a live mapping and one on /tmp are not
+mkdir -p "$F/proc/4245/fd"; echo jciMMUI > "$F/proc/4245/comm"
+printf '%s\n' '40b3b000-40bab000 r-xp 00000000 b3:01 1234       /jci/mmui/uia/libjciuiasystem.so (deleted)' \
+    '40bab000-40bb3000 rw-p 00070000 b3:01 1234       /jci/mmui/uia/libjciuiasystem.so (deleted)' \
+    '40c00000-40c10000 r-xp 00000000 b3:01 99         /jci/lib/libother.so' \
+    '40d00000-40d10000 rw-p 00000000 00:0c 7          /tmp/shm (deleted)' \
+    'bef00000-bef21000 rw-p 00000000 00:00 0          [stack]' > "$F/proc/4245/maps"
 rm -f "$F/mount.calls"; echo 1 > "$F/mount.fail"
 o=$(CMUTUNE_MOUNT=$F/fakemount menu 1)
 check 'read-only: busy once, the retry restores it' '[ "$(grep -c "remount,ro /" "$F/mount.calls")" = 2 ] && grep -q "remount,rw /" "$F/mount.calls" && echo "$o" | grep -q "^Profiler on from the next boot" && ! echo "$o" | grep -q "READ-ONLY RESTORE FAILED"'
 echo 2 > "$F/mount.fail"
 o=$(CMUTUNE_MOUNT=$F/fakemount menu 2)
 check 'read-only: still busy -> said, no success line' 'echo "$o" | grep -q "^READ-ONLY RESTORE FAILED: /" && echo "$o" | grep -q "^RO-FAIL: Profiler off. Logs are kept." && ! echo "$o" | grep -q "^Profiler off"'
-check 'read-only: open deleted files on / listed with pid and comm' 'echo "$o" | grep -qx "  open deleted file: pid=4242 comm=opera /jci/lib/libx.so (deleted)" && [ "$(echo "$o" | grep -c "open deleted file")" = 1 ]'
+check 'read-only: open deleted files on / listed with pid and comm' 'echo "$o" | grep -qx "  open deleted file: pid=4242 comm=opera /jci/lib/libx.so (deleted)" && echo "$o" | grep -qx "  open deleted file: pid=4245 comm=jciMMUI /jci/mmui/uia/libjciuiasystem.so (deleted)" && [ "$(echo "$o" | grep -c "open deleted file")" = 2 ]'
 check 'read-only: nothing was signalled, the change itself done' '[ -L "$F/proc/4242/fd/7" ] && echo "$o" | grep -q "^profiler  : off"'
 nmc=$(wc -l < "$F/mount.calls"); echo 2 > "$F/mount.fail"
 o=$(menu 1 2)
@@ -653,7 +683,7 @@ rm -rf "$F/proc/mounts" "$F/proc/4242" "$F/proc/4243" "$F/proc/4244" "$F/fakemou
 
 # ---- 8: delete everything CMU TUNE keeps on the CMU (the second half of REMOVE, car/touch.sh)
 B=$F/data_persist/cmu-tune
-all_same() { for p in jci/sm/sm.conf jci/sm/sm_WCP.conf jci/gui/framework/js/Websockets.js jci/scripts/stage_1.sh data/log/syslog-ng.conf jci/gui/apps/system/js/systemApp.js jci/opera/opera_home/opera.ini; do same "$p" || return 1; done; xm_stock; }
+all_same() { for p in jci/sm/sm.conf jci/sm/sm_WCP.conf jci/gui/framework/js/Websockets.js jci/scripts/stage_1.sh data/log/syslog-ng.conf jci/gui/apps/system/js/systemApp.js jci/opera/opera_home/opera.ini jci/mmui/uia/libjciuiasystem.so; do same "$p" || return 1; done; xm_stock; }
 o=$(menu 1 3)
 o=$(menu 8)
 check 'delete all: refused while installed, nothing deleted' 'echo "$o" | grep -q "FAIL: profiler is on; nothing deleted" && [ -f "$B/boot.sh" ] && [ -f "$B/installed-version" ]'

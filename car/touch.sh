@@ -817,7 +817,7 @@ do_tools() {   # return 1 = BACK to More
 }
 
 optional_left_screen() {
-    for k in 'menus     :' 'cache     :' 'meters    :' 'xmvoice   :'; do
+    for k in 'menus     :' 'cache     :' 'meters    :' 'xmvoice   :' 'noradio   :'; do
         case "$(state "$k")" in on|mixed) return 0;; esac
     done
     return 1
@@ -830,7 +830,7 @@ optional_left_screen() {
 # when something changed and everything is back (as FIX).
 restore_snapshot() {   # what the menu reports for every item, and the two pinned sm files
     run_menu > /dev/null 2>&1
-    awk '/^(profiler|phase1|console|menus|cache|meters|xmvoice) *:/ {sub(/ *\(.*$/, ""); printf "%s;", $0}' "$OUT"
+    awk '/^(profiler|phase1|console|menus|cache|meters|xmvoice|noradio) *:/ {sub(/ *\(.*$/, ""); printf "%s;", $0}' "$OUT"
     sm_sum
 }
 no_dialog_restore() {

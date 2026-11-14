@@ -25,17 +25,28 @@ finish_mounts() {
     return $rc
 }
 
-# Why a filesystem cannot go read-only: files deleted while still open (e.g. a replaced library
-# a process still maps through an fd). Lists every /proc/<pid>/fd link that ends in "(deleted)"
-# and lies on mount point $1 (longest matching mount point in /proc/mounts), with pid and comm.
-# Read only: nothing is signalled.
+# Why a filesystem cannot go read-only: files deleted while still in use (e.g. a replaced library
+# a process still has open or mapped: the stock MMUI maps libjciuiasystem.so, which item noradio
+# replaces, until the restart). Lists every /proc/<pid>/fd link and every /proc/<pid>/maps path
+# that ends in "(deleted)" and lies on mount point $1 (longest matching mount point in
+# /proc/mounts), with pid and comm. Read only: nothing is signalled.
 deleted_open() {
+    {
     for do_fd in "$ROOT"/proc/[0-9]*/fd/*; do
         do_l=$(readlink "$do_fd" 2>/dev/null) || continue
         case "$do_l" in /*' (deleted)') ;; *) continue;; esac
         do_pid=${do_fd#"$ROOT"/proc/}; do_pid=${do_pid%%/*}
         printf '%s\t%s\t%s\n' "$do_pid" "$(cat "$ROOT/proc/$do_pid/comm" 2>/dev/null || echo '?')" "$do_l"
-    done | awk -v mp="$1" -v mounts="$ROOT/proc/mounts" '
+    done
+    for do_m in "$ROOT"/proc/[0-9]*/maps; do   # a mapping keeps the old file without an fd
+        [ -r "$do_m" ] || continue
+        do_pid=${do_m#"$ROOT"/proc/}; do_pid=${do_pid%%/*}
+        sed -n 's/^[^ ]* [^ ]* [^ ]* [^ ]* [^ ]* *\(\/.* (deleted)\)$/\1/p' "$do_m" 2>/dev/null | sort -u |
+            while read -r do_l; do
+                printf '%s\t%s\t%s\n' "$do_pid" "$(cat "$ROOT/proc/$do_pid/comm" 2>/dev/null || echo '?')" "$do_l"
+            done
+    done
+    } | awk -v mp="$1" -v mounts="$ROOT/proc/mounts" '
         BEGIN { FS = "\t"; while ((getline l < mounts) > 0) { split(l, f, " "); m[f[2]] = 1 } }
         function on(p, t) { return t == "/" || p == t || index(p, t "/") == 1 }
         { p = $3; sub(/ \(deleted\)$/, "", p)
@@ -158,7 +169,8 @@ check_firmware() {
 err() { echo "FAIL: $*"; return 1; }
 
 # manifest line: <item> <target path> <recipe kind: sm | text> <recipe file in recipes/>
-# (two more kinds change no file content: "link" and "hide", see link_state and hide_state)
+# (two more kinds change no file content: "link" and "hide", see link_state and hide_state;
+# kind "bin" replaces a few bytes of a stock binary, see bin_edit)
 # Nothing OEM-derived is shipped: each target is edited on the car by car/smedit.awk or
 # car/textedit.awk from its recipe. What was done is recorded per target in $BASE/applied/*.rec:
 #   line 1: md5 of the original (also kept as the backup file)
@@ -311,13 +323,64 @@ item_state() {
     else echo off; fi
 }
 
-# $1 kind, $2 recipe, $3 input, $4 output. The input must end with a newline. 1 on any refusal
+# Binary edit (recipe kind "bin"). The recipe's only non-comment line is
+#   <offset> <old hex> <new hex> <md5 of the stock file> <md5 of the result>
+# $2 (the stock file; only read) is copied to $3 (must not exist) with the bytes at the offset
+# replaced. $3 stays only when $2 had the pinned md5, the old bytes were at the offset and the
+# result has the pinned md5; nothing else is written. The reason for a refusal is printed.
+bin_edit() {   # recipe in out
+    be_in=$2; be_out=$3
+    [ ! -e "$be_out" ] && [ ! -L "$be_out" ] || { echo "output exists: $be_out"; return 1; }
+    # shellcheck disable=SC2046
+    set -- $(grep -v '^#' "$1" 2>/dev/null)
+    [ $# = 5 ] || { echo 'bad bin recipe'; return 1; }
+    case "$1" in ''|*[!0-9]*) echo 'bad offset'; return 1;; esac
+    case "$2$3" in *[!0-9a-f]*) echo 'bad bytes'; return 1;; esac
+    be_n=$((${#2} / 2))
+    [ "$be_n" -ge 1 ] && [ "$be_n" -le 16 ] && [ "${#2}" = "$((be_n * 2))" ] && [ "${#3}" = "${#2}" ] ||
+        { echo 'bad bytes'; return 1; }
+    [ "$(md5 "$be_in")" = "$4" ] || { echo 'not the pinned stock file'; return 1; }
+    be_have=$(dd if="$be_in" bs=1 skip="$1" count="$be_n" 2>/dev/null | od -An -tx1 | tr -d ' \n')
+    [ "$be_have" = "$2" ] || { echo "bytes at $1 are $be_have, not $2"; return 1; }
+    cp "$be_in" "$be_out" 2>/dev/null || { rm -f "$be_out"; echo 'cannot copy'; return 1; }
+    be_esc=''; be_r=$3
+    while [ -n "$be_r" ]; do   # two hex digits at a time -> \ooo for printf
+        be_b=${be_r%"${be_r#??}"}; be_r=${be_r#??}
+        be_esc="$be_esc\\$(printf '%03o' "$((0x$be_b))")"
+    done
+    # shellcheck disable=SC2059
+    printf "$be_esc" | dd of="$be_out" bs=1 seek="$1" count="$be_n" conv=notrunc 2>/dev/null ||
+        { rm -f "$be_out"; echo 'write failed'; return 1; }
+    [ "$(md5 "$be_out")" = "$5" ] || { rm -f "$be_out"; echo 'result differs from the pinned md5'; return 1; }
+}
+
+# A bin target that carries exactly our edit but has no record: an older stick's REMOVE deleted
+# the records and backups under $BASE and left the file as it was (that release did not know
+# the item). The original is rebuilt from the file by the reverse edit (both md5s are pinned in
+# the recipe) and kept as the backup, with a record, so that the item reads "on" again and
+# item_off can put the original back. Only $BASE is written. Quiet when there is nothing to do.
+bin_adopt() {   # path recipe-file
+    [ ! -f "$(rec_name "$1")" ] || return 0
+    ba_p=$1; ba_rmd5=$(md5 "$2")
+    # shellcheck disable=SC2046
+    set -- $(grep -v '^#' "$2" 2>/dev/null)
+    [ $# = 5 ] && [ "$(md5 "$ROOT$ba_p")" = "$5" ] || return 0
+    ba_b=$(backup_name "$ba_p"); ba_t=$ROOT/tmp/cmutune.ba.$$
+    echo "$1 $3 $2 $5 $4" > "$ba_t" || return 0
+    mkdir -p "$BASE/backup" && rm -f "$ba_b.tmp" && bin_edit "$ba_t" "$ROOT$ba_p" "$ba_b.tmp" > /dev/null 2>&1 &&
+        mv -f "$ba_b.tmp" "$ba_b" && write_rec "$ba_p" "$4" "$5 $ba_rmd5" &&
+        say "adopted: $ba_p carries our edit without a record; original rebuilt"
+    rm -f "$ba_t" "$ba_b.tmp"
+}
+
+# $1 kind, $2 recipe, $3 input, $4 output. A text input must end with a newline. 1 on any refusal
 # (the editor's reason is printed).
 apply_recipe() {
     ae=$ROOT/tmp/cmutune.e.$$
     [ -f "$3" ] && [ -r "$3" ] && [ -s "$3" ] || { err "cannot read $3"; return 1; }
-    [ -z "$(tail -c 1 "$3")" ] || { err "$3 does not end with a newline"; return 1; }
+    [ "$1" = bin ] || [ -z "$(tail -c 1 "$3")" ] || { err "$3 does not end with a newline"; return 1; }
     case "$1" in
+        bin) rm -f "$4"; bin_edit "$2" "$3" "$4" > "$ae" 2>&1;;   # $4: a temporary name of ours
         sm) awk -v RECIPE="$2" -f "$HERE/smedit.awk" "$3" "$3" > "$4" 2> "$ae" &&
             awk -v MODE=check -v RECIPE="$2" -f "$HERE/smedit.awk" "$4" 2>> "$ae";;
         text) awk -v RECIPE="$2" -f "$HERE/textedit.awk" "$3" > "$4" 2> "$ae";;
@@ -355,6 +418,11 @@ up_to_date() { file_state_set "$1"; [ "$fs" = on ] && [ "$r_recipe" = "$2" ]; }
 # no foreign file; on: every recipe applies (to the file, or for an update to its original);
 # off: every backup present and intact. Returns 1 if not.
 item_precheck() {
+    manifest_lines "$1" > "$ROOT/tmp/cmutune.p.$$"
+    while read -r _ path kind recipe; do
+        [ "$kind" != bin ] || bin_adopt "$path" "$HERE/recipes/$recipe"
+    done < "$ROOT/tmp/cmutune.p.$$"
+    rm -f "$ROOT/tmp/cmutune.p.$$"
     st=$(item_state "$1")
     [ "$st" != foreign ] || { err "$1: a target was changed by another tool; nothing done"; return 1; }
     pc_rc=0

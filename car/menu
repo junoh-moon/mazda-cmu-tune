@@ -22,6 +22,7 @@ status() {
     echo "cache     : $(item_state cache)"
     echo "meters    : $(item_state meters)"
     echo "xmvoice   : $(item_state xmvoice)"
+    echo "noradio   : $(item_state noradio)"
     p=confirmed; [ -f "$BASE/probation" ] && p="pending ($(cat "$BASE/probation") boots)"
     [ "$(item_state phase1)" = on ] || p=-
     echo "label     : $(cat "$BASE/state" 2>/dev/null || echo none)  ui: $p"
@@ -89,10 +90,12 @@ profiler_off() {
 # Optional items go on and off with phase 1: menus (hidden entries and the Meters entry hook,
 # systemApp.js), cache (Opera memory caches, opera.ini), meters (the Applications app folder link)
 # and xmvoice (the satellite radio's two voice plugins, renamed: with the SiriusXM services off
-# each polls for them 20 times, 1 s apart, inside the voice service's 45 s start limit).
+# each polls for them 20 times, 1 s apart, inside the voice service's 45 s start limit) and
+# noradio (one instruction of libjciuiasystem.so: no 60 s timer and no fall-back to the radio
+# while the unit waits for wired Android Auto).
 # A file another tool changed is left alone and never blocks
 # phase 1; a failed change is put back. Only a warning either way.
-OPTIONAL='menus cache meters xmvoice'
+OPTIONAL='menus cache meters xmvoice noradio'
 optional_on() {
     for it in $OPTIONAL; do
         ms=$(item_state "$it")

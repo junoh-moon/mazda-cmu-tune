@@ -45,6 +45,8 @@ TARGETS = [  # item, target, recipe kind, recipe, oracle (host patcher) output n
     ('menus', '/jci/gui/apps/system/js/systemApp.js', 'text', 'systemapp.txt', 'systemApp.js'),
     ('cache', '/jci/opera/opera_home/opera.ini', 'text', 'opera.txt', 'opera.ini'),
     ('profiler', '/jci/scripts/stage_1.sh', 'text', 'stage1.txt', 'stage_1.sh'),
+    # one instruction of a stock library (car/lib.sh bin_edit; patches/uiasystem_no_radio.py)
+    ('noradio', '/jci/mmui/uia/libjciuiasystem.so', 'bin', 'noradio.bin', 'libjciuiasystem.so'),
 ]
 
 
@@ -70,7 +72,8 @@ def main():
            'Websockets.js': os.path.join(a.rootfs, 'jci/gui/framework/js/Websockets.js'),
            'systemApp.js': os.path.join(a.rootfs, 'jci/gui/apps/system/js/systemApp.js'),
            'opera.ini': os.path.join(a.rootfs, 'jci/opera/opera_home/opera.ini'),
-           'stage_1.sh': os.path.join(a.rootfs, 'jci/scripts/stage_1.sh')}
+           'stage_1.sh': os.path.join(a.rootfs, 'jci/scripts/stage_1.sh'),
+           'libjciuiasystem.so': os.path.join(a.rootfs, 'jci/mmui/uia/libjciuiasystem.so')}
     for name in ('sm.conf', 'sm_WCP.conf'):
         run(py + [os.path.join(REPO, 'tools/sm_optimize.py'), src[name], os.path.join(REPO, 'profiles/phase1.json'),
                   os.path.join(oracle, name)])
@@ -80,6 +83,7 @@ def main():
     run(['node', os.path.join(REPO, 'tests/systemapp_hide_sources_test.js'), src['systemApp.js'], os.path.join(oracle, 'systemApp.js')])
     run(py + [os.path.join(REPO, 'patches/opera_cache.py'), src['opera.ini'], os.path.join(oracle, 'opera.ini')])
     shutil.copyfile(os.path.join(REPO, 'car/stage_1.sh'), os.path.join(oracle, 'stage_1.sh'))
+    run(py + [os.path.join(REPO, 'patches/uiasystem_no_radio.py'), src['libjciuiasystem.so'], os.path.join(oracle, 'libjciuiasystem.so')])
 
     # the car-side editors must reproduce the oracle byte for byte (also: tests/recipe_test.sh)
     for f in ('menu', 'lib.sh', 'profiler.sh', 'boot.sh', 'touch.sh', 'aatouch.sh', 'drivetouch.sh', 'smedit.awk', 'textedit.awk', 'legacy.txt'):
@@ -90,11 +94,15 @@ def main():
     for item, target, kind, recipe, name in TARGETS:
         res = os.path.join(oracle, name + '.recipe-result')
         rec = os.path.join(out, 'recipes', recipe)
-        editor = os.path.join(out, 'smedit.awk' if kind == 'sm' else 'textedit.awk')
-        args = [src[name], src[name]] if kind == 'sm' else [src[name]]
-        with open(res, 'wb') as fh:
-            r = subprocess.run(['awk', '-v', 'RECIPE=' + rec, '-f', editor] + args, stdout=fh, stderr=subprocess.PIPE)
-        if r.returncode or md5(res) != md5(os.path.join(oracle, name)):
+        if kind == 'bin':   # the car's own function, sourced from the packaged lib.sh
+            r = subprocess.run(['sh', '-c', '. "$1" && bin_edit "$2" "$3" "$4" >&2', 'bin_edit', os.path.join(out, 'lib.sh'),
+                                rec, src[name], res], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        else:
+            editor = os.path.join(out, 'smedit.awk' if kind == 'sm' else 'textedit.awk')
+            args = [src[name], src[name]] if kind == 'sm' else [src[name]]
+            with open(res, 'wb') as fh:
+                r = subprocess.run(['awk', '-v', 'RECIPE=' + rec, '-f', editor] + args, stdout=fh, stderr=subprocess.PIPE)
+        if r.returncode or not os.path.exists(res) or md5(res) != md5(os.path.join(oracle, name)):
             raise SystemExit(f'recipe {recipe} does not reproduce {name}: {r.stderr.decode()[:300]}')
         os.unlink(res)
         expected.append(f'{target} {md5(src[name])} {md5(os.path.join(oracle, name))} {name}')

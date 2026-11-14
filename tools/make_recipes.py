@@ -11,6 +11,7 @@ sys.path.insert(0, os.path.join(REPO, 'patches'))
 import websockets_isstack as ws     # noqa: E402
 import systemapp_hide_sources as sa  # noqa: E402
 import opera_cache as oc            # noqa: E402
+import uiasystem_no_radio as nr     # noqa: E402
 
 
 def esc(s):
@@ -62,8 +63,14 @@ def stage1_recipe():
             + row('file', '-', '-', '#!/bin/sh\n', ours[:-1]))
 
 
+def noradio_recipe():
+    return ('# no radio auto-play: one instruction of libjciuiasystem.so (car/lib.sh bin_edit)\n'
+            '# offset, old bytes, new bytes, md5 of the stock file, md5 of the result\n'
+            f'{nr.OFFSET} {nr.OLD} {nr.NEW} {nr.STOCK_MD5} {nr.NEW_MD5}\n')
+
+
 RECIPES = {'phase1.sm': sm_recipe, 'websockets.txt': websockets_recipe, 'systemapp.txt': systemapp_recipe,
-           'opera.txt': opera_recipe, 'stage1.txt': stage1_recipe}
+           'opera.txt': opera_recipe, 'stage1.txt': stage1_recipe, 'noradio.bin': noradio_recipe}
 
 if __name__ == '__main__':
     out = sys.argv[1]

@@ -585,7 +585,17 @@ inline bool g3_garage_on(const char* root) {
 }
 // Previous-product-boot token (review P1): <dir>/g3-last-start holds one
 // line "mx5g3start 1 <boot_id>\n". g3_last_start_read: prev = that boot id
-// ("none": missing, "unread": unreadable or malformed).
+// ("none": missing, "unread": unreadable or malformed, "ended": the
+// observation-end line below).
+// Observation end (validation/G3_OBSERVATION_END_2026-11-15.md): a garage-on
+// boot that stops observing before ignition-off (capture stop / SAVE LOGS
+// followed by movement, journal or audit fault, no store thread) writes
+// "mx5g3end 1 <boot_id> <why>\n" instead: no boot id matches "ended", so the
+// next boot carries no stored heading (reason observation_ended) until a boot
+// that observed its whole drive writes its own token again. Builds before
+// 1.0.10 read the line as malformed ("unread"): they refuse it too.
+static const char G3_LAST_END_HEAD[]="mx5g3end 1 ";
+static const char G3_LAST_ENDED[]="ended";
 inline void g3_last_start_read(const char* dir,char prev[37]) {
     strcpy(prev,"unread");
     char path[512];
@@ -595,14 +605,28 @@ inline void g3_last_start_read(const char* dir,char prev[37]) {
     const size_t h=sizeof head-1;
     const int fd=open(path,O_RDONLY|O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC);
     if(fd<0) { if(errno==ENOENT)strcpy(prev,"none");return; }
-    struct stat st;char buf[80];ssize_t n=-1;
-    if(!fstat(fd,&st) && S_ISREG(st.st_mode) && st.st_size>=0 && st.st_size<=64) {
+    struct stat st;char buf[128];ssize_t n=-1;
+    if(!fstat(fd,&st) && S_ISREG(st.st_mode) && st.st_size>=0 && st.st_size<=96) {
         do n=read(fd,buf,sizeof buf); while(n<0 && errno==EINTR);
     }
     close(fd);
     if(n==ssize_t(h+37) && !memcmp(buf,head,h) && buf[h+36]=='\n' && g3_detail::boot_token(buf+h,36)) {
         memcpy(prev,buf+h,36);prev[36]=0;
+        return;
     }
+    const size_t e=sizeof G3_LAST_END_HEAD-1;
+    if(n>ssize_t(e+38) && n<=96 && !memcmp(buf,G3_LAST_END_HEAD,e) && g3_detail::boot_token(buf+e,36) &&
+       buf[e+36]==' ' && buf[n-1]=='\n')strcpy(prev,G3_LAST_ENDED);
+}
+// The observation-end line for boot_id: why is reduced to [a-z_], at most
+// 23 characters (0: not a boot id).
+inline size_t g3_last_end_line(const char* boot_id,const char* why,char* out,size_t cap) {
+    if(!boot_id || strlen(boot_id)!=36 || !g3_detail::boot_token(boot_id,36) || cap<96)return 0;
+    char w[24];size_t k=0;
+    for(;why && why[k] && k<sizeof w-1;++k)w[k]=(why[k]>='a' && why[k]<='z')?why[k]:'_';
+    w[k]=0;if(!k)strcpy(w,"unknown");
+    const int m=snprintf(out,cap,"%s%s %s\n",G3_LAST_END_HEAD,boot_id,w);
+    return m>0 && size_t(m)<cap?size_t(m):0;
 }
 // The token line for boot_id (0: not a boot id, e.g. "unknown").
 inline size_t g3_last_start_line(const char* boot_id,char* out,size_t cap) {
@@ -625,6 +649,16 @@ inline G3IoResult g3_last_start_write_io(const char* dir,const char* boot_id,
 }
 inline bool g3_last_start_write(const char* dir,const char* boot_id,const char* temp_name=G3_LAST_START_TEMP) {
     return g3_last_start_write_io(dir,boot_id,temp_name).stage==G3_IO_OK;
+}
+// The observation-end line (temporary file O_EXCL, write, close, rename; no
+// fsync, like every token write). Its own temporary name.
+static const char G3_LAST_END_TEMP[]=".g3-last-start.end.tmp";
+static const char G3_STORE_END_TEMP[]=".g3-heading.v1.end.tmp";
+inline G3IoResult g3_last_end_write_io(const char* dir,const char* boot_id,const char* why) {
+    char line[128];
+    const size_t m=g3_last_end_line(boot_id,why,line,sizeof line);
+    if(!m) { G3IoResult r={G3_IO_PATH,EINVAL,0,G3_STEP_NONE,0,0};return r; }
+    return g3_write_atomic_at(dir,G3_LAST_START_NAME,G3_LAST_END_TEMP,line,m,0,0,0,false);
 }
 // The eager swap (beta.16/HEAD behaviour, used with either marker, without
 // the BETA core and for a second worker start of one boot): reads prev, then
@@ -679,10 +713,21 @@ struct G3TokenWatch {
     G3TokenWatch() { reset(); }
     void reset() {
         start_ns=last_ns=0;kmh_per_count=zero_kmh=speed_mps=distance_m=0;active=have=false;why=0;
+        ref_m=0;ref_blind=false;
     }
+    // Raw movement since the last S record with heading of this boot (or
+    // since the start): 2 m, a blind gap or a bad wheel value after it means
+    // the store no longer says where the car stands (G3Tracker::stop_needs_end).
+    double ref_m;bool ref_blind;
+    void mark_ref() { ref_m=distance_m;ref_blind=false; }
+    bool moved_since_ref() const { return ref_blind || distance_m-ref_m>=G3_TOKEN_MOVED_M; }
     void start(uint64_t now,double kmh_count,double zero) {
         reset();active=true;start_ns=now;kmh_per_count=kmh_count;zero_kmh=zero;
     }
+    // Continue from an earlier receipt (the post-stop watch, G3AfterStop):
+    // the gap from it to the next wheel event counts (blind_gap) and its
+    // speed integrates over that gap.
+    void seed(uint64_t last,double speed) { have=true;last_ns=last;speed_mps=speed; }
     // received_ns: the worker's receipt time; raw: the four wheel counts.
     void wheel(uint64_t received_ns,const uint16_t raw[4]) {
         if(!active)return;
@@ -692,10 +737,10 @@ struct G3TokenWatch {
             if(raw[i]>40000 || !std::isfinite(w) || w<0)bad=true;
             kmh+=w*0.25;
         }
-        if(bad) { if(!why)why="wheel_bad";return; }
+        if(bad) { if(!why)why="wheel_bad";ref_blind=true;return; }
         if(have && received_ns>last_ns) {
             const uint64_t gap=received_ns-last_ns;
-            if(gap>navigation::G3_BOOT_GAP_MAX_NS && !why)why="blind_gap";
+            if(gap>navigation::G3_BOOT_GAP_MAX_NS) { if(!why)why="blind_gap";ref_blind=true; }
             distance_m+=speed_mps*double(gap<navigation::G3_SPEED_GAP_MAX_NS?gap:navigation::G3_SPEED_GAP_MAX_NS)/1e9;
         }
         if(!have || received_ns>=last_ns) { last_ns=received_ns;speed_mps=kmh/3.6;have=true; }
@@ -996,7 +1041,10 @@ public:
         // in between may have moved the car without marking it.
         const bool prev_ok=strcmp(stored.boot_id,"unknown") && strlen(prev_boot_)==36 &&
             !strcmp(stored.boot_id,prev_boot_);
-        if(depart && !strcmp(chain_,"ok") && !prev_ok) { state_=G3_CARRIED_UNVERIFIED;reason_="not_prev_boot"; }
+        if(depart && !strcmp(chain_,"ok") && !prev_ok) {
+            state_=G3_CARRIED_UNVERIFIED;
+            reason_=!strcmp(prev_boot_,G3_LAST_ENDED)?"observation_ended":"not_prev_boot";
+        }
         else if(!strcmp(chain_,"ok") && age_known_) { state_=G3_CARRIED;reason_="chain_ok"; }
         // Garage carry: the departure-marked S record says the car stood
         // since the write, as far as the previous product boot observed it;
@@ -1216,6 +1264,7 @@ public:
             disk_flags_=pending_rec_.flags;disk_cdeg_=pending_rec_.heading_cdeg;written_=true;
             disk_discards_=pending_discards_;
             disk_synced_=pending_sync_;
+            if(pending_rec_.state=='S' && (pending_rec_.flags&G3_FLAG_HEADING))++s_heading_writes_;
             if(pending_off_) { off_valid_=false;disk_off_stop_=off_at_.motion.zero_since_ns; }
             else { episode_stored_=true;disk_off_stop_=0; }
             ++writes_;
@@ -1270,6 +1319,59 @@ public:
     // Lazy token, synchronous write by the worker (no store thread, journal or
     // audit fault, capture stop: the boot stops observing, so the rest of it
     // counts as blind). One attempt per tracker; journaled like a store row.
+    // Observation end (G3_LAST_END_HEAD): the token line written by the
+    // worker (g3_observation_end_io) and, when it failed, the departure-mark
+    // fallback; journaled as event "observation_end". No later token or
+    // record request of this tracker is made. mark: 0 when not attempted.
+    template<class J> void observation_end(J& j,uint64_t now,const char* why,const G3IoResult& token,
+                                           const G3IoResult* mark,const char* result=0) {
+        if(obs_end_)return;
+        obs_end_=true;token_closed_=true;store_on_=false;
+        if(pending_ && !in_flight_) { pending_=false;pending_token_=false; }
+        const char* r=result?result:token.stage==G3_IO_OK?"written":mark && mark->stage==G3_IO_OK?"mark_written":"failed";
+        char p[9];copy(p,sizeof p,prev_boot_);
+        row(j,",\"mono_ns\":%llu,\"event\":\"observation_end\",\"reason\":\"%s\",\"result\":\"%s\",\"g3\":\"%s\","
+              "\"prev\":\"%s\",\"token_errno\":%d,\"mark_errno\":%d}",
+            "g3_store",(unsigned long long)now,why?why:"unknown",r,g3_state_name(state_),p,
+            result?0:token.error,mark?mark->error:-1);
+    }
+    bool observation_ended() const { return obs_end_; }
+    unsigned s_heading_writes() const { return s_heading_writes_; }
+    // Capture stop (validation/G3_OBSERVATION_END_2026-11-15.md): the post-stop
+    // wheel watch starts from the state at the stop, so it may only start when
+    // the store already says where this car stands. True (the observation
+    // ends at once) when this boot moved since the S record on disk (its
+    // departure mark is owed), when the stop drops a token, mark or record
+    // write that is pending or in flight, or when the lazy token is wanted
+    // and its trigger already fired (watch_why: the raw watch's trigger now).
+    // raw_moved: the raw wheel watch (every received wheel event, admitted to
+    // the MODEL or not) moved, had a blind gap or a bad value since that S
+    // record (G3TokenWatch::moved_since_ref).
+    bool stop_needs_end(const navigation::G3Motion& m,const char* watch_why,bool raw_moved=false) const {
+        if(!garage_)return false;
+        if(token_wanted() && (token_why_ || watch_why))return true;
+        if(pending_ || in_flight_)return true;
+        if(disk_=='S' && (disk_flags_&G3_FLAG_HEADING)) {
+            if(raw_moved)return true;
+            const bool moved=!std::isfinite(m.distance_m) || m.distance_m-m_ref_>=G3_GARAGE_DEPART_M;
+            const bool turned=!std::isfinite(m.turn_rad) ||
+                fabs(m.turn_rad-turn_ref_)*180.0/G3_PI>=G3_GARAGE_DEPART_DEG;
+            if(moved || turned)return true;
+        }
+        return false;
+    }
+    // The departure-mark record ('M', no heading) of this boot: the
+    // observation-end fallback when the token line could not be written.
+    size_t end_mark_line(char* out,size_t cap,uint64_t now,uint64_t rt_s) {
+        if(!garage_)return 0;
+        G3Record r=g3_record();
+        r.seq=next_seq_++;if(!next_seq_)next_seq_=1;
+        copy(r.boot_id,sizeof r.boot_id,boot_id_);r.state='M';r.flags=G3_FLAG_DEPART;
+        if(have_utc_ && now>=last_utc_mono_)r.utc_s=last_utc_s_+(now-last_utc_mono_)/1000000000ULL;
+        r.rt_s=rt_s;r.mono_ms=now/1000000ULL;
+        copy(r.chain,sizeof r.chain,chain_now_);
+        return g3_encode(r,out,cap);
+    }
     template<class J> void token_sync(J& j,uint64_t now,const char* why,const G3IoResult& r) {
         if(!token_wanted())return;
         token_closed_=true;
@@ -1286,6 +1388,8 @@ private:
     // Lazy token: this boot writes it; it landed (or nothing to write); a
     // terminal attempt was made; the request in flight is the token line.
     bool token_lazy_, token_done_, token_closed_, pending_token_;
+    bool obs_end_;   // observation_end() was journaled (once per tracker)
+    unsigned s_heading_writes_;   // S records with heading this tracker published
     const char* token_why_;
     const char* token_mode_;
     uint32_t token_seq_;
@@ -1362,7 +1466,8 @@ private:
     void clear() {
         state_=G3_OFF;reason_="not_started";chain_="none";age_src_="none";pos_check_="none";
         garage_=garage_carry_=pending_mark_=false;
-        token_lazy_=token_done_=token_closed_=pending_token_=false;token_why_=0;token_mode_=0;
+        token_lazy_=token_done_=token_closed_=pending_token_=false;token_why_=0;token_mode_=0;obs_end_=false;
+        s_heading_writes_=0;
         token_seq_=G3_TOKEN_SEQ_BASE;token_failures_=0;token_prev_request_ns_=0;
         strcpy(boot_id_,"unknown");strcpy(chain_now_,"unread");strcpy(prev_boot_,"unread");
         load_=G3_LOAD_MISSING;have_stored_=have_carried_=age_known_=first_fix_=have_utc_=false;
@@ -1795,6 +1900,69 @@ private:
 // a departure mark or the lazy token line (static content) not for a moving
 // wheel or a stale stream.
 inline bool g3_cancel_ignores_replacing(const G3Tracker& g3) { return g3.garage() && !g3.in_flight_sync(); }
+// Observation end, synchronous on the worker (startup slow path rules: one
+// small temp+rename write without fsync): the end token, and when it could
+// not be written the tracker's departure mark (no heading) as the store
+// record, so a stale S record is never carried. Returns the token result;
+// *mark (when given) the fallback's, stage G3_IO_PATH/EINVAL with error -1
+// when not attempted.
+inline G3IoResult g3_observation_end_io(const char* dir,const char* boot_id,const char* why,G3Tracker* t,
+                                        uint64_t now,uint64_t rt_s,G3IoResult* mark) {
+    const G3IoResult r=g3_last_end_write_io(dir,boot_id,why);
+    G3IoResult m={G3_IO_PATH,-1,0,G3_STEP_NONE,0,0};
+    if(r.stage!=G3_IO_OK && t) {
+        char line[G3_RECORD_MAX];
+        const size_t n=t->end_mark_line(line,sizeof line,now,rt_s);
+        if(n)m=g3_write_atomic_at(dir,G3_STORE_NAME,G3_STORE_END_TEMP,line,n,0,0,0,false);
+    }
+    if(mark)*mark=m;
+    return r;
+}
+// After a capture stop (SAVE LOGS) the journal is closed but the wheel stream
+// still arrives: a garage-on worker keeps the raw-wheel watch running and
+// writes the observation-end token only when the car moved
+// G3_TOKEN_MOVED_M, a wheel gap above G3_BOOT_GAP_MAX_NS ended, no wheel
+// event came for G3_TOKEN_SILENT_NS, or a wheel value was invalid (the lazy
+// token's own triggers). Otherwise the parked record stays carryable for the
+// next start. why(): "stop_<trigger>" once triggered, else 0.
+struct G3AfterStop {
+    G3TokenWatch watch;
+    char why[32];
+    // from: the worker's own raw watch (fed with every wheel event of the
+    // boot); its last receipt and speed seed this watch, so the time between
+    // the stop and the first wheel event read after it is not lost. Without
+    // a receipt the stop time (cutoff) is the seed, at speed 0.
+    void start(uint64_t now,double kmh_per_count,double zero_kmh,const G3TokenWatch* from=0,uint64_t cutoff=0) {
+        watch.start(now,kmh_per_count,zero_kmh);why[0]=0;
+        if(from && from->have)watch.seed(from->last_ns,from->speed_mps);
+        else watch.seed(cutoff?cutoff:now,0.0);
+        first=true;seed_ns=watch.last_ns;seed_mps=watch.speed_mps;
+    }
+    // The first event after the seed: the whole gap (below the blind-gap
+    // bound) counts at the higher of the two speeds, not only the 0.5 s the
+    // running watch holds a speed for (fail-safe: a car that rolled while
+    // the worker was closing the capture is not missed).
+    void wheel(uint64_t received_ns,const uint16_t raw[4]) {
+        watch.wheel(received_ns,raw);
+        if(!first)return;
+        first=false;
+        if(received_ns<=seed_ns || watch.why)return;
+        const uint64_t gap=received_ns-seed_ns;
+        const uint64_t held=gap<navigation::G3_SPEED_GAP_MAX_NS?gap:navigation::G3_SPEED_GAP_MAX_NS;
+        const double v=seed_mps>watch.speed_mps?seed_mps:watch.speed_mps;
+        // Replace what watch.wheel() counted (the seed speed for at most 0.5 s).
+        watch.distance_m+=v*double(gap)/1e9-seed_mps*double(held)/1e9;
+        if(watch.distance_m>=G3_TOKEN_MOVED_M)watch.why="moved";
+    }
+    bool first;uint64_t seed_ns;double seed_mps;
+    const char* check(uint64_t now) {
+        if(why[0])return why;
+        const char* w=watch.check(now);
+        if(!w)return 0;
+        snprintf(why,sizeof why,"stop_%s",w);
+        return why;
+    }
+};
 inline const char* g3_cancel_reason(const char* io_cancel,const G3Sample& s,const G3Tracker& g3) {
     if(io_cancel)return io_cancel;
     if(s.wheels_moving && !g3.in_flight_static())return "wheels_moving";

@@ -325,6 +325,22 @@ class G3Rows(unittest.TestCase):
             audit.print_g3_data(report["g3"])
         self.assertNotIn("token writes", out.getvalue())
 
+    def test_observation_end_rows(self):
+        # validation/G3_OBSERVATION_END_2026-11-15.md: the row of a garage-on
+        # SAVE LOGS (watch_wheels) and of a fault (written / mark_written) is
+        # valid; a wrong result or a missing errno field is malformed.
+        def end(result="watch_wheels", reason="capture_stop", **extra):
+            row = dict(kind="g3_store", mono_ns=9 * S, event="observation_end", reason=reason, result=result,
+                       g3="CARRIED", prev="cccccccc", token_errno=0, mark_errno=-1)
+            row.update(extra)
+            return row
+        for row in (end(), end("written", "journal_failed"), end("mark_written", "audit_fault", token_errno=21, mark_errno=0)):
+            _, report = consume([boot(BOOT_A), row])
+            self.assertNotIn("malformed_g3_row", codes(report), row)
+        for row in (end("exploded"), dict(end(), token_errno=None), dict(end(), reason=None)):
+            _, report = consume([boot(BOOT_A), row])
+            self.assertIn("malformed_g3_row", codes(report), row)
+
     def test_garage_counters_robust_to_rows_without_st_hv(self):
         # Review leftover: the garage counters read st/hv with .get, so a row
         # without them (passed directly, not through validation) is no KeyError.

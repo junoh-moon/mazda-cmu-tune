@@ -77,7 +77,12 @@ LOWER_BOUNDS = {
 # validation/G3_RECORD_ONLY_2026-10-11.md). Headings and errors are 0.1 deg.
 G3_STATES = ("OFF", "UNKNOWN", "CARRIED", "CARRIED_UNVERIFIED", "CONFIRMED", "REJECTED")
 G3_STORE_EVENTS = ("off", "missing", "rejected", "loaded", "checked", "written", "failed", "unavailable",
-                   "cancelled", "token")
+                   "cancelled", "token", "observation_end")
+# "observation_end" (validation/G3_OBSERVATION_END_2026-11-15.md): the boot
+# stopped observing before ignition-off; its result says what was written
+# (the end token, the departure-mark fallback, nothing, or the post-stop
+# wheel watch started).
+G3_OBSERVATION_END_RESULTS = ("written", "mark_written", "failed", "watch_wheels")
 # "token": the lazy previous-product-boot token write of a garage-on boot
 # (g3_heading.h G3_TOKEN_*; store thread: written/cancelled/failed; the
 # worker at a terminal event: sync/sync_failed).
@@ -4186,6 +4191,9 @@ def g3_row_valid(row):
                     all(type(row.get(k)) is int for k in ("hv", "h", "unc")))
         if event == "token":
             return isinstance(row.get("reason"), str) and row.get("result") in G3_TOKEN_RESULTS
+        if event == "observation_end":
+            return (isinstance(row.get("reason"), str) and row.get("result") in G3_OBSERVATION_END_RESULTS and
+                    all(type(row.get(k)) is int for k in ("token_errno", "mark_errno")))
         return isinstance(row.get("reason"), str)
     if row["kind"] == "g3_since":
         return (event in G3_SINCE_EVENTS and isinstance(row.get("reason"), str) and

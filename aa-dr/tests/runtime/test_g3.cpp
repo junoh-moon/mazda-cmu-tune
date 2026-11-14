@@ -2076,6 +2076,7 @@ static void last_start_token() {
 // the real raw-wheel watch; the store thread is replaced by a synchronous pump
 // that routes each request to its target file (like the runtime's mailbox).
 static const char BOOT_C[]="cccccccc-1111-2222-3333-444444444444";
+static const char BOOT_D[]="dddddddd-1111-2222-3333-444444444444";
 static std::string token_of(const std::string& d) { return read_file(d+"/"+G3_LAST_START_NAME); }
 static std::string token_line(const char* boot) { return std::string("mx5g3start 1 ")+boot+"\n"; }
 static void token_codec() {
@@ -2547,6 +2548,155 @@ static void token_fifth() {
       CHECK(t.take_request(b,sizeof b,&n,&q,0,&target) && target==G3_TARGET_TOKEN && same(t.token_why(),"moved")); }
 }
 
+// Observation end (validation/G3_OBSERVATION_END_2026-11-15.md): scripted
+// sequences around SAVE LOGS (capture stop), faults and door wakes.
+static std::string end_line(const char* boot,const char* why) { return std::string("mx5g3end 1 ")+boot+" "+why+"\n"; }
+// The post-stop wheel watch on its own (100 ms steps): kmh for seconds.
+static const char* after_stop(G3AfterStop& w,uint64_t* now,double kmh,double seconds,bool feed=true) {
+    const char* why=0;
+    for(unsigned k=0;k<unsigned(seconds*10+0.5) && !why;++k) {
+        *now+=100000000ULL;
+        if(feed) { uint16_t raw[4];raw_wheels(kmh,raw);w.wheel(*now,raw); }
+        why=w.check(*now);
+    }
+    return why;
+}
+static void observation_end() {
+    // 1. SAVE LOGS, then more driving: the watch sees 2 m, the end token
+    //    replaces A's own token, C refuses A's S record (observation_ended).
+    { const std::string d=temp_dir();chain_boot_a(d);
+      G3AfterStop w;uint64_t now=0;w.start(now,0.01,-100.0);
+      CHECK(!after_stop(w,&now,0,5));                      // parked after the stop: nothing
+      const char* why=after_stop(w,&now,7.2,2);CHECK(why && !strcmp(why,"stop_moved"));
+      G3Tracker none;G3IoResult mark;
+      const G3IoResult r=g3_observation_end_io(d.c_str(),BOOT_A,why,&none,now,100,&mark);
+      CHECK(r.stage==G3_IO_OK && mark.error==-1 && token_of(d)==end_line(BOOT_A,"stop_moved"));
+      char prev[37];g3_last_start_read(d.c_str(),prev);CHECK(!strcmp(prev,G3_LAST_ENDED));
+      ChainBoot c(d,BOOT_C);
+      CHECK(c.t.state()==G3_CARRIED_UNVERIFIED && !strcmp(c.t.reason(),"observation_ended"));
+      CHECK(has(c.j.last("g3_store"),"\"prev\":\"ended\""));
+      // C wants its own token (the chain resumes with the next observed drive).
+      CHECK(c.t.token_wanted()); }
+    // 2. SAVE LOGS, the car stays parked until power-off: no write; C carries.
+    { const std::string d=temp_dir();chain_boot_a(d);
+      G3AfterStop w;uint64_t now=0;w.start(now,0.01,-100.0);
+      CHECK(!after_stop(w,&now,0,25));
+      CHECK(token_of(d)==token_line(BOOT_A));
+      ChainBoot c(d,BOOT_C);CHECK(c.t.state()==G3_CARRIED && !strcmp(c.t.reason(),"chain_depart")); }
+    // 3. A wheel gap above 2 s that ended, 4. no wheel event for 30 s: both end.
+    { G3AfterStop w;uint64_t now=0;w.start(now,0.01,-100.0);
+      CHECK(!after_stop(w,&now,0,3));CHECK(!after_stop(w,&now,0,2.5,false));
+      const char* why=after_stop(w,&now,0,1);CHECK(why && !strcmp(why,"stop_blind_gap")); }
+    { G3AfterStop w;uint64_t now=0;w.start(now,0.01,-100.0);
+      CHECK(!after_stop(w,&now,0,29,false));
+      const char* why=after_stop(w,&now,0,2,false);CHECK(why && !strcmp(why,"stop_blind_silent")); }
+    // 5. A journal/audit fault ends the observation at once (worker path).
+    { const std::string d=temp_dir();chain_boot_a(d);
+      ChainBoot b(d,BOOT_B);b.gps=true;b.run(0,5);b.run(20,20);b.run(0,15);   // B drives and parks: its S
+      CHECK(token_of(d)==token_line(BOOT_B));
+      G3IoResult mark;
+      const G3IoResult r=g3_observation_end_io(d.c_str(),BOOT_B,"journal_failed",&b.t,b.now,200,&mark);
+      b.t.observation_end(b.j,b.now,"journal_failed",r,&mark);
+      CHECK(r.stage==G3_IO_OK && token_of(d)==end_line(BOOT_B,"journal_failed"));
+      CHECK(has(b.j.last("\"event\":\"observation_end\""),"\"reason\":\"journal_failed\",\"result\":\"written\""));
+      // Idempotent: a second call journals nothing more.
+      b.t.observation_end(b.j,b.now,"journal_failed",r,&mark);
+      CHECK(b.j.count("\"event\":\"observation_end\"")==1 && b.t.observation_ended());
+      // No further token or record request of this tracker.
+      const size_t before=b.landed.size();b.run(20,10);b.run(0,15);CHECK(b.landed.size()==before);
+      ChainBoot c(d,BOOT_C);CHECK(!strcmp(c.t.reason(),"observation_ended")); }
+    // 6. The token cannot be written (g3-last-start is a directory): the
+    //    departure mark replaces the S record; C reads an M (moving_at_end).
+    { const std::string d=temp_dir();chain_boot_a(d);
+      CHECK(!unlink((d+"/"+G3_LAST_START_NAME).c_str()) && !mkdir((d+"/"+G3_LAST_START_NAME).c_str(),0700));
+      ChainBoot b(d,BOOT_B);
+      G3IoResult mark;
+      const G3IoResult r=g3_observation_end_io(d.c_str(),BOOT_B,"capture_stop",&b.t,b.now,200,&mark);
+      b.t.observation_end(b.j,b.now,"capture_stop",r,&mark);
+      CHECK(r.stage!=G3_IO_OK && mark.stage==G3_IO_OK);
+      CHECK(has(b.j.last("\"event\":\"observation_end\""),"\"result\":\"mark_written\""));
+      G3Record rec;CHECK(g3_load(d.c_str(),&rec)==G3_LOAD_OK && rec.state=='M' && !(rec.flags&G3_FLAG_HEADING));
+      ChainBoot c(d,BOOT_C);CHECK(!strcmp(c.t.reason(),"moving_at_end"));
+      CHECK(!rmdir((d+"/"+G3_LAST_START_NAME).c_str())); }
+    // 7. A door wake after the end token (B only stands): the token stays,
+    //    C still refuses; D drives and parks with GPS: its own token and S;
+    //    E carries D's record again.
+    { const std::string d=temp_dir();chain_boot_a(d);
+      G3Tracker none;G3IoResult mark;g3_observation_end_io(d.c_str(),BOOT_A,"stop_moved",&none,0,100,&mark);
+      ChainBoot b(d,BOOT_B);b.run(0,120);
+      CHECK(b.landed.empty() && token_of(d)==end_line(BOOT_A,"stop_moved") && !strcmp(b.t.reason(),"observation_ended"));
+      ChainBoot c(d,BOOT_C);CHECK(!strcmp(c.t.reason(),"observation_ended"));
+      ChainBoot dd(d,BOOT_D);dd.gps=true;dd.run(0,5);dd.run(20,20);dd.run(0,15);
+      CHECK(token_of(d)==token_line(BOOT_D));
+      ChainBoot e(d,BOOT_C);CHECK(e.t.state()==G3_CARRIED && !strcmp(e.t.reason(),"chain_depart")); }
+    // 8. Builds before 1.0.10 read only "mx5g3start 1 <id>\n" (50 bytes):
+    //    the end line is malformed for them (unread), so they refuse too.
+    { char line[128];const size_t n=g3_last_end_line(BOOT_A,"stop_moved",line,sizeof line);
+      static const char head[]="mx5g3start 1 ";
+      CHECK(n && !(n==sizeof head-1+37 && !memcmp(line,head,sizeof head-1)));
+      CHECK(g3_last_end_line("unknown","x",line,sizeof line)==0);
+      CHECK(g3_last_end_line(BOOT_A,"Bad Why!",line,sizeof line) && end_line(BOOT_A,"_ad__hy_")==line); }
+}
+// Review fixes B1/B2 (G3_OBSERVATION_END_2026-11-15.md): the capture stop
+// ends the observation at once when this boot already moved away from the
+// stored state, and the post-stop watch continues from the boot's own watch.
+static navigation::G3Motion motion_of(const ChainBoot& b) {
+    navigation::G3Motion m;memset(&m,0,sizeof m);m.distance_m=b.dist;m.turn_rad=0;return m;
+}
+static void stop_review_fixes() {
+    // B1 (a): B rolls 3 m on A's S record; its watch fired ("moved") but the
+    // token write is held (idle rule): the stop must end the observation.
+    { const std::string d=temp_dir();chain_boot_a(d);
+      ChainBoot b(d,BOOT_B);b.run(0,20);b.block="journal_draining";b.run(10.8,1);
+      CHECK(token_of(d)==token_line(BOOT_A) && b.t.token_wanted());
+      CHECK(b.t.stop_needs_end(motion_of(b),b.w.check(b.now))); }
+    // B1 (b): B only stands: the post-stop watch may start (carry kept).
+    { const std::string d=temp_dir();chain_boot_a(d);
+      ChainBoot b(d,BOOT_B);b.run(0,60);
+      CHECK(!b.t.stop_needs_end(motion_of(b),b.w.check(b.now))); }
+    // B1 (c): A itself, parked with its S on disk, rolls 1 m with the
+    // departure mark held: the mark is owed, the stop ends the observation.
+    { const std::string d=temp_dir();
+      ChainBoot a(d,BOOT_A);a.gps=true;a.run(20,30);a.run(0,10);
+      CHECK(landed(a)=="TS");
+      CHECK(!a.t.stop_needs_end(motion_of(a),0));
+      a.block="journal_draining";a.run(1.8,2);
+      CHECK(a.t.stop_needs_end(motion_of(a),0)); }
+    // B1 (d), second review: movement the MODEL never admitted (yaw stream
+    // missing, wheels going on) after this boot's own S record: only the raw
+    // watch sees it; its reference follows the S records.
+    { const std::string d=temp_dir();
+      ChainBoot a(d,BOOT_A);a.gps=true;a.run(20,30);a.run(0,10);
+      CHECK(landed(a)=="TS" && a.t.s_heading_writes()==1);
+      a.w.mark_ref();
+      CHECK(!a.w.moved_since_ref() && !a.t.stop_needs_end(motion_of(a),0,a.w.moved_since_ref()));
+      uint16_t raw[4];raw_wheels(7.2,raw);
+      for(unsigned k=1;k<=12;++k)a.w.wheel(a.now+k*100000000ULL,raw);   // 2 m/s for 1.2 s: 2.2 m, not admitted
+      CHECK(a.w.moved_since_ref() && a.t.stop_needs_end(motion_of(a),0,a.w.moved_since_ref())); }
+    // B2: the post-stop watch continues from the boot watch's last receipt.
+    { G3TokenWatch boot;boot.start(0,0.01,-100.0);
+      uint16_t raw[4];raw_wheels(0,raw);boot.wheel(1000000000ULL,raw);
+      G3AfterStop w;w.start(4000000000ULL,0.01,-100.0,&boot,1200000000ULL);
+      w.wheel(4000000000ULL,raw);                       // 3 s after the last receipt
+      const char* why=w.check(4000000000ULL);CHECK(why && !strcmp(why,"stop_blind_gap")); }
+    { G3TokenWatch boot;boot.start(0,0.01,-100.0);
+      uint16_t raw[4];raw_wheels(7.2,raw);boot.wheel(1000000000ULL,raw);    // rolling 2 m/s at the stop
+      G3AfterStop w;w.start(2500000000ULL,0.01,-100.0,&boot,1100000000ULL);
+      w.wheel(2500000000ULL,raw);                       // 1.5 s later: 3 m integrated
+      const char* why=w.check(2500000000ULL);CHECK(why && !strcmp(why,"stop_moved")); }
+    { G3TokenWatch boot;boot.start(0,0.01,-100.0);   // second review: standing at the stop, 2 m/s 1.2 s later
+      uint16_t still[4],roll[4];raw_wheels(0,still);raw_wheels(7.2,roll);boot.wheel(1000000000ULL,still);
+      G3AfterStop w;w.start(2200000000ULL,0.01,-100.0,&boot,1100000000ULL);
+      w.wheel(2200000000ULL,roll);                      // the whole 1.2 s at 2 m/s: 2.4 m
+      CHECK(w.watch.distance_m>2.39 && w.watch.distance_m<2.41);
+      const char* why=w.check(2200000000ULL);CHECK(why && !strcmp(why,"stop_moved")); }
+    { G3TokenWatch boot;   // no receipt this boot: the stop time is the seed
+      G3AfterStop w;w.start(1500000000ULL,0.01,-100.0,&boot,1000000000ULL);
+      uint16_t raw[4];raw_wheels(0,raw);w.wheel(2000000000ULL,raw);
+      CHECK(!w.check(2000000000ULL));
+      w.wheel(4500000000ULL,raw);
+      const char* why=w.check(4500000000ULL);CHECK(why && !strcmp(why,"stop_blind_gap")); }
+}
 int main(int argc,char** argv) {
     if(argc==3 && !strcmp(argv[1],"--two-boot"))return two_boot(argv[2]);
     codec();
@@ -2583,6 +2733,8 @@ int main(int argc,char** argv) {
     token_chain();
     token_gate();
     token_fifth();
+    observation_end();
+    stop_review_fixes();
     g3_send_adapter();   // configures the process-global adapter: last
     std::printf("test_g3: %u checks passed\n",checks);
     return 0;

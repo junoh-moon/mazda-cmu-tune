@@ -117,8 +117,14 @@ static bool g3_scenario(const std::string& s) {
 // failures no longer turn the store off, the one synchronous attempt fails
 // too, and the boot's own S record still lands (the next boot refuses it:
 // prev unread).
+// Observation end (validation/G3_OBSERVATION_END_2026-11-15.md): after the
+// capture stop the worker keeps watching the wheels. g3_idle: they stay at
+// zero, nothing is written and the earlier boot's token stays; g3_stop_moved:
+// the car rolls 2 m/s after the stop: the observation-end token
+// ("mx5g3end 1 <boot> stop_moved") replaces it.
 static bool token_scenario(const std::string& s) {
-    return s=="g3_idle" || s=="g3_restart" || s=="g3_blind" || s=="g3_unadmitted" || s=="g3_token_dir";
+    return s=="g3_idle" || s=="g3_restart" || s=="g3_blind" || s=="g3_unadmitted" || s=="g3_token_dir" ||
+           s=="g3_stop_moved";
 }
 static bool g3_send_scenario(const std::string& s) {
     return s=="g3_send" || s=="g3_send_conflict" || s=="g3_send_off" || s=="g3_send_abort" ||
@@ -299,6 +305,8 @@ int main(int argc,char** argv) {
     // is lost during it (cancel before the rename); g3_stop: the capture
     // stops during it (stop flag before the rename, no wait).
     if(g3_scenario(scenario))g3_fsync_hook=slow_fsync;
+    // The post-stop wheel watch ends with the test (the product: power-off).
+    g3_after_stop_limit_ns=2500000000ULL;
     alarm(scenario=="budget"?80:scenario=="main"?80:g3_scenario(scenario)?150:60);
     if(scenario=="budget")kmh=59;
     char root[]="/tmp/mx5dr-worker-beta-XXXXXX";assert(mkdtemp(root));
@@ -447,17 +455,30 @@ int main(int argc,char** argv) {
         }
         { std::ifstream tf(token_file.c_str());std::stringstream b;b<<tf.rdbuf();token_mid=b.str(); }
         assert(!mkdir((logs+"/capture.stop").c_str(),0700));
+        // After the stop: the wheel stream goes on (still, or 2 m/s for
+        // g3_stop_moved) while the worker finishes and then watches it.
+        if(scenario=="g3_idle" || scenario=="g3_stop_moved") {
+            const uint64_t after=clock_ns(0);
+            for(unsigned ms=0;ms<=3400;ms+=20) {
+                until(after+uint64_t(ms)*1000000ULL);
+                N::RawEvent r=N::RawEvent();r.kind=N::WHEELS;
+                r.epoch=1;r.receive_seq=++sequence;r.received_ns=clock_ns(0);r.count=1;r.reverse=0;
+                for(unsigned i=0;i<4;++i)r.raw[i]=scenario=="g3_stop_moved" && ms>=1500?uint16_t(10720):uint16_t(10000);
+                if(!sender.send_event(r))break;
+            }
+        }
         assert(!pthread_join(worker_thread,0));
         std::string token_end;
         { std::ifstream tf(token_file.c_str());std::stringstream b;b<<tf.rdbuf();token_end=b.str(); }
         std::string worker_file;
         { std::ifstream wf((logs+"/"+mx5::runtime::G3_WORKER_BOOT_NAME).c_str());std::stringstream b;b<<wf.rdbuf();worker_file=b.str(); }
-        std::string loaded,token_rows;unsigned tokens=0,written=0,written_s=0,disabled=0;
+        std::string loaded,token_rows,observation;unsigned tokens=0,written=0,written_s=0,disabled=0;
         std::ifstream f((logs+"/trace.0.jsonl").c_str());std::string line;
         while(std::getline(f,line)) {
             if(line.find("{\"kind\":\"g3_store\"")!=0)continue;
             if(line.find("\"event\":\"loaded\"")!=std::string::npos || line.find("\"event\":\"rejected\"")!=std::string::npos)loaded=line;
             if(line.find("\"event\":\"token\"")!=std::string::npos) { ++tokens;token_rows+=line+"\n"; }
+            if(line.find("\"event\":\"observation_end\"")!=std::string::npos)observation+=line+"\n";
             if(line.find("\"event\":\"written\"")!=std::string::npos) {
                 ++written;if(line.find("\"st\":\"S\"")!=std::string::npos)++written_s;
             }
@@ -474,10 +495,18 @@ int main(int argc,char** argv) {
                 assert(has_text(loaded,"\"reason\":\"chain_depart\"") &&
                        has_text(loaded,"\"prev\":\"cccccccc\",\"swap\":\"lazy\""));
                 assert(token_mid==earlier_token && worker_file==std::string("mx5g3worker 1 ")+own_boot+"\n");
-                // ... and the capture stop (the rest of the boot is not observed)
-                // swaps it synchronously.
-                assert(tokens==1 && has_text(token_rows,"\"reason\":\"capture_stop\",\"result\":\"sync\"") &&
-                       token_end==own_token);
+                // ... and the capture stop (SAVE LOGS) no longer swaps it: the
+                // worker watches the wheels after the stop; they stay at zero,
+                // so the earlier record stays carryable.
+                assert(tokens==0 && token_end==earlier_token);
+                assert(has_text(observation,"\"reason\":\"capture_stop\",\"result\":\"watch_wheels\""));
+            } else if(scenario=="g3_stop_moved") {
+                // The car rolled after the stop: the observation-end token.
+                assert(token_mid==earlier_token &&
+                       token_end==std::string("mx5g3end 1 ")+own_boot+" stop_moved\n");
+                assert(has_text(observation,"\"result\":\"watch_wheels\""));
+                char prev[37];mx5::runtime::g3_last_start_read(logs.c_str(),prev);
+                assert(!strcmp(prev,mx5::runtime::G3_LAST_ENDED));
             } else if(scenario=="g3_restart") {
                 assert(has_text(loaded,"\"reason\":\"not_prev_boot\"") &&
                        has_text(loaded,(std::string("\"prev\":\"")+std::string(own_boot,8)+"\",\"swap\":\"eager_restart\"").c_str()) &&
@@ -494,7 +523,12 @@ int main(int argc,char** argv) {
             } else if(scenario=="g3_unadmitted") {
                 assert(has_text(loaded,"\"reason\":\"chain_depart\""));
                 assert(tokens==1 && has_text(token_rows,"\"reason\":\"moved\",\"result\":\"written\"") &&
-                       token_mid==own_token && token_end==own_token);
+                       token_mid==own_token);
+                // The 8 m the MODEL never admitted moved the car off the
+                // earlier S record (raw watch): the capture stop ends the
+                // observation at once (G3_OBSERVATION_END, second review).
+                assert(token_end==std::string("mx5g3end 1 ")+own_boot+" capture_stop\n" &&
+                       has_text(observation,"\"reason\":\"capture_stop\",\"result\":\"written\""));
             } else {
                 assert(has_text(loaded,"\"reason\":\"chain_depart\""));
                 assert(tokens==1 && has_text(token_rows,"\"reason\":\"blind_silent\",\"result\":\"written\"") &&

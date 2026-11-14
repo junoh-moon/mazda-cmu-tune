@@ -906,6 +906,9 @@ void journal_lag_guard(Journal& j,uint64_t now) {
 // generation carried in every hand-off (ABA).
 mx5::runtime::G3Mailbox g3_mailbox;
 mx5::runtime::G3FsyncHook g3_fsync_hook=0;
+// Tests only: the post-capture-stop wheel watch (g3_after_stop) gives up
+// after this long without writing (0: until power-off, the product).
+uint64_t g3_after_stop_limit_ns=0;
 std::atomic<uint32_t> g3_epoch(0);
 // Starts the store thread once per process; false: no store this boot (also
 // after a capture stop or a worker exit stopped it).
@@ -1005,6 +1008,57 @@ void g3_token_terminal(Journal& j,mx5::runtime::G3Tracker& g3,const char* root,c
   if(n>0 && size_t(n)<sizeof dir)
     r=mx5::runtime::g3_last_start_write_io(dir,boot_id,mx5::runtime::G3_LAST_START_SYNC_TEMP);
   g3.token_sync(j,clock_ns(0),why,r);
+}
+// Observation end (validation/G3_OBSERVATION_END_2026-11-15.md): a garage-on
+// boot stops observing before ignition-off (journal or audit fault, no store
+// thread, capture stop without the wheel watch): the observation-end token,
+// or the departure mark when it cannot be written, so the next boot never
+// carries a heading recorded before the unobserved rest of this boot.
+// Without the garage carry, the earlier lazy-token terminal write.
+void g3_observation_end(Journal& j,mx5::runtime::G3Tracker& g3,const char* root,const char* boot_id,
+                        const char* why) {
+  if(!g3.active() || !g3.garage()) { g3_token_terminal(j,g3,root,boot_id,why);return; }
+  if(g3.observation_ended())return;   // once per worker (the fault path runs every turn)
+  char dir[512];
+  const int n=snprintf(dir,sizeof dir,"%s/logs",root);
+  if(n<=0 || size_t(n)>=sizeof dir)return;
+  mx5::runtime::G3IoResult mark;
+  const mx5::runtime::G3IoResult r=mx5::runtime::g3_observation_end_io(dir,boot_id,why,&g3,clock_ns(0),
+                                                                        mx5::runtime::g3_realtime_s(),&mark);
+  g3.observation_end(j,clock_ns(0),why,r,&mark);
+}
+// After a capture stop (SAVE LOGS, menus 4/6): the journal is closed; keep
+// reading the wheel stream and write the observation-end token only when the
+// car moves, the stream had a gap or went silent (G3AfterStop). Returns at
+// that write, when logs/ is gone (removal) or, in tests, after
+// g3_after_stop_limit_ns. No journal row: the token line names the reason.
+template<class Receiver>
+void g3_after_stop(Receiver& motion,mx5::runtime::G3Tracker& g3,const char* root,const char* boot_id,
+                   const N::ModelProfile& model,const mx5::runtime::G3TokenWatch& boot_watch,uint64_t cutoff) {
+  char dir[512];
+  const int n=snprintf(dir,sizeof dir,"%s/logs",root);
+  if(n<=0 || size_t(n)>=sizeof dir)return;
+  mx5::runtime::G3AfterStop watch;
+  const uint64_t begin=clock_ns(0);
+  watch.start(begin,model.wheel_kmh_per_count,model.wheel_zero_kmh,&boot_watch,cutoff);
+  for(;;) {
+    const uint64_t now=clock_ns(0);
+    if(g3_after_stop_limit_ns && now-begin>=g3_after_stop_limit_ns)return;
+    struct stat st;
+    if(lstat(dir,&st) || !S_ISDIR(st.st_mode))return;
+    for(unsigned i=0;i<256;++i) {
+      N::RawEvent e=N::RawEvent();N::ReceiveDiagnostic d=N::ReceiveDiagnostic();
+      const N::ReceiveResult r=motion.receive(&e,&d);
+      if(r==N::CHANNEL_EMPTY)break;
+      if(r==N::CHANNEL_EVENT && e.kind==N::WHEELS)watch.wheel(e.received_ns,e.raw);
+    }
+    if(const char* why=watch.check(clock_ns(0))) {
+      mx5::runtime::G3IoResult mark;
+      mx5::runtime::g3_observation_end_io(dir,boot_id,why,&g3,clock_ns(0),mx5::runtime::g3_realtime_s(),&mark);
+      return;
+    }
+    if(motion.wait_for_input(200)<0) { const struct timespec pause={0,200000000};nanosleep(&pause,0); }
+  }
 }
 // Why BETA stays disabled at startup (0: it may arm). A boot row that did
 // not reach the file in time is "journal_not_durable", distinct from a
@@ -1788,7 +1842,11 @@ void* run_worker_association(const char* root,const char* motion_channel,const c
     }
     g3.start(clock_ns(0),g3_on,!beta_core?"beta_core_unavailable":"marker",boot_id,chain,
              mx5::runtime::g3_realtime_s(),load,stored,g3_garage,prev_boot,swap);
-    if(g3.token_wanted())g3_watch.start(clock_ns(0),model.wheel_kmh_per_count,model.wheel_zero_kmh);
+    // The raw wheel watch runs for every garage-on boot: the lazy token reads
+    // its trigger while the token is wanted, the post-stop watch continues
+    // from its last receipt (G3AfterStop).
+    if(g3.token_wanted() || (g3.active() && g3.garage()))
+      g3_watch.start(clock_ns(0),model.wheel_kmh_per_count,model.wheel_zero_kmh);
   }
   // G3 first-connection bearing send (g3_send.h): only with the tracker
   // (BETA, no g3-off marker); one window per worker, never re-armed.
@@ -1821,7 +1879,7 @@ void* run_worker_association(const char* root,const char* motion_channel,const c
     g3.journal_start(j,clock_ns(0));
     if(g3.active() && !g3_store_thread(root)) {
       g3.store_unavailable(j,clock_ns(0),"no_store_thread");
-      g3_token_terminal(j,g3,root,boot_id,"no_store_thread");
+      g3_observation_end(j,g3,root,boot_id,"no_store_thread");
     }
   }
   if (hook_installed && (config.mode == 2 || beta_requested) && !boot_durable && !j.failed) {
@@ -1856,6 +1914,8 @@ void* run_worker_association(const char* root,const char* motion_channel,const c
   uint64_t drain_calls=0;
   bool source_disabled=false;
   bool adapter_fault_reported=false;
+  bool post_stop_watch=false;
+  unsigned g3_ref_writes=0;   // the raw watch's reference follows the S records
   mx5::runtime::WorkerTick model_tick;
   for (;;) {
     j.poll();   // adopt a writer-thread failure before any decision below
@@ -1880,7 +1940,17 @@ void* run_worker_association(const char* root,const char* motion_channel,const c
         source.reset(cutoff);source_disabled=true;
         freeze_capture();
         g3_mailbox.stop.store(1,std::memory_order_release);
-        g3_token_terminal(j,g3,root,boot_id,"capture_stop");
+        // Garage carry with the wheel stream: watch the wheels after the
+        // stop (g3_after_stop); otherwise the observation ends here.
+        // Not when this boot already moved away from the stored state or the
+        // stop drops a store/token write (stop_needs_end): then it ends now.
+        if(g3.active() && g3.garage() && capture &&
+           !g3.stop_needs_end(navigation.g3_motion(),g3.token_wanted()?g3_watch.check(cutoff):0,
+                              g3_watch.moved_since_ref())) {
+          post_stop_watch=true;
+          const mx5::runtime::G3IoResult none={mx5::runtime::G3_IO_OK,0,0,mx5::runtime::G3_STEP_NONE,0,0};
+          g3.observation_end(j,cutoff,"capture_stop",none,0,"watch_wheels");
+        } else g3_observation_end(j,g3,root,boot_id,"capture_stop");
         // capture.stop takes precedence: OBSERVE is already set; drop any
         // stored BETA candidate and record why.
         beta.disable(j,cutoff,"capture_stop");
@@ -1975,7 +2045,7 @@ void* run_worker_association(const char* root,const char* motion_channel,const c
       // (fsync or rename), and no later write is accepted.
       g3_mailbox.cancel_gen.fetch_add(1,std::memory_order_acq_rel);
       g3_mailbox.stop.store(1,std::memory_order_release);
-      g3_token_terminal(j,g3,root,boot_id,j.failed?"journal_failed":"audit_fault");
+      g3_observation_end(j,g3,root,boot_id,j.failed?"journal_failed":"audit_fault");
     }
     if(shadow && (j.failed || __sync_fetch_and_add(&audit_fault,0))) {
           navigation.reset(navigation.context());
@@ -1990,7 +2060,7 @@ void* run_worker_association(const char* root,const char* motion_channel,const c
     if(capture && !j.failed)drain_motion(j,motion_batch,motion,navigation,holdout,
         shadow && model_session.available() && model_bus.available(),
         bus_boundary?model_bus.since_ns():model_session.since_ns(),bus_boundary,
-        g3.token_wanted()?&g3_watch:0);
+        g3.token_wanted() || (g3.active() && g3.garage())?&g3_watch:0);
     if(side_capture && !j.failed)drain_channels(j,side_channels);
     if(stopping) {
       lds.close_channel();
@@ -2001,6 +2071,7 @@ void* run_worker_association(const char* root,const char* motion_channel,const c
         if(assist)journal_assist(j,assist->status(),clock_ns(0));
         finish_capture(j,boot_id,cutoff,clock_ns(0),&source);
       }
+      if(post_stop_watch)g3_after_stop(motion,g3,root,boot_id,model,g3_watch,cutoff);
       return 0; // Even failed finalization cannot reopen this capture.
     }
     now=clock_ns(0);
@@ -2069,6 +2140,7 @@ void* run_worker_association(const char* root,const char* motion_channel,const c
       const char* g3_cancel=mx5::runtime::g3_cancel_reason(
           g3_io_block(j,beta.state(),g3_now,false,mx5::runtime::g3_cancel_ignores_replacing(g3)),g3_sample_now,g3);
       g3_pump(j,g3,g3_worker_epoch,g3_cancel);
+      if(g3.s_heading_writes()!=g3_ref_writes) { g3_ref_writes=g3.s_heading_writes();g3_watch.mark_ref(); }
       // Review P3: the token is due but the store thread cannot write it
       // (its own failure limit, or the store went off for record failures):
       // one synchronous attempt on the worker, as at the terminal points,

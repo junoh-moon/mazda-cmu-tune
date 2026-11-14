@@ -21,6 +21,7 @@ status() {
     echo "menus     : $(item_state menus)"
     echo "cache     : $(item_state cache)"
     echo "meters    : $(item_state meters)"
+    echo "xmvoice   : $(item_state xmvoice)"
     p=confirmed; [ -f "$BASE/probation" ] && p="pending ($(cat "$BASE/probation") boots)"
     [ "$(item_state phase1)" = on ] || p=-
     echo "label     : $(cat "$BASE/state" 2>/dev/null || echo none)  ui: $p"
@@ -86,14 +87,18 @@ profiler_off() {
 }
 
 # Optional items go on and off with phase 1: menus (hidden entries and the Meters entry hook,
-# systemApp.js), cache (Opera memory caches, opera.ini) and meters (the Applications app folder link). A file another tool changed is left alone and never blocks
+# systemApp.js), cache (Opera memory caches, opera.ini), meters (the Applications app folder link)
+# and xmvoice (the satellite radio's two voice plugins, renamed: with the SiriusXM services off
+# each polls for them 20 times, 1 s apart, inside the voice service's 45 s start limit).
+# A file another tool changed is left alone and never blocks
 # phase 1; a failed change is put back. Only a warning either way.
-OPTIONAL='menus cache meters'
+OPTIONAL='menus cache meters xmvoice'
 optional_on() {
     for it in $OPTIONAL; do
         ms=$(item_state "$it")
         case "$ms" in
-            on|off) if item_precheck "$it" on && item_on "$it"; then continue; fi   # on: updates
+            # on: updates; mixed: finishes a change a power cut interrupted (xmvoice has two files)
+            on|off|mixed) if item_precheck "$it" on && item_on "$it"; then continue; fi
                  [ "$ms" = on ] || [ "$(item_state "$it")" = off ] || item_off "$it"
                  echo "WARN: $it left as it was ($(item_state "$it"))";;
             *) echo "WARN: $it skipped ($ms)";;

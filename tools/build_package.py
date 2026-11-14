@@ -10,12 +10,20 @@ Inputs (used only to prove the recipes; their results stay in <out>-oracle for t
                    mazda-aa-dr docs/toolchain.md). Without it the package has no daemon binary and
                    tools/make_release_zip.py refuses it; host tests do not need it.
 """
-import argparse, hashlib, os, re, shutil, subprocess, sys
+import argparse, hashlib, json, os, re, shutil, subprocess, sys
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 VERSION = '1.2.3'
 # Meters: the app folder is linked into the GUI apps directory (manifest kind "link")
 METERS_LINK = ('meters', '/jci/gui/apps/_cmumeters', 'link', '/data_persist/cmu-tune/meters/gui/_cmumeters')
+
+# xmvoice: the satellite radio's two voice plugins are renamed in place (manifest kind "hide",
+# recipe column "<new name>:<md5 of the stock file>"). With the SiriusXM services off
+# (profiles/phase1.json) each one asks the XM manager 20 times, 1 s apart, inside the voice
+# service's start: about 40 s of its 45 s start limit, after which the unit would restart. The
+# plugin loader takes every name that contains "vui_plugin_" and ".so", so the new name has no ".so".
+HIDE = [('xmvoice', '/jci/vui/plugins/vui_plugin_satradio.so', 'vui_plugin_satradio.cmutune-off'),
+        ('xmvoice', '/jci/vui/plugins/vui_plugin_xmaudio.so', 'vui_plugin_xmaudio.cmutune-off')]
 
 
 def md5(path):
@@ -98,6 +106,13 @@ def main():
         for item, target, kind, recipe, _ in TARGETS:
             m.write(f'{item} {target} {kind} {recipe}\n')
         m.write(' '.join(METERS_LINK) + '\n')
+        off = [s for g in json.load(open(os.path.join(REPO, 'profiles/phase1.json')))['groups'] for s in g['disable']]
+        if 'jciXMMGR' not in off:
+            raise SystemExit('xmvoice hides the XM voice plugins, but the profile keeps jciXMMGR on')
+        for item, target, new in HIDE:
+            if '.so' in new or '/' in new or ':' in new:
+                raise SystemExit(f'bad hidden name {new!r}: the plugin loader would still take it')
+            m.write(f'{item} {target} hide {new}:{md5(os.path.join(a.rootfs, target.lstrip("/")))}\n')
 
     # Meters: GUI files as they are, the daemon built for the CMU (glibc 2.11, ARMv7 softfp)
     shutil.copytree(os.path.join(REPO, 'meters/gui'), os.path.join(out, 'meters/gui'))

@@ -22,6 +22,8 @@ cp "$ROOTFS/jci/gui/framework/js/Websockets.js" "$F/jci/gui/framework/js/"
 cp "$ROOTFS/jci/gui/apps/system/js/systemApp.js" "$F/jci/gui/apps/system/js/"
 cp "$ROOTFS/jci/opera/opera_home/opera.ini" "$F/jci/opera/opera_home/"
 cp "$ROOTFS/jci/scripts/stage_1.sh" "$F/jci/scripts/"
+mkdir -p "$F/jci/vui/plugins"   # the two XM voice plugins (item xmvoice renames them)
+cp "$ROOTFS/jci/vui/plugins/vui_plugin_satradio.so" "$ROOTFS/jci/vui/plugins/vui_plugin_xmaudio.so" "$F/jci/vui/plugins/"
 cp "$ROOTFS/etc/syslog-ng.conf" "$F/data/log/syslog-ng.conf"
 echo "123.45 100.00" > "$F/proc/uptime"
 echo "0123456789abcdef" > "$F/proc/sys/kernel/random/boot_id"
@@ -37,6 +39,10 @@ export CMUTUNE_ROOT=$F
 menu() { printf '%s\n' "$@" 0 | "$SHELL_BIN" "$PKG/menu" 2>&1; }
 same() { cmp -s "$F/$1" "$ORIG/$1"; }
 m5() { md5sum "$1" | cut -d' ' -f1; }
+# the satellite radio's two voice plugins (item xmvoice): under their stock names, or renamed
+XP=$F/jci/vui/plugins; XR=$ROOTFS/jci/vui/plugins
+xm_stock() { for n in satradio xmaudio; do cmp -s "$XP/vui_plugin_$n.so" "$XR/vui_plugin_$n.so" && [ ! -e "$XP/vui_plugin_$n.cmutune-off" ] || return 1; done; }
+xm_hidden() { for n in satradio xmaudio; do cmp -s "$XP/vui_plugin_$n.cmutune-off" "$XR/vui_plugin_$n.so" && [ ! -e "$XP/vui_plugin_$n.so" ] || return 1; done; }
 ORACLE=$REPO/out/cmutune-oracle   # host patcher results for this car (tools/build_package.py)
 want() { awk -v t="$1" '$1==t {print $3}' "$ORACLE/expected.txt"; }
 
@@ -66,6 +72,7 @@ ML=$F/jci/gui/apps/_cmumeters; MT=/data_persist/cmu-tune/meters/gui/_cmumeters
 check 'phase1 on: meters app copied' '[ -f "$F$MT/js/cmumetersHook.js" ] && [ -f "$F$MT/templates/CmuMeters/js/CmuMetersTmplt.js" ]'
 check 'phase1 on: meters link in the GUI apps folder' '[ -L "$ML" ] && [ "$(readlink "$ML")" = "$MT" ] && menu | grep -q "^meters    : on"'
 check 'phase1 on: menus hook loads the meters entry' 'grep -q "apps/_cmumeters/js/cmumetersHook.js" "$F/jci/gui/apps/system/js/systemApp.js"'
+check 'phase1 on: XM voice plugins renamed, same bytes, no ".so" name left for the loader' 'xm_hidden && ! ls "$XP" | grep -q "\.so" && menu | grep -q "^xmvoice   : on"'
 check 'phase1 on: meters daemon copied executable (when built)' '[ ! -f "$PKG/meters/cmumetersd" ] || [ -x "$F/data_persist/cmu-tune/meters/cmumetersd" ]'
 check 'phase1 on: only one syslog line differs' '[ "$(awk "NR==FNR {a[FNR]=\$0; next} a[FNR]!=\$0 {c++} END {print c+0}" "$ORIG/data/log/syslog-ng.conf" "$F/data/log/syslog-ng.conf")" = 1 ]'
 
@@ -79,6 +86,7 @@ o=$(menu 4)
 for p in jci/sm/sm.conf jci/sm/sm_WCP.conf jci/gui/framework/js/Websockets.js data/log/syslog-ng.conf jci/gui/apps/system/js/systemApp.js jci/opera/opera_home/opera.ini; do
     check "phase1 off: $p byte-identical" "same $p"
 done
+check 'phase1 off: XM voice plugins back under their names' 'xm_stock && menu | grep -q "^xmvoice   : off"'
 check 'phase1 off: meters link removed' '[ ! -e "$ML" ] && [ ! -L "$ML" ] && menu | grep -q "^meters    : off"'
 
 # something else at the meters path (another tool): never touched, phase 1 still on, warned
@@ -93,6 +101,31 @@ ln -s /elsewhere "$ML"
 o=$(menu 3)
 check 'meters foreign link: left alone' 'echo "$o" | grep -q "WARN: meters skipped (foreign)" && [ "$(readlink "$ML")" = /elsewhere ]'
 o=$(menu 4); rm -f "$ML"
+# an XM voice plugin with other bytes (another firmware or tool): never renamed, phase 1 still on, warned
+echo x >> "$XP/vui_plugin_xmaudio.so"
+o=$(menu 3)
+check 'xmvoice foreign: phase 1 on anyway, neither plugin renamed, warned' 'echo "$o" | grep -q "^Phase 1 on" && echo "$o" | grep -q "WARN: xmvoice skipped (foreign)" && [ -f "$XP/vui_plugin_satradio.so" ] && [ -f "$XP/vui_plugin_xmaudio.so" ] && [ ! -e "$XP/vui_plugin_satradio.cmutune-off" ]'
+o=$(menu 4)
+check 'xmvoice foreign: phase 1 off, files untouched' 'echo "$o" | grep -q "^Phase 1 off" && [ -f "$XP/vui_plugin_xmaudio.so" ] && [ ! -e "$XP/vui_plugin_xmaudio.cmutune-off" ]'
+cp "$XR/vui_plugin_xmaudio.so" "$XP/vui_plugin_xmaudio.so"
+# both names present (someone copied the plugin back): foreign, nothing is overwritten or removed
+o=$(menu 3); cp "$XR/vui_plugin_satradio.so" "$XP/vui_plugin_satradio.so"
+o=$(menu 4)
+check 'xmvoice both names present: foreign, both files kept' 'echo "$o" | grep -q "^Phase 1 off" && [ -f "$XP/vui_plugin_satradio.so" ] && [ -f "$XP/vui_plugin_satradio.cmutune-off" ] && menu | grep -q "^xmvoice   : foreign"'
+rm -f "$XP/vui_plugin_satradio.cmutune-off"
+# one plugin renamed, the other not (as after a power cut between the two renames): mixed; the
+# next install finishes it, off puts both back
+check 'xmvoice half renamed: mixed' 'menu | grep -q "^xmvoice   : mixed"'
+o=$(menu 3)
+check 'xmvoice half renamed: the next install finishes it' 'xm_hidden && ! echo "$o" | grep -q "WARN: xmvoice"'
+o=$(menu 4)
+check 'xmvoice: off puts both back' 'xm_stock'
+# an install from before the item existed (plugins under their stock names, phase 1 on): the next install renames them
+o=$(menu 3); for n in satradio xmaudio; do mv "$XP/vui_plugin_$n.cmutune-off" "$XP/vui_plugin_$n.so"; done
+check 'xmvoice update: off while phase 1 is on' 'menu | grep -q "^xmvoice   : off" && menu | grep -q "^phase1    : on"'
+o=$(menu 3)
+check 'xmvoice update: turned on by the next install' 'xm_hidden && menu | grep -q "^xmvoice   : on"'
+o=$(menu 4)
 # an update replaces the app folder in one piece; learned values stay
 o=$(menu 3); echo 'k_rpm_per_kmh 25.0 brk_g_per_count 0.002' > "$F/data_persist/cmu-tune/meters-state.txt"
 : > "$F$MT/js/stale-from-old-version.js"
@@ -424,11 +457,13 @@ check 'probation: 1 after an unconfirmed boot' '[ "$(cat "$F/data_persist/cmu-tu
 boot
 check 'probation: 2, still phase 1' '[ "$(cat "$F/data_persist/cmu-tune/probation")" = 2 ] && [ "$(m5 "$F/jci/sm/sm.conf")" = "$(want /jci/sm/sm.conf)" ]'
 check 'probation: meters link there before the rollback' '[ -L "$F/jci/gui/apps/_cmumeters" ]'
+check 'probation: XM voice plugins renamed before the rollback' 'xm_hidden'
 check 'probation: menus hidden before the rollback' '[ "$(m5 "$F/jci/gui/apps/system/js/systemApp.js")" = "$(want /jci/gui/apps/system/js/systemApp.js)" ]'
 boot
 for p in jci/sm/sm.conf jci/sm/sm_WCP.conf jci/gui/framework/js/Websockets.js data/log/syslog-ng.conf jci/gui/apps/system/js/systemApp.js jci/opera/opera_home/opera.ini; do
     check "rollback: $p byte-identical" "same $p"
 done
+check 'rollback: XM voice plugins back under their names' 'xm_stock'
 check 'rollback: label stock, probation cleared' '[ "$(cat "$F/data_persist/cmu-tune/state")" = stock ] && [ ! -f "$F/data_persist/cmu-tune/probation" ]'
 check 'rollback: record written' '[ -n "$(ls "$F"/data_persist/cmu-tune/logs/rollback-*.txt 2>/dev/null)" ]'
 check 'rollback: profiler hook kept' '[ "$(m5 "$F/jci/scripts/stage_1.sh")" = "$(want /jci/scripts/stage_1.sh)" ]'
@@ -614,7 +649,7 @@ rm -rf "$F/proc/mounts" "$F/proc/4242" "$F/proc/4243" "$F/proc/4244" "$F/fakemou
 
 # ---- 8: delete everything CMU TUNE keeps on the CMU (the second half of REMOVE, car/touch.sh)
 B=$F/data_persist/cmu-tune
-all_same() { for p in jci/sm/sm.conf jci/sm/sm_WCP.conf jci/gui/framework/js/Websockets.js jci/scripts/stage_1.sh data/log/syslog-ng.conf jci/gui/apps/system/js/systemApp.js jci/opera/opera_home/opera.ini; do same "$p" || return 1; done; }
+all_same() { for p in jci/sm/sm.conf jci/sm/sm_WCP.conf jci/gui/framework/js/Websockets.js jci/scripts/stage_1.sh data/log/syslog-ng.conf jci/gui/apps/system/js/systemApp.js jci/opera/opera_home/opera.ini; do same "$p" || return 1; done; xm_stock; }
 o=$(menu 1 3)
 o=$(menu 8)
 check 'delete all: refused while installed, nothing deleted' 'echo "$o" | grep -q "FAIL: profiler is on; nothing deleted" && [ -f "$B/boot.sh" ] && [ -f "$B/installed-version" ]'

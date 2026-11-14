@@ -158,6 +158,7 @@ check_firmware() {
 err() { echo "FAIL: $*"; return 1; }
 
 # manifest line: <item> <target path> <recipe kind: sm | text> <recipe file in recipes/>
+# (two more kinds change no file content: "link" and "hide", see link_state and hide_state)
 # Nothing OEM-derived is shipped: each target is edited on the car by car/smedit.awk or
 # car/textedit.awk from its recipe. What was done is recorded per target in $BASE/applied/*.rec:
 #   line 1: md5 of the original (also kept as the backup file)
@@ -246,8 +247,25 @@ link_state() {
     elif [ -e "$ROOT$1" ]; then echo foreign
     else echo off; fi
 }
+# Hidden files (manifest kind "hide"; the recipe column is "<new name>:<md5>"): a stock file this
+# tool renames inside its own folder so that the firmware no longer loads it. Nothing is copied
+# or edited, so there is no backup and no record. off = the stock name holds the pinned file and
+# the new name is free, on = the reverse, foreign = anything else (never touched).
+hide_name() { echo "$ROOT${1%/*}/${2%%:*}"; }
+hide_state() {
+    hs_n=$(hide_name "$1" "$2"); hs_sum=${2#*:}
+    if [ -f "$ROOT$1" ] && [ ! -L "$ROOT$1" ] && [ ! -e "$hs_n" ] && [ ! -L "$hs_n" ] &&
+        [ "$(md5 "$ROOT$1")" = "$hs_sum" ]; then echo off
+    elif [ ! -e "$ROOT$1" ] && [ ! -L "$ROOT$1" ] && [ -f "$hs_n" ] && [ ! -L "$hs_n" ] &&
+        [ "$(md5 "$hs_n")" = "$hs_sum" ]; then echo on
+    else echo foreign; fi
+}
 target_state() {   # path kind recipe
-    if [ "$2" = link ]; then link_state "$1" "$3"; else file_state "$1"; fi
+    case "$2" in
+        link) link_state "$1" "$3";;
+        hide) hide_state "$1" "$3";;
+        *) file_state "$1";;
+    esac
 }
 
 # The Meters folder is replaced by two renames (install_runtime). If that was interrupted,
@@ -342,6 +360,7 @@ item_precheck() {
     pc_rc=0
     manifest_lines "$1" > "$ROOT/tmp/cmutune.p.$$"
     while read -r _ path kind recipe; do
+        [ "$kind" != hide ] || continue   # foreign is refused above; either way it is one rename
         if [ "$kind" = link ]; then   # foreign is refused above; on needs what it points to
             if [ "$2" = on ] && [ ! -d "$ROOT$recipe" ]; then err "missing $recipe; nothing done"; pc_rc=1; break; fi
             continue
@@ -388,6 +407,16 @@ item_on() {
             say "on : $path"; did=1
             continue
         fi
+        if [ "$kind" = hide ]; then
+            case "$(hide_state "$path" "$recipe")" in
+                on) continue;;
+                foreign) err "changed by another tool meanwhile: $path"; on_rc=1; break;;
+            esac
+            { mv "$ROOT$path" "$(hide_name "$path" "$recipe")" && sync; } 2>/dev/null
+            [ "$(hide_state "$path" "$recipe")" = on ] || { err "cannot hide $path"; on_rc=1; break; }
+            say "on : $path"; did=1
+            continue
+        fi
         rmd5=$(md5 "$HERE/recipes/$recipe")
         ! up_to_date "$path" "$rmd5" || continue
         cur=$rr_cur; b=$(backup_name "$path")   # the content the state was judged on
@@ -419,6 +448,10 @@ item_on() {
         while read -r _ path kind recipe; do
             if [ "$kind" = link ]; then
                 [ "$(link_state "$path" "$recipe")" != on ] || rm -f "$ROOT$path"
+                continue
+            fi
+            if [ "$kind" = hide ]; then
+                [ "$(hide_state "$path" "$recipe")" != on ] || mv "$(hide_name "$path" "$recipe")" "$ROOT$path" 2>/dev/null || :
                 continue
             fi
             file_state_set "$path"
@@ -457,6 +490,16 @@ item_off() {
             rm -f "$ROOT$path" 2>/dev/null; sync
             if [ "$(link_state "$path" "$recipe")" = off ]; then say "off: $path"; restored=1
             else err "cannot remove link $path"; off_rc=1; fi
+            continue
+        fi
+        if [ "$kind" = hide ]; then
+            case "$(hide_state "$path" "$recipe")" in
+                off) continue;;
+                foreign) err "changed by another tool meanwhile: $path"; off_rc=1; continue;;
+            esac
+            mv "$(hide_name "$path" "$recipe")" "$ROOT$path" 2>/dev/null; sync
+            if [ "$(hide_state "$path" "$recipe")" = off ]; then say "off: $path"; restored=1
+            else err "cannot put back $path"; off_rc=1; fi
             continue
         fi
         file_state_set "$path"

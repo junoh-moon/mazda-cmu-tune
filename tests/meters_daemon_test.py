@@ -223,6 +223,46 @@ class FakeVbs:
         self.s.close()
 
 
+def window_setting_test(exe, tmp):
+    """The TRACE time window (10/20/60 s) is a setting like the shift point: kept in the state
+    file, so the next start (a restart of the unit) shows the window chosen before."""
+    state = os.path.join(tmp, 'st_win')
+    def run(text, do=None):
+        if text is not None:
+            open(state, 'w').write(text)
+        s0 = socket.socket(); s0.bind(('127.0.0.1', 0)); port = s0.getsockname()[1]; s0.close()
+        d = subprocess.Popen([exe, '--shm', os.path.join(tmp, 'none'), '--port', str(port), '--log', os.path.join(tmp, 'l_win'),
+                              '--state', state, '--pid', os.path.join(tmp, 'p_win'), '--dbus', os.path.join(tmp, 'nobus'),
+                              '--idle-after-ms', '0'])   # 0: no boot delay before state-file writes
+        time.sleep(0.3)
+        try:
+            ws = Ws(port)
+            j = wait_for(ws, lambda j: 'win' in j, 3)
+            if do:
+                do(ws)
+            ws.s.close()
+            return j
+        finally:
+            d.terminate()
+            try:
+                d.wait(3)
+            except subprocess.TimeoutExpired:
+                d.kill()
+    # a state file written by 1.2.2 has no "win": 10 s, and the settings before it are read as before
+    j = run('k_rpm_per_kmh 26.0000 brk_g_per_count 0\nshift 6500 on 1 beep 0 scale 1\n')
+    check(j and j['win'] == 10 and j['shift'] == 6500 and j['beep'] == 0 and j['scale'] == 1, 'state file without a TRACE window: 10 s, other settings read')
+    def choose(ws):
+        ws.send_text('{"set":1,"win":60}')
+        k = wait_for(ws, lambda k: k.get('win') == 60, 2)
+        check(k and k['win'] == 60, 'TRACE window set to 60 s')
+    run(None, choose)
+    check('shift 6500 on 1 beep 0 scale 1 win 60\n' in open(state).read(), 'TRACE window written to the state file')
+    j = run(None)
+    check(j and j['win'] == 60 and j['shift'] == 6500, 'the next start shows the 60 s window again')
+    j = run('k_rpm_per_kmh 26.0000 brk_g_per_count 0\nshift 6500 on 1 beep 0 scale 1 win 45\n')
+    check(j and j['win'] == 10 and j['scale'] == 1, 'a state file with an unknown TRACE window: 10 s')
+
+
 def dbus_voltage_test(exe, tmp):
     """Voltage over D-Bus against a private dbus-daemon (skipped when the host has none)."""
     r = subprocess.run([exe, '--dbus', '/' + 'x' * 200], capture_output=True, text=True)
@@ -1640,6 +1680,13 @@ def main():
         ws.send_text('{"set":1,"scale":7}')
         time.sleep(0.3)
         check(ws.latest()['scale'] == 2, 'an unknown rpm scale is ignored')
+        check(ws.latest()['win'] == 10, 'TRACE window default 10 s')
+        ws.send_text('{"set":1,"win":20}')
+        j = wait_for(ws, lambda j: j['win'] == 20, 2)
+        check(j and j['win'] == 20 and j['scale'] == 2, 'TRACE window set to 20 s, the other settings stay')
+        ws.send_text('{"set":1,"win":30}')
+        time.sleep(0.3)
+        check(ws.latest()['win'] == 20, 'a TRACE window other than 10, 20, 60 is ignored')
         # ping -> pong
         ws.send_text('hi', op=9)
         op = None
@@ -1828,7 +1875,8 @@ def main():
             d.kill()
     check(d.returncode == 0, f'clean exit on SIGTERM (rc={d.returncode})')
     check(os.path.exists(state) and 'k_rpm_per_kmh' in open(state).read(), 'learned factors saved')
-    check('shift 2000 on 1 beep 1 scale 2' in open(state).read(), 'shift and scale settings kept in the state file')
+    check('shift 2000 on 1 beep 1 scale 2 win 20\n' in open(state).read(), 'shift, scale and TRACE window settings kept in the state file')
+    window_setting_test(exe, tmp)
     dbus_voltage_test(exe, tmp)
     background_test(exe, tmp)
     downshift_test(exe, tmp)

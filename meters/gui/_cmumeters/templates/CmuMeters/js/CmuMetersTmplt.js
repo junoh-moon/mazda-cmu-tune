@@ -31,7 +31,7 @@ var CMUMETERS = {
     DS_GRADES: [["?", "dim"], ["OVER", "crit"], ["UNDER", "crit"], ["OK", "ok"]],   // TRACE downshift grade (daemon: 0-3): word, colour
     TRACE_TOL_PX: 0.3,           // TRACE plot: a point this close (px) to a level line is left out of the path
     TRACE_REDRAW_RPM: 12, TRACE_REDRAW_PCT: 0.2,   // a newest-slot change below these (< 0.3 px) does not redraw
-    traceSec: 10,                // kept while the GUI runs, like the page
+    traceSec: 10,                // the daemon keeps it (setting "win"), so it also survives a restart
     TAU_MS: 70,
     SWIPE_PX: 80, SWIPE_MS: 800,  // a page swipe: at least this far, at most this long
     BRK_FULL_BAR: 100,           // brake gauges are full at 100 bar (as the Civic Type R's 0-100 bar gauge;
@@ -105,12 +105,16 @@ CmuMetersModel.prototype.onMessage = function (text)
     this.dataAt = this.now();
     if (prevAt && this.dataAt - prevAt > CMUMETERS.STALE_MS) { this.armed = false; this.fired = false; }   // a gap is not a rise
     // each setting follows the daemon unless it was changed here in the last 3 s or is not sent yet
-    var keys = ["shift", "shon", "beep", "scale"], i, k, q = CMUMETERS.pending;
+    var keys = ["shift", "shon", "beep", "scale", "win"], i, k, q = CMUMETERS.pending;
     for (i = 0; i < keys.length; i++) {
         k = keys[i];
         if (typeof d[k] !== "number") { continue; }
         if (q && q.hasOwnProperty(k)) { continue; }
         if (this.dataAt - (this.localAt[k] || 0) <= 3000) { continue; }
+        if (k === "win") {   // the TRACE time window lives outside cfg (it outlives the screen)
+            if (CMUMETERS.TRACE_WINDOWS.indexOf(d[k]) >= 0) { CMUMETERS.traceSec = d[k]; }
+            continue;
+        }
         this.cfg[k] = (k === "shift" || k === "scale") ? d[k] : (d[k] ? 1 : 0);
     }
     this._shiftCheck(typeof d.rpm === "number" && isFinite(d.rpm) && d.live ? d.rpm : null);
@@ -444,7 +448,11 @@ function CmuMetersTmplt(uiaId, parentDiv, templateID, controlProperties)
         return true;
     };
     if (CMUMETERS.pending) {   // changes not yet sent from an earlier screen
-        for (var pk in CMUMETERS.pending) { if (CMUMETERS.pending.hasOwnProperty(pk)) { this.model.setCfg(pk, CMUMETERS.pending[pk]); } }
+        for (var pk in CMUMETERS.pending) {
+            if (!CMUMETERS.pending.hasOwnProperty(pk)) { continue; }
+            if (pk === "win") { this.model.localAt.win = this.model.now(); }   // traceSec already holds it
+            else { this.model.setCfg(pk, CMUMETERS.pending[pk]); }
+        }
     }
     this._connect();
     this._loop();
@@ -554,6 +562,14 @@ CmuMetersTmplt.prototype._setShift = function (rpm, save)
 {
     this.model.setCfg("shift", rpm);
     if (save) { this._send({ shift: this.model.cfg.shift }); }
+};
+
+// the TRACE time window: shown at once, kept by the daemon like the shift settings
+CmuMetersTmplt.prototype._setWin = function (sec)
+{
+    CMUMETERS.traceSec = sec;
+    this.model.localAt.win = this.model.now();
+    this._send({ win: sec });
 };
 
 CmuMetersTmplt.prototype._toast = function (text)
@@ -675,7 +691,7 @@ CmuMetersTmplt.prototype._onTap = function (x, y)
     }
     if (CMUMETERS.PAGES[CMUMETERS.page] === "TRACE" && y < 60 && x >= 556) {   // 10 s / 20 s / 60 s
         var w = Math.floor((x - 556) / 74);
-        if (w >= 0 && w < CMUMETERS.TRACE_WINDOWS.length) { CMUMETERS.traceSec = CMUMETERS.TRACE_WINDOWS[w]; }
+        if (w >= 0 && w < CMUMETERS.TRACE_WINDOWS.length) { this._setWin(CMUMETERS.TRACE_WINDOWS[w]); }
         return;
     }
     if (y > 430) {   // page dots: a target of 20 px around each
@@ -1419,7 +1435,7 @@ CmuMetersTmplt.prototype.handleControllerEvent = function (eventID)
         else if (CMUMETERS.PAGES[CMUMETERS.page] === "ENGINE") { this.panel = true; }   // shift alert panel
         else if (CMUMETERS.PAGES[CMUMETERS.page] === "TRACE") {   // next time window
             var ws = CMUMETERS.TRACE_WINDOWS, wi = ws.indexOf(CMUMETERS.traceSec);
-            CMUMETERS.traceSec = ws[(wi + 1) % ws.length];
+            this._setWin(ws[(wi + 1) % ws.length]);
         }
         return "consumed";
     case "leftStart": case "rightStart": case "up": case "down": case "upStart": case "downStart":

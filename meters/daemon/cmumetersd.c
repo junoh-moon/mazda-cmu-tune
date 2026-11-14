@@ -1056,6 +1056,9 @@ static void motion_reset(void)
 #define SHIFT_MAX 7500
 static int g_shift_rpm = 7000, g_shift_on = 1, g_beep_on = 1;
 static int g_scale = 0;   /* ENGINE rpm scale: 0 auto (TRACK from a 5,000 shift point), 1 linear, 2 track */
+static int g_win = 10;    /* TRACE time window the page shows: 10, 20 or 60 s */
+
+static int win_ok(long w) { return w == 10 || w == 20 || w == 60; }
 
 static int shift_clamp(long r)
 {
@@ -1067,14 +1070,17 @@ static void load_state(void)
 {
     FILE *f = fopen(g_state_path, "r");
     double k, b;
-    int r, on, bp, sc;
+    int r, on, bp, sc, w;
     if (!f) return;
     /* brk_g_per_count is from versions that learned the brake scale; read and ignored */
     if (fscanf(f, "k_rpm_per_kmh %lf brk_g_per_count %lf ", &k, &b) == 2) {
         if (k >= K_MIN && k <= K_MAX) g_k_rpm_per_kmh = k;
         if (fscanf(f, "shift %d on %d beep %d", &r, &on, &bp) == 3) {   /* absent in older files */
             g_shift_rpm = shift_clamp(r); g_shift_on = on != 0; g_beep_on = bp != 0;
-            if (fscanf(f, " scale %d", &sc) == 1 && sc >= 0 && sc <= 2) g_scale = sc;   /* absent before */
+            if (fscanf(f, " scale %d", &sc) == 1) {   /* absent before */
+                if (sc >= 0 && sc <= 2) g_scale = sc;
+                if (fscanf(f, " win %d", &w) == 1 && win_ok(w)) g_win = w;   /* absent before 1.2.3 */
+            }
         }
     }
     fclose(f);
@@ -1085,8 +1091,8 @@ static void save_state(void)
     static char last[256];   /* what is on flash: the same content is not written again */
     char tmp[512], text[256];
     FILE *f;
-    snprintf(text, sizeof text, "k_rpm_per_kmh %.4f brk_g_per_count 0\nshift %d on %d beep %d scale %d\n", g_k_rpm_per_kmh,
-             g_shift_rpm, g_shift_on, g_beep_on, g_scale);
+    snprintf(text, sizeof text, "k_rpm_per_kmh %.4f brk_g_per_count 0\nshift %d on %d beep %d scale %d win %d\n", g_k_rpm_per_kmh,
+             g_shift_rpm, g_shift_on, g_beep_on, g_scale, g_win);
     if (!strcmp(text, last)) return;
     snprintf(tmp, sizeof tmp, "%s.new", g_state_path);
     f = fopen(tmp, "w");
@@ -2419,9 +2425,9 @@ static int build_frame(char *buf, size_t cap, uint64_t t)
         }
         n = snprintf(buf, cap,
                      "{\"t\":%llu,\"smdb\":%d,\"live\":%d,\"v\":%s,\"rpm\":%s,\"gear\":%s,\"ay\":%s,\"ax\":%s,"
-                     "\"thr\":%s,\"brk\":%s,\"ct\":%s,\"it\":%s,\"ot\":%s,\"volt\":%s,\"shift\":%d,\"shon\":%d,\"beep\":%d,\"scale\":%d,\"cut\":%d%s}",
+                     "\"thr\":%s,\"brk\":%s,\"ct\":%s,\"it\":%s,\"ot\":%s,\"volt\":%s,\"shift\":%d,\"shon\":%d,\"beep\":%d,\"scale\":%d,\"win\":%d,\"cut\":%d%s}",
                      (unsigned long long)t, g_cur.map != NULL, live, sv, sr, sg, say, sax, sth, sbr, sct, sit, sot, svo,
-                     g_shift_rpm, g_shift_on, g_beep_on, g_scale, live && g_cut, sds);
+                     g_shift_rpm, g_shift_on, g_beep_on, g_scale, g_win, live && g_cut, sds);
     }
 #undef NUM
     stats_tick(t, buf != NULL);
@@ -2537,14 +2543,15 @@ static int json_int(const char *s, size_t n, const char *key, long *out)   /* "k
 static void handle_text(const char *s, size_t n)
 {
     long v;
-    /* settings from the page: {"set":1,"shift":7200,"shon":1,"beep":0} (any subset) */
+    /* settings from the page: {"set":1,"shift":7200,"shon":1,"beep":0,"scale":2,"win":20} (any subset) */
     if (n >= 8 && !memcmp(s, "{\"set\":1", 8)) {
         if (json_int(s, n, "\"shift\":", &v)) g_shift_rpm = shift_clamp(v);
         if (json_int(s, n, "\"shon\":", &v)) g_shift_on = v != 0;
         if (json_int(s, n, "\"beep\":", &v)) g_beep_on = v != 0;
         if (json_int(s, n, "\"scale\":", &v) && v >= 0 && v <= 2) g_scale = (int)v;
+        if (json_int(s, n, "\"win\":", &v) && win_ok(v)) g_win = (int)v;
         save_state_when_allowed();
-        logf_("shift %d on %d beep %d scale %d", g_shift_rpm, g_shift_on, g_beep_on, g_scale);
+        logf_("shift %d on %d beep %d scale %d win %d", g_shift_rpm, g_shift_on, g_beep_on, g_scale, g_win);
         return;
     }
     /* the page reports its drawing rate every 10 s ({"fps":x,"page":"DRIVE",...}). The latest

@@ -378,10 +378,20 @@ function el() {
   const Lt = parent.children[0].listeners;
   Lt.mousedown({ clientX: 667, clientY: 30 }); clock += 80; Lt.mouseup({ clientX: 667, clientY: 30 });
   check(vm.runInContext('CMUMETERS.traceSec', ctx) === 20 && vm.runInContext('CMUMETERS.page', ctx) === 2, 'tap "20 s": a 20 s window, same page');
+  check(ws.sent[ws.sent.length - 1] === '{"set":1,"win":20}', 'tap "20 s": the window is sent to the daemon (it keeps it over a restart)');
   calls.fillText.length = 0; advance(40);
   check(calls.fillText.indexOf('\u221220 s') >= 0 && calls.fillText.indexOf('\u22125 s') >= 0, '20 s time axis');
   t.handleControllerEvent('selectStart'); t.handleControllerEvent('select');
-  check(vm.runInContext('CMUMETERS.traceSec', ctx) === 60, 'knob press on TRACE: next window (60 s)');
+  check(vm.runInContext('CMUMETERS.traceSec', ctx) === 60 && ws.sent[ws.sent.length - 1] === '{"set":1,"win":60}', 'knob press on TRACE: next window (60 s), sent');
+  // the daemon's value: not while the choice made here is fresh (3 s), then followed; unknown values never
+  feed(Object.assign({}, full, { t: (slot0 + 10) * 100, win: 10 }));
+  const heldLocal = vm.runInContext('CMUMETERS.traceSec', ctx) === 60;
+  clock += 3100; feed(Object.assign({}, full, { t: (slot0 + 10) * 100, win: 20 }));
+  const followed = vm.runInContext('CMUMETERS.traceSec', ctx) === 20;
+  feed(Object.assign({}, full, { t: (slot0 + 10) * 100, win: 45 }));
+  check(heldLocal && followed && vm.runInContext('CMUMETERS.traceSec', ctx) === 20,
+        'the daemon\'s window is followed (after a restart it is the one chosen before), a fresh local choice and unknown values are not overwritten');
+  vm.runInContext('CMUMETERS', ctx).traceSec = 60;
   t.handleControllerEvent('selectStart'); t.handleControllerEvent('select');
   check(vm.runInContext('CMUMETERS.traceSec', ctx) === 10, 'and around to 10 s');
   calls.fillText.length = 0; feed(Object.assign({}, full, { t: (slot0 + 32) * 100 })); advance(40);

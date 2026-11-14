@@ -1,15 +1,17 @@
 #!/bin/sh
 # cmu-tune boot profiler. Started in the background by /jci/scripts/stage_1.sh (first SM stage).
-# Records when key processes and ready flags first appear (seconds from power-on, /proc/uptime),
-# then a resource snapshot about 180 s after power-on. One file per boot; earlier ones are gzipped
+# Writes a resource snapshot about 180 s after power-on (seconds from power-on, /proc/uptime).
+# Service start times are in the SM events it includes (no process polling: a 1 s poll stalled
+# under boot load and saw them seconds late). Only while a probation is armed (see boot.sh) does
+# it watch the UI once per second to confirm it. One file per boot; earlier ones are gzipped
 # and kept within BOOT_BUDGET (oldest first; see the end).
 # Read-only towards the system: it only writes under $BASE/logs and /tmp.
 
 ROOT=${CMUTUNE_ROOT:-}
 BASE=$ROOT/data_persist/cmu-tune
 LOGDIR=$BASE/logs
-POLL_US=${CMUTUNE_POLL_US:-1000000}   # 1 s between polls keeps the profiler's own load low
-POLL_END=${CMUTUNE_POLL_END:-150}     # stop polling milestones at this uptime
+POLL_US=${CMUTUNE_POLL_US:-1000000}   # 1 s between UI polls keeps the profiler's own load low
+CPU_AT=${CMUTUNE_CPU_AT:-60}          # per-core CPU read in between (also at start and snapshot)
 SNAP_AT=${CMUTUNE_SNAP_AT:-180}       # snapshot at this uptime
 HOLD=${CMUTUNE_CONFIRM_HOLD:-60}      # UI must stay up this long (same PIDs) to confirm phase 1
 CONFIRM_END=${CMUTUNE_CONFIRM_END:-300}   # keep watching for confirmation until this uptime
@@ -34,21 +36,113 @@ out=$LOGDIR/boot-$(printf '%04d' "$n")-$bootid.txt
     echo "boot_id=$bootid"
     echo "state=$state"
     echo "profiler_start=$(up)"
+    echo "milestones=smevents"
 } > "$tmp"
 
-seen=' '
-mark() {
-    case "$seen" in *" $1 "*) return 0;; esac
-    seen="$seen$1 "
-    echo "milestone $1 $(up)" >> "$tmp"
+# Light measurements, each a single read (never in a loop):
+# cpu0/cpu1 lines of /proc/stat (USER_HZ ticks since power-on: user nice system idle iowait irq
+# softirq ...), at start, at CPU_AT and at the snapshot, to see how busy each core was.
+cpu_stat() {
+    if [ -r "$ROOT/proc/stat" ]; then
+        awk -v l="$1" -v u="$(up)" '/^cpu[0-9]/ && n < 4 {n++; print "cpu_stat", l, u, $0}
+            END {if (!n) print "cpu_stat", l, u, "unavailable"}' "$ROOT/proc/stat" 2>/dev/null
+    else
+        echo "cpu_stat $1 $(up) unavailable"
+    fi
 }
-
-# name:pattern pairs matched against one `ps` listing per poll
-PROCS='sm:/jci/sm/sm%-f mmui:L_jciMMUI opera:/jci/opera/opera radio:L_jciRadio bds:/jci/bds/bds
-bthf:L_jciBTHF aap_service:/usr/bin/aap_service aapa:L_jciAAPA carplay:L_jciCARPLAY navi:L_jcinavi
-lds:L_jciLDS vbs:L_jciVBS eem:L_jciEem natp:/jci/natp/bin/natp'
-FLAGS='emmc_mount:/var/run/emmc_mount.ready bds_ready:/tmp/bds_ready_flag stage_vr:/var/run/stage_vr_ready
-usb_drivers:/var/run/usb_driver_ready network:/var/run/start_network_ready audio_start:/var/run/audio_start'
+cpu_mid=0
+cpu_stat start >> "$tmp"
+# The profiler's own CPU (its process is always in the real /proc): utime stime of the shell, and
+# cutime cstime of everything it ran (and boot.sh before it, same process), USER_HZ ticks.
+SELF_STAT=${CMUTUNE_SELF_STAT:-/proc/$$/stat}
+self_cpu() {
+    if [ -r "$SELF_STAT" ]; then
+        awk -v l="$1" -v u="$(up)" '{sub(/.*\) /, ""); n++
+            print "self_cpu", l, u, "utime=" $12, "stime=" $13, "cutime=" $14, "cstime=" $15}
+            END {if (!n) print "self_cpu", l, u, "unavailable"}' "$SELF_STAT" 2>/dev/null
+    else
+        echo "self_cpu $1 $(up) unavailable"
+    fi
+}
+# Android Auto start and ACC from the stock running log (process-log writes log.txt and rotates
+# it at 512 KB into log_NNNN.tar.gz; /var is tmpfs, so all of it is from this boot): first "ACC
+# ON", first session CONNECTING / CONNECTED and how often each came, first "Starting link" and
+# "Phone reported version", and how many gst-plugin-scanner lines there were. Its clock is the
+# system clock, which on this unit runs from 0 at power-on like uptime; the difference is
+# recorded. Only times and counts are written, never the rest of a line (it can name the phone).
+# Bounded: the first 8 archives and log.txt, 4 MB of text, lowest priority.
+OEMLOG=$ROOT/var/log/running_log
+OEM_MAX=${CMUTUNE_OEM_MAX:-4194304}
+oem_first() {
+    set --
+    for f in "$OEMLOG"/log_[0-9][0-9][0-9][0-9].tar.gz; do
+        [ -f "$f" ] && [ "$#" -lt 8 ] && set -- "$@" "$f"
+    done
+    lt=; [ -f "$OEMLOG/log.txt" ] && lt=' log.txt'
+    echo "oem_scan=$# archives$lt clock_minus_uptime=$(($(date +%s) - $(upi)))"
+    { for f; do nice -n 19 tar -xzOf "$f"; done; cat "$OEMLOG/log.txt"; } 2>/dev/null | head -c "$OEM_MAX" |
+        nice -n 19 grep -F -e '<I> ACC ON' -e 'eCurStatus=AAP_SESSION_STATE_CONNECT' -e 'Starting link' \
+            -e 'Phone reported version' -e 'gst-plugin-scanner:' 2>/dev/null |
+        awk 'function hit(k) {n[k]++; if (!(k in at)) at[k] = s}
+            function say(k, l) {print l "=" ((k in at) ? at[k] : "not_found")}
+            $1 ~ /^[0-9][0-9]:[0-9][0-9]:[0-9][0-9]\.[0-9]+$/ {
+                split($1, t, ":"); s = sprintf("%.3f", t[1] * 3600 + t[2] * 60 + t[3])
+                if (index($0, "<I> ACC ON")) hit("acc")
+                else if (index($0, "eCurStatus=AAP_SESSION_STATE_CONNECTED,")) hit("con")
+                else if (index($0, "eCurStatus=AAP_SESSION_STATE_CONNECTING,")) hit("cing")
+                else if (index($0, "Starting link")) hit("link")
+                else if (index($0, "Phone reported version")) hit("ver")
+                else if (index($0, "gst-plugin-scanner:")) n["gst"]++
+            }
+            END {say("acc", "oem_acc_on"); say("cing", "oem_aa_connecting")
+                print "oem_aa_connecting_count=" (n["cing"] + 0); say("con", "oem_aa_connected")
+                print "oem_aa_connected_count=" (n["con"] + 0); say("link", "oem_starting_link")
+                say("ver", "oem_phone_version"); print "oem_gst_scanner_lines=" (n["gst"] + 0)}'
+}
+# Front USB from the kernel log (ring buffer, still holding the whole boot at 180 s): when the hub
+# on port 1-1 came up (first enumeration after 5 s) and the first 12 enumerations / disconnects
+# of the device on 1-1.1 (phone or dongle), vendor:product only, and how many there were.
+usb_kernel() {
+    dmesg 2>/dev/null | head -c 1048576 | awk '
+        function ev(w) {n++; if (n <= 12) printf "usb_dev %.3f %s\n", t, w}
+        {sub(/^<[0-9]+>/, ""); any = 1}
+        match($0, /^\[ *[0-9]+\.[0-9]+\] usb 1-1(\.1)?: /) {
+            rest = substr($0, RLENGTH + 1); t = substr($0, 2, index($0, "]") - 2) + 0
+            if ($0 !~ /^\[[^]]*\] usb 1-1\.1: /) {
+                if (hub == "" && t > 5 && index(rest, "New USB device found") == 1) hub = sprintf("%.3f", t)
+            } else if (index(rest, "New USB device found, idVendor=") == 1) {
+                v = rest; sub(/.*idVendor=/, "", v); sub(/[^0-9a-fA-F].*/, "", v)
+                p = rest; sub(/.*idProduct=/, "", p); sub(/[^0-9a-fA-F].*/, "", p)
+                ev("found " v ":" p)
+            } else if (index(rest, "USB disconnect") == 1) ev("disconnect")
+        }
+        END {if (!any) print "kernel_log=not_found"
+            else {print "usb_hub_up=" (hub == "" ? "not_found" : hub); print "usb_dev_events=" (n + 0)}}'
+}
+# GStreamer registry: root's home as passwd gives it (glib uses pw_dir), size and mtime (the clock
+# counts from 1970 at power-on, so about an uptime) of its registry file, and the children CPU of
+# carplayd and aap_service (their plugin scanners), USER_HZ ticks. Shell reads only per process.
+gst_lines() {
+    h=$(awk -F: '$1 == "root" {print $6; exit}' "$ROOT/etc/passwd" 2>/dev/null)
+    echo "root_home=${h:-not_found}"
+    r=$ROOT${h%/}/.gstreamer-0.10/registry.arm.bin
+    if [ -n "$h" ] && [ -f "$r" ] && sm=$(stat -c 'size=%s mtime=%Y' "$r" 2>/dev/null); then
+        echo "gst_registry=$sm"
+    else
+        echo "gst_registry=not_found"
+    fi
+    gc=' '
+    for d in "$ROOT"/proc/[0-9]*; do
+        { read -r line < "$d/stat"; } 2>/dev/null || continue
+        case "$line" in *" (carplayd) "*|*" (aap_service) "*) ;; *) continue;; esac
+        set -- $line
+        c=${2#(}; c=${c%)}; gc="$gc$c "
+        echo "gst_child_cpu $c cutime=${16} cstime=${17}"
+    done
+    for c in carplayd aap_service; do
+        case "$gc" in *" $c "*) ;; *) echo "gst_child_cpu $c not_found";; esac
+    done
+}
 
 # Resource snapshot at SNAP_AT, independent of the confirmation watch (comparable between
 # boots). The boot file is published right after it; later lines are appended to it.
@@ -57,6 +151,11 @@ snapshot() {
     {
         echo "snapshot_uptime=$(up)"
         echo "loadavg=$(cat "$ROOT/proc/loadavg")"
+        self_cpu before_snapshot
+        cpu_stat snapshot
+        oem_first
+        usb_kernel
+        gst_lines
         echo "--- meminfo"; head -8 "$ROOT/proc/meminfo"
         echo "--- free"; free 2>/dev/null
         echo "--- rss_kb pid name"
@@ -76,6 +175,7 @@ snapshot() {
     mv -f "$tmp" "$out" 2>/dev/null || cp "$tmp" "$out"
     rm -f "$tmp"; tmp=$out; snapped=1
     sync
+    self_cpu after_snapshot >> "$tmp"
 }
 
 # Probation counts boots since phase 1 was armed (boot.sh adds 1 at every boot start). At 0 the
@@ -92,24 +192,14 @@ pid_of() { echo "$listing" | awk -v p="$1" 'index($0, p) {print $1; exit}'; }
 # UI confirmation for the phase 1 probation (see boot.sh): MMUI and Opera must both be running
 # with the same PIDs for HOLD seconds in a row. A process that disappears or restarts (new PID)
 # starts the count again, so a UI that comes up and then crashes or loops is not confirmed.
-# While confirmation is pending, polling continues past POLL_END up to CONFIRM_END.
+# The UI is polled only while confirmation is pending, up to CONFIRM_END; otherwise no polling.
 ui_pids=''; ui_since=0; polls=0
-while [ "$polls" -le "$CONFIRM_END" ]; do   # poll count also bounds the loop if uptime stalled
+while armed_booted && [ "$polls" -le "$CONFIRM_END" ]; do   # count bounds it if uptime stalled
     polls=$((polls + 1))
     u=$(upi)
-    if [ "$u" -ge "$POLL_END" ]; then
-        armed_booted && [ "$u" -lt "$CONFIRM_END" ] || break
-    fi
+    [ "$u" -lt "$CONFIRM_END" ] || break
     listing=$(ps 2>/dev/null)
-    if [ "$u" -lt "$POLL_END" ]; then
-        for pair in $PROCS; do
-            name=${pair%%:*}; pat=$(echo "${pair#*:}" | tr '%' ' ')
-            case "$listing" in *"$pat"*) mark "$name";; esac
-        done
-        for pair in $FLAGS; do
-            [ -e "$ROOT${pair#*:}" ] && mark "${pair%%:*}"
-        done
-    fi
+    [ "$cpu_mid" = 1 ] || [ "$u" -lt "$CPU_AT" ] || { cpu_stat mid >> "$tmp"; cpu_mid=1; }
     [ "$snapped" = 1 ] || [ "$u" -lt "$SNAP_AT" ] || snapshot
     if armed_booted; then
         pm=$(pid_of L_jciMMUI); po=$(pid_of /jci/opera/opera)
@@ -128,7 +218,9 @@ while [ "$polls" -le "$CONFIRM_END" ]; do   # poll count also bounds the loop if
 done
 ! armed_booted || echo "unconfirmed $(up)" >> "$tmp"
 
-[ "$snapped" = 1 ] || { while [ "$(upi)" -lt "$SNAP_AT" ]; do sleep 5; done; snapshot; }
+sleep_until() { w=$(($1 - $(upi))); [ "$w" -le 0 ] || sleep "$w"; }
+[ "$cpu_mid" = 1 ] || [ "$snapped" = 1 ] || { sleep_until "$CPU_AT"; cpu_stat mid >> "$tmp"; cpu_mid=1; }
+[ "$snapped" = 1 ] || { sleep_until "$SNAP_AT"; while [ "$(upi)" -lt "$SNAP_AT" ]; do sleep 5; done; snapshot; }
 # Earlier boot files are gzipped (this boot's stays plain: lines may still be added) with the
 # meters daemon's steps: a temp file, tested, read back and compared, synced, renamed, synced;
 # only then the plain file goes, so a power cut never loses one. Then the oldest go while all
@@ -168,5 +260,6 @@ if ! saving; then
     rm -f "$lst"
 fi
 rm -f "$pb"
+self_cpu end >> "$out"
 sync
 exit 0

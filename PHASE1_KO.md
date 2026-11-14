@@ -203,6 +203,22 @@
   - mazda-aa-dr의 제거 메뉴는 순정 파일을 되돌리지 않고 자기 토큰만 지웁니다(uninstall.sh 확인). 최적화가 지워지지 않습니다.
   - mazda-aa-dr의 펌웨어 고정 목록(`firmware.sha256`)은 AA와 LDS 바이너리 10개뿐입니다. `Websockets.js`, `opera.ini`, 로그 설정과 겹치지 않습니다.
 
+### 부팅 기록기를 가볍게 (2026-11-15, 1.2.4)
+
+- **이전**: 매 부팅 150초까지(확인 중인 부팅은 300초까지) 1초마다 `ps` 한 번과 `echo|tr` 약 14번을 돌려 `milestone` 줄을 남겼습니다. 이 값은 부하 때문에 0.6~47초 늦게 찍혀 쓸 수 없었고(중앙값 약 5초), 정확한 시작 시각은 같은 기록의 SM 이벤트에 이미 있습니다. `ps` 결과가 실제로 필요한 곳은 설치 직후의 UI 확인뿐입니다.
+- **이제**: 확인할 것이 없는 부팅(probation 없음)에서는 감시를 하지 않고 60초(코어별 CPU 읽기)와 180초(스냅숏)까지 잡니다. 확인 중인 부팅에서는 UI 확인용 `ps`만 돌리고, 확인되거나 300초가 되면 멈춥니다. 확인 규칙과 자동 복구는 그대로입니다. `milestone` 줄은 없어지고 `milestones=smevents` 한 줄이 대신 들어갑니다.
+- **호스트 픽스처에서 잰 값**: 평소 부팅에서 실행한 명령 4673 → 208개, `ps` 140 → 1번.
+- **새 줄(모두 180초 스냅숏에서 한 번, 가장 낮은 우선순위. 시각은 가동 시간 초)**
+  - `cpu_stat start|mid|snapshot <t> cpu0 …` / `cpu1 …`: `/proc/stat`의 코어별 누적값(1/100초). 두 번 읽은 차이로 코어별 사용률을 냅니다.
+  - `self_cpu before_snapshot|after_snapshot|end <t> utime= stime= cutime= cstime=`: 기록기 자신과 그것이 실행한 명령의 CPU. 차이로 스냅숏과 뒷정리의 비용을 봅니다.
+  - `oem_scan=<n> archives … clock_minus_uptime=<s>`: 읽은 순정 running 로그 묶음 수와, 시스템 시계에서 가동 시간을 뺀 값(차에서는 약 0이라 아래 `oem_*` 시각이 곧 가동 시간).
+  - `oem_acc_on`, `oem_aa_connecting`(+`_count`), `oem_aa_connected`(+`_count`), `oem_starting_link`, `oem_phone_version`: 시동, Android Auto 세션 연결 시도·완료, 수신 라이브러리의 링크 시작, 폰 버전 보고의 첫 시각. 없으면 `not_found`.
+  - `usb_hub_up`, `usb_dev <t> found <vid>:<pid>|disconnect`(처음 12건), `usb_dev_events`: 허브가 켜진 시각과 앞 포트(1-1.1) 기기가 붙고 떨어진 시각. 제조사·제품 번호만 적습니다.
+  - `root_home`, `gst_registry=size= mtime=`, `gst_child_cpu <carplayd|aap_service> cutime= cstime=`, `oem_gst_scanner_lines`: GStreamer 플러그인 목록 파일이 쓰인 시각(시계가 1970에서 시작하므로 mtime이 곧 가동 시간)과 스캔에 든 CPU.
+  - 원본이 없거나 읽을 수 없으면 `unavailable`/`not_found`를 적고 계속합니다. 기기 이름, 주소, 일련번호는 적지 않습니다(픽스처에 가짜 값을 심어 확인).
+- **쓰임**: Android Auto 연결에서 차와 동글 중 어느 쪽이 병목인지(§10의 블루투스 사슬 건, `private/research/tuning-bt-chain-20261114`), 플러그인 목록 스캔이 Android Auto 시작과 겹치는지(`private/research/tuning-gst-registry-20261114`), 코어 배치를 부팅마다 판단합니다. 두 건 모두 이번에는 변경을 넣지 않았습니다(저장된 1단계 부팅에서 기대 이득이 평균 1초 미만).
+- **차에서 볼 것**: `self_cpu` 실제 값, running 로그 읽기의 비용(추정 0.5~1초), `clock_minus_uptime`이 약 0인지.
+
 ## 8. Miatafy 주장에 대한 독립 검증
 
 - **G1-6**: Miatafy는 "대기 중인 전환이 이제 전달된다"고 설명합니다. 하지만 순정 코드의 `_isStack`은 대기열 항목의 메시지 본문 전체를 `"focusStack"`, `"transition"`이라는 문자열과 비교합니다. 그래서 프로토타입에 붙이더라도 일치하는 항목이 없습니다.

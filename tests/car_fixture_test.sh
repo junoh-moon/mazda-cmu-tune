@@ -348,6 +348,13 @@ mkdir -p "$F/orig-boots"; cp "$L"/boot-*.txt "$F/orig-boots/"
 CMUTUNE_POLL_END=0 CMUTUNE_SNAP_AT=0 "$SHELL_BIN" "$F/data_persist/cmu-tune/profiler.sh"
 log=$(ls "$F"/data_persist/cmu-tune/logs/boot-*.txt 2>/dev/null | head -1)
 check 'profiler: wrote a boot log' '[ -n "$log" ] && grep -q "^schema=1" "$log" && grep -q "^state=stock" "$log" && grep -q "^snapshot_uptime=123.45" "$log"'
+# the earlier lines keep their places and formats; the new ones only add lines
+check 'profiler: header lines and sections as before' '[ "$(head -n 5 "$log" | tr "\n" " ")" = "schema=1 boot=11 boot_id=01234567 state=stock profiler_start=123.45 " ] && [ "$(grep "^--- " "$log" | tr "\n" "|")" = "--- meminfo|--- free|--- rss_kb pid name|--- cpu_ticks pid comm utime stime|--- ps|--- top|--- smctl|--- smevents|" ] && [ "$(grep -n -e "^snapshot_uptime=" -e "^loadavg=" -e "^--- meminfo" "$log" | cut -d: -f2 | cut -c1-8 | tr "\n" " ")" = "snapshot loadavg= --- memi " ]'
+check 'profiler: no polled milestones, one line says where they are' '! grep -q "^milestone " "$log" && [ "$(grep -c "^milestones=smevents$" "$log")" = 1 ]'
+# no /proc/stat and no stock logs in this fixture: said so, nothing else breaks
+check 'profiler: per-core CPU unavailable is said three times' '[ "$(grep -Ec "^cpu_stat (start|mid|snapshot) 123.45 unavailable$" "$log")" = 3 ]'
+check 'profiler: own CPU at three points' '(for p in before_snapshot after_snapshot end; do grep -Eq "^self_cpu $p [0-9.]+ utime=[0-9]+ stime=[0-9]+ cutime=[0-9]+ cstime=[0-9]+$" "$log" || exit 1; done)'
+check 'profiler: no stock running log: not found' 'grep -Eq "^oem_scan=0 archives clock_minus_uptime=-?[0-9]+$" "$log" && grep -qx "oem_acc_on=not_found" "$log" && grep -qx "oem_aa_connected=not_found" "$log"'
 gz_same() { [ -f "$L/$1.gz" ] && [ ! -e "$L/$1" ] && gzip -dc "$L/$1.gz" | cmp -s - "$F/orig-boots/$1"; }
 check 'profiler: earlier boot records gzipped (same bytes), this boot plain, no temp file' 'gz_same boot-0003-aaaa0003.txt && gz_same boot-0005-aaaa0005.txt && gz_same boot-0010-aaaa0010.txt && [ "$log" = "$L/boot-0011-01234567.txt" ] && ! ls "$L" | grep -q tmp'
 # over the budget the oldest records go; this boot's stays even alone over it
@@ -364,7 +371,7 @@ check 'profiler: a left-over SAVE LOGS mark and gzip temp file are removed at bo
 rm -f "$L/boot-0009-aaaa0009.txt.gz"
 # SAVE LOGS starting while the profiler gzips (a stub nice makes its mark): that gzip finishes,
 # nothing more is gzipped or deleted
-mkdir -p "$F/stub"; printf '#!/bin/sh\n: > "%s/.saving"\nPATH=%s exec nice "$@"\n' "$L" "$PATH" > "$F/stub/nice"; chmod +x "$F/stub/nice"
+mkdir -p "$F/stub"; printf '#!/bin/sh\n[ "$3" != gzip ] || : > "%s/.saving"\nPATH=%s exec nice "$@"\n' "$L" "$PATH" > "$F/stub/nice"; chmod +x "$F/stub/nice"
 if [ "$(PATH=$F/stub:$PATH "$SHELL_BIN" -c 'command -v nice')" = "$F/stub/nice" ]; then
     printf 'boot 12\n' > "$L/boot-0012-aaaa0012.txt"
     PATH=$F/stub:$PATH CMUTUNE_BOOT_BUDGET=1 CMUTUNE_POLL_END=0 CMUTUNE_SNAP_AT=0 "$SHELL_BIN" "$F/data_persist/cmu-tune/profiler.sh"
@@ -549,6 +556,7 @@ rm -f "$F"/data_persist/cmu-tune/logs/rollback-*.txt
 STUB=$F.stub; mkdir -p "$STUB"; trap 'rm -rf "$F" "$ORIG" "$STUB"' EXIT
 cat > "$STUB/ps" <<PS
 #!/bin/sh
+echo x >> "$STUB/ps.calls"
 n=\$((\$(cut -d' ' -f1 "$F/proc/uptime" | cut -d. -f1) - 119))
 pid=\$(sed -n "\${n}p" "$STUB/opera.pids"); [ \$n -le \$(wc -l < "$STUB/opera.pids") ] || pid=\$(tail -n 1 "$STUB/opera.pids")
 echo '  266 cmu  0:01 {[SM]MainThread} /jci/sm/sm -f /jci/sm/sm.conf -e /tmp/smevents.txt'
@@ -586,13 +594,14 @@ echo 0 > "$PROB"
 uiboot 1300 1300 1300 1301
 check 'restarted UI: count restarts, then confirmed' 'grep -q "^ui_restart 123.00 was=1200 1300 now=1200 1301" "$log" && grep -q "^confirmed 128.00 hold=5 pids=1200 1301" "$log" && [ ! -f "$PROB" ]'
 check 'confirm: phase 1 still on' '[ "$(m5 "$F/jci/sm/sm.conf")" = "$(want /jci/sm/sm.conf)" ]'
-check 'confirm: milestones recorded' 'grep -q "^milestone mmui 120" "$log" && grep -q "^milestone opera 120" "$log"'
+check 'confirm: no polled milestones (SM events have them)' '! grep -q "^milestone " "$log" && grep -qx "milestones=smevents" "$log"'
 check 'confirm: label phase1 in log' 'grep -q "^state=phase1" "$log"'
 
 # stable UI: confirmed after HOLD seconds, past POLL_END if needed
-echo 0 > "$PROB"
+echo 0 > "$PROB"; : > "$STUB/ps.calls"
 uiboot 1300
 check 'stable UI: confirmed after the hold' 'grep -q "^confirmed 125.00 hold=5 pids=1200 1300" "$log" && [ ! -f "$PROB" ]'
+check 'stable UI: polled once a second until confirmed, then no more' '[ "$(wc -l < "$STUB/ps.calls")" = 7 ]'
 
 # screen confirmed by a button press (menu 7, used by the touch screen)
 echo 1 > "$PROB"; o=$(menu 7)
@@ -606,6 +615,85 @@ check 'touch confirm: rollback pending is not confirmed' '[ "$(cat "$PROB")" = 3
 echo 3 > "$PROB"; uiboot_nocount 1300
 check 'profiler: rollback pending is not confirmed' '[ "$(cat "$PROB")" = 3 ] && ! grep -q "^confirmed" "$log"'
 rm -f "$PROB"
+# no probation (a normal boot): no UI polling at all; the profiler sleeps to its fixed reads
+: > "$STUB/ps.calls"
+uiboot 1300
+check 'no probation: no UI polling (ps only in the snapshot), no UI lines' '[ "$(wc -l < "$STUB/ps.calls")" = 1 ] && ! grep -Eq "^(ui_|confirmed|unconfirmed|milestone )" "$log" && grep -q "^snapshot_uptime=120.00" "$log"'
+printf 'cpu  100 0 50 900 5 0 1 0 0 0\ncpu0 60 0 30 400 3 0 1 0 0 0\ncpu1 40 0 20 500 2 0 0 0 0 0\nintr 12345\n' > "$F/proc/stat"
+cat > "$STUB/sleep" <<'SL'
+#!/bin/sh
+echo "$1" >> "$CMUTUNE_ROOT/sleep.calls"
+u=$(cut -d' ' -f1 "$CMUTUNE_ROOT/proc/uptime" | cut -d. -f1); echo "$((u + $1)).00 1.00" > "$CMUTUNE_ROOT/proc/uptime"
+SL
+chmod +x "$STUB/sleep"
+if [ "$(PATH=$STUB:$PATH "$SHELL_BIN" -c 'command -v sleep')" = "$STUB/sleep" ]; then
+    : > "$STUB/ps.calls"; rm -f "$F/sleep.calls"
+    export CMUTUNE_CPU_AT=150; SNAP=180 uiboot 1300; unset CMUTUNE_CPU_AT
+    check 'no probation: two sleeps (to the middle CPU read, to the snapshot), no polling' '[ "$(tr "\n" " " < "$F/sleep.calls")" = "30 30 " ] && [ "$(wc -l < "$STUB/ps.calls")" = 1 ] && grep -q "^snapshot_uptime=180.00" "$log"'
+    check 'no probation: per-core CPU at start, middle and snapshot' 'grep -qx "cpu_stat start 120.00 cpu0 60 0 30 400 3 0 1 0 0 0" "$log" && grep -q "^cpu_stat mid 150.00 cpu1 " "$log" && grep -q "^cpu_stat snapshot 180.00 cpu0 " "$log"'
+else
+    echo "skip profiler sleep check: $SHELL_BIN runs sleep internally"
+fi
+rm -f "$STUB/sleep" "$F/sleep.calls"
+
+# the stock running log: archives (earliest first) and log.txt; only times and counts are written
+RL=$F/var/log/running_log; mkdir -p "$RL/a"
+printf '%s\n' '00:00:07.511 kernel[] Warn (: ) [    1.078993] boot' '00:00:28.110 SYSTEM[287] Error (hardware_signal_io.cpp:403 system_hsrm_AccPoller) <I> ACC ON' \
+    '00:00:28.110 SYSTEM[287] Info (state_machine.cpp:2065 system_smm_TopStateHandler) Reporting ACC ON to clients...' \
+    "00:00:46.268 Std[] Error (: ) (gst-plugin-scanner:4184): GStreamer-WARNING **: Failed to load plugin 'x.so'" \
+    "00:00:46.381 Std[] Error (: ) (gst-plugin-scanner:4184): GStreamer-WARNING **: Failed to load plugin 'y.so'" > "$RL/a/log"
+(cd "$RL/a" && tar -czf ../log_0000.tar.gz log)
+printf '%s\n' '00:00:47.655 Std[] Error (: ) Starting link, car major=1 minor=5' \
+    '00:00:48.001 BLM_AAPA[3412] Info (RaceAap.cpp:77 SessionStatusCb) eCurStatus=AAP_SESSION_STATE_CONNECTING, iStatus=0' \
+    '00:00:59.271 Std[] Error (: ) Phone reported version 1.7' \
+    '00:00:59.311 BLM_AAPA[3412] Info (RaceAap.cpp:77 SessionStatusCb) eCurStatus=AAP_SESSION_STATE_CONNECTED, iStatus=0' \
+    '00:00:59.311 BLM_AAPA[3412] Info (RaceAap.cpp:81 SessionStatusCb) acDescription=Android, acDeviceName=Testphone X9' > "$RL/a/log"
+(cd "$RL/a" && tar -czf ../log_0001.tar.gz log); rm -rf "$RL/a"
+echo 'not a gzip' > "$RL/log_0002.tar.gz"
+printf '%s\n' '00:01:11.431 SYSTEM[287] Error (hardware_signal_io.cpp:403 system_hsrm_AccPoller) <I> ACC ON' \
+    '00:01:19.000 BLM_AAPA[3412] Info (RaceAap.cpp:77 SessionStatusCb) eCurStatus=AAP_SESSION_STATE_CONNECTING, iStatus=0' \
+    '00:01:20.000 BLM_AAPA[3412] Info (RaceAap.cpp:77 SessionStatusCb) eCurStatus=AAP_SESSION_STATE_CONNECTED, iStatus=0' > "$RL/log.txt"
+# kernel log (stub dmesg): hub on 1-1, a device on 1-1.1 coming and going 8 times, another port
+{
+    echo '[    1.608042] usb 1-1: new high speed USB device number 2 using fsl-ehci'
+    echo '<6>[   16.508659] usb 1-1: New USB device found, idVendor=0508, idProduct=b002'
+    echo '[   16.908908] usb 1-1.1: New USB device found, idVendor=18d1, idProduct=4ee1'
+    echo '[   16.909000] usb 1-1.1: SerialNumber: TESTSERIAL42'
+    echo '[   16.909100] usb 1-1.1: Product: Testdongle'
+    echo '[   17.389643] usb 1-1.1: USB disconnect, device number 5'
+    echo '[   17.742000] usb 1-1.2: New USB device found, idVendor=0424, idProduct=2530'
+    i=20; while [ "$i" -lt 27 ]; do
+        echo "[   $i.100000] usb 1-1.1: New USB device found, idVendor=18d1, idProduct=2d00"
+        echo "[   $i.500000] usb 1-1.1: USB disconnect, device number $i"; i=$((i + 1))
+    done
+} > "$STUB/dmesg.txt"
+printf '#!/bin/sh\ncat "%s"\n' "$STUB/dmesg.txt" > "$STUB/dmesg"; chmod +x "$STUB/dmesg"
+# GStreamer: passwd home, its registry file, carplayd and aap_service in /proc
+mkdir -p "$F/etc" "$F/home/r/.gstreamer-0.10" "$F/proc/600" "$F/proc/601"
+echo 'root:x:0:0:root:/home/r:/bin/sh' > "$F/etc/passwd"; head -c 1234 /dev/zero > "$F/home/r/.gstreamer-0.10/registry.arm.bin"
+echo '600 (carplayd) S 1 2 3 4 5 6 7 8 9 10 11 4 13 77 20 0' > "$F/proc/600/stat"
+echo '601 (aap_service) S 1 2 3 4 5 6 7 8 9 10 11 4 21 9 20 0' > "$F/proc/601/stat"
+uiboot 1300
+check 'stock log: first ACC ON and first AA CONNECTED (earliest archive first; a broken one skipped)' 'grep -qx "oem_acc_on=28.110" "$log" && grep -qx "oem_aa_connected=59.311" "$log" && grep -Eq "^oem_scan=3 archives log.txt clock_minus_uptime=-?[0-9]+$" "$log"'
+check 'stock log: AA timeline (first CONNECTING and counts, link, version, scanner lines)' 'grep -qx "oem_aa_connecting=48.001" "$log" && grep -qx "oem_aa_connecting_count=2" "$log" && grep -qx "oem_aa_connected_count=2" "$log" && grep -qx "oem_starting_link=47.655" "$log" && grep -qx "oem_phone_version=59.271" "$log" && grep -qx "oem_gst_scanner_lines=2" "$log"'
+check 'stock log: only times, never the phone name or the log line' '! grep -q "Testphone" "$log" && ! grep -q "SessionStatusCb" "$log" && ! grep -q "AccPoller" "$log" && ! grep -q "GStreamer-WARNING" "$log"'
+check 'kernel USB: hub up, first 12 events of 1-1.1 with vendor:product, total count' 'grep -qx "usb_hub_up=16.509" "$log" && [ "$(grep -c "^usb_dev " "$log")" = 12 ] && [ "$(grep "^usb_dev " "$log" | head -n 2 | tr "\n" "|")" = "usb_dev 16.909 found 18d1:4ee1|usb_dev 17.390 disconnect|" ] && grep -qx "usb_dev 20.100 found 18d1:2d00" "$log" && grep -qx "usb_dev_events=16" "$log"'
+check 'kernel USB: no serial, product name or other port' '! grep -q "TESTSERIAL42" "$log" && ! grep -q "Testdongle" "$log" && ! grep -q "0424" "$log"'
+check 'gstreamer: root home, registry size and mtime, children CPU of carplayd and aap_service' 'grep -qx "root_home=/home/r" "$log" && grep -Eq "^gst_registry=size=1234 mtime=[0-9]+$" "$log" && grep -qx "gst_child_cpu carplayd cutime=13 cstime=77" "$log" && grep -qx "gst_child_cpu aap_service cutime=21 cstime=9" "$log"'
+check 'per-core CPU: only the cpu0 and cpu1 lines, three times' '[ "$(grep -Ec "^cpu_stat (start|mid|snapshot) 120.00 cpu[01] " "$log")" = 6 ] && [ "$(grep -c "^cpu_stat " "$log")" = 6 ]'
+export CMUTUNE_OEM_MAX=200; uiboot 1300; unset CMUTUNE_OEM_MAX
+check 'stock log: bounded (nothing read past the byte limit)' 'grep -qx "oem_acc_on=28.110" "$log" && grep -qx "oem_aa_connected=not_found" "$log"'
+# unreadable or missing: said so, the record is complete anyway
+printf '#!/bin/sh\nexit 1\n' > "$STUB/dmesg"; rm -f "$F/home/r/.gstreamer-0.10/registry.arm.bin" "$F/proc/600/stat" "$F/proc/601/stat"
+chmod 000 "$F/proc/stat" "$RL"/log_000[01].tar.gz "$RL/log.txt" "$F/etc/passwd"
+if [ -r "$F/proc/stat" ]; then echo 'skip unreadable profiler inputs check (running as root)'
+else
+    export CMUTUNE_SELF_STAT=$F/no-such-stat; uiboot 1300; unset CMUTUNE_SELF_STAT
+    check 'unreadable inputs: said unavailable / not found, record complete' '[ "$(grep -Ec "^cpu_stat (start|mid|snapshot) 120.00 unavailable$" "$log")" = 3 ] && [ "$(grep -Ec "^self_cpu (before_snapshot|after_snapshot|end) 120.00 unavailable$" "$log")" = 3 ] && grep -qx "oem_acc_on=not_found" "$log" && grep -qx "oem_aa_connected=not_found" "$log" && grep -qx "oem_aa_connecting_count=0" "$log" && grep -qx "oem_starting_link=not_found" "$log" && grep -qx "oem_phone_version=not_found" "$log" && grep -q "^--- smevents" "$log"'
+    check 'unreadable inputs: kernel log and GStreamer sources not found' 'grep -qx "kernel_log=not_found" "$log" && ! grep -q "^usb_" "$log" && grep -qx "root_home=not_found" "$log" && grep -qx "gst_registry=not_found" "$log" && grep -qx "gst_child_cpu carplayd not_found" "$log" && grep -qx "gst_child_cpu aap_service not_found" "$log"'
+fi
+chmod 644 "$F/proc/stat" "$RL"/log_000[01].tar.gz "$RL/log.txt" "$F/etc/passwd"
+rm -rf "$F/var" "$F/proc/stat" "$F/etc" "$F/home" "$F/proc/600" "$F/proc/601" "$STUB/dmesg" "$STUB/dmesg.txt"
 
 o=$(menu 4 2)
 for p in jci/sm/sm.conf jci/sm/sm_WCP.conf jci/gui/framework/js/Websockets.js data/log/syslog-ng.conf jci/scripts/stage_1.sh jci/mmui/uia/libjciuiasystem.so jci/carplay/blmjcicarplay.so; do

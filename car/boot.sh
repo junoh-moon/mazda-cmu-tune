@@ -6,7 +6,7 @@
 #    triggered here; a false alarm therefore never restarts the unit while driving.
 #    If the rollback cannot restore every service file, probation stays and the next boot
 #    tries again.
-# 2) Then the profiler runs (milestones, confirmation, snapshot); the Meters daemon starts first.
+# 2) Then the profiler runs (confirmation while a probation is armed, snapshot); the Meters daemon starts first.
 ROOT=${CMUTUNE_ROOT:-}
 BASE=$ROOT/data_persist/cmu-tune
 HERE=$BASE

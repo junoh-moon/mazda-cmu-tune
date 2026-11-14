@@ -612,5 +612,40 @@ o=$(menu 1 2)
 check 'read-only: no fake mount -> nothing remounted on the host' '! echo "$o" | grep -q "READ-ONLY" && [ "$(wc -l < "$F/mount.calls")" = "$nmc" ] && echo "$o" | grep -q "^Profiler off"'
 rm -rf "$F/proc/mounts" "$F/proc/4242" "$F/proc/4243" "$F/proc/4244" "$F/fakemount" "$F/mount.calls" "$F/mount.fail"
 
+# ---- 8: delete everything CMU TUNE keeps on the CMU (the second half of REMOVE, car/touch.sh)
+B=$F/data_persist/cmu-tune
+all_same() { for p in jci/sm/sm.conf jci/sm/sm_WCP.conf jci/gui/framework/js/Websockets.js jci/scripts/stage_1.sh data/log/syslog-ng.conf jci/gui/apps/system/js/systemApp.js jci/opera/opera_home/opera.ini; do same "$p" || return 1; done; }
+o=$(menu 1 3)
+o=$(menu 8)
+check 'delete all: refused while installed, nothing deleted' 'echo "$o" | grep -q "FAIL: profiler is on; nothing deleted" && [ -f "$B/boot.sh" ] && [ -f "$B/installed-version" ]'
+# a file another tool changed keeps its backup in the folder: refused
+echo '// another tool' >> "$F/jci/gui/apps/system/js/systemApp.js"
+o=$(menu 4); o=$(menu 2); o=$(menu 8)
+check 'delete all: refused while a changed file still has its backup there' 'echo "$o" | grep -q "FAIL: .*nothing deleted" && [ -d "$B/backup" ] && [ -f "$B/boot.sh" ]'
+cp -p "$ORIG/jci/gui/apps/system/js/systemApp.js" "$F/jci/gui/apps/system/js/systemApp.js"
+o=$(menu 4 2)
+check 'setup: every file original, the folder still holds logs and the runtime' 'all_same && [ -d "$B/logs" ] && [ -f "$B/boot.sh" ] && echo "$o" | grep -q "^profiler  : off"'
+echo 'k_rpm_per_kmh 26.0000 brk_g_per_count 0' > "$B/meters-state.txt"
+mkdir -p "$F/proc/77"; printf '/bin/sh\000/data_persist/cmu-tune/boot.sh\000' > "$F/proc/77/cmdline"
+o=$(menu 8)
+check 'delete all: refused while CMU TUNE of this boot still runs' 'echo "$o" | grep -q "FAIL: CMU TUNE still runs in this boot" && [ -f "$B/meters-state.txt" ]'
+rm -rf "$F/proc/77"
+echo 3 > "$B/probation"; o=$(menu 8)
+check 'delete all: refused while a rollback is pending' 'echo "$o" | grep -q "FAIL: a rollback is pending; nothing deleted" && [ -f "$B/meters-state.txt" ]'
+rm -f "$B/probation"
+mkdir -p "$B/aatouch-backup/run-9"; echo o1 > "$B/aatouch-backup/run-9/jci__sm__sm.conf.orig"
+chmod 555 "$F/usb"; o=$(menu 8); chmod 755 "$F/usb"
+check 'delete all: AA TOUCH backups cannot reach the USB: nothing deleted' '[ "$(id -u)" = 0 ] || { echo "$o" | grep -q "FAIL: cannot copy the AA TOUCH backups to the USB; nothing deleted" && [ -f "$B/meters-state.txt" ] && [ -d "$B/aatouch-backup" ]; }'
+[ -d "$B" ] || { mkdir -p "$B/aatouch-backup/run-9"; echo o1 > "$B/aatouch-backup/run-9/jci__sm__sm.conf.orig"; rm -rf "$F"/usb/aatouch-backup-*; }   # run as root
+o=$(menu 8)
+check 'delete all: the folder is gone (logs, settings, runtime, Meters copy), said so' 'echo "$o" | grep -q "Deleted everything CMU TUNE kept" && [ ! -e "$B" ]'
+check 'delete all: the AA TOUCH backups were copied to the USB first' '[ "$(cat "$F/usb/aatouch-backup-1/run-9/jci__sm__sm.conf.orig")" = o1 ]'
+check 'delete all: the original files are untouched' 'all_same'
+o=$(menu 8)
+check 'delete all again: nothing to delete, and the menu creates nothing' 'echo "$o" | grep -q "Nothing to delete" && echo "$o" | grep -q "^phase1    : off" && [ ! -e "$B" ]'
+o=$(menu 1 3)
+check 'after delete all: a new install works from nothing' 'echo "$o" | grep -q "^Phase 1 on" && [ -f "$B/boot.sh" ] && [ "$(m5 "$F/jci/sm/sm.conf")" = "$(want /jci/sm/sm.conf)" ]'
+o=$(menu 4 2)
+
 echo "$pass passed, $failn failed"
 [ "$failn" = 0 ]

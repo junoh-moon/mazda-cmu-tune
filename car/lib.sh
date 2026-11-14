@@ -271,6 +271,12 @@ meters_stop() {
     kill "$ms_pid" 2>/dev/null || :
 }
 
+# Something started from $BASE runs: boot.sh, the profiler, the Meters daemon. They write its
+# logs, so nothing there is final (or may be deleted) until a restart has ended them.
+ours_running() {   # [e]: the pattern does not match this grep's own command line
+    cat "$ROOT"/proc/[0-9]*/cmdline 2>/dev/null | tr '\000' ' ' | grep -q '/data_persist/cmu-tun[e]/'
+}
+
 # State of one item: on | off | mixed | foreign.
 # mixed is only ever left by this tool (every file is original or ours) and is recoverable with
 # item_off; foreign means another tool changed a file since we wrote it, and nothing is touched.

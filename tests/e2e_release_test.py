@@ -233,9 +233,12 @@ def boot(enable):
     new_boot()
     s = guard('select', '/jci/sm/sm.conf'); out.append(f'select={s.returncode} {s.stdout.strip()} {s.stderr.strip()}')
     trial = s.stdout.strip()
+    # the SM process of this boot (pid 266 on the car), with what AA DR's purge reads of every
+    # process: maps, fd, cmdline. Without a selected trial it runs the stock configuration.
+    p = proc / '266'; p.mkdir(exist_ok=True); (p / 'maps').write_text(''); (p / 'fd').mkdir(exist_ok=True)
+    conf = trial[len(str(F)):].encode() if s.returncode == 0 and trial else b'/jci/sm/sm.conf'
+    (p / 'cmdline').write_bytes(b'\0'.join([b'/jci/sm/sm', b'-f', conf, b'-e', b'/tmp/smevents.txt']) + b'\0')
     if s.returncode == 0 and trial:
-        p = proc / '266'; p.mkdir(exist_ok=True)
-        (p / 'cmdline').write_bytes(b'\0'.join([b'/jci/sm/sm', b'-f', trial[len(str(F)):].encode(), b'-e', b'/tmp/smevents.txt']) + b'\0')
         c = guard('confirm'); out.append(f'confirm={c.returncode} {c.stderr.strip()}')
     print('     boot: ' + '; '.join(out), flush=True)
 
@@ -332,6 +335,7 @@ boot(enable=False)
 rc, res = rebaseline_check()
 check('REINSTALL: AA DR matches after the restart', (rc, res) == (0, 'result=match'), f'{rc} {res}')
 
+logs_before = set(USB.glob('logs-*'))
 r, d, rb = run_touch(0, 2, 2, 1, label=f'v{NEW}-remove')
 check('REMOVE: no failure screen', 'did not finish' not in d and 'could not' not in d, d)
 check('REMOVE: CMU TUNE off (sm.conf back to the files before CMU TUNE)', md5(F / 'jci/sm/sm.conf') == SM0,
@@ -341,7 +345,43 @@ check('REMOVE: autostart back to stock', md5(F / 'usr/bin/autostart') == STOCK_A
 check('REMOVE: AA TOUCH and DRIVE TOUCH stay', (F / 'jci/sm/sm.conf').read_text().count('/data_persist/oem-aa-mod/') == 3
       and 'MZD_TOUCH_WHILE_DRIVING' in cj.read_text())
 check('REMOVE: one SafeReboot request', rb.count('SafeReboot') == 1, rb)
+# REMOVE's first half left a mark; logs and files on the car wait for the restart
+CT_DIR = F / 'data_persist/cmu-tune'; DR_DIR = F / 'data_persist/mx5-aa-dr'; MARK = USB / 'cmutune-remove-pending.txt'
+check('REMOVE: the mark for the second half is on the stick, the files still on the car',
+      MARK.exists() and (CT_DIR / 'logs').is_dir() and (DR_DIR / 'logs').is_dir())
 boot(enable=False)
+
+# REMOVE's second half: the stick is still in after the restart, the screen starts by itself
+r, d, rb = run_touch(0, label=f'v{NEW}-remove-after-restart')
+saved = [p for p in sorted(USB.glob('logs-*')) if p not in logs_before]
+check('after REMOVE and the restart: the logs of both went to the USB before the deletion',
+      len(saved) == 1 and (saved[0] / 'cmu-tune').is_dir() and any((saved[0] / 'aa-dr').glob('mx5dr-logs-*.sha256')),
+      [str(p) for p in saved])
+if saved:
+    arch = [p for p in (saved[0] / 'aa-dr').glob('mx5dr-logs-*') if not p.name.endswith('.sha256')]
+    check('after REMOVE: the AA DR archive (exported while uninstalled) matches its .sha256',
+          len(arch) == 1 and hashlib.sha256(arch[0].read_bytes()).hexdigest()
+          == (arch[0].parent / (arch[0].name + '.sha256')).read_text().split()[0])
+check('after REMOVE and the restart: said finished, nothing left of either',
+      'Removal finished' in d and 'CMU TUNE: nothing left on the car' in d and 'AA DR: nothing left on the car' in d, d)
+check('after REMOVE: /data_persist/cmu-tune is gone', not CT_DIR.exists())
+check('after REMOVE: /data_persist/mx5-aa-dr and its install lock are gone',
+      not DR_DIR.exists() and not (F / 'data_persist/.mx5dr-install-lock').exists())
+left = [str(q)[len(str(F)):] for pat in ('usr/bin/autostart.mx5dr-*', 'jci/sm/*.mx5dr-*', 'tmp/mx5dr-*', 'tmp/mx5-lds-*')
+        for q in F.glob(pat)]
+check('after REMOVE: AA DR left no file next to the OEM files or in /tmp', not left, left)
+pr = USB / 'purge-result.txt'
+check('after REMOVE: the AA DR deletion report on the stick says finished',
+      pr.exists() and 'result=finished' in pr.read_text(), pr.read_text()[-300:] if pr.exists() else 'missing')
+names = sorted(q.name for q in (F / 'data_persist').iterdir())
+check('after REMOVE: /data_persist holds only AA TOUCH (oem-aa-mod)', names == ['oem-aa-mod'], names)
+check('after REMOVE: no restart, the mark is gone', not rb.strip() and not MARK.exists(), rb)
+check('after REMOVE: the OEM files are as REMOVE left them, AA TOUCH and DRIVE TOUCH stay',
+      md5(F / 'jci/sm/sm.conf') == SM0 and md5(F / 'usr/bin/autostart') == STOCK_AUTOSTART
+      and (F / 'jci/sm/sm.conf').read_text().count('/data_persist/oem-aa-mod/') == 3 and 'MZD_TOUCH_WHILE_DRIVING' in cj.read_text())
+r, d, rb = run_touch(0, 0, label=f'v{NEW}-first-screen-clean-car')
+check('clean car: both shown as not installed, and the screen leaves no file on the car',
+      'CMU TUNE     not installed' in d and 'AA DR        not installed' in d and not CT_DIR.exists() and not DR_DIR.exists(), d)
 
 r, d, rb = run_touch(1, label=f'v{NEW}-install-after-remove')
 check('INSTALL after REMOVE: no failure screen', 'Stopped at' not in d and 'Cannot install' not in d, d)

@@ -18,6 +18,7 @@ ZIP의 레시피에 순정 코드 몇 줄이 들어 있으므로, 공개 여부�
 | 항목 | 쓰는 곳 |
 |---|---|
 | USB 루트의 `trial` 메뉴 1(설치), 3(로그 저장), 4(제거)와 `^Installation finished` 줄 | INSTALL, REINSTALL, SAVE LOGS, REMOVE |
+| `trial` 메뉴 6(남긴 파일 모두 삭제, 확인으로 6을 한 번 더). 결과는 `/data_persist/mx5-aa-dr`가 없어졌는지로 판단 | REMOVE의 재시작 뒤 마무리(CMU TUNE 1.2.3부터) |
 | 차의 `/data_persist/mx5-aa-dr/tools/rebaseline.sh` (`--check`, 등록) | sm 파일이 바뀐 뒤 다시 등록 |
 | `/data_persist/mx5-aa-dr/installed.txt`의 `^version=`과 USB `bundle-version` | 설치할지 업데이트할지 |
 | 공유 잠금 `/tmp/.mx5dr-mount.lock` (`flock -n`) | 두 도구가 동시에 파일을 바꾸지 않게 |
@@ -51,7 +52,7 @@ ZIP의 레시피에 순정 코드 몇 줄이 들어 있으므로, 공개 여부�
    - `cmutune/`에 순정 파일이 없는지 확인합니다(레시피와 스크립트만).
    - mazda-aa-dr의 `verify_bundle_manifest`가 일반 sh와 busybox sh에서 통과하는지 확인합니다.
    - `third_party/touchtune/`을 복사해 `LAUNCHER.bin`을 `LAUNCHER.NAME`의 이름으로 바꾼 뒤 TouchTune의 `mzd_verify_payload`가 통과하는지 확인합니다.
-   - 실차 재현: `python3 tests/e2e_release_test.py <릴리즈 ZIP> <v0.7.7 ZIP>[,<그 뒤 릴리즈 ZIP>...]`(약 15분, 한 번에 하나씩: 메모리). 직전 릴리즈들은 차가 거친 순서대로 쉼표로 잇습니다(첫 번째는 v0.7.7: export의 AA DR이 1.0.4 이전이라 통합 릴리즈는 거절함). v0.7.7만 주면 TouchTune 경로, v0.7.7,v1.1.0이면 주인 차와 같은 경로입니다. 순정 rootfs 사본에 차의 export를 얹고, 차의 BusyBox 1.19·openssl(qemu-arm)과 진짜 aa-dr 스크립트로 직전 릴리즈 설치 → INSTALL → SAVE LOGS → REINSTALL → REMOVE → INSTALL을 돌려 sm 파일·autostart·AA DR 상태·재시작 횟수를 대조합니다. 필요한 비공개 입력(`private/`, `aa-dr/private-data/`)이 없으면 SKIP입니다. 대역(화면, SafeReboot, 테스트용 guard, sha256, TouchTune)은 스크립트 머리말에 있습니다.
+   - 실차 재현: `python3 tests/e2e_release_test.py <릴리즈 ZIP> <v0.7.7 ZIP>[,<그 뒤 릴리즈 ZIP>...]`(약 15분, 한 번에 하나씩: 메모리). 직전 릴리즈들은 차가 거친 순서대로 쉼표로 잇습니다(첫 번째는 v0.7.7: export의 AA DR이 1.0.4 이전이라 통합 릴리즈는 거절함). v0.7.7만 주면 TouchTune 경로, v0.7.7,v1.1.0이면 주인 차와 같은 경로입니다. 순정 rootfs 사본에 차의 export를 얹고, 차의 BusyBox 1.19·openssl(qemu-arm)과 진짜 aa-dr 스크립트로 직전 릴리즈 설치 → INSTALL → SAVE LOGS → REINSTALL → REMOVE → (재시작 뒤) 남은 파일 삭제 → INSTALL을 돌려 sm 파일·autostart·AA DR 상태·재시작 횟수를 대조합니다. 필요한 비공개 입력(`private/`, `aa-dr/private-data/`)이 없으면 SKIP입니다. 대역(화면, SafeReboot, 테스트용 guard, sha256, TouchTune)은 스크립트 머리말에 있습니다.
 7. **릴리즈**
    - 먼저 빌드한 커밋에 태그를 답니다. ZIP의 `cmutune/build-info.txt`에 있는 `commit=`과 같아야 합니다.
      ```sh

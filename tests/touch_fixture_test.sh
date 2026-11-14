@@ -116,6 +116,9 @@ case "\$args" in
        if [ -f "$F/trial.savefail" ]; then : > "$U/mx5dr-logs-x\$n.tar.gz.partial"; echo 'FAIL: export'; exit 0; fi
        : > "$U/mx5dr-logs-x\$n.tar.gz"; echo x > "$U/mx5dr-logs-x\$n.tar.gz.sha256"; echo 'Saved';;
   '4 ') [ -f "$F/trial.rmfail" ] || rm -f "$MX/installed.txt" "$MX/pending"; [ -f "$F/trial4.hook" ] && sh "$F/trial4.hook"; echo 'Removed';;
+  '6 6 ') if [ -f "$F/trial.purgefail" ]; then echo 'Refused, nothing deleted: process 1 uses a package file (maps); reboot with 5 first'
+          elif [ -f "$MX/installed.txt" ]; then echo 'Refused, nothing deleted: guard/persist present; run 4, then 5, first'
+          else rm -rf "$MX"; echo 'Package directory absent'; fi;;
   *) echo "unexpected trial input"; exit 1;;
 esac
 EOF
@@ -171,7 +174,7 @@ calls() { cat "$F/trial.calls" 2>/dev/null | tr '\n' '|'; }
 regs() { n=$(grep -c "^R" "$F/reb.calls" 2>/dev/null); echo "${n:-0}"; }
 pin_ok() { [ "$(cat "$F/jci/sm/sm.conf" "$F/jci/sm/sm_WCP.conf" | md5sum | cut -d' ' -f1)" = "$(cat "$F/pin")" ]; }
 repin() { cat "$F/jci/sm/sm.conf" "$F/jci/sm/sm_WCP.conf" | md5sum | cut -d' ' -f1 > "$F/pin"; }
-reset() { rm -f "$F/trial.calls" "$F/trial.calls.kind" "$F/reb.calls" "$F/reb.mode" "$F/reb.fail1" "$F/tt.calls" "$F/tt.fail" "$F/tt.norestart" "$F/tt.failkey" "$F/reb.tripct" "$F/reb.guardct" "$F/trial.fail" "$F/trial.rmfail" "$F/trial.savefail"; }
+reset() { rm -f "$F/trial.calls" "$F/trial.calls.kind" "$F/reb.calls" "$F/reb.mode" "$F/reb.fail1" "$F/tt.calls" "$F/tt.fail" "$F/tt.norestart" "$F/tt.failkey" "$F/reb.tripct" "$F/reb.guardct" "$F/trial.fail" "$F/trial.rmfail" "$F/trial.savefail" "$F/trial.purgefail"; }
 sm_is() { [ "$(m5 "$F/jci/sm/sm.conf")" = "$1" ]; }
 P1_SM=$(want /jci/sm/sm.conf)
 left() { [ ! -s "$ANS" ]; }
@@ -237,7 +240,29 @@ touch_run 0 2 2 0
 check 'remove: CANCEL changes nothing' 'ct_on && [ -f "$MX/installed.txt" ] && ! restarted'
 touch_run 0 2 2 1
 check 'remove: CMU TUNE off, AA DR removed, AA TOUCH and DRIVE TOUCH stay, restarted' 'sm_is "$CAR_SUM" && ! prof_on && [ ! -f "$MX/installed.txt" ] && [ -f "$OA/libpatch-blmjciaapa.so" ] && dt_is_on && restarted'
+# 6a. the first half: AA DR uninstalled, a mark left; logs and files wait for the restart
+CT=$F/data_persist/cmu-tune; MARK=$U/cmutune-remove-pending.txt
+check 'remove: a mark with this boot is left on the USB; the files on the car wait for the restart' '[ "$(kinds)" = "4 |" ] && [ "$(cat "$MARK")" = "$(cat "$F/proc/sys/kernel/random/boot_id")" ] && [ -d "$CT/logs" ] && [ -d "$MX" ]'
 reset
+# 6b. the screen starts again in the same boot (no restart happened): nothing is deleted, usual screen
+touch_run 0 0
+check 'remove, same boot: nothing deleted yet, mark kept, usual screen' '[ -f "$MARK" ] && [ -d "$CT" ] && [ -d "$MX" ] && [ ! -f "$F/trial.calls" ] && grep -q "INSTALL: marked items" "$DLOG"'
+# 6c. after the restart (the stick still in): everything both kept on the car is deleted, no restart
+mkdir -p "$CT/aatouch-backup/run-1"; echo orig > "$CT/aatouch-backup/run-1/jci__sm__sm.conf.orig"
+mkdir -p "$CT/logs/seen"; echo 'result=restored' > "$CT/logs/seen/rollback-3.txt"   # a rollback record shown earlier
+echo "fedcba9876543210" > "$F/proc/sys/kernel/random/boot_id"
+touch_run 0
+LD=$(ls -d "$U"/logs-* 2>/dev/null | tail -n 1)
+check 'remove, after the restart: the logs of both are saved to the USB first (one folder)' '[ "$(kinds)" = "3 |6 6 |" ] && [ -d "$LD/cmu-tune" ] && ls "$LD"/aa-dr/mx5dr-logs-*.sha256 >/dev/null 2>&1'
+check 'remove, after the restart: earlier rollback records are saved too' '[ "$(cat "$LD/cmu-tune/seen/rollback-3.txt")" = "result=restored" ]'
+check 'remove, after the restart: nothing of CMU TUNE or AA DR left on the car' '[ ! -e "$CT" ] && [ ! -e "$MX" ]'
+check 'remove, after the restart: said so once, mark gone, no restart, no install screen' 'grep -q "Removal finished" "$DLOG" && grep -q "CMU TUNE: nothing left on the car" "$DLOG" && grep -q "AA DR: nothing left on the car" "$DLOG" && [ ! -f "$MARK" ] && ! restarted && ! grep -q "INSTALL: marked items" "$DLOG" && left'
+check 'remove: the AA TOUCH backups (AA TOUCH stays) are on the USB' '[ "$(cat "$U/aatouch-backup-1/run-1/jci__sm__sm.conf.orig")" = orig ]'
+check 'remove: AA TOUCH and DRIVE TOUCH still as they were' '[ -f "$OA/libpatch-blmjciaapa.so" ] && dt_is_on && sm_is "$CAR_SUM"'
+# 6d. a car with nothing of ours: the screens and a REMOVE press leave nothing behind
+touch_run 0 2 2 1 0
+check 'clean car: REMOVE has nothing to do, and no file appears on the car' 'grep -q "Nothing was changed" "$DLOG" && [ ! -e "$CT" ] && [ ! -e "$MX" ] && ! restarted'
+rm -rf "$U"/logs-* "$U"/mx5dr-logs-* "$U"/aatouch-backup-*; echo "0123456789abcdef" > "$F/proc/sys/kernel/random/boot_id"; reset
 
 # 7. AA TOUCH missing, CMU TUNE off: AA TOUCH first, then CMU TUNE, then AA DR
 install_mx5dr 1.0.6; cp "$STOCK_SM/sm.conf" "$STOCK_SM/sm_WCP.conf" "$F/jci/sm/"; rm -rf "$OA"; repin
@@ -618,10 +643,44 @@ legacy_mx5dr
 touch_run 0 1 0
 check 'save logs, legacy aa dr (state unknown): LATER/RESTART offered, not "not running"' 'grep -q "AA DR paused until a restart" "$DLOG"'
 rm -rf "$U"/logs-* "$U"/mx5dr-logs-*; install_mx5dr "$(cat "$U/bundle-version")"; reset; repin
-# 29c. REMOVE with neither CMU TUNE nor AA DR installed: nothing to do, no restart
+# 29c. REMOVE with neither installed but their files still on the car (an earlier removal whose
+#      second half did not run): the files are deleted, no restart. A part that cannot be deleted
+#      (still running in this boot, refused by AA DR) is said so, and REMOVE again finishes it.
 printf '4\n2\n0\n' | $SHELL_BIN "$U/cmutune/menu" >/dev/null 2>&1; rm -f "$MX/installed.txt"; repin
-touch_run 0 2 2 1
-check 'remove with nothing installed: told, nothing changed, no restart' 'grep -q "Nothing was changed" "$DLOG" && ! restarted'
+mkdir -p "$F/proc/77"; printf '/bin/sh\000/data_persist/cmu-tune/profiler.sh\000' > "$F/proc/77/cmdline"; : > "$F/trial.purgefail"
+touch_run 0 2 2 1 0
+check 'remove, nothing installed, files in use: nothing deleted, told to restart and remove again' '[ -d "$CT" ] && [ -d "$MX" ] && grep -q "CMU TUNE: files NOT deleted" "$DLOG" && grep -q "AA DR: files NOT deleted" "$DLOG" && grep -q "Try TOOLS, REMOVE again after a" "$DLOG" && ! restarted'
+check 'remove, files in use: the reasons are in the log, and no CMU TUNE log was exported while it runs' 'grep -q "CMU TUNE of this boot still runs" "$LOG_U" && grep -q "Refused, nothing deleted" "$LOG_U" && ! ls -d "$U"/logs-*/cmu-tune >/dev/null 2>&1'
+rm -rf "$F/proc/77" "$U"/logs-* "$U"/mx5dr-logs-*; reset
+touch_run 0 2 2 1 0
+LD=$(ls -d "$U"/logs-* 2>/dev/null | tail -n 1)
+check 'remove with nothing installed: the files an earlier removal left are saved to the USB, then deleted, no restart' '[ "$(kinds)" = "3 |6 6 |" ] && [ -d "$LD/cmu-tune" ] && ls "$LD"/aa-dr/mx5dr-logs-*.sha256 >/dev/null 2>&1 && [ ! -e "$CT" ] && [ ! -e "$MX" ] && grep -q "Removal finished" "$DLOG" && ! restarted'
+rm -rf "$U"/logs-* "$U"/mx5dr-logs-*
+install_mx5dr "$(cat "$U/bundle-version")"; reset; touch_run 1; reset
+# 29d. after REMOVE both parts were installed again before the stick saw a new boot: the mark is
+#      dropped, nothing is deleted, the usual screen follows
+touch_run 0 2 2 1; reset; touch_run 1; reset
+echo "fedcba9876543210" > "$F/proc/sys/kernel/random/boot_id"
+touch_run 0 0
+check 'mark from an earlier boot, both installed again: nothing deleted, mark dropped, usual screen' 'ct_on && [ -f "$MX/installed.txt" ] && [ -d "$CT/logs" ] && [ ! -f "$MARK" ] && [ ! -f "$F/trial.calls" ] && grep -q "Everything is up to date" "$DLOG"'
+# 29e. only AA DR was installed again: the CMU TUNE files go, AA DR keeps its own
+printf '4\n2\n0\n' | $SHELL_BIN "$U/cmutune/menu" >/dev/null 2>&1; repin
+echo "an-earlier-boot" > "$MARK"
+touch_run 0
+check 'mark from an earlier boot, AA DR installed: only the CMU TUNE files are deleted' '[ ! -e "$CT" ] && [ -f "$MX/installed.txt" ] && grep -q "CMU TUNE: nothing left on the car" "$DLOG" && grep -q "AA DR is installed: files stay" "$DLOG" && [ ! -f "$MARK" ] && [ ! -f "$F/trial.calls" ] && ! restarted'
+echo "0123456789abcdef" > "$F/proc/sys/kernel/random/boot_id"; reset; touch_run 1; reset
+# 29f. after the restart the logs cannot be saved (USB not writable there, AA DR's export fails):
+#      a part whose logs did not reach the USB keeps every file; REMOVE again saves and deletes
+touch_run 0 2 2 1; reset
+echo "fedcba9876543210" > "$F/proc/sys/kernel/random/boot_id"
+rm -rf "$U/cmutune-logs"; : > "$U/cmutune-logs"; : > "$F/trial.savefail"
+touch_run 0
+check 'after the restart, logs not saved: nothing is deleted, said so, no restart' '[ -d "$CT/logs" ] && [ -d "$MX" ] && [ "$(kinds)" = "3 |" ] && grep -q "CMU TUNE: files NOT deleted" "$DLOG" && grep -q "AA DR: files NOT deleted" "$DLOG" && ! restarted'
+check 'after the restart, logs not saved: the log says why' 'grep -q "CMU TUNE logs not saved to the USB" "$LOG_U" && grep -q "AA DR logs not saved to the USB" "$LOG_U"'
+rm -f "$U/cmutune-logs" "$F/trial.savefail"; rm -rf "$U"/logs-* "$U"/mx5dr-logs-*; reset
+touch_run 0 2 2 1 0
+check 'then REMOVE again: logs saved, files deleted' '[ "$(kinds)" = "3 |6 6 |" ] && ls -d "$U"/logs-*/cmu-tune >/dev/null 2>&1 && [ ! -e "$CT" ] && [ ! -e "$MX" ] && ! restarted'
+rm -rf "$U"/logs-* "$U"/mx5dr-logs-*; echo "0123456789abcdef" > "$F/proc/sys/kernel/random/boot_id"
 install_mx5dr "$(cat "$U/bundle-version")"; reset; touch_run 1; reset
 
 # 30. review round 8 (codex): a pre-rebaseline AA DR cannot report a stop: INSTALL refuses,
@@ -646,8 +705,8 @@ check 'broken rebaseline, REINSTALL: logs, trial 1, no stopped_meanwhile' '[ "$(
 rm -rf "$U"/logs-* "$U"/mx5dr-logs-*; reset; repin
 # 31c. REMOVE with CMU TUNE off and AA DR not on this stick: nothing changes, no restart
 printf '4\n2\n0\n' | $SHELL_BIN "$U/cmutune/menu" >/dev/null 2>&1; repin; mv "$U/bundle-version" "$F/bv.away"
-touch_run 0 2 2 1
-check 'remove, CMU TUNE off, AA DR not on stick: nothing changed, no restart' 'grep -q "Nothing was changed" "$DLOG" && [ -f "$MX/installed.txt" ] && ! restarted'
+touch_run 0 2 2 1 0
+check 'remove, CMU TUNE off, AA DR not on stick: the CMU TUNE files go, AA DR untouched, no restart' 'grep -q "CMU TUNE: nothing left on the car" "$DLOG" && grep -q "AA DR is installed: files stay" "$DLOG" && [ ! -e "$CT" ] && [ -f "$MX/installed.txt" ] && [ ! -f "$F/trial.calls" ] && ! restarted'
 mv "$F/bv.away" "$U/bundle-version"; reset
 # 31d. REMOVE of a stopped AA DR saves its logs first; a failed save removes nothing
 echo tripped > "$F/reb.mode"; : > "$F/trial.savefail"; touch_run 0 2 2 1

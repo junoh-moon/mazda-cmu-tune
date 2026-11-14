@@ -89,7 +89,15 @@ START_KO.md                             사용 안내
 - 2~4단계를 거치는 중에는 cmu-tune과 aa-dr이 서로 어긋나지 않게 합니다. 기존 `to_original`과 `ensure_registered` 안전망을 씁니다.
 - 실패한 내용은 화면과 USB 로그에 남기고, 재부팅은 하지 않습니다.
 
-**REMOVE**(MORE 안): cmu-tune과 aa-dr만 원래대로 되돌립니다. AA 터치와 주행 중 터치는 남깁니다(결정 필요).
+**REMOVE**(MORE 안): cmu-tune과 aa-dr을 원래대로 되돌리고, 두 도구가 차에 남긴 파일(기록, 설정, 백업, 프로그램 사본)을 모두 지웁니다. AA 터치와 주행 중 터치는 남깁니다.
+  - 2026-11-14(CMU TUNE 1.2.3, 차주 결정: "삭제는 처음부터 없었던 상태"): v1.4.0까지는 원래 파일만 되돌리고 `/data_persist/cmu-tune`과 `/data_persist/mx5-aa-dr`의 내용은 남겼습니다.
+  - 두 번에 나눠 합니다. 쓰이고 있는 파일은 확실히 지울 수 없기 때문입니다.
+    1. `REMOVE`를 누른 부팅: 원래 파일을 되돌리고, aa-dr을 제거하고(`trial` 4), USB에 표식(`cmutune-remove-pending.txt`, 그 부팅의 boot id)을 남기고 재시작합니다.
+    2. 재시작 뒤(USB가 꽂혀 있어 화면이 다시 뜸): 표식이 다른 부팅의 것이면 남은 것을 지웁니다. 지우기 직전에 그 도구의 기록을 USB의 `logs-*` 폴더에 저장하고(cmu-tune 메뉴 5, aa-dr `trial` 3), 저장이 안 된 쪽은 아무것도 지우지 않습니다. 이때는 기록을 쓰는 프로그램이 없어 마지막 기록까지 담깁니다. 삭제는 cmu-tune 메뉴 8(`/data_persist/cmu-tune` 전체), aa-dr `trial` 6(자기 `purge.sh`, 확인으로 6을 한 번 더)입니다. 재시작은 하지 않고 결과를 한 번 보여 줍니다.
+  - 둘 다 자기 것이 설치돼 있거나, 쓰이고 있거나, 아직 돌고 있으면 거절하고 아무것도 지우지 않습니다. 그때는 화면이 "지우지 못했다"고 알리고, 재시작 뒤 `TOOLS` → `REMOVE`를 다시 누르면(설치된 것이 없으면 재시작 없이) 기록을 저장하고 남은 것을 지웁니다. v1.4.0까지의 `REMOVE`가 남긴 파일도 이 경로로 지웁니다.
+  - 리뷰(2026-11-14, Codex와 별도 에이전트 공통 지적): 처음 구현은 누른 부팅에서만 기록을 저장해, 이미 제거된 뒤 남은 파일만 지우는 경로에서는 저장 없이 지웠습니다. 그래서 저장을 삭제 직전으로 옮겼습니다. 2차 리뷰(Codex) 지적 두 건도 반영했습니다: 화면에 한 번 보여 준 뒤 `logs/seen`으로 옮겨 둔 자동 복구 기록도 저장 폴더(`cmu-tune/seen`)에 복사하고, cmu-tune의 그 부팅 프로세스(boot.sh, 기록기, Meters 데몬)가 아직 돌면 저장도 삭제도 하지 않고 재시작 뒤로 미룹니다(`ours_running`, `car/lib.sh`). 3차 리뷰는 지적 0건입니다.
+  - 그 사이 다시 설치된 쪽의 파일은 지우지 않습니다. AA DR이 차에 남는 경우(USB의 AA DR이 차보다 오래됨 등)에는 cmu-tune 쪽만 지웁니다.
+  - AA 터치는 남으므로, 통합 설치기가 만든 AA 터치 백업(`/data_persist/cmu-tune/aatouch-backup`)은 지우기 전에 USB의 `aatouch-backup-N`으로 복사합니다.
 
 ## 5a. 화면 (2026-11-05 확정)
 
@@ -105,7 +113,8 @@ START_KO.md                             사용 안내
 | 실패 | 멈춘 단계, 단계별 done/failed, undone, 재부팅 안 함 | `CLOSE` / `SAVE LOGS` |
 | MORE | (v1.1.0 리뷰 6라운드에서 변경: 설치할 것이 남아 있어도 기록을 저장할 수 있게) | `CLOSE` / `SAVE LOGS` / `TOOLS` |
 | TOOLS | REINSTALL은 확인 창(`CANCEL` / `REINSTALL`, AA DR 옵션이 기본값으로 돌아간다는 안내)을 거칩니다 | `BACK` / `REINSTALL` / `REMOVE` |
-| REMOVE 확인 | cmu-tune과 aa-dr만 지우고 AA TOUCH, DRIVE TOUCH는 남는다는 안내 | `CANCEL` / `REMOVE` |
+| REMOVE 확인 | 기록을 USB에 저장하고 cmu-tune과 aa-dr의 파일을 차에서 모두 지우며, AA TOUCH와 DRIVE TOUCH는 남으며, 한 번 재시작하니 USB를 꽂아 두라는 안내 | `CANCEL` / `REMOVE` |
+| REMOVE 마무리 (재시작 뒤 자동) | `Removal finished.`와 부분별 한 줄(`nothing left on the car` / `is installed: files stay`). 지우지 못한 부분이 있으면 `files NOT deleted`와 `Try TOOLS, REMOVE again after a restart.` | `CLOSE` / `OK` |
 | SAVE LOGS 결과 | 저장 폴더, aa-dr이 이번 주행 동안 멈췄다는 안내 | `LATER` / `RESTART` |
 
 - INSTALL 전에 따로 확인 창을 두지 않습니다. 첫 화면 A가 할 일을 이미 보여 줍니다.
@@ -140,6 +149,6 @@ START_KO.md                             사용 안내
 1. **aa-dr은 공개 v1.0.6과 같은 내용으로 냅니다.** master에 있던 미발행 후보(터널 지도 보정, G3 방위 창, GPS 없는 주차장 출발 방위, 고급 메뉴 정리, 버튼 한 번 DELETE)와 그 뒤의 연구 기록은 `aa-dr-candidates` 브랜치에 보존합니다. 10/25 기록(`aa-dr-candidates`의 validation)에 따라 이 후보들은 기본 ON으로 낼 수 없다고 판단했던 것들입니다.
 2. **무거운 게이트**: 제품 입력이 바뀐 릴리즈에서만 돌립니다. v1.1.0의 aa-dr은 v1.0.6과 제품 입력이 같고, 다시 빌드한 산출물 6개가 공개 v1.0.6 ZIP과 바이트 동일한지로 확인합니다.
 3. **AA 터치를 새로 넣을 때**: oem-aa-mod 0.9.1(지금 차의 `libpatch.conf`와 같은 템플릿, aa-dr G7 기준판). 2026-11-08(v1.2.0): 0.10.0으로 올림(AA 시작·종료 음성 끊김 수정, 설정은 주석만 다름). 알려진 이전 릴리즈(0.7.0~0.9.1)가 깔린 차는 라이브러리 3개만 바꾸는 UPDATE.
-4. **REMOVE**: cmu-tune과 aa-dr만 원래대로 되돌립니다. AA 터치와 주행 중 터치는 남깁니다.
+4. **REMOVE**: cmu-tune과 aa-dr만 원래대로 되돌립니다. AA 터치와 주행 중 터치는 남깁니다. 2026-11-14(CMU TUNE 1.2.3)부터는 두 도구가 차에 남긴 파일도 모두 지웁니다(5절 REMOVE).
 5. **주행 중 터치**: TouchTune 방식(LVDS, BCM 두 키와 `Common.js`)을 씁니다.
 6. **릴리즈 ZIP 공개 여부**: 아직 미정. 저장소 공개 전환 때 정합니다. 그때까지 Release는 비공개 저장소에만 올립니다.

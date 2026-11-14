@@ -40,7 +40,11 @@
 - `SAVE LOGS`: 아래 SAVE LOGS와 같습니다. 설치할 것이 남아 있을 때도 여기서 기록을 저장할 수 있습니다.
 - `TOOLS`: `BACK`, `REINSTALL`, `REMOVE`가 나옵니다.
   - `REINSTALL`: 최신이어도 CMU TUNE과 AA DR을 다시 설치합니다. 무언가 이상할 때 씁니다.
-  - `REMOVE`: CMU TUNE과 AA DR을 원래대로 되돌립니다. AA TOUCH와 DRIVE TOUCH는 그대로 둡니다. 확인 창에서 다시 `REMOVE`를 누르면 진행하고 재시작합니다.
+  - `REMOVE`: CMU TUNE과 AA DR을 원래대로 되돌리고, 둘이 차에 남긴 파일(기록, 설정 등)을 모두 지웁니다. AA TOUCH와 DRIVE TOUCH는 그대로 둡니다.
+    - 확인 창에서 다시 `REMOVE`를 누르면 원래대로 되돌리고 재시작합니다.
+    - **USB를 꽂아 둔 채로 두십시오.** 재시작 뒤 화면이 다시 떠서 기록을 USB에 저장하고, 남은 파일을 지우고, `Removal finished.`를 보여 줍니다. 그 창을 닫으면 끝입니다. 기록 저장이 안 된 쪽은 지우지 않습니다.
+    - USB를 먼저 뽑았다면 다시 꽂으십시오. 그때 이어서 지웁니다.
+    - `files NOT deleted`가 나오면 시동을 껐다 켠 뒤 `MORE` → `TOOLS` → `REMOVE`를 한 번 더 누르십시오.
 
 ## SAVE LOGS
 

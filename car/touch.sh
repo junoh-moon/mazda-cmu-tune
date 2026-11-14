@@ -7,7 +7,8 @@
 # The screen speaks only of CMU TUNE being installed or not (INSTALL / REMOVE); the parts behind
 # it stay out of sight: install = profiler on (it confirms the first boot and drives the
 # automatic rollback) + phase 1 on; remove = phase 1 off + profiler off. Both restart the CMU
-# without asking; the restart never waits for a measurement.
+# without asking; the restart never waits for a measurement. After REMOVE's restart (the stick
+# still in) everything CMU TUNE and AA DR kept on the CMU is deleted (finish_remove).
 #
 # The release stick also carries the mazda-aa-dr bundle at its root (its own entry file left
 # out, so this is the only entry). Phase 1 changes sm.conf, which mazda-aa-dr pins; this script
@@ -563,14 +564,28 @@ do_all() {   # $1 = reinstall (TOOLS) or empty (INSTALL)
     do_restart
 }
 
-# REMOVE (TOOLS): CMU TUNE and AA DR back to original; AA TOUCH and DRIVE TOUCH stay.
+# REMOVE (TOOLS): CMU TUNE and AA DR back to original, then nothing of theirs left on the CMU;
+# AA TOUCH and DRIVE TOUCH stay. Two halves, because files in use cannot be deleted for sure:
+#   now          the original files come back, AA DR is uninstalled, a mark is left on the USB,
+#                the CMU restarts
+#   after that   (the stick still in: this script starts again) finish_remove saves both tools'
+#                logs to the USB (nothing writes them any more) and deletes what both kept on the
+#                CMU: logs, settings, backups, program copies. A part whose logs cannot be saved
+#                keeps its files.
+REMOVE_MARK=$USB/cmutune-remove-pending.txt   # holds the boot id of the boot that removed
+boot_id() { cat "$ROOT/proc/sys/kernel/random/boot_id" 2>/dev/null; }
+# something of an uninstalled CMU TUNE or AA DR is still on the CMU
+ct_left() { [ -e "$BASE" ] || [ -L "$BASE" ]; }
+dr_left() { [ -e "$MX5" ] || [ -L "$MX5" ]; }
 do_remove() {
     answer=0
-    ask_two 'Remove CMU TUNE and AA DR?\n\nAA TOUCH and DRIVE TOUCH stay.\nThe unit restarts once.' CANCEL REMOVE || answer=$?
+    ask_two 'Remove CMU TUNE and AA DR?\nLogs go to the USB, then every file\nof theirs is deleted from the car.\nAA TOUCH and DRIVE TOUCH stay.\nRestarts once. Keep the USB in.' CANCEL REMOVE || answer=$?
     [ "$answer" = 1 ] || return 0
     dr_removable=no
     if { mx5dr_installed || mx5dr_pending; } && mx5dr_present && ! { mx5dr_installed && usb_older; }; then dr_removable=yes; fi
     if [ "$(state 'phase1    :')" = off ] && [ "$(field "$(state 'profiler  :')")" = off ] && [ "$dr_removable" = no ]; then
+        # nothing installed that this USB can remove; files an earlier removal left are deleted
+        if ct_left || { dr_left && ! mx5dr_installed && ! mx5dr_pending; }; then finish_remove; return 0; fi
         note 'Nothing here can be removed from\nthis USB. Nothing was changed.'; return 0
     fi
     if [ "$dr_removable" = yes ] && mx5dr_installed; then
@@ -585,6 +600,8 @@ do_remove() {
     # AA DR is uninstalled next: no registration for the files in between
     if [ "$dr_removable" = yes ]; then to_original noalign; else to_original; fi; rc=$?
     if [ "$rc" = 1 ]; then do_fix; return 0; fi
+    # from here CMU TUNE is original: what it kept is deleted after the restart
+    { boot_id > "$REMOVE_MARK" && sync; } 2>/dev/null || log_line 'remove: could not leave the mark; TOOLS, REMOVE after the restart deletes the rest'
     if [ "$dr_removable" = no ] && mx5dr_installed; then
         if mx5dr_present; then why="AA DR stays (car has $(car_version))."; else why='AA DR stays (not on this USB).'; fi
         msg="CMU TUNE was removed.\n$why"
@@ -600,6 +617,77 @@ do_remove() {
     fi
     show_progress 'Removed. Restarting...'
     do_restart
+}
+
+# The second half of REMOVE, in a boot after it (also TOOLS, REMOVE again with nothing installed):
+# everything CMU TUNE and AA DR kept on the CMU is deleted, each part's logs first saved to the
+# USB (one logs-* folder, as SAVE LOGS; a part whose save fails keeps its files) and then deleted
+# by its own tool: CMU TUNE menu 8, AA DR trial 6 (its purge.sh, which asks for a second 6). Both
+# refuse while anything of theirs is installed, in use or still running, and then delete nothing.
+# A part that is installed (it stayed, or was installed again since) keeps its files. No restart.
+finish_remove() {
+    show_progress 'Saving logs to the USB, then\ndeleting the files left on the car...'
+    fr_ct=none; fr_dr=none; fr_dir=
+    if ct_left; then
+        if [ "$(state 'phase1    :')" != off ] || [ "$(field "$(state 'profiler  :')")" != off ]; then fr_ct=installed
+        else
+            fr_ct=kept
+            before=$(ls -d "$USB"/cmutune-logs/save-* 2>/dev/null)
+            # its writers must have ended before the save (a record published during it would be
+            # deleted unsaved); logs/seen holds rollback records menu 5 does not copy
+            if ours_running; then log_line 'remove: CMU TUNE of this boot still runs; its files stay until a restart'
+            elif fr_dir=$(logs_dir) && run_menu 5 && grep -q 'Copied [0-9]* logs to USB' "$OUT" &&
+                new=$(ls -d "$USB"/cmutune-logs/save-* 2>/dev/null | not_in "$before") &&
+                [ -n "$new" ] && [ "$(echo "$new" | wc -l)" = 1 ] && mv "$new" "$fr_dir/cmu-tune" &&
+                { [ ! -d "$BASE/logs/seen" ] || cp -r "$BASE/logs/seen" "$fr_dir/cmu-tune/seen"; } && sync; then
+                run_menu 8 || :
+                ct_left || fr_ct=gone
+            else log_line 'remove: CMU TUNE logs not saved to the USB; its files stay'; fi
+        fi
+    fi
+    if dr_left; then
+        if mx5dr_installed || mx5dr_pending; then fr_dr=installed
+        elif ! mx5dr_present; then fr_dr=kept; log_line 'remove: AA DR is not on this USB; its files stay'
+        else
+            fr_dr=kept
+            if { [ -n "$fr_dir" ] || fr_dir=$(logs_dir); } && mx5dr_export "$fr_dir"; then
+                run_trial 6 6 || :
+                dr_left || fr_dr=gone
+            else log_line 'remove: AA DR logs not saved to the USB; its files stay'; fi
+        fi
+    fi
+    sync
+    log_line "remove: finished cmu-tune=$fr_ct aa-dr=$fr_dr"
+    fr_msg=
+    for fr_p in "CMU TUNE|$fr_ct" "AA DR|$fr_dr"; do
+        case "${fr_p#*|}" in
+            gone) fr_msg="$fr_msg${fr_p%|*}: nothing left on the car.\n";;
+            kept) fr_msg="$fr_msg${fr_p%|*}: files NOT deleted.\n";;
+            installed) fr_msg="$fr_msg${fr_p%|*} is installed: files stay.\n";;
+        esac
+    done
+    case "$fr_ct:$fr_dr" in
+        none:none) note 'Nothing was left to delete.';;
+        *kept*) note "${fr_msg}Try TOOLS, REMOVE again after a\nrestart. Log: cmutune-touch-log.txt"; return 0;;
+        *) note "Removal finished.\n$fr_msg";;
+    esac
+    rm -f "$REMOVE_MARK" 2>/dev/null   # nothing is left for a later boot to finish
+}
+# The mark REMOVE left is from an earlier boot: finish the removal. 1 = nothing to finish: no mark;
+# still the boot that removed (its processes run until the restart); or both parts were installed
+# again since (the mark is dropped, the usual screen follows).
+finish_pending_remove() {
+    [ -f "$REMOVE_MARK" ] || return 1
+    if [ "$(cat "$REMOVE_MARK" 2>/dev/null)" = "$(boot_id)" ]; then
+        log_line 'remove: not restarted yet; the rest is deleted after the restart'; return 1
+    fi
+    fp_rc=1
+    if { ct_left && [ "$(state 'phase1    :')" = off ] && [ "$(field "$(state 'profiler  :')")" = off ]; } ||
+       { dr_left && ! mx5dr_installed && ! mx5dr_pending; }; then
+        finish_remove; fp_rc=0
+    else log_line 'remove: nothing left to delete (installed again, or already gone); mark dropped'; fi
+    rm -f "$REMOVE_MARK" 2>/dev/null; sync
+    return "$fp_rc"
 }
 
 # An earlier install or removal stopped half way (or an automatic rollback could not finish).
@@ -808,7 +896,9 @@ cannot() {
 log_line "touch: started $(date 2>/dev/null) uptime=$(uptime_s)"
 START_SUM=$(sm_sum)
 ROOT_RW_AT_START=no; root_is_rw && ROOT_RW_AT_START=yes
-if [ "$NO_DIALOG" = 1 ]; then no_dialog_restore; else main_menu; fi
+if [ "$NO_DIALOG" = 1 ]; then no_dialog_restore
+elif finish_pending_remove; then :
+else main_menu; fi
 [ "$RESTARTED" = 1 ] || ensure_registered   # do_restart already ran it
 ro_report
 dismiss   # never leave a progress window behind

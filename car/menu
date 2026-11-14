@@ -266,6 +266,45 @@ export_copy() {
     return 0
 }
 
+# 8 (REMOVE on the touch screen, after its restart): delete everything CMU TUNE keeps on the CMU,
+# the whole $BASE (logs, settings and learned values, the Meters copy, the runtime scripts), so
+# the car is as if CMU TUNE had never been installed. Only when nothing can need the folder:
+#   - the profiler, phase 1, every optional item and the console line are original. A file
+#     another tool changed keeps its backup and record there, so "foreign" refuses too.
+#   - no rollback is pending, and nothing of the folder runs (ours_running, lib.sh): boot.sh, the
+#     profiler and the Meters daemon of the boot that turned them off would write it again (a
+#     restart ends them).
+# AA TOUCH stays on the car, so its backups (aatouch.sh: $BASE/aatouch-backup) go to the USB first.
+purge_all() {
+    if [ ! -e "$BASE" ] && [ ! -L "$BASE" ]; then echo 'Nothing to delete.'; return 0; fi
+    [ -d "$BASE" ] && [ ! -L "$BASE" ] || fail 'the CMU TUNE folder is not a folder; nothing deleted'
+    for it in profiler phase1 $OPTIONAL; do
+        ps=$(item_state "$it")
+        [ "$ps" = off ] || fail "$it is $ps; nothing deleted"
+    done
+    [ "$(console_state)" = off ] || fail "console line is $(console_state); nothing deleted"
+    [ ! -f "$BASE/probation" ] || fail 'a rollback is pending; nothing deleted'
+    ! ours_running || fail 'CMU TUNE still runs in this boot: restart first; nothing deleted'
+    lock_mounts
+    if [ -d "$BASE/aatouch-backup" ]; then
+        top=$(dirname "$HERE"); n=1
+        while [ -e "$top/aatouch-backup-$n" ]; do n=$((n + 1)); done
+        { cp -r "$BASE/aatouch-backup" "$top/aatouch-backup-$n" && sync; } ||
+            fail 'cannot copy the AA TOUCH backups to the USB; nothing deleted'
+        ( cd "$BASE/aatouch-backup" && find . -type f ) > "$ROOT/tmp/cmutune.purge.$$" || fail 'cannot list the AA TOUCH backups; nothing deleted'
+        while IFS= read -r f; do
+            cmp -s "$BASE/aatouch-backup/$f" "$top/aatouch-backup-$n/$f" ||
+                { rm -f "$ROOT/tmp/cmutune.purge.$$"; fail "USB copy differs: aatouch-backup/$f; nothing deleted"; }
+        done < "$ROOT/tmp/cmutune.purge.$$"
+        rm -f "$ROOT/tmp/cmutune.purge.$$"
+        echo "AA TOUCH backups copied to USB: aatouch-backup-$n"
+    fi
+    rm -rf "$BASE" 2>/dev/null
+    sync
+    if [ -e "$BASE" ] || [ -L "$BASE" ]; then fail 'could not delete every file: run it again'; fi
+    echo 'Deleted everything CMU TUNE kept.'
+}
+
 do_reboot() {
     finish_mounts
     safe_reboot "$(dirname "$HERE")/cmutune-touch-log.txt" || echo 'FAIL: the CMU did not restart'
@@ -277,7 +316,7 @@ while :; do
     echo '1 profiler on    2 profiler off'
     echo '3 phase1 on      4 phase1 off'
     echo '5 export logs    6 reboot'
-    echo '7 screen ok (confirms phase 1)'
+    echo '7 screen ok      8 delete all files'
     echo '0 exit'
     printf 'choice: '
     read -r c || exit 0
@@ -289,6 +328,7 @@ while :; do
         5) export_logs;;
         6) do_reboot;;
         7) ui_confirm;;
+        8) purge_all;;
         0) finish_mounts; exit 0;;
         *) echo 'unknown choice';;
     esac

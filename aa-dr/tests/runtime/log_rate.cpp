@@ -228,6 +228,10 @@ int main(int argc,char** argv) {
     // about 100 ms each); turn_ms: worker receive turn (the real worker wakes
     // per datagram, so a turn per datagram is turn_ms = motion_ms/2).
     unsigned motion_ms=100,turn_ms=50;bool yaw_rows=true,chan=true;
+    // --raw-stream on: the persistent profile's RAW stream (raw_hold.h) as in
+    // the product, its raw thread's work inline on the simulated clock.
+    // Default off: the byte-rate measurements of the RAW window stay as they were.
+    bool raw_stream=false;
     for(int i=1;i+1<argc;i+=2) {
         const std::string k=argv[i],v=argv[i+1];
         if(k=="--profile")profile=v;else if(k=="--seconds")seconds=unsigned(atoi(v.c_str()));
@@ -241,6 +245,7 @@ int main(int argc,char** argv) {
         else if(k=="--yaw-rows" && (v=="on" || v=="off"))yaw_rows=v=="on";
         else if(k=="--chan" && (v=="on" || v=="off"))chan=v=="on";
         else if(k=="--record-rows" && (v=="on" || v=="off"))record_rows=v=="on";
+        else if(k=="--raw-stream" && (v=="on" || v=="off"))raw_stream=v=="on";
         else if(k=="--yaw-count" && atoi(v.c_str())>=1 && atoi(v.c_str())<=15)yaw_count=unsigned(atoi(v.c_str()));
         else if(k=="--yaw-noise")yaw_noise=atoi(v.c_str())!=0;
         else if(k=="--g3" && (v=="on" || v=="off"))g3_on=v=="on";
@@ -255,7 +260,7 @@ int main(int argc,char** argv) {
         fprintf(stderr,"usage: log_rate --profile full|persistent --out DIR [--seconds N] "
                        "[--event-every S] [--nofix S] [--outage S] [--motion-ms 20k] [--turn-ms 10k] [--drive normal|stopgo] "
                        "[--yaw-rows on|off] [--yaw-count 1-15] [--yaw-noise 0|1] [--chan on|off] "
-                       "[--record-rows on|off] [--g3 on|off] [--g3-send on|off] [--g3-heading DEG] [--g3-garage on|off]\n");return 64;
+                       "[--record-rows on|off] [--raw-stream on|off] [--g3 on|off] [--g3-send on|off] [--g3-heading DEG] [--g3-garage on|off]\n");return 64;
     }
     const std::string logs=out+"/logs";
     if(mkdir(out.c_str(),0700) && errno!=EEXIST)return 73;
@@ -286,6 +291,17 @@ int main(int argc,char** argv) {
     }
     char line[mx5::runtime::OBSERVATION_JSON_CAPACITY];
     char boot_id[37];mx5::runtime::read_boot_id(boot_id);
+    mx5::runtime::RawHold raw_hold;
+    if(quiet_profile && raw_stream) {
+        { DIR* d=opendir(logs.c_str());
+          while(d) { struct dirent* e=readdir(d);if(!e)break;
+                     if(!strncmp(e->d_name,"raw.",4))unlink((logs+"/"+e->d_name).c_str()); }
+          if(d)closedir(d); }
+        if(!raw_hold.init(out.c_str(),boot_id,clock_ns,false))return 70;
+        quiet.set_raw_sink(mx5::runtime::RawHold::sink,&raw_hold);
+        quiet.set_digest_extra(mx5::runtime::RawHold::digest_extra,&raw_hold);
+        j.raw=&raw_hold;
+    }
     snprintf(line,sizeof line,
         "{\"kind\":\"boot\",\"schema\":1,\"pid\":%ld,\"mono_ns\":%llu,\"boot_id\":\"%s\",\"mode\":5,"
         "\"install\":\"ok\",\"assist_ready\":false,\"assist_block\":\"synthetic_log_rate_harness\","
@@ -294,7 +310,7 @@ int main(int argc,char** argv) {
         "\"beta\":{\"mode\":\"BETA\",\"enabled\":true,\"reason\":\"adapter_opt_in\","
         "\"session_fence\":\"declined_send_storage_counter\"}}",
         (long)getpid(),(unsigned long long)clock_ns(0),boot_id,profile.c_str(),
-        quiet_profile?"available":"none");
+        quiet_profile?quiet.raw_mode():"none");
     j.line(line);
     const N::ModelProfile model=N::research_model_profile();
     snprintf(line,sizeof line,
@@ -503,6 +519,7 @@ int main(int argc,char** argv) {
             g3_send.tick(j,g3,g3s,v);
         }
         j.pump(now);   // paced RAW window drain (runtime worker turn)
+        raw_turn(j,raw_live(beta.state(),now),now);
         if(now-last_health>=1000000000ULL) {
             last_health=now;j.tick(now);journal_health(j,now,true,true);j.flush();
         }

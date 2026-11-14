@@ -73,6 +73,15 @@
 //    (set_record_gate, the runtime's writer check): a refused row is
 //    dropped and counted in rec_drop with the reason, never queued.
 //    set_record_rows(false) turns them off.
+//  * RAW stream (2026-11-15, raw_hold.h and validation/TUNNEL_RAW_HOLD_2026-11-15.md):
+//    with a raw sink (set_raw_sink) the RAW window above is not used. Every
+//    raw row (motion batch, ORIGINAL LOCATION send, raw-context POSITION)
+//    goes to the sink, which holds it in RAM while BETA may replace and
+//    writes it to its own compressed file afterwards; nothing is drained at
+//    the GPS loss. The only exception keeps the evidence path: a raw-context
+//    POSITION row that is evidence (BETA live, journal current) inside a raw
+//    period is written directly as before. An event still writes the
+//    raw_window marker ("window":"stream", rows 0) and opens the raw period.
 // Worker thread only. No allocation after init(), no I/O except through the
 // emit callback, bounded work per row. OEM threads never reach this code.
 #include "adapter/adapter.h"
@@ -122,7 +131,17 @@ public:
     static const size_t WINDOW_TAG_BYTES=18;
 
     PersistentLog():window_(0),cap_(0),scratch_(0),paced_(DRAIN_ROWS_PER_S),yaw_rows_(true),chan_rows_(true),
-        rec_rows_(true),rec_gate_(0),rec_gate_context_(0),rec_honest_(-1),rec_zero_(2048.0) { reset_all(); }
+        rec_rows_(true),rec_gate_(0),rec_gate_context_(0),rec_honest_(-1),rec_zero_(2048.0),sink_(0),sink_context_(0),
+        extra_(0),extra_context_(0) { reset_all(); }
+    // RAW stream sink (raw_hold.h): every raw row goes there instead of the
+    // RAW window; 0 restores the window. Set before the first row.
+    typedef void (*RawSink)(void* context,const char* row,size_t n,uint64_t now);
+    void set_raw_sink(RawSink sink,void* context) { sink_=sink;sink_context_=context; }
+    bool raw_stream() const { return sink_!=0; }
+    // Extra log_digest fields (the sink's statistics), appended before the
+    // yaw fields; returns their length (0: none).
+    typedef size_t (*ExtraFields)(void* context,char* out,size_t cap);
+    void set_digest_extra(ExtraFields extra,void* context) { extra_=extra;extra_context_=context; }
     // Drive data rows (default on).
     void set_record_rows(bool on) { rec_rows_=on; }
     // Asked before each drive data row: DriveRecordLog::GATE_OPEN writes
@@ -170,6 +189,8 @@ public:
         model_=model;reset_all();rec_.set_model(model);
     }
     bool window_available() const { return cap_!=0; }
+    // boot row "raw_window": stream, available or unavailable.
+    const char* raw_mode() const { return sink_?"stream":cap_?"available":"unavailable"; }
 
     // Every journal row except POSITION/SEND observations.
     void row(const char* s,uint64_t now,Emit emit,void* context) {
@@ -411,6 +432,11 @@ private:
         // Current rows are direct during the raw period, also while the
         // older window rows are still being drained (review M1: queuing
         // them behind the window hid them from the lag guard for ~7 s).
+        if(sink_) {
+            // Evidence keeps its prompt path; everything else is streamed.
+            if(now<raw_until_ && evidence && journal_current_) { ++raw_direct_;emit(context,s,ROW_KEEP);return; }
+            ++raw_streamed_;sink_(sink_context_,s,strlen(s),now);return;
+        }
         if(now<raw_until_) {
             ++raw_direct_;emit(context,s,evidence && journal_current_?ROW_KEEP:ROW_RAW);return;
         }
@@ -429,6 +455,25 @@ private:
     // paced drain extends the raw period (and finishes the drain at once
     // when immediate); its rows were already announced by the marker.
     void trigger(const char* why,uint64_t now,Emit emit,void* context,bool immediate=false) {
+        if(sink_) {
+            // RAW stream: the marker only; nothing is drained (the stream
+            // holds the rows while BETA may replace).
+            if(now>=raw_until_) {
+                char line[400];
+                const int n=snprintf(line,sizeof line,
+                    "{\"kind\":\"raw_window\",\"schema\":1,\"mono_ns\":%llu,\"profile\":\"persistent\","
+                    "\"trigger\":\"%s\",\"rows\":0,\"bytes\":0,\"overwritten_rows\":0,"
+                    "\"span_ms\":0,\"pre_limit_ms\":%llu,\"post_ms\":%llu,\"window\":\"stream\","
+                    "\"drain\":\"none\",\"drain_rows_per_s\":0}",
+                    (unsigned long long)now,why,(unsigned long long)(RAW_PRE_NS/1000000ULL),
+                    (unsigned long long)(RAW_POST_NS/1000000ULL));
+                if(n>0 && size_t(n)<sizeof line)emit(context,line,ROW_KEEP);
+                ++flushes_;
+            }
+            const uint64_t until=now>UINT64_MAX-RAW_POST_NS?UINT64_MAX:now+RAW_POST_NS;
+            if(until>raw_until_)raw_until_=until;
+            return;
+        }
         if(draining_) {
             if(immediate) { while(rows_)emit_window_row(emit,context,ROW_RAW);draining_=false;++drains_done_; }
             const uint64_t until=now>UINT64_MAX-RAW_POST_NS?UINT64_MAX:now+RAW_POST_NS;
@@ -561,7 +606,17 @@ private:
             (unsigned long long)rows_,(unsigned long long)used_,(unsigned long long)overwritten_,
             (unsigned long long)flushes_,(unsigned long long)raw_direct_,draining_?"true":"false",
             (unsigned long long)window_written_);
-        if(n>0 && close_digest(line,sizeof line,size_t(n),yaw))emit(context,line,ROW_KEEP);
+        size_t m=n>0 && size_t(n)<sizeof line?size_t(n):0;
+        if(m && sink_) {
+            const int k=snprintf(line+m,sizeof line-m,",\"raw_streamed_rows\":%llu",(unsigned long long)raw_streamed_);
+            if(k>0 && size_t(k)<sizeof line-m)m+=size_t(k);
+        }
+        if(m && extra_) {
+            char extra[600];
+            const size_t k=extra_(extra_context_,extra,sizeof extra);
+            if(k && m+k+YawStudyLog::DIGEST_CAPACITY+2<sizeof line) { memcpy(line+m,extra,k);m+=k;line[m]=0; }
+        }
+        if(m && close_digest(line,sizeof line,m,yaw))emit(context,line,ROW_KEEP);
         reset_period(now);
     }
     void reset_period(uint64_t now) {
@@ -574,7 +629,7 @@ private:
         positions_=0;for(unsigned i=0;i<4;++i)position_modes_[i]=0;
         for(unsigned i=0;i<CLASS_SLOTS;++i)position_classes_[i]=0;
         for(unsigned i=0;i<S_COUNT;++i)suppressed_[i]=0;
-        raw_direct_=0;
+        raw_direct_=0;raw_streamed_=0;
         yaw_.period(since_);yaw_.clear_suppressed();
     }
     void reset_all() {
@@ -629,7 +684,7 @@ private:
     uint64_t drain_last_ns_,drain_tokens_,drains_done_,window_written_;   // tokens in milli-rows
     navigation::ModelProfile model_;
     size_t head_,used_;
-    uint64_t rows_,overwritten_,flushes_,raw_until_,raw_direct_;
+    uint64_t rows_,overwritten_,flushes_,raw_until_,raw_direct_,raw_streamed_;
     uint64_t last_health_,last_shadow_,last_calibration_,last_summary_;
     uint64_t fault_since_[S_COUNT];unsigned fault_rows_[S_COUNT];
     uint64_t suppressed_[S_COUNT];
@@ -647,6 +702,7 @@ private:
     ChanDigestLog chan_;
     bool rec_rows_;RecordGate rec_gate_;void* rec_gate_context_;double rec_honest_,rec_zero_;
     DriveRecordLog rec_;
+    RawSink sink_;void* sink_context_;ExtraFields extra_;void* extra_context_;
     PersistentLog(const PersistentLog&);
     PersistentLog& operator=(const PersistentLog&);
 };

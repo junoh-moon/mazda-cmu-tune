@@ -109,7 +109,9 @@ STEP_S = 0.05
 # of its distance come from coarse speed (log_digest mean, fix speed, none);
 # the 244 s beta.3 tunnel (153 s sensor hole) is excluded, as Fable did.
 MAX_COARSE_SPEED_S = 10.0
-LOG_NAME = re.compile(r"(?:^|/)(trace|collector)\.(\d+)\.jsonl(?:\.gz)?$")
+# raw.N.jsonl.gz: the RAW stream (validation/TUNNEL_RAW_HOLD_2026-11-15.md); its
+# raw_block rows name the boot of the rows that follow them.
+LOG_NAME = re.compile(r"(?:^|/)(trace|collector|raw)\.(\d+)\.jsonl(?:\.gz)?$")
 
 
 # ---------------------------------------------------------------- geometry
@@ -354,9 +356,9 @@ class LogSet:
     def _parse(self, stream):
         """Keep only the row kinds the evaluator needs, as parsed dicts."""
         keep = (b'"boot"', b'"shadow_boot"', b'"collector_boot"', b'"position"', b'"position_poll"', b'"send"',
-                b'"motion_batch"', b'"log_digest"', b'"beta_anchor"', b'"fix1"', b'"exit_jump"')
+                b'"motion_batch"', b'"log_digest"', b'"beta_anchor"', b'"fix1"', b'"exit_jump"', b'"raw_block"')
         rows = []
-        for line in stream:
+        for line in self._lines(stream):
             head = line[:256]
             if not any(k in head for k in keep):
                 continue
@@ -371,6 +373,16 @@ class LogSet:
         self.files += 1
         return rows
 
+    @staticmethod
+    def _lines(stream):
+        """Lines of a file; a cut last gzip member (a RAW stream or archive
+        written up to a power cut) ends the file without an error."""
+        try:
+            for line in stream:
+                yield line
+        except (EOFError, OSError):
+            return
+
     def _apply(self, parsed, label):
         parsed.sort(key=lambda x: self._order(x[0]))
         current = {}
@@ -378,7 +390,7 @@ class LogSet:
             family = self._order(name)[:2]
             for r in rows:
                 kind = r.get("kind")
-                if kind in ("boot", "shadow_boot", "collector_boot"):
+                if kind in ("boot", "shadow_boot", "collector_boot", "raw_block"):
                     if isinstance(r.get("boot_id"), str):
                         current[family] = r["boot_id"][:8]
                     continue

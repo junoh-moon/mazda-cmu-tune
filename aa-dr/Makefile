@@ -90,7 +90,7 @@ $(BUILD)/test_worker_beta: $(ASSIST_WORKER) src/runtime/assist_worker.h src/runt
 	$(CXX) $(CXX_WARN) $(ASSIST_WORKER) $(RUNTIME_SUPPORT) $(LDS_SIDEBAND) $(LDS_REQUEST_SOURCE) $(LDS_ASSOCIATION) $(ADAPTER) $(NAVIGATION) src/runtime/core_bridge.cpp $(BUILD)/core_host.o src/runtime/loader.cpp tests/runtime/test_worker_beta.cpp -ldl -lpthread -lrt -lm -o $@
 # Journal byte-rate harness (full vs persistent profile, synthetic drive in
 # simulated time; validation/PERSISTENT_LOGGING_2026-10-06.md).
-$(BUILD)/log_rate: $(ASSIST_WORKER) src/runtime/assist_worker.h src/runtime/worker.h $(BUILD)/core_host.o $(NAVIGATION) $(NAV_HEADERS) src/runtime/core_bridge.cpp $(RUNTIME_SUPPORT) src/runtime/runtime.cpp src/runtime/model_session.h src/runtime/session_trace.h tests/runtime/log_rate.cpp tests/runtime/model_bus_fixture.h src/runtime/model_bus.h $(ADAPTER) src/runtime/loader.cpp $(STORAGE_HEADERS) $(LDS_ASSOCIATION) $(LDS_SIDEBAND) $(LDS_HEADERS) $(LDS_REQUEST_SOURCE) src/runtime/journal_ring.h src/runtime/log_profile.h src/runtime/yaw_study_log.h src/runtime/chan_digest_log.h src/runtime/drive_record_log.h src/sensors/vim_channels.h | $(BUILD)
+$(BUILD)/log_rate: $(ASSIST_WORKER) src/runtime/assist_worker.h src/runtime/worker.h $(BUILD)/core_host.o $(NAVIGATION) $(NAV_HEADERS) src/runtime/core_bridge.cpp $(RUNTIME_SUPPORT) src/runtime/runtime.cpp src/runtime/model_session.h src/runtime/session_trace.h tests/runtime/log_rate.cpp tests/runtime/model_bus_fixture.h src/runtime/model_bus.h $(ADAPTER) src/runtime/loader.cpp $(STORAGE_HEADERS) $(LDS_ASSOCIATION) $(LDS_SIDEBAND) $(LDS_HEADERS) $(LDS_REQUEST_SOURCE) src/runtime/journal_ring.h src/runtime/log_profile.h src/runtime/raw_hold.h src/runtime/yaw_study_log.h src/runtime/chan_digest_log.h src/runtime/drive_record_log.h src/sensors/vim_channels.h | $(BUILD)
 	$(CXX) $(CXX_WARN) $(ASSIST_WORKER) $(RUNTIME_SUPPORT) $(LDS_SIDEBAND) $(LDS_REQUEST_SOURCE) $(LDS_ASSOCIATION) $(ADAPTER) $(NAVIGATION) src/runtime/core_bridge.cpp $(BUILD)/core_host.o src/runtime/loader.cpp tests/runtime/log_rate.cpp -ldl -lpthread -lrt -lm -o $@
 $(BUILD)/writer_lag: $(ASSIST_WORKER) src/runtime/assist_worker.h src/runtime/worker.h $(BUILD)/core_host.o $(NAVIGATION) $(NAV_HEADERS) src/runtime/core_bridge.cpp $(RUNTIME_SUPPORT) src/runtime/runtime.cpp src/runtime/model_session.h src/runtime/session_trace.h tests/runtime/writer_lag.cpp tests/runtime/model_bus_fixture.h src/runtime/model_bus.h $(ADAPTER) src/runtime/loader.cpp $(STORAGE_HEADERS) $(LDS_ASSOCIATION) $(LDS_SIDEBAND) $(LDS_HEADERS) $(LDS_REQUEST_SOURCE) src/runtime/journal_ring.h src/runtime/log_profile.h src/runtime/yaw_study_log.h src/runtime/chan_digest_log.h src/runtime/drive_record_log.h src/sensors/vim_channels.h | $(BUILD)
 	$(CXX) $(CXX_WARN) $(ASSIST_WORKER) $(RUNTIME_SUPPORT) $(LDS_SIDEBAND) $(LDS_REQUEST_SOURCE) $(LDS_ASSOCIATION) $(ADAPTER) $(NAVIGATION) src/runtime/core_bridge.cpp $(BUILD)/core_host.o src/runtime/loader.cpp tests/runtime/writer_lag.cpp -ldl -lpthread -lrt -lm -o $@
@@ -159,6 +159,8 @@ test-adapter: $(BUILD)/test_context_pool_atfork_failure $(BUILD)/test_context_po
 	$(BUILD)/test_lds_bus_hooks
 	@set -e; for case in normal position_source position_sources_concurrent signal signal_reuse failure early_close unobserved overlap cancel readers capacity collision bad_callback throw_create throw_connect throw_disconnect throw_free throw_closed prediction_entry_create prediction_entry_connect prediction_entry_disconnect prediction_entry_free prediction_entry_closed prediction_entry_signal prediction_exit_create prediction_exit_connect prediction_exit_disconnect prediction_exit_free prediction_exit_closed prediction_exit_signal; do result=0; $(BUILD)/test_bus_hooks $$case || result=$$?; [ "$$result" -eq 0 ] || { [ "$$result" -eq 77 ] && [ "$$(uname -s)" = Darwin ]; }; done
 # G3 record-only heading carry-over (validation/G3_RECORD_ONLY_2026-10-11.md).
+$(BUILD)/test_raw_hold: tests/runtime/test_raw_hold.cpp tests/runtime/raw_reader.h src/runtime/raw_hold.h src/runtime/zlib_dyn.h src/runtime/storage.h src/runtime/log_profile.h | $(BUILD)
+	$(CXX) $(CXX_WARN) tests/runtime/test_raw_hold.cpp -ldl -lpthread -o $@
 $(BUILD)/test_g3: tests/runtime/test_g3.cpp $(NAVIGATION) $(NAV_HEADERS) src/runtime/core_bridge.cpp $(ADAPTER) $(BUILD)/core_host.o
 	$(CXX) $(CXX_WARN) $(filter-out %.h,$^) -lm -ldl -pthread -o $@
 $(BUILD)/test_acc_cap: tests/runtime/test_acc_cap.cpp src/runtime/acc_cap.h | $(BUILD)
@@ -174,7 +176,7 @@ $(BUILD)/test_tunnel_map_switch: tests/runtime/test_tunnel_map_switch.cpp src/ru
 	$(CXX) $(CXX_WARN) -Isrc tests/runtime/test_tunnel_map_switch.cpp -o $@
 $(BUILD)/test_worker_thread: tests/runtime/test_worker_thread.cpp src/runtime/worker_thread.h | $(BUILD)
 	$(CXX) $(CXX_WARN) -Isrc tests/runtime/test_worker_thread.cpp -pthread -o $@
-test-runtime: $(BUILD)/test_worker_thread $(BUILD)/test_runtime_lds_association $(BUILD)/test_assist_worker $(BUILD)/test_runtime_assist $(BUILD)/test_runtime $(BUILD)/test_request_trace $(BUILD)/test_request_observer $(BUILD)/test_request_handoff $(BUILD)/test_request_status $(BUILD)/test_journal_queue $(BUILD)/test_journal_ring $(BUILD)/test_log_profile $(BUILD)/test_yaw_rows $(BUILD)/test_chan_rows $(BUILD)/test_drive_rows $(BUILD)/test_journal $(BUILD)/test_model_session $(BUILD)/test_model_session_reset $(BUILD)/test_model_session_input $(BUILD)/test_worker_session $(BUILD)/test_worker_beta $(BUILD)/test_g3 $(BUILD)/test_acc_cap $(BUILD)/test_tunnel_map $(BUILD)/test_tunnel_map_switch $(BUILD)/test_beta_cadence test-request-publication test-journal-boundaries
+test-runtime: $(BUILD)/test_worker_thread $(BUILD)/test_runtime_lds_association $(BUILD)/test_assist_worker $(BUILD)/test_runtime_assist $(BUILD)/test_runtime $(BUILD)/test_request_trace $(BUILD)/test_request_observer $(BUILD)/test_request_handoff $(BUILD)/test_request_status $(BUILD)/test_journal_queue $(BUILD)/test_journal_ring $(BUILD)/test_log_profile $(BUILD)/test_raw_hold $(BUILD)/test_yaw_rows $(BUILD)/test_chan_rows $(BUILD)/test_drive_rows $(BUILD)/test_journal $(BUILD)/test_model_session $(BUILD)/test_model_session_reset $(BUILD)/test_model_session_input $(BUILD)/test_worker_session $(BUILD)/test_worker_beta $(BUILD)/test_g3 $(BUILD)/test_acc_cap $(BUILD)/test_tunnel_map $(BUILD)/test_tunnel_map_switch $(BUILD)/test_beta_cadence test-request-publication test-journal-boundaries
 	$(BUILD)/test_worker_thread
 	$(BUILD)/test_g3
 	$(BUILD)/test_acc_cap
@@ -192,6 +194,7 @@ test-runtime: $(BUILD)/test_worker_thread $(BUILD)/test_runtime_lds_association 
 	$(BUILD)/test_journal_queue
 	$(BUILD)/test_journal_ring
 	$(BUILD)/test_log_profile
+	$(BUILD)/test_raw_hold
 	$(BUILD)/test_yaw_rows
 	$(BUILD)/test_chan_rows
 	$(BUILD)/test_drive_rows
@@ -235,7 +238,7 @@ $(BUILD)/test_pipeline: $(BUILD)/core_host.o src/runtime/core_bridge.cpp tests/i
 # adapter driven from vehicle-style journals with a fake OEM send. CI uses a
 # synthetic fixture only. MX5DR_TRIP_DIR optionally replays a private local
 # journal directory; its report stays under $(BUILD) and is never committed.
-$(BUILD)/replay_beta: tools/replay_beta.cpp src/runtime/drive_record_log.h $(NAVIGATION) $(NAV_HEADERS) src/runtime/core_bridge.cpp src/runtime/worker_tick.h $(ADAPTER) src/adapter/adapter.h src/adapter/session_hooks.h $(BUILD)/core_host.o
+$(BUILD)/replay_beta: tools/replay_beta.cpp src/runtime/drive_record_log.h src/runtime/zlib_dyn.h $(NAVIGATION) $(NAV_HEADERS) src/runtime/core_bridge.cpp src/runtime/worker_tick.h $(ADAPTER) src/adapter/adapter.h src/adapter/session_hooks.h $(BUILD)/core_host.o
 	$(CXX) $(CXX_WARN) $(filter-out %.h,$^) -lm -ldl -pthread -o $@
 test-replay-beta: $(BUILD)/replay_beta
 	MX5DR_TEST_BUILD=$(abspath $(BUILD)) $(PYTHON) -m unittest discover -s tests/replay -v
@@ -367,8 +370,8 @@ $(BUILD)/test_holdout $(BUILD)/test_worker_session: src/runtime/shadow_log.h
 $(BUILD)/test_journal $(BUILD)/test_collector_journal: tests/runtime/storage_fixture.h
 $(BUILD)/test_journal $(BUILD)/test_worker_session $(BUILD)/test_model_session_reset $(BUILD)/test_model_session_input $(BUILD)/test_collector $(BUILD)/test_collector_journal $(BUILD)/mx5dr-collector-host: $(STORAGE_HEADERS)
 $(BUILD)/test_journal: src/runtime/request_log.h src/adapter/request_hooks.h
-$(BUILD)/test_journal: src/runtime/worker_tick.h src/runtime/journal_queue.h
-$(BUILD)/test_journal $(BUILD)/test_worker_session $(BUILD)/test_worker_beta $(BUILD)/test_model_session_reset $(BUILD)/test_model_session_input $(BUILD)/test_runtime_assist $(BUILD)/test_worker_lds $(BUILD)/test_worker_lds_source $(BUILD)/test_runtime_lds_association: src/runtime/journal_ring.h src/runtime/log_profile.h src/runtime/yaw_study_log.h src/runtime/chan_digest_log.h src/runtime/drive_record_log.h src/sensors/vim_channels.h
+$(BUILD)/test_journal: src/runtime/worker_tick.h src/runtime/journal_queue.h tests/runtime/raw_reader.h
+$(BUILD)/test_journal $(BUILD)/test_worker_session $(BUILD)/test_worker_beta $(BUILD)/test_model_session_reset $(BUILD)/test_model_session_input $(BUILD)/test_runtime_assist $(BUILD)/test_worker_lds $(BUILD)/test_worker_lds_source $(BUILD)/test_runtime_lds_association: src/runtime/journal_ring.h src/runtime/log_profile.h src/runtime/raw_hold.h src/runtime/zlib_dyn.h src/runtime/yaw_study_log.h src/runtime/chan_digest_log.h src/runtime/drive_record_log.h src/sensors/vim_channels.h
 $(BUILD)/test_adapter $(BUILD)/test_pipeline $(BUILD)/test_navigation $(BUILD)/test_live_pipeline $(BUILD)/test_journal $(BUILD)/test_gyro_bias $(BUILD)/test_gps_wheel $(BUILD)/test_holdout $(BUILD)/test_shadow_log: src/adapter/cold_patch.h src/adapter/request_hooks.h src/runtime/request_observer.h
 $(BUILD)/test_adapter $(BUILD)/test_pipeline $(BUILD)/test_navigation $(BUILD)/test_live_pipeline $(BUILD)/test_journal $(BUILD)/test_gyro_bias $(BUILD)/test_gps_wheel $(BUILD)/test_holdout $(BUILD)/test_shadow_log: src/adapter/adapter.h src/runtime/request_trace.h
 $(BUILD)/test_adapter $(BUILD)/test_pipeline $(BUILD)/test_navigation $(BUILD)/test_live_pipeline $(BUILD)/test_journal $(BUILD)/test_gyro_bias $(BUILD)/test_gps_wheel $(BUILD)/test_holdout $(BUILD)/test_shadow_log: src/adapter/session_hooks.h src/runtime/session_trace.h

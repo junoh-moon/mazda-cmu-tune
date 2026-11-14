@@ -6,7 +6,8 @@
 # deleted unless every check passes, and then only the rotating journals
 # (trace.N.jsonl, collector.N.jsonl, pimu.N.jsonl and the collector's gzip
 # archives collector.N.jsonl.gz, validation/LOG_COMPRESSION_2026-11-04.md, and
-# the trace archives trace.N.jsonl.gz, validation/LOG_RETENTION_10H_2026-11-13.md).
+# the trace archives trace.N.jsonl.gz, validation/LOG_RETENTION_10H_2026-11-13.md,
+# and the RAW stream raw.N.jsonl.gz, validation/TUNNEL_RAW_HOLD_2026-11-15.md).
 # The archive may be a plain .tar or a .tar.gz. State files the features
 # need (guard, G3 heading record, markers, installation record) stay.
 #   - this boot's writers stopped: capture.done holds the current boot ID,
@@ -66,7 +67,7 @@ count=0
 bytes=0
 for journal in "$logs"/trace.[0-9].jsonl "$logs"/collector.[0-9].jsonl "$logs"/pimu.[0-9].jsonl \
                "$logs"/collector.[0-9].jsonl.gz "$logs"/collector.[0-9][0-9].jsonl.gz \
-               "$logs"/trace.[0-9].jsonl.gz "$logs"/trace.[0-9][0-9].jsonl.gz; do
+               "$logs"/trace.[0-9].jsonl.gz "$logs"/trace.[0-9][0-9].jsonl.gz "$logs"/raw.[0-9]*.jsonl.gz; do
     [ -e "$journal" ] || [ -L "$journal" ] || continue
     [ -f "$journal" ] && [ ! -L "$journal" ] || fail "Not a regular file: ${journal##*/}; nothing deleted"
     size=$(wc -c < "$journal") || fail "Cannot read ${journal##*/}; nothing deleted"

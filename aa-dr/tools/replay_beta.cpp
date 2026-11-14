@@ -38,6 +38,7 @@
 #include "runtime/core_bridge.h"
 #include "runtime/drive_record_log.h"
 #include "runtime/g3_heading.h"
+#include "runtime/zlib_dyn.h"
 #include "runtime/g3_send.h"
 #include "runtime/motion_gap.h"
 #include "runtime/tunnel_map_switch.h"
@@ -256,6 +257,66 @@ std::vector<Row> read_rows(const std::vector<std::string>& files, const char* bo
     }
     return rows;
 }
+// RAW stream files (src/runtime/raw_hold.h, validation/TUNNEL_RAW_HOLD_2026-11-15.md):
+// logs/raw.<N>.jsonl.gz, oldest first, concatenated gzip members of trace-format
+// rows; every member starts with a raw_block row naming its boot. A member that
+// does not end (a cut file) is skipped. Exports before 2026-11-15 have none.
+std::vector<Row> read_raw_rows(const std::string& dir, unsigned* files_read) {
+    std::vector<Row> rows;
+    std::vector<std::pair<unsigned long, std::string> > files;
+    if (DIR* d = opendir(dir.c_str())) {
+        while (struct dirent* e = readdir(d)) {
+            const std::string n = e->d_name;
+            if (n.compare(0, 4, "raw.") != 0 || n.size() < 14 || n.compare(n.size() - 9, 9, ".jsonl.gz") != 0) continue;
+            files.push_back(std::make_pair(strtoul(n.c_str() + 4, 0, 10), dir + "/" + n));
+        }
+        closedir(d);
+    }
+    if (files.empty()) return rows;
+    std::sort(files.begin(), files.end());
+    static mx5::zlibdyn::Api z;
+    static int loaded = 0;
+    if (!loaded) loaded = mx5::zlibdyn::load(z) ? 1 : -1;
+    if (loaded < 0) { fprintf(stderr, "replay_beta: no zlib, raw.*.jsonl.gz not read\n"); return rows; }
+    for (size_t i = 0; i < files.size(); ++i) {
+        std::ifstream f(files[i].second.c_str(), std::ios::binary);
+        const std::string bytes((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+        ++*files_read;
+        size_t at = 0;
+        while (at < bytes.size()) {
+            z_stream s;
+            memset(&s, 0, sizeof s);
+            if (z.inflate_init2(&s, 15 + 16, ZLIB_VERSION, int(sizeof s)) != Z_OK) break;
+            s.next_in = reinterpret_cast<Bytef*>(const_cast<char*>(bytes.data() + at));
+            s.avail_in = uInt(bytes.size() - at);
+            std::string text;
+            char out[65536];
+            int rc;
+            do {
+                s.next_out = reinterpret_cast<Bytef*>(out);
+                s.avail_out = sizeof out;
+                rc = z.inflate_step(&s, Z_NO_FLUSH);
+                text.append(out, sizeof out - s.avail_out);
+            } while (rc == Z_OK && (s.avail_in || s.avail_out == 0));
+            const size_t used = bytes.size() - at - s.avail_in;
+            z.inflate_end(&s);
+            if (rc != Z_STREAM_END) break;   // cut member: the rest of the file is lost
+            at += used;
+            std::string boot;
+            size_t p = 0;
+            while (p < text.size()) {
+                size_t e = text.find('\n', p);
+                if (e == std::string::npos) e = text.size();
+                const std::string line = text.substr(p, e - p);
+                p = e + 1;
+                if (line.empty() || line[0] != '{') continue;
+                if (kind_of(line) == "raw_block") { str_field(line, "boot_id", &boot); continue; }
+                Row r; r.boot = boot; r.line = line; rows.push_back(r);
+            }
+        }
+    }
+    return rows;
+}
 bool same_boot(const std::string& row_boot, const std::string& want, size_t boots) {
     if (row_boot.empty()) return boots <= 1;
     return want.empty() || row_boot == want;
@@ -277,7 +338,13 @@ bool load(const std::string& dir, const std::string& want_boot, double poll_hdop
     if (trace.empty()) { *error = "no trace.*.jsonl in " + dir; return false; }
     std::vector<std::string> trace_boots, collector_boots;
     std::string newest_boot;
-    const std::vector<Row> rows = read_rows(trace, "boot", &trace_boots, &newest_boot);
+    std::vector<Row> rows = read_rows(trace, "boot", &trace_boots, &newest_boot);
+    // Raw rows of the RAW stream (motion batches, ORIGINAL sends, FIX
+    // POSITION rows) are read with the trace; every row is in one of them.
+    unsigned raw_files = 0;
+    const std::vector<Row> raw = read_raw_rows(dir, &raw_files);
+    rows.insert(rows.end(), raw.begin(), raw.end());
+    in->files += raw_files;
     std::string boot = want_boot;
     if (boot.empty()) {
         // Several boots (rotation keeps an older boot in trace.1; since

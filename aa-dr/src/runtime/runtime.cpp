@@ -20,6 +20,7 @@
 #include "journal_queue.h"
 #include "journal_ring.h"
 #include "log_profile.h"
+#include "raw_hold.h"
 #include "model_session.h"
 #include "beta_controller.h"
 #include "g3_heading.h"
@@ -340,9 +341,12 @@ struct Journal {
   // log_profile=persistent: the quiet profile's filter (log_profile.h) in
   // front of the writer. Worker side only; the writer's own backend has none.
   mx5::runtime::PersistentLog* filter;
+  // log_profile=persistent: the RAW stream behind the filter (raw_hold.h),
+  // owned by the worker; 0 when unavailable (the RAW window is used then).
+  mx5::runtime::RawHold* raw;
   explicit Journal(const char *directory = ROOT)
       : root(directory), f(0), written(0), total_bytes(0), failed(false), opened_once(false),
-        writer(0), filter(0) {}
+        writer(0), filter(0), raw(0) {}
   ~Journal() {
     if (writer) { bool ignored; stop_journal_writer(writer,false,&ignored); writer=0; }
     if (f)
@@ -939,6 +943,39 @@ const char* g3_io_block(const Journal& j,mx5::runtime::BetaState state,uint64_t 
       !garage && g3_beta_replacing(state),journal_current.load(std::memory_order_acquire)!=0,j.writer!=0 && !j.failed,
       draining,lag.oldest_ns);
 }
+// RAW stream (raw_hold.h, validation/TUNNEL_RAW_HOLD_2026-11-15.md), every
+// worker turn: live = BETA may replace (the hold); the release gate also
+// needs a current journal whose writer lag is below RELEASE_LAG_NS. Then the
+// stream's own rows (raw_hold, raw_release, raw_dropped) go to the journal.
+void raw_turn(Journal& j,bool live,uint64_t now) {
+  if(!j.raw || j.failed)return;
+  const bool lag_ok=journal_current.load(std::memory_order_acquire)!=0 &&
+      journal_writer_lag(j.writer,now).oldest_ns<mx5::runtime::RawHold::RELEASE_LAG_NS;
+  j.raw->turn(live,lag_ok,now);
+  char line[640];
+  while(j.raw->next_row(line,sizeof line,now))j.line(line);
+}
+// The hold follows BETA's replacing states, but GPS_LOST, NO_FIX and
+// SPEED_ENGAGED do not end by themselves when the ignition goes off where
+// there is no GPS (only ENGAGED is withdrawn for sensor silence), so the rows
+// of a garage approach would stay in RAM until power-off. The yaw stream ends
+// at ignition-off while the wheel stream goes on (G3_IGNITION_OFF_2026-11-10),
+// and BETA cannot publish without it: the hold also needs a yaw receipt
+// within BETA_SENSOR_SILENCE_NS (raw_last_yaw_ns, set by drain_motion).
+uint64_t raw_last_yaw_ns=0;
+bool raw_live(mx5::runtime::BetaState state,uint64_t now) {
+  return g3_beta_replacing(state) && raw_last_yaw_ns && now>=raw_last_yaw_ns &&
+         now-raw_last_yaw_ns<=mx5::runtime::BETA_SENSOR_SILENCE_NS;
+}
+// Capture stop: every held raw row written before capture.done; the raw
+// thread then ends (the capture is over).
+void raw_drain(Journal& j,uint64_t now) {
+  if(!j.raw)return;
+  j.raw->drain(now);
+  char line[640];
+  while(j.raw->next_row(line,sizeof line,now))j.line(line);
+  j.raw->stop();
+}
 // Worker, after each G3 tick: cancel an in-flight write whose conditions no
 // longer hold (cancel: the idle rule failed, a wheel moved or the wheel
 // stream is stale), collect a finished write, or hand the tracker's request
@@ -1195,6 +1232,7 @@ void drain_motion(Journal& j,mx5::runtime::MotionBatch& batch,Receiver& motion,
       // Lazy G3 token: every received wheel event, admitted or not (without
       // an AA session no wheel event reaches the pipeline).
       if(watch && raw.kind==N::WHEELS)watch->wheel(raw.received_ns,raw.raw);
+      if(raw.kind==N::YAW && raw.received_ns>raw_last_yaw_ns)raw_last_yaw_ns=raw.received_ns;
       // The existing MODEL pipeline uses a positive transport timestamp as
       // event time. A later receipt cannot make a pre-boundary event new.
       // Leave negative/overflow/future timestamps on the Pipeline fault path.
@@ -1331,6 +1369,8 @@ bool finish_capture(Journal& j,const char* boot_id,uint64_t cutoff,uint64_t now,
       "\"domain\":\"model\",\"assist_ready\":false,\"reason\":\"requested\","
       "\"cutoff_ns\":%llu,\"bounded_final_drain\":true}",
       (unsigned long long)now,boot_id,(unsigned long long)cutoff);
+  // Every held raw row reaches its file before capture_end (input is frozen).
+  raw_drain(j,now);
   j.line(line);
   journal_health(j,now,false,false,source);
   if(!j.close_durable())return false;
@@ -1579,6 +1619,14 @@ void* run_worker_association(const char* root,const char* motion_channel,const c
   char line[mx5::runtime::OBSERVATION_JSON_CAPACITY];
   char boot_id[37];
   mx5::runtime::read_boot_id(boot_id);
+  // RAW stream (raw_hold.h): its own thread and RAM, allocated once here;
+  // without it the RAW window above stays in use.
+  mx5::runtime::RawHold raw_hold;
+  if(quiet_profile && raw_hold.init(root,boot_id,clock_ns,true)) {
+    quiet.set_raw_sink(mx5::runtime::RawHold::sink,&raw_hold);
+    quiet.set_digest_extra(mx5::runtime::RawHold::digest_extra,&raw_hold);
+    j.raw=&raw_hold;
+  }
   // BETA (config mode 5) at boot: "enabled" is the install-time adapter
   // opt-in (allow_beta with an installed hook). The worker's own decision
   // after this row is durable is the first beta_state row.
@@ -1603,7 +1651,7 @@ void* run_worker_association(const char* root,const char* motion_channel,const c
                : install_report.sessions_declined ? "declined_third_party_interposer" : "observing",
            journal_thread ? "thread" : "inline",
            quiet_profile ? "persistent" : "full",
-           !quiet_profile ? "none" : quiet.window_available() ? "available" : "unavailable",
+           !quiet_profile ? "none" : quiet.raw_mode(),
            beta_requested ? "BETA" : "off", beta_allowed ? "true" : "false", beta_boot_reason,
            !beta_requested ? "none" : beta_declined ? "declined_send_storage_counter"
                                                     : "observed_session_and_send_storage_counter",
@@ -1904,6 +1952,8 @@ void* run_worker_association(const char* root,const char* motion_channel,const c
         if(g3.active())g3_send.position(j,o,navigation.g3_motion().speed_mps,clock_ns(0));
       }
     }
+    // The hold starts with the state the observations above just set.
+    raw_turn(j,raw_live(beta.state(),clock_ns(0)),clock_ns(0));
     if(!adapter_fault_reported && A::faulted()) {
       j.line("{\"kind\":\"capture_incomplete\",\"reason\":\"adapter_fault\",\"assist_ready\":false}");
       adapter_fault_reported=true;
@@ -1954,6 +2004,8 @@ void* run_worker_association(const char* root,const char* motion_channel,const c
       return 0; // Even failed finalization cannot reopen this capture.
     }
     now=clock_ns(0);
+    // The hold follows the yaw receipts just drained, before BETA can publish again.
+    raw_turn(j,raw_live(beta.state(),now),now);
     bool model_ticked=false;
     if(shadow && !j.failed && !__sync_fetch_and_add(&audit_fault,0) && model_tick.due(now)) {
         model_ticked=true;
@@ -2036,6 +2088,7 @@ void* run_worker_association(const char* root,const char* motion_channel,const c
     if(g3_send.active() && (j.failed || !shadow || __sync_fetch_and_add(&audit_fault,0)))
       g3_send.fail(j,clock_ns(0),j.failed?"journal_failed":!shadow?"model_disabled":"audit_fault");
     j.pump(clock_ns(0));
+    raw_turn(j,raw_live(beta.state(),clock_ns(0)),clock_ns(0));
     if (now - last_flush >= 1000000000ULL) {
       last_flush = now;
       j.tick(now);

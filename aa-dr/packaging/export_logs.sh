@@ -223,6 +223,12 @@ if [ -z "$ROOT" ]; then
     bounded_command kernel-log dmesg
     bounded_command usb-space df -Pk "$dest"
     [ "$persist_ok" != 1 ] || bounded_command persist-space df -Pk "$persist"
+    # Read-only flash writeback context for the RAW stream record
+    # (validation/TUNNEL_RAW_HOLD_2026-11-15.md): kernel dirty-page timers and
+    # the eMMC I/O counters at export time.
+    bounded_command vm-writeback grep -H . /proc/sys/vm/dirty_expire_centisecs /proc/sys/vm/dirty_writeback_centisecs \
+        /proc/sys/vm/dirty_ratio /proc/sys/vm/dirty_background_ratio
+    bounded_command diskstats grep mmcblk0 /proc/diskstats
 else
     printf 'commands=fixture_not_executed\n' >> "$report"
 fi

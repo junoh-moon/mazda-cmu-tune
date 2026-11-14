@@ -81,13 +81,14 @@ class StorageTests(unittest.TestCase):
         # phone channel 2 x 1 MiB: 52 MiB of logs, not the 130 MiB one-boot
         # bound that refused installs needlessly. The gzip archives add 4 MiB
         # (collector, LOG_COMPRESSION_2026-11-04) and 40 MiB (trace,
-        # LOG_RETENTION_10H_2026-11-13).
+        # LOG_RETENTION_10H_2026-11-13); the RAW stream adds 64 MiB
+        # (raw.N.jsonl.gz, TUNNEL_RAW_HOLD_2026-11-15).
         with self.free_space(10 ** 7):
             beta = self.fixture.run_script('install.sh', '--mode=BETA')
-        self.assertEqual(self.field(beta.stdout, 'remaining_log_kib'), 112 * 1024)
+        self.assertEqual(self.field(beta.stdout, 'remaining_log_kib'), 176 * 1024)
         need = self.field(beta.stdout, 'required_kib')
         self.assertEqual(self.field(beta.stdout, 'map_db_kib'), 1024)   # the tunnel database
-        self.assertEqual(need, 8192 + 64 + 1024 + 1024 + 112 * 1024 + 1)
+        self.assertEqual(need, 8192 + 64 + 1024 + 1024 + 176 * 1024 + 1)
         conf = (self.base / 'mx5dr.conf').read_text()
         self.assertIn('max_log_bytes=16777216\nmax_log_files=3\n', conf)
         with self.free_space(need):
@@ -115,10 +116,10 @@ class StorageTests(unittest.TestCase):
         self.assertNotIn('Removed old', r.stdout)
         logs = self.base / 'logs'
         self.assertEqual((logs / 'trace.1.jsonl').stat().st_size, big)
-        # Free space without the reclaimed file would be too little (62 MiB:
-        # the 4 MiB of before plus the 42 MiB the archive budgets and the
-        # 16 MiB the trace.3 slot added).
-        with self.free_space(62 * 1024):
+        # Free space without the reclaimed file would be too little (126 MiB:
+        # the 4 MiB of before plus the 42 MiB the archive budgets, the 16 MiB
+        # the trace.3 slot and the 64 MiB the RAW stream added).
+        with self.free_space(126 * 1024):
             r = self.fixture.run_script('install.sh', '--mode=BETA')
         self.assertIn('reclaimed_old_trace_kib=40960', r.stdout)
         self.assertIn('Removed old trace.1.jsonl (41943040 bytes, above the 16 MiB cap of this version).', r.stdout)

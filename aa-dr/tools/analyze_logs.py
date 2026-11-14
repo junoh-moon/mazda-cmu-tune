@@ -146,6 +146,46 @@ def gunzip_bounded(fileobj, limit):
     return bytes(out)
 
 
+# RAW stream files (src/runtime/raw_hold.h, validation/TUNNEL_RAW_HOLD_2026-11-15.md):
+# logs/raw.<N>.jsonl.gz, concatenated gzip members of trace-format raw rows.
+RAW_FILE = re.compile(r"raw\.(\d+)\.jsonl\.gz")
+RAW_STREAM_KINDS = ("raw_hold", "raw_release", "raw_dropped")
+# Coverage of an outage: from this long before the loss to this long after the exit.
+RAW_COVER_BEFORE_NS = 60 * 10**9
+RAW_COVER_AFTER_NS = 30 * 10**9
+RAW_COVER_GAP_NS = 2 * 10**9
+LIVE_STATES = ("GPS_LOST", "ENGAGED", "NO_FIX", "SPEED_ENGAGED")
+
+
+def raw_members(data):
+    """(complete member texts, truncated?) of a gzip member set; a member that
+    does not end (a cut file) and everything after it is left out."""
+    import zlib
+    out, at = [], 0
+    while at < len(data):
+        d = zlib.decompressobj(31)
+        try:
+            text = d.decompress(data[at:])
+        except zlib.error:
+            return out, True
+        if not d.eof:
+            return out, True
+        out.append(text)
+        at = len(data) - len(d.unused_data)
+    return out, False
+
+
+def raw_row_time(row):
+    """The row's monotonic time: mono_ns, or a motion batch's first receipt."""
+    if integer(row.get("mono_ns")):
+        return row["mono_ns"]
+    events = row.get("events")
+    if isinstance(events, list) and events and isinstance(events[0], list) and len(events[0]) > 2 and \
+            integer(events[0][2]):
+        return events[0][2]
+    return None
+
+
 def trace_group(name):
     """Only the actual trace.N.jsonl rotation family shares AA row identity."""
     p = PurePosixPath(name)
@@ -1035,8 +1075,17 @@ class Auditor:
         # windows (since_ns, mono_ns, min, max, mean km/h).
         self.wheel_start = {}
         self.wheel_start_always = False
+        self.raw_checks_always = False
         self.drive_rows = []    # (session index, fix1/exit_jump/yaw_learn/rec_drop row)
         self.g3_events = []     # (session index, mono_ns, beta_journal_lag | GPS_LOST | ENGAGED)
+        # RAW stream: rows per boot id waiting to be merged into their boot's
+        # trace in time order (as raw-window context rows), and per-session
+        # facts for the outage coverage section.
+        self.raw_pending = {}
+        self.raw_boot = None
+        self.raw_merging = False
+        self.raw_stats = Counter()
+        self.raw_session = {}
         self.g3_beta_states = []   # (session index, mono_ns, BETA state entered): garage write latency by state
         self.pimu_rows = []     # (file, line bytes, row) of logs/pimu.N.jsonl
         self.pimu_bad = 0
@@ -1257,7 +1306,16 @@ class Auditor:
             self.issue("partial_record", source, "Expected object with kind")
             return
         kind = row["kind"]
+        if self.raw_pending and not self.raw_merging and group is not None and group[-1] == "trace":
+            if kind == "boot":
+                self.raw_flush(self.raw_boot, None, group)
+                self.raw_boot = row.get("boot_id") if isinstance(row.get("boot_id"), str) else None
+            else:
+                t = raw_row_time(row)
+                if t is not None:
+                    self.raw_flush(self.raw_boot, t, group)
         self.counts[kind] += 1
+        self.raw_note(row, kind)
         # G3 write overlap check (pre-registered rule): journal lag and GPS
         # loss events, per session, compared with g3_store write windows.
         if kind == "beta_journal_lag" and row.get("event") == "lagging" and integer(row.get("mono_ns")):
@@ -1492,6 +1550,10 @@ class Auditor:
             self.digest(row, source)
         elif kind == "raw_window":
             self.raw_window(row, source)
+        elif kind in RAW_STREAM_KINDS:
+            self.raw_stats[kind] += 1
+            if kind == "raw_release" and row.get("aborted") is True:
+                self.raw_stats["raw_release_aborted"] += 1
         elif kind in ("yaw_stop", "yaw_edge", "yaw_reinit"):
             self.yaw_row(row, source)
         elif kind == "journal_dropped":
@@ -3383,6 +3445,174 @@ class Auditor:
             return False
         return isinstance(row, dict) and row.get("kind") == "boot"
 
+    def raw_load(self, data, name):
+        """A RAW stream file: its rows wait per boot until the boot's trace
+        reaches their time (raw_flush)."""
+        if len(data) > MAX_FILE_BYTES:
+            self.issue("input_limit", name, "File/total byte budget exceeded")
+            return
+        self.files.append(name)
+        self.raw_stats["files"] += 1
+        texts, cut = raw_members(data)
+        if cut:
+            self.raw_stats["truncated_members"] += 1
+            self.issue("raw_stream_truncated", name, "Last gzip member incomplete; only that member is lost")
+        for text in texts:
+            self.raw_stats["members"] += 1
+            boot = None
+            for number, line in enumerate(text.split(b"\n"), 1):
+                if not line.strip():
+                    continue
+                try:
+                    row = json.loads(line.decode("utf-8"), object_pairs_hook=strict_object, parse_float=finite_float,
+                                     parse_constant=lambda value: (_ for _ in ()).throw(ValueError(value)))
+                except (ValueError, UnicodeError, RecursionError) as exc:
+                    self.issue("malformed_json", "%s:member%d:%d" % (name, self.raw_stats["members"], number), str(exc))
+                    continue
+                if not isinstance(row, dict):
+                    continue
+                if row.get("kind") == "raw_block":
+                    boot = row.get("boot_id") if isinstance(row.get("boot_id"), str) else None
+                    for key in ("dropped_blocks_total", "dropped_rows_total", "pool_dropped_rows_total"):
+                        if integer(row.get(key)):
+                            self.raw_stats["max_" + key] = max(self.raw_stats["max_" + key], row[key])
+                    continue
+                t = raw_row_time(row)
+                if boot is None or t is None:
+                    self.raw_stats["rows_without_boot_or_time"] += 1
+                    continue
+                self.raw_pending.setdefault(boot, []).append((t, len(self.raw_pending.get(boot, ())), row,
+                                                               "%s:member%d:%d" % (name, self.raw_stats["members"], number)))
+                self.raw_stats["rows"] += 1
+
+    def raw_flush(self, boot, upto, group):
+        """Merge the boot's raw rows up to time `upto` (None: all) into the
+        trace as raw-window context rows (older context, never gap-closing)."""
+        rows = self.raw_pending.get(boot)
+        if not rows:
+            return
+        if not getattr(self, "raw_sorted", None) or boot not in self.raw_sorted:
+            rows.sort(key=lambda r: (r[0], r[1]))
+            self.raw_sorted = getattr(self, "raw_sorted", set()) | {boot}
+        n = 0
+        while n < len(rows) and (upto is None or rows[n][0] <= upto):
+            n += 1
+        if not n:
+            return
+        take, self.raw_pending[boot] = rows[:n], rows[n:]
+        self.raw_merging = True
+        try:
+            for _, _, row, source in take:
+                row = dict(row)
+                row["raw_window"] = True
+                self.raw_stats["merged_rows"] += 1
+                self.consume(row, source, group)
+        finally:
+            self.raw_merging = False
+
+    def raw_section_wanted(self):
+        """The RAW stream section appears for logs of 1.0.10 and later (raw
+        files or a boot row naming the stream); older reports stay byte-identical."""
+        return bool(self.raw_stats["files"] or self.raw_stats["stream_boots"])
+
+    def raw_note(self, row, kind):
+        """Per-session facts for the RAW stream section: BETA states, journal
+        lag onsets, engaged sends, raw hold/release rows and motion receipts."""
+        if self.session is None or row.get("stream") == "collector":
+            return
+        index = len(self.sessions)
+        facts = self.raw_session.get(index)
+        if facts is None:
+            boot = self.session.get("boot")
+            facts = self.raw_session[index] = dict(states=[], lags=[], sends=[], holds=[], releases=[], motion=[],
+                                                   boot=boot.get("boot_id") if isinstance(boot, dict) else None)
+        t = row.get("mono_ns") if integer(row.get("mono_ns")) else None
+        if kind == "boot" and row.get("raw_window") == "stream":
+            self.raw_stats["stream_boots"] += 1
+        if kind == "beta_state" and t is not None and isinstance(row.get("to"), str):
+            facts["states"].append((t, row["to"]))
+        elif kind == "beta_journal_lag" and t is not None and row.get("event") == "lagging":
+            facts["lags"].append(t)
+        elif kind == "send" and t is not None and row.get("type") == 1:
+            facts["sends"].append((t, row.get("choice"), row.get("reason")))
+        elif kind == "raw_hold" and t is not None:
+            facts["holds"].append(t)
+        elif kind == "raw_release" and t is not None:
+            facts["releases"].append((t, row.get("aborted") is True, row.get("drain") is True))
+        elif kind == "motion_batch" and isinstance(row.get("events"), list):
+            for event in row["events"]:
+                if isinstance(event, list) and len(event) > 2 and integer(event[2]):
+                    facts["motion"].append(event[2])
+
+    def raw_report(self):
+        """Outages (BETA live from GPS_LOST/NO_FIX to the next non-live
+        state) with raw motion coverage from RAW_COVER_BEFORE_NS before to
+        RAW_COVER_AFTER_NS after, journal lag episodes that began while live,
+        live LOCATION sends that went out as stock with reason 9/12, and holds
+        whose release was aborted or still pending when the next loss began."""
+        outages = []
+        lag_in, lag_total, stock_9_12, live_sends = 0, 0, 0, 0
+        pending_at_loss, aborted = 0, 0
+        for index, facts in sorted(self.raw_session.items()):
+            states = sorted(facts["states"])
+            spans, start = [], None
+            for t, to in states:
+                if to in ("GPS_LOST", "NO_FIX") and start is None:
+                    start = t
+                elif to not in LIVE_STATES and start is not None:
+                    spans.append((start, t))
+                    start = None
+            live = []
+            current = None
+            for t, to in states:
+                live.append((t, to in LIVE_STATES))
+            def live_at(t):
+                state = False
+                for at, value in live:
+                    if at > t:
+                        break
+                    state = value
+                return state
+            lag_total += len(facts["lags"])
+            lag_in += sum(1 for t in facts["lags"] if live_at(t))
+            for t, choice, reason in facts["sends"]:
+                if live_at(t):
+                    live_sends += 1
+                    if choice == 0 and reason in (9, 12):
+                        stock_9_12 += 1
+            motion = sorted(set(facts["motion"]))
+            releases = sorted(facts["releases"])
+            aborted += sum(1 for r in releases if r[1])
+            for n, (a, b) in enumerate(spans):
+                lo, hi = a - RAW_COVER_BEFORE_NS, b + RAW_COVER_AFTER_NS
+                i = bisect.bisect_left(motion, lo)
+                j = bisect.bisect_right(motion, hi)
+                inside = motion[i:j]
+                missing = 0
+                for x, y in zip([lo] + inside, inside + [hi]):
+                    if y - x > RAW_COVER_GAP_NS:
+                        missing += y - x
+                if n and facts["holds"]:
+                    prev_end = spans[n - 1][1]
+                    done = any(prev_end <= t <= a and not ab for t, ab, _ in releases)
+                    if not done:
+                        pending_at_loss += 1
+                outages.append(dict(session=index + 1, start_s=round(a / 1e9, 1), seconds=round((b - a) / 1e9, 1),
+                                    covered_pct=round(100.0 * (1 - missing / (hi - lo)), 1),
+                                    missing_s=round(missing / 1e9, 1)))
+        return dict(files=self.raw_stats["files"], members=self.raw_stats["members"],
+                    truncated_members=self.raw_stats["truncated_members"], rows=self.raw_stats["rows"],
+                    merged_rows=self.raw_stats["merged_rows"],
+                    unmerged_rows=sum(len(v) for v in self.raw_pending.values()),
+                    holds=self.raw_stats["raw_hold"], releases=self.raw_stats["raw_release"],
+                    releases_aborted=aborted, dropped_rows_rows=self.raw_stats["raw_dropped"],
+                    max_dropped_blocks_total=self.raw_stats["max_dropped_blocks_total"],
+                    max_pool_dropped_rows_total=self.raw_stats["max_pool_dropped_rows_total"],
+                    journal_lag_onsets=lag_total, journal_lag_onsets_live=lag_in,
+                    live_location_sends=live_sends, live_stock_sends_reason_9_12=stock_9_12,
+                    holds_pending_at_next_loss=pending_at_loss, outages=outages,
+                    scope="raw coverage from motion receipts; trace and raw stream together")
+
     def read_path(self, path):
         path = Path(path)
         try:
@@ -3391,6 +3621,15 @@ class Auditor:
             elif path.is_dir():
                 files = list(path.rglob("*.jsonl")) + list(path.rglob("*.jsonl.gz"))
                 files += [p for p in path.rglob('*.storage.json') if p.name in STORAGE_FILES]
+                raw = sorted((p for p in files if RAW_FILE.fullmatch(p.name)),
+                             key=lambda p: (str(p.parent), int(RAW_FILE.fullmatch(p.name)[1])))
+                files = [p for p in files if not RAW_FILE.fullmatch(p.name)]
+                for file in raw:
+                    if any(p.is_symlink() for p in (file, *file.parents)):
+                        self.issue("unsafe_input", str(file), "Symlink inputs are refused")
+                    else:
+                        with file.open("rb") as stream:
+                            self.raw_load(stream.read(MAX_FILE_BYTES + 1), str(file))
                 files.sort(key=lambda p: rotation_key(str(p)))
                 if not files:
                     self.issue("no_jsonl_files", str(path), "No JSONL files found")
@@ -3402,6 +3641,9 @@ class Auditor:
                         self.read_path(file)
             elif path.name.endswith((".tar", ".tar.gz", ".tgz")):
                 self.read_tar(path)
+            elif path.is_file() and RAW_FILE.fullmatch(path.name):
+                with path.open("rb") as stream:
+                    self.raw_load(stream.read(MAX_FILE_BYTES + 1), str(path))
             elif path.is_file() and path.name.endswith(".jsonl.gz"):
                 with path.open("rb") as raw:
                     self.read_gzip_member(raw, str(path), ("file", *trace_group(str(path.resolve()))))
@@ -3443,6 +3685,7 @@ class Auditor:
     def read_tar(self, path):
         with tarfile.open(path, "r:*") as archive:
             members = []
+            raw_members_list = []
             names = set()
             for count, member in enumerate(archive, 1):
                 name = member.name
@@ -3457,10 +3700,15 @@ class Auditor:
                     self.issue("duplicate_archive_member", str(path), name)
                     continue
                 names.add(name)
-                if member.isfile() and (name.endswith((".jsonl", ".jsonl.gz")) or PurePosixPath(name).name in STORAGE_FILES):
+                if member.isfile() and RAW_FILE.fullmatch(PurePosixPath(name).name):
+                    raw_members_list.append(member)
+                elif member.isfile() and (name.endswith((".jsonl", ".jsonl.gz")) or PurePosixPath(name).name in STORAGE_FILES):
                     members.append(member)
                 elif member.isfile():
                     self.ignored.append(name)
+            for member in sorted(raw_members_list, key=lambda m: int(RAW_FILE.fullmatch(PurePosixPath(m.name).name)[1])):
+                with archive.extractfile(member) as stream:
+                    self.raw_load(stream.read(MAX_FILE_BYTES + 1), str(path) + "!" + member.name)
             for member in sorted(members, key=lambda m: rotation_key(m.name)):
                 with archive.extractfile(member) as stream:
                     group = ("tar", str(path.resolve()), *trace_group(member.name))
@@ -3470,6 +3718,10 @@ class Auditor:
                         self.read_stream(stream, str(path) + "!" + member.name, member.size, group)
 
     def report(self):
+        if self.raw_pending:
+            if self.raw_boot is not None and self.trace_group is not None:
+                self.raw_flush(self.raw_boot, None, self.trace_group)
+            self.raw_boot = None
         for session in self.sessions:
             self.close_beta_session(session)
         for index, session in enumerate(self.sessions):
@@ -3648,6 +3900,11 @@ class Auditor:
         if self.wheel_start_always or any(row.get("swap") is not None for _, row in self.g3_rows
                                           if row["kind"] == "g3_store"):
             report["wheel_start"] = wheel_start_report(self.wheel_start)
+        # RAW stream and in-tunnel logging checks (TUNNEL_RAW_HOLD_2026-11-15):
+        # with 1.0.10 logs or on request (--raw-checks), so reports of earlier
+        # logs stay byte-identical.
+        if self.raw_checks_always or self.raw_section_wanted():
+            report["raw_stream"] = self.raw_report()
         return report
 
 
@@ -4293,6 +4550,31 @@ def g3_report(rows, boots, events=(), overlays=0, states=()):
                 write_overlap=g3_write_overlap(rows, events, states),
                 scope="record_only_would_be_heading_not_sent; GPS course is a reference, not ground truth",
                 **dict(extra, **({"send": g3_send_report(sends, boots, overlays)} if sends or overlays else {})))
+
+
+def print_raw_stream(raw):
+    """Text section: RAW stream (validation/TUNNEL_RAW_HOLD_2026-11-15.md) and the
+    in-tunnel journal lag checks; printed for every log with BETA outages."""
+    if not raw["outages"] and not raw["files"]:
+        return
+    cover = [o["covered_pct"] for o in raw["outages"]]
+    full = sum(1 for c in cover if c >= 99.9)
+    print("RAW stream: %d files, %d members (%d truncated), %d rows merged, %d not merged; holds %d, releases %d "
+          "(aborted %d), dropped blocks %d, text-pool drops %d" %
+          (raw["files"], raw["members"], raw["truncated_members"], raw["merged_rows"], raw["unmerged_rows"],
+           raw["holds"], raw["releases"], raw["releases_aborted"], raw["max_dropped_blocks_total"],
+           raw["max_pool_dropped_rows_total"]))
+    print("In-tunnel logging checks: journal lag onsets %d (while BETA live %d); live LOCATION sends %d, stock with "
+          "reason 9/12: %d; holds still pending at the next loss: %d" %
+          (raw["journal_lag_onsets"], raw["journal_lag_onsets_live"], raw["live_location_sends"],
+           raw["live_stock_sends_reason_9_12"], raw["holds_pending_at_next_loss"]))
+    if cover:
+        print("Raw coverage per outage (60 s before the loss to 30 s after the exit): %d outages, %d fully covered, "
+              "min %.1f %%" % (len(cover), full, min(cover)))
+        for o in raw["outages"]:
+            if o["covered_pct"] < 99.9:
+                print("  session %d outage at %.1f s (%.1f s): covered %.1f %%, missing %.1f s" %
+                      (o["session"], o["start_s"], o["seconds"], o["covered_pct"], o["missing_s"]))
 
 
 def print_g3_data(g3):
@@ -4955,9 +5237,10 @@ def print_map_aid(section):
     map_aid_eval.print_report(section)
 
 
-def analyze(paths, wheel_start=False):
+def analyze(paths, wheel_start=False, raw_checks=False):
     auditor = Auditor()
     auditor.wheel_start_always = wheel_start
+    auditor.raw_checks_always = raw_checks
     for path in paths:
         auditor.read_path(path)
     return auditor.report()
@@ -4973,8 +5256,11 @@ def main(argv=None):
     parser.add_argument("--wheel-start", action="store_true",
                         help="also for logs without lazy-token rows: per boot the delay to the first WHEELS receipt "
                              "and the stationary wheel noise (lazy token blind_silent 30 s / moved 2 m)")
+    parser.add_argument("--raw-checks", action="store_true",
+                        help="also for logs before 1.0.10: per-outage raw coverage, journal lag onsets while BETA "
+                             "is live and stock LOCATION sends with reason 9/12 (RAW stream section)")
     args = parser.parse_args(argv)
-    report = analyze(args.inputs, args.wheel_start)
+    report = analyze(args.inputs, args.wheel_start, args.raw_checks)
     map_aid = map_aid_section(args.inputs, args.map_db) if args.map_db else None
     if map_aid is not None:
         report["map_aid"] = map_aid
@@ -5053,6 +5339,8 @@ def main(argv=None):
         print_yaw_data(report["yaw_data"])
         print_chan_data(report["chan_data"])
         print_g3_data(report["g3"])
+        if report.get("raw_stream"):
+            print_raw_stream(report["raw_stream"])
         print_wheel_start(report.get("wheel_start"))
         print_drive_data(report.get("drive_data"))
         print_phone_imu(report.get("phone_imu"))

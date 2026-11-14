@@ -250,7 +250,8 @@ require_trial_space() {
     # binaries may persist. The caps are the ones this installation writes to
     # mx5dr.conf (set_config) and the collector's own caps for that profile:
     # persistent BETA 3 x 16 MiB trace plus 40 MiB of gzip archives
-    # (start_collector.sh), collector 2 x 1 MiB plus 4 MiB of gzip archives,
+    # (start_collector.sh) plus the 64 MiB RAW stream (raw.N.jsonl.gz),
+    # collector 2 x 1 MiB plus 4 MiB of gzip archives,
     # phone channel
     # 2 x 1 MiB (counted although it is off by default: menu 11 can turn it on
     # without a new check); one-boot trials 3 x 40 MiB and collector 2 x 4 MiB.
@@ -298,6 +299,18 @@ require_trial_space() {
             [ "$archive_bytes" -le "${archive_set#*:}" ] || archive_bytes=${archive_set#*:}
             space_missing=$((space_missing + ${archive_set#*:} - archive_bytes))
         done
+        # RAW stream of the persistent profile (runtime raw_hold.h,
+        # TUNNEL_RAW_HOLD_2026-11-15): raw.N.jsonl.gz within 64 MiB.
+        if [ "${POLICY:-}" = persistent ]; then
+            raw_bytes=0
+            for raw_path in "$BASE"/logs/raw.[0-9]*.jsonl.gz; do
+                [ -e "$raw_path" ] || [ -L "$raw_path" ] || continue
+                regular "$raw_path"
+                raw_bytes=$((raw_bytes + $(wc -c < "$raw_path")))
+            done
+            [ "$raw_bytes" -le 67108864 ] || raw_bytes=67108864
+            space_missing=$((space_missing + 67108864 - raw_bytes))
+        fi
     fi
     space_free=$((space_free + space_reclaim / 1024))
     # The BETA bundle carries the ODbL tunnel database (under 1 MiB) next to

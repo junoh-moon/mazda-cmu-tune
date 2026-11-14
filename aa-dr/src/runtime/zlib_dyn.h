@@ -5,7 +5,9 @@
 // 2026-11-04 show it already mapped by jciAAPA, jciVBS, jciLDS and
 // aap_service. The toolchain has zlib.h but no libz, so nothing links against
 // it: the collector process (and its --gzip/--gunzip helper mode, run by the
-// export) loads it with dlopen. The AA runtime never includes this header.
+// export) loads it with dlopen. Since 1.0.10 the AA runtime's RAW stream
+// (raw_hold.h) loads it the same way on its own raw thread; aap_service has
+// the library mapped already, so dlopen returns that mapping.
 // When the library or a symbol is missing, load() fails and callers keep the
 // uncompressed path. Single gzip member per call; gunzip accepts concatenated
 // members. Bounded stack buffers, no allocation by this code (zlib allocates

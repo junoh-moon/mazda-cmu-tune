@@ -5,6 +5,7 @@
 #define MX5DR_JOURNAL_TEST_HOOKS 1
 #define statvfs(path,info) fixture_statvfs(path,info)
 #include "../../src/runtime/runtime.cpp"
+#include "raw_reader.h"
 #undef statvfs
 #include <algorithm>
 #include <cassert>
@@ -233,6 +234,7 @@ static std::vector<std::string> trace_rows(const std::string& logs) {
 }
 static void clear_traces(const std::string& logs) {
   for(unsigned i=0;i<3;++i)unlink((logs+"/trace."+char('0'+i)+".jsonl").c_str());
+  raw_reader::clear(logs);
 }
 static uint64_t row_number(const std::string& row,const char* key) {
   const std::string k=std::string("\"")+key+"\":";
@@ -1180,6 +1182,148 @@ static void window_burst_lag(const char* root,const std::string& logs) {
   assert(stall.lowered==1 && lowered_after>=1000000000ULL && lowered_after<=1700000000ULL);
   puts("Window burst: paced drain keeps journal_current while evidence flows; a 1.6 s stall still trips the guard");
 }
+// The in-tunnel lag trigger of 2026-11-13 (validation/TUNNEL_RAW_HOLD_2026-11-15.md)
+// with the RAW stream: a full RAM window (1100 batches) at the GPS loss, the
+// writer slowed to 350 rows/s, 12 s of engaged traffic with motion batches
+// every 100 ms. The window rows of the old profile would be drained now;
+// with the stream nothing is drained, no raw row reaches the trace and the
+// raw file is untouched until 2 s after BETA stops being live, when every
+// held row is released (one gzip member per block).
+static void window_burst_hold(const char* root,const std::string& logs) {
+  arm_test_mode();clear_traces(logs);config.max_log_bytes=8388608;
+  journal_current.store(1);
+  static unsigned char storage[mx5::runtime::PersistentLog::WINDOW_BYTES+mx5::runtime::PersistentLog::ROW_BYTES];
+  mx5::runtime::PersistentLog quiet;quiet.init(storage,N::research_model_profile());
+  mx5::runtime::RawHold* hold=new mx5::runtime::RawHold;
+  assert(hold->init(root,"00000000-0000-4000-8000-000000000001",clock_ns,true));
+  quiet.set_raw_sink(mx5::runtime::RawHold::sink,hold);
+  unsigned lowered=0,batches=0,live_batches=0;bool drained_once=false;uint64_t max_lag=0;
+  uint64_t written_during_hold=0;
+  {
+    Journal j(root);assert(j.start_writer(524288,262144,131072));
+    j.filter=&quiet;j.raw=hold;
+    j.line("{\"kind\":\"boot\",\"schema\":1}");assert(j.flush_wait());
+    std::string pad(320,'p');
+    // BETA live from the start of the window: the stream holds it.
+    hold->turn(true,true,clock_ns(0));
+    for(unsigned i=0;i<1100;++i) {
+      char head[64];snprintf(head,sizeof head,"{\"kind\":\"motion_batch\",\"n\":%u,\"p\":\"",i);
+      j.line((head+pad+"\"}").c_str());++batches;
+    }
+    assert(j.flush_wait());
+    const uint64_t written_before=hold->written_blocks();
+    j.writer->inject_row_delay_ns.store(1000000000ULL/350);
+    j.line("{\"kind\":\"beta_state\",\"mono_ns\":1,\"domain\":\"beta\",\"assist_ready\":false,"
+           "\"from\":\"ARMED\",\"to\":\"GPS_LOST\",\"reason\":\"gps_lost\"}");
+    A::Observation lost=A::Observation();lost.kind=A::Observation::POSITION;
+    lost.position_class=A::POSITION_LOST;lost.original_mode=0;
+    A::Observation replaced=A::Observation();replaced.kind=A::Observation::SEND;replaced.type=1;
+    replaced.choice=A::BETA_REPLACEMENT;
+    const uint64_t begin=clock_ns(0);uint64_t last_flush=begin,last_second=0;unsigned call=0,batch=0;
+    bool live=true;
+    while(clock_ns(0)-begin<16000000000ULL) {
+      const uint64_t now=clock_ns(0);
+      if(live && now-begin>=12000000000ULL) {
+        live=false;written_during_hold=hold->written_blocks()-written_before;
+      }
+      if(now-begin>=uint64_t(batch)*100000000ULL) {
+        char b[64];snprintf(b,sizeof b,"{\"kind\":\"motion_batch\",\"live\":%u}",batch++);
+        j.line(b);++batches;if(live)++live_batches;
+      }
+      if(live && (!last_second || now-last_second>=1000000000ULL)) {
+        last_second=now;++call;char row[200];
+        snprintf(row,sizeof row,"{\"kind\":\"position\",\"call\":%u,\"mode\":0,\"class\":3}",call);
+        lost.call_sequence=call;j.observation_line(row,lost);
+        snprintf(row,sizeof row,"{\"kind\":\"send\",\"call\":%u,\"type\":1,\"choice\":3,\"reason\":0}",call);
+        replaced.call_sequence=call;j.observation_line(row,replaced);
+      }
+      j.pump(now);
+      if(quiet.draining())drained_once=true;
+      raw_turn(j,live,now);
+      if(now-last_flush>=1000000000ULL) { last_flush=now;j.flush(); }
+      const JournalLag lag=journal_writer_lag(j.writer,now);
+      if(lag.oldest_ns>max_lag)max_lag=lag.oldest_ns;
+      const bool before=journal_current.load()!=0;
+      journal_lag_guard(j,now);
+      if(before && !journal_current.load())++lowered;
+      usleep(20000);
+    }
+    j.writer->inject_row_delay_ns.store(0);
+    // Rows after the release wait in the open block (60 s); the capture stop
+    // writes them.
+    raw_drain(j,clock_ns(0));
+    assert(j.flush_wait() && !j.failed);
+    j.filter=0;j.raw=0;
+  }
+  journal_current.store(1);
+  const uint64_t ram_left=hold->ram_blocks();
+  delete hold;
+  const std::vector<std::string> rows=trace_rows(logs);
+  unsigned trace_batches=0,markers=0,releases=0,holds=0;bool aborted=false;
+  for(size_t i=0;i<rows.size();++i) {
+    if(rows[i].find("{\"kind\":\"motion_batch\"")==0)++trace_batches;
+    if(rows[i].find("{\"kind\":\"raw_window\"")==0) { ++markers;assert(rows[i].find("\"window\":\"stream\"")!=std::string::npos); }
+    if(rows[i].find("{\"kind\":\"raw_hold\"")==0)++holds;
+    if(rows[i].find("{\"kind\":\"raw_release\"")==0) { ++releases;if(rows[i].find("\"aborted\":true")!=std::string::npos)aborted=true; }
+  }
+  const raw_reader::Result raw=raw_reader::read(logs);
+  unsigned raw_batches=0,headers=0;
+  for(size_t i=0;i<raw.lines.size();++i) {
+    if(raw.lines[i].find("{\"kind\":\"motion_batch\"")==0)++raw_batches;
+    if(raw.lines[i].find("{\"kind\":\"raw_block\"")==0)++headers;
+  }
+  printf("Hold at the GPS loss: drain started %s, journal_current lowered %u times, max lag %.0f ms, "
+         "%u batches (%u while live), %llu blocks written while live, trace batches %u, raw file %u members, "
+         "%u batches, %u holds, %u releases, %llu blocks left in RAM\n",
+         drained_once?"yes":"no",lowered,max_lag/1e6,batches,live_batches,(unsigned long long)written_during_hold,
+         trace_batches,raw.members,raw_batches,holds,releases,(unsigned long long)ram_left);
+  fflush(stdout);
+  assert(!drained_once);                       // no drain at the loss
+  assert(!lowered && max_lag<1000000000ULL);   // the evidence writer stayed prompt
+  assert(!trace_batches);                      // no raw row in the trace
+  assert(written_during_hold==0);              // nothing reached the raw file while held
+  assert(raw.truncated==0 && raw_batches==batches && headers==raw.members);
+  assert(holds==1 && releases>=2 && !aborted && ram_left==0);
+  clear_traces(logs);arm_test_mode();
+  puts("Hold at the GPS loss: no drain, no raw row in the trace or the raw file while live, all released after");
+}
+// Review fix A1 (TUNNEL_RAW_HOLD_2026-11-15.md): ignition off where there is
+// no GPS. BETA stays GPS_LOST (or NO_FIX/SPEED_ENGAGED) to power-off, but the
+// yaw stream ends: the hold ends 2 s after the last yaw receipt plus the
+// 300 ms silence, and the held rows are written.
+static void raw_hold_ignition_off() {
+  char root[]="/tmp/mx5dr-rawoff-XXXXXX";assert(mkdtemp(root));
+  const std::string logs=std::string(root)+"/logs";assert(!mkdir(logs.c_str(),0700));
+  const uint64_t S=1000000000ULL,T=1000*S;
+  mx5::runtime::RawHold h;assert(h.init(root,"00000000-0000-4000-8000-0000000000bb",clock_ns,false));
+  const mx5::runtime::BetaState live_states[]={mx5::runtime::BETA_GPS_LOST,mx5::runtime::BETA_NO_FIX,
+                                               mx5::runtime::BETA_SPEED_ENGAGED};
+  for(unsigned i=0;i<3;++i) {
+    raw_last_yaw_ns=T;
+    assert(raw_live(live_states[i],T+100000000ULL) && !raw_live(live_states[i],T+400000000ULL));
+  }
+  raw_last_yaw_ns=T;
+  assert(!raw_live(mx5::runtime::BETA_ARMED,T+100000000ULL));
+  // 60 s in the garage, BETA GPS_LOST, yaw every 100 ms: held, nothing written.
+  uint64_t now=T;
+  for(unsigned k=0;k<600;++k) {
+    now+=100000000ULL;raw_last_yaw_ns=now;
+    const char row[]="{\"kind\":\"motion_batch\",\"events\":[[2,1,1,0,2048,0,0,0,1,0]]}";
+    h.append(row,sizeof row-1,now);
+    h.turn(raw_live(mx5::runtime::BETA_GPS_LOST,now),true,now);
+  }
+  assert(h.written_blocks()==0 && h.held());
+  // Ignition off: the yaw stream ends, BETA stays GPS_LOST, the wheels go on.
+  const uint64_t off=now;
+  while(now<off+3*S) { now+=50000000ULL;h.turn(raw_live(mx5::runtime::BETA_GPS_LOST,now),true,now); }
+  assert(!h.held() && h.written_blocks()>=1 && h.ram_blocks()==0);
+  const raw_reader::Result r=raw_reader::read(logs);
+  unsigned rows=0;for(size_t i=0;i<r.lines.size();++i)if(r.lines[i].find("motion_batch")!=std::string::npos)++rows;
+  assert(rows==600);
+  h.stop();raw_reader::clear(logs);assert(!rmdir(logs.c_str()) && !rmdir(root));
+  raw_last_yaw_ns=0;
+  puts("Raw hold at ignition-off without GPS: BETA stays GPS_LOST, the hold ends 2.3 s after the last yaw receipt, all rows written");
+}
 static void persistent_worker(const char* root,const std::string& logs) {
   clear_traces(logs);
   arm_test_mode();config.mode=1;config.max_log_bytes=65536;
@@ -1211,7 +1355,7 @@ static void persistent_worker(const char* root,const std::string& logs) {
     if(rows[i].find("{\"kind\":\"log_digest\"")==0 && rows[i].find("\"digest\":\"final\"")!=std::string::npos)digest=i;
     if(rows[i].find("{\"kind\":\"capture_end\"")==0)end=i;
   }
-  assert(boot<rows.size() && rows[boot].find("\"log_profile\":\"persistent\",\"raw_window\":\"available\"")!=std::string::npos);
+  assert(boot<rows.size() && rows[boot].find("\"log_profile\":\"persistent\",\"raw_window\":\"stream\"")!=std::string::npos);
   assert(rows[boot].find("\"journal_writer\":\"thread\"")!=std::string::npos);
   assert(boot<marker && marker<position && position<digest && digest<end && end<rows.size());
   assert(rows[marker].find("\"trigger\":\"position_class\"")!=std::string::npos);
@@ -1785,10 +1929,12 @@ int main(int argc,char** argv) {
     writer_lagging_fix_rows(root,logs);
     writer_record_gate(root,logs);
     window_burst_lag(root,logs);
+    window_burst_hold(root,logs);
     persistent_worker(root,logs);
     clear_traces(logs);assert(!rmdir(logs.c_str())&&!rmdir(root));
     return 0;
   }
+  raw_hold_ignition_off();
   cadence_tests();
   retention_tests();
   config.max_log_bytes = 64;

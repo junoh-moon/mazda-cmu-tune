@@ -39,8 +39,9 @@
 | G1-3 | 음성 명령 끄기 | 보류. natp → TTS → 문자/전화번호부 연쇄 의존 | - |
 | G1-4 | 로그 감소 | **보류**(2026-11-01). 시리얼 콘솔은 1단계에서 끔. 나머지는 이득이 작고(syslog-ng 부팅 3분간 CPU 약 5 s) mazda-aa-dr 진단 로그를 줄이며, `-vvv` 제거는 설치된 sm.conf 이전 판 처리가 먼저 필요 | §5 |
 | G1-5 | 브라우저 캐시 확대 | **구현**(v0.3.0, 선택 항목): `[Cache] Figure` 8000→16000 KB, `Document` 1000→2000 KB. 실차 미검증 | `patches/opera_cache.py` |
-| G1-1b | 꺼진 서비스의 메뉴 숨기기, 시동 경고 창 대기 없애기 | **구현**(v0.3.0, 선택 항목): `systemApp.js` `_buildEntertainmentDataList` 필터. 경고 창 타이머 3500→0 ms(재시도 3500→1000 ms, 0이면 재전송 루프). 실차 미검증 | `patches/systemapp_hide_sources.py`, `tests/systemapp_hide_sources_test.js` |
+| G1-1b | 꺼진 서비스의 메뉴 숨기기, 시동 경고 창 대기 없애기 | **구현**(v0.3.0, 선택 항목): `systemApp.js` `_buildEntertainmentDataList` 필터. 경고 창 타이머 3500→0 ms(재시도 3500→1000 ms, 0이면 재전송 루프). 1.2.4부터 경고 창 자리에 로고 화면을 띄움(아래 "시동 경고 화면"). 실차 미검증 | `patches/systemapp_hide_sources.py`, `tests/systemapp_hide_sources_test.js` |
 | G1-6 | 메시지 순서 버그 | **오프라인 구현과 테스트 통과**, 실차 미검증 | `patches/websockets_isstack.py`, `tests/websockets_isstack_test.js` |
+| G1-1c | SiriusXM을 끈 상태에서 음성 서비스 시작 지연 없애기 | **구현**(1.2.4, 선택 항목 `xmvoice`): 위성 라디오 음성 플러그인 두 개의 이름을 바꿔 로더가 읽지 않게 함. 실차 미검증 | §4 "음성 서비스 시작 지연", `car/lib.sh` `hide_state` |
 | G1-7 | 부팅 단축 | 측정 도구 미구현 | §7 |
 | G1-8 | 메모리 여유 확대 | 기준선 1회분 확보(여유 약 176 MB) | §1 |
 | G1-9 후보 | CPU 코어 재배치 | 근거 확인(§2). 부팅 3분간 CPU: Opera 21 s, ffxread01 11.5 s, VBS 9.2 s, **jciCARPLAY 9.0 s**, vim_app 8.1 s, natp 7.9 s. CarPlay 끄기는 소유자 판단으로 하지 않음(과함). 코어 이동만 후보 | - |
@@ -85,6 +86,26 @@
 - `com.jci.CD`로 보내는 동기 호출은 열기 경로에 없습니다. CD 서비스의 연결은 콜백(`UIA_CD_sm_jciBlmCD_Connect_cb`)으로만 들어옵니다.
 - DVD 모듈(`MMUI_SM_DVDCLIENT_Connect`, 같은 구조)은 순정에서도 MMUI보다 늦게 뜨는 서비스를 상대로 정상 동작합니다. 같은 구조의 CD 모듈도 서비스 부재에서 막히지 않는다고 판단합니다.
 - 남은 위험: CD 소스 선택 화면 등 런타임 경로는 실차에서 확인해야 합니다. 차에 CD 장치가 없어서 원래 쓸 수 없는 경로입니다.
+
+### 음성 서비스 시작 지연 (2026-11-14, 항목 `xmvoice`)
+
+- **증상**: 1단계에서 SiriusXM 서비스를 끄면 음성 서비스 jciVUI의 시작이 약 40초 늦어집니다. 플러그인 `vui_plugin_satradio.so`와 `vui_plugin_xmaudio.so`가 각각 XM 관리자를 1초 간격으로 20번 찾기 때문입니다(잠자는 시간이라 CPU는 쓰지 않습니다).
+- **위험**: jciVUI는 `reset_board="yes" retry_count="0"`이고 시작 제한은 `<services>`의 기본값 45초입니다. SM 디컴파일로 읽은 경로는 "45초 안에 STARTED를 못 받으면 종료시키고, 워치독 핑을 멈춰 기기를 재시작"입니다(실행해 보지는 않음).
+- **이 차의 수치**: 1단계 부팅 기록 38건 모두 41.5~44.1초(중앙값 42.0초)였고 가장 적게 남은 여유가 0.95초입니다. 부팅 1~50에서 SM이 일으킨 재시작은 0건입니다. Miatafy는 같은 조건에서 "약 2분 뒤 재시작, 네 번에 한 번"을 고쳤다고 적었습니다(ScreenTune 1.1.3).
+- **고친 방법**: 두 파일을 같은 폴더 안에서 `vui_plugin_satradio.cmutune-off`, `vui_plugin_xmaudio.cmutune-off`로 이름만 바꿉니다. 로더는 이름에 `vui_plugin_`과 `.so`가 모두 들어 있는 파일을 읽으므로 새 이름에는 `.so`가 없어야 합니다(`.so_off`, `.so.off`는 여전히 읽힙니다). `Plugin_Enabled=False`는 읽는 코드가 없어 효과가 없습니다.
+- **확인한 것**: 로더를 qemu-user로 따로 돌리면 로딩이 40.56초에서 0.28초가 되고 나머지 23개 플러그인은 그대로 등록됩니다(2026-11-10 조사). 차에서는 돌려 보지 않았습니다.
+- **설치기**: 매니페스트 종류 `hide`(레시피 칸은 `새 이름:원본 md5`). 원본 이름에 고정된 md5의 파일이 있고 새 이름이 비어 있으면 off, 그 반대면 on, 그 밖은 foreign(손대지 않음)입니다. 내용은 바꾸지 않으므로 백업과 기록이 없습니다. 1단계와 함께 켜지고 꺼집니다.
+- **차에서 볼 것**: 부팅 기록의 jciVUI START→STARTED가 약 3초로 줄어드는지.
+
+### 시동 경고 화면 (2026-11-14, 항목 `menus`)
+
+- **1.2.3까지**: 타이머만 0 ms로 줄여서, 경고 글과 `AGREE` 버튼이 약 0.3~1.2초(추정) 보였다가 넘어갔습니다.
+- **1.2.4부터**: `systemApp.js`의 `Disclaimer` 화면 정의에서 템플릿 한 줄(`Dialog3Tmplt`)을 같은 파일의 순정 `IntroAnimation`(로고 화면) 정의 7줄(`NoCtrlTmplt`, 로고 표면, 상태 바 없음)로 바꿉니다. 경고 글이 그려지지 않고 로고가 이어집니다.
+- **그대로 둔 것**: 화면의 세 훅(표시됨, 사라짐, 화면 나감)과 그 안의 신호(`DisposeIntroVideo`, `Timeout`, `NotifyDisclaimerEnd`)의 순서, 0 ms와 1000 ms 타이머. MMUI가 넘어가지 않으면 1초마다 `Timeout`을 다시 보냅니다. `AGREE` 버튼은 없어집니다.
+- **확인한 것(순정 코드)**: `Disclaimer`의 템플릿이나 컨트롤을 만지는 코드는 그 화면 정의 밖에 없습니다. 훅은 템플릿이 아니라 화면 이름으로 불립니다. 로고에서 들어오는 전환은 600 ms 크로스페이드에서 즉시 전환이 되고, 홈으로 나가는 전환은 이전과 같은 크로스페이드입니다.
+- **차에서만 알 수 있는 것**: `DisposeIntroVideo` 뒤에 로고 표면이 내려가면 그 순간 검은 화면이나 멈춘 로고가 보일 수 있습니다. 전환이 약 0.6초 빨라진 데 대한 MMUI의 반응도 미확인입니다.
+- **차의 레시피**: 로고 정의의 7줄은 레시피에 글자로 들어 있고, 차의 파일에 그 7줄이 각각 한 번씩 있는지 먼저 확인한 뒤 복사합니다(`tools/make_recipes.py`).
+- MiatOff(GPL)의 같은 목적 수정은 참고하지 않았고, `NotifyDisclaimerEnd`를 앞당겨 보내는 방식도 쓰지 않았습니다.
 
 ### Miatafy 기준선과 비교
 - Miatafy가 밝힌 절감량은 테스트 장비 기준입니다.

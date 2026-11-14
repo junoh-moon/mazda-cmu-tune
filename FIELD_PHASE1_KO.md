@@ -117,7 +117,8 @@
 ## 알아 둘 점
 
 - 엔터테인먼트 메뉴에서 Aha, Stitcher, Pandora, SiriusXM, DAB, CD, DVD, TV 항목이 사라집니다. FM/AM, 블루투스, USB, Android Auto, AUX는 그대로입니다.
-- 시동 때의 경고 창(`Distraction may cause accidents...`)이 3.5초를 기다리지 않고 바로 넘어갑니다.
+- 시동 때의 경고 창(`Distraction may cause accidents...`)이 보이지 않습니다. 로고 화면이 이어지다가 바로 홈 화면으로 넘어갑니다(1.2.4부터. 그 전에는 경고 창이 잠깐 보였다가 넘어갔습니다). 그 순간 화면을 누르거나 노브를 돌려도 아무 일도 일어나지 않습니다.
+- 순정 음성 인식이 시동 뒤 약 40초 일찍 준비됩니다. SiriusXM을 끈 상태에서 위성 라디오용 음성 플러그인 두 개가 시작을 40초 붙잡던 것을, 두 파일의 이름을 바꿔 읽지 않게 했습니다(1.2.4부터, `REMOVE`하면 이름이 돌아옵니다).
 - 설치하면 부팅 기록(시간, 메모리)이 계속 쌓입니다. 정상 부팅 확인과 자동 복구에 쓰입니다.
 - DRIVE TOUCH는 주행 중 화면 제한을 풉니다(TouchTune: `Common.js` 한 줄과 속도 제한 설정 두 개). 주행 중 순정 메뉴도 열리고, Android Auto에도 주행 제한이 약하게 전달됩니다. 운전에 주의하십시오.
 - AA TOUCH와 DRIVE TOUCH의 원본 저작권과 라이선스는 USB의 `third_party/` 폴더에 있습니다.

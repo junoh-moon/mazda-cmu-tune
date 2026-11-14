@@ -400,8 +400,10 @@ legacy_install() {
         cp -p "$ORIG/$p" "$BK/$(echo "$p" | sed 's#/#__#g').orig"
         cp -p "$ORACLE/$(basename "$p")" "$F/$p"
     done
-    # what 0.1.x-0.3.0 wrote had no Meters hook line (v0.5.0 added it to the systemApp recipe)
-    grep -v 'apps/_cmumeters/js/cmumetersHook.js' "$ORACLE/systemApp.js" > "$F/jci/gui/apps/system/js/systemApp.js"
+    # what 0.1.x-0.3.0 wrote had no Meters hook line (v0.5.0 added it to the systemApp recipe) and
+    # still the warning dialog (a later recipe put the logo in its place: a note line plus 7 copied lines)
+    awk '/cmu-tune: the "IntroAnimation" logo screen instead of the warning dialog/ {print "            \"template\" : \"Dialog3Tmplt\","; skip = 7; next}
+        skip {skip--; next} !/apps\/_cmumeters\/js\/cmumetersHook\.js/' "$ORACLE/systemApp.js" > "$F/jci/gui/apps/system/js/systemApp.js"
     rm -rf "$AP"
 }
 legacy_install

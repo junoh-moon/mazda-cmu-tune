@@ -36,12 +36,18 @@ def websockets_recipe():
 
 def systemapp_recipe():
     first = sa.DISC_LINE.rstrip('\n')
-    return ('# hidden sources, disclaimer timer and the Meters hook loader in systemApp.js (car/textedit.awk)\n'
+    intro_start, intro_end = sa.INTRO_START.rstrip('\n'), sa.INTRO_END.rstrip('\n')
+    intro = sa.INTRO_LINES.rstrip('\n').split('\n')
+    return ('# hidden sources, disclaimer timer, the Meters hook loader and the disclaimer as logo screen in systemApp.js (car/textedit.awk)\n'
             + row('line', '=' + sa.DISC_FIRST, '^};', first, '        this._disclaimerTime.remaining = 0;  // cmu-tune (was 3500)')
             + row('line', '=' + sa.DISC_RETRY, '^};', first, '        this._disclaimerTime.remaining = 1000;  // cmu-tune (was 3500)')
             + row('line', '=' + sa.FUNC, '^};', sa.LOOP.rstrip('\n'), (sa.DECL + sa.LOOP).rstrip('\n'))
             + row('line', '=' + sa.FUNC, '^};', sa.COND.rstrip('\n'), sa.NEW_COND.rstrip('\n'))
-            + row('line', '=' + sa.APPS_FUNC, '^};', sa.APPS_LINE.rstrip('\n'), (sa.APPS_LINE + sa.APPS_HOOK).rstrip('\n')))
+            + row('line', '=' + sa.APPS_FUNC, '^};', sa.APPS_LINE.rstrip('\n'), (sa.APPS_LINE + sa.APPS_HOOK).rstrip('\n'))
+            + '# disclaimer shows the logo: these edits leave each IntroAnimation line as it is, proving the lines copied below\n'
+            + ''.join(row('line', '=' + intro_start, '=' + intro_end, ln, ln) for ln in intro)
+            + row('line', '=' + sa.DISC_START.rstrip('\n'), '=' + sa.DISC_END.rstrip('\n'), sa.DISC_TMPL.rstrip('\n'),
+                  (sa.DISC_NOTE + sa.INTRO_LINES).rstrip('\n')))
 
 
 def opera_recipe():

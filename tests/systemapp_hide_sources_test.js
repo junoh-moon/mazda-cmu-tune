@@ -65,4 +65,77 @@ const ds = disclaimer(process.argv[2]), dp = disclaimer(process.argv[3]);
 ok(JSON.stringify(ds.timers) === '[3500,3500]', 'stock disclaimer: 3500 ms, retry 3500 ms');
 ok(JSON.stringify(dp.timers) === '[0,1000]', 'patched disclaimer: 0 ms, retry 1000 ms (no resend loop)');
 ok(dp.sent.includes('Timeout') && dp.sent.includes('DisposeIntroVideo'), 'patched disclaimer leaves through its own Timeout');
+
+// Disclaimer as logo screen: evaluate the real context table (stock and patched). Every this.X is a
+// named stand-in, so X.bind(this) shows which function a hook is bound to.
+function contextTable(path) {
+  const src = fs.readFileSync(path, 'latin1');
+  const s = src.indexOf('    this._contextTable = {\n');
+  const e = src.indexOf('    }; // end of this._contextTable object\n', s);
+  if (s < 0 || e < 0 || src.indexOf('    this._contextTable = {\n', s + 1) >= 0) throw new Error('context table not found once');
+  const app = new Proxy({}, {
+    get(t, k) {
+      if (!(k in t)) { const f = function () {}; Object.defineProperty(f, 'name', { value: String(k) }); t[k] = f; }
+      return t[k];
+    },
+  });
+  const ctx = {};
+  vm.createContext(ctx);
+  vm.runInContext('(function () {\n' + src.slice(s, e) + '    };\n}).call(app)', Object.assign(ctx, { app }));
+  return app._contextTable;
+}
+// functions by the name they are bound to, so tables compare as JSON
+const plain = (v) => JSON.parse(JSON.stringify(v, (k, x) => (typeof x === 'function' ? 'fn:' + x.name : x)));
+const same = (a, b) => JSON.stringify(plain(a)) === JSON.stringify(plain(b));
+const ts = contextTable(process.argv[2]), tp = contextTable(process.argv[3]);
+const intro = ts.IntroAnimation, dsc = tp.Disclaimer, dst = ts.Disclaimer;
+ok(dst.template === 'Dialog3Tmplt' && intro.template === 'NoCtrlTmplt', 'stock: Disclaimer is the Dialog3 warning, IntroAnimation the NoCtrl logo');
+ok(dsc.template === intro.template && dsc.hideHomeBtn === intro.hideHomeBtn && same(dsc.properties, intro.properties),
+  'patched Disclaimer has exactly the IntroAnimation template, hideHomeBtn and properties');
+const hooks = ['displayedFunction', 'noLongerDisplayedFunction', 'contextOutFunction'];
+ok(hooks.every((h) => typeof dsc[h] === 'function' && dsc[h].name === dst[h].name), 'Disclaimer hooks bound as in stock: '
+  + hooks.map((h) => dsc[h].name.replace('bound ', '')).join(', '));
+ok(!('readyFunction' in dsc) && !('readyFunction' in dst), 'no readyFunction (as in stock)');
+ok(same(dsc.controlProperties, dst.controlProperties), 'Disclaimer controlProperties kept as in stock (NoCtrlTmplt ignores them)');
+ok(JSON.stringify(Object.keys(dsc).sort()) === JSON.stringify(Object.keys(dst).concat(['hideHomeBtn', 'properties']).sort()),
+  'Disclaimer keys: stock ones plus hideHomeBtn and properties');
+const others = Object.keys(ts).filter((k) => k !== 'Disclaimer');
+ok(JSON.stringify(Object.keys(tp)) === JSON.stringify(Object.keys(ts)) && others.every((k) => same(tp[k], ts[k])),
+  'every other context (' + others.length + ') unchanged');
+
+// Nothing else in the file changed: a line diff (LCS) of stock and patched must consist of exactly
+// the known edits.
+function hunks(a, b) {
+  const n = a.length, m = b.length, w = m + 1, L = new Uint16Array((n + 1) * w);
+  for (let i = n - 1; i >= 0; i--)
+    for (let j = m - 1; j >= 0; j--)
+      L[i * w + j] = a[i] === b[j] ? L[(i + 1) * w + j + 1] + 1 : Math.max(L[(i + 1) * w + j], L[i * w + j + 1]);
+  const out = []; let i = 0, j = 0, cur = null;
+  const flush = () => { if (cur) out.push(cur); cur = null; };
+  while (i < n || j < m) {
+    if (i < n && j < m && a[i] === b[j]) { flush(); i++; j++; }
+    else if (j < m && (i === n || L[i * w + j + 1] >= L[(i + 1) * w + j])) { (cur = cur || { at: i + 1, del: [], add: [] }).add.push(b[j++]); }
+    else { (cur = cur || { at: i + 1, del: [], add: [] }).del.push(a[i++]); }
+  }
+  flush();
+  return out;
+}
+const sl = fs.readFileSync(process.argv[2], 'latin1').split('\n'), pl = fs.readFileSync(process.argv[3], 'latin1').split('\n');
+const got = hunks(sl, pl);
+const want = [
+  { del: ['            "template" : "Dialog3Tmplt",'],
+    add: ['            // cmu-tune: the "IntroAnimation" logo screen instead of the warning dialog (NoCtrlTmplt does not read controlProperties)']
+      .concat(sl.slice(sl.indexOf('        "IntroAnimation" : {') + 1, sl.indexOf('        "IntroAnimation" : {') + 8)) },
+  { del: [], add: ['    utility.loadScript("apps/_cmumeters/js/cmumetersHook.js");  // cmu-tune meters'] },
+  { del: [], add: ['    var cmutuneHidden = { ' + HIDDEN.map((n) => n + ': true').join(', ') + ' };  // cmu-tune'] },
+  { del: ['        if (this._masterEntertainmentDataList.items[i].appData.isVisible)'],
+    add: ['        if (this._masterEntertainmentDataList.items[i].appData.isVisible',
+      '            && !cmutuneHidden[this._masterEntertainmentDataList.items[i].appData.appName])  // cmu-tune'] },
+  { del: ['        this._disclaimerTime.remaining = 3500;'], add: ['        this._disclaimerTime.remaining = 0;  // cmu-tune (was 3500)'] },
+  { del: ['        this._disclaimerTime.remaining = 3500;'], add: ['        this._disclaimerTime.remaining = 1000;  // cmu-tune (was 3500)'] },
+];
+ok(JSON.stringify(got.map((h) => ({ del: h.del, add: h.add }))) === JSON.stringify(want),
+  'only the known edits changed the file (' + got.length + ' hunks at stock lines ' + got.map((h) => h.at).join(',') + ')');
+const dl = sl.indexOf('        "Disclaimer" : {'), de = sl.indexOf('        }, // end of Disclaimer');
+ok(got.length > 0 && got[0].at - 1 > dl && got[0].at - 1 < de, 'the template edit is inside the Disclaimer entry');
 process.exit(bad ? 1 : 0);

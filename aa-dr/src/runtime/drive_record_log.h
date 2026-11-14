@@ -502,6 +502,10 @@ private:
                      (unsigned long long)(w.map_rel!=navigation::TUNNEL_REL_NONE && w.map_rel_ns>w.start_ns?
                                           (w.map_rel_ns-w.start_ns)/MS:0),md,sj,sc);
         }
+        // Low-speed gyro (validation/ENTRY_HEADING_LOWSPEED_GYRO_2026-11-14.md):
+        // an optional key only when the rule acted in this outage.
+        char hk[32];hk[0]=0;
+        if(have_w && w.tight_steps)snprintf(hk,sizeof hk,",\"tight_steps\":%u",unsigned(w.tight_steps));
         char row[ROW_CAPACITY];
         const int n=snprintf(row,sizeof row,
             "{\"kind\":\"exit_jump\",\"schema\":2,\"mono_ns\":%llu,\"ep\":%u,\"fix_ms\":%llu,\"fix_send_ms\":%s,"
@@ -510,13 +514,13 @@ private:
             "\"cross_m\":%s,\"sent_brg\":%s,\"fix_brg\":%s,\"dbrg\":%s,\"sent_kmh\":%s,\"fix_kmh\":%s,"
             "\"sent_acc\":%s,\"fix_acc\":%s,\"honest\":%s,\"r1\":%s,\"r1_acc\":%s,\"r1_dt\":%s,\"r1_dist\":%s,"
             "\"r1_speed\":%s,\"r2\":%s,\"r2_kmh\":%s,\"wheel_brg\":%s,\"gyro_brg\":%s,\"wheel_dbrg\":%s,"
-            "\"gyro_dbrg\":%s,\"wheel_steps\":%u,\"gyro_steps\":%u%s}",
+            "\"gyro_dbrg\":%s,\"wheel_steps\":%u,\"gyro_steps\":%u%s%s}",
             (unsigned long long)now,episodes_,(unsigned long long)(p.t/MS),fs,int(p.mode),
             (unsigned long long)(p.t>q.lost_ns?(p.t-q.lost_ns)/MS:0),q.reps,
             (unsigned long long)(q.last_rep>q.first_rep?(q.last_rep-q.first_rep)/MS:0),q.stock,q.stock_after,
             a.choice,(unsigned long long)(a.t/MS),dt_ms,j.jump_m,
             along,cross,sb,fixb,dbrg,sk,fixk,sa,fixa,hon,b(j.r1),b(j.r1_acc),b(j.r1_dt),b(j.r1_dist),
-            b(j.r1_speed),b(j.r2),imp,wb,gb,wd,gd,have_w?unsigned(w.wheel_steps):0U,have_w?unsigned(w.gyro_steps):0U,mapk);
+            b(j.r1_speed),b(j.r2),imp,wb,gb,wd,gd,have_w?unsigned(w.wheel_steps):0U,have_w?unsigned(w.gyro_steps):0U,hk,mapk);
         if(n>0 && size_t(n)<sizeof row)emit(EXIT,row,sink,context);
     }
     static const char* b(bool v) { return v?"true":"false"; }

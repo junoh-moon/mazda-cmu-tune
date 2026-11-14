@@ -463,6 +463,25 @@ class TrialMenuTests(unittest.TestCase):
         self.assertIn('Warning: cannot remove the vimchan-off marker; menu 6 removes it.', result.stdout)
         self.assertTrue((self.base / 'vimchan-off').is_dir())
 
+    def test_low_gyro_marker_is_cleared_by_install_and_uninstall(self):
+        # Low-speed gyro off switch (validation/ENTRY_HEADING_LOWSPEED_GYRO_2026-11-14.md):
+        # no menu, like tunnelmap-off; menu 1 clears it (default on), menu 4 removes it.
+        self.fixture.run_script('install.sh')
+        names = ('low-gyro-off', 'tunnelmap-off')
+        for name in names:
+            (self.base / name).write_text('off\n')
+        result = self.menu('1\n0\n')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        for name in names:
+            self.assertIn('Cleared ' + name, result.stdout)
+            self.assertFalse((self.base / name).exists(), name)
+        for name in names:
+            (self.base / name).write_text('off\n')
+        result = self.menu('4\n')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        for name in names:
+            self.assertFalse((self.base / name).exists(), name)
+
     def test_install_and_uninstall_clear_the_garage_chain_token(self):
         # Lazy previous-product-boot token (fourth fix): an idle boot no
         # longer swaps it, so an installation (possibly after days without

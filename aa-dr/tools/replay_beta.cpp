@@ -472,6 +472,7 @@ struct Options {
     // store request), so the third-review C1 case can be replayed.
     uint64_t writer_lag_ns;
     std::string g3_send_out;
+    std::string payload_out;   // --payload-out: every LOCATION send, outgoing bytes in hex
     // --g3-rt S: the CLOCK_REALTIME seconds the tracker sees at worker start
     // (the product reads it; default 0 = unknown, the record-only replays).
     uint64_t g3_rt;
@@ -503,6 +504,9 @@ struct Options {
     // --acc-cap off: the owner marker acc-cap-off (beta.12 numbers: no tunnel
     // reporting ceiling). Default on: the product profile.
     bool acc_cap_off;
+    // --low-gyro off: the owner marker low-gyro-off
+    // (validation/ENTRY_HEADING_LOWSPEED_GYRO_2026-11-14.md).
+    bool low_gyro;
     // Yaw rail (validation/YAW_SATURATION_FIX_2026-10-12.md): --yaw-rail off
     // is the replay-only beta.12 counterfactual (BetaProfile::yaw_rail_policy
     // 0). --heading-trace FROM:TO:FILE writes one line per worker tick with
@@ -1357,6 +1361,7 @@ void usage() {
         "                   [--assume-forward on|off] [--seed-report] [--reverse-fence feed|runtime]\n"
         "                   [--acc-cap on|off]\n"
         "                   [--yaw-rail on|off] [--heading-trace FROM:TO:FILE] [--record-out FILE]\n"
+        "                   [--payload-out FILE] [--low-gyro on|off]\n"
         "                   [--map tunnels-v1.bin]\n"
         "Times are journal monotonic seconds. Without --t0/--sweep only recorded\n"
         "(real) outages are replayed.\n");
@@ -1374,6 +1379,7 @@ int main(int argc, char** argv) {
     opt.g3 = "off"; opt.g3_send = false; opt.g3_rt = 0; opt.g3_garage = false; opt.writer_lag_ns = 0;
     opt.assume_forward = true; opt.seed_report = false; opt.reverse_fence = false;
     opt.acc_cap_off = false;
+    opt.low_gyro = true;
     opt.yaw_rail = true; opt.trace_from = opt.trace_to = 0;
     opt.stopped_accuracy_m = opt.stopped_honest_max_m = opt.crawl_speed_mps = NAN;
     opt.durations = parse_list("10,20,30,45,60");
@@ -1460,6 +1466,12 @@ int main(int argc, char** argv) {
             opt.acc_cap_off = v == "off";
         }
         else if (a == "--record-out" && more) opt.record_out = argv[++i];
+        else if (a == "--payload-out" && more) opt.payload_out = argv[++i];
+        else if (a == "--low-gyro" && more) {
+            const std::string v = argv[++i];
+            if (v != "on" && v != "off") { usage(); return 2; }
+            opt.low_gyro = v == "on";
+        }
         else if (a == "--map" && more) opt.map_file = argv[++i];
         else if (a == "--check") opt.check = true;
         else if (a == "--real-only") opt.real_only = true;
@@ -1504,6 +1516,7 @@ int main(int argc, char** argv) {
         fprintf(stderr, "replay_beta: map %s\n", tunnel_map ? "loaded" : "none (missing, invalid or tunnelmap-off)");
         nav.set_tunnel_map(tunnel_map);
     }
+    nav.set_low_speed_gyro(opt.low_gyro);
     if (!opt.record_out.empty()) {
         record_on = true;
         record.set_model(N::research_model_profile());
@@ -1673,6 +1686,10 @@ int main(int argc, char** argv) {
             e += ",\"duration_s\":" + num((fx.t - lost.t) / 1e9) + ",\"jump_m\":" + num(jp.jump_m) +
                  ",\"cross_m\":" + (jp.has_brg ? num(jp.cross_m) : std::string("null")) +
                  ",\"map\":" + (locked ? "1" : "0");
+            // Low-speed gyro (validation/ENTRY_HEADING_LOWSPEED_GYRO_2026-11-14.md).
+            if (w.start_ns && w.start_ns >= lost.t && w.start_ns <= fx.t)
+                e += ",\"wheel_steps\":" + std::to_string(w.wheel_steps) + ",\"gyro_steps\":" +
+                     std::to_string(w.gyro_steps) + ",\"tight_steps\":" + std::to_string(w.tight_steps);
             if (locked) {
                 bool ok = false;
                 const R::DriveRecordLog::Jump js = R::DriveRecordLog::sensor_jump(
@@ -1837,6 +1854,19 @@ int main(int argc, char** argv) {
         if (!f) { perror(opt.g3_send_out.c_str()); return 2; }
         for (size_t i = 0; i < g3_send_lines.size(); ++i) fprintf(f, "%s\n", g3_send_lines[i].c_str());
         if (fclose(f)) { perror(opt.g3_send_out.c_str()); return 2; }
+    }
+    if (!opt.payload_out.empty()) {
+        // One line per LOCATION send of the replayed recording (pseudo-outage
+        // windows run in forked copies and are not included): receipt time,
+        // mode, choice and the 48 outgoing bytes. Private output.
+        FILE* f = fopen(opt.payload_out.c_str(), "w");
+        if (!f) { perror(opt.payload_out.c_str()); return 2; }
+        for (size_t i = 0; i < sends.size(); ++i) {
+            fprintf(f, "%llu %d %d ", (unsigned long long)sends[i].t, sends[i].mode, sends[i].choice);
+            for (unsigned k = 0; k < 48; ++k) fprintf(f, "%02x", sends[i].outgoing[k]);
+            fprintf(f, "\n");
+        }
+        if (fclose(f)) { perror(opt.payload_out.c_str()); return 2; }
     }
     if (!opt.record_out.empty()) {
         FILE* f = fopen(opt.record_out.c_str(), "w");

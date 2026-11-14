@@ -33,6 +33,16 @@ inline bool wheel_rate_usable(bool have_wheel,uint64_t wheel_ns,uint64_t end_ns,
         reverse_active==0&&front_low_mps>WHEEL_FRONT_STOP_MPS&&std::isfinite(rate)&&std::fabs(rate)<=max_rate;
 }
 
+// Low-speed gyro (validation/ENTRY_HEADING_LOWSPEED_GYRO_2026-11-14.md): in a
+// turn tighter than this radius the front-wheel difference under-reads the
+// rotation (Ackermann geometry: 0.84-0.97 of the gyro at 4-25 m), so the gyro
+// rate is used for that interval. The radius comes from the wheel rate
+// itself, |omega| * R > v: one multiply and one compare per interval.
+static const double WHEEL_TIGHT_RADIUS_M=20.0;
+inline bool wheel_turn_tight(double rate,double speed_mps) {
+    return std::fabs(rate)*WHEEL_TIGHT_RADIUS_M>speed_mps;
+}
+
 // Same-drive eps learner: 5-interval blocks of good GPS fixes relate the
 // integrated front difference to the GPS course change; least squares over
 // the newest BLOCKS blocks. Starts empty with the process; never persisted.
@@ -107,6 +117,9 @@ struct WheelEpisode {
     double wheel_heading_rad;   // product BETA body heading
     double gyro_heading_rad;    // shipped gyro rule (fixed zero) from the same start
     uint32_t wheel_steps, gyro_steps;
+    // Of gyro_steps: intervals with a usable wheel rate that took the gyro
+    // because the turn was tight (wheel_turn_tight).
+    uint32_t tight_steps;
     double eps;                 // eps in use at the last wheel interval
     bool eps_learned;
     // Tunnel centreline steering (validation/TUNNEL_MAP_STEER_2026-11-14.md),

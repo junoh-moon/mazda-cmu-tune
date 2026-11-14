@@ -53,7 +53,7 @@ Pipeline::Pipeline() : size_(0), watermark_(0), raw_epoch_(0),
     reverse_exit_seen_(false), beta_reverse_suspect_(false), reverse_any_seen_(false),
     keep_latch_on_reset_(false), last_latch_clear_(LATCH_CLEAR_RESET), beta_reverse_fast_since_(0),
     beta_record_seq_(0), beta_yaw_size_(0), beta_yaw_next_(0), tunnel_map_(0),
-    tunnel_fix_ns_(0), tunnel_fix_utc_(0) {
+    tunnel_fix_ns_(0), tunnel_fix_utc_(0), low_gyro_on_(true) {
     std::memset(beta_records_,0,sizeof beta_records_);
     std::memset(&tunnel_,0,sizeof tunnel_); std::memset(&sensor_core_,0,sizeof sensor_core_);
     std::memset(&g3_,0,sizeof g3_); g3_.first_move_reverse=-1;
@@ -1023,6 +1023,9 @@ void Pipeline::beta_step(const mx5_dr_interval& base,double rate) {
         const double w=wheel_yaw_rate(speed_.front_diff,speed_.value,eps);
         wheel=wheel_rate_usable(status_.have_speed,speed_.time,b.end_ns,speed_.wheel_zero_conflict,
             b.reverse_active,speed_.front_low,w,beta_core_.config.physical_yaw_max_rad_s);
+        // Low-speed gyro (validation/ENTRY_HEADING_LOWSPEED_GYRO_2026-11-14.md):
+        // in a tight turn the front difference under-reads; use the gyro rate.
+        if (low_gyro_on_&&wheel&&wheel_turn_tight(w,speed_.value)) { wheel=false; ++wheel_ep_.tight_steps; }
         if (wheel) { b.yaw_rad_s=w; wheel_ep_.eps=eps; wheel_ep_.eps_learned=wheel_eps_.learned(); }
         // The rate may now change within one yaw window, which the core
         // rejects for one yaw evidence (same producer sequence). In the

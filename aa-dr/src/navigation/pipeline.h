@@ -401,6 +401,10 @@ public:
     // outage's lock (TUNNEL_OFF: none), for the record and the tests.
     void set_tunnel_map(const TunnelMap* map) { tunnel_map_=map; }
     enum TunnelMode { TUNNEL_OFF=0, TUNNEL_MAP, TUNNEL_FREE, TUNNEL_END };
+    // Low-speed gyro (validation/ENTRY_HEADING_LOWSPEED_GYRO_2026-11-14.md):
+    // on by default; the owner marker low-gyro-off (read once at worker
+    // start) turns it off, which is the 1.0.9 outage heading exactly.
+    void set_low_speed_gyro(bool on) { low_gyro_on_=on; }
     int tunnel_mode() const { return tunnel_.mode; }
     GpsAnchorGate anchor_gate() const { return gps_wheel_.gate(); }
     mx5_dr_context context() const { return core_.estimate.context; }
@@ -546,6 +550,7 @@ private:
     // Receipt time and utc of the newest valid GPS fix (first call of its utc
     // second), accepted by the BETA gate or not: the lock's fix-age gate.
     uint64_t tunnel_fix_ns_, tunnel_fix_utc_;
+    bool low_gyro_on_;
     mx5_dr_core sensor_core_;   // sensor-only shadow of a locked outage (record only)
     void tunnel_lock(const adapter::Observation&);
     double tunnel_steer(const mx5_dr_interval&,double sensor_rate);

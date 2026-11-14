@@ -43,6 +43,17 @@ int main(void) {
     // A root that is not a directory: lstat fails with ENOTDIR, not ENOENT.
     write_file(root + "/file", "x", 1);
     assert(R::tunnel_map_off_marker((root + "/file").c_str()));
+    // The low-speed gyro marker (validation/ENTRY_HEADING_LOWSPEED_GYRO_2026-11-14.md):
+    // the same reader under its own name.
+    assert(!strcmp(R::LOW_GYRO_OFF_NAME, "low-gyro-off"));
+    assert(!R::owner_off_marker(root.c_str(), R::LOW_GYRO_OFF_NAME));
+    write_file(root + "/low-gyro-off", "off\n", 4);
+    assert(R::owner_off_marker(root.c_str(), R::LOW_GYRO_OFF_NAME) && !R::tunnel_map_off_marker(root.c_str()));
+    unlink((root + "/low-gyro-off").c_str());
+    assert(mkdir((root + "/low-gyro-off").c_str(), 0700) == 0);
+    assert(R::owner_off_marker(root.c_str(), R::LOW_GYRO_OFF_NAME));
+    rmdir((root + "/low-gyro-off").c_str());
+    assert(R::owner_off_marker(0, R::LOW_GYRO_OFF_NAME) && R::owner_off_marker(root.c_str(), 0));
     // Cleanup.
     unlink((root + "/file").c_str());
     rmdir(root.c_str());

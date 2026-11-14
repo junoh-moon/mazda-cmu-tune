@@ -1680,6 +1680,8 @@ void* run_worker_association(const char* root,const char* motion_channel,const c
       tunnel_map_owner.map=mx5::navigation::tunnel_map_load(tunnel_path);
   }
   navigation.set_tunnel_map(tunnel_map_owner.map);
+  // Low-speed gyro owner marker (validation/ENTRY_HEADING_LOWSPEED_GYRO_2026-11-14.md), read once.
+  navigation.set_low_speed_gyro(!mx5::runtime::owner_off_marker(root,mx5::runtime::LOW_GYRO_OFF_NAME));
   mx5::runtime::BetaController beta(beta_shared);
   // Tunnel reporting ceiling off switch (owner menu 10, runtime/acc_cap.h):
   // read once; present = the beta.12 numbers (40 m ceiling, stopped rule).

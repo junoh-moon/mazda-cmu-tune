@@ -2940,7 +2940,67 @@ static void tunnel_map_fix_age_from_the_last_valid_fix() {
         if(cases[c].lock) CHECK(p.wheel_episode().map && std::fabs(p.wheel_episode().map_len_m-800.0)<0.5);
     }
 }
+// ---- Low-speed gyro (validation/ENTRY_HEADING_LOWSPEED_GYRO_2026-11-14.md)
+static const double DEG=3.14159265358979323846/180;
+static void low_speed_turn_uses_the_gyro() {
+    // The rule: a turn radius (from the wheel rate) below WHEEL_TIGHT_RADIUS_M.
+    CHECK(WHEEL_TIGHT_RADIUS_M==20.0);
+    CHECK(wheel_turn_tight(0.5,5.0) && wheel_turn_tight(-0.5,5.0));      // 10 m
+    CHECK(!wheel_turn_tight(0.1,5.0) && !wheel_turn_tight(0.0,0.0));     // 50 m; standing straight
+    CHECK(!wheel_turn_tight(0.25,5.0) && wheel_turn_tight(0.2501,5.0));  // the 20 m boundary
+    CHECK(!wheel_turn_tight(0.014,10.0));                                // a 714 m tunnel curve
+    // Pipeline, 10 km/h in the outage: the front wheels report 90 % of a
+    // 0.4 rad/s turn (6.9 m radius) the gyro reports fully: the gyro is used.
+    for(unsigned k=0;k<3;++k) {
+        Pipeline p; init(p,true,false); CHECK(p.enable_beta(runtime::beta_profile_tunnel()));
+        if(k==2) p.set_low_speed_gyro(false);      // the owner marker low-gyro-off: k=0 with the wheel
+        Plan plan=straight(LOST_MS+6000);
+        const unsigned from=LOST_MS+1080;
+        // k=0: slow tight turn; k=1: the same rate ratio at 36 km/h on a
+        // 0.04 rad/s curve (250 m): the wheel rate stays.
+        const double v=k==1?36.0:10.0,omega=k==1?0.04:0.4;
+        plan.wheel=[=](unsigned ms){return ms>=from-500?v:36.0;};
+        plan.turn=[=](unsigned ms){return ms>=from?0.9*omega:0.0;};
+        plan.yaw=[=](unsigned ms){return ms>=from?yaw_raw(omega):STRAIGHT;};
+        run(p,plan);
+        const WheelEpisode& w=p.wheel_episode();
+        const double secs=double(w.end_ns-T(from))/1e9;
+        std::printf("low-speed gyro case %u: wheel %u gyro %u (tight %u) steps, heading %.2f deg, gyro %.2f, wheel %.2f\n",k,
+                    w.wheel_steps,w.gyro_steps,w.tight_steps,deg_of(w.wheel_heading_rad),deg_of(omega*secs),deg_of(0.9*omega*secs));
+        if(!k) {
+            CHECK(w.tight_steps>=45 && w.gyro_steps==w.tight_steps && w.wheel_steps>=8 && w.wheel_steps<=12);
+            CHECK(std::fabs(::remainder(w.wheel_heading_rad-omega*secs,2*std::acos(-1.0)))<0.6*DEG);
+        } else if(k==2) {
+            CHECK(w.tight_steps==0 && w.gyro_steps==0 && w.wheel_steps>=55);
+            CHECK(std::fabs(::remainder(w.wheel_heading_rad-0.9*omega*secs,2*std::acos(-1.0)))<0.6*DEG);
+        } else {
+            CHECK(w.tight_steps==0 && w.gyro_steps==0);
+            CHECK(std::fabs(::remainder(w.wheel_heading_rad-0.9*omega*secs,2*std::acos(-1.0)))<0.3*DEG);
+        }
+    }
+    // Speed falling through the threshold on a constant 0.3 rad/s turn: the
+    // radius crosses 20 m at 21.6 km/h; wheel above, gyro below.
+    Pipeline p; init(p,true,false); CHECK(p.enable_beta(runtime::beta_profile_tunnel()));
+    Plan plan=straight(LOST_MS+8000);
+    const unsigned from=LOST_MS+80;
+    plan.wheel=[=](unsigned ms){return ms<from?36.0:std::max(10.0,36.0-(ms-from)*0.004);};   // 36 -> 10 km/h in 6.5 s
+    plan.turn=[=](unsigned ms){return ms>=from?0.3:0.0;};
+    plan.yaw=[=](unsigned ms){return ms>=from?yaw_raw(0.3):STRAIGHT;};
+    unsigned switched_at=0,switches=0,last=0;
+    plan.each=[&](Pipeline& q,unsigned ms){
+        const unsigned t=q.wheel_episode().tight_steps;
+        if(t!=last) { if(!switched_at) switched_at=ms; last=t; }
+        else if(switched_at&&ms>switched_at+200&&t==last&&q.wheel_episode().active) ++switches;
+    };
+    run(p,plan);
+    const WheelEpisode& w=p.wheel_episode();
+    std::printf("low-speed gyro threshold: first gyro interval at %.1f km/h, wheel %u tight %u\n",
+                36.0-(switched_at-from)*0.004,w.wheel_steps,w.tight_steps);
+    CHECK(w.wheel_steps>=30 && w.tight_steps>=30 && w.gyro_steps==w.tight_steps && switches==0);
+    CHECK(std::fabs(36.0-(switched_at-from)*0.004-21.6)<1.0);
+}
 int main() {
+    low_speed_turn_uses_the_gyro();
     beta_location_bearing_normalised();
     tunnel_zero_wheel_yaw_holds_heading();
     tunnel_restart_with_yaw_leading_the_wheels_stays_engaged();

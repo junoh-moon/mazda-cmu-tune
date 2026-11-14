@@ -190,8 +190,9 @@ static void exit_jump_row() {
     // v1.0.7: the pipeline outage that started at this episode's loss time
     // (or later) gives both exit headings and the step counts; one that
     // started before the loss (an older outage) gives none; a failed shadow
-    // gives only the wheel heading.
-    for(unsigned c=0;c<3;++c) {
+    // gives only the wheel heading. c=3: the low-speed gyro acted (an
+    // optional key after the step counts).
+    for(unsigned c=0;c<4;++c) {
         out.clear();
         Drive e;
         for(unsigned k=0;k<3;++k) { e.fix();e.motion(1.0); }
@@ -199,6 +200,7 @@ static void exit_jump_row() {
         w.start_ns=c==1?e.t-SEC:e.t;w.end_ns=e.t+3*SEC;w.shadow_ok=c!=2;w.active=true;
         w.wheel_heading_rad=92.0*PI/180.0;w.gyro_heading_rad=-280.0*PI/180.0;   // 80 deg
         w.wheel_steps=55;w.gyro_steps=5;
+        if(c==3) w.tight_steps=4;
         e.honest=20;
         for(unsigned k=0;k<3;++k) { e.log.set_wheel_episode(w);e.lost(e.lat,e.lon,92.0,10.0,20000);e.motion(1.0); }
         w.active=false;e.log.set_wheel_episode(w);
@@ -206,6 +208,7 @@ static void exit_jump_row() {
         const std::vector<std::string> x=rows("exit_jump");
         assert(x.size()==1);
         if(c==0) assert(has(x[0],"\"wheel_brg\":92.0,\"gyro_brg\":80.0,\"wheel_dbrg\":3.0,\"gyro_dbrg\":15.0,\"wheel_steps\":55,\"gyro_steps\":5}"));
+        if(c==3) assert(has(x[0],"\"wheel_steps\":55,\"gyro_steps\":5,\"tight_steps\":4}"));
         if(c==1) assert(has(x[0],"\"wheel_brg\":null,\"gyro_brg\":null,\"wheel_dbrg\":null,\"gyro_dbrg\":null,\"wheel_steps\":0,\"gyro_steps\":0}"));
         if(c==2) assert(has(x[0],"\"wheel_brg\":92.0,\"gyro_brg\":null,\"wheel_dbrg\":3.0,\"gyro_dbrg\":null,\"wheel_steps\":55,"));
     }

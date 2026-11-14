@@ -397,9 +397,11 @@ prune_backup_sets() {
 # validation/G3_GARAGE_DEFAULT_ON_2026-11-10.md), menu 12 writes it.
 # tunnelmap-off (map-aided tunnel heading, default ON,
 # validation/TUNNEL_MAP_STEER_2026-11-14.md) has no menu: a file of that name
-# in the package directory turns the map off; menu 1 clears it.
+# in the package directory turns the map off; menu 1 clears it. low-gyro-off
+# (low-speed gyro in GPS outages, default ON,
+# validation/ENTRY_HEADING_LOWSPEED_GYRO_2026-11-14.md) works the same way.
 EXPERIMENTAL_MARKERS='bt-off'
-OWNER_MARKERS='vimchan-off g3-off acc-cap-off diag bt-off g3-garage-off tunnelmap-off'
+OWNER_MARKERS='vimchan-off g3-off acc-cap-off diag bt-off g3-garage-off tunnelmap-off low-gyro-off'
 # The garage heading chain files in logs/ (runtime g3_heading.h): the
 # previous-product-boot token and the worker-boot file. Menu 4 removes both;
 # menu 1 only the token (a running worker may still use its boot file).

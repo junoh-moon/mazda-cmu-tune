@@ -12,12 +12,16 @@
 namespace mx5 { namespace runtime {
 
 static const char TUNNEL_MAP_OFF_NAME[]="tunnelmap-off";
+// The same convention for the low-speed gyro
+// (validation/ENTRY_HEADING_LOWSPEED_GYRO_2026-11-14.md): present = the 1.0.9
+// outage heading (front wheels also in tight turns).
+static const char LOW_GYRO_OFF_NAME[]="low-gyro-off";
 
-// Fail closed towards the current tunnel replacement: anything except a
-// definitely absent marker is present.
-inline bool tunnel_map_off_marker(const char* root) {
+// Fail closed towards the earlier behaviour: anything except a definitely
+// absent marker is present.
+inline bool owner_off_marker(const char* root,const char* name) {
     char path[512];
-    const int n=root?snprintf(path,sizeof path,"%s/%s",root,TUNNEL_MAP_OFF_NAME):-1;
+    const int n=root&&name?snprintf(path,sizeof path,"%s/%s",root,name):-1;
     if(n<=0||size_t(n)>=sizeof path)return true;
     struct stat st;
     errno=0;
@@ -25,6 +29,7 @@ inline bool tunnel_map_off_marker(const char* root) {
     const int failed=errno;
     return failed!=ENOENT;
 }
+inline bool tunnel_map_off_marker(const char* root) { return owner_off_marker(root,TUNNEL_MAP_OFF_NAME); }
 
 } }
 #endif

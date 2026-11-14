@@ -179,8 +179,9 @@ clear_capture_markers
 # on (vimchan-off, g3-off and acc-cap-off cleared; the removed diagnostic
 # marker diag cleared too), the phone Bluetooth channel OFF (bt-off written)
 # and the garage heading carry ON (g3-garage-off cleared, below), whatever an
-# earlier menu 7-12 set. tunnelmap-off (map-aided tunnel heading) is cleared too.
-for name in vimchan-off g3-off diag acc-cap-off tunnelmap-off; do
+# earlier menu 7-12 set. tunnelmap-off (map-aided tunnel heading) and
+# low-gyro-off (low-speed gyro in GPS outages) are cleared too.
+for name in vimchan-off g3-off diag acc-cap-off tunnelmap-off low-gyro-off; do
     if [ -e "$BASE/$name" ] || [ -L "$BASE/$name" ]; then
         if [ -d "$BASE/$name" ] && [ ! -L "$BASE/$name" ]; then fail "Cannot clear $name: it is a directory"; fi
         rm -f "$BASE/$name" || fail "Cannot clear the $name marker"

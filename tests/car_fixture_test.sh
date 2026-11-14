@@ -348,8 +348,10 @@ printf 'ds 7\n' | gzip > "$L/meters.txt.ds.000007.gz"; printf 'old 0.7.6\n' > "$
 printf 'x' > "$L/meters.txt.000003.gz.tmp.999999"; : > "$L/meters.txt.000003.gz.busy.999999"   # a stopped gzip: not copied, not waited for
 printf 'touch_confirmed\n' > "$L/ui-confirm.txt"
 cp -r "$L" "$F/orig-logs"
+printf 'VEHICLE_TYPE=J03 GPS=LEGACY\n' > "$F/data_persist/vehicleType.txt"   # made-up content; lds_AntennaType.txt is left missing
 o=$(menu 5)
 S1=$USB_LOGS/save-001
+check 'export: GPS receiver info saved (the vehicle-type file, a missing file noted, no bus tool in this fixture)' 'grep -q "^VEHICLE_TYPE=J03 GPS=LEGACY$" "$S1/gps-receiver.txt" && grep -A1 "^== /data_persist/lds_AntennaType.txt" "$S1/gps-receiver.txt" | grep -q "(not there)" && grep -q "^(no dbus-send)$" "$S1/gps-receiver.txt"'
 same_log() { cmp -s "$F/orig-logs/$1" "$S1/$1"; }
 check 'export: every log copied to save-001 with status.txt' 'same_log meters.txt && same_log meters.txt.slip && same_log meters.txt.ds && same_log meters.txt.000001.gz && same_log meters.txt.000002 && same_log meters.txt.ds.000007.gz && same_log meters.txt.slip.1 && same_log boot-0002-aaaa0002.txt.gz && same_log boot-0014-01234567.txt && same_log ui-confirm.txt && [ -f "$S1/status.txt" ] && [ ! -e "$S1/meters.txt.000003.gz.tmp.999999" ] && [ ! -e "$S1/meters.txt.000003.gz.busy.999999" ]'
 check 'export: verified closed logs deleted from the CMU' '[ ! -e "$L/meters.txt.000001.gz" ] && [ ! -e "$L/meters.txt.000002" ] && [ ! -e "$L/meters.txt.ds.000007.gz" ] && [ ! -e "$L/boot-0002-aaaa0002.txt.gz" ] && [ ! -e "$L/boot-0013-01234567.txt.gz" ]'

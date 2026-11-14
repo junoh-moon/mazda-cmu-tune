@@ -180,7 +180,8 @@ exit "$a"
 dlg.chmod(0o755)
 ds = F / 'usr/bin/dbus-send'
 ds.unlink()
-ds.write_text(f'#!/bin/sh\necho "$*" >> {RLOG}\necho "   int32 100"\n'); ds.chmod(0o755)
+# restart requests are logged; other calls (SAVE LOGS asks the location service for the GPS receiver version) are not
+ds.write_text(f'#!/bin/sh\ncase "$*" in *SafeReboot*) echo "$*" >> {RLOG};; esac\necho "   int32 100"\n'); ds.chmod(0o755)
 
 ENV = dict(os.environ, CMUTUNE_ROOT=str(F), MX5DR_FIXTURE_ROOT=str(F), MX5DR_FIXTURE_FINISH_WAIT='0',
            MX5DR_FIXTURE_GUARD=str(GUARD), MX5DR_GUARD_ROOT=str(F),
@@ -325,6 +326,9 @@ logs = sorted(USB.glob('logs-*'))
 check('SAVE LOGS: one logs folder with cmu-tune/ and aa-dr/', len(logs) == 1 and (logs[0] / 'cmu-tune').is_dir()
       and any((logs[0] / 'aa-dr').glob('mx5dr-logs-*.sha256')), [str(p) for p in logs])
 check('SAVE LOGS: LATER did not restart', not rb.strip(), rb)
+gi = (logs[0] / 'cmu-tune/gps-receiver.txt') if logs else None
+check('SAVE LOGS: GPS receiver info with the location service\'s answer',
+      gi is not None and gi.exists() and 'GetGPSFirmwareVersion' in gi.read_text() and 'int32 100' in gi.read_text())
 if logs:
     arch = [p for p in (logs[0] / 'aa-dr').glob('mx5dr-logs-*') if not p.name.endswith('.sha256')]
     ok = len(arch) == 1 and hashlib.sha256(arch[0].read_bytes()).hexdigest() == \

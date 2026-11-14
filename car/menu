@@ -193,6 +193,27 @@ ui_confirm() {
 # While it runs, logs/.saving keeps the meters daemon and the profiler from rotating, gzipping and
 # deleting. They create logs/*.busy.PID before they look for the mark and remove it when done, so
 # a gzip or pruning already under way (a busy file of a running process) is waited for.
+# Which GPS receiver this unit has (STA8088 or u-blox: it decides which position rates are
+# possible): the unit's own vehicle-type files and the receiver's answer to the stock version
+# query, asked through the location service. Best effort: what is missing is only noted, a bus
+# that does not answer is given 5 s, and the save never fails because of it.
+gps_info() {
+    for gi_f in vehicleType.txt lds_AntennaType.txt; do
+        echo "== /data_persist/$gi_f"
+        head -c 2000 "$ROOT/data_persist/$gi_f" 2>/dev/null || echo '(not there)'
+        echo
+    done
+    echo '== com.jci.lds.data GetGPSFirmwareVersion'
+    gi_bin=$ROOT/usr/bin/dbus-send; gi_out=$ROOT/tmp/cmutune.gi.$$
+    [ -x "$gi_bin" ] || { echo '(no dbus-send)'; return 0; }
+    "$gi_bin" --address=unix:path=/tmp/dbus_service_socket --dest=com.jci.lds.data --type=method_call \
+        --print-reply --reply-timeout=3000 /com/jci/lds/data com.jci.lds.data.GetGPSFirmwareVersion > "$gi_out" 2>&1 7>&- &   # 7: the save lock stays ours
+    gi_p=$!; gi_n=0
+    while kill -0 "$gi_p" 2>/dev/null && [ "$gi_n" -lt 5 ]; do sleep 1; gi_n=$((gi_n + 1)); done
+    kill -9 "$gi_p" 2>/dev/null; wait "$gi_p" 2>/dev/null
+    cat "$gi_out" 2>/dev/null; rm -f "$gi_out"
+}
+
 export_logs() {
     L=$BASE/logs
     # one save at a time (menu and touch screen): the folder number and the mark are this one's
@@ -207,6 +228,7 @@ export_logs() {
     # first, while nothing is deleted yet (a USB that fills up here costs nothing)
     { status; echo "saved_to=${dest##*/}"; echo "exported_at_uptime=$(cut -d' ' -f1 "$ROOT/proc/uptime")"; } > "$dest/status.txt" &&
         sync || fail 'cannot write status.txt to USB; nothing deleted from the CMU'
+    gps_info > "$dest/gps-receiver.txt" 2>/dev/null || :
     if [ -d "$L" ]; then
         : > "$L/.saving" || fail 'cannot mark the logs for saving'
         if ! export_copy; then

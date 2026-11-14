@@ -534,14 +534,14 @@ private:
     int open_,free_[TEXT_BLOCKS],free_n_,closed_[TEXT_BLOCKS];
     unsigned closed_head_,closed_n_;
     bool hold_;uint64_t last_live_,hold_start_ns_,seq_;
-    std::atomic<bool> stop_;
-    std::atomic<bool> drain_,drained_;
+    std::atomic<uint32_t> stop_;
+    std::atomic<uint32_t> drain_,drained_;
     zlibdyn::Api z_;bool zlib_;
     size_t ring_head_,ring_used_;uint64_t ring_count_;
     int fd_;unsigned file_index_;uint64_t file_bytes_;bool index_known_,io_off_;int io_error_;
     uint32_t hold_done_seq_;uint64_t dropped_since_event_;
     Release events_[EVENTS];unsigned events_n_;
-    std::atomic<bool> gate_;std::atomic<uint32_t> hold_seq_;std::atomic<uint64_t> pending_hold_ns_;
+    std::atomic<uint32_t> gate_,hold_seq_;std::atomic<uint64_t> pending_hold_ns_;
     unsigned hold_start_rows_;bool hold_row_due_;
     std::atomic<uint64_t> rows_,pool_dropped_rows_,long_rows_,dropped_blocks_,dropped_rows_,written_blocks_,
                           written_bytes_,written_raw_,write_max_ms_,ring_bytes_atomic_,ring_blocks_atomic_;

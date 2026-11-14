@@ -24,6 +24,8 @@ cp "$ROOTFS/jci/gui/framework/js/Websockets.js" "$F/jci/gui/framework/js/"
 cp "$ROOTFS/jci/gui/apps/system/js/systemApp.js" "$F/jci/gui/apps/system/js/"
 cp "$ROOTFS/jci/opera/opera_home/opera.ini" "$F/jci/opera/opera_home/"
 cp "$ROOTFS/jci/scripts/stage_1.sh" "$F/jci/scripts/"
+mkdir -p "$F/jci/carplay"   # the CarPlay service library (item cpidle edits two instructions)
+cp -p "$ROOTFS/jci/carplay/blmjcicarplay.so" "$F/jci/carplay/"
 mkdir -p "$F/jci/mmui/uia"   # the MMUI system library (item noradio edits one instruction)
 cp -p "$ROOTFS/jci/mmui/uia/libjciuiasystem.so" "$F/jci/mmui/uia/"
 mkdir -p "$F/jci/vui/plugins"   # the two XM voice plugins (item xmvoice renames them)
@@ -195,8 +197,9 @@ ct_on() { sm_is "$P1_SM" && prof_on; }
 XP=$F/jci/vui/plugins; XR=$ROOTFS/jci/vui/plugins
 xm_stock() { for n in satradio xmaudio; do cmp -s "$XP/vui_plugin_$n.so" "$XR/vui_plugin_$n.so" && [ ! -e "$XP/vui_plugin_$n.cmutune-off" ] || return 1; done; }
 NR=$F/jci/mmui/uia/libjciuiasystem.so; NR0=$ROOTFS/jci/mmui/uia/libjciuiasystem.so
-nr_stock() { cmp -s "$NR" "$NR0"; }
-nr_on() { [ "$(m5 "$NR")" = "$(want /jci/mmui/uia/libjciuiasystem.so)" ]; }
+CPL=$F/jci/carplay/blmjcicarplay.so   # CMU TUNE item cpidle
+nr_stock() { cmp -s "$NR" "$NR0" && cmp -s "$CPL" "$ROOTFS/jci/carplay/blmjcicarplay.so"; }
+nr_on() { [ "$(m5 "$NR")" = "$(want /jci/mmui/uia/libjciuiasystem.so)" ] && [ "$(m5 "$CPL")" = "$(want /jci/carplay/blmjcicarplay.so)" ]; }
 xm_hidden() { for n in satradio xmaudio; do cmp -s "$XP/vui_plugin_$n.cmutune-off" "$XR/vui_plugin_$n.so" && [ ! -e "$XP/vui_plugin_$n.so" ] || return 1; done; }
 dt_is_on() { cmp -s "$F/jci/gui/common/js/Common.js" "$F/Common.patched.js"; }
 tt_ran() { grep -q '^touch-while-driving$' "$F/tt.calls" 2>/dev/null; }
@@ -216,7 +219,7 @@ touch_run 1
 check 'install: no question after INSTALL, progress shown' 'grep -q "Installing 1 of 3" "$DLOG" && grep -q "Installing 3 of 3" "$DLOG" && left'
 check 'install: CMU TUNE on, AA DR follows the new files' 'ct_on && [ "$(regs)" -ge 1 ] && pin_ok'
 check 'install: the two XM voice plugins are renamed' 'xm_hidden'
-check 'install: the no-radio edit is in the MMUI library' 'nr_on'
+check 'install: the no-radio and CarPlay idle-wait edits are in their libraries' 'nr_on'
 check 'install: TouchTune ran last from a /tmp copy with its entry restored, and set drive touch' 'tt_ran && grep -q "^staged-entry$" "$F/tt.calls" && dt_is_on'
 check 'install: no second restart after TouchTune, but its restart is watched' '! restarted && grep -q "Done. Restarting" "$DLOG" && grep -q "^touchtune: it requested the restart; watcher armed" "$LOG_U"'
 n=0; while ! grep -q "fixture: reboot skipped" "$LOG_U" && [ "$n" -lt 10 ]; do sleep 1; n=$((n + 1)); done
@@ -254,7 +257,7 @@ check 'remove: CANCEL changes nothing' 'ct_on && [ -f "$MX/installed.txt" ] && !
 touch_run 0 2 2 1
 check 'remove: CMU TUNE off, AA DR removed, AA TOUCH and DRIVE TOUCH stay, restarted' 'sm_is "$CAR_SUM" && ! prof_on && [ ! -f "$MX/installed.txt" ] && [ -f "$OA/libpatch-blmjciaapa.so" ] && dt_is_on && restarted'
 check 'remove: the two XM voice plugins are back under their names' 'xm_stock'
-check 'remove: the MMUI library is the stock file again' 'nr_stock'
+check 'remove: the MMUI and CarPlay libraries are the stock files again' 'nr_stock'
 # 6a. the first half: AA DR uninstalled, a mark left; logs and files wait for the restart
 CT=$F/data_persist/cmu-tune; MARK=$U/cmutune-remove-pending.txt
 check 'remove: a mark with this boot is left on the USB; the files on the car wait for the restart' '[ "$(kinds)" = "4 |" ] && [ "$(cat "$MARK")" = "$(cat "$F/proc/sys/kernel/random/boot_id")" ] && [ -d "$CT/logs" ] && [ -d "$MX" ]'

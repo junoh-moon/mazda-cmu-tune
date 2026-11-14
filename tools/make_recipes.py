@@ -12,6 +12,7 @@ import websockets_isstack as ws     # noqa: E402
 import systemapp_hide_sources as sa  # noqa: E402
 import opera_cache as oc            # noqa: E402
 import uiasystem_no_radio as nr     # noqa: E402
+import carplay_idle_wait as cp      # noqa: E402
 
 
 def esc(s):
@@ -63,14 +64,24 @@ def stage1_recipe():
             + row('file', '-', '-', '#!/bin/sh\n', ours[:-1]))
 
 
+def bin_recipe(title, edits, stock_md5, new_md5):
+    """car/lib.sh bin_edit: one "<offset> <old hex> <new hex>" line per place, then the two md5s."""
+    return (f'# {title} (car/lib.sh bin_edit)\n# offset, old bytes, new bytes; then md5 of the stock file and of the result\n'
+            + ''.join(f'{off} {old} {new}\n' for off, old, new in edits) + f'md5 {stock_md5} {new_md5}\n')
+
+
 def noradio_recipe():
-    return ('# no radio auto-play: one instruction of libjciuiasystem.so (car/lib.sh bin_edit)\n'
-            '# offset, old bytes, new bytes, md5 of the stock file, md5 of the result\n'
-            f'{nr.OFFSET} {nr.OLD} {nr.NEW} {nr.STOCK_MD5} {nr.NEW_MD5}\n')
+    return bin_recipe('no radio auto-play: one instruction of libjciuiasystem.so',
+                      [(nr.OFFSET, nr.OLD, nr.NEW)], nr.STOCK_MD5, nr.NEW_MD5)
+
+
+def cpidle_recipe():
+    return bin_recipe('CarPlay idle wait: two instructions of blmjcicarplay.so', cp.EDITS, cp.STOCK_MD5, cp.NEW_MD5)
 
 
 RECIPES = {'phase1.sm': sm_recipe, 'websockets.txt': websockets_recipe, 'systemapp.txt': systemapp_recipe,
-           'opera.txt': opera_recipe, 'stage1.txt': stage1_recipe, 'noradio.bin': noradio_recipe}
+           'opera.txt': opera_recipe, 'stage1.txt': stage1_recipe, 'noradio.bin': noradio_recipe,
+           'cpidle.bin': cpidle_recipe}
 
 if __name__ == '__main__':
     out = sys.argv[1]

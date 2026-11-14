@@ -260,8 +260,9 @@ print(f'car root {F}', flush=True)
 SM0 = md5(F / 'jci/sm/sm.conf')
 VP = F / 'jci/vui/plugins'   # the satellite radio's two voice plugins (CMU TUNE item xmvoice renames them)
 XM0 = {n: md5(VP / f'{n}.so') for n in ('vui_plugin_satradio', 'vui_plugin_xmaudio')}
-NR = F / 'jci/mmui/uia/libjciuiasystem.so'   # CMU TUNE item noradio edits one instruction of it
-NR0 = md5(NR)
+# CMU TUNE items noradio and cpidle edit a few bytes of these two stock libraries (recipe kind bin)
+BINS = {'noradio.bin': F / 'jci/mmui/uia/libjciuiasystem.so', 'cpidle.bin': F / 'jci/carplay/blmjcicarplay.so'}
+BIN0 = {r: md5(p) for r, p in BINS.items()}
 check('start: car has AA DR without version= (the 2026-10-25 export)', 'version=' not in installed())
 boot(enable=False)
 
@@ -301,9 +302,9 @@ r, d, rb = run_touch(1, label=f'v{NEW}-install')
 check('INSTALL: no failure screen', 'Stopped at' not in d and 'Cannot install' not in d, d)
 check(f'INSTALL: CMU TUNE {NEW}', ct_version() == NEW, ct_version())
 check('INSTALL: exactly one SafeReboot request', rb.count('SafeReboot') == 1, rb)
-nr_rec = [l for l in (USB / 'cmutune/recipes/noradio.bin').read_text().splitlines() if not l.startswith('#')][0].split()
-check('INSTALL: the MMUI library carries the no-radio edit (the recipe\'s pinned result; it was the pinned stock file)',
-      NR0 == nr_rec[3] and md5(NR) == nr_rec[4], f'{NR0} -> {md5(NR)}')
+pins = {r: [l.split()[1:] for l in (USB / 'cmutune/recipes' / r).read_text().splitlines() if l.startswith('md5 ')][0] for r in BINS}
+check('INSTALL: the MMUI and CarPlay libraries carry their byte edits (each recipe\'s pinned result; both were the pinned stock files)',
+      all(BIN0[r] == pins[r][0] and md5(p) == pins[r][1] for r, p in BINS.items()), {r: md5(p) for r, p in BINS.items()})
 check('INSTALL: the two XM voice plugins are renamed (same bytes, no .so name left for the voice service)',
       all(not (VP / f'{n}.so').exists() and md5(VP / f'{n}.cmutune-off') == h for n, h in XM0.items()), sorted(x.name for x in VP.glob('*radio*')))
 rc, res = rebaseline_check()
@@ -353,7 +354,7 @@ r, d, rb = run_touch(0, 2, 2, 1, label=f'v{NEW}-remove')
 check('REMOVE: no failure screen', 'did not finish' not in d and 'could not' not in d, d)
 check('REMOVE: CMU TUNE off (sm.conf back to the files before CMU TUNE)', md5(F / 'jci/sm/sm.conf') == SM0,
       f'{md5(F / "jci/sm/sm.conf")} vs {SM0}')
-check('REMOVE: the MMUI library is the stock file again', md5(NR) == NR0)
+check('REMOVE: the MMUI and CarPlay libraries are the stock files again', all(md5(p) == BIN0[r] for r, p in BINS.items()))
 check('REMOVE: the two XM voice plugins are back under their names',
       all(md5(VP / f'{n}.so') == h and not (VP / f'{n}.cmutune-off').exists() for n, h in XM0.items()))
 check('REMOVE: AA DR uninstalled', not (F / 'data_persist/mx5-aa-dr/installed.txt').exists())

@@ -47,6 +47,7 @@ TARGETS = [  # item, target, recipe kind, recipe, oracle (host patcher) output n
     ('profiler', '/jci/scripts/stage_1.sh', 'text', 'stage1.txt', 'stage_1.sh'),
     # one instruction of a stock library (car/lib.sh bin_edit; patches/uiasystem_no_radio.py)
     ('noradio', '/jci/mmui/uia/libjciuiasystem.so', 'bin', 'noradio.bin', 'libjciuiasystem.so'),
+    ('cpidle', '/jci/carplay/blmjcicarplay.so', 'bin', 'cpidle.bin', 'blmjcicarplay.so'),
 ]
 
 
@@ -73,7 +74,8 @@ def main():
            'systemApp.js': os.path.join(a.rootfs, 'jci/gui/apps/system/js/systemApp.js'),
            'opera.ini': os.path.join(a.rootfs, 'jci/opera/opera_home/opera.ini'),
            'stage_1.sh': os.path.join(a.rootfs, 'jci/scripts/stage_1.sh'),
-           'libjciuiasystem.so': os.path.join(a.rootfs, 'jci/mmui/uia/libjciuiasystem.so')}
+           'libjciuiasystem.so': os.path.join(a.rootfs, 'jci/mmui/uia/libjciuiasystem.so'),
+           'blmjcicarplay.so': os.path.join(a.rootfs, 'jci/carplay/blmjcicarplay.so')}
     for name in ('sm.conf', 'sm_WCP.conf'):
         run(py + [os.path.join(REPO, 'tools/sm_optimize.py'), src[name], os.path.join(REPO, 'profiles/phase1.json'),
                   os.path.join(oracle, name)])
@@ -84,6 +86,7 @@ def main():
     run(py + [os.path.join(REPO, 'patches/opera_cache.py'), src['opera.ini'], os.path.join(oracle, 'opera.ini')])
     shutil.copyfile(os.path.join(REPO, 'car/stage_1.sh'), os.path.join(oracle, 'stage_1.sh'))
     run(py + [os.path.join(REPO, 'patches/uiasystem_no_radio.py'), src['libjciuiasystem.so'], os.path.join(oracle, 'libjciuiasystem.so')])
+    run(py + [os.path.join(REPO, 'patches/carplay_idle_wait.py'), src['blmjcicarplay.so'], os.path.join(oracle, 'blmjcicarplay.so')])
 
     # the car-side editors must reproduce the oracle byte for byte (also: tests/recipe_test.sh)
     for f in ('menu', 'lib.sh', 'profiler.sh', 'boot.sh', 'touch.sh', 'aatouch.sh', 'drivetouch.sh', 'smedit.awk', 'textedit.awk', 'legacy.txt'):

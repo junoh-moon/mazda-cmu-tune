@@ -170,7 +170,7 @@ err() { echo "FAIL: $*"; return 1; }
 
 # manifest line: <item> <target path> <recipe kind: sm | text> <recipe file in recipes/>
 # (two more kinds change no file content: "link" and "hide", see link_state and hide_state;
-# kind "bin" replaces a few bytes of a stock binary, see bin_edit)
+# kind "bin" replaces a few bytes of a stock binary in one or more places, see bin_edit)
 # Nothing OEM-derived is shipped: each target is edited on the car by car/smedit.awk or
 # car/textedit.awk from its recipe. What was done is recorded per target in $BASE/applied/*.rec:
 #   line 1: md5 of the original (also kept as the backup file)
@@ -323,35 +323,46 @@ item_state() {
     else echo off; fi
 }
 
-# Binary edit (recipe kind "bin"). The recipe's only non-comment line is
-#   <offset> <old hex> <new hex> <md5 of the stock file> <md5 of the result>
-# $2 (the stock file; only read) is copied to $3 (must not exist) with the bytes at the offset
-# replaced. $3 stays only when $2 had the pinned md5, the old bytes were at the offset and the
+# Binary edit (recipe kind "bin"). Recipe lines (comments and empty lines aside):
+#   <offset> <old hex> <new hex>      one per place to change (1 to 16 bytes each), then
+#   md5 <md5 of the stock file> <md5 of the result>
+# $2 (the stock file; only read) is copied to $3 (must not exist) with the bytes at each offset
+# replaced. $3 stays only when $2 had the pinned md5, every place held its old bytes and the
 # result has the pinned md5; nothing else is written. The reason for a refusal is printed.
 bin_edit() {   # recipe in out
-    be_in=$2; be_out=$3
+    be_in=$2; be_out=$3; be_n=0
     [ ! -e "$be_out" ] && [ ! -L "$be_out" ] || { echo "output exists: $be_out"; return 1; }
-    # shellcheck disable=SC2046
-    set -- $(grep -v '^#' "$1" 2>/dev/null)
-    [ $# = 5 ] || { echo 'bad bin recipe'; return 1; }
-    case "$1" in ''|*[!0-9]*) echo 'bad offset'; return 1;; esac
-    case "$2$3" in *[!0-9a-f]*) echo 'bad bytes'; return 1;; esac
-    be_n=$((${#2} / 2))
-    [ "$be_n" -ge 1 ] && [ "$be_n" -le 16 ] && [ "${#2}" = "$((be_n * 2))" ] && [ "${#3}" = "${#2}" ] ||
-        { echo 'bad bytes'; return 1; }
-    [ "$(md5 "$be_in")" = "$4" ] || { echo 'not the pinned stock file'; return 1; }
-    be_have=$(dd if="$be_in" bs=1 skip="$1" count="$be_n" 2>/dev/null | od -An -tx1 | tr -d ' \n')
-    [ "$be_have" = "$2" ] || { echo "bytes at $1 are $be_have, not $2"; return 1; }
+    be_s=$(awk '$1 == "md5" {print $2}' "$1" 2>/dev/null); be_r=$(awk '$1 == "md5" {print $3}' "$1" 2>/dev/null)
+    case "$be_s$be_r" in *[!0-9a-f]*) echo 'bad bin recipe'; return 1;; esac
+    [ "${#be_s}" = 32 ] && [ "${#be_r}" = 32 ] || { echo 'bad bin recipe'; return 1; }
+    [ "$(md5 "$be_in")" = "$be_s" ] || { echo 'not the pinned stock file'; return 1; }
+    while read -r be_a be_b be_c be_d; do   # first every place is checked, nothing is written yet
+        case "$be_a" in ''|'#'*) continue;; esac
+        if [ "$be_a" = md5 ]; then [ -z "$be_d" ] || { echo 'bad bin recipe'; return 1; }; continue; fi
+        [ -z "$be_d" ] || { echo 'bad bin recipe'; return 1; }
+        case "$be_a" in *[!0-9]*) echo 'bad offset'; return 1;; esac
+        case "$be_b$be_c" in ''|*[!0-9a-f]*) echo 'bad bytes'; return 1;; esac
+        be_l=$((${#be_b} / 2))
+        [ "$be_l" -ge 1 ] && [ "$be_l" -le 16 ] && [ "${#be_b}" = "$((be_l * 2))" ] && [ "${#be_c}" = "${#be_b}" ] ||
+            { echo 'bad bytes'; return 1; }
+        be_have=$(dd if="$be_in" bs=1 skip="$be_a" count="$be_l" 2>/dev/null | od -An -tx1 | tr -d ' \n')
+        [ "$be_have" = "$be_b" ] || { echo "bytes at $be_a are $be_have, not $be_b"; return 1; }
+        be_n=$((be_n + 1))
+    done < "$1"
+    [ "$be_n" -ge 1 ] || { echo 'bad bin recipe'; return 1; }
     cp "$be_in" "$be_out" 2>/dev/null || { rm -f "$be_out"; echo 'cannot copy'; return 1; }
-    be_esc=''; be_r=$3
-    while [ -n "$be_r" ]; do   # two hex digits at a time -> \ooo for printf
-        be_b=${be_r%"${be_r#??}"}; be_r=${be_r#??}
-        be_esc="$be_esc\\$(printf '%03o' "$((0x$be_b))")"
-    done
-    # shellcheck disable=SC2059
-    printf "$be_esc" | dd of="$be_out" bs=1 seek="$1" count="$be_n" conv=notrunc 2>/dev/null ||
-        { rm -f "$be_out"; echo 'write failed'; return 1; }
-    [ "$(md5 "$be_out")" = "$5" ] || { rm -f "$be_out"; echo 'result differs from the pinned md5'; return 1; }
+    while read -r be_a be_b be_c be_d; do
+        case "$be_a" in ''|'#'*|md5) continue;; esac
+        be_esc=''; be_x=$be_c
+        while [ -n "$be_x" ]; do   # two hex digits at a time -> \ooo for printf
+            be_h=${be_x%"${be_x#??}"}; be_x=${be_x#??}
+            be_esc="$be_esc\\$(printf '%03o' "$((0x$be_h))")"
+        done
+        # shellcheck disable=SC2059
+        printf "$be_esc" | dd of="$be_out" bs=1 seek="$be_a" count="$((${#be_c} / 2))" conv=notrunc 2>/dev/null ||
+            { rm -f "$be_out"; echo 'write failed'; return 1; }
+    done < "$1"
+    [ "$(md5 "$be_out")" = "$be_r" ] || { rm -f "$be_out"; echo 'result differs from the pinned md5'; return 1; }
 }
 
 # A bin target that carries exactly our edit but has no record: an older stick's REMOVE deleted
@@ -361,15 +372,13 @@ bin_edit() {   # recipe in out
 # item_off can put the original back. Only $BASE is written. Quiet when there is nothing to do.
 bin_adopt() {   # path recipe-file
     [ ! -f "$(rec_name "$1")" ] || return 0
-    ba_p=$1; ba_rmd5=$(md5 "$2")
-    # shellcheck disable=SC2046
-    set -- $(grep -v '^#' "$2" 2>/dev/null)
-    [ $# = 5 ] && [ "$(md5 "$ROOT$ba_p")" = "$5" ] || return 0
-    ba_b=$(backup_name "$ba_p"); ba_t=$ROOT/tmp/cmutune.ba.$$
-    echo "$1 $3 $2 $5 $4" > "$ba_t" || return 0
-    mkdir -p "$BASE/backup" && rm -f "$ba_b.tmp" && bin_edit "$ba_t" "$ROOT$ba_p" "$ba_b.tmp" > /dev/null 2>&1 &&
-        mv -f "$ba_b.tmp" "$ba_b" && write_rec "$ba_p" "$4" "$5 $ba_rmd5" &&
-        say "adopted: $ba_p carries our edit without a record; original rebuilt"
+    ba_s=$(awk '$1 == "md5" {print $2}' "$2" 2>/dev/null); ba_r=$(awk '$1 == "md5" {print $3}' "$2" 2>/dev/null)
+    [ -n "$ba_r" ] && [ "$(md5 "$ROOT$1")" = "$ba_r" ] || return 0
+    ba_b=$(backup_name "$1"); ba_t=$ROOT/tmp/cmutune.ba.$$
+    awk '/^#/ || NF == 0 {next} $1 == "md5" {print "md5", $3, $2; next} {print $1, $3, $2}' "$2" > "$ba_t" || return 0
+    mkdir -p "$BASE/backup" && rm -f "$ba_b.tmp" && bin_edit "$ba_t" "$ROOT$1" "$ba_b.tmp" > /dev/null 2>&1 &&
+        mv -f "$ba_b.tmp" "$ba_b" && write_rec "$1" "$ba_s" "$ba_r $(md5 "$2")" &&
+        say "adopted: $1 carries our edit without a record; original rebuilt"
     rm -f "$ba_t" "$ba_b.tmp"
 }
 

@@ -22,6 +22,8 @@ cp "$ROOTFS/jci/gui/framework/js/Websockets.js" "$F/jci/gui/framework/js/"
 cp "$ROOTFS/jci/gui/apps/system/js/systemApp.js" "$F/jci/gui/apps/system/js/"
 cp "$ROOTFS/jci/opera/opera_home/opera.ini" "$F/jci/opera/opera_home/"
 cp "$ROOTFS/jci/scripts/stage_1.sh" "$F/jci/scripts/"
+mkdir -p "$F/jci/carplay"   # the CarPlay service library (item cpidle edits two instructions)
+cp -p "$ROOTFS/jci/carplay/blmjcicarplay.so" "$F/jci/carplay/"
 mkdir -p "$F/jci/mmui/uia"   # the MMUI system library (item noradio edits one instruction)
 cp -p "$ROOTFS/jci/mmui/uia/libjciuiasystem.so" "$F/jci/mmui/uia/"
 mkdir -p "$F/jci/vui/plugins"   # the two XM voice plugins (item xmvoice renames them)
@@ -34,7 +36,7 @@ head -8 /proc/meminfo > "$F/proc/meminfo"
 ORIG=$F.orig; mkdir -p "$ORIG"; trap 'rm -rf "$F" "$ORIG"' EXIT
 # private copy of the package: failure tests break recipes, never the shared out/cmutune
 mkdir -p "$F/usb"; cp -r "$PKG" "$F/usb/cmutune"; PKG=$F/usb/cmutune
-for p in jci/sm/sm.conf jci/sm/sm_WCP.conf jci/gui/framework/js/Websockets.js jci/scripts/stage_1.sh data/log/syslog-ng.conf jci/gui/apps/system/js/systemApp.js jci/opera/opera_home/opera.ini jci/mmui/uia/libjciuiasystem.so; do
+for p in jci/sm/sm.conf jci/sm/sm_WCP.conf jci/gui/framework/js/Websockets.js jci/scripts/stage_1.sh data/log/syslog-ng.conf jci/gui/apps/system/js/systemApp.js jci/opera/opera_home/opera.ini jci/mmui/uia/libjciuiasystem.so jci/carplay/blmjcicarplay.so; do
     mkdir -p "$ORIG/$(dirname "$p")"; cp -p "$F/$p" "$ORIG/$p"
 done
 export CMUTUNE_ROOT=$F
@@ -76,6 +78,8 @@ check 'phase1 on: meters link in the GUI apps folder' '[ -L "$ML" ] && [ "$(read
 check 'phase1 on: menus hook loads the meters entry' 'grep -q "apps/_cmumeters/js/cmumetersHook.js" "$F/jci/gui/apps/system/js/systemApp.js"'
 NR=$F/jci/mmui/uia/libjciuiasystem.so
 check 'phase1 on: no-radio edit in the MMUI library (pinned result, one byte differs, mode kept, original kept)' '[ "$(m5 "$NR")" = "$(want /jci/mmui/uia/libjciuiasystem.so)" ] && [ "$(cmp -l "$ORIG/jci/mmui/uia/libjciuiasystem.so" "$NR" | wc -l)" = 1 ] && [ "$(stat -c %a "$NR")" = "$(stat -c %a "$ORIG/jci/mmui/uia/libjciuiasystem.so")" ] && cmp -s "$F/data_persist/cmu-tune/backup/jci__mmui__uia__libjciuiasystem.so.orig" "$ORIG/jci/mmui/uia/libjciuiasystem.so" && menu | grep -q "^noradio   : on"'
+CPL=$F/jci/carplay/blmjcicarplay.so
+check 'phase1 on: CarPlay idle-wait edit (pinned result, three bytes in two places differ, mode kept, original kept)' '[ "$(m5 "$CPL")" = "$(want /jci/carplay/blmjcicarplay.so)" ] && [ "$(cmp -l "$ORIG/jci/carplay/blmjcicarplay.so" "$CPL" | wc -l)" = 3 ] && [ "$(stat -c %a "$CPL")" = "$(stat -c %a "$ORIG/jci/carplay/blmjcicarplay.so")" ] && cmp -s "$F/data_persist/cmu-tune/backup/jci__carplay__blmjcicarplay.so.orig" "$ORIG/jci/carplay/blmjcicarplay.so" && menu | grep -q "^cpidle    : on"'
 check 'phase1 on: XM voice plugins renamed, same bytes, no ".so" name left for the loader' 'xm_hidden && ! ls "$XP" | grep -q "\.so" && menu | grep -q "^xmvoice   : on"'
 check 'phase1 on: meters daemon copied executable (when built)' '[ ! -f "$PKG/meters/cmumetersd" ] || [ -x "$F/data_persist/cmu-tune/meters/cmumetersd" ]'
 check 'phase1 on: only one syslog line differs' '[ "$(awk "NR==FNR {a[FNR]=\$0; next} a[FNR]!=\$0 {c++} END {print c+0}" "$ORIG/data/log/syslog-ng.conf" "$F/data/log/syslog-ng.conf")" = 1 ]'
@@ -87,7 +91,7 @@ o=$(menu 2)
 check 'profiler off refused while phase1 on' 'echo "$o" | grep -q "turn phase1 off first" && [ "$(m5 "$F/jci/scripts/stage_1.sh")" = "$(want /jci/scripts/stage_1.sh)" ]'
 
 o=$(menu 4)
-for p in jci/sm/sm.conf jci/sm/sm_WCP.conf jci/gui/framework/js/Websockets.js data/log/syslog-ng.conf jci/gui/apps/system/js/systemApp.js jci/opera/opera_home/opera.ini jci/mmui/uia/libjciuiasystem.so; do
+for p in jci/sm/sm.conf jci/sm/sm_WCP.conf jci/gui/framework/js/Websockets.js data/log/syslog-ng.conf jci/gui/apps/system/js/systemApp.js jci/opera/opera_home/opera.ini jci/mmui/uia/libjciuiasystem.so jci/carplay/blmjcicarplay.so; do
     check "phase1 off: $p byte-identical" "same $p"
 done
 check 'phase1 off: XM voice plugins back under their names' 'xm_stock && menu | grep -q "^xmvoice   : off"'
@@ -117,6 +121,16 @@ o=$(menu 3); echo y >> "$NR"; cp -p "$NR" "$F.nr"
 o=$(menu 4)
 check 'noradio foreign after install: phase 1 off, that file untouched' 'echo "$o" | grep -q "^Phase 1 off" && cmp -s "$NR" "$F.nr" && menu | grep -q "^noradio   : foreign"'
 cp -p "$ORIG/jci/mmui/uia/libjciuiasystem.so" "$NR"; rm -f "$F.nr" "$F/data_persist/cmu-tune/backup/jci__mmui__uia__libjciuiasystem.so.orig" "$F/data_persist/cmu-tune/applied/jci__mmui__uia__libjciuiasystem.so.rec"
+# a CarPlay library whose second place does not hold the expected bytes (same size, other content): refused
+# before anything is written, phase 1 still on
+printf '\377' | dd of="$CPL" bs=1 seek=841628 count=1 conv=notrunc 2>/dev/null; cp -p "$CPL" "$F.cp"
+o=$(menu 3)
+check 'cpidle on another library: phase 1 on anyway, the file untouched, warned, nothing kept' 'echo "$o" | grep -q "^Phase 1 on" && echo "$o" | grep -q "WARN: cpidle left as it was (off)" && cmp -s "$CPL" "$F.cp" && [ ! -e "$F/data_persist/cmu-tune/backup/jci__carplay__blmjcicarplay.so.orig" ] && ! ls "$F/jci/carplay" | grep -q cmutune'
+o=$(menu 4); cp -p "$ORIG/jci/carplay/blmjcicarplay.so" "$CPL"
+# the edited CarPlay library without its record and backup: both places are reversed to rebuild the original
+o=$(menu 3); mv "$F/data_persist/cmu-tune/backup/jci__carplay__blmjcicarplay.so.orig" "$F.cp.orig"; mv "$F/data_persist/cmu-tune/applied/jci__carplay__blmjcicarplay.so.rec" "$F.cp.rec"
+o=$(menu 4)
+check 'cpidle without a record: adopted (two places reversed), the stock library is back' 'echo "$o" | grep -q "^Phase 1 off" && cmp -s "$CPL" "$ORIG/jci/carplay/blmjcicarplay.so" && [ ! -e "$F/data_persist/cmu-tune/backup/jci__carplay__blmjcicarplay.so.orig" ]'
 # the edited library without its record and backup (an older stick's REMOVE deleted them and left the
 # file): the original is rebuilt from the file, so off puts the stock library back
 o=$(menu 3); rm -f "$F/data_persist/cmu-tune/backup/jci__mmui__uia__libjciuiasystem.so.orig" "$F/data_persist/cmu-tune/applied/jci__mmui__uia__libjciuiasystem.so.rec"
@@ -487,7 +501,7 @@ check 'probation: no-radio edit in place before the rollback' '[ "$(m5 "$NR")" =
 check 'probation: XM voice plugins renamed before the rollback' 'xm_hidden'
 check 'probation: menus hidden before the rollback' '[ "$(m5 "$F/jci/gui/apps/system/js/systemApp.js")" = "$(want /jci/gui/apps/system/js/systemApp.js)" ]'
 boot
-for p in jci/sm/sm.conf jci/sm/sm_WCP.conf jci/gui/framework/js/Websockets.js data/log/syslog-ng.conf jci/gui/apps/system/js/systemApp.js jci/opera/opera_home/opera.ini jci/mmui/uia/libjciuiasystem.so; do
+for p in jci/sm/sm.conf jci/sm/sm_WCP.conf jci/gui/framework/js/Websockets.js data/log/syslog-ng.conf jci/gui/apps/system/js/systemApp.js jci/opera/opera_home/opera.ini jci/mmui/uia/libjciuiasystem.so jci/carplay/blmjcicarplay.so; do
     check "rollback: $p byte-identical" "same $p"
 done
 check 'rollback: XM voice plugins back under their names' 'xm_stock'
@@ -594,7 +608,7 @@ check 'profiler: rollback pending is not confirmed' '[ "$(cat "$PROB")" = 3 ] &&
 rm -f "$PROB"
 
 o=$(menu 4 2)
-for p in jci/sm/sm.conf jci/sm/sm_WCP.conf jci/gui/framework/js/Websockets.js data/log/syslog-ng.conf jci/scripts/stage_1.sh jci/mmui/uia/libjciuiasystem.so; do
+for p in jci/sm/sm.conf jci/sm/sm_WCP.conf jci/gui/framework/js/Websockets.js data/log/syslog-ng.conf jci/scripts/stage_1.sh jci/mmui/uia/libjciuiasystem.so jci/carplay/blmjcicarplay.so; do
     check "final off: $p byte-identical" "same $p"
 done
 
@@ -683,7 +697,7 @@ rm -rf "$F/proc/mounts" "$F/proc/4242" "$F/proc/4243" "$F/proc/4244" "$F/fakemou
 
 # ---- 8: delete everything CMU TUNE keeps on the CMU (the second half of REMOVE, car/touch.sh)
 B=$F/data_persist/cmu-tune
-all_same() { for p in jci/sm/sm.conf jci/sm/sm_WCP.conf jci/gui/framework/js/Websockets.js jci/scripts/stage_1.sh data/log/syslog-ng.conf jci/gui/apps/system/js/systemApp.js jci/opera/opera_home/opera.ini jci/mmui/uia/libjciuiasystem.so; do same "$p" || return 1; done; xm_stock; }
+all_same() { for p in jci/sm/sm.conf jci/sm/sm_WCP.conf jci/gui/framework/js/Websockets.js jci/scripts/stage_1.sh data/log/syslog-ng.conf jci/gui/apps/system/js/systemApp.js jci/opera/opera_home/opera.ini jci/mmui/uia/libjciuiasystem.so jci/carplay/blmjcicarplay.so; do same "$p" || return 1; done; xm_stock; }
 o=$(menu 1 3)
 o=$(menu 8)
 check 'delete all: refused while installed, nothing deleted' 'echo "$o" | grep -q "FAIL: profiler is on; nothing deleted" && [ -f "$B/boot.sh" ] && [ -f "$B/installed-version" ]'

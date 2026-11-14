@@ -137,7 +137,8 @@ class Ws:
 
     def send_text(self, text, op=1):
         p = text.encode(); mask = b'\x01\x02\x03\x04'
-        self.s.sendall(bytes([0x80 | op, 0x80 | len(p)]) + mask + bytes(c ^ mask[i % 4] for i, c in enumerate(p)))
+        head = bytes([0x80 | op, 0x80 | len(p)]) if len(p) < 126 else bytes([0x80 | op, 0x80 | 126]) + struct.pack('>H', len(p))
+        self.s.sendall(head + mask + bytes(c ^ mask[i % 4] for i, c in enumerate(p)))
 
 
 def wait_for(ws, pred, secs=4.0):
@@ -1516,6 +1517,108 @@ def hook_note_test(exe, tmp):
         except subprocess.TimeoutExpired: d.kill()
 
 
+def browser_and_report_test(exe, tmp):
+    """The 2-minute report adds the browser's CPU use (utime + stime of the process named "opera", found once
+    in /proc and read once per report; a stand-in /proc here). The page report's drawing path ("gfx") and
+    whole drawings ("whole") are logged as they come; a fallback ("direct/...") reaches the log at once."""
+    proc = os.path.join(tmp, 'proc'); os.makedirs(proc)
+    hz = os.sysconf('SC_CLK_TCK')
+    def task(pid, comm, ticks, start, ut_share=2):
+        d = os.path.join(proc, str(pid)); os.makedirs(d, exist_ok=True)
+        ut = ticks * ut_share // 3
+        f = [str(pid), f'({comm})', 'S'] + ['1'] * 10 + [str(ut), str(ticks - ut)] + ['0'] * 6 + [str(start)] + ['0'] * 30
+        open(os.path.join(d, 'stat.tmp'), 'w').write(' '.join(f) + '\n')
+        os.replace(os.path.join(d, 'stat.tmp'), os.path.join(d, 'stat'))
+    def gone(pid):
+        import shutil
+        shutil.rmtree(os.path.join(proc, str(pid)))
+    os.makedirs(os.path.join(proc, 'self')); os.makedirs(os.path.join(proc, 'net'))   # not a pid
+    task(12, 'sh', 50, 10)
+    task(99, 'opera helper', 900, 20)        # another name (with a space)
+    task(77, 'x) (opera', 900, 20)           # a name that only looks like it in a naive parse
+    task(4321, 'opera', 1500, 777)
+    shm = os.path.join(tmp, 'smdb_br'); log = os.path.join(tmp, 'log_br')
+    db = Smdb(shm); db.write()
+    s = socket.socket(); s.bind(('127.0.0.1', 0)); port = s.getsockname()[1]; s.close()
+    rep = 1500
+    d = subprocess.Popen([exe, '--shm', shm, '--port', str(port), '--log', log, '--state', os.path.join(tmp, 'st_br'),
+                          '--pid', os.path.join(tmp, 'pid_br'), '--dbus', os.path.join(tmp, 'nobus'), '--idle-after-ms', '-1',
+                          '--report-ms', str(rep), '--proc', proc])
+    def stats():
+        return re.findall(r'stats .* page=\d+ opera_cpu=(\S+) opera_pid=(\d+)', open(log).read()) if os.path.exists(log) else []
+    def next_stats(secs=8):
+        n = len(stats()); end = time.time() + secs
+        while time.time() < end:
+            ws.latest()
+            st = stats()
+            if len(st) > n:
+                return st[-1]
+            time.sleep(0.05)
+        return None
+    try:
+        time.sleep(0.3)
+        ws = Ws(port)
+        first = next_stats()
+        check(first == ('0.00%', '4321'), f'stats: the browser found by name once, its CPU use logged (nothing used: {first})')
+        task(4321, 'opera', 1500 + 30, 777)   # 300 ms of CPU (at 100 ticks/s) in the next interval
+        x = next_stats()
+        v = float(x[0].rstrip('%')) if x and x[0] != '-' else -1
+        want = 30 * 1000 / hz
+        check(x and x[1] == '4321' and want * 100 / (rep + 400) <= v <= want * 100 / rep + 0.01,
+              f'stats: opera_cpu = the utime + stime delta in the interval, % of one core ({x}, {want:.0f} ms in {rep}+ ms)')
+        task(4321, 'opera', 1600, 778)        # the same pid, started again
+        x = next_stats()
+        check(x == ('-', '4321'), f'stats: a browser started again (same pid, another start time): no value for that interval ({x})')
+        y = next_stats()
+        check(y == ('0.00%', '4321'), f'stats: then measured again from the new baseline ({y})')
+        gone(4321); task(5555, 'opera', 40, 900)
+        x = next_stats()
+        check(x == ('-', '5555'), f'stats: the browser gone and another one running: looked for again, no value for that interval ({x})')
+        task(5555, 'opera', 40 + 15, 900)
+        y = next_stats()
+        check(y and y[1] == '5555' and y[0] != '-' and float(y[0].rstrip('%')) > 0, f'stats: the new browser measured ({y})')
+        gone(5555)
+        x = next_stats(); y = next_stats()
+        check(x == ('-', '0') and y == ('-', '0'), f'stats: no browser: opera_cpu=- opera_pid=0 ({x}, {y})')
+        check(d.poll() is None, 'stats: the daemon keeps running without a browser')
+        # the page report: what it says is logged as it is, with the drawing path and the whole drawings
+        def logged(s):
+            return f'page {s}' in open(log).read()
+        r1 = '{"fps":40.1,"draw_ms":3.2,"page":"TRACE","win":60,"paints":120,"paint_ms":17.5,"gfx":"layer","whole":2}'
+        ws.send_text(r1); time.sleep(0.3)
+        check(logged(r1), 'page report with the drawing path and whole drawings: the first one logged as it is')
+        r2 = r1.replace('"whole":2', '"whole":3'); ws.send_text(r2); time.sleep(0.3)
+        check(not logged(r2), 'page report: the next ones within 5 minutes are only kept')
+        r3 = '{"fps":12.0,"draw_ms":40.0,"page":"TRACE","win":60,"paints":100,"paint_ms":80.0,"gfx":"direct/error:TypeError","whole":100}'
+        ws.send_text(r3); time.sleep(0.3)
+        check(logged(r3), 'page report: a fallback of the drawing path ("direct/...") is logged at once')
+        r4 = r3.replace('"paints":100', '"paints":101'); ws.send_text(r4); time.sleep(0.3)
+        check(not logged(r4), 'page report: the same fallback again is not logged again')
+        r5 = '{"fps":20.0,"draw_ms":30.0,"page":"DRIVE","paints":190,"paint_ms":30.0,"gfx":"direct/pixel"}'
+        ws.send_text(r5); time.sleep(0.3)
+        check(logged(r5), 'page report: another fallback (DRIVE, pixel check) logged at once')
+        r6 = '{"fps":20.0,"draw_ms":30.0,"page":"DRIVE","paints":190,"paint_ms":30.0,"new_field":[1,2],"gfx":"direct/pixel"}'
+        ws.send_text(r6); time.sleep(0.3)
+        r7 = '{"fps":27.5,"page":"DRIVE"}'   # an older page: no drawing path
+        ws.send_text(r7); time.sleep(0.3)
+        check(not logged(r6) and not logged(r7) and d.poll() is None, 'page report: unknown fields and an older page\'s report are kept like any other')
+        ws.s.close()
+        end = time.time() + 3
+        while time.time() < end and f'page last {r7}' not in open(log).read():
+            time.sleep(0.1)
+        check(f'page last {r7}' in open(log).read(), 'page report: the last one is logged when the page leaves')
+        ws = Ws(port); time.sleep(0.2)
+        r8 = '{"fps":12.0,"draw_ms":40.0,"page":"TRACE","win":60,"paints":100,"paint_ms":80.0,"gfx":"direct/error:TypeError","whole":7}'
+        ws.send_text(r8); time.sleep(0.3)
+        check(logged(r8), 'page report: a fallback other than the last one logged is logged at once (a new screen)')
+    finally:
+        d.terminate()
+        try:
+            d.wait(3)
+        except subprocess.TimeoutExpired:
+            d.kill()
+
+
 def main():
     tmp = tempfile.mkdtemp(prefix='cmumeters-test-')
     exe = os.path.join(tmp, 'cmumetersd')
@@ -1888,6 +1991,7 @@ def main():
     log_files_test(exe, tmp)
     slip_rows_cap_test(exe, tmp)
     hook_note_test(exe, tmp)
+    browser_and_report_test(exe, tmp)
     print(f'{fails} failed')
     sys.exit(1 if fails else 0)
 

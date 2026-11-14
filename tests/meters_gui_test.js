@@ -1049,6 +1049,328 @@ function el() {
   t4.cleanUp();
 }
 
+// ---------- off-screen drawing: TRACE plot layer, DRIVE / TRACE static background, DRIVE paint cap ----------
+// Each page runs in a context of its own (CMUMETERS.gfx outlives a screen) with canvases of its own: calls
+// counted per canvas, texts and marks recorded with their places, a pixel model of each canvas's top-left
+// 8 x 8 corner (enough for the check at opening: fillRect, translate, clip, drawImage, getImageData) and
+// failures injected per call. pixels: 'ok' (read back right), 'none' (not readable, as the mock above),
+// 'wrong' (a copy with a negative offset draws nothing).
+function meters(opts) {
+  opts = opts || {};
+  let clock = 9000000;
+  const timers = [], sockets = [], canvases = [];
+  const rgb = (s) => { const m = /^#([0-9a-f]{6})$/i.exec(String(s)); return m ? [0, 2, 4].map((i) => parseInt(m[1].substr(i, 2), 16)) : [9, 9, 9]; };
+  function Ctx(cv) {
+    Object.assign(this, { cv, n: {}, ops: [], px: new Map(), tx: 0, ty: 0, clipR: null, stack: [], path: [],
+      fillStyle: '#000000', strokeStyle: '#000000', font: '10px sans-serif', textAlign: 'start', globalAlpha: 1 });
+  }
+  const P = Ctx.prototype;
+  P.count = function (k, args) {
+    this.n[k] = (this.n[k] || 0) + 1;
+    for (const a of args) if (typeof a === 'number' && !isFinite(a)) this.n.nonFinite = (this.n.nonFinite || 0) + 1;
+    if (opts.throwOn && (!opts.atOpen || env.opening) && opts.throwOn(k, args, this)) { const e = new Error('injected'); e.name = 'InjectedError'; throw e; }
+  };
+  P.paint = function (x, y, w, h, col) {   // device pixels of the 8 x 8 corner inside the clip
+    for (let py = 0; py < 8; py++) for (let px = 0; px < 8; px++) {
+      if (px + 0.5 < x || px + 0.5 > x + w || py + 0.5 < y || py + 0.5 > y + h) continue;
+      const c = this.clipR;
+      if (c && (px + 0.5 < c[0] || px + 0.5 > c[0] + c[2] || py + 0.5 < c[1] || py + 0.5 > c[1] + c[3])) continue;
+      if (col) this.px.set(px + ',' + py, col); else this.px.delete(px + ',' + py);
+    }
+  };
+  // an off-screen canvas's ops start again where it is filled or cleared whole (its current content)
+  const anew = (c, x, y, w, h) => { if (!c.cv.screen && x === 0 && y === 0 && w === 800 && h === 480) c.ops = []; };
+  P.fillRect = function (x, y, w, h) { this.count('fillRect', arguments); anew(this, x, y, w, h); this.ops.push(['rect', x, y, w, h, this.fillStyle]); this.paint(x + this.tx, y + this.ty, w, h, rgb(this.fillStyle)); };
+  P.clearRect = function (x, y, w, h) { this.count('clearRect', arguments); anew(this, x, y, w, h); this.ops.push(['clear', x, y, w, h]); this.paint(x + this.tx, y + this.ty, w, h, null); };
+  P.strokeRect = function () { this.count('strokeRect', arguments); };
+  P.fillText = function (s, x, y) { this.count('fillText', arguments); this.ops.push(['text', s, x, y, this.fillStyle, this.font, this.textAlign]); };
+  P.measureText = function (s) { return { width: String(s).length * 8 }; };
+  P.beginPath = function () { this.count('beginPath', arguments); this.path = []; };
+  P.moveTo = function () { this.count('moveTo', arguments); };
+  P.lineTo = function () { this.count('lineTo', arguments); };
+  P.rect = function (x, y, w, h) { this.count('rect', arguments); this.path.push([x + this.tx, y + this.ty, w, h]); };
+  P.arc = function (x, y, r) { this.count('arc', arguments); this.ops.push(['arc', x, y, r, this.globalAlpha]); };
+  P.closePath = function () { this.count('closePath', arguments); };
+  P.fill = function () { this.count('fill', arguments); };
+  P.stroke = function () { this.count('stroke', arguments); };
+  P.clip = function () { this.count('clip', arguments); const r = this.path[this.path.length - 1]; if (r) this.clipR = r; };
+  P.save = function () { this.count('save', arguments); this.stack.push([this.tx, this.ty, this.clipR]); };
+  P.restore = function () { this.count('restore', arguments); const s = this.stack.pop(); if (s) [this.tx, this.ty, this.clipR] = s; };
+  P.translate = function (x, y) { this.count('translate', arguments); this.tx += x; this.ty += y; };
+  P.drawImage = function (src) {
+    const a = Array.from(arguments).slice(1);
+    this.count('drawImage', arguments);
+    this.n['drawImage' + (a.length + 1)] = (this.n['drawImage' + (a.length + 1)] || 0) + 1;
+    this.ops.push(['image', src, a]);
+    const s = src.ctx2d;
+    if (!s || (opts.pixels === 'wrong' && a.length === 2 && a[0] < 0)) return;
+    const [sx, sy, sw, sh, dx, dy] = a.length === 2 ? [0, 0, 8, 8, a[0], a[1]] : a.length === 8 ? a : [0, 0, 8, 8, a[0], a[1]];
+    for (const [k, col] of Array.from(s.px)) {
+      const [x, y] = k.split(',').map(Number);
+      if (x < sx || x >= sx + sw || y < sy || y >= sy + sh) continue;
+      this.paint(x - sx + dx + this.tx, y - sy + dy + this.ty, 1, 1, col);
+    }
+  };
+  P.getImageData = function (x, y, w, h) {
+    this.count('getImageData', arguments);
+    if (opts.pixels === 'none') return undefined;
+    const data = [];
+    for (let j = 0; j < h; j++) for (let i = 0; i < w; i++) { const c = this.px.get((x + i) + ',' + (y + j)); data.push(c ? c[0] : 0, c ? c[1] : 0, c ? c[2] : 0, c ? 255 : 0); }
+    return { data };
+  };
+  function el() {
+    return { children: [], style: {}, listeners: {}, className: '', id: '', appendChild(c) { this.children.push(c); },
+      addEventListener(t, f) { this.listeners[t] = f; }, removeEventListener(t) { delete this.listeners[t]; },
+      getBoundingClientRect() { return { left: 0, top: 0, width: 800, height: 480 }; } };
+  }
+  const doc = { createElement(tag) {
+    const e = el();
+    if (tag !== 'canvas') return e;
+    if (opts.noCreate && canvases.length >= 1) throw new Error('no canvas');
+    canvases.push(e);
+    e.getContext = () => { if (opts.noContext && canvases.indexOf(e) > 0) return null; return (e.ctx2d = e.ctx2d || new Ctx(e)); };
+    return e;
+  } };
+  function FakeWs(url) { this.url = url; this.readyState = 1; this.sent = []; sockets.push(this); }
+  FakeWs.prototype.send = function (s) { this.sent.push(s); };
+  FakeWs.prototype.close = function () {};
+  const ctx = { document: doc, WebSocket: FakeWs, JSON, Math, isFinite, String, log: { addSrcFile() {}, info() {}, debug() {} },
+    framework: { registerTmpltLoaded() {}, sendEventToMmui() {}, common: { beep() {} } },
+    setTimeout(f, ms) { timers.push({ f, at: clock + ms }); return timers.length; },
+    clearTimeout() {}, Date: function () { return { getTime: () => clock }; } };
+  ctx.window = ctx;
+  vm.createContext(ctx);
+  vm.runInContext(fs.readFileSync(path.join(ROOT, 'templates/CmuMeters/js/CmuMetersTmplt.js'), 'utf8'), ctx);
+  const K = vm.runInContext('CMUMETERS', ctx), T = vm.runInContext('CmuMetersTmplt', ctx);
+  if (opts.gfx) Object.assign(K.gfx, opts.gfx);
+  const g0 = T.prototype._gfxOpen;   // atOpen: failures injected only into the check when the screen opens
+  T.prototype._gfxOpen = function () { env.opening = true; try { return g0.apply(this, arguments); } finally { env.opening = false; } };
+  const env = { K, ctx, canvases, sockets, now: () => clock, dt: 4000000, i: 0, paints: [], wholes: 0 };
+  env.advance = function (ms) {
+    const end = clock + ms;
+    for (;;) {
+      let due = null;
+      for (const x of timers) if (x.f && x.at <= end && (!due || x.at < due.at)) due = x;
+      if (!due) break;
+      clock = Math.max(clock, due.at);
+      const f = due.f; due.f = null; f();
+    }
+    clock = end;
+    for (let k = timers.length - 1; k >= 0; k--) if (!timers[k].f) timers.splice(k, 1);
+  };
+  env.open = function (page, sec) {
+    K.page = K.PAGES.indexOf(page); if (sec) K.traceSec = sec;
+    const screen0 = canvases.length;
+    const t = new T('_cmumeters', el(), 'tm', {});
+    canvases[screen0].screen = true;
+    env.t = t; env.screen = canvases[screen0].ctx2d; env.ws = sockets[sockets.length - 1];
+    const d0 = t._draw, l0 = t._traceLanes;
+    t._draw = function () {   // the screen's calls of each paint, and the static background's and the cached plot's content
+      env.screen.ops = [];
+      d0.call(this);
+      env.paints.push({ at: clock, ops: env.screen.ops, bg: this._bg && this._bg.canvas ? this._bg.canvas.ctx2d.ops.slice() : null,
+                        cache: this._trCtx && this._trCtx.ops ? this._trCtx.ops.slice() : null, gfx: Object.assign({}, K.gfx) });
+    };
+    t._traceLanes = function (c, d, n, G, from, off, xa, part, direct) {   // whole drawings of the plot layer
+      if (!part && !direct) env.wholes++;
+      return l0.apply(this, arguments);
+    };
+    return t;
+  };
+  // the daemon: a drive (rpm, pedals and G move all the time) every 50 ms, slots of 100 ms; the history first
+  env.sample = (i) => ({ rpm: 2600 + 900 * Math.sin(i / 9) + (i % 3) * 7, thr: 30 + 25 * Math.sin(i / 7), brk: i % 60 < 15 ? 20 + (i % 15) : 0,
+                         ay: 0.4 * Math.sin(i / 20), ax: -0.3 * Math.sin(i / 13), v: 60 + 10 * Math.sin(i / 50) });
+  env.hist = function () {
+    const hx = (v) => ('0' + Math.max(0, Math.min(254, Math.round(v))).toString(16)).slice(-2), th = [], bh = [], rh = [];
+    for (let s = 0; s < 600; s++) { const x = env.sample(s * 2); th.push(hx(x.thr)); bh.push(hx(x.brk)); rh.push(hx(x.rpm / 50)); }
+    env.ws.onmessage({ data: JSON.stringify({ hist: 1, slot: Math.floor(env.dt / 100), ms: 100, thr: th.join(''), brk: bh.join(''), rpm: rh.join('') }) });
+  };
+  env.frame = function (extra) {
+    env.dt += 50; const x = env.sample(env.i++);
+    env.ws.onmessage({ data: JSON.stringify(Object.assign({ t: env.dt, smdb: 1, live: 1, gear: 3, ct: 90, it: 30, ot: 18, volt: 13.9, cut: 0,
+                                                             shift: 7000, shon: 1, beep: 1, scale: 0, win: K.traceSec }, x, extra || {})) });
+  };
+  env.drive = function (ms, extra) { for (let e = 0; e < ms; e += 50) { env.frame(extra); env.advance(50); } };
+  env.live = () => canvases.filter((c) => !c.screen && c.width > 0 && c.height > 0);
+  env.bytes = () => env.live().reduce((s, c) => s + 4 * c.width * c.height, 0);
+  env.pts = () => canvases.reduce((s, c) => s + (c.ctx2d ? (c.ctx2d.n.moveTo || 0) + (c.ctx2d.n.lineTo || 0) : 0), 0);
+  env.texts = (p) => p.ops.filter((o) => o[0] === 'text').map((o) => o[1]);
+  env.report = () => { const r = env.ws.sent.filter((s) => /^\{"fps"/.test(s)); return r[r.length - 1]; };
+  return env;
+}
+{
+  // (a) the check when the screen opens
+  const KB = (w, h) => 4 * w * h;
+  let e = meters({ pixels: 'ok' }); e.open('DRIVE');
+  check(e.K.gfx.TRACE === null && e.K.gfx.DRIVE === null && e.K.gfx.checked === true && e.t._gfxName('TRACE') === 'layer',
+        `opening check: the copy read back right -> off-screen path ("layer") (${JSON.stringify(e.K.gfx)})`);
+  check(e.live().length === 3 && e.bytes() === KB(800, 480) + 2 * KB(622, 344),
+        `off-screen canvases while open: one 800 x 480 background and two 622 x 344 plot layers = ${e.bytes()} bytes (before: one 800 x 480 cache = ${KB(800, 480)}); the check's three 4 x 2 canvases freed`);
+  e = meters({ pixels: 'none' }); e.open('DRIVE');
+  check(e.K.gfx.TRACE === null && e.K.gfx.DRIVE === null && e.K.gfx.checked === false && e.t._gfxName('TRACE') === 'layer/unchecked',
+        'opening check: pixels not readable -> off-screen path on exceptions only ("layer/unchecked")');
+  // every way the check can fail: the page draws straight onto the screen from the first frame
+  const opens = [['wrong', { pixels: 'wrong' }, 'pixel'], ['no canvas', { noCreate: true }, 'create'], ['no 2d context', { noContext: true }, 'create'],
+                 ['drawImage throws', { throwOn: (k) => k === 'drawImage' }, 'test'], ['translate throws', { throwOn: (k) => k === 'translate' }, 'test'],
+                 ['clip throws', { throwOn: (k) => k === 'clip' }, 'test'], ['9-argument drawImage throws', { throwOn: (k, a) => k === 'drawImage' && a.length === 9 }, 'test'],
+                 ['negative-offset drawImage throws', { throwOn: (k, a) => k === 'drawImage' && a.length === 3 && a[1] < 0 }, 'test'],
+                 ['getImageData throws', { throwOn: (k) => k === 'getImageData' }, null]];
+  for (const [what, o, why] of opens) {
+    e = meters(Object.assign({ pixels: 'ok', atOpen: true }, o)); e.open('TRACE', 60); e.hist(); e.drive(1000);
+    const p = e.paints[e.paints.length - 1], tx = e.texts(p);
+    const direct = tx.indexOf('TRACE') >= 0 && tx.indexOf('PEAK') >= 0 && tx.indexOf('now') >= 0 && tx.indexOf('‹ BACK') >= 0 &&
+                   p.ops[0][0] === 'rect' && p.ops[0][3] === 800 && e.screen.n.nonFinite === undefined;
+    if (why === null) {   // not readable: accepted on exceptions only
+      check(e.K.gfx.TRACE === null && e.K.gfx.checked === false && !direct, `opening check, ${what}: pixels not checked, the off-screen path stays`);
+      continue;
+    }
+    e.drive(10000);
+    check(e.K.gfx.TRACE === why && e.K.gfx.DRIVE === why && e.live().length <= 1 && direct &&
+          (e.t._trCtx ? e.t._trCtx.n.lineTo > 0 : true) && /"gfx":"direct\/[a-z]+","whole":\d+\}$/.test(e.report()) && e.report().indexOf('direct/' + why) > 0,
+          `opening check, ${what}: both pages draw straight onto the screen (gfx ${e.K.gfx.TRACE}), the frame is whole, reported (${e.report()})`);
+  }
+  // a gfx failure is kept while the GUI runs: the next screen does not try again (and makes no canvases for it)
+  e = meters({ pixels: 'wrong' }); e.open('DRIVE'); e.t.cleanUp(); e.open('DRIVE');
+  check(e.K.gfx.DRIVE === 'pixel' && e.live().length === 0, 'a page that fell back stays on the direct drawing when the screen opens again (no canvases made)');
+}
+{
+  // (b) an exception on the off-screen path later: that page goes to the direct drawing for good, and the very
+  // frame that failed is painted that way (never a blank or stale frame); the other page keeps its path
+  const cases = [['TRACE', 'translate (a whole layer)', (k) => k === 'translate'],
+                 ['TRACE', 'clip (the newest slots)', (k, a, c) => k === 'clip' && c.cv.width === 622],
+                 ['TRACE', 'negative-offset drawImage (the shift)', (k, a) => k === 'drawImage' && a.length === 3 && a[1] < 0],
+                 ['TRACE', '9-argument drawImage (layer to screen)', (k, a) => k === 'drawImage' && a.length === 9 && a[0].width === 622],
+                 ['TRACE', 'clip on the screen (the labels)', (k, a, c) => k === 'clip' && c.cv.screen],
+                 ['DRIVE', 'drawImage of the static background', (k, a, c) => k === 'drawImage' && c.cv.screen && a.length === 3],
+                 ['DRIVE', 'drawing into the static background', (k, a, c) => k === 'fillText' && c.cv.width === 800 && !c.cv.screen]];
+  for (const [page, what, inject] of cases) {
+    let armed = false;
+    const e = meters({ pixels: 'ok', throwOn: (k, a, c) => armed && inject(k, a, c) });
+    e.open(page === 'TRACE' ? 'DRIVE' : 'TRACE', 20); e.hist(); e.drive(2000);   // the other page first, on its own path
+    const other = page === 'TRACE' ? 'DRIVE' : 'TRACE';
+    const n1 = e.paints.length;
+    armed = true; e.K.page = e.K.PAGES.indexOf(page); e.drive(2400);
+    const all = e.paints.slice(n1), f = all.findIndex((x) => x.gfx[page]), p = all[f], ps = all.slice(f + 1), tx = p ? e.texts(p) : [];
+    // the frame that failed: painted again straight onto the screen in the same paint (background, title, BACK)
+    const lastFill = p ? p.ops.map((o) => o[0] === 'rect' && o[3] === 800 && o[4] === 480).lastIndexOf(true) : -1;
+    const whole = lastFill >= 0 && p.ops.slice(lastFill).some((o) => o[0] === 'text' && o[1] === page) && tx.indexOf('‹ BACK') >= 0;
+    check(f >= 0 && e.K.gfx[page] === 'error:InjectedError' && e.K.gfx[other] === null && whole && ps.length >= 10 &&
+          all.slice(0, f).every((x) => x.ops[0][0] === 'image') &&
+          ps.every((x) => x.ops[0][0] === 'rect' && e.texts(x).indexOf(page) >= 0 && !x.ops.some((o) => o[0] === 'image' && o[1].width === 622)),
+          `${page}: ${what} throws -> the failing frame is painted directly in the same paint, then direct for good (${e.K.gfx[page]}, ${ps.length} paints after), ${other} unchanged`);
+    if (page === 'TRACE') {
+      const vals = new Set(ps.map((x) => e.texts(x).filter((s) => / %$/.test(s)).join()));
+      check(!e.t._trL && e.t._trCtx && e.t._trCtx.n.lineTo > 0 && vals.size > 3, `TRACE after the failure: plot layers freed, the cached plot drawn, the numbers still move (${vals.size} throttle values)`);
+    }
+    armed = false;
+    e.K.page = e.K.PAGES.indexOf(other); e.drive(500);
+    const q = e.paints[e.paints.length - 1];
+    check(q.ops.some((o) => o[0] === 'image' && o[1].width === 800), `${page} failed: ${other} still uses its static background`);
+    if (page === 'TRACE') { e.K.page = 2; e.drive(10500); check(e.report().indexOf('"gfx":"direct/error:InjectedError"') > 0, 'the report names the fallback: ' + e.report()); }
+  }
+}
+{
+  // (c) TRACE in steady scrolling: path points per paint against a whole drawing, and a whole drawing on each trigger
+  for (const sec of [10, 20, 60]) {
+    const e = meters({ pixels: 'ok' }); e.open('TRACE', sec); e.hist(); e.drive(3000);
+    const w0 = e.wholes, p0 = e.pts(), n0 = e.paints.length;
+    e.drive(20000);
+    const per = (e.pts() - p0) / (e.paints.length - n0), wholes = e.wholes - w0;
+    const cnt = {}, counter = new Proxy({}, { get(o, k) { return k in o ? o[k] : function () { cnt[k] = (cnt[k] || 0) + 1; }; }, set(o, k, v) { o[k] = v; return true; } });
+    const ax = Object.assign({}, e.t._trAxis); e.t._tracePlot(counter, sec, e.t.model.traceEnd()); e.t._trAxis = ax;
+    const full = (cnt.moveTo || 0) + (cnt.lineTo || 0);
+    // the newest part: the slots from the last-but-one drawn back by 3.75 px, the new ones (1-2 per paint) and the
+    // brake fill's two base points: (3 + ceil(3.75 / px per slot) + 1) x 4 series + 2 = 22 (10 s) to 34 (60 s) points
+    check(per <= 40 && per * 4 < full && wholes === 0,
+          `TRACE ${sec} s, 20 s of driving: ${per.toFixed(1)} path points per paint (bound 40) against ${full} for a whole drawing, ${wholes} whole drawings`);
+  }
+  const e = meters({ pixels: 'ok' }); e.open('TRACE', 20); e.hist(); e.drive(3000);
+  const whole = (what, act) => { e.drive(6000); const w = e.wholes; act(); check(e.wholes > w, `TRACE layer drawn whole on ${what} (${e.wholes - w})`); };
+  whole('another window', () => { e.t.handleControllerEvent('selectStart'); e.t.handleControllerEvent('select'); e.drive(200); });
+  whole('another rpm axis', () => e.drive(300, { rpm: 7400 }));
+  whole('a history loaded', () => { e.hist(); e.drive(100); });
+  whole('a gap in the data (500 ms without frames: 4 empty slots)', () => { e.dt += 500; e.drive(200); });
+  whole('stopped data ("now" runs ahead)', () => { e.advance(1500); });
+  { e.drive(6000); e.advance(1500); const w = e.wholes; e.drive(200);
+    check(e.wholes > w, `TRACE layer drawn whole on data again after a stop (a step back) (${e.wholes - w})`); }
+  whole('more than 10 new slots at once (back from another page)', () => { e.K.page = 0; e.drive(2000); e.K.page = 2; e.drive(100); });
+  e.drive(6000); const w1 = e.wholes; e.drive(5000);
+  check(e.wholes === w1, 'and none while it scrolls on steadily');
+  e.drive(10000);
+  check(/"page":"TRACE","win":\d+,"paints":\d+,"paint_ms":[0-9.]+,"gfx":"layer","whole":\d+\}$/.test(e.report()), 'TRACE report: drawing path and whole drawings (' + e.report() + ')');
+}
+{
+  // (d) DRIVE: the static background drawn once; at most one paint per 50 ms between data frames, and every
+  // data frame painted at the next loop turn as before (bars, dot and numbers as often as data comes)
+  const run = (gap) => {
+    const e = meters({ pixels: 'ok' }); e.K.PAINT_GAP_MS = gap; e.open('DRIVE'); e.drive(2000);
+    const n0 = e.paints.length, frames = [];
+    for (let k = 0; k < 200; k++) { frames.push(e.now()); e.frame(); e.advance(50); }
+    return { e, frames, ps: e.paints.slice(n0) };
+  };
+  const A = run(50), B = run(0);
+  const bgc = A.e.canvases.filter((c) => c.width === 800 && !c.screen)[0].ctx2d;
+  check(bgc.n.fillText === 14 && bgc.n.fillRect === 1 && A.ps.every((p) => p.ops[0][0] === 'image' && p.ops[0][1].width === 800) &&
+        A.ps.every((p) => e2texts(p).indexOf('LAT') < 0 && e2texts(p).indexOf('DRIVE') < 0),
+        `DRIVE: the static background drawn once (${bgc.n.fillText} texts: title, labels, BACK), copied on each of ${A.ps.length} paints, its texts not drawn again`);
+  function e2texts(p) { return p.ops.filter((o) => o[0] === 'text').map((o) => o[1]); }
+  // (a loop turn due at the very moment a frame comes runs before it: the frame is painted by the next turn)
+  const late = A.frames.filter((f) => !A.ps.some((p) => p.at > f && p.at <= f + 16));
+  let close = 0;
+  for (let k = 1; k < A.ps.length; k++) if (A.ps[k].at - A.ps[k - 1].at < 50 && !A.frames.some((f) => f > A.ps[k - 1].at && f <= A.ps[k].at)) close++;
+  check(late.length === 0 && close === 0 && A.ps.length <= A.frames.length + 2,
+        `DRIVE paint cap: ${A.ps.length} paints for ${A.frames.length} data frames in 10 s (without the cap ${B.ps.length}), each frame painted within one loop turn, no two paints 50 ms apart without data between`);
+  // what is on the screen one loop turn after each frame, to the pixel: the dot, the bars, the numbers
+  const marks = (r) => r.frames.map((f) => {
+    const p = r.ps.filter((x) => x.at <= f + 16).pop();
+    return JSON.stringify(p.ops.filter((o) => o[0] === 'arc' && o[3] === 14).map((o) => [Math.round(o[1]), Math.round(o[2])])
+      .concat(p.ops.filter((o) => o[0] === 'rect' && (o[1] === 520 || o[1] === 600)).map((o) => [o[1], Math.round(o[2]), Math.round(o[4]), o[5]]),
+              p.ops.filter((o) => o[0] === 'text').map((o) => o.slice(1, 4))));
+  });
+  const ma = marks(A), mb = marks(B), same = ma.filter((x, k) => x === mb[k]).length;
+  check(same === ma.length, `DRIVE: one loop turn after every data frame the screen shows the same dot, bars and numbers (to the pixel) as without the cap (${same} of ${ma.length})`);
+  // labels on top again where a maximum reaches them; the page dots and BACK where the dot does
+  const e = A.e; e.t.model.resetMax(); e.t.model.gmax[6] = 1.0; e.drive(200);   // sector 6: 90-99 degrees, up = braking
+  let p = e.paints[e.paints.length - 1];
+  check(e2texts(p).indexOf('BRAKE') >= 0 && e2texts(p).indexOf('ACCEL') < 0 && e2texts(p).indexOf('L') < 0, 'a 1.0 g braking maximum: BRAKE goes on top of it again, the other labels stay on the background');
+  e.t.model.gmax[6] = 0.9; e.drive(200); p = e.paints[e.paints.length - 1];
+  check(e2texts(p).indexOf('BRAKE') < 0, 'a 0.9 g maximum does not reach the labels');
+  e.drive(1000, { ax: 1.15, ay: 0 }); p = e.paints[e.paints.length - 1];
+  check(e2texts(p).indexOf('‹ BACK') >= 0 && p.ops.filter((o) => o[0] === 'arc' && o[3] === 4).length === 6, 'the dot at the bottom edge: page dots and BACK go on top of it again');
+}
+{
+  // (e) no canvases pile up over opening and closing the screen
+  const e = meters({ pixels: 'ok' });
+  let ok = true;
+  for (let k = 0; k < 20; k++) {
+    e.open(k % 2 ? 'TRACE' : 'DRIVE', 60); e.hist(); e.drive(300);
+    if (e.live().length !== 3) ok = false;
+    e.t.cleanUp();
+    if (e.live().length !== 0) ok = false;
+  }
+  check(ok && e.canvases.filter((c) => !c.screen).length === 20 * 6, `20 opens and closes: 3 off-screen canvases while open, none left after each close (${e.canvases.length} made, ${e.live().length} alive)`);
+}
+{
+  // (f) the off-screen path against the direct drawing, same input: the same paints and, at each, the same texts
+  // in the same places (screen + static background against screen + cached plot); the lanes' pixels are
+  // compared offline (cairo replay: at most 0.5 px across, 0.3 px up or down)
+  for (const page of ['TRACE10', 'TRACE20', 'TRACE60', 'DRIVE']) {
+    const pg = page.replace(/\d+$/, ''), sec = +(page.slice(5)) || 10;
+    const run = (gfx) => { const e = meters({ pixels: 'ok', gfx }); e.K.PAINT_GAP_MS = 0; e.open(pg, sec); e.hist(); e.drive(8000); return e; };
+    const L = run(null), D = run({ TRACE: 'forced', DRIVE: 'forced' });
+    const seen = (p) => {
+      const t = (ops, skipBg) => ops.filter((o) => o[0] === 'text').map((o) => [o[1], Math.round(o[2] * 2) / 2, o[3], o[4], o[5], o[6]].join('|'));
+      return t(p.ops).concat(p.bg ? t(p.bg) : [], p.cache ? t(p.cache) : []).sort().join('\n');
+    };
+    let diff = 0;
+    for (let k = 0; k < Math.max(L.paints.length, D.paints.length); k++) {
+      if (!L.paints[k] || !D.paints[k] || L.paints[k].at !== D.paints[k].at || seen(L.paints[k]) !== seen(D.paints[k])) diff++;
+    }
+    check(diff === 0 && L.paints.length > 50 && L.K.gfx.TRACE === null && D.K.gfx.TRACE === 'forced',
+          `${page}: off-screen path and direct drawing paint at the same moments with the same texts in the same places (${L.paints.length} paints, ${diff} differ)`);
+  }
+}
+
 {
   const c2 = { log: { addSrcFile() {} }, framework: { registerTmpltLoaded() {} }, window: {}, Math, isFinite, String, JSON };
   vm.createContext(c2);

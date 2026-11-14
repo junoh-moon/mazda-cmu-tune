@@ -33,6 +33,7 @@
  *   --minute-ms N:     the length of a FUEL chart minute (default 60000; shorter for tests)
  *   --ds-replay FILE:  tests only: the downshift rules over recorded samples, then exit (see ds_replay)
  *   --log-segment N, --log-budget N (bytes, every log), --log-floor-mb N, --log-mark-ms N: tests only (see "log files")
+ *   --proc DIR:        tests only: a stand-in for /proc where the browser's CPU use is read (see "browser's CPU use")
  */
 #define _GNU_SOURCE
 #include <arpa/inet.h>
@@ -2279,22 +2280,97 @@ static void fuel_report(void)
     g_r_idle_ms = 0; g_r_idle_counts = 0; g_r_cut = g_r_stall = g_r_lines = g_r_dropped = 0; g_total_lines = 0;
 }
 
-/* every 2 min (power-off sends no signal): maxima, G sensor use, slip study, own CPU use; the state file only
- * when it changed, and not during the boot (g_flash_after). Without a page only intervals in which the car
- * was live are logged. */
+/* ---------- the browser's CPU use (for the 2-minute report) ----------
+ * The stock browser (/jci/opera/opera, comm "opera") is found once by name in /proc and then read once per
+ * report from /proc/<pid>/stat (utime + stime). Its start time (field 22) tells a restarted browser or a
+ * reused pid apart: then it is looked for again and that interval has no value ("-"). Nothing is polled. */
+static const char *g_proc = "/proc";   /* --proc (tests) */
+static struct { int pid; unsigned long long start, ticks; } g_br;
+
+/* comm, utime + stime and start time of /proc/<pid>/stat; 0 when it cannot be read */
+static int br_stat(int pid, char *comm, size_t cap, unsigned long long *ticks, unsigned long long *start)
+{
+    char path[160], buf[1024], *a, *b, *f;
+    unsigned long long ut, st;
+    int n, fd, k;
+    snprintf(path, sizeof path, "%s/%d/stat", g_proc, pid);
+    if ((fd = open(path, O_RDONLY | O_CLOEXEC)) < 0) return 0;
+    n = (int)read(fd, buf, sizeof buf - 1);
+    close(fd);
+    if (n <= 0) return 0;
+    buf[n] = 0;
+    a = strchr(buf, '('); b = strrchr(buf, ')');   /* comm may hold spaces and parentheses */
+    if (!a || !b || b < a || b[1] != ' ') return 0;
+    snprintf(comm, cap, "%.*s", (int)(b - a - 1), a + 1);
+    f = b + 2;   /* field 3 (state) */
+    for (k = 3; k < 14 && f; k++) { f = strchr(f, ' '); if (f) f++; }
+    if (!f || sscanf(f, "%llu %llu", &ut, &st) != 2) return 0;   /* fields 14, 15 */
+    for (; k < 22 && f; k++) { f = strchr(f, ' '); if (f) f++; }
+    if (!f || sscanf(f, "%llu", start) != 1) return 0;            /* field 22 */
+    *ticks = ut + st;
+    return 1;
+}
+
+static int br_find(void)   /* the browser's pid (the lowest of that name), 0 = none */
+{
+    DIR *d = opendir(g_proc);
+    struct dirent *e;
+    int best = 0;
+    if (!d) return 0;
+    while ((e = readdir(d))) {
+        char comm[64], *end;
+        unsigned long long tk, sa;
+        long pid = strtol(e->d_name, &end, 10);
+        if (*end || pid <= 0 || (best && pid > best)) continue;
+        if (br_stat((int)pid, comm, sizeof comm, &tk, &sa) && !strcmp(comm, "opera")) best = (int)pid;
+    }
+    closedir(d);
+    return best;
+}
+
+/* the browser's CPU ms since the last call into *ms (-1: none this time: not found, gone or restarted).
+ * Gone or another process: looked for again at once (a new baseline); not found: again a minute later at
+ * the earliest (the daemon starts before the browser at boot) */
+static void br_cpu(uint64_t t, double *ms)
+{
+    static uint64_t next_look;
+    char comm[64];
+    unsigned long long tk, sa;
+    long hz = sysconf(_SC_CLK_TCK);
+    *ms = -1;
+    if (g_br.pid && br_stat(g_br.pid, comm, sizeof comm, &tk, &sa) && !strcmp(comm, "opera") && sa == g_br.start && tk >= g_br.ticks) {
+        *ms = (double)(tk - g_br.ticks) * 1000.0 / (double)(hz > 0 ? hz : 100);
+        g_br.ticks = tk;
+        return;
+    }
+    if (!g_br.pid && t < next_look) return;
+    g_br.pid = br_find();
+    if (g_br.pid && !br_stat(g_br.pid, comm, sizeof comm, &g_br.ticks, &g_br.start)) g_br.pid = 0;
+    if (!g_br.pid) next_look = t + 60000;
+}
+
+/* every 2 min (power-off sends no signal): maxima, G sensor use, slip study, own CPU use and the browser's;
+ * the state file only when it changed, and not during the boot (g_flash_after). Without a page only
+ * intervals in which the car was live are logged. */
 static void stats_tick(uint64_t t, int page)
 {
     static double cpu0;
     static int any_live;
-    double c;
+    double c, br;
+    char brs[24];
     if (g_last_live && t - g_last_live < 1000) any_live = 1;
-    if (g_last_stats_log == 0) { g_last_stats_log = t; cpu0 = cpu_ms(); return; }
+    if (g_last_stats_log == 0) { g_last_stats_log = t; cpu0 = cpu_ms(); br_cpu(t, &br); return; }
     if (t - g_last_stats_log <= g_report_ms) return;
     c = cpu_ms();
+    br_cpu(t, &br);
+    if (br >= 0) snprintf(brs, sizeof brs, "%.2f%%", br * 100.0 / (double)(t - g_last_stats_log));
+    else snprintf(brs, sizeof brs, "-");
     if (page || any_live) {
-        logf_("stats thr_raw_max=%d brk_raw_max=%d brk_bar_max=%.1f k_rpm_per_kmh=%.3f cpu=%.2f%% page=%d",
+        /* opera_cpu: the browser's utime + stime in this interval, % of one core ("-": not found, or it was
+         * started again in the interval); opera_pid: the process measured (0 = none) */
+        logf_("stats thr_raw_max=%d brk_raw_max=%d brk_bar_max=%.1f k_rpm_per_kmh=%.3f cpu=%.2f%% page=%d opera_cpu=%s opera_pid=%d",
               g_thr_max, g_brk_max, g_brk_max * BRK_BAR_PER_COUNT - BRK_BAR_OFFSET, g_k_rpm_per_kmh,
-              (c - cpu0) * 100.0 / (double)(t - g_last_stats_log), page);
+              (c - cpu0) * 100.0 / (double)(t - g_last_stats_log), page, brs, g_br.pid);
         acc_report("lon", &g_acc_lon); acc_report("lat", &g_acc_lat);
         slip_report(0);
         ds_report();
@@ -2554,14 +2630,25 @@ static void handle_text(const char *s, size_t n)
         logf_("shift %d on %d beep %d scale %d win %d", g_shift_rpm, g_shift_on, g_beep_on, g_scale, g_win);
         return;
     }
-    /* the page reports its drawing rate every 10 s ({"fps":x,"page":"DRIVE",...}). The latest
-     * report is kept; it reaches the (flash) log at most every 5 minutes, and the first one at once */
+    /* the page reports its drawing rate every 10 s ({"fps":x,"page":"DRIVE",...}; fields it does not
+     * know are kept as they are). The latest report is kept; it reaches the (flash) log at most every
+     * 5 minutes, and the first one at once. A report whose drawing path ("gfx") is a fallback
+     * ("direct/<why>") not logged before is logged at once too */
     size_t i, m = n < sizeof g_page_report - 1 ? n : sizeof g_page_report - 1;
     uint64_t t = now_ms();
+    static char gfx_logged[48];
+    char gfx[48] = "";
+    const char *g;
     for (i = 0; i < m; i++) g_page_report[i] = (s[i] >= 32 && s[i] < 127) ? s[i] : '?';
     g_page_report[m] = 0;
-    if (g_last_page_log == 0 || t - g_last_page_log >= 300000) {
+    if ((g = strstr(g_page_report, "\"gfx\":\"")) != NULL) {
+        g += 7;
+        for (i = 0; i < sizeof gfx - 1 && g[i] && g[i] != '"'; i++) gfx[i] = g[i];
+        gfx[i] = 0;
+    }
+    if (g_last_page_log == 0 || t - g_last_page_log >= 300000 || (!strncmp(gfx, "direct", 6) && strcmp(gfx, gfx_logged))) {
         g_last_page_log = t;
+        if (!strncmp(gfx, "direct", 6)) snprintf(gfx_logged, sizeof gfx_logged, "%s", gfx);
         logf_("page %s", g_page_report);
     }
 }
@@ -2754,6 +2841,7 @@ int main(int argc, char **argv)
         else if (!strcmp(argv[i], "--log-budget")) log_budget = atoll(argv[i + 1]);
         else if (!strcmp(argv[i], "--log-floor-mb")) log_floor = atoll(argv[i + 1]);
         else if (!strcmp(argv[i], "--log-mark-ms")) g_mark_ms = (uint64_t)atoll(argv[i + 1]);
+        else if (!strcmp(argv[i], "--proc")) g_proc = argv[i + 1];   /* tests: where the browser is looked for */
         else { fprintf(stderr, "unknown argument %s\n", argv[i]); return 2; }
     }
     log_init(g_log_path);   /* meters.txt, .slip and .ds (exported together by car/menu) */

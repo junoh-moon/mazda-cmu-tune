@@ -13,10 +13,14 @@
  * each through its own short WebSocket to cmumetersd's /hook path:
  *   tap n=N app=A active=0|1          the entry was selected (A = the app shown then)
  *   open ms=M app=A seen=...          MMUI's proxy context change came after M ms; A = the app shown 3 s later
- *   timeout app=A seen=...            no proxy context change within 10 s
- *   again ms=M app=A seen=...         selected again M ms after a selection that had no result yet
+ *   timeout app=A seen=... held=H seq=R/W   no proxy context change within 10 s
+ *   again ms=M app=A seen=... held=H seq=R/W   selected again M ms after a selection with no result yet
  * seen = the MMUI messages since the selection, "ms:c:app.context" (context change), "ms:f:app" (focus
  * stack, its first entry), "ms:m:id" (a message for the proxy app), at most 8, then "+N" more.
+ * held = how many MMUI messages the stock framework is holding back unrouted (Websockets.js keeps
+ * focus stacks and transitions whose sequence number it does not expect, and then every context
+ * change, until 50 more messages arrived), seq = the sequence number last received / last accepted.
+ * held=0 with no proxy message seen: MMUI never answered; held>0: the answer may be waiting there.
  * Nothing here changes the routing; without a daemon the lines are lost.
  */
 (function () {
@@ -48,10 +52,17 @@
             ws.onerror = function () {};
         } catch (e2) { /* diagnostics only */ }
     }
-    function report(w, kind) {
+    function held() {
+        var n, r, a;
+        try { n = framework.websockets._waitMsgArray.length; } catch (e) { /* diagnostics only */ }
+        try { r = mMmuiWebsocketSeqCounter; a = mMmuiWebsocketWaitSeqCounter; } catch (e2) { /* diagnostics only */ }
+        return ' held=' + word(n) + ' seq=' + word(r) + '/' + word(a);
+    }
+    function report(w, kind, failed) {
         if (w.done) { return; }
         w.done = true;
-        note(kind + ' app=' + shownApp() + ' seen=' + (w.seen.length ? w.seen.join(',') : '-') + (w.more ? '+' + w.more : ''));
+        note(kind + ' app=' + shownApp() + ' seen=' + (w.seen.length ? w.seen.join(',') : '-') + (w.more ? '+' + w.more : '') +
+            (failed ? held() : ''));
     }
     function see(m, now) {
         var w = watch, what;
@@ -69,11 +80,11 @@
     }
     function watchSelection(now) {
         var w = { t0: now, seen: [], more: 0, done: false, opened: false };
-        if (watch && !watch.opened) { report(watch, 'again ms=' + (now - watch.t0)); }
+        if (watch && !watch.opened) { report(watch, 'again ms=' + (now - watch.t0), true); }
         taps += 1;
         note('tap n=' + taps + ' app=' + shownApp() + ' active=' + (state.active ? 1 : 0));
         watch = w;
-        setTimeout(function () { if (!w.opened) { report(w, 'timeout'); } }, PENDING_MS);
+        setTimeout(function () { if (!w.opened) { report(w, 'timeout', true); } }, PENDING_MS);
     }
     function watchOpened(now) {
         var w = watch;

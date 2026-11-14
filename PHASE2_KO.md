@@ -332,8 +332,9 @@ jciVBS의 모듈들이 같은 값을 D-Bus 신호로도 내보냅니다. 각 모
 - `fuel total raw=N via smdb|dbus`: TOTAL AVG 원시 값이 바뀔 때(2분에 20줄까지).
 - `hook tap n=N app=A active=0|1`: Applications에서 Meters 항목을 누른 때(`N` = 이번 시동에서 몇 번째, `A` = 그때 화면에 있던 앱, `active` = 항목 코드가 Meters 화면이 떠 있다고 알고 있었는가).
 - `hook open ms=M app=A seen=…`: MMUI의 화면 전환(`vdt`)이 누른 뒤 `M` ms에 왔습니다. `A`는 그 3초 뒤 화면에 있는 앱입니다(`_cmumeters`가 아니면 전환은 왔는데 화면이 뜨지 못한 것).
-- `hook timeout app=A seen=…`: 10초 안에 화면 전환이 오지 않았습니다.
-- `hook again ms=M app=A seen=…`: 결과가 나오기 전에 `M` ms 만에 다시 눌렀습니다.
+- `hook timeout app=A seen=… held=H seq=R/W`: 10초 안에 화면 전환이 오지 않았습니다.
+- `hook again ms=M app=A seen=… held=H seq=R/W`: 결과가 나오기 전에 `M` ms 만에 다시 눌렀습니다.
+- `held`와 `seq`는 열리지 않은 경우에만 붙습니다(1.2.4부터). `held`는 순정 프레임워크(`Websockets.js`)가 전달하지 않고 붙잡고 있는 MMUI 메시지 수이고, `seq`는 마지막으로 받은 메시지 번호와 프레임워크가 받아들인 번호입니다. `seen`에 `vdt` 전환이 없고 `held=0`이면 MMUI가 응답을 보내지 않은 것이고, `held`가 0보다 크면 응답이 프레임워크에 갇혀 있을 수 있습니다. 읽지 못하면 `-`입니다.
 - `seen`은 누른 뒤 MMUI가 보낸 메시지입니다(최대 8개, 넘으면 끝에 `+개수`). `ms:c:앱.화면` = 화면 전환, `ms:f:앱` = 포커스 목록의 첫 앱, `ms:m:이름` = `vdt` 앞으로 온 메시지, 없으면 `-`. 영문·숫자·`_.-` 밖의 글자는 `?`로 바꿉니다.
 
 ### 시안과 다른 점

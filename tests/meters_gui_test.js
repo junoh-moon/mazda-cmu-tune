@@ -199,7 +199,7 @@ function makeFramework() {
   check(t.length === 1 && t[0] === 'tap n=2 app=system active=0', `diagnostics: second tap counted (${t})`);
   advance(1);
   t = texts();
-  check(t.length === 1 && t[0] === 'timeout app=system seen=1000:c:system.Applications,1000:m:Bad??id??',
+  check(t.length === 1 && t[0] === 'timeout app=system seen=1000:c:system.Applications,1000:m:Bad??id?? held=- seq=-/-',
     `diagnostics: timeout after 10 s with the messages seen (${t})`);
   env.fw.routeMmuiMsg({ msgType: 'ctxtChg', uiaId: 'system', ctxtId: 'Applications' });
   advance(20000);
@@ -208,13 +208,20 @@ function makeFramework() {
   // a second tap before the first one resolved closes the first report
   tap(); advance(2000); tap(); advance(0);
   t = texts();
-  check(t.length === 3 && t[0] === 'tap n=3 app=system active=0' && t[1] === 'again ms=2000 app=system seen=-' &&
+  check(t.length === 3 && t[0] === 'tap n=3 app=system active=0' && t[1] === 'again ms=2000 app=system seen=- held=- seq=-/-' &&
     t[2] === 'tap n=4 app=system active=0', `diagnostics: a repeated tap ends the earlier report (${t})`);
   // many messages: 8 are listed, the rest counted
   for (let k = 0; k < 15; k++) env.fw.routeMmuiMsg({ msgType: 'ctxtChg', uiaId: 'system', ctxtId: 'C' + k });
   advance(10000);
   t = texts();
-  check(t.length === 1 && t[0].split(',').length === 8 && /C7\+7$/.test(t[0]), `diagnostics: at most 8 messages listed (${t})`);
+  check(t.length === 1 && t[0].split(',').length === 8 && /C7\+7 held=- seq=-\/-$/.test(t[0]), `diagnostics: at most 8 messages listed (${t})`);
+  // a failed selection also says what the stock framework holds back (Websockets.js) and its sequence numbers
+  env.fw.websockets = { _waitMsgArray: ['a', 'b', 'c'] };
+  ctx.mMmuiWebsocketSeqCounter = 41; ctx.mMmuiWebsocketWaitSeqCounter = 39;
+  tap(); advance(10000);
+  t = texts();
+  check(t.length === 2 && t[1] === 'timeout app=system seen=- held=3 seq=41/39', `diagnostics: held-back messages and sequence numbers (${t})`);
+  delete env.fw.websockets; delete ctx.mMmuiWebsocketSeqCounter; delete ctx.mMmuiWebsocketWaitSeqCounter;
 
   // no WebSocket (or it throws): the selection works as before
   wsThrows = true;

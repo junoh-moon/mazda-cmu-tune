@@ -441,6 +441,12 @@ int main(int argc,char** argv) {
             until(start+uint64_t(ms)*1000000ULL);
             for(unsigned kind=1;kind<=2 && scenario!="g3_blind";++kind) {
                 if(kind==N::YAW && ms%100)continue;
+                // Every excluded event costs two journal rows (its batch and
+                // the exclusion): at 50 Hz the journal writer of the emulated
+                // ARM run stays more than G3_WRITER_IDLE_LAG_NS behind and the
+                // store idle rule holds the token back. 10 Hz wheels still
+                // integrate the same 8 m (gaps below G3_SPEED_GAP_MAX_NS).
+                if(scenario=="g3_unadmitted" && ms%100)continue;
                 N::RawEvent r=N::RawEvent();r.kind=static_cast<N::SensorKind>(kind);
                 r.epoch=1;r.receive_seq=++sequence;r.received_ns=clock_ns(0);r.count=1;r.reverse=0;
                 for(unsigned i=0;i<4;++i)r.raw[i]=kind==N::WHEELS?uint16_t(10000):2048;   // exactly 0 km/h

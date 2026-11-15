@@ -208,15 +208,64 @@ gps_info() {
         head -c 2000 "$ROOT/data_persist/$gi_f" 2>/dev/null || echo '(not there)'
         echo
     done
-    echo '== com.jci.lds.data GetGPSFirmwareVersion'
+    bus_ask com.jci.lds.data /com/jci/lds/data com.jci.lds.data.GetGPSFirmwareVersion
+}
+# One stock method call on the service bus under "== <destination> <method>": the reply, or why
+# there is none. A bus that does not answer is given 5 s.
+bus_ask() {
+    echo "== $1 ${3##*.}"
     gi_bin=$ROOT/usr/bin/dbus-send; gi_out=$ROOT/tmp/cmutune.gi.$$
     [ -x "$gi_bin" ] || { echo '(no dbus-send)'; return 0; }
-    "$gi_bin" --address=unix:path=/tmp/dbus_service_socket --dest=com.jci.lds.data --type=method_call \
-        --print-reply --reply-timeout=3000 /com/jci/lds/data com.jci.lds.data.GetGPSFirmwareVersion > "$gi_out" 2>&1 7>&- &   # 7: the save lock stays ours
+    "$gi_bin" --address=unix:path=/tmp/dbus_service_socket --dest="$1" --type=method_call \
+        --print-reply --reply-timeout=3000 "$2" "$3" > "$gi_out" 2>&1 7>&- &   # 7: the save lock stays ours
     gi_p=$!; gi_n=0
-    while kill -0 "$gi_p" 2>/dev/null && [ "$gi_n" -lt 5 ]; do sleep 1; gi_n=$((gi_n + 1)); done
+    while kill -0 "$gi_p" 2>/dev/null && [ "$gi_n" -lt 25 ]; do sleep 0.2; gi_n=$((gi_n + 1)); done
     kill -9 "$gi_p" 2>/dev/null; wait "$gi_p" 2>/dev/null
     cat "$gi_out" 2>/dev/null; rm -f "$gi_out"
+}
+
+# Vehicle signals nothing of ours reads yet, the part a parked car can answer (the boot record
+# holds what the profiler's listener heard while driving): the ignition and head-up display
+# methods of the stock VBS, and brake pad, battery, headlight and oil values of the stock vehicle
+# database. That database is read like the Meters daemon reads it (the file only, never its
+# lock), and only these names are printed (it also holds a position). Then what the listener of
+# this boot costs: its memory and CPU ticks.
+SIG_SMDB='PAD_LVLCnt_FL PAD_LVLCnt_FR PAD_LVLCnt_RL PAD_LVLCnt_RR Fpadunit_F Fpadunit_R FpadtotalFrnt FpadtotalRear Battery_StateOfCharge BattTracSoc_Pc_Actl Headlight_OutputControl Headlight_HiBeam_OutputStatus RLS_Headlight_InputStatus Oil_deteriorate_Level'
+signal_info() {
+    bus_ask com.jci.vbs.bcm /com/jci/vbs/bcm com.jci.vbs.bcm.GetIgnitionStatus
+    bus_ask com.jci.vbs.navi /com/jci/vbs/navi com.jci.vbs.navi.GetHUDStatus
+    echo '== smdb vdm_vdt_current_data'
+    smdb_pick "$ROOT/dev/shm/smdb_vdm_vdt_current_data" "$SIG_SMDB"
+    echo '== listener'
+    si_p=$(cat "$ROOT/tmp/cmutune-signals.pid" 2>/dev/null)
+    [ -n "$si_p" ] || { echo '(not started in this boot)'; return 0; }
+    case "$(tr '\0' ' ' < "$ROOT/proc/$si_p/cmdline" 2>/dev/null)" in
+        *dbus-monitor*) awk '{sub(/.*\) /, ""); print "running utime=" $12, "stime=" $13}' "$ROOT/proc/$si_p/stat"
+                        awk '/^VmRSS:/ {print "rss_kb=" $2}' "$ROOT/proc/$si_p/status";;
+        *) echo 'ended';;
+    esac
+}
+# Named values of a stock vehicle database (layout: cmumetersd.c, "SMDB layout"): an int as a
+# number, anything else as up to 32 bytes of hex; a name it does not hold, or holds without data
+# yet (offset inside the table, as while the database is being set up), as "missing".
+smdb_pick() {
+    [ -f "$1" ] || { echo '(not there)'; return 0; }
+    head -c 1048576 "$1" | od -An -v -tu1 | awk -v want=" $2 " '
+        function u32(o) {return b[o] + 256 * b[o + 1] + 65536 * b[o + 2] + 16777216 * b[o + 3]}
+        function cstr(o,  s) {s = ""; while (o < n && b[o] != 0 && length(s) < 64) s = s sprintf("%c", b[o++] + 0); return s}
+        {for (i = 1; i <= NF; i++) b[n++] = $i}
+        END {
+            total = u32(0); count = u32(4)
+            if (n < 16 || total != n || count < 1 || count > 4096 || 16 + 16 * count > n) {print "(layout not known)"; exit}
+            for (e = 0; e < count; e++) {
+                r = 16 + 16 * e; k = cstr(u32(r)); sz = u32(r + 4); d = u32(r + 12)
+                if (k == "" || !index(want, " " k " ") || (k in got) || d < 16 + 16 * count || d + sz > n) continue
+                got[k] = 1
+                if (u32(r + 8) == 1 && sz == 4) {v = u32(d); if (v >= 2147483648) v -= 4294967296; print k, v; continue}
+                h = ""; for (i = 0; i < sz && i < 32; i++) h = h sprintf("%02x", b[d + i] + 0); print k, "hex", h
+            }
+            m = split(want, w, " "); for (i = 1; i <= m; i++) if (!(w[i] in got)) print w[i], "missing"
+        }'
 }
 
 export_logs() {
@@ -234,6 +283,7 @@ export_logs() {
     { status; echo "saved_to=${dest##*/}"; echo "exported_at_uptime=$(cut -d' ' -f1 "$ROOT/proc/uptime")"; } > "$dest/status.txt" &&
         sync || fail 'cannot write status.txt to USB; nothing deleted from the CMU'
     gps_info > "$dest/gps-receiver.txt" 2>/dev/null || :
+    signal_info > "$dest/signals.txt" 2>/dev/null || :
     if [ -d "$L" ]; then
         : > "$L/.saving" || fail 'cannot mark the logs for saving'
         if ! export_copy; then

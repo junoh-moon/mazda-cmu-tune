@@ -215,28 +215,53 @@ def check_full_export(root, archive, command_baselines):
             else:
                 raise RuntimeError('Unexpected authored source type: ' + name)
 
-        # Preserve numeric ownership and permissions directly, including the
-        # service-owned collector journal and root-owned guard/backups/tools.
-        pending = [(base, 0)]
-        while pending:
-            path, depth = pending.pop()
-            compare_source(path)
-            if path.is_dir() and not path.is_symlink():
-                require(depth < 8, 'Unexpected fixture installation depth')
-                pending.extend((child, depth + 1) for child in path.iterdir())
-        for name in ('usr/bin/autostart', 'jci/sm/sm.conf', 'jci/sm/sm_WCP.conf', 'jci/version.ini'):
-            compare_source(root / name)
-
         reports = [name for name in members if Path(name).name == 'collection.txt' and
                    Path(name).parent.parent.as_posix() == 'tmp/mnt/sda1' and
                    Path(name).parent.name.startswith('mx5dr-diagnostics-')]
         require(len(reports) == 1, 'Expected one full-export diagnostic collection')
         stage = str(Path(reports[0]).parent)
         report = body(reports[0]).decode('utf-8')
+        lines = report.splitlines()
         for line in ('export_schema=2', 'scope=current_recovery_boot',
                      'retained_scope=all_retained_boots', 'snapshot=sequential_nonatomic',
-                     'installation=whole_tree'):
-            require(line in report.splitlines(), 'Missing collection contract: ' + line)
+                     'installation=tree_except_bundle_copies'):
+            require(line in lines, 'Missing collection contract: ' + line)
+
+        # export_logs.sh lists BASE one level deep: BASE itself, guard/ and
+        # tools/ are recorded as metadata lines, not archive members, and a
+        # product binary whose checksum is the USB bundle's is recorded by
+        # checksum instead of being archived.
+        def recorded_directory(path, key):
+            source = path.lstat()
+            want = 'installation.%s/=directory uid=%d gid=%d mode=%o' % (
+                key, source.st_uid, source.st_gid, stat.S_IMODE(source.st_mode))
+            require(want in lines, 'Collection lacks the directory record: ' + want)
+
+        def recorded_copy(path, key):
+            want = 'installation.%s=bundle_copy_not_archived sha256:%s bytes=%d' % (
+                key, hashlib.sha256(path.read_bytes()).hexdigest(), path.lstat().st_size)
+            require(want in lines, 'Collection lacks the bundle copy record: ' + want)
+
+        bundle_copies = ('libmx5dr.so', 'libmx5dr-vimtap.so', 'libmx5dr-ldstap.so', 'mx5dr-collector',
+                         'guard/mx5dr-guard', 'tools/mx5dr-sha256')
+        # Preserve numeric ownership and permissions directly, including the
+        # service-owned collector journal and root-owned guard/backups/tools.
+        pending = [(base, 0)]
+        while pending:
+            path, depth = pending.pop()
+            key = path.relative_to(base).as_posix()
+            directory = path.is_dir() and not path.is_symlink()
+            if directory and key in ('.', 'guard', 'tools'):
+                recorded_directory(path, '' if key == '.' else key)
+            elif key in bundle_copies and path.relative_to(root).as_posix() not in members:
+                recorded_copy(path, key)
+            else:
+                compare_source(path)
+            if directory:
+                require(depth < 8, 'Unexpected fixture installation depth')
+                pending.extend((child, depth + 1) for child in path.iterdir())
+        for name in ('usr/bin/autostart', 'jci/sm/sm.conf', 'jci/sm/sm_WCP.conf', 'jci/version.ini'):
+            compare_source(root / name)
         require(not (root / stage).exists(), 'Successful export left its USB staging directory')
 
         # The backing mount table is authored; /proc/mounts is still the actual
@@ -267,7 +292,7 @@ def check_full_export(root, archive, command_baselines):
                     'Nonempty stock command output was lost: ' + key)
             if key == 'uname':
                 require(output == expected_output, 'Stock uname output changed during export')
-        print('PASS: whole BASE and current startup/SM bytes/UID/GID/mode, proc alias '
+        print('PASS: BASE (bundle copies by checksum) and current startup/SM bytes/UID/GID/mode, proc alias '
               'contents and stock command outputs/exits; synthetic proc and host kernel only', flush=True)
 
 
@@ -575,7 +600,13 @@ def startup_menu_flow(stock, bundle):
                     f'Startup menu unexpected rc={result.returncode}: {script}')
             return result
 
-        run("printf '1\\n0\\n' | sh /tmp/mnt/sda1/trial")
+        # This flow is the one-boot trial. Menu 1 of a BETA bundle installs the
+        # persistent product (its menu flow: tests/gates/g7_multiboot.py), so
+        # for such a bundle the one-boot SHADOW trial is installed directly.
+        if (bundle / 'bundle-default-mode').read_text().strip() == 'BETA':
+            run('cd /tmp/mnt/sda1 && sh install.sh --mode=SHADOW')
+        else:
+            run("printf '1\\n0\\n' | sh /tmp/mnt/sda1/trial")
         base = root / 'tmp/mnt/data_persist/mx5-aa-dr'
         require((base / 'guard/arm').is_file(), 'Menu 1 did not arm actual ARM guard')
         run('/data_persist/mx5-aa-dr/guard/mx5dr-guard select /jci/sm/sm.conf', ok=False)
@@ -824,7 +855,7 @@ def main():
         # No OEM sensor callback or AA process is claimed by these records.
         current_boot = (root / 'proc/sys/kernel/random/boot_id').read_text().strip()
         original_collector = journal.read_bytes()
-        trace = [dict(kind='boot', boot_id=current_boot, mono_ns=1000000000, mode=4),
+        trace = [dict(kind='boot', boot_id=current_boot, mono_ns=1000000000, mode=4, install='ok'),
                  dict(kind='shadow_boot', active=True, capture_active=True),
                  dict(kind='health', mono_ns=99000000000, hook_installed=True,
                       audit_fault=0, dropped=0, capture_active=True, computation_active=True),
@@ -966,7 +997,9 @@ def main():
         put(root, '/test-bin/mv', '#!/bin/sh\nfor last do :; done\n'
             'case "$last" in */guard/armed-boot) exit 93;; esac\n'
             'exec /bin/mv "$@"\n', 0o755)
-        failed = run('cd /tmp/mnt/sda1 && sh install.sh', ok=False)
+        # Only the one-boot policy publishes the arming boot marker at install
+        # time; a BETA bundle reaches that path with --one-boot.
+        failed = run('cd /tmp/mnt/sda1 && sh install.sh' + (' --one-boot' if persistent else ''), ok=False)
         (root / 'test-bin/mv').unlink()
         require('trial arm revoked' in failed.stderr and
                 not (base / 'guard/arm').exists() and
@@ -974,9 +1007,11 @@ def main():
                 'Failed post-arm installer marker publication left an armed trial')
         run('cd /tmp/mnt/sda1 && sh uninstall.sh')
         run('cd /tmp/mnt/sda1 && sh install.sh')
-        require((base / 'guard/arm').exists(), 'Reinstall did not arm')
+        enabled = base / ('guard/persist' if persistent else 'guard/arm')
+        require(enabled.is_file(), 'Reinstall did not ' + ('enable the persistent policy' if persistent else 'arm'))
         run('cd /tmp/mnt/sda1 && sh uninstall.sh')
-        require(not (base / 'guard/arm').exists(), 'Uninstall left a trial armed')
+        require(not (base / 'guard/arm').exists() and not (base / 'guard/persist').exists(),
+                'Uninstall left a trial armed or the persistent policy enabled')
         # Full parked recovery order after a fresh staged capture: export,
         # remove, request reboot, then inspect the authored new Linux identity.
         # Replace only the guest reboot applet with a witness; never request a

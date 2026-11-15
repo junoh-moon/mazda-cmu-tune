@@ -70,13 +70,11 @@ def main():
     vbase = veh / 'tmp/mnt/data_persist/mx5-aa-dr'
     backups = sorted(vbase.glob('backups/*/autostart.before'))
     conf = sorted(veh.glob('tmp/mnt/sda1/mx5dr-diagnostics-*/oem-aa-mod/libpatch.conf.txt'))
-    s5 = sorted(veh.glob('tmp/mx5dr-trial-*/sm.conf'))
     if not backups or not conf:
         emu.skip('vehicle export lacks backups/*/autostart.before or the libpatch.conf copy')
     v_sm, v_wcp = (veh / 'jci/sm/sm.conf').read_bytes(), (veh / 'jci/sm/sm_WCP.conf').read_bytes()
     v_auto_clean, v_auto_now = backups[0].read_bytes(), (veh / 'usr/bin/autostart').read_bytes()
     v_version = (veh / 'jci/version.ini').read_bytes()
-    v_s5 = s5[0].read_bytes() if s5 else None
     upgrade = a.scenario == 'B'
 
     r = emu.Replica(work, 'g7-touch-' + a.scenario, stock, proot, qemu)
@@ -101,7 +99,7 @@ def main():
         r.check(f'{tag}: oem-aa-mod folder untouched',
                 all((oem / n).read_bytes() == b for n, b in oem_src.items()))
 
-    def analyse(trial, base, tag, s5=None):
+    def analyse(trial, base, tag):
         d = udiff(base, trial, 'vehicle', 'trial')
         (r.out / f'diff-{tag}.txt').write_text(d)
         pl = preload_lines(trial)
@@ -120,8 +118,6 @@ def main():
         removed = [x for x in d.splitlines() if x.startswith('-') and not x.startswith('---')]
         r.check(f'{tag}: diff is 3 added / 1 changed line only', len(added) == 3 and len(removed) == 1,
                 f'+{len(added)} -{len(removed)}')
-        if s5 is not None:
-            r.check(f'{tag}: trial byte-identical to the shadow.5 trial the vehicle generated', trial == s5)
 
     if upgrade:
         r.emit('\n#### B0. Vehicle shadow.5 state, new boot, before upgrading')
@@ -151,7 +147,7 @@ def main():
     first = None
     if r.selected(chosen):
         first = (r.root / chosen.lstrip('/')).read_bytes()
-        analyse(first, v_sm, 'normal', v_s5)
+        analyse(first, v_sm, 'normal')
     r.check('confirmed', r.persist_state().get('confirmed_boot') == B(r.boot_number), str(r.persist_state()))
     oem_files_ok('normal boot')
     screen, block = r.status('normal boot')

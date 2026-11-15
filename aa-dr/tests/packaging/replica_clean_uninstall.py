@@ -309,6 +309,28 @@ def refusal(run, code, reason, label):
               set(run.tmpfs_leftovers()) - {'.mx5dr-mount.lock'} == set(tmp_before) - {'.mx5dr-mount.lock'})
 
 
+def kept_original_records(backups):
+    """The original pre-install records of a vehicle export that survive an
+    upgrade install: packaging/common.sh prune_backup_sets, for an export
+    whose sets have no tx-seq (builds before v1.0)."""
+    sets = []
+    for d in backups.iterdir():
+        if not re.fullmatch(r'\d{8}T\d{6}-\d+', d.name) or d.is_symlink() or not d.is_dir():
+            continue
+        if (d / 'tx-seq').exists():
+            raise SystemExit(f'export backup set {d.name} has a tx-seq: extend kept_original_records')
+        before = [d / (n + '.before') for n in ('autostart', 'sm.conf', 'sm_WCP.conf')]
+        original = all(
+            b.is_file() and not b.is_symlink() and
+            Path(str(b) + '.sha256').is_file() and not Path(str(b) + '.sha256').is_symlink() and
+            not any(t in b.read_bytes() for t in (b'MX5DR ONE-BOOT', b'/mx5-aa-dr/', b'libmx5dr'))
+            for b in before)
+        sets.append((d.name, original))
+    sets.sort(reverse=True)
+    kept = [n for n, original in sets[:2] if original]   # the install's own set takes the third place
+    return kept or [n for n, original in sets[2:] if original][:1]
+
+
 def lifecycle(run, reference, upgrade):
     mounts0 = (run.root / 'proc/self/mounts').read_text()
     if upgrade:
@@ -418,12 +440,13 @@ def lifecycle(run, reference, upgrade):
     run.check('report: stale /tmp hash copy listed', 'dir 0 /tmp/mx5dr-hash.Zx9Qw1' in report)
     if upgrade:
         # v1.0 (workstream B): the upgrade install keeps the 3 newest backup
-        # sets (its own set, then by name the interrupted 002334 and 000247)
-        # plus the newest original record when none of those is one; here
-        # 000247 is the newest original record, so the three older complete
-        # vehicle records were pruned and the comparison uses 000247.
+        # sets (its own set, which has the only tx-seq, then the two newest
+        # vehicle sets by name) plus the newest original record when none of
+        # those is one. The expected record is worked out from the export
+        # (this scenario's export keeps exactly one original record).
+        kept = kept_original_records(Path(run.args.vehicle) / 'tmp/mnt/data_persist/mx5-aa-dr/backups')
         run.check('report: the kept complete vehicle record compared',
-                  'compare_records= 19700101T000247-13442\n' in report)
+                  len(kept) == 1 and f'compare_records= {kept[0]}\n' in report, ' '.join(kept))
         run.check('report: identical to the kept record', 'verdict: identical to all 1 recorded pre-install states' in report)
         run.check('report: interrupted vehicle record not used',
                   '19700101T002334-12846' in report.split('compare_incomplete_or_not_original=')[1].splitlines()[0])

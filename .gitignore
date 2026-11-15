@@ -6,3 +6,6 @@ __pycache__/
 
 # Local Graphify graph, reports, and extraction cache.
 /graphify-out/
+
+# Machine-specific overrides of release.conf (release.sh)
+/release.local.conf

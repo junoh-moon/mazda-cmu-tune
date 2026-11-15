@@ -14,7 +14,8 @@
 - 결과는 `SUMMARY.txt` 한 파일입니다(단계별 결과·시간·메모, 커밋, ZIP 해시, 실패한 검사 줄). 단계 로그는 `jobs/`, 증거는 `evidence/`에 남습니다. 있는 실행 폴더는 다시 쓰지 않습니다. `--stages "host pack"`(build와 zip은 항상 실행)이나 설정보다 큰 `--g9-stride N`은 단축 실행으로 요약에 남고 종료 코드 3을 냅니다.
 - ARM 단계는 추적된 `tests/run_arm_all.sh`를 그대로 씁니다. 게스트 zlib은 `MX5DR_ARM_GUEST_LIBDIR`(순정 루트의 `libz.so.1.2.5` 사본)로 넣고, `worker-beta-test g3_unadmitted`는 알려진 실패로 게이트 반복문 밖에서 돌립니다. 알려진 assertion이 아닌 실패는 단계 실패이고, 통과하면 예외를 지워도 된다고 출력합니다.
 - 지금은 G7 cmu-emulation, G7 touch A/B, G7 menu-6 replica의 낡은 기대값과 G11 보고서 JSON에 새로 생긴 키 때문에 `aadr`가 FAILED로 끝납니다. 알려진 실패 목록은 두지 않으므로 요약의 실패 줄을 직전 릴리즈 기록과 비교하십시오. 기대값 수정은 별도 변경으로 합니다.
-- `REL_SOAK=fast`는 G10의 스모크 검사이며 정식 게이트(4시간, 100회 부팅)가 아닙니다. 요약의 settings 줄에 남습니다.
+- `REL_SOAK=fast`는 G10의 스모크 검사이며 정식 게이트(4시간, 100회 부팅)가 아닙니다. 그래서 단축 실행으로 요약에 남고 종료 코드 3을 냅니다.
+- `pin`은 그 실행의 build와 zip 단계가 통과했을 때만 동작하고, 나머지 결과 줄은 그대로 커밋 메시지에 적습니다.
 
 이 문서는 유지보수자와 자동화 에이전트가 **검증한 커밋으로 설치 ZIP을 만들고 GitHub Release에 게시**하는 절차입니다. 2026-10-18부터 절차의 각 단계는 저장소에 추적된 스크립트 `tools/release/*.sh`로 실행하고, 안정판 게이트(G7~G11, G16)는 `tests/gates/`의 스크립트로 재현합니다(설명: [게이트 시험 안내](../tests/gates/README_KO.md), 첫 실행 기록: `validation/V1_C_GATES_2026-10-18.md`). 게이트의 정의와 통과 기준은 `validation/V1_STABLE_DECISIONS_2026-10-18.md`와 `validation/V1_STABLE_AUDIT_2026-10-18.md` 4절이 정합니다.
 

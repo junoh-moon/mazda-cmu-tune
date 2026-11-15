@@ -15,6 +15,8 @@
 # SC1091: the config files are sourced at run time. SC2015: every `A && B || die` is meant (die exits).
 # shellcheck disable=SC1091,SC2015
 set -u
+# The caller's environment must not weaken or parallelise a run, nor replace the configured D-Bus flags.
+unset SOAK_HOST SOAK_SECONDS SOAK_BOOTS MAKEFLAGS MFLAGS HOST_DBUS_FLAGS HOST_DBUS_LIBS
 ROOT=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd) || exit 1
 cd "$ROOT" || exit 1
 OUT=$ROOT/out
@@ -60,7 +62,10 @@ load_conf() {
              MX5DR_LIBPATCH_DIR MX5DR_VEHICLE_EXPORT MX5DR_REPLAY_CHAIN TUNNEL_DB_DIR DBUS_DEV_ROOT \
              DBUS_LIB_DIR HEAVY_LOCK; do
         eval "$n=\$(abs \"\$$n\")"
+        eval "case \$$n in *[[:space:]]*) ws=\"\${ws:-} $n\" ;; esac"
     done
+    case $ROOT in *[[:space:]]*) ws="${ws:-} (repository root)" ;; esac
+    [ -z "${ws:-}" ] || die "paths with spaces or tabs are not supported:$ws"
     hist=
     for z in $E2E_HISTORY; do hist="$hist${hist:+ }$(abs "$z")"; done
     E2E_HISTORY=$hist
@@ -70,7 +75,9 @@ load_conf() {
     BUNDLE_VERSION=$(cat aa-dr/packaging/bundle-version)
 }
 
-dbus_env() {  # the D-Bus build flags host.sh gets (pkg-config on the unpacked dev package)
+dbus_env() {  # HOST_DBUS_FLAGS/LIBS as release.conf sets them, else pkg-config on the unpacked dev package
+    DBUS_GIVEN=0
+    if [ -n "${HOST_DBUS_FLAGS:-}" ] && [ -n "${HOST_DBUS_LIBS:-}" ]; then DBUS_GIVEN=1; return 0; fi
     PKG_CONFIG_PATH=$DBUS_DEV_ROOT/usr/lib/x86_64-linux-gnu/pkgconfig
     PKG_CONFIG_SYSROOT_DIR=$DBUS_DEV_ROOT
     export PKG_CONFIG_PATH PKG_CONFIG_SYSROOT_DIR
@@ -147,13 +154,11 @@ cmd_check() {
     need -f MX5DR_REPLAY_CHAIN "$MX5DR_REPLAY_CHAIN"
     need -f 'tunnel database' "$TUNNEL_DB_DIR/tunnels-v1.bin"
     need -f 'tunnel manifest' "$TUNNEL_DB_DIR/tunnels-v1.manifest.json"
-    need -d DBUS_DEV_ROOT "$DBUS_DEV_ROOT"
-    need -f 'DBUS_LIB_DIR libdbus-1.so' "$DBUS_LIB_DIR/libdbus-1.so"
     if [ -d "$(dirname "$HEAVY_LOCK")" ]; then ok "heavy-job lock $HEAVY_LOCK"
     else echo "note: no heavy-job lock (directory of $HEAVY_LOCK missing)"; fi
 
     echo "== tools"
-    for t in python3 node busybox zip unzip file sha256sum md5sum git make cc c++ g++ gcc pkg-config flock \
+    for t in python3 node busybox zip unzip file sha256sum md5sum git make cc c++ g++ gcc flock \
              nice dbus-daemon dbus-send dbus-monitor; do
         if command -v "$t" >/dev/null 2>&1; then ok "$t"; else bad "tool missing: $t"; fi
     done
@@ -163,7 +168,14 @@ cmd_check() {
     if [ "$cc_v" = 4.9.1 ]; then ok "ARM gcc 4.9.1"; else bad "ARM gcc $ARM_CC reports '${cc_v:-nothing}', not 4.9.1"; fi
     if "$QEMU_ARM" --version >/dev/null 2>&1; then ok 'qemu-arm runs'; else bad "qemu-arm does not run: $QEMU_ARM"; fi
     dbus_env
-    if [ -n "$HOST_DBUS_FLAGS" ]; then ok "dbus-1 flags $HOST_DBUS_FLAGS"; else bad "pkg-config finds no dbus-1 under $DBUS_DEV_ROOT"; fi
+    if [ "$DBUS_GIVEN" = 1 ]; then ok "HOST_DBUS_FLAGS and HOST_DBUS_LIBS as configured"
+    else
+        need -d DBUS_DEV_ROOT "$DBUS_DEV_ROOT"
+        need -f 'DBUS_LIB_DIR libdbus-1.so' "$DBUS_LIB_DIR/libdbus-1.so"
+        if ! command -v pkg-config >/dev/null 2>&1; then bad 'tool missing: pkg-config (or set HOST_DBUS_FLAGS and HOST_DBUS_LIBS)'
+        elif [ -n "$HOST_DBUS_FLAGS" ]; then ok "dbus-1 flags $HOST_DBUS_FLAGS"
+        else bad "pkg-config finds no dbus-1 under $DBUS_DEV_ROOT"; fi
+    fi
     if [ "$(id -u)" = 0 ]; then bad 'running as root turns fixture checks into skips'; fi
     if [ -n "$v" ]; then
         for t in gh curl; do
@@ -214,6 +226,11 @@ cmd_check() {
         elif [ "$(sha "$az")" != "$(fact pin_sha)" ]; then bad "$az is not the pinned AA DR $BUNDLE_VERSION"
         else ok "AA DR ZIP $az (pinned)"; fi
         for z in $E2E_HISTORY; do need -f 'e2e history' "$z"; done
+        # tests/e2e_release_test.py:60-62 reads only these repository paths: release.conf cannot redirect e2e
+        for p in private/firmware/na-74.00.324A/rootfs/bin/busybox private/tools/qemu/bin/qemu-arm \
+                 aa-dr/private-data/vehicle-logs/cmu-20261025/logs/jci/sm/sm.conf; do
+            need -e 'e2e input (fixed in the test, not taken from release.conf)' "$ROOT/$p"
+        done
         tree=$(fact tree)
         if [ -z "$tree" ]; then ok 'working tree clean'; else bad "working tree is not clean: $tree"; fi
     fi
@@ -232,19 +249,36 @@ lock() {  # the owner's one-heavy-job rule
     [ -d "$(dirname "$HEAVY_LOCK")" ] || return 0
     if [ "$DRY" = 1 ]; then echo "would take: flock -n $HEAVY_LOCK"; return 0; fi
     exec 9>>"$HEAVY_LOCK"
-    if [ "${RELEASE_WAIT:-0}" = 1 ]; then flock 9
+    if [ "${RELEASE_WAIT:-0}" = 1 ]; then flock 9 || die "flock failed on $HEAVY_LOCK"
     else flock -n 9 || die "another heavy job holds $HEAVY_LOCK (RELEASE_WAIT=1 waits for it)"; fi
 }
 
 # ---------------------------------------------------------------- results
-SUMMARY=
+# The summary file is written from the start with "result: incomplete"; every line is appended as
+# it is known and the result line is replaced at the end.
+SF=
 FAILED=0
+begin_summary() {  # begin_summary FILE HEADER-LINE...
+    f=$1; shift
+    if [ "$DRY" = 1 ]; then echo "would write the summary $f"; return 0; fi
+    SF=$f
+    printf '%s\n' "$@" 'result: incomplete' > "$SF" || die "cannot write $SF"
+}
+put() {  # put LINE...: append to the summary
+    [ -z "$SF" ] && return 0
+    printf '%s\n' "$@" >> "$SF" || die "cannot write $SF"
+}
+finish() {  # finish RESULT: replace the result line
+    [ -z "$SF" ] && return 0
+    { sed "s/^result: incomplete\$/result: $1/" "$SF" > "$SF.tmp" && mv "$SF.tmp" "$SF"; } || die "cannot write $SF"
+    echo "summary: $SF"
+    echo "result: $1"
+}
 # record RESULT NAME SECONDS NOTE: one summary line; anything but PASS/RETRIED fails the run
 record() {
     line=$(printf '%-7s %-22s %8s  %s' "$1" "$2" "$(dur "$3")" "$4")
     echo "$line"
-    SUMMARY="$SUMMARY$line
-"
+    put "$line"
     case $1 in PASS | RETRIED) ;; *) FAILED=1 ;; esac
 }
 
@@ -277,6 +311,7 @@ cmd_aadr() {
             *) usage ;;
         esac
     done
+    case " $stages " in *" soak "*) [ "${REL_SOAK:?}" != fast ] || shortened="$shortened REL_SOAK=fast" ;; esac
     preflight
     commit=$(git rev-parse HEAD) && short=$(git rev-parse --short HEAD) || die 'git rev-parse failed'
     version=$(git show HEAD:aa-dr/packaging/bundle-version) || die 'no committed bundle-version'
@@ -286,7 +321,9 @@ cmd_aadr() {
     echo "== AA DR $version gates on $commit in $W"
     # the work folder setup.sh would make, from the local repository (setup.sh clones the old
     # standalone repository over SSH)
-    x mkdir -p "$W/jobs" "$W/evidence" "$W/dist" "$W/previous" "$W/guestlib"
+    x mkdir -p "$W/jobs" "$W/evidence" "$W/dist" "$W/previous" "$W/guestlib" "$W/qbin"
+    # the configured qemu-arm first on PATH (common.sh qemu_env then keeps PATH as it is)
+    x ln -s "$QEMU_ARM" "$W/qbin/qemu-arm"
     x git clone -q "$ROOT" "$W/mono"
     x git -C "$W/mono" checkout -q --detach "$commit"
     if [ "$DRY" != 1 ]; then [ "$(git -C "$W/mono" rev-parse HEAD)" = "$commit" ] || die 'clone is not at the commit'; fi
@@ -301,7 +338,11 @@ COMMIT='$commit'
 REPO='$AADR_GITHUB_REPO'
 NAME='mazda-aa-dr-v$version'"
     if [ "$DRY" = 1 ]; then printf 'would write %s:\n%s\n' "$W/release.env" "$env_file"
-    else printf '%s\n' "$env_file" > "$W/release.env"; fi
+    else printf '%s\n' "$env_file" > "$W/release.env" || die "cannot write $W/release.env"; fi
+    begin_summary "$W/SUMMARY.txt" "AA DR $version gate run ${W##*/}" "commit $commit" \
+        "settings: REL_SOAK=$REL_SOAK REL_G9_STRIDE=$REL_G9_STRIDE REL_GATE_FLAGS='$REL_GATE_FLAGS'" \
+        "  G11_BASE_COMMIT=$G11_BASE_COMMIT G11_CAND_ARGS='$G11_CAND_ARGS' previous=$REL_PREVIOUS_TAG" \
+        "shortened:${shortened:- no}"
 
     dbus_env
     # shellcheck disable=SC2034 # exported through the list below
@@ -315,21 +356,23 @@ NAME='mazda-aa-dr-v$version'"
         MX5DR_ARM_GUEST_LIBDIR'
     # shellcheck disable=SC2086,SC2163 # export the variables the list names
     export $exports
+    PATH=$W/qbin:$PATH; export PATH
     if [ "$DRY" = 1 ]; then
         echo "environment of every stage:"
-        for e in $exports; do eval "echo \"  export \$(q \"$e=\$$e\")\""; done
+        for e in $exports; do eval "echo \"  export \$(q \"$e=\${$e:-}\")\""; done
+        echo "  export PATH=$W/qbin:\$PATH"
     fi
 
-    # The stages run their heavy commands under nice -n $REL_NICE (10) themselves; they log to
-    # WORK/jobs/STAGE.log and keep their checks in WORK/evidence.
+    # Each stage runs under nice -n 10 (its own nice calls nest inside); it logs to
+    # WORK/jobs/STAGE.log and keeps its checks in WORK/evidence.
     stop=
     for s in $stages; do
         if [ -n "$stop" ]; then record 'NOT RUN' "$s" 0 "$stop failed"; continue; fi
-        cmd="sh $W/source/tools/release/$s.sh $W"
+        cmd="nice -n 10 sh $W/source/tools/release/$s.sh $W"
         if [ "$DRY" = 1 ]; then echo "[$W] $cmd  (logs to $W/jobs/$s.log)"; continue; fi
         echo "== $s start $(date -u +%H:%M:%SZ) load $(cut -d' ' -f1-3 /proc/loadavg)"
         start=$(date +%s)
-        (cd "$W" && sh "$W/source/tools/release/$s.sh" "$W"); rc=$?
+        (cd "$W" && nice -n 10 sh "$W/source/tools/release/$s.sh" "$W"); rc=$?
         took=$(($(date +%s) - start))
         note="exit $rc"
         case $s in
@@ -343,28 +386,20 @@ NAME='mazda-aa-dr-v$version'"
             files="$W/jobs/$s.log"
             for f in $(stage_evidence "$s"); do files="$files $W/evidence/$f"; done
             # shellcheck disable=SC2086 # file list without spaces
-            SUMMARY="$SUMMARY$(grep -hE 'CHECK FAIL|^FAIL|^FAILED|^ERROR|Error:|Assertion .* failed|^DIFF|exit=[1-9]|EXIT=[1-9]|KNOWN_FAILURE' $files 2>/dev/null | head -n 20 | sed 's/^/        /')
-"
+            lines=$(grep -hE 'CHECK FAIL|^FAIL|^FAILED|^ERROR|Error:|Assertion .* failed|^DIFF|exit=[1-9]|EXIT=[1-9]|KNOWN_FAILURE' $files 2>/dev/null | head -n 20 | sed 's/^/        /')
+            [ -z "$lines" ] || put "$lines"
             case $s in build | zip) stop=$s ;; esac
         fi
     done
-    [ "$DRY" = 1 ] && return 0
+    if [ "$DRY" = 1 ]; then echo "would check: HEAD is still $commit"; return 0; fi
+    now=$(git rev-parse HEAD)
+    zcheck head-after "$([ "$now" = "$commit" ] && echo 1)" "HEAD $now"
+    put "zip $(cat "$W/dist/mazda-aa-dr-v$version.zip.sha256" 2>/dev/null || echo 'not built')"
 
     if [ "$FAILED" = 1 ]; then result=FAILED; rc=1
     elif [ -n "$shortened" ]; then result='passed, shortened'; rc=3
     else result=passed; rc=0; fi
-    {
-        echo "AA DR $version gate run ${W##*/}"
-        echo "commit $commit"
-        echo "settings: REL_SOAK=$REL_SOAK REL_G9_STRIDE=$REL_G9_STRIDE REL_GATE_FLAGS='$REL_GATE_FLAGS'" \
-             "G11_BASE_COMMIT=$G11_BASE_COMMIT G11_CAND_ARGS='$G11_CAND_ARGS' previous=$REL_PREVIOUS_TAG"
-        [ -z "$shortened" ] || echo "shortened:$shortened"
-        printf '%s' "$SUMMARY"
-        echo "zip $(cat "$W/dist/mazda-aa-dr-v$version.zip.sha256" 2>/dev/null || echo 'not built')"
-        echo "result: $result"
-    } > "$W/SUMMARY.txt"
-    echo "summary: $W/SUMMARY.txt"
-    echo "result: $result"
+    finish "$result"
     exit $rc
 }
 
@@ -375,7 +410,10 @@ cmd_pin() {
     n=1; W=
     while [ -e "$OUT/aadr-gates/$short-$n" ]; do W=$OUT/aadr-gates/$short-$n; n=$((n + 1)); done
     [ -n "$W" ] || die "no gate run of HEAD ($short) under out/aadr-gates: run ./release.sh aadr"
-    [ -s "$W/SUMMARY.txt" ] || die "$W has no SUMMARY.txt (the run did not finish)"
+    result=$(sed -n 's/^result: //p' "$W/SUMMARY.txt" 2>/dev/null)
+    case $result in '' | incomplete) die "$W/SUMMARY.txt has no final result (the run did not finish)" ;; esac
+    grep -Eq '^PASS +build ' "$W/SUMMARY.txt" && grep -Eq '^PASS +zip ' "$W/SUMMARY.txt" ||
+        die "the build and zip stages of ${W##*/} did not both pass"
     TAG='' NAME='' COMMIT=''
     . "$W/release.env"
     v=${TAG#v}; zip=$W/dist/$NAME.zip
@@ -388,7 +426,6 @@ cmd_pin() {
     [ ! -e "$OUT/$NAME.zip" ] || die "out/$NAME.zip exists"
     git diff --quiet -- tools/release_build.py && git diff --cached --quiet ||
         die 'tools/release_build.py has edits or the index has staged changes'
-    result=$(sed -n 's/^result: //p' "$W/SUMMARY.txt")
     echo "== gate summary of ${W##*/}"
     cat "$W/SUMMARY.txt"
     line="    '$v': '$s',"
@@ -421,10 +458,6 @@ sys.exit(r.AA_DR_PUBLISHED.get(sys.argv[1]) != sys.argv[2])' "$v" "$s" || die 't
 }
 
 # ---------------------------------------------------------------- unified
-skipped() {  # a test that skipped checks for want of a tool or input
-    grep -E '^SKIP|^skip .*\(no ' "$1"
-}
-
 # t NAME CMD...: one unified step in $ROOT under nice 10, logged to $L/NAME.log
 t() {
     tn=$1; shift
@@ -434,10 +467,14 @@ t() {
     nice -n 10 "$@" > "$log" 2>&1; rc=$?
     took=$(($(date +%s) - start))
     note=$(tail -n 1 "$log" | cut -c1-100)
-    sk=$(skipped "$log" | head -n 1 | cut -c1-100)
+    # A skip for want of a tool, an input or a non-root user fails the test; the skips some shells
+    # need by design (built-in sync, nice, sleep) only show as skips=N.
+    nsk=$(grep -ciE '^skip' "$log")
+    sk=$(grep -iE '^skip' "$log" | grep -E '^SKIP:|\(no |running as root' | head -n 1 | cut -c1-100)
     if [ "$rc" != 0 ]; then last=FAIL; note="exit $rc: $note"
     elif [ -n "$sk" ]; then last=SKIPPED; note=$sk
     else last=PASS; fi
+    [ "$nsk" = 0 ] || note="skips=$nsk; $note"
     if [ "$last" = FAIL ] && [ "${retry_next:-0}" = 1 ]; then record RETRIED "$tn" "$took" "first attempt: $note"
     else record "$last" "$tn" "$took" "$note"; fi
     [ "$last" = PASS ]
@@ -458,6 +495,8 @@ cmd_unified() {
     RF=$MX5DR_STOCK_ROOT
     lock
     x mkdir -p "$L"
+    begin_summary "$L/CI_SUMMARY.txt" "mazda-cmu-tune v$v release checks" "commit $commit" \
+        "aa-dr zip $(cat "$AZ.sha256" 2>/dev/null)"
     stop=
     # the fixture tests read out/cmutune and out/cmutune-oracle: rebuild them with the arguments
     # release_build.py gives the same script
@@ -467,15 +506,13 @@ cmd_unified() {
         t build python3 tools/release_build.py --version "$v" --car-sm "$CAR_SM" --rootfs "$RF" \
             --arm-cc "$ARM_CC" --mx5dr-zip "$AZ" --out "$R" || stop=build
     fi
-    if [ -n "$stop" ]; then
-        printf 'mazda-cmu-tune v%s release checks\ncommit %s\n%sresult: FAILED (%s)\n' \
-            "$v" "$commit" "$SUMMARY" "$stop" > "$L/CI_SUMMARY.txt"
-        echo "summary: $L/CI_SUMMARY.txt"
-        exit 1
-    fi
+    if [ -n "$stop" ]; then finish "FAILED ($stop)"; exit 1; fi
     # release_build.py wants a new --out, so the logs move in only now
     x mv "$L" "$R/ci"
     L=$R/ci
+    x mv "$L/CI_SUMMARY.txt" "$R/CI_SUMMARY.txt"
+    [ "$DRY" = 1 ] || SF=$R/CI_SUMMARY.txt
+    put "zip $(cat "$ZIP.sha256" 2>/dev/null)"
     x mkdir -p "$L/bin" "$L/unzip"
     bbsh='exec busybox sh "$@"'
     carsh="exec $(q "$QEMU_ARM" -L "$RF" "$RF/bin/busybox") sh \"\$@\""
@@ -540,21 +577,14 @@ cmd_unified() {
     # shellcheck disable=SC2086 # the first entry of the list
     set -- $E2E_HISTORY
     t e2e-from-first python3 tests/e2e_release_test.py "$ZIP" "$1" "$L/e2e077"
-    if [ "$DRY" = 1 ]; then echo "would check: the working tree is still clean"; return 0; fi
+    if [ "$DRY" = 1 ]; then echo "would check: the working tree is still clean and HEAD is still $commit"; return 0; fi
     st=$(git status --porcelain --untracked-files=normal | tr '\n' ';' | cut -c1-100)
     zcheck tree-after "$([ -z "$st" ] && echo 1)" "${st:-clean}"
+    now=$(git rev-parse HEAD)
+    zcheck head-after "$([ "$now" = "$commit" ] && echo 1)" "HEAD $now"
 
     if [ "$FAILED" = 1 ]; then result=FAILED; else result=passed; fi
-    {
-        echo "mazda-cmu-tune v$v release checks"
-        echo "commit $commit"
-        echo "zip $(cat "$ZIP.sha256")"
-        echo "aa-dr zip $(cat "$AZ.sha256")"
-        printf '%s' "$SUMMARY"
-        echo "result: $result"
-    } > "$R/CI_SUMMARY.txt"
-    echo "summary: $R/CI_SUMMARY.txt"
-    echo "result: $result"
+    finish "$result"
     [ "$result" = passed ]
 }
 
@@ -572,28 +602,42 @@ cmd_draft() {
     [ -n "$notes" ] && [ -s "$notes" ] || die 'draft needs --notes FILE (the release notes)'
     R=$OUT/release-v$v; ZIP=$R/mazda-cmu-tune-v$v.zip
     [ -f "$ZIP" ] && [ -f "$ZIP.sha256" ] || die "$ZIP or its .sha256 missing: run ./release.sh unified $v"
-    [ "$(sha "$ZIP")" = "$(cut -c1-64 "$ZIP.sha256")" ] || die "$ZIP does not match its .sha256"
-    result=$(sed -n 's/^result: //p' "$R/CI_SUMMARY.txt" 2>/dev/null)
+    S=$R/CI_SUMMARY.txt
+    [ -f "$S" ] || die "$S missing: run ./release.sh unified $v"
+    # the summary must describe exactly this ZIP
+    zsha=$(sha "$ZIP")
+    [ "$zsha" = "$(cut -c1-64 "$ZIP.sha256")" ] || die "$ZIP does not match its .sha256"
+    bi=$(unzip -p "$ZIP" cmutune/build-info.txt) || die "no cmutune/build-info.txt in $ZIP"
+    commit=$(printf '%s\n' "$bi" | sed -n 's/^commit=//p')
+    [ -n "$commit" ] || die "no commit= in the ZIP's cmutune/build-info.txt"
+    [ "$(printf '%s\n' "$bi" | sed -n 's/^release=//p')" = "$v" ] || die "the ZIP's build-info is not release=$v"
+    [ "$(sed -n '1s/^mazda-cmu-tune v\(.*\) release checks$/\1/p' "$S")" = "$v" ] || die "$S is not for v$v"
+    [ "$(sed -n 's/^commit //p' "$S")" = "$commit" ] || die "$S names another commit than the ZIP's $commit"
+    [ "$(sed -n 's/^zip \([0-9a-f]\{64\}\) .*/\1/p' "$S")" = "$zsha" ] || die "$S names another ZIP sha256 than $zsha"
+    result=$(sed -n 's/^result: //p' "$S")
     nf=$notes
     if [ "$result" != passed ]; then
         [ "$accept" = 1 ] || die "CI_SUMMARY.txt for v$v says '${result:-nothing}', not passed (--accept-summary overrides)"
-        nf=$R/draft-notes.md
-        if [ "$DRY" = 1 ]; then echo "would write $nf: the notes plus the accepted CI result '${result:-none}'"
+        nf=$R/ci/draft-notes.md
+        if [ "$DRY" = 1 ]; then echo "would write $nf: the notes plus the accepted CI result '$result'"
         else
-            { cat "$notes"; printf '\n> 검증 요약(CI_SUMMARY.txt)은 통과가 아닙니다: %s. 유지보수자가 --accept-summary로 받아들였습니다.\n' \
-                "${result:-없음}"; } > "$nf"
+            mkdir -p "$R/ci" || die "cannot create $R/ci"
+            { { cat "$notes"; printf '\n> 검증 요약(CI_SUMMARY.txt)은 통과가 아닙니다: %s. 유지보수자가 --accept-summary로 받아들였습니다.\n' \
+                "$result"; } > "$nf.tmp" && mv "$nf.tmp" "$nf"; } || die "cannot write $nf"
         fi
     fi
-    commit=$(unzip -p "$ZIP" cmutune/build-info.txt | sed -n 's/^commit=//p')
-    [ -n "$commit" ] || die "no commit= in the ZIP's cmutune/build-info.txt"
     git merge-base --is-ancestor "$commit" master || die "the build commit $commit is not on master"
     x git push origin master
     if [ "$DRY" = 1 ]; then
+        echo "would run: [$ROOT] git ls-remote --tags origin refs/tags/v$v 'refs/tags/v$v^{}' (refuse a tag at another commit)"
         echo "would run: [$ROOT] $(q gh release create "v$v" -R "$GITHUB_REPO" --draft --target "$commit" \
             --title "v$v" --notes-file "$nf" "$ZIP" "$ZIP.sha256")"
         echo "would run: $(q curl -fsS -d "mazda-cmu-tune v$v 릴리즈 초안을 만들었습니다(게시 전): <URL>" "$NTFY_URL")"
         return 0
     fi
+    rt=$(git ls-remote --tags origin "refs/tags/v$v" "refs/tags/v$v^{}") || die 'git ls-remote failed'
+    at=$(printf '%s\n' "$rt" | awk '$2 ~ /\^\{\}$/ {p = $1} NR == 1 {f = $1} END {print (p != "" ? p : f)}')
+    [ -z "$at" ] || [ "$at" = "$commit" ] || die "tag v$v on origin points at $at, not the build commit $commit"
     url=$(gh release create "v$v" -R "$GITHUB_REPO" --draft --target "$commit" --title "v$v" \
         --notes-file "$nf" "$ZIP" "$ZIP.sha256") || die 'gh release create failed'
     echo "draft: $url"

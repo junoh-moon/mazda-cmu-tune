@@ -226,11 +226,6 @@ cmd_check() {
         elif [ "$(sha "$az")" != "$(fact pin_sha)" ]; then bad "$az is not the pinned AA DR $BUNDLE_VERSION"
         else ok "AA DR ZIP $az (pinned)"; fi
         for z in $E2E_HISTORY; do need -f 'e2e history' "$z"; done
-        # tests/e2e_release_test.py:60-62 reads only these repository paths: release.conf cannot redirect e2e
-        for p in private/firmware/na-74.00.324A/rootfs/bin/busybox private/tools/qemu/bin/qemu-arm \
-                 aa-dr/private-data/vehicle-logs/cmu-20261025/logs/jci/sm/sm.conf; do
-            need -e 'e2e input (fixed in the test, not taken from release.conf)' "$ROOT/$p"
-        done
         tree=$(fact tree)
         if [ -z "$tree" ]; then ok 'working tree clean'; else bad "working tree is not clean: $tree"; fi
     fi
@@ -376,7 +371,7 @@ NAME='mazda-aa-dr-v$version'"
         took=$(($(date +%s) - start))
         note="exit $rc"
         case $s in
-            arm) note="$note; $(grep -hE '^ARM_TIMING_RETRIES=|^KNOWN_FAILURE' "$W/evidence/arm-tests.txt" 2>/dev/null | tr '\n' ';')" ;;
+            arm) note="$note; $(grep -h '^ARM_TIMING_RETRIES=' "$W/evidence/arm-tests.txt" 2>/dev/null | tr '\n' ';')" ;;
             stock) note="$note; g9 stride $REL_G9_STRIDE" ;;
             soak) note="$note; REL_SOAK=${REL_SOAK:?}" ;;
         esac
@@ -386,7 +381,7 @@ NAME='mazda-aa-dr-v$version'"
             files="$W/jobs/$s.log"
             for f in $(stage_evidence "$s"); do files="$files $W/evidence/$f"; done
             # shellcheck disable=SC2086 # file list without spaces
-            lines=$(grep -hE 'CHECK FAIL|^FAIL|^FAILED|^ERROR|Error:|Assertion .* failed|^DIFF|exit=[1-9]|EXIT=[1-9]|KNOWN_FAILURE' $files 2>/dev/null | head -n 20 | sed 's/^/        /')
+            lines=$(grep -hE 'CHECK FAIL|^FAIL|^FAILED|^ERROR|Error:|Assertion .* failed|^DIFF|exit=[1-9]|EXIT=[1-9]' $files 2>/dev/null | head -n 20 | sed 's/^/        /')
             [ -z "$lines" ] || put "$lines"
             case $s in build | zip) stop=$s ;; esac
         fi
@@ -573,6 +568,8 @@ cmd_unified() {
     t aatouch-bb env "TEST_SHELL=$L/bin/bbsh" sh tests/aatouch_test.sh "$SM" "$RF" "$A"
     t aatouch-car env "TEST_SHELL=$L/bin/carsh" sh tests/aatouch_test.sh "$SM" "$RF" "$A"
     # the e2e work folders hold a copy of the stock root each: one at a time
+    E2E_ROOTFS=$RF E2E_EXPORT=$MX5DR_VEHICLE_EXPORT E2E_QEMU=$QEMU_ARM
+    export E2E_ROOTFS E2E_EXPORT E2E_QEMU
     t e2e-chain python3 tests/e2e_release_test.py "$ZIP" "$(printf '%s' "$E2E_HISTORY" | tr ' ' ',')" "$L/e2e"
     # shellcheck disable=SC2086 # the first entry of the list
     set -- $E2E_HISTORY

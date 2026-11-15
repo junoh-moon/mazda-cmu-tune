@@ -57,9 +57,10 @@ DR_NEW, DR_OLD = dr_version(REL_ZIP), dr_version(OLD_ZIPS[-1])
 AT_ZIP = ([z for z in OLD_ZIPS if at_version(z)] or [REL_ZIP])[-1]
 AT_OLD, AT_NEW = at_version(AT_ZIP), at_version(REL_ZIP)
 WORK = Path(sys.argv[3] if len(sys.argv) == 4 else tempfile.mkdtemp(prefix='cmutune-e2e-')).resolve()
-ROOTFS = REPO / 'private/firmware/na-74.00.324A/rootfs'
-EXPORT = REPO / 'aa-dr/private-data/vehicle-logs/cmu-20261025/logs'
-QEMU = REPO / 'private/tools/qemu/bin/qemu-arm'
+# E2E_ROOTFS, E2E_EXPORT, E2E_QEMU: the private inputs when they are elsewhere (release.sh sets them)
+ROOTFS = Path(os.path.abspath(os.environ.get('E2E_ROOTFS') or REPO / 'private/firmware/na-74.00.324A/rootfs'))
+EXPORT = Path(os.path.abspath(os.environ.get('E2E_EXPORT') or REPO / 'aa-dr/private-data/vehicle-logs/cmu-20261025/logs'))
+QEMU = Path(os.path.abspath(os.environ.get('E2E_QEMU') or REPO / 'private/tools/qemu/bin/qemu-arm'))
 missing = [str(p) for p in (ROOTFS / 'bin/busybox', EXPORT / 'jci/sm/sm.conf', QEMU) if not p.exists()]
 if missing:
     print('SKIP: private inputs missing: ' + ', '.join(missing)); sys.exit(0)

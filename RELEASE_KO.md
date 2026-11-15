@@ -15,7 +15,7 @@
 - 순서는 `check` → (AA DR이 바뀌었으면 `aadr` → `pin`) → `unified` → `draft`입니다. pin 커밋이 aadr와 unified 사이에 있어야 하므로 전부를 한 번에 하는 명령은 없습니다.
 - 결과: AA DR은 `out/aadr-gates/<커밋>-<n>/SUMMARY.txt`, 통합 릴리즈는 `out/release-vX.Y.Z/CI_SUMMARY.txt`입니다. 한 줄에 한 단계(결과, 걸린 시간, 메모)이고, 로그는 같은 폴더에 남습니다. 요약 파일은 처음부터 `result: incomplete`로 쓰고 단계가 끝날 때마다 한 줄씩 더합니다. 종료 코드는 0 통과, 1 실패, 3 통과했지만 단축 실행(`REL_SOAK=fast` 포함)입니다.
 - `unified`는 SKIP이나 도구·입력이 없거나 root라서 건너뛴 검사를 실패로 봅니다. 셸 특성상 건너뛰는 검사는 실패가 아니고 그 줄에 `skips=N`으로 적습니다. meters_daemon만 한 번 다시 돌리고 요약에 적습니다.
-- e2e 시험(`tests/e2e_release_test.py`)은 순정 rootfs, 차량 export, qemu-arm을 저장소 안의 정해진 경로에서만 읽습니다. `release.conf`로 바꿀 수 없으므로 `check X.Y.Z`가 그 세 경로를 따로 확인합니다.
+- e2e 시험(`tests/e2e_release_test.py`)은 순정 rootfs, 차량 export, qemu-arm을 `release.conf`의 값(`E2E_ROOTFS`, `E2E_EXPORT`, `E2E_QEMU` 환경 변수)으로 받습니다. 직접 돌릴 때 변수가 없으면 저장소 안의 기본 경로를 씁니다.
 - `draft`는 CI_SUMMARY.txt가 그 ZIP(버전, 커밋, sha256)의 것이고 통과일 때만 실행됩니다(`--accept-summary`로 넘기면 그 사실을 `ci/draft-notes.md`에 덧붙인 노트로 올립니다). origin에 같은 태그가 다른 커밋을 가리키면 멈춥니다.
 - 무거운 명령은 `nice -n 10`으로 돌고 `private/research/.heavy.lock`을 잡습니다. 다른 무거운 작업이 잠금을 쥐고 있으면 바로 멈추고, `RELEASE_WAIT=1`이면 기다립니다. `RELEASE_DRY_RUN=1`이면 실행하지 않고 명령만 출력합니다.
 - 리뷰(아래 3단계)와 게시·재다운로드 확인(7·8단계)은 아직 사람이 합니다.

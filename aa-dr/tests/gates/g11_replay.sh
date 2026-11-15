@@ -21,9 +21,14 @@
 # Per boot: report .json, .csv, BETA .jsonl, .g3.jsonl, .sends.jsonl, .stdout,
 # .stderr (a boot without position rows writes only stdout/stderr). The G3
 # store thread timing fields (lat_ms, start_ns, end_ns) are normalised in every
-# file (as in the beta.17 110/110 comparison); nothing else.
-# Output: "G11: X/N files identical" and the differing names. Exit 0 when all
-# are identical, 1 otherwise, 77 when the private chain is not available.
+# file (as in the beta.17 110/110 comparison); nothing else. In a report .json
+# a key that only the candidate has is listed and left out of the comparison
+# (reports gain diagnostic fields); every other file is compared whole.
+# Each boot must exit 0 with both binaries, or 2 with the "no position rows"
+# message: two runs that fail alike do not pass.
+# Output: "G11: X/N files identical", the differing names and the report keys
+# left out. Exit 0 when nothing differs, 1 otherwise, 77 when the private
+# chain is not available.
 set -u
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 repo=$(CDPATH= cd -- "$here/../.." && pwd)
@@ -78,7 +83,7 @@ run_chain() {  # BIN OUTDIR EXTRA_ARGS
     bin=$1; out=$2; extra=$3
     rm -rf "$out" && mkdir -p "$out/store" || exit 1
     i=0
-    while read -r dir boot; do
+    while read -r dir boot || [ -n "$dir" ]; do   # a last line without a newline counts
         [ -n "$dir" ] || continue
         i=$((i + 1)); n=$(printf '%02d' "$i")_$(printf '%.8s' "$boot")
         wait_load
@@ -94,27 +99,89 @@ run_chain "$work/base-build/replay_beta" "$work/base" "$base_args"
 say "replaying with the candidate ($(date +%H:%M:%S))"
 run_chain "$work/cand-build/replay_beta" "$work/cand" "$cand_args"
 python3 - "$work/base" "$work/cand" > "$work/compare.txt" <<'EOF'
-import os, re, sys
+import json, os, re, sys
 a, b = sys.argv[1], sys.argv[2]
-norm = lambda s: re.sub(r'"(lat_ms|start_ns|end_ns)":[0-9.]+', r'"\1":X', s)
+TIMING = ('lat_ms', 'start_ns', 'end_ns')
+norm = lambda s: re.sub(r'"(%s)":[0-9.]+' % '|'.join(TIMING), r'"\1":X', s)
+NO_ROWS = 'replay_beta: no position rows for this boot\n'
+bad, new_keys = [], set()
+
+# Every boot must have been replayed by both binaries: exit 0, or exit 2 with
+# exactly the "no position rows" message. Two runs that fail alike are no pass.
+def boots(side):
+    out = {}
+    for line in open(os.path.join(side, 'exits.txt')):
+        name, _, code = line.split()
+        if code == '2' and open(os.path.join(side, name + '.stderr'), errors='replace').read() == NO_ROWS:
+            code = 'no position rows'
+        out[name] = code
+    return out
+ea, eb = boots(a), boots(b)
+for name in sorted(set(ea) | set(eb)):
+    for side, e in (('baseline', ea), ('candidate', eb)):
+        if e.get(name) not in ('0', 'no position rows'):
+            bad.append(f'FAIL {name}: {side} exit {e.get(name, "missing")}')
+replayed = sum(1 for n in ea if ea[n] == '0' and eb.get(n) == '0')
+if not replayed:
+    bad.append('FAIL no boot was replayed by both')
+
+# A report gains diagnostic fields between releases: a key only the candidate
+# has is listed and left out; a missing key or another value is a difference.
+def same_report(x, y, path=''):
+    if isinstance(x, dict) and isinstance(y, dict):
+        new_keys.update(f'{path}.{k}'.lstrip('.') for k in y.keys() - x.keys())
+        return all(k in y and (k in TIMING or same_report(v, y[k], f'{path}.{k}')) for k, v in x.items())
+    if isinstance(x, list) and isinstance(y, list):
+        return len(x) == len(y) and all(same_report(v, w, path + '[]') for v, w in zip(x, y))
+    return type(x) is type(y) and x == y
+
+def constant(name):
+    raise ValueError(name)
+strict = lambda text: json.loads(text, parse_constant=constant)   # no NaN or Infinity
+
+# A replayed boot wrote all five outputs and its report is whole JSON.
+for name in sorted(n for n in ea if ea[n] == '0' and eb.get(n) == '0'):
+    for side in (a, b):
+        missing = [x for x in ('.json', '.csv', '.jsonl', '.g3.jsonl', '.sends.jsonl')
+                   if not os.path.isfile(os.path.join(side, name + x))]
+        try:
+            strict(open(os.path.join(side, name + '.json'), errors='replace').read())
+        except (OSError, ValueError):
+            missing.append('(report is not JSON)')
+        if missing:
+            bad.append(f'FAIL {name}: {os.path.basename(side)} output incomplete: ' + ' '.join(missing))
+
 names = sorted(set(os.listdir(a)) | set(os.listdir(b)))
 names = [n for n in names if n not in ('store', 'exits.txt')]
-same, diff = 0, []
+same, grown, diff = 0, 0, []
 for n in names:
     pa, pb = os.path.join(a, n), os.path.join(b, n)
     if not (os.path.isfile(pa) and os.path.isfile(pb)):
         diff.append(n + ' (missing on one side)')
         continue
     x, y = open(pa, errors='replace').read(), open(pb, errors='replace').read()
-    x, y = norm(x), norm(y)
-    if x == y:
+    if norm(x) == norm(y):
         same += 1
+    elif n.endswith('.json'):
+        try:
+            ok = same_report(strict(x), strict(y))
+        except ValueError:
+            ok = False
+        if ok:
+            grown += 1
+        else:
+            diff.append(n)
     else:
         diff.append(n)
+for line in bad:
+    print(line)
 for n in diff:
     print('DIFF', n)
+print(f'G11: {replayed} boots replayed by both, {sum(1 for n in ea if ea[n] == "no position rows")} without position rows')
 print(f'G11: {same}/{len(names)} files identical')
-sys.exit(0 if not diff and names else 1)
+if grown:
+    print(f'G11: {grown} report files identical apart from keys only the candidate has: ' + ' '.join(sorted(new_keys)))
+sys.exit(0 if not diff and not bad and names else 1)
 EOF
 rc=$?   # the comparator's status (no pipe in between)
 tee -a "$log" < "$work/compare.txt"

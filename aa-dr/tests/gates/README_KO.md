@@ -62,6 +62,7 @@ v1.0.0 안정판의 사전 등록 게이트(`validation/V1_STABLE_DECISIONS_2026
 ### G11 — `g11_replay.sh` (비공개 재생 바이트 동일)
 - 방법: 비공개 부팅 목록(`MX5DR_REPLAY_CHAIN`)의 모든 부팅을, 하나의 G3 저장소를 이어 가며, 후보 체크아웃의 `replay_beta`와 직전 릴리즈 커밋(기본 beta.17 `2a154eeb…`을 `git archive`로 작업 디렉터리에 풀어 빌드)의 `replay_beta`로 실험 기능을 끈 채(`--g3-garage off`, 공통 `--real-only --g3 on --g3-send on`; 바꾸려면 `G11_*_ARGS`) 재생하고, 부팅마다 report·csv·journal·g3·sends·stdout·stderr를 비교합니다. G3 저장 스레드 시각 필드(`lat_ms`, `start_ns`, `end_ns`)만 정규화합니다.
 - 출력: `G11: X/N files identical`과 다른 파일 이름. 20개 부팅(위치 행 없는 6개는 stdout/stderr만)이면 N = 110입니다.
+- 판정: 각 부팅은 양쪽 모두 종료 코드 0이거나 "no position rows" 메시지의 2여야 합니다(양쪽이 똑같이 실패하는 것은 통과가 아님). 보고서 `.json`에서 후보에만 있는 키는 이름을 출력하고 비교에서 뺍니다(진단 필드는 릴리즈마다 늘어남). 빠진 키, 달라진 값, 그 밖의 파일 차이는 실패입니다.
 - 증명하지 않는 것: 실험 기능을 켰을 때 허용 바이트만 바뀐다는 것(감사 G11의 후반; 기존 `g3_send_identity.py`와 단위 시험이 봄), persistent 기록의 원시 창 밖 구간(재생에서 `wheel_stale`), 차량에서의 화면 효과.
 
 ### G16 — `g16_rollback.py` (롤백 증명)

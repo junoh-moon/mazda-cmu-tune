@@ -1025,7 +1025,10 @@ void Pipeline::beta_step(const mx5_dr_interval& base,double rate) {
             b.reverse_active,speed_.front_low,w,beta_core_.config.physical_yaw_max_rad_s);
         // Low-speed gyro (validation/ENTRY_HEADING_LOWSPEED_GYRO_2026-11-14.md):
         // in a tight turn the front difference under-reads; use the gyro rate.
-        if (low_gyro_on_&&wheel&&wheel_turn_tight(w,speed_.value)) { wheel=false; ++wheel_ep_.tight_steps; }
+        // A saturated gyro window (yaw rail, +-77 deg/s) reads no more than
+        // the rail: a larger wheel rate in the same direction is the closer one.
+        const bool gyro_clipped=yaw_.yaw_rail==YAW_RAIL_MOVING&&w*rate>0.0&&std::fabs(w)>std::fabs(rate);
+        if (low_gyro_on_&&wheel&&!gyro_clipped&&wheel_turn_tight(w,speed_.value)) { wheel=false; ++wheel_ep_.tight_steps; }
         if (wheel) { b.yaw_rad_s=w; wheel_ep_.eps=eps; wheel_ep_.eps_learned=wheel_eps_.learned(); }
         // The rate may now change within one yaw window, which the core
         // rejects for one yaw evidence (same producer sequence). In the

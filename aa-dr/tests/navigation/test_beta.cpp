@@ -2978,6 +2978,32 @@ static void low_speed_turn_uses_the_gyro() {
             CHECK(std::fabs(::remainder(w.wheel_heading_rad-0.9*omega*secs,2*std::acos(-1.0)))<0.3*DEG);
         }
     }
+    // A saturated gyro (lower rail, 77.2 deg/s) in a 1.6 rad/s (91.7 deg/s)
+    // turn at 25 km/h (4.3 m radius): the wheel rate, 95 % of the turn, is
+    // larger than the rail and stays. k=1: the wheel reads less than the rail
+    // (0.8 x 1.6 = 73.3 deg/s): the rail rate is used as in any tight turn.
+    for(unsigned k=0;k<2;++k) {
+        Pipeline p; init(p,true,false); CHECK(p.enable_beta(runtime::beta_profile_tunnel()));
+        Plan plan=straight(LOST_MS+3000);
+        const unsigned from=LOST_MS+1080;
+        const double omega=1.6,ratio=k?0.8:0.95,rail=(0.0-2048.0)*-0.000658615;
+        plan.wheel=[=](unsigned ms){return ms>=from-500?25.0:36.0;};
+        plan.turn=[=](unsigned ms){return ms>=from?ratio*omega:0.0;};
+        plan.yaw=[=](unsigned ms){return ms>=from?0u:STRAIGHT;};
+        run(p,plan);
+        const WheelEpisode& w=p.wheel_episode();
+        const double secs=double(w.end_ns-T(from))/1e9;
+        std::printf("low-speed gyro at the rail case %u: wheel %u gyro %u (tight %u) steps, heading %.2f deg, wheel %.2f, rail %.2f\n",k,
+                    w.wheel_steps,w.gyro_steps,w.tight_steps,deg_of(w.wheel_heading_rad),deg_of(ratio*omega*secs),deg_of(rail*secs));
+        CHECK(p.yaw_rail().moving>=15 && secs>1.5);
+        if(!k) {
+            CHECK(w.tight_steps==0 && w.gyro_steps==0 && w.wheel_steps>=25);
+            CHECK(std::fabs(::remainder(w.wheel_heading_rad-ratio*omega*secs,2*std::acos(-1.0)))<1.5*DEG);
+        } else {
+            CHECK(w.tight_steps>=15 && w.gyro_steps==w.tight_steps);
+            CHECK(std::fabs(::remainder(w.wheel_heading_rad-rail*secs,2*std::acos(-1.0)))<1.5*DEG);
+        }
+    }
     // Speed falling through the threshold on a constant 0.3 rad/s turn: the
     // radius crosses 20 m at 21.6 km/h; wheel above, gyro below.
     Pipeline p; init(p,true,false); CHECK(p.enable_beta(runtime::beta_profile_tunnel()));

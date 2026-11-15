@@ -142,11 +142,13 @@ def make_root(root, stock, bundle):
 
 
 def guest_environment():
-    environment = dict(os.environ, PATH='/test-bin:/bin:/usr/bin:/sbin:/usr/sbin',
-                       LC_ALL='C', LD_LIBRARY_PATH='/lib:/usr/lib')
-    environment.pop('MX5DR_FIXTURE_ROOT', None)
-    environment.pop('LD_PRELOAD', None)
-    return environment
+    # A fixed environment, as small as the CMU's, and nothing of the caller's:
+    # host variables (MX5DR_FIXTURE_*, LD_PRELOAD, ...) must not reach the
+    # scripts under test. It also avoids an emulator fault: with a large caller
+    # environment (92 variables, 6 KB) a guest execve under PRoot 5.1.0 + qemu
+    # failed with EFAULT ("cp: Bad address") in 4 of 10 installs, always at the
+    # same place; with this environment in 0 of 16.
+    return dict(PATH='/test-bin:/bin:/usr/bin:/sbin:/usr/sbin', LC_ALL='C', LD_LIBRARY_PATH='/lib:/usr/lib')
 
 
 def execute_guest(root, script):

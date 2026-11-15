@@ -1,5 +1,24 @@
 # 릴리즈 절차
 
+## 릴리즈 스크립트 `release.sh` (2026-11-15부터)
+
+릴리즈 절차는 저장소 루트의 `release.sh`입니다. 이 문서의 나머지 수동 절차는 아직 지우지 않은 참고 기록입니다. 입력 경로와 릴리즈별 게이트 설정은 `release.conf`에 있고, 이 기계에만 맞는 값은 `release.local.conf`(Git이 무시함)에 적습니다.
+
+```sh
+./release.sh check [X.Y.Z]                  # 입력·도구·버전·고정값·작업 트리 점검(무거운 일 없음)
+./release.sh aadr                           # AA DR이 바뀌었을 때: HEAD의 AA DR 게이트
+./release.sh pin                            # 게이트를 돌린 AA DR ZIP을 out/과 AA_DR_PUBLISHED에 넣고 커밋
+./release.sh unified X.Y.Z                  # out/cmutune 재빌드, 릴리즈 ZIP, ZIP 검사, 모든 릴리즈 시험
+./release.sh draft X.Y.Z --notes <노트 파일>  # master push, GitHub 초안 릴리즈, ntfy 알림(게시는 하지 않음)
+```
+
+- 순서는 `check` → (AA DR이 바뀌었으면 `aadr` → `pin`) → `unified` → `draft`입니다. pin 커밋이 aadr와 unified 사이에 있어야 하므로 전부를 한 번에 하는 명령은 없습니다.
+- 결과: AA DR은 `out/aadr-gates/<커밋>-<n>/SUMMARY.txt`, 통합 릴리즈는 `out/release-vX.Y.Z/CI_SUMMARY.txt`입니다. 한 줄에 한 단계(결과, 걸린 시간, 메모)이고, 로그는 같은 폴더에 남습니다. 종료 코드는 0 통과, 1 실패, 3 통과했지만 단축 실행입니다.
+- `unified`는 SKIP이나 도구가 없어 건너뛴 검사를 실패로 봅니다. meters_daemon만 한 번 다시 돌리고 요약에 적습니다.
+- `draft`는 CI_SUMMARY.txt가 통과일 때만 실행됩니다(`--accept-summary`로 넘기면 그 사실을 노트에 적습니다).
+- 무거운 명령은 `nice -n 10`으로 돌고 `private/research/.heavy.lock`을 잡습니다. 다른 무거운 작업이 잠금을 쥐고 있으면 바로 멈추고, `RELEASE_WAIT=1`이면 기다립니다. `RELEASE_DRY_RUN=1`이면 실행하지 않고 명령만 출력합니다.
+- 리뷰(아래 3단계)와 게시·재다운로드 확인(7·8단계)은 아직 사람이 합니다.
+
 v1.1.0부터 릴리즈는 저장소 하나에서 나오는 USB ZIP 하나(`mazda-cmu-tune-vX.Y.Z.zip`)입니다. 이 ZIP에 CMU TUNE, mazda-aa-dr(`aa-dr/`), AA TOUCH(oem-aa-mod), DRIVE TOUCH(TouchTune)가 함께 들어 있습니다. 설계는 [UNIFIED_RELEASE_KO.md](UNIFIED_RELEASE_KO.md)에 있습니다.
 ZIP의 레시피에 순정 코드 몇 줄이 들어 있으므로, 공개 여부를 정하기 전까지는 **비공개 저장소의 릴리즈에만** 올립니다.
 

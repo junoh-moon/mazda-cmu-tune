@@ -1,0 +1,75 @@
+# POSIX sh, sourced by ap.sh. The caller holds the session lock when writing.
+export LC_ALL=C
+umask 077
+ap_ip=192.168.53.1
+subnet=192.168.53.0/24
+
+error() { printf 'waa-ap: %s\n' "$*" >&2; return 1; }
+
+has_line() { awk -v line="$1" '$0==line {seen=1} END {exit !seen}' "${2:--}"; }
+
+validate() {
+    case $ssid in ''|*[![:print:]]*) error 'SSID must be printable ASCII'; return 1;; esac
+    [ "${#ssid}" -le 32 ] || { error 'SSID exceeds 32 bytes'; return 1; }
+    case $key in *[![:print:]]*) error 'passphrase must be printable ASCII'; return 1;; esac
+    [ "${#key}" -ge 8 ] && [ "${#key}" -le 63 ] || { error 'passphrase requires 8 to 63 bytes'; return 1; }
+    case $channel in 1|6|11) ;; *) error 'expected channel 1, 6 or 11'; return 1;; esac
+    case $port in ''|0*|*[!0-9]*|36000|??????*) error 'invalid or stock-reserved receiver port'; return 1;; esac
+    [ "$port" -ge 1024 ] && [ "$port" -le 65535 ] || { error 'receiver port outside 1024..65535'; return 1; }
+}
+
+write_configs() {
+    cat > "$s/hostapd.conf" <<CONFIG || return 1
+interface=wlan0
+driver=nl80211
+ctrl_interface=$s/control
+ssid=$ssid
+hw_mode=g
+channel=$channel
+auth_algs=1
+ignore_broadcast_ssid=0
+ieee80211n=1
+wmm_enabled=1
+ht_capab=[SHORT-GI-20]
+wpa=2
+wpa_key_mgmt=WPA-PSK
+rsn_pairwise=CCMP
+wpa_pairwise=CCMP
+wpa_passphrase=$key
+CONFIG
+    cat > "$s/dhcp.conf" <<CONFIG
+interface wlan0
+start 192.168.53.100
+end 192.168.53.105
+max_leases 6
+option subnet 255.255.255.0
+option lease 3600
+lease_file $s/leases
+pidfile $s/udhcpd.pid
+CONFIG
+}
+
+tcp_rule() {
+    iptables "$1" INPUT -i wlan0 -s "$subnet" -d "$ap_ip" -p tcp --dport "$port" -m state --state NEW -j ACCEPT
+}
+dhcp_rule() { iptables "$1" INPUT -p udp -i wlan0 --sport 68 --dport 67 -j ACCEPT; }
+
+add_rules() {
+    for rule in dhcp tcp; do
+        "${rule}_rule" -C 2>/dev/null && continue
+        [ "$?" = 1 ] || { error "could not check $rule rule"; return 1; }
+        touch "$s/$rule.owned" && "${rule}_rule" -A || { error "could not add $rule rule"; return 1; }
+    done
+}
+
+remove_rules() {
+    for rule in tcp dhcp; do
+        [ -f "$s/$rule.owned" ] || continue
+        if "${rule}_rule" -C 2>/dev/null; then
+            "${rule}_rule" -D || { error "could not remove $rule rule"; return 1; }
+        elif [ "$?" != 1 ]; then
+            error "could not check $rule during cleanup"; return 1
+        fi
+        rm "$s/$rule.owned" || return 1
+    done
+}

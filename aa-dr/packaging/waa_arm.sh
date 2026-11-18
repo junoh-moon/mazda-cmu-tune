@@ -31,6 +31,9 @@
 # locks are still held, including when ash exits on an I/O error.
 trap 'printf "waa_arm_result=uncertain\n"; exit 3' 0
 HERE=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd) || exit 3
+# A damaged common.sh can install its own cleanup trap before ash reaches
+# the damaged line. Probe the read-only setup without replacing our trap.
+( . "$HERE/common.sh" ) >/dev/null 2>&1 || { echo 'mx5dr: cannot load common.sh' >&2; exit 3; }
 . "$HERE/common.sh"
 reply=uncertain
 result() { reply=$1; }

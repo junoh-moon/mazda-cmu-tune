@@ -44,15 +44,20 @@ bool stock_alias(const std::string &path,const char *absolute,const char *relati
  if(n<0||n==ssize_t(sizeof target))return false;
  const std::string value(target,size_t(n));return value==absolute||value==relative;
 }
-// The installation directory itself, through the stock persistent aliases.
-int open_base(){
+// The persistent storage directory, through the stock persistent aliases.
+bool persist_storage(std::string&storage){
  // Preserve both stock aliases, including when mapping a test fixture root.
- bool link=false;std::string storage=prefix+"/data_persist";
- if(!stock_alias(storage,"/mnt/data_persist","mnt/data_persist",link))return -1;
+ bool link=false;storage=prefix+"/data_persist";
+ if(!stock_alias(storage,"/mnt/data_persist","mnt/data_persist",link))return false;
  if(link){
-  if(!stock_alias(prefix+"/mnt","/tmp/mnt","tmp/mnt",link))return -1;
+  if(!stock_alias(prefix+"/mnt","/tmp/mnt","tmp/mnt",link))return false;
   storage=prefix+(link?"/tmp/mnt/data_persist":"/mnt/data_persist");
  }
+ return true;
+}
+// The installation directory itself, through the stock persistent aliases.
+int open_base(){
+ std::string storage;if(!persist_storage(storage))return -1;
  // Only our installation subtree must be UID 0 owned and non-writable by cmu.
  int fd=open((storage+"/mx5-aa-dr").c_str(),O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);
  if(fd<0)return -1;
@@ -108,6 +113,15 @@ bool sync_dir(int fd,const char*stage){
  hang_point("fsync");
  return fsync(fd)==0;
 }
+// Test-only: an injected failure of a named write step (same list as above).
+bool fail_point(const char*stage){
+#ifdef MX5DR_GUARD_TESTING
+ const char*fail=getenv("MX5DR_GUARD_FAIL_FSYNC");
+ return fail&&(std::string(",")+fail+",").find(std::string(",")+stage+",")!=std::string::npos;
+#else
+ (void)stage;return false;
+#endif
+}
 bool atomic_file(const char*name,const std::string&s,bool*published=0){
  if(published)*published=false;
  char temp[96];snprintf(temp,sizeof temp,".%s.%ld",name,(long)getpid());
@@ -146,7 +160,7 @@ bool owned_read(const char*name,std::string&s){int fd=openat(gd,name,O_RDONLY|O_
 bool last_boot_record(std::string&s){struct stat st;if(fstatat(gd,"last-boot",&st,AT_SYMLINK_NOFOLLOW)){return errno==ENOENT;}return owned_read("last-boot",s)&&valid_boot_record(s);}
 bool baseline_clean(){for(unsigned i=2;i<=4;i+=2){std::string s;if(!read_file(prefix+names[i],s,1024*1024)||s.find(token)!=std::string::npos||s.find(tap_token)!=std::string::npos||s.find(lds_token)!=std::string::npos){why=std::string("baseline_has_token:")+short_names[i];return false;}}return true;}
 // Temporary names of atomic_file() that a power cut can leave behind.
-const char*const temp_names[]={"arm","last-boot","persist","persist-state","last-decision","bt-last","bt-fail",0};
+const char*const temp_names[]={"arm","last-boot","persist","persist-state","last-decision","bt-last","bt-fail","waa-arm","waa-last",0};
 bool stale_temp_name(const char*n){
  if(n[0]!='.')return false;
  for(const char*const*k=temp_names;*k;k++){
@@ -451,9 +465,141 @@ std::string bt_used_boot(){
 }
 // Selection with a template: decide, record, and on a failed record fall
 // back to the stock bds arguments (fail closed).
-void bt_apply(std::string&content,const std::string&boot){
+std::string bt_apply(std::string&content,const std::string&boot){
  std::string decision=bt_decide(content);
- if(!bt_record(boot,decision)&&decision.compare(0,4,"yes:")==0){bt_strip(content);bt_record(boot,"no:record_failed");}
+ if(!bt_record(boot,decision)&&decision.compare(0,4,"yes:")==0){bt_strip(content);decision="no:record_failed";bt_record(boot,decision);}
+ return decision;
+}
+// ---- Optional wireless Android Auto (waa): one authorized parked trial boot.
+// The installer may prepare a NORMAL-only candidate (guard/normal.waa.trial)
+// from the same source as normal.trial; it differs from the canonical staged
+// configuration in exactly two places: the shim first in jciAAPA's
+// LD_PRELOAD and the waa XML on the stock bds arguments. Nothing of it is in
+// the eight pinned inputs: a waa failure never declines aa-dr. Only a
+// separate, explicit `waa-arm` (guard/waa-arm, bound to the installing boot
+// and to the digests of the candidate, the XML and the payload manifest) lets
+// ONE later persistent normal selection publish the candidate. The selection
+// consumes the authorization (rename, directory fsync, guard/waa-last) before
+// any optional read, and publishes the canonical result on every failure.
+const char*const WAA_TOKEN="/data_persist/mx5-aa-dr/waa/libwaa-jciaapa.so";
+const char*const WAA_XML="/data_persist/mx5-aa-dr/waa/BdsConfiguration.xml";
+const char*const WAA_DIR="/data_persist/mx5-aa-dr/waa/";
+const char*const WAA_CANDIDATE="/data_persist/mx5-aa-dr/guard/normal.waa.trial";
+const char*const waa_payload[]={"libwaa-jciaapa.so","waa-daemon","ap/ap.sh","ap/lib.sh"};
+const size_t waa_payload_cap[]={2*1024*1024,2*1024*1024,256*1024,256*1024};
+struct WaaArm{std::string boot,candidate,xml,manifest;};
+std::string waa_arm_text(const WaaArm&a){
+ return "mx5dr-waa-arm-v1\nboot_id="+a.boot+"\ncandidate="+a.candidate+"\nxml="+a.xml+"\nmanifest="+a.manifest+"\n";
+}
+bool waa_parse_arm(const std::string&s,WaaArm&a){
+ const char*const keys[]={"boot_id=","candidate=","xml=","manifest="};
+ const std::string head="mx5dr-waa-arm-v1\n";
+ if(s.compare(0,head.size(),head))return false;
+ std::string v[4];size_t at=head.size();
+ for(unsigned i=0;i<4;i++){
+  size_t end=s.find('\n',at);if(end==std::string::npos)return false;
+  std::string line=s.substr(at,end-at);size_t k=strlen(keys[i]);
+  if(line.size()<k||line.compare(0,k,keys[i]))return false;
+  v[i]=line.substr(k);at=end+1;
+ }
+ a.boot=v[0];a.candidate=v[1];a.xml=v[2];a.manifest=v[3];
+ return uuid36(a.boot)&&hex64(a.candidate)&&hex64(a.xml)&&hex64(a.manifest)&&waa_arm_text(a)==s;
+}
+size_t occurrences(const std::string&c,const std::string&n){size_t k=0;for(size_t at=c.find(n);at!=std::string::npos;at=c.find(n,at+1))k++;return k;}
+// The only wireless form of a canonical normal configuration `c`.
+bool waa_transform(const std::string&c,std::string&out){
+ const std::string pre=std::string(" env_value=\"")+token,args=" args=\"-interface dbus\"";
+ if(c.find(WAA_DIR)!=std::string::npos||occurrences(c,pre)!=1||occurrences(c,args)!=1)return false;
+ out=c;out.insert(out.find(pre)+12,std::string(WAA_TOKEN)+":");
+ out.replace(out.find(args),args.size()," args=\"-interface dbus -configFilePath "+std::string(WAA_XML)+"\"");
+ return true;
+}
+// Exactly four "<sha256>  <name>\n" lines in the fixed order, each file
+// within its byte cap and matching. Bounded reads, no helper processes.
+bool waa_payload_ok(const std::string&m){
+ size_t at=0;char h[65];
+ for(unsigned i=0;i<4;i++){
+  size_t n=strlen(waa_payload[i]);
+  if(m.size()<at+66+n+1||!hex64(m.substr(at,64))||m.compare(at+64,2,"  ")||m.compare(at+66,n,waa_payload[i])||m[at+66+n]!='\n')return false;
+  std::string body;if(!read_file(prefix+WAA_DIR+waa_payload[i],body,waa_payload_cap[i]))return false;
+  mx5_sha256_bytes(body.data(),body.size(),h);if(m.compare(at,64,h,64))return false;
+  at+=66+n+1;
+ }
+ return at==m.size();
+}
+// Every optional input against `arm` (null: self-consistency only, as for
+// `waa-arm` and `status`). "" when `candidate` may be published, else why not.
+std::string waa_inputs(const std::string&canonical,const WaaArm*arm,std::string&candidate,WaaArm*found=0){
+ std::string want,xml,sha,m;char h[65];
+ if(!read_file(prefix+WAA_CANDIDATE,candidate,1024*1024))return "candidate_unreadable";
+ mx5_sha256_bytes(candidate.data(),candidate.size(),h);const std::string ch=h;
+ if(arm&&arm->candidate!=ch)return "candidate_changed";
+ if(!waa_transform(canonical,want)||want!=candidate)return "candidate_mismatch";
+ if(!read_file(prefix+WAA_XML,xml,256*1024)||!read_file(prefix+WAA_XML+".sha256",sha,80))return "xml_unreadable";
+ mx5_sha256_bytes(xml.data(),xml.size(),h);const std::string xh=h;
+ if(sha!=xh+"\n")return "xml_invalid";
+ if(arm&&arm->xml!=xh)return "xml_changed";
+ if(!read_file(prefix+WAA_DIR+"payload.sha256",m,1024))return "manifest_unreadable";
+ mx5_sha256_bytes(m.data(),m.size(),h);const std::string mh=h;
+ if(arm&&arm->manifest!=mh)return "manifest_changed";
+ if(!waa_payload_ok(m))return "payload_invalid";
+ if(found){found->candidate=ch;found->xml=xh;found->manifest=mh;}
+ return "";
+}
+// waa's own disable markers in /data_persist/waa (existence only). Fail
+// closed: anything but a definitely absent entry or directory is present.
+bool waa_marker_present(const char*name){
+ std::string storage;if(!persist_storage(storage))return true;
+ int fd=open((storage+"/waa").c_str(),O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);
+ if(fd<0)return errno!=ENOENT;
+ struct stat st;bool present=fstatat(fd,name,&st,AT_SYMLINK_NOFOLLOW)==0||errno!=ENOENT;close(fd);return present;
+}
+bool waa_disabled(){return waa_marker_present("bt-fail")||waa_marker_present("disable-next-start");}
+// guard/waa-last: what this boot did with an authorization. A launcher may
+// start the daemon only for committed=yes of the current boot, and only while
+// the SM runs with the named trial (a later commit failure leaves it unused).
+bool waa_record(const std::string&boot,bool committed,const std::string&reason,const std::string&trial="none"){
+ return atomic_file("waa-last","mx5dr-waa-v1\nboot_id="+boot+"\nrequested=yes\ncommitted="+(committed?"yes":"no")+"\nreason="+reason+"\ntrial="+trial+"\n");
+}
+// Durable single use: renamed away and the directory synced. false: not
+// provably consumed (this invocation then never publishes wireless).
+bool waa_consume(){
+ hang_point("waa-consume");
+ if(renameat(gd,"waa-arm",gd,"waa-consumed"))return false;
+ hang_point("waa-consumed");
+ return sync_dir(gd,"waa-consume");
+}
+// Persistent normal selection, canonical `content` and IMU decision `bt`
+// known: true when `content` now is the authorized wireless candidate (the
+// canonical bytes then move to `canonical`).
+bool waa_select(std::string&content,std::string&canonical,const std::string&boot,unsigned index,const std::string&bt){
+ if(absent("waa-arm"))return false;
+ if(!waa_consume()){waa_record(boot,false,"consume_failed");return false;}
+ if(!waa_record(boot,false,"consumed"))return false;
+ hang_point("waa");
+ std::string raw,no,candidate;WaaArm arm;
+ if(!owned_read("waa-consumed",raw)||!waa_parse_arm(raw,arm))no="arm_invalid";
+ else if(arm.boot==boot)no="installing_boot";
+ else if(index!=3)no="wcp";
+ else if(bt.compare(0,4,"yes:")==0)no="imu_on";
+ else if(bt!="no:off"&&bt!="no:not_installed")no="imu_not_off";
+ else if(!absent("bt-fail")||logs_entry_present("bt-fail"))no="imu_failed";
+ else if(waa_disabled())no="waa_disabled";
+ else no=waa_inputs(content,&arm,candidate);
+ if(!no.empty()){waa_record(boot,false,no);return false;}
+ canonical.swap(content);content.swap(candidate);
+ return true;
+}
+// Every other persistent selection outcome ends a pending authorization too,
+// so it never waits for a later, unsupervised boot.
+void waa_expire(){
+ if(absent("waa-arm"))return;
+ std::string id,last,boot=boot_id(id)?id.substr(0,36):"none";
+ bool consumed=waa_consume();
+ // A record this boot already has stays (it may name the published trial).
+ const std::string head="mx5dr-waa-v1\nboot_id="+boot+"\n";
+ if(owned_read("waa-last",last)&&!last.compare(0,head.size(),head))return;
+ waa_record(boot,false,consumed?"product_declined":"consume_failed");
 }
 int enable_persistent(const std::string&expected){
  // One policy at a time: a pending one-boot arm must be removed first.
@@ -514,9 +660,22 @@ int select_persistent(unsigned index,const std::string&expected){
   DECLINE("tripped:"+s.tripped);
  }
  std::string content;if(!read_file(prefix+names[index],content,1024*1024))DECLINE("template_unreadable");
- bt_apply(content,boot);
- std::vector<char> d;int td=stage_trial(content,d);if(td<0)DECLINE("trial_write_failed");
+ const std::string bt=bt_apply(content,boot);
+ // Optional wireless AA: only with a pending authorization (else one fstatat).
+ std::string canonical;
+ bool wireless=waa_select(content,canonical,boot,index,bt);
+ std::vector<char> d;int td=stage_trial(content,d);
+ if(td<0&&wireless){wireless=false;waa_record(boot,false,"trial_write_failed");td=stage_trial(canonical,d);}
+ if(td<0)DECLINE("trial_write_failed");
  std::string result=std::string(&d[0])+"/sm.conf";
+ if(wireless&&(fail_point("waa-commit")||!waa_record(boot,true,"ok",result))){
+  // Unrecorded wireless is never published: the canonical result instead.
+  unlinkat(td,"sm.conf",0);close(td);rmdir(&d[0]);
+  wireless=false;waa_record(boot,false,"record_failed");
+  td=stage_trial(canonical,d);if(td<0)DECLINE("trial_write_failed");
+  result=std::string(&d[0])+"/sm.conf";
+ }
+ if(wireless)hang_point("waa-staged");
  s.attempt_boot=boot;s.attempt_reports=reports;s.attempt_trial=result;s.confirmed_boot="none";
  if(s.attempts<MAX_COUNT)s.attempts++;
  // No path is published until the attempt record and boot marker are durable.
@@ -534,11 +693,12 @@ int select_persistent(unsigned index,const std::string&expected){
   }
   unlinkat(td,"sm.conf",0);close(td);rmdir(&d[0]);
   why="state_write_failed";
+  if(wireless)waa_record(boot,false,"state_write_failed");
   return revoked?2:3;
  }
  close(td);
  clear_stale_capture_stop();
- if(printf("%s\n",result.c_str())<0||fflush(stdout))return 2;
+ if(printf("%s\n",result.c_str())<0||fflush(stdout)){if(wireless)waa_record(boot,false,"print_failed");return 2;}
  return 0;
 }
 // Best effort, root-owned: why this boot runs stock (menu 2 shows it).
@@ -562,6 +722,26 @@ std::string verify_reason(bool inputs,const std::string&expected){
  std::string reports;if(!report_fingerprint(reports))return "reports_unreadable";
  if(runtime_disabled())return "runtime_disabled_pending";
  return "ok";
+}
+// `waa-arm`: an explicit, separate installer action only.
+int waa_arm(const std::string&expected){
+ std::string code=verify_reason(true,expected),last,id,tmpl,candidate,no;WaaArm a;
+ size_t n=0;
+ if(code!="ok")no="product:"+code;
+ else if(!absent("waa-arm"))no="pending";
+ else if(!last_boot_record(last)||!boot_id(id))no="boot_id_invalid";
+ else if(!read_file(prefix+names[3],tmpl,1024*1024))no="template_unreadable";
+ else if((n=bt_count(tmpl))>1||(n==1&&!base_entry_present("bt-off")))no="imu_on";
+ else if(!absent("bt-fail")||logs_entry_present("bt-fail"))no="imu_failed";
+ else if(waa_disabled())no="waa_disabled";
+ else{bt_strip(tmpl);no=waa_inputs(tmpl,0,candidate,&a);}
+ if(!no.empty()){printf("waa_arm=%s\n",no.c_str());fflush(stdout);return 2;}
+ a.boot=id.substr(0,36);
+ if(atomic_file("waa-arm",waa_arm_text(a)))return printf("waa_arm=ok\n")<0||fflush(stdout)?2:0;
+ // rename may have succeeded before fsync failed. Revoke the published name.
+ bool removed=unlinkat(gd,"waa-arm",0)==0||errno==ENOENT;
+ if(!removed||!sync_dir(gd,"waa-arm-cancel"))return 3;
+ return 2;
 }
 std::string reason_text(const std::string&code){
  size_t colon=code.find(':');std::string kind=code.substr(0,colon),what=colon==std::string::npos?"":code.substr(colon+1);
@@ -626,6 +806,26 @@ int print_status(bool inputs,const std::string&expected){
   }
  }
  out+="bt_this_boot="+bt+"\nbt_fail_guard="+(absent("bt-fail")?"absent":"present")+"\n";
+ // Optional wireless AA: authorization, inputs (as a selection now would
+ // check them, boot fences aside) and this boot's decision (waa-last).
+ std::string wr,wa="absent";WaaArm warm;
+ if(!absent("waa-arm"))wa=owned_read("waa-arm",wr)&&waa_parse_arm(wr,warm)?"pending":"invalid";
+ else if(!absent("waa-consumed"))wa="consumed";
+ std::string wi="absent",wt,wc;
+ if(!absent("normal.waa.trial")){
+  if(!read_file(prefix+names[3],wt,1024*1024))wi="template_unreadable";
+  else{bt_strip(wt);wi=waa_inputs(wt,0,wc);if(wi.empty())wi="ok";}
+ }
+ std::string w,wb="none";
+ if(boot!="none"&&owned_read("waa-last",w)){
+  std::string head="mx5dr-waa-v1\nboot_id="+boot+"\nrequested=yes\ncommitted=";
+  size_t r=w.find("\nreason=",head.size()),t=w.find("\ntrial=",head.size());
+  if(!w.compare(0,head.size(),head)&&r!=std::string::npos&&t!=std::string::npos&&t>r){
+   std::string v=w.substr(head.size(),r-head.size())+":"+w.substr(r+8,t-r-8);
+   if(v.size()<=40&&v.find_first_not_of("abcdefghijklmnopqrstuvwxyz_:")==std::string::npos)wb=v;
+  }
+ }
+ out+="waa_arm="+wa+"\nwaa_inputs="+wi+"\nwaa_this_boot="+wb+"\n";
  // Free text last: the owner message for a failed verify.
  out+="verify_message="+reason_text(code)+"\n";
  return printf("%s",out.c_str())<0||fflush(stdout)?2:0;
@@ -681,7 +881,7 @@ int run(int argc,char**argv){
  if(confirm)return argc==2?confirm_persistent():2;
  std::string expected;bool inputs=baseline_clean()&&manifest(expected);
  bool persistent_select=!strcmp(argv[1],"select")&&!absent("persist");
- if(!inputs){if(persistent_select)record_decision(why);return 2;}
+ if(!inputs){if(persistent_select){record_decision(why);waa_expire();}return 2;}
  if(!strcmp(argv[1],"check")){
   std::string id,last;return argc==2&&boot_id(id)&&last_boot_record(last)?0:2;
  }
@@ -695,12 +895,13 @@ int run(int argc,char**argv){
   return 2;
  }
  if(!strcmp(argv[1],"enable"))return argc==2?enable_persistent(expected):2;
+ if(!strcmp(argv[1],"waa-arm"))return argc==2?waa_arm(expected):2;
  if(strcmp(argv[1],"select")||argc!=3)return 2;
  unsigned index;if(!strcmp(argv[2],"/jci/sm/sm.conf"))index=3;else if(!strcmp(argv[2],"/jci/sm/sm_WCP.conf"))index=5;else return 2;
  // An installed persistent manifest selects the product policy; otherwise one-boot.
  if(persistent_select){
   int r=select_persistent(index,expected);
-  if(r)record_decision(why);
+  if(r){record_decision(why);waa_expire();}
   return r;
  }
  std::string arm,id,last,armed;

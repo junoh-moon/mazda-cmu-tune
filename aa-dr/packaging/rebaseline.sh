@@ -172,6 +172,15 @@ child() {
     # enablement: the guard then declines (binding_changed) and the CMU starts
     # stock until this command or menu 1 succeeds. Fail closed throughout.
     stage publish
+    # Optional wireless AA: the candidate and a pending authorization are bound
+    # to the old normal template. Invalidate both (menu 1 prepares it again);
+    # the authorization goes first and durably.
+    rm -f "$BASE/guard/waa-arm"
+    sync
+    if [ -e "$BASE/guard/normal.waa.trial" ] || [ -L "$BASE/guard/normal.waa.trial" ]; then
+        remove_entry "$BASE/guard/normal.waa.trial" || fail 'Cannot invalidate the wireless AA candidate'
+        record_waa no rebaseline || fail 'Cannot record the wireless AA invalidation'
+    fi
     for trial in normal wcp; do
         mv -f "$BASE/guard/$trial.trial.new.$$" "$BASE/guard/$trial.trial"
         mv -f "$BASE/guard/$trial.source.sha256.new.$$" "$BASE/guard/$trial.source.sha256"

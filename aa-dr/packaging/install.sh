@@ -62,6 +62,16 @@ if [ "$MODE" = SHADOW ] || [ "$MODE" = BETA ]; then
     if bt_stock_ok; then BT=1
     else echo 'Phone IMU Bluetooth service not prepared: the stock Bluetooth files differ from the checked ones.'; fi
 fi
+# Optional wireless Android Auto (waa, common.sh): only the persistent BETA
+# product, only a complete checked payload and the pinned stock Bluetooth
+# files. Otherwise it is not prepared (WAA_REASON) and aa-dr installs as before.
+WAA=0
+WAA_REASON=not_persistent_beta
+if [ "$MODE" = BETA ] && [ "$POLICY" = persistent ]; then
+    if ! waa_bundle_ok; then :
+    elif [ "$BT" != 1 ]; then WAA_REASON=stock_bluetooth_differs
+    else WAA=1; fi
+fi
 regular "$HERE/libmx5dr.so"
 regular "$HERE/libmx5dr.so.sha256"
 [ "$(wc -c < "$HERE/libmx5dr.so")" -ge 52 ] || fail 'Truncated ELF header'
@@ -115,6 +125,11 @@ payload_bytes=0
 for name in libmx5dr.so libmx5dr-vimtap.so libmx5dr-ldstap.so mx5dr-collector mx5dr-guard mx5dr-sha256; do
     payload_bytes=$((payload_bytes + $(wc -c < "$HERE/$name")))
 done
+if [ "$WAA" = 1 ]; then
+    for name in libwaa-jciaapa.so waa-daemon ap/ap.sh ap/lib.sh; do
+        payload_bytes=$((payload_bytes + $(wc -c < "$HERE/waa/$name")))
+    done
+fi
 require_trial_space "$payload_bytes"
 prepare_collector_storage
 [ ! -e "$BASE/pending" ] || fail 'Incomplete transaction (an earlier install was interrupted): choose 4, then 1 again'
@@ -172,8 +187,9 @@ if [ "$POLICY" = persistent ]; then
         fi
     fi
 fi
-# No old arm or persistent enablement may survive a partial replacement.
-rm -f "$BASE/guard/arm" "$BASE/guard/persist"
+# No old arm or persistent enablement may survive a partial replacement, and
+# no wireless AA authorization survives any menu 1 (only waa_arm.sh makes one).
+rm -f "$BASE/guard/arm" "$BASE/guard/persist" "$BASE/guard/waa-arm"
 clear_capture_markers
 # Menu 1 returns every owner switch to the v1.0 default: the stable features
 # on (vimchan-off, g3-off and acc-cap-off cleared; the removed diagnostic
@@ -255,6 +271,8 @@ for name in $TARGETS; do
     cp "$TX/$name.before.sha256" "$BASE/guard/${trial%.trial}.source.sha256.new.$$"
     chmod 0600 "$BASE/guard/${trial%.trial}.source.sha256.new.$$"
 done
+# The wireless candidate comes from the same normal template (never WCP).
+if [ "$WAA" = 1 ] && ! stage_waa "$BASE/guard/normal.trial.new.$$"; then WAA=0; fi
 file=$ROOT/usr/bin/autostart
 regular "$file"
 cp -p "$file" "$TX/autostart.before"
@@ -315,6 +333,21 @@ mv -f "$BASE/guard/normal.trial.new.$$" "$BASE/guard/normal.trial"
 mv -f "$BASE/guard/wcp.trial.new.$$" "$BASE/guard/wcp.trial"
 mv -f "$BASE/guard/normal.source.sha256.new.$$" "$BASE/guard/normal.source.sha256"
 mv -f "$BASE/guard/wcp.source.sha256.new.$$" "$BASE/guard/wcp.source.sha256"
+# Optional wireless AA: published with the templates it was built from, or
+# removed with any earlier copy. menu 2 reads guard/waa-prepare.
+if [ "$WAA" = 1 ] && ! publish_waa; then WAA=0; WAA_REASON=publish_failed; fi
+if [ "$WAA" = 1 ]; then
+    record_waa yes ok || fail 'Cannot record the wireless AA preparation'
+    echo 'Wireless AA (optional) prepared, not authorized: nothing changes until a separate wireless trial authorization.'
+else
+    remove_waa 1 || fail 'Cannot remove the old wireless AA files'
+    if [ -e "$HERE/waa" ] || [ -L "$HERE/waa" ]; then
+        record_waa no "$WAA_REASON" || fail 'Cannot record the wireless AA preparation'
+        echo "Wireless AA (optional) not prepared: $WAA_REASON."
+    else
+        remove_entry "$BASE/guard/waa-prepare" || fail 'Cannot remove the old wireless AA record'
+    fi
+fi
 if [ -z "$ROOT" ]; then
     "$BASE/guard/mx5dr-guard" check || fail 'Guard preflight failed; autostart not changed'
 fi

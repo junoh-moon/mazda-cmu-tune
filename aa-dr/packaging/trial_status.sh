@@ -336,6 +336,33 @@ for bt_proc in "$ROOT"/proc/[0-9]*; do
     esac
 done
 echo "bt_fail=$bt_fail bt_config=$bt_config bds_args=$bds_args"
+# Optional wireless AA (waa): menu 1's preparation record, then the guard's own
+# view (inputs as a selection would check them now, the single-use
+# authorization pending/consumed, and this boot's decision); unavailable
+# without the persistent guard status.
+waa_prepared=no
+waa_reason=payload_absent
+waa_record=$BASE/guard/waa-prepare
+if [ -e "$waa_record" ] || [ -L "$waa_record" ]; then
+    waa_prepared=invalid
+    waa_reason=record_invalid
+    if [ -f "$waa_record" ] && [ ! -L "$waa_record" ] && [ "$(wc -c < "$waa_record")" -le 128 ] &&
+       waa_fields=$(awk 'NR==1 && $0!="mx5dr-waa-prepare-v1" {exit 1}
+           NR==2 && /^prepared=(yes|no)$/ {p=substr($0,10)} NR==3 && /^reason=[a-z_]+$/ {r=substr($0,8)}
+           END {if(NR!=3 || p=="" || r=="") exit 1; print p " " r}' "$waa_record" 2>/dev/null); then
+        waa_prepared=${waa_fields% *}
+        waa_reason=${waa_fields#* }
+    fi
+fi
+waa_inputs=unavailable
+waa_arm=unavailable
+waa_this_boot=unavailable
+if [ -n "${guard_status:-}" ]; then
+    waa_inputs=$(guard_status_value waa_inputs); waa_inputs=${waa_inputs:-unavailable}
+    waa_arm=$(guard_status_value waa_arm); waa_arm=${waa_arm:-unavailable}
+    waa_this_boot=$(guard_status_value waa_this_boot); waa_this_boot=${waa_this_boot:-unavailable}
+fi
+echo "waa_prepared=$waa_prepared waa_reason=$waa_reason waa_inputs=$waa_inputs waa_arm=$waa_arm waa_this_boot=$waa_this_boot"
 # Experimental features switched ON for the next CMU start (menus 11, 12):
 # only for a finished installation; the garage carry also needs the heading
 # (g3-off absent), the phone channel its configuration copy.

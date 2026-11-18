@@ -16,7 +16,7 @@ reclaim_stale_lock
 prepare_storage
 mount_rw "$ROOT/jci/sm"
 mount_rw "$ROOT/usr/bin"
-rm -f "$BASE/guard/arm" "$BASE/guard/persist"
+rm -f "$BASE/guard/arm" "$BASE/guard/persist" "$BASE/guard/waa-arm" "$BASE/guard/waa-prepare"
 # The product loaded in this boot keeps running until the reboot (menu 5): ask
 # its worker to stop replacing (it drops to observe-only within a second) so
 # that choosing 4 and then driving does not leave tunnel replacement active.
@@ -46,6 +46,10 @@ done
 # its start, so removing it now changes nothing in this boot; later boots
 # never select a trial (stock bds arguments).
 remove_bt_config || echo 'Warning: cannot remove the Bluetooth configuration copy; menu 6 removes it.'
+# Optional wireless AA: the authorization (above), the candidate and its XML.
+# The payload binaries stay, like the libraries, for a running process's
+# lifetime and diagnosis; menu 6 deletes them.
+remove_waa || echo 'Warning: cannot remove the wireless AA candidate; menu 6 removes it.'
 sync
 file=$ROOT/usr/bin/autostart
 regular "$file"

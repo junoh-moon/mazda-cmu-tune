@@ -11,7 +11,9 @@ BDS_SerialPortList at the radio UART open. Required release step (docs/RELEASING
 Asserts: no crash before the radio open, serial count 8 (7 stock + ours), our
 id 15 appended to the stock ids 5,8,9,10,11,12,14, bds then ends on the normal "no radio"
 path (exit 1). Controls: the stock XML (count 7, no MX5DR), a malformed XML
-(the crash is detected) and 21 entries (count capped at 20).
+(the crash is detected) and 21 entries (count capped at 20). The optional
+wireless AA XML (edit_bds.awk entry=waa: id 16) is checked the same way with
+the normal (non-WCP) arguments, the only ones its candidate uses.
 
 Not covered (needs the parked vehicle): SDP registration, RFCOMM, pairing,
 the PTY and every radio path; qemu ends at the missing /dev/ttymxc3.
@@ -33,6 +35,9 @@ STOCK = Path(os.environ.get('MX5DR_STOCK_ROOT', str(REPO.parent / 'design_inputs
 QEMU = os.environ.get('QEMU_ARM') or ('/tmp/qbin/qemu-arm' if Path('/tmp/qbin/qemu-arm').exists() else shutil.which('qemu-arm'))
 CROSS = os.environ.get('CROSS_COMPILE') or str(REPO / 'tools/m3-toolchain/bin/arm-cortexa9_neon-linux-gnueabi-')
 XML_PATH = '/data_persist/mx5-aa-dr/bt/BdsConfiguration.xml'
+WAA_XML_PATH = '/data_persist/mx5-aa-dr/waa/BdsConfiguration.xml'
+WAA_TOKEN = '/data_persist/mx5-aa-dr/waa/libwaa-jciaapa.so'
+TOKEN = '/data_persist/mx5-aa-dr/libmx5dr.so'
 NEEDED = ['jci/bds/bds', 'jci/bds/BdsConfiguration.xml', 'jci/lib/libjcibds.so', 'bin/busybox', 'jci/sm/sm.conf', 'jci/sm/sm_WCP.conf']
 CP = '''#!/bin/sh
 echo "cp-argv: $*" >> "$MX5_CP_LOG"
@@ -102,8 +107,8 @@ class BdsParseCheck(unittest.TestCase):
                                 capture_output=True, text=True, timeout=60)
         return result
 
-    def generated(self):
-        result = self.awk(False, '-v', 'what=xml', src=STOCK / 'jci/bds/BdsConfiguration.xml')
+    def generated(self, *extra):
+        result = self.awk(False, '-v', 'what=xml', *extra, src=STOCK / 'jci/bds/BdsConfiguration.xml')
         self.assertEqual(result.returncode, 0, result.stderr)
         return result.stdout
 
@@ -147,6 +152,49 @@ class BdsParseCheck(unittest.TestCase):
         self.assertEqual(radio, ['radio_open count=8 ids=5,8,9,10,11,12,14,15'])
         self.assertEqual(rc, 1, strace[-2000:])  # normal "Failed to start BDS" without a radio
         print(f'\nbds parse check: {radio[0]}; exit {rc}')
+
+    def test_waa_xml_is_parsed_without_crash(self):
+        # The exact XML the installer writes for the wireless candidate.
+        xml = self.generated('-v', 'entry=waa')
+        self.assertEqual(xml.count('<serialPort id="16" name="AA Wireless" '), 1)
+        self.assertEqual(''.join(l for l in xml.splitlines(True) if 'name="AA Wireless"' not in l), self.stock_xml)
+        rc, cp, strace, probe = self.run_bds('waa', xml)
+        self.assertIn('probe_loaded', probe)
+        self.assertRegex(cp, r'^cp-argv: -vf \S+/waa\.xml /tmp/BdsConfiguration\.xml\n$')
+        self.assertRegex(strace, r'open\("/tmp/BdsConfiguration\.xml",O_RDONLY\) = [0-9]+')
+        self.assertNotIn('--- SIG', strace)
+        radio = [l for l in probe if l.startswith('radio_open')]
+        self.assertEqual(radio, ['radio_open count=8 ids=5,8,9,10,11,12,14,16'], probe)
+        self.assertEqual(rc, 1, strace[-2000:])
+        print(f'\nbds parse check (waa): {radio[0]}; exit {rc}')
+
+    def test_waa_editors_under_stock_busybox_awk(self):
+        ours = self.generated('-v', 'entry=waa')
+        bb = self.awk(True, '-v', 'what=xml', '-v', 'entry=waa', src=STOCK / 'jci/bds/BdsConfiguration.xml')
+        self.assertEqual((bb.returncode, bb.stdout), (0, ours))
+        twice = self.work / 'waa-twice.xml'
+        twice.write_text(ours)
+        self.assertNotEqual(self.awk(True, '-v', 'what=xml', '-v', 'entry=waa', src=twice).returncode, 0)
+        # The candidate's two edits on the stock normal file, step by step.
+        def service(busybox, src, *args):
+            cmd = ([QEMU, '-L', str(STOCK), str(STOCK / 'bin/busybox'), 'awk'] if busybox else ['awk'])
+            return subprocess.run(cmd + list(args) + ['-f', str(REPO / 'packaging/edit_service.awk'), str(src)],
+                                  capture_output=True, text=True, timeout=60)
+        src = self.work / 'chain-0.conf'
+        src.write_text((STOCK / 'jci/sm/sm.conf').read_text())
+        steps = [(service, ['-v', 'action=add', '-v', 'token=' + TOKEN]),
+                 (service, ['-v', 'action=add', '-v', 'token=' + WAA_TOKEN]),
+                 (None, ['-v', 'what=args', '-v', 'action=add', '-v', 'xml=' + WAA_XML_PATH])]
+        for k, (tool, args) in enumerate(steps, start=1):
+            run = (lambda bb: tool(bb, src, *args)) if tool else (lambda bb: self.awk(bb, *args, src=src))
+            host, bb = run(False), run(True)
+            self.assertEqual(host.returncode, 0, host.stderr)
+            self.assertEqual((bb.returncode, bb.stdout), (0, host.stdout), k)
+            src = self.work / f'chain-{k}.conf'
+            src.write_text(host.stdout)
+        out = src.read_text()
+        self.assertIn(f'env_value="{WAA_TOKEN}:{TOKEN}"', out)
+        self.assertIn(f'args="-interface dbus -configFilePath {WAA_XML_PATH}"', out)
 
     def test_stock_inputs_are_the_pinned_ones(self):
         # The installer prepares the service only for these exact files.

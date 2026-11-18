@@ -10,6 +10,16 @@
 #   a missing or repeated block, a used id 15, our name or UUID already
 #   present, duplicate ids, 20 or more serialPort entries already (bds keeps
 #   at most 20), or a serialPort line without the stock attribute set.
+# what=xml entry=waa: the same input, refusals and one added line, but the
+#   optional wireless Android Auto service of waa/daemon/service.h instead:
+#   <serialPort id="16" name="AA Wireless" noOfInstances="1" critical="false"
+#    enabled="true" uuidServer=<AA wireless UUID> uuidClient=<private UUID>
+#    writeDelay="3"/>
+#   uuidClient is a fixed private random UUID (2AC15DBD-01BE-4334-A0F4-
+#   6B0ED3456B43, generated once for this entry and matching no known
+#   service): the stack uses it as its outgoing search pattern, and the CMU
+#   must not search phones for the AA UUID. Also refuses a used id 16, the
+#   name "AA Wireless" or either UUID already present.
 # what=args action=add|remove xml=<path>: input is a Service Manager
 #   configuration. Only the args value of the single process service "bds"
 #   (path /jci/bds/bds) changes: add appends " -configFilePath <path>" to the
@@ -29,12 +39,15 @@ function count_attr(tag,key, n,t) {
 { line[++n]=$0; if (index($0,"\r")) die("CRLF configuration unsupported") }
 END {
     if (bad) exit 2
+    if (what=="xml" && entry!="" && entry!="waa") die("bad entry")
     if (what=="xml") xml_edit()
     else if (what=="args") args_edit()
     else die("bad what")
 }
-function xml_edit(   i,op,cl,serial,ids,id,name,el,indent,uuid,entry,tag) {
+function xml_edit(   i,op,cl,serial,ids,id,name,el,indent,uuid,waa_server,waa_client,add,tag) {
     uuid="FAE5777963AA4424BF7166CE5951B0BE"
+    waa_server="4DE17A0052CB11E6BDF40800200C9A66"
+    waa_client="2AC15DBD01BE4334A0F46B0ED3456B43"
     op=0; cl=0
     for (i=1;i<=n;i++) {
         if (line[i] ~ /^[ \t]*<serviceConfiguration>[ \t]*$/) { if (op) die("repeated serviceConfiguration"); op=i }
@@ -42,6 +55,10 @@ function xml_edit(   i,op,cl,serial,ids,id,name,el,indent,uuid,entry,tag) {
         else if (index(line[i],"serviceConfiguration")) die("unexpected serviceConfiguration text")
         if (index(toupper(line[i]),uuid)) die("phone IMU UUID already present")
         if (index(line[i],"MX5DR")) die("MX5DR text already present")
+        if (entry=="waa") {
+            if (index(toupper(line[i]),waa_server) || index(toupper(line[i]),waa_client)) die("wireless AA UUID already present")
+            if (index(line[i],"AA Wireless")) die("wireless AA name already present")
+        }
     }
     if (!op || !cl || cl<=op+1) die("missing serviceConfiguration block")
     serial=0; indent=""
@@ -65,10 +82,14 @@ function xml_edit(   i,op,cl,serial,ids,id,name,el,indent,uuid,entry,tag) {
         }
     }
     if (15 in ids) die("service id 15 already used")
+    if (entry=="waa" && (16 in ids)) die("service id 16 already used")
     if (!serial) die("no stock serialPort entry")
     if (serial>=20) die("serialPort limit reached")
-    entry=indent "<serialPort id=\"15\" name=\"MX5DR IMU\" noOfInstances=\"1\" critical=\"false\" enabled=\"true\" uuidServer=\"" uuid "\" uuidClient=\"" uuid "\" writeDelay=\"3\"/>"
-    for (i=1;i<=n;i++) { if (i==cl) print entry; print line[i] }
+    if (entry=="waa")
+        add=indent "<serialPort id=\"16\" name=\"AA Wireless\" noOfInstances=\"1\" critical=\"false\" enabled=\"true\" uuidServer=\"" waa_server "\" uuidClient=\"" waa_client "\" writeDelay=\"3\"/>"
+    else
+        add=indent "<serialPort id=\"15\" name=\"MX5DR IMU\" noOfInstances=\"1\" critical=\"false\" enabled=\"true\" uuidServer=\"" uuid "\" uuidClient=\"" uuid "\" writeDelay=\"3\"/>"
+    for (i=1;i<=n;i++) { if (i==cl) print add; print line[i] }
 }
 function args_edit(   i,found,tag,args,want,suffix,start,len,before,after) {
     if (action!="add" && action!="remove") die("bad action")

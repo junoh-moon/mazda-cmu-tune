@@ -15,6 +15,8 @@ TAP_TOKEN=/data_persist/mx5-aa-dr/libmx5dr-vimtap.so
 LDS_TOKEN=/data_persist/mx5-aa-dr/libmx5dr-ldstap.so
 BT_XML=/data_persist/mx5-aa-dr/bt/BdsConfiguration.xml
 BT_ARG=" -configFilePath $BT_XML"
+WAA_TOKEN=/data_persist/mx5-aa-dr/waa/libwaa-jciaapa.so
+WAA_XML=/data_persist/mx5-aa-dr/waa/BdsConfiguration.xml
 LOCK=$ROOT/data_persist/.mx5dr-install-lock
 MOUNT_LOCK=$ROOT/tmp/.mx5dr-mount.lock
 MOUNT_LOCKED=0
@@ -129,7 +131,8 @@ cleanup() {
             "$BASE"/*.new.$$ "$BASE/guard"/*.new.$$ "$BASE/tools"/*.new.$$ \
             "$ROOT/jci/sm"/*.mx5dr-remove.$$.tap.$$ "$BASE/guard"/*.new.$$.tap.$$ \
             "$ROOT/jci/sm"/*.mx5dr-remove.$$.lds.$$ "$BASE/guard"/*.new.$$.lds.$$ \
-            "$BASE/guard"/*.new.$$.bt.$$ "$ROOT/jci/sm"/*.mx5dr-remove.$$.bt.$$ "$BASE/bt"/*.new.$$; do
+            "$BASE/guard"/*.new.$$.bt.$$ "$ROOT/jci/sm"/*.mx5dr-remove.$$.bt.$$ "$BASE/bt"/*.new.$$ \
+            "$BASE/waa"/*.new.$$ "$BASE/waa/ap"/*.new.$$; do
             [ ! -f "$staged" ] || rm -f "$staged" || rc=1
         done
         rm -f "$LOCK/pid" || rc=1
@@ -575,6 +578,134 @@ remove_bt_config() {
     [ -d "$BASE/bt" ] || return 0
     rm -f "$BASE/bt/BdsConfiguration.xml" "$BASE/bt/BdsConfiguration.xml.sha256" || return 1
     rmdir "$BASE/bt" 2>/dev/null || :
+}
+# Optional wireless Android Auto (waa), unit 2 of the parked trial: the payload
+# is opaque here. Prepared only by menu 1 of the persistent BETA product, only
+# from a complete bundle folder waa/ whose payload.sha256 lists exactly these
+# four files in this order (byte caps as in the guard). Nothing here ever
+# fails or changes the aa-dr installation; WAA_REASON says why not prepared.
+# The guard selects the candidate only after a separate waa-arm (waa_arm.sh).
+WAA_FILES='libwaa-jciaapa.so:2097152 waa-daemon:2097152 ap/ap.sh:262144 ap/lib.sh:262144'
+WAA_REASON=''
+waa_bundle_ok() {
+    WAA_REASON=payload_absent
+    [ -e "$HERE/waa" ] || [ -L "$HERE/waa" ] || return 1
+    WAA_REASON=payload_invalid
+    [ -d "$HERE/waa" ] && [ ! -L "$HERE/waa" ] && [ -d "$HERE/waa/ap" ] && [ ! -L "$HERE/waa/ap" ] || return 1
+    waa_manifest=$HERE/waa/payload.sha256
+    [ -f "$waa_manifest" ] && [ ! -L "$waa_manifest" ] || return 1
+    [ "$(wc -c < "$waa_manifest")" -le 1024 ] && [ "$(wc -l < "$waa_manifest")" -eq 4 ] || return 1
+    waa_names=$(awk 'length($0)>66 && substr($0,65,2)=="  " && substr($0,1,64) !~ /[^0-9a-f]/ {print substr($0,67); next}
+        {print "!"}' "$waa_manifest") || return 1
+    [ "$waa_names" = "$(printf 'libwaa-jciaapa.so\nwaa-daemon\nap/ap.sh\nap/lib.sh')" ] || return 1
+    for waa_entry in $WAA_FILES; do
+        waa_name=${waa_entry%:*}
+        waa_file=$HERE/waa/$waa_name
+        [ -f "$waa_file" ] && [ ! -L "$waa_file" ] || return 1
+        [ "$(wc -c < "$waa_file")" -le "${waa_entry#*:}" ] || return 1
+        waa_want=$(awk -v n="$waa_name" 'substr($0,67)==n {print substr($0,1,64)}' "$waa_manifest") || return 1
+        waa_have=$(hash "$waa_file") || return 1
+        [ -n "$waa_want" ] && [ "$waa_have" = "$waa_want" ] || return 1
+    done
+}
+# Stages the payload (root-only), the waa Bluetooth XML (stock plus exactly one
+# service-16 line) and the NORMAL-only candidate built from the freshly
+# generated normal template $1: the canonical result (the template without the
+# IMU argument, as the guard stages it with the IMU off) plus exactly two
+# differences, proven by undoing them. Returns 1 with WAA_REASON.
+stage_waa() {
+    WAA_REASON=stock_has_waa
+    for waa_conf in "$ROOT/jci/sm/sm.conf" "$ROOT/jci/sm/sm_WCP.conf"; do
+        ! grep -F '/data_persist/mx5-aa-dr/waa/' "$waa_conf" >/dev/null || return 1
+    done
+    WAA_REASON=stage_failed
+    for waa_dir in "$BASE/waa" "$BASE/waa/ap"; do
+        [ ! -L "$waa_dir" ] || return 1
+        mkdir -p "$waa_dir" && chmod 0700 "$waa_dir" || return 1
+        if [ -z "$ROOT" ]; then chown 0 "$waa_dir" || return 1; fi
+    done
+    for waa_entry in $WAA_FILES payload.sha256:0; do
+        waa_name=${waa_entry%:*}
+        waa_new=$BASE/waa/$waa_name.new.$$
+        case "$waa_name" in waa-daemon|ap/ap.sh) waa_mode=0700;; *) waa_mode=0600;; esac
+        cp "$HERE/waa/$waa_name" "$waa_new" && chmod "$waa_mode" "$waa_new" || return 1
+        if [ -z "$ROOT" ]; then chown 0 "$waa_new" || return 1; fi
+        cmp -s "$HERE/waa/$waa_name" "$waa_new" || return 1
+    done
+    WAA_REASON=xml_failed
+    waa_xml_new=$BASE/waa/BdsConfiguration.xml.new.$$
+    waa_stock=$ROOT/jci/bds/BdsConfiguration.xml
+    awk -v what=xml -v entry=waa -f "$HERE/edit_bds.awk" "$waa_stock" > "$waa_xml_new" || return 1
+    [ "$(wc -l < "$waa_xml_new")" -eq $(($(wc -l < "$waa_stock") + 1)) ] || return 1
+    [ "$(grep -c -F 'name="AA Wireless"' "$waa_xml_new")" = 1 ] || return 1
+    grep -v -F 'name="AA Wireless"' "$waa_xml_new" | cmp -s - "$waa_stock" || return 1
+    hash "$waa_xml_new" > "$BASE/waa/BdsConfiguration.xml.sha256.new.$$" || return 1
+    chmod 0600 "$waa_xml_new" "$BASE/waa/BdsConfiguration.xml.sha256.new.$$" || return 1
+    if [ -z "$ROOT" ]; then chown 0 "$waa_xml_new" "$BASE/waa/BdsConfiguration.xml.sha256.new.$$" || return 1; fi
+    WAA_REASON=candidate_failed
+    waa_canonical=$BASE/guard/waa-canonical.new.$$
+    waa_preload=$BASE/guard/waa-preload.new.$$
+    waa_undo=$BASE/guard/waa-undo.new.$$
+    waa_back=$BASE/guard/waa-back.new.$$
+    waa_cand=$BASE/guard/normal.waa.trial.new.$$
+    if grep -F -- "$BT_ARG" "$1" >/dev/null; then
+        awk -v what=args -v action=remove -v xml="$BT_XML" -f "$HERE/edit_bds.awk" "$1" > "$waa_canonical" || return 1
+    else
+        cp "$1" "$waa_canonical" || return 1
+    fi
+    ! grep -F '/data_persist/mx5-aa-dr/waa/' "$waa_canonical" >/dev/null || return 1
+    awk -v action=add -v token="$WAA_TOKEN" -f "$HERE/edit_service.awk" "$waa_canonical" > "$waa_preload" || return 1
+    awk -v what=args -v action=add -v xml="$WAA_XML" -f "$HERE/edit_bds.awk" "$waa_preload" > "$waa_cand" || return 1
+    # The two differences, where they belong: the shim before our preload in
+    # jciAAPA, the waa XML on the stock normal bds arguments.
+    [ "$(grep -c -F "env_value=\"$WAA_TOKEN:$TOKEN" "$waa_cand")" = 1 ] || return 1
+    [ "$(grep -c -F "args=\"-interface dbus -configFilePath $WAA_XML\"" "$waa_cand")" = 1 ] || return 1
+    # Undoing exactly those two gives the canonical bytes back, and the
+    # canonical bytes plus the IMU argument (if any) give the template.
+    awk -v action=remove -v token="$WAA_TOKEN" -f "$HERE/edit_service.awk" "$waa_cand" > "$waa_undo" || return 1
+    awk -v what=args -v action=remove -v xml="$WAA_XML" -f "$HERE/edit_bds.awk" "$waa_undo" > "$waa_back" || return 1
+    cmp -s "$waa_back" "$waa_canonical" || return 1
+    if grep -F -- "$BT_ARG" "$1" >/dev/null; then
+        awk -v what=args -v action=add -v xml="$BT_XML" -f "$HERE/edit_bds.awk" "$waa_canonical" > "$waa_back" || return 1
+        cmp -s "$waa_back" "$1" || return 1
+    fi
+    rm -f "$waa_canonical" "$waa_preload" "$waa_undo" "$waa_back" || return 1
+    chmod 0600 "$waa_cand" || return 1
+}
+# Publishes what stage_waa staged; the candidate last (its presence is what
+# a later waa-arm checks). Returns 1 on failure.
+publish_waa() {
+    for waa_name in libwaa-jciaapa.so waa-daemon ap/ap.sh ap/lib.sh payload.sha256 \
+        BdsConfiguration.xml BdsConfiguration.xml.sha256; do
+        mv -f "$BASE/waa/$waa_name.new.$$" "$BASE/waa/$waa_name" || return 1
+    done
+    mv -f "$BASE/guard/normal.waa.trial.new.$$" "$BASE/guard/normal.waa.trial" || return 1
+}
+# Removes the candidate, the XML and (all=1) the payload. Never follows a
+# symlink: a link of a waa directory name is removed itself. Returns 1 on failure.
+remove_waa() {
+    remove_entry "$BASE/guard/normal.waa.trial" || return 1
+    if [ -L "$BASE/waa" ]; then rm -f "$BASE/waa" || return 1; return 0; fi
+    [ -d "$BASE/waa" ] || return 0
+    for waa_name in BdsConfiguration.xml BdsConfiguration.xml.sha256; do
+        remove_entry "$BASE/waa/$waa_name" || return 1
+    done
+    [ "${1:-0}" = 1 ] || return 0
+    for waa_name in libwaa-jciaapa.so waa-daemon payload.sha256; do
+        remove_entry "$BASE/waa/$waa_name" || return 1
+    done
+    if [ -L "$BASE/waa/ap" ]; then rm -f "$BASE/waa/ap" || return 1
+    elif [ -d "$BASE/waa/ap" ]; then
+        remove_entry "$BASE/waa/ap/ap.sh" && remove_entry "$BASE/waa/ap/lib.sh" || return 1
+        rmdir "$BASE/waa/ap" 2>/dev/null || :
+    fi
+    rmdir "$BASE/waa" 2>/dev/null || :
+}
+# guard/waa-prepare: menu 1's result for menu 2 (prepared yes/no, reason).
+record_waa() {
+    printf 'mx5dr-waa-prepare-v1\nprepared=%s\nreason=%s\n' "$1" "$2" > "$BASE/guard/waa-prepare.new.$$" &&
+        chmod 0600 "$BASE/guard/waa-prepare.new.$$" &&
+        mv -f "$BASE/guard/waa-prepare.new.$$" "$BASE/guard/waa-prepare"
 }
 verify_firmware() {
     regular "$ROOT/jci/version.ini"

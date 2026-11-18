@@ -8,7 +8,7 @@
 #include <string.h>
 #include <unistd.h>
 
-/* Sample only at session boundaries. The CMU has two cores; bound output on
+/* The CMU has two cores; bound output on
    development hosts. Linux's aggregate row still includes every online CPU. */
 typedef unsigned long long ticks;
 struct cpu {
@@ -37,7 +37,32 @@ static FILE *proc_file(const char *name)
     return fopen(path, "r");
 }
 
-static void host_sample(const char *transport, int begin, struct snapshot *snap)
+/* Validate each of the three kernel kB fields separately. */
+long available_kib(void)
+{
+    FILE *fp = proc_file("meminfo");
+    if (!fp)
+        return -1;
+    long free_kib = -1, buffers = -1, cached = -1, value;
+    char line[128], key[32], unit[8];
+    while (fgets(line, sizeof line, fp)) {
+        if (sscanf(line, "%31s %ld %7s", key, &value, unit) != 3 || strcmp(unit, "kB"))
+            continue;
+        if (!strcmp(key, "MemFree:"))
+            free_kib = value;
+        else if (!strcmp(key, "Buffers:"))
+            buffers = value;
+        else if (!strcmp(key, "Cached:"))
+            cached = value;
+    }
+    fclose(fp);
+    if (free_kib < 0 || buffers < 0 || cached < 0 || free_kib > LONG_MAX - buffers ||
+        free_kib + buffers > LONG_MAX - cached)
+        return -1;
+    return free_kib + buffers + cached;
+}
+
+static void host_sample(const char *transport, const char *point, struct snapshot *snap)
 {
     char line[256], load[3][24] = {"?", "?", "?"};
     FILE *fp = proc_file("loadavg");
@@ -46,22 +71,9 @@ static void host_sample(const char *transport, int begin, struct snapshot *snap)
             (void)sscanf(line, "%23s %23s %23s", load[0], load[1], load[2]);
         fclose(fp);
     }
-    long memory = 0, value;
-    unsigned seen = 0;
-    fp = proc_file("meminfo");
-    if (fp) {
-        while (fgets(line, sizeof line, fp))
-            if (sscanf(line, "MemFree: %ld", &value) == 1 ||
-                sscanf(line, "Buffers: %ld", &value) == 1 ||
-                sscanf(line, "Cached: %ld", &value) == 1) {
-                memory += value;
-                seen++;
-            }
-        fclose(fp);
-    }
     note("resources transport=%s sample=%s load=%s,%s,%s free_buf_cache_kib=%ld "
          "hz=%ld",
-         transport, begin ? "active" : "end", load[0], load[1], load[2], seen == 3 ? memory : -1L,
+         transport, point, load[0], load[1], load[2], available_kib(),
          sysconf(_SC_CLK_TCK));
     fp = proc_file("stat");
     if (!fp)
@@ -78,7 +90,140 @@ static void host_sample(const char *transport, int begin, struct snapshot *snap)
     fclose(fp);
 }
 
-static void task_sample(struct snapshot *snap)
+static long long wlan_counter(const char *name)
+{
+    char path[PATH_MAX];
+    if (snprintf(path, sizeof path, "%s/statistics/%s",
+                 setting("WAA_WLAN_SYS", "/sys/class/net/wlan0"), name) >= (int)sizeof path)
+        return -1;
+    FILE *fp = fopen(path, "r");
+    if (!fp)
+        return -1;
+    long long value;
+    int ok = fscanf(fp, "%lld", &value) == 1 && value >= 0;
+    fclose(fp);
+    return ok ? value : -1;
+}
+
+static void network_sample(const char *transport)
+{
+    note("wlan transport=%s rx_bytes=%lld rx_packets=%lld rx_drops=%lld "
+         "tx_bytes=%lld tx_packets=%lld tx_drops=%lld", transport,
+         wlan_counter("rx_bytes"), wlan_counter("rx_packets"), wlan_counter("rx_dropped"),
+         wlan_counter("tx_bytes"), wlan_counter("tx_packets"), wlan_counter("tx_dropped"));
+
+    long long in = -1, out = -1, retrans = -1;
+    FILE *fp = proc_file("net/snmp");
+    if (fp) {
+        char header[2048], values[2048];
+        while (fgets(header, sizeof header, fp)) {
+            if (strncmp(header, "Tcp: ", 5))
+                continue;
+            if (!fgets(values, sizeof values, fp) || strncmp(values, "Tcp: ", 5))
+                break;
+            char *keys, *vals;
+            char *key = strtok_r(header + 5, " \t\n", &keys);
+            char *val = strtok_r(values + 5, " \t\n", &vals);
+            while (key && val) {
+                char *end;
+                long long v = strtoll(val, &end, 10);
+                if (*end || v < 0)
+                    v = -1;
+                if (!strcmp(key, "InSegs"))
+                    in = v;
+                else if (!strcmp(key, "OutSegs"))
+                    out = v;
+                else if (!strcmp(key, "RetransSegs"))
+                    retrans = v;
+                key = strtok_r(NULL, " \t\n", &keys);
+                val = strtok_r(NULL, " \t\n", &vals);
+            }
+            break;
+        }
+        fclose(fp);
+    }
+    note("tcp transport=%s in_segs=%lld out_segs=%lld retrans_segs=%lld", transport, in, out, retrans);
+}
+
+static void irq_sample(const char *transport)
+{
+    FILE *fp = proc_file("interrupts");
+    if (!fp)
+        return;
+    char line[1024];
+    unsigned cpus = 0;
+    if (fgets(line, sizeof line, fp)) {
+        const char *p = line;
+        while ((p = strstr(p, "CPU"))) {
+            cpus++;
+            p += 3;
+        }
+    }
+    while (cpus && fgets(line, sizeof line, fp)) {
+        unsigned irq;
+        int offset = 0;
+        if (sscanf(line, " %u:%n", &irq, &offset) != 1 || !offset)
+            continue;
+        char *p = line + offset;
+        ticks count = 0;
+        unsigned i;
+        for (i = 0; i < cpus; i++) {
+            char *end;
+            ticks v = strtoull(p, &end, 10);
+            if (end == p)
+                break;
+            count += v;
+            p = end;
+        }
+        p += strspn(p, " \t");
+        p[strcspn(p, "\n")] = 0;
+        if (i == cpus && (strcasestr(p, "wl12") || strcasestr(p, "wlcore") ||
+            strcasestr(p, "sdio") || strcasestr(p, "sdhc") || strcasestr(p, "mmc") ||
+            strcasestr(p, "usb") || strcasestr(p, "ehci") || strcasestr(p, "ci_hdrc") ||
+            strcasestr(p, "ohci")))
+            note("irq transport=%s irq=%u count=%llu name=%s", transport, irq, count, p);
+    }
+    fclose(fp);
+}
+
+/* The VM and sm.conf show this launcher owns the BLM. Children inherit its
+   environment, and every other JCI service can have the same executable. */
+static int aapa_launcher(long pid)
+{
+    char leaf[48], argv[512];
+    snprintf(leaf, sizeof leaf, "%ld/cmdline", pid);
+    FILE *fp = proc_file(leaf);
+    if (!fp)
+        return 0;
+    size_t n = fread(argv, 1, sizeof argv, fp);
+    fclose(fp);
+    const char *nul = memchr(argv, 0, n);
+    if (!nul)
+        return 0;
+    const char *base = strrchr(argv, '/');
+    static const char args[] = "-l\0jciAAPA\0/jci/aapa/blmjciaapa.so";
+    return !strcmp(base ? base + 1 : argv, "sm_svclauncher") &&
+           (size_t)(argv + n - (nul + 1)) >= sizeof args &&
+           !memcmp(nul + 1, args, sizeof args);
+}
+
+static void task_memory(const char *transport, const char *comm, long pid)
+{
+    char leaf[48], line[128];
+    long rss = -1, hwm = -1;
+    snprintf(leaf, sizeof leaf, "%ld/status", pid);
+    FILE *fp = proc_file(leaf);
+    if (fp) {
+        while (fgets(line, sizeof line, fp)) {
+            (void)sscanf(line, "VmRSS: %ld", &rss);
+            (void)sscanf(line, "VmHWM: %ld", &hwm);
+        }
+        fclose(fp);
+    }
+    note("memory transport=%s comm=%s pid=%ld rss_kib=%ld hwm_kib=%ld", transport, comm, pid, rss, hwm);
+}
+
+static void task_sample(const char *transport, struct snapshot *snap)
 {
     DIR *dir = opendir(setting("WAA_PROC", "/proc"));
     if (!dir)
@@ -100,8 +245,16 @@ static void task_sample(struct snapshot *snap)
             continue;
         comm++;
         *end = 0;
-        if (pid != getpid() && strcmp(comm, "aap_service") && strcmp(comm, "hostapd") &&
-            !strstr(comm, "wl12") && !strstr(comm, "sdio") && strncmp(comm, "ksoftirqd/", 10))
+        if (pid == getpid())
+            comm = "waa-daemon";
+        else if (!strcmp(comm, "L_jciAAPA") || !strcmp(comm, "sm_svclauncher") || !strcmp(comm, "jciAAPA")) {
+            if (!aapa_launcher(pid))
+                continue;
+            comm = "jciAAPA";
+        }
+        if (pid == getpid() || !strcmp(comm, "jciAAPA") || !strcmp(comm, "aap_service") || !strcmp(comm, "hostapd"))
+            task_memory(transport, comm, pid);
+        else if (!strstr(comm, "wl12") && !strstr(comm, "sdio") && strncmp(comm, "ksoftirqd/", 10))
             continue;
         struct task *t = &snap->task[snap->tasks];
         char *save = NULL, *token = strtok_r(end + 1, " ", &save);
@@ -121,22 +274,23 @@ static void task_sample(struct snapshot *snap)
     closedir(dir);
 }
 
-void resource_sample(const char *transport, int begin)
+void resource_sample(const char *transport, enum sample_point point)
 {
-    struct snapshot now;
-    memset(&now, 0, sizeof now);
     struct snapshot *start = !strcmp(transport, "wired") ? &wired : &wireless;
-    now.time = wpp_now_ms();
-    host_sample(transport, begin, &now);
-    task_sample(&now);
-    if (begin) {
+    struct snapshot now = { .time = wpp_now_ms() };
+    host_sample(transport, point == SAMPLE_ACTIVE ? "active" : point == SAMPLE_END ? "end" : "minute", &now);
+    network_sample(transport);
+    irq_sample(transport);
+    task_sample(transport, &now);
+    if (point == SAMPLE_ACTIVE) {
         *start = now;
         return;
     }
     for (unsigned i = 0; i < now.cpus && i < start->cpus; i++) {
         if (strcmp(now.cpu[i].name, start->cpu[i].name))
             continue;
-        ticks *t = now.cpu[i].ticks;
+        ticks t[8];
+        memcpy(t, now.cpu[i].ticks, sizeof t);
         int valid = 1;
         for (unsigned j = 0; j < 8; j++) {
             if (t[j] < start->cpu[i].ticks[j])
@@ -158,4 +312,5 @@ void resource_sample(const char *transport, int begin)
                 break;
             }
         }
+    *start = now;
 }

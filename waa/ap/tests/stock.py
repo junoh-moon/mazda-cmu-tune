@@ -56,6 +56,20 @@ with tempfile.TemporaryDirectory(prefix="waa-ash-") as tmp:
     assert (d / "kind").read_text() == "managed"
     assert not list((d / "ap").glob("*.child"))
 
+    guard = d / "bin/guard"
+    guard.write_text(
+        '#!/bin/sh\n'
+        'read -r dhcp born < "$WAA_AP_RUN/dhcp.child" || exit 1\n'
+        '[ "$#" = 6 ] && [ "$1" = --ap-guard ] && [ "$2" = "$WAA_AP_RUN" ] && '
+        '[ "$3" = :1.22 ] && [ "$4" = 02:10:20:30:40:50 ] && [ "$5" = 2437 ] && '
+        '[ "$6" = "$dhcp" ] && kill -0 "$dhcp" && exit 17\nexit 1\n'
+    )
+    guard.chmod(0o755)
+    env["WAA_GUARD"] = str(guard)
+    r = up()
+    assert r.returncode == 17 and "session resources released" in r.stderr, r
+    assert not (d / "address").exists() and not (d / "rules").read_text()
+    del env["WAA_GUARD"]
     (d / "result").write_text("-9997")
     r = up()
     assert r.returncode == 1 and r.stderr.count("adapter unavailable") == 1, r
@@ -67,4 +81,17 @@ with tempfile.TemporaryDirectory(prefix="waa-ash-") as tmp:
     r = up()
     assert r.returncode == 1 and r.stderr.count("restore still incomplete") == 1, r
     assert before == (d / "calls").read_text()
+
+    (d / "result").write_text("0")
+    for marker in ("start_wifi_ready", "start_network_ready"):
+        (d / "var" / marker).touch()
+    (d / "bin/sleep").unlink()
+    env["WAA_PROC"] = tmp
+    (d / "meminfo").write_text("MemFree: 153597 kB\nCached: 1 kB\nBuffers: 1 kB\n")
+    # A concurrent free-memory change during the stock boot grace is visible
+    # at the radio decision. Force a quick exit if the guard is missing.
+    (d / "fail-hostapd").touch()
+    r = up()
+    assert r.returncode and "memory" in r.stderr and "153599" in r.stderr, r
+    assert "ip addr add" not in (d / "calls").read_text()[len(before):]
 print("PASS stock ash up/status/down, private bus, owned rules, children and no-adapter refusals")

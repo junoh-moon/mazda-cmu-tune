@@ -80,8 +80,8 @@ static int atomic_file(const char *name, const char *data)
 int save_record(const struct record *r)
 {
     char text[240];
-    snprintf(text, sizeof text, "%s %u %u %ld %llu %s %u\n", r->boot, r->failures, r->stopped,
-             r->pid, r->born, r->reason, r->signal_seen);
+    snprintf(text, sizeof text, "%s %u %u %ld %llu %s %u %u\n", r->boot, r->failures, r->stopped,
+             r->pid, r->born, r->reason, r->signal_seen, r->radio);
     return atomic_file("state", text);
 }
 
@@ -113,7 +113,7 @@ int storage_open(struct record *r)
     int lock = open("lock", O_WRONLY | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600);
     if (lock < 0 || flock(lock, LOCK_EX | LOCK_NB))
         return -1;
-    char boot[40], text[256], extra;
+    char boot[40], text[256];
     if (read_text("/proc/sys/kernel/random/boot_id", boot, sizeof boot) < 0)
         return -1;
     boot[strcspn(boot, "\n")] = 0;
@@ -127,12 +127,19 @@ int storage_open(struct record *r)
         int fields = n > 0 ? sscanf(text, "%39s %u %u %ld %llu %79s%n", r->boot, &r->failures,
                                     &r->stopped, &r->pid, &r->born, r->reason, &end)
                            : 0;
-        /* Round four had six fields. Only a complete record is reusable. */
-        if (fields == 6 && text[n - 1] == '\n' && strlen(text) == (size_t)n &&
+        /* Older records omit the signal bit, the radio budget, or both. */
+        if (fields == 6) {
+            int consumed = 0;
+            (void)sscanf(text + end, " %u%n", &r->signal_seen, &consumed);
+            end += consumed;
+            consumed = 0;
+            (void)sscanf(text + end, " %u%n", &r->radio, &consumed);
+            end += consumed;
+        }
+        if (fields == 6 && !strcmp(text + end, "\n") && strlen(text) == (size_t)n &&
             strlen(r->boot) == 36 && r->failures <= FAILURE_LIMIT && r->stopped <= 1 &&
-            r->pid >= 0 && (!!r->pid == !!r->born) &&
-            (!strcmp(text + end, "\n") ||
-             (sscanf(text + end, " %u %c", &r->signal_seen, &extra) == 1 && r->signal_seen <= 1))) {
+            r->pid >= 0 && (!!r->pid == !!r->born) && r->signal_seen <= 1 &&
+            r->radio <= AP_RETRY_USED) {
             if (!strcmp(boot, r->boot))
                 return 0;
         } else {

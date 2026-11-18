@@ -113,7 +113,8 @@ static int beacon(int fd, const char *mac, const char *freq, int *stations)
     char end;
     if (sta && sscanf(sta, "\nnum_sta[0]=%d%c", &count, &end) == 2 && end == '\n' && count >= 0 &&
         count != *stations) {
-        fprintf(stderr, "waa-ap: stations=%d\n", count);
+        const char *change = *stations < 0 ? "baseline" : count > *stations ? "join" : "leave";
+        fprintf(stderr, "waa-ap: stations=%d change=%s\n", count, change);
         *stations = count;
     }
     snprintf(wanted, sizeof wanted, "\nbssid[0]=%s\n", mac);

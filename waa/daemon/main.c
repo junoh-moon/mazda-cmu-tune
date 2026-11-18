@@ -15,7 +15,10 @@
 #include <unistd.h>
 
 enum phase { IDLE, WAIT_AP, WAIT_ARM, WRITE_START, OFFERED };
-enum { QUERY_MS = 5000, HOLD_AFTER_MS = 1000, FIRST_BUDGET_MS = WPP_PHONE_FIRST_MSG_TIMEOUT_MS - 1000 };
+enum { QUERY_MS = 5000, SAMPLE_MS = 60000, HOLD_AFTER_MS = 1000, FIRST_BUDGET_MS = WPP_PHONE_FIRST_MSG_TIMEOUT_MS - 1000 };
+/* VM report R1/R3: wired minimum 429 MiB, wireless estimate +4–6 MiB.
+   Leave room for stock services before admission and during projection. */
+enum { ADMIT_KIB = 150 * 1024, END_KIB = 100 * 1024 };
 static struct {
     struct record record;
     struct wpp_hu hu;
@@ -27,7 +30,7 @@ static struct {
     int from_signal, writing_hold, start_started;
     size_t start_left;
     uint32_t prior_rx[WPP_TYPE_COUNT];
-    int64_t held, offered_at, retry_arm;
+    int64_t held, offered_at, retry_arm, next_wireless, next_wired;
     unsigned device, freq;
     unsigned long cmd_seq, ended;
     int64_t seen, end_warn, first_deadline, arm_until, starting, next_lapse;
@@ -154,7 +157,7 @@ static void finish(const char *reason, int failed)
 {
     int offered = d.phase == OFFERED;
     if (d.active)
-        resource_sample("wireless", 0);
+        resource_sample("wireless", SAMPLE_END);
     if (offered)
         unlink(d.session);
     if (failed && offered && !d.active) {
@@ -288,6 +291,22 @@ static void bca_status(const struct bca_event *e, int from_signal)
     wpp_hu_on_connect(&d.hu, observed);
 }
 
+static int arm_memory_ok(void)
+{
+    static int warned;
+    long memory = available_kib();
+    if (memory < ADMIT_KIB) {
+        if (!warned)
+            note("memory_block decision=arm free_buf_cache_kib=%ld", memory);
+        warned = 1;
+        d.blocked = "low-memory";
+        d.retry_arm = wpp_now_ms() + QUERY_MS;
+        return 0;
+    }
+    warned = 0;
+    return 1;
+}
+
 static void arm(void)
 {
     struct receiver s;
@@ -307,10 +326,15 @@ static void arm(void)
         return;
     }
     d.blocked = NULL;
+    /* Avoid a live-status shell under pressure and recheck after its IPC wait. */
+    if (!arm_memory_ok())
+        return;
     if (ap_status(d.ip, d.mac, &d.freq)) {
         defer_admission("ap-facts");
         return;
     }
+    if (!arm_memory_ok())
+        return;
     if (wpp_now_ms() >= d.next_lapse)
         note("ap_ready ip=%s bssid=%s frequency=%u dhcp=up", d.ip, d.mac, d.freq);
     if (stopping)
@@ -391,7 +415,8 @@ static void receiver_tick(void)
     } else if (d.phase == OFFERED && !strcmp(s.state, "active") && !d.active) {
         note("tcp_accepted source=active starting_to_active_ms=%lld",
              d.starting ? (long long)(wpp_now_ms() - d.starting) : -1LL);
-        resource_sample("wireless", 1);
+        resource_sample("wireless", SAMPLE_ACTIVE);
+        d.next_wireless = wpp_now_ms() + SAMPLE_MS;
         d.active = 1;
         if (d.record.failures) {
             d.record.failures = 0;
@@ -618,7 +643,7 @@ static void observe_idle_shim(void)
     if (!strcmp(s.pin, "failed"))
         stop_offers("pin-failed");
     if (d.wired && (!s.wired || strcmp(d.wired_gen, s.gen))) {
-        resource_sample("wired", 0);
+        resource_sample("wired", SAMPLE_END);
         d.wired = 0;
     }
     if (s.wired && d.phase == WAIT_AP) {
@@ -628,9 +653,22 @@ static void observe_idle_shim(void)
     }
     if (!d.wired && s.wired) {
         strcpy(d.wired_gen, s.gen);
-        resource_sample("wired", 1);
+        resource_sample("wired", SAMPLE_ACTIVE);
+        d.next_wired = wpp_now_ms() + SAMPLE_MS;
         d.wired = 1;
     }
+}
+
+/* The main poll already waits for the earliest active deadline. */
+static void minute_sample(const char *transport, int64_t *next, int64_t *until)
+{
+    int64_t now = wpp_now_ms();
+    if (now >= *next) {
+        resource_sample(transport, SAMPLE_MINUTE);
+        *next = now + SAMPLE_MS;
+    }
+    if (*next < *until)
+        *until = *next;
 }
 
 static int run(void)
@@ -657,7 +695,10 @@ static int run(void)
         }
         _exit(ap_down() || failed ? 1 : 0);
     }
-    int64_t retry_after = 0, yielded = 0, next_stop = 0;
+    int64_t next_memory = 0, yielded = 0, next_stop = 0;
+    d.ap_released = d.record.radio != AP_INITIAL;
+    if (d.record.radio == AP_RETRY_USED)
+        stop_offers("ap-retry-exhausted");
     while (!stopping && !d.fatal) {
         int64_t now = wpp_now_ms();
         if (d.recovery) {
@@ -678,6 +719,13 @@ static int run(void)
             if (watch < 0)
                 watch = watch_shim();
             observe_idle_shim();
+            if (d.phase == OFFERED) {
+                long memory = available_kib();
+                if (memory >= 0 && memory < END_KIB) {
+                    note("memory_end free_buf_cache_kib=%ld", memory);
+                    finish("low-memory", 0);
+                }
+            }
             if (*d.shim_gen && !d.record.stopped) {
                 struct receiver s;
                 if (shim_control_gone() || (!shim_state(&s) && strcmp(s.gen, d.shim_gen))) {
@@ -710,18 +758,29 @@ static int run(void)
             }
         } else if (!d.recovery && !worker_started && d.record.pid &&
                    (!d.ap_released ||
-                    (d.phase == WAIT_AP && d.seen > yielded && d.seen >= retry_after))) {
-            if (d.ap_released)
-                retry_after = now + 60000;
-            persist();
-            if (d.fatal || ap_start()) {
-                note("ap_launch_failed");
-                break;
+                    (d.phase == WAIT_AP && d.seen > yielded)) && now >= next_memory) {
+            long memory = available_kib();
+            if (memory < ADMIT_KIB) {
+                if (!next_memory)
+                    note("memory_block decision=ap free_buf_cache_kib=%ld", memory);
+                next_memory = now + QUERY_MS;
+            } else {
+                next_memory = 0;
+                if (d.ap_released) {
+                    d.record.radio = AP_RETRY_USED;
+                    note("ap_retry remaining=0");
+                }
+                persist();
+                if (d.fatal)
+                    break;
+                ap_was_ready = d.ap_released = 0;
+                worker_started = 1;
+                ap_until = now + 180000;
+                if (ap_start())
+                    note("ap_launch_failed");
+                else
+                    note("ap_start bds=%ld start=%llu", d.record.pid, d.record.born);
             }
-            worker_started = 1;
-            ap_was_ready = d.ap_released = 0;
-            ap_until = now + 180000;
-            note("ap_start bds=%ld start=%llu", d.record.pid, d.record.born);
         }
         if (worker_started) {
             int alive = (ap_log_fd() >= 0 && !health) || ap_worker_alive();
@@ -733,6 +792,15 @@ static int run(void)
                         finish("ap-lost", 1);
                     d.ap_released = 1;
                     yielded = now;
+                    if (!d.record.stopped) {
+                        if (d.record.radio == AP_RETRY_USED)
+                            stop_offers("ap-retry-exhausted");
+                        else {
+                            d.record.radio = AP_WAIT_DIAL;
+                            persist();
+                            note("ap_retry requires=fresh-dial remaining=1");
+                        }
+                    }
                 }
                 if (!alive)
                     worker_started = 0;
@@ -820,6 +888,10 @@ static int run(void)
             wait = 180;
         /* Keep both phone deadlines independent of notification delivery. */
         int64_t until = next_bds;
+        if (d.wired)
+            minute_sample("wired", &d.next_wired, &until);
+        if (d.active)
+            minute_sample("wireless", &d.next_wireless, &until);
         if (d.pty >= 0 && !d.held && !d.writing_hold && d.phase <= WRITE_START && !d.hu.ap_ready &&
             !d.start_started && d.seen + HOLD_AFTER_MS < until)
             until = d.seen + HOLD_AFTER_MS;
@@ -879,6 +951,8 @@ static int run(void)
         if (!stopping)
             session_tick(f[1].revents, watch < 0 || f[3].revents || !rc || health);
     }
+    if (d.wired)
+        resource_sample("wired", SAMPLE_END);
     if (d.phase != IDLE)
         finish(stopping ? "sigterm" : "quiesce", 0);
     int64_t until = wpp_now_ms() + 8000;

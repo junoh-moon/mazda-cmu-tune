@@ -163,6 +163,7 @@ class Trial(unittest.TestCase):
         self.addr = "unix:path=" + str(self.root / "bus")
         self.proc = self.root / "proc/123"
         self.proc.mkdir(parents=True)
+        self.memory(450 * 1024)
         self.identity(100)
         (self.proc / "cmdline").write_bytes(
             b"/jci/bds/bds\0-configFilePath\0/private/bds.xml\0"
@@ -178,6 +179,11 @@ class Trial(unittest.TestCase):
             WAA_AP_RUN=str(self.ap),
         )
         self.daemon = None
+
+    def memory(self, kib):
+        (self.proc.parent / "meminfo").write_text(
+            f"MemFree: {kib - 50} kB\nBuffers: 20 kB\nSwapCached: 999 kB\nCached: 30 kB\n"
+        )
 
     def identity(self, start):
         (self.proc / "stat").write_text(
@@ -755,12 +761,97 @@ class Trial(unittest.TestCase):
         self.assertIn("sample=active", self.log())
         self.assertIn("sample=end", self.log())
 
+    def test_memory_guards_and_hold(self):
+        self.memory(150 * 1024 - 1)
+        self.start(ready=False)
+        master, link = self.connect()
+        self.addCleanup(os.close, master)
+        self.expect_hold(link)
+        self.logged("memory_block decision=ap free_buf_cache_kib=153599")
+        self.assertNotIn("up", (self.ap / "calls").read_text().splitlines())
+        self.memory(150 * 1024)
+        self.logged("ap_start bds=")
+        self.memory(150 * 1024 - 1)
+        (self.ap / "ready").touch()
+        self.logged("memory_block decision=arm free_buf_cache_kib=153599")
+        self.assertFalse(self.shim.lines)
+        self.assertNotIn("status", (self.ap / "calls").read_text().splitlines())
+        self.memory(150 * 1024)
+        # A delayed admission can resume on the held dial.
+        wait_for(lambda: self.shim.lines, 7)
+        self.happy(link)
+        self.memory(100 * 1024)
+        self.shim.save()
+        link.quiet(5.3)  # Cover a full health tick at the exact continuation floor.
+        self.assertNotIn("end", self.shim.lines)
+        self.memory(100 * 1024 - 1)
+        self.logged("finish reason=low-memory")
+        self.logged("shim_end_ack")
+        self.assertEqual(self.shim.lines.count("end"), 1)
+
+    def test_missing_memory_holds_link(self):
+        meminfo = self.proc.parent / "meminfo"
+        meminfo.write_text("MemFree: 460800 kB\nBuffers: 1 kB\nSwapCached: 999999 kB\n")
+        self.start(ready=False)
+        self.logged("memory_block decision=ap free_buf_cache_kib=-1")
+        master, link = self.connect()
+        self.addCleanup(os.close, master)
+        self.expect_hold(link)
+        meminfo.unlink()
+        link.quiet(5.3)
+        self.assertFalse(self.shim.lines)
+        self.assertNotIn("up", (self.ap / "calls").read_text().splitlines())
+        self.assertEqual(self.log().count("memory_block decision=ap"), 1)
+
+    def test_no_adapter_holds_dials(self):
+        self.env.update(radio_fixture(self.root))
+        self.env["WAA_AP"] = str(HERE.parents[1] / "ap/ap.sh")
+        (self.root / "result").write_text("-9997")
+        self.start(ready=False)
+        self.logged("ap_retry requires=fresh-dial")
+        for _ in range(2):
+            master, link = self.connect()
+            try:
+                self.expect_hold(link)
+                self.logged("offers_stopped reason=ap-retry-exhausted")
+                link.quiet(0.25)
+            finally:
+                os.close(master)
+            self.hangup()
+        self.assertEqual(self.log().count("adapter unavailable"), 2)
+        self.assertEqual(self.log().count("hold_write_ms="), 2)
+        self.assertEqual(self.log().count("ap_start bds="), 2)
+        self.assertFalse(self.shim.lines)
+
+    def test_boot_radio_budget_survives_restart(self):
+        self.start(ready=False)
+        self.logged("ap_start bds=")
+        (self.ap / "stop").touch()
+        self.logged("ap-unavailable")
+        self.stop_daemon()
+        (self.ap / "stop").unlink(missing_ok=True)
+        registrations = self.log().count("bca_ready")
+        self.start(bus=False, ready=False)
+        wait_for(lambda: self.log().count("bca_ready") > registrations)
+        master, link = self.connect()
+        self.addCleanup(os.close, master)
+        self.expect_hold(link)
+        wait_for(lambda: (self.ap / "calls").read_text().splitlines().count("up") == 2)
+        (self.ap / "stop").touch()
+        self.logged("offers_stopped reason=ap-retry-exhausted")
+        self.stop_daemon()
+        registrations = self.log().count("bca_ready")
+        self.start(bus=False, ready=False)
+        wait_for(lambda: self.log().count("bca_ready") > registrations)
+        m, l = self.connect()
+        self.addCleanup(os.close, m)
+        self.expect_hold(l)
+        self.assertEqual((self.ap / "calls").read_text().splitlines().count("up"), 2)
+
     def test_wired_and_wireless_resource_deltas(self):
         proc = self.proc.parent
         (proc / "loadavg").write_text("0.11 0.22 0.33 2/10 1234\n")
-        (proc / "meminfo").write_text(
-            "Cached: 30 kB\nSwapCached: 999 kB\nBuffers: 20 kB\nMemFree: 10 kB\n"
-        )
+        self.memory(450 * 1024)
         service = proc / "456"
         service.mkdir()
 
@@ -776,10 +867,45 @@ class Trial(unittest.TestCase):
             (service / "stat").write_text(f"456 (aap_service) {' '.join(fields)}\n")
 
         counters(10)
+        stats = self.root / "wlan0/statistics"
+        stats.mkdir(parents=True)
+        self.env["WAA_WLAN_SYS"] = str(stats.parent)
+        for name, value in (("rx_bytes", 5000000000), ("rx_packets", 72), ("rx_dropped", 0),
+                            ("tx_bytes", 99), ("tx_packets", 18)):
+            (stats / name).write_text(f"{value}\n")
+        (proc / "net").mkdir()
+        (proc / "net/snmp").write_text("Ip: InReceives\nIp: 101\n"
+            "Tcp: RetransSegs Mystery OutSegs InSegs\nTcp: 4 99 75 80\n")
+        (proc / "interrupts").write_text(
+            "     CPU0 CPU1\n 45: 110 43 GIC 78 wl12xx\n 50: 15 4 GIC uSDHC\n"
+            " 61: 56 0 GIC fsl-ehci.1\n 90: 1000 3000 GIC eth0\n")
+        (service / "status").write_text("VmRSS: 8000 kB\nVmHWM: 8200 kB\n")
+        def task(pid, comm, rss, argv=b""):
+            entry = proc / str(pid)
+            entry.mkdir()
+            (entry / "stat").write_text((service / "stat").read_text().replace(
+                "456 (aap_service)", f"{pid} ({comm})"))
+            (entry / "cmdline").write_bytes(argv)
+            (entry / "status").write_text(f"VmRSS: {rss} kB\n")
+        launcher = b"\0".join([b"/jci/sm/sm_svclauncher", b"-l", b"jciAAPA",
+                                 b"/jci/aapa/blmjciaapa.so", b"0", b"-a", b""])
+        task(457, "L_jciAAPA", 7240, launcher)
+        task(458, "sm_svclauncher", 6000, launcher.replace(b"blmjciaapa", b"other"))
+        task(459, "hostapd", 1800)
         self.start()
+        task(self.daemon.pid, "custom-name", 652)
         self.shim.busy = 1
         self.shim.save()
         self.logged("transport=wired sample=active")
+        self.logged("comm=jciAAPA pid=457 rss_kib=7240 hwm_kib=-1")
+        def minute(transport):
+            wait_for(lambda: f"transport={transport} sample=minute" in self.log(), 67)
+            rows = [int(row.split()[0]) for row in self.log().splitlines()
+                    if f"resources transport={transport} sample=" in row]
+            self.assertEqual(len(rows), 2)
+            self.assertTrue(60000 <= rows[1] - rows[0] <= 66000, rows)
+        counters(15)
+        minute("wired")
         counters(20)
         self.shim.busy = 0
         self.shim.save()
@@ -788,21 +914,38 @@ class Trial(unittest.TestCase):
         self.addCleanup(os.close, master)
         tcp = self.happy(link)
         self.logged("transport=wireless sample=active")
+        counters(25)
+        minute("wireless")
         counters(30)
+        (proc / "net/snmp").write_text("Tcp: InSegs OutSegs\nTcp: 120 121\n")
+        (proc / "interrupts").unlink()
         tcp.close()
         self.logged("finish reason=disconnected")
         for transport in ("wireless", "wired"):
             self.assertIn(
-                f"transport={transport} sample=end load=0.11,0.22,0.33 free_buf_cache_kib=60",
+                f"transport={transport} sample=end load=0.11,0.22,0.33 free_buf_cache_kib=460800",
                 self.log(),
             )
             self.assertIn(
-                f"transport={transport} cpu=cpu0 delta=10,0,0,0,0,0,10,0", self.log()
+                f"transport={transport} cpu=cpu0 delta=5,0,0,0,0,0,5,0", self.log()
             )
             self.assertIn(
-                f"transport={transport} comm=aap_service pid=456 utime=20 stime=10",
+                f"transport={transport} comm=aap_service pid=456 utime=10 stime=5",
                 self.log(),
             )
+
+            for expected in (
+                "wlan transport=%s rx_bytes=5000000000 rx_packets=72 rx_drops=0 tx_bytes=99 tx_packets=18 tx_drops=-1",
+                "tcp transport=%s in_segs=80 out_segs=75 retrans_segs=4",
+                "irq transport=%s irq=45 count=153", "irq transport=%s irq=50 count=19",
+                "irq transport=%s irq=61 count=56", "memory transport=%s comm=aap_service pid=456 rss_kib=8000 hwm_kib=8200",
+                "memory transport=%s comm=hostapd pid=459 rss_kib=1800 hwm_kib=-1",
+                f"memory transport=%s comm=waa-daemon pid={self.daemon.pid} rss_kib=652 hwm_kib=-1",
+            ):
+                self.assertIn(expected % transport, self.log())
+            self.assertNotIn(f"irq transport={transport} irq=90", self.log())
+            self.assertNotIn("pid=458", self.log())
+        self.assertIn("tcp transport=wireless in_segs=120 out_segs=121 retrans_segs=-1", self.log())
 
     def test_blocked_first_write(self):
         self.start(ready=False)

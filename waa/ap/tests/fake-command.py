@@ -86,10 +86,12 @@ elif name == "dbus-send":
 elif name == "pidof":
     sys.exit(0 if (d / "other-daemon").exists() else 1)
 elif name == "hostapd_cli":
+    assert args == ["-p", str(d / "ap/control"), "-i", "wlan0", "status"]
     if (d / "no-beacon").exists():
         sys.exit(1)
     print("state=ENABLED\nfreq=2437\nchannel=6\nbssid[0]=02:10:20:30:40:50")
 elif name == "hostapd":
+    assert args == [str(d / "ap/hostapd.conf")]
     if (d / "fail-hostapd").exists():
         sys.exit(42)
     (d / "kind").write_text("AP")
@@ -113,6 +115,7 @@ elif name == "hostapd":
                     peer,
                 )
 elif name == "udhcpd":
+    assert args == ["-f", str(d / "ap/dhcp.conf")]
     if (d / "fail-dhcp").exists():
         sys.exit(1)
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)

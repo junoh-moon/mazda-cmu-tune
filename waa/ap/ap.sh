@@ -170,6 +170,21 @@ cleanup() {
     log 'session resources released'
 }
 
+# Recheck after the stock boot grace, immediately before changing wlan0.
+# VM R1/R3: 429 MiB observed wired minimum, 150 MiB admission floor.
+radio_memory() {
+    admit_kib=153600
+    free_kib=; buffers=; cached=
+    while read -r field amount unit rest; do
+        case $amount in ''|*[!0-9]*) continue;; esac
+        [ "$unit" = kB ] || continue
+        case $field in MemFree:) free_kib=$amount;; Buffers:) buffers=$amount;; Cached:) cached=$amount;; esac
+    done < "${WAA_PROC:-/proc}/meminfo"
+    [ -n "$free_kib" ] && [ -n "$buffers" ] && [ -n "$cached" ] || die 'memory reading unavailable'
+    available=$((free_kib + buffers + cached))
+    [ "$available" -ge "$admit_kib" ] || die "memory below AP floor free_buf_cache_kib=$available"
+}
+
 preflight() {
     elapsed=0
     while [ ! -f "$var/start_wifi_ready" ] || [ ! -f "$var/start_network_ready" ] || [ ! -f "${WAA_BLM_BOOT:-/tmp/blmnms_bootjdg}" ]; do
@@ -287,6 +302,7 @@ unset key
 flock -u 8 || die 'cannot release control lock'
 preflight
 [ ! -f "$s/stop" ] || exit 0
+radio_memory
 cat "$sys/address" > "$s/station.mac" || die 'cannot record the station MAC'
 touch "$s/address.owned" && ip addr add "$ap_ip/24" dev wlan0 || die 'cannot assign AP IPv4'
 add_rules || exit 1

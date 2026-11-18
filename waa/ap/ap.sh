@@ -22,7 +22,7 @@ pidof() { bounded pidof "$@"; }
 
 # 74.00.324A assigns NMS ID 100 to wlan0. The BLM getter reads plugin state.
 service_call() {
-    DBUS_SYSTEM_BUS_ADDRESS=unix:path=/tmp/dbus_service_socket bounded dbus-send --system --print-reply --reply-timeout=1000 "$@"
+    bounded env DBUS_SYSTEM_BUS_ADDRESS=unix:path=/tmp/dbus_service_socket dbus-send --system --print-reply --reply-timeout=1000 "$@"
 }
 
 blm_owner() {
@@ -35,6 +35,8 @@ idle_mode() {
         com.jci.blm_nms.WIFI_GetMode int32:100) || { error 'BLM mode query failed'; return 2; }
     modes=$(printf '%s\n' "$reply" | awk '$1=="int32" {print $2}')
     case $modes in
+        "-9997
+0") error 'wireless adapter unavailable (WIFI_GetMode -9997, 0)'; return 2;;
         "0
 0") return 0;;
         "0

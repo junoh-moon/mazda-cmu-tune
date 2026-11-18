@@ -8,6 +8,14 @@ args = sys.argv[1:]
 cmd = " ".join(args)
 with (d / "calls").open("a") as out:
     print(name, cmd, file=out)
+if name == "dbus-send":
+    address = "unix:path=/tmp/dbus_service_socket"
+    if args[:1] == ["--address=" + address]:
+        args = args[1:]
+    elif args[:1] == ["--system"] and os.getenv("DBUS_SYSTEM_BUS_ADDRESS") == address:
+        args = args[1:]
+    else:
+        sys.exit("wrong BLM bus address")
 if name == "busybox":
     assert args[:5] == ["timeout", "-t", "2", "-s", "KILL"]
     os.execvp(args[5], args[5:])
@@ -54,6 +62,8 @@ elif name == "iw":
             + ((d / "kind").read_text() if (d / "kind").exists() else "managed")
         )
 elif name == "dbus-send" and "org.freedesktop.DBus.GetNameOwner" in args:
+    assert args == ["--print-reply", "--reply-timeout=1000", "--dest=org.freedesktop.DBus",
+                    "/org/freedesktop/DBus", "org.freedesktop.DBus.GetNameOwner", "string:com.jci.blm_nms"]
     print(
         'method return\n   string ":'
         + ((d / "owner").read_text() if (d / "owner").exists() else "1.22")
@@ -63,9 +73,7 @@ elif name == "dbus-send":
     if (d / "nms-timeout").exists():
         (d / "nms-timeout").unlink()
         sys.exit(1)
-    assert os.environ["DBUS_SYSTEM_BUS_ADDRESS"] == "unix:path=/tmp/dbus_service_socket"
     assert args == [
-        "--system",
         "--print-reply",
         "--reply-timeout=1000",
         "--dest=com.jci.blm_nms",
@@ -73,7 +81,8 @@ elif name == "dbus-send":
         "com.jci.blm_nms.WIFI_GetMode",
         "int32:100",
     ]
-    print("method return\n   int32 0\n   int32 " + (d / "mode").read_text())
+    result = (d / "result").read_text() if (d / "result").exists() else "0"
+    print(f"method return\n   int32 {result}\n   int32 " + (d / "mode").read_text())
 elif name == "pidof":
     sys.exit(0 if (d / "other-daemon").exists() else 1)
 elif name == "hostapd_cli":

@@ -1,0 +1,435 @@
+/* Test only (ARM preload, last in the BLM process' LD_PRELOAD). Stands in for the *peers* of
+ * jciAAPA that are not under test, at their client-library boundary:
+ *   - service manager (SM_SVC_*): no args (UCP XML, as sm.conf), always running; times every
+ *     ping job the BLM worker executes (L5 worker-stall measurement);
+ *   - logging tap (COMMON_Log_*): prints the BLM's own log lines (observation only);
+ *   - usbmgr (hub scheme 4, empty device lists), updatea (version), BLM system (factory reset 0),
+ *     settings (SerialID_AA store, vehicle type, LHD/RHD, day/night): answered asynchronously
+ *     from a peer thread with success, the way the D-Bus client libraries call back;
+ *   - a control FIFO (/tmp/peer.ctl) to inject devmgr and CDRP events into the replacement
+ *     peer libraries (peer_devmgr.c, peer_cdrp.c).
+ * Nothing here touches the shim, libaap_interface, aap_service or the BLM's own state. */
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <pthread.h>
+#include <stdarg.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/msg.h>
+#include <sys/stat.h>
+#include <sys/syscall.h>
+#include <sys/time.h>
+#include <time.h>
+#include <unistd.h>
+
+#define EXPORT __attribute__((visibility("default")))
+static long now_ms(void) /* monotonic */
+{
+    struct timespec t;
+    syscall(SYS_clock_gettime, CLOCK_MONOTONIC, &t);
+    return t.tv_sec * 1000L + t.tv_nsec / 1000000;
+}
+
+/* ---- test clock: the BLM process' time() can be made to jump (S4 negative control) ------- */
+static volatile long clock_offset;
+EXPORT time_t time(time_t *t)
+{
+    struct timeval tv;
+    gettimeofday(&tv, 0);
+    time_t v = tv.tv_sec + clock_offset;
+    if (t) *t = v;
+    return v;
+}
+
+/* ---- async peer replies --------------------------------------------------------------- */
+struct job { long due; int kind; void *fn; uintptr_t a[5]; char s[4096]; };
+static struct job q[32];
+static int qn;
+static pthread_mutex_t qm = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t qc = PTHREAD_COND_INITIALIZER;
+static void later(int kind, void *fn, uintptr_t a0, uintptr_t a1, uintptr_t a2, uintptr_t a3, const char *s)
+{
+    pthread_mutex_lock(&qm);
+    if (qn < 32) {
+        struct job *j = &q[qn++];
+        j->due = now_ms() + 50;
+        j->kind = kind; j->fn = fn;
+        j->a[0] = a0; j->a[1] = a1; j->a[2] = a2; j->a[3] = a3;
+        snprintf(j->s, sizeof j->s, "%s", s ? s : "");
+    }
+    pthread_cond_signal(&qc);
+    pthread_mutex_unlock(&qm);
+}
+enum { K_V_U, K_P_U, K_P_U_U_P, K_P_P_P_U_P, K_P_I_P, K_S_U, K_P_U_S_U, K_SHORT_U, K_UCHAR_U, K_TIME };
+static void *peer_thread(void *u)
+{
+    (void)u;
+    for (;;) {
+        pthread_mutex_lock(&qm);
+        while (!qn) pthread_cond_wait(&qc, &qm);
+        struct job j = q[0];
+        memmove(q, q + 1, sizeof *q * (size_t)--qn);
+        pthread_mutex_unlock(&qm);
+        long w = j.due - now_ms();
+        if (w > 0) usleep((useconds_t)w * 1000);
+        static uint8_t zero[4096];
+        switch (j.kind) {
+        case K_V_U: ((void (*)(uint32_t))j.fn)((uint32_t)j.a[0]); break;
+        case K_P_U: ((void (*)(void *, uint32_t))j.fn)((void *)j.a[0], (uint32_t)j.a[1]); break;
+        case K_P_U_U_P: ((void (*)(void *, uint32_t, uint32_t, void *))j.fn)((void *)j.a[0], (uint32_t)j.a[1], (uint32_t)j.a[2], (void *)j.a[3]); break;
+        case K_P_P_P_U_P: ((void (*)(void *, void *, void *, uint32_t, void *))j.fn)((void *)j.a[0], zero, zero, (uint32_t)j.a[1], (void *)j.a[2]); break;
+        case K_P_I_P: ((void (*)(void *, int, void *))j.fn)((void *)j.a[0], (int)j.a[1], (void *)j.a[2]); break;
+        case K_S_U: ((void (*)(const char *, uint32_t))j.fn)(j.s, (uint32_t)j.a[0]); break;
+        case K_P_U_S_U: ((void (*)(void *, uint32_t, const char *, uint32_t))j.fn)((void *)j.a[0], (uint32_t)j.a[1], j.s, (uint32_t)j.a[2]); break;
+        case K_SHORT_U: ((void (*)(short, uint32_t))j.fn)((short)j.a[0], (uint32_t)j.a[1]); break;
+        case K_TIME: ((void (*)(void *, char *, uint32_t, short, unsigned char, uint32_t, void *))j.fn)(
+                (void *)j.a[0], j.s, (uint32_t)time(0), 0, 0, 100, (void *)j.a[1]); break;
+        case K_UCHAR_U: ((void (*)(unsigned char, uint32_t))j.fn)((unsigned char)j.a[0], (uint32_t)j.a[1]); break;
+        }
+    }
+    return 0;
+}
+
+/* ---- service manager, and the L5 worker probe --------------------------------------------
+ * ServiceRun loops: JCIDBUS_conn_poll(<=1 s) -> dispatch -> post a ping job -> SM_SVC_IsRunning.
+ * The post time is taken when conn_poll returns (before the post; conservative by the dispatch
+ * time). Exactly one ping job is posted per iteration and the worker queue is FIFO, so the n-th
+ * SM_SVC_HandlePing completes the n-th post. A watchdog thread checks the age of the oldest
+ * outstanding ping independently, so a ping that never completes is seen. */
+static long posted[1024];
+static unsigned pw, pr;
+static long max_lat, max_age;
+static pthread_mutex_t pm = PTHREAD_MUTEX_INITIALIZER;
+static volatile int running = 1;
+static pthread_t svc_thread;
+static volatile int svc_known;
+/* blm_host links like sm_svclauncher (no libjcidbus): resolve on ServiceRun's first poll, which
+ * happens before any other client (RM's dispatch thread) starts polling. */
+static int (*real_conn_poll)(void *, int);
+EXPORT int JCIDBUS_conn_poll(void *poll, int timeout)
+{
+    if (!real_conn_poll) {
+        void *h = dlopen("libjcidbus.so", RTLD_NOW | RTLD_NOLOAD);
+        real_conn_poll = h ? (int (*)(void *, int))dlsym(h, "JCIDBUS_conn_poll") : 0;
+    }
+    int r = real_conn_poll ? real_conn_poll(poll, timeout) : 4;
+    if (svc_known && pthread_equal(pthread_self(), svc_thread)) { /* other clients poll too (RM) */
+        pthread_mutex_lock(&pm);
+        posted[pw++ & 1023] = now_ms();
+        pthread_mutex_unlock(&pm);
+    }
+    return r;
+}
+EXPORT const char *SM_SVC_GetServiceArgs(void *ctx) { (void)ctx; return 0; }
+EXPORT int SM_SVC_IsRunning(void *ctx)
+{
+    (void)ctx;
+    if (!svc_known) { /* first iteration: its ping was posted just before this call */
+        pthread_mutex_lock(&pm);
+        svc_thread = pthread_self();
+        svc_known = 1;
+        posted[pw++ & 1023] = now_ms();
+        pthread_mutex_unlock(&pm);
+    }
+    return running;
+}
+EXPORT int SM_SVC_HandlePing(void *ctx)
+{
+    (void)ctx;
+    long t = now_ms(), lat = -1;
+    unsigned done;
+    pthread_mutex_lock(&pm);
+    if (pr != pw) lat = t - posted[pr++ & 1023];
+    done = pr;
+    if (lat > max_lat) max_lat = lat;
+    pthread_mutex_unlock(&pm);
+    printf("PEER ping done=%u lat=%ldms max=%ldms\n", done, lat, max_lat);
+    return 0;
+}
+static void *watchdog(void *u)
+{
+    (void)u;
+    for (;;) {
+        usleep(100000);
+        pthread_mutex_lock(&pm);
+        long age = pr != pw ? now_ms() - posted[pr & 1023] : 0;
+        unsigned n = pw;
+        pthread_mutex_unlock(&pm);
+        if (age > max_age) {
+            max_age = age;
+            if (age >= 1000) printf("PEER ping-outstanding age=%ldms posted=%u\n", age, n);
+        }
+    }
+    return 0;
+}
+EXPORT int SM_SVC_SignalPing(void *ctx) { (void)ctx; return 0; }
+EXPORT int SM_SVC_SignalStop(void *ctx) { (void)ctx; running = 0; return 0; }
+
+/* ---- the AAP IPC boundary (BLM process -> aap_service SysV queue) ------------------------
+ * Every request libaap_interface sends goes through msgsnd. Start (StartInfo, DeviceInfo at +0x14)
+ * and device-connection-status (status word, DeviceInfo at +4) requests are recognised by a
+ * DeviceInfo serial and printed with the transport word 0x44 bytes before it. */
+static void scan_devinfo(const uint8_t *b, size_t n)
+{
+    static const char *const marks[] = {"WAA-", "USBAOA"};
+    for (size_t i = 0x48; i + 8 < n; i++) {
+        for (unsigned m = 0; m < sizeof marks / sizeof *marks; m++) {
+            size_t k = strlen(marks[m]);
+            if (memcmp(b + i, marks[m], k)) continue;
+            uint32_t transport, word0;
+            memcpy(&transport, b + i - 0x44, 4);
+            memcpy(&word0, b + i - 0x48, 4);
+            if (word0 == 0x100 || word0 == 0x101)
+                printf("IPC devconn status=%#x transport=%u serial=%.63s\n", word0, transport, (const char *)b + i);
+            else
+                printf("IPC devinfo transport=%u serial=%.63s\n", transport, (const char *)b + i);
+            i += 0x40;
+            break;
+        }
+    }
+}
+EXPORT int msgsnd(int id, const void *msg, size_t size, int flags)
+{
+    static int (*real)(int, const void *, size_t, int);
+    if (!real) real = (int (*)(int, const void *, size_t, int))dlsym(RTLD_NEXT, "msgsnd");
+    if (getenv("WAA_PEERS") && msg && size > 0x60) scan_devinfo((const uint8_t *)msg + sizeof(long), size);
+    return real(id, msg, size, flags);
+}
+
+/* ---- log tap ---------------------------------------------------------------------------- */
+EXPORT int COMMON_Log_Acceptable(int level) { return level <= 6; }
+/* Two call shapes occur in the BLM: (lvl, mask, module, file, func, line, fmt, ...) and
+ * (lvl, mask, module, file, func, line, "BLM_AAPA", fmt, ...). */
+EXPORT int COMMON_Log_Write(int level, int mask, const void *module, const char *file, const char *func,
+                            int line, const char *f6, ...)
+{
+    char b[600];
+    va_list ap;
+    (void)mask; (void)module; (void)file; (void)line;
+    if (!f6) return 0;
+    va_start(ap, f6);
+    const char *fmt = f6;
+    if (!strcmp(f6, "BLM_AAPA")) fmt = va_arg(ap, const char *);
+    if (fmt) vsnprintf(b, sizeof b, fmt, ap); else b[0] = 0;
+    va_end(ap);
+    b[strcspn(b, "\n")] = 0;
+    printf("LOG %d %s: %s  @%ld\n", level, func ? func : "", b, now_ms());
+    return 0;
+}
+
+/* ---- usbmgr ----------------------------------------------------------------------------- */
+EXPORT int USBMGR_USBGetHubScheme(void *conn, void *cb, void *user)
+{
+    later(K_P_U_U_P, cb, (uintptr_t)conn, 4, 1, (uintptr_t)user, 0); /* scheme 4, result OK */
+    return 0;
+}
+EXPORT int USBMGR_USBHubScheme_enable(void *conn, uint32_t en, void *cb, void *user)
+{
+    (void)conn; (void)en; (void)cb; (void)user;
+    return 0;
+}
+EXPORT int USBMGR_USBDevGetDevList(void *conn, uint32_t mask, void *cb, void *user)
+{
+    (void)mask;
+    later(K_P_P_P_U_P, cb, (uintptr_t)conn, 1, (uintptr_t)user, 0, 0);
+    return 0;
+}
+
+/* ---- updatea / BLM system ---------------------------------------------------------------- */
+static void *upd_cfg[14]; /* the caller frees its config right after Connect: keep a copy */
+EXPORT int UPDATEA_SYS_Connect(void **cfg, void **conn_out)
+{
+    static int conn;
+    memcpy(upd_cfg, cfg, sizeof upd_cfg);
+    if (conn_out) *conn_out = &conn;
+    later(K_P_U, cfg[0], (uintptr_t)&conn, 100, 0, 0, 0); /* connect callback */
+    return 100;
+}
+EXPORT int UPDATEA_SYS_GetVersion(void *conn, uint32_t type)
+{
+    later(K_P_U_S_U, upd_cfg[2], (uintptr_t)conn, type, 100, 0, "74.00.324A NA");
+    return 100;
+}
+EXPORT int BLMSYSTEM_INTERFACE_GetFactoryResetNum(void *conn, void *cb, void *user)
+{
+    later(K_P_I_P, cb, (uintptr_t)conn, 0, (uintptr_t)user, 0, 0);
+    return 0;
+}
+
+/* ---- time service: the host clock, as the CMU time service would report it ----------------- */
+EXPORT int TIME_GetDatetime(void *conn, int type, void *cb, void *user)
+{
+    (void)type;
+    later(K_TIME, cb, (uintptr_t)conn, (uintptr_t)user, 0, 0, "");
+    return 0;
+}
+
+/* ---- LDS (location) peer: no fix is ever reported ---------------------------------------- */
+EXPORT int LDS_DATA_GetPosition_AA(void *a, void *b, void *c, void *d)
+{
+    (void)a; (void)b; (void)c; (void)d;
+    return 0;
+}
+
+/* ---- audio manager (com.xsembedded.service.AudioManagement client API) ---------------------- */
+struct am_result { int code; char *a, *b; };
+EXPORT void AUDIO_AM_object_bind_WithService(const char *s) { (void)s; }
+EXPORT int AUDIO_AMSERVICE_Notify_enable(void *conn, int en, void *cb) { (void)conn; (void)en; (void)cb; return 0; }
+EXPORT int AUDIO_AM_object_register_Client(void *conn, const char *path, int x) { (void)conn; (void)path; (void)x; return 0; }
+EXPORT int initAMClient(void *conn, void *cfg) { (void)conn; (void)cfg; return 0; }
+EXPORT int AUDIO_AMSERVICE_openSession(void *conn, const char *bus, const char *path, int x, int *session,
+                                       struct am_result *r)
+{
+    static int next = 101;
+    (void)conn; (void)bus; (void)x;
+    if (session) *session = next++;
+    if (r) memset(r, 0, sizeof *r);
+    printf("PEER audio openSession %s\n", path ? path : "");
+    return 0;
+}
+EXPORT int AUDIO_AMSERVICE_registerAudioStream(void *conn, int session, const char *a, const char *b,
+                                               const char *c, int x, struct am_result *r)
+{
+    (void)conn; (void)a; (void)b; (void)c; (void)x;
+    if (r) memset(r, 0, sizeof *r);
+    printf("PEER audio registerAudioStream session=%d\n", session);
+    return 0;
+}
+
+/* The BLM zeroes its result records before these calls; success = untouched (code 0). */
+EXPORT int AUDIO_AMSERVICE_closeSession(void) { return 0; }
+EXPORT int AUDIO_AMSERVICE_abandonAudioFocus(void) { return 0; }
+EXPORT int AUDIO_AMSERVICE_requestAudioFocus(void) { return 0; }
+EXPORT int AUDIO_AMSERVICE_audioActive(void) { return 0; }
+
+/* ---- settings ------------------------------------------------------------------------------ */
+/* Factory SerialID_AA (jci/settings/configurations/blm_settings-system.xml: ten AndroidAuto
+ * records strId,strIdSize,connectMode,lastVideo,lastAudio) as the BLM itself serialises it, with
+ * record 1 holding a previously paired USB phone. WAA_SETTINGS_SEED overrides. */
+static char serial_aa[4096] =
+    "PAIREDUSB00000001,0017,0001,0001,0001,"
+    ",0000,0000,0000,0000,,0000,0000,0000,0000,,0000,0000,0000,0000,,0000,0000,0000,0000,"
+    ",0000,0000,0000,0000,,0000,0000,0000,0000,,0000,0000,0000,0000,,0000,0000,0000,0000,"
+    ",0000,0000,0000,0000,";
+static void *serial_change_cb;
+static int handle_dummy;
+EXPORT int BLM_SETTINGS_Client_ExtConnect(const char *client, void *connect_cb, void *disconnect_cb, void **handle)
+{
+    (void)disconnect_cb;
+    printf("PEER settings connect %s\n", client ? client : "");
+    if (handle) *handle = &handle_dummy;
+    later(K_V_U, connect_cb, 100, 0, 0, 0, 0);
+    return 100;
+}
+EXPORT int SETTINGS_Client_ExtOnChange_SerialID_AA(void *h, void *cb, void *cb2)
+{
+    (void)h; (void)cb2;
+    serial_change_cb = cb;
+    return 100;
+}
+EXPORT int SETTINGS_Client_ExtGet_SerialID_AA(void *h, void *cb)
+{
+    (void)h;
+    later(K_S_U, cb, 100, 0, 0, 0, serial_aa);
+    return 100;
+}
+EXPORT int SETTINGS_Client_ExtSet_SerialID_AA(void *h, const char *s, void *cb)
+{
+    (void)h;
+    snprintf(serial_aa, sizeof serial_aa, "%s", s ? s : "");
+    printf("PEER settings SerialID_AA=%s|end\n", serial_aa);
+    if (cb) later(K_S_U, cb, 100, 0, 0, 0, serial_aa);
+    if (serial_change_cb) later(K_S_U, serial_change_cb, 100, 0, 0, 0, serial_aa);
+    return 100;
+}
+EXPORT int SETTINGS_Client_ExtOnChange_DisplayDayNight(void *h, void *cb, void *cb2) { (void)h; (void)cb; (void)cb2; return 100; }
+EXPORT int SETTINGS_Client_ExtGet_DisplayDayNight(void *h, void *cb) { (void)h; later(K_SHORT_U, cb, 0, 100, 0, 0, 0); return 100; }
+EXPORT int SETTINGS_Client_ExtGet_LhdRhd(void *h, void *cb) { (void)h; later(K_UCHAR_U, cb, 0, 100, 0, 0, 0); return 100; }
+EXPORT int SETTINGS_Client_ExtGet_VehicleType(void *h, void *cb) { (void)h; later(K_SHORT_U, cb, 0, 100, 0, 0, 0); return 100; }
+
+/* ---- event injection ------------------------------------------------------------------------ */
+static void *peer_fn(const char *lib, const char *name)
+{
+    void *h = dlopen(lib, RTLD_NOW | RTLD_NOLOAD);
+    return h ? dlsym(h, name) : 0;
+}
+static void command(char *l)
+{
+    int (*dev)(int) = (int (*)(int))peer_fn("libdevmgr_interface.so", "peer_devmgr_inject");
+    int (*cdrp)(uint32_t, const char *) = (int (*)(uint32_t, const char *))peer_fn("libjcicdrp_client.so", "peer_cdrp_inject");
+    unsigned type;
+    char serial[64];
+    int r = -2;
+    if (!strcmp(l, "usb-aa-attach") && dev) r = dev(1);
+    else if (!strcmp(l, "usb-aa-detach") && dev) r = dev(2);
+    else if (!strcmp(l, "usb-mtp-attach") && dev) r = dev(3);
+    else if (!strcmp(l, "usb-mtp-detach") && dev) r = dev(4);
+    else if (sscanf(l, "cdrp %u %63s", &type, serial) == 2 && cdrp) r = cdrp(type, serial);
+    else if (sscanf(l, "clock-jump %u", &type) == 1) { clock_offset += (long)type; r = 0; }
+    else if (!strcmp(l, "stop")) { running = 0; r = 0; }
+    else if (!strcmp(l, "ping-mark")) {
+        pthread_mutex_lock(&pm);
+        unsigned want = pw;
+        pthread_mutex_unlock(&pm);
+        printf("PEER ping-mark want=%u\n", want);
+        r = 0;
+    }
+    printf("PEER ctl '%s' -> %d\n", l, r);
+}
+static void *ctl_thread(void *u)
+{
+    char b[256];
+    (void)u;
+    mkfifo("/tmp/peer.ctl", 0600);
+    for (;;) {
+        FILE *f = fopen("/tmp/peer.ctl", "r");
+        if (!f) { sleep(1); continue; }
+        while (fgets(b, sizeof b, f)) {
+            b[strcspn(b, "\n")] = 0;
+            command(b);
+        }
+        fclose(f);
+    }
+    return 0;
+}
+#include <signal.h>
+#include <ucontext.h>
+static void where(const char *what, unsigned long a)
+{
+    Dl_info i;
+    if (dladdr((void *)a, &i) && i.dli_fname)
+        printf("PEER crash %s=%#lx %s+%#lx (%s)\n", what, a, i.dli_fname, a - (unsigned long)i.dli_fbase,
+               i.dli_sname ? i.dli_sname : "?");
+    else
+        printf("PEER crash %s=%#lx\n", what, a);
+}
+static void on_segv(int sig, siginfo_t *si, void *uc)
+{
+    ucontext_t *u = uc;
+    printf("PEER crash signal %d addr=%p\n", sig, si->si_addr);
+    where("pc", u->uc_mcontext.arm_pc);
+    where("lr", u->uc_mcontext.arm_lr);
+    fflush(stdout);
+    signal(sig, SIG_DFL);
+    raise(sig);
+}
+__attribute__((constructor)) static void peer_init(void)
+{
+    pthread_t t;
+    struct sigaction sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_sigaction = on_segv;
+    sa.sa_flags = SA_SIGINFO;
+    if (getenv("WAA_PEERS")) { sigaction(SIGSEGV, &sa, 0); sigaction(SIGBUS, &sa, 0); sigaction(SIGABRT, &sa, 0); }
+    const char *seed = getenv("WAA_SETTINGS_SEED");
+    if (seed) snprintf(serial_aa, sizeof serial_aa, "%s", seed);
+    setvbuf(stdout, NULL, _IOLBF, 0);
+    if (!getenv("WAA_PEERS")) return; /* only the BLM host process runs peers */
+    pthread_create(&t, 0, peer_thread, 0);
+    pthread_create(&t, 0, ctl_thread, 0);
+    pthread_create(&t, 0, watchdog, 0);
+}

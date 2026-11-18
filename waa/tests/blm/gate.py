@@ -1,0 +1,320 @@
+"""jciAAPA wireless shim gate: real BLM + real libaap_interface + real aap_service under qemu/PRoot.
+
+Levels (see README.md): L1 binding/coexistence, L2 BLM service running, L3 wireless chain,
+L4 teardown/fallback, L5 worker-stall bound (measured during L2-L4), L6 stop-hazard measurements
+(opt-in). `--mutations` runs the negative controls: each must make the gate fail."""
+import argparse
+from contextlib import ExitStack, contextmanager
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+
+HERE = Path(__file__).resolve().parent
+RECEIVER = HERE.parent / "receiver"
+SHIM = HERE.parent.parent / "shim"
+sys.path.insert(0, str(RECEIVER))
+from gate import private_queue, child  # noqa: E402  (Codex receiver gate helpers)
+
+ARM = ["-std=gnu99", "-O1", "-Wall", "-Wextra", "-Werror", "-march=armv7-a", "-mfpu=neon",
+       "-mfloat-abi=softfp", "-marm"]
+
+
+class Fail(Exception):
+    pass
+
+
+LEVELS = ("L1", "L2", "L3", "L4", "L5", "L6")
+EVIDENCE = {}  # level -> number of PASS lines actually produced
+
+
+def ok(level, msg):
+    EVIDENCE[level] = EVIDENCE.get(level, 0) + 1
+    print(f"PASS {level} {msg}", flush=True)
+
+
+def generate_noops(lib, out, implemented):
+    names = set()
+    for f in implemented:
+        names |= set(re.findall(r"^\w[\w\s\*]*?\b(\w+)\s*\(", f.read_text(), re.M))
+    rows = subprocess.run(["readelf", "--dyn-syms", "-W", str(lib)], capture_output=True, text=True,
+                          check=True).stdout.splitlines()
+    body = ["/* generated: no-op exports of the replaced peer library (names only) */"]
+    for row in rows:
+        p = row.split()
+        if len(p) < 8 or p[6] == "UND" or p[4] != "GLOBAL" or p[7] in names | {"_init", "_fini"}:
+            continue
+        if p[3] == "FUNC":
+            body.append(f"int {p[7]}(void) {{ return 0; }}")
+        elif p[3] == "OBJECT":
+            body.append(f"char {p[7]}[{int(p[2], 0)}];")
+    out.write_text("\n".join(body) + "\n")
+
+
+def build(args, work, mutation=0):
+    cc = args.cross + "gcc"
+    b = work / "build"
+    b.mkdir()
+    shim_out = work / "shim"
+    subprocess.run(["make", "-s", "-C", str(SHIM), f"OUT={shim_out}", f"CROSS_COMPILE={args.cross}",
+                    f"MUTATION={mutation}"], check=True, env={**os.environ, "TMPDIR": str(work)})
+    for name, lib, src in (("devmgr", "usr/lib/libdevmgr_interface.so", "peer_devmgr.c"),
+                           ("cdrp", "jci/lib/libjcicdrp_client.so", "peer_cdrp.c")):
+        gen = b / f"gen_{name}.c"
+        generate_noops(args.stock / lib, gen, [HERE / src])
+        soname = Path(lib).name
+        subprocess.run([cc, *ARM, "-Wno-unused-parameter", "-fPIC", "-shared", f"-Wl,-soname,{soname}",
+                        "-o", str(b / soname), str(HERE / src), str(gen), "-ldl"], check=True)
+    subprocess.run([cc, *ARM, "-fPIC", "-shared", "-o", str(b / "peer_stubs.so"), str(HERE / "peer_stubs.c"),
+                    "-ldl", "-lpthread"], check=True)
+    subprocess.run([cc, *ARM, "-fPIC", "-shared", "-o", str(b / "host_stubs.so"),
+                    str(RECEIVER / "host_stubs.c")], check=True)
+    jl, ul, ll = (args.stock / d for d in ("jci/lib", "usr/lib", "lib"))
+    subprocess.run([cc, *ARM, "-o", str(b / "blm_host"), str(HERE / "blm_host.c"), "-Wl,--no-as-needed",
+                    f"-L{jl}", "-ljcicommon", "-ljcicommon_util", "-ljcism_service", "-ljcids",
+                    f"-Wl,-rpath-link,{jl}:{ul}:{ll}", "-ldl", "-lpthread", "-lrt", "-lm", "-lstdc++",
+                    "-lgcc_s"], check=True, env={**os.environ, "TMPDIR": str(work)})
+    return b, shim_out / "libwaa-jciaapa.so"
+
+
+class Rig:
+    """One guest filesystem view: stock root, /tmp and /data_persist private to this run."""
+
+    def __init__(self, args, work, name, build_dir, shim):
+        self.args, self.root = args, work / name
+        self.tmp = self.root / "tmp"
+        self.dp = self.root / "data_persist"
+        for d in (self.tmp, self.dp, self.root / "dev/bus/usb/001"):
+            d.mkdir(parents=True)
+        self.b = build_dir
+        for f in ("blm_host", "peer_stubs.so", "host_stubs.so"):
+            shutil.copy(build_dir / f, self.dp / f)
+        (self.dp / "waa").mkdir()
+        shutil.copy(shim, self.dp / "waa/libwaa-jciaapa.so")
+        (self.dp / "mx5-aa-dr/logs").mkdir(parents=True)
+        shutil.copy(args.mx5dr, self.dp / "mx5-aa-dr/libmx5dr.so")
+        (self.dp / "mx5-aa-dr/mx5dr.conf").write_text(
+            "mode=SHADOW\nmax_log_bytes=41943040\nmax_log_files=3\nsample_ms=1000\n")
+        (self.dp / "oem-aa-mod").mkdir()
+        shutil.copy(args.libpatch, self.dp / "oem-aa-mod/libpatch-blmjciaapa.so")
+
+    def cmd(self, extra_binds=()):
+        a = self.args
+        c = [a.proot, "-r", str(a.stock), "-w", "/", "-b", f"{self.tmp}:/tmp", "-b", f"{self.dp}:/data_persist",
+             "-b", f"{self.root}/dev:/dev", "-b", "/dev/null", "-b", "/dev/urandom",
+             "-b", f"{self.b}/libdevmgr_interface.so:/usr/lib/libdevmgr_interface.so",
+             "-b", f"{self.b}/libjcicdrp_client.so:/jci/lib/libjcicdrp_client.so"]
+        for host, guest in extra_binds:
+            c += ["-b", f"{host}:{guest}"]
+        return c + ["-q", a.qemu]
+
+
+PRELOADS = {
+    "shim": ["waa"],
+    "shim+aadr+libpatch": ["waa", "mx5dr", "libpatch"],
+    "aadr+libpatch+shim": ["mx5dr", "libpatch", "waa"],
+    "aadr+libpatch": ["mx5dr", "libpatch"],
+    "aadr+shim": ["mx5dr", "waa"],
+}
+PATHS = {"waa": "/data_persist/waa/libwaa-jciaapa.so", "mx5dr": "/data_persist/mx5-aa-dr/libmx5dr.so",
+         "libpatch": "/data_persist/oem-aa-mod/libpatch-blmjciaapa.so",
+         "peers": "/data_persist/peer_stubs.so", "msgq": "/data_persist/host_stubs.so"}
+
+
+def guest_env(preloads, **extra):
+    # LD_LIBRARY_PATH must be a plain variable (qemu's own environment) for the guest loader;
+    # LD_PRELOAD only through QEMU_SET_ENV so the host proot/qemu are not affected.
+    env = {"PATH": os.defpath, "LC_ALL": "C", "LD_LIBRARY_PATH": "/jci/lib:/usr/lib:/lib",
+           "QEMU_SET_ENV": f"LD_PRELOAD={preloads}"}
+    env.update({k: str(v) for k, v in extra.items()})  # plain: values may contain commas
+    return env
+
+
+def preload(names):
+    return ":".join(PATHS[n] for n in names)
+
+
+def slots(text):
+    return {m.group(1): (m.group(2), m.group(3)) for m in re.finditer(r"^SLOT (\S+) (\S+) (\S+)$", text, re.M)}
+
+
+def level1(args, work, b, shim, report):
+    hooks = ["eDevMgrRegisterProcess", "eDevMgrGetDeviceSettings", "aap_start_session",
+             "aap_device_connection_status", "CDRP_SetDeviceSettings", "CDRP_ConnectedDeviceSignal_enable"]
+    baseline = {}
+    for case, names in PRELOADS.items():
+        rig = Rig(args, work, "l1-" + case, b, shim)
+        env = guest_env(preload(names))
+        r = subprocess.run(rig.cmd() + ["/data_persist/blm_host", "bind", "6"], env=env, capture_output=True,
+                           text=True, timeout=120)
+        out = r.stdout
+        (report / f"L1-{case}.log").write_text(out + r.stderr)
+        if "dlopen ok" not in out:
+            raise Fail(f"L1 {case}: BLM did not load\n{out}{r.stderr[-1500:]}")
+        s = slots(out)
+        has_shim = "waa" in names
+        for h in hooks:
+            want = "libwaa-jciaapa.so" if has_shim else None
+            if has_shim and s[h][0] != want:
+                raise Fail(f"L1 {case}: slot {h} bound to {s[h]}, expected the shim")
+            if not has_shim and s[h][0] == "libwaa-jciaapa.so":
+                raise Fail(f"L1 {case}: shim bound without being preloaded")
+        if "PASS-THROUGH ok" not in out or r.returncode:
+            raise Fail(f"L1 {case}: idle pass-through mismatch\n{out}")
+        # pin OK: H1/H7 substitute their wrappers; without the shim the peer gets the caller's own
+        want = "same=0 owner=libwaa-jciaapa.so" if has_shim else "same=1"
+        for api in ("CDRP_ConnectedDeviceSignal_enable cb", "eDevMgrRegisterProcess(mask 8) r=1 enabled"):
+            if not re.search(rf"^IDENTITY {re.escape(api)} {want}", out, re.M):
+                raise Fail(f"L1 {case}: {api} identity, expected {want}\n{out}")
+        others = {k: v for k, v in s.items() if k not in hooks}
+        boot = None
+        if "mx5dr" in names:
+            rows = (rig.dp / "mx5-aa-dr/logs/trace.0.jsonl")
+            if not rows.exists() or not rows.read_text().strip():
+                raise Fail(f"L1 {case}: aa-dr wrote no boot row")
+            boot = json.loads(rows.read_text().splitlines()[0])
+            key = (boot.get("install"), boot.get("session_hooks"), (boot.get("install_diag") or {}).get("owner"))
+            others["aa-dr"] = key
+        flavour = "+".join(n for n in names if n != "waa")
+        if flavour in baseline and baseline[flavour] != others:
+            raise Fail(f"L1 {case}: non-shim slots / aa-dr install differ from the run without the shim:\n"
+                       f"{baseline[flavour]}\n{others}")
+        baseline.setdefault(flavour, others)
+        ok("L1", f"{case}: hooks={'shim' if has_shim else 'stock'} "
+           f"create={s['aap_create_session'][0]} send={s['aap_send_vehicle_data'][0]}"
+           + (f" aa-dr install={boot['install']} sessions={boot.get('session_hooks')}" if boot else ""))
+    pin_mismatch(args, work, b, shim, report)
+    no_blm(args, work, b, shim, report)
+    # aa-dr result itself must stay what aa-dr's own probe expects with libpatch
+    a = baseline["mx5dr+libpatch"]["aa-dr"]
+    if a[0] != "ok" or a[1] != "declined_third_party_interposer":
+        raise Fail(f"L1: aa-dr with libpatch expected install=ok, sessions declined, got {a}")
+
+
+@contextmanager
+def _keep(path):
+    yield str(path)
+
+
+def pin_mismatch(args, work, b, shim, report):
+    """A failed pin: the caller's own callback pointers reach the peers, no control endpoint."""
+    rig = Rig(args, work, "l1-pin-mismatch", b, shim)
+    altered = rig.root / "libaap_interface.so"
+    altered.write_bytes((args.stock / "usr/lib/libaap_interface.so").read_bytes() + b"\0")
+    r = subprocess.run(rig.cmd([(altered, "/usr/lib/libaap_interface.so")]) + ["/data_persist/blm_host", "bind", "2"],
+                       env=guest_env(preload(["waa"])), capture_output=True, text=True, timeout=120)
+    out = r.stdout + r.stderr
+    (report / "L1-pin-mismatch.log").write_text(out)
+    state = rig.tmp / "waa/state"
+    st = state.read_text() if state.exists() else ""
+    if "pin=failed" not in st or (rig.tmp / "waa/ctl").exists():
+        raise Fail(f"L1 pin-mismatch: expected pin=failed and no control FIFO: {st!r}\n{out}")
+    for api in ("CDRP_ConnectedDeviceSignal_enable cb", "eDevMgrRegisterProcess(mask 8) r=1 enabled"):
+        if not re.search(rf"^IDENTITY {re.escape(api)} same=1", out, re.M):
+            raise Fail(f"L1 pin-mismatch: {api} was substituted under a failed pin\n{out}")
+    if "PASS-THROUGH ok" not in out:
+        raise Fail(f"L1 pin-mismatch: pass-through mismatch\n{out}")
+    m = re.search(r"pin failed \(libaap_interface.so sha256 mismatch.*?(\d+) ms\)", (rig.tmp / "waa/log").read_text())
+    if not m:
+        raise Fail("L1 pin-mismatch: missing the single pin-failure log line")
+    ok("L1", f"pin-mismatch: altered libaap_interface.so -> pin=failed (hashing {m.group(1)} ms), no control "
+       "FIFO, H1/H7 hand the caller's own callbacks to the peers, pass-through ok")
+
+
+def no_blm(args, work, b, shim, report):
+    """A process that never loads the BLM (the preload is inherited by children): no side effects."""
+    rig = Rig(args, work, "l1-no-blm", b, shim)
+    r = subprocess.run(rig.cmd() + ["/bin/true"], env=guest_env(preload(["waa"])), capture_output=True,
+                       text=True, timeout=60)
+    if r.returncode or (rig.tmp / "waa").exists():
+        raise Fail(f"L1 no-blm: the shim acted in a process without the BLM: rc={r.returncode} "
+                   f"{list(rig.tmp.iterdir())}")
+    ok("L1", "no-blm: preloaded into /bin/true -> no directory, FIFO, log or thread")
+
+
+MUTATIONS = {  # negative controls: product shim variants (waa_shim.c WAA_MUTATION) and checker tests
+    1: ("H5 leaves the stop's transport at USB", "L4"),
+    2: ("H2 forwards the fake handle to the real devmgr", "L3"),
+    3: ("BLM worker blocked 5 s in H5 during a wireless stop", "L5"),
+    4: ("H1/H7 substitute callbacks under a failed pin", "L2"),
+    5: ("successor events released with the fake detach (round-0 behaviour)", "L4"),
+    6: ("shim timers on the wall clock", "L4"),
+}
+
+
+def run_levels(args, levels, mutation=0, keep=None):
+    EVIDENCE.clear()
+    with (tempfile.TemporaryDirectory(prefix="waa-blm-") if not keep else _keep(keep)) as name:
+        work = Path(name)
+        report = (args.output / (f"mutation-{mutation}" if mutation else "")) if args.output else work / "report"
+        report.mkdir(parents=True, exist_ok=True)
+        b, shim = build(args, work, mutation)
+        try:
+            if "L1" in levels:
+                level1(args, work, b, shim, report)
+            if any(l in levels for l in ("L2", "L3", "L4", "L5", "L6")):
+                from chain import run_chain
+                run_chain(args, work, b, shim, report, levels, Rig, preload, guest_env, Fail, ok)
+        except Fail as e:
+            print(f"FAIL {e}", flush=True)
+            return 1
+        except (OSError, ValueError, EOFError, RuntimeError, subprocess.SubprocessError) as e:
+            import traceback
+            traceback.print_exc()
+            print(f"FAIL {type(e).__name__}: {e}", flush=True)
+            return 1
+    missing = [l for l in levels if not EVIDENCE.get(l)]
+    if missing:
+        print(f"FAIL requested levels produced no evidence: {missing}", flush=True)
+        return 1
+    return 0
+
+
+def main():
+    p = argparse.ArgumentParser()
+    for n in ("stock", "qemu", "proot", "cross", "libpatch", "mx5dr"):
+        p.add_argument("--" + n, required=True)
+    p.add_argument("--levels", default="L1,L2,L3,L4,L5")
+    p.add_argument("--output", type=Path)
+    p.add_argument("--keep", type=Path, help="use this new directory as the work directory and keep it")
+    p.add_argument("--mutations", action="store_true", help="run the negative controls; each must fail")
+    args = p.parse_args()
+    args.stock = Path(args.stock).resolve()
+    levels = [l for l in args.levels.split(",") if l]
+    bad = [l for l in levels if l not in LEVELS]
+    if bad or not levels:
+        print(f"FAIL unknown levels {bad}; known: {','.join(LEVELS)}", flush=True)
+        return 2
+    if args.keep:
+        args.keep.mkdir(parents=True)
+    if args.mutations:
+        from chain import l5_selftest
+        failures = 0
+        for name, fn in l5_selftest().items():
+            print(f"{'CAUGHT' if fn else 'MISSED'} checker {name}", flush=True)
+            failures += not fn
+        for m, (what, lv) in MUTATIONS.items():
+            rc = run_levels(args, ["L2", "L3", "L4", "L5"], m)
+            print(f"{'CAUGHT' if rc else 'MISSED'} mutation {m}: {what}", flush=True)
+            failures += not rc
+        print("PASS all negative controls caught" if not failures else f"FAIL {failures} negative controls missed",
+              flush=True)
+        return 1 if failures else 0
+    rc = run_levels(args, levels, 0, args.keep)
+    if not rc:
+        print("PASS all requested levels: " + ", ".join(f"{l}x{EVIDENCE[l]}" for l in levels), flush=True)
+    return rc
+
+
+if __name__ == "__main__":
+    def terminate(signum, _frame):
+        raise SystemExit(128 + signum)
+    signal.signal(signal.SIGTERM, terminate)
+    sys.exit(main())

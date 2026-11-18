@@ -3,7 +3,14 @@
  * the BLM chain cannot schedule deterministically (waa/shim/README.md, review round 2 R1-R6).
  * The product source is included unchanged; the gate's negative controls patch a copy of it.
  *   unit_shim <tmpdir>   -> prints "ok ..." per case, "UNIT PASS" at the end, exit 0 */
+#define _GNU_SOURCE
+#include <unistd.h>
+/* Every read() in the shim goes through unit_read (declared before the product source is included):
+ * it lets R4 inject a hook-side change at the exact instant the control thread consumes wake bytes. */
+static ssize_t unit_read(int fd, void *buf, size_t n);
+#define read unit_read
 #include "waa_shim.c"
+#undef read
 #include <sys/mman.h>
 #include <sys/wait.h>
 
@@ -396,6 +403,50 @@ static unsigned state_seq(const char *dir)
     const char *s = strstr(b, " seq=");
     return s ? (unsigned)strtoul(s + 5, 0, 10) : ~0u;
 }
+/* R4, deterministic: a producer change lands exactly while the control thread drains the wake pipe
+ * (after it consumed the pending byte(s), before it re-checks its work). The control thread must then
+ * still publish a later change that has no other help. The round-1 scheme (a suppression flag cleared
+ * before the drain) swallows the injected change's byte in the same drain and keeps the flag set, so
+ * the later change writes no byte and the idle thread never wakes: strands every time. */
+static volatile int inject_armed;
+static ssize_t unit_read(int fd, void *buf, size_t n)
+{
+    ssize_t r = read(fd, buf, n);
+    if (fd == g_wake_r && r > 0 && __sync_bool_compare_and_swap(&inject_armed, 1, 0)) {
+        LOCK(); O.seq++; UNLOCK();
+        wake();
+    }
+    return r;
+}
+static unsigned state_seq(const char *dir);
+static int published(const char *dir, int ms_)
+{
+    long long t0 = mono_ms();
+    for (;;) {
+        LOCK(); unsigned want = O.seq; UNLOCK();
+        if (state_seq(dir) == want) return 1;
+        if (mono_ms() - t0 > ms_) return 0;
+        usleep(1000);
+    }
+}
+static void r4_drain_window(const char *dir)
+{
+    for (int round = 0; round < 20; round++) {
+        CHECK(published(dir, 2000), "round %d: not idle at start", round);
+        usleep(20000);                   /* the control thread is asleep in poll(-1) */
+        inject_armed = 1;
+        LOCK(); O.seq++; UNLOCK();       /* change A wakes it; change B is injected inside its drain */
+        wake();
+        CHECK(published(dir, 2000), "round %d: A+B not published", round);
+        CHECK(!inject_armed, "round %d: the injection point was not reached", round);
+        usleep(20000);
+        LOCK(); O.seq++; UNLOCK();       /* change C: only its own wake byte can wake the thread */
+        wake();
+        CHECK(published(dir, 1000), "round %d: a change after a drain-window change was never published "
+              "(lost wakeup)", round);
+    }
+    ok("R4 a change injected at the drain instant, then one more change: published every time (20 rounds, deterministic)");
+}
 static void r4_wake(const char *dir)
 {
     reset();
@@ -466,6 +517,7 @@ int main(int argc, char **argv)
     reset();
     pthread_t t;
     pthread_create(&t, 0, control_thread, (void *)(intptr_t)fd);
+    r4_drain_window(g_dir);
     r4_wake(g_dir);
 
     if (g_fail) { printf("UNIT FAIL\n"); return 1; }

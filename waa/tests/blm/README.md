@@ -19,7 +19,7 @@ requests with their DeviceInfo transport and serial). The shim's own log is neve
 
 | Level | What is asserted |
 |---|---|
-| L0 | host build of `unit_shim.c`, which includes the unchanged product source and drives it with fake BLM callbacks and fake real functions through windows the chain cannot schedule: a USB attach or a wired start between the accept decision and the fake attach (no fake attach, no teardown owed); a late status 0 during a wired session after an unconfirmed stop (clears only `unconfirmed`, wired record kept); 0x300 keeps the wired record until its 0 (10 s fallback); one hold queue keeps devmgr/CDRP arrival order; departure cancels attach and CDRP store; CDRP 4+0 cancel; re-registration invalidates old entries, failed registrations change nothing; overflow delivers (never drops), ends the attempt, sticky `ready=0`; an immediate start error undoes the wired claim; a losing arm publishes nothing; retirement ends without fake callbacks, flushes held events, refuses arm, touches no session (page protected), and waits for an arm in flight; 400 rounds of concurrent hook-side changes each published by the idle control thread within 1 s (wake pipe). |
+| L0 | host build of `unit_shim.c`, which includes the unchanged product source and drives it with fake BLM callbacks and fake real functions through windows the chain cannot schedule: a USB attach or a wired start between the accept decision and the fake attach (no fake attach, no teardown owed); a late status 0 during a wired session after an unconfirmed stop (clears only `unconfirmed`, wired record kept); 0x300 keeps the wired record until its 0 (10 s fallback); one hold queue keeps devmgr/CDRP arrival order; departure cancels attach and CDRP store; CDRP 4+0 cancel; re-registration invalidates old entries, failed registrations change nothing; overflow delivers (never drops), ends the attempt, sticky `ready=0`; an immediate start error undoes the wired claim; a losing arm publishes nothing; retirement ends without fake callbacks, flushes held events, refuses arm, touches no session (page protected), and waits for an arm in flight; wake pipe, deterministic: a change injected (through the harness's `read()` wrapper) at the instant the control thread consumes the wake byte(s), then one more change, must be published every time (20 rounds); plus 400 rounds of concurrent hook-side changes (stress only, never the sole evidence). |
 | L1 | product DSO built from the tracked source: exactly the eight hook exports, no `time`/`sleep`-family import, no mutation switch in the source. BLM loaded like `sm_svclauncher`; the BLM GOT slots of the eight hooks bind to the shim; idle pass-through equals direct calls; with the pin OK the peers receive the shim's wrappers, without the shim the caller's own callbacks; aa-dr installs as without the shim (orders shim:aa-dr:libpatch, aa-dr:libpatch:shim, aa-dr:shim); altered `libaap_interface.so` → `pin=failed`, no FIFO, H1/H7 pass the caller's callbacks unchanged; preloaded into `/bin/true` → no files, no thread. |
 | L2 | jciAAPA's own ServiceInit/ServiceRun: `aap_create_session`=0, registrations wrapped (seen at the peers), `ready=1`. Separate chain with an altered `libaap_interface.so`: the BLM's own mirror table (0x72334) and CDRP callback (0x721c4) reach the peers, `pin=failed`, no FIFO. |
 | L3 | arm → listener → TCP accept → fake attach → BLM StoreDeviceInfo/StartSession → start request at the IPC boundary with transport 2 → VersionRequest; TLS + discovery → 0x302 path with the shim's settings answer (no fake handle at the devmgr peer); SerialID_AA round trip of the ten-record factory format with a previously paired USB phone (8 empty records and the paired one unchanged, one pseudo-serial record added); video setup → video sink → StartBtConnection; BT pairing request → BCA stand-in `BTPairingResult(true)` → ActivateAapSession. |
@@ -40,20 +40,23 @@ aa-dr : libpatch).
 | 2 H2 sends the fake handle to the real devmgr | L3 (fake-handle leak / BLM settings error) |
 | 3 BLM worker blocked 5 s in H5 during a wireless stop | L5 |
 | 4 H1/H7 substitute callbacks under a failed pin | L2 failed-pin chain |
-| 5 held events released with the fake detach (round-0 behaviour) | L4 c/d handoff order |
+| 5 held events released with the fake detach (round-0 behaviour) | L0 (USB AA during an active session), L4 c/d handoff order |
 | 6 shim timers on the wall clock | L4 clock jump |
 | 7 no retirement | L0 retirement, L4 shutdown `ready=0` |
 | 8 fake attach posted without re-checking the attempt | L0 (and L4 h) |
 | 9 late status 0 releases the wired record | L0 |
 | 10 departure keeps the held CDRP store | L0 |
 | 11 overflow drops the event | L0 |
-| 12 round-1 wake suppression flag | L0 wake stress |
+| 12 round-1 wake suppression flag | L0 drain-instant injection (fails in round 0 every time) |
 | 13 immediate start error keeps the wired claim | L0 |
 | 14 losing arm publishes its identity | L0 |
 
 Each control is a list of exact text replacements in `mutations/mutations.py`, applied to a copy of
 the source in the gate's temporary directory (a pattern that no longer matches exactly once is
-reported STALE, a failure). Each control runs only the levels listed for it.
+reported STALE, a failure). Each control runs only the levels listed for it. `--mutations` exits 1 if any
+control is missed or stale. Every control is caught deterministically: the L0 ones by synchronous
+calls or the injected interleaving, 1/2/4 by single-observation checks on every stop/start/registration,
+3 by a 5 s block against the 2 s L5 budget, 6 by a +1 day clock jump against the 30 s start timer.
 
 ## Stubs and substitutions (peers of jciAAPA; none replaces the shim, the BLM, libaap_interface or aap_service)
 

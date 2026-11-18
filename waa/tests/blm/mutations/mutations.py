@@ -19,7 +19,7 @@ MUTATIONS = {
     4: ("H1/H7 substitute callbacks under a failed pin", CHAIN, [
         ("reg && reg->mirror_ctl && pinned();", "reg && reg->mirror_ctl && (pinned() || 1);"),
         ("    int sub = pinned();\n", "    int sub = (pinned(), 1);\n")]),
-    5: ("successor events released with the fake detach (round-0 behaviour)", CHAIN, [
+    5: ("successor events released with the fake detach (round-0 behaviour)", ["L0"] + CHAIN, [
         ("#define HOLDING_LOCKED() (!O.retired && (O.state >= ST_STARTING || O.teardown))",
          "#define HOLDING_LOCKED() (!O.retired && O.state >= ST_STARTING)")]),
     6: ("shim timers on the wall clock (the BLM's time())", CHAIN, [

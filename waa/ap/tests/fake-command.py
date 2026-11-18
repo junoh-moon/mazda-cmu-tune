@@ -16,7 +16,10 @@ elif name == "iptables":
     rules = p.read_text().splitlines()
     rule = " ".join(args[1:])
     if args[0] == "-S":
-        print("-P INPUT DROP")
+        print(
+            "-P INPUT "
+            + ((d / "policy").read_text() if (d / "policy").exists() else "DROP")
+        )
     elif args[0] == "-C":
         sys.exit(0 if rule in rules else 1)
     elif args[0] == "-A":
@@ -34,12 +37,22 @@ elif name == "ip":
         address.touch()
     elif "del" in args:
         address.unlink()
+    elif args[:4] == ["link", "set", "wlan0", "down"]:
+        (d / "sys/flags").write_text("0x1002\n")
+    elif args[:4] == ["link", "set", "wlan0", "up"]:
+        (d / "sys/flags").write_text("0x1003\n")
     elif "address" in args:
         (d / "sys/address").write_text(args[-1] + "\n")
     elif "addr" in args and address.exists():
         print("5: wlan0    inet 192.168.53.1/24 scope global wlan0")
 elif name == "iw":
-    print("Interface wlan0\n  type managed")
+    if args[-2:] == ["type", "managed"]:
+        (d / "kind").write_text("managed")
+    else:
+        print(
+            "Interface wlan0\n  type "
+            + ((d / "kind").read_text() if (d / "kind").exists() else "managed")
+        )
 elif name == "dbus-send" and "org.freedesktop.DBus.GetNameOwner" in args:
     print(
         'method return\n   string ":'
@@ -47,6 +60,9 @@ elif name == "dbus-send" and "org.freedesktop.DBus.GetNameOwner" in args:
         + '"'
     )
 elif name == "dbus-send":
+    if (d / "nms-timeout").exists():
+        (d / "nms-timeout").unlink()
+        sys.exit(1)
     assert os.environ["DBUS_SYSTEM_BUS_ADDRESS"] == "unix:path=/tmp/dbus_service_socket"
     assert args == [
         "--system",
@@ -59,14 +75,29 @@ elif name == "dbus-send":
     ]
     print("method return\n   int32 0\n   int32 " + (d / "mode").read_text())
 elif name == "pidof":
-    sys.exit(1)
+    sys.exit(0 if (d / "other-daemon").exists() else 1)
 elif name == "hostapd_cli":
     if (d / "no-beacon").exists():
         sys.exit(1)
     print("state=ENABLED\nfreq=2437\nchannel=6\nbssid[0]=02:10:20:30:40:50")
 elif name == "hostapd":
+    if (d / "fail-hostapd").exists():
+        sys.exit(42)
+    (d / "kind").write_text("AP")
     (d / "sys/address").write_text("02:10:20:30:40:51\n")
-    time.sleep(90)
+    ctrl = d / "ap/control"
+    ctrl.mkdir(exist_ok=True)
+    endpoint = ctrl / "wlan0"
+    endpoint.unlink(missing_ok=True)
+    with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as s:
+        s.bind(str(endpoint))
+        while True:
+            msg, peer = s.recvfrom(64)
+            if msg == b"STATUS":
+                s.sendto(
+                    b"state=ENABLED\nfreq=2437\nchannel=6\nbssid[0]=02:10:20:30:40:50\n",
+                    peer,
+                )
 elif name == "udhcpd":
     if (d / "fail-dhcp").exists():
         sys.exit(1)

@@ -1,6 +1,6 @@
 """Exercise the normal entry point without privileges, radio, system bus or packet filter."""
 
-import os
+from radio_fixture import radio_fixture
 from pathlib import Path
 import subprocess
 import tempfile
@@ -10,39 +10,7 @@ HERE = Path(__file__).resolve().parents[1]
 AP = HERE / "ap.sh"
 with tempfile.TemporaryDirectory(prefix="waa-ap-") as t:
     d = Path(t)
-    for name in ("ap", "var", "sys", "net", "bin"):
-        (d / name).mkdir(mode=0o700)
-    for name in ("start_network_ready", "start_wifi_ready"):
-        (d / "var" / name).touch()
-    (d / "sys/flags").write_text("0x1003\n")
-    (d / "sys/address").write_text("02:10:20:30:40:50\n")
-    (d / "mode").write_text("0")
-    (d / "rules").write_text("")
-    (d / "net/udp").touch()
-    (d / "var/blmnms_bootjdg").touch()
-    for name in (
-        "busybox",
-        "iptables",
-        "ip",
-        "iw",
-        "dbus-send",
-        "pidof",
-        "hostapd_cli",
-        "hostapd",
-        "udhcpd",
-    ):
-        (d / "bin" / name).symlink_to(HERE / "tests/fake-command.py")
-    env = dict(
-        os.environ,
-        FIXTURE=t,
-        PATH=f"{d}/bin:" + os.environ["PATH"],
-        WAA_AP_CHECK_SECONDS="4",
-        WAA_AP_RUN=str(d / "ap"),
-        WAA_VAR_RUN=str(d / "var"),
-        WAA_BLM_BOOT=str(d / "var/blmnms_bootjdg"),
-        WAA_WLAN_SYS=str(d / "sys"),
-        WAA_PROC_NET=str(d / "net"),
-    )
+    env = radio_fixture(d)
     creds = "AA test\n12345678\n"
 
     def call(*args, ok=True, data=None):
@@ -111,6 +79,15 @@ with tempfile.TemporaryDirectory(prefix="waa-ap-") as t:
         ), r.stdout
         call("up", "6", "5288", data=creds)
         call("up", "11", "5288", ok=False, data=creds)
+        (d / "nms-timeout").touch()
+        for _ in range(80):
+            if not (d / "nms-timeout").exists():
+                break
+            time.sleep(0.1)
+        time.sleep(0.4)
+        assert (
+            not (d / "nms-timeout").exists() and p.poll() is None
+        ), "one unknown NMS reply tore down AP"
         # An OEM restart can come back reporting the same mode under a new owner.
         (d / "block-delete").touch()
         (d / "owner").write_text("1.41")

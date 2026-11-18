@@ -23,7 +23,7 @@ $(ARM_BUILD)/waa-daemon: $(DAEMON_SRC) $(DAEMON_HEADERS)
 .PHONY: daemon test-daemon test-daemon-arm
 daemon: $(BUILD)/waa-daemon
 test: test-daemon
-test-daemon: daemon $(BUILD)/fake_bca
+test-daemon: daemon $(BUILD)/fake_bca $(BUILD)/test_guard
 	$(PYTHON) tests/daemon/test_daemon.py $(abspath $(BUILD))/waa-daemon
 test-daemon-arm:
 	sh tests/daemon/run_arm.sh

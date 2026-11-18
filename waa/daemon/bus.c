@@ -142,8 +142,22 @@ int bca_query(DBusConnection *c, const char *owner, struct bca_event *e)
         return -1;
     dbus_uint32_t id = WAA_SERVICE_ID;
     dbus_message_append_args(m, DBUS_TYPE_UINT32, &id, DBUS_TYPE_INVALID);
-    DBusMessage *r = bus_call(c, m);
+    DBusError err = DBUS_ERROR_INIT;
+    dbus_message_set_auto_start(m, FALSE);
+    DBusMessage *r = dbus_connection_send_with_reply_and_block(c, m, 500, &err);
+    dbus_message_unref(m);
     int rc = r && dbus_message_has_sender(r, owner) ? decode(r, 1, e) : -1;
+    static char last[128];
+    const char *why = err.name  ? err.name
+                      : rc < 0  ? "invalid-reply"
+                      : rc == 0 ? "service-absent"
+                                : "";
+    if (strcmp(why, last)) {
+        snprintf(last, sizeof last, "%.127s", why);
+        if (last[0])
+            note("bca_query_failed reason=%s", last);
+    }
+    dbus_error_free(&err);
     if (r)
         dbus_message_unref(r);
     return rc;

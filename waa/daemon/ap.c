@@ -50,8 +50,14 @@ static void retire(pid_t p)
     if (p <= 0)
         return;
     kill(-p, SIGKILL);
-    while (waitpid(p, NULL, 0) < 0 && errno == EINTR) {
-    }
+    int64_t end = wpp_now_ms() + 500;
+    do {
+        pid_t rc = waitpid(p, NULL, WNOHANG);
+        if (rc == p || (rc < 0 && errno == ECHILD))
+            return;
+        poll(NULL, 0, 20);
+    } while (wpp_now_ms() < end);
+    note("ap_child_reap_pending pid=%ld", (long)p);
 }
 
 /* Bounded command with a bounded capture. A pipe EOF can precede child exit. */

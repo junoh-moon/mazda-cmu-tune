@@ -5,6 +5,7 @@ ulimit -c 0
 tests=$(CDPATH='' cd "$(dirname "$0")" && pwd)
 "$tests/offline.sh"
 python3 "$tests/lifecycle.py"
+python3 "$tests/refusals.py"
 common=$(git -C "$tests" rev-parse --path-format=absolute --git-common-dir)
 main=$(dirname "$common")
 stock=${WAA_STOCK:-$main/private/firmware/na-74.00.324A/rootfs}

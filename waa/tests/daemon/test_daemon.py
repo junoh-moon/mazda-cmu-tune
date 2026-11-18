@@ -1,4 +1,5 @@
 """Exercise the product event loop with private bus, real PTYs and the shim file contract."""
+
 import contextlib
 import os
 from pathlib import Path
@@ -15,6 +16,9 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent / "wpp"))
 import fake_phone as phone
 
+sys.path.insert(0, str(HERE.parents[1] / "ap/tests"))
+from radio_fixture import radio_fixture
+
 DAEMON = sys.argv[1:]
 del sys.argv[1:]
 
@@ -24,7 +28,7 @@ def wait_for(fn, timeout=6):
     while time.monotonic() < end:
         if fn():
             return
-        time.sleep(.025)
+        time.sleep(0.025)
     raise AssertionError(f"timed out waiting for {fn}")
 
 
@@ -32,6 +36,7 @@ class Shim:
     def __init__(self, path):
         self.path = path
         self.serial = "-"
+        self.generation = None
         self.state = "idle"
         self.pin = "ok"
         self.reply = "-"
@@ -60,17 +65,22 @@ class Shim:
             self.state = state or self.state
             self.seq += 1
             tmp = self.path / "tmp"
-            tmp.write_text(f"seq={self.seq} state={self.state} pin={self.pin} wired_busy={self.busy} teardown={self.teardown} "
-                           f"serial={self.serial} ended={self.ended} last_end={self.reason} "
-                           f"last_detail=0x118 cmd_seq={self.cmd} last_cmd={self.reply}\n")
+            generation = f"gen={self.generation} " if self.generation else ""
+            tmp.write_text(
+                f"{generation}seq={self.seq} state={self.state} pin={self.pin} wired_busy={self.busy} teardown={self.teardown} "
+                f"serial={self.serial} ended={self.ended} last_end={self.reason} "
+                f"last_detail=0x118 cmd_seq={self.cmd} last_cmd={self.reply}\n"
+            )
             tmp.chmod(0o600)
             tmp.replace(self.path / "state")
 
     def run(self):
         buf = b""
         while not self.stop.is_set():
-            readers = [fd for fd in [self.fd, self.listener, self.peer] if fd is not None]
-            ready = select.select(readers, [], [], .03)[0]
+            readers = [
+                fd for fd in [self.fd, self.listener, self.peer] if fd is not None
+            ]
+            ready = select.select(readers, [], [], 0.03)[0]
             if self.listener is not None and self.listener in ready:
                 self.peer, _ = self.listener.accept()
                 self.save("starting")
@@ -87,7 +97,7 @@ class Shim:
                 line, buf = buf.split(b"\n", 1)
                 line = line.decode()
                 self.lines.append(line)
-                while self.hold and not self.stop.wait(.02):
+                while self.hold and not self.stop.wait(0.02):
                     pass
                 with self.lock:
                     self.cmd += 1
@@ -136,18 +146,29 @@ class Trial(unittest.TestCase):
         self.proc = self.root / "proc/123"
         self.proc.mkdir(parents=True)
         self.identity(100)
-        (self.proc / "cmdline").write_bytes(b"/jci/bds/bds\0-configFilePath\0/private/bds.xml\0")
-        self.env = dict(os.environ, WAA_STATE=str(self.state), WAA_DIR=str(self.shim.path),
-                        WAA_HMI_BUS=self.addr, WAA_PROC=str(self.proc.parent),
-                        WAA_BDS_XML="/private/bds.xml", WAA_AP=str(HERE / "ap.py"),
-                        WAA_AP_RUN=str(self.ap))
+        (self.proc / "cmdline").write_bytes(
+            b"/jci/bds/bds\0-configFilePath\0/private/bds.xml\0"
+        )
+        self.env = dict(
+            os.environ,
+            WAA_STATE=str(self.state),
+            WAA_DIR=str(self.shim.path),
+            WAA_HMI_BUS=self.addr,
+            WAA_PROC=str(self.proc.parent),
+            WAA_BDS_XML="/private/bds.xml",
+            WAA_AP=str(HERE / "ap.py"),
+            WAA_AP_RUN=str(self.ap),
+        )
         self.daemon = None
 
     def identity(self, start):
-        (self.proc / "stat").write_text("123 (bds) S 1 " + "0 " * 17 + str(start) + " 0\n")
+        (self.proc / "stat").write_text(
+            "123 (bds) S 1 " + "0 " * 17 + str(start) + " 0\n"
+        )
 
     def launch(self, args, **kw):
         p = subprocess.Popen(args, **kw)
+
         def clean():
             if p.poll() is None:
                 p.terminate()
@@ -159,15 +180,29 @@ class Trial(unittest.TestCase):
             for stream in (p.stdout, p.stdin):
                 if stream:
                     stream.close()
+
         self.addCleanup(clean)
         return p
 
     def bus(self):
-        p = self.launch(["dbus-daemon", "--session", "--nofork", "--nopidfile",
-                         "--address=" + self.addr, "--print-address=1"], stdout=subprocess.PIPE)
+        p = self.launch(
+            [
+                "dbus-daemon",
+                "--session",
+                "--nofork",
+                "--nopidfile",
+                "--address=" + self.addr,
+                "--print-address=1",
+            ],
+            stdout=subprocess.PIPE,
+        )
         self.assertTrue(p.stdout.readline().startswith(b"unix:"))
-        self.bca = self.launch([str(HERE.parents[1] / "build/fake_bca"), self.addr],
-                               stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        self.bca = self.launch(
+            [str(HERE.parents[1] / "build/fake_bca"), self.addr],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            text=True,
+        )
         self.assertTrue(self.bca.stdout.readline().startswith("ready "))
 
     def bca_cmd(self, line):
@@ -214,7 +249,9 @@ class Trial(unittest.TestCase):
 
     def happy(self, link):
         ssid, key = (self.state / "credentials").read_text().splitlines()
-        ap = dict(ssid=ssid, key=key, ip="192.168.53.1", port=5288, bssid="02:11:22:33:44:55")
+        ap = dict(
+            ssid=ssid, key=key, ip="192.168.53.1", port=5288, bssid="02:11:22:33:44:55"
+        )
         phone.check_start_request(link.expect(1, 4), ap)
         phone.handshake(link, ap)
         link.send(phone.frame(6, phone.pb([(1, 0)])))
@@ -234,13 +271,13 @@ class Trial(unittest.TestCase):
         with contextlib.ExitStack() as close:
             close.callback(os.close, master)
             self.logged("rfcomm")
-            link.quiet(.2)
+            link.quiet(0.2)
             self.assertFalse(self.shim.lines)
             self.shim.hold = True
             (self.ap / "ready").touch()
             wait_for(lambda: self.shim.lines)
             self.assertEqual(self.shim.lines, ["arm bca:7 192.168.53.1 5288"])
-            link.quiet(.2)
+            link.quiet(0.2)
             self.shim.hold = False
             self.happy(link).close()
             self.logged("disconnected")
@@ -259,7 +296,7 @@ class Trial(unittest.TestCase):
         self.start()
         master, link = self.connect()
         self.logged("pin-failed")
-        link.quiet(.1)
+        link.quiet(0.1)
         os.close(master)
         self.assertFalse(self.shim.lines)
         self.hangup()
@@ -268,7 +305,7 @@ class Trial(unittest.TestCase):
         self.shim.refuse = True
         master, link = self.connect()
         self.logged("arm-refused:wired-session")
-        link.quiet(.1)
+        link.quiet(0.1)
         os.close(master)
         self.hangup()
         self.shim.refuse = False
@@ -300,6 +337,50 @@ class Trial(unittest.TestCase):
         self.assertEqual(len(self.shim.lines), before)
         self.assertIn("arm-refused:wired-session", (self.state / "state").read_text())
 
+    def test_real_ap_script_and_native_guard(self):
+        # Keep stock commands and kernel interfaces inside the existing fixtures.
+        # The AP and daemon share the real worker, live status output and journal.
+        self.env.update(radio_fixture(self.root))
+        self.state.mkdir(mode=0o700)
+        (self.state / "udp").symlink_to(self.root / "net/udp")
+        wrapper = self.root / "guarded-ap"
+        wrapper.write_text(
+            '#!/bin/sh\nexport WAA_GUARD="$TEST_GUARD"\nexec "$TEST_AP" "$@"\n'
+        )
+        wrapper.chmod(0o700)
+        self.env.update(
+            WAA_AP=str(wrapper),
+            TEST_GUARD=str(HERE.parents[1] / "build/test_guard"),
+            TEST_AP=str(HERE.parents[1] / "ap/ap.sh"),
+        )
+        self.start(ready=False)
+        wait_for(lambda: (self.ap / "ready").exists(), 9)
+        # Keep the system idle for a complete native guard cycle.
+        calls = (self.root / "calls").read_bytes()
+        time.sleep(4.5)
+        self.assertEqual((self.root / "calls").read_bytes(), calls)
+        master, link = self.connect()
+        try:
+            phone.check_start_request(
+                link.expect(1, 6), dict(ip="192.168.53.1", port=5288)
+            )
+            self.logged("first_frame_ms=")
+            print(
+                "parked fixture",
+                next(
+                    row for row in self.log().splitlines() if "first_frame_ms=" in row
+                ),
+            )
+            self.logged("bssid=02:10:20:30:40:50")
+            self.stop_daemon()
+            self.assertEqual(self.daemon.returncode, 0)
+            self.assertEqual((self.root / "rules").read_text(), "")
+            self.assertFalse((self.root / "address").exists())
+            self.assertFalse((self.ap / "request").exists())
+            self.assertEqual(self.shim.state, "idle")
+        finally:
+            os.close(master)
+
     def test_ap_disappears_during_arm(self):
         self.start()
         self.shim.hold = True
@@ -309,7 +390,7 @@ class Trial(unittest.TestCase):
             (self.ap / "ready").unlink()
             self.shim.hold = False
             wait_for(lambda: self.shim.state == "idle" and "end" in self.shim.lines)
-            link.quiet(.15)
+            link.quiet(0.15)
         finally:
             os.close(master)
             self.shim.hold = False
@@ -323,10 +404,24 @@ class Trial(unittest.TestCase):
         master, link = self.connect()
         try:
             self.logged("wired-session")
-            link.quiet(.15)
+            link.quiet(0.15)
             self.assertFalse(self.shim.lines)
             self.assertTrue((self.state / "daemon.log.1").exists())
             self.assertLess((self.state / "daemon.log").stat().st_size, 32768)
+        finally:
+            os.close(master)
+
+    def test_shim_process_changed(self):
+        self.shim.generation = "test-boot-1"
+        self.shim.save()
+        self.start()
+        master, link = self.connect()
+        try:
+            link.expect(1, 4)
+            self.shim.generation = "test-boot-2"
+            self.shim.save("idle")
+            self.logged("shim-restarted")
+            self.assertNotIn("end", self.shim.lines)
         finally:
             os.close(master)
 
@@ -337,7 +432,7 @@ class Trial(unittest.TestCase):
         master, link = self.connect()
         try:
             self.logged("teardown-wait")
-            link.quiet(.2)
+            link.quiet(0.2)
             self.assertFalse(self.shim.lines)
             self.shim.teardown = 0
             self.shim.save()
@@ -352,7 +447,7 @@ class Trial(unittest.TestCase):
         master, link = self.connect()
         try:
             self.logged("rfcomm")
-            link.quiet(.1)
+            link.quiet(0.1)
             wait_for(lambda: "ap-late" in self.log(), 13)
             self.assertEqual((self.ap / "calls").read_text(), calls)
             self.assertFalse(self.shim.lines)

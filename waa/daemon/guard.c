@@ -23,17 +23,21 @@ static int idle_owner(DBusConnection *bus, const char *owner)
     DBusMessage *m = dbus_message_new_method_call("com.jci.blm_nms", "/com/jci/blm_nms",
                                                   "com.jci.blm_nms", "WIFI_GetMode");
     if (!m)
-        return 0;
+        return -1;
     dbus_int32_t interface = 100, rc = -1, mode = -1;
     dbus_message_append_args(m, DBUS_TYPE_INT32, &interface, DBUS_TYPE_INVALID);
     DBusMessage *r = bus_call(bus, m);
-    int ok = r && dbus_message_has_sender(r, owner) &&
+    int result = -1; /* unknown until the BLM returns a definite answer */
+    if (r && !dbus_message_has_sender(r, owner))
+        result = 0;
+    else if (r &&
              dbus_message_get_args(r, NULL, DBUS_TYPE_INT32, &rc, DBUS_TYPE_INT32, &mode,
                                    DBUS_TYPE_INVALID) &&
-             rc == 0 && mode == 0;
+             rc == 0 && mode >= 0 && mode <= 2)
+        result = mode == 0;
     if (r)
         dbus_message_unref(r);
-    return ok;
+    return result;
 }
 
 /* The shell checks both exact rules after this snapshot. Any later rule edit
@@ -108,13 +112,9 @@ static int beacon(int fd, const char *mac, const char *freq)
     return strstr(buf, wanted) != NULL;
 }
 
-static int dhcp_socket(const char *pid)
+static int dhcp_socket(DIR *d)
 {
-    char path[128], line[512];
-    snprintf(path, sizeof path, "/proc/%s/fd", pid);
-    DIR *d = opendir(path);
-    if (!d)
-        return 0;
+    char line[512];
     FILE *udp = fopen("/proc/net/udp", "r");
     int alive = 0;
     while (udp && !alive && fgets(line, sizeof line, udp)) {
@@ -136,7 +136,6 @@ static int dhcp_socket(const char *pid)
     }
     if (udp)
         fclose(udp);
-    closedir(d);
     return alive;
 }
 
@@ -151,21 +150,46 @@ int ap_guard(int argc, char **argv)
         return 1;
     int net = socket(AF_INET, SOCK_RAW | SOCK_CLOEXEC, IPPROTO_RAW);
     int ctrl = hostapd_socket(dir);
+    /* Keep the original proc inode pinned across checks, including PID reuse. */
+    char fds[128];
+    snprintf(fds, sizeof fds, "/proc/%s/fd", pid);
+    DIR *dhcp = opendir(fds);
     DBusConnection *bus = bus_open("unix:path=/tmp/dbus_service_socket");
     static char baseline[sizeof table.bytes];
     size_t size = filter_snapshot(net);
-    const char *why = "guard initialization";
-    if (net < 0 || ctrl < 0 || !bus || !size)
+    const char *why = NULL;
+    if (net < 0 || !size)
+        why = "filter snapshot unavailable";
+    else if (ctrl < 0)
+        why = "hostapd control unavailable";
+    else if (!bus)
+        why = "NMS service bus unavailable";
+    else if (!dhcp)
+        why = "DHCP process unavailable";
+    if (why)
         goto done;
     memcpy(baseline, table.bytes, size);
-    if (ap_status(ip, actual, &mhz) || strcmp(actual, mac))
+    if (ap_status(ip, actual, &mhz) || strcmp(actual, mac)) {
+        why = "initial AP facts";
         goto done;
+    }
+    unsigned unknown = 0;
     for (;;) {
         if (!access(stop, F_OK)) {
             why = NULL;
             break;
         }
-        if (!idle_owner(bus, owner)) {
+        int idle = idle_owner(bus, owner);
+        if (idle < 0) {
+            if (!unknown++)
+                fprintf(stderr, "waa-ap: NMS sample unknown\n");
+            if (unknown >= 9) {
+                why = "NMS unknown for 32 s";
+                break;
+            }
+        } else
+            unknown = 0;
+        if (idle == 0) {
             why = "NMS owner or mode";
             break;
         }
@@ -173,7 +197,7 @@ int ap_guard(int argc, char **argv)
             why = "hostapd STATUS";
             break;
         }
-        if (!dhcp_socket(pid)) {
+        if (!dhcp_socket(dhcp)) {
             why = "DHCP socket";
             break;
         }
@@ -181,7 +205,10 @@ int ap_guard(int argc, char **argv)
         memset(&ifr, 0, sizeof ifr);
         strcpy(ifr.ifr_name, "wlan0");
         if (ioctl(net, SIOCGIFADDR, &ifr) ||
-            ((struct sockaddr_in *)&ifr.ifr_addr)->sin_addr.s_addr != inet_addr(ip)) {
+            ((struct sockaddr_in *)&ifr.ifr_addr)->sin_addr.s_addr != inet_addr(ip) ||
+            ioctl(net, SIOCGIFNETMASK, &ifr) ||
+            ((struct sockaddr_in *)&ifr.ifr_netmask)->sin_addr.s_addr !=
+                inet_addr("255.255.255.0")) {
             why = "AP address";
             break;
         }
@@ -192,6 +219,8 @@ int ap_guard(int argc, char **argv)
         poll(NULL, 0, 4000);
     }
 done:
+    if (dhcp)
+        closedir(dhcp);
     bus_close(bus);
     if (ctrl >= 0)
         close(ctrl);

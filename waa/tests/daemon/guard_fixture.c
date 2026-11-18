@@ -25,13 +25,14 @@ int __wrap_socket(int family, int type, int protocol)
 int __wrap_ioctl(int fd, unsigned long request, ...)
 {
     (void)fd;
-    if (request != SIOCGIFADDR)
+    if (request != SIOCGIFADDR && request != SIOCGIFNETMASK)
         return -1;
     va_list args;
     va_start(args, request);
     struct ifreq *r = va_arg(args, struct ifreq *);
     va_end(args);
-    ((struct sockaddr_in *)&r->ifr_addr)->sin_addr.s_addr = inet_addr("192.168.53.1");
+    ((struct sockaddr_in *)&r->ifr_addr)->sin_addr.s_addr =
+        inet_addr(request == SIOCGIFADDR ? "192.168.53.1" : "255.255.255.0");
     return 0;
 }
 
@@ -76,8 +77,10 @@ DBusMessage *bus_call(DBusConnection *c, DBusMessage *m)
     if (!dbus_message_is_method_call(m, "com.jci.blm_nms", "WIFI_GetMode"))
         abort();
     dbus_message_unref(m);
+    if (!access("unknown", F_OK))
+        return NULL;
     DBusMessage *r = dbus_message_new(DBUS_MESSAGE_TYPE_METHOD_RETURN);
-    dbus_message_set_sender(r, access("new-owner", F_OK) ? ":1.7" : ":1.8");
+    dbus_message_set_sender(r, access("new-owner", F_OK) ? ":1.22" : ":1.8");
     dbus_int32_t zero = 0;
     dbus_message_append_args(r, DBUS_TYPE_INT32, &zero, DBUS_TYPE_INT32, &zero, DBUS_TYPE_INVALID);
     return r;
@@ -85,7 +88,7 @@ DBusMessage *bus_call(DBusConnection *c, DBusMessage *m)
 int ap_status(char ip[16], char mac[18], unsigned *freq)
 {
     strcpy(ip, "192.168.53.1");
-    strcpy(mac, "02:11:22:33:44:55");
+    strcpy(mac, "02:10:20:30:40:50");
     *freq = 2437;
     return 0;
 }

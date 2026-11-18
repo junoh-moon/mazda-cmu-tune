@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """An AP with an externally controlled readiness edge. All effects are in the fixture."""
+
 import os
-import signal
 import sys
 import time
 from pathlib import Path
@@ -15,7 +15,7 @@ if action == "up":
     (run / "worker").write_text(str(os.getpid()))
     try:
         while not (run / "stop").exists():
-            time.sleep(.03)
+            time.sleep(0.03)
     finally:
         (run / "worker").unlink(missing_ok=True)
 elif action == "down":
@@ -24,12 +24,14 @@ elif action == "down":
         for _ in range(100):
             if not (run / "worker").exists():
                 break
-            time.sleep(.03)
+            time.sleep(0.03)
     (run / "stop").unlink(missing_ok=True)
 elif action == "status":
     ready = (run / "ready").exists() and (run / "worker").exists()
     print("ready=" + ("yes" if ready else "no"))
-    print("bssid=02:11:22:33:44:55\nip=192.168.53.1\nchannel=6\nfrequency_mhz=2437\ndhcp=up")
+    print(
+        "bssid=02:11:22:33:44:55\nip=192.168.53.1\nchannel=6\nfrequency_mhz=2437\ndhcp=up"
+    )
     sys.exit(0 if ready else 1)
 else:
     sys.exit(64)

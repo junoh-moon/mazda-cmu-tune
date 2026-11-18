@@ -17,7 +17,7 @@ struct record {
 
 struct receiver {
     unsigned long seq, cmd_seq, ended;
-    char state[16], pin[16], serial[64], last_end[64], detail[16], reply[80];
+    char gen[64], state[16], pin[16], serial[64], last_end[64], detail[16], reply[80];
     int wired, teardown;
 };
 
@@ -31,6 +31,7 @@ int bds_find(struct record *r);
 int bds_same(const struct record *r);
 int shim_state(struct receiver *s);
 int shim_command(const char *cmd);
+const char *shim_blocked(const struct receiver *s);
 
 DBusConnection *bus_open(const char *address);
 void bus_close(DBusConnection *c);

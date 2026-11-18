@@ -96,11 +96,15 @@ STATUS
 }
 
 status() {
+    bssid=unknown; actual_chan=unknown; freq=unknown; ip=unknown; dhcp=down
     if [ -f "$s/request" ] && read -r channel port < "$s/request"; then
-        if facts && read -r expected < "$s/ready" && [ ! -f "$s/stop" ] &&
+        if [ -f "$s/ready" ] && read -r expected supervisor born < "$s/ready" &&
+            [ -n "$supervisor" ] && [ -n "$born" ] && [ ! -f "$s/stop" ] &&
+            [ "$(awk '$3!="Z" {print $22}' "/proc/$supervisor/stat" 2>/dev/null)" = "$born" ] &&
+            facts &&
             [ "$(blm_owner)" = "$expected" ] && idle_mode; then ready=yes; else ready=no; fi
     else
-        ready=no; bssid=unknown; actual_chan=unknown; freq=unknown; ip=unknown; dhcp=down
+        ready=no
     fi
     printf 'ready=%s\nbssid=%s\nip=%s\nchannel=%s\nfrequency_mhz=%s\ndhcp=%s\n' \
         "$ready" "$bssid" "$ip" "$actual_chan" "$freq" "$dhcp"
@@ -198,6 +202,7 @@ start_child() {
         printf "%s %s\n" "$p" "$born" > "$1.tmp" && mv "$1.tmp" "$1" || exit 1
         shift; exec 9>&-; exec "$@"' sh "$s/$child.child" "$@" 8>&- >"$s/$child.log" 2>&1 &
     started_pid=$!
+    case $child in hostapd) host_pid=$started_pid;; dhcp) dhcp_pid=$started_pid;; esac
     for attempt in 1 2 3; do
         [ ! -s "$s/$child.child" ] || return 0
         kill -0 "$started_pid" 2>/dev/null || die "could not start $child, inspect $s/$child.log"
@@ -232,11 +237,6 @@ esac
 if [ ! -d "$s" ]; then mkdir -m 700 "$s" 2>/dev/null || [ -d "$s" ] || die 'cannot create private run directory'; fi
 [ ! -L "$s" ] && [ "$(stat -c '%u:%a' "$s")" = "$(id -u):700" ] || die 'unsafe run directory owner or permissions'
 if [ "$action" = status ]; then
-    exec 9>"$s/session.lock"
-    if flock -n 9; then
-        printf 'ready=no\nbssid=unknown\nip=unknown\nchannel=unknown\nfrequency_mhz=unknown\ndhcp=down\n'
-        exit 1
-    fi
     status; exit $?
 fi
 # Serialize admitting a worker and requesting stop. The second lock lasts
@@ -249,6 +249,7 @@ if [ "$action" = down ]; then
         for delay in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do sleep 1; flock -n 9 && break; done
         flock -n 9 || die 'timed out waiting for supervisor'
     fi
+    rm -f "$s/stop" || die 'could not clear stop marker'
     cleanup || die 'cleanup incomplete, retry down'
     exit 0
 fi
@@ -256,11 +257,23 @@ if ! flock -n 9; then
     if same_request && [ ! -f "$s/stop" ]; then status || :; exit 0; fi
     die 'a different or stopping AP session holds wlan0'
 fi
+rm -f "$s/stop" || die 'could not clear stop marker'
 requested_channel=$channel; requested_port=$port
 cleanup || die 'previous session needs cleanup'
 channel=$requested_channel; port=$requested_port
 printf '%s %s\n' "$channel" "$port" > "$s/request" || die 'cannot journal AP request'
-finish() { rc=$?; trap - EXIT; cleanup || { error 'cleanup incomplete, retry down'; rc=1; }; exit "$rc"; }
+report_exit() {
+    [ -n "$2" ] || return 0
+    # wait is only for a child of this shell which has already exited.
+    if ! kill -0 "$2" 2>/dev/null || [ "$(awk '{print $3}' "/proc/$2/stat" 2>/dev/null)" = Z ]; then
+        wait "$2"; status_code=$?
+        log "$1 exited status=$status_code"
+    fi
+}
+finish() { rc=$?; trap - EXIT
+    report_exit hostapd "${host_pid:-}"
+    report_exit dhcp "${dhcp_pid:-}"
+    cleanup || { error 'cleanup incomplete, retry down'; rc=1; }; exit "$rc"; }
 trap finish EXIT
 trap 'touch "$s/stop"' HUP INT TERM
 write_configs || die 'cannot write private AP configuration'
@@ -281,11 +294,13 @@ while [ "$attempt" -lt 60 ]; do
     [ ! -f "$s/stop" ] || exit 0
     if facts; then break; fi
     sleep 1
-    identity hostapd && identity dhcp || die "daemon exited, inspect $s/hostapd.log and $s/dhcp.log"
+    identity hostapd || die 'hostapd exited during readiness'
+    identity dhcp || die 'DHCP exited during readiness'
 done
 [ "$(blm_owner)" = "$owner" ] && facts && idle_mode ||
     die "readiness failed: enabled=$enabled bssid=$bssid ip=$ip channel=$actual_chan freq=$freq dhcp=$dhcp (check firewall/NMS if all ready)"
-printf '%s\n' "$owner" > "$s/ready" || die 'cannot mark AP ready'
+born=$(awk '{print $22}' "/proc/$$/stat") || die 'cannot identify supervisor'
+printf '%s %s %s\n' "$owner" "$$" "$born" > "$s/ready.tmp" && mv "$s/ready.tmp" "$s/ready" || die 'cannot mark AP ready'
 log "ready at uptime $(uptime_s), bssid=$bssid ip=$ip channel=$actual_chan"
 if [ -n "${WAA_GUARD:-}" ]; then
     # In daemon mode this single long-lived native guard performs no periodic forks.
@@ -298,9 +313,18 @@ if [ -n "${WAA_GUARD:-}" ]; then
     if [ -f "$s/stop" ]; then wait "$guard_pid" 2>/dev/null || :; exit 0; fi
     exit "$guard_rc"
 fi
+unknown=0
 while [ ! -f "$s/stop" ]; do
     sleep "${WAA_AP_CHECK_SECONDS:-12}"
     [ ! -f "$s/stop" ] || break
-    [ "$(blm_owner)" = "$owner" ] || die 'BLM owner changed, releasing AP'
-    idle_mode && facts || die 'lost NMS idle state, AP, DHCP, address or firewall'
+    if current=$(blm_owner); then
+        [ "$current" = "$owner" ] || die 'BLM owner changed, releasing AP'
+        idle_mode; mode_rc=$?
+        [ "$mode_rc" != 1 ] || die 'NMS took wlan0, releasing AP'
+    else
+        mode_rc=2
+    fi
+    if [ "$mode_rc" = 0 ]; then unknown=0; else unknown=$((unknown+1)); fi
+    [ "$unknown" -lt 3 ] || die 'three consecutive unknown NMS samples'
+    facts || die 'lost AP, DHCP, address or firewall'
 done

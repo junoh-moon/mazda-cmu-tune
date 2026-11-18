@@ -50,6 +50,7 @@ int shim_state(struct receiver *s)
     if (n <= 0 || n == (ssize_t)sizeof(buf) - 1)
         return -1;
     buf[n] = 0;
+    s->gen[0] = 0;
     /* The contract names fields; a later shim may append or reorder them. */
     static const char *const names[] = {"seq",      "cmd_seq",     "ended",   "wired_busy",
                                         "teardown", "state",       "pin",     "serial",
@@ -60,6 +61,11 @@ int shim_state(struct receiver *s)
         if (!eq)
             return -1;
         *eq++ = 0;
+        if (!strcmp(t, "gen")) {
+            if (!*eq || s->gen[0] || strlen(eq) >= sizeof s->gen)
+                return -1;
+            strcpy(s->gen, eq);
+        }
         for (unsigned i = 0; i < sizeof names / sizeof names[0]; i++) {
             if (strcmp(t, names[i]))
                 continue;
@@ -98,4 +104,17 @@ int shim_state(struct receiver *s)
         strcpy(fields[i].dst, values[i + 5]);
     }
     return 0;
+}
+
+const char *shim_blocked(const struct receiver *s)
+{
+    if (s->teardown)
+        return "teardown-wait";
+    if (strcmp(s->pin, "ok"))
+        return !strcmp(s->pin, "failed") ? "pin-failed" : "pin-pending";
+    if (s->wired)
+        return "wired-session";
+    if (strcmp(s->state, "idle"))
+        return "shim-busy";
+    return NULL;
 }

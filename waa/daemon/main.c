@@ -34,7 +34,8 @@ static struct {
     unsigned device, freq;
     unsigned long cmd_seq, ended;
     int64_t seen, end_warn, first_deadline, arm_until, starting, next_lapse;
-    const char *blocked;
+    const char *blocked, *shim_exit;
+    char wait_reason[sizeof ((struct receiver *)0)->reply];
     char path[32], serial[64], ip[16], mac[18], ssid[33], key[64];
     char shim_phase[16], shim_gen[64], ready[PATH_MAX], session[PATH_MAX], wired_gen[64];
 } d;
@@ -58,11 +59,13 @@ static int recover_shim(pid_t parent)
     struct receiver s;
     if (shim_state(&s))
         return -1;
+    char gen[sizeof s.gen];
+    strcpy(gen, s.gen);
     /* A previous writer may have died during listener IPC. The parent is
        already serving the phone. Never issue an end ahead of that arm. */
     if (!strcmp(s.state, "arming"))
         note("recovery_wait state=arming");
-    while (!strcmp(s.state, "arming")) {
+    while (!strcmp(s.state, "arming") && !s.retired && !strcmp(s.gen, gen)) {
         if (stopping || getppid() != parent)
             return -1;
         if (shim_control_gone())
@@ -71,8 +74,8 @@ static int recover_shim(pid_t parent)
         if (shim_state(&s))
             return -1;
     }
-    char gen[sizeof s.gen];
-    strcpy(gen, s.gen);
+    if (s.retired || strcmp(s.gen, gen))
+        return 0;
     unsigned long before = s.cmd_seq;
     if (shim_control_gone())
         return 0;
@@ -83,7 +86,7 @@ static int recover_shim(pid_t parent)
     int64_t end = wpp_now_ms() + 5500;
     do {
         if (!shim_state(&s)) {
-            if (strcmp(s.gen, gen))
+            if (s.retired || strcmp(s.gen, gen))
                 return 0;
             if (s.cmd_seq > before && !strcmp(s.reply, "end") && !strcmp(s.state, "idle")) {
                 note("shim_end_ack cleanup=%s", s.cleanup);
@@ -117,37 +120,56 @@ static void stop_offers(const char *reason)
     note("offers_stopped reason=%s", reason);
 }
 
+/* ServiceTerm can leave both files live indefinitely. Forget command ownership
+   before unwinding so cleanup never writes into a retiring or replacement BLM. */
+static void release_generation(const char *reason, const char *gen)
+{
+    if (!d.shim_exit)
+        note("shim-retired reason=%s gen=%s releasing_ap=1", reason, gen);
+    d.shim_exit = reason;
+    d.owned = d.pending = d.retiring = d.end_pending = 0;
+}
+
+static int generation_ended(const struct receiver *s)
+{
+    if (s->retired)
+        release_generation("service-stop", s->gen);
+    else if (*d.shim_gen && strcmp(d.shim_gen, s->gen))
+        release_generation("shim-restarted", d.shim_gen);
+    return d.shim_exit != NULL;
+}
+
 /* A phone deadline or hangup can precede the arm reply. Never overlap commands
    or let a late acknowledgement start an offer on the next phone connection. */
 static void retire_offer(void)
 {
     struct receiver s;
-    if (!d.owned || shim_state(&s))
+    if (!d.owned || shim_state(&s) || generation_ended(&s))
         return;
-    if (!strcmp(s.gen, d.shim_gen)) {
-        if (d.end_pending) {
-            if (s.cmd_seq == d.cmd_seq || strcmp(s.state, "idle")) {
-                if (d.end_warn && wpp_now_ms() >= d.end_warn) {
-                    note("shim_end_unknown");
-                    d.end_warn = 0;
-                }
-                return;
+    if (d.end_pending) {
+        if (s.cmd_seq == d.cmd_seq || strcmp(s.state, "idle")) {
+            if (d.end_warn && wpp_now_ms() >= d.end_warn) {
+                note("shim_end_unknown");
+                d.end_warn = 0;
             }
-            note("shim_end_%s cleanup=%s", !strcmp(s.reply, "end") ? "ack" : "reconciled",
-                 s.cleanup);
-        } else {
-            if (d.pending && s.cmd_seq == d.cmd_seq)
+            return;
+        }
+        note("shim_end_%s cleanup=%s", !strcmp(s.reply, "end") ? "ack" : "reconciled",
+             s.cleanup);
+    } else {
+        if (d.pending && s.cmd_seq == d.cmd_seq)
+            return;
+        if (!strcmp(s.pin, "failed"))
+            stop_offers("pin-failed");
+        int refused = d.pending && s.cmd_seq == d.cmd_seq + 1 &&
+                      !strncmp(s.reply, "arm-refused:", 12);
+        if (!refused && strcmp(s.state, "idle") && !strcmp(s.serial, d.serial)) {
+            if (shim_command("end\n"))
                 return;
-            if (!strcmp(s.reply, "arm-refused:pin-failed"))
-                stop_offers("pin-failed");
-            if (strcmp(s.state, "idle") && !strcmp(s.serial, d.serial)) {
-                if (shim_command("end\n"))
-                    return;
-                d.end_pending = 1;
-                d.cmd_seq = s.cmd_seq;
-                d.end_warn = wpp_now_ms() + 8000;
-                return;
-            }
+            d.end_pending = 1;
+            d.cmd_seq = s.cmd_seq;
+            d.end_warn = wpp_now_ms() + 8000;
+            return;
         }
     }
     d.owned = d.pending = d.retiring = d.end_pending = 0;
@@ -199,7 +221,8 @@ static void defer_admission(const char *reason)
     if (!d.record.stopped && !d.wired && !d.start_started) {
         d.phase = WAIT_AP;
         d.retry_arm = wpp_now_ms() + QUERY_MS;
-        d.blocked = "admission-retry";
+        snprintf(d.wait_reason, sizeof d.wait_reason, "%s", reason);
+        d.blocked = d.wait_reason;
     }
 }
 
@@ -314,13 +337,18 @@ static void arm(void)
         d.blocked = d.recovery ? "startup-recovery" : "previous-arm-pending";
         return;
     }
-    const char *blocked = shim_state(&s) ? "shim-unavailable" : shim_blocked(&s);
+    int available = !shim_state(&s);
+    if (available && generation_ended(&s))
+        return;
+    const char *blocked = available ? shim_blocked(&s) : "shim-unavailable";
     if (blocked) {
-        if (!strcmp(blocked, "pin-failed"))
-            stop_offers(blocked);
+        if (available && !strcmp(s.pin, "failed"))
+            stop_offers("pin-failed");
         else if ((!d.blocked || strcmp(blocked, d.blocked)) && wpp_now_ms() >= d.next_lapse)
-            note("admission_wait reason=%s", blocked);
-        d.blocked = blocked;
+            note("admission_wait reason=%s pin=%s gen=%s", blocked,
+                 available ? s.pin : "-", available ? s.gen : "-");
+        snprintf(d.wait_reason, sizeof d.wait_reason, "%s", blocked);
+        d.blocked = d.wait_reason;
         if (!strcmp(blocked, "wired-session"))
             d.phase = IDLE;
         return;
@@ -337,7 +365,7 @@ static void arm(void)
         return;
     if (wpp_now_ms() >= d.next_lapse)
         note("ap_ready ip=%s bssid=%s frequency=%u dhcp=up", d.ip, d.mac, d.freq);
-    if (stopping)
+    if (stopping || shim_state(&s) || generation_ended(&s) || shim_blocked(&s))
         return;
     char cmd[100];
     snprintf(cmd, sizeof cmd, "arm bca:%u %s %u\n", d.device, d.ip, RECEIVER_PORT);
@@ -360,12 +388,18 @@ static void receiver_tick(void)
 {
     struct receiver s;
     if (shim_state(&s)) {
-        finish("shim-state-unavailable", 1);
+        if (shim_control_gone())
+            release_generation("fifo-loss", d.shim_gen);
+        else
+            finish("shim-state-unavailable", 1);
         return;
     }
-    if (strcmp(d.shim_gen, s.gen)) {
-        d.owned = 0;
-        finish("shim-restarted", 1);
+    if (generation_ended(&s))
+        return;
+    if (s.overflow) {
+        d.owned = 0; /* the shim ends the attempt itself */
+        finish("hold-overflow", 0);
+        d.blocked = "hold-overflow";
         return;
     }
     if (d.phase == WAIT_ARM) {
@@ -375,14 +409,17 @@ static void receiver_tick(void)
             return;
         }
         d.pending = 0;
-        if (!strcmp(s.reply, "arm-refused:pin-failed"))
+        if (!strcmp(s.pin, "failed"))
             stop_offers("pin-failed");
         if (s.cmd_seq != d.cmd_seq + 1 || strcmp(s.reply, "arm-ok")) {
             if (s.cmd_seq == d.cmd_seq + 1 && !strncmp(s.reply, "arm-refused:", 12))
                 d.owned = 0;
-            if (d.record.stopped || strstr(s.reply, "wired") || strstr(s.reply, "usb-attach"))
+            if (d.record.stopped || !strcmp(s.reply, "arm-refused:wired-session") ||
+                !strcmp(s.reply, "arm-refused:usb-attach")) {
+                snprintf(d.wait_reason, sizeof d.wait_reason, "%s", s.reply);
+                d.blocked = d.wait_reason;
                 finish(d.record.stopped ? "quiesce" : s.reply, !d.record.stopped);
-            else
+            } else
                 defer_admission(s.reply);
             return;
         }
@@ -443,7 +480,14 @@ static int prepare_start(void)
         defer_admission("ap-lost-before-offer");
         return 0;
     }
-    if (shim_state(&s) || strcmp(d.shim_gen, s.gen) || s.cmd_seq != d.cmd_seq + 1 ||
+    int state_ok = !shim_state(&s);
+    if (state_ok && generation_ended(&s))
+        return 0;
+    if (shim_control_gone()) {
+        release_generation("fifo-loss", d.shim_gen);
+        return 0;
+    }
+    if (!state_ok || s.overflow || s.cmd_seq != d.cmd_seq + 1 ||
         strcmp(s.reply, "arm-ok") || strcmp(s.state, "armed") || strcmp(s.serial, d.serial) ||
         s.wired || s.teardown || strcmp(s.pin, "ok") || strcmp(s.cleanup, "confirmed") ||
         s.ended != d.ended) {
@@ -504,6 +548,8 @@ static void session_tick(int revents, int check_shim)
     int64_t now = wpp_now_ms();
     if (d.retiring && check_shim)
         retire_offer();
+    if (d.shim_exit)
+        return;
     if (d.phase != OFFERED && (revents & (POLLHUP | POLLERR))) {
         hangup();
         return;
@@ -536,6 +582,8 @@ static void session_tick(int revents, int check_shim)
         arm();
     if (d.phase >= WAIT_ARM && check_shim)
         receiver_tick();
+    if (d.shim_exit)
+        return;
     if (d.phase < WRITE_START) {
         /* Silent until admitted. Keep the PTY drained even after a wired/user exit. */
         char buf[4096];
@@ -638,7 +686,7 @@ static int watch_shim(void)
 static void observe_idle_shim(void)
 {
     struct receiver s;
-    if (shim_state(&s))
+    if (shim_state(&s) || generation_ended(&s))
         return;
     if (!strcmp(s.pin, "failed"))
         stop_offers("pin-failed");
@@ -680,6 +728,9 @@ static int run(void)
     int last_query = INT_MIN, watch = -1, read_bus = 1;
     /* Recovery may wait for an old arm or for a previous radio worker.
        Fence both before starting a new AP, while the parent services BCA. */
+    struct receiver initial;
+    if (!shim_state(&initial) && generation_ended(&initial))
+        return ap_down();
     pid_t parent = getpid();
     d.recovery = fork();
     if (d.recovery < 0)
@@ -699,7 +750,7 @@ static int run(void)
     d.ap_released = d.record.radio != AP_INITIAL;
     if (d.record.radio == AP_RETRY_USED)
         stop_offers("ap-retry-exhausted");
-    while (!stopping && !d.fatal) {
+    while (!stopping && !d.shim_exit && !d.fatal) {
         int64_t now = wpp_now_ms();
         if (d.recovery) {
             int status;
@@ -719,19 +770,15 @@ static int run(void)
             if (watch < 0)
                 watch = watch_shim();
             observe_idle_shim();
+            if (*d.shim_gen && !d.shim_exit && shim_control_gone())
+                release_generation("fifo-loss", d.shim_gen);
+            if (d.shim_exit)
+                break;
             if (d.phase == OFFERED) {
                 long memory = available_kib();
                 if (memory >= 0 && memory < END_KIB) {
                     note("memory_end free_buf_cache_kib=%ld", memory);
                     finish("low-memory", 0);
-                }
-            }
-            if (*d.shim_gen && !d.record.stopped) {
-                struct receiver s;
-                if (shim_control_gone() || (!shim_state(&s) && strcmp(s.gen, d.shim_gen))) {
-                    note("shim-retired releasing_ap=1");
-                    d.owned = d.pending = d.retiring = d.end_pending = 0;
-                    break;
                 }
             }
             if (d.record.pid && !d.record.stopped && !bds_same(&d.record))
@@ -948,13 +995,13 @@ static int run(void)
             }
             observe_idle_shim();
         }
-        if (!stopping)
+        if (!stopping && !d.shim_exit)
             session_tick(f[1].revents, watch < 0 || f[3].revents || !rc || health);
     }
     if (d.wired)
         resource_sample("wired", SAMPLE_END);
     if (d.phase != IDLE)
-        finish(stopping ? "sigterm" : "quiesce", 0);
+        finish(d.shim_exit ? d.shim_exit : stopping ? "sigterm" : "quiesce", 0);
     int64_t until = wpp_now_ms() + 8000;
     while (d.retiring && wpp_now_ms() < until) {
         retire_offer();
@@ -968,7 +1015,8 @@ static int run(void)
     bus_close(bus);
     hangup();
     if (d.recovery) {
-        kill(d.recovery, SIGTERM);
+        if (!d.shim_exit)
+            kill(d.recovery, SIGTERM);
         int status;
         pid_t child;
         do {
@@ -977,7 +1025,7 @@ static int run(void)
         if (child < 0 || !WIFEXITED(status) || WEXITSTATUS(status))
             d.fatal = 1;
     }
-    if ((worker_started || d.ap_released) && ap_down())
+    if ((worker_started || d.ap_released || d.shim_exit) && ap_down())
         d.fatal = 1;
     return d.fatal ? -1 : 0;
 }
@@ -1019,7 +1067,7 @@ int main(int argc, char **argv)
         return 1;
     unlink(d.session);
     int rc = run();
-    note("exit reason=%s", stopping           ? "sigterm"
+    note("exit reason=%s", d.shim_exit ? d.shim_exit : stopping ? "sigterm"
                            : d.record.stopped ? "offers-stopped"
                                               : d.record.reason);
     return rc ? 1 : 0;

@@ -40,13 +40,16 @@ class Shim:
         self.serial = "-"
         self.generation = "fixture-1"
         self.cleanup = "confirmed"
-        self.registered = True
+        self.registered = self.cdrp = True
+        self.retired = self.overflow = self.held_events = 0
         self.state = "idle"
         self.pin = "ok"
-        self.reply = "-"
+        self.reply = "none"
         self.ended = self.seq = self.cmd = 0
-        self.reason = "-"
+        self.reason = "none"
+        self.detail = 0
         self.busy = self.teardown = 0
+        self.wired_deadline = 0
         self.refuse = False
         self.hold = False
         self.path.mkdir(mode=0o700)
@@ -60,35 +63,60 @@ class Shim:
         self.thread = threading.Thread(target=self.run)
         self.thread.start()
 
-    def save(self, state=None):
+    def why(self):
+        for blocked, reason in (
+            (self.pin != "ok", "pin"), (self.retired, "retired"),
+            (self.overflow, "hold-overflow"), (self.state != "idle", "busy"),
+            (self.teardown, "teardown"), (self.cleanup != "confirmed", "cleanup-unconfirmed"),
+            (self.busy, "wired-session"), (not self.registered, "no-devmgr-registration"),
+            (not self.cdrp, "no-cdrp-registration"), (self.held_events, "held-events"),
+        ):
+            if blocked:
+                return reason
+        return "-"
+
+    def save(self, state=None, reason="disconnected", detail=0x118):
         with self.lock:
-            if state == "idle" and self.state != "idle":
+            if state == "idle" and self.state in ("armed", "starting", "active"):
                 self.ended += 1
-                self.reason = "disconnected"
+                self.reason, self.detail = reason, detail
             self.state = state or self.state
             self.seq += 1
             tmp = self.path / "tmp"
-            generation = f"gen={self.generation} " if self.generation else ""
-            ready = int(
-                self.registered
-                and self.pin == "ok"
-                and self.state == "idle"
-                and not self.teardown
-                and not self.busy
-                and self.cleanup == "confirmed"
-            )
+            why = self.why()
             tmp.write_text(
-                f"cleanup={self.cleanup} future=ignored ready={ready} "
-                f"{generation}seq={self.seq} state={self.state} pin={self.pin} wired_busy={self.busy} teardown={self.teardown} "
+                f"cleanup={self.cleanup} future=ignored ready={int(why == '-')} why={why} "
+                f"retired={self.retired} overflow={self.overflow} gen={self.generation} "
+                f"seq={self.seq} state={self.state} pin={self.pin} wired_busy={self.busy} teardown={self.teardown} "
                 f"serial={self.serial} ended={self.ended} last_end={self.reason} "
-                f"last_detail=0x118 cmd_seq={self.cmd} last_cmd={self.reply}\n"
+                f"last_detail={hex(self.detail) if self.detail else '0'} cmd_seq={self.cmd} last_cmd={self.reply}\n"
             )
             tmp.chmod(0o600)
             tmp.replace(self.path / "state")
 
+    def restart(self, generation):
+        with self.lock:
+            self.generation = generation
+            self.seq = self.cmd = self.ended = 0
+            self.retired = self.overflow = self.busy = self.teardown = 0
+            self.serial, self.reply, self.reason, self.detail = "-", "none", "none", 0
+            self.state = "idle"
+            self.wired_deadline = 0
+            self.save()
+
+    def wired_status(self, status):
+        with self.lock:
+            if status == 0x300:  # DISCONNECTED retains the wired claim
+                self.wired_deadline = time.monotonic() + 10
+            elif status == 0:
+                self.busy = self.wired_deadline = 0
+            self.save()
+
     def run(self):
         buf = b""
         while not self.stop.is_set():
+            if self.wired_deadline and time.monotonic() >= self.wired_deadline:
+                self.wired_status(0)
             readers = [
                 fd for fd in [self.fd, self.listener, self.peer] if fd is not None
             ]
@@ -118,22 +146,26 @@ class Shim:
                 with self.lock:
                     self.cmd += 1
                     if line.startswith("arm "):
-                        if self.refuse:
-                            self.reply = "arm-refused:" + self.refuse
+                        reason = self.refuse or self.why()
+                        if reason in ("-", "usb-attach", "wired-session") and self.listener is None:
+                            self.listener = socket.socket()
+                            self.listener.bind(("127.0.0.1", 0))
+                            self.listener.listen(1)
+                            self.tcp = self.listener.getsockname()
+                        if self.refuse == "wired-session":
+                            self.busy = 1  # wired start won while listener IPC was in flight
+                        if reason != "-":
+                            self.reply = "arm-refused:" + reason
                             self.save()
                         else:
                             self.serial = "WAA-BCA" + line.split()[1].split(":")[1]
-                            if self.listener is None:
-                                self.listener = socket.socket()
-                                self.listener.bind(("127.0.0.1", 0))
-                                self.listener.listen(1)
-                            self.tcp = self.listener.getsockname()
+                            self.reason, self.detail = "none", 0
                             self.reply = "arm-ok"
                             self.save("armed")
                     elif line == "end":
                         self.close_tcp()
                         self.reply = "end"
-                        self.save("idle")
+                        self.save("idle", "control", 0)
                     else:
                         raise ValueError(line)
 
@@ -343,9 +375,13 @@ class Trial(unittest.TestCase):
 
     def test_failed_pin_arm_reply_latched_once(self):
         self.start()
-        self.shim.refuse = "pin-failed"
+        self.shim.hold = True
         master, link = self.connect()
         try:
+            wait_for(lambda: self.shim.lines)
+            # Defensive reply decoding. A real failed activation normally only publishes state.
+            self.shim.pin = "failed"
+            self.shim.hold = False
             self.logged("offers_stopped reason=pin-failed")
             self.expect_hold(link)
             link.quiet(0.2)
@@ -365,6 +401,8 @@ class Trial(unittest.TestCase):
         os.close(master)
         self.hangup()
         self.shim.refuse = False
+        self.shim.wired_status(0)
+        self.logged("transport=wired sample=end")
         master, link = self.connect()
         link.expect(1, 4)
         os.close(master)
@@ -377,6 +415,118 @@ class Trial(unittest.TestCase):
         link.expect(3, 2)
         os.close(master)
         self.logged("finish reason=pty-drop failures=1")
+
+    def test_lost_arm_keeps_previous_result_and_listener_private(self):
+        self.start()
+        for reason in ("usb-attach", "wired-session"):
+            with self.subTest(reason=reason):
+                self.shim.serial, self.shim.reason, self.shim.detail = "WAA-BCA8", "disconnected", 0x118
+                self.shim.refuse = reason
+                master, link = self.connect()
+                self.addCleanup(os.close, master)
+                self.expect_hold(link)
+                wait_for(lambda: self.shim.reply == "arm-refused:" + reason)
+                link.quiet(0.2)
+                self.assertIsNotNone(self.shim.listener)
+                self.assertEqual((self.shim.serial, self.shim.reason, self.shim.detail),
+                                 ("WAA-BCA8", "disconnected", 0x118))
+                self.hangup()
+                self.logged("rfcomm_down")
+        self.assertNotIn("pty_write_ms=", self.log())
+        self.assertNotIn("end", self.shim.lines)
+
+    def test_abandoned_busy_refusal_does_not_end_previous_serial(self):
+        self.shim.hold = True
+        self.start()
+        master, _ = self.connect()
+        wait_for(lambda: self.shim.lines)
+        os.close(master)
+        self.logged("lapse reason=link-closed")
+        # A refusal can report the same last successful serial as the
+        # abandoned command. That identity gives no ownership of the attempt.
+        self.shim.serial = "WAA-BCA7"
+        self.shim.save("armed")
+        self.shim.hold = False
+        wait_for(lambda: self.shim.cmd > 0)
+        self.stop_daemon()
+        self.assertEqual(self.shim.lines, ["arm bca:7 192.168.53.1 5288"])
+
+    def test_pending_pin_refusal_can_retry(self):
+        self.shim.hold = True
+        self.start()
+        master, link = self.connect()
+        self.addCleanup(os.close, master)
+        wait_for(lambda: self.shim.lines)
+        self.shim.pin = "pending"
+        self.shim.hold = False
+        self.expect_hold(link)
+        self.assertEqual(self.shim.reply, "arm-refused:pin")
+        self.assertNotIn("offers_stopped", self.log())
+        self.shim.pin = "ok"
+        self.shim.save()
+        link.expect(1, 7)
+
+    def test_overflow_after_offer_preserves_breaker_and_holds_next_dial(self):
+        self.start()
+        master, link = self.connect()
+        self.addCleanup(os.close, master)
+        link.expect(1, 4)
+        # The TCP accept can precede the daemon's next shim snapshot.
+        self.shim.save("starting")
+        self.shim.overflow = 1
+        self.shim.save("idle", "hold-overflow", 4)
+        self.logged("finish reason=hold-overflow failures=0 stopped=0")
+        self.assertFalse((self.ap / "session").exists())
+        self.hangup()
+        another, next_link = self.connect()
+        self.addCleanup(os.close, another)
+        self.expect_hold(next_link)
+        next_link.quiet(0.2)
+        self.assertEqual(len(self.shim.lines), 1)
+
+    def test_retired_armed_with_live_fifo(self):
+        self.start()
+        master, link = self.connect()
+        self.addCleanup(os.close, master)
+        link.expect(1, 4)
+        self.shim.retired = 1
+        self.shim.save("idle", "service-stop", 0)
+        self.assertEqual(self.daemon.wait(7), 0)
+        self.logged("reason=service-stop")
+        self.assertFalse((self.ap / "worker").exists())
+        self.assertFalse((self.ap / "session").exists())
+        self.assertNotIn("end", self.shim.lines)
+        self.assertIn(" 0 0 ", (self.state / "state").read_text())
+
+    def test_already_retired_has_no_admission(self):
+        self.shim.retired = 1
+        self.shim.save()
+        self.start(bus=False, ready=False)
+        self.assertEqual(self.daemon.wait(7), 0)
+        self.assertNotIn("up", (self.ap / "calls").read_text().splitlines())
+        self.assertFalse(self.shim.lines)
+
+    def test_v3_readiness_reasons(self):
+        self.shim.cdrp = False
+        self.shim.save()
+        self.start()
+        master, link = self.connect()
+        self.addCleanup(os.close, master)
+        self.expect_hold(link)
+        self.logged("admission_wait reason=no-cdrp-registration")
+        self.shim.cdrp = True
+        self.shim.held_events = 1
+        self.shim.save()
+        self.logged("admission_wait reason=held-events")
+        self.shim.held_events = 0
+        self.shim.overflow = 1
+        self.shim.save()
+        self.logged("admission_wait reason=hold-overflow")
+        link.quiet(0.4)
+        self.assertFalse(self.shim.lines)
+        self.assertIn(" 0 0 ", (self.state / "state").read_text())
+        self.shim.restart("fixture-2")
+        link.expect(1, 4)
 
     def test_breaker_survives_daemon_restart(self):
         self.start()
@@ -504,8 +654,11 @@ class Trial(unittest.TestCase):
             self.logged("wired-session")
             self.expect_hold(link)
             link.quiet(120)
-            self.shim.busy = 0
-            self.shim.save()
+            self.shim.wired_status(0x300)
+            self.assertEqual(self.shim.why(), "wired-session")
+            self.assertNotIn("transport=wired sample=end", self.log())
+            self.shim.wired_status(0)
+            self.logged("transport=wired sample=end")
             link.quiet(0.5)
             self.assertFalse(self.shim.lines)
             self.assertTrue((self.state / "daemon.log.1").exists())
@@ -520,8 +673,7 @@ class Trial(unittest.TestCase):
         master, link = self.connect()
         try:
             link.expect(1, 4)
-            self.shim.generation = "test-boot-2"
-            self.shim.save("idle")
+            self.shim.restart("test-boot-2")
             self.logged("shim-restarted")
             self.assertNotIn("end", self.shim.lines)
         finally:
@@ -533,7 +685,7 @@ class Trial(unittest.TestCase):
         self.start()
         master, link = self.connect()
         try:
-            self.logged("teardown-wait")
+            self.logged("admission_wait reason=teardown")
             self.expect_hold(link)
             link.quiet(0.2)
             self.assertFalse(self.shim.lines)
@@ -620,7 +772,6 @@ class Trial(unittest.TestCase):
         self.shim.registered = True
         self.shim.save()
         wait_for(lambda: self.shim.lines)
-        self.shim.save("arming")
         link.quiet(6)
         self.shim.hold = False
         link.expect(1, 2)
@@ -963,8 +1114,8 @@ class Trial(unittest.TestCase):
         self.logged("shim=armed")
         time.sleep(0.3)
         self.assertNotIn("pty_write_ms=", self.log())
-        self.shim.save("idle")
-        self.logged("lapse reason=disconnected")
+        self.shim.save("idle", "usb-aa-attach", 0x2001)
+        self.logged("lapse reason=usb-aa-attach")
         self.assertIn(" 0 0 ", (self.state / "state").read_text())
 
         self.hangup()
@@ -1083,22 +1234,25 @@ class Trial(unittest.TestCase):
         self.assertEqual((self.state / "credentials").read_text(), "broken")
 
     def test_restart_holds_during_recovery_fence(self):
+        self.shim.hold = True
         self.start()
-        m, link = self.connect()
+        m, _ = self.connect()
         try:
-            link.expect(1, 4)
+            wait_for(lambda: self.shim.lines)
             self.daemon.kill()
             self.daemon.wait(3)
         finally:
             os.close(m)
-        self.shim.save("arming")
+        # The real control thread is in listener IPC. Until it returns the
+        # published snapshot is still idle and the recovery end is in the FIFO.
+        self.assertEqual(self.shim.state, "idle")
         self.start(bus=False)
         dial = time.monotonic()
         m, link = self.connect(query=True)
         self.addCleanup(os.close, m)
         self.expect_hold(link, dial)
         link.quiet(9)  # the old synchronous recovery abandoned the orphan at 8 s
-        self.shim.save("armed")
+        self.shim.hold = False
         self.logged("recovered")
         link.expect(1, 5)
         link.quiet(0.3)

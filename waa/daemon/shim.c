@@ -64,8 +64,8 @@ int shim_state(struct receiver *s)
     buf[n] = 0;
     /* The contract names fields; a later shim may append or reorder them. */
     static const char *const names[] = {
-        "seq", "cmd_seq", "ended",    "wired_busy",  "teardown", "ready", "state",
-        "pin", "serial",  "last_end", "last_detail", "last_cmd", "gen",   "cleanup"};
+        "seq", "cmd_seq", "ended",    "wired_busy",  "teardown", "ready", "retired", "overflow", "state",
+        "pin", "serial",  "last_end", "last_detail", "last_cmd", "gen",   "cleanup", "why"};
     char *values[sizeof names / sizeof names[0]] = {0}, *save = NULL;
     for (char *t = strtok_r(buf, " \t\r\n", &save); t; t = strtok_r(NULL, " \t\r\n", &save)) {
         char *eq = strchr(t, '=');
@@ -83,52 +83,45 @@ int shim_state(struct receiver *s)
     for (unsigned i = 0; i < sizeof values / sizeof values[0]; i++)
         if (!values[i])
             return -1;
-    unsigned long num[6];
-    for (unsigned i = 0; i < 6; i++) {
+    unsigned long num[8];
+    for (unsigned i = 0; i < 8; i++) {
         char *end;
         errno = 0;
         num[i] = strtoul(values[i], &end, 10);
-        if (*end || values[i][0] < '0' || values[i][0] > '9' || errno)
+        if (*end || values[i][0] < '0' || values[i][0] > '9' || errno || (i >= 3 && num[i] > 1))
             return -1;
     }
-    if (num[3] > 1 || num[4] > 1 || num[5] > 1)
-        return -1;
     s->seq = num[0];
     s->cmd_seq = num[1];
     s->ended = num[2];
     s->wired = (int)num[3];
     s->teardown = (int)num[4];
     s->ready = (int)num[5];
+    s->retired = (int)num[6];
+    s->overflow = (int)num[7];
     struct {
         char *dst;
         size_t size;
     } fields[] = {{s->state, sizeof s->state},   {s->pin, sizeof s->pin},
                   {s->serial, sizeof s->serial}, {s->last_end, sizeof s->last_end},
                   {s->detail, sizeof s->detail}, {s->reply, sizeof s->reply},
-                  {s->gen, sizeof s->gen},       {s->cleanup, sizeof s->cleanup}};
+                  {s->gen, sizeof s->gen},       {s->cleanup, sizeof s->cleanup},
+                  {s->why, sizeof s->why}};
     for (unsigned i = 0; i < sizeof fields / sizeof fields[0]; i++) {
-        if (strlen(values[i + 6]) >= fields[i].size)
+        if (strlen(values[i + 8]) >= fields[i].size)
             return -1;
-        strcpy(fields[i].dst, values[i + 6]);
+        strcpy(fields[i].dst, values[i + 8]);
     }
     return 0;
 }
 
 const char *shim_blocked(const struct receiver *s)
 {
+    if (s->retired)
+        return "retired";
+    if (s->overflow)
+        return "hold-overflow";
     if (!strcmp(s->pin, "failed"))
         return "pin-failed";
-    if (s->ready)
-        return NULL;
-    if (!strcmp(s->cleanup, "unconfirmed"))
-        return "cleanup-unconfirmed";
-    if (s->teardown)
-        return "teardown-wait";
-    if (strcmp(s->pin, "ok"))
-        return "pin-pending";
-    if (s->wired)
-        return "wired-session";
-    if (strcmp(s->state, "idle"))
-        return "shim-busy";
-    return "shim-not-ready";
+    return s->ready ? NULL : s->why;
 }

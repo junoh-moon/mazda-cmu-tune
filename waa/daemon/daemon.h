@@ -20,8 +20,8 @@ struct record {
 struct receiver {
     unsigned long seq, cmd_seq, ended;
     char gen[64], state[16], pin[16], serial[64], last_end[64], detail[16], reply[80];
-    int wired, teardown, ready;
-    char cleanup[16];
+    int wired, teardown, ready, retired, overflow;
+    char cleanup[16], why[64];
 };
 
 const char *setting(const char *name, const char *fallback);

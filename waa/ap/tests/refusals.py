@@ -2,9 +2,8 @@
 
 import subprocess
 import tempfile
-import time
 from pathlib import Path
-from radio_fixture import radio_fixture
+from radio_fixture import radio_fixture, wait_worker
 
 ap = Path(__file__).resolve().parents[1] / "ap.sh"
 with tempfile.TemporaryDirectory(prefix="waa-ap-safety-") as tmp:
@@ -48,13 +47,7 @@ with tempfile.TemporaryDirectory(prefix="waa-ap-safety-") as tmp:
         try:
             p.stdin.write(creds)
             p.stdin.close()
-            for _ in range(150):
-                if (d / "ap/ready").exists() or p.poll() is not None:
-                    break
-                time.sleep(0.05)
-            assert (
-                p.poll() is None and (d / "ap/ready").exists()
-            ), "stale stop blocked admission"
+            wait_worker(p, (d / "ap/ready").exists, "AP ready after stale stop")
             assert (d / "kind").read_text() == "AP"
             p.kill()
             p.wait(4)

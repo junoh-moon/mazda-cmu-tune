@@ -372,8 +372,7 @@ class Trial(unittest.TestCase):
         self.assertEqual(len(self.shim.listens), 1)
         self.shim.listen_refusal = None
         (self.ap / "assigned").unlink()
-        wait_for(lambda: not (self.ap / "address").exists())
-        time.sleep(0.1)
+        self.logged("listen_address present=0")
         (self.ap / "assigned").touch()
         self.logged("reply=listen-ok")
         self.assertEqual(len(self.shim.listens), 2)
@@ -384,13 +383,16 @@ class Trial(unittest.TestCase):
         self.start()
         for attempt in (1, 2, 3):
             wait_for(lambda: self.log().count("reply=listen-refused:") == attempt, 7)
-            self.shim.held_events = 1
+            # A wired active/end sample acknowledges each observed ready edge.
+            # Keep the low level published until the daemon consumes it.
+            self.shim.busy = 1
             self.shim.save()
-            time.sleep(0.1)
-            self.shim.held_events = 0
+            wait_for(lambda: self.log().count("transport=wired sample=active") == attempt)
+            sent = [int(row.split()[0]) for row in self.log().splitlines() if "listen_sent " in row]
+            wait_for(lambda: time.monotonic_ns() // 1000000 >= sent[-1] + 1000)
+            self.shim.busy = 0
             self.shim.save()
-        time.sleep(1.25)
-        self.shim.save()
+            wait_for(lambda: self.log().count("transport=wired sample=end") == attempt)
         self.stop_daemon()
         self.assertEqual(len(self.shim.listens), 3)
         times = [int(row.split()[0]) for row in self.log().splitlines() if "listen_sent " in row]
@@ -404,6 +406,7 @@ class Trial(unittest.TestCase):
         self.logged("memory_block decision=listen")
         self.assertFalse(self.shim.listens)
         self.memory(150 * 1024)
+        self.shim.save()  # Wake the poll loop to sample the new admission memory.
         self.logged("reply=listen-ok")
         self.assertEqual(len(self.shim.listens), 1)
         self.assertFalse(self.shim.lines)

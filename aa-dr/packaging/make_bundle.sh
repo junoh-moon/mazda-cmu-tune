@@ -3,8 +3,10 @@
 set -eu
 DEFAULT_MODE=OBSERVE
 SHELL_ONLY=0
+WIRELESS=0
 while [ "$#" -gt 0 ]; do
   case "$1" in
+    --wireless) WIRELESS=1; shift;;
     --shell-only) SHELL_ONLY=1; shift;;
     --default-mode=OBSERVE|--default-mode=SHADOW|--default-mode=BETA) DEFAULT_MODE=${1#--default-mode=}; shift;;
     --*) echo 'Unknown bundle option' >&2; exit 2;;
@@ -21,7 +23,18 @@ build_dir=$(dirname -- "$lib")
 [ -f "$build_dir/libmx5dr-ldstap.so" ] || { echo "Missing sibling libmx5dr-ldstap.so build" >&2; exit 1; }
 [ -f "$build_dir/mx5dr-sha256" ] || { echo "Missing sibling static mx5dr-sha256 build" >&2; exit 1; }
 [ -f "$lib" ] && [ ! -e "$dest" ] || { echo 'Input missing or output already exists' >&2; exit 1; }
+if [ "$WIRELESS" = 1 ] && [ "$SHELL_ONLY" != 1 ]; then
+  echo 'The parked wireless trial requires the authorized-shell bundle' >&2; exit 2
+fi
 mkdir -p "$dest"
+if [ "$WIRELESS" = 1 ]; then
+  mkdir -p "$dest/waa/ap"
+  cp "$build_dir/waa/libwaa-jciaapa.so" "$build_dir/waa/waa-daemon" "$dest/waa/"
+  cp "$HERE/../../waa/ap/ap.sh" "$HERE/../../waa/ap/lib.sh" "$dest/waa/ap/"
+  for file in waa_arm.sh start_waa.sh stop_waa.sh waa_export.sh waa_space.sh; do cp "$HERE/$file" "$dest/$file"; done
+  chmod 0755 "$dest/waa/waa-daemon" "$dest/waa/ap/ap.sh"
+  (cd "$dest/waa" && sha256sum libwaa-jciaapa.so waa-daemon ap/ap.sh ap/lib.sh > payload.sha256)
+fi
 printf '%s\n' "$DEFAULT_MODE" > "$dest/bundle-default-mode"
 for file in trial install.sh rebaseline.sh prune_logs.sh bundle-version uninstall.sh purge.sh export_logs.sh common.sh edit_service.awk edit_autostart.awk edit_bds.awk bt.sha256 arm.sh start_collector.sh stop_collector.sh finish_capture.sh trial_status.sh trial_status.awk startup_diagnostics.sh reboot_cmu.sh firmware.sha256 mx5dr.conf; do cp "$HERE/$file" "$dest/$file"; done
 cp "$lib" "$dest/libmx5dr.so"

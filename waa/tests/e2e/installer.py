@@ -1,0 +1,136 @@
+#!/usr/bin/env python3
+"""Authorized-shell candidate handoff on the stock ash/ARM guard replica."""
+import argparse
+import os
+from pathlib import Path
+import shutil
+import sys
+import tarfile
+
+ROOT = Path(__file__).resolve().parents[3]
+sys.path.insert(0, str(ROOT / 'aa-dr/tests/gates'))
+import emu
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--bundle', required=True)
+    parser.add_argument('--supply-pending-install-hooks', action='store_true',
+                        help='Test unit 3a while the unit-2 installer caller changes are pending')
+    opts = parser.parse_args()
+    stock, proot, qemu, work = emu.environment()
+    bundle = emu.unpack(opts.bundle, work / 'bundle')
+    r = emu.Replica(work, 'wireless-handoff', stock, proot, qemu)
+    try:
+        r.build(bundle)
+        for name in ('jci/bds/BdsConfiguration.xml', 'jci/bds/bds'):
+            target = r.root / name
+            target.parent.mkdir(exist_ok=True, parents=True)
+            shutil.copy2(stock / name, target)
+        rc, out = r.guest(['/bin/sh', '/tmp/mnt/sda1/install.sh'], label='Install shell candidate')
+        if not r.check('real guard verified installed wireless candidate', rc == 0 and
+                       (r.base / 'guard/waa-prepare').read_text().endswith('prepared=yes\nreason=ok\n')):
+            return r.summary()
+        # Unit 2 owns install.sh this round. Apply its documented tool-copy and
+        # AWK argument on the guest filesystem until that caller lands. When it
+        # lands require the actual installed block and copies instead.
+        start = r.root / 'usr/bin/autostart'
+        if 'start_waa.sh' not in start.read_text():
+            if not opts.supply_pending_install_hooks:
+                r.check('candidate installer enabled the wireless handoff', False)
+                return r.summary()
+            r.emit('Integration seam: supplying the pending install.sh tool-list and AWK argument')
+            rc, out = r.sh('''cd /tmp/mnt/sda1 || exit 1
+for f in start_waa.sh stop_waa.sh waa_arm.sh waa_export.sh; do
+    cp "$f" "/data_persist/mx5-aa-dr/tools/$f" || exit 1
+done
+awk -v action=add -v wireless=1 -f edit_autostart.awk /usr/bin/autostart > /tmp/with-wireless &&
+cat /tmp/with-wireless > /usr/bin/autostart''', 'Supply installer-owned caller for replica')
+            if not r.check('integration caller installed', rc == 0):
+                return r.summary()
+        rc, out = r.guest(['/bin/sh', '/data_persist/mx5-aa-dr/tools/waa_arm.sh'], label='Explicit test authorization')
+        if not r.check('single arm', rc == 0 and 'waa_arm_result=armed' in out):
+            return r.summary()
+        r.reboot('selected boot')
+        # The normal SM branch executes before there is an SM process. Proc is
+        # authored exactly as in emu.py. Preserve every byte of the owned block.
+        shutil.rmtree(r.root / 'proc/266')
+        block = start.read_text().split(emu.BEGIN + 'SMCFG_NORMALMODE\n', 1)[1].split(emu.END, 1)[0]
+        (r.root / 'dev/urandom').write_bytes(os.urandom(64))
+        (r.root / 'var/run').mkdir(parents=True, exist_ok=True)
+        # Collector evidence is covered separately. Keep its startup path
+        # absent in this guest so a 24-hour collector cannot outlive the case.
+        collector = r.base / 'tools/start_collector.sh'
+        collector.rename(collector.with_suffix('.held'))
+        proc_view = r'''
+mkdir -p /proc/266/fd /proc/311/fd
+printf '%s\000' /jci/sm/sm -f "$SMCFG_NORMALMODE" -e /tmp/smevents.txt > /proc/266/cmdline
+ln -s /jci/sm/sm /proc/266/exe
+echo sm > /proc/266/comm
+printf '%s\000' /jci/bds/bds -interface dbus -configFilePath /data_persist/mx5-aa-dr/waa/BdsConfiguration.xml > /proc/311/cmdline
+ln -s /jci/bds/bds /proc/311/exe
+echo '311 (bds) S 1 1 1 0 0 0 0 0 0 0 0 0 0 0 0 0 1 0 3456 0' > /proc/311/stat
+echo bds > /proc/311/comm
+touch /proc/266/maps /proc/311/maps
+'''
+        damaged = r.clone('changed-payload')
+        try:
+            # Positive selection first, change one byte before the launcher
+            # observes BDS. Both the receipt and argv still match the trial.
+            rc, out = damaged.sh('SMCFG_NORMALMODE=$(/data_persist/mx5-aa-dr/guard/mx5dr-guard '
+                                 'select /jci/sm/sm.conf) || exit 1\n' + proc_view +
+                                 'echo changed >> /data_persist/mx5-aa-dr/waa/ap/lib.sh\n'
+                                 'sh /data_persist/mx5-aa-dr/tools/start_waa.sh --worker "$SMCFG_NORMALMODE"\n'
+                                 'cat /data_persist/waa/launch.log', 'Changed installed payload')
+            r.check('real guard rejects changed payload at launch', rc == 0 and
+                    'daemon was not started: waa_inputs' in out and
+                    not (damaged.base.parent / 'waa/daemon.log').exists())
+        finally:
+            damaged.log.close()
+        script = "SMCFG_NORMALMODE=/jci/sm/sm.conf\n" + block + proc_view + r'''
+cd /data_persist/waa
+for i in $(seq 1 40); do
+    [ ! -e launch.log ] || { cat launch.log; exit 1; }
+    [ ! -e credentials ] || break
+    sleep 1
+done
+grep 'startup boot=' daemon.log && test -s credentials || exit 1
+cp credentials /data_persist/mx5-aa-dr/backups/old-wireless/credentials || exit 1
+cp credentials /data_persist/mx5-aa-dr/backups/old-wireless/autostart.before || exit 1
+/bin/sh /tmp/mnt/sda1/export_logs.sh /tmp/mnt/sda1
+'''
+        backup = r.base / 'backups/old-wireless'
+        backup.mkdir()
+        leaked = backup / 'credentials'
+        rc, out = r.sh(script, 'Guard -> owned block -> detached launcher -> ARM daemon -> stop/export',
+                       timeout=220)
+        if not r.check('real daemon starts, freezes and exports its final row',
+                       rc == 0 and 'wireless_export=verified' in out):
+            return r.summary()
+        archive, = [p for p in (r.root / 'tmp/mnt/sda1').glob('mx5dr-logs-*.tar*')
+                    if not p.name.endswith('.sha256')]
+        key = leaked.read_bytes().splitlines()[1]
+        with tarfile.open(archive) as tar:
+            files = {m.name: tar.extractfile(m).read() for m in tar if m.isfile()}
+        r.check('no key or private configuration in any archive member',
+                all(key not in data and Path(name).name not in ('credentials', 'hostapd.conf',
+                    'dhcp.conf', 'leases', 'environ', 'waa-arm', 'waa-consumed', 'waa-last')
+                    for name, data in files.items()))
+        r.check('export joined running session before copying',
+                any(k.endswith('/wireless-stop.txt') and b'waa_stop=stopped' in v for k, v in files.items())
+                and any(k.endswith('/wireless/daemon.log') and b'exit reason=stop-marker' in v
+                        for k, v in files.items()))
+        r.check('receipt consumed', not (r.base / 'guard/waa-arm').exists())
+        rc, out = r.guest(['/bin/sh', '/tmp/mnt/sda1/uninstall.sh'], label='Disarm and remove policy')
+        r.check('uninstalled', rc == 0)
+        r.reboot('off boot')
+        rc, out = r.guest(['/bin/sh', '/tmp/mnt/sda1/purge.sh', '/tmp/mnt/sda1'], label='Verified purge')
+        r.check('both roots absent after off boot', rc == 0 and not r.base.exists()
+                and not (r.base.parent / 'waa').exists())
+        return r.summary()
+    finally:
+        r.log.close()
+
+
+if __name__ == '__main__':
+    sys.exit(main())

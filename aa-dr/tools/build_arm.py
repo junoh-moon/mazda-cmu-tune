@@ -19,7 +19,18 @@ REPO = Path(__file__).resolve().parents[1]
 TARGET = 'arm-cortexa9_neon-linux-gnueabi'
 ARTIFACTS = ('libmx5dr.so', 'libmx5dr-vimtap.so', 'libmx5dr-ldstap.so', 'mx5dr-collector',
              'mx5dr-guard', 'mx5dr-sha256')
+WIRELESS_ARTIFACTS = ('waa/libwaa-jciaapa.so', 'waa/waa-daemon')
 RECORD = 'arm-build.json'
+
+
+def wireless_inputs(repo):
+    root = repo.parent / 'waa'
+    patterns = ('Makefile', 'daemon/*.c', 'daemon/*.h', 'daemon/Makefile.inc',
+                'shim/Makefile', 'shim/*.c', 'shim/*.h', 'wpp/*.c', 'wpp/*.h',
+                'ap/ap.sh', 'ap/lib.sh')
+    return {p.relative_to(root).as_posix(): digest(p)
+            for pattern in patterns for p in sorted(root.glob(pattern))}
+
 # Regression guard for the LDS DSO's own static TLS, including worst-case
 # alignment padding. The published 7,288-byte image repeatedly crashed in a
 # partial OEM SM QEMU run; this cap does not prove total process stack headroom.
@@ -123,12 +134,13 @@ def check_attributes(path, readelf):
         raise ValueError('Unexpected ARM attributes or TEXTREL: ' + path.name)
     if re.search(r'\((?:RPATH|RUNPATH)\)', report):
         raise ValueError('Unexpected RPATH/RUNPATH: ' + path.name)
-    if set(re.findall(r'\bGLIBC_[0-9.]+', report)) - {'GLIBC_2.4'}:
+    allowed = {'GLIBC_2.4', 'GLIBC_2.9'} if path.name == 'waa-daemon' else {'GLIBC_2.4'}
+    if set(re.findall(r'\bGLIBC_[0-9.]+', report)) - allowed:
         raise ValueError('Unexpected GLIBC version: ' + path.name)
     needed = re.findall(r'\(NEEDED\).*?\[(.*?)\]', report)
     if any(name.startswith('libstdc++') for name in needed):
         raise ValueError('Dynamic libstdc++ dependency: ' + path.name)
-    if path.name != 'mx5dr-collector' and any('dbus' in name for name in needed):
+    if path.name not in ('mx5dr-collector', 'waa-daemon') and any('dbus' in name for name in needed):
         raise ValueError('D-Bus dependency outside collector: ' + path.name)
     return dict(needed=needed, readelf_sha256=hashlib.sha256(report.encode()).hexdigest())
 
@@ -154,7 +166,14 @@ def verify_build(repo, build):
     if (record.get('schema') != 1 or record.get('source_files') != source_inputs(repo) or
             record.get('toolchain', {}).get('commit') != COMMIT):
         raise ValueError('Build inputs differ from the recorded ARM build; rebuild from scratch')
-    for name in ARTIFACTS:
+    artifacts = ARTIFACTS
+    if 'wireless_sources' in record:
+        if record['wireless_sources'] != wireless_inputs(repo):
+            raise ValueError('Wireless inputs differ from the recorded build')
+        artifacts += WIRELESS_ARTIFACTS
+    if set(record['artifacts']) != set(artifacts):
+        raise ValueError('Unexpected ARM artifact set')
+    for name in artifacts:
         check_elf(build / name)
         if record.get('artifacts', {}).get(name) != digest(build / name):
             raise ValueError('Artifact differs from the recorded ARM build: ' + name)
@@ -166,12 +185,14 @@ def main():
     parser.add_argument('--build-dir', required=True, type=Path,
                         help='new directory; existing directories are never reused')
     parser.add_argument('--toolchain', type=Path, default=REPO / 'tools/m3-toolchain')
+    parser.add_argument('--wireless', action='store_true', help='Also build the supervised wireless payload')
     args = parser.parse_args()
     build = args.build_dir.absolute()
     toolchain = args.toolchain.resolve()
     if build.exists() or build.is_symlink():
         parser.error('Build directory already exists; choose a new directory')
     inputs = source_inputs(REPO)
+    wireless = wireless_inputs(REPO) if args.wireless else None
     compiler = verify_toolchain(toolchain)
     build.mkdir(parents=True)
     subprocess.run(['make', '--no-print-directory', '-f', str(REPO / 'Makefile'),
@@ -179,15 +200,30 @@ def main():
                     'ARM_PREFIX=' + str(toolchain / 'bin' / (TARGET + '-')),
                     'ARM_SYSROOT=' + str(toolchain / TARGET / 'sysroot')],
                    cwd=REPO, env=build_environment(), check=True)
+    artifacts = ARTIFACTS
+    if args.wireless:
+        prefix = str(toolchain / 'bin' / (TARGET + '-'))
+        out = build / 'waa'
+        for folder, targets in (('shim', ['OUT=' + str(out), 'CROSS_COMPILE=' + prefix]),
+                                ('.', [str(out / 'waa-daemon'), 'ARM_BUILD=' + str(out),
+                                       'ARM_CC=' + prefix + 'gcc',
+                                       'ARM_SYSROOT=' + str(toolchain / TARGET / 'sysroot')])):
+            subprocess.run(['make', *targets], cwd=REPO.parent / 'waa' / folder,
+                           env=build_environment(), check=True)
+        if wireless_inputs(REPO) != wireless:
+            raise ValueError('Wireless build inputs changed during compilation')
+        artifacts += WIRELESS_ARTIFACTS
     attributes = {}
-    for name in ARTIFACTS:
+    for name in artifacts:
         check_elf(build / name)
         attributes[name] = check_attributes(build / name, toolchain / 'bin' / (TARGET + '-readelf'))
     if source_inputs(REPO) != inputs or verify_toolchain(toolchain) != compiler:
         raise ValueError('Build inputs changed during compilation; no build record written')
     record = dict(schema=1, source_files=inputs, toolchain=compiler,
-                  artifacts={name: digest(build / name) for name in ARTIFACTS},
+                  artifacts={name: digest(build / name) for name in artifacts},
                   elf=attributes)
+    if args.wireless:
+        record['wireless_sources'] = wireless
     (build / RECORD).write_text(json.dumps(record, indent=2, sort_keys=True) + '\n')
     print('Verified ARM build: ' + str(build), flush=True)
 

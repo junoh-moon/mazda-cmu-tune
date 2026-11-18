@@ -49,6 +49,18 @@ class Storage(unittest.TestCase):
         self.run_fixture("rotate", "next-boot")
         self.assertEqual(older.read_bytes(), new)
 
+    def test_upgrade_keeps_both_legacy_logs_and_their_unused_capacity(self):
+        old, active = self.root / "daemon.log.1", self.root / "daemon.log"
+        old.write_bytes(b"a" * 32768)
+        active.write_bytes(b"b" * 32768)
+        for _ in range(3):
+            self.run_fixture("burst")
+        self.assertEqual(old.read_bytes(), b"a" * 32768)
+        self.assertTrue(active.read_bytes().startswith(b"b" * 32768))
+        self.assertGreater(active.stat().st_size, 1280 * 1024)
+        self.assertNotIn(b"log_capacity_reached", active.read_bytes())
+        self.assertLessEqual(active.stat().st_size + old.stat().st_size, 2560 * 1024)
+
     def test_ten_hours_and_saturation_preserve_unexported_logs(self):
         proc = self.root / "proc"
         (proc / "net").mkdir(parents=True)

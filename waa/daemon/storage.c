@@ -80,23 +80,32 @@ static void append_log(const char *line)
     }
     const char full[] = "log_capacity_reached verified_export_required=1\n";
     size_t len = strlen(line);
-    if (!lstat("daemon.log", &st) && st.st_size > (off_t)(LOG_SEGMENT - 384 - sizeof full)) {
+    const off_t reserve = 384 + sizeof full;
+    if (!lstat("daemon.log", &st) && st.st_size > LOG_SEGMENT - reserve) {
         struct stat old;
-        if (lstat("daemon.log.1", &old) && errno == ENOENT) {
+        int exists = lstat("daemon.log.1", &old);
+        if (exists && errno == ENOENT) {
             if (rename("daemon.log", "daemon.log.1") || fsync(dir))
                 goto done;
         } else {
-            int fd = open("daemon.log", O_RDWR | O_APPEND | O_NOFOLLOW | O_CLOEXEC);
-            if (fd >= 0) {
-                char tail[sizeof full - 1];
-                if (st.st_size <= (off_t)(LOG_SEGMENT - sizeof tail) &&
-                    (pread(fd, tail, sizeof tail, st.st_size - sizeof tail) != sizeof tail ||
-                     memcmp(tail, full, sizeof tail)))
-                    if (write(fd, full, sizeof tail) != sizeof tail)
+            /* A sealed legacy 32 KiB log stays byte-identical. Spend its
+               unused share on the active log, under the same combined cap. */
+            off_t cap = LOG_SEGMENT;
+            if (!exists && S_ISREG(old.st_mode) && old.st_size <= 32768)
+                cap = 2 * LOG_SEGMENT - old.st_size;
+            if (st.st_size > cap - reserve) {
+                int fd = open("daemon.log", O_RDWR | O_APPEND | O_NOFOLLOW | O_CLOEXEC);
+                if (fd >= 0) {
+                    char tail[sizeof full - 1];
+                    if (st.st_size <= cap - (off_t)sizeof tail &&
+                        (pread(fd, tail, sizeof tail, st.st_size - sizeof tail) != sizeof tail ||
+                         memcmp(tail, full, sizeof tail)) &&
+                        write(fd, full, sizeof tail) != sizeof tail)
                         perror("daemon.log capacity row");
-                close(fd);
+                    close(fd);
+                }
+                goto done;
             }
-            goto done;
         }
     }
     int fd = open("daemon.log", O_CREAT | O_WRONLY | O_APPEND | O_CLOEXEC | O_NOFOLLOW, 0600);

@@ -716,10 +716,26 @@ waa_guard_exec() {
 # operator retries. Only without a guard, or with a guard positively
 # identified as older than waa (no waa-cancel), an unlink and a global sync.
 # Returns 1 when the authorization may still exist.
+# What the installed guard can do: current (it has waa-cancel), legacy (read
+# fine, no waa-cancel: older than waa), none (no guard file at all), unknown
+# (not an executable regular file, or its bytes could not be read).
+waa_guard_kind() {
+    waa_guard=$BASE/guard/mx5dr-guard
+    if [ -n "$ROOT" ]; then waa_guard=${MX5DR_FIXTURE_GUARD:-}; fi
+    waa_kind=none
+    if [ -z "$waa_guard" ] || { [ ! -e "$waa_guard" ] && [ ! -L "$waa_guard" ]; }; then waa_guard=''; return 0; fi
+    waa_kind=unknown
+    [ -f "$waa_guard" ] && [ ! -L "$waa_guard" ] && [ -x "$waa_guard" ] || return 0
+    if grep -q 'waa_cancel=' "$waa_guard" 2>/dev/null; then waa_kind=current
+    elif [ "$?" = 1 ]; then waa_kind=legacy; fi
+}
 waa_disarm() {
     if [ ! -d "$BASE/guard" ] || [ -L "$BASE/guard" ]; then return 0; fi
-    waa_guard_exec
-    if [ -n "$waa_guard" ] && grep -q 'waa_cancel=' "$waa_guard" 2>/dev/null; then
+    waa_guard_kind
+    # An unknown capability is unresolved: never a raw unlink next to a guard
+    # that may be current (the operator retries).
+    [ "$waa_kind" != unknown ] || return 1
+    if [ "$waa_kind" = current ]; then
         waa_cancel=$(MX5DR_GUARD_ROOT=$ROOT "$waa_guard" waa-cancel 2>/dev/null) || return 1
         case "$waa_cancel" in
             waa_cancel=revoked) echo 'Wireless AA authorization revoked.'; return 0;;
@@ -735,13 +751,20 @@ waa_disarm() {
 }
 # True when the current boot runs the wireless candidate (a positive
 # guard/waa-last of this kernel boot): its files stay until a verified new boot.
+# Returns 0 active, 1 inactive (no positive receipt, or one of a verified
+# different boot), 2 unknown (a positive receipt, or an unreadable record,
+# with no readable kernel boot id): callers refuse replacement on 0 and 2.
 waa_active_boot() {
     waa_last=$BASE/guard/waa-last
-    [ -f "$waa_last" ] && [ ! -L "$waa_last" ] || return 1
-    waa_boot=$(read_boot_record "$ROOT/proc/sys/kernel/random/boot_id") || return 1
-    awk -v b="$waa_boot" 'NR==1 && $0=="mx5dr-waa-v1" {h=1} NR==2 && $0=="boot_id=" b {i=1}
+    [ -e "$waa_last" ] || [ -L "$waa_last" ] || return 1
+    [ -f "$waa_last" ] && [ ! -L "$waa_last" ] && [ -r "$waa_last" ] || return 2
+    waa_receipt=$(awk 'NR==1 && $0=="mx5dr-waa-v1" {h=1} NR==2 && /^boot_id=/ {b=substr($0,9)}
         NR==3 && $0=="requested=yes" {q=1} NR==4 && $0=="committed=yes" {c=1}
-        END {exit !(h && i && q && c)}' "$waa_last" 2>/dev/null
+        END {if (h && q && c) print "positive " b; else print "none"}' "$waa_last" 2>/dev/null) || return 2
+    [ "${waa_receipt%% *}" = positive ] || return 1
+    waa_boot=$(read_boot_record "$ROOT/proc/sys/kernel/random/boot_id") || return 2
+    [ "${waa_receipt#positive }" = "$waa_boot" ] || return 1
+    return 0
 }
 # The daemon's private state directory (waa/daemon storage.c): created by an
 # explicit preparation, root-owned, mode 0700. An existing one is left as it

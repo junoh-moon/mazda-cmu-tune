@@ -94,6 +94,13 @@ child() {
         baseline_has_token:*) reason baseline_has_token; fail "${verify#*:} carries a product preload; use menu 4, then 1";;
         *) reason "guard_$(clean_code "${verify%%:*}")"; fail "Guard state $verify is not a configuration change; use menu 2";;
     esac
+    # A changed register replaces the candidate and resets the attempt that a
+    # wireless boot's launcher still checks: not in that boot (or when that
+    # cannot be told). An unchanged register (above) only cancels.
+    reason waa_active
+    waa_ab=0
+    waa_active_boot || waa_ab=$?
+    [ "$waa_ab" = 1 ] || fail 'Wireless AA runs in this boot (or that cannot be told); restart the CMU, then register again'
     reason locked
     ALLOW_REMOUNT=1
     [ -z "$ROOT" ] || ALLOW_REMOUNT=0 # Fixtures never remount the host.

@@ -593,10 +593,9 @@ while :; do
            echo "$installed_text";;
         2) current_status;;
         3) finish_and_export; exit 0;;
-        4) if [ -e "$ROOT/data_persist/waa" ] || [ -L "$ROOT/data_persist/waa" ]; then
-               sh "$HERE/stop_waa.sh" || fail 'Wireless stop incomplete; removal deferred'
-           fi
-           sh "$HERE/uninstall.sh"; exit 0;;
+        # uninstall.sh runs the wireless stop fence itself (this stick's helper,
+        # else the installed one), serialised before any policy change.
+        4) sh "$HERE/uninstall.sh"; exit 0;;
         5) require_usb; sh "$HERE/reboot_cmu.sh"; exit 0;;
         6) require_usb
            # Menu 6 deletes the collected logs too: a second explicit 6 is

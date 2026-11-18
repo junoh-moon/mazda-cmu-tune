@@ -9,9 +9,12 @@ HERE=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 validate_persist
 if [ -z "$ROOT" ] || [ "${MX5DR_FIXTURE_MOUNT_LOCK:-}" = 1 ]; then lock_mounts; fi
 waa_disarm || fail 'Cannot revoke the pending wireless AA authorization (the guard is busy or storage failed); nothing changed. Try again.'
-if waa_active_boot; then
-    fail 'Wireless AA runs in this boot; nothing changed. Restart the CMU (menu 5) and check menu 2, then menu 1.'
-fi
+waa_ab=0
+waa_active_boot || waa_ab=$?
+case "$waa_ab" in
+    0) fail 'Wireless AA runs in this boot; nothing changed. Restart the CMU (menu 5) and check menu 2, then menu 1.';;
+    2) fail 'Cannot tell whether wireless AA runs in this boot (boot ID or record unreadable); nothing changed. Restart the CMU (menu 5), then menu 1.';;
+esac
 MODE=OBSERVE
 # Maintainer-selected trial default, never shell-sourced and never ASSIST.
 # BETA (SHADOW capture plus the MODEL-domain replacement) is accepted only as

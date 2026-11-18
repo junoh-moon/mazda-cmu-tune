@@ -14,20 +14,25 @@
 #   waa_arm_result=already_pending    rc 0  an authorization was already pending (nothing new)
 #   waa_arm_result=canceled           rc 0  a pending authorization was withdrawn, checked
 #   waa_arm_result=active_this_boot   rc 1  this boot runs the wireless candidate already
-#   waa_arm_result=off reason=<why>   rc 1  refused or nothing to cancel, and the guard's
-#                                           locked, checked cancel then established absence
-#   waa_arm_result=uncertain          rc 3  anything else (a lost answer, a failed rollback
-#                                           or cancel, a busy guard, a failed precheck): an
-#                                           authorization may be pending; run --cancel until
-#                                           it reports canceled or off
+#   waa_arm_result=off reason=<why>   rc 1  refused, nothing to cancel, or no clear answer to
+#                                           an arm (arm_unconfirmed: the wrapper withdrew it),
+#                                           each only after the guard's locked, checked cancel
+#                                           established absence; press again for a new trial
+#   waa_arm_result=uncertain          rc 3  anything else (that cancel failed, a busy guard, a
+#                                           failed precheck): an authorization may be pending;
+#                                           stay parked and run --cancel until it reports
+#                                           canceled or off
 # A retried press never authorizes twice: an already pending request is
 # reported, and once a request was claimed by a boot (guard/waa-consumed) only
 # --new authorizes again. The guard checks, writes and removes guard/waa-arm
 # itself; the first selection in a later boot claims it whatever it decides;
 # menu 1, rebaseline and menu 4 withdraw it.
-HERE=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
-. "$HERE/common.sh"
 result() { printf 'waa_arm_result=%s\n' "$1"; }
+HERE=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd) || { result uncertain; exit 3; }
+# common.sh exits on its own checks (fixture root, a non-root shell): try it
+# in a child first, so even those paths end with exactly one result line.
+( . "$HERE/common.sh" ) > /dev/null 2>&1 || { echo 'mx5dr: cannot load common.sh' >&2; result uncertain; exit 3; }
+. "$HERE/common.sh"
 # Every failure of this script leaves the state unknown to the caller.
 fail() { echo "mx5dr: $*" >&2; result uncertain; exit 3; }
 ACTION=arm
@@ -42,7 +47,7 @@ ALLOW_REMOUNT=1
 validate_persist
 mount_rw "$persist"
 lock
-waa_guard_exec
+waa_guard_kind
 # Off only after the guard's locked, checked cancel established absence.
 checked_off() {
     if answer=$(MX5DR_GUARD_ROOT=$ROOT "$waa_guard" waa-cancel 2>/dev/null); then
@@ -53,9 +58,12 @@ checked_off() {
     fail 'Wireless AA: an authorization may be pending; run waa_arm.sh --cancel'
 }
 if [ "$ACTION" = cancel ]; then
-    if [ -z "$waa_guard" ]; then
-        # No guard installed: nothing can select; an entry left behind is unknown.
-        [ ! -e "$BASE/guard/waa-arm" ] && [ ! -L "$BASE/guard/waa-arm" ] || fail 'Guard unavailable and an authorization exists'
+    if [ "$waa_kind" != current ]; then
+        # No current guard to cancel through. Off only when there is no guard
+        # file at all (nothing can select) and no authorization is visible;
+        # anything else (a pending name, an unreadable or old guard) is unknown.
+        [ "$waa_kind" = none ] && [ ! -e "$BASE/guard/waa-arm" ] && [ ! -L "$BASE/guard/waa-arm" ] ||
+            fail 'No current guard to cancel through; an authorization may be pending'
         echo 'Wireless AA: no guard installed, nothing pending.'; result 'off reason=no_guard'; exit 1
     fi
     if answer=$(MX5DR_GUARD_ROOT=$ROOT "$waa_guard" waa-cancel 2>/dev/null); then rc=0; else rc=$?; fi
@@ -67,7 +75,7 @@ if [ "$ACTION" = cancel ]; then
 fi
 regular "$BASE/installed.txt"
 [ ! -e "$BASE/pending" ] || fail 'Incomplete installation transaction: use menu 4, then 1'
-[ -n "$waa_guard" ] || fail 'Guard unavailable'
+[ "$waa_kind" = current ] || fail 'Guard unavailable or older than wireless AA'
 if [ "$ACTION" = new ]; then set -- new; else set --; fi
 if answer=$(MX5DR_GUARD_ROOT=$ROOT "$waa_guard" waa-arm "$@" 2>/dev/null); then rc=0; else rc=$?; fi
 armed=$(printf '%s\n' "$answer" | awk -F= 'NR==1 && $1=="waa_arm" && $2 ~ /^[a-z0-9_:-]+$/ {v=$2} END {if(NR==1) print v}')
@@ -81,4 +89,10 @@ case "$rc:$armed" in
           checked_off previous_grant;;
     2:?*) echo "Wireless AA not authorized: $armed"; checked_off "$armed";;
 esac
-fail 'Wireless AA: no clear answer from the guard; an authorization may be pending; run waa_arm.sh --cancel'
+# No definite answer (lost or garbled acknowledgement, a killed or failed
+# guard): the grant may exist although nobody saw it. Withdraw it at once
+# through the same locked, checked cancel, while this run still holds the
+# menu serialisation; never arm again automatically. Only a cancel that
+# cannot be confirmed leaves the result uncertain.
+echo 'Wireless AA: no clear answer from the guard; withdrawing any authorization it may have made.'
+checked_off arm_unconfirmed

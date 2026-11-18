@@ -126,10 +126,10 @@ time left), not by re-arming `alarm()`.
 | permission bits | `(mode & 0777) == 0700` | same mask (round 3; was 07777): 02700 accepted by both |
 | `bt-fail`, `disable-next-start` (any type) | offers suspended | `waa_bt_fail`, `waa_disabled` |
 | `daemon.stop` (any type) | exits (cooperative stop) | `daemon_stop`; only an explicit `waa-arm` retires it |
-| `lock` held by another process | fails (`flock LOCK_EX|LOCK_NB`) | `daemon_lock_held` (shared non-blocking probe) |
+| `lock` held by another process | fails (`flock LOCK_EX|LOCK_NB`) | an exclusive holder: `daemon_lock_held`; a SHARED holder passes the guard's shared non-blocking probe but still blocks the daemon's exclusive lock (guard selects, daemon does not start; only another reader of the lock can do that) |
 | `lock` not a regular file (directory, symlink) | fails (`O_CREAT|O_NOFOLLOW`) | `state_unusable` |
 | `state` present but not a readable regular file | stops startup | `state_unusable` |
-| `state` content unparsable or truncated | quarantines to `state.bad`, starts fresh | not checked (not a failure) |
+| `state` content unparsable or truncated | quarantines to `state.bad`, starts fresh; if that quarantine destination is unusable (e.g. a directory at `state.bad`), `storage_open` fails | not checked: the guard selects and the daemon does not start (later writes and free space can fail the same way) |
 | boot id unreadable, credentials, BDS identity, AP, snapshot, later runtime checks | daemon only | not checkable before SM; the outcome is "wireless configuration selected, daemon did not start", which unit 3's launcher and daemon evidence must show |
 
 ## Residuals (honest)
@@ -271,3 +271,53 @@ Found by the G9 waa selection on the integrated bundle: a power cut between `mkd
 (`unsafe_state`), so menu 4 stayed refused on every retry. Menu 1 now creates the directory with
 umask 077 (0700 in one step); `test_integration_hooks` fails without it. A sibling widened by anything
 else still blocks menu 4 by design (Codex's stop helper); menu 6 cannot run before menu 4 either.
+
+## Round 4 (codex16 re-check `codex16/RECHECK_UNIT2_R3.md`, lead triage in BOARD.md)
+
+- Capability of the installed guard (`common.sh` `waa_guard_kind`): current (its bytes contain
+  `waa_cancel=`), legacy (read succeeded, marker absent), none (no guard file), unknown (not an
+  executable regular file, or the read failed). `waa_disarm` stops on unknown (menu 1, menu 4 and
+  rebaseline report it and the operator retries); a raw unlink plus sync is left only for none and
+  legacy. `waa_arm.sh --cancel` reports `off reason=no_guard` only with no guard file and no visible
+  pending name; every other non-current case is `uncertain`.
+- `waa_arm.sh` defines its result line before loading `common.sh` and loads it once in a child first,
+  so its own checks (unmarked fixture root, non-root shell) also end with `waa_arm_result=uncertain`.
+  Consumer rule for unit 3b: no result line, more than one, or an rc that does not match the line's
+  table entry = `uncertain` (a shell that cannot start the script at all prints nothing).
+- `waa_active_boot` is three-way: 0 active (positive receipt of this kernel boot), 1 inactive (no
+  positive receipt, or one of a verified different boot), 2 unknown (positive receipt or an unreadable
+  record, kernel boot id unreadable). Menu 1 (any mode, OFF included) refuses on 0 and 2; a CHANGED
+  rebaseline register refuses on 0 and 2 (`result=precheck_failed:waa_active`, nothing changed); an
+  unchanged register still only cancels.
+
+Considered and not taken, with the reason:
+- Decision identity across a grant's whole lifetime (codex16 item 1): every shown sequence needs two
+  explicit operator presses, with at most one pending grant and one wireless boot per grant, and no
+  automatic retry exists; a persisted identity adds state without a realistic hazard (lead triage).
+- Closing arbitrary inherited descriptors in the verifier child (codex16 item 4, first half): its only
+  callers are the owned autostart block and our installer scripts; the child closes the guard lock and
+  standard descriptors, is bounded and is killed on expiry.
+
+Tests (each failed on 17dead3 first): `test_unknown_guard_capability_is_unresolved`,
+`test_result_line_even_when_common_sh_cannot_load`, `test_unknown_boot_identity_refuses_replacement`,
+`test_changed_rebaseline_waits_for_a_new_boot` (host sh and host BusyBox ash).
+
+Round 4 additions (codex17 `codex17/REVIEW_HOOKS.md`, Part 3 and H3/H4):
+- One press never reports uncertain and then boots wireless (Codex reproduced it: grant published,
+  acknowledgement lost, next boot wireless). After any arm without a definite answer (lost or
+  garbled acknowledgement, a killed or failed guard, rc 3), `waa_arm.sh` runs the guard's locked,
+  checked cancel itself while it still holds the menu serialisation: confirmed `revoked`/`absent`
+  ends `off reason=arm_unconfirmed` (rc 1, the owner presses again); only an unconfirmed or busy
+  cancel ends `uncertain` (rc 3). It never arms again by itself. Test:
+  `test_lost_arm_acknowledgement_is_withdrawn` (host seam; busy-cancel variant), plus the stock-ash/ARM
+  replay recorded in the round report.
+- What software cannot close: power lost after the guard published the grant and before the wrapper
+  could withdraw it; the grant survives and the next boot may be wireless. Owner-facing sentence
+  (Codex): "A press authorizes at most one later wireless boot, pressing again after a failed or
+  canceled request can issue a new grant, and an uncertain or missing result means you must stay
+  parked and cancel until the display confirms canceled or off before restarting."
+- Menu 4 relies only on `uninstall.sh`'s serialised stop fence (this stick's helper, else the installed
+  one); the separate pre-call in `trial` is gone, so a base stick can remove a wireless-prepared
+  install and a wireless stick no longer stops twice. A timeout says removal was deferred and the
+  installed product and its policy are kept. Test: `test_base_stick_menu_4_on_a_wireless_install`
+  (no daemon; held daemon lock: deferred, aa-dr root and OEM files byte-identical).

@@ -26,7 +26,7 @@ guard는 설치할 때 두 파일의 원본 해시(`guard/normal.source.sha256`,
 | 2 | `result=tripped:<guard 이유>` | guard가 trip된 상태라 거부. 메뉴 3(내보내기) → 메뉴 1 |
 | 3 | `result=partial:<stage>` | 교체 도중 실패. guard는 순정으로 부팅함. 다시 실행하거나 메뉴 4 → 1 |
 
-`<reason>`: `usage`, `storage`, `not_installed`, `unsupported_policy`(상시 BETA가 아닌 설치), `pending`, `guard`, `not_enabled`, `runtime_disabled`, `baseline_has_token`, `guard_<코드>`, `locked`, `firmware`, `payload`, `config`, `template`, `concurrent_edit`, `evidence`, `waa_revoke`(대기 중인 무선 AA 1회 허가를 철회하지 못함), `error`.
+`<reason>`: `usage`, `storage`, `not_installed`, `unsupported_policy`(상시 BETA가 아닌 설치), `pending`, `guard`, `not_enabled`, `runtime_disabled`, `baseline_has_token`, `guard_<코드>`, `locked`, `firmware`, `payload`, `config`, `template`, `concurrent_edit`, `evidence`, `waa_revoke`(대기 중인 무선 AA 1회 허가를 철회하지 못함), `waa_active`(이 부팅이 무선 AA 후보로 시작했거나 그것을 알 수 없어 바뀐 등록을 하지 않음; 재부팅 뒤 다시 실행), `error`.
 등록(인자 없음)은 대기 중인 무선 AA 1회 허가(`guard/waa-arm`)가 있으면 바뀐 것이 없어도 guard의 `waa-cancel`로 철회합니다. `--check`는 아무것도 바꾸지 않습니다.
 `<stage>`: `publish`, `check`, `enable`, `verify`, `cleanup`.
 

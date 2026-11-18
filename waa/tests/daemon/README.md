@@ -1,6 +1,6 @@
 # Daemon regression gates
 
-Run `make -C waa -j2 test` for the host gates and `waa/tests/daemon/run_arm.sh` for the production ARM executable on the stock rootfs. The integration test needs dbus-daemon and system Python with python3-dbus and PyGObject for its NMS peer. The cold fixture holds across the 12 s app deadline. The wired-busy case waits two minutes and the pre-active deadline case waits 60 s. To reproduce just the cold boot after building, use:
+Run `make -C waa -j2 test` for the host gates and `waa/tests/daemon/run_arm.sh` for the production ARM executable on the stock rootfs. The integration test needs dbus-daemon and system Python with python3-dbus and PyGObject for its NMS peer. The cold fixture holds across the 12 s app deadline. The wired-busy case waits two minutes and the pre-active deadline case waits 60 s. The resource fixture also runs a real minute on each transport, checking tick deltas, current and peak RSS, named TCP fields, 64-bit wlan counters, controller IRQ counts and unavailable readings. The memory tests exercise both thresholds, a bad meminfo reading, held-link recovery and shim end. AP failure tests exercise the single fresh-dial retry across daemon restarts and holds after the real helper reports an absent adapter. To reproduce just the cold boot after building, use:
 
 ```sh
 WAA_TESTS=Trial.test_cold_boot python3 waa/tests/daemon/test_daemon.py "$PWD/waa/build/waa-daemon"

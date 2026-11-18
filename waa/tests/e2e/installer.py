@@ -122,6 +122,9 @@ cp credentials /data_persist/mx5-aa-dr/backups/old-wireless/autostart.before || 
                     for name, data in files.items()))
         r.check('export joined running session before copying',
                 any(k.endswith('/wireless-stop.txt') and b'waa_stop=stopped' in v for k, v in files.items())
+                and any(k.endswith('/wireless/decision-startup.txt') and
+                        v == b'boot=' + (r.root / 'proc/sys/kernel/random/boot_id').read_bytes().strip() +
+                        b' launching\n' for k, v in files.items())
                 and any(k.endswith('/wireless/daemon.log') and b'exit reason=stop-marker' in v
                         for k, v in files.items()))
         # The ordinary freeze acknowledgement above is a fixture. Both the

@@ -1111,6 +1111,17 @@ static int run(void)
     return d.fatal ? -1 : 0;
 }
 
+static int startup_failed(int evidence, const char *stage, const char *message)
+{
+    int error = errno;
+    perror(message);
+    if (evidence) {
+        dprintf(4, "failed=%s errno=%d\n", stage, error);
+        fsync(4); /* The launcher has already synced the pre-exec marker. */
+    }
+    return 1;
+}
+
 int main(int argc, char **argv)
 {
     if (argc > 1 && !strcmp(argv[1], "--ap-guard"))
@@ -1125,10 +1136,9 @@ int main(int argc, char **argv)
     sigaction(SIGTERM, &sa, NULL);
     sigaction(SIGINT, &sa, NULL);
     d.pty = -1;
-    if (storage_open(&d.record)) {
-        perror("waa: private storage/lock/state");
-        return 1;
-    }
+    int evidence = !strcmp(setting("WAA_STARTUP_FD", ""), "4");
+    if (storage_open(&d.record))
+        return startup_failed(evidence, "storage_open", "waa: private storage/lock/state");
     if (!strcmp(setting("WAA_LAUNCH_GATE", ""), "8")) {
         close(6); /* guard lock held across the final decision and exec */
         close(8); /* stop fence held until storage_open acquires lock */
@@ -1136,9 +1146,11 @@ int main(int argc, char **argv)
     }
     if (!stop_requested())
         reclaim_exported_log();
-    if (snapshot_start(d.record.boot)) {
-        perror("waa: snapshot rotation");
-        return 1;
+    if (snapshot_start(d.record.boot))
+        return startup_failed(evidence, "snapshot_start", "waa: snapshot rotation");
+    if (evidence) {
+        close(4);
+        unsetenv("WAA_STARTUP_FD");
     }
     note("startup boot=%s failures=%u stopped=%u signal_seen=%u", d.record.boot, d.record.failures,
          d.record.stopped, d.record.signal_seen);

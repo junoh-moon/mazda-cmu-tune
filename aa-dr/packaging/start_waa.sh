@@ -5,6 +5,17 @@ if [ "${1:-}" != --worker ]; then
     exit 0
 fi
 shift
+# On the CMU an ordinary boot needs only ash builtins, before even loading
+# common.sh. Fixtures resolve their private copy of the mount links first.
+current_receipt() {
+    [ -f "$1" ] && [ ! -L "$1" ] || return 1
+    IFS= read -r boot < "$2" || return 1
+    { IFS= read -r header && IFS= read -r receipt_boot; } < "$1" || return 1
+    [ "$receipt_boot" = "boot_id=$boot" ]
+}
+if [ -z "${MX5DR_FIXTURE_ROOT:-}" ]; then
+    current_receipt /data_persist/mx5-aa-dr/guard/waa-last /proc/sys/kernel/random/boot_id || exit 0
+fi
 HERE=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 . "$HERE/common.sh"
 trap '' HUP
@@ -14,16 +25,16 @@ umask 077
 state=$persist/waa
 guard=$BASE/guard
 trial=${1:-}
-# Every ordinary boot: no guard decision of this kernel boot (guard/waa-last
-# names another boot or is absent), so no authorization was claimed: nothing
-# to do and nothing written (reads only).
-boot_now=$(cat "$ROOT/proc/sys/kernel/random/boot_id" 2>/dev/null) || exit 0
-[ "$(sed -n 2p "$guard/waa-last" 2>/dev/null)" = "boot_id=$boot_now" ] || exit 0
+boot_file=$ROOT/proc/sys/kernel/random/boot_id
+if [ -n "$ROOT" ]; then current_receipt "$guard/waa-last" "$boot_file" || exit 0; fi
 safe_file() {
     [ -f "$1" ] && [ ! -L "$1" ] && [ "$(stat -c %u "$1")" = 0 ] || return 1
     mode=$(stat -c %a "$1") && [ "$((0$mode & 022))" = 0 ]
 }
-private() { [ -d "$state" ] && [ ! -L "$state" ] && [ "$(stat -c '%u:%a' "$state")" = 0:700 ]; }
+private() {
+    [ -d "$state" ] && [ ! -L "$state" ] || return 1
+    case "$(stat -c '%u:%a' "$state")" in 0:700|0:[1-7]700) return 0;; *) return 1;; esac
+}
 log_refusal() (
     private || return 1
     exec 5<"$state"
@@ -34,12 +45,13 @@ log_refusal() (
     if [ -f "$state/launch.log" ] && [ "$(wc -c < "$state/launch.log")" -ge 4096 ]; then
         mv -f "$state/launch.log" "$state/launch.log.1" || return 1
     fi
-    printf '%s\n' "$1" >> "$state/launch.log"
+    printf '%s\n' "$1" >> "$state/launch.log" && fsync "$state/launch.log" "$state"
 )
 refuse() {
     msg="wireless configuration selected but the daemon was not started: $1"
     if ! log_refusal "$msg" && [ ! -L "$BASE" ] && [ -d "$guard" ] && [ ! -L "$guard" ]; then
-        tmp=$(mktemp "$guard/.refusal.XXXXXX") && echo "$msg" > "$tmp" && mv -f "$tmp" "$guard/waa-launch-refusal"
+        tmp=$(mktemp "$guard/.refusal.XXXXXX") && echo "$msg" > "$tmp" &&
+            mv -f "$tmp" "$guard/waa-launch-refusal" && fsync "$guard/waa-launch-refusal" "$guard"
     fi
     exit 1
 }
@@ -48,8 +60,7 @@ mkdir "$ROOT/tmp/mx5dr-waa-once" 2>/dev/null || refuse already_attempted
 case "$trial" in /tmp/mx5dr-trial-??????/sm.conf) ;; *) refuse trial_path;; esac
 suffix=${trial#/tmp/mx5dr-trial-}
 case "${suffix%/sm.conf}" in *[!a-zA-Z0-9]*) refuse trial_path;; esac
-boot_file=$ROOT/proc/sys/kernel/random/boot_id
-boot=$(cat "$boot_file") && valid_boot_id "$boot" || refuse boot_id
+valid_boot_id "$boot" || refuse boot_id
 policy() {
     private || refuse state_directory
     for name in bt-fail disable-next-start daemon.stop; do
@@ -127,10 +138,12 @@ while ! observe; do
 done
 # stop_waa takes the same gate to publish its fence. The daemon closes fd 8
 # after acquiring its lifetime lock, covering the exec-to-storage_open gap.
-exec 8>>"$state/launch.lock"
+# A redirection failure on ash's special builtin exec terminates the shell.
+# Open on the enclosing group so an I/O error reaches the refusal logger.
+{ exec 8>&3; } 3>>"$state/launch.lock" || refuse launch_lock
 flock -n 8 || refuse stop_in_progress
 safe_file "$guard/lock" || refuse guard_lock
-exec 6<"$guard/lock"
+{ exec 6<&3; } 3<"$guard/lock" || refuse guard_lock
 flock -n 6 || refuse guard_busy
 # status runs the guard's canonical manifest and persist-state parsers, plus
 # the same wireless payload verification used by waa-check at installation.
@@ -147,5 +160,13 @@ if [ -e "$state/lock" ]; then
     ( exec 7<"$state/lock"; flock -n 7 ) || refuse daemon_busy
 fi
 policy
+# This single record lives alongside the selection receipt so a failure in
+# the daemon's private storage cannot hide it. Only the startup error paths
+# append to fd 4. Loader/exec failures leave the synced boot marker alone.
+startup=$guard/waa-startup
+[ ! -L "$startup" ] && { [ ! -e "$startup" ] || safe_file "$startup"; } || refuse unsafe_startup_record
+{ exec 4>&3; } 3>"$startup" || refuse startup_record
+printf 'boot=%s launching\n' "$boot" >&4 && fsync "$startup" "$guard" || refuse startup_record
+export WAA_STARTUP_FD=4
 export WAA_STATE="$ROOT/data_persist/waa" WAA_BDS_XML="$WAA_XML" WAA_AP="$ROOT/data_persist/mx5-aa-dr/waa/ap/ap.sh" WAA_LAUNCH_GATE=8
 exec "$BASE/waa/waa-daemon"

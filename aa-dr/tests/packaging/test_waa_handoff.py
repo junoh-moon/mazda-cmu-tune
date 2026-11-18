@@ -1,4 +1,5 @@
 """Stock ash process and receipt predicates, inside a disposable PRoot."""
+import errno
 import fcntl
 import hashlib
 import os
@@ -179,9 +180,50 @@ exit "$rc"
         self.assertTrue((self.state / 'export.verified').is_file())
 
     def test_positive(self):
+        self.state.chmod(0o2700)
         self.run_launch()
         log = self.state / 'launch.log'
         self.assertTrue((self.r.root / 'tmp/launched').exists(), log.read_text() if log.exists() else '')
+
+    def test_prelog_failures(self):
+        build = os.environ.get('MX5DR_ARM_BUILD')
+        if not build:
+            self.skipTest('Set MX5DR_ARM_BUILD to supply the candidate ARM daemon')
+        for lib in (self.r.stock / 'usr/lib').glob('libz.so*'):
+            dest = self.r.root / 'usr/lib' / lib.name
+            if not os.path.lexists(dest):
+                shutil.copy2(lib, dest, follow_symlinks=False)
+        for fault, reason in [('quarantine', 'storage_open'), ('snapshot', 'snapshot_start'),
+                              ('missing_interpreter', None), ('missing_library', None)]:
+            with self.subTest(fault=fault):
+                self.setUp()
+                daemon = self.r.base / 'waa/waa-daemon'
+                shutil.copy2(Path(build) / 'waa/waa-daemon', daemon)
+                if fault == 'quarantine':
+                    (self.state / 'state').write_text('broken')
+                    (self.state / 'state').chmod(0o600)
+                    (self.state / 'state.bad').mkdir()
+                elif fault == 'snapshot':
+                    (self.state / 'volatile.snap').mkdir()
+                elif fault == 'missing_interpreter':
+                    daemon.write_text('#!/missing-interpreter\n')
+                else:
+                    lib = self.r.root / 'usr/lib/libdbus-1.so.3'
+                    held = lib.with_suffix('.held')
+                    lib.rename(held)
+                    self.addCleanup(held.rename, lib)
+                # Same exec and detached descriptors as the owned NORMAL
+                # block. The test parent joins the worker to observe its exit.
+                rc, _ = self.r.sh("( trap '' HUP; exec /bin/sh /tmp/mnt/sda1/start_waa.sh --worker "
+                                  + TRIAL + ' ) </dev/null >/dev/null 2>&1 & wait $!', fault, timeout=120)
+                self.assertGreater(rc, 0)
+                self.assertFalse((self.state / 'daemon.log').exists())
+                expected = f'boot={BOOT} launching\n'
+                if reason:
+                    expected += f'failed={reason} errno={errno.EISDIR}\n'
+                record = self.guard / 'waa-startup'
+                self.assertTrue(record.is_file(), 'missing pre-exec evidence')
+                self.assertEqual(record.read_text(), expected)
 
     def test_base_autostart_bytes(self):
         rc, out = self.r.sh('awk -v action=add -f /tmp/mnt/sda1/edit_autostart.awk '
@@ -231,7 +273,6 @@ exit "$rc"
                 (self.guard / 'mx5dr-guard').read_text() + 'touch /data_persist/waa/daemon.stop\n'),
             'receipt-mode': lambda: self.receipt.chmod(0o666),
             'not-executable': lambda: (self.r.base / 'waa/waa-daemon').chmod(0o600),
-            'special-mode': lambda: self.state.chmod(0o1700),
             'missing-state': lambda: self.state.rmdir(),
             'linked-lock': lambda: (self.state / 'lock').symlink_to('/dev/null'),
             'state-mode': lambda: self.state.chmod(0o755),
@@ -249,7 +290,7 @@ exit "$rc"
                     self.assertFalse((self.state / 'launch.log').exists(), name)
                     self.assertFalse((self.guard / 'waa-launch-refusal').exists(), name)
                     continue
-                log = self.state / 'launch.log' if name not in ('state-mode', 'special-mode', 'missing-state') else self.guard / 'waa-launch-refusal'
+                log = self.state / 'launch.log' if name not in ('state-mode', 'missing-state') else self.guard / 'waa-launch-refusal'
                 self.assertTrue(log.is_file(), name)
                 reasons = {'stock': 'bds_stock', 'imu': 'bds_imu', 'wcp': 'bds_wcp',
                            'unknown': 'bds_unknown', 'late-stop': 'daemon.stop',
@@ -286,6 +327,16 @@ exit "$rc"
                     self.assertNotEqual(self.run_launch(), 0)
                 log = (self.state / 'launch.log').read_text()
                 self.assertTrue(log.endswith(': ' + reason + '\n'), log)
+
+    def test_launch_lock_open_failure_leaves_evidence(self):
+        # Fail the gate open after the path check, while observing live BDS.
+        cmp = self.r.root / 'test-bin/cmp'
+        cmp.write_text('#!/bin/sh\ncase "$*" in */proc/311/cmdline) '
+                       'mkdir -p /data_persist/waa/launch.lock;; esac\nexec /bin/busybox cmp "$@"\n')
+        cmp.chmod(0o755)
+        self.addCleanup(cmp.unlink)
+        self.assertNotEqual(self.run_launch(), 0)
+        self.assertIn('not started: launch_lock', (self.state / 'launch.log').read_text())
 
     def test_negative_guard_reason_and_rotation(self):
         self.receipt.write_text(f'mx5dr-waa-v1\nboot_id={BOOT}\nrequested=yes\ncommitted=no\n'

@@ -23,6 +23,8 @@ def main():
     r = emu.Replica(work, 'wireless-handoff', stock, proot, qemu)
     try:
         r.build(bundle)
+        for lib in (stock / 'usr/lib').glob('libz.so*'):
+            shutil.copy2(lib, r.root / 'usr/lib' / lib.name, follow_symlinks=False)
         for name in ('jci/bds/BdsConfiguration.xml', 'jci/bds/bds'):
             target = r.root / name
             target.parent.mkdir(exist_ok=True, parents=True)
@@ -95,6 +97,8 @@ for i in $(seq 1 40); do
     sleep 1
 done
 grep 'startup boot=' daemon.log && test -s credentials || exit 1
+echo fixture-journal > /data_persist/mx5-aa-dr/logs/trace.0.jsonl
+cat /proc/sys/kernel/random/boot_id > /data_persist/mx5-aa-dr/logs/capture.done
 cp credentials /data_persist/mx5-aa-dr/backups/old-wireless/credentials || exit 1
 cp credentials /data_persist/mx5-aa-dr/backups/old-wireless/autostart.before || exit 1
 /bin/sh /tmp/mnt/sda1/export_logs.sh /tmp/mnt/sda1
@@ -120,10 +124,32 @@ cp credentials /data_persist/mx5-aa-dr/backups/old-wireless/autostart.before || 
                 any(k.endswith('/wireless-stop.txt') and b'waa_stop=stopped' in v for k, v in files.items())
                 and any(k.endswith('/wireless/daemon.log') and b'exit reason=stop-marker' in v
                         for k, v in files.items()))
+        # The ordinary freeze acknowledgement above is a fixture. Both the
+        # wireless stop and the export verification exercised here are real.
+        rc, out = r.sh('cd /tmp/mnt/sda1 || exit 1\n'
+                       'sh prune_logs.sh "/tmp/mnt/sda1/' + archive.name + '"',
+                       'Prune ordinary journal after wireless export')
+        r.check('prune leaves private state and removes the exported ordinary journal',
+                rc == 0 and 'prune=done' in out and not (r.base / 'logs/trace.0.jsonl').exists()
+                and (r.base.parent / 'waa/daemon.log').is_file())
         r.check('receipt consumed', not (r.base / 'guard/waa-arm').exists())
         rc, out = r.guest(['/bin/sh', '/tmp/mnt/sda1/uninstall.sh'], label='Disarm and remove policy')
         r.check('uninstalled', rc == 0)
         r.reboot('off boot')
+        state_log = r.base.parent / 'waa/daemon.log'
+        saved_log = state_log.read_bytes()
+        state_log.write_bytes(b'x' + saved_log[1:])
+        rc, out = r.guest(['/bin/sh', '/tmp/mnt/sda1/purge.sh', '/tmp/mnt/sda1'],
+                          label='Refuse equal-length unexported state')
+        r.check('changed evidence keeps both roots', rc != 0 and r.base.is_dir() and state_log.is_file())
+        state_log.write_bytes(saved_log)
+        proc = r.root / 'proc/266/cmdline'
+        saved_argv = proc.read_bytes()
+        proc.write_bytes(b'/jci/sm/sm\0-f\0/data_persist/waa/in-use\0')
+        rc, out = r.guest(['/bin/sh', '/tmp/mnt/sda1/purge.sh', '/tmp/mnt/sda1'],
+                          label='Refuse live sibling reference')
+        r.check('kernel reference keeps both roots', rc != 0 and r.base.is_dir() and state_log.is_file())
+        proc.write_bytes(saved_argv)
         rc, out = r.guest(['/bin/sh', '/tmp/mnt/sda1/purge.sh', '/tmp/mnt/sda1'], label='Verified purge')
         r.check('both roots absent after off boot', rc == 0 and not r.base.exists()
                 and not (r.base.parent / 'waa').exists())

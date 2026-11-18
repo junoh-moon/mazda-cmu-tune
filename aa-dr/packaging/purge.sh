@@ -147,6 +147,8 @@ check_wireless() {
     # Unit 3b may move the verified archive into the unified logs folder.
     for candidate in "$usb/$archived" "$usb"/logs-*/aa-dr/"$archived"; do
         [ -f "$candidate" ] && [ ! -L "${candidate%/*}" ] || continue
+        physical=$(CDPATH= cd -P -- "${candidate%/*}" && pwd -P) || continue
+        [ "$physical" = "${candidate%/*}" ] && [ "$(stat -c %d "$candidate")" = "$(stat -c %d "$usb")" ] || continue
         waa_verified "$candidate" && return 0
     done
     refuse 7 'wireless evidence differs or its verified USB archive is missing'

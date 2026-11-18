@@ -15,7 +15,7 @@ if [ ! -e "$state" ] && [ ! -L "$state" ]; then
 fi
 [ ! -L "$state" ] && [ "$(stat -c '%u:%a' "$state")" = "$(id -u):700" ] && [ -d "$state" ] ||
     timeout_result unsafe_state
-for name in daemon.stop lock launch.lock; do
+for name in lock launch.lock; do
     [ ! -L "$state/$name" ] && { [ ! -e "$state/$name" ] || [ -f "$state/$name" ]; } || timeout_result "unsafe_$name"
 done
 case "$#:${1:-}" in
@@ -37,8 +37,11 @@ result=not_running
 exec 8>>"$state/launch.lock"
 wait_lock 8 launcher
 exec 7>>"$state/lock"
-flock -n 7 || result=stopped
-touch "$state/daemon.stop" || timeout_result fence
+daemon_seen=no
+if ! flock -n 7; then result=stopped; daemon_seen=yes; fi
+if [ ! -e "$state/daemon.stop" ] && [ ! -L "$state/daemon.stop" ]; then
+    (set -C; : > "$state/daemon.stop") || timeout_result fence
+fi
 sync || timeout_result fence_sync
 cancel_ok=yes
 waa_guard_exec
@@ -81,5 +84,16 @@ for proc in "$ROOT"/proc/[0-9]*; do
         timeout_result "$comm"
     fi
 done
+boot=$(cat "$ROOT/proc/sys/kernel/random/boot_id") && valid_boot_id "$boot" || timeout_result boot_id
+if [ -f "$state/state" ] && [ ! -L "$state/state" ]; then
+    read -r session_boot rest < "$state/state" || session_boot=
+    [ "$session_boot" != "$boot" ] || daemon_seen=yes
+fi
+if [ "$daemon_seen" = yes ]; then
+    snap=$state/volatile.snap
+    [ -f "$snap" ] && [ ! -L "$snap" ] && awk -v head="waa-snapshot-v1 boot=$boot" '
+        NR==1 && $0==head{ok++} NR==2 && $0=="event=exit"{ok++}
+        END{exit !(ok==2 && $0=="[end]")}' "$snap" || timeout_result exit_evidence_unconfirmed
+fi
 [ "$cancel_ok" = yes ] || timeout_result guard_authorization_unconfirmed
 echo "waa_stop=$result"

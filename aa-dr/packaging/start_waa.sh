@@ -19,15 +19,21 @@ safe_file() {
     mode=$(stat -c %a "$1") && [ "$((0$mode & 022))" = 0 ]
 }
 private() { [ -d "$state" ] && [ ! -L "$state" ] && [ "$(stat -c '%u:%a' "$state")" = 0:700 ]; }
+log_refusal() (
+    private || return 1
+    exec 5<"$state"
+    flock -n 5 || return 1
+    for log in launch.log launch.log.1; do
+        [ ! -L "$state/$log" ] && { [ ! -e "$state/$log" ] || safe_file "$state/$log"; } || return 1
+    done
+    if [ -f "$state/launch.log" ] && [ "$(wc -c < "$state/launch.log")" -ge 4096 ]; then
+        mv -f "$state/launch.log" "$state/launch.log.1" || return 1
+    fi
+    printf '%s\n' "$1" >> "$state/launch.log"
+)
 refuse() {
     msg="wireless configuration selected but the daemon was not started: $1"
-    if private && [ ! -L "$state/launch.log" ] &&
-       { [ ! -e "$state/launch.log" ] || safe_file "$state/launch.log"; }; then
-        if [ -f "$state/launch.log" ] && [ "$(wc -c < "$state/launch.log")" -ge 4096 ]; then
-            mv -f "$state/launch.log" "$state/launch.log.1" || exit 1
-        fi
-        echo "$msg" >> "$state/launch.log"
-    elif [ -d "$guard" ] && [ ! -L "$guard" ]; then
+    if ! log_refusal "$msg" && [ ! -L "$BASE" ] && [ -d "$guard" ] && [ ! -L "$guard" ]; then
         tmp=$(mktemp "$guard/.refusal.XXXXXX") && echo "$msg" > "$tmp" && mv -f "$tmp" "$guard/waa-launch-refusal"
     fi
     exit 1
@@ -54,6 +60,7 @@ policy() {
     for file in "$guard/bt-fail" "$BASE/logs/bt-fail" "$BASE/pending"; do
         [ ! -e "$file" ] && [ ! -L "$file" ] || refuse product_fence
     done
+    [ "$(stat -c %s "$guard/waa-last")" -le 256 ] || refuse receipt
     if ! printf '%s\n' mx5dr-waa-v1 "boot_id=$boot" requested=yes committed=yes reason=ok "trial=$trial" |
         cmp -s - "$guard/waa-last"; then
         reason=$(sed -n '5s/^reason=//p' "$guard/waa-last")

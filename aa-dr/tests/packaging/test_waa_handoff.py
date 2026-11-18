@@ -1,9 +1,11 @@
 """Stock ash process and receipt predicates, inside a disposable PRoot."""
+import fcntl
 import hashlib
 import os
 from pathlib import Path
 import shutil
 import sys
+import tarfile
 import tempfile
 import unittest
 
@@ -84,7 +86,8 @@ class Handoff(unittest.TestCase):
         script = """state=/data_persist/waa
 ( exec 7>>"$state/lock"; flock 7 || exit; touch /tmp/ready
   while [ ! -f "$state/daemon.stop" ]; do sleep 1; done
-  sleep 1; echo frozen > "$state/daemon.log" ) &
+  sleep 1; echo frozen > "$state/daemon.log"
+  printf 'waa-snapshot-v1 boot=%s\\nevent=exit\\n[end]\\n' "$(cat /proc/sys/kernel/random/boot_id)" > "$state/volatile.snap" ) &
 child=$!
 while [ ! -f /tmp/ready ]; do sleep 1; done
 sh /tmp/mnt/sda1/stop_waa.sh
@@ -98,6 +101,70 @@ exit "$rc"
         self.assertEqual(rc, 0, screen)
         self.assertIn('waa_stop=stopped', screen)
         self.assertIn('frozen', screen)
+
+    def test_stop_rejects_missing_exit_snapshot_from_current_session(self):
+        (self.state / 'state').write_text(BOOT + ' 0 0 0 0 boot 0 0\n')
+        (self.state / 'daemon.stop').mkdir()
+        rc, screen = self.r.sh('sh /tmp/mnt/sda1/stop_waa.sh', 'unacknowledged earlier exit')
+        self.assertNotEqual(rc, 0)
+        self.assertIn('alive=exit_evidence_unconfirmed', screen)
+        self.assertTrue((self.state / 'daemon.stop').is_dir())
+
+    def test_finish_timeout_retains_active_logs(self):
+        logs = self.r.base / 'logs'
+        logs.mkdir()
+        (logs / 'capture.done').write_text(BOOT + '\n')
+        (self.state / 'daemon.log').write_text('active\n')
+        sleeper = self.r.root / 'test-bin/sleep'
+        sleeper.write_text('#!/bin/sh\nexit 0\n')
+        sleeper.chmod(0o700)
+        self.addCleanup(sleeper.unlink)
+        with (self.state / 'lock').open('w') as held:
+            fcntl.flock(held, fcntl.LOCK_EX)
+            rc, screen = self.r.sh('sh /tmp/mnt/sda1/finish_capture.sh', 'wireless timeout')
+        self.assertNotEqual(rc, 0, screen)
+        self.assertIn('waa_stop=timeout alive=daemon', screen)
+        self.assertTrue((self.state / 'daemon.stop').is_file())
+        self.assertEqual((self.state / 'daemon.log').read_text(), 'active\n')
+
+    def test_wrong_receipt_owner(self):
+        stat = self.r.root / 'test-bin/stat'
+        stat.write_text('#!/bin/sh\ncase "$*" in "-c %u "*/guard/waa-last) echo 1001;; '
+                        '*) exec /bin/busybox stat "$@";; esac\n')
+        stat.chmod(0o700)
+        self.addCleanup(stat.unlink)
+        self.run_launch()
+        self.assertIn('not started: waa-last', (self.state / 'launch.log').read_text())
+        self.assertFalse((self.r.root / 'tmp/launched').exists())
+
+    def test_export_waits_for_fake_daemon(self):
+        build = os.environ.get('MX5DR_ARM_BUILD')
+        if not build:
+            self.skipTest('Set MX5DR_ARM_BUILD to supply the candidate ARM checksum helper')
+        usb = self.r.root / 'tmp/mnt/sda1'
+        shutil.copy2(Path(build) / 'mx5dr-sha256', usb / 'mx5dr-sha256')
+        script = r"""
+state=/data_persist/waa
+( exec 7>>"$state/lock"; flock 7 || exit; touch /tmp/fake-running
+  while [ ! -f "$state/daemon.stop" ]; do sleep 1; done
+  echo final-fake-row > "$state/daemon.log"
+  printf 'waa-snapshot-v1 boot=%s\nevent=exit\n[end]\n' "$(cat /proc/sys/kernel/random/boot_id)" > "$state/volatile.snap"
+) &
+child=$!
+while [ ! -e /tmp/fake-running ]; do sleep 1; done
+sh /tmp/mnt/sda1/export_logs.sh /tmp/mnt/sda1
+rc=$?
+kill "$child" 2>/dev/null || :
+wait "$child" || :
+exit "$rc"
+"""
+        rc, screen = self.r.sh(script, 'export joins fake daemon')
+        self.assertEqual(rc, 0, screen)
+        archive, = usb.glob('*.tar')
+        with tarfile.open(archive) as tar:
+            member, = [m for m in tar if m.name.endswith('/wireless/daemon.log')]
+            self.assertEqual(tar.extractfile(member).read(), b'final-fake-row\n')
+        self.assertTrue((self.state / 'export.verified').is_file())
 
     def test_positive(self):
         self.run_launch()

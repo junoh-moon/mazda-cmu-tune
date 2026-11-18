@@ -54,7 +54,7 @@ have=$(hash "$archive") || fail 'Cannot re-read the archive; nothing deleted'
 
 if [ -e "$persist/waa" ] || [ -L "$persist/waa" ]; then
     . "$HERE/waa_export.sh"
-    [ -f "$persist/waa/daemon.stop" ] && [ ! -L "$persist/waa/daemon.stop" ] &&
+    { [ -e "$persist/waa/daemon.stop" ] || [ -L "$persist/waa/daemon.stop" ]; } &&
         waa_verified "$archive" || fail 'Wireless export no longer matches; nothing deleted'
 fi
 

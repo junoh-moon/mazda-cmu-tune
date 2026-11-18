@@ -1153,7 +1153,7 @@ int main(int argc, char **argv)
            capture. This invocation never owned an attempt or its credentials. */
         struct stat frozen;
         if (lstat("volatile.snap", &frozen) && errno == ENOENT)
-            snapshot("exit");
+            snapshot(rc || pending ? "stop-error" : "exit");
         return rc || pending ? 1 : 0;
     }
     struct stat marker;
@@ -1180,6 +1180,6 @@ int main(int argc, char **argv)
     note("exit reason=%s", d.shim_exit ? d.shim_exit : marker_stop ? "stop-marker" : stopping ? "sigterm"
                            : d.record.stopped ? "offers-stopped"
                                               : d.record.reason);
-    snapshot("exit");
+    snapshot(rc && marker_stop ? "stop-error" : "exit");
     return rc ? 1 : 0;
 }

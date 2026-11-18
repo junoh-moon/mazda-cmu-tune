@@ -65,7 +65,7 @@ int shim_state(struct receiver *s)
     /* The contract names fields; a later shim may append or reorder them. */
     static const char *const names[] = {
         "seq", "cmd_seq", "ended",    "wired_busy",  "teardown", "ready", "retired", "overflow", "state",
-        "pin", "serial",  "last_end", "last_detail", "last_cmd", "gen",   "cleanup", "why"};
+        "pin", "serial",  "last_end", "last_detail", "last_cmd", "gen",   "cleanup", "why", "drain"};
     char *values[sizeof names / sizeof names[0]] = {0}, *save = NULL;
     for (char *t = strtok_r(buf, " \t\r\n", &save); t; t = strtok_r(NULL, " \t\r\n", &save)) {
         char *eq = strchr(t, '=');
@@ -112,6 +112,10 @@ int shim_state(struct receiver *s)
             return -1;
         strcpy(fields[i].dst, values[i + 8]);
     }
+    const char *drain = values[sizeof names / sizeof names[0] - 1];
+    s->stalled = !strcmp(drain, "stalled");
+    if (!s->stalled && strcmp(drain, "ok"))
+        return -1;
     return 0;
 }
 

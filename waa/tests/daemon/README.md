@@ -22,3 +22,6 @@ Both suites create a private bus, FIFO, shim state files, TCP sockets and real P
 | Real shim admission | `test_readiness_and_slow_arm` holds cleanup and registration independently and delays the ack by 6 s. `test_shim_process_changed` replaces the generation. |
 
 For 30 s host strace windows including a complete dial through both live AP checks, run `python3 waa/tests/daemon/measure.py /private/output "$PWD/waa/build/waa-daemon"`. The script counts successful process creations and execs. The poll/sleep/wait column uses the reviewer's syscall-counting convention. It includes nonblocking calls and is an upper-bound proxy for blocking wakeups. The Python worker in the daemon-only idle fixture has its own 30 ms timer. Exclude that fixture PID when reading the daemon column.
+
+
+The v3.2 listener tests drive separate shim readiness, wlan0 IPv4 assignment, AP readiness, and phone dials. The fixture supplies the ioctl result from the radio's address file and wakes the coordinator through the worker pipe. Cases cover both prerequisite orders, refusal and bounded retry, memory recovery without a phone, generation replacement, same-address AP relaunch, same-boot daemon restart during and after a command, cooperative stop during listen, and release on stalled drain. E1 and E2 count actual stock receiver updates before dialing.

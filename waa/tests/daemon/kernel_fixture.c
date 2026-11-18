@@ -54,6 +54,9 @@ int __wrap_ioctl(int fd, unsigned long request, ...)
         return -1;
 #endif
     }
+    const char *assigned = getenv("WAA_FIXTURE_ADDR");
+    if (assigned && access(assigned, F_OK))
+        return -1;
     const char *ip = getenv("WAA_AP_IP");
     ((struct sockaddr_in *)&r->ifr_addr)->sin_addr.s_addr =
         inet_addr(request == SIOCGIFADDR ? (ip ? ip : "192.168.53.1") : "255.255.255.0");

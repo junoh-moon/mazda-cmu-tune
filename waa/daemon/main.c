@@ -18,7 +18,7 @@ enum phase { IDLE, WAIT_AP, WAIT_ARM, WRITE_START, OFFERED };
 enum { QUERY_MS = 5000, SAMPLE_MS = 60000, HOLD_AFTER_MS = 1000, FIRST_BUDGET_MS = WPP_PHONE_FIRST_MSG_TIMEOUT_MS - 1000 };
 /* VM report R1/R3: wired minimum 429 MiB, wireless estimate +4–6 MiB.
    Leave room for stock services before admission and during projection. */
-enum { ADMIT_KIB = 150 * 1024, END_KIB = 100 * 1024 };
+enum { END_KIB = 100 * 1024 };
 static struct {
     struct record record;
     struct wpp_hu hu;
@@ -92,7 +92,7 @@ static int recover_shim(pid_t parent)
        already serving the phone. Never issue an end ahead of that arm. */
     if (!strcmp(s.state, "arming"))
         note("recovery_wait state=arming");
-    while (!strcmp(s.state, "arming") && !s.retired && !strcmp(s.gen, gen)) {
+    while (!strcmp(s.state, "arming") && !s.retired && !s.stalled && !strcmp(s.gen, gen)) {
         if (stopping || getppid() != parent)
             return -1;
         if (shim_control_gone())
@@ -101,7 +101,7 @@ static int recover_shim(pid_t parent)
         if (shim_state(&s))
             return -1;
     }
-    if (s.retired || strcmp(s.gen, gen))
+    if (s.retired || s.stalled || strcmp(s.gen, gen))
         return 0;
     unsigned long before = s.cmd_seq;
     if (shim_control_gone())
@@ -113,7 +113,7 @@ static int recover_shim(pid_t parent)
     int64_t end = wpp_now_ms() + 5500;
     do {
         if (!shim_state(&s)) {
-            if (s.retired || strcmp(s.gen, gen))
+            if (s.retired || s.stalled || strcmp(s.gen, gen))
                 return 0;
             if (s.cmd_seq > before && !strcmp(s.reply, "end") && !strcmp(s.state, "idle")) {
                 note("shim_end_ack cleanup=%s", s.cleanup);
@@ -164,12 +164,22 @@ static void release_generation(const char *reason, const char *gen)
     d.owned = d.pending = d.retiring = d.end_pending = 0;
 }
 
+static void finish(const char *reason, int failed);
+
 static int generation_ended(const struct receiver *s)
 {
-    if (s->retired)
+    if (s->stalled)
+        release_generation("drain-stalled", s->gen);
+    else if (s->retired)
         release_generation("service-stop", s->gen);
-    else if (*d.shim_gen && strcmp(d.shim_gen, s->gen))
-        release_generation("shim-restarted", d.shim_gen);
+    else if (*d.shim_gen && strcmp(d.shim_gen, s->gen)) {
+        note("shim-restarted old=%s gen=%s", d.shim_gen, s->gen);
+        d.shim_gen[0] = 0;
+        d.owned = d.pending = d.retiring = d.end_pending = 0;
+        if (d.phase >= WAIT_ARM)
+            finish("shim-restarted", 0);
+        return 1;
+    }
     return d.shim_exit != NULL;
 }
 
@@ -388,19 +398,26 @@ static void arm(void)
             d.phase = IDLE;
         return;
     }
-    d.blocked = NULL;
     /* Avoid a live-status shell under pressure and recheck after its IPC wait. */
     if (!arm_memory_ok())
         return;
+    if (!listen_confirmed(s.gen)) {
+        if (!d.blocked)
+            note("admission_wait reason=boot-listen listen_boot=0");
+        d.blocked = "boot-listen";
+        return;
+    }
     if (ap_status(d.ip, d.mac, &d.freq)) {
         defer_admission("ap-facts");
         return;
     }
+    d.blocked = NULL;
     if (!arm_memory_ok())
         return;
     if (wpp_now_ms() >= d.next_lapse)
         note("ap_ready ip=%s bssid=%s frequency=%u dhcp=up", d.ip, d.mac, d.freq);
-    if (stopping || shim_state(&s) || generation_ended(&s) || shim_blocked(&s))
+    if (stopping || shim_state(&s) || generation_ended(&s) || shim_blocked(&s) ||
+        !listen_confirmed(s.gen))
         return;
     char cmd[100];
     snprintf(cmd, sizeof cmd, "arm bca:%u %s %u\n", d.device, d.ip, RECEIVER_PORT);
@@ -416,7 +433,7 @@ static void arm(void)
     d.arm_until = wpp_now_ms() + 8000;
     d.phase = WAIT_ARM;
     if (wpp_now_ms() >= d.next_lapse)
-        note("arm_pending device=%u", d.device);
+        note("arm_pending device=%u listen_boot=1", d.device);
 }
 
 static void receiver_tick(void)
@@ -718,11 +735,17 @@ static int watch_shim(void)
     return fd;
 }
 
-static void observe_idle_shim(void)
+static void observe_idle_shim(int worker)
 {
     struct receiver s;
-    if (shim_state(&s) || generation_ended(&s))
+    listen_address(worker && !d.ap_released);
+    if (shim_state(&s))
         return;
+    generation_ended(&s);
+    if (d.shim_exit)
+        return;
+    listen_observe(&s, !d.recovery && !d.record.stopped && !stopping &&
+                   !d.retiring && !d.owned && !d.fatal);
     if (s.overflow && !overflow_seen)
         snapshot("hold-overflow");
     overflow_seen = s.overflow;
@@ -767,8 +790,11 @@ static int run(void)
     /* Recovery may wait for an old arm or for a previous radio worker.
        Fence both before starting a new AP, while the parent services BCA. */
     struct receiver initial;
-    if (!shim_state(&initial) && generation_ended(&initial))
-        return ap_down();
+    if (!shim_state(&initial)) {
+        if (generation_ended(&initial))
+            return ap_down();
+        listen_observe(&initial, 0);
+    }
     pid_t parent = getpid();
     d.recovery = fork();
     if (d.recovery < 0)
@@ -777,7 +803,7 @@ static int run(void)
         struct receiver s;
         int failed = 0;
         if (!shim_state(&s) && !strcmp(s.pin, "ok") &&
-            ((d.record.pid && !d.record.stopped) || strcmp(s.state, "idle"))) {
+            ((d.record.pid && !d.record.stopped && !listen_pending(s.gen)) || strcmp(s.state, "idle"))) {
             failed = recover_shim(parent);
             if (!failed)
                 note("recovered");
@@ -785,6 +811,7 @@ static int run(void)
         int down_failed = ap_down();
         _exit(down_failed || (failed && !stopping) ? 1 : 0);
     }
+    int net = address_watch();
     int64_t next_memory = 0, yielded = 0, next_stop = 0;
     d.ap_released = d.record.radio != AP_INITIAL;
     if (d.record.radio == AP_RETRY_USED)
@@ -810,7 +837,7 @@ static int run(void)
             next_bds = now + QUERY_MS;
             if (watch < 0)
                 watch = watch_shim();
-            observe_idle_shim();
+            observe_idle_shim(worker_started);
             if (*d.shim_gen && !d.shim_exit && shim_control_gone())
                 release_generation("fifo-loss", d.shim_gen);
             if (d.shim_exit)
@@ -1013,8 +1040,8 @@ static int run(void)
         struct pollfd f[] = {{busfd, POLLIN, 0},
                              {d.pty, pty_events, 0},
                              {ap_log_fd(), POLLIN, 0},
-                             {watch, POLLIN, 0}};
-        int rc = poll(f, 4, backlog ? 0 : wait);
+                             {watch, POLLIN, 0}, {net, POLLIN, 0}};
+        int rc = poll(f, 5, backlog ? 0 : wait);
         if (rc < 0 && errno != EINTR) {
             note("poll_failed errno=%d", errno);
             break;
@@ -1037,8 +1064,11 @@ static int run(void)
                 }
                 pos += sizeof *e + e->len;
             }
-            observe_idle_shim();
         }
+        if (f[4].revents)
+            address_changed(&net);
+        if (!stopping && (f[2].revents || f[3].revents || f[4].revents))
+            observe_idle_shim(worker_started);
         if (!stopping && !d.shim_exit)
             session_tick(f[1].revents, watch < 0 || f[3].revents || !rc || health);
     }
@@ -1057,6 +1087,10 @@ static int run(void)
         if (marker_stop)
             d.fatal = 1;
     }
+    if (!d.shim_exit && listen_finish())
+        d.fatal = 1;
+    if (net >= 0)
+        close(net);
     if (watch >= 0)
         close(watch);
     bus_close(bus);
@@ -1102,6 +1136,10 @@ int main(int argc, char **argv)
     note("startup boot=%s failures=%u stopped=%u signal_seen=%u", d.record.boot, d.record.failures,
          d.record.stopped, d.record.signal_seen);
     if (stop_requested()) {
+        struct receiver s;
+        if (!shim_state(&s) && !s.retired && !s.stalled)
+            listen_observe(&s, 0);
+        int pending = listen_finish();
         int rc = ap_down();
         note("exit reason=stop-marker");
         /* A delayed launcher may arrive while SAVE LOGS is reading the
@@ -1109,7 +1147,7 @@ int main(int argc, char **argv)
         struct stat frozen;
         if (lstat("volatile.snap", &frozen) && errno == ENOENT)
             snapshot("exit");
-        return rc ? 1 : 0;
+        return rc || pending ? 1 : 0;
     }
     struct stat marker;
     if (!lstat("bt-fail", &marker) || errno != ENOENT) {

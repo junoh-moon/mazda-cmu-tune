@@ -6,6 +6,7 @@
 #include <sys/types.h>
 
 #define RECEIVER_PORT 5288
+#define ADMIT_KIB (150 * 1024)
 #define FAILURE_LIMIT 3
 
 enum radio_budget { AP_INITIAL, AP_WAIT_DIAL, AP_RETRY_USED };
@@ -20,7 +21,7 @@ struct record {
 struct receiver {
     unsigned long seq, cmd_seq, ended;
     char gen[64], state[16], pin[16], serial[64], last_end[64], detail[16], reply[80];
-    int wired, teardown, ready, retired, overflow;
+    int wired, teardown, ready, retired, overflow, stalled;
     char cleanup[16], why[64];
 };
 
@@ -41,6 +42,13 @@ enum sample_point { SAMPLE_ACTIVE, SAMPLE_MINUTE, SAMPLE_END };
 void resource_sample(const char *transport, enum sample_point point);
 int bds_find(struct record *r);
 int bds_same(const struct record *r);
+int address_watch(void);
+void address_changed(int *fd);
+void listen_address(int worker);
+void listen_observe(const struct receiver *s, int admit);
+int listen_pending(const char *gen);
+int listen_finish(void);
+int listen_confirmed(const char *gen);
 int shim_state(struct receiver *s);
 int shim_control_gone(void);
 int shim_command(const char *cmd);

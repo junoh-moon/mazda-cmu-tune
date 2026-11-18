@@ -13,12 +13,23 @@ with (run / "calls").open("a") as f:
 if action == "up":
     assert sys.stdin.readline().strip() and sys.stdin.readline().strip()
     (run / "worker").write_text(str(os.getpid()))
+    if (run / "ready-on-up").exists():
+        (run / "ready-on-up").replace(run / "ready")
     try:
         while not (run / "stop").exists():
+            assigned = (run / "ready").exists() or (run / "assigned").exists()
+            address = run / "address"
+            if assigned != address.exists():
+                if assigned:
+                    address.touch()
+                else:
+                    address.unlink()
+                print("waa-ap: address changed", flush=True)
             time.sleep(0.03)
     finally:
         (run / "worker").unlink(missing_ok=True)
 elif action == "down":
+    (run / "ready").unlink(missing_ok=True)
     if (run / "worker").exists():
         if (run / "slow-down").exists():
             time.sleep(3)
@@ -27,6 +38,7 @@ elif action == "down":
             if not (run / "worker").exists():
                 break
             time.sleep(0.03)
+    (run / "address").unlink(missing_ok=True)
     (run / "stop").unlink(missing_ok=True)
 elif action == "status":
     ready = (run / "ready").exists() and (run / "worker").exists()

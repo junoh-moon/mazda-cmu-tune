@@ -56,7 +56,11 @@ class Shim:
         os.mkfifo(path / "ctl", 0o600)
         self.fd = os.open(path / "ctl", os.O_RDWR | os.O_NONBLOCK)
         self.listener = self.peer = None
-        self.lines = []
+        self.lines = []  # attempt commands
+        self.listens = []
+        self.listen_refusal = None
+        self.hold_listen = False
+        self.drain = "ok"
         self.lock = threading.RLock()
         self.save()
         self.stop = threading.Event()
@@ -86,7 +90,7 @@ class Shim:
             why = self.why()
             tmp.write_text(
                 f"cleanup={self.cleanup} future=ignored ready={int(why == '-')} why={why} "
-                f"retired={self.retired} overflow={self.overflow} gen={self.generation} "
+                f"drain={self.drain} retired={self.retired} overflow={self.overflow} gen={self.generation} "
                 f"seq={self.seq} state={self.state} pin={self.pin} wired_busy={self.busy} teardown={self.teardown} "
                 f"serial={self.serial} ended={self.ended} last_end={self.reason} "
                 f"last_detail={hex(self.detail) if self.detail else '0'} cmd_seq={self.cmd} last_cmd={self.reply}\n"
@@ -140,12 +144,17 @@ class Shim:
             while b"\n" in buf:
                 line, buf = buf.split(b"\n", 1)
                 line = line.decode()
-                self.lines.append(line)
-                while self.hold and not self.stop.wait(0.02):
+                listen = line.startswith("listen ")
+                (self.listens if listen else self.lines).append(line)
+                while (self.hold_listen if listen else self.hold) and not self.stop.wait(0.02):
                     pass
                 with self.lock:
                     self.cmd += 1
-                    if line.startswith("arm "):
+                    if listen:
+                        self.reply = ("listen-refused:" + self.listen_refusal
+                                      if self.listen_refusal else "listen-ok")
+                        self.save()
+                    elif line.startswith("arm "):
                         reason = self.refuse or self.why()
                         if reason in ("-", "usb-attach", "wired-session") and self.listener is None:
                             self.listener = socket.socket()
@@ -267,15 +276,22 @@ class Trial(unittest.TestCase):
 
     def start(self, bus=True, ready=True):
         if ready:
-            (self.ap / "ready").touch()
+            (self.ap / "ready-on-up").touch()
         if bus:
             self.bus()
-        self.daemon = subprocess.Popen(DAEMON, env=self.env)
+        fixture = str(Path(DAEMON[-1]).with_name("radio-fixture.so"))
+        self.env["WAA_FIXTURE_ADDR"] = str(self.root / "address" if "FIXTURE" in self.env else self.ap / "address")
+        preload = "LD_PRELOAD=" + fixture
+        cmd = [*DAEMON[:-1], "-E", preload] if len(DAEMON) > 1 else ["env", preload]
+        self.daemon = subprocess.Popen([*cmd, DAEMON[-1]], env=self.env)
         self.addCleanup(self.stop_daemon)
         if bus:
             self.logged("bca_ready")
             if ready:
                 self.logged("ap_start bds=")
+                if self.shim.why() == "-" and not (self.shim.hold_listen or self.shim.listen_refusal or
+                                                    (self.state / "daemon.stop").exists()):
+                    self.logged("reply=listen-ok")
 
     def log(self):
         p = self.state / "daemon.log"
@@ -328,6 +344,142 @@ class Trial(unittest.TestCase):
         self.logged("hold_write_ms=")
         if since is not None:
             self.assertLess(time.monotonic() - since, 7)
+
+    def test_boot_listen_address_then_ready_and_new_gen(self):
+        self.shim.registered = False
+        self.shim.save()
+        self.start()
+        wait_for(lambda: (self.ap / "address").exists())
+        self.assertEqual(self.shim.listens, [])
+        self.shim.registered = True
+        self.shim.save()
+        self.logged("reply=listen-ok")
+        self.shim.restart("fixture-2")
+        wait_for(lambda: len(self.shim.listens) == 2)
+        self.assertEqual(self.shim.listens, ["listen 192.168.53.1 5288"] * 2)
+        self.assertFalse(self.shim.lines)
+
+    def test_boot_listen_ready_then_address_retry(self):
+        self.shim.listen_refusal = "update-info-0x1"
+        self.start(ready=False)
+        self.logged("listen_ready gen=")
+        self.assertFalse(self.shim.listens)
+        (self.ap / "assigned").touch()  # address before DHCP or ready marker
+        self.logged("reply=listen-refused:update-info-0x1")
+        for _ in range(4):
+            self.shim.save()
+            time.sleep(0.1)
+        self.assertEqual(len(self.shim.listens), 1)
+        self.shim.listen_refusal = None
+        (self.ap / "assigned").unlink()
+        wait_for(lambda: not (self.ap / "address").exists())
+        time.sleep(0.1)
+        (self.ap / "assigned").touch()
+        self.logged("reply=listen-ok")
+        self.assertEqual(len(self.shim.listens), 2)
+        self.assertFalse((self.ap / "ready").exists())
+
+    def test_listen_retry_on_ready_edge_is_bounded(self):
+        self.shim.listen_refusal = "no-aap-session"
+        self.start()
+        for attempt in (1, 2, 3):
+            wait_for(lambda: self.log().count("reply=listen-refused:") == attempt, 7)
+            self.shim.held_events = 1
+            self.shim.save()
+            time.sleep(0.1)
+            self.shim.held_events = 0
+            self.shim.save()
+        time.sleep(1.25)
+        self.shim.save()
+        self.stop_daemon()
+        self.assertEqual(len(self.shim.listens), 3)
+        times = [int(row.split()[0]) for row in self.log().splitlines() if "listen_sent " in row]
+        self.assertTrue(all(b - a >= 1000 for a, b in zip(times, times[1:])))
+
+    def test_listen_memory_without_phone(self):
+        self.start(ready=False)
+        wait_for(lambda: (self.ap / "worker").exists())
+        self.memory(150 * 1024 - 1)
+        (self.ap / "assigned").touch()
+        self.logged("memory_block decision=listen")
+        self.assertFalse(self.shim.listens)
+        self.memory(150 * 1024)
+        self.logged("reply=listen-ok")
+        self.assertEqual(len(self.shim.listens), 1)
+        self.assertFalse(self.shim.lines)
+
+    def test_ap_relaunch_keeps_boot_listen(self):
+        self.start()
+        (self.ap / "ready").unlink()
+        (self.ap / "stop").touch()
+        self.logged("ap_retry requires=fresh-dial")
+        (self.ap / "stop").unlink(missing_ok=True)
+        master, link = self.connect()
+        self.addCleanup(os.close, master)
+        self.expect_hold(link)
+        self.logged("ap_retry remaining=0")
+        (self.ap / "ready").touch()
+        link.expect(1, 6)
+        self.assertEqual(len(self.shim.listens), 1)
+
+    def test_boot_listen_terminal_refusal(self):
+        self.shim.listen_refusal = "bad-args"
+        self.start()
+        self.logged("reply=listen-refused:bad-args")
+        m, link = self.connect()
+        self.addCleanup(os.close, m)
+        self.expect_hold(link)
+        self.shim.save()
+        link.quiet(0.4)
+        self.assertFalse(self.shim.lines)
+        self.assertEqual(len(self.shim.listens), 1)
+
+    def test_boot_listen_restart_while_pending(self):
+        self.shim.hold_listen = True
+        self.start()
+        wait_for(lambda: self.shim.listens)
+        self.daemon.kill()
+        self.daemon.wait(5)
+        ready = self.log().count("bca_ready")
+        self.start(bus=False)
+        wait_for(lambda: self.log().count("bca_ready") > ready)
+        self.shim.hold_listen = False
+        self.logged("reply=listen-ok")
+        wait_for(lambda: self.log().count("ap_start bds=") == 2)
+        m, link = self.connect()
+        self.addCleanup(os.close, m)
+        link.expect(1, 7)
+        self.stop_daemon()
+        self.start(bus=False)
+        wait_for(lambda: self.log().count("ap_start bds=") == 3)
+        m, link = self.connect(8)
+        self.addCleanup(os.close, m)
+        link.expect(1, 7)
+        self.assertEqual(len(self.shim.listens), 1)
+
+    def test_stop_fences_pending_boot_listen(self):
+        self.shim.hold_listen = True
+        self.start()
+        wait_for(lambda: len(self.shim.listens) == 1)
+        self.daemon.terminate()
+        time.sleep(0.4)
+        self.assertIsNone(self.daemon.poll(), "clean stop acknowledged outstanding receiver IPC")
+        self.shim.hold_listen = False
+        self.assertEqual(self.daemon.wait(6), 0)
+        self.logged("reply=listen-ok")
+        self.assertFalse(self.shim.lines)
+
+    def test_stalled_drain_releases_without_end(self):
+        self.start()
+        m, link = self.connect()
+        self.addCleanup(os.close, m)
+        link.expect(1, 5)
+        self.shim.drain = "stalled"
+        self.shim.save()
+        self.assertEqual(self.daemon.wait(6), 0)
+        self.assertEqual(self.log().count("shim-retired reason=drain-stalled"), 1)
+        self.assertNotIn("end", self.shim.lines)
+        self.assertFalse((self.ap / "worker").exists())
 
     def test_late_ap_arm_ack_then_second_session_and_sigterm(self):
         self.start(ready=False)
@@ -560,6 +712,7 @@ class Trial(unittest.TestCase):
         self.start(bus=False, ready=False)
         self.assertEqual(self.daemon.wait(7), 0)
         self.assertNotIn("up", (self.ap / "calls").read_text().splitlines())
+        self.assertFalse(self.shim.listens)
         self.assertFalse(self.shim.lines)
 
     def test_v3_readiness_reasons(self):
@@ -654,9 +807,12 @@ class Trial(unittest.TestCase):
         (self.root / "stations").write_text("1")
         master, link = self.connect()
         try:
-            phone.check_start_request(
-                link.expect(1, 6), dict(ip="192.168.53.1", port=5288)
-            )
+            deadline = time.monotonic() + 6
+            message = link.recv(6, "guarded offer")
+            if message == (9, b""):
+                message = link.recv(deadline - time.monotonic(), "offer after hold")
+            self.assertEqual(message[0], 1)
+            phone.check_start_request(phone.parse_pb(message[1]), dict(ip="192.168.53.1", port=5288))
             self.logged("first_frame_ms=")
             print(
                 "parked fixture",
@@ -982,6 +1138,7 @@ class Trial(unittest.TestCase):
         (self.ap / "ready").touch()
         self.logged("memory_block decision=arm free_buf_cache_kib=153599")
         self.assertFalse(self.shim.lines)
+        self.assertFalse(self.shim.listens)
         self.assertNotIn("status", (self.ap / "calls").read_text().splitlines())
         self.memory(150 * 1024)
         # A delayed admission can resume on the held dial.
@@ -1309,7 +1466,7 @@ class Trial(unittest.TestCase):
             self.daemon.wait(3)
         finally:
             os.close(m)
-        # The real control thread is in listener IPC. Until it returns the
+        # The control thread still owns the arm. Until it returns the
         # published snapshot is still idle and the recovery end is in the FIFO.
         self.assertEqual(self.shim.state, "idle")
         self.start(bus=False)

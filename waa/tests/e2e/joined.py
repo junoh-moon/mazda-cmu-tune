@@ -112,7 +112,9 @@ class Trial(chain.Run):
                         WAA_PROC=str(procdir), WAA_BDS_XML="/private/bds.xml", WAA_AP=str(wrapper),
                         WAA_HMI_BUS=self.hmi_bus, WAA_SERVICE_BUS=self.svc_bus,
                         WAA_DIR=str(self.rig.tmp / "waa"))
-        self.daemon_cmd = [args.qemu, "-L", args.stock, product / "arm/waa-daemon"]
+        self.env["WAA_FIXTURE_ADDR"] = str(self.radio / "address")
+        self.daemon_cmd = [args.qemu, "-L", args.stock, "-E",
+                           "LD_PRELOAD=" + str(product / "arm/radio-fixture.so"), product / "arm/waa-daemon"]
 
     def identity(self, start):
         (self.radio / "proc/123/stat").write_text("123 (bds) S 1 " + "0 " * 17 + str(start) + " 0\n")
@@ -286,6 +288,11 @@ def exercise(r, args, product, scenario):
     r.start_daemon()
     if not cold and scenario != "E5a" and r.fault != "early-offer":
         r.logged("ap stations=0", seconds=20)
+    if scenario in ("E1", "E2") and not r.fault:
+        r.wait_state(lambda s: s.get("last_cmd") == "listen-ok", "boot listener before dial")
+        updates = re.findall(r"^IPC update-info ip=(\S+) port=(\d+)", r.text("blm"), re.M)
+        require(updates == [("127.0.0.1", "5288")], f"pre-dial receiver updates: {updates}")
+        print(f"BEFORE DIAL {scenario} gen={r.state()['gen']} receiver_updates=1", flush=True)
     actor = Actor(r)
     if cold:
         check_hold(actor.recv(7, "hold"))

@@ -16,6 +16,17 @@ reclaim_stale_lock
 prepare_storage
 mount_rw "$ROOT/jci/sm"
 mount_rw "$ROOT/usr/bin"
+# A running wireless trial is stopped first (menu/mount lock held, before any
+# policy change or the guard lock): stop_waa publishes daemon.stop, cancels a
+# pending authorization through the guard and joins the daemon's exit. A
+# timeout defers the removal and leaves everything in place.
+if [ -e "$persist/waa" ] || [ -L "$persist/waa" ]; then
+    # This bundle's helper, else the installed one (a base bundle has none).
+    waa_stop=$HERE/stop_waa.sh
+    [ -f "$waa_stop" ] || waa_stop=$BASE/tools/stop_waa.sh
+    [ -f "$waa_stop" ] && [ ! -L "$waa_stop" ] || fail 'Wireless stop helper missing; removal deferred, nothing changed'
+    sh "$waa_stop" --menu-locked || fail 'Wireless stop incomplete; removal deferred, nothing changed. Retry menu 4.'
+fi
 # A pending wireless AA authorization goes first, through the guard (under its
 # lock, checked); unresolved stops menu 4 before anything else changes.
 waa_disarm || fail 'Cannot revoke the pending wireless AA authorization (the guard is busy or storage failed); nothing changed. Try again.'

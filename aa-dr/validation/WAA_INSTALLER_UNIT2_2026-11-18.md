@@ -209,3 +209,65 @@ Questions from the first report, with the lead's decisions:
   `test_menus_never_bypass_a_busy_current_guard`,
   `test_menu1_revokes_before_any_early_exit_and_refuses_an_active_boot`,
   `test_bds_argv_is_matched_exactly`, `test_uncertain_outcomes_are_reported_as_such`.
+
+## Integration with unit 3a (launcher, stop, export), 2026-11-19
+
+Installer-owned hooks (Codex unit 3a `codex15/REPORT.md` §5):
+- H1 space: `install.sh` adds `waa_space.sh` (2.5 MiB daemon logs, snapshots, launcher logs, metadata,
+  editor staging) to the four payload sizes for both the probe and the accepted total; a failed helper,
+  non-numeric output or a failed probe takes the optional `no_space` path (base-only install).
+- H2 autostart: the staged autostart is rendered again with `edit_autostart.awk -v wireless=1` only after
+  the optional payload was published, the state directory provisioned and the guard's own `waa-check`
+  accepted the candidate (`prepared=yes reason=ok`); any other install (no payload, no_space, guard
+  refusal, a fixture without a guard) keeps today's block byte for byte. The extra line is one
+  background job in the NORMAL block only, started after the guard returned and before SM, which does
+  not wait for it. Uninstall's existing block removal strips it; a v1.0.10 upgrade re-renders through
+  menu 1; rebaseline never edits autostart (contract 1), and after its candidate invalidation the line
+  stays but has nothing to launch.
+- H3 tools: `waa_arm.sh start_waa.sh stop_waa.sh waa_export.sh` are installed (0644, root) whenever the
+  bundle supplies them with its `waa/` folder (also when the payload is not prepared: stop and export
+  serve an earlier trial's private state). Menu 4 keeps them like every tool; menu 6 removes the tree.
+- H4 stop fence: `uninstall.sh` (menu 4 and direct) runs `stop_waa.sh --menu-locked` (this bundle's, else
+  the installed one) when `/data_persist/waa` exists, after the menu/mount lock and the install lock and
+  before any policy change or guard lock; a timeout defers the removal with nothing changed. Single order:
+  stop fence (daemon.stop, launcher gate, daemon exit, AP release) → guard cancel inside stop_waa →
+  `waa_disarm` (a second locked, checked cancel: `absent`) → policy removal. The calls are sequential,
+  so no lock is held across another's wait.
+
+Launcher change (Codex's `start_waa.sh`): before any check that can write, the worker exits 0 when
+`guard/waa-last` does not name this kernel boot (every ordinary boot: reads only, no `launch.log` or
+guard-directory refusal file). A receipt of this boot (positive, negative or extended) keeps Codex's
+refusal logging.
+
+Launcher predicates against what the guard writes (checked against 6076383):
+- positive receipt: the guard writes exactly `mx5dr-waa-v1`, `boot_id=<36>`, `requested=yes`,
+  `committed=yes`, `reason=ok`, `trial=<staged path>` with a final newline (waa_record), and the trial is
+  `std::string(mkdtemp dir)+"/sm.conf"`: the launcher's six-line byte comparison matches.
+- "newer same-boot decision": the guard writes `last-decision` (boot of this kernel) only when a
+  persistent selection declines; after a wireless selection that happens only for a second invocation in
+  the same boot (`same_boot`). The launcher then refuses (`selection_superseded`): conservative, correct.
+- guard status under the selection lock: `status` takes no lock, so the launcher holding `guard/lock`
+  cannot deadlock it; the fields it requires are those the guard prints for the wireless boot
+  (`selected_this_boot=yes`, `last_decision=none`, `waa_state=ok` (the daemon's `lock` is not yet held),
+  `waa_inputs=ok` (self-consistency after the claim), `waa_this_boot=yes:ok`). The guard lock fd 6 is
+  inherited by the daemon across exec and closed by it after `storage_open` (`WAA_LAUNCH_GATE`), so a
+  later `confirm` or menu cancel is not blocked by a running daemon.
+
+Boot-time sequence, end to end (what each stage leaves):
+1. autostart, owned NORMAL block: `mx5dr-guard select` under `timeout -t 15`; SM gets the printed path or
+   the stock file (guard records: `bt-last`, `waa-last` when a request was claimed, `persist-state`,
+   `last-boot`, `last-decision` on a decline).
+2. same block: `start_collector.sh` (unchanged), then the detached `start_waa.sh --worker "$MX5DR_TRIAL"`
+   (returns at once), then the backgrounded `confirm` (unchanged); SM starts.
+3. launcher worker: silent exit in an ordinary boot; otherwise `/tmp/mx5dr-waa-once`, the policy and
+   receipt checks, waiting up to 90 s for SM and BDS argv, the guard status under the guard lock; a
+   refusal is one line in `/data_persist/waa/launch.log` (or `guard/waa-launch-refusal`).
+4. daemon: exec with `WAA_STATE`, `WAA_BDS_XML`, `WAA_AP`; `storage_open` takes its lifetime lock, closes
+   the inherited gates; logs `daemon.log`, `state`, `volatile.snap`; stop and export through
+   `stop_waa.sh` / `waa_export.sh` (SAVE LOGS, menu 4).
+
+Found by the G9 waa selection on the integrated bundle: a power cut between `mkdir /data_persist/waa`
+(umask 022, mode 0755) and its `chmod 0700` left a directory that `stop_waa.sh` refuses
+(`unsafe_state`), so menu 4 stayed refused on every retry. Menu 1 now creates the directory with
+umask 077 (0700 in one step); `test_integration_hooks` fails without it. A sibling widened by anything
+else still blocks menu 4 by design (Codex's stop helper); menu 6 cannot run before menu 4 either.

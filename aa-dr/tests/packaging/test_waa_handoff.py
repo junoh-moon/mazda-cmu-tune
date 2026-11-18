@@ -244,6 +244,11 @@ exit "$rc"
                 change()
                 self.run_launch()
                 self.assertFalse((self.r.root / 'tmp/launched').exists())
+                if name in ('missing', 'boot'):
+                    # No decision of this boot: an ordinary boot, nothing written.
+                    self.assertFalse((self.state / 'launch.log').exists(), name)
+                    self.assertFalse((self.guard / 'waa-launch-refusal').exists(), name)
+                    continue
                 log = self.state / 'launch.log' if name not in ('state-mode', 'special-mode', 'missing-state') else self.guard / 'waa-launch-refusal'
                 self.assertTrue(log.is_file(), name)
                 reasons = {'stock': 'bds_stock', 'imu': 'bds_imu', 'wcp': 'bds_wcp',

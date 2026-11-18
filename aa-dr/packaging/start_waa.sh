@@ -14,6 +14,11 @@ umask 077
 state=$persist/waa
 guard=$BASE/guard
 trial=${1:-}
+# Every ordinary boot: no guard decision of this kernel boot (guard/waa-last
+# names another boot or is absent), so no authorization was claimed: nothing
+# to do and nothing written (reads only).
+boot_now=$(cat "$ROOT/proc/sys/kernel/random/boot_id" 2>/dev/null) || exit 0
+[ "$(sed -n 2p "$guard/waa-last" 2>/dev/null)" = "boot_id=$boot_now" ] || exit 0
 safe_file() {
     [ -f "$1" ] && [ ! -L "$1" ] && [ "$(stat -c %u "$1")" = 0 ] || return 1
     mode=$(stat -c %a "$1") && [ "$((0$mode & 022))" = 0 ]

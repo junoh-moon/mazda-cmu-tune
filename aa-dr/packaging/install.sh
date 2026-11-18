@@ -138,12 +138,19 @@ for name in libmx5dr.so libmx5dr-vimtap.so libmx5dr-ldstap.so mx5dr-collector mx
 done
 # The optional payload never raises the threshold of the base install: when
 # only its share is missing, aa-dr installs without it.
+# waa_space.sh adds what a wireless trial writes on top of the four payload
+# files (daemon logs, snapshots, launcher logs, metadata, editor staging).
 if [ "$WAA" = 1 ]; then
     waa_bytes=0
     for name in libwaa-jciaapa.so waa-daemon ap/ap.sh ap/lib.sh; do
         waa_bytes=$((waa_bytes + $(wc -c < "$HERE/waa/$name")))
     done
-    if (require_trial_space "$((payload_bytes + waa_bytes))") > /dev/null 2>&1; then
+    if ! waa_extra=$(sh "$HERE/waa_space.sh" 2>/dev/null) || [ -z "$waa_extra" ] ||
+       [ -n "$(printf '%s' "$waa_extra" | tr -d '0-9')" ]; then
+        waa_extra=-1
+    fi
+    if [ "$waa_extra" -ge 0 ] && waa_bytes=$((waa_bytes + waa_extra)) &&
+       (require_trial_space "$((payload_bytes + waa_bytes))") > /dev/null 2>&1; then
         payload_bytes=$((payload_bytes + waa_bytes))
     else
         WAA=0
@@ -371,6 +378,26 @@ if [ "$WAA" = 1 ]; then
             *) WAA=0; WAA_REASON=guard_unavailable;;
         esac
     fi
+fi
+# The owned autostart block starts the detached wireless launcher only for a
+# candidate the guard itself accepted; every other install keeps today's
+# block byte for byte. The launcher line is one background job (no wait
+# before SM) that does nothing unless this boot holds a positive receipt.
+if [ "$WAA" = 1 ] && [ "$WAA_CHECK" = ok ]; then
+    awk -v action=add -v wireless=1 -f "$HERE/edit_autostart.awk" "$TX/autostart.before" > "$ROOT/usr/bin/autostart.mx5dr-new.$$" ||
+        fail 'Unsupported autostart anchors'
+    sh -n "$ROOT/usr/bin/autostart.mx5dr-new.$$" || fail 'Invalid staged autostart shell'
+fi
+# The wireless tools when the bundle supplies them (stop and export also
+# serve an earlier trial's private state after a base-only install).
+if [ -d "$HERE/waa" ] && [ ! -L "$HERE/waa" ]; then
+    for name in waa_arm.sh start_waa.sh stop_waa.sh waa_export.sh; do
+        [ -f "$HERE/$name" ] && [ ! -L "$HERE/$name" ] || continue
+        cp "$HERE/$name" "$BASE/tools/$name.new.$$"
+        chmod 0644 "$BASE/tools/$name.new.$$"
+        if [ -z "$ROOT" ]; then chown 0 "$BASE/tools/$name.new.$$"; fi
+        mv -f "$BASE/tools/$name.new.$$" "$BASE/tools/$name"
+    done
 fi
 if [ "$WAA" = 1 ]; then
     record_waa yes "$WAA_CHECK" || fail 'Cannot record the wireless AA preparation'

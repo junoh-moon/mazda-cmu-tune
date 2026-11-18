@@ -242,7 +242,10 @@ class Install(unittest.TestCase):
 
     def aa_dr_tree(self, i):
         t = tree(i.root)
-        return {k: v for k, v in t.items() if '/waa' not in k and not k.endswith('guard/waa-prepare')}
+        # The optional wireless tools come with any bundle carrying waa/ (stop
+        # and export also serve an earlier trial's private state).
+        return {k: v for k, v in t.items() if '/waa' not in k and not k.endswith('guard/waa-prepare')
+                and not re.search(r'/tools/(waa_arm|start_waa|stop_waa|waa_export)\.sh$', k)}
 
     def test_absent_or_invalid_payload_leaves_the_aa_dr_install_as_before(self):
         """Today's packaging (git REFERENCE) and this one without a payload give
@@ -272,7 +275,9 @@ class Install(unittest.TestCase):
         for k, v in tree(self.root).items():
             if k.startswith(tools) and v != tree(old.root).get(k):
                 changed.add(k[len(tools):])
-        self.assertEqual(changed, {'common.sh', 'edit_bds.awk', 'rebaseline.sh', 'uninstall.sh', 'trial_status.sh'})
+        # This unit's scripts plus unit 3a's export/stop wiring.
+        self.assertEqual(changed, {'common.sh', 'edit_bds.awk', 'rebaseline.sh', 'uninstall.sh', 'trial_status.sh',
+                                   'edit_autostart.awk', 'export_logs.sh', 'finish_capture.sh'})
         scripts = lambda t: {k: (v[:2] if k[len(tools):] in changed else v) for k, v in t.items()}
         self.assertEqual(scripts(tree(self.root)), scripts(tree(old.root)))
         reference = scripts(self.aa_dr_tree(self.i))
@@ -345,7 +350,7 @@ class Install(unittest.TestCase):
         (self.guard_dir / 'waa-arm').write_text('pending\n')
         with patch.dict(os.environ, {'MX5DR_FIXTURE_GUARD': str(GUARD)}):
             r = self.i.fx.run_script('uninstall.sh')
-        self.assertIn('Wireless AA authorization revoked.', r.stdout)
+        self.assertIn('waa_stop=not_running', r.stdout)   # the stop fence cancels first
         for p in ('guard/waa-arm', 'guard/normal.waa.trial', 'guard/waa-prepare'):
             self.assertFalse((self.base / p).exists(), p)
         # The XML and the binaries stay: bds may reread the XML, the shim stays
@@ -494,6 +499,66 @@ class WithGuard(unittest.TestCase):
         self.assertEqual(self.outcome(r), (3, 'waa_arm_result=uncertain'))
         self.assertTrue((self.base / 'guard/waa-arm').exists())
 
+    def test_integration_hooks(self):
+        """H1-H4: the space helper counts, the wireless autostart block only for
+        a guard-accepted candidate (else today's block), the wireless tools,
+        and the stop fence before menu 4 changes anything."""
+        import fcntl
+        base_block = subprocess.run(['awk', '-v', 'action=add', '-f', str(REPO / 'packaging/edit_autostart.awk'),
+                                     str(self.i.fx.autostart)], capture_output=True, text=True, check=True).stdout
+        for name in ('start_waa.sh', 'stop_waa.sh', 'waa_export.sh', 'waa_space.sh'):
+            shutil.copy2(REPO / 'packaging' / name, self.bundle / name)
+        # The state directory is created 0700 in one step: a failure (or a
+        # power cut) right after mkdir never leaves a wider directory.
+        fake = Path(self.root.parent) / 'nochmod'
+        fake.mkdir()
+        (fake / 'chmod').write_text('#!/bin/sh\ncase "$*" in *data_persist/waa) exit 1;; esac\nexec /bin/chmod "$@"\n')
+        (fake / 'chmod').chmod(0o755)
+        with patch.dict(os.environ, {'PATH': str(fake) + os.pathsep + os.environ['PATH']}):
+            r = self.i.install()
+        self.assertIn('not prepared: state_failed', r.stdout)
+        self.assertEqual((self.root / 'data_persist/waa').stat().st_mode & 0o777, 0o700)
+        (self.root / 'data_persist/waa').rmdir()
+        # H1: a failing space helper takes the optional no_space path.
+        (self.bundle / 'waa_space.sh').write_text('#!/bin/sh\nexit 1\n')
+        r = self.i.install()
+        self.assertIn('Wireless AA (optional) not prepared: no_space.', r.stdout)
+        self.assertEqual(self.i.fx.autostart.read_text(), base_block)
+        shutil.copy2(REPO / 'packaging/waa_space.sh', self.bundle / 'waa_space.sh')
+        # H2/H3: prepared and guard-accepted.
+        r = self.i.install()
+        self.assertIn('prepared, not authorized', r.stdout)
+        auto = self.i.fx.autostart.read_text()
+        self.assertEqual(auto.count('start_waa.sh'), 1)
+        normal = auto.split('BEGIN SMCFG_NORMALMODE')[1].split('END SMCFG_NORMALMODE')[0]
+        self.assertIn('( trap \'\' HUP; exec /bin/sh /data_persist/mx5-aa-dr/tools/start_waa.sh --worker "$MX5DR_TRIAL" ) '
+                      '</dev/null >/dev/null 2>&1 &', normal)
+        for name in ('waa_arm.sh', 'start_waa.sh', 'stop_waa.sh', 'waa_export.sh'):
+            installed = self.base / 'tools' / name
+            self.assertEqual((installed.read_bytes(), installed.stat().st_mode & 0o777),
+                             ((self.bundle / name).read_bytes(), 0o644), name)
+        # Fallbacks keep today's block: unverified (no guard), guard refusal.
+        self.i.install(guard=False)
+        self.assertEqual(self.i.fx.autostart.read_text(), base_block)
+        self.i.install()
+        # H4: a daemon that does not stop defers menu 4 with nothing changed.
+        state = self.root / 'data_persist/waa'
+        held = open(state / 'lock', 'a')
+        fcntl.flock(held, fcntl.LOCK_EX)
+        try:
+            with patch.dict(os.environ, {'MX5DR_FIXTURE_GUARD': str(GUARD), 'MX5DR_FIXTURE_STOP_WAIT': '1'}):
+                r = self.i.fx.run_script('uninstall.sh', ok=False)
+        finally:
+            held.close()
+        self.assertIn('Wireless stop incomplete; removal deferred', r.stderr)
+        self.assertIn('waa_stop=timeout', r.stdout)
+        self.assertEqual(self.i.fx.autostart.read_text(), auto)
+        self.assertTrue((self.i.guard_dir / 'normal.waa.trial').exists())
+        with patch.dict(os.environ, {'MX5DR_FIXTURE_GUARD': str(GUARD)}):
+            r = self.i.fx.run_script('uninstall.sh')
+        self.assertIn('waa_stop=', r.stdout)
+        self.assertEqual(self.i.fx.autostart.read_bytes(), self.i.fx.original_autostart)
+
     def test_one_result_line_on_every_path(self):
         """Prechecks print the result too; --cancel works on an incomplete
         install; a pending request is reported before a product refusal."""
@@ -531,11 +596,14 @@ class WithGuard(unittest.TestCase):
                 r = self.i.fx.run_script('install.sh', '--mode=BETA', ok=False)
                 self.assertIn('Cannot revoke the pending wireless AA authorization', r.stderr)
                 r = self.i.fx.run_script('uninstall.sh', ok=False)
-                self.assertIn('Cannot revoke the pending wireless AA authorization', r.stderr)
+                # Menu 4's stop fence needs the same guard cancel: deferred.
+                self.assertIn('Wireless stop incomplete; removal deferred', r.stderr)
         finally:
             lock.close()
         self.assertTrue((self.base / 'guard/waa-arm').exists())
         self.assertTrue((self.base / 'guard/persist').exists())
+        # A legacy guard implies an install without the private sibling (no stop fence).
+        shutil.rmtree(self.root / 'data_persist/waa')
         legacy = Path(self.root.parent) / 'legacy-guard'
         legacy.write_text('#!/bin/sh\nexit 2\n')
         legacy.chmod(0o755)

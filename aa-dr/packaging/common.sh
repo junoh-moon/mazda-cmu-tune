@@ -749,7 +749,9 @@ waa_active_boot() {
 provision_waa_state() {
     waa_state_dir=$persist/waa
     if [ ! -e "$waa_state_dir" ] && [ ! -L "$waa_state_dir" ]; then
-        mkdir "$waa_state_dir" && chmod 0700 "$waa_state_dir" || return 1
+        # Created 0700 in one step: a power cut never leaves a wider directory
+        # (stop_waa.sh, and so menu 4, refuse an unsafe one).
+        (umask 077; mkdir "$waa_state_dir") && chmod 0700 "$waa_state_dir" || return 1
         if [ -z "$ROOT" ]; then chown 0 "$waa_state_dir" || return 1; fi
     fi
 }

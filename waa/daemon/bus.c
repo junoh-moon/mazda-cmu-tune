@@ -1,0 +1,150 @@
+#include "daemon.h"
+#include "service.h"
+#include <stdio.h>
+#include <string.h>
+
+#define BCA "com.jci.bca"
+#define BCA_PATH "/com/jci/bca"
+
+DBusMessage *bus_call(DBusConnection *c, DBusMessage *m)
+{
+    if (!m)
+        return NULL;
+    dbus_message_set_auto_start(m, FALSE);
+    DBusMessage *r = dbus_connection_send_with_reply_and_block(c, m, 500, NULL);
+    dbus_message_unref(m);
+    return r;
+}
+
+void bus_close(DBusConnection *c)
+{
+    if (c) {
+        dbus_connection_close(c);
+        dbus_connection_unref(c);
+    }
+}
+
+DBusConnection *bus_open(const char *address)
+{
+    DBusConnection *c = dbus_connection_open_private(address, NULL);
+    if (!c)
+        return NULL;
+    dbus_connection_set_exit_on_disconnect(c, FALSE);
+    dbus_connection_set_max_message_size(c, 64 * 1024);
+    dbus_connection_set_max_received_size(c, 128 * 1024);
+    /* dbus_bus_register can wait indefinitely for SASL on a stalled CMU bus. */
+    int64_t deadline = wpp_now_ms() + 2000;
+    while (!dbus_connection_get_is_authenticated(c)) {
+        if (wpp_now_ms() >= deadline || !dbus_connection_read_write(c, 50))
+            goto fail;
+    }
+    DBusMessage *r = bus_call(c, dbus_message_new_method_call(DBUS_SERVICE_DBUS, DBUS_PATH_DBUS,
+                                                              DBUS_INTERFACE_DBUS, "Hello"));
+    const char *name;
+    int ok = r && dbus_message_get_args(r, NULL, DBUS_TYPE_STRING, &name, DBUS_TYPE_INVALID) &&
+             dbus_bus_set_unique_name(c, name);
+    if (r)
+        dbus_message_unref(r);
+    if (ok)
+        return c;
+fail:
+    bus_close(c);
+    return NULL;
+}
+
+void bca_subscribe(DBusConnection *c)
+{
+    dbus_bus_add_match(c,
+                       "type='signal',sender='" BCA "',path='" BCA_PATH "',"
+                       "interface='" BCA "',member='ConnectionStatusResp'",
+                       NULL);
+    dbus_bus_add_match(c,
+                       "type='signal',sender='org.freedesktop.DBus',"
+                       "interface='org.freedesktop.DBus',member='NameOwnerChanged',arg0='" BCA "'",
+                       NULL);
+}
+
+int bca_owner(DBusConnection *c, char owner[256])
+{
+    const char *svc = BCA, *name;
+    owner[0] = 0;
+    DBusMessage *m = dbus_message_new_method_call(DBUS_SERVICE_DBUS, DBUS_PATH_DBUS,
+                                                  DBUS_INTERFACE_DBUS, "GetNameOwner");
+    if (!m)
+        return 0;
+    dbus_message_append_args(m, DBUS_TYPE_STRING, &svc, DBUS_TYPE_INVALID);
+    DBusMessage *r = bus_call(c, m);
+    if (r && dbus_message_get_args(r, NULL, DBUS_TYPE_STRING, &name, DBUS_TYPE_INVALID) &&
+        name[0] == ':' && strlen(name) < 256)
+        strcpy(owner, name);
+    if (r)
+        dbus_message_unref(r);
+    return owner[0] != 0;
+}
+
+/* The validated signature fixes the iterator types, including the terminalPath struct. */
+static int decode(DBusMessage *m, int query, struct bca_event *e)
+{
+    if (!dbus_message_has_signature(m, query ? "(iiii(ay))" : "uuuu(ay)"))
+        return -1;
+    DBusMessageIter top, it, st, arr;
+    dbus_message_iter_init(m, &top);
+    if (query)
+        dbus_message_iter_recurse(&top, &it);
+    else
+        it = top;
+    dbus_uint32_t v[4];
+    for (int i = 0; i < 4; i++) {
+        dbus_message_iter_get_basic(&it, &v[i]);
+        dbus_message_iter_next(&it);
+    }
+    if (v[0] != WAA_SERVICE_ID)
+        return 0;
+    dbus_message_iter_recurse(&it, &st);
+    dbus_message_iter_recurse(&st, &arr);
+    unsigned char *bytes;
+    int len;
+    dbus_message_iter_get_fixed_array(&arr, &bytes, &len);
+    if (len < 0 || (size_t)len >= sizeof e->path)
+        return -1;
+    if (len)
+        memcpy(e->path, bytes, (size_t)len);
+    e->path[len] = 0;
+    e->status = v[1];
+    e->device = v[2];
+    e->result = v[3];
+    return 1;
+}
+
+int bca_message(DBusMessage *m, const char *owner, struct bca_event *e)
+{
+    if (dbus_message_has_sender(m, DBUS_SERVICE_DBUS) &&
+        dbus_message_is_signal(m, DBUS_INTERFACE_DBUS, "NameOwnerChanged")) {
+        const char *name, *old, *next;
+        if (dbus_message_get_args(m, NULL, DBUS_TYPE_STRING, &name, DBUS_TYPE_STRING, &old,
+                                  DBUS_TYPE_STRING, &next, DBUS_TYPE_INVALID) &&
+            !strcmp(name, BCA))
+            return -1;
+    }
+    if (!*owner || !dbus_message_has_sender(m, owner) || !dbus_message_has_path(m, BCA_PATH) ||
+        !dbus_message_is_signal(m, BCA, "ConnectionStatusResp"))
+        return 0;
+    int rc = decode(m, 0, e);
+    if (rc < 0)
+        note("bca_bad_signal");
+    return rc > 0;
+}
+
+int bca_query(DBusConnection *c, const char *owner, struct bca_event *e)
+{
+    DBusMessage *m = dbus_message_new_method_call(owner, BCA_PATH, BCA, "QueryConnectStatus");
+    if (!m)
+        return -1;
+    dbus_uint32_t id = WAA_SERVICE_ID;
+    dbus_message_append_args(m, DBUS_TYPE_UINT32, &id, DBUS_TYPE_INVALID);
+    DBusMessage *r = bus_call(c, m);
+    int rc = r && dbus_message_has_sender(r, owner) ? decode(r, 1, e) : -1;
+    if (r)
+        dbus_message_unref(r);
+    return rc;
+}

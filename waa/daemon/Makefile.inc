@@ -1,0 +1,38 @@
+# Included by waa/Makefile. The private header cache is only a development fallback.
+DAEMON_SRC = $(wildcard daemon/*.c) $(CORE) wpp/wpp_pty.c
+DAEMON_HEADERS = $(wildcard daemon/*.h) $(CORE_H) wpp/wpp_pty.h
+DBUS_CACHE = $(dir $(shell git rev-parse --path-format=absolute --git-common-dir))/private/research/aa-dr-107/dbus/root
+ifeq ($(shell pkg-config --exists dbus-1 && echo yes),yes)
+DBUS_CFLAGS ?= $(shell pkg-config --cflags dbus-1)
+DBUS_LIBS ?= $(shell pkg-config --libs dbus-1)
+else
+DBUS_CFLAGS ?= -I$(DBUS_CACHE)/usr/include/dbus-1.0 -I$(DBUS_CACHE)/usr/lib/x86_64-linux-gnu/dbus-1.0/include
+DBUS_LIBS ?= -l:libdbus-1.so.3
+endif
+DAEMON_FLAGS = -Os -std=c99 -Wall -Wextra -Werror -Iwpp
+$(BUILD)/waa-daemon: $(DAEMON_SRC) $(DAEMON_HEADERS)
+	@mkdir -p $(@D)
+	$(CC) $(DAEMON_FLAGS) $(DBUS_CFLAGS) $(DAEMON_SRC) $(DBUS_LIBS) -lrt -o $@
+$(BUILD)/fake_bca: ../aa-dr/tests/collector/fake_bca.c
+	@mkdir -p $(@D)
+	$(CC) -O2 -std=c99 $(DBUS_CFLAGS) $< $(DBUS_LIBS) -o $@
+$(ARM_BUILD)/waa-daemon: $(DAEMON_SRC) $(DAEMON_HEADERS)
+	@mkdir -p $(@D)
+	$(ARM_CC) $(DAEMON_FLAGS) $(ARM_FLAGS) -I$(ARM_SYSROOT)/usr/include/dbus-1.0 -I$(ARM_SYSROOT)/usr/lib/dbus-1.0/include $(DAEMON_SRC) -ldbus-1 -lrt -o $@
+
+.PHONY: daemon test-daemon test-daemon-arm
+daemon: $(BUILD)/waa-daemon
+test: test-daemon
+test-daemon: daemon $(BUILD)/fake_bca
+	$(PYTHON) tests/daemon/test_daemon.py $(abspath $(BUILD))/waa-daemon
+test-daemon-arm:
+	sh tests/daemon/run_arm.sh
+
+$(BUILD)/test_guard: daemon/guard.c tests/daemon/guard_fixture.c $(DAEMON_HEADERS)
+	@mkdir -p $(@D)
+	$(CC) $(DAEMON_FLAGS) $(DBUS_CFLAGS) daemon/guard.c tests/daemon/guard_fixture.c \
+	    -Wl,--wrap=socket,--wrap=getsockopt,--wrap=ioctl,--wrap=fopen $(DBUS_LIBS) -o $@
+.PHONY: test-ap-guard
+test-ap-guard: $(BUILD)/test_guard
+	$(PYTHON) tests/daemon/test_guard.py $(abspath $(BUILD))/test_guard
+test: test-ap-guard

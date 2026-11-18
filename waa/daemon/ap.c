@@ -1,0 +1,205 @@
+#define _GNU_SOURCE
+#include "daemon.h"
+#include <errno.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+static pid_t worker = -1;
+static int logs = -1;
+
+static pid_t launch(const char *action, int out)
+{
+    const char *script = setting("WAA_AP", "/data_persist/waa/ap/ap.sh");
+    pid_t p = fork();
+    if (!p) {
+        if (setpgid(0, 0))
+            _exit(126);
+        int up = !strcmp(action, "up");
+        int input = open(up ? "credentials" : "/dev/null", O_RDONLY | O_NOFOLLOW);
+        if (input < 0 || dup2(input, 0) < 0 || dup2(out, 1) < 0 || dup2(out, 2) < 0)
+            _exit(126);
+        close(input);
+        close(out);
+        if (up) {
+            char self[1024];
+            ssize_t n = readlink("/proc/self/exe", self, sizeof self - 1);
+            if (n <= 0 || n >= (ssize_t)sizeof self - 1)
+                _exit(126);
+            self[n] = 0;
+            if (setenv("WAA_GUARD", self, 1))
+                _exit(126);
+            execl(script, script, "up", "6", "5288", (char *)NULL);
+        } else
+            execl(script, script, action, (char *)NULL);
+        _exit(127);
+    }
+    if (p > 0)
+        (void)setpgid(p, p);
+    return p;
+}
+
+static void retire(pid_t p)
+{
+    /* Only this invocation and its descendants are in its private process group. */
+    if (p <= 0)
+        return;
+    kill(-p, SIGKILL);
+    while (waitpid(p, NULL, 0) < 0 && errno == EINTR) {
+    }
+}
+
+/* Bounded command with a bounded capture. A pipe EOF can precede child exit. */
+static int command(const char *action, int timeout, char *output, size_t cap)
+{
+    int f[2], status;
+    size_t used = 0;
+    int64_t end = wpp_now_ms() + timeout;
+    if (pipe2(f, O_CLOEXEC | O_NONBLOCK))
+        return -1;
+    pid_t p = launch(action, f[1]);
+    close(f[1]);
+    if (p < 0) {
+        close(f[0]);
+        return -1;
+    }
+    int rc = -1;
+    for (;;) {
+        char buf[512];
+        ssize_t n;
+        while ((n = read(f[0], buf, sizeof buf)) > 0) {
+            size_t count = (size_t)n;
+            if (count >= cap - used)
+                count = cap - used - 1;
+            memcpy(output + used, buf, count);
+            used += count;
+            if (wpp_now_ms() >= end)
+                break;
+        }
+        pid_t done = waitpid(p, &status, WNOHANG);
+        if (done == p) {
+            /* The final write may have raced the preceding read. */
+            n = read(f[0], output + used, cap - used - 1);
+            if (n > 0)
+                used += (size_t)n;
+            rc = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+            break;
+        }
+        if (done < 0 && errno != EINTR)
+            break;
+        if (wpp_now_ms() >= end) {
+            retire(p);
+            note("ap_timeout command=%s", action);
+            break;
+        }
+        struct pollfd fd = {f[0], POLLIN, 0};
+        if (!n)
+            poll(NULL, 0, 10);
+        else
+            poll(&fd, 1, 40);
+    }
+    output[used] = 0;
+    close(f[0]);
+    return rc;
+}
+
+int ap_log_fd(void)
+{
+    return logs;
+}
+
+void ap_logs(void)
+{
+    static char line[256];
+    static size_t used;
+    if (logs < 0)
+        return;
+    char buf[512];
+    ssize_t n = read(logs, buf, sizeof buf);
+    if (!n) {
+        close(logs);
+        logs = -1;
+        used = 0;
+    }
+    for (ssize_t i = 0; i < n; i++) {
+        if (buf[i] == '\n') {
+            line[used] = 0;
+            /* Only the helper's own diagnostics; never log child output or configs. */
+            if (!strncmp(line, "waa-ap: ", 8))
+                note("ap %s", line + 8);
+            used = 0;
+        } else if (used + 1 < sizeof line)
+            line[used++] = buf[i];
+    }
+}
+
+int ap_start(void)
+{
+    int f[2];
+    if (pipe2(f, O_CLOEXEC | O_NONBLOCK))
+        return -1;
+    worker = launch("up", f[1]);
+    close(f[1]);
+    logs = f[0];
+    if (worker < 0) {
+        close(logs);
+        logs = -1;
+        return -1;
+    }
+    return 0;
+}
+
+int ap_worker_alive(void)
+{
+    if (worker < 0)
+        return 0;
+    int status;
+    pid_t rc = waitpid(worker, &status, WNOHANG);
+    if (!rc || (rc < 0 && errno == EINTR))
+        return 1;
+    note("ap_worker_exit status=%d", rc > 0 ? status : -1);
+    worker = -1;
+    return 0;
+}
+
+int ap_down(void)
+{
+    char output[512];
+    int rc = command("down", 24000, output, sizeof output);
+    int64_t end = wpp_now_ms() + 500;
+    while (worker > 0 && ap_worker_alive() && wpp_now_ms() < end)
+        poll(NULL, 0, 20);
+    if (worker > 0) {
+        retire(worker);
+        worker = -1;
+        rc = command("down", 24000, output, sizeof output);
+    }
+    if (logs >= 0) {
+        ap_logs();
+        if (logs >= 0)
+            close(logs);
+        logs = -1;
+    }
+    if (rc)
+        note("ap_down_failed rc=%d", rc);
+    return rc;
+}
+
+int ap_status(char ip[16], char mac[18], unsigned *freq)
+{
+    char out[1024], extra;
+    int rc = command("status", 2500, out, sizeof out);
+    if (rc ||
+        sscanf(out,
+               "ready=yes\nbssid=%17[0-9a-fA-F:]\nip=%15[0-9.]\nchannel=6\n"
+               "frequency_mhz=%u\ndhcp=up %c",
+               mac, ip, freq, &extra) != 3 ||
+        strcmp(ip, "192.168.53.1") || *freq != 2437 || !strstr(out, "\ndhcp=up\n"))
+        return -1;
+    return 0;
+}

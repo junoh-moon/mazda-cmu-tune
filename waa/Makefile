@@ -91,3 +91,4 @@ test-arm:
 
 clean:
 	rm -rf $(BUILD)
+include daemon/Makefile.inc

@@ -12,14 +12,22 @@ die() { error "$*"; exit 1; }
 log() { printf 'waa-ap: %s\n' "$*" >&2; }
 uptime_s() { awk '{print $1}' /proc/uptime; }
 
+# Bound utilities that talk to a stock daemon, driver or packet filter. Other
+# setup/cleanup utilities operate on local files inside the caller's deadline.
+bounded() { busybox timeout -t 2 -s KILL "$@"; }
+ip() { bounded ip "$@"; }
+iw() { bounded iw "$@"; }
+iptables() { bounded iptables "$@"; }
+pidof() { bounded pidof "$@"; }
+
 # 74.00.324A assigns NMS ID 100 to wlan0. The BLM getter reads plugin state.
 service_call() {
-    DBUS_SYSTEM_BUS_ADDRESS=unix:path=/tmp/dbus_service_socket dbus-send --system --print-reply --reply-timeout=1000 "$@"
+    DBUS_SYSTEM_BUS_ADDRESS=unix:path=/tmp/dbus_service_socket bounded dbus-send --system --print-reply --reply-timeout=1000 "$@"
 }
 
 blm_owner() {
     reply=$(service_call --dest=org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus.GetNameOwner string:com.jci.blm_nms) || return 1
-    printf '%s\n' "$reply" | awk '$1=="string" && $2 ~ /^":[0-9]+[.][0-9]+"$/ {print $2; found=1} END {exit !found}'
+    printf '%s\n' "$reply" | awk '$1=="string" && $2 ~ /^":[0-9]+[.][0-9]+"$/ {gsub(/"/,"",$2); print $2; found=1} END {exit !found}'
 }
 
 idle_mode() {
@@ -89,7 +97,8 @@ STATUS
 
 status() {
     if [ -f "$s/request" ] && read -r channel port < "$s/request"; then
-        if facts && [ -f "$s/ready" ] && [ ! -f "$s/stop" ]; then ready=yes; else ready=no; fi
+        if facts && read -r expected < "$s/ready" && [ ! -f "$s/stop" ] &&
+            [ "$(blm_owner)" = "$expected" ] && idle_mode; then ready=yes; else ready=no; fi
     else
         ready=no; bssid=unknown; actual_chan=unknown; freq=unknown; ip=unknown; dhcp=down
     fi
@@ -118,6 +127,7 @@ restore_link() {
     if [ "$managed" = yes ] && [ "$mac" = "$original" ] && [ "$((flags & 1))" = 1 ]; then return 0; fi
     if pidof hostapd wpa_supplicant >/dev/null; then
         log 'deferring link state to the new radio owner'; return 0
+    elif [ "$?" != 1 ]; then error 'cannot check for a new radio owner'; return 1
     fi
     if ! idle_mode; then
         # A failed bus query provides no authority to change the link.
@@ -163,7 +173,8 @@ preflight() {
     done
     owner=$(blm_owner) || die 'cannot identify BLM owner'
     idle_mode || exit 1
-    if pidof hostapd wpa_supplicant udhcpd >/dev/null; then die 'an AP, station or DHCP daemon already owns networking'; fi
+    if pidof hostapd wpa_supplicant udhcpd >/dev/null; then die 'an AP, station or DHCP daemon already owns networking'
+    elif [ "$?" != 1 ]; then die 'cannot determine radio ownership'; fi
     flags=$(cat "$sys/flags") || die 'cannot read wlan0 flags'
     [ "$((flags & 1))" = 1 ] || die 'wlan0 is down'
     kind=$(iw dev wlan0 info) || die 'cannot read wlan0 type'
@@ -235,7 +246,7 @@ flock -n 8 || die 'another control request is in progress'
 if [ "$action" = down ]; then
     if ! flock -n 9; then
         touch "$s/stop" || die 'cannot signal supervisor'
-        for delay in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do sleep 1; flock -n 9 && break; done
+        for delay in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do sleep 1; flock -n 9 && break; done
         flock -n 9 || die 'timed out waiting for supervisor'
     fi
     cleanup || die 'cleanup incomplete, retry down'
@@ -272,9 +283,21 @@ while [ "$attempt" -lt 60 ]; do
     sleep 1
     identity hostapd && identity dhcp || die "daemon exited, inspect $s/hostapd.log and $s/dhcp.log"
 done
-[ "$(blm_owner)" = "$owner" ] && facts && idle_mode || die 'AP, DHCP socket, firewall or NMS ownership failed readiness check'
-touch "$s/ready" || die 'cannot mark AP ready'
+[ "$(blm_owner)" = "$owner" ] && facts && idle_mode ||
+    die "readiness failed: enabled=$enabled bssid=$bssid ip=$ip channel=$actual_chan freq=$freq dhcp=$dhcp (check firewall/NMS if all ready)"
+printf '%s\n' "$owner" > "$s/ready" || die 'cannot mark AP ready'
 log "ready at uptime $(uptime_s), bssid=$bssid ip=$ip channel=$actual_chan"
+if [ -n "${WAA_GUARD:-}" ]; then
+    # In daemon mode this single long-lived native guard performs no periodic forks.
+    read -r dhcp_pid unused < "$s/dhcp.child" || die 'missing DHCP identity'
+    "$WAA_GUARD" --ap-guard "$s" "$owner" "$bssid" "$freq" "$dhcp_pid" &
+    guard_pid=$!
+    wait "$guard_pid"
+    guard_rc=$?
+    # A signal interrupts wait, runs the stop trap, and the guard observes stop.
+    if [ -f "$s/stop" ]; then wait "$guard_pid" 2>/dev/null || :; exit 0; fi
+    exit "$guard_rc"
+fi
 while [ ! -f "$s/stop" ]; do
     sleep "${WAA_AP_CHECK_SECONDS:-12}"
     [ ! -f "$s/stop" ] || break

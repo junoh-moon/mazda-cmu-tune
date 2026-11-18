@@ -1,0 +1,19 @@
+#!/bin/sh
+# Host BCA/PTY/FIFO/AP fixtures drive the cross-built product executable.
+set -eu
+cd "$(dirname "$0")/../.."
+main=$(dirname "$(git rev-parse --path-format=absolute --git-common-dir)")
+tc=${ARM_TOOLCHAIN:-$main/aa-dr/tools/m3-toolchain}
+cc=$tc/bin/arm-cortexa9_neon-linux-gnueabi-gcc
+qemu=${QEMU_ARM:-$main/private/tools/qemu/bin/qemu-arm}
+root=${QEMU_ROOTFS:-$main/private/firmware/na-74.00.324A/rootfs}
+skip() { echo "SKIP daemon ARM: $*"; exit 77; }
+[ -x "$cc" ] && [ -x "$qemu" ] && [ -e "$root/usr/lib/libdbus-1.so.3" ] && [ -e "$root/lib/libc.so.6" ] || skip 'missing toolchain, qemu or stock rootfs'
+sysroot=$("$cc" -print-sysroot)
+[ -f "$sysroot/usr/include/dbus-1.0/dbus/dbus.h" ] || skip 'missing target libdbus headers'
+make build/arm/waa-daemon build/fake_bca ARM_CC="$cc" ARM_SYSROOT="$sysroot"
+exe=$PWD/build/arm/waa-daemon
+newest=$("$tc/bin/arm-cortexa9_neon-linux-gnueabi-readelf" -sW "$exe" | sed -n 's/.*@GLIBC_\([0-9.]*\).*/\1/p' | sort -V | tail -1)
+case $newest in 2.[0-9]|2.[0-9].*|2.10|2.11) ;; *) echo "FAIL glibc $newest"; exit 1;; esac
+echo "ARM daemon maximum required GLIBC_$newest"
+exec python3 tests/daemon/test_daemon.py "$qemu" -L "$root" "$exe"

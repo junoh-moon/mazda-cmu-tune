@@ -1,0 +1,434 @@
+"""Joined product-path gate. Only the daemon writes shim commands."""
+import argparse
+import errno
+import os
+from pathlib import Path
+import re
+import runpy
+import shlex
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import tty
+import time
+
+HERE = Path(__file__).resolve().parent
+TESTS = HERE.parent
+WAA = TESTS.parent
+sys.path[:0] = [str(TESTS / name) for name in ("blm", "wpp")] + [str(WAA / "ap/tests")]
+# The two upstream gate.py files share a name. Execute the BLM one with its
+# normal entry-point import ordering so 'gate' denotes the receiver helpers.
+blm = runpy.run_path(str(TESTS / "blm/gate.py"))
+import chain
+import fake_phone as wpp
+import peer
+from fixture_pki import create_pki
+from phone import Phone
+from radio_fixture import radio_fixture
+
+
+def require(condition, message):
+    if not condition:
+        raise AssertionError(message)
+
+
+def wait_for(fn, label, seconds=10):
+    until = time.monotonic() + seconds
+    while time.monotonic() < until:
+        result = fn()
+        if result:
+            return result
+        time.sleep(0.025)
+    raise AssertionError("timeout waiting for " + label)
+
+
+def terminate(proc):
+    if proc.poll() is None:
+        proc.terminate()
+    try:
+        proc.wait(timeout=12)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait()
+    for stream in (proc.stdout, proc.stdin):
+        if stream:
+            stream.close()
+
+
+class Trial(chain.Run):
+    def start_bus(self, name):
+        if name not in self.buses:
+            self.buses[name] = super().start_bus(name)
+        return self.buses[name]
+
+    def launch(self, cmd, **kw):
+        proc = subprocess.Popen(cmd, **kw)
+        self.stack.callback(terminate, proc)
+        return proc
+
+    def setup(self, args, product, cold):
+        self.buses = {}
+        self.hmi_bus = self.start_bus("hmi")
+        self.svc_bus = self.start_bus("service")
+        self.bca = self.launch([product / "fake_bca", self.hmi_bus], stdin=subprocess.PIPE,
+                               stdout=subprocess.PIPE, text=True)
+        require(self.bca.stdout.readline().startswith("ready "), "BCA name acquisition")
+        self.radio = self.rig.root / "radio"
+        self.radio.mkdir()
+        env = radio_fixture(self.radio)
+        if cold:
+            (self.radio / "var/start_wifi_ready").unlink()
+        self.private = self.radio / "private"
+        self.private.mkdir(mode=0o700)
+        (self.private / "udp").symlink_to(self.radio / "net/udp")
+        procdir = self.radio / "proc"
+        (procdir / "123").mkdir(parents=True)
+        (procdir / "123/cmdline").write_bytes(b"/jci/bds/bds\0-configFilePath\0/private/bds.xml\0")
+        self.identity(100)
+        for leaf in ("stat", "loadavg", "meminfo"):
+            (procdir / leaf).symlink_to(Path("/proc") / leaf)
+
+        (self.radio / "guard-mode").write_text("0")
+        nms = self.launch(["/usr/bin/python3", TESTS / "daemon/nms.py", self.svc_bus, self.radio],
+                          stdout=subprocess.PIPE, text=True)
+        require(nms.stdout.readline().startswith(":"), "NMS name acquisition")
+        script = WAA / "ap/ap.sh"
+        wrapper = self.radio / "ap.sh"
+        guard = '"$WAA_GUARD" --ap-guard'
+        prefix = shlex.join([args.qemu, "-L", str(args.stock), "-E",
+                             "LD_PRELOAD=" + str(product / "arm/radio-fixture.so")])
+        src = script.read_text()
+        require(src.count(guard) == 1, "guard launcher changed")
+        wrapper.write_text(src.replace(guard, prefix + " " + guard))
+        wrapper.chmod(0o700)
+        (self.radio / "lib.sh").symlink_to(script.with_name("lib.sh"))
+        # Route the AP shell's stock dbus-send invocation to the private service bus.
+        bus_cmd = self.radio / "bin/dbus-send"
+        bus_cmd.unlink()
+        bus_cmd.write_text('#!/bin/sh\nexport DBUS_SYSTEM_BUS_ADDRESS="$WAA_SERVICE_BUS"\nexec /usr/bin/dbus-send "$@"\n')
+        bus_cmd.chmod(0o700)
+        self.env = dict(env, WAA_AP_IP="127.0.0.1", WAA_STATE=str(self.private),
+                        WAA_PROC=str(procdir), WAA_BDS_XML="/private/bds.xml", WAA_AP=str(wrapper),
+                        WAA_HMI_BUS=self.hmi_bus, WAA_SERVICE_BUS=self.svc_bus,
+                        WAA_DIR=str(self.rig.tmp / "waa"))
+        self.daemon_cmd = [args.qemu, "-L", args.stock, product / "arm/waa-daemon"]
+
+    def identity(self, start):
+        (self.radio / "proc/123/stat").write_text("123 (bds) S 1 " + "0 " * 17 + str(start) + " 0\n")
+
+    def stock(self, args, pin_failed=False):
+        create_pki(self.rig.tmp, args.stock / "etc/aap_system_attributes_UCP.xml")
+        binds = [(self.rig.tmp / "fixture.xml", "/etc/aap_system_attributes_UCP.xml")]
+        if pin_failed:
+            altered = self.rig.root / "libaap_interface.so"
+            altered.write_bytes((args.stock / "usr/lib/libaap_interface.so").read_bytes() + b"\0")
+            binds.append((altered, "/usr/lib/libaap_interface.so"))
+        _, _, self.service, self.blm = chain.start_stack(self, args, chain.CHAINS["product"], binds)
+        chain.level2(self, lambda *a: None, pin_fail=pin_failed)
+
+    def logs_only(self):
+        return "".join(p.read_text() for name in ("daemon.log.1", "daemon.log")
+                       if (p := self.private / name).exists())
+
+    def logged(self, pattern, offset=0, seconds=10):
+        return wait_for(lambda: re.search(pattern, self.logs_only()[offset:], re.M), pattern, seconds)
+
+    def start_daemon(self):
+        self.daemon = self.launch(self.daemon_cmd, env=self.env)
+        self.logged("bca_ready")
+
+    def dial(self):
+        master, slave = os.openpty()
+        self.stack.callback(os.close, slave)
+        if self.fault == "early-offer":
+            # Negative relay control. Deliver the offer while BCA still owns
+            # both PTY ends, before the daemon can possibly have armed.
+            tty.setraw(slave)
+            os.write(slave, wpp.frame(1, wpp.pb([(1, "127.0.0.1"), (2, 5288)])))
+        self.bca.stdin.write(f"signal 16 3 7 0 {os.ttyname(slave)}\n")
+        self.bca.stdin.flush()
+        return master
+
+
+def check_order(ack, written, received):
+    # The phone can read the bytes while QEMU is descheduled between write() and clock_gettime().
+    require(ack <= min(written, received),
+            f"StartRequest precedes arm-ok: ack={ack} write_sample={written} decoded={received}")
+
+
+def check_hold(frame):
+    require(frame == (9, b""), "missing complete empty hold")
+
+
+def endpoint(payload):
+    fields = wpp.parse_pb(payload)
+    wpp.check_start_request(fields, dict(ip="127.0.0.1", port=5288))
+    return wpp.one(fields, 1, 2).decode(), wpp.one(fields, 2, 0)
+
+
+def build_product(args, work, fault):
+    product = work / ("product-" + (fault or "normal"))
+    cc = args.cross + "gcc"
+    sysroot = subprocess.check_output([cc, "-print-sysroot"], text=True).strip()
+    command = ["make", "-s", "-C", WAA, f"BUILD={product}", f"ARM_CC={cc}", f"ARM_SYSROOT={sysroot}"]
+    if fault in ("missing-hold", "wrong-port"):
+        product.mkdir()
+        files = [*sorted((WAA / "daemon").glob("*.c")),
+                 *(WAA / "wpp" / f for f in ("wpp_proto.c", "wpp_hu.c", "wpp_pty.c"))]
+        if fault == "missing-hold":
+            # Preserve the daemon's successful-write log, suppress only the four PTY bytes.
+            original = WAA / "daemon/main.c"
+            before = "ssize_t n = write(d.pty, out, len);\n    if (n > 0)"
+            after = "ssize_t n = (ssize_t)len;\n    if (n > 0)"
+            (product / "daemon.h").symlink_to(original.with_name("daemon.h"))
+        else:
+            original = WAA / "wpp/wpp_hu.c"
+            before = "m.port = h->port;\n    m.has_port"
+            after = "m.port = (uint16_t)(h->port + 1);\n    m.has_port"
+        source = original.read_text()
+        require(source.count(before) == 1, "control patch no longer matches " + str(original))
+        variant = product / original.name
+        variant.write_text(source.replace(before, after))
+        files[files.index(original)] = variant
+        command.append("DAEMON_SRC=" + " ".join(map(str, files)))
+    subprocess.run(command + [product / "arm/waa-daemon", product / "arm/radio-fixture.so",
+                              product / "fake_bca"], check=True)
+    return product
+
+
+class Actor(wpp.AppPhone):
+    def __init__(self, r):
+        self.r = r
+        self.dm = len(r.logs_only())
+        self.bm = len(r.text("blm")) if "blm" in r.logs else 0
+        self.sm = len(r.text("service")) if "service" in r.logs else 0
+        self.shim_mark = len(chain.shim_log(r))
+        super().__init__(r.dial)
+        r.stack.callback(self.close)
+
+    def credentials(self):
+        r = self.r
+        msg = self.recv(10, "offer")
+        if msg == (9, b""):
+            msg = self.recv(15, "held offer")
+        received = time.monotonic_ns() // 1000000
+        require(msg and msg[0] == 1 and len(self.dials) == 1, "expected one dial to reach StartRequest")
+        self.endpoint = endpoint(msg[1])
+        st = r.state()
+        require(st.get("state") == "armed" and st["last_cmd"] == "arm-ok" and st["serial"] == "WAA-BCA7",
+                "StartRequest without matching arm-ok")
+        armed = re.search(r"^(\d+) cmd 'arm bca:7 127\.0\.0\.1 5288' -> arm-ok",
+                          chain.shim_log(r)[self.shim_mark:], re.M)
+        require(armed, "missing real shim arm-ok")
+        written = int(r.logged(r"pty_write_ms=(\d+)", self.dm)[1])
+        check_order(int(armed[1]), written, received)
+        r.wait("service", r"IPaddress=127.0.0.1, Port no=5288,|Not restarting the TCP server as IP Address, Port No. and TCP recv buffer size are same", 8, self.sm)
+        config = (r.radio / "ap/hostapd.conf").read_text().splitlines()
+        ap = dict(line.split("=", 1) for line in config)
+        wpp.handshake(self, dict(ssid=ap["ssid"], key=ap["wpa_passphrase"], bssid="02:10:20:30:40:50"))
+        self.send(wpp.frame(6, wpp.pb([(1, 0)])))
+        self.offer_budget = written - int(self.dials[0] * 1000)
+
+    def session(self):
+        self.credentials()
+        r = self.r
+        connect_begin = time.monotonic_ns() // 1000000
+        sock = socket.create_connection(self.endpoint, timeout=5)
+        r.stack.callback(sock.close)
+        peer.version_request(sock)
+        version_received = time.monotonic_ns() // 1000000
+        r.wait("service", r"new status=0X303", 8, self.sm)
+        r.wait("blm", r"^IPC devinfo transport=2 serial=WAA-BCA7", 8, self.bm)
+        r.wait("blm", "StartSession: aap_start_session returns 0", 8, self.bm)
+        accepted = int(r.logged(r"^(\d+) tcp_accepted source=starting", self.dm)[1])
+        tls, incoming, outgoing, auth = peer.authenticate(sock, peer.client_hello(sock), r.rig.tmp)
+        require(auth == b"\x08\x00", "AuthComplete failed")
+        peer.discovery(sock, tls, incoming, outgoing)
+        r.wait_state(lambda s: s["state"] == "active", "receiver active")
+        r.logged(r"starting_to_active_ms=\d+", self.dm)
+        r.logged(r"resources transport=wireless sample=active load=[\d.]+,", self.dm)
+        phone = Phone(sock, tls, incoming, outgoing)
+        def drop():
+            phone.stop = True
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            sock.close()
+            phone.t.join(3)
+            require(not phone.t.is_alive(), "phone reader still running")
+        r.stack.callback(drop)
+        phone.open_channel(1)
+        phone.video_setup(1)
+        r.wait("blm", "ReceiveVideoSinkSetup: Receive VideoSinkSetup callback", 10, self.bm)
+        phone.open_channel(9)
+        phone.bt_pairing_request(9, chain.PHONE_MAC)
+        r.wait("blm", "RequestBTPairing: Requesting BTPairing", 10, self.bm)
+        require(r.dbus(r.hmi_bus, "BTPairingResult", "boolean:true").returncode == 0, "BCA pairing answer")
+        r.wait("blm", "ActivateAapSession: Notify BT Connection Complete", 10, self.bm)
+        dial = int(self.dials[0] * 1000)
+        print(f"QEMU dial_to_start_write_ms={self.offer_budget} "
+              f"dial_to_observed_accept_ms={accepted - dial} "
+              f"accept_bracket_ms={connect_begin - dial}..{version_received - dial}", flush=True)
+        return drop
+
+
+def exercise(r, args, product, scenario):
+    cold = scenario == "E3"
+    r.setup(args, product, cold or r.fault == "early-offer")
+    if not cold:
+        r.stock(args, scenario == "E5a")
+    r.start_daemon()
+    if not cold and scenario != "E5a" and r.fault != "early-offer":
+        r.logged("ap stations=0", seconds=20)
+    actor = Actor(r)
+    if cold:
+        check_hold(actor.recv(7, "hold"))
+        r.stock(args)
+        actor.quiet(max(0, actor.dials[0] + 12.5 - time.monotonic()))
+        (r.radio / "var/start_wifi_ready").touch()
+    if scenario == "E5a":
+        check_hold(actor.recv(7, "hold"))
+        actor.quiet(1)
+        logs = r.logs_only()
+        require(logs.count("offers_stopped reason=pin-failed") == 1 and "pty_write_ms=" not in logs
+                and "hold_write_ms=" in logs, "pin-failed hold diagnostics")
+        return
+    if scenario == "E5b":
+        actor.credentials()
+        r.logged("finish reason=tcp-timeout failures=1 stopped=0", actor.dm, 68)
+        actor.quiet(0.2)
+        require("tcp_accepted" not in r.logs_only() and "wpp=CREDENTIALS_SENT" in r.logs_only(),
+                "missing no-TCP evidence")
+        return
+    if scenario == "E6-armed":
+        actor.credentials()
+    else:
+        drop = actor.session()
+    if scenario == "E2":
+        drop()
+        r.logged(r"shim_ended reason=disconnected", actor.dm)
+        r.logged("transport=wireless sample=end", actor.dm)
+        r.wait_state(lambda s: s["ready"] == "1", "cleanup confirmed")
+        actor.quiet(0.5)
+        actor.close()
+        Actor(r).session()
+    if scenario == "E3":
+        require(actor.link.received == [9, 1, 3], "unexpected held-link frame sequence")
+        require(r.logs_only().count("hold_write_ms=") == 1 and "offer_after_hold_ms=" in r.logs_only(),
+                "cold link hold count")
+    if scenario == "E4":
+        mark = len(r.text("blm"))
+        r.peer("usb-aa-attach")
+        r.logged("shim_ended reason=usb-aa-attach", actor.dm)
+        r.wait("blm", "IPC devinfo transport=1 serial=USBAOA0001", 12, mark)
+        r.wait("service", "Checking AOA mode with serial ID = USBAOA0001", 12, actor.sm)
+        r.wait("blm", "eCurStatus=0, iStatus=294", 12, mark)
+        log = r.text("blm")[mark:]
+        require(log.index("Clear the connected DeviceInfo") < log.index("Serial=USBAOA0001"),
+                "USB stored before wireless cleanup")
+        r.peer("usb-aa-detach")
+        chain.ping_ack(r)
+        wait_for(lambda: len(re.findall(r"^PEER ping done=", r.text("blm"), re.M)) >= 20, "20 pings")
+        healthy, stats = chain.l5_check(r.text("blm"))
+        require(healthy, stats)
+        actor.quiet(0.5)
+        print("L5", stats)
+    if scenario == "E5c":
+        r.identity(101)
+        r.logged("offers_stopped reason=bds-restarted", actor.dm)
+        r.logged("finish reason=quiesce", actor.dm)
+        r.logged("bt_fail_marker=present", actor.dm)
+        wait_for(lambda: not (r.radio / "ap/ready").exists(), "AP release")
+        require("reason=bds-restarted" in (r.private / "bt-fail").read_text(), "bt-fail latch")
+        actor.quiet(0.3)
+    if scenario.startswith("E6"):
+        r.peer("stop")
+        r.wait("blm", "ServiceTerm: Terminating AAPA Service", 15)
+        r.wait("blm", "aap_destroy_session returns 0", 20)
+        try:
+            r.logged(r"shim-(?:restarted|unavailable|retired)", actor.dm, 18)
+        except AssertionError as exc:
+            state = r.state()
+            try:
+                fd = os.open(r.rig.tmp / "waa/ctl", os.O_WRONLY | os.O_NONBLOCK)
+            except OSError as err:
+                reader = errno.errorcode.get(err.errno, str(err.errno))
+            else:
+                os.close(fd)
+                reader = "present"
+            returned = "ServiceTerm ->" in r.text("blm")
+            raise AssertionError(f"destroy succeeded, ServiceTerm returned={returned}, "
+                                 f"FIFO reader={reader}, shim={state}") from exc
+        require(r.daemon.wait(12) == 0, "daemon shutdown")
+        for leaf in ("ready", "session", "request", "hostapd.child", "dhcp.child"):
+            require(not (r.radio / "ap" / leaf).exists(), "residual AP " + leaf)
+        require(not (r.radio / "address").exists() and not (r.radio / "rules").read_text(),
+                "residual AP address or firewall rules")
+        with socket.socket() as probe:
+            probe.settimeout(1)
+            require(probe.connect_ex(actor.endpoint) != 0, "stock TCP listener survived ServiceTerm")
+
+
+def product_env(preloads, **extra):
+    extra.pop("MALLOC_CHECK_", None)
+    extra.pop("MALLOC_PERTURB_", None)
+    return blm["guest_env"](preloads, **extra)
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    for name in ("stock", "libpatch", "mx5dr"):
+        parser.add_argument("--" + name, required=True, type=Path)
+    for name in ("qemu", "proot", "cross"):
+        parser.add_argument("--" + name, required=True)
+    scenarios = ["E1", "E2", "E3", "E4", "E5a", "E5b", "E5c", "E6-armed", "E6"]
+    parser.add_argument("--scenarios", nargs="+", choices=scenarios, default=scenarios)
+    parser.add_argument("--output", type=Path)
+    parser.add_argument("--negative-controls", action="store_true")
+    args = parser.parse_args()
+    with tempfile.TemporaryDirectory(prefix="waa-e2e-") as tmp:
+        work = Path(tmp)
+        report = args.output or work
+        report.mkdir(exist_ok=True, parents=True)
+        b, shim = blm["build"](args, work)
+        cases = [(name, None, None) for name in args.scenarios]
+        if args.negative_controls:
+            cases = [("E1", "early-offer", "StartRequest without matching arm-ok"),
+                     ("E1", "wrong-port", "StartRequest port 5289"),
+                     ("E3", "missing-hold", "missing complete empty hold")]
+        normal = build_product(args, work, None)
+        for scenario, fault, expected in cases:
+            name = fault or scenario
+            product = build_product(args, work, fault) if fault in ("missing-hold", "wrong-port") else normal
+            print("==", name, flush=True)
+            r = Trial(args, work, b, shim, report, blm["Rig"], blm["preload"], product_env,
+                      blm["Fail"], name)
+            r.fault = fault
+            started = time.monotonic()
+            def deadline(signum, frame):
+                raise TimeoutError(name + " exceeded 115 seconds")
+            signal.signal(signal.SIGALRM, deadline)
+            with r.stack:
+                signal.alarm(115)
+                try:
+                    exercise(r, args, product, scenario)
+                except (AssertionError, wpp.Fail) as exc:
+                    if expected != str(exc):
+                        raise
+                    print(f"CONTROL {fault} rejected: {exc}", flush=True)
+                else:
+                    require(not fault, "control survived: " + name)
+                finally:
+                    signal.alarm(0)
+                    if hasattr(r, "daemon"):
+                        terminate(r.daemon)
+                    if hasattr(r, "private"):
+                        (report / f"{name}-daemon.log").write_text(r.logs_only())
+            print(f"PASS {name} elapsed_s={time.monotonic() - started:.1f}", flush=True)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,57 @@
+# Joined wireless Android Auto gate
+
+A single Python phone dials service 16 and reads WPP on a PTY. It validates the credentials against the hostapd configuration and connects a real TCP socket to the **IP and port decoded from StartRequest**. The run checks both the receiver's own 0x303 and the BLM's Wi-Fi transport at the IPC boundary. It continues past receiver CONNECTED through encrypted video setup, in-session pairing, and the BLM's activation notification.
+
+```sh
+export MX5DR_ARM_BUILD=/path/to/aa-dr/arm-build
+waa/tests/e2e/run.sh --output /tmp/waa-evidence
+waa/tests/e2e/run.sh --negative-controls --output /tmp/waa-controls
+waa/tests/e2e/run.sh --scenarios E3 E4
+```
+
+Exit 0 means every selected case passed. Exit 77 identifies a missing private input or tool. Fingerprint mismatches and assertion failures return nonzero. The runner uses Track J's four stock fingerprints and a fresh product build directory for every invocation. It locates the stock rootfs, toolchain, qemu-arm, PRoot and libpatch using the main checkout's location. Overrides are `WAA_STOCK`, `CROSS_COMPILE`, `QEMU_ARM`, `WAA_PROOT` and `WAA_LIBPATCH`. The host needs libdbus headers, dbus-daemon, dbus-send, Python cryptography, and system Python with dbus and PyGObject. Use one joined gate at a time on a host with loopback port 5288 available.
+
+Each case has a fresh filesystem view, queues, PKI and buses. E2 deliberately runs two sessions in one view. A 115 s scenario alarm bounds protocol waits. Cleanup stops the daemon while its peers are still available, reaps children, closes PTYs and sockets, joins phone readers and releases queues. `--output` retains the stock BLM and receiver transcripts and the concatenated rotating daemon logs for each case. Fixture identities and radio credentials live in the temporary run directory.
+
+## Components
+
+| Component | What executes |
+| --- | --- |
+| Session coordinator and AP guard | Product ARM `waa-daemon` under qemu-user with stock libdbus. The daemon chooses its guard through `/proc/self/exe`. The shell invocation adds the QEMU interpreter and the test radio kernel adapter. |
+| AP supervision | Product `ap.sh` and `lib.sh` execute under the host shell. Credential generation, preflight, journal, live status, guard, firewall checks and recovery use the normal paths. The gate sets the /24 gateway to 127.0.0.1. |
+| Mazda receiver | Fingerprinted jciAAPA BLM, libaap_interface and aap_service run under qemu-arm/PRoot. The product shim builds from the tracked Makefile in a fresh output directory and is preloaded in product order with aa-dr and libpatch. The daemon is the sole FIFO command writer. |
+| RFCOMM and BDS | Collector fixture `fake_bca.c` supplies a real PTY path through service 16 on a private HMI D-Bus. A temporary proc tree supplies the configured BDS command line and PID start ticks. Host proc supplies the aggregate resource counters. |
+| WLAN, packet filter and DHCP | The AP test command set models wlan0, hostapd, udhcpd and iptables. Hostapd STATUS uses a Unix datagram. The native guard's kernel adapter supplies interface ioctls, a filter table and DHCP socket data. A loopback TCP connection stands in for radio association and the lease. |
+| NMS | A Python BLM NMS peer owns its name on a separate private service D-Bus. Both the shell's dbus-send and the native guard call it. |
+| Mazda peer services | Track J's blm_host invokes the real BLM service lifecycle. Its service-manager, devmgr, CDRP, settings, time, location, update, USB and audio peers supply the stock service boundaries. The factory-shaped store and empty USB bus come from the same fixture. The BLM's own logs and the forwarded SysV messages supply independent observations. [Peer inventory](../blm/README.md) |
+| Receiver environment | The receiver gate provides private SysV queues, the audio hardware stand-in and fixture CA, receiver and phone identities. Actual AAP version exchange, TLS, authentication and discovery cross the TCP connection. |
+| Phone and pairing | One actor combines `fake_phone.AppPhone` with the receiver peer codec and Track J's channel/video/BT implementation. Its independent RFCOMM reader closes and re-dials after 12 s without a complete known frame. A BCA stand-in sends `BTPairingResult(true)` after the real BLM asks for it. |
+
+## Assertions
+
+| Case | Evidence |
+| --- | --- |
+| E1 | Matching real `arm-ok` precedes the offer. The wire endpoint and hostapd credentials match. The stock receiver logs 0x303, IPC carries transport 2 and serial WAA-BCA7, TLS authenticates both fixture identities, discovery and video complete, and pairing reaches `ActivateAapSession`. The daemon records `starting_to_active_ms` and a resource sample. |
+| E2 | An authenticated TCP drop produces `disconnected`, resource end, confirmed cleanup and a quiet retained PTY. A fresh RFCOMM dial completes a second activation. The real receiver can reuse the existing listener at the same address. |
+| E3 | AP readiness and BLM startup are withheld at dial. Exactly one empty type 9 arrives. The same phone link survives its original 12 s deadline, then receives types 1 and 3 and reaches activation. |
+| E4 | The devmgr peer injects USB AA during active wireless. The BLM clears wireless before storing the USB record. IPC carries transport 1, and the receiver enters its AOA device check on the empty USB bus. The daemon records `usb-aa-attach` and stays silent. A post-handoff ping and Track J's full L5 latency check must pass. |
+| E5a | A disposable copy of libaap_interface with an appended byte causes a real pin mismatch. The daemon logs one stop decision and a completed hold, with zero StartRequest writes. |
+| E5b | The phone receives credentials and keeps RFCOMM open without dialing TCP. The daemon logs the credentials event, no accept, then `tcp-timeout failures=1 stopped=0` at the 60 s limit. |
+| E5c | After activation, the BDS start ticks change. The daemon logs the BDS restart, persistent marker and quiesce. The gate also checks the marker and AP release directly. |
+| E6-armed and E6 | Real ServiceTerm and session destruction while armed and while active. The daemon observes loss of its shim generation or FIFO reader, exits successfully and releases address, rules, session journal and radio children. An independent TCP probe verifies the receiver endpoint closed. |
+
+The E1 timing line uses a common host monotonic clock. `dial_to_start_write_ms` ends at the daemon's completed PTY write. `dial_to_observed_accept_ms` ends when the daemon observes the shim's `starting` state. `accept_bracket_ms` brackets actual receiver acceptance between the phone's connect invocation and receipt of the stock VersionRequest. These are qemu-on-host measurements. Phone dispatch latency, radio timing, CMU resource headroom and visible projection require a parked trial.
+
+## Negative controls
+
+The controls run the joined gate and require the specific corresponding failure. A crash, missing dependency or unrelated timeout fails the control run.
+
+| Deliberate fault | Required rejection |
+| --- | --- |
+| The BCA stand-in injects a valid StartRequest on the PTY before announcing the dial, with the AP still gated | The phone sees a StartRequest without a matching armed receiver. |
+| A disposable WPP build advertises the next port while the real listener uses 5288 | The phone rejects port 5289 before TCP connect. |
+| A disposable daemon accounts the hold write without placing the four bytes on the PTY | The cold phone fails the complete-empty-hold assertion despite a successful-looking daemon log. |
+
+The BLM lifecycle tests here use normal allocator settings. Track J's allocator perturbation and race tests remain in its separate gate. Real shim control artifacts can outlive BLM exit inside the guest. The daemon uses FIFO-reader loss to identify that condition. Each run removes its own guest directory on exit.
+
+E6 has also exposed an intermittent failure on the da4db5a shim checkpoint. The receiver destroyed its session and the BLM logged a successful destroy, then its UnInit stopped progressing before ServiceTerm returned. The daemon still saw a live control endpoint. E6 fails if the daemon misses retirement. On that failure it reports whether ServiceTerm returned, whether the FIFO still has a reader, and the last shim state. Reliable cleanup across a stuck UnInit needs an observable shim retirement before session destruction.

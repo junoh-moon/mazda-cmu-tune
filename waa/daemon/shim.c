@@ -29,6 +29,17 @@ static int endpoint(const char *leaf, int mode, mode_t type)
     return fd;
 }
 
+/* The state snapshot survives ServiceTerm. Opening the writer without sending
+   a command distinguishes a stale FIFO from a live control thread. */
+int shim_control_gone(void)
+{
+    int fd = endpoint("ctl", O_WRONLY, S_IFIFO);
+    if (fd < 0)
+        return errno == ENXIO || errno == ENOENT;
+    close(fd);
+    return 0;
+}
+
 int shim_command(const char *cmd)
 {
     int fd = endpoint("ctl", O_WRONLY, S_IFIFO);

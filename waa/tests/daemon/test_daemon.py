@@ -236,6 +236,8 @@ class Trial(unittest.TestCase):
         self.addCleanup(self.stop_daemon)
         if bus:
             self.logged("bca_ready")
+            if ready:
+                self.logged("ap_start bds=")
 
     def log(self):
         p = self.state / "daemon.log"
@@ -283,12 +285,19 @@ class Trial(unittest.TestCase):
         self.assertNotIn(key, self.log())
         return tcp
 
+    def expect_hold(self, link, since=None):
+        self.assertEqual(link.recv(7, "empty hold"), (9, b""))
+        self.logged("hold_write_ms=")
+        if since is not None:
+            self.assertLess(time.monotonic() - since, 7)
+
     def test_late_ap_arm_ack_then_second_session_and_sigterm(self):
         self.start(ready=False)
         master, link = self.connect()
         with contextlib.ExitStack() as close:
             close.callback(os.close, master)
             self.logged("rfcomm")
+            self.expect_hold(link)
             link.quiet(0.2)
             self.assertFalse(self.shim.lines)
             self.shim.hold = True
@@ -312,12 +321,18 @@ class Trial(unittest.TestCase):
         self.start()
         self.shim.pin = "failed"
         self.shim.save()
-        self.daemon.wait(4)
+        self.logged("offers_stopped")
         self.assertFalse(self.shim.lines)
         self.assertIn(" 0 1 ", (self.state / "state").read_text())
         self.assertEqual(self.log().count("offers_stopped reason=pin-failed"), 1)
+        self.stop_daemon()
+        previous = self.log().count("bca_ready")
         self.start(bus=False)
-        self.daemon.wait(4)
+        wait_for(lambda: self.log().count("bca_ready") > previous)
+        m, link = self.connect()
+        self.addCleanup(os.close, m)
+        self.expect_hold(link)
+        link.quiet(0.3)
         self.assertEqual(self.log().count("offers_stopped reason=pin-failed"), 1)
 
     def test_failed_pin_arm_reply_latched_once(self):
@@ -326,10 +341,11 @@ class Trial(unittest.TestCase):
         master, link = self.connect()
         try:
             self.logged("offers_stopped reason=pin-failed")
+            self.expect_hold(link)
             link.quiet(0.2)
         finally:
             os.close(master)
-        self.daemon.wait(6)
+        self.assertIsNone(self.daemon.poll())
         self.assertEqual(self.log().count("pin-failed"), 1)
         self.assertIn(" 0 1 ", (self.state / "state").read_text())
 
@@ -338,6 +354,7 @@ class Trial(unittest.TestCase):
         self.shim.refuse = "wired-session"
         master, link = self.connect()
         self.logged("arm-refused:wired-session")
+        self.expect_hold(link)
         link.quiet(0.1)
         os.close(master)
         self.hangup()
@@ -365,10 +382,15 @@ class Trial(unittest.TestCase):
             os.close(master)
             self.logged(f"failures={n}")
             self.hangup()
-        self.daemon.wait(8)
+        self.stop_daemon()
         before = len(self.shim.lines)
+        previous = self.log().count("bca_ready")
         self.start(bus=False)
-        self.daemon.wait(5)
+        wait_for(lambda: self.log().count("bca_ready") > previous)
+        m, link = self.connect()
+        self.addCleanup(os.close, m)
+        self.expect_hold(link)
+        link.quiet(0.3)
         self.assertEqual(len(self.shim.lines), before)
         self.assertIn("pty-drop", (self.state / "state").read_text())
 
@@ -459,6 +481,7 @@ class Trial(unittest.TestCase):
             (self.ap / "ready").unlink()
             self.shim.hold = False
             wait_for(lambda: self.shim.state == "idle" and "end" in self.shim.lines)
+            self.expect_hold(link)
             link.quiet(0.15)
         finally:
             os.close(master)
@@ -473,7 +496,11 @@ class Trial(unittest.TestCase):
         master, link = self.connect()
         try:
             self.logged("wired-session")
-            link.quiet(0.15)
+            self.expect_hold(link)
+            link.quiet(120)
+            self.shim.busy = 0
+            self.shim.save()
+            link.quiet(0.5)
             self.assertFalse(self.shim.lines)
             self.assertTrue((self.state / "daemon.log.1").exists())
             self.assertLess((self.state / "daemon.log").stat().st_size, 32768)
@@ -501,6 +528,7 @@ class Trial(unittest.TestCase):
         master, link = self.connect()
         try:
             self.logged("teardown-wait")
+            self.expect_hold(link)
             link.quiet(0.2)
             self.assertFalse(self.shim.lines)
             self.shim.teardown = 0
@@ -516,8 +544,10 @@ class Trial(unittest.TestCase):
         master, link = self.connect()
         try:
             self.logged("rfcomm")
+            self.expect_hold(link)
             link.quiet(0.1)
-            wait_for(lambda: "ap-late" in self.log(), 13)
+            self.hangup()
+            self.logged("held_link_ms=")
             self.assertEqual((self.ap / "calls").read_text(), calls)
             self.assertFalse(self.shim.lines)
         finally:
@@ -534,7 +564,7 @@ class Trial(unittest.TestCase):
             wait_for(lambda: (self.state / "bt-fail").exists(), 7)
         finally:
             os.close(master)
-        self.daemon.wait(8)
+        self.stop_daemon()
         self.logged("bds-restarted")
         boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
         marker = (self.state / "bt-fail").read_text()
@@ -544,7 +574,7 @@ class Trial(unittest.TestCase):
             record.read_text().replace(boot, "00000000-0000-0000-0000-000000000000")
         )
         self.start(bus=False)
-        self.daemon.wait(4)
+        self.logged("offers_suspended reason=bt-fail")
         self.assertEqual((self.state / "bt-fail").read_text(), marker)
         self.assertFalse((self.ap / "worker").exists())
         self.assertEqual(self.shim.state, "idle")
@@ -554,24 +584,17 @@ class Trial(unittest.TestCase):
         self.shim.save()
         self.start(ready=False)
         start = time.monotonic()
-        for interval in (12, 15, 16, 17):
-            master, link = self.connect()
-            try:
-                link.quiet(12)
-            finally:
-                os.close(master)
-                self.hangup()
-            self.assertIn(" 0 0 ", (self.state / "state").read_text())
-            time.sleep(interval - 12)
-        self.assertGreaterEqual(time.monotonic() - start, 60)
+        master, link = self.connect()
+        self.addCleanup(os.close, master)
+        self.expect_hold(link, start)
+        link.quiet(13)
         self.shim.pin = "ok"
         self.shim.save()
         (self.ap / "ready").touch()
-        master, link = self.connect()
-        self.addCleanup(os.close, master)
         self.happy(link)
-        self.assertLessEqual(self.log().count("lapse reason="), 3)
-        self.assertIn("lapse reason=", self.log())
+        self.assertEqual(self.log().count("hold_write_ms="), 1)
+        self.assertEqual(self.log().count("offer_after_hold_ms="), 1)
+        self.assertIn(" 0 0 ", (self.state / "state").read_text())
 
     def test_readiness_and_slow_arm(self):
         self.shim.registered = False
@@ -580,6 +603,7 @@ class Trial(unittest.TestCase):
         self.start()
         master, link = self.connect()
         self.addCleanup(os.close, master)
+        self.expect_hold(link)
         link.quiet(0.5)
         self.assertEqual(self.shim.lines, [])
         self.shim.cleanup = "confirmed"
@@ -604,20 +628,65 @@ class Trial(unittest.TestCase):
         (self.ap / "different-bssid").touch()
         self.shim.hold = False
         self.logged("ap-lost-before-offer")
+        self.expect_hold(link)
         link.quiet(0.2)
         self.assertIn(" 0 0 ", (self.state / "state").read_text())
+
+    def test_hangup_while_held_and_fresh_dial(self):
+        self.start(ready=False)
+        master, link = self.connect()
+        self.expect_hold(link)
+        os.close(master)  # Only a kernel HUP. No BCA disconnect event.
+        self.logged("offered=0")
+        self.assertIn(" 0 0 ", (self.state / "state").read_text())
+        master, link = self.connect()
+        self.addCleanup(os.close, master)
+        self.expect_hold(link)
+        link.quiet(0.3)
+        self.assertEqual(self.log().count("hold_write_ms="), 2)
+        self.assertRegex(self.log(), r"redial_interval_ms=[1-9]\d*")
+
+    def test_held_link_serves_ping_and_counts_later_offer(self):
+        self.start(ready=False)
+        master, link = self.connect()
+        try:
+            self.expect_hold(link)
+            phone.ping(link, 123)
+            (self.ap / "ready").touch()
+            link.expect(1, 4)
+            link.send(phone.frame(7, phone.pb([(3, -1)])))
+            self.logged("finish reason=phone-status failures=1")
+            link.quiet(0.2)
+        finally:
+            os.close(master)
+        self.logged("held_link_ms=")
+
+    def test_stopped_dial_during_ap_cleanup(self):
+        self.start()
+        wait_for(lambda: (self.ap / "worker").exists())
+        (self.ap / "slow-down").touch()
+        self.shim.pin = "failed"
+        self.shim.save()
+        self.logged("offers_stopped")
+        dial = time.monotonic()
+        master, link = self.connect()
+        self.addCleanup(os.close, master)
+        self.assertEqual(link.recv(2, "hold while AP releases"), (9, b""))
+        self.assertLess(time.monotonic() - dial, 2)
+        link.quiet(0.3)
 
     def test_query_deadline_pending_ack(self):
         self.shim.hold = True
         self.start()
+        dial = time.monotonic()
         master, link = self.connect(query=True)
         self.addCleanup(os.close, master)
         wait_for(lambda: self.shim.lines, 7)
-        link.quiet(6.3)
+        self.expect_hold(link, dial)
+        link.quiet(5)
         self.shim.hold = False
-        self.logged("first-frame-timeout")
+        link.expect(1, 3)
         link.quiet(0.2)
-        self.assertEqual(self.shim.lines[-1], "end")
 
     def test_same_pts_query_redial(self):
         self.start()
@@ -742,6 +811,7 @@ class Trial(unittest.TestCase):
         self.addCleanup(os.close, master)
         self.bca_cmd(f"signal 16 3 7 0 {os.ttyname(slave)}")
         self.logged("rfcomm")
+        self.expect_hold(phone.Link(master))
         # Kernel output flow control gives every write EAGAIN until resumed.
         # Filling the flip buffers instead would race the line discipline.
         wait_for(lambda: not termios.tcgetattr(slave)[3] & termios.ICANON)
@@ -776,6 +846,23 @@ class Trial(unittest.TestCase):
         self.assertGreaterEqual(written, resume_ms)
         self.assertEqual(written - int(fields["bca_observed_ms"]), int(fields["first_frame_ms"]))
 
+    def test_held_offer_timer_starts_at_pty_write(self):
+        self.start(ready=False)
+        master, slave = os.openpty()
+        self.addCleanup(os.close, master)
+        self.addCleanup(os.close, slave)
+        self.bca_cmd(f"signal 16 3 7 0 {os.ttyname(slave)}")
+        link = phone.Link(master)
+        self.expect_hold(link)
+        termios.tcflow(slave, termios.TCOOFF)
+        (self.ap / "ready").touch()
+        self.logged("shim=armed")
+        link.quiet(9.3)
+        self.assertNotIn("pty_write_ms=", self.log())
+        termios.tcflow(slave, termios.TCOON)
+        self.happy(link)
+        self.assertNotIn("finish reason=phone-silent", self.log())
+
     def test_stopped_offers_keep_connected_pty(self):
         self.start()
         master, slave = os.openpty()
@@ -789,7 +876,7 @@ class Trial(unittest.TestCase):
         self.logged("offers_stopped reason=pin-failed")
         link.quiet(0.5)
         self.hangup()
-        self.daemon.wait(6)
+        self.assertIsNone(self.daemon.poll())
 
     def test_release_wait_keeps_reading_and_new_dial_recovers_ap(self):
         self.start()
@@ -851,6 +938,27 @@ class Trial(unittest.TestCase):
         self.assertNotEqual(self.daemon.returncode, 0)
         self.logged("credentials-unavailable")
         self.assertEqual((self.state / "credentials").read_text(), "broken")
+
+    def test_restart_holds_during_recovery_fence(self):
+        self.start()
+        m, link = self.connect()
+        try:
+            link.expect(1, 4)
+            self.daemon.kill()
+            self.daemon.wait(3)
+        finally:
+            os.close(m)
+        self.shim.save("arming")
+        self.start(bus=False)
+        dial = time.monotonic()
+        m, link = self.connect(query=True)
+        self.addCleanup(os.close, m)
+        self.expect_hold(link, dial)
+        link.quiet(9)  # the old synchronous recovery abandoned the orphan at 8 s
+        self.shim.save("armed")
+        self.logged("recovered")
+        link.expect(1, 5)
+        link.quiet(0.3)
 
     def test_restart_recovers_orphan(self):
         self.start()

@@ -1,6 +1,6 @@
 # Daemon regression gates
 
-Run `make -C waa -j2 test` for the host gates and `waa/tests/daemon/run_arm.sh` for the production ARM executable on the stock rootfs. The integration test needs dbus-daemon and system Python with python3-dbus and PyGObject for its NMS peer. The cold-boot and pre-active deadline cases each use 60 seconds of wall time. To reproduce just the cold boot after building, use:
+Run `make -C waa -j2 test` for the host gates and `waa/tests/daemon/run_arm.sh` for the production ARM executable on the stock rootfs. The integration test needs dbus-daemon and system Python with python3-dbus and PyGObject for its NMS peer. The cold fixture holds across the 12 s app deadline. The wired-busy case waits two minutes and the pre-active deadline case waits 60 s. To reproduce just the cold boot after building, use:
 
 ```sh
 WAA_TESTS=Trial.test_cold_boot python3 waa/tests/daemon/test_daemon.py "$PWD/waa/build/waa-daemon"
@@ -13,7 +13,7 @@ Both suites create a private bus, FIFO, shim state files, TCP sockets and real P
 | Removing this behavior | Regression that detects it |
 | --- | --- |
 | Live BSSID recheck after listener acknowledgement (M2b) | `test_live_facts_changed_at_ack` leaves the ready marker intact and changes only the reported BSSID. |
-| Query observation's 5 s reserve (M5b) | `test_query_deadline_pending_ack` releases the ack after the query budget expires but before the signal budget expires. The wire must stay quiet and the late arm must end. |
+| Query fallback and slow acknowledgement | `test_query_deadline_pending_ack` observes exactly one hold within 7 s of the dial, then releases the acknowledgement and reads the offer on the same PTY. |
 | Reset failures on CONNECTED (M7) | `test_active_resets_and_quiet_link_stays_serviced` first incurs a counted drop and then inspects the persisted counter during a good session. |
 | Count PTY drop after phone data (M8) | `test_refused_probe_and_drop` requires a non-counting refusal and probe followed by a counted drop after InfoRequest. |
 | The 60 s pre-active deadline (M12) | `test_pre_active_limit` answers the first frame, avoiding the shorter silent-phone timeout, and never opens TCP. |

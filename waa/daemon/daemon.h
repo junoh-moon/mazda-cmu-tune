@@ -33,6 +33,7 @@ void resource_sample(const char *transport, int begin);
 int bds_find(struct record *r);
 int bds_same(const struct record *r);
 int shim_state(struct receiver *s);
+int shim_control_gone(void);
 int shim_command(const char *cmd);
 const char *shim_blocked(const struct receiver *s);
 

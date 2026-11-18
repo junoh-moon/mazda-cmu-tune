@@ -1262,9 +1262,13 @@ class Trial(unittest.TestCase):
         self.shim.busy = 1
         self.shim.save()
         self.logged("transport=wired sample=active")
+        self.logged("memory transport=wired comm=aap_service pid=456")
         self.logged("comm=jciAAPA pid=457 rss_kib=7240 hwm_kib=-1")
         def minute(transport):
-            wait_for(lambda: f"transport={transport} sample=minute" in self.log(), 67)
+            # The sample header precedes the per-task reads. Keep the fixture
+            # counters stable until the daemon finishes measuring this task.
+            wait_for(lambda: f"task transport={transport} comm=aap_service pid=456 "
+                     "utime=10 stime=5" in self.log(), 67)
             rows = [int(row.split()[0]) for row in self.log().splitlines()
                     if f"resources transport={transport} sample=" in row]
             self.assertEqual(len(rows), 2)
@@ -1279,6 +1283,7 @@ class Trial(unittest.TestCase):
         self.addCleanup(os.close, master)
         tcp = self.happy(link)
         self.logged("transport=wireless sample=active")
+        self.logged("memory transport=wireless comm=aap_service pid=456")
         snap = self.state / "volatile.snap"
         initial = snap.stat().st_ino
         (self.shim.path / "log").write_text("123 state active\n")

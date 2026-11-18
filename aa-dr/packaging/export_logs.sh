@@ -36,6 +36,13 @@ require_export_usb
 [ "$(stat -c '%d:%i' .)" = "$(stat -c '%d:%i' "$dest")" ] || fail 'USB destination changed'
 name=mx5dr-logs-$(date +%Y%m%dT%H%M%S)-$$.tar
 [ ! -e "$name" ] || fail 'Export already exists'
+export_helper=
+if [ "$persist_ok" = 1 ] && { [ -e "$persist/waa" ] || [ -L "$persist/waa" ] ||
+    [ -e "$BASE/waa" ] || [ -L "$BASE/waa" ] ||
+    [ -e "$BASE/guard/waa-last" ] || [ -e "$BASE/guard/waa-startup" ]; }; then
+    waa_recovery_helper waa_export.sh || fail 'Cannot verify the export helper. Use the matching wireless trial USB stick.'
+    export_helper=$waa_helper
+fi
 stage=$(mktemp -d ./mx5dr-diagnostics-XXXXXX) || fail 'Cannot stage USB diagnostics'
 stage_path=$dest/${stage#./}
 report=$stage/collection.txt
@@ -44,11 +51,8 @@ printf 'installation_path=%s\ndiagnostics_path=%s\n' "$BASE" "$stage_path" >> "$
 diagnostic_partial=0
 wireless=
 wireless_complete=yes
-if [ "$persist_ok" = 1 ] && { [ -e "$persist/waa" ] || [ -L "$persist/waa" ] ||
-    [ -e "$BASE/waa" ] || [ -L "$BASE/waa" ] ||
-    [ -e "$BASE/guard/waa-last" ] || [ -e "$BASE/guard/waa-startup" ]; }; then
-    waa_recovery_helper waa_export.sh || fail 'Cannot verify the export helper. Use the matching wireless trial USB stick.'
-    . "$waa_helper"
+if [ -n "$export_helper" ]; then
+    . "$export_helper"
     if [ "${MX5DR_FINISH_RC:-0}" != 0 ]; then
         wireless_complete=no
         echo 'capture_finish=incomplete' > "$stage/wireless-stop.txt"

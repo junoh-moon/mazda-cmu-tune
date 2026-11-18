@@ -193,6 +193,18 @@ class WirelessEvidence(unittest.TestCase):
         self.assertEqual(set(f.dest.glob('*.tar*')), archives)
         self.assertFalse((state / 'export.verified').exists())
 
+    def test_refused_export_leaves_existing_staging_directories_alone(self):
+        f = self.fixture(test_debug_export.DebugExportTests)
+        self.base_stick(f.fixture.bundle, f.base)
+        (f.base.parent / 'waa').mkdir(mode=0o700)
+        (f.base / 'tools/waa_export.sh').write_text('# different release\n')
+        existing = f.dest / 'mx5dr-diagnostics-existing'
+        existing.mkdir()
+        result = f.run_export()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('Cannot verify the export helper', result.stderr)
+        self.assertEqual(list(f.dest.glob('mx5dr-diagnostics-*')), [existing])
+
     def test_base_stick_purge_resolves_the_pinned_verifier(self):
         f = self.fixture(test_purge.PurgeTests)
         f.install_and_uninstall('--mode=SHADOW')

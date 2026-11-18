@@ -59,11 +59,11 @@ child() {
     [ ! -e "$BASE/pending" ] || fail 'Incomplete installation transaction: use menu 4, then 1'
     reason guard
     status=$(guard_run status) || fail 'Guard status unavailable'
-    persist=$(field persist "$status")
+    guard_persist=$(field persist "$status")
     tripped=$(field tripped "$status")
     verify=$(field verify "$status")
     # A trip outranks every mismatch: re-registering cannot re-enable it.
-    if [ "$persist" = tripped ]; then
+    if [ "$guard_persist" = tripped ]; then
         final 2 "result=tripped:$(clean_code "$tripped")"
     fi
     # The guard reports a pin mismatch before a pending runtime stop request,
@@ -71,7 +71,7 @@ child() {
     runtime_stop=no
     if [ -e "$BASE/logs/disable-next-start" ] || [ -L "$BASE/logs/disable-next-start" ]; then runtime_stop=yes; fi
     if [ "$ACTION" = check ]; then
-        [ "$persist" = enabled ] || final 1 "result=unknown:not_enabled"
+        [ "$guard_persist" = enabled ] || final 1 "result=unknown:not_enabled"
         [ "$runtime_stop" = no ] || final 1 "result=unknown:runtime_disabled"
         case "$verify" in
             ok) final 0 result=match;;
@@ -80,7 +80,7 @@ child() {
         esac
     fi
     reason not_enabled
-    [ "$persist" = enabled ] || fail 'BETA is not enabled (no valid persistent enablement); use menu 1'
+    [ "$guard_persist" = enabled ] || fail 'BETA is not enabled (no valid persistent enablement); use menu 1'
     reason runtime_disabled
     [ "$runtime_stop" = no ] || fail 'The runtime asked to stop; use menu 3, then menu 1'
     case "$verify" in

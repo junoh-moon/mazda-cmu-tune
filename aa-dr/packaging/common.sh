@@ -787,8 +787,8 @@ waa_active_boot() {
     waa_last=$BASE/guard/waa-last
     [ -e "$waa_last" ] || [ -L "$waa_last" ] || return 1
     [ -f "$waa_last" ] && [ ! -L "$waa_last" ] && [ -r "$waa_last" ] || return 2
-    [ "$(wc -c < "$waa_last")" -le 256 ] || return 2
-    waa_receipt=$(awk '
+    [ "$(wc -c < "$waa_last")" -le "$((256 + ${#ROOT}))" ] || return 2
+    waa_receipt=$(awk -v prefix="$ROOT/tmp/mx5dr-trial-" '
         NR==1 && $0=="mx5dr-waa-v1" {h=1}
         NR==2 && /^boot_id=/ {b=substr($0,9)}
         NR==3 && $0=="requested=yes" {q=1}
@@ -798,7 +798,8 @@ waa_active_boot() {
         END {
             if (!h || !q || NR!=6 || !b || !r) exit 1
             if (c=="no" && t=="none") print "inactive"
-            else if (c=="yes" && r=="ok" && t ~ /^\/tmp\/mx5dr-trial-[a-zA-Z0-9]+\/sm.conf$/) print b
+            else if (c=="yes" && r=="ok" && index(t,prefix)==1 && length(t)==length(prefix)+14 &&
+                     substr(t,length(prefix)+1,6) ~ /^[a-zA-Z0-9]+$/ && substr(t,length(t)-7)=="/sm.conf") print b
             else exit 1
         }' "$waa_last" 2>/dev/null) || return 2
     [ "$waa_receipt" != inactive ] || return 1

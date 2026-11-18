@@ -21,11 +21,7 @@ mount_rw "$ROOT/usr/bin"
 # pending authorization through the guard and joins the daemon's exit. A
 # timeout defers the removal and leaves everything in place.
 if [ -e "$persist/waa" ] || [ -L "$persist/waa" ]; then
-    # This bundle's helper, else the installed one (a base bundle has none).
-    waa_stop=$HERE/stop_waa.sh
-    [ -f "$waa_stop" ] || waa_stop=$BASE/tools/stop_waa.sh
-    [ -f "$waa_stop" ] && [ ! -L "$waa_stop" ] || fail 'Wireless stop helper missing; removal deferred, nothing changed'
-    sh "$waa_stop" --menu-locked || fail 'Wireless stop incomplete: removal deferred, the installed product and its policy are kept, nothing changed. Retry menu 4.'
+    waa_stop_capture --menu-locked || fail 'Wireless stop incomplete: removal deferred, the installed product and its policy are kept, nothing changed. Retry menu 4.'
 fi
 # A pending wireless AA authorization goes first, through the guard (under its
 # lock, checked); unresolved stops menu 4 before anything else changes.

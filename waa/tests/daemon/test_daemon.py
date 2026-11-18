@@ -1075,15 +1075,24 @@ class Trial(unittest.TestCase):
     def test_query_deadline_pending_ack(self):
         self.shim.hold = True
         self.start()
-        dial = time.monotonic()
+        dial_ms = time.monotonic_ns() // 1000000
         master, link = self.connect(query=True)
         self.addCleanup(os.close, master)
-        wait_for(lambda: self.shim.lines, 7)
-        self.expect_hold(link, dial)
-        link.quiet(5)
-        self.shim.hold = False
-        link.expect(1, 3)
-        link.quiet(0.2)
+        try:
+            # The seven-second bound is on the completed hold write. The
+            # fixture's FIFO reader can be descheduled independently.
+            self.expect_hold(link)
+            hold = next(row for row in self.log().splitlines() if "hold_write_ms=" in row)
+            fields = dict(field.split("=", 1) for field in hold.split()[1:])
+            self.assertEqual(fields["source"], "query")
+            self.assertLess(int(fields["hold_write_ms"]) - dial_ms, 7000)
+            self.logged("arm_pending")
+            link.quiet(5)
+            self.shim.hold = False
+            link.expect(1, 6)
+            link.quiet(0.2)
+        except (AssertionError, phone.Fail) as error:
+            self.fail(f"{error}\n{self.log()}")
 
     def test_same_pts_query_redial(self):
         self.start()

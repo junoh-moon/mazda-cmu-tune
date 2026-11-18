@@ -3,14 +3,32 @@
 Normative. The shim runs inside the jciAAPA process (NA 74.00.324A only). The daemon talks to it
 through one FIFO and one state file. Verified by `waa/tests/blm/run.sh` (L0–L5).
 
+**Changes in v3.2 (review round 4)** — one new command and one new field; a v3.1 daemon keeps working,
+but should adopt `listen` to close the stop-budget exposure:
+1. New command `listen <ip> <port>`: creates the receiver's TCP listener for this `gen` now. Replies
+   `listen-ok` or `listen-refused:<why>` (`pin`, `retired`, `no-devmgr-registration`,
+   `no-cdrp-registration`, `blm-init`, `no-aap-session`, `update-info[-<code>]`, `bad-args`). Allowed in
+   any state once the BLM is initialised. **Send it once, as soon as `ready=1` is first seen after a new
+   `gen` and the AP address exists** (the receiver binds `<ip>`; with the address absent the bind fails
+   and the reply is `listen-refused:update-info…`; retry after the address is up). This is the
+   generation's only cold receiver IPC (up to 6 s if the receiver hangs); doing it at boot keeps it away
+   from a service stop. Every later `arm` for the same `<ip> <port>` is local while the listener exists.
+   Without `listen` the first `arm` performs the same request (v3.1 behaviour).
+2. New field `drain=<ok|stalled>`: `stalled` while a stop is waiting for a device callback the shim had
+   already handed to jciAAPA (reported after 1 s; the stop keeps waiting). Diagnostic.
+3. Wording: `arm-ok` permits an offer; it does not prove that the receiver's accept loop works. Only the
+   receiver's accept (state `starting`) confirms it. Another process listening on the port, or a receiver
+   whose accept loop stopped after 20 consecutive errors, leaves a bounded failed offer (the daemon's
+   offer timeout and failure counter apply).
+
 **Changes in v3.1 (review round 3)** — additive, nothing to change in a v3 daemon that treats unknown
 `why` values as "not ready":
 1. New `why`/refusal reason `blm-init` (between `no-cdrp-registration` and `held-events`): jciAAPA's
    connection manager has not finished its own initialisation yet. Transient at service start.
 2. Only the first `arm` for an `<ip> <port>` in a `gen` (or the first after the receiver's listener for
    it disappeared) performs the receiver IPC; later arms are answered locally, normally within
-   milliseconds. The 8 s reply allowance still covers the first one. `arm-ok` still means the listener
-   exists (it is checked in the kernel's socket table before a local `arm-ok`).
+   milliseconds. The 8 s reply allowance still covers the first one. A local `arm-ok` requires a
+   listening socket on `<ip>:<port>` in the kernel's table (see v3.2 item 3 for what that does not prove).
 
 **Changes in contract v3 (review round 2)** — what the daemon must handle:
 1. New fields `why=<reason|->`, `retired=<0|1>`, `overflow=<0|1>`; `held_overflow` is gone (replaced by
@@ -98,8 +116,9 @@ last_end=<reason> last_detail=<hex> cmd_seq=<n> last_cmd=<reply>
 - `state`:
   - `idle`: no wireless attempt.
   - `arming`: transient, during the `arm` IPC.
-  - `armed`: `arm-ok` returned. **The receiver's TCP listener on `<ip>:<port>` exists once `arm-ok`
-    is visible**; only then may the daemon give the phone the address.
+  - `armed`: `arm-ok` returned. A listening socket on `<ip>:<port>` existed when `arm-ok` was decided;
+    only then may the daemon give the phone the address. Only the receiver's accept (`starting`)
+    confirms that the receiver accepts on it.
   - `starting`: the phone's TCP connection was accepted and the BLM was told to start the session.
   - `active`: the receiver reported CONNECTED (AAP version + TLS + discovery done). It does **not** mean
     that Bluetooth activation (BCA's pairing result) or projection on the screen completed.

@@ -20,8 +20,8 @@ MUTATIONS = {
         ("reg && reg->mirror_ctl && pinned();", "reg && reg->mirror_ctl && (pinned() || 1);"),
         ("    int sub = pinned();\n", "    int sub = (pinned(), 1);\n")]),
     5: ("successor events released with the fake detach (round-0 behaviour)", ["L0"] + CHAIN, [
-        ("#define HOLDING_LOCKED() (!O.retired && (O.state >= ST_STARTING || O.teardown))",
-         "#define HOLDING_LOCKED() (!O.retired && O.state >= ST_STARTING)")]),
+        ("#define HOLDING_LOCKED() (O.state >= ST_STARTING || O.teardown)",
+         "#define HOLDING_LOCKED() (O.state >= ST_STARTING)")]),
     6: ("shim timers on the wall clock (the BLM's time())", CHAIN, [
         ("    syscall(SYS_clock_gettime, CLOCK_MONOTONIC, &t); /* glibc's clock_gettime needs librt here */\n",
          "    t.tv_sec = ((time_t (*)(time_t *))dlsym(RTLD_DEFAULT, \"time\"))(0);\n    t.tv_nsec = 0;\n")]),
@@ -35,8 +35,8 @@ MUTATIONS = {
         ("    for (unsigned i = g_hold_r; n && serial[0] && i != g_hold_w; i++) {",
          "    for (unsigned i = g_hold_r; 0 && serial[0] && i != g_hold_w; i++) {")]),
     11: ("R3: overflow drops the event (round-1 behaviour)", ["L0"], [
-        ("        end_locked(END_OVERFLOW, h->info.handle);\n        direct = 1;",
-         "        end_locked(END_OVERFLOW, h->info.handle);\n        direct = 0;")]),
+        ("        wait_until_locked(slot_free, -1); /* a BLM queue post: wait for it, never share the slot */\n        direct = 1;",
+         "        wait_until_locked(slot_free, -1); /* a BLM queue post: wait for it, never share the slot */\n        direct = 0;")]),
     12: ("R4: wake-byte suppression flag cleared before the drain (round-1 behaviour)", ["L0"], [
         ("static int g_wake_r = -1, g_wake_w = -1;\nstatic void wake(void)\n{\n    int e = errno;\n"
          "    if (g_wake_w >= 0)\n        while (write(g_wake_w, \"w\", 1) < 0 && errno == EINTR) {}",
@@ -52,26 +52,48 @@ MUTATIONS = {
          "    LOCK();\n    snprintf(O.serial, sizeof O.serial, \"%s\", serial);\n"
          "    if (!why && O.state == ST_ARMING && !O.retired && O.owner != OWN_WIRED) {")]),
     15: ("T1: every arm does receiver IPC (no listener reuse)", ["L0"], [
-        ("        if (g_lst_port == port && !strcmp(g_lst_ip, ip) && listener_alive(ip, port)) {",
-         "        if (g_lst_port == port && !strcmp(g_lst_ip, ip) && listener_alive(ip, port) && 0) {")]),
+        ("    if (g_lst_port == port && !strcmp(g_lst_ip, ip) && listener_alive(ip, port)) return 0;",
+         "    if (g_lst_port == port && !strcmp(g_lst_ip, ip) && listener_alive(ip, port) && 0) return 0;")]),
     16: ("T1: listener reuse without the liveness check", ["L0"], [
-        ("        if (g_lst_port == port && !strcmp(g_lst_ip, ip) && listener_alive(ip, port)) {",
-         "        if (g_lst_port == port && !strcmp(g_lst_ip, ip) && (listener_alive(ip, port) || 1)) {")]),
+        ("    if (g_lst_port == port && !strcmp(g_lst_ip, ip) && listener_alive(ip, port)) return 0;",
+         "    if (g_lst_port == port && !strcmp(g_lst_ip, ip) && (listener_alive(ip, port) || 1)) return 0;")]),
     17: ("T2: the dispatcher delivers a queued fake attach without re-validating it", ["L0"], [
-        ("        go = !O.retired && (h.kind == K_FAKE_DETACH || (O.state == ST_STARTING && O.attempt == h.token));",
+        ("        go = h.kind == K_FAKE_DETACH || (O.state == ST_STARTING && O.attempt == h.token);",
          "        go = 1;")]),
     18: ("T2: a physical event ignores the delivery in flight", ["L0"], [
         ("    int direct = !live_locked() && !g_in_flight && !HOLDING_LOCKED();",
          "    int direct = !live_locked() && !HOLDING_LOCKED();")]),
-    19: ("T2: retirement does not drain the delivery in flight", ["L0"], [
-        ("    wait_flight_locked(1000); /* drain:", "    /* drain:")]),
-    20: ("T3: a departure is swallowed when it cancelled any queued entry (round-2 behaviour)", ["L0"], [
-        ("    for (unsigned i = g_hold_r; n && serial[0] && i != g_hold_w; i++) {",
-         "    for (unsigned i = g_hold_r; serial[0] && i != g_hold_w; i++) {"),
-        ("        if (!h->dead && h->kind == K_CDRP && h->type == 4 && !strcmp(h->serial, serial)) h->dead = 1;",
-         "        if (!h->dead && h->kind == K_CDRP && h->type == 4 && !strcmp(h->serial, serial)) { h->dead = 1; n++; }")]),
+    19: ("T2/F2: retirement does not wait for the delivery in flight", ["L0"], [
+        ("    int drained = wait_until_locked(slot_free, 1000);", "    int drained = 1;")]),
+    20: ("F4: a departure is swallowed although its device's enable was published", ["L0"], [
+        ("    if (dev_published_locked(gen, handle, serial)) return 0;",
+         "    if (dev_published_locked(gen, handle, serial) && 0) return 0;")]),
     21: ("T4: readiness ignores the BLM's initialised byte", ["L0"], [
-        ("         : !g_acm || g_acm[WAA_ACM_INITIALISED] != 1 ? \"blm-init\"", "         : 0 ? \"blm-init\"")]),
+        ("         : !g_acm || g_acm[WAA_ACM_INITIALISED] != 1 ? \"blm-init\" /* ACM::Init", "         : 0 ? \"blm-init\" /* ACM::Init")]),
+    22: ("F1: SM_SVC_IsRunning=0 from the BLM does not close admission", ["L0"], [
+        ("    if (!r && g_pin == PIN_OK && g_blm_base) {", "    if (0) {")]),
+    23: ("F2: the held backlog is replayed after retirement", ["L0"], [
+        ("        for (unsigned i = g_hold_r; i != g_hold_w; i++) kill_locked(&g_hold[i % HOLD_SLOTS]); /* backlog dropped */",
+         "        for (unsigned i = g_hold_r; i != g_hold_w; i++) if (!PHYS(g_hold[i % HOLD_SLOTS].kind)) kill_locked(&g_hold[i % HOLD_SLOTS]);"),
+        ("    if (!g_in_flight && !O.retired && live_locked()) {", "    if (!g_in_flight && live_locked()) {"),
+        ("#define HOLDING_LOCKED() (O.state >= ST_STARTING || O.teardown)",
+         "#define HOLDING_LOCKED() (!O.retired && (O.state >= ST_STARTING || O.teardown))")]),
+    24: ("F2: a drain timeout lets retirement proceed", ["L0"], [
+        ("        wait_until_locked(slot_free, -1);\n        g_drain_stalled = 0;", "        g_drain_stalled = 0;")]),
+    25: ("F2: the manager pointer survives retirement", ["L0"], [
+        ("        g_acm = 0;         /* the BLM's manager is being torn down: never read it again */\n", "")]),
+    26: ("F3a: a status waits only for a detach it decided itself", ["L0"], [
+        ("    int owed = g_fake_detach_owed && (pre || down_status);", "    int owed = g_fake_detach_owed && (pre || (down_status && 0));")]),
+    27: ("F3b: overflow claims an occupied in-flight slot", ["L0"], [
+        ("        wait_until_locked(slot_free, -1); /* a BLM queue post: wait for it, never share the slot */\n", "")]),
+    28: ("F3c: releasing the in-flight slot is not published", ["L0"], [
+        ("    if (kind == K_FAKE_DETACH && g_fake_detach_owed) g_fake_detach_owed--;\n    O.seq++;",
+         "    if (kind == K_FAKE_DETACH && g_fake_detach_owed) g_fake_detach_owed--;")]),
+    29: ("F4: a CDRP type 0 is swallowed although its store was published", ["L0"], [
+        ("    if (type == 0 && !O.retired && !store_published_locked(h.gen, h.serial)) {", "    if (type == 0 && !O.retired) {")]),
+    30: ("F4: departures are matched by handle alone", ["L0"], [
+        ("    return g1 == g2 && h1 == h2 && (!s1[0] || !s2[0] || !strncmp(s1, s2, SERIAL_MAX));",
+         "    (void)s1; (void)s2;\n    return g1 == g2 && h1 == h2;")]),
 }
 
 

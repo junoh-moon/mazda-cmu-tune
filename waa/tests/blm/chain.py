@@ -111,7 +111,8 @@ def start_stack(r, args, names, binds=()):
     service = st.enter_context(child(base + ["/usr/bin/aap_service", "disable_hm"], env, r.logs["service"]))
     r.wait("service", "waiting for thread exit")
     r.logs["blm"] = r.report / f"{tag}-blm.log"
-    env = r.guest_env(r.preload(names + ["peers", "msgq"]), WAA_REQUEST_Q=q1, WAA_EVENT_Q=q2, WAA_PEERS=1,
+    extra = {"WAA_PEER_SETTINGS_FAIL": "com.jci.settings.aapa.aapconn"} if getattr(r, "settings_fail", False) else {}
+    env = r.guest_env(r.preload(names + ["peers", "msgq"]), WAA_REQUEST_Q=q1, WAA_EVENT_Q=q2, WAA_PEERS=1, **extra,
                       JCI_SERVICE_BUS=svc_bus, JCI_HMI_BUS=hmi_bus, MALLOC_CHECK_=3, MALLOC_PERTURB_=165)
     blm = st.enter_context(child(base + ["/data_persist/blm_host", "run"], env, r.logs["blm"]))
     return svc_bus, hmi_bus, service, blm
@@ -409,6 +410,69 @@ def shutdown(r, ok, label):
        "no fault in the shim" + ("" if label.startswith("absent") else ", retired with ready=0 after the boundary"))
 
 
+def _service_stop(r, mark, timeout=60):
+    """ms from the stop request to ServiceTerm's start and to aap_destroy_session (BLM log clock)."""
+    t = r.wait("blm", r"aap_destroy_session returns 0  @(\d+)", timeout, mark)
+    text = r.text("blm")[mark:]
+    stop = re.search(r"PEER stop requested  @(\d+)", text)
+    term = re.search(r"ServiceTerm: Terminating AAPA Service  @(\d+)", text)
+    return (int(term.group(1)) - int(stop.group(1)) if term and stop else None,
+            int(t.group(1)) - int(stop.group(1)) if stop else None)
+
+
+def stop_without_init(r, ok):
+    """F1a: the connection manager never finishes its Init (the settings connection fails), so
+    ACM::UnInit will skip its RM unsubscribe; the stop must still close admission (SM_SVC_IsRunning=0)."""
+    r.wait("blm", r"ServiceRun: AAPA running", 60)
+    r.wait("blm", r"SendSetAttribute: method in", 60)
+    for _ in range(50):  # BCA's vehicle BT address lets the BLM run its function-class init
+        if r.dbus(r.hmi_bus, "SetVehicleBtMacAddress", "string:02:00:00:00:00:02", "uint32:17").returncode == 0:
+            break
+        time.sleep(0.2)
+    r.wait("blm", r"PEER settings connect com.jci.settings.aapa.aapconn", 60)
+    time.sleep(1)
+    st = r.wait_state(lambda s: s["pin"] == "ok", "pinned", 30)
+    if st["ready"] != "0" or st["why"] not in ("no-cdrp-registration", "blm-init"):
+        raise Fail_(r, f"noinit: the shim must not be ready: {st}")
+    mark = len(r.text("blm"))
+    r.peer("stop")
+    r.wait("blm", r"ServiceTerm -> ", 60, mark)
+    st = r.state()
+    text = r.text("blm")[mark:]
+    if st.get("retired") != "1" or re.search(r"PEER crash (pc|lr)=\S+ \S*libwaa", text):
+        raise Fail_(r, f"noinit: the stop did not retire the shim: {st}")
+    ok("L4", f"shutdown with the manager's Init never completed (settings connection refused): ServiceRun's "
+       f"SM_SVC_IsRunning=0 retired the shim (why={st['why']}), no fault")
+
+
+def stop_during_cold_listen(r, ok):
+    """F1b residual: the generation's cold listener request is outstanding (receiver frozen) when the
+    service stop arrives; the stop waits for it (session safety) and the delay is measured."""
+    import signal
+    freeze = 3.0
+    port = free_port()
+    os.killpg(r.service.pid, signal.SIGSTOP)
+    try:
+        fd = os.open(r.rig.tmp / "waa/ctl", os.O_WRONLY | os.O_NONBLOCK)
+        os.write(fd, f"listen 127.0.0.1 {port}\n".encode())
+        os.close(fd)
+        time.sleep(0.5)
+        mark = len(r.text("blm"))
+        r.peer("stop")
+        time.sleep(freeze)
+    finally:
+        os.killpg(r.service.pid, signal.SIGCONT)
+    to_term, to_destroy = _service_stop(r, mark)
+    st = r.state()
+    text = r.text("blm")[mark:]
+    if st.get("retired") != "1" or st.get("last_cmd") != "listen-ok" or \
+            re.search(r"PEER crash (pc|lr)=\S+ \S*libwaa", text) or to_destroy is None:
+        raise Fail_(r, f"coldlisten: {st} term {to_term} destroy {to_destroy}")
+    ok("L4", f"stop during the cold listener request with the receiver frozen {freeze:.0f} s (+0.5 s before the "
+       f"stop): stop -> ServiceTerm {to_term} ms, stop -> aap_destroy_session {to_destroy} ms (SM stop budget "
+       f"5002 ms); the request completed (listen-ok) before retirement, no fault")
+
+
 def Fail_(r, msg):
     return r.Fail(msg)
 
@@ -438,7 +502,7 @@ def run_chain(args, work, b, shim, report, levels, Rig, preload, guest_env, Fail
         print("== chain shutdown-stock-product: aa-dr : libpatch, no shim (baseline)", flush=True)
         run_one(args, work, b, shim, report, levels, Rig, preload, guest_env, Fail, ok, "shutdown-stock-product",
                 ["mx5dr", "libpatch"])
-        for variant in ("armed", "active"):
+        for variant in ("armed", "active", "noinit", "coldlisten"):
             print(f"== chain shutdown-{variant}", flush=True)
             run_one(args, work, b, shim, report, levels, Rig, preload, guest_env, Fail, ok,
                     "shutdown-" + variant, ["waa"])
@@ -457,8 +521,13 @@ def run_one(args, work, b, shim, report, levels, Rig, preload, guest_env, Fail, 
             altered = r.rig.root / "libaap_interface.so"
             altered.write_bytes((args.stock / "usr/lib/libaap_interface.so").read_bytes() + b"\0")
             binds.append((altered, "/usr/lib/libaap_interface.so"))
+        r.settings_fail = label == "shutdown-noinit"
         r.svc_bus, r.hmi_bus, r.service, r.blm = start_stack(r, args, names, binds)
+        if label == "shutdown-noinit":
+            return stop_without_init(r, ok)
         level2(r, ok, pin_fail=label == "pin-fail", stock="waa" not in names)
+        if label == "shutdown-coldlisten":
+            return stop_during_cold_listen(r, ok)
         if label == "pin-fail":
             return
         if label.startswith("shutdown-stock"):

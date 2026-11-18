@@ -1,6 +1,6 @@
 # waa_shim: jciAAPA preload for native wireless AA (NA 74.00.324A only).
 # Same ARM flags as aa-dr's product objects (aa-dr/Makefile ARM_FLAGS), C99/gnu99, PIC,
-# hidden by default with the eight hook symbols exported.
+# hidden by default with the nine hook symbols exported.
 MAIN := $(shell git -C $(CURDIR) rev-parse --path-format=absolute --git-common-dir 2>/dev/null | xargs -r dirname)
 CROSS_COMPILE ?= $(MAIN)/aa-dr/tools/m3-toolchain/bin/arm-cortexa9_neon-linux-gnueabi-
 CC := $(CROSS_COMPILE)gcc
@@ -10,7 +10,7 @@ CFLAGS = -std=gnu99 -Os -Wall -Wextra -Werror -fPIC -fvisibility=hidden -fno-omi
 OUT ?= $(CURDIR)/build
 # No build variable selects behaviour: the gate's negative controls patch a disposable copy of
 # the source (waa/tests/blm/mutations/).
-EXPORTS = CDRP_ConnectedDeviceSignal_enable CDRP_SetConfirmationDialogResult CDRP_SetDeviceSettings RM_CONS_UnsubscribeFromEvent \
+EXPORTS = CDRP_ConnectedDeviceSignal_enable CDRP_SetConfirmationDialogResult CDRP_SetDeviceSettings RM_CONS_UnsubscribeFromEvent SM_SVC_IsRunning \
           aap_device_connection_status aap_start_session eDevMgrGetDeviceSettings eDevMgrRegisterProcess
 FORBIDDEN_IMPORTS = alarm gettimeofday nanosleep sleep time usleep
 

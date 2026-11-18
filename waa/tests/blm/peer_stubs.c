@@ -361,6 +361,8 @@ EXPORT int BLM_SETTINGS_Client_ExtConnect(const char *client, void *connect_cb, 
 {
     (void)disconnect_cb;
     printf("PEER settings connect %s\n", client ? client : "");
+    const char *fail = getenv("WAA_PEER_SETTINGS_FAIL"); /* e.g. ACM::Init stops before its CDRP enable */
+    if (fail && client && !strcmp(fail, client)) return 101;
     if (handle) *handle = &handle_dummy;
     later(K_V_U, connect_cb, 100, 0, 0, 0, 0);
     return 100;
@@ -410,7 +412,7 @@ static void command(char *l)
     else if (!strcmp(l, "usb-mtp-detach") && dev) r = dev(4);
     else if (sscanf(l, "cdrp %u %63s", &type, serial) == 2 && cdrp) r = cdrp(type, serial);
     else if (sscanf(l, "clock-jump %u", &type) == 1) { clock_offset += (long)type; r = 0; }
-    else if (!strcmp(l, "stop")) { running = 0; r = 0; }
+    else if (!strcmp(l, "stop")) { printf("PEER stop requested  @%ld\n", now_ms()); running = 0; r = 0; }
     else if (sscanf(l, "sleep %u", &type) == 1) { /* use from on-log */
         printf("PEER sleep %u ms begin\n", type);
         for (unsigned k = 0; k < type / 100; k++) usleep(100000);

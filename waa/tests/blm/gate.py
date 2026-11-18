@@ -60,7 +60,7 @@ def generate_noops(lib, out, implemented):
 
 
 PRODUCT_EXPORTS = {"CDRP_ConnectedDeviceSignal_enable", "CDRP_SetConfirmationDialogResult", "CDRP_SetDeviceSettings",
-                   "RM_CONS_UnsubscribeFromEvent", "aap_device_connection_status", "aap_start_session",
+                   "RM_CONS_UnsubscribeFromEvent", "SM_SVC_IsRunning", "aap_device_connection_status", "aap_start_session",
                    "eDevMgrGetDeviceSettings", "eDevMgrRegisterProcess"}
 FORBIDDEN_IMPORTS = {"time", "sleep", "usleep", "nanosleep", "gettimeofday", "alarm"}
 
@@ -213,7 +213,7 @@ def slots(text):
 def level1(args, work, b, shim, report):
     hooks = ["eDevMgrRegisterProcess", "eDevMgrGetDeviceSettings", "aap_start_session",
              "aap_device_connection_status", "CDRP_SetDeviceSettings", "CDRP_ConnectedDeviceSignal_enable",
-             "CDRP_SetConfirmationDialogResult", "RM_CONS_UnsubscribeFromEvent"]
+             "CDRP_SetConfirmationDialogResult", "RM_CONS_UnsubscribeFromEvent", "SM_SVC_IsRunning"]
     baseline = {}
     for case, names in PRELOADS.items():
         rig = Rig(args, work, "l1-" + case, b, shim)

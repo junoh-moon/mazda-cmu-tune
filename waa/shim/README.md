@@ -35,9 +35,11 @@ in the global scope).
 
 **Ownership record** (round 3 replaced the post-after-unlock scheme with the delivery queue below). One mutex protects the attempt state and its token, who owns the receiver
 session (wireless attempt *n* or wired, set in `aap_start_session`), teardown/unconfirmed/detach debt,
-the hold queue, identity and readiness inputs. Critical sections only assign and copy; the mutex is
-never held across a call into the BLM, a real function or any I/O: the decision is taken under the
-lock and executed after it. A status is attributed through the owner and attempt token; the fake
+the hold queue, identity and readiness inputs. Critical sections assign, copy, scan the bounded queue
+and wait on a monotonic condition; the ownership mutex is never held across a call into the BLM, a real
+function or any I/O: the decision is taken under the lock and executed after it. The separate arm
+mutex (`arm`/`listen` against retirement) is by design held across the `/proc/net/tcp` read and the
+listener update IPC, because the session object must stay alive while they run. A status is attributed through the owner and attempt token; the fake
 attach decided at TCP accept is posted only if that attempt is still the current one when it is
 posted. Hooks do no file I/O, no sleeping, no logging; after each change they write one nonblocking
 byte to a private pipe (EINTR retried, EAGAIN means already readable). The control thread drains the
@@ -124,6 +126,31 @@ Accepted (R1–R8): see the round-2 table in `private/.../jciaapa/DESIGN.md` §8
 - **Startup qualification (T4).** `ready` also requires the BLM's AapConnectionManager initialised byte
   (+4, set by ACM::Init after the CDRP registration and four timer initialisers); the shim learns the
   object from the BLM's own CDRP registration (caller in the BLM's text) and polls the byte.
+
+## Round 4 (2026-11-18)
+
+- **F1 stop boundary and stop budget.** New hook `SM_SVC_IsRunning` (BLM GOT 0xf7e78, single call site
+  0x61bf8 in ServiceRun's loop; the launcher calls ServiceTerm only after ServiceRun returned): its first
+  0 returned to the BLM retires the shim, whether or not the connection manager ever set its initialised
+  byte (then ACM::UnInit skips the RM unsubscribe, which stays as a second boundary). New command
+  `listen` creates the generation's listener at boot, so that the one cold receiver IPC (reply wait
+  6,000 ms > SM stop budget 5,002 ms if the receiver hangs) does not meet a stop; all later arms are
+  local. No bounded-time variant exists (libaap_interface's update holds the session mutex across a
+  fixed 6 s wait; abandoning it would free the session under the waiting thread).
+- **F2 retirement.** Retirement discards the whole backlog (shim-owned and held physical), delivers
+  nothing more itself, passes later native events straight to their OEM callback, clears the manager
+  pointer (also on H7 disable; a late H7 cannot reinstall it; the init byte is never read after
+  retirement), publishes `retired` from its own thread, and waits for a delivery already inside a BLM
+  callback: after 1 s it reports `drain=stalled` and keeps waiting (a stalled worker-queue post means
+  the BLM itself is wedged; proceeding could run the destroy under it).
+- **F3 order and publication.** A receiver status 0x300/0 is forwarded only after every fake detach
+  owed so far has been posted (counted from queueing to completion, checked under the queue lock; 2 s
+  stall bound, then forwarded late). Overflow waits for the in-flight slot, never shares it. Taking and
+  releasing the slot advance the sequence and wake the writer. Bounded waits use a CLOCK_MONOTONIC
+  condition variable.
+- **F4 pairing.** Published devmgr devices (gen, handle, serial) and CDRP stores (gen, serial) are tracked
+  at the dispatch boundary; a departure / type 0 is swallowed only for a wholly unpublished lifetime;
+  devices match by registration generation and handle, qualified by serial when both have one.
 
 ## Review decisions (round 3, 2026-11-18)
 

@@ -360,8 +360,8 @@ static void r1_retire(void)
     CHECK(O.retired && O.state == ST_IDLE && O.end_reason == END_SERVICE_STOP && !O.teardown, "x");
     CHECK(!has("D:57414101"), "a fake callback went into the retiring BLM: %s", rec);
     dispatch_all();
-    CHECK(has("E:2002:USBMTP0001"), "held events must flow straight through: %s", rec);
-    CHECK(!strcmp(why(), "retired") && !O.obs_session, "%s", why());
+    CHECK(!has("E:2002"), "the held backlog of the retiring generation was replayed: %s", rec);
+    CHECK(!strcmp(why(), "retired") && !O.obs_session && !g_acm, "%s acm %p", why(), (void *)g_acm);
     /* after retirement the session object may be freed: nothing may touch it */
     mprotect(sess, 4096, PROT_NONE);
     CHECK(!strcmp(cmd("arm 02:00:00:00:00:0a 127.0.0.1 5288 Phone"), "arm-refused:retired"), "%s", g_last_cmd);
@@ -373,8 +373,10 @@ static void r1_retire(void)
     attach(&dev_usb_aa);
     mprotect(sess, 4096, PROT_READ | PROT_WRITE);
     CHECK(has("E:2001:USBAOA0001"), "events after retirement pass through: %s", rec);
-    ok("R1 retirement: attempt ended without fake callbacks, held events flushed, arm refused, no session "
-       "access afterwards (page protected)");
+    CDRP_ConnectedDeviceSignal_enable((void *)5, 1, t_cdrp, fake_acm); /* a late H7 */
+    CHECK(!g_acm, "a late CDRP registration reinstalled the manager pointer");
+    ok("R1/F2 retirement: attempt ended without fake callbacks, held backlog discarded, arm refused, no session "
+       "access afterwards (page protected), manager pointer cleared and not reinstalled by a late H7");
 
     /* an unsubscribe that does not come from the BLM's text is forwarded and retires nothing */
     reset();
@@ -467,6 +469,36 @@ static void r4_drain_window(const char *dir)
               "(lost wakeup)", round);
     }
     ok("R4 a change injected at the drain instant, then one more change: published every time (20 rounds, deterministic)");
+}
+static int state_has(const char *dir, const char *kv)
+{
+    char p[160], b[800];
+    snprintf(p, sizeof p, "%s/state", dir);
+    int fd = open(p, O_RDONLY);
+    if (fd < 0) return 0;
+    ssize_t n = read(fd, b, sizeof b - 1);
+    close(fd);
+    b[n > 0 ? n : 0] = 0;
+    return strstr(b, kv) != 0;
+}
+static const char *pub_dir;
+static void wait_published_held(void)
+{
+    long long t0 = mono_ms();
+    while (mono_ms() - t0 < 1000 && !state_has(pub_dir, " why=held-events ")) usleep(1000);
+    note("cb-held-published=%d", state_has(pub_dir, " why=held-events "));
+}
+/* F3c: a slot transition that changes readiness is published; after the callback the file says ready */
+static void f3_publication(const char *dir)
+{
+    pub_dir = dir;
+    in_enabled = wait_published_held;
+    reg_table->enabled((void *)7, &dev_mtp2, (void *)3); /* direct delivery through the slot */
+    long long t0 = mono_ms();
+    while (mono_ms() - t0 < 1000 && !state_has(dir, " ready=1 ")) usleep(1000);
+    CHECK(has("cb-held-published=1") && state_has(dir, " ready=1 why=- "),
+          "the slot release was not published (state file still not ready): %s", rec);
+    ok("F3c the in-flight slot is published (held-events during the callback, ready after it) without another event");
 }
 static void r4_wake(const char *dir)
 {
@@ -582,25 +614,36 @@ static void t2_in_flight(void)
     ok("T2 one delivery at a time: an event during a callback waits for it; an end during the fake attach's delivery owes a detach that follows it");
 }
 static void *dispatch_thread(void *u) { (void)u; dispatch_all(); return 0; }
+/* F2 drain, deterministic: retirement is started from inside a BLM callback that is in flight; it
+ * must not return before that callback has returned, it reports the stall after 1 s and it keeps
+ * waiting (never proceeds into a target that may be being destroyed). */
+static volatile int retire_returned, retire_started;
+static void *retire_thread(void *u) { (void)u; retire_started = 1; retire(); retire_returned = 1; return 0; }
+static pthread_t rt;
+static void retire_during_callback(void)
+{
+    pthread_create(&rt, 0, retire_thread, 0);
+    long long t0 = mono_ms();
+    while (mono_ms() - t0 < 1500 && !retire_returned) usleep(1000); /* past the 1 s report */
+    note("cb-retire-returned=%d drain=%d", retire_returned, g_drain_stalled);
+}
 static void t2_retire_drain(void)
 {
     reset();
+    retire_returned = retire_started = 0;
     CHECK(!strcmp(cmd("arm 02:00:00:00:00:0a 127.0.0.1 5288 Phone"), "arm-ok"), "%s", g_last_cmd);
     raw_status(WAA_ST_TCP_ACCEPTED);
     reg_table->enabled((void *)7, &dev_mtp, (void *)3); /* held behind the session */
-    enabled_sleep_ms = 300;           /* the fake attach's BLM callback takes 300 ms */
-    pthread_t t;
-    pthread_create(&t, 0, dispatch_thread, 0);
-    usleep(50 * 1000);
-    long long t0 = mono_ms();
-    retire();
-    long long waited = mono_ms() - t0;
-    CHECK(waited >= 150 && waited < 1100 && !g_in_flight, "retire did not drain the delivery in flight (%lld ms)", waited);
-    pthread_join(t, 0);
-    enabled_sleep_ms = 0;
+    in_enabled = retire_during_callback;              /* stop while the fake attach is in flight */
     dispatch_all();
-    CHECK(has("E:2002:USBMTP0001") && !has("D:57414101"), "after retirement: %s", rec);
-    ok("T2 retirement drains the single delivery in flight (bounded 1 s), drops the shim's own pending events and delivers held physical ones");
+    pthread_join(rt, 0);
+    CHECK(has("cb-retire-returned=0 drain=1"), "retirement passed a delivery in flight or did not report it: %s", rec);
+    CHECK(retire_returned && !g_in_flight && !g_drain_stalled, "retire did not finish after the callback");
+    dispatch_all();
+    reg_table->enabled((void *)7, &dev_mtp2, (void *)3); /* native traffic after retirement */
+    CHECK(!has("E:2002:USBMTP0001") && has("E:2003:USBMTP0002") && !has("D:57414101"), "after retirement: %s", rec);
+    ok("F2 retirement waits for the delivery in flight (reports drain=stalled after 1 s, keeps waiting), drops "
+       "the held backlog, and native events afterwards go straight to the BLM");
 }
 static void t3_departure_after_delivery(void)
 {
@@ -627,9 +670,141 @@ static void t4_blm_init(void)
     ok("T4 ready waits for the BLM's AapConnectionManager initialised byte");
 }
 
+/* ---- round 4 ------------------------------------------------------------------------------ */
+static void f1_boundary_and_listen(void)
+{
+    reset();
+    unsigned short port;
+    int fd = listen_on(&port);
+    char l[96];
+    snprintf(l, sizeof l, "listen 127.0.0.1 %u", port);
+    fake_acm_obj[WAA_ACM_INITIALISED] = 0;
+    CHECK(!strcmp(cmd(l), "listen-refused:blm-init") && count_tok("U") == 0, "%s", g_last_cmd);
+    fake_acm_obj[WAA_ACM_INITIALISED] = 1;
+    CHECK(!strcmp(cmd(l), "listen-ok") && count_tok("U") == 1, "boot-time listen: %s %s", g_last_cmd, rec);
+    snprintf(arm_line, sizeof arm_line, "arm 02:00:00:00:00:0a 127.0.0.1 %u Phone", port);
+    CHECK(!strcmp(cmd(arm_line), "arm-ok") && count_tok("U") == 1, "the arm after listen did receiver IPC: %s", rec);
+    cmd("end");
+    close(fd);
+    /* the service-stop boundary in ServiceRun's loop: the BLM's SM_SVC_IsRunning returning 0 */
+    reset();
+    fake_acm_obj[WAA_ACM_INITIALISED] = 0; /* the manager never finished its init */
+    CHECK(SM_SVC_IsRunning(0) == 0 && O.retired, "IsRunning=0 from the BLM did not close admission");
+    fake_acm_obj[WAA_ACM_INITIALISED] = 1; /* the worker finishes Init later: still retired */
+    CHECK(!strcmp(why(), "retired") && !strcmp(cmd(arm_line), "arm-refused:retired"), "%s", g_last_cmd);
+    ok("F1 listen creates the generation's listener at boot (later arms local); the BLM's SM_SVC_IsRunning=0 closes "
+       "admission even when the manager never set its initialised byte");
+}
+static void f3_status_after_owed_detach(void)
+{
+    reset();
+    CHECK(to_active(), "%s", rec);
+    LOCK(); end_locked(END_CONTROL, 0); UNLOCK();  /* another end queued the detach, not yet dispatched */
+    raw_status(WAA_ST_DISCONNECTED);                /* the receiver's status for that session */
+    CHECK(before("D:57414101", "P:300"), "the status was forwarded before its owed detach was posted: %s", rec);
+    ok("F3a a receiver status waits until every owed fake detach (here queued by another end) has been posted");
+}
+static volatile int overflow_delivered;
+static void *overflow_thread(void *u) { (void)u; reg_table->enabled((void *)7, &dev_mtp2, (void *)3); overflow_delivered = 1; return 0; }
+static void slot_busy_overflow(void)
+{
+    pthread_t t;
+    pthread_create(&t, 0, overflow_thread, 0);
+    long long t0 = mono_ms();
+    while (mono_ms() - t0 < 1000 && !overflow_delivered) usleep(1000);
+    note("cb-overflow-delivered=%d", overflow_delivered);
+    pthread_detach(t);
+}
+static void f3_overflow_slot(void)
+{
+    reset();
+    overflow_delivered = 0;
+    CHECK(to_active(), "%s", rec);
+    for (int i = 0; i < HOLD_PHYS; i++) cdrp(4, "USBMTP0001"); /* queue full of held events */
+    cmd("end");                                     /* fake detach queued */
+    in_enabled = 0;
+    tick_locked(1);
+    /* a physical delivery in flight (retire not involved): occupy the slot with a direct callback */
+    LOCK(); O.teardown = 0; UNLOCK();
+    in_enabled = slot_busy_overflow;
+    LOCK(); struct held h; memset(&h, 0, sizeof h); h.kind = K_ATTACH; h.proc = (void *)7; h.user = (void *)3;
+    memcpy(&h.info, &dev_usb_aa, sizeof h.info); h.gen = g_reg_gen;
+    take_slot_locked(); UNLOCK();
+    t_enabled(0, &h.info, 0);                       /* inside it: an overflowing event arrives */
+    flight_done(K_ATTACH);
+    long long t0 = mono_ms();
+    while (mono_ms() - t0 < 2000 && !overflow_delivered) usleep(1000);
+    CHECK(has("cb-overflow-delivered=0") && overflow_delivered && before("Ee:2001", "E:2003"),
+          "the overflow path claimed an occupied slot: %s", rec);
+    ok("F3b overflow never claims an occupied in-flight slot: the extra event waits for the delivery in flight");
+}
+static void f4_pairing(void)
+{
+    /* delivered attach + held duplicate + removal: the removal must reach the BLM */
+    reset();
+    attach(&dev_mtp);
+    CHECK(to_active(), "%s", rec);
+    attach(&dev_mtp);                  /* duplicate, held */
+    detach(&dev_mtp);
+    cmd("end");
+    dispatch(WAA_ST_INVALID, 0);
+    dispatch_all();
+    CHECK(has("D:2002:USBMTP0001"), "the only departure of a published device was swallowed: %s", rec);
+    /* reused handle, different serial: an old delayed removal does not cancel the new held attach */
+    reset();
+    attach(&dev_mtp);                  /* handle 0x2002 serial USBMTP0001 published */
+    CHECK(to_active(), "%s", rec);
+    sDevMgrDeviceInfo other;
+    mkdev(&other, WAA_DEVTYPE_MTP, 0x2002, "USBMTP0009"); /* new device on the recycled handle */
+    attach(&other);                    /* held */
+    detach(&dev_mtp);                  /* the old device's removal, delayed */
+    cmd("end");
+    dispatch(WAA_ST_INVALID, 0);
+    dispatch_all();
+    CHECK(has("E:2002:USBMTP0009") && has("D:2002:USBMTP0001"), "reused handle: %s", rec);
+    /* same serial on another handle (unpublished): its removal cancels only its own attach */
+    reset();
+    attach(&dev_mtp);                  /* 0x2002/USBMTP0001 published */
+    CHECK(to_active(), "%s", rec);
+    sDevMgrDeviceInfo twin;
+    mkdev(&twin, WAA_DEVTYPE_MTP, 0x2004, "USBMTP0001");
+    attach(&twin);
+    detach(&twin);                     /* wholly unpublished: both vanish */
+    cmd("end");
+    dispatch(WAA_ST_INVALID, 0);
+    dispatch_all();
+    CHECK(!has("E:2004") && !has("D:2004"), "unpublished twin: %s", rec);
+    /* two unpublished devices on a quickly recycled handle: the first one's removal takes only its own */
+    reset();
+    CHECK(to_active(), "%s", rec);
+    sDevMgrDeviceInfo a1, b1;
+    mkdev(&a1, WAA_DEVTYPE_MTP, 0x2006, "USBMTP0006");
+    mkdev(&b1, WAA_DEVTYPE_MTP, 0x2006, "USBMTP0007");
+    attach(&a1);
+    attach(&b1);
+    detach(&a1);
+    cmd("end");
+    dispatch(WAA_ST_INVALID, 0);
+    dispatch_all();
+    CHECK(!has("USBMTP0006") && has("E:2006:USBMTP0007"), "recycled handle, both unpublished: %s", rec);
+    /* delivered type 4 + queued repeat + type 0: the 0 must reach the BLM after the repeat */
+    reset();
+    cdrp(4, "USBMTP0005");             /* idle: delivered */
+    CHECK(to_active(), "%s", rec);
+    cdrp(4, "USBMTP0005");             /* repeat, held */
+    cdrp(0, "USBMTP0005");
+    cmd("end");
+    dispatch(WAA_ST_INVALID, 0);
+    dispatch_all();
+    CHECK(before("C:4:USBMTP0005 ", "C:0:USBMTP0005") && count_tok("C:4:USBMTP0005") == 2, "type 4/0: %s", rec);
+    ok("F4 departures are swallowed only for a wholly unpublished lifetime: delivered duplicate, reused handle, "
+       "same serial on another handle, delivered 4 + queued 4 + 0");
+}
+
 int main(int argc, char **argv)
 {
     if (argc != 2) return 2;
+    snprintf(g_dir, sizeof g_dir, "%s", argv[1]); /* retirement publishes from its own thread */
     setvbuf(stdout, 0, _IOLBF, 0);
     pthread_once(&g_once, noop); /* no activation: the harness sets the pinned state itself */
     g_pin = PIN_OK;
@@ -667,6 +842,10 @@ int main(int argc, char **argv)
     t2_retire_drain();
     t3_departure_after_delivery();
     t4_blm_init();
+    f1_boundary_and_listen();
+    f3_status_after_owed_detach();
+    f3_overflow_slot();
+    f4_pairing();
 
     /* R4 with the real control thread on a private directory */
     snprintf(g_dir, sizeof g_dir, "%s", argv[1]);
@@ -683,6 +862,7 @@ int main(int argc, char **argv)
     reset();
     pthread_t t;
     pthread_create(&t, 0, control_thread, (void *)(intptr_t)fd);
+    f3_publication(g_dir);
     r4_drain_window(g_dir);
     r4_wake(g_dir);
 

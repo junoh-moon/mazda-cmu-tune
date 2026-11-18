@@ -1,6 +1,5 @@
 """Joined product-path gate. Only the daemon writes shim commands."""
 import argparse
-import errno
 import os
 from pathlib import Path
 import re
@@ -217,7 +216,8 @@ class Actor(wpp.AppPhone):
         require(msg and msg[0] == 1 and len(self.dials) == 1, "expected one dial to reach StartRequest")
         self.endpoint = endpoint(msg[1])
         st = r.state()
-        require(st.get("state") == "armed" and st["last_cmd"] == "arm-ok" and st["serial"] == "WAA-BCA7",
+        require(st.get("state") == "armed" and st["last_cmd"] == "arm-ok" and st["serial"] == "WAA-BCA7"
+                and st["why"] == "busy" and st["retired"] == st["overflow"] == "0",
                 "StartRequest without matching arm-ok")
         armed = re.search(r"^(\d+) cmd 'arm bca:7 127\.0\.0\.1 5288' -> arm-ok",
                           chain.shim_log(r)[self.shim_mark:], re.M)
@@ -345,31 +345,73 @@ def exercise(r, args, product, scenario):
         require("reason=bds-restarted" in (r.private / "bt-fail").read_text(), "bt-fail latch")
         actor.quiet(0.3)
     if scenario.startswith("E6"):
+        before = r.state()
+        require(before["state"] == ("armed" if scenario == "E6-armed" else "active"),
+                f"wrong state before ServiceTerm: {before}")
+        radio_pids = {}
+        for label in ("hostapd", "dhcp"):
+            pid, born = (r.radio / "ap" / (label + ".child")).read_text().split()
+            radio_pids[pid] = born
+        mark = len(r.text("blm"))
         r.peer("stop")
-        r.wait("blm", "ServiceTerm: Terminating AAPA Service", 15)
-        r.wait("blm", "aap_destroy_session returns 0", 20)
-        try:
-            r.logged(r"shim-(?:restarted|unavailable|retired)", actor.dm, 18)
-        except AssertionError as exc:
-            state = r.state()
-            try:
-                fd = os.open(r.rig.tmp / "waa/ctl", os.O_WRONLY | os.O_NONBLOCK)
-            except OSError as err:
-                reader = errno.errorcode.get(err.errno, str(err.errno))
-            else:
-                os.close(fd)
-                reader = "present"
-            returned = "ServiceTerm ->" in r.text("blm")
-            raise AssertionError(f"destroy succeeded, ServiceTerm returned={returned}, "
-                                 f"FIFO reader={reader}, shim={state}") from exc
+        r.wait("blm", "ServiceTerm: Terminating AAPA Service", 15, mark)
+        r.wait("blm", "aap_destroy_session returns 0", 20, mark)
+        final = r.wait_state(lambda s: s.get("retired") == "1", "retired generation", 5)
+        require(final["gen"] == before["gen"] and final["why"] == "retired"
+                and final["ready"] == "0" and final["state"] == "idle"
+                and final["last_end"] == "service-stop"
+                and int(final["ended"]) == int(before["ended"]) + 1,
+                f"bad retirement: {before} -> {final}")
+        decision = r.logged(r"shim-retired reason=(service-stop|fifo-loss|shim-restarted)", actor.dm)
         require(r.daemon.wait(12) == 0, "daemon shutdown")
-        for leaf in ("ready", "session", "request", "hostapd.child", "dhcp.child"):
+        r.logged(r"finish reason=(service-stop|fifo-loss|shim-restarted) failures=0 stopped=0", actor.dm)
+        for leaf in ("ready", "session", "request", "hostapd.child", "dhcp.child", "stop",
+                     "station.mac", "address.owned", "hostapd.conf", "dhcp.conf", "leases", "udhcpd.pid"):
             require(not (r.radio / "ap" / leaf).exists(), "residual AP " + leaf)
+        for pid, born in radio_pids.items():
+            stat = Path("/proc") / pid / "stat"
+            try:
+                fields = stat.read_text().rsplit(")", 1)[1].split()
+            except FileNotFoundError:
+                continue
+            require(fields[19] != born, "residual radio child " + pid)
         require(not (r.radio / "address").exists() and not (r.radio / "rules").read_text(),
                 "residual AP address or firewall rules")
         with socket.socket() as probe:
             probe.settimeout(1)
             require(probe.connect_ex(actor.endpoint) != 0, "stock TCP listener survived ServiceTerm")
+
+        print(f"CLEANUP {scenario} gen={final['gen']} observed={decision[1]} "
+              f"ended={final['ended']} last_end={final['last_end']}", flush=True)
+        try:
+            rc = r.blm.wait(8)  # includes blm_host's 3 s linger after ServiceTerm returns
+        except subprocess.TimeoutExpired:
+            rc = None
+        log = r.text("blm")[mark:]
+        pre, tail = log.split("aap_destroy_session returns 0", 1)
+        require("PEER crash" not in pre and "glibc detected" not in pre, "fault before destroy")
+        require(not re.search(r"^PEER crash .*libwaa", tail, re.M), "fault in shim after destroy")
+        if rc == 0 and "ServiceTerm -> 0" in tail and "blm_host exit" in tail:
+            stock = "clean"
+        elif rc is None and "HMIEventHandler UnInit out" in tail and "ServiceTerm ->" not in tail:
+            stock = "post-destroy-UnInit-timeout"
+            (r.report / f"{scenario}-threads.txt").write_text(chain.host_threads(r.blm.pid))
+            # The daemon exited. A fresh reply distinguishes a live, retired
+            # control thread from a shim hang hidden by the post-destroy log.
+            fd = os.open(r.rig.tmp / "waa/ctl", os.O_WRONLY | os.O_NONBLOCK)
+            try:
+                require(os.write(fd, b"status\n") == 7, "incomplete retirement probe")
+            finally:
+                os.close(fd)
+            r.wait_state(lambda s: s["gen"] == final["gen"] and s["retired"] == "1"
+                         and s["ready"] == "0" and s["last_cmd"] == "status"
+                         and int(s["cmd_seq"]) == int(final["cmd_seq"]) + 1,
+                         "status from the live retired shim", 2)
+        elif rc is not None and "glibc detected" in tail and "HMIEventHandler UnInit out" in tail:
+            stock = "post-destroy-allocator-abort"
+        else:
+            raise AssertionError(f"unclassified ServiceTerm result rc={rc}: {tail[-1800:]}")
+        print(f"BLM {scenario} stock={stock}", flush=True)
 
 
 def product_env(preloads, **extra):

@@ -34,7 +34,7 @@ elif name == "iptables":
 elif name == "ip":
     address = d / "address"
     if "add" in args:
-        address.touch()
+        address.write_text(args[args.index("add") + 1])
     elif "del" in args:
         address.unlink()
     elif args[:4] == ["link", "set", "wlan0", "down"]:
@@ -44,7 +44,7 @@ elif name == "ip":
     elif "address" in args:
         (d / "sys/address").write_text(args[-1] + "\n")
     elif "addr" in args and address.exists():
-        print("5: wlan0    inet 192.168.53.1/24 scope global wlan0")
+        print("5: wlan0    inet", address.read_text() or "192.168.53.1/24", "scope global wlan0")
 elif name == "iw":
     if args[-2:] == ["type", "managed"]:
         (d / "kind").write_text("managed")

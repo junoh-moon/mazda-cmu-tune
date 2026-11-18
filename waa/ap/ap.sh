@@ -97,7 +97,8 @@ STATUS
 
 status() {
     bssid=unknown; actual_chan=unknown; freq=unknown; ip=unknown; dhcp=down
-    if [ -f "$s/request" ] && read -r channel port < "$s/request"; then
+    if [ -f "$s/request" ] && read -r channel port saved_ip < "$s/request" &&
+        set_network "${saved_ip:-192.168.53.1}"; then
         if [ -f "$s/ready" ] && read -r expected supervisor born < "$s/ready" &&
             [ -n "$supervisor" ] && [ -n "$born" ] && [ ! -f "$s/stop" ] &&
             [ "$(awk '$3!="Z" {print $22}' "/proc/$supervisor/stat" 2>/dev/null)" = "$born" ] &&
@@ -147,7 +148,7 @@ restore_link() {
 
 cleanup() {
     [ -f "$s/request" ] || return 0
-    read -r channel port < "$s/request" || return 1
+    read -r channel port saved_ip < "$s/request" && set_network "${saved_ip:-192.168.53.1}" || return 1
     rm -f "$s/ready" || return 1
     clean_rc=0
     remove_rules || clean_rc=1
@@ -216,7 +217,8 @@ start_child() {
 }
 
 same_request() {
-    [ -f "$s/request" ] && [ "$(cat "$s/request")" = "$channel $port" ] || return 1
+    [ -f "$s/request" ] && read -r prior_channel prior_port prior_ip < "$s/request" &&
+        [ "$prior_channel $prior_port ${prior_ip:-192.168.53.1}" = "$channel $port $ap_ip" ] || return 1
     have_ssid=no; have_key=no
     while IFS= read -r line; do
         case $line in "ssid=$ssid") have_ssid=yes;; "wpa_passphrase=$key") have_key=yes;; esac
@@ -258,10 +260,11 @@ if ! flock -n 9; then
     die 'a different or stopping AP session holds wlan0'
 fi
 rm -f "$s/stop" || die 'could not clear stop marker'
-requested_channel=$channel; requested_port=$port
+requested_channel=$channel; requested_port=$port; requested_ip=$ap_ip
 cleanup || die 'previous session needs cleanup'
 channel=$requested_channel; port=$requested_port
-printf '%s %s\n' "$channel" "$port" > "$s/request" || die 'cannot journal AP request'
+set_network "$requested_ip" || exit 1
+printf '%s %s %s\n' "$channel" "$port" "$ap_ip" > "$s/request" || die 'cannot journal AP request'
 report_exit() {
     [ -n "$2" ] || return 0
     # wait is only for a child of this shell which has already exited.

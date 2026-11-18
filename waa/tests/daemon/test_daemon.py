@@ -52,6 +52,8 @@ class Shim:
         self.wired_deadline = 0
         self.refuse = False
         self.hold = False
+        self.arm_delay = 0
+        self.arm_release_ms = None
         self.path.mkdir(mode=0o700)
         os.mkfifo(path / "ctl", 0o600)
         self.fd = os.open(path / "ctl", os.O_RDWR | os.O_NONBLOCK)
@@ -148,6 +150,9 @@ class Shim:
                 (self.listens if listen else self.lines).append(line)
                 while (self.hold_listen if listen else self.hold) and not self.stop.wait(0.02):
                     pass
+                if self.arm_delay and line.startswith("arm "):
+                    self.stop.wait(self.arm_delay)
+                    self.arm_release_ms = time.monotonic_ns() // 1000000
                 with self.lock:
                     self.cmd += 1
                     if listen:
@@ -983,13 +988,21 @@ class Trial(unittest.TestCase):
         self.shim.save()
         link.quiet(0.5)
         self.assertEqual(self.shim.lines, [])
-        self.shim.hold = True
+        # Delay at receipt of the FIFO command. The daemon allows eight
+        # seconds for the reply, then independently rechecks live AP facts.
+        self.shim.arm_delay = 6
         self.shim.registered = True
         self.shim.save()
         wait_for(lambda: self.shim.lines)
-        link.quiet(6)
-        self.shim.hold = False
-        link.expect(1, 2)
+        try:
+            link.expect(1, 15)
+        except phone.Fail as error:
+            self.fail(f"{error}\n{self.log()}")
+        self.assertIsNotNone(self.shim.arm_release_ms)
+        self.logged("pty_write_ms=")
+        row = next(row for row in self.log().splitlines() if "pty_write_ms=" in row)
+        written = int(dict(field.split("=", 1) for field in row.split()[1:])["pty_write_ms"])
+        self.assertGreaterEqual(written, self.shim.arm_release_ms)
 
     def test_live_facts_changed_at_ack(self):
         self.shim.hold = True

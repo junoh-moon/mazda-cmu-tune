@@ -1,0 +1,139 @@
+#!/bin/sh
+# The caller must be able to start SM immediately, even if flash is stalled.
+if [ "${1:-}" != --worker ]; then
+    ( trap '' HUP; exec /bin/sh "$0" --worker "$@" ) </dev/null >/dev/null 2>&1 &
+    exit 0
+fi
+shift
+HERE=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+. "$HERE/common.sh"
+trap '' HUP
+unset LD_PRELOAD LD_AUDIT
+validate_persist
+umask 077
+state=$persist/waa
+guard=$BASE/guard
+trial=${1:-}
+safe_file() {
+    [ -f "$1" ] && [ ! -L "$1" ] && [ "$(stat -c %u "$1")" = 0 ] || return 1
+    mode=$(stat -c %a "$1") && [ "$((0$mode & 022))" = 0 ]
+}
+private() { [ -d "$state" ] && [ ! -L "$state" ] && [ "$(stat -c '%u:%a' "$state")" = 0:700 ]; }
+refuse() {
+    msg="wireless configuration selected but the daemon was not started: $1"
+    if private && [ ! -L "$state/launch.log" ] &&
+       { [ ! -e "$state/launch.log" ] || safe_file "$state/launch.log"; }; then
+        if [ -f "$state/launch.log" ] && [ "$(wc -c < "$state/launch.log")" -ge 4096 ]; then
+            mv -f "$state/launch.log" "$state/launch.log.1" || exit 1
+        fi
+        echo "$msg" >> "$state/launch.log"
+    elif [ -d "$guard" ] && [ ! -L "$guard" ]; then
+        tmp=$(mktemp "$guard/.refusal.XXXXXX") && echo "$msg" > "$tmp" && mv -f "$tmp" "$guard/waa-launch-refusal"
+    fi
+    exit 1
+}
+private || refuse state_directory
+mkdir "$ROOT/tmp/mx5dr-waa-once" 2>/dev/null || refuse already_attempted
+case "$trial" in /tmp/mx5dr-trial-??????/sm.conf) ;; *) refuse trial_path;; esac
+suffix=${trial#/tmp/mx5dr-trial-}
+case "${suffix%/sm.conf}" in *[!a-zA-Z0-9]*) refuse trial_path;; esac
+boot_file=$ROOT/proc/sys/kernel/random/boot_id
+boot=$(cat "$boot_file") && valid_boot_id "$boot" || refuse boot_id
+policy() {
+    private || refuse state_directory
+    for name in bt-fail disable-next-start daemon.stop; do
+        [ ! -e "$state/$name" ] && [ ! -L "$state/$name" ] || refuse "$name"
+    done
+    for name in state lock launch.lock; do
+        [ ! -L "$state/$name" ] && { [ ! -e "$state/$name" ] || safe_file "$state/$name"; } || refuse "unsafe_$name"
+    done
+    for name in waa-last last-boot persist-state persist waa-prepare; do
+        safe_file "$guard/$name" || refuse "$name"
+    done
+    [ ! -L "$BASE" ] && [ ! -L "$guard" ] || refuse guard_directory
+    for file in "$guard/bt-fail" "$BASE/logs/bt-fail" "$BASE/pending"; do
+        [ ! -e "$file" ] && [ ! -L "$file" ] || refuse product_fence
+    done
+    if ! printf '%s\n' mx5dr-waa-v1 "boot_id=$boot" requested=yes committed=yes reason=ok "trial=$trial" |
+        cmp -s - "$guard/waa-last"; then
+        reason=$(sed -n '5s/^reason=//p' "$guard/waa-last")
+        [ "${#reason}" -le 64 ] || refuse receipt
+        case "$reason" in ''|*[!a-z0-9_:]*) refuse receipt;; esac
+        printf '%s\n' mx5dr-waa-v1 "boot_id=$boot" requested=yes committed=no "reason=$reason" trial=none |
+            cmp -s - "$guard/waa-last" && refuse "guard_$reason"
+        refuse receipt
+    fi
+    if [ -e "$guard/last-decision" ] || [ -L "$guard/last-decision" ]; then
+        safe_file "$guard/last-decision" || refuse last_decision
+        if awk -v line="boot_id=$boot" '$0==line{found=1} END{exit !found}' "$guard/last-decision"; then
+            refuse selection_superseded
+        fi
+    fi
+    cmp -s "$boot_file" "$guard/last-boot" || refuse last_boot
+    printf '%s\n' mx5dr-waa-prepare-v1 prepared=yes reason=ok | cmp -s - "$guard/waa-prepare" || refuse preparation
+    awk -v b="attempt_boot=$boot" -v t="attempt_trial=$trial" '
+        NR==1 && $0=="mx5dr-persist-state-v2"{ok++}
+        $0==b && NR==8{ok++} $0==t && NR==10{ok++} NR==14 && $0=="tripped=no"{ok++}
+        END{exit !(NR==14 && ok==4)}' "$guard/persist-state" || refuse attempt
+    [ ! -e "$BASE/logs/disable-next-start" ] && [ ! -L "$BASE/logs/disable-next-start" ] || refuse product_disabled
+}
+# Compare bytes: argv containing spaces, an extra argument, or a missing
+# final NUL cannot compare equal. Require one live instance of each OEM exe.
+argv_is() { printf '%s\000' "$@" | cmp -s - "$proc/cmdline"; }
+observe() {
+    sm=0; bds=0
+    for proc in "$ROOT"/proc/[0-9]*; do
+        IFS= read -r comm 2>/dev/null < "$proc/comm" || continue
+        case "$comm" in
+            sm)
+                [ "$(readlink "$proc/exe")" = /jci/sm/sm ] || refuse sm_executable
+                [ "$sm" = 0 ] && argv_is /jci/sm/sm -f "$trial" -e /tmp/smevents.txt || refuse sm_argv
+                sm=1;;
+            bds)
+                [ "$(readlink "$proc/exe")" = /jci/bds/bds ] || refuse bds_executable
+                [ "$bds" = 0 ] || refuse bds_multiple
+                for exe in /jci/bds/bds bds; do
+                    if argv_is "$exe" -interface dbus -configFilePath "$WAA_XML"; then bds=1; break; fi
+                    argv_is "$exe" -interface dbus && refuse bds_stock
+                    argv_is "$exe" -interface dbus -configFilePath "$BT_XML" && refuse bds_imu
+                    argv_is "$exe" -interface dbus -wcp && refuse bds_wcp
+                done
+                [ "$bds" = 1 ] || refuse bds_unknown;;
+        esac
+    done
+    [ "$sm:$bds" = 1:1 ]
+}
+policy
+# In owner captures BDS reaches STARTED 28-33 s after SM. Poll for 90 s.
+limit=90
+if [ -n "$ROOT" ]; then limit=${MX5DR_FIXTURE_LAUNCH_WAIT:-90}; fi
+elapsed=0
+while ! observe; do
+    [ "$elapsed" -lt "$limit" ] || refuse "wait_sm_${sm}_bds_${bds}"
+    sleep 2
+    elapsed=$((elapsed+2))
+done
+# stop_waa takes the same gate to publish its fence. The daemon closes fd 8
+# after acquiring its lifetime lock, covering the exec-to-storage_open gap.
+exec 8>>"$state/launch.lock"
+flock -n 8 || refuse stop_in_progress
+safe_file "$guard/lock" || refuse guard_lock
+exec 6<"$guard/lock"
+flock -n 6 || refuse guard_busy
+# status runs the guard's canonical manifest and persist-state parsers, plus
+# the same wireless payload verification used by waa-check at installation.
+status=$("$guard/mx5dr-guard" status) || refuse guard_status
+for field in verify=ok persist=enabled selected_this_boot=yes last_decision=none waa_state=ok waa_inputs=ok waa_this_boot=yes:ok; do
+    printf '%s\n' "$status" | awk -v field="$field" '$0==field{n++} END{exit !(n==1)}' || refuse "${field%%=*}"
+done
+imu=$(printf '%s\n' "$status" | awk -F= '$1=="bt_this_boot"{print $2}')
+case "$imu" in no:off) [ -e "$BASE/bt-off" ] || refuse imu_enabled;;
+    no:not_installed) ;; *) refuse imu_decision;; esac
+[ -x "$BASE/waa/waa-daemon" ] && [ -x "$BASE/waa/ap/ap.sh" ] || refuse payload_mode
+observe || refuse process_exited
+if [ -e "$state/lock" ]; then
+    ( exec 7<"$state/lock"; flock -n 7 ) || refuse daemon_busy
+fi
+policy
+export WAA_STATE="$ROOT/data_persist/waa" WAA_BDS_XML="$WAA_XML" WAA_AP="$ROOT/data_persist/mx5-aa-dr/waa/ap/ap.sh" WAA_LAUNCH_GATE=8
+exec "$BASE/waa/waa-daemon"

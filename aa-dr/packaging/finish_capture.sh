@@ -22,6 +22,9 @@ if [ -e "$BASE/logs/capture.done" ] || [ -L "$BASE/logs/capture.done" ]; then
 fi
 [ -d "$BASE/logs/capture.stop" ] || mkdir "$BASE/logs/capture.stop" || fail 'Cannot request capture freeze'
 sh "$HERE/stop_collector.sh" || fail 'Cannot request collector stop'
+if [ -e "$persist/waa" ] || [ -L "$persist/waa" ] || [ -d "$BASE/waa" ]; then
+    sh "$HERE/stop_waa.sh" || fail 'Incomplete capture: wireless stop unconfirmed; retain all logs'
+fi
 # Fixture-only shortened deadlines make rejection tests fast; target always 15s.
 limit=15
 if [ -n "$ROOT" ]; then

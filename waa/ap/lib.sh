@@ -86,6 +86,10 @@ remove_rules() {
         elif [ "$?" != 1 ]; then
             error "could not check $rule during cleanup"; return 1
         fi
+        if "${rule}_rule" -C 2>/dev/null; then
+            error "$rule rule still present"; return 1
+        elif [ "$?" != 1 ]; then error "cannot verify removal of $rule rule"; return 1
+        fi
         rm "$s/$rule.owned" || return 1
     done
 }

@@ -1,0 +1,179 @@
+"""Stock ash process and receipt predicates, inside a disposable PRoot."""
+import hashlib
+import os
+from pathlib import Path
+import shutil
+import sys
+import tempfile
+import unittest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'gates'))
+import emu
+
+PACK = emu.REPO / 'packaging'
+TRIAL = '/tmp/mx5dr-trial-Ab123z/sm.conf'
+XML = '/data_persist/mx5-aa-dr/waa/BdsConfiguration.xml'
+BOOT = 'a1234567-0123-4321-aaaa-bbbbbbbbbbbb'
+
+
+class Handoff(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.temp = tempfile.TemporaryDirectory()
+        from unittest.mock import patch
+        with patch.dict(os.environ, MX5DR_GATE_WORK=cls.temp.name):
+            try:
+                stock, proot, qemu, _ = emu.environment()
+            except SystemExit as error:
+                if error.code == emu.SKIP:
+                    raise unittest.SkipTest('Stock ARM replica inputs unavailable')
+                raise
+        cls.r = emu.Replica(Path(cls.temp.name), 'handoff', stock, proot, qemu)
+        cls.r.build(PACK)
+        cls.addClassCleanup(cls.temp.cleanup)
+        cls.addClassCleanup(cls.r.log.close)
+
+    def setUp(self):
+        self.state = self.r.base.parent / 'waa'
+        self.guard = self.r.base / 'guard'
+        for path in (self.state, self.r.base, self.r.root / 'tmp/mx5dr-waa-once',
+                     self.r.root / 'proc/266', self.r.root / 'proc/311'):
+            if path.is_dir():
+                shutil.rmtree(path)
+        self.state.mkdir(mode=0o700)
+        self.guard.mkdir(parents=True)
+        for name in ('ap/ap.sh', 'waa-daemon'):
+            path = self.r.base / 'waa' / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text('#!/bin/sh\necho started > /tmp/launched\n')
+            path.chmod(0o700)
+        (self.r.root / 'tmp/launched').unlink(missing_ok=True)
+        (self.r.root / 'proc/sys/kernel/random/boot_id').write_text(BOOT + '\n')
+        self.receipt = self.guard / 'waa-last'
+        self.receipt.write_text(f'mx5dr-waa-v1\nboot_id={BOOT}\nrequested=yes\ncommitted=yes\nreason=ok\ntrial={TRIAL}\n')
+        (self.guard / 'last-boot').write_text(BOOT + '\n')
+        (self.guard / 'lock').touch()
+        (self.guard / 'persist').touch()
+        (self.guard / 'waa-prepare').write_text('mx5dr-waa-prepare-v1\nprepared=yes\nreason=ok\n')
+        (self.guard / 'persist-state').write_text(
+            'mx5dr-persist-state-v2\n' + 'unused\n' * 6 + f'attempt_boot={BOOT}\nattempt_reports=fixture\n'
+            + f'attempt_trial={TRIAL}\nconfirmed_boot=none\nprevious=none\nhealthy_previous=no\ntripped=no\n')
+        guard = self.guard / 'mx5dr-guard'
+        guard.write_text("#!/bin/sh\n[ \"$1\" != waa-cancel ] || { echo waa_cancel=absent; exit; }\n[ \"$1\" = status ] && printf '%s\\n' verify=ok persist=enabled "
+                         "selected_this_boot=yes last_decision=none waa_state=ok waa_inputs=ok waa_this_boot=yes:ok "
+                         "bt_this_boot=no:not_installed\n")
+        for file in self.guard.iterdir():
+            file.chmod(0o600)
+        guard.chmod(0o700)
+        self.argv(266, '/jci/sm/sm', '-f', TRIAL, '-e', '/tmp/smevents.txt')
+        self.argv(311, '/jci/bds/bds', '-interface', 'dbus', '-configFilePath', XML)
+
+    def argv(self, pid, *args):
+        proc = self.r.root / 'proc' / str(pid)
+        proc.mkdir(exist_ok=True)
+        (proc / 'exe').unlink(missing_ok=True)
+        (proc / 'exe').symlink_to(args[0])
+        (proc / 'comm').write_text(Path(args[0]).name + '\n')
+        (proc / 'cmdline').write_bytes(b'\0'.join(arg.encode() for arg in args) + b'\0')
+
+    def run_launch(self):
+        # Use the worker entry to bound the negative test and join it in this guest.
+        return self.r.sh('sh /tmp/mnt/sda1/start_waa.sh --worker ' + TRIAL, 'handoff')[0]
+
+    def test_stop_waits_for_daemon_lock(self):
+        script = """state=/data_persist/waa
+( exec 7>>"$state/lock"; flock 7 || exit; touch /tmp/ready
+  while [ ! -f "$state/daemon.stop" ]; do sleep 1; done
+  sleep 1; echo frozen > "$state/daemon.log" ) &
+child=$!
+while [ ! -f /tmp/ready ]; do sleep 1; done
+sh /tmp/mnt/sda1/stop_waa.sh
+rc=$?
+cat "$state/daemon.log"
+kill "$child" 2>/dev/null || :
+wait "$child" || :
+exit "$rc"
+"""
+        rc, screen = self.r.sh(script, 'freeze')
+        self.assertEqual(rc, 0, screen)
+        self.assertIn('waa_stop=stopped', screen)
+        self.assertIn('frozen', screen)
+
+    def test_positive(self):
+        self.run_launch()
+        log = self.state / 'launch.log'
+        self.assertTrue((self.r.root / 'tmp/launched').exists(), log.read_text() if log.exists() else '')
+
+    def test_base_autostart_bytes(self):
+        rc, out = self.r.sh('awk -v action=add -f /tmp/mnt/sda1/edit_autostart.awk '
+                             '/usr/bin/autostart > /tmp/base-script', 'base editor')
+        self.assertEqual(rc, 0, out)
+        # Golden digest of the same OEM input and editor at 987dcab.
+        self.assertEqual(hashlib.sha256((self.r.root / 'tmp/base-script').read_bytes()).hexdigest(),
+                         'abffaa6ff43b480e8a7fd2aa6e5cb6e3faddbf291f8c2f1859dceb84a33c420a')
+
+    def test_once_and_timeout(self):
+        self.run_launch()
+        (self.r.root / 'tmp/launched').unlink()
+        self.run_launch()
+        self.assertFalse((self.r.root / 'tmp/launched').exists())
+        self.assertIn('already_attempted', (self.state / 'launch.log').read_text())
+        self.setUp()
+        shutil.rmtree(self.r.root / 'proc/266')
+        shutil.rmtree(self.r.root / 'proc/311')
+        sleeper = self.r.root / 'test-bin/sleep'
+        sleeper.write_text('#!/bin/sh\nexit 0\n')
+        sleeper.chmod(0o700)
+        self.addCleanup(sleeper.unlink)
+        self.run_launch()
+        self.assertIn('wait_sm_0_bds_0', (self.state / 'launch.log').read_text())
+
+    def test_refusals(self):
+        checks = {
+            'missing': lambda: self.receipt.unlink(),
+            'negative': lambda: self.receipt.write_text(self.receipt.read_text().replace('committed=yes', 'committed=no')),
+            'extended': lambda: self.receipt.write_bytes(self.receipt.read_bytes() + b'\n'),
+            'boot': lambda: self.receipt.write_text(self.receipt.read_text().replace(BOOT, BOOT[::-1])),
+            'last-boot': lambda: (self.guard / 'last-boot').write_text(BOOT[::-1] + '\n'),
+            'attempt': lambda: (self.guard / 'persist-state').write_text('attempt_trial=none\n'),
+            'stale': lambda: self.receipt.write_text(self.receipt.read_text().replace(TRIAL, TRIAL.replace('123','456'))),
+            'sm': lambda: self.argv(266, '/jci/sm/sm', '-f', '/jci/sm/sm.conf'),
+            'sm-exe': lambda: (self.r.root / 'proc/266/exe').unlink(),
+            'bds-extra': lambda: self.argv(311, '/jci/bds/bds', '-interface', 'dbus', '-configFilePath', XML, '-configFilePath', XML),
+            'missing-nul': lambda: (self.r.root / 'proc/311/cmdline').write_bytes(
+                (self.r.root / 'proc/311/cmdline').read_bytes()[:-1]),
+            'superseded': lambda: (self.guard / 'last-decision').write_text('boot_id=' + BOOT + '\n'),
+            'stock': lambda: self.argv(311, '/jci/bds/bds', '-interface', 'dbus'),
+            'wcp': lambda: self.argv(311, '/jci/bds/bds', '-interface', 'dbus', '-wcp'),
+            'imu': lambda: self.argv(311, '/jci/bds/bds', '-interface', 'dbus', '-configFilePath', XML.replace('/waa/', '/bt/')),
+            'unknown': lambda: self.argv(311, '/jci/bds/bds', '-interface dbus', '-configFilePath', XML),
+            'payload': lambda: (self.guard / 'mx5dr-guard').write_text('#!/bin/sh\nexit 1\n'),
+            'late-stop': lambda: (self.guard / 'mx5dr-guard').write_text(
+                (self.guard / 'mx5dr-guard').read_text() + 'touch /data_persist/waa/daemon.stop\n'),
+            'receipt-mode': lambda: self.receipt.chmod(0o666),
+            'not-executable': lambda: (self.r.base / 'waa/waa-daemon').chmod(0o600),
+            'special-mode': lambda: self.state.chmod(0o1700),
+            'missing-state': lambda: self.state.rmdir(),
+            'linked-lock': lambda: (self.state / 'lock').symlink_to('/dev/null'),
+            'state-mode': lambda: self.state.chmod(0o755),
+        }
+        for marker in ('daemon.stop', 'disable-next-start', 'bt-fail'):
+            checks[marker] = lambda m=marker: (self.state / m).touch()
+        for name, change in checks.items():
+            with self.subTest(case=name):
+                self.setUp()
+                change()
+                self.run_launch()
+                self.assertFalse((self.r.root / 'tmp/launched').exists())
+                log = self.state / 'launch.log' if name not in ('state-mode', 'special-mode', 'missing-state') else self.guard / 'waa-launch-refusal'
+                self.assertTrue(log.is_file(), name)
+                reasons = {'stock': 'bds_stock', 'imu': 'bds_imu', 'wcp': 'bds_wcp',
+                           'unknown': 'bds_unknown', 'late-stop': 'daemon.stop',
+                           'extended': 'receipt', 'stale': 'receipt', 'sm': 'sm_argv'}
+                if name in reasons:
+                    self.assertTrue(log.read_text().endswith(': ' + reasons[name] + '\n'), log.read_text())
+                self.assertEqual(log.read_text().count('wireless configuration selected but the daemon was not started: '), 1)
+
+
+if __name__ == '__main__':
+    unittest.main()

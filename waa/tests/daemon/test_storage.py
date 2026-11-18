@@ -49,6 +49,20 @@ class Storage(unittest.TestCase):
         self.run_fixture("rotate", "next-boot")
         self.assertEqual(older.read_bytes(), new)
 
+    def test_only_the_exported_closed_segment_can_be_reclaimed(self):
+        old = self.root / 'daemon.log.1'
+        old.write_bytes(b'sealed first drive')
+        active = self.root / 'daemon.log'
+        active.write_bytes(b'still active')
+        for payload, survives in ((b'different', True), (old.read_bytes(), False)):
+            digest = hashlib.sha256(payload).hexdigest()
+            (self.root / 'export.verified').write_text(
+                'mx5dr-wireless-export-v1\nmx5dr-logs-test.tar\n' + 'a' * 64 + '\n'
+                + digest + '  daemon.log.1\n')
+            self.run_fixture('reclaim')
+            self.assertEqual(old.exists(), survives)
+        self.assertEqual(active.read_bytes(), b'still active')
+
     def test_upgrade_keeps_both_legacy_logs_and_their_unused_capacity(self):
         old, active = self.root / "daemon.log.1", self.root / "daemon.log"
         old.write_bytes(b"a" * 32768)

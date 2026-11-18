@@ -1,0 +1,85 @@
+#!/bin/sh
+# Serialize with the launcher's last admission check, then join the daemon's
+# lifetime flock. Its recovery children inherit that lock until they exit.
+HERE=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+. "$HERE/common.sh"
+validate_persist
+umask 077
+state=$persist/waa
+run=$ROOT/var/run/waa-ap
+timeout_result() { echo "waa_stop=timeout alive=$1"; exit 1; }
+if [ ! -e "$state" ] && [ ! -L "$state" ]; then
+    [ ! -e "$run" ] && [ ! -e "$BASE/waa" ] || timeout_result state_missing
+    echo waa_stop=not_running
+    exit 0
+fi
+[ ! -L "$state" ] && [ "$(stat -c '%u:%a' "$state")" = "$(id -u):700" ] && [ -d "$state" ] ||
+    timeout_result unsafe_state
+for name in daemon.stop lock launch.lock; do
+    [ ! -L "$state/$name" ] && { [ ! -e "$state/$name" ] || [ -f "$state/$name" ]; } || timeout_result "unsafe_$name"
+done
+case "$#:${1:-}" in
+    0:) [ -n "$ROOT" ] || lock_mounts;;
+    1:--menu-locked) ;; # export_logs already holds the mount/menu flock
+    *) timeout_result arguments;;
+esac
+limit=120
+[ -z "$ROOT" ] || limit=${MX5DR_FIXTURE_STOP_WAIT:-120}
+elapsed=0
+wait_lock() {
+    while ! flock -n "$1"; do
+        result=stopped
+        [ "$elapsed" -lt "$limit" ] || timeout_result "$2"
+        sleep 1; elapsed=$((elapsed+1))
+    done
+}
+result=not_running
+exec 8>>"$state/launch.lock"
+wait_lock 8 launcher
+exec 7>>"$state/lock"
+flock -n 7 || result=stopped
+touch "$state/daemon.stop" || timeout_result fence
+sync || timeout_result fence_sync
+cancel_ok=yes
+waa_guard_exec
+if [ -n "$waa_guard" ]; then
+    answer=$(MX5DR_GUARD_ROOT=$ROOT "$waa_guard" waa-cancel) || cancel_ok=no
+    case "$answer" in waa_cancel=absent|waa_cancel=revoked) ;; *) cancel_ok=no;; esac
+elif [ -e "$BASE/guard/waa-arm" ] || [ -L "$BASE/guard/waa-arm" ]; then
+    cancel_ok=no
+fi
+[ ! -e "$BASE/guard/waa-arm" ] && [ ! -L "$BASE/guard/waa-arm" ] || cancel_ok=no
+wait_lock 7 daemon
+if [ -e "$run" ] || [ -L "$run" ]; then
+    [ -d "$run" ] && [ ! -L "$run" ] || timeout_result unsafe_ap_state
+    ap=$BASE/waa/ap/ap.sh
+    # down takes the AP control/session locks and unwinds only what the AP
+    # journal identifies as ours. Never infer release from ready=no.
+    [ ! -L "$BASE" ] && [ ! -L "$BASE/waa" ] && [ ! -L "$BASE/waa/ap" ] &&
+        [ -x "$ap" ] || timeout_result ap_helper
+    manifest=$BASE/waa/payload.sha256
+    [ -f "$manifest" ] && [ ! -L "$manifest" ] || timeout_result ap_manifest
+    for member in ap/ap.sh ap/lib.sh; do
+        file=$BASE/waa/$member
+        [ -f "$file" ] && [ ! -L "$file" ] || timeout_result ap_helper
+        want=$(awk -v n="$member" 'substr($0,65)=="  " n{print substr($0,1,64)}' "$manifest")
+        have=$(hash "$file") && [ "$have" = "$want" ] || timeout_result ap_manifest
+    done
+    busybox timeout -t 45 -s KILL "$ap" down || timeout_result ap_cleanup
+    for name in request ready hostapd.child dhcp.child address.owned tcp.owned dhcp.owned; do
+        [ ! -e "$run/$name" ] && [ ! -L "$run/$name" ] || timeout_result "ap_$name"
+    done
+fi
+# A damaged AP journal can lose a child PID. Its exact private config
+# argument still distinguishes the child from a factory networking process.
+for proc in "$ROOT"/proc/[0-9]*; do
+    [ -r "$proc/comm" ] && IFS= read -r comm < "$proc/comm" || continue
+    case "$comm" in hostapd) conf=hostapd;; udhcpd) conf=dhcp;; *) continue;; esac
+    if ! args=$(tr '\000' '\n' < "$proc/cmdline"); then
+        [ ! -d "$proc" ] || timeout_result "${comm}_identity"
+    elif printf '%s\n' "$args" | awk -v arg="/var/run/waa-ap/$conf.conf" '$0==arg{seen=1} END{exit !seen}'; then
+        timeout_result "$comm"
+    fi
+done
+[ "$cancel_ok" = yes ] || timeout_result guard_authorization_unconfirmed
+echo "waa_stop=$result"

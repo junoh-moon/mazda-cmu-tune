@@ -11,7 +11,7 @@ skip() { echo "SKIP daemon ARM: $*"; exit 77; }
 [ -x "$cc" ] && [ -x "$qemu" ] && [ -e "$root/usr/lib/libdbus-1.so.3" ] && [ -e "$root/lib/libc.so.6" ] || skip 'missing toolchain, qemu or stock rootfs'
 sysroot=$("$cc" -print-sysroot)
 [ -f "$sysroot/usr/include/dbus-1.0/dbus/dbus.h" ] || skip 'missing target libdbus headers'
-make build/arm/waa-daemon build/fake_bca build/test_guard ARM_CC="$cc" ARM_SYSROOT="$sysroot"
+make build/arm/waa-daemon build/arm/radio-fixture.so build/fake_bca build/test_guard ARM_CC="$cc" ARM_SYSROOT="$sysroot"
 exe=$PWD/build/arm/waa-daemon
 newest=$("$tc/bin/arm-cortexa9_neon-linux-gnueabi-readelf" -sW "$exe" | sed -n 's/.*@GLIBC_\([0-9.]*\).*/\1/p' | sort -V | tail -1)
 case $newest in 2.[0-9]|2.[0-9].*|2.10|2.11) ;; *) echo "FAIL glibc $newest"; exit 1;; esac

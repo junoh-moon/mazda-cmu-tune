@@ -94,8 +94,13 @@ elif name == "hostapd":
         while True:
             msg, peer = s.recvfrom(64)
             if msg == b"STATUS":
+                stations = (
+                    (d / "stations").read_text().strip()
+                    if (d / "stations").exists()
+                    else "0"
+                )
                 s.sendto(
-                    b"state=ENABLED\nfreq=2437\nchannel=6\nbssid[0]=02:10:20:30:40:50\n",
+                    f"num_sta[0]={stations}\nstate=ENABLED\nfreq=2437\nchannel=6\nbssid[0]=02:10:20:30:40:50\n".encode(),
                     peer,
                 )
 elif name == "udhcpd":

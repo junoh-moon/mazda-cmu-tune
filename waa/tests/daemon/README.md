@@ -1,0 +1,24 @@
+# Daemon regression gates
+
+Run `make -C waa -j2 test` for the host gates and `waa/tests/daemon/run_arm.sh` for the production ARM executable on the stock rootfs. The integration test needs dbus-daemon and system Python with python3-dbus and PyGObject for its NMS peer. The cold-boot and pre-active deadline cases each use 60 seconds of wall time. To reproduce just the cold boot after building, use:
+
+```sh
+WAA_TESTS=Trial.test_cold_boot python3 waa/tests/daemon/test_daemon.py "$PWD/waa/build/waa-daemon"
+```
+
+Both suites create a private bus, FIFO, shim state files, TCP sockets and real PTYs. The radio test exercises the daemon's own `/proc/self/exe` selection and `--ap-guard` dispatch. Its shell fixture prefixes that invocation with a loader for the unprivileged kernel substitutes. ARM also needs the explicit qemu interpreter on hosts without binfmt registration. Hello, WIFI_GetMode, error replies, the unique sender and mode checks use the product libdbus path. Test radio commands and a temporary UDP table model the hardware. The narrow `test_guard.py` gate tests missing STATUS replies and owner/filter mutations separately.
+
+## Negative controls
+
+| Removing this behavior | Regression that detects it |
+| --- | --- |
+| Live BSSID recheck after listener acknowledgement (M2b) | `test_live_facts_changed_at_ack` leaves the ready marker intact and changes only the reported BSSID. |
+| Query observation's 5 s reserve (M5b) | `test_query_deadline_pending_ack` releases the ack after the query budget expires but before the signal budget expires. The wire must stay quiet and the late arm must end. |
+| Reset failures on CONNECTED (M7) | `test_active_resets_and_quiet_link_stays_serviced` first incurs a counted drop and then inspects the persisted counter during a good session. |
+| Count PTY drop after phone data (M8) | `test_refused_probe_and_drop` requires a non-counting refusal and probe followed by a counted drop after InfoRequest. |
+| The 60 s pre-active deadline (M12) | `test_pre_active_limit` answers the first frame, avoiding the shorter silent-phone timeout, and never opens TCP. |
+| Distinguish a queued offer from a delivered PTY frame | `test_blocked_first_write` pauses the slave's output before admission and ends the receiver before the master drains it. |
+| Retain and service a live PTY after local release | The quiet-link and release-wait tests close the fixture's extra slave, check silence and push more bytes than fit in the kernel queue. |
+| Real shim admission | `test_readiness_and_slow_arm` holds cleanup and registration independently and delays the ack by 6 s. `test_shim_process_changed` replaces the generation. |
+
+For 30 s host strace windows including a complete dial through both live AP checks, run `python3 waa/tests/daemon/measure.py /private/output "$PWD/waa/build/waa-daemon"`. The script counts successful process creations and execs. The poll/sleep/wait column uses the reviewer's syscall-counting convention. It includes nonblocking calls and is an upper-bound proxy for blocking wakeups. The Python worker in the daemon-only idle fixture has its own 30 ms timer. Exclude that fixture PID when reading the daemon column.

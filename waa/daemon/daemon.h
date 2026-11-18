@@ -1,16 +1,16 @@
 #ifndef WAA_DAEMON_H
 #define WAA_DAEMON_H
+#include "wpp_pty.h"
 #include <dbus/dbus.h>
 #include <stdint.h>
 #include <sys/types.h>
-#include "wpp_pty.h"
 
 #define RECEIVER_PORT 5288
 #define FAILURE_LIMIT 3
 
 struct record {
     char boot[40], reason[80];
-    unsigned failures, stopped;
+    unsigned failures, stopped, signal_seen;
     long pid;
     unsigned long long born;
 };
@@ -18,7 +18,8 @@ struct record {
 struct receiver {
     unsigned long seq, cmd_seq, ended;
     char gen[64], state[16], pin[16], serial[64], last_end[64], detail[16], reply[80];
-    int wired, teardown;
+    int wired, teardown, ready;
+    char cleanup[16];
 };
 
 const char *setting(const char *name, const char *fallback);
@@ -27,6 +28,8 @@ int read_text(const char *path, char *buf, size_t cap);
 int storage_open(struct record *r);
 int save_record(const struct record *r);
 int credentials(char ssid[33], char key[64]);
+int mark_bds_restart(const struct record *r);
+void resource_sample(const char *transport, int begin);
 int bds_find(struct record *r);
 int bds_same(const struct record *r);
 int shim_state(struct receiver *s);

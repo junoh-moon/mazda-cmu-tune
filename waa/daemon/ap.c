@@ -149,6 +149,12 @@ int ap_start(void)
     int f[2];
     if (pipe2(f, O_CLOEXEC | O_NONBLOCK))
         return -1;
+    /* A guard can yield just before its last diagnostic pipe reaches EOF. */
+    if (logs >= 0) {
+        ap_logs();
+        if (logs >= 0)
+            close(logs);
+    }
     worker = launch("up", f[1]);
     close(f[1]);
     logs = f[0];

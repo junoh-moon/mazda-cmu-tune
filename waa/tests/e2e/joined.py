@@ -224,10 +224,10 @@ class Actor(wpp.AppPhone):
         require(armed, "missing real shim arm-ok")
         written = int(r.logged(r"pty_write_ms=(\d+)", self.dm)[1])
         check_order(int(armed[1]), written, received)
-        # Only the generation's first arm reaches the receiver (shim: one listener IPC per ip:port);
-        # later arms are answered locally, so require that the listener was requested at some point.
-        if not re.search(r"IPaddress=127.0.0.1, Port no=5288,|Not restarting the TCP server", r.text("service")):
-            raise RuntimeError("no listener for 127.0.0.1:5288 was ever requested")
+        # Each scenario starts a fresh BLM and keeps its listener throughout.
+        updates = re.findall(r"^IPC update-info ip=(\S+) port=(\d+)", r.text("blm"), re.M)
+        require(updates == [("127.0.0.1", "5288")], f"expected one listener update, saw {updates}")
+        self.arm_gen = st["gen"]
         config = (r.radio / "ap/hostapd.conf").read_text().splitlines()
         ap = dict(line.split("=", 1) for line in config)
         wpp.handshake(self, dict(ssid=ap["ssid"], key=ap["wpa_passphrase"], bssid="02:10:20:30:40:50"))
@@ -317,7 +317,9 @@ def exercise(r, args, product, scenario):
         r.wait_state(lambda s: s["ready"] == "1", "cleanup confirmed")
         actor.quiet(0.5)
         actor.close()
-        Actor(r).session()
+        second = Actor(r)
+        second.session()
+        require(second.arm_gen == actor.arm_gen, "BLM generation changed between E2 sessions")
     if scenario == "E3":
         require(actor.link.received == [9, 1, 3], "unexpected held-link frame sequence")
         require(r.logs_only().count("hold_write_ms=") == 1 and "offer_after_hold_ms=" in r.logs_only(),

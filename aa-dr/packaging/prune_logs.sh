@@ -22,6 +22,7 @@ case "$archive" in /*.tar|/*.tar.gz) ;; *) fail 'Archive must be an absolute .ta
 regular "$archive"
 regular "$archive.sha256"
 validate_persist
+if [ -z "$ROOT" ] && { [ -e "$persist/waa" ] || [ -L "$persist/waa" ]; }; then lock_mounts; fi
 logs=$BASE/logs
 [ -d "$BASE" ] && [ ! -L "$BASE" ] && [ -d "$logs" ] && [ ! -L "$logs" ] ||
     fail 'Missing or symlink log directory; nothing deleted'
@@ -50,6 +51,12 @@ sync
 want=$(awk 'NR==1{print $1}' "$archive.sha256")
 have=$(hash "$archive") || fail 'Cannot re-read the archive; nothing deleted'
 [ -n "$want" ] && [ "$have" = "$want" ] || fail 'Archive checksum does not match; nothing deleted'
+
+if [ -e "$persist/waa" ] || [ -L "$persist/waa" ]; then
+    . "$HERE/waa_export.sh"
+    [ -f "$persist/waa/daemon.stop" ] && [ ! -L "$persist/waa/daemon.stop" ] &&
+        waa_verified "$archive" || fail 'Wireless export no longer matches; nothing deleted'
+fi
 
 # 3. Each journal is in the archive with its current size.
 case "$archive" in

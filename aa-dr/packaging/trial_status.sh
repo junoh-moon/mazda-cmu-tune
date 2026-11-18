@@ -330,9 +330,13 @@ for bt_proc in "$ROOT"/proc/[0-9]*; do
         bds\ *|*/bds\ *) ;;
         *) continue;;
     esac
+    # with_config = the phone IMU XML; wireless = the waa XML; stock = the
+    # stock arguments exactly; unknown = anything else.
     case "$bt_cmd" in
         *' -configFilePath /data_persist/mx5-aa-dr/bt/BdsConfiguration.xml '*) bds_args=with_config; break;;
-        *) bds_args=stock; break;;
+        *' -configFilePath /data_persist/mx5-aa-dr/waa/BdsConfiguration.xml '*) bds_args=wireless; break;;
+        *' -interface dbus '|*' -interface dbus -wcp ') bds_args=stock; break;;
+        *) bds_args=unknown; break;;
     esac
 done
 echo "bt_fail=$bt_fail bt_config=$bt_config bds_args=$bds_args"
@@ -356,13 +360,15 @@ if [ -e "$waa_record" ] || [ -L "$waa_record" ]; then
 fi
 waa_inputs=unavailable
 waa_arm=unavailable
+waa_state=unavailable
 waa_this_boot=unavailable
 if [ -n "${guard_status:-}" ]; then
     waa_inputs=$(guard_status_value waa_inputs); waa_inputs=${waa_inputs:-unavailable}
     waa_arm=$(guard_status_value waa_arm); waa_arm=${waa_arm:-unavailable}
+    waa_state=$(guard_status_value waa_state); waa_state=${waa_state:-unavailable}
     waa_this_boot=$(guard_status_value waa_this_boot); waa_this_boot=${waa_this_boot:-unavailable}
 fi
-echo "waa_prepared=$waa_prepared waa_reason=$waa_reason waa_inputs=$waa_inputs waa_arm=$waa_arm waa_this_boot=$waa_this_boot"
+echo "waa_prepared=$waa_prepared waa_reason=$waa_reason waa_inputs=$waa_inputs waa_arm=$waa_arm waa_state=$waa_state waa_this_boot=$waa_this_boot"
 # Experimental features switched ON for the next CMU start (menus 11, 12):
 # only for a finished installation; the garage carry also needs the heading
 # (g3-off absent), the phone channel its configuration copy.

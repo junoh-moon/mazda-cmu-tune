@@ -35,6 +35,10 @@ done
 [ -z "$ROOT" ] || [ "$ALLOW_REMOUNT" = 0 ] || fail 'No remounts permitted for fixtures'
 POLICY=one-boot
 if [ "$MODE" = BETA ] && [ "$FORCE_ONE_BOOT" = 0 ]; then POLICY=persistent; fi
+# Any menu 1 first withdraws a pending wireless AA authorization, before any
+# check that can end it early: a failed menu 1 never leaves one behind.
+validate_persist
+waa_disarm || fail 'Cannot revoke the pending wireless AA authorization; nothing else changed'
 if [ "$MODE" != OFF ]; then prepare_arm_boot; fi
 # Published bundles carry a full manifest; developer bundles still use the
 # mandatory per-binary hashes below. Do not require a separate user command.
@@ -125,10 +129,19 @@ payload_bytes=0
 for name in libmx5dr.so libmx5dr-vimtap.so libmx5dr-ldstap.so mx5dr-collector mx5dr-guard mx5dr-sha256; do
     payload_bytes=$((payload_bytes + $(wc -c < "$HERE/$name")))
 done
+# The optional payload never raises the threshold of the base install: when
+# only its share is missing, aa-dr installs without it.
 if [ "$WAA" = 1 ]; then
+    waa_bytes=0
     for name in libwaa-jciaapa.so waa-daemon ap/ap.sh ap/lib.sh; do
-        payload_bytes=$((payload_bytes + $(wc -c < "$HERE/waa/$name")))
+        waa_bytes=$((waa_bytes + $(wc -c < "$HERE/waa/$name")))
     done
+    if (require_trial_space "$((payload_bytes + waa_bytes))") > /dev/null 2>&1; then
+        payload_bytes=$((payload_bytes + waa_bytes))
+    else
+        WAA=0
+        WAA_REASON=no_space
+    fi
 fi
 require_trial_space "$payload_bytes"
 prepare_collector_storage
@@ -187,9 +200,9 @@ if [ "$POLICY" = persistent ]; then
         fi
     fi
 fi
-# No old arm or persistent enablement may survive a partial replacement, and
-# no wireless AA authorization survives any menu 1 (only waa_arm.sh makes one).
-rm -f "$BASE/guard/arm" "$BASE/guard/persist" "$BASE/guard/waa-arm"
+# No old arm or persistent enablement may survive a partial replacement (the
+# wireless AA authorization was withdrawn at the start).
+rm -f "$BASE/guard/arm" "$BASE/guard/persist"
 clear_capture_markers
 # Menu 1 returns every owner switch to the v1.0 default: the stable features
 # on (vimchan-off, g3-off and acc-cap-off cleared; the removed diagnostic
@@ -336,8 +349,24 @@ mv -f "$BASE/guard/wcp.source.sha256.new.$$" "$BASE/guard/wcp.source.sha256"
 # Optional wireless AA: published with the templates it was built from, or
 # removed with any earlier copy. menu 2 reads guard/waa-prepare.
 if [ "$WAA" = 1 ] && ! publish_waa; then WAA=0; WAA_REASON=publish_failed; fi
+if [ "$WAA" = 1 ] && ! provision_waa_state; then WAA=0; WAA_REASON=state_failed; fi
+# The guard's own predicate decides whether the candidate is usable; menu 2
+# never says prepared for a candidate the guard would refuse.
+WAA_CHECK=ok
 if [ "$WAA" = 1 ]; then
-    record_waa yes ok || fail 'Cannot record the wireless AA preparation'
+    waa_guard_exec
+    if [ -z "$waa_guard" ] && [ -n "$ROOT" ]; then WAA_CHECK=unverified   # fixture without a host guard
+    else
+        waa_inputs=$( [ -n "$waa_guard" ] && MX5DR_GUARD_ROOT=$ROOT "$waa_guard" waa-check 2>/dev/null ) || :
+        case "$waa_inputs" in
+            waa_inputs=ok) ;;
+            waa_inputs=*) WAA=0; WAA_REASON=guard_$(printf '%s' "${waa_inputs#waa_inputs=}" | tr -c 'a-z_' '_' | cut -c1-32);;
+            *) WAA=0; WAA_REASON=guard_unavailable;;
+        esac
+    fi
+fi
+if [ "$WAA" = 1 ]; then
+    record_waa yes "$WAA_CHECK" || fail 'Cannot record the wireless AA preparation'
     echo 'Wireless AA (optional) prepared, not authorized: nothing changes until a separate wireless trial authorization.'
 else
     remove_waa 1 || fail 'Cannot remove the old wireless AA files'

@@ -84,7 +84,11 @@ child() {
     reason runtime_disabled
     [ "$runtime_stop" = no ] || fail 'The runtime asked to stop; use menu 3, then menu 1'
     case "$verify" in
-        ok) final 0 result=done;;
+        ok) # Registering also withdraws a pending wireless AA authorization,
+            # even when nothing else changes (through the guard, checked).
+            reason waa_revoke
+            waa_disarm || fail 'Cannot revoke the pending wireless AA authorization'
+            final 0 result=done;;
         baseline_edited:*|binding_changed:*) ;;
         runtime_disabled_pending) reason runtime_disabled; fail 'The runtime asked to stop; use menu 3, then menu 1';;
         baseline_has_token:*) reason baseline_has_token; fail "${verify#*:} carries a product preload; use menu 4, then 1";;
@@ -174,9 +178,8 @@ child() {
     stage publish
     # Optional wireless AA: the candidate and a pending authorization are bound
     # to the old normal template. Invalidate both (menu 1 prepares it again);
-    # the authorization goes first and durably.
-    rm -f "$BASE/guard/waa-arm"
-    sync
+    # the authorization goes first and durably (guard waa-cancel, checked).
+    waa_disarm || fail 'Cannot revoke the pending wireless AA authorization'
     if [ -e "$BASE/guard/normal.waa.trial" ] || [ -L "$BASE/guard/normal.waa.trial" ]; then
         remove_entry "$BASE/guard/normal.waa.trial" || fail 'Cannot invalidate the wireless AA candidate'
         record_waa no rebaseline || fail 'Cannot record the wireless AA invalidation'

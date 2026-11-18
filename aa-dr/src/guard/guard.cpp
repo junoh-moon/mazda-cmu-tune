@@ -7,6 +7,9 @@
 #include "../runtime/sha256.h"
 #include <sys/stat.h>
 #include <sys/file.h>
+#include <sys/wait.h>
+#include <poll.h>
+#include <sys/times.h>
 #include <dirent.h>
 #include <fcntl.h>
 #include <signal.h>
@@ -69,7 +72,7 @@ int trusted(const std::string &path,bool directory=false){
  // bytes in the arm manifest; do not impose our private-directory permissions
  // on the stock OS or chown/chmod it. Reject a replaced final symlink.
  if(path==prefix+"/jci/sm/sm.conf"||path==prefix+"/jci/sm/sm_WCP.conf"){
-  int fd=open(path.c_str(),O_RDONLY|O_NOFOLLOW|O_CLOEXEC);struct stat st;
+  int fd=open(path.c_str(),O_RDONLY|O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC);struct stat st;
   if(fd>=0&&(fstat(fd,&st)||!S_ISREG(st.st_mode))){close(fd);return -1;}
   return fd;
  }
@@ -82,7 +85,8 @@ int trusted(const std::string &path,bool directory=false){
   size_t end=path.find('/',i);bool last=end==std::string::npos;
   std::string c=path.substr(i,last?path.size()-i:end-i);
   if(c.empty()||c=="."||c==".."){close(fd);return -1;}
-  int n=openat(fd,c.c_str(),O_RDONLY|O_NOFOLLOW|O_CLOEXEC|((!last||directory)?O_DIRECTORY:0));close(fd);fd=n;
+  // Nonblocking: a damaged special file (a FIFO) is rejected by type, never waited on.
+  int n=openat(fd,c.c_str(),O_RDONLY|O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC|((!last||directory)?O_DIRECTORY:0));close(fd);fd=n;
   if(fd<0)return -1;
   if(!safe_stat(fd,!last||directory)){close(fd);return -1;}
   if(last)break;
@@ -156,7 +160,7 @@ bool manifest(std::string&s){
 }
 bool valid_boot_record(const std::string&s){if(s.size()!=37||s[36]!='\n')return false;for(size_t i=0;i<36;i++){if(i==8||i==13||i==18||i==23){if(s[i]!='-')return false;}else if(!((s[i]>='0'&&s[i]<='9')||(s[i]>='a'&&s[i]<='f')))return false;}return true;}
 bool boot_id(std::string&s){std::string p=prefix+"/proc/sys/kernel/random/boot_id";int fd=open(p.c_str(),O_RDONLY|O_NOFOLLOW|O_CLOEXEC);if(fd<0)return false;bool ok=read_fd(fd,s,80);close(fd);return ok&&valid_boot_record(s);}
-bool owned_read(const char*name,std::string&s){int fd=openat(gd,name,O_RDONLY|O_NOFOLLOW|O_CLOEXEC);if(fd<0)return false;bool ok=safe_stat(fd,false)&&read_fd(fd,s,1024);close(fd);return ok;}
+bool owned_read(const char*name,std::string&s){int fd=openat(gd,name,O_RDONLY|O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC);if(fd<0)return false;bool ok=safe_stat(fd,false)&&read_fd(fd,s,1024);close(fd);return ok;}
 bool last_boot_record(std::string&s){struct stat st;if(fstatat(gd,"last-boot",&st,AT_SYMLINK_NOFOLLOW)){return errno==ENOENT;}return owned_read("last-boot",s)&&valid_boot_record(s);}
 bool baseline_clean(){for(unsigned i=2;i<=4;i+=2){std::string s;if(!read_file(prefix+names[i],s,1024*1024)||s.find(token)!=std::string::npos||s.find(tap_token)!=std::string::npos||s.find(lds_token)!=std::string::npos){why=std::string("baseline_has_token:")+short_names[i];return false;}}return true;}
 // Temporary names of atomic_file() that a power cut can leave behind.
@@ -515,13 +519,17 @@ bool waa_transform(const std::string&c,std::string&out){
  return true;
 }
 // Exactly four "<sha256>  <name>\n" lines in the fixed order, each file
-// within its byte cap and matching. Bounded reads, no helper processes.
+// within its byte cap and matching; the daemon and the AP helper executable
+// by their owner. Bounded reads, no helper processes.
 bool waa_payload_ok(const std::string&m){
  size_t at=0;char h[65];
  for(unsigned i=0;i<4;i++){
   size_t n=strlen(waa_payload[i]);
   if(m.size()<at+66+n+1||!hex64(m.substr(at,64))||m.compare(at+64,2,"  ")||m.compare(at+66,n,waa_payload[i])||m[at+66+n]!='\n')return false;
-  std::string body;if(!read_file(prefix+WAA_DIR+waa_payload[i],body,waa_payload_cap[i]))return false;
+  int fd=trusted(prefix+WAA_DIR+waa_payload[i]);if(fd<0)return false;
+  struct stat st;std::string body;
+  bool ok=fstat(fd,&st)==0&&((i!=1&&i!=2)||(st.st_mode&S_IXUSR))&&read_fd(fd,body,waa_payload_cap[i]);close(fd);
+  if(!ok)return false;
   mx5_sha256_bytes(body.data(),body.size(),h);if(m.compare(at,64,h,64))return false;
   at+=66+n+1;
  }
@@ -546,60 +554,165 @@ std::string waa_inputs(const std::string&canonical,const WaaArm*arm,std::string&
  if(found){found->candidate=ch;found->xml=xh;found->manifest=mh;}
  return "";
 }
-// waa's own disable markers in /data_persist/waa (existence only). Fail
-// closed: anything but a definitely absent entry or directory is present.
-bool waa_marker_present(const char*name){
- std::string storage;if(!persist_storage(storage))return true;
- int fd=open((storage+"/waa").c_str(),O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);
- if(fd<0)return errno!=ENOENT;
- struct stat st;bool present=fstatat(fd,name,&st,AT_SYMLINK_NOFOLLOW)==0||errno!=ENOENT;close(fd);return present;
+// The daemon's own admission (waa/daemon storage.c storage_open, main.c):
+// /data_persist/waa is a real directory owned like ours with mode exactly
+// 0700, without a bt-fail, disable-next-start or daemon.stop entry (any
+// type). Anything that cannot be checked refuses. `stop`: daemon.stop is
+// reported separately (only an explicit waa-arm may retire it).
+std::string waa_state_check(bool*stop=0){
+ if(stop)*stop=false;
+ std::string storage;if(!persist_storage(storage))return "state_unreadable";
+ int fd=open((storage+"/waa").c_str(),O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC);
+ if(fd<0)return errno==ENOENT?"state_missing":"state_unreadable";
+ struct stat st;std::string no;
+ if(fstat(fd,&st)||st.st_uid!=expected_owner()||(st.st_mode&07777)!=0700)no="state_invalid";
+ const char*const names[]={"bt-fail","disable-next-start","daemon.stop"};
+ const char*const why[]={"waa_bt_fail","waa_disabled","daemon_stop"};
+ for(unsigned i=0;no.empty()&&i<3;i++){
+  int r=fstatat(fd,names[i],&st,AT_SYMLINK_NOFOLLOW);
+  if(r&&errno==ENOENT)continue;
+  if(i==2&&stop&&!r)*stop=true;else no=why[i];
+ }
+ close(fd);
+ return no;
 }
-bool waa_disabled(){return waa_marker_present("bt-fail")||waa_marker_present("disable-next-start");}
 // guard/waa-last: what this boot did with an authorization. A launcher may
 // start the daemon only for committed=yes of the current boot, and only while
 // the SM runs with the named trial (a later commit failure leaves it unused).
 bool waa_record(const std::string&boot,bool committed,const std::string&reason,const std::string&trial="none"){
  return atomic_file("waa-last","mx5dr-waa-v1\nboot_id="+boot+"\nrequested=yes\ncommitted="+(committed?"yes":"no")+"\nreason="+reason+"\ntrial="+trial+"\n");
 }
-// Durable single use: renamed away and the directory synced. false: not
-// provably consumed (this invocation then never publishes wireless).
-bool waa_consume(){
+// Parsed waa-last; false unless exactly the record format with a valid trial.
+bool waa_parse_last(const std::string&w,std::string&boot,std::string&committed,std::string&reason,std::string&trial){
+ const char*const keys[]={"boot_id=","requested=yes","committed=","reason=","trial="};
+ const std::string head="mx5dr-waa-v1\n";
+ if(w.compare(0,head.size(),head))return false;
+ std::string v[5];size_t at=head.size();
+ for(unsigned i=0;i<5;i++){
+  size_t end=w.find('\n',at);if(end==std::string::npos)return false;
+  std::string line=w.substr(at,end-at);size_t k=strlen(keys[i]);
+  if(line.size()<k||line.compare(0,k,keys[i]))return false;
+  v[i]=line.substr(k);at=end+1;
+ }
+ boot=v[0];committed=v[2];reason=v[3];trial=v[4];
+ if(at!=w.size()||(!uuid36(boot)&&boot!="none")||(committed!="yes"&&committed!="no"))return false;
+ if(reason.empty()||reason.size()>40||reason.find_first_not_of("abcdefghijklmnopqrstuvwxyz_")!=std::string::npos)return false;
+ return committed=="yes"?reason=="ok"&&trial_path(trial):trial=="none";
+}
+// Claim of this invocation, taken right after the guard lock (see run()).
+int waa_state=0;              // 0 nothing pending, 1 claimed, 2 claim not usable
+bool waa_final=false;         // this invocation wrote its final waa-last
+bool waa_same_boot=false;     // this boot already has a record: never wireless
+bool waa_imu_veto=false;      // an IMU failure observed by this invocation
+std::string waa_request,waa_boot="none";
+void waa_finish(bool committed,const std::string&reason,const std::string&trial="none"){
+ if(!waa_state||waa_same_boot)return;
+ waa_record(waa_boot,committed,reason,trial);waa_final=true;
+}
+// The pending authorization is claimed before anything else of a recognised
+// selection runs: renamed to waa-consumed, the directory fsynced, the pending
+// name verified absent and the claimed entry a single-link regular file. A
+// claim that cannot be established revokes the pending name (unlink and
+// directory fsync) or records that even that is unresolved; this invocation
+// then never publishes wireless.
+void waa_claim(){
+ struct stat st;
+ if(fstatat(gd,"waa-arm",&st,AT_SYMLINK_NOFOLLOW)&&errno==ENOENT)return;
+ std::string id;if(boot_id(id))waa_boot=id.substr(0,36);
+ waa_state=2;
  hang_point("waa-consume");
- if(renameat(gd,"waa-arm",gd,"waa-consumed"))return false;
- hang_point("waa-consumed");
- return sync_dir(gd,"waa-consume");
+ bool moved=!fail_point("waa-claim-rename")&&renameat(gd,"waa-arm",gd,"waa-consumed")==0;
+ if(moved)hang_point("waa-consumed");
+ bool synced=moved&&sync_dir(gd,"waa-consume");
+ std::string why;
+ if(!fstatat(gd,"waa-arm",&st,AT_SYMLINK_NOFOLLOW)||errno!=ENOENT){
+  // Still pending (failed rename, or a rename between two names of one
+  // inode). Revoke the name itself, checked.
+  bool revoked=(unlinkat(gd,"waa-arm",0)==0||(errno==EISDIR&&unlinkat(gd,"waa-arm",AT_REMOVEDIR)==0)||errno==ENOENT)&&sync_dir(gd,"waa-revoke");
+  why=revoked&&(fstatat(gd,"waa-arm",&st,AT_SYMLINK_NOFOLLOW)&&errno==ENOENT)?"claim_failed_revoked":"claim_unresolved";
+ }else if(!moved)why="claim_failed";
+ else if(!synced)why="claim_unsynced";
+ else if(fstatat(gd,"waa-consumed",&st,AT_SYMLINK_NOFOLLOW)||!S_ISREG(st.st_mode)||st.st_nlink!=1||!owned_read("waa-consumed",waa_request))why="arm_invalid";
+ else waa_state=1;
+ // A boot that already has a record (an earlier selection in this boot) keeps it.
+ std::string last,b,c,r,t;
+ waa_same_boot=waa_boot!="none"&&owned_read("waa-last",last)&&waa_parse_last(last,b,c,r,t)&&b==waa_boot;
+ if(waa_same_boot){waa_state=2;return;}
+ if(!waa_record(waa_boot,false,waa_state==1?"claimed":why)&&waa_state==1){waa_state=2;why="record_failed";}
+ if(waa_state!=1){waa_record(waa_boot,false,why);waa_final=true;}
+}
+// The optional inputs in a child under its own deadline that leaves the
+// parent time to commit and print the canonical result; the parent keeps
+// stdout. "" and `candidate` when everything verifies.
+#ifndef MX5DR_WAA_BUDGET_S
+#define MX5DR_WAA_BUDGET_S 3
+#endif
+const unsigned WAA_BUDGET_S=MX5DR_WAA_BUDGET_S,WAA_RESERVE_S=3;
+std::string waa_inputs_bounded(const std::string&canonical,const WaaArm&arm,std::string&candidate){
+ unsigned budget=WAA_BUDGET_S;
+#ifdef MX5DR_GUARD_TESTING
+ const char*b=getenv("MX5DR_GUARD_WAA_BUDGET");if(b&&atoi(b)>0&&atoi(b)<=30)budget=unsigned(atoi(b));
+#endif
+ unsigned left=alarm(0);alarm(left);
+ if(left<=WAA_RESERVE_S)return "no_time";
+ if(budget>left-WAA_RESERVE_S)budget=left-WAA_RESERVE_S;
+ int p[2];if(pipe(p))return "inputs_unavailable";
+ fflush(stdout);
+ pid_t pid=fork();
+ if(pid<0){close(p[0]);close(p[1]);return "inputs_unavailable";}
+ if(!pid){
+  close(p[0]);alarm(budget+1);signal(SIGPIPE,SIG_IGN);
+  hang_point("waa");
+  std::string c,no=waa_inputs(canonical,&arm,c);
+  write_all(p[1],no.empty()?"0"+c:"1"+no);
+  _exit(0);
+ }
+ close(p[1]);
+ // times(): monotonic clock ticks from libc (clock_gettime needs librt here).
+ struct tms tb;const long hz=sysconf(_SC_CLK_TCK)>0?sysconf(_SC_CLK_TCK):100;const clock_t t0=times(&tb);
+ std::string got;bool eof=false;char buf[4096];
+ while(!eof){
+  long ms=long(budget)*1000-long(times(&tb)-t0)*1000/hz;
+  if(ms<=0)break;
+  struct pollfd pf={p[0],POLLIN,0};int n=poll(&pf,1,int(ms));
+  if(n<0){if(errno==EINTR)continue;break;}
+  if(!n)break;
+  ssize_t r=read(p[0],buf,sizeof buf);
+  if(r<0){if(errno==EINTR)continue;break;}
+  if(!r)eof=true;else if(got.size()+size_t(r)>1024*1024+64)break;else got.append(buf,size_t(r));
+ }
+ close(p[0]);
+ if(!eof){kill(pid,SIGKILL);waitpid(pid,0,WNOHANG);return "inputs_timeout";}
+ int status=0;
+ if(waitpid(pid,&status,0)!=pid||!WIFEXITED(status)||WEXITSTATUS(status)||got.empty())return "inputs_failed";
+ if(got[0]=='0'){candidate=got.substr(1);return "";}
+ std::string no=got.substr(1);
+ return got[0]=='1'&&!no.empty()&&no.size()<=40&&no.find_first_not_of("abcdefghijklmnopqrstuvwxyz_")==std::string::npos?no:"inputs_failed";
+}
+// Positive evidence only: the bt-off marker exists (a lookup error is no proof).
+bool base_entry_exists(const char*name){int bd=open_base();if(bd<0)return false;struct stat st;bool e=fstatat(bd,name,&st,AT_SYMLINK_NOFOLLOW)==0;close(bd);return e;}
+// The IMU decision `bt` permits wireless only as a definite off or not installed.
+std::string waa_imu_check(const std::string&bt){
+ if(bt.compare(0,4,"yes:")==0)return "imu_on";
+ if(bt!="no:not_installed"&&!(bt=="no:off"&&base_entry_exists("bt-off")))return "imu_not_off";
+ if(waa_imu_veto||!absent("bt-fail")||logs_entry_present("bt-fail"))return "imu_failed";
+ return "";
 }
 // Persistent normal selection, canonical `content` and IMU decision `bt`
 // known: true when `content` now is the authorized wireless candidate (the
 // canonical bytes then move to `canonical`).
 bool waa_select(std::string&content,std::string&canonical,const std::string&boot,unsigned index,const std::string&bt){
- if(absent("waa-arm"))return false;
- if(!waa_consume()){waa_record(boot,false,"consume_failed");return false;}
- if(!waa_record(boot,false,"consumed"))return false;
- hang_point("waa");
- std::string raw,no,candidate;WaaArm arm;
- if(!owned_read("waa-consumed",raw)||!waa_parse_arm(raw,arm))no="arm_invalid";
+ if(waa_state!=1||waa_same_boot)return false;
+ std::string no,candidate;WaaArm arm;
+ if(!waa_parse_arm(waa_request,arm))no="arm_invalid";
  else if(arm.boot==boot)no="installing_boot";
  else if(index!=3)no="wcp";
- else if(bt.compare(0,4,"yes:")==0)no="imu_on";
- else if(bt!="no:off"&&bt!="no:not_installed")no="imu_not_off";
- else if(!absent("bt-fail")||logs_entry_present("bt-fail"))no="imu_failed";
- else if(waa_disabled())no="waa_disabled";
- else no=waa_inputs(content,&arm,candidate);
- if(!no.empty()){waa_record(boot,false,no);return false;}
+ else if(!(no=waa_imu_check(bt)).empty()){}
+ else if(!(no=waa_state_check()).empty()){}
+ else no=waa_inputs_bounded(content,arm,candidate);
+ if(!no.empty()){waa_finish(false,no);return false;}
  canonical.swap(content);content.swap(candidate);
  return true;
-}
-// Every other persistent selection outcome ends a pending authorization too,
-// so it never waits for a later, unsupervised boot.
-void waa_expire(){
- if(absent("waa-arm"))return;
- std::string id,last,boot=boot_id(id)?id.substr(0,36):"none";
- bool consumed=waa_consume();
- // A record this boot already has stays (it may name the published trial).
- const std::string head="mx5dr-waa-v1\nboot_id="+boot+"\n";
- if(owned_read("waa-last",last)&&!last.compare(0,head.size(),head))return;
- waa_record(boot,false,consumed?"product_declined":"consume_failed");
 }
 int enable_persistent(const std::string&expected){
  // One policy at a time: a pending one-boot arm must be removed first.
@@ -649,8 +762,10 @@ int select_persistent(unsigned index,const std::string&expected){
  // A reset after a boot that started bds with our configuration stops using
  // it until menu 1, whatever else the product decides (best effort record;
  // a lost record is re-derived only by the collector's checks).
- if(s.previous=="failed_reset"&&judged_boot!="none"&&bt_used_boot()==judged_boot&&absent("bt-fail"))
-  atomic_file("bt-fail","mx5dr-bt-fail-v1\nboot_id="+judged_boot+"\nreason=reset_after_bt\n");
+ if(s.previous=="failed_reset"&&judged_boot!="none"&&bt_used_boot()==judged_boot){
+  waa_imu_veto=true;   // wireless never follows it, even if the record below fails
+  if(absent("bt-fail"))atomic_file("bt-fail","mx5dr-bt-fail-v1\nboot_id="+judged_boot+"\nreason=reset_after_bt\n");
+ }
  if(s.tripped=="no"&&runtime_disabled())s.tripped="runtime_disabled";
  if(s.tripped!="no"){
   // Stock baseline from now on; the evidence stays. Re-enabling is menu 1.
@@ -661,21 +776,22 @@ int select_persistent(unsigned index,const std::string&expected){
  }
  std::string content;if(!read_file(prefix+names[index],content,1024*1024))DECLINE("template_unreadable");
  const std::string bt=bt_apply(content,boot);
- // Optional wireless AA: only with a pending authorization (else one fstatat).
+ hang_point("bt-recorded");
+ // Optional wireless AA: only with a request this invocation claimed.
  std::string canonical;
  bool wireless=waa_select(content,canonical,boot,index,bt);
  std::vector<char> d;int td=stage_trial(content,d);
- if(td<0&&wireless){wireless=false;waa_record(boot,false,"trial_write_failed");td=stage_trial(canonical,d);}
+ if(td<0&&wireless){wireless=false;waa_finish(false,"trial_write_failed");td=stage_trial(canonical,d);}
  if(td<0)DECLINE("trial_write_failed");
  std::string result=std::string(&d[0])+"/sm.conf";
- if(wireless&&(fail_point("waa-commit")||!waa_record(boot,true,"ok",result))){
+ if(wireless&&(fail_point("waa-commit")||!waa_record(waa_boot,true,"ok",result))){
   // Unrecorded wireless is never published: the canonical result instead.
   unlinkat(td,"sm.conf",0);close(td);rmdir(&d[0]);
-  wireless=false;waa_record(boot,false,"record_failed");
+  wireless=false;waa_finish(false,"record_failed");
   td=stage_trial(canonical,d);if(td<0)DECLINE("trial_write_failed");
   result=std::string(&d[0])+"/sm.conf";
  }
- if(wireless)hang_point("waa-staged");
+ if(wireless){waa_final=true;hang_point("waa-staged");signal(SIGPIPE,SIG_IGN);}
  s.attempt_boot=boot;s.attempt_reports=reports;s.attempt_trial=result;s.confirmed_boot="none";
  if(s.attempts<MAX_COUNT)s.attempts++;
  // No path is published until the attempt record and boot marker are durable.
@@ -693,12 +809,12 @@ int select_persistent(unsigned index,const std::string&expected){
   }
   unlinkat(td,"sm.conf",0);close(td);rmdir(&d[0]);
   why="state_write_failed";
-  if(wireless)waa_record(boot,false,"state_write_failed");
+  if(wireless)waa_finish(false,"state_write_failed");
   return revoked?2:3;
  }
  close(td);
  clear_stale_capture_stop();
- if(printf("%s\n",result.c_str())<0||fflush(stdout)){if(wireless)waa_record(boot,false,"print_failed");return 2;}
+ if(printf("%s\n",result.c_str())<0||fflush(stdout)){if(wireless)waa_finish(false,"print_failed");return 2;}
  return 0;
 }
 // Best effort, root-owned: why this boot runs stock (menu 2 shows it).
@@ -723,25 +839,61 @@ std::string verify_reason(bool inputs,const std::string&expected){
  if(runtime_disabled())return "runtime_disabled_pending";
  return "ok";
 }
-// `waa-arm`: an explicit, separate installer action only.
+// Removes a pending authorization of any type (an empty directory too), then
+// fsyncs the guard directory and verifies the name is gone. 0 nothing
+// pending, 1 revoked, 3 revocation unconfirmed.
+int waa_revoke(const char*stage){
+ struct stat st;
+ if(fstatat(gd,"waa-arm",&st,AT_SYMLINK_NOFOLLOW)&&errno==ENOENT)return 0;
+ bool ok=(unlinkat(gd,"waa-arm",0)==0||(errno==EISDIR&&unlinkat(gd,"waa-arm",AT_REMOVEDIR)==0)||errno==ENOENT)&&sync_dir(gd,stage);
+ return ok&&fstatat(gd,"waa-arm",&st,AT_SYMLINK_NOFOLLOW)&&errno==ENOENT?1:3;
+}
+// The daemon's cooperative stop request from an earlier trial (any type, an
+// empty directory included), retired only by an explicit new authorization;
+// never the incident latches. Checked: unlink, directory fsync, absent.
+bool waa_retire_stop(){
+ std::string storage;if(!persist_storage(storage))return false;
+ int fd=open((storage+"/waa").c_str(),O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC);if(fd<0)return false;
+ struct stat st;
+ bool ok=(unlinkat(fd,"daemon.stop",0)==0||(errno==EISDIR&&unlinkat(fd,"daemon.stop",AT_REMOVEDIR)==0))&&sync_dir(fd,"waa-stop");
+ ok=ok&&fstatat(fd,"daemon.stop",&st,AT_SYMLINK_NOFOLLOW)&&errno==ENOENT;
+ close(fd);return ok;
+}
+// True when this boot already selected the wireless candidate.
+bool waa_active_this_boot(const std::string&boot){
+ std::string w,b,c,r,t;return owned_read("waa-last",w)&&waa_parse_last(w,b,c,r,t)&&b==boot&&c=="yes";
+}
+// `waa-arm`: an explicit, separate installer action only. Prints exactly one
+// waa_arm=<ok|reason> line; an authorization whose acknowledgement cannot be
+// delivered is revoked again (rc 3 when even that is unconfirmed).
 int waa_arm(const std::string&expected){
+ signal(SIGPIPE,SIG_IGN);
  std::string code=verify_reason(true,expected),last,id,tmpl,candidate,no;WaaArm a;
- size_t n=0;
+ size_t n=0;bool stop=false;
  if(code!="ok")no="product:"+code;
  else if(!absent("waa-arm"))no="pending";
  else if(!last_boot_record(last)||!boot_id(id))no="boot_id_invalid";
+ else if(waa_active_this_boot(id.substr(0,36)))no="active_this_boot";
  else if(!read_file(prefix+names[3],tmpl,1024*1024))no="template_unreadable";
- else if((n=bt_count(tmpl))>1||(n==1&&!base_entry_present("bt-off")))no="imu_on";
+ else if((n=bt_count(tmpl))>1||(n==1&&!base_entry_exists("bt-off")))no="imu_on";
  else if(!absent("bt-fail")||logs_entry_present("bt-fail"))no="imu_failed";
- else if(waa_disabled())no="waa_disabled";
+ else if(!(no=waa_state_check(&stop)).empty()){}
  else{bt_strip(tmpl);no=waa_inputs(tmpl,0,candidate,&a);}
+ if(no.empty()&&stop&&!waa_retire_stop())no="daemon_stop";
  if(!no.empty()){printf("waa_arm=%s\n",no.c_str());fflush(stdout);return 2;}
  a.boot=id.substr(0,36);
- if(atomic_file("waa-arm",waa_arm_text(a)))return printf("waa_arm=ok\n")<0||fflush(stdout)?2:0;
- // rename may have succeeded before fsync failed. Revoke the published name.
- bool removed=unlinkat(gd,"waa-arm",0)==0||errno==ENOENT;
- if(!removed||!sync_dir(gd,"waa-arm-cancel"))return 3;
- return 2;
+ if(!atomic_file("waa-arm",waa_arm_text(a)))return waa_revoke("waa-arm-cancel")==3?3:2;
+ hang_point("waa-armed");
+ if(printf("waa_arm=ok\n")<0||fflush(stdout))return waa_revoke("waa-arm-cancel")==3?3:2;
+ return 0;
+}
+// `waa-cancel`: the one durable way to withdraw a pending authorization
+// (menus 1 and 4, rebaseline, the trial wrapper). Under the guard lock.
+int waa_cancel(){
+ signal(SIGPIPE,SIG_IGN);
+ int r=waa_revoke("waa-cancel");
+ printf("waa_cancel=%s\n",r==0?"absent":r==1?"revoked":"unconfirmed");fflush(stdout);
+ return r==3?3:0;
 }
 std::string reason_text(const std::string&code){
  size_t colon=code.find(':');std::string kind=code.substr(0,colon),what=colon==std::string::npos?"":code.substr(colon+1);
@@ -806,26 +958,21 @@ int print_status(bool inputs,const std::string&expected){
   }
  }
  out+="bt_this_boot="+bt+"\nbt_fail_guard="+(absent("bt-fail")?"absent":"present")+"\n";
- // Optional wireless AA: authorization, inputs (as a selection now would
- // check them, boot fences aside) and this boot's decision (waa-last).
- std::string wr,wa="absent";WaaArm warm;
- if(!absent("waa-arm"))wa=owned_read("waa-arm",wr)&&waa_parse_arm(wr,warm)?"pending":"invalid";
+ // Optional wireless AA: authorization; inputs as a selection would check
+ // them now (against the pending authorization when there is one, boot fences
+ // aside); the daemon's state directory; this boot's validated decision.
+ std::string wr,wa="absent";WaaArm warm;bool pending=false;
+ if(!absent("waa-arm")){pending=owned_read("waa-arm",wr)&&waa_parse_arm(wr,warm);wa=pending?"pending":"invalid";}
  else if(!absent("waa-consumed"))wa="consumed";
  std::string wi="absent",wt,wc;
  if(!absent("normal.waa.trial")){
   if(!read_file(prefix+names[3],wt,1024*1024))wi="template_unreadable";
-  else{bt_strip(wt);wi=waa_inputs(wt,0,wc);if(wi.empty())wi="ok";}
+  else{bt_strip(wt);wi=waa_inputs(wt,pending?&warm:0,wc);if(wi.empty())wi="ok";}
  }
- std::string w,wb="none";
- if(boot!="none"&&owned_read("waa-last",w)){
-  std::string head="mx5dr-waa-v1\nboot_id="+boot+"\nrequested=yes\ncommitted=";
-  size_t r=w.find("\nreason=",head.size()),t=w.find("\ntrial=",head.size());
-  if(!w.compare(0,head.size(),head)&&r!=std::string::npos&&t!=std::string::npos&&t>r){
-   std::string v=w.substr(head.size(),r-head.size())+":"+w.substr(r+8,t-r-8);
-   if(v.size()<=40&&v.find_first_not_of("abcdefghijklmnopqrstuvwxyz_:")==std::string::npos)wb=v;
-  }
- }
- out+="waa_arm="+wa+"\nwaa_inputs="+wi+"\nwaa_this_boot="+wb+"\n";
+ std::string ws=waa_state_check();if(ws.empty())ws="ok";
+ std::string w,wb="none",lb,lc,lr,lt;
+ if(boot!="none"&&owned_read("waa-last",w)&&waa_parse_last(w,lb,lc,lr,lt)&&lb==boot)wb=lc+":"+lr;
+ out+="waa_arm="+wa+"\nwaa_inputs="+wi+"\nwaa_state="+ws+"\nwaa_this_boot="+wb+"\n";
  // Free text last: the owner message for a failed verify.
  out+="verify_message="+reason_text(code)+"\n";
  return printf("%s",out.c_str())<0||fflush(stdout)?2:0;
@@ -873,15 +1020,28 @@ int run(int argc,char**argv){
   std::string expected;bool inputs=baseline_clean()&&manifest(expected);
   return print_status(inputs,expected);
  }
+ // Read-only: the installer's check that the guard accepts its candidate.
+ if(!strcmp(argv[1],"waa-check")){
+  if(argc!=2)return 2;
+  std::string t,c,no;
+  if(!read_file(prefix+names[3],t,1024*1024))no="template_unreadable";else{bt_strip(t);no=waa_inputs(t,0,c);}
+  if(printf("waa_inputs=%s\n",no.empty()?"ok":no.c_str())<0||fflush(stdout))return 2;
+  return no.empty()?0:1;
+ }
  int lock=openat(gd,"lock",O_RDWR|O_CREAT|O_NOFOLLOW|O_CLOEXEC,0600);if(lock<0||!safe_stat(lock,false))return 2;
- // `confirm` runs in the background and may meet a parked menu action: retry.
- bool confirm=!strcmp(argv[1],"confirm");
- for(unsigned tries=0;flock(lock,LOCK_EX|LOCK_NB);tries++){if(!confirm||tries>=5)return 2;sleep(1);}
+ // `confirm` runs in the background and may meet a parked menu action, and a
+ // menu's `waa-cancel` may meet the background confirm: retry.
+ bool confirm=!strcmp(argv[1],"confirm"),cancel=!strcmp(argv[1],"waa-cancel");
+ for(unsigned tries=0;flock(lock,LOCK_EX|LOCK_NB);tries++){if((!confirm&&!cancel)||tries>=5)return 2;sleep(1);}
+ // A pending wireless authorization is claimed before anything else of a
+ // recognised selection (stale cleanup, pins, reports, IMU, any decline).
+ if(!strcmp(argv[1],"select")&&argc==3&&(!strcmp(argv[2],"/jci/sm/sm.conf")||!strcmp(argv[2],"/jci/sm/sm_WCP.conf")))waa_claim();
+ if(cancel)return argc==2?waa_cancel():2;
  clean_stale_temps();
  if(confirm)return argc==2?confirm_persistent():2;
  std::string expected;bool inputs=baseline_clean()&&manifest(expected);
  bool persistent_select=!strcmp(argv[1],"select")&&!absent("persist");
- if(!inputs){if(persistent_select){record_decision(why);waa_expire();}return 2;}
+ if(!inputs){if(persistent_select)record_decision(why);return 2;}
  if(!strcmp(argv[1],"check")){
   std::string id,last;return argc==2&&boot_id(id)&&last_boot_record(last)?0:2;
  }
@@ -901,7 +1061,7 @@ int run(int argc,char**argv){
  // An installed persistent manifest selects the product policy; otherwise one-boot.
  if(persistent_select){
   int r=select_persistent(index,expected);
-  if(r){record_decision(why);waa_expire();}
+  if(r)record_decision(why);
   return r;
  }
  std::string arm,id,last,armed;
@@ -941,4 +1101,7 @@ int run(int argc,char**argv){
  return 0;
 }
 }
-int main(int argc,char**argv){int r=run(argc,argv);if(r==3)fprintf(stderr,"mx5dr guard: unable to confirm durable rollback; inspect storage before reboot\n");else if(r)fprintf(stderr,"mx5dr guard: no trial path published\n");return r;}
+int main(int argc,char**argv){int r=run(argc,argv);
+ // A claimed request ends with a final record whatever the selection did.
+ if(waa_state&&!waa_final)waa_finish(false,r?"product_declined":"not_eligible");
+ if(r==3)fprintf(stderr,"mx5dr guard: unable to confirm durable rollback; inspect storage before reboot\n");else if(r)fprintf(stderr,"mx5dr guard: no trial path published\n");return r;}

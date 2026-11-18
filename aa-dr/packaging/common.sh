@@ -681,17 +681,17 @@ publish_waa() {
     done
     mv -f "$BASE/guard/normal.waa.trial.new.$$" "$BASE/guard/normal.waa.trial" || return 1
 }
-# Removes the candidate, the XML and (all=1) the payload. Never follows a
-# symlink: a link of a waa directory name is removed itself. Returns 1 on failure.
+# Removes the candidate and (all=1) the XML and the payload. Menu 4 removes
+# only the candidate: a running wireless boot may still need the rest (bds can
+# reopen the XML when it restarts, the shim stays mapped); menu 6 deletes it
+# after a reboot. Never follows a symlink: a link of a waa directory name is
+# removed itself. Returns 1 on failure.
 remove_waa() {
     remove_entry "$BASE/guard/normal.waa.trial" || return 1
+    [ "${1:-0}" = 1 ] || return 0
     if [ -L "$BASE/waa" ]; then rm -f "$BASE/waa" || return 1; return 0; fi
     [ -d "$BASE/waa" ] || return 0
-    for waa_name in BdsConfiguration.xml BdsConfiguration.xml.sha256; do
-        remove_entry "$BASE/waa/$waa_name" || return 1
-    done
-    [ "${1:-0}" = 1 ] || return 0
-    for waa_name in libwaa-jciaapa.so waa-daemon payload.sha256; do
+    for waa_name in BdsConfiguration.xml BdsConfiguration.xml.sha256 libwaa-jciaapa.so waa-daemon payload.sha256; do
         remove_entry "$BASE/waa/$waa_name" || return 1
     done
     if [ -L "$BASE/waa/ap" ]; then rm -f "$BASE/waa/ap" || return 1
@@ -700,6 +700,44 @@ remove_waa() {
         rmdir "$BASE/waa/ap" 2>/dev/null || :
     fi
     rmdir "$BASE/waa" 2>/dev/null || :
+}
+# The guard binary for a menu action (fixtures: the host build named by
+# MX5DR_FIXTURE_GUARD). Empty when none is installed.
+waa_guard_exec() {
+    waa_guard=$BASE/guard/mx5dr-guard
+    if [ -n "$ROOT" ]; then waa_guard=${MX5DR_FIXTURE_GUARD:-}; fi
+    [ -n "$waa_guard" ] && [ -f "$waa_guard" ] && [ -x "$waa_guard" ] || waa_guard=''
+}
+# The one way a menu withdraws a pending wireless AA authorization: the
+# guard's waa-cancel (under the guard lock, so never while a selection
+# decides; unlink, checked directory fsync, verified absent). A guard that
+# does not know the command (none installed, or an older one) leaves the
+# name to an unlink and a global sync. Returns 1 when the authorization may
+# still exist; prints nothing when none was pending.
+waa_disarm() {
+    [ -e "$BASE/guard/waa-arm" ] || [ -L "$BASE/guard/waa-arm" ] || return 0
+    waa_guard_exec
+    if [ -n "$waa_guard" ]; then
+        waa_cancel=$(MX5DR_GUARD_ROOT=$ROOT "$waa_guard" waa-cancel 2>/dev/null) || :
+        case "$waa_cancel" in
+            waa_cancel=revoked|waa_cancel=absent) echo 'Wireless AA authorization revoked.'; return 0;;
+            waa_cancel=unconfirmed) return 1;;
+        esac
+    fi
+    rm -f "$BASE/guard/waa-arm" 2>/dev/null || rmdir "$BASE/guard/waa-arm" 2>/dev/null || :
+    sync
+    [ ! -e "$BASE/guard/waa-arm" ] && [ ! -L "$BASE/guard/waa-arm" ] || return 1
+    echo 'Wireless AA authorization revoked.'
+}
+# The daemon's private state directory (waa/daemon storage.c): created by an
+# explicit preparation, root-owned, mode 0700. An existing one is left as it
+# is (the guard and menu 2 report a wrong owner or mode as waa_state).
+provision_waa_state() {
+    waa_state_dir=$persist/waa
+    if [ ! -e "$waa_state_dir" ] && [ ! -L "$waa_state_dir" ]; then
+        mkdir "$waa_state_dir" && chmod 0700 "$waa_state_dir" || return 1
+        if [ -z "$ROOT" ]; then chown 0 "$waa_state_dir" || return 1; fi
+    fi
 }
 # guard/waa-prepare: menu 1's result for menu 2 (prepared yes/no, reason).
 record_waa() {

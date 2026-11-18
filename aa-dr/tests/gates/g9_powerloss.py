@@ -35,6 +35,7 @@ written data without fsync, and the runtime store/token writes of the C
 worker (unit tests cover those). Exit 0 pass, 1 fail, 77 skip."""
 import argparse
 import os
+import re
 import shutil
 from pathlib import Path
 import sys
@@ -134,6 +135,8 @@ def recover(r, tag, full):
     r.menu('5\n', f'{tag}: menu 5 (witness)')
     chosen = r.autostart_boot(f'{tag}: product boot after recovery')
     r.check(f'{tag}: complete product after menu 4 + menu 1', r.trial_complete(chosen), chosen)
+    text = (r.root / chosen.lstrip('/')).read_text(errors='replace') if r.selected(chosen) else ''
+    r.check(f'{tag}: no wireless AA after menu 4 + menu 1', 'libwaa-jciaapa.so' not in text, chosen)
 
 
 def main():
@@ -146,6 +149,15 @@ def main():
     ap.add_argument('--stride', type=int, default=int(os.environ.get('MX5DR_G9_STRIDE', '1')))
     ap.add_argument('--recover-every', type=int, default=int(os.environ.get('MX5DR_G9_RECOVER_EVERY', '1')))
     ap.add_argument('--max-points', type=int, default=int(os.environ.get('MX5DR_G9_MAX_POINTS', '0')))
+    # Optional wireless AA (validation/WAA_INSTALLER_UNIT2_2026-11-18.md):
+    # --pattern keeps only the cut points whose step matches the regular
+    # expression (e.g. the steps naming waa files); --bt-stock copies the
+    # pinned stock Bluetooth pair into the replica (menu 1 then prepares the
+    # IMU option and the wireless candidate); --waa-arm authorizes a wireless
+    # boot (the bundle's waa_arm.sh) before the uninstall phase.
+    ap.add_argument('--pattern', default=os.environ.get('MX5DR_G9_PATTERN'))
+    ap.add_argument('--bt-stock', action='store_true')
+    ap.add_argument('--waa-arm', action='store_true')
     a = ap.parse_args()
     if not a.candidate:
         emu.skip('--candidate (or MX5DR_GATE_CANDIDATE) is required')
@@ -155,6 +167,11 @@ def main():
     base.emit(f'G9 power loss: candidate={Path(a.candidate).name} phases={a.phases} stride={a.stride} '
               f'recover_every={a.recover_every} max_points={a.max_points or "all"}')
     base.build(cand, a.libpatch)
+    if a.bt_stock:
+        for name in ('jci/bds/BdsConfiguration.xml', 'jci/bds/bds'):
+            (base.root / name).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(stock / name, base.root / name)
+        base.original = {name: (base.root / name).read_bytes() for name in base.oem_files() + ['jci/bds/BdsConfiguration.xml']}
     install_wrappers(base)
     results = []
 
@@ -170,6 +187,8 @@ def main():
             candidates = [i + 1 for i, line in enumerate(listed) if persistent_step(line)]
         else:
             candidates = list(range(1, len(listed) + 1))
+        if a.pattern:
+            candidates = [k for k in candidates if re.search(a.pattern, listed[k - 1])]
         points = candidates[::max(1, a.stride)]
         base.emit(f'{phase}: {len(candidates)} candidate cut points ({a.select}), {len(points)} selected')
         if a.max_points:
@@ -206,6 +225,10 @@ def main():
         inst.menu('5\n', 'prepare: menu 5')
         chosen = inst.autostart_boot('prepare: product boot')
         base.check('uninstall phase prepared: product running', rc == 0 and inst.trial_complete(chosen), chosen)
+        if a.waa_arm:
+            rc, screen = inst.guest(['/bin/sh', '/tmp/mnt/sda1/waa_arm.sh'], label='prepare: waa_arm.sh')
+            base.check('uninstall phase prepared: wireless authorization pending',
+                       rc == 0 and (inst.base / 'guard/waa-arm').is_file(), f'rc={rc}')
         reset_counter(inst)
         run_phase('uninstall', inst, '4\n', 'menu 4 on a running product')
     total = len(results)

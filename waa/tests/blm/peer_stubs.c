@@ -173,6 +173,21 @@ EXPORT int SM_SVC_SignalStop(void *ctx) { (void)ctx; running = 0; return 0; }
  * Every request libaap_interface sends goes through msgsnd. Start (StartInfo, DeviceInfo at +0x14)
  * and device-connection-status (status word, DeviceInfo at +4) requests are recognised by a
  * DeviceInfo serial and printed with the transport word 0x44 bytes before it. */
+static void scan_update_info(const uint8_t *b, size_t n)
+{
+    /* request 0x201a (aap_update_info), its AAP_WifiInfo 16 bytes after the request word: ip[0x80],
+     * port at +0x80, recv window at +0x2b4 (the message buffer is reused, so match the request id) */
+    for (size_t i = 16; i + 0x2b8 <= n; i += 4) {
+        uint32_t req, port, win;
+        memcpy(&req, b + i - 16, 4);
+        if (req != 0x201a || b[i] < '1' || b[i] > '9' || !memchr(b + i, 0, 16)) continue;
+        memcpy(&port, b + i + 0x80, 4);
+        memcpy(&win, b + i + 0x2b4, 4);
+        if (!port || port > 65535 || win != 262144) continue;
+        printf("IPC update-info ip=%.15s port=%u\n", (const char *)b + i, port);
+        return;
+    }
+}
 static void scan_devinfo(const uint8_t *b, size_t n)
 {
     static const char *const marks[] = {"WAA-", "USBAOA"};
@@ -196,7 +211,16 @@ EXPORT int msgsnd(int id, const void *msg, size_t size, int flags)
 {
     static int (*real)(int, const void *, size_t, int);
     if (!real) real = (int (*)(int, const void *, size_t, int))dlsym(RTLD_NEXT, "msgsnd");
-    if (getenv("WAA_PEERS") && msg && size > 0x60) scan_devinfo((const uint8_t *)msg + sizeof(long), size);
+    if (getenv("WAA_PEERS") && msg && size > 0x60) {
+        /* the client reuses one fixed-size message buffer: scan only the request's own bytes
+         * (header word +4 = length after the 16-byte header prefix), never stale ones behind it */
+        const uint8_t *b = (const uint8_t *)msg + sizeof(long);
+        uint32_t len;
+        memcpy(&len, b + 4, 4);
+        size_t used = len && 16 + (size_t)len < size ? 16 + (size_t)len : size;
+        scan_devinfo(b, used);
+        if (used >= 0x2c8) scan_update_info(b, used);
+    }
     return real(id, msg, size, flags);
 }
 
@@ -387,6 +411,11 @@ static void command(char *l)
     else if (sscanf(l, "cdrp %u %63s", &type, serial) == 2 && cdrp) r = cdrp(type, serial);
     else if (sscanf(l, "clock-jump %u", &type) == 1) { clock_offset += (long)type; r = 0; }
     else if (!strcmp(l, "stop")) { running = 0; r = 0; }
+    else if (sscanf(l, "sleep %u", &type) == 1) { /* use from on-log */
+        printf("PEER sleep %u ms begin\n", type);
+        for (unsigned k = 0; k < type / 100; k++) usleep(100000);
+        r = 0;
+    }
     else if (!strncmp(l, "on-log ", 7)) {
         char pat[64], c[64];
         if (sscanf(l + 7, "%63s %63[^\n]", pat, c) == 2) {

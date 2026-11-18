@@ -173,7 +173,7 @@ class Rig:
     def cmd(self, extra_binds=()):
         a = self.args
         c = [a.proot, "-r", str(a.stock), "-w", "/", "-b", f"{self.tmp}:/tmp", "-b", f"{self.dp}:/data_persist",
-             "-b", f"{self.root}/dev:/dev", "-b", "/dev/null", "-b", "/dev/urandom",
+             "-b", f"{self.root}/dev:/dev", "-b", "/dev/null", "-b", "/dev/urandom", "-b", "/proc",
              "-b", f"{self.b}/libdevmgr_interface.so:/usr/lib/libdevmgr_interface.so",
              "-b", f"{self.b}/libjcicdrp_client.so:/jci/lib/libjcicdrp_client.so"]
         for host, guest in extra_binds:

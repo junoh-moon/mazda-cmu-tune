@@ -28,6 +28,21 @@ def _order(r, first, second, mark, what):
     return a, b
 
 
+def dispatch_latency(text):
+    """Per accepted connection: ms from the BLM's 0x303 status callback to its EnabledCap for the fake
+    device (the dispatcher's added latency included); accepts with an injected event are skipped."""
+    out = []
+    for m in re.finditer(r"SessionStatusCb: eCurStatus=UNKNOWN, iStatus=0  @(\d+)", text):
+        rest = text[m.end():m.end() + 20000]
+        if "PEER on-log fired" in rest[:rest.find("DevMgrEnabledCapCb called") + 1 or None]:
+            continue
+        e = re.search(r"DevMgrEnabledCapCb called  @(\d+)", rest)
+        if e:
+            out.append(int(e.group(1)) - int(m.group(1)))
+    out.sort()
+    return f"median {out[len(out) // 2]} ms, max {out[-1]} ms over {len(out)}" if out else "not measured"
+
+
 def _start(r, port, label, key="02:00:00:00:00:0a", auth=False):
     _ready(r)
     st = r.ctl(f"arm {key} 127.0.0.1 {port} Fixture phone")
@@ -206,6 +221,50 @@ def level4_inside(r, ok, peer, port):
     ok("L4", "h: USB AA attach inside the BLM's 0x303 status callback (between the accept decision and the "
        "fake attach) -> no fake device reaches the BLM, no teardown owed, USB start (IPC transport 1)")
 
+    # i (T2): the fake attach is delivered by the dispatcher; a 3 s delay between the receiver's TCP
+    # accept and the start (the BLM's own callback for the fake attach sleeps) must still start
+    _ready(r)
+    st = r.ctl(f"arm 02:00:00:00:00:0a 127.0.0.1 {port} Fixture phone")
+    if st["last_cmd"] != "arm-ok":
+        raise Fail(f"L4i: arm refused {st}")
+    mark = len(r.text("blm"))
+    r.peer("on-log DevMgrEnabledCapCb sleep 3000")
+    peer = connect(port, 8)
+    peer.settimeout(10)  # the phone waits for the receiver's version reply across the delay
+    version_request(peer)
+    r.wait("blm", r"PEER on-log fired in DevMgrEnabledCapCb: sleep 3000", 5, mark)
+    r.wait("blm", r"StartSession: aap_start_session returns 0", 15, mark)
+    r.ctl("end")
+    _idle(r, "control")
+    r.wait("blm", r"ReceiveSessionStatus : eCurStatus=0,", 20, mark)
+    peer.close()
+    _ready(r)
+    ping_ack(r)
+    ok("L4", "i: 3 s between the receiver's TCP accept and the BLM's start -> the phone's VersionRequest is "
+       "still answered (no receiver timeout in that interval)")
+
+    # j (T3): an MTP device whose attach already reached the BLM leaves while its CDRP store is held:
+    # the departure must reach the BLM, after the store
+    mark = len(r.text("blm"))
+    r.peer("usb-mtp-attach")
+    r.wait("blm", r"ReceiveDevMgrEnabledCap : DeviceType=0x05019", 10, mark)
+    peer, m2 = _start(r, port, "j")
+    r.peer("cdrp 4 USBMTP0001")
+    r.peer("usb-mtp-detach")
+    time.sleep(1)
+    if "DeviceType=0x05019, DetachType" in _after(r, m2):
+        raise Fail("L4j: the MTP departure reached the BLM during the Wi-Fi session")
+    r.ctl("end")
+    _idle(r, "control")
+    r.wait("blm", r"ReceiveDevMgrDisabledCap : DeviceType=0x05019", 20, m2)
+    _order(r, r"Clear the connected DeviceInfo", r"ReceiveDevMgrDisabledCap : DeviceType=0x05019", m2, "j")
+    peer.close()
+    r.peer("cdrp 0 USBMTP0001")
+    _ready(r)
+    ping_ack(r)
+    ok("L4", "j: MTP attach delivered, then its CDRP store held and the device removed during Wi-Fi -> the "
+       "departure reaches the BLM after the old session's ClearDeviceInfo (not swallowed)")
+
     # g: idle USB AA attach takes the stock path
     mark = len(r.text("blm"))
     r.peer("usb-aa-attach")
@@ -232,10 +291,21 @@ def level4_inside(r, ok, peer, port):
     if bad:
         raise Fail(f"L4: a wireless stop failed in the BLM: {bad}")
     st = r.state()
-    if int(st["ended"]) - ended0 != 8 or st["overflow"] != "0" or st["retired"] != "0":
+    if int(st["ended"]) - ended0 != 10 or st["overflow"] != "0" or st["retired"] != "0":
         raise Fail(f"L4: expected 8 ended wireless attempts, no hold overflow, not retired, state {st}")
     recs = settings_records(all_)
     if not recs or len(recs) != 10:
         raise Fail(f"L4: SerialID_AA no longer has ten records: {recs}")
-    ok("L4", "no CDRP call or devmgr lookup with the pseudo identity, every wireless stop accepted, 8 wireless "
+    # T1: one listener for the whole chain, created by the first arm's IPC; every later arm (sessions,
+    # ends, USB sessions in between) was local admission and the same listener kept accepting
+    svc = r.text("service")
+    created = len(re.findall(r"TCP listener created successfully", svc))
+    updates = re.findall(r"IPC update-info ip=(\S+) port=(\d+)", all_)
+    accepts = len(re.findall(r"eCurStatus=UNKNOWN", all_))
+    if created != 1 or len(updates) != 1:
+        raise Fail(f"L4 T1: expected one listener and one update-info IPC, got {created} / {updates}")
+    lat = dispatch_latency(all_)
+    ok("L4", f"T1: {accepts} TCP accepts on one receiver listener created by the single update-info IPC of this "
+       f"chain; T2: 0x303 -> fake attach in the BLM {lat}")
+    ok("L4", "no CDRP call or devmgr lookup with the pseudo identity, every wireless stop accepted, 10 wireless "
        "attempts ended, SerialID_AA still ten records")

@@ -103,6 +103,12 @@ typedef int (*waa_update_info_fn)(void** storage, waa_update_info* info);
  * SwitchConnectMode calls CDRP_SetDeviceSettings(conn, 3=AA | 4=MTP, serial, len, cb, user). */
 typedef void (*waa_cdrp_device_cb)(void *conn, uint32_t type, const char *serial, uint32_t len, void *user);
 
+/* AapConnectionManager (the BLM's `this` passed as user to its single CDRP_ConnectedDeviceSignal_enable
+ * call at 0x79ad4): byte +4 is its "initialised" flag, set by ACM::Init at 0x79b00 after the four timer
+ * initialisers that follow that call, and checked by ACM::UnInit (0x79b38) before it stops the session
+ * and unsubscribes from RM (the shim's retirement boundary). */
+enum { WAA_ACM_INITIALISED = 4 };
+
 /* Exact pinned files (whole-file SHA-256). */
 #define WAA_BLM_PATH "/jci/aapa/blmjciaapa.so"
 #define WAA_BLM_SHA256 "10e7235bfce075b44c1a8ffc99bbc9b63af85d9262df868ca1874ec36d8d3b71"

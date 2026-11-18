@@ -26,16 +26,17 @@ MUTATIONS = {
         ("    syscall(SYS_clock_gettime, CLOCK_MONOTONIC, &t); /* glibc's clock_gettime needs librt here */\n",
          "    t.tv_sec = ((time_t (*)(time_t *))dlsym(RTLD_DEFAULT, \"time\"))(0);\n    t.tv_nsec = 0;\n")]),
     7: ("R1: no retirement at the service-stop boundary", ["L0", "L4"], [
-        ("    if (g_pin != PIN_OK) return;\n    pthread_mutex_lock(&g_arm_mx);", "    if (1) return;\n    pthread_mutex_lock(&g_arm_mx);")]),
-    8: ("R2: fake attach posted without re-checking the attempt token", ["L0"], [
-        ("        int go = O.state == ST_STARTING && O.attempt == token && !O.retired;", "        int go = 1;")]),
+        ("    if (g_pin != PIN_OK) return;\n    /* An `arm` in flight", "    if (1) return;\n    /* An `arm` in flight")]),
+    8: ("R2: an end owes a teardown for a fake attach that never reached the BLM", ["L0"], [
+        ("    if (prev < ST_STARTING || O.retired || !O.attach_posted) return;", "    if (prev < ST_STARTING || O.retired) return;")]),
     9: ("R2: a late status 0 during a wired session releases the wired record", ["L0"], [
         ("                if (O.unconfirmed && !O.wired_progress && !O.wired_down) {", "                if (0) {")]),
     10: ("R3: a departing device keeps its held CDRP store", ["L0"], [
-        ("(serial && serial[0] && h->kind == K_CDRP && h->type == 4 && !strcmp(h->serial, serial))", "0")]),
+        ("    for (unsigned i = g_hold_r; n && serial[0] && i != g_hold_w; i++) {",
+         "    for (unsigned i = g_hold_r; 0 && serial[0] && i != g_hold_w; i++) {")]),
     11: ("R3: overflow drops the event (round-1 behaviour)", ["L0"], [
-        ("        push(EV_OVERFLOW, h->kind, h->info.handle);\n        return 0;",
-         "        push(EV_OVERFLOW, h->kind, h->info.handle);\n        return 1;")]),
+        ("        end_locked(END_OVERFLOW, h->info.handle);\n        direct = 1;",
+         "        end_locked(END_OVERFLOW, h->info.handle);\n        direct = 0;")]),
     12: ("R4: wake-byte suppression flag cleared before the drain (round-1 behaviour)", ["L0"], [
         ("static int g_wake_r = -1, g_wake_w = -1;\nstatic void wake(void)\n{\n    int e = errno;\n"
          "    if (g_wake_w >= 0)\n        while (write(g_wake_w, \"w\", 1) < 0 && errno == EINTR) {}",
@@ -50,6 +51,27 @@ MUTATIONS = {
         ("    LOCK();\n    if (!why && O.state == ST_ARMING && !O.retired && O.owner != OWN_WIRED) {",
          "    LOCK();\n    snprintf(O.serial, sizeof O.serial, \"%s\", serial);\n"
          "    if (!why && O.state == ST_ARMING && !O.retired && O.owner != OWN_WIRED) {")]),
+    15: ("T1: every arm does receiver IPC (no listener reuse)", ["L0"], [
+        ("        if (g_lst_port == port && !strcmp(g_lst_ip, ip) && listener_alive(ip, port)) {",
+         "        if (g_lst_port == port && !strcmp(g_lst_ip, ip) && listener_alive(ip, port) && 0) {")]),
+    16: ("T1: listener reuse without the liveness check", ["L0"], [
+        ("        if (g_lst_port == port && !strcmp(g_lst_ip, ip) && listener_alive(ip, port)) {",
+         "        if (g_lst_port == port && !strcmp(g_lst_ip, ip) && (listener_alive(ip, port) || 1)) {")]),
+    17: ("T2: the dispatcher delivers a queued fake attach without re-validating it", ["L0"], [
+        ("        go = !O.retired && (h.kind == K_FAKE_DETACH || (O.state == ST_STARTING && O.attempt == h.token));",
+         "        go = 1;")]),
+    18: ("T2: a physical event ignores the delivery in flight", ["L0"], [
+        ("    int direct = !live_locked() && !g_in_flight && !HOLDING_LOCKED();",
+         "    int direct = !live_locked() && !HOLDING_LOCKED();")]),
+    19: ("T2: retirement does not drain the delivery in flight", ["L0"], [
+        ("    wait_flight_locked(1000); /* drain:", "    /* drain:")]),
+    20: ("T3: a departure is swallowed when it cancelled any queued entry (round-2 behaviour)", ["L0"], [
+        ("    for (unsigned i = g_hold_r; n && serial[0] && i != g_hold_w; i++) {",
+         "    for (unsigned i = g_hold_r; serial[0] && i != g_hold_w; i++) {"),
+        ("        if (!h->dead && h->kind == K_CDRP && h->type == 4 && !strcmp(h->serial, serial)) h->dead = 1;",
+         "        if (!h->dead && h->kind == K_CDRP && h->type == 4 && !strcmp(h->serial, serial)) { h->dead = 1; n++; }")]),
+    21: ("T4: readiness ignores the BLM's initialised byte", ["L0"], [
+        ("         : !g_acm || g_acm[WAA_ACM_INITIALISED] != 1 ? \"blm-init\"", "         : 0 ? \"blm-init\"")]),
 }
 
 

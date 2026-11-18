@@ -368,7 +368,14 @@ def shutdown(r, ok, label):
     t.join()
     text = r.text("blm")[mark:]
     destroyed = re.search(r"aap_destroy_session returns 0", text)
-    if re.search(r"PEER crash (pc|lr)=\S+ \S*libwaa", text, re.M) or re.search(r"glibc detected", text[:destroyed.start()]):
+    # The stock post-destroy abort (free(0xa5a5a5a5) under MALLOC_PERTURB_) raises SIGABRT, which qemu
+    # can deliver to any thread, including the shim's control thread: crash lines that follow that
+    # glibc report are the stock abort's. A shim fault is a crash before it, or any other glibc report.
+    g = re.search(r"glibc detected", text)
+    stock_abort = g and g.start() > destroyed.start() and re.search(
+        r"glibc detected \*\*\* \S+: free\(\): invalid pointer: 0xa5a5a5a5", text[g.start():g.start() + 200])
+    own = text[:g.start()] if stock_abort else text
+    if re.search(r"PEER crash (pc|lr)=\S+ \S*libwaa", own, re.M) or (g and not stock_abort):
         raise Fail_(r, f"shutdown {label}: fault in the shim or before destroy\n{text[-3000:]}")
     aborted = "glibc detected" in text
     if label != "absent":

@@ -202,12 +202,31 @@ def level6(args, work, b, shim, report, Rig, preload, guest_env, Fail, ok, Run, 
         try:
             r.ctl("end")
             time.sleep(20)
+            cleanup_while_frozen = r.state().get("cleanup")
         finally:
             os.killpg(r.service.pid, signal.SIGCONT)
         res = _finish(r, mark, 120)
         res["frozen_ms"] = 20000
+        res["cleanup_while_frozen"] = cleanup_while_frozen
         results["3 wireless: receiver frozen 20 s during stop"] = res
         peer.close()
+        time.sleep(3)
+
+        # T1: after that (unconfirmed) teardown the same listener still accepts; the arm does no IPC
+        _arm(r, port)
+        peer = _connect(port)
+        version_request(peer)
+        r.wait_state(lambda s: s["state"] in ("starting", "active"), "starting", 30)
+        r.ctl("end")
+        r.wait_state(lambda s: s["state"] == "idle", "idle", 30)
+        peer.close()
+        blm = r.text("blm")
+        ipc = len(re.findall(r"IPC update-info ", blm))
+        made = len(re.findall(r"TCP listener created successfully", r.text("service")))
+        if ipc != 1 or made != 1 or cleanup_while_frozen != "unconfirmed":
+            raise Fail(f"L6 T1: listener IPC {ipc}, listeners {made}, cleanup while frozen {cleanup_while_frozen}")
+        ok("L6", "T1: after an unconfirmed teardown (receiver frozen 20 s) the single listener of this chain "
+           "accepts again; one update-info IPC for the whole chain")
         time.sleep(3)
 
         # 4: wired baseline: receiver frozen while the BLM starts and then stops a USB session

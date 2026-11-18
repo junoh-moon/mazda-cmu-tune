@@ -33,7 +33,7 @@ errno is preserved across shim-side work; real functions are resolved once durin
 the defining library's handle (`dlopen(RTLD_NOLOAD)` + `dlsym`, because the BLM's dependencies are not
 in the global scope).
 
-**Ownership record.** One mutex protects the attempt state and its token, who owns the receiver
+**Ownership record** (round 3 replaced the post-after-unlock scheme with the delivery queue below). One mutex protects the attempt state and its token, who owns the receiver
 session (wireless attempt *n* or wired, set in `aap_start_session`), teardown/unconfirmed/detach debt,
 the hold queue, identity and readiness inputs. Critical sections only assign and copy; the mutex is
 never held across a call into the BLM, a real function or any I/O: the decision is taken under the
@@ -99,5 +99,37 @@ Accepted (R1–R8): see the round-2 table in `private/.../jciaapa/DESIGN.md` §8
   only writer and sends fixed formats; the parser already rejects NUL, over-long lines and bad keys.
 - *No `eDevMgr` deregistration hook:* the BLM imports no devmgr deregistration function; retirement
   covers its shutdown.
+
+## Round 3 (2026-11-18)
+
+- **Listener IPC once per generation (T1).** The receiver keeps its TCP listener for the life of its
+  session (`aap_service`: a TcpListener is replaced only by an update with another address, destroyed
+  only by `aap_service_destroy_session`, and its accept thread stops only after 20 consecutive accept
+  failures). The first successful `aap_update_info` for an ip:port is remembered; later arms for it do
+  no receiver IPC after checking the listening socket in `/proc/net/tcp`, and fall back to one IPC if
+  it is gone. Residual: the first arm of a generation can hold the stop boundary for one IPC (receiver
+  reply wait 6,000 ms > SM stop_timeout 5,002 ms) only if a service stop coincides with it AND the
+  receiver does not answer.
+- **One delivery queue and one in-flight slot (T2).** Fake attach, fake detach and held/ordered
+  physical events go through one FIFO; one delivery at a time, re-validated (attempt token,
+  registration generation, retirement) and paired with its callback under the lock immediately
+  before delivery. The control thread is the dispatcher; the status-callback thread runs the same
+  dispatcher only to put a decided fake detach ahead of its own status job (the BLM must see the
+  detach first, L4a). A physical event that finds nothing queued, in flight or held is delivered by
+  its own thread through the same slot. Retirement drains the delivery in flight (bounded 1 s), drops
+  the shim's pending own events and lets held physical events through in order. The control thread's
+  stack is 512 KiB because it now runs the BLM's device callbacks.
+- **Departure accounting (T3).** A departure is swallowed only if it cancelled its still-queued attach;
+  if the attach already reached the BLM the departure is queued in order (after a held CDRP store).
+- **Startup qualification (T4).** `ready` also requires the BLM's AapConnectionManager initialised byte
+  (+4, set by ACM::Init after the CDRP registration and four timer initialisers); the shim learns the
+  object from the BLM's own CDRP registration (caller in the BLM's text) and polls the byte.
+
+## Review decisions (round 3, 2026-11-18)
+
+Not accepted, with reasons: provenance of an untagged late status 0 beyond the current owner/progress
+heuristics (the receiver's status carries no session identity); automatic reconciliation of physical
+device presence after exceptional replay or overflow (documented residual, a re-plug); FIFO grammar
+and inode hardening (unchanged from round 2).
 
 Not validated on the CMU: QEMU/PRoot runs with peer stubs are not vehicle validation.

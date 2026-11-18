@@ -50,6 +50,7 @@
 #define TEARDOWN_HOLD_MS 10000   /* wait for the old session's terminal status */
 #define SERIAL_MAX 63            /* BLM serial fields are 64 bytes */
 #define HOLD_SLOTS 32            /* see README: one phone + one USB device need at most a few */
+#define HOLD_PHYS (HOLD_SLOTS - 4) /* physical events; the rest is reserved for the shim's own */
 
 enum { ST_IDLE, ST_ARMING, ST_ARMED, ST_STARTING, ST_ACTIVE };
 static const char *const state_name[] = {"idle", "arming", "armed", "starting", "active"};
@@ -187,98 +188,202 @@ static void fill_fake(sDevMgrDeviceInfo *d, const char *serial, const char *name
     snprintf(d->usb_serial, WAA_DEVINFO_FIELD, "%s", serial);
     snprintf(d->bt_mac, sizeof d->bt_mac, "%s", mac);
 }
-/* Actions decided under g_mx, executed after it is released. */
-enum { A_POST_ATTACH = 1, A_POST_DETACH = 2 };
-static void act(int a, const char *serial, const char *name, const char *mac)
-{
-    if (!a) return;
-    sDevMgrDeviceInfo d;
-    uint32_t cause[2] = {0, 0};
-    fill_fake(&d, serial, name, mac);
-    if ((a & A_POST_DETACH) && g_orig.disabled) {
-        push(EV_FAKE_DETACH, 0, 0);
-        g_orig.disabled(g_devmgr_proc, &d, cause, g_devmgr_user);
-    }
-    if ((a & A_POST_ATTACH) && g_orig.enabled) {
-        push(EV_FAKE_ATTACH, 0, 0);
-        g_orig.enabled(g_devmgr_proc, &d, g_devmgr_user);
-    }
-    wake();
-}
 #define LOCK() pthread_mutex_lock(&g_mx)
 #define UNLOCK() pthread_mutex_unlock(&g_mx)
-/* identity snapshot for act() */
-struct ident { char serial[WAA_DEVINFO_FIELD], name[WAA_DEVINFO_FIELD], mac[18]; };
-static void ident_locked(struct ident *i)
-{
-    memcpy(i->serial, O.serial, sizeof i->serial);
-    memcpy(i->name, O.name, sizeof i->name);
-    memcpy(i->mac, O.mac, sizeof i->mac);
-}
 
-/* End the current attempt as a cable pull. Returns the actions to execute after unlocking. */
-static int end_locked(int reason, uint32_t detail)
-{
-    int prev = O.state;
-    if (prev == ST_IDLE) return 0;
-    O.state = ST_IDLE;
-    O.seq++;
-    if (prev == ST_ARMING) { O.arming_lost = reason; return 0; } /* the arm never won */
-    O.end_reason = reason;
-    O.end_detail = detail;
-    O.ended++;
-    if (prev < ST_STARTING || O.retired || !O.attach_posted) return 0; /* nothing reached the BLM */
-    O.teardown = 1;           /* successors wait for the attempt's terminal status */
-    O.detach_pending = 1;
-    /* the receiver rejects a stop during its start (0x109, not retried by the BLM) */
-    if (prev == ST_ACTIVE || O.progress) { O.detach_pending = 0; return A_POST_DETACH; }
-    return 0;
-}
+/* ---- the delivery queue: one FIFO and one in-flight slot (g_mx) ---------------------------
+ * Everything the shim hands to the BLM's device callbacks goes through here: physical devmgr/CDRP
+ * events that must wait (a wireless session or its teardown owns the device record) or are merely
+ * ordered behind a pending delivery, and the shim's own fake attach/detach. Producers only record
+ * under the lock. Delivery is serialised by one in-flight slot: the dispatcher (normally the control
+ * thread) takes the first deliverable entry, re-validates it and snapshots the callback under the
+ * lock, marks the slot in flight, delivers outside the lock, then frees the slot. A physical event
+ * that finds the queue empty, nothing in flight and no hold is delivered by its own thread through
+ * the same slot. Held physical events are not deliverable while HOLDING; the shim's fake events are
+ * (they are what ends the hold), so they overtake held physical events and nothing else. */
+enum { K_ATTACH = 1, K_DETACH, K_CDRP, K_FAKE_ATTACH, K_FAKE_DETACH };
+#define PHYS(k) ((k) <= K_CDRP)
 #define HOLDING_LOCKED() (!O.retired && (O.state >= ST_STARTING || O.teardown))
-
-/* ---- the hold ring (g_mx): devmgr and CDRP events in arrival order ----------------------- */
-enum { K_ATTACH = 1, K_DETACH, K_CDRP };
 struct held {
     int kind, dead;
-    unsigned gen;                  /* registration generation of the target */
+    unsigned gen, token;           /* registration generation (physical) / attempt (fake) */
     void *proc, *user, *conn;
     uint32_t cause[2], type, len;
     char serial[SERIAL_MAX + 1];   /* CDRP */
-    sDevMgrDeviceInfo info;        /* devmgr */
+    sDevMgrDeviceInfo info;        /* devmgr, or the fake device */
 };
 static struct held g_hold[HOLD_SLOTS];
 static unsigned g_hold_r, g_hold_w;
-/* Returns 1 if held, 0 if the caller must deliver now (not holding, or overflow). */
-static int hold_locked(struct held *h)
+static int g_in_flight;            /* one delivery is outside the lock */
+static pthread_cond_t g_done = PTHREAD_COND_INITIALIZER;
+static int live_locked(void)
 {
-    if (!(HOLDING_LOCKED() || g_hold_w != g_hold_r)) return 0;
-    if (g_hold_w - g_hold_r >= HOLD_SLOTS) {
-        /* never drop a physical event: deliver it now (out of order), end the attempt and keep
-         * wireless unavailable for this boot */
-        O.overflow = 1;
-        O.seq++;
-        push(EV_OVERFLOW, h->kind, h->info.handle);
-        return 0;
+    while (g_hold_r != g_hold_w && g_hold[g_hold_r % HOLD_SLOTS].dead) g_hold_r++;
+    return g_hold_r != g_hold_w;
+}
+/* Wait (bounded) until no delivery is in flight. g_mx held; returns 1 if the slot is free. */
+static int wait_flight_locked(long long ms)
+{
+    while (g_in_flight && ms > 0) {
+        struct timespec t;
+        syscall(SYS_clock_gettime, CLOCK_REALTIME, &t); /* pthread_cond_timedwait's clock */
+        t.tv_nsec += 20 * 1000000L;
+        if (t.tv_nsec >= 1000000000L) { t.tv_sec++; t.tv_nsec -= 1000000000L; }
+        pthread_cond_timedwait(&g_done, &g_mx, &t);
+        ms -= 20;
     }
+    return !g_in_flight;
+}
+static void flight_done(void)
+{
+    LOCK();
+    g_in_flight = 0;
+    pthread_cond_broadcast(&g_done);
+    UNLOCK();
+}
+static int append_locked(const struct held *h)
+{
+    unsigned room = PHYS(h->kind) ? HOLD_PHYS : HOLD_SLOTS; /* fake events keep a reserve */
+    live_locked();
+    if (g_hold_w - g_hold_r >= room) return 0;
     g_hold[g_hold_w % HOLD_SLOTS] = *h;
     g_hold_w++;
     O.seq++;
-    push(EV_HOLD, h->kind, h->kind == K_CDRP ? h->type : h->info.handle);
+    push(EV_HOLD, h->kind, PHYS(h->kind) ? h->info.handle : h->token);
     return 1;
 }
-/* A device that leaves while held: its held attach(es) and its held CDRP store vanish with it. */
-static int cancel_locked(uint32_t handle, const char *serial, int dev)
+/* The shim's own device for the current identity, delivered in queue order. */
+static void enqueue_fake_locked(int kind, unsigned token)
+{
+    struct held h;
+    memset(&h, 0, sizeof h);
+    h.kind = kind;
+    h.token = token;
+    fill_fake(&h.info, O.serial, O.name, O.mac);
+    if (!append_locked(&h)) { O.overflow = 1; O.seq++; push(EV_OVERFLOW, kind, token); }
+}
+
+/* End the current attempt as a cable pull (the fake detach is queued, never posted here). */
+static void end_locked(int reason, uint32_t detail)
+{
+    int prev = O.state;
+    if (prev == ST_IDLE) return;
+    O.state = ST_IDLE;
+    O.seq++;
+    if (prev == ST_ARMING) { O.arming_lost = reason; return; } /* the arm never won */
+    O.end_reason = reason;
+    O.end_detail = detail;
+    O.ended++;
+    if (prev < ST_STARTING || O.retired || !O.attach_posted) return; /* nothing reached the BLM */
+    O.teardown = 1;           /* successors wait for the attempt's terminal status */
+    O.detach_pending = 1;
+    /* the receiver rejects a stop during its start (0x109, not retried by the BLM) */
+    if (prev == ST_ACTIVE || O.progress) { O.detach_pending = 0; enqueue_fake_locked(K_FAKE_DETACH, O.attempt); }
+}
+
+/* Deliver one entry. Returns 1 if an entry was consumed, 0 if none is deliverable or the in-flight
+ * slot is taken. */
+static int dispatch_one(void)
+{
+    struct held h;
+    waa_enabled_cb en = 0;
+    waa_disabled_cb dis = 0;
+    waa_cdrp_device_cb cd = 0;
+    void *proc = 0, *user = 0;
+    LOCK();
+    struct held *p = 0;
+    if (!g_in_flight && live_locked()) {
+        int hold = HOLDING_LOCKED();
+        for (unsigned i = g_hold_r; i != g_hold_w && !p; i++) {
+            struct held *q = &g_hold[i % HOLD_SLOTS];
+            if (!q->dead && (!PHYS(q->kind) || !hold)) p = q;
+        }
+    }
+    if (!p) { UNLOCK(); return 0; }
+    h = *p;
+    p->dead = 1;
+    int go;
+    if (PHYS(h.kind)) {
+        proc = h.proc; user = h.user;
+        go = h.kind == K_CDRP ? O.cdrp_registered && h.gen == g_cdrp_gen : h.gen == g_reg_gen;
+    } else {
+        proc = g_devmgr_proc; user = g_devmgr_user;
+        go = !O.retired && (h.kind == K_FAKE_DETACH || (O.state == ST_STARTING && O.attempt == h.token));
+        if (go && h.kind == K_FAKE_ATTACH) O.attach_posted = 1; /* re-validated, now handed over */
+    }
+    en = g_orig.enabled; dis = g_orig.disabled; cd = g_cdrp_cb; /* callback paired with the decision */
+    if (go) g_in_flight = 1;
+    O.seq++;
+    UNLOCK();
+    if (!go) { push(EV_DROP_STALE, h.kind, h.token); return 1; }
+    push(h.kind == K_FAKE_ATTACH ? EV_FAKE_ATTACH : h.kind == K_FAKE_DETACH ? EV_FAKE_DETACH : EV_REPLAY,
+         h.kind, h.token);
+    if ((h.kind == K_ATTACH || h.kind == K_FAKE_ATTACH) && en) en(proc, &h.info, user);
+    else if ((h.kind == K_DETACH || h.kind == K_FAKE_DETACH) && dis) dis(proc, &h.info, h.cause, user);
+    else if (h.kind == K_CDRP && cd) cd(h.conn, h.type, h.serial, h.len, h.user);
+    flight_done();
+    return 1;
+}
+static void dispatch_all(void) { while (dispatch_one()) {} }
+/* Deliver everything deliverable now, waiting (bounded) for a delivery in flight on another thread. */
+static void dispatch_sync(void)
+{
+    for (int i = 0; i < 50; i++) {
+        dispatch_all();
+        LOCK();
+        int more = g_in_flight;
+        if (more) wait_flight_locked(20);
+        UNLOCK();
+        if (!more) return;
+    }
+}
+
+/* A physical event: delivered now through the in-flight slot if nothing is queued, in flight or
+ * held; otherwise queued. Overflow: delivered at once anyway (never dropped, after the delivery in
+ * flight), the attempt ends and wireless stays unavailable for this process. g_mx held on entry,
+ * released on return. */
+static void physical_unlock(struct held *h)
+{
+    int direct = !live_locked() && !g_in_flight && !HOLDING_LOCKED();
+    if (!direct && !append_locked(h)) {
+        O.overflow = 1;
+        O.seq++;
+        push(EV_OVERFLOW, h->kind, h->info.handle);
+        end_locked(END_OVERFLOW, h->info.handle);
+        direct = 1;
+        wait_flight_locked(1000);
+    }
+    waa_enabled_cb en = g_orig.enabled;
+    waa_disabled_cb dis = g_orig.disabled;
+    waa_cdrp_device_cb cd = g_cdrp_cb;
+    if (direct) g_in_flight = 1;
+    UNLOCK();
+    if (direct) {
+        if (h->kind == K_ATTACH && en) en(h->proc, &h->info, h->user);
+        else if (h->kind == K_DETACH && dis) dis(h->proc, &h->info, h->cause, h->user);
+        else if (h->kind == K_CDRP && cd) cd(h->conn, h->type, h->serial, h->len, h->user);
+        flight_done();
+    }
+    wake();
+}
+
+/* Departure: a device whose attach is still queued (not yet delivered) vanishes with it, together
+ * with its queued CDRP store; the departure itself is then swallowed. If its attach already reached
+ * the BLM, nothing is cancelled and the departure is delivered in order. */
+static int cancel_attach_locked(uint32_t handle, const char *serial)
 {
     int n = 0;
     for (unsigned i = g_hold_r; i != g_hold_w; i++) {
         struct held *h = &g_hold[i % HOLD_SLOTS];
-        if (h->dead) continue;
-        if ((dev && h->kind == K_ATTACH && h->info.handle == handle) ||
-            (serial && serial[0] && h->kind == K_CDRP && h->type == 4 && !strcmp(h->serial, serial)) ||
-            (dev && serial && serial[0] && h->kind == K_ATTACH && !strncmp(h->info.usb_serial, serial, SERIAL_MAX))) {
+        if (!h->dead && h->kind == K_ATTACH &&
+            (h->info.handle == handle || (serial[0] && !strncmp(h->info.usb_serial, serial, SERIAL_MAX)))) {
             h->dead = 1;
             n++;
         }
+    }
+    for (unsigned i = g_hold_r; n && serial[0] && i != g_hold_w; i++) {
+        struct held *h = &g_hold[i % HOLD_SLOTS];
+        if (!h->dead && h->kind == K_CDRP && h->type == 4 && !strcmp(h->serial, serial)) h->dead = 1;
     }
     if (n) { O.seq++; push(EV_CANCEL_HELD, handle, (uint32_t)n); }
     return n;
@@ -286,46 +391,30 @@ static int cancel_locked(uint32_t handle, const char *serial, int dev)
 
 static void w_enabled_(void *proc, sDevMgrDeviceInfo *info, void *user)
 {
-    int a = 0, held = 0, ovf = 0;
-    struct ident id;
+    if (!info) { if (g_orig.enabled) g_orig.enabled(proc, info, user); return; }
+    struct held h;
+    memset(&h, 0, sizeof h);
+    h.kind = K_ATTACH; h.proc = proc; h.user = user;
+    memcpy(&h.info, info, sizeof h.info);
     LOCK();
-    if (info) {
-        if (info->type == WAA_DEVTYPE_AA && O.state != ST_IDLE) a = end_locked(END_USB_AA, info->handle);
-        struct held h;
-        memset(&h, 0, sizeof h);
-        h.kind = K_ATTACH; h.proc = proc; h.user = user; h.gen = g_reg_gen;
-        memcpy(&h.info, info, sizeof h.info);
-        held = hold_locked(&h);
-        if (!held && O.overflow) { ovf = 1; a |= end_locked(END_OVERFLOW, info->handle); }
-    }
-    ident_locked(&id);
-    UNLOCK();
-    act(a, id.serial, id.name, id.mac);
-    if (!held && g_orig.enabled) g_orig.enabled(proc, info, user);
-    if (held || ovf) wake();
+    h.gen = g_reg_gen;
+    if (info->type == WAA_DEVTYPE_AA && O.state != ST_IDLE) end_locked(END_USB_AA, info->handle);
+    physical_unlock(&h);
 }
 static void w_disabled_(void *proc, sDevMgrDeviceInfo *info, void *cause, void *user)
 {
-    int held = 0, gone = 0, a = 0;
-    struct ident id;
+    if (!info) { if (g_orig.disabled) g_orig.disabled(proc, info, cause, user); return; }
+    struct held h;
+    memset(&h, 0, sizeof h);
+    h.kind = K_DETACH; h.proc = proc; h.user = user;
+    if (cause) memcpy(h.cause, cause, sizeof h.cause);
+    memcpy(&h.info, info, sizeof h.info);
+    char serial[SERIAL_MAX + 1];
+    snprintf(serial, sizeof serial, "%.*s", SERIAL_MAX, info->usb_serial);
     LOCK();
-    if (info) {
-        gone = cancel_locked(info->handle, info->usb_serial, 1) > 0;
-        if (!gone) {
-            struct held h;
-            memset(&h, 0, sizeof h);
-            h.kind = K_DETACH; h.proc = proc; h.user = user; h.gen = g_reg_gen;
-            if (cause) memcpy(h.cause, cause, sizeof h.cause);
-            memcpy(&h.info, info, sizeof h.info);
-            held = hold_locked(&h);
-            if (!held && O.overflow) a = end_locked(END_OVERFLOW, info->handle);
-        }
-    }
-    ident_locked(&id);
-    UNLOCK();
-    act(a, id.serial, id.name, id.mac);
-    if (gone || held) { wake(); return; }
-    if (g_orig.disabled) g_orig.disabled(proc, info, cause, user);
+    h.gen = g_reg_gen;
+    if (cancel_attach_locked(info->handle, serial)) { UNLOCK(); wake(); return; }
+    physical_unlock(&h);
 }
 static void w_notify_(void *proc, sDevMgrDeviceInfo *info, uint32_t up, void *user)
 {
@@ -406,9 +495,8 @@ static int is_pseudo_locked(const char *s)
 EXPORT int aap_start_session(void **session, uint8_t *start_info)
 {
     typedef int (*fn)(void **, uint8_t *);
-    int install = 0, mine = 0, tracked = 0, prev_owner = 0, prev_wp = 0, prev_wd = 0, a = 0;
+    int install = 0, mine = 0, tracked = 0, prev_owner = 0, prev_wp = 0, prev_wd = 0;
     unsigned prev_attempt = 0;
-    struct ident id;
     if (g_pin == PIN_OK) {
         LOCK();
         if (!O.retired && start_info) {
@@ -425,12 +513,11 @@ EXPORT int aap_start_session(void **session, uint8_t *start_info)
                 O.owner = OWN_WIRED; /* a wired start never runs under a live attempt */
                 O.owner_attempt = 0;
                 O.wired_progress = O.wired_down = 0;
-                if (O.state != ST_IDLE) a = end_locked(END_WIRED, 0);
+                if (O.state != ST_IDLE) end_locked(END_WIRED, 0);
             }
             O.seq++;
             install = session && *session && *session != O.obs_session;
         }
-        ident_locked(&id);
         UNLOCK();
         if (install) install_observer(*session); /* the BLM uses this session now */
         if (mine) {
@@ -439,7 +526,6 @@ EXPORT int aap_start_session(void **session, uint8_t *start_info)
         } else if (start_info) {
             push(EV_WIRED_START, 0, 0);
         }
-        act(a, id.serial, id.name, id.mac);
         wake();
     }
     fn real_ = (fn)real(R_START);
@@ -480,15 +566,12 @@ EXPORT int aap_device_connection_status(void **session, uint8_t *st)
 /* ---- H6 / H6b / H7 ---------------------------------------------------------------------- */
 static int cdrp_pseudo(uint32_t mode, const char *serial)
 {
-    int mine = 0, a = 0;
-    struct ident id;
+    int mine = 0;
     if (g_pin != PIN_OK) return 0;
     LOCK();
     mine = is_pseudo_locked(serial);
-    if (mine && mode == 4) a = end_locked(END_MODE_MTP, mode);
-    ident_locked(&id);
+    if (mine && mode == 4) end_locked(END_MODE_MTP, mode);
     UNLOCK();
-    act(a, id.serial, id.name, id.mac);
     if (mine) wake();
     return mine;
 }
@@ -509,31 +592,26 @@ EXPORT int CDRP_SetConfirmationDialogResult(void *conn, uint32_t mode, const cha
 }
 static void w_cdrp(void *conn, uint32_t type, const char *serial, uint32_t len, void *user)
 {
-    int held = 0, gone = 0, a = 0;
-    struct ident id;
-    char s[SERIAL_MAX + 1];
+    struct held h;
     uint32_t n = 0;
     if (serial) while (n < len && n < SERIAL_MAX && serial[n]) n++;
-    memcpy(s, serial ? serial : "", n);
-    s[n] = 0;
+    memset(&h, 0, sizeof h);
+    h.kind = K_CDRP; h.conn = conn; h.user = user; h.type = type; h.len = n;
+    memcpy(h.serial, serial ? serial : "", n);
     LOCK();
-    {
-        if (type == 0) gone = cancel_locked(0, s, 0) > 0; /* the MTP device left while held */
-        if (!gone) {
-            struct held h;
-            memset(&h, 0, sizeof h);
-            h.kind = K_CDRP; h.conn = conn; h.user = user; h.type = type; h.len = n; h.gen = g_cdrp_gen;
-            memcpy(h.serial, s, n + 1);
-            held = hold_locked(&h);
-            if (!held && O.overflow) a = end_locked(END_OVERFLOW, type);
+    h.gen = g_cdrp_gen;
+    if (type == 0) { /* the MTP device left while its store is still queued: both vanish */
+        int gone = 0;
+        for (unsigned i = g_hold_r; i != g_hold_w; i++) {
+            struct held *q = &g_hold[i % HOLD_SLOTS];
+            if (!q->dead && q->kind == K_CDRP && q->type == 4 && !strcmp(q->serial, h.serial)) { q->dead = 1; gone++; }
         }
+        if (gone) { O.seq++; push(EV_CANCEL_HELD, 0, (uint32_t)gone); UNLOCK(); wake(); return; }
     }
-    ident_locked(&id);
-    UNLOCK();
-    act(a, id.serial, id.name, id.mac);
-    if (gone || held) { wake(); return; }
-    if (g_cdrp_cb) g_cdrp_cb(conn, type, serial, len, user);
+    physical_unlock(&h);
 }
+/* The BLM's AapConnectionManager: the `user` of its own CDRP registration (ACM::Init 0x79ad4). */
+static uint8_t *g_acm;
 EXPORT int CDRP_ConnectedDeviceSignal_enable(void *conn, uint32_t enable, waa_cdrp_device_cb cb, void *user)
 {
     typedef int (*fn)(void *, uint32_t, waa_cdrp_device_cb, void *);
@@ -555,12 +633,17 @@ EXPORT int CDRP_ConnectedDeviceSignal_enable(void *conn, uint32_t enable, waa_cd
         return r;
     }
     if (!cb) return real_(conn, enable, cb, user);
+    Dl_info ci;
+    int from_blm = g_blm_base && dladdr(__builtin_return_address(0), &ci) && (uintptr_t)ci.dli_fbase == g_blm_base;
+    LOCK();
     int first = !O.cdrp_registered;
     if (first) g_cdrp_cb = cb; /* no older live wrapper to protect */
+    UNLOCK();
     int r = real_(conn, enable, w_cdrp, user);
     LOCK();
     if (r == 0) {
         if (!first) { g_cdrp_cb = cb; g_cdrp_gen++; } /* held entries of the old target go stale */
+        if (from_blm) g_acm = user; /* readiness waits for its initialised byte (T4) */
         O.cdrp_registered = 1;
         O.seq++;
     }
@@ -574,20 +657,25 @@ EXPORT int CDRP_ConnectedDeviceSignal_enable(void *conn, uint32_t enable, waa_cd
 static void retire(void)
 {
     if (g_pin != PIN_OK) return;
-    pthread_mutex_lock(&g_arm_mx); /* waits for an `arm` in flight (one IPC, <= ~6 s) */
+    /* An `arm` in flight: after the first arm of a generation this is local admission only (no
+     * receiver IPC, see cmd_arm); the first one can take one IPC (<= 6 s if the receiver hangs). */
+    pthread_mutex_lock(&g_arm_mx);
     LOCK();
     if (!O.retired) {
-        end_locked(END_SERVICE_STOP, 0); /* no fake callback into a retiring BLM */
-        O.retired = 1;
+        O.retired = 1;                   /* first: end_locked then queues nothing */
+        end_locked(END_SERVICE_STOP, 0);
         O.teardown = 0;
         O.detach_pending = 0;
         O.obs_session = 0; /* a new session at a recycled address must be re-observed */
+        for (unsigned i = g_hold_r; i != g_hold_w; i++) /* the shim's own pending deliveries are dropped */
+            if (!PHYS(g_hold[i % HOLD_SLOTS].kind)) g_hold[i % HOLD_SLOTS].dead = 1;
         O.seq++;
     }
+    wait_flight_locked(1000); /* drain: the single delivery in flight completes (a BLM queue post) */
     UNLOCK();
     pthread_mutex_unlock(&g_arm_mx);
     push(EV_RETIRED, 0, 0);
-    wake(); /* the control thread now flushes held events straight through */
+    wake(); /* the control thread now delivers held physical events straight through, in order */
 }
 EXPORT int RM_CONS_UnsubscribeFromEvent(void *a, void *b, void *c, void *d)
 {
@@ -610,9 +698,7 @@ static int status_observer(void *user, void *info)
 {
     uint32_t st = info ? ((uint32_t *)info)[0] : 0xffffffffu;
     uint32_t detail = info ? ((uint32_t *)info)[1] : 0;
-    int a = 0, terminal_wireless = 0;
-    unsigned token = 0;
-    struct ident id;
+    int pre = 0, terminal_wireless = 0;
     push(EV_STATUS, st, detail);
     LOCK();
     if (!O.retired) {
@@ -621,20 +707,21 @@ static int status_observer(void *user, void *info)
         int down = st == WAA_ST_DISCONNECTED || st == WAA_ST_INVALID;
         if (O.detach_pending && cur && st != WAA_ST_TCP_ACCEPTED && O.owner == OWN_WIRELESS) {
             O.detach_pending = 0; /* the receiver answered the attempt's start */
-            a |= A_POST_DETACH;
+            enqueue_fake_locked(K_FAKE_DETACH, O.attempt);
+            pre = 1;
         }
         if (st == WAA_ST_TCP_ACCEPTED) {
             if (O.state == ST_ARMED) {
                 if (O.owner == OWN_WIRED) {
-                    a |= end_locked(END_WIRED, 0); /* never start over a wired session */
+                    end_locked(END_WIRED, 0); /* never start over a wired session */
                 } else {
                     O.state = ST_STARTING;
                     O.attempt++;
                     O.progress = 0;
                     O.attach_posted = 0;
                     O.seq++;
-                    token = O.attempt;
-                    a |= A_POST_ATTACH; /* worker: StoreDeviceInfo + StartSession (committed below) */
+                    /* worker: StoreDeviceInfo + StartSession; the dispatcher re-validates the token */
+                    enqueue_fake_locked(K_FAKE_ATTACH, O.attempt);
                 }
             }
         } else if (O.owner == OWN_WIRED) {
@@ -653,8 +740,9 @@ static int status_observer(void *user, void *info)
             if ((st == WAA_ST_CONNECTING || st == WAA_ST_CONNECTED) && O.owner == OWN_WIRELESS) O.progress = 1;
             if (st == WAA_ST_CONNECTED && O.state == ST_STARTING && O.owner == OWN_WIRELESS) { O.state = ST_ACTIVE; O.seq++; }
             if (down && O.state >= ST_STARTING) {
-                a |= end_locked(st ? END_DISCONNECTED : END_SESSION_GONE, st ? detail : 0);
-                if (O.detach_pending) { O.detach_pending = 0; a |= A_POST_DETACH; } /* answered */
+                end_locked(st ? END_DISCONNECTED : END_SESSION_GONE, st ? detail : 0);
+                if (O.detach_pending) { O.detach_pending = 0; enqueue_fake_locked(K_FAKE_DETACH, O.attempt); }
+                pre = 1;
             }
             if (st == WAA_ST_INVALID) {
                 terminal_wireless = O.teardown;
@@ -670,21 +758,12 @@ static int status_observer(void *user, void *info)
             O.seq++;
         }
     }
-    ident_locked(&id);
     UNLOCK();
-    act(a & A_POST_DETACH, id.serial, id.name, id.mac);   /* queued before this status' own job */
+    /* A fake detach decided by this status must reach the BLM's queue before this status' own job
+     * (otherwise the BLM takes its not-responding path): run the dispatcher here, in queue order. */
+    if (pre) dispatch_sync();
     waa_status_cb prev = g_prev_status;
     int r = prev ? prev(user, info) : 0;
-    if (a & A_POST_ATTACH) {
-        /* commit only if the attempt is still the one decided above (a wired start or an end may
-         * have run in between); otherwise nothing of it ever reached the BLM */
-        LOCK();
-        int go = O.state == ST_STARTING && O.attempt == token && !O.retired;
-        if (go) O.attach_posted = 1;
-        UNLOCK();
-        if (go) act(A_POST_ATTACH, id.serial, id.name, id.mac);
-        else push(EV_DROP_STALE, 9, token);
-    }
     if (terminal_wireless) {
         /* the terminal status' own BLM job (Deactivate -> ClearDeviceInfo) is queued now */
         LOCK();
@@ -739,7 +818,9 @@ static const char *why_not_ready_locked(void)
     return g_pin != PIN_OK ? "pin" : O.retired ? "retired" : O.overflow ? "hold-overflow"
          : O.state != ST_IDLE ? "busy" : O.teardown ? "teardown" : O.unconfirmed ? "cleanup-unconfirmed"
          : O.owner == OWN_WIRED ? "wired-session" : !O.registered ? "no-devmgr-registration"
-         : !O.cdrp_registered ? "no-cdrp-registration" : g_hold_w != g_hold_r ? "held-events" : 0;
+         : !O.cdrp_registered ? "no-cdrp-registration"
+         : !g_acm || g_acm[WAA_ACM_INITIALISED] != 1 ? "blm-init" /* ACM::Init sets it last (0x79b00) */
+         : live_locked() || g_in_flight ? "held-events" : 0;
 }
 static int write_state(void)
 {
@@ -796,6 +877,31 @@ static int private_obj(const char *p, mode_t type)
     return !lstat(p, &s) && (s.st_mode & S_IFMT) == type && s.st_uid == geteuid() && !(s.st_mode & 077);
 }
 
+/* T1: the receiver keeps its TCP listener for the life of its session (it is destroyed only by
+ * aap_service_destroy_session, replaced by an update with another address, and its accept thread
+ * stops only after 20 consecutive accept failures). The first successful update for an ip:port is
+ * the only receiver IPC an `arm` needs in this generation; later arms for the same ip:port only check
+ * locally that the listening socket still exists (kernel table), and fall back to one IPC if not. */
+static char g_lst_ip[64];
+static unsigned g_lst_port;
+static int listener_alive(const char *ip, unsigned port)
+{
+    unsigned a, b, c, d;
+    char tail;
+    if (sscanf(ip, "%u.%u.%u.%u%c", &a, &b, &c, &d, &tail) != 4 || a > 255 || b > 255 || c > 255 || d > 255) return 0;
+    unsigned want = a | b << 8 | c << 16 | d << 24; /* /proc/net/tcp prints the address in host order */
+    FILE *f = fopen("/proc/net/tcp", "r");
+    if (!f) return 0;
+    char line[256];
+    int found = 0;
+    while (!found && fgets(line, sizeof line, f)) {
+        unsigned la, lp, st;
+        if (sscanf(line, " %*u: %8X:%4X %*8X:%*4X %2X", &la, &lp, &st) == 3 && st == 0x0a && lp == port &&
+            (la == want || la == 0)) found = 1;
+    }
+    fclose(f);
+    return found;
+}
 static int request_listener(uint8_t *s, const char *ip, unsigned port)
 {
     static waa_update_info info;
@@ -859,8 +965,14 @@ static void cmd_arm(char *args)
     if (!s[WAA_SESS_CONNECTED]) why = "no-aap-session";
     else {
         install_observer(s); /* the BLM's session is live: retirement cannot pass while we hold g_arm_mx */
-        rc = request_listener(s, ip, port);
-        if (rc) why = "update-info";
+        if (g_lst_port == port && !strcmp(g_lst_ip, ip) && listener_alive(ip, port)) {
+            rc = 0; /* local admission: the listener of this generation still listens */
+        } else {
+            g_lst_port = 0;
+            rc = request_listener(s, ip, port);
+            if (rc) why = "update-info";
+            else { snprintf(g_lst_ip, sizeof g_lst_ip, "%s", ip); g_lst_port = port; }
+        }
     }
     LOCK();
     if (!why && O.state == ST_ARMING && !O.retired && O.owner != OWN_WIRED) {
@@ -891,51 +1003,25 @@ static void handle_line(char *l)
     g_cmd_seq++;
     if (!strncmp(l, "arm ", 4)) cmd_arm(l + 4);
     else if (!strcmp(l, "end")) {
-        struct ident id;
         LOCK();
-        int a = end_locked(END_CONTROL, 0);
-        ident_locked(&id);
+        end_locked(END_CONTROL, 0);
         UNLOCK();
-        act(a, id.serial, id.name, id.mac);
         g_last_cmd = "end";
     } else if (!strcmp(l, "status")) g_last_cmd = "status";
     else g_last_cmd = "unknown-command";
     lg("cmd '%.60s' -> %s\n", l, g_last_cmd);
 }
 
-/* Replay held events in arrival order once nothing owns the device record (or after retirement:
- * straight through). Control thread only; g_mx is released around every call into the BLM. */
-static void replay_held(void)
-{
-    for (;;) {
-        struct held h;
-        LOCK();
-        if ((HOLDING_LOCKED() && !O.retired) || g_hold_r == g_hold_w) { UNLOCK(); return; }
-        h = g_hold[g_hold_r % HOLD_SLOTS];
-        g_hold_r++;
-        O.seq++;
-        int stale = (h.kind == K_CDRP ? h.gen != g_cdrp_gen || !O.cdrp_registered : h.gen != g_reg_gen);
-        UNLOCK();
-        if (h.dead) continue;
-        if (stale) { push(EV_DROP_STALE, h.kind, h.gen); continue; }
-        push(EV_REPLAY, h.kind, h.kind == K_CDRP ? h.type : h.info.handle);
-        if (h.kind == K_ATTACH && g_orig.enabled) g_orig.enabled(h.proc, &h.info, h.user);
-        else if (h.kind == K_DETACH && g_orig.disabled) g_orig.disabled(h.proc, &h.info, h.cause, h.user);
-        else if (h.kind == K_CDRP && g_cdrp_cb) g_cdrp_cb(h.conn, h.type, h.serial, h.len, h.user);
-    }
-}
-
 /* Control-thread deadlines (monotonic ms; 0 = not running). Called with g_mx held. */
 static struct { long long starting, teardown, pending, wired_down; unsigned attempt; } T;
-static int tick_locked(long long now)
+static void tick_locked(long long now)
 {
-    int a = 0;
     if (O.state != ST_STARTING) T.starting = 0;
     else if (!T.starting || T.attempt != O.attempt) { T.starting = now; T.attempt = O.attempt; }
-    else if (now - T.starting > START_TIMEOUT_MS) a |= end_locked(END_START_TIMEOUT, 0);
+    else if (now - T.starting > START_TIMEOUT_MS) end_locked(END_START_TIMEOUT, 0);
     if (!O.detach_pending) T.pending = 0;
     else if (!T.pending) T.pending = now;
-    else if (now - T.pending >= DETACH_HOLD_MS) { O.detach_pending = 0; a |= A_POST_DETACH; }
+    else if (now - T.pending >= DETACH_HOLD_MS) { O.detach_pending = 0; enqueue_fake_locked(K_FAKE_DETACH, O.attempt); }
     if (!O.teardown) T.teardown = 0;
     else if (!T.teardown) T.teardown = now;
     else if (now - T.teardown >= TEARDOWN_HOLD_MS) {
@@ -953,7 +1039,6 @@ static int tick_locked(long long now)
         O.wired_down = 0;
         O.seq++;
     }
-    return a;
 }
 
 static void *control_thread(void *arg)
@@ -967,17 +1052,20 @@ static void *control_thread(void *arg)
     for (;;) {
         /* work first, then sleep: every hook-side change writes a wake byte after it is visible */
         drain_ring();
-        struct ident id;
         LOCK();
         int s = O.state;
-        int a = tick_locked(mono_ms());
-        int busy = O.wired_down || O.state != ST_IDLE || O.teardown || O.detach_pending || g_hold_w != g_hold_r;
-        unsigned seq = O.seq;
-        ident_locked(&id);
+        tick_locked(mono_ms());
+        /* T4: the BLM sets its initialised byte without calling us: poll it until it is set */
+        static int acm_seen;
+        int acm_ok = g_acm && g_acm[WAA_ACM_INITIALISED] == 1;
+        if (acm_ok != acm_seen) { acm_seen = acm_ok; O.seq++; }
+        int busy = O.wired_down || O.state != ST_IDLE || O.teardown || O.detach_pending || live_locked() ||
+                   (g_acm && !acm_ok);
         UNLOCK();
-        if (a & A_POST_DETACH) lg("releasing a held detach\n");
-        act(a, id.serial, id.name, id.mac);
-        replay_held();
+        dispatch_all(); /* the single dispatcher: fake attach/detach and held events, in order */
+        LOCK();
+        unsigned seq = O.seq;
+        UNLOCK();
         if (s != last_state) { lg("state %s\n", state_name[s]); last_state = s; }
         if (seq != written && !write_state()) written = seq;
         int pending = written != seq;
@@ -1068,7 +1156,7 @@ static void activate_once(void)
         g_wake_w = pipefd[1];
         pthread_attr_init(&a);
         pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
-        pthread_attr_setstacksize(&a, 64 * 1024);
+        pthread_attr_setstacksize(&a, 512 * 1024); /* it runs the BLM's device callbacks (dispatcher) */
         if (pthread_create(&t, &a, control_thread, (void *)(intptr_t)fd)) why = "no control thread";
         pthread_attr_destroy(&a);
     }

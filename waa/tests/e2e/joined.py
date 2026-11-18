@@ -224,7 +224,10 @@ class Actor(wpp.AppPhone):
         require(armed, "missing real shim arm-ok")
         written = int(r.logged(r"pty_write_ms=(\d+)", self.dm)[1])
         check_order(int(armed[1]), written, received)
-        r.wait("service", r"IPaddress=127.0.0.1, Port no=5288,|Not restarting the TCP server as IP Address, Port No. and TCP recv buffer size are same", 8, self.sm)
+        # Only the generation's first arm reaches the receiver (shim: one listener IPC per ip:port);
+        # later arms are answered locally, so require that the listener was requested at some point.
+        if not re.search(r"IPaddress=127.0.0.1, Port no=5288,|Not restarting the TCP server", r.text("service")):
+            raise RuntimeError("no listener for 127.0.0.1:5288 was ever requested")
         config = (r.radio / "ap/hostapd.conf").read_text().splitlines()
         ap = dict(line.split("=", 1) for line in config)
         wpp.handshake(self, dict(ssid=ap["ssid"], key=ap["wpa_passphrase"], bssid="02:10:20:30:40:50"))

@@ -13,6 +13,9 @@ static ssize_t unit_read(int fd, void *buf, size_t n);
 #undef read
 #include <sys/mman.h>
 #include <sys/wait.h>
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
 
 static int g_fail;
 #define CHECK(c, ...) do { if (!(c)) { printf("FAIL %s:%d %s: ", __func__, __LINE__, #c); printf(__VA_ARGS__); printf("\n"); g_fail = 1; return; } } while (0)
@@ -37,7 +40,18 @@ static int before(const char *a, const char *b)
     const char *x = strstr(rec, a), *y = strstr(rec, b);
     return x && y && x < y;
 }
-static void t_enabled(void *p, sDevMgrDeviceInfo *i, void *u) { (void)p; (void)u; note("E:%x:%s", i->handle, i->usb_serial); }
+static void (*in_enabled)(void);
+static int enabled_sleep_ms;
+static void t_enabled(void *p, sDevMgrDeviceInfo *i, void *u)
+{
+    (void)p; (void)u;
+    note("E:%x:%s", i->handle, i->usb_serial);
+    void (*f)(void) = in_enabled;
+    in_enabled = 0;
+    if (f) f();
+    if (enabled_sleep_ms) usleep(enabled_sleep_ms * 1000);
+    note("Ee:%x", i->handle); /* the BLM callback returned */
+}
 static void t_disabled(void *p, sDevMgrDeviceInfo *i, void *c, void *u) { (void)p; (void)c; (void)u; note("D:%x:%s", i->handle, i->usb_serial); }
 static void t_notify(void *p, sDevMgrDeviceInfo *i, uint32_t up, void *u) { (void)p; (void)i; (void)up; (void)u; }
 static void t_cdrp(void *c, uint32_t type, const char *s, uint32_t l, void *u) { (void)c; (void)l; (void)u; note("C:%u:%s", type, s); }
@@ -84,6 +98,7 @@ static void dispatch(uint32_t st, uint32_t detail) /* as provide_callback_to_app
     uint32_t info[2] = {st, detail};
     waa_status_cb cb = *(waa_status_cb *)(sess + WAA_SESS_STATUS_CB);
     cb(0, info);
+    dispatch_all(); /* the control thread runs the dispatcher promptly after every change */
 }
 static uint8_t si_wifi[0x130], si_usb[0x130];
 static void *blm_session_storage;
@@ -95,11 +110,13 @@ static void mkdev(sDevMgrDeviceInfo *d, uint32_t type, uint32_t handle, const ch
     d->type = type; d->handle = handle;
     snprintf(d->usb_serial, sizeof d->usb_serial, "%s", serial);
 }
-static void attach(sDevMgrDeviceInfo *d) { reg_table->enabled((void *)7, d, (void *)3); }
-static void detach(sDevMgrDeviceInfo *d) { uint32_t c[2] = {0, 0}; reg_table->disabled((void *)7, d, c, (void *)3); }
-static void cdrp(uint32_t type, const char *s) { en_cb((void *)5, type, s, (uint32_t)strlen(s), (void *)6); }
+static void attach(sDevMgrDeviceInfo *d) { reg_table->enabled((void *)7, d, (void *)3); dispatch_all(); }
+static void detach(sDevMgrDeviceInfo *d) { uint32_t c[2] = {0, 0}; reg_table->disabled((void *)7, d, c, (void *)3); dispatch_all(); }
+static void cdrp(uint32_t type, const char *s) { en_cb((void *)5, type, s, (uint32_t)strlen(s), (void *)6); dispatch_all(); }
 static const char *why(void) { LOCK(); const char *w = why_not_ready_locked(); UNLOCK(); return w ? w : "ready"; }
-static const char *cmd(const char *l) { char b[160]; snprintf(b, sizeof b, "%s", l); handle_line(b); return g_last_cmd; }
+static const char *cmd(const char *l) { char b[160]; snprintf(b, sizeof b, "%s", l); handle_line(b); dispatch_all(); return g_last_cmd; }
+static uint8_t fake_acm_obj[64] = {[WAA_ACM_INITIALISED] = 1}; /* the BLM's AapConnectionManager */
+static void *const fake_acm = fake_acm_obj;
 static void noop(void) {}
 
 static void reset(void)
@@ -107,8 +124,12 @@ static void reset(void)
     memset(&O, 0, sizeof O);
     memset(&T, 0, sizeof T);
     g_hold_r = g_hold_w = 0;
+    g_in_flight = 0;
+    g_lst_port = 0;
+    g_acm = 0;
+    fake_acm_obj[WAA_ACM_INITIALISED] = 1;
     rec[0] = 0;
-    in_prev = 0; in_update = 0; update_ms = 0; start_rc = 0; reg_rc = WAA_DEVMGR_OK; en_rc = 0;
+    in_prev = 0; in_update = 0; update_ms = 0; in_enabled = 0; enabled_sleep_ms = 0; start_rc = 0; reg_rc = WAA_DEVMGR_OK; en_rc = 0;
     g_reg_gen = g_cdrp_gen = 0;
     memset(&g_orig, 0, sizeof g_orig);
     g_cdrp_cb = 0;
@@ -120,7 +141,7 @@ static void reset(void)
     waa_devmgr_reg r = {0, 0, 0, &t};
     uint32_t proc;
     eDevMgrRegisterProcess(&proc, WAA_DEVMGR_MIRROR_CTL, &r, (void *)3);
-    CDRP_ConnectedDeviceSignal_enable((void *)5, 1, t_cdrp, (void *)6);
+    CDRP_ConnectedDeviceSignal_enable((void *)5, 1, t_cdrp, fake_acm);
     rec[0] = 0;
 }
 /* armed -> accepted -> fake attach -> synthetic start -> CONNECTED */
@@ -148,7 +169,7 @@ static void r2_window_usb_attach(void)
     CHECK(!has("E:57414101"), "fake attach posted after a USB attach won: %s", rec);
     CHECK(has("E:2001:USBAOA0001"), "USB attach not delivered: %s", rec);
     CHECK(O.state == ST_IDLE && !O.teardown && !O.detach_pending && O.end_reason == END_USB_AA, "state %d td %d", O.state, O.teardown);
-    replay_held();
+    dispatch_all();
     tick_locked(1); tick_locked(100000);
     CHECK(!has("D:57414101"), "a fake detach followed an attach that never happened: %s", rec);
     ok("R2 USB attach between accept and fake attach: no fake attach, no teardown, USB delivered");
@@ -222,10 +243,10 @@ static void r2_wired_during_active(void)
     attach(&dev_usb_aa); /* USB AA wins: attempt ends, USB attach held until the terminal status */
     CHECK(O.state == ST_IDLE && O.teardown && !has("E:2001"), "%s", rec);
     dispatch(WAA_ST_DISCONNECTED, 0x118);
-    replay_held();
+    dispatch_all();
     CHECK(!has("E:2001"), "USB attach released before the terminal status: %s", rec);
     dispatch(WAA_ST_INVALID, 0);
-    replay_held();
+    dispatch_all();
     CHECK(before("P:0", "E:2001:USBAOA0001"), "USB attach must follow the old terminal status: %s", rec);
     ok("R2/R3 USB AA during an active session: held until the old session's terminal status, then delivered");
 }
@@ -244,7 +265,7 @@ static void r3_order_and_cancel(void)
     cmd("end");
     dispatch(WAA_ST_DISCONNECTED, 0x118);
     dispatch(WAA_ST_INVALID, 0);
-    replay_held();
+    dispatch_all();
     CHECK(before("P:0", "E:2002:USBMTP0001") && before("E:2002:USBMTP0001", "C:4:USBMTP0001"),
           "arrival order across sources: %s", rec);
     CHECK(!has("USBMTP0002"), "departed device leaked: %s", rec);
@@ -257,14 +278,14 @@ static void r3_cdrp_cancel_and_reregister(void)
     cdrp(4, "USBMTP0001");
     cdrp(0, "USBMTP0001");
     cdrp(4, "USBMTP0003");
-    CDRP_ConnectedDeviceSignal_enable((void *)5, 1, t_cdrp2, (void *)6); /* re-registration */
+    CDRP_ConnectedDeviceSignal_enable((void *)5, 1, t_cdrp2, fake_acm); /* re-registration */
     cdrp(4, "USBMTP0004");                                              /* new target */
     en_rc = -1;
-    CDRP_ConnectedDeviceSignal_enable((void *)5, 1, t_cdrp, (void *)6);  /* failed: no change */
+    CDRP_ConnectedDeviceSignal_enable((void *)5, 1, t_cdrp, fake_acm);  /* failed: no change */
     en_rc = 0;
     cmd("end");
     dispatch(WAA_ST_INVALID, 0);
-    replay_held();
+    dispatch_all();
     CHECK(!has("USBMTP0001"), "CDRP 4+0 must vanish: %s", rec);
     CHECK(!has("USBMTP0003"), "an entry for the old target was delivered: %s", rec);
     CHECK(has("C2:4:USBMTP0004") && !has("C:4:USBMTP0004"), "new target / failed re-registration: %s", rec);
@@ -277,7 +298,7 @@ static void r3_cdrp_cancel_and_reregister(void)
     CHECK(g_orig.enabled == t_enabled, "a failed registration replaced the target");
     reg_rc = WAA_DEVMGR_OK;
     /* disable deregisters: readiness says so */
-    CDRP_ConnectedDeviceSignal_enable((void *)5, 0, t_cdrp2, (void *)6);
+    CDRP_ConnectedDeviceSignal_enable((void *)5, 0, t_cdrp2, fake_acm);
     CHECK(!strcmp(why(), "no-cdrp-registration"), "%s", why());
     ok("R3/R5 CDRP 4 then 0 cancel; re-registration invalidates old entries; failed registrations change "
        "nothing; disable is visible in readiness");
@@ -286,16 +307,16 @@ static void r3_overflow(void)
 {
     reset();
     CHECK(to_active(), "%s", rec);
-    for (int i = 0; i < HOLD_SLOTS; i++) cdrp(4, "USBMTP0001");
+    for (int i = 0; i < HOLD_PHYS; i++) cdrp(4, "USBMTP0001");
     CHECK(!has("C:4") && O.state == ST_ACTIVE, "%s", rec);
     attach(&dev_mtp); /* one more: delivered now, attempt ends, wireless unavailable for this boot */
     CHECK(has("E:2002:USBMTP0001") && O.overflow && O.end_reason == END_OVERFLOW, "%s", rec);
     CHECK(has("D:57414101"), "overflow must end the attempt as a cable pull: %s", rec);
     dispatch(WAA_ST_INVALID, 0);
-    replay_held();
+    dispatch_all();
     int n = 0;
     for (const char *p = rec; (p = strstr(p, "C:4:USBMTP0001")); p++) n++;
-    CHECK(n == HOLD_SLOTS, "held entries delivered %d", n);
+    CHECK(n == HOLD_PHYS, "held entries delivered %d", n);
     CHECK(!strcmp(why(), "hold-overflow"), "%s", why());
     CHECK(!strcmp(cmd("arm 02:00:00:00:00:0a 127.0.0.1 5288 Phone"), "arm-refused:hold-overflow"), "%s", g_last_cmd);
     ok("R3 overflow: the extra event is delivered (not dropped), the attempt ends, held events follow in "
@@ -319,7 +340,7 @@ static void r6_losing_arm(void)
     CHECK(to_active(), "%s", rec);
     cmd("end");
     dispatch(WAA_ST_INVALID, 0);
-    replay_held();
+    dispatch_all();
     CHECK(!strcmp(why(), "ready") && O.end_reason == END_CONTROL, "%s", why());
     in_update = lose_to_usb; /* a USB AA attach while the IPC runs */
     CHECK(!strcmp(cmd("arm bca:7 127.0.0.1 5288 Other"), "arm-refused:usb-attach"), "%s", g_last_cmd);
@@ -338,7 +359,7 @@ static void r1_retire(void)
     retire();         /* boundary during an active session */
     CHECK(O.retired && O.state == ST_IDLE && O.end_reason == END_SERVICE_STOP && !O.teardown, "x");
     CHECK(!has("D:57414101"), "a fake callback went into the retiring BLM: %s", rec);
-    replay_held();
+    dispatch_all();
     CHECK(has("E:2002:USBMTP0001"), "held events must flow straight through: %s", rec);
     CHECK(!strcmp(why(), "retired") && !O.obs_session, "%s", why());
     /* after retirement the session object may be freed: nothing may touch it */
@@ -467,6 +488,145 @@ static void r4_wake(const char *dir)
            "state within 1 s\n", rounds);
 }
 
+/* ---- round 3 ------------------------------------------------------------------------------ */
+static int count_tok(const char *t)
+{
+    int n = 0;
+    size_t k = strlen(t);
+    for (const char *p = rec; (p = strstr(p, t)); p += k)
+        if ((p == rec || p[-1] == ' ') && p[k] == ' ') n++;
+    return n;
+}
+static int listen_on(unsigned short *port)
+{
+    struct sockaddr_in a;
+    socklen_t l = sizeof a;
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    memset(&a, 0, sizeof a);
+    a.sin_family = AF_INET;
+    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    if (fd < 0 || bind(fd, (struct sockaddr *)&a, sizeof a) || listen(fd, 1) || getsockname(fd, (struct sockaddr *)&a, &l)) return -1;
+    *port = ntohs(a.sin_port);
+    return fd;
+}
+static char arm_line[96];
+static void *arm_line_thread(void *u) { (void)u; cmd(arm_line); return 0; }
+static void t1_listener_once(void)
+{
+    reset();
+    unsigned short port, port2;
+    int fd = listen_on(&port);
+    CHECK(fd >= 0, "no test listener");
+    snprintf(arm_line, sizeof arm_line, "arm 02:00:00:00:00:0a 127.0.0.1 %u Phone", port);
+    CHECK(!strcmp(cmd(arm_line), "arm-ok") && count_tok("U") == 1, "first arm: %s %s", g_last_cmd, rec);
+    cmd("end");
+    for (int i = 0; i < 3; i++) {
+        CHECK(!strcmp(cmd(arm_line), "arm-ok"), "%s", g_last_cmd);
+        cmd("end");
+    }
+    CHECK(count_tok("U") == 1, "later arms for the same listener did receiver IPC: %s", rec);
+    close(fd); /* the listener is gone: one new IPC */
+    CHECK(!strcmp(cmd(arm_line), "arm-ok") && count_tok("U") == 2, "no fallback IPC after the listener vanished: %s", rec);
+    cmd("end");
+    int fd2 = listen_on(&port2);
+    snprintf(arm_line, sizeof arm_line, "arm 02:00:00:00:00:0a 127.0.0.1 %u Phone", port2);
+    CHECK(!strcmp(cmd(arm_line), "arm-ok") && count_tok("U") == 3, "new address: %s", rec);
+    cmd("end");
+    /* a stop while a later arm runs: the arm holds no receiver IPC, so the boundary is not delayed */
+    update_ms = 3000;
+    pthread_t t;
+    pthread_create(&t, 0, arm_line_thread, 0);
+    usleep(20 * 1000);
+    long long t0 = mono_ms();
+    RM_CONS_UnsubscribeFromEvent(0, 0, 0, 0);
+    long long waited = mono_ms() - t0;
+    pthread_join(t, 0);
+    close(fd2);
+    CHECK(waited < 500 && count_tok("U") == 3, "the boundary waited %lld ms (IPC %d)", waited, count_tok("U"));
+    ok("T1 one listener IPC per address and generation: later arms are local; a vanished listener gets one new IPC; the stop boundary is not delayed by a later arm");
+}
+static void raw_status(uint32_t st) /* the receiver's status, without the control thread running */
+{
+    uint32_t info[2] = {st, 0};
+    (*(waa_status_cb *)(sess + WAA_SESS_STATUS_CB))(0, info);
+}
+static void t2_revalidate(void)
+{
+    reset();
+    CHECK(!strcmp(cmd("arm 02:00:00:00:00:0a 127.0.0.1 5288 Phone"), "arm-ok"), "%s", g_last_cmd);
+    raw_status(WAA_ST_TCP_ACCEPTED); /* fake attach decided and queued, not yet dispatched */
+    reg_table->enabled((void *)7, &dev_usb_aa, (void *)3); /* USB AA phone before the dispatcher runs */
+    CHECK(!has("E:2001"), "the USB attach overtook the queued fake attach: %s", rec);
+    dispatch_all();
+    CHECK(!has("E:57414101") && has("E:2001:USBAOA0001") && !O.teardown && O.state == ST_IDLE,
+          "stale fake attach delivered or USB lost: %s", rec);
+    ok("T2 a queued fake attach is re-validated at delivery: a USB attach that won meanwhile is delivered in order, the fake one never");
+}
+static void nested_cdrp(void) { en_cb((void *)5, 4, "USBMTP0003", 10, (void *)6); }
+static void end_now(void) { char b[8] = "end"; handle_line(b); }
+static void t2_in_flight(void)
+{
+    reset();
+    in_enabled = nested_cdrp; /* a CDRP event arrives while the MTP attach is inside the BLM's callback */
+    attach(&dev_mtp);
+    CHECK(before("Ee:2002", "C:4:USBMTP0003"), "an event overtook a delivery in flight: %s", rec);
+    /* the window after the attach is handed over: an end then owes a detach, delivered after it */
+    reset();
+    CHECK(!strcmp(cmd("arm 02:00:00:00:00:0a 127.0.0.1 5288 Phone"), "arm-ok"), "%s", g_last_cmd);
+    in_enabled = end_now;
+    dispatch(WAA_ST_TCP_ACCEPTED, 0);
+    CHECK(O.teardown && O.detach_pending, "end during the fake attach owes nothing: td %d dp %d", O.teardown, O.detach_pending);
+    tick_locked(1); tick_locked(1 + DETACH_HOLD_MS);
+    dispatch_all();
+    CHECK(before("Ee:57414101", "D:57414101"), "detach before its attach completed: %s", rec);
+    ok("T2 one delivery at a time: an event during a callback waits for it; an end during the fake attach's delivery owes a detach that follows it");
+}
+static void *dispatch_thread(void *u) { (void)u; dispatch_all(); return 0; }
+static void t2_retire_drain(void)
+{
+    reset();
+    CHECK(!strcmp(cmd("arm 02:00:00:00:00:0a 127.0.0.1 5288 Phone"), "arm-ok"), "%s", g_last_cmd);
+    raw_status(WAA_ST_TCP_ACCEPTED);
+    reg_table->enabled((void *)7, &dev_mtp, (void *)3); /* held behind the session */
+    enabled_sleep_ms = 300;           /* the fake attach's BLM callback takes 300 ms */
+    pthread_t t;
+    pthread_create(&t, 0, dispatch_thread, 0);
+    usleep(50 * 1000);
+    long long t0 = mono_ms();
+    retire();
+    long long waited = mono_ms() - t0;
+    CHECK(waited >= 150 && waited < 1100 && !g_in_flight, "retire did not drain the delivery in flight (%lld ms)", waited);
+    pthread_join(t, 0);
+    enabled_sleep_ms = 0;
+    dispatch_all();
+    CHECK(has("E:2002:USBMTP0001") && !has("D:57414101"), "after retirement: %s", rec);
+    ok("T2 retirement drains the single delivery in flight (bounded 1 s), drops the shim's own pending events and delivers held physical ones");
+}
+static void t3_departure_after_delivery(void)
+{
+    reset();
+    attach(&dev_mtp);                 /* idle: delivered */
+    CHECK(to_active(), "%s", rec);
+    cdrp(4, "USBMTP0001");            /* its CDRP store is held */
+    detach(&dev_mtp);                 /* the device leaves: its attach already reached the BLM */
+    cmd("end");
+    dispatch(WAA_ST_INVALID, 0);
+    dispatch_all();
+    CHECK(has("D:2002:USBMTP0001") && before("C:4:USBMTP0001", "D:2002:USBMTP0001"),
+          "a departure of a delivered device was swallowed: %s", rec);
+    ok("T3 a departure is swallowed only with a still-queued attach; after a delivered attach it follows the queued CDRP store");
+}
+static void t4_blm_init(void)
+{
+    reset();
+    fake_acm_obj[WAA_ACM_INITIALISED] = 0; /* ACM::Init has not finished (timers after the CDRP enable) */
+    CHECK(!strcmp(why(), "blm-init") && !strcmp(cmd("arm 02:00:00:00:00:0a 127.0.0.1 5288 Phone"), "arm-refused:blm-init"),
+          "%s %s", why(), g_last_cmd);
+    fake_acm_obj[WAA_ACM_INITIALISED] = 1;
+    CHECK(!strcmp(why(), "ready"), "%s", why());
+    ok("T4 ready waits for the BLM's AapConnectionManager initialised byte");
+}
+
 int main(int argc, char **argv)
 {
     if (argc != 2) return 2;
@@ -501,6 +661,12 @@ int main(int argc, char **argv)
     r5_start_error();
     r6_losing_arm();
     r1_retire();
+    t1_listener_once();
+    t2_revalidate();
+    t2_in_flight();
+    t2_retire_drain();
+    t3_departure_after_delivery();
+    t4_blm_init();
 
     /* R4 with the real control thread on a private directory */
     snprintf(g_dir, sizeof g_dir, "%s", argv[1]);

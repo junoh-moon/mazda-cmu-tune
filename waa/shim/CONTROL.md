@@ -3,6 +3,15 @@
 Normative. The shim runs inside the jciAAPA process (NA 74.00.324A only). The daemon talks to it
 through one FIFO and one state file. Verified by `waa/tests/blm/run.sh` (L0–L5).
 
+**Changes in v3.1 (review round 3)** — additive, nothing to change in a v3 daemon that treats unknown
+`why` values as "not ready":
+1. New `why`/refusal reason `blm-init` (between `no-cdrp-registration` and `held-events`): jciAAPA's
+   connection manager has not finished its own initialisation yet. Transient at service start.
+2. Only the first `arm` for an `<ip> <port>` in a `gen` (or the first after the receiver's listener for
+   it disappeared) performs the receiver IPC; later arms are answered locally, normally within
+   milliseconds. The 8 s reply allowance still covers the first one. `arm-ok` still means the listener
+   exists (it is checked in the kernel's socket table before a local `arm-ok`).
+
 **Changes in contract v3 (review round 2)** — what the daemon must handle:
 1. New fields `why=<reason|->`, `retired=<0|1>`, `overflow=<0|1>`; `held_overflow` is gone (replaced by
    the sticky `overflow`). `ready` is unchanged as the only arm predicate; `why` names the first
@@ -75,7 +84,7 @@ last_end=<reason> last_detail=<hex> cmd_seq=<n> last_cmd=<reply>
   no hold overflow, state idle, no teardown, cleanup confirmed, no wired session, devmgr and CDRP
   registrations captured, no held device events. Otherwise `why` is the first failing one of `pin`,
   `retired`, `hold-overflow`, `busy`, `teardown`, `cleanup-unconfirmed`, `wired-session`,
-  `no-devmgr-registration`, `no-cdrp-registration`, `held-events` (in that order).
+  `no-devmgr-registration`, `no-cdrp-registration`, `blm-init`, `held-events` (in that order).
 - `cmd_seq` grows by one per processed line; `last_cmd` is that line's reply: `arm-ok`,
   `arm-refused:<why>`, `end`, `status`, `unknown-command`, `bad-command`. To issue a command: read
   `cmd_seq`, write the line, wait until `cmd_seq` grows (normally < 0.2 s; `arm` contains one IPC to

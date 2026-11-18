@@ -1,0 +1,448 @@
+#!/usr/bin/env python3
+"""Fake Android Auto phone for the WPP head-unit tests (WPP_SPEC.md).
+
+Its protobuf/WPP codec is written from scratch here and shares no code or tables with the C side,
+so it is an independent cross-check of the C encoder and decoder.
+
+  fake_phone.py vectors
+      Prints golden frames ("name hex") encoded by this codec; the Makefile diffs them against the
+      same frames from the C encoder (tests/wpp/vectors.c).
+  fake_phone.py e2e --scenario NAME [--] DEMO_CMD...
+      Opens a PTY pair, runs DEMO_CMD --pty <slave> ..., plays the phone side on the master and
+      asserts the phone's timeouts (spec §3.1: first frame within 12 s; InfoResponse within 3 s;
+      StartResponse within 3 s). Exit 0 = pass. The 12 s are measured from the demo's own
+      CLOCK_MONOTONIC connection time (its "connected ... t_mono_ms=" line; Python's
+      time.monotonic() is the same clock), and late-AP scenarios make the AP ready explicitly
+      ("ap-up" on the demo's stdin), so the result does not depend on scheduling.
+"""
+import os
+import re
+import select
+import shlex
+import subprocess
+import sys
+import time
+
+# ---- timeouts the phone enforces (spec §3.1, §3.3); seconds ----
+FIRST_MESSAGE_TIMEOUT = 12.0      # wpp_first_message_timeout_ms
+INFO_RESPONSE_TIMEOUT = 3.0       # wifi_info_response_timeout_millis
+START_RESPONSE_TIMEOUT = 3.0      # wifi_start_response_timeout
+PING_RESPONSE_TIMEOUT = 1.0       # pings every 1 s (spec §3.1 step 2)
+STARTUP_TIMEOUT = 20.0            # test harness only: process start (qemu) until "connected"
+MAX_LEN = 1024
+
+AP = dict(ssid='MZD-AA', key='pa ss word~1', bssid='02:1a:11:0d:0a:03',
+          ip='192.168.53.1', port=5288, freq=2462)
+
+# ---------------- codec (independent implementation) ----------------
+
+
+def uvarint(n):
+    out = bytearray()
+    while True:
+        b = n & 0x7F
+        n >>= 7
+        if n:
+            out.append(b | 0x80)
+        else:
+            out.append(b)
+            return bytes(out)
+
+
+def pb(fields):
+    """fields: list of (number, value); int -> varint (negative: 64-bit two's complement),
+    str/bytes -> length-delimited, list -> nested message, ('f32', int) -> fixed32."""
+    out = bytearray()
+    for num, val in fields:
+        if isinstance(val, bool):
+            raise TypeError('bool')
+        if isinstance(val, int):
+            out += uvarint(num << 3) + uvarint(val & 0xFFFFFFFFFFFFFFFF)
+        elif isinstance(val, tuple) and val[0] == 'f32':
+            out += uvarint((num << 3) | 5) + (val[1] & 0xFFFFFFFF).to_bytes(4, 'little')
+        else:
+            if isinstance(val, str):
+                val = val.encode('latin-1')
+            elif isinstance(val, list):
+                val = pb(val)
+            out += uvarint((num << 3) | 2) + uvarint(len(val)) + bytes(val)
+    return bytes(out)
+
+
+def frame(mtype, payload=b''):
+    assert len(payload) <= 0xFFFF
+    return len(payload).to_bytes(2, 'big') + mtype.to_bytes(2, 'big') + payload
+
+
+def parse_pb(data):
+    """Returns {field: [values]}; varints as unsigned ints, LEN as bytes. Raises on malformed data."""
+    fields = {}
+    i = 0
+
+    def rv():
+        nonlocal i
+        shift = val = 0
+        while True:
+            if i >= len(data) or shift > 63:
+                raise ValueError('bad varint')
+            b = data[i]
+            i += 1
+            val |= (b & 0x7F) << shift
+            shift += 7
+            if not b & 0x80:
+                return val
+    while i < len(data):
+        key = rv()
+        num, wt = key >> 3, key & 7
+        if num == 0:
+            raise ValueError('field 0')
+        if wt == 0:
+            v = rv()
+        elif wt == 2:
+            n = rv()
+            if i + n > len(data):
+                raise ValueError('short LEN')
+            v = data[i:i + n]
+            i += n
+        elif wt in (1, 5):
+            n = 8 if wt == 1 else 4
+            if i + n > len(data):
+                raise ValueError('short fixed')
+            v = data[i:i + n]
+            i += n
+        else:
+            raise ValueError('wire type %d not expected from the head unit' % wt)
+        fields.setdefault(num, []).append((wt, v))
+    return fields
+
+
+def s32(v):
+    v &= 0xFFFFFFFF
+    return v - (1 << 32) if v & 0x80000000 else v
+
+
+def s64(v):
+    return v - (1 << 64) if v & (1 << 63) else v
+
+
+def one(fields, num, wt):
+    vals = [v for w, v in fields.get(num, []) if w == wt]
+    return vals[-1] if vals else None
+
+
+TYPE_NAMES = {1: 'StartRequest', 2: 'InfoRequest', 3: 'InfoResponse', 4: 'VersionRequest',
+              5: 'VersionResponse', 6: 'ConnectStatus', 7: 'StartResponse', 8: 'PingRequest',
+              9: 'PingResponse', 10: 'ConnectionRejection', 11: 'SetupInfo'}
+
+# ---------------- golden vectors ----------------
+
+
+def vectors():
+    v = []
+    v.append(('start_request', frame(1, pb([(1, '192.168.53.1'), (2, 5288)]))))
+    v.append(('info_response', frame(3, pb([(1, 'MZD'), (2, 'password1'), (3, '02:00:00:00:00:01'),
+                                            (4, 8), (5, 0)]))))
+    v.append(('start_response_m6', frame(7, pb([(3, -6)]))))
+    v.append(('start_response_ok', frame(7, pb([(1, '192.168.53.1'), (2, 5288), (3, 0)]))))
+    v.append(('ping_response_300', frame(9, pb([(1, 300)]))))
+    v.append(('ping_response_big', frame(9, pb([(1, 1700000000123)]))))
+    v.append(('ping_response_neg', frame(9, pb([(1, -1)]))))
+    v.append(('ping_request_big', frame(8, pb([(1, 1700000000123)]))))
+    v.append(('version_request_1_7', frame(4, pb([(1, 1), (2, 7), (4, 2437)]))))
+    v.append(('version_request_full', frame(4, pb([(1, 1), (2, 7), (3, 2), (4, 2412), (4, 5180),
+                                                   (5, [(1, 'Mazda'), (6, 'CMU [AAR]')])]))))
+    v.append(('info_request', frame(2)))
+    v.append(('connect_status_m11', frame(6, pb([(1, -11)]))))
+    v.append(('version_response', frame(5, pb([(1, 1), (2, 7), (4, -8), (5, 0)]))))
+    for name, b in v:
+        print(name, b.hex())
+
+
+# ---------------- PTY phone ----------------
+
+class Fail(Exception):
+    pass
+
+
+def check(cond, msg):
+    if not cond:
+        raise Fail(msg)
+
+
+class Link:
+    def __init__(self, fd):
+        self.fd = fd
+        self.buf = b''
+        self.received = []  # every frame type seen, in order
+
+    def send(self, data, bytewise=False):
+        if bytewise:
+            for i in range(len(data)):
+                os.write(self.fd, data[i:i + 1])
+        else:
+            os.write(self.fd, data)
+
+    def recv(self, timeout, what):
+        """Next frame (type, payload) within timeout seconds."""
+        deadline = time.monotonic() + timeout
+        while True:
+            if len(self.buf) >= 4:
+                n = int.from_bytes(self.buf[0:2], 'big')
+                t = int.from_bytes(self.buf[2:4], 'big')
+                check(n <= MAX_LEN, 'head unit sent len %d > %d (the phone restarts WPP)' % (n, MAX_LEN))
+                check(t not in (10, 11), 'head unit sent type %d over RFCOMM (spec §2.1: never)' % t)
+                if len(self.buf) >= 4 + n:
+                    p = self.buf[4:4 + n]
+                    self.buf = self.buf[4 + n:]
+                    self.received.append(t)
+                    return t, p
+            left = deadline - time.monotonic()
+            check(left > 0, 'timeout waiting for %s (%.1f s)' % (what, timeout))
+            r, _, _ = select.select([self.fd], [], [], left)
+            if r:
+                try:
+                    data = os.read(self.fd, 4096)
+                except OSError as e:
+                    raise Fail('link read failed while waiting for %s: %s' % (what, e))
+                check(data, 'link closed while waiting for %s' % what)
+                self.buf += data
+
+    def expect(self, mtype, timeout, what=None):
+        t, p = self.recv(timeout, what or TYPE_NAMES[mtype])
+        check(t == mtype, 'expected %s, got type %d %s' % (TYPE_NAMES[mtype], t, p.hex()))
+        return parse_pb(p)
+
+    def wait_closed(self, timeout):
+        """The head unit closes its end: the master then reads EOF or EIO."""
+        deadline = time.monotonic() + timeout
+        while True:
+            left = deadline - time.monotonic()
+            check(left > 0, 'head unit did not close the link within %.1f s' % timeout)
+            r, _, _ = select.select([self.fd], [], [], left)
+            if r:
+                try:
+                    if not os.read(self.fd, 4096):
+                        return
+                except OSError:
+                    return
+
+    def quiet(self, seconds):
+        r, _, _ = select.select([self.fd], [], [], seconds)
+        check(not r and not self.buf, 'unexpected output from the head unit')
+
+
+def check_start_request(f, ap):
+    ip = one(f, 1, 2)
+    check(ip is not None and ip.decode() == ap['ip'], 'StartRequest ip %r' % ip)
+    check(re.fullmatch(r'(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})', ip.decode()), 'ip not dotted IPv4')
+    check(one(f, 2, 0) == ap['port'], 'StartRequest port %r' % one(f, 2, 0))
+    check(3 not in f, 'StartRequest reason should be omitted (spec §2.2)')
+
+
+def check_info_response(f, ap):
+    check(one(f, 1, 2) == ap['ssid'].encode('latin-1'), 'ssid %r' % one(f, 1, 2))
+    check(one(f, 2, 2) == ap['key'].encode('latin-1'), 'key %r' % one(f, 2, 2))
+    bssid = one(f, 3, 2).decode()
+    check(re.fullmatch(r'([0-9a-f]{2}:){5}[0-9a-f]{2}', bssid), 'bssid %r' % bssid)
+    check(bssid not in ('00:00:00:00:00:00', 'ff:ff:ff:ff:ff:ff') and bssid == ap['bssid'], 'bssid value %r' % bssid)
+    check(s32(one(f, 4, 0)) == 8, 'security_mode must be WPA2_PERSONAL (8)')
+    check(one(f, 5, 0) == 0, 'access_point_type must be STATIC (0)')
+
+
+def first_frame(link, t_connect):
+    t, p = link.recv(FIRST_MESSAGE_TIMEOUT, 'the first WPP frame')
+    dt = time.monotonic() - t_connect
+    check(dt < FIRST_MESSAGE_TIMEOUT, 'first frame after %.2f s' % dt)
+    return t, p, dt
+
+
+def handshake(link, ap):
+    """The phone's answer to a StartRequest, in the Android 16 order: StartResponse then InfoRequest
+    in one write, a duplicate of both, then InfoRequest again as after the 3 s retry."""
+    sresp = frame(7, pb([(3, 0), (9, 'future field'), (12, ('f32', 7))]))
+    link.send(sresp + frame(2))
+    check_info_response(link.expect(3, INFO_RESPONSE_TIMEOUT), ap)
+    link.send(sresp)
+    link.send(frame(2), bytewise=True)
+    check_info_response(link.expect(3, INFO_RESPONSE_TIMEOUT), ap)
+
+
+def ping(link, ts, bytewise=False):
+    link.send(frame(8, pb([(1, ts)])), bytewise)
+    f = link.expect(9, PING_RESPONSE_TIMEOUT)
+    check(s64(one(f, 1, 0)) == ts, 'ping echo %r != %r' % (one(f, 1, 0), ts))
+
+
+def phone_start(link, ap, want_status):
+    link.send(frame(1))
+    f = link.expect(7, START_RESPONSE_TIMEOUT)
+    check(s32(one(f, 3, 0)) == want_status, 'StartResponse status %r' % one(f, 3, 0))
+    if want_status == 0:
+        check(one(f, 1, 2) == ap['ip'].encode() and one(f, 2, 0) == ap['port'], 'StartResponse ip/port')
+    else:
+        check(1 not in f and 2 not in f, 'StartResponse -6 must not carry ip/port')
+
+
+def scenario_legacy(link, t_connect, ap, ap_up):
+    t, p, dt = first_frame(link, t_connect)
+    check(t == 1, 'legacy mode: first frame must be StartRequest, got %d' % t)
+    check_start_request(parse_pb(p), ap)
+    handshake(link, ap)
+    ping(link, 0x0d0a1113)               # raw mode: CR, LF, DC1, DC3 inside the frame
+    ping(link, -5, bytewise=True)
+    link.send(frame(42, b'\x08\x01\x7d\x01\x02\x03\x04'))  # unknown type: ignored
+    link.send(frame(6, pb([(1, 0)])))                     # ConnectStatus: phone associated
+    phone_start(link, ap, 0)
+    link.quiet(0.2)
+    return dt, ['START_SENT', 'CREDENTIALS_SENT msg=InfoResponse(3) value=2', 'PHONE_STATUS msg=ConnectStatus(6) value=0',
+                'PHONE_STATUS msg=StartResponse(7) value=0', 'PHONE_REQUESTED_START msg=StartRequest(1) value=0',
+                'UNKNOWN_MESSAGE msg=?(42)', 'DISCONNECTED']
+
+
+def scenario_version17(link, t_connect, ap, ap_up):
+    t, p, dt = first_frame(link, t_connect)
+    check(t == 4, 'version17 mode: first frame must be VersionRequest, got %d' % t)
+    f = parse_pb(p)
+    check(one(f, 1, 0) == 1 and one(f, 2, 0) == 7, 'version must be 1.7')
+    check([v for w, v in f.get(4, []) if w == 0] == [ap['freq']], 'channel list %r' % f.get(4))
+    # answer at once, as the phone does; works whether or not the HU waits for it before StartRequest
+    link.send(frame(5, pb([(1, 1), (2, 7), (3, 'R58M12345'), (4, 0), (6, [(1, 'id'), (2, 'life')]),
+                           (7, b'\x00tok')])))
+    check_start_request(link.expect(1, FIRST_MESSAGE_TIMEOUT), ap)
+    handshake(link, ap)
+    return dt, ['VERSION_SENT msg=VersionRequest(4) value=%d' % ap['freq'], 'START_SENT',
+                'PHONE_STATUS msg=VersionResponse(5) value=0', 'DISCONNECTED']
+
+
+def scenario_late_ap(link, t_connect, ap, ap_up):
+    link.quiet(0.3)                                 # legacy, AP down: nothing legal to send
+    ap_up()
+    t, p, dt = first_frame(link, t_connect)
+    check(t == 1, 'first frame must be StartRequest, got %d' % t)
+    check_start_request(parse_pb(p), ap)
+    handshake(link, ap)
+    return dt, ['WAITING_FOR_AP', 'START_SENT', 'DISCONNECTED']
+
+
+def scenario_late_ap_v17(link, t_connect, ap, ap_up):
+    t, p, dt = first_frame(link, t_connect)
+    check(t == 4, 'VersionRequest must go out while the AP is down, got %d' % t)
+    f = parse_pb(p)
+    check([v for w, v in f.get(4, []) if w == 0] == [2437], 'default channel while the AP is down: %r' % f.get(4))
+    phone_start(link, ap, -6)                       # phone-initiated start before the AP is up
+    link.quiet(0.1)                                 # no StartRequest while the AP is down
+    ap_up()
+    check_start_request(link.expect(1, FIRST_MESSAGE_TIMEOUT), ap)
+    phone_start(link, ap, 0)
+    handshake(link, ap)
+    return dt, ['WAITING_FOR_AP', 'PHONE_REQUESTED_START msg=StartRequest(1) value=-6', 'START_SENT',
+                'PHONE_REQUESTED_START msg=StartRequest(1) value=0', 'DISCONNECTED']
+
+
+def scenario_probe(link, t_connect, ap, ap_up):
+    return 0.0, ['DISCONNECTED']                    # connect and close at once, no data read or sent
+
+
+def scenario_oversize(link, t_connect, ap, ap_up):
+    first_frame(link, t_connect)
+    link.send(b'\x04\x01\x00\x02')                  # len 1025
+    link.wait_closed(3.0)                            # fatal: the head unit drops the link
+    return 0.0, ['PROTOCOL_ERROR value=1', 'START_SENT']
+
+
+SCENARIOS = {
+    'legacy': (scenario_legacy, [], 0),
+    'version17': (scenario_version17, ['--version17'], 0),
+    'late-ap': (scenario_late_ap, ['--ap-on-stdin'], 0),
+    'late-ap-v17': (scenario_late_ap_v17, ['--version17', '--ap-on-stdin'], 0),
+    'probe': (scenario_probe, [], 0),
+    'oversize': (scenario_oversize, [], 2),
+}
+
+
+def read_line(fd, timeout):
+    deadline = time.monotonic() + timeout
+    line = b''
+    while not line.endswith(b'\n'):
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise Fail('demo did not start within %.0f s' % timeout)
+        r, _, _ = select.select([fd], [], [], left)
+        if r:
+            c = os.read(fd, 1)
+            if not c:
+                raise Fail('demo exited before connecting')
+            line += c
+    return line.decode()
+
+
+def e2e(name, cmd):
+    fn, extra, want_rc = SCENARIOS[name]
+    ap = dict(AP)
+    master, slave = os.openpty()  # left cooked on purpose: the demo must make it raw
+    path = os.ttyname(slave)
+    argv = cmd + ['--pty', path, '--ssid', ap['ssid'], '--key', ap['key'], '--bssid', ap['bssid'].upper(),
+                  '--ip', ap['ip'], '--port', str(ap['port']), '--freq', str(ap['freq']), '--max-ms', '30000'] + extra
+    proc = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+
+    def ap_up():
+        proc.stdin.write(b'ap-up\n')
+        proc.stdin.flush()
+
+    out = ''
+    try:
+        first = read_line(proc.stdout.fileno(), STARTUP_TIMEOUT)
+        out += first
+        m = re.match(r'connected .* t_mono_ms=(\d+)$', first.strip())
+        check(m, 'demo said %r' % first)
+        t_connect = int(m.group(1)) / 1000.0   # the demo's CLOCK_MONOTONIC = time.monotonic()
+        check(t_connect <= time.monotonic(), 'demo clock is not this clock')
+        os.close(slave)
+        slave = -1
+        dt, want = fn(Link(master), t_connect, ap, ap_up)
+        os.close(master)  # the phone closes RFCOMM
+        master = -1
+        rest, _ = proc.communicate(timeout=STARTUP_TIMEOUT)
+        out += rest.decode(errors='replace')
+        check(proc.returncode == want_rc, 'demo exit %r, want %d' % (proc.returncode, want_rc))
+        for w in want:
+            check(re.search(r'^event t=\d+ ' + re.escape(w) + r'(\s|$)', out, re.M), 'missing event line: %s' % w)
+        check('FIRST_FRAME_LATE' not in out and 'IDLE_TIMEOUT' not in out, 'unexpected timeout event')
+        print('PASS e2e %s (first frame %.0f ms)' % (name, dt * 1000))
+        return 0
+    except (Fail, ValueError, subprocess.TimeoutExpired) as e:
+        print('FAIL e2e %s: %s' % (name, e))
+        print('--- demo output ---\n' + out)
+        return 1
+    finally:
+        for fd in (master, slave):
+            if fd >= 0:
+                os.close(fd)
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+
+
+def main():
+    a = sys.argv[1:]
+    if a[:1] == ['vectors']:
+        vectors()
+        return 0
+    if a[:1] == ['e2e'] and len(a) >= 3 and a[1] == '--scenario':
+        names = list(SCENARIOS) if a[2] == 'all' else [a[2]]
+        cmd = a[3:]
+        if cmd[:1] == ['--']:
+            cmd = cmd[1:]
+        if len(cmd) == 1:
+            cmd = shlex.split(cmd[0])
+        rc = 0
+        for n in names:
+            rc |= e2e(n, cmd)
+        print('e2e: %d scenarios, %s' % (len(names), 'all passed' if rc == 0 else 'FAILED'))
+        return rc
+    print(__doc__)
+    return 2
+
+
+if __name__ == '__main__':
+    sys.exit(main())

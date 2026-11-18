@@ -59,7 +59,22 @@ def terminate(proc):
 class Trial(chain.Run):
     def start_bus(self, name):
         if name not in self.buses:
-            self.buses[name] = super().start_bus(name)
+            # Let dbus-daemon bind port zero and report its live endpoint.
+            conf = self.rig.root / f"{name}.conf"
+            conf.write_text(chain.BUS_CONF.format(port=0))
+            log = self.report / f"{self.rig.root.name}-{name}-bus.log"
+            bus = self.stack.enter_context(chain.child(
+                ["dbus-daemon", "--nofork", "--print-address=1", f"--config-file={conf}"],
+                {"PATH": os.defpath}, log))
+
+            def address():
+                output = log.read_text()
+                if bus.poll() is not None:
+                    raise self.Fail(f"{name} bus exited {bus.returncode}: {output}")
+                line, newline, _ = output.partition("\n")
+                return line if newline and line.startswith("tcp:") else None
+
+            self.buses[name] = wait_for(address, f"{name} bus address")
         return self.buses[name]
 
     def launch(self, cmd, **kw):
@@ -108,7 +123,7 @@ class Trial(chain.Run):
         bus_cmd.unlink()
         bus_cmd.write_text('#!/bin/sh\nexport DBUS_SYSTEM_BUS_ADDRESS="$WAA_SERVICE_BUS"\nexec /usr/bin/dbus-send "$@"\n')
         bus_cmd.chmod(0o700)
-        self.env = dict(env, WAA_AP_IP="127.0.0.1", WAA_STATE=str(self.private),
+        self.env = dict(env, WAA_AP_IP=args.ap_ip, WAA_STATE=str(self.private),
                         WAA_PROC=str(procdir), WAA_BDS_XML="/private/bds.xml", WAA_AP=str(wrapper),
                         WAA_HMI_BUS=self.hmi_bus, WAA_SERVICE_BUS=self.svc_bus,
                         WAA_DIR=str(self.rig.tmp / "waa"))
@@ -147,7 +162,7 @@ class Trial(chain.Run):
             # Negative relay control. Deliver the offer while BCA still owns
             # both PTY ends, before the daemon can possibly have armed.
             tty.setraw(slave)
-            os.write(slave, wpp.frame(1, wpp.pb([(1, "127.0.0.1"), (2, 5288)])))
+            os.write(slave, wpp.frame(1, wpp.pb([(1, self.env["WAA_AP_IP"]), (2, 5288)])))
         self.bca.stdin.write(f"signal 16 3 7 0 {os.ttyname(slave)}\n")
         self.bca.stdin.flush()
         return master
@@ -163,9 +178,9 @@ def check_hold(frame):
     require(frame == (9, b""), "missing complete empty hold")
 
 
-def endpoint(payload):
+def endpoint(payload, ip):
     fields = wpp.parse_pb(payload)
-    wpp.check_start_request(fields, dict(ip="127.0.0.1", port=5288))
+    wpp.check_start_request(fields, dict(ip=ip, port=5288))
     return wpp.one(fields, 1, 2).decode(), wpp.one(fields, 2, 0)
 
 
@@ -216,19 +231,19 @@ class Actor(wpp.AppPhone):
             msg = self.recv(15, "held offer")
         received = time.monotonic_ns() // 1000000
         require(msg and msg[0] == 1 and len(self.dials) == 1, "expected one dial to reach StartRequest")
-        self.endpoint = endpoint(msg[1])
+        self.endpoint = endpoint(msg[1], r.env["WAA_AP_IP"])
         st = r.state()
         require(st.get("state") == "armed" and st["last_cmd"] == "arm-ok" and st["serial"] == "WAA-BCA7"
                 and st["why"] == "busy" and st["retired"] == st["overflow"] == "0",
                 "StartRequest without matching arm-ok")
-        armed = re.search(r"^(\d+) cmd 'arm bca:7 127\.0\.0\.1 5288' -> arm-ok",
+        armed = re.search(rf"^(\d+) cmd 'arm bca:7 {re.escape(r.env['WAA_AP_IP'])} 5288' -> arm-ok",
                           chain.shim_log(r)[self.shim_mark:], re.M)
         require(armed, "missing real shim arm-ok")
         written = int(r.logged(r"pty_write_ms=(\d+)", self.dm)[1])
         check_order(int(armed[1]), written, received)
         # Each scenario starts a fresh BLM and keeps its listener throughout.
         updates = re.findall(r"^IPC update-info ip=(\S+) port=(\d+)", r.text("blm"), re.M)
-        require(updates == [("127.0.0.1", "5288")], f"expected one listener update, saw {updates}")
+        require(updates == [(r.env["WAA_AP_IP"], "5288")], f"expected one listener update, saw {updates}")
         self.arm_gen = st["gen"]
         config = (r.radio / "ap/hostapd.conf").read_text().splitlines()
         ap = dict(line.split("=", 1) for line in config)
@@ -291,7 +306,7 @@ def exercise(r, args, product, scenario):
     if scenario in ("E1", "E2") and not r.fault:
         r.wait_state(lambda s: s.get("last_cmd") == "listen-ok", "boot listener before dial")
         updates = re.findall(r"^IPC update-info ip=(\S+) port=(\d+)", r.text("blm"), re.M)
-        require(updates == [("127.0.0.1", "5288")], f"pre-dial receiver updates: {updates}")
+        require(updates == [(r.env["WAA_AP_IP"], "5288")], f"pre-dial receiver updates: {updates}")
         print(f"BEFORE DIAL {scenario} gen={r.state()['gen']} receiver_updates=1", flush=True)
     actor = Actor(r)
     if cold:
@@ -443,7 +458,20 @@ def main():
     parser.add_argument("--output", type=Path)
     parser.add_argument("--negative-controls", action="store_true")
     args = parser.parse_args()
-    with tempfile.TemporaryDirectory(prefix="waa-e2e-") as tmp:
+    # A live kernel-assigned UDP port gives concurrent runs distinct /24
+    # gateways, including across checkouts. Stock receives its usual TCP port.
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as lease, tempfile.TemporaryDirectory(prefix="waa-e2e-") as tmp:
+        lease.bind(("127.0.0.1", 0))
+        number = lease.getsockname()[1]
+        args.ap_ip = f"127.{number >> 8}.{number & 255}.1"
+        with socket.socket() as probe:
+            try:
+                probe.bind((args.ap_ip, 5288))
+            except OSError as exc:
+                holders = subprocess.check_output(["ss", "-tanp", "sport = :5288"], text=True)
+                print(f"SKIP receiver endpoint {args.ap_ip}:5288 unavailable: {exc}\n{holders}", file=sys.stderr)
+                raise SystemExit(77)
+        print(f"receiver endpoint {args.ap_ip}:5288 pid={os.getpid()}", flush=True)
         work = Path(tmp)
         report = args.output or work
         report.mkdir(exist_ok=True, parents=True)

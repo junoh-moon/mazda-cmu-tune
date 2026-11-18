@@ -1,0 +1,23 @@
+#!/usr/bin/env bash
+set -eu
+umask 077
+ulimit -c 0
+here=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
+common=$(git -C "$here" rev-parse --path-format=absolute --git-common-dir)
+main=$(dirname "$common")
+stock=${WAA_STOCK:-"$main/private/firmware/na-74.00.324A/rootfs"}
+qemu=${QEMU_ARM:-"$main/private/tools/qemu/bin/qemu-arm"}
+proot=${WAA_PROOT:-"$main/private/tools/qemu/root/usr/bin/proot"}
+cc=${CROSS_COMPILE:-"$main/aa-dr/tools/m3-toolchain/bin/arm-cortexa9_neon-linux-gnueabi-"}gcc
+skip() { echo "SKIP $*" >&2; exit 77; }
+for tool in "$cc" "$proot" "$qemu"; do command -v "$tool" >/dev/null || skip "missing $tool"; done
+while read -r _ file; do
+    [ -r "$stock/$file" ] || skip "missing private input $file"
+done < "$here/stock.sha256"
+for file in lib/ld-linux.so.3 lib/libpthread.so.0 etc/androidauto/wcp/Mazda-2020-06-05-CMU_DR_7_8_9_2020.pem etc/androidauto/wcp/Mazda-2020-06-05-CMU_DR_7_8_9_2020.key; do
+    [ -r "$stock/$file" ] || skip "missing private input $file"
+done
+(cd "$stock" && sha256sum --check --status "$here/stock.sha256") || { echo "FAIL firmware fingerprint" >&2; exit 1; }
+export PYTHONDONTWRITEBYTECODE=1
+python3 -c 'import cryptography' || skip 'Python cryptography is required for fixture identities'
+exec python3 "$here/gate.py" "$stock" "$qemu" "$proot" "$cc" "$@"

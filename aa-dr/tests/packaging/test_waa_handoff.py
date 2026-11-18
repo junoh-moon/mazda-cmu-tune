@@ -253,6 +253,46 @@ exit "$rc"
                     self.assertTrue(log.read_text().endswith(': ' + reasons[name] + '\n'), log.read_text())
                 self.assertEqual(log.read_text().count('wireless configuration selected but the daemon was not started: '), 1)
 
+    def test_guard_status_fields_and_imu_disposition(self):
+        for field in ('verify=ok', 'persist=enabled', 'selected_this_boot=yes', 'last_decision=none',
+                      'waa_state=ok', 'waa_inputs=ok', 'waa_this_boot=yes:ok',
+                      'bt_this_boot=no:off', 'bt_this_boot=yes:ok'):
+            with self.subTest(field=field):
+                self.setUp()
+                guard = self.guard / 'mx5dr-guard'
+                if field.startswith('bt_this_boot='):
+                    guard.write_text(guard.read_text().replace('bt_this_boot=no:not_installed', field))
+                    reason = 'imu_enabled' if field.endswith('no:off') else 'imu_decision'
+                else:
+                    guard.write_text(guard.read_text().replace(field + ' ', field + ' ' + field + ' '))
+                    reason = field.split('=')[0]
+                self.assertNotEqual(self.run_launch(), 0)
+                self.assertTrue((self.state / 'launch.log').read_text().endswith(': ' + reason + '\n'))
+
+    def test_live_locks_block_launch(self):
+        for directory, name, reason in ((self.guard, 'lock', 'guard_busy'),
+                                        (self.state, 'lock', 'daemon_busy'),
+                                        (self.state, 'launch.lock', 'stop_in_progress')):
+            with self.subTest(reason=reason):
+                self.setUp()
+                with (directory / name).open('a') as held:
+                    os.fchmod(held.fileno(), 0o600)
+                    fcntl.flock(held, fcntl.LOCK_EX)
+                    self.assertNotEqual(self.run_launch(), 0)
+                log = (self.state / 'launch.log').read_text()
+                self.assertTrue(log.endswith(': ' + reason + '\n'), log)
+
+    def test_negative_guard_reason_and_rotation(self):
+        self.receipt.write_text(f'mx5dr-waa-v1\nboot_id={BOOT}\nrequested=yes\ncommitted=no\n'
+                                'reason=inputs_timeout\ntrial=none\n')
+        full_log = b'x\n' * 2048
+        (self.state / 'launch.log').write_bytes(full_log)
+        (self.state / 'launch.log').chmod(0o600)
+        self.assertNotEqual(self.run_launch(), 0)
+        self.assertEqual((self.state / 'launch.log.1').read_bytes(), full_log)
+        self.assertEqual((self.state / 'launch.log').read_text(),
+                         'wireless configuration selected but the daemon was not started: guard_inputs_timeout\n')
+
 
 if __name__ == '__main__':
     unittest.main()

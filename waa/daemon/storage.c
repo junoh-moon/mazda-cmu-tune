@@ -37,7 +37,79 @@ int read_text(const char *path, char *buf, size_t cap)
     return (int)n;
 }
 
-/* cwd is the verified private directory for the lifetime of this process. */
+/* A closed segment belongs to the exporter. At capacity keep the evidence
+   and reserve room for one explanation of why logging stopped. */
+enum { LOG_SEGMENT = 1280 * 1024, BURST_BYTES = 6144, BYTES_PER_SEC = 48 };
+
+/* Millibytes preserve fractional credit on closely spaced events. Keep
+   decisions in the snapshot even during a diagnostic flood. Recovery emits
+   only a few bounded lines from its forked copy. No idle timer or flash I/O. */
+static int admit_row(size_t bytes)
+{
+    static int64_t last = -1, credit = BURST_BYTES * 1000;
+    static int limited;
+    int64_t now = wpp_now_ms();
+    if (last >= 0) {
+        credit += (now - last) * BYTES_PER_SEC;
+        if (credit > BURST_BYTES * 1000)
+            credit = BURST_BYTES * 1000;
+    }
+    last = now;
+    if (credit >= (int64_t)(bytes + 80) * 1000) {
+        credit -= bytes * 1000;
+        limited = 0;
+        return 1;
+    }
+    if (!limited && credit >= 80000) {
+        credit -= 80000;
+        limited = 1;
+        return -1;
+    }
+    return 0;
+}
+static void append_log(const char *line)
+{
+    struct stat st;
+    int dir = open(".", O_DIRECTORY | O_RDONLY | O_CLOEXEC);
+    if (dir < 0)
+        return;
+    /* The startup recovery child can log concurrently with its parent. */
+    if (flock(dir, LOCK_EX)) {
+        close(dir);
+        return;
+    }
+    const char full[] = "log_capacity_reached verified_export_required=1\n";
+    size_t len = strlen(line);
+    if (!lstat("daemon.log", &st) && st.st_size > (off_t)(LOG_SEGMENT - 384 - sizeof full)) {
+        struct stat old;
+        if (lstat("daemon.log.1", &old) && errno == ENOENT) {
+            if (rename("daemon.log", "daemon.log.1") || fsync(dir))
+                goto done;
+        } else {
+            int fd = open("daemon.log", O_RDWR | O_APPEND | O_NOFOLLOW | O_CLOEXEC);
+            if (fd >= 0) {
+                char tail[sizeof full - 1];
+                if (st.st_size <= (off_t)(LOG_SEGMENT - sizeof tail) &&
+                    (pread(fd, tail, sizeof tail, st.st_size - sizeof tail) != sizeof tail ||
+                     memcmp(tail, full, sizeof tail)))
+                    if (write(fd, full, sizeof tail) != sizeof tail)
+                        perror("daemon.log capacity row");
+                close(fd);
+            }
+            goto done;
+        }
+    }
+    int fd = open("daemon.log", O_CREAT | O_WRONLY | O_APPEND | O_CLOEXEC | O_NOFOLLOW, 0600);
+    if (fd >= 0) {
+        if (write(fd, line, len) != (ssize_t)len)
+            perror("daemon.log");
+        close(fd);
+    } else
+        perror("daemon.log");
+done:
+    close(dir);
+}
+
 void note(const char *fmt, ...)
 {
     char line[384];
@@ -47,20 +119,15 @@ void note(const char *fmt, ...)
     vsnprintf(line + n, sizeof line - (size_t)n - 1, fmt, ap);
     va_end(ap);
     strcat(line, "\n");
-    struct stat st;
-    if (!lstat("daemon.log", &st) && st.st_size + (off_t)strlen(line) > 32768)
-        if (rename("daemon.log", "daemon.log.1"))
-            return;
-    int fd = open("daemon.log", O_CREAT | O_WRONLY | O_APPEND | O_CLOEXEC | O_NOFOLLOW, 0600);
-    if (fd >= 0) {
-        if (write(fd, line, strlen(line)) < 0)
-            perror("daemon.log");
-        close(fd);
-    } else
-        perror("daemon.log");
+    remember_decision(line, line + n);
+    int admit = admit_row(strlen(line));
+    if (admit < 0)
+        snprintf(line + n, sizeof line - n, "log_rate_limited detail=volatile.snap\n");
+    if (admit)
+        append_log(line);
 }
 
-static int atomic_file(const char *name, const char *data)
+int atomic_file(const char *name, const char *data)
 {
     int fd = open(".new", O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, 0600);
     if (fd < 0)
@@ -97,6 +164,18 @@ int mark_bds_restart(const struct record *r)
     char buf[128];
     snprintf(buf, sizeof buf, "reason=bds-restarted boot=%s count=1\n", r->boot);
     return atomic_file("bt-fail", buf);
+}
+
+int mark_disabled(const struct record *r, const char *reason)
+{
+    struct stat st;
+    if (!lstat("disable-next-start", &st))
+        return 0;
+    if (errno != ENOENT)
+        return -1;
+    char buf[160];
+    snprintf(buf, sizeof buf, "reason=%s boot=%s\n", reason, r->boot);
+    return atomic_file("disable-next-start", buf);
 }
 
 int storage_open(struct record *r)

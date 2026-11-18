@@ -44,3 +44,11 @@ $(BUILD)/radio-fixture.so: tests/daemon/kernel_fixture.c
 $(ARM_BUILD)/radio-fixture.so: tests/daemon/kernel_fixture.c
 	@mkdir -p $(@D)
 	$(ARM_CC) $(DAEMON_FLAGS) $(ARM_FLAGS) -I$(ARM_SYSROOT)/usr/include/dbus-1.0 -I$(ARM_SYSROOT)/usr/lib/dbus-1.0/include -fPIC -shared -DTEST_PRELOAD $< -ldl -o $@
+
+$(BUILD)/test_storage: tests/daemon/storage_fixture.c daemon/storage.c daemon/snapshot.c daemon/resources.c $(DAEMON_HEADERS)
+	@mkdir -p $(@D)
+	$(CC) $(DAEMON_FLAGS) $(DBUS_CFLAGS) $(filter %.c,$^) -Wl,--wrap=write,--wrap=fsync,--wrap=rename -o $@
+.PHONY: test-storage
+test-storage: $(BUILD)/test_storage
+	$(PYTHON) tests/daemon/test_storage.py $(abspath $(BUILD))/test_storage
+test: test-storage

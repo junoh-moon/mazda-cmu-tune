@@ -241,19 +241,19 @@ class Link:
 
 class AppPhone:
     """RFCOMM reader with the app's dispatch deadline, independent of the test driver."""
-    def __init__(self, dial, first_timeout=FIRST_MESSAGE_TIMEOUT):
+    def __init__(self, dial, first_timeout=FIRST_MESSAGE_TIMEOUT, connected_at=None):
         self.dial = dial
         self.timeout = first_timeout
         self.dials = []
         self.messages = queue.Queue()
         self.lock = threading.Lock()
-        self.redial()
+        self.redial(connected_at)
         self.stop_read, self.stop_write = os.pipe()
         self.reader = threading.Thread(target=self._run)
         self.reader.start()
 
-    def redial(self):
-        self.dials.append(time.monotonic())
+    def redial(self, connected_at=None):
+        self.dials.append(time.monotonic() if connected_at is None else connected_at)
         self.link = Link(self.dial())
         self.deadline = self.dials[-1] + self.timeout
 
@@ -371,7 +371,9 @@ def check_info_response(f, ap):
 
 def first_frame(link, t_connect):
     while True:
-        t, p = link.recv(t_connect + FIRST_MESSAGE_TIMEOUT - time.monotonic(), 'the first known WPP frame')
+        message = link.recv(max(0, t_connect + FIRST_MESSAGE_TIMEOUT - time.monotonic()), 'the first known WPP frame')
+        check(message is not None, 'phone first-frame timer expired')
+        t, p = message
         if t in TYPE_NAMES:
             break
     dt = time.monotonic() - t_connect
@@ -383,9 +385,8 @@ def handshake(link, ap):
     """What the app does after a head-unit StartRequest in a cold legacy exchange (spec rev 2 §3.1,
     D5): InfoRequest, then StartResponse{0}; no pings, no phone StartRequest. ConnectStatus follows
     once the phone has joined the AP (sent by the caller)."""
-    link.send(frame(2))
+    link.send(frame(2) + frame(7, pb([(3, 0)])))
     check_info_response(link.expect(3, INFO_RESPONSE_TIMEOUT), ap)
-    link.send(frame(7, pb([(3, 0)])))
 
 
 def handshake_reordered(link, ap):
@@ -553,6 +554,19 @@ def e2e(name, cmd):
         proc.stdin.write(cmd.encode() + b'\n')
         proc.stdin.flush()
 
+    actor = None
+    redial_slaves = []
+    def dial():
+        nonlocal master
+        if master >= 0:
+            fd, master = master, -1
+            return fd
+        # The single-link demo has no HU on the re-dial. Such a re-dial
+        # fails the scenario even if its original exchange later completes.
+        fd, other = os.openpty()
+        redial_slaves.append(other)
+        return fd
+
     out = ''
     try:
         first = read_line(proc.stdout.fileno(), STARTUP_TIMEOUT)
@@ -563,9 +577,15 @@ def e2e(name, cmd):
         check(t_connect <= time.monotonic(), 'demo clock is not this clock')
         os.close(slave)
         slave = -1
-        dt, want = fn(Link(master), t_connect, ap, ctl)
-        os.close(master)  # the phone closes RFCOMM
-        master = -1
+        if kind == 'app':
+            actor = AppPhone(dial, connected_at=t_connect)
+            dt, want = fn(actor, t_connect, ap, ctl)
+            check(len(actor.dials) == 1, 'phone re-dialed during the demo exchange')
+            actor.close()
+        else:
+            dt, want = fn(Link(master), t_connect, ap, ctl)
+            os.close(master)
+            master = -1
         rest, _ = proc.communicate(timeout=STARTUP_TIMEOUT)
         out += rest.decode(errors='replace')
         check(proc.returncode == want_rc, 'demo exit %r, want %d' % (proc.returncode, want_rc))
@@ -579,7 +599,9 @@ def e2e(name, cmd):
         print('--- demo output ---\n' + out)
         return 1
     finally:
-        for fd in (master, slave):
+        if actor is not None:
+            actor.close()
+        for fd in (master, slave, *redial_slaves):
             if fd >= 0:
                 os.close(fd)
         if proc.poll() is None:

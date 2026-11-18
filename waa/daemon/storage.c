@@ -80,9 +80,23 @@ static int atomic_file(const char *name, const char *data)
 int save_record(const struct record *r)
 {
     char text[240];
-    snprintf(text, sizeof text, "%s %u %u %ld %llu %s\n", r->boot, r->failures, r->stopped, r->pid,
-             r->born, r->reason);
+    snprintf(text, sizeof text, "%s %u %u %ld %llu %s %u\n", r->boot, r->failures, r->stopped,
+             r->pid, r->born, r->reason, r->signal_seen);
     return atomic_file("state", text);
+}
+
+/* Presence latches the launcher off across boots; preserve the first incident.
+ */
+int mark_bds_restart(const struct record *r)
+{
+    struct stat st;
+    if (!lstat("bt-fail", &st))
+        return 0;
+    if (errno != ENOENT)
+        return -1;
+    char buf[128];
+    snprintf(buf, sizeof buf, "reason=bds-restarted boot=%s count=1\n", r->boot);
+    return atomic_file("bt-fail", buf);
 }
 
 int storage_open(struct record *r)
@@ -105,14 +119,28 @@ int storage_open(struct record *r)
     boot[strcspn(boot, "\n")] = 0;
     if (strlen(boot) != 36)
         return -1;
-    if (read_text("state", text, sizeof text) >= 0) {
-        if (sscanf(text, "%39s %u %u %ld %llu %79s %c", r->boot, &r->failures, &r->stopped, &r->pid,
-                   &r->born, r->reason, &extra) != 6)
-            return -1;
-        if (!strcmp(boot, r->boot))
-            return 0;
-    } else if (errno != ENOENT)
+    int n = read_text("state", text, sizeof text);
+    if (n < 0 && errno != ENOENT && errno != EOVERFLOW)
         return -1;
+    if (n >= 0 || errno == EOVERFLOW) {
+        int end = 0;
+        int fields = n > 0 ? sscanf(text, "%39s %u %u %ld %llu %79s%n", r->boot, &r->failures,
+                                    &r->stopped, &r->pid, &r->born, r->reason, &end)
+                           : 0;
+        /* Round four had six fields. Only a complete record is reusable. */
+        if (fields == 6 && text[n - 1] == '\n' && strlen(text) == (size_t)n &&
+            strlen(r->boot) == 36 && r->failures <= FAILURE_LIMIT && r->stopped <= 1 &&
+            r->pid >= 0 && (!!r->pid == !!r->born) &&
+            (!strcmp(text + end, "\n") ||
+             (sscanf(text + end, " %u %c", &r->signal_seen, &extra) == 1 && r->signal_seen <= 1))) {
+            if (!strcmp(boot, r->boot))
+                return 0;
+        } else {
+            if (rename("state", "state.bad"))
+                return -1;
+            note("state_invalid reason=incomplete-or-invalid-record saved=state.bad");
+        }
+    }
     memset(r, 0, sizeof *r);
     strcpy(r->boot, boot);
     strcpy(r->reason, "boot");
@@ -121,8 +149,9 @@ int storage_open(struct record *r)
 
 int credentials(char ssid[33], char key[64])
 {
-    char text[128], extra;
-    if (read_text("credentials", text, sizeof text) < 0) {
+    char text[128];
+    int len = read_text("credentials", text, sizeof text);
+    if (len < 0) {
         if (errno != ENOENT)
             return -1;
         unsigned char bytes[20];
@@ -137,6 +166,7 @@ int credentials(char ssid[33], char key[64])
         for (unsigned i = 0; i < sizeof bytes; i++)
             sprintf(hex + 2 * i, "%02x", bytes[i]);
         snprintf(text, sizeof text, "Mazda-AA-%.8s\n%s\n", hex, hex + 8);
+        len = (int)strlen(text);
         if (atomic_file("credentials", text))
             return -1;
     }
@@ -144,10 +174,18 @@ int credentials(char ssid[33], char key[64])
     if (lstat("credentials", &st) || !S_ISREG(st.st_mode) || st.st_uid != geteuid() ||
         (st.st_mode & 0777) != 0600)
         return -1;
-    return sscanf(text, "%32[A-Za-z0-9-]\n%63[0-9a-f]\n%c", ssid, key, &extra) == 2 &&
-                   strlen(key) == 32
-               ? 0
-               : -1;
+    char *nl = strchr(text, '\n');
+    if (!nl || nl == text || nl - text > 32 || len != (int)strlen(text) ||
+        len - (nl - text) != 34 || text[len - 1] != '\n')
+        return -1;
+    *nl++ = 0;
+    text[len - 1] = 0;
+    if (strspn(text, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-") != strlen(text) ||
+        strspn(nl, "0123456789abcdef") != 32)
+        return -1;
+    strcpy(ssid, text);
+    strcpy(key, nl);
+    return 0;
 }
 
 static unsigned long long identity(long pid)

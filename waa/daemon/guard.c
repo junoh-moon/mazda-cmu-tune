@@ -12,6 +12,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/inotify.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -41,7 +42,8 @@ static int idle_owner(DBusConnection *bus, const char *owner)
 }
 
 /* The shell checks both exact rules after this snapshot. Any later rule edit
- * releases the AP conservatively. Traffic counters must never trigger release. */
+ * releases the AP conservatively. Traffic counters must never trigger release.
+ */
 #define TABLE_CAP (64 * 1024)
 static union {
     struct ipt_get_entries align;
@@ -82,11 +84,10 @@ static int hostapd_socket(const char *dir)
         return -1;
     struct sockaddr_un local = {.sun_family = AF_UNIX}, peer = {.sun_family = AF_UNIX};
     /* Private abstract return address; no filesystem entry to recover. */
-    snprintf(local.sun_path + 1, sizeof local.sun_path - 1, "waa-ap-%ld", (long)getpid());
+    /* Linux autobind assigns a fresh abstract name, including after a timeout. */
     if (snprintf(peer.sun_path, sizeof peer.sun_path, "%s/control/wlan0", dir) >=
             (int)sizeof peer.sun_path ||
-        bind(fd, (struct sockaddr *)&local,
-             (socklen_t)(sizeof local.sun_family + 1 + strlen(local.sun_path + 1))) ||
+        bind(fd, (struct sockaddr *)&local, (socklen_t)sizeof local.sun_family) ||
         connect(fd, (struct sockaddr *)&peer, sizeof peer)) {
         close(fd);
         return -1;
@@ -94,19 +95,33 @@ static int hostapd_socket(const char *dir)
     return fd;
 }
 
-static int beacon(int fd, const char *mac, const char *freq)
+static int beacon(int fd, const char *mac, const char *freq, int *stations)
 {
     char buf[4096], wanted[64];
     struct pollfd p = {fd, POLLIN, 0};
-    if (send(fd, "STATUS", 6, 0) != 6 || poll(&p, 1, 700) <= 0)
-        return 0;
+    if (fd < 0 || send(fd, "STATUS", 6, 0) != 6 || poll(&p, 1, 700) <= 0)
+        return -1;
     ssize_t n = recv(fd, buf + 1, sizeof buf - 2, 0);
-    if (n <= 0)
-        return 0;
+    if (n <= 0 || n == (ssize_t)sizeof buf - 2)
+        return -1;
     buf[0] = '\n';
     buf[n + 1] = 0;
+    if (!strstr(buf, "\nstate="))
+        return -1;
+    char *sta = strstr(buf, "\nnum_sta[0]=");
+    int count;
+    char end;
+    if (sta && sscanf(sta, "\nnum_sta[0]=%d%c", &count, &end) == 2 && end == '\n' && count >= 0 &&
+        count != *stations) {
+        fprintf(stderr, "waa-ap: stations=%d\n", count);
+        *stations = count;
+    }
     snprintf(wanted, sizeof wanted, "\nbssid[0]=%s\n", mac);
-    if (!strstr(buf, "\nstate=ENABLED\n") || !strstr(buf, wanted))
+    if (!strstr(buf, "\nstate=ENABLED\n"))
+        return 0;
+    if (!strstr(buf, "\nbssid[0]=") || !strstr(buf, "\nfreq="))
+        return -1;
+    if (!strstr(buf, wanted))
         return 0;
     snprintf(wanted, sizeof wanted, "\nfreq=%s\n", freq);
     return strstr(buf, wanted) != NULL;
@@ -117,7 +132,10 @@ static int dhcp_socket(DIR *d)
     char line[512];
     FILE *udp = fopen("/proc/net/udp", "r");
     int alive = 0;
-    while (udp && !alive && fgets(line, sizeof line, udp)) {
+    if (!udp)
+        return -1;
+    int unknown = 0;
+    while (!alive && fgets(line, sizeof line, udp)) {
         unsigned port;
         unsigned long inode;
         if (sscanf(line, " %*u: %*x:%x %*s %*s %*s %*s %*s %*s %*s %lu", &port, &inode) != 2 ||
@@ -127,16 +145,57 @@ static int dhcp_socket(DIR *d)
         struct dirent *e;
         while ((e = readdir(d))) {
             struct stat st;
-            if (e->d_name[0] != '.' && !fstatat(dirfd(d), e->d_name, &st, 0) &&
-                S_ISSOCK(st.st_mode) && st.st_ino == inode) {
+            if (e->d_name[0] == '.')
+                continue;
+            if (fstatat(dirfd(d), e->d_name, &st, 0)) {
+                if (errno != ENOENT)
+                    unknown = 1;
+                continue;
+            }
+            if (S_ISSOCK(st.st_mode) && st.st_ino == inode) {
                 alive = 1;
                 break;
             }
         }
     }
-    if (udp)
-        fclose(udp);
-    return alive;
+    unknown |= ferror(udp);
+    fclose(udp);
+    return alive ? 1 : unknown ? -1 : 0;
+}
+
+static int lost(int result, unsigned *misses, unsigned limit, const char *name)
+{
+    if (result >= 0) {
+        *misses = 0;
+        return !result;
+    }
+    if (!(*misses)++)
+        fprintf(stderr, "waa-ap: %s sample unknown\n", name);
+    return *misses >= limit;
+}
+
+/* Stop promptly on down; sample early only on a session marker transition. */
+static void guard_wait(int fd, int ms)
+{
+    struct pollfd p = {fd, POLLIN, 0};
+    int64_t until = wpp_now_ms() + ms;
+    while (ms > 0 && poll(&p, 1, ms) > 0) {
+        union {
+            struct inotify_event event;
+            char buf[2048];
+        } events;
+        ssize_t n = read(fd, events.buf, sizeof events.buf);
+        if (n <= 0)
+            break;
+        for (ssize_t i = 0; i < n;) {
+            struct inotify_event *e = (void *)(events.buf + i);
+            if ((e->mask & IN_Q_OVERFLOW) ||
+                (e->len && (!strcmp(e->name, "stop") || !strcmp(e->name, "session"))))
+                return;
+            i += sizeof *e + e->len;
+        }
+        ms = (int)(until - wpp_now_ms());
+    }
 }
 
 int ap_guard(int argc, char **argv)
@@ -144,9 +203,10 @@ int ap_guard(int argc, char **argv)
     if (argc != 7)
         return 64;
     const char *dir = argv[2], *owner = argv[3], *mac = argv[4], *freq = argv[5], *pid = argv[6];
-    char stop[512], ip[16], actual[18];
+    char stop[512], session[512], ip[16], actual[18];
     unsigned mhz;
-    if (snprintf(stop, sizeof stop, "%s/stop", dir) >= (int)sizeof stop)
+    if (snprintf(stop, sizeof stop, "%s/stop", dir) >= (int)sizeof stop ||
+        snprintf(session, sizeof session, "%s/session", dir) >= (int)sizeof session)
         return 1;
     int net = socket(AF_INET, SOCK_RAW | SOCK_CLOEXEC, IPPROTO_RAW);
     int ctrl = hostapd_socket(dir);
@@ -154,71 +214,96 @@ int ap_guard(int argc, char **argv)
     char fds[128];
     snprintf(fds, sizeof fds, "/proc/%s/fd", pid);
     DIR *dhcp = opendir(fds);
-    DBusConnection *bus = bus_open("unix:path=/tmp/dbus_service_socket");
+    const char *address = setting("WAA_SERVICE_BUS", "unix:path=/tmp/dbus_service_socket");
+    DBusConnection *bus = bus_open(address);
+    int watch = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+    if (watch >= 0 && inotify_add_watch(watch, dir, IN_CREATE | IN_DELETE) < 0) {
+        close(watch);
+        watch = -1;
+    }
     static char baseline[sizeof table.bytes];
     size_t size = filter_snapshot(net);
     const char *why = NULL;
     if (net < 0 || !size)
         why = "filter snapshot unavailable";
-    else if (ctrl < 0)
-        why = "hostapd control unavailable";
-    else if (!bus)
-        why = "NMS service bus unavailable";
     else if (!dhcp)
         why = "DHCP process unavailable";
     if (why)
         goto done;
     memcpy(baseline, table.bytes, size);
-    if (ap_status(ip, actual, &mhz) || strcmp(actual, mac)) {
-        why = "initial AP facts";
+    unsigned initial = 0;
+    while (ap_status(ip, actual, &mhz)) {
+        if (++initial >= 3) {
+            why = "initial AP facts unavailable";
+            goto done;
+        }
+        guard_wait(watch, access(session, F_OK) ? 16000 : 4000);
+        if (!access(stop, F_OK))
+            goto done;
+    }
+    if (strcmp(actual, mac) || mhz != (unsigned)atoi(freq)) {
+        why = "initial AP facts mismatch";
         goto done;
     }
-    unsigned unknown = 0;
+    unsigned nms_misses = 0, beacon_misses = 0, dhcp_misses = 0, addr_misses = 0, filter_misses = 0;
+    int stations = -1;
     for (;;) {
         if (!access(stop, F_OK)) {
             why = NULL;
             break;
         }
-        int idle = idle_owner(bus, owner);
-        if (idle < 0) {
-            if (!unknown++)
-                fprintf(stderr, "waa-ap: NMS sample unknown\n");
-            if (unknown >= 9) {
-                why = "NMS unknown for 32 s";
-                break;
-            }
-        } else
-            unknown = 0;
-        if (idle == 0) {
-            why = "NMS owner or mode";
+        if (!bus)
+            bus = bus_open(address);
+        int idle = bus ? idle_owner(bus, owner) : -1;
+        if (bus && !dbus_connection_get_is_connected(bus)) {
+            bus_close(bus);
+            bus = NULL;
+        }
+        if (lost(idle, &nms_misses, 9, "NMS")) {
+            why = idle < 0 ? "NMS unknown limit" : "NMS owner or mode";
             break;
         }
-        if (!beacon(ctrl, mac, freq)) {
-            why = "hostapd STATUS";
+        if (ctrl < 0)
+            ctrl = hostapd_socket(dir);
+        int enabled = beacon(ctrl, mac, freq, &stations);
+        if (enabled < 0 && ctrl >= 0) {
+            close(ctrl); /* discard a late datagram from this sample */
+            ctrl = -1;
+        }
+        if (lost(enabled, &beacon_misses, 3, "hostapd")) {
+            why = enabled < 0 ? "hostapd unknown limit" : "hostapd STATUS";
             break;
         }
-        if (!dhcp_socket(dhcp)) {
+        if (lost(dhcp_socket(dhcp), &dhcp_misses, 3, "DHCP")) {
             why = "DHCP socket";
             break;
         }
         struct ifreq ifr;
         memset(&ifr, 0, sizeof ifr);
         strcpy(ifr.ifr_name, "wlan0");
-        if (ioctl(net, SIOCGIFADDR, &ifr) ||
-            ((struct sockaddr_in *)&ifr.ifr_addr)->sin_addr.s_addr != inet_addr(ip) ||
-            ioctl(net, SIOCGIFNETMASK, &ifr) ||
-            ((struct sockaddr_in *)&ifr.ifr_netmask)->sin_addr.s_addr !=
-                inet_addr("255.255.255.0")) {
+        int addr = ioctl(net, SIOCGIFADDR, &ifr)
+                       ? -1
+                       : ((struct sockaddr_in *)&ifr.ifr_addr)->sin_addr.s_addr == inet_addr(ip);
+        if (addr == 1)
+            addr = ioctl(net, SIOCGIFNETMASK, &ifr)
+                       ? -1
+                       : ((struct sockaddr_in *)&ifr.ifr_netmask)->sin_addr.s_addr ==
+                             inet_addr("255.255.255.0");
+        if (lost(addr, &addr_misses, 3, "AP address")) {
             why = "AP address";
             break;
         }
-        if (filter_snapshot(net) != size || memcmp(table.bytes, baseline, size)) {
-            why = "filter table changed";
+        size_t current = filter_snapshot(net);
+        if (lost(current ? current == size && !memcmp(table.bytes, baseline, size) : -1,
+                 &filter_misses, 3, "filter")) {
+            why = "filter table changed or unavailable";
             break;
         }
-        poll(NULL, 0, 4000);
+        guard_wait(watch, access(session, F_OK) ? 16000 : 4000);
     }
 done:
+    if (watch >= 0)
+        close(watch);
     if (dhcp)
         closedir(dhcp);
     bus_close(bus);

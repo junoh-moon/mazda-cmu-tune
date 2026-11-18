@@ -23,16 +23,24 @@ $(ARM_BUILD)/waa-daemon: $(DAEMON_SRC) $(DAEMON_HEADERS)
 .PHONY: daemon test-daemon test-daemon-arm
 daemon: $(BUILD)/waa-daemon
 test: test-daemon
-test-daemon: daemon $(BUILD)/fake_bca $(BUILD)/test_guard
+test-daemon: daemon $(BUILD)/fake_bca $(BUILD)/test_guard $(BUILD)/radio-fixture.so
 	$(PYTHON) tests/daemon/test_daemon.py $(abspath $(BUILD))/waa-daemon
 test-daemon-arm:
 	sh tests/daemon/run_arm.sh
 
-$(BUILD)/test_guard: daemon/guard.c tests/daemon/guard_fixture.c $(DAEMON_HEADERS)
+$(BUILD)/test_guard: daemon/guard.c tests/daemon/guard_fixture.c tests/daemon/kernel_fixture.c $(DAEMON_HEADERS) wpp/wpp_pty.c $(CORE)
 	@mkdir -p $(@D)
-	$(CC) $(DAEMON_FLAGS) $(DBUS_CFLAGS) daemon/guard.c tests/daemon/guard_fixture.c \
+	$(CC) $(DAEMON_FLAGS) $(DBUS_CFLAGS) daemon/guard.c wpp/wpp_pty.c $(CORE) tests/daemon/guard_fixture.c tests/daemon/kernel_fixture.c \
 	    -Wl,--wrap=socket,--wrap=getsockopt,--wrap=ioctl,--wrap=fopen $(DBUS_LIBS) -o $@
 .PHONY: test-ap-guard
 test-ap-guard: $(BUILD)/test_guard
 	$(PYTHON) tests/daemon/test_guard.py $(abspath $(BUILD))/test_guard
 test: test-ap-guard
+
+$(BUILD)/radio-fixture.so: tests/daemon/kernel_fixture.c
+	@mkdir -p $(@D)
+	$(CC) $(DAEMON_FLAGS) $(DBUS_CFLAGS) -fPIC -shared -DTEST_PRELOAD $< -ldl -o $@
+
+$(ARM_BUILD)/radio-fixture.so: tests/daemon/kernel_fixture.c
+	@mkdir -p $(@D)
+	$(ARM_CC) $(DAEMON_FLAGS) $(ARM_FLAGS) -I$(ARM_SYSROOT)/usr/include/dbus-1.0 -I$(ARM_SYSROOT)/usr/lib/dbus-1.0/include -fPIC -shared -DTEST_PRELOAD $< -ldl -o $@

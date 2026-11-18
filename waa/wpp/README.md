@@ -30,6 +30,7 @@ poll timeout) and `failed()`.
 DISCONNECTED --on_connect--> CONNECTED (session state reset, counters kept)
   on connect: queue StartRequest{ip, port} as soon as the AP is ready (now, or on set_ap later)
               AP not ready → event WAITING_FOR_AP
+  hold(now) before any first frame → queue one empty WifiPingResponse, retain pending StartRequest
   set_ap with a different ip/port after this session's StartRequest → a new StartRequest
               (the phone dials the last advertised endpoint, §4.2; credential-only changes send nothing)
   restart_offer(now) → a fresh StartRequest on the open link (one, even if called repeatedly before it
@@ -67,7 +68,7 @@ The timeouts are named constants in `wpp_hu.h`, each with its spec section:
 of a known type reaches its dispatcher (D4), and its clock starts at its RFCOMM connect, before the
 stock Bluetooth daemon hands us the PTY. Relay latency, the time before `on_connect` and bytes that
 were queued but not yet written are all outside this event. The daemon logs the actual write time
-of the first frame. Our first frame is always a StartRequest, a known type.
+of both the hold and the StartRequest.
 
 `wpp_pty_step` reads at most `WPP_PTY_MAX_READS_PER_STEP` (4) chunks of up to 1028 bytes per
 call, then ticks and flushes. Because poll is level-triggered, the rest is read on the next step,
@@ -76,15 +77,10 @@ so a continuous input stream cannot starve replies, timers or the caller's other
 ## Spec choices made here
 
 - **Legacy flow only, never a VersionRequest.** See "Review decisions (round 2)".
-- **AP not ready at connect.** There is nothing legal to send: StartRequest needs the AP ip/port,
-  and the phone never sends first (§3.1), so it never asks for anything either. The machine emits
-  `WAITING_FOR_AP`, sends StartRequest the moment `set_ap` arrives, and emits `FIRST_FRAME_LATE`
-  if 12 s pass first. **The daemon must have the AP up and its ip/port/credentials known before
-  the SDP record is published or RFCOMM is accepted (§9c).** No message covers a late AP.
+- **AP or receiver not ready at connect.** The coordinator can call `wpp_hu_hold(h, now_ms)` to queue one empty type-9 frame. The call is idempotent per connection. The queued frame suppresses FIRST_FRAME_LATE. A later `set_ap` queues the pending first StartRequest and starts the handshake idle timer. Calling restart_offer as well would send a duplicate. With neither a hold nor an offer, the core still reports FIRST_FRAME_LATE after 12 s.
 - **Re-offer.** After the user leaves AA the RFCOMM link can stay open. A fresh head-unit
   StartRequest is what offers projection again (§6, §9c). `wpp_hu_restart_offer` provides it; the
-  daemon decides when (a CMU user action, per §9c). A new RFCOMM connection always gets a fresh
-  StartRequest from `on_connect`.
+  daemon decides when (a CMU user action, per §9c). Each RFCOMM connection starts a fresh WPP session.
 - **Oversize length is fatal.** RFCOMM is a reliable stream, so a length above 1024 means the
   stream is broken. The decoder does not try to resync. It stops (sticky), and the caller closes
   the link so the phone re-dials.
@@ -149,15 +145,13 @@ make test-arm                # same script; GNU make reports its SKIP (77) as it
   (StartResponse first, duplicates, byte-by-byte), `tolerate-pings`, `tolerate-phone-start`
   (plus an unknown type), `tolerate-phone-start-ap-down` (-6), `tolerate-version-response`
   (an unsolicited -8 is logged and the flow continues) and `oversize`.
+- Three additional **app** cases exercise the independent phone reader and PTY lifecycle with a 120 ms scaled first-message timer. `hold-late-offer` and `hold-long-quiet` retain one dial past five deadlines. `no-hold-redial` sends an unknown frame and a partial known frame, checks HUP on the first PTY and observes a second dial without any backoff. The joined gate uses the same reader with the normal 12 s timer.
 - The ARM inputs are found in the checkout or, for a git worktree, in its main checkout. Override
   them with `ARM_TOOLCHAIN`, `QEMU_ARM` and `QEMU_ROOTFS`.
 
 ## Open questions
 
-1. **Legacy mode with a late AP has no legal keep-alive** (see above). Whether a phone tolerates
-   an early StartRequest whose AP comes up seconds later is not covered by the spec. With cached
-   STATIC credentials it starts joining at once (§3.1 step 3) and would fail and restart. So this
-   code never sends StartRequest before the AP is ready.
+1. **Held-link lifetime on hardware.** A complete empty WifiPingResponse cancels Gearhead 17.9's first-frame timer. A parked trial must measure relay latency and link survival under phone power management.
 2. **IDLE_TIMEOUT only reports.** It does not close the link. §9c says never to close RFCOMM on our
    side during a session; the daemon decides what to log.
 3. **A VersionRequest with a channel number below 2400 or exactly 5000** would skip the phone's

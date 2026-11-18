@@ -22,7 +22,7 @@ pidof() { bounded pidof "$@"; }
 
 # 74.00.324A assigns NMS ID 100 to wlan0. The BLM getter reads plugin state.
 service_call() {
-    DBUS_SYSTEM_BUS_ADDRESS=unix:path=/tmp/dbus_service_socket bounded dbus-send --system --print-reply --reply-timeout=1000 "$@"
+    bounded env DBUS_SYSTEM_BUS_ADDRESS=unix:path=/tmp/dbus_service_socket dbus-send --system --print-reply --reply-timeout=1000 "$@"
 }
 
 blm_owner() {
@@ -35,6 +35,8 @@ idle_mode() {
         com.jci.blm_nms.WIFI_GetMode int32:100) || { error 'BLM mode query failed'; return 2; }
     modes=$(printf '%s\n' "$reply" | awk '$1=="int32" {print $2}')
     case $modes in
+        "-9997
+0") error 'wireless adapter unavailable (WIFI_GetMode -9997, 0)'; return 2;;
         "0
 0") return 0;;
         "0
@@ -97,7 +99,8 @@ STATUS
 
 status() {
     bssid=unknown; actual_chan=unknown; freq=unknown; ip=unknown; dhcp=down
-    if [ -f "$s/request" ] && read -r channel port < "$s/request"; then
+    if [ -f "$s/request" ] && read -r channel port saved_ip < "$s/request" &&
+        set_network "${saved_ip:-192.168.53.1}"; then
         if [ -f "$s/ready" ] && read -r expected supervisor born < "$s/ready" &&
             [ -n "$supervisor" ] && [ -n "$born" ] && [ ! -f "$s/stop" ] &&
             [ "$(awk '$3!="Z" {print $22}' "/proc/$supervisor/stat" 2>/dev/null)" = "$born" ] &&
@@ -147,7 +150,7 @@ restore_link() {
 
 cleanup() {
     [ -f "$s/request" ] || return 0
-    read -r channel port < "$s/request" || return 1
+    read -r channel port saved_ip < "$s/request" && set_network "${saved_ip:-192.168.53.1}" || return 1
     rm -f "$s/ready" || return 1
     clean_rc=0
     remove_rules || clean_rc=1
@@ -165,6 +168,21 @@ cleanup() {
     rm -f "$s/station.mac" "$s/address.owned" "$s/hostapd.conf" "$s/dhcp.conf" "$s/leases" \
         "$s/udhcpd.pid" "$s/stop" "$s/request" || return 1
     log 'session resources released'
+}
+
+# Recheck after the stock boot grace, immediately before changing wlan0.
+# VM R1/R3: 429 MiB observed wired minimum, 150 MiB admission floor.
+radio_memory() {
+    admit_kib=153600
+    free_kib=; buffers=; cached=
+    while read -r field amount unit rest; do
+        case $amount in ''|*[!0-9]*) continue;; esac
+        [ "$unit" = kB ] || continue
+        case $field in MemFree:) free_kib=$amount;; Buffers:) buffers=$amount;; Cached:) cached=$amount;; esac
+    done < "${WAA_PROC:-/proc}/meminfo"
+    [ -n "$free_kib" ] && [ -n "$buffers" ] && [ -n "$cached" ] || die 'memory reading unavailable'
+    available=$((free_kib + buffers + cached))
+    [ "$available" -ge "$admit_kib" ] || die "memory below AP floor free_buf_cache_kib=$available"
 }
 
 preflight() {
@@ -216,7 +234,8 @@ start_child() {
 }
 
 same_request() {
-    [ -f "$s/request" ] && [ "$(cat "$s/request")" = "$channel $port" ] || return 1
+    [ -f "$s/request" ] && read -r prior_channel prior_port prior_ip < "$s/request" &&
+        [ "$prior_channel $prior_port ${prior_ip:-192.168.53.1}" = "$channel $port $ap_ip" ] || return 1
     have_ssid=no; have_key=no
     while IFS= read -r line; do
         case $line in "ssid=$ssid") have_ssid=yes;; "wpa_passphrase=$key") have_key=yes;; esac
@@ -258,10 +277,11 @@ if ! flock -n 9; then
     die 'a different or stopping AP session holds wlan0'
 fi
 rm -f "$s/stop" || die 'could not clear stop marker'
-requested_channel=$channel; requested_port=$port
+requested_channel=$channel; requested_port=$port; requested_ip=$ap_ip
 cleanup || die 'previous session needs cleanup'
 channel=$requested_channel; port=$requested_port
-printf '%s %s\n' "$channel" "$port" > "$s/request" || die 'cannot journal AP request'
+set_network "$requested_ip" || exit 1
+printf '%s %s %s\n' "$channel" "$port" "$ap_ip" > "$s/request" || die 'cannot journal AP request'
 report_exit() {
     [ -n "$2" ] || return 0
     # wait is only for a child of this shell which has already exited.
@@ -282,6 +302,7 @@ unset key
 flock -u 8 || die 'cannot release control lock'
 preflight
 [ ! -f "$s/stop" ] || exit 0
+radio_memory
 cat "$sys/address" > "$s/station.mac" || die 'cannot record the station MAC'
 touch "$s/address.owned" && ip addr add "$ap_ip/24" dev wlan0 || die 'cannot assign AP IPv4'
 add_rules || exit 1

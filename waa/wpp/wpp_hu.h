@@ -121,6 +121,8 @@ void wpp_hu_init(struct wpp_hu *h, const struct wpp_hu_config *cfg); /* cfg: pas
 int wpp_hu_set_ap(struct wpp_hu *h, const struct wpp_ap *ap, int64_t now_ms);
 void wpp_hu_clear_ap(struct wpp_hu *h, int64_t now_ms);
 void wpp_hu_on_connect(struct wpp_hu *h, int64_t now_ms);
+/* Queue one empty PingResponse only if no frame has been queued on this dial. */
+void wpp_hu_hold(struct wpp_hu *h, int64_t now_ms);
 void wpp_hu_on_bytes(struct wpp_hu *h, const uint8_t *buf, size_t len, int64_t now_ms);
 void wpp_hu_on_tick(struct wpp_hu *h, int64_t now_ms);
 void wpp_hu_on_disconnect(struct wpp_hu *h);

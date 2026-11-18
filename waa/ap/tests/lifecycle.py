@@ -103,6 +103,10 @@ with tempfile.TemporaryDirectory(prefix="waa-ap-") as t:
         (d / "block-delete").unlink()
         (d / "no-beacon").touch()
         call("status", ok=False)
+        # A restart can select a different gateway. Legacy two-field journals
+        # still own the original Mazda subnet's firewall rule.
+        (d / "ap/request").write_text("6 5288\n")
+        env["WAA_AP_IP"] = "127.0.0.1"
         call("down")
         p.wait(5)
         call("down")

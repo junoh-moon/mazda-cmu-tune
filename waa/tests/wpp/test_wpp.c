@@ -979,6 +979,27 @@ static void test_restart_offer(void)
     }
 }
 
+static void test_hold(void)
+{
+    static struct wpp_hu h;
+    wpp_hu_init(&h, NULL);
+    wpp_hu_on_connect(&h, 0);
+    wpp_hu_hold(&h, 10);
+    cap_reset();
+    drain(&h);
+    wpp_hu_hold(&h, 50);
+    drain(&h);
+    CHECK(cap.n == 1 && cap.type[0] == WPP_PING_RESPONSE && cap.len[0] == 0);
+    wpp_hu_on_tick(&h, 180000);
+    events(&h);
+    CHECK(!ev_count[WPP_EV_FIRST_FRAME_LATE] && !ev_count[WPP_EV_IDLE_TIMEOUT]);
+    CHECK(wpp_hu_next_deadline_ms(&h, 180000) == -1);
+    wpp_hu_set_ap(&h, &AP, 180001);
+    drain(&h);
+    CHECK(cap.n == 2 && cap.type[1] == WPP_START_REQUEST);
+    CHECK(wpp_hu_next_deadline_ms(&h, 180001) == WPP_HU_HANDSHAKE_IDLE_MS);
+}
+
 int main(void)
 {
     test_golden_encode();
@@ -1003,6 +1024,7 @@ int main(void)
     test_endpoint_change();
     test_phone_start_event_deferred();
     test_restart_offer();
+    test_hold();
     printf("test_wpp: %d checks, %d failures\n", checks, failures);
     return failures ? 1 : 0;
 }

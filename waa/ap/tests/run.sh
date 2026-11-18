@@ -26,3 +26,4 @@ arm() {
 arm -n /tmp/ap/ap.sh
 arm /tmp/ap/tests/offline.sh
 echo 'PASS stock ARM BusyBox shell'
+python3 "$tests/stock.py" "$qemu" "$stock"

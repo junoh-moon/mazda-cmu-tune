@@ -211,7 +211,7 @@ int ap_status(char ip[16], char mac[18], unsigned *freq)
                "ready=yes\nbssid=%17[0-9a-fA-F:]\nip=%15[0-9.]\nchannel=6\n"
                "frequency_mhz=%u\ndhcp=up %c",
                mac, ip, freq, &extra) != 3 ||
-        strcmp(ip, "192.168.53.1") || *freq != 2437 || !strstr(out, "\ndhcp=up\n"))
+        strcmp(ip, setting("WAA_AP_IP", "192.168.53.1")) || *freq != 2437 || !strstr(out, "\ndhcp=up\n"))
         return -1;
     return 0;
 }

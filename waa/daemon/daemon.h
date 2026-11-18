@@ -8,9 +8,11 @@
 #define RECEIVER_PORT 5288
 #define FAILURE_LIMIT 3
 
+enum radio_budget { AP_INITIAL, AP_WAIT_DIAL, AP_RETRY_USED };
+
 struct record {
     char boot[40], reason[80];
-    unsigned failures, stopped, signal_seen;
+    unsigned failures, stopped, signal_seen, radio;
     long pid;
     unsigned long long born;
 };
@@ -29,10 +31,13 @@ int storage_open(struct record *r);
 int save_record(const struct record *r);
 int credentials(char ssid[33], char key[64]);
 int mark_bds_restart(const struct record *r);
-void resource_sample(const char *transport, int begin);
+long available_kib(void);
+enum sample_point { SAMPLE_ACTIVE, SAMPLE_MINUTE, SAMPLE_END };
+void resource_sample(const char *transport, enum sample_point point);
 int bds_find(struct record *r);
 int bds_same(const struct record *r);
 int shim_state(struct receiver *s);
+int shim_control_gone(void);
 int shim_command(const char *cmd);
 const char *shim_blocked(const struct receiver *s);
 

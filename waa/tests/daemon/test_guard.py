@@ -38,14 +38,14 @@ for change, reason in [
                 stderr=subprocess.PIPE,
             ) as p:
                 try:
-                    for sample in range(3):
+                    for sample in range(4):
                         buf, peer = ap.recvfrom(32)
                         assert buf == b"STATUS"
                         if sample == 1:
                             continue  # one STATUS datagram is lost
                         (d / "unknown").unlink(missing_ok=True)
                         ap.sendto(
-                            f"num_sta[0]={sample}\nstate=ENABLED\nfreq=2437\nbssid[0]=02:10:20:30:40:50\n".encode(),
+                            f"num_sta[0]={0 if sample == 3 else sample}\nstate=ENABLED\nfreq=2437\nbssid[0]=02:10:20:30:40:50\n".encode(),
                             peer,
                         )
                     (d / change).touch()
@@ -63,7 +63,8 @@ for change, reason in [
                             except TimeoutError:
                                 pass
                     _, err = p.communicate(timeout=6)
-                    assert b"stations=0" in err and b"stations=2" in err, err
+                    assert b"stations=0 change=baseline" in err, err
+                    assert b"stations=2 change=join" in err and b"stations=0 change=leave" in err, err
                     assert p.returncode == 1 and reason.encode() in err, err
                 finally:
                     if p.poll() is None:

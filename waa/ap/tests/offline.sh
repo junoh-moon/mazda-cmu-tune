@@ -11,6 +11,11 @@ key='some $ecret = #1'
 channel=6
 port=5288
 validate
+for addr in '127.0.0.2' '127..0.1' '192.168.053.1' '256.0.0.1' '1.2.3.4.1'; do
+    if (set_network "$addr"); then exit 1; fi
+done
+(set_network 127.0.0.1 && write_configs &&
+    has_line 'start 127.0.0.100' "$s/dhcp.conf" && has_line 'end 127.0.0.105' "$s/dhcp.conf")
 write_configs
 has_line "ssid=$ssid" "$s/hostapd.conf"
 has_line "wpa_passphrase=$key" "$s/hostapd.conf"

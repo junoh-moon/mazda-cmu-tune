@@ -1,8 +1,24 @@
 # POSIX sh, sourced by ap.sh. The caller holds the session lock when writing.
 export LC_ALL=C
 umask 077
-ap_ip=192.168.53.1
-subnet=192.168.53.0/24
+# The first address in the fixed /24 is the gateway. Keep the original
+# address in the session journal so a later down can restore the right rules.
+set_network() {
+    case $1 in *[!0-9.]*|.*|*..*|*.) return 1;; esac
+    ap_ip=$1
+    prefix=${ap_ip%.*}
+    subnet=$prefix.0/24
+    old_ifs=$IFS
+    IFS=.
+    set -- $ap_ip
+    IFS=$old_ifs
+    [ "$#" = 4 ] && [ "$4" = 1 ] || return 1
+    for octet do
+        case $octet in 0|[1-9]|[1-9][0-9]|[1-9][0-9][0-9]) ;; *) return 1;; esac
+        [ "$octet" -le 255 ] || return 1
+    done
+}
+set_network "${WAA_AP_IP:-192.168.53.1}" || return 1
 
 error() { printf 'waa-ap: %s\n' "$*" >&2; return 1; }
 
@@ -39,8 +55,8 @@ wpa_passphrase=$key
 CONFIG
     cat > "$s/dhcp.conf" <<CONFIG
 interface wlan0
-start 192.168.53.100
-end 192.168.53.105
+start $prefix.100
+end $prefix.105
 max_leases 6
 option subnet 255.255.255.0
 option lease 3600

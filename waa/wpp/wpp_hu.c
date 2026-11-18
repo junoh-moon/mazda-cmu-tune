@@ -324,11 +324,21 @@ void wpp_hu_on_connect(struct wpp_hu *h, int64_t now_ms)
     h->connected = 1;
     h->connect_ms = h->start_ms = h->now_ms = now_ms;
     h->cnt.sessions++;
-    /* Spec §3.2: the first frame, a StartRequest, goes out at once; it needs the AP. */
+    /* Keep the first offer pending until the coordinator supplies the AP.
+       A hold on this connection preserves that pending offer. */
     h->need_start = 1;
     if (!h->ap_ready)
         push_ev(h, WPP_EV_WAITING_FOR_AP, 0, 0, 0);
     service(h);
+}
+
+void wpp_hu_hold(struct wpp_hu *h, int64_t now_ms)
+{
+    const struct wpp_ping empty = {0};
+    if (!h->connected || h->failed || h->first_queued)
+        return;
+    h->now_ms = now_ms;
+    queue_frame(h, wpp_encode_ping(OUT_FREE(h), WPP_PING_RESPONSE, &empty), WPP_PING_RESPONSE);
 }
 
 void wpp_hu_restart_offer(struct wpp_hu *h, int64_t now_ms)

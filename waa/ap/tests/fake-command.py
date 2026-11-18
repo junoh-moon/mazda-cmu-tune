@@ -8,6 +8,14 @@ args = sys.argv[1:]
 cmd = " ".join(args)
 with (d / "calls").open("a") as out:
     print(name, cmd, file=out)
+if name == "dbus-send":
+    address = "unix:path=/tmp/dbus_service_socket"
+    if args[:1] == ["--address=" + address]:
+        args = args[1:]
+    elif args[:1] == ["--system"] and os.getenv("DBUS_SYSTEM_BUS_ADDRESS") == address:
+        args = args[1:]
+    else:
+        sys.exit("wrong BLM bus address")
 if name == "busybox":
     assert args[:5] == ["timeout", "-t", "2", "-s", "KILL"]
     os.execvp(args[5], args[5:])
@@ -34,7 +42,7 @@ elif name == "iptables":
 elif name == "ip":
     address = d / "address"
     if "add" in args:
-        address.touch()
+        address.write_text(args[args.index("add") + 1])
     elif "del" in args:
         address.unlink()
     elif args[:4] == ["link", "set", "wlan0", "down"]:
@@ -44,7 +52,7 @@ elif name == "ip":
     elif "address" in args:
         (d / "sys/address").write_text(args[-1] + "\n")
     elif "addr" in args and address.exists():
-        print("5: wlan0    inet 192.168.53.1/24 scope global wlan0")
+        print("5: wlan0    inet", address.read_text() or "192.168.53.1/24", "scope global wlan0")
 elif name == "iw":
     if args[-2:] == ["type", "managed"]:
         (d / "kind").write_text("managed")
@@ -54,6 +62,8 @@ elif name == "iw":
             + ((d / "kind").read_text() if (d / "kind").exists() else "managed")
         )
 elif name == "dbus-send" and "org.freedesktop.DBus.GetNameOwner" in args:
+    assert args == ["--print-reply", "--reply-timeout=1000", "--dest=org.freedesktop.DBus",
+                    "/org/freedesktop/DBus", "org.freedesktop.DBus.GetNameOwner", "string:com.jci.blm_nms"]
     print(
         'method return\n   string ":'
         + ((d / "owner").read_text() if (d / "owner").exists() else "1.22")
@@ -63,9 +73,7 @@ elif name == "dbus-send":
     if (d / "nms-timeout").exists():
         (d / "nms-timeout").unlink()
         sys.exit(1)
-    assert os.environ["DBUS_SYSTEM_BUS_ADDRESS"] == "unix:path=/tmp/dbus_service_socket"
     assert args == [
-        "--system",
         "--print-reply",
         "--reply-timeout=1000",
         "--dest=com.jci.blm_nms",
@@ -73,14 +81,17 @@ elif name == "dbus-send":
         "com.jci.blm_nms.WIFI_GetMode",
         "int32:100",
     ]
-    print("method return\n   int32 0\n   int32 " + (d / "mode").read_text())
+    result = (d / "result").read_text() if (d / "result").exists() else "0"
+    print(f"method return\n   int32 {result}\n   int32 " + (d / "mode").read_text())
 elif name == "pidof":
     sys.exit(0 if (d / "other-daemon").exists() else 1)
 elif name == "hostapd_cli":
+    assert args == ["-p", str(d / "ap/control"), "-i", "wlan0", "status"]
     if (d / "no-beacon").exists():
         sys.exit(1)
     print("state=ENABLED\nfreq=2437\nchannel=6\nbssid[0]=02:10:20:30:40:50")
 elif name == "hostapd":
+    assert args == [str(d / "ap/hostapd.conf")]
     if (d / "fail-hostapd").exists():
         sys.exit(42)
     (d / "kind").write_text("AP")
@@ -104,6 +115,7 @@ elif name == "hostapd":
                     peer,
                 )
 elif name == "udhcpd":
+    assert args == ["-f", str(d / "ap/dhcp.conf")]
     if (d / "fail-dhcp").exists():
         sys.exit(1)
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)

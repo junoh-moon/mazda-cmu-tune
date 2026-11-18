@@ -20,6 +20,8 @@ if action == "up":
         (run / "worker").unlink(missing_ok=True)
 elif action == "down":
     if (run / "worker").exists():
+        if (run / "slow-down").exists():
+            time.sleep(3)
         (run / "stop").touch()
         for _ in range(100):
             if not (run / "worker").exists():

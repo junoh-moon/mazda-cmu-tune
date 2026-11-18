@@ -45,13 +45,15 @@ diagnostic_partial=0
 wireless=
 wireless_complete=yes
 if [ "$persist_ok" = 1 ] && { [ -e "$persist/waa" ] || [ -L "$persist/waa" ] ||
+    [ -e "$BASE/waa" ] || [ -L "$BASE/waa" ] ||
     [ -e "$BASE/guard/waa-last" ] || [ -e "$BASE/guard/waa-startup" ]; }; then
-    . "$HERE/waa_export.sh"
+    waa_recovery_helper waa_export.sh || fail 'Cannot verify the export helper. Use the matching wireless trial USB stick.'
+    . "$waa_helper"
     if [ "${MX5DR_FINISH_RC:-0}" != 0 ]; then
         wireless_complete=no
         echo 'capture_finish=incomplete' > "$stage/wireless-stop.txt"
     else
-        sh "$HERE/stop_waa.sh" --menu-locked > "$stage/wireless-stop.txt" || wireless_complete=no
+        waa_stop_capture --menu-locked > "$stage/wireless-stop.txt" || wireless_complete=no
     fi
     waa_stage || wireless_complete=no
     [ "$wireless_complete" = yes ] || diagnostic_partial=1

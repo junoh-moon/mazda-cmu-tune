@@ -27,6 +27,7 @@ if [ "$WIRELESS" = 1 ] && [ "$SHELL_ONLY" != 1 ]; then
   echo 'The parked wireless trial requires the authorized-shell bundle' >&2; exit 2
 fi
 mkdir -p "$dest"
+(cd "$HERE" && sha256sum stop_waa.sh waa_export.sh) > "$dest/waa-recovery.sha256"
 if [ "$WIRELESS" = 1 ]; then
   mkdir -p "$dest/waa/ap"
   cp "$build_dir/waa/libwaa-jciaapa.so" "$build_dir/waa/waa-daemon" "$dest/waa/"

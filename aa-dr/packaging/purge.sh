@@ -136,8 +136,8 @@ check_submounts() {
 check_wireless() {
     [ -e "$sibling" ] || [ -L "$sibling" ] || return 0
     [ -d "$sibling" ] && [ ! -L "$sibling" ] || refuse 7 'wireless state is not a real directory'
-    [ -f "$HERE/waa_export.sh" ] || refuse 7 'wireless export verifier unavailable'
-    . "$HERE/waa_export.sh"
+    waa_recovery_helper waa_export.sh || refuse 7 'cannot verify the export helper. Use the matching wireless trial USB stick'
+    . "$waa_helper"
     deep=$(find "$sibling" -mindepth 4 -maxdepth 4 -type d -print) || refuse 7 'wireless inventory failed'
     [ -z "$deep" ] || refuse 7 'unexpected nested wireless directory'
     record=$sibling/export.verified

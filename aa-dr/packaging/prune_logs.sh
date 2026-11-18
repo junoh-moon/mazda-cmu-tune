@@ -53,7 +53,8 @@ have=$(hash "$archive") || fail 'Cannot re-read the archive; nothing deleted'
 [ -n "$want" ] && [ "$have" = "$want" ] || fail 'Archive checksum does not match; nothing deleted'
 
 if [ -e "$persist/waa" ] || [ -L "$persist/waa" ]; then
-    . "$HERE/waa_export.sh"
+    waa_recovery_helper waa_export.sh || fail 'Cannot verify the export helper. Use the matching wireless trial USB stick; nothing deleted.'
+    . "$waa_helper"
     { [ -e "$persist/waa/daemon.stop" ] || [ -L "$persist/waa/daemon.stop" ]; } &&
         waa_verified "$archive" || fail 'Wireless export no longer matches; nothing deleted'
 fi

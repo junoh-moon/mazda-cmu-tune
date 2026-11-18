@@ -701,6 +701,35 @@ remove_waa() {
     fi
     rmdir "$BASE/waa" 2>/dev/null || :
 }
+# A current base stick has the two recovery digests, without the optional
+# scripts. Only use installed code of the revision this stick understands.
+waa_recovery_helper() {
+    case "$1" in stop_waa.sh|waa_export.sh) ;; *) return 1;; esac
+    waa_helper=$HERE/$1
+    if [ -e "$waa_helper" ] || [ -L "$waa_helper" ]; then
+        [ -f "$waa_helper" ] && [ ! -L "$waa_helper" ]
+        return
+    fi
+    waa_helper=$BASE/tools/$1
+    for waa_dir in "$BASE" "$BASE/tools"; do
+        [ -d "$waa_dir" ] && [ ! -L "$waa_dir" ] || return 1
+    done
+    [ -f "$waa_helper" ] && [ ! -L "$waa_helper" ] || return 1
+    for waa_path in "$BASE" "$BASE/tools" "$waa_helper"; do
+        [ -O "$waa_path" ] || return 1
+        waa_mode=$(stat -c %a "$waa_path") && [ "$((0$waa_mode & 022))" = 0 ] || return 1
+    done
+    waa_pins=$HERE/waa-recovery.sha256
+    [ -f "$waa_pins" ] && [ ! -L "$waa_pins" ] || return 1
+    waa_want=$(awk -v n="$1" '$2==n {v=$1; count++} END {if (count!=1) exit 1; print v}' "$waa_pins") || return 1
+    waa_have=$(hash "$waa_helper") && [ "$waa_have" = "$waa_want" ]
+}
+waa_stop_capture() {
+    waa_recovery_helper stop_waa.sh || fail 'Cannot verify the stop helper. Use the matching wireless trial USB stick.'
+    # Even an older installed stop script sources common.sh beside $0.
+    # Give it the USB entry path so its common and SHA helper come from here.
+    sh -c 'script=$1; shift; . "$script"' "$HERE/stop_waa.sh" "$waa_helper" "$@"
+}
 # The guard binary for a menu action (fixtures: the host build named by
 # MX5DR_FIXTURE_GUARD). Empty when none is installed.
 waa_guard_exec() {
@@ -758,12 +787,24 @@ waa_active_boot() {
     waa_last=$BASE/guard/waa-last
     [ -e "$waa_last" ] || [ -L "$waa_last" ] || return 1
     [ -f "$waa_last" ] && [ ! -L "$waa_last" ] && [ -r "$waa_last" ] || return 2
-    waa_receipt=$(awk 'NR==1 && $0=="mx5dr-waa-v1" {h=1} NR==2 && /^boot_id=/ {b=substr($0,9)}
-        NR==3 && $0=="requested=yes" {q=1} NR==4 && $0=="committed=yes" {c=1}
-        END {if (h && q && c) print "positive " b; else print "none"}' "$waa_last" 2>/dev/null) || return 2
-    [ "${waa_receipt%% *}" = positive ] || return 1
+    [ "$(wc -c < "$waa_last")" -le 256 ] || return 2
+    waa_receipt=$(awk '
+        NR==1 && $0=="mx5dr-waa-v1" {h=1}
+        NR==2 && /^boot_id=/ {b=substr($0,9)}
+        NR==3 && $0=="requested=yes" {q=1}
+        NR==4 && /^committed=(yes|no)$/ {c=substr($0,11)}
+        NR==5 && /^reason=[a-z0-9_:]+$/ {r=substr($0,8)}
+        NR==6 && /^trial=/ {t=substr($0,7)}
+        END {
+            if (!h || !q || NR!=6 || !b || !r) exit 1
+            if (c=="no" && t=="none") print "inactive"
+            else if (c=="yes" && r=="ok" && t ~ /^\/tmp\/mx5dr-trial-[a-zA-Z0-9]+\/sm.conf$/) print b
+            else exit 1
+        }' "$waa_last" 2>/dev/null) || return 2
+    [ "$waa_receipt" != inactive ] || return 1
+    valid_boot_id "$waa_receipt" || return 2
     waa_boot=$(read_boot_record "$ROOT/proc/sys/kernel/random/boot_id") || return 2
-    [ "${waa_receipt#positive }" = "$waa_boot" ] || return 1
+    [ "$waa_receipt" = "$waa_boot" ] || return 1
     return 0
 }
 # The daemon's private state directory (waa/daemon storage.c): created by an

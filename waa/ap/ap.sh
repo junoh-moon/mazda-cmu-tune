@@ -264,7 +264,9 @@ add_rules || exit 1
 log "starting radio at uptime $(uptime_s)"
 start_child hostapd hostapd "$s/hostapd.conf"
 start_child dhcp udhcpd -f "$s/dhcp.conf"
-for attempt in 1 2 3 4 5 6 7 8; do
+attempt=0
+while [ "$attempt" -lt 60 ]; do
+    attempt=$((attempt+1))
     [ ! -f "$s/stop" ] || exit 0
     if facts; then break; fi
     sleep 1
@@ -274,7 +276,7 @@ done
 touch "$s/ready" || die 'cannot mark AP ready'
 log "ready at uptime $(uptime_s), bssid=$bssid ip=$ip channel=$actual_chan"
 while [ ! -f "$s/stop" ]; do
-    sleep 2
+    sleep "${WAA_AP_CHECK_SECONDS:-12}"
     [ ! -f "$s/stop" ] || break
     [ "$(blm_owner)" = "$owner" ] || die 'BLM owner changed, releasing AP'
     idle_mode && facts || die 'lost NMS idle state, AP, DHCP, address or firewall'

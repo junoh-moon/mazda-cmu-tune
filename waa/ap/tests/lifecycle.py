@@ -36,6 +36,7 @@ with tempfile.TemporaryDirectory(prefix="waa-ap-") as t:
         os.environ,
         FIXTURE=t,
         PATH=f"{d}/bin:" + os.environ["PATH"],
+        WAA_AP_CHECK_SECONDS="4",
         WAA_AP_RUN=str(d / "ap"),
         WAA_VAR_RUN=str(d / "var"),
         WAA_BLM_BOOT=str(d / "var/blmnms_bootjdg"),
@@ -86,12 +87,17 @@ with tempfile.TemporaryDirectory(prefix="waa-ap-") as t:
         d / "sys/address"
     ).read_text().strip() == "02:10:20:30:40:50", "original station MAC not restored"
     (d / "fail-dhcp").unlink()
+    (d / "no-beacon").touch()
     p = subprocess.Popen(
         [AP, "up", "6", "5288"], env=env, text=True, stdin=subprocess.PIPE
     )
     try:
         p.stdin.write(creds)
         p.stdin.close()
+        # Firmware reload can exceed the old eight-second window.
+        time.sleep(12)
+        assert p.poll() is None, "worker abandoned a slow radio"
+        (d / "no-beacon").unlink()
         for _ in range(60):
             r = subprocess.run([AP, "status"], env=env, capture_output=True, text=True)
             if r.returncode == 0:

@@ -355,12 +355,65 @@ class Trial(unittest.TestCase):
             self.assertFalse((self.ap / "worker").exists())
             self.assertEqual(self.daemon.returncode, 0)
 
+    def test_stop_marker_active_captures_logs_and_releases_ap(self):
+        self.start()
+        master, link = self.connect()
+        self.addCleanup(os.close, master)
+        self.happy(link)
+        ssid, key = (self.state / "credentials").read_text().splitlines()
+        (self.shim.path / "log").write_text("0 ev ARM a=0 b=0\n" * 6000 + "123 state active\n")
+        (self.ap / "hostapd.log").write_text("wlan0: AP-ENABLED\n" * 1000 + key + "\n")
+        (self.ap / "dhcp.log").write_text("Sending ACK to 192.168.53.2\n" * 1000 + ssid + "\n")
+        (self.ap / "other.log").symlink_to(self.state / "credentials")
+        (self.state / "daemon.stop").mkdir()
+        self.assertEqual(self.daemon.wait(9), 0)
+        self.assertEqual(self.shim.state, "idle")
+        self.assertFalse((self.ap / "worker").exists())
+        snap = (self.state / "volatile.snap").read_text()
+        self.assertLessEqual(len(snap.encode()), 65536)
+        for evidence in ("state=idle", "123 state active", "AP-ENABLED", "Sending ACK", "exit reason=stop-marker"):
+            self.assertIn(evidence, snap)
+        for secret in (ssid, key):
+            self.assertNotIn(secret, snap)
+        self.assertFalse((self.state / "disable-next-start").exists())
+
+    def test_late_launcher_preserves_frozen_snapshot(self):
+        self.start()
+        (self.state / "daemon.stop").mkdir()
+        self.assertEqual(self.daemon.wait(8), 0)
+        snap = self.state / "volatile.snap"
+        frozen = snap.read_bytes()
+        self.assertIn(b"state=idle", frozen)
+        self.start(bus=False, ready=False)
+        self.assertEqual(self.daemon.wait(3), 0)
+        self.assertEqual(snap.read_bytes(), frozen)
+
+    def test_persistent_disable_blocks_after_state_reset(self):
+        self.state.mkdir(mode=0o700)
+        original = "reason=pin-failed boot=older-incident\n"
+        (self.state / "disable-next-start").write_text(original)
+        self.start(bus=False, ready=False)
+        self.logged("offers_stopped reason=disable-next-start")
+        self.stop_daemon()
+        self.assertNotIn("ap_start", self.log())
+        self.assertEqual((self.state / "disable-next-start").read_text(), original)
+
+    def test_preexisting_stop_prevents_delayed_start(self):
+        self.state.mkdir(mode=0o700)
+        (self.state / "daemon.stop").touch()
+        self.start(bus=False, ready=False)
+        self.assertEqual(self.daemon.wait(3), 0)
+        self.assertNotIn("ap_start", self.log())
+        self.assertFalse(self.shim.lines)
+
     def test_pin_failed_stops_on_first_observation(self):
         self.start()
         self.shim.pin = "failed"
         self.shim.save()
         self.logged("offers_stopped")
         self.assertFalse(self.shim.lines)
+        boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+        self.assertEqual((self.state / "disable-next-start").read_text(), f"reason=pin-failed boot={boot}\n")
         self.assertIn(" 0 1 ", (self.state / "state").read_text())
         self.assertEqual(self.log().count("offers_stopped reason=pin-failed"), 1)
         self.stop_daemon()
@@ -476,6 +529,8 @@ class Trial(unittest.TestCase):
         self.shim.overflow = 1
         self.shim.save("idle", "hold-overflow", 4)
         self.logged("finish reason=hold-overflow failures=0 stopped=0")
+        wait_for(lambda: "overflow=1" in (self.state / "volatile.snap").read_text())
+        self.assertFalse((self.state / "disable-next-start").exists())
         self.assertFalse((self.ap / "session").exists())
         self.hangup()
         another, next_link = self.connect()
@@ -493,6 +548,7 @@ class Trial(unittest.TestCase):
         self.shim.save("idle", "service-stop", 0)
         self.assertEqual(self.daemon.wait(7), 0)
         self.logged("reason=service-stop")
+        self.assertFalse((self.state / "disable-next-start").exists())
         self.assertFalse((self.ap / "worker").exists())
         self.assertFalse((self.ap / "session").exists())
         self.assertNotIn("end", self.shim.lines)
@@ -990,6 +1046,7 @@ class Trial(unittest.TestCase):
         wait_for(lambda: (self.ap / "calls").read_text().splitlines().count("up") == 2)
         (self.ap / "stop").touch()
         self.logged("offers_stopped reason=ap-retry-exhausted")
+        self.assertFalse((self.state / "disable-next-start").exists())
         self.stop_daemon()
         registrations = self.log().count("bca_ready")
         self.start(bus=False, ready=False)
@@ -1065,8 +1122,14 @@ class Trial(unittest.TestCase):
         self.addCleanup(os.close, master)
         tcp = self.happy(link)
         self.logged("transport=wireless sample=active")
+        snap = self.state / "volatile.snap"
+        initial = snap.stat().st_ino
+        (self.shim.path / "log").write_text("123 state active\n")
         counters(25)
+        time.sleep(0.2)
+        self.assertEqual(snap.stat().st_ino, initial)
         minute("wireless")
+        wait_for(lambda: "123 state active" in snap.read_text())
         counters(30)
         (proc / "net/snmp").write_text("Tcp: InSegs OutSegs\nTcp: 120 121\n")
         (proc / "interrupts").unlink()
@@ -1232,6 +1295,9 @@ class Trial(unittest.TestCase):
         self.assertNotEqual(self.daemon.returncode, 0)
         self.logged("credentials-unavailable")
         self.assertEqual((self.state / "credentials").read_text(), "broken")
+        boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+        self.assertEqual((self.state / "disable-next-start").read_text(),
+                         f"reason=credentials-unavailable boot={boot}\n")
 
     def test_restart_holds_during_recovery_fence(self):
         self.shim.hold = True

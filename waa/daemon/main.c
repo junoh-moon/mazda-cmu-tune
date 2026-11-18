@@ -40,6 +40,33 @@ static struct {
     char shim_phase[16], shim_gen[64], ready[PATH_MAX], session[PATH_MAX], wired_gen[64];
 } d;
 static volatile sig_atomic_t stopping;
+static int marker_stop, overflow_seen, pin_latched;
+static int64_t next_snapshot;
+
+static void snapshot(const char *event)
+{
+    if (snapshot_save(d.record.boot, event, d.ssid, d.key))
+        note("snapshot_write_failed errno=%d", errno);
+    next_snapshot = wpp_now_ms() + SAMPLE_MS;
+}
+
+static int stop_requested(void)
+{
+    struct stat st;
+    if (lstat("daemon.stop", &st) && errno == ENOENT)
+        return 0;
+    marker_stop = stopping = 1;
+    return 1;
+}
+
+static void disable_next(const char *reason)
+{
+    if (mark_disabled(&d.record, reason)) {
+        note("disable_marker_write_failed errno=%d", errno);
+        d.fatal = 1;
+    }
+}
+
 static void stop_signal(int sig)
 {
     (void)sig;
@@ -106,6 +133,10 @@ static int recover_shim(pid_t parent)
 
 static void stop_offers(const char *reason)
 {
+    if (!strcmp(reason, "pin-failed") && !pin_latched) {
+        disable_next(reason);
+        pin_latched = 1;
+    }
     if (d.record.stopped)
         return;
     if (!strcmp(reason, "bds-restarted")) {
@@ -118,14 +149,17 @@ static void stop_offers(const char *reason)
     snprintf(d.record.reason, sizeof d.record.reason, "%s", reason);
     persist();
     note("offers_stopped reason=%s", reason);
+    snapshot(reason);
 }
 
 /* ServiceTerm can leave both files live indefinitely. Forget command ownership
    before unwinding so cleanup never writes into a retiring or replacement BLM. */
 static void release_generation(const char *reason, const char *gen)
 {
-    if (!d.shim_exit)
+    if (!d.shim_exit) {
         note("shim-retired reason=%s gen=%s releasing_ap=1", reason, gen);
+        snapshot(reason);
+    }
     d.shim_exit = reason;
     d.owned = d.pending = d.retiring = d.end_pending = 0;
 }
@@ -201,6 +235,7 @@ static void finish(const char *reason, int failed)
             d.next_lapse = wpp_now_ms() + 30000;
         }
     }
+    snapshot(reason);
     d.active = 0;
     if (d.hu.ap_ready) {
         wpp_hu_on_disconnect(&d.hu);
@@ -688,6 +723,9 @@ static void observe_idle_shim(void)
     struct receiver s;
     if (shim_state(&s) || generation_ended(&s))
         return;
+    if (s.overflow && !overflow_seen)
+        snapshot("hold-overflow");
+    overflow_seen = s.overflow;
     if (!strcmp(s.pin, "failed"))
         stop_offers("pin-failed");
     if (d.wired && (!s.wired || strcmp(d.wired_gen, s.gen))) {
@@ -744,7 +782,8 @@ static int run(void)
             if (!failed)
                 note("recovered");
         }
-        _exit(ap_down() || failed ? 1 : 0);
+        int down_failed = ap_down();
+        _exit(down_failed || (failed && !stopping) ? 1 : 0);
     }
     int64_t next_memory = 0, yielded = 0, next_stop = 0;
     d.ap_released = d.record.radio != AP_INITIAL;
@@ -766,6 +805,8 @@ static int run(void)
         }
         int health = now >= next_bds;
         if (health) {
+            if (stop_requested())
+                break;
             next_bds = now + QUERY_MS;
             if (watch < 0)
                 watch = watch_shim();
@@ -835,6 +876,7 @@ static int run(void)
             if (!alive || (!ready && (ap_was_ready || now >= ap_until))) {
                 if (!d.ap_released) {
                     note("ap-unavailable offers=suspended");
+                    snapshot("ap-unavailable");
                     if (d.phase != IDLE)
                         finish("ap-lost", 1);
                     d.ap_released = 1;
@@ -939,6 +981,8 @@ static int run(void)
             minute_sample("wired", &d.next_wired, &until);
         if (d.active)
             minute_sample("wireless", &d.next_wireless, &until);
+        if (d.phase != IDLE && now >= next_snapshot)
+            snapshot("live");
         if (d.pty >= 0 && !d.held && !d.writing_hold && d.phase <= WRITE_START && !d.hu.ap_ready &&
             !d.start_started && d.seen + HOLD_AFTER_MS < until)
             until = d.seen + HOLD_AFTER_MS;
@@ -1001,15 +1045,18 @@ static int run(void)
     if (d.wired)
         resource_sample("wired", SAMPLE_END);
     if (d.phase != IDLE)
-        finish(d.shim_exit ? d.shim_exit : stopping ? "sigterm" : "quiesce", 0);
+        finish(d.shim_exit ? d.shim_exit : marker_stop ? "stop-marker" : stopping ? "sigterm" : "quiesce", 0);
     int64_t until = wpp_now_ms() + 8000;
     while (d.retiring && wpp_now_ms() < until) {
         retire_offer();
         if (d.retiring)
             poll(NULL, 0, 100);
     }
-    if (d.retiring)
+    if (d.retiring) {
         note("arm_cleanup_unknown");
+        if (marker_stop)
+            d.fatal = 1;
+    }
     if (watch >= 0)
         close(watch);
     bus_close(bus);
@@ -1048,14 +1095,32 @@ int main(int argc, char **argv)
         perror("waa: private storage/lock/state");
         return 1;
     }
+    if (snapshot_start(d.record.boot)) {
+        perror("waa: snapshot rotation");
+        return 1;
+    }
     note("startup boot=%s failures=%u stopped=%u signal_seen=%u", d.record.boot, d.record.failures,
          d.record.stopped, d.record.signal_seen);
+    if (stop_requested()) {
+        int rc = ap_down();
+        note("exit reason=stop-marker");
+        /* A delayed launcher may arrive while SAVE LOGS is reading the
+           capture. This invocation never owned an attempt or its credentials. */
+        struct stat frozen;
+        if (lstat("volatile.snap", &frozen) && errno == ENOENT)
+            snapshot("exit");
+        return rc ? 1 : 0;
+    }
     struct stat marker;
     if (!lstat("bt-fail", &marker) || errno != ENOENT) {
         note("offers_suspended reason=bt-fail");
         stop_offers("bt-fail");
     }
+    if (!lstat("disable-next-start", &marker) || errno != ENOENT)
+        stop_offers("disable-next-start");
     if (!d.record.stopped && credentials(d.ssid, d.key)) {
+        disable_next("credentials-unavailable");
+        strcpy(d.record.reason, "credentials-unavailable");
         note("credentials-unavailable");
         d.fatal = 1;
     }
@@ -1067,8 +1132,9 @@ int main(int argc, char **argv)
         return 1;
     unlink(d.session);
     int rc = run();
-    note("exit reason=%s", d.shim_exit ? d.shim_exit : stopping ? "sigterm"
+    note("exit reason=%s", d.shim_exit ? d.shim_exit : marker_stop ? "stop-marker" : stopping ? "sigterm"
                            : d.record.stopped ? "offers-stopped"
                                               : d.record.reason);
+    snapshot("exit");
     return rc ? 1 : 0;
 }

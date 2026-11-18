@@ -94,6 +94,10 @@ static void *peer_thread(void *u)
     return 0;
 }
 
+#ifdef WAA_BLOCKTRACE /* stall capture, opt-in: the gate builds it only with WAA_BLOCKTRACE=1 */
+#include "blocktrace.h"
+#endif
+
 /* ---- service manager, and the L5 worker probe --------------------------------------------
  * ServiceRun loops: JCIDBUS_conn_poll(<=1 s) -> dispatch -> post a ping job -> SM_SVC_IsRunning.
  * The post time is taken when conn_poll returns (before the post; conservative by the dispatch
@@ -131,15 +135,44 @@ EXPORT int SM_SVC_IsRunning(void *ctx)
     if (!svc_known) { /* first iteration: its ping was posted just before this call */
         pthread_mutex_lock(&pm);
         svc_thread = pthread_self();
+#ifdef WAA_BLOCKTRACE
+        bt_service_tid = syscall(SYS_gettid);
+#endif
         svc_known = 1;
         posted[pw++ & 1023] = now_ms();
         pthread_mutex_unlock(&pm);
     }
     return running;
 }
+#ifdef WAA_BLOCKTRACE
+/* "hang-worker <ms>": gate negative control. The next ping blocks the BLM worker on a mutex held by
+ * another thread for <ms>: a genuine worker hang that is not the stock libdbus reply race. */
+static volatile unsigned hang_ms;
+static pthread_mutex_t hang_mx = PTHREAD_MUTEX_INITIALIZER;
+static void *hang_holder(void *a)
+{
+    usleep((unsigned)(uintptr_t)a * 1000u);
+    pthread_mutex_unlock(&hang_mx);
+    return 0;
+}
+#endif
 EXPORT int SM_SVC_HandlePing(void *ctx)
 {
     (void)ctx;
+#ifdef WAA_BLOCKTRACE
+    if (!bt_worker_tid) bt_worker_tid = syscall(SYS_gettid); /* pings run on the BLM worker */
+    unsigned h = __sync_lock_test_and_set(&hang_ms, 0);
+    if (h) {
+        pthread_t t;
+        printf("PEER hang-worker %u ms (negative control)\n", h);
+        pthread_mutex_lock(&hang_mx);                     /* held; released by hang_holder after h ms */
+        pthread_create(&t, 0, hang_holder, (void *)(uintptr_t)h);
+        pthread_detach(t);
+        pthread_mutex_t *m = &hang_mx;                    /* PTHREAD_MUTEX_NORMAL: relock blocks */
+        pthread_mutex_lock(m);
+        pthread_mutex_unlock(m);
+    }
+#endif
     long t = now_ms(), lat = -1;
     unsigned done;
     pthread_mutex_lock(&pm);
@@ -153,6 +186,9 @@ EXPORT int SM_SVC_HandlePing(void *ctx)
 static void *watchdog(void *u)
 {
     (void)u;
+#ifdef WAA_BLOCKTRACE
+    int dumped = 0;
+#endif
     for (;;) {
         usleep(100000);
         pthread_mutex_lock(&pm);
@@ -163,6 +199,10 @@ static void *watchdog(void *u)
             max_age = age;
             if (age >= 1000) printf("PEER ping-outstanding age=%ldms posted=%u\n", age, n);
         }
+#ifdef WAA_BLOCKTRACE
+        if (age >= 5000 && !dumped) { dumped = 1; bt_dump("worker ping outstanding 5 s"); }
+        if (age == 0) dumped = 0; /* re-arm for the next stall */
+#endif
     }
     return 0;
 }
@@ -399,6 +439,15 @@ static void *peer_fn(const char *lib, const char *name)
     void *h = dlopen(lib, RTLD_NOW | RTLD_NOLOAD);
     return h ? dlsym(h, name) : 0;
 }
+#ifdef WAA_BLOCKTRACE
+static void *lock_holder(void *m)
+{
+    pthread_mutex_lock((pthread_mutex_t *)m);
+    usleep(7000000);
+    pthread_mutex_unlock((pthread_mutex_t *)m);
+    return 0;
+}
+#endif
 static void command(char *l)
 {
     int (*dev)(int) = (int (*)(int))peer_fn("libdevmgr_interface.so", "peer_devmgr_inject");
@@ -418,6 +467,25 @@ static void command(char *l)
         for (unsigned k = 0; k < type / 100; k++) usleep(100000);
         r = 0;
     }
+#ifdef WAA_BLOCKTRACE
+    else if (sscanf(l, "hang-worker %u", &type) == 1) {
+        hang_ms = type;
+        r = 0;
+    }
+    else if (sscanf(l, "lock-hold %u", &type) == 1) { /* capture self-test: block the calling thread on a held lock */
+        static pthread_mutex_t lk = PTHREAD_MUTEX_INITIALIZER;
+        static unsigned hold_ms;
+        hold_ms = type;
+        pthread_t t;
+        pthread_create(&t, 0, lock_holder, &lk);
+        pthread_detach(t);
+        usleep(100000);
+        (void)hold_ms;
+        pthread_mutex_lock(&lk);
+        pthread_mutex_unlock(&lk);
+        r = 0;
+    }
+#endif
     else if (!strncmp(l, "on-log ", 7)) {
         char pat[64], c[64];
         if (sscanf(l + 7, "%63s %63[^\n]", pat, c) == 2) {
@@ -482,6 +550,13 @@ __attribute__((constructor)) static void peer_init(void)
     sa.sa_sigaction = on_segv;
     sa.sa_flags = SA_SIGINFO;
     if (getenv("WAA_PEERS")) { sigaction(SIGSEGV, &sa, 0); sigaction(SIGBUS, &sa, 0); sigaction(SIGABRT, &sa, 0); }
+#ifdef WAA_BLOCKTRACE
+    const char *ol = getenv("WAA_PEER_ONLOG"); /* experiments: "<pattern>|<command>" armed from the start */
+    if (ol && strchr(ol, '|')) {
+        snprintf(onlog_pat, sizeof onlog_pat, "%.*s", (int)(strchr(ol, '|') - ol), ol);
+        snprintf(onlog_cmd, sizeof onlog_cmd, "%s", strchr(ol, '|') + 1);
+    }
+#endif
     const char *seed = getenv("WAA_SETTINGS_SEED");
     if (seed) snprintf(serial_aa, sizeof serial_aa, "%s", seed);
     setvbuf(stdout, NULL, _IOLBF, 0);

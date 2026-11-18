@@ -34,36 +34,66 @@ class Run:
         self.preload, self.guest_env = preload, guest_env
         self.stack = ExitStack()
         self.logs = {}
+        self.races = {}  # block-dump position -> description, credited once each
 
     def start_bus(self, name):
-        port = free_port()
+        """dbus-daemon binds port zero and reports its live address (no probe-then-bind race)."""
         conf = self.rig.root / f"{name}.conf"
-        conf.write_text(BUS_CONF.format(port=port))
+        conf.write_text(BUS_CONF.format(port=0))
         log = self.report / f"{self.rig.root.name}-{name}-bus.log"
-        self.stack.enter_context(child(["dbus-daemon", "--nofork", f"--config-file={conf}"],
-                                       {"PATH": os.defpath}, log))
-        addr = f"tcp:host=127.0.0.1,port={port}"
+        bus = self.stack.enter_context(child(["dbus-daemon", "--nofork", "--print-address=1", f"--config-file={conf}"],
+                                             {"PATH": os.defpath}, log))
         deadline = time.monotonic() + 5
         while time.monotonic() < deadline:
-            try:
-                socket.create_connection(("127.0.0.1", port), timeout=1).close()
-                return addr
-            except OSError:
-                time.sleep(0.05)
-        raise self.Fail(f"{name} bus did not start")
+            line, newline, _ = log.read_text().partition("\n")
+            if newline and line.startswith("tcp:"):
+                return line
+            if bus.poll() is not None:
+                break
+            time.sleep(0.05)
+        raise self.Fail(f"{name} bus did not start: {log.read_text()[-500:]}")
 
     def text(self, key):
         return self.logs[key].read_text(errors="replace")
 
-    def wait(self, key, pattern, timeout=20, after=0):
+    def race_extension(self, what):
+        """A waiting step whose deadline expired may extend it ONCE by the stock libdbus reply timeout
+        (+ margin), and only if the BLM log shows a block dump positively classified as the stock
+        libdbus reply race that has not been credited yet. Returns the extra seconds or 0."""
+        if "blm" not in self.logs:
+            return 0
+        # the capture dumps a stall from 5 s of ping age: give a stall that began just before the
+        # deadline time to be dumped, then credit the first dump not credited yet
+        grace = time.monotonic() + 6
+        while True:
+            for pos, why in race_dumps(self.text("blm")):
+                if pos not in self.races:
+                    self.races[pos] = why
+                    RACES.append(why)
+                    print(f"STOCK-RACE {what}: deadline extended {RACE_EXTENSION_S} s once: {why}", flush=True)
+                    return RACE_EXTENSION_S
+            if time.monotonic() > grace:
+                return 0
+            time.sleep(0.2)
+
+    def wait(self, key, pattern, timeout=20, after=0, measure=False):
         deadline = time.monotonic() + timeout
         rx = re.compile(pattern, re.M)
-        while time.monotonic() < deadline:
-            t = self.text(key)
-            m = rx.search(t, after)
-            if m:
-                return m
-            time.sleep(0.05)
+        extended = False
+        while True:
+            while time.monotonic() < deadline:
+                t = self.text(key)
+                m = rx.search(t, after)
+                if m:
+                    return m
+                time.sleep(0.05)
+            if measure:  # a deadline of our own code: never extended; a race makes it "not measured"
+                race_overlap(self, self.text("blm"), f"wait /{pattern[:40]}/", True) if "blm" in self.logs else None
+            extra = 0 if extended or measure else self.race_extension(f"wait /{pattern[:40]}/")
+            if not extra:
+                break
+            extended = True
+            deadline = time.monotonic() + extra
         raise self.Fail(f"{key}: timed out waiting for /{pattern}/\n...{self.text(key)[-2500:]}")
 
     def state(self):
@@ -72,13 +102,22 @@ class Run:
             return {}
         return dict(kv.split("=", 1) for kv in p.read_text().split())
 
-    def wait_state(self, cond, what, timeout=20):
+    def wait_state(self, cond, what, timeout=20, measure=False):
         deadline = time.monotonic() + timeout
-        while time.monotonic() < deadline:
-            s = self.state()
-            if s and cond(s):
-                return s
-            time.sleep(0.05)
+        extended = False
+        while True:
+            while time.monotonic() < deadline:
+                s = self.state()
+                if s and cond(s):
+                    return s
+                time.sleep(0.05)
+            if measure:
+                race_overlap(self, self.text("blm"), f"state {what}", True) if "blm" in self.logs else None
+            extra = 0 if extended or measure else self.race_extension(f"state {what}")
+            if not extra:
+                break
+            extended = True
+            deadline = time.monotonic() + extra
         raise self.Fail(f"shim state never became {what}: {self.state()}\n"
                         f"{(self.rig.tmp / 'waa/log').read_text(errors='replace')[-2500:] if (self.rig.tmp / 'waa/log').exists() else ''}")
 
@@ -93,9 +132,25 @@ class Run:
             f.write(line + "\n")
 
     def dbus(self, bus, member, *a):
-        cmd = ["dbus-send", f"--bus={bus}", "--type=method_call", "--print-reply", "--dest=com.jci.aapa",
+        # one call, never resent: at its deadline it may wait once more for a credited stock race
+        timeout = int(os.environ.get("WAA_EXP_DBUS_TIMEOUT", "20"))  # experiments may extend
+        cmd = ["dbus-send", f"--bus={bus}", "--type=method_call", "--print-reply",
+               f"--reply-timeout={(timeout + RACE_EXTENSION_S) * 1000}", "--dest=com.jci.aapa",
                "/com/jci/aapa", f"com.jci.aapa.{member}", *a]
-        return subprocess.run(cmd, capture_output=True, text=True, timeout=20)
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        try:
+            out, err = proc.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            extra = self.race_extension(f"dbus {member}")
+            try:
+                if not extra:
+                    raise
+                out, err = proc.communicate(timeout=extra)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.communicate()
+                raise
+        return subprocess.CompletedProcess(cmd, proc.returncode, out, err)
 
 
 def start_stack(r, args, names, binds=()):
@@ -112,6 +167,9 @@ def start_stack(r, args, names, binds=()):
     r.wait("service", "waiting for thread exit")
     r.logs["blm"] = r.report / f"{tag}-blm.log"
     extra = {"WAA_PEER_SETTINGS_FAIL": "com.jci.settings.aapa.aapconn"} if getattr(r, "settings_fail", False) else {}
+    for k in ("WAA_PEER_ONLOG", "WAA_BT_PROVOKE", "WAA_BT_PROVOKE_DISPATCH", "WAA_BT_PROVOKE_AFTER_SEND"):  # experiments only (stalls investigation)
+        if os.environ.get(k):
+            extra[k] = os.environ[k]
     env = r.guest_env(r.preload(names + ["peers", "msgq"]), WAA_REQUEST_Q=q1, WAA_EVENT_Q=q2, WAA_PEERS=1, **extra,
                       JCI_SERVICE_BUS=svc_bus, JCI_HMI_BUS=hmi_bus, MALLOC_CHECK_=3, MALLOC_PERTURB_=165)
     blm = st.enter_context(child(base + ["/data_persist/blm_host", "run"], env, r.logs["blm"]))
@@ -128,12 +186,17 @@ def ping_ack(r, timeout=8):
     mark = len(r.text("blm"))
     r.peer("ping-mark")
     want = int(r.wait("blm", r"PEER ping-mark want=(\d+)", 5, mark).group(1))
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        done = [int(x) for x in re.findall(r"PEER ping done=(\d+)", r.text("blm")[mark:], re.M)]
-        if done and max(done) >= want:
-            return
-        time.sleep(0.05)
+    deadline, extended = time.monotonic() + timeout, False
+    while True:
+        while time.monotonic() < deadline:
+            done = [int(x) for x in re.findall(r"PEER ping done=(\d+)", r.text("blm")[mark:], re.M)]
+            if done and max(done) >= want:
+                return
+            time.sleep(0.05)
+        extra = 0 if extended else r.race_extension(f"ping {want}")
+        if not extra:
+            break
+        extended, deadline = True, time.monotonic() + extra
     raise r.Fail(f"L5: ping {want} not acknowledged by the BLM worker within {timeout} s")
 
 
@@ -166,6 +229,34 @@ def l5_selftest():
     }
 
 
+_RACE_DUMP = """PEER block-dump begin (worker ping outstanding 5 s) worker=0 service=100 threads=9
+PEER block tid=200 role=other d=0 op=dbus_bus_add_match obj=0x1 arg=0x2 owner=0 from libjcidbus.so+0x1 (x)
+PEER block tid=200 role=other d=1 op=dbus_pending_call_block obj=0x3 arg=0 owner=0 from libdbus-1.so.3+0x2 (x)
+PEER block tid=200 role=other d=2 op=poll obj=0x61a8 arg=0x7 owner=0 from libdbus-1.so.3+0x1c7e0 (?)
+PEER block   fd=7 socket:[1] local 1 -> 2 st=1 tx=0 rx=0; peer 2 -> 1 st=1 tx=0 rx=0
+PEER block   io fd=7 @10 tid=200 sendmsg 252 from libdbus-1.so.3+0x22798 (?)
+PEER block   io fd=7 @11 tid=100 recvmsg/read 72 from libdbus-1.so.3+0x22844 (?)
+PEER block-dump end
+"""
+
+
+def race_selftest():
+    """Negative controls for the stock-race classifier: only the exact signature is credited."""
+    no_reader = _RACE_DUMP.replace("tid=100 recvmsg/read 72", "tid=200 recvmsg/read 72")
+    read_before = _RACE_DUMP.replace("@10 tid=200 sendmsg", "@12 tid=200 sendmsg").split("\n")
+    read_before[5], read_before[6] = read_before[6], read_before[5]
+    mutex_hang = re.sub(r"op=dbus_pending_call_block.*\n.*op=poll[^\n]*",
+                        "op=pthread_mutex_lock obj=0x9 arg=0 owner=200 from peer_stubs.so+0x1 (x)", _RACE_DUMP)
+    return {
+        "stock race signature credited": bool(race_dumps(_RACE_DUMP)),
+        "no other thread read the reply": not race_dumps(no_reader),
+        "reply read only before the request": not race_dumps("\n".join(read_before)),
+        "worker hung on a mutex (not libdbus)": not race_dumps(mutex_hang),
+        "zero-byte read by another thread": not race_dumps(_RACE_DUMP.replace("recvmsg/read 72", "recvmsg/read 0")),
+        "no dump": not race_dumps(""),
+    }
+
+
 def settings_records(text):
     """Last SerialID_AA value the BLM wrote, as a list of 5-field records."""
     vals = re.findall(r"PEER settings SerialID_AA=(.*)\|end$", text, re.M)
@@ -195,6 +286,73 @@ def host_threads(root):
     return "\n".join(out) + "\n"
 
 
+RACE_EXTENSION_S = 30  # the stock libdbus default reply timeout (25 s) + margin
+RACES = []             # every credited stock race of this gate run (printed in the summary)
+
+
+class StockRaceOverlap(Exception):
+    """A credited stock race overlapped a timing measurement of our own code: that instance is
+    'not measured (stock race)' and the measurement is repeated once (both logs kept)."""
+
+
+def race_overlap(r, text, what, new_only=False):
+    """Raise StockRaceOverlap if the text (the measurement window) holds a positively classified
+    stock race dump (new_only: one no waiting step has credited yet); the measurement is then not taken."""
+    hits = [h for h in race_dumps(text) if not (new_only and h[0] in r.races)]
+    if hits:
+        for pos, why in hits:
+            if pos not in r.races:
+                r.races[pos] = why
+                RACES.append(why)
+        raise StockRaceOverlap(f"{what}: not measured (stock race): {hits[0][1]}")
+
+
+def race_dumps(text):
+    """(position, description) of every block dump in the text that is positively the stock race."""
+    out = []
+    for m in re.finditer(r"PEER block-dump begin", text):
+        end = text.find("PEER block-dump end", m.start())
+        why = dbus_reply_race(text[m.start():end + 19 if end >= 0 else len(text)])
+        if why:
+            out.append((m.start(), why))
+    return out
+
+
+def dbus_reply_race(text):
+    """Classify the worker stall captured by peer_stubs' block dump (waa/tests/blm/blocktrace.h): the
+    worker sits in libdbus's own poll inside dbus_pending_call_block, and the I/O ring shows that after
+    the worker's last send on that socket another thread of the process read from it. That is the stock
+    libdbus 1.6.4 race (another thread read the reply; the blocked caller only notices at the 25 s
+    default reply timeout). Returns a description, or None if the dump does not show exactly this."""
+    d = text.rfind("PEER block-dump begin")
+    if d < 0:
+        return None
+    dump = text[d:text.find("PEER block-dump end", d)]
+    # the worker if known; before its first ping the worker's tid is not known yet: then any thread
+    # whose recorded stack is dbus_pending_call_block -> poll
+    m = re.search(r"PEER block tid=(\d+) role=worker d=\d+ op=poll obj=0x[0-9a-f]+ arg=(0x[0-9a-f]+)", dump)
+    if not m:
+        p = re.search(r"PEER block tid=(\d+) role=\w+ d=\d+ op=dbus_pending_call_block .*\n"
+                      r"PEER block tid=\1 role=\w+ d=\d+ op=poll obj=0x[0-9a-f]+ arg=(0x[0-9a-f]+)", dump)
+        m = p
+    if not m or "op=dbus_pending_call_block" not in dump:
+        return None
+    worker, fd = m.group(1), int(m.group(2), 16)
+    io = re.findall(rf"PEER block   io fd={fd} @(\d+) tid=(\d+) (\S+) (-?\d+)", dump)
+    sends = [i for i, e in enumerate(io) if e[1] == worker and e[2] == "sendmsg"]
+    if not sends:
+        return None
+    after = [e for e in io[sends[-1] + 1:] if e[1] != worker and e[2] == "recvmsg/read" and int(e[3]) > 0]
+    if not after:
+        return None
+    sock = re.search(rf"PEER block   fd={fd} socket:\S+ (local .*)", dump)
+    caller = re.search(rf"tid={worker} role=\w+ d=0 op=(\S+) .* from (\S+)", dump)
+    return (f"stock libdbus reply race: the worker (tid {worker}) blocks in dbus_pending_call_block's poll on fd "
+            f"{fd} ({caller.group(1)} from {caller.group(2)}); thread {after[0][1]} read {after[0][3]} bytes "
+            f"from that socket at @{after[0][0]} after the worker's request; kernel queues: "
+            f"{sock.group(1) if sock else '?'}; libdbus resumes the worker only at its 25 s reply timeout")
+
+
 def rm_init_stall(text):
     """Classify (never retry) the BLM worker stalling inside the stock RM consumer's init: the RM
     dispatch thread has started polling, the worker never reached RM_CONS_AddNewConsumerConnection, and
@@ -203,9 +361,11 @@ def rm_init_stall(text):
     if i < 0 or "RM_CONS_AddNewConsumerConnection" in text[i:]:
         return None
     hooks = re.search(r"PEER (devmgr register|cdrp device-signal)", text)
+    race = dbus_reply_race(text)
     return ("L2: BLM worker stalled inside the stock RM consumer init (dispatch thread polling, no "
             "RM_CONS_AddNewConsumerConnection); shim hooks called before it: "
-            + ("YES - investigate" if hooks else "none") + " (cause not established, see jciaapa/DESIGN.md §8)")
+            + ("YES - investigate" if hooks else "none") + "; "
+            + (race or "block dump does not show the libdbus reply race (cause not established)"))
 
 
 def level2(r, ok, pin_fail=False, stock=False):
@@ -318,7 +478,7 @@ def level3(r, ok, levels):
     return peer, port
 
 
-def shutdown(r, ok, label):
+def shutdown(r, ok, label, port=None):
     """S3: the BLM's real shutdown (ServiceRun ends -> ServiceTerm -> UnInit -> destroy) under a tight
     loop of control-thread activity. MALLOC_CHECK_/MALLOC_PERTURB_ are set for the BLM process."""
     import threading
@@ -326,7 +486,10 @@ def shutdown(r, ok, label):
     sent = [0, 0]
     # R1: `arm` (which touches the live session and runs one IPC) is issued throughout ServiceTerm;
     # from idle it is cycled with `end` so that arms keep passing the readiness check.
-    cycle = [b"arm 02:00:00:00:00:0c 127.0.0.1 5299 shutdown phone\n", b"status\n"]
+    # The arm reuses this generation's own endpoint (the one its listener was requested for), never a
+    # fixed port another worktree could be using.
+    cycle = [f"arm 02:00:00:00:00:0c 127.0.0.1 {port} shutdown phone\n".encode(), b"status\n"] if port \
+        else [b"status\n"]
     if label.startswith("idle"):
         cycle.insert(1, b"end\n")
 
@@ -463,6 +626,7 @@ def stop_during_cold_listen(r, ok):
     finally:
         os.killpg(r.service.pid, signal.SIGCONT)
     to_term, to_destroy = _service_stop(r, mark)
+    race_overlap(r, r.text("blm")[mark:], "coldlisten stop timing")
     st = r.state()
     text = r.text("blm")[mark:]
     if st.get("retired") != "1" or st.get("last_cmd") != "listen-ok" or \
@@ -508,11 +672,34 @@ def run_chain(args, work, b, shim, report, levels, Rig, preload, guest_env, Fail
                     "shutdown-" + variant, ["waa"])
     if "L6" in levels:
         from hazard import level6
-        level6(args, work, b, shim, report, Rig, preload, guest_env, Fail, ok, Run, start_stack)
+        try:
+            level6(args, work, b, shim, report, Rig, preload, guest_env, Fail, ok, Run, start_stack)
+        except StockRaceOverlap as e:
+            print(f"NOT-MEASURED {e}; repeating L6 once for the measurement", flush=True)
+            import hazard
+            hazard.NAME = "chain-hazard-repeat"
+            try:
+                level6(args, work, b, shim, report, Rig, preload, guest_env, Fail, ok, Run, start_stack)
+            except StockRaceOverlap as e2:
+                raise Fail(f"{e2} (again in the repeat: the measurement could not be taken)")
 
 
 def run_one(args, work, b, shim, report, levels, Rig, preload, guest_env, Fail, ok, label, names):
-    r = Run(args, work, b, shim, report, Rig, preload, guest_env, Fail, "chain-" + label)
+    """One chain; if a stock race overlapped one of our timing measurements, the chain is repeated
+    once for that measurement under its own log directory (chain-<label>-repeat); both logs are kept."""
+    try:
+        return _run_one(args, work, b, shim, report, levels, Rig, preload, guest_env, Fail, ok, label, names, "")
+    except StockRaceOverlap as e:
+        print(f"NOT-MEASURED {e}; repeating chain {label} once for the measurement", flush=True)
+    try:
+        return _run_one(args, work, b, shim, report, levels, Rig, preload, guest_env, Fail, ok, label, names,
+                        "-repeat")
+    except StockRaceOverlap as e:
+        raise Fail(f"{e} (again in the repeat: the measurement could not be taken)")
+
+
+def _run_one(args, work, b, shim, report, levels, Rig, preload, guest_env, Fail, ok, label, names, suffix):
+    r = Run(args, work, b, shim, report, Rig, preload, guest_env, Fail, "chain-" + label + suffix)
     with r.stack:
         from fixture_pki import create_pki
         create_pki(r.rig.tmp, args.stock / "etc/aap_system_attributes_UCP.xml")
@@ -526,6 +713,17 @@ def run_one(args, work, b, shim, report, levels, Rig, preload, guest_env, Fail, 
         if label == "shutdown-noinit":
             return stop_without_init(r, ok)
         level2(r, ok, pin_fail=label == "pin-fail", stock="waa" not in names)
+        if os.environ.get("WAA_NEG_HANG") and label == "shim-only":
+            # gate negative control: a genuine 40 s worker hang (mutex, not libdbus) must fail the
+            # waiting step; it must not be credited as the stock race nor extended
+            n = len(RACES)
+            r.peer("hang-worker 40000")
+            try:
+                ping_ack(r, 8)
+            except Exception as e:
+                raise Fail(f"negative control: genuine worker hang failed the gate ({str(e)[:120]})"
+                           + ("" if len(RACES) == n else " but was WRONGLY credited as the stock race"))
+            return
         if label == "shutdown-coldlisten":
             return stop_during_cold_listen(r, ok)
         if label == "pin-fail":
@@ -542,7 +740,7 @@ def run_one(args, work, b, shim, report, levels, Rig, preload, guest_env, Fail, 
             if label == "shutdown-active":
                 peer, port = level3_min(r, port)
                 r.wait_state(lambda s: s["state"] == "active", "active")
-            shutdown(r, ok, label.split("-")[1])
+            shutdown(r, ok, label.split("-")[1], port)
             return
         if not any(l in levels for l in ("L3", "L4", "L5")):
             return
@@ -553,11 +751,12 @@ def run_one(args, work, b, shim, report, levels, Rig, preload, guest_env, Fail, 
         if "L5" in levels:
             good, msg = l5_check(r.text("blm"))
             if not good:
+                race_overlap(r, r.text("blm"), f"L5 ({label})")
                 raise Fail(f"L5 ({label}): {msg}")
             ok("L5", f"{label}: {msg} (budget {PING_BUDGET_MS} ms; SM ping timeout 30000 ms); every teardown "
                "followed by an acknowledged ping")
         if "L4" in levels:
-            shutdown(r, ok, "idle")
+            shutdown(r, ok, "idle", port)
 
 
 def level3_min(r, port):

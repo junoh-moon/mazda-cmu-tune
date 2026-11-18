@@ -111,9 +111,17 @@ def level0(args, work, src, report):
     subprocess.run([cc, "-std=gnu99", "-O1", "-Wall", "-Wextra", "-Wno-unused-function", "-Wno-format-truncation",
                     f"-I{src}", "-o", str(exe), str(HERE / "unit_shim.c"), str(src / "sha256.c"), "-ldl",
                     "-lpthread"], check=True)
-    d = work / "unit-dir"
-    d.mkdir(mode=0o700)
-    r = subprocess.run([str(exe), str(d)], capture_output=True, text=True, timeout=120)
+    # The 1 s publication checks (F3c, R4) time the control thread's open/write/rename of the state
+    # file; on the shared server's disk a metadata stall can exceed that (1/40 runs on /tmp, 0/60 on
+    # tmpfs), so the state directory lives in memory when /dev/shm exists.
+    shm = Path("/dev/shm")
+    d = Path(tempfile.mkdtemp(prefix="waa-unit-", dir=shm)) if shm.is_dir() else work / "unit-dir"
+    d.chmod(0o700) if d.exists() else d.mkdir(mode=0o700)
+    try:
+        r = subprocess.run([str(exe), str(d)], capture_output=True, text=True, timeout=120)
+    finally:
+        if d.parent == shm:
+            shutil.rmtree(d, ignore_errors=True)
     (report / "L0-unit.log").write_text(r.stdout + r.stderr)
     for line in r.stdout.splitlines():
         if line.startswith("ok "):
@@ -137,7 +145,10 @@ def build(args, work, mutation=0):
         soname = Path(lib).name
         subprocess.run([cc, *ARM, "-Wno-unused-parameter", "-fPIC", "-shared", f"-Wl,-soname,{soname}",
                         "-o", str(b / soname), str(HERE / src), str(gen), "-ldl"], check=True)
-    subprocess.run([cc, *ARM, "-fPIC", "-shared", "-o", str(b / "peer_stubs.so"), str(HERE / "peer_stubs.c"),
+    # WAA_BLOCKTRACE=1 (default) compiles the stall capture (blocktrace.h) into the peer stubs; 0 builds
+    # them exactly as before the capture existed.
+    trace = ["-DWAA_BLOCKTRACE"] if os.environ.get("WAA_BLOCKTRACE", "1") == "1" else []
+    subprocess.run([cc, *ARM, *trace, "-fPIC", "-shared", "-o", str(b / "peer_stubs.so"), str(HERE / "peer_stubs.c"),
                     "-ldl", "-lpthread"], check=True)
     subprocess.run([cc, *ARM, "-fPIC", "-shared", "-o", str(b / "host_stubs.so"),
                     str(RECEIVER / "host_stubs.c")], check=True)
@@ -358,11 +369,20 @@ def main():
         args.keep.mkdir(parents=True)
     if args.mutations:
         only = [x for x in os.environ.get("WAA_ONLY_MUTATIONS", "").split(",") if x]  # debugging aid
-        from chain import l5_selftest
+        from chain import l5_selftest, race_selftest, RACES
         failures = 0
-        for name, fn in l5_selftest().items():
+        for name, fn in {**l5_selftest(), **race_selftest()}.items():
             print(f"{'CAUGHT' if fn else 'MISSED'} checker {name}", flush=True)
             failures += not fn
+        if not only or "hang" in only:
+            n = len(RACES)
+            os.environ["WAA_NEG_HANG"] = "1"
+            rc = run_levels(args, ["L2"], 0)
+            del os.environ["WAA_NEG_HANG"]
+            caught = rc and len(RACES) == n
+            print(f"{'CAUGHT' if caught else 'MISSED'} control genuine 40 s worker hang (mutex, not the stock race) "
+                  "fails the gate without a deadline extension", flush=True)
+            failures += not caught
         from mutations.mutations import MUTATIONS, Stale, apply
         for m, (what, lv, _) in MUTATIONS.items():
             if only and str(m) not in only:
@@ -380,6 +400,8 @@ def main():
               flush=True)
         return 1 if failures else 0
     rc = run_levels(args, levels, 0, args.keep)
+    from chain import RACES
+    print(f"stock-dbus-reply-race observed={len(RACES)} (worker stalled 25 s, recovered)", flush=True)
     if not rc:
         print("PASS all requested levels: " + ", ".join(f"{l}x{EVIDENCE[l]}" for l in levels), flush=True)
     return rc

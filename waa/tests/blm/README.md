@@ -79,6 +79,35 @@ control is missed or stale. Every control is caught deterministically: the L0 on
 calls or the injected interleaving, 1/2/4 by single-observation checks on every stop/start/registration,
 3 by a 5 s block against the 2 s L5 budget, 6 by a +1 day clock jump against the 30 s start timer.
 
+## Stall capture (stock BLM worker stalls)
+
+`blocktrace.h` (included by `peer_stubs.c`) records per thread the blocking call it is in (locks,
+conditions, semaphores, poll/select/read/msgrcv, libdbus blocking calls) and an I/O ring of socket
+reads/writes. When the BLM worker's ping is 5 s overdue the BLM log gets a `PEER block-dump` with
+each stuck thread's calls, the polled socket's kernel queues and that socket's recent I/O.
+`chain.dbus_reply_race()` classifies the known stock libdbus 1.6.4 race (another thread of the process
+read the reply the worker waits for; the worker resumes at libdbus's 25 s reply timeout; upstream
+fd.o #102839, fixed in dbus 1.12.4). The capture is compiled in by default; `WAA_BLOCKTRACE=0` builds
+the peer stubs byte-identical to the stubs without it.
+
+Stock race policy: a hit never turns a gate red and is never retried. When a waiting step
+(`Run.wait`, `Run.wait_state`, `Run.dbus`, `ping_ack`) reaches its deadline and the BLM log holds a
+block dump positively classified as the race that no step has credited yet, that step extends its own
+deadline once by 30 s (25 s + margin) and the scenario continues (`STOCK-RACE ...` line). Anything else
+fails as before. The run ends with `stock-dbus-reply-race observed=N (worker stalled 25 s, recovered)`.
+Timing assertions about our code are not loosened: if a credited race lies inside such a measurement
+window (L5 ping budget, the cold-listen stop timing, L6 stop/ping bounds), that instance is printed
+`NOT-MEASURED ... (stock race)` and the chain (or L6) is repeated once under `chain-<label>-repeat`,
+keeping both logs; a second overlap fails. The shim's 2 s status deadline is measured in `unit_shim.c`
+(no libdbus), so no race can overlap it. `--mutations` adds checker controls for the classifier and a
+live control: `hang-worker 40000` blocks the BLM worker on a mutex for 40 s, which must fail without
+an extension. Experiment-only environment (never set by the gate):
+`WAA_EXP_DBUS_TIMEOUT`, `WAA_PEER_ONLOG`, `WAA_BT_PROVOKE`, `WAA_BT_PROVOKE_DISPATCH`,
+`WAA_BT_PROVOKE_AFTER_SEND`. Notes: `private/research/wireless-aa-20261118/stalls/NOTES.md`.
+
+D-Bus daemons bind port 0 and report their live address (`--print-address`); the shutdown spammer
+arms on the chain's own receiver endpoint.
+
 ## Stubs and substitutions (peers of jciAAPA; none replaces the shim, the BLM, libaap_interface or aap_service)
 
 | Stub | Stands in for | Behaviour |

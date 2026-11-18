@@ -22,9 +22,11 @@ import signal
 import socket
 import time
 
-from chain import level2, ping_ack, free_port, PHONE_MAC
+from chain import level2, ping_ack, free_port, PHONE_MAC, race_overlap
 from peer import version_request, client_hello, authenticate, discovery, send_frame
 
+
+NAME = "chain-hazard"  # the repeat after a stock race overlap runs as chain-hazard-repeat
 
 def _connect(port, rcvbuf=None):
     deadline = time.monotonic() + 5
@@ -104,7 +106,7 @@ def _finish(r, mark, timeout=90):
 
 def level6(args, work, b, shim, report, Rig, preload, guest_env, Fail, ok, Run, start_stack):
     results = {}
-    r = Run(args, work, b, shim, report, Rig, preload, guest_env, Fail, "chain-hazard")
+    r = Run(args, work, b, shim, report, Rig, preload, guest_env, Fail, NAME)
     with r.stack:
         from fixture_pki import create_pki
         create_pki(r.rig.tmp, args.stock / "etc/aap_system_attributes_UCP.xml")
@@ -246,6 +248,7 @@ def level6(args, work, b, shim, report, Rig, preload, guest_env, Fail, ok, Run, 
         ping_ack(r, 30)
         res["frozen_ms"] = 20000
         results["4 wired baseline: receiver frozen 20 s during start+stop"] = res
+    race_overlap(r, r.text("blm"), "L6 stop/ping timing")
     (report / "L6-stop-hazard.json").write_text(json.dumps(results, indent=1))
     for k, v in results.items():
         print(f"L6 {k}: {v}", flush=True)

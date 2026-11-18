@@ -27,12 +27,35 @@
 # --new authorizes again. The guard checks, writes and removes guard/waa-arm
 # itself; the first selection in a later boot claims it whatever it decides;
 # menu 1, rebaseline and menu 4 withdraw it.
-# The outer shell owns the public result. common.sh has its own EXIT trap
-# and ash can exit directly on a redirection error. Wait for cleanup too.
-reply=$(
-result() { printf 'waa_arm_result=%s\n' "$1"; }
+# common.sh can exit while loading. Once loaded, report while the menu
+# locks are still held, including when ash exits on an I/O error.
+trap 'printf "waa_arm_result=uncertain\n"; exit 3' 0
 HERE=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd) || exit 3
 . "$HERE/common.sh"
+reply=uncertain
+result() { reply=$1; }
+finish_arm() {
+    arm_rc=$?
+    trap - 0
+    trap '' HUP INT TERM PIPE
+    [ "$reply" != uncertain ] || arm_rc=3
+    if ! printf 'waa_arm_result=%s\n' "$reply"; then
+        # The wrapper itself saw delivery fail. Only withdraw a grant made
+        # by this call. A reader can still lose an otherwise successful write.
+        if [ "$reply" = armed ]; then
+            if cancel_reply=$(MX5DR_GUARD_ROOT=$ROOT "$waa_guard" waa-cancel); then
+                case "$cancel_reply" in
+                    waa_cancel=absent|waa_cancel=revoked) :;;
+                    *) echo 'Wireless cancellation unconfirmed' >&2;;
+                esac
+            else echo 'Wireless cancellation unconfirmed' >&2; fi
+        fi
+        arm_rc=3
+    fi
+    cleanup "$arm_rc"
+}
+trap '' PIPE
+trap finish_arm 0
 ACTION=arm
 case "$#:${1:-}" in
     0:) ;;
@@ -71,8 +94,9 @@ if [ "$ACTION" = new ]; then set -- new; else set --; fi
 if answer=$(MX5DR_GUARD_ROOT=$ROOT "$waa_guard" waa-arm "$@" 2>/dev/null); then rc=0; else rc=$?; fi
 armed=$(printf '%s\n' "$answer" | awk -F= 'NR==1 && NF==2 && $1=="waa_arm" && $2 ~ /^[a-z0-9_:-]+$/ {v=$2} END {if(NR==1) print v}')
 case "$rc:$armed" in
-    0:ok) echo 'Wireless AA authorized for exactly one later CMU boot (normal board, parked trial). Menu 1, menu 4 and rebaseline withdraw it.'
-          result armed; exit 0;;
+    0:ok) result armed
+          echo 'Wireless AA authorized for exactly one later CMU boot (normal board, parked trial). Menu 1, menu 4 and rebaseline withdraw it.' || :
+          exit 0;;
     2:pending) echo 'Wireless AA was already authorized for the next boot; nothing new.'; result already_pending; exit 0;;
     2:active_this_boot) echo 'Wireless AA runs in this boot already; restart the CMU before another trial.'
           result active_this_boot; exit 1;;
@@ -87,16 +111,3 @@ esac
 # cannot be confirmed leaves the result uncertain.
 echo 'Wireless AA: no clear answer from the guard; withdrawing any authorization it may have made.'
 checked_off arm_unconfirmed
-)
-rc=$?
-last=${reply##*'
-'}
-case "$rc:$last" in
-    0:waa_arm_result=armed|0:waa_arm_result=already_pending|0:waa_arm_result=canceled|\
-    1:waa_arm_result=active_this_boot|1:waa_arm_result=off' reason='*)
-        printf '%s\n' "$reply" || exit 3
-        exit "$rc";;
-esac
-[ -z "$reply" ] || printf '%s\n' "$reply" >&2
-echo 'waa_arm_result=uncertain'
-exit 3

@@ -109,7 +109,7 @@ collector_user() {
     fi
 }
 cleanup() {
-    rc=$?
+    rc=${1:-$?}
     trap - 0
     trap '' HUP INT TERM
     remove_gzip_helper
@@ -143,6 +143,8 @@ cleanup() {
     # Keep the process lock until restoration finishes. Never unlink its inode:
     # another invocation may already have it open. Exit also releases it on error.
     if [ "$MOUNT_LOCKED" = 1 ]; then exec 9>&-; fi
+    # Preserve an explicit caller failure (e.g. unresolved authorization).
+    [ "${1:-0}" = 0 ] || exit "$1"
     exit "$rc"
 }
 trap cleanup 0

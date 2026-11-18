@@ -162,6 +162,9 @@ cleanup() {
         elif [ "$?" != 1 ]; then
             error 'could not inspect session IPv4'; return 1
         fi
+        if have_addr; then error 'session IPv4 still present'; return 1
+        elif [ "$?" != 1 ]; then error 'cannot verify removal of session IPv4'; return 1
+        fi
         restore_link || { error 'could not restore wlan0 station state'; clean_rc=1; }
     fi
     [ "$clean_rc" = 0 ] || return 1

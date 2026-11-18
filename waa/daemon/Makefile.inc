@@ -1,6 +1,6 @@
 # Included by waa/Makefile. The private header cache is only a development fallback.
-DAEMON_SRC = $(wildcard daemon/*.c) $(CORE) wpp/wpp_pty.c
-DAEMON_HEADERS = $(wildcard daemon/*.h) $(CORE_H) wpp/wpp_pty.h
+DAEMON_SRC = $(wildcard daemon/*.c) shim/sha256.c $(CORE) wpp/wpp_pty.c
+DAEMON_HEADERS = shim/sha256.h $(wildcard daemon/*.h) $(CORE_H) wpp/wpp_pty.h
 DBUS_CACHE = $(dir $(shell git rev-parse --path-format=absolute --git-common-dir))/private/research/aa-dr-107/dbus/root
 ifeq ($(shell pkg-config --exists dbus-1 && echo yes),yes)
 DBUS_CFLAGS ?= $(shell pkg-config --cflags dbus-1)
@@ -45,7 +45,7 @@ $(ARM_BUILD)/radio-fixture.so: tests/daemon/kernel_fixture.c
 	@mkdir -p $(@D)
 	$(ARM_CC) $(DAEMON_FLAGS) $(ARM_FLAGS) -I$(ARM_SYSROOT)/usr/include/dbus-1.0 -I$(ARM_SYSROOT)/usr/lib/dbus-1.0/include -fPIC -shared -DTEST_PRELOAD $< -ldl -o $@
 
-$(BUILD)/test_storage: tests/daemon/storage_fixture.c daemon/storage.c daemon/snapshot.c daemon/resources.c $(DAEMON_HEADERS)
+$(BUILD)/test_storage: tests/daemon/storage_fixture.c shim/sha256.c daemon/storage.c daemon/snapshot.c daemon/resources.c $(DAEMON_HEADERS)
 	@mkdir -p $(@D)
 	$(CC) $(DAEMON_FLAGS) $(DBUS_CFLAGS) $(filter %.c,$^) -Wl,--wrap=write,--wrap=fsync,--wrap=rename -o $@
 .PHONY: test-storage

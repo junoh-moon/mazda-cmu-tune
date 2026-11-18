@@ -11,7 +11,7 @@ import subprocess
 import tempfile
 import zipfile
 
-from build_arm import ARTIFACTS, verify_build
+from build_arm import ARTIFACTS, WIRELESS_ARTIFACTS, verify_build
 
 REPO = Path(__file__).resolve().parents[1]
 EXTRA_SOURCES = ('Makefile', 'tools/make_usb_zip.py', 'tools/analyze_logs.py',
@@ -107,6 +107,13 @@ def write_verified_zip(bundle, output, sidecar, shell_only=False, beta=False):
             required |= {'trial', 'INSTALL_KO.md', 'build-info.json'} if shell_only else {'js/run.js', 'mp3/a.mp3'}
             if shell_only:
                 required |= set(ARTIFACTS) | {name + '.sha256' for name in ARTIFACTS}
+            if 'waa/payload.sha256' in archive.namelist():
+                payload = ['libwaa-jciaapa.so', 'waa-daemon', 'ap/ap.sh', 'ap/lib.sh']
+                inner = ''.join(hashlib.sha256(archive.read('waa/' + name)).hexdigest()
+                                + '  ' + name + '\n' for name in payload)
+                if archive.read('waa/payload.sha256') != inner.encode():
+                    raise RuntimeError('Wireless payload checksum mismatch')
+                required |= set(WIRELESS_ARTIFACTS) | {'waa_arm.sh', 'start_waa.sh', 'stop_waa.sh', 'waa_export.sh', 'waa_space.sh'}
             if beta:
                 # A BETA install turns the map-aided tunnel heading on, so the
                 # ODbL database, its checksum, its manifest and the notice
@@ -153,6 +160,9 @@ def main():
     if any(path.exists() or path.is_symlink() for path in (output, sidecar)):
         parser.error('Output already exists; choose a new name')
     build_record = verify_build(REPO, args.build_dir.resolve())
+    wireless = build_record.get('wireless_sources')
+    if wireless and not args.shell_only:
+        parser.error('Wireless trial builds require --shell-only')
     # This identifies uncommitted local candidates without inventing a tag or
     # pretending they are an unchanged build of the base commit.
     source = source_files(args.shell_only)
@@ -162,9 +172,18 @@ def main():
     source_digest = hashlib.sha256(json.dumps(source, sort_keys=True).encode()).hexdigest()
     commit = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=REPO, text=True).strip()
     dirty = source_modified(source, commit, args.shell_only)
+    if wireless:
+        for name, expected in wireless.items():
+            blob = subprocess.run(['git', 'show', commit + ':waa/' + name], cwd=REPO,
+                                  capture_output=True)
+            if blob.returncode or hashlib.sha256(blob.stdout).hexdigest() != expected:
+                dirty = True
+                break
     with tempfile.TemporaryDirectory(prefix='mx5dr-usb-build-') as tmp:
         bundle = Path(tmp) / 'bundle'
         bundle_args = ['--shell-only'] if args.shell_only else []
+        if wireless:
+            bundle_args.append('--wireless')
         subprocess.run(['sh', str(REPO / 'packaging/make_bundle.sh'), *bundle_args,
                         '--default-mode=' + args.default_mode,
                         str(args.build_dir.resolve() / 'libmx5dr.so'), str(bundle)], check=True)
@@ -176,7 +195,7 @@ def main():
                     version=(REPO / 'packaging/bundle-version').read_text().strip(),
                     target='NA 74.00.324A', default_mode=args.default_mode,
                     install_policy='persistent' if args.default_mode == 'BETA' else 'one-boot',
-                    artifacts={name: digest(bundle / name) for name in ARTIFACTS})
+                    artifacts={name: digest(bundle / name) for name in build_record['artifacts']})
         if args.shell_only:
             info.update(bundle_type='shell-only', entry_payloads_included=False)
         if info['artifacts'] != build_record['artifacts']:

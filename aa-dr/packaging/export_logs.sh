@@ -42,6 +42,20 @@ report=$stage/collection.txt
 printf 'export_schema=2\nscope=current_recovery_boot\nretained_scope=all_retained_boots\nsnapshot=sequential_nonatomic\nproc_cap_bytes=131072\nsource_files=read_only\n' > "$report"
 printf 'installation_path=%s\ndiagnostics_path=%s\n' "$BASE" "$stage_path" >> "$report"
 diagnostic_partial=0
+wireless=
+wireless_complete=yes
+if [ "$persist_ok" = 1 ] && { [ -e "$persist/waa" ] || [ -L "$persist/waa" ] || [ -e "$BASE/guard/waa-last" ]; }; then
+    . "$HERE/waa_export.sh"
+    if [ "${MX5DR_FINISH_RC:-0}" != 0 ]; then
+        wireless_complete=no
+        echo 'capture_finish=incomplete' > "$stage/wireless-stop.txt"
+    else
+        sh "$HERE/stop_waa.sh" --menu-locked > "$stage/wireless-stop.txt" || wireless_complete=no
+    fi
+    waa_stage || wireless_complete=no
+    [ "$wireless_complete" = yes ] || diagnostic_partial=1
+    printf 'wireless_complete=%s\n' "$wireless_complete" >> "$report"
+fi
 
 bounded_file() {
     capture_key=$1; capture_source=$2
@@ -109,7 +123,7 @@ for proc_dir in "$ROOT"/proc/[0-9]*; do
     [ -d "$proc_dir" ] && [ ! -L "$proc_dir" ] && [ -f "$proc_dir/comm" ] || continue
     process_name=$(head -c 64 "$proc_dir/comm") || continue
     case "$process_name" in
-        init_cmu|autostart|sm|mx5dr-collector|aap_service|L_jciAAPA|L_jciLDS|L_jciVBS) ;; # L_<svc> is the real launcher comm
+        init_cmu|autostart|sm|bds|mx5dr-collector|aap_service|L_jciAAPA|L_jciLDS|L_jciVBS) ;; # L_<svc> is the real launcher comm
         sm_svclauncher) # keep only the three services this package touches
             launcher_args=$(tr '\000' ' ' < "$proc_dir/cmdline" 2>/dev/null | head -c 512) || continue
             case "$launcher_args" in *" jciAAPA "*|*" jciLDS "*|*" jciVBS "*) ;; *) continue;; esac;;
@@ -262,6 +276,23 @@ if [ "$persist_ok" = 1 ] && [ -d "$BASE" ] && [ ! -L "$BASE" ]; then
         [ -e "$entry" ] || [ -L "$entry" ] || continue
         entry_name=${entry##*/}
         case "$entry_name" in
+            waa|waa.new.*|credentials|hostapd.conf|dhcp.conf|leases) continue;;
+            backups)
+                # These are the only backup slots install/rebaseline write.
+                [ -d "$entry" ] && [ ! -L "$entry" ] || continue
+                for child in "$entry"/bt-fail "$entry"/*/tx-seq "$entry"/*/autostart.before* \
+                    "$entry"/*/sm.conf.before* "$entry"/*/sm_WCP.conf.before* \
+                    "$entry"/persist-evidence/*/*; do
+                    [ -f "$child" ] && [ ! -L "$child" ] && [ ! -L "${child%/*}" ] &&
+                        [ ! -L "$entry/persist-evidence" ] || continue
+                    case "${child##*/}" in bt-fail|tx-seq|autostart.before|autostart.before.sha256|sm.conf.before|sm.conf.before.sha256|sm_WCP.conf.before|sm_WCP.conf.before.sha256|persist-state|last-decision|disable-next-start|normal.source.sha256|wcp.source.sha256|rebaseline.txt)
+                        if [ -n "$wireless" ] && ! waa_public_file "$child"; then
+                            printf 'backup_content_withheld=%s\n' "${child##*/}" >> "$report"; continue
+                        fi
+                        set -- "$@" "${child#/}";;
+                    esac
+                done
+                continue;;
             guard|tools)
                 if [ -d "$entry" ] && [ ! -L "$entry" ]; then
                     printf 'installation.%s/=%s\n' "$entry_name" \
@@ -269,6 +300,7 @@ if [ "$persist_ok" = 1 ] && [ -d "$BASE" ] && [ ! -L "$BASE" ]; then
                     for child in "$entry"/* "$entry"/.[!.]* "$entry"/..?*; do
                         [ -e "$child" ] || [ -L "$child" ] || continue
                         case "$entry_name/${child##*/}" in
+                            guard/waa-*|guard/.waa-*|*/credentials|*/hostapd.conf|*/dhcp.conf|*/leases) continue;;
                             guard/mx5dr-guard|tools/mx5dr-sha256)
                                 if bundle_copy "$child" "${child##*/}"; then continue; fi;;
                         esac
@@ -319,12 +351,15 @@ if prepare_gzip_helper; then
 else
     printf 'archive_compression=none (zlib helper unavailable)\n' >> "$report"
 fi
-printf 'diagnostic_partial=%s\n' "$diagnostic_partial" >> "$report"
+# Exclusions also apply inside historical or unexpected subdirectories.
+exclude=$stage/exclude-names
+printf '%s\n' credentials hostapd.conf dhcp.conf leases environ waa-arm '.waa-arm.*' > "$exclude"
+printf 'diagnostic_partial=%s\n'  "$diagnostic_partial" >> "$report"
 if [ -n "$GZ" ]; then
     # ash has no pipefail: tar's own status goes through a file.
     tar_status=${GZ_DIR:-$stage}/tar.rc
     # Only the status echo goes to the file; tar's archive goes down the pipe.
-    { if tar -cf - -C / "$@"; then echo 0 > "$tar_status"; else echo $? > "$tar_status"; fi; } |
+    { if tar -cf - -X "$exclude" -C / "$@"; then echo 0 > "$tar_status"; else echo $? > "$tar_status"; fi; } |
         "$GZ" --gzip > "$name.partial"
     gz_rc=$?
     tar_rc=$(cat "$tar_status" 2>/dev/null) || tar_rc=unknown
@@ -332,7 +367,7 @@ if [ -n "$GZ" ]; then
     [ -n "$tar_rc" ] || tar_rc=unknown
     if [ "$tar_rc" = 0 ] && [ "$gz_rc" != 0 ]; then tar_rc=gzip_$gz_rc; fi
     remove_gzip_helper
-elif tar -cf - -C / "$@" > "$name.partial"; then tar_rc=0; else tar_rc=$?; fi
+elif tar -cf - -X "$exclude" -C / "$@" > "$name.partial"; then tar_rc=0; else tar_rc=$?; fi
 if [ "$tar_rc" != 0 ]; then
     echo "archive_tar_exit=$tar_rc; partial archive and USB diagnostics retained: $stage_path"
     if digest=$(hash "$name.partial"); then
@@ -340,9 +375,20 @@ if [ "$tar_rc" != 0 ]; then
     fi
     fail 'Archive is incomplete; retain .partial, its checksum and the USB diagnostic directory'
 fi
-mv "$name.partial" "$name"
-digest=$(hash "$name") || fail 'Export checksum failed; archive retained'
+sync
+digest=$(hash "$name.partial") || fail 'Export checksum failed; archive retained'
+if [ "$wireless_complete" != yes ]; then
+    fail "Incomplete wireless capture; archive and diagnostics retained at $dest/$name.partial; nothing verified"
+fi
+if [ -n "$wireless" ]; then
+    wireless_rows=$(waa_verify_staged "$name.partial" "$name") || fail 'Wireless archive readback failed; archive, originals and diagnostics retained'
+fi
 printf '%s  %s\n' "$digest" "$name" > "$name.sha256"
+mv "$name.partial" "$name"
+if [ -n "$wireless" ]; then
+    sync && waa_record_export "$name" "$wireless_rows" || fail 'USB archive retained; wireless receipt incomplete'
+    echo 'wireless_export=verified'
+fi
 rm -rf "$stage"
 sync
 echo "$dest/$name"

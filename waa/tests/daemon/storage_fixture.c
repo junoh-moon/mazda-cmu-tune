@@ -65,6 +65,10 @@ int main(int argc, char **argv)
         }
         return 0;
     }
+    if (!strcmp(argv[1], "reclaim")) {
+        reclaim_exported_log();
+        return 0;
+    }
     cut = getenv("CUT");
     if (!strcmp(argv[1], "rotate"))
         return snapshot_start(argv[2]) != 0;

@@ -1,0 +1,124 @@
+"""Wireless evidence boundaries alongside legacy synthetic-install tests."""
+import fcntl
+import os
+import subprocess
+import tarfile
+import unittest
+
+import test_debug_export
+import test_purge
+
+
+class WirelessEvidence(unittest.TestCase):
+    def fixture(self, cls):
+        fixture = cls()
+        self.addCleanup(fixture.doCleanups)
+        fixture.setUp()
+        return fixture
+
+    def test_export_names_and_credential_bytes(self):
+        f = self.fixture(test_debug_export.DebugExportTests)
+        private = f.base.parent / 'waa'
+        private.mkdir(mode=0o700)
+        secret = b'04b29257ce26cf170f4493ac5dd65912'
+        (private / 'credentials').write_bytes(b'Mazda-AA-fixture\n' + secret + b'\n')
+        (private / 'launch.log').write_text('receipt refused\n')
+        for directory in (f.base / 'backups' / 'old', f.base / 'waa'):
+            directory.mkdir()
+            (directory / 'credentials').write_bytes(secret)
+        (f.base / 'backups/old/autostart.before').write_bytes(secret)
+        shim = f.root / 'tmp/waa'
+        shim.mkdir(parents=True)
+        (shim / 'log').write_bytes(b'first public row\n' + secret + b'\nlast public row\n')
+        cancel = f.root / 'cancel'
+        cancel.write_text('#!/bin/sh\nrm "$MX5DR_GUARD_ROOT/data_persist/mx5-aa-dr/guard/waa-arm" && echo waa_cancel=revoked\n')
+        cancel.chmod(0o700)
+        f.env['MX5DR_FIXTURE_GUARD'] = str(cancel)
+        (f.base / 'guard/waa-arm').write_bytes(b'pending')
+        (f.base / 'guard/waa-last').write_bytes(b'decision')
+        with f.archive(f.run_export()) as tar:
+            for member in tar.getmembers():
+                self.assertNotIn(member.name.rsplit('/', 1)[-1], ('credentials', 'waa-last', 'waa-arm'))
+                if member.isfile():
+                    self.assertNotIn(secret, tar.extractfile(member).read(), member.name)
+            self.assertEqual(tar.extractfile(f.member(tar, 'wireless/launch.log')).read(), b'receipt refused\n')
+            self.assertEqual(tar.extractfile(f.member(tar, 'wireless/shim-log')).read(),
+                             b'first public row\nlast public row\n')
+            self.assertEqual(tar.extractfile(f.member(tar, 'wireless/decision-last.txt')).read(), b'decision')
+
+    def test_timeout_preserves_files_and_withholds_verified_name(self):
+        f = self.fixture(test_debug_export.DebugExportTests)
+        state = f.base.parent / 'waa'
+        state.mkdir(mode=0o700)
+        (state / 'daemon.log').write_text('still running\n')
+        f.env['MX5DR_FIXTURE_STOP_WAIT'] = '0'
+        with (state / 'lock').open('w') as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            result = f.run_export()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse(list(f.dest.glob('*.tar')))
+        self.assertFalse((state / 'export.verified').exists())
+        partial, = f.dest.glob('*.tar.partial')
+        with tarfile.open(partial) as tar:
+            self.assertIn(b'waa_stop=timeout alive=daemon',
+                          tar.extractfile(f.member(tar, 'wireless-stop.txt')).read())
+        self.assertTrue((state / 'daemon.stop').exists())
+        self.assertEqual((state / 'daemon.log').read_text(), 'still running\n')
+
+    def test_final_archive_rename_failure_cannot_authorize_reclamation(self):
+        f = self.fixture(test_debug_export.DebugExportTests)
+        state = f.base.parent / 'waa'
+        state.mkdir(mode=0o700)
+        (state / 'daemon.log.1').write_bytes(b'sealed evidence')
+        commands = f.root / 'commands'
+        commands.mkdir()
+        mv = commands / 'mv'
+        mv.write_text('#!/bin/sh\ncase "$1" in *.tar.partial) exit 1;; esac\nexec /bin/mv "$@"\n')
+        mv.chmod(0o755)
+        f.env['PATH'] = str(commands) + os.pathsep + os.environ['PATH']
+        self.assertNotEqual(f.run_export().returncode, 0)
+        self.assertFalse(list(f.dest.glob('*.tar')))
+        self.assertFalse((state / 'export.verified').exists())
+        self.assertEqual((state / 'daemon.log.1').read_bytes(), b'sealed evidence')
+
+    def test_verified_purge_rechecks_bytes_and_processes(self):
+        f = self.fixture(test_purge.PurgeTests)
+        f.install_and_uninstall('--mode=SHADOW')
+        state = f.base.parent / 'waa'
+        state.mkdir(mode=0o700)
+        log = state / 'daemon.log'
+        log.write_bytes(b'original')
+        r = subprocess.run(['sh', f.usb / 'export_logs.sh', f.usb], env=f.env,
+                           capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        log.write_bytes(b'mutated!')
+        self.assertNotEqual(f.purge().returncode, 0)
+        log.write_bytes(b'original')
+        proc = f.process(412, cmdline='/jci/bds/bds\0-configFilePath\0/data_persist/waa/other.xml\0')
+        self.assertNotEqual(f.purge().returncode, 0)
+        (proc / 'cmdline').write_bytes(b'/jci/bds/bds\0')
+        archive, = f.usb.glob('*.tar')
+        saved = archive.read_bytes()
+        archive.write_bytes(saved + b'x')
+        self.assertNotEqual(f.purge().returncode, 0)
+        archive.write_bytes(saved)
+        r = f.purge()
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        self.assertFalse(state.exists())
+        self.assertFalse(f.base.exists())
+        self.assertTrue((f.root / 'data_persist/oem-aa-mod/libpatch.conf').is_file())
+
+    def test_purge_requires_export_for_private_sibling(self):
+        f = self.fixture(test_purge.PurgeTests)
+        f.install_and_uninstall('--mode=SHADOW')
+        sibling = f.base.parent / 'waa'
+        sibling.mkdir(mode=0o700)
+        (sibling / 'daemon.log').write_bytes(b'capture')
+        r = f.purge()
+        self.assertNotEqual(r.returncode, 0, r.stdout)
+        self.assertTrue(f.base.exists())
+        self.assertEqual((sibling / 'daemon.log').read_bytes(), b'capture')
+
+
+if __name__ == '__main__':
+    unittest.main()

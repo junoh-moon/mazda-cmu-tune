@@ -57,6 +57,7 @@ def main():
     ap.add_argument('--sha256')
     ap.add_argument('--mode', default='BETA')
     ap.add_argument('--readelf', default=None)
+    ap.add_argument('--shell-only', action='store_true', help='Check an authorized-shell release')
     a = ap.parse_args()
     cross = os.environ.get('CROSS_COMPILE')
     tool = a.readelf or (cross + 'readelf' if cross and shutil.which(cross + 'readelf') else shutil.which('readelf'))
@@ -86,11 +87,15 @@ def main():
         safe = {f for f in files if re.fullmatch(r'[A-Za-z0-9_./-]+', f)}
         check('SHA256SUMS lists every installer-safe file', safe == listed, f'unlisted={sorted(safe - listed)[:3]} extra={sorted(listed - safe)[:3]}')
         entry = files - safe
-        check('scanner-entry file present and intentionally unlisted', bool(entry) and not (entry & listed), str(sorted(entry))[:80])
-        mp3 = sorted(p.name for p in (u / 'mp3').glob('*.mp3')) if (u / 'mp3').is_dir() else []
-        check('mp3/ has exactly 4 entry files', len(mp3) == 4, str(mp3))
-        check('js/run.js present', (u / 'js/run.js').is_file())
-        check('USB_ENTRY_NOTICE.md present', (u / 'USB_ENTRY_NOTICE.md').is_file())
+        if a.shell_only:
+            check('authorized-shell ZIP has no scanner or media entry', not entry and
+                  not any(n.startswith(('js/', 'mp3/')) or n == 'jci-autoupdate' for n in files))
+        else:
+            check('scanner-entry file present and intentionally unlisted', bool(entry) and not (entry & listed), str(sorted(entry))[:80])
+            mp3 = sorted(p.name for p in (u / 'mp3').glob('*.mp3')) if (u / 'mp3').is_dir() else []
+            check('mp3/ has exactly 4 entry files', len(mp3) == 4, str(mp3))
+            check('js/run.js present', (u / 'js/run.js').is_file())
+            check('USB_ENTRY_NOTICE.md present', (u / 'USB_ENTRY_NOTICE.md').is_file())
         check('INSTALL_KO.md present', (u / 'INSTALL_KO.md').is_file())
         info = json.loads((u / 'build-info.json').read_text())
         check(f'build-info default_mode {a.mode}', info.get('default_mode') == a.mode, str(info.get('default_mode')))
@@ -118,13 +123,26 @@ def main():
         if a.version:
             check('bundle-version == release version', bv.strip() == a.version, f'{bv.strip()} vs {a.version}')
         arts = info.get('artifacts', {})
-        for b in BINARIES:
+        binaries = BINARIES
+        if any(n.startswith('waa/') for n in files) or 'waa/waa-daemon' in arts:
+            payload = ('libwaa-jciaapa.so', 'waa-daemon', 'ap/ap.sh', 'ap/lib.sh')
+            members = {'waa/' + name for name in payload}
+            check('wireless payload and lifecycle scripts present',
+                  members | {'waa/payload.sha256', 'waa_arm.sh', 'start_waa.sh', 'stop_waa.sh', 'waa_export.sh', 'waa_space.sh'} <= files)
+            if members <= files and 'waa/payload.sha256' in files:
+                expected = ''.join(sha(u / 'waa' / n) + '  ' + n + '\n' for n in payload)
+                check('wireless inner manifest in install order', (u / 'waa/payload.sha256').read_text() == expected)
+                for name in ('waa/waa-daemon', 'waa/ap/ap.sh'):
+                    check(name + ' executable', os.access(u / name, os.X_OK))
+            binaries += ('waa/libwaa-jciaapa.so', 'waa/waa-daemon')
+        for b in binaries:
             p = u / b
             if not check(f'{b}: present', p.is_file()):
                 continue
             check(f'{b}: build-info artifact hash', arts.get(b) == sha(p))
             sc = u / (b + '.sha256')
-            check(f'{b}: .sha256 sidecar', sc.is_file() and sc.read_text().split()[0] == sha(p))
+            if not b.startswith('waa/'):
+                check(f'{b}: .sha256 sidecar', sc.is_file() and sc.read_text().split()[0] == sha(p))
             hdr = readelf(tool, ['-h'], p)
             flags = re.search(r'Flags:\s+0x([0-9a-f]+)', hdr)
             fl = int(flags.group(1), 16) if flags else -1
@@ -142,7 +160,23 @@ def main():
             check(f'{b}: no dynamic libstdc++/libgcc_s', not any('libstdc++' in n or 'libgcc_s' in n for n in needed), str(needed))
             versions = sorted(set(re.findall(r'Name: ([A-Za-z_]+[0-9][0-9.]*)', readelf(tool, ['-V'], p))))
             versions = [v for v in versions if not v.startswith('MX5')]
-            check(f'{b}: only GLIBC_2.4 symbol versions', versions == ['GLIBC_2.4'], str(versions))
+            if b == 'waa/waa-daemon':
+                check(f'{b}: stock GLIBC version ceiling', bool(versions) and all(
+                    re.fullmatch(r'GLIBC_[0-9.]+', v) and tuple(map(int, v[6:].split('.'))) <= (2, 11)
+                    for v in versions), str(versions))
+                check('wireless daemon stock interpreter', '/lib/ld-linux.so.3' in readelf(tool, ['-l'], p))
+            else:
+                check(f'{b}: only GLIBC_2.4 symbol versions', versions == ['GLIBC_2.4'], str(versions))
+            if b == 'waa/libwaa-jciaapa.so':
+                expected = {'CDRP_ConnectedDeviceSignal_enable', 'CDRP_SetConfirmationDialogResult',
+                            'CDRP_SetDeviceSettings', 'RM_CONS_UnsubscribeFromEvent', 'SM_SVC_IsRunning',
+                            'aap_device_connection_status', 'aap_start_session', 'eDevMgrGetDeviceSettings',
+                            'eDevMgrRegisterProcess'}
+                symbols = [row.split() for row in readelf(tool, ['--dyn-syms', '-W'], p).splitlines()]
+                exports = {row[7] for row in symbols if len(row) >= 8 and row[3] in ('FUNC', 'OBJECT')
+                           and row[4] in ('GLOBAL', 'WEAK') and row[6] != 'UND'
+                           and row[7] not in ('_fini', '_init')}
+                check('wireless shim exact exports', exports == expected, str(sorted(exports ^ expected)))
     passed = sum(ok for _, ok in results)
     print(f'\nSUMMARY G5/G6: {passed}/{len(results)} checks passed')
     return 0 if passed == len(results) else 1

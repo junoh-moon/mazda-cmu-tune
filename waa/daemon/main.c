@@ -1129,6 +1129,13 @@ int main(int argc, char **argv)
         perror("waa: private storage/lock/state");
         return 1;
     }
+    if (!strcmp(setting("WAA_LAUNCH_GATE", ""), "8")) {
+        close(6); /* guard lock held across the final decision and exec */
+        close(8); /* stop fence held until storage_open acquires lock */
+        unsetenv("WAA_LAUNCH_GATE");
+    }
+    if (!stop_requested())
+        reclaim_exported_log();
     if (snapshot_start(d.record.boot)) {
         perror("waa: snapshot rotation");
         return 1;
@@ -1146,7 +1153,7 @@ int main(int argc, char **argv)
            capture. This invocation never owned an attempt or its credentials. */
         struct stat frozen;
         if (lstat("volatile.snap", &frozen) && errno == ENOENT)
-            snapshot("exit");
+            snapshot(rc || pending ? "stop-error" : "exit");
         return rc || pending ? 1 : 0;
     }
     struct stat marker;
@@ -1173,6 +1180,6 @@ int main(int argc, char **argv)
     note("exit reason=%s", d.shim_exit ? d.shim_exit : marker_stop ? "stop-marker" : stopping ? "sigterm"
                            : d.record.stopped ? "offers-stopped"
                                               : d.record.reason);
-    snapshot("exit");
+    snapshot(rc && marker_stop ? "stop-error" : "exit");
     return rc ? 1 : 0;
 }

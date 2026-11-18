@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "daemon.h"
+#include "../shim/sha256.h"
 #include <ctype.h>
 #include <dirent.h>
 #include <errno.h>
@@ -185,6 +186,23 @@ int mark_disabled(const struct record *r, const char *reason)
     char buf[160];
     snprintf(buf, sizeof buf, "reason=%s boot=%s\n", reason, r->boot);
     return atomic_file("disable-next-start", buf);
+}
+
+/* Called with the daemon lifetime lock before starting any writer. An
+   interrupted export cannot release a different segment with the same size. */
+void reclaim_exported_log(void)
+{
+    char receipt[2048], digest[65], row[96];
+    struct stat st;
+    int n = read_text("export.verified", receipt, sizeof receipt);
+    if (n <= 0 || (size_t)n != strlen(receipt) ||
+        strncmp(receipt, "mx5dr-wireless-export-v1\n", sizeof("mx5dr-wireless-export-v1\n") - 1) ||
+        lstat("daemon.log.1", &st) || !S_ISREG(st.st_mode) ||
+        !waa_sha256_file("daemon.log.1", digest))
+        return;
+    snprintf(row, sizeof row, "\n%s  daemon.log.1\n", digest);
+    if (strstr(receipt, row) && unlink("daemon.log.1"))
+        perror("waa: reclaim verified daemon.log.1");
 }
 
 int storage_open(struct record *r)

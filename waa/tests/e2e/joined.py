@@ -176,7 +176,7 @@ def build_product(args, work, fault):
     command = ["make", "-s", "-C", WAA, f"BUILD={product}", f"ARM_CC={cc}", f"ARM_SYSROOT={sysroot}"]
     if fault in ("missing-hold", "wrong-port"):
         product.mkdir()
-        files = [*sorted((WAA / "daemon").glob("*.c")),
+        files = [*sorted((WAA / "daemon").glob("*.c")), WAA / "shim/sha256.c",
                  *(WAA / "wpp" / f for f in ("wpp_proto.c", "wpp_hu.c", "wpp_pty.c"))]
         if fault == "missing-hold":
             # Preserve the daemon's successful-write log, suppress only the four PTY bytes.

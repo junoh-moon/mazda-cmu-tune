@@ -19,6 +19,8 @@ function block(v){
  print "        if [ -r /data_persist/mx5-aa-dr/tools/start_collector.sh ]; then"
  print "            /bin/sh /data_persist/mx5-aa-dr/tools/start_collector.sh 28800 || :"
  print "        fi"
+ if(wireless==1 && v=="SMCFG_NORMALMODE")
+   print "        ( trap '' HUP; exec /bin/sh /data_persist/mx5-aa-dr/tools/start_waa.sh --worker \"$MX5DR_TRIAL\" ) </dev/null >/dev/null 2>&1 &"
  # Persistent BETA: the guard confirms this boot 90 s later, in the
  # background, if the SM still runs with this trial. Never delays the SM.
  print "        if [ -f /data_persist/mx5-aa-dr/guard/persist ]; then"

@@ -48,11 +48,12 @@ if [ -z "$ROOT" ]; then
 fi
 validate_persist
 [ ! -L "$BASE" ] || refuse 7 'the package directory is a symlink'
+sibling=$persist/waa
 AUTOSTART=$ROOT/usr/bin/autostart
 
 # --- 1. Read-only preconditions -------------------------------------------
 check_uninstalled() {
-    for marker in arm persist; do
+    for marker in arm persist waa-arm; do
         if [ -e "$BASE/guard/$marker" ] || [ -L "$BASE/guard/$marker" ]; then
             refuse 3 "guard/$marker present; run 4, then 5, first"
         fi
@@ -77,7 +78,8 @@ check_uninstalled() {
 # unrelated, so it refuses; a process that exited meanwhile is skipped.
 in_use() {
     case "$1" in
-        *'/data_persist/mx5-aa-dr/'*|*'/data_persist/mx5-aa-dr '*|*'/data_persist/mx5-aa-dr'|*'/data_persist/mx5-aa-dr
+        *'/data_persist/waa/'*|*'/data_persist/waa '*|*'/data_persist/waa'|*'/data_persist/waa
+'*|*'/data_persist/mx5-aa-dr/'*|*'/data_persist/mx5-aa-dr '*|*'/data_persist/mx5-aa-dr'|*'/data_persist/mx5-aa-dr
 '*|*'/tmp/mx5dr-trial-'*|*'/tmp/mx5dr-hash.'*|*'/tmp/mx5-lds-association-'*) return 0;;
     esac
     return 1
@@ -89,8 +91,12 @@ check_processes() {
         case "$pid" in ''|*[!0-9]*) continue;; esac
         [ "$pid" != "$$" ] || continue
         [ -d "$proc" ] && [ ! -L "$proc" ] || continue
-        for entry in maps fd cmdline; do
+        for entry in exe cwd maps fd cmdline; do
             case "$entry" in
+                exe|cwd)
+                    # Kernel threads have no user executable or working directory.
+                    [ -L "$proc/$entry" ] || continue
+                    seen=$(readlink "$proc/$entry" 2>/dev/null) && read_ok=1 || read_ok=0;;
                 maps) seen=$(cat "$proc/maps" 2>/dev/null) && read_ok=1 || read_ok=0;;
                 fd) seen=$(ls -l "$proc/fd/" 2>/dev/null) && read_ok=1 || read_ok=0;;
                 cmdline) seen=$(tr '\000' ' ' < "$proc/cmdline" 2>/dev/null) && read_ok=1 || read_ok=0;;
@@ -120,12 +126,32 @@ check_collector() {
 }
 # BusyBox 1.19.2 rm has no -xdev: never recurse into another file system.
 check_submounts() {
-    [ -d "$BASE" ] && [ ! -L "$BASE" ] || return 0
-    real_base=$(CDPATH= cd -P -- "$BASE" && pwd -P) || refuse 7 'cannot resolve the package directory'
+    [ -d "$1" ] && [ ! -L "$1" ] || return 0
+    real_base=$(CDPATH= cd -P -- "$1" && pwd -P) || refuse 7 'cannot resolve the package directory'
     mount_table=$(cat "$ROOT/proc/mounts") || refuse 8 'cannot read /proc/mounts'
     if printf '%s\n' "$mount_table" | awk -v b="$real_base" '$2==b || index($2, b "/")==1 {found=1} END {exit !found}'; then
         refuse 8 'a file system is mounted inside the package directory'
     fi
+}
+check_wireless() {
+    [ -e "$sibling" ] || [ -L "$sibling" ] || return 0
+    [ -d "$sibling" ] && [ ! -L "$sibling" ] || refuse 7 'wireless state is not a real directory'
+    [ -f "$HERE/waa_export.sh" ] || refuse 7 'wireless export verifier unavailable'
+    . "$HERE/waa_export.sh"
+    deep=$(find "$sibling" -mindepth 4 -maxdepth 4 -type d -print) || refuse 7 'wireless inventory failed'
+    [ -z "$deep" ] || refuse 7 'unexpected nested wireless directory'
+    record=$sibling/export.verified
+    [ -f "$record" ] && [ ! -L "$record" ] || refuse 7 'verified wireless export required'
+    archived=$(sed -n '2p' "$record")
+    case "$archived" in ''|*[!a-zA-Z0-9.-]*) refuse 7 'invalid wireless archive receipt';; esac
+    # Unit 3b may move the verified archive into the unified logs folder.
+    for candidate in "$usb/$archived" "$usb"/logs-*/aa-dr/"$archived"; do
+        [ -f "$candidate" ] && [ ! -L "${candidate%/*}" ] || continue
+        physical=$(CDPATH= cd -P -- "${candidate%/*}" && pwd -P) || continue
+        [ "$physical" = "${candidate%/*}" ] && [ "$(stat -c %d "$candidate")" = "$(stat -c %d "$usb")" ] || continue
+        waa_verified "$candidate" && return 0
+    done
+    refuse 7 'wireless evidence differs or its verified USB archive is missing'
 }
 STALE_LOCK=no
 check_lock() {
@@ -239,6 +265,9 @@ inventory() {
     if [ -e "$BASE" ]; then
         # Reporting only; deletion never reads these names back.
         find "$BASE" -print | while IFS= read -r item; do describe "$item"; done
+    fi
+    if [ -d "$sibling" ]; then
+        find "$sibling" -maxdepth 4 -print | while IFS= read -r item; do describe "$item"; done
     fi
     external_pass list
 }
@@ -367,16 +396,18 @@ check_uninstalled
 check_lock
 external_pass count
 UNEXPECTED=$(external_pass unexpected)
-if [ ! -e "$BASE" ] && [ "$EXTERNAL_COUNT" = 0 ] && [ "$STALE_LOCK" = no ]; then
+if [ ! -e "$BASE" ] && [ ! -e "$sibling" ] && [ ! -L "$sibling" ] && [ "$EXTERNAL_COUNT" = 0 ] && [ "$STALE_LOCK" = no ]; then
     echo 'Nothing to delete: the package'
     echo 'directory and its other files are'
     echo 'already absent. No file was changed.'
     [ -z "$UNEXPECTED" ] || printf '%s\n' "$UNEXPECTED"
     exit 0
 fi
-check_submounts
+check_submounts "$BASE"
+check_submounts "$sibling"
 check_processes
 check_collector
+check_wireless
 BOOT_NOW=$(cat "$ROOT/proc/sys/kernel/random/boot_id" 2>/dev/null) || BOOT_NOW=unavailable
 PLANNED=$(inventory)
 PLANNED_FILES=$(printf '%s\n' "$PLANNED" | awk '$1=="file" {n++} END {print n+0}')
@@ -402,9 +433,11 @@ lock
 # Fixture-only hook: lets a test change the kernel view after the lock.
 if [ -n "$ROOT" ] && [ -n "${MX5DR_FIXTURE_AFTER_LOCK:-}" ]; then sh "$MX5DR_FIXTURE_AFTER_LOCK"; fi
 check_uninstalled
-check_submounts
+check_submounts "$BASE"
+check_submounts "$sibling"
 check_processes
 check_collector
+check_wireless
 PHASE=deleting
 external_pass delete
 sync
@@ -416,6 +449,12 @@ if [ -e "$BASE" ]; then
     rm -rf "$BASE" || fail 'Cannot remove the package directory'
     sync
 fi
+if [ -d "$sibling" ]; then
+    rm -rf "$sibling" || fail 'Cannot remove wireless state'
+    sync
+fi
+wireless_absent=absent
+if [ -e "$sibling" ] || [ -L "$sibling" ]; then wireless_absent=present; fi
 absent=absent
 if [ -e "$BASE" ] || [ -L "$BASE" ]; then absent=present; fi
 remaining=$(external_pass remaining)
@@ -428,7 +467,7 @@ sync
 lock_left=absent
 if [ -e "$LOCK" ] || [ -L "$LOCK" ]; then lock_left=present; fi
 status=finished
-[ "$absent" = absent ] && [ -z "$remaining" ] && [ "$lock_left" = absent ] || status=incomplete
+[ "$absent" = absent ] && [ "$wireless_absent" = absent ] && [ -z "$remaining" ] && [ "$lock_left" = absent ] || status=incomplete
 [ "$status" != finished ] || PHASE=done
 printf '%s\n' '---- DELETE RESULT ----'
 echo "Deleted $PLANNED_FILES files, $PLANNED_BYTES bytes"
@@ -449,6 +488,7 @@ else
     for path in $DIFFERS; do echo "  ${path##*/} (kept as it is)"; done
 fi
 save_report "$status" "after_package_directory=$absent
+after_wireless_directory=$wireless_absent
 after_install_lock=$lock_left
 after_other_files_remaining=${remaining:- none}
 result=$status

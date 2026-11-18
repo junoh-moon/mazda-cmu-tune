@@ -386,6 +386,11 @@ class Trial(unittest.TestCase):
     def test_listen_retry_on_ready_edge_is_bounded(self):
         self.shim.listen_refusal = "no-aap-session"
         self.start()
+        sent = []
+
+        def cooldown_over():
+            return time.monotonic_ns() // 1000000 >= sent[-1] + 1000
+
         for attempt in (1, 2, 3):
             wait_for(lambda: self.log().count("reply=listen-refused:") == attempt, 7)
             # A wired active/end sample acknowledges each observed ready edge.
@@ -393,15 +398,22 @@ class Trial(unittest.TestCase):
             self.shim.busy = 1
             self.shim.save()
             wait_for(lambda: self.log().count("transport=wired sample=active") == attempt)
-            sent = [int(row.split()[0]) for row in self.log().splitlines() if "listen_sent " in row]
-            wait_for(lambda: time.monotonic_ns() // 1000000 >= sent[-1] + 1000)
+            checkpoint = (self.state / "listen.state").read_text().split()
+            self.assertEqual(int(checkpoint[4]), attempt)
+            sent.append(int(checkpoint[-1]))
+
+            # Exercise early edges for the interval, then a late edge for the cap.
+            if attempt == 3:
+                wait_for(cooldown_over)
             self.shim.busy = 0
             self.shim.save()
             wait_for(lambda: self.log().count("transport=wired sample=end") == attempt)
+            wait_for(cooldown_over)
+            self.shim.save()  # Wake the daemon with the same ready level.
         self.stop_daemon()
+        self.assertEqual(self.log().count("listen_sent "), 3)
         self.assertEqual(len(self.shim.listens), 3)
-        times = [int(row.split()[0]) for row in self.log().splitlines() if "listen_sent " in row]
-        self.assertTrue(all(b - a >= 1000 for a, b in zip(times, times[1:])))
+        self.assertTrue(all(b - a >= 1000 for a, b in zip(sent, sent[1:])))
 
     def test_listen_memory_without_phone(self):
         self.start(ready=False)

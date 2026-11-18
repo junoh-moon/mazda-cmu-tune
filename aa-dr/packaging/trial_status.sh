@@ -332,12 +332,15 @@ for bt_proc in "$ROOT"/proc/[0-9]*; do
     esac
     # with_config = the phone IMU XML; wireless = the waa XML; stock = the
     # stock arguments exactly; unknown = anything else.
-    case "$bt_cmd" in
-        *' -configFilePath /data_persist/mx5-aa-dr/bt/BdsConfiguration.xml '*) bds_args=with_config; break;;
-        *' -configFilePath /data_persist/mx5-aa-dr/waa/BdsConfiguration.xml '*) bds_args=wireless; break;;
-        *' -interface dbus '|*' -interface dbus -wcp ') bds_args=stock; break;;
-        *) bds_args=unknown; break;;
+    # Exact argument lists after argv[0].
+    case "${bt_cmd#* }" in
+        '-interface dbus '|'-interface dbus -wcp ') bds_args=stock;;
+        '-interface dbus -configFilePath /data_persist/mx5-aa-dr/bt/BdsConfiguration.xml '|\
+        '-interface dbus -wcp -configFilePath /data_persist/mx5-aa-dr/bt/BdsConfiguration.xml ') bds_args=with_config;;
+        '-interface dbus -configFilePath /data_persist/mx5-aa-dr/waa/BdsConfiguration.xml ') bds_args=wireless;;
+        *) bds_args=unknown;;
     esac
+    break
 done
 echo "bt_fail=$bt_fail bt_config=$bt_config bds_args=$bds_args"
 # Optional wireless AA (waa): menu 1's preparation record, then the guard's own

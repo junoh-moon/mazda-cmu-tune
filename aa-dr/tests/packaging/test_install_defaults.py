@@ -36,7 +36,9 @@ regular() { [ -f "$1" ] && [ ! -L "$1" ] || fail "nonregular"; }
 hash() { printf 'test-hash'; }
 prepare_arm_boot() { :; }
 validate_persist() { :; }
+lock_mounts() { :; }
 waa_disarm() { :; }
+waa_active_boot() { return 1; }
 verify_firmware() { echo "mode=$MODE remount=$ALLOW_REMOUNT"; exit 0; }
 ''')
         (bundle / 'mx5dr-sha256').write_text('never executed')

@@ -26,6 +26,7 @@ TOKEN = test_packaging.TOKEN
 TOUCH = test_packaging.TOUCH
 WAA_TOKEN = '/data_persist/mx5-aa-dr/waa/libwaa-jciaapa.so'
 WAA_XML = '/data_persist/mx5-aa-dr/waa/BdsConfiguration.xml'
+BASE_LOGS = 'data_persist/mx5-aa-dr/logs'
 LINE = ('       <serialPort id="16" name="AA Wireless" noOfInstances="1" critical="false" enabled="true" '
         'uuidServer="4DE17A0052CB11E6BDF40800200C9A66" uuidClient="2AC15DBD01BE4334A0F46B0ED3456B43" writeDelay="3"/>\n')
 PAYLOAD = [('libwaa-jciaapa.so', b'placeholder shim (not an ELF)'), ('waa-daemon', b'placeholder daemon'),
@@ -463,8 +464,11 @@ class WithGuard(unittest.TestCase):
         canonical = (self.base / 'guard/normal.trial').read_text().replace(imu.ARG, '')
         self.assertEqual(self.select(2), canonical)
         self.assertIn('waa_this_boot=none', self.waa_line())
+        # The same press again after the request was used: only --new arms.
+        self.assertEqual(self.outcome(self.script('waa_arm.sh')), (1, 'waa_arm_result=off reason=previous_grant'))
+        self.assertFalse((self.base / 'guard/waa-arm').exists())
         # Cancel: withdrawn, then nothing pending.
-        self.assertEqual(self.outcome(self.script('waa_arm.sh')), (0, 'waa_arm_result=armed'))
+        self.assertEqual(self.outcome(self.script('waa_arm.sh', '--new')), (0, 'waa_arm_result=armed'))
         self.assertEqual(self.outcome(self.script('waa_arm.sh', '--cancel')), (0, 'waa_arm_result=canceled'))
         self.assertEqual(self.outcome(self.script('waa_arm.sh', '--cancel')), (1, 'waa_arm_result=off reason=nothing_pending'))
         self.assertFalse((self.base / 'guard/waa-arm').exists())
@@ -474,17 +478,105 @@ class WithGuard(unittest.TestCase):
         # The grant was written but its rollback could not be confirmed.
         env = dict(self.env, MX5DR_GUARD_FAIL_FSYNC='waa-arm,waa-arm-cancel')
         r = subprocess.run(['sh', str(self.bundle / 'waa_arm.sh')], env=env, capture_output=True, text=True)
-        self.assertEqual(self.outcome(r)[1], 'waa_arm_result=off reason=arm_error')   # status: absent
-        # A cancel whose directory barrier fails while the name is gone.
+        # Uncertain, not off: absence in the namespace proves no durability.
+        self.assertEqual(self.outcome(r), (3, 'waa_arm_result=uncertain'))
+        # ... until a locked, checked cancel succeeds.
+        self.assertEqual(self.outcome(self.script('waa_arm.sh', '--cancel')), (1, 'waa_arm_result=off reason=nothing_pending'))
+        # A cancel whose directory barrier fails while the name is gone: uncertain.
         self.assertEqual(self.outcome(self.script('waa_arm.sh'))[1], 'waa_arm_result=armed')
         env = dict(self.env, MX5DR_GUARD_FAIL_FSYNC='waa-cancel')
         r = subprocess.run(['sh', str(self.bundle / 'waa_arm.sh'), '--cancel'], env=env, capture_output=True, text=True)
-        self.assertEqual(self.outcome(r)[1], 'waa_arm_result=off reason=cancel_unconfirmed')
+        self.assertEqual(self.outcome(r), (3, 'waa_arm_result=uncertain'))
+        self.assertEqual(self.outcome(self.script('waa_arm.sh', '--cancel')), (1, 'waa_arm_result=off reason=nothing_pending'))
         # The guard dies after its grant without an answer: still pending.
         env = dict(self.env, MX5DR_GUARD_HANG='waa-armed', MX5DR_GUARD_ALARM='2')
         r = subprocess.run(['sh', str(self.bundle / 'waa_arm.sh')], env=env, capture_output=True, text=True)
         self.assertEqual(self.outcome(r), (3, 'waa_arm_result=uncertain'))
         self.assertTrue((self.base / 'guard/waa-arm').exists())
+
+    def test_one_result_line_on_every_path(self):
+        """Prechecks print the result too; --cancel works on an incomplete
+        install; a pending request is reported before a product refusal."""
+        def lines(r):
+            return [l for l in r.stdout.splitlines() if l.startswith('waa_arm_result=')]
+        r = self.script('waa_arm.sh')                      # not installed
+        self.assertEqual((r.returncode, lines(r)), (3, ['waa_arm_result=uncertain']))
+        r = self.script('waa_arm.sh', '--bogus')
+        self.assertEqual((r.returncode, lines(r)), (3, ['waa_arm_result=uncertain']))
+        self.menu1()
+        self.assertEqual(self.outcome(self.script('waa_arm.sh')), (0, 'waa_arm_result=armed'))
+        (self.root / BASE_LOGS / 'disable-next-start').write_text('x')
+        r = self.script('waa_arm.sh')
+        self.assertEqual((r.returncode, lines(r)), (0, ['waa_arm_result=already_pending']))
+        (self.root / BASE_LOGS / 'disable-next-start').unlink()
+        (self.base / 'pending').write_text('install interrupted\n')
+        r = self.script('waa_arm.sh')
+        self.assertEqual((r.returncode, lines(r)), (3, ['waa_arm_result=uncertain']))
+        r = self.script('waa_arm.sh', '--cancel')          # the recovery path still works
+        self.assertEqual((r.returncode, lines(r)), (0, ['waa_arm_result=canceled']))
+        self.assertFalse((self.base / 'guard/waa-arm').exists())
+
+    def test_menus_never_bypass_a_busy_current_guard(self):
+        """M2: a current guard that holds its lock (a selection deciding) makes
+        the menu's revocation unresolved: menu 1 and menu 4 stop, the request
+        and everything else stay; a legacy guard (no waa-cancel) falls back."""
+        import fcntl
+        self.menu1()
+        self.boot(1)
+        self.assertEqual(self.script('waa_arm.sh').returncode, 0)
+        lock = open(self.base / 'guard/lock', 'w')
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        try:
+            with patch.dict(os.environ, {'MX5DR_FIXTURE_GUARD': str(self.guard)}):
+                r = self.i.fx.run_script('install.sh', '--mode=BETA', ok=False)
+                self.assertIn('Cannot revoke the pending wireless AA authorization', r.stderr)
+                r = self.i.fx.run_script('uninstall.sh', ok=False)
+                self.assertIn('Cannot revoke the pending wireless AA authorization', r.stderr)
+        finally:
+            lock.close()
+        self.assertTrue((self.base / 'guard/waa-arm').exists())
+        self.assertTrue((self.base / 'guard/persist').exists())
+        legacy = Path(self.root.parent) / 'legacy-guard'
+        legacy.write_text('#!/bin/sh\nexit 2\n')
+        legacy.chmod(0o755)
+        with patch.dict(os.environ, {'MX5DR_FIXTURE_GUARD': str(legacy)}):
+            r = self.i.fx.run_script('uninstall.sh')
+        self.assertIn('Wireless AA authorization revoked.', r.stdout)
+        self.assertFalse((self.base / 'guard/waa-arm').exists())
+
+    def test_menu1_revokes_before_any_early_exit_and_refuses_an_active_boot(self):
+        self.menu1()
+        self.boot(1)
+        self.assertEqual(self.script('waa_arm.sh').returncode, 0)
+        (self.bundle / 'bundle-default-mode').write_text('BROKEN\n')
+        with patch.dict(os.environ, {'MX5DR_FIXTURE_GUARD': str(self.guard)}):
+            r = self.i.fx.run_script('install.sh', ok=False)
+        self.assertIn('Invalid bundle default mode', r.stderr)
+        self.assertFalse((self.base / 'guard/waa-arm').exists())
+        (self.bundle / 'bundle-default-mode').unlink()
+        # A boot that runs the wireless candidate: no menu 1 (its files stay).
+        self.assertEqual(self.script('waa_arm.sh', '--new').returncode, 0)
+        self.assertEqual(self.select(2), self.i.candidate())
+        shutil.rmtree(self.bundle / 'waa')                  # a base-only bundle
+        r = self.i.install(ok=False)
+        self.assertIn('Wireless AA runs in this boot', r.stderr)
+        for p in ('waa/BdsConfiguration.xml', 'waa/waa-daemon', 'guard/normal.waa.trial'):
+            self.assertTrue((self.base / p).exists(), p)
+        self.boot(3)                                        # a new boot: allowed again
+        self.i.install()
+        self.assertFalse((self.base / 'waa').exists())
+
+    def test_bds_argv_is_matched_exactly(self):
+        self.menu1()
+        for argv, want in (([b'/jci/bds/bds', b'-interface', b'dbus'], 'stock'),
+                           ([b'/jci/bds/bds', b'-diagnostic', b'-interface', b'dbus'], 'unknown'),
+                           ([b'/jci/bds/bds', b'-interface', b'dbus', b'-configFilePath', WAA_XML.encode()], 'wireless'),
+                           ([b'/jci/bds/bds', b'-interface', b'dbus', b'-configFilePath', WAA_XML.encode(), b'-x'], 'unknown')):
+            proc = self.root / 'proc/301'
+            proc.mkdir(parents=True, exist_ok=True)
+            (proc / 'cmdline').write_bytes(b'\0'.join(argv) + b'\0')
+            r = subprocess.run(['sh', str(self.bundle / 'trial_status.sh')], env=self.env, capture_output=True, text=True)
+            self.assertIn('bds_args=' + want + '\n', r.stdout + r.stderr, argv)
 
     def test_refusals_of_the_script(self):
         r = self.script('waa_arm.sh')                       # not installed

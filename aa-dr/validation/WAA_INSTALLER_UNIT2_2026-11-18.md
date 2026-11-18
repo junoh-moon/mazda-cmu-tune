@@ -26,10 +26,25 @@ put the owner-facing entry on hold until the findings below were fixed.
   `prepared=yes` only after the guard's own `waa-check` accepts it (`reason=unverified` in a fixture
   without a guard). WCP never gets a candidate.
 - **Authorization** `guard/waa-arm` (`mx5dr-waa-arm-v1`: issuing boot id and the SHA-256 of candidate,
-  XML and payload manifest), created only by `mx5dr-guard waa-arm` (wrapper `packaging/waa_arm.sh`,
-  results `armed | already_pending | active_this_boot | canceled | off reason=… | uncertain`) and
-  withdrawn only by `mx5dr-guard waa-cancel` (menu 1 first thing, menu 4 first thing, rebaseline
-  register on both its no-op and changed paths, `waa_arm.sh --cancel`).
+  XML and payload manifest), created only by `mx5dr-guard waa-arm [new]` (wrapper `packaging/waa_arm.sh`)
+  and withdrawn only by `mx5dr-guard waa-cancel` (menu 1 and menu 4 first thing, rebaseline register on
+  both its no-op and changed paths, `waa_arm.sh --cancel`). Operation identity: once any request has
+  been claimed by a boot (`guard/waa-consumed` exists) a plain `waa-arm` is refused `previous_grant`;
+  only `waa-arm new` (`waa_arm.sh --new`, the operator's explicit new decision; unit 3 must ask for it
+  separately) authorizes again, so a retried press can never create a second grant.
+
+  `waa_arm.sh` results (last stdout line of every run, prechecks and usage errors included):
+
+  | Result | rc | Meaning |
+  |---|---|---|
+  | `waa_arm_result=armed` | 0 | newly authorized, acknowledged after the durable grant |
+  | `waa_arm_result=already_pending` | 0 | a request was already pending (checked first, before any product check); nothing new |
+  | `waa_arm_result=canceled` | 0 | `--cancel` removed a pending request; checked barrier |
+  | `waa_arm_result=active_this_boot` | 1 | this boot runs the wireless candidate; restart first |
+  | `waa_arm_result=off reason=<why>` | 1 | refused (or `--cancel` found nothing: `nothing_pending`; no guard installed: `no_guard`), and only after the guard's locked, checked cancel established absence |
+  | `waa_arm_result=uncertain` | 3 | everything else: lost or malformed answer, failed rollback or cancel barrier, busy guard, failed precheck (incomplete install, not installed, usage). A request may exist: run `--cancel` until it says `canceled` or `off` |
+
+  `--cancel` needs only the guard (no installation record, works with an interrupted install).
 - **Decision record** `guard/waa-last` (`mx5dr-waa-v1`: boot_id, requested=yes, committed, reason,
   trial). `committed=yes` names the staged path; it alone never authorizes a launch (see Q1).
 - **"May wireless run"** is one predicate in arm and select, equal to the daemon's admission
@@ -45,8 +60,9 @@ put the owner-facing entry on hold until the findings below were fixed.
 ## Durable order
 
 Authorization (`waa-arm`, under the guard lock):
-1. Checks: aa-dr verify ok, nothing pending, valid boot ids, not an active wireless boot, IMU definitely
-   off and no IMU failure record, daemon admission (a `daemon.stop` allowed), inputs self-consistent.
+1. Checks in this order: nothing pending (reported first, whatever else changed), valid boot ids, not
+   an active wireless boot, no earlier claimed request unless `new`, aa-dr verify ok, IMU definitely off
+   and no IMU failure record, daemon admission (a `daemon.stop` allowed), inputs self-consistent.
 2. A present `daemon.stop`: removed, state directory fsynced, absence verified; failure refuses.
 3. Atomic `waa-arm` (exclusive temp, write, file fsync, close, rename, guard-dir fsync); on failure
    unlink + guard-dir fsync (rc 2, or 3 when that is unconfirmed).
@@ -66,19 +82,55 @@ Selection (`select`):
 4. `waa-last` committed=no reason=claimed (atomic); if that fails, no wireless (`record_failed`).
 5. Unchanged aa-dr path: stale-temp cleanup, eight pins, policy and boot fences, reset reports,
    evaluation (IMU veto recorded in memory), template, IMU decision and `bt-last`.
-6. Eligibility: arm format, not the issuing boot, normal board, IMU, daemon admission.
-7. Optional inputs in a forked child under its own budget (3 s, never more than the deadline minus a
-   3 s reserve; `no_time` below that); the parent keeps stdout, reads the verdict and candidate bytes
-   through a pipe and kills the child on expiry (`inputs_timeout`). Optional files open non-blocking
-   and are type-checked before any read.
+6. In-memory eligibility only: arm format, not the issuing boot, normal board, IMU decision string
+   (`yes` refuses; only `no:off`/`no:not_installed` continue), the IMU veto of this invocation.
+7. The bounded worker (below): IMU files (bt-off positively present, no bt-fail), the daemon's state
+   directory and markers, then the optional inputs; on expiry or any doubt the canonical bytes.
 8. Stage the chosen bytes (file and dir fsync); for wireless, `waa-last` committed=yes trial=<path>
    (atomic); a failure removes the stage and stages the canonical bytes.
 9. `persist-state` then `last-boot` (each atomic); failure: no path, `state_write_failed`.
 10. Print and flush (SIGPIPE ignored for wireless); failure: `print_failed`.
 11. On exit, a claimed request without a final record gets `product_declined` / `not_eligible`.
 
-Cancellation (`waa-cancel`): guard lock (5 tries, like `confirm`), unlink (or rmdir of an empty
-directory), guard-dir fsync, absence verified; `revoked | absent | unconfirmed` (rc 3).
+Cancellation (`waa-cancel`): guard lock (5 tries, like `confirm`); unlink (or rmdir of an empty
+directory) when present; the guard-dir fsync is performed and checked **also when nothing was
+pending**; absence verified; `revoked | absent` (rc 0) or `unconfirmed` (rc 3); a failed print/flush of
+that answer is rc 3 too.
+
+Menus (`common.sh` `waa_disarm`): with a current guard (its binary carries `waa_cancel=`) the menus
+always run `waa-cancel` and stop on anything but `revoked`/`absent` (busy guard, failed barrier, lost
+answer: "try again"); no early return on a visibly absent name. Only without a guard or with a guard
+positively identified as older than waa an unlink and a global sync. Menu 1 takes the menu
+serialization (the kernel mount lock on the CMU) and disarms before parsing the bundle default mode,
+options or storage, and refuses to run in a boot with a positive current-boot `waa-last`
+(files of a live wireless boot stay until a verified new boot). Because every menu first needs the
+guard lock through `waa-cancel`, no menu removes or replaces anything while a selection decides.
+
+Worker (select step 7, round 3): every wireless-only lookup (IMU files, the state directory and its
+markers, lock and state, the optional inputs) runs in the child; the parent does only in-memory
+checks. The child closes the guard lock descriptor, points stdin/stdout/stderr at /dev/null and opens
+its own guard directory; it exits non-zero when its answer cannot be written. The parent accepts a
+candidate only after EOF, a reaped clean exit, and the authorized digest and the two-difference form
+re-checked in memory; reaping is bounded and EINTR-safe on both paths (SIGKILL on expiry; a child stuck
+in kernel I/O may stay a zombie until it ends, holding no descriptor of the parent's). The budget is
+computed from the guard's own start (`times()`, wrap-safe unsigned difference, an error counts as no
+time left), not by re-arming `alarm()`.
+
+## Admission: guard versus daemon (`waa/daemon/storage.c` `storage_open`, `main.c`)
+
+| Condition | Daemon at this commit | Guard before selection |
+|---|---|---|
+| `/data_persist/waa` missing | creates it (`mkdir 0700`) | refuses `state_missing`; menu 1 is the single creator (root, 0700) |
+| not a directory / symlink / unopenable | fails | `state_unreadable` |
+| owner not the daemon's uid | fails | `state_invalid` (expected owner root = the daemon's uid) |
+| permission bits | `(mode & 0777) == 0700` | same mask (round 3; was 07777): 02700 accepted by both |
+| `bt-fail`, `disable-next-start` (any type) | offers suspended | `waa_bt_fail`, `waa_disabled` |
+| `daemon.stop` (any type) | exits (cooperative stop) | `daemon_stop`; only an explicit `waa-arm` retires it |
+| `lock` held by another process | fails (`flock LOCK_EX|LOCK_NB`) | `daemon_lock_held` (shared non-blocking probe) |
+| `lock` not a regular file (directory, symlink) | fails (`O_CREAT|O_NOFOLLOW`) | `state_unusable` |
+| `state` present but not a readable regular file | stops startup | `state_unusable` |
+| `state` content unparsable or truncated | quarantines to `state.bad`, starts fresh | not checked (not a failure) |
+| boot id unreadable, credentials, BDS identity, AP, snapshot, later runtime checks | daemon only | not checkable before SM; the outcome is "wireless configuration selected, daemon did not start", which unit 3's launcher and daemon evidence must show |
 
 ## Residuals (honest)
 
@@ -102,6 +154,17 @@ status field (`persist=$(field persist "$status")`); the mutating path then call
 and ended `result=precheck_failed:locked` on the stock shell. Host fixtures never saw it because
 `mount_rw` returns early with a fixture root. Fix: the parsed field is `guard_persist` (4 lines).
 Tracked stock-shell gate: `tests/gates/g7_rebaseline.py` (empty prefix, real mount resolution).
+
+## Review decisions, round 3 (Codex re-check `codex14/RECHECK_UNIT2.md`)
+
+Done: M1 cancel as a checked recovery operation (barrier also when absent, acknowledgement failure
+propagated, wrapper `uncertain` until a checked cancel succeeds, pending before product checks, one
+result line on every path, `--cancel` on an incomplete install, `previous_grant`/`--new` operation
+identity); M2 menu serialization before any early exit, no fallback against a current guard, menus
+wait for the guard lock, no menu 1 in a live wireless boot; M3 every wireless-only lookup in the
+bounded worker, complete and verified worker answer, bounded reaping, no inherited lock or output
+descriptors, wrap-safe timing; M4 the admission table above, exact receipt fields and exact bds argv.
+The packaging test that expected `off` after an unconfirmed cancel now expects `uncertain`.
 
 ## Review decisions
 
@@ -138,3 +201,11 @@ Questions from the first report, with the lead's decisions:
 - `tests/packaging/test_waa_install.py` (25), `test_bds_parse_qemu.py` (8, original bds parses the
   exact waa XML: `radio_open count=8 ids=5,8,9,10,11,12,14,16; exit 1`).
 - Gates: `tests/gates/g7_rebaseline.py` (new), `g9_powerloss.py --pattern/--bt-stock/--waa-arm`.
+- Round 3 additions (each failed on 987dcab first): guard `test_cancel_is_a_checked_recovery_operation`,
+  `test_pending_is_reported_before_a_product_refusal`, `test_a_repeated_press_never_arms_again`,
+  `test_wireless_only_stalls_stay_in_the_budget`, `test_worker_answer_must_be_complete`,
+  `test_worker_holds_no_parent_descriptor`, `test_daemon_storage_state_that_cannot_work`,
+  `test_receipt_fields_are_exact`; packaging `test_one_result_line_on_every_path`,
+  `test_menus_never_bypass_a_busy_current_guard`,
+  `test_menu1_revokes_before_any_early_exit_and_refuses_an_active_boot`,
+  `test_bds_argv_is_matched_exactly`, `test_uncertain_outcomes_are_reported_as_such`.

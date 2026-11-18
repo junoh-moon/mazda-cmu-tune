@@ -157,8 +157,10 @@ class Waa(test_guard_persistent.Fixture):
             self.skipTest('host-only: LD_PRELOAD errno interposer (no ARM runner, cc present)')
         return dict(self.env, LD_PRELOAD=str(self.fault), WAA_FAULT=spec, **extra)
 
-    def waa_arm(self, expect='ok', env=None, rc=None):
-        r = self.call('waa-arm', env=env)
+    def waa_arm(self, expect='ok', env=None, rc=None, new=True):
+        """`waa-arm new`: each test step is an explicit new decision (a plain
+        `waa-arm` after an earlier claimed request is refused: previous_grant)."""
+        r = self.call('waa-arm', *(['new'] if new else []), env=env)
         if expect is not None:
             self.assertEqual(r.stdout, 'waa_arm=%s\n' % expect, r.stderr)
         self.assertEqual(r.returncode, rc if rc is not None else (0 if expect == 'ok' else 2), r.stdout + r.stderr)
@@ -525,6 +527,112 @@ class Waa(test_guard_persistent.Fixture):
         self.assertFalse(self.g('bt-fail').exists())
         self.assertEqual(self.state()['previous'], 'failed_reset')
 
+    # ---- round 3 -------------------------------------------------------------
+    def test_cancel_is_a_checked_recovery_operation(self):
+        """M1: the directory barrier is performed and checked also when the
+        name is already gone, and a lost answer is not a success."""
+        r = self.call('waa-cancel', env=dict(self.env, MX5DR_GUARD_FAIL_FSYNC='waa-cancel'))
+        self.assertEqual((r.returncode, r.stdout), (3, 'waa_cancel=unconfirmed\n'))
+        for kind in ('full', 'closed'):
+            self.waa_arm()
+            if kind == 'full':
+                out = open('/dev/full', 'w')
+            else:
+                rd, wr = os.pipe()
+                os.close(rd)
+                out = wr
+            r = subprocess.run(self.command + ['waa-cancel'], env=self.env, stdout=out, stderr=subprocess.PIPE)
+            out.close() if kind == 'full' else os.close(out)
+            self.assertEqual(r.returncode, 3, kind)
+            self.assertFalse(self.g('waa-arm').exists())
+        if not HOST_ONLY and shutil.which('strace'):
+            r, lines, gd = self.strace(['waa-cancel'])
+            self.assertEqual(r.stdout, 'waa_cancel=absent\n')
+            self.assertLess(self.first(lines, r'fsync\(%s\)\s*= 0' % gd), self.first(lines, r'write\(1, "waa_cancel=absent'))
+
+    def test_pending_is_reported_before_a_product_refusal(self):
+        self.waa_arm()
+        (self.root / BASE / 'logs/disable-next-start').write_text('x')
+        self.waa_arm('pending')
+
+    def test_a_repeated_press_never_arms_again(self):
+        """M1: after an intervening (WCP) boot consumed the first request, the
+        same action is refused; only `waa-arm new` (a new decision) arms."""
+        self.waa_arm(new=False)
+        self.expect_canonical(1, 'wcp', name='sm_WCP.conf')
+        self.waa_arm('previous_grant', new=False)
+        self.assertFalse(self.g('waa-arm').exists())
+        self.waa_arm()
+
+    def test_wireless_only_stalls_stay_in_the_budget(self):
+        """M3: the IMU-file and state-directory lookups run in the worker."""
+        for n, stage in enumerate(('waa', 'waa-state'), start=1):
+            with self.subTest(stage=stage):
+                self.waa_arm()
+                started = time.monotonic()
+                self.expect_canonical(n, 'inputs_timeout',
+                                      env=dict(self.env, MX5DR_GUARD_HANG=stage, MX5DR_GUARD_WAA_BUDGET='1'))
+                self.assertLess(time.monotonic() - started, 8)
+
+    def test_worker_answer_must_be_complete(self):
+        for n, (seam, reason) in enumerate((('waa-short-answer', 'inputs_failed'), ('waa-truncate', 'inputs_failed'),
+                                            ('waa-fork', 'inputs_unavailable')), start=1):
+            with self.subTest(seam=seam):
+                self.waa_arm()
+                self.expect_canonical(n, reason, env=dict(self.env, MX5DR_GUARD_FAIL_FSYNC=seam))
+        self.waa_arm()
+        self.expect_wireless(4)
+
+    def test_worker_holds_no_parent_descriptor(self):
+        """M3: a worker that outlives a killed parent holds neither the guard
+        lock nor the output pipe."""
+        self.waa_arm()
+        self.boot(1)
+        p = subprocess.Popen(self.command + ['select', '/jci/sm/sm.conf'], stdout=subprocess.PIPE,
+                             env=dict(self.env, MX5DR_GUARD_HANG='waa', MX5DR_GUARD_WAA_BUDGET='5'))
+        time.sleep(1.0)
+        p.kill()
+        started = time.monotonic()
+        p.stdout.read()                      # EOF at once: no worker keeps the pipe
+        p.wait()
+        self.assertLess(time.monotonic() - started, 1.0)
+        r = self.call('waa-cancel')          # the lock is free at once
+        self.assertEqual((r.returncode, r.stdout), (0, 'waa_cancel=absent\n'))
+        self.assertLess(time.monotonic() - started, 1.5)
+
+    def test_daemon_storage_state_that_cannot_work(self):
+        """M4: what storage_open would fail on, checked cheaply in the worker."""
+        import fcntl
+        s = self.wstate
+        n = 1
+        held = open(s / 'lock', 'w')
+        fcntl.flock(held, fcntl.LOCK_EX)
+        cases = [('daemon_lock_held', lambda: None),
+                 ('state_unusable', lambda: (held.close(), (s / 'lock').unlink(), (s / 'lock').mkdir())),
+                 ('state_unusable', lambda: ((s / 'lock').rmdir(), (s / 'state').mkdir())),
+                 ('state_unusable', lambda: ((s / 'state').rmdir(), (s / 'state').symlink_to('/nonexistent')))]
+        for reason, make in cases:
+            with self.subTest(case=n):
+                make()
+                self.waa_arm(reason)
+                self.assertEqual(self.status()['waa_state'], reason)
+                n += 1
+        (s / 'state').unlink()
+        (s / 'state').write_text('ordinary daemon state\n')
+        (s / 'lock').write_text('')
+        s.chmod(0o2700)                      # the daemon masks 0777: accepted like it
+        self.waa_arm()
+        self.expect_wireless(1)
+
+    def test_receipt_fields_are_exact(self):
+        self.waa_arm()
+        self.expect_wireless(1)
+        good = self.g('waa-last').read_text()
+        self.g('waa-last').write_text(good.replace('requested=yes', 'requested=yesX'))
+        self.assertEqual(self.status()['waa_this_boot'], 'none')
+        self.g('waa-last').write_text(good)
+        self.assertEqual(self.status()['waa_this_boot'], 'yes:ok')
+
     # ---- U5: an optional stall costs only wireless ---------------------------
     def test_optional_stall_publishes_canonical(self):
         self.waa_arm()
@@ -861,7 +969,7 @@ class Waa(test_guard_persistent.Fixture):
         self.assertLess(self.first(lines, r'fsync\(%s\)\s*= 0' % gd, boot), out)
         # waa-arm: the authorization's directory barrier precedes its acknowledgement.
         self.boot(2)                       # not the active wireless boot
-        r, lines, gd = self.strace(['waa-arm'])
+        r, lines, gd = self.strace(['waa-arm', 'new'])
         armed = self.first(lines, r'renameat2?\(\d+, "\.waa-arm\.\d+", \d+, "waa-arm"\)\s*= 0')
         self.assertLess(self.first(lines, r'fsync\(%s\)\s*= 0' % gd, armed), self.first(lines, r'write\(1, "waa_arm=ok', armed))
         # waa-cancel: unlink, directory barrier, then the answer.

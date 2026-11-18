@@ -17,9 +17,8 @@ prepare_storage
 mount_rw "$ROOT/jci/sm"
 mount_rw "$ROOT/usr/bin"
 # A pending wireless AA authorization goes first, through the guard (under its
-# lock, checked). Recovery continues if that is unconfirmed: without the
-# persistent enablement removed next, no selection can use it.
-waa_disarm || echo 'Warning: the wireless AA authorization could not be revoked durably; the removal below still disables it.'
+# lock, checked); unresolved stops menu 4 before anything else changes.
+waa_disarm || fail 'Cannot revoke the pending wireless AA authorization (the guard is busy or storage failed); nothing changed. Try again.'
 rm -f "$BASE/guard/arm" "$BASE/guard/persist" "$BASE/guard/waa-prepare"
 # The product loaded in this boot keeps running until the reboot (menu 5): ask
 # its worker to stop replacing (it drops to observe-only within a second) so

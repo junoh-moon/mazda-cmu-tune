@@ -1,6 +1,17 @@
 #!/bin/sh
 HERE=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 . "$HERE/common.sh"
+# Any menu 1 first takes the menu serialization (the kernel mount lock, as
+# every installer, export and the wireless trial wrapper) and withdraws a
+# pending wireless AA authorization, before anything that can end it early.
+# A boot that runs the wireless candidate keeps its files until a verified
+# new boot: no menu 1 in it.
+validate_persist
+if [ -z "$ROOT" ] || [ "${MX5DR_FIXTURE_MOUNT_LOCK:-}" = 1 ]; then lock_mounts; fi
+waa_disarm || fail 'Cannot revoke the pending wireless AA authorization (the guard is busy or storage failed); nothing changed. Try again.'
+if waa_active_boot; then
+    fail 'Wireless AA runs in this boot; nothing changed. Restart the CMU (menu 5) and check menu 2, then menu 1.'
+fi
 MODE=OBSERVE
 # Maintainer-selected trial default, never shell-sourced and never ASSIST.
 # BETA (SHADOW capture plus the MODEL-domain replacement) is accepted only as
@@ -35,10 +46,6 @@ done
 [ -z "$ROOT" ] || [ "$ALLOW_REMOUNT" = 0 ] || fail 'No remounts permitted for fixtures'
 POLICY=one-boot
 if [ "$MODE" = BETA ] && [ "$FORCE_ONE_BOOT" = 0 ]; then POLICY=persistent; fi
-# Any menu 1 first withdraws a pending wireless AA authorization, before any
-# check that can end it early: a failed menu 1 never leaves one behind.
-validate_persist
-waa_disarm || fail 'Cannot revoke the pending wireless AA authorization; nothing else changed'
 if [ "$MODE" != OFF ]; then prepare_arm_boot; fi
 # Published bundles carry a full manifest; developer bundles still use the
 # mandatory per-binary hashes below. Do not require a separate user command.

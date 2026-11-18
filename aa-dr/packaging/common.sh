@@ -710,24 +710,38 @@ waa_guard_exec() {
 }
 # The one way a menu withdraws a pending wireless AA authorization: the
 # guard's waa-cancel (under the guard lock, so never while a selection
-# decides; unlink, checked directory fsync, verified absent). A guard that
-# does not know the command (none installed, or an older one) leaves the
-# name to an unlink and a global sync. Returns 1 when the authorization may
-# still exist; prints nothing when none was pending.
+# decides; unlink, checked directory fsync even when nothing is pending,
+# verified absent). With a current guard every other outcome (lock busy,
+# barrier failed, answer lost) is unresolved: the menu action stops and the
+# operator retries. Only without a guard, or with a guard positively
+# identified as older than waa (no waa-cancel), an unlink and a global sync.
+# Returns 1 when the authorization may still exist.
 waa_disarm() {
-    [ -e "$BASE/guard/waa-arm" ] || [ -L "$BASE/guard/waa-arm" ] || return 0
+    if [ ! -d "$BASE/guard" ] || [ -L "$BASE/guard" ]; then return 0; fi
     waa_guard_exec
-    if [ -n "$waa_guard" ]; then
-        waa_cancel=$(MX5DR_GUARD_ROOT=$ROOT "$waa_guard" waa-cancel 2>/dev/null) || :
+    if [ -n "$waa_guard" ] && grep -q 'waa_cancel=' "$waa_guard" 2>/dev/null; then
+        waa_cancel=$(MX5DR_GUARD_ROOT=$ROOT "$waa_guard" waa-cancel 2>/dev/null) || return 1
         case "$waa_cancel" in
-            waa_cancel=revoked|waa_cancel=absent) echo 'Wireless AA authorization revoked.'; return 0;;
-            waa_cancel=unconfirmed) return 1;;
+            waa_cancel=revoked) echo 'Wireless AA authorization revoked.'; return 0;;
+            waa_cancel=absent) return 0;;
         esac
+        return 1
     fi
+    [ -e "$BASE/guard/waa-arm" ] || [ -L "$BASE/guard/waa-arm" ] || return 0
     rm -f "$BASE/guard/waa-arm" 2>/dev/null || rmdir "$BASE/guard/waa-arm" 2>/dev/null || :
     sync
     [ ! -e "$BASE/guard/waa-arm" ] && [ ! -L "$BASE/guard/waa-arm" ] || return 1
     echo 'Wireless AA authorization revoked.'
+}
+# True when the current boot runs the wireless candidate (a positive
+# guard/waa-last of this kernel boot): its files stay until a verified new boot.
+waa_active_boot() {
+    waa_last=$BASE/guard/waa-last
+    [ -f "$waa_last" ] && [ ! -L "$waa_last" ] || return 1
+    waa_boot=$(read_boot_record "$ROOT/proc/sys/kernel/random/boot_id") || return 1
+    awk -v b="$waa_boot" 'NR==1 && $0=="mx5dr-waa-v1" {h=1} NR==2 && $0=="boot_id=" b {i=1}
+        NR==3 && $0=="requested=yes" {q=1} NR==4 && $0=="committed=yes" {c=1}
+        END {exit !(h && i && q && c)}' "$waa_last" 2>/dev/null
 }
 # The daemon's private state directory (waa/daemon storage.c): created by an
 # explicit preparation, root-owned, mode 0700. An existing one is left as it

@@ -554,24 +554,37 @@ std::string waa_inputs(const std::string&canonical,const WaaArm*arm,std::string&
  if(found){found->candidate=ch;found->xml=xh;found->manifest=mh;}
  return "";
 }
-// The daemon's own admission (waa/daemon storage.c storage_open, main.c):
-// /data_persist/waa is a real directory owned like ours with mode exactly
-// 0700, without a bt-fail, disable-next-start or daemon.stop entry (any
-// type). Anything that cannot be checked refuses. `stop`: daemon.stop is
-// reported separately (only an explicit waa-arm may retire it).
+// The daemon's own admission (waa/daemon storage.c storage_open, main.c),
+// as far as it can be checked cheaply before the SM starts (the full table is
+// in validation/WAA_INSTALLER_UNIT2_2026-11-18.md): /data_persist/waa a real
+// directory owned like the guard, permission bits (mask 0777, as the daemon)
+// exactly 0700; no bt-fail, disable-next-start or daemon.stop entry (any
+// type); its `lock` and `state`, when present, regular files that open, the
+// lock not held. Unlike the daemon the guard never creates the directory
+// (menu 1 does). Anything that cannot be checked refuses. `stop`: daemon.stop
+// is reported separately (only an explicit waa-arm may retire it).
 std::string waa_state_check(bool*stop=0){
  if(stop)*stop=false;
  std::string storage;if(!persist_storage(storage))return "state_unreadable";
  int fd=open((storage+"/waa").c_str(),O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC);
  if(fd<0)return errno==ENOENT?"state_missing":"state_unreadable";
  struct stat st;std::string no;
- if(fstat(fd,&st)||st.st_uid!=expected_owner()||(st.st_mode&07777)!=0700)no="state_invalid";
+ if(fstat(fd,&st)||st.st_uid!=expected_owner()||(st.st_mode&0777)!=0700)no="state_invalid";
  const char*const names[]={"bt-fail","disable-next-start","daemon.stop"};
  const char*const why[]={"waa_bt_fail","waa_disabled","daemon_stop"};
  for(unsigned i=0;no.empty()&&i<3;i++){
   int r=fstatat(fd,names[i],&st,AT_SYMLINK_NOFOLLOW);
   if(r&&errno==ENOENT)continue;
   if(i==2&&stop&&!r)*stop=true;else no=why[i];
+ }
+ const char*const files[]={"lock","state"};
+ for(unsigned i=0;no.empty()&&i<2;i++){
+  int r=fstatat(fd,files[i],&st,AT_SYMLINK_NOFOLLOW);
+  if(r&&errno==ENOENT)continue;
+  int f=r||!S_ISREG(st.st_mode)?-1:openat(fd,files[i],O_RDONLY|O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC);
+  if(f<0){no="state_unusable";continue;}
+  if(i==0){if(flock(f,LOCK_SH|LOCK_NB))no=errno==EWOULDBLOCK?"daemon_lock_held":"state_unusable";else flock(f,LOCK_UN);}
+  close(f);
  }
  close(fd);
  return no;
@@ -587,6 +600,7 @@ bool waa_parse_last(const std::string&w,std::string&boot,std::string&committed,s
  const char*const keys[]={"boot_id=","requested=yes","committed=","reason=","trial="};
  const std::string head="mx5dr-waa-v1\n";
  if(w.compare(0,head.size(),head))return false;
+ // Exact fields: `requested=yes` is a whole line.
  std::string v[5];size_t at=head.size();
  for(unsigned i=0;i<5;i++){
   size_t end=w.find('\n',at);if(end==std::string::npos)return false;
@@ -595,7 +609,7 @@ bool waa_parse_last(const std::string&w,std::string&boot,std::string&committed,s
   v[i]=line.substr(k);at=end+1;
  }
  boot=v[0];committed=v[2];reason=v[3];trial=v[4];
- if(at!=w.size()||(!uuid36(boot)&&boot!="none")||(committed!="yes"&&committed!="no"))return false;
+ if(!v[1].empty()||at!=w.size()||(!uuid36(boot)&&boot!="none")||(committed!="yes"&&committed!="no"))return false;
  if(reason.empty()||reason.size()>40||reason.find_first_not_of("abcdefghijklmnopqrstuvwxyz_")!=std::string::npos)return false;
  return committed=="yes"?reason=="ok"&&trial_path(trial):trial=="none";
 }
@@ -641,75 +655,119 @@ void waa_claim(){
  if(!waa_record(waa_boot,false,waa_state==1?"claimed":why)&&waa_state==1){waa_state=2;why="record_failed";}
  if(waa_state!=1){waa_record(waa_boot,false,why);waa_final=true;}
 }
-// The optional inputs in a child under its own deadline that leaves the
+// Time since the guard started, from times() (clock_gettime needs librt
+// here); wrap-safe unsigned tick difference; an error counts as no time left.
+clock_t run_t0=0;unsigned run_deadline_s=10;
+long run_elapsed_ms(clock_t since){
+ struct tms tb;clock_t now=times(&tb);long hz=sysconf(_SC_CLK_TCK);if(hz<=0)hz=100;
+ if(now==(clock_t)-1||since==(clock_t)-1)return 1L<<30;
+ unsigned long d=(unsigned long)now-(unsigned long)since;
+ return long(d/(unsigned long)hz*1000+d%(unsigned long)hz*1000/(unsigned long)hz);
+}
+// Bounded, EINTR-safe reaping; false when the child did not end in `ms`.
+bool reap(pid_t pid,int*status,long ms){
+ struct tms tb;clock_t t0=times(&tb);
+ for(;;){
+  pid_t r=waitpid(pid,status,WNOHANG);
+  if(r==pid)return true;
+  if(r<0&&errno!=EINTR)return false;
+  if(run_elapsed_ms(t0)>ms)return false;
+  usleep(10000);
+ }
+}
+int lock_fd=-1;   // the guard lock; never inherited by a worker
+// Positive evidence only: the bt-off marker exists (a lookup error is no proof).
+bool base_entry_exists(const char*name){int bd=open_base();if(bd<0)return false;struct stat st;bool e=fstatat(bd,name,&st,AT_SYMLINK_NOFOLLOW)==0;close(bd);return e;}
+// The IMU file evidence for a decision `bt` that is not yes (in the worker).
+std::string waa_imu_files(const std::string&bt){
+ if(bt!="no:not_installed"&&!(bt=="no:off"&&base_entry_exists("bt-off")))return "imu_not_off";
+ if(!absent("bt-fail")||logs_entry_present("bt-fail"))return "imu_failed";
+ return "";
+}
+// Every wireless-only lookup (IMU files, the daemon's state directory, the
+// optional inputs) runs in a child under its own deadline that leaves the
 // parent time to commit and print the canonical result; the parent keeps
-// stdout. "" and `candidate` when everything verifies.
+// stdout. The child holds none of the parent's descriptors but its pipe and
+// a fresh guard directory. The parent accepts a candidate only after a
+// complete answer, a clean child exit, and the authorized digest and the
+// two-difference form checked again in memory. "" and `candidate` on success.
 #ifndef MX5DR_WAA_BUDGET_S
 #define MX5DR_WAA_BUDGET_S 3
 #endif
-const unsigned WAA_BUDGET_S=MX5DR_WAA_BUDGET_S,WAA_RESERVE_S=3;
-std::string waa_inputs_bounded(const std::string&canonical,const WaaArm&arm,std::string&candidate){
- unsigned budget=WAA_BUDGET_S;
+const long WAA_BUDGET_MS=MX5DR_WAA_BUDGET_S*1000L,WAA_RESERVE_MS=3000;
+std::string waa_inputs_bounded(const std::string&canonical,const WaaArm&arm,const std::string&bt,std::string&candidate){
+ long budget=WAA_BUDGET_MS;
 #ifdef MX5DR_GUARD_TESTING
- const char*b=getenv("MX5DR_GUARD_WAA_BUDGET");if(b&&atoi(b)>0&&atoi(b)<=30)budget=unsigned(atoi(b));
+ const char*b=getenv("MX5DR_GUARD_WAA_BUDGET");if(b&&atoi(b)>0&&atoi(b)<=30)budget=atoi(b)*1000L;
 #endif
- unsigned left=alarm(0);alarm(left);
- if(left<=WAA_RESERVE_S)return "no_time";
- if(budget>left-WAA_RESERVE_S)budget=left-WAA_RESERVE_S;
+ long left=long(run_deadline_s)*1000-run_elapsed_ms(run_t0)-WAA_RESERVE_MS;
+ if(left<=0)return "no_time";
+ if(budget>left)budget=left;
  int p[2];if(pipe(p))return "inputs_unavailable";
- fflush(stdout);
- pid_t pid=fork();
+ fflush(stdout);fflush(stderr);
+ pid_t pid=fail_point("waa-fork")?-1:fork();
  if(pid<0){close(p[0]);close(p[1]);return "inputs_unavailable";}
  if(!pid){
-  close(p[0]);alarm(budget+1);signal(SIGPIPE,SIG_IGN);
+  close(p[0]);if(lock_fd>=0)close(lock_fd);
+  int nul=open("/dev/null",O_RDWR);
+  for(int f=0;f<3;f++){if(nul>=0)dup2(nul,f);else close(f);}
+  if(nul>2)close(nul);
+  int ng=trusted(prefix+"/data_persist/mx5-aa-dr/guard",true);
+  if(ng<0)_exit(3);
+  close(gd);gd=ng;
+  alarm(unsigned(budget/1000+2));signal(SIGPIPE,SIG_IGN);
   hang_point("waa");
-  std::string c,no=waa_inputs(canonical,&arm,c);
-  write_all(p[1],no.empty()?"0"+c:"1"+no);
-  _exit(0);
+  std::string c,no=waa_imu_files(bt);
+  if(no.empty()){hang_point("waa-state");no=waa_state_check();}
+  if(no.empty())no=waa_inputs(canonical,&arm,c);
+  if(fail_point("waa-truncate")&&no.empty())c.resize(c.size()/2);   // test: an incomplete answer, exit 0
+  _exit(write_all(p[1],no.empty()?"0"+c:"1"+no)&&!fail_point("waa-short-answer")?0:1);
  }
  close(p[1]);
- // times(): monotonic clock ticks from libc (clock_gettime needs librt here).
- struct tms tb;const long hz=sysconf(_SC_CLK_TCK)>0?sysconf(_SC_CLK_TCK):100;const clock_t t0=times(&tb);
- std::string got;bool eof=false;char buf[4096];
- while(!eof){
-  long ms=long(budget)*1000-long(times(&tb)-t0)*1000/hz;
+ struct tms tb;const clock_t t0=times(&tb);
+ std::string got;bool eof=false,bad=false;char buf[4096];
+ while(!eof&&!bad){
+  long ms=budget-run_elapsed_ms(t0);
   if(ms<=0)break;
   struct pollfd pf={p[0],POLLIN,0};int n=poll(&pf,1,int(ms));
-  if(n<0){if(errno==EINTR)continue;break;}
+  if(n<0){if(errno==EINTR)continue;bad=true;break;}
   if(!n)break;
   ssize_t r=read(p[0],buf,sizeof buf);
-  if(r<0){if(errno==EINTR)continue;break;}
-  if(!r)eof=true;else if(got.size()+size_t(r)>1024*1024+64)break;else got.append(buf,size_t(r));
+  if(r<0){if(errno==EINTR)continue;bad=true;break;}
+  if(!r)eof=true;else if(got.size()+size_t(r)>1024*1024+64)bad=true;else got.append(buf,size_t(r));
  }
  close(p[0]);
- if(!eof){kill(pid,SIGKILL);waitpid(pid,0,WNOHANG);return "inputs_timeout";}
  int status=0;
- if(waitpid(pid,&status,0)!=pid||!WIFEXITED(status)||WEXITSTATUS(status)||got.empty())return "inputs_failed";
- if(got[0]=='0'){candidate=got.substr(1);return "";}
- std::string no=got.substr(1);
- return got[0]=='1'&&!no.empty()&&no.size()<=40&&no.find_first_not_of("abcdefghijklmnopqrstuvwxyz_")==std::string::npos?no:"inputs_failed";
-}
-// Positive evidence only: the bt-off marker exists (a lookup error is no proof).
-bool base_entry_exists(const char*name){int bd=open_base();if(bd<0)return false;struct stat st;bool e=fstatat(bd,name,&st,AT_SYMLINK_NOFOLLOW)==0;close(bd);return e;}
-// The IMU decision `bt` permits wireless only as a definite off or not installed.
-std::string waa_imu_check(const std::string&bt){
- if(bt.compare(0,4,"yes:")==0)return "imu_on";
- if(bt!="no:not_installed"&&!(bt=="no:off"&&base_entry_exists("bt-off")))return "imu_not_off";
- if(waa_imu_veto||!absent("bt-fail")||logs_entry_present("bt-fail"))return "imu_failed";
+ bool reaped=eof&&reap(pid,&status,200);
+ if(!reaped){
+  if(kill(pid,SIGKILL)&&errno!=ESRCH){}
+  reap(pid,&status,200);  // a child stuck in kernel I/O may stay a zombie until it ends
+  return eof?"inputs_failed":"inputs_timeout";
+ }
+ if(bad||!WIFEXITED(status)||WEXITSTATUS(status)||got.empty())return "inputs_failed";
+ if(got[0]=='1'){
+  std::string no=got.substr(1);
+  return !no.empty()&&no.size()<=40&&no.find_first_not_of("abcdefghijklmnopqrstuvwxyz_")==std::string::npos?no:"inputs_failed";
+ }
+ std::string c=got.substr(1),want;char h[65];
+ mx5_sha256_bytes(c.data(),c.size(),h);
+ if(got[0]!='0'||arm.candidate!=h||!waa_transform(canonical,want)||want!=c)return "inputs_failed";
+ candidate.swap(c);
  return "";
 }
 // Persistent normal selection, canonical `content` and IMU decision `bt`
 // known: true when `content` now is the authorized wireless candidate (the
-// canonical bytes then move to `canonical`).
+// canonical bytes then move to `canonical`). Only in-memory checks here.
 bool waa_select(std::string&content,std::string&canonical,const std::string&boot,unsigned index,const std::string&bt){
  if(waa_state!=1||waa_same_boot)return false;
  std::string no,candidate;WaaArm arm;
  if(!waa_parse_arm(waa_request,arm))no="arm_invalid";
  else if(arm.boot==boot)no="installing_boot";
  else if(index!=3)no="wcp";
- else if(!(no=waa_imu_check(bt)).empty()){}
- else if(!(no=waa_state_check()).empty()){}
- else no=waa_inputs_bounded(content,arm,candidate);
+ else if(bt.compare(0,4,"yes:")==0)no="imu_on";
+ else if(bt!="no:off"&&bt!="no:not_installed")no="imu_not_off";
+ else if(waa_imu_veto)no="imu_failed";
+ else no=waa_inputs_bounded(content,arm,bt,candidate);
  if(!no.empty()){waa_finish(false,no);return false;}
  canonical.swap(content);content.swap(candidate);
  return true;
@@ -844,9 +902,12 @@ std::string verify_reason(bool inputs,const std::string&expected){
 // pending, 1 revoked, 3 revocation unconfirmed.
 int waa_revoke(const char*stage){
  struct stat st;
- if(fstatat(gd,"waa-arm",&st,AT_SYMLINK_NOFOLLOW)&&errno==ENOENT)return 0;
- bool ok=(unlinkat(gd,"waa-arm",0)==0||(errno==EISDIR&&unlinkat(gd,"waa-arm",AT_REMOVEDIR)==0)||errno==ENOENT)&&sync_dir(gd,stage);
- return ok&&fstatat(gd,"waa-arm",&st,AT_SYMLINK_NOFOLLOW)&&errno==ENOENT?1:3;
+ // The directory barrier is checked also when the name is already gone (a
+ // rename or unlink of an earlier invocation may not be durable yet).
+ bool was=!(fstatat(gd,"waa-arm",&st,AT_SYMLINK_NOFOLLOW)&&errno==ENOENT);
+ bool ok=(!was||unlinkat(gd,"waa-arm",0)==0||(errno==EISDIR&&unlinkat(gd,"waa-arm",AT_REMOVEDIR)==0)||errno==ENOENT)&&sync_dir(gd,stage);
+ if(!ok||!fstatat(gd,"waa-arm",&st,AT_SYMLINK_NOFOLLOW)||errno!=ENOENT)return 3;
+ return was?1:0;
 }
 // The daemon's cooperative stop request from an earlier trial (any type, an
 // empty directory included), retired only by an explicit new authorization;
@@ -866,14 +927,18 @@ bool waa_active_this_boot(const std::string&boot){
 // `waa-arm`: an explicit, separate installer action only. Prints exactly one
 // waa_arm=<ok|reason> line; an authorization whose acknowledgement cannot be
 // delivered is revoked again (rc 3 when even that is unconfirmed).
-int waa_arm(const std::string&expected){
+// A request that was already claimed once (waa-consumed exists) is the record
+// of an earlier decision: another authorization needs `waa-arm new`, the
+// operator's explicit new decision, so a retried press never re-arms.
+int waa_arm(const std::string&expected,bool fresh){
  signal(SIGPIPE,SIG_IGN);
- std::string code=verify_reason(true,expected),last,id,tmpl,candidate,no;WaaArm a;
- size_t n=0;bool stop=false;
- if(code!="ok")no="product:"+code;
- else if(!absent("waa-arm"))no="pending";
+ std::string code,last,id,tmpl,candidate,no;WaaArm a;
+ size_t n=0;bool stop=false;struct stat st;
+ if(!absent("waa-arm"))no="pending";
  else if(!last_boot_record(last)||!boot_id(id))no="boot_id_invalid";
  else if(waa_active_this_boot(id.substr(0,36)))no="active_this_boot";
+ else if(!fresh&&!(fstatat(gd,"waa-consumed",&st,AT_SYMLINK_NOFOLLOW)&&errno==ENOENT))no="previous_grant";
+ else if((code=verify_reason(true,expected))!="ok")no="product:"+code;
  else if(!read_file(prefix+names[3],tmpl,1024*1024))no="template_unreadable";
  else if((n=bt_count(tmpl))>1||(n==1&&!base_entry_exists("bt-off")))no="imu_on";
  else if(!absent("bt-fail")||logs_entry_present("bt-fail"))no="imu_failed";
@@ -892,7 +957,7 @@ int waa_arm(const std::string&expected){
 int waa_cancel(){
  signal(SIGPIPE,SIG_IGN);
  int r=waa_revoke("waa-cancel");
- printf("waa_cancel=%s\n",r==0?"absent":r==1?"revoked":"unconfirmed");fflush(stdout);
+ if(printf("waa_cancel=%s\n",r==0?"absent":r==1?"revoked":"unconfirmed")<0||fflush(stdout))return 3;
  return r==3?3:0;
 }
 std::string reason_text(const std::string&code){
@@ -1001,6 +1066,7 @@ int run(int argc,char**argv){
  const char*a=getenv("MX5DR_GUARD_ALARM");if(a&&atoi(a)>0&&atoi(a)<=60)deadline=unsigned(atoi(a));
 #endif
  signal(SIGALRM,SIG_DFL);alarm(deadline);
+ {struct tms tb;run_t0=times(&tb);run_deadline_s=deadline;}
  if(geteuid()!=expected_owner()||argc<2)return 2;
 #ifdef MX5DR_GUARD_TESTING
  const char*p=getenv("MX5DR_GUARD_ROOT");if(!p||p[0]!='/'||!p[1])return 2;prefix=p;struct stat marker;if(lstat((prefix+"/.mx5dr-fixture").c_str(),&marker)||!S_ISREG(marker.st_mode))return 2;
@@ -1029,6 +1095,7 @@ int run(int argc,char**argv){
   return no.empty()?0:1;
  }
  int lock=openat(gd,"lock",O_RDWR|O_CREAT|O_NOFOLLOW|O_CLOEXEC,0600);if(lock<0||!safe_stat(lock,false))return 2;
+ lock_fd=lock;
  // `confirm` runs in the background and may meet a parked menu action, and a
  // menu's `waa-cancel` may meet the background confirm: retry.
  bool confirm=!strcmp(argv[1],"confirm"),cancel=!strcmp(argv[1],"waa-cancel");
@@ -1055,7 +1122,7 @@ int run(int argc,char**argv){
   return 2;
  }
  if(!strcmp(argv[1],"enable"))return argc==2?enable_persistent(expected):2;
- if(!strcmp(argv[1],"waa-arm"))return argc==2?waa_arm(expected):2;
+ if(!strcmp(argv[1],"waa-arm"))return argc==2||(argc==3&&!strcmp(argv[2],"new"))?waa_arm(expected,argc==3):2;
  if(strcmp(argv[1],"select")||argc!=3)return 2;
  unsigned index;if(!strcmp(argv[2],"/jci/sm/sm.conf"))index=3;else if(!strcmp(argv[2],"/jci/sm/sm_WCP.conf"))index=5;else return 2;
  // An installed persistent manifest selects the product policy; otherwise one-boot.

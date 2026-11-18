@@ -706,6 +706,120 @@ class WithGuard(unittest.TestCase):
             self.assertEqual((r.returncode, [l for l in r.stdout.splitlines() if l.startswith('waa_arm_result=')]),
                              (3, ['waa_arm_result=uncertain']), r.stderr)
 
+    def arm_with(self, guard=None, *args, **kw):
+        env = dict(self.env, MX5DR_FIXTURE_GUARD=str(guard)) if guard is not None else self.env
+        return subprocess.run(['sh', str(self.bundle / 'waa_arm.sh')] + list(args), env=env, text=True,
+                              stdin=subprocess.DEVNULL, **({'capture_output': True} if not kw else kw))
+
+    def test_cancel_without_a_guard_is_never_off(self):
+        """codex18: off needs the guard's checked cancel, also with no guard."""
+        self.menu1()
+        r = self.arm_with('', '--cancel')
+        self.assertEqual(self.outcome(r), (3, 'waa_arm_result=uncertain'), r.stderr)
+
+    def test_garbled_arm_reply_is_withdrawn(self):
+        """codex18: a reply with an extra equals-field is not 'ok': withdrawn."""
+        self.menu1()
+        garbled = Path(self.root.parent) / 'garbled-guard'
+        garbled.write_text('#!/bin/sh\n# waa_cancel= (a current guard)\nif [ "$1" = waa-arm ]; then\n'
+                           '"%s" "$@" >/dev/null && echo waa_arm=ok=damaged; else exec "%s" "$@"; fi\n' % (self.guard, self.guard))
+        garbled.chmod(0o755)
+        r = self.arm_with(garbled)
+        self.assertEqual(self.outcome(r), (1, 'waa_arm_result=off reason=arm_unconfirmed'), r.stderr)
+        self.assertFalse((self.base / 'guard/waa-arm').exists())
+
+    def test_output_failure_withdraws_only_a_new_grant(self):
+        """codex18: the wrapper sees its own result write fail. A grant made by
+        this press is withdrawn before the locks go; an already pending one
+        (confirmed by an earlier press) never is."""
+        self.menu1()
+        with open('/dev/full', 'w') as full:
+            r = self.arm_with(None, stdout=full, stderr=subprocess.PIPE)
+        self.assertEqual(r.returncode, 3, r.stderr)
+        self.assertFalse((self.base / 'guard/waa-arm').exists())
+        self.assertNotIn('cancellation unconfirmed', r.stderr)
+        self.assertFalse((self.root / 'data_persist/.mx5dr-install-lock').exists())
+        self.assertEqual(self.outcome(self.arm_with()), (0, 'waa_arm_result=armed'))
+        grant = (self.base / 'guard/waa-arm').read_bytes()
+        with open('/dev/full', 'w') as full:
+            r = self.arm_with(None, stdout=full, stderr=subprocess.PIPE)
+        self.assertEqual(r.returncode, 3, r.stderr)
+        self.assertEqual((self.base / 'guard/waa-arm').read_bytes(), grant)
+
+    def test_guard_without_execute_permission_can_be_repaired_by_menu_1(self):
+        """A regular guard file without the execute bit cannot select or hold
+        the guard lock: menu 1 withdraws beside it and replaces it; menu 4 on
+        a prepared install without a grant completes."""
+        self.menu1()
+        self.boot(1)
+        self.assertEqual(self.arm_with().returncode, 0)
+        inert = Path(self.root.parent) / 'inert-guard'
+        shutil.copy2(self.guard, inert)
+        inert.chmod(0o644)
+        self.assertEqual(self.outcome(self.arm_with(inert, '--cancel')), (3, 'waa_arm_result=uncertain'))
+        with patch.dict(os.environ, {'MX5DR_FIXTURE_GUARD': str(inert)}):
+            self.i.fx.run_script('install.sh', '--mode=BETA')
+            self.assertFalse((self.base / 'guard/waa-arm').exists())
+            self.i.fx.run_script('uninstall.sh')
+        self.assertFalse((self.base / 'guard/persist').exists())
+        self.assertEqual(self.i.fx.autostart.read_bytes(), self.i.fx.original_autostart)
+
+    def base_stick(self):
+        base = Path(self.root.parent) / 'base-stick'
+        shutil.copytree(self.bundle, base)
+        shutil.rmtree(base / 'waa')
+        for name in ('waa_arm.sh', 'start_waa.sh', 'stop_waa.sh', 'waa_export.sh', 'waa_space.sh'):
+            (base / name).unlink(missing_ok=True)
+        self.assertTrue((base / 'waa-recovery.sha256').is_file())
+        return base
+
+    def test_installed_stop_helper_must_match_the_stick_pin(self):
+        """codex18: a base stick runs only the installed stop helper whose bytes
+        its pin names, owned and not writable by others; anything else defers
+        menu 4 with nothing changed and names the stick that is needed."""
+        self.menu1()
+        base = self.base_stick()
+        tools = self.base / 'tools'
+        helper = tools / 'stop_waa.sh'
+        good = helper.read_bytes()
+        held = Path(self.root.parent) / 'held-stop_waa.sh'
+        run = lambda: subprocess.run(['sh', str(base / 'uninstall.sh')], env=self.env, capture_output=True,
+                                     text=True, stdin=subprocess.DEVNULL)
+
+        def writable():
+            helper.chmod(0o664)
+
+        def tools_writable():
+            tools.chmod(0o777)
+
+        def symlink():
+            helper.rename(held)
+            helper.symlink_to(held)
+
+        def other_bytes():
+            helper.write_bytes(good + b'\n# another release\n')
+
+        def missing():
+            helper.unlink()
+
+        for fault in (writable, tools_writable, symlink, other_bytes, missing):
+            fault()
+            before = tree(self.base), tree(self.root / 'jci'), tree(self.root / 'usr')
+            r = run()
+            self.assertNotEqual(r.returncode, 0, fault.__name__)
+            self.assertIn('Use the matching wireless trial USB stick', r.stderr, fault.__name__)
+            self.assertEqual((tree(self.base), tree(self.root / 'jci'), tree(self.root / 'usr')), before, fault.__name__)
+            tools.chmod(0o755)
+            if helper.is_symlink() or helper.exists():
+                helper.unlink()
+            held.unlink(missing_ok=True)
+            helper.write_bytes(good)
+            helper.chmod(0o644)
+        r = run()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(r.stdout.count('waa_stop='), 1)
+        self.assertFalse((self.base / 'guard/persist').exists())
+
     def wireless_boot(self):
         self.menu1()
         self.boot(1)
@@ -726,6 +840,32 @@ class WithGuard(unittest.TestCase):
         self.boot(3)
         with patch.dict(os.environ, {'MX5DR_FIXTURE_GUARD': str(self.guard)}):
             self.i.fx.run_script('install.sh', '--mode=OFF')
+
+    def test_damaged_positive_receipt_is_unknown(self):
+        """codex18: a malformed receipt (bad stored boot UUID, wrong shape) is
+        unknown even with a readable kernel boot id of another boot: OFF and
+        BETA replacement and a changed registration are refused."""
+        self.wireless_boot()
+        self.boot(3)
+        receipt = self.base / 'guard/waa-last'
+        good = receipt.read_text()
+        tools = self.base / 'tools/rebaseline.sh'
+        register = lambda: subprocess.run(['sh', str(tools)], env=self.env, capture_output=True, text=True,
+                                          stdin=subprocess.DEVNULL).stdout.splitlines()[-1]
+        self.assertEqual(register(), 'result=done')          # unchanged registration may proceed
+        self.i.fx.sm.write_text(self.i.fx.sm.read_text() + '<!-- other tool -->\n')
+        for damaged in (good.replace('boot_id=', 'boot_id=X'), good + 'extra=1\n'):
+            receipt.write_text(damaged)
+            for mode in ('OFF', 'BETA'):
+                with patch.dict(os.environ, {'MX5DR_FIXTURE_GUARD': str(self.guard)}):
+                    r = self.i.fx.run_script('install.sh', '--mode=' + mode, ok=False)
+                self.assertIn('Cannot tell whether wireless AA runs in this boot', r.stderr)
+                for p in ('waa/BdsConfiguration.xml', 'waa/waa-daemon', 'guard/normal.waa.trial'):
+                    self.assertTrue((self.base / p).exists(), (mode, p))
+            self.assertEqual(register(), 'result=precheck_failed:waa_active')
+            self.assertTrue((self.base / 'guard/normal.waa.trial').exists())
+        receipt.write_text(good)
+        self.assertEqual(register(), 'result=done')
 
     def test_changed_rebaseline_waits_for_a_new_boot(self):
         self.wireless_boot()

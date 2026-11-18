@@ -152,6 +152,70 @@ class WirelessEvidence(unittest.TestCase):
         self.assertFalse(f.base.exists())
         self.assertTrue((f.root / 'data_persist/oem-aa-mod/libpatch.conf').is_file())
 
+    def base_stick(self, stick, base):
+        """codex18: a base stick carries the recovery pins, not the wireless
+        helpers; the wireless-prepared install has them in tools (0644)."""
+        self.assertTrue((stick / 'waa-recovery.sha256').is_file())
+        for name in ('stop_waa.sh', 'waa_export.sh'):
+            (stick / name).rename(base / 'tools' / name)
+            (base / 'tools' / name).chmod(0o644)
+        for d in (base, base / 'tools'):
+            d.chmod(0o755)
+
+    def test_base_stick_save_logs_uses_the_pinned_installed_helpers(self):
+        f = self.fixture(test_debug_export.DebugExportTests)
+        self.base_stick(f.fixture.bundle, f.base)
+        state = f.base.parent / 'waa'
+        state.mkdir(mode=0o700)
+        (state / 'daemon.log').write_text('evidence\n')
+        r = f.run_export()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn('wireless_export=verified', r.stdout)
+        self.assertTrue((state / 'export.verified').exists())
+        # A daemon holding its lock: timeout, partial only, no verified receipt.
+        (state / 'export.verified').unlink()
+        f.env['MX5DR_FIXTURE_STOP_WAIT'] = '0'
+        with (state / 'lock').open('w') as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            r = f.run_export()
+        self.assertNotEqual(r.returncode, 0)
+        self.assertFalse((state / 'export.verified').exists())
+        partial, = f.dest.glob('*.tar.partial')
+        with tarfile.open(partial) as tar:
+            self.assertIn(b'waa_stop=timeout', tar.extractfile(f.member(tar, 'wireless-stop.txt')).read())
+        # Installed helper of another revision: refused before any archive.
+        exporter = f.base / 'tools/waa_export.sh'
+        exporter.write_bytes(exporter.read_bytes() + b'\n# another release\n')
+        archives = set(f.dest.glob('*.tar*'))
+        r = f.run_export()
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn('Use the matching wireless trial USB stick', r.stderr)
+        self.assertEqual(set(f.dest.glob('*.tar*')), archives)
+        self.assertFalse((state / 'export.verified').exists())
+
+    def test_base_stick_purge_resolves_the_pinned_verifier(self):
+        f = self.fixture(test_purge.PurgeTests)
+        f.install_and_uninstall('--mode=SHADOW')
+        (f.base / 'tools').mkdir(exist_ok=True)
+        self.base_stick(f.usb, f.base)
+        state = f.base.parent / 'waa'
+        state.mkdir(mode=0o700)
+        (state / 'daemon.log').write_bytes(b'capture')
+        r = subprocess.run(['sh', f.usb / 'export_logs.sh', f.usb], env=f.env, capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        exporter = f.base / 'tools/waa_export.sh'
+        good = exporter.read_bytes()
+        exporter.write_bytes(good + b'\n# another release\n')
+        r = f.purge()
+        self.assertNotEqual(r.returncode, 0, r.stdout)
+        self.assertIn('matching wireless trial USB stick', r.stdout + r.stderr)
+        self.assertEqual((state / 'daemon.log').read_bytes(), b'capture')
+        exporter.write_bytes(good)
+        r = f.purge()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertFalse(state.exists())
+        self.assertFalse(f.base.exists())
+
     def test_purge_requires_export_for_private_sibling(self):
         f = self.fixture(test_purge.PurgeTests)
         f.install_and_uninstall('--mode=SHADOW')

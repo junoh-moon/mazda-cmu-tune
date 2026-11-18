@@ -745,18 +745,23 @@ waa_guard_exec() {
 # verified absent). With a current guard every other outcome (lock busy,
 # barrier failed, answer lost) is unresolved: the menu action stops and the
 # operator retries. Only without a guard, or with a guard positively
-# identified as older than waa (no waa-cancel), an unlink and a global sync.
+# identified as older than waa (no waa-cancel), or one that cannot be
+# executed, an unlink and a global sync.
 # Returns 1 when the authorization may still exist.
 # What the installed guard can do: current (it has waa-cancel), legacy (read
-# fine, no waa-cancel: older than waa), none (no guard file at all), unknown
-# (not an executable regular file, or its bytes could not be read).
+# fine, no waa-cancel: older than waa), none (no guard file at all), inert
+# (a regular file without execute permission), unknown (not a regular file,
+# or its bytes could not be read).
 waa_guard_kind() {
     waa_guard=$BASE/guard/mx5dr-guard
     if [ -n "$ROOT" ]; then waa_guard=${MX5DR_FIXTURE_GUARD:-}; fi
     waa_kind=none
     if [ -z "$waa_guard" ] || { [ ! -e "$waa_guard" ] && [ ! -L "$waa_guard" ]; }; then waa_guard=''; return 0; fi
     waa_kind=unknown
-    [ -f "$waa_guard" ] && [ ! -L "$waa_guard" ] && [ -x "$waa_guard" ] || return 0
+    [ -f "$waa_guard" ] && [ ! -L "$waa_guard" ] || return 0
+    # A regular guard file nobody can execute (mode lost) cannot select or
+    # hold the guard lock: the menus withdraw beside it, menu 1 replaces it.
+    if [ ! -x "$waa_guard" ]; then waa_kind=inert; return 0; fi
     if grep -q 'waa_cancel=' "$waa_guard" 2>/dev/null; then waa_kind=current
     elif [ "$?" = 1 ]; then waa_kind=legacy; fi
 }

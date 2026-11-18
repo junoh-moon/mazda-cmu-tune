@@ -321,3 +321,52 @@ Round 4 additions (codex17 `codex17/REVIEW_HOOKS.md`, Part 3 and H3/H4):
   install and a wireless stick no longer stops twice. A timeout says removal was deferred and the
   installed product and its policy are kept. Test: `test_base_stick_menu_4_on_a_wireless_install`
   (no daemon; held daemon lock: deferred, aa-dr root and OEM files byte-identical).
+
+## Round 18 cross-review (Codex changes eb278a8..adc4de6, `codex18/RECHECK_R4.md`)
+
+Reviewed as the owner of the unit-2 guarantees. Verdicts:
+- `waa_arm.sh`: sound. The guard calls, final acknowledgement and any withdrawal run before
+  `cleanup`, so inside the menu lock; every guard call there is bounded (the guard takes its lock with
+  `LOCK_NB`, at most five one-second retries for `waa-cancel`). Each path prints exactly one result line:
+  the pre-load trap is replaced by common.sh's own before any output, then by `finish_arm`. The withdraw
+  after a detected write failure runs only for `armed` (a grant this press made); `already_pending` is
+  never withdrawn. The ambiguous-reply path (round 4 D) does withdraw whatever is pending, including a
+  grant an earlier press confirmed. A garbled reply cannot tell the two apart, so this is the safe
+  direction, and the final display (`off reason=arm_unconfirmed`) is true. Cancel with no guard visible
+  is now `uncertain`, not `off reason=no_guard`. That is strict but safe. Uninstall keeps the guard,
+  so in practice this case occurs only after menu 6 or on a CMU that was never set up; the touch screen
+  must not offer Cancel there.
+- `common.sh` receipt reader: sound. It has exactly the guard's `waa_parse_last` shape (six lines, a
+  `committed=no` record must have `trial=none`, a positive one `reason=ok` plus a trial path) and a valid
+  stored UUID; anything else is unknown and refuses replacement.
+- `common.sh` helper pin: sound, with an upgrade cost. A base-only menu 1 keeps the installed wireless
+  `stop_waa.sh`/`waa_export.sh` (they serve the earlier trial's private state). A later base stick
+  whose pin differs refuses menu 4, SAVE LOGS and menu 6 and asks for the matching wireless stick. The
+  pin guards against version skew: an old helper sourced with a newer stick's `common.sh` could
+  misreport a stop. With today's single release no skew exists. Recommendation for the release
+  process: the pin file keeps the digest of every shipped helper revision that is still compatible,
+  and the resolver accepts any listed digest. Not changed here.
+- `uninstall.sh`: sound. The order stop fence, then `waa_disarm`, then policy removal is unchanged;
+  the helper comes from `waa_stop_capture`.
+- `export_logs.sh` (not this unit's file): a lookup refusal leaves an empty `mx5dr-diagnostics-*`
+  staging directory on the USB stick. It contains no archive and no receipt. Cosmetic only.
+
+Change (common.sh, `waa_guard_kind`): a regular, non-symlink guard file without execute permission is
+now `inert`, not `unknown`. Such a file cannot run a selection or hold the guard lock (the
+stop helper's `waa_guard_exec` already treats it as absent), so the menus' disarm withdraws a grant
+beside it as for a legacy guard. Menu 1 replaces it; menu 4 completes when no grant is pending.
+Explicit Cancel still requires a current guard. An unreadable, symlinked or non-regular guard stays
+unknown. Residual: a guard process started before the mode changed. That requires a chmod during a
+running selection, which no normal path does.
+
+Tracked tests. Each failed against the 477f936 scripts (swapped in, then restored); the inert one also
+failed against adc4de6.
+In `test_waa_install.py`: `test_cancel_without_a_guard_is_never_off`,
+`test_garbled_arm_reply_is_withdrawn`, `test_output_failure_withdraws_only_a_new_grant` (/dev/full;
+its `already_pending` half is a guard against over-withdrawal and passes on both),
+`test_damaged_positive_receipt_is_unknown`, `test_installed_stop_helper_must_match_the_stick_pin`
+(writable helper, writable tools directory, symlink, other bytes, missing; then the pinned bytes),
+`test_guard_without_execute_permission_can_be_repaired_by_menu_1`.
+In `test_waa_capture.py`: `test_base_stick_save_logs_uses_the_pinned_installed_helpers` (no daemon:
+verified; held lock: timeout, partial only, no receipt; other bytes: refused, no archive),
+`test_base_stick_purge_resolves_the_pinned_verifier`.

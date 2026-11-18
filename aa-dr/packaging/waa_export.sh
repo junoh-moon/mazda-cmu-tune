@@ -56,9 +56,21 @@ waa_stage() {
     # A directory at state.bad or volatile.snap is itself a startup fault.
     file=$BASE/guard/waa-startup
     if [ -e "$file" ] || [ -L "$file" ]; then
-        [ ! -L "$BASE" ] && [ ! -L "$BASE/guard" ] && [ ! -L "$source_state" ] &&
-            [ -f "$file" ] && [ ! -L "$file" ] && [ "$(stat -c %s "$file")" -le 96 ] &&
-            waa_public_file "$file" && cp "$file" "$wireless/decision-startup.txt" || return 1
+        [ ! -L "$BASE" ] && [ ! -L "$BASE/guard" ] && [ -f "$file" ] &&
+            [ ! -L "$file" ] && [ "$(stat -c %s "$file")" -le 96 ] || return 1
+        if [ "$private_ok" != yes ] || ! waa_public_file "$file"; then
+            # Without a trusted credential comparison, emit only a constant
+            # stage in the partial archive. No input bytes reach the USB.
+            stage_name=$(awk '
+                NR==1 && /^boot=[0-9a-f-]+ launching$/ {s="launching"; next}
+                NR==2 && /^failed=storage_open errno=[0-9]+$/ {s="storage_open"; next}
+                NR==2 && /^failed=snapshot_start errno=[0-9]+$/ {s="snapshot_start"; next}
+                {exit 1}
+                END {if (!s) exit 1; print s}' "$file") &&
+                printf '%s\n' "$stage_name" > "$wireless/startup-stage.txt"
+            return 1
+        fi
+        cp "$file" "$wireless/decision-startup.txt" || return 1
     fi
     [ "$private_ok" = yes ] || return 1
     for member in prepare last consumed launch-refusal; do

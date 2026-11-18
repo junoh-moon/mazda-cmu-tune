@@ -90,6 +90,19 @@ class WirelessEvidence(unittest.TestCase):
         self.assertTrue((state / 'daemon.stop').exists())
         self.assertEqual((state / 'daemon.log').read_text(), 'still running\n')
 
+    def test_startup_reason_survives_unreadable_credentials(self):
+        f = self.fixture(test_debug_export.DebugExportTests)
+        state = f.base.parent / 'waa'
+        state.mkdir(mode=0o700)
+        (state / 'credentials').mkdir()
+        (f.base / 'guard/waa-startup').write_text(
+            'boot=a1234567-0123-4321-aaaa-bbbbbbbbbbbb launching\nfailed=snapshot_start errno=21\n')
+        self.assertNotEqual(f.run_export().returncode, 0)
+        partial, = f.dest.glob('*.partial')
+        with tarfile.open(partial) as tar:
+            self.assertEqual(tar.extractfile(f.member(tar, 'wireless/startup-stage.txt')).read(),
+                             b'snapshot_start\n')
+
     def test_final_archive_rename_failure_cannot_authorize_reclamation(self):
         f = self.fixture(test_debug_export.DebugExportTests)
         state = f.base.parent / 'waa'

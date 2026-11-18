@@ -1,0 +1,281 @@
+#!/bin/sh
+# Run "up" in a background job, with SSID and passphrase on two lines of stdin.
+set -u
+here=$(CDPATH='' cd "$(dirname "$0")" && pwd) || exit 1
+. "$here/lib.sh" || exit 1
+var=${WAA_VAR_RUN:-/var/run}
+s=${WAA_AP_RUN:-$var/waa-ap}
+sys=${WAA_WLAN_SYS:-/sys/class/net/wlan0}
+net=${WAA_PROC_NET:-/proc/net}
+
+die() { error "$*"; exit 1; }
+log() { printf 'waa-ap: %s\n' "$*" >&2; }
+uptime_s() { awk '{print $1}' /proc/uptime; }
+
+# 74.00.324A assigns NMS ID 100 to wlan0. The BLM getter reads plugin state.
+service_call() {
+    DBUS_SYSTEM_BUS_ADDRESS=unix:path=/tmp/dbus_service_socket dbus-send --system --print-reply --reply-timeout=1000 "$@"
+}
+
+blm_owner() {
+    reply=$(service_call --dest=org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus.GetNameOwner string:com.jci.blm_nms) || return 1
+    printf '%s\n' "$reply" | awk '$1=="string" && $2 ~ /^":[0-9]+[.][0-9]+"$/ {print $2; found=1} END {exit !found}'
+}
+
+idle_mode() {
+    reply=$(service_call --dest=com.jci.blm_nms /com/jci/blm_nms \
+        com.jci.blm_nms.WIFI_GetMode int32:100) || { error 'BLM mode query failed'; return 2; }
+    modes=$(printf '%s\n' "$reply" | awk '$1=="int32" {print $2}')
+    case $modes in
+        "0
+0") return 0;;
+        "0
+1"|"0
+2") error 'NMS is using wlan0'; return 1;;
+        *) error "indeterminate BLM mode (reply $modes)"; return 2;;
+    esac
+}
+
+have_addr() {
+    ips=$(ip -o -4 addr show dev wlan0) || return 2
+    printf '%s\n' "$ips" | awk -v cidr="$ap_ip/24" '$3=="inet" && $4==cidr {ok=1} END {exit !ok}'
+}
+
+# Each child has a private config argument. Verify its proc start time as well
+# before treating a saved PID as ours after an interruption.
+identity() {
+    [ -r "$s/$1.child" ] && read -r pid born < "$s/$1.child" || return 1
+    case $pid in ''|*[!0-9]*|0|1) return 1;; esac
+    [ "$(awk '{print $22}' "/proc/$pid/stat" 2>/dev/null)" = "$born" ] || return 1
+    tr '\000' '\n' 2>/dev/null < "/proc/$pid/cmdline" | has_line "$s/$1.conf"
+}
+
+dhcp_live() {
+    identity dhcp || return 1
+    inodes=$(awk '$2 ~ /:0043$/ {print $10}' "$net/udp") || return 1
+    for inode in $inodes; do
+        for fd in /proc/"$pid"/fd/*; do
+            [ "$(readlink "$fd" 2>/dev/null)" != "socket:[$inode]" ] || return 0
+        done
+    done
+    return 1
+}
+
+facts() {
+    bssid=unknown; actual_chan=unknown; freq=unknown; ip=unknown; dhcp=down
+    enabled=no
+    if identity hostapd; then
+        info=$(busybox timeout -t 2 -s KILL hostapd_cli -p "$s/control" -i wlan0 status) || info=
+        # Fields belong to the single BSS actually installed by hostapd.
+        while IFS= read -r field; do
+            case $field in
+                state=ENABLED) enabled=yes;;
+                bssid\[0\]=*) bssid=${field#*=};;
+                channel=*) actual_chan=${field#*=};;
+                freq=*) freq=${field#*=};;
+            esac
+        done <<STATUS
+$info
+STATUS
+    fi
+    have_addr && ip=$ap_ip
+    dhcp_live && dhcp=up
+    [ "$enabled" = yes ] && [ "$dhcp" = up ] && [ "$ip" = "$ap_ip" ] &&
+        [ "$actual_chan" = "$channel" ] && [ "$freq" = "$((2407+5*channel))" ] &&
+        printf '%s\n' "$bssid" | grep -Eiq '^[0-9a-f][02468ace](:[0-9a-f]{2}){5}$' &&
+        [ "$bssid" != 00:00:00:00:00:00 ] &&
+        dhcp_rule -C && tcp_rule -C
+}
+
+status() {
+    if [ -f "$s/request" ] && read -r channel port < "$s/request"; then
+        if facts && [ -f "$s/ready" ] && [ ! -f "$s/stop" ]; then ready=yes; else ready=no; fi
+    else
+        ready=no; bssid=unknown; actual_chan=unknown; freq=unknown; ip=unknown; dhcp=down
+    fi
+    printf 'ready=%s\nbssid=%s\nip=%s\nchannel=%s\nfrequency_mhz=%s\ndhcp=%s\n' \
+        "$ready" "$bssid" "$ip" "$actual_chan" "$freq" "$dhcp"
+    [ "$ready" = yes ]
+}
+
+stop_child() {
+    child=$1
+    if identity "$child"; then
+        kill -TERM "$pid" || { identity "$child" && return 1; }
+        for delay in 1 2 3; do identity "$child" || break; sleep 1; done
+        if identity "$child"; then
+            error "$child did not stop, keeping ownership record"; return 1
+        fi
+    fi
+    rm -f "$s/$child.child"
+}
+
+restore_link() {
+    kind=$(iw dev wlan0 info) && read -r flags < "$sys/flags" &&
+        read -r mac < "$sys/address" && read -r original < "$s/station.mac" || return 1
+    managed=no
+    if printf '%s\n' "$kind" | grep -Eq '^[[:space:]]*type managed$'; then managed=yes; fi
+    if [ "$managed" = yes ] && [ "$mac" = "$original" ] && [ "$((flags & 1))" = 1 ]; then return 0; fi
+    if pidof hostapd wpa_supplicant >/dev/null; then
+        log 'deferring link state to the new radio owner'; return 0
+    fi
+    if ! idle_mode; then
+        # A failed bus query provides no authority to change the link.
+        error 'cannot restore the idle station now, retry down'; return 1
+    fi
+    if [ "$managed" != yes ] || [ "$mac" != "$original" ]; then
+        ip link set wlan0 down || return 1
+        [ "$managed" = yes ] || iw dev wlan0 set type managed || return 1
+        [ "$mac" = "$original" ] || ip link set dev wlan0 address "$original" || return 1
+    fi
+    ip link set wlan0 up
+}
+
+cleanup() {
+    [ -f "$s/request" ] || return 0
+    read -r channel port < "$s/request" || return 1
+    rm -f "$s/ready" || return 1
+    clean_rc=0
+    remove_rules || clean_rc=1
+    stop_child dhcp || clean_rc=1
+    stop_child hostapd || clean_rc=1
+    if [ -f "$s/address.owned" ]; then
+        if have_addr; then
+            ip addr del "$ap_ip/24" dev wlan0 || { error 'removing session IPv4'; return 1; }
+        elif [ "$?" != 1 ]; then
+            error 'could not inspect session IPv4'; return 1
+        fi
+        restore_link || { error 'could not restore wlan0 station state'; clean_rc=1; }
+    fi
+    [ "$clean_rc" = 0 ] || return 1
+    rm -f "$s/station.mac" "$s/address.owned" "$s/hostapd.conf" "$s/dhcp.conf" "$s/leases" \
+        "$s/udhcpd.pid" "$s/stop" "$s/request" || return 1
+    log 'session resources released'
+}
+
+preflight() {
+    elapsed=0
+    while [ ! -f "$var/start_wifi_ready" ] || [ ! -f "$var/start_network_ready" ] || [ ! -f "${WAA_BLM_BOOT:-/tmp/blmnms_bootjdg}" ]; do
+        [ ! -f "$s/stop" ] || exit 0
+        [ "$elapsed" -lt 60 ] || die 'stock network or BLM restore still incomplete after 60 s'
+        sleep 1
+        elapsed=$((elapsed+1))
+    done
+    owner=$(blm_owner) || die 'cannot identify BLM owner'
+    idle_mode || exit 1
+    if pidof hostapd wpa_supplicant udhcpd >/dev/null; then die 'an AP, station or DHCP daemon already owns networking'; fi
+    flags=$(cat "$sys/flags") || die 'cannot read wlan0 flags'
+    [ "$((flags & 1))" = 1 ] || die 'wlan0 is down'
+    kind=$(iw dev wlan0 info) || die 'cannot read wlan0 type'
+    printf '%s\n' "$kind" | grep -Eq '^[[:space:]]*type managed$' || die 'wlan0 is not idle in managed mode'
+    ips=$(ip -o -4 addr show dev wlan0) || die 'cannot read wlan0 IPv4'
+    [ -z "$ips" ] || die 'wlan0 already has an IPv4 address'
+    for selector in root match; do
+        routes=$(ip -4 route show table all "$selector" "$subnet") || die 'cannot check subnet routes'
+        if printf '%s\n' "$routes" | grep -Ev '^($|default[[:space:]])' | grep -q .; then die "$subnet overlaps a route"; fi
+    done
+    rules=$(iptables -S) || die 'cannot inspect stock firewall'
+    printf '%s\n' "$rules" | has_line '-P INPUT DROP' || die 'expected stock INPUT policy'
+    if printf '%s\n' "$rules" | grep -q wcp_packets; then die 'wireless CarPlay firewall active'; fi
+}
+
+start_child() {
+    child=$1; shift
+    # The child holds the session lock through journaling. Even if the parent
+    # dies here, recovery sees a complete identity before it can obtain the lock.
+    sh -c 'p=$$; born=$(awk "{print \$22}" "/proc/$p/stat") || exit 1
+        printf "%s %s\n" "$p" "$born" > "$1.tmp" && mv "$1.tmp" "$1" || exit 1
+        shift; exec 9>&-; exec "$@"' sh "$s/$child.child" "$@" 8>&- >"$s/$child.log" 2>&1 &
+    started_pid=$!
+    for attempt in 1 2 3; do
+        [ ! -s "$s/$child.child" ] || return 0
+        kill -0 "$started_pid" 2>/dev/null || die "could not start $child, inspect $s/$child.log"
+        sleep 1
+    done
+    [ -s "$s/$child.child" ] || {
+        kill "$started_pid" 2>/dev/null || :
+        die "could not journal $child"
+    }
+
+}
+
+same_request() {
+    [ -f "$s/request" ] && [ "$(cat "$s/request")" = "$channel $port" ] || return 1
+    have_ssid=no; have_key=no
+    while IFS= read -r line; do
+        case $line in "ssid=$ssid") have_ssid=yes;; "wpa_passphrase=$key") have_key=yes;; esac
+    done < "$s/hostapd.conf"
+    [ "$have_ssid/$have_key" = yes/yes ]
+}
+
+action=${1:-}
+case $action in
+    up)
+        [ "$#" = 3 ] || die 'usage: ap.sh up CHANNEL PORT < two-line-credentials'
+        channel=$2; port=$3
+        IFS= read -r ssid && { IFS= read -r key || [ -n "$key" ]; } || die 'expected SSID and passphrase on stdin'
+        validate || exit 1;;
+    down|status) [ "$#" = 1 ] || die 'unexpected arguments';;
+    *) die 'usage: ap.sh up CHANNEL PORT | down | status';;
+esac
+if [ ! -d "$s" ]; then mkdir -m 700 "$s" 2>/dev/null || [ -d "$s" ] || die 'cannot create private run directory'; fi
+[ ! -L "$s" ] && [ "$(stat -c '%u:%a' "$s")" = "$(id -u):700" ] || die 'unsafe run directory owner or permissions'
+if [ "$action" = status ]; then
+    exec 9>"$s/session.lock"
+    if flock -n 9; then
+        printf 'ready=no\nbssid=unknown\nip=unknown\nchannel=unknown\nfrequency_mhz=unknown\ndhcp=down\n'
+        exit 1
+    fi
+    status; exit $?
+fi
+# Serialize admitting a worker and requesting stop. The second lock lasts
+# for the radio session, including cleanup. A crashed worker releases it.
+exec 8>"$s/control.lock" 9>"$s/session.lock"
+flock -n 8 || die 'another control request is in progress'
+if [ "$action" = down ]; then
+    if ! flock -n 9; then
+        touch "$s/stop" || die 'cannot signal supervisor'
+        for delay in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do sleep 1; flock -n 9 && break; done
+        flock -n 9 || die 'timed out waiting for supervisor'
+    fi
+    cleanup || die 'cleanup incomplete, retry down'
+    exit 0
+fi
+if ! flock -n 9; then
+    if same_request && [ ! -f "$s/stop" ]; then status || :; exit 0; fi
+    die 'a different or stopping AP session holds wlan0'
+fi
+requested_channel=$channel; requested_port=$port
+cleanup || die 'previous session needs cleanup'
+channel=$requested_channel; port=$requested_port
+printf '%s %s\n' "$channel" "$port" > "$s/request" || die 'cannot journal AP request'
+finish() { rc=$?; trap - EXIT; cleanup || { error 'cleanup incomplete, retry down'; rc=1; }; exit "$rc"; }
+trap finish EXIT
+trap 'touch "$s/stop"' HUP INT TERM
+write_configs || die 'cannot write private AP configuration'
+unset key
+: > "$s/leases" || die 'cannot create lease file'
+flock -u 8 || die 'cannot release control lock'
+preflight
+[ ! -f "$s/stop" ] || exit 0
+cat "$sys/address" > "$s/station.mac" || die 'cannot record the station MAC'
+touch "$s/address.owned" && ip addr add "$ap_ip/24" dev wlan0 || die 'cannot assign AP IPv4'
+add_rules || exit 1
+log "starting radio at uptime $(uptime_s)"
+start_child hostapd hostapd "$s/hostapd.conf"
+start_child dhcp udhcpd -f "$s/dhcp.conf"
+for attempt in 1 2 3 4 5 6 7 8; do
+    [ ! -f "$s/stop" ] || exit 0
+    if facts; then break; fi
+    sleep 1
+    identity hostapd && identity dhcp || die "daemon exited, inspect $s/hostapd.log and $s/dhcp.log"
+done
+[ "$(blm_owner)" = "$owner" ] && facts && idle_mode || die 'AP, DHCP socket, firewall or NMS ownership failed readiness check'
+touch "$s/ready" || die 'cannot mark AP ready'
+log "ready at uptime $(uptime_s), bssid=$bssid ip=$ip channel=$actual_chan"
+while [ ! -f "$s/stop" ]; do
+    sleep 2
+    [ ! -f "$s/stop" ] || break
+    [ "$(blm_owner)" = "$owner" ] || die 'BLM owner changed, releasing AP'
+    idle_mode && facts || die 'lost NMS idle state, AP, DHCP, address or firewall'
+done

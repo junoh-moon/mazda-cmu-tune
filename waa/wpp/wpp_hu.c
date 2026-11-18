@@ -146,30 +146,6 @@ static int queue_frame(struct wpp_hu *h, int n, uint16_t type)
 
 #define OUT_FREE(h) ((h)->out + (h)->out_len), (WPP_HU_OUT_CAP - (h)->out_len)
 
-static int send_version(struct wpp_hu *h)
-{
-    struct wpp_version_request m;
-    int32_t ch = h->ap_ready && h->freq_mhz ? h->freq_mhz : WPP_HU_DEFAULT_CHANNEL_MHZ;
-    int n;
-
-    memset(&m, 0, sizeof m);
-    m.major = WPP_HU_VERSION_MAJOR;
-    m.minor = WPP_HU_VERSION_MINOR;
-    m.channels[0] = ch;
-    m.n_channels = 1;
-    memcpy(m.hu_info, h->cfg.hu_info, sizeof m.hu_info);
-    n = wpp_encode_version_request(OUT_FREE(h), &m);
-    if (n < 0 && h->out_len == 0) { /* the optional HeadUnitInfo cannot fit any frame: drop it */
-        memset(m.hu_info, 0, sizeof m.hu_info);
-        n = wpp_encode_version_request(OUT_FREE(h), &m);
-    }
-    if (!queue_frame(h, n, WPP_VERSION_REQUEST))
-        return 0;
-    h->version_sent = 1;
-    push_ev(h, WPP_EV_VERSION_SENT, WPP_VERSION_REQUEST, 1, ch);
-    return 1;
-}
-
 static int send_start(struct wpp_hu *h)
 {
     struct wpp_start_request m;
@@ -181,6 +157,7 @@ static int send_start(struct wpp_hu *h)
     if (!queue_frame(h, wpp_encode_start_request(OUT_FREE(h), &m), WPP_START_REQUEST))
         return 0;
     h->start_sent = 1;
+    h->idle_reported = 0; /* a re-offer gets its own idle report */
     memcpy(h->adv_ip, h->ip, sizeof h->adv_ip);
     h->adv_port = h->port;
     h->start_ms = h->now_ms;
@@ -243,16 +220,11 @@ static int send_ping_response(struct wpp_hu *h)
 }
 
 /* Moves pending obligations into the output queue in a fixed order, stopping at the first one that
-   does not fit, so VersionRequest always precedes StartRequest. */
+   does not fit. */
 static void service(struct wpp_hu *h)
 {
     if (!h->connected || h->failed)
         return;
-    if (h->need_version) {
-        if (!send_version(h))
-            return;
-        h->need_version = 0;
-    }
     if (h->need_start && h->ap_ready) {
         if (!send_start(h))
             return;
@@ -293,9 +265,8 @@ void wpp_hu_out_consume(struct wpp_hu *h, size_t n)
 
 void wpp_hu_init(struct wpp_hu *h, const struct wpp_hu_config *cfg)
 {
+    (void)cfg;
     memset(h, 0, sizeof *h);
-    if (cfg)
-        h->cfg = *cfg;
     wpp_framer_reset(&h->framer);
 }
 
@@ -335,12 +306,12 @@ static void reset_session(struct wpp_hu *h)
 {
     h->connected = 0;
     h->failed = 0;
-    h->first_queued = h->version_sent = h->start_sent = h->rx_after_start = 0;
+    h->first_queued = h->start_sent = h->rx_after_start = 0;
     h->late_reported = h->idle_reported = 0;
     h->creds_sent = 0;
     h->adv_ip[0] = 0;
     h->adv_port = 0;
-    h->need_version = h->need_start = 0;
+    h->need_start = 0;
     h->info_pending = h->start_resp_pending = 0;
     h->ping_head = h->ping_n = 0;
     h->out_len = 0;
@@ -353,12 +324,19 @@ void wpp_hu_on_connect(struct wpp_hu *h, int64_t now_ms)
     h->connected = 1;
     h->connect_ms = h->start_ms = h->now_ms = now_ms;
     h->cnt.sessions++;
-    /* Spec §3.2: the first frame goes out at once. Legacy (phase 1): StartRequest, which needs the
-       AP. Phase 2: VersionRequest first, which is legal without the AP and so also covers a late AP. */
-    h->need_version = h->cfg.version17;
+    /* Spec §3.2: the first frame, a StartRequest, goes out at once; it needs the AP. */
     h->need_start = 1;
     if (!h->ap_ready)
         push_ev(h, WPP_EV_WAITING_FOR_AP, 0, 0, 0);
+    service(h);
+}
+
+void wpp_hu_restart_offer(struct wpp_hu *h, int64_t now_ms)
+{
+    if (!h->connected || h->failed)
+        return;
+    h->now_ms = now_ms;
+    h->need_start = 1; /* a flag: repeated offers before it is queued send one StartRequest */
     service(h);
 }
 
@@ -447,7 +425,7 @@ static void on_frame(struct wpp_hu *h, const struct wpp_frame *f)
             bad_payload(h, f->type);
         push_ev(h, WPP_EV_PHONE_STATUS, f->type, cs.has_status, cs.status);
         break;
-    case WPP_VERSION_RESPONSE: /* log; a failure status still continues (spec §3.2) */
+    case WPP_VERSION_RESPONSE: /* unexpected (we never send VersionRequest): logged with its status */
         if (wpp_decode_version_response(f->payload, f->len, &vr) < 0)
             bad_payload(h, f->type);
         push_ev(h, WPP_EV_PHONE_STATUS, f->type, vr.has_status, vr.status);
@@ -532,7 +510,6 @@ const char *wpp_hu_event_name(enum wpp_hu_event_type t)
 {
     switch (t) {
     case WPP_EV_WAITING_FOR_AP: return "WAITING_FOR_AP";
-    case WPP_EV_VERSION_SENT: return "VERSION_SENT";
     case WPP_EV_START_SENT: return "START_SENT";
     case WPP_EV_CREDENTIALS_SENT: return "CREDENTIALS_SENT";
     case WPP_EV_PHONE_STATUS: return "PHONE_STATUS";

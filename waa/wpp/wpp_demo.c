@@ -2,10 +2,11 @@
  * wpp_demo: runs one WPP head-unit session on a PTY slave and prints its events.
  * A test target and a manual tool, not the product daemon (no D-Bus, no AP bring-up).
  *
- * Usage: wpp_demo --pty PATH --ssid S --key K --bssid B --ip A --port N [--freq MHZ] [--version17]
- *                 [--ap-on-stdin] [--max-ms N]
+ * Usage: wpp_demo --pty PATH --ssid S --key K --bssid B --ip A --port N
+ *                 [--ap-on-stdin] [--offer-on-stdin] [--max-ms N]
  *   --ap-on-stdin: the AP counts as ready only when a line "ap-up" arrives on stdin (late-AP test;
  *                  the test harness decides when, so the test does not depend on scheduling)
+ *   --offer-on-stdin: a line "offer" on stdin calls wpp_hu_restart_offer (re-offer on an open link)
  *   --max-ms N:    give up after N ms (exit 3); default: run until the phone closes the link
  * The "connected" line carries t_mono_ms, the CLOCK_MONOTONIC time of the connection in ms.
  * Exit: 0 the phone closed the link, 1 usage/open error, 2 fatal protocol error, 3 --max-ms reached,
@@ -56,8 +57,10 @@ static void print_counters(const struct wpp_hu *h)
     fflush(stdout);
 }
 
-/* 1 when stdin delivered a line "ap-up" (read without blocking; the line is short). */
-static int ap_up_requested(void)
+/* Reads pending stdin without blocking and returns the commands seen in it (the lines are short). */
+#define CMD_AP_UP 1
+#define CMD_OFFER 2
+static int stdin_commands(void)
 {
     struct pollfd p = {0, POLLIN, 0};
     char buf[64];
@@ -69,7 +72,7 @@ static int ap_up_requested(void)
     if (n <= 0)
         return 0;
     buf[n] = 0;
-    return strstr(buf, "ap-up") != NULL;
+    return (strstr(buf, "ap-up") ? CMD_AP_UP : 0) | (strstr(buf, "offer") ? CMD_OFFER : 0);
 }
 
 static long num(const char *s, long lo, long hi)
@@ -89,23 +92,21 @@ static long num(const char *s, long lo, long hi)
 int main(int argc, char **argv)
 {
     static struct wpp_hu h;
-    struct wpp_hu_config cfg;
     struct wpp_ap ap;
     const char *pty = NULL;
     long max_ms = -1;
-    int i, fd, ap_on_stdin = 0, ap_set = 0, rc = 0;
+    int i, fd, ap_on_stdin = 0, offer_on_stdin = 0, ap_set = 0, rc = 0;
     enum wpp_pty_status st;
 
-    memset(&cfg, 0, sizeof cfg);
     memset(&ap, 0, sizeof ap);
     for (i = 1; i < argc; i++) {
         const char *a = argv[i], *v = i + 1 < argc ? argv[i + 1] : NULL;
-        if (!strcmp(a, "--version17")) {
-            cfg.version17 = 1;
-            continue;
-        }
         if (!strcmp(a, "--ap-on-stdin")) {
             ap_on_stdin = 1;
+            continue;
+        }
+        if (!strcmp(a, "--offer-on-stdin")) {
+            offer_on_stdin = 1;
             continue;
         }
         if (!v) {
@@ -125,8 +126,6 @@ int main(int argc, char **argv)
             ap.ip = v;
         else if (!strcmp(a, "--port"))
             ap.port = (uint16_t)num(v, 1, 65535);
-        else if (!strcmp(a, "--freq"))
-            ap.freq_mhz = (uint16_t)num(v, 0, 65535);
         else if (!strcmp(a, "--max-ms"))
             max_ms = num(v, 0, 3600000);
         else {
@@ -135,11 +134,11 @@ int main(int argc, char **argv)
         }
     }
     if (!pty) {
-        fprintf(stderr, "usage: wpp_demo --pty PATH --ssid S --key K --bssid B --ip A --port N [--freq MHZ] "
-                        "[--version17] [--ap-on-stdin] [--max-ms N]\n");
+        fprintf(stderr, "usage: wpp_demo --pty PATH --ssid S --key K --bssid B --ip A --port N "
+                        "[--ap-on-stdin] [--offer-on-stdin] [--max-ms N]\n");
         return 1;
     }
-    wpp_hu_init(&h, &cfg);
+    wpp_hu_init(&h, NULL);
     {
         /* validate the AP before opening anything */
         static struct wpp_hu probe;
@@ -160,8 +159,7 @@ int main(int argc, char **argv)
         ap_set = 1;
     }
     wpp_hu_on_connect(&h, t0);
-    printf("connected pty=%s version17=%d ap_on_stdin=%d t_mono_ms=%lld\n", pty, cfg.version17, ap_on_stdin,
-           (long long)t0);
+    printf("connected pty=%s ap_on_stdin=%d t_mono_ms=%lld\n", pty, ap_on_stdin, (long long)t0);
     fflush(stdout);
     for (;;) {
         int64_t now = wpp_now_ms(), wait = 1000;
@@ -170,14 +168,21 @@ int main(int argc, char **argv)
             rc = 3;
             break;
         }
-        if (!ap_set && ap_up_requested()) {
-            wpp_hu_set_ap(&h, &ap, now);
-            ap_set = 1;
-            printf("ap-up t=%lld\n", (long long)(now - t0));
-            continue;
-        }
-        if (!ap_set)
+        if ((!ap_set && ap_on_stdin) || offer_on_stdin) {
+            int cmd = stdin_commands();
+            if (!ap_set && (cmd & CMD_AP_UP)) {
+                wpp_hu_set_ap(&h, &ap, now);
+                ap_set = 1;
+                printf("ap-up t=%lld\n", (long long)(now - t0));
+            }
+            if (offer_on_stdin && (cmd & CMD_OFFER)) {
+                wpp_hu_restart_offer(&h, now);
+                printf("offer t=%lld\n", (long long)(now - t0));
+            }
+            if (cmd)
+                continue;
             wait = 20; /* look at stdin again soon */
+        }
         if (max_ms >= 0 && t0 + max_ms - now < wait)
             wait = t0 + max_ms - now;
         st = wpp_pty_step(fd, &h, (int)wait);

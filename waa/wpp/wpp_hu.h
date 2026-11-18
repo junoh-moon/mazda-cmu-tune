@@ -1,5 +1,7 @@
 /*
- * WPP head-unit session state machine (spec §3.2), as a pure object: no I/O, no clock, no allocation.
+ * WPP head-unit session state machine, legacy flow (spec revision 2, §3.2), as a pure object: no I/O,
+ * no clock, no allocation. No VersionRequest is ever sent: the phone answers -8 to a 2.4 GHz MHz
+ * channel list (spec rev 2 §4.3), and this radio is 2.4 GHz only.
  *
  * The caller feeds inputs (connect, bytes, ticks, AP state, disconnect) with a monotonic time in ms,
  * drains the bytes queued for the phone (wpp_hu_out_peek/consume) and polls events for its log.
@@ -21,16 +23,11 @@
    InfoRequest attempts (spec §3.1 step 3) and is restarting WPP. Reported once, link kept. */
 #define WPP_HU_HANDSHAKE_IDLE_MS (WPP_PHONE_INFO_RESPONSE_TIMEOUT_MS * WPP_PHONE_INFO_REQUEST_ATTEMPTS)
 
-/* VersionRequest values of phase 2 (spec §3.2, §3.4): 1.7 is the last version without pings. */
-#define WPP_HU_VERSION_MAJOR 1
-#define WPP_HU_VERSION_MINOR 7
-#define WPP_HU_DEFAULT_CHANNEL_MHZ 2437 /* spec §3.2 phase-2 example, used while the AP is not up */
-
 #ifndef WPP_HU_OUT_CAP
 #define WPP_HU_OUT_CAP 2048 /* bytes queued for the phone; obligations beyond it wait as flags */
 #endif
 /* Largest frame the head unit must be able to send: an InfoResponse with a 32-byte SSID, a 63-byte
-   key and a 17-byte BSSID (the VersionRequest falls back to no HeadUnitInfo when that is too big). */
+   key and a 17-byte BSSID. */
 #define WPP_HU_MAX_REQUIRED_FRAME (WPP_HDR_LEN + (2 + 32) + (2 + 63) + (2 + 17) + 2 + 2)
 #define WPP_HU_MAX_EVENTS 32
 #define WPP_HU_MAX_PINGS 8        /* unanswered pings kept while the output is full; oldest dropped */
@@ -43,19 +40,15 @@ struct wpp_ap {
     const char *bssid;  /* aa:bb:cc:dd:ee:ff, the real AP MAC; not all-zero, not broadcast */
     const char *ip;     /* AP interface IPv4, dotted quad */
     uint16_t port;      /* receiver TCP port, 1..65535 */
-    uint16_t freq_mhz;  /* AP channel frequency (only used in VersionRequest); 0 = unknown */
+    uint16_t freq_mhz;  /* AP channel frequency, informational only (never sent); 0 = unknown */
 };
 
-struct wpp_hu_config {
-    int version17; /* 1 = send VersionRequest 1.7 + channel list before StartRequest (phase 2) */
-    /* HeadUnitInfo strings (fields 1..8, spec §2.2) for the VersionRequest; NULL = omit. The
-       pointers must stay valid for the lifetime of the object. */
-    const char *hu_info[WPP_HU_INFO_FIELDS];
-};
+/* No options remain (the versioned handshake was removed, see README "Review decisions (round 2)");
+   the type stays declared so wpp_hu_init(h, NULL) keeps compiling. Pass NULL. */
+struct wpp_hu_config;
 
 enum wpp_hu_event_type {
-    WPP_EV_WAITING_FOR_AP = 1, /* connected, AP not ready, nothing legal to send yet (legacy) */
-    WPP_EV_VERSION_SENT,       /* VersionRequest queued; value = channel MHz */
+    WPP_EV_WAITING_FOR_AP = 1, /* connected, AP not ready, nothing legal to send yet */
     WPP_EV_START_SENT,         /* StartRequest queued */
     WPP_EV_CREDENTIALS_SENT,   /* InfoResponse queued; value = how many this session */
     WPP_EV_PHONE_STATUS,       /* msg_type 5/6/7; value = status, has_value = field present */
@@ -63,7 +56,11 @@ enum wpp_hu_event_type {
                                      value = the status it carries (0 or -6) */
     WPP_EV_PROTOCOL_ERROR,     /* value = enum wpp_hu_error; fatal ones end the session */
     WPP_EV_UNKNOWN_MESSAGE,    /* msg_type outside 1..9, ignored */
-    WPP_EV_FIRST_FRAME_LATE,   /* nothing queued 12 s after connect: the phone is restarting WPP */
+    /* Nothing QUEUED 12 s after on_connect. This measures local queueing only, not delivery: the
+       phone cancels its 12 s timer only when a complete frame of a known type reaches its
+       dispatcher (spec rev 2 D4), so PTY/relay latency and the time before on_connect are not
+       seen here. The caller logs when the bytes are actually written. */
+    WPP_EV_FIRST_FRAME_LATE,
     WPP_EV_IDLE_TIMEOUT,       /* WPP_HU_HANDSHAKE_IDLE_MS of silence after our StartRequest */
     WPP_EV_DISCONNECTED
 };
@@ -91,7 +88,6 @@ struct wpp_hu_counters {
 };
 
 struct wpp_hu {
-    struct wpp_hu_config cfg;
     /* AP */
     int ap_ready;
     char ssid[33], key[64], bssid[18], ip[16];
@@ -100,13 +96,13 @@ struct wpp_hu {
     int connected, failed;
     int64_t now_ms; /* latest time given by the caller */
     int64_t connect_ms, start_ms;
-    int first_queued, version_sent, start_sent, rx_after_start;
+    int first_queued, start_sent, rx_after_start;
     int late_reported, idle_reported;
     unsigned creds_sent;
     char adv_ip[16];    /* endpoint advertised by this session's StartRequest */
     uint16_t adv_port;
     /* obligations not yet queued (output full or AP not ready) */
-    int need_version, need_start;
+    int need_start;
     unsigned info_pending, start_resp_pending;
     int64_t pings[WPP_HU_MAX_PINGS];
     unsigned char ping_has_ts[WPP_HU_MAX_PINGS];
@@ -119,7 +115,7 @@ struct wpp_hu {
     struct wpp_hu_counters cnt;
 };
 
-void wpp_hu_init(struct wpp_hu *h, const struct wpp_hu_config *cfg); /* cfg NULL = defaults (legacy) */
+void wpp_hu_init(struct wpp_hu *h, const struct wpp_hu_config *cfg); /* cfg: pass NULL */
 /* AP ready (0) or invalid (-1, AP unchanged). The strings may point anywhere, including into *h.
    A changed ip/port after this session's StartRequest is advertised again in a new StartRequest. */
 int wpp_hu_set_ap(struct wpp_hu *h, const struct wpp_ap *ap, int64_t now_ms);
@@ -128,6 +124,12 @@ void wpp_hu_on_connect(struct wpp_hu *h, int64_t now_ms);
 void wpp_hu_on_bytes(struct wpp_hu *h, const uint8_t *buf, size_t len, int64_t now_ms);
 void wpp_hu_on_tick(struct wpp_hu *h, int64_t now_ms);
 void wpp_hu_on_disconnect(struct wpp_hu *h);
+/* Re-offer projection on a link that stayed open (spec rev 2 §6, §9c: after the user left AA, a new
+   head-unit StartRequest is what offers it again; the caller decides when). Queues one fresh
+   StartRequest through the normal obligations (none extra if one is already pending; it waits for
+   set_ap if the AP is not ready) and restarts the handshake-idle timer when it is queued. No-op
+   when not connected or after a fatal error. */
+void wpp_hu_restart_offer(struct wpp_hu *h, int64_t now_ms);
 
 /* Output: bytes to write to the link, in order. Consume what was written. */
 size_t wpp_hu_out_peek(const struct wpp_hu *h, const uint8_t **p);

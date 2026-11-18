@@ -32,7 +32,7 @@ STARTUP_TIMEOUT = 20.0            # test harness only: process start (qemu) unti
 MAX_LEN = 1024
 
 AP = dict(ssid='MZD-AA', key='pa ss word~1', bssid='02:1a:11:0d:0a:03',
-          ip='192.168.53.1', port=5288, freq=2462)
+          ip='192.168.53.1', port=5288)
 
 # ---------------- codec (independent implementation) ----------------
 
@@ -191,6 +191,7 @@ class Link:
                 t = int.from_bytes(self.buf[2:4], 'big')
                 check(n <= MAX_LEN, 'head unit sent len %d > %d (the phone restarts WPP)' % (n, MAX_LEN))
                 check(t not in (10, 11), 'head unit sent type %d over RFCOMM (spec §2.1: never)' % t)
+                check(t != 4, 'head unit sent a VersionRequest (removed: the phone answers -8 to 2.4 GHz)')
                 if len(self.buf) >= 4 + n:
                     p = self.buf[4:4 + n]
                     self.buf = self.buf[4 + n:]
@@ -257,8 +258,17 @@ def first_frame(link, t_connect):
 
 
 def handshake(link, ap):
-    """The phone's answer to a StartRequest, in the Android 16 order: StartResponse then InfoRequest
-    in one write, a duplicate of both, then InfoRequest again as after the 3 s retry."""
+    """What the app does after a head-unit StartRequest in a cold legacy exchange (spec rev 2 §3.1,
+    D5): InfoRequest, then StartResponse{0}; no pings, no phone StartRequest. ConnectStatus follows
+    once the phone has joined the AP (sent by the caller)."""
+    link.send(frame(2))
+    check_info_response(link.expect(3, INFO_RESPONSE_TIMEOUT), ap)
+    link.send(frame(7, pb([(3, 0)])))
+
+
+def handshake_reordered(link, ap):
+    """Tolerance only: StartResponse before InfoRequest in one write (a field trace shows this order),
+    unknown fields, a duplicate of both, the InfoRequest byte by byte."""
     sresp = frame(7, pb([(3, 0), (9, 'future field'), (12, ('f32', 7))]))
     link.send(sresp + frame(2))
     check_info_response(link.expect(3, INFO_RESPONSE_TIMEOUT), ap)
@@ -283,40 +293,24 @@ def phone_start(link, ap, want_status):
         check(1 not in f and 2 not in f, 'StartResponse -6 must not carry ip/port')
 
 
-def scenario_legacy(link, t_connect, ap, ap_up):
+# ---- scenarios that model the app (Gearhead 17.9, spec rev 2) ----
+
+def scenario_legacy(link, t_connect, ap, ctl):
+    """Cold legacy exchange: StartRequest, InfoRequest, StartResponse, credentials, ConnectStatus."""
     t, p, dt = first_frame(link, t_connect)
-    check(t == 1, 'legacy mode: first frame must be StartRequest, got %d' % t)
+    check(t == 1, 'first frame must be StartRequest, got %d' % t)
     check_start_request(parse_pb(p), ap)
     handshake(link, ap)
-    ping(link, 0x0d0a1113)               # raw mode: CR, LF, DC1, DC3 inside the frame
-    ping(link, -5, bytewise=True)
-    link.send(frame(42, b'\x08\x01\x7d\x01\x02\x03\x04'))  # unknown type: ignored
-    link.send(frame(6, pb([(1, 0)])))                     # ConnectStatus: phone associated
-    phone_start(link, ap, 0)
-    link.quiet(0.2)
-    return dt, ['START_SENT', 'CREDENTIALS_SENT msg=InfoResponse(3) value=2', 'PHONE_STATUS msg=ConnectStatus(6) value=0',
-                'PHONE_STATUS msg=StartResponse(7) value=0', 'PHONE_REQUESTED_START msg=StartRequest(1) value=0',
-                'UNKNOWN_MESSAGE msg=?(42)', 'DISCONNECTED']
+    link.send(frame(6, pb([(1, 0)])))               # ConnectStatus: phone joined the AP
+    link.quiet(0.2)                                 # RFCOMM stays open; nothing more from the HU
+    return dt, ['START_SENT', 'CREDENTIALS_SENT msg=InfoResponse(3) value=1',
+                'PHONE_STATUS msg=StartResponse(7) value=0', 'PHONE_STATUS msg=ConnectStatus(6) value=0',
+                'DISCONNECTED']
 
 
-def scenario_version17(link, t_connect, ap, ap_up):
-    t, p, dt = first_frame(link, t_connect)
-    check(t == 4, 'version17 mode: first frame must be VersionRequest, got %d' % t)
-    f = parse_pb(p)
-    check(one(f, 1, 0) == 1 and one(f, 2, 0) == 7, 'version must be 1.7')
-    check([v for w, v in f.get(4, []) if w == 0] == [ap['freq']], 'channel list %r' % f.get(4))
-    # answer at once, as the phone does; works whether or not the HU waits for it before StartRequest
-    link.send(frame(5, pb([(1, 1), (2, 7), (3, 'R58M12345'), (4, 0), (6, [(1, 'id'), (2, 'life')]),
-                           (7, b'\x00tok')])))
-    check_start_request(link.expect(1, FIRST_MESSAGE_TIMEOUT), ap)
-    handshake(link, ap)
-    return dt, ['VERSION_SENT msg=VersionRequest(4) value=%d' % ap['freq'], 'START_SENT',
-                'PHONE_STATUS msg=VersionResponse(5) value=0', 'DISCONNECTED']
-
-
-def scenario_late_ap(link, t_connect, ap, ap_up):
-    link.quiet(0.3)                                 # legacy, AP down: nothing legal to send
-    ap_up()
+def scenario_late_ap(link, t_connect, ap, ctl):
+    link.quiet(0.3)                                 # AP down: nothing legal to send
+    ctl('ap-up')
     t, p, dt = first_frame(link, t_connect)
     check(t == 1, 'first frame must be StartRequest, got %d' % t)
     check_start_request(parse_pb(p), ap)
@@ -324,39 +318,87 @@ def scenario_late_ap(link, t_connect, ap, ap_up):
     return dt, ['WAITING_FOR_AP', 'START_SENT', 'DISCONNECTED']
 
 
-def scenario_late_ap_v17(link, t_connect, ap, ap_up):
-    t, p, dt = first_frame(link, t_connect)
-    check(t == 4, 'VersionRequest must go out while the AP is down, got %d' % t)
-    f = parse_pb(p)
-    check([v for w, v in f.get(4, []) if w == 0] == [2437], 'default channel while the AP is down: %r' % f.get(4))
-    phone_start(link, ap, -6)                       # phone-initiated start before the AP is up
-    link.quiet(0.1)                                 # no StartRequest while the AP is down
-    ap_up()
-    check_start_request(link.expect(1, FIRST_MESSAGE_TIMEOUT), ap)
-    phone_start(link, ap, 0)
+def scenario_reoffer(link, t_connect, ap, ctl):
+    """The session ended (user left AA) but RFCOMM stayed open; the head unit re-offers with a fresh
+    StartRequest and the phone answers again (spec rev 2 §6, §9c)."""
+    dt = scenario_legacy(link, t_connect, ap, ctl)[0]
+    ctl('offer')
+    check_start_request(link.expect(1, FIRST_MESSAGE_TIMEOUT, 'the re-offered StartRequest'), ap)
     handshake(link, ap)
-    return dt, ['WAITING_FOR_AP', 'PHONE_REQUESTED_START msg=StartRequest(1) value=-6', 'START_SENT',
-                'PHONE_REQUESTED_START msg=StartRequest(1) value=0', 'DISCONNECTED']
+    link.send(frame(6, pb([(1, 0)])))
+    link.quiet(0.2)
+    return dt, ['START_SENT', 'CREDENTIALS_SENT msg=InfoResponse(3) value=2', 'DISCONNECTED']
 
 
-def scenario_probe(link, t_connect, ap, ap_up):
+# ---- tolerance scenarios: behaviour the app does not show in a cold exchange; they only stress the HU ----
+
+def scenario_tolerate_reordered(link, t_connect, ap, ctl):
+    t, p, dt = first_frame(link, t_connect)
+    check_start_request(parse_pb(p), ap)
+    handshake_reordered(link, ap)
+    return dt, ['CREDENTIALS_SENT msg=InfoResponse(3) value=2', 'PHONE_STATUS msg=StartResponse(7) value=0']
+
+
+def scenario_tolerate_pings(link, t_connect, ap, ctl):
+    t, p, dt = first_frame(link, t_connect)
+    check_start_request(parse_pb(p), ap)
+    ping(link, 0x0d0a1113)                          # raw mode: CR, LF, DC1, DC3 inside the frame
+    handshake(link, ap)
+    ping(link, -5, bytewise=True)
+    return dt, ['CREDENTIALS_SENT msg=InfoResponse(3) value=1']
+
+
+def scenario_tolerate_phone_start(link, t_connect, ap, ctl):
+    t, p, dt = first_frame(link, t_connect)
+    check_start_request(parse_pb(p), ap)
+    handshake(link, ap)
+    link.send(frame(42, b'\x08\x01\x7d\x01\x02\x03\x04'))  # unknown type: ignored
+    phone_start(link, ap, 0)
+    return dt, ['PHONE_REQUESTED_START msg=StartRequest(1) value=0', 'UNKNOWN_MESSAGE msg=?(42)']
+
+
+def scenario_tolerate_phone_start_ap_down(link, t_connect, ap, ctl):
+    phone_start(link, ap, -6)                       # before the AP is up: -6, no ip/port
+    link.quiet(0.1)
+    ctl('ap-up')
+    t, p, dt = first_frame(link, t_connect)
+    check(t == 1, 'first frame after the AP must be StartRequest, got %d' % t)
+    handshake(link, ap)
+    return dt, ['WAITING_FOR_AP', 'PHONE_REQUESTED_START msg=StartRequest(1) value=-6', 'START_SENT']
+
+
+def scenario_tolerate_version_response(link, t_connect, ap, ctl):
+    t, p, dt = first_frame(link, t_connect)
+    check_start_request(parse_pb(p), ap)
+    # unsolicited VersionResponse -8 (as after a 2.4 GHz channel list): logged, link and flow kept
+    link.send(frame(5, pb([(1, 1), (2, 7), (3, 'R58M12345'), (4, -8), (6, [(1, 'id')])])))
+    handshake(link, ap)
+    return dt, ['PHONE_STATUS msg=VersionResponse(5) value=-8', 'CREDENTIALS_SENT msg=InfoResponse(3) value=1']
+
+
+def scenario_probe(link, t_connect, ap, ctl):
     return 0.0, ['DISCONNECTED']                    # connect and close at once, no data read or sent
 
 
-def scenario_oversize(link, t_connect, ap, ap_up):
+def scenario_oversize(link, t_connect, ap, ctl):
     first_frame(link, t_connect)
     link.send(b'\x04\x01\x00\x02')                  # len 1025
     link.wait_closed(3.0)                            # fatal: the head unit drops the link
     return 0.0, ['PROTOCOL_ERROR value=1', 'START_SENT']
 
 
+# name: (function, demo options, demo exit code, kind); kind 'app' = models the app, 'tolerance' = stress only
 SCENARIOS = {
-    'legacy': (scenario_legacy, [], 0),
-    'version17': (scenario_version17, ['--version17'], 0),
-    'late-ap': (scenario_late_ap, ['--ap-on-stdin'], 0),
-    'late-ap-v17': (scenario_late_ap_v17, ['--version17', '--ap-on-stdin'], 0),
-    'probe': (scenario_probe, [], 0),
-    'oversize': (scenario_oversize, [], 2),
+    'legacy': (scenario_legacy, [], 0, 'app'),
+    'late-ap': (scenario_late_ap, ['--ap-on-stdin'], 0, 'app'),
+    'reoffer': (scenario_reoffer, ['--offer-on-stdin'], 0, 'app'),
+    'probe': (scenario_probe, [], 0, 'app'),
+    'tolerate-reordered': (scenario_tolerate_reordered, [], 0, 'tolerance'),
+    'tolerate-pings': (scenario_tolerate_pings, [], 0, 'tolerance'),
+    'tolerate-phone-start': (scenario_tolerate_phone_start, [], 0, 'tolerance'),
+    'tolerate-phone-start-ap-down': (scenario_tolerate_phone_start_ap_down, ['--ap-on-stdin'], 0, 'tolerance'),
+    'tolerate-version-response': (scenario_tolerate_version_response, [], 0, 'tolerance'),
+    'oversize': (scenario_oversize, [], 2, 'tolerance'),
 }
 
 
@@ -377,16 +419,16 @@ def read_line(fd, timeout):
 
 
 def e2e(name, cmd):
-    fn, extra, want_rc = SCENARIOS[name]
+    fn, extra, want_rc, kind = SCENARIOS[name]
     ap = dict(AP)
     master, slave = os.openpty()  # left cooked on purpose: the demo must make it raw
     path = os.ttyname(slave)
     argv = cmd + ['--pty', path, '--ssid', ap['ssid'], '--key', ap['key'], '--bssid', ap['bssid'].upper(),
-                  '--ip', ap['ip'], '--port', str(ap['port']), '--freq', str(ap['freq']), '--max-ms', '30000'] + extra
+                  '--ip', ap['ip'], '--port', str(ap['port']), '--max-ms', '30000'] + extra
     proc = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
 
-    def ap_up():
-        proc.stdin.write(b'ap-up\n')
+    def ctl(cmd):
+        proc.stdin.write(cmd.encode() + b'\n')
         proc.stdin.flush()
 
     out = ''
@@ -399,7 +441,7 @@ def e2e(name, cmd):
         check(t_connect <= time.monotonic(), 'demo clock is not this clock')
         os.close(slave)
         slave = -1
-        dt, want = fn(Link(master), t_connect, ap, ap_up)
+        dt, want = fn(Link(master), t_connect, ap, ctl)
         os.close(master)  # the phone closes RFCOMM
         master = -1
         rest, _ = proc.communicate(timeout=STARTUP_TIMEOUT)
@@ -408,7 +450,7 @@ def e2e(name, cmd):
         for w in want:
             check(re.search(r'^event t=\d+ ' + re.escape(w) + r'(\s|$)', out, re.M), 'missing event line: %s' % w)
         check('FIRST_FRAME_LATE' not in out and 'IDLE_TIMEOUT' not in out, 'unexpected timeout event')
-        print('PASS e2e %s (first frame %.0f ms)' % (name, dt * 1000))
+        print('PASS e2e %s [%s] (first frame %.0f ms)' % (name, kind, dt * 1000))
         return 0
     except (Fail, ValueError, subprocess.TimeoutExpired) as e:
         print('FAIL e2e %s: %s' % (name, e))

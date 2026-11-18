@@ -3,8 +3,9 @@
 WPP is the small protobuf handshake that a phone and a head unit run over Bluetooth RFCOMM
 before wireless Android Auto starts. The head unit sends the Wi-Fi details, and the phone joins
 the AP and opens TCP to the receiver. This folder holds the CMU side of that handshake. The
-specification is `private/research/wireless-aa-20261118/phone/WPP_SPEC.md` (cited below as §N).
-The spec was derived from Gearhead 17.9.
+specification is `private/research/wireless-aa-20261118/phone/WPP_SPEC.md`, **revision 2**
+(cited below as §N; "D1".."D6" are its revision-2 change rows). It was derived from Gearhead 17.9
+and cross-checked against the app by two teams. The head unit implements the legacy flow only.
 
 | File | What |
 |---|---|
@@ -19,46 +20,54 @@ The protocol core is C99 with no heap and no libraries. The ARM build links only
 ## State machine (`wpp_hu`)
 
 Inputs: `on_connect(now)`, `on_bytes(buf, len, now)`, `on_tick(now)`, `set_ap(ap, now)` /
-`clear_ap(now)` and `on_disconnect()`. `set_ap` validates and copies through a local snapshot, so
+`clear_ap(now)`, `restart_offer(now)` and `on_disconnect()`. `wpp_hu_init(h, NULL)`: there are no
+options. `set_ap` validates and copies through a local snapshot, so
 its strings may point anywhere, including into the object itself. Outputs: bytes from `out_peek` / `out_consume`, events from `poll_event`,
 `counters()` (frames in and out by type, errors, drops, sessions), `next_deadline_ms()` (for the
 poll timeout) and `failed()`.
 
 ```
 DISCONNECTED --on_connect--> CONNECTED (session state reset, counters kept)
-  on connect: [version17] queue VersionRequest{1, 7, [AP MHz or 2437]}   (legal without the AP)
-              queue StartRequest{ip, port} as soon as the AP is ready (now, or on set_ap later)
+  on connect: queue StartRequest{ip, port} as soon as the AP is ready (now, or on set_ap later)
               AP not ready → event WAITING_FOR_AP
   set_ap with a different ip/port after this session's StartRequest → a new StartRequest
               (the phone dials the last advertised endpoint, §4.2; credential-only changes send nothing)
+  restart_offer(now) → a fresh StartRequest on the open link (one, even if called repeatedly before it
+              is queued; waits for set_ap if the AP is down); the handshake-idle timer restarts
   any message, any order, any number of times:
     2 InfoRequest   → InfoResponse{ssid, key, bssid, 8, 0}  (each time; held until the AP is ready)
     8 PingRequest   → PingResponse{same timestamp}
     1 StartRequest  → StartResponse{ip, port, 0}, or {status -6} while the AP is down (decided when the
                       answer is queued); event PHONE_REQUESTED_START(the status actually queued)
     7 / 6 / 5       → event PHONE_STATUS(msg, status); the link is kept whatever the status
+                      (we never send a VersionRequest, so a 5 is unexpected and only logged)
     3, 4, 9         → counted and ignored;  other types → event UNKNOWN_MESSAGE, ignored
     bad protobuf    → event PROTOCOL_ERROR(BAD_PAYLOAD); handled as the type's default message (as the phone does, §2)
     len > 1024      → event PROTOCOL_ERROR(OVERSIZE), failed() = 1; the caller closes the link and the phone re-dials
   a required frame that does not fit even an EMPTY output queue (not backpressure)
-                    → VersionRequest: retried once without the optional HeadUnitInfo;
-                      otherwise PROTOCOL_ERROR(ENCODE), failed() = 1. A compile-time check keeps
+                    → PROTOCOL_ERROR(ENCODE), failed() = 1. A compile-time check keeps
                       WPP_HU_OUT_CAP ≥ the largest required frame (WPP_HU_MAX_REQUIRED_FRAME, 126 bytes).
-  timers: nothing queued 12 s after connect → FIRST_FRAME_LATE (once)
+  timers: nothing queued 12 s after on_connect → FIRST_FRAME_LATE (once; see below)
           no frame from the phone 9 s after our StartRequest → IDLE_TIMEOUT (once, link kept)
   on_disconnect → DISCONNECTED (unsent output and half frames dropped)
 ```
 
 Answers are queued in arrival order while the output has room. When the output buffer (2048
-bytes) is full, nothing blocks and no protocol state is lost. VersionRequest and StartRequest are
-held as flags, and InfoRequest and phone-StartRequest answers as counters (up to 16 each). The
-last 8 ping timestamps are kept. All of them are queued as the caller drains, with VersionRequest
-always before StartRequest. Only pings beyond 8 are dropped (counted in `pings_dropped`), because
+bytes) is full, nothing blocks and no protocol state is lost. A StartRequest is held as a flag,
+and InfoRequest and phone-StartRequest answers as counters (up to 16 each). The last 8 ping
+timestamps are kept. All of them are queued as the caller drains. Only pings beyond 8 are dropped (counted in `pings_dropped`), because
 the phone merely logs unanswered pings (§3.1 step 2).
 
 The timeouts are named constants in `wpp_hu.h`, each with its spec section:
 `WPP_PHONE_FIRST_MSG_TIMEOUT_MS` (12 s), `WPP_PHONE_INFO_RESPONSE_TIMEOUT_MS` (3 s) ×
 `WPP_PHONE_INFO_REQUEST_ATTEMPTS` (3) = `WPP_HU_HANDSHAKE_IDLE_MS`.
+
+**What FIRST_FRAME_LATE measures.** It fires when nothing has been *queued locally* 12 s after
+`on_connect`. It does not see delivery. The phone cancels its 12 s timer only when a complete frame
+of a known type reaches its dispatcher (D4), and its clock starts at its RFCOMM connect, before the
+stock Bluetooth daemon hands us the PTY. Relay latency, the time before `on_connect` and bytes that
+were queued but not yet written are all outside this event. The daemon logs the actual write time
+of the first frame. Our first frame is always a StartRequest, a known type.
 
 `wpp_pty_step` reads at most `WPP_PTY_MAX_READS_PER_STEP` (4) chunks of up to 1028 bytes per
 call, then ticks and flushes. Because poll is level-triggered, the rest is read on the next step,
@@ -66,20 +75,16 @@ so a continuous input stream cannot starve replies, timers or the caller's other
 
 ## Spec choices made here
 
-- **Legacy first (§3.4 phase 1).** By default no VersionRequest is sent. `wpp_hu_config.version17 = 1`
-  (or `wpp_demo --version17`) turns on phase 2: VersionRequest 1.7 with one channel (the AP
-  frequency) and an optional HeadUnitInfo (`cfg.hu_info[0..7]`, omitted by default as in the §3.2
-  example). The StartRequest follows back to back. It does not wait for the VersionResponse,
-  because §3.2 says to continue whatever the status, and the phone handles messages in order.
-- **AP not ready at connect.** In legacy mode there is nothing legal to send: StartRequest needs
-  the AP ip/port, and the phone never sends first (§3.1), so it never asks for anything either.
-  The machine emits `WAITING_FOR_AP`, sends StartRequest the moment `set_ap` arrives, and emits
-  `FIRST_FRAME_LATE` if 12 s pass first. **The later daemon must have the AP up (or at least its
-  final ip/port/credentials known) before it accepts or announces RFCOMM, or it must run with
-  version17.** In version17 mode the VersionRequest is legal without the AP and stops the phone's
-  12 s timer. It then carries the §3.2 example channel 2437, because the AP frequency is not known
-  yet. A phone StartRequest in that window gets `-6 WIFI_NOT_YET_STARTED`, and the phone retries
-  every 2 s for up to 50 s (§3.3).
+- **Legacy flow only, never a VersionRequest.** See "Review decisions (round 2)".
+- **AP not ready at connect.** There is nothing legal to send: StartRequest needs the AP ip/port,
+  and the phone never sends first (§3.1), so it never asks for anything either. The machine emits
+  `WAITING_FOR_AP`, sends StartRequest the moment `set_ap` arrives, and emits `FIRST_FRAME_LATE`
+  if 12 s pass first. **The daemon must have the AP up and its ip/port/credentials known before
+  the SDP record is published or RFCOMM is accepted (§9c).** No message covers a late AP.
+- **Re-offer.** After the user leaves AA the RFCOMM link can stay open. A fresh head-unit
+  StartRequest is what offers projection again (§6, §9c). `wpp_hu_restart_offer` provides it; the
+  daemon decides when (a CMU user action, per §9c). A new RFCOMM connection always gets a fresh
+  StartRequest from `on_connect`.
 - **Oversize length is fatal.** RFCOMM is a reliable stream, so a length above 1024 means the
   stream is broken. The decoder does not try to resync. It stops (sticky), and the caller closes
   the link so the phone re-dials.
@@ -100,7 +105,9 @@ so a continuous input stream cannot starve replies, timers or the caller's other
 - No real phone, no real RFCOMM socket and no stock Bluetooth daemon (BDS/BCA). The end-to-end test uses
   a Linux PTY pair and a fake phone that follows the spec. The PTY hand-over, D-Bus discovery of
   the PTY, SDP record, AP bring-up and TCP hand-off belong to the later daemon.
-- Phase 3 (version 6.1 / ≥ 4.5 semantics) and WPP over TCP are not implemented (§3.4).
+- The versioned handshake (any VersionRequest, 6.1 / ≥ 4.5 semantics) and WPP over TCP are not
+  implemented. The codec still encodes and decodes types 4 and 5 and keeps their golden vectors, as
+  a record of a wire format checked three ways.
 - On Linux, closing the PTY master flushes data the slave has not read yet. The real RFCOMM PTY
   probably behaves the same way, which does not matter for the protocol (the phone closes only
   when it is restarting).
@@ -118,9 +125,9 @@ make test-arm                # same script; GNU make reports its SKIP (77) as it
   negative statuses), decoder tolerance and rejection, and framing (byte by byte, coalesced, 1024
   versus 1025). It also covers the state machine: both InfoRequest/StartResponse orders,
   duplicates, repeated InfoRequest, interleaved pings, phone StartRequest with and without AP,
-  late AP in both modes, the 12 s and idle timers (also for a StartRequest queued by a late
-  `set_ap`), AP strings that alias the object, re-advertising a changed endpoint, an oversized
-  HeadUnitInfo, the deferred phone-start event, probe connect/close and re-dial, unknown types
+  late AP, the 12 s and idle timers (also for a StartRequest queued by a late `set_ap`), AP
+  strings that alias the object, re-advertising a changed endpoint, `restart_offer` (connected and
+  ready, AP down, not connected, after a fatal error, no duplicates), the deferred phone-start event, probe connect/close and re-dial, unknown types
   and fields, truncated protobuf, oversize, full output queue and event overflow.
 - `tests/wpp/test_fuzz.c`: fixed-seed random chunking of the frame decoder, random payloads through
   every decoder, and random frames, AP and connection changes into the state machine.
@@ -131,31 +138,31 @@ make test-arm                # same script; GNU make reports its SKIP (77) as it
   `tests/wpp/vectors.c` byte for byte. `e2e` plays the phone over a PTY that is left cooked on
   purpose (the frames contain 0x0a, 0x0d, 0x11 and 0x13), against `wpp_demo`. It asserts the
   phone's timeouts: first frame < 12 s, InfoResponse < 3 s, StartResponse < 3 s, ping echo < 1 s,
-  and no type 10/11 or len > 1024. Times are measured from the demo's own CLOCK_MONOTONIC connection
+  and no type 4/10/11 or len > 1024. Times are measured from the demo's own CLOCK_MONOTONIC connection
   timestamp (`connected ... t_mono_ms=`). In the late-AP scenarios the harness releases the AP with
-  `ap-up` on the demo's stdin (`wpp_demo --ap-on-stdin`), so the result does not depend on
-  scheduling. Scenarios: legacy, version17, late-ap, late-ap-v17, probe,
-  oversize.
+  `ap-up` on the demo's stdin (`wpp_demo --ap-on-stdin`), and `offer` triggers a re-offer
+  (`--offer-on-stdin`), so the result does not depend on scheduling. Scenarios marked **app** model
+  what Gearhead 17.9 does in a cold legacy exchange (rev 2: InfoRequest, then StartResponse, then
+  ConnectStatus; no pings, no phone StartRequest): `legacy`, `late-ap`, `reoffer` (the link stays
+  open, the HU re-offers, the phone answers again) and `probe`. Scenarios marked **tolerance** only
+  stress the head unit with behaviour the app does not show in that exchange: `tolerate-reordered`
+  (StartResponse first, duplicates, byte-by-byte), `tolerate-pings`, `tolerate-phone-start`
+  (plus an unknown type), `tolerate-phone-start-ap-down` (-6), `tolerate-version-response`
+  (an unsolicited -8 is logged and the flow continues) and `oversize`.
 - The ARM inputs are found in the checkout or, for a git worktree, in its main checkout. Override
   them with `ARM_TOOLCHAIN`, `QEMU_ARM` and `QEMU_ROOTFS`.
 
 ## Open questions
 
-1. **VersionRequest without waiting for its response.** §3.2 does not say whether the StartRequest
-   should wait for the VersionResponse. Sending both back to back relies on the phone handling
-   them in order (`poy` is a single handler). If a phone answers -1 (it stops), the StartRequest is
-   wasted, which is harmless.
-2. **Default channel 2437 in a VersionRequest sent before the AP is up.** The phone's check passes
-   for any channel in its available list (§4.3). If the AP later comes up on another channel, the
-   phone was told 2437. 2437 is valid everywhere, and on Android 14+ the channel list affects only
-   the preferred-frequency hint (§4.2). This needs a real-phone check before version17 becomes the
-   default.
-3. **Legacy mode with a late AP has no legal keep-alive** (see above). Whether a phone tolerates
+1. **Legacy mode with a late AP has no legal keep-alive** (see above). Whether a phone tolerates
    an early StartRequest whose AP comes up seconds later is not covered by the spec. With cached
    STATIC credentials it starts joining at once (§3.1 step 3) and would fail and restart. So this
    code never sends StartRequest before the AP is ready.
-4. **IDLE_TIMEOUT only reports.** It does not close the link. Closing would make the phone
-   re-dial, but the spec gives no HU-side rule, so the daemon decides.
+2. **IDLE_TIMEOUT only reports.** It does not close the link. §9c says never to close RFCOMM on our
+   side during a session; the daemon decides what to log.
+3. **A VersionRequest with a channel number below 2400 or exactly 5000** would skip the phone's
+   channel check (D2), but that is inferred and untested. It is not implemented, because nothing
+   in the legacy flow needs it.
 
 ## Review decisions (round 1)
 
@@ -171,3 +178,22 @@ Rejected findings, kept as they are:
   occurrence that supplied the value, so an event never pairs `has_value` with a stale value.
 - **R3, strict validation of the VersionResponse phone-info sub-message (field 6):** the value is
   not used. A tolerant decode (outer framing checked, contents skipped) is the intended design.
+
+## Review decisions (round 2, spec revision 2)
+
+- **The versioned handshake was removed** from the state machine and the demo: `version17`, the
+  HeadUnitInfo config, the VersionRequest send path, `VERSION_SENT`, the 2437 default channel and
+  `wpp_demo --version17/--freq`. The phone intersects the channel list with its 5 GHz-only scanner
+  channels and answers **-8** to 2.4 GHz MHz values (D2). This radio is 2.4 GHz only, so phase 2
+  could not work and could not cover a late AP either. After -8 the phone keeps the link and still
+  accepts a StartRequest (D3), which the `tolerate-version-response` scenario models. The codec's
+  type 4/5 support and vectors stay. `struct wpp_hu_config` is now an incomplete type, so
+  `wpp_hu_init(h, NULL)` still compiles. `wpp_ap.freq_mhz` stays, unused, because the daemon
+  initialises it positionally.
+- **The old open question about 2437** is answered by D2: a normal phone answers -8.
+- **`wpp_hu_restart_offer` was added** for the re-offer on an open link (§6, §9c).
+- **The fake phone's legacy scenario now models the app** (no pings, InfoRequest before
+  StartResponse). Pings, reordering, duplicates and phone StartRequests are in named tolerance
+  scenarios. The fake no longer answers VersionRequests at all; the HU sending one is a test failure.
+- **FIRST_FRAME_LATE is documented as local queueing**, not delivery (D4). It was not renamed, so
+  the daemon's logs keep their name.

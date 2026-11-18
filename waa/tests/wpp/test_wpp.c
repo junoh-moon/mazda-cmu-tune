@@ -571,54 +571,6 @@ static void test_first_frame_late(void)
     CHECK(cap.n == 1 && cap.type[0] == WPP_START_REQUEST);
 }
 
-static void test_version17(void)
-{
-    static struct wpp_hu h;
-    struct wpp_hu_config cfg;
-    struct wpp_version_request vr;
-    static const uint8_t vresp_ok[] = {0x00, 0x06, 0x00, 0x05, 0x08, 0x01, 0x10, 0x07, 0x20, 0x00};
-    static const uint8_t vresp_bad[] = {0x00, 0x0b, 0x00, 0x05, 0x20, 0xf8, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01};
-
-    memset(&cfg, 0, sizeof cfg);
-    cfg.version17 = 1;
-    /* AP ready: VersionRequest with the AP frequency, then StartRequest, back to back */
-    wpp_hu_init(&h, &cfg);
-    wpp_hu_set_ap(&h, &AP, 0);
-    wpp_hu_on_connect(&h, 0);
-    cap_reset();
-    drain(&h);
-    events(&h);
-    CHECK(cap.n == 2 && cap.type[0] == WPP_VERSION_REQUEST && cap.type[1] == WPP_START_REQUEST);
-    CHECK(wpp_decode_version_request(cap.payload[0], cap.len[0], &vr) == 0);
-    CHECK(vr.major == 1 && vr.minor == 7 && vr.n_channels == 1 && vr.channels[0] == 2462 && !vr.has_hu_info);
-    CHECK(ev_count[WPP_EV_VERSION_SENT] == 1 && last_ev[WPP_EV_VERSION_SENT].value == 2462);
-    feed(&h, vresp_ok, sizeof vresp_ok, 100);
-    events(&h);
-    CHECK(ev_count[WPP_EV_PHONE_STATUS] == 1 && last_ev[WPP_EV_PHONE_STATUS].msg_type == 5 && last_ev[WPP_EV_PHONE_STATUS].value == 0);
-    /* a failing VersionResponse is logged and the session continues */
-    feed(&h, vresp_bad, sizeof vresp_bad, 110);
-    events(&h);
-    CHECK(last_ev[WPP_EV_PHONE_STATUS].value == -8 && !wpp_hu_failed(&h));
-
-    /* AP late: the VersionRequest keeps the phone's 12 s timer satisfied, StartRequest follows the AP */
-    wpp_hu_on_disconnect(&h);
-    wpp_hu_clear_ap(&h, 200);
-    cfg.hu_info[0] = "Mazda";
-    wpp_hu_init(&h, &cfg);
-    wpp_hu_on_connect(&h, 0);
-    cap_reset();
-    drain(&h);
-    events(&h);
-    CHECK(cap.n == 1 && cap.type[0] == WPP_VERSION_REQUEST && ev_count[WPP_EV_WAITING_FOR_AP] == 1);
-    CHECK(wpp_decode_version_request(cap.payload[0], cap.len[0], &vr) == 0 && vr.channels[0] == WPP_HU_DEFAULT_CHANNEL_MHZ && vr.has_hu_info);
-    wpp_hu_on_tick(&h, 20000);
-    events(&h);
-    CHECK(ev_count[WPP_EV_FIRST_FRAME_LATE] == 0);
-    wpp_hu_set_ap(&h, &AP, 20000);
-    drain(&h);
-    CHECK(cap.n == 2 && cap.type[1] == WPP_START_REQUEST);
-}
-
 static void test_probe_and_reconnect(void)
 {
     static struct wpp_hu h;
@@ -883,31 +835,6 @@ static void test_set_ap_aliasing(void)
     CHECK(strcmp(h.ssid, "a-much-longer-ssid-value-xyz") == 0 && strcmp(h.ip, "10.0.0.2") == 0);
     CHECK(strcmp(h.key, "password1") == 0 && strcmp(h.bssid, "02:00:00:00:00:01") == 0);
 }
-
-/* A2: a HeadUnitInfo too large for a frame must not stall the handshake. */
-static void test_version_hu_info_too_big(void)
-{
-    static struct wpp_hu h;
-    static char big[1100];
-    struct wpp_hu_config cfg;
-    struct wpp_version_request vr;
-
-    memset(big, 'b', sizeof big - 1);
-    memset(&cfg, 0, sizeof cfg);
-    cfg.version17 = 1;
-    cfg.hu_info[0] = "Mazda";
-    cfg.hu_info[6] = big;
-    wpp_hu_init(&h, &cfg);
-    wpp_hu_set_ap(&h, &AP, 0);
-    wpp_hu_on_connect(&h, 0);
-    cap_reset();
-    drain(&h);
-    events(&h);
-    CHECK(!wpp_hu_failed(&h));
-    CHECK(cap.n == 2 && cap.type[0] == WPP_VERSION_REQUEST && cap.type[1] == WPP_START_REQUEST);
-    CHECK(wpp_decode_version_request(cap.payload[0], cap.len[0], &vr) == 0 && !vr.has_hu_info && vr.channels[0] == 2462);
-}
-
 /* A3: a StartRequest queued by a late set_ap starts the idle timer at that time. */
 static void test_late_ap_idle_timer(void)
 {
@@ -989,6 +916,69 @@ static void test_phone_start_event_deferred(void)
     CHECK(i < cap.n && wpp_decode_start_response(cap.payload[i], cap.len[i], &rs) == 0 && rs.status == 0 && rs.has_ip);
 }
 
+/* Round 2: re-offer projection on a link that stayed open (spec rev 2 §6, §9c). */
+static void test_restart_offer(void)
+{
+    static struct wpp_hu h;
+
+    /* not connected: nothing happens */
+    wpp_hu_init(&h, NULL);
+    wpp_hu_set_ap(&h, &AP, 0);
+    wpp_hu_restart_offer(&h, 10);
+    cap_reset();
+    drain(&h);
+    events(&h);
+    CHECK(cap.n == 0 && ev_count[WPP_EV_START_SENT] == 0);
+
+    /* connected and ready: one fresh StartRequest; the idle timer restarts from the offer */
+    wpp_hu_on_connect(&h, 0);
+    feed(&h, GV_INFO_REQ, 4, 100);
+    feed(&h, PHONE_START_OK, sizeof PHONE_START_OK, 110);
+    drain(&h);
+    cap_reset();
+    events(&h);
+    wpp_hu_restart_offer(&h, 60000);
+    drain(&h);
+    events(&h);
+    CHECK(cap.n == 1 && cap.len[0] == sizeof GV_START_REQ - 4 && memcmp(cap.payload[0], GV_START_REQ + 4, cap.len[0]) == 0);
+    CHECK(ev_count[WPP_EV_START_SENT] == 1);
+    CHECK(wpp_hu_next_deadline_ms(&h, 60000) == WPP_HU_HANDSHAKE_IDLE_MS);
+    wpp_hu_on_tick(&h, 60000 + WPP_HU_HANDSHAKE_IDLE_MS);
+    events(&h);
+    CHECK(ev_count[WPP_EV_IDLE_TIMEOUT] == 1);
+    /* the phone answers again: another InfoResponse */
+    cap_reset();
+    feed(&h, GV_INFO_REQ, 4, 70000);
+    drain(&h);
+    CHECK(cap.n == 1 && cap.type[0] == WPP_INFO_RESPONSE);
+    /* a second offer after the idle report re-arms it once more */
+    cap_reset();
+    wpp_hu_restart_offer(&h, 80000);
+    drain(&h);
+    CHECK(cap.n == 1 && wpp_hu_next_deadline_ms(&h, 80000) == WPP_HU_HANDSHAKE_IDLE_MS);
+
+    /* no duplicate while one is pending: AP down, two offers, one StartRequest after set_ap */
+    wpp_hu_clear_ap(&h, 90000);
+    cap_reset();
+    wpp_hu_restart_offer(&h, 90010);
+    wpp_hu_restart_offer(&h, 90020);
+    drain(&h);
+    CHECK(cap.n == 0);
+    wpp_hu_set_ap(&h, &AP, 95000);
+    drain(&h);
+    CHECK(cap.n == 1 && cap.type[0] == WPP_START_REQUEST && wpp_hu_next_deadline_ms(&h, 95000) == WPP_HU_HANDSHAKE_IDLE_MS);
+
+    /* after a fatal error the offer is a no-op */
+    {
+        static const uint8_t over[] = {0x04, 0x01, 0x00, 0x02};
+        feed(&h, over, sizeof over, 96000);
+        cap_reset();
+        wpp_hu_restart_offer(&h, 96100);
+        drain(&h);
+        CHECK(cap.n == 0 && wpp_hu_failed(&h));
+    }
+}
+
 int main(void)
 {
     test_golden_encode();
@@ -1001,7 +991,6 @@ int main(void)
     test_info_before_start_response();
     test_ap_late_legacy();
     test_first_frame_late();
-    test_version17();
     test_probe_and_reconnect();
     test_unknown_and_bad();
     test_split_and_coalesced();
@@ -1010,10 +999,10 @@ int main(void)
     test_idle_timeout();
     test_event_overflow();
     test_set_ap_aliasing();
-    test_version_hu_info_too_big();
     test_late_ap_idle_timer();
     test_endpoint_change();
     test_phone_start_event_deferred();
+    test_restart_offer();
     printf("test_wpp: %d checks, %d failures\n", checks, failures);
     return failures ? 1 : 0;
 }

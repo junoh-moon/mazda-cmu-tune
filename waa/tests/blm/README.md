@@ -65,7 +65,12 @@ aa-dr : libpatch).
 | 27 overflow claims the occupied slot | L0 F3b |
 | 28 slot release not published | L0 F3c (real control thread) |
 | 29 CDRP 0 swallowed after a published store | L0 F4 |
-| 30 departures matched by handle alone | L0 F4 |
+| 30 departures cancel by handle alone, ignoring the serial | L0 F4 |
+| 31 overflow waiter takes the slot after retirement | L0 R5-1 |
+| 32 status thread executes the owed post itself | L0 R5-2 (2.4 s post, forwards at 2 s) |
+| 33 cancellation by a serial-less identity | L0 R5-3 |
+| 34 full publication table ignored | L0 R5-3 |
+| 35 stop before activation forgotten | L0 R5-4 |
 
 Each control is a list of exact text replacements in `mutations/mutations.py`, applied to a copy of
 the source in the gate's temporary directory (a pattern that no longer matches exactly once is

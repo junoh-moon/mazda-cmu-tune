@@ -52,7 +52,14 @@ static void t_enabled(void *p, sDevMgrDeviceInfo *i, void *u)
     if (enabled_sleep_ms) usleep(enabled_sleep_ms * 1000);
     note("Ee:%x", i->handle); /* the BLM callback returned */
 }
-static void t_disabled(void *p, sDevMgrDeviceInfo *i, void *c, void *u) { (void)p; (void)c; (void)u; note("D:%x:%s", i->handle, i->usb_serial); }
+static int disabled_sleep_ms;
+static void t_disabled(void *p, sDevMgrDeviceInfo *i, void *c, void *u)
+{
+    (void)p; (void)c; (void)u;
+    note("D:%x:%s", i->handle, i->usb_serial);
+    if (disabled_sleep_ms) usleep(disabled_sleep_ms * 1000);
+    note("De:%x", i->handle);
+}
 static void t_notify(void *p, sDevMgrDeviceInfo *i, uint32_t up, void *u) { (void)p; (void)i; (void)up; (void)u; }
 static void t_cdrp(void *c, uint32_t type, const char *s, uint32_t l, void *u) { (void)c; (void)l; (void)u; note("C:%u:%s", type, s); }
 static void t_cdrp2(void *c, uint32_t type, const char *s, uint32_t l, void *u) { (void)c; (void)l; (void)u; note("C2:%u:%s", type, s); }
@@ -93,11 +100,19 @@ static int f_cdrp_set(void *c, uint32_t m, const char *s, uint32_t l, void *cb, 
 /* fake libaap_interface session and its global */
 static uint8_t *sess;
 static uint8_t *volatile g_session_word;
+/* The control thread's dispatcher while a status callback runs (the status thread never dispatches). */
+static volatile int helper_run;
+static void *helper_dispatcher(void *u) { (void)u; while (helper_run) { dispatch_all(); usleep(200); } return 0; }
 static void dispatch(uint32_t st, uint32_t detail) /* as provide_callback_to_application does */
 {
     uint32_t info[2] = {st, detail};
     waa_status_cb cb = *(waa_status_cb *)(sess + WAA_SESS_STATUS_CB);
+    pthread_t t;
+    helper_run = 1;
+    pthread_create(&t, 0, helper_dispatcher, 0);
     cb(0, info);
+    helper_run = 0;
+    pthread_join(t, 0);
     dispatch_all(); /* the control thread runs the dispatcher promptly after every change */
 }
 static uint8_t si_wifi[0x130], si_usb[0x130];
@@ -125,6 +140,12 @@ static void reset(void)
     memset(&T, 0, sizeof T);
     g_hold_r = g_hold_w = 0;
     g_in_flight = 0;
+    g_fake_detach_owed = 0;
+    g_early_stop = 0;
+    g_pub_unsure = 0;
+    memset(g_pub_dev, 0, sizeof g_pub_dev);
+    memset(g_pub_store, 0, sizeof g_pub_store);
+    disabled_sleep_ms = 0;
     g_lst_port = 0;
     g_acm = 0;
     fake_acm_obj[WAA_ACM_INITIALISED] = 1;
@@ -700,9 +721,26 @@ static void f3_status_after_owed_detach(void)
     reset();
     CHECK(to_active(), "%s", rec);
     LOCK(); end_locked(END_CONTROL, 0); UNLOCK();  /* another end queued the detach, not yet dispatched */
-    raw_status(WAA_ST_DISCONNECTED);                /* the receiver's status for that session */
+    long long t0 = mono_ms();
+    dispatch(WAA_ST_DISCONNECTED, 0);               /* the receiver's status for that session */
+    note("status-wait=%lld", mono_ms() - t0);
+    printf("measured: dependent status forwarded %lld ms after its callback entry (detach posted by the dispatcher)\n", mono_ms() - t0);
     CHECK(before("D:57414101", "P:300"), "the status was forwarded before its owed detach was posted: %s", rec);
     ok("F3a a receiver status waits until every owed fake detach (here queued by another end) has been posted");
+    /* R5-2: the status thread never executes the post itself; its own 2 s deadline holds even when
+     * the post blocks (2.4 s here) and nobody else is dispatching */
+    reset();
+    CHECK(to_active(), "%s", rec);
+    LOCK(); end_locked(END_CONTROL, 0); UNLOCK();
+    disabled_sleep_ms = 2400;
+    t0 = mono_ms();
+    raw_status(WAA_ST_DISCONNECTED);
+    long long fwd = mono_ms() - t0;
+    CHECK(fwd >= 1900 && fwd < 2200 && !has("D:57414101"), "status forwarded after %lld ms (post executed by the status thread?): %s", fwd, rec);
+    dispatch_all();                                 /* the dispatcher delivers it afterwards */
+    disabled_sleep_ms = 0;
+    CHECK(has("De:57414101"), "%s", rec);
+    ok("R5-2 the status thread leaves the post to the dispatcher and forwards on its own 2 s monotonic deadline");
 }
 static volatile int overflow_delivered;
 static void *overflow_thread(void *u) { (void)u; reg_table->enabled((void *)7, &dev_mtp2, (void *)3); overflow_delivered = 1; return 0; }
@@ -801,6 +839,84 @@ static void f4_pairing(void)
        "same serial on another handle, delivered 4 + queued 4 + 0");
 }
 
+/* R5-1: a native event waiting for the slot on a full queue when retirement happens is discarded with
+ * the backlog (never takes the slot after retirement returned) */
+static volatile int r51_retired_seen;
+static void *r51_retire_thread(void *u) { (void)u; retire(); return 0; }
+static void r51_in_callback(void)
+{
+    pthread_t t, r;
+    overflow_delivered = 0;
+    pthread_create(&t, 0, overflow_thread, 0);       /* full queue: it waits for this slot */
+    usleep(100 * 1000);
+    pthread_create(&r, 0, r51_retire_thread, 0);    /* the stop: marks retired, then drains */
+    long long t0 = mono_ms();
+    while (mono_ms() - t0 < 500 && !O.retired) usleep(1000);
+    r51_retired_seen = O.retired;
+    pthread_detach(t);
+    pthread_detach(r);
+}
+static void r5_overflow_waiter_retired(void)
+{
+    reset();
+    CHECK(to_active(), "%s", rec);
+    for (int i = 0; i < HOLD_PHYS; i++) cdrp(4, "USBMTP0001");
+    LOCK(); struct held h; memset(&h, 0, sizeof h); h.kind = K_ATTACH; h.gen = g_reg_gen;
+    memcpy(&h.info, &dev_usb_aa, sizeof h.info); take_slot_locked(); UNLOCK();
+    in_enabled = r51_in_callback;
+    t_enabled(0, &h.info, 0);                        /* an in-flight callback */
+    flight_done(K_ATTACH);
+    long long t0 = mono_ms();
+    while (mono_ms() - t0 < 2000 && !overflow_delivered) usleep(1000);
+    usleep(100 * 1000);
+    CHECK(r51_retired_seen && overflow_delivered && !has("E:2003"), "a retained event took the slot after retirement: %s", rec);
+    ok("R5-1 an overflow waiter re-checks retirement under the reservation lock and is discarded with the backlog");
+}
+static void r5_ambiguous_identity(void)
+{
+    /* two queued identities on a recycled handle, a serial-less removal: nothing ambiguous is cancelled */
+    reset();
+    CHECK(to_active(), "%s", rec);
+    sDevMgrDeviceInfo a1, b1, gone;
+    mkdev(&a1, WAA_DEVTYPE_MTP, 0x2008, "USBMTP0008");
+    mkdev(&b1, WAA_DEVTYPE_MTP, 0x2008, "USBMTP0018");
+    mkdev(&gone, WAA_DEVTYPE_MTP, 0x2008, "");
+    attach(&a1);
+    attach(&b1);
+    detach(&gone);
+    cmd("end");
+    dispatch(WAA_ST_INVALID, 0);
+    dispatch_all();
+    CHECK(has("E:2008:USBMTP0008") && has("E:2008:USBMTP0018") && has("D:2008:"), "serial-less removal: %s", rec);
+    /* a full publication table: a later duplicate's removal is delivered */
+    reset();
+    sDevMgrDeviceInfo d[PUB_SLOTS + 1];
+    for (int i = 0; i <= PUB_SLOTS; i++) {
+        char sn[16];
+        snprintf(sn, sizeof sn, "USBP%04d", i);
+        mkdev(&d[i], WAA_DEVTYPE_MTP, 0x3000 + (uint32_t)i, sn);
+        attach(&d[i]);                             /* idle: delivered; the ninth is not recorded */
+    }
+    CHECK(to_active(), "%s", rec);
+    attach(&d[PUB_SLOTS]);                          /* duplicate, held */
+    detach(&d[PUB_SLOTS]);
+    cmd("end");
+    dispatch(WAA_ST_INVALID, 0);
+    dispatch_all();
+    CHECK(has("D:3008:USBP0008"), "a full table suppressed a published device's removal: %s", rec);
+    ok("R5-3 uncertain identity (no serial) or a full publication table: the departure is delivered, nothing is cancelled");
+}
+static void r5_early_stop(void)
+{
+    reset();
+    g_pin = PIN_PENDING;                            /* the shim is not activated yet */
+    CHECK(SM_SVC_IsRunning(0) == 0 && !O.retired, "x");
+    publish_pin_ok();                               /* a later H1/H7 activates it */
+    CHECK(O.retired && !strcmp(why(), "retired") && !strcmp(cmd("arm 02:00:00:00:00:0a 127.0.0.1 5288 Phone"), "arm-refused:retired"),
+          "activation after an early stop came up live: %s %s", why(), g_last_cmd);
+    ok("R5-4 a stop seen by the BLM's service loop before activation is remembered: activation comes up retired");
+}
+
 int main(int argc, char **argv)
 {
     if (argc != 2) return 2;
@@ -846,6 +962,9 @@ int main(int argc, char **argv)
     f3_status_after_owed_detach();
     f3_overflow_slot();
     f4_pairing();
+    r5_overflow_waiter_retired();
+    r5_ambiguous_identity();
+    r5_early_stop();
 
     /* R4 with the real control thread on a private directory */
     snprintf(g_dir, sizeof g_dir, "%s", argv[1]);

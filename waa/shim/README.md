@@ -152,6 +152,22 @@ Accepted (R1–R8): see the round-2 table in `private/.../jciaapa/DESIGN.md` §8
   at the dispatch boundary; a departure / type 0 is swallowed only for a wholly unpublished lifetime;
   devices match by registration generation and handle, qualified by serial when both have one.
 
+## Round 5 (2026-11-19)
+
+- An overflow waiter re-checks retirement and the registration generation under the reservation lock
+  after its wait; a retained event of a retired generation is discarded with the backlog (F2 rule; only
+  events arriving after retirement pass straight through).
+- The receiver-status thread never executes a device post: the control thread dispatches, the status
+  waits for its owed detach on its own 2 s monotonic deadline in every ownership case.
+- Departures cancel only on certain identity (same registration, handle and both serials present and
+  equal); a serial-less or ambiguous removal, or a full publication table (8 slots, sticky), delivers the
+  departure and cancels nothing.
+- A stop seen by the BLM's service loop before activation is remembered: activation comes up retired.
+- Accepted residual, stated precisely: a service stop that coincides with the generation's one cold
+  listener request while the receiver does not answer can exceed the service manager's 5,002 ms stop
+  budget (retirement waits; the stock interface offers no bounded, lifetime-safe request). With `listen`
+  at boot that request takes ~10–20 ms in the joined gate and precedes the first phone dial by seconds.
+
 ## Review decisions (round 3, 2026-11-18)
 
 Not accepted, with reasons: provenance of an untagged late status 0 beyond the current owner/progress

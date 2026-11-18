@@ -239,6 +239,12 @@ static int same_dev(unsigned g1, uint32_t h1, const char *s1, unsigned g2, uint3
 {
     return g1 == g2 && h1 == h2 && (!s1[0] || !s2[0] || !strncmp(s1, s2, SERIAL_MAX));
 }
+static int g_pub_unsure; /* a publication table was full once: no departure is swallowed any more */
+/* Certain identity: same registration and handle, and both serials present and equal. */
+static int certain_same_dev(unsigned g1, uint32_t h1, const char *s1, unsigned g2, uint32_t h2, const char *s2)
+{
+    return g1 == g2 && h1 == h2 && s1[0] && s2[0] && !strncmp(s1, s2, SERIAL_MAX);
+}
 static int dev_published_locked(unsigned gen, uint32_t handle, const char *serial)
 {
     for (int i = 0; i < PUB_SLOTS; i++)
@@ -258,27 +264,38 @@ static void published_locked(const struct held *h)
     char s[SERIAL_MAX + 1];
     if (h->kind == K_ATTACH || h->kind == K_DETACH) {
         snprintf(s, sizeof s, "%.*s", SERIAL_MAX, h->info.usb_serial);
+        /* a delivered event of this identity ends the recorded lifetime; an ambiguous one (no serial on
+         * either side and more than one candidate) makes the record unreliable (R5-3) */
+        int cand = 0, at = -1;
         for (int i = 0; i < PUB_SLOTS; i++)
-            if (g_pub_dev[i].used && same_dev(g_pub_dev[i].gen, g_pub_dev[i].handle, g_pub_dev[i].serial, h->gen, h->info.handle, s))
-                g_pub_dev[i].used = 0;
-        if (h->kind == K_ATTACH)
-            for (int i = 0; i < PUB_SLOTS; i++)
-                if (!g_pub_dev[i].used) {
-                    g_pub_dev[i].used = 1; g_pub_dev[i].gen = h->gen; g_pub_dev[i].handle = h->info.handle;
-                    memcpy(g_pub_dev[i].serial, s, sizeof s);
-                    break;
-                }
+            if (g_pub_dev[i].used && same_dev(g_pub_dev[i].gen, g_pub_dev[i].handle, g_pub_dev[i].serial, h->gen, h->info.handle, s)) {
+                cand++;
+                if (certain_same_dev(g_pub_dev[i].gen, g_pub_dev[i].handle, g_pub_dev[i].serial, h->gen, h->info.handle, s) || at < 0) at = i;
+            }
+        if (cand > 1 && !s[0]) g_pub_unsure = 1;
+        else if (at >= 0) g_pub_dev[at].used = 0;
+        if (h->kind == K_ATTACH) {
+            int i = 0;
+            while (i < PUB_SLOTS && g_pub_dev[i].used) i++;
+            if (i == PUB_SLOTS) g_pub_unsure = 1; /* not recorded: identity knowledge is incomplete */
+            else {
+                g_pub_dev[i].used = 1; g_pub_dev[i].gen = h->gen; g_pub_dev[i].handle = h->info.handle;
+                memcpy(g_pub_dev[i].serial, s, sizeof s);
+            }
+        }
     } else if (h->kind == K_CDRP && (h->type == 4 || h->type == 0)) {
         for (int i = 0; i < PUB_SLOTS; i++)
             if (g_pub_store[i].used && g_pub_store[i].gen == h->gen && !strcmp(g_pub_store[i].serial, h->serial))
                 g_pub_store[i].used = 0;
-        if (h->type == 4)
-            for (int i = 0; i < PUB_SLOTS; i++)
-                if (!g_pub_store[i].used) {
-                    g_pub_store[i].used = 1; g_pub_store[i].gen = h->gen;
-                    memcpy(g_pub_store[i].serial, h->serial, sizeof h->serial);
-                    break;
-                }
+        if (h->type == 4) {
+            int i = 0;
+            while (i < PUB_SLOTS && g_pub_store[i].used) i++;
+            if (i == PUB_SLOTS) g_pub_unsure = 1;
+            else {
+                g_pub_store[i].used = 1; g_pub_store[i].gen = h->gen;
+                memcpy(g_pub_store[i].serial, h->serial, sizeof h->serial);
+            }
+        }
     }
 }
 
@@ -291,7 +308,11 @@ static void kill_locked(struct held *h)
 {
     if (h->dead) return;
     h->dead = 1;
-    if (h->kind == K_FAKE_DETACH && g_fake_detach_owed) g_fake_detach_owed--;
+    if (h->kind == K_FAKE_DETACH && g_fake_detach_owed) {
+        g_fake_detach_owed--;
+        pthread_once(&g_cond_once, cond_init);
+        pthread_cond_broadcast(&g_done); /* a status may be waiting for it */
+    }
 }
 /* Wait until the predicate holds or the monotonic deadline passes (g_mx held). ms < 0: no deadline. */
 static int wait_until_locked(int (*pred)(void), long long ms)
@@ -313,7 +334,7 @@ static int wait_until_locked(int (*pred)(void), long long ms)
     return 1;
 }
 static int slot_free(void) { return !g_in_flight; }
-static int detach_done(void) { return !g_fake_detach_owed; }
+static int detach_done_or_retired(void) { return !g_fake_detach_owed || O.retired; }
 /* Slot transitions change readiness (held-events): advance the sequence; caller wakes after unlock. */
 static void take_slot_locked(void) { g_in_flight = 1; O.seq++; }
 static void flight_done(int kind)
@@ -408,7 +429,13 @@ static int dispatch_one(void)
     waa_disabled_cb dis = g_orig.disabled;
     waa_cdrp_device_cb cd = g_cdrp_cb; /* callback paired with the decision */
     if (go) { take_slot_locked(); if (PHYS(h.kind)) published_locked(&h); }
-    else { if (h.kind == K_FAKE_DETACH && g_fake_detach_owed) g_fake_detach_owed--; O.seq++; }
+    else {
+        if (h.kind == K_FAKE_DETACH && g_fake_detach_owed) {
+            g_fake_detach_owed--;
+            pthread_cond_broadcast(&g_done);
+        }
+        O.seq++;
+    }
     UNLOCK();
     wake(); /* the slot change is published (why=held-events while in flight) */
     if (!go) { push(EV_DROP_STALE, h.kind, h.token); return 1; }
@@ -441,6 +468,14 @@ static void physical_unlock(struct held *h)
         push(EV_OVERFLOW, h->kind, h->info.handle);
         end_locked(END_OVERFLOW, h->info.handle);
         wait_until_locked(slot_free, -1); /* a BLM queue post: wait for it, never share the slot */
+        /* R5-1: re-check under the reservation lock. A retained event whose generation retired (or
+         * whose registration target changed) meanwhile belongs to the discarded backlog (F2). */
+        if (O.retired || (h->kind == K_CDRP ? !O.cdrp_registered || h->gen != g_cdrp_gen : h->gen != g_reg_gen)) {
+            push(EV_DROP_STALE, h->kind, h->gen);
+            UNLOCK();
+            wake();
+            return;
+        }
         direct = 1;
     }
     if (direct) {
@@ -462,13 +497,13 @@ static void physical_unlock(struct held *h)
  * stores of its serial that were never published either). Otherwise it is delivered in order. */
 static int cancel_unpublished_locked(unsigned gen, uint32_t handle, const char *serial)
 {
-    if (dev_published_locked(gen, handle, serial)) return 0;
+    if (g_pub_unsure || !serial[0] || dev_published_locked(gen, handle, serial)) return 0; /* R5-3 */
     int n = 0;
     for (unsigned i = g_hold_r; i != g_hold_w; i++) {
         struct held *h = &g_hold[i % HOLD_SLOTS];
         char s[SERIAL_MAX + 1];
         snprintf(s, sizeof s, "%.*s", SERIAL_MAX, h->info.usb_serial);
-        if (!h->dead && h->kind == K_ATTACH && same_dev(h->gen, h->info.handle, s, gen, handle, serial)) {
+        if (!h->dead && h->kind == K_ATTACH && certain_same_dev(h->gen, h->info.handle, s, gen, handle, serial)) {
             kill_locked(h);
             n++;
         }
@@ -696,7 +731,7 @@ static void w_cdrp(void *conn, uint32_t type, const char *serial, uint32_t len, 
     h.gen = g_cdrp_gen;
     /* type 0: swallowed only if no store of this serial crossed the dispatch boundary; then its
      * queued stores vanish with it (F4) */
-    if (type == 0 && !O.retired && !store_published_locked(h.gen, h.serial)) {
+    if (type == 0 && !O.retired && !g_pub_unsure && h.serial[0] && !store_published_locked(h.gen, h.serial)) {
         int gone = 0;
         for (unsigned i = g_hold_r; i != g_hold_w; i++) {
             struct held *q = &g_hold[i % HOLD_SLOTS];
@@ -810,6 +845,19 @@ EXPORT int RM_CONS_UnsubscribeFromEvent(void *a, void *b, void *c, void *d)
  * ServiceRun (0x61a38) loops until SM_SVC_IsRunning (its only call site, 0x61bf8) returns 0; the
  * launcher calls ServiceTerm only after ServiceRun returned (sm_svclauncher ThreadHandler 0x1a69c).
  * This precedes AapProc::UnInit whether or not the connection manager set its initialised byte. */
+static int g_early_stop; /* the BLM's service loop saw the stop before the shim was activated (g_mx) */
+static void publish_pin_ok(void)
+{
+    LOCK();
+    g_pin = PIN_OK; /* only now: the control thread exists */
+    if (g_early_stop && !O.retired) {
+        O.retired = 1; /* nothing was admitted yet: no session use, no queue, no manager pointer */
+        g_acm = 0;
+    }
+    O.seq++;
+    UNLOCK();
+    wake();
+}
 EXPORT int SM_SVC_IsRunning(void *ctx)
 {
     static int (*next)(void *);
@@ -819,9 +867,19 @@ EXPORT int SM_SVC_IsRunning(void *ctx)
         errno = e;
     }
     int r = next ? next(ctx) : 0;
-    if (!r && g_pin == PIN_OK && g_blm_base) {
+    if (!r) {
         Dl_info i;
-        if (dladdr(__builtin_return_address(0), &i) && (uintptr_t)i.dli_fbase == g_blm_base) retire();
+        const char *b = 0;
+        int blm = dladdr(__builtin_return_address(0), &i) && i.dli_fname &&
+                  ((g_blm_base && (uintptr_t)i.dli_fbase == g_blm_base) ||
+                   ((b = strrchr(i.dli_fname, '/')) && !strcmp(b + 1, "blmjciaapa.so")));
+        if (blm) {
+            LOCK();
+            int now = g_pin == PIN_OK;
+            if (!now) g_early_stop = 1; /* R5-4: an activation after this comes up retired */
+            UNLOCK();
+            if (now) retire();
+        }
     }
     return r;
 }
@@ -903,16 +961,12 @@ static int status_observer(void *user, void *info)
     int owed = g_fake_detach_owed && (pre || down_status);
     UNLOCK();
     if (owed) {
-        long long t0 = mono_ms();
-        for (;;) {
-            dispatch_all();
-            LOCK();
-            int done = detach_done() || O.retired;
-            if (!done) wait_until_locked(slot_free, 20);
-            UNLOCK();
-            if (done) break;
-            if (mono_ms() - t0 > 2000) { push(EV_DROP_STALE, 7, 0); break; }
-        }
+        /* R5-2: this thread never runs the (possibly blocking) post itself: the dispatcher (control
+         * thread) does, and this status waits for its completion with its own monotonic deadline */
+        wake();
+        LOCK();
+        if (!wait_until_locked(detach_done_or_retired, 2000)) push(EV_DROP_STALE, 7, 0);
+        UNLOCK();
     }
     waa_status_cb prev = g_prev_status;
     int r = prev ? prev(user, info) : 0;
@@ -1362,7 +1416,5 @@ static void activate_once(void)
     }
     lg("pinned blm bias=%#lx iface bias=%#lx (hashing %lld ms, activation %lld ms)\n", (unsigned long)bb,
        (unsigned long)ib, g_hash_ms, g_act_ms);
-    g_pin = PIN_OK; /* only now: the control thread exists */
-    LOCK(); O.seq++; UNLOCK();
-    wake();         /* the control thread publishes the first state */
+    publish_pin_ok(); /* the control thread publishes the first state */
 }

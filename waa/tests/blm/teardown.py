@@ -96,6 +96,9 @@ def level4_inside(r, ok, peer, port):
     if st["last_detail"] != "0x118":
         raise Fail(f"L4a: expected 0x300/0x118, got {st}")
     r.wait("blm", r"ReceiveSessionStatus : eCurStatus=0,", 20, mark)
+    d, st0 = _order(r, r"DevMgrDisabledCapCb called  @(\d+)", r"SessionStatusCb: eCurStatus=AAP_SESSION_STATE_DISCONNECTED, iStatus=\d+  @(\d+)",
+                    mark, "a")
+    gap_a = int(st0.group(1)) - int(d.group(1))
     _order(r, r"DevMgrDisabledCapCb called", r"ReceiveSessionStatus : eCurStatus=768", mark, "a")
     if re.search(r"NotifyDeviceNotResponding", _after(r, mark)):
         raise Fail("L4a: the BLM took the device-not-responding path")
@@ -103,7 +106,7 @@ def level4_inside(r, ok, peer, port):
     _ready(r)
     ping_ack(r)
     ok("L4", "a: socket drop -> fake DisabledCap before 0x300/0x118 -> StopSession (IPC: transport 2) -> "
-       "status 0 -> Deactivate; no not-responding path")
+       f"status 0 -> Deactivate; no not-responding path; detach post -> forwarded 0x300 {gap_a} ms")
 
     # b: daemon key bca:3 and daemon 'end'
     peer, mark = _start(r, port, "b", key="bca:3")

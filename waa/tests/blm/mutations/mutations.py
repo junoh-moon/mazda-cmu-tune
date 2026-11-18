@@ -35,8 +35,7 @@ MUTATIONS = {
         ("    for (unsigned i = g_hold_r; n && serial[0] && i != g_hold_w; i++) {",
          "    for (unsigned i = g_hold_r; 0 && serial[0] && i != g_hold_w; i++) {")]),
     11: ("R3: overflow drops the event (round-1 behaviour)", ["L0"], [
-        ("        wait_until_locked(slot_free, -1); /* a BLM queue post: wait for it, never share the slot */\n        direct = 1;",
-         "        wait_until_locked(slot_free, -1); /* a BLM queue post: wait for it, never share the slot */\n        direct = 0;")]),
+        ("        direct = 1;\n    }\n    if (direct) {", "        direct = 0;\n    }\n    if (direct) {")]),
     12: ("R4: wake-byte suppression flag cleared before the drain (round-1 behaviour)", ["L0"], [
         ("static int g_wake_r = -1, g_wake_w = -1;\nstatic void wake(void)\n{\n    int e = errno;\n"
          "    if (g_wake_w >= 0)\n        while (write(g_wake_w, \"w\", 1) < 0 && errno == EINTR) {}",
@@ -66,12 +65,12 @@ MUTATIONS = {
     19: ("T2/F2: retirement does not wait for the delivery in flight", ["L0"], [
         ("    int drained = wait_until_locked(slot_free, 1000);", "    int drained = 1;")]),
     20: ("F4: a departure is swallowed although its device's enable was published", ["L0"], [
-        ("    if (dev_published_locked(gen, handle, serial)) return 0;",
-         "    if (dev_published_locked(gen, handle, serial) && 0) return 0;")]),
+        ("dev_published_locked(gen, handle, serial)) return 0; /* R5-3 */",
+         "(dev_published_locked(gen, handle, serial) && 0)) return 0; /* R5-3 */")]),
     21: ("T4: readiness ignores the BLM's initialised byte", ["L0"], [
         ("         : !g_acm || g_acm[WAA_ACM_INITIALISED] != 1 ? \"blm-init\" /* ACM::Init", "         : 0 ? \"blm-init\" /* ACM::Init")]),
     22: ("F1: SM_SVC_IsRunning=0 from the BLM does not close admission", ["L0"], [
-        ("    if (!r && g_pin == PIN_OK && g_blm_base) {", "    if (0) {")]),
+        ("    if (!r) {\n        Dl_info i;", "    if (0) {\n        Dl_info i;")]),
     23: ("F2: the held backlog is replayed after retirement", ["L0"], [
         ("        for (unsigned i = g_hold_r; i != g_hold_w; i++) kill_locked(&g_hold[i % HOLD_SLOTS]); /* backlog dropped */",
          "        for (unsigned i = g_hold_r; i != g_hold_w; i++) if (!PHYS(g_hold[i % HOLD_SLOTS].kind)) kill_locked(&g_hold[i % HOLD_SLOTS]);"),
@@ -90,10 +89,27 @@ MUTATIONS = {
         ("    if (kind == K_FAKE_DETACH && g_fake_detach_owed) g_fake_detach_owed--;\n    O.seq++;",
          "    if (kind == K_FAKE_DETACH && g_fake_detach_owed) g_fake_detach_owed--;")]),
     29: ("F4: a CDRP type 0 is swallowed although its store was published", ["L0"], [
-        ("    if (type == 0 && !O.retired && !store_published_locked(h.gen, h.serial)) {", "    if (type == 0 && !O.retired) {")]),
-    30: ("F4: departures are matched by handle alone", ["L0"], [
-        ("    return g1 == g2 && h1 == h2 && (!s1[0] || !s2[0] || !strncmp(s1, s2, SERIAL_MAX));",
+        ("    if (type == 0 && !O.retired && !g_pub_unsure && h.serial[0] && !store_published_locked(h.gen, h.serial)) {",
+         "    if (type == 0 && !O.retired && !g_pub_unsure && h.serial[0]) {")]),
+    30: ("F4: departures cancel by handle alone, ignoring the serial", ["L0"], [
+        ("    return g1 == g2 && h1 == h2 && s1[0] && s2[0] && !strncmp(s1, s2, SERIAL_MAX);",
          "    (void)s1; (void)s2;\n    return g1 == g2 && h1 == h2;")]),
+    31: ("R5-1: an overflow waiter takes the slot after retirement", ["L0"], [
+        ("        if (O.retired || (h->kind == K_CDRP ? !O.cdrp_registered || h->gen != g_cdrp_gen : h->gen != g_reg_gen)) {",
+         "        if (0) {")]),
+    32: ("R5-2: the status thread executes the owed post itself", ["L0"], [
+        ("        wake();\n        LOCK();\n        if (!wait_until_locked(detach_done_or_retired, 2000))",
+         "        dispatch_all();\n        wake();\n        LOCK();\n        if (!wait_until_locked(detach_done_or_retired, 2000))")]),
+    33: ("R5-3: departures cancel by an uncertain (serial-less) identity", ["L0"], [
+        ("    if (g_pub_unsure || !serial[0] || dev_published_locked(gen, handle, serial)) return 0; /* R5-3 */",
+         "    if (g_pub_unsure || dev_published_locked(gen, handle, serial)) return 0; /* R5-3 */"),
+        ("        if (!h->dead && h->kind == K_ATTACH && certain_same_dev(h->gen, h->info.handle, s, gen, handle, serial)) {",
+         "        if (!h->dead && h->kind == K_ATTACH && same_dev(h->gen, h->info.handle, s, gen, handle, serial)) {")]),
+    34: ("R5-3: a full publication table is ignored", ["L0"], [
+        ("            if (i == PUB_SLOTS) g_pub_unsure = 1; /* not recorded: identity knowledge is incomplete */",
+         "            if (i == PUB_SLOTS) {} /* not recorded: identity knowledge is incomplete */")]),
+    35: ("R5-4: a stop before activation is forgotten", ["L0"], [
+        ("            if (!now) g_early_stop = 1; /* R5-4", "            if (!now) {} /* R5-4")]),
 }
 
 

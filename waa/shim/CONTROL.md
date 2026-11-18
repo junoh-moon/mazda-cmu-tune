@@ -3,6 +3,14 @@
 Normative. The shim runs inside the jciAAPA process (NA 74.00.324A only). The daemon talks to it
 through one FIFO and one state file. Verified by `waa/tests/blm/run.sh` (L0–L5).
 
+**Accepted residual (stop budget).** A service stop that coincides with the generation's one cold
+listener request (`listen`, or the first `arm` without it) while the receiver does not answer can exceed
+the service manager's 5,002 ms stop budget: retirement waits for that request because the stock
+interface offers no bounded, lifetime-safe request (its reply wait alone is 6,000 ms). With `listen`
+sent at boot the request takes about 10–20 ms in the joined gate and precedes the first phone dial by
+seconds. **v3.3 (review round 5):** no command or field changes; an activation that follows a stop the
+BLM's service loop already saw comes up `retired`.
+
 **Changes in v3.2 (review round 4)** — one new command and one new field; a v3.1 daemon keeps working,
 but should adopt `listen` to close the stop-budget exposure:
 1. New command `listen <ip> <port>`: creates the receiver's TCP listener for this `gen` now. Replies

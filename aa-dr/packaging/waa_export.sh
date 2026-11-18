@@ -1,11 +1,14 @@
 # Sourced after common.sh. Keep the private sibling out of recursive tar.
 waa_members='daemon.log daemon.log.1 state state.bad bt-fail disable-next-start volatile.snap volatile.snap.1 launch.log launch.log.1'
 waa_private_dir() {
-    [ -d "$1" ] && [ ! -L "$1" ] && [ "$(stat -c '%u:%a' "$1")" = "$(id -u):700" ]
+    [ -d "$1" ] && [ ! -L "$1" ] || return 1
+    owner=$(id -u) || return 1
+    case "$(stat -c '%u:%a' "$1")" in "$owner":700|"$owner":[1-7]700) return 0;; *) return 1;; esac
 }
 waa_inventory() (
-    for member in $waa_members; do
+    for member in $waa_members decision-startup.txt; do
         file=$1/$member
+        [ "$member" != decision-startup.txt ] || file=$2
         [ -e "$file" ] || [ -L "$file" ] || continue
         [ -f "$file" ] && [ ! -L "$file" ] || exit 1
         digest=$(hash "$file") || exit 1
@@ -21,7 +24,7 @@ waa_verified() (
         [ "$(stat -c '%u:%a' "$record")" = "$(id -u):600" ] || exit 1
     [ -f "$1" ] && [ ! -L "$1" ] && [ -f "$1.sha256" ] && [ ! -L "$1.sha256" ] || exit 1
     digest=$(hash "$1") && [ "$digest" = "$(awk 'NR==1{print $1}' "$1.sha256")" ] || exit 1
-    rows=$(waa_inventory "$state") || exit 1
+    rows=$(waa_inventory "$state" "$BASE/guard/waa-startup") || exit 1
     { printf 'mx5dr-wireless-export-v1\n%s\n%s\n' "${1##*/}" "$digest"
       [ -z "$rows" ] || printf '%s\n' "$rows"; } | cmp -s - "$record"
 )
@@ -37,13 +40,39 @@ waa_stage() {
     wireless=$stage/wireless
     mkdir "$wireless" || return 1
     source_state=$persist/waa
+    private_ok=yes
     if ! waa_private_dir "$source_state"; then
+        private_ok=no
         file=$BASE/guard/waa-launch-refusal
         if [ ! -L "$BASE" ] && [ ! -L "$BASE/guard" ] && [ -f "$file" ] && [ ! -L "$file" ]; then
-            head -c 256 "$file" > "$wireless/decision-launch-refusal.txt"
+            # An unsafe tree cannot supply a trusted credential filter.
+            msg='wireless configuration selected but the daemon was not started: state_directory'
+            if printf '%s\n' "$msg" | cmp -s - "$file"; then
+                printf '%s\n' "$msg" > "$wireless/decision-launch-refusal.txt"
+            fi
         fi
-        return 1
     fi
+    # Stage the pre-exec record before inspecting the private inventory.
+    # A directory at state.bad or volatile.snap is itself a startup fault.
+    file=$BASE/guard/waa-startup
+    if [ -e "$file" ] || [ -L "$file" ]; then
+        [ ! -L "$BASE" ] && [ ! -L "$BASE/guard" ] && [ -f "$file" ] &&
+            [ ! -L "$file" ] && [ "$(stat -c %s "$file")" -le 96 ] || return 1
+        if [ "$private_ok" != yes ] || ! waa_public_file "$file"; then
+            # Without a trusted credential comparison, emit only a constant
+            # stage in the partial archive. No input bytes reach the USB.
+            stage_name=$(awk '
+                NR==1 && /^boot=[0-9a-f-]+ launching$/ {s="launching"; next}
+                NR==2 && /^failed=storage_open errno=[0-9]+$/ {s="storage_open"; next}
+                NR==2 && /^failed=snapshot_start errno=[0-9]+$/ {s="snapshot_start"; next}
+                {exit 1}
+                END {if (!s) exit 1; print s}' "$file") &&
+                printf '%s\n' "$stage_name" > "$wireless/startup-stage.txt"
+            return 1
+        fi
+        cp "$file" "$wireless/decision-startup.txt" || return 1
+    fi
+    [ "$private_ok" = yes ] || return 1
     for member in prepare last consumed launch-refusal; do
         file=$BASE/guard/waa-$member
         [ -e "$file" ] || [ -L "$file" ] || continue
@@ -107,7 +136,8 @@ waa_verify_staged() (
     for file in "$wireless"/*; do
         cmp -s "$file" "$check_dir/$prefix/${file##*/}" || exit 1
     done
-    captured=$(waa_inventory "$wireless") && current=$(waa_inventory "$source_state") &&
+    captured=$(waa_inventory "$wireless" "$wireless/decision-startup.txt") &&
+        current=$(waa_inventory "$source_state" "$BASE/guard/waa-startup") &&
         [ "$captured" = "$current" ] || exit 1
     printf '%s' "$captured"
 )

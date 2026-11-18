@@ -44,7 +44,8 @@ printf 'installation_path=%s\ndiagnostics_path=%s\n' "$BASE" "$stage_path" >> "$
 diagnostic_partial=0
 wireless=
 wireless_complete=yes
-if [ "$persist_ok" = 1 ] && { [ -e "$persist/waa" ] || [ -L "$persist/waa" ] || [ -e "$BASE/guard/waa-last" ]; }; then
+if [ "$persist_ok" = 1 ] && { [ -e "$persist/waa" ] || [ -L "$persist/waa" ] ||
+    [ -e "$BASE/guard/waa-last" ] || [ -e "$BASE/guard/waa-startup" ]; }; then
     . "$HERE/waa_export.sh"
     if [ "${MX5DR_FINISH_RC:-0}" != 0 ]; then
         wireless_complete=no

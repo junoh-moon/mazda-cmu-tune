@@ -13,8 +13,9 @@ if [ ! -e "$state" ] && [ ! -L "$state" ]; then
     echo waa_stop=not_running
     exit 0
 fi
-[ ! -L "$state" ] && [ "$(stat -c '%u:%a' "$state")" = "$(id -u):700" ] && [ -d "$state" ] ||
-    timeout_result unsafe_state
+[ ! -L "$state" ] && [ -d "$state" ] || timeout_result unsafe_state
+owner=$(id -u)
+case "$(stat -c '%u:%a' "$state")" in "$owner":700|"$owner":[1-7]700) ;; *) timeout_result unsafe_state;; esac
 for name in lock launch.lock; do
     [ ! -L "$state/$name" ] && { [ ! -e "$state/$name" ] || [ -f "$state/$name" ]; } || timeout_result "unsafe_$name"
 done

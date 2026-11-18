@@ -381,11 +381,14 @@ if [ "$wireless_complete" != yes ]; then
     fail "Incomplete wireless capture; archive and diagnostics retained at $dest/$name.partial; nothing verified"
 fi
 if [ -n "$wireless" ]; then
-    waa_verify_staged "$name.partial" "$name" || fail 'Wireless archive readback failed; archive, originals and diagnostics retained'
-    echo 'wireless_export=verified'
+    wireless_rows=$(waa_verify_staged "$name.partial" "$name") || fail 'Wireless archive readback failed; archive, originals and diagnostics retained'
 fi
 printf '%s  %s\n' "$digest" "$name" > "$name.sha256"
 mv "$name.partial" "$name"
+if [ -n "$wireless" ]; then
+    sync && waa_record_export "$name" "$wireless_rows" || fail 'USB archive retained; wireless receipt incomplete'
+    echo 'wireless_export=verified'
+fi
 rm -rf "$stage"
 sync
 echo "$dest/$name"

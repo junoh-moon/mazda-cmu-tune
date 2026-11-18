@@ -110,6 +110,18 @@ exit "$rc"
         self.assertIn('alive=exit_evidence_unconfirmed', screen)
         self.assertTrue((self.state / 'daemon.stop').is_dir())
 
+    def test_stalled_launcher_still_leaves_a_stop_fence(self):
+        sleeper = self.r.root / 'test-bin/sleep'
+        sleeper.write_text('#!/bin/sh\nexit 0\n')
+        sleeper.chmod(0o700)
+        self.addCleanup(sleeper.unlink)
+        with (self.state / 'launch.lock').open('w') as held:
+            fcntl.flock(held, fcntl.LOCK_EX)
+            rc, screen = self.r.sh('sh /tmp/mnt/sda1/stop_waa.sh', 'stalled launcher')
+        self.assertNotEqual(rc, 0, screen)
+        self.assertIn('waa_stop=timeout alive=launcher', screen)
+        self.assertTrue((self.state / 'daemon.stop').is_file())
+
     def test_finish_timeout_retains_active_logs(self):
         logs = self.r.base / 'logs'
         logs.mkdir()

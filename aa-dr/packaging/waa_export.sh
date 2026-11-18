@@ -109,8 +109,12 @@ waa_verify_staged() (
     done
     captured=$(waa_inventory "$wireless") && current=$(waa_inventory "$source_state") &&
         [ "$captured" = "$current" ] || exit 1
+    printf '%s' "$captured"
+)
+waa_record_export() (
+    # Only a synced final archive and sidecar may release a sealed segment.
     tmp=$(mktemp "$source_state/.export.XXXXXX") || exit 1
-    { printf 'mx5dr-wireless-export-v1\n%s\n%s\n' "$2" "$digest"
-      [ -z "$captured" ] || printf '%s\n' "$captured"; } > "$tmp" &&
+    { printf 'mx5dr-wireless-export-v1\n%s\n%s\n' "$1" "$digest"
+      [ -z "$2" ] || printf '%s\n' "$2"; } > "$tmp" &&
         chmod 0600 "$tmp" && mv -f "$tmp" "$source_state/export.verified" && sync
 )

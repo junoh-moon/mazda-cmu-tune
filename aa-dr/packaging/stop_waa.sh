@@ -26,10 +26,20 @@ esac
 limit=120
 [ -z "$ROOT" ] || limit=${MX5DR_FIXTURE_STOP_WAIT:-120}
 elapsed=0
+publish_stop() {
+    if [ ! -e "$state/daemon.stop" ] && [ ! -L "$state/daemon.stop" ]; then
+        (set -C; : > "$state/daemon.stop") || timeout_result fence
+    fi
+    sync || timeout_result fence_sync
+}
 wait_lock() {
     while ! flock -n "$1"; do
         result=stopped
-        [ "$elapsed" -lt "$limit" ] || timeout_result "$2"
+        if [ "$elapsed" -ge "$limit" ]; then
+            # A stalled launcher must still see the fence when it resumes.
+            [ "$2" != launcher ] || publish_stop
+            timeout_result "$2"
+        fi
         sleep 1; elapsed=$((elapsed+1))
     done
 }
@@ -39,10 +49,7 @@ wait_lock 8 launcher
 exec 7>>"$state/lock"
 daemon_seen=no
 if ! flock -n 7; then result=stopped; daemon_seen=yes; fi
-if [ ! -e "$state/daemon.stop" ] && [ ! -L "$state/daemon.stop" ]; then
-    (set -C; : > "$state/daemon.stop") || timeout_result fence
-fi
-sync || timeout_result fence_sync
+publish_stop
 cancel_ok=yes
 waa_guard_exec
 if [ -n "$waa_guard" ]; then

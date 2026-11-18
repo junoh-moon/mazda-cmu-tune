@@ -1,5 +1,6 @@
 """Wireless evidence boundaries alongside legacy synthetic-install tests."""
 import fcntl
+import os
 import subprocess
 import tarfile
 import unittest
@@ -63,6 +64,22 @@ class WirelessEvidence(unittest.TestCase):
                           tar.extractfile(f.member(tar, 'wireless-stop.txt')).read())
         self.assertTrue((state / 'daemon.stop').exists())
         self.assertEqual((state / 'daemon.log').read_text(), 'still running\n')
+
+    def test_final_archive_rename_failure_cannot_authorize_reclamation(self):
+        f = self.fixture(test_debug_export.DebugExportTests)
+        state = f.base.parent / 'waa'
+        state.mkdir(mode=0o700)
+        (state / 'daemon.log.1').write_bytes(b'sealed evidence')
+        commands = f.root / 'commands'
+        commands.mkdir()
+        mv = commands / 'mv'
+        mv.write_text('#!/bin/sh\ncase "$1" in *.tar.partial) exit 1;; esac\nexec /bin/mv "$@"\n')
+        mv.chmod(0o755)
+        f.env['PATH'] = str(commands) + os.pathsep + os.environ['PATH']
+        self.assertNotEqual(f.run_export().returncode, 0)
+        self.assertFalse(list(f.dest.glob('*.tar')))
+        self.assertFalse((state / 'export.verified').exists())
+        self.assertEqual((state / 'daemon.log.1').read_bytes(), b'sealed evidence')
 
     def test_verified_purge_rechecks_bytes_and_processes(self):
         f = self.fixture(test_purge.PurgeTests)

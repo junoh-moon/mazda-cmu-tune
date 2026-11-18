@@ -126,10 +126,10 @@ def ping_ack(r, timeout=8):
     """A ping posted now must be completed by the BLM worker (G2: after every teardown)."""
     mark = len(r.text("blm"))
     r.peer("ping-mark")
-    want = int(r.wait("blm", r"^PEER ping-mark want=(\d+)", 5, mark).group(1))
+    want = int(r.wait("blm", r"PEER ping-mark want=(\d+)", 5, mark).group(1))
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
-        done = [int(x) for x in re.findall(r"^PEER ping done=(\d+)", r.text("blm")[mark:], re.M)]
+        done = [int(x) for x in re.findall(r"PEER ping done=(\d+)", r.text("blm")[mark:], re.M)]
         if done and max(done) >= want:
             return
         time.sleep(0.05)
@@ -141,8 +141,8 @@ PING_BUDGET_MS = 2000  # conservative bound, far below jciAAPA's 30 s SM ping ti
 
 def l5_check(text):
     """Returns (ok, message) for one BLM transcript."""
-    lats = [int(x) for x in re.findall(r"^PEER ping done=\d+ lat=(-?\d+)ms", text, re.M)]
-    ages = [int(x) for x in re.findall(r"^PEER ping-outstanding age=(\d+)ms", text, re.M)]
+    lats = [int(x) for x in re.findall(r"PEER ping done=\d+ lat=(-?\d+)ms", text, re.M)]
+    ages = [int(x) for x in re.findall(r"PEER ping-outstanding age=(\d+)ms", text, re.M)]
     if len(lats) < 20:
         return False, f"only {len(lats)} ping samples"
     if min(lats) < 0:
@@ -167,7 +167,7 @@ def l5_selftest():
 
 def settings_records(text):
     """Last SerialID_AA value the BLM wrote, as a list of 5-field records."""
-    vals = re.findall(r"^PEER settings SerialID_AA=(.*)\|end$", text, re.M)
+    vals = re.findall(r"PEER settings SerialID_AA=(.*)\|end$", text, re.M)
     if not vals:
         return None
     f = vals[-1].split(",")
@@ -177,20 +177,56 @@ def settings_records(text):
 SEED = [("PAIREDUSB00000001", "0017", "0001", "0001", "0001")] + [("", "0000", "0000", "0000", "0000")] * 9
 
 
+def host_threads(root):
+    """Host view of a process tree: per thread its name, wchan and current syscall line."""
+    out, todo = [], [root]
+    while todo:
+        pid = todo.pop()
+        try:
+            todo += [int(c) for t in os.listdir(f"/proc/{pid}/task")
+                     for c in open(f"/proc/{pid}/task/{t}/children").read().split()]
+            for t in sorted(os.listdir(f"/proc/{pid}/task"), key=int):
+                b = f"/proc/{pid}/task/{t}/"
+                rd = lambda n: open(b + n).read().strip() if os.path.exists(b + n) else "?"
+                out.append(f"{pid}/{t} {rd('comm')} wchan={rd('wchan')} syscall={rd('syscall')}")
+        except OSError:
+            continue
+    return "\n".join(out) + "\n"
+
+
+def rm_init_stall(text):
+    """Classify (never retry) the BLM worker stalling inside the stock RM consumer's init: the RM
+    dispatch thread has started polling, the worker never reached RM_CONS_AddNewConsumerConnection, and
+    no shim hook had been called yet (no devmgr / CDRP registration reached the peers)."""
+    i = text.rfind("rm_cons_ipc_dispatch_thr:")
+    if i < 0 or "RM_CONS_AddNewConsumerConnection" in text[i:]:
+        return None
+    hooks = re.search(r"PEER (devmgr register|cdrp device-signal)", text)
+    return ("L2: BLM worker stalled inside the stock RM consumer init (dispatch thread polling, no "
+            "RM_CONS_AddNewConsumerConnection); shim hooks called before it: "
+            + ("YES - investigate" if hooks else "none") + " (cause not established, see jciaapa/DESIGN.md §8)")
+
+
 def level2(r, ok, pin_fail=False, stock=False):
     Fail = r.Fail
     r.wait("blm", r"^LOG \d ServiceRun: AAPA running", 60)
     r.wait("blm", r"aap_create_session returns 0", 90)
     r.wait("blm", r"SendSetAttribute: method in", 60)
     for _ in range(50):
-        rep = r.dbus(r.hmi_bus, "SetVehicleBtMacAddress", "string:02:00:00:00:00:02", "uint32:17")
+        try:
+            rep = r.dbus(r.hmi_bus, "SetVehicleBtMacAddress", "string:02:00:00:00:00:02", "uint32:17")
+        except subprocess.TimeoutExpired:
+            why = rm_init_stall(r.text("blm"))
+            if why:  # evidence for the next occurrence: where every host thread of the BLM process waits
+                (r.report / f"{r.rig.root.name}-rm-stall-threads.txt").write_text(host_threads(r.blm.pid))
+            raise Fail(why or "L2: SetVehicleBtMacAddress got no reply in 20 s")
         if rep.returncode == 0:
             break
         time.sleep(0.2)
     else:
         raise Fail(f"SetVehicleBtMacAddress failed: {rep.stderr}")
-    m = r.wait("blm", r"^PEER devmgr mirror table .* owner=(\S+)\+(0x[0-9a-f]+|0)$", 60)
-    c = r.wait("blm", r"^PEER cdrp device-signal enable=1 cb=\S+ owner=(\S+)\+(0x[0-9a-f]+|0)$", 30)
+    m = r.wait("blm", r"PEER devmgr mirror table .* owner=(\S+)\+(0x[0-9a-f]+|0)$", 60)
+    c = r.wait("blm", r"PEER cdrp device-signal enable=1 cb=\S+ owner=(\S+)\+(0x[0-9a-f]+|0)$", 30)
     r.wait("blm", r"RegisterProcess: eDevMgrRegisterProcess success", 30)
     r.wait("blm", r"ReceiveDeviceSettings: Get DeviceSettings success", 30)
     if pin_fail or stock:
@@ -209,8 +245,14 @@ def level2(r, ok, pin_fail=False, stock=False):
     if m.group(1) != "libwaa-jciaapa.so" or c.group(1) != "libwaa-jciaapa.so":
         raise Fail(f"L2: registrations not wrapped: {m.group(0)} / {c.group(0)}")
     st = r.wait_state(lambda s: s["pin"] == "ok" and s["ready"] == "1", "ready", 30)
+    # R5: the synchronous cost the first H1/H7 call adds to the BLM's init path (pthread_once: find
+    # objects, hash both files, resolve, directory/log/FIFO/pipe setup, control-thread creation)
+    act = re.search(r"pinned .*\(hashing (\d+) ms, activation (\d+) ms\)", (r.rig.tmp / "waa/log").read_text())
+    if not act:
+        raise Fail("L2: no activation timing in the shim log")
     ok("L2", f"BLM service running: worker + AapProc up, aap_create_session=0, devmgr mirror table and CDRP "
-       f"device callback wrapped (seen at the peers), settings ready; shim ready=1 gen={st['gen']}")
+       f"device callback wrapped (seen at the peers), settings ready; shim ready=1 gen={st['gen']}; "
+       f"synchronous activation on the BLM init thread {act.group(2)} ms (hashing {act.group(1)} ms, qemu)")
 
 
 def level3(r, ok, levels):
@@ -226,7 +268,7 @@ def level3(r, ok, levels):
     peer = connect(port, 5)
     version_request(peer)  # aap_service started a type-2 session on our socket
     r.wait("blm", rf"Store the connected DeviceInfo: .*Serial={PSEUDO}", 10, mark)
-    r.wait("blm", rf"^IPC devinfo transport=2 serial={PSEUDO}", 10, mark)
+    r.wait("blm", rf"IPC devinfo transport=2 serial={PSEUDO}", 10, mark)
     r.wait("blm", r"StartSession: aap_start_session returns 0", 15, mark)
     ok("L3", "a: arm -> aap_update_info listener -> TCP accept -> fake devmgr attach -> BLM StoreDeviceInfo/"
        "StartSession -> start request at the IPC boundary carries transport 2 -> VersionRequest 1.5")
@@ -280,15 +322,23 @@ def shutdown(r, ok, label):
     loop of control-thread activity. MALLOC_CHECK_/MALLOC_PERTURB_ are set for the BLM process."""
     import threading
     stop = threading.Event()
-    sent = [0]
+    sent = [0, 0]
+    # R1: `arm` (which touches the live session and runs one IPC) is issued throughout ServiceTerm;
+    # from idle it is cycled with `end` so that arms keep passing the readiness check.
+    cycle = [b"arm 02:00:00:00:00:0c 127.0.0.1 5299 shutdown phone\n", b"status\n"]
+    if label.startswith("idle"):
+        cycle.insert(1, b"end\n")
 
     def spam():
+        i = 0
         while not stop.is_set():
             try:
                 fd = os.open(r.rig.tmp / "waa/ctl", os.O_WRONLY | os.O_NONBLOCK)
-                os.write(fd, b"status\n")
+                os.write(fd, cycle[i % len(cycle)])
                 os.close(fd)
                 sent[0] += 1
+                sent[1] += cycle[i % len(cycle)].startswith(b"arm")
+                i += 1
             except OSError:
                 pass
             time.sleep(0.002)
@@ -318,9 +368,18 @@ def shutdown(r, ok, label):
     t.join()
     text = r.text("blm")[mark:]
     destroyed = re.search(r"aap_destroy_session returns 0", text)
-    if re.search(r"^PEER crash (pc|lr)=\S+ \S*libwaa", text, re.M) or re.search(r"glibc detected", text[:destroyed.start()]):
+    if re.search(r"PEER crash (pc|lr)=\S+ \S*libwaa", text, re.M) or re.search(r"glibc detected", text[:destroyed.start()]):
         raise Fail_(r, f"shutdown {label}: fault in the shim or before destroy\n{text[-3000:]}")
     aborted = "glibc detected" in text
+    if label != "absent":
+        st = dict(kv.split("=", 1) for kv in (r.rig.tmp / "waa/state").read_text().split())
+        if st.get("ready") != "0" or st.get("retired") != "1" or st.get("why") != "retired":
+            raise Fail_(r, f"shutdown {label}: after the boundary the shim must be retired with ready=0: {st}")
+        if st.get("last_cmd") not in ("arm-refused:retired", "status", "end"):
+            raise Fail_(r, f"shutdown {label}: a command after retirement was not refused: {st}")
+        if re.search(r"PEER .*(attach|detach).*WAA-|Serial=WAA-", text[text.find("ServiceTerm: Terminating"):], re.M) \
+                and label.startswith("idle"):
+            raise Fail_(r, f"shutdown {label}: a fake device callback reached the retiring BLM\n{text[-3000:]}")
     if label != "absent" and not aborted and (c0 is None or c1 is None or c1 <= c0):
         raise Fail_(r, f"shutdown {label}: the shim stopped answering after destroy ({c0} -> {c1})")
     deadline = time.monotonic() + 10
@@ -339,7 +398,8 @@ def shutdown(r, ok, label):
     who = "absent" if label.startswith("absent") else "the shim " + label
     extra = "" if c0 is None or c1 is None else f", shim answered {c1 - c0} commands after destroy"
     ok("L4", f"shutdown with {who}: ServiceRun -> ServiceTerm -> UnInit -> aap_destroy_session, {how}; "
-       f"MALLOC_CHECK_=3/MALLOC_PERTURB_=165, {sent[0]} control commands sent{extra}, no fault in the shim")
+       f"MALLOC_CHECK_=3/MALLOC_PERTURB_=165, {sent[0]} control commands ({sent[1]} arm) sent{extra}, "
+       "no fault in the shim" + ("" if label.startswith("absent") else ", retired with ready=0 after the boundary"))
 
 
 def Fail_(r, msg):

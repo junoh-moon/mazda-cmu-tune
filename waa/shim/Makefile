@@ -1,6 +1,6 @@
 # waa_shim: jciAAPA preload for native wireless AA (NA 74.00.324A only).
 # Same ARM flags as aa-dr's product objects (aa-dr/Makefile ARM_FLAGS), C99/gnu99, PIC,
-# hidden by default with the seven hook symbols exported.
+# hidden by default with the eight hook symbols exported.
 MAIN := $(shell git -C $(CURDIR) rev-parse --path-format=absolute --git-common-dir 2>/dev/null | xargs -r dirname)
 CROSS_COMPILE ?= $(MAIN)/aa-dr/tools/m3-toolchain/bin/arm-cortexa9_neon-linux-gnueabi-
 CC := $(CROSS_COMPILE)gcc
@@ -8,13 +8,11 @@ READELF := $(CROSS_COMPILE)readelf
 ARM_FLAGS = -march=armv7-a -mtune=cortex-a9 -mfpu=neon -mfloat-abi=softfp -marm
 CFLAGS = -std=gnu99 -Os -Wall -Wextra -Werror -fPIC -fvisibility=hidden -fno-omit-frame-pointer $(ARM_FLAGS)
 OUT ?= $(CURDIR)/build
-# Test-only negative controls (waa/tests/blm/run.sh --mutations); never set for the product.
-MUTATION ?= 0
-ifneq ($(MUTATION),0)
-CFLAGS += -DWAA_MUTATION=$(MUTATION)
-endif
-EXPORTS = CDRP_ConnectedDeviceSignal_enable CDRP_SetConfirmationDialogResult CDRP_SetDeviceSettings aap_device_connection_status \
-          aap_start_session eDevMgrGetDeviceSettings eDevMgrRegisterProcess
+# No build variable selects behaviour: the gate's negative controls patch a disposable copy of
+# the source (waa/tests/blm/mutations/).
+EXPORTS = CDRP_ConnectedDeviceSignal_enable CDRP_SetConfirmationDialogResult CDRP_SetDeviceSettings RM_CONS_UnsubscribeFromEvent \
+          aap_device_connection_status aap_start_session eDevMgrGetDeviceSettings eDevMgrRegisterProcess
+FORBIDDEN_IMPORTS = alarm gettimeofday nanosleep sleep time usleep
 
 all: $(OUT)/libwaa-jciaapa.so
 
@@ -28,6 +26,8 @@ $(OUT)/libwaa-jciaapa.so: waa_shim.c sha256.c sha256.h waa_abi.h Makefile
 	  [ "$$exp" = "$(EXPORTS) " ] || { echo "unexpected exports: $$exp"; rm -f $@; exit 1; }
 	@vers=$$($(READELF) -V $@ | grep -o 'GLIBC_[0-9.]*' | sort -u | tr '\n' ' '); \
 	  [ "$$vers" = "GLIBC_2.4 " ] || { echo "unexpected symbol versions: $$vers"; rm -f $@; exit 1; }
+	@und=$$($(READELF) --dyn-syms -W $@ | awk '$$7=="UND" {sub(/@.*/,"",$$8); print " " $$8 " "}'); \
+	  for f in $(FORBIDDEN_IMPORTS); do case "$$und" in *" $$f "*) echo "forbidden import $$f"; rm -f $@; exit 1;; esac; done
 	@echo "built $@"
 
 clean:

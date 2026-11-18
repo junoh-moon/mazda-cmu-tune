@@ -201,6 +201,11 @@ EXPORT int msgsnd(int id, const void *msg, size_t size, int flags)
 }
 
 /* ---- log tap ---------------------------------------------------------------------------- */
+/* "on-log <pattern> <command>": run <command> once, synchronously on the logging thread, when the
+ * BLM logs a line containing <pattern> (drives a hook-side event into a chosen window). */
+static void command(char *l);
+static char onlog_pat[64], onlog_cmd[64];
+static pthread_mutex_t onlog_mx = PTHREAD_MUTEX_INITIALIZER;
 EXPORT int COMMON_Log_Acceptable(int level) { return level <= 6; }
 /* Two call shapes occur in the BLM: (lvl, mask, module, file, func, line, fmt, ...) and
  * (lvl, mask, module, file, func, line, "BLM_AAPA", fmt, ...). */
@@ -218,6 +223,17 @@ EXPORT int COMMON_Log_Write(int level, int mask, const void *module, const char 
     va_end(ap);
     b[strcspn(b, "\n")] = 0;
     printf("LOG %d %s: %s  @%ld\n", level, func ? func : "", b, now_ms());
+    char run[64] = "";
+    pthread_mutex_lock(&onlog_mx);
+    if (onlog_pat[0] && strstr(b, onlog_pat)) {
+        snprintf(run, sizeof run, "%s", onlog_cmd);
+        onlog_pat[0] = 0;
+    }
+    pthread_mutex_unlock(&onlog_mx);
+    if (run[0]) {
+        printf("PEER on-log fired in %s: %s\n", func ? func : "", run);
+        command(run);
+    }
     return 0;
 }
 
@@ -371,6 +387,16 @@ static void command(char *l)
     else if (sscanf(l, "cdrp %u %63s", &type, serial) == 2 && cdrp) r = cdrp(type, serial);
     else if (sscanf(l, "clock-jump %u", &type) == 1) { clock_offset += (long)type; r = 0; }
     else if (!strcmp(l, "stop")) { running = 0; r = 0; }
+    else if (!strncmp(l, "on-log ", 7)) {
+        char pat[64], c[64];
+        if (sscanf(l + 7, "%63s %63[^\n]", pat, c) == 2) {
+            pthread_mutex_lock(&onlog_mx);
+            snprintf(onlog_cmd, sizeof onlog_cmd, "%s", c);
+            snprintf(onlog_pat, sizeof onlog_pat, "%s", pat);
+            pthread_mutex_unlock(&onlog_mx);
+            r = 0;
+        }
+    }
     else if (!strcmp(l, "ping-mark")) {
         pthread_mutex_lock(&pm);
         unsigned want = pw;

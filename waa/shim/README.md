@@ -2,13 +2,14 @@
 
 Makes the stock jciAAPA (NA 74.00.324A `jci/aapa/blmjciaapa.so`) run its ordinary wired session state
 machine for a phone that reached `aap_service` over TCP. Daemon contract: [CONTROL.md](CONTROL.md).
-Gate: `waa/tests/blm/run.sh` (and `--mutations`). Design and evidence (addresses, layouts):
+Gate: `waa/tests/blm/run.sh` (and `--mutations`, whose controls patch a temporary copy of the source:
+`waa/tests/blm/mutations/`). Design and evidence (addresses, layouts):
 `private/research/wireless-aa-20261118/jciaapa/DESIGN.md` (private).
 
 Build: `make -C waa/shim [OUT=dir] [CROSS_COMPILE=...]` with the pinned m3 GCC 4.9 toolchain and
 aa-dr's ARM flags. The Makefile rejects TEXTREL, any NEEDED beyond libc/libdl/libpthread and any
-export beyond the seven hook symbols; only `GLIBC_2.4` symbol versions are required. `MUTATION=<n>`
-builds a test-only negative control (never for the product).
+export beyond the eight hook symbols, and any import of `time`/`sleep`-family functions; only
+`GLIBC_2.4` symbol versions are required. No build variable changes behaviour.
 
 | Hook | Kind | Wireless action |
 |---|---|---|
@@ -18,25 +19,51 @@ builds a test-only negative control (never for the product).
 | `aap_device_connection_status` | export | transport 1 → 2 for the pseudo serial |
 | `CDRP_SetDeviceSettings`, `CDRP_SetConfirmationDialogResult` | export | the pseudo serial never reaches jciCDRP; MTP mode ends the wireless attempt |
 | `CDRP_ConnectedDeviceSignal_enable` | export | pin ok: wraps the CDRP device callback (events held during a wireless session) |
+| `RM_CONS_UnsubscribeFromEvent` | export | lifecycle boundary: retires the shim (see below), then forwards |
 | libaap_interface session status word (+0x24) | data, chained | installed only from `aap_start_session` or `arm` (session known live); never touched on a timer |
 
 **Activation.** Nothing happens at load time. The first H1/H7 call (jciAAPA's init path) pins
 `/jci/aapa/blmjciaapa.so` and `/usr/lib/libaap_interface.so` by whole-file SHA-256 plus two literal
-words, synchronously (34 ms in the gate under qemu on the development host). Only then are the control
-directory and thread created. A process that never loads the BLM gets no files and no thread; a failed
+words, synchronously, then creates the control directory, log, FIFO, wake pipe and control thread; the
+whole synchronous activation is reported by L2 (`activation N ms`; see the round-2 report for the
+measured value under qemu). `pin=ok` is published only after the control thread exists; every caller
+crosses the `pthread_once` boundary, so no caller substitutes callbacks before the outcome is final. A process that never loads the BLM gets no files and no thread; a failed
 pin leaves a `pin=failed` state file, no FIFO, and every hook forwarding the caller's own arguments.
 errno is preserved across shim-side work; real functions are resolved once during activation from
 the defining library's handle (`dlopen(RTLD_NOLOAD)` + `dlsym`, because the BLM's dependencies are not
 in the global scope).
 
-**Threads.** Hooks run on BLM threads: no file I/O, no locks, no sleeping, no logging. They may call
-the BLM's own callbacks (which post to its worker queue, as its devmgr thread does) and write one byte
-to a private nonblocking pipe that wakes the control thread. Device events that arrive while a wireless
-session or its teardown owns jciAAPA's device record go into single-producer rings (devmgr thread,
-D-Bus thread) and are replayed in order by the control thread once the old session's terminal status
-has been forwarded to the BLM (its ClearDeviceInfo job is then ahead of them in the worker queue).
-The control thread sleeps in `poll` without timeout while idle; diagnostics pushed by hooks while idle
-are logged late. All timers use CLOCK_MONOTONIC.
+**Ownership record.** One mutex protects the attempt state and its token, who owns the receiver
+session (wireless attempt *n* or wired, set in `aap_start_session`), teardown/unconfirmed/detach debt,
+the hold queue, identity and readiness inputs. Critical sections only assign and copy; the mutex is
+never held across a call into the BLM, a real function or any I/O: the decision is taken under the
+lock and executed after it. A status is attributed through the owner and attempt token; the fake
+attach decided at TCP accept is posted only if that attempt is still the current one when it is
+posted. Hooks do no file I/O, no sleeping, no logging; after each change they write one nonblocking
+byte to a private pipe (EINTR retried, EAGAIN means already readable). The control thread drains the
+pipe and then re-evaluates all work before it sleeps (`poll` without timeout while idle). All timers
+use CLOCK_MONOTONIC.
+
+**Hold queue.** Device events (devmgr attach/detach, CDRP device signals) that arrive while a wireless
+session or its teardown owns jciAAPA's device record go into one queue of 32 entries, in arrival
+order across sources and safe with any number of producers. One phone plus one USB device produce at
+most about six events during a hold (attach, detach, CDRP 4/0 per device, plus a repeated attach), so
+32 leaves a wide margin. A device that leaves while held cancels its attach(es) and its CDRP store; a
+re-registration or disable of a callback makes entries for the old target stale (dropped). On
+overflow the extra event is delivered immediately (never dropped), the attempt ends, and wireless is
+unavailable for the rest of the process (`overflow=1`). Held events are replayed by the control thread
+after the old session's terminal status has been forwarded to the BLM (its ClearDeviceInfo job is then
+ahead of them in the worker queue).
+
+**Retirement.** `AapProc::UnInit` calls `AapConnectionManager::UnInit` (which stops an active session,
+then calls `UnsubscribeFromRMEvent` → `RM_CONS_UnsubscribeFromEvent`) strictly before `RaceAap::UnInit`
+(→ `aap_destroy_session`); this is the only call site of that import in the BLM. At that boundary the
+shim waits for an `arm` in flight (one IPC, ≤ ~6 s), ends any attempt without a fake callback, and
+retires for the life of the process: `ready=0` (`why=retired`), `arm` refused, the remembered session
+address cleared, no session access on any thread, held and later device events forwarded unchanged.
+`AapConnectionManager::UnInit` does nothing when its own Init did not complete, but Init enables the
+CDRP device signal only on its success path, immediately before it marks itself initialised; without
+that registration `ready` stays 0, so no `arm` can have succeeded in that case.
 
 **Teardown.** Every wireless end is a fake devmgr detach (a cable pull) queued on the BLM worker. If
 the end comes before the receiver acknowledged the start, the detach is held until its next status
@@ -57,5 +84,20 @@ Accepted and implemented: see `private/.../jciaapa/DESIGN.md` §7. Rejected, wit
   (assertions use the BLM log, the peer libraries and the IPC boundary).
 - *Descriptor-relative, no-follow file handling:* everything on the CMU runs as root; the minimal
   `lstat` owner/type/mode check plus `O_EXCL` state temp file is the agreed sanity check.
+
+## Review decisions (round 2, 2026-11-18)
+
+Accepted (R1–R8): see the round-2 table in `private/.../jciaapa/DESIGN.md` §8. Not accepted:
+
+- *Reconciling physical device presence after an unconfirmed cleanup:* documented residual. A USB
+  phone plugged in while a receiver did not confirm a stop may need a re-plug; wireless stays
+  unavailable until the next clean terminal status. Reconciling would need a devmgr device-list
+  re-query and a synthetic re-attach, which is more state than the case justifies.
+- *FIFO inode-replacement monitoring:* private 0700 directory, single owner, restart detection by
+  `gen`; replacing the FIFO is not a realistic event.
+- *Grammar hardening of the FIFO parser beyond what the single-writer daemon sends:* the daemon is the
+  only writer and sends fixed formats; the parser already rejects NUL, over-long lines and bad keys.
+- *No `eDevMgr` deregistration hook:* the BLM imports no devmgr deregistration function; retirement
+  covers its shutdown.
 
 Not validated on the CMU: QEMU/PRoot runs with peer stubs are not vehicle validation.

@@ -48,7 +48,7 @@ def _start(r, port, label, key="02:00:00:00:00:0a", auth=False):
 def _wireless_stops_marked_wifi(r, mark, serial, what):
     """G3: every stop's device-connection-status request for this session, as it leaves the BLM
     process, carries transport 2 and the session's serial."""
-    rows = re.findall(rf"^IPC devconn status=(0x10[01]) transport=(\d+) serial={re.escape(serial)}$", _after(r, mark), re.M)
+    rows = re.findall(rf"IPC devconn status=(0x10[01]) transport=(\d+) serial={re.escape(serial)}$", _after(r, mark), re.M)
     if not rows or any(t != "2" for _, t in rows):
         raise r.Fail(f"L4 {what}: device-connection-status for {serial} at the IPC boundary: {rows}")
 
@@ -93,7 +93,7 @@ def level4_inside(r, ok, peer, port):
     # b: daemon key bca:3 and daemon 'end'
     peer, mark = _start(r, port, "b", key="bca:3")
     r.wait("blm", r"Store the connected DeviceInfo: .*Serial=WAA-BCA3", 10, mark)
-    r.wait("blm", r"^IPC devinfo transport=2 serial=WAA-BCA3", 10, mark)
+    r.wait("blm", r"IPC devinfo transport=2 serial=WAA-BCA3", 10, mark)
     r.ctl("end")
     _idle(r, "control")
     r.wait("blm", r"ReceiveSessionStatus : eCurStatus=0,", 20, mark)
@@ -123,7 +123,7 @@ def level4_inside(r, ok, peer, port):
     r.peer("usb-mtp-attach")
     r.peer("usb-mtp-attach")
     r.peer("cdrp 4 USBMTP0001")
-    r.wait("blm", r"^PEER cdrp inject type=4", 10, mark)
+    r.wait("blm", r"PEER cdrp inject type=4", 10, mark)
     time.sleep(1.5)
     t = _after(r, mark)
     if "DeviceType=0x05019" in t or "Store the connected MTP DeviceInfo" in t:
@@ -154,7 +154,7 @@ def level4_inside(r, ok, peer, port):
     clear, store = _order(r, r"Clear the connected DeviceInfo", r"Store the connected DeviceInfo: .*Serial=USBAOA0001",
                           mark, "d")
     t = _after(r, mark)
-    r.wait("blm", r"^IPC devinfo transport=1 serial=USBAOA0001", 10, mark)
+    r.wait("blm", r"IPC devinfo transport=1 serial=USBAOA0001", 10, mark)
     r.wait("blm", r"eCurStatus=0, iStatus=294", 20, mark)
     t = _after(r, mark)
     usb_end = re.search(r"eCurStatus=0, iStatus=294", t)
@@ -180,36 +180,62 @@ def level4_inside(r, ok, peer, port):
     ping_ack(r)
     ok("L4", "e: AA phone attached and removed while held -> neither event reaches the BLM")
 
+    # h (R2): a USB AA attach lands between the shim's accept decision (0x303) and its fake attach:
+    # the peer fires it synchronously from inside the BLM's own status callback for 0x303
+    _ready(r)
+    st = r.ctl(f"arm 02:00:00:00:00:0a 127.0.0.1 {port} Fixture phone")
+    if st["last_cmd"] != "arm-ok":
+        raise Fail(f"L4h: arm refused {st}")
+    mark = len(r.text("blm"))
+    r.peer("on-log eCurStatus=UNKNOWN, usb-aa-attach")
+    peer = connect(port, 5)  # the TCP accept (0x303) is enough; the receiver never answers this phone
+    r.wait("blm", r"PEER on-log fired in SessionStatusCb: usb-aa-attach", 15, mark)
+    _idle(r, "usb-aa-attach")
+    r.wait("blm", r"StartSession: AAP session start : .*Serial=USBAOA0001", 20, mark)
+    r.wait("blm", r"IPC devinfo transport=1 serial=USBAOA0001", 10, mark)
+    time.sleep(1.5)
+    t = _after(r, mark)
+    if re.search(r"Serial=WAA-|^IPC devinfo transport=2|DeviceType=0x0b01f.*57414101", t, re.M):
+        raise Fail("L4h: the fake device reached the BLM after the USB attach won\n" + t[-3000:])
+    if r.state()["teardown"] != "0":
+        raise Fail(f"L4h: a teardown is owed for an attempt that never reached the BLM: {r.state()}")
+    peer.close()
+    r.peer("usb-aa-detach")
+    _ready(r)
+    ping_ack(r)
+    ok("L4", "h: USB AA attach inside the BLM's 0x303 status callback (between the accept decision and the "
+       "fake attach) -> no fake device reaches the BLM, no teardown owed, USB start (IPC transport 1)")
+
     # g: idle USB AA attach takes the stock path
     mark = len(r.text("blm"))
     r.peer("usb-aa-attach")
     r.wait("blm", r"StartSession: AAP session start : DevName=USB phone.*Serial=USBAOA0001", 20, mark)
-    r.wait("blm", r"^IPC devinfo transport=1 serial=USBAOA0001", 10, mark)
+    r.wait("blm", r"IPC devinfo transport=1 serial=USBAOA0001", 10, mark)
     r.peer("usb-aa-detach")
     time.sleep(2)
     ping_ack(r)
     ok("L4", "g: idle USB AA attach -> stock StartSession, IPC transport 1")
 
     all_ = r.text("blm")
-    if re.search(r"^PEER cdrp (set|confirm) .*serial=WAA-", all_, re.M):
+    if re.search(r"PEER cdrp (set|confirm) .*serial=WAA-", all_, re.M):
         raise Fail("L4: the pseudo serial reached the CDRP peer")
     if "FAKE-HANDLE-LEAK" in all_:
         raise Fail("L4: the fake devmgr handle reached the devmgr peer")
     bad, serial = [], None
     for line in all_.splitlines():  # every stop of a wireless session must be accepted
-        m = re.match(r"IPC devconn status=\S+ transport=\d+ serial=(\S+)", line)
+        m = re.search(r"IPC devconn status=\S+ transport=\d+ serial=(\S+)", line)
         if m:
             serial = m.group(1)
-        m = re.match(r"LOG \d StopSession: aap_stop_session returns (\d+)", line)
+        m = re.search(r"LOG \d StopSession: aap_stop_session returns (\d+)", line)
         if m and serial and serial.startswith("WAA-") and m.group(1) != "0":
             bad.append((serial, m.group(1)))
     if bad:
         raise Fail(f"L4: a wireless stop failed in the BLM: {bad}")
     st = r.state()
-    if int(st["ended"]) - ended0 != 7 or st["held_overflow"] != "0":
-        raise Fail(f"L4: expected 7 ended wireless attempts and no hold overflow, state {st}")
+    if int(st["ended"]) - ended0 != 8 or st["overflow"] != "0" or st["retired"] != "0":
+        raise Fail(f"L4: expected 8 ended wireless attempts, no hold overflow, not retired, state {st}")
     recs = settings_records(all_)
     if not recs or len(recs) != 10:
         raise Fail(f"L4: SerialID_AA no longer has ten records: {recs}")
-    ok("L4", "no CDRP call or devmgr lookup with the pseudo identity, every wireless stop accepted, 7 wireless "
+    ok("L4", "no CDRP call or devmgr lookup with the pseudo identity, every wireless stop accepted, 8 wireless "
        "attempts ended, SerialID_AA still ten records")

@@ -1,7 +1,23 @@
 # waa shim control contract (daemon ↔ `libwaa-jciaapa.so`)
 
 Normative. The shim runs inside the jciAAPA process (NA 74.00.324A only). The daemon talks to it
-through one FIFO and one state file. Verified by `waa/tests/blm/run.sh` (L1–L5).
+through one FIFO and one state file. Verified by `waa/tests/blm/run.sh` (L0–L5).
+
+**Changes in contract v3 (review round 2)** — what the daemon must handle:
+1. New fields `why=<reason|->`, `retired=<0|1>`, `overflow=<0|1>`; `held_overflow` is gone (replaced by
+   the sticky `overflow`). `ready` is unchanged as the only arm predicate; `why` names the first
+   failing condition.
+2. `retired=1` (`why=retired`, `last_end=service-stop`): jciAAPA is shutting its service down. Final
+   for this `gen`; `arm` answers `arm-refused:retired`. Wait for a new `gen`.
+3. `overflow=1` (`why=hold-overflow`, `last_end=hold-overflow` if an attempt was running): more device
+   events arrived during a hold than the shim can keep. Sticky for this `gen`: no wireless until
+   jciAAPA restarts. Wired AA keeps working.
+4. New `arm-refused:` reasons: `retired`, `hold-overflow`, `teardown`, `no-cdrp-registration`,
+   `held-events` (`busy` now means an attempt is running; `teardown` the previous one is still ending).
+   `pin-pending`/`pin-failed` are now `pin`.
+5. `wired_busy=1` now lasts until the wired session's terminal status (or 10 s after its
+   DISCONNECTED status), not only until DISCONNECTED.
+6. A refused `arm` never changes `serial`, `last_end` or `last_detail` (previously a lost race could).
 
 ## Files
 
@@ -47,25 +63,29 @@ One line of `key=value` pairs, replaced atomically (`rename`) by the shim's thre
 a failed write is retried every 100 ms until it succeeds.
 
 ```
-gen=<id> seq=<n> ready=<0|1> state=<s> teardown=<0|1> cleanup=<confirmed|unconfirmed> pin=<pending|ok|failed>
-wired_busy=<0|1> serial=<s|-> ended=<n> last_end=<reason> last_detail=<hex> held_overflow=<0|1>
-cmd_seq=<n> last_cmd=<reply>
+gen=<id> seq=<n> ready=<0|1> why=<reason|-> state=<s> teardown=<0|1> cleanup=<confirmed|unconfirmed>
+pin=<pending|ok|failed> retired=<0|1> overflow=<0|1> wired_busy=<0|1> serial=<s|-> ended=<n>
+last_end=<reason> last_detail=<hex> cmd_seq=<n> last_cmd=<reply>
 ```
 
 - `gen` identifies this jciAAPA process instance (boot id prefix, pid, start time). A different `gen`
   means jciAAPA restarted: everything the daemon knew about the old instance is void (state is `idle`,
   counters restart at 0).
-- **Readiness predicate: the daemon may send `arm` iff `ready=1`.** `ready=1` means pin ok, registrations
-  captured, state idle, no teardown, cleanup confirmed, no wired session, no held device events.
+- **Readiness predicate: the daemon may send `arm` iff `ready=1`.** `ready=1` means pin ok, not retired,
+  no hold overflow, state idle, no teardown, cleanup confirmed, no wired session, devmgr and CDRP
+  registrations captured, no held device events. Otherwise `why` is the first failing one of `pin`,
+  `retired`, `hold-overflow`, `busy`, `teardown`, `cleanup-unconfirmed`, `wired-session`,
+  `no-devmgr-registration`, `no-cdrp-registration`, `held-events` (in that order).
 - `cmd_seq` grows by one per processed line; `last_cmd` is that line's reply: `arm-ok`,
   `arm-refused:<why>`, `end`, `status`, `unknown-command`, `bad-command`. To issue a command: read
   `cmd_seq`, write the line, wait until `cmd_seq` grows (normally < 0.2 s; `arm` contains one IPC to
   aap_service whose own timeout is 6 s, so allow 8 s), read `last_cmd`. If no reply arrives in time,
   treat the outcome as unknown and reconcile from `state` before offering the phone anything.
-- `arm-refused:<why>`: `bad-args`, `bad-key`, `pin-pending`, `pin-failed`, `busy` (wireless attempt or
-  teardown in progress), `cleanup-unconfirmed`, `wired-session`, `no-devmgr-registration`,
-  `no-aap-session`, `usb-attach` (a USB AA phone arrived during the arm), `update-info-<code>` (the
-  receiver refused the listener). A refused `arm` changes nothing (in particular not `serial`).
+- `arm-refused:<why>`: `bad-args`, `bad-key`, any `why` value above, `no-aap-session`, `usb-attach` (a
+  USB AA phone arrived during the arm), `update-info` / `update-info-<code>` (the receiver refused the
+  listener). A refused `arm` changes no published field except `cmd_seq`/`last_cmd` (in particular not
+  `serial`, `last_end`, `last_detail`). After `usb-attach` or `wired-session` the listener requested by
+  that arm may exist; the daemon must not give its address to the phone.
 - `state`:
   - `idle`: no wireless attempt.
   - `arming`: transient, during the `arm` IPC.
@@ -79,7 +99,8 @@ cmd_seq=<n> last_cmd=<reply>
   `last_detail` 0x118 = socket lost after authentication, 0x3 = before), `session-stopped` (receiver
   status 0), `usb-aa-attach` (USB AA phone: USB wins), `connect-mode-mtp` (jciAAPA dropped AA, e.g. the
   Bluetooth hand-off failed), `start-timeout` (no CONNECTED within 30 s of the TCP accept),
-  `wired-session` (the phone connected while a USB session owned jciAAPA).
+  `wired-session` (the phone connected while a USB session owned jciAAPA, or a wired start arrived),
+  `hold-overflow` (see `overflow`), `service-stop` (see `retired`).
 - `teardown=1` from the end of an attempt that reached `starting` until the receiver reports that
   session's terminal status (status 0) and jciAAPA has queued its cleanup; device events held meanwhile
   are then replayed. If no terminal status arrives within 10 s, held device events are replayed anyway
@@ -87,7 +108,12 @@ cmd_seq=<n> last_cmd=<reply>
   next reports a session end.
 - `serial`: identity of the latest successful `arm` (kept after the end, because jciAAPA may still
   refer to it).
-- `held_overflow=1`: more than 8 device events arrived while held; extra ones were dropped. Diagnostic.
+- `overflow=1`: more than 32 device events (devmgr and CDRP together) arrived while held. The extra
+  event is delivered at once rather than dropped, the attempt ends as a cable pull, the held ones
+  follow in order after the old session's end. Sticky: `ready=0` until jciAAPA restarts (new `gen`).
+- `retired=1`: the BLM began its service shutdown (AapConnectionManager::UnInit, which always precedes
+  the destruction of the AAP session). Any attempt ended with `last_end=service-stop` and no further
+  device callback; held events were delivered unchanged; the shim no longer touches the session.
 
 The daemon observes everything through this file (inotify on `$WAA_DIR` for the rename, or polling
 ≥ 5 Hz). It never needs to query jciAAPA.
@@ -97,18 +123,23 @@ The daemon observes everything through this file (inotify on `$WAA_DIR` for the 
 - Nothing armed: wired AA is unaffected; every hook forwards the caller's own arguments and returns
   the real result.
 - A USB AA attach always wins: the wireless attempt ends first; the USB session starts after the
-  wireless session's cleanup. USB MTP attaches and CDRP device signals during an attempt are held and
-  delivered in order afterwards; a device that leaves while held is dropped with its attach.
+  wireless session's cleanup. USB MTP attaches and CDRP device signals during an attempt are held in one
+  queue and delivered in arrival order afterwards; a device that leaves while held is dropped with its
+  attach(es) and its CDRP store; entries addressed to a callback the BLM has since replaced or disabled
+  are dropped.
 - At most one wireless attempt. After an end, the next `arm` is possible when `ready=1` (normally
   within 1 s; ≤ 10 s plus the unconfirmed rule above).
 - A stop sent while the receiver is still processing the start is held until the receiver answers
   (≤ 3 s), because the receiver rejects such a stop and jciAAPA does not retry it.
+
+- Residual (accepted): if a stop was never confirmed (`cleanup=unconfirmed`) a USB phone plugged in
+  at that moment may need a re-plug; wireless stays unavailable until the old session's terminal status.
 
 ## Daemon death / restart, absent shim
 
 - The shim does not supervise the daemon. If the daemon dies while `armed`, a later TCP connection
   still starts a session. A restarting daemon reads the state file (check `gen`) and sends `end` unless
   it wants to keep the current attempt; before exiting cleanly it sends `end`.
-- If `$WAA_DIR/ctl` is missing or `ENXIO`, or `pin=failed`, or `ready` never becomes 1, or no `arm-ok`
+- If `$WAA_DIR/ctl` is missing or `ENXIO`, or `pin=failed`, `retired=1`, `overflow=1`, or `ready` never becomes 1, or no `arm-ok`
   is obtained: the daemon must not offer wireless projection (no WPP address, no AP credentials for
   AA). Wired AA keeps working regardless.

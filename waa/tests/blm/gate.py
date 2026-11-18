@@ -1,8 +1,9 @@
 """jciAAPA wireless shim gate: real BLM + real libaap_interface + real aap_service under qemu/PRoot.
 
-Levels (see README.md): L1 binding/coexistence, L2 BLM service running, L3 wireless chain,
+Levels (see README.md): L0 shim unit windows (host build), L1 binding/coexistence, L2 BLM service running, L3 wireless chain,
 L4 teardown/fallback, L5 worker-stall bound (measured during L2-L4), L6 stop-hazard measurements
-(opt-in). `--mutations` runs the negative controls: each must make the gate fail."""
+(opt-in). `--mutations` runs the negative controls (mutations/mutations.py, applied to a temporary copy of the
+source): each must make the gate fail."""
 import argparse
 from contextlib import ExitStack, contextmanager
 import json
@@ -31,7 +32,7 @@ class Fail(Exception):
     pass
 
 
-LEVELS = ("L1", "L2", "L3", "L4", "L5", "L6")
+LEVELS = ("L0", "L1", "L2", "L3", "L4", "L5", "L6")
 EVIDENCE = {}  # level -> number of PASS lines actually produced
 
 
@@ -58,13 +59,77 @@ def generate_noops(lib, out, implemented):
     out.write_text("\n".join(body) + "\n")
 
 
+PRODUCT_EXPORTS = {"CDRP_ConnectedDeviceSignal_enable", "CDRP_SetConfirmationDialogResult", "CDRP_SetDeviceSettings",
+                   "RM_CONS_UnsubscribeFromEvent", "aap_device_connection_status", "aap_start_session",
+                   "eDevMgrGetDeviceSettings", "eDevMgrRegisterProcess"}
+FORBIDDEN_IMPORTS = {"time", "sleep", "usleep", "nanosleep", "gettimeofday", "alarm"}
+
+
+def shim_source(work, mutation):
+    """A disposable copy of waa/shim (sources only), with the negative control applied."""
+    src = work / "shim-src"
+    src.mkdir()
+    for f in ("Makefile", "waa_shim.c", "waa_abi.h", "sha256.c", "sha256.h"):
+        shutil.copy(SHIM / f, src / f)
+    if mutation:
+        from mutations.mutations import apply
+        (src / "waa_shim.c").write_text(apply((src / "waa_shim.c").read_text(), mutation))
+    return src
+
+
+def check_product(args, dso):
+    """R7: the product DSO built from the tracked source exports exactly the hooks and imports no
+    clock/sleep function."""
+    rows = subprocess.run([args.cross + "readelf", "--dyn-syms", "-W", str(dso)], capture_output=True, text=True,
+                          check=True).stdout.splitlines()
+    exp, und = set(), set()
+    for row in rows:
+        p = row.split()
+        if len(p) < 8 or not p[0].endswith(":"):
+            continue
+        name = p[7].split("@")[0]
+        if p[6] == "UND":
+            und.add(name)
+        elif p[3] == "FUNC" and p[4] == "GLOBAL" and name not in ("_init", "_fini"):
+            exp.add(name)
+    if exp != PRODUCT_EXPORTS or und & FORBIDDEN_IMPORTS:
+        raise Fail(f"L1 product DSO: exports {sorted(exp ^ PRODUCT_EXPORTS)} differ / forbidden imports "
+                   f"{sorted(und & FORBIDDEN_IMPORTS)}")
+    for f in ("waa_shim.c", "Makefile"):
+        if "MUTATION" in (SHIM / f).read_text():
+            raise Fail(f"L1 product source: {f} still mentions MUTATION")
+    import hashlib
+    h = hashlib.sha256(dso.read_bytes()).hexdigest()[:16]
+    ok("L1", f"product DSO from the tracked source (sha256 {h}…): exactly the {len(exp)} hook exports, "
+       f"{len(und)} imports, none of {sorted(FORBIDDEN_IMPORTS)}; no mutation switch in the source")
+
+
+def level0(args, work, src, report):
+    """L0: the shim's ownership windows with fake BLM callbacks (host compiler, product source as is)."""
+    exe = work / "unit_shim"
+    cc = os.environ.get("HOST_CC", "gcc")
+    subprocess.run([cc, "-std=gnu99", "-O1", "-Wall", "-Wextra", "-Wno-unused-function", "-Wno-format-truncation",
+                    f"-I{src}", "-o", str(exe), str(HERE / "unit_shim.c"), str(src / "sha256.c"), "-ldl",
+                    "-lpthread"], check=True)
+    d = work / "unit-dir"
+    d.mkdir(mode=0o700)
+    r = subprocess.run([str(exe), str(d)], capture_output=True, text=True, timeout=120)
+    (report / "L0-unit.log").write_text(r.stdout + r.stderr)
+    for line in r.stdout.splitlines():
+        if line.startswith("ok "):
+            ok("L0", line[3:])
+    if r.returncode or "UNIT PASS" not in r.stdout:
+        raise Fail(f"L0 unit: rc={r.returncode}\n{r.stdout[-3000:]}{r.stderr[-1500:]}")
+
+
 def build(args, work, mutation=0):
     cc = args.cross + "gcc"
     b = work / "build"
     b.mkdir()
     shim_out = work / "shim"
-    subprocess.run(["make", "-s", "-C", str(SHIM), f"OUT={shim_out}", f"CROSS_COMPILE={args.cross}",
-                    f"MUTATION={mutation}"], check=True, env={**os.environ, "TMPDIR": str(work)})
+    src = shim_source(work, mutation)
+    subprocess.run(["make", "-s", "-C", str(src), f"OUT={shim_out}", f"CROSS_COMPILE={args.cross}"],
+                   check=True, env={**os.environ, "TMPDIR": str(work)})
     for name, lib, src in (("devmgr", "usr/lib/libdevmgr_interface.so", "peer_devmgr.c"),
                            ("cdrp", "jci/lib/libjcicdrp_client.so", "peer_cdrp.c")):
         gen = b / f"gen_{name}.c"
@@ -147,7 +212,8 @@ def slots(text):
 
 def level1(args, work, b, shim, report):
     hooks = ["eDevMgrRegisterProcess", "eDevMgrGetDeviceSettings", "aap_start_session",
-             "aap_device_connection_status", "CDRP_SetDeviceSettings", "CDRP_ConnectedDeviceSignal_enable"]
+             "aap_device_connection_status", "CDRP_SetDeviceSettings", "CDRP_ConnectedDeviceSignal_enable",
+             "CDRP_SetConfirmationDialogResult", "RM_CONS_UnsubscribeFromEvent"]
     baseline = {}
     for case, names in PRELOADS.items():
         rig = Rig(args, work, "l1-" + case, b, shim)
@@ -239,14 +305,6 @@ def no_blm(args, work, b, shim, report):
     ok("L1", "no-blm: preloaded into /bin/true -> no directory, FIFO, log or thread")
 
 
-MUTATIONS = {  # negative controls: product shim variants (waa_shim.c WAA_MUTATION) and checker tests
-    1: ("H5 leaves the stop's transport at USB", "L4"),
-    2: ("H2 forwards the fake handle to the real devmgr", "L3"),
-    3: ("BLM worker blocked 5 s in H5 during a wireless stop", "L5"),
-    4: ("H1/H7 substitute callbacks under a failed pin", "L2"),
-    5: ("successor events released with the fake detach (round-0 behaviour)", "L4"),
-    6: ("shim timers on the wall clock", "L4"),
-}
 
 
 def run_levels(args, levels, mutation=0, keep=None):
@@ -255,9 +313,13 @@ def run_levels(args, levels, mutation=0, keep=None):
         work = Path(name)
         report = (args.output / (f"mutation-{mutation}" if mutation else "")) if args.output else work / "report"
         report.mkdir(parents=True, exist_ok=True)
-        b, shim = build(args, work, mutation)
+        b, shim = build(args, work, mutation)  # a build failure is an error, never a caught mutation
         try:
+            if "L0" in levels:
+                level0(args, work, work / "shim-src", report)
             if "L1" in levels:
+                if not mutation:
+                    check_product(args, shim)
                 level1(args, work, b, shim, report)
             if any(l in levels for l in ("L2", "L3", "L4", "L5", "L6")):
                 from chain import run_chain
@@ -281,7 +343,7 @@ def main():
     p = argparse.ArgumentParser()
     for n in ("stock", "qemu", "proot", "cross", "libpatch", "mx5dr"):
         p.add_argument("--" + n, required=True)
-    p.add_argument("--levels", default="L1,L2,L3,L4,L5")
+    p.add_argument("--levels", default="L0,L1,L2,L3,L4,L5")
     p.add_argument("--output", type=Path)
     p.add_argument("--keep", type=Path, help="use this new directory as the work directory and keep it")
     p.add_argument("--mutations", action="store_true", help="run the negative controls; each must fail")
@@ -295,14 +357,24 @@ def main():
     if args.keep:
         args.keep.mkdir(parents=True)
     if args.mutations:
+        only = [x for x in os.environ.get("WAA_ONLY_MUTATIONS", "").split(",") if x]  # debugging aid
         from chain import l5_selftest
         failures = 0
         for name, fn in l5_selftest().items():
             print(f"{'CAUGHT' if fn else 'MISSED'} checker {name}", flush=True)
             failures += not fn
-        for m, (what, lv) in MUTATIONS.items():
-            rc = run_levels(args, ["L2", "L3", "L4", "L5"], m)
-            print(f"{'CAUGHT' if rc else 'MISSED'} mutation {m}: {what}", flush=True)
+        from mutations.mutations import MUTATIONS, Stale, apply
+        for m, (what, lv, _) in MUTATIONS.items():
+            if only and str(m) not in only:
+                continue
+            try:
+                apply((SHIM / "waa_shim.c").read_text(), m)
+            except Stale as e:
+                print(f"STALE {e}", flush=True)
+                failures += 1
+                continue
+            rc = run_levels(args, lv, m)
+            print(f"{'CAUGHT' if rc else 'MISSED'} mutation {m} ({','.join(lv)}): {what}", flush=True)
             failures += not rc
         print("PASS all negative controls caught" if not failures else f"FAIL {failures} negative controls missed",
               flush=True)

@@ -1,10 +1,9 @@
 """Exercise the normal entry point without privileges, radio, system bus or packet filter."""
 
-from radio_fixture import radio_fixture
+from radio_fixture import radio_fixture, wait_worker
 from pathlib import Path
 import subprocess
 import tempfile
-import time
 
 HERE = Path(__file__).resolve().parents[1]
 AP = HERE / "ap.sh"
@@ -30,13 +29,7 @@ with tempfile.TemporaryDirectory(prefix="waa-ap-") as t:
     try:
         pending.stdin.write(creds)
         pending.stdin.close()
-        for _ in range(30):
-            if (d / "ap/request").exists() or pending.poll() is not None:
-                break
-            time.sleep(0.05)
-        assert (
-            pending.poll() is None and (d / "ap/request").exists()
-        ), "boot job did not wait for stock readiness"
+        wait_worker(pending, (d / "ap/request").exists, "pending boot request")
         call("down")
         assert pending.wait(5) == 0
     finally:
@@ -56,6 +49,7 @@ with tempfile.TemporaryDirectory(prefix="waa-ap-") as t:
     ).read_text().strip() == "02:10:20:30:40:50", "original station MAC not restored"
     (d / "fail-dhcp").unlink()
     (d / "no-beacon").touch()
+    call_offset = (d / "calls").stat().st_size
     p = subprocess.Popen(
         [AP, "up", "6", "5288"], env=env, text=True, stdin=subprocess.PIPE
     )
@@ -63,15 +57,11 @@ with tempfile.TemporaryDirectory(prefix="waa-ap-") as t:
         p.stdin.write(creds)
         p.stdin.close()
         # Firmware reload can exceed the old eight-second window.
-        time.sleep(12)
-        assert p.poll() is None, "worker abandoned a slow radio"
+        wait_worker(p, lambda: (d / "calls").read_text()[call_offset:].count("\nhostapd_cli ") >= 10,
+                    "ten unsuccessful beacon polls", timeout=55)
         (d / "no-beacon").unlink()
-        for _ in range(60):
-            r = subprocess.run([AP, "status"], env=env, capture_output=True, text=True)
-            if r.returncode == 0:
-                break
-            assert p.poll() is None
-            time.sleep(0.1)
+        wait_worker(p, (d / "ap/ready").exists, "AP ready journal")
+        r = subprocess.run([AP, "status"], env=env, capture_output=True, text=True, timeout=25)
         assert (
             r.returncode == 0
             and "bssid=02:10:20:30:40:50" in r.stdout
@@ -80,22 +70,14 @@ with tempfile.TemporaryDirectory(prefix="waa-ap-") as t:
         call("up", "6", "5288", data=creds)
         call("up", "11", "5288", ok=False, data=creds)
         (d / "nms-timeout").touch()
-        for _ in range(80):
-            if not (d / "nms-timeout").exists():
-                break
-            time.sleep(0.1)
-        time.sleep(0.4)
-        assert (
-            not (d / "nms-timeout").exists() and p.poll() is None
-        ), "one unknown NMS reply tore down AP"
+        wait_worker(p, lambda: not (d / "nms-timeout").exists(), "first NMS query failure")
+        after_failure = (d / "calls").stat().st_size
+        wait_worker(p, lambda: "WIFI_GetMode" in (d / "calls").read_text()[after_failure:],
+                    "next NMS sample")
         # An OEM restart can come back reporting the same mode under a new owner.
         (d / "block-delete").touch()
         (d / "owner").write_text("1.41")
-        for _ in range(70):
-            if p.poll() is not None:
-                break
-            time.sleep(0.1)
-        assert p.poll() is not None, "worker did not yield on BLM restart"
+        p.wait(30)  # Includes the next NMS poll, child shutdown and failed rule cleanup.
         assert not (d / "address").exists(), "address retained on rule deletion failure"
         assert not (
             d / "ap/dhcp.child"

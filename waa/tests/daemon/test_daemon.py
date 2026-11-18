@@ -52,6 +52,8 @@ class Shim:
         self.wired_deadline = 0
         self.refuse = False
         self.hold = False
+        self.arm_delay = 0
+        self.arm_release_ms = None
         self.path.mkdir(mode=0o700)
         os.mkfifo(path / "ctl", 0o600)
         self.fd = os.open(path / "ctl", os.O_RDWR | os.O_NONBLOCK)
@@ -148,6 +150,9 @@ class Shim:
                 (self.listens if listen else self.lines).append(line)
                 while (self.hold_listen if listen else self.hold) and not self.stop.wait(0.02):
                     pass
+                if self.arm_delay and line.startswith("arm "):
+                    self.stop.wait(self.arm_delay)
+                    self.arm_release_ms = time.monotonic_ns() // 1000000
                 with self.lock:
                     self.cmd += 1
                     if listen:
@@ -372,8 +377,7 @@ class Trial(unittest.TestCase):
         self.assertEqual(len(self.shim.listens), 1)
         self.shim.listen_refusal = None
         (self.ap / "assigned").unlink()
-        wait_for(lambda: not (self.ap / "address").exists())
-        time.sleep(0.1)
+        self.logged("listen_address present=0")
         (self.ap / "assigned").touch()
         self.logged("reply=listen-ok")
         self.assertEqual(len(self.shim.listens), 2)
@@ -382,19 +386,34 @@ class Trial(unittest.TestCase):
     def test_listen_retry_on_ready_edge_is_bounded(self):
         self.shim.listen_refusal = "no-aap-session"
         self.start()
+        sent = []
+
+        def cooldown_over():
+            return time.monotonic_ns() // 1000000 >= sent[-1] + 1000
+
         for attempt in (1, 2, 3):
             wait_for(lambda: self.log().count("reply=listen-refused:") == attempt, 7)
-            self.shim.held_events = 1
+            # A wired active/end sample acknowledges each observed ready edge.
+            # Keep the low level published until the daemon consumes it.
+            self.shim.busy = 1
             self.shim.save()
-            time.sleep(0.1)
-            self.shim.held_events = 0
+            wait_for(lambda: self.log().count("transport=wired sample=active") == attempt)
+            checkpoint = (self.state / "listen.state").read_text().split()
+            self.assertEqual(int(checkpoint[4]), attempt)
+            sent.append(int(checkpoint[-1]))
+
+            # Exercise early edges for the interval, then a late edge for the cap.
+            if attempt == 3:
+                wait_for(cooldown_over)
+            self.shim.busy = 0
             self.shim.save()
-        time.sleep(1.25)
-        self.shim.save()
+            wait_for(lambda: self.log().count("transport=wired sample=end") == attempt)
+            wait_for(cooldown_over)
+            self.shim.save()  # Wake the daemon with the same ready level.
         self.stop_daemon()
+        self.assertEqual(self.log().count("listen_sent "), 3)
         self.assertEqual(len(self.shim.listens), 3)
-        times = [int(row.split()[0]) for row in self.log().splitlines() if "listen_sent " in row]
-        self.assertTrue(all(b - a >= 1000 for a, b in zip(times, times[1:])))
+        self.assertTrue(all(b - a >= 1000 for a, b in zip(sent, sent[1:])))
 
     def test_listen_memory_without_phone(self):
         self.start(ready=False)
@@ -404,6 +423,7 @@ class Trial(unittest.TestCase):
         self.logged("memory_block decision=listen")
         self.assertFalse(self.shim.listens)
         self.memory(150 * 1024)
+        self.shim.save()  # Wake the poll loop to sample the new admission memory.
         self.logged("reply=listen-ok")
         self.assertEqual(len(self.shim.listens), 1)
         self.assertFalse(self.shim.lines)
@@ -980,13 +1000,21 @@ class Trial(unittest.TestCase):
         self.shim.save()
         link.quiet(0.5)
         self.assertEqual(self.shim.lines, [])
-        self.shim.hold = True
+        # Delay at receipt of the FIFO command. The daemon allows eight
+        # seconds for the reply, then independently rechecks live AP facts.
+        self.shim.arm_delay = 6
         self.shim.registered = True
         self.shim.save()
         wait_for(lambda: self.shim.lines)
-        link.quiet(6)
-        self.shim.hold = False
-        link.expect(1, 2)
+        try:
+            link.expect(1, 15)
+        except phone.Fail as error:
+            self.fail(f"{error}\n{self.log()}")
+        self.assertIsNotNone(self.shim.arm_release_ms)
+        self.logged("pty_write_ms=")
+        row = next(row for row in self.log().splitlines() if "pty_write_ms=" in row)
+        written = int(dict(field.split("=", 1) for field in row.split()[1:])["pty_write_ms"])
+        self.assertGreaterEqual(written, self.shim.arm_release_ms)
 
     def test_live_facts_changed_at_ack(self):
         self.shim.hold = True
@@ -1047,15 +1075,24 @@ class Trial(unittest.TestCase):
     def test_query_deadline_pending_ack(self):
         self.shim.hold = True
         self.start()
-        dial = time.monotonic()
+        dial_ms = time.monotonic_ns() // 1000000
         master, link = self.connect(query=True)
         self.addCleanup(os.close, master)
-        wait_for(lambda: self.shim.lines, 7)
-        self.expect_hold(link, dial)
-        link.quiet(5)
-        self.shim.hold = False
-        link.expect(1, 3)
-        link.quiet(0.2)
+        try:
+            # The seven-second bound is on the completed hold write. The
+            # fixture's FIFO reader can be descheduled independently.
+            self.expect_hold(link)
+            hold = next(row for row in self.log().splitlines() if "hold_write_ms=" in row)
+            fields = dict(field.split("=", 1) for field in hold.split()[1:])
+            self.assertEqual(fields["source"], "query")
+            self.assertLess(int(fields["hold_write_ms"]) - dial_ms, 7000)
+            self.logged("arm_pending")
+            link.quiet(5)
+            self.shim.hold = False
+            link.expect(1, 6)
+            link.quiet(0.2)
+        except (AssertionError, phone.Fail) as error:
+            self.fail(f"{error}\n{self.log()}")
 
     def test_same_pts_query_redial(self):
         self.start()

@@ -1,6 +1,7 @@
 """Isolated stock-network command fixture shared by AP and daemon tests."""
 
 import os
+import time
 from pathlib import Path
 
 
@@ -38,3 +39,14 @@ def radio_fixture(d):
         WAA_WLAN_SYS=str(d / "sys"),
         WAA_PROC_NET=str(d / "net"),
     )
+
+
+def wait_worker(worker, predicate, label, timeout=30):
+    deadline = time.monotonic() + timeout
+    while worker.poll() is None:
+        if predicate():
+            return
+        if time.monotonic() >= deadline:
+            raise AssertionError("timed out waiting for " + label)
+        time.sleep(0.05)
+    raise AssertionError(f"AP worker exited {worker.returncode} waiting for {label}")

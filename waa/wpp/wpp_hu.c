@@ -331,6 +331,15 @@ void wpp_hu_on_connect(struct wpp_hu *h, int64_t now_ms)
     service(h);
 }
 
+void wpp_hu_hold(struct wpp_hu *h, int64_t now_ms)
+{
+    const struct wpp_ping empty = {0};
+    if (!h->connected || h->failed || h->first_queued)
+        return;
+    h->now_ms = now_ms;
+    queue_frame(h, wpp_encode_ping(OUT_FREE(h), WPP_PING_RESPONSE, &empty), WPP_PING_RESPONSE);
+}
+
 void wpp_hu_restart_offer(struct wpp_hu *h, int64_t now_ms)
 {
     if (!h->connected || h->failed)

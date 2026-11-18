@@ -16,6 +16,8 @@ so it is an independent cross-check of the C encoder and decoder.
       ("ap-up" on the demo's stdin), so the result does not depend on scheduling.
 """
 import os
+import queue
+import threading
 import re
 import select
 import shlex
@@ -182,21 +184,26 @@ class Link:
         else:
             os.write(self.fd, data)
 
+    def pop_frame(self):
+        if len(self.buf) < 4:
+            return None
+        n = int.from_bytes(self.buf[:2], 'big')
+        t = int.from_bytes(self.buf[2:4], 'big')
+        check(n <= MAX_LEN, 'oversized HU frame')
+        if len(self.buf) < 4 + n:
+            return None
+        p, self.buf = self.buf[4:4 + n], self.buf[4 + n:]
+        self.received.append(t)
+        return t, p
+
     def recv(self, timeout, what):
-        """Next frame (type, payload) within timeout seconds."""
+        """Next complete frame within the caller's deadline."""
         deadline = time.monotonic() + timeout
         while True:
-            if len(self.buf) >= 4:
-                n = int.from_bytes(self.buf[0:2], 'big')
-                t = int.from_bytes(self.buf[2:4], 'big')
-                check(n <= MAX_LEN, 'head unit sent len %d > %d (the phone restarts WPP)' % (n, MAX_LEN))
-                check(t not in (10, 11), 'head unit sent type %d over RFCOMM (spec §2.1: never)' % t)
-                check(t != 4, 'head unit sent a VersionRequest (removed: the phone answers -8 to 2.4 GHz)')
-                if len(self.buf) >= 4 + n:
-                    p = self.buf[4:4 + n]
-                    self.buf = self.buf[4 + n:]
-                    self.received.append(t)
-                    return t, p
+            message = self.pop_frame()
+            if message is not None:
+                check(message[0] not in (4, 10, 11), 'unexpected HU type %s' % message[0])
+                return message
             left = deadline - time.monotonic()
             check(left > 0, 'timeout waiting for %s (%.1f s)' % (what, timeout))
             r, _, _ = select.select([self.fd], [], [], left)
@@ -232,6 +239,118 @@ class Link:
         check(not r and not self.buf, 'unexpected output from the head unit')
 
 
+class AppPhone:
+    """RFCOMM reader with the app's dispatch deadline, independent of the test driver."""
+    def __init__(self, dial, first_timeout=FIRST_MESSAGE_TIMEOUT):
+        self.dial = dial
+        self.timeout = first_timeout
+        self.dials = []
+        self.messages = queue.Queue()
+        self.lock = threading.Lock()
+        self.redial()
+        self.stop_read, self.stop_write = os.pipe()
+        self.reader = threading.Thread(target=self._run)
+        self.reader.start()
+
+    def redial(self):
+        self.dials.append(time.monotonic())
+        self.link = Link(self.dial())
+        self.deadline = self.dials[-1] + self.timeout
+
+    def _run(self):
+        try:
+            while True:
+                timeout = None if self.deadline is None else max(0, self.deadline - time.monotonic())
+                ready = select.select([self.stop_read, self.link.fd], [], [], timeout)[0]
+                if self.stop_read in ready:
+                    return
+                if self.deadline is not None and time.monotonic() >= self.deadline:
+                    with self.lock:
+                        os.close(self.link.fd)
+                        self.link.fd = -1
+                        self.redial()
+                    continue
+                data = os.read(self.link.fd, 4096)
+                check(data, 'RFCOMM closed')
+                self.link.buf += data
+                while (message := self.link.pop_frame()) is not None:
+                    if message[0] in TYPE_NAMES:
+                        self.deadline = None
+                        self.messages.put(message)
+        except Exception as exc:
+            self.messages.put(exc)
+
+    def close(self):
+        if self.stop_write >= 0:
+            os.write(self.stop_write, b'x')
+            self.reader.join()
+            if self.link.fd >= 0:
+                os.close(self.link.fd)
+            os.close(self.stop_read)
+            os.close(self.stop_write)
+            self.stop_write = -1
+
+    def recv(self, seconds, what):
+        try:
+            message = self.messages.get(timeout=seconds)
+        except queue.Empty:
+            return None
+        if isinstance(message, Exception):
+            raise Fail('reading ' + what) from message
+        return message
+
+    def expect(self, mtype, timeout, what=None):
+        message = self.recv(timeout, what or TYPE_NAMES[mtype])
+        check(message is not None and message[0] == mtype, 'expected ' + TYPE_NAMES[mtype])
+        return parse_pb(message[1])
+
+    def send(self, data):
+        with self.lock:
+            self.link.send(data)
+
+    def quiet(self, seconds):
+        check(self.recv(seconds, 'quiet interval') is None, 'unexpected HU frame')
+
+
+def app_timer_scenario(name):
+    import tty
+    slaves = []
+    def dial():
+        master, slave = os.openpty()
+        tty.setraw(slave)
+        slaves.append(slave)
+        return master
+
+    interval = 0.12
+    actor = AppPhone(dial, interval)
+    try:
+        if name == 'no-hold-redial':
+            # Neither an unknown complete frame nor a partial known frame cancels the timer.
+            os.write(slaves[0], frame(42) + frame(9)[:3])
+            time.sleep(interval * 1.5)  # harness is busy while the phone timer fires
+            check(len(actor.dials) == 2, 'missing immediate re-dial')
+            check(interval <= actor.dials[1] - actor.dials[0] < interval * 1.5, 're-dial interval')
+            poller = select.poll()
+            poller.register(slaves[0], select.POLLHUP)
+            check(bool(poller.poll(0)), 'old PTY still open')
+            os.write(slaves[1], frame(9))
+            actor.expect(9, interval)
+        else:
+            os.write(slaves[0], frame(9))
+            actor.expect(9, interval)
+            actor.quiet(interval * 5)
+            check(len(actor.dials) == 1, 'held phone re-dialed')
+            if name == 'hold-late-offer':
+                os.write(slaves[0], frame(1, pb([(1, AP['ip']), (2, AP['port'])])))
+                check_start_request(actor.expect(1, interval), AP)
+        print('PASS e2e %s [app] (%d dial(s))' % (name, len(actor.dials)))
+        return 0
+    finally:
+        actor.close()
+        for slave in slaves:
+            os.close(slave)
+
+
 def check_start_request(f, ap):
     ip = one(f, 1, 2)
     check(ip is not None and ip.decode() == ap['ip'], 'StartRequest ip %r' % ip)
@@ -251,7 +370,10 @@ def check_info_response(f, ap):
 
 
 def first_frame(link, t_connect):
-    t, p = link.recv(FIRST_MESSAGE_TIMEOUT, 'the first WPP frame')
+    while True:
+        t, p = link.recv(t_connect + FIRST_MESSAGE_TIMEOUT - time.monotonic(), 'the first known WPP frame')
+        if t in TYPE_NAMES:
+            break
     dt = time.monotonic() - t_connect
     check(dt < FIRST_MESSAGE_TIMEOUT, 'first frame after %.2f s' % dt)
     return t, p, dt
@@ -471,7 +593,8 @@ def main():
         vectors()
         return 0
     if a[:1] == ['e2e'] and len(a) >= 3 and a[1] == '--scenario':
-        names = list(SCENARIOS) if a[2] == 'all' else [a[2]]
+        timers = ['hold-late-offer', 'hold-long-quiet', 'no-hold-redial']
+        names = list(SCENARIOS) + timers if a[2] == 'all' else [a[2]]
         cmd = a[3:]
         if cmd[:1] == ['--']:
             cmd = cmd[1:]
@@ -479,7 +602,7 @@ def main():
             cmd = shlex.split(cmd[0])
         rc = 0
         for n in names:
-            rc |= e2e(n, cmd)
+            rc |= app_timer_scenario(n) if n in timers else e2e(n, cmd)
         print('e2e: %d scenarios, %s' % (len(names), 'all passed' if rc == 0 else 'FAILED'))
         return rc
     print(__doc__)

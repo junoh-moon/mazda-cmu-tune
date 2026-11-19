@@ -33,7 +33,7 @@ static struct {
     unsigned long long offer_pre_bytes;
     int64_t connected_at, activation_due;
     size_t start_left, frame_left;
-    int writing_credentials;
+    int writing_credentials, connect_status_seen;
     uint32_t prior_rx[WPP_TYPE_COUNT];
     int64_t held, offered_at, no_accept_until, retry_arm, next_wireless, next_wired;
     unsigned device, freq;
@@ -397,11 +397,15 @@ static void finish(const char *reason, int failed)
     }
     const char *counts = offered ? pre_offer(d.offer_pre_bytes, d.prior_rx) :
                                    pre_offer(d.pre_bytes, d.hu.cnt.rx);
-    if (offered || !failed)
-        note("finish reason=%s failures=%u stopped=%u suppressed=%u signals=%u signal_seen=%u %s dial=%u",
+    if (offered || !failed) {
+        char stages[64] = "";
+        if (offered)
+            snprintf(stages, sizeof stages, " credentials_written=%d connect_status_seen=%d",
+                     d.creds_written != 0, d.connect_status_seen);
+        note("finish reason=%s failures=%u stopped=%u suppressed=%u signals=%u signal_seen=%u %s dial=%u%s",
              reason, d.record.failures, d.record.stopped, d.suppressed, d.signals,
-             d.record.signal_seen, counts, offered ? d.offer_dial : d.dial_id);
-    else {
+             d.record.signal_seen, counts, offered ? d.offer_dial : d.dial_id, stages);
+    } else {
         d.lapses++;
         if (wpp_now_ms() >= d.next_lapse) {
             note("lapse reason=%s attempts=%u %s", reason, d.lapses, counts);
@@ -512,10 +516,22 @@ static void bca_status(const struct bca_event *e, int from_signal)
     }
     if (d.fatal || stopping)
         return;
-    if (d.connected_status && !strcmp(d.path, e->path)) {
+    if (d.connected_status) {
         struct pollfd old = {d.pty, 0, 0};
-        if (poll(&old, 1, 0) < 1 || !(old.revents & (POLLHUP | POLLERR)))
-            return;
+        if (poll(&old, 1, 0) < 1 || !(old.revents & (POLLHUP | POLLERR | POLLNVAL))) {
+            if (d.device == e->device && !strcmp(d.path, e->path))
+                return;
+            if (d.pty >= 0 && d.phase == OFFERED) {
+                /* The receiver can accept before its notification is dispatched. */
+                if (!d.starting && !d.connected_at)
+                    receiver_tick();
+                if (d.starting || d.connected_at) {
+                    note("rfcomm_second device=%u current_device=%u dial=%u",
+                         e->device, d.device, d.dial_id);
+                    return;
+                }
+            }
+        }
     }
     hangup();
     if (d.fatal)
@@ -662,6 +678,8 @@ static void arm(void)
         note("arm_pending device=%u listen_boot=1", d.device);
 }
 
+void bca_handsfree_row(const dbus_int32_t fields[4], int query, int baseline);
+
 /* Profile 1 is the stock LEVEL2 Handsfree service. Check the original
    offer's handle, even when another RFCOMM channel now occupies the PTY. */
 static const char *handsfree_peer(dbus_int32_t fields[4])
@@ -733,6 +751,7 @@ static void observe_activation(const struct receiver *s)
     }
     dbus_int32_t fields[4] = {-1, -1, -1, -1};
     const char *reason = handsfree_peer(fields);
+    bca_handsfree_row(fields, 1, 0);
     /* Even a failed or slow query can overlap a new receiver or a normal
        pairing exchange. Only the observed attempt may authorize a send. */
     struct receiver latest;
@@ -1078,6 +1097,7 @@ static void session_tick(int revents, int check_shim)
                 d.hu.start_ms = d.offered_at = written;
                 d.no_accept_until = written + NO_ACCEPT_MS;
                 d.offer_dial = d.dial_id;
+                d.connect_status_seen = 0;
                 d.offer_pre_bytes = d.pre_bytes;
                 d.frame_left = 0;
                 if (d.held)
@@ -1118,12 +1138,13 @@ static void session_tick(int revents, int check_shim)
                  (long long)ev.value, ev.has_value);
         } else if (d.suppressed < UINT_MAX)
             d.suppressed++;
-        if (ev.type == WPP_EV_PHONE_STATUS && ev.msg_type == WPP_CONNECT_STATUS &&
-            ev.has_value && ev.value == 0 && !d.joined) {
-            d.joined = 1;
-            /* Provisioning is complete. Allow all three socket attempts from
-               this observed edge; repeated status frames cannot extend it. */
-            d.no_accept_until = now + TCP_CONNECT_MS;
+        if (ev.type == WPP_EV_PHONE_STATUS && ev.msg_type == WPP_CONNECT_STATUS) {
+            d.connect_status_seen = 1;
+            if (ev.has_value && ev.value == 0 && !d.joined) {
+                d.joined = 1;
+                /* Repeated status frames cannot extend the socket deadline. */
+                d.no_accept_until = now + TCP_CONNECT_MS;
+            }
         }
         if (ev.type == WPP_EV_PHONE_STATUS && ev.has_value && ev.value < 0) {
             finish("phone-status", 1);
@@ -1433,8 +1454,12 @@ static int run(void)
                 backlog = i == 31;
             }
             if (d.phase == IDLE && now >= next_query) {
-                if (!*owner && bca_owner(bus, owner))
+                if (!*owner && bca_owner(bus, owner)) {
+                    dbus_int32_t fields[4] = {-1, -1, -1, -1};
                     note("bca_ready owner=%s", owner);
+                    handsfree_peer(fields);
+                    bca_handsfree_row(fields, 1, 1);
+                }
                 int rc = *owner ? bca_query(bus, owner, &e) : -2;
                 if (rc != last_query && rc <= 0)
                     note("bca_query result=%d", rc);

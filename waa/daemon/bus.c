@@ -82,6 +82,21 @@ int bca_owner(DBusConnection *c, char owner[256])
     return owner[0] != 0;
 }
 
+/* Keep the readiness sample, activation queries and signals on one baseline. */
+void bca_handsfree_row(const dbus_int32_t v[4], int query, int baseline)
+{
+    static dbus_int32_t last[4];
+    if (!baseline && !memcmp(last, v, sizeof last))
+        return;
+    memcpy(last, v, sizeof last);
+    if (v[0] == 1)
+        note("bca service=1 status=%u device=%u result=%u source=%s", (unsigned)v[1],
+             (unsigned)v[2], (unsigned)v[3], query ? "query" : "signal");
+    else
+        note("bca service=1 status=unknown reason=%s source=query",
+             v[0] < 0 ? "query-failed" : "service-absent");
+}
+
 /* Every service's status, change-only: "never dialed", "dial failed" and
    "phone not on Bluetooth at all" must look different (opus-b F3). */
 static void status_row(const dbus_uint32_t v[4], int query)
@@ -98,6 +113,8 @@ static void status_row(const dbus_uint32_t v[4], int query)
         memcpy(seen[i].v, v, sizeof seen[i].v);
     note("bca service=%u status=%u device=%u result=%u source=%s", (unsigned)v[0], (unsigned)v[1],
          (unsigned)v[2], (unsigned)v[3], query ? "query" : "signal");
+    if (query && v[0] == WAA_SERVICE_ID && !v[2] && (v[1] == 0 || v[1] == 6))
+        note("bca_idle service=%u status=%u device=0", (unsigned)v[0], (unsigned)v[1]);
 }
 
 /* The validated signature fixes the iterator types, including the terminalPath struct. */
@@ -116,7 +133,10 @@ static int decode(DBusMessage *m, int query, struct bca_event *e)
         dbus_message_iter_get_basic(&it, &v[i]);
         dbus_message_iter_next(&it);
     }
-    status_row(v, query);
+    if (v[0] == 1)
+        bca_handsfree_row((const dbus_int32_t *)v, query, 0);
+    else
+        status_row(v, query);
     if (v[0] != WAA_SERVICE_ID)
         return 0;
     dbus_message_iter_recurse(&it, &st);

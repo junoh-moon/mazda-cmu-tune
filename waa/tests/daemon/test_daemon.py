@@ -365,6 +365,22 @@ class Trial(unittest.TestCase):
         if since is not None:
             self.assertLess(time.monotonic() - since, 7)
 
+    def test_handsfree_baseline_and_changes_without_dial(self):
+        self.hmi_options = ["--slow-handsfree"]
+        self.start()
+        self.logged("bca service=1 status=3 device=7 result=100 source=query", 2)
+        self.assertEqual(self.bca.stdout.readline().strip(), "handsfree-query")
+        self.bca_cmd("signal 1 3 7 100 -")
+        self.bca_cmd("signal 1 6 7 104 -")
+        self.bca_cmd("signal 1 6 7 104 -")
+        # Observe the next ordinary service-16 query with no RFCOMM dial.
+        self.bca_cmd("state 16 6 0 104 -")
+        self.logged("bca service=16 status=6 device=0 result=104 source=query", 7)
+        rows = [r.split(" bca ")[1] for r in self.log().splitlines() if " bca service=1 " in r]
+        self.assertEqual(rows, ["service=1 status=3 device=7 result=100 source=query",
+                                "service=1 status=6 device=7 result=104 source=signal"])
+        self.assertFalse(select.select([self.bca.stdout], [], [], .1)[0])
+
     def test_stock_bca_unknown_service(self):
         self.start()
         self.logged("bca service=0 status=6 device=0 result=0 source=query", 1)
@@ -399,6 +415,7 @@ class Trial(unittest.TestCase):
         finally:
             os.close(master)
         self.logged("finish reason=pty-drop")
+        self.assertRegex(self.log(), r"finish reason=pty-drop .* credentials_written=0 connect_status_seen=0\b")
         self.assertNotIn("credential_written", self.log())
 
     def test_credentials_close_before_status(self):
@@ -437,6 +454,7 @@ class Trial(unittest.TestCase):
         link.expect(9, 2)
         (self.ap / "ready").touch()
         tcp = self.happy(link)
+        self.hangup()
         m2, replacement = self.connect(8)
         self.addCleanup(os.close, m2)
         self.expect_hold(replacement)
@@ -501,6 +519,7 @@ class Trial(unittest.TestCase):
         self.shim.hold = True
         try:
             self.logged("finish reason=tcp-timeout", 42)
+            self.assertRegex(self.log(), r"finish reason=tcp-timeout .* dial=1 credentials_written=0 connect_status_seen=1\b")
             replacement.quiet(.3)
             self.assertEqual(self.shim.lines[-1], "end")
         finally:
@@ -542,6 +561,8 @@ class Trial(unittest.TestCase):
         self.hmi_options = ["--slow-handsfree"]
         self.shim.activated = self.shim.pairreq = 0
         self.start()
+        self.logged("bca service=1 status=3 device=7 result=100 source=query")
+        self.assertEqual(self.bca.stdout.readline().strip(), "handsfree-query")  # readiness
         m, link = self.connect()
         self.addCleanup(os.close, m)
         self.happy(link)
@@ -653,11 +674,39 @@ class Trial(unittest.TestCase):
             tcp.sendall(b"A")
             self.logged("projection_activated")
 
+    def test_second_dial_preserves_starting_and_active_pty(self):
+        self.start()
+        m, link = self.connect()
+        self.addCleanup(os.close, m)
+        link.expect(1, 4)
+        with socket.create_connection(self.shim.tcp, timeout=2) as tcp:
+            self.logged("tcp_accepted source=starting")
+            for device in (8, 9):
+                newcomer, slave = os.openpty()
+                self.addCleanup(os.close, newcomer)
+                try:
+                    self.bca_cmd(f"signal 16 3 {device} 100 {os.ttyname(slave)}")
+                    self.logged(f"rfcomm_second device={device} current_device=7", 2)
+                finally:
+                    os.close(slave)
+                poll = select.poll()
+                poll.register(newcomer, select.POLLHUP)
+                self.assertEqual(poll.poll(1000), [(newcomer, select.POLLHUP)])
+                self.bca_cmd(f"signal 16 6 {device} 104 -")
+                link.send(phone.frame(8))
+                link.expect(9, 2)
+                if device == 8:
+                    tcp.sendall(b"A")
+                    self.logged("projection_activated")
+            self.assertEqual(self.log().count("rfcomm source="), 1)
+            self.assertNotIn("end", self.shim.lines)
+
     def test_live_redial_is_hold_only(self):
         self.start()
         m, link = self.connect()
         self.addCleanup(os.close, m)
         tcp = self.happy(link)
+        self.hangup()
         m2, link2 = self.connect(8)
         self.addCleanup(os.close, m2)
         self.expect_hold(link2)
@@ -673,6 +722,7 @@ class Trial(unittest.TestCase):
         m, link = self.connect()
         self.addCleanup(os.close, m)
         tcp = self.happy(link)
+        self.hangup()
         m2, slave = os.openpty()
         self.addCleanup(os.close, m2)
         self.addCleanup(os.close, slave)
@@ -830,6 +880,27 @@ class Trial(unittest.TestCase):
         link.expect(1, 4)
         self.shim.save("idle", "usb-aa-attach", 0x2001)
         self.logged("finish reason=usb-aa-attach failures=0")
+
+    def test_idle_query_and_zero_device_refusal(self):
+        self.bus()
+        self.bca_cmd("state 16 0 0 0 -")
+        self.start(bus=False)
+        self.logged("bca_idle service=16 status=0 device=0", 2)
+        self.assertNotIn("bca_refused", self.log())
+        self.bca_cmd("signal 16 3 0 100 -")
+        self.logged("bca_refused reason=zero-device status=3")
+        self.assertNotIn("rfcomm source=", self.log())
+
+    def test_finish_reports_connect_status_on_rejection(self):
+        self.start()
+        m, link = self.connect()
+        self.addCleanup(os.close, m)
+        link.expect(1, 4)
+        link.send(phone.frame(2))
+        link.expect(3, 2)
+        link.send(phone.frame(6, phone.pb([(1, -11)])))
+        self.logged("finish reason=phone-status")
+        self.assertRegex(self.log(), r"finish reason=phone-status .* credentials_written=1 connect_status_seen=1\b")
 
     def test_zero_device(self):
         self.start()
@@ -1208,7 +1279,7 @@ class Trial(unittest.TestCase):
                          "a pre-admission lapse rewrote the snapshot at once: "
                          + (snap.read_text()[:200] if snap.exists() else ""))
         log = self.log()
-        self.assertEqual(log.count("bca service=1 status=3 device=7 result=100 source=signal"), 1)
+        self.assertEqual(log.count("bca service=1 status=3 device=7 result=100 source="), 1)
         self.assertIn("bca service=16 status=6 device=7", log)
         self.stop_daemon()
         text = snap.read_text()
@@ -2134,6 +2205,7 @@ class Trial(unittest.TestCase):
         link.expect(3, 2)
         start = time.monotonic()
         wait_for(lambda: "finish reason=tcp-timeout failures=1" in self.log(), 84)
+        self.assertRegex(self.log(), r"finish reason=tcp-timeout .* credentials_written=1 connect_status_seen=0\b")
         self.assertGreater(time.monotonic() - start, 74)
         link.quiet(0.2)
 

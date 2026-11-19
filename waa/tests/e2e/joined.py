@@ -5,6 +5,7 @@ from pathlib import Path
 import re
 import runpy
 import shlex
+import shutil
 import signal
 import socket
 import subprocess
@@ -332,6 +333,50 @@ ACTIVATION_DEADLINE_MS = 15000  # CONNECTED + 15 s: activation-timeout
 SLACK_MS = 600              # scheduling slack under qemu for the daemon's 100 ms tick
 
 
+def shim_evidence(r, dm):
+    """adv3 opus-b R5: the REAL shim's evidence rows a diagnosis of this car-profile session depends on,
+    and that shim and daemon stamp the same CLOCK_MONOTONIC (ordering across the two logs, not values).
+    Ring events print their own event time (`ev @<ms low 32 bits> name a= b=`)."""
+    log = "".join((r.rig.tmp / "waa" / f).read_text(errors="replace") for f in ("log.1", "log")
+                  if (r.rig.tmp / "waa" / f).is_file())
+    daemon = r.logs_only()[dm:]
+
+    def ev(name, a=None):
+        rx = rf"^\d+ ev @(\d+) {name} a=(?:{a if a else r'0x[0-9a-f]+|0'})\b"
+        return [int(m) for m in re.findall(rx, log, re.M)]
+
+    def drow(rx):
+        m = re.search(rx, daemon, re.M)
+        return int(m[1]) & 0xffffffff if m else None
+    checks = [
+        ("pinned", bool(re.search(r"^\d+ pinned blm bias=0x[0-9a-f]+ iface bias=0x[0-9a-f]+ ", log, re.M))),
+        ("receiver-request", bool(ev("receiver-request", "0")) and
+         bool(re.search(r"receiver request \S+ on the worker -> 0 \(\d+ ms\)", log))),
+        ("bt-signal", bool(ev("bt-signal"))),
+        ("pairing-request", bool(ev("pairing-request", "0x1"))),
+        ("activated", bool(ev("activated", "0x1"))),
+    ]
+    for name, present in checks:
+        if not present:
+            raise AssertionError(f"shim evidence row missing: {name}")
+    accepted, connected = ev("status", "0x303"), ev("status", "0x302")
+    written = drow(r"^(\d+) credential_written ")
+    starting = drow(r"^(\d+) tcp_accepted source=starting")
+    active = drow(r"^(\d+) tcp_accepted source=active ")
+    sent = drow(r"^(\d+) activation_fallback sent=1 ")
+    projected = drow(r"^(\d+) projection_activated ")
+    activated = ev("activated", "0x1")[-1]
+    order = [("credential_written", written), ("shim status 0x303", accepted[-1] if accepted else None),
+             ("tcp_accepted starting", starting), ("shim status 0x302", connected[-1] if connected else None),
+             ("tcp_accepted active", active), ("activation_fallback sent", sent), ("shim activated", activated),
+             ("projection_activated", projected)]
+    times = [t for _, t in order]
+    if None in times or times != sorted(times):
+        raise AssertionError(f"shim and daemon clocks out of order: {order}")
+    print("SHIM EVIDENCE pinned, receiver-request, bt-signal, pairing-request, activated present; one clock: "
+          + " <= ".join(f"{n}@{t}" for n, t in order), flush=True)
+
+
 def activation(r, phone, mark, dm, connected):
     """adv1 A8/B11. The phone sends the in-session pairing request (GAL 1.5) or skips it (GAL 1.6, bonded
     car: the car profile). BTPairingResult calls are counted at the BLM (`AAPA_BTPairingResult_svc: called`).
@@ -439,6 +484,8 @@ def activation(r, phone, mark, dm, connected):
             "finish reason=" not in r.logs_only()[dm2:] and "SwitchConnectMode" not in r.text("blm")[m2:],
             f"late pairing request after the fallback: {st}; daemon {r.logs_only()[dm2:][-800:]}")
     print("ACTIVATION late pairing request after the fallback: handed to BCA, session kept", flush=True)
+    if plan is None:
+        shim_evidence(r, dm)
 
 
 def exercise(r, args, product, scenario):
@@ -644,6 +691,8 @@ def main():
             cases = [("E1", "early-offer", "StartRequest without matching arm-ok"),
                      ("E1", "wrong-port", "StartRequest port 5289"),
                      ("E3", "missing-hold", "missing complete empty hold")]
+            if gateprofile.car():  # a shim that drops its activation evidence row (blm mutation 48)
+                cases.append(("E1", "shim-silent-activation", "shim evidence row missing: activated"))
         normal = build_product(args, work, None)
         for name, passed in chain.teardown_selftest().items():  # teardown classifier controls
             if args.negative_controls:
@@ -653,9 +702,13 @@ def main():
             name = fault or scenario
             product = build_product(args, work, fault) if fault in ("missing-hold", "wrong-port") else normal
             started = time.monotonic()
+            case_shim = shim
+            if fault == "shim-silent-activation":
+                (work / "m48").mkdir(exist_ok=True)
+                _, case_shim = blm["build"](args, work / "m48", 48)
             for attempt in (name, name + "-repeat"):
                 try:
-                    run_case(args, work, b, shim, report, product, scenario, fault, expected, attempt)
+                    run_case(args, work, b, case_shim, report, product, scenario, fault, expected, attempt)
                     break
                 except chain.StockRaceOverlap as exc:
                     if attempt != name:
@@ -689,6 +742,14 @@ def run_case(args, work, b, shim, report, product, scenario, fault, expected, na
                 terminate(r.daemon)
             if hasattr(r, "private"):
                 (report / f"{name}-daemon.log").write_text(r.logs_only())
+            # adv3 opus-b R5: what SAVE LOGS carries besides the daemon log (shim log and state, snapshots)
+            if hasattr(r, "rig"):
+                keep = [(r.rig.tmp / "waa" / f, "shim-" + f) for f in ("log.1", "log", "state")]
+                if hasattr(r, "private"):
+                    keep += [(r.private / f, f) for f in ("volatile.first", "volatile.snap", ".bds-snapshot")]
+                for src, dst in keep:
+                    if src.is_file():
+                        shutil.copy(src, report / f"{name}-{dst}")
 
 
 if __name__ == "__main__":

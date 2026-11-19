@@ -389,6 +389,9 @@ def main():
         for m, (what, lv, _) in MUTATIONS.items():
             if only and str(m) not in only:
                 continue
+            if lv == ["joined"]:  # a control of the joined gate (waa/tests/e2e --negative-controls)
+                print(f"JOINED mutation {m}: {what} (run by waa/tests/e2e/run.sh --negative-controls)", flush=True)
+                continue
             try:
                 apply((SHIM / "waa_shim.c").read_text(), m)
             except Stale as e:

@@ -173,6 +173,13 @@ class Trial(chain.Run):
     def logged(self, pattern, offset=0, seconds=10):
         return wait_for(lambda: re.search(pattern, self.logs_only()[offset:], re.M), pattern, seconds, self)
 
+    def bca_state(self, line):
+        self.bca.stdin.write(line + "\n")
+        self.bca.stdin.flush()
+
+    def wait_for_row(self, pattern, offset, seconds):
+        return wait_for(lambda: re.search(pattern, self.logs_only()[offset:], re.M), pattern, seconds, self)
+
     def start_daemon(self):
         self.daemon = self.launch(self.daemon_cmd, env=self.env)
         self.logged("bca_ready")
@@ -318,9 +325,11 @@ class Actor(wpp.AppPhone):
 FALLBACK_WAIT_S = 20  # the daemon's activation fallback (adv1 B11) must arrive within this
 
 
-# Daemon numbers this gate depends on (codex22 B11 / round 23 D1-D3; adjust here after a daemon change):
-FIRST_CHECK_MS = 2000      # earliest Handsfree check / fallback after CONNECTED (round 23: ~2 s; 0f43883: 5 s)
-FALLBACK_DEADLINE_S = 20   # the sent row must appear within this after the pairing step (0f43883: 5 s + 10 s)
+# Daemon numbers this gate depends on (codex23 REPORT "Log contract for the joined gate"; adjust after a change):
+FIRST_CHECK_MS = 2000       # first eligible Handsfree check / fallback: CONNECTED + 2 s
+RECHECK_MS = 1000           # later checks every second while the peer is unconfirmed
+ACTIVATION_DEADLINE_MS = 15000  # CONNECTED + 15 s: activation-timeout
+SLACK_MS = 600              # scheduling slack under qemu for the daemon's 100 ms tick
 
 
 def activation(r, phone, mark, dm, connected):
@@ -350,28 +359,60 @@ def activation(r, phone, mark, dm, connected):
         print(f"ACTIVATION {gateprofile.name()} GAL 1.{gateprofile.HU['minor']}: pairing request -> BCA answer -> "
               f"activated=1 pairreq=1, projection_activated connected_ms={act[2]}, no daemon fallback", flush=True)
         return
-    # Wait for the daemon's sent row; a skipped row may precede it (round 23 rechecks Handsfree during the
-    # window); an activation-timeout or a finish ends the wait as a failure.
-    sent_rx = r"^(\d+) activation_fallback sent=1\b.*?connected_ms=(\d+)"
-    deadline = time.monotonic() + FALLBACK_DEADLINE_S
-    while time.monotonic() < deadline:
-        if re.search(sent_rx, daemon(), re.M) or re.search(r"^\d+ finish reason=", daemon(), re.M):
-            break
+    # The Handsfree peer as BCA reports it to the daemon's checks (r.hf_plan, set by the scenario):
+    #   None   connected to the offered device from the start: sent at the first check (CONNECTED + 2 s)
+    #   late   not connected at the first check, connected 1.2 s after the first skip: sent on a recheck
+    #   never  not connected, later connected to another device: skips with both reasons, activation-timeout
+    plan = getattr(r, "hf_plan", None)
+    rows = lambda rx: re.findall(rx, daemon(), re.M)
+    fallback_rx = r"^(\d+) activation_fallback (sent|skipped)=(\S+) connected_ms=(\d+) service=(-?\d+) " \
+                  r"state=(-?\d+) device=(-?\d+) result=(-?\d+)"
+    if plan == "late":
+        r.wait_for_row(r"^\d+ activation_fallback skipped=not-connected ", dm, FIRST_CHECK_MS / 1000 + 5)
+        time.sleep(1.2)
+        r.bca_state("state 1 3 7 100 -")
+    if plan == "never":
+        r.wait_for_row(r"^\d+ activation_fallback skipped=not-connected ", dm, FIRST_CHECK_MS / 1000 + 5)
+        time.sleep(3)
+        r.bca_state("state 1 3 9 100 -")  # Handsfree connected, but to another phone
+        end = r.wait_for_row(r"^(\d+) finish reason=activation-timeout ", dm, ACTIVATION_DEADLINE_MS / 1000 + 5)
+        at = int(end[1]) - connected
+        reasons = {m[2] for m in rows(fallback_rx) if m[1] == "skipped"}
+        require(ACTIVATION_DEADLINE_MS <= at <= ACTIVATION_DEADLINE_MS + SLACK_MS and
+                reasons == {"not-connected", "other-handle"} and not rows(r"activation_fallback sent=") and
+                calls() == 0, f"Handsfree never usable: finish at CONNECTED+{at} ms, skip reasons {reasons}, "
+                f"{calls()} BTPairingResult calls; rows {rows(fallback_rx)}")
+        print(f"ACTIVATION {gateprofile.name()}: Handsfree never usable -> skipped={sorted(reasons)} -> "
+              f"activation-timeout at CONNECTED+{at} ms, no BTPairingResult", flush=True)
+        return
+    deadline = time.monotonic() + (ACTIVATION_DEADLINE_MS + 1000) / 1000
+    while time.monotonic() < deadline and not rows(r"^\d+ activation_fallback sent=") and \
+            not rows(r"^\d+ finish reason="):
         time.sleep(0.1)
-    fb = re.search(sent_rx, daemon(), re.M)
-    if not fb:
+    sent = [m for m in rows(fallback_rx) if m[1] == "sent"]
+    if not sent or sent[0][2] != "1":
         st = r.state()
-        rows = re.findall(r"^\d+ (?:activation_fallback|finish reason=|bca service=1 ).*$", daemon(), re.M)
         raise AssertionError(
             f"MISSING DAEMON FALLBACK (adv1 B11): {gateprofile.name()} profile, GAL 1.{gateprofile.HU['minor']}: "
             f"the phone skipped the pairing request, the session is connected (state={st.get('state')}, "
             f"activated={st.get('activated')}, pairreq={st.get('pairreq')}); Handsfree queries {r.bca_queries}; "
-            f"daemon rows: {rows[-6:]}; the gate does not send BTPairingResult")
-    sent_at, sent_ms = int(fb[1]), int(fb[2])
+            f"daemon rows: {rows(r'^\d+ (?:activation_fallback|finish reason=).*$')[-6:]}; "
+            "the gate does not send BTPairingResult")
+    fb = sent[0]
+    sent_at, sent_ms = int(fb[0]), int(fb[3])
+    skips = [m for m in rows(fallback_rx) if m[1] == "skipped"]
     hf = [t for svc, t in r.bca_queries if svc == 1 and connected + FIRST_CHECK_MS <= t <= sent_at]
-    require(sent_ms >= FIRST_CHECK_MS and hf, f"fallback earlier than the daemon's first check or without the "
-            f"Handsfree query: connected_ms={sent_ms}, Handsfree queries {r.bca_queries}, connected @{connected}, "
-            f"sent @{sent_at}")
+    require(fb[4:] == ("1", "3", "7", "100") and len(sent) == 1 and hf,
+            f"fallback row {fb}, {len(sent)} sent rows, Handsfree queries {r.bca_queries}")
+    if plan is None:  # the first eligible check sends
+        require(not skips and FIRST_CHECK_MS <= sent_ms <= FIRST_CHECK_MS + SLACK_MS,
+                f"fallback at CONNECTED+{sent_ms} ms (first check +{FIRST_CHECK_MS} ms), skips {skips}")
+    else:  # late: at least one not-connected skip, then a one-second recheck sends
+        first_skip = int(skips[0][3]) if skips else -1
+        require(skips and all(m[2] == "not-connected" for m in skips) and
+                FIRST_CHECK_MS <= first_skip <= FIRST_CHECK_MS + SLACK_MS and
+                sent_ms >= first_skip + RECHECK_MS and sent_ms < ACTIVATION_DEADLINE_MS,
+                f"late Handsfree: skips {skips}, sent at CONNECTED+{sent_ms} ms")
     r.wait("blm", "ActivateAapSession: Notify BT Connection Complete", 10, mark)
     r.wait_state(lambda s: s.get("activated") == "1" and s.get("pairreq") == "0", "activated=1 pairreq=0", 5)
     act = r.logged(r"^(\d+) projection_activated connected_ms=(\d+)", dm)
@@ -413,6 +454,9 @@ def exercise(r, args, product, scenario):
         updates = re.findall(r"^IPC update-info ip=(\S+) port=(\d+)", r.text("blm"), re.M)
         require(updates == [(r.env["WAA_AP_IP"], "5288")], f"pre-dial receiver updates: {updates}")
         print(f"BEFORE DIAL {scenario} gen={r.state()['gen']} receiver_updates=1", flush=True)
+    r.hf_plan = {"E7-late-hf": "late", "E7-no-hf": "never"}.get(scenario)
+    if r.hf_plan:  # BCA's Handsfree row before the attempt: the phone's link has failed (BDS status 104)
+        r.bca_state("state 1 6 0 104 -")
     actor = Actor(r)
     if cold:
         check_hold(actor.recv(7, "hold"))
@@ -428,14 +472,14 @@ def exercise(r, args, product, scenario):
         return
     if scenario == "E5b":
         actor.credentials()
-        end = int(r.logged(r"^(\d+) finish reason=tcp-timeout failures=1 stopped=0", actor.dm, 68)[1])
-        # codex22 B3: a successful ConnectStatus (type 6, value 0) ends provisioning and starts the 32 s
-        # socket-only deadline (TCP_CONNECT_MS); the overall no-accept bound is 68 s from the StartRequest
+        end = int(r.logged(r"^(\d+) finish reason=tcp-timeout failures=1 stopped=0", actor.dm, 82)[1])
+        # codex23: a first successful ConnectStatus (type 6, value 0) starts a 40 s deadline (32 s socket
+        # sequence + 8 s handoff); with credentials written and no status the ceiling is 80 s from the offer
         joined = int(r.logged(r"^(\d+) wpp=PHONE_STATUS type=6 value=0", actor.dm)[1])
         offered = int(r.logged(r"^(\d+) wpp=START_SENT", actor.dm)[1])
-        require(32000 <= end - joined <= 33500 and end - offered <= 68500,
+        require(40000 <= end - joined <= 40000 + SLACK_MS and end - offered <= 80000 + SLACK_MS,
                 f"no-accept deadline: {end - joined} ms after ConnectStatus, {end - offered} ms after the offer")
-        print(f"E5b tcp-timeout {end - joined} ms after ConnectStatus 0 (socket-only deadline 32000 ms)", flush=True)
+        print(f"E5b tcp-timeout {end - joined} ms after ConnectStatus 0 (deadline 40000 ms)", flush=True)
         actor.quiet(0.2)
         require("tcp_accepted" not in r.logs_only() and "wpp=CREDENTIALS_SENT" in r.logs_only(),
                 "missing no-TCP evidence")
@@ -565,7 +609,7 @@ def main():
         parser.add_argument("--" + name, required=True, type=Path)
     for name in ("qemu", "proot", "cross"):
         parser.add_argument("--" + name, required=True)
-    scenarios = ["E1", "E2", "E3", "E4", "E5a", "E5b", "E5c", "E6-armed", "E6"]
+    scenarios = ["E1", "E2", "E3", "E4", "E5a", "E5b", "E5c", "E6-armed", "E6", "E7-late-hf", "E7-no-hf"]
     parser.add_argument("--scenarios", nargs="+", choices=scenarios, default=scenarios)
     parser.add_argument("--output", type=Path)
     parser.add_argument("--negative-controls", action="store_true")
@@ -593,7 +637,9 @@ def main():
         report = args.output / gateprofile.name() if args.output else work  # one directory per profile
         report.mkdir(exist_ok=True, parents=True)
         b, shim = blm["build"](args, work)
-        cases = [(name, None, None) for name in args.scenarios]
+        # E7 (Handsfree peer late / never usable) exercises the daemon's activation fallback: car profile only
+        chosen = [n for n in args.scenarios if gateprofile.car() or not n.startswith("E7") or n in sys.argv]
+        cases = [(name, None, None) for name in chosen]
         if args.negative_controls:
             cases = [("E1", "early-offer", "StartRequest without matching arm-ok"),
                      ("E1", "wrong-port", "StartRequest port 5289"),

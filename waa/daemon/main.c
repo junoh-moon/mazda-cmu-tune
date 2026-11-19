@@ -512,10 +512,22 @@ static void bca_status(const struct bca_event *e, int from_signal)
     }
     if (d.fatal || stopping)
         return;
-    if (d.connected_status && !strcmp(d.path, e->path)) {
+    if (d.connected_status) {
         struct pollfd old = {d.pty, 0, 0};
-        if (poll(&old, 1, 0) < 1 || !(old.revents & (POLLHUP | POLLERR)))
-            return;
+        if (poll(&old, 1, 0) < 1 || !(old.revents & (POLLHUP | POLLERR | POLLNVAL))) {
+            if (d.device == e->device && !strcmp(d.path, e->path))
+                return;
+            if (d.pty >= 0 && d.phase == OFFERED) {
+                /* The receiver can accept before its notification is dispatched. */
+                if (!d.starting && !d.connected_at)
+                    receiver_tick();
+                if (d.starting || d.connected_at) {
+                    note("rfcomm_second device=%u current_device=%u dial=%u",
+                         e->device, d.device, d.dial_id);
+                    return;
+                }
+            }
+        }
     }
     hangup();
     if (d.fatal)

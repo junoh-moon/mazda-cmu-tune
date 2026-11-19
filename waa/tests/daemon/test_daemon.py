@@ -453,6 +453,7 @@ class Trial(unittest.TestCase):
         link.expect(9, 2)
         (self.ap / "ready").touch()
         tcp = self.happy(link)
+        self.hangup()
         m2, replacement = self.connect(8)
         self.addCleanup(os.close, m2)
         self.expect_hold(replacement)
@@ -671,11 +672,39 @@ class Trial(unittest.TestCase):
             tcp.sendall(b"A")
             self.logged("projection_activated")
 
+    def test_second_dial_preserves_starting_and_active_pty(self):
+        self.start()
+        m, link = self.connect()
+        self.addCleanup(os.close, m)
+        link.expect(1, 4)
+        with socket.create_connection(self.shim.tcp, timeout=2) as tcp:
+            self.logged("tcp_accepted source=starting")
+            for device in (8, 9):
+                newcomer, slave = os.openpty()
+                self.addCleanup(os.close, newcomer)
+                try:
+                    self.bca_cmd(f"signal 16 3 {device} 100 {os.ttyname(slave)}")
+                    self.logged(f"rfcomm_second device={device} current_device=7", 2)
+                finally:
+                    os.close(slave)
+                poll = select.poll()
+                poll.register(newcomer, select.POLLHUP)
+                self.assertEqual(poll.poll(1000), [(newcomer, select.POLLHUP)])
+                self.bca_cmd(f"signal 16 6 {device} 104 -")
+                link.send(phone.frame(8))
+                link.expect(9, 2)
+                if device == 8:
+                    tcp.sendall(b"A")
+                    self.logged("projection_activated")
+            self.assertEqual(self.log().count("rfcomm source="), 1)
+            self.assertNotIn("end", self.shim.lines)
+
     def test_live_redial_is_hold_only(self):
         self.start()
         m, link = self.connect()
         self.addCleanup(os.close, m)
         tcp = self.happy(link)
+        self.hangup()
         m2, link2 = self.connect(8)
         self.addCleanup(os.close, m2)
         self.expect_hold(link2)
@@ -691,6 +720,7 @@ class Trial(unittest.TestCase):
         m, link = self.connect()
         self.addCleanup(os.close, m)
         tcp = self.happy(link)
+        self.hangup()
         m2, slave = os.openpty()
         self.addCleanup(os.close, m2)
         self.addCleanup(os.close, slave)

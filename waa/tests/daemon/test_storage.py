@@ -103,6 +103,156 @@ class Storage(unittest.TestCase):
         self.assertIn("line 19999\n", oem_part)
         self.assertLessEqual(len(snap.encode()), 65536)
 
+    def test_oem_filter_keeps_receiver_and_status_drops_private_text(self):
+        # adv2 opus-a N1 / fable-b N2: an allowlist by zone AND content. The
+        # corpus has the LINE SHAPES of the owner's exported running logs; every
+        # value (numbers, names, addresses, SSIDs) is invented.
+        key = "0123456789abcdef0123456789abcdef"
+        keep = [  # (line, what must appear in the snapshot)
+            ("00:24:33.306 Std[] Info (: ) INF::AAP_SESSION::612::Session state changed to 3",
+             "INF::AAP_SESSION::612::Session state changed to 3"),
+            ("00:24:33.310 Std[] Info (: ) ERR::TRANS_USB_ACC::88::Read failed rc -5", "ERR::TRANS_USB_ACC::88"),
+            ("00:24:33.320 Std[] Info (: ) INF::CC_IFACE::201::Control channel open", "INF::CC_IFACE::201"),
+            ("00:24:33.330 Std[] Info (: ) ERR::SSL::40::certificate is not yet valid", "ERR::SSL::40"),
+            ("00:32:38.010 BCA[2210] Info (bca_dbus_interface.c:1367 BCA_SendSignal_ConnectionStatusResp) "
+             "Service Id :16  Connection Status :3  Device Id :1", "Service Id :16  Connection Status :3"),
+            ("00:32:38.011 BCA[2210] Info (bca_hmi_response.c:61 BCA_sendConnectionStatusResp) Received Service "
+             "ID : 1, Device ID: 1, Connection status: 2, l_storeIndexToUpdateFirst: 1", "Received Service ID : 1,"),
+            ("00:32:37.893 BCA[2210] Info (bca_logger.c:293 BCA_DispDbg) Handsfree                       "
+             "|CONNECTED     |NONE               ||   1    |    1  |", "BCA_DispDbg) Handsfree"),
+            ("00:32:39.000 BDS[1494] Info (bds_devicemanager.c:2042 BDS_DeviceManager_Event) Service connected "
+             "for device: 0a:1b:2c:3d:4e:5f, status: Success", "Service connected for device: xx:xx:xx:xx:xx:xx, status: Success"),
+            ("00:32:39.100 BDS[1494] Info (bds_dbusinterface.c:900 BDS_DbusInterface_Event) Sent:41 "
+             "<BDS_SIGOUT_DISCONNECTED>", "<BDS_SIGOUT_DISCONNECTED>"),
+            ("00:32:39.200 BLUEGO[1494] Info (bluego.c:1201 BLUEGO_ServiceConnectEx) pRemoteDevice->addr"
+             "[a:1b:2c:3:4e:5f]", "pRemoteDevice->addr[xx:xx:xx:xx:xx:xx]"),
+            ("00:32:39.300 BLUEGO[1494] Info (bluego.c:980 BLUEGO_ServiceCreate) service=BLUEGO_SERVICE_SERIAL_PORT",
+             "BLUEGO_SERVICE_SERIAL_PORT"),
+            ("00:32:40.000 BLM_AAPA[777] Info (AapConnectionManager.cpp:300 ReceiveSessionStatus) session connected",
+             "ReceiveSessionStatus) session connected"),
+            ("00:32:40.100 kernel[] Info (: ) [ 1424.000000] wlcore: firmware booted", "wlcore: firmware booted"),
+        ]
+        drop = [
+            "00:24:33.400 Std[] Info (: ) INF::AP::[CORE-MAZ] [0x1a] enter pushGstBuf_to_appsrc",
+            "00:32:38.020 BCA[2210] Info (bca_dbus_interface.c:1367 BCA_SendSignal_ConnectionStatusResp) "
+            "Service Id :2  Connection Status :2  Device Id :1",
+            "00:32:38.030 BCA[2210] Info (bca_logger.c:293 BCA_DispDbg) Wireless iAP            |DISCONNECTED  |NONE",
+            "00:32:38.040 BDS[1494] Info (bds_devicemanager.c:3010 BDS_DeviceManager_EntryLogInfo)   name: Fixture "
+            "Phone, linkKey: 0x1F2E3D4C5B6A79881F2E3D4C5B6A7988",
+            "00:32:38.050 BDS[1494] Info (bds_pimclient.c:500 stateImporting) Phonebook import completed",
+            "00:32:38.060 BLUEGO[1494] Info (atp.c:257 AT_TEncode) ATPRINT SEND: AT+CLCC",
+            "00:32:38.070 BLUEGO[1494] Info (hf_util.c:226 HfParseRfcommData) ATPRINT RECEIVE: +CLIP: "
+            "\"+15550001111\",145,,,\"Fixture Caller\"",
+            "00:32:38.080 BLUEGO[1494] Info (bluego.c:700 BLUEGO_PimRefresh) service=BLUEGO_SERVICE_PIM",
+            "00:32:38.090 BLM_NMS[600] Info (nms.c:10 scan) scan result SSID: FixtureHome bssid 0a:0b:0c:0d:0e:0f",
+            "00:32:38.100 BLM_AAPA[777] Info (AapConnectionManager.cpp:301 ReceiveSessionStatus) "
+            "DeviceName[Fixture Phone] is connected.",
+            "00:32:38.110 kernel[] Error (: ) [ 1423.898182] hub 2-0:1.0: hub_events state 7",
+            "00:32:38.120 GUI_SCHEDMAINT[204] Info (x.c:1 f) unrelated",
+        ]
+        # opus-a's crafted lines (adv2/opus-a/fuzz/crafted.log), on this fixture's credentials.
+        crafted = [
+            '00:00:01.000 BLUEGO[1] Info (atp.c:257 AT_TEncode) ATPRINT RECEIVE: +CLCC: 1,1,4,0,0,"+821012345678",145',
+            '00:00:01.100 BLUEGO[1] Info (hf_util.c:226 HfParseRfcommData) ATPRINT RECEIVE: +CLIP: "+821099998888",145,,,"Mom"',
+            "00:00:02.000 BLUEGO[1] Info (x) remote addr=001122334455 name=Owner's Galaxy S25",
+            "00:00:02.100 BLUEGO[1] Info (x) bdaddr 0x00:0x11:0x22:0x33:0x44:0x55",
+            "00:00:02.200 BLUEGO[1] Info (x) bdaddr 00 11 22 33 44 55",
+            "00:00:03.000 BLM_AAPA[2] Info (x) key half 0123456789abcdef",
+            "00:00:03.100 BLM_AAPA[2] Info (x) other half 0123456789abcdef",
+            "00:00:03.200 BLM_AAPA[2] Info (x) b64 ASNFZ4mrze8BI0VniavN7w==",
+            "00:00:03.300 BLM_NMS[3] Info (x) scan result SSID: HomeWifi-5G bssid 00:11:22:33:44:55",
+            "00:00:03.400 hostapd[4] wlan0: STA 02:11:22:33:44:55 IEEE 802.11: associated (aid 1)",
+            "00:00:03.500 BLM_AAPA[2] Info (x) MAZDA-AA-12345678 upper",
+            "00:00:03.600 BLM_AAPA[2] Info (x) 0123456789ABCDEF0123456789ABCDEF full key upper",
+            # The same identifiers inside lines that ARE kept.
+            "00:00:04.000 BLUEGO[1] Info (bluego.c:1 BLUEGO_ServiceConnectEx) rfcomm peer 001122334455 "
+            "0x00:0x11:0x22:0x33:0x44:0x55 00 11 22 33 44 55 00-11-22-33-44-55 caller +821012345678",
+        ]
+        oem = self.root / "running_log"
+        oem.write_text("".join(line + "\n" for line in [k for k, _ in keep] + drop + crafted))
+        self.env.update(WAA_OEM_LOG=str(oem), WAA_KLOG_FILE=str(self.root / "absent"))
+        self.run_fixture("snapshot", "incident")
+        snap = (self.root / "volatile.snap").read_text()
+        part = snap[snap.index("[oem]\n"):snap.index("[kernel]\n")]
+        for _, shown in keep:
+            self.assertIn(shown, part)
+        for line in drop:
+            self.assertNotIn(line.split(") ", 1)[1][:30], part, line)
+        for secret in ("+15550001111", "Fixture", "FixtureHome", "1F2E3D4C", "CLCC", "CLIP", "ATPRINT",
+                       "821012345678", "821099998888", "Mom", "Galaxy", "001122334455", "00:11:22",
+                       "0x00", "00 11 22", "00-11", "02:11:22", "0123456789abcdef", "ASNFZ4", "HomeWifi",
+                       "12345678 upper", key.upper(), "0a:1b", "a:1b:2c"):
+            self.assertNotIn(secret, part)
+        self.assertIn("STA xx:xx:xx:xx:xx:xx IEEE 802.11: associated", part)
+        self.assertIn("rfcomm peer <hex> xx:xx:xx:xx:xx:xx xx:xx:xx:xx:xx:xx xx:xx:xx:xx:xx:xx caller <num>", part)
+
+    def test_snapshot_reads_the_rotated_shim_log_first(self):
+        # adv2 fable-a: the shim rotates log -> log.1; the start of a session
+        # can be there. Oldest first, both within the one shim budget.
+        key = "0123456789abcdef0123456789abcdef"
+        shim = self.root / "shim"
+        shim.mkdir(mode=0o700)
+        (shim / "log.1").write_text("1 ev older rotated row\n" + f"2 ev {key}\n" + "3 ev x\n" * 9000
+                                    + "4 ev end of log.1\n")
+        (shim / "log").write_text("5 ev newest row\n")
+        self.run_fixture("snapshot", "incident")
+        snap = (self.root / "volatile.snap").read_text()
+        self.assertLess(snap.index("[log.1]\n"), snap.index("4 ev end of log.1"))
+        self.assertLess(snap.index("4 ev end of log.1"), snap.index("[log]\n"))
+        self.assertLess(snap.index("[log]\n"), snap.index("5 ev newest row"))
+        self.assertNotIn(key, snap)
+        shim_part = snap[snap.index("[log.1]\n"):snap.index("[hostapd.log]\n")]
+        self.assertLessEqual(len(shim_part.encode()), 16384 + 32)
+        # A full current log leaves nothing for log.1.
+        (shim / "log").write_text("6 ev current\n" * 2000)
+        self.run_fixture("snapshot", "full")
+        snap = (self.root / "volatile.snap").read_text()
+        self.assertNotIn("end of log.1", snap)
+        self.assertIn("[log.1]\n[log]\n", snap)
+
+    def test_first_failure_snapshot_survives_the_boot(self):
+        # adv2 E5: the first failure of a boot keeps its own copy; later
+        # snapshots (failures included) and an exit never overwrite it.
+        key = "0123456789abcdef0123456789abcdef"
+        shim = self.root / "shim"
+        shim.mkdir(mode=0o700)
+        (shim / "log").write_text(f"1 ev failure context\n2 ev {key}\n")
+        first, snap = self.root / "volatile.first", self.root / "volatile.snap"
+        self.run_fixture("snapshot", "live")
+        self.run_fixture("snapshot", "probe")
+        self.assertFalse(first.exists(), "a routine checkpoint is not a failure")
+        self.run_fixture("snapshot", "tcp-timeout")
+        kept = first.read_bytes()
+        self.assertIn(b"event=tcp-timeout\n", kept)
+        self.assertIn(b"1 ev failure context", kept)
+        self.assertNotIn(key.encode(), kept)
+        (shim / "log").write_text("3 ev later\n")
+        for event in ("phone-silent", "live", "exit"):
+            self.run_fixture("snapshot", event)
+        self.assertEqual(first.read_bytes(), kept)
+        self.assertIn(b"event=exit\n", snap.read_bytes())
+        self.run_fixture("rotate", "next-boot")
+        self.assertEqual((self.root / "volatile.first.1").read_bytes(), kept)
+        self.assertFalse(first.exists())
+
+    def test_changing_oem_tail_alone_does_not_rewrite(self):
+        # adv2 E8: the OEM/kernel tails always differ; same event, shim tail and
+        # decisions must not cost a rewrite (nor the scan) every minute.
+        oem = self.root / "running_log"
+        oem.write_text("00:00:01.000 BLM_AAPA[1] Info (a.c:1 f) projection row 1\n")
+        self.env.update(WAA_OEM_LOG=str(oem))
+        snap = self.root / "volatile.snap"
+        self.run_fixture("snapshot", "live")
+        inode = snap.stat().st_ino
+        for i in range(2, 5):
+            with oem.open("a") as f:
+                f.write(f"00:00:0{i}.000 BLM_AAPA[1] Info (a.c:1 f) projection row {i}\n")
+            self.run_fixture("snapshot", "live")
+        self.assertEqual(snap.stat().st_ino, inode)
+        self.assertNotIn("projection row 4", snap.read_text())
+        self.run_fixture("snapshot", "tcp-timeout")
+        self.assertIn("projection row 4", snap.read_text())
+
     def test_credentials_mix_hwrng_and_separate_ssid_draw(self):
         # adv1 C6 (opus-a F3): key = SHA-256 over urandom and the hardware RNG,
         # SSID suffix = SHA-256 over separate urandom bytes.

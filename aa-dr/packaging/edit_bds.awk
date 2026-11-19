@@ -14,7 +14,10 @@
 #   optional wireless Android Auto service of waa/daemon/service.h instead:
 #   <serialPort id="16" name="AA Wireless" noOfInstances="1" critical="false"
 #    enabled="true" uuidServer=<AA wireless UUID> uuidClient=<private UUID>
-#    writeDelay="3"/>
+#    writeDelay="3" securityLevel="LEVEL3"/>
+#   LEVEL3 (stock parser value 2, as the stock Message Client): only an
+#   authenticated bond may open the service that hands out the Wi-Fi key.
+#   Without the attribute the stock parser uses Handsfree's LEVEL2 (value 1).
 #   uuidClient is a fixed private random UUID (2AC15DBD-01BE-4334-A0F4-
 #   6B0ED3456B43, generated once for this entry and matching no known
 #   service): the stack uses it as its outgoing search pattern, and the CMU
@@ -86,7 +89,7 @@ function xml_edit(   i,op,cl,serial,ids,id,name,el,indent,uuid,waa_server,waa_cl
     if (!serial) die("no stock serialPort entry")
     if (serial>=20) die("serialPort limit reached")
     if (entry=="waa")
-        add=indent "<serialPort id=\"16\" name=\"AA Wireless\" noOfInstances=\"1\" critical=\"false\" enabled=\"true\" uuidServer=\"" waa_server "\" uuidClient=\"" waa_client "\" writeDelay=\"3\"/>"
+        add=indent "<serialPort id=\"16\" name=\"AA Wireless\" noOfInstances=\"1\" critical=\"false\" enabled=\"true\" uuidServer=\"" waa_server "\" uuidClient=\"" waa_client "\" writeDelay=\"3\" securityLevel=\"LEVEL3\"/>"
     else
         add=indent "<serialPort id=\"15\" name=\"MX5DR IMU\" noOfInstances=\"1\" critical=\"false\" enabled=\"true\" uuidServer=\"" uuid "\" uuidClient=\"" uuid "\" writeDelay=\"3\"/>"
     for (i=1;i<=n;i++) { if (i==cl) print add; print line[i] }

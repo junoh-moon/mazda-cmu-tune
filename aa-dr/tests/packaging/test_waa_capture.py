@@ -30,6 +30,10 @@ class WirelessEvidence(unittest.TestCase):
         shim = f.root / 'tmp/waa'
         shim.mkdir(parents=True)
         (shim / 'log').write_bytes(b'first public row\n' + secret + b'\nlast public row\n')
+        # adv2 E3: the rotated log.1 is exported whole and filtered the same way.
+        rows = [b'%d rotated row\n' % i for i in range(7000)]
+        rotated = b''.join(rows)
+        (shim / 'log.1').write_bytes(b''.join(rows[:3500]) + secret.upper() + b'\n' + b''.join(rows[3500:]))
         cancel = f.root / 'cancel'
         cancel.write_text('#!/bin/sh\nrm "$MX5DR_GUARD_ROOT/data_persist/mx5-aa-dr/guard/waa-arm" && echo waa_cancel=revoked\n')
         cancel.chmod(0o700)
@@ -43,12 +47,48 @@ class WirelessEvidence(unittest.TestCase):
             for member in tar.getmembers():
                 self.assertNotIn(member.name.rsplit('/', 1)[-1], ('credentials', 'waa-last', 'waa-arm'))
                 if member.isfile():
-                    self.assertNotIn(secret, tar.extractfile(member).read(), member.name)
+                    body = tar.extractfile(member).read()
+                    self.assertNotIn(secret, body, member.name)
+                    self.assertNotIn(secret.upper(), body, member.name)
             self.assertEqual(tar.extractfile(f.member(tar, 'wireless/launch.log')).read(), b'receipt refused\n')
             self.assertEqual(tar.extractfile(f.member(tar, 'wireless/shim-log')).read(),
                              b'first public row\nlast public row\n')
+            self.assertGreater(len(rotated), 32768)
+            self.assertEqual(tar.extractfile(f.member(tar, 'wireless/shim-log.1')).read(), rotated)
             self.assertEqual(tar.extractfile(f.member(tar, 'wireless/decision-last.txt')).read(), b'decision')
             self.assertEqual(tar.extractfile(f.member(tar, 'wireless/decision-startup.txt')).read(), startup)
+
+    def test_dead_daemon_is_recorded_with_its_last_row(self):
+        # adv2 E6: SAVE LOGS says the daemon was not running, quotes its last
+        # own row and the guard's record of its death in this boot. adv2 E5:
+        # the first-failure snapshot is exported; the negative control covers it.
+        f = self.fixture(test_debug_export.DebugExportTests)
+        state = f.base.parent / 'waa'
+        state.mkdir(mode=0o700)
+        key = b'0f1e2d3c4b5a69788796a5b4c3d2e1f0'
+        (state / 'credentials').write_bytes(b'Mazda-AA-0badc0de\n' + key + b'\n')
+        (state / 'lock').write_bytes(b'')
+        (state / 'daemon.log').write_text('100 startup boot=x\n200 ap_ready ip=192.168.53.1\n')
+        boot = (f.root / 'proc/sys/kernel/random/boot_id').read_text().strip()
+        (state / 'daemon.died').write_text(f'daemon_gone boot=old-boot mono_ms=1\n'
+                                           f'daemon_gone boot={boot} mono_ms=250 boottime_ms=250 realtime_ms=9 guard_pid=7\n')
+        first = b'waa-snapshot-v1 boot=x\nevent=tcp-timeout\n[end]\n'
+        (state / 'volatile.first').write_bytes(first)
+        with f.archive(f.run_export()) as tar:
+            text = tar.extractfile(f.member(tar, 'wireless-daemon.txt')).read().decode()
+            self.assertEqual(text, 'daemon_running_at_save=no\ndaemon_last_row=200 ap_ready ip=192.168.53.1\n'
+                             f'daemon_died=daemon_gone boot={boot} mono_ms=250 boottime_ms=250 realtime_ms=9 guard_pid=7\n')
+            self.assertEqual(tar.extractfile(f.member(tar, 'wireless/volatile.first')).read(), first)
+        # A first-failure copy holding the key fails the export, never leaks it.
+        (state / 'volatile.first.1').write_bytes(b'waa-snapshot-v1 boot=y\n' + key.upper() + b'\n[end]\n')
+        existing = set(f.dest.glob('*.partial'))
+        self.assertNotEqual(f.run_export().returncode, 0)
+        archive, = set(f.dest.glob('*.partial')) - existing
+        with tarfile.open(archive) as tar:
+            for m in tar:
+                if m.isfile():
+                    body = tar.extractfile(m).read()
+                    self.assertNotIn(key, body.lower(), m.name)
 
     def test_prelog_evidence_export_with_damaged_private_member(self):
         f = self.fixture(test_debug_export.DebugExportTests)

@@ -1,5 +1,37 @@
 # Sourced after common.sh. Keep the private sibling out of recursive tar.
-waa_members='daemon.log daemon.log.1 state state.bad bt-fail disable-next-start volatile.snap volatile.snap.1 launch.log launch.log.1'
+waa_members='daemon.log daemon.log.1 state state.bad bt-fail disable-next-start volatile.snap volatile.snap.1 volatile.first volatile.first.1 daemon.died launch.log launch.log.1'
+# Before the stop (adv2 E6): was the daemon running, and if not, its last
+# own row and any guard record of its death in this boot. Our rows carry no
+# credential; still screened like every exported line.
+waa_daemon_probe() (
+    state=$persist/waa
+    waa_private_dir "$state" || { echo 'daemon_running_at_save=unknown'; exit 0; }
+    if [ -f "$state/lock" ] && [ ! -L "$state/lock" ]; then
+        if ( exec 7>>"$state/lock" && flock -n 7 ); then running=no; else running=yes; fi
+    else
+        running=no
+    fi
+    echo "daemon_running_at_save=$running"
+    [ "$running" = no ] || exit 0
+    boot=$(cat "$ROOT/proc/sys/kernel/random/boot_id" 2>/dev/null) || boot=
+    creds=$state/credentials
+    [ -f "$creds" ] && [ ! -L "$creds" ] || creds=/dev/null
+    for log in daemon.log daemon.log.1; do
+        file=$state/$log
+        [ -f "$file" ] && [ ! -L "$file" ] && [ -s "$file" ] || continue
+        tail -n 1 "$file" | awk -v creds="$creds" '
+            BEGIN{getline ssid < creds; getline key < creds; close(creds)}
+            {line=tolower($0)}
+            key!="" && index(line,tolower(key)){next}
+            ssid!="" && index(line,tolower(ssid)){next}
+            {print "daemon_last_row=" substr($0, 1, 300)}'
+        break
+    done
+    file=$state/daemon.died
+    if [ -f "$file" ] && [ ! -L "$file" ] && [ -n "$boot" ]; then
+        awk -v boot="boot=$boot" '$1=="daemon_gone" && $2==boot {print "daemon_died=" substr($0, 1, 200)}' "$file"
+    fi
+)
 waa_private_dir() {
     [ -d "$1" ] && [ ! -L "$1" ] || return 1
     owner=$(id -u) || return 1
@@ -80,9 +112,10 @@ waa_stage() {
             waa_public_file "$file" && cp "$file" "$wireless/decision-$member.txt" || return 1
     done
     # USB holds the staged copy, the archive, and a temporary readback.
-    # Four bounded tails, argv, guard diagnostics and tar overhead fit in
-    # the additional 256 KiB per copy. Base capture has its own write checks.
-    capture_bytes=262144
+    # Five bounded tails (the shim's log and its rotated log.1 at up to
+    # 136 KiB each, the AP children's at 32 KiB), argv, guard diagnostics and
+    # tar overhead fit in the additional 512 KiB per copy.
+    capture_bytes=524288
     for member in $waa_members; do
         file=$source_state/$member
         [ ! -e "$file" ] && [ ! -L "$file" ] && continue
@@ -107,7 +140,7 @@ waa_stage() {
     done
     # No credential goes in argv, the environment, a USB staging file or a
     # diagnostic row. Drop raw log lines that contain network secrets.
-    for member in shim-log shim-state hostapd.log dhcp.log; do
+    for member in shim-log.1 shim-log shim-state hostapd.log dhcp.log; do
         case "$member" in
             shim-*) dir=$ROOT/tmp/waa; file=$dir/${member#shim-};;
             *) dir=$ROOT/var/run/waa-ap; file=$dir/$member;;
@@ -115,10 +148,13 @@ waa_stage() {
         [ ! -L "$dir" ] && [ -f "$file" ] && [ ! -L "$file" ] || continue
         creds=$source_state/credentials
         [ ! -e "$creds" ] || { [ -f "$creds" ] && [ ! -L "$creds" ]; } || return 1
+        # The shim rotates at 128 KiB: take each of its two files whole.
+        cap=32768
+        case "$member" in shim-log|shim-log.1) cap=139264;; esac
         # Discard the first possibly partial line of a bounded tail.
-        tail -c 32768 "$file" | awk -v creds="$creds" -v bytes="$(wc -c < "$file")" '
+        tail -c "$cap" "$file" | awk -v creds="$creds" -v cap="$cap" -v bytes="$(wc -c < "$file")" '
             BEGIN{getline ssid < creds; getline key < creds; close(creds)}
-            NR==1 && bytes>32768{next}
+            NR==1 && bytes>cap{next}
             {line=tolower($0)}
             key!="" && index(line,tolower(key)){next}
             ssid!="" && index(line,tolower(ssid)){next}

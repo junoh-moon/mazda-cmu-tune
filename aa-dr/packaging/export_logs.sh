@@ -57,6 +57,7 @@ if [ -n "$export_helper" ]; then
         wireless_complete=no
         echo 'capture_finish=incomplete' > "$stage/wireless-stop.txt"
     else
+        waa_daemon_probe > "$stage/wireless-daemon.txt" 2>/dev/null || :
         waa_stop_capture --menu-locked > "$stage/wireless-stop.txt" || wireless_complete=no
     fi
     waa_stage || wireless_complete=no

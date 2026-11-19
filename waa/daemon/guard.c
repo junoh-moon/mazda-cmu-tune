@@ -19,6 +19,7 @@
 #include <sys/stat.h>
 #include <sys/un.h>
 #include <fcntl.h>
+#include <time.h>
 #include <unistd.h>
 
 static int idle_owner(DBusConnection *bus, const char *owner)
@@ -349,6 +350,41 @@ static void receiver_row(const char *when)
     fprintf(stderr, "waa-ap: receiver_rule packets=%lld at=%s\n", receiver_packets, when);
 }
 
+/* The daemon is gone and its pipe has no reader: leave one durable line in
+   the state directory (adv2 E6), at most 4 KiB in all, one fsync. */
+static void record_owner_gone(void)
+{
+#ifndef CLOCK_BOOTTIME
+#define CLOCK_BOOTTIME 7
+#endif
+    char path[512], boot[40] = "unknown", line[256];
+    snprintf(path, sizeof path, "%s/daemon.died", setting("WAA_STATE", "/data_persist/waa"));
+    int fd = open("/proc/sys/kernel/random/boot_id", O_RDONLY | O_CLOEXEC);
+    if (fd >= 0) {
+        ssize_t n = read(fd, boot, sizeof boot - 1);
+        boot[n > 0 ? n : 0] = 0;
+        boot[strcspn(boot, "\n")] = 0;
+        close(fd);
+    }
+    struct timespec mono, since_boot, wall;
+    clock_gettime(CLOCK_MONOTONIC, &mono);
+    if (clock_gettime(CLOCK_BOOTTIME, &since_boot))
+        since_boot.tv_sec = since_boot.tv_nsec = 0;
+    clock_gettime(CLOCK_REALTIME, &wall);
+    int n = snprintf(line, sizeof line,
+                     "daemon_gone boot=%s mono_ms=%lld boottime_ms=%lld realtime_ms=%lld guard_pid=%ld\n",
+                     boot, (long long)mono.tv_sec * 1000 + mono.tv_nsec / 1000000,
+                     (long long)since_boot.tv_sec * 1000 + since_boot.tv_nsec / 1000000,
+                     (long long)wall.tv_sec * 1000 + wall.tv_nsec / 1000000, (long)getpid());
+    struct stat st;
+    fd = open(path, O_WRONLY | O_APPEND | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (fd < 0)
+        return;
+    if (!fstat(fd, &st) && S_ISREG(st.st_mode) && st.st_size + n <= 4096 && write(fd, line, (size_t)n) == n)
+        fsync(fd);
+    close(fd);
+}
+
 /* Stop promptly on down; sample early only on a session marker transition.
    POLLERR on stderr, a pipe whose only reader is the daemon, means the daemon
    is gone (opus-b F7): returns 1 so the guard releases the AP. */
@@ -429,6 +465,7 @@ int ap_guard(int argc, char **argv)
         }
         if (guard_wait(watch, &ev, parent, access(session, F_OK) ? 16000 : 4000)) {
             why = "owner gone";
+            record_owner_gone();
             goto done;
         }
         if (!access(stop, F_OK))
@@ -505,6 +542,7 @@ int ap_guard(int argc, char **argv)
         cap_log(dir, 1);
         if (guard_wait(watch, &ev, parent, access(session, F_OK) ? 16000 : 4000)) {
             why = "owner gone";
+            record_owner_gone();
             break;
         }
     }

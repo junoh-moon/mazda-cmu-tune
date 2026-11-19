@@ -33,6 +33,21 @@ __attribute__((constructor)) static void private_fixture(void)
 int __real_socket(int, int, int);
 FILE *__real_fopen(const char *, const char *);
 #endif
+/* The daemon harness (radio_fixture: FIXTURE=<dir>) keeps its kernel inputs
+   in that directory; the guard's cwd there is the daemon state directory.
+   The narrow guard gate runs in its fixture directory without FIXTURE. */
+static const char *fixture_file(const char *name, const char *sub)
+{
+    static char path[2][4096];
+    static unsigned slot;
+    const char *dir = getenv("FIXTURE");
+    if (!dir || !*dir)
+        return name;
+    char *p = path[slot++ % 2];
+    snprintf(p, sizeof path[0], "%s/%s%s", dir, sub, name);
+    return p;
+}
+
 int __wrap_socket(int family, int type, int protocol)
 {
     if (family == AF_INET && protocol == IPPROTO_RAW)
@@ -100,7 +115,7 @@ int __wrap_getsockopt(int fd, int level, int opt, void *out, socklen_t *len)
         strcpy(r->ip.iniface, "wlan0");
         r->target_offset = sizeof *r + MATCH;
         r->next_offset = RULE;
-        r->counters.pcnt = access("syn", F_OK) ? 0 : 3;
+        r->counters.pcnt = access(fixture_file("syn", ""), F_OK) ? 0 : 3;
         struct xt_entry_match *m = (void *)r->elems;
         m->u.user.match_size = MATCH;
         strcpy(m->u.user.name, "tcp");
@@ -116,5 +131,5 @@ int __wrap_getsockopt(int fd, int level, int opt, void *out, socklen_t *len)
 
 FILE *__wrap_fopen(const char *path, const char *mode)
 {
-    return __real_fopen(!strcmp(path, "/proc/net/udp") ? "udp" : !strcmp(path, "/proc/net/arp") ? "arp" : path, mode);
+    return __real_fopen(!strcmp(path, "/proc/net/udp") ? "udp" : !strcmp(path, "/proc/net/arp") ? fixture_file("arp", "net/") : path, mode);
 }

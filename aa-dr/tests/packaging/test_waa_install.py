@@ -28,7 +28,8 @@ WAA_TOKEN = '/data_persist/mx5-aa-dr/waa/libwaa-jciaapa.so'
 WAA_XML = '/data_persist/mx5-aa-dr/waa/BdsConfiguration.xml'
 BASE_LOGS = 'data_persist/mx5-aa-dr/logs'
 LINE = ('       <serialPort id="16" name="AA Wireless" noOfInstances="1" critical="false" enabled="true" '
-        'uuidServer="4DE17A0052CB11E6BDF40800200C9A66" uuidClient="2AC15DBD01BE4334A0F46B0ED3456B43" writeDelay="3"/>\n')
+        'uuidServer="4DE17A0052CB11E6BDF40800200C9A66" uuidClient="2AC15DBD01BE4334A0F46B0ED3456B43" writeDelay="3" '
+        'securityLevel="LEVEL3"/>\n')
 PAYLOAD = [('libwaa-jciaapa.so', b'placeholder shim (not an ELF)'), ('waa-daemon', b'placeholder daemon'),
            ('ap/ap.sh', b'#!/bin/sh\n# placeholder\n'), ('ap/lib.sh', b'# placeholder\n')]
 # The packaging before this unit (last change of aa-dr/packaging); env override.

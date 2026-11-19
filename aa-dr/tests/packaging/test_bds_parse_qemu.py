@@ -166,12 +166,13 @@ class BdsParseCheck(unittest.TestCase):
         radio = [l for l in probe if l.startswith('radio_open')]
         self.assertEqual(radio, ['radio_open count=8 ids=5,8,9,10,11,12,14,16'], probe)
         self.assertEqual(rc, 1, strace[-2000:])
-        # Who may open service 16 (adv1 C1): the stock parser stores
-        # LEVEL1/2/3 as 0/1/2 and, for an element without the attribute,
-        # 1. Service 16 therefore gets the Handsfree service's level (LEVEL2).
+        # Who may open service 16 (adv1 C1, adv2 E2): the stock parser stores
+        # LEVEL1/2/3 as 0/1/2. The generated entry asks for LEVEL3, the
+        # stock Message Client's level (6): an authenticated bond.
         security = self.security(probe)
         self.assertEqual({k: security[k] for k in (1, 2, 6, 7)}, {1: 1, 2: 0, 6: 2, 7: 2}, probe)
-        self.assertEqual(security[16], security[1], probe)
+        self.assertEqual(security[16], 2, probe)
+        self.assertEqual(security[16], security[6], probe)
         print(f'\nbds parse check (waa): {radio[0]}; service 16 security={security[16]}; exit {rc}')
 
     @staticmethod
@@ -184,13 +185,15 @@ class BdsParseCheck(unittest.TestCase):
         return found
 
     def test_waa_security_attribute_meaning(self):
-        # An explicit securityLevel on our serialPort parses (no crash, same
-        # serial list) and is honoured: LEVEL2 equals the default, LEVEL3 is 2.
+        # The attribute on our serialPort parses (no crash, same serial list)
+        # and is honoured: absent and LEVEL2 give Handsfree's 1, LEVEL3 gives 2.
         xml = self.generated('-v', 'entry=waa')
         line = next(l for l in xml.splitlines() if 'name="AA Wireless"' in l)
-        for level, want in (('LEVEL2', 1), ('LEVEL3', 2)):
-            edited = xml.replace(line, line.replace('writeDelay="3"/>', f'writeDelay="3" securityLevel="{level}"/>'))
-            rc, cp, strace, probe = self.run_bds('waa-' + level, edited)
+        self.assertIn(' securityLevel="LEVEL3"/>', line)
+        for level, want in ((None, 1), ('LEVEL2', 1), ('LEVEL3', 2)):
+            attr = f' securityLevel="{level}"' if level else ''
+            edited = xml.replace(line, line.replace(' securityLevel="LEVEL3"/>', attr + '/>'))
+            rc, cp, strace, probe = self.run_bds('waa-' + (level or 'none'), edited)
             self.assertNotIn('--- SIG', strace)
             self.assertIn('radio_open count=8 ids=5,8,9,10,11,12,14,16', probe)
             self.assertEqual(self.security(probe)[16], want, probe)

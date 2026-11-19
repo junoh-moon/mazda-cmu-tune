@@ -2,7 +2,9 @@
 #include "daemon.h"
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/klog.h>
 #include <sys/stat.h>
@@ -34,22 +36,31 @@ void remember_decision(const char *line, const char *message)
     used += n;
 }
 
-int snapshot_start(const char *boot)
+/* A snapshot file from an earlier Linux boot moves to <name>.1 once. */
+static int same_boot(const char *name, const char *boot)
 {
     char want[80], header[80];
     int n = snprintf(want, sizeof want, "waa-snapshot-v1 boot=%s\n", boot);
-    int fd = open("volatile.snap", O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    int fd = open(name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
     if (fd < 0)
         return errno == ENOENT ? 0 : -1;
     ssize_t got = read(fd, header, n);
     close(fd);
     if (got < 0)
         return -1;
-    if (got == n && !memcmp(header, want, n))
-        return 0; /* Re-launch in the same Linux boot preserves the older boot. */
-    if (rename("volatile.snap", "volatile.snap.1"))
+    return got == n && !memcmp(header, want, n) ? 1 : 2;
+}
+
+static int rotate(const char *name, const char *older, const char *boot)
+{
+    int same = same_boot(name, boot);
+    if (same < 0)
         return -1;
-    fd = open(".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (same != 2)
+        return 0; /* absent, or a re-launch in the same Linux boot */
+    if (rename(name, older))
+        return -1;
+    int fd = open(".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (fd < 0)
         return -1;
     int rc = fsync(fd);
@@ -57,9 +68,33 @@ int snapshot_start(const char *boot)
     return rc;
 }
 
+int snapshot_start(const char *boot)
+{
+    return rotate("volatile.snap", "volatile.snap.1", boot) ||
+           rotate("volatile.first", "volatile.first.1", boot) ? -1 : 0;
+}
+
+/* The first failure of a boot keeps its own copy (adv2 E5): a charged end of
+   an offered attempt or an incident (breaker, fences, AP or shim loss, stop
+   error). Routine checkpoints, orderly ends, probes and pre-admission waits
+   are not failures. Decided from the event names main.c already uses. */
+static int failure_event(const char *event)
+{
+    static const char *const failures[] = {
+        "tcp-timeout", "phone-silent", "phone-status", "wpp-error", "pty-drop", "activation-timeout",
+        "ap-lost", "first-frame-timeout", "hmi-disconnect", "bca-owner-changed", "shim-identity-changed",
+        "shim-state-unavailable", "invalid-ap", "missing-start", "ap-unavailable", "hold-overflow",
+        "ap-retry-exhausted", "bds-restarted", "pin-failed", "drain-stalled", "fifo-loss", "stop-error",
+        "low-memory", "start-timeout", "start-error"};
+    for (unsigned i = 0; i < sizeof failures / sizeof *failures; i++)
+        if (!strcmp(event, failures[i]))
+            return 1;
+    return 0;
+}
+
 static int sensitive(const char *s, const char *ssid, const char *key)
 {
-    return (*ssid && strstr(s, ssid)) || (*key && strcasestr(s, key)) ||
+    return (*ssid && strcasestr(s, ssid)) || (*key && strcasestr(s, key)) ||
            strcasestr(s, "ssid=") || strcasestr(s, "passphrase") ||
            strcasestr(s, "password") || strcasestr(s, "psk=") ||
            strcasestr(s, "hexdump");
@@ -154,23 +189,111 @@ int clock_row(char *out, size_t cap)
                     ms[2]);
 }
 
-/* Phone and radio identifiers in OEM/kernel text: keep the shape, not the
-   address (the daemon never records a phone MAC; adv1 C3). */
-static void mask_macs(char *p)
+/* Identifiers in kept OEM/kernel text (adv2 opus-a N1): MAC addresses in any
+   common spelling (1-2 hex digits per octet, ':', '-' or ' ' separators,
+   optional 0x), runs of 12+ hex digits (bare MACs, link keys, key halves),
+   base64-like runs of 16+ characters, and, from Bluetooth zones, digit runs
+   of 7+ that can be phone numbers. Written to out (cap bytes). */
+static int hex(char c)
 {
-    for (; *p; p++) {
-        int ok = 1;
-        for (int i = 0; i < 17 && ok; i++)
-            ok = p[i] && (i % 3 == 2 ? p[i] == ':' || p[i] == '-' : !!strchr("0123456789abcdefABCDEF", p[i]));
-        if (ok && (!p[17] || !strchr("0123456789abcdefABCDEF:", p[17]))) {
-            memcpy(p, "xx:xx:xx:xx:xx:xx", 17);
-            p += 16;
+    return c && strchr("0123456789abcdefABCDEF", c);
+}
+static int word(char c)
+{
+    return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
+}
+static size_t mac_at(const char *p)
+{
+    const char *q = p;
+    char sep = 0;
+    for (int g = 0; g < 6; g++) {
+        if (g) {
+            if (!sep && (*q == ':' || *q == '-' || *q == ' '))
+                sep = *q;
+            if (!sep || *q != sep)
+                return 0;
+            q++;
         }
+        if (q[0] == '0' && (q[1] == 'x' || q[1] == 'X') && hex(q[2]))
+            q += 2;
+        if (!hex(*q))
+            return 0;
+        q += hex(q[1]) ? 2 : 1;
     }
+    return word(*q) ? 0 : (size_t)(q - p);
+}
+static void mask_line(const char *line, int phone, char *out, size_t cap)
+{
+    const char *in = line;
+    char *end = out + cap - 1;
+    while (*in && out < end) {
+        if (in == line || !word(in[-1])) {
+            size_t n = mac_at(in), h = 0, b = 0, d = 0, digits = 0, letters = 0;
+            const char *tag = NULL;
+            if (n)
+                tag = "xx:xx:xx:xx:xx:xx";
+            else {
+                while (hex(in[h]))
+                    h++;
+                while (word(in[b]) || in[b] == '+' || in[b] == '/') {
+                    digits += in[b] >= '0' && in[b] <= '9';
+                    letters += !(in[b] >= '0' && in[b] <= '9') && word(in[b]);
+                    b++;
+                }
+                while (in[b] == '=')
+                    b++;
+                size_t phone_digits = 0;
+                if (phone) {
+                    d = in[0] == '+';
+                    while ((in[d] >= '0' && in[d] <= '9') || ((in[d] == '-' || in[d] == ' ') &&
+                                                            in[d + 1] >= '0' && in[d + 1] <= '9' && phone_digits))
+                        phone_digits += in[d++] != '-' && in[d - 1] != ' ';
+                }
+                if (h >= 12 && !word(in[h]))
+                    n = h, tag = "<hex>";
+                else if (b >= 16 && digits && letters)
+                    n = b, tag = "<b64>";
+                else if (phone_digits >= 7 && !word(in[d]))
+                    n = d, tag = "<num>";
+            }
+            if (tag) {
+                size_t t = strlen(tag) < (size_t)(end - out) ? strlen(tag) : (size_t)(end - out);
+                memcpy(out, tag, t);
+                out += t;
+                in += n;
+                continue;
+            }
+        }
+        *out++ = *in++;
+    }
+    *out = 0;
 }
 
-/* OEM running-log zones and kernel lines that explain an AP, RFCOMM or
-   projection failure (adv1 opus-b F2). */
+/* Never kept from any zone: hands-free AT traffic (caller numbers and names),
+   Wi-Fi scan results, device names, link keys, phonebook/message content. */
+static int private_text(const char *s)
+{
+    static const char *const never[] = {"ATPRINT", "AT+", "+CLCC", "+CLIP", "+CNUM", "+CCWA", "+COPS",
+                                        "+BINP", "scan", "ssid", "name:", "name=", "name :",
+                                        "linkKey", "link key", "passkey", "pin code", "DeviceName",
+                                        "Device Name"};
+    for (unsigned i = 0; i < sizeof never / sizeof *never; i++)
+        if (strcasestr(s, never[i]))
+            return 1;
+    return 0;
+}
+
+/* Bluetooth zones also carry phonebook and message content. */
+static int bluetooth_private(const char *s)
+{
+    static const char *const never[] = {"vCard", "Phonebook", "Entry ID", "Contact", "Message", "PIM"};
+    for (unsigned i = 0; i < sizeof never / sizeof *never; i++)
+        if (strcasestr(s, never[i]))
+            return 1;
+    return 0;
+}
+
+/* Kernel ring lines (also used for the OEM "kernel" zone). */
 static int kernel_line(const char *s)
 {
     static const char *const words[] = {"wl1271", "wl12xx", "wlcore", "cfg80211", "mac80211", "mmc",
@@ -178,21 +301,92 @@ static int kernel_line(const char *s)
                                         "Killed process", "wlan0"};
     for (unsigned i = 0; i < sizeof words / sizeof *words; i++)
         if (strcasestr(s, words[i]))
-            return 1;
+            return private_text(s) ? 0 : 1;
     return 0;
 }
+
+/* First number after "ervice" (BCA writes service NUMBERS: "Service Id :16",
+   "Received Service ID : 1, Device ID: 1"). */
+static int service_number(const char *s)
+{
+    const char *p = strcasestr(s, "ervice id");
+    if (!p)
+        return -1;
+    p += 9;
+    p += strspn(p, " :");
+    return *p >= '0' && *p <= '9' ? atoi(p) : -1;
+}
+
+/* An allowlist by zone AND content (adv2 opus-a N1, fable-b N2). Returns 0 to
+   drop, 1 to keep, 2 to keep with phone-number masking (Bluetooth zones). */
 static int oem_line(const char *s)
 {
-    static const char *const zones[] = {" hostapd", " udhcpd", " BLM_AAPA[", " AAPVIDEO",
-                                        " MMUI_ANDROIDAUTO[", " BLM_TIME[", " BLM_NMS", " BLUEGO["};
-    for (unsigned i = 0; i < sizeof zones / sizeof *zones; i++)
-        if (strstr(s, zones[i]))
-            return 1;
-    if (strstr(s, " kernel[")) /* not the hub_events spam (~30 B/s on this car) */
+    /* The zone is the second field: decide it before any content check
+       (most of a segment is other zones; this keeps the scan cheap). */
+    const char *zone = strchr(s, ' ');
+    if (!zone || !strchr(" hukBASMb", zone[1]))
+        return 0;
+    const char *z = zone + 1;
+#define AT(tag) (!strncmp(z, tag, sizeof tag - 1))
+    if (!(AT("hostapd") || AT("udhcpd") || AT("kernel[") || AT("BLM_AAPA[") || AT("AAPVIDEO") ||
+          AT("MMUI_ANDROIDAUTO[") || AT("BLM_TIME[") || AT("BLM_NMS") || AT("Std[") ||
+          AT("BLUEGO[") || AT("BCA[") || AT("BDS[")))
+        return 0;
+    if (private_text(s))
+        return 0;
+    if (AT("hostapd") || AT("udhcpd") || AT("BLM_AAPA[") || AT("AAPVIDEO") ||
+        AT("MMUI_ANDROIDAUTO[") || AT("BLM_TIME["))
+        return 1;
+    if (AT("kernel[")) /* not the hub_events spam (~30 B/s on this car) */
         return kernel_line(s);
-    return (strstr(s, " BDS[") || strstr(s, " BCA[")) &&
-           (strcasestr(s, "AA Wireless") || strcasestr(s, "rfcomm") || strcasestr(s, "serial") ||
-            strcasestr(s, "AndroidAuto"));
+    if (AT("BLM_NMS")) /* radio ownership and mode only */
+        return strcasestr(s, "mode") || strstr(s, "wlan0");
+    /* The receiver aap_service logs under "Std" (a tag several processes
+       share, flush-time stamps): only its session, control and transport
+       modules identify it. */
+    if (AT("Std[")) {
+        static const char *const modules[] = {"::AAP_SESSION::", "::AAP_SESS_WORK::", "::SESSION_CB::",
+                                              "::CC_IFACE::", "::CC_CTRL::", "::TRANS_", "::SSL",
+                                              "::TLS", "::AAP_AUTH"};
+        for (unsigned i = 0; i < sizeof modules / sizeof *modules; i++)
+            if (strstr(s, modules[i]))
+                return 1;
+        return 0;
+    }
+    if ((AT("BLUEGO[") || AT("BCA[") || AT("BDS[")) && bluetooth_private(s))
+        return 0;
+    if (AT("BLUEGO[")) {
+        static const char *const words[] = {"rfcomm", "serial", "BGSPP", "SPP_", "ServiceConnect",
+                                            "Accepting channel", "Security", "Authenticat"};
+        for (unsigned i = 0; i < sizeof words / sizeof *words; i++)
+            if (strcasestr(s, words[i]))
+                return 2;
+        return 0;
+    }
+    if (AT("BCA[")) {
+        int service = service_number(s);
+        if ((service == 1 || service == 16) &&
+            (strstr(s, "ConnectionStatus") || strstr(s, "updateConnectionStatus")))
+            return 2;
+        if (strstr(s, "BCA_DispDbg") && (strstr(s, ") Handsfree ") || strstr(s, ") AA Wireless ")))
+            return 2;
+        if (strcasestr(s, "PairingResult") || strcasestr(s, "pairing result") ||
+            strcasestr(s, "AuthResult") || strcasestr(s, "AA Wireless"))
+            return 2;
+        return 0;
+    }
+    if (AT("BDS[")) {
+        static const char *const words[] = {"Service Connected", "Service connected", "Connected the service",
+                                            "Service Disconnected", "Service disconnected", "SIGOUT_CONNECT",
+                                            "SIGOUT_DISCONNECT", "SIGOUT_SERIAL", "AA Wireless", "rfcomm",
+                                            "Serial", "Authenticat", "Security", "Pairing"};
+        for (unsigned i = 0; i < sizeof words / sizeof *words; i++)
+            if (strstr(s, words[i]))
+                return 2;
+        return 0;
+    }
+    return 0;
+#undef AT
 }
 
 /* Filtered tail of external text: complete lines only, through sensitive()
@@ -206,13 +400,16 @@ static char chunk[CHUNK + 1];
 static void acc_line(char *line, size_t budget, int (*keep)(const char *), const char *ssid,
                      const char *key)
 {
-    if (!keep(line))
+    int kept = keep(line);
+    if (!kept)
         return;
     if (sensitive(line, ssid, key)) {
         acc.redacted++;
         return;
     }
-    mask_macs(line);
+    static char masked[CHUNK + 64];
+    mask_line(line, kept == 2, masked, sizeof masked);
+    line = masked;
     size_t n = strlen(line) + 1;
     if (n > budget)
         return;
@@ -316,24 +513,27 @@ int snapshot_save(const char *boot, const char *event, const char *ssid, const c
     text[n++] = '\n';
     size_t clock_end = n;
     const char *shim = setting("WAA_DIR", "/tmp/waa"), *ap = setting("WAA_AP_RUN", "/var/run/waa-ap");
+    /* The shim rotates log to log.1 (2 x 128 KiB). One SHIM_TAIL budget for
+       both, newest first: log.1 only gets what log leaves, printed oldest first. */
+    char path[PATH_MAX];
+    struct stat current;
+    snprintf(path, sizeof path, "%s/log", shim);
+    size_t newest = stat(path, &current) ? 0 : current.st_size > SHIM_TAIL ? SHIM_TAIL : (size_t)current.st_size;
     const struct { const char *dir, *file; size_t budget; } inputs[] = {
-        {shim, "state", 2048}, {shim, "log", SHIM_TAIL},
+        {shim, "state", 2048}, {shim, "log.1", SHIM_TAIL - newest}, {shim, "log", SHIM_TAIL},
         {ap, "hostapd.log", CHILD_TAIL}, {ap, "dhcp.log", CHILD_TAIL}
     };
     for (unsigned i = 0; i < sizeof inputs / sizeof *inputs; i++) {
         n += snprintf(text + n, sizeof text - n, "[%s]\n", inputs[i].file);
         /* If credentials could not be validated, raw external text cannot
            safely be screened. The local failure decision still survives. */
-        if (*ssid && *key)
-            n += tail(text + n, inputs[i].dir, inputs[i].file, inputs[i].budget, ssid, key, i >= 2);
+        if (*ssid && *key && inputs[i].budget)
+            n += tail(text + n, inputs[i].dir, inputs[i].file, inputs[i].budget, ssid, key, i >= 3);
     }
-    n += snprintf(text + n, sizeof text - n, "[oem]\n");
-    if (*ssid && *key)
-        n += oem_tail(text + n, ssid, key);
-    n += snprintf(text + n, sizeof text - n, "[kernel]\n");
-    if (*ssid && *key)
-        n += kernel_tail(text + n, ssid, key);
-    n += snprintf(text + n, sizeof text - n, "[decisions]\n");
+    /* Decisions and end marker first, kept aside: the comparison below
+       must not need the OEM scan (adv2 E8). */
+    static char rest[DECISIONS + 64];
+    size_t r = snprintf(rest, sizeof rest, "[decisions]\n");
     for (const char *p = decisions, *nl; (nl = strchr(p, '\n')); p = nl + 1) {
         char line[384];
         size_t bytes = nl - p;
@@ -341,18 +541,36 @@ int snapshot_save(const char *boot, const char *event, const char *ssid, const c
             continue;
         memcpy(line, p, bytes);
         line[bytes] = 0;
-        if (!sensitive(line, ssid, key)) {
-            memcpy(text + n, p, bytes + 1);
-            n += bytes + 1;
+        if (!sensitive(line, ssid, key) && r + bytes + 1 < sizeof rest - 8) {
+            memcpy(rest + r, p, bytes + 1);
+            r += bytes + 1;
         }
     }
-    strcpy(text + n, "[end]\n");
-    if (read_text("volatile.snap", previous, sizeof previous) >= 0) {
+    strcpy(rest + r, "[end]\n");
+    int first = failure_event(event) && same_boot("volatile.first", boot) != 1;
+    /* The OEM and kernel tails always differ: a snapshot whose own content
+       (event, shim and child tails, decisions) is unchanged is not rewritten,
+       and is suppressed before the OEM scan runs. */
+    if (!first && read_text("volatile.snap", previous, sizeof previous) >= 0) {
         char *mark = strstr(previous, "\nclock ");
         char *eol = mark ? strchr(mark + 1, '\n') : NULL;
-        if (eol && (size_t)(mark + 1 - previous) == clock_at &&
-            !memcmp(previous, text, clock_at) && !strcmp(eol + 1, text + clock_end))
+        char *oem = eol ? strstr(eol, "\n[oem]\n") : NULL;
+        char *dec = oem ? strstr(oem, "\n[decisions]\n") : NULL;
+        if (dec && (size_t)(mark + 1 - previous) == clock_at && !memcmp(previous, text, clock_at) &&
+            (size_t)(oem + 1 - (eol + 1)) == n - clock_end &&
+            !memcmp(eol + 1, text + clock_end, n - clock_end) && !strcmp(dec + 1, rest))
             return 0;
     }
+    n += snprintf(text + n, sizeof text - n, "[oem]\n");
+    if (*ssid && *key)
+        n += oem_tail(text + n, ssid, key);
+    n += snprintf(text + n, sizeof text - n, "[kernel]\n");
+    if (*ssid && *key)
+        n += kernel_tail(text + n, ssid, key);
+    if (n + r + 8 > sizeof text) /* not reached with the fixed budgets */
+        return -1;
+    strcpy(text + n, rest);
+    if (first && atomic_file("volatile.first", text))
+        return -1;
     return atomic_file("volatile.snap", text);
 }

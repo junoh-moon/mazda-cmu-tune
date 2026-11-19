@@ -9,8 +9,8 @@
 
 const char *setting(const char *name, const char *fallback)
 {
-    (void)name;
-    return fallback;
+    const char *s = getenv(name);
+    return s && *s ? s : fallback;
 }
 
 dbus_bool_t dbus_connection_get_is_connected(DBusConnection *c)

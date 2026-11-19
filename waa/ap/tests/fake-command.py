@@ -162,6 +162,9 @@ elif name == "udhcpd":
     s.bind(("127.0.0.1", 0))
     inode = os.fstat(s.fileno()).st_ino
     (d / "net/udp").write_text("0: 00000000:0043 0 07 0 0 0 0 0 %d\n" % inode)
-    time.sleep(90)
+    # Like udhcpd -f: runs until stopped (ap.sh sends TERM). The old fixed
+    # 90 s lifetime ended every longer harness session (adv2 E7).
+    while (d / "net").is_dir():  # also ends with the test's temporary directory
+        time.sleep(1)
 else:
     sys.exit(2)

@@ -224,7 +224,8 @@ with tempfile.TemporaryDirectory(prefix="waa-g-") as root:
         sock.bind(str(d / "control/wlan0"))
         sock.settimeout(6)
         ap = Hostapd(sock)
-        with guard(root, preexec_fn=lambda: signal.signal(signal.SIGPIPE, signal.SIG_IGN)) as p:
+        with guard(root, preexec_fn=lambda: signal.signal(signal.SIGPIPE, signal.SIG_IGN),
+                   env=dict(os.environ, WAA_STATE=root)) as p:
             try:
                 _, peer = ap.recv()
                 ap.sock.sendto(STATUS, peer)
@@ -239,4 +240,7 @@ with tempfile.TemporaryDirectory(prefix="waa-g-") as root:
                     p.wait()
                     raise AssertionError("guard kept running without its owner")
         assert p.returncode == 1, p.returncode
-print("PASS native guard stops when its owner is gone")
+        # adv2 E6: a durable record, since the release row went to a dead pipe.
+        died = (d / "daemon.died").read_text()
+        assert died.startswith("daemon_gone boot=") and " mono_ms=" in died and died.count("\n") == 1, died
+print("PASS native guard stops when its owner is gone and leaves daemon.died")

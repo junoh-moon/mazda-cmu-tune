@@ -1,9 +1,12 @@
 """Exercise the product event loop with private bus, real PTYs and the shim file contract."""
 
 import contextlib
+import ctypes
+import hashlib
 import os
 from pathlib import Path
 import select
+import shutil
 import shlex
 import socket
 import subprocess
@@ -40,6 +43,7 @@ class Shim:
         self.serial = "-"
         self.generation = "fixture-1"
         self.cleanup = "confirmed"
+        self.recv = self.activated = self.pairreq = 1
         self.registered = self.cdrp = True
         self.retired = self.overflow = self.held_events = 0
         self.state = "idle"
@@ -91,6 +95,7 @@ class Shim:
             tmp = self.path / "tmp"
             why = self.why()
             tmp.write_text(
+                f"aap_session={self.recv} activated={self.activated} pairreq={self.pairreq} "
                 f"cleanup={self.cleanup} future=ignored ready={int(why == '-')} why={why} "
                 f"drain={self.drain} retired={self.retired} overflow={self.overflow} gen={self.generation} "
                 f"seq={self.seq} state={self.state} pin={self.pin} wired_busy={self.busy} teardown={self.teardown} "
@@ -224,6 +229,10 @@ class Trial(unittest.TestCase):
             WAA_AP=str(HERE / "ap.py"),
             WAA_AP_RUN=str(self.ap),
         )
+        self.env.update(WAA_VAR_RUN=str(self.ap), WAA_BLM_BOOT=str(self.ap / "blm"))
+        for marker in ("blm", "start_network_ready", "start_wifi_ready"):
+            (self.ap / marker).touch()
+        self.with_profiles = False
         self.daemon = None
 
     def memory(self, kib):
@@ -267,8 +276,10 @@ class Trial(unittest.TestCase):
             stdout=subprocess.PIPE,
         )
         self.assertTrue(p.stdout.readline().startswith(b"unix:"))
+        peer = (["/usr/bin/python3", str(HERE / "hmi_fixture.py")] if self.with_profiles else
+                [str(HERE.parents[1] / "build/fake_bca")])
         self.bca = self.launch(
-            [str(HERE.parents[1] / "build/fake_bca"), self.addr],
+            [*peer, self.addr],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             text=True,
@@ -311,14 +322,19 @@ class Trial(unittest.TestCase):
     def stop_daemon(self):
         if self.daemon and self.daemon.poll() is None:
             self.daemon.terminate()
-            self.daemon.wait(10)
+            try:
+                self.daemon.wait(25)
+            except subprocess.TimeoutExpired:
+                self.daemon.kill()
+                self.daemon.wait()
+                raise
 
     def connect(self, device=7, query=False):
         master, slave = os.openpty()
         self.addCleanup(os.close, slave)
         path = os.ttyname(slave)
         if query:
-            self.bca_cmd(f"state 16 3 0 {path}")
+            self.bca_cmd(f"state 16 3 7 0 {path}")
         else:
             self.bca_cmd(f"signal 16 3 {device} 0 {path}")
         return master, phone.Link(master)
@@ -349,6 +365,318 @@ class Trial(unittest.TestCase):
         self.logged("hold_write_ms=")
         if since is not None:
             self.assertLess(time.monotonic() - since, 7)
+
+    def test_transient_listen_held(self):
+        self.shim.listen_refusal = "update-info"
+        self.start()
+        self.logged("reply=listen-refused:update-info")
+        m, link = self.connect()
+        self.addCleanup(os.close, m)
+        self.shim.listen_refusal = None
+        first = link.recv(7, "retry")
+        if first == (9, b""):
+            first = link.recv(7, "offer after retry")
+        self.assertEqual(first[0], 1)
+
+    def test_receiver_available_edge(self):
+        self.shim.recv = 0
+        self.shim.listen_refusal = "no-aap-session"
+        self.start()
+        self.logged("reply=listen-refused:no-aap-session")
+        self.shim.listen_refusal = None
+        self.shim.recv = 1
+        self.shim.save()
+        self.logged("reply=listen-ok")
+        self.assertEqual(len(self.shim.listens), 2)
+
+    def test_cleanup_can_finish_before_worker_reap(self):
+        self.start()
+        (self.ap / "exiting").touch()
+        (self.ap / "ready").unlink()
+        self.shim.save()
+        self.logged("ap-unavailable")
+        wait_for(lambda: not (self.ap / "worker").exists())
+        # Observe cleanup completion while the old supervisor is still exiting.
+        until = time.monotonic() + .5
+        while time.monotonic() < until:
+            self.shim.save()
+            time.sleep(.03)
+        self.assertIsNone(self.daemon.poll(), self.log())
+        self.assertNotIn("ap_supervisor_still_live", self.log())
+        self.assertEqual((self.ap / "calls").read_text().split().count("down"), 2)
+
+    def test_held_dial_worker_loss(self):
+        self.start(ready=False)
+        m, link = self.connect()
+        self.addCleanup(os.close, m)
+        self.expect_hold(link)
+        (self.ap / "start_wifi_ready").unlink()
+        self.memory(100 * 1024)
+        (self.ap / "stop").touch()
+        self.logged("ap-unavailable")
+        wait_for(lambda: (self.ap / "calls").read_text().split().count("down") == 2)
+        (self.ap / "ready-on-up").touch()
+        self.memory(200 * 1024)
+        link.quiet(5.2)
+        self.assertEqual((self.ap / "calls").read_text().split().count("up"), 1)
+        (self.ap / "start_wifi_ready").touch()
+        link.expect(1, 9)
+        self.assertEqual((self.ap / "calls").read_text().split()[:4], ["down", "up", "down", "up"])
+
+    def test_starting_survives_accept_deadline(self):
+        self.start()
+        m, link = self.connect()
+        self.addCleanup(os.close, m)
+        link.expect(1, 4)
+        link.send(phone.frame(2))
+        link.expect(3, 2)
+        time.sleep(54)
+        with socket.create_connection(self.shim.tcp, timeout=2) as tcp:
+            self.logged("tcp_accepted source=starting")
+            time.sleep(15)
+            self.assertEqual(self.shim.state, "starting")
+            tcp.sendall(b"A")
+            self.logged("shim=active")
+
+    def test_live_redial_is_hold_only(self):
+        self.start()
+        m, link = self.connect()
+        self.addCleanup(os.close, m)
+        tcp = self.happy(link)
+        m2, link2 = self.connect(8)
+        self.addCleanup(os.close, m2)
+        self.expect_hold(link2)
+        link2.send(phone.frame(2))
+        link2.quiet(.3)
+        tcp.close()
+        self.logged("finish reason=disconnected")
+        link2.quiet(.3)
+        self.assertEqual(len(self.shim.lines), 1)
+
+    def test_blocked_redial_hold_expires_independently(self):
+        self.start()
+        m, link = self.connect()
+        self.addCleanup(os.close, m)
+        tcp = self.happy(link)
+        m2, slave = os.openpty()
+        self.addCleanup(os.close, m2)
+        self.addCleanup(os.close, slave)
+        termios.tcflow(slave, termios.TCOOFF)
+        self.bca_cmd(f"signal 16 3 8 0 {os.ttyname(slave)}")
+        self.logged("rfcomm source=signal device=8")
+        wait_for(lambda: "redial_hold_timeout" in self.log(), 13)
+        self.assertFalse(select.select([tcp], [], [], .1)[0])
+        self.assertEqual(self.shim.state, "active")
+        self.assertEqual(len(self.shim.lines), 1)
+
+    def test_rfcomm_close_while_starting(self):
+        self.start()
+        m, link = self.connect()
+        self.addCleanup(os.close, m)
+        link.expect(1, 4)
+        link.send(phone.frame(2))
+        link.expect(3, 2)
+        with socket.create_connection(self.shim.tcp, timeout=2) as tcp:
+            self.logged("tcp_accepted source=starting")
+            self.hangup()
+            link.quiet(.2)
+            tcp.sendall(b"A")
+            self.logged("projection_activated")
+            self.assertNotIn("end", self.shim.lines)
+
+    def test_rfcomm_close_after_join(self):
+        self.start()
+        m, link = self.connect()
+        self.addCleanup(os.close, m)
+        link.expect(1, 4)
+        link.send(phone.frame(6, phone.pb([(1, 0)])))
+        self.logged("wpp=PHONE_STATUS")
+        self.hangup()
+        time.sleep(.2)
+        self.assertEqual(self.shim.state, "armed")
+        with socket.create_connection(self.shim.tcp, timeout=2) as tcp:
+            tcp.sendall(b"A")
+            self.logged("shim=active")
+
+    def test_stop_helper_after_crash(self):
+        # Use the real shell entry point, its manifest and flock handoff.
+        payload = self.root / "data_persist/mx5-aa-dr/waa"
+        (payload / "ap").mkdir(parents=True)
+        self.state = self.root / "data_persist/waa"
+        shim = self.root / "tmp/waa"
+        shim.parent.mkdir()
+        with self.shim.lock:
+            self.shim.path.rename(shim)
+            self.shim.path = shim
+        run = self.root / "var/run/waa-ap"
+        run.parent.mkdir(parents=True)
+        self.ap.rename(run)
+        self.ap = run
+        self.env.update(WAA_AP_RUN=str(run), WAA_DIR=str(shim), WAA_STATE=str(self.state))
+        self.start()
+        master, link = self.connect()
+        self.addCleanup(os.close, master)
+        self.happy(link)
+        self.daemon.kill()
+        self.daemon.wait(3)
+        (self.root / ".mx5dr-fixture").touch()
+        sysdir = self.proc.parent / "sys/kernel/random"
+        sysdir.mkdir(parents=True)
+        shutil.copyfile("/proc/sys/kernel/random/boot_id", sysdir / "boot_id")
+        shutil.copy(HERE / "ap.py", payload / "ap/ap.sh")
+        (payload / "ap/lib.sh").touch()
+        exe = payload / "waa-daemon"
+        exe.write_text("#!/bin/sh\nexec " + shlex.join(DAEMON) + ' "$@"\n')
+        exe.chmod(0o700)
+        members = ("waa-daemon", "ap/ap.sh", "ap/lib.sh")
+        (payload / "payload.sha256").write_text("".join(
+            f"{hashlib.sha256((payload / m).read_bytes()).hexdigest()}  {m}\n" for m in members))
+        tools = self.root / "bin"
+        tools.mkdir()
+        for name, body in (("sync", "exit 0"), ("busybox", 'limit=$3; sig=$5; shift 5; exec timeout -s "$sig" "$limit" "$@"')):
+            path = tools / name
+            path.write_text("#!/bin/sh\n" + body + "\n")
+            path.chmod(0o700)
+        helper = HERE.parents[2] / "aa-dr/packaging/stop_waa.sh"
+        result = subprocess.run(["sh", str(helper)], capture_output=True, text=True, timeout=18,
+                                env=dict(self.env, MX5DR_FIXTURE_ROOT=str(self.root),
+                                         PATH=str(tools) + ":" + os.environ["PATH"]))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("waa_stop=stopped", result.stdout)
+        self.assertEqual(self.shim.lines.count("end"), 1)
+        self.assertFalse((run / "worker").exists())
+        self.assertFalse((run / "session").exists())
+        self.assertIn("event=exit", (self.state / "volatile.snap").read_text())
+
+    def test_stop_reconciles_dead_daemon(self):
+        self.start()
+        m, link = self.connect()
+        self.addCleanup(os.close, m)
+        self.happy(link)
+        self.daemon.kill()
+        self.daemon.wait(4)
+        (self.state / "daemon.stop").touch()
+        self.start(bus=False)
+        self.assertEqual(self.daemon.wait(10), 0)
+        self.assertEqual(self.shim.lines.count("end"), 1)
+        self.assertFalse((self.ap / "session").exists())
+        self.assertIn("event=exit", (self.state / "volatile.snap").read_text())
+
+    def test_stop_awaits_terminal_releases_radio(self):
+        self.start()
+        m, link = self.connect()
+        self.addCleanup(os.close, m)
+        self.happy(link)
+        self.shim.teardown = 1
+        self.shim.save()
+        (self.state / "daemon.stop").touch()
+        wait_for(lambda: self.shim.state == "idle")
+        wait_for(lambda: not (self.ap / "worker").exists())
+        time.sleep(.3)
+        self.assertIsNone(self.daemon.poll())
+        self.shim.teardown = 0
+        self.shim.cleanup = "unconfirmed"  # shim exhausted its terminal-status grace
+        self.shim.save()
+        self.assertEqual(self.daemon.wait(4), 0)
+        self.logged("shim_end_fallback cleanup=unconfirmed")
+
+    def test_bds_after_breaker(self):
+        self.start()
+        self.shim.pin = "failed"
+        self.shim.save()
+        self.logged("offers_stopped reason=pin-failed")
+        self.identity(101)
+        self.logged("bt_fail_marker=present")
+        self.assertTrue((self.state / "bt-fail").is_file())
+
+    def test_bds_after_breaker_marker_error(self):
+        self.start()
+        self.shim.pin = "failed"
+        self.shim.save()
+        self.logged("offers_stopped reason=pin-failed")
+        def block_publication():
+            try:
+                (self.state / ".new").mkdir()
+            except FileExistsError:
+                return False
+            return True
+        wait_for(block_publication)
+        try:
+            self.identity(101)
+            self.logged("bt_fail_write_failed errno=")
+            self.assertFalse((self.state / "bt-fail").exists())
+        finally:
+            (self.state / ".new").rmdir()
+
+    def test_usb_preemption_after_offer(self):
+        self.start()
+        m, link = self.connect()
+        self.addCleanup(os.close, m)
+        link.expect(1, 4)
+        self.shim.save("idle", "usb-aa-attach", 0x2001)
+        self.logged("finish reason=usb-aa-attach failures=0")
+
+    def test_zero_device(self):
+        self.start()
+        m, link = self.connect(0)
+        self.addCleanup(os.close, m)
+        link.quiet(.5)
+        self.logged("reason=zero-device status=3")
+        self.assertFalse(self.shim.lines)
+
+    def test_activation_fallback(self):
+        self.with_profiles = True
+        self.shim.activated = self.shim.pairreq = 0
+        self.start()
+        m, link = self.connect()
+        self.addCleanup(os.close, m)
+        self.happy(link)
+        self.assertTrue(select.select([self.bca.stdout], [], [], 10)[0])
+        self.assertEqual(self.bca.stdout.readline().strip(), "pairing 1")
+        wait_for(lambda: "finish reason=activation-timeout failures=1" in self.log(), 12)
+        self.assertFalse(select.select([self.bca.stdout], [], [], .1)[0])
+
+    def test_activation_after_fallback(self):
+        self.with_profiles = True
+        self.shim.activated = self.shim.pairreq = 0
+        self.start()
+        m, link = self.connect()
+        self.addCleanup(os.close, m)
+        tcp = self.happy(link)
+        self.assertTrue(select.select([self.bca.stdout], [], [], 8)[0])
+        self.assertEqual(self.bca.stdout.readline().strip(), "pairing 1")
+        self.shim.activated = 1
+        self.shim.save()
+        self.logged("projection_activated")
+        self.hangup()
+        self.assertFalse(select.select([tcp], [], [], .3)[0], "RFCOMM close ended TCP")
+        self.assertNotIn("end", self.shim.lines)
+        tcp.close()
+        self.logged("finish reason=disconnected failures=0")
+
+    def test_activation_requires_offered_handsfree_peer(self):
+        self.with_profiles = True
+        self.shim.activated = self.shim.pairreq = 0
+        self.start()
+        self.bca_cmd("state 1 3 8 0 -")
+        m, link = self.connect(7)
+        self.addCleanup(os.close, m)
+        self.happy(link)
+        wait_for(lambda: "finish reason=activation-timeout" in self.log(), 17)
+        self.assertFalse(select.select([self.bca.stdout], [], [], .1)[0])
+
+    def test_pair_request_owns_activation(self):
+        self.with_profiles = True
+        self.shim.activated = 0
+        self.start()
+        m, link = self.connect()
+        self.addCleanup(os.close, m)
+        self.happy(link)
+        self.assertFalse(select.select([self.bca.stdout], [], [], 6)[0])
+        self.shim.activated = 1
+        self.shim.save()
+        self.logged("projection_activated")
+        self.assertNotIn("end", self.shim.lines)
 
     def test_boot_listen_address_then_ready_and_new_gen(self):
         self.shim.registered = False
@@ -432,7 +760,7 @@ class Trial(unittest.TestCase):
         self.start()
         (self.ap / "ready").unlink()
         (self.ap / "stop").touch()
-        self.logged("ap_retry requires=fresh-dial")
+        self.logged("ap_retry requires=eligible-dial")
         (self.ap / "stop").unlink(missing_ok=True)
         master, link = self.connect()
         self.addCleanup(os.close, master)
@@ -776,7 +1104,7 @@ class Trial(unittest.TestCase):
         self.addCleanup(os.close, m)
         self.expect_hold(link)
         link.quiet(0.3)
-        self.assertEqual(len(self.shim.lines), before)
+        self.assertEqual(len(self.shim.lines), before, self.log())
         self.assertIn("pty-drop", (self.state / "state").read_text())
 
     def prepare_guard(self):
@@ -812,6 +1140,30 @@ class Trial(unittest.TestCase):
         wrapper.chmod(0o700)
         (self.root / "lib.sh").symlink_to(script.with_name("lib.sh"))
         self.env["WAA_AP"] = str(wrapper)
+
+    def test_daemon_loss_releases_real_ap(self):
+        libc = ctypes.CDLL(None, use_errno=True)
+        prior = ctypes.c_int()
+        self.assertEqual(libc.prctl(37, ctypes.byref(prior), 0, 0, 0), 0)
+        self.assertEqual(libc.prctl(36, 1, 0, 0, 0), 0)
+        self.addCleanup(libc.prctl, 36, prior.value, 0, 0, 0)
+        self.prepare_guard()
+        (self.root / "guard-error").unlink()
+        self.start(bus=False, ready=False)
+        wait_for(lambda: (self.root / "guard-samples").exists(), 16)
+        supervisor = int((self.ap / "ready").read_text().split()[1])
+        self.daemon.kill()
+        self.daemon.wait(3)
+        try:
+            wait_for(lambda: not (self.ap / "request").exists(), 20)
+            self.assertFalse((self.root / "address").exists())
+            self.assertFalse((self.root / "rules").read_text().strip())
+            self.assertFalse((self.ap / "ready").exists())
+        finally:
+            subprocess.run([self.env["WAA_AP"], "down"], env=self.env,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                           timeout=30, check=True)
+            wait_for(lambda: os.waitpid(supervisor, os.WNOHANG)[0] == supervisor, 5)
 
     def test_real_ap_script_and_native_guard(self):
         self.prepare_guard()
@@ -944,6 +1296,7 @@ class Trial(unittest.TestCase):
             os.close(master)
 
     def test_bus_late_initial_query_bds_restart(self):
+        self.with_profiles = True
         self.start(bus=False)
         self.logged("hmi_unavailable")
         self.bus()
@@ -1073,6 +1426,7 @@ class Trial(unittest.TestCase):
         link.quiet(0.3)
 
     def test_query_deadline_pending_ack(self):
+        self.with_profiles = True
         self.shim.hold = True
         self.start()
         dial_ms = time.monotonic_ns() // 1000000
@@ -1095,10 +1449,11 @@ class Trial(unittest.TestCase):
             self.fail(f"{error}\n{self.log()}")
 
     def test_same_pts_query_redial(self):
+        self.with_profiles = True
         self.start()
         master, slave = os.openpty()
         path = os.ttyname(slave)
-        self.bca_cmd(f"state 16 3 0 {path}")
+        self.bca_cmd(f"state 16 3 7 0 {path}")
         try:
             phone.Link(master).expect(1, 7)
         finally:
@@ -1209,7 +1564,7 @@ class Trial(unittest.TestCase):
         self.env["WAA_AP"] = str(HERE.parents[1] / "ap/ap.sh")
         (self.root / "result").write_text("-9997")
         self.start(ready=False)
-        self.logged("ap_retry requires=fresh-dial")
+        self.logged("ap_retry requires=eligible-dial")
         for _ in range(2):
             master, link = self.connect()
             try:
@@ -1377,7 +1732,7 @@ class Trial(unittest.TestCase):
         time.sleep(0.3)
         self.assertNotIn("pty_write_ms=", self.log())
         self.shim.save("idle", "usb-aa-attach", 0x2001)
-        self.logged("lapse reason=usb-aa-attach")
+        self.logged("finish reason=usb-aa-attach")
         self.assertIn(" 0 0 ", (self.state / "state").read_text())
 
         self.hangup()
@@ -1455,17 +1810,18 @@ class Trial(unittest.TestCase):
                         total += os.write(master, b"x" * 4096)
                     except BlockingIOError:
                         pass
-            self.assertGreaterEqual(total, 65536)
+            self.assertGreaterEqual(total, 65536, self.log())
             link.quiet(0.1)
         finally:
             self.shim.hold = False
             os.close(master)
         self.logged("shim_end_ack")
         tcp.close()
-        (self.ap / "stop").unlink(missing_ok=True)
-        (self.ap / "ready").touch()
         m2, l2 = self.connect()
         self.addCleanup(os.close, m2)
+        self.expect_hold(l2)
+        wait_for(lambda: (self.ap / "calls").read_text().split().count("up") == 2)
+        (self.ap / "ready").touch()
         self.happy(l2)
         self.assertEqual((self.ap / "calls").read_text().splitlines().count("up"), 2)
 
@@ -1477,8 +1833,8 @@ class Trial(unittest.TestCase):
         link.send(phone.frame(2))
         link.expect(3, 2)
         start = time.monotonic()
-        wait_for(lambda: "finish reason=tcp-timeout failures=1" in self.log(), 63)
-        self.assertGreater(time.monotonic() - start, 57)
+        wait_for(lambda: "finish reason=tcp-timeout failures=1" in self.log(), 72)
+        self.assertGreater(time.monotonic() - start, 67)
         link.quiet(0.2)
 
     def test_invalid_state_and_credentials(self):
@@ -1499,6 +1855,7 @@ class Trial(unittest.TestCase):
                          f"reason=credentials-unavailable boot={boot}\n")
 
     def test_restart_holds_during_recovery_fence(self):
+        self.with_profiles = True
         self.shim.hold = True
         self.start()
         m, _ = self.connect()

@@ -122,12 +122,12 @@ enum { EV_FAKE_ATTACH = 1, EV_FAKE_DETACH, EV_START_WIFI, EV_DEVCONN_WIFI, EV_CD
        EV_SETTINGS_FAKE, EV_HOLD, EV_REPLAY, EV_STATUS, EV_REGISTERED, EV_CDRP_REGISTERED,
        EV_OBSERVER, EV_CANCEL_HELD, EV_OVERFLOW, EV_WIRED_START, EV_CONFIRM_SWALLOW, EV_RETIRED,
        EV_DROP_STALE, EV_START_ERROR, EV_DIRECT, EV_START_RESULT, EV_PAIRREQ, EV_ACTIVATED, EV_REQUEST,
-       EV_START_ENDED };
+       EV_START_ENDED, EV_BT_SIGNAL };
 static const char *const ev_name[] = {"", "fake-attach", "fake-detach", "start-transport-2",
     "devconn-transport-2", "cdrp-set-swallowed", "settings-answered", "hold", "replay", "status",
     "devmgr-registered", "cdrp-registered", "observer-installed", "held-cancelled", "hold-overflow",
     "wired-start", "cdrp-confirm-swallowed", "retired", "held-stale-dropped", "start-error", "direct",
-    "start-result", "pairing-request", "activated", "receiver-request", "attempt-start-error"};
+    "start-result", "pairing-request", "activated", "receiver-request", "attempt-start-error", "bt-signal"};
 /* t: the event's own monotonic ms (low 32 bits), taken when it happened, not when it is logged */
 struct ev { volatile uint32_t seq; uint32_t t, code, a, b; };
 static struct ev g_ring[64];
@@ -171,6 +171,15 @@ static void *real(int i) /* errno-preserving; resolved during activation */
 
 /* ---- activation ------------------------------------------------------------------------- */
 static uintptr_t g_iface_bias, g_blm_base; /* load base of the pinned BLM (0 = unknown) */
+static uintptr_t g_blm_lo, g_blm_hi;       /* its loaded segments [lo, hi) (0 = unknown) */
+/* The caller is the pinned BLM. Hot hooks (every service ping, every signal the BLM builds) test the cached
+ * segment range (adv2 fable-a: no symbol-table walk per ping); dladdr's object base is the fallback. */
+static int from_blm(void *ra)
+{
+    if (g_blm_hi) return (uintptr_t)ra >= g_blm_lo && (uintptr_t)ra < g_blm_hi;
+    Dl_info i;
+    return g_blm_base && dladdr(ra, &i) && (uintptr_t)i.dli_fbase == g_blm_base;
+}
 static pthread_once_t g_once = PTHREAD_ONCE_INIT;
 static long long g_act_ms = -1, g_hash_ms = -1;
 static void activate_once(void);
@@ -866,8 +875,7 @@ EXPORT int CDRP_ConnectedDeviceSignal_enable(void *conn, uint32_t enable, waa_cd
         return r;
     }
     if (!cb) return real_(conn, enable, cb, user);
-    Dl_info ci;
-    int from_blm = g_blm_base && dladdr(__builtin_return_address(0), &ci) && (uintptr_t)ci.dli_fbase == g_blm_base;
+    int blm_caller = from_blm(__builtin_return_address(0));
     LOCK();
     int first = !O.cdrp_registered;
     if (first) g_cdrp_cb = cb; /* no older live wrapper to protect */
@@ -876,7 +884,7 @@ EXPORT int CDRP_ConnectedDeviceSignal_enable(void *conn, uint32_t enable, waa_cd
     LOCK();
     if (r == 0) {
         if (!first) { g_cdrp_cb = cb; g_cdrp_gen++; } /* held entries of the old target go stale */
-        if (from_blm && !O.retired) g_acm = user; /* readiness waits for its initialised byte (T4) */
+        if (blm_caller && !O.retired) g_acm = user; /* readiness waits for its initialised byte (T4) */
         O.cdrp_registered = 1;
         O.seq++;
     }
@@ -939,9 +947,7 @@ EXPORT int RM_CONS_UnsubscribeFromEvent(void *a, void *b, void *c, void *d)
     /* Only the BLM's own call is the boundary (AapConnectionManager::UnInit -> UnsubscribeFromRMEvent,
      * before RaceAap::UnInit's destroy). No other DSO of the process references this symbol, but an
      * unsubscribe from anywhere else must never retire the shim. */
-    Dl_info i;
-    void *ra = __builtin_return_address(0);
-    if (g_pin == PIN_OK && g_blm_base && dladdr(ra, &i) && (uintptr_t)i.dli_fbase == g_blm_base) retire();
+    if (g_pin == PIN_OK && from_blm(__builtin_return_address(0))) retire();
     fn real_ = (fn)real(R_RM_UNSUB);
     return real_ ? real_(a, b, c, d) : -1;
 }
@@ -1110,13 +1116,13 @@ static int btpair_observer(void *user, void *event)
     waa_btpair_cb prev = g_prev_btpair;
     return prev ? prev(user, event) : 0;
 }
-/* H11: the BLM's only NotifyBTConnectionComplete signal is built in ActivateAapSession. */
+/* H11: the BLM's only NotifyBTConnectionComplete signal is built in ActivateAapSession. Its pairing signals
+ * to BCA are logged (bt-signal) so one trip shows the order of request, fallback and activation. */
 EXPORT void *JCIDBUS_signal_create(const char *path, const char *iface, const char *member)
 {
     typedef void *(*fn)(const char *, const char *, const char *);
     if (g_pin == PIN_OK && member && member[0] == 'N' && !strcmp(member, WAA_ACTIVATION_SIGNAL)) {
-        Dl_info i;
-        if (g_blm_base && dladdr(__builtin_return_address(0), &i) && (uintptr_t)i.dli_fbase == g_blm_base) {
+        if (from_blm(__builtin_return_address(0))) {
             LOCK();
             int mine = current_wireless_locked() && !O.activated;
             if (mine) { O.activated = 1; O.seq++; }
@@ -1124,6 +1130,11 @@ EXPORT void *JCIDBUS_signal_create(const char *path, const char *iface, const ch
             push(EV_ACTIVATED, (uint32_t)mine, 0);
             if (mine) wake();
         }
+    } else if (g_pin == PIN_OK && member && (member[0] == 'B' || member[0] == 'S') &&
+               (!strcmp(member, "BTPairingRequest") || !strcmp(member, "StartBtConnection")) &&
+               from_blm(__builtin_return_address(0))) {
+        /* diagnostics: the BLM handed a pairing request to BCA (1) or started the BT connection (2) */
+        push(EV_BT_SIGNAL, member[0] == 'B' ? 1 : 2, 0);
     }
     fn real_ = (fn)real(R_SIGNAL);
     return real_ ? real_(path, iface, member) : 0;
@@ -1179,8 +1190,7 @@ EXPORT int SM_SVC_HandlePing(void *ctx)
         errno = e;
     }
     int r = next ? next(ctx) : 0; /* the service manager's answer first */
-    Dl_info i;
-    if (g_pin == PIN_OK && g_blm_base && dladdr(__builtin_return_address(0), &i) && (uintptr_t)i.dli_fbase == g_blm_base)
+    if (g_pin == PIN_OK && from_blm(__builtin_return_address(0)))
         worker_service();
     return r;
 }
@@ -1270,7 +1280,7 @@ static int write_state_from(const char *tmpname) /* each writer thread has its o
 }
 static int write_state(void) { return write_state_from("state.tmp"); }
 
-struct found { const char *want; uintptr_t bias; char path[256]; };
+struct found { const char *want; uintptr_t bias, lo, hi; char path[256]; };
 static int find_cb(struct dl_phdr_info *i, size_t n, void *d)
 {
     struct found *f = d;
@@ -1279,16 +1289,25 @@ static int find_cb(struct dl_phdr_info *i, size_t n, void *d)
     if (s && !strcmp(s + 1, f->want)) {
         f->bias = i->dlpi_addr;
         snprintf(f->path, sizeof f->path, "%s", i->dlpi_name);
+        for (int k = 0; k < i->dlpi_phnum; k++)
+            if (i->dlpi_phdr[k].p_type == PT_LOAD) {
+                uintptr_t a = i->dlpi_addr + i->dlpi_phdr[k].p_vaddr, b = a + i->dlpi_phdr[k].p_memsz;
+                if (!f->lo || a < f->lo) f->lo = a;
+                if (b > f->hi) f->hi = b;
+            }
         return 1;
     }
     return 0;
 }
+static uintptr_t g_found_lo, g_found_hi; /* segment range of the last find_loaded */
 static int find_loaded(const char *base, uintptr_t *bias, char *path, size_t len)
 {
-    struct found f = {base, 0, ""};
+    struct found f = {base, 0, 0, 0, ""};
     dl_iterate_phdr(find_cb, &f);
     if (!f.bias) return 0;
     *bias = f.bias;
+    g_found_lo = f.lo;
+    g_found_hi = f.hi;
     snprintf(path, len, "%s", f.path);
     return 1;
 }
@@ -1636,7 +1655,9 @@ static void activate_once(void)
     char bp[256], ip[256], h[65];
     uintptr_t bb, ib;
     long long t0 = mono_ms();
-    if (!find_loaded("blmjciaapa.so", &bb, bp, sizeof bp) || !find_loaded("libaap_interface.so", &ib, ip, sizeof ip)) {
+    uintptr_t blo = 0, bhi = 0;
+    if (!find_loaded("blmjciaapa.so", &bb, bp, sizeof bp) || (blo = g_found_lo, bhi = g_found_hi, 0) ||
+        !find_loaded("libaap_interface.so", &ib, ip, sizeof ip)) {
         g_pin = PIN_FAILED; /* not the jciAAPA process: stay silent and inert */
         return;
     }
@@ -1651,6 +1672,8 @@ static void activate_once(void)
     for (int i = 0; i < R_COUNT; i++) real(i); /* hooks never resolve later */
     g_iface_bias = ib;
     g_blm_base = bb;
+    g_blm_lo = blo;
+    g_blm_hi = bhi;
     const char *d = getenv("WAA_DIR");
     if (d && *d && strlen(d) < sizeof g_dir) snprintf(g_dir, sizeof g_dir, "%s", d);
     char p[128];

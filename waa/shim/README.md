@@ -8,7 +8,7 @@ Gate: `waa/tests/blm/run.sh` (and `--mutations`, whose controls patch a temporar
 
 Build: `make -C waa/shim [OUT=dir] [CROSS_COMPILE=...]` with the pinned m3 GCC 4.9 toolchain and
 aa-dr's ARM flags. The Makefile rejects TEXTREL, any NEEDED beyond libc/libdl/libpthread and any
-export beyond the eight hook symbols, and any import of `time`/`sleep`-family functions; only
+export beyond the eleven hook symbols, and any import of `time`/`sleep`-family functions; only
 `GLIBC_2.4` symbol versions are required. No build variable changes behaviour.
 
 | Hook | Kind | Wireless action |
@@ -20,7 +20,18 @@ export beyond the eight hook symbols, and any import of `time`/`sleep`-family fu
 | `CDRP_SetDeviceSettings`, `CDRP_SetConfirmationDialogResult` | export | the pseudo serial never reaches jciCDRP; MTP mode ends the wireless attempt |
 | `CDRP_ConnectedDeviceSignal_enable` | export | pin ok: wraps the CDRP device callback (events held during a wireless session) |
 | `RM_CONS_UnsubscribeFromEvent` | export | lifecycle boundary: retires the shim (see below), then forwards |
+| `SM_SVC_IsRunning` | export | the BLM's service loop sees the stop: retires the shim (sticky if it comes before activation) |
+| `SM_SVC_HandlePing` | export | runs as a job on jciAAPA's single worker: executes the shim's receiver (listener) request there, so it is never a second requester next to the BLM's own synchronous `aap_*` requests (v3.4); samples `aap_session` |
+| `JCIDBUS_signal_create` | export | the BLM's `NotifyBTConnectionComplete` signal (built only in `ActivateAapSession`) sets `activated`; its `BTPairingRequest`/`StartBtConnection` signals to BCA are logged (`bt-signal`) |
 | libaap_interface session status word (+0x24) | data, chained | installed only from `aap_start_session` or `arm` (session known live); never touched on a timer |
+| libaap_interface pairing-request word (+0x34) | data, chained | installed with the status word; the phone's in-session Bluetooth pairing request sets `pairreq` |
+
+Contract v3.4 (adversarial round 1, CONTROL.md): `listen` and a cold `arm` hand their receiver request to the
+worker job above (reply ≤ 8 s; `worker-busy` if the worker did not start it within 2 s); state fields
+`aap_session`, `activated`, `pairreq`; `why=usb-aa-attached`; `last_end=start-error`; `cleanup=unconfirmed`
+also cleared by a later session's progress; the hold queue counts live entries and swallows the CDRP type 0
+of a store a departure cancelled; ring events carry their own time; the log rotates once (`log`, `log.1`).
+Caller checks on hot hooks (every ping, every signal) test the BLM's cached segment range (adv2).
 
 **Activation.** Nothing happens at load time. The first H1/H7 call (jciAAPA's init path) pins
 `/jci/aapa/blmjciaapa.so` and `/usr/lib/libaap_interface.so` by whole-file SHA-256 plus two literal
@@ -38,8 +49,8 @@ session (wireless attempt *n* or wired, set in `aap_start_session`), teardown/un
 the hold queue, identity and readiness inputs. Critical sections assign, copy, scan the bounded queue
 and wait on a monotonic condition; the ownership mutex is never held across a call into the BLM, a real
 function or any I/O: the decision is taken under the lock and executed after it. The separate arm
-mutex (`arm`/`listen` against retirement) is by design held across the `/proc/net/tcp` read and the
-listener update IPC, because the session object must stay alive while they run. A status is attributed through the owner and attempt token; the fake
+mutex (`arm` against retirement) is held only while `arm` installs the observer on the live session; the
+listener request runs on jciAAPA's worker and retirement waits for a running one (withdraws a pending one). A status is attributed through the owner and attempt token; the fake
 attach decided at TCP accept is posted only if that attempt is still the current one when it is
 posted. Hooks do no file I/O, no sleeping, no logging; after each change they write one nonblocking
 byte to a private pipe (EINTR retried, EAGAIN means already readable). The control thread drains the
@@ -60,7 +71,8 @@ ahead of them in the worker queue).
 **Retirement.** `AapProc::UnInit` calls `AapConnectionManager::UnInit` (which stops an active session,
 then calls `UnsubscribeFromRMEvent` → `RM_CONS_UnsubscribeFromEvent`) strictly before `RaceAap::UnInit`
 (→ `aap_destroy_session`); this is the only call site of that import in the BLM. At that boundary the
-shim waits for an `arm` in flight (one IPC, ≤ ~6 s), ends any attempt without a fake callback, and
+shim withdraws a receiver request the worker has not started, waits for one it is running (≤ ~6 s), ends
+any attempt without a fake callback, and
 retires for the life of the process: `ready=0` (`why=retired`), `arm` refused, the remembered session
 address cleared, no session access on any thread, held and later device events forwarded unchanged.
 `AapConnectionManager::UnInit` does nothing when its own Init did not complete, but Init enables the

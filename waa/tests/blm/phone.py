@@ -97,9 +97,13 @@ class Phone:
         return self.expect(channel, 0x8003)          # media Config
 
     def bt_pairing_request(self, channel, phone_mac, method=2):  # 2 = numeric comparison
-        """Returns False when the phone model skips the request (Gearhead 17.9: GAL >= 1.6, bonded car)."""
+        """Returns False when the phone model skips the request. Gearhead 17.9 (rph.java:1063-1077) bypasses only
+        the INITIAL request of a session (flag not yet set), on a wireless connection with head unit minor >= 6 and
+        a bonded car; any later request is sent."""
         import gateprofile
-        if gateprofile.phone_skips_pairing():
+        initial = not getattr(self, "pairing_seen", False)
+        self.pairing_seen = True
+        if initial and gateprofile.phone_skips_pairing():
             print(f"PHONE skips the in-session pairing request (head unit 1.{gateprofile.HU['minor']}, bonded)", flush=True)
             return False
         self.send(channel, 0x8001, pb((1, phone_mac.encode()), (2, method)))  # BluetoothPairingRequest

@@ -135,6 +135,8 @@ MUTATIONS = {
         ("                    O.activated = O.pairreq = 0; /* A8: describe this attempt from now on */\n", "")]),
     46: ("A7: the log truncates instead of rotating", ["L0"], [
         ("        int fd = rename(p, q) ? -1 : open(", "        int fd = 1 ? -1 : open(")]),
+    47: ("J2: the cached BLM range accepts any caller", ["L0"], [
+        ("    if (g_blm_hi) return (uintptr_t)ra >= g_blm_lo && (uintptr_t)ra < g_blm_hi;", "    if (g_blm_hi) return 1;")]),
 }
 
 

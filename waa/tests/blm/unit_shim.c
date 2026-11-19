@@ -1153,6 +1153,24 @@ static void a8_activation(void)
        "kept after its end, reset at the next attempt's start, never set by a wired session");
 }
 
+/* adv2 J2: the ping hook tests the cached BLM segment range, not dladdr per ping */
+static void j2_blm_range(void)
+{
+    reset();
+    Dl_info self;
+    CHECK(dladdr((void *)j2_blm_range, &self), "dladdr");
+    char b[64] = "listen 127.0.0.1 5288";
+    handle_line(b);
+    g_blm_lo = (uintptr_t)self.dli_fbase + 0x100000; g_blm_hi = g_blm_lo + 0x1000; /* not the caller */
+    SM_SVC_HandlePing(0);
+    CHECK(!poll_command() && count_tok("U") == 0, "a ping from outside the BLM range ran the request: %s", rec);
+    g_blm_lo = (uintptr_t)self.dli_fbase; g_blm_hi = (uintptr_t)j2_blm_range + 0x10000; /* the caller */
+    SM_SVC_HandlePing(0);
+    CHECK(poll_command() && count_tok("U") == 1 && !strcmp(g_last_cmd, "listen-ok"), "%s %s", g_last_cmd, rec);
+    g_blm_lo = g_blm_hi = 0;
+    ok("J2 the worker hook accepts only calls from the BLM's cached segment range");
+}
+
 int main(int argc, char **argv)
 {
     if (argc != 2) return 2;
@@ -1209,6 +1227,7 @@ int main(int argc, char **argv)
     a6_aap_session();
     a7_log_rotation(argv[1]);
     a8_activation();
+    j2_blm_range();
 
     /* R4 with the real control thread on a private directory */
     snprintf(g_dir, sizeof g_dir, "%s", argv[1]);

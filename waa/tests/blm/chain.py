@@ -579,6 +579,32 @@ def level3(r, ok, levels):
 ACTIVATION_WAIT_S = 6  # how long the gate watches a connected session without the pairing request
 
 
+def late_pairing_request(r, ok, phone, mark, before):
+    """adv2 J3: Gearhead skips only the INITIAL request; a later pass sends it. After the fallback activated the
+    session, the BLM must hand the late request to BCA (its BTPairingRequest/StartBtConnection signal, logged
+    by the shim as bt-signal) and the session must stay up (fable-a T2 on the real BLM)."""
+    Fail = r.Fail
+    m2 = len(r.text("blm"))
+    lm = len((r.rig.tmp / "waa/log").read_text(errors="replace"))
+    if not phone.bt_pairing_request(9, PHONE_MAC):
+        raise Fail("L3d late: the phone model skipped a non-initial pairing request")
+    r.wait("blm", r"RequestBTPairing: Requesting BTPairing", 15, m2)
+    st = r.wait_state(lambda s: s.get("pairreq") == "1", "pairreq=1 after the late request", 5)
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline and not re.search(
+            r" bt-signal a=0x[12] ", (r.rig.tmp / "waa/log").read_text(errors="replace")[lm:]):
+        time.sleep(0.1)
+    log = (r.rig.tmp / "waa/log").read_text(errors="replace")[lm:]
+    time.sleep(3)
+    st = r.state()
+    text = r.text("blm")[m2:]
+    if not re.search(r" bt-signal a=0x[12] ", log) or st.get("state") != "active" or st.get("activated") != "1" or \
+            st.get("ended") != before.get("ended") or "SwitchConnectMode" in text or "DeactivateAapSession" in text:
+        raise Fail(f"L3d late: after the late pairing request: {st}\nshim log: {log[-1500:]}\nBLM: {text[-2000:]}")
+    ok("L3", "d late (adv2 J3): a pairing request after the fallback's activation is handed to BCA (bt-signal), "
+       "pairreq=1, the session stays active and activated, no SwitchConnectMode/Deactivate")
+
+
 def level3_activation(r, ok, phone, mark):
     """d: activation. The phone sends the in-session pairing request unless it skips it (GAL >= 1.6 with a
     bonded car); BCA (stand-in: the gate) answers jciAAPA's AAPA_BTPairingRequest with BTPairingResult(true).
@@ -620,6 +646,7 @@ def level3_activation(r, ok, phone, mark):
         raise Fail(f"L3d fallback: BTPairingResult call failed: {rep.stderr}")
     r.wait("blm", r"ActivateAapSession: Notify BT Connection Complete", 15, mark)
     st = r.wait_state(lambda s: s.get("activated") == "1" and s.get("pairreq") == "0", "activated=1 pairreq=0", 5)
+    late_pairing_request(r, ok, phone, mark, st)
     ok("L3", f"d ({gateprofile.name()} profile, GAL 1.{gateprofile.HU['minor']}): the phone skipped the pairing "
        f"request; connected and unactivated for {ACTIVATION_WAIT_S} s (activated=0 pairreq=0); fallback "
        "BTPairingResult(true) [sent by this gate; the daemon's is covered by the joined gate] -> ActivateAapSession "

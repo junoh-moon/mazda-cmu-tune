@@ -107,8 +107,9 @@ class Trial(chain.Run):
                 if m:
                     self.bca_queries.append((int(m.group(1)), int(m.group(2))))
         threading.Thread(target=bca_reader, daemon=True).start()
-        # the phone's Handsfree link (stock profile 1) is up with the offered device 7, as on the car
-        self.bca.stdin.write("state 1 3 7 0 -\n")
+        # BCA's table as on the car: the phone's Handsfree link (stock profile 1) is connected with the
+        # offered device 7 and BDS's status 100; the AA serial service (16) is configured, not connected
+        self.bca.stdin.write("state 1 3 7 100 -\nstate 16 6 0 0 -\n")
         self.bca.stdin.flush()
         self.radio = self.rig.root / "radio"
         self.radio.mkdir()
@@ -317,15 +318,17 @@ class Actor(wpp.AppPhone):
 FALLBACK_WAIT_S = 20  # the daemon's activation fallback (adv1 B11) must arrive within this
 
 
-FALLBACK_WINDOW_MS = 5000  # the daemon's activation window after CONNECTED (codex22 B11)
+# Daemon numbers this gate depends on (codex22 B11 / round 23 D1-D3; adjust here after a daemon change):
+FIRST_CHECK_MS = 2000      # earliest Handsfree check / fallback after CONNECTED (round 23: ~2 s; 0f43883: 5 s)
+FALLBACK_DEADLINE_S = 20   # the sent row must appear within this after the pairing step (0f43883: 5 s + 10 s)
 
 
 def activation(r, phone, mark, dm, connected):
     """adv1 A8/B11. The phone sends the in-session pairing request (GAL 1.5) or skips it (GAL 1.6, bonded
     car: the car profile). BTPairingResult calls are counted at the BLM (`AAPA_BTPairingResult_svc: called`).
     With a request only BCA (stand-in: this gate) answers and the daemon must not send its fallback; without
-    one the gate never answers, and the daemon's fallback must come no earlier than its 5 s window, after
-    its Handsfree-peer query, exactly once. Either way activation must be seen on both sides: the shim's
+    one the gate never answers, and the daemon's fallback must come no earlier than its first-check delay,
+    after a Handsfree-peer query and before activation, exactly once. Either way activation must be seen on both sides: the shim's
     activated=1 and the daemon's projection_activated row followed by its `resources ... sample=active`."""
     calls = lambda: len(re.findall(r"AAPA_BTPairingResult_svc: called", r.text("blm")[mark:]))
     daemon = lambda: r.logs_only()[dm:]
@@ -347,32 +350,54 @@ def activation(r, phone, mark, dm, connected):
         print(f"ACTIVATION {gateprofile.name()} GAL 1.{gateprofile.HU['minor']}: pairing request -> BCA answer -> "
               f"activated=1 pairreq=1, projection_activated connected_ms={act[2]}, no daemon fallback", flush=True)
         return
-    fb = re.search(r"^(\d+) activation_fallback (sent=1|skipped=\S+) connected_ms=(\d+)", daemon(), re.M)
-    deadline = time.monotonic() + FALLBACK_WINDOW_MS / 1000 + 15
-    while not fb and time.monotonic() < deadline:
+    # Wait for the daemon's sent row; a skipped row may precede it (round 23 rechecks Handsfree during the
+    # window); an activation-timeout or a finish ends the wait as a failure.
+    sent_rx = r"^(\d+) activation_fallback sent=1\b.*?connected_ms=(\d+)"
+    deadline = time.monotonic() + FALLBACK_DEADLINE_S
+    while time.monotonic() < deadline:
+        if re.search(sent_rx, daemon(), re.M) or re.search(r"^\d+ finish reason=", daemon(), re.M):
+            break
         time.sleep(0.1)
-        fb = re.search(r"^(\d+) activation_fallback (sent=1|skipped=\S+) connected_ms=(\d+)", daemon(), re.M)
-    if not fb or fb[2] != "sent=1":
+    fb = re.search(sent_rx, daemon(), re.M)
+    if not fb:
         st = r.state()
+        rows = re.findall(r"^\d+ (?:activation_fallback|finish reason=|bca service=1 ).*$", daemon(), re.M)
         raise AssertionError(
             f"MISSING DAEMON FALLBACK (adv1 B11): {gateprofile.name()} profile, GAL 1.{gateprofile.HU['minor']}: "
             f"the phone skipped the pairing request, the session is connected (state={st.get('state')}, "
-            f"activated={st.get('activated')}, pairreq={st.get('pairreq')}); daemon: "
-            f"{fb[0] if fb else 'no activation_fallback row'}; the gate does not send BTPairingResult")
-    sent_at, sent_ms = int(fb[1]), int(fb[3])
-    hf = [t for svc, t in r.bca_queries if svc == 1 and connected + FALLBACK_WINDOW_MS <= t <= sent_at]
-    require(sent_ms >= FALLBACK_WINDOW_MS and hf, f"fallback too early or without the Handsfree check: "
-            f"connected_ms={sent_ms}, Handsfree queries {r.bca_queries}, connected @{connected}, sent @{sent_at}")
+            f"activated={st.get('activated')}, pairreq={st.get('pairreq')}); Handsfree queries {r.bca_queries}; "
+            f"daemon rows: {rows[-6:]}; the gate does not send BTPairingResult")
+    sent_at, sent_ms = int(fb[1]), int(fb[2])
+    hf = [t for svc, t in r.bca_queries if svc == 1 and connected + FIRST_CHECK_MS <= t <= sent_at]
+    require(sent_ms >= FIRST_CHECK_MS and hf, f"fallback earlier than the daemon's first check or without the "
+            f"Handsfree query: connected_ms={sent_ms}, Handsfree queries {r.bca_queries}, connected @{connected}, "
+            f"sent @{sent_at}")
     r.wait("blm", "ActivateAapSession: Notify BT Connection Complete", 10, mark)
     r.wait_state(lambda s: s.get("activated") == "1" and s.get("pairreq") == "0", "activated=1 pairreq=0", 5)
     act = r.logged(r"^(\d+) projection_activated connected_ms=(\d+)", dm)
+    require(int(act[1]) >= sent_at, f"activation row before the fallback row: {act[0]} / {fb[0]}")
     r.logged(r"resources transport=wireless sample=active load=[\d.]+,", int(act.start()) + dm)
     time.sleep(1)
-    require(calls() == 1 and daemon().count("activation_fallback") == 1,
+    require(calls() == 1 and len(re.findall(r"activation_fallback sent=1", daemon())) == 1,
             f"the daemon's fallback reached jciAAPA {calls()} times")
     print(f"ACTIVATION {gateprofile.name()} GAL 1.{gateprofile.HU['minor']}: no pairing request -> Handsfree "
           f"check @{hf[0] - connected} ms -> daemon fallback connected_ms={sent_ms} -> projection_activated "
           f"connected_ms={act[2]} (activated=1 pairreq=0)", flush=True)
+    # adv2 J3: Gearhead skips only the initial request; a late one after the fallback must be harmless
+    lm = len((r.rig.tmp / "waa/log").read_text(errors="replace"))
+    m2 = len(r.text("blm"))
+    dm2 = len(r.logs_only())
+    require(phone.bt_pairing_request(9, chain.PHONE_MAC), "the phone model skipped a non-initial pairing request")
+    r.wait("blm", "RequestBTPairing: Requesting BTPairing", 10, m2)
+    r.wait_state(lambda s: s.get("pairreq") == "1" and s.get("activated") == "1" and s.get("state") == "active",
+                 "pairreq=1 after the late request", 5)
+    time.sleep(3)
+    st = r.state()
+    log = (r.rig.tmp / "waa/log").read_text(errors="replace")[lm:]
+    require(re.search(r" bt-signal a=0x[12] ", log) and st.get("state") == "active" and calls() == 1 and
+            "finish reason=" not in r.logs_only()[dm2:] and "SwitchConnectMode" not in r.text("blm")[m2:],
+            f"late pairing request after the fallback: {st}; daemon {r.logs_only()[dm2:][-800:]}")
+    print("ACTIVATION late pairing request after the fallback: handed to BCA, session kept", flush=True)
 
 
 def exercise(r, args, product, scenario):

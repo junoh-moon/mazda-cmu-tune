@@ -3,6 +3,10 @@
 Same stdin/stdout protocol as aa-dr/tests/collector/fake_bca.c, which the joined gate used before, plus
 the device handle in QueryConnectStatus replies: the daemon's activation fallback (adv1 B11) requires the
 stock Handsfree service (profile 1) to report the offered phone's btDeviceId, and fake_bca always answers 0.
+Replies follow the stock BCA (adv2 fable-b N1, BCA_getServiceConnectStatus 0x73344 and the 2026-11-15 car
+log): the service row is returned as stored, with the connection state remapped (3 stays 3, anything else
+becomes 6); the result field holds the stack event's status, 100 for a connected service and 104 for a
+failed one, never 0; a service missing from BCA's table answers id 0, state 6.
 stdin, one command per line:
   state <svc> <connStatus> <btDeviceId> <status> <path|->   QueryConnectStatus(svc) reply
   signal <svc> <connStatus> <btDeviceId> <status> <path|->  ConnectionStatusResp signal
@@ -32,7 +36,10 @@ class Bca(dbus.service.Object):
     @dbus.service.method(BCA, in_signature="u", out_signature="(iiii(ay))")
     def QueryConnectStatus(self, svc):
         print(f"query {int(svc)} @{time.monotonic_ns() // 1000000}", flush=True)
-        cs, dev, st, path = replies.get(int(svc), (0, 0, 0, ""))
+        if int(svc) not in replies:
+            return (dbus.Int32(0), dbus.Int32(6), dbus.Int32(0), dbus.Int32(0), (path_bytes(""),))
+        cs, dev, st, path = replies[int(svc)]
+        cs = 3 if cs == 3 else 6
         return (dbus.Int32(svc), dbus.Int32(cs), dbus.Int32(dev), dbus.Int32(st), (path_bytes(path),))
 
     @dbus.service.signal(BCA, signature="uuuu(ay)")

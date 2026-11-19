@@ -291,6 +291,109 @@ RACE_EXTENSION_S = 30  # the stock libdbus default reply timeout (25 s) + margin
 RACES = []             # every credited stock race of this gate run (printed in the summary)
 
 
+class TeardownFault(Exception):
+    """A teardown result that is not a clean exit and not positively the stock conn_poll double free."""
+
+
+TEARDOWNS = {"abort": 0, "crash": 0, "hang": 0, "silent": 0}  # stock double free, by appearance
+
+
+def stock_teardown(text, rc, retired):
+    """Classify the BLM's ServiceTerm -> UnInit result; shared by the BLM gate and the joined gate.
+    text: the BLM log from the stop request on; rc: exit status, or None if the process still runs;
+    retired: True if the shim's retirement was observed (it happens in ServiceRun's SM_SVC_IsRunning,
+    before ServiceTerm), None if no shim is loaded, False if it was not observed.
+    The stock fault (stalls/NOTES.md): ServiceRun destroys the D-Bus conn_poll through a local copy of
+    Dbus's pointer, Dbus::UnInit destroys it again after HMIEventHandler UnInit; glibc then aborts
+    ("double free or corruption", or free(0xa5a5a5a5) under MALLOC_PERTURB_), the process faults in
+    free <- MEM_Free, hangs, or exits cleanly. Accepted as that fault only on a positive signature:
+    aap_destroy_session returned, nothing faulted before it, no libwaa frame in any crash record, the
+    shim retired (if loaded), "HMIEventHandler UnInit out" was logged, then the peer stubs' report of the
+    second JCIDBUS_destroy_conn_poll of the same pointer, and only then the fault or hang.
+    Returns "clean" or "stock-double-free:<abort|crash|hang>"; raises TeardownFault otherwise."""
+    d = text.find("aap_destroy_session returns 0")
+    if d < 0:
+        raise TeardownFault("teardown: aap_destroy_session never returned")
+    f = re.search(r"^PEER crash signal|glibc detected \*\*\*", text, re.M)
+    if f and f.start() < d:
+        raise TeardownFault("teardown: fault before aap_destroy_session returned")
+    # SIGABRT from glibc's abort() is delivered by qemu-user to an arbitrary thread (measured: a record
+    # in pthread_cond_wait of another thread), so a SIGABRT record that follows a glibc report names the
+    # receiving thread, not the fault; every other crash record must not name the shim.
+    for rec in re.finditer(r"^PEER crash signal (\d+).*\n((?:PEER crash (?!signal).*\n)*)", text, re.M):
+        g = text.find("glibc detected", d)
+        if rec.group(1) == "6" and 0 <= g < rec.start():
+            continue
+        if "libwaa" in rec.group(2):
+            raise TeardownFault("teardown: a crash record names the shim (libwaa)")
+    df = re.search(r"^PEER stock-double-free JCIDBUS_destroy_conn_poll ptr=\S+ again", text, re.M)
+    if not f and rc is not None:
+        if rc == 0 and "ServiceTerm -> 0" in text[d:] and "blm_host exit" in text[d:]:
+            if df:
+                TEARDOWNS["silent"] += 1
+            return "clean"
+        raise TeardownFault(f"teardown: unclassified exit rc={rc}")
+    if retired is False:
+        raise TeardownFault("teardown: fault or hang without the shim's retirement observed first")
+    u = text.find("HMIEventHandler UnInit out", d)
+    if u < 0 or (f and f.start() < u):
+        raise TeardownFault("teardown: fault or hang after destroy but before HMIEventHandler UnInit out")
+    if not df or df.start() < u or (f and f.start() < df.start()):
+        raise TeardownFault("teardown: fault or hang after UnInit not preceded by the second "
+                            "JCIDBUS_destroy_conn_poll of the same pointer (not the stock double free)")
+    kind = "abort" if "glibc detected" in text[d:] else "crash" if f else "hang"
+    if kind == "hang" and "ServiceTerm ->" in text[df.start():]:
+        raise TeardownFault("teardown: ServiceTerm returned, yet the process did not exit")
+    TEARDOWNS[kind] += 1
+    return "stock-double-free:" + kind
+
+
+def teardown_summary():
+    n = TEARDOWNS["abort"] + TEARDOWNS["crash"] + TEARDOWNS["hang"]
+    return (f"stock-teardown-double-free observed={n} (abort={TEARDOWNS['abort']} crash={TEARDOWNS['crash']} "
+            f"hang={TEARDOWNS['hang']}; also logged before {TEARDOWNS['silent']} clean exits)")
+
+
+_TD = ("PEER stop requested  @1\nServiceRun -> 0\nPEER conn_poll destroy ptr=0x25488 from blmjciaapa.so+0x61c40  @2\n"
+       "LOG 5 ServiceTerm: Terminating AAPA Service  @3\nLOG 5 UnInit: aap_destroy_session returns 0  @4\n"
+       "LOG 6 UnInit: ANDROIDAUTO : HMIEventHandler UnInit out   @5\n"
+       "PEER stock-double-free JCIDBUS_destroy_conn_poll ptr=0x25488 again from blmjciaapa.so+0x6effc (first @2)  @6\n")
+_ABORT = "*** glibc detected *** /data_persist/blm_host: double free or corruption (!prev): 0x00025488 ***\n" \
+         "PEER crash signal 6 addr=0x1\nPEER crash pc=0x1 /lib/libpthread.so.0+0xb5ec (pthread_cond_wait)\n"
+_SEGV = "PEER crash signal 11 addr=0x171b4d\nPEER crash pc=0x1 /lib/libc.so.6+0x69f54 (cfree)\n" \
+        "PEER crash lr=0x2 /jci/lib/libjcicommon.so+0xcc1c (MEM_Free)\n"
+
+
+def teardown_selftest():
+    """Controls for stock_teardown: the three stock appearances pass, everything else fails."""
+    def fails(text, rc, retired):
+        try:
+            stock_teardown(text, rc, retired)
+        except TeardownFault:
+            return True
+        return False
+    saved = dict(TEARDOWNS)
+    try:
+        return {
+            "stock abort after UnInit out accepted": stock_teardown(_TD + _ABORT, 134, True) == "stock-double-free:abort",
+            "stock SIGSEGV in free <- MEM_Free accepted": stock_teardown(_TD + _SEGV, 0, True) == "stock-double-free:crash",
+            "stock hang after the second destroy accepted": stock_teardown(_TD, None, True) == "stock-double-free:hang",
+            "fault before destroy fails": fails(_SEGV + _TD, 0, True),
+            "fault with a libwaa frame fails": fails(_TD + _SEGV.replace("libjcicommon.so+0xcc1c (MEM_Free)",
+                                                                         "libwaa-jciaapa.so+0x1234 (?)"), 0, True),
+            "hang before retirement fails": fails(_TD, None, False),
+            "SIGABRT delivered to a shim thread after the glibc report accepted": stock_teardown(
+                _TD + _ABORT.replace("libpthread.so.0+0xb5ec (pthread_cond_wait)", "libwaa-jciaapa.so+0x99 (?)"),
+                134, True) == "stock-double-free:abort",
+            "fault after destroy, before UnInit out fails": fails(
+                _TD.replace("LOG 6 UnInit: ANDROIDAUTO", _SEGV + "LOG 6 UnInit: ANDROIDAUTO"), 0, True),
+            "fault without the second destroy fails": fails(_TD.split("PEER stock-double-free")[0] + _SEGV, 0, True),
+            "unclassified clean-looking exit fails": fails(_TD, 1, True),
+        }
+    finally:
+        TEARDOWNS.update(saved)
+
+
 class StockRaceOverlap(Exception):
     """A credited stock race overlapped a timing measurement of our own code: that instance is
     'not measured (stock race)' and the measurement is repeated once (both logs kept)."""
@@ -574,17 +677,9 @@ def shutdown(r, ok, label, port=None):
     stop.set()
     t.join()
     text = r.text("blm")[mark:]
-    destroyed = re.search(r"aap_destroy_session returns 0", text)
-    # The stock post-destroy abort (free(0xa5a5a5a5) under MALLOC_PERTURB_) raises SIGABRT, which qemu
-    # can deliver to any thread, including the shim's control thread: crash lines that follow that
-    # glibc report are the stock abort's. A shim fault is a crash before it, or any other glibc report.
-    g = re.search(r"glibc detected", text)
-    stock_abort = g and g.start() > destroyed.start() and re.search(
-        r"glibc detected \*\*\* \S+: free\(\): invalid pointer: 0xa5a5a5a5", text[g.start():g.start() + 200])
-    own = text[:g.start()] if stock_abort else text
-    if re.search(r"PEER crash (pc|lr)=\S+ \S*libwaa", own, re.M) or (g and not stock_abort):
-        raise Fail_(r, f"shutdown {label}: fault in the shim or before destroy\n{text[-3000:]}")
-    aborted = "glibc detected" in text
+    # What our code must guarantee at the stop is asserted first; the teardown result is classified
+    # last (stock_teardown), never instead of these checks.
+    aborted = re.search(r"^PEER crash signal|glibc detected", text, re.M) is not None
     if label != "absent":
         st = dict(kv.split("=", 1) for kv in (r.rig.tmp / "waa/state").read_text().split())
         if st.get("ready") != "0" or st.get("retired") != "1" or st.get("why") != "retired":
@@ -600,12 +695,12 @@ def shutdown(r, ok, label, port=None):
     while r.blm.poll() is None and time.monotonic() < deadline:
         time.sleep(0.05)
     text = r.text("blm")[mark:]
-    if "blm_host exit" in text and r.blm.returncode == 0 and "glibc detected" not in text:
-        how = "clean exit 0"
-    elif "glibc detected" in text:
-        how = "then a stock UnInit abort after destroy (BLM defect, also without the shim)"
-    else:
-        how = "then a stock UnInit hang after destroy (BLM defect, also without the shim)"
+    try:
+        res = stock_teardown(text, r.blm.poll(), None if label == "absent" else True)
+    except TeardownFault as e:
+        raise Fail_(r, f"shutdown {label}: {e}\n{text[-3000:]}")
+    how = "clean exit 0" if res == "clean" else \
+        f"then the stock conn_poll double free ({res.split(':')[1]}; positively identified, also without the shim)"
     t0 = re.search(r"ServiceTerm: Terminating AAPA Service  @(\d+)", text)
     d = re.search(r"aap_destroy_session returns 0  @(\d+)", text)
     label = f"{label} (ServiceTerm -> destroy {int(d.group(1)) - int(t0.group(1))} ms)" if t0 and d else label

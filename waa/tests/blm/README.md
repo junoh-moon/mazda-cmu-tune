@@ -117,7 +117,16 @@ window (L5 ping budget, the cold-listen stop timing, L6 stop/ping bounds), that 
 keeping both logs; a second overlap fails. The shim's 2 s status deadline is measured in `unit_shim.c`
 (no libdbus), so no race can overlap it. `--mutations` adds checker controls for the classifier and a
 live control: `hang-worker 40000` blocks the BLM worker on a mutex for 40 s, which must fail without
-an extension. Experiment-only environment (never set by the gate):
+an extension. Teardown classification (shared with the joined gate: `chain.stock_teardown`): a stop that ends in
+a clean exit passes; a fault or hang passes only as the stock conn_poll double free, identified
+positively: `ServiceRun` destroys the D-Bus conn_poll through a local copy of the pointer and
+`Dbus::UnInit` destroys it again. The capture logs every `JCIDBUS_destroy_conn_poll` and reports a
+second destroy of the same pointer (`PEER stock-double-free ...`) before that free runs. Required
+order: `aap_destroy_session` returned, shim retired (if loaded), `HMIEventHandler UnInit out`, the
+second destroy, then the glibc abort / crash / hang; no crash record may name libwaa (except the
+SIGABRT that qemu delivers to an arbitrary thread after a glibc report). The stop guarantees of our
+code are asserted before this classification. Runs print `stock-teardown-double-free observed=N`.
+Experiment-only environment (never set by the gate):
 `WAA_EXP_DBUS_TIMEOUT`, `WAA_PEER_ONLOG`, `WAA_BT_PROVOKE`, `WAA_BT_PROVOKE_DISPATCH`,
 `WAA_BT_PROVOKE_AFTER_SEND`. Notes: `private/research/wireless-aa-20261118/stalls/NOTES.md`.
 

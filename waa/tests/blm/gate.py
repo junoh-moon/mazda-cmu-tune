@@ -371,9 +371,9 @@ def main():
         args.keep.mkdir(parents=True)
     if args.mutations:
         only = [x for x in os.environ.get("WAA_ONLY_MUTATIONS", "").split(",") if x]  # debugging aid
-        from chain import l5_selftest, race_selftest, RACES
+        from chain import l5_selftest, race_selftest, teardown_selftest, RACES
         failures = 0
-        for name, fn in {**l5_selftest(), **race_selftest()}.items():
+        for name, fn in {**l5_selftest(), **race_selftest(), **teardown_selftest()}.items():
             print(f"{'CAUGHT' if fn else 'MISSED'} checker {name}", flush=True)
             failures += not fn
         if not only or "hang" in only:
@@ -421,8 +421,9 @@ def main():
             if not rc_car:
                 print("PASS car profile: " + ", ".join(f"{l}x{EVIDENCE[l]}" for l in car_levels), flush=True)
             rc = rc or rc_car
-    from chain import RACES
+    from chain import RACES, teardown_summary
     print(f"stock-dbus-reply-race observed={len(RACES)} (worker stalled 25 s, recovered)", flush=True)
+    print(teardown_summary(), flush=True)
     if not rc:
         print("PASS all requested levels: " + stock_evidence, flush=True)
     return rc

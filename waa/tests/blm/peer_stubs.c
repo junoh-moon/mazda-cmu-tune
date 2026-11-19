@@ -97,6 +97,53 @@ static void *peer_thread(void *u)
 #ifdef WAA_BLOCKTRACE /* stall capture, opt-in: the gate builds it only with WAA_BLOCKTRACE=1 */
 #include "blocktrace.h"
 #endif
+#ifdef WAA_BLOCKTRACE
+/* Positive identification of the stock teardown double free (stalls/NOTES.md): ServiceRun destroys the
+ * D-Bus conn_poll through a local copy of Dbus's pointer, then Dbus::UnInit destroys the same object
+ * again. Every destroy is logged, and a pointer this process already destroyed is reported BEFORE the
+ * second free runs (that free may abort, fault or hang). Pass-through otherwise. */
+static void *cp_destroyed[8];
+static long cp_destroyed_ms[8];
+static unsigned cp_n;
+EXPORT void *JCIDBUS_create_conn_poll(void)
+{
+    static void *(*real)(void);
+    if (!real) {
+        void *h = dlopen("libjcidbus.so", RTLD_NOW | RTLD_NOLOAD);
+        real = h ? (void *(*)(void))dlsym(h, "JCIDBUS_create_conn_poll") : 0;
+    }
+    void *p = real ? real() : 0;
+    for (unsigned k = 0; p && k < cp_n && k < 8; k++)
+        if (cp_destroyed[k] == p) cp_destroyed[k] = 0; /* a new object at a recycled address */
+    return p;
+}
+EXPORT int JCIDBUS_destroy_conn_poll(void **pp)
+{
+    static int (*real)(void **);
+    if (!real) {
+        void *h = dlopen("libjcidbus.so", RTLD_NOW | RTLD_NOLOAD);
+        real = h ? (int (*)(void **))dlsym(h, "JCIDBUS_destroy_conn_poll") : 0;
+    }
+    void *p = pp ? *pp : 0;
+    Dl_info i;
+    void *ra = __builtin_return_address(0);
+    unsigned long off = dladdr(ra, &i) && i.dli_fbase ? (unsigned long)ra - (unsigned long)i.dli_fbase : 0;
+    const char *lib = i.dli_fname && strrchr(i.dli_fname, '/') ? strrchr(i.dli_fname, '/') + 1 : "?";
+    long t = now_ms();
+    int again = -1;
+    for (unsigned k = 0; p && k < cp_n && k < 8; k++)
+        if (cp_destroyed[k] == p) again = (int)k;
+    if (again >= 0)
+        printf("PEER stock-double-free JCIDBUS_destroy_conn_poll ptr=%p again from %s+%#lx (first @%ld)  @%ld\n",
+               p, lib, off, cp_destroyed_ms[again], t);
+    else {
+        printf("PEER conn_poll destroy ptr=%p from %s+%#lx  @%ld\n", p, lib, off, t);
+        if (p && cp_n < 8) { cp_destroyed[cp_n] = p; cp_destroyed_ms[cp_n] = t; cp_n++; }
+    }
+    fflush(stdout);
+    return real ? real(pp) : 0;
+}
+#endif
 
 /* ---- service manager, and the L5 worker probe --------------------------------------------
  * ServiceRun loops: JCIDBUS_conn_poll(<=1 s) -> dispatch -> post a ping job -> SM_SVC_IsRunning.

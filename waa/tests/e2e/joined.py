@@ -21,6 +21,7 @@ sys.path[:0] = [str(TESTS / name) for name in ("blm", "wpp")] + [str(WAA / "ap/t
 # normal entry-point import ordering so 'gate' denotes the receiver helpers.
 blm = runpy.run_path(str(TESTS / "blm/gate.py"))
 import chain
+import gateprofile  # adv1 A9: stock or car profile (WAA_PROFILE), phone model
 import fake_phone as wpp
 import peer
 from fixture_pki import create_pki
@@ -33,14 +34,20 @@ def require(condition, message):
         raise AssertionError(message)
 
 
-def wait_for(fn, label, seconds=10):
-    until = time.monotonic() + seconds
-    while time.monotonic() < until:
-        result = fn()
-        if result:
-            return result
-        time.sleep(0.025)
-    raise AssertionError("timeout waiting for " + label)
+def wait_for(fn, label, seconds=10, r=None):
+    """With the trial r: at the deadline, one extension if a stock D-Bus reply race was credited
+    (chain.Run.race_extension); never a retry, anything else fails."""
+    until, extended = time.monotonic() + seconds, False
+    while True:
+        while time.monotonic() < until:
+            result = fn()
+            if result:
+                return result
+            time.sleep(0.025)
+        extra = 0 if extended or r is None else r.race_extension(label)
+        if not extra:
+            raise AssertionError("timeout waiting for " + label)
+        extended, until = True, time.monotonic() + extra
 
 
 def terminate(proc):
@@ -135,7 +142,7 @@ class Trial(chain.Run):
         (self.radio / "proc/123/stat").write_text("123 (bds) S 1 " + "0 " * 17 + str(start) + " 0\n")
 
     def stock(self, args, pin_failed=False):
-        create_pki(self.rig.tmp, args.stock / "etc/aap_system_attributes_UCP.xml")
+        create_pki(self.rig.tmp, gateprofile.attributes_xml(args.stock))
         binds = [(self.rig.tmp / "fixture.xml", "/etc/aap_system_attributes_UCP.xml")]
         if pin_failed:
             altered = self.rig.root / "libaap_interface.so"
@@ -149,7 +156,7 @@ class Trial(chain.Run):
                        if (p := self.private / name).exists())
 
     def logged(self, pattern, offset=0, seconds=10):
-        return wait_for(lambda: re.search(pattern, self.logs_only()[offset:], re.M), pattern, seconds)
+        return wait_for(lambda: re.search(pattern, self.logs_only()[offset:], re.M), pattern, seconds, self)
 
     def start_daemon(self):
         self.daemon = self.launch(self.daemon_cmd, env=self.env)
@@ -284,15 +291,53 @@ class Actor(wpp.AppPhone):
         phone.video_setup(1)
         r.wait("blm", "ReceiveVideoSinkSetup: Receive VideoSinkSetup callback", 10, self.bm)
         phone.open_channel(9)
-        phone.bt_pairing_request(9, chain.PHONE_MAC)
-        r.wait("blm", "RequestBTPairing: Requesting BTPairing", 10, self.bm)
-        require(r.dbus(r.hmi_bus, "BTPairingResult", "boolean:true").returncode == 0, "BCA pairing answer")
-        r.wait("blm", "ActivateAapSession: Notify BT Connection Complete", 10, self.bm)
+        activation(r, phone, self.bm)
         dial = int(self.dials[0] * 1000)
         print(f"QEMU dial_to_start_write_ms={self.offer_budget} "
               f"dial_to_observed_accept_ms={accepted - dial} "
               f"accept_bracket_ms={connect_begin - dial}..{version_received - dial}", flush=True)
         return drop
+
+
+FALLBACK_WAIT_S = 20  # the daemon's activation fallback (adv1 B11) must arrive within this
+
+
+def activation(r, phone, mark):
+    """adv1 A8/B11. The phone sends the in-session pairing request (GAL 1.5) or skips it (GAL 1.6, bonded
+    car: the car profile). BTPairingResult calls are counted at the BLM (`AAPA_BTPairingResult_svc: called`):
+    with a request, only BCA (stand-in: this gate) answers and the daemon must not add its fallback;
+    without one, the gate never answers and only the daemon's fallback may activate the session."""
+    calls = lambda: len(re.findall(r"AAPA_BTPairingResult_svc: called", r.text("blm")[mark:]))
+    st = r.state()
+    require(st.get("state") == "active" and st.get("activated") == "0" and st.get("pairreq") == "0",
+            f"before the pairing step: {st}")
+    if phone.bt_pairing_request(9, chain.PHONE_MAC):
+        r.wait("blm", "RequestBTPairing: Requesting BTPairing", 10, mark)
+        r.wait_state(lambda s: s.get("pairreq") == "1", "pairreq=1", 5)
+        require(r.dbus(r.hmi_bus, "BTPairingResult", "boolean:true").returncode == 0, "BCA pairing answer")
+        r.wait("blm", "ActivateAapSession: Notify BT Connection Complete", 10, mark)
+        r.wait_state(lambda s: s.get("activated") == "1" and s.get("pairreq") == "1", "activated=1 pairreq=1", 5)
+        time.sleep(1)
+        require(calls() == 1, f"the daemon sent its activation fallback although the phone's pairing request "
+                              f"was answered ({calls()} BTPairingResult calls)")
+        print(f"ACTIVATION {gateprofile.name()} GAL 1.{gateprofile.HU['minor']}: pairing request -> BCA answer -> "
+              "activated=1 pairreq=1, no daemon fallback", flush=True)
+        return
+    deadline = time.monotonic() + FALLBACK_WAIT_S
+    while time.monotonic() < deadline and not calls():
+        time.sleep(0.1)
+    if not calls():
+        st = r.state()
+        raise AssertionError(
+            f"MISSING DAEMON FALLBACK (adv1 B11): {gateprofile.name()} profile, GAL 1.{gateprofile.HU['minor']}: "
+            f"the phone skipped the pairing request, the session is connected (state={st.get('state')}, "
+            f"activated={st.get('activated')}, pairreq={st.get('pairreq')}) and no BTPairingResult(true) "
+            f"reached jciAAPA within {FALLBACK_WAIT_S} s; the gate does not send it")
+    r.wait("blm", "ActivateAapSession: Notify BT Connection Complete", 10, mark)
+    r.wait_state(lambda s: s.get("activated") == "1" and s.get("pairreq") == "0", "activated=1 pairreq=0", 5)
+    require(calls() == 1, f"the daemon's fallback was sent {calls()} times")
+    print(f"ACTIVATION {gateprofile.name()} GAL 1.{gateprofile.HU['minor']}: no pairing request -> daemon "
+          "fallback BTPairingResult(true) -> activated=1 pairreq=0", flush=True)
 
 
 def exercise(r, args, product, scenario):
@@ -358,8 +403,10 @@ def exercise(r, args, product, scenario):
                 "USB stored before wireless cleanup")
         r.peer("usb-aa-detach")
         chain.ping_ack(r)
-        wait_for(lambda: len(re.findall(r"^PEER ping done=", r.text("blm"), re.M)) >= 20, "20 pings")
+        wait_for(lambda: len(re.findall(r"^PEER ping done=", r.text("blm"), re.M)) >= 20, "20 pings", r=r)
         healthy, stats = chain.l5_check(r.text("blm"))
+        if not healthy:  # a credited stock race inside the window: not measured, the scenario repeats
+            chain.race_overlap(r, r.text("blm"), f"{scenario} L5")
         require(healthy, stats)
         actor.quiet(0.5)
         print("L5", stats)
@@ -368,7 +415,7 @@ def exercise(r, args, product, scenario):
         r.logged("offers_stopped reason=bds-restarted", actor.dm)
         r.logged("finish reason=quiesce", actor.dm)
         r.logged("bt_fail_marker=present", actor.dm)
-        wait_for(lambda: not (r.radio / "ap/ready").exists(), "AP release")
+        wait_for(lambda: not (r.radio / "ap/ready").exists(), "AP release", r=r)
         require("reason=bds-restarted" in (r.private / "bt-fail").read_text(), "bt-fail latch")
         actor.quiet(0.3)
     if scenario.startswith("E6"):
@@ -413,18 +460,15 @@ def exercise(r, args, product, scenario):
         try:
             rc = r.blm.wait(8)  # includes blm_host's 3 s linger after ServiceTerm returns
         except subprocess.TimeoutExpired:
-            rc = None
-        log = r.text("blm")[mark:]
-        pre, tail = log.split("aap_destroy_session returns 0", 1)
-        require("PEER crash" not in pre and "glibc detected" not in pre, "fault before destroy")
-        require(not re.search(r"^PEER crash .*libwaa", tail, re.M), "fault in shim after destroy")
-        if rc == 0 and "ServiceTerm -> 0" in tail and "blm_host exit" in tail:
-            stock = "clean"
-        elif rc is None and "HMIEventHandler UnInit out" in tail and "ServiceTerm ->" not in tail:
-            stock = "post-destroy-UnInit-timeout"
+            extra = r.race_extension("BLM exit after ServiceTerm")
+            try:
+                rc = r.blm.wait(extra) if extra else None
+            except subprocess.TimeoutExpired:
+                rc = None
+        if rc is None:
+            # Our guarantee first: a process that has not exited still holds a live, retired control
+            # thread (a fresh reply), so a shim hang cannot hide behind a stock UnInit hang.
             (r.report / f"{scenario}-threads.txt").write_text(chain.host_threads(r.blm.pid))
-            # The daemon exited. A fresh reply distinguishes a live, retired
-            # control thread from a shim hang hidden by the post-destroy log.
             fd = os.open(r.rig.tmp / "waa/ctl", os.O_WRONLY | os.O_NONBLOCK)
             try:
                 require(os.write(fd, b"status\n") == 7, "incomplete retirement probe")
@@ -433,11 +477,12 @@ def exercise(r, args, product, scenario):
             r.wait_state(lambda s: s["gen"] == final["gen"] and s["retired"] == "1"
                          and s["ready"] == "0" and s["last_cmd"] == "status"
                          and int(s["cmd_seq"]) == int(final["cmd_seq"]) + 1,
-                         "status from the live retired shim", 2)
-        elif rc is not None and "glibc detected" in tail and "HMIEventHandler UnInit out" in tail:
-            stock = "post-destroy-allocator-abort"
-        else:
-            raise AssertionError(f"unclassified ServiceTerm result rc={rc}: {tail[-1800:]}")
+                         "status from the live retired shim", 2, measure=True)
+        log = r.text("blm")[mark:]
+        try:  # the retirement above (final) was observed before any teardown fault could follow it
+            stock = chain.stock_teardown(log, rc, True)
+        except chain.TeardownFault as exc:
+            raise AssertionError(f"{exc} rc={rc}: {log[-1800:]}")
         print(f"BLM {scenario} stock={stock}", flush=True)
 
 
@@ -482,34 +527,50 @@ def main():
                      ("E1", "wrong-port", "StartRequest port 5289"),
                      ("E3", "missing-hold", "missing complete empty hold")]
         normal = build_product(args, work, None)
+        for name, passed in chain.teardown_selftest().items():  # teardown classifier controls
+            if args.negative_controls:
+                print(f"{'CAUGHT' if passed else 'MISSED'} checker {name}", flush=True)
+            require(passed, "teardown classifier control missed: " + name)
         for scenario, fault, expected in cases:
             name = fault or scenario
             product = build_product(args, work, fault) if fault in ("missing-hold", "wrong-port") else normal
-            print("==", name, flush=True)
-            r = Trial(args, work, b, shim, report, blm["Rig"], blm["preload"], product_env,
-                      blm["Fail"], name)
-            r.fault = fault
             started = time.monotonic()
-            def deadline(signum, frame):
-                raise TimeoutError(name + " exceeded 115 seconds")
-            signal.signal(signal.SIGALRM, deadline)
-            with r.stack:
-                signal.alarm(115)
+            for attempt in (name, name + "-repeat"):
                 try:
-                    exercise(r, args, product, scenario)
-                except (AssertionError, wpp.Fail) as exc:
-                    if expected != str(exc):
-                        raise
-                    print(f"CONTROL {fault} rejected: {exc}", flush=True)
-                else:
-                    require(not fault, "control survived: " + name)
-                finally:
-                    signal.alarm(0)
-                    if hasattr(r, "daemon"):
-                        terminate(r.daemon)
-                    if hasattr(r, "private"):
-                        (report / f"{name}-daemon.log").write_text(r.logs_only())
+                    run_case(args, work, b, shim, report, product, scenario, fault, expected, attempt)
+                    break
+                except chain.StockRaceOverlap as exc:
+                    if attempt != name:
+                        raise AssertionError(f"{exc} (again in the repeat: the measurement could not be taken)")
+                    print(f"NOT-MEASURED {exc}; repeating {name} once as {name}-repeat (both logs kept)", flush=True)
             print(f"PASS {name} elapsed_s={time.monotonic() - started:.1f}", flush=True)
+        print(f"stock-dbus-reply-race observed={len(chain.RACES)} (worker stalled 25 s, recovered)", flush=True)
+        print(chain.teardown_summary(), flush=True)
+
+
+def run_case(args, work, b, shim, report, product, scenario, fault, expected, name):
+    print("==", name, flush=True)
+    r = Trial(args, work, b, shim, report, blm["Rig"], blm["preload"], product_env, blm["Fail"], name)
+    r.fault = fault
+    def deadline(signum, frame):
+        raise TimeoutError(name + " exceeded 175 seconds")
+    signal.signal(signal.SIGALRM, deadline)
+    with r.stack:
+        signal.alarm(175)  # 115 s of scenario plus one 30 s stock-race extension and its 6 s grace
+        try:
+            exercise(r, args, product, scenario)
+        except (AssertionError, wpp.Fail) as exc:
+            if expected != str(exc):
+                raise
+            print(f"CONTROL {fault} rejected: {exc}", flush=True)
+        else:
+            require(not fault, "control survived: " + name)
+        finally:
+            signal.alarm(0)
+            if hasattr(r, "daemon"):
+                terminate(r.daemon)
+            if hasattr(r, "private"):
+                (report / f"{name}-daemon.log").write_text(r.logs_only())
 
 
 if __name__ == "__main__":

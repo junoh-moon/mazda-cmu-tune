@@ -611,9 +611,10 @@ def level3_activation(r, ok, phone, mark):
         raise Fail(f"L3d ({gateprofile.name()} profile, GAL 1.{gateprofile.HU['minor']}): the phone skipped the "
                    f"pairing request; the session is connected (state=active) and never activated after "
                    f"{ACTIVATION_WAIT_S} s: no projection (activated=0 pairreq=0)")
-    # WAITING FOR THE DAEMON (adv1 B11): until the daemon's fallback exists, the gate sends what it will send
-    print("WAITING-FOR-DAEMON B11: the gate stands in for the daemon's activation fallback "
-          "(BTPairingResult(true) on the HMI bus)", flush=True)
+    # This gate runs no daemon: it sends the fallback itself to prove the shim side (pairreq/activated).
+    # The daemon's own fallback (adv1 B11: window, Handsfree check, once) is covered by the joined gate.
+    print("FALLBACK sent by this gate (no daemon here; the daemon's fallback is covered by the joined gate's "
+          "car profile)", flush=True)
     rep = r.dbus(r.hmi_bus, "BTPairingResult", "boolean:true")
     if rep.returncode:
         raise Fail(f"L3d fallback: BTPairingResult call failed: {rep.stderr}")
@@ -621,7 +622,8 @@ def level3_activation(r, ok, phone, mark):
     st = r.wait_state(lambda s: s.get("activated") == "1" and s.get("pairreq") == "0", "activated=1 pairreq=0", 5)
     ok("L3", f"d ({gateprofile.name()} profile, GAL 1.{gateprofile.HU['minor']}): the phone skipped the pairing "
        f"request; connected and unactivated for {ACTIVATION_WAIT_S} s (activated=0 pairreq=0); fallback "
-       "BTPairingResult(true) [sent by the gate, WAITING FOR DAEMON B11] -> ActivateAapSession -> activated=1")
+       "BTPairingResult(true) [sent by this gate; the daemon's is covered by the joined gate] -> ActivateAapSession "
+       "-> activated=1")
 
 
 def shutdown(r, ok, label, port=None):

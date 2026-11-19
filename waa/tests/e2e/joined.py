@@ -10,6 +10,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import tty
 import time
 
@@ -93,9 +94,22 @@ class Trial(chain.Run):
         self.buses = {}
         self.hmi_bus = self.start_bus("hmi")
         self.svc_bus = self.start_bus("service")
-        self.bca = self.launch([product / "fake_bca", self.hmi_bus], stdin=subprocess.PIPE,
+        # BCA stand-in (bca_fixture.py): like fake_bca, plus the device handle in QueryConnectStatus, which
+        # the daemon's activation fallback (adv1 B11) checks for the phone's connected Handsfree peer
+        self.bca = self.launch(["/usr/bin/python3", HERE / "bca_fixture.py", self.hmi_bus], stdin=subprocess.PIPE,
                                stdout=subprocess.PIPE, text=True)
         require(self.bca.stdout.readline().startswith("ready "), "BCA name acquisition")
+        self.bca_queries = []  # (svc, CLOCK_MONOTONIC ms)
+
+        def bca_reader():
+            for line in self.bca.stdout:
+                m = re.match(r"query (\d+) @(\d+)", line)
+                if m:
+                    self.bca_queries.append((int(m.group(1)), int(m.group(2))))
+        threading.Thread(target=bca_reader, daemon=True).start()
+        # the phone's Handsfree link (stock profile 1) is up with the offered device 7, as on the car
+        self.bca.stdin.write("state 1 3 7 0 -\n")
+        self.bca.stdin.flush()
         self.radio = self.rig.root / "radio"
         self.radio.mkdir()
         env = radio_fixture(self.radio)
@@ -274,8 +288,9 @@ class Actor(wpp.AppPhone):
         require(auth == b"\x08\x00", "AuthComplete failed")
         peer.discovery(sock, tls, incoming, outgoing)
         r.wait_state(lambda s: s["state"] == "active", "receiver active")
-        r.logged(r"starting_to_active_ms=\d+", self.dm)
-        r.logged(r"resources transport=wireless sample=active load=[\d.]+,", self.dm)
+        # the daemon's connected evidence; activation (and its `resources ... sample=active`) follows the
+        # pairing step (adv1 B11: receiver CONNECTED is not activation)
+        connected = int(r.logged(r"^(\d+) tcp_accepted source=active starting_to_active_ms=\d+", self.dm)[1])
         phone = Phone(sock, tls, incoming, outgoing)
         def drop():
             phone.stop = True
@@ -291,7 +306,7 @@ class Actor(wpp.AppPhone):
         phone.video_setup(1)
         r.wait("blm", "ReceiveVideoSinkSetup: Receive VideoSinkSetup callback", 10, self.bm)
         phone.open_channel(9)
-        activation(r, phone, self.bm)
+        activation(r, phone, self.bm, self.dm, connected)
         dial = int(self.dials[0] * 1000)
         print(f"QEMU dial_to_start_write_ms={self.offer_budget} "
               f"dial_to_observed_accept_ms={accepted - dial} "
@@ -302,12 +317,18 @@ class Actor(wpp.AppPhone):
 FALLBACK_WAIT_S = 20  # the daemon's activation fallback (adv1 B11) must arrive within this
 
 
-def activation(r, phone, mark):
+FALLBACK_WINDOW_MS = 5000  # the daemon's activation window after CONNECTED (codex22 B11)
+
+
+def activation(r, phone, mark, dm, connected):
     """adv1 A8/B11. The phone sends the in-session pairing request (GAL 1.5) or skips it (GAL 1.6, bonded
-    car: the car profile). BTPairingResult calls are counted at the BLM (`AAPA_BTPairingResult_svc: called`):
-    with a request, only BCA (stand-in: this gate) answers and the daemon must not add its fallback;
-    without one, the gate never answers and only the daemon's fallback may activate the session."""
+    car: the car profile). BTPairingResult calls are counted at the BLM (`AAPA_BTPairingResult_svc: called`).
+    With a request only BCA (stand-in: this gate) answers and the daemon must not send its fallback; without
+    one the gate never answers, and the daemon's fallback must come no earlier than its 5 s window, after
+    its Handsfree-peer query, exactly once. Either way activation must be seen on both sides: the shim's
+    activated=1 and the daemon's projection_activated row followed by its `resources ... sample=active`."""
     calls = lambda: len(re.findall(r"AAPA_BTPairingResult_svc: called", r.text("blm")[mark:]))
+    daemon = lambda: r.logs_only()[dm:]
     st = r.state()
     require(st.get("state") == "active" and st.get("activated") == "0" and st.get("pairreq") == "0",
             f"before the pairing step: {st}")
@@ -317,27 +338,41 @@ def activation(r, phone, mark):
         require(r.dbus(r.hmi_bus, "BTPairingResult", "boolean:true").returncode == 0, "BCA pairing answer")
         r.wait("blm", "ActivateAapSession: Notify BT Connection Complete", 10, mark)
         r.wait_state(lambda s: s.get("activated") == "1" and s.get("pairreq") == "1", "activated=1 pairreq=1", 5)
+        act = r.logged(r"^(\d+) projection_activated connected_ms=(\d+)", dm)
+        r.logged(r"resources transport=wireless sample=active load=[\d.]+,", int(act.start()) + dm)
         time.sleep(1)
-        require(calls() == 1, f"the daemon sent its activation fallback although the phone's pairing request "
-                              f"was answered ({calls()} BTPairingResult calls)")
+        require(calls() == 1 and "activation_fallback" not in daemon(),
+                f"the daemon sent its activation fallback although the phone's pairing request was answered "
+                f"({calls()} BTPairingResult calls)")
         print(f"ACTIVATION {gateprofile.name()} GAL 1.{gateprofile.HU['minor']}: pairing request -> BCA answer -> "
-              "activated=1 pairreq=1, no daemon fallback", flush=True)
+              f"activated=1 pairreq=1, projection_activated connected_ms={act[2]}, no daemon fallback", flush=True)
         return
-    deadline = time.monotonic() + FALLBACK_WAIT_S
-    while time.monotonic() < deadline and not calls():
+    fb = re.search(r"^(\d+) activation_fallback (sent=1|skipped=\S+) connected_ms=(\d+)", daemon(), re.M)
+    deadline = time.monotonic() + FALLBACK_WINDOW_MS / 1000 + 15
+    while not fb and time.monotonic() < deadline:
         time.sleep(0.1)
-    if not calls():
+        fb = re.search(r"^(\d+) activation_fallback (sent=1|skipped=\S+) connected_ms=(\d+)", daemon(), re.M)
+    if not fb or fb[2] != "sent=1":
         st = r.state()
         raise AssertionError(
             f"MISSING DAEMON FALLBACK (adv1 B11): {gateprofile.name()} profile, GAL 1.{gateprofile.HU['minor']}: "
             f"the phone skipped the pairing request, the session is connected (state={st.get('state')}, "
-            f"activated={st.get('activated')}, pairreq={st.get('pairreq')}) and no BTPairingResult(true) "
-            f"reached jciAAPA within {FALLBACK_WAIT_S} s; the gate does not send it")
+            f"activated={st.get('activated')}, pairreq={st.get('pairreq')}); daemon: "
+            f"{fb[0] if fb else 'no activation_fallback row'}; the gate does not send BTPairingResult")
+    sent_at, sent_ms = int(fb[1]), int(fb[3])
+    hf = [t for svc, t in r.bca_queries if svc == 1 and connected + FALLBACK_WINDOW_MS <= t <= sent_at]
+    require(sent_ms >= FALLBACK_WINDOW_MS and hf, f"fallback too early or without the Handsfree check: "
+            f"connected_ms={sent_ms}, Handsfree queries {r.bca_queries}, connected @{connected}, sent @{sent_at}")
     r.wait("blm", "ActivateAapSession: Notify BT Connection Complete", 10, mark)
     r.wait_state(lambda s: s.get("activated") == "1" and s.get("pairreq") == "0", "activated=1 pairreq=0", 5)
-    require(calls() == 1, f"the daemon's fallback was sent {calls()} times")
-    print(f"ACTIVATION {gateprofile.name()} GAL 1.{gateprofile.HU['minor']}: no pairing request -> daemon "
-          "fallback BTPairingResult(true) -> activated=1 pairreq=0", flush=True)
+    act = r.logged(r"^(\d+) projection_activated connected_ms=(\d+)", dm)
+    r.logged(r"resources transport=wireless sample=active load=[\d.]+,", int(act.start()) + dm)
+    time.sleep(1)
+    require(calls() == 1 and daemon().count("activation_fallback") == 1,
+            f"the daemon's fallback reached jciAAPA {calls()} times")
+    print(f"ACTIVATION {gateprofile.name()} GAL 1.{gateprofile.HU['minor']}: no pairing request -> Handsfree "
+          f"check @{hf[0] - connected} ms -> daemon fallback connected_ms={sent_ms} -> projection_activated "
+          f"connected_ms={act[2]} (activated=1 pairreq=0)", flush=True)
 
 
 def exercise(r, args, product, scenario):
@@ -368,7 +403,14 @@ def exercise(r, args, product, scenario):
         return
     if scenario == "E5b":
         actor.credentials()
-        r.logged("finish reason=tcp-timeout failures=1 stopped=0", actor.dm, 68)
+        end = int(r.logged(r"^(\d+) finish reason=tcp-timeout failures=1 stopped=0", actor.dm, 68)[1])
+        # codex22 B3: a successful ConnectStatus (type 6, value 0) ends provisioning and starts the 32 s
+        # socket-only deadline (TCP_CONNECT_MS); the overall no-accept bound is 68 s from the StartRequest
+        joined = int(r.logged(r"^(\d+) wpp=PHONE_STATUS type=6 value=0", actor.dm)[1])
+        offered = int(r.logged(r"^(\d+) wpp=START_SENT", actor.dm)[1])
+        require(32000 <= end - joined <= 33500 and end - offered <= 68500,
+                f"no-accept deadline: {end - joined} ms after ConnectStatus, {end - offered} ms after the offer")
+        print(f"E5b tcp-timeout {end - joined} ms after ConnectStatus 0 (socket-only deadline 32000 ms)", flush=True)
         actor.quiet(0.2)
         require("tcp_accepted" not in r.logs_only() and "wpp=CREDENTIALS_SENT" in r.logs_only(),
                 "missing no-TCP evidence")
@@ -503,6 +545,11 @@ def main():
     parser.add_argument("--output", type=Path)
     parser.add_argument("--negative-controls", action="store_true")
     args = parser.parse_args()
+    if gateprofile.car() and gateprofile.missing():
+        print(f"FAIL car profile inputs missing in WAA_CAR_PROFILE={os.environ.get('WAA_CAR_PROFILE', '')}: "
+              f"{gateprofile.missing()} (WAA_PROFILE=stock runs the stock profile only)", file=sys.stderr)
+        raise SystemExit(1)
+    print(f"profile {gateprofile.name()}", flush=True)
     # A live kernel-assigned UDP port gives concurrent runs distinct /24
     # gateways, including across checkouts. Stock receives its usual TCP port.
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as lease, tempfile.TemporaryDirectory(prefix="waa-e2e-") as tmp:
@@ -518,7 +565,7 @@ def main():
                 raise SystemExit(77)
         print(f"receiver endpoint {args.ap_ip}:5288 pid={os.getpid()}", flush=True)
         work = Path(tmp)
-        report = args.output or work
+        report = args.output / gateprofile.name() if args.output else work  # one directory per profile
         report.mkdir(exist_ok=True, parents=True)
         b, shim = blm["build"](args, work)
         cases = [(name, None, None) for name in args.scenarios]

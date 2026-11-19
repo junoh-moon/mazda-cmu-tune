@@ -88,8 +88,10 @@ calls or the injected interleaving, 1/2/4 by single-observation checks on every 
   the in-session Bluetooth pairing request). Private inputs: `$WAA_CAR_PROFILE` (default
   `<main>/private/car-profile`); `WAA_PROFILES=stock` runs the stock profile only.
   L3 d checks `pairreq`/`activated` (A8). In the car profile the session is connected and not activated
-  until the fallback `BTPairingResult(true)` is sent; until the daemon sends it (adv1 B11) the gate sends it
-  and prints `WAITING-FOR-DAEMON B11`; `WAA_HARNESS_FALLBACK=0` shows the failure.
+  until the fallback `BTPairingResult(true)` is sent. This gate runs no daemon, so it sends the fallback
+  itself (`FALLBACK sent by this gate`) to prove the shim side; the daemon's fallback (adv1 B11: 5 s window,
+  Handsfree-peer check, once) is covered by the joined gate's car profile. `WAA_HARNESS_FALLBACK=0` shows the
+  failure without any fallback.
 - **Chain `collide`** (L4, `collide.py`): fable-a's reproductions of the shim's receiver request next to the
   BLM worker's own requests (listen + USB AA attach with a frozen receiver, the reverse order, 12 offsets on a
   healthy receiver) and the cost of the request on the worker with a receiver that does not answer.

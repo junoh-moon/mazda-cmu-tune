@@ -1,0 +1,79 @@
+"""Stand-in for the stock BCA on the joined gate's private HMI bus (com.jci.bca, /com/jci/bca).
+
+Same stdin/stdout protocol as aa-dr/tests/collector/fake_bca.c, which the joined gate used before, plus
+the device handle in QueryConnectStatus replies: the daemon's activation fallback (adv1 B11) requires the
+stock Handsfree service (profile 1) to report the offered phone's btDeviceId, and fake_bca always answers 0.
+stdin, one command per line:
+  state <svc> <connStatus> <btDeviceId> <status> <path|->   QueryConnectStatus(svc) reply
+  signal <svc> <connStatus> <btDeviceId> <status> <path|->  ConnectionStatusResp signal
+stdout: "ready <unique-name>", then "query <svc> @<CLOCK_MONOTONIC ms>" per method call.
+Usage: /usr/bin/python3 bca_fixture.py <bus-address>"""
+import os
+import sys
+import time
+
+import dbus
+import dbus.service
+from dbus.mainloop.glib import DBusGMainLoop
+from gi.repository import GLib
+
+DBusGMainLoop(set_as_default=True)
+bus = dbus.bus.BusConnection(sys.argv[1])
+BCA = "com.jci.bca"
+replies = {}
+
+
+def path_bytes(path):
+    """A C char[] with its NUL, as the stock BCA sends it (fake_bca does the same)."""
+    return dbus.Array([dbus.Byte(b) for b in (path.encode() + b"\0" if path else b"")], signature="y")
+
+
+class Bca(dbus.service.Object):
+    @dbus.service.method(BCA, in_signature="u", out_signature="(iiii(ay))")
+    def QueryConnectStatus(self, svc):
+        print(f"query {int(svc)} @{time.monotonic_ns() // 1000000}", flush=True)
+        cs, dev, st, path = replies.get(int(svc), (0, 0, 0, ""))
+        return (dbus.Int32(svc), dbus.Int32(cs), dbus.Int32(dev), dbus.Int32(st), (path_bytes(path),))
+
+    @dbus.service.signal(BCA, signature="uuuu(ay)")
+    def ConnectionStatusResp(self, svc, cs, dev, st, path):
+        pass
+
+
+def command(line):
+    op, svc, cs, dev, st, path = line.split()
+    path = "" if path == "-" else path
+    if op == "state":
+        replies[int(svc)] = (int(cs), int(dev), int(st), path)
+    elif op == "signal":
+        obj.ConnectionStatusResp(dbus.UInt32(int(svc)), dbus.UInt32(int(cs)), dbus.UInt32(int(dev)),
+                                 dbus.UInt32(int(st)), (path_bytes(path),))
+
+
+pending = bytearray()
+
+
+def readable(source, condition):
+    chunk = os.read(sys.stdin.fileno(), 4096)
+    if not chunk:
+        loop.quit()
+        return False
+    pending.extend(chunk)
+    while b"\n" in pending:
+        cut = pending.index(b"\n")
+        line = pending[:cut].decode().strip()
+        del pending[:cut + 1]
+        if line == "quit":
+            loop.quit()
+            return False
+        if line:
+            command(line)
+    return True
+
+
+name = dbus.service.BusName(BCA, bus)
+obj = Bca(bus, "/com/jci/bca")
+print(f"ready {bus.get_unique_name()}", flush=True)
+GLib.io_add_watch(sys.stdin.fileno(), GLib.IO_IN | GLib.IO_HUP, readable)
+loop = GLib.MainLoop()
+loop.run()

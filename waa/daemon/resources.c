@@ -6,7 +6,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/resource.h>
 #include <unistd.h>
+#include "../shim/sha256.h"
 
 /* The CMU has two cores; bound output on
    development hosts. Linux's aggregate row still includes every online CPU. */
@@ -37,13 +39,14 @@ static FILE *proc_file(const char *name)
     return fopen(path, "r");
 }
 
-/* Validate each of the three kernel kB fields separately. */
+/* Validate each kernel kB field separately. Shmem is tmpfs and shared memory,
+   inside Cached but not reclaimable: a filling /tmp is not free (opus-a F2). */
 long available_kib(void)
 {
     FILE *fp = proc_file("meminfo");
     if (!fp)
         return -1;
-    long free_kib = -1, buffers = -1, cached = -1, value;
+    long free_kib = -1, buffers = -1, cached = -1, shmem = 0, value;
     char line[128], key[32], unit[8];
     while (fgets(line, sizeof line, fp)) {
         if (sscanf(line, "%31s %ld %7s", key, &value, unit) != 3 || strcmp(unit, "kB"))
@@ -54,12 +57,14 @@ long available_kib(void)
             buffers = value;
         else if (!strcmp(key, "Cached:"))
             cached = value;
+        else if (!strcmp(key, "Shmem:"))
+            shmem = value; /* 3.0 kernels report it; absent means none counted */
     }
     fclose(fp);
-    if (free_kib < 0 || buffers < 0 || cached < 0 || free_kib > LONG_MAX - buffers ||
-        free_kib + buffers > LONG_MAX - cached)
+    if (free_kib < 0 || buffers < 0 || cached < 0 || shmem < 0 || shmem > cached ||
+        free_kib > LONG_MAX - buffers || free_kib + buffers > LONG_MAX - cached)
         return -1;
-    return free_kib + buffers + cached;
+    return free_kib + buffers + cached - shmem;
 }
 
 static void host_sample(const char *transport, const char *point, struct snapshot *snap)
@@ -245,14 +250,24 @@ static void task_sample(const char *transport, struct snapshot *snap)
             continue;
         comm++;
         *end = 0;
+        static char self[32];
+        if (!*self) {
+            char me[1024];
+            ssize_t n = readlink("/proc/self/exe", me, sizeof me - 1);
+            me[n > 0 ? n : 0] = 0;
+            snprintf(self, sizeof self, "%.15s", strrchr(me, '/') ? strrchr(me, '/') + 1 : me);
+        }
         if (pid == getpid())
             comm = "waa-daemon";
+        else if (*self && !strcmp(comm, self))
+            comm = "waa-guard"; /* the AP guard runs this executable */
         else if (!strcmp(comm, "L_jciAAPA") || !strcmp(comm, "sm_svclauncher") || !strcmp(comm, "jciAAPA")) {
             if (!aapa_launcher(pid))
                 continue;
             comm = "jciAAPA";
         }
-        if (pid == getpid() || !strcmp(comm, "jciAAPA") || !strcmp(comm, "aap_service") || !strcmp(comm, "hostapd"))
+        if (pid == getpid() || !strcmp(comm, "jciAAPA") || !strcmp(comm, "aap_service") ||
+            !strcmp(comm, "hostapd") || !strcmp(comm, "udhcpd") || !strcmp(comm, "waa-guard"))
             task_memory(transport, comm, pid);
         else if (!strstr(comm, "wl12") && !strstr(comm, "sdio") && strncmp(comm, "ksoftirqd/", 10))
             continue;
@@ -313,4 +328,36 @@ void resource_sample(const char *transport, enum sample_point point)
             }
         }
     *start = now;
+}
+
+/* One-off samples (first AP ready, exit): host and per-process memory only,
+   never a delta baseline for a session. */
+void resource_point(const char *label)
+{
+    struct snapshot once = { .time = wpp_now_ms() };
+    host_sample("ap", label, &once);
+    task_sample("ap", &once);
+}
+
+/* The executable's own digest prefix identifies the exact build installed. */
+const char *build_id(void)
+{
+    static char id[13];
+    char digest[65];
+    if (!*id)
+        snprintf(id, sizeof id, "%.12s", waa_sha256_file("/proc/self/exe", digest) ? digest : "unknown");
+    return id;
+}
+
+/* Clock anchor, the inherited stack limit (init_cmu sets 128 KiB) and whether
+   PATH was set: once per daemon start (adv1 C4/C10). */
+void startup_rows(void)
+{
+    char clock[128];
+    clock_row(clock, sizeof clock);
+    note("%s", clock);
+    struct rlimit stack;
+    long kib = getrlimit(RLIMIT_STACK, &stack) ? -2
+               : stack.rlim_cur == RLIM_INFINITY ? -1 : (long)(stack.rlim_cur / 1024);
+    note("limits stack_kib=%ld path=%s", kib, getenv("PATH") ? "set" : "unset");
 }

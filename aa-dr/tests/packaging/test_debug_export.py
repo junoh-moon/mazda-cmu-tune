@@ -192,7 +192,11 @@ class DebugExportTests(unittest.TestCase):
         running = self.root / 'var/log/running_log'
         running.mkdir(parents=True)
         (running / 'boot.log').write_bytes(b'x' * (256 * 1024) + b'last failure\n')
+        # adv1 C3: the live segment (syslog-ng rotates at 512 KiB) is taken whole.
+        live = b'first line of the live segment\n' + b'y' * (500 * 1024) + b'just before SAVE LOGS\n'
+        (running / 'log').write_bytes(live)
         with self.archive(self.run_export()) as tar:
+            self.assertEqual(tar.extractfile(self.member(tar, 'oem-logs/running/log.txt')).read(), live)
             report = tar.extractfile(self.member(tar, 'collection.txt')).read().decode()
             self.assertIn('tmp/redirlogs/stdout.metadata=fifo', report)
             self.assertFalse(any(m.name.endswith('redirlogs/stdout.txt') for m in tar))

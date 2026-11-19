@@ -1,5 +1,9 @@
 # POSIX sh, sourced by ap.sh. The caller holds the session lock when writing.
 export LC_ALL=C
+# Stock ash has a built-in search path but exports none: helpers started by
+# "busybox timeout" (iw, iptables, hostapd_cli) need /usr/sbin (adv1 fable-b F4).
+PATH=${PATH:+$PATH:}/sbin:/usr/sbin:/bin:/usr/bin
+export PATH
 umask 077
 # The first address in the fixed /24 is the gateway. Keep the original
 # address in the session journal so a later down can restore the right rules.

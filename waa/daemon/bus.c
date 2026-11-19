@@ -82,6 +82,24 @@ int bca_owner(DBusConnection *c, char owner[256])
     return owner[0] != 0;
 }
 
+/* Every service's status, change-only: "never dialed", "dial failed" and
+   "phone not on Bluetooth at all" must look different (opus-b F3). */
+static void status_row(const dbus_uint32_t v[4], int query)
+{
+    static struct { dbus_uint32_t v[4]; } seen[24];
+    static unsigned used;
+    unsigned i;
+    for (i = 0; i < used && seen[i].v[0] != v[0]; i++) {}
+    if (i < used && !memcmp(seen[i].v, v, sizeof seen[i].v))
+        return;
+    if (i == used && used < sizeof seen / sizeof *seen)
+        used++;
+    if (i < used)
+        memcpy(seen[i].v, v, sizeof seen[i].v);
+    note("bca service=%u status=%u device=%u result=%u source=%s", (unsigned)v[0], (unsigned)v[1],
+         (unsigned)v[2], (unsigned)v[3], query ? "query" : "signal");
+}
+
 /* The validated signature fixes the iterator types, including the terminalPath struct. */
 static int decode(DBusMessage *m, int query, struct bca_event *e)
 {
@@ -98,6 +116,7 @@ static int decode(DBusMessage *m, int query, struct bca_event *e)
         dbus_message_iter_get_basic(&it, &v[i]);
         dbus_message_iter_next(&it);
     }
+    status_row(v, query);
     if (v[0] != WAA_SERVICE_ID)
         return 0;
     dbus_message_iter_recurse(&it, &st);

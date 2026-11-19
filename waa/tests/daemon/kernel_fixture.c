@@ -5,6 +5,7 @@
 #include <arpa/inet.h>
 #include <limits.h>
 #include <linux/if.h>
+#include <linux/netfilter/xt_tcpudp.h>
 #include <linux/netfilter_ipv4/ip_tables.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -75,16 +76,39 @@ int __wrap_getsockopt(int fd, int level, int opt, void *out, socklen_t *len)
     (void)len;
 #endif
     static unsigned counter;
+    /* A stock-like chain entry whose counters change on every read, then the
+       receiver rule as lib.sh adds it; its packet count is 3 once "syn" exists. */
+    /* XT_ALIGN is missing from the ARM toolchain's 2.6-era headers; both ABIs align to 8. */
+#define FIX_ALIGN(n) (((n) + 7u) & ~7u)
+    enum { MATCH = FIX_ALIGN(sizeof(struct xt_entry_match) + sizeof(struct xt_tcp)),
+           RULE = sizeof(struct ipt_entry) + MATCH + FIX_ALIGN(sizeof(struct xt_standard_target)) };
     if (level != IPPROTO_IP)
         return -1;
     if (opt == IPT_SO_GET_INFO) {
-        ((struct ipt_getinfo *)out)->size = sizeof(struct ipt_entry);
+        ((struct ipt_getinfo *)out)->size = sizeof(struct ipt_entry) + RULE;
     } else if (opt == IPT_SO_GET_ENTRIES) {
         struct ipt_entry *e = ((struct ipt_get_entries *)out)->entrytable;
-        e->next_offset = sizeof *e;
+        e->next_offset = e->target_offset = sizeof *e;
         e->counters.pcnt = ++counter;
         if (!access("changed", F_OK))
             e->ip.proto = 6;
+        struct ipt_entry *r = (void *)((char *)e + sizeof *e);
+        const char *ip = getenv("WAA_AP_IP");
+        r->ip.dst.s_addr = inet_addr(ip ? ip : "192.168.53.1");
+        r->ip.dmsk.s_addr = 0xffffffff;
+        r->ip.proto = IPPROTO_TCP;
+        strcpy(r->ip.iniface, "wlan0");
+        r->target_offset = sizeof *r + MATCH;
+        r->next_offset = RULE;
+        r->counters.pcnt = access("syn", F_OK) ? 0 : 3;
+        struct xt_entry_match *m = (void *)r->elems;
+        m->u.user.match_size = MATCH;
+        strcpy(m->u.user.name, "tcp");
+        struct xt_tcp *t = (void *)m->data;
+        t->spts[1] = 0xffff;
+        t->dpts[0] = t->dpts[1] = 5288;
+        struct xt_entry_target *target = (void *)((char *)r + r->target_offset);
+        target->u.user.target_size = FIX_ALIGN(sizeof(struct xt_standard_target));
     } else
         return -1;
     return 0;
@@ -92,5 +116,5 @@ int __wrap_getsockopt(int fd, int level, int opt, void *out, socklen_t *len)
 
 FILE *__wrap_fopen(const char *path, const char *mode)
 {
-    return __real_fopen(!strcmp(path, "/proc/net/udp") ? "udp" : path, mode);
+    return __real_fopen(!strcmp(path, "/proc/net/udp") ? "udp" : !strcmp(path, "/proc/net/arp") ? "arp" : path, mode);
 }

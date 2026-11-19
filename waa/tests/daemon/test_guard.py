@@ -2,11 +2,33 @@
 
 import os
 from pathlib import Path
+import signal
 import socket
 import subprocess
 import sys
 import time
 import tempfile
+
+
+class Hostapd:
+    """Like the stock hostapd 2.6 build: nothing on stdout, an OK to ATTACH and
+    AP-STA-* events only on the attached control socket."""
+
+    def __init__(self, sock):
+        self.sock, self.monitors = sock, []
+
+    def recv(self):
+        while True:
+            msg, peer = self.sock.recvfrom(64)
+            if msg == b"ATTACH":
+                self.monitors.append(peer)
+                self.sock.sendto(b"OK\n", peer)
+                continue
+            return msg, peer
+
+    def event(self, text):
+        for peer in self.monitors:
+            self.sock.sendto(b"<3>" + text.encode(), peer)
 
 for change, reason in [
     ("changed", "filter table changed"),
@@ -37,26 +59,27 @@ for change, reason in [
                 cwd=d,
                 stderr=subprocess.PIPE,
             ) as p:
+                ap = Hostapd(ap)
                 try:
                     for sample in range(4):
-                        buf, peer = ap.recvfrom(32)
+                        buf, peer = ap.recv()
                         assert buf == b"STATUS"
                         if sample == 1:
                             continue  # one STATUS datagram is lost
                         (d / "unknown").unlink(missing_ok=True)
-                        ap.sendto(
+                        ap.sock.sendto(
                             f"num_sta[0]={0 if sample == 3 else sample}\nstate=ENABLED\nfreq=2437\nbssid[0]=02:10:20:30:40:50\n".encode(),
                             peer,
                         )
                     (d / change).touch()
                     if change == "changed":
                         # The edit can race the current sample; answer a subsequent STATUS if needed.
-                        ap.settimeout(0.2)
+                        ap.sock.settimeout(0.2)
                         deadline = time.monotonic() + 6
                         while p.poll() is None and time.monotonic() < deadline:
                             try:
-                                _, peer = ap.recvfrom(32)
-                                ap.sendto(
+                                _, peer = ap.recv()
+                                ap.sock.sendto(
                                     b"state=ENABLED\nfreq=2437\nbssid[0]=02:10:20:30:40:50\n",
                                     peer,
                                 )
@@ -100,14 +123,15 @@ for lose_replies in (False, True):
                 cwd=d,
                 stderr=subprocess.PIPE,
             ) as p:
+                ap = Hostapd(ap)
                 try:
                     peers = set()
                     for _ in range(3 if lose_replies else 1):
-                        msg, peer = ap.recvfrom(32)
+                        msg, peer = ap.recv()
                         assert msg == b"STATUS" and peer not in peers
                         peers.add(peer)
                         if not lose_replies:
-                            ap.sendto(b"state=DISABLED\n", peer)
+                            ap.sock.sendto(b"state=DISABLED\n", peer)
                     _, err = p.communicate(timeout=2)
                     reason = (
                         b"hostapd unknown limit" if lose_replies else b"hostapd STATUS"
@@ -117,3 +141,102 @@ for lose_replies in (False, True):
                     if p.poll() is None:
                         p.kill()
 print("PASS native guard consecutive unknown limit and definite mismatch")
+
+
+def guard(root, **kw):
+    return subprocess.Popen(
+        [sys.argv[1], "--ap-guard", root, ":1.22", "02:10:20:30:40:50", "2437", str(os.getpid())],
+        cwd=root, stderr=subprocess.PIPE, **kw)
+
+
+STATUS = b"num_sta[0]=1\nstate=ENABLED\nfreq=2437\nbssid[0]=02:10:20:30:40:50\n"
+PHONE = "6a:11:22:33:44:55"
+
+# adv1 C2: station events from the attached control socket (rate-limited, no
+# MAC), the first AP-subnet neighbour, and the receiver rule's packet count.
+with tempfile.TemporaryDirectory(prefix="waa-g-") as root:
+    d = Path(root)
+    (d / "control").mkdir()
+    (d / "session").touch()
+    with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as sock, socket.socket(
+        socket.AF_INET, socket.SOCK_DGRAM
+    ) as dhcp:
+        inode = os.fstat(dhcp.fileno()).st_ino
+        (d / "udp").write_text(f"0: 00000000:0043 0 07 0 0 0 0 0 {inode}\n")
+        sock.bind(str(d / "control/wlan0"))
+        sock.settimeout(6)
+        ap = Hostapd(sock)
+        (d / "dhcp.log").write_text("".join(f"udhcpd: sending OFFER of 192.168.53.{100 + i % 6}\n"
+                                            for i in range(4000)) + "newest dhcp line\n")
+        dhcp_size = (d / "dhcp.log").stat().st_size
+        with guard(root) as p:
+            try:
+                _, peer = ap.recv()
+                assert ap.monitors, "no ATTACH before the first STATUS"
+                ap.sock.sendto(STATUS, peer)
+                ap.event("AP-STA-POSSIBLE-PSK-MISMATCH " + PHONE)
+                ap.event("AP-STA-CONNECTED " + PHONE)
+                for i in range(12):
+                    ap.event("AP-STA-DISCONNECTED " + PHONE)
+                ap.event("AP-STA-CONNECTED 02:99:88:77:66:55")
+                (d / "arp").write_text(
+                    "IP address       HW type     Flags       HW address            Mask     Device\n"
+                    f"10.0.0.7         0x1         0x2         {PHONE}     *        eth0\n"
+                    f"192.168.53.100   0x1         0x2         {PHONE}     *        wlan0\n")
+                (d / "syn").touch()
+                _, peer = ap.recv()
+                ap.sock.sendto(STATUS, peer)
+                _, peer = ap.recv()
+                ap.sock.sendto(STATUS, peer)
+                (d / "stop").touch()
+                _, err = p.communicate(timeout=8)
+                capped = (d / "dhcp.log").read_text()
+            finally:
+                if p.poll() is None:
+                    p.kill()
+    text = err.decode()
+    assert p.returncode == 0, text
+    assert "sta event=psk-mismatch sta=1 suppressed=0" in text, text
+    assert "sta event=connected sta=1 suppressed=0" in text, text
+    assert text.count("sta event=") == 8, text  # burst bound
+    assert "sta_summary connected=2 disconnected=12 psk_mismatch=1 rejected=0 ap_disabled=0 suppressed=7 stations=2 events=attached" in text, text
+    assert "arp_first ip=192.168.53.100 flags=0x2" in text and text.count("arp_first") == 1, text
+    assert "receiver_rule packets=3 at=first-nonzero" in text, text
+    assert "receiver_rule packets=3 at=release" in text, text
+    assert PHONE not in text and "6a:11" not in text, text
+    # adv1 C5: the child's log on the RAM disk is capped in place.
+    assert capped.startswith(f"waa-ap: discarded_bytes={dhcp_size - len(capped) + len(capped.splitlines()[0]) + 1}\n"), capped[:80]
+    assert capped.endswith("newest dhcp line\n") and len(capped) <= 16 * 1024 + 64, len(capped)
+    assert "child_log_capped file=dhcp.log discarded_bytes=" in text, text
+print("PASS native guard: attached hostapd events without MACs, ARP first neighbour, receiver rule counter")
+
+# adv1 C2/B6: the guard stops by itself when its owner's pipe has no reader,
+# with SIGPIPE ignored as the daemon passes it on.
+with tempfile.TemporaryDirectory(prefix="waa-g-") as root:
+    d = Path(root)
+    (d / "control").mkdir()
+    (d / "session").touch()
+    with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as sock, socket.socket(
+        socket.AF_INET, socket.SOCK_DGRAM
+    ) as dhcp:
+        inode = os.fstat(dhcp.fileno()).st_ino
+        (d / "udp").write_text(f"0: 00000000:0043 0 07 0 0 0 0 0 {inode}\n")
+        sock.bind(str(d / "control/wlan0"))
+        sock.settimeout(6)
+        ap = Hostapd(sock)
+        with guard(root, preexec_fn=lambda: signal.signal(signal.SIGPIPE, signal.SIG_IGN)) as p:
+            try:
+                _, peer = ap.recv()
+                ap.sock.sendto(STATUS, peer)
+                _, peer = ap.recv()  # first loop sample: the guard is running
+                ap.sock.sendto(STATUS, peer)
+                time.sleep(0.3)
+                p.stderr.close()
+                p.wait(timeout=3)
+            finally:
+                if p.poll() is None:
+                    p.kill()
+                    p.wait()
+                    raise AssertionError("guard kept running without its owner")
+        assert p.returncode == 1, p.returncode
+print("PASS native guard stops when its owner is gone")

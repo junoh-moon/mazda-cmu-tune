@@ -111,6 +111,10 @@ static int command(const char *action, int timeout, char *output, size_t cap)
     }
     output[used] = 0;
     close(f[0]);
+    /* opus-b F9: a slow or failed helper call is visible (it blocks the loop). */
+    long long ms = (long long)(wpp_now_ms() - (end - timeout));
+    if (rc || ms > 1000)
+        note("ap_cmd action=%s ms=%lld rc=%d", action, ms, rc);
     return rc;
 }
 

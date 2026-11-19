@@ -46,6 +46,8 @@ with tempfile.TemporaryDirectory(prefix="waa-ash-") as tmp:
                 "INPUT -i wlan0 -s 192.168.53.0/24 -d 192.168.53.1 -p tcp --dport 5288 -m state --state NEW -j ACCEPT",
             ]
             assert "wpa_passphrase= key $with spaces\n" in (d / "ap/hostapd.conf").read_text()
+            # adv1 C6 (opus-a F7): no child keeps the credentials on fd 0.
+            assert (d / "hostapd-stdin").read_text() == "/dev/null", (d / "hostapd-stdin").read_text()
         finally:
             r = call("down")
             assert r.returncode == 0, r
@@ -70,17 +72,42 @@ with tempfile.TemporaryDirectory(prefix="waa-ash-") as tmp:
     assert r.returncode == 17 and "session resources released" in r.stderr, r
     assert not (d / "address").exists() and not (d / "rules").read_text()
     del env["WAA_GUARD"]
+    # Advance only the shell's one-second sleeps through its bounded boot grace.
+    (d / "bin/sleep").symlink_to("/bin/true")
+    # adv1 C8/C10: an adapter that stays unavailable is retried for the whole
+    # grace, then refused once with the raw reply and the radio's state.
     (d / "result").write_text("-9997")
     r = up()
     assert r.returncode == 1 and r.stderr.count("adapter unavailable") == 1, r
-    (d / "var/start_wifi_ready").unlink()
-    (d / "var/start_network_ready").unlink()
-    # Advance only the shell's one-second sleeps through its bounded boot grace.
-    (d / "bin/sleep").symlink_to("/bin/true")
+    assert "after 60 s" in r.stderr and "int32 -9997 int32 0" in r.stderr, r
+    assert "iw dev wlan0 info rc=0: Interface wlan0 type managed" in r.stderr and "waa-ap: uptime " in r.stderr, r
+    (d / "result").write_text("0")
+    # The BLM still starting: no owner, a failed call, -9997, a reply after the
+    # 2 s bound, then idle. The worker reaches ready instead of refusing.
+    (d / "bin/sleep").unlink()
+    (d / "owner-script").write_text("absent\n")
+    (d / "blm-script").write_text("fail\n-9997 0\nslow\n0 0\n")
+    env["WAA_GUARD"] = str(guard)
+    r = up()
+    assert r.returncode == 17 and "preflight" not in r.stderr, r
+    assert not (d / "blm-script").read_text(), "BLM answers not all consumed"
+    # A definite owner of wlan0 is refused at once, with the evidence.
+    (d / "blm-script").write_text("0 1\n")
     before = (d / "calls").read_text()
     r = up()
-    assert r.returncode == 1 and r.stderr.count("restore still incomplete") == 1, r
-    assert before == (d / "calls").read_text()
+    assert r.returncode == 1 and "NMS is using wlan0" in r.stderr and "after 60 s" not in r.stderr, r
+    assert "preflight blm owner=:1.22 reply=method return int32 0 int32 1" in r.stderr, r
+    assert [l for l in (d / "calls").read_text()[len(before):].splitlines()
+            if l.startswith("dbus-send") and "WIFI_GetMode" in l].__len__() == 1
+    del env["WAA_GUARD"]
+    (d / "bin/sleep").symlink_to("/bin/true")
+    (d / "var/start_wifi_ready").unlink()
+    (d / "var/start_network_ready").unlink()
+    before = (d / "calls").read_text()
+    r = up()
+    assert r.returncode == 1 and r.stderr.count("restore incomplete, missing: start_network_ready start_wifi_ready after 60 s") == 1, r
+    assert "preflight missing: start_network_ready start_wifi_ready" in r.stderr, r
+    assert "dbus-send" not in (d / "calls").read_text()[len(before):]
 
     (d / "result").write_text("0")
     for marker in ("start_wifi_ready", "start_network_ready"):
@@ -93,5 +120,9 @@ with tempfile.TemporaryDirectory(prefix="waa-ash-") as tmp:
     (d / "fail-hostapd").touch()
     r = up()
     assert r.returncode and "memory" in r.stderr and "153599" in r.stderr, r
+    # adv1 C5: tmpfs pages (Shmem) are inside Cached but are not available.
+    (d / "meminfo").write_text("MemFree: 150000 kB\nBuffers: 0 kB\nCached: 10000 kB\nShmem: 8000 kB\n")
+    r = up()
+    assert r.returncode and "free_buf_cache_kib=152000" in r.stderr, r
     assert "ip addr add" not in (d / "calls").read_text()[len(before):]
 print("PASS stock ash up/status/down, private bus, owned rules, children and no-adapter refusals")

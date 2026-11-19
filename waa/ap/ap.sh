@@ -8,8 +8,13 @@ s=${WAA_AP_RUN:-$var/waa-ap}
 sys=${WAA_WLAN_SYS:-/sys/class/net/wlan0}
 net=${WAA_PROC_NET:-/proc/net}
 
-die() { error "$*"; exit 1; }
+# A failure path can name an evidence function to run before exiting.
+diag=
+die() { error "$*"; [ -z "$diag" ] || "$diag"; exit 1; }
 log() { printf 'waa-ap: %s\n' "$*" >&2; }
+# One row per command; the AP's SSID never reaches the log (iw shows it in AP mode).
+oneline() { awk '!/ssid/ {gsub(/[[:space:]]+/, " "); sub(/^ /, ""); sub(/ $/, "")
+    if ($0 != "") { printf "%s%s", sep, $0; sep = " " } }'; }
 uptime_s() { awk '{print $1}' /proc/uptime; }
 
 # Bound utilities that talk to a stock daemon, driver or packet filter. Other
@@ -30,20 +35,28 @@ blm_owner() {
     printf '%s\n' "$reply" | awk '$1=="string" && $2 ~ /^":[0-9]+[.][0-9]+"$/ {gsub(/"/,"",$2); print $2; found=1} END {exit !found}'
 }
 
-idle_mode() {
-    reply=$(service_call --dest=com.jci.blm_nms /com/jci/blm_nms \
-        com.jci.blm_nms.WIFI_GetMode int32:100) || { error 'BLM mode query failed'; return 2; }
-    modes=$(printf '%s\n' "$reply" | awk '$1=="int32" {print $2}')
+# Silent query: 0 idle, 1 NMS uses wlan0, 2 indeterminate ($why, raw $mode_reply).
+mode_query() {
+    mode_reply=$(service_call --dest=com.jci.blm_nms /com/jci/blm_nms \
+        com.jci.blm_nms.WIFI_GetMode int32:100) || { mode_reply="rc=$? ${mode_reply:-}"; why='BLM mode query failed'; return 2; }
+    modes=$(printf '%s\n' "$mode_reply" | awk '$1=="int32" {print $2}')
     case $modes in
         "-9997
-0") error 'wireless adapter unavailable (WIFI_GetMode -9997, 0)'; return 2;;
+0") why='wireless adapter unavailable (WIFI_GetMode -9997, 0)'; return 2;;
         "0
 0") return 0;;
         "0
 1"|"0
-2") error 'NMS is using wlan0'; return 1;;
-        *) error "indeterminate BLM mode (reply $modes)"; return 2;;
+2") why='NMS is using wlan0'; return 1;;
+        *) why="indeterminate BLM mode (reply $modes)"; return 2;;
     esac
+}
+
+idle_mode() {
+    mode_query && return 0
+    set -- "$?"
+    error "$why"
+    return "$1"
 }
 
 have_addr() {
@@ -73,13 +86,14 @@ dhcp_live() {
 
 facts() {
     bssid=unknown; actual_chan=unknown; freq=unknown; ip=unknown; dhcp=down
-    enabled=no
+    enabled=no; raw_state=none
     if identity hostapd; then
-        info=$(busybox timeout -t 2 -s KILL hostapd_cli -p "$s/control" -i wlan0 status) || info=
+        info=$(busybox timeout -t 2 -s KILL hostapd_cli -p "$s/control" -i wlan0 status); status_rc=$?
+        [ "$status_rc" = 0 ] || info=
         # Fields belong to the single BSS actually installed by hostapd.
         while IFS= read -r field; do
             case $field in
-                state=ENABLED) enabled=yes;;
+                state=*) raw_state=${field#*=}; [ "$raw_state" != ENABLED ] || enabled=yes;;
                 bssid\[0\]=*) bssid=${field#*=};;
                 channel=*) actual_chan=${field#*=};;
                 freq=*) freq=${field#*=};;
@@ -177,27 +191,63 @@ cleanup() {
 # VM R1/R3: 429 MiB observed wired minimum, 150 MiB admission floor.
 radio_memory() {
     admit_kib=153600
-    free_kib=; buffers=; cached=
+    free_kib=; buffers=; cached=; shmem=0
     while read -r field amount unit rest; do
         case $amount in ''|*[!0-9]*) continue;; esac
         [ "$unit" = kB ] || continue
-        case $field in MemFree:) free_kib=$amount;; Buffers:) buffers=$amount;; Cached:) cached=$amount;; esac
+        case $field in MemFree:) free_kib=$amount;; Buffers:) buffers=$amount;; Cached:) cached=$amount;;
+            Shmem:) shmem=$amount;; esac
     done < "${WAA_PROC:-/proc}/meminfo"
-    [ -n "$free_kib" ] && [ -n "$buffers" ] && [ -n "$cached" ] || die 'memory reading unavailable'
-    available=$((free_kib + buffers + cached))
+    [ -n "$free_kib" ] && [ -n "$buffers" ] && [ -n "$cached" ] && [ "$shmem" -le "$cached" ] ||
+        die 'memory reading unavailable'
+    # Shmem (tmpfs, our own logs included) sits inside Cached but cannot be reclaimed.
+    available=$((free_kib + buffers + cached - shmem))
     [ "$available" -ge "$admit_kib" ] || die "memory below AP floor free_buf_cache_kib=$available"
 }
 
+markers() {
+    missing=
+    for marker in "$var/start_network_ready" "$var/start_wifi_ready" "${WAA_BLM_BOOT:-/tmp/blmnms_bootjdg}"; do
+        [ -f "$marker" ] || missing="$missing ${marker##*/}"
+    done
+    [ -z "$missing" ]
+}
+
+# Failure path only (adv1 C10): which marker, the raw BLM reply, the radio, uptime.
+preflight_evidence() {
+    markers || log "preflight missing:$missing"
+    log "preflight blm owner=${owner:-none} reply=$(printf '%s\n' "${mode_reply:-none}" | oneline)"
+    radio_evidence
+}
+radio_evidence() {
+    info=$(iw dev wlan0 info 2>&1); rc=$?
+    log "iw dev wlan0 info rc=$rc: $(printf '%s\n' "$info" | oneline)"
+    log "uptime $(uptime_s)"
+}
+
+# The worker starts at ~25 s of uptime and the BLM reaches STARTED at 37-42 s
+# (adv1 fable-b F2): an indeterminate answer is retried inside the 60 s boot
+# grace; only "NMS is using wlan0" is a definite refusal.
 preflight() {
-    elapsed=0
-    while [ ! -f "$var/start_wifi_ready" ] || [ ! -f "$var/start_network_ready" ] || [ ! -f "${WAA_BLM_BOOT:-/tmp/blmnms_bootjdg}" ]; do
+    elapsed=0; owner=; mode_reply=; why=
+    diag=preflight_evidence
+    while :; do
         [ ! -f "$s/stop" ] || exit 0
-        [ "$elapsed" -lt 60 ] || die 'stock network or BLM restore still incomplete after 60 s'
+        if markers; then
+            if owner=$(blm_owner); then
+                mode_query; mode_rc=$?
+                [ "$mode_rc" != 0 ] || break
+                [ "$mode_rc" != 1 ] || die "$why"
+            else
+                owner=; why='cannot identify BLM owner'
+            fi
+        else
+            why="stock network or BLM restore incomplete, missing:$missing"
+        fi
+        [ "$elapsed" -lt 60 ] || die "$why after 60 s"
         sleep 1
         elapsed=$((elapsed+1))
     done
-    owner=$(blm_owner) || die 'cannot identify BLM owner'
-    idle_mode || exit 1
     if pidof hostapd wpa_supplicant udhcpd >/dev/null; then die 'an AP, station or DHCP daemon already owns networking'
     elif [ "$?" != 1 ]; then die 'cannot determine radio ownership'; fi
     flags=$(cat "$sys/flags") || die 'cannot read wlan0 flags'
@@ -213,15 +263,32 @@ preflight() {
     rules=$(iptables -S) || die 'cannot inspect stock firewall'
     printf '%s\n' "$rules" | has_line '-P INPUT DROP' || die 'expected stock INPUT policy'
     if printf '%s\n' "$rules" | grep -q wcp_packets; then die 'wireless CarPlay firewall active'; fi
+    # No ip6tables on this rootfs: stock start_wifi.sh disables IPv6 on wlan0
+    # except in TDE test mode, which would expose the anonymous D-Bus ports (opus-a F5).
+    v6=${WAA_PROC_SYS:-/proc/sys}/net/ipv6/conf/wlan0/disable_ipv6
+    if [ -e "$v6" ]; then
+        read -r v6_off < "$v6" || die 'cannot read wlan0 IPv6 state'
+        [ "$v6_off" = 1 ] || die 'IPv6 enabled on wlan0'
+    fi
+}
+
+# Failure path only (opus-b F6): why hostapd did not reach ENABLED.
+start_evidence() {
+    log "hostapd raw_state=${raw_state:-none} status_rc=${status_rc:-none}"
+    radio_evidence
+    dmesg 2>/dev/null | grep -E 'wl1271|wl12xx|wlcore|cfg80211|mac80211' | tail -n 5 |
+        while IFS= read -r line; do log "kernel $line"; done
 }
 
 start_child() {
     child=$1; shift
     # The child holds the session lock through journaling. Even if the parent
     # dies here, recovery sees a complete identity before it can obtain the lock.
+    # Appending lets the guard cap the file on the RAM disk in place (adv1 C5).
+    : > "$s/$child.log" || die "cannot create $child.log"
     sh -c 'p=$$; born=$(awk "{print \$22}" "/proc/$p/stat") || exit 1
         printf "%s %s\n" "$p" "$born" > "$1.tmp" && mv "$1.tmp" "$1" || exit 1
-        shift; exec 9>&-; exec "$@"' sh "$s/$child.child" "$@" 8>&- >"$s/$child.log" 2>&1 &
+        shift; exec 9>&-; exec "$@"' sh "$s/$child.child" "$@" 8>&- >>"$s/$child.log" 2>&1 &
     started_pid=$!
     case $child in hostapd) host_pid=$started_pid;; dhcp) dhcp_pid=$started_pid;; esac
     for attempt in 1 2 3; do
@@ -252,6 +319,8 @@ case $action in
         [ "$#" = 3 ] || die 'usage: ap.sh up CHANNEL PORT < two-line-credentials'
         channel=$2; port=$3
         IFS= read -r ssid && { IFS= read -r key || [ -n "$key" ]; } || die 'expected SSID and passphrase on stdin'
+        # The credentials file is stdin: no child may inherit it (opus-a F7).
+        exec 0</dev/null
         validate || exit 1;;
     down|status) [ "$#" = 1 ] || die 'unexpected arguments';;
     *) die 'usage: ap.sh up CHANNEL PORT | down | status';;
@@ -305,11 +374,13 @@ unset key
 flock -u 8 || die 'cannot release control lock'
 preflight
 [ ! -f "$s/stop" ] || exit 0
+diag=
 radio_memory
 cat "$sys/address" > "$s/station.mac" || die 'cannot record the station MAC'
 touch "$s/address.owned" && ip addr add "$ap_ip/24" dev wlan0 || die 'cannot assign AP IPv4'
 add_rules || exit 1
 log "starting radio at uptime $(uptime_s)"
+diag=start_evidence
 start_child hostapd hostapd "$s/hostapd.conf"
 start_child dhcp udhcpd -f "$s/dhcp.conf"
 attempt=0
@@ -323,6 +394,7 @@ while [ "$attempt" -lt 60 ]; do
 done
 [ "$(blm_owner)" = "$owner" ] && facts && idle_mode ||
     die "readiness failed: enabled=$enabled bssid=$bssid ip=$ip channel=$actual_chan freq=$freq dhcp=$dhcp (check firewall/NMS if all ready)"
+diag=
 born=$(awk '{print $22}' "/proc/$$/stat") || die 'cannot identify supervisor'
 printf '%s %s %s\n' "$owner" "$$" "$born" > "$s/ready.tmp" && mv "$s/ready.tmp" "$s/ready" || die 'cannot mark AP ready'
 log "ready at uptime $(uptime_s), bssid=$bssid ip=$ip channel=$actual_chan"

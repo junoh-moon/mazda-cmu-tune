@@ -34,6 +34,11 @@ static struct {
     unsigned device, freq;
     unsigned long cmd_seq, ended;
     int64_t seen, end_warn, first_deadline, arm_until, starting, next_lapse;
+    /* evidence (adv1 C4/C7): pre-offer input, credential rows, deferred snapshot */
+    unsigned long long pre_bytes;
+    unsigned creds_requested, creds_written, creds_queued;
+    int64_t next_deferred;
+    char deferred[80];
     const char *blocked, *shim_exit;
     char wait_reason[sizeof ((struct receiver *)0)->reply];
     char path[32], serial[64], ip[16], mac[18], ssid[33], key[64];
@@ -48,6 +53,34 @@ static void snapshot(const char *event)
     if (snapshot_save(d.record.boot, event, d.ssid, d.key))
         note("snapshot_write_failed errno=%d", errno);
     next_snapshot = wpp_now_ms() + SAMPLE_MS;
+    d.deferred[0] = 0;
+}
+
+/* Repetitive probe and pre-admission ends share one checkpoint, written at
+   most DEFER_MS later or at exit (codex-b #5); incidents stay immediate. */
+enum { DEFER_MS = 30000 };
+static void snapshot_soon(const char *event)
+{
+    if (!d.deferred[0])
+        d.next_deferred = wpp_now_ms() + DEFER_MS;
+    snprintf(d.deferred, sizeof d.deferred, "%s", event);
+}
+
+/* What the phone sent before the offer: parsed frames by type, raw bytes drained. */
+static const char *pre_offer(void)
+{
+    static char text[160];
+    const uint32_t *rx = d.offered_at ? d.prior_rx : d.hu.cnt.rx;
+    int n = snprintf(text, sizeof text, "pre_offer_bytes=%llu pre_offer_frames=", d.pre_bytes);
+    const char *sep = "";
+    for (unsigned i = 0; i < WPP_TYPE_COUNT && n < (int)sizeof text - 16; i++)
+        if (rx[i]) {
+            n += snprintf(text + n, sizeof text - n, "%s%u:%u", sep, i, (unsigned)rx[i]);
+            sep = ",";
+        }
+    if (!*sep)
+        snprintf(text + n, sizeof text - n, "none");
+    return text;
 }
 
 static int stop_requested(void)
@@ -234,18 +267,21 @@ static void finish(const char *reason, int failed)
         persist();
     }
     if (offered || !failed)
-        note("finish reason=%s failures=%u stopped=%u suppressed=%u signals=%u signal_seen=%u",
+        note("finish reason=%s failures=%u stopped=%u suppressed=%u signals=%u signal_seen=%u %s",
              reason, d.record.failures, d.record.stopped, d.suppressed, d.signals,
-             d.record.signal_seen);
+             d.record.signal_seen, pre_offer());
     else {
         d.lapses++;
         if (wpp_now_ms() >= d.next_lapse) {
-            note("lapse reason=%s attempts=%u", reason, d.lapses);
+            note("lapse reason=%s attempts=%u %s", reason, d.lapses, pre_offer());
             d.lapses = 0;
             d.next_lapse = wpp_now_ms() + 30000;
         }
     }
-    snapshot(reason);
+    if (offered && strcmp(reason, "probe"))
+        snapshot(reason);
+    else
+        snapshot_soon(reason);
     d.active = 0;
     if (d.hu.ap_ready) {
         wpp_hu_on_disconnect(&d.hu);
@@ -275,8 +311,8 @@ static void hangup(void)
 {
     if (d.pty >= 0) {
         if (d.held)
-            note("rfcomm_down held_link_ms=%lld offered=%d",
-                 (long long)(wpp_now_ms() - d.held), !!d.offered_at);
+            note("rfcomm_down held_link_ms=%lld offered=%d %s",
+                 (long long)(wpp_now_ms() - d.held), !!d.offered_at, pre_offer());
         close(d.pty);
     }
     d.pty = -1;
@@ -348,6 +384,8 @@ static void bca_status(const struct bca_event *e, int from_signal)
     d.active = d.peer_data = 0;
     d.starting = 0;
     d.event_rows = d.suppressed = 0;
+    d.pre_bytes = 0;
+    d.creds_requested = d.creds_written = d.creds_queued = 0;
     if (d.wired) {
         d.blocked = "wired-session";
         note("admission_wait reason=wired-session");
@@ -641,6 +679,8 @@ static void session_tick(int revents, int check_shim)
         char buf[4096];
         if ((d.phase == IDLE || !d.held) && (revents & POLLIN)) {
             ssize_t n = read(d.pty, buf, sizeof buf);
+            if (n > 0)
+                d.pre_bytes += (unsigned long long)n;
             if (!n || (n < 0 && errno != EAGAIN && errno != EINTR))
                 hangup();
         }
@@ -700,6 +740,21 @@ static void session_tick(int revents, int check_shim)
             d.peer_data = 1;
     if (d.hu.framer.have)
         d.peer_data = 1;
+    /* Request received and response fully on the PTY are separate facts
+       (codex-a #5): CREDENTIALS_SENT only means queued. */
+    const uint8_t *pending;
+    if (d.hu.cnt.rx[WPP_INFO_REQUEST] > d.creds_requested) {
+        d.creds_requested = d.hu.cnt.rx[WPP_INFO_REQUEST];
+        note("credential_request n=%u since_offer_ms=%lld", d.creds_requested,
+             (long long)(wpp_now_ms() - d.offered_at));
+    }
+    if (d.hu.cnt.tx[WPP_INFO_RESPONSE] > d.creds_queued)
+        d.creds_queued = d.hu.cnt.tx[WPP_INFO_RESPONSE];
+    if (d.creds_queued > d.creds_written && !wpp_hu_out_peek(&d.hu, &pending)) {
+        d.creds_written = d.creds_queued;
+        note("credential_written n=%u since_offer_ms=%lld", d.creds_written,
+             (long long)(wpp_now_ms() - d.offered_at));
+    }
     while (wpp_hu_poll_event(&d.hu, &ev)) {
         if (d.event_rows < 32 || (ev.type == WPP_EV_PHONE_STATUS && ev.value < 0)) {
             d.event_rows++;
@@ -925,8 +980,15 @@ static int run(void)
                         d.fatal = 1;
                     worker_started = 0;
                 }
-            } else if (ready)
+            } else if (ready) {
+                static int first_ready = 1;
+                if (first_ready) { /* idle AP cost and one durable checkpoint (opus-b F2/F10) */
+                    first_ready = 0;
+                    resource_point("ap-ready");
+                    snapshot("ap-ready");
+                }
                 ap_was_ready = 1;
+            }
         }
         if ((d.record.pid || d.record.stopped) && !bus && now >= next_bus) {
             bus = bus_open(setting("WAA_HMI_BUS", "unix:path=/tmp/dbus_hmi_socket"));
@@ -1010,6 +1072,10 @@ static int run(void)
             minute_sample("wireless", &d.next_wireless, &until);
         if (d.phase != IDLE && now >= next_snapshot)
             snapshot("live");
+        else if (d.deferred[0] && now >= d.next_deferred)
+            snapshot(d.deferred);
+        if (d.deferred[0] && d.next_deferred < until)
+            until = d.next_deferred;
         if (d.pty >= 0 && !d.held && !d.writing_hold && d.phase <= WRITE_START && !d.hu.ap_ready &&
             !d.start_started && d.seen + HOLD_AFTER_MS < until)
             until = d.seen + HOLD_AFTER_MS;
@@ -1152,8 +1218,9 @@ int main(int argc, char **argv)
         close(4);
         unsetenv("WAA_STARTUP_FD");
     }
-    note("startup boot=%s failures=%u stopped=%u signal_seen=%u", d.record.boot, d.record.failures,
-         d.record.stopped, d.record.signal_seen);
+    note("startup boot=%s failures=%u stopped=%u signal_seen=%u build=%s", d.record.boot,
+         d.record.failures, d.record.stopped, d.record.signal_seen, build_id());
+    startup_rows();
     if (stop_requested()) {
         struct receiver s;
         if (!shim_state(&s) && !s.retired && !s.stalled)
@@ -1189,6 +1256,7 @@ int main(int argc, char **argv)
         return 1;
     unlink(d.session);
     int rc = run();
+    resource_point("exit");
     note("exit reason=%s", d.shim_exit ? d.shim_exit : marker_stop ? "stop-marker" : stopping ? "sigterm"
                            : d.record.stopped ? "offers-stopped"
                                               : d.record.reason);

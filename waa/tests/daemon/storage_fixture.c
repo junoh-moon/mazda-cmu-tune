@@ -3,6 +3,7 @@
 #define _GNU_SOURCE
 #include "../../daemon/daemon.h"
 #include <signal.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
@@ -64,6 +65,10 @@ int main(int argc, char **argv)
             note("rfcomm source=signal device=7 status=0 redial_interval_ms=%d", i);
         }
         return 0;
+    }
+    if (!strcmp(argv[1], "credentials")) {
+        char ssid[33], key[64];
+        return credentials(ssid, key) ? 1 : printf("%s %s\n", ssid, key) < 0;
     }
     if (!strcmp(argv[1], "reclaim")) {
         reclaim_exported_log();

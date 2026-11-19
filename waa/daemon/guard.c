@@ -7,6 +7,7 @@
 #include <errno.h>
 #include <limits.h>
 #include <linux/if.h>
+#include <linux/netfilter/xt_tcpudp.h>
 #include <linux/netfilter_ipv4/ip_tables.h>
 #include <poll.h>
 #include <stdio.h>
@@ -17,6 +18,7 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
+#include <fcntl.h>
 #include <unistd.h>
 
 static int idle_owner(DBusConnection *bus, const char *owner)
@@ -49,6 +51,30 @@ static union {
     struct ipt_get_entries align;
     char bytes[sizeof(struct ipt_get_entries) + TABLE_CAP];
 } table;
+
+/* Packet count of the receiver rule ap.sh adds (lib.sh tcp_rule), read before
+   the counters are masked: "did a SYN reach 5288" without another fork. */
+static long long receiver_packets = -1;
+static in_addr_t receiver_ip;
+static int receiver_rule(const struct ipt_entry *e)
+{
+    if (e->ip.proto != IPPROTO_TCP || e->ip.dst.s_addr != receiver_ip ||
+        strcmp(e->ip.iniface, "wlan0") || e->target_offset > e->next_offset)
+        return 0;
+    for (size_t at = sizeof *e; at + sizeof(struct xt_entry_match) <= e->target_offset;) {
+        const struct xt_entry_match *m = (const void *)((const char *)e + at);
+        size_t size = m->u.match_size;
+        if (size < sizeof *m || size > e->target_offset - at)
+            return 0;
+        if (!strcmp(m->u.user.name, "tcp") && size >= sizeof *m + sizeof(struct xt_tcp)) {
+            const struct xt_tcp *t = (const void *)m->data;
+            return t->dpts[0] == RECEIVER_PORT && t->dpts[1] == RECEIVER_PORT;
+        }
+        at += size;
+    }
+    return 0;
+}
+
 static size_t filter_snapshot(int fd)
 {
     struct ipt_getinfo info;
@@ -66,14 +92,18 @@ static size_t filter_snapshot(int fd)
     if (getsockopt(fd, IPPROTO_IP, IPT_SO_GET_ENTRIES, t, &n))
         return 0;
     size_t pos = 0;
+    long long packets = -1;
     while (pos < info.size) {
         struct ipt_entry *e = (void *)((char *)t->entrytable + pos);
         if (info.size - pos < sizeof *e || e->next_offset < sizeof *e ||
             e->next_offset > info.size - pos)
             return 0;
+        if (receiver_rule(e))
+            packets = (packets < 0 ? 0 : packets) + (long long)e->counters.pcnt;
         memset(&e->counters, 0, sizeof e->counters);
         pos += e->next_offset;
     }
+    receiver_packets = packets;
     return n;
 }
 
@@ -175,28 +205,183 @@ static int lost(int result, unsigned *misses, unsigned limit, const char *name)
     return *misses >= limit;
 }
 
-/* Stop promptly on down; sample early only on a session marker transition. */
-static void guard_wait(int fd, int ms)
+/* hostapd 2.6 as built for the CMU has stdout logging compiled out and sends
+   AP-STA-* only to attached control-interface monitors (adv1 opus-b F1). A
+   second socket on the same private endpoint receives them; STATUS keeps its
+   own socket so a late event can never be read as a reply. */
+static int hostapd_events(const char *dir)
 {
+    int fd = hostapd_socket(dir);
+    char reply[16];
     struct pollfd p = {fd, POLLIN, 0};
-    int64_t until = wpp_now_ms() + ms;
-    while (ms > 0 && poll(&p, 1, ms) > 0) {
-        union {
-            struct inotify_event event;
-            char buf[2048];
-        } events;
-        ssize_t n = read(fd, events.buf, sizeof events.buf);
-        if (n <= 0)
+    if (fd < 0)
+        return -1;
+    if (send(fd, "ATTACH", 6, 0) != 6 || poll(&p, 1, 700) <= 0 ||
+        recv(fd, reply, sizeof reply, 0) != 3 || memcmp(reply, "OK\n", 3)) {
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+/* Phone Wi-Fi addresses are identifiers: rows carry a per-guard ordinal, never
+   the address. At most 8 rows in a burst, then one per 4 s; the count of
+   withheld events is carried by the next row and by the release summary. */
+static struct {
+    char mac[8][18];
+    unsigned macs, count[5], suppressed, tokens;
+    int64_t refill;
+} sta = {.tokens = 8};
+
+static void sta_event(char *msg)
+{
+    static const struct { const char *prefix, *name; } kinds[] = {
+        {"AP-STA-CONNECTED ", "connected"}, {"AP-STA-DISCONNECTED ", "disconnected"},
+        {"AP-STA-POSSIBLE-PSK-MISMATCH ", "psk-mismatch"}, {"AP-REJECTED-MAX-STA ", "rejected-max-sta"},
+        {"AP-DISABLED", "ap-disabled"}};
+    if (*msg == '<' && strchr(msg, '>'))
+        msg = strchr(msg, '>') + 1;
+    unsigned k;
+    for (k = 0; k < sizeof kinds / sizeof *kinds; k++)
+        if (!strncmp(msg, kinds[k].prefix, strlen(kinds[k].prefix)))
             break;
-        for (ssize_t i = 0; i < n;) {
-            struct inotify_event *e = (void *)(events.buf + i);
-            if ((e->mask & IN_Q_OVERFLOW) ||
-                (e->len && (!strcmp(e->name, "stop") || !strcmp(e->name, "session"))))
-                return;
-            i += sizeof *e + e->len;
+    if (k == sizeof kinds / sizeof *kinds)
+        return;
+    sta.count[k]++;
+    char mac[18] = "";
+    sscanf(msg + strlen(kinds[k].prefix), "%17[0-9a-fA-F:]", mac);
+    unsigned id = 0;
+    for (unsigned i = 0; *mac && i < sta.macs && !id; i++)
+        if (!strcasecmp(sta.mac[i], mac))
+            id = i + 1;
+    if (*mac && !id && sta.macs < 8) {
+        strcpy(sta.mac[sta.macs++], mac);
+        id = sta.macs;
+    }
+    int64_t now = wpp_now_ms();
+    if (!sta.refill)
+        sta.refill = now;
+    while (now - sta.refill >= 4000 && sta.tokens < 8) {
+        sta.tokens++;
+        sta.refill += 4000;
+    }
+    if (sta.tokens >= 8)
+        sta.refill = now;
+    if (!sta.tokens) {
+        sta.suppressed++;
+        return;
+    }
+    sta.tokens--;
+    fprintf(stderr, "waa-ap: sta event=%s sta=%u suppressed=%u\n", kinds[k].name, id, sta.suppressed);
+}
+
+static void read_events(int *ev)
+{
+    char buf[512];
+    for (;;) {
+        ssize_t n = recv(*ev, buf, sizeof buf - 1, 0);
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
+            return;
+        if (n <= 0) {
+            close(*ev); /* reattached on the next sample */
+            *ev = -1;
+            return;
+        }
+        buf[n] = 0;
+        buf[strcspn(buf, "\n")] = 0;
+        sta_event(buf);
+    }
+}
+
+/* The first AP-subnet neighbour means the phone has an address and talks IP
+   (DHCP done). Read only until it is seen; the address is ours, not the MAC. */
+static int arp_seen;
+static void arp_sample(const char *ip)
+{
+    char prefix[16], line[256], addr[16];
+    unsigned flags;
+    snprintf(prefix, sizeof prefix, "%.*s.", (int)(strrchr(ip, '.') - ip), ip);
+    FILE *f = fopen("/proc/net/arp", "r");
+    if (!f)
+        return;
+    while (!arp_seen && fgets(line, sizeof line, f))
+        if (sscanf(line, "%15s %*s %x", addr, &flags) == 2 && !strncmp(addr, prefix, strlen(prefix)) &&
+            strcmp(addr, ip) && (flags & 2) && strstr(line, " wlan0")) {
+            fprintf(stderr, "waa-ap: arp_first ip=%s flags=0x%x\n", addr, flags);
+            arp_seen = 1;
+        }
+    fclose(f);
+}
+
+/* Children append to their logs on the /tmp RAM disk (ap.sh start_child).
+   Past LOG_CAP keep the newest LOG_KEEP bytes from a line start, behind a
+   count of what was dropped; checked at each sample (opus-a F2, codex-b #7). */
+enum { LOG_CAP = 64 * 1024, LOG_KEEP = 16 * 1024 };
+static unsigned long long discarded[2];
+static void cap_log(const char *dir, unsigned which)
+{
+    static const char *const names[] = {"hostapd.log", "dhcp.log"};
+    static char keep[LOG_KEEP];
+    char path[512];
+    struct stat st;
+    snprintf(path, sizeof path, "%s/%s", dir, names[which]);
+    int fd = open(path, O_RDWR | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0)
+        return;
+    if (!fstat(fd, &st) && S_ISREG(st.st_mode) && st.st_size > LOG_CAP) {
+        ssize_t got = pread(fd, keep, sizeof keep, st.st_size - (off_t)sizeof keep);
+        char *line = got > 0 ? memchr(keep, '\n', (size_t)got) : NULL;
+        size_t kept = line ? (size_t)(keep + got - (line + 1)) : 0;
+        discarded[which] += (unsigned long long)(st.st_size - (off_t)kept);
+        char head[96];
+        int n = snprintf(head, sizeof head, "waa-ap: discarded_bytes=%llu\n", discarded[which]);
+        /* Children append (O_APPEND): their next line lands after this tail. */
+        if (!ftruncate(fd, 0) && pwrite(fd, head, (size_t)n, 0) == n && kept)
+            (void)!pwrite(fd, line + 1, kept, n);
+        fprintf(stderr, "waa-ap: child_log_capped file=%s discarded_bytes=%llu\n", names[which],
+                discarded[which]);
+    }
+    close(fd);
+}
+
+static void receiver_row(const char *when)
+{
+    fprintf(stderr, "waa-ap: receiver_rule packets=%lld at=%s\n", receiver_packets, when);
+}
+
+/* Stop promptly on down; sample early only on a session marker transition.
+   POLLERR on stderr, a pipe whose only reader is the daemon, means the daemon
+   is gone (opus-b F7): returns 1 so the guard releases the AP. */
+static int guard_wait(int fd, int *ev, int owner, int ms)
+{
+    int64_t until = wpp_now_ms() + ms;
+    while (ms > 0) {
+        struct pollfd p[] = {{fd, POLLIN, 0}, {*ev, POLLIN, 0}, {owner, 0, 0}};
+        if (poll(p, 3, ms) < 0 && errno != EINTR)
+            break;
+        if (p[2].revents & (POLLERR | POLLHUP))
+            return 1;
+        if (p[1].revents)
+            read_events(ev);
+        if (p[0].revents) {
+            union {
+                struct inotify_event event;
+                char buf[2048];
+            } events;
+            ssize_t n = read(fd, events.buf, sizeof events.buf);
+            if (n <= 0)
+                break;
+            for (ssize_t i = 0; i < n;) {
+                struct inotify_event *e = (void *)(events.buf + i);
+                if ((e->mask & IN_Q_OVERFLOW) ||
+                    (e->len && (!strcmp(e->name, "stop") || !strcmp(e->name, "session"))))
+                    return 0;
+                i += sizeof *e + e->len;
+            }
         }
         ms = (int)(until - wpp_now_ms());
     }
+    return 0;
 }
 
 int ap_guard(int argc, char **argv)
@@ -210,7 +395,10 @@ int ap_guard(int argc, char **argv)
         snprintf(session, sizeof session, "%s/session", dir) >= (int)sizeof session)
         return 1;
     int net = socket(AF_INET, SOCK_RAW | SOCK_CLOEXEC, IPPROTO_RAW);
-    int ctrl = hostapd_socket(dir);
+    int ctrl = hostapd_socket(dir), ev = hostapd_events(dir);
+    /* Only a pipe reports a vanished reader; never poll a closed descriptor. */
+    struct stat err;
+    int parent = !fstat(2, &err) && S_ISFIFO(err.st_mode) ? 2 : -1;
     /* Keep the original proc inode pinned across checks, including PID reuse. */
     char fds[128];
     snprintf(fds, sizeof fds, "/proc/%s/fd", pid);
@@ -233,15 +421,20 @@ int ap_guard(int argc, char **argv)
         goto done;
     memcpy(baseline, table.bytes, size);
     unsigned initial = 0;
+    int counted = 0;
     while (ap_status(ip, actual, &mhz)) {
         if (++initial >= 3) {
             why = "initial AP facts unavailable";
             goto done;
         }
-        guard_wait(watch, access(session, F_OK) ? 16000 : 4000);
+        if (guard_wait(watch, &ev, parent, access(session, F_OK) ? 16000 : 4000)) {
+            why = "owner gone";
+            goto done;
+        }
         if (!access(stop, F_OK))
             goto done;
     }
+    receiver_ip = inet_addr(ip);
     if (strcmp(actual, mac) || mhz != (unsigned)atoi(freq)) {
         why = "initial AP facts mismatch";
         goto done;
@@ -266,6 +459,8 @@ int ap_guard(int argc, char **argv)
         }
         if (ctrl < 0)
             ctrl = hostapd_socket(dir);
+        if (ev < 0)
+            ev = hostapd_events(dir);
         int enabled = beacon(ctrl, mac, freq, &stations);
         if (enabled < 0 && ctrl >= 0) {
             close(ctrl); /* discard a late datagram from this sample */
@@ -300,8 +495,25 @@ int ap_guard(int argc, char **argv)
             why = "filter table changed or unavailable";
             break;
         }
-        guard_wait(watch, access(session, F_OK) ? 16000 : 4000);
+        if (!counted && receiver_packets > 0) {
+            receiver_row("first-nonzero");
+            counted = 1;
+        }
+        if (!arp_seen)
+            arp_sample(ip);
+        cap_log(dir, 0);
+        cap_log(dir, 1);
+        if (guard_wait(watch, &ev, parent, access(session, F_OK) ? 16000 : 4000)) {
+            why = "owner gone";
+            break;
+        }
     }
+    filter_snapshot(net);
+    receiver_row("release");
+    fprintf(stderr, "waa-ap: sta_summary connected=%u disconnected=%u psk_mismatch=%u "
+            "rejected=%u ap_disabled=%u suppressed=%u stations=%u events=%s\n", sta.count[0],
+            sta.count[1], sta.count[2], sta.count[3], sta.count[4], sta.suppressed, sta.macs,
+            ev >= 0 ? "attached" : "detached");
 done:
     if (watch >= 0)
         close(watch);
@@ -310,6 +522,8 @@ done:
     bus_close(bus);
     if (ctrl >= 0)
         close(ctrl);
+    if (ev >= 0)
+        close(ev);
     if (net >= 0)
         close(net);
     if (why)

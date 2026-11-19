@@ -32,10 +32,31 @@ with tempfile.TemporaryDirectory(prefix="waa-ap-safety-") as tmp:
         assert r.returncode and why in r.stderr, (marker, r.stderr)
         assert not (d / "rules").read_text() and not (d / "ap/hostapd.child").exists()
         (d / marker).unlink()
+    # adv1 C6 (opus-a F5): IPv6 on wlan0 would expose the stock anonymous D-Bus.
+    v6 = d / "procsys/net/ipv6/conf/wlan0/disable_ipv6"
+    v6.parent.mkdir(parents=True)
+    v6.write_text("0\n")
+    r = call("up", "6", "5288")
+    assert r.returncode and "IPv6 enabled on wlan0" in r.stderr, r.stderr
+    assert not (d / "rules").read_text() and not (d / "ap/hostapd.child").exists()
+    v6.write_text("1\n")
     (d / "fail-hostapd").touch()
+    (d / "dmesg").write_text("[ 30.1] usb 2-1: new device\n[ 31.2] wlcore: ERROR firmware boot failed\n"
+                             "[ 31.3] cfg80211: Calling CRDA to update world regulatory domain\n")
     r = call("up", "6", "5288")
     assert r.returncode and "hostapd exited status=42" in r.stderr, r.stderr
+    # adv1 C4 (opus-b F6): the start failure says why, on the failure path only.
+    for row in ("hostapd raw_state=none", "iw dev wlan0 info rc=0: Interface wlan0 type",
+                "kernel [ 31.2] wlcore: ERROR firmware boot failed", "kernel [ 31.3] cfg80211: Calling CRDA"):
+        assert row in r.stderr, (row, r.stderr)
+    assert "usb 2-1" not in r.stderr
+    assert (d / "hostapd-stdin").read_text() == "/dev/null", (d / "hostapd-stdin").read_text()
     (d / "fail-hostapd").unlink()
+    (d / "hostapd-state").write_text("COUNTRY_UPDATE")
+    r = call("up", "6", "5288")
+    assert r.returncode and "hostapd exited during readiness" in r.stderr, r.stderr
+    assert "hostapd raw_state=COUNTRY_UPDATE status_rc=0" in r.stderr, r.stderr
+    (d / "hostapd-state").unlink()
     (d / "ap/stop").touch()
     with subprocess.Popen(
         [ap, "up", "6", "5288"],

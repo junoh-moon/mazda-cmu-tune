@@ -16,6 +16,20 @@ if name == "dbus-send":
         args = args[1:]
     else:
         sys.exit("wrong BLM bus address")
+
+
+def scripted(fixture):
+    """Pop the next scripted answer, if a script file exists."""
+    path = d / fixture
+    if not path.exists():
+        return None
+    lines = path.read_text().splitlines()
+    if not lines:
+        return None
+    path.write_text("".join(line + "\n" for line in lines[1:]))
+    return lines[0]
+
+
 if name == "busybox":
     assert args[:5] == ["timeout", "-t", "2", "-s", "KILL"]
     os.execvp(args[5], args[5:])
@@ -62,6 +76,9 @@ elif name == "iw":
             + ((d / "kind").read_text() if (d / "kind").exists() else "managed")
         )
 elif name == "dbus-send" and "org.freedesktop.DBus.GetNameOwner" in args:
+    if scripted("owner-script") == "absent":
+        print("Error org.freedesktop.DBus.Error.NameHasNoOwner: no owner", file=sys.stderr)
+        sys.exit(1)
     assert args == ["--print-reply", "--reply-timeout=1000", "--dest=org.freedesktop.DBus",
                     "/org/freedesktop/DBus", "org.freedesktop.DBus.GetNameOwner", "string:com.jci.blm_nms"]
     print(
@@ -81,30 +98,50 @@ elif name == "dbus-send":
         "com.jci.blm_nms.WIFI_GetMode",
         "int32:100",
     ]
-    result = (d / "result").read_text() if (d / "result").exists() else "0"
-    print(f"method return\n   int32 {result}\n   int32 " + (d / "mode").read_text())
+    step = scripted("blm-script")
+    if step == "fail":
+        sys.exit(1)
+    if step == "slow":  # what "busybox timeout -t 2 -s KILL" leaves of a late reply
+        time.sleep(2)
+        sys.exit(137)
+    if step:
+        result, mode = step.split()
+    else:
+        result = (d / "result").read_text() if (d / "result").exists() else "0"
+        mode = (d / "mode").read_text()
+    print(f"method return\n   int32 {result}\n   int32 " + mode)
 elif name == "pidof":
     sys.exit(0 if (d / "other-daemon").exists() else 1)
 elif name == "hostapd_cli":
     assert args == ["-p", str(d / "ap/control"), "-i", "wlan0", "status"]
     if (d / "no-beacon").exists():
         sys.exit(1)
-    print("state=ENABLED\nfreq=2437\nchannel=6\nbssid[0]=02:10:20:30:40:50")
+    state = (d / "hostapd-state").read_text().strip() if (d / "hostapd-state").exists() else "ENABLED"
+    print(f"state={state}\nfreq=2437\nchannel=6\nbssid[0]=02:10:20:30:40:50")
 elif name == "hostapd":
     assert args == [str(d / "ap/hostapd.conf")]
+    (d / "hostapd-stdin").write_text(os.readlink("/proc/self/fd/0"))
     if (d / "fail-hostapd").exists():
         sys.exit(42)
+    if (d / "hostapd-state").exists():  # never enabled: exit during readiness
+        time.sleep(4)
+        sys.exit(3)
     (d / "kind").write_text("AP")
     (d / "sys/address").write_text("02:10:20:30:40:51\n")
     ctrl = d / "ap/control"
     ctrl.mkdir(exist_ok=True)
     endpoint = ctrl / "wlan0"
     endpoint.unlink(missing_ok=True)
+    # Like the stock 2.6 build: silent stdout; AP-STA-* only to ATTACHed monitors.
     with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as s:
         s.bind(str(endpoint))
         while True:
             msg, peer = s.recvfrom(64)
-            if msg == b"STATUS":
+            if msg == b"ATTACH":
+                s.sendto(b"OK\n", peer)
+                if (d / "sta-event").exists():
+                    s.sendto(b"<3>" + (d / "sta-event").read_bytes().strip(), peer)
+            elif msg == b"STATUS":
                 stations = (
                     (d / "stations").read_text().strip()
                     if (d / "stations").exists()
@@ -114,6 +151,9 @@ elif name == "hostapd":
                     f"num_sta[0]={stations}\nstate=ENABLED\nfreq=2437\nchannel=6\nbssid[0]=02:10:20:30:40:50\n".encode(),
                     peer,
                 )
+elif name == "dmesg":
+    if (d / "dmesg").exists():
+        print((d / "dmesg").read_text(), end="")
 elif name == "udhcpd":
     assert args == ["-f", str(d / "ap/dhcp.conf")]
     if (d / "fail-dhcp").exists():

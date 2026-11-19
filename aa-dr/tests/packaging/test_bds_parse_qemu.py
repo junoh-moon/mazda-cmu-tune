@@ -166,7 +166,35 @@ class BdsParseCheck(unittest.TestCase):
         radio = [l for l in probe if l.startswith('radio_open')]
         self.assertEqual(radio, ['radio_open count=8 ids=5,8,9,10,11,12,14,16'], probe)
         self.assertEqual(rc, 1, strace[-2000:])
-        print(f'\nbds parse check (waa): {radio[0]}; exit {rc}')
+        # Who may open service 16 (adv1 C1): the stock parser stores
+        # LEVEL1/2/3 as 0/1/2 and, for an element without the attribute,
+        # 1. Service 16 therefore gets the Handsfree service's level (LEVEL2).
+        security = self.security(probe)
+        self.assertEqual({k: security[k] for k in (1, 2, 6, 7)}, {1: 1, 2: 0, 6: 2, 7: 2}, probe)
+        self.assertEqual(security[16], security[1], probe)
+        print(f'\nbds parse check (waa): {radio[0]}; service 16 security={security[16]}; exit {rc}')
+
+    @staticmethod
+    def security(probe):
+        found = {}
+        for line in probe:
+            m = re.fullmatch(r'service id=(\d+) type=0x[0-9a-f]+ security=(\d+)', line)
+            if m:
+                found[int(m.group(1))] = int(m.group(2))
+        return found
+
+    def test_waa_security_attribute_meaning(self):
+        # An explicit securityLevel on our serialPort parses (no crash, same
+        # serial list) and is honoured: LEVEL2 equals the default, LEVEL3 is 2.
+        xml = self.generated('-v', 'entry=waa')
+        line = next(l for l in xml.splitlines() if 'name="AA Wireless"' in l)
+        for level, want in (('LEVEL2', 1), ('LEVEL3', 2)):
+            edited = xml.replace(line, line.replace('writeDelay="3"/>', f'writeDelay="3" securityLevel="{level}"/>'))
+            rc, cp, strace, probe = self.run_bds('waa-' + level, edited)
+            self.assertNotIn('--- SIG', strace)
+            self.assertIn('radio_open count=8 ids=5,8,9,10,11,12,14,16', probe)
+            self.assertEqual(self.security(probe)[16], want, probe)
+            self.assertEqual(rc, 1)
 
     def test_waa_editors_under_stock_busybox_awk(self):
         ours = self.generated('-v', 'entry=waa')

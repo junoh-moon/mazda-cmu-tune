@@ -82,17 +82,21 @@ static void append_log(const char *line)
     const char full[] = "log_capacity_reached verified_export_required=1\n";
     size_t len = strlen(line);
     const off_t reserve = 384 + sizeof full;
-    if (!lstat("daemon.log", &st) && st.st_size > LOG_SEGMENT - reserve) {
+    if (!lstat("daemon.log", &st)) {
         struct stat old;
         int exists = lstat("daemon.log.1", &old);
         if (exists && errno == ENOENT) {
-            if (rename("daemon.log", "daemon.log.1") || fsync(dir))
+            if (st.st_size > LOG_SEGMENT - reserve &&
+                (rename("daemon.log", "daemon.log.1") || fsync(dir)))
                 goto done;
         } else {
-            /* A sealed legacy 32 KiB log stays byte-identical. Spend its
-               unused share on the active log, under the same combined cap. */
+            /* A sealed segment stays byte-identical; the active log gets the
+               rest of the combined cap. That spends a small legacy segment's
+               unused share, and after a verified export has reclaimed it a
+               larger sealed log shrinks the next active one (codex-b #6). */
             off_t cap = LOG_SEGMENT;
-            if (!exists && S_ISREG(old.st_mode) && old.st_size <= 32768)
+            if (!exists && S_ISREG(old.st_mode) &&
+                (old.st_size <= 32768 || old.st_size > LOG_SEGMENT))
                 cap = 2 * LOG_SEGMENT - old.st_size;
             if (st.st_size > cap - reserve) {
                 int fd = open("daemon.log", O_RDWR | O_APPEND | O_NOFOLLOW | O_CLOEXEC);
@@ -267,18 +271,31 @@ int credentials(char ssid[33], char key[64])
     if (len < 0) {
         if (errno != ENOENT)
             return -1;
-        unsigned char bytes[20];
-        int fd = open("/dev/urandom", O_RDONLY | O_CLOEXEC);
+        /* Kernel 3.0 on this ARM has a tick-granular pool and no saved seed;
+           the CAAM hardware RNG feeds nothing (opus-a F3). Mix it into the
+           key when it opens, and take the broadcast SSID suffix from separate
+           draws so it is no offline check on the key's inputs. */
+        unsigned char seed[8 + 20 + 32] = "waa-key", label[9 + 16] = "waa-ssid";
+        int fd = open(setting("WAA_URANDOM", "/dev/urandom"), O_RDONLY | O_CLOEXEC);
         if (fd < 0)
             return -1;
-        ssize_t n = read(fd, bytes, sizeof bytes);
+        ssize_t n = read(fd, seed + 8, 20), m = read(fd, label + 9, 16);
         close(fd);
-        if (n != sizeof bytes)
+        if (n != 20 || m != 16)
             return -1;
-        char hex[41];
-        for (unsigned i = 0; i < sizeof bytes; i++)
-            sprintf(hex + 2 * i, "%02x", bytes[i]);
-        snprintf(text, sizeof text, "Mazda-AA-%.8s\n%s\n", hex, hex + 8);
+        ssize_t hw = -1;
+        fd = open(setting("WAA_HWRNG", "/dev/hwrng"), O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+        if (fd >= 0) {
+            hw = read(fd, seed + 28, 32);
+            close(fd);
+        }
+        char key[65], ssid[65];
+        waa_sha256_bytes(seed, 28 + (hw > 0 ? (size_t)hw : 0), key);
+        waa_sha256_bytes(label, sizeof label, ssid);
+        memset(seed, 0, sizeof seed);
+        snprintf(text, sizeof text, "Mazda-AA-%.8s\n%.32s\n", ssid, key);
+        memset(key, 0, sizeof key);
+        note("credentials_generated hwrng_bytes=%zd", hw);
         len = (int)strlen(text);
         if (atomic_file("credentials", text))
             return -1;

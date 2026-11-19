@@ -54,6 +54,21 @@ static void radio(const char *path) {
             k += (size_t)snprintf(ids + k, sizeof ids - k, "%s%lu", i ? "," : "", (unsigned long)list[2 * i]);
     say("radio_open count=%d ids=%s\n", count ? *count : -1, ids);
 }
+/* libjcibds calls this exported function through its PLT for every service
+ * (stock disassembly, 2026-11-20: BDS_ServiceConfiguration_Add stores its
+ * ninth word at +0x78, the field bds's bluego translator passes to
+ * BDS_ServiceSecurity_BdsToBg). Signature by the same reading: four register
+ * words and five stack words, all forwarded unchanged. Reported:
+ *   service id=<id> type=<hex> security=<0..2> */
+typedef int (*svc_fn)(void *, unsigned, unsigned, void *, unsigned, unsigned, unsigned,
+                      unsigned, unsigned);
+int BDS_ServiceConfiguration_Add(void *cfg, unsigned id, unsigned type, void *name, unsigned a,
+                                 unsigned b, unsigned c, unsigned d, unsigned security) {
+    static svc_fn real;
+    if (!real) real = (svc_fn)dlsym(RTLD_NEXT, "BDS_ServiceConfiguration_Add");
+    say("service id=%u type=%#x security=%u\n", id, type, security);
+    return real(cfg, id, type, name, a, b, c, d, security);
+}
 typedef int (*open_fn)(const char *, int, ...);
 int open(const char *path, int flags, ...) {
     static open_fn real; mode_t mode = 0;

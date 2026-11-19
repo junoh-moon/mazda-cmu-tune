@@ -302,9 +302,9 @@ class Trial(unittest.TestCase):
         p = self.state / "daemon.log"
         return p.read_text() if p.exists() else ""
 
-    def logged(self, token):
+    def logged(self, token, timeout=6):
         try:
-            wait_for(lambda: token in self.log())
+            wait_for(lambda: token in self.log(), timeout)
         except AssertionError:
             self.fail(f"missing {token}\n{self.log()}")
 
@@ -528,14 +528,24 @@ class Trial(unittest.TestCase):
             self.assertEqual(self.daemon.returncode, 0)
 
     def test_stop_marker_active_captures_logs_and_releases_ap(self):
+        oem = self.root / "running_log"
+        self.env["WAA_OEM_LOG"] = str(oem)
+        self.env["WAA_KLOG_FILE"] = str(self.root / "klog")
+        (self.root / "klog").write_text("<6>[   20.000000] wlcore: loaded\n")
         self.start()
         master, link = self.connect()
         self.addCleanup(os.close, master)
         self.happy(link)
         ssid, key = (self.state / "credentials").read_text().splitlines()
         (self.shim.path / "log").write_text("0 ev ARM a=0 b=0\n" * 6000 + "123 state active\n")
-        (self.ap / "hostapd.log").write_text("wlan0: AP-ENABLED\n" * 1000 + key + "\n")
+        # The stock hostapd never writes stdout: its lines exist only in the
+        # OEM running log, which the snapshot filters (adv1 C2/C3).
+        (self.ap / "hostapd.log").write_text(key + "\n")
         (self.ap / "dhcp.log").write_text("Sending ACK to 192.168.53.2\n" * 1000 + ssid + "\n")
+        oem.write_text("00:01:00.000 hostapd[900] Info (: ) wlan0: STA 6a:11:22:33:44:55 WPA: "
+                       "pairwise key handshake completed (RSN)\n"
+                       f"00:01:00.100 hostapd[900] Info (: ) wpa_passphrase={key}\n"
+                       "00:01:00.200 GUI_SCHEDMAINT[204] Info (x.c:1 f) unrelated\n")
         (self.ap / "other.log").symlink_to(self.state / "credentials")
         (self.state / "daemon.stop").mkdir()
         self.assertEqual(self.daemon.wait(9), 0)
@@ -543,8 +553,19 @@ class Trial(unittest.TestCase):
         self.assertFalse((self.ap / "worker").exists())
         snap = (self.state / "volatile.snap").read_text()
         self.assertLessEqual(len(snap.encode()), 65536)
-        for evidence in ("state=idle", "123 state active", "AP-ENABLED", "Sending ACK", "exit reason=stop-marker"):
+        for evidence in ("state=idle", "123 state active", "Sending ACK", "exit reason=stop-marker",
+                         "STA xx:xx:xx:xx:xx:xx WPA: pairwise key handshake completed",
+                         "[kernel]\n<6>[   20.000000] wlcore: loaded\n", "\nclock mono_ms="):
             self.assertIn(evidence, snap)
+        self.assertNotIn("6a:11:22", snap)
+        self.assertNotIn("GUI_SCHEDMAINT", snap)
+        # adv1 C4: one-trip evidence rows.
+        log = self.log()
+        for row in ("bca service=16 status=3 device=7 result=0 source=signal",
+                    "credential_request n=1 since_offer_ms=", "credential_written n=1 since_offer_ms=",
+                    " build=", "clock mono_ms=", "limits stack_kib=",
+                    "resources transport=ap sample=ap-ready", "resources transport=ap sample=exit"):
+            self.assertIn(row, log)
         for secret in (ssid, key):
             self.assertNotIn(secret, snap)
         self.assertFalse((self.state / "disable-next-start").exists())
@@ -615,6 +636,65 @@ class Trial(unittest.TestCase):
         self.assertIsNone(self.daemon.poll())
         self.assertEqual(self.log().count("pin-failed"), 1)
         self.assertIn(" 0 1 ", (self.state / "state").read_text())
+
+    def test_evidence_rows_and_coalesced_pre_admission_snapshots(self):
+        # adv1 C4/C7: what a held phone sent before any offer, change-only BCA
+        # rows for every service, and one deferred checkpoint for many lapses.
+        self.start(ready=False)
+        snap = self.state / "volatile.snap"
+        self.bca_cmd("signal 1 3 7 0 -")
+        self.bca_cmd("signal 1 3 7 0 -")
+        master, link = self.connect()
+        self.expect_hold(link)
+        link.send(phone.frame(2))
+        link.send(phone.frame(7, phone.pb([(3, 0)])))
+        time.sleep(0.3)
+        os.close(master)
+        self.hangup()
+        self.logged("rfcomm_down held_link_ms=")
+        row = next(r for r in self.log().splitlines() if "rfcomm_down" in r)
+        self.assertIn("pre_offer_bytes=0 pre_offer_frames=2:1,7:1", row)
+        # The first non-idle pass writes the "live" checkpoint; lapses do not.
+        before = snap.stat().st_ino
+        for _ in range(5):
+            master, link = self.connect()
+            self.expect_hold(link)
+            os.close(master)
+            self.hangup()
+            wait_for(lambda: self.log().count("rfcomm_down") > _ + 1)
+        self.assertEqual(snap.stat().st_ino if snap.exists() else None, before,
+                         "a pre-admission lapse rewrote the snapshot at once: "
+                         + (snap.read_text()[:200] if snap.exists() else ""))
+        log = self.log()
+        self.assertEqual(log.count("bca service=1 status=3 device=7 result=0 source=signal"), 1)
+        self.assertIn("bca service=16 status=6 device=7", log)
+        self.stop_daemon()
+        text = snap.read_text()
+        self.assertIn("event=exit", text)
+        self.assertIn("lapse reason=", text)
+
+    def test_credential_rows_follow_the_pty(self):
+        # codex-a #5: "requested" and "fully written" are separate, timed facts.
+        self.start()
+        master, slave = os.openpty()
+        self.addCleanup(os.close, master)
+        self.addCleanup(os.close, slave)
+        self.bca_cmd(f"signal 16 3 7 0 {os.ttyname(slave)}")
+        link = phone.Link(master)
+        first = link.recv(6, "first frame")
+        if first == (9, b""):
+            first = link.recv(6, "offer")
+        self.assertEqual(first[0], 1)
+        termios.tcflow(slave, termios.TCOOFF)
+        try:
+            link.send(phone.frame(2))
+            self.logged("credential_request n=1 since_offer_ms=")
+            link.quiet(1.0)
+            self.assertNotIn("credential_written", self.log())
+        finally:
+            termios.tcflow(slave, termios.TCOON)
+        link.expect(3, 3)
+        self.logged("credential_written n=1 since_offer_ms=")
 
     def test_refused_probe_and_drop(self):
         self.start()
@@ -815,6 +895,8 @@ class Trial(unittest.TestCase):
 
     def test_real_ap_script_and_native_guard(self):
         self.prepare_guard()
+        # The stock hostapd reports stations only to an ATTACHed monitor.
+        (self.root / "sta-event").write_text("AP-STA-CONNECTED 6a:11:22:33:44:55")
         self.start(bus=False, ready=False)
         self.logged("bca_ready")
         wait_for(lambda: (self.root / "guard-samples").exists(), 12)
@@ -848,6 +930,10 @@ class Trial(unittest.TestCase):
             self.logged("shim=active")
             (self.root / "guard-mode").write_text("1")
             self.logged("guard releasing AP: NMS owner or mode")
+            self.logged("ap sta event=connected sta=1 suppressed=0")
+            self.logged("ap receiver_rule packets=0 at=release")
+            self.logged("ap sta_summary connected=1 ")
+            self.assertNotIn("6a:11:22", self.log())
             self.logged("offers=suspended")
             self.assertIsNone(self.daemon.poll())
             link.quiet(0.2)
@@ -1209,12 +1295,15 @@ class Trial(unittest.TestCase):
         self.env["WAA_AP"] = str(HERE.parents[1] / "ap/ap.sh")
         (self.root / "result").write_text("-9997")
         self.start(ready=False)
-        self.logged("ap_retry requires=fresh-dial")
+        # -9997 is indeterminate while the BLM starts: retried for the 60 s
+        # boot grace before the worker gives up (adv1 C8).
+        self.logged("ap_retry requires=fresh-dial", 80)
+        self.assertIn("int32 -9997 int32 0", self.log())
         for _ in range(2):
             master, link = self.connect()
             try:
                 self.expect_hold(link)
-                self.logged("offers_stopped reason=ap-retry-exhausted")
+                self.logged("offers_stopped reason=ap-retry-exhausted", 80)
                 link.quiet(0.25)
             finally:
                 os.close(master)

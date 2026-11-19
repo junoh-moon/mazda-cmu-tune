@@ -185,9 +185,13 @@ oem_log_directory() {
                 continue
             fi;;
         esac
-        if tail -c 131072 "$log_file" > "$stage/oem-logs/$log_label/$log_name.txt" 2>/dev/null; then
-            printf 'oem_logs.%s.%s=tail_captured cap_bytes=131072 source_bytes=%s\n' \
-                "$log_label" "$log_name" "$(stat -c %s "$log_file" 2>/dev/null || echo unknown)" >> "$report"
+        # The live running-log segment (syslog-ng rotates it at 512 KiB, about
+        # one minute) is the minute before SAVE LOGS: take all of it (adv1 C3).
+        log_cap=131072
+        [ "$log_label/$log_name" != running/log ] || log_cap=1048576
+        if tail -c "$log_cap" "$log_file" > "$stage/oem-logs/$log_label/$log_name.txt" 2>/dev/null; then
+            printf 'oem_logs.%s.%s=tail_captured cap_bytes=%s source_bytes=%s\n' \
+                "$log_label" "$log_name" "$log_cap" "$(stat -c %s "$log_file" 2>/dev/null || echo unknown)" >> "$report"
         else
             printf 'oem_logs.%s.%s=read_failed\n' "$log_label" "$log_name" >> "$report"
             diagnostic_partial=1

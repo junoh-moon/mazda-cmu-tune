@@ -26,6 +26,7 @@ def radio_fixture(d):
         "hostapd_cli",
         "hostapd",
         "udhcpd",
+        "dmesg",
     ):
         (d / "bin" / name).symlink_to(Path(__file__).with_name("fake-command.py"))
     return dict(
@@ -38,6 +39,7 @@ def radio_fixture(d):
         WAA_BLM_BOOT=str(d / "var/blmnms_bootjdg"),
         WAA_WLAN_SYS=str(d / "sys"),
         WAA_PROC_NET=str(d / "net"),
+        WAA_PROC_SYS=str(d / "procsys"),
     )
 
 

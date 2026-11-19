@@ -3,6 +3,7 @@ import collections
 import hashlib
 import os
 from pathlib import Path
+import re
 import signal
 import subprocess
 import sys
@@ -10,6 +11,11 @@ import tempfile
 import unittest
 
 FIXTURE = Path(sys.argv.pop()).resolve()
+
+
+def body(snapshot):
+    """Snapshot bytes without the clock anchor row, which changes per write."""
+    return re.sub(rb"\nclock mono_ms=-?\d+ realtime_ms=-?\d+ boottime_ms=-?\d+\n", b"\n", snapshot)
 
 
 class Storage(unittest.TestCase):
@@ -30,14 +36,14 @@ class Storage(unittest.TestCase):
         snap = self.root / "volatile.snap"
         older = self.root / "volatile.snap.1"
         self.run_fixture("snapshot", "new")
-        new = snap.read_bytes()
+        new = body(snap.read_bytes())
         self.assertTrue(new.endswith(b"[end]\n"))
         for cut in ("partial", "before-sync", "after-sync", "before-rename", "after-rename",
                     "before-dir-sync", "after-dir-sync"):
             self.run_fixture("snapshot", "old")
-            old = snap.read_bytes()
+            old = body(snap.read_bytes())
             self.run_fixture("snapshot", "new", cut)
-            self.assertIn(snap.read_bytes(), (old, new), cut)
+            self.assertIn(body(snap.read_bytes()), (old, new), cut)
         self.run_fixture("snapshot", "new")
         inode = snap.stat().st_ino
         self.run_fixture("snapshot", "new")
@@ -45,9 +51,79 @@ class Storage(unittest.TestCase):
         self.run_fixture("rotate", "fixture-boot")
         self.assertFalse(older.exists())
         self.run_fixture("rotate", "next-boot", "after-rename")
-        self.assertEqual(older.read_bytes(), new)
+        self.assertEqual(body(older.read_bytes()), new)
         self.run_fixture("rotate", "next-boot")
-        self.assertEqual(older.read_bytes(), new)
+        self.assertEqual(body(older.read_bytes()), new)
+
+    def test_snapshot_carries_filtered_oem_and_kernel_tails(self):
+        # adv1 C3: the stock hostapd's own lines exist only in the OEM log and
+        # the radio driver's only in the kernel ring.
+        key, phone = "0123456789abcdef0123456789abcdef", "6a:11:22:33:44:55"
+        filler = "00:00:01.000 GUI_SCHEDMAINT[204] Info (x.c:1 f) " + "z" * 60 + "\n"
+        oem = self.root / "running_log"
+        oem.write_text(
+            "partial line from the previous segment\n"
+            f"00:00:02.000 hostapd[900] Info (: ) wlan0: STA {phone} IEEE 802.11: associated\n"
+            "00:00:02.100 BDS[1494] Info (bds.c:1 f) serialPort AA Wireless connected\n"
+            f"00:00:02.200 hostapd[900] Info (: ) wpa_passphrase={key}\n"
+            "00:16:02.300 BCA[2210] Info (bca.c:16 f) unrelated state change\n"
+            "00:16:03.000 kernel[] Error (: ) [ 1423.898182] hub 2-0:1.0: hub_events state 7\n"
+            "00:16:03.100 kernel[] Info (: ) [ 1424.000000] wlcore: down\n"
+            + filler * 9000
+            + "00:00:59.000 BLM_AAPA[777] Info (a.c:1 f) newest projection line\n")
+        self.assertGreater(oem.stat().st_size, 512 * 1024)
+        klog = self.root / "klog"
+        klog.write_text("<6>[   12.300000] wlcore: firmware booted\n"
+                        "<3>[   13.000000] hub 2-0:1.0: hub_events state 7\n"
+                        f"<4>[   14.000000] cfg80211: deauth from {phone.upper()}\n")
+        self.env.update(WAA_OEM_LOG=str(oem), WAA_KLOG_FILE=str(klog))
+        self.run_fixture("snapshot", "incident")
+        snap = (self.root / "volatile.snap").read_text()
+        oem_part = snap[snap.index("[oem]\n"):snap.index("[kernel]\n")]
+        kernel_part = snap[snap.index("[kernel]\n"):snap.index("[decisions]\n")]
+        self.assertRegex(snap, r"\nclock mono_ms=\d+ realtime_ms=\d+ boottime_ms=\d+\n")
+        self.assertIn("hostapd[900] Info (: ) wlan0: STA xx:xx:xx:xx:xx:xx IEEE 802.11: associated", oem_part)
+        self.assertIn("AA Wireless connected", oem_part)
+        self.assertIn("newest projection line", oem_part)
+        self.assertIn("wlcore: down", oem_part)
+        self.assertIn("matched_lines=4 redacted_lines=1", oem_part)
+        for absent in ("GUI_SCHEDMAINT", "unrelated state", "partial line", "hub_events", key):
+            self.assertNotIn(absent, snap)
+        self.assertIn("wlcore: firmware booted", kernel_part)
+        self.assertIn("deauth from xx:xx:xx:xx:xx:xx", kernel_part)
+        self.assertNotIn("hub_events", kernel_part)
+        self.assertNotIn(phone, snap.lower())
+        # A dense log stays inside the section budget and keeps the newest lines.
+        oem.write_text("".join(f"00:00:{i % 60:02}.000 BLM_AAPA[777] Info (a.c:1 f) line {i}\n"
+                               for i in range(20000)))
+        self.run_fixture("snapshot", "dense")
+        snap = (self.root / "volatile.snap").read_text()
+        oem_part = snap[snap.index("[oem]\n"):snap.index("[kernel]\n")]
+        self.assertLessEqual(len(oem_part.encode()), 16384 + 64)
+        self.assertIn("line 19999\n", oem_part)
+        self.assertLessEqual(len(snap.encode()), 65536)
+
+    def test_credentials_mix_hwrng_and_separate_ssid_draw(self):
+        # adv1 C6 (opus-a F3): key = SHA-256 over urandom and the hardware RNG,
+        # SSID suffix = SHA-256 over separate urandom bytes.
+        urandom, hwrng = bytes(range(1, 37)), bytes(range(100, 132))
+        (self.root / "urandom").write_bytes(urandom)
+        (self.root / "hwrng").write_bytes(hwrng)
+        self.env.update(WAA_URANDOM=str(self.root / "urandom"), WAA_HWRNG=str(self.root / "hwrng"))
+        out = subprocess.run([FIXTURE, "credentials", "-"], cwd=self.root, env=self.env,
+                             capture_output=True, text=True, check=True).stdout.split()
+        key = hashlib.sha256(b"waa-key\0" + urandom[:20] + hwrng).hexdigest()[:32]
+        ssid = "Mazda-AA-" + hashlib.sha256(b"waa-ssid\0" + urandom[20:]).hexdigest()[:8]
+        self.assertEqual(out, [ssid, key])
+        self.assertIn("credentials_generated hwrng_bytes=32", (self.root / "daemon.log").read_text())
+        self.assertEqual((self.root / "credentials").read_text(), f"{ssid}\n{key}\n")
+        # Without a hardware RNG the key still comes from urandom alone.
+        (self.root / "credentials").unlink()
+        self.env["WAA_HWRNG"] = str(self.root / "absent")
+        out = subprocess.run([FIXTURE, "credentials", "-"], cwd=self.root, env=self.env,
+                             capture_output=True, text=True, check=True).stdout.split()
+        self.assertEqual(out[1], hashlib.sha256(b"waa-key\0" + urandom[:20]).hexdigest()[:32])
+        self.assertIn("credentials_generated hwrng_bytes=-1", (self.root / "daemon.log").read_text())
 
     def test_only_the_exported_closed_segment_can_be_reclaimed(self):
         old = self.root / 'daemon.log.1'
@@ -74,6 +150,17 @@ class Storage(unittest.TestCase):
         self.assertGreater(active.stat().st_size, 1280 * 1024)
         self.assertNotIn(b"log_capacity_reached", active.read_bytes())
         self.assertLessEqual(active.stat().st_size + old.stat().st_size, 2560 * 1024)
+
+    def test_reclaimed_legacy_segment_keeps_the_combined_cap(self):
+        # codex-b #6: a legacy 32 KiB sealed log let the active one grow to
+        # ~2.47 MiB; a verified export reclaims the small segment, the large
+        # log rotates into the sealed slot and the next one must take the rest.
+        old, active = self.root / "daemon.log.1", self.root / "daemon.log"
+        active.write_bytes(b"b" * 2588299)
+        self.run_fixture("burst")
+        self.assertEqual(old.stat().st_size, 2588299)
+        self.assertLessEqual(active.stat().st_size + old.stat().st_size, 2560 * 1024)
+        self.assertEqual(active.read_bytes().count(b"log_capacity_reached"), 1)
 
     def test_ten_hours_and_saturation_preserve_unexported_logs(self):
         proc = self.root / "proc"

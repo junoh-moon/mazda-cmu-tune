@@ -65,3 +65,45 @@ Not real / substituted (each run lists its overlay with hashes in `overlay.sha25
   for it (no Bluetooth chip), and the run log says so.
 
 TCG timing is not i.MX6 timing; nothing here is vehicle validation.
+
+## On/off boots (installer → OFF → arm → WIRELESS → SAVE LOGS → AFTER → uninstall)
+
+One VM boot per command; the persistent state (rootfs changes + `/data_persist` + `/data`) is dumped by
+PID 1 at shutdown and carried into the next boot, so the chain is the car's chain of reboots:
+
+```sh
+B=<dir with base.zip / wireless.zip from make_usb_zip.py --shell-only --default-mode BETA>
+waa/tests/vm/onoff.sh b0-install install  $B/base.zip     factory              # base product: menu 1, menu 5
+waa/tests/vm/onoff.sh b1-base    measure  $B/base.zip     b0-install           # reference boot
+waa/tests/vm/onoff.sh w0-install install  $B/wireless.zip factory              # wireless bundle: menu 1, menu 5
+waa/tests/vm/onoff.sh w1-off     arm      $B/wireless.zip w0-install           # OFF boot, then waa_arm.sh, menu 5
+waa/tests/vm/onoff.sh w2-wl      wireless $B/wireless.zip w1-off               # WIRELESS boot, menu 3, menu 5
+waa/tests/vm/onoff.sh w3-after   after    $B/wireless.zip w2-wl                # AFTER boot, menu 4, menu 5
+waa/tests/vm/onoff.sh w4-final   final    $B/wireless.zip w3-after             # uninstalled boot
+```
+Outputs: `<WAA_ONOFF_OUT>/<name>/` (`ev-*.txt` evidence snapshots, `menu-*.txt`, `driver.log`,
+`console.log`, `persist/`). Private: OEM logs.
+
+| File | Role |
+|---|---|
+| `onoff_init.sh` | PID 1: restore persisted state, run the INSTALLED `/usr/bin/autostart` (VM edits in `/tmp/waa-vm/autostart.vm.diff`), dump state at reboot/poweroff |
+| `vm_reduce.awk`, `vm_reduce.sh` | in the guest, right before the normal SM launch: reduce the selected sm.conf (stock, or the guard's trial IN PLACE) to the `/waa/sm.conf` graph; product edits in kept services pass through byte for byte |
+| `mkstick.sh` | stick stand-in: ext2 on loop0 with a `/dev/sda1` node at `/tmp/mnt/sda1` (the form `trial` requires) |
+| `evidence.sh` | read-only snapshot: memory, SM states, processes, jciAAPA preload/maps, bds argv, guard/daemon files (never the key) |
+| `onoff.py`, `onoff.sh` | driver plans and the one-boot wrapper |
+
+VM-only substitutions in these boots, beyond the list above: rootfs is an initramfs (rw; the car's
+root is remounted rw by the installer), persistence is the PID 1 dump (every process KILLed at once, then sync — a
+power-cut stand-in; TERM made the stock SM write reset reports into /data, see onoff_init.sh), the stick is ext2 not vfat, `start_normal_mode.sh` and
+the JCI logger are not run, and SM gets the reduced graph (stubs and `reset_board="no"` as in V1/V2).
+`bds` is real (its WL128x never answers).
+
+Further plans: `armnew` (after a SAVE LOGS stop: plain `waa_arm.sh`, expected refusal, then `--new`) and
+`stopsvc` (wireless boot; SM stops jciAAPA with `smctl -s -n jciAAPA` while the daemon runs; then SAVE LOGS).
+`WAA_ONOFF_DIAG=1 onoff.sh ...` makes a DIAGNOSTIC boot (never evidence for the product as shipped):
+`/waa/diag/vm_peers.so` is appended AFTER the product's jciAAPA preload list (V2's peer stand-ins, so
+jciAAPA reaches the init path that activates the shim), and the autostart's launcher line runs a copy of
+the installed `start_waa.sh` whose SM test also accepts the stock SM's process name `[SM]MainThread`
+(diff in `/tmp/waa-vm/launcher.diag.diff`). Without that copy the installed launcher refuses
+`wait_sm_0_bds_1` on every wireless boot (stock SM comm is `[SM]MainThread`; run onoff-20261119/runs/w2-wl).
+`onoff_summary.py <run>:<tag> ...` prints the comparable rows (memory, start times, RSS, preload, argv).

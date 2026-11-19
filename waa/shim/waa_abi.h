@@ -71,6 +71,12 @@ enum { WAA_STARTINFO_DEVINFO = 0x14, WAA_DEVCONN_DEVINFO = 0x04,
 enum { WAA_ST_INVALID = 0x000, WAA_ST_DISCONNECTED = 0x300, WAA_ST_CONNECTING = 0x301,
        WAA_ST_CONNECTED = 0x302, WAA_ST_TCP_ACCEPTED = 0x303 };
 typedef int (*waa_status_cb)(void* user, void* session_info);
+typedef int (*waa_btpair_cb)(void* user, void* pair_request_event);
+
+/* Activation (AapConnectionManager::ActivateAapSession 0x78db4) is the only caller of the BLM's
+ * AAPA_NotifyBTConnectionComplete (0x57a78), which builds its signal with
+ * JCIDBUS_signal_create("/com/jci/aapa", "com.jci.aapa", "NotifyBTConnectionComplete"). */
+#define WAA_ACTIVATION_SIGNAL "NotifyBTConnectionComplete"
 
 /* libaap_interface private session object (malloc 0xe0 in aap_create_session 0x1740c):
  *   g_session pointer at load bias + 0x2e8ec (.bss, local symbol; pinned by the literal words
@@ -79,6 +85,10 @@ typedef int (*waa_status_cb)(void* user, void* session_info);
  *   provide_callback_to_application (0x14470) calls (*(s+0x24))(*(s+0x68), info). */
 enum { WAA_IFACE_G_SESSION = 0x2e8ec, WAA_SESS_CONNECTED = 0x14, WAA_SESS_STATUS_CB = 0x24,
        WAA_SESS_USERDATA = 0x68,
+       /* callbacks table entry +0x14 (RaceAap::Init 0x8c64c stores RaceAap::BtPairingReqCb 0x8bb60 there):
+        * the in-session Bluetooth pairing request, dispatched as event 3 by
+        * provide_callback_to_application: (*(s+0x34))(*(s+0x68), event) */
+       WAA_SESS_BTPAIR_CB = 0x34,
        /* pins: literal words that encode the g_session address in two independent functions */
        WAA_IFACE_PIN1_AT = 0x1c940, WAA_IFACE_PIN1_VAL = 0x12214,   /* aap_update_info */
        WAA_IFACE_PIN2_AT = 0x17ee8, WAA_IFACE_PIN2_VAL = 0x173e0 }; /* aap_create_session */

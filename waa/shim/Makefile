@@ -10,7 +10,7 @@ CFLAGS = -std=gnu99 -Os -Wall -Wextra -Werror -fPIC -fvisibility=hidden -fno-omi
 OUT ?= $(CURDIR)/build
 # No build variable selects behaviour: the gate's negative controls patch a disposable copy of
 # the source (waa/tests/blm/mutations/).
-EXPORTS = CDRP_ConnectedDeviceSignal_enable CDRP_SetConfirmationDialogResult CDRP_SetDeviceSettings RM_CONS_UnsubscribeFromEvent SM_SVC_IsRunning \
+EXPORTS = CDRP_ConnectedDeviceSignal_enable CDRP_SetConfirmationDialogResult CDRP_SetDeviceSettings JCIDBUS_signal_create RM_CONS_UnsubscribeFromEvent SM_SVC_HandlePing SM_SVC_IsRunning \
           aap_device_connection_status aap_start_session eDevMgrGetDeviceSettings eDevMgrRegisterProcess
 FORBIDDEN_IMPORTS = alarm gettimeofday nanosleep sleep time usleep
 

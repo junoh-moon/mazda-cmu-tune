@@ -61,7 +61,7 @@ def generate_noops(lib, out, implemented):
 
 PRODUCT_EXPORTS = {"CDRP_ConnectedDeviceSignal_enable", "CDRP_SetConfirmationDialogResult", "CDRP_SetDeviceSettings",
                    "RM_CONS_UnsubscribeFromEvent", "SM_SVC_IsRunning", "aap_device_connection_status", "aap_start_session",
-                   "eDevMgrGetDeviceSettings", "eDevMgrRegisterProcess"}
+                   "eDevMgrGetDeviceSettings", "eDevMgrRegisterProcess", "JCIDBUS_signal_create", "SM_SVC_HandlePing"}
 FORBIDDEN_IMPORTS = {"time", "sleep", "usleep", "nanosleep", "gettimeofday", "alarm"}
 
 
@@ -180,6 +180,8 @@ class Rig:
             "mode=SHADOW\nmax_log_bytes=41943040\nmax_log_files=3\nsample_ms=1000\n")
         (self.dp / "oem-aa-mod").mkdir()
         shutil.copy(args.libpatch, self.dp / "oem-aa-mod/libpatch-blmjciaapa.so")
+        import gateprofile
+        gateprofile.install(self.dp)  # car profile: libpatch.conf + libpatch-aap_service.so (adv1 A9)
 
     def cmd(self, extra_binds=()):
         a = self.args
@@ -399,11 +401,30 @@ def main():
         print("PASS all negative controls caught" if not failures else f"FAIL {failures} negative controls missed",
               flush=True)
         return 1 if failures else 0
-    rc = run_levels(args, levels, 0, args.keep)
+    # adv1 A9: the stock profile, then the same chains in the owner's car configuration (product chain, L2/L3)
+    profiles = [p for p in os.environ.get("WAA_PROFILES", "stock,car").split(",") if p]
+    rc = run_levels(args, levels, 0, args.keep) if "stock" in profiles else 0
+    stock_evidence = ", ".join(f"{l}x{EVIDENCE.get(l, 0)}" for l in levels) if "stock" in profiles else "stock profile not run"
+    car_levels = [l for l in levels if l in ("L2", "L3")]
+    if "car" in profiles and car_levels:
+        import gateprofile
+        if gateprofile.missing():
+            print(f"FAIL car profile inputs missing in WAA_CAR_PROFILE={os.environ.get('WAA_CAR_PROFILE', '')}: "
+                  f"{gateprofile.missing()} (set WAA_PROFILES=stock to run the stock profile only)", flush=True)
+            rc = 1
+        else:
+            print("== profile car: libpatch-aap_service.so in aap_service, the car's libpatch.conf (GAL 1.6), "
+                  "oem-aa-mod attribute XMLs, Gearhead 17.9 phone model", flush=True)
+            os.environ["WAA_PROFILE"] = "car"
+            rc_car = run_levels(args, car_levels, 0)
+            os.environ["WAA_PROFILE"] = "stock"
+            if not rc_car:
+                print("PASS car profile: " + ", ".join(f"{l}x{EVIDENCE[l]}" for l in car_levels), flush=True)
+            rc = rc or rc_car
     from chain import RACES
     print(f"stock-dbus-reply-race observed={len(RACES)} (worker stalled 25 s, recovered)", flush=True)
     if not rc:
-        print("PASS all requested levels: " + ", ".join(f"{l}x{EVIDENCE[l]}" for l in levels), flush=True)
+        print("PASS all requested levels: " + stock_evidence, flush=True)
     return rc
 
 

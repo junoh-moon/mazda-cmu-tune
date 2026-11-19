@@ -13,6 +13,7 @@ proot=${WAA_PROOT:-"$main/private/tools/qemu/root/usr/bin/proot"}
 cross=${CROSS_COMPILE:-"$main/aa-dr/tools/m3-toolchain/bin/arm-cortexa9_neon-linux-gnueabi-"}
 libpatch=${WAA_LIBPATCH:-"$main/private/research/oem-aa-mod/pkg-0.10.0/libpatch-blmjciaapa.so"}
 mx5dr=${MX5DR_ARM_BUILD:-}
+export WAA_CAR_PROFILE=${WAA_CAR_PROFILE:-"$main/private/car-profile"}  # adv1 A9 private inputs (gateprofile.py)
 skip() { echo "SKIP $*" >&2; exit 77; }
 for tool in "${cross}gcc" "$proot" "$qemu" dbus-daemon dbus-send; do command -v "$tool" >/dev/null || skip "missing $tool"; done
 while read -r _ file; do

@@ -73,6 +73,7 @@ static int t_prev(void *u, void *info)
     if (f) f();
     return 0;
 }
+static int t_btpair(void *u, void *ev) { (void)u; (void)ev; note("BTP"); return 0; }
 /* fake real functions */
 static int start_rc;
 static int f_start(void **s, uint8_t *si) { (void)s; note("S:%u", *(uint32_t *)(si + WAA_STARTINFO_DEVINFO)); return start_rc; }
@@ -129,7 +130,19 @@ static void attach(sDevMgrDeviceInfo *d) { reg_table->enabled((void *)7, d, (voi
 static void detach(sDevMgrDeviceInfo *d) { uint32_t c[2] = {0, 0}; reg_table->disabled((void *)7, d, c, (void *)3); dispatch_all(); }
 static void cdrp(uint32_t type, const char *s) { en_cb((void *)5, type, s, (uint32_t)strlen(s), (void *)6); dispatch_all(); }
 static const char *why(void) { LOCK(); const char *w = why_not_ready_locked(); UNLOCK(); return w ? w : "ready"; }
-static const char *cmd(const char *l) { char b[160]; snprintf(b, sizeof b, "%s", l); handle_line(b); dispatch_all(); return g_last_cmd; }
+/* the worker (H10) picks the command's receiver request up, then the control thread completes it */
+static int worker_off; /* the worker is stalled: nothing is picked up */
+static const char *cmd(const char *l)
+{
+    char b[160];
+    snprintf(b, sizeof b, "%s", l);
+    handle_line(b);
+    if (g_cmd.kind != CMD_NONE && !worker_off) worker_service();
+    if (g_cmd.kind != CMD_NONE && worker_off) { LOCK(); g_req.posted -= PICKUP_MS; UNLOCK(); }
+    poll_command();
+    dispatch_all();
+    return g_last_cmd;
+}
 static uint8_t fake_acm_obj[64] = {[WAA_ACM_INITIALISED] = 1}; /* the BLM's AapConnectionManager */
 static void *const fake_acm = fake_acm_obj;
 static void noop(void) {}
@@ -148,6 +161,12 @@ static void reset(void)
     disabled_sleep_ms = 0;
     g_lst_port = 0;
     g_acm = 0;
+    memset(&g_req, 0, sizeof g_req);
+    memset(&g_cmd, 0, sizeof g_cmd);
+    memset(g_cancelled, 0, sizeof g_cancelled);
+    worker_off = 0;
+    g_prev_btpair = 0;
+    *(waa_btpair_cb *)(sess + WAA_SESS_BTPAIR_CB) = t_btpair;
     fake_acm_obj[WAA_ACM_INITIALISED] = 1;
     rec[0] = 0;
     in_prev = 0; in_update = 0; update_ms = 0; in_enabled = 0; enabled_sleep_ms = 0; start_rc = 0; reg_rc = WAA_DEVMGR_OK; en_rc = 0;
@@ -227,6 +246,8 @@ static void r2_late_zero(void)
     dispatch(WAA_ST_DISCONNECTED, 0x118);
     CHECK(O.owner == OWN_WIRED && !strcmp(why(), "wired-session"), "0x300 released the wired record: %s", why());
     dispatch(WAA_ST_INVALID, 0);
+    CHECK(O.owner == OWN_NONE && !strcmp(why(), "usb-aa-attached"), "wired terminal, phone still on USB: %s", why());
+    detach(&dev_usb_aa);
     CHECK(O.owner == OWN_NONE && !strcmp(why(), "ready"), "wired terminal: %s", why());
     /* a stray 0 in idle with no unconfirmed attempt changes nothing */
     dispatch(WAA_ST_INVALID, 0);
@@ -917,6 +938,221 @@ static void r5_early_stop(void)
     ok("R5-4 a stop seen by the BLM's service loop before activation is remembered: activation comes up retired");
 }
 
+
+/* ---- adversarial round 1 (adv1/TRIAGE.md A1-A8) ------------------------------------------- */
+static void *f_signal(const char *p, const char *i, const char *m) { (void)p; (void)i; note("SIG:%s", m); return (void *)1; }
+static unsigned live_entries(void) { unsigned n = 0; LOCK(); for (unsigned i = g_hold_r; i != g_hold_w; i++) n += !g_hold[i % HOLD_SLOTS].dead; UNLOCK(); return n; }
+static void *stalled_retire(void *u) { (void)u; retire(); return 0; }
+static void a1_request_on_worker(void)
+{
+    reset();
+    unsigned short port;
+    int fd = listen_on(&port);
+    char l[96];
+    snprintf(l, sizeof l, "listen 127.0.0.1 %u", port);
+    unsigned seq0 = g_cmd_seq;
+    handle_line(l); /* the control thread defers; it makes no receiver call itself */
+    CHECK(g_cmd.kind == CMD_LISTEN && g_cmd_seq == seq0 && count_tok("U") == 0, "listen answered or called on the control thread: %s", rec);
+    CHECK(!poll_command(), "completed before the worker ran");
+    worker_service(); /* jciAAPA's worker (SM_SVC_HandlePing job) */
+    CHECK(count_tok("U") == 1 && poll_command() && g_cmd_seq == seq0 + 1 && !strcmp(g_last_cmd, "listen-ok"), "%s %s", g_last_cmd, rec);
+    snprintf(arm_line, sizeof arm_line, "arm 02:00:00:00:00:0a 127.0.0.1 %u Phone", port);
+    CHECK(!strcmp(cmd(arm_line), "arm-ok") && count_tok("U") == 1, "arm after listen not local: %s", rec);
+    cmd("end");
+    close(fd);
+    /* the worker never picks the request up (stalled): withdrawn after 2 s, a later ping runs nothing */
+    reset();
+    worker_off = 1;
+    CHECK(!strcmp(cmd("listen 127.0.0.1 5288"), "listen-refused:worker-busy") && !g_req.pending, "%s", g_last_cmd);
+    worker_off = 0;
+    worker_service();
+    CHECK(count_tok("U") == 0, "a withdrawn request ran: %s", rec);
+    CHECK(!strcmp(cmd("arm 02:00:00:00:00:0a 127.0.0.1 5288 Phone"), "arm-ok"), "%s", g_last_cmd);
+    cmd("end");
+    /* retirement withdraws a pending request and waits for a running one */
+    reset();
+    char b[64] = "listen 127.0.0.1 5288";
+    handle_line(b);
+    retire();
+    CHECK(poll_command() && !strcmp(g_last_cmd, "listen-refused:retired") && count_tok("U") == 0, "%s %s", g_last_cmd, rec);
+    reset();
+    snprintf(b, sizeof b, "listen 127.0.0.1 5288");
+    handle_line(b);
+    update_ms = 300;
+    pthread_t t;
+    pthread_create(&t, 0, (void *(*)(void *))worker_service, 0);
+    usleep(50 * 1000);
+    long long t0 = mono_ms();
+    retire();
+    long long waited = mono_ms() - t0;
+    pthread_join(t, 0);
+    CHECK(waited >= 200 && poll_command() && !strcmp(g_last_cmd, "listen-ok"), "boundary waited %lld ms: %s", waited, g_last_cmd);
+    /* a request that finds no AAP session (the worker checks it again) */
+    reset();
+    snprintf(b, sizeof b, "listen 127.0.0.1 5288");
+    handle_line(b);
+    sess[WAA_SESS_CONNECTED] = 0;
+    worker_service();
+    CHECK(poll_command() && !strcmp(g_last_cmd, "listen-refused:no-aap-session") && count_tok("U") == 0, "%s", g_last_cmd);
+    ok("A1 the receiver request runs on jciAAPA's worker only (the control thread defers the reply); not picked up in 2 s -> "
+       "worker-busy and withdrawn; retirement withdraws a pending request and waits for a running one");
+}
+static void a2_start_error(void)
+{
+    reset();
+    CHECK(!strcmp(cmd("arm 02:00:00:00:00:0a 127.0.0.1 5288 Phone"), "arm-ok"), "%s", g_last_cmd);
+    dispatch(WAA_ST_TCP_ACCEPTED, 0);
+    start_rc = 0x109;
+    H3(si_wifi);
+    start_rc = 0;
+    CHECK(O.state == ST_IDLE && O.end_reason == END_START_ERROR && O.end_detail == 0x109 && !O.teardown && !O.unconfirmed,
+          "state %s end %s td %d", state_name[O.state], end_name[O.end_reason], O.teardown);
+    dispatch_all();
+    CHECK(before("S:2", "D:57414101"), "no fake detach after the failed start: %s", rec);
+    CHECK(!strcmp(why(), "ready"), "%s", why());
+    for (long long t = 1; t < 60000; t += 500) tick_locked(t);
+    CHECK(!strcmp(why(), "ready") && !O.unconfirmed && !strcmp(cmd("arm 02:00:00:00:00:0a 127.0.0.1 5288 Phone"), "arm-ok"),
+          "%s %s", why(), g_last_cmd);
+    cmd("end");
+    /* an unconfirmed end is cleared by a later session's progress (one receiver session at a time) */
+    reset();
+    CHECK(to_active(), "%s", rec);
+    cmd("end");
+    tick_locked(1000); tick_locked(1000 + TEARDOWN_HOLD_MS);
+    CHECK(O.unconfirmed, "x");
+    attach(&dev_usb_aa); H3(si_usb);
+    dispatch(WAA_ST_CONNECTING, 0); dispatch(WAA_ST_CONNECTED, 0);
+    detach(&dev_usb_aa);
+    dispatch(WAA_ST_INVALID, 0);
+    CHECK(!O.unconfirmed && !strcmp(why(), "ready"), "after a full wired session: %s", why());
+    ok("A2 a failed own start ends the attempt at once (start-error 0x109), queues the fake detach, owes no status; "
+       "cleanup=unconfirmed clears with a later session's progress");
+}
+static void a3_usb_aa_present(void)
+{
+    reset();
+    CHECK(!strcmp(cmd("arm 02:00:00:00:00:0a 127.0.0.1 5288 Phone"), "arm-ok"), "%s", g_last_cmd);
+    attach(&dev_usb_aa); /* USB wins; its wired start is still queued on the worker */
+    CHECK(!strcmp(why(), "usb-aa-attached"), "%s", why());
+    CHECK(!strcmp(cmd("arm 02:00:00:00:00:0a 127.0.0.1 5288 Phone"), "arm-refused:usb-aa-attached"), "%s", g_last_cmd);
+    dispatch(WAA_ST_TCP_ACCEPTED, 0);
+    CHECK(!has("E:57414101"), "a fake device over the pending wired start: %s", rec);
+    detach(&dev_usb_aa);
+    CHECK(!strcmp(why(), "ready"), "%s", why());
+    ok("A3 ready=0 (usb-aa-attached) while a published USB AA device is present: no arm, no fake device over its start");
+}
+static void a4_hold_compaction(void)
+{
+    reset();
+    CHECK(to_active(), "%s", rec);
+    int n = 0;
+    for (; n < 40 && !O.overflow; n++) {
+        attach(&dev_mtp); cdrp(4, "USBMTP0001");
+        detach(&dev_mtp); cdrp(0, "USBMTP0001");
+    }
+    CHECK(!O.overflow && O.state == ST_ACTIVE && live_entries() == 0, "after %d cycles: overflow %d state %s live %u", n,
+          O.overflow, state_name[O.state], live_entries());
+    /* a live entry with dead ones behind it: room is counted in live entries */
+    for (int i = 0; i < 20; i++) { attach(&dev_mtp2); detach(&dev_mtp2); } /* cancelled pairs */
+    attach(&dev_mtp);
+    for (int i = 0; i < 40; i++) { attach(&dev_mtp2); detach(&dev_mtp2); }
+    CHECK(!O.overflow && live_entries() == 1, "overflow %d live %u", O.overflow, live_entries());
+    cmd("end");
+    dispatch(WAA_ST_INVALID, 0);
+    dispatch_all();
+    CHECK(has("E:2002:USBMTP0001") && !has("E:2003"), "%s", rec);
+    ok("A4 40 plug cycles (devmgr detach before CDRP 0) hold nothing; room counts live entries, dead ones are compacted");
+}
+static void a5_event_time(void)
+{
+    reset();
+    uint32_t w = g_ring_w;
+    long long t0 = mono_ms();
+    attach(&dev_mtp); /* idle: delivered directly */
+    usleep(30 * 1000);
+    int direct = 0, okt = 0;
+    for (uint32_t i = w; i != g_ring_w; i++) {
+        struct ev *e = &g_ring[i & 63];
+        if (e->code == EV_DIRECT && e->a == (K_ATTACH | WAA_DEVTYPE_MTP << 8) && e->b == 0x2002) {
+            direct = 1;
+            long long d = (long long)e->t - (t0 & 0xffffffffLL);
+            okt = d >= 0 && d < 20; /* stamped when it happened, not at a later drain */
+        }
+    }
+    CHECK(direct && okt, "direct delivery not logged with its own time (direct %d time %d)", direct, okt);
+    w = g_ring_w;
+    H3(si_usb);
+    int res = 0;
+    for (uint32_t i = w; i != g_ring_w; i++) res |= g_ring[i & 63].code == EV_START_RESULT;
+    CHECK(res, "no start result event");
+    ok("A5 ring events carry their own monotonic time; direct physical deliveries and every start result are logged");
+}
+static void a6_aap_session(void)
+{
+    reset();
+    sess[WAA_SESS_CONNECTED] = 0;
+    worker_service();
+    CHECK(!O.aap_session && !strcmp(cmd("listen 127.0.0.1 5288"), "listen-refused:no-aap-session"), "%s", g_last_cmd);
+    unsigned seq = O.seq;
+    sess[WAA_SESS_CONNECTED] = 1;
+    worker_service();
+    CHECK(O.aap_session && O.seq != seq, "the session's availability edge was not published");
+    CHECK(!strcmp(cmd("listen 127.0.0.1 5288"), "listen-ok"), "%s", g_last_cmd);
+    ok("A6 aap_session follows the AAP session's availability (sampled on the worker) so a refused listen can be retried on its edge");
+}
+static void a7_log_rotation(const char *dir)
+{
+    char p[160];
+    snprintf(p, sizeof p, "%s/log", dir);
+    unlink(p);
+    g_log = open(p, O_WRONLY | O_CREAT | O_APPEND, 0600);
+    lg("FIRST-LINE of the session\n");
+    char pad[200];
+    memset(pad, 'x', sizeof pad - 2); pad[sizeof pad - 2] = '\n'; pad[sizeof pad - 1] = 0;
+    for (int i = 0; i < 1000; i++) lg("%s", pad);
+    struct stat a, b;
+    char q[160];
+    snprintf(q, sizeof q, "%s/log.1", dir);
+    int fd = open(q, O_RDONLY);
+    char head[64] = "";
+    if (fd >= 0) { ssize_t n = read(fd, head, sizeof head - 1); head[n > 0 ? n : 0] = 0; close(fd); }
+    CHECK(!stat(p, &a) && !stat(q, &b) && a.st_size <= LOG_ROTATE + 400 && b.st_size <= LOG_ROTATE + 400 && strstr(head, "FIRST-LINE"),
+          "rotation: log %ld log.1 %ld head '%.30s'", (long)a.st_size, (long)b.st_size, head);
+    close(g_log);
+    g_log = -1;
+    ok("A7 the log rotates once (log.1) at 128 KiB: the session's beginning survives, total stays bounded");
+}
+static void a8_activation(void)
+{
+    reset();
+    g_real[R_SIGNAL] = (void *)f_signal;
+    CHECK(to_active(), "%s", rec);
+    CHECK(!O.activated && !O.pairreq, "x");
+    (*(waa_btpair_cb *)(sess + WAA_SESS_BTPAIR_CB))(0, 0); /* the phone's pairing request */
+    CHECK(O.pairreq && has("BTP"), "pairing request not seen or not forwarded: %s", rec);
+    JCIDBUS_signal_create("/com/jci/aapa", "com.jci.aapa", "NotifyStatusMenuInfo");
+    CHECK(!O.activated, "another signal counted as activation");
+    JCIDBUS_signal_create("/com/jci/aapa", "com.jci.aapa", "NotifyBTConnectionComplete");
+    CHECK(O.activated && has("SIG:NotifyBTConnectionComplete"), "activation not seen: %s", rec);
+    cmd("end");
+    dispatch(WAA_ST_INVALID, 0);
+    CHECK(O.activated && O.pairreq, "fields must describe the ended attempt until the next one");
+    CHECK(!strcmp(cmd("arm 02:00:00:00:00:0a 127.0.0.1 5288 Phone"), "arm-ok"), "%s", g_last_cmd);
+    dispatch(WAA_ST_TCP_ACCEPTED, 0);
+    CHECK(!O.activated && !O.pairreq, "not reset at the next attempt's start");
+    cmd("end");
+    dispatch(WAA_ST_INVALID, 0);
+    /* a wired session's activation is not the wireless attempt's */
+    reset();
+    g_real[R_SIGNAL] = (void *)f_signal;
+    attach(&dev_usb_aa); H3(si_usb); dispatch(WAA_ST_CONNECTED, 0);
+    (*(waa_btpair_cb *)(sess + WAA_SESS_BTPAIR_CB))(0, 0);
+    JCIDBUS_signal_create("/com/jci/aapa", "com.jci.aapa", "NotifyBTConnectionComplete");
+    CHECK(!O.activated && !O.pairreq, "a wired session set the wireless fields");
+    ok("A8 pairreq/activated: set by the current wireless attempt's pairing request and NotifyBTConnectionComplete only, "
+       "kept after its end, reset at the next attempt's start, never set by a wired session");
+}
+
 int main(int argc, char **argv)
 {
     if (argc != 2) return 2;
@@ -965,6 +1201,14 @@ int main(int argc, char **argv)
     r5_overflow_waiter_retired();
     r5_ambiguous_identity();
     r5_early_stop();
+    a1_request_on_worker();
+    a2_start_error();
+    a3_usb_aa_present();
+    a4_hold_compaction();
+    a5_event_time();
+    a6_aap_session();
+    a7_log_rotation(argv[1]);
+    a8_activation();
 
     /* R4 with the real control thread on a private directory */
     snprintf(g_dir, sizeof g_dir, "%s", argv[1]);

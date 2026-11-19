@@ -8,6 +8,7 @@ import subprocess
 import time
 
 from gate import private_queue, child  # Codex receiver helpers (sys.path set by gate.py)
+import gateprofile  # noqa: E402  (installs the phone model into peer before anyone imports from it)
 
 PSEUDO = "WAA-02000000000a"
 PHONE_MAC = "02:00:00:00:00:0a"
@@ -162,7 +163,7 @@ def start_stack(r, args, names, binds=()):
     base = r.rig.cmd(list(binds))
     tag = r.rig.root.name
     r.logs["service"] = r.report / f"{tag}-aap_service.log"
-    env = r.guest_env("/data_persist/host_stubs.so", WAA_REQUEST_Q=q1, WAA_EVENT_Q=q2)
+    env = r.guest_env(gateprofile.service_preloads("/data_persist/host_stubs.so"), WAA_REQUEST_Q=q1, WAA_EVENT_Q=q2)
     service = st.enter_context(child(base + ["/usr/bin/aap_service", "disable_hm"], env, r.logs["service"]))
     r.wait("service", "waiting for thread exit")
     r.logs["blm"] = r.report / f"{tag}-blm.log"
@@ -405,7 +406,8 @@ def level2(r, ok, pin_fail=False, stock=False):
         return
     if m.group(1) != "libwaa-jciaapa.so" or c.group(1) != "libwaa-jciaapa.so":
         raise Fail(f"L2: registrations not wrapped: {m.group(0)} / {c.group(0)}")
-    st = r.wait_state(lambda s: s["pin"] == "ok" and s["ready"] == "1", "ready", 30)
+    st = r.wait_state(lambda s: s["pin"] == "ok" and s["ready"] == "1" and s.get("aap_session") == "1",
+                      "ready with the AAP session published (aap_session=1)", 30)
     # R5: the synchronous cost the first H1/H7 call adds to the BLM's init path (pthread_once: find
     # objects, hash both files, resolve, directory/log/FIFO/pipe setup, control-thread creation)
     act = re.search(r"pinned .*\(hashing (\d+) ms, activation (\d+) ms\)", (r.rig.tmp / "waa/log").read_text())
@@ -432,7 +434,7 @@ def level3(r, ok, levels):
     r.wait("blm", rf"IPC devinfo transport=2 serial={PSEUDO}", 10, mark)
     r.wait("blm", r"StartSession: aap_start_session returns 0", 15, mark)
     ok("L3", "a: arm -> aap_update_info listener -> TCP accept -> fake devmgr attach -> BLM StoreDeviceInfo/"
-       "StartSession -> start request at the IPC boundary carries transport 2 -> VersionRequest 1.5")
+       f"StartSession -> start request at the IPC boundary carries transport 2 -> VersionRequest 1.{gateprofile.HU['minor']}")
     hello = client_hello(peer)
     tls, incoming, outgoing, auth = authenticate(peer, hello, r.rig.tmp)
     if auth != b"\x08\x00":
@@ -467,15 +469,56 @@ def level3(r, ok, levels):
     ok("L3", "c: phone opens the video channel + media setup -> AAP_PROJECTION_SETUP -> BLM "
        "ReceiveVideoSinkSetup -> StartBTConnection")
     phone.open_channel(9)
-    phone.bt_pairing_request(9, PHONE_MAC)
-    r.wait("blm", r"RequestBTPairing: Requesting BTPairing", 15, mark)
-    rep = r.dbus(r.hmi_bus, "BTPairingResult", "boolean:true")  # BCA stand-in
-    if rep.returncode:
-        raise Fail(f"L3d: BTPairingResult call failed: {rep.stderr}")
-    r.wait("blm", r"ActivateAapSession: Notify BT Connection Complete", 15, mark)
-    ok("L3", "d: in-session BluetoothPairingRequest -> AAPA_BTPairingRequest; BCA stand-in "
-       "BTPairingResult(true) -> ActivateAapSession (BT connection complete)")
+    level3_activation(r, ok, phone, mark)
     return peer, port
+
+
+ACTIVATION_WAIT_S = 6  # how long the gate watches a connected session without the pairing request
+
+
+def level3_activation(r, ok, phone, mark):
+    """d: activation. The phone sends the in-session pairing request unless it skips it (GAL >= 1.6 with a
+    bonded car); BCA (stand-in: the gate) answers jciAAPA's AAPA_BTPairingRequest with BTPairingResult(true).
+    The shim publishes pairreq/activated (A8): receiver CONNECTED (state=active) is not activation."""
+    Fail = r.Fail
+    st = r.state()
+    if st.get("state") != "active" or st.get("activated") != "0" or st.get("pairreq") != "0":
+        raise Fail(f"L3d: before the pairing step: {st}")
+    if phone.bt_pairing_request(9, PHONE_MAC):
+        r.wait("blm", r"RequestBTPairing: Requesting BTPairing", 15, mark)
+        r.wait_state(lambda s: s.get("pairreq") == "1", "pairreq=1", 5)
+        rep = r.dbus(r.hmi_bus, "BTPairingResult", "boolean:true")  # BCA stand-in
+        if rep.returncode:
+            raise Fail(f"L3d: BTPairingResult call failed: {rep.stderr}")
+        r.wait("blm", r"ActivateAapSession: Notify BT Connection Complete", 15, mark)
+        st = r.wait_state(lambda s: s.get("activated") == "1", "activated=1", 5)
+        ok("L3", f"d ({gateprofile.name()} profile, GAL 1.{gateprofile.HU['minor']}): in-session BluetoothPairingRequest "
+           "-> pairreq=1 -> AAPA_BTPairingRequest; BCA stand-in BTPairingResult(true) -> ActivateAapSession -> "
+           "activated=1")
+        return
+    # the phone skipped the request: the car's case (adv1 fable-b F1)
+    time.sleep(ACTIVATION_WAIT_S)
+    st = r.state()
+    text = r.text("blm")[mark:]
+    stuck = st.get("state") == "active" and st.get("activated") == "0" and st.get("pairreq") == "0" and \
+        "Notify BT Connection Complete" not in text and "RequestBTPairing" not in text
+    if not stuck:
+        raise Fail(f"L3d car: expected a connected, unactivated session without a pairing request: {st}")
+    if os.environ.get("WAA_HARNESS_FALLBACK", "1") != "1":
+        raise Fail(f"L3d ({gateprofile.name()} profile, GAL 1.{gateprofile.HU['minor']}): the phone skipped the "
+                   f"pairing request; the session is connected (state=active) and never activated after "
+                   f"{ACTIVATION_WAIT_S} s: no projection (activated=0 pairreq=0)")
+    # WAITING FOR THE DAEMON (adv1 B11): until the daemon's fallback exists, the gate sends what it will send
+    print("WAITING-FOR-DAEMON B11: the gate stands in for the daemon's activation fallback "
+          "(BTPairingResult(true) on the HMI bus)", flush=True)
+    rep = r.dbus(r.hmi_bus, "BTPairingResult", "boolean:true")
+    if rep.returncode:
+        raise Fail(f"L3d fallback: BTPairingResult call failed: {rep.stderr}")
+    r.wait("blm", r"ActivateAapSession: Notify BT Connection Complete", 15, mark)
+    st = r.wait_state(lambda s: s.get("activated") == "1" and s.get("pairreq") == "0", "activated=1 pairreq=0", 5)
+    ok("L3", f"d ({gateprofile.name()} profile, GAL 1.{gateprofile.HU['minor']}): the phone skipped the pairing "
+       f"request; connected and unactivated for {ACTIVATION_WAIT_S} s (activated=0 pairreq=0); fallback "
+       "BTPairingResult(true) [sent by the gate, WAITING FOR DAEMON B11] -> ActivateAapSession -> activated=1")
 
 
 def shutdown(r, ok, label, port=None):
@@ -609,16 +652,20 @@ def stop_without_init(r, ok):
 
 
 def stop_during_cold_listen(r, ok):
-    """F1b residual: the generation's cold listener request is outstanding (receiver frozen) when the
-    service stop arrives; the stop waits for it (session safety) and the delay is measured."""
+    """F1b residual (v3.4: the request runs on jciAAPA's worker): the generation's cold listener request is
+    RUNNING on the worker (its IPC left the BLM, the receiver is frozen) when the service stop arrives;
+    retirement waits for it (it uses the session) and the delay is measured. A request the worker has not
+    started is withdrawn at the stop instead (unit test a1_request_on_worker)."""
     import signal
     freeze = 3.0
     port = free_port()
     os.killpg(r.service.pid, signal.SIGSTOP)
     try:
+        before = len(r.text("blm"))
         fd = os.open(r.rig.tmp / "waa/ctl", os.O_WRONLY | os.O_NONBLOCK)
         os.write(fd, f"listen 127.0.0.1 {port}\n".encode())
         os.close(fd)
+        r.wait("blm", r"^IPC update-info ", 5, before)  # the worker runs it now
         time.sleep(0.5)
         mark = len(r.text("blm"))
         r.peer("stop")
@@ -632,9 +679,9 @@ def stop_during_cold_listen(r, ok):
     if st.get("retired") != "1" or st.get("last_cmd") != "listen-ok" or \
             re.search(r"PEER crash (pc|lr)=\S+ \S*libwaa", text) or to_destroy is None:
         raise Fail_(r, f"coldlisten: {st} term {to_term} destroy {to_destroy}")
-    ok("L4", f"stop during the cold listener request with the receiver frozen {freeze:.0f} s (+0.5 s before the "
-       f"stop): stop -> ServiceTerm {to_term} ms, stop -> aap_destroy_session {to_destroy} ms (SM stop budget "
-       f"5002 ms); the request completed (listen-ok) before retirement, no fault")
+    ok("L4", f"stop while the cold listener request runs on jciAAPA's worker with the receiver frozen {freeze:.0f} s "
+       f"(stop 0.5 s after its IPC left): stop -> ServiceTerm {to_term} ms, stop -> aap_destroy_session "
+       f"{to_destroy} ms (SM stop budget 5002 ms); the request completed (listen-ok) before retirement, no fault")
 
 
 def Fail_(r, msg):
@@ -650,6 +697,10 @@ def run_chain(args, work, b, shim, report, levels, Rig, preload, guest_env, Fail
         names = {"shutdown-stock": [], "shutdown-stock-product": ["mx5dr", "libpatch"], "pin-fail": ["waa"],
                  "product": ["waa", "mx5dr", "libpatch"]}.get(only, ["waa"])
         return run_one(args, work, b, shim, report, levels, Rig, preload, guest_env, Fail, ok, only, names)
+    if gateprofile.car():  # adv1 A9: the product chain in the owner's car configuration
+        print("== chain product (car profile): LD_PRELOAD waa : mx5dr : libpatch : peer stubs : msgq stubs", flush=True)
+        return run_one(args, work, b, shim, report, levels, Rig, preload, guest_env, Fail, ok, "product-car",
+                       CHAINS["product"])
     for label, names in CHAINS.items():
         if not any(l in levels for l in ("L2", "L3", "L4", "L5")):
             break
@@ -670,6 +721,8 @@ def run_chain(args, work, b, shim, report, levels, Rig, preload, guest_env, Fail
             print(f"== chain shutdown-{variant}", flush=True)
             run_one(args, work, b, shim, report, levels, Rig, preload, guest_env, Fail, ok,
                     "shutdown-" + variant, ["waa"])
+        print("== chain collide: the shim's receiver request next to the BLM's own (A1)", flush=True)
+        run_one(args, work, b, shim, report, levels, Rig, preload, guest_env, Fail, ok, "collide", ["waa"])
     if "L6" in levels:
         from hazard import level6
         try:
@@ -702,7 +755,7 @@ def _run_one(args, work, b, shim, report, levels, Rig, preload, guest_env, Fail,
     r = Run(args, work, b, shim, report, Rig, preload, guest_env, Fail, "chain-" + label + suffix)
     with r.stack:
         from fixture_pki import create_pki
-        create_pki(r.rig.tmp, args.stock / "etc/aap_system_attributes_UCP.xml")
+        create_pki(r.rig.tmp, gateprofile.attributes_xml(args.stock))
         binds = [(r.rig.tmp / "fixture.xml", "/etc/aap_system_attributes_UCP.xml")]
         if label == "pin-fail":
             altered = r.rig.root / "libaap_interface.so"
@@ -726,6 +779,9 @@ def _run_one(args, work, b, shim, report, levels, Rig, preload, guest_env, Fail,
             return
         if label == "shutdown-coldlisten":
             return stop_during_cold_listen(r, ok)
+        if label == "collide":
+            from collide import collide
+            return collide(r, ok)
         if label == "pin-fail":
             return
         if label.startswith("shutdown-stock"):

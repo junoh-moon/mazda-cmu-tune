@@ -26,7 +26,7 @@ MUTATIONS = {
         ("    syscall(SYS_clock_gettime, CLOCK_MONOTONIC, &t); /* glibc's clock_gettime needs librt here */\n",
          "    t.tv_sec = ((time_t (*)(time_t *))dlsym(RTLD_DEFAULT, \"time\"))(0);\n    t.tv_nsec = 0;\n")]),
     7: ("R1: no retirement at the service-stop boundary", ["L0", "L4"], [
-        ("    if (g_pin != PIN_OK) return;\n    /* An `arm` in flight", "    if (1) return;\n    /* An `arm` in flight")]),
+        ("    if (g_pin != PIN_OK) return;\n    /* An `arm` holds", "    if (1) return;\n    /* An `arm` holds")]),
     8: ("R2: an end owes a teardown for a fake attach that never reached the BLM", ["L0"], [
         ("    if (prev < ST_STARTING || O.retired || !O.attach_posted) return;", "    if (prev < ST_STARTING || O.retired) return;")]),
     9: ("R2: a late status 0 during a wired session releases the wired record", ["L0"], [
@@ -47,15 +47,15 @@ MUTATIONS = {
     13: ("R5: an immediate start error keeps the wired claim", ["L0"], [
         ("    if (r && tracked) {", "    if (r && tracked && 0) {")]),
     14: ("R6: a losing arm publishes its identity", ["L0"], [
-        ("    LOCK();\n    if (!why && O.state == ST_ARMING && !O.retired && O.owner != OWN_WIRED) {",
-         "    LOCK();\n    snprintf(O.serial, sizeof O.serial, \"%s\", serial);\n"
-         "    if (!why && O.state == ST_ARMING && !O.retired && O.owner != OWN_WIRED) {")]),
+        ("    LOCK();\n    if (!why && O.state == ST_ARMING && !O.retired && O.owner != OWN_WIRED && !usb_aa_present_locked()) {",
+         "    LOCK();\n    snprintf(O.serial, sizeof O.serial, \"%s\", g_cmd.serial);\n"
+         "    if (!why && O.state == ST_ARMING && !O.retired && O.owner != OWN_WIRED && !usb_aa_present_locked()) {")]),
     15: ("T1: every arm does receiver IPC (no listener reuse)", ["L0"], [
-        ("    if (g_lst_port == port && !strcmp(g_lst_ip, ip) && listener_alive(ip, port)) return 0;",
-         "    if (g_lst_port == port && !strcmp(g_lst_ip, ip) && listener_alive(ip, port) && 0) return 0;")]),
+        ("    return g_lst_port == port && !strcmp(g_lst_ip, ip) && listener_alive(ip, port);",
+         "    return g_lst_port == port && !strcmp(g_lst_ip, ip) && listener_alive(ip, port) && 0;")]),
     16: ("T1: listener reuse without the liveness check", ["L0"], [
-        ("    if (g_lst_port == port && !strcmp(g_lst_ip, ip) && listener_alive(ip, port)) return 0;",
-         "    if (g_lst_port == port && !strcmp(g_lst_ip, ip) && (listener_alive(ip, port) || 1)) return 0;")]),
+        ("    return g_lst_port == port && !strcmp(g_lst_ip, ip) && listener_alive(ip, port);",
+         "    return g_lst_port == port && !strcmp(g_lst_ip, ip) && (listener_alive(ip, port) || 1);")]),
     17: ("T2: the dispatcher delivers a queued fake attach without re-validating it", ["L0"], [
         ("        go = h.kind == K_FAKE_DETACH || (O.state == ST_STARTING && O.attempt == h.token);",
          "        go = 1;")]),
@@ -110,6 +110,31 @@ MUTATIONS = {
          "            if (i == PUB_SLOTS) {} /* not recorded: identity knowledge is incomplete */")]),
     35: ("R5-4: a stop before activation is forgotten", ["L0"], [
         ("            if (!now) g_early_stop = 1; /* R5-4", "            if (!now) {} /* R5-4")]),
+    # adversarial round 1 (adv1/TRIAGE.md A1-A8)
+    36: ("A1: the receiver request runs on the control thread (a second requester next to the BLM worker)", ["L4"], [
+        ("        worker_service();\n    return r;", "        {}\n    return r;"),
+        ("        if (poll_command()) lines_left = 1;", "        worker_service();\n        if (poll_command()) lines_left = 1;")]),
+    37: ("A2: a failed own start does not end the attempt", ["L0"], [
+        ("        if (mine && !O.retired && O.state == ST_STARTING) {", "        if (0) {")]),
+    38: ("A2: cleanup=unconfirmed survives a later session's progress", ["L0"], [
+        ("                if (O.unconfirmed) { O.unconfirmed = 0; O.seq++; }", "                {}")]),
+    39: ("A3: readiness ignores a published USB AA device", ["L0"], [
+        (": usb_aa_present_locked() ? \"usb-aa-attached\"", ": 0 ? \"usb-aa-attached\"")]),
+    40: ("A4: hold room counted as the ring span (dead entries count)", ["L0"], [
+        ("    if (live_count_locked() >= room) return 0;", "    if (live_count_locked() * 0 + g_hold_w - g_hold_r >= room) return 0;")]),
+    41: ("A4: a CDRP type 0 after its cancelled store is queued", ["L0"], [
+        ("        if (gone || take_cancelled_locked(h.gen, h.serial)) {", "        if (gone || (take_cancelled_locked(h.gen, h.serial) && 0)) {")]),
+    42: ("A5: ring events carry no event time", ["L0"], [
+        ("    e->t = (uint32_t)mono_ms();\n", "")]),
+    43: ("A6: aap_session is not published", ["L0", "L2"], [
+        ("    if (changed) { O.aap_session = up; O.seq++; }", "    if (changed) { O.seq++; }")]),
+    44: ("A8: a wired session sets the wireless activation fields", ["L0"], [
+        ("    return !O.retired && O.state >= ST_STARTING && O.owner == OWN_WIRELESS && O.owner_attempt == O.attempt;",
+         "    return !O.retired;")]),
+    45: ("A8: activated/pairreq not reset at the next attempt", ["L0"], [
+        ("                    O.activated = O.pairreq = 0; /* A8: describe this attempt from now on */\n", "")]),
+    46: ("A7: the log truncates instead of rotating", ["L0"], [
+        ("        int fd = rename(p, q) ? -1 : open(", "        int fd = 1 ? -1 : open(")]),
 }
 
 

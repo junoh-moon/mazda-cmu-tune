@@ -28,4 +28,9 @@ fi
 [ -n "${MX5DR_ARM_BUILD:-}" ] && [ -r "$MX5DR_ARM_BUILD/libmx5dr.so" ] || skip "set MX5DR_ARM_BUILD to the aa-dr ARM build"
 python3 -c 'import cryptography' && /usr/bin/python3 -c 'import dbus, gi' || skip "Python fixture dependencies"
 export PYTHONDONTWRITEBYTECODE=1
+# adv1 A9: WAA_PROFILE=car runs the owner's car configuration (waa/tests/blm/gateprofile.py); its private
+# inputs come from WAA_CAR_PROFILE. joined.py's pairing step needs the change listed in the A8/A9 report
+# before the car profile can pass (it waits for the daemon's B11 fallback).
+export WAA_PROFILE=${WAA_PROFILE:-stock}
+export WAA_CAR_PROFILE=${WAA_CAR_PROFILE:-"$main/private/car-profile"}
 exec python3 "$here/joined.py" --stock "$stock" --qemu "$qemu" --proot "$proot" --cross "$cross" --libpatch "$patch" --mx5dr "$MX5DR_ARM_BUILD/libmx5dr.so" "$@"

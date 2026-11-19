@@ -79,6 +79,22 @@ control is missed or stale. Every control is caught deterministically: the L0 on
 calls or the injected interleaving, 1/2/4 by single-observation checks on every stop/start/registration,
 3 by a 5 s block against the 2 s L5 budget, 6 by a +1 day clock jump against the 30 s start timer.
 
+## Adversarial round 1 (adv1/TRIAGE.md A1-A9)
+
+- **Profiles.** `run.sh` runs the stock profile, then the product chain (L2/L3) in the **car profile**
+  (`gateprofile.py`): `libpatch-aap_service.so` preloaded into aap_service with the car's `libpatch.conf`
+  (`use_protocol_v1_6 = true`: the receiver announces GAL 1.6), oem-aa-mod's attribute XML, and a phone that
+  behaves like Gearhead 17.9 (answers with the head unit's version; at minor >= 6 with a bonded car it skips
+  the in-session Bluetooth pairing request). Private inputs: `$WAA_CAR_PROFILE` (default
+  `<main>/private/car-profile`); `WAA_PROFILES=stock` runs the stock profile only.
+  L3 d checks `pairreq`/`activated` (A8). In the car profile the session is connected and not activated
+  until the fallback `BTPairingResult(true)` is sent; until the daemon sends it (adv1 B11) the gate sends it
+  and prints `WAITING-FOR-DAEMON B11`; `WAA_HARNESS_FALLBACK=0` shows the failure.
+- **Chain `collide`** (L4, `collide.py`): fable-a's reproductions of the shim's receiver request next to the
+  BLM worker's own requests (listen + USB AA attach with a frozen receiver, the reverse order, 12 offsets on a
+  healthy receiver) and the cost of the request on the worker with a receiver that does not answer.
+- **L0** `a1_request_on_worker` .. `a8_activation` (unit_shim.c), mutations 36-46.
+
 ## Stall capture (stock BLM worker stalls)
 
 `blocktrace.h` (included by `peer_stubs.c`) records per thread the blocking call it is in (locks,

@@ -17,6 +17,15 @@
  *   H8 RM_CONS_UnsubscribeFromEvent      lifecycle boundary: AapConnectionManager::UnInit calls it
  *                                        (via UnsubscribeFromRMEvent) before RaceAap::UnInit calls
  *                                        aap_destroy_session; the shim retires here.
+ *   H9 SM_SVC_IsRunning                  the service loop's stop: retires (sticky before activation)
+ *   H10 SM_SVC_HandlePing                runs as a job on jciAAPA's single worker thread (the thread of
+ *                                        every BLM aap_* request): the shim's own receiver request
+ *                                        (listener) runs here, never concurrently with a BLM request;
+ *                                        also samples the AAP session's availability
+ *   H4b (data) session pairing-request callback word (+0x34), chained: the phone's in-session
+ *                                        Bluetooth pairing request reached jciAAPA (`pairreq`)
+ *   H11 JCIDBUS_signal_create            the BLM's NotifyBTConnectionComplete signal: jciAAPA
+ *                                        activated the session (`activated`)
  *
  * Ownership: one mutex (g_mx) protects the ownership record (attempt state and token, receiver
  * session owner, teardown, held-event ring, identity, readiness inputs). Critical sections only
@@ -57,9 +66,10 @@ static const char *const state_name[] = {"idle", "arming", "armed", "starting", 
 enum { PIN_PENDING, PIN_OK, PIN_FAILED };
 static const char *const pin_name[] = {"pending", "ok", "failed"};
 enum { END_NONE, END_CONTROL, END_USB_AA, END_MODE_MTP, END_DISCONNECTED, END_SESSION_GONE,
-       END_START_TIMEOUT, END_WIRED, END_OVERFLOW, END_SERVICE_STOP, END_COUNT };
+       END_START_TIMEOUT, END_WIRED, END_OVERFLOW, END_SERVICE_STOP, END_START_ERROR, END_COUNT };
 static const char *const end_name[] = {"none", "control", "usb-aa-attach", "connect-mode-mtp",
-    "disconnected", "session-stopped", "start-timeout", "wired-session", "hold-overflow", "service-stop"};
+    "disconnected", "session-stopped", "start-timeout", "wired-session", "hold-overflow", "service-stop",
+    "start-error"};
 enum { OWN_NONE, OWN_WIRELESS, OWN_WIRED };
 
 /* ---- ownership record (g_mx) ------------------------------------------------------------ */
@@ -85,6 +95,8 @@ static struct {
     unsigned ended, seq;
     char serial[WAA_DEVINFO_FIELD], name[WAA_DEVINFO_FIELD], mac[18];
     void *obs_session;         /* session the observer was installed on (retired at the boundary) */
+    int activated, pairreq;    /* latest attempt: jciAAPA activated it / the phone's pairing request seen */
+    int aap_session;           /* the stock AAP session exists and is connected to aap_service */
 } O;
 static volatile int g_pin = PIN_PENDING;
 
@@ -109,18 +121,22 @@ static void wake(void)
 enum { EV_FAKE_ATTACH = 1, EV_FAKE_DETACH, EV_START_WIFI, EV_DEVCONN_WIFI, EV_CDRP_SWALLOW,
        EV_SETTINGS_FAKE, EV_HOLD, EV_REPLAY, EV_STATUS, EV_REGISTERED, EV_CDRP_REGISTERED,
        EV_OBSERVER, EV_CANCEL_HELD, EV_OVERFLOW, EV_WIRED_START, EV_CONFIRM_SWALLOW, EV_RETIRED,
-       EV_DROP_STALE, EV_START_ERROR };
+       EV_DROP_STALE, EV_START_ERROR, EV_DIRECT, EV_START_RESULT, EV_PAIRREQ, EV_ACTIVATED, EV_REQUEST,
+       EV_START_ENDED };
 static const char *const ev_name[] = {"", "fake-attach", "fake-detach", "start-transport-2",
     "devconn-transport-2", "cdrp-set-swallowed", "settings-answered", "hold", "replay", "status",
     "devmgr-registered", "cdrp-registered", "observer-installed", "held-cancelled", "hold-overflow",
-    "wired-start", "cdrp-confirm-swallowed", "retired", "held-stale-dropped", "start-error"};
-struct ev { volatile uint32_t seq; uint32_t code, a, b; };
+    "wired-start", "cdrp-confirm-swallowed", "retired", "held-stale-dropped", "start-error", "direct",
+    "start-result", "pairing-request", "activated", "receiver-request", "attempt-start-error"};
+/* t: the event's own monotonic ms (low 32 bits), taken when it happened, not when it is logged */
+struct ev { volatile uint32_t seq; uint32_t t, code, a, b; };
 static struct ev g_ring[64];
 static volatile uint32_t g_ring_w;
 static void push(uint32_t code, uint32_t a, uint32_t b)
 {
     uint32_t i = __sync_fetch_and_add(&g_ring_w, 1);
     struct ev *e = &g_ring[i & 63];
+    e->t = (uint32_t)mono_ms();
     e->code = code; e->a = a; e->b = b;
     __sync_synchronize();
     e->seq = i + 1;
@@ -128,15 +144,15 @@ static void push(uint32_t code, uint32_t a, uint32_t b)
 
 /* ---- real functions --------------------------------------------------------------------- */
 enum { R_REGISTER, R_SETTINGS, R_START, R_DEVCONN, R_CDRP_SET, R_CDRP_CONFIRM, R_CDRP_ENABLE,
-       R_RM_UNSUB, R_UPDATE, R_COUNT };
+       R_RM_UNSUB, R_UPDATE, R_SIGNAL, R_COUNT };
 static void *volatile g_real[R_COUNT];
 static const char *const r_lib[R_COUNT] = {"libdevmgr_interface.so", "libdevmgr_interface.so",
     "libaap_interface.so", "libaap_interface.so", "libjcicdrp_client.so", "libjcicdrp_client.so",
-    "libjcicdrp_client.so", "libjcirm_consumer.so", "libaap_interface.so"};
+    "libjcicdrp_client.so", "libjcirm_consumer.so", "libaap_interface.so", "libjcidbus.so"};
 static const char *const r_name[R_COUNT] = {"eDevMgrRegisterProcess", "eDevMgrGetDeviceSettings",
     "aap_start_session", "aap_device_connection_status", "CDRP_SetDeviceSettings",
     "CDRP_SetConfirmationDialogResult", "CDRP_ConnectedDeviceSignal_enable", "RM_CONS_UnsubscribeFromEvent",
-    "aap_update_info"};
+    "aap_update_info", "JCIDBUS_signal_create"};
 static void *real(int i) /* errno-preserving; resolved during activation */
 {
     void *p = g_real[i];
@@ -232,7 +248,7 @@ static void cond_init(void)
 /* Published physical identities (F4): a devmgr device whose enable crossed the dispatch boundary
  * (until its disable crossed it), and CDRP serials whose type-4 store crossed it (until type 0). */
 #define PUB_SLOTS 8
-static struct { int used; unsigned gen; uint32_t handle; char serial[SERIAL_MAX + 1]; } g_pub_dev[PUB_SLOTS];
+static struct { int used, aa; unsigned gen; uint32_t handle; char serial[SERIAL_MAX + 1]; } g_pub_dev[PUB_SLOTS];
 static struct { int used; unsigned gen; char serial[SERIAL_MAX + 1]; } g_pub_store[PUB_SLOTS];
 /* Same physical device: same registration and handle, and the same serial when both have one. */
 static int same_dev(unsigned g1, uint32_t h1, const char *s1, unsigned g2, uint32_t h2, const char *s2)
@@ -280,6 +296,7 @@ static void published_locked(const struct held *h)
             if (i == PUB_SLOTS) g_pub_unsure = 1; /* not recorded: identity knowledge is incomplete */
             else {
                 g_pub_dev[i].used = 1; g_pub_dev[i].gen = h->gen; g_pub_dev[i].handle = h->info.handle;
+                g_pub_dev[i].aa = h->info.type == WAA_DEVTYPE_AA;
                 memcpy(g_pub_dev[i].serial, s, sizeof s);
             }
         }
@@ -299,10 +316,57 @@ static void published_locked(const struct held *h)
     }
 }
 
+/* A3: a USB AA phone whose attach reached the BLM and has not left: its wired start may still be
+ * queued on the worker (before H3 records the wired owner), so no wireless arm may win meanwhile. */
+static int usb_aa_present_locked(void)
+{
+    for (int i = 0; i < PUB_SLOTS; i++)
+        if (g_pub_dev[i].used && g_pub_dev[i].aa && g_pub_dev[i].gen == g_reg_gen) return 1;
+    return 0;
+}
 static int live_locked(void)
 {
     while (g_hold_r != g_hold_w && g_hold[g_hold_r % HOLD_SLOTS].dead) g_hold_r++;
     return g_hold_r != g_hold_w;
+}
+/* A4: room is counted in live entries; dead entries behind a live one are squeezed out (order kept). */
+static unsigned live_count_locked(void)
+{
+    unsigned n = 0;
+    for (unsigned i = g_hold_r; i != g_hold_w; i++) n += !g_hold[i % HOLD_SLOTS].dead;
+    return n;
+}
+static void compact_locked(void)
+{
+    unsigned w = g_hold_r;
+    for (unsigned i = g_hold_r; i != g_hold_w; i++)
+        if (!g_hold[i % HOLD_SLOTS].dead) {
+            if (w != i) g_hold[w % HOLD_SLOTS] = g_hold[i % HOLD_SLOTS];
+            w++;
+        }
+    g_hold_w = w;
+}
+/* A4: serials whose unpublished CDRP store a devmgr departure cancelled: their later CDRP type 0 has
+ * nothing left to undo in the BLM and is swallowed too (one entry per serial, oldest overwritten). */
+#define CANCELLED_SLOTS 8
+static struct { int used; unsigned gen; char serial[SERIAL_MAX + 1]; } g_cancelled[CANCELLED_SLOTS];
+static unsigned g_cancelled_w;
+static void remember_cancelled_locked(unsigned gen, const char *serial)
+{
+    for (int i = 0; i < CANCELLED_SLOTS; i++)
+        if (g_cancelled[i].used && g_cancelled[i].gen == gen && !strcmp(g_cancelled[i].serial, serial)) return;
+    unsigned i = g_cancelled_w++ % CANCELLED_SLOTS;
+    g_cancelled[i].used = 1; g_cancelled[i].gen = gen;
+    snprintf(g_cancelled[i].serial, sizeof g_cancelled[i].serial, "%s", serial);
+}
+static int take_cancelled_locked(unsigned gen, const char *serial)
+{
+    for (int i = 0; i < CANCELLED_SLOTS; i++)
+        if (g_cancelled[i].used && g_cancelled[i].gen == gen && !strcmp(g_cancelled[i].serial, serial)) {
+            g_cancelled[i].used = 0;
+            return 1;
+        }
+    return 0;
 }
 static void kill_locked(struct held *h)
 {
@@ -352,7 +416,8 @@ static int append_locked(const struct held *h)
 {
     unsigned room = PHYS(h->kind) ? HOLD_PHYS : HOLD_SLOTS; /* fake events keep a reserve */
     live_locked();
-    if (g_hold_w - g_hold_r >= room) return 0;
+    if (live_count_locked() >= room) return 0;
+    if (g_hold_w - g_hold_r >= HOLD_SLOTS) compact_locked(); /* the ring is full of gaps */
     g_hold[g_hold_w % HOLD_SLOTS] = *h;
     g_hold_w++;
     if (h->kind == K_FAKE_DETACH) g_fake_detach_owed++;
@@ -482,6 +547,9 @@ static void physical_unlock(struct held *h)
         take_slot_locked();
         published_locked(h);
         en = g_orig.enabled; dis = g_orig.disabled; cd = g_cdrp_cb;
+        /* A5: one line per physical event delivered directly: kind | type << 8, devmgr handle */
+        push(EV_DIRECT, (uint32_t)h->kind | (h->kind == K_CDRP ? h->type : h->info.type) << 8,
+             h->kind == K_CDRP ? 0 : h->info.handle);
     }
     UNLOCK();
     if (direct) {
@@ -511,8 +579,10 @@ static int cancel_unpublished_locked(unsigned gen, uint32_t handle, const char *
     for (unsigned i = g_hold_r; n && serial[0] && i != g_hold_w; i++) {
         struct held *h = &g_hold[i % HOLD_SLOTS];
         if (!h->dead && h->kind == K_CDRP && h->type == 4 && !strcmp(h->serial, serial) &&
-            !store_published_locked(h->gen, serial))
+            !store_published_locked(h->gen, serial)) {
             kill_locked(h);
+            remember_cancelled_locked(h->gen, serial);
+        }
     }
     if (n) { O.seq++; push(EV_CANCEL_HELD, handle, (uint32_t)n); }
     return n;
@@ -596,7 +666,9 @@ EXPORT int eDevMgrGetDeviceSettings(uint32_t proc, uint32_t handle, uint32_t *ou
 
 /* ---- H4: observer ----------------------------------------------------------------------- */
 static volatile waa_status_cb g_prev_status;
+static volatile waa_btpair_cb g_prev_btpair;
 static int status_observer(void *user, void *info);
+static int btpair_observer(void *user, void *event);
 /* Only with a session known to be live: from H3 (the BLM is using it) or at `arm` (g_arm_mx held,
  * so the retirement boundary, and with it destroy, cannot run). */
 static void install_observer(uint8_t *s)
@@ -608,6 +680,14 @@ static void install_observer(uint8_t *s)
         g_prev_status = cur;
         __sync_synchronize();
         *cb = status_observer; /* one aligned word; the dispatcher reads it per callback */
+        __sync_synchronize();
+    }
+    waa_btpair_cb *pb = (waa_btpair_cb *)(s + WAA_SESS_BTPAIR_CB);
+    waa_btpair_cb pcur = *pb;
+    if (pcur && pcur != btpair_observer) { /* same rule: never over a NULL (no NULL check in the dispatcher) */
+        g_prev_btpair = pcur;
+        __sync_synchronize();
+        *pb = btpair_observer;
         __sync_synchronize();
     }
     LOCK();
@@ -659,7 +739,9 @@ EXPORT int aap_start_session(void **session, uint8_t *start_info)
     }
     fn real_ = (fn)real(R_START);
     int r = real_ ? real_(session, start_info) : -1;
+    if (tracked) push(EV_START_RESULT, (uint32_t)r, (uint32_t)mine); /* A5 */
     if (r && tracked) { /* an immediate failure starts no session: undo the claim */
+        int ended = 0;
         LOCK();
         if ((mine && O.owner == OWN_WIRELESS) || (!mine && O.owner == OWN_WIRED)) {
             O.owner = prev_owner;
@@ -668,8 +750,22 @@ EXPORT int aap_start_session(void **session, uint8_t *start_info)
             O.wired_down = prev_wd;
             O.seq++;
         }
+        /* A2: the attempt's own start failed synchronously: no receiver session exists, so no status
+         * (and no terminal status) will come for it. End it now; the fake detach takes the BLM out of
+         * "start requested"; nothing is owed. */
+        if (mine && !O.retired && O.state == ST_STARTING) {
+            O.state = ST_IDLE;
+            O.end_reason = END_START_ERROR;
+            O.end_detail = (uint32_t)r;
+            O.ended++;
+            O.teardown = 0;
+            O.detach_pending = 0;
+            if (O.attach_posted) enqueue_fake_locked(K_FAKE_DETACH, O.attempt);
+            O.seq++;
+            ended = 1;
+        }
         UNLOCK();
-        push(EV_START_ERROR, (uint32_t)r, 0);
+        push(ended ? EV_START_ENDED : EV_START_ERROR, (uint32_t)r, 0);
         wake();
     }
     return r;
@@ -740,7 +836,9 @@ static void w_cdrp(void *conn, uint32_t type, const char *serial, uint32_t len, 
                 gone++;
             }
         }
-        if (gone) { O.seq++; push(EV_CANCEL_HELD, 0, (uint32_t)gone); UNLOCK(); wake(); return; }
+        if (gone || take_cancelled_locked(h.gen, h.serial)) {
+            O.seq++; push(EV_CANCEL_HELD, 0, (uint32_t)gone); UNLOCK(); wake(); return;
+        }
     }
     physical_unlock(&h);
 }
@@ -788,14 +886,17 @@ EXPORT int CDRP_ConnectedDeviceSignal_enable(void *conn, uint32_t enable, waa_cd
     return r;
 }
 
+/* The shim's receiver request, executed on jciAAPA's worker (H10, A1). g_mx. */
+static struct { int pending, running, done, rc; char ip[64]; unsigned port; long long posted, ms; } g_req;
+static int req_not_running(void) { return !g_req.running; }
+
 /* ---- H8: lifecycle boundary ------------------------------------------------------------- */
 static int write_state_from(const char *tmpname);
 static volatile int g_drain_stalled;
 static void retire(void)
 {
     if (g_pin != PIN_OK) return;
-    /* An `arm` in flight: local admission (milliseconds) unless it is the generation's cold listener
-     * request (see cmd_listen / CONTROL.md: issued at boot). Its session is in use: we must wait. */
+    /* An `arm` holds g_arm_mx only while it installs the observer on the live session (no IPC). */
     pthread_mutex_lock(&g_arm_mx);
     LOCK();
     int first = !O.retired;
@@ -809,6 +910,10 @@ static void retire(void)
         for (unsigned i = g_hold_r; i != g_hold_w; i++) kill_locked(&g_hold[i % HOLD_SLOTS]); /* backlog dropped */
         O.seq++;
     }
+    /* A receiver request not yet picked up by the worker is withdrawn; one running on the worker uses
+     * the session and is waited for (bounded by libaap_interface's own 6 s reply wait). */
+    if (g_req.pending) { g_req.pending = 0; g_req.done = 1; g_req.rc = -3; }
+    wait_until_locked(req_not_running, -1);
     /* Drain: the one delivery already inside a BLM callback (a worker-queue post) must return before
      * the BLM tears down. A stall is reported, never treated as permission to go on into a target
      * that is being destroyed: we keep waiting (the BLM itself is then wedged; its own stop fails). */
@@ -914,13 +1019,19 @@ static int status_observer(void *user, void *info)
                     O.attempt++;
                     O.progress = 0;
                     O.attach_posted = 0;
+                    O.activated = O.pairreq = 0; /* A8: describe this attempt from now on */
                     O.seq++;
                     /* worker: StoreDeviceInfo + StartSession; the dispatcher re-validates the token */
                     enqueue_fake_locked(K_FAKE_ATTACH, O.attempt);
                 }
             }
         } else if (O.owner == OWN_WIRED) {
-            if (st == WAA_ST_CONNECTING || st == WAA_ST_CONNECTED) O.wired_progress = 1;
+            if (st == WAA_ST_CONNECTING || st == WAA_ST_CONNECTED) {
+                O.wired_progress = 1;
+                /* A2: the receiver runs one session at a time: a later session that makes progress
+                 * proves the unconfirmed wireless session is gone */
+                if (O.unconfirmed) { O.unconfirmed = 0; O.seq++; }
+            }
             else if (st == WAA_ST_DISCONNECTED) { O.wired_down = 1; O.seq++; }
             else if (st == WAA_ST_INVALID) {
                 if (O.unconfirmed && !O.wired_progress && !O.wired_down) {
@@ -981,11 +1092,105 @@ static int status_observer(void *user, void *info)
     return r;
 }
 
+/* ---- A8: pairing request and activation of the current wireless attempt ------------------ */
+/* g_mx held: the receiver session belongs to the current wireless attempt */
+static int current_wireless_locked(void)
+{
+    return !O.retired && O.state >= ST_STARTING && O.owner == OWN_WIRELESS && O.owner_attempt == O.attempt;
+}
+/* H4b (libaap_interface callback thread): the phone's in-session Bluetooth pairing request. */
+static int btpair_observer(void *user, void *event)
+{
+    LOCK();
+    int mine = current_wireless_locked() && !O.pairreq;
+    if (mine) { O.pairreq = 1; O.seq++; }
+    UNLOCK();
+    push(EV_PAIRREQ, (uint32_t)mine, 0);
+    if (mine) wake();
+    waa_btpair_cb prev = g_prev_btpair;
+    return prev ? prev(user, event) : 0;
+}
+/* H11: the BLM's only NotifyBTConnectionComplete signal is built in ActivateAapSession. */
+EXPORT void *JCIDBUS_signal_create(const char *path, const char *iface, const char *member)
+{
+    typedef void *(*fn)(const char *, const char *, const char *);
+    if (g_pin == PIN_OK && member && member[0] == 'N' && !strcmp(member, WAA_ACTIVATION_SIGNAL)) {
+        Dl_info i;
+        if (g_blm_base && dladdr(__builtin_return_address(0), &i) && (uintptr_t)i.dli_fbase == g_blm_base) {
+            LOCK();
+            int mine = current_wireless_locked() && !O.activated;
+            if (mine) { O.activated = 1; O.seq++; }
+            UNLOCK();
+            push(EV_ACTIVATED, (uint32_t)mine, 0);
+            if (mine) wake();
+        }
+    }
+    fn real_ = (fn)real(R_SIGNAL);
+    return real_ ? real_(path, iface, member) : 0;
+}
+
+/* ---- H10: jciAAPA's worker (A1, A6) --------------------------------------------------------
+ * libaap_interface serves one synchronous request per session at a time: its request function holds
+ * the session mutex only until it waits for the reply (the condition wait releases it), and a second
+ * requester that finds the pending-reply slot taken gets 0x109 at once (comm_create_send_req_and_
+ * wait_for_response 0x132f0 -> aap_send_reqmsg_and_await_resp 0x12e44). jciAAPA issues every request
+ * from its single worker thread (CWorkThread, AapProc+8), so the shim's own request runs there too:
+ * ServiceRun posts SendPing -> SM_SVC_HandlePing as a worker job on every loop pass (<= 1 s). */
+static int request_listener(uint8_t *s, const char *ip, unsigned port);
+static void worker_service(void)
+{
+    char ip[64];
+    unsigned port = 0;
+    LOCK();
+    if (O.retired) { UNLOCK(); return; }
+    uint8_t *s = g_iface_bias ? *(uint8_t **)(g_iface_bias + WAA_IFACE_G_SESSION) : 0;
+    int up = s && s[WAA_SESS_CONNECTED];
+    int changed = up != O.aap_session;
+    if (changed) { O.aap_session = up; O.seq++; }
+    int go = g_req.pending;
+    if (go) {
+        g_req.pending = 0;
+        g_req.running = 1; /* the retirement boundary waits for it (the session is in use) */
+        snprintf(ip, sizeof ip, "%s", g_req.ip);
+        port = g_req.port;
+    }
+    UNLOCK();
+    if (go) {
+        long long t0 = mono_ms();
+        int rc = up ? request_listener(s, ip, port) : -2;
+        LOCK();
+        g_req.running = 0;
+        g_req.done = 1;
+        g_req.rc = rc;
+        g_req.ms = mono_ms() - t0;
+        pthread_once(&g_cond_once, cond_init);
+        pthread_cond_broadcast(&g_done);
+        UNLOCK();
+        push(EV_REQUEST, (uint32_t)rc, (uint32_t)(mono_ms() - t0));
+    }
+    if (go || changed) wake();
+}
+EXPORT int SM_SVC_HandlePing(void *ctx)
+{
+    static int (*next)(void *);
+    if (!next) {
+        int e = errno;
+        next = (int (*)(void *))dlsym(RTLD_NEXT, "SM_SVC_HandlePing");
+        errno = e;
+    }
+    int r = next ? next(ctx) : 0; /* the service manager's answer first */
+    Dl_info i;
+    if (g_pin == PIN_OK && g_blm_base && dladdr(__builtin_return_address(0), &i) && (uintptr_t)i.dli_fbase == g_blm_base)
+        worker_service();
+    return r;
+}
+
 /* ======================================================================================= */
 /* Control thread (all file I/O, hashing, IPC, replay)                                      */
 /* ======================================================================================= */
 static char g_dir[96] = "/tmp/waa";
 static int g_log = -1;
+#define LOG_ROTATE 131072 /* A7: log + log.1, at most 2 x 128 KiB; a session's beginning survives one rotation */
 static const char *g_last_cmd = "none";
 static unsigned g_cmd_seq;
 static char g_gen[64];
@@ -1001,7 +1206,14 @@ static void lg(const char *fmt, ...)
     va_end(ap);
     if (n > (int)sizeof b - 1) n = sizeof b - 1;
     struct stat s;
-    if (!fstat(g_log, &s) && s.st_size > 256 * 1024 && ftruncate(g_log, 0)) {}
+    if (!fstat(g_log, &s) && s.st_size > LOG_ROTATE) {
+        char p[128], q[128];
+        snprintf(p, sizeof p, "%s/log", g_dir);
+        snprintf(q, sizeof q, "%s/log.1", g_dir);
+        int fd = rename(p, q) ? -1 : open(p, O_WRONLY | O_CREAT | O_EXCL | O_APPEND | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC, 0600);
+        if (fd >= 0) { close(g_log); g_log = fd; }
+        else if (ftruncate(g_log, 0)) {} /* cannot rotate: bounded as before */
+    }
     if (write(g_log, b, (size_t)n) < 0) {}
 }
 static void drain_ring(void)
@@ -1013,7 +1225,7 @@ static void drain_ring(void)
             if ((int32_t)(g_ring_w - r) > 64) { lg("event ring overrun\n"); r = g_ring_w - 64; continue; }
             break;
         }
-        lg("ev %s a=%#x b=%#x\n", e->code < sizeof ev_name / sizeof *ev_name ? ev_name[e->code] : "?", e->a, e->b);
+        lg("ev @%u %s a=%#x b=%#x\n", e->t, e->code < sizeof ev_name / sizeof *ev_name ? ev_name[e->code] : "?", e->a, e->b);
         r++;
     }
 }
@@ -1023,7 +1235,8 @@ static const char *why_not_ready_locked(void)
 {
     return g_pin != PIN_OK ? "pin" : O.retired ? "retired" : O.overflow ? "hold-overflow"
          : O.state != ST_IDLE ? "busy" : O.teardown ? "teardown" : O.unconfirmed ? "cleanup-unconfirmed"
-         : O.owner == OWN_WIRED ? "wired-session" : !O.registered ? "no-devmgr-registration"
+         : O.owner == OWN_WIRED ? "wired-session" : usb_aa_present_locked() ? "usb-aa-attached"
+         : !O.registered ? "no-devmgr-registration"
          : !O.cdrp_registered ? "no-cdrp-registration"
          : !g_acm || g_acm[WAA_ACM_INITIALISED] != 1 ? "blm-init" /* ACM::Init sets it last (0x79b00) */
          : live_locked() || g_in_flight ? "held-events" : 0;
@@ -1040,12 +1253,13 @@ static int write_state_from(const char *tmpname) /* each writer thread has its o
     int er = o.end_reason;
     int n = snprintf(b, sizeof b,
         "gen=%s seq=%u ready=%d why=%s state=%s teardown=%d cleanup=%s pin=%s retired=%d overflow=%d "
-        "wired_busy=%d serial=%s ended=%u last_end=%s last_detail=%#x cmd_seq=%u last_cmd=%s drain=%s\n",
+        "wired_busy=%d serial=%s ended=%u last_end=%s last_detail=%#x cmd_seq=%u last_cmd=%s drain=%s "
+        "aap_session=%d activated=%d pairreq=%d\n",
         g_gen, o.seq, !why, why ? why : "-", state_name[o.state], o.teardown,
         o.unconfirmed ? "unconfirmed" : "confirmed", pin_name[g_pin], o.retired, o.overflow,
         o.owner == OWN_WIRED, o.serial[0] ? o.serial : "-", o.ended,
         er >= 0 && er < END_COUNT ? end_name[er] : "?", o.end_detail, g_cmd_seq, g_last_cmd,
-        g_drain_stalled ? "stalled" : "ok");
+        g_drain_stalled ? "stalled" : "ok", o.aap_session, o.activated, o.pairreq);
     unlink(tmp);
     int fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
     if (fd < 0) return -1;
@@ -1124,66 +1338,127 @@ static int request_listener(uint8_t *s, const char *ip, unsigned port)
     return upd(&session, &info);
 }
 
-/* The receiver listener for ip:port: local if this generation's listener still listens, otherwise one
- * synchronous update IPC (g_arm_mx held by the caller; the session is live). */
-static int ensure_listener(uint8_t *s, const char *ip, unsigned port)
+/* ---- commands that need the receiver (A1) ---------------------------------------------------
+ * The listener for ip:port is local if this generation's listener still listens; otherwise the
+ * request is handed to jciAAPA's worker (H10) and the command completes when the worker reports, so
+ * the control thread never calls into libaap_interface. One command is outstanding at a time (the
+ * contract); the FIFO is not read meanwhile. A request the worker has not picked up within 2 s is
+ * withdrawn (`worker-busy`); a running one is bounded by libaap_interface's 6 s reply wait. */
+#define PICKUP_MS 2000
+enum { CMD_NONE, CMD_LISTEN, CMD_ARM };
+static struct {
+    int kind;
+    char ip[64]; unsigned port;
+    char serial[WAA_DEVINFO_FIELD], mac[18], name[WAA_DEVINFO_FIELD];
+} g_cmd; /* control thread only */
+static char g_reply[96];
+static int listener_local(const char *ip, unsigned port)
 {
-    if (g_lst_port == port && !strcmp(g_lst_ip, ip) && listener_alive(ip, port)) return 0;
-    g_lst_port = 0;
-    int rc = request_listener(s, ip, port);
-    if (!rc) { snprintf(g_lst_ip, sizeof g_lst_ip, "%s", ip); g_lst_port = port; }
-    return rc;
+    return g_lst_port == port && !strcmp(g_lst_ip, ip) && listener_alive(ip, port);
+}
+static void submit_request_locked(const char *ip, unsigned port)
+{
+    g_req.pending = 1;
+    g_req.done = 0;
+    snprintf(g_req.ip, sizeof g_req.ip, "%s", ip);
+    g_req.port = port;
+    g_req.posted = mono_ms();
+}
+/* rc: 0 ok, > 0 receiver code, -1 no function, -2 no AAP session, -3 retired, -4 not picked up */
+static void request_done(int rc)
+{
+    if (!rc) { snprintf(g_lst_ip, sizeof g_lst_ip, "%s", g_cmd.ip); g_lst_port = g_cmd.port; }
+    else g_lst_port = 0;
+}
+static const char *request_why(int rc)
+{
+    return rc == -2 ? "no-aap-session" : rc == -3 ? "retired" : rc == -4 ? "worker-busy" : "update-info";
+}
+static void finish_listen(int rc)
+{
+    if (!rc) snprintf(g_reply, sizeof g_reply, "listen-ok");
+    else if (rc > 0) snprintf(g_reply, sizeof g_reply, "listen-refused:update-info-%#x", (unsigned)rc);
+    else snprintf(g_reply, sizeof g_reply, "listen-refused:%s", request_why(rc));
+    lg("listen %s:%u -> %s\n", g_cmd.ip, g_cmd.port, g_reply);
 }
 /* listen <ip> <port>: create the receiver listener now (F1b). The daemon issues it once right after
- * ready=1 at boot, so that the generation's only cold receiver IPC happens long before any stop;
- * every later arm for that ip:port is local. Allowed whenever the BLM is initialised and not retired. */
-static void cmd_listen(char *args)
+ * ready=1 at boot, so that the generation's only cold receiver request happens long before any stop;
+ * every later arm for that ip:port is local. Allowed whenever the BLM is initialised and not retired.
+ * Returns 1 if the reply is deferred until the worker reports. */
+static int cmd_listen(char *args)
 {
-    static char reply[64];
-    char ip[64];
-    unsigned port;
-    g_last_cmd = reply;
-    if (sscanf(args, "%63s %u", ip, &port) != 2 || !port || port > 65535) {
-        snprintf(reply, sizeof reply, "listen-refused:bad-args");
-        return;
+    g_last_cmd = g_reply;
+    g_cmd.kind = CMD_NONE;
+    if (sscanf(args, "%63s %u", g_cmd.ip, &g_cmd.port) != 2 || !g_cmd.port || g_cmd.port > 65535) {
+        snprintf(g_reply, sizeof g_reply, "listen-refused:bad-args");
+        return 0;
     }
-    pthread_mutex_lock(&g_arm_mx);
     LOCK();
     const char *why = g_pin != PIN_OK ? "pin" : O.retired ? "retired" : !O.registered ? "no-devmgr-registration"
                     : !O.cdrp_registered ? "no-cdrp-registration"
                     : !g_acm || g_acm[WAA_ACM_INITIALISED] != 1 ? "blm-init" : 0;
     uint8_t *s = why ? 0 : *(uint8_t **)(g_iface_bias + WAA_IFACE_G_SESSION);
-    UNLOCK();
     if (!why && (!s || !s[WAA_SESS_CONNECTED])) why = "no-aap-session";
-    int rc = why ? -1 : ensure_listener(s, ip, port);
-    pthread_mutex_unlock(&g_arm_mx);
-    if (why) snprintf(reply, sizeof reply, "listen-refused:%s", why);
-    else if (rc > 0) snprintf(reply, sizeof reply, "listen-refused:update-info-%#x", (unsigned)rc);
-    else if (rc) snprintf(reply, sizeof reply, "listen-refused:update-info");
-    else snprintf(reply, sizeof reply, "listen-ok");
-    LOCK(); O.seq++; UNLOCK();
-    lg("listen %s:%u -> %s\n", ip, port, reply);
+    int local = !why && listener_local(g_cmd.ip, g_cmd.port);
+    if (!why && !local) { submit_request_locked(g_cmd.ip, g_cmd.port); g_cmd.kind = CMD_LISTEN; }
+    O.seq++;
+    UNLOCK();
+    if (why) snprintf(g_reply, sizeof g_reply, "listen-refused:%s", why);
+    if (why || local) {
+        if (local) finish_listen(0);
+        else lg("listen %s:%u -> %s\n", g_cmd.ip, g_cmd.port, g_reply);
+        return 0;
+    }
+    return 1;
 }
 
-/* arm <key> <ip> <port> [name...]; key = BT MAC (aa:bb:cc:dd:ee:ff) or bca:<0..4294967295>. */
-static void cmd_arm(char *args)
+/* The arm's decision once its listener is known (rc as in request_done). */
+static void finish_arm(int rc)
 {
-    char key[40], ip[64], name[WAA_DEVINFO_FIELD] = "";
-    unsigned port;
-    static char reply[96];
-    g_last_cmd = reply;
-    if (sscanf(args, "%39s %63s %u %63[^\n]", key, ip, &port, name) < 3 || !port || port > 65535) {
-        snprintf(reply, sizeof reply, "arm-refused:bad-args");
-        return;
+    const char *why = rc ? request_why(rc) : 0;
+    LOCK();
+    if (!why && O.state == ST_ARMING && !O.retired && O.owner != OWN_WIRED && !usb_aa_present_locked()) {
+        /* the arm wins: publish identity and reset the last result together with the state */
+        O.state = ST_ARMED;
+        snprintf(O.serial, sizeof O.serial, "%s", g_cmd.serial);
+        snprintf(O.mac, sizeof O.mac, "%s", g_cmd.mac);
+        snprintf(O.name, sizeof O.name, "%s", g_cmd.name[0] ? g_cmd.name : "Android");
+        O.end_reason = END_NONE;
+        O.end_detail = 0;
+        snprintf(g_reply, sizeof g_reply, "arm-ok");
+    } else {
+        if (O.state == ST_ARMING) O.state = ST_IDLE;
+        if (why && rc > 0) snprintf(g_reply, sizeof g_reply, "arm-refused:update-info-%#x", (unsigned)rc);
+        else if (why) snprintf(g_reply, sizeof g_reply, "arm-refused:%s", why);
+        else snprintf(g_reply, sizeof g_reply, "arm-refused:%s", O.retired ? "retired"
+                      : O.arming_lost == END_USB_AA || usb_aa_present_locked() ? "usb-attach" : "wired-session");
     }
-    char serial[WAA_DEVINFO_FIELD], mac[18] = "";
+    O.seq++;
+    UNLOCK();
+    wake();
+    lg("arm %s %s:%u -> %s\n", g_cmd.serial, g_cmd.ip, g_cmd.port, g_reply);
+}
+/* arm <key> <ip> <port> [name...]; key = BT MAC (aa:bb:cc:dd:ee:ff) or bca:<0..4294967295>.
+ * Returns 1 if the reply is deferred until the worker reports. */
+static int cmd_arm(char *args)
+{
+    char key[40];
+    g_last_cmd = g_reply;
+    g_cmd.kind = CMD_NONE;
+    g_cmd.name[0] = 0;
+    g_cmd.mac[0] = 0;
+    if (sscanf(args, "%39s %63s %u %63[^\n]", key, g_cmd.ip, &g_cmd.port, g_cmd.name) < 3 || !g_cmd.port ||
+        g_cmd.port > 65535) {
+        snprintf(g_reply, sizeof g_reply, "arm-refused:bad-args");
+        return 0;
+    }
     if (!strncmp(key, "bca:", 4)) {
         const char *d = key + 4;
         size_t k = strlen(d);
         int ok = k >= 1 && k <= 10 && strspn(d, "0123456789") == k;
         unsigned long long idn = ok ? strtoull(d, 0, 10) : 0;
-        if (!ok || idn > 0xffffffffULL) { snprintf(reply, sizeof reply, "arm-refused:bad-key"); return; }
-        snprintf(serial, sizeof serial, "WAA-BCA%llu", idn);
+        if (!ok || idn > 0xffffffffULL) { snprintf(g_reply, sizeof g_reply, "arm-refused:bad-key"); return 0; }
+        snprintf(g_cmd.serial, sizeof g_cmd.serial, "WAA-BCA%llu", idn);
     } else {
         char hex[13];
         int k = 0, bad = strlen(key) != 17;
@@ -1193,59 +1468,64 @@ static void cmd_arm(char *args)
             else if (!sep) hex[k++] = *p >= 'A' && *p <= 'F' ? (char)(*p + 32) : *p;
         }
         hex[k] = 0;
-        if (bad || k != 12) { snprintf(reply, sizeof reply, "arm-refused:bad-key"); return; }
-        snprintf(serial, sizeof serial, "WAA-%s", hex);
-        memcpy(mac, key, 17); /* validated: exactly 17 characters */
-        mac[17] = 0;
+        if (bad || k != 12) { snprintf(g_reply, sizeof g_reply, "arm-refused:bad-key"); return 0; }
+        snprintf(g_cmd.serial, sizeof g_cmd.serial, "WAA-%s", hex);
+        memcpy(g_cmd.mac, key, 17); /* validated: exactly 17 characters */
+        g_cmd.mac[17] = 0;
     }
-    pthread_mutex_lock(&g_arm_mx); /* the retirement boundary (and so destroy) waits for us */
+    pthread_mutex_lock(&g_arm_mx); /* the retirement boundary (and so destroy) waits while we touch the session */
     LOCK();
     const char *why = why_not_ready_locked();
     uint8_t *s = why ? 0 : *(uint8_t **)(g_iface_bias + WAA_IFACE_G_SESSION);
-    if (!why && !s) why = "no-aap-session";
+    if (!why && (!s || !s[WAA_SESS_CONNECTED])) why = "no-aap-session";
     if (!why) { O.state = ST_ARMING; O.arming_lost = 0; O.seq++; }
     UNLOCK();
     if (why) {
         pthread_mutex_unlock(&g_arm_mx);
-        snprintf(reply, sizeof reply, "arm-refused:%s", why);
-        return;
+        snprintf(g_reply, sizeof g_reply, "arm-refused:%s", why);
+        lg("arm %s %s:%u -> %s\n", g_cmd.serial, g_cmd.ip, g_cmd.port, g_reply);
+        return 0;
     }
-    int rc = -1;
-    if (!s[WAA_SESS_CONNECTED]) why = "no-aap-session";
-    else {
-        install_observer(s); /* the BLM's session is live: retirement cannot pass while we hold g_arm_mx */
-        rc = ensure_listener(s, ip, port);
-        if (rc) why = "update-info";
-    }
-    LOCK();
-    if (!why && O.state == ST_ARMING && !O.retired && O.owner != OWN_WIRED) {
-        /* the arm wins: publish identity and reset the last result together with the state */
-        O.state = ST_ARMED;
-        snprintf(O.serial, sizeof O.serial, "%s", serial);
-        snprintf(O.mac, sizeof O.mac, "%s", mac);
-        snprintf(O.name, sizeof O.name, "%s", name[0] ? name : "Android");
-        O.end_reason = END_NONE;
-        O.end_detail = 0;
-        snprintf(reply, sizeof reply, "arm-ok");
-    } else {
-        if (O.state == ST_ARMING) O.state = ST_IDLE;
-        if (why && rc > 0) snprintf(reply, sizeof reply, "arm-refused:update-info-%#x", (unsigned)rc);
-        else if (why) snprintf(reply, sizeof reply, "arm-refused:%s", why);
-        else snprintf(reply, sizeof reply, "arm-refused:%s", O.retired ? "retired"
-                      : O.arming_lost == END_USB_AA ? "usb-attach" : "wired-session");
-    }
-    O.seq++;
-    UNLOCK();
+    install_observer(s); /* the BLM's session is live: retirement cannot pass while we hold g_arm_mx */
     pthread_mutex_unlock(&g_arm_mx);
-    wake();
-    lg("arm %s %s:%u -> %s\n", serial, ip, port, reply);
+    if (listener_local(g_cmd.ip, g_cmd.port)) { finish_arm(0); return 0; }
+    LOCK();
+    if (O.retired) { UNLOCK(); finish_arm(-3); return 0; }
+    submit_request_locked(g_cmd.ip, g_cmd.port);
+    UNLOCK();
+    g_cmd.kind = CMD_ARM;
+    return 1;
+}
+/* Control thread: complete the outstanding command once the worker reported (or never picked it up).
+ * Returns 1 if a command completed. */
+static int poll_command(void)
+{
+    if (g_cmd.kind == CMD_NONE) return 0;
+    int rc = 0, fin = 0;
+    long long ms = 0;
+    LOCK();
+    if (g_req.done) { rc = g_req.rc; ms = g_req.ms; g_req.done = 0; fin = 1; }
+    else if (g_req.pending && mono_ms() - g_req.posted >= PICKUP_MS) { g_req.pending = 0; rc = -4; fin = 1; }
+    UNLOCK();
+    if (!fin) return 0;
+    request_done(rc);
+    lg("receiver request %s:%u on the worker -> %d (%lld ms)\n", g_cmd.ip, g_cmd.port, rc, ms);
+    int kind = g_cmd.kind;
+    g_cmd.kind = CMD_NONE;
+    if (kind == CMD_LISTEN) finish_listen(rc);
+    else finish_arm(rc);
+    g_last_cmd = g_reply;
+    g_cmd_seq++;
+    LOCK(); O.seq++; UNLOCK();
+    return 1;
 }
 
 static void handle_line(char *l)
 {
-    g_cmd_seq++;
-    if (!strncmp(l, "arm ", 4)) cmd_arm(l + 4);
-    else if (!strncmp(l, "listen ", 7)) cmd_listen(l + 7);
+    int deferred = 0;
+    const char *prev = g_last_cmd;
+    if (!strncmp(l, "arm ", 4)) deferred = cmd_arm(l + 4);
+    else if (!strncmp(l, "listen ", 7)) deferred = cmd_listen(l + 7);
     else if (!strcmp(l, "end")) {
         LOCK();
         end_locked(END_CONTROL, 0);
@@ -1253,6 +1533,8 @@ static void handle_line(char *l)
         g_last_cmd = "end";
     } else if (!strcmp(l, "status")) g_last_cmd = "status";
     else g_last_cmd = "unknown-command";
+    if (deferred) { g_last_cmd = prev; lg("cmd '%.60s' -> deferred to the worker\n", l); return; }
+    g_cmd_seq++;
     lg("cmd '%.60s' -> %s\n", l, g_last_cmd);
 }
 
@@ -1290,7 +1572,7 @@ static void *control_thread(void *arg)
     int fd = (int)(intptr_t)arg;
     char buf[256];
     size_t have = 0;
-    int discarding = 0, last_state = -1;
+    int discarding = 0, last_state = -1, lines_left = 0;
     unsigned written = ~0u;
     lg("control thread up (activation %lld ms, hashing %lld ms)\n", g_act_ms, g_hash_ms);
     for (;;) {
@@ -1304,8 +1586,10 @@ static void *control_thread(void *arg)
         int acm_ok = !O.retired && g_acm && g_acm[WAA_ACM_INITIALISED] == 1; /* never after retirement */
         if (acm_ok != acm_seen) { acm_seen = acm_ok; O.seq++; }
         int busy = O.wired_down || O.state != ST_IDLE || O.teardown || O.detach_pending || live_locked() ||
-                   (!O.retired && g_acm && !acm_ok);
+                   (!O.retired && g_acm && !acm_ok) || g_cmd.kind != CMD_NONE;
         UNLOCK();
+        /* a command waiting for the worker's receiver request; afterwards lines already read go on */
+        if (poll_command()) lines_left = 1;
         dispatch_all(); /* the single dispatcher: fake attach/detach and held events, in order */
         LOCK();
         unsigned seq = O.seq;
@@ -1313,18 +1597,21 @@ static void *control_thread(void *arg)
         if (s != last_state) { lg("state %s\n", state_name[s]); last_state = s; }
         if (seq != written && !write_state()) written = seq;
         int pending = written != seq;
-        struct pollfd p[2] = {{fd, POLLIN, 0}, {g_wake_r, POLLIN, 0}};
-        int r = poll(p, 2, busy || pending ? 100 : -1); /* idle: sleep until a command or a hook */
+        /* one outstanding command: the FIFO is not read while a command waits for the worker */
+        struct pollfd p[2] = {{g_cmd.kind == CMD_NONE ? fd : -1, POLLIN, 0}, {g_wake_r, POLLIN, 0}};
+        int r = poll(p, 2, lines_left ? 0 : busy || pending ? 100 : -1); /* idle: sleep until a command or a hook */
         if (r > 0 && (p[1].revents & POLLIN)) {
             char x[64];
             while (read(g_wake_r, x, sizeof x) > 0) {}
         }
-        if (r > 0 && (p[0].revents & POLLIN)) {
-            ssize_t n = read(fd, buf + have, sizeof buf - 1 - have);
-            if (n > 0) {
-                have += (size_t)n;
+        ssize_t n = 0;
+        if (r > 0 && g_cmd.kind == CMD_NONE && (p[0].revents & POLLIN)) n = read(fd, buf + have, sizeof buf - 1 - have);
+        if (n > 0 || (lines_left && g_cmd.kind == CMD_NONE)) {
+            lines_left = 0;
+            {
+                if (n > 0) have += (size_t)n;
                 char *nl;
-                while ((nl = memchr(buf, '\n', have))) {
+                while (g_cmd.kind == CMD_NONE && (nl = memchr(buf, '\n', have))) {
                     *nl = 0;
                     if (!discarding && !memchr(buf, 0, (size_t)(nl - buf))) handle_line(buf);
                     else if (!discarding) { g_cmd_seq++; g_last_cmd = "bad-command"; }
@@ -1401,11 +1688,12 @@ static void activate_once(void)
         pthread_attr_init(&a);
         pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
         pthread_attr_setstacksize(&a, 512 * 1024); /* it runs the BLM's device callbacks (dispatcher) */
+        g_act_ms = mono_ms() - t0; /* A5: known before the thread logs it */
         if (pthread_create(&t, &a, control_thread, (void *)(intptr_t)fd)) why = "no control thread";
         pthread_attr_destroy(&a);
     }
-    g_act_ms = mono_ms() - t0;
     if (why) {
+        g_act_ms = mono_ms() - t0;
         g_pin = PIN_FAILED; /* published before any contender leaves the once boundary */
         if (fd >= 0) close(fd);
         if (keep >= 0) close(keep);

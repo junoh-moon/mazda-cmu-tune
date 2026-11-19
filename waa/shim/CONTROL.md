@@ -3,13 +3,43 @@
 Normative. The shim runs inside the jciAAPA process (NA 74.00.324A only). The daemon talks to it
 through one FIFO and one state file. Verified by `waa/tests/blm/run.sh` (L0–L5).
 
-**Accepted residual (stop budget).** A service stop that coincides with the generation's one cold
-listener request (`listen`, or the first `arm` without it) while the receiver does not answer can exceed
-the service manager's 5,002 ms stop budget: retirement waits for that request because the stock
-interface offers no bounded, lifetime-safe request (its reply wait alone is 6,000 ms). With `listen`
-sent at boot the request takes about 10–20 ms in the joined gate and precedes the first phone dial by
-seconds. **v3.3 (review round 5):** no command or field changes; an activation that follows a stop the
-BLM's service loop already saw comes up `retired`.
+**Accepted residual (stop budget).** The generation's cold listener request (`listen`, or the first `arm`
+without it) runs as a job on jciAAPA's own worker (v3.4). A service stop that arrives while that request
+is running and the receiver does not answer waits for it (it uses the session), up to libaap_interface's
+6,000 ms reply wait, and can then exceed the service manager's 5,002 ms stop budget; a request the worker
+has not started yet is withdrawn at the stop and costs nothing. With `listen` sent at boot the request
+takes about 10–20 ms and precedes the first phone dial by seconds. This is the same exposure as any of
+jciAAPA's own synchronous requests on that worker during a stop. **v3.3 (review round 5):** an activation
+that follows a stop the BLM's service loop already saw comes up `retired`.
+
+**Changes in v3.4 (adversarial review round 1)** — three new fields, one new refusal; a v3.3 daemon keeps
+working but needs `aap_session` to retry a refused `listen` (B1) and `activated`/`pairreq` for the
+activation fallback (B11):
+1. `listen` and a cold `arm` no longer call the receiver from the shim's thread. libaap_interface serves one
+   synchronous request at a time and answers a second concurrent requester with 0x109 at once (that broke
+   a USB phone's `aap_start_session` while `listen` was in flight). The request is executed on jciAAPA's
+   worker (the thread of all its own requests) at its next service ping (≤ 1 s), so the reply arrives
+   then; the 8 s reply allowance is unchanged. New refusal `listen-refused:worker-busy` /
+   `arm-refused:worker-busy`: the worker did not start the request within 2 s (it is inside a long
+   jciAAPA request, e.g. a wired start against a slow receiver); transient, retry.
+2. `aap_session=<0|1>`: 1 iff jciAAPA's AAP session object exists and is connected to aap_service — exactly
+   what `listen`/`arm` need (`no-aap-session` otherwise). Sampled on the worker at every service ping and at
+   each `listen`/`arm`; a change is published within about 1 s. Not part of `ready`. Retry a `listen`
+   refused with `no-aap-session` on its 0→1 edge.
+3. `activated=<0|1>`, `pairreq=<0|1>`: whether jciAAPA activated the latest wireless attempt's session
+   (its ActivateAapSession, seen as the BLM's own `NotifyBTConnectionComplete` signal) and whether the
+   phone's in-session Bluetooth pairing request for that session reached jciAAPA. Both are reset to 0 when
+   an attempt reaches `starting`, kept after it ends, and never set by a wired session. `state=active`
+   (receiver CONNECTED) is not activation: at GAL 1.6 with a bonded car the phone skips the pairing
+   request and jciAAPA waits in its pending-pair mode; jciAAPA's `BTPairingResult(true)` then activates
+   it (the fallback; in any other mode `true` changes nothing).
+4. `why` gains `usb-aa-attached` (after `wired-session`): a USB AA phone whose attach reached jciAAPA is
+   still present (its wired start may still be queued); `arm` is refused with the same reason.
+5. `last_end` gains `start-error` (`last_detail` = the receiver's code): the attempt's own start failed
+   synchronously; it ends at once, nothing is owed, `ready` returns within about 1 s.
+6. `cleanup=unconfirmed` clears when the receiver later reports the old attempt's terminal status, or when
+   a later session (wired) makes progress: the receiver runs one session at a time.
+7. The log rotates once: `log` and `log.1`, at most 2 × 128 KiB.
 
 **Changes in v3.2 (review round 4)** — one new command and one new field; a v3.1 daemon keeps working,
 but should adopt `listen` to close the stop-budget exposure:
@@ -61,7 +91,7 @@ but should adopt `listen` to close the stop-budget exposure:
 | `$WAA_DIR` (default `/tmp/waa`) | directory, jciAAPA's uid, mode 0700 | created when jciAAPA initialises |
 | `$WAA_DIR/ctl` | FIFO, 0600 | daemon writes commands |
 | `$WAA_DIR/state` | regular file, 0600 | the shim's only reply/status channel |
-| `$WAA_DIR/log` | regular file, 0600 | diagnostics (≤ 256 KiB), not an interface |
+| `$WAA_DIR/log`, `log.1` | regular files, 0600 | diagnostics (one rotation, ≤ 2 × 128 KiB), not an interface |
 
 The files appear only in a process that has loaded `/jci/aapa/blmjciaapa.so` and reached the BLM's
 devmgr/CDRP registration (seconds after jciAAPA starts). The shim uses an existing directory, FIFO
@@ -100,23 +130,26 @@ a failed write is retried every 100 ms until it succeeds.
 ```
 gen=<id> seq=<n> ready=<0|1> why=<reason|-> state=<s> teardown=<0|1> cleanup=<confirmed|unconfirmed>
 pin=<pending|ok|failed> retired=<0|1> overflow=<0|1> wired_busy=<0|1> serial=<s|-> ended=<n>
-last_end=<reason> last_detail=<hex> cmd_seq=<n> last_cmd=<reply>
+last_end=<reason> last_detail=<hex> cmd_seq=<n> last_cmd=<reply> drain=<ok|stalled>
+aap_session=<0|1> activated=<0|1> pairreq=<0|1>
 ```
 
 - `gen` identifies this jciAAPA process instance (boot id prefix, pid, start time). A different `gen`
   means jciAAPA restarted: everything the daemon knew about the old instance is void (state is `idle`,
   counters restart at 0).
 - **Readiness predicate: the daemon may send `arm` iff `ready=1`.** `ready=1` means pin ok, not retired,
-  no hold overflow, state idle, no teardown, cleanup confirmed, no wired session, devmgr and CDRP
-  registrations captured, no held device events. Otherwise `why` is the first failing one of `pin`,
-  `retired`, `hold-overflow`, `busy`, `teardown`, `cleanup-unconfirmed`, `wired-session`,
-  `no-devmgr-registration`, `no-cdrp-registration`, `blm-init`, `held-events` (in that order).
+  no hold overflow, state idle, no teardown, cleanup confirmed, no wired session, no USB AA phone present,
+  devmgr and CDRP registrations captured, no held device events. Otherwise `why` is the first failing one
+  of `pin`, `retired`, `hold-overflow`, `busy`, `teardown`, `cleanup-unconfirmed`, `wired-session`,
+  `usb-aa-attached`, `no-devmgr-registration`, `no-cdrp-registration`, `blm-init`, `held-events` (in that
+  order).
 - `cmd_seq` grows by one per processed line; `last_cmd` is that line's reply: `arm-ok`,
   `arm-refused:<why>`, `end`, `status`, `unknown-command`, `bad-command`. To issue a command: read
-  `cmd_seq`, write the line, wait until `cmd_seq` grows (normally < 0.2 s; `arm` contains one IPC to
-  aap_service whose own timeout is 6 s, so allow 8 s), read `last_cmd`. If no reply arrives in time,
+  `cmd_seq`, write the line, wait until `cmd_seq` grows (normally < 0.2 s; a `listen` or cold `arm` waits
+  for jciAAPA's worker (≤ 1 s, at most 2 s) and one receiver IPC whose own timeout is 6 s, so allow 8 s),
+  read `last_cmd`. If no reply arrives in time,
   treat the outcome as unknown and reconcile from `state` before offering the phone anything.
-- `arm-refused:<why>`: `bad-args`, `bad-key`, any `why` value above, `no-aap-session`, `usb-attach` (a
+- `arm-refused:<why>`: `bad-args`, `bad-key`, any `why` value above, `no-aap-session`, `worker-busy`, `usb-attach` (a
   USB AA phone arrived during the arm), `update-info` / `update-info-<code>` (the receiver refused the
   listener). A refused `arm` changes no published field except `cmd_seq`/`last_cmd` (in particular not
   `serial`, `last_end`, `last_detail`). After `usb-attach` or `wired-session` the listener requested by
@@ -134,14 +167,15 @@ last_end=<reason> last_detail=<hex> cmd_seq=<n> last_cmd=<reply>
   one and are reset by the next successful `arm`: `control` (`end`), `disconnected` (receiver 0x300;
   `last_detail` 0x118 = socket lost after authentication, 0x3 = before), `session-stopped` (receiver
   status 0), `usb-aa-attach` (USB AA phone: USB wins), `connect-mode-mtp` (jciAAPA dropped AA, e.g. the
-  Bluetooth hand-off failed), `start-timeout` (no CONNECTED within 30 s of the TCP accept),
+  Bluetooth hand-off failed), `start-timeout` (no CONNECTED within 30 s of the TCP accept), `start-error` (the start request
+  itself failed synchronously; `last_detail` = its code),
   `wired-session` (the phone connected while a USB session owned jciAAPA, or a wired start arrived),
   `hold-overflow` (see `overflow`), `service-stop` (see `retired`).
 - `teardown=1` from the end of an attempt that reached `starting` until the receiver reports that
   session's terminal status (status 0) and jciAAPA has queued its cleanup; device events held meanwhile
   are then replayed. If no terminal status arrives within 10 s, held device events are replayed anyway
   (a plugged-in phone must not be lost), `cleanup=unconfirmed`, and `ready` stays 0 until the receiver
-  next reports a session end.
+  reports that session's end or a later session (e.g. wired) makes progress (v3.4 item 6).
 - `serial`: identity of the latest successful `arm` (kept after the end, because jciAAPA may still
   refer to it).
 - `overflow=1`: more than 32 device events (devmgr and CDRP together) arrived while held. The extra

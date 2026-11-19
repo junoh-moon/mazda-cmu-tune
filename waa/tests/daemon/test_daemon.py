@@ -415,6 +415,7 @@ class Trial(unittest.TestCase):
         finally:
             os.close(master)
         self.logged("finish reason=pty-drop")
+        self.assertRegex(self.log(), r"finish reason=pty-drop .* credentials_written=0 connect_status_seen=0\b")
         self.assertNotIn("credential_written", self.log())
 
     def test_credentials_close_before_status(self):
@@ -518,6 +519,7 @@ class Trial(unittest.TestCase):
         self.shim.hold = True
         try:
             self.logged("finish reason=tcp-timeout", 42)
+            self.assertRegex(self.log(), r"finish reason=tcp-timeout .* dial=1 credentials_written=0 connect_status_seen=1\b")
             replacement.quiet(.3)
             self.assertEqual(self.shim.lines[-1], "end")
         finally:
@@ -878,6 +880,27 @@ class Trial(unittest.TestCase):
         link.expect(1, 4)
         self.shim.save("idle", "usb-aa-attach", 0x2001)
         self.logged("finish reason=usb-aa-attach failures=0")
+
+    def test_idle_query_and_zero_device_refusal(self):
+        self.bus()
+        self.bca_cmd("state 16 0 0 0 -")
+        self.start(bus=False)
+        self.logged("bca_idle service=16 status=0 device=0", 2)
+        self.assertNotIn("bca_refused", self.log())
+        self.bca_cmd("signal 16 3 0 100 -")
+        self.logged("bca_refused reason=zero-device status=3")
+        self.assertNotIn("rfcomm source=", self.log())
+
+    def test_finish_reports_connect_status_on_rejection(self):
+        self.start()
+        m, link = self.connect()
+        self.addCleanup(os.close, m)
+        link.expect(1, 4)
+        link.send(phone.frame(2))
+        link.expect(3, 2)
+        link.send(phone.frame(6, phone.pb([(1, -11)])))
+        self.logged("finish reason=phone-status")
+        self.assertRegex(self.log(), r"finish reason=phone-status .* credentials_written=1 connect_status_seen=1\b")
 
     def test_zero_device(self):
         self.start()
@@ -2182,6 +2205,7 @@ class Trial(unittest.TestCase):
         link.expect(3, 2)
         start = time.monotonic()
         wait_for(lambda: "finish reason=tcp-timeout failures=1" in self.log(), 84)
+        self.assertRegex(self.log(), r"finish reason=tcp-timeout .* credentials_written=1 connect_status_seen=0\b")
         self.assertGreater(time.monotonic() - start, 74)
         link.quiet(0.2)
 

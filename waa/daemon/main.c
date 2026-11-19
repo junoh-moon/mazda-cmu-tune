@@ -33,7 +33,7 @@ static struct {
     unsigned long long offer_pre_bytes;
     int64_t connected_at, activation_due;
     size_t start_left, frame_left;
-    int writing_credentials;
+    int writing_credentials, connect_status_seen;
     uint32_t prior_rx[WPP_TYPE_COUNT];
     int64_t held, offered_at, no_accept_until, retry_arm, next_wireless, next_wired;
     unsigned device, freq;
@@ -397,11 +397,15 @@ static void finish(const char *reason, int failed)
     }
     const char *counts = offered ? pre_offer(d.offer_pre_bytes, d.prior_rx) :
                                    pre_offer(d.pre_bytes, d.hu.cnt.rx);
-    if (offered || !failed)
-        note("finish reason=%s failures=%u stopped=%u suppressed=%u signals=%u signal_seen=%u %s dial=%u",
+    if (offered || !failed) {
+        char stages[64] = "";
+        if (offered)
+            snprintf(stages, sizeof stages, " credentials_written=%d connect_status_seen=%d",
+                     d.creds_written != 0, d.connect_status_seen);
+        note("finish reason=%s failures=%u stopped=%u suppressed=%u signals=%u signal_seen=%u %s dial=%u%s",
              reason, d.record.failures, d.record.stopped, d.suppressed, d.signals,
-             d.record.signal_seen, counts, offered ? d.offer_dial : d.dial_id);
-    else {
+             d.record.signal_seen, counts, offered ? d.offer_dial : d.dial_id, stages);
+    } else {
         d.lapses++;
         if (wpp_now_ms() >= d.next_lapse) {
             note("lapse reason=%s attempts=%u %s", reason, d.lapses, counts);
@@ -1093,6 +1097,7 @@ static void session_tick(int revents, int check_shim)
                 d.hu.start_ms = d.offered_at = written;
                 d.no_accept_until = written + NO_ACCEPT_MS;
                 d.offer_dial = d.dial_id;
+                d.connect_status_seen = 0;
                 d.offer_pre_bytes = d.pre_bytes;
                 d.frame_left = 0;
                 if (d.held)
@@ -1133,12 +1138,13 @@ static void session_tick(int revents, int check_shim)
                  (long long)ev.value, ev.has_value);
         } else if (d.suppressed < UINT_MAX)
             d.suppressed++;
-        if (ev.type == WPP_EV_PHONE_STATUS && ev.msg_type == WPP_CONNECT_STATUS &&
-            ev.has_value && ev.value == 0 && !d.joined) {
-            d.joined = 1;
-            /* Provisioning is complete. Allow all three socket attempts from
-               this observed edge; repeated status frames cannot extend it. */
-            d.no_accept_until = now + TCP_CONNECT_MS;
+        if (ev.type == WPP_EV_PHONE_STATUS && ev.msg_type == WPP_CONNECT_STATUS) {
+            d.connect_status_seen = 1;
+            if (ev.has_value && ev.value == 0 && !d.joined) {
+                d.joined = 1;
+                /* Repeated status frames cannot extend the socket deadline. */
+                d.no_accept_until = now + TCP_CONNECT_MS;
+            }
         }
         if (ev.type == WPP_EV_PHONE_STATUS && ev.has_value && ev.value < 0) {
             finish("phone-status", 1);

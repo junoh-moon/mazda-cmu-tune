@@ -113,6 +113,8 @@ static void status_row(const dbus_uint32_t v[4], int query)
         memcpy(seen[i].v, v, sizeof seen[i].v);
     note("bca service=%u status=%u device=%u result=%u source=%s", (unsigned)v[0], (unsigned)v[1],
          (unsigned)v[2], (unsigned)v[3], query ? "query" : "signal");
+    if (query && v[0] == WAA_SERVICE_ID && !v[2] && (v[1] == 0 || v[1] == 6))
+        note("bca_idle service=%u status=%u device=0", (unsigned)v[0], (unsigned)v[1]);
 }
 
 /* The validated signature fixes the iterator types, including the terminalPath struct. */

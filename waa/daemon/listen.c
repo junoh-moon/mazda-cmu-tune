@@ -12,7 +12,7 @@
 
 /* The shim publishes the last command only. Keep its endpoint and sequence
    across daemon restarts, including a death between FIFO write and reply. */
-enum listen_phase { FIRST, PENDING, CONFIRMED, RETRY, BLOCKED };
+enum listen_phase { FIRST, PENDING, CONFIRMED, RETRY, BLOCKED, WORKER_BUSY };
 static struct {
     char gen[64];
     enum listen_phase phase;
@@ -22,11 +22,13 @@ static struct {
     int ready_seen, ready, aap_session, eligible, edge, warned, low_memory;
 } l;
 
-static int address, dial_credit;
+static int address, dial_present;
+static long long dial_until;
 
 void listen_dial(int present)
 {
-    dial_credit = present;
+    dial_present = present;
+    dial_until = 0;
 }
 
 static const char *ip(void)
@@ -55,6 +57,7 @@ static void restore(const char *gen)
     unsigned long seq;
     long long sent;
     memset(&l, 0, sizeof l);
+    dial_until = 0;
     strcpy(l.gen, gen);
     if (read_text("listen.state", row, sizeof row) < 0) {
         if (errno != ENOENT)
@@ -62,8 +65,8 @@ static void restore(const char *gen)
         return;
     }
     if (sscanf(row, "%63s %15s %u %u %u %lu %lld %c", saved, addr, &port, &phase,
-               &attempts, &seq, &sent, &extra) != 7 || phase < PENDING || phase > BLOCKED ||
-        attempts == 0 || attempts > 3 || sent < 0) {
+               &attempts, &seq, &sent, &extra) != 7 || phase < PENDING || phase > WORKER_BUSY ||
+        (!attempts && phase != WORKER_BUSY) || attempts > 3 || sent < 0) {
         l.phase = BLOCKED;
         note("listen_checkpoint_invalid listen_boot=0");
         return;
@@ -96,7 +99,7 @@ static int transient(const struct receiver *s)
     return (!strcmp(r, "pin") && strcmp(s->pin, "failed")) ||
            !strcmp(r, "no-devmgr-registration") || !strcmp(r, "no-cdrp-registration") ||
            !strcmp(r, "blm-init") || !strcmp(r, "no-aap-session") ||
-           !strcmp(r, "worker-busy") || !strcmp(r, "update-info") || !strncmp(r, "update-info-", 12);
+           !strcmp(r, "update-info") || !strncmp(r, "update-info-", 12);
 }
 
 int address_watch(void)
@@ -160,7 +163,7 @@ void listen_address(int worker)
 }
 
 /* Called on shim publication, IPv4/worker changes and the existing health
-   check. No clock tick alone can retry a refused receiver request. */
+   check. A held dial can retry on the health timer without a new edge. */
 void listen_observe(const struct receiver *s, int admit)
 {
     if (strcmp(l.gen, s->gen))
@@ -194,7 +197,11 @@ void listen_observe(const struct receiver *s, int admit)
         if (s->cmd_seq == l.seq + 1) {
             if (!strcmp(s->reply, "listen-ok"))
                 result = CONFIRMED;
-            else if (l.attempts < 3 && transient(s))
+            else if (!strcmp(s->reply, "listen-refused:worker-busy")) {
+                /* The stock worker never picked up this command. */
+                l.attempts--;
+                result = WORKER_BUSY;
+            } else if (l.attempts < 3 && transient(s))
                 result = RETRY;
         }
         note("listen_reply gen=%s reply=%s listen_boot=%d elapsed_ms=%lld", s->gen, s->reply,
@@ -202,10 +209,16 @@ void listen_observe(const struct receiver *s, int admit)
         if (checkpoint(result))
             return;
     }
-    if (l.phase == RETRY && s->aap_session == 0)
+    int retry = l.phase == RETRY || l.phase == WORKER_BUSY;
+    if (retry && s->aap_session == 0)
         return;
-    if (!admit || !eligible || (!l.edge && !(l.phase == RETRY && dial_credit)) || (l.phase != FIRST && l.phase != RETRY) ||
-        (l.attempts && now - l.sent < 1000))
+    if (!admit || !eligible || (l.phase != FIRST && !retry))
+        return;
+    int fresh_dial = dial_present && !dial_until;
+    if (!l.edge && !(retry && (fresh_dial || now < dial_until)))
+        return;
+    int cooldown = l.phase == WORKER_BUSY || (!l.edge && !fresh_dial) ? 5000 : 1000;
+    if (retry && now - l.sent < cooldown)
         return;
     long memory = available_kib();
     if (memory < ADMIT_KIB) {
@@ -214,8 +227,10 @@ void listen_observe(const struct receiver *s, int admit)
         l.low_memory = 1;
         return;
     }
-    if (l.phase == RETRY)
-        dial_credit = 0;
+    /* An AP or memory wait can precede the first eligible retry. Allow
+       recovery over the 25 s stock stall, then require a new dial or edge. */
+    if (retry && fresh_dial)
+        dial_until = now + 45000;
     l.low_memory = l.edge = l.warned = 0;
     l.attempts++;
     l.seq = s->cmd_seq;

@@ -1,6 +1,7 @@
 """Private HMI bus with per-profile device handles and a pairing-result observer."""
 import os
 import sys
+import time
 
 import dbus
 import dbus.service
@@ -11,14 +12,19 @@ DBusGMainLoop(set_as_default=True)
 bus = dbus.bus.BusConnection(sys.argv[1])
 bca = "com.jci.bca"
 aapa = "com.jci.aapa"
-profiles = {1: (3, 7, 0, "")}
+profiles = {1: (3, 7, 100, "")}
 
 
 class BCA(dbus.service.Object):
     @dbus.service.method(bca, in_signature="u", out_signature="(iiii(ay))")
     def QueryConnectStatus(self, service):
-        status, device, result, path = profiles.get(int(service), (0, 0, 0, ""))
-        return (service, status, device, result, (path.encode(),))
+        if service == 1 and "--slow-handsfree" in sys.argv:
+            print("handsfree-query", flush=True)
+            time.sleep(.35)
+        if service not in profiles:
+            return (0, 6, 0, 0, (b"",))
+        status, device, result, path = profiles[service]
+        return (service, status, device, result, (path.encode() + (b"\0" if path else b""),))
 
     @dbus.service.signal(bca, signature="uuuu(ay)")
     def ConnectionStatusResp(self, service, status, device, result, path):
@@ -38,7 +44,7 @@ def issue(line):
     if op == "state":
         profiles[args[0]] = (*args[1:], path)
     else:
-        adapter.ConnectionStatusResp(*args, (path.encode(),))
+        adapter.ConnectionStatusResp(*args, (path.encode() + (b"\0" if path else b""),))
 
 
 pending = bytearray()

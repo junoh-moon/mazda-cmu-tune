@@ -41,7 +41,8 @@ def save(vm, name, text):
 
 
 def evidence(vm, tag):
-    text = save(vm, f'ev-{tag}.txt', vm.sh(f'sh /waa/evidence.sh {tag}', 400))
+    host = open('/proc/loadavg').read().strip()  # the container sees the host's load (TCG timing noise)
+    text = save(vm, f'ev-{tag}.txt', vm.sh(f'sh /waa/evidence.sh {tag}', 400) + f'\nHOST_LOADAVG {host}\n')
     m = re.search(r'FREE_BUF_CACHED_KB (\d+)', text)
     p = re.search(r'PING_FAILURE_LINES (\d+)', text)
     vm.log(f'evidence {tag}: free+buf+cached={m and m.group(1)} ping_lines={p and p.group(1)}')
@@ -101,7 +102,7 @@ for a in mx5dr-logs-*.tar*; do
     echo "KEY_HITS $( [ -n "$key" ] && grep -r -l -F "$key" /tmp/waa-vm/x | wc -l || echo n/a)"
     echo "SSID_HITS $( [ -n "$ssid" ] && grep -r -l -F "$ssid" /tmp/waa-vm/x | wc -l || echo n/a)"
     echo "FORBIDDEN_NAMES $(find /tmp/waa-vm/x -type f | grep -c -E '/(credentials|hostapd.conf|dhcp.conf|leases|environ|waa-arm|waa-consumed|waa-last)$')"
-    for f in $(find /tmp/waa-vm/x -type f | grep -E 'wireless|waa'); do
+    for f in $(find /tmp/waa-vm/x -type f | grep -E '/wireless'); do
         if [ -n "$key" ] && grep -q -F "$key" "$f"; then echo "--- $f REDACTED"; continue; fi
         echo "--- $f"; tail -n 60 "$f"
     done

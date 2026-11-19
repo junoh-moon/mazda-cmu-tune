@@ -16,7 +16,7 @@ echo "== meminfo"
 grep -E '^(MemTotal|MemFree|Buffers|Cached|Shmem|Mapped|Slab|AnonPages|Unevictable):' /proc/meminfo
 echo "FREE_BUF_CACHED_KB $(awk '/^(MemFree|Buffers|Cached):/{s+=$2} END{print s}' /proc/meminfo)"
 echo "== tmpfs usage"; df -k /tmp /dev/shm 2>/dev/null
-echo "== stat"; head -3 /proc/stat; cat /proc/loadavg
+echo "== stat"; head -3 /proc/stat; grep -E '^(ctxt|processes) ' /proc/stat; awk '$1=="intr"{print "intr", $2}' /proc/stat; cat /proc/loadavg
 echo "== smctl"; timeout -t 15 /jci/sm/smctl -g 2>&1
 echo "== procs (pid rss_kB pss_kB utime stime threads starttime name cmd)"
 for d in /proc/[0-9]*; do
@@ -37,13 +37,14 @@ for d in /proc/[0-9]*; do
     st=$(cut -d')' -f2 $d/stat 2>/dev/null | awk '{print $12, $13}')
     case "$st" in "0 0"|"") continue;; esac
     echo "K ${d#/proc/} $st $(cat $d/comm 2>/dev/null)"
+    echo "C ${d#/proc/} $(cut -d")" -f2 $d/stat 2>/dev/null | awk '{print $14, $15, $2}') $(cat $d/comm 2>/dev/null)"  # reaped children CPU (cutime cstime ppid)
 done
 grep -E '^ *[0-9]+:' /proc/interrupts | awk '{s=0; for(i=2;i<=3;i++) s+=$i; if (s>1000) print "IRQ", $0}' | cut -c1-100
 echo "== selected configuration"
 cat /tmp/waa-vm/selected.path 2>/dev/null; md5sum /tmp/waa-vm/selected.conf /usr/bin/autostart /jci/sm/sm.conf 2>/dev/null
 for d in /proc/[0-9]*; do
     [ "$(readlink $d/exe 2>/dev/null)" = /jci/sm/sm ] || continue
-    printf 'SM pid=%s argv=' "${d#/proc/}"; tr '\000' '|' < $d/cmdline; echo
+    printf 'SM pid=%s comm=%s exe=%s argv=' "${d#/proc/}" "$(cat $d/comm)" "$(readlink $d/exe)"; tr '\000' '|' < $d/cmdline; echo
 done
 echo "== jciAAPA host process"
 for d in /proc/[0-9]*; do
@@ -56,8 +57,8 @@ for d in /proc/[0-9]*; do
 done
 echo "== bds"
 for d in /proc/[0-9]*; do
-    [ "$(cat $d/comm 2>/dev/null)" = bds ] || continue
-    echo "BDS pid=${d#/proc/} exe=$(readlink $d/exe) argv=$(tr '\000' '|' < $d/cmdline) start=$(cut -d')' -f2 $d/stat | awk '{print $20}')"
+    [ "$(readlink $d/exe 2>/dev/null)" = /jci/bds/bds ] || continue
+    echo "BDS pid=${d#/proc/} comm=$(cat $d/comm) exe=$(readlink $d/exe) argv=$(tr '\000' '|' < $d/cmdline) start=$(cut -d')' -f2 $d/stat | awk '{print $20}')"
     echo "BDS fds: $(ls -l $d/fd 2>/dev/null | awk '{print $NF}' | grep -E 'pt|tty|socket' | sort | uniq -c | tr '\n' ';')"
 done
 ls -la /dev/pts 2>/dev/null | tail -n +2

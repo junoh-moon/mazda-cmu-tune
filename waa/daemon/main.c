@@ -662,6 +662,8 @@ static void arm(void)
         note("arm_pending device=%u listen_boot=1", d.device);
 }
 
+void bca_handsfree_row(const dbus_int32_t fields[4], int query, int baseline);
+
 /* Profile 1 is the stock LEVEL2 Handsfree service. Check the original
    offer's handle, even when another RFCOMM channel now occupies the PTY. */
 static const char *handsfree_peer(dbus_int32_t fields[4])
@@ -733,6 +735,7 @@ static void observe_activation(const struct receiver *s)
     }
     dbus_int32_t fields[4] = {-1, -1, -1, -1};
     const char *reason = handsfree_peer(fields);
+    bca_handsfree_row(fields, 1, 0);
     /* Even a failed or slow query can overlap a new receiver or a normal
        pairing exchange. Only the observed attempt may authorize a send. */
     struct receiver latest;
@@ -1433,8 +1436,12 @@ static int run(void)
                 backlog = i == 31;
             }
             if (d.phase == IDLE && now >= next_query) {
-                if (!*owner && bca_owner(bus, owner))
+                if (!*owner && bca_owner(bus, owner)) {
+                    dbus_int32_t fields[4] = {-1, -1, -1, -1};
                     note("bca_ready owner=%s", owner);
+                    handsfree_peer(fields);
+                    bca_handsfree_row(fields, 1, 1);
+                }
                 int rc = *owner ? bca_query(bus, owner, &e) : -2;
                 if (rc != last_query && rc <= 0)
                     note("bca_query result=%d", rc);

@@ -365,6 +365,22 @@ class Trial(unittest.TestCase):
         if since is not None:
             self.assertLess(time.monotonic() - since, 7)
 
+    def test_handsfree_baseline_and_changes_without_dial(self):
+        self.hmi_options = ["--slow-handsfree"]
+        self.start()
+        self.logged("bca service=1 status=3 device=7 result=100 source=query", 2)
+        self.assertEqual(self.bca.stdout.readline().strip(), "handsfree-query")
+        self.bca_cmd("signal 1 3 7 100 -")
+        self.bca_cmd("signal 1 6 7 104 -")
+        self.bca_cmd("signal 1 6 7 104 -")
+        # Observe the next ordinary service-16 query with no RFCOMM dial.
+        self.bca_cmd("state 16 6 0 104 -")
+        self.logged("bca service=16 status=6 device=0 result=104 source=query", 7)
+        rows = [r.split(" bca ")[1] for r in self.log().splitlines() if " bca service=1 " in r]
+        self.assertEqual(rows, ["service=1 status=3 device=7 result=100 source=query",
+                                "service=1 status=6 device=7 result=104 source=signal"])
+        self.assertFalse(select.select([self.bca.stdout], [], [], .1)[0])
+
     def test_stock_bca_unknown_service(self):
         self.start()
         self.logged("bca service=0 status=6 device=0 result=0 source=query", 1)
@@ -542,6 +558,8 @@ class Trial(unittest.TestCase):
         self.hmi_options = ["--slow-handsfree"]
         self.shim.activated = self.shim.pairreq = 0
         self.start()
+        self.logged("bca service=1 status=3 device=7 result=100 source=query")
+        self.assertEqual(self.bca.stdout.readline().strip(), "handsfree-query")  # readiness
         m, link = self.connect()
         self.addCleanup(os.close, m)
         self.happy(link)
@@ -1208,7 +1226,7 @@ class Trial(unittest.TestCase):
                          "a pre-admission lapse rewrote the snapshot at once: "
                          + (snap.read_text()[:200] if snap.exists() else ""))
         log = self.log()
-        self.assertEqual(log.count("bca service=1 status=3 device=7 result=100 source=signal"), 1)
+        self.assertEqual(log.count("bca service=1 status=3 device=7 result=100 source="), 1)
         self.assertIn("bca service=16 status=6 device=7", log)
         self.stop_daemon()
         text = snap.read_text()

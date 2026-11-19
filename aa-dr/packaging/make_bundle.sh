@@ -23,9 +23,8 @@ build_dir=$(dirname -- "$lib")
 [ -f "$build_dir/libmx5dr-ldstap.so" ] || { echo "Missing sibling libmx5dr-ldstap.so build" >&2; exit 1; }
 [ -f "$build_dir/mx5dr-sha256" ] || { echo "Missing sibling static mx5dr-sha256 build" >&2; exit 1; }
 [ -f "$lib" ] && [ ! -e "$dest" ] || { echo 'Input missing or output already exists' >&2; exit 1; }
-if [ "$WIRELESS" = 1 ] && [ "$SHELL_ONLY" != 1 ]; then
-  echo 'The parked wireless trial requires the authorized-shell bundle' >&2; exit 2
-fi
+# A wireless bundle may carry the touch entry too: the unified stick's touch front end
+# (car/touch.sh, unit 3b) is the only place that authorizes the one parked trial.
 mkdir -p "$dest"
 (cd "$HERE" && sha256sum -c waa-recovery.sha256)
 cp "$HERE/waa-recovery.sha256" "$dest/"

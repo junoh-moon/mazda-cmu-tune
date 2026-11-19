@@ -37,7 +37,7 @@ class ShellBundle(unittest.TestCase):
                                         capture_output=True, text=True)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 expected = set(HELPERS) | set(PRODUCTS) | {n + '.sha256' for n in PRODUCTS}
-                expected |= {'bundle-default-mode', 'INSTALL_KO.md'}
+                expected |= {'bundle-default-mode', 'INSTALL_KO.md', 'waa-recovery.sha256'}
                 if mode == 'BETA':
                     # The map-constrained tunnel DR database travels with a
                     # BETA bundle, including an explicitly requested shell-only

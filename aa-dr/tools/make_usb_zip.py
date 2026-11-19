@@ -161,8 +161,6 @@ def main():
         parser.error('Output already exists; choose a new name')
     build_record = verify_build(REPO, args.build_dir.resolve())
     wireless = build_record.get('wireless_sources')
-    if wireless and not args.shell_only:
-        parser.error('Wireless trial builds require --shell-only')
     # This identifies uncommitted local candidates without inventing a tag or
     # pretending they are an unchanged build of the base commit.
     source = source_files(args.shell_only)

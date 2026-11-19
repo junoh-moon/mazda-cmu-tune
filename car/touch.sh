@@ -736,6 +736,11 @@ not_in() { awk -v b="$1" 'BEGIN { n = split(b, a, "\n"); for (i = 1; i <= n; i++
 mx5dr_export() {
     before=$(ls "$USB"/mx5dr-logs-* 2>/dev/null)
     run_trial 3 || :
+    # a wireless save is complete only when trial 3 reports all three (stop joined, exported, verified)
+    if [ "${WAA_EV:-no}" = yes ]; then
+        WAA_SAVE=incomplete
+        grep -qx 'finish_exit=0' "$OUT" && grep -qx 'export_exit=0' "$OUT" && grep -qx 'wireless_export=verified' "$OUT" && WAA_SAVE=complete
+    fi
     new=$(ls "$USB"/mx5dr-logs-*.tar* 2>/dev/null | grep -v -e '\.sha256$' -e '\.partial' | not_in "$before")
     [ -n "$new" ] && [ "$(echo "$new" | wc -l)" = 1 ] && [ -f "$new.sha256" ] &&
         mkdir -p "$1/aa-dr" && mv "$new" "$new.sha256" "$1/aa-dr/"
@@ -755,6 +760,12 @@ logs_dir() {
 # SAVE LOGS: CMU TUNE (menu 5) and AA DR (trial 3) into one folder logs-<date>/ on the USB.
 # AA DR's export stops it for this drive (its own rule), so a RESTART is offered after.
 do_save_all() {
+    WAA_EV=no
+    if waa_evidence; then   # it also stops wireless AA: say so first
+        WAA_EV=yes; answer=0
+        ask_two 'SAVE LOGS also ends a running\nwireless test and withdraws a\nrequested one. AA DR pauses until\na restart.' CANCEL 'SAVE LOGS' || :
+        [ "$answer" = 1 ] || return 0
+    fi
     n=0
     while boot_log_pending && [ "$n" -lt 30 ] && [ "$(uptime_s)" -lt 400 ]; do
         left=$((185 - $(uptime_s))); [ "$left" -ge 10 ] || left=10
@@ -777,7 +788,16 @@ do_save_all() {
     sync
     log_line "save: $dir cmu-tune=$ct aa-dr=$dr"
     msg="Saved to $(basename "$dir")\nCMU TUNE  $ct\nAA DR     $dr"
-    if [ "$dr_ran" = 1 ]; then
+    if [ "$WAA_EV" = yes ] && [ "$dr_ran" = 1 ]; then
+        log_line "save: wireless=${WAA_SAVE:-incomplete}"
+        if [ "$dr" != saved ] || [ "${WAA_SAVE:-incomplete}" != complete ]; then
+            # not known to be stopped and withdrawn: no restart offer
+            note "$msg\nWireless  incomplete: stay parked;\nre-insert the USB to check it."; return 0
+        fi
+        answer=0
+        ask_two "$msg\nWireless  complete\nAA DR paused until a restart." LATER RESTART || answer=$?
+        [ "$answer" = 1 ] && do_restart
+    elif [ "$dr_ran" = 1 ]; then
         answer=0
         ask_two "$msg\nAA DR paused until a restart (one\nthat had stopped needs REINSTALL)." LATER RESTART || answer=$?
         [ "$answer" = 1 ] && do_restart
@@ -851,6 +871,262 @@ no_dialog_restore() {
     fi
 }
 
+# ---------------------------------------------------------------- wireless AA trial (unit 3b)
+# One supervised, parked, one-boot wireless AA trial (installer/TRIAL_ENTRY_DESIGN.md). The screen
+# exists only when this stick carries the wireless payload and the car has it prepared, or the car
+# holds wireless residue (a request, this boot's trial, a held daemon lock). Otherwise nothing here
+# reads, shows or logs anything. Opening and REFRESH only read; each accepted press runs the AA DR
+# wrapper waa_arm.sh once; nothing arms, restarts, removes or clears a fence by itself.
+WAA_DIR=$ROOT/data_persist/waa
+WG=$MX5/guard
+WAA_XML=/data_persist/mx5-aa-dr/waa/BdsConfiguration.xml
+waa_on_stick() { [ -d "$USB/waa" ] && [ -f "$USB/waa_arm.sh" ]; }
+there() { [ -e "$1" ] || [ -L "$1" ]; }
+# the daemon's lifetime lock is held (probed on a read-only fd; the file is never created)
+waa_lock_held() { [ -f "$WAA_DIR/lock" ] && ! ( exec 7< "$WAA_DIR/lock" && flock -n 7 ) 2>/dev/null; }
+waa_this_receipt() { b=$(boot_id) && [ -n "$b" ] && [ "$(sed -n 2p "$WG/waa-last" 2>/dev/null)" = "boot_id=$b" ]; }
+waa_present() {
+    if waa_on_stick && there "$WG/waa-prepare"; then return 0; fi
+    there "$WG/waa-arm" || [ -d "$ROOT/tmp/mx5dr-waa-once" ] || waa_lock_held || waa_this_receipt
+}
+# SAVE LOGS also stops wireless: a private state directory or a request exists
+waa_evidence() { there "$WAA_DIR" || there "$WG/waa-arm"; }
+waa_field() { printf '%s\n' "$W_STATUS" | awk -F= -v k="$1" '$1 == k {v = substr($0, length(k) + 2); n++} END {if (n == 1) print v}'; }
+
+# One reading of the car. Sets WS (unknown ready requested this blocked unavailable), WT (this
+# start), WN (next start), WR (the reason word) and logs every field on one line.
+waa_read() {
+    W_B1=$(boot_id)
+    W_PREP=absent
+    if there "$WG/waa-prepare"; then
+        W_PREP=$(awk 'NR == 1 && $0 != "mx5dr-waa-prepare-v1" {bad = 1} NR == 2 && /^prepared=/ {p = substr($0, 10)}
+            NR == 3 && /^reason=/ {r = substr($0, 8)} END {if (bad || NR != 3 || p == "" || r == "") print "invalid"; else print p ":" r}' \
+            "$WG/waa-prepare" 2>/dev/null) || W_PREP=invalid
+    fi
+    W_STATUS=; W_G=unusable; g=$WG/mx5dr-guard
+    if [ -f "$g" ] && [ ! -L "$g" ] && [ -x "$g" ] && W_STATUS=$(MX5DR_GUARD_ROOT=$ROOT "$g" status 2>/dev/null) &&
+       [ "$(waa_field status_schema)" = 1 ]; then W_G=ok; fi
+    W_VERIFY=$(waa_field verify); W_PERSIST=$(waa_field persist); W_ARM=$(waa_field waa_arm)
+    W_INPUTS=$(waa_field waa_inputs); W_STATE=$(waa_field waa_state); W_THIS=$(waa_field waa_this_boot)
+    W_IMU=on; there "$MX5/bt-off" && W_IMU=off
+    W_LOCK=absent; if [ -f "$WAA_DIR/lock" ]; then if waa_lock_held; then W_LOCK=held; else W_LOCK=free; fi; fi
+    W_DREC=$(head -n 1 "$WAA_DIR/state" 2>/dev/null | awk 'NF >= 6 {print $1 " " $4}')
+    W_DBOOT=${W_DREC%% *}; W_DPID=${W_DREC#* }
+    W_START=$(awk -v b="boot=$W_B1 " 'NR == 1 {mine = (index($0, b) == 1)} mine && /^failed=/ {f = $1}
+        END {if (!mine) print "none"; else if (f != "") print f; else print "launching"}' "$WG/waa-startup" 2>/dev/null)
+    W_ONCE=no; [ ! -d "$ROOT/tmp/mx5dr-waa-once" ] || W_ONCE=yes
+    W_BDS=none
+    for p in "$ROOT"/proc/[0-9]*; do
+        [ "$(cat "$p/comm" 2>/dev/null)" = bds ] || continue
+        case "$(tr '\000' ' ' < "$p/cmdline" 2>/dev/null)" in
+            *"-configFilePath $WAA_XML"*) W_BDS=wireless;;
+            *) [ "$W_BDS" = wireless ] || W_BDS=other;;
+        esac
+    done
+    W_UP=$(uptime_s)
+    W_B2=$(boot_id)
+    WS=unknown; WT=normal; WN=normal; WR=
+    if [ -z "$W_B1" ] || [ "$W_B1" != "$W_B2" ]; then WR=boot_changed
+    elif [ "$W_G" != ok ]; then WR=guard_status
+    else
+        case "$W_ARM" in pending) WN=wireless;; absent|consumed) ;; *) WR=request_record;; esac
+        case "$W_THIS" in
+            yes:ok)
+                if [ "$W_LOCK" = held ]; then
+                    if [ -n "$W_DPID" ] && [ "$W_DBOOT" = "$W_B1" ] && [ "$W_DPID" != 0 ] &&
+                       [ "$(cat "$ROOT/proc/$W_DPID/comm" 2>/dev/null)" = bds ]; then WT=running
+                    else WR=lock_holder; fi
+                else
+                    case "$W_START:$W_STATE" in
+                        failed=storage*|failed=snapshot*) WT=failed:storage;;
+                        *:waa_bt_fail|*:waa_disabled|*:daemon_stop) WT=ended;;
+                        *) if [ "$W_UP" -lt 150 ]; then WT=starting
+                           elif [ "$W_BDS" != wireless ]; then WT=failed:services
+                           else WT=failed:unconfirmed; fi;;
+                    esac
+                fi;;
+            no:*) WT=refused;;
+            none) ;;
+            *) WR=this_boot;;
+        esac
+        [ "$W_LOCK" != held ] || [ "$W_THIS" = yes:ok ] || WR=lock_holder
+        case "$W_STATE" in ok|daemon_stop|waa_bt_fail|waa_disabled|state_missing|daemon_lock_held) ;; *) WR=${WR:-state_unreadable};; esac
+    fi
+    if [ -n "$WR" ]; then WS=unknown
+    elif [ "$W_STATE" = waa_bt_fail ] || [ "$W_STATE" = waa_disabled ]; then WS=blocked
+    elif [ "$WN" = wireless ]; then WS=requested
+    else
+        case "$WT" in normal|refused)
+            WS=unavailable
+            if ! waa_on_stick; then WR=no_payload
+            else case "$W_PREP" in
+                yes:ok) ;; no:no_space) WR=space;; *) WR=reinstall;; esac
+            fi
+            if [ -z "$WR" ]; then
+                if [ "$W_VERIFY" != ok ] || [ "$W_PERSIST" != enabled ]; then WR=aadr
+                elif [ "$W_INPUTS" != ok ]; then WR=files
+                elif [ "$W_STATE" = state_missing ]; then WR=reinstall
+                elif [ "$W_IMU" = on ]; then WR=imu
+                else WS=ready; fi
+            fi;;
+        *) WS=this;;
+        esac
+    fi
+    log_line "wireless: boot=$(echo "$W_B1" | cut -c1-8) prep=$W_PREP guard=$W_G verify=$W_VERIFY persist=$W_PERSIST arm=$W_ARM inputs=$W_INPUTS state=$W_STATE this=$W_THIS imu=$W_IMU lock=$W_LOCK daemon=${W_DREC:-none} startup=${W_START:-none} once=$W_ONCE bds=$W_BDS up=$W_UP stick=$(waa_on_stick && echo wireless || echo base) -> $WS $WT $WN ${WR:-}"
+    [ ! -f "$WAA_DIR/launch.log" ] || log_line "wireless: launch.log $(tail -n 1 "$WAA_DIR/launch.log" 2>/dev/null | cut -c1-160)"
+    [ ! -f "$ROOT/tmp/waa/state" ] || log_line "wireless: receiver $(head -c 300 "$ROOT/tmp/waa/state" 2>/dev/null | tr '\n' ' ')"
+}
+waa_this_text() {
+    case "$WT" in
+        running) printf '%s' 'This start: wireless test running.';;
+        starting) printf '%s' 'This start: wireless is starting.\nWait up to 2 minutes, then REFRESH.';;
+        failed:storage) printf '%s' 'This start: wireless did not start\n(storage problem).';;
+        failed:services) printf '%s' 'This start: wireless did not start\n(system services).';;
+        failed:unconfirmed) printf '%s' 'This start: wireless did not start\n(cause unconfirmed).';;
+        refused) printf '%s' 'This start: wireless did not start\n(settings check).';;
+        ended) printf '%s' 'This start: wireless test ended.';;
+        *) printf '%s' 'This start: normal.';;
+    esac
+}
+waa_next_text() { if [ "$WN" = wireless ]; then printf '%s' 'Next start: wireless test, once.'; else printf '%s' 'Next start: normal.'; fi; }
+WAA_HEAD='Wireless AA test (parked only)'
+# The screen for the last reading: sets W_BTN to the right-hand action (TRYONCE, CANCEL or none).
+waa_screen() {
+    W_BTN=none
+    case "$WS" in
+        ready)
+            note=; [ "$W_STATE" != daemon_stop ] || [ "$WT" = refused ] || note='Last test was stopped by SAVE LOGS.\n'
+            W_TEXT="$WAA_HEAD\n$note$(waa_this_text)\n$(waa_next_text)\nTRY ONCE allows one wireless start."; W_BTN=TRYONCE;;
+        requested)
+            if waa_on_stick; then W_TEXT="$WAA_HEAD\n$(waa_this_text)\n$(waa_next_text)\nStay parked. CANCEL withdraws it."; W_BTN=CANCEL
+            else W_TEXT="$WAA_HEAD\n$(waa_next_text)\nTo withdraw it: SAVE LOGS (under\nCONTINUE, MORE) or the wireless\ntest USB stick."; fi;;
+        this)
+            W_TEXT="$WAA_HEAD\n$(waa_this_text)\n$(waa_next_text)"
+            [ "$WT" != running ] || W_TEXT="$W_TEXT\nSAVE LOGS ends it (CONTINUE, MORE).";;
+        blocked)
+            if [ "$W_STATE" = waa_bt_fail ]; then b='Blocked: Bluetooth problem.'; else b='Blocked: it stopped itself.'; fi
+            W_TEXT="$WAA_HEAD\n$b\n$(waa_this_text)\n$(waa_next_text)"
+            if waa_on_stick; then W_BTN=CANCEL; fi;;
+        unavailable)
+            case "$WR" in
+                space) r='not enough space on the CMU.';;
+                aadr) r='AA DR is not running normally.';;
+                files) r='car files changed: REINSTALL.';;
+                imu) r='phone motion sensor option is on.';;
+                no_payload) r='this USB has no wireless test.';;
+                *) r='REINSTALL from this USB first.';;
+            esac
+            W_TEXT="Wireless AA test not available:\n$r";;
+        *)
+            if waa_on_stick; then
+                W_TEXT='Wireless AA test: status unknown.\nStay parked; do not restart.\nCANCEL withdraws any request;\nREFRESH reads again.'; W_BTN=CANCEL
+            else W_TEXT='Wireless AA test: status unknown.\nStay parked; do not restart.\nWithdraw any request: SAVE LOGS\n(CONTINUE, MORE) or the wireless\ntest USB stick.'; fi;;
+    esac
+}
+# A consent answer counts only when its dialog stayed up 2 s or more: a press queued before the
+# screen appeared, or a dialog that failed at once, is not a decision.
+waa_deliberate() { [ $(( $(uptime_s) - ${shown:-0} )) -ge 2 ] || { log_line "wireless: answer $answer after under 2 s ignored"; return 1; }; }
+# One run of the wrapper; W_RES = armed already active canceled off unknown (one final result line
+# with an agreeing exit code, else unknown).
+waa_call() {
+    w_rc=0
+    if [ -n "$1" ]; then sh "$USB/waa_arm.sh" "$1" < /dev/null > "$OUT" 2> "$OUT.err" || w_rc=$?
+    else sh "$USB/waa_arm.sh" < /dev/null > "$OUT" 2> "$OUT.err" || w_rc=$?; fi
+    W_RES=unknown; W_OFF=
+    w_last=$(tail -n 1 "$OUT")
+    if [ "$(grep -c '^waa_arm_result=' "$OUT")" = 1 ]; then
+        case "${1:-arm}:$w_rc:${w_last#waa_arm_result=}" in
+            arm:0:armed|--new:0:armed) W_RES=armed;;
+            arm:0:already_pending|--new:0:already_pending) W_RES=already;;
+            arm:1:active_this_boot|--new:1:active_this_boot) W_RES=active;;
+            --cancel:0:canceled) W_RES=canceled;;
+            *:1:off\ reason=*) W_OFF=${w_last#waa_arm_result=off reason=}
+                case "$W_OFF" in ''|*[!a-z0-9_:]*) ;; *) W_RES=off;; esac;;
+        esac
+        case "$w_last" in waa_arm_result=*) ;; *) W_RES=unknown;; esac
+    fi
+    log_block "wireless: waa_arm.sh ${1:-} exit=$w_rc result=$W_RES" "$OUT"
+    log_block 'wireless: waa_arm.sh stderr' "$OUT.err"; rm -f "$OUT.err"
+    note_ro
+}
+# What one CANCEL or TRY ONCE answered. 1 = the CMU restarts.
+waa_outcome() {
+    n=0
+    while [ "$n" -lt 4 ]; do
+        n=$((n + 1))
+        case "$W_RES" in
+            armed|already)
+                if [ "$W_RES" = armed ]; then t='Wireless test allowed for the next\nstart only. Stay parked.'
+                else t='Wireless test was already allowed\nfor the next start. Stay parked.'; fi
+                answer=9
+                ask_two "$t\nRESTART now to try it, or LATER\nand CANCEL on the wireless screen." LATER RESTART || :
+                if [ "$answer" = 1 ] && waa_deliberate; then do_restart; return 1; fi
+                if [ "$answer" = 0 ] && waa_deliberate; then return 0; fi
+                # the answer was never shown for sure: withdraw while this screen still works
+                log_line 'wireless: the allowed screen was not confirmed; withdrawing'
+                waa_call --cancel
+                case "$W_RES" in canceled|off) note 'The screen did not confirm the\nrequest, so it was withdrawn.\nThe next start is normal.'; return 0;; esac;;
+            active) note 'This start already uses the\nwireless test. Nothing new was\nallowed.'; return 0;;
+            canceled) note 'Wireless test request withdrawn.\nThe next start is normal.'; return 0;;
+            off)
+                if [ "$1" = cancel ]; then note 'Nothing was requested.\nThe next start is normal.'; return 0; fi
+                case "$W_OFF" in
+                    imu_on) r='phone motion sensor is on';;
+                    arm_unconfirmed) r='no clear answer; withdrawn';;
+                    previous_grant) r='used already; try again';;
+                    waa_bt_fail|waa_disabled) r='blocked after a problem';;
+                    *) r='a check did not pass';;
+                esac
+                note "Wireless test not allowed:\n$r.\nNothing is requested; the next\nstart is normal."; return 0;;
+        esac
+        # unknown: no restart offer; CANCEL again (one run per deliberate press)
+        answer=0
+        ask_two 'No clear answer. Stay parked and\ndo not restart. Press CANCEL until\nit says withdrawn or nothing\nrequested.' LATER CANCEL || :
+        [ "$answer" = 1 ] && waa_deliberate || return 0
+        set -- cancel
+        show_progress 'Withdrawing the wireless test...'
+        waa_call --cancel
+    done
+    return 0
+}
+# The wireless screen. 0 = CONTINUE to the usual screens; 1 = the CMU restarts.
+waa_entry() {
+    waa_present || return 0
+    w_rounds=0
+    while [ "$w_rounds" -lt 8 ]; do   # bounded in case dialogs fail
+        w_rounds=$((w_rounds + 1))
+        waa_read; waa_screen
+        answer=0
+        if [ "$W_BTN" = TRYONCE ]; then ask_three "$W_TEXT" CONTINUE REFRESH 'TRY ONCE' || :
+        elif [ "$W_BTN" = CANCEL ]; then ask_three "$W_TEXT" CONTINUE REFRESH CANCEL || :
+        else ask_two "$W_TEXT" CONTINUE REFRESH || :; fi
+        case "$answer" in
+            1) continue;;
+            2) waa_deliberate || continue;;
+            *) return 0;;
+        esac
+        if [ "$W_BTN" = CANCEL ]; then
+            show_progress 'Withdrawing the wireless test...'
+            waa_call --cancel; waa_outcome cancel || return 1
+            continue
+        fi
+        answer=0
+        ask_two 'Only while parked: car stopped,\nparking brake on, engine running.\nIt must stay parked through the\nrestart and any recovery after it.' BACK PARKED || :
+        [ "$answer" = 1 ] && waa_deliberate || continue
+        answer=0
+        ask_two 'Allow one wireless start?\nOnly the next start uses it. If an\nanswer is unclear or missing, stay\nparked and CANCEL until it says\nwithdrawn or nothing requested.' BACK ALLOW || :
+        [ "$answer" = 1 ] && waa_deliberate || continue
+        prev_arm=$W_ARM
+        waa_read
+        [ "$WS" = ready ] || { log_line 'wireless: no longer ready; nothing asked'; continue; }
+        [ "$W_ARM" = "$prev_arm" ] || { log_line 'wireless: request history changed; nothing asked'; continue; }
+        show_progress 'Asking for one wireless start...'
+        if [ "$W_ARM" = consumed ]; then waa_call --new; else waa_call ''; fi
+        waa_outcome arm || return 1
+    done
+    return 0
+}
+
 main_menu() {
     run_menu >/dev/null 2>&1
     fw=$(state 'firmware  :'); p1=$(state 'phase1    :')
@@ -858,6 +1134,7 @@ main_menu() {
         cannot 'This CMU version is not supported.'
         return 0
     fi
+    waa_entry || return 0
     prof=$(field "$(state 'profiler  :')")
     case "$p1:$prof" in
         on:*|off:off) ;;

@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import select
 import shutil
+import signal
 import shlex
 import socket
 import subprocess
@@ -232,7 +233,7 @@ class Trial(unittest.TestCase):
         self.env.update(WAA_VAR_RUN=str(self.ap), WAA_BLM_BOOT=str(self.ap / "blm"))
         for marker in ("blm", "start_network_ready", "start_wifi_ready"):
             (self.ap / marker).touch()
-        self.with_profiles = False
+        self.hmi_options = []
         self.daemon = None
 
     def memory(self, kib):
@@ -276,10 +277,8 @@ class Trial(unittest.TestCase):
             stdout=subprocess.PIPE,
         )
         self.assertTrue(p.stdout.readline().startswith(b"unix:"))
-        peer = (["/usr/bin/python3", str(HERE / "hmi_fixture.py")] if self.with_profiles else
-                [str(HERE.parents[1] / "build/fake_bca")])
         self.bca = self.launch(
-            [*peer, self.addr],
+            ["/usr/bin/python3", str(HERE / "hmi_fixture.py"), self.addr, *self.hmi_options],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             text=True,
@@ -334,13 +333,13 @@ class Trial(unittest.TestCase):
         self.addCleanup(os.close, slave)
         path = os.ttyname(slave)
         if query:
-            self.bca_cmd(f"state 16 3 7 0 {path}")
+            self.bca_cmd(f"state 16 3 {device} 100 {path}")
         else:
-            self.bca_cmd(f"signal 16 3 {device} 0 {path}")
+            self.bca_cmd(f"signal 16 3 {device} 100 {path}")
         return master, phone.Link(master)
 
     def hangup(self):
-        self.bca_cmd("signal 16 6 7 0 -")
+        self.bca_cmd("signal 16 6 7 104 -")
 
     def happy(self, link):
         ssid, key = (self.state / "credentials").read_text().splitlines()
@@ -365,6 +364,210 @@ class Trial(unittest.TestCase):
         self.logged("hold_write_ms=")
         if since is not None:
             self.assertLess(time.monotonic() - since, 7)
+
+    def test_stock_bca_unknown_service(self):
+        self.start()
+        self.logged("bca service=0 status=6 device=0 result=0 source=query", 1)
+
+    def test_listener_worker_busy_recovers_on_held_dial(self):
+        self.shim.listen_refusal = "worker-busy"
+        self.start()
+        self.logged("reply=listen-refused:worker-busy")
+        m, link = self.connect()
+        self.addCleanup(os.close, m)
+        self.expect_hold(link)
+        wait_for(lambda: len(self.shim.listens) >= 2, 12)
+        time.sleep(25)  # stock IPC can keep the worker occupied this long
+        self.assertGreaterEqual(len(self.shim.listens), 3)
+        self.shim.listen_refusal = None  # recovery has no publication
+        link.expect(1, 12)
+        self.assertEqual(len(self.shim.lines), 1)
+        self.assertEqual((self.state / "listen.state").read_text().split()[4], "1")
+
+    def test_blocked_credentials_close(self):
+        self.start()
+        master, slave = os.openpty()
+        self.addCleanup(os.close, slave)
+        try:
+            self.bca_cmd(f"signal 16 3 7 100 {os.ttyname(slave)}")
+            link = phone.Link(master)
+            link.expect(1, 4)
+            termios.tcflow(slave, termios.TCOOFF)
+            link.send(phone.frame(2))
+            self.logged("credential_request n=1")
+            link.quiet(.4)
+        finally:
+            os.close(master)
+        self.logged("finish reason=pty-drop")
+        self.assertNotIn("credential_written", self.log())
+
+    def test_credentials_close_before_status(self):
+        self.start()
+        master, link = self.connect()
+        link.expect(1, 4)
+        link.send(phone.frame(2))
+        link.expect(3, 2)
+        os.close(master)
+        time.sleep(.2)
+        self.assertEqual(self.shim.state, "armed")
+        with socket.create_connection(self.shim.tcp, timeout=2) as tcp:
+            tcp.sendall(b"A")
+            self.logged("projection_activated")
+
+    def test_zero_device_disconnect(self):
+        self.start()
+        m, slave = os.openpty()
+        self.addCleanup(os.close, slave)
+        path = os.ttyname(slave)
+        self.bca_cmd(f"signal 16 3 7 100 {path}")
+        link = phone.Link(m)
+        self.addCleanup(os.close, m)
+        link.expect(1, 4)
+        self.bca_cmd("signal 16 6 0 104 -")
+        self.logged("finish reason=probe", 2)
+        self.bca_cmd(f"signal 16 3 7 100 {path}")
+        link.expect(1, 4)
+
+    def test_redial_down_counters(self):
+        self.start(ready=False)
+        m, link = self.connect()
+        self.addCleanup(os.close, m)
+        self.expect_hold(link)
+        link.send(phone.frame(8))
+        link.expect(9, 2)
+        (self.ap / "ready").touch()
+        tcp = self.happy(link)
+        m2, replacement = self.connect(8)
+        self.addCleanup(os.close, m2)
+        self.expect_hold(replacement)
+        replacement.send(phone.frame(2))
+        replacement.quiet(.2)
+        self.bca_cmd("signal 16 6 8 104 -")
+        wait_for(lambda: self.log().count("rfcomm_down ") == 2)
+        rows = [r for r in self.log().splitlines() if "rfcomm_down " in r]
+        self.assertRegex(rows[0], r"offered=1 .*pre_offer_frames=8:1")
+        self.assertRegex(rows[1], r"offered=0 .*pre_offer_bytes=4 pre_offer_frames=2:1")
+        self.assertIn("dial=2", rows[1])
+        tcp.close()
+        self.logged("finish reason=disconnected")
+        self.assertRegex(self.log(), r"finish reason=disconnected .*pre_offer_frames=8:1")
+
+    def test_second_incident_survives_rotation(self):
+        oem = self.root / "oem"
+        oem.touch()
+        self.env["WAA_OEM_LOG"] = str(oem)
+        self.start()
+        for count in range(1, 4):
+            m, link = self.connect()
+            link.expect(1, 4)
+            link.send(phone.frame(8))
+            link.expect(9, 2)
+            os.close(m)
+            self.logged(f"finish reason=pty-drop failures={count}")
+        wait_for(lambda: not (self.ap / "worker").exists())
+        oem.write_text("100 kernel[0]: Bluetooth second-incident-sentinel\n")
+        self.identity(101)
+        self.logged("bt_fail_marker=present", 8)
+        snap = self.state / "volatile.snap"
+        wait_for(lambda: "second-incident-sentinel" in snap.read_text(), 2)
+        oem.write_text("200 kernel[0]: wlcore later-segment\n")
+        self.stop_daemon()
+        for token in ("event=exit", "second-incident-sentinel", "later-segment"):
+            self.assertIn(token, snap.read_text())
+
+    def test_previous_boot_interrupted_bds_exit(self):
+        self.state.mkdir(mode=0o700)
+        boot = "00000000-0000-0000-0000-000000000000"
+        header = f"waa-snapshot-v1 boot={boot}\n"
+        prior = header + "event=bds-restarted\n[oem]\nincident-line\n[kernel]\n[decisions]\n[end]\n"
+        (self.state / ".bds-snapshot").write_text(prior)
+        (self.state / "volatile.snap").write_text(header + "event=exit-pending\n[end]\n")
+        (self.state / "daemon.stop").touch()
+        self.start(bus=False)
+        self.assertEqual(self.daemon.wait(8), 0)
+        self.assertEqual((self.state / "volatile.snap.1").read_text(), prior)
+
+    def test_redial_after_no_accept(self):
+        self.start()
+        m, link = self.connect()
+        self.addCleanup(os.close, m)
+        link.expect(1, 4)
+        link.send(phone.frame(6, phone.pb([(1, 0)])))
+        self.logged("type=6 value=0")
+        self.hangup()
+        m2, replacement = self.connect()
+        self.addCleanup(os.close, m2)
+        self.expect_hold(replacement)
+        self.shim.hold = True
+        try:
+            self.logged("finish reason=tcp-timeout", 42)
+            replacement.quiet(.3)
+            self.assertEqual(self.shim.lines[-1], "end")
+        finally:
+            self.shim.hold = False
+        replacement.expect(1, 4)
+        self.assertEqual(len(self.shim.lines), 3)
+
+    def test_redial_after_receiver_failure(self):
+        self.start()
+        master, link = self.connect()
+        link.expect(1, 4)
+        link.send(phone.frame(2))
+        link.expect(3, 2)
+        os.close(master)
+        second, redial = self.connect()
+        self.addCleanup(os.close, second)
+        self.expect_hold(redial)
+        self.shim.save("idle", "disconnected")
+        redial.expect(1, 4)
+        self.assertEqual(self.shim.lines, ["arm bca:7 192.168.53.1 5288"] * 2)
+
+    def test_late_handsfree(self):
+        self.shim.activated = self.shim.pairreq = 0
+        self.start()
+        self.bca_cmd("state 1 6 0 104 -")
+        m, link = self.connect()
+        self.addCleanup(os.close, m)
+        self.happy(link)
+        self.logged("skipped=not-connected", 4)
+        self.assertIn("service=1 state=6 device=0 result=104", self.log())
+        self.bca_cmd("state 1 3 7 100 -")
+        self.assertTrue(select.select([self.bca.stdout], [], [], 2)[0])
+        self.assertEqual(self.bca.stdout.readline().strip(), "pairing 1")
+        self.shim.pairreq = self.shim.activated = 1
+        self.shim.save()
+        self.logged("projection_activated")
+
+    def test_pair_request_during_handsfree_query(self):
+        self.hmi_options = ["--slow-handsfree"]
+        self.shim.activated = self.shim.pairreq = 0
+        self.start()
+        m, link = self.connect()
+        self.addCleanup(os.close, m)
+        self.happy(link)
+        self.assertTrue(select.select([self.bca.stdout], [], [], 4)[0])
+        self.assertEqual(self.bca.stdout.readline().strip(), "handsfree-query")
+        self.shim.pairreq = 1
+        self.shim.save()
+        self.assertFalse(select.select([self.bca.stdout], [], [], 1.5)[0])
+        self.shim.activated = 1
+        self.shim.save()
+        self.logged("projection_activated")
+        self.assertNotIn("activation_fallback sent=", self.log())
+
+    def test_handsfree_query_recovers(self):
+        self.shim.activated = self.shim.pairreq = 0
+        self.start()
+        m, link = self.connect()
+        self.addCleanup(os.close, m)
+        self.happy(link)
+        self.bca.send_signal(signal.SIGSTOP)
+        try:
+            self.logged("skipped=query-failed", 4)
+        finally:
+            self.bca.send_signal(signal.SIGCONT)
+        self.assertTrue(select.select([self.bca.stdout], [], [], 3)[0])
+        self.assertEqual(self.bca.stdout.readline().strip(), "pairing 1")
 
     def test_transient_listen_held(self):
         self.shim.listen_refusal = "update-info"
@@ -430,13 +633,25 @@ class Trial(unittest.TestCase):
         link.expect(1, 4)
         link.send(phone.frame(2))
         link.expect(3, 2)
-        time.sleep(54)
+        time.sleep(74)  # Credentials written, no observed ConnectStatus.
         with socket.create_connection(self.shim.tcp, timeout=2) as tcp:
             self.logged("tcp_accepted source=starting")
-            time.sleep(15)
+            time.sleep(8)
             self.assertEqual(self.shim.state, "starting")
             tcp.sendall(b"A")
             self.logged("shim=active")
+
+    def test_third_tcp_attempt_after_join(self):
+        self.start()
+        m, link = self.connect()
+        self.addCleanup(os.close, m)
+        link.expect(1, 4)
+        link.send(phone.frame(6, phone.pb([(1, 0)])))
+        self.logged("type=6 value=0")
+        time.sleep(33)
+        with socket.create_connection(self.shim.tcp, timeout=2) as tcp:
+            tcp.sendall(b"A")
+            self.logged("projection_activated")
 
     def test_live_redial_is_hold_only(self):
         self.start()
@@ -462,7 +677,7 @@ class Trial(unittest.TestCase):
         self.addCleanup(os.close, m2)
         self.addCleanup(os.close, slave)
         termios.tcflow(slave, termios.TCOOFF)
-        self.bca_cmd(f"signal 16 3 8 0 {os.ttyname(slave)}")
+        self.bca_cmd(f"signal 16 3 8 100 {os.ttyname(slave)}")
         self.logged("rfcomm source=signal device=8")
         wait_for(lambda: "redial_hold_timeout" in self.log(), 13)
         self.assertFalse(select.select([tcp], [], [], .1)[0])
@@ -625,19 +840,19 @@ class Trial(unittest.TestCase):
         self.assertFalse(self.shim.lines)
 
     def test_activation_fallback(self):
-        self.with_profiles = True
         self.shim.activated = self.shim.pairreq = 0
         self.start()
         m, link = self.connect()
         self.addCleanup(os.close, m)
         self.happy(link)
-        self.assertTrue(select.select([self.bca.stdout], [], [], 10)[0])
+        self.assertTrue(select.select([self.bca.stdout], [], [], 4)[0])
         self.assertEqual(self.bca.stdout.readline().strip(), "pairing 1")
-        wait_for(lambda: "finish reason=activation-timeout failures=1" in self.log(), 12)
+        self.logged("activation_fallback sent=1")
+        self.assertRegex(self.log(), r"activation_fallback sent=1 connected_ms=2\d{3} service=1 state=3 device=7 result=100")
+        wait_for(lambda: "finish reason=activation-timeout failures=1" in self.log(), 15)
         self.assertFalse(select.select([self.bca.stdout], [], [], .1)[0])
 
     def test_activation_after_fallback(self):
-        self.with_profiles = True
         self.shim.activated = self.shim.pairreq = 0
         self.start()
         m, link = self.connect()
@@ -655,18 +870,17 @@ class Trial(unittest.TestCase):
         self.logged("finish reason=disconnected failures=0")
 
     def test_activation_requires_offered_handsfree_peer(self):
-        self.with_profiles = True
         self.shim.activated = self.shim.pairreq = 0
         self.start()
-        self.bca_cmd("state 1 3 8 0 -")
+        self.bca_cmd("state 1 3 8 100 -")
         m, link = self.connect(7)
         self.addCleanup(os.close, m)
         self.happy(link)
-        wait_for(lambda: "finish reason=activation-timeout" in self.log(), 17)
+        self.logged("skipped=other-handle", 4)
+        wait_for(lambda: "finish reason=activation-timeout" in self.log(), 15)
         self.assertFalse(select.select([self.bca.stdout], [], [], .1)[0])
 
     def test_pair_request_owns_activation(self):
-        self.with_profiles = True
         self.shim.activated = 0
         self.start()
         m, link = self.connect()
@@ -889,7 +1103,7 @@ class Trial(unittest.TestCase):
         self.assertNotIn("GUI_SCHEDMAINT", snap)
         # adv1 C4: one-trip evidence rows.
         log = self.log()
-        for row in ("bca service=16 status=3 device=7 result=0 source=signal",
+        for row in ("bca service=16 status=3 device=7 result=100 source=signal",
                     "credential_request n=1 since_offer_ms=", "credential_written n=1 since_offer_ms=",
                     " build=", "clock mono_ms=", "limits stack_kib=",
                     "resources transport=ap sample=ap-ready", "resources transport=ap sample=exit"):
@@ -970,8 +1184,8 @@ class Trial(unittest.TestCase):
         # rows for every service, and one deferred checkpoint for many lapses.
         self.start(ready=False)
         snap = self.state / "volatile.snap"
-        self.bca_cmd("signal 1 3 7 0 -")
-        self.bca_cmd("signal 1 3 7 0 -")
+        self.bca_cmd("signal 1 3 7 100 -")
+        self.bca_cmd("signal 1 3 7 100 -")
         master, link = self.connect()
         self.expect_hold(link)
         link.send(phone.frame(2))
@@ -994,7 +1208,7 @@ class Trial(unittest.TestCase):
                          "a pre-admission lapse rewrote the snapshot at once: "
                          + (snap.read_text()[:200] if snap.exists() else ""))
         log = self.log()
-        self.assertEqual(log.count("bca service=1 status=3 device=7 result=0 source=signal"), 1)
+        self.assertEqual(log.count("bca service=1 status=3 device=7 result=100 source=signal"), 1)
         self.assertIn("bca service=16 status=6 device=7", log)
         self.stop_daemon()
         text = snap.read_text()
@@ -1007,7 +1221,7 @@ class Trial(unittest.TestCase):
         master, slave = os.openpty()
         self.addCleanup(os.close, master)
         self.addCleanup(os.close, slave)
-        self.bca_cmd(f"signal 16 3 7 0 {os.ttyname(slave)}")
+        self.bca_cmd(f"signal 16 3 7 100 {os.ttyname(slave)}")
         link = phone.Link(master)
         first = link.recv(6, "first frame")
         if first == (9, b""):
@@ -1044,8 +1258,8 @@ class Trial(unittest.TestCase):
         self.hangup()
         master, link = self.connect()
         link.expect(1, 4)
-        link.send(phone.frame(2))
-        link.expect(3, 2)
+        link.send(phone.frame(8))
+        link.expect(9, 2)
         os.close(master)
         self.logged("finish reason=pty-drop failures=1")
 
@@ -1170,8 +1384,8 @@ class Trial(unittest.TestCase):
         for n in range(1, 4):
             master, link = self.connect()
             link.expect(1, 4)
-            link.send(phone.frame(2))
-            link.expect(3, 2)
+            link.send(phone.frame(8))
+            link.expect(9, 2)
             os.close(master)
             self.logged(f"failures={n}")
             self.hangup()
@@ -1382,7 +1596,6 @@ class Trial(unittest.TestCase):
             os.close(master)
 
     def test_bus_late_initial_query_bds_restart(self):
-        self.with_profiles = True
         self.start(bus=False)
         self.logged("hmi_unavailable")
         self.bus()
@@ -1512,7 +1725,6 @@ class Trial(unittest.TestCase):
         link.quiet(0.3)
 
     def test_query_deadline_pending_ack(self):
-        self.with_profiles = True
         self.shim.hold = True
         self.start()
         dial_ms = time.monotonic_ns() // 1000000
@@ -1535,11 +1747,10 @@ class Trial(unittest.TestCase):
             self.fail(f"{error}\n{self.log()}")
 
     def test_same_pts_query_redial(self):
-        self.with_profiles = True
         self.start()
         master, slave = os.openpty()
         path = os.ttyname(slave)
-        self.bca_cmd(f"state 16 3 7 0 {path}")
+        self.bca_cmd(f"state 16 3 7 100 {path}")
         try:
             phone.Link(master).expect(1, 7)
         finally:
@@ -1570,13 +1781,13 @@ class Trial(unittest.TestCase):
         self.start()
         master, link = self.connect()
         link.expect(1, 4)
-        link.send(phone.frame(2))
-        link.expect(3, 2)
+        link.send(phone.frame(8))
+        link.expect(9, 2)
         os.close(master)
         self.logged("finish reason=pty-drop failures=1")
         master, slave = os.openpty()
         self.addCleanup(os.close, master)
-        self.bca_cmd(f"signal 16 3 7 0 {os.ttyname(slave)}")
+        self.bca_cmd(f"signal 16 3 7 100 {os.ttyname(slave)}")
         link = phone.Link(master)
         tcp = self.happy(link)
         os.close(slave)  # the daemon is now the only slave fd owner
@@ -1809,7 +2020,7 @@ class Trial(unittest.TestCase):
         master, slave = os.openpty()
         self.addCleanup(os.close, slave)
         self.addCleanup(os.close, master)
-        self.bca_cmd(f"signal 16 3 7 0 {os.ttyname(slave)}")
+        self.bca_cmd(f"signal 16 3 7 100 {os.ttyname(slave)}")
         self.logged("rfcomm")
         self.expect_hold(phone.Link(master))
         # Kernel output flow control gives every write EAGAIN until resumed.
@@ -1829,7 +2040,7 @@ class Trial(unittest.TestCase):
         master2, slave2 = os.openpty()
         self.addCleanup(os.close, master2)
         self.addCleanup(os.close, slave2)
-        self.bca_cmd(f"signal 16 3 7 0 {os.ttyname(slave2)}")
+        self.bca_cmd(f"signal 16 3 7 100 {os.ttyname(slave2)}")
         wait_for(lambda: self.shim.lines.count("arm bca:7 192.168.53.1 5288") == 2)
         termios.tcflow(slave2, termios.TCOOFF)
         self.shim.hold = False
@@ -1851,7 +2062,7 @@ class Trial(unittest.TestCase):
         master, slave = os.openpty()
         self.addCleanup(os.close, master)
         self.addCleanup(os.close, slave)
-        self.bca_cmd(f"signal 16 3 7 0 {os.ttyname(slave)}")
+        self.bca_cmd(f"signal 16 3 7 100 {os.ttyname(slave)}")
         link = phone.Link(master)
         self.expect_hold(link)
         termios.tcflow(slave, termios.TCOOFF)
@@ -1867,7 +2078,7 @@ class Trial(unittest.TestCase):
         self.start()
         master, slave = os.openpty()
         self.addCleanup(os.close, master)
-        self.bca_cmd(f"signal 16 3 7 0 {os.ttyname(slave)}")
+        self.bca_cmd(f"signal 16 3 7 100 {os.ttyname(slave)}")
         link = phone.Link(master)
         link.expect(1, 4)
         os.close(slave)
@@ -1881,7 +2092,7 @@ class Trial(unittest.TestCase):
     def test_release_wait_keeps_reading_and_new_dial_recovers_ap(self):
         self.start()
         master, slave = os.openpty()
-        self.bca_cmd(f"signal 16 3 7 0 {os.ttyname(slave)}")
+        self.bca_cmd(f"signal 16 3 7 100 {os.ttyname(slave)}")
         link = phone.Link(master)
         tcp = self.happy(link)
         os.close(slave)
@@ -1922,8 +2133,8 @@ class Trial(unittest.TestCase):
         link.send(phone.frame(2))
         link.expect(3, 2)
         start = time.monotonic()
-        wait_for(lambda: "finish reason=tcp-timeout failures=1" in self.log(), 72)
-        self.assertGreater(time.monotonic() - start, 67)
+        wait_for(lambda: "finish reason=tcp-timeout failures=1" in self.log(), 84)
+        self.assertGreater(time.monotonic() - start, 74)
         link.quiet(0.2)
 
     def test_invalid_state_and_credentials(self):
@@ -1944,7 +2155,6 @@ class Trial(unittest.TestCase):
                          f"reason=credentials-unavailable boot={boot}\n")
 
     def test_restart_holds_during_recovery_fence(self):
-        self.with_profiles = True
         self.shim.hold = True
         self.start()
         m, _ = self.connect()

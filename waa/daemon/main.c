@@ -18,7 +18,7 @@ enum phase { IDLE, WAIT_AP, WAIT_ARM, WRITE_START, OFFERED };
 enum { QUERY_MS = 5000, SAMPLE_MS = 60000, HOLD_AFTER_MS = 1000, FIRST_BUDGET_MS = WPP_PHONE_FIRST_MSG_TIMEOUT_MS - 1000 };
 /* VM report R1/R3: wired minimum 429 MiB, wireless estimate +4–6 MiB.
    Leave room for stock services before admission and during projection. */
-enum { END_KIB = 100 * 1024, TCP_CONNECT_MS = 32000, NO_ACCEPT_MS = 36000 + TCP_CONNECT_MS };
+enum { END_KIB = 100 * 1024, NO_ACCEPT_MS = 68000, CREDENTIAL_ACCEPT_MS = 80000, TCP_CONNECT_MS = 40000 };
 static struct {
     struct record record;
     struct wpp_hu hu;
@@ -28,10 +28,12 @@ static struct {
         wired, ap_released;
     unsigned event_rows, suppressed, signals, lapses;
     int from_signal, writing_hold, start_started, joined, hold_only;
-    int fallback_checked;
-    unsigned offer_device;
+    int64_t fallback_due;
+    unsigned offer_device, dial_id, offer_dial;
+    unsigned long long offer_pre_bytes;
     int64_t connected_at, activation_due;
-    size_t start_left;
+    size_t start_left, frame_left;
+    int writing_credentials;
     uint32_t prior_rx[WPP_TYPE_COUNT];
     int64_t held, offered_at, no_accept_until, retry_arm, next_wireless, next_wired;
     unsigned device, freq;
@@ -39,7 +41,7 @@ static struct {
     int64_t seen, end_warn, first_deadline, arm_until, starting, next_lapse;
     /* evidence (adv1 C4/C7): pre-offer input, credential rows, deferred snapshot */
     unsigned long long pre_bytes;
-    unsigned creds_requested, creds_written, creds_queued;
+    unsigned creds_requested, creds_written;
     int64_t next_deferred;
     char deferred[80];
     const char *blocked, *shim_exit;
@@ -53,9 +55,102 @@ static volatile sig_atomic_t stopping;
 static int marker_stop, overflow_seen, pin_latched, bds_latched;
 static int64_t next_snapshot;
 
+/* Pin the already-filtered capture across AP cleanup, OEM rotation and a
+   daemon relaunch. The previous boot's exported .1 always keeps its slot. */
+#define INCIDENT_FILE ".bds-snapshot"
+enum { SNAP_BYTES = 65536 };
+static int incident_saved;
+
+static ssize_t read_prefix(const char *path, char *buf, size_t n)
+{
+    int fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0)
+        return -1;
+    ssize_t got = read(fd, buf, n);
+    close(fd);
+    return got;
+}
+
+/* Called after ordinary boot rotation. If power failed during the exit
+   merge, the old boot's pin is its last complete incident capture. */
+static int restore_incident(void)
+{
+    char pin[112], header[112];
+    int n = snprintf(header, sizeof header, "waa-snapshot-v1 boot=%s\nevent=bds-restarted\n",
+                     d.record.boot);
+    if (read_prefix(INCIDENT_FILE, pin, n) != n)
+        return 0;
+    if (!memcmp(pin, header, n))
+        return 1;
+    char *event = memchr(pin, '\n', n);
+    if (event && event - pin == strchr(header, '\n') - header &&
+        !memcmp(event, "\nevent=bds-restarted\n", strlen("\nevent=bds-restarted\n"))) {
+        strcpy(event, "\nevent=exit-pending\n");
+        size_t len = strlen(pin);
+        if (read_prefix("volatile.snap.1", header, len) == (ssize_t)len && !memcmp(pin, header, len)) {
+            if (rename(INCIDENT_FILE, "volatile.snap.1"))
+                note("incident_restore_failed errno=%d", errno);
+            return 0;
+        }
+    }
+    unlink(INCIDENT_FILE);
+    return 0;
+}
+
+static int incident_exit(const char *event)
+{
+    char *prior = malloc(SNAP_BYTES + 1), *out = malloc(SNAP_BYTES + 1);
+    int rc = -1;
+    if (!prior || !out || read_text(INCIDENT_FILE, prior, SNAP_BYTES + 1) < 0)
+        goto done;
+    char *tail = strstr(prior, "\n[oem]\n");
+    char *end = tail ? strstr(tail, "\n[decisions]\n") : NULL;
+    if (!end)
+        goto done;
+    *end = 0;
+    /* An interrupted merge must not have a successful stop header. */
+    if (snapshot_save(d.record.boot, "exit-pending", d.ssid, d.key) ||
+        read_text("volatile.snap", out, SNAP_BYTES + 1) < 0)
+        goto done;
+    char *pending = strstr(out, "\nevent=exit-pending\n");
+    if (!pending)
+        goto done;
+    pending += sizeof("\nevent=") - 1;
+    size_t len = strlen(event);
+    memcpy(pending, event, len);
+    memmove(pending + len, pending + strlen("exit-pending"),
+            strlen(pending + strlen("exit-pending")) + 1);
+    char *decisions = strstr(pending, "\n[decisions]\n");
+    if (!decisions)
+        goto done;
+    char *at = decisions;
+    const char *label = "\n[bds-incident]";
+    size_t n = strlen(label) + strlen(tail);
+    if (strlen(out) + n > SNAP_BYTES) {
+        /* Dense sources: give the incident the existing OEM/kernel budget. */
+        at = strstr(out, "\n[oem]\n");
+        if (!at || at > decisions)
+            goto done;
+    }
+    if ((size_t)(at - out) + n + strlen(decisions) > SNAP_BYTES)
+        goto done;
+    memmove(at + n, decisions, strlen(decisions) + 1);
+    memcpy(at, label, strlen(label));
+    memcpy(at + strlen(label), tail, strlen(tail));
+    rc = atomic_file("volatile.snap", out);
+done:
+    free(prior);
+    free(out);
+    return rc;
+}
+
 static int snapshot(const char *event)
 {
-    int rc = snapshot_save(d.record.boot, event, d.ssid, d.key);
+    int rc = 0;
+    if (!incident_saved)
+        rc = snapshot_save(d.record.boot, event, d.ssid, d.key);
+    else if (!strcmp(event, "exit") || !strcmp(event, "stop-error"))
+        rc = incident_exit(event);
     if (rc)
         note("snapshot_write_failed errno=%d", errno);
     next_snapshot = wpp_now_ms() + SAMPLE_MS;
@@ -74,11 +169,10 @@ static void snapshot_soon(const char *event)
 }
 
 /* What the phone sent before the offer: parsed frames by type, raw bytes drained. */
-static const char *pre_offer(void)
+static const char *pre_offer(unsigned long long bytes, const uint32_t *rx)
 {
     static char text[160];
-    const uint32_t *rx = d.offered_at ? d.prior_rx : d.hu.cnt.rx;
-    int n = snprintf(text, sizeof text, "pre_offer_bytes=%llu pre_offer_frames=", d.pre_bytes);
+    int n = snprintf(text, sizeof text, "pre_offer_bytes=%llu pre_offer_frames=", bytes);
     const char *sep = "";
     for (unsigned i = 0; i < WPP_TYPE_COUNT && n < (int)sizeof text - 16; i++)
         if (rx[i]) {
@@ -195,7 +289,8 @@ static void stop_offers(const char *reason)
         disable_next(reason);
         pin_latched = 1;
     }
-    if (!strcmp(reason, "bds-restarted") && !bds_latched) {
+    int new_bds = !strcmp(reason, "bds-restarted") && !bds_latched;
+    if (new_bds) {
         bds_latched = 1;
         if (mark_bds_restart(&d.record)) {
             note("bt_fail_write_failed errno=%d", errno);
@@ -203,13 +298,19 @@ static void stop_offers(const char *reason)
         } else
             note("bt_fail_marker=present");
     }
-    if (d.record.stopped)
+    if (!d.record.stopped) {
+        d.record.stopped = 1;
+        snprintf(d.record.reason, sizeof d.record.reason, "%s", reason);
+        persist();
+        note("offers_stopped reason=%s", reason);
+    } else if (!new_bds)
         return;
-    d.record.stopped = 1;
-    snprintf(d.record.reason, sizeof d.record.reason, "%s", reason);
-    persist();
-    note("offers_stopped reason=%s", reason);
-    snapshot(reason);
+    if (!snapshot(reason) && new_bds && !incident_saved) {
+        if (!link("volatile.snap", INCIDENT_FILE))
+            incident_saved = 1;
+        else
+            note("incident_pin_failed errno=%d", errno);
+    }
 }
 
 /* ServiceTerm can leave both files live indefinitely. Forget command ownership
@@ -294,14 +395,16 @@ static void finish(const char *reason, int failed)
             d.record.stopped = 1;
         persist();
     }
+    const char *counts = offered ? pre_offer(d.offer_pre_bytes, d.prior_rx) :
+                                   pre_offer(d.pre_bytes, d.hu.cnt.rx);
     if (offered || !failed)
-        note("finish reason=%s failures=%u stopped=%u suppressed=%u signals=%u signal_seen=%u %s",
+        note("finish reason=%s failures=%u stopped=%u suppressed=%u signals=%u signal_seen=%u %s dial=%u",
              reason, d.record.failures, d.record.stopped, d.suppressed, d.signals,
-             d.record.signal_seen, pre_offer());
+             d.record.signal_seen, counts, offered ? d.offer_dial : d.dial_id);
     else {
         d.lapses++;
         if (wpp_now_ms() >= d.next_lapse) {
-            note("lapse reason=%s attempts=%u %s", reason, d.lapses, pre_offer());
+            note("lapse reason=%s attempts=%u %s", reason, d.lapses, counts);
             d.lapses = 0;
             d.next_lapse = wpp_now_ms() + 30000;
         }
@@ -310,7 +413,8 @@ static void finish(const char *reason, int failed)
         snapshot(reason);
     else
         snapshot_soon(reason);
-    d.active = d.joined = d.fallback_checked = 0;
+    d.active = d.joined = 0;
+    d.fallback_due = 0;
     d.starting = d.connected_at = d.activation_due = 0;
     if (d.hu.ap_ready) {
         wpp_hu_on_disconnect(&d.hu);
@@ -322,6 +426,23 @@ static void finish(const char *reason, int failed)
     d.retiring = d.owned;
     if (d.retiring)
         retire_offer();
+}
+
+static void fail_handoff(const char *reason)
+{
+    int replacement = d.phase == OFFERED && d.hold_only && d.pty >= 0 && d.device == d.offer_device;
+    finish(reason, 1);
+    if (!replacement || d.record.stopped || d.wired || d.shim_exit || stopping)
+        return;
+    /* Preserve this PTY's completed hold, parser and first-frame deadline.
+       arm() waits for retirement and checks the normal admission fences. */
+    d.phase = WAIT_AP;
+    d.blocked = NULL;
+    d.hold_only = d.peer_data = 0;
+    d.offered_at = d.retry_arm = 0;
+    d.creds_requested = d.creds_written = 0;
+    d.event_rows = d.suppressed = 0;
+    listen_dial(1);
 }
 
 /* Retry transient admission failures on this dial after retiring any old arm. */
@@ -341,9 +462,12 @@ static void receiver_tick(void);
 static void hangup(void)
 {
     if (d.pty >= 0) {
-        if (d.held)
-            note("rfcomm_down held_link_ms=%lld offered=%d %s",
-                 (long long)(wpp_now_ms() - d.held), !!d.offered_at, pre_offer());
+        if (d.held || d.hold_only) {
+            int offered = d.offered_at && d.offer_dial == d.dial_id;
+            note("rfcomm_down held_link_ms=%lld offered=%d dial=%u %s",
+                 d.held ? (long long)(wpp_now_ms() - d.held) : 0LL, offered, d.dial_id,
+                 offered ? pre_offer(d.offer_pre_bytes, d.prior_rx) : pre_offer(d.pre_bytes, d.hu.cnt.rx));
+        }
         close(d.pty);
     }
     d.pty = -1;
@@ -351,7 +475,7 @@ static void hangup(void)
     d.connected_status = 0;
     if (d.phase == OFFERED) {
         receiver_tick(); /* Accept and BCA disconnect can be ready in the same poll. */
-        if (d.phase == OFFERED && (d.starting || d.connected_at || d.joined)) {
+        if (d.phase == OFFERED && (d.starting || d.connected_at || d.joined || d.creds_written)) {
             d.hold_only = 1;
             return;
         }
@@ -371,7 +495,7 @@ static void bca_status(const struct bca_event *e, int from_signal)
     int64_t observed = wpp_now_ms();
     static unsigned last_zero;
     static int refused_zero;
-    if (!e->device) {
+    if (e->status == 3 && !e->device) {
         if (!refused_zero || last_zero != e->status)
             note("bca_refused reason=zero-device status=%u", e->status);
         refused_zero = 1;
@@ -380,7 +504,7 @@ static void bca_status(const struct bca_event *e, int from_signal)
     }
     refused_zero = 0;
     if (e->status != 3) {
-        if (e->status == 6 && e->device == d.device &&
+        if (e->status == 6 && (!e->device || e->device == d.device) &&
             (!e->path[0] || !strcmp(d.path, e->path))) {
             hangup();
         }
@@ -405,13 +529,15 @@ static void bca_status(const struct bca_event *e, int from_signal)
     d.writing_hold = d.start_started = 0;
     d.seen = observed;
     d.from_signal = from_signal;
+    d.dial_id++;
+    d.pre_bytes = 0;
     d.device = e->device;
     d.connected_status = 1;
     strcpy(d.path, e->path);
     d.first_deadline = d.seen + FIRST_BUDGET_MS - (from_signal ? 0 : QUERY_MS);
-    note("rfcomm source=%s device=%u status=%u redial_interval_ms=%lld",
+    note("rfcomm source=%s device=%u status=%u redial_interval_ms=%lld dial=%u",
          from_signal ? "signal" : "query", e->device, e->result,
-         previous ? (long long)(observed - previous) : -1LL);
+         previous ? (long long)(observed - previous) : -1LL, d.dial_id);
     if (strncmp(e->path, "/dev/pts/", 9) || !e->path[9] ||
         e->path[9 + strspn(e->path + 9, "0123456789")]) {
         if (!live)
@@ -435,6 +561,7 @@ static void bca_status(const struct bca_event *e, int from_signal)
         return;
     }
     if (live) {
+        d.hold_only = 1;
         d.blocked = "session-live";
         wpp_hu_init(&d.hu, NULL);
         wpp_hu_on_connect(&d.hu, observed);
@@ -445,8 +572,7 @@ static void bca_status(const struct bca_event *e, int from_signal)
     d.active = d.peer_data = 0;
     d.starting = 0;
     d.event_rows = d.suppressed = 0;
-    d.pre_bytes = 0;
-    d.creds_requested = d.creds_written = d.creds_queued = 0;
+    d.creds_requested = d.creds_written = 0;
     if (d.wired) {
         d.blocked = "wired-session";
         note("admission_wait reason=wired-session");
@@ -538,36 +664,37 @@ static void arm(void)
 
 /* Profile 1 is the stock LEVEL2 Handsfree service. Check the original
    offer's handle, even when another RFCOMM channel now occupies the PTY. */
-static int handsfree_connected(void)
+static const char *handsfree_peer(dbus_int32_t fields[4])
 {
     if (!bus || !*owner)
-        return 0;
+        return "query-failed";
     DBusMessage *m = dbus_message_new_method_call(owner, "/com/jci/bca", "com.jci.bca",
                                                   "QueryConnectStatus");
     dbus_uint32_t profile = 1;
     if (!m)
-        return 0;
+        return "query-failed";
     if (!dbus_message_append_args(m, DBUS_TYPE_UINT32, &profile, DBUS_TYPE_INVALID)) {
         dbus_message_unref(m);
-        return 0;
+        return "query-failed";
     }
     DBusMessage *r = bus_call(bus, m);
-    int ok = 0;
+    const char *reason = "query-failed";
     if (r && dbus_message_has_sender(r, owner) && dbus_message_has_signature(r, "(iiii(ay))")) {
         DBusMessageIter top, it;
-        dbus_int32_t fields[4];
         dbus_message_iter_init(r, &top);
         dbus_message_iter_recurse(&top, &it);
         for (unsigned i = 0; i < 4; i++) {
             dbus_message_iter_get_basic(&it, &fields[i]);
             dbus_message_iter_next(&it);
         }
-        ok = fields[0] == 1 && fields[1] == 3 && fields[2] > 0 &&
-             (unsigned)fields[2] == d.offer_device && fields[3] == 0;
+        if (fields[0] != 1 || fields[1] != 3 || fields[2] <= 0 || fields[3] != 100)
+            reason = "not-connected";
+        else
+            reason = (unsigned)fields[2] == d.offer_device ? NULL : "other-handle";
     }
     if (r)
         dbus_message_unref(r);
-    return ok;
+    return reason;
 }
 
 static void observe_activation(const struct receiver *s)
@@ -575,7 +702,8 @@ static void observe_activation(const struct receiver *s)
     int64_t now = wpp_now_ms();
     if (!d.connected_at) {
         d.connected_at = now;
-        d.activation_due = now + 5000;
+        d.fallback_due = now + 2000;
+        d.activation_due = now + 15000;
         note("tcp_accepted source=active starting_to_active_ms=%lld",
              d.starting ? (long long)(now - d.starting) : -1LL);
     }
@@ -583,7 +711,7 @@ static void observe_activation(const struct receiver *s)
         if (s->activated == 1)
             note("projection_activated connected_ms=%lld", (long long)(now - d.connected_at));
         d.active = 1;
-        d.activation_due = 0;
+        d.fallback_due = d.activation_due = 0;
         resource_sample("wireless", SAMPLE_ACTIVE);
         d.next_wireless = now + SAMPLE_MS;
         if (d.record.failures) {
@@ -593,28 +721,35 @@ static void observe_activation(const struct receiver *s)
         }
         return;
     }
-    if (now < d.activation_due)
-        return;
-    if (d.fallback_checked) {
-        finish("activation-timeout", 1);
+    if (now >= d.activation_due) {
+        fail_handoff("activation-timeout");
         return;
     }
-    d.fallback_checked = 1;
-    d.activation_due = now + 10000;
-    if (s->pairreq != 0 || s->wired || s->teardown)
+    if (!d.fallback_due || now < d.fallback_due)
         return;
-    if (!handsfree_connected()) {
-        note("activation_fallback skipped=handsfree-peer-unconfirmed connected_ms=%lld",
-             (long long)(wpp_now_ms() - d.connected_at));
+    if (s->pairreq != 0 || s->wired || s->teardown) {
+        d.fallback_due = 0;
         return;
     }
-    /* The bounded BCA call can overlap an end, a pairing request or a USB attach. */
+    dbus_int32_t fields[4] = {-1, -1, -1, -1};
+    const char *reason = handsfree_peer(fields);
+    /* Even a failed or slow query can overlap a new receiver or a normal
+       pairing exchange. Only the observed attempt may authorize a send. */
     struct receiver latest;
+    now = wpp_now_ms();
+    d.fallback_due = now + 1000;
     if (shim_state(&latest) || strcmp(latest.gen, s->gen) || strcmp(latest.serial, s->serial) ||
         latest.ended != s->ended || strcmp(latest.state, "active") || latest.pairreq != 0 ||
         latest.activated != 0 || latest.wired || latest.teardown || latest.retired ||
-        latest.overflow || latest.stalled || strcmp(latest.pin, "ok") || stopping)
+        latest.overflow || latest.stalled || strcmp(latest.pin, "ok") || stopping ||
+        wpp_now_ms() >= d.activation_due)
         return;
+    if (reason) {
+        note("activation_fallback skipped=%s connected_ms=%lld service=%d state=%d device=%d result=%d",
+             reason, (long long)(now - d.connected_at), fields[0], fields[1], fields[2], fields[3]);
+        return;
+    }
+    d.fallback_due = 0;
     DBusMessage *m = dbus_message_new_method_call("com.jci.aapa", "/com/jci/aapa", "com.jci.aapa",
                                                   "BTPairingResult");
     dbus_bool_t paired = TRUE;
@@ -627,7 +762,8 @@ static void observe_activation(const struct receiver *s)
         dbus_message_unref(m);
         dbus_connection_read_write(bus, 0);
     }
-    note("activation_fallback sent=%d connected_ms=%lld", sent, (long long)(wpp_now_ms() - d.connected_at));
+    note("activation_fallback sent=%d connected_ms=%lld service=%d state=%d device=%d result=%d",
+         sent, (long long)(wpp_now_ms() - d.connected_at), fields[0], fields[1], fields[2], fields[3]);
 }
 
 static void receiver_tick(void)
@@ -691,7 +827,10 @@ static void receiver_tick(void)
     if (s.ended != d.ended || !strcmp(s.state, "idle")) {
         d.owned = !terminal(&s) && !strcmp(s.serial, d.serial);
         note("shim_ended reason=%s detail=%s", s.last_end, s.detail);
-        finish(s.last_end, !d.active && strcmp(s.last_end, "usb-aa-attach"));
+        if (!d.active && strcmp(s.last_end, "usb-aa-attach"))
+            fail_handoff(s.last_end);
+        else
+            finish(s.last_end, 0);
     } else if (strcmp(s.serial, d.serial)) {
         d.owned = 0;
         finish("shim-identity-changed", 1);
@@ -780,6 +919,73 @@ static void write_hold(void)
     }
 }
 
+/* Offer output is accounted at a frame boundary. The generic PTY pump
+   discards its queue on HUP, so an empty queue cannot prove delivery. */
+static enum wpp_pty_status offer_io(int revents)
+{
+    if (revents & (POLLIN | POLLHUP | POLLERR)) {
+        uint8_t buf[WPP_MAX_FRAME];
+        ssize_t n = read(d.pty, buf, sizeof buf);
+        if (n > 0) {
+            d.peer_data = 1;
+            wpp_hu_on_bytes(&d.hu, buf, (size_t)n, wpp_now_ms());
+        } else if (!n || errno == EIO)
+            return WPP_PTY_CLOSED;
+        else if (errno != EINTR && errno != EAGAIN)
+            return WPP_PTY_ERROR;
+    }
+    wpp_hu_on_tick(&d.hu, wpp_now_ms());
+    if (d.hu.cnt.rx[WPP_INFO_REQUEST] > d.creds_requested) {
+        d.creds_requested = d.hu.cnt.rx[WPP_INFO_REQUEST];
+        note("credential_request n=%u since_offer_ms=%lld", d.creds_requested,
+             (long long)(wpp_now_ms() - d.offered_at));
+    }
+    const uint8_t *out;
+    if (!wpp_hu_out_peek(&d.hu, &out) || wpp_hu_failed(&d.hu))
+        return WPP_PTY_OK;
+    if (!d.frame_left) {
+        d.frame_left = WPP_HDR_LEN + ((size_t)out[0] << 8) + out[1];
+        d.writing_credentials = !out[2] && out[3] == WPP_INFO_RESPONSE;
+    }
+    ssize_t n = write(d.pty, out, d.frame_left);
+    if (n > 0) {
+        d.frame_left -= (size_t)n;
+        wpp_hu_out_consume(&d.hu, (size_t)n);
+        if (!d.frame_left && d.writing_credentials) {
+            if (!d.creds_written && !d.joined)
+                d.no_accept_until = d.offered_at + CREDENTIAL_ACCEPT_MS;
+            note("credential_written n=%u since_offer_ms=%lld", ++d.creds_written,
+                 (long long)(wpp_now_ms() - d.offered_at));
+        }
+    } else if (n < 0 && errno != EINTR && errno != EAGAIN)
+        return errno == EIO ? WPP_PTY_CLOSED : WPP_PTY_ERROR;
+    return WPP_PTY_OK;
+}
+
+/* A hold-only PTY has no AP facts. Count its input without queuing replies. */
+static void drain_redial(int revents)
+{
+    if (revents & (POLLIN | POLLHUP | POLLERR)) {
+        uint8_t buf[WPP_MAX_FRAME];
+        ssize_t n = read(d.pty, buf, sizeof buf);
+        if (n <= 0) {
+            if (!n || (errno != EINTR && errno != EAGAIN))
+                hangup();
+            return;
+        }
+        d.pre_bytes += (unsigned long long)n;
+        for (size_t pos = 0; pos < (size_t)n;) {
+            struct wpp_frame frame;
+            size_t used;
+            int rc = wpp_framer_feed(&d.hu.framer, buf + pos, (size_t)n - pos, &used, &frame);
+            if (rc != WPP_FEED_FRAME)
+                break;
+            d.hu.cnt.rx[frame.type < WPP_TYPE_COUNT ? frame.type : 0]++;
+            pos += used;
+        }
+    }
+}
+
 static void session_tick(int revents, int check_shim)
 {
     int64_t now = wpp_now_ms();
@@ -823,11 +1029,16 @@ static void session_tick(int revents, int check_shim)
     }
     if (d.phase == WAIT_AP && !d.ap_released && !access(d.ready, F_OK) && now >= d.retry_arm)
         arm();
-    if (d.phase >= WAIT_ARM && check_shim)
+    if (d.phase >= WAIT_ARM && (check_shim || (d.fallback_due && now >= d.fallback_due) ||
+                                (d.activation_due && now >= d.activation_due)))
         receiver_tick();
     if (d.shim_exit)
         return;
     if (d.phase < WRITE_START) {
+        if (d.phase == IDLE && d.hold_only && d.pty >= 0) {
+            drain_redial(revents);
+            return;
+        }
         /* Silent until admitted. Keep the PTY drained even after a wired/user exit. */
         char buf[4096];
         if ((d.phase == IDLE || !d.held) && (revents & POLLIN)) {
@@ -866,6 +1077,9 @@ static void session_tick(int revents, int check_shim)
                    a later, observable handshake boundary under backpressure. */
                 d.hu.start_ms = d.offered_at = written;
                 d.no_accept_until = written + NO_ACCEPT_MS;
+                d.offer_dial = d.dial_id;
+                d.offer_pre_bytes = d.pre_bytes;
+                d.frame_left = 0;
                 if (d.held)
                     note("offer_after_hold_ms=%lld", (long long)(written - d.held));
                 d.phase = OFFERED;
@@ -884,40 +1098,19 @@ static void session_tick(int revents, int check_shim)
         return;
     }
     if (!d.starting && !d.connected_at && now >= d.no_accept_until) {
-        finish("tcp-timeout", 1);
+        fail_handoff("tcp-timeout");
         return;
     }
     if (d.pty < 0)
         return;
     if (d.hold_only) {
-        char discard[512];
-        if ((revents & (POLLHUP | POLLERR)) ||
-            ((revents & POLLIN) && read(d.pty, discard, sizeof discard) == 0))
-            hangup();
+        drain_redial(revents);
         return;
     }
     struct wpp_hu_event ev;
-    enum wpp_pty_status rc = wpp_pty_step(d.pty, &d.hu, 0);
-    for (unsigned i = 0; i < WPP_TYPE_COUNT; i++)
-        if (d.hu.cnt.rx[i] != d.prior_rx[i])
-            d.peer_data = 1;
-    if (d.hu.framer.have)
-        d.peer_data = 1;
-    /* Request received and response fully on the PTY are separate facts
-       (codex-a #5): CREDENTIALS_SENT only means queued. */
-    const uint8_t *pending;
-    if (d.hu.cnt.rx[WPP_INFO_REQUEST] > d.creds_requested) {
-        d.creds_requested = d.hu.cnt.rx[WPP_INFO_REQUEST];
-        note("credential_request n=%u since_offer_ms=%lld", d.creds_requested,
-             (long long)(wpp_now_ms() - d.offered_at));
-    }
-    if (d.hu.cnt.tx[WPP_INFO_RESPONSE] > d.creds_queued)
-        d.creds_queued = d.hu.cnt.tx[WPP_INFO_RESPONSE];
-    if (d.creds_queued > d.creds_written && !wpp_hu_out_peek(&d.hu, &pending)) {
-        d.creds_written = d.creds_queued;
-        note("credential_written n=%u since_offer_ms=%lld", d.creds_written,
-             (long long)(wpp_now_ms() - d.offered_at));
-    }
+    enum wpp_pty_status rc = offer_io(revents);
+    if (rc == WPP_PTY_CLOSED)
+        wpp_hu_on_disconnect(&d.hu);
     while (wpp_hu_poll_event(&d.hu, &ev)) {
         if (d.event_rows < 32 || (ev.type == WPP_EV_PHONE_STATUS && ev.value < 0)) {
             d.event_rows++;
@@ -1278,6 +1471,8 @@ static int run(void)
         if (!d.held && ((d.phase == WRITE_START && d.hu.ap_ready) ||
                         (d.hold_only && d.pty >= 0)) && d.first_deadline < until)
             until = d.first_deadline;
+        if (d.fallback_due && d.fallback_due < until)
+            until = d.fallback_due;
         if (d.activation_due && d.activation_due < until)
             until = d.activation_due;
         if (next_memory > now && next_memory < until)
@@ -1432,6 +1627,7 @@ int main(int argc, char **argv)
         reclaim_exported_log();
     if (snapshot_start(d.record.boot))
         return startup_failed(evidence, "snapshot_start", "waa: snapshot rotation");
+    incident_saved = restore_incident();
     if (evidence) {
         close(4);
         unsetenv("WAA_STARTUP_FD");
@@ -1479,6 +1675,8 @@ int main(int argc, char **argv)
     }
     if (!lstat("disable-next-start", &marker) || errno != ENOENT)
         stop_offers("disable-next-start");
+    if (d.record.stopped && !access("credentials", F_OK))
+        (void)credentials(d.ssid, d.key); /* filter incident evidence after a same-boot restart */
     if (!d.record.stopped && credentials(d.ssid, d.key)) {
         disable_next("credentials-unavailable");
         strcpy(d.record.reason, "credentials-unavailable");

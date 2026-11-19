@@ -1,6 +1,6 @@
 # Daemon regression gates
 
-Run `make -C waa -j2 test` for the host gates and `waa/tests/daemon/run_arm.sh` for the production ARM executable on the stock rootfs. The integration test needs dbus-daemon and system Python with python3-dbus and PyGObject for its NMS peer. The cold fixture holds across the 12 s app deadline. The wired-busy case waits two minutes and the pre-active deadline case waits 60 s. The resource fixture also runs a real minute on each transport, checking tick deltas, current and peak RSS, named TCP fields, 64-bit wlan counters, controller IRQ counts and unavailable readings. The memory tests exercise both thresholds, a bad meminfo reading, held-link recovery and shim end. AP failure tests exercise the single fresh-dial retry across daemon restarts and holds after the real helper reports an absent adapter. To reproduce just the cold boot after building, use:
+Run `make -C waa -j2 test` for the host gates and `waa/tests/daemon/run_arm.sh` for the production ARM executable on the stock rootfs. The integration test needs dbus-daemon and system Python with python3-dbus and PyGObject for its NMS peer. The cold fixture holds across the 12 s app deadline. The wired-busy case waits two minutes and the no-TCP deadline case waits 68 s. The resource fixture also runs a real minute on each transport, checking tick deltas, current and peak RSS, named TCP fields, 64-bit wlan counters, controller IRQ counts and unavailable readings. The memory tests exercise both thresholds, a bad meminfo reading, held-link recovery and shim end. AP failure tests exercise the single held- or fresh-dial retry across daemon restarts and holds after the real helper reports an absent adapter. To reproduce just the cold boot after building, use:
 
 ```sh
 WAA_TESTS=Trial.test_cold_boot python3 waa/tests/daemon/test_daemon.py "$PWD/waa/build/waa-daemon"
@@ -14,9 +14,9 @@ Both suites create a private bus, FIFO, shim state files, TCP sockets and real P
 | --- | --- |
 | Live BSSID recheck after listener acknowledgement (M2b) | `test_live_facts_changed_at_ack` leaves the ready marker intact and changes only the reported BSSID. |
 | Query fallback and slow acknowledgement | `test_query_deadline_pending_ack` observes exactly one hold within 7 s of the dial, then releases the acknowledgement and reads the offer on the same PTY. |
-| Reset failures on CONNECTED (M7) | `test_active_resets_and_quiet_link_stays_serviced` first incurs a counted drop and then inspects the persisted counter during a good session. |
+| Reset failures on projection activation (M7) | `test_active_resets_and_quiet_link_stays_serviced` first incurs a counted drop and then inspects the persisted counter during a good session. |
 | Count PTY drop after phone data (M8) | `test_refused_probe_and_drop` requires a non-counting refusal and probe followed by a counted drop after InfoRequest. |
-| The 60 s pre-active deadline (M12) | `test_pre_active_limit` answers the first frame, avoiding the shorter silent-phone timeout, and never opens TCP. |
+| The 68 s no-accept deadline (M12) | `test_pre_active_limit` answers the first frame, avoiding the shorter silent-phone timeout, and never opens TCP. |
 | Distinguish a queued offer from a delivered PTY frame | `test_blocked_first_write` pauses the slave's output before admission and ends the receiver before the master drains it. |
 | Retain and service a live PTY after local release | The quiet-link and release-wait tests close the fixture's extra slave, check silence and push more bytes than fit in the kernel queue. |
 | Real shim admission | `test_readiness_and_slow_arm` holds cleanup and registration independently and delays the ack by 6 s. `test_shim_process_changed` replaces the generation. |
@@ -25,3 +25,7 @@ For 30 s host strace windows including a complete dial through both live AP chec
 
 
 The v3.2 listener tests drive separate shim readiness, wlan0 IPv4 assignment, AP readiness, and phone dials. The fixture supplies the ioctl result from the radio's address file and wakes the coordinator through the worker pipe. Cases cover both prerequisite orders, refusal and bounded retry, memory recovery without a phone, generation replacement, same-address AP relaunch, same-boot daemon restart during and after a command, cooperative stop during listen, and release on stalled drain. E1 and E2 count actual stock receiver updates before dialing.
+
+The v3.4 cases track receiver availability, receiver CONNECTED, the in-session pairing request and projection activation independently. The initial no-accept budget covers 36 s of provisioning and 32 s of socket attempts. The first successful ConnectStatus establishes the start of the 32 s socket budget, which continues across loss of RFCOMM. After TCP accept the shim owns the 30 s starting deadline. A replacement PTY receives one hold and stays ineligible for credentials. The activation fallback checks the original offer's device handle against the factory Handsfree connection. The private HMI peer records every pairing result it receives.
+
+On stop, the receiver may publish idle before its terminal callback. The tests require AP release during that interval. They accept the shim's documented fallback only after teardown clears and the daemon records unconfirmed cleanup. Killing the coordinator exercises the AP supervisor's parent-death signal, shell traps and journal cleanup.

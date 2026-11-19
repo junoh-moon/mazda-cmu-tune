@@ -183,7 +183,7 @@ cleanup() {
     fi
     [ "$clean_rc" = 0 ] || return 1
     rm -f "$s/station.mac" "$s/address.owned" "$s/hostapd.conf" "$s/dhcp.conf" "$s/leases" \
-        "$s/udhcpd.pid" "$s/stop" "$s/request" || return 1
+        "$s/udhcpd.pid" "$s/stop" "$s/session" "$s/request" || return 1
     log 'session resources released'
 }
 
@@ -342,6 +342,7 @@ if [ "$action" = down ]; then
     fi
     rm -f "$s/stop" || die 'could not clear stop marker'
     cleanup || die 'cleanup incomplete, retry down'
+    rm -f "$s/session" || die 'could not clear session marker'
     exit 0
 fi
 if ! flock -n 9; then

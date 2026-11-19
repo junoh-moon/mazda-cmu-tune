@@ -7,6 +7,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/prctl.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -16,11 +17,19 @@ static int logs = -1;
 static pid_t launch(const char *action, int out)
 {
     const char *script = setting("WAA_AP", "/data_persist/waa/ap/ap.sh");
+    pid_t coordinator = getpid();
     pid_t p = fork();
     if (!p) {
         if (setpgid(0, 0))
             _exit(126);
         int up = !strcmp(action, "up");
+        /* Also cover the interval before ap.sh starts the native guard.
+           Its TERM trap requests release and its EXIT trap unwinds the journal. */
+        if (up) {
+            signal(SIGTERM, SIG_DFL);
+            if (prctl(PR_SET_PDEATHSIG, SIGTERM) || getppid() != coordinator)
+                _exit(126);
+        }
         int input = open(up ? "credentials" : "/dev/null", O_RDONLY | O_NOFOLLOW);
         if (input < 0 || dup2(input, 0) < 0 || dup2(out, 1) < 0 || dup2(out, 2) < 0)
             _exit(126);
@@ -183,17 +192,25 @@ int ap_worker_alive(void)
     return 0;
 }
 
-int ap_down(void)
+int ap_release_journal(void)
 {
     char output[512];
     int rc = command("down", 24000, output, sizeof output);
+    if (rc)
+        note("ap_down_failed rc=%d", rc);
+    return rc;
+}
+
+int ap_down(void)
+{
+    int rc = ap_release_journal();
     int64_t end = wpp_now_ms() + 500;
     while (worker > 0 && ap_worker_alive() && wpp_now_ms() < end)
         poll(NULL, 0, 20);
     if (worker > 0) {
         retire(worker);
         worker = -1;
-        rc = command("down", 24000, output, sizeof output);
+        rc = ap_release_journal();
     }
     if (logs >= 0) {
         ap_logs();
@@ -201,8 +218,6 @@ int ap_down(void)
             close(logs);
         logs = -1;
     }
-    if (rc)
-        note("ap_down_failed rc=%d", rc);
     return rc;
 }
 

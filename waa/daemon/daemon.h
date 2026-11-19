@@ -21,6 +21,7 @@ struct record {
 struct receiver {
     unsigned long seq, cmd_seq, ended;
     char gen[64], state[16], pin[16], serial[64], last_end[64], detail[16], reply[80];
+    int aap_session, activated, pairreq; /* -1 with shim contract v3.3 */
     int wired, teardown, ready, retired, overflow, stalled;
     char cleanup[16], why[64];
 };
@@ -49,6 +50,7 @@ int bds_find(struct record *r);
 int bds_same(const struct record *r);
 int address_watch(void);
 void address_changed(int *fd);
+void listen_dial(int present);
 void listen_address(int worker);
 void listen_observe(const struct receiver *s, int admit);
 int listen_pending(const char *gen);
@@ -75,6 +77,7 @@ void bca_subscribe(DBusConnection *c);
 int ap_start(void);
 int ap_status(char ip[16], char mac[18], unsigned *freq);
 int ap_down(void);
+int ap_release_journal(void);
 int ap_worker_alive(void);
 void ap_logs(void);
 int ap_log_fd(void);

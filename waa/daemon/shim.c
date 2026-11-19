@@ -66,12 +66,22 @@ int shim_state(struct receiver *s)
     static const char *const names[] = {
         "seq", "cmd_seq", "ended",    "wired_busy",  "teardown", "ready", "retired", "overflow", "state",
         "pin", "serial",  "last_end", "last_detail", "last_cmd", "gen",   "cleanup", "why", "drain"};
+    int *optional[] = {&s->aap_session, &s->activated, &s->pairreq};
+    const char *opt_names[] = {"aap_session", "activated", "pairreq"};
+    s->aap_session = s->activated = s->pairreq = -1;
     char *values[sizeof names / sizeof names[0]] = {0}, *save = NULL;
     for (char *t = strtok_r(buf, " \t\r\n", &save); t; t = strtok_r(NULL, " \t\r\n", &save)) {
         char *eq = strchr(t, '=');
         if (!eq)
             return -1;
         *eq++ = 0;
+        for (unsigned i = 0; i < sizeof optional / sizeof optional[0]; i++) {
+            if (strcmp(t, opt_names[i]))
+                continue;
+            if (*optional[i] != -1 || (strcmp(eq, "0") && strcmp(eq, "1")))
+                return -1;
+            *optional[i] = eq[0] - '0';
+        }
         for (unsigned i = 0; i < sizeof names / sizeof names[0]; i++) {
             if (strcmp(t, names[i]))
                 continue;

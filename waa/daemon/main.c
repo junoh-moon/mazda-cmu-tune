@@ -18,7 +18,7 @@ enum phase { IDLE, WAIT_AP, WAIT_ARM, WRITE_START, OFFERED };
 enum { QUERY_MS = 5000, SAMPLE_MS = 60000, HOLD_AFTER_MS = 1000, FIRST_BUDGET_MS = WPP_PHONE_FIRST_MSG_TIMEOUT_MS - 1000 };
 /* VM report R1/R3: wired minimum 429 MiB, wireless estimate +4–6 MiB.
    Leave room for stock services before admission and during projection. */
-enum { END_KIB = 100 * 1024 };
+enum { END_KIB = 100 * 1024, TCP_CONNECT_MS = 32000, NO_ACCEPT_MS = 36000 + TCP_CONNECT_MS };
 static struct {
     struct record record;
     struct wpp_hu hu;
@@ -27,10 +27,13 @@ static struct {
     int pty, owned, active, peer_data, fatal, connected_status, pending, retiring, end_pending,
         wired, ap_released;
     unsigned event_rows, suppressed, signals, lapses;
-    int from_signal, writing_hold, start_started;
+    int from_signal, writing_hold, start_started, joined, hold_only;
+    int fallback_checked;
+    unsigned offer_device;
+    int64_t connected_at, activation_due;
     size_t start_left;
     uint32_t prior_rx[WPP_TYPE_COUNT];
-    int64_t held, offered_at, retry_arm, next_wireless, next_wired;
+    int64_t held, offered_at, no_accept_until, retry_arm, next_wireless, next_wired;
     unsigned device, freq;
     unsigned long cmd_seq, ended;
     int64_t seen, end_warn, first_deadline, arm_until, starting, next_lapse;
@@ -44,16 +47,20 @@ static struct {
     char path[32], serial[64], ip[16], mac[18], ssid[33], key[64];
     char shim_phase[16], shim_gen[64], ready[PATH_MAX], session[PATH_MAX], wired_gen[64];
 } d;
+static DBusConnection *bus;
+static char owner[256];
 static volatile sig_atomic_t stopping;
-static int marker_stop, overflow_seen, pin_latched;
+static int marker_stop, overflow_seen, pin_latched, bds_latched;
 static int64_t next_snapshot;
 
-static void snapshot(const char *event)
+static int snapshot(const char *event)
 {
-    if (snapshot_save(d.record.boot, event, d.ssid, d.key))
+    int rc = snapshot_save(d.record.boot, event, d.ssid, d.key);
+    if (rc)
         note("snapshot_write_failed errno=%d", errno);
     next_snapshot = wpp_now_ms() + SAMPLE_MS;
     d.deferred[0] = 0;
+    return rc;
 }
 
 /* Repetitive probe and pre-admission ends share one checkpoint, written at
@@ -114,6 +121,21 @@ static void persist(void)
     }
 }
 
+/* teardown=0/cleanup=unconfirmed is the shim's documented 10 s fallback.
+   Keep that distinction in exit evidence; teardown=1 is never terminal. */
+static int terminal(const struct receiver *s)
+{
+    return !strcmp(s->state, "idle") && !s->teardown &&
+           (!strcmp(s->cleanup, "confirmed") || !strcmp(s->cleanup, "unconfirmed"));
+}
+
+static void end_observed(const struct receiver *s)
+{
+    const char *result = !strcmp(s->cleanup, "unconfirmed") ? "fallback" :
+                         !strcmp(s->reply, "end") ? "ack" : "reconciled";
+    note("shim_end_%s cleanup=%s", result, s->cleanup);
+}
+
 static int recover_shim(pid_t parent)
 {
     struct receiver s;
@@ -125,9 +147,12 @@ static int recover_shim(pid_t parent)
        already serving the phone. Never issue an end ahead of that arm. */
     if (!strcmp(s.state, "arming"))
         note("recovery_wait state=arming");
+    int64_t end = wpp_now_ms() + 16000;
     while (!strcmp(s.state, "arming") && !s.retired && !s.stalled && !strcmp(s.gen, gen)) {
-        if (stopping || getppid() != parent)
+        if (getppid() != parent || wpp_now_ms() >= end) {
+            note("shim_arm_recovery_timeout");
             return -1;
+        }
         if (shim_control_gone())
             return 0;
         poll(NULL, 0, 180);
@@ -143,24 +168,24 @@ static int recover_shim(pid_t parent)
         note("shim_end_unavailable");
         return -1;
     }
-    int64_t end = wpp_now_ms() + 5500;
+    end = wpp_now_ms() + 20000;
     do {
         if (!shim_state(&s)) {
             if (s.retired || s.stalled || strcmp(s.gen, gen))
                 return 0;
-            if (s.cmd_seq > before && !strcmp(s.reply, "end") && !strcmp(s.state, "idle")) {
-                note("shim_end_ack cleanup=%s", s.cleanup);
+            if (s.cmd_seq > before && !strcmp(s.reply, "end") && terminal(&s)) {
+                end_observed(&s);
                 return 0;
             }
         }
         if (shim_control_gone())
             return 0;
-        if (end && wpp_now_ms() >= end) {
+        if (wpp_now_ms() >= end) {
             note("shim_end_unknown awaiting_confirmation=1");
-            end = 0;
+            return -1;
         }
         poll(NULL, 0, 180);
-    } while (!stopping && getppid() == parent);
+    } while (getppid() == parent);
     return -1;
 }
 
@@ -170,14 +195,16 @@ static void stop_offers(const char *reason)
         disable_next(reason);
         pin_latched = 1;
     }
-    if (d.record.stopped)
-        return;
-    if (!strcmp(reason, "bds-restarted")) {
-        if (mark_bds_restart(&d.record))
+    if (!strcmp(reason, "bds-restarted") && !bds_latched) {
+        bds_latched = 1;
+        if (mark_bds_restart(&d.record)) {
             note("bt_fail_write_failed errno=%d", errno);
-        else
+            disable_next("bt-fail-write-failed");
+        } else
             note("bt_fail_marker=present");
     }
+    if (d.record.stopped)
+        return;
     d.record.stopped = 1;
     snprintf(d.record.reason, sizeof d.record.reason, "%s", reason);
     persist();
@@ -224,15 +251,14 @@ static void retire_offer(void)
     if (!d.owned || shim_state(&s) || generation_ended(&s))
         return;
     if (d.end_pending) {
-        if (s.cmd_seq == d.cmd_seq || strcmp(s.state, "idle")) {
+        if (s.cmd_seq == d.cmd_seq || !terminal(&s)) {
             if (d.end_warn && wpp_now_ms() >= d.end_warn) {
                 note("shim_end_unknown");
                 d.end_warn = 0;
             }
             return;
         }
-        note("shim_end_%s cleanup=%s", !strcmp(s.reply, "end") ? "ack" : "reconciled",
-             s.cleanup);
+        end_observed(&s);
     } else {
         if (d.pending && s.cmd_seq == d.cmd_seq)
             return;
@@ -240,6 +266,8 @@ static void retire_offer(void)
             stop_offers("pin-failed");
         int refused = d.pending && s.cmd_seq == d.cmd_seq + 1 &&
                       !strncmp(s.reply, "arm-refused:", 12);
+        if (!refused && !strcmp(s.state, "idle") && !terminal(&s))
+            return;
         if (!refused && strcmp(s.state, "idle") && !strcmp(s.serial, d.serial)) {
             if (shim_command("end\n"))
                 return;
@@ -282,7 +310,8 @@ static void finish(const char *reason, int failed)
         snapshot(reason);
     else
         snapshot_soon(reason);
-    d.active = 0;
+    d.active = d.joined = d.fallback_checked = 0;
+    d.starting = d.connected_at = d.activation_due = 0;
     if (d.hu.ap_ready) {
         wpp_hu_on_disconnect(&d.hu);
         wpp_hu_clear_ap(&d.hu, wpp_now_ms());
@@ -307,6 +336,8 @@ static void defer_admission(const char *reason)
     }
 }
 
+static void receiver_tick(void);
+
 static void hangup(void)
 {
     if (d.pty >= 0) {
@@ -316,12 +347,18 @@ static void hangup(void)
         close(d.pty);
     }
     d.pty = -1;
+    listen_dial(0);
     d.connected_status = 0;
+    if (d.phase == OFFERED) {
+        receiver_tick(); /* Accept and BCA disconnect can be ready in the same poll. */
+        if (d.phase == OFFERED && (d.starting || d.connected_at || d.joined)) {
+            d.hold_only = 1;
+            return;
+        }
+    }
     if (d.phase == IDLE)
         return;
-    if (d.active)
-        finish("rfcomm-closed-active", 0);
-    else if (d.peer_data)
+    if (d.peer_data)
         finish("pty-drop", 1);
     else if (d.phase == OFFERED)
         finish("probe", 0);
@@ -332,8 +369,18 @@ static void hangup(void)
 static void bca_status(const struct bca_event *e, int from_signal)
 {
     int64_t observed = wpp_now_ms();
+    static unsigned last_zero;
+    static int refused_zero;
+    if (!e->device) {
+        if (!refused_zero || last_zero != e->status)
+            note("bca_refused reason=zero-device status=%u", e->status);
+        refused_zero = 1;
+        last_zero = e->status;
+        return;
+    }
+    refused_zero = 0;
     if (e->status != 3) {
-        if (e->status == 6 && (!e->device || e->device == d.device) &&
+        if (e->status == 6 && e->device == d.device &&
             (!e->path[0] || !strcmp(d.path, e->path))) {
             hangup();
         }
@@ -351,7 +398,10 @@ static void bca_status(const struct bca_event *e, int from_signal)
         return;
     d.blocked = NULL;
     int64_t previous = d.seen;
-    d.held = d.offered_at = d.retry_arm = 0;
+    int live = d.phase == OFFERED;
+    d.held = d.retry_arm = 0;
+    if (!live)
+        d.offered_at = 0;
     d.writing_hold = d.start_started = 0;
     d.seen = observed;
     d.from_signal = from_signal;
@@ -364,23 +414,34 @@ static void bca_status(const struct bca_event *e, int from_signal)
          previous ? (long long)(observed - previous) : -1LL);
     if (strncmp(e->path, "/dev/pts/", 9) || !e->path[9] ||
         e->path[9 + strspn(e->path + 9, "0123456789")]) {
-        finish("rejected-pty-path", 1);
+        if (!live)
+            finish("rejected-pty-path", 1);
         return;
     }
     struct stat st;
     if (lstat(e->path, &st)) {
         if (errno == ENOENT) {
             d.connected_status = 0;
-            finish("probe-path-gone", 1);
-        } else
+            if (!live)
+                finish("probe-path-gone", 1);
+        } else if (!live)
             finish("pty-stat", 1);
         return;
     }
     if (st.st_uid != geteuid() || !S_ISCHR(st.st_mode) || major(st.st_rdev) < 136 ||
         major(st.st_rdev) > 143 || (d.pty = wpp_pty_open(e->path)) < 0) {
-        finish("pty-open", 1);
+        if (!live)
+            finish("pty-open", 1);
         return;
     }
+    if (live) {
+        d.blocked = "session-live";
+        wpp_hu_init(&d.hu, NULL);
+        wpp_hu_on_connect(&d.hu, observed);
+        return;
+    }
+    d.hold_only = d.joined = 0;
+    listen_dial(1);
     d.active = d.peer_data = 0;
     d.starting = 0;
     d.event_rows = d.suppressed = 0;
@@ -463,6 +524,7 @@ static void arm(void)
         defer_admission("shim-unavailable");
         return;
     }
+    d.offer_device = d.device;
     d.owned = d.pending = 1;
     snprintf(d.serial, sizeof d.serial, "WAA-BCA%u", d.device);
     strcpy(d.shim_gen, s.gen);
@@ -472,6 +534,100 @@ static void arm(void)
     d.phase = WAIT_ARM;
     if (wpp_now_ms() >= d.next_lapse)
         note("arm_pending device=%u listen_boot=1", d.device);
+}
+
+/* Profile 1 is the stock LEVEL2 Handsfree service. Check the original
+   offer's handle, even when another RFCOMM channel now occupies the PTY. */
+static int handsfree_connected(void)
+{
+    if (!bus || !*owner)
+        return 0;
+    DBusMessage *m = dbus_message_new_method_call(owner, "/com/jci/bca", "com.jci.bca",
+                                                  "QueryConnectStatus");
+    dbus_uint32_t profile = 1;
+    if (!m)
+        return 0;
+    if (!dbus_message_append_args(m, DBUS_TYPE_UINT32, &profile, DBUS_TYPE_INVALID)) {
+        dbus_message_unref(m);
+        return 0;
+    }
+    DBusMessage *r = bus_call(bus, m);
+    int ok = 0;
+    if (r && dbus_message_has_sender(r, owner) && dbus_message_has_signature(r, "(iiii(ay))")) {
+        DBusMessageIter top, it;
+        dbus_int32_t fields[4];
+        dbus_message_iter_init(r, &top);
+        dbus_message_iter_recurse(&top, &it);
+        for (unsigned i = 0; i < 4; i++) {
+            dbus_message_iter_get_basic(&it, &fields[i]);
+            dbus_message_iter_next(&it);
+        }
+        ok = fields[0] == 1 && fields[1] == 3 && fields[2] > 0 &&
+             (unsigned)fields[2] == d.offer_device && fields[3] == 0;
+    }
+    if (r)
+        dbus_message_unref(r);
+    return ok;
+}
+
+static void observe_activation(const struct receiver *s)
+{
+    int64_t now = wpp_now_ms();
+    if (!d.connected_at) {
+        d.connected_at = now;
+        d.activation_due = now + 5000;
+        note("tcp_accepted source=active starting_to_active_ms=%lld",
+             d.starting ? (long long)(now - d.starting) : -1LL);
+    }
+    if (s->activated == 1 || s->activated < 0) {
+        if (s->activated == 1)
+            note("projection_activated connected_ms=%lld", (long long)(now - d.connected_at));
+        d.active = 1;
+        d.activation_due = 0;
+        resource_sample("wireless", SAMPLE_ACTIVE);
+        d.next_wireless = now + SAMPLE_MS;
+        if (d.record.failures) {
+            d.record.failures = 0;
+            strcpy(d.record.reason, "active");
+            persist();
+        }
+        return;
+    }
+    if (now < d.activation_due)
+        return;
+    if (d.fallback_checked) {
+        finish("activation-timeout", 1);
+        return;
+    }
+    d.fallback_checked = 1;
+    d.activation_due = now + 10000;
+    if (s->pairreq != 0 || s->wired || s->teardown)
+        return;
+    if (!handsfree_connected()) {
+        note("activation_fallback skipped=handsfree-peer-unconfirmed connected_ms=%lld",
+             (long long)(wpp_now_ms() - d.connected_at));
+        return;
+    }
+    /* The bounded BCA call can overlap an end, a pairing request or a USB attach. */
+    struct receiver latest;
+    if (shim_state(&latest) || strcmp(latest.gen, s->gen) || strcmp(latest.serial, s->serial) ||
+        latest.ended != s->ended || strcmp(latest.state, "active") || latest.pairreq != 0 ||
+        latest.activated != 0 || latest.wired || latest.teardown || latest.retired ||
+        latest.overflow || latest.stalled || strcmp(latest.pin, "ok") || stopping)
+        return;
+    DBusMessage *m = dbus_message_new_method_call("com.jci.aapa", "/com/jci/aapa", "com.jci.aapa",
+                                                  "BTPairingResult");
+    dbus_bool_t paired = TRUE;
+    int sent = 0;
+    if (m) {
+        dbus_message_set_auto_start(m, FALSE);
+        dbus_message_set_no_reply(m, TRUE);
+        sent = dbus_message_append_args(m, DBUS_TYPE_BOOLEAN, &paired, DBUS_TYPE_INVALID) &&
+               dbus_connection_send(bus, m, NULL);
+        dbus_message_unref(m);
+        dbus_connection_read_write(bus, 0);
+    }
+    note("activation_fallback sent=%d connected_ms=%lld", sent, (long long)(wpp_now_ms() - d.connected_at));
 }
 
 static void receiver_tick(void)
@@ -533,23 +689,14 @@ static void receiver_tick(void)
         }
     }
     if (s.ended != d.ended || !strcmp(s.state, "idle")) {
-        d.owned = 0;
+        d.owned = !terminal(&s) && !strcmp(s.serial, d.serial);
         note("shim_ended reason=%s detail=%s", s.last_end, s.detail);
-        finish(s.last_end, !d.active);
+        finish(s.last_end, !d.active && strcmp(s.last_end, "usb-aa-attach"));
     } else if (strcmp(s.serial, d.serial)) {
         d.owned = 0;
         finish("shim-identity-changed", 1);
     } else if (d.phase == OFFERED && !strcmp(s.state, "active") && !d.active) {
-        note("tcp_accepted source=active starting_to_active_ms=%lld",
-             d.starting ? (long long)(wpp_now_ms() - d.starting) : -1LL);
-        resource_sample("wireless", SAMPLE_ACTIVE);
-        d.next_wireless = wpp_now_ms() + SAMPLE_MS;
-        d.active = 1;
-        if (d.record.failures) {
-            d.record.failures = 0;
-            strcpy(d.record.reason, "active");
-            persist();
-        }
+        observe_activation(&s);
     }
 }
 
@@ -644,15 +791,21 @@ static void session_tick(int revents, int check_shim)
         hangup();
         return;
     }
-    if (d.pty < 0)
+    if (d.pty < 0 && d.phase != OFFERED)
         return;
-    if (d.phase <= WRITE_START && !d.hu.ap_ready && !d.held && !d.start_started &&
+    if (d.hold_only && d.pty >= 0 && !d.held && now >= d.first_deadline) {
+        note("redial_hold_timeout since_seen_ms=%lld", (long long)(now - d.seen));
+        hangup();
+        d.writing_hold = 0;
+        d.connected_status = 1; /* Ignore repeats until BCA reports a disconnect. */
+    }
+    if (d.pty >= 0 && (d.phase <= WRITE_START || d.hold_only) && !d.hu.ap_ready && !d.held && !d.start_started &&
         (d.writing_hold || d.record.stopped || d.recovery || d.phase == IDLE || d.blocked ||
          access(d.ready, F_OK) || now - d.seen >= HOLD_AFTER_MS)) {
         write_hold();
-        if (d.writing_hold && d.phase >= WAIT_ARM && check_shim)
+        if (d.writing_hold && d.phase >= WAIT_ARM && d.phase != OFFERED && check_shim)
             receiver_tick();
-        if (d.pty < 0 || d.writing_hold)
+        if ((d.pty < 0 || d.writing_hold) && d.phase != OFFERED)
             return;
     }
     if (d.record.stopped && d.phase != IDLE)
@@ -712,6 +865,7 @@ static void session_tick(int revents, int check_shim)
                 /* Queue-only callers time from enqueue. Here the PTY supplies
                    a later, observable handshake boundary under backpressure. */
                 d.hu.start_ms = d.offered_at = written;
+                d.no_accept_until = written + NO_ACCEPT_MS;
                 if (d.held)
                     note("offer_after_hold_ms=%lld", (long long)(written - d.held));
                 d.phase = OFFERED;
@@ -729,8 +883,17 @@ static void session_tick(int revents, int check_shim)
         finish("ap-lost", 1);
         return;
     }
-    if (!d.active && now - d.offered_at >= 60000) {
+    if (!d.starting && !d.connected_at && now >= d.no_accept_until) {
         finish("tcp-timeout", 1);
+        return;
+    }
+    if (d.pty < 0)
+        return;
+    if (d.hold_only) {
+        char discard[512];
+        if ((revents & (POLLHUP | POLLERR)) ||
+            ((revents & POLLIN) && read(d.pty, discard, sizeof discard) == 0))
+            hangup();
         return;
     }
     struct wpp_hu_event ev;
@@ -762,11 +925,18 @@ static void session_tick(int revents, int check_shim)
                  (long long)ev.value, ev.has_value);
         } else if (d.suppressed < UINT_MAX)
             d.suppressed++;
+        if (ev.type == WPP_EV_PHONE_STATUS && ev.msg_type == WPP_CONNECT_STATUS &&
+            ev.has_value && ev.value == 0 && !d.joined) {
+            d.joined = 1;
+            /* Provisioning is complete. Allow all three socket attempts from
+               this observed edge; repeated status frames cannot extend it. */
+            d.no_accept_until = now + TCP_CONNECT_MS;
+        }
         if (ev.type == WPP_EV_PHONE_STATUS && ev.has_value && ev.value < 0) {
             finish("phone-status", 1);
             return;
         }
-        if (ev.type == WPP_EV_IDLE_TIMEOUT && !d.active) {
+        if (ev.type == WPP_EV_IDLE_TIMEOUT && !d.starting && !d.connected_at) {
             finish("phone-silent", 1);
             return;
         }
@@ -835,10 +1005,22 @@ static void minute_sample(const char *transport, int64_t *next, int64_t *until)
         *until = *next;
 }
 
+static int radio_boot_ready(void)
+{
+    char path[PATH_MAX];
+    const char *var = setting("WAA_VAR_RUN", "/var/run");
+    const char *markers[] = {"start_wifi_ready", "start_network_ready"};
+    for (unsigned i = 0; i < sizeof markers / sizeof markers[0]; i++)
+        if (snprintf(path, sizeof path, "%s/%s", var, markers[i]) >= (int)sizeof path ||
+            access(path, F_OK))
+            return 0;
+    return !access(setting("WAA_BLM_BOOT", "/tmp/blmnms_bootjdg"), F_OK);
+}
+
+static int frozen_exit(void);
+
 static int run(void)
 {
-    DBusConnection *bus = NULL;
-    char owner[256] = "";
     int busfd = -1, worker_started = 0, ap_was_ready = 0, bus_attempts = 0;
     int64_t next_bus = 0, next_bds = 0, next_query = 0, boot = wpp_now_ms(), ap_until = 0;
     int last_query = INT_MIN, watch = -1, read_bus = 1;
@@ -850,24 +1032,26 @@ static int run(void)
             return ap_down();
         listen_observe(&initial, 0);
     }
+    int prior_unfinished = d.record.pid && !frozen_exit();
     pid_t parent = getpid();
     d.recovery = fork();
     if (d.recovery < 0)
         return -1;
     if (!d.recovery) {
         struct receiver s;
+        int down_failed = ap_down();
         int failed = 0;
         if (!shim_state(&s) && !strcmp(s.pin, "ok") &&
-            ((d.record.pid && !d.record.stopped && !listen_pending(s.gen)) || strcmp(s.state, "idle"))) {
+            ((prior_unfinished && !listen_pending(s.gen)) || strcmp(s.state, "idle"))) {
             failed = recover_shim(parent);
             if (!failed)
                 note("recovered");
         }
-        int down_failed = ap_down();
-        _exit(down_failed || (failed && !stopping) ? 1 : 0);
+        _exit(down_failed || failed ? 1 : 0);
     }
     int net = address_watch();
-    int64_t next_memory = 0, yielded = 0, next_stop = 0;
+    int64_t next_memory = 0;
+    int cleaning_worker = 0;
     d.ap_released = d.record.radio != AP_INITIAL;
     if (d.record.radio == AP_RETRY_USED)
         stop_offers("ap-retry-exhausted");
@@ -878,11 +1062,22 @@ static int run(void)
             pid_t child = waitpid(d.recovery, &status, WNOHANG);
             if (child == d.recovery) {
                 d.recovery = 0;
+                if (cleaning_worker)
+                    ap_until = now + 500;
                 if (!WIFEXITED(status) || WEXITSTATUS(status)) {
-                    note("startup_cleanup_failed");
+                    note("ap_or_shim_cleanup_failed");
                     d.fatal = 1;
                     break;
                 }
+            }
+        }
+        if (cleaning_worker && !d.recovery) {
+            if (!ap_worker_alive())
+                cleaning_worker = 0;
+            else if (now >= ap_until) {
+                note("ap_supervisor_still_live");
+                worker_started = d.fatal = 1;
+                break;
             }
         }
         int health = now >= next_bds;
@@ -904,7 +1099,7 @@ static int run(void)
                     finish("low-memory", 0);
                 }
             }
-            if (d.record.pid && !d.record.stopped && !bds_same(&d.record))
+            if (d.record.pid && !bds_latched && !bds_same(&d.record))
                 stop_offers("bds-restarted");
             if (!d.record.pid && !d.record.stopped && !bds_find(&d.record) && now - boot >= 60000) {
                 note("bds_config_missing");
@@ -914,26 +1109,18 @@ static int run(void)
         if (d.record.stopped) {
             if (d.phase != IDLE)
                 finish("quiesce", 0);
-            if (worker_started && now >= next_stop) {
-                /* The guard and the AP startup loop both watch this journal entry.
-                   Keep taking phone dials while the radio children are exiting. */
-                char stop[PATH_MAX];
-                if (snprintf(stop, sizeof stop, "%s/stop", setting("WAA_AP_RUN", "/var/run/waa-ap"))
-                    < (int)sizeof stop) {
-                    int fd = open(stop, O_WRONLY | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600);
-                    if (fd >= 0)
-                        close(fd);
-                }
-                next_stop = now + QUERY_MS;
-            }
-        } else if (!d.recovery && !worker_started && d.record.pid &&
-                   (!d.ap_released ||
-                    (d.phase == WAIT_AP && d.seen > yielded)) && now >= next_memory) {
+        } else if (!d.recovery && !cleaning_worker && !worker_started && d.record.pid &&
+                   (!d.ap_released || (d.phase == WAIT_AP && !d.retiring && !d.wired)) &&
+                   now >= next_memory) {
             long memory = available_kib();
             if (memory < ADMIT_KIB) {
                 if (!next_memory)
                     note("memory_block decision=ap free_buf_cache_kib=%ld", memory);
                 next_memory = now + QUERY_MS;
+            } else if (d.ap_released && !radio_boot_ready()) {
+                next_memory = now + QUERY_MS;
+            } else if (!bds_same(&d.record)) {
+                stop_offers("bds-restarted");
             } else {
                 next_memory = 0;
                 if (d.ap_released) {
@@ -955,31 +1142,38 @@ static int run(void)
         if (worker_started) {
             int alive = (ap_log_fd() >= 0 && !health) || ap_worker_alive();
             int ready = !access(d.ready, F_OK);
-            if (!alive || (!ready && (ap_was_ready || now >= ap_until))) {
-                if (!d.ap_released) {
-                    note("ap-unavailable offers=suspended");
-                    snapshot("ap-unavailable");
-                    if (d.phase != IDLE)
-                        finish("ap-lost", 1);
-                    d.ap_released = 1;
-                    yielded = now;
-                    if (!d.record.stopped) {
-                        if (d.record.radio == AP_RETRY_USED)
-                            stop_offers("ap-retry-exhausted");
-                        else {
-                            d.record.radio = AP_WAIT_DIAL;
-                            persist();
-                            note("ap_retry requires=fresh-dial remaining=1");
-                        }
+            if (!alive || d.record.stopped || (!ready && (ap_was_ready || now >= ap_until))) {
+                int waiting = d.phase == WAIT_AP ||
+                              (d.phase >= WAIT_ARM && d.phase <= WRITE_START && !d.start_started);
+                note("ap-unavailable offers=suspended");
+                snapshot("ap-unavailable");
+                if (d.phase != IDLE && d.phase != WAIT_AP)
+                    finish("ap-lost", 1);
+                d.ap_released = 1;
+                if (!d.record.stopped) {
+                    if (d.record.radio == AP_RETRY_USED)
+                        stop_offers("ap-retry-exhausted");
+                    else {
+                        d.record.radio = AP_WAIT_DIAL;
+                        persist();
+                        if (waiting && d.pty >= 0)
+                            d.phase = WAIT_AP;
+                        note("ap_retry requires=eligible-dial remaining=1");
                     }
                 }
-                if (!alive)
-                    worker_started = 0;
-                else if (now >= ap_until && !ap_was_ready) {
-                    if (ap_down())
-                        d.fatal = 1;
-                    worker_started = 0;
+                /* A dead supervisor can leave the guard holding the session
+                   lock. Journal cleanup must finish before either retry or exit. */
+                worker_started = 0;
+                d.recovery = fork();
+                if (!d.recovery)
+                    _exit(ap_release_journal() ? 1 : 0);
+                if (d.recovery < 0) {
+                    d.recovery = 0;
+                    d.fatal = 1;
+                    worker_started = 1; /* final synchronous cleanup */
+                    break;
                 }
+                cleaning_worker = 1;
             } else if (ready) {
                 static int first_ready = 1;
                 if (first_ready) { /* idle AP cost and one durable checkpoint (opus-b F2/F10) */
@@ -1062,10 +1256,12 @@ static int run(void)
         if (d.fatal || stopping)
             break;
         int wait = QUERY_MS;
-        if (d.recovery || d.phase == WAIT_AP || (watch < 0 && (d.phase != IDLE || d.retiring)))
+        if ((!cleaning_worker && (d.recovery || (d.phase == WAIT_AP && !d.ap_released))) || (watch < 0 && (d.phase != IDLE || d.retiring)))
             wait = 180;
         /* Keep both phone deadlines independent of notification delivery. */
         int64_t until = next_bds;
+        if (cleaning_worker && !d.recovery && ap_until < until)
+            until = ap_until;
         if (d.wired)
             minute_sample("wired", &d.next_wired, &until);
         if (d.active)
@@ -1076,19 +1272,24 @@ static int run(void)
             snapshot(d.deferred);
         if (d.deferred[0] && d.next_deferred < until)
             until = d.next_deferred;
-        if (d.pty >= 0 && !d.held && !d.writing_hold && d.phase <= WRITE_START && !d.hu.ap_ready &&
+        if (d.pty >= 0 && !d.held && !d.writing_hold && (d.phase <= WRITE_START || d.hold_only) && !d.hu.ap_ready &&
             !d.start_started && d.seen + HOLD_AFTER_MS < until)
             until = d.seen + HOLD_AFTER_MS;
-        if (!d.held && d.phase == WRITE_START && d.hu.ap_ready && d.first_deadline < until)
+        if (!d.held && ((d.phase == WRITE_START && d.hu.ap_ready) ||
+                        (d.hold_only && d.pty >= 0)) && d.first_deadline < until)
             until = d.first_deadline;
+        if (d.activation_due && d.activation_due < until)
+            until = d.activation_due;
+        if (next_memory > now && next_memory < until)
+            until = next_memory;
         if (d.phase == WAIT_ARM && d.arm_until < until)
             until = d.arm_until;
-        if (d.phase == OFFERED && !d.active) {
+        if (d.phase == OFFERED && !d.starting && !d.connected_at) {
             int64_t timer = wpp_hu_next_deadline_ms(&d.hu, now);
-            if (timer >= 0 && now + timer < until)
+            if (!d.hold_only && timer >= 0 && now + timer < until)
                 until = now + timer;
-            if (d.offered_at + 60000 < until)
-                until = d.offered_at + 60000;
+            if (d.no_accept_until < until)
+                until = d.no_accept_until;
         }
         if (!bus && (d.record.pid || d.record.stopped) && next_bus < until)
             until = next_bus;
@@ -1142,7 +1343,9 @@ static int run(void)
         resource_sample("wired", SAMPLE_END);
     if (d.phase != IDLE)
         finish(d.shim_exit ? d.shim_exit : marker_stop ? "stop-marker" : stopping ? "sigterm" : "quiesce", 0);
-    int64_t until = wpp_now_ms() + 8000;
+    if (worker_started && ap_down())
+        d.fatal = 1;
+    int64_t until = wpp_now_ms() + 14000;
     while (d.retiring && wpp_now_ms() < until) {
         retire_offer();
         if (d.retiring)
@@ -1150,8 +1353,7 @@ static int run(void)
     }
     if (d.retiring) {
         note("arm_cleanup_unknown");
-        if (marker_stop)
-            d.fatal = 1;
+        d.fatal = 1;
     }
     if (!d.shim_exit && listen_finish())
         d.fatal = 1;
@@ -1162,8 +1364,6 @@ static int run(void)
     bus_close(bus);
     hangup();
     if (d.recovery) {
-        if (!d.shim_exit)
-            kill(d.recovery, SIGTERM);
         int status;
         pid_t child;
         do {
@@ -1172,9 +1372,24 @@ static int run(void)
         if (child < 0 || !WIFEXITED(status) || WEXITSTATUS(status))
             d.fatal = 1;
     }
-    if ((worker_started || d.ap_released || d.shim_exit) && ap_down())
+    if (cleaning_worker && ap_worker_alive() && ap_down())
         d.fatal = 1;
     return d.fatal ? -1 : 0;
+}
+
+static int frozen_exit(void)
+{
+    char want[96], header[96];
+    int n = snprintf(want, sizeof want, "waa-snapshot-v1 boot=%s\nevent=exit\n", d.record.boot);
+    int fd = open("volatile.snap", O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0)
+        return 0;
+    char tail[6];
+    int complete = read(fd, header, (size_t)n) == n && !memcmp(header, want, (size_t)n) &&
+                   lseek(fd, -(off_t)sizeof tail, SEEK_END) >= n &&
+                   read(fd, tail, sizeof tail) == sizeof tail && !memcmp(tail, "[end]\n", sizeof tail);
+    close(fd);
+    return complete;
 }
 
 static int startup_failed(int evidence, const char *stage, const char *message)
@@ -1192,7 +1407,8 @@ int main(int argc, char **argv)
 {
     if (argc > 1 && !strcmp(argv[1], "--ap-guard"))
         return ap_guard(argc, argv);
-    if (argc != 1)
+    int reconcile = argc == 2 && !strcmp(argv[1], "--reconcile-stop");
+    if (argc != 1 && !reconcile)
         return 64;
     umask(077);
     signal(SIGPIPE, SIG_IGN);
@@ -1210,6 +1426,8 @@ int main(int argc, char **argv)
         close(8); /* stop fence held until storage_open acquires lock */
         unsetenv("WAA_LAUNCH_GATE");
     }
+    if (reconcile && !stop_requested())
+        return 1;
     if (!stop_requested())
         reclaim_exported_log();
     if (snapshot_start(d.record.boot))
@@ -1221,18 +1439,37 @@ int main(int argc, char **argv)
     note("startup boot=%s failures=%u stopped=%u signal_seen=%u build=%s", d.record.boot,
          d.record.failures, d.record.stopped, d.record.signal_seen, build_id());
     startup_rows();
-    if (stop_requested()) {
+    if (marker_stop || stop_requested()) {
         struct receiver s;
         if (!shim_state(&s) && !s.retired && !s.stalled)
             listen_observe(&s, 0);
-        int pending = listen_finish();
+        int frozen = frozen_exit();
         int rc = ap_down();
+        int pending = listen_finish();
+        int reconciled = 0;
+        if (!pending && !shim_control_gone()) {
+            if (shim_state(&s))
+                pending = -1;
+            else if (!s.retired && !s.stalled &&
+                     (!terminal(&s) || (d.record.pid && !frozen))) {
+                reconciled = 1;
+                pending = recover_shim(getppid());
+            }
+        }
+        char session[PATH_MAX];
+        if (snprintf(session, sizeof session, "%s/session",
+                     setting("WAA_AP_RUN", "/var/run/waa-ap")) >= (int)sizeof session ||
+            (unlink(session) && errno != ENOENT))
+            rc = -1;
         note("exit reason=stop-marker");
         /* A delayed launcher may arrive while SAVE LOGS is reading the
            capture. This invocation never owned an attempt or its credentials. */
-        struct stat frozen;
-        if (lstat("volatile.snap", &frozen) && errno == ENOENT)
-            snapshot(rc || pending ? "stop-error" : "exit");
+        if (rc || pending || reconciled || !frozen) {
+            if (!access("credentials", F_OK))
+                (void)credentials(d.ssid, d.key);
+            if (snapshot(rc || pending ? "stop-error" : "exit"))
+                rc = -1;
+        }
         return rc || pending ? 1 : 0;
     }
     struct stat marker;
@@ -1260,6 +1497,7 @@ int main(int argc, char **argv)
     note("exit reason=%s", d.shim_exit ? d.shim_exit : marker_stop ? "stop-marker" : stopping ? "sigterm"
                            : d.record.stopped ? "offers-stopped"
                                               : d.record.reason);
-    snapshot(rc && marker_stop ? "stop-error" : "exit");
+    if (snapshot(rc ? "stop-error" : "exit"))
+        rc = -1;
     return rc ? 1 : 0;
 }

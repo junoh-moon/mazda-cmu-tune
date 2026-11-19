@@ -9,7 +9,8 @@ state=$persist/waa
 run=$ROOT/var/run/waa-ap
 timeout_result() { echo "waa_stop=timeout alive=$1"; exit 1; }
 if [ ! -e "$state" ] && [ ! -L "$state" ]; then
-    [ ! -e "$run" ] && [ ! -e "$BASE/waa" ] || timeout_result state_missing
+    [ ! -e "$run" ] && [ ! -e "$BASE/waa" ] && [ ! -e "$ROOT/tmp/waa/ctl" ] &&
+        [ ! -L "$ROOT/tmp/waa/ctl" ] || timeout_result state_missing
     echo waa_stop=not_running
     exit 0
 fi
@@ -61,23 +62,41 @@ elif [ -e "$BASE/guard/waa-arm" ] || [ -L "$BASE/guard/waa-arm" ]; then
 fi
 [ ! -e "$BASE/guard/waa-arm" ] && [ ! -L "$BASE/guard/waa-arm" ] || cancel_ok=no
 wait_lock 7 daemon
-if [ -e "$run" ] || [ -L "$run" ]; then
-    [ -d "$run" ] && [ ! -L "$run" ] || timeout_result unsafe_ap_state
-    ap=$BASE/waa/ap/ap.sh
-    # down takes the AP control/session locks and unwinds only what the AP
-    # journal identifies as ours. Never infer release from ready=no.
+# A dead daemon releases its flock, but its receiver can still own a session
+# (or an arm waiting in the FIFO). The stop-only entry reconciles that writer.
+shim=$ROOT/tmp/waa
+ap=$BASE/waa/ap/ap.sh
+verify_payload() {
     [ ! -L "$BASE" ] && [ ! -L "$BASE/waa" ] && [ ! -L "$BASE/waa/ap" ] &&
         [ -x "$ap" ] || timeout_result ap_helper
     manifest=$BASE/waa/payload.sha256
     [ -f "$manifest" ] && [ ! -L "$manifest" ] || timeout_result ap_manifest
-    for member in ap/ap.sh ap/lib.sh; do
+    for member do
         file=$BASE/waa/$member
         [ -f "$file" ] && [ ! -L "$file" ] || timeout_result ap_helper
         want=$(awk -v n="$member" 'substr($0,65)=="  " n{print substr($0,1,64)}' "$manifest")
         have=$(hash "$file") && [ "$have" = "$want" ] || timeout_result ap_manifest
     done
+}
+if [ -e "$run" ] || [ -L "$run" ]; then
+    [ -d "$run" ] && [ ! -L "$run" ] || timeout_result unsafe_ap_state
+fi
+if [ -e "$shim/ctl" ] || [ -L "$shim/ctl" ]; then
+    verify_payload waa-daemon ap/ap.sh ap/lib.sh
+    # Keep launch.lock and the durable stop fence across the lifetime-lock handoff.
+    flock -u 7 || timeout_result daemon_lock
+    WAA_DIR="$shim" WAA_STATE="$state" WAA_AP_RUN="$run" WAA_AP="$ap" \
+        busybox timeout -t 100 -s KILL "$BASE/waa/waa-daemon" --reconcile-stop ||
+        timeout_result receiver_cleanup
+    wait_lock 7 daemon
+    daemon_seen=yes
+    result=stopped
+elif [ -e "$run" ]; then
+    verify_payload ap/ap.sh ap/lib.sh
     busybox timeout -t 45 -s KILL "$ap" down || timeout_result ap_cleanup
-    for name in request ready hostapd.child dhcp.child address.owned tcp.owned dhcp.owned; do
+fi
+if [ -e "$run" ]; then
+    for name in request ready session hostapd.child dhcp.child address.owned tcp.owned dhcp.owned; do
         [ ! -e "$run/$name" ] && [ ! -L "$run/$name" ] || timeout_result "ap_$name"
     done
 fi

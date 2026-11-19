@@ -2,6 +2,7 @@
 """An AP with an externally controlled readiness edge. All effects are in the fixture."""
 
 import os
+import signal
 import sys
 import time
 from pathlib import Path
@@ -12,6 +13,7 @@ with (run / "calls").open("a") as f:
     print(action, file=f)
 if action == "up":
     assert sys.stdin.readline().strip() and sys.stdin.readline().strip()
+    signal.signal(signal.SIGTERM, lambda *_: (run / "stop").touch())
     (run / "worker").write_text(str(os.getpid()))
     if (run / "ready-on-up").exists():
         (run / "ready-on-up").replace(run / "ready")
@@ -28,6 +30,8 @@ if action == "up":
             time.sleep(0.03)
     finally:
         (run / "worker").unlink(missing_ok=True)
+        if (run / "exiting").exists():
+            time.sleep(.35)  # journal released, supervisor still exiting
 elif action == "down":
     (run / "ready").unlink(missing_ok=True)
     if (run / "worker").exists():

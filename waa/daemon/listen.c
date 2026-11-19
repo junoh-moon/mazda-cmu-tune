@@ -19,10 +19,15 @@ static struct {
     unsigned attempts;
     unsigned long seq;
     long long sent;
-    int ready_seen, ready, eligible, edge, warned, low_memory;
+    int ready_seen, ready, aap_session, eligible, edge, warned, low_memory;
 } l;
 
-static int address;
+static int address, dial_credit;
+
+void listen_dial(int present)
+{
+    dial_credit = present;
+}
 
 static const char *ip(void)
 {
@@ -91,7 +96,7 @@ static int transient(const struct receiver *s)
     return (!strcmp(r, "pin") && strcmp(s->pin, "failed")) ||
            !strcmp(r, "no-devmgr-registration") || !strcmp(r, "no-cdrp-registration") ||
            !strcmp(r, "blm-init") || !strcmp(r, "no-aap-session") ||
-           !strcmp(r, "update-info") || !strncmp(r, "update-info-", 12);
+           !strcmp(r, "worker-busy") || !strcmp(r, "update-info") || !strncmp(r, "update-info-", 12);
 }
 
 int address_watch(void)
@@ -167,6 +172,9 @@ void listen_observe(const struct receiver *s, int admit)
     if (s->ready && !l.ready)
         l.edge = 1;
     l.ready = s->ready;
+    if (s->aap_session == 1 && l.aap_session != 1)
+        l.edge = 1;
+    l.aap_session = s->aap_session;
     int eligible = l.ready_seen && address && !s->retired && !s->stalled && !s->overflow &&
                    !strcmp(s->pin, "ok") && strcmp(s->why, "blm-init") &&
                    strcmp(s->why, "no-devmgr-registration") && strcmp(s->why, "no-cdrp-registration");
@@ -194,7 +202,9 @@ void listen_observe(const struct receiver *s, int admit)
         if (checkpoint(result))
             return;
     }
-    if (!admit || !eligible || !l.edge || (l.phase != FIRST && l.phase != RETRY) ||
+    if (l.phase == RETRY && s->aap_session == 0)
+        return;
+    if (!admit || !eligible || (!l.edge && !(l.phase == RETRY && dial_credit)) || (l.phase != FIRST && l.phase != RETRY) ||
         (l.attempts && now - l.sent < 1000))
         return;
     long memory = available_kib();
@@ -204,6 +214,8 @@ void listen_observe(const struct receiver *s, int admit)
         l.low_memory = 1;
         return;
     }
+    if (l.phase == RETRY)
+        dial_credit = 0;
     l.low_memory = l.edge = l.warned = 0;
     l.attempts++;
     l.seq = s->cmd_seq;

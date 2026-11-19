@@ -6,7 +6,7 @@
 #   2. tests/touch_wireless_units.sh: each production parser and probe of the wireless entry and
 #      the guard classifier, called directly (result bytes, SAVE verdict, archive + sidecar, the
 #      daemon's resolved executable, lock held/free/absent, snapshot, receipt, purge report, EIO);
-#   3. three full car/touch.sh runs: Ready; TRY ONCE, PARKED, ALLOW, read back, LATER; CANCEL.
+#   3. three full car/touch.sh runs: off; TURN ON, confirm, read back, LATER; TURN OFF.
 # The full branching fixture (tests/touch_fixture_test.sh, section 40) runs on the host shells.
 # Usage: sh tests/touch_wireless_stock.sh <car sm dir> <stock rootfs>   (after tools/build_package.py)
 #   QEMU_ARM and MX5DR_PROOT name qemu-arm and proot (release.conf has both).
@@ -37,18 +37,18 @@ echo "units exit=$units after $(($(date +%s) - start)) s"
 # 3. the fixture's setup and section-40 helpers on the host, three touch.sh runs on the stock shell
 S=$REPO/tests/touch_fixture_test.sh
 a=$(grep -n '^# 1. first screen A' "$S" | cut -d: -f1)
-b=$(grep -n '^# 40. wireless AA test entry' "$S" | cut -d: -f1)
+b=$(grep -n '^# 40\. ' "$S" | cut -d: -f1)
 c=$(grep -n '^# 40a\. ' "$S" | cut -d: -f1)
 { sed -n "1,$((a - 1))p" "$S"; echo 'SHELL_BIN=sh; touch_run 1; reset; repin'; sed -n "$b,$((c - 1))p" "$S"
   cat <<'CASES'
 SHELL_BIN=$STOCK_SHELL
-wreset; waa_stick; prepared; touch_run 0
-check 'stock: ready screen, TRY ONCE offered' 'screen 1 | grep -q "TRY ONCE allows one wireless start"'
-wreset; waa_stick; prepared; touch_run 2 1 2 0 0
-check 'stock: TRY ONCE, PARKED, ALLOW, receipt LATER: one request, read back as pending' '[ "$(wcalls)" = "arm|" ] && seen "Wireless test allowed for the next" && flat | grep -q "Next start: wireless test, once"'
-touch_run 2 0
-check 'stock: CANCEL at once withdraws it' '[ "$(wcalls)" = "arm|--cancel|" ] && seen "Wireless test request withdrawn"'
-check 'stock: consequential pairs disjoint, LEFT always safe' '[ ! -s "$F/hitbad" ]'
+wreset; waa_stick; prepared; touch_run 1 0
+check 'stock: first screen with WIRELESS AA, the off screen with TURN ON' 'screen 2 | grep -q "Wireless Android Auto is off." && grep -q "^--3-button-dialog|BACK|REFRESH|TURN ON|0$" "$F/dpress"'
+wreset; waa_stick; prepared; touch_run 1 2 1 0 0
+check 'stock: TURN ON, confirm, read back, LATER: one run, on for the next start' '[ "$(wcalls)" = "arm|" ] && seen "Restart now to use it?" && flat | grep -q "TURN OFF cancels it."'
+touch_run 1 2 0 0
+check 'stock: TURN OFF turns it off' '[ "$(wcalls)" = "arm|--cancel|" ] && seen "The next start is normal."'
+check 'stock: LEFT always safe, wireless buttons always in the same places' '[ ! -s "$F/hitbad" ]'
 echo "$pass passed, $failn failed"
 [ "$failn" = 0 ]
 CASES

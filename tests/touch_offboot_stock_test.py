@@ -85,7 +85,7 @@ class OffBoot(h.Handoff):
         self.assertFalse(self.state.exists(), out)
         self.assertTrue((self.usb / MARK).exists(), out)
         self.assertEqual((self.usb / MARK).read_text().splitlines()[1:], ['purge=unconfirmed'])
-        self.assertIn('deleted, but no final', out)
+        self.assertIn('deleted; the final report', out)
         self.assertNotIn('files NOT deleted', out)
         out = self.touch('off-boot: the next insertion confirms nothing is left')
         self.assertIn('Nothing to delete: the package', out)

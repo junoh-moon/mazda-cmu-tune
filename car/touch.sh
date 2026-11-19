@@ -695,7 +695,7 @@ finish_remove() {
             gone) fr_msg="$fr_msg${fr_p%|*}: nothing left on the car.\n";;
             kept) fr_msg="$fr_msg${fr_p%|*}: files NOT deleted.\n";;
             installed) fr_msg="$fr_msg${fr_p%|*} is installed: files stay.\n";;
-            unconfirmed) fr_msg="$fr_msg${fr_p%|*}: deleted, but no final\nreport; insert the USB again.\n";;
+            unconfirmed) fr_msg="$fr_msg${fr_p%|*}: deleted; the final report\nis missing. Checked next time.\n";;
         esac
     done
     case "$fr_ct:$fr_dr" in
@@ -724,7 +724,7 @@ finish_pending_remove() {
         trial_rc=1; ! mx5dr_present || run_trial 6 6 || :
         if [ "$trial_rc" != 0 ] || ! grep -q 'Nothing to delete: the package' "$OUT"; then
             log_line 'remove: absence not confirmed; mark kept'
-            note 'AA DR removal could not be\nconfirmed. Insert this USB again\nlater. Log: cmutune-touch-log.txt'; return 0
+            note 'AA DR removal could not be\nconfirmed. It is checked again\nnext time. Log: cmutune-touch-log.txt'; return 0
         fi
         log_line 'remove: trial 6 confirms nothing of AA DR is left'
         head -n 1 "$REMOVE_MARK" > "$REMOVE_MARK.new" 2>/dev/null && mv -f "$REMOVE_MARK.new" "$REMOVE_MARK" 2>/dev/null
@@ -742,7 +742,10 @@ finish_pending_remove() {
 # An earlier install or removal stopped half way (or an automatic rollback could not finish).
 do_fix() {
     [ "$RESTARTED" = 0 ] || return 0   # SAVE LOGS, RESTART on a failure screen already restarts
-    ! waa_hold || return 0
+    if waa_hold; then   # no first screen here: the wireless screen next, then FIX only once off
+        waa_screens "${fw:-ok}" || return 0
+        ! there "$WG/waa-arm" && [ "$WAA_LATCH" = no ] || return 0
+    fi
     answer=0
     ask_two 'The last install or removal did not\nfinish.\n\nFIX puts the original files back.' LATER FIX || answer=$?
     [ "$answer" = 1 ] || return 0
@@ -813,7 +816,7 @@ do_save_all() {
     WAA_EV=no; WAA_SAVE=
     if waa_evidence; then   # it also stops wireless AA: say so first
         WAA_EV=yes; answer=0
-        ask_two 'SAVE LOGS also ends a running\nwireless test and withdraws a\nrequested one. AA DR pauses until\na restart.' CANCEL 'SAVE LOGS' || :
+        ask_two 'SAVE LOGS also turns wireless\nAndroid Auto off. AA DR pauses\nuntil a restart.' CANCEL 'SAVE LOGS' || :
         [ "$answer" = 1 ] || return 0
     fi
     n=0
@@ -843,10 +846,10 @@ do_save_all() {
         # a skipped or failed AA DR save never verified the wireless stop: no restart offer
         if [ "$dr_ran" != 1 ] || [ "$dr" != saved ] || [ "${WAA_SAVE:-incomplete}" != complete ]; then
             # not known to be stopped and withdrawn: no restart offer
-            note "$msg\nWireless  incomplete: stay parked;\nre-insert the USB to check it."; return 0
+            note "$msg\nWireless logs not complete: stay\nparked and press SAVE LOGS again."; return 0
         fi
         answer=0
-        ask_two "$msg\nWireless  complete\nAA DR paused until a restart." LATER RESTART || answer=$?
+        ask_two "$msg\nWireless logs saved.\nAA DR paused until a restart." LATER RESTART || answer=$?
         [ "$answer" = 1 ] && do_restart
     elif [ "$dr_ran" = 1 ]; then
         answer=0
@@ -933,7 +936,7 @@ WAA_DIR=$ROOT/data_persist/waa
 WG=$MX5/guard
 WAA_XML=/data_persist/mx5-aa-dr/waa/BdsConfiguration.xml
 WAA_DAEMON=/data_persist/mx5-aa-dr/waa/waa-daemon
-WAA_CTX=no      # this session showed the wireless screen: REMOVE and SAVE LOGS keep the car parked
+WAA_CTX=no      # this session showed a wireless screen: REMOVE and SAVE LOGS keep the car parked
 WAA_LATCH=no    # a request whose outcome is still unresolved: Unknown with CANCEL until withdrawn
 waa_on_stick() { [ -d "$USB/waa" ] && [ -f "$USB/waa_arm.sh" ]; }
 there() { [ -e "$1" ] || [ -L "$1" ]; }
@@ -957,12 +960,14 @@ waa_daemon_alive() {
     for p in "$ROOT"/proc/[0-9]*; do [ "$(readlink "$p/exe" 2>/dev/null)" != "$w_exe" ] || return 0; done
     return 1
 }
-# a wireless request is pending (its file) or this session's result is unresolved: steps that can
-# restart the CMU (INSTALL, REINSTALL, FIX) wait until it is withdrawn. 0 = held back (shown).
+# wireless on for the next start (the guard's file) or this session's result unresolved: steps that
+# can restart the CMU (INSTALL, REINSTALL, FIX) wait until it is turned off. 0 = held back (shown).
 waa_hold() {
     there "$WG/waa-arm" || [ "$WAA_LATCH" = yes ] || return 1
-    log_line 'wireless: request pending or unresolved; a step that can restart was refused'
-    note 'A wireless test request is still\npending or unclear. Withdraw it\nfirst: insert the USB again and\npress CANCEL, or use SAVE LOGS.'
+    log_line 'wireless: on for the next start or unsure; a step that can restart was refused'
+    if waa_on_stick; then note 'Wireless Android Auto is on for\nthe next start. Turn it off first:\nWIRELESS AA, then TURN OFF.'
+    else note 'Wireless Android Auto is on for\nthe next start. Turn it off first:\nMORE, SAVE LOGS.'; fi
+    WAA_HELD=yes
     return 0
 }
 # the save verdict of trial 3 ($1): exactly one line of each, with exactly this value (stock grep has no -x)
@@ -1076,70 +1081,10 @@ waa_read() {
     [ ! -f "$WG/waa-launch-refusal" ] || log_line "wireless: refusal $(head -n 1 "$WG/waa-launch-refusal" 2>/dev/null | cut -c1-160)"
     [ ! -f "$ROOT/tmp/waa/state" ] || log_line "wireless: receiver $(head -n 3 "$ROOT/tmp/waa/state" 2>/dev/null | tr '\n' ' ' | cut -c1-300)"
 }
-waa_this_text() {
-    case "$WT" in
-        running) printf '%s' 'This start: wireless test running.';;
-        starting) printf '%s' 'This start: wireless is starting.\nWait up to 2 minutes, then REFRESH.';;
-        failed:storage) printf '%s' 'This start: wireless did not start\n(storage problem).';;
-        unconfirmed) printf '%s' 'This start: wireless start could\nnot be confirmed.';;
-        refused) printf '%s' 'This start: wireless did not start\n(settings check).';;
-        ended) printf '%s' 'This start: wireless test ended.';;
-        *) printf '%s' 'This start: normal.';;
-    esac
-}
-waa_next_text() {
-    if [ "$WN" != wireless ]; then printf '%s' 'Next start: normal.'
-    elif [ "$WS" = blocked ] || [ "$W_PRODUCT" != ok ] || [ "${W_FW:-ok}" != ok ]; then printf '%s' 'Next start: requested, but blocked.'
-    else printf '%s' 'Next start: wireless test, once.'; fi
-}
-WAA_HEAD='Wireless AA test (parked only)'
-WAA_AGAIN='TRY ONCE again after a failed or\nwithdrawn request allows one more.'
-# The screen for the last reading: sets W_BTN to the right-hand action (TRYONCE, CANCEL or none).
-waa_screen() {
-    W_BTN=none
-    case "$WS" in
-        ready)
-            note=; [ "$W_STATE" != daemon_stop ] || [ "$WT" = refused ] || note='The last test was stopped.\n'
-            W_TEXT="$WAA_HEAD\n$note$(waa_this_text)\n$(waa_next_text)\nTRY ONCE allows one wireless start."; W_BTN=TRYONCE;;
-        requested)
-            if waa_on_stick; then W_TEXT="$WAA_HEAD\n$(waa_this_text)\n$(waa_next_text)\nStay parked. CANCEL withdraws it."; W_BTN=CANCEL
-            else W_TEXT="$WAA_HEAD\n$(waa_next_text)\nTo withdraw it: SAVE LOGS (under\nCONTINUE, MORE) or the wireless\ntest USB stick."; fi;;
-        this)
-            W_TEXT="$WAA_HEAD\n$(waa_this_text)\n$(waa_next_text)"
-            [ "$WT" != running ] || W_TEXT="$W_TEXT\nSAVE LOGS ends it (CONTINUE, MORE).";;
-        blocked)
-            if [ "$W_STATE" = waa_bt_fail ]; then b='Blocked: Bluetooth problem.'; else b='Blocked: it stopped itself.'; fi
-            if waa_on_stick || [ "$WN" != wireless ]; then
-                W_TEXT="$WAA_HEAD\n$b\n$(waa_this_text)\n$(waa_next_text)"
-            else W_TEXT="$WAA_HEAD\n$b\n$(waa_next_text)\nWithdraw: SAVE LOGS (CONTINUE,\nMORE) or the wireless test USB."; fi
-            if waa_on_stick; then W_BTN=CANCEL; fi;;
-        unavailable)
-            case "$WR" in
-                space) r='not enough space on the CMU.';;
-                aadr) r='AA DR is not running normally.';;
-                files) r='car files changed: REINSTALL.';;
-                imu) r='phone motion sensor option is on.';;
-                no_payload) r='this USB has no wireless test.';;
-                firmware) r='this CMU version is not supported.';;
-                not_installed) r='AA DR is not installed.';;
-                transaction) r='an install did not finish:\nuse TOOLS, REINSTALL.';;
-                bt_fence) r='AA DR had a Bluetooth problem.';;
-                *) r='REINSTALL from this USB first.';;
-            esac
-            W_TEXT="Wireless AA test not available:\n$r";;
-        *)
-            if waa_on_stick; then
-                W_TEXT='Wireless AA test: status unknown.\nStay parked; do not restart.\nCANCEL withdraws any request;\nREFRESH reads again.'; W_BTN=CANCEL
-            else W_TEXT='Wireless AA test: status unknown.\nStay parked; do not restart.\nWithdraw any request: SAVE LOGS\n(CONTINUE, MORE) or the wireless\ntest USB stick.'; fi;;
-    esac
-}
 # One wireless dialog: two buttons ($2 $3) or three ($2 $3 $4). answer = 0, 1 (or 2 when a third
 # button was rendered); anything else is 9 (no usable answer). The first-boot confirmation runs
-# only after a usable answer. Safe answers are taken at once; queued taps are made harmless by
-# where the consequential buttons sit, by the stock jci-dialog hit regions (two buttons: 1-340,
-# 341-679; three: 1-226, 227-452, 453-679): TRY ONCE right of three, PARKED middle of three,
-# ALLOW right of three, RESTART OPTIONS middle of three, RESTART right of three. Each consequential
-# region is disjoint from the one before it, and the LEFT button is always a safe one; not timing.
+# only after a usable answer. Every button keeps its place (LEFT back, MIDDLE REFRESH, RIGHT the
+# action); the owner chose fixed places over alternating ones (installer/SCREENS_V4.md).
 waa_ask() {
     shown=$(uptime_s); dismiss; answer=0
     if [ -n "${4:-}" ]; then
@@ -1177,122 +1122,154 @@ waa_call() {
     log_block 'wireless: waa_arm.sh stderr' "$OUT.err"; rm -f "$OUT.err"
     note_ro
 }
-waa_withdraw() { show_progress 'Withdrawing the wireless test...'; waa_call --cancel; }
-# What one CANCEL or TRY ONCE answered. 1 = the CMU restarts.
-waa_outcome() {
-    n=0
-    while [ "$n" -lt 4 ]; do
-        n=$((n + 1))
-        case "$W_RES" in
-            armed|already)
-                # the outcome is known only after reading the car again
-                waa_read "${W_FW:-ok}"
-                if [ "$WS" != requested ]; then
-                    # a screen of its own after ALLOW: a repeated tap never meets TRY ONCE there
-                    log_line "wireless: after the request the car reads $WS"
-                    note 'The request could not be\nconfirmed. Stay parked and check\nthe wireless screen.'; return 0
-                fi
-                if [ "$W_RES" = armed ]; then t='Wireless test allowed for the next\nstart only. Stay parked.'
-                else t='Wireless test was already allowed\nfor the next start. Stay parked.'; fi
-                # LEFT safe; RESTART OPTIONS in the middle third: a repeated ALLOW (right third)
-                # lands on the right LATER
-                waa_ask "$t\n$WAA_AGAIN" LATER 'RESTART OPTIONS' LATER
-                if [ "$answer" = 9 ]; then
-                    # the answer was never shown for sure: withdraw while this screen still works
-                    log_line 'wireless: the allowed screen was not confirmed; withdrawing'
-                    waa_withdraw
-                    case "$W_RES" in canceled|off) note 'The screen did not confirm the\nrequest, so it was withdrawn.\nThe next start is normal.'; return 0;; esac
-                    continue
-                fi
-                [ "$answer" = 1 ] || return 0
-                # RESTART in the right third: a repeated RESTART OPTIONS (middle) lands on NOT NOW
-                waa_ask 'Restart the CMU now for the\nwireless test? Stay parked.' LATER 'NOT NOW' RESTART
-                [ "$answer" = 2 ] || return 0
-                # the guard is checked again at the press: only a confirmed pending request restarts
-                waa_read "${W_FW:-ok}"
-                if [ "$WS" = requested ] && [ "$W_ARM" = pending ]; then do_restart; return 1; fi
-                log_line "wireless: at RESTART the car reads $WS; no restart"
-                note 'The request could not be\nconfirmed, so the CMU was not\nrestarted. Stay parked.'
-                return 0;;
-            active) note 'This start already uses the\nwireless test. Nothing new was\nallowed.'; return 0;;
-            canceled) note 'Wireless test request withdrawn.\nThe next start is normal.'; return 0;;
-            off)
-                if [ "$1" = cancel ]; then note 'Nothing was requested.\nThe next start is normal.'; return 0; fi
-                case "$W_OFF" in
-                    imu_on) r='phone motion sensor is on';;
-                    arm_unconfirmed) r='no clear answer; withdrawn';;
-                    previous_grant) r='used already; try again';;
-                    waa_bt_fail|waa_disabled) r='blocked after a problem';;
-                    *) r='a check did not pass';;
-                esac
-                note "Wireless test not allowed:\n$r.\nNothing is requested; the next\nstart is normal."; return 0;;
+# ---- the wireless screens (installer/SCREENS_V4.md, owner-approved): fixed button places on
+# every screen: LEFT goes back (BACK, CANCEL, LATER; CLOSE on a note), MIDDLE is REFRESH on status
+# screens, RIGHT is the one action (TURN ON, TURN OFF, RESTART). One vocabulary: on / off.
+WAA_OFF_NOTE='Wireless Android Auto is off.\nThe next start is normal.'
+WAA_UNSURE='Can'"'"'t tell if wireless Android\nAuto is on for the next start.'
+# The status screen for the last reading: W_TEXT and W_BTN (TURNON, TURNOFF or none). A stick
+# without the wrapper offers no TURN ON / TURN OFF; it says what turns it off instead.
+waa_status_text() {
+    W_BTN=none
+    if [ "$WS" = unknown ]; then
+        if waa_on_stick; then W_TEXT="$WAA_UNSURE\nStay parked and press TURN OFF."; W_BTN=TURNOFF
+        else W_TEXT="$WAA_UNSURE\nStay parked. BACK, SAVE LOGS\nturns it off."; fi
+        return 0
+    fi
+    if [ "$WN" = wireless ]; then
+        if [ "$WS" = requested ] && [ "$W_PRODUCT" = ok ] && [ "${W_FW:-ok}" = ok ]; then
+            W_TEXT='Wireless Android Auto is on\nfor the next start.'
+        else W_TEXT='Wireless Android Auto is on for\nthe next start, but it cannot\nstart now.'; fi
+        if waa_on_stick; then W_TEXT="$W_TEXT\nTURN OFF cancels it."; W_BTN=TURNOFF
+        else W_TEXT="$W_TEXT\nBACK, SAVE LOGS turns it off."; fi
+        return 0
+    fi
+    case "$WS" in
+        ready) W_TEXT='Wireless Android Auto is off.\nTurn it on to use it at the next\nstart. After that one start it\nturns off by itself.'; W_BTN=TURNON;;
+        this)
+            case "$WT" in
+                running) W_TEXT='Wireless Android Auto is on\nfor this start.\nThe next start is normal again.\nTo stop it now: BACK, SAVE LOGS.';;
+                starting) W_TEXT='Wireless Android Auto is starting.\nWait 2 minutes, then press REFRESH.';;
+                failed:storage) W_TEXT='Wireless Android Auto did not start:\na storage problem.\nBACK, SAVE LOGS keeps the details.';;
+                unconfirmed) W_TEXT='Can'"'"'t tell if wireless Android\nAuto started.\nBACK, SAVE LOGS keeps the details.';;
+                *) W_TEXT='Wireless Android Auto has stopped.\nThe next start is normal.';;
+            esac;;
+        *)
+            case "$WS:$W_STATE:$WR" in
+                blocked:waa_bt_fail:*|*:bt_fence) r='Bluetooth problem last\ntime. BACK, SAVE LOGS keeps the\ndetails.';;
+                blocked:*) r='it stopped itself last\ntime. BACK, SAVE LOGS keeps the\ndetails.';;
+                *:aadr) r='AA DR is not running.\nFix it with MORE, TOOLS, REINSTALL.';;
+                *:space) r='not enough space on\nthe CMU.';;
+                *:firmware) r='this CMU version is\nnot supported.';;
+                *:transaction) r='an install did not\nfinish. Use MORE, TOOLS, REINSTALL.';;
+                *:imu) r='the phone motion option\nis on.';;
+                *:files) r='car files changed.\nUse MORE, TOOLS, REINSTALL.';;
+                *:not_installed) r='AA DR is not installed.\nUse INSTALL first.';;
+                *:no_payload) r='this USB stick has no\nwireless parts.';;
+                *) r='it is not prepared.\nUse MORE, TOOLS, REINSTALL.';;
+            esac
+            W_TEXT="Wireless Android Auto can't be\nturned on: $r";;
+    esac
+}
+waa_withdraw() { show_progress 'Turning wireless Android Auto off...'; waa_call --cancel; }
+# the answer to TURN OFF (also the checked withdrawal after an unclear TURN ON)
+waa_off_result() {
+    case "$W_RES" in canceled|off) note "$WAA_OFF_NOTE";; *) log_line 'wireless: turning off is unclear';; esac
+}
+# TURN ON from screen 3 onward. 1 = the CMU restarts.
+waa_turn_on() {
+    waa_ask 'Turn on wireless Android Auto\nfor the next start?\nDo this only while parked.' CANCEL 'TURN ON'
+    [ "$answer" = 1 ] || return 0
+    prev_arm=$W_ARM
+    waa_read "${W_FW:-ok}"
+    if [ "$WS" != ready ] || [ "$W_ARM" != "$prev_arm" ]; then
+        log_line "wireless: the car changed ($WS $W_ARM); nothing turned on"
+        note 'The car changed meanwhile, so\nnothing was turned on.'; return 0
+    fi
+    show_progress 'Turning wireless Android Auto on...'
+    if [ "$W_ARM" = consumed ]; then waa_call --new; else waa_call ''; fi
+    case "$W_RES" in
+        armed|already) ;;
+        active) note 'Wireless Android Auto is\nalready on for this start.'; return 0;;
+        off)
+            case "$W_OFF" in
+                imu_on) r='the phone motion option is on';;
+                previous_grant) r='used already, try again';;
+                waa_bt_fail|waa_disabled) r='a problem last time';;
+                arm_unconfirmed) r='no clear answer';;
+                *) r='a check did not pass';;
+            esac
+            note "Couldn't turn on wireless Android\nAuto: $r.\nIt stays off."; return 0;;
+        *)  # a missing or garbled answer: one checked withdrawal while the screen still works
+            log_line 'wireless: no clear answer to turning on; turning off once'
+            waa_withdraw; waa_off_result; return 0;;
+    esac
+    # the outcome is known only after reading the car again
+    waa_read "${W_FW:-ok}"
+    if [ "$WS" != requested ]; then
+        log_line "wireless: after turning on the car reads $WS"
+        note "$WAA_UNSURE\nNothing was restarted."; return 0
+    fi
+    waa_ask 'Wireless Android Auto is on\nfor the next start.\nRestart now to use it?' LATER RESTART
+    if [ "$answer" = 9 ]; then
+        # the answer was never shown for sure: turn it off while this screen still works
+        log_line 'wireless: the restart question was not confirmed; turning off'
+        waa_withdraw; waa_off_result; return 0
+    fi
+    [ "$answer" = 1 ] || return 0
+    # checked again at the press: only a car that still reads "on for the next start" restarts
+    waa_read "${W_FW:-ok}"
+    if [ "$WS" = requested ] && [ "$W_ARM" = pending ]; then do_restart; return 1; fi
+    log_line "wireless: at RESTART the car reads $WS; no restart"
+    note "$WAA_UNSURE\nNothing was restarted."
+    return 0
+}
+# The wireless status screens (2, 5-8), from the first screen's WIRELESS AA or, with wireless on
+# for the next start or unsure, before a screen that would end the session. $1 = the firmware word.
+# 0 = BACK; 1 = the CMU restarts.
+waa_screens() {
+    WAA_CTX=yes
+    w_rounds=0; w_once=no
+    while [ "$w_rounds" -lt 8 ]; do   # bounded in case dialogs fail
+        w_rounds=$((w_rounds + 1))
+        waa_read "${1:-ok}"; waa_status_text
+        case "$W_BTN" in
+            TURNON) waa_ask "$W_TEXT" BACK REFRESH 'TURN ON';;
+            TURNOFF) waa_ask "$W_TEXT" BACK REFRESH 'TURN OFF';;
+            *) waa_ask "$W_TEXT" BACK REFRESH;;
         esac
-        # unknown (latched): no restart offer; CANCEL until withdrawn or nothing requested
-        waa_ask 'No clear answer. Stay parked and\ndo not restart. Press CANCEL until\nit says withdrawn or nothing\nrequested.' LATER CANCEL
         case "$answer" in
-            0) return 0;;
-            1) ;;
-            *) log_line 'wireless: the unclear-result screen failed; withdrawing';;
+            1) continue;;
+            2) ;;
+            9)  # an unusable screen while the outcome is unresolved: one more checked turn-off
+                if [ "$WAA_LATCH" = yes ] && [ "$w_once" = no ] && waa_on_stick; then
+                    w_once=yes; log_line 'wireless: the status screen failed while unresolved; turning off'
+                    waa_withdraw; continue
+                fi
+                return 0;;
+            *) return 0;;
         esac
-        set -- cancel
-        waa_withdraw
+        if [ "$W_BTN" = TURNOFF ]; then waa_withdraw; waa_off_result; continue; fi
+        waa_turn_on || return 1
     done
     return 0
 }
-# The wireless screen. 0 = CONTINUE to the usual screens; 1 = the CMU restarts.
-waa_entry() {
+# Wireless on for the next start or unsure: the wireless screen comes before a screen that would
+# end the session (cannot install, FIX, after a rollback, unsupported version). 1 = restarted.
+waa_residue_first() {
     waa_present || [ "$WAA_LATCH" = yes ] || return 0
-    WAA_CTX=yes
-    w_rounds=0
-    while [ "$w_rounds" -lt 8 ]; do   # bounded in case dialogs fail
-        w_rounds=$((w_rounds + 1))
-        waa_read "$1"; waa_screen
-        if [ "$W_BTN" = TRYONCE ]; then waa_ask "$W_TEXT" CONTINUE REFRESH 'TRY ONCE'
-        elif [ "$W_BTN" = CANCEL ]; then waa_ask "$W_TEXT" CONTINUE REFRESH CANCEL
-        else waa_ask "$W_TEXT" CONTINUE REFRESH; fi
-        case "$answer" in
-            1) continue;;
-            2) ;;             # only a three-button screen can answer 2
-            *) return 0;;
-        esac
-        if [ "$W_BTN" = CANCEL ]; then
-            waa_withdraw; waa_outcome cancel || return 1
-            continue
-        fi
-        # consent: PARKED in the middle of three (TRY ONCE was on the right), ALLOW on the right of
-        # three (PARKED's middle region does not reach it); measured jci-dialog hit regions
-        waa_ask 'Is the car parked like this?\nStopped, parking brake on, engine\nrunning, and it stays parked\nthrough the restart and recovery.' BACK PARKED 'NOT PARKED'
-        [ "$answer" = 1 ] || continue
-        waa_ask 'Allow one wireless start?\nOnly the next start uses it. If an\nanswer is unclear or missing, stay\nparked and CANCEL until it says\nwithdrawn or nothing requested.' BACK 'NOT NOW' ALLOW
-        [ "$answer" = 2 ] || continue
-        prev_arm=$W_ARM
-        waa_read "$1"
-        if [ "$WS" != ready ] || [ "$W_ARM" != "$prev_arm" ]; then
-            log_line "wireless: the car changed ($WS $W_ARM); nothing asked"
-            note 'The car changed meanwhile, so\nnothing was asked. Check the\nwireless screen again.'; continue
-        fi
-        show_progress 'Asking for one wireless start...'
-        if [ "$W_ARM" = consumed ]; then waa_call --new; else waa_call ''; fi
-        if [ "$W_RES" = unknown ]; then
-            # a missing or garbled answer: one checked withdrawal while the screen still works
-            log_line 'wireless: no clear answer to the request; withdrawing once'
-            waa_withdraw
-            case "$W_RES" in
-                canceled|off) note 'No clear answer, so the request\nwas withdrawn. The next start\nis normal.'; continue;;
-            esac
-        fi
-        waa_outcome arm || return 1
-    done
-    return 0
+    there "$WG/waa-arm" || [ "$WAA_LATCH" = yes ] || {
+        waa_read "${1:-ok}"; [ "$WS" = unknown ] || [ "$WN" = wireless ] || return 0; }
+    waa_screens "$1"
 }
 
 main_menu() {
     run_menu >/dev/null 2>&1
     fw=$(state 'firmware  :'); p1=$(state 'phase1    :')
-    # the wireless screen first (when shown): a request stays withdrawable even on an unsupported
-    # version record, which only takes TRY ONCE away
-    waa_entry "$fw" || return 0
+    # Screens below that end the session before the first screen: with wireless on for the next
+    # start or unsure, the wireless screen comes first (FIX shows it after its hold note).
     if [ "$fw" != ok ]; then
+        waa_residue_first "$fw" || return 0
         cannot 'This CMU version is not supported.'
         return 0
     fi
@@ -1301,20 +1278,36 @@ main_menu() {
         on:*|off:off) ;;
         off:*) if optional_left_screen || ! ls "$BASE"/logs/rollback-*.txt >/dev/null 2>&1; then do_fix; return 0; fi;;
         mixed:*) do_fix; return 0;;
-        *) cannot 'Another tool changed the files\nCMU TUNE needs.'; return 0;;
+        *) waa_residue_first "$fw" || return 0; cannot 'Another tool changed the files\nCMU TUNE needs.'; return 0;;
     esac
     if ls "$BASE"/logs/rollback-*.txt >/dev/null 2>&1; then
-        if [ "$p1" = off ]; then after_rollback; else do_fix; fi
+        if [ "$p1" = off ]; then waa_residue_first "$fw" || return 0; after_rollback; else do_fix; fi
         return 0
     fi
     rounds=0
     while [ "$rounds" -lt 5 ]; do   # BACK from MORE returns here; bounded in case dialogs fail
         rounds=$((rounds + 1))
         [ "$rounds" = 1 ] && plan   # once: it runs AA DR's guard checks; BACK shows the same plan
-        if [ -n "$BLOCK" ]; then cannot "$BLOCK"; return 0; fi
+        if [ -n "$BLOCK" ]; then waa_residue_first "$fw" || return 0; cannot "$BLOCK"; return 0; fi
         head=$ROWS   # four lines, each ending in \n
         answer=0
-        if [ "$TODO" -gt 0 ]; then
+        # WIRELESS AA in the middle only with wireless on the stick and prepared on the car, or residue
+        WAA_VIS=no; WAA_HELD=no
+        if waa_present || [ "$WAA_LATCH" = yes ]; then WAA_VIS=yes; waa_read "$fw"; fi
+        if [ "$WAA_VIS" = yes ]; then
+            if [ "$TODO" -gt 0 ]; then
+                ask_three "${head}INSTALL: marked items, one restart." MORE 'WIRELESS AA' INSTALL || :; act=do_all
+            else
+                if [ "$WN" = wireless ]; then l5='Wireless AA is on for next start.'; else l5='Everything is up to date.'; fi
+                ask_three "$head$l5" MORE 'WIRELESS AA' 'SAVE LOGS' || :; act=do_save_all
+            fi
+            case "$answer" in
+                0) do_more || continue; [ "$WAA_HELD" = no ] || continue; return 0;;
+                1) waa_screens "$fw" || return 0; continue;;
+                2) "$act"; [ "$WAA_HELD" = no ] || continue; return 0;;
+                *) return 0;;
+            esac
+        elif [ "$TODO" -gt 0 ]; then
             ask_two "${head}INSTALL: marked items, one restart." MORE INSTALL || :
             case "$answer" in 1) do_all; return 0;; 0) do_more || continue; return 0;; *) return 0;; esac
         else

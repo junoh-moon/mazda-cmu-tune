@@ -370,3 +370,16 @@ its `already_pending` half is a guard against over-withdrawal and passes on both
 In `test_waa_capture.py`: `test_base_stick_save_logs_uses_the_pinned_installed_helpers` (no daemon:
 verified; held lock: timeout, partial only, no receipt; other bytes: refused, no archive),
 `test_base_stick_purge_resolves_the_pinned_verifier`.
+
+Round 21 (codex21 `RECHECK_TOUCH.md`): `waa_guard_kind` now reads the whole guard file (`cat`) before
+it trusts grep's answer. Stock BusyBox grep returns 1 ("no match") for a file that opens and then
+fails with EIO, which would have made a read error look inert or legacy; a read error stays unknown
+and the grant is kept. Not taken: a touch recovery route for an installed guard that lost its
+execute bit while a request is pending. No normal install, update or removal path creates that
+state (the installer sets the mode before the rename). If it ever happens, the touch entry shows
+Unknown and refuses the steps that could restart the car; repairing it needs the shell menu 1.
+Touch-entry stock gate (`tests/touch_wireless_stock.sh`): the stock BusyBox sentinel, 27 direct checks
+of the production functions under stock ash (7 s), and three full touch runs (Ready; TRY ONCE to the
+read-back; CANCEL) took 134 s in total on the shared server at load about 4. The full branching
+fixture runs on the host shells. The off-boot recovery with the real helpers is
+`tests/touch_offboot_stock_test.py` (51 s).

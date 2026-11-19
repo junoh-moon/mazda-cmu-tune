@@ -760,6 +760,9 @@ waa_guard_kind() {
     waa_kind=unknown
     [ -f "$waa_guard" ] && [ ! -L "$waa_guard" ] || return 0
     # Read first: a read error leaves the capability unknown (grant kept).
+    # Stock BusyBox grep reports a read error after open as "no match" (1),
+    # so the whole file must be read successfully before that answer counts.
+    cat "$waa_guard" > /dev/null 2>&1 || return 0
     if grep -q 'waa_cancel=' "$waa_guard" 2>/dev/null; then waa_capable=yes
     elif [ "$?" = 1 ]; then waa_capable=no
     else return 0; fi

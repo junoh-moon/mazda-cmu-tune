@@ -45,7 +45,7 @@ NO_DIALOG=0; [ ! -f "$USB/CMUTUNE-RESTORE" ] || NO_DIALOG=1
 
 # Without dialogs (NO_DIALOG=1) a screen is only logged and every question gets the safe answer.
 no_screen() { [ "$NO_DIALOG" = 1 ] || return 1; log_line "screen not shown: $1"; answer=0; }
-dismiss() { [ "$NO_DIALOG" = 1 ] || killall -q jci-dialog 2>/dev/null || :; }
+dismiss() { [ "$NO_DIALOG" = 1 ] || killall -q "${DIALOG##*/}" 2>/dev/null || :; }
 show_progress() {
     ! no_screen "$1" || return 0
     dismiss
@@ -500,6 +500,7 @@ dr_apply() {
 aa_ok() { note_ro; menu_said "$1"; }   # the AA TOUCH script's last run ($OUT) finished
 
 do_all() {   # $1 = reinstall (TOOLS) or empty (INSTALL)
+    ! waa_hold || return 0   # these steps can restart the CMU (TouchTune's own restart too)
     # the car may have changed while the screen was open (AA DR can stop itself at any time):
     # plan again from the car as it is now, and refuse what the new plan refuses
     plan "${1:-}"
@@ -612,8 +613,12 @@ do_remove() {
         if mx5dr_present; then why="AA DR stays (car has $(car_version))."; else why='AA DR stays (not on this USB).'; fi
         msg="CMU TUNE was removed.\n$why"
         [ "$rc" != 2 ] || msg="$msg\n$(reg_msg)"
-        # a wireless request may still be pending: stay parked, no restart
-        if waa_evidence; then note "$msg\nStay parked; no restart now."; return 0; fi
+        # a wireless request may still be pending: stay parked, no restart (five lines at most)
+        if waa_evidence; then
+            if [ "$rc" = 2 ]; then note "CMU TUNE was removed.\n$(reg_msg)\nStay parked; no restart now."
+            else note "CMU TUNE was removed.\n$why\nStay parked; no restart now."; fi
+            return 0
+        fi
         note "$msg"; show_progress 'Restarting...'; do_restart; return 0
     fi
     if [ "$dr_removable" = yes ]; then
@@ -668,12 +673,17 @@ finish_remove() {
         elif ! mx5dr_present; then fr_dr=kept; log_line 'remove: AA DR is not on this USB; its files stay'
         else
             fr_dr=kept
-            if { [ -n "$fr_dir" ] || fr_dir=$(logs_dir); } && mx5dr_export "$fr_dir"; then
+            # only the wireless sibling left: menu 3 cannot finish without the package; its stopped
+            # export (export_logs.sh) verifies the wireless files on its own
+            if ! there "$MX5" && there "$ROOT/data_persist/waa"; then fr_save=waa_sibling_export; else fr_save=mx5dr_export; fi
+            if { [ -n "$fr_dir" ] || fr_dir=$(logs_dir); } && "$fr_save" "$fr_dir"; then
                 pr_before=$(md5 "$USB/purge-result.txt")
                 WAA_PURGE=no; [ ! -e "$ROOT/data_persist/waa" ] && [ ! -L "$ROOT/data_persist/waa" ] || WAA_PURGE=yes
                 run_trial 6 6 || :
-                # with the wireless sibling, gone only on trial 6's own finished report of this boot
-                if ! dr_left && { [ "$WAA_PURGE" = no ] || purge_finished "$pr_before"; }; then fr_dr=gone; fi
+                # with the wireless sibling, gone only on trial 6's own finished report of this boot;
+                # gone without that report is unconfirmed (the mark stays, trial 6 checks again)
+                if ! dr_left && { [ "$WAA_PURGE" = no ] || purge_finished "$pr_before"; }; then fr_dr=gone
+                elif ! dr_left; then fr_dr=unconfirmed; fi
             else log_line 'remove: AA DR logs not saved to the USB; its files stay'; fi
         fi
     fi
@@ -685,10 +695,15 @@ finish_remove() {
             gone) fr_msg="$fr_msg${fr_p%|*}: nothing left on the car.\n";;
             kept) fr_msg="$fr_msg${fr_p%|*}: files NOT deleted.\n";;
             installed) fr_msg="$fr_msg${fr_p%|*} is installed: files stay.\n";;
+            unconfirmed) fr_msg="$fr_msg${fr_p%|*}: deleted, but no final\nreport; insert the USB again.\n";;
         esac
     done
     case "$fr_ct:$fr_dr" in
         none:none) note 'Nothing was left to delete.';;
+        *unconfirmed*) note "${fr_msg}Log: cmutune-touch-log.txt"
+            { printf '%s\npurge=unconfirmed\n' "$(head -n 1 "$REMOVE_MARK" 2>/dev/null)" > "$REMOVE_MARK.new" &&
+              mv -f "$REMOVE_MARK.new" "$REMOVE_MARK" && sync; } 2>/dev/null || :
+            FR_KEEP_MARK=yes; return 0;;
         *kept*) note "${fr_msg}Try TOOLS, REMOVE again after a\nrestart. Log: cmutune-touch-log.txt"; return 0;;
         *) note "Removal finished.\n$fr_msg";;
     esac
@@ -699,16 +714,27 @@ finish_remove() {
 # again since (the mark is dropped, the usual screen follows).
 finish_pending_remove() {
     [ -f "$REMOVE_MARK" ] || return 1
-    if [ "$(cat "$REMOVE_MARK" 2>/dev/null)" = "$(boot_id)" ]; then
+    if [ "$(head -n 1 "$REMOVE_MARK" 2>/dev/null)" = "$(boot_id)" ]; then
         log_line 'remove: not restarted yet; the rest is deleted after the restart'; return 1
     fi
-    fp_rc=1
+    fp_rc=1; FR_KEEP_MARK=no
+    if [ "$(sed -n 2p "$REMOVE_MARK" 2>/dev/null)" = purge=unconfirmed ] && ! dr_left; then
+        # an earlier trial 6 deleted AA DR's files but lost its report: trial 6 confirms the absence
+        show_progress 'Checking that nothing is left...'
+        trial_rc=1; ! mx5dr_present || run_trial 6 6 || :
+        if [ "$trial_rc" != 0 ] || ! grep -q 'Nothing to delete: the package' "$OUT"; then
+            log_line 'remove: absence not confirmed; mark kept'
+            note 'AA DR removal could not be\nconfirmed. Insert this USB again\nlater. Log: cmutune-touch-log.txt'; return 0
+        fi
+        log_line 'remove: trial 6 confirms nothing of AA DR is left'
+        head -n 1 "$REMOVE_MARK" > "$REMOVE_MARK.new" 2>/dev/null && mv -f "$REMOVE_MARK.new" "$REMOVE_MARK" 2>/dev/null
+    fi
     if { ct_left && [ "$(state 'phase1    :')" = off ] && [ "$(field "$(state 'profiler  :')")" = off ]; } ||
        { dr_left && ! mx5dr_installed && ! mx5dr_pending; }; then
         finish_remove; fp_rc=0
     else log_line 'remove: nothing left to delete (installed again, or already gone); mark dropped'; fi
-    # the wireless sibling still there: trial 6 did not finish it; the mark stays for the next try
-    if there "$ROOT/data_persist/waa"; then log_line 'remove: wireless files left; mark kept'; return "$fp_rc"; fi
+    # the wireless sibling still there, or deleted without a final report: the mark stays
+    if there "$ROOT/data_persist/waa" || [ "$FR_KEEP_MARK" = yes ]; then log_line 'remove: wireless removal not confirmed; mark kept'; return "$fp_rc"; fi
     rm -f "$REMOVE_MARK" 2>/dev/null; sync
     return "$fp_rc"
 }
@@ -716,6 +742,7 @@ finish_pending_remove() {
 # An earlier install or removal stopped half way (or an automatic rollback could not finish).
 do_fix() {
     [ "$RESTARTED" = 0 ] || return 0   # SAVE LOGS, RESTART on a failure screen already restarts
+    ! waa_hold || return 0
     answer=0
     ask_two 'The last install or removal did not\nfinish.\n\nFIX puts the original files back.' LATER FIX || answer=$?
     [ "$answer" = 1 ] || return 0
@@ -761,11 +788,8 @@ mx5dr_export() {
     run_trial 3 || :
     # a wireless save is complete only when trial 3 reports all three (stop joined, exported, verified)
     if [ "${WAA_EV:-no}" = yes ]; then
-        # exactly one line of each, with exactly this value (stock grep has no -x)
         WAA_SAVE=incomplete
-        awk '$0 ~ /^finish_exit=/ {f++; fv = $0} $0 ~ /^export_exit=/ {e++; ev = $0} $0 ~ /^wireless_export=/ {w++; wv = $0}
-            END {exit !(f == 1 && fv == "finish_exit=0" && e == 1 && ev == "export_exit=0" && w == 1 && wv == "wireless_export=verified")}' \
-            "$OUT" && WAA_SAVE=complete
+        ! waa_save_verdict "$OUT" || WAA_SAVE=complete
     fi
     new=$(ls "$USB"/mx5dr-logs-*.tar* 2>/dev/null | grep -v -e '\.sha256$' -e '\.partial' | not_in "$before")
     [ -n "$new" ] && [ "$(echo "$new" | wc -l)" = 1 ] && [ -f "$new.sha256" ] &&
@@ -924,10 +948,38 @@ waa_present() {
 # SAVE LOGS also stops wireless: a private state directory, a request, this boot's attempt or receipt
 waa_evidence() { [ "$WAA_CTX" = yes ] || there "$WAA_DIR" || there "$WG/waa-arm" || [ -d "$ROOT/tmp/mx5dr-waa-once" ] || waa_this_receipt; }
 waa_field() { printf '%s\n' "$W_STATUS" | awk -F= -v k="$1" '$1 == k {v = substr($0, length(k) + 2); n++} END {if (n == 1) print v}'; }
-# a live process whose executable is the installed daemon (never by comm)
+# a live process whose executable is the installed daemon (never by comm). The kernel's link
+# names the resolved file: on the CMU /data_persist -> /mnt/data_persist and /mnt -> /tmp/mnt, so
+# it reads /tmp/mnt/data_persist/...; a replaced file reads "... (deleted)" and never matches.
 waa_daemon_alive() {
-    for p in "$ROOT"/proc/[0-9]*; do [ "$(readlink "$p/exe" 2>/dev/null)" != "$WAA_DAEMON" ] || return 0; done
+    w_exe=$(readlink -f "$ROOT$WAA_DAEMON" 2>/dev/null) || w_exe=$ROOT$WAA_DAEMON
+    w_exe=${w_exe#"$ROOT"}
+    for p in "$ROOT"/proc/[0-9]*; do [ "$(readlink "$p/exe" 2>/dev/null)" != "$w_exe" ] || return 0; done
     return 1
+}
+# a wireless request is pending (its file) or this session's result is unresolved: steps that can
+# restart the CMU (INSTALL, REINSTALL, FIX) wait until it is withdrawn. 0 = held back (shown).
+waa_hold() {
+    there "$WG/waa-arm" || [ "$WAA_LATCH" = yes ] || return 1
+    log_line 'wireless: request pending or unresolved; a step that can restart was refused'
+    note 'A wireless test request is still\npending or unclear. Withdraw it\nfirst: insert the USB again and\npress CANCEL, or use SAVE LOGS.'
+    return 0
+}
+# the save verdict of trial 3 ($1): exactly one line of each, with exactly this value (stock grep has no -x)
+waa_save_verdict() {
+    awk '$0 ~ /^finish_exit=/ {f++; fv = $0} $0 ~ /^export_exit=/ {e++; ev = $0} $0 ~ /^wireless_export=/ {w++; wv = $0}
+        END {exit !(f == 1 && fv == "finish_exit=0" && e == 1 && ev == "export_exit=0" && w == 1 && wv == "wireless_export=verified")}' "$1"
+}
+# only the wireless sibling left after REMOVE: AA DR's stopped export (it stops the daemon,
+# withdraws a request and verifies the wireless files) into $1/aa-dr; 0 = verified archive + sidecar
+waa_sibling_export() {
+    before=$(ls "$USB"/mx5dr-logs-* 2>/dev/null); x_rc=0
+    sh "$USB/export_logs.sh" "$USB" > "$OUT" 2>&1 || x_rc=$?
+    log_block "mx5dr export_logs.sh (wireless files only) exit=$x_rc" "$OUT"; note_ro
+    [ "$x_rc" = 0 ] && grep -q '^wireless_export=verified$' "$OUT" || return 1
+    new=$(ls "$USB"/mx5dr-logs-*.tar* 2>/dev/null | grep -v -e '\.sha256$' -e '\.partial' | not_in "$before")
+    [ -n "$new" ] && [ "$(echo "$new" | wc -l)" = 1 ] && [ -f "$new.sha256" ] &&
+        mkdir -p "$1/aa-dr" && mv "$new" "$new.sha256" "$1/aa-dr/"
 }
 # the daemon's exit snapshot of this boot (written when it ends)
 waa_exit_snapshot() {
@@ -956,6 +1008,7 @@ waa_read() {
     W_PRODUCT=ok
     if [ ! -f "$MX5/installed.txt" ]; then W_PRODUCT=not_installed
     elif there "$MX5/pending"; then W_PRODUCT=transaction
+    elif [ -d "$ROOT/data_persist/.mx5dr-install-lock" ]; then W_PRODUCT=transaction
     elif there "$WG/bt-fail" || there "$MX5/logs/bt-fail"; then W_PRODUCT=bt_fence; fi
     W_LOCK=absent; if [ -f "$WAA_DIR/lock" ]; then if waa_lock_held; then W_LOCK=held; else W_LOCK=free; fi; fi
     W_DREC=$(head -n 1 "$WAA_DIR/state" 2>/dev/null | awk 'NF >= 6 {print $1 " " $4}')
@@ -1036,7 +1089,7 @@ waa_this_text() {
 }
 waa_next_text() {
     if [ "$WN" != wireless ]; then printf '%s' 'Next start: normal.'
-    elif [ "$WS" = blocked ]; then printf '%s' 'Next start: requested, but blocked.'
+    elif [ "$WS" = blocked ] || [ "$W_PRODUCT" != ok ] || [ "${W_FW:-ok}" != ok ]; then printf '%s' 'Next start: requested, but blocked.'
     else printf '%s' 'Next start: wireless test, once.'; fi
 }
 WAA_HEAD='Wireless AA test (parked only)'
@@ -1083,8 +1136,10 @@ waa_screen() {
 # One wireless dialog: two buttons ($2 $3) or three ($2 $3 $4). answer = 0, 1 (or 2 when a third
 # button was rendered); anything else is 9 (no usable answer). The first-boot confirmation runs
 # only after a usable answer. Safe answers are taken at once; queued taps are made harmless by
-# where the consequential buttons sit (TRY ONCE right, PARKED middle, ALLOW right, then a screen
-# whose buttons only close, then RESTART), not by timing.
+# where the consequential buttons sit, by the stock jci-dialog hit regions (two buttons: 1-340,
+# 341-679; three: 1-226, 227-452, 453-679): TRY ONCE right of three, PARKED middle of three,
+# ALLOW right of three, RESTART OPTIONS middle of three, RESTART right of three. Each consequential
+# region is disjoint from the one before it, and the LEFT button is always a safe one; not timing.
 waa_ask() {
     shown=$(uptime_s); dismiss; answer=0
     if [ -n "${4:-}" ]; then
@@ -1132,10 +1187,16 @@ waa_outcome() {
             armed|already)
                 # the outcome is known only after reading the car again
                 waa_read "${W_FW:-ok}"
-                if [ "$WS" != requested ]; then log_line "wireless: after the request the car reads $WS"; return 0; fi
+                if [ "$WS" != requested ]; then
+                    # a screen of its own after ALLOW: a repeated tap never meets TRY ONCE there
+                    log_line "wireless: after the request the car reads $WS"
+                    note 'The request could not be\nconfirmed. Stay parked and check\nthe wireless screen.'; return 0
+                fi
                 if [ "$W_RES" = armed ]; then t='Wireless test allowed for the next\nstart only. Stay parked.'
                 else t='Wireless test was already allowed\nfor the next start. Stay parked.'; fi
-                waa_ask "$t\n$WAA_AGAIN" CLOSE OK
+                # LEFT safe; RESTART OPTIONS in the middle third: a repeated ALLOW (right third)
+                # lands on the right LATER
+                waa_ask "$t\n$WAA_AGAIN" LATER 'RESTART OPTIONS' LATER
                 if [ "$answer" = 9 ]; then
                     # the answer was never shown for sure: withdraw while this screen still works
                     log_line 'wireless: the allowed screen was not confirmed; withdrawing'
@@ -1143,8 +1204,15 @@ waa_outcome() {
                     case "$W_RES" in canceled|off) note 'The screen did not confirm the\nrequest, so it was withdrawn.\nThe next start is normal.'; return 0;; esac
                     continue
                 fi
-                waa_ask 'Restart the CMU now for the\nwireless test? Stay parked.' LATER RESTART
-                if [ "$answer" = 1 ]; then do_restart; return 1; fi
+                [ "$answer" = 1 ] || return 0
+                # RESTART in the right third: a repeated RESTART OPTIONS (middle) lands on NOT NOW
+                waa_ask 'Restart the CMU now for the\nwireless test? Stay parked.' LATER 'NOT NOW' RESTART
+                [ "$answer" = 2 ] || return 0
+                # the guard is checked again at the press: only a confirmed pending request restarts
+                waa_read "${W_FW:-ok}"
+                if [ "$WS" = requested ] && [ "$W_ARM" = pending ]; then do_restart; return 1; fi
+                log_line "wireless: at RESTART the car reads $WS; no restart"
+                note 'The request could not be\nconfirmed, so the CMU was not\nrestarted. Stay parked.'
                 return 0;;
             active) note 'This start already uses the\nwireless test. Nothing new was\nallowed.'; return 0;;
             canceled) note 'Wireless test request withdrawn.\nThe next start is normal.'; return 0;;
@@ -1191,15 +1259,18 @@ waa_entry() {
             waa_withdraw; waa_outcome cancel || return 1
             continue
         fi
-        # consent: PARKED in the middle (TRY ONCE was on the right), ALLOW on the right
+        # consent: PARKED in the middle of three (TRY ONCE was on the right), ALLOW on the right of
+        # three (PARKED's middle region does not reach it); measured jci-dialog hit regions
         waa_ask 'Is the car parked like this?\nStopped, parking brake on, engine\nrunning, and it stays parked\nthrough the restart and recovery.' BACK PARKED 'NOT PARKED'
         [ "$answer" = 1 ] || continue
-        waa_ask 'Allow one wireless start?\nOnly the next start uses it. If an\nanswer is unclear or missing, stay\nparked and CANCEL until it says\nwithdrawn or nothing requested.' BACK ALLOW
-        [ "$answer" = 1 ] || continue
+        waa_ask 'Allow one wireless start?\nOnly the next start uses it. If an\nanswer is unclear or missing, stay\nparked and CANCEL until it says\nwithdrawn or nothing requested.' BACK 'NOT NOW' ALLOW
+        [ "$answer" = 2 ] || continue
         prev_arm=$W_ARM
         waa_read "$1"
-        [ "$WS" = ready ] || { log_line 'wireless: no longer ready; nothing asked'; continue; }
-        [ "$W_ARM" = "$prev_arm" ] || { log_line 'wireless: request history changed; nothing asked'; continue; }
+        if [ "$WS" != ready ] || [ "$W_ARM" != "$prev_arm" ]; then
+            log_line "wireless: the car changed ($WS $W_ARM); nothing asked"
+            note 'The car changed meanwhile, so\nnothing was asked. Check the\nwireless screen again.'; continue
+        fi
         show_progress 'Asking for one wireless start...'
         if [ "$W_ARM" = consumed ]; then waa_call --new; else waa_call ''; fi
         if [ "$W_RES" = unknown ]; then

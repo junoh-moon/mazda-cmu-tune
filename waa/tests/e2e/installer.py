@@ -56,6 +56,8 @@ cat /tmp/with-wireless > /usr/bin/autostart''', 'Supply installer-owned caller f
         r.reboot('selected boot')
         # The normal SM branch executes before there is an SM process. Proc is
         # authored exactly as in emu.py. Preserve every byte of the owned block.
+        # comm as on the car (owner's process listings): the SM main thread is
+        # "[SM]MainThread", bds "BdsMainThread"; the launcher must select by exe.
         shutil.rmtree(r.root / 'proc/266')
         block = start.read_text().split(emu.BEGIN + 'SMCFG_NORMALMODE\n', 1)[1].split(emu.END, 1)[0]
         (r.root / 'dev/urandom').write_bytes(os.urandom(64))
@@ -68,11 +70,11 @@ cat /tmp/with-wireless > /usr/bin/autostart''', 'Supply installer-owned caller f
 mkdir -p /proc/266/fd /proc/311/fd
 printf '%s\000' /jci/sm/sm -f "$SMCFG_NORMALMODE" -e /tmp/smevents.txt > /proc/266/cmdline
 ln -s /jci/sm/sm /proc/266/exe
-echo sm > /proc/266/comm
+echo '[SM]MainThread' > /proc/266/comm
 printf '%s\000' /jci/bds/bds -interface dbus -configFilePath /data_persist/mx5-aa-dr/waa/BdsConfiguration.xml > /proc/311/cmdline
 ln -s /jci/bds/bds /proc/311/exe
-echo '311 (bds) S 1 1 1 0 0 0 0 0 0 0 0 0 0 0 0 0 1 0 3456 0' > /proc/311/stat
-echo bds > /proc/311/comm
+echo '311 (BdsMainThread) S 1 1 1 0 0 0 0 0 0 0 0 0 0 0 0 0 1 0 3456 0' > /proc/311/stat
+echo BdsMainThread > /proc/311/comm
 touch /proc/266/maps /proc/311/maps
 '''
         damaged = r.clone('changed-payload')

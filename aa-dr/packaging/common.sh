@@ -759,11 +759,15 @@ waa_guard_kind() {
     if [ -z "$waa_guard" ] || { [ ! -e "$waa_guard" ] && [ ! -L "$waa_guard" ]; }; then waa_guard=''; return 0; fi
     waa_kind=unknown
     [ -f "$waa_guard" ] && [ ! -L "$waa_guard" ] || return 0
-    # A regular guard file nobody can execute (mode lost) cannot select or
-    # hold the guard lock: the menus withdraw beside it, menu 1 replaces it.
+    # Read first: a read error leaves the capability unknown (grant kept).
+    if grep -q 'waa_cancel=' "$waa_guard" 2>/dev/null; then waa_capable=yes
+    elif [ "$?" = 1 ]; then waa_capable=no
+    else return 0; fi
+    # A readable regular guard file nobody can execute (mode lost) cannot
+    # select or hold the guard lock: the menus withdraw beside it, menu 1
+    # replaces it.
     if [ ! -x "$waa_guard" ]; then waa_kind=inert; return 0; fi
-    if grep -q 'waa_cancel=' "$waa_guard" 2>/dev/null; then waa_kind=current
-    elif [ "$?" = 1 ]; then waa_kind=legacy; fi
+    if [ "$waa_capable" = yes ]; then waa_kind=current; else waa_kind=legacy; fi
 }
 waa_disarm() {
     if [ ! -d "$BASE/guard" ] || [ -L "$BASE/guard" ]; then return 0; fi

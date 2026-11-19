@@ -139,6 +139,7 @@ with tempfile.TemporaryDirectory() as t:
     write('aa-dr/packaging/trial', 'menu\n')
     write('aa-dr/tools/make_usb_zip.py', 'tool\n')
     write('car/touch.sh', 'cmu-tune\n')
+    write('waa/daemon/main.c', 'int d;\n')
     g('add', '.')
     g('commit', '-qm', 'one')
     c1 = g('rev-parse', 'HEAD')
@@ -152,6 +153,10 @@ with tempfile.TemporaryDirectory() as t:
     check('short or missing source_commit: refused', raises(lambda: m.mx5dr_commit_here(c1[:12]), 'no full')
           and raises(lambda: m.mx5dr_commit_here(None), 'no full'))
     check('unchanged aa-dr: no drift', m.mx5dr_drift(c1) == [])
+    write('waa/daemon/main.c', 'int e;\n')
+    check('wireless daemon change: drift for a bundle with the wireless payload only',
+          m.mx5dr_drift(c1, wireless=True) == ['waa/daemon/main.c'] and m.mx5dr_drift(c1) == [])
+    write('waa/daemon/main.c', 'int d;\n')
 
     write('aa-dr/tools/make_usb_zip.py', 'tool v2\n')
     write('car/touch.sh', 'cmu-tune v2\n')

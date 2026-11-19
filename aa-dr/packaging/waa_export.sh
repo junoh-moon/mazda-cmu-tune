@@ -98,9 +98,12 @@ waa_stage() {
         [ -f "$file" ] && [ ! -L "$file" ] && waa_public_file "$file" && cp "$file" "$wireless/$member" || return 1
     done
     cp "$ROOT/proc/sys/kernel/random/boot_id" "$wireless/boot-id" || return 1
+    # By executable, never by comm ("[SM]MainThread", "BdsMainThread" on the
+    # car); entries without a readable exe link (kernel threads) are skipped.
     for proc in "$ROOT"/proc/[0-9]*; do
-        [ -r "$proc/comm" ] && IFS= read -r comm < "$proc/comm" || continue
-        case "$comm" in sm|bds) head -c 4096 "$proc/cmdline" > "$wireless/$comm-${proc##*/}.argv" || return 1;; esac
+        waa_exe=$(readlink "$proc/exe" 2>/dev/null) || continue
+        case "$waa_exe" in /jci/sm/sm) waa_oem=sm;; /jci/bds/bds) waa_oem=bds;; *) continue;; esac
+        head -c 4096 "$proc/cmdline" > "$wireless/$waa_oem-${proc##*/}.argv" || return 1
     done
     # No credential goes in argv, the environment, a USB staging file or a
     # diagnostic row. Drop raw log lines that contain network secrets.

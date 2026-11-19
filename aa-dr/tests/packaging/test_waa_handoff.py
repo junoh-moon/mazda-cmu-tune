@@ -16,6 +16,10 @@ import emu
 PACK = emu.REPO / 'packaging'
 TRIAL = '/tmp/mx5dr-trial-Ab123z/sm.conf'
 XML = '/data_persist/mx5-aa-dr/waa/BdsConfiguration.xml'
+# What the processes call themselves on the car (owner's exported process
+# listings: "{[SM]MainThread} /jci/sm/sm -f ...", "{BdsMainThread} /jci/bds/bds
+# ..."); the original-SM VM measured "[SM]MainThread" and "bds". Never "sm".
+COMM = {'/jci/sm/sm': '[SM]MainThread', '/jci/bds/bds': 'BdsMainThread'}
 BOOT = 'a1234567-0123-4321-aaaa-bbbbbbbbbbbb'
 
 
@@ -71,12 +75,12 @@ class Handoff(unittest.TestCase):
         self.argv(266, '/jci/sm/sm', '-f', TRIAL, '-e', '/tmp/smevents.txt')
         self.argv(311, '/jci/bds/bds', '-interface', 'dbus', '-configFilePath', XML)
 
-    def argv(self, pid, *args):
+    def argv(self, pid, *args, exe=None, comm=None):
         proc = self.r.root / 'proc' / str(pid)
         proc.mkdir(exist_ok=True)
         (proc / 'exe').unlink(missing_ok=True)
-        (proc / 'exe').symlink_to(args[0])
-        (proc / 'comm').write_text(Path(args[0]).name + '\n')
+        (proc / 'exe').symlink_to(exe or args[0])
+        (proc / 'comm').write_text((comm or COMM.get(exe or args[0], Path(args[0]).name)) + '\n')
         (proc / 'cmdline').write_bytes(b'\0'.join(arg.encode() for arg in args) + b'\0')
 
     def run_launch(self):
@@ -177,6 +181,10 @@ exit "$rc"
         with tarfile.open(archive) as tar:
             member, = [m for m in tar if m.name.endswith('/wireless/daemon.log')]
             self.assertEqual(tar.extractfile(member).read(), b'final-fake-row\n')
+            # SM and bds argv found by exe although comm is "[SM]MainThread" / "BdsMainThread"
+            argv = {m.name.rsplit('/', 1)[-1]: tar.extractfile(m).read() for m in tar if m.name.endswith('.argv')}
+            self.assertEqual(sorted(argv), ['bds-311.argv', 'sm-266.argv'])
+            self.assertEqual(argv['sm-266.argv'], b'\0'.join([b'/jci/sm/sm', b'-f', TRIAL.encode(), b'-e', b'/tmp/smevents.txt']) + b'\0')
         self.assertTrue((self.state / 'export.verified').is_file())
 
     def test_positive(self):
@@ -184,6 +192,36 @@ exit "$rc"
         self.run_launch()
         log = self.state / 'launch.log'
         self.assertTrue((self.r.root / 'tmp/launched').exists(), log.read_text() if log.exists() else '')
+
+    def test_processes_are_found_by_executable_not_comm(self):
+        """VM finding (vm/onoff-20261119): the real SM is "[SM]MainThread".
+        Any comm works when the exe link and argv match; a process that only
+        calls itself sm/bds, a kernel thread and an unreadable exe are not
+        the OEM process; a replaced (deleted) binary refuses."""
+        sleeper = self.r.root / 'test-bin/sleep'   # the 90 s wait of the refusing cases, without waiting
+        sleeper.write_text('#!/bin/sh\nexit 0\n')
+        sleeper.chmod(0o700)
+        self.addCleanup(sleeper.unlink)
+        for name, change, launched in (
+                ('car comm', lambda: None, True),
+                ('vm comm', lambda: self.argv(311, '/jci/bds/bds', '-interface', 'dbus', '-configFilePath', XML, comm='bds'), True),
+                ('odd comm', lambda: self.argv(266, '/jci/sm/sm', '-f', TRIAL, '-e', '/tmp/smevents.txt', comm='x'), True),
+                ('kernel thread', lambda: (self.r.root / 'proc/2').mkdir(exist_ok=True), True),
+                ('impostor named sm', lambda: self.argv(400, '/jci/sm/sm', '-f', '/jci/sm/sm.conf', exe='/bin/busybox', comm='sm'), True),
+                ('sm only by comm', lambda: self.argv(266, '/jci/sm/sm', '-f', TRIAL, '-e', '/tmp/smevents.txt', exe='/bin/busybox', comm='sm'), False),
+                ('replaced sm', lambda: self.argv(266, '/jci/sm/sm', '-f', TRIAL, '-e', '/tmp/smevents.txt', exe='/jci/sm/sm (deleted)'), False)):
+            with self.subTest(case=name):
+                self.setUp()
+                shutil.rmtree(self.r.root / 'proc/2', ignore_errors=True)
+                shutil.rmtree(self.r.root / 'proc/400', ignore_errors=True)
+                self.state.chmod(0o2700)
+                change()
+                self.run_launch()
+                log = self.state / 'launch.log'
+                self.assertEqual((self.r.root / 'tmp/launched').exists(), launched, log.read_text() if log.exists() else '')
+        self.assertTrue(log.read_text().endswith(': sm_executable\n'), log.read_text())
+        shutil.rmtree(self.r.root / 'proc/2', ignore_errors=True)
+        shutil.rmtree(self.r.root / 'proc/400', ignore_errors=True)
 
     def test_prelog_failures(self):
         build = os.environ.get('MX5DR_ARM_BUILD')

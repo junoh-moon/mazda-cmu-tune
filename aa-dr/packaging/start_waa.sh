@@ -103,23 +103,28 @@ policy() {
 # Compare bytes: argv containing spaces, an extra argument, or a missing
 # final NUL cannot compare equal. Require one live instance of each OEM exe.
 argv_is() { printf '%s\000' "$@" | cmp -s - "$proc/cmdline"; }
+# OEM processes are found by their executable, never by comm: the stock SM
+# names its main thread "[SM]MainThread" and bds "BdsMainThread" (car process
+# listings; the VM kept "bds"). Kernel threads and exited or unreadable
+# entries have no readable exe link and are skipped. /proc/[0-9]* lists only
+# thread-group leaders. A replaced binary reads "<path> (deleted)": refused.
 observe() {
     sm=0; bds=0
     for proc in "$ROOT"/proc/[0-9]*; do
-        IFS= read -r comm 2>/dev/null < "$proc/comm" || continue
-        case "$comm" in
-            sm)
-                [ "$(readlink "$proc/exe")" = /jci/sm/sm ] || refuse sm_executable
+        exe=$(readlink "$proc/exe" 2>/dev/null) || continue
+        case "$exe" in
+            '/jci/sm/sm (deleted)') refuse sm_executable;;
+            '/jci/bds/bds (deleted)') refuse bds_executable;;
+            /jci/sm/sm)
                 [ "$sm" = 0 ] && argv_is /jci/sm/sm -f "$trial" -e /tmp/smevents.txt || refuse sm_argv
                 sm=1;;
-            bds)
-                [ "$(readlink "$proc/exe")" = /jci/bds/bds ] || refuse bds_executable
+            /jci/bds/bds)
                 [ "$bds" = 0 ] || refuse bds_multiple
-                for exe in /jci/bds/bds bds; do
-                    if argv_is "$exe" -interface dbus -configFilePath "$WAA_XML"; then bds=1; break; fi
-                    argv_is "$exe" -interface dbus && refuse bds_stock
-                    argv_is "$exe" -interface dbus -configFilePath "$BT_XML" && refuse bds_imu
-                    argv_is "$exe" -interface dbus -wcp && refuse bds_wcp
+                for argv0 in /jci/bds/bds bds; do
+                    if argv_is "$argv0" -interface dbus -configFilePath "$WAA_XML"; then bds=1; break; fi
+                    argv_is "$argv0" -interface dbus && refuse bds_stock
+                    argv_is "$argv0" -interface dbus -configFilePath "$BT_XML" && refuse bds_imu
+                    argv_is "$argv0" -interface dbus -wcp && refuse bds_wcp
                 done
                 [ "$bds" = 1 ] || refuse bds_unknown;;
         esac

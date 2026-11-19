@@ -500,15 +500,42 @@ class WithGuard(unittest.TestCase):
         cancel that cannot be confirmed leaves uncertain, the name untouched."""
         self.menu1()
         self.boot(1)
-        lost = dict(self.env, MX5DR_GUARD_HANG='waa-armed', MX5DR_GUARD_ALARM='2')
+        # Only the arm call hangs after publishing and is ended by its own
+        # (test-shortened) deadline; the wrapper waits for it to exit, so the
+        # guard lock is free again. The checked cancel keeps the normal 10 s
+        # deadline: a shortened one for every call (the old fixture) could
+        # expire under load and turn this into uncertain.
+        lost_guard = Path(self.root.parent) / 'lost-ack-guard'
+        lost_guard.write_text('#!/bin/sh\n# waa_cancel= (a current guard)\n'
+                              '[ "$1" != waa-arm ] || exec env MX5DR_GUARD_HANG=waa-armed MX5DR_GUARD_ALARM=2 "%s" "$@"\n'
+                              'exec "%s" "$@"\n' % (self.guard, self.guard))
+        lost_guard.chmod(0o755)
+        lost = dict(self.env, MX5DR_FIXTURE_GUARD=str(lost_guard))
         r = subprocess.run(['sh', str(self.bundle / 'waa_arm.sh')], env=lost, capture_output=True, text=True)
-        self.assertEqual(self.outcome(r), (1, 'waa_arm_result=off reason=arm_unconfirmed'))
+        self.assertEqual(self.outcome(r), (1, 'waa_arm_result=off reason=arm_unconfirmed'), r.stderr)
         self.assertFalse((self.base / 'guard/waa-arm').exists())
         self.assertNotIn(WAA_TOKEN, self.select(2))
+        # Another guard call (a selection or confirm) still holds the lock for
+        # two seconds when the cancel starts: the cancel waits for it (five
+        # one-second retries) and still confirms absence.
+        held = Path(self.root.parent) / 'held-lock-guard'
+        held.write_text('#!/bin/sh\n# waa_cancel= (a current guard)\n'
+                        'if [ "$1" = waa-cancel ]; then\n'
+                        '  ( exec 9>>"%s"; flock 9; : > "%s.held"; sleep 2 ) > /dev/null 2>&1 &\n'
+                        '  while [ ! -e "%s.held" ]; do sleep 0.1; done; rm -f "%s.held"\nfi\n'
+                        '[ "$1" != waa-arm ] || exec env MX5DR_GUARD_HANG=waa-armed MX5DR_GUARD_ALARM=2 "%s" "$@"\n'
+                        'exec "%s" "$@"\n' % ((self.base / 'guard/lock',) + (held,) * 3 + (self.guard,) * 2))
+        held.chmod(0o755)
+        r = subprocess.run(['sh', str(self.bundle / 'waa_arm.sh'), '--new'], env=dict(self.env, MX5DR_FIXTURE_GUARD=str(held)),
+                           capture_output=True, text=True)
+        self.assertEqual(self.outcome(r), (1, 'waa_arm_result=off reason=arm_unconfirmed'), r.stderr)
+        self.assertFalse((self.base / 'guard/waa-arm').exists())
         # The same lost answer, and the cancel is busy (a guard whose cancel
         # never gets the lock): uncertain, the pending name as it was.
         busy = Path(self.root.parent) / 'busy-cancel-guard'
-        busy.write_text('#!/bin/sh\n# waa_cancel= (a current guard)\n[ "$1" = waa-cancel ] && exit 2\nexec "%s" "$@"\n' % self.guard)
+        busy.write_text('#!/bin/sh\n# waa_cancel= (a current guard)\n[ "$1" = waa-cancel ] && exit 2\n'
+                        '[ "$1" != waa-arm ] || exec env MX5DR_GUARD_HANG=waa-armed MX5DR_GUARD_ALARM=2 "%s" "$@"\n'
+                        'exec "%s" "$@"\n' % (self.guard, self.guard))
         busy.chmod(0o755)
         env = dict(lost, MX5DR_FIXTURE_GUARD=str(busy))
         r = subprocess.run(['sh', str(self.bundle / 'waa_arm.sh'), '--new'], env=env, capture_output=True, text=True)
@@ -753,6 +780,15 @@ class WithGuard(unittest.TestCase):
         self.menu1()
         self.boot(1)
         self.assertEqual(self.arm_with().returncode, 0)
+        # Readability first: a guard file whose bytes cannot be read (mode 000
+        # for this non-root fixture owner) stays unknown, the grant is kept.
+        unreadable = Path(self.root.parent) / 'mode-000-guard'
+        shutil.copy2(self.guard, unreadable)
+        unreadable.chmod(0)
+        with patch.dict(os.environ, {'MX5DR_FIXTURE_GUARD': str(unreadable)}):
+            r = self.i.fx.run_script('install.sh', '--mode=BETA', ok=False)
+        self.assertIn('Cannot revoke the pending wireless AA authorization', r.stderr)
+        self.assertTrue((self.base / 'guard/waa-arm').exists())
         inert = Path(self.root.parent) / 'inert-guard'
         shutil.copy2(self.guard, inert)
         inert.chmod(0o644)

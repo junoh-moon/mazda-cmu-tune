@@ -138,6 +138,9 @@ COMMIT_MAP = os.path.join(REPO, 'aa-dr/docs/MONOREPO_COMMIT_MAP.txt')
 # aa-dr inputs that end up in its bundle (compiled or copied as is). Build tooling such as
 # make_usb_zip.py or build_arm.py is not shipped, so a change there does not stale a bundle.
 MX5DR_SHIPPED = ('aa-dr/src', 'aa-dr/packaging', 'aa-dr/Makefile', 'aa-dr/tools/analyze_logs.py')
+# the optional wireless payload's inputs (aa-dr/tools/build_arm.py wireless_inputs), checked when the
+# bundle carries waa/
+WAA_SHIPPED = ('waa/Makefile', 'waa/daemon', 'waa/shim', 'waa/wpp', 'waa/ap')
 
 
 def git(*args):
@@ -160,13 +163,15 @@ def mx5dr_commit_here(source_commit):
                      f'nor in {os.path.relpath(COMMIT_MAP, REPO)}')
 
 
-def mx5dr_drift(commit):
-    """aa-dr shipped inputs in this checkout that differ from the bundle's commit (tracked changes,
-    committed or not, and new untracked files). Empty when the bundle is current."""
+def mx5dr_drift(commit, wireless=False):
+    """aa-dr shipped inputs (and, for a bundle with the wireless payload, its waa/ inputs) in this
+    checkout that differ from the bundle's commit (tracked changes, committed or not, and new
+    untracked files). Empty when the bundle is current."""
+    shipped = MX5DR_SHIPPED + (WAA_SHIPPED if wireless else ())
     if git('merge-base', '--is-ancestor', commit, 'HEAD').returncode != 0:
         raise SystemExit(f'mazda-aa-dr bundle commit {commit[:12]} is not an ancestor of HEAD')
-    diff = git('diff', '--name-only', commit, '--', *MX5DR_SHIPPED)
-    new = git('ls-files', '--others', '--exclude-standard', '--', *MX5DR_SHIPPED)
+    diff = git('diff', '--name-only', commit, '--', *shipped)
+    new = git('ls-files', '--others', '--exclude-standard', '--', *shipped)
     if diff.returncode or new.returncode:
         raise SystemExit(f'git could not compare aa-dr with {commit[:12]}: {diff.stderr}{new.stderr}')
     return sorted(set(diff.stdout.split()) | set(new.stdout.split()))
@@ -217,7 +222,7 @@ def main():
         if info.get('source_modified') is not False:
             raise SystemExit('mazda-aa-dr bundle was not built from a clean commit (build-info source_modified)')
         mx5dr_here = mx5dr_commit_here(info.get('source_commit'))
-        drift = mx5dr_drift(mx5dr_here)
+        drift = mx5dr_drift(mx5dr_here, wireless='waa/payload.sha256' in members)
         if drift:
             shown = ', '.join(drift[:8]) + (' ...' if len(drift) > 8 else '')
             if not a.mx5dr_drift_ok:

@@ -44,7 +44,7 @@ static struct {
     unsigned creds_requested, creds_written;
     int64_t next_deferred;
     char deferred[80];
-    const char *blocked, *shim_exit;
+    const char *blocked, *shim_exit, *handsfree;
     char wait_reason[sizeof ((struct receiver *)0)->reply];
     char path[32], serial[64], ip[16], mac[18], ssid[33], key[64];
     char shim_phase[16], shim_gen[64], ready[PATH_MAX], session[PATH_MAX], wired_gen[64];
@@ -715,11 +715,14 @@ static const char *handsfree_peer(dbus_int32_t fields[4])
     return reason;
 }
 
-static void observe_activation(const struct receiver *s)
+int shim_state_btstart(struct receiver *s, int *btstart);
+
+static void observe_activation(const struct receiver *s, int btstart)
 {
     int64_t now = wpp_now_ms();
     if (!d.connected_at) {
         d.connected_at = now;
+        d.handsfree = "unchecked";
         d.fallback_due = now + 2000;
         d.activation_due = now + 15000;
         note("tcp_accepted source=active starting_to_active_ms=%lld",
@@ -740,6 +743,7 @@ static void observe_activation(const struct receiver *s)
         return;
     }
     if (now >= d.activation_due) {
+        note("activation_timeout btstart=%d handsfree=%s pairreq=%d", btstart, d.handsfree, s->pairreq);
         fail_handoff("activation-timeout");
         return;
     }
@@ -757,15 +761,17 @@ static void observe_activation(const struct receiver *s)
     struct receiver latest;
     now = wpp_now_ms();
     d.fallback_due = now + 1000;
-    if (shim_state(&latest) || strcmp(latest.gen, s->gen) || strcmp(latest.serial, s->serial) ||
+    if (shim_state_btstart(&latest, &btstart) || strcmp(latest.gen, s->gen) || strcmp(latest.serial, s->serial) ||
         latest.ended != s->ended || strcmp(latest.state, "active") || latest.pairreq != 0 ||
         latest.activated != 0 || latest.wired || latest.teardown || latest.retired ||
         latest.overflow || latest.stalled || strcmp(latest.pin, "ok") || stopping ||
         wpp_now_ms() >= d.activation_due)
         return;
-    if (reason) {
-        note("activation_fallback skipped=%s connected_ms=%lld service=%d state=%d device=%d result=%d",
-             reason, (long long)(now - d.connected_at), fields[0], fields[1], fields[2], fields[3]);
+    d.handsfree = reason ? reason : "qualified";
+    if (btstart != 1 || reason) {
+        note("activation_fallback skipped=%s connected_ms=%lld service=%d state=%d device=%d result=%d btstart=%d handsfree=%s",
+             reason ? reason : "btstart", (long long)(now - d.connected_at),
+             fields[0], fields[1], fields[2], fields[3], btstart, d.handsfree);
         return;
     }
     d.fallback_due = 0;
@@ -788,7 +794,8 @@ static void observe_activation(const struct receiver *s)
 static void receiver_tick(void)
 {
     struct receiver s;
-    if (shim_state(&s)) {
+    int btstart;
+    if (shim_state_btstart(&s, &btstart)) {
         if (shim_control_gone())
             release_generation("fifo-loss", d.shim_gen);
         else
@@ -854,7 +861,7 @@ static void receiver_tick(void)
         d.owned = 0;
         finish("shim-identity-changed", 1);
     } else if (d.phase == OFFERED && !strcmp(s.state, "active") && !d.active) {
-        observe_activation(&s);
+        observe_activation(&s, btstart);
     }
 }
 

@@ -45,7 +45,7 @@ class Shim:
         self.serial = "-"
         self.generation = "fixture-1"
         self.cleanup = "confirmed"
-        self.recv = self.activated = self.pairreq = 1
+        self.recv = self.activated = self.pairreq = self.btstart = 1
         self.registered = self.cdrp = True
         self.retired = self.overflow = self.held_events = 0
         self.state = "idle"
@@ -97,7 +97,7 @@ class Shim:
             tmp = self.path / "tmp"
             why = self.why()
             tmp.write_text(
-                f"aap_session={self.recv} activated={self.activated} pairreq={self.pairreq} "
+                f"btstart={self.btstart} aap_session={self.recv} activated={self.activated} pairreq={self.pairreq} "
                 f"cleanup={self.cleanup} future=ignored ready={int(why == '-')} why={why} "
                 f"drain={self.drain} retired={self.retired} overflow={self.overflow} gen={self.generation} "
                 f"seq={self.seq} state={self.state} pin={self.pin} wired_busy={self.busy} teardown={self.teardown} "
@@ -559,6 +559,31 @@ class Trial(unittest.TestCase):
         redial.expect(1, 4)
         self.assertEqual(self.shim.lines, ["arm bca:7 192.168.53.1 5288"] * 2)
 
+    def test_late_btstart(self):
+        self.shim.activated = self.shim.pairreq = self.shim.btstart = 0
+        self.start()
+        m, link = self.connect()
+        self.addCleanup(os.close, m)
+        self.happy(link)
+        self.logged("skipped=btstart", 4)
+        self.assertNotIn("activation_fallback sent=", self.log())
+        self.shim.btstart = 1
+        self.shim.save()
+        self.assertTrue(select.select([self.bca.stdout], [], [], 2)[0])
+        self.assertEqual(self.bca.stdout.readline().strip(), "pairing 1")
+
+    def test_missing_btstart_times_out(self):
+        self.use_clock()
+        self.shim.activated = self.shim.pairreq = self.shim.btstart = 0
+        self.start()
+        m, link = self.connect()
+        self.addCleanup(os.close, m)
+        self.happy(link)
+        self.advance(3)
+        self.advance(13)
+        self.logged("activation_timeout btstart=0 handsfree=qualified pairreq=0")
+        self.assertNotIn("activation_fallback sent=", self.log())
+
     def test_late_handsfree(self):
         self.shim.activated = self.shim.pairreq = 0
         self.start()
@@ -977,6 +1002,7 @@ class Trial(unittest.TestCase):
         self.logged("skipped=other-handle", 4)
         self.advance(14)
         self.logged("finish reason=activation-timeout")
+        self.assertIn("activation_timeout btstart=1 handsfree=other-handle pairreq=0", self.log())
         self.assertFalse(select.select([self.bca.stdout], [], [], .1)[0])
 
     def test_pair_request_owns_activation(self):

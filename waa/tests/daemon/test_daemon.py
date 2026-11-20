@@ -66,6 +66,7 @@ class Shim:
         self.fd = os.open(path / "ctl", os.O_RDWR | os.O_NONBLOCK)
         self.listener = self.peer = None
         self.lines = []  # attempt commands
+        self.listen_arrivals = []  # wall clock at the shim FIFO
         self.listens = []
         self.listen_refusal = None
         self.hold_listen = False
@@ -155,6 +156,8 @@ class Shim:
                 line, buf = buf.split(b"\n", 1)
                 line = line.decode()
                 listen = line.startswith("listen ")
+                if listen:
+                    self.listen_arrivals.append(time.monotonic())
                 (self.listens if listen else self.lines).append(line)
                 while (self.hold_listen if listen else self.hold) and not self.stop.wait(0.02):
                     pass
@@ -417,6 +420,12 @@ class Trial(unittest.TestCase):
         self.logged("bca service=0 status=6 device=0 result=0 source=query", 1)
 
     def test_listener_worker_busy_recovers_on_held_dial(self):
+        self.check_listener_window(at_cutoff=True)
+
+    def test_listener_fast_until_last_millisecond(self):
+        self.check_listener_window(at_cutoff=False)
+
+    def check_listener_window(self, at_cutoff):
         self.use_clock(stepped=True)
         self.shim.listen_refusal = "worker-busy"
         self.start()
@@ -424,15 +433,28 @@ class Trial(unittest.TestCase):
         m, link = self.connect()
         self.addCleanup(os.close, m)
         self.expect_hold(link)
-        # Keep the early retry checks as well as the beyond-window case.
         state = self.state / "listen.state"
-        for ticks, minimum in ((2, 2), (5, 3), (5, 3)):
-            for _ in range(ticks):
-                self.advance(5)
-                wait_for(lambda: state.read_text().split()[3] == "5")  # withdrawal checkpoint
-            wait_for(lambda: len(self.shim.listens) >= minimum)
-        before = int(state.read_text().split()[-1])
-        self.advance(5.452)  # shift the health cadence off the 15 s retry deadline
+
+        def withdrawal(count):
+            wait_for(lambda: len(self.shim.listens) == count and state.read_text().split()[3] == "5")
+            return int(state.read_text().split()[-1])
+
+        self.advance(5)
+        first = withdrawal(2)  # first eligible retry opens the fast window
+        self.advance(5)
+        self.assertEqual(withdrawal(3) - first, 5000)
+        self.advance(35 if at_cutoff else 34.999)
+        before = withdrawal(4)
+        self.advance(5)
+        if not at_cutoff:
+            self.assertEqual(int(state.read_text().split()[-1]) - first, 44999,
+                             "fast listener window ended early")
+            return
+        self.assertEqual(int(state.read_text().split()[-1]), before, "fast retry at +45 s")
+        self.advance(10)
+        before = withdrawal(5)
+        self.assertEqual(before - first, 55000)
+        self.advance(5.452)  # shift health off the long-hold retry deadline
         self.shim.listen_refusal = None  # recovery has no publication
         self.run_poll_timeouts()
         link.expect(1, 25)
@@ -1106,6 +1128,12 @@ class Trial(unittest.TestCase):
         sends = [int(row.split()[0]) for row in self.log().splitlines() if " listen_sent " in row]
         self.assertEqual(sends[1] - sends[0], cooldown)
         self.assertEqual(len(self.shim.listens), 2)
+        if cooldown == 1000:
+            # FIFO receipt to receipt, including both checkpoint I/O and scheduling.
+            # The step supplies 452 ms. Allow over 1.6 s on top of the remaining
+            # 548 ms for the two address changes and a loaded host or ARM emulator.
+            elapsed = self.shim.listen_arrivals[1] - self.shim.listen_arrivals[0]
+            self.assertLess(elapsed, 2.2, "late listener retry at shim FIFO")
         self.assertFalse((self.ap / "ready").exists())
 
     def test_listen_retry_on_ready_edge_is_bounded(self):
@@ -2208,7 +2236,7 @@ class Trial(unittest.TestCase):
         self.assertEqual((self.ap / "calls").read_text().splitlines().count("up"), 2)
 
     def test_wired_and_wireless_resource_deltas(self):
-        self.use_clock()
+        self.use_clock(stepped=True)
         synced = self.root / "log-sync-size"
         self.env["WAA_TEST_LOG_SYNC"] = str(synced)
         proc = self.proc.parent
@@ -2264,7 +2292,10 @@ class Trial(unittest.TestCase):
         def minute(transport):
             # The sample header precedes the per-task reads. Keep the fixture
             # counters stable until the daemon finishes measuring this task.
-            self.advance(61)
+            self.advance(59)
+            self.assertNotIn(f"resources transport={transport} sample=minute", self.log(),
+                             "early minute sample")
+            self.advance(1)
             wait_for(lambda: f"task transport={transport} comm=aap_service pid=456 "
                      "utime=10 stime=5" in self.log())
             rows = [int(row.split()[0]) for row in self.log().splitlines()
@@ -2276,7 +2307,7 @@ class Trial(unittest.TestCase):
                                    if f"transport={transport} " in row)
             self.assertIn(last_sample_row + "\n", durable)
             self.assertEqual(len(rows), 2)
-            self.assertTrue(60000 <= rows[1] - rows[0] <= 66000, rows)
+            self.assertEqual(rows[1] - rows[0], 60000)
         counters(15)
         minute("wired")
         counters(20)

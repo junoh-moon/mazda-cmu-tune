@@ -335,11 +335,14 @@ NAME='mazda-aa-dr-v$version'"
     if [ "$DRY" = 1 ]; then printf 'would write %s:\n%s\n' "$W/release.env" "$env_file"
     else printf '%s\n' "$env_file" > "$W/release.env" || die "cannot write $W/release.env"; fi
     begin_summary "$W/SUMMARY.txt" "AA DR $version gate run ${W##*/}" "commit $commit" \
-        "settings: REL_SOAK=$REL_SOAK REL_G9_STRIDE=$REL_G9_STRIDE REL_GATE_FLAGS='$REL_GATE_FLAGS'" \
+        "settings: REL_SOAK=$REL_SOAK REL_G9_STRIDE=$REL_G9_STRIDE REL_GATE_FLAGS='$REL_GATE_FLAGS' REL_WIRELESS=${REL_WIRELESS:-}" \
         "  G11_BASE_COMMIT=$G11_BASE_COMMIT G11_CAND_ARGS='$G11_CAND_ARGS' previous=$REL_PREVIOUS_TAG" \
         "shortened:${shortened:- no}"
 
     dbus_env
+    # REL_WIRELESS=1 (from the caller's environment): the build stage adds the optional wireless AA
+    # payload and the zip stage packs it; unset, the ZIP is today's build
+    REL_WIRELESS=${REL_WIRELESS:-}
     # shellcheck disable=SC2034 # exported through the list below
     REL_WORK=$W REL_POINTER=$W/pointer MX5DR_AA_STOCK=$MX5DR_STOCK_ROOT MX5DR_LDS_STOCK=$MX5DR_STOCK_ROOT
     # shellcheck disable=SC2034 # exported through the list below
@@ -348,7 +351,7 @@ NAME='mazda-aa-dr-v$version'"
         MX5DR_LIBPATCH_091 MX5DR_LIBPATCH_DIR MX5DR_VEHICLE_EXPORT MX5DR_REPLAY_CHAIN REL_PREVIOUS_TAG
         REL_PREVIOUS_SHA256 G11_BASE_COMMIT G11_CAND_ARGS PKG_CONFIG_PATH PKG_CONFIG_SYSROOT_DIR QEMU_ARM
         MX5DR_PROOT MX5_TOOLCHAIN REL_SOAK REL_G9_STRIDE REL_GATE_FLAGS HOST_DBUS_FLAGS HOST_DBUS_LIBS
-        MX5DR_ARM_GUEST_LIBDIR'
+        MX5DR_ARM_GUEST_LIBDIR REL_WIRELESS'
     # shellcheck disable=SC2086,SC2163 # export the variables the list names
     export $exports
     PATH=$W/qbin:$PATH; export PATH

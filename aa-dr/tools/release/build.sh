@@ -4,6 +4,8 @@
 #   sh tools/release/build.sh [WORK]
 # MX5_TOOLCHAIN=DIR copies an existing pinned toolchain into the clone (the
 # build records its blob hashes); otherwise tools/fetch_m3_toolchain.py fetches it.
+# REL_WIRELESS=1 also builds the optional wireless AA payload (build_arm.py --wireless); the zip
+# stage then packs it. Unset (or anything else): today's build exactly.
 . "$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)/common.sh"
 rel_work "${1:-}"
 stage_begin build
@@ -17,7 +19,9 @@ fi
 [ -z "$(git status --porcelain | grep -v '^?? tools/m3-toolchain')" ] || { echo 'source tree changed'; exit 1; }
 [ ! -e "$WORK/arm" ] || { echo "$WORK/arm exists: never reuse a build directory"; exit 1; }
 wait_load
-nice -n "$REL_NICE" python3 tools/build_arm.py --toolchain "$PWD/tools/m3-toolchain" --build-dir "$WORK/arm" \
+wireless=; [ "${REL_WIRELESS:-}" != 1 ] || wireless=--wireless
+# shellcheck disable=SC2086 # $wireless is empty or one word
+nice -n "$REL_NICE" python3 tools/build_arm.py --toolchain "$PWD/tools/m3-toolchain" --build-dir "$WORK/arm" $wireless \
     > "$WORK/evidence/arm-build.txt" 2>&1
 tail -5 "$WORK/evidence/arm-build.txt"
 for f in libmx5dr.so libmx5dr-vimtap.so libmx5dr-ldstap.so mx5dr-collector mx5dr-guard mx5dr-sha256; do

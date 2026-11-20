@@ -402,17 +402,19 @@ class Trial(unittest.TestCase):
         self.logged("bca service=0 status=6 device=0 result=0 source=query", 1)
 
     def test_listener_worker_busy_recovers_on_held_dial(self):
+        self.use_clock()
         self.shim.listen_refusal = "worker-busy"
         self.start()
         self.logged("reply=listen-refused:worker-busy")
         m, link = self.connect()
         self.addCleanup(os.close, m)
         self.expect_hold(link)
-        wait_for(lambda: len(self.shim.listens) >= 2, 12)
-        time.sleep(25)  # stock IPC can keep the worker occupied this long
+        for _ in range(12):
+            self.advance(5)
         self.assertGreaterEqual(len(self.shim.listens), 3)
         self.shim.listen_refusal = None  # recovery has no publication
-        link.expect(1, 12)
+        self.advance(16)
+        link.expect(1, 4)
         self.assertEqual(len(self.shim.lines), 1)
         self.assertEqual((self.state / "listen.state").read_text().split()[4], "1")
 

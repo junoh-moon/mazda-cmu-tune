@@ -1190,6 +1190,8 @@ static void observe_idle_shim(int worker)
     generation_ended(&s);
     if (d.shim_exit)
         return;
+    if (d.phase != WAIT_AP || s.wired)
+        listen_dial(0);
     listen_observe(&s, !d.recovery && !d.record.stopped && !stopping &&
                    !d.retiring && !d.owned && !d.fatal);
     if (s.overflow && !overflow_seen)

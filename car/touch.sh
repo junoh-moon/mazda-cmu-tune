@@ -1053,12 +1053,15 @@ waa_read() {
                     # running: the lifetime lock, the installed daemon alive, its record of this boot
                     if [ "$W_DAEMON" = yes ] && [ "$W_DBOOT" = "$W_B1" ]; then
                         WT=running; [ "$W_DSTOP" = no ] || WT=offers_stopped
+                        case "$W_STATE" in waa_bt_fail|waa_disabled) WT=offers_stopped;; esac
                     else WR=lock_holder; fi
                 elif [ "$W_EXIT" = yes ]; then WT=ended
                 else
                     case "$W_START:$W_STATE" in
                         failed=storage*|failed=snapshot*) WT=failed:storage;;
-                        *:waa_bt_fail|*:waa_disabled|*:daemon_stop) WT=ended;;
+                        # it latched itself in this start: "stopped itself for this start"
+                        *:waa_bt_fail|*:waa_disabled) WT=offers_stopped;;
+                        *:daemon_stop) WT=ended;;
                         *) if [ "$W_UP" -lt 150 ]; then WT=starting; else WT=unconfirmed; fi;;
                     esac
                 fi;;
@@ -1072,7 +1075,8 @@ waa_read() {
         case "$W_STATE" in ok|daemon_stop|waa_bt_fail|waa_disabled|state_missing|daemon_lock_held) ;; *) WR=${WR:-state_unreadable};; esac
     fi
     if [ -n "$WR" ]; then WS=unknown
-    elif [ "$W_STATE" = waa_bt_fail ] || [ "$W_STATE" = waa_disabled ]; then WS=blocked
+    # a latch written in this wireless start is this start's own stop (above), not "last time"
+    elif [ "$W_THIS" != yes:ok ] && { [ "$W_STATE" = waa_bt_fail ] || [ "$W_STATE" = waa_disabled ]; }; then WS=blocked
     elif [ "$WN" = wireless ]; then WS=requested
     else
         case "$WT" in normal|refused)

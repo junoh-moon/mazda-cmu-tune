@@ -57,23 +57,28 @@ if [ -e "$persist/waa" ] || [ -L "$persist/waa" ]; then
     . "$waa_helper"
     { [ -e "$persist/waa/daemon.stop" ] || [ -L "$persist/waa/daemon.stop" ]; } &&
         waa_verified "$archive" || fail 'Wireless export no longer matches; nothing deleted'
-    # The wireless stop marker after a problem (guard after a reset in a wireless boot, or the
-    # daemon) is cleared by this verified save: its exact bytes are in the archive (the receipt
-    # row that waa_verified just matched). Turning wireless on stays a deliberate, one-start
-    # action. The product's own logs/disable-next-start and bt-fail are not touched.
-    latch=$persist/waa/disable-next-start
-    if [ -f "$latch" ] && [ ! -L "$latch" ] && waa_private_dir "$persist/waa" &&
-       latch_sum=$(hash "$latch") &&
-       awk -v row="$latch_sum  disable-next-start" '$0 == row {found = 1} END {exit !found}' "$persist/waa/export.verified"; then
-        ALLOW_REMOUNT=1
-        mount_rw "$persist"
-        if rm -f "$latch" && sync && [ ! -e "$latch" ] && [ ! -L "$latch" ]; then
-            echo "waa_latch=cleared file=disable-next-start reason=verified_export archive=${archive##*/}"
-        else
-            echo 'waa_latch=kept file=disable-next-start reason=remove_failed'
-        fi
-    fi
+    waa_saved=yes
 fi
+# The wireless stop marker after a problem (guard after a reset in a wireless boot, or the
+# daemon) is cleared by a verified, completed save: only once every check of this run has
+# passed, at the point where deleting starts, and only when its exact bytes are in the archive
+# (the receipt row, checked again here). Turning wireless on stays a deliberate, one-start
+# action. The product's own logs/disable-next-start and bt-fail are not touched.
+waa_clear_latch() {
+    [ "${waa_saved:-no}" = yes ] || return 0
+    latch=$persist/waa/disable-next-start
+    [ -f "$latch" ] && [ ! -L "$latch" ] && waa_private_dir "$persist/waa" && waa_verified "$archive" &&
+        latch_sum=$(hash "$latch") &&
+        awk -v row="$latch_sum  disable-next-start" '$0 == row {found = 1} END {exit !found}' "$persist/waa/export.verified" ||
+        return 0
+    ALLOW_REMOUNT=1
+    mount_rw "$persist"
+    if rm -f "$latch" && sync && [ ! -e "$latch" ] && [ ! -L "$latch" ]; then
+        echo "waa_latch=cleared file=disable-next-start reason=verified_export archive=${archive##*/}"
+    else
+        echo 'waa_latch=kept file=disable-next-start reason=remove_failed'
+    fi
+}
 
 # 3. Each journal is in the archive with its current size.
 case "$archive" in
@@ -102,6 +107,8 @@ for journal in "$logs"/trace.[0-9].jsonl "$logs"/collector.[0-9].jsonl "$logs"/p
     count=$((count + 1))
     bytes=$((bytes + size))
 done
+# every check passed: deleting starts here
+waa_clear_latch
 if [ "$count" = 0 ]; then
     echo 'prune=nothing_to_delete'
     exit 0

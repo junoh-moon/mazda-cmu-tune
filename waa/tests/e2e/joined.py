@@ -453,8 +453,14 @@ def activation(r, phone, mark, dm, connected, attempt_ms):
     calls = lambda: len(re.findall(r"AAPA_BTPairingResult_svc: called", r.text("blm")[mark:]))
     daemon = lambda: r.logs_only()[dm:]
     st = r.state()
-    require(st.get("state") == "active" and st.get("activated") == "0" and st.get("pairreq") == "0",
-            f"before the pairing step: {st}")
+    # A phone that skips the initial request (GAL 1.6, bonded) may meet a session the daemon already
+    # activated: codex D23 sends right after the BLM's StartBtConnection once Handsfree qualified, which can
+    # precede this reading when video came late. Everything is then proven from the logs below (one result
+    # at the BLM, the daemon's sent row after a Handsfree query, the stock order). A phone that sends the
+    # request must find the session unactivated; pairreq=1 is never allowed here.
+    skips_initial = not getattr(phone, "pairing_seen", False) and gateprofile.phone_skips_pairing()
+    require(st.get("state") == "active" and st.get("pairreq") == "0" and
+            (st.get("activated") == "0" or skips_initial), f"before the pairing step: {st}")
     if phone.bt_pairing_request(9, chain.PHONE_MAC):
         r.wait("blm", "RequestBTPairing: Requesting BTPairing", 10, mark)
         r.wait_state(lambda s: s.get("pairreq") == "1", "pairreq=1", 5)
@@ -518,8 +524,16 @@ def activation(r, phone, mark, dm, connected, attempt_ms):
     if plan in (None, "daemon-pause"):  # the first eligible check sends (btstart already set)
         require(not skips and FIRST_CHECK_MS <= sent_ms <= FIRST_CHECK_MS + SLACK_MS,
                 f"fallback at CONNECTED+{sent_ms} ms (first check +{FIRST_CHECK_MS} ms), skips {skips}")
-    elif plan == "late-video":  # the daemon waits for btstart (skips allowed), then sends at a recheck
-        require(sent_ms < ACTIVATION_DEADLINE_MS, f"late video: sent at CONNECTED+{sent_ms} ms, skips {skips}")
+    elif plan == "late-video":  # the daemon waits for btstart (skips allowed), then sends promptly on that edge
+        log = "".join((r.rig.tmp / "waa" / f).read_text(errors="replace") for f in ("log.1", "log")
+                      if (r.rig.tmp / "waa" / f).is_file())
+        owned = [int(t) for t in re.findall(r"^\d+ ev @(\d+) bt-signal a=0x2 b=0x1\b", log, re.M)
+                 if int(t) >= (connected & 0xffffffff) + FIRST_CHECK_MS]
+        lag = (sent_at & 0xffffffff) - owned[0] if owned else None
+        require(sent_ms < ACTIVATION_DEADLINE_MS and lag is not None and 0 <= lag <= SLACK_MS,
+                f"late video: sent at CONNECTED+{sent_ms} ms, {lag} ms after the owned StartBtConnection "
+                f"(codex D23: promptly on that edge), skips {skips}")
+        print(f"LATE VIDEO fallback {lag} ms after the BLM's StartBtConnection (CONNECTED+{sent_ms} ms)", flush=True)
     else:  # late: at least one not-connected skip, then a one-second recheck sends
         first_skip = int(skips[0][3]) if skips else -1
         require(skips and all(m[2] == "not-connected" for m in skips) and

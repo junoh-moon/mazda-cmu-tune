@@ -114,12 +114,18 @@ int nms_radio_idle(void)
     return idle;
 }
 
+/* What BCA last showed: the Handsfree tuple and the service-16 rows. */
+static dbus_int32_t last[4];
+static int handsfree_seen;
+static unsigned rows16;
+static long last16 = -1;
+
 /* Keep the readiness sample, activation queries and signals on one baseline. */
 void bca_handsfree_row(const dbus_int32_t v[4], int query, int baseline)
 {
-    static dbus_int32_t last[4];
     if (!baseline && !memcmp(last, v, sizeof last))
         return;
+    handsfree_seen = 1;
     memcpy(last, v, sizeof last);
     if (v[0] == 1)
         note("bca service=1 status=%u device=%u result=%u source=%s", (unsigned)v[1],
@@ -145,8 +151,27 @@ static void status_row(const dbus_uint32_t v[4], int query)
         memcpy(seen[i].v, v, sizeof seen[i].v);
     note("bca service=%u status=%u device=%u result=%u source=%s", (unsigned)v[0], (unsigned)v[1],
          (unsigned)v[2], (unsigned)v[3], query ? "query" : "signal");
+    if (v[0] == WAA_SERVICE_ID) {
+        rows16++;
+        last16 = v[1];
+    }
     if (query && v[0] == WAA_SERVICE_ID && !v[2] && (v[1] == 0 || v[1] == 6))
         note("bca_idle service=%u status=%u device=0", (unsigned)v[0], (unsigned)v[1]);
+}
+
+/* The no-dial row says what BCA did show (adv5 opus-b (b)): the
+   service-16 rows written, the last one's status, the Handsfree state and
+   device; so "no dial" cannot contradict the rows around it. */
+void bca_seen(char *out, size_t cap)
+{
+    char hf[40] = "unknown", s16[24] = "none";
+    if (handsfree_seen && last[0] == 1)
+        snprintf(hf, sizeof hf, "%u/%u", (unsigned)last[1], (unsigned)last[2]);
+    else if (handsfree_seen)
+        snprintf(hf, sizeof hf, "%s", last[0] < 0 ? "query-failed" : "service-absent");
+    if (last16 >= 0)
+        snprintf(s16, sizeof s16, "%ld", last16);
+    snprintf(out, cap, "bca16_rows=%u last16=%s handsfree=%s", rows16, s16, hf);
 }
 
 /* The validated signature fixes the iterator types, including the terminalPath struct. */

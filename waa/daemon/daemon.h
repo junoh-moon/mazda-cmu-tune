@@ -81,6 +81,7 @@ int bca_owner(DBusConnection *c, char owner[256]);
 void bca_subscribe(DBusConnection *c);
 void activation_handsfree_signal(const dbus_int32_t fields[4]);
 void bca_handsfree_row(const dbus_int32_t v[4], int query, int baseline);
+void bca_seen(char *out, size_t cap);
 int nms_radio_idle(void);
 
 int ap_start(void);

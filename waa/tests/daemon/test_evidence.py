@@ -144,12 +144,29 @@ class Evidence(test_daemon.Trial):
         self.start()
         self.logged("no_dial_archives after_ms=", 10)
         self.logged("oem_archives why=no-dial kept=")
+        # adv5 opus-b (b): the row says what BCA showed (no service-16 row).
+        self.assertRegex(self.log(), r" no_dial_archives after_ms=\d+ bca16_rows=0 last16=none handsfree=\d+/\d+\n")
         self.assertEqual(sorted(p.name for p in keep.iterdir()),
                          ["log_0002.tar.gz", "log_0003.tar.gz", "log_0004.tar.gz"])
         self.assertFalse((self.state / "volatile.first").exists())
         self.assertEqual((self.state / "state").read_text().split()[1], "0")  # no failure charged
         time.sleep(2)
         self.assertEqual(self.log().count("no_dial_archives"), 1)
+
+    def test_no_dial_row_carries_the_service_16_rows_it_saw(self):
+        # adv5 opus-b (b): the phone tried (connecting, then failed) but no
+        # dial was accepted: the row must not read as if nothing happened.
+        keep = self.archives()
+        self.env["WAA_NO_DIAL_MS"] = "2500"
+        self.start()
+        self.bca_cmd("signal 16 2 7 0 -")
+        self.logged("bca service=16 status=2 device=7")
+        self.bca_cmd("signal 16 0 7 104 -")
+        self.logged("bca service=16 status=0 device=7")
+        self.logged("no_dial_archives after_ms=", 10)
+        self.assertRegex(self.log(), r" no_dial_archives after_ms=\d+ bca16_rows=2 last16=0 handsfree=\d+/\d+\n")
+        self.logged("oem_archives why=no-dial kept=")
+        self.assertTrue(keep.exists())
 
     def test_a_dial_before_the_timer_keeps_nothing(self):
         keep = self.archives()

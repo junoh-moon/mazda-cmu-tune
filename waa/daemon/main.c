@@ -1593,7 +1593,9 @@ static int run(void)
            OEM segments once, without the failure slot or a charge (adv4 E2). */
         if (no_dial_at && now >= no_dial_at) {
             if (!d.seen) {
-                note("no_dial_archives after_ms=%lld", (long long)(now - no_dial_at + no_dial_ms));
+                char seen[96];
+                bca_seen(seen, sizeof seen);
+                note("no_dial_archives after_ms=%lld %s", (long long)(now - no_dial_at + no_dial_ms), seen);
                 keep_oem_archives("no-dial");
             }
             no_dial_at = 0;

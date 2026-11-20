@@ -152,11 +152,12 @@ static void status_row(const dbus_uint32_t v[4], int query)
     note("bca service=%u status=%u device=%u result=%u source=%s", (unsigned)v[0], (unsigned)v[1],
          (unsigned)v[2], (unsigned)v[3], query ? "query" : "signal");
     if (v[0] == WAA_SERVICE_ID) {
-        tried16 += v[2] || (v[1] != 0 && v[1] != 6); /* not the idle shape */
+        int idle = !v[2] && (v[1] == 0 || v[1] == 6);
+        tried16 += !idle;
         last16 = v[1];
+        if (query && idle)
+            note("bca_idle service=%u status=%u device=0", (unsigned)v[0], (unsigned)v[1]);
     }
-    if (query && v[0] == WAA_SERVICE_ID && !v[2] && (v[1] == 0 || v[1] == 6))
-        note("bca_idle service=%u status=%u device=0", (unsigned)v[0], (unsigned)v[1]);
 }
 
 /* The no-dial row says what BCA did show (adv5 opus-b (b)): the

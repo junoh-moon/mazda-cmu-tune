@@ -90,6 +90,13 @@ int main(int argc, char **argv)
         }
         return 0;
     }
+    if (!strcmp(argv[1], "burst-first")) { /* the credit spent at one instant, then a first failure */
+        for (int i = 0; i < 200; i++)
+            note("rfcomm source=signal device=7 status=0 redial_interval_ms=%d", i);
+        snapshot_first_next();
+        return snapshot_save("fixture-boot", "tcp-timeout", "Mazda-AA-12345678",
+                             "0123456789abcdef0123456789abcdef") != 0;
+    }
     if (!strcmp(argv[1], "filter")) { /* stdin lines -> kept, masked lines on stdout */
         static char line[65536], out[70000];
         while (fgets(line, sizeof line, stdin)) {

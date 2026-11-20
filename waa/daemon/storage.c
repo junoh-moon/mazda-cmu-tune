@@ -124,21 +124,37 @@ done:
     close(dir);
 }
 
-void note(const char *fmt, ...)
+static void vnote(int receipt, const char *fmt, va_list ap)
 {
     char line[384];
     int n = snprintf(line, sizeof line, "%lld ", (long long)wpp_now_ms());
-    va_list ap;
-    va_start(ap, fmt);
     vsnprintf(line + n, sizeof line - (size_t)n - 1, fmt, ap);
-    va_end(ap);
     strcat(line, "\n");
     remember_decision(line, line + n);
-    int admit = admit_row(strlen(line));
+    int admit = receipt ? 1 : admit_row(strlen(line));
     if (admit < 0)
         snprintf(line + n, sizeof line - n, "log_rate_limited detail=volatile.snap\n");
     if (admit)
         append_log(line);
+}
+
+void note(const char *fmt, ...)
+{
+    va_list ap;
+    va_start(ap, fmt);
+    vnote(0, fmt, ap);
+    va_end(ap);
+}
+
+/* The one receipt row of an archive keep, the only record of what was
+   kept: outside the ordinary credit (adv5 codex-b 3). Bounded by its
+   callers, one row per keep; the capacity cap still applies. */
+void note_receipt(const char *fmt, ...)
+{
+    va_list ap;
+    va_start(ap, fmt);
+    vnote(1, fmt, ap);
+    va_end(ap);
 }
 
 int atomic_file(const char *name, const char *data)

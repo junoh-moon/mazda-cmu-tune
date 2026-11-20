@@ -630,7 +630,7 @@ void keep_oem_archives(const char *why)
     unsigned have = 0, seen = 0;
     DIR *d = opendir(dir);
     if (!d) {
-        note("oem_archives why=%s kept=none skipped=none candidates=0 kept_bytes=0 dir=unreadable", why);
+        note_receipt("oem_archives why=%s kept=none skipped=none candidates=0 kept_bytes=0 dir=unreadable", why);
         return;
     }
     struct dirent *e;
@@ -715,7 +715,7 @@ void keep_oem_archives(const char *why)
             *at += (size_t)snprintf(list + *at, sizeof kept - *at, "%s%s:%s", *at ? "," : "", best[i].name,
                                     reason ? reason : size);
     }
-    note("oem_archives why=%s kept=%s skipped=%s candidates=%u kept_bytes=%llu", why, kn ? kept : "none",
+    note_receipt("oem_archives why=%s kept=%s skipped=%s candidates=%u kept_bytes=%llu", why, kn ? kept : "none",
          sk ? skipped : "none", seen, bytes);
 }
 

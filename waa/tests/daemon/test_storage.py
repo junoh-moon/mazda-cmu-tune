@@ -318,6 +318,20 @@ class Storage(unittest.TestCase):
         self.assertIn(" oem_archives why=daemon-gone kept=", (self.root / "daemon.log").read_text())
         self.assertIn(" skipped=none candidates=3 kept_bytes=393216", (self.root / "daemon.log").read_text())
 
+    def test_receipt_row_survives_a_spent_log_credit(self):
+        # adv5 codex-b 3: a burst spends the ordinary credit just before the
+        # first failure; the keep's one receipt row still reaches the log.
+        logs = self.root / "running"
+        logs.mkdir()
+        (logs / "log").write_text("live\n")
+        (logs / "log_0001.tar.gz").write_bytes(b"\x01" * 32000)
+        self.env.update(WAA_OEM_LOG=str(logs / "log"), WAA_KLOG_FILE=str(self.root / "absent"))
+        self.run_fixture("burst-first")
+        text = (self.root / "daemon.log").read_text()
+        self.assertIn("log_rate_limited", text)
+        self.assertEqual(text.count(" oem_archives "), 1, text[-400:])
+        self.assertIn(" oem_archives why=first-failure kept=log_0001.tar.gz:32000 skipped=none", text)
+
     def test_oem_filter_keeps_d2_lines(self):
         # adv3 D2 (claude-b F2): the shapes of adv3/claude-b/work/filter/lines.log.
         keep = [

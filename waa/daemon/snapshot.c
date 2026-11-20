@@ -348,9 +348,14 @@ static int service_number(const char *s)
 }
 
 /* BCA writes few lines worth keeping: the Handsfree and wireless AA
-   connection status, its own display debug rows for them, and pairing. */
+   connection status, its own display debug rows for them, pairing, and its
+   side of the receiver's Bluetooth start: the AAPA handler's callbacks
+   (StartBtConnection, session status) and their state-machine postings
+   (adv5 opus-b E-c1; a function name and an event code, about 6 a session). */
 static int bca_line(const char *s)
 {
+    if (strstr(s, "(bca_aapa_handler.c:") || strstr(s, ")-(BCA_AAPA_"))
+        return 1;
     int service = service_number(s);
     if ((service == 1 || service == 16) &&
         (strstr(s, "ConnectionStatus") || strstr(s, "updateConnectionStatus")))

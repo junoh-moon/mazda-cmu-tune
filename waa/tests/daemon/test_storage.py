@@ -391,6 +391,14 @@ class Storage(unittest.TestCase):
         # BLM's saved-device lists masked (fable-b N2); vehicle-state and
         # touch rows dropped (opus-a E3). Line shapes of the car; values invented.
         keep = [
+            # adv5 opus-b E-c1: BCA's side of the receiver's Bluetooth start.
+            ("00:40:00.500 BCA[2210] Info (bca_aapa_handler.c:80 BCA_StartBtConnection_cb) enter",
+             "BCA_StartBtConnection_cb) enter"),
+            ("00:40:00.510 BCA[2210] Info (bca_aapa_handler.c:60 BCA_AOASessionStatus_cb) enable 1",
+             "BCA_AOASessionStatus_cb) enable 1"),
+            ("00:40:00.520 BCA[2210] Info (bca_state_machine.c:700 bcaEventQueueThread) Posting Event:(41)-"
+             "(BCA_AAPA_START_BT_CONNECTION) to State:(bcaIdleConnectibleState)",
+             "Posting Event:(41)-(BCA_AAPA_START_BT_CONNECTION) to State:(bcaIdleConnectibleState)"),
             ("00:40:01.000 NMS[700] Info (nms_list.c:9 NMS_Dump_Net) Interface Name[wlan0] MAC Address[a2:fc:3:d4:e5:6]",
              "Interface Name[wlan0] MAC Address[xx:xx:xx:xx:xx:xx]"),
             ("00:40:01.100 Generic[800] Info (blm_nms_hsm.cpp:10 stateTran) BlmNmsHSM:::[ STATE TRAN (Disconnected) ]",
@@ -407,6 +415,8 @@ class Storage(unittest.TestCase):
             "00:40:00.020 BLUEGO[1494] Info (bgmgr.c:3 bgmgr_Worker) Link key not valid or pairing not allowed, consider repairing!",
             "00:40:00.030 BLUEGO[1494] Info (a2dp.c:4 A2dpStream) Stream Security set",
             "00:40:00.040 Std[] Info (: ) ERR::SSL::40::certificate is not yet valid",
+            "00:40:00.600 BCA[2210] Info (bca_state_machine.c:701 bcaEventQueueThread) Posting Event:(7)-"
+            "(BCA_HMI_SOME_EVENT) to State:(bcaIdleConnectibleState)",
             "00:40:03.000 Generic[800] Info (aal_mixer.c:5 f) mixer level 3",
             "00:40:03.100 BLM_NMS[600] Info (x.c:1 f) mode wlan0 idle",
             "00:40:03.200 BLM_AAPA[777] Info (VehicleDataManagerDbusVbsBcm.cpp:40 VbsBcmGearPosWk) cb called. gearPos = 3",

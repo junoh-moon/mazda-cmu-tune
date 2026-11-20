@@ -153,6 +153,26 @@ class Evidence(test_daemon.Trial):
         time.sleep(2)
         self.assertEqual(self.log().count("no_dial_archives"), 1)
 
+    def test_no_dial_default_is_two_minutes(self):
+        # adv5 codex-b control 3: the shipping default, no override. Nothing
+        # at AP-ready +119,999 ms, the three files at +120,000 ms.
+        keep = self.archives()
+        self.use_clock(stepped=True)
+        self.start()
+        self.logged("sample=ap-ready")
+        rows = self.log().splitlines()
+        start = int(rows[0].split()[0])
+        ready = int(next(r for r in rows if "sample=ap-ready" in r).split()[0])
+        self.advance((ready - start + 119999) / 1000)
+        time.sleep(0.5)
+        self.assertNotIn("no_dial_archives", self.log())
+        self.assertFalse(keep.exists())
+        self.advance(0.001)
+        self.logged("oem_archives why=no-dial kept=")
+        self.assertRegex(self.log(), r" no_dial_archives after_ms=120000 ")
+        self.assertEqual(sorted(p.name for p in keep.iterdir()),
+                         ["log_0002.tar.gz", "log_0003.tar.gz", "log_0004.tar.gz"])
+
     def test_no_dial_row_carries_the_service_16_rows_it_saw(self):
         # adv5 opus-b (b): the phone tried (connecting, then failed) but no
         # dial was accepted: the row must not read as if nothing happened.
@@ -192,6 +212,9 @@ class Evidence(test_daemon.Trial):
         wait_for(lambda: " oem_archives why=daemon-gone " in self.log(), 20)
         self.assertEqual(sorted(p.name for p in keep.iterdir()),
                          ["log_0002.tar.gz", "log_0003.tar.gz", "log_0004.tar.gz"])
+        # adv5 codex-b control 4: the copies hold the OEM bytes, not just the names.
+        for p in keep.iterdir():
+            self.assertEqual(p.read_bytes(), (self.root / "running" / p.name).read_bytes(), p.name)
 
 
 if __name__ == "__main__":

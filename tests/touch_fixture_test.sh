@@ -795,9 +795,9 @@ cat > "$G/mx5dr-guard" <<EOF
 [ ! -f "$F/gs.fail" ] || exit 2
 [ ! -f "$F/gs.hook" ] || . "$F/gs.hook"
 arm=absent; [ ! -e "$G/waa-consumed" ] || arm=consumed; [ ! -e "$G/waa-arm" ] || arm=pending
-VERIFY=ok PERSIST=enabled INPUTS=ok WSTATE=ok THIS=none ARM=
+VERIFY=ok PERSIST=enabled INPUTS=ok WSTATE=ok THIS=none ARM= PROB=no CONF=no
 [ ! -f "$F/gs" ] || . "$F/gs"
-printf 'status_schema=1\nverify=%s\npersist=%s\nwaa_arm=%s\nwaa_inputs=%s\nwaa_state=%s\nwaa_this_boot=%s\n' "\$VERIFY" "\$PERSIST" "\${ARM:-\$arm}" "\$INPUTS" "\$WSTATE" "\$THIS"
+printf 'status_schema=1\nverify=%s\npersist=%s\nprobation=%s\nconfirmed_this_boot=%s\nwaa_arm=%s\nwaa_inputs=%s\nwaa_state=%s\nwaa_this_boot=%s\n' "\$VERIFY" "\$PERSIST" "\$PROB" "\$CONF" "\${ARM:-\$arm}" "\$INPUTS" "\$WSTATE" "\$THIS"
 EOF
 chmod +x "$G/mx5dr-guard"
 waa_stick() {
@@ -891,7 +891,7 @@ touch_run 1 0
 check 'first screen: MORE | WIRELESS AA | SAVE LOGS, the usual rows' 'screen 1 | grep -q "^--3-button-dialog|CMU TUNE .*Everything is up to date." && grep -q "^--3-button-dialog|MORE|WIRELESS AA|SAVE LOGS|1$" "$F/dpress"'
 check 'off: BACK | REFRESH | TURN ON with the owner text' 'screen 2 | grep -q "Wireless Android Auto is off. Turn it on to use it at the next start. After that one start it turns off by itself." && grep -q "^--3-button-dialog|BACK|REFRESH|TURN ON|0$" "$F/dpress"'
 check 'off: BACK returns to the first screen, nothing turned on' 'screen 3 | grep -q "Everything is up to date" && [ ! -f "$F/waa.calls" ]'
-check 'off: one log line with the fields' 'wlog "^wireless: boot=01234567 fw=ok prep=yes:ok product=ok guard=ok verify=ok persist=enabled arm=absent .* -> ready normal normal"'
+check 'off: one log line with the fields' 'wlog "^wireless: boot=01234567 fw=ok prep=yes:ok product=ok guard=ok verify=ok persist=enabled probation=no arm=absent .* -> ready normal normal"'
 wreset; waa_stick; prepared; touch_run 1 1 0
 check 'REFRESH reads again, nothing asked' '[ "$(grep -c "^wireless: boot=" "$LOG_U")" -ge 3 ] && [ ! -f "$F/waa.calls" ]'
 
@@ -1027,6 +1027,11 @@ wreset; waa_stick; prepared no no_space; touch_run 1 0
 check 'cannot be turned on: not enough space' 'screen 2 | grep -q "turned on: not enough space on the CMU."'
 wreset; waa_stick; prepared; rm -f "$MX/bt-off"; touch_run 1 0
 check 'cannot be turned on: the phone motion option' 'screen 2 | grep -q "turned on: the phone motion option is on."'
+# adv3 fix A1: the product's probation (the start after an install not yet confirmed)
+wreset; waa_stick; prepared; echo 'PROB=yes' > "$F/gs"; touch_run 1 0
+check 'cannot be turned on yet: AA DR was just installed (probation); no TURN ON' 'screen 2 | grep -q "^--confirm|Wireless Android Auto can.t be turned on yet: AA DR was just installed. Restart the car, wait 2 minutes, then try again." && grep -q "^--confirm|BACK|REFRESH|" "$F/dpress" && ! grep -q "TURN ON" "$F/dpress" && wlog "probation=yes"'
+wreset; waa_stick; prepared; printf 'PROB=yes\nCONF=yes\n' > "$F/gs"; touch_run 1 0
+check 'probation with this start confirmed: off, TURN ON offered' 'screen 2 | grep -q "Wireless Android Auto is off." && grep -q "^--3-button-dialog|BACK|REFRESH|TURN ON|0$" "$F/dpress"'
 wreset; waa_stick; prepared; echo 'VERIFY=bad' > "$F/gs"; touch_run 1 0
 check 'cannot be turned on: AA DR is not running, with its remedy' 'screen 2 | grep -q "turned on: AA DR is not running. Fix it with MORE, TOOLS, REINSTALL."'
 # an unfinished install (pending marker or abandoned lock) ends at the cannot-install screen: TURN ON

@@ -233,7 +233,7 @@ const size_t STATE_KEYS=sizeof(state_keys)/sizeof(state_keys[0]);
 bool number(const std::string&s,unsigned&n){if(s.empty()||s.size()>6||(s.size()>1&&s[0]=='0'))return false;n=0;for(size_t i=0;i<s.size();i++){if(s[i]<'0'||s[i]>'9')return false;n=n*10+unsigned(s[i]-'0');}return true;}
 bool hex64(const std::string&s){if(s.size()!=64)return false;for(size_t i=0;i<64;i++)if(!((s[i]>='0'&&s[i]<='9')||(s[i]>='a'&&s[i]<='f')))return false;return true;}
 bool one_of(const std::string&s,const char*const*set){for(;*set;set++)if(s==*set)return true;return false;}
-const char*const previous_values[]={"none","confirmed","healthy","unconfirmed","failed_reset","failed_bootloop",0};
+const char*const previous_values[]={"none","confirmed","healthy","unconfirmed","failed_reset","failed_bootloop","failed_wireless",0};
 const char*const healthy_values[]={"none","yes","no",0};
 const char*const tripped_values[]={"no","probation","reset_reports","reset_reports_repeated","unconfirmed","boot_loop","runtime_disabled",0};
 // The exact path shape the autostart block accepts, under the fixture prefix.
@@ -358,9 +358,19 @@ bool report_fingerprint(std::string&out){
 //   U unconfirmed: neither a new report nor a confirmation (never trips).
 // Only a confirmed attempt resets the consecutive counters and ends probation;
 // probation trips only on an unconfirmed failed attempt (R or B), not on U.
-void evaluate(State&s,const std::string&reports){
+// A reset in a wireless boot (adv3 fix A2, GUARD_ACCOUNTING.md) is the new
+// part's: recorded as failed_wireless with mark U, no product counter moves,
+// probation is neither ended nor failed; the caller latches the wireless fence.
+void evaluate(State&s,const std::string&reports,bool wireless_boot=false){
  if(s.attempt_boot=="none"){s.previous="none";s.healthy_previous="none";return;}
  bool reset=s.attempt_reports!=reports;
+ if(reset&&wireless_boot){
+  s.healthy_previous=healthy_marker(s.attempt_boot)?"yes":"no";
+  s.previous="failed_wireless";
+  s.recent=(s.recent=="-"?std::string():s.recent)+'U';
+  if(s.recent.size()>RECENT_WINDOW)s.recent.erase(0,s.recent.size()-RECENT_WINDOW);
+  return;
+ }
  bool confirmed=s.confirmed_boot==s.attempt_boot;
  bool healthy=healthy_marker(s.attempt_boot);
  s.healthy_previous=healthy?"yes":"no";
@@ -589,6 +599,24 @@ std::string waa_state_check(bool*stop=0){
  close(fd);
  return no;
 }
+// The wireless fence after a reset in a wireless boot (adv3 fix A2): the
+// daemon's own latch file, written the same way (temp, rename, fsync) only
+// when absent, in the existing 0700 directory. Best effort.
+bool waa_latch_reset(const std::string&boot){
+ std::string storage;if(!persist_storage(storage))return false;
+ int fd=open((storage+"/waa").c_str(),O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC);if(fd<0)return false;
+ struct stat st;bool ok=!fstat(fd,&st)&&st.st_uid==expected_owner()&&(st.st_mode&0777)==0700;
+ if(ok&&!fstatat(fd,"disable-next-start",&st,AT_SYMLINK_NOFOLLOW)){close(fd);return true;}
+ ok=ok&&errno==ENOENT;
+ const std::string text="reason=reset-in-wireless-boot boot="+boot+"\n";
+ unlinkat(fd,".guard-latch",0);
+ int f=ok?openat(fd,".guard-latch",O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW|O_CLOEXEC,0600):-1;
+ ok=f>=0&&write_all(f,text)&&fsync(f)==0;
+ if(f>=0)close(f);
+ ok=ok&&renameat(fd,".guard-latch",fd,"disable-next-start")==0&&fsync(fd)==0;
+ if(!ok)unlinkat(fd,".guard-latch",0);
+ close(fd);return ok;
+}
 // guard/waa-last: what this boot did with an authorization. A launcher may
 // start the daemon only for committed=yes of the current boot, and only while
 // the SM runs with the named trial (a later commit failure leaves it unused).
@@ -816,7 +844,12 @@ int select_persistent(unsigned index,const std::string&expected){
  if(s.tripped!="no")DECLINE("tripped:"+s.tripped);
  if(!report_fingerprint(reports))DECLINE("reports_unreadable");
  const std::string judged_boot=s.attempt_boot;
- evaluate(s,reports);
+ // Was the boot being judged a wireless one? Its consumed authorization's
+ // record (no new waa-arm can exist yet, so waa-last is still that boot's).
+ bool wireless_boot=false;
+ {std::string w,b,c,r,t;wireless_boot=judged_boot!="none"&&owned_read("waa-last",w)&&waa_parse_last(w,b,c,r,t)&&b==judged_boot&&c=="yes";}
+ evaluate(s,reports,wireless_boot);
+ if(s.previous=="failed_wireless"){waa_imu_veto=true;waa_latch_reset(judged_boot);}
  // A reset after a boot that started bds with our configuration stops using
  // it until menu 1, whatever else the product decides (best effort record;
  // a lost record is re-derived only by the collector's checks).
@@ -920,6 +953,14 @@ bool waa_retire_stop(){
  ok=ok&&fstatat(fd,"daemon.stop",&st,AT_SYMLINK_NOFOLLOW)&&errno==ENOENT;
  close(fd);return ok;
 }
+// adv3 fix A1: product probation not yet passed. A wireless boot is not a
+// probation boot: it waits until the boot after menu 1 is confirmed (this
+// boot's own confirmation counts; evaluate() clears probation only later).
+bool waa_probation(const std::string&boot){
+ std::string raw;State s;
+ if(!owned_read("persist-state",raw)||!parse_state(raw,s))return true;
+ return s.probation=="yes"&&!(s.attempt_boot==boot&&s.confirmed_boot==boot);
+}
 // True when this boot already selected the wireless candidate.
 bool waa_active_this_boot(const std::string&boot){
  std::string w,b,c,r,t;return owned_read("waa-last",w)&&waa_parse_last(w,b,c,r,t)&&b==boot&&c=="yes";
@@ -944,6 +985,8 @@ int waa_arm(const std::string&expected,bool fresh){
  else if(!absent("bt-fail")||logs_entry_present("bt-fail"))no="imu_failed";
  else if(!(no=waa_state_check(&stop)).empty()){}
  else{bt_strip(tmpl);no=waa_inputs(tmpl,0,candidate,&a);}
+ // Temporary, so after every lasting reason (adv3 fix A1).
+ if(no.empty()&&waa_probation(id.substr(0,36)))no="probation";
  if(no.empty()&&stop&&!waa_retire_stop())no="daemon_stop";
  if(!no.empty()){printf("waa_arm=%s\n",no.c_str());fflush(stdout);return 2;}
  a.boot=id.substr(0,36);

@@ -323,8 +323,10 @@ exit "$rc"
                 change()
                 self.run_launch()
                 self.assertFalse((self.r.root / 'tmp/launched').exists())
-                if name in ('missing', 'boot'):
-                    # No decision of this boot: an ordinary boot, nothing written.
+                if name in ('missing', 'boot', 'negative'):
+                    # No decision of this boot, or a declined one (committed=no:
+                    # this boot ran the canonical configuration, adv3 fix A3):
+                    # an ordinary boot, nothing written.
                     self.assertFalse((self.state / 'launch.log').exists(), name)
                     self.assertFalse((self.guard / 'waa-launch-refusal').exists(), name)
                     continue
@@ -376,16 +378,26 @@ exit "$rc"
         self.assertNotEqual(self.run_launch(), 0)
         self.assertIn('not started: launch_lock', (self.state / 'launch.log').read_text())
 
-    def test_negative_guard_reason_and_rotation(self):
+    def test_declined_receipt_and_refusal_rotation(self):
+        # A declined authorization (committed=no) records nothing: the boot ran
+        # the canonical configuration (adv3 opus-a R2, fix A3).
         self.receipt.write_text(f'mx5dr-waa-v1\nboot_id={BOOT}\nrequested=yes\ncommitted=no\n'
                                 'reason=inputs_timeout\ntrial=none\n')
         full_log = b'x\n' * 2048
         (self.state / 'launch.log').write_bytes(full_log)
         (self.state / 'launch.log').chmod(0o600)
+        self.assertEqual(self.run_launch(), 0)
+        self.assertEqual((self.state / 'launch.log').read_bytes(), full_log)
+        self.assertFalse((self.state / 'launch.log.1').exists())
+        # A real refusal of a selected boot still rotates the full log.
+        self.setUp()
+        (self.state / 'launch.log').write_bytes(full_log)
+        (self.state / 'launch.log').chmod(0o600)
+        (self.state / 'daemon.stop').touch()
         self.assertNotEqual(self.run_launch(), 0)
         self.assertEqual((self.state / 'launch.log.1').read_bytes(), full_log)
         self.assertEqual((self.state / 'launch.log').read_text(),
-                         'wireless configuration selected but the daemon was not started: guard_inputs_timeout\n')
+                         'wireless configuration selected but the daemon was not started: daemon.stop\n')
 
 
 if __name__ == '__main__':

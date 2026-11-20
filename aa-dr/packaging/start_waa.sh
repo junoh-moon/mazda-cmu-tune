@@ -7,11 +7,17 @@ fi
 shift
 # On the CMU an ordinary boot needs only ash builtins, before even loading
 # common.sh. Fixtures resolve their private copy of the mount links first.
+# A receipt of this boot that says the authorization was declined
+# (committed=no) means this boot runs the canonical configuration: nothing
+# was selected, so nothing is refused or recorded here (adv3 opus-a R2). The
+# guard's waa-last keeps its reason.
 current_receipt() {
     [ -f "$1" ] && [ ! -L "$1" ] || return 1
     IFS= read -r boot < "$2" || return 1
-    { IFS= read -r header && IFS= read -r receipt_boot; } < "$1" || return 1
-    [ "$receipt_boot" = "boot_id=$boot" ]
+    committed=
+    { IFS= read -r header && IFS= read -r receipt_boot &&
+      { IFS= read -r requested; IFS= read -r committed; :; }; } < "$1" || return 1
+    [ "$receipt_boot" = "boot_id=$boot" ] && [ "$committed" != committed=no ]
 }
 if [ -z "${MX5DR_FIXTURE_ROOT:-}" ]; then
     current_receipt /data_persist/mx5-aa-dr/guard/waa-last /proc/sys/kernel/random/boot_id || exit 0

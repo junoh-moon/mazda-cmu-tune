@@ -429,9 +429,19 @@ class WithGuard(unittest.TestCase):
         return subprocess.run([str(self.guard)] + list(args), env=dict(os.environ, MX5DR_GUARD_ROOT=str(self.root)),
                               capture_output=True, text=True)
 
-    def menu1(self):
+    def menu1(self, probation=False):
         self.i.install()
         self.assertEqual(self.guard_call('enable').returncode, 0)
+        if not probation:
+            self.pass_probation()
+
+    def pass_probation(self):
+        # The product's first boot after menu 1 was confirmed: waa-arm refuses
+        # in probation (adv3 fix A1), so wireless tests start after it.
+        state = self.base / 'guard/persist-state'
+        text = state.read_text()
+        self.assertIn('\nprobation=yes\n', text)
+        state.write_text(text.replace('\nprobation=yes\n', '\nprobation=no\n'))
 
     def boot(self, n):
         (self.root / 'proc/sys/kernel/random/boot_id').write_text('%08x-1234-4234-8234-0123456789ab\n' % (0x30000000 + n))

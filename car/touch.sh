@@ -1008,6 +1008,9 @@ waa_read() {
     if [ -f "$g" ] && [ ! -L "$g" ] && [ -x "$g" ] && W_STATUS=$(MX5DR_GUARD_ROOT=$ROOT "$g" status 2>/dev/null) &&
        [ "$(waa_field status_schema)" = 1 ]; then W_G=ok; fi
     W_VERIFY=$(waa_field verify); W_PERSIST=$(waa_field persist); W_ARM=$(waa_field waa_arm)
+    # the product's probation: wireless waits for the first confirmed start after an install
+    W_PROB=no
+    [ "$(waa_field probation)" != yes ] || [ "$(waa_field confirmed_this_boot)" = yes ] || W_PROB=yes
     W_INPUTS=$(waa_field waa_inputs); W_STATE=$(waa_field waa_state); W_THIS=$(waa_field waa_this_boot)
     W_IMU=on; there "$MX5/bt-off" && W_IMU=off
     W_PRODUCT=ok
@@ -1069,6 +1072,7 @@ waa_read() {
             if [ -z "$WR" ]; then
                 if [ "$W_VERIFY" != ok ] || [ "$W_PERSIST" != enabled ]; then WR=aadr
                 elif [ "$W_INPUTS" != ok ]; then WR=files
+                elif [ "$W_PROB" = yes ]; then WR=probation
                 elif [ "$W_STATE" = state_missing ]; then WR=reinstall
                 elif [ "$W_IMU" = on ]; then WR=imu
                 else WS=ready; fi
@@ -1076,7 +1080,7 @@ waa_read() {
         *) WS=this;;
         esac
     fi
-    log_line "wireless: boot=$(echo "$W_B1" | cut -c1-8) fw=$W_FW prep=$W_PREP product=$W_PRODUCT guard=$W_G verify=$W_VERIFY persist=$W_PERSIST arm=$W_ARM inputs=$W_INPUTS state=$W_STATE this=$W_THIS imu=$W_IMU lock=$W_LOCK daemon=${W_DREC:-none} alive=$W_DAEMON exit=$W_EXIT startup=${W_START:-none} once=$W_ONCE receipt=$W_RECEIPT up=$W_UP stick=$(waa_on_stick && echo wireless || echo base) -> $WS $WT $WN ${WR:-}"
+    log_line "wireless: boot=$(echo "$W_B1" | cut -c1-8) fw=$W_FW prep=$W_PREP product=$W_PRODUCT guard=$W_G verify=$W_VERIFY persist=$W_PERSIST probation=$W_PROB arm=$W_ARM inputs=$W_INPUTS state=$W_STATE this=$W_THIS imu=$W_IMU lock=$W_LOCK daemon=${W_DREC:-none} alive=$W_DAEMON exit=$W_EXIT startup=${W_START:-none} once=$W_ONCE receipt=$W_RECEIPT up=$W_UP stick=$(waa_on_stick && echo wireless || echo base) -> $WS $WT $WN ${WR:-}"
     [ ! -f "$WAA_DIR/launch.log" ] || log_line "wireless: launch.log $(tail -n 1 "$WAA_DIR/launch.log" 2>/dev/null | cut -c1-160)"
     [ ! -f "$WG/waa-launch-refusal" ] || log_line "wireless: refusal $(head -n 1 "$WG/waa-launch-refusal" 2>/dev/null | cut -c1-160)"
     [ ! -f "$ROOT/tmp/waa/state" ] || log_line "wireless: receiver $(head -n 3 "$ROOT/tmp/waa/state" 2>/dev/null | tr '\n' ' ' | cut -c1-300)"
@@ -1168,7 +1172,8 @@ waa_status_text() {
                 *:no_payload) r='this USB stick has no\nwireless parts.';;
                 *) r='it is not prepared.\nUse MORE, TOOLS, REINSTALL.';;
             esac
-            W_TEXT="Wireless Android Auto can't be\nturned on: $r";;
+            W_TEXT="Wireless Android Auto can't be\nturned on: $r"
+            [ "$WR" != probation ] || W_TEXT='Wireless Android Auto can'"'"'t be\nturned on yet: AA DR was just\ninstalled. Restart the car, wait\n2 minutes, then try again.';;
     esac
 }
 waa_withdraw() { show_progress 'Turning wireless Android Auto off...'; waa_call --cancel; }
@@ -1196,6 +1201,7 @@ waa_turn_on() {
                 imu_on) r='the phone motion option is on';;
                 previous_grant) r='used already, try again';;
                 waa_bt_fail|waa_disabled) r='a problem last time';;
+                probation) r='AA DR was just installed';;
                 arm_unconfirmed) r='no clear answer';;
                 *) r='a check did not pass';;
             esac

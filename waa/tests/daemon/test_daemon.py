@@ -1712,12 +1712,15 @@ class Trial(unittest.TestCase):
         (self.root / "lib.sh").symlink_to(script.with_name("lib.sh"))
         self.env["WAA_AP"] = str(wrapper)
 
-    def test_daemon_loss_releases_real_ap(self):
+    def adopt_daemon_children(self):
         libc = ctypes.CDLL(None, use_errno=True)
         prior = ctypes.c_int()
         self.assertEqual(libc.prctl(37, ctypes.byref(prior), 0, 0, 0), 0)
         self.assertEqual(libc.prctl(36, 1, 0, 0, 0), 0)
         self.addCleanup(libc.prctl, 36, prior.value, 0, 0, 0)
+
+    def test_daemon_loss_releases_real_ap(self):
+        self.adopt_daemon_children()
         self.prepare_guard()
         (self.root / "guard-error").unlink()
         self.start(bus=False, ready=False)
@@ -1735,6 +1738,80 @@ class Trial(unittest.TestCase):
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                            timeout=30, check=True)
             wait_for(lambda: os.waitpid(supervisor, os.WNOHANG)[0] == supervisor, 5)
+
+    def check_guard_during_ap_stop(self, trigger, kill=False):
+        self.prepare_guard()
+        (self.root / "guard-error").unlink()
+        archive = self.root / "log_0001.tar.gz"
+        archive.write_bytes(b"before shutdown")
+        keep = self.root / "incident"
+        keep.mkdir(mode=0o700)
+        self.env.update(WAA_OEM_LOG=str(self.root / "log"), WAA_OEM_KEEP=str(keep))
+        if kill:
+            self.adopt_daemon_children()
+            # Inject the death inside the real down command after it found the
+            # occupied session lock. No race against the guard's 300 ms wait.
+            script = Path(self.env["WAA_AP"])
+            stop = 'touch "$s/stop" || die'
+            source = script.read_text()
+            self.assertEqual(source.count(stop), 1)
+            inject = ('echo "$PPID" > "$s/cleanup.pid"\n'
+                      '        kill -KILL "$(cat "$s/victim.pid")"\n        ')
+            script.write_text(source.replace(stop, inject + stop))
+        self.start(bus=False, ready=False)
+        self.logged("stations=0 change=baseline", 25)
+        self.logged("sample=ap-ready", 10)
+        supervisor = int((self.ap / "ready").read_text().split()[1])
+        self.assertFalse(list(keep.iterdir()))
+        if kill:
+            (self.ap / "victim.pid").write_text(str(self.daemon.pid))
+        if trigger == "ready-loss":
+            (self.ap / "ready").unlink()
+            self.shim.save()
+        elif trigger == "pin-failed":
+            self.shim.pin = "failed"
+            self.shim.save()
+        else:
+            (self.state / "daemon.stop").touch()
+
+        if kill:
+            self.assertEqual(self.daemon.wait(20), -signal.SIGKILL)
+            cleanup = int((self.ap / "cleanup.pid").read_text())
+            for child in (supervisor, cleanup):
+                wait_for(lambda: os.waitpid(child, os.WNOHANG)[0] == child, 30)
+        elif trigger == "save":
+            self.assertEqual(self.daemon.wait(30), 0)
+            self.logged("exit reason=stop-marker")
+        else:
+            self.logged("ap-unavailable offers=suspended")
+            wait_for(lambda: not (self.ap / "request").exists(), 30)
+            self.assertIsNone(self.daemon.poll())
+            self.stop_daemon()
+
+        self.assertFalse((self.ap / "request").exists())
+        self.assertFalse((self.root / "address").exists())
+        self.assertFalse((self.root / "rules").read_text().strip())
+        self.assertEqual(self.log().count("oem_archives why=first-failure "), int(trigger == "pin-failed"))
+        self.assertEqual((self.state / "daemon.died").exists(), kill)
+        self.assertEqual(self.log().count("oem_archives why=daemon-gone "), int(kill))
+        if trigger == "pin-failed":
+            self.assertIn(f"why=first-failure kept={archive.name}:", self.log())
+            if kill:
+                self.assertIn(f"why=daemon-gone kept=none skipped={archive.name}:kept-earlier", self.log())
+        if kill or trigger == "pin-failed":
+            self.assertEqual((keep / archive.name).read_bytes(), archive.read_bytes())
+
+    def test_death_during_ap_stop_empty_incident(self):
+        self.check_guard_during_ap_stop("ready-loss", kill=True)
+
+    def test_death_during_ap_stop_after_first_failure(self):
+        self.check_guard_during_ap_stop("pin-failed", kill=True)
+
+    def test_guard_orderly_ap_stop(self):
+        self.check_guard_during_ap_stop("pin-failed")
+
+    def test_guard_save_logs_stop(self):
+        self.check_guard_during_ap_stop("save")
 
     def test_stock_radio_owner_releases_held_dial(self):
         self.use_clock()

@@ -1475,8 +1475,13 @@ static int run(void)
                    lock. Journal cleanup must finish before either retry or exit. */
                 worker_started = 0;
                 d.recovery = fork();
-                if (!d.recovery)
+                if (!d.recovery) {
+                    /* Only the coordinator owns the guard's pipe reader. */
+                    int reader = ap_log_fd();
+                    if (reader >= 0)
+                        close(reader);
                     _exit(ap_release_journal() ? 1 : 0);
+                }
                 if (d.recovery < 0) {
                     d.recovery = 0;
                     d.fatal = 1;

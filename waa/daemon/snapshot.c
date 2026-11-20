@@ -454,7 +454,7 @@ static int oem_line(const char *s)
     /* Decide the zone before any content check (most of a segment is other
        zones; this keeps the scan cheap). The set holds every tag's first letter. */
     const char *zone = strchr(s, ' ');
-    if (!zone || !strchr(" hukBASMNG", zone[1]))
+    if (!zone || !strchr("hukBASMNG", zone[1]))
         return 0;
     for (const struct zone *z = zones; z < zones + sizeof zones / sizeof *zones; z++) {
         if (strncmp(zone + 1, z->tag, strlen(z->tag)))

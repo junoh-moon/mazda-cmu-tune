@@ -10,7 +10,9 @@ failed one, never 0; a service missing from BCA's table answers id 0, state 6.
 stdin, one command per line:
   state <svc> <connStatus> <btDeviceId> <status> <path|->   QueryConnectStatus(svc) reply
   signal <svc> <connStatus> <btDeviceId> <status> <path|->  ConnectionStatusResp signal
-stdout: "ready <unique-name>", then "query <svc> @<CLOCK_MONOTONIC ms>" per method call.
+stdout: "ready <unique-name>", then per method call "query <svc> @<CLOCK_MONOTONIC ms> reply=<id>,<state>,<device>,
+<result>" (the exact fields returned, so a gate can judge the answer independently of the caller's own log), and
+per `state` command "state <svc> @<ms> <connStatus> <device> <status>" once the new row is in force.
 Usage: /usr/bin/python3 bca_fixture.py <bus-address>"""
 import os
 import sys
@@ -35,12 +37,14 @@ def path_bytes(path):
 class Bca(dbus.service.Object):
     @dbus.service.method(BCA, in_signature="u", out_signature="(iiii(ay))")
     def QueryConnectStatus(self, svc):
-        print(f"query {int(svc)} @{time.monotonic_ns() // 1000000}", flush=True)
+        at = time.monotonic_ns() // 1000000
         if int(svc) not in replies:
-            return (dbus.Int32(0), dbus.Int32(6), dbus.Int32(0), dbus.Int32(0), (path_bytes(""),))
-        cs, dev, st, path = replies[int(svc)]
-        cs = 3 if cs == 3 else 6
-        return (dbus.Int32(svc), dbus.Int32(cs), dbus.Int32(dev), dbus.Int32(st), (path_bytes(path),))
+            row = (0, 6, 0, 0, "")
+        else:
+            cs, dev, st, path = replies[int(svc)]
+            row = (int(svc), 3 if cs == 3 else 6, dev, st, path)
+        print(f"query {int(svc)} @{at} reply={row[0]},{row[1]},{row[2]},{row[3]}", flush=True)
+        return (dbus.Int32(row[0]), dbus.Int32(row[1]), dbus.Int32(row[2]), dbus.Int32(row[3]), (path_bytes(row[4]),))
 
     @dbus.service.signal(BCA, signature="uuuu(ay)")
     def ConnectionStatusResp(self, svc, cs, dev, st, path):
@@ -52,6 +56,7 @@ def command(line):
     path = "" if path == "-" else path
     if op == "state":
         replies[int(svc)] = (int(cs), int(dev), int(st), path)
+        print(f"state {int(svc)} @{time.monotonic_ns() // 1000000} {cs} {dev} {st}", flush=True)
     elif op == "signal":
         obj.ConnectionStatusResp(dbus.UInt32(int(svc)), dbus.UInt32(int(cs)), dbus.UInt32(int(dev)),
                                  dbus.UInt32(int(st)), (path_bytes(path),))

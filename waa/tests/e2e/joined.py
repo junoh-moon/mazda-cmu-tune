@@ -100,13 +100,17 @@ class Trial(chain.Run):
         self.bca = self.launch(["/usr/bin/python3", HERE / "bca_fixture.py", self.hmi_bus], stdin=subprocess.PIPE,
                                stdout=subprocess.PIPE, text=True)
         require(self.bca.stdout.readline().startswith("ready "), "BCA name acquisition")
-        self.bca_queries = []  # (svc, CLOCK_MONOTONIC ms)
+        self.bca_queries = []  # (svc, CLOCK_MONOTONIC ms, (id, state, device, result) as the stand-in replied)
+        self.bca_states = []   # (svc, ms, connStatus, device, status) once the stand-in's row is in force
 
         def bca_reader():
             for line in self.bca.stdout:
-                m = re.match(r"query (\d+) @(\d+)", line)
+                m = re.match(r"query (\d+) @(\d+) reply=(-?\d+),(-?\d+),(-?\d+),(-?\d+)", line)
                 if m:
-                    self.bca_queries.append((int(m.group(1)), int(m.group(2))))
+                    self.bca_queries.append((int(m[1]), int(m[2]), tuple(int(m[i]) for i in range(3, 7))))
+                m = re.match(r"state (\d+) @(\d+) (-?\d+) (-?\d+) (-?\d+)", line)
+                if m:
+                    self.bca_states.append(tuple(int(m[i]) for i in range(1, 6)))
         threading.Thread(target=bca_reader, daemon=True).start()
         # BCA's table as on the car: the phone's Handsfree link (stock profile 1) is connected with the
         # offered device 7 and BDS's status 100; the AA serial service (16) is configured, not connected
@@ -518,9 +522,22 @@ def activation(r, phone, mark, dm, connected, attempt_ms):
     fb = sent[0]
     sent_at, sent_ms = int(fb[0]), int(fb[3])
     skips = [m for m in rows(fallback_rx) if m[1] == "skipped"]
-    hf = [t for svc, t in r.bca_queries if svc == 1 and connected + FIRST_CHECK_MS <= t <= sent_at]
-    require(fb[4:] == ("1", "3", "7", "100") and len(sent) == 1 and hf,
-            f"fallback row {fb}, {len(sent)} sent rows, Handsfree queries {r.bca_queries}")
+    # adv5 codex-a: the deciding Handsfree answer is judged from the BCA stand-in's own record, not the
+    # daemon's row: the last service-1 query before the send, after the last skip and after the BLM's owned
+    # StartBtConnection, must have been answered (service 1, connected 3, the offered device 7, BDS 100).
+    last_skip = max((int(m[0]) for m in skips), default=0)
+    log = "".join((r.rig.tmp / "waa" / f).read_text(errors="replace") for f in ("log.1", "log")
+                  if (r.rig.tmp / "waa" / f).is_file())
+    owned = [int(t) for t in re.findall(r"^\d+ ev @(\d+) bt-signal a=0x2 b=0x1\b", log, re.M)
+             if int(t) >= attempt_ms & 0xffffffff]
+    floor = max(connected + FIRST_CHECK_MS, last_skip)
+    deciding = [(t, reply) for svc, t, reply in r.bca_queries
+                if svc == 1 and floor <= t <= sent_at and owned and (t & 0xffffffff) >= owned[0]]
+    hf = [t for t, _ in deciding]
+    require(len(sent) == 1 and deciding and deciding[-1][1] == (1, 3, 7, 100) and fb[4:] == ("1", "3", "7", "100"),
+            f"fallback without an independently observed qualifying Handsfree answer after the last skip and the "
+            f"owned StartBtConnection: deciding {deciding[-1:] if deciding else None}, sent row {fb}, "
+            f"{len(sent)} sent rows, queries {r.bca_queries}")
     if plan in (None, "daemon-pause"):  # the first eligible check sends (btstart already set)
         require(not skips and FIRST_CHECK_MS <= sent_ms <= FIRST_CHECK_MS + SLACK_MS,
                 f"fallback at CONNECTED+{sent_ms} ms (first check +{FIRST_CHECK_MS} ms), skips {skips}")

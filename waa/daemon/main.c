@@ -1272,12 +1272,11 @@ static void minute_sample(const char *transport, int64_t *next, int64_t *until)
         *until = *next;
 }
 
-/* After a definite preflight refusal, use only existing health ticks. Bound
-   observations to the first eligible minute per dial, even if IPC is slow. */
+/* A held dial can outlive the stock owner. Sample only on eligible health ticks. */
 static int stock_retry_ready(int health, int64_t now)
 {
     static unsigned dial;
-    static int64_t until;
+    static int64_t until, next_slow;
     if (!d.ap_released || strcmp(d.record.reason, "ap-stock-owner"))
         return 1;
     if (!health)
@@ -1285,9 +1284,17 @@ static int stock_retry_ready(int health, int64_t now)
     if (dial != d.dial_id) {
         dial = d.dial_id;
         until = now + 60000;
+        next_slow = 0;
         note("ap_retry waiting=stock-owner dial=%u window_ms=60000", dial);
     }
-    if (now >= until || !nms_radio_idle())
+    if (now >= until) {
+        if (now < next_slow)
+            return 0;
+        if (!next_slow)
+            note("ap_retry window_expired dial=%u slow_ms=30000", dial);
+        next_slow = now + 30000;
+    }
+    if (!nms_radio_idle())
         return 0;
     /* Memory or boot markers may still block admission beyond this window.
        ap.sh checks live ownership again when those prerequisites recover. */

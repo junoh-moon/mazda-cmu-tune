@@ -1680,26 +1680,54 @@ class Trial(unittest.TestCase):
         self.assertEqual(self.log().count("ap_start bds="), 2)
 
     def test_stock_radio_observation_window(self):
-        self.use_clock()
+        self.check_stock_owner_release(late=False)
+
+    def test_stock_radio_long_hold(self):
+        self.check_stock_owner_release(late=True)
+
+    def check_stock_owner_release(self, late):
+        self.use_clock(stepped=True)
         self.prepare_guard()
         (self.root / "mode").write_text("2")
         (self.root / "guard-mode").write_text("2")
         (self.root / "guard-error").unlink()
         self.start(bus=False, ready=False)
-        self.logged("bca_ready")
+        self.logged("ap_retry requires=eligible-dial")
+        samples = self.root / "guard-samples"
+        self.advance(60)
+        self.assertFalse(samples.exists(), "ownership probe without a dial")
         master, link = self.connect()
         self.addCleanup(os.close, master)
         self.expect_hold(link)
-        self.logged("ap_retry waiting=stock-owner")
-        samples = self.root / "guard-samples"
-        wait_for(samples.exists)
+        # Cleanup can still be finishing. Anchor the window to the first probe.
         for _ in range(12):
             self.advance(5)
-        seen = samples.read_text()
-        self.assertLessEqual(len(seen.splitlines()), 12)
-        self.advance(65)
-        self.assertEqual(samples.read_text(), seen)
+            if samples.exists():
+                break
+        self.assertTrue(samples.exists())
+        for count in range(2, 13):  # +5 through +55 inclusive
+            self.advance(5)
+            self.assertEqual(len(samples.read_text().splitlines()), count,
+                             "missing fast stock-owner probe")
+        self.assertNotIn("ap_retry window_expired", self.log())
+        self.advance(5)  # +60, still busy at the first slow probe
+        if late:
+            self.assertEqual(len(samples.read_text().splitlines()), 13)
+            for _ in range(5):
+                self.advance(5)
+            self.assertEqual(len(samples.read_text().splitlines()), 13)
+            self.advance(5)  # +90, still busy at the next slow probe
+            self.assertEqual(len(samples.read_text().splitlines()), 14)
+        # Release just after the +60 or +90 probe, with logical time frozen.
+        for mode in ("mode", "guard-mode"):
+            (self.root / mode).write_text("0")
+        self.advance(25)
         self.assertNotIn("ap_retry remaining=0", self.log())
+        self.advance(5)  # +90 or +120, no new RFCOMM signal
+        link.expect(1, 12)
+        self.assertEqual(self.log().count("ap_retry window_expired"), 1)
+        self.assertEqual(self.log().count("ap_retry remaining=0"), 1)
+        self.assertEqual(self.log().count("ap_start bds="), 2)
 
     def test_retired_helper_reaped_on_health_tick(self):
         self.use_clock()

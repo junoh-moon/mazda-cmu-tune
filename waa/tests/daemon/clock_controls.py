@@ -1,4 +1,4 @@
-"""Build a private daemon with three wrong deadlines and require each clocked test to catch its own."""
+"""Build a private daemon with wrong deadlines and require each clocked test to catch its own."""
 import os
 from pathlib import Path
 import subprocess
@@ -7,6 +7,8 @@ import tempfile
 
 waa = Path(__file__).resolve().parents[2]
 cases = [
+    ("until = now + 60000", "until = now + 40000",
+     "stock_radio_observation_window", "missing fast stock-owner probe"),
     ("CREDENTIAL_ACCEPT_MS = 80000", "CREDENTIAL_ACCEPT_MS = 68000",
      "pre_active_limit", "'finish reason=tcp-timeout' unexpectedly found"),
     ("TCP_CONNECT_MS = 40000", "TCP_CONNECT_MS = 32000",

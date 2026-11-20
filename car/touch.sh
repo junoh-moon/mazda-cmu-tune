@@ -825,7 +825,9 @@ do_save_all() {
         show_progress "Saving logs...\n\nAbout $left s."
         sleep 10; n=$((n + 1))
     done
-    dir=$(logs_dir) || { note 'Saving logs did not finish:\nthe USB is not writable.'; return 0; }
+    # an incomplete wireless save goes back to the first screen (WAA_HELD), where SAVE LOGS is one
+    # press away again: the stick stays in
+    dir=$(logs_dir) || { note 'Saving logs did not finish:\nthe USB is not writable.'; [ "$WAA_EV" = no ] || WAA_HELD=yes; return 0; }
     ct=failed; dr=skipped; dr_ran=0
     show_progress 'Saving logs...\n\nCMU TUNE  saving\nAA DR     waiting'
     before=$(ls -d "$USB"/cmutune-logs/save-* 2>/dev/null)
@@ -845,7 +847,7 @@ do_save_all() {
         log_line "save: wireless=${WAA_SAVE:-incomplete}"
         # a skipped or failed AA DR save never verified the wireless stop: no restart offer
         if [ "$dr_ran" != 1 ] || [ "$dr" != saved ] || [ "$WAA_SAVE" != complete ]; then
-            note "$msg\nWireless logs not complete: stay\nparked and press SAVE LOGS again."; return 0
+            note "$msg\nWireless logs not complete: stay\nparked and press SAVE LOGS again."; WAA_HELD=yes; return 0
         fi
         answer=0
         ask_two "$msg\nWireless logs saved.\nAA DR paused until a restart." LATER RESTART || answer=$?
@@ -1337,7 +1339,8 @@ main_menu() {
         if [ -n "$BLOCK" ]; then waa_residue_first "$fw" || return 0; cannot "$BLOCK"; return 0; fi
         head=$ROWS   # four lines, each ending in \n
         answer=0
-        # WIRELESS AA in the middle only with wireless on the stick and prepared on the car, or residue
+        # WIRELESS AA in the middle only with wireless on the stick and prepared on the car, or residue.
+        # WAA_HELD=yes after a step: a hold note or an incomplete wireless save, back to this screen
         WAA_HELD=no
         if waa_present || [ "$WAA_LATCH" = yes ]; then
             waa_read "$fw"
@@ -1355,10 +1358,11 @@ main_menu() {
             esac
         elif [ "$TODO" -gt 0 ]; then
             ask_two "${head}INSTALL: marked items, one restart." MORE INSTALL || :
-            case "$answer" in 1) do_all; return 0;; 0) do_more || continue; return 0;; *) return 0;; esac
+            case "$answer" in 1) do_all; return 0;; 0) do_more || continue; [ "$WAA_HELD" = no ] || continue; return 0;; *) return 0;; esac
         else
             ask_two "${head}Everything is up to date." MORE 'SAVE LOGS' || :
-            case "$answer" in 1) do_save_all; return 0;; 0) do_more || continue; return 0;; *) return 0;; esac
+            case "$answer" in 1) do_save_all;; 0) do_more || continue;; *) return 0;; esac
+            [ "$WAA_HELD" = no ] || continue; return 0
         fi
     done
 }

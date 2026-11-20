@@ -1142,6 +1142,15 @@ rm -rf "$U"/logs-* "$U"/mx5dr-logs-*; reset
 printf 'finish_exit=1\nexport_exit=0\n' > "$F/trial3.extra"
 touch_run 2 1 1
 check 'save logs, the stop timed out: not complete, no restart' 'seen "Wireless logs not complete: stay" && ! restarted'
+# an incomplete wireless save goes back to the first screen: SAVE LOGS again on the same insertion,
+# from the right button and from MORE (adv6c codex-screens rank 1: never pull the USB)
+rm -rf "$U"/logs-* "$U"/mx5dr-logs-*; reset
+printf 'finish_exit=1\nexport_exit=0\n' > "$F/trial3.extra"
+touch_run 2 1 1 2 1 1
+check 'save logs not complete (right button): back to the first screen, SAVE LOGS again, a second save runs' '[ "$(kinds)" = "3 |3 |" ] && [ "$(flat | grep -o "Wireless logs not complete" | wc -l)" = 2 ] && [ "$(grep -c "^--3-button-dialog|MORE|WIRELESS AA|SAVE LOGS|" "$F/dpress")" = 3 ] && ! restarted'
+rm -rf "$U"/logs-* "$U"/mx5dr-logs-*; reset
+touch_run 0 1 1 1 0 1 1 1
+check 'save logs not complete (MORE, SAVE LOGS): back to the first screen, MORE, SAVE LOGS again, a second save runs' '[ "$(kinds)" = "3 |3 |" ] && [ "$(flat | grep -o "Wireless logs not complete" | wc -l)" = 2 ] && [ "$(grep -c "^--3-button-dialog|MORE|WIRELESS AA|SAVE LOGS|" "$F/dpress")" = 3 ] && ! restarted'
 rm -rf "$U"/logs-* "$U"/mx5dr-logs-*; wreset; waa_stick; prepared; rm -rf "$WD"; mkdir -p "$F/tmp/mx5dr-waa-once"; : > "$F/gs.fail"
 touch_run 2 1 1
 check 'save logs with only an attempt marker and an unusable guard: warning, not complete, no restart' 'seen "SAVE LOGS also turns wireless" && seen "Wireless logs not complete" && ! restarted'

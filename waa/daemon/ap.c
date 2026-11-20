@@ -199,19 +199,18 @@ int ap_preflight_owner(void)
 
 int ap_start(void)
 {
-    reap_pending(&pending_up);
-    if (pending_up)
-        return -1;
-    int f[2];
-    if (pipe2(f, O_CLOEXEC | O_NONBLOCK))
-        return -1;
     /* A guard can yield just before its last diagnostic pipe reaches EOF. */
     if (logs >= 0) {
         ap_logs();
         if (logs >= 0)
             close(logs);
+        logs = -1;
     }
     nms_refusal = preflight_owner = 0;
+    reap_pending(&pending_up);
+    int f[2];
+    if (pending_up || pipe2(f, O_CLOEXEC | O_NONBLOCK))
+        return -1;
     worker = launch("up", f[1]);
     close(f[1]);
     logs = f[0];

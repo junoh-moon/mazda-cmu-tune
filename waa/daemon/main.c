@@ -1252,7 +1252,12 @@ static int stock_retry_ready(int health, int64_t now)
         until = now + 60000;
         note("ap_retry waiting=stock-owner dial=%u window_ms=60000", dial);
     }
-    return now < until && nms_radio_idle();
+    if (now >= until || !nms_radio_idle())
+        return 0;
+    /* Memory or boot markers may still block admission beyond this window.
+       ap.sh checks live ownership again when those prerequisites recover. */
+    strcpy(d.record.reason, "ap-stock-idle");
+    return 1;
 }
 
 static int radio_boot_ready(void)

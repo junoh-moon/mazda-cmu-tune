@@ -1624,6 +1624,7 @@ class Trial(unittest.TestCase):
             (self.root / mode).write_text("0")
         self.advance(15)
         self.assertEqual(self.log().count("ap_start bds="), 1)
+        self.advance(65)  # owner already idle; the memory wait may outlast its window
         self.memory(150 * 1024)
         self.advance(15)
         link.expect(1, 12)

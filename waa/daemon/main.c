@@ -29,7 +29,7 @@ static struct {
         wired, ap_released;
     unsigned event_rows, suppressed, signals, lapses;
     int from_signal, writing_hold, start_started, joined, hold_only;
-    int btstart_seen;
+    int btstart_seen, cutoff_query_used;
     int64_t fallback_due, signal_query_after;
     unsigned offer_device, dial_id, offer_dial;
     unsigned long long offer_pre_bytes;
@@ -700,7 +700,14 @@ static const char *handsfree_status(const dbus_int32_t fields[4])
    A zero due time means the stock exchange owns the answer or we already sent. */
 static void activation_edge(int64_t earliest)
 {
-    if (d.fallback_due && d.btstart_seen && !strcmp(d.handsfree, "qualified"))
+    if (!d.fallback_due || !d.btstart_seen || strcmp(d.handsfree, "qualified"))
+        return;
+    /* Signal spacing would miss the cutoff. Keep one last query available. */
+    if (earliest >= d.activation_due && !d.cutoff_query_used) {
+        d.cutoff_query_used = 1;
+        earliest = d.connected_at + 2000;
+    }
+    if (earliest < d.fallback_due)
         d.fallback_due = earliest;
 }
 
@@ -751,6 +758,7 @@ static void observe_activation(const struct receiver *s)
     if (!d.connected_at) {
         d.connected_at = now;
         d.btstart_seen = 0;
+        d.cutoff_query_used = 0;
         d.handsfree = "unchecked";
         d.signal_query_after = d.fallback_due = now + 2000;
         d.activation_due = now + 15000;

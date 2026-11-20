@@ -38,6 +38,9 @@ class Receiver(dbus.service.Object):
 
 
 def issue(line):
+    if line == "barrier":
+        print("barrier", flush=True)
+        return
     op, svc, status, device, result, path = line.split()
     args = list(map(int, (svc, status, device, result)))
     path = "" if path == "-" else path

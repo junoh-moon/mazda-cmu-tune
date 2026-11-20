@@ -10,7 +10,7 @@ cases = [
     ("CREDENTIAL_ACCEPT_MS = 80000", "CREDENTIAL_ACCEPT_MS = 68000",
      "pre_active_limit", "'finish reason=tcp-timeout' unexpectedly found"),
     ("TCP_CONNECT_MS = 40000", "TCP_CONNECT_MS = 32000",
-     "third_tcp_attempt_after_join", "finish reason=tcp-timeout"),
+     "third_tcp_attempt_after_join", "'finish reason=tcp-timeout' unexpectedly found"),
     ("d.activation_due = now + 15000", "d.activation_due = now + 22000",
      "activation_fallback", "'finish reason=activation-timeout failures=1' not found"),
 ]

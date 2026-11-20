@@ -58,6 +58,30 @@ int clock_gettime(clockid_t id, struct timespec *ts)
     }
     return rc;
 }
+/* The same-path redial fixture reserves both Unix98 PTYs before dialing.
+   Route only the first open to the original slave. A real master close then
+   hangs it up without racing other users of the shared devpts allocator. */
+int open(const char *path, int flags, ...)
+{
+    static int (*real_open)(const char *, int, ...);
+    if (!real_open)
+        real_open = dlsym(RTLD_NEXT, "open");
+    mode_t mode = 0;
+    if (flags & O_CREAT) {
+        va_list args;
+        va_start(args, flags);
+        mode = va_arg(args, mode_t);
+        va_end(args);
+    }
+    const char *first = getenv("WAA_TEST_FIRST_PTY");
+    if (first && !strncmp(path, "/dev/pts/", 9)) {
+        int fd = real_open(first, flags, mode);
+        unsetenv("WAA_TEST_FIRST_PTY");
+        return fd;
+    }
+    return real_open(path, flags, mode);
+}
+
 /* Withhold only the named child's completion to exercise delayed reaping.
    SIGKILL still reaches the real helper, leaving an observable zombie. */
 pid_t waitpid(pid_t pid, int *status, int options)

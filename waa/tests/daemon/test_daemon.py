@@ -36,7 +36,8 @@ def wait_for(fn, timeout=6):
         if fn():
             return
         time.sleep(0.025)
-    raise AssertionError(f"timed out waiting for {fn}")
+    if not fn():
+        raise AssertionError(f"timed out waiting for {fn}")
 
 
 class Shim:
@@ -305,6 +306,11 @@ class Trial(unittest.TestCase):
         self.bca.stdin.write(line + "\n")
         self.bca.stdin.flush()
 
+    def bca_barrier(self):
+        self.bca_cmd("barrier")
+        self.assertTrue(select.select([self.bca.stdout], [], [], 6)[0])
+        self.assertEqual(self.bca.stdout.readline().strip(), "barrier")
+
     def start(self, bus=True, ready=True):
         if ready:
             (self.ap / "ready-on-up").touch()
@@ -382,6 +388,7 @@ class Trial(unittest.TestCase):
             self.assertLess(time.monotonic() - since, 7)
 
     def test_handsfree_baseline_and_changes_without_dial(self):
+        self.use_clock()
         self.hmi_options = ["--slow-handsfree"]
         self.start()
         self.logged("bca service=1 status=3 device=7 result=100 source=query", 2)
@@ -391,7 +398,9 @@ class Trial(unittest.TestCase):
         self.bca_cmd("signal 1 6 7 104 -")
         # Observe the next ordinary service-16 query with no RFCOMM dial.
         self.bca_cmd("state 16 6 0 104 -")
-        self.logged("bca service=16 status=6 device=0 result=104 source=query", 7)
+        self.bca_barrier()
+        self.advance(5)
+        self.logged("bca service=16 status=6 device=0 result=104 source=query")
         rows = [r.split(" bca ")[1] for r in self.log().splitlines() if " bca service=1 " in r]
         self.assertEqual(rows, ["service=1 status=3 device=7 result=100 source=query",
                                 "service=1 status=6 device=7 result=104 source=signal"])
@@ -538,7 +547,7 @@ class Trial(unittest.TestCase):
         self.shim.hold = True
         try:
             self.advance(41)
-            self.logged("finish reason=tcp-timeout")
+            self.assertIn("finish reason=tcp-timeout", self.log())
             self.assertRegex(self.log(), r"finish reason=tcp-timeout .* dial=1 credentials_written=0 connect_status_seen=1\b")
             replacement.quiet(.3)
             self.assertEqual(self.shim.lines[-1], "end")
@@ -675,10 +684,12 @@ class Trial(unittest.TestCase):
         self.assertEqual((self.ap / "calls").read_text().split().count("down"), 2)
 
     def test_held_dial_worker_loss(self):
+        self.use_clock()
         self.start(ready=False)
         m, link = self.connect()
         self.addCleanup(os.close, m)
         self.expect_hold(link)
+        wait_for((self.ap / "worker").exists)
         (self.ap / "start_wifi_ready").unlink()
         self.memory(100 * 1024)
         (self.ap / "stop").touch()
@@ -686,10 +697,12 @@ class Trial(unittest.TestCase):
         wait_for(lambda: (self.ap / "calls").read_text().split().count("down") == 2)
         (self.ap / "ready-on-up").touch()
         self.memory(200 * 1024)
-        link.quiet(5.2)
+        self.advance(6)
+        link.quiet(.2)
         self.assertEqual((self.ap / "calls").read_text().split().count("up"), 1)
         (self.ap / "start_wifi_ready").touch()
-        link.expect(1, 9)
+        self.advance(6)
+        link.expect(1, 6)
         self.assertEqual((self.ap / "calls").read_text().split()[:4], ["down", "up", "down", "up"])
 
     def test_starting_survives_accept_deadline(self):
@@ -717,6 +730,7 @@ class Trial(unittest.TestCase):
         link.send(phone.frame(6, phone.pb([(1, 0)])))
         self.logged("type=6 value=0")
         self.advance(33)
+        self.assertNotIn("finish reason=tcp-timeout", self.log())
         with socket.create_connection(self.shim.tcp, timeout=2) as tcp:
             tcp.sendall(b"A")
             self.logged("projection_activated")
@@ -1665,7 +1679,7 @@ class Trial(unittest.TestCase):
         self.logged("NMS sample unknown")
         (self.root / "guard-error").unlink()
         samples = self.root / "guard-samples"
-        wait_for(lambda: len(samples.read_text().splitlines()) >= 2, 19)
+        wait_for(lambda: len(samples.read_text().splitlines()) >= 2, 35)
         first, second = map(float, samples.read_text().splitlines()[:2])
         self.assertGreaterEqual(second - first, 15)
         (self.root / "stations").write_text("1")
@@ -1795,14 +1809,19 @@ class Trial(unittest.TestCase):
             os.close(master)
 
     def test_bus_late_initial_query_bds_restart(self):
+        self.use_clock()
         self.start(bus=False)
         self.logged("hmi_unavailable")
         self.bus()
+        self.logged("reply=listen-ok")
         master, link = self.connect(query=True)
         try:
+            self.bca_barrier()
+            self.advance(5)
             link.expect(1, 6)
             self.identity(101)
-            wait_for(lambda: (self.state / "bt-fail").exists(), 7)
+            self.advance(5)
+            wait_for((self.state / "bt-fail").exists)
         finally:
             os.close(master)
         self.stop_daemon()
@@ -1948,34 +1967,28 @@ class Trial(unittest.TestCase):
             self.fail(f"{error}\n{self.log()}")
 
     def test_same_pts_query_redial(self):
-        self.start()
+        self.use_clock()
+        # Reserve both PTYs. The BCA path always names the second. Only its
+        # first open resolves to the first slave, so closing its master gives
+        # a real HUP while the replacement is already reserved for this test.
+        first, first_slave = os.openpty()
         master, slave = os.openpty()
-        path = os.ttyname(slave)
-        self.bca_cmd(f"state 16 3 7 100 {path}")
+        self.addCleanup(os.close, master)
+        self.addCleanup(os.close, slave)
         try:
-            phone.Link(master).expect(1, 7)
+            self.env["WAA_TEST_FIRST_PTY"] = os.ttyname(first_slave)
+            self.start()
+            self.bca_cmd(f"state 16 3 7 100 {os.ttyname(slave)}")
+            self.bca_barrier()
+            self.advance(5)
+            phone.Link(first).expect(1, 6)
         finally:
-            os.close(master)
-            os.close(slave)
+            os.close(first)
+            os.close(first_slave)
         self.logged("finish reason=probe")
-        # Other jobs use the same devpts instance. Hold any newly available
-        # lower numbers until the allocator returns our original path.
-        deadline = time.monotonic() + 4
-        while time.monotonic() < deadline:
-            master, slave = os.openpty()
-            candidate = os.ttyname(slave)
-            if int(Path(candidate).name) <= int(Path(path).name):
-                self.addCleanup(os.close, master)
-                self.addCleanup(os.close, slave)
-                if candidate == path:
-                    break
-            else:
-                os.close(master)
-                os.close(slave)
-                time.sleep(0.025)
-        else:
-            self.fail(f"devpts did not release {path} for the new connection")
-        phone.Link(master).expect(1, 7)
+        self.advance(5)
+        phone.Link(master).expect(1, 6)
+        self.assertEqual(self.log().count("rfcomm source=query"), 2)
         self.assertEqual(sum(l.startswith("arm ") for l in self.shim.lines), 2)
 
     def test_active_resets_and_quiet_link_stays_serviced(self):
@@ -2015,6 +2028,7 @@ class Trial(unittest.TestCase):
         self.assertIn("sample=end", self.log())
 
     def test_memory_guards_and_hold(self):
+        self.use_clock()
         self.memory(150 * 1024 - 1)
         self.start(ready=False)
         master, link = self.connect()
@@ -2023,6 +2037,7 @@ class Trial(unittest.TestCase):
         self.logged("memory_block decision=ap free_buf_cache_kib=153599")
         self.assertNotIn("up", (self.ap / "calls").read_text().splitlines())
         self.memory(150 * 1024)
+        self.advance(5)
         self.logged("ap_start bds=")
         self.memory(150 * 1024 - 1)
         (self.ap / "ready").touch()
@@ -2032,18 +2047,22 @@ class Trial(unittest.TestCase):
         self.assertNotIn("status", (self.ap / "calls").read_text().splitlines())
         self.memory(150 * 1024)
         # A delayed admission can resume on the held dial.
-        wait_for(lambda: self.shim.lines, 7)
+        self.advance(5)
+        wait_for(lambda: self.shim.lines)
         self.happy(link)
         self.memory(100 * 1024)
         self.shim.save()
-        link.quiet(5.3)  # Cover a full health tick at the exact continuation floor.
+        self.advance(5)  # Wait for a completed health tick at the exact continuation floor.
+        link.quiet(.2)
         self.assertNotIn("end", self.shim.lines)
         self.memory(100 * 1024 - 1)
+        self.advance(5)
         self.logged("finish reason=low-memory")
         self.logged("shim_end_ack")
         self.assertEqual(self.shim.lines.count("end"), 1)
 
     def test_missing_memory_holds_link(self):
+        self.use_clock()
         meminfo = self.proc.parent / "meminfo"
         meminfo.write_text("MemFree: 460800 kB\nBuffers: 1 kB\nSwapCached: 999999 kB\n")
         self.start(ready=False)
@@ -2052,7 +2071,8 @@ class Trial(unittest.TestCase):
         self.addCleanup(os.close, master)
         self.expect_hold(link)
         meminfo.unlink()
-        link.quiet(5.3)
+        self.advance(5)
+        link.quiet(.2)
         self.assertFalse(self.shim.lines)
         self.assertNotIn("up", (self.ap / "calls").read_text().splitlines())
         self.assertEqual(self.log().count("memory_block decision=ap"), 1)

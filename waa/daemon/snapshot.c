@@ -270,6 +270,16 @@ static void mask_line(const char *line, int phone, char *out, size_t cap)
                 size_t sn = 0;
                 while (id && (word(in[sn]) || in[sn] == '-' || in[sn] == '_'))
                     sn++;
+                /* The BLM's saved-device lists carry every device serial
+                   (adv4 fable-b N2): the whole value goes. */
+                static const char *const lists[] = {"settingsBuf=", "setStr="};
+                for (unsigned i = 0; i < sizeof lists / sizeof *lists && !id; i++) {
+                    size_t k = strlen(lists[i]);
+                    if ((size_t)(in - line) >= k && !strncmp(in - k, lists[i], k) && *in && *in != ' ') {
+                        id = lists[i];
+                        sn = strcspn(in, " \t");
+                    }
+                }
                 if (id)
                     n = sn, tag = "<serial>";
                 else if (h >= 12 && !word(in[h]))
@@ -344,12 +354,12 @@ static int oem_line(const char *s)
     /* The zone is the second field: decide it before any content check
        (most of a segment is other zones; this keeps the scan cheap). */
     const char *zone = strchr(s, ' ');
-    if (!zone || !strchr(" hukBASMR", zone[1]))
+    if (!zone || !strchr(" hukBASMRNG", zone[1]))
         return 0;
     const char *z = zone + 1;
 #define AT(tag) (!strncmp(z, tag, sizeof tag - 1))
     if (!(AT("hostapd") || AT("udhcpd") || AT("kernel[") || AT("BLM_AAPA[") || AT("AAPVIDEO") ||
-          AT("MMUI_ANDROIDAUTO[") || AT("BLM_TIME[") || AT("BLM_NMS") || AT("Std[") ||
+          AT("MMUI_ANDROIDAUTO[") || AT("BLM_TIME[") || AT("NMS[") || AT("Generic[") || AT("Std[") ||
           AT("BLUEGO[") || AT("BCA[") || AT("BDS[") || AT("MeSec") || AT("MEIF") || AT("RFCOMM")))
         return 0;
     if (AT("kernel[")) /* not the hub_events spam (~30 B/s on this car) */
@@ -357,7 +367,10 @@ static int oem_line(const char *s)
     if (private_text(s))
         return 0;
     /* Why the stack refused a LEVEL3 service (adv3 fable-a 2(d)); the zones
-       the stack's own modules log under, or BLUEGO. */
+       the stack's own modules log under, or BLUEGO. All five are Blue SDK
+       XLOG level 1 (class 0x40): off at the car's logLevel="info" (adv4
+       fable-a N1). Kept in case the level is raised; the info-level lines
+       are in the BLUEGO words below. */
     static const char *const security[] = {"not good enough", "Access is granted", "SecProcessToken",
                                            "Incoming connection security failure",
                                            "Link Key Request Negative"};
@@ -371,11 +384,23 @@ static int oem_line(const char *s)
         return strstr(s, "blm_time_event") ? 3 : 0;
     if (AT("hostapd") || AT("udhcpd") || AT("AAPVIDEO"))
         return 1;
-    /* Numbers and device serials are masked here too (adv3 opus-a J1, fable-b N2). */
-    if (AT("BLM_AAPA[") || AT("MMUI_ANDROIDAUTO["))
+    /* Numbers and device serials are masked here too (adv3 opus-a J1, fable-b N2).
+       Vehicle-state and touch rows (BCM callbacks, gear, drive level, touch
+       input) are about a third of the kept bytes and explain no wireless
+       failure (adv4 opus-a E3). */
+    static const char *const noise[] = {"(VehicleDataManagerDbusVbsBcm.cpp:", "(VehicleDataManagerSendGearInfo.cpp:",
+                                        "(VehicleDataManagerSendDriveLevel.cpp:", " SendTouchInput) "};
+    if (AT("BLM_AAPA["))
+        return FIRST(s, noise, strstr) ? 0 : 2;
+    if (AT("MMUI_ANDROIDAUTO["))
         return 2;
-    if (AT("BLM_NMS")) /* radio ownership and mode only */
-        return strcasestr(s, "mode") || strstr(s, "wlan0");
+    /* The radio's owners on this car (adv4 fable-b): the stock network
+       service logs as NMS, the BLM network manager as Generic from its
+       blm_nms_* sources. Same screens and masks as the other zones. */
+    if (AT("NMS["))
+        return 2;
+    if (AT("Generic["))
+        return strstr(s, " (blm_nms") ? 2 : 0;
     /* The receiver aap_service logs under "Std" (a tag several processes
        share, flush-time stamps): only its session, control and transport
        modules identify it. */
@@ -388,8 +413,11 @@ static int oem_line(const char *s)
     if ((AT("BLUEGO[") || AT("BCA[") || AT("BDS[")) && bluetooth_private(s))
         return 0;
     if (AT("BLUEGO[")) {
+        /* Info level on this car (BlueGo class 0x20): the LEVEL3 refusal and
+           re-authentication path prints these (adv4 fable-a N1). */
         static const char *const words[] = {"rfcomm", "serial", "BGSPP", "SPP_", "ServiceConnect",
-                                            "Accepting channel", "Security", "Authenticat"};
+                                            "Accepting channel", "Security", "Authenticat", "pairing mode",
+                                            "latest authentication", "consider repairing"};
         return FIRST(s, words, strcasestr) ? 2 : 0;
     }
     if (AT("BCA[")) {

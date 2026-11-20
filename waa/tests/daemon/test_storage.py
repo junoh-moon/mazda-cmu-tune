@@ -208,6 +208,10 @@ class Storage(unittest.TestCase):
             "00:33:00.200 BLM_AAPA[777] Info (AapConnectionManager.cpp:300 ReceiveCdrpConnectedDevice) "
             "ReceiveCdrpConnectedDevice : devType=2, serialId=R5CY0000000T, size=12",
             "00:33:00.300 Std[] Info (: ) INF::AAP_SESS_WORK::120::Starting session with connected Serial: 9d123e45",
+            # These five security lines are Blue SDK debug-class (XLOG level 1,
+            # BlueGo class 0x40): the car does not print them at its configured
+            # logLevel="info" (adv4 fable-a N1). Kept for a raised level only;
+            # the info-level lines are in test_oem_filter_round4.
             "00:33:01.000 BLUEGO[1494] Info (mesec.c:1 SecHandle) Link Key is not good enough",
             "00:33:01.100 MeSec[1494] Info (mesec.c:2 SecAccess) Access is granted",
             "00:33:01.200 MEIF[1494] Info (me.c:3 SEC_AccessRequest) SEC_AccessRequest - SecProcessToken returned BT_STATUS_PENDING",
@@ -336,6 +340,48 @@ class Storage(unittest.TestCase):
         self.run_fixture("snapshot", "first:tcp-timeout", rc=1)
         self.assertIn("event=tcp-timeout", (self.root / "volatile.snap").read_text())
         self.assertFalse((self.root / "volatile.first").exists())
+
+    def test_oem_filter_round4(self):
+        # adv4 E3: the info-level LEVEL3 lines this car prints (fable-a N1);
+        # the radio owners' real zones NMS and Generic/blm_nms (fable-b); the
+        # BLM's saved-device lists masked (fable-b N2); vehicle-state and
+        # touch rows dropped (opus-a E3). Line shapes of the car; values invented.
+        keep = [
+            ("00:40:00.000 BLUEGO[1494] Info (bgmgr.c:1 bgmgr_Worker) Not in pairing mode, this is a just works pairing",
+             "Not in pairing mode, this is a just works pairing"),
+            ("00:40:00.010 BLUEGO[1494] Info (bgmgr.c:2 bgmgr_Worker) Error code from latest authentication: 0x05",
+             "Error code from latest authentication: 0x05"),
+            ("00:40:00.020 BLUEGO[1494] Info (bgmgr.c:3 bgmgr_Worker) Link key not valid or pairing not allowed, consider repairing!",
+             "consider repairing!"),
+            ("00:40:01.000 NMS[700] Info (nms_list.c:9 NMS_Dump_Net) Interface Name[wlan0] MAC Address[a2:fc:3:d4:e5:6]",
+             "Interface Name[wlan0] MAC Address[xx:xx:xx:xx:xx:xx]"),
+            ("00:40:01.100 Generic[800] Info (blm_nms_hsm.cpp:10 stateTran) BlmNmsHSM:::[ STATE TRAN (Disconnected) ]",
+             "BlmNmsHSM:::[ STATE TRAN (Disconnected) ]"),
+            ("00:40:02.000 BLM_AAPA[777] Info (AapConnectionManager.cpp:20 SetDeviceSettings) Set DeviceSettings : "
+             "setStr=1d234e56,ABCD1234EF,0,1,,R5CY0000000T,2,3, done", "Set DeviceSettings : setStr=<serial> done"),
+            ("00:40:02.100 BLM_AAPA[777] Info (AapConnectionManager.cpp:21 ReceiveDeviceSettings) ReceiveDeviceSettings: "
+             "settingsBuf=1d234e56,AB12,0,1,", "ReceiveDeviceSettings: settingsBuf=<serial>"),
+        ]
+        drop = [
+            "00:40:03.000 Generic[800] Info (aal_mixer.c:5 f) mixer level 3",
+            "00:40:03.100 BLM_NMS[600] Info (x.c:1 f) mode wlan0 idle",
+            "00:40:03.200 BLM_AAPA[777] Info (VehicleDataManagerDbusVbsBcm.cpp:40 VbsBcmGearPosWk) cb called. gearPos = 3",
+            "00:40:03.300 BLM_AAPA[777] Info (VehicleDataManagerSendGearInfo.cpp:41 SendGearInfo) AAP_SENSOR_GEAR send. eGear[3]",
+            "00:40:03.400 BLM_AAPA[777] Info (VehicleDataManagerSendDriveLevel.cpp:42 NotifyConnectionManager) call NotifyDriveLevel 1",
+            "00:40:03.500 BLM_AAPA[777] Info (RaceAap.cpp:43 SendTouchInput) aap_send_touch_input returns 0",
+        ]
+        oem = self.root / "running_log"
+        oem.write_text("".join(line + "\n" for line in [k for k, _ in keep] + drop))
+        self.env.update(WAA_OEM_LOG=str(oem), WAA_KLOG_FILE=str(self.root / "absent"))
+        self.run_fixture("snapshot", "incident")
+        snap = (self.root / "volatile.snap").read_text()
+        part = snap[snap.index("[oem]\n"):snap.index("[kernel]\n")]
+        for _, shown in keep:
+            self.assertIn(shown, part)
+        for line in drop:
+            self.assertNotIn(line.split(") ", 1)[1], part, line)
+        for secret in ("1d234e56", "R5CY0000000T", "ABCD1234EF", "a2:fc"):
+            self.assertNotIn(secret, snap)
 
     def test_snapshot_reads_the_rotated_shim_log_first(self):
         # adv2 fable-a: the shim rotates log -> log.1; the start of a session

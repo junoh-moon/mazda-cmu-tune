@@ -1019,6 +1019,9 @@ waa_read() {
     fi
     W_INPUTS=$(waa_field waa_inputs); W_STATE=$(waa_field waa_state); W_THIS=$(waa_field waa_this_boot)
     W_IMU=on; there "$MX5/bt-off" && W_IMU=off
+    # why the wireless stop marker was written (its first word): only a reset in a wireless start
+    # is cleared by SAVE LOGS; the others stay until REMOVE + INSTALL
+    W_LATCH=$(awk 'NR == 1 {print $1; exit}' "$WAA_DIR/disable-next-start" 2>/dev/null)
     W_PRODUCT=ok
     if [ ! -f "$MX5/installed.txt" ]; then W_PRODUCT=not_installed
     elif there "$MX5/pending"; then W_PRODUCT=transaction
@@ -1173,10 +1176,15 @@ waa_status_text() {
             esac;;
         *)
             case "$WS:$W_STATE:$WR" in
-                # a Bluetooth stop stays until REMOVE + INSTALL; the other one is cleared by a
-                # verified SAVE LOGS (prune_logs.sh), after which TURN ON is offered again
+                # a Bluetooth or setup stop stays until REMOVE + INSTALL; a reset in a wireless
+                # start is cleared by a verified SAVE LOGS (prune_logs.sh), then TURN ON is offered
+                blocked:waa_disabled:*) case "$W_LATCH" in
+                        reason=reset-in-wireless-boot) r='it stopped itself last\ntime. BACK, SAVE LOGS keeps the\ndetails; then it can be turned on.';;
+                        reason=bt-fail-write-failed) r='Bluetooth problem last\ntime. BACK, SAVE LOGS keeps the\ndetails. To try again: REMOVE,\nthen INSTALL.';;
+                        reason=pin-failed|reason=credentials-unavailable) r='a setup check failed\nlast time. BACK, SAVE LOGS keeps\nthe details. To try again: REMOVE,\nthen INSTALL.';;
+                        *) r='it stopped itself last\ntime. BACK, SAVE LOGS keeps the\ndetails.';;
+                    esac;;
                 blocked:waa_bt_fail:*|*:bt_fence) r='Bluetooth problem last\ntime. BACK, SAVE LOGS keeps the\ndetails. To try again: REMOVE,\nthen INSTALL.';;
-                blocked:*) r='it stopped itself last\ntime. BACK, SAVE LOGS keeps the\ndetails; then it can be turned on.';;
                 *:aadr) r='AA DR is not running.\nFix it with MORE, TOOLS, REINSTALL.';;
                 *:space) r='not enough space on\nthe CMU.';;
                 *:firmware) r='this CMU version is\nnot supported.';;

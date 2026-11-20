@@ -59,10 +59,10 @@ if [ -e "$persist/waa" ] || [ -L "$persist/waa" ]; then
         waa_verified "$archive" || fail 'Wireless export no longer matches; nothing deleted'
     waa_saved=yes
 fi
-# The wireless stop marker after a problem (guard after a reset in a wireless boot, or the
-# daemon) is cleared by a verified, completed save: only after the exported journals were
-# deleted and synced (or there were none), and only when its exact bytes are in the archive (the
-# receipt row, checked again here). Turning wireless on stays a deliberate, one-start action.
+# The wireless stop marker after a reset in a wireless boot (the guard's reason
+# reset-in-wireless-boot) is cleared by a verified, completed save: only after the exported
+# journals were deleted and synced (or there were none), and only when its exact bytes are in
+# the archive (the receipt row, checked again here). Turning wireless on stays a deliberate, one-start action.
 # The product's own logs/disable-next-start and bt-fail are not touched. The rows say what is
 # true: cleared, kept (the file is still there) or unlinked_not_synced (its removal may not
 # survive a power cut). The exit trap's read-only remount comes after the row; no commit
@@ -74,6 +74,12 @@ waa_clear_latch() {
         latch_sum=$(hash "$latch") &&
         awk -v row="$latch_sum  disable-next-start" '$0 == row {found = 1} END {exit !found}' "$persist/waa/export.verified" ||
         return 0
+    # only the reset-in-a-wireless-start reason; a Bluetooth or setup reason stays until
+    # REMOVE + INSTALL (clearing it would only buy the same failure again)
+    if ! awk 'NR == 1 && $1 == "reason=reset-in-wireless-boot" {ok = 1} END {exit !(ok && NR == 1)}' "$latch"; then
+        echo 'waa_latch=kept file=disable-next-start reason=not_a_reset'
+        return 0
+    fi
     ALLOW_REMOUNT=1
     mount_rw "$persist"
     if ! rm -f "$latch" || [ -e "$latch" ] || [ -L "$latch" ]; then

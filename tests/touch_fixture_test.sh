@@ -1033,7 +1033,9 @@ wreset; waa_stick; prepared; echo 'WSTATE=daemon_lock_held' > "$F/gs"; touch_run
 check 'guard saw the daemon lock held, the probe finds it free: cannot tell' 'screen 2 | grep -q "Can.t tell" && wlog "lock_changed"'
 for c in 'WSTATE=waa_bt_fail|Bluetooth problem last time. BACK, SAVE LOGS keeps the details. To try again: REMOVE, then INSTALL.' \
          'WSTATE=waa_disabled|it stopped itself last time. BACK, SAVE LOGS keeps the details; then it can be turned on.'; do
-    wreset; waa_stick; prepared; echo "${c%%|*}" > "$F/gs"; touch_run 1 0
+    wreset; waa_stick; prepared; echo "${c%%|*}" > "$F/gs"
+    [ "${c%%|*}" != WSTATE=waa_disabled ] || { mkdir -p "$WD"; echo 'reason=reset-in-wireless-boot boot=x' > "$WD/disable-next-start"; }
+    touch_run 1 0
     check "cannot be turned on (${c%%|*}): what, why, what to do; no TURN ON" 'screen 2 | grep -q "^--confirm|Wireless Android Auto can.t be turned on: ${c#*|}"'
 done
 wreset; waa_stick; prepared; echo 'WSTATE=daemon_stop' > "$F/gs"; touch_run 1 0

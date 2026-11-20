@@ -77,6 +77,7 @@ int bca_message(DBusMessage *m, const char *owner, struct bca_event *e);
 int bca_query(DBusConnection *c, const char *owner, struct bca_event *e);
 int bca_owner(DBusConnection *c, char owner[256]);
 void bca_subscribe(DBusConnection *c);
+void activation_handsfree_signal(const dbus_int32_t fields[4]);
 void bca_handsfree_row(const dbus_int32_t v[4], int query, int baseline);
 int nms_radio_idle(void);
 

@@ -165,9 +165,11 @@ static int decode(DBusMessage *m, int query, struct bca_event *e)
         dbus_message_iter_get_basic(&it, &v[i]);
         dbus_message_iter_next(&it);
     }
-    if (v[0] == 1)
+    if (v[0] == 1) {
         bca_handsfree_row((const dbus_int32_t *)v, query, 0);
-    else
+        if (!query)
+            activation_handsfree_signal((const dbus_int32_t *)v);
+    } else
         status_row(v, query);
     if (v[0] != WAA_SERVICE_ID)
         return 0;

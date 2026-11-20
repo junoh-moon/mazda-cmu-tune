@@ -1,4 +1,4 @@
-"""Build a private daemon with three wrong deadlines and require each clocked test to catch its own."""
+"""Build private timing faults and require each observer to catch its own."""
 import os
 from pathlib import Path
 import subprocess
@@ -7,27 +7,43 @@ import tempfile
 
 waa = Path(__file__).resolve().parents[2]
 cases = [
-    ("CREDENTIAL_ACCEPT_MS = 80000", "CREDENTIAL_ACCEPT_MS = 68000",
+    ("listen.c", "dial_until = now + 45000", "dial_until = now + 30000",
+     "listener_fast_until_last_millisecond", "fast listener window ended early"),
+    ("main.c", "SAMPLE_MS = 60000", "SAMPLE_MS = 30000",
+     "wired_and_wireless_resource_deltas", "early minute sample"),
+    # Model 1.8 s spent syncing the pending receipt for the second listen.
+    ("storage.c", "size_t len = strlen(data);",
+     'if (!strcmp(name, "listen.state") && strstr(data, " 5288 1 2 ")) usleep(1800000);\n'
+     "    size_t len = strlen(data);",
+     "boot_listen_ready_then_address_retry", "late listener retry at shim FIFO"),
+    ("main.c", "until = now + 60000", "until = now + 40000",
+     "stock_radio_observation_window", "missing fast stock-owner probe"),
+    ("main.c", "CREDENTIAL_ACCEPT_MS = 80000", "CREDENTIAL_ACCEPT_MS = 68000",
      "pre_active_limit", "'finish reason=tcp-timeout' unexpectedly found"),
-    ("TCP_CONNECT_MS = 40000", "TCP_CONNECT_MS = 32000",
+    ("main.c", "TCP_CONNECT_MS = 40000", "TCP_CONNECT_MS = 32000",
      "third_tcp_attempt_after_join", "'finish reason=tcp-timeout' unexpectedly found"),
-    ("d.activation_due = now + 15000", "d.activation_due = now + 22000",
+    ("main.c", "d.activation_due = now + 15000", "d.activation_due = now + 22000",
      "activation_fallback", "'finish reason=activation-timeout failures=1' not found"),
 ]
 
 with tempfile.TemporaryDirectory(prefix="waa-clock-controls-") as tmp:
     build = Path(tmp)
-    main = (waa / "daemon/main.c").read_text()
-    for original, mutation, _, _ in cases:
-        assert main.count(original) == 1, original
-        main = main.replace(original, mutation)
-    (build / "main.c").write_text(main)
+    sources = sorted({src for src, *_ in cases})
+    for src in sources:
+        code = (waa / "daemon" / src).read_text()
+        for target, original, mutation, _, _ in cases:
+            if target == src:
+                assert code.count(original) == 1, original
+                code = code.replace(original, mutation)
+        (build / src).write_text(code)
+    originals = " ".join("daemon/" + src for src in sources)
+    copies = " ".join(str(build / src) for src in sources)
     subprocess.run(["make", "-C", str(waa), "BUILD=" + tmp,
-                    "DAEMON_SRC=$(filter-out daemon/main.c,$(wildcard daemon/*.c)) " +
-                    tmp + "/main.c shim/sha256.c $(CORE) wpp/wpp_pty.c",
+                    f"DAEMON_SRC=$(filter-out {originals},$(wildcard daemon/*.c)) " +
+                    copies + " shim/sha256.c $(CORE) wpp/wpp_pty.c",
                     "DAEMON_FLAGS+=-Idaemon -Iwpp -Os -std=c99 -Wall -Wextra -Werror",
-                    str(build / "waa-daemon"), str(build / "radio-fixture.so")], check=True)
-    for _, _, test, evidence in cases:
+                    str(build / "waa-daemon"), str(build / "radio-fixture.so")], check=True, timeout=60)
+    for _, _, _, test, evidence in cases:
         result = subprocess.run([sys.executable, str(waa / "tests/daemon/test_daemon.py"),
                                  str(build / "waa-daemon")], capture_output=True, text=True,
                                 env={**os.environ, "WAA_TESTS": "Trial.test_" + test}, timeout=45)

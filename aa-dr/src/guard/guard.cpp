@@ -364,16 +364,15 @@ bool report_fingerprint(std::string&out){
 void evaluate(State&s,const std::string&reports,bool wireless_boot=false){
  if(s.attempt_boot=="none"){s.previous="none";s.healthy_previous="none";return;}
  bool reset=s.attempt_reports!=reports;
+ bool confirmed=s.confirmed_boot==s.attempt_boot;
+ bool healthy=healthy_marker(s.attempt_boot);
+ s.healthy_previous=healthy?"yes":"no";
  if(reset&&wireless_boot){
-  s.healthy_previous=healthy_marker(s.attempt_boot)?"yes":"no";
   s.previous="failed_wireless";
   s.recent=(s.recent=="-"?std::string():s.recent)+'U';
   if(s.recent.size()>RECENT_WINDOW)s.recent.erase(0,s.recent.size()-RECENT_WINDOW);
   return;
  }
- bool confirmed=s.confirmed_boot==s.attempt_boot;
- bool healthy=healthy_marker(s.attempt_boot);
- s.healthy_previous=healthy?"yes":"no";
  if(healthy)s.attempts=0;
  char mark;
  if(reset){mark='R';s.previous="failed_reset";if(s.fail_count<TRIP_FAILURES)s.fail_count++;}
@@ -641,6 +640,10 @@ bool waa_parse_last(const std::string&w,std::string&boot,std::string&committed,s
  if(reason.empty()||reason.size()>40||reason.find_first_not_of("abcdefghijklmnopqrstuvwxyz_")!=std::string::npos)return false;
  return committed=="yes"?reason=="ok"&&trial_path(trial):trial=="none";
 }
+// True when this boot already selected the wireless candidate.
+bool waa_active_this_boot(const std::string&boot){
+ std::string w,b,c,r,t;return owned_read("waa-last",w)&&waa_parse_last(w,b,c,r,t)&&b==boot&&c=="yes";
+}
 // Claim of this invocation, taken right after the guard lock (see run()).
 int waa_state=0;              // 0 nothing pending, 1 claimed, 2 claim not usable
 bool waa_final=false;         // this invocation wrote its final waa-last
@@ -846,9 +849,7 @@ int select_persistent(unsigned index,const std::string&expected){
  const std::string judged_boot=s.attempt_boot;
  // Was the boot being judged a wireless one? Its consumed authorization's
  // record (no new waa-arm can exist yet, so waa-last is still that boot's).
- bool wireless_boot=false;
- {std::string w,b,c,r,t;wireless_boot=judged_boot!="none"&&owned_read("waa-last",w)&&waa_parse_last(w,b,c,r,t)&&b==judged_boot&&c=="yes";}
- evaluate(s,reports,wireless_boot);
+ evaluate(s,reports,judged_boot!="none"&&waa_active_this_boot(judged_boot));
  if(s.previous=="failed_wireless"){waa_imu_veto=true;waa_latch_reset(judged_boot);}
  // A reset after a boot that started bds with our configuration stops using
  // it until menu 1, whatever else the product decides (best effort record;
@@ -960,10 +961,6 @@ bool waa_probation(const std::string&boot){
  std::string raw;State s;
  if(!owned_read("persist-state",raw)||!parse_state(raw,s))return true;
  return s.probation=="yes"&&!(s.attempt_boot==boot&&s.confirmed_boot==boot);
-}
-// True when this boot already selected the wireless candidate.
-bool waa_active_this_boot(const std::string&boot){
- std::string w,b,c,r,t;return owned_read("waa-last",w)&&waa_parse_last(w,b,c,r,t)&&b==boot&&c=="yes";
 }
 // `waa-arm`: an explicit, separate installer action only. Prints exactly one
 // waa_arm=<ok|reason> line; an authorization whose acknowledgement cannot be

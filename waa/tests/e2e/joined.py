@@ -100,14 +100,15 @@ class Trial(chain.Run):
         self.bca = self.launch(["/usr/bin/python3", HERE / "bca_fixture.py", self.hmi_bus], stdin=subprocess.PIPE,
                                stdout=subprocess.PIPE, text=True)
         require(self.bca.stdout.readline().startswith("ready "), "BCA name acquisition")
-        self.bca_queries = []  # (svc, CLOCK_MONOTONIC ms, (id, state, device, result) as the stand-in replied)
+        # (svc, entry ms, (id, state, device, result) as the stand-in replied, reply ms); CLOCK_MONOTONIC
+        self.bca_queries = []
         self.bca_states = []   # (svc, ms, connStatus, device, status) once the stand-in's row is in force
 
         def bca_reader():
             for line in self.bca.stdout:
-                m = re.match(r"query (\d+) @(\d+) reply=(-?\d+),(-?\d+),(-?\d+),(-?\d+)", line)
+                m = re.match(r"query (\d+) @(\d+) reply=(-?\d+),(-?\d+),(-?\d+),(-?\d+) at=(\d+)", line)
                 if m:
-                    self.bca_queries.append((int(m[1]), int(m[2]), tuple(int(m[i]) for i in range(3, 7))))
+                    self.bca_queries.append((int(m[1]), int(m[2]), tuple(int(m[i]) for i in range(3, 7)), int(m[7])))
                 m = re.match(r"state (\d+) @(\d+) (-?\d+) (-?\d+) (-?\d+)", line)
                 if m:
                     self.bca_states.append(tuple(int(m[i]) for i in range(1, 6)))
@@ -337,8 +338,8 @@ class Actor(wpp.AppPhone):
             phone.t.join(3)
             require(not phone.t.is_alive(), "phone reader still running")
         r.stack.callback(drop)
-        late = getattr(r, "hf_plan", None) in ("late-video", "hf-withdrawn", "hf-recovers")
-        if late and r.hf_plan != "late-video":
+        late = getattr(r, "hf_plan", None) in ("late-video", "late-video-slow", "hf-withdrawn", "hf-recovers")
+        if late and r.hf_plan not in ("late-video", "late-video-slow"):
             # adv5 codex-a: the +2 s check finds Handsfree qualified but no StartBtConnection yet (skipped=btstart);
             # then, BEFORE video opens, the phone's Handsfree link goes away and BCA's queryable row says so
             r.wait_for_row(r"^\d+ activation_fallback skipped=btstart ", self.dm, FIRST_CHECK_MS / 1000 + 5)
@@ -381,6 +382,7 @@ SLACK_MS = 600              # scheduling slack under qemu for the daemon's 100 m
 
 
 LATE_VIDEO_MS = 3600  # adv3 codex-a's late-video peer opens channel 1 at CONNECTED + 3.6 s
+REPLY_SEND_MS = 150   # deciding reply -> sent row: same daemon pass (reply, row, shim reread, send); see activation()
 
 
 def stock_order(r, mark, dm, attempt_ms):
@@ -517,7 +519,7 @@ def activation(r, phone, mark, dm, connected, attempt_ms):
             at = int(end[1]) - connected
             require(not rows(r"^\d+ activation_fallback sent=") and calls() == 0 and
                     ACTIVATION_DEADLINE_MS <= at <= ACTIVATION_DEADLINE_MS + SLACK_MS and
-                    any(svc == 1 and t >= withdrawn and reply[1] == 6 for svc, t, reply in r.bca_queries),
+                    any(svc == 1 and t >= withdrawn and reply[1] == 6 for svc, t, reply, _ in r.bca_queries),
                     "Handsfree withdrawn before video: the daemon sent its fallback without a qualifying answer")
             print(f"ACTIVATION {gateprofile.name()}: Handsfree withdrawn before video -> no fallback, "
                   f"activation_timeout btstart=1 handsfree=not-connected at CONNECTED+{at} ms", flush=True)
@@ -553,29 +555,30 @@ def activation(r, phone, mark, dm, connected, attempt_ms):
     fb = sent[0]
     sent_at, sent_ms = int(fb[0]), int(fb[3])
     skips = [m for m in rows(fallback_rx) if m[1] == "skipped"]
-    # adv5 codex-a: the deciding Handsfree answer is judged from the BCA stand-in's own record, not the
-    # daemon's row: the last service-1 query before the send, after the last skip and after the BLM's owned
-    # StartBtConnection, must have been answered (service 1, connected 3, the offered device 7, BDS 100).
+    # adv5/adv6 codex-a: the deciding Handsfree answer is judged from the BCA stand-in's own record, not the
+    # daemon's row. It is the last service-1 REPLY before the send: qualifying (service 1, connected 3, the
+    # offered device 7, BDS 100), after CONNECTED + 2 s and after the last skip, and at most REPLY_SEND_MS
+    # before the sent row. The daemon sends in the same pass as that reply (log row, final shim reread, send):
+    # measured 1-10 ms under qemu, so 150 ms leaves a wide margin for scheduling under load while staying
+    # below the gap a cached answer leaves to the last real reply. The query may
+    # have been SAMPLED before the owned StartBtConnection (in flight when it came); the final shim reread
+    # sees the start, and the stock order below still holds.
     last_skip = max((int(m[0]) for m in skips), default=0)
-    log = "".join((r.rig.tmp / "waa" / f).read_text(errors="replace") for f in ("log.1", "log")
-                  if (r.rig.tmp / "waa" / f).is_file())
-    owned = [int(t) for t in re.findall(r"^\d+ ev @(\d+) bt-signal a=0x2 b=0x1\b", log, re.M)
-             if int(t) >= attempt_ms & 0xffffffff]
-    floor = max(connected + FIRST_CHECK_MS, last_skip)
-    deciding = [(t, reply) for svc, t, reply in r.bca_queries
-                if svc == 1 and floor <= t <= sent_at and owned and (t & 0xffffffff) >= owned[0]]
-    hf = [t for t, _ in deciding]
-    require(len(sent) == 1 and deciding and deciding[-1][1] == (1, 3, 7, 100) and fb[4:] == ("1", "3", "7", "100"),
-            f"fallback without an independently observed qualifying Handsfree answer after the last skip and the "
-            f"owned StartBtConnection: deciding {deciding[-1:] if deciding else None}, sent row {fb}, "
-            f"{len(sent)} sent rows, queries {r.bca_queries}")
+    replies = sorted((at, entry, reply) for svc, entry, reply, at in r.bca_queries if svc == 1 and at <= sent_at)
+    deciding = replies[-1] if replies else None
+    hf = [deciding[1]] if deciding else []
+    if not (len(sent) == 1 and deciding and deciding[2] == (1, 3, 7, 100) and fb[4:] == ("1", "3", "7", "100") and
+            deciding[0] >= max(connected + FIRST_CHECK_MS, last_skip) and sent_at - deciding[0] <= REPLY_SEND_MS):
+        print(f"deciding reply {deciding}, sent row {fb}, {len(sent)} sent rows, last skip @{last_skip}, "
+              f"queries {r.bca_queries}", flush=True)
+        raise AssertionError("fallback without a qualifying Handsfree reply immediately before the send")
     if plan in (None, "daemon-pause"):  # the first eligible check sends (btstart already set)
         require(not skips and FIRST_CHECK_MS <= sent_ms <= FIRST_CHECK_MS + SLACK_MS,
                 f"fallback at CONNECTED+{sent_ms} ms (first check +{FIRST_CHECK_MS} ms), skips {skips}")
     elif plan == "hf-recovers":
         require(skips and sent_ms < ACTIVATION_DEADLINE_MS,
                 f"Handsfree recovery: sent at CONNECTED+{sent_ms} ms, skips {skips}")
-    elif plan == "late-video":  # the daemon waits for btstart (skips allowed), then sends promptly on that edge
+    elif plan in ("late-video", "late-video-slow"):  # the daemon waits for btstart, then sends promptly on it
         log = "".join((r.rig.tmp / "waa" / f).read_text(errors="replace") for f in ("log.1", "log")
                       if (r.rig.tmp / "waa" / f).is_file())
         owned = [int(t) for t in re.findall(r"^\d+ ev @(\d+) bt-signal a=0x2 b=0x1\b", log, re.M)
@@ -644,7 +647,9 @@ def exercise(r, args, product, scenario):
         print(f"BEFORE DIAL {scenario} gen={r.state()['gen']} receiver_updates=1", flush=True)
     r.hf_plan = {"E7-late-hf": "late", "E7-no-hf": "never", "E8-late-video": "late-video",
                  "E9-daemon-pause": "daemon-pause", "E10-hf-withdrawn": "hf-withdrawn",
-                 "E10-hf-recovers": "hf-recovers"}.get(scenario)
+                 "E10-hf-recovers": "hf-recovers", "E8-slow-bca": "late-video-slow"}.get(scenario)
+    if r.hf_plan == "late-video-slow":  # adv6 codex-a: a responsive but slow BCA, Handsfree connected throughout
+        r.bca_state("hold 1 250 450")
     if r.hf_plan in ("late", "never"):  # BCA's Handsfree row before the attempt: failed (BDS status 104)
         r.bca_state("state 1 6 0 104 -")
     actor = Actor(r)
@@ -800,7 +805,7 @@ def main():
     for name in ("qemu", "proot", "cross"):
         parser.add_argument("--" + name, required=True)
     scenarios = ["E1", "E2", "E3", "E4", "E5a", "E5b", "E5c", "E6-armed", "E6", "E7-late-hf", "E7-no-hf",
-                 "E8-late-video", "E9-daemon-pause", "E10-hf-withdrawn", "E10-hf-recovers"]
+                 "E8-late-video", "E8-slow-bca", "E9-daemon-pause", "E10-hf-withdrawn", "E10-hf-recovers"]
     parser.add_argument("--scenarios", nargs="+", choices=scenarios, default=scenarios)
     parser.add_argument("--output", type=Path)
     parser.add_argument("--negative-controls", action="store_true")

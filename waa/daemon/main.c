@@ -54,7 +54,7 @@ static DBusConnection *bus;
 static char owner[256];
 static volatile sig_atomic_t stopping;
 static int marker_stop, overflow_seen, pin_latched, bds_latched;
-static int64_t next_snapshot, no_dial_at, no_dial_ms;
+static int64_t next_snapshot;
 
 /* Pin the already-filtered capture across AP cleanup, OEM rotation and a
    daemon relaunch. The previous boot's exported .1 always keeps its slot. */
@@ -801,9 +801,10 @@ static void observe_activation(const struct receiver *s)
         latest.overflow || latest.stalled || strcmp(latest.pin, "ok") || stopping ||
         wpp_now_ms() >= d.activation_due)
         return;
-    if (latest.btstart != 1 || strcmp(d.handsfree, "qualified")) {
+    const char *skipped = strcmp(d.handsfree, "qualified") ? d.handsfree : latest.btstart != 1 ? "btstart" : NULL;
+    if (skipped) {
         note("activation_fallback skipped=%s connected_ms=%lld service=%d state=%d device=%d result=%d btstart=%d handsfree=%s",
-             strcmp(d.handsfree, "qualified") ? d.handsfree : "btstart", (long long)(now - d.connected_at),
+             skipped, (long long)(now - d.connected_at),
              fields[0], fields[1], fields[2], fields[3], latest.btstart, d.handsfree);
         return;
     }
@@ -1272,7 +1273,8 @@ static void minute_sample(const char *transport, int64_t *next, int64_t *until)
         *until = *next;
 }
 
-/* A held dial can outlive the stock owner. Sample only on eligible health ticks. */
+/* A held dial can outlive the stock owner. Sample only on eligible health
+   ticks: each one for 60 s per dial, then at most one per 30 s. */
 static int stock_retry_ready(int health, int64_t now)
 {
     static unsigned dial;
@@ -1320,6 +1322,7 @@ static int run(void)
 {
     int busfd = -1, worker_started = 0, ap_was_ready = 0, bus_attempts = 0;
     int64_t next_bus = 0, next_bds = 0, next_query = 0, boot = wpp_now_ms(), ap_until = 0;
+    int64_t no_dial_at = 0, no_dial_ms = 0;
     int last_query = INT_MIN, watch = -1, read_bus = 1;
     /* Recovery may wait for an old arm or for a previous radio worker.
        Fence both before starting a new AP, while the parent services BCA. */

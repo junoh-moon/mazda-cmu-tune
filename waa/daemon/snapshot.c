@@ -347,101 +347,126 @@ static int service_number(const char *s)
     return *p >= '0' && *p <= '9' ? atoi(p) : -1;
 }
 
-/* An allowlist by zone AND content (adv2 opus-a N1, fable-b N2). Returns 0 to
-   drop, 1 to keep, 2 to keep with phone-number masking (Bluetooth zones). */
+/* BCA writes few lines worth keeping: the Handsfree and wireless AA
+   connection status, its own display debug rows for them, and pairing. */
+static int bca_line(const char *s)
+{
+    int service = service_number(s);
+    if ((service == 1 || service == 16) &&
+        (strstr(s, "ConnectionStatus") || strstr(s, "updateConnectionStatus")))
+        return 1;
+    if (strstr(s, "BCA_DispDbg") && (strstr(s, ") Handsfree ") || strstr(s, ") AA Wireless ")))
+        return 1;
+    return strcasestr(s, "PairingResult") || strcasestr(s, "pairing result") ||
+           strcasestr(s, "AuthResult") || strcasestr(s, "AA Wireless") ||
+           strstr(s, "AndroidAuto pairing") || strstr(s, "BT pairing request");
+}
+
+/* Why the stack refused a LEVEL3 service (adv3 fable-a 2(d)): the zones the
+   stack's own modules log under, or BLUEGO. All five are Blue SDK XLOG level
+   1 (class 0x40): off at the car's logLevel="info" (adv4 fable-a N1). Kept in
+   case the level is raised; the info-level lines are in the BLUEGO words. */
+static const char *const security[] = {"not good enough", "Access is granted", "SecProcessToken",
+                                       "Incoming connection security failure",
+                                       "Link Key Request Negative"};
+/* Clock correlation needs only the newest event rows (75-85 per boot). */
+static const char *const clock_rows[] = {"blm_time_event"};
+/* Vehicle-state and touch rows (BCM callbacks, gear, drive level, touch
+   input) are about a third of the kept bytes and explain no wireless
+   failure (adv4 opus-a E3). */
+static const char *const aapa_noise[] = {"(VehicleDataManagerDbusVbsBcm.cpp:", "(VehicleDataManagerSendGearInfo.cpp:",
+                                         "(VehicleDataManagerSendDriveLevel.cpp:", " SendTouchInput) "};
+/* The radio's owners on this car (adv4 fable-b): the stock network service
+   logs as NMS, the BLM network manager as Generic from its blm_nms_* sources. */
+static const char *const blm_nms[] = {" (blm_nms"};
+/* The receiver aap_service logs under "Std" (a tag several processes share,
+   flush-time stamps): only its session, control and transport modules
+   identify it. */
+static const char *const aap_modules[] = {"::AAP_SESSION::", "::AAP_SESS_WORK::", "::SESSION_CB::",
+                                          "::CC_IFACE::", "::CC_CTRL::", "::TRANS_", "::SSL",
+                                          "::TLS", "::AAP_AUTH", "::VIDEOSINK"};
+/* BlueGo info level on this car (class 0x20): the LEVEL3 refusal and
+   re-authentication path prints the last three (adv4 fable-a N1). */
+static const char *const bluego_words[] = {"rfcomm", "serial", "BGSPP", "SPP_", "ServiceConnect",
+                                           "Accepting channel", "Security", "Authenticat", "pairing mode",
+                                           "latest authentication", "consider repairing"};
+static const char *const bds_words[] = {"Service Connected", "Connected the service", "Service Disconnected",
+                                        "SIGOUT_CONNECT", "SIGOUT_DISCONNECT", "SIGOUT_SERIAL", "AA Wireless",
+                                        "rfcomm", "Serial", "Authenticat", "Security", "Pairing", "hciError",
+                                        "Disconnected with status"};
+
+struct words {
+    const char *const *list;
+    size_t n;
+    char *(*find)(const char *, const char *);
+};
+#define WORDS(list, find) {list, sizeof list / sizeof *list, find}
+enum { SCREENED = 1, BLUETOOTH = 2 };
+
+/* An allowlist by zone AND content (adv2 opus-a N1, fable-b N2). The zone is
+   the second field; a line of no listed zone is dropped. In its zone a line
+   goes through, in this order:
+     1. drop: one of the zone's drop words              -> dropped
+     2. private_text() (every zone but kernel)          -> dropped
+     3. a security word (zones marked so)               -> kept
+     4. bluetooth_private() (BLUETOOTH zones)           -> dropped
+     5. the zone's own rule, or else its keep words     -> kept if one matches
+        (a zone with neither is kept whole)
+   Kept lines return the zone's class: 1 as is, 2 with phone-number masking
+   too (adv3 opus-a J1, fable-b N2), 3 a clock row (the newest two only).
+   Zone tags never prefix one another, so the table order does not matter. */
+static const struct zone {
+    const char *tag;
+    int kept, screens, security;
+    struct words drop, keep;
+    int (*rule)(const char *);
+} zones[] = {
+    /* not the hub_events spam (~30 B/s on this car); its own name screen */
+    {"kernel[", 1, 0, 0, {0}, {0}, kernel_line},
+    {"hostapd", 1, SCREENED, 0, {0}, {0}, NULL},
+    {"udhcpd", 1, SCREENED, 0, {0}, {0}, NULL},
+    {"AAPVIDEO", 1, SCREENED, 0, {0}, {0}, NULL},
+    {"BLM_TIME[", 3, SCREENED, 0, {0}, WORDS(clock_rows, strstr), NULL},
+    {"BLM_AAPA[", 2, SCREENED, 0, WORDS(aapa_noise, strstr), {0}, NULL},
+    {"MMUI_ANDROIDAUTO[", 2, SCREENED, 0, {0}, {0}, NULL},
+    {"NMS[", 2, SCREENED, 0, {0}, {0}, NULL},
+    {"Generic[", 2, SCREENED, 0, {0}, WORDS(blm_nms, strstr), NULL},
+    {"Std[", 2, SCREENED, 0, {0}, WORDS(aap_modules, strstr), NULL},
+    {"MeSec", 2, SCREENED, 0, {0}, WORDS(security, strstr), NULL},
+    {"MEIF", 2, SCREENED, 0, {0}, WORDS(security, strstr), NULL},
+    {"RFCOMM", 2, SCREENED, 0, {0}, WORDS(security, strstr), NULL},
+    {"BLUEGO[", 2, SCREENED | BLUETOOTH, 1, {0}, WORDS(bluego_words, strcasestr), NULL},
+    {"BCA[", 2, SCREENED | BLUETOOTH, 0, {0}, {0}, bca_line},
+    {"BDS[", 2, SCREENED | BLUETOOTH, 0, {0}, WORDS(bds_words, strcasestr), NULL},
+};
+
+static int has(const char *s, const struct words *w)
+{
+    return w->n && first_of(s, w->list, w->n, w->find);
+}
+
+/* Returns 0 to drop, else the zone's class (see the table). */
 static int oem_line(const char *s)
 {
-    /* The zone is the second field: decide it before any content check
-       (most of a segment is other zones; this keeps the scan cheap). */
+    /* Decide the zone before any content check (most of a segment is other
+       zones; this keeps the scan cheap). The set holds every tag's first letter. */
     const char *zone = strchr(s, ' ');
     if (!zone || !strchr(" hukBASMRNG", zone[1]))
         return 0;
-    const char *z = zone + 1;
-#define AT(tag) (!strncmp(z, tag, sizeof tag - 1))
-    if (!(AT("hostapd") || AT("udhcpd") || AT("kernel[") || AT("BLM_AAPA[") || AT("AAPVIDEO") ||
-          AT("MMUI_ANDROIDAUTO[") || AT("BLM_TIME[") || AT("NMS[") || AT("Generic[") || AT("Std[") ||
-          AT("BLUEGO[") || AT("BCA[") || AT("BDS[") || AT("MeSec") || AT("MEIF") || AT("RFCOMM")))
-        return 0;
-    if (AT("kernel[")) /* not the hub_events spam (~30 B/s on this car) */
-        return kernel_line(s);
-    if (private_text(s))
-        return 0;
-    /* Why the stack refused a LEVEL3 service (adv3 fable-a 2(d)); the zones
-       the stack's own modules log under, or BLUEGO. All five are Blue SDK
-       XLOG level 1 (class 0x40): off at the car's logLevel="info" (adv4
-       fable-a N1). Kept in case the level is raised; the info-level lines
-       are in the BLUEGO words below. */
-    static const char *const security[] = {"not good enough", "Access is granted", "SecProcessToken",
-                                           "Incoming connection security failure",
-                                           "Link Key Request Negative"};
-    int stack = AT("MeSec") || AT("MEIF") || AT("RFCOMM");
-    if ((stack || AT("BLUEGO[")) && FIRST(s, security, strstr))
-        return 2;
-    if (stack)
-        return 0;
-    /* Clock correlation needs only the newest event rows (75-85 per boot). */
-    if (AT("BLM_TIME["))
-        return strstr(s, "blm_time_event") ? 3 : 0;
-    if (AT("hostapd") || AT("udhcpd") || AT("AAPVIDEO"))
-        return 1;
-    /* Numbers and device serials are masked here too (adv3 opus-a J1, fable-b N2).
-       Vehicle-state and touch rows (BCM callbacks, gear, drive level, touch
-       input) are about a third of the kept bytes and explain no wireless
-       failure (adv4 opus-a E3). */
-    static const char *const noise[] = {"(VehicleDataManagerDbusVbsBcm.cpp:", "(VehicleDataManagerSendGearInfo.cpp:",
-                                        "(VehicleDataManagerSendDriveLevel.cpp:", " SendTouchInput) "};
-    if (AT("BLM_AAPA["))
-        return FIRST(s, noise, strstr) ? 0 : 2;
-    if (AT("MMUI_ANDROIDAUTO["))
-        return 2;
-    /* The radio's owners on this car (adv4 fable-b): the stock network
-       service logs as NMS, the BLM network manager as Generic from its
-       blm_nms_* sources. Same screens and masks as the other zones. */
-    if (AT("NMS["))
-        return 2;
-    if (AT("Generic["))
-        return strstr(s, " (blm_nms") ? 2 : 0;
-    /* The receiver aap_service logs under "Std" (a tag several processes
-       share, flush-time stamps): only its session, control and transport
-       modules identify it. */
-    if (AT("Std[")) {
-        static const char *const modules[] = {"::AAP_SESSION::", "::AAP_SESS_WORK::", "::SESSION_CB::",
-                                              "::CC_IFACE::", "::CC_CTRL::", "::TRANS_", "::SSL",
-                                              "::TLS", "::AAP_AUTH", "::VIDEOSINK"};
-        return FIRST(s, modules, strstr) ? 2 : 0;
-    }
-    if ((AT("BLUEGO[") || AT("BCA[") || AT("BDS[")) && bluetooth_private(s))
-        return 0;
-    if (AT("BLUEGO[")) {
-        /* Info level on this car (BlueGo class 0x20): the LEVEL3 refusal and
-           re-authentication path prints these (adv4 fable-a N1). */
-        static const char *const words[] = {"rfcomm", "serial", "BGSPP", "SPP_", "ServiceConnect",
-                                            "Accepting channel", "Security", "Authenticat", "pairing mode",
-                                            "latest authentication", "consider repairing"};
-        return FIRST(s, words, strcasestr) ? 2 : 0;
-    }
-    if (AT("BCA[")) {
-        int service = service_number(s);
-        if ((service == 1 || service == 16) &&
-            (strstr(s, "ConnectionStatus") || strstr(s, "updateConnectionStatus")))
-            return 2;
-        if (strstr(s, "BCA_DispDbg") && (strstr(s, ") Handsfree ") || strstr(s, ") AA Wireless ")))
-            return 2;
-        if (strcasestr(s, "PairingResult") || strcasestr(s, "pairing result") ||
-            strcasestr(s, "AuthResult") || strcasestr(s, "AA Wireless") ||
-            strstr(s, "AndroidAuto pairing") || strstr(s, "BT pairing request"))
-            return 2;
-        return 0;
-    }
-    if (AT("BDS[")) {
-        static const char *const words[] = {"Service Connected", "Connected the service", "Service Disconnected",
-                                            "SIGOUT_CONNECT", "SIGOUT_DISCONNECT", "SIGOUT_SERIAL", "AA Wireless",
-                                            "rfcomm", "Serial", "Authenticat", "Security", "Pairing", "hciError",
-                                            "Disconnected with status"};
-        return FIRST(s, words, strcasestr) ? 2 : 0;
+    for (const struct zone *z = zones; z < zones + sizeof zones / sizeof *zones; z++) {
+        if (strncmp(zone + 1, z->tag, strlen(z->tag)))
+            continue;
+        if (has(s, &z->drop) || ((z->screens & SCREENED) && private_text(s)))
+            return 0;
+        if (z->security && FIRST(s, security, strstr))
+            return z->kept;
+        if ((z->screens & BLUETOOTH) && bluetooth_private(s))
+            return 0;
+        if (z->rule ? !z->rule(s) : z->keep.n && !has(s, &z->keep))
+            return 0;
+        return z->kept;
     }
     return 0;
-#undef AT
 }
 
 /* One OEM line through the snapshot's verdict and masks (the real-corpus
@@ -670,15 +695,14 @@ void keep_oem_archives(const char *why)
             unlink(dest); /* a partial or moving copy is not evidence */
         if (!reason)
             bytes += (unsigned long long)before.st_size;
+        char size[24];
+        if (!reason)
+            snprintf(size, sizeof size, "%lld", (long long)before.st_size);
         char *list = reason ? skipped : kept;
         size_t *at = reason ? &sk : &kn;
-        if (*at < sizeof kept - 96) {
-            if (reason)
-                *at += (size_t)snprintf(list + *at, sizeof kept - *at, "%s%s:%s", *at ? "," : "", best[i].name, reason);
-            else
-                *at += (size_t)snprintf(list + *at, sizeof kept - *at, "%s%s:%lld", *at ? "," : "", best[i].name,
-                                        (long long)before.st_size);
-        }
+        if (*at < sizeof kept - 96)
+            *at += (size_t)snprintf(list + *at, sizeof kept - *at, "%s%s:%s", *at ? "," : "", best[i].name,
+                                    reason ? reason : size);
     }
     note("oem_archives why=%s kept=%s skipped=%s candidates=%u kept_bytes=%llu", why, kn ? kept : "none",
          sk ? skipped : "none", seen, bytes);

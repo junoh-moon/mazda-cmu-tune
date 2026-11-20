@@ -81,7 +81,21 @@ verify_payload() {
 if [ -e "$run" ] || [ -L "$run" ]; then
     [ -d "$run" ] && [ ! -L "$run" ] || timeout_result unsafe_ap_state
 fi
-if [ -e "$shim/ctl" ] || [ -L "$shim/ctl" ]; then
+# Nothing left to reconcile: no daemon ran at this call, no AP request, the
+# receiver reports an idle, confirmed, untorn session and this boot's
+# snapshot is the daemon's exit. Running --reconcile-stop again would only
+# append rows after a verified export (SAVE LOGS, then REMOVE in one boot).
+settled() {
+    [ "$daemon_seen" = no ] && [ ! -e "$run/request" ] && [ ! -L "$run/request" ] || return 1
+    [ -f "$shim/state" ] && [ ! -L "$shim/state" ] && [ -f "$state/volatile.snap" ] || return 1
+    awk 'NR == 1 {for (i = 1; i <= NF; i++) {eq = index($i, "="); v[substr($i, 1, eq - 1)] = substr($i, eq + 1)}}
+        END {exit !(NR == 1 && v["state"] == "idle" && v["cleanup"] == "confirmed" &&
+            v["teardown"] == "0" && v["retired"] == "0")}' "$shim/state" || return 1
+    now=$(cat "$ROOT/proc/sys/kernel/random/boot_id") || return 1
+    awk -v head="waa-snapshot-v1 boot=$now" 'NR==1 && $0==head{ok++} NR==2 && $0=="event=exit"{ok++}
+        END{exit !(ok==2 && $0=="[end]")}' "$state/volatile.snap"
+}
+if { [ -e "$shim/ctl" ] || [ -L "$shim/ctl" ]; } && ! settled; then
     verify_payload waa-daemon ap/ap.sh ap/lib.sh
     # Keep launch.lock and the durable stop fence across the lifetime-lock handoff.
     flock -u 7 || timeout_result daemon_lock

@@ -50,6 +50,12 @@ awk -v action=add -v wireless=1 -f edit_autostart.awk /usr/bin/autostart > /tmp/
 cat /tmp/with-wireless > /usr/bin/autostart''', 'Supply installer-owned caller for replica')
             if not r.check('integration caller installed', rc == 0):
                 return r.summary()
+        # waa-arm refuses while the product is in probation (adv3 fix A1): this
+        # replica stands for the owner's confirmed first boot after the install.
+        rc, out = r.guest(['/bin/sh', '/data_persist/mx5-aa-dr/tools/waa_arm.sh'], label='Arm refused in probation')
+        r.check('arm refused in probation', rc == 1 and 'waa_arm_result=off reason=probation' in out)
+        state = r.base / 'guard/persist-state'
+        state.write_text(state.read_text().replace('\nprobation=yes\n', '\nprobation=no\n'))
         rc, out = r.guest(['/bin/sh', '/data_persist/mx5-aa-dr/tools/waa_arm.sh'], label='Explicit test authorization')
         if not r.check('single arm', rc == 0 and 'waa_arm_result=armed' in out):
             return r.summary()
@@ -103,7 +109,31 @@ echo fixture-journal > /data_persist/mx5-aa-dr/logs/trace.0.jsonl
 cat /proc/sys/kernel/random/boot_id > /data_persist/mx5-aa-dr/logs/capture.done
 cp credentials /data_persist/mx5-aa-dr/backups/old-wireless/credentials || exit 1
 cp credentials /data_persist/mx5-aa-dr/backups/old-wireless/autostart.before || exit 1
+# The branch the car always takes (adv3 opus-b R1): jciAAPA's control FIFO
+# exists, so stop_waa.sh runs the installed waa-daemon --reconcile-stop under
+# the stock BusyBox "timeout -t". A stand-in for the shim publishes an armed
+# attempt and answers the reconciling "end" the way the shim does.
+mkdir -m 700 /tmp/waa && mkfifo -m 600 /tmp/waa/ctl || exit 1
+st() {  # the daemon reads only a 0600 state file in the 0700 directory
+    umask 077
+    printf 'aap_session=1 activated=0 pairreq=0 cleanup=confirmed future=ignored ready=0 why=busy drain=ok retired=0 overflow=0 gen=replica-1 seq=%s state=%s pin=ok wired_busy=0 teardown=0 serial=WAA-BCA1 ended=%s last_end=%s last_detail=0 cmd_seq=%s last_cmd=%s\n' "$@" > /tmp/waa/state.new &&
+        mv /tmp/waa/state.new /tmp/waa/state
+}
+st 1 armed 0 none 0 arm-ok
+(
+    exec 3<>/tmp/waa/ctl
+    while IFS= read -r line <&3; do
+        echo "$line" >> /tmp/standin.log
+        [ "$line" != end ] || st 2 idle 1 stop 1 end
+    done
+) &
+standin=$!
 /bin/sh /tmp/mnt/sda1/export_logs.sh /tmp/mnt/sda1
+rc=$?
+kill "$standin" 2>/dev/null
+echo "standin_commands=$(tr '\n' ',' < /tmp/standin.log 2>/dev/null)"
+echo "daemon_startups=$(grep -c 'startup boot=' /data_persist/waa/daemon.log) daemon_exits=$(grep -c 'exit reason=stop-marker' /data_persist/waa/daemon.log)"
+exit "$rc"
 '''
         backup = r.base / 'backups/old-wireless'
         backup.mkdir()
@@ -113,6 +143,8 @@ cp credentials /data_persist/mx5-aa-dr/backups/old-wireless/autostart.before || 
         if not r.check('real daemon starts, freezes and exports its final row',
                        rc == 0 and 'wireless_export=verified' in out):
             return r.summary()
+        r.check('SAVE LOGS took the reconcile branch: the stand-in got "end", a second startup/exit pair',
+                'standin_commands=end,' in out and 'daemon_startups=2 daemon_exits=2' in out)
         archive, = [p for p in (r.root / 'tmp/mnt/sda1').glob('mx5dr-logs-*.tar*')
                     if not p.name.endswith('.sha256')]
         key = leaked.read_bytes().splitlines()[1]

@@ -6,14 +6,26 @@ waa_members='daemon.log daemon.log.1 state state.bad bt-fail disable-next-start 
 waa_daemon_probe() (
     state=$persist/waa
     waa_private_dir "$state" || { echo 'daemon_running_at_save=unknown'; exit 0; }
+    # Read-only: a state directory that cannot be written is not a held lock
+    # (adv3 D6); a lock that cannot even be opened is indeterminate.
     if [ -f "$state/lock" ] && [ ! -L "$state/lock" ]; then
-        if ( exec 7>>"$state/lock" && flock -n 7 ); then running=no; else running=yes; fi
+        if ! ( exec 7<"$state/lock" ) 2>/dev/null; then running=unknown
+        elif ( exec 7<"$state/lock" && flock -n 7 ); then running=no; else running=yes; fi
     else
         running=no
     fi
     echo "daemon_running_at_save=$running"
-    [ "$running" = no ] || exit 0
+    # A power cut is not a crash: the daemon's record names the boot it ran in.
     boot=$(cat "$ROOT/proc/sys/kernel/random/boot_id" 2>/dev/null) || boot=
+    log_boot=
+    if [ -f "$state/state" ] && [ ! -L "$state/state" ]; then
+        read -r log_boot rest < "$state/state" 2>/dev/null || log_boot=
+    fi
+    case "$log_boot" in *[!0-9a-f-]*) log_boot=invalid;; esac
+    echo "log_boot=${log_boot:-none}"
+    case "$boot" in *[!0-9a-f-]*) boot=;; esac
+    echo "current_boot=${boot:-unknown}"
+    [ "$running" != yes ] || exit 0
     creds=$state/credentials
     [ -f "$creds" ] && [ ! -L "$creds" ] || creds=/dev/null
     for log in daemon.log daemon.log.1; do

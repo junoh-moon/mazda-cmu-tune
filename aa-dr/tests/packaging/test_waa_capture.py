@@ -69,6 +69,7 @@ class WirelessEvidence(unittest.TestCase):
         (state / 'credentials').write_bytes(b'Mazda-AA-0badc0de\n' + key + b'\n')
         (state / 'lock').write_bytes(b'')
         (state / 'daemon.log').write_text('100 startup boot=x\n200 ap_ready ip=192.168.53.1\n')
+        (state / 'state').write_text('a1234567-0123-4321-aaaa-bbbbbbbbbbbb 0 0 0 0 boot 0 0\n')
         boot = (f.root / 'proc/sys/kernel/random/boot_id').read_text().strip()
         (state / 'daemon.died').write_text(f'daemon_gone boot=old-boot mono_ms=1\n'
                                            f'daemon_gone boot={boot} mono_ms=250 boottime_ms=250 realtime_ms=9 guard_pid=7\n')
@@ -76,9 +77,22 @@ class WirelessEvidence(unittest.TestCase):
         (state / 'volatile.first').write_bytes(first)
         with f.archive(f.run_export()) as tar:
             text = tar.extractfile(f.member(tar, 'wireless-daemon.txt')).read().decode()
-            self.assertEqual(text, 'daemon_running_at_save=no\ndaemon_last_row=200 ap_ready ip=192.168.53.1\n'
+            self.assertEqual(text, f'daemon_running_at_save=no\nlog_boot=a1234567-0123-4321-aaaa-bbbbbbbbbbbb\n'
+                             f'current_boot={boot}\ndaemon_last_row=200 ap_ready ip=192.168.53.1\n'
                              f'daemon_died=daemon_gone boot={boot} mono_ms=250 boottime_ms=250 realtime_ms=9 guard_pid=7\n')
             self.assertEqual(tar.extractfile(f.member(tar, 'wireless/volatile.first')).read(), first)
+        # adv3 D6: a lock that cannot be opened for writing (read-only state)
+        # is not a running daemon; one that cannot be opened at all is unknown.
+        for mode, word in ((0o400, 'no'), (0o000, 'unknown')):
+            (state / 'lock').chmod(mode)
+            existing = set(f.dest.glob('*.partial'))
+            f.run_export()  # the stop itself cannot take a read-only lock: a partial archive
+            archive, = set(f.dest.glob('*.partial')) - existing
+            with tarfile.open(archive) as tar:
+                text = tar.extractfile(f.member(tar, 'wireless-daemon.txt')).read().decode()
+            self.assertTrue(text.startswith(f'daemon_running_at_save={word}\n'), text)
+            self.assertIn('daemon_last_row=200 ap_ready ip=192.168.53.1\n', text)
+        (state / 'lock').chmod(0o600)
         # A first-failure copy holding the key fails the export, never leaks it.
         (state / 'volatile.first.1').write_bytes(b'waa-snapshot-v1 boot=y\n' + key.upper() + b'\n[end]\n')
         existing = set(f.dest.glob('*.partial'))

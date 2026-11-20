@@ -195,8 +195,14 @@ class DebugExportTests(unittest.TestCase):
         # adv1 C3: the live segment (syslog-ng rotates at 512 KiB) is taken whole.
         live = b'first line of the live segment\n' + b'y' * (500 * 1024) + b'just before SAVE LOGS\n'
         (running / 'log').write_bytes(live)
+        # adv3 fable-b T1: the daemon's kept archives travel the same way.
+        keep = self.root / 'tmp/waa-oem'
+        keep.mkdir(parents=True, mode=0o700)
+        (keep / 'log_0007.tar.gz').write_bytes(b'kept archive bytes')
         with self.archive(self.run_export()) as tar:
             self.assertEqual(tar.extractfile(self.member(tar, 'oem-logs/running/log.txt')).read(), live)
+            self.assertEqual(tar.extractfile(self.member(tar, 'oem-logs/incident/log_0007.tar.gz.txt')).read(),
+                             b'kept archive bytes')
             report = tar.extractfile(self.member(tar, 'collection.txt')).read().decode()
             self.assertIn('tmp/redirlogs/stdout.metadata=fifo', report)
             self.assertFalse(any(m.name.endswith('redirlogs/stdout.txt') for m in tar))

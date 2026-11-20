@@ -204,6 +204,9 @@ oem_log_directory() {
 # a second persistent archive. Their boot/session provenance is not inferred.
 printf 'oem_log_scope=retained_unknown_boot\n' >> "$report"
 oem_log_directory running "$ROOT/var/log/running_log"
+# The wireless daemon's copy of the newest archived segments at its first
+# failure of the boot (tmpfs, raw like the ring itself; adv3 fable-b T1).
+[ ! -d "$ROOT/tmp/waa-oem" ] || oem_log_directory incident "$ROOT/tmp/waa-oem"
 [ "$persist_ok" != 1 ] || oem_log_directory errors "$persist/log/error_logs"
 
 # SM writes its reset reports (meminfo, ps, top, kernel thread stacks, df, dmesg) to /data just

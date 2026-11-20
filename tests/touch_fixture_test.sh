@@ -13,6 +13,12 @@ pass=0; failn=0
 ok() { pass=$((pass+1)); echo "ok   $*"; }
 bad() { failn=$((failn+1)); echo "FAIL $*"; }
 check() { if eval "$2"; then ok "$1"; else bad "$1"; fi; }
+# The fixture runs the built package (out/cmutune), not car/: a package built before the last
+# change of car/ would test old code. Every car/ file the package carries must be the same bytes.
+for f in "$REPO"/car/*; do
+    n=${f##*/}; [ -f "$PKG/$n" ] || continue
+    cmp -s "$f" "$PKG/$n" || { echo "FAIL out/cmutune/$n is older than car/$n: run tools/build_package.py first"; exit 1; }
+done
 
 F=$(mktemp -d); trap 'rm -rf "$F"' EXIT
 U=$F/tmp/mnt/sda1

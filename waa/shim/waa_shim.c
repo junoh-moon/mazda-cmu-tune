@@ -1011,7 +1011,6 @@ static int status_observer(void *user, void *info)
     if (!O.retired) {
         int cur = O.owner == OWN_WIRELESS ? O.owner_attempt == O.attempt
                 : O.owner == OWN_NONE && O.state >= ST_STARTING; /* current attempt's session */
-        int down = st == WAA_ST_DISCONNECTED || st == WAA_ST_INVALID;
         if (O.detach_pending && cur && st != WAA_ST_TCP_ACCEPTED && O.owner == OWN_WIRELESS) {
             O.detach_pending = 0; /* the receiver answered the attempt's start */
             enqueue_fake_locked(K_FAKE_DETACH, O.attempt);
@@ -1052,7 +1051,7 @@ static int status_observer(void *user, void *info)
         } else if (cur) {
             if ((st == WAA_ST_CONNECTING || st == WAA_ST_CONNECTED) && O.owner == OWN_WIRELESS) O.progress = 1;
             if (st == WAA_ST_CONNECTED && O.state == ST_STARTING && O.owner == OWN_WIRELESS) { O.state = ST_ACTIVE; O.seq++; }
-            if (down && O.state >= ST_STARTING) {
+            if (down_status && O.state >= ST_STARTING) {
                 end_locked(st ? END_DISCONNECTED : END_SESSION_GONE, st ? detail : 0);
                 if (O.detach_pending) { O.detach_pending = 0; enqueue_fake_locked(K_FAKE_DETACH, O.attempt); }
                 pre = 1;
@@ -1105,12 +1104,18 @@ static int current_wireless_locked(void)
 {
     return !O.retired && O.state >= ST_STARTING && O.owner == OWN_WIRELESS && O.owner_attempt == O.attempt;
 }
+/* g_mx held: set a latch of the current wireless attempt once; 1 iff this call set it */
+static int latch_locked(int *flag)
+{
+    int mine = current_wireless_locked() && !*flag;
+    if (mine) { *flag = 1; O.seq++; }
+    return mine;
+}
 /* H4b (libaap_interface callback thread): the phone's in-session Bluetooth pairing request. */
 static int btpair_observer(void *user, void *event)
 {
     LOCK();
-    int mine = current_wireless_locked() && !O.pairreq;
-    if (mine) { O.pairreq = 1; O.seq++; }
+    int mine = latch_locked(&O.pairreq);
     UNLOCK();
     push(EV_PAIRREQ, (uint32_t)mine, 0);
     if (mine) wake();
@@ -1125,8 +1130,7 @@ EXPORT void *JCIDBUS_signal_create(const char *path, const char *iface, const ch
     if (g_pin == PIN_OK && member && member[0] == 'N' && !strcmp(member, WAA_ACTIVATION_SIGNAL)) {
         if (from_blm(__builtin_return_address(0))) {
             LOCK();
-            int mine = current_wireless_locked() && !O.activated;
-            if (mine) { O.activated = 1; O.seq++; }
+            int mine = latch_locked(&O.activated);
             UNLOCK();
             push(EV_ACTIVATED, (uint32_t)mine, 0);
             if (mine) wake();
@@ -1140,8 +1144,7 @@ EXPORT void *JCIDBUS_signal_create(const char *path, const char *iface, const ch
         int start = member[0] == 'S', mine = 0;
         if (start) {
             LOCK();
-            mine = current_wireless_locked() && !O.btstart;
-            if (mine) { O.btstart = 1; O.seq++; }
+            mine = latch_locked(&O.btstart);
             UNLOCK();
         }
         push(EV_BT_SIGNAL, start ? 2 : 1, (uint32_t)mine);

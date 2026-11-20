@@ -138,7 +138,7 @@ MUTATIONS = {
     47: ("J2: the cached BLM range accepts any caller", ["L0"], [
         ("    if (g_blm_hi) return (uintptr_t)ra >= g_blm_lo && (uintptr_t)ra < g_blm_hi;", "    if (g_blm_hi) return 1;")]),
     49: ("adv3: StartBtConnection is not latched for the attempt (btstart stays 0)", ["L0", "L3"], [
-        ("            if (mine) { O.btstart = 1; O.seq++; }", "            if (mine) { O.seq++; }")]),
+        ("            mine = latch_locked(&O.btstart);\n", "            mine = latch_locked(&O.btstart);\n            O.btstart = 0;\n")]),
     50: ("adv3: btstart is not reset at the next attempt", ["L0"], [
         ("O.activated = O.pairreq = O.btstart = 0;", "O.activated = O.pairreq = 0;")]),
     # caught by the joined gate (car profile, --negative-controls), not by this gate's levels

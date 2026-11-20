@@ -169,14 +169,27 @@ ANS = WORK / 'answers'; DLOG = WORK / 'dialogs'; RLOG = WORK / 'reboots'
 dlg = F / 'jci/tools/jci-dialog'
 if dlg.exists() or dlg.is_symlink():
     dlg.unlink()
+# An answer is a number (the button's position) or @LABEL (the button with that label, wherever it
+# sits: the first screen has two buttons, or three with WIRELESS AA in the middle). ?@LABEL is
+# pressed only when this screen has that button; otherwise it is skipped for the next answer.
 dlg.write_text(f'''#!/bin/sh
-kind=$1; text=''
-for a in "$@"; do case "$a" in --text=*) text=${{a#--text=}};; esac; done
+kind=$1; text=''; l0=; l1=; l2=
+for a in "$@"; do case "$a" in --text=*) text=${{a#--text=}};; --ok-label=*) l0=${{a#--ok-label=}};;
+    --cancel-label=*) l1=${{a#--cancel-label=}};; --button3-label=*) l2=${{a#--button3-label=}};; esac; done
 echo "$kind|$text" >> {DLOG}
 [ "$kind" = --info ] && exit 0
-a=$(head -n 1 {ANS} 2>/dev/null); sed -i 1d {ANS} 2>/dev/null
-[ -n "$a" ] || {{ echo NO_ANSWER >> {DLOG}; exit 9; }}
-exit "$a"
+while :; do
+    a=$(head -n 1 {ANS} 2>/dev/null); sed -i 1d {ANS} 2>/dev/null
+    [ -n "$a" ] || {{ echo NO_ANSWER >> {DLOG}; exit 9; }}
+    case "$a" in
+        '?@'*|@*) want=${{a#\\?}}; want=${{want#@}}
+            if [ "$want" = "$l0" ]; then exit 0; elif [ "$want" = "$l1" ]; then exit 1
+            elif [ -n "$l2" ] && [ "$want" = "$l2" ]; then exit 2; fi
+            case "$a" in '?@'*) continue;; esac
+            echo "NO_LABEL $want" >> {DLOG}; exit 9;;
+        *) exit "$a";;
+    esac
+done
 ''')
 dlg.chmod(0o755)
 ds = F / 'usr/bin/dbus-send'
@@ -244,6 +257,15 @@ def boot(enable):
         c = guard('confirm'); out.append(f'confirm={c.returncode} {c.stderr.strip()}')
     print('     boot: ' + '; '.join(out), flush=True)
 
+def collector_ack():
+    """Stand-in for the collector, which this emulation does not run: its freeze acknowledgement
+    of the current boot (logs/capture.done), as the collector writes it when SAVE LOGS stops it.
+    Only for a stick with the wireless parts: with wireless evidence AA DR verifies the capture
+    before it calls the wireless logs complete (a save without it stays "not complete", by design),
+    while the save without wireless already passes on an unconfirmed freeze."""
+    if (USB / 'waa_arm.sh').exists() and (F / 'data_persist/mx5-aa-dr/logs').is_dir():
+        (F / 'data_persist/mx5-aa-dr/logs/capture.done').write_text((proc / 'sys/kernel/random/boot_id').read_text())
+
 def rebaseline_check():
     r = subprocess.run([str(CMU_SH), str(F / 'data_persist/mx5-aa-dr/tools/rebaseline.sh'), '--check'],
                        env=ENV, text=True, capture_output=True, stdin=subprocess.DEVNULL)
@@ -299,7 +321,7 @@ else:
 AT_CONF = md5(oa / 'libpatch.conf')
 check('MORE, CLOSE changes nothing', md5(F / 'jci/sm/sm.conf') == SM_OLD and not rb.strip())
 
-r, d, rb = run_touch(1, label=f'v{NEW}-install')
+r, d, rb = run_touch('@INSTALL', label=f'v{NEW}-install')
 check('INSTALL: no failure screen', 'Stopped at' not in d and 'Cannot install' not in d, d)
 check(f'INSTALL: CMU TUNE {NEW}', ct_version() == NEW, ct_version())
 check('INSTALL: exactly one SafeReboot request', rb.count('SafeReboot') == 1, rb)
@@ -327,7 +349,40 @@ boot(enable=False)
 rc, res = rebaseline_check()
 check('after the restart: AA DR still matches', (rc, res) == (0, 'result=match'), f'{rc} {res}')
 
-r, d, rb = run_touch(1, 0, label=f'v{NEW}-again-save-logs')
+# The wireless AA parts (an AA DR bundle with waa_arm.sh): INSTALL prepares them and leaves them off.
+WG = F / 'data_persist/mx5-aa-dr/guard'
+if (USB / 'waa_arm.sh').exists():
+    prep = (WG / 'waa-prepare').read_text() if (WG / 'waa-prepare').exists() else 'missing'
+    check('INSTALL (wireless stick): the wireless parts are prepared on the car', 'prepared=yes\nreason=ok' in prep, prep)
+    check('INSTALL (wireless stick): wireless is off (no authorization for any start)', not (WG / 'waa-arm').exists())
+    # touch.sh reads the wireless state from the installed guard. That is the production ARM build:
+    # it refuses a non-root user, and this emulation's shell cannot start an ARM program anyway, so
+    # every other run here reads "unusable". For this one read-only run the installed file is a
+    # wrapper around GUARD (the same guard.cpp, the testing build every boot() here uses); the
+    # installed bytes are put back right after it.
+    g = WG / 'mx5dr-guard'; keep = g.read_bytes(); mode = g.stat().st_mode
+    SM_W, AUTO_W = md5(F / 'jci/sm/sm.conf'), md5(F / 'usr/bin/autostart')
+    g.unlink(); g.write_text(f'#!/bin/sh\nexec {GUARD} "$@"\n'); g.chmod(0o755)
+    try:
+        r, d, rb = run_touch('@WIRELESS AA', '@BACK', '@MORE', '@CLOSE', label=f'v{NEW}-wireless-status')
+    finally:
+        g.unlink(); g.write_bytes(keep); os.chmod(g, mode)
+    st = d.split('\n--', 2)[1] if d.count('\n--') >= 1 else ''
+    print(f'     wireless status screen: {st[:200]!r}', flush=True)
+    check('wireless stick: the first screen offers WIRELESS AA (pressed by its label)', 'NO_LABEL' not in d and 'NO_ANSWER' not in d, d)
+    check("wireless stick: the status screen is a real reading, not \"Can't tell\"", "Can't tell" not in d, d)
+    check('wireless stick, after INSTALL and one confirmed restart: off with TURN ON (screen 2)',
+          'Wireless Android Auto is off.' in st, st)
+    check('wireless status run changed nothing: no authorization, sm.conf and autostart as before, guard bytes back',
+          not (WG / 'waa-arm').exists() and md5(F / 'jci/sm/sm.conf') == SM_W and md5(F / 'usr/bin/autostart') == AUTO_W
+          and g.read_bytes() == keep and not rb.strip())
+    rc, res = rebaseline_check()
+    check('wireless status run: AA DR still matches', (rc, res) == (0, 'result=match'), f'{rc} {res}')
+else:
+    print('     (no wireless parts on this stick: the wireless checks do not apply)', flush=True)
+
+collector_ack()
+r, d, rb = run_touch('@SAVE LOGS', '?@SAVE LOGS', '@LATER', label=f'v{NEW}-again-save-logs')
 check('second run: Everything is up to date', 'Everything is up to date' in d, d)
 logs = sorted(USB.glob('logs-*'))
 check('SAVE LOGS: one logs folder with cmu-tune/ and aa-dr/', len(logs) == 1 and (logs[0] / 'cmu-tune').is_dir()
@@ -343,7 +398,7 @@ if logs:
     check('SAVE LOGS: AA DR archive matches its .sha256', ok)
 boot(enable=False)
 
-r, d, rb = run_touch(0, 2, 1, 1, label=f'v{NEW}-reinstall')
+r, d, rb = run_touch('@MORE', '@TOOLS', '@REINSTALL', 1, label=f'v{NEW}-reinstall')
 check('REINSTALL: no failure screen', 'Stopped at' not in d and 'Cannot install' not in d, d)
 check('REINSTALL: one SafeReboot request', rb.count('SafeReboot') == 1, rb)
 boot(enable=False)
@@ -351,7 +406,7 @@ rc, res = rebaseline_check()
 check('REINSTALL: AA DR matches after the restart', (rc, res) == (0, 'result=match'), f'{rc} {res}')
 
 logs_before = set(USB.glob('logs-*'))
-r, d, rb = run_touch(0, 2, 2, 1, label=f'v{NEW}-remove')
+r, d, rb = run_touch('@MORE', '@TOOLS', '@REMOVE', 1, '?@RESTART', label=f'v{NEW}-remove')
 check('REMOVE: no failure screen', 'did not finish' not in d and 'could not' not in d, d)
 check('REMOVE: CMU TUNE off (sm.conf back to the files before CMU TUNE)', md5(F / 'jci/sm/sm.conf') == SM0,
       f'{md5(F / "jci/sm/sm.conf")} vs {SM0}')
@@ -370,6 +425,7 @@ check('REMOVE: the mark for the second half is on the stick, the files still on 
 boot(enable=False)
 
 # REMOVE's second half: the stick is still in after the restart, the screen starts by itself
+collector_ack()
 r, d, rb = run_touch(0, label=f'v{NEW}-remove-after-restart')
 saved = [p for p in sorted(USB.glob('logs-*')) if p not in logs_before]
 check('after REMOVE and the restart: the logs of both went to the USB before the deletion',
@@ -401,7 +457,7 @@ r, d, rb = run_touch(0, 0, label=f'v{NEW}-first-screen-clean-car')
 check('clean car: both shown as not installed, and the screen leaves no file on the car',
       'CMU TUNE     not installed' in d and 'AA DR        not installed' in d and not CT_DIR.exists() and not DR_DIR.exists(), d)
 
-r, d, rb = run_touch(1, label=f'v{NEW}-install-after-remove')
+r, d, rb = run_touch('@INSTALL', label=f'v{NEW}-install-after-remove')
 check('INSTALL after REMOVE: no failure screen', 'Stopped at' not in d and 'Cannot install' not in d, d)
 check(f'INSTALL after REMOVE: CMU TUNE {NEW} and AA DR {DR_NEW}', ct_version() == NEW and f'version={DR_NEW}' in installed())
 boot(enable=False)

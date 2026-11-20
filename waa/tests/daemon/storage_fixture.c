@@ -2,6 +2,7 @@
    partial temporary write; the production objects carry no fault switches. */
 #define _GNU_SOURCE
 #include "../../daemon/daemon.h"
+#include <errno.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -31,6 +32,12 @@ int __real_rename(const char *src, const char *dest);
 int __wrap_rename(const char *src, const char *dest)
 {
     boundary("before-rename");
+    /* A partition with room for one snapshot only: the rename into
+       volatile.first fails (adv3 D4). */
+    if (getenv("FIXTURE_FAIL_FIRST") && !strcmp(dest, "volatile.first")) {
+        errno = ENOSPC;
+        return -1;
+    }
     int rc = __real_rename(src, dest);
     boundary("after-rename");
     return rc;
@@ -77,6 +84,13 @@ int main(int argc, char **argv)
     cut = getenv("CUT");
     if (!strcmp(argv[1], "rotate"))
         return snapshot_start(argv[2]) != 0;
-    return snapshot_save("fixture-boot", argv[2], "Mazda-AA-12345678",
+    /* "first:EVENT": the caller's decision that this is a charged or
+       unrecoverable failure (main.c finish/stop_offers, adv3 D1). */
+    const char *event = argv[2];
+    if (!strncmp(event, "first:", 6)) {
+        snapshot_first_next();
+        event += 6;
+    }
+    return snapshot_save("fixture-boot", event, "Mazda-AA-12345678",
                          "0123456789abcdef0123456789abcdef") != 0;
 }

@@ -47,6 +47,81 @@ class Evidence(test_daemon.Trial):
         self.logged("ap receiver_rule packets=3 at=release")
 
 
+    # adv3 D1: volatile.first takes the caller's decision, not a reason name.
+    RECEIVER = "00:20:00.000 Std[] Info (: ) ERR::SSL::40::certificate is not yet valid"
+
+    def oem_with_receiver_line(self):
+        oem = self.root / "running_log"
+        oem.write_text(self.RECEIVER + "\n")
+        self.env.update(WAA_OEM_LOG=str(oem), WAA_KLOG_FILE=str(self.root / "absent"),
+                        WAA_OEM_KEEP=str(self.root / "oem-keep"))
+        return oem
+
+    def rotate_and_stop(self, oem):
+        # The OEM segment rotates (16-60 s early in a boot), then an orderly stop.
+        oem.write_text("00:21:00.000 BLM_AAPA[1] Info (a.c:1 f) later segment\n")
+        (self.state / "daemon.stop").mkdir()
+        self.assertEqual(self.daemon.wait(15), 0)
+        first = (self.state / "volatile.first").read_text()
+        self.assertIn("certificate is not yet valid", first)
+        self.assertNotIn("certificate is not yet valid", (self.state / "volatile.snap").read_text())
+        return first
+
+    def test_first_failure_receiver_disconnect(self):
+        # claude-b F1 / codex-b history 1: receiver error, TCP closed before
+        # activation: the charged end is named "disconnected" by the shim.
+        oem = self.oem_with_receiver_line()
+        self.shim.activated = self.shim.pairreq = 0
+        self.start()
+        m, link = self.connect()
+        self.addCleanup(os.close, m)
+        ssid, key = (self.state / "credentials").read_text().splitlines()
+        ap = dict(ssid=ssid, key=key, ip="192.168.53.1", port=5288, bssid="02:11:22:33:44:55")
+        test_daemon.phone.check_start_request(link.expect(1, 4), ap)
+        test_daemon.phone.handshake(link, ap)
+        link.send(test_daemon.phone.frame(6, test_daemon.phone.pb([(1, 0)])))
+        tcp = test_daemon.socket.create_connection(self.shim.tcp, timeout=2)
+        self.logged("tcp_accepted source=starting")
+        tcp.close()
+        self.logged("finish reason=disconnected failures=1")
+        first = self.rotate_and_stop(oem)
+        self.assertIn("event=disconnected\n", first)
+
+    def test_first_failure_after_recoverable_ap_unavailable(self):
+        # codex-b history 2: a recoverable pre-offer incident does not take the
+        # slot; the later charged offered failure does.
+        oem = self.oem_with_receiver_line()
+        self.start(ready=False)
+        self.logged("ap_start bds=")
+        (self.ap / "stop").touch()
+        self.logged("ap-unavailable")
+        self.assertFalse((self.state / "volatile.first").exists())
+        (self.ap / "stop").unlink(missing_ok=True)
+        (self.ap / "ready-on-up").touch()
+        m, link = self.connect()
+        self.addCleanup(os.close, m)
+        first_frame = link.recv(20, "hold or offer")
+        if first_frame == (9, b""):
+            first_frame = link.recv(20, "offer")
+        self.assertEqual(first_frame[0], 1)
+        link.send(test_daemon.phone.frame(2))
+        link.expect(3, 2)
+        link.send(test_daemon.phone.frame(6, test_daemon.phone.pb([(1, -11)])))
+        self.logged("finish reason=phone-status")
+        first = self.rotate_and_stop(oem)
+        self.assertIn("event=phone-status\n", first)
+
+    def test_disconnect_after_activation_is_not_a_failure(self):
+        # The same "disconnected" after activation is the normal end.
+        self.start()
+        m, link = self.connect()
+        self.addCleanup(os.close, m)
+        tcp = self.happy(link)
+        tcp.close()
+        self.logged("finish reason=disconnected")
+        self.assertFalse((self.state / "volatile.first").exists())
+
+
 if __name__ == "__main__":
     suite = unittest.TestLoader().loadTestsFromNames(
         [f"{Evidence.__name__}.{name}" for name in Evidence.__dict__ if name.startswith("test_")],

@@ -23,14 +23,14 @@ class Storage(unittest.TestCase):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.env = dict(os.environ, WAA_PROC=str(self.root / "proc"),
                         WAA_WLAN_SYS=str(self.root / "wlan"), WAA_DIR=str(self.root / "shim"),
-                        WAA_AP_RUN=str(self.root / "ap"))
+                        WAA_AP_RUN=str(self.root / "ap"), WAA_OEM_KEEP=str(self.root / "oem-keep"))
 
-    def run_fixture(self, action, value="-", cut=None):
+    def run_fixture(self, action, value="-", cut=None, rc=None):
         env = self.env.copy()
         if cut:
             env["CUT"] = cut
-        rc = subprocess.run([FIXTURE, action, value], cwd=self.root, env=env).returncode
-        self.assertEqual(rc, -signal.SIGKILL if cut else 0)
+        got = subprocess.run([FIXTURE, action, value], cwd=self.root, env=env).returncode
+        self.assertEqual(got, rc if rc is not None else -signal.SIGKILL if cut else 0)
 
     def test_two_boots_and_snapshot_publication(self):
         snap = self.root / "volatile.snap"
@@ -186,6 +186,137 @@ class Storage(unittest.TestCase):
         self.assertIn("STA xx:xx:xx:xx:xx:xx IEEE 802.11: associated", part)
         self.assertIn("rfcomm peer <hex> xx:xx:xx:xx:xx:xx xx:xx:xx:xx:xx:xx xx:xx:xx:xx:xx:xx caller <num>", part)
 
+    def test_oem_filter_round3(self):
+        # adv3: the clock row survives intact (opus-a J1), numbers and device
+        # serials are masked outside the Bluetooth zones too, the stack's
+        # LEVEL3 reasons and the stock pairing wait are kept, BLM_TIME is cut
+        # to the newest two rows (fable-a 2(d), fable-b N2), and the stock
+        # bds device-entry lines (phone name, link key, address) never reach
+        # a snapshot or volatile.first in any zone. Invented values only.
+        clock = ("00:32:{:02}.000 BLM_TIME[565] Info (blm_time_logic.cpp:520 blm_time_lgc_LogicThread) "
+                 "blm_time_event (1-1-min      ) (mae 2030.01.02 03:{:02}:00) (ts 2030.01.02 03:{:02}:00) "
+                 "(tz 123456789:1234) (gps_sync 123456789) (td 2030.01.02 03:{:02}:00 0 0 0 0 0)")
+        name, key = "Fixture Owner Phone", "0x00112233445566778899AABBCCDDEEFF"
+        entry = f"BDS_DeviceManager_EntryLogInfo)   name: {name}, linkKey: {key}"
+        address = "Read device entry: devmgrID: 3, address: 0a:1b:2c:3d:4e:5f"
+        zones = ["BDS[1494] Info (bds_devicemanager.c:3010 ", "BLM_AAPA[777] Info (x.cpp:1 ",
+                 "Std[] Info (: ) INF::AAP_SESSION::1::", "hostapd[900] Info (: ", "kernel[] Info (: ) wlcore ",
+                 "BLUEGO[1494] Info (rfcomm.c:1 ", "BCA[2210] Info (bca.c:1 Service Id :16 ConnectionStatus "]
+        lines = [clock.format(i, i, i, i) for i in range(5)] + [
+            "00:33:00.000 BLM_AAPA[777] Info (RaceAap.cpp:1 PhoneStatusCb) caller +15550001111 incoming",
+            "00:33:00.100 Std[] Info (: ) INF::AAP_SESSION::9::peer dialled 555-000-1111 now",
+            "00:33:00.200 BLM_AAPA[777] Info (AapConnectionManager.cpp:300 ReceiveCdrpConnectedDevice) "
+            "ReceiveCdrpConnectedDevice : devType=2, serialId=R5CY0000000T, size=12",
+            "00:33:00.300 Std[] Info (: ) INF::AAP_SESS_WORK::120::Starting session with connected Serial: 9d123e45",
+            "00:33:01.000 BLUEGO[1494] Info (mesec.c:1 SecHandle) Link Key is not good enough",
+            "00:33:01.100 MeSec[1494] Info (mesec.c:2 SecAccess) Access is granted",
+            "00:33:01.200 MEIF[1494] Info (me.c:3 SEC_AccessRequest) SEC_AccessRequest - SecProcessToken returned BT_STATUS_PENDING",
+            "00:33:01.300 RFCOMM[1494] Info (rfc_sm.c:188 RfSm) Incoming connection security failure.",
+            "00:33:02.000 BCA[2210] Info (bca_state_machine.c:9000 bca_startAndroidAutoPairingProc) start AndroidAuto pairing.",
+            "00:33:02.100 BCA[2210] Info (bca_state_machine.c:9001 bca_waitForBTPairingRequest) Wait for received BT pairing request",
+        ] + [f"00:34:{i:02}.000 {z}{entry}" for i, z in enumerate(zones)] + [
+            f"00:35:{i:02}.000 {z}{address}" for i, z in enumerate(zones)]
+        oem = self.root / "running_log"
+        oem.write_text("".join(line + "\n" for line in lines))
+        self.env.update(WAA_OEM_LOG=str(oem), WAA_KLOG_FILE=str(self.root / "absent"))
+        self.run_fixture("snapshot", "first:tcp-timeout")
+        for written in ("volatile.snap", "volatile.first"):
+            snap = (self.root / written).read_text()
+            part = snap[snap.index("[oem]\n"):snap.index("[kernel]\n")]
+            self.assertIn(clock.format(4, 4, 4, 4), part)
+            self.assertIn(clock.format(3, 3, 3, 3), part)
+            self.assertNotIn(clock.format(2, 2, 2, 2), part)
+            self.assertIn("clock_rows=5", part)
+            for kept in ("caller <num> incoming", "peer dialled <num> now", "serialId=<serial>, size=12",
+                         "connected Serial: <serial>", "Link Key is not good enough", "Access is granted",
+                         "SecProcessToken returned BT_STATUS_PENDING", "Incoming connection security failure.",
+                         "start AndroidAuto pairing.", "Wait for received BT pairing request"):
+                self.assertIn(kept, part, written)
+            for secret in (name, "Fixture", key[2:], key[2:12], "00112233", "15550001111", "555-000",
+                           "R5CY0000000T", "9d123e45", "0a:1b:2c", "devmgrID", "linkKey"):
+                self.assertNotIn(secret, snap, written)
+
+    def test_first_failure_keeps_the_newest_oem_archives(self):
+        # adv3 fable-b T1: the live segment rotates every 16-60 s early in a
+        # boot; at the first failure the newest archived segments are kept as
+        # they are (bounded: 3 files, each at most 128 KiB), once per boot.
+        logs = self.root / "running"
+        logs.mkdir()
+        (logs / "log").write_text("00:00:01.000 BLM_AAPA[1] Info (a.c:1 f) live\n")
+        sizes = {1: 40000, 2: 50000, 3: 200000, 4: 30000, 5: 60000}
+        for i, size in sizes.items():
+            f = logs / f"log_{i:04}.tar.gz"
+            f.write_bytes(bytes([i]) * size)
+            os.utime(f, (1000 + i, 1000 + i))
+        (logs / "count.bin").write_bytes(b"\x05")
+        keep = self.root / "oem-keep"
+        self.env.update(WAA_OEM_LOG=str(logs / "log"), WAA_KLOG_FILE=str(self.root / "absent"))
+        self.run_fixture("snapshot", "live")
+        self.assertFalse(keep.exists(), "a routine snapshot keeps nothing")
+        self.run_fixture("snapshot", "first:tcp-timeout")
+        kept = sorted(p.name for p in keep.iterdir())
+        self.assertEqual(kept, ["log_0002.tar.gz", "log_0004.tar.gz", "log_0005.tar.gz"])  # 3 is over the cap
+        for name in kept:
+            self.assertEqual((keep / name).read_bytes(), (logs / name).read_bytes())
+        self.assertEqual(keep.stat().st_mode & 0o777, 0o700)
+        (logs / "log_0006.tar.gz").write_bytes(b"\x06" * 1000)
+        self.run_fixture("snapshot", "first:phone-silent")
+        self.assertEqual(sorted(p.name for p in keep.iterdir()), kept)
+
+    def test_oem_filter_keeps_d2_lines(self):
+        # adv3 D2 (claude-b F2): the shapes of adv3/claude-b/work/filter/lines.log.
+        keep = [
+            "00:10:00.000 BDS[1494] Info (bds_bluegoservicemanager.c:1 BDS_BluegoServiceManager_Event) Disconnected the service on hciError 5 with status: User-Terminated (3)",
+            "00:10:00.010 BDS[1494] Info (bds_servicemanager.c:1 serviceStateEnabled) Disconnected with status: Disconnected (2)",
+            "00:10:00.020 BDS[1494] Error (bds_x.c:1 f) authentication failed for service",
+            "00:10:00.030 kernel[] Error (: ) [ 100.000000] wl12xx: ERROR No SSID in beacon!",
+            "00:10:00.035 kernel[] Error (: ) [ 100.050000] wl12xx: ERROR missing hidden SSID",
+            "00:10:00.040 kernel[] Error (: ) [ 100.100000] wl12xx: ERROR SCAN failed",
+            "00:10:00.050 Std[] Info (: ) INF::VIDEOSINKCB::785::Successfully started the video player",
+            "00:10:00.060 Std[] Info (: ) INF::VIDEOSINK::376::Successfully set video focus to projection state. bIsSolicited:1",
+        ]
+        drop = ["00:10:00.070 Std[] Info (: ) INF::AAP_XML::555::/aap_attributes/head_unit/model = Fixture Unit",
+                "00:10:00.075 BLM_NMS[600] Info (nms.c:10 f) scan result SSID: FixtureHome"]
+        oem = self.root / "running_log"
+        oem.write_text("".join(line + "\n" for line in keep + drop))
+        klog = self.root / "klog"
+        klog.write_text("<3>[  100.000000] wl12xx: ERROR got a null SSID from beacon/bss\n")
+        self.env.update(WAA_OEM_LOG=str(oem), WAA_KLOG_FILE=str(klog))
+        self.run_fixture("snapshot", "incident")
+        snap = (self.root / "volatile.snap").read_text()
+        for line in keep:
+            self.assertIn(line.split(") ", 1)[1], snap)
+        self.assertIn("got a null SSID from beacon/bss", snap)
+        for line in drop:
+            self.assertNotIn(line.split(") ", 1)[1], snap)
+
+    def test_kernel_evidence_in_a_quiet_session_reaches_flash(self):
+        # adv3 D3 (claude-b F3): the kernel tail is part of the comparison; an
+        # OOM kill in a quiet session rewrites the snapshot, the OEM log alone not.
+        klog, oem = self.root / "klog", self.root / "running_log"
+        klog.write_text("<6>[   10.000000] wlcore: firmware booted\n")
+        oem.write_text("00:00:01.000 BLM_AAPA[1] Info (a.c:1 f) row 1\n")
+        self.env.update(WAA_OEM_LOG=str(oem), WAA_KLOG_FILE=str(klog))
+        snap = self.root / "volatile.snap"
+        self.run_fixture("snapshot", "live")
+        inode = snap.stat().st_ino
+        with oem.open("a") as f:
+            f.write("00:00:02.000 BLM_AAPA[1] Info (a.c:1 f) row 2\n")
+        self.run_fixture("snapshot", "live")
+        self.assertEqual(snap.stat().st_ino, inode, "an OEM-only change rewrote the snapshot")
+        with klog.open("a") as f:
+            f.write("<3>[  600.000000] Out of memory: Killed process 1234 (jciAAPA)\n")
+        self.run_fixture("snapshot", "live")
+        self.assertNotEqual(snap.stat().st_ino, inode)
+        self.assertIn("Out of memory: Killed process 1234", snap.read_text())
+
+    def test_rolling_snapshot_written_before_first(self):
+        # adv3 D4 (claude-b F6b): when only one file fits, the rolling snapshot is it.
+        self.env["FIXTURE_FAIL_FIRST"] = "1"
+        self.run_fixture("snapshot", "first:tcp-timeout", rc=1)
+        self.assertIn("event=tcp-timeout", (self.root / "volatile.snap").read_text())
+        self.assertFalse((self.root / "volatile.first").exists())
+
     def test_snapshot_reads_the_rotated_shim_log_first(self):
         # adv2 fable-a: the shim rotates log -> log.1; the start of a session
         # can be there. Oldest first, both within the one shim budget.
@@ -221,13 +352,13 @@ class Storage(unittest.TestCase):
         self.run_fixture("snapshot", "live")
         self.run_fixture("snapshot", "probe")
         self.assertFalse(first.exists(), "a routine checkpoint is not a failure")
-        self.run_fixture("snapshot", "tcp-timeout")
+        self.run_fixture("snapshot", "first:tcp-timeout")
         kept = first.read_bytes()
         self.assertIn(b"event=tcp-timeout\n", kept)
         self.assertIn(b"1 ev failure context", kept)
         self.assertNotIn(key.encode(), kept)
         (shim / "log").write_text("3 ev later\n")
-        for event in ("phone-silent", "live", "exit"):
+        for event in ("first:phone-silent", "live", "exit"):
             self.run_fixture("snapshot", event)
         self.assertEqual(first.read_bytes(), kept)
         self.assertIn(b"event=exit\n", snap.read_bytes())
@@ -250,7 +381,7 @@ class Storage(unittest.TestCase):
             self.run_fixture("snapshot", "live")
         self.assertEqual(snap.stat().st_ino, inode)
         self.assertNotIn("projection row 4", snap.read_text())
-        self.run_fixture("snapshot", "tcp-timeout")
+        self.run_fixture("snapshot", "first:tcp-timeout")
         self.assertIn("projection row 4", snap.read_text())
 
     def test_credentials_mix_hwrng_and_separate_ssid_draw(self):

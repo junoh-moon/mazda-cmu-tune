@@ -352,6 +352,56 @@ static void receiver_row(const char *when)
 
 /* The daemon is gone and its pipe has no reader: leave one durable line in
    the state directory (adv2 E6), at most 4 KiB in all, one fsync. */
+/* daemon.died stays bounded (4 KiB) without going silent for ever (adv3
+   D5): at guard start, records of other Linux boots are dropped (a SAVE LOGS
+   in their boot already exported them; otherwise their boot is over). */
+static void prune_died(void)
+{
+    char path[512], tmp[520], boot[40] = "", text[4097], keep[4097];
+    snprintf(path, sizeof path, "%s/daemon.died", setting("WAA_STATE", "/data_persist/waa"));
+    snprintf(tmp, sizeof tmp, "%s.new", path);
+    int fd = open("/proc/sys/kernel/random/boot_id", O_RDONLY | O_CLOEXEC);
+    if (fd >= 0) {
+        ssize_t n = read(fd, boot, sizeof boot - 1);
+        boot[n > 0 ? n : 0] = 0;
+        boot[strcspn(boot, "\n")] = 0;
+        close(fd);
+    }
+    struct stat st;
+    fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0 || !*boot)
+        goto out;
+    ssize_t n = fstat(fd, &st) || !S_ISREG(st.st_mode) ? -1 : read(fd, text, sizeof text - 1);
+    if (n < 0)
+        goto out;
+    text[n] = 0;
+    char want[64];
+    snprintf(want, sizeof want, "daemon_gone boot=%s ", boot);
+    size_t k = 0;
+    for (char *line = text, *nl; *line; line = nl + 1) {
+        if (!(nl = strchr(line, '\n')))
+            break;
+        if (!strncmp(line, want, strlen(want))) {
+            memcpy(keep + k, line, (size_t)(nl + 1 - line));
+            k += (size_t)(nl + 1 - line);
+        }
+    }
+    if (k == (size_t)n)
+        goto out;
+    close(fd);
+    fd = -1;
+    int out = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (out < 0)
+        return;
+    int ok = write(out, keep, k) == (ssize_t)k && !fsync(out);
+    close(out);
+    if (!ok || rename(tmp, path))
+        unlink(tmp);
+out:
+    if (fd >= 0)
+        close(fd);
+}
+
 static void record_owner_gone(void)
 {
 #ifndef CLOCK_BOOTTIME
@@ -426,6 +476,7 @@ int ap_guard(int argc, char **argv)
         return 64;
     const char *dir = argv[2], *owner = argv[3], *mac = argv[4], *freq = argv[5], *pid = argv[6];
     char stop[512], session[512], ip[16], actual[18];
+    prune_died();
     unsigned mhz;
     if (snprintf(stop, sizeof stop, "%s/stop", dir) >= (int)sizeof stop ||
         snprintf(session, sizeof session, "%s/session", dir) >= (int)sizeof session)

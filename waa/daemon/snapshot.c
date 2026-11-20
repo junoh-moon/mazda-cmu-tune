@@ -2,6 +2,7 @@
 #include "daemon.h"
 #include <errno.h>
 #include <fcntl.h>
+#include <dirent.h>
 #include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -74,22 +75,15 @@ int snapshot_start(const char *boot)
            rotate("volatile.first", "volatile.first.1", boot) ? -1 : 0;
 }
 
-/* The first failure of a boot keeps its own copy (adv2 E5): a charged end of
-   an offered attempt or an incident (breaker, fences, AP or shim loss, stop
-   error). Routine checkpoints, orderly ends, probes and pre-admission waits
-   are not failures. Decided from the event names main.c already uses. */
-static int failure_event(const char *event)
+/* The first failure of a boot keeps its own copy (adv2 E5). The caller
+   decides (adv3 D1): a charged end of an offered attempt or an unrecoverable
+   incident, never a name ("disconnected" is also the normal end after
+   activation). Recoverable pre-offer incidents (ap-unavailable, hold
+   overflow) do not take the slot: it is reserved, never superseded. */
+static int decisive;
+void snapshot_first_next(void)
 {
-    static const char *const failures[] = {
-        "tcp-timeout", "phone-silent", "phone-status", "wpp-error", "pty-drop", "activation-timeout",
-        "ap-lost", "first-frame-timeout", "hmi-disconnect", "bca-owner-changed", "shim-identity-changed",
-        "shim-state-unavailable", "invalid-ap", "missing-start", "ap-unavailable", "hold-overflow",
-        "ap-retry-exhausted", "bds-restarted", "pin-failed", "drain-stalled", "fifo-loss", "stop-error",
-        "low-memory", "start-timeout", "start-error"};
-    for (unsigned i = 0; i < sizeof failures / sizeof *failures; i++)
-        if (!strcmp(event, failures[i]))
-            return 1;
-    return 0;
+    decisive = 1;
 }
 
 static int sensitive(const char *s, const char *ssid, const char *key)
@@ -202,10 +196,14 @@ static int word(char c)
 {
     return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
 }
+/* Separators ':' (1-2 hex digits per octet: bluego prints "8c:1:3a:..."),
+   '-' or ' ' (exactly 2 digits, or a 0x prefix). Not the BLM_TIME clock row
+   "hh:mm:ss 0 0 0 0 0" (adv3 opus-a J1). */
 static size_t mac_at(const char *p)
 {
     const char *q = p;
     char sep = 0;
+    int prefixed = 0;
     for (int g = 0; g < 6; g++) {
         if (g) {
             if (!sep && (*q == ':' || *q == '-' || *q == ' '))
@@ -214,9 +212,13 @@ static size_t mac_at(const char *p)
                 return 0;
             q++;
         }
-        if (q[0] == '0' && (q[1] == 'x' || q[1] == 'X') && hex(q[2]))
+        if (q[0] == '0' && (q[1] == 'x' || q[1] == 'X') && hex(q[2])) {
             q += 2;
+            prefixed = 1;
+        }
         if (!hex(*q))
+            return 0;
+        if (!hex(q[1]) && sep != ':' && !prefixed && (g || (q[1] != ':')))
             return 0;
         q += hex(q[1]) ? 2 : 1;
     }
@@ -233,8 +235,11 @@ static void mask_line(const char *line, int phone, char *out, size_t cap)
             if (n)
                 tag = "xx:xx:xx:xx:xx:xx";
             else {
-                while (hex(in[h]))
+                size_t h0 = in[0] == '0' && (in[1] == 'x' || in[1] == 'X') ? 2 : 0;
+                for (h = h0; hex(in[h]);)
                     h++;
+                if (h - h0 < 12)
+                    h = h0 ? 0 : h;
                 while (word(in[b]) || in[b] == '+' || in[b] == '/') {
                     digits += in[b] >= '0' && in[b] <= '9';
                     letters += !(in[b] >= '0' && in[b] <= '9') && word(in[b]);
@@ -249,7 +254,19 @@ static void mask_line(const char *line, int phone, char *out, size_t cap)
                                                             in[d + 1] >= '0' && in[d + 1] <= '9' && phone_digits))
                         phone_digits += in[d++] != '-' && in[d - 1] != ' ';
                 }
-                if (h >= 12 && !word(in[h]))
+                const char *id = NULL;
+                static const char *const ids[] = {"serialId=", "Serial=", "Serial: "};
+                for (unsigned i = 0; i < sizeof ids / sizeof *ids && !id; i++) {
+                    size_t k = strlen(ids[i]);
+                    if ((size_t)(in - line) >= k && !strncmp(in - k, ids[i], k) && word(*in))
+                        id = ids[i];
+                }
+                size_t sn = 0;
+                while (id && (word(in[sn]) || in[sn] == '-' || in[sn] == '_'))
+                    sn++;
+                if (id)
+                    n = sn, tag = "<serial>";
+                else if (h >= 12 && !word(in[h]))
                     n = h, tag = "<hex>";
                 else if (b >= 16 && digits && letters)
                     n = b, tag = "<b64>";
@@ -275,8 +292,8 @@ static int private_text(const char *s)
 {
     static const char *const never[] = {"ATPRINT", "AT+", "+CLCC", "+CLIP", "+CNUM", "+CCWA", "+COPS",
                                         "+BINP", "scan", "ssid", "name:", "name=", "name :",
-                                        "linkKey", "link key", "passkey", "pin code", "DeviceName",
-                                        "Device Name"};
+                                        "linkKey", "passkey", "pin code", "DeviceName", "Device Name",
+                                        "EntryLogInfo", "devmgrID", "Mark prev linkkey"};
     for (unsigned i = 0; i < sizeof never / sizeof *never; i++)
         if (strcasestr(s, never[i]))
             return 1;
@@ -299,9 +316,18 @@ static int kernel_line(const char *s)
     static const char *const words[] = {"wl1271", "wl12xx", "wlcore", "cfg80211", "mac80211", "mmc",
                                         "Bluetooth", "rfcomm", "oom-killer", "Out of memory",
                                         "Killed process", "wlan0"};
+    /* The stock wl12xx beacon errors say "SSID" but carry none ("No SSID in
+       beacon", "missing hidden SSID", "got a null SSID"); a real SSID is the
+       credential check's (sensitive()). So no blanket ssid/scan drop here
+       (adv3 D2); names and keys still are. */
+    static const char *const never[] = {"name:", "name=", "linkKey", "passkey", "EntryLogInfo", "devmgrID",
+                                        "DeviceName"};
+    for (unsigned i = 0; i < sizeof never / sizeof *never; i++)
+        if (strcasestr(s, never[i]))
+            return 0;
     for (unsigned i = 0; i < sizeof words / sizeof *words; i++)
         if (strcasestr(s, words[i]))
-            return private_text(s) ? 0 : 1;
+            return 1;
     return 0;
 }
 
@@ -324,21 +350,37 @@ static int oem_line(const char *s)
     /* The zone is the second field: decide it before any content check
        (most of a segment is other zones; this keeps the scan cheap). */
     const char *zone = strchr(s, ' ');
-    if (!zone || !strchr(" hukBASMb", zone[1]))
+    if (!zone || !strchr(" hukBASMR", zone[1]))
         return 0;
     const char *z = zone + 1;
 #define AT(tag) (!strncmp(z, tag, sizeof tag - 1))
     if (!(AT("hostapd") || AT("udhcpd") || AT("kernel[") || AT("BLM_AAPA[") || AT("AAPVIDEO") ||
           AT("MMUI_ANDROIDAUTO[") || AT("BLM_TIME[") || AT("BLM_NMS") || AT("Std[") ||
-          AT("BLUEGO[") || AT("BCA[") || AT("BDS[")))
+          AT("BLUEGO[") || AT("BCA[") || AT("BDS[") || AT("MeSec") || AT("MEIF") || AT("RFCOMM")))
         return 0;
-    if (private_text(s))
-        return 0;
-    if (AT("hostapd") || AT("udhcpd") || AT("BLM_AAPA[") || AT("AAPVIDEO") ||
-        AT("MMUI_ANDROIDAUTO[") || AT("BLM_TIME["))
-        return 1;
     if (AT("kernel[")) /* not the hub_events spam (~30 B/s on this car) */
         return kernel_line(s);
+    if (private_text(s))
+        return 0;
+    /* Why the stack refused a LEVEL3 service (adv3 fable-a 2(d)); the zones
+       the stack's own modules log under, or BLUEGO. */
+    static const char *const security[] = {"not good enough", "Access is granted", "SecProcessToken",
+                                           "Incoming connection security failure",
+                                           "Link Key Request Negative"};
+    for (unsigned i = 0; (AT("MeSec") || AT("MEIF") || AT("RFCOMM") || AT("BLUEGO[")) &&
+                         i < sizeof security / sizeof *security; i++)
+        if (strstr(s, security[i]))
+            return 2;
+    if (AT("MeSec") || AT("MEIF") || AT("RFCOMM"))
+        return 0;
+    /* Clock correlation needs only the newest event rows (75-85 per boot). */
+    if (AT("BLM_TIME["))
+        return strstr(s, "blm_time_event") ? 3 : 0;
+    if (AT("hostapd") || AT("udhcpd") || AT("AAPVIDEO"))
+        return 1;
+    /* Numbers and device serials are masked here too (adv3 opus-a J1, fable-b N2). */
+    if (AT("BLM_AAPA[") || AT("MMUI_ANDROIDAUTO["))
+        return 2;
     if (AT("BLM_NMS")) /* radio ownership and mode only */
         return strcasestr(s, "mode") || strstr(s, "wlan0");
     /* The receiver aap_service logs under "Std" (a tag several processes
@@ -347,10 +389,10 @@ static int oem_line(const char *s)
     if (AT("Std[")) {
         static const char *const modules[] = {"::AAP_SESSION::", "::AAP_SESS_WORK::", "::SESSION_CB::",
                                               "::CC_IFACE::", "::CC_CTRL::", "::TRANS_", "::SSL",
-                                              "::TLS", "::AAP_AUTH"};
+                                              "::TLS", "::AAP_AUTH", "::VIDEOSINK"};
         for (unsigned i = 0; i < sizeof modules / sizeof *modules; i++)
             if (strstr(s, modules[i]))
-                return 1;
+                return 2;
         return 0;
     }
     if ((AT("BLUEGO[") || AT("BCA[") || AT("BDS[")) && bluetooth_private(s))
@@ -371,17 +413,18 @@ static int oem_line(const char *s)
         if (strstr(s, "BCA_DispDbg") && (strstr(s, ") Handsfree ") || strstr(s, ") AA Wireless ")))
             return 2;
         if (strcasestr(s, "PairingResult") || strcasestr(s, "pairing result") ||
-            strcasestr(s, "AuthResult") || strcasestr(s, "AA Wireless"))
+            strcasestr(s, "AuthResult") || strcasestr(s, "AA Wireless") ||
+            strstr(s, "AndroidAuto pairing") || strstr(s, "BT pairing request"))
             return 2;
         return 0;
     }
     if (AT("BDS[")) {
-        static const char *const words[] = {"Service Connected", "Service connected", "Connected the service",
-                                            "Service Disconnected", "Service disconnected", "SIGOUT_CONNECT",
-                                            "SIGOUT_DISCONNECT", "SIGOUT_SERIAL", "AA Wireless", "rfcomm",
-                                            "Serial", "Authenticat", "Security", "Pairing"};
+        static const char *const words[] = {"Service Connected", "Connected the service", "Service Disconnected",
+                                            "SIGOUT_CONNECT", "SIGOUT_DISCONNECT", "SIGOUT_SERIAL", "AA Wireless",
+                                            "rfcomm", "Serial", "Authenticat", "Security", "Pairing", "hciError",
+                                            "Disconnected with status"};
         for (unsigned i = 0; i < sizeof words / sizeof *words; i++)
-            if (strstr(s, words[i]))
+            if (strcasestr(s, words[i]))
                 return 2;
         return 0;
     }
@@ -393,7 +436,8 @@ static int oem_line(const char *s)
    and MAC masking, the newest kept lines within budget. Fixed memory. */
 static struct {
     char buf[2 * OEM_TAIL];
-    size_t len, lines, redacted;
+    size_t len, lines, redacted, clocks;
+    char clock[2][512];
 } acc;
 static char chunk[CHUNK + 1];
 
@@ -410,6 +454,13 @@ static void acc_line(char *line, size_t budget, int (*keep)(const char *), const
     static char masked[CHUNK + 64];
     mask_line(line, kept == 2, masked, sizeof masked);
     line = masked;
+    if (kept == 3) { /* keep the newest two clock rows only, printed last */
+        if (strlen(line) < sizeof acc.clock[0]) {
+            strcpy(acc.clock[acc.clocks % 2], line);
+            acc.clocks++;
+        }
+        return;
+    }
     size_t n = strlen(line) + 1;
     if (n > budget)
         return;
@@ -445,8 +496,11 @@ static size_t acc_out(char *out, size_t budget)
         from++;
     memcpy(out, acc.buf + from, acc.len - from);
     size_t n = acc.len - from;
-    n += sprintf(out + n, "matched_lines=%zu redacted_lines=%zu\n", acc.lines, acc.redacted);
-    acc.len = acc.lines = acc.redacted = 0;
+    for (size_t i = acc.clocks > 2 ? acc.clocks - 2 : 0; i < acc.clocks; i++)
+        n += sprintf(out + n, "%s\n", acc.clock[i % 2]);
+    n += sprintf(out + n, "matched_lines=%zu redacted_lines=%zu clock_rows=%zu\n", acc.lines, acc.redacted,
+                 acc.clocks);
+    acc.len = acc.lines = acc.redacted = acc.clocks = 0;
     return n;
 }
 
@@ -501,6 +555,72 @@ static size_t kernel_tail(char *out, const char *ssid, const char *key)
     return acc_out(out, KERNEL_TAIL);
 }
 
+/* At the first failure of a boot, keep the newest archived OEM segments as
+   they are (adv3 fable-b T1): early in a boot the live segment rotates every
+   16-60 s, so the attempt's start is already in log_NNNN.tar.gz files the
+   OEM ring drops after ~8-10 minutes. Raw copies on tmpfs (they hold the
+   stock bds device-entry lines), never parsed here; the private export
+   takes them like the raw live segment. Owner bundles: 25-86 KiB each
+   (median 42 KiB); at most KEEP_SEGMENTS of at most KEEP_BYTES each. */
+enum { KEEP_SEGMENTS = 3, KEEP_BYTES = 128 * 1024 };
+static void keep_oem_archives(void)
+{
+    char dir[PATH_MAX], path[PATH_MAX], dest[PATH_MAX];
+    snprintf(dir, sizeof dir, "%s", setting("WAA_OEM_LOG", "/var/log/running_log/log"));
+    char *slash = strrchr(dir, '/');
+    if (!slash)
+        return;
+    *slash = 0;
+    const char *keep = setting("WAA_OEM_KEEP", "/tmp/waa-oem");
+    struct { char name[64]; time_t when; } best[KEEP_SEGMENTS];
+    unsigned have = 0;
+    DIR *d = opendir(dir);
+    if (!d)
+        return;
+    struct dirent *e;
+    while ((e = readdir(d))) {
+        size_t len = strlen(e->d_name);
+        struct stat st;
+        if (strncmp(e->d_name, "log_", 4) || len < 11 || len >= sizeof best[0].name ||
+            strcmp(e->d_name + len - 7, ".tar.gz"))
+            continue;
+        if (snprintf(path, sizeof path, "%s/%s", dir, e->d_name) >= (int)sizeof path || lstat(path, &st) || !S_ISREG(st.st_mode) || st.st_size > KEEP_BYTES)
+            continue;
+        unsigned at = have < KEEP_SEGMENTS ? have++ : KEEP_SEGMENTS;
+        if (at == KEEP_SEGMENTS) { /* replace the oldest kept one if this is newer */
+            unsigned oldest = 0;
+            for (unsigned i = 1; i < KEEP_SEGMENTS; i++)
+                if (best[i].when < best[oldest].when)
+                    oldest = i;
+            if (st.st_mtime <= best[oldest].when)
+                continue;
+            at = oldest;
+        }
+        strcpy(best[at].name, e->d_name);
+        best[at].when = st.st_mtime;
+    }
+    closedir(d);
+    struct stat st;
+    if (!have || ((mkdir(keep, 0700) && errno != EEXIST) || lstat(keep, &st) || !S_ISDIR(st.st_mode) ||
+                  st.st_uid != geteuid() || (st.st_mode & 0077)))
+        return;
+    for (unsigned i = 0; i < have; i++) {
+        if (snprintf(path, sizeof path, "%s/%s", dir, best[i].name) >= (int)sizeof path ||
+            snprintf(dest, sizeof dest, "%s/%s", keep, best[i].name) >= (int)sizeof dest)
+            continue;
+        int in = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+        int out = in < 0 ? -1 : open(dest, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+        ssize_t n = 0;
+        while (out >= 0 && (n = read(in, chunk, CHUNK)) > 0 && write(out, chunk, (size_t)n) == n) {}
+        if (in >= 0)
+            close(in);
+        if (out >= 0)
+            close(out);
+        if (out >= 0 && n)
+            unlink(dest); /* a partial copy is not evidence */
+    }
+}
+
 int snapshot_save(const char *boot, const char *event, const char *ssid, const char *key)
 {
     static char text[SNAP_LIMIT + 1], previous[SNAP_LIMIT + 1];
@@ -547,30 +667,43 @@ int snapshot_save(const char *boot, const char *event, const char *ssid, const c
         }
     }
     strcpy(rest + r, "[end]\n");
-    int first = failure_event(event) && same_boot("volatile.first", boot) != 1;
-    /* The OEM and kernel tails always differ: a snapshot whose own content
-       (event, shim and child tails, decisions) is unchanged is not rewritten,
-       and is suppressed before the OEM scan runs. */
+    int first = decisive && same_boot("volatile.first", boot) != 1;
+    decisive = 0;
+    /* The kernel tail is cheap (16 KiB, in memory) and an OOM kill or a
+       wl12xx error in a quiet session must reach flash (adv3 D3): it is part
+       of the comparison. Only the OEM tail, which always differs, is not; a
+       snapshot whose own content is unchanged is suppressed before the
+       1 MiB OEM scan runs (adv2 E8). */
+    static char kern[KERNEL_TAIL + 1024];
+    size_t k = snprintf(kern, sizeof kern, "[kernel]\n");
+    if (*ssid && *key)
+        k += kernel_tail(kern + k, ssid, key);
     if (!first && read_text("volatile.snap", previous, sizeof previous) >= 0) {
         char *mark = strstr(previous, "\nclock ");
         char *eol = mark ? strchr(mark + 1, '\n') : NULL;
         char *oem = eol ? strstr(eol, "\n[oem]\n") : NULL;
-        char *dec = oem ? strstr(oem, "\n[decisions]\n") : NULL;
+        char *kp = oem ? strstr(oem, "\n[kernel]\n") : NULL;
+        char *dec = kp ? strstr(kp, "\n[decisions]\n") : NULL;
         if (dec && (size_t)(mark + 1 - previous) == clock_at && !memcmp(previous, text, clock_at) &&
             (size_t)(oem + 1 - (eol + 1)) == n - clock_end &&
-            !memcmp(eol + 1, text + clock_end, n - clock_end) && !strcmp(dec + 1, rest))
+            !memcmp(eol + 1, text + clock_end, n - clock_end) &&
+            (size_t)(dec - kp) == k && !memcmp(kp + 1, kern, k) && !strcmp(dec + 1, rest))
             return 0;
     }
     n += snprintf(text + n, sizeof text - n, "[oem]\n");
     if (*ssid && *key)
         n += oem_tail(text + n, ssid, key);
-    n += snprintf(text + n, sizeof text - n, "[kernel]\n");
-    if (*ssid && *key)
-        n += kernel_tail(text + n, ssid, key);
-    if (n + r + 8 > sizeof text) /* not reached with the fixed budgets */
+    if (n + k + r + 8 > sizeof text) /* not reached with the fixed budgets */
         return -1;
+    memcpy(text + n, kern, k);
+    n += k;
     strcpy(text + n, rest);
-    if (first && atomic_file("volatile.first", text))
-        return -1;
-    return atomic_file("volatile.snap", text);
+    /* The rolling snapshot first (adv3 D4): a short partition keeps it. */
+    int rc = atomic_file("volatile.snap", text);
+    if (first) {
+        if (atomic_file("volatile.first", text))
+            rc = -1;
+        keep_oem_archives();
+    }
+    return rc;
 }

@@ -305,6 +305,7 @@ static void stop_offers(const char *reason)
         note("offers_stopped reason=%s", reason);
     } else if (!new_bds)
         return;
+    snapshot_first_next(); /* an unrecoverable incident: volatile.first (adv3 D1) */
     if (!snapshot(reason) && new_bds && !incident_saved) {
         if (!link("volatile.snap", INCIDENT_FILE))
             incident_saved = 1;
@@ -319,6 +320,7 @@ static void release_generation(const char *reason, const char *gen)
 {
     if (!d.shim_exit) {
         note("shim-retired reason=%s gen=%s releasing_ap=1", reason, gen);
+        snapshot_first_next();
         snapshot(reason);
     }
     d.shim_exit = reason;
@@ -413,6 +415,8 @@ static void finish(const char *reason, int failed)
             d.next_lapse = wpp_now_ms() + 30000;
         }
     }
+    if (failed && offered && !d.active)
+        snapshot_first_next(); /* the charged failure itself, whatever its name (adv3 D1) */
     if (offered && strcmp(reason, "probe"))
         snapshot(reason);
     else
@@ -1688,6 +1692,8 @@ int main(int argc, char **argv)
         if (rc || pending || reconciled || !frozen) {
             if (!access("credentials", F_OK))
                 (void)credentials(d.ssid, d.key);
+            if (rc || pending)
+                snapshot_first_next();
             if (snapshot(rc || pending ? "stop-error" : "exit"))
                 rc = -1;
         }
@@ -1720,6 +1726,8 @@ int main(int argc, char **argv)
     note("exit reason=%s", d.shim_exit ? d.shim_exit : marker_stop ? "stop-marker" : stopping ? "sigterm"
                            : d.record.stopped ? "offers-stopped"
                                               : d.record.reason);
+    if (rc)
+        snapshot_first_next();
     if (snapshot(rc ? "stop-error" : "exit"))
         rc = -1;
     return rc ? 1 : 0;

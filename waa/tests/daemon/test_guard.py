@@ -224,6 +224,9 @@ with tempfile.TemporaryDirectory(prefix="waa-g-") as root:
         sock.bind(str(d / "control/wlan0"))
         sock.settimeout(6)
         ap = Hostapd(sock)
+        # adv3 D5: another boot's record is dropped at guard start, this boot's kept.
+        boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+        (d / "daemon.died").write_text(f"daemon_gone boot=0ld-b00t mono_ms=1\ndaemon_gone boot={boot} mono_ms=2\n")
         with guard(root, preexec_fn=lambda: signal.signal(signal.SIGPIPE, signal.SIG_IGN),
                    env=dict(os.environ, WAA_STATE=root)) as p:
             try:
@@ -242,5 +245,6 @@ with tempfile.TemporaryDirectory(prefix="waa-g-") as root:
         assert p.returncode == 1, p.returncode
         # adv2 E6: a durable record, since the release row went to a dead pipe.
         died = (d / "daemon.died").read_text()
-        assert died.startswith("daemon_gone boot=") and " mono_ms=" in died and died.count("\n") == 1, died
+        assert "0ld-b00t" not in died and died.startswith(f"daemon_gone boot={boot} mono_ms=2\n"), died
+        assert died.count("\n") == 2 and died.splitlines()[1].startswith(f"daemon_gone boot={boot} mono_ms="), died
 print("PASS native guard stops when its owner is gone and leaves daemon.died")

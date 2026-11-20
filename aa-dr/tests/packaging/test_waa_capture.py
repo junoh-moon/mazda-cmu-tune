@@ -206,6 +206,16 @@ class WirelessEvidence(unittest.TestCase):
         r = prune(archive)
         self.assertNotEqual(r.returncode, 0, r.stdout)
         self.assertTrue(latch.exists())
+        # verified, but a later check of the same run fails (a journal grew after the export):
+        # nothing is deleted and the marker is not consumed by the incomplete save
+        archive = save()
+        journal = f.base / 'logs/trace.0.jsonl'
+        journal.write_bytes(journal.read_bytes() + b'one more row\n')
+        r = prune(archive)
+        self.assertNotEqual(r.returncode, 0, r.stdout)
+        self.assertIn('is not in the archive with its current size; nothing deleted', r.stderr)
+        self.assertNotIn('waa_latch=', r.stdout)
+        self.assertTrue(latch.exists())
         # exported and verified: cleared, with its row; bt-fail and the product marker stay
         r = prune(save())
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)

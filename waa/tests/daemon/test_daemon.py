@@ -839,6 +839,14 @@ class Trial(unittest.TestCase):
         self.logged("reply=listen-ok")
         self.assertEqual(len(self.shim.listens), 2)
 
+    def test_idle_worker_exit_after_log_eof(self):
+        self.use_clock(stepped=True)
+        self.start(ready=False)
+        wait_for((self.ap / "worker").exists)
+        (self.ap / "exiting").touch()
+        (self.ap / "stop").touch()
+        self.logged("ap_worker_exit status=0", 3)
+
     def test_cleanup_can_finish_before_worker_reap(self):
         self.start()
         (self.ap / "exiting").touch()

@@ -10,9 +10,12 @@ failed one, never 0; a service missing from BCA's table answers id 0, state 6.
 stdin, one command per line:
   state <svc> <connStatus> <btDeviceId> <status> <path|->   QueryConnectStatus(svc) reply
   signal <svc> <connStatus> <btDeviceId> <status> <path|->  ConnectionStatusResp signal
-stdout: "ready <unique-name>", then per method call "query <svc> @<CLOCK_MONOTONIC ms> reply=<id>,<state>,<device>,
-<result>" (the exact fields returned, so a gate can judge the answer independently of the caller's own log), and
-per `state` command "state <svc> @<ms> <connStatus> <device> <status>" once the new row is in force.
+  hold <svc> <ms> [<ms> ...]                               hold the next replies for <svc> that long each
+                                                           (a responsive but slow BCA; the row is sampled at entry)
+stdout: "ready <unique-name>", then per method call "query <svc> @<entry ms> reply=<id>,<state>,<device>,<result>
+at=<reply ms>" (the exact fields returned, sampled at entry and sent at the reply time, so a gate can judge the
+answer independently of the caller's own log), and per `state` command "state <svc> @<ms> <connStatus> <device>
+<status>" once the new row is in force. Times are CLOCK_MONOTONIC ms.
 Usage: /usr/bin/python3 bca_fixture.py <bus-address>"""
 import os
 import sys
@@ -27,6 +30,7 @@ DBusGMainLoop(set_as_default=True)
 bus = dbus.bus.BusConnection(sys.argv[1])
 BCA = "com.jci.bca"
 replies = {}
+holds = {}  # svc -> reply hold times (ms) for the next queries
 
 
 def path_bytes(path):
@@ -43,7 +47,10 @@ class Bca(dbus.service.Object):
         else:
             cs, dev, st, path = replies[int(svc)]
             row = (int(svc), 3 if cs == 3 else 6, dev, st, path)
-        print(f"query {int(svc)} @{at} reply={row[0]},{row[1]},{row[2]},{row[3]}", flush=True)
+        if holds.get(int(svc)):
+            time.sleep(holds[int(svc)].pop(0) / 1000)
+        done = time.monotonic_ns() // 1000000
+        print(f"query {int(svc)} @{at} reply={row[0]},{row[1]},{row[2]},{row[3]} at={done}", flush=True)
         return (dbus.Int32(row[0]), dbus.Int32(row[1]), dbus.Int32(row[2]), dbus.Int32(row[3]), (path_bytes(row[4]),))
 
     @dbus.service.signal(BCA, signature="uuuu(ay)")
@@ -52,6 +59,10 @@ class Bca(dbus.service.Object):
 
 
 def command(line):
+    if line.startswith("hold "):
+        _, svc, *ms = line.split()
+        holds[int(svc)] = [int(x) for x in ms]
+        return
     op, svc, cs, dev, st, path = line.split()
     path = "" if path == "-" else path
     if op == "state":

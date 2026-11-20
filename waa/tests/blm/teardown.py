@@ -206,6 +206,8 @@ def level4_inside(r, ok, peer, port):
         raise Fail(f"L4h: arm refused {st}")
     mark = len(r.text("blm"))
     r.peer("on-log eCurStatus=UNKNOWN, usb-aa-attach")
+    # the peer's FIFO reader arms it asynchronously: wait for its acknowledgement before the phone connects
+    r.wait("blm", r"^PEER ctl 'on-log eCurStatus=UNKNOWN, usb-aa-attach' -> 0", 5, mark)
     peer = connect(port, 5)  # the TCP accept (0x303) is enough; the receiver never answers this phone
     r.wait("blm", r"PEER on-log fired in SessionStatusCb: usb-aa-attach", 15, mark)
     _idle(r, "usb-aa-attach")
@@ -232,6 +234,8 @@ def level4_inside(r, ok, peer, port):
         raise Fail(f"L4i: arm refused {st}")
     mark = len(r.text("blm"))
     r.peer("on-log DevMgrEnabledCapCb sleep 3000")
+    # the peer's FIFO reader arms it asynchronously: wait for its acknowledgement before the phone connects
+    r.wait("blm", r"^PEER ctl 'on-log DevMgrEnabledCapCb sleep 3000' -> 0", 5, mark)
     peer = connect(port, 8)
     peer.settimeout(10)  # the phone waits for the receiver's version reply across the delay
     version_request(peer)

@@ -1585,7 +1585,10 @@ static int run(void)
         if (d.fatal || stopping)
             break;
         int wait = QUERY_MS;
-        if ((!cleaning_worker && (d.recovery || (d.phase == WAIT_AP && !d.ap_released))) || (watch < 0 && (d.phase != IDLE || d.retiring)))
+        /* Log EOF can precede waitpid readiness and removes the worker's poll fd. */
+        if ((worker_started && ap_log_fd() < 0) ||
+            (!cleaning_worker && (d.recovery || (d.phase == WAIT_AP && !d.ap_released))) ||
+            (watch < 0 && (d.phase != IDLE || d.retiring)))
             wait = 180;
         /* Keep both phone deadlines independent of notification delivery. */
         int64_t until = next_bds;

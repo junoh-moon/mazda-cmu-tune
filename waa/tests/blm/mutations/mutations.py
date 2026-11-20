@@ -141,6 +141,8 @@ MUTATIONS = {
         ("            mine = latch_locked(&O.btstart);\n", "            mine = latch_locked(&O.btstart);\n            O.btstart = 0;\n")]),
     50: ("adv3: btstart is not reset at the next attempt", ["L0"], [
         ("O.activated = O.pairreq = O.btstart = 0;", "O.activated = O.pairreq = 0;")]),
+    51: ("adv6: the listener request carries a channel count (the stock receiver would go on to log credentials)",
+         ["L3"], [("    info.recv_window = 262144;", "    info.recv_window = 262144;\n    info.channel_count = 1;")]),
     # caught by the joined gate (car profile, --negative-controls), not by this gate's levels
     48: ("R5: the shim drops its activation evidence row", ["joined"], [
         ("            push(EV_ACTIVATED, (uint32_t)mine, 0);\n", "")]),

@@ -31,6 +31,8 @@ if action == "up":
     finally:
         (run / "worker").unlink(missing_ok=True)
         if (run / "exiting").exists():
+            os.close(1)
+            os.close(2)
             time.sleep(.35)  # journal released, supervisor still exiting
 elif action == "down":
     (run / "ready").unlink(missing_ok=True)

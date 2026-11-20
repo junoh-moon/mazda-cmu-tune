@@ -244,6 +244,29 @@ def check_full_export(root, archive, command_baselines):
                 key, hashlib.sha256(path.read_bytes()).hexdigest(), path.lstat().st_size)
             require(want in lines, 'Collection lacks the bundle copy record: ' + want)
 
+        # backups/: only the slots install/rebaseline write are archived (export_logs.sh since
+        # 88a74f9, which also keeps the wireless state out); every other file or directory there
+        # stays out of the archive
+        backup_names = {'bt-fail', 'tx-seq', 'autostart.before', 'autostart.before.sha256', 'sm.conf.before',
+                        'sm.conf.before.sha256', 'sm_WCP.conf.before', 'sm_WCP.conf.before.sha256', 'persist-state',
+                        'last-decision', 'disable-next-start', 'normal.source.sha256', 'wcp.source.sha256',
+                        'rebaseline.txt'}
+
+        # the wireless state and secrets export_logs.sh never archives from BASE, guard/ and tools/
+        def wireless_private(key):
+            parts = key.split('/')
+            name = parts[-1]
+            return ((len(parts) == 1 and (name == 'waa' or name.startswith('waa.new.'))) or
+                    (len(parts) == 2 and parts[0] == 'guard' and name.startswith(('waa-', '.waa-'))) or
+                    (len(parts) <= 2 and name in ('credentials', 'hostapd.conf', 'dhcp.conf', 'leases')))
+
+        def backup_slot(parts):
+            return parts[-1] in backup_names and (
+                parts[1:] == ['bt-fail'] or
+                (len(parts) == 3 and parts[2].startswith(('tx-seq', 'autostart.before', 'sm.conf.before',
+                                                          'sm_WCP.conf.before'))) or
+                (len(parts) == 4 and parts[1] == 'persist-evidence'))
+
         bundle_copies = ('libmx5dr.so', 'libmx5dr-vimtap.so', 'libmx5dr-ldstap.so', 'mx5dr-collector',
                          'guard/mx5dr-guard', 'tools/mx5dr-sha256')
         # Preserve numeric ownership and permissions directly, including the
@@ -257,6 +280,14 @@ def check_full_export(root, archive, command_baselines):
                 recorded_directory(path, '' if key == '.' else key)
             elif key in bundle_copies and path.relative_to(root).as_posix() not in members:
                 recorded_copy(path, key)
+            elif wireless_private(key):
+                require(path.relative_to(root).as_posix() not in members, 'Archived wireless private state: ' + key)
+                directory = False   # not walked: the export never looks inside
+            elif key.split('/')[0] == 'backups':
+                if not directory and stat.S_ISREG(path.lstat().st_mode) and backup_slot(key.split('/')):
+                    compare_source(path)
+                else:
+                    require(path.relative_to(root).as_posix() not in members, 'Archived an unselected backup: ' + key)
             else:
                 compare_source(path)
             if directory:

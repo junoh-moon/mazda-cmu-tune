@@ -168,10 +168,9 @@ def main():
             else:
                 check(f'{b}: only GLIBC_2.4 symbol versions', versions == ['GLIBC_2.4'], str(versions))
             if b == 'waa/libwaa-jciaapa.so':
-                expected = {'CDRP_ConnectedDeviceSignal_enable', 'CDRP_SetConfirmationDialogResult',
-                            'CDRP_SetDeviceSettings', 'RM_CONS_UnsubscribeFromEvent', 'SM_SVC_IsRunning',
-                            'aap_device_connection_status', 'aap_start_session', 'eDevMgrGetDeviceSettings',
-                            'eDevMgrRegisterProcess'}
+                # the one list of the shim's exports: waa/shim/Makefile EXPORTS (its build checks it too)
+                make = (Path(__file__).resolve().parents[3] / 'waa/shim/Makefile').read_text()
+                expected = set(re.search(r'^EXPORTS = ((?:.*\\\n)*.*)', make, re.M).group(1).replace('\\\n', ' ').split())
                 symbols = [row.split() for row in readelf(tool, ['--dyn-syms', '-W'], p).splitlines()]
                 exports = {row[7] for row in symbols if len(row) >= 8 and row[3] in ('FUNC', 'OBJECT')
                            and row[4] in ('GLOBAL', 'WEAK') and row[6] != 'UND'

@@ -94,6 +94,33 @@ class Accounting(w.WithGuard):
         self.assertEqual(int(again['fail_count']), int(after['fail_count']) + 1)
         self.assertEqual(again['recent'], after['recent'] + 'R')
 
+    def test_cleared_wireless_marker_does_not_relatch_or_rearm_a_wireless_start(self):
+        """Round 4 S3: a verified SAVE LOGS removes /data_persist/waa/disable-next-start
+        (prune_logs.sh). The guard then neither latches again from the judged boot nor arms a
+        start that already ran wireless; a later start can be turned on deliberately, once."""
+        latch = self.root / 'data_persist/waa/disable-next-start'
+        self.menu1(probation=True)
+        self.selected(1)
+        self.assertEqual(self.outcome(self.script('waa_arm.sh')), (0, 'waa_arm_result=armed'))
+        self.assertEqual(self.selected(2, confirm=False), self.i.candidate())   # boot 2: wireless
+        # the daemon latches itself in the wireless boot; SAVE LOGS in that same boot clears it
+        latch.write_text('reason=activation-timeout boot=x\n')
+        latch.unlink()
+        self.assertEqual(self.outcome(self.script('waa_arm.sh', '--new')), (1, 'waa_arm_result=active_this_boot'))
+        self.assertFalse((self.base / 'guard/waa-arm').exists())
+        # boot 2 ended in a reset: boot 3's select latches once (failed_wireless) ...
+        self.reset_report(2)
+        canonical = (self.base / 'guard/normal.trial').read_text().replace(w.imu.ARG, '')
+        self.assertEqual(self.selected(3), canonical)
+        self.assertTrue(latch.exists())
+        self.assertEqual(self.outcome(self.script('waa_arm.sh', '--new')), (1, 'waa_arm_result=off reason=waa_disabled'))
+        latch.unlink()                                 # ... and a verified save in boot 3 clears it
+        self.assertEqual(self.outcome(self.script('waa_arm.sh', '--new')), (0, 'waa_arm_result=armed'))
+        self.assertEqual(self.outcome(self.script('waa_arm.sh', '--cancel')), (0, 'waa_arm_result=canceled'))
+        self.selected(4)                               # the judged boot 3 was not wireless
+        self.assertFalse(latch.exists())
+        self.assertEqual(state(self.base)['previous'], 'confirmed')
+
     def test_ordinary_reset_accounting_is_unchanged(self):
         # The same sequence without wireless: byte-for-byte the state the
         # guard wrote before adv3 fix A2 (probation trips on an unconfirmed
@@ -106,7 +133,7 @@ class Accounting(w.WithGuard):
         self.assertEqual((r.returncode, r.stdout), (2, ''))
         self.assertEqual(state(self.base)['tripped'], 'probation')
         self.assertEqual(state(self.base)['previous'], 'failed_reset')
-        # Outside probation.
+        # Outside probation: menu1() walks the car's order (two confirmed starts, "CC") first.
         other = Accounting('test_ordinary_reset_accounting_is_unchanged')
         other.setUp()
         self.addCleanup(other.doCleanups)
@@ -115,7 +142,7 @@ class Accounting(w.WithGuard):
         other.reset_report(1)
         other.selected(2, confirm=False)
         s = state(other.base)
-        self.assertEqual((s['previous'], s['fail_count'], s['recent'], s['tripped']), ('failed_reset', '1', 'R', 'no'))
+        self.assertEqual((s['previous'], s['fail_count'], s['recent'], s['tripped']), ('failed_reset', '1', 'CCR', 'no'))
         self.assertFalse((other.root / 'data_persist/waa/disable-next-start').exists())
 
 

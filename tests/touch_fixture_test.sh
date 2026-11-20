@@ -795,9 +795,9 @@ cat > "$G/mx5dr-guard" <<EOF
 [ ! -f "$F/gs.fail" ] || exit 2
 [ ! -f "$F/gs.hook" ] || . "$F/gs.hook"
 arm=absent; [ ! -e "$G/waa-consumed" ] || arm=consumed; [ ! -e "$G/waa-arm" ] || arm=pending
-VERIFY=ok PERSIST=enabled INPUTS=ok WSTATE=ok THIS=none ARM= PROB=no CONF=no
+VERIFY=ok PERSIST=enabled INPUTS=ok WSTATE=ok THIS=none ARM= PROB=no CONF=no SEL=no
 [ ! -f "$F/gs" ] || . "$F/gs"
-printf 'status_schema=1\nverify=%s\npersist=%s\nprobation=%s\nconfirmed_this_boot=%s\nwaa_arm=%s\nwaa_inputs=%s\nwaa_state=%s\nwaa_this_boot=%s\n' "\$VERIFY" "\$PERSIST" "\$PROB" "\$CONF" "\${ARM:-\$arm}" "\$INPUTS" "\$WSTATE" "\$THIS"
+printf 'status_schema=1\nverify=%s\npersist=%s\nprobation=%s\nselected_this_boot=%s\nconfirmed_this_boot=%s\nwaa_arm=%s\nwaa_inputs=%s\nwaa_state=%s\nwaa_this_boot=%s\n' "\$VERIFY" "\$PERSIST" "\$PROB" "\$SEL" "\$CONF" "\${ARM:-\$arm}" "\$INPUTS" "\$WSTATE" "\$THIS"
 EOF
 chmod +x "$G/mx5dr-guard"
 waa_stick() {
@@ -995,6 +995,15 @@ echo BdsMainThread > "$F/proc/4242/comm"; ln -sfn /jci/bds/bds "$F/proc/4242/exe
 echo "$BOOT 0 0 4242 77 boot 0 0" > "$WD/state"
 hold_lock; touch_run 1 0; drop_lock
 check 'this start running (lock, daemon by the CMU exe spelling, record): on for this start' 'screen 2 | grep -q "Wireless Android Auto is on for this start. The next start is normal again. To stop it now: BACK, SAVE LOGS."'
+# round 4 S2: the daemon stopped offering for this start (its record's stopped field, e.g. after
+# three charged failures): it says so; a damaged stopped field keeps the running text
+echo "$BOOT 3 1 4242 77 activation-timeout 0 0" > "$WD/state"
+hold_lock; touch_run 1 0; drop_lock
+check 'this start, the daemon stopped offering (record stopped=1): has stopped itself' 'screen 2 | grep -q "^--confirm|Wireless Android Auto has stopped itself for this start. The next start is normal. BACK, SAVE LOGS keeps the details. " && grep -q "^--confirm|BACK|REFRESH||0$" "$F/dpress"'
+echo "$BOOT 3 x 4242 77 activation-timeout 0 0" > "$WD/state"
+hold_lock; touch_run 1 0; drop_lock
+check 'this start, an unreadable stopped field: the running text as before' 'screen 2 | grep -q "Wireless Android Auto is on for this start."'
+echo "$BOOT 0 0 4242 77 boot 0 0" > "$WD/state"
 ln -sfn '/tmp/mnt/data_persist/mx5-aa-dr/waa/waa-daemon (deleted)' "$F/proc/4243/exe"
 hold_lock; touch_run 1 0; drop_lock
 check 'this start, daemon executable replaced: cannot tell' 'screen 2 | grep -q "Can.t tell if wireless Android Auto is on"'
@@ -1016,8 +1025,8 @@ wreset; waa_stick; prepared; mkdir -p "$F/tmp/mx5dr-waa-once"; touch_run 1 0
 check 'launcher attempt of this boot but the guard reports none: cannot tell, never off' 'screen 2 | grep -q "Can.t tell" && wlog "attempt_mismatch" && ! seen "TURN ON"'
 wreset; waa_stick; prepared; echo 'WSTATE=daemon_lock_held' > "$F/gs"; touch_run 1 0
 check 'guard saw the daemon lock held, the probe finds it free: cannot tell' 'screen 2 | grep -q "Can.t tell" && wlog "lock_changed"'
-for c in 'WSTATE=waa_bt_fail|Bluetooth problem last time. BACK, SAVE LOGS keeps the details.' \
-         'WSTATE=waa_disabled|it stopped itself last time. BACK, SAVE LOGS keeps the details.'; do
+for c in 'WSTATE=waa_bt_fail|Bluetooth problem last time. BACK, SAVE LOGS keeps the details. To try again: REMOVE, then INSTALL.' \
+         'WSTATE=waa_disabled|it stopped itself last time. BACK, SAVE LOGS keeps the details; then it can be turned on.'; do
     wreset; waa_stick; prepared; echo "${c%%|*}" > "$F/gs"; touch_run 1 0
     check "cannot be turned on (${c%%|*}): what, why, what to do; no TURN ON" 'screen 2 | grep -q "^--confirm|Wireless Android Auto can.t be turned on: ${c#*|}"'
 done
@@ -1030,6 +1039,14 @@ check 'cannot be turned on: the phone motion option' 'screen 2 | grep -q "turned
 # adv3 fix A1: the product's probation (the start after an install not yet confirmed)
 wreset; waa_stick; prepared; echo 'PROB=yes' > "$F/gs"; touch_run 1 0
 check 'cannot be turned on yet: AA DR was just installed (probation); no TURN ON' 'screen 2 | grep -q "^--confirm|Wireless Android Auto can.t be turned on yet: AA DR was just installed. Restart the car, wait 2 minutes, then try again." && grep -q "^--confirm|BACK|REFRESH|" "$F/dpress" && ! grep -q "TURN ON" "$F/dpress" && wlog "probation=yes"'
+# round 4 S1: a restarted start that only waits for its confirmation (selected, confirm pending)
+# is told to wait and REFRESH, not to restart again; an unclear pairing keeps the restart text
+wreset; waa_stick; prepared; printf 'PROB=yes\nSEL=yes\nCONF=pending\n' > "$F/gs"; touch_run 1 0
+check 'probation, this start selected and waiting for its confirmation: wait and REFRESH (8c)' 'screen 2 | grep -q "^--confirm|Wireless Android Auto can.t be turned on yet: AA DR is still checking this start. Wait 2 minutes, then press REFRESH. " && ! grep -q "TURN ON" "$F/dpress" && wlog "probation=wait"'
+for gs in 'SEL=no CONF=pending' 'SEL=yes CONF=no' 'SEL= CONF=pending'; do
+    wreset; waa_stick; prepared; printf 'PROB=yes\n%s\n' "$gs" | tr ' ' '\n' > "$F/gs"; touch_run 1 0
+    check "probation, $gs: the restart text (8b), never the wait text" 'screen 2 | grep -q "Restart the car, wait 2 minutes" && ! seen "still checking"'
+done
 wreset; waa_stick; prepared; printf 'PROB=yes\nCONF=yes\n' > "$F/gs"; touch_run 1 0
 check 'probation with this start confirmed: off, TURN ON offered' 'screen 2 | grep -q "Wireless Android Auto is off." && grep -q "^--3-button-dialog|BACK|REFRESH|TURN ON|0$" "$F/dpress"'
 wreset; waa_stick; prepared; echo 'VERIFY=bad' > "$F/gs"; touch_run 1 0
@@ -1042,7 +1059,7 @@ wreset; waa_stick; prepared; mkdir "$F/data_persist/.mx5dr-install-lock"; : > "$
 check 'abandoned install lock with it on: the wireless screen first, cannot start, TURN OFF' 'screen 1 | grep -q "but it cannot start now. TURN OFF cancels it." && screen 2 | grep -q "Cannot install"'
 for fence in "$G/bt-fail" "$MX/logs/bt-fail"; do
     wreset; waa_stick; prepared; mkdir -p "$(dirname "$fence")"; : > "$fence"; touch_run 1 0; rm -f "$fence"
-    check "cannot be turned on: product Bluetooth fence (${fence#"$MX"/})" 'flat | grep -q "turned on: Bluetooth problem last" && ! seen "TURN ON"'
+    check "cannot be turned on: product Bluetooth fence (${fence#"$MX"/})" 'flat | grep -q "turned on: Bluetooth problem last time. BACK, SAVE LOGS keeps the details. To try again: REMOVE, then INSTALL." && ! seen "TURN ON"'
 done
 
 # 40h. SAVE LOGS with wireless: the warning, then the result in the same words

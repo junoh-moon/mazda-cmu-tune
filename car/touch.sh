@@ -1009,9 +1009,14 @@ waa_read() {
     if [ -f "$g" ] && [ ! -L "$g" ] && [ -x "$g" ] && W_STATUS=$(MX5DR_GUARD_ROOT=$ROOT "$g" status 2>/dev/null) &&
        [ "$(waa_field status_schema)" = 1 ]; then W_G=ok; fi
     W_VERIFY=$(waa_field verify); W_PERSIST=$(waa_field persist); W_ARM=$(waa_field waa_arm)
-    # the product's probation: wireless waits for the first confirmed start after an install
+    # the product's probation: wireless waits for the first confirmed start after an install.
+    # W_PROB=wait: this start was selected and only waits for its confirmation (about 90 s);
+    # anything else in probation (the install start itself, an unclear reading) needs a restart.
     W_PROB=no
-    [ "$(waa_field probation)" != yes ] || [ "$(waa_field confirmed_this_boot)" = yes ] || W_PROB=yes
+    if [ "$(waa_field probation)" = yes ] && [ "$(waa_field confirmed_this_boot)" != yes ]; then
+        W_PROB=yes
+        [ "$(waa_field selected_this_boot):$(waa_field confirmed_this_boot)" != yes:pending ] || W_PROB=wait
+    fi
     W_INPUTS=$(waa_field waa_inputs); W_STATE=$(waa_field waa_state); W_THIS=$(waa_field waa_this_boot)
     W_IMU=on; there "$MX5/bt-off" && W_IMU=off
     W_PRODUCT=ok
@@ -1020,8 +1025,11 @@ waa_read() {
     elif [ -d "$ROOT/data_persist/.mx5dr-install-lock" ]; then W_PRODUCT=transaction
     elif there "$WG/bt-fail" || there "$MX5/logs/bt-fail"; then W_PRODUCT=bt_fence; fi
     W_LOCK=absent; if [ -f "$WAA_DIR/lock" ]; then if waa_lock_held; then W_LOCK=held; else W_LOCK=free; fi; fi
-    W_DREC=$(head -n 1 "$WAA_DIR/state" 2>/dev/null | awk 'NF >= 6 {print $1 " " $4}')
+    # the daemon's record: "<boot> <failures> <stopped> <pid> ..."; stopped=1 when it stopped
+    # offering for this boot (its failure limit). Anything but a plain 0/1 reads as not stopped.
+    W_DREC=$(head -n 1 "$WAA_DIR/state" 2>/dev/null | awk 'NF >= 6 {print $1 " " $4 " " ($3 == "1" ? "stopped" : "offering")}')
     W_DBOOT=${W_DREC%% *}
+    W_DSTOP=no; case "$W_DREC" in *' stopped') W_DSTOP=yes;; esac
     W_DAEMON=no; waa_daemon_alive && W_DAEMON=yes
     W_START=$(awk -v b="boot=$W_B1 " 'NR == 1 {mine = (index($0, b) == 1)} mine && /^failed=/ {f = $1}
         END {if (!mine) print "none"; else if (f != "") print f; else print "launching"}' "$WG/waa-startup" 2>/dev/null)
@@ -1040,7 +1048,9 @@ waa_read() {
             yes:ok)
                 if [ "$W_LOCK" = held ]; then
                     # running: the lifetime lock, the installed daemon alive, its record of this boot
-                    if [ "$W_DAEMON" = yes ] && [ "$W_DBOOT" = "$W_B1" ]; then WT=running; else WR=lock_holder; fi
+                    if [ "$W_DAEMON" = yes ] && [ "$W_DBOOT" = "$W_B1" ]; then
+                        WT=running; [ "$W_DSTOP" = no ] || WT=offers_stopped
+                    else WR=lock_holder; fi
                 elif [ "$W_EXIT" = yes ]; then WT=ended
                 else
                     case "$W_START:$W_STATE" in
@@ -1074,6 +1084,7 @@ waa_read() {
                 if [ "$W_VERIFY" != ok ] || [ "$W_PERSIST" != enabled ]; then WR=aadr
                 elif [ "$W_INPUTS" != ok ]; then WR=files
                 elif [ "$W_PROB" = yes ]; then WR=probation
+                elif [ "$W_PROB" = wait ]; then WR=probation_wait
                 elif [ "$W_STATE" = state_missing ]; then WR=reinstall
                 elif [ "$W_IMU" = on ]; then WR=imu
                 else WS=ready; fi
@@ -1154,6 +1165,7 @@ waa_status_text() {
         this)
             case "$WT" in
                 running) W_TEXT='Wireless Android Auto is on\nfor this start.\nThe next start is normal again.\nTo stop it now: BACK, SAVE LOGS.';;
+                offers_stopped) W_TEXT='Wireless Android Auto has stopped\nitself for this start.\nThe next start is normal.\nBACK, SAVE LOGS keeps the details.';;
                 starting) W_TEXT='Wireless Android Auto is starting.\nWait 2 minutes, then press REFRESH.';;
                 failed:storage) W_TEXT='Wireless Android Auto did not start:\na storage problem.\nBACK, SAVE LOGS keeps the details.';;
                 unconfirmed) W_TEXT='Can'"'"'t tell if wireless Android\nAuto started.\nBACK, SAVE LOGS keeps the details.';;
@@ -1161,8 +1173,10 @@ waa_status_text() {
             esac;;
         *)
             case "$WS:$W_STATE:$WR" in
-                blocked:waa_bt_fail:*|*:bt_fence) r='Bluetooth problem last\ntime. BACK, SAVE LOGS keeps the\ndetails.';;
-                blocked:*) r='it stopped itself last\ntime. BACK, SAVE LOGS keeps the\ndetails.';;
+                # a Bluetooth stop stays until REMOVE + INSTALL; the other one is cleared by a
+                # verified SAVE LOGS (prune_logs.sh), after which TURN ON is offered again
+                blocked:waa_bt_fail:*|*:bt_fence) r='Bluetooth problem last\ntime. BACK, SAVE LOGS keeps the\ndetails. To try again: REMOVE,\nthen INSTALL.';;
+                blocked:*) r='it stopped itself last\ntime. BACK, SAVE LOGS keeps the\ndetails; then it can be turned on.';;
                 *:aadr) r='AA DR is not running.\nFix it with MORE, TOOLS, REINSTALL.';;
                 *:space) r='not enough space on\nthe CMU.';;
                 *:firmware) r='this CMU version is\nnot supported.';;
@@ -1174,7 +1188,8 @@ waa_status_text() {
                 *) r='it is not prepared.\nUse MORE, TOOLS, REINSTALL.';;
             esac
             W_TEXT="Wireless Android Auto can't be\nturned on: $r"
-            [ "$WR" != probation ] || W_TEXT='Wireless Android Auto can'"'"'t be\nturned on yet: AA DR was just\ninstalled. Restart the car, wait\n2 minutes, then try again.';;
+            [ "$WR" != probation ] || W_TEXT='Wireless Android Auto can'"'"'t be\nturned on yet: AA DR was just\ninstalled. Restart the car, wait\n2 minutes, then try again.'
+            [ "$WR" != probation_wait ] || W_TEXT='Wireless Android Auto can'"'"'t be\nturned on yet: AA DR is still\nchecking this start. Wait 2 minutes,\nthen press REFRESH.';;
     esac
 }
 waa_withdraw() { show_progress 'Turning wireless Android Auto off...'; waa_call --cancel; }

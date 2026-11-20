@@ -173,6 +173,51 @@ class WirelessEvidence(unittest.TestCase):
         self.assertFalse((state / 'export.verified').exists())
         self.assertEqual((state / 'daemon.log.1').read_bytes(), b'sealed evidence')
 
+    def test_verified_save_clears_only_the_wireless_stop_marker(self):
+        """Round 4 S3 (lead's decision): after a verified wireless save, prune_logs.sh removes
+        /data_persist/waa/disable-next-start whose exact bytes are in the archive, with one row;
+        never when the export no longer matches; bt-fail and the product's own marker stay."""
+        f = self.fixture(test_debug_export.DebugExportTests)
+        state = f.base.parent / 'waa'
+        state.mkdir(mode=0o700)
+        latch, bt = state / 'disable-next-start', state / 'bt-fail'
+        product = f.base / 'logs/disable-next-start'
+        latch.write_text('reason=reset-in-wireless-boot boot=x\n')
+        bt.write_text('reason=bds-restarted boot=x count=1\n')
+        product.write_text('runtime\n')
+        boot = (f.root / 'proc/sys/kernel/random/boot_id').read_text().strip()
+        (f.base / 'logs/capture.done').write_text(boot + '\n')
+
+        def save():
+            for old in f.dest.glob('mx5dr-logs-*'):
+                old.unlink()
+            r = f.run_export()
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertIn('wireless_export=verified', r.stdout)
+            archive, = f.dest.glob('mx5dr-logs-*.tar')
+            return archive
+
+        def prune(archive):
+            return subprocess.run(['sh', str(f.fixture.bundle / 'prune_logs.sh'), str(archive)],
+                                  env=f.env, capture_output=True, text=True, timeout=30)
+        # the marker changed after the save: not what was exported, nothing cleared
+        archive = save()
+        latch.write_text('reason=reset-in-wireless-boot boot=y\n')
+        r = prune(archive)
+        self.assertNotEqual(r.returncode, 0, r.stdout)
+        self.assertTrue(latch.exists())
+        # exported and verified: cleared, with its row; bt-fail and the product marker stay
+        r = prune(save())
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn('waa_latch=cleared file=disable-next-start reason=verified_export archive=mx5dr-logs-', r.stdout)
+        self.assertFalse(latch.exists())
+        self.assertTrue(bt.exists())
+        self.assertEqual(product.read_text(), 'runtime\n')
+        # no marker: no row
+        r = prune(save())
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertNotIn('waa_latch=', r.stdout)
+
     def test_verified_purge_rechecks_bytes_and_processes(self):
         f = self.fixture(test_purge.PurgeTests)
         f.install_and_uninstall('--mode=SHADOW')

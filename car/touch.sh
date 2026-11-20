@@ -1015,10 +1015,13 @@ waa_read() {
     # 5 minutes means that one run failed: a restart is the way out, as for anything else in
     # probation (the install start itself, an unclear reading or uptime).
     W_PROB=no
-    if [ "$(waa_field probation)" = yes ] && [ "$(waa_field confirmed_this_boot)" != yes ]; then
-        W_PROB=yes
-        if [ "$(waa_field selected_this_boot):$(waa_field confirmed_this_boot)" = yes:pending ] &&
-           [ "$(uptime_s)" -lt 300 ] 2>/dev/null; then W_PROB=wait; fi
+    if [ "$(waa_field probation)" = yes ]; then
+        w_conf=$(waa_field confirmed_this_boot)
+        if [ "$w_conf" != yes ]; then
+            W_PROB=yes
+            if [ "$(waa_field selected_this_boot):$w_conf" = yes:pending ] &&
+               [ "$(uptime_s)" -lt 300 ] 2>/dev/null; then W_PROB=wait; fi
+        fi
     fi
     W_INPUTS=$(waa_field waa_inputs); W_STATE=$(waa_field waa_state); W_THIS=$(waa_field waa_this_boot)
     W_IMU=on; there "$MX5/bt-off" && W_IMU=off
@@ -1055,8 +1058,8 @@ waa_read() {
                 if [ "$W_LOCK" = held ]; then
                     # running: the lifetime lock, the installed daemon alive, its record of this boot
                     if [ "$W_DAEMON" = yes ] && [ "$W_DBOOT" = "$W_B1" ]; then
-                        WT=running; [ "$W_DSTOP" = no ] || WT=offers_stopped
-                        case "$W_STATE" in waa_bt_fail|waa_disabled) WT=offers_stopped;; esac
+                        WT=running
+                        case "$W_DSTOP:$W_STATE" in yes:*|no:waa_bt_fail|no:waa_disabled) WT=offers_stopped;; esac
                     else WR=lock_holder; fi
                 elif [ "$W_EXIT" = yes ]; then WT=ended
                 else

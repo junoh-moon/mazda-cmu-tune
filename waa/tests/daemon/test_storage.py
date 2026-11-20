@@ -450,9 +450,11 @@ class Storage(unittest.TestCase):
         no MAC, no 12+ hex run, no 7+ digit run (the BLM_TIME clock rows'
         epoch seconds aside), no name or link-key line in the kept output, and
         per-zone kept counts within the recorded ranges (recorded 2026-11-20 on
-        133 distinct segments, 69.7 MB: AAPVIDEO 400, BCA 195, BDS 516,
+        133 distinct segments, 69.7 MB: AAPVIDEO 400, BCA 227, BDS 516,
         BLM_AAPA 2541, BLM_TIME 122, BLUEGO 203, Generic 93, MMUI_ANDROIDAUTO
-        895, NMS 100, Std 1340, kernel 12)."""
+        895, NMS 100, Std 1351, kernel 12). adv5 E6: every keep word of the
+        zone table keeps at least one real line or is named below as not yet
+        seen, and each connection stage keeps at least one line."""
         import gzip, io, re, tarfile
         default = Path(subprocess.run(["git", "rev-parse", "--path-format=absolute", "--git-common-dir"],
                                       cwd=Path(__file__).parent, capture_output=True, text=True).stdout.strip()).parent
@@ -499,13 +501,60 @@ class Storage(unittest.TestCase):
         print(f"\nreal corpus: {len(seen)} segments, {len(data)} bytes, kept {len(kept)}: {sorted(zones.items())}",
               flush=True)
         self.assertEqual(bad, collections.Counter(), "privacy invariant broken (counts by kind and zone)")
-        recorded = {"AAPVIDEO": 400, "BCA": 195, "BDS": 516, "BLM_AAPA": 2541, "BLM_TIME": 122, "BLUEGO": 203,
-                    "Generic": 93, "MMUI_ANDROIDAUTO": 895, "NMS": 100, "Std": 1340, "kernel": 12}
+        recorded = {"AAPVIDEO": 400, "BCA": 227, "BDS": 516, "BLM_AAPA": 2541, "BLM_TIME": 122, "BLUEGO": 203,
+                    "Generic": 93, "MMUI_ANDROIDAUTO": 895, "NMS": 100, "Std": 1351, "kernel": 12}
         self.assertEqual(set(zones), set(recorded), "a zone appeared or vanished")
         for zone, count in recorded.items():
             # New uploads may add segments; a filter change that halves or
             # doubles a zone's share is what this catches.
             self.assertTrue(count * 0.5 <= zones[zone] * 133 / len(seen) <= count * 2, (zone, zones[zone]))
+        # A keep word with no real line is either dead on this car (adv5
+        # fable-a 1: the level, or a module that does not exist) or waits for
+        # an event these logs do not have. Only the second may stay, named.
+        not_yet = {
+            ("BLUEGO[", "BGSPP"): "serial-port (bgspp.c) lines: no service-16 connection in these logs",
+            ("BLUEGO[", "SPP_"): "serial-port (bgspp.c) lines: no service-16 connection in these logs",
+            ("BLUEGO[", "Authenticat"): "printed on an authentication event: no pairing or failure in these logs",
+            ("BDS[", "SIGOUT_SERIAL"): "serial-port connect event: no service-16 connection in these logs",
+            ("BDS[", "Serial"): "bds_serialport.c lines: no service-16 connection in these logs",
+            ("BDS[", "AA Wireless"): "the service's name, printed when it connects: never connected yet",
+            ("BDS[", "Authenticat"): "authentication loss or bond removal: none in these logs",
+            ("BDS[", "Pairing"): "pairing events: the phone was paired before these logs",
+        }
+        words = subprocess.run([FIXTURE, "words", "-"], capture_output=True, text=True, check=True).stdout
+        words = [w.split("\t") for w in words.splitlines()]
+        hits = collections.Counter()
+        for row in kept:
+            line = row.split(" ", 1)[1]
+            field, low = line.split(" ", 2)[1], line.lower()
+            for tag, nocase, word in words:
+                if field.startswith(tag) and (word.lower() in low if nocase == "1" else word in line):
+                    hits[tag, word] += 1
+        silent = {(tag, word) for tag, _, word in words if not hits[tag, word]}
+        self.assertEqual(silent, set(not_yet), "keep words without a real line, against the named list")
+        # adv5 fable-b 1: each connection stage keeps at least one line (a
+        # filter that drops the activation stages must fail here).
+        stages = {
+            "session start": r"\(RaceAap\.cpp:\d+ StartSession\)",
+            "session status": r"\(RaceAap\.cpp:\d+ SessionStatusCb\)",
+            "connect mode": r"\(AapConnectionManager\.cpp:\d+ SelectConnectMode\)",
+            "projection status": r"\(RaceAap\.cpp:\d+ ProjectionStatusCb\)",
+            "start-Bluetooth": r"\(Bluetooth\.cpp:\d+ StartBTConnection\)",
+            "activate": r"\(AapConnectionManager\.cpp:\d+ ActivateAapSession\)",
+            "deactivate": r"\(AapConnectionManager\.cpp:\d+ DeactivateAapSession\)",
+            "BCA StartBtConnection": r" BCA\[\d+\] .*\(bca_aapa_handler\.c:\d+ BCA_StartBtConnection_cb\)",
+            "BCA session status": r" BCA\[\d+\] .*\(bca_aapa_handler\.c:\d+ BCA_AOASessionStatus_cb\)",
+            "BCA AAPA posting": r" BCA\[\d+\] .*Posting Event:\(\d+\)-\(BCA_AAPA_START_BT_CONNECTION\)",
+            "BCA pairing wait": r" BCA\[\d+\] .*bca_waitForBTPairingRequest\)",
+            "Handsfree connected": r" BCA\[\d+\] .*BCA_DispDbg\) Handsfree +\|CONNECTED ",
+            "Handsfree status": r" BCA\[\d+\] .*BCA_sendConnectionStatusResp\) Received Service ID : 1,",
+            "Bluetooth service connected": r" BDS\[\d+\] .*Service Connected",
+            "receiver session": r" Std\[\] .*::AAP_SESSION::",
+            "receiver video sink": r" Std\[\] .*::VIDEOSINK",
+        }
+        missing = [stage for stage, shape in stages.items()
+                   if not any(re.search(shape, row) for row in kept)]
+        self.assertEqual(missing, [], "connection stages with no kept line")
 
     def test_snapshot_reads_the_rotated_shim_log_first(self):
         # adv2 fable-a: the shim rotates log -> log.1; the start of a session

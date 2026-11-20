@@ -470,6 +470,19 @@ static int oem_line(const char *s)
     return 0;
 }
 
+/* The i-th keep word of the zone table and its zone, NULL past the last
+   (the real-corpus test checks each one against the owner's logs, adv5 E6). */
+const char *oem_keep_word(unsigned i, const char **zone, int *nocase)
+{
+    for (const struct zone *z = zones; z < zones + sizeof zones / sizeof *zones; i -= z->keep.n, z++)
+        if (i < z->keep.n) {
+            *zone = z->tag;
+            *nocase = z->keep.find == strcasestr;
+            return z->keep.list[i];
+        }
+    return NULL;
+}
+
 /* One OEM line through the snapshot's verdict and masks (the real-corpus
    test, adv4 E4): 0 when dropped, else the masked line in out. */
 int oem_filter(const char *line, char *out, size_t cap)

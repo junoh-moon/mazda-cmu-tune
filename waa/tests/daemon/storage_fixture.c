@@ -107,6 +107,13 @@ int main(int argc, char **argv)
         }
         return 0;
     }
+    if (!strcmp(argv[1], "words")) { /* the zone table's keep words */
+        const char *zone, *word;
+        int nocase;
+        for (unsigned i = 0; (word = oem_keep_word(i, &zone, &nocase)); i++)
+            printf("%s\t%d\t%s\n", zone, nocase, word);
+        return 0;
+    }
     if (!strcmp(argv[1], "credentials")) {
         char ssid[33], key[64];
         return credentials(ssid, key) ? 1 : printf("%s %s\n", ssid, key) < 0;

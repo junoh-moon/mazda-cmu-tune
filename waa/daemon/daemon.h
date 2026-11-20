@@ -40,6 +40,7 @@ int snapshot_save(const char *boot, const char *event, const char *ssid, const c
 void snapshot_first_next(void);
 void keep_oem_archives(const char *why);
 int oem_filter(const char *line, char *out, size_t cap);
+const char *oem_keep_word(unsigned i, const char **zone, int *nocase);
 int clock_row(char *out, size_t cap);
 int save_record(const struct record *r);
 int credentials(char ssid[33], char key[64]);

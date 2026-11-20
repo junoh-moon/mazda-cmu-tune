@@ -60,10 +60,13 @@ if [ -e "$persist/waa" ] || [ -L "$persist/waa" ]; then
     waa_saved=yes
 fi
 # The wireless stop marker after a problem (guard after a reset in a wireless boot, or the
-# daemon) is cleared by a verified, completed save: only once every check of this run has
-# passed, at the point where deleting starts, and only when its exact bytes are in the archive
-# (the receipt row, checked again here). Turning wireless on stays a deliberate, one-start
-# action. The product's own logs/disable-next-start and bt-fail are not touched.
+# daemon) is cleared by a verified, completed save: only after the exported journals were
+# deleted and synced (or there were none), and only when its exact bytes are in the archive (the
+# receipt row, checked again here). Turning wireless on stays a deliberate, one-start action.
+# The product's own logs/disable-next-start and bt-fail are not touched. The rows say what is
+# true: cleared, kept (the file is still there) or unlinked_not_synced (its removal may not
+# survive a power cut). The exit trap's read-only remount comes after the row; no commit
+# protocol spans that boundary.
 waa_clear_latch() {
     [ "${waa_saved:-no}" = yes ] || return 0
     latch=$persist/waa/disable-next-start
@@ -73,10 +76,12 @@ waa_clear_latch() {
         return 0
     ALLOW_REMOUNT=1
     mount_rw "$persist"
-    if rm -f "$latch" && sync && [ ! -e "$latch" ] && [ ! -L "$latch" ]; then
+    if ! rm -f "$latch" || [ -e "$latch" ] || [ -L "$latch" ]; then
+        echo 'waa_latch=kept file=disable-next-start reason=remove_failed'
+    elif sync; then
         echo "waa_latch=cleared file=disable-next-start reason=verified_export archive=${archive##*/}"
     else
-        echo 'waa_latch=kept file=disable-next-start reason=remove_failed'
+        echo 'waa_latch=unlinked_not_synced file=disable-next-start reason=sync_failed'
     fi
 }
 
@@ -107,9 +112,8 @@ for journal in "$logs"/trace.[0-9].jsonl "$logs"/collector.[0-9].jsonl "$logs"/p
     count=$((count + 1))
     bytes=$((bytes + size))
 done
-# every check passed: deleting starts here
-waa_clear_latch
 if [ "$count" = 0 ]; then
+    waa_clear_latch   # every check passed and nothing else to delete
     echo 'prune=nothing_to_delete'
     exit 0
 fi
@@ -122,4 +126,5 @@ for journal in $victims; do
     deleted=$((deleted + 1))
 done
 sync
+waa_clear_latch   # the journals are deleted and synced
 echo "prune=done files=$count bytes=$bytes (exported journals deleted from the CMU; the USB archive is now the only copy)"

@@ -216,6 +216,30 @@ class WirelessEvidence(unittest.TestCase):
         self.assertIn('is not in the archive with its current size; nothing deleted', r.stderr)
         self.assertNotIn('waa_latch=', r.stdout)
         self.assertTrue(latch.exists())
+        # every check passed but removing the exported journal fails (I/O error): prune fails,
+        # nothing says cleared and the marker stays (codex-b round 5 finding 1)
+        tools = f.root.parent / 'faulty-tools'
+        tools.mkdir(exist_ok=True)
+        (tools / 'rm').write_text('#!/bin/sh\ncase "$*" in *trace.*.jsonl*) echo "rm: I/O error" >&2; exit 1;; esac\nexec /bin/rm "$@"\n')
+        (tools / 'rm').chmod(0o755)
+        faulty = dict(f.env, PATH=str(tools) + os.pathsep + f.env['PATH'])
+        r = subprocess.run(['sh', str(f.fixture.bundle / 'prune_logs.sh'), str(save())],
+                           env=faulty, capture_output=True, text=True, timeout=30)
+        self.assertNotEqual(r.returncode, 0, r.stdout)
+        self.assertIn('then failed at trace.0.jsonl', r.stderr)
+        self.assertNotIn('waa_latch=', r.stdout)
+        self.assertTrue(latch.exists())
+        # the journals are gone and synced, the marker is unlinked, then the sync fails: the row
+        # says so instead of "kept"
+        (tools / 'rm').unlink()
+        (tools / 'sync').write_text('#!/bin/sh\n[ -e %s ] || exit 1\nexec /bin/sync "$@"\n' % latch)
+        (tools / 'sync').chmod(0o755)
+        r = subprocess.run(['sh', str(f.fixture.bundle / 'prune_logs.sh'), str(save())],
+                           env=faulty, capture_output=True, text=True, timeout=30)
+        self.assertIn('waa_latch=unlinked_not_synced file=disable-next-start reason=sync_failed', r.stdout)
+        self.assertFalse(latch.exists())
+        (tools / 'sync').unlink()
+        latch.write_text('reason=reset-in-wireless-boot boot=x\n')
         # exported and verified: cleared, with its row; bt-fail and the product marker stay
         r = prune(save())
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)

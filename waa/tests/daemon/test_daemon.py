@@ -1638,6 +1638,23 @@ class Trial(unittest.TestCase):
         self.assertEqual(samples.read_text(), seen)
         self.assertNotIn("ap_retry remaining=0", self.log())
 
+    def test_retired_helper_reaped_on_health_tick(self):
+        self.use_clock()
+        delayed = self.ap / "delay-waitpid"
+        self.env["WAA_TEST_DELAY_WAITPID"] = str(delayed)
+        self.start()
+        (self.ap / "block-status").touch()
+        m, link = self.connect()
+        self.addCleanup(os.close, m)
+        self.logged("ap_child_reap_pending")
+        pid = int(delayed.read_text())
+        stat = Path(f"/proc/{pid}/stat")
+        self.assertEqual(stat.read_text().split(") ")[1][0], "Z")
+        (self.ap / "block-status").unlink()
+        delayed.unlink()
+        self.advance(6)
+        self.assertFalse(stat.exists(), f"helper {pid} still has a process entry")
+
     def test_real_ap_script_and_native_guard(self):
         self.prepare_guard()
         # The stock hostapd reports stations only to an ATTACHed monitor.
@@ -2093,6 +2110,8 @@ class Trial(unittest.TestCase):
 
     def test_wired_and_wireless_resource_deltas(self):
         self.use_clock()
+        synced = self.root / "log-sync-size"
+        self.env["WAA_TEST_LOG_SYNC"] = str(synced)
         proc = self.proc.parent
         (proc / "loadavg").write_text("0.11 0.22 0.33 2/10 1234\n")
         self.memory(450 * 1024)
@@ -2151,6 +2170,9 @@ class Trial(unittest.TestCase):
                      "utime=10 stime=5" in self.log())
             rows = [int(row.split()[0]) for row in self.log().splitlines()
                     if f"resources transport={transport} sample=" in row]
+            length = int(synced.read_text()) if synced.exists() else 0
+            durable = (self.state / "daemon.log").read_bytes()[:length].decode()
+            self.assertIn(f"resources transport={transport} sample=minute", durable)
             self.assertEqual(len(rows), 2)
             self.assertTrue(60000 <= rows[1] - rows[0] <= 66000, rows)
         counters(15)

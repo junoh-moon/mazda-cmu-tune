@@ -20,6 +20,8 @@
 #include <fcntl.h>
 #include <poll.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
 #include <time.h>
 
 /* Two aligned 32-bit words also work on the ARMv7 guest. Apply requests only
@@ -56,6 +58,47 @@ int clock_gettime(clockid_t id, struct timespec *ts)
     }
     return rc;
 }
+/* Withhold only the named child's completion to exercise delayed reaping.
+   SIGKILL still reaches the real helper, leaving an observable zombie. */
+pid_t waitpid(pid_t pid, int *status, int options)
+{
+    static pid_t (*real_wait)(pid_t, int *, int);
+    if (!real_wait)
+        real_wait = dlsym(RTLD_NEXT, "waitpid");
+    const char *path = getenv("WAA_TEST_DELAY_WAITPID");
+    if (path && options == WNOHANG) {
+        FILE *f = fopen(path, "r");
+        long held = -1;
+        if (f) {
+            if (fscanf(f, "%ld", &held) != 1)
+                held = -1;
+            fclose(f);
+        }
+        if (held == pid)
+            return 0;
+    }
+    return real_wait(pid, status, options);
+}
+
+int fsync(int fd)
+{
+    static int (*real_sync)(int);
+    if (!real_sync)
+        real_sync = dlsym(RTLD_NEXT, "fsync");
+    int rc = real_sync(fd);
+    const char *path = getenv("WAA_TEST_LOG_SYNC");
+    struct stat file, log;
+    if (!rc && path && !fstat(fd, &file) && !stat("daemon.log", &log) &&
+        file.st_dev == log.st_dev && file.st_ino == log.st_ino) {
+        FILE *f = fopen(path, "w");
+        if (f) {
+            fprintf(f, "%ld", (long)file.st_size);
+            fclose(f);
+        }
+    }
+    return rc;
+}
+
 /* Limit the substitutions to this product guard process. Its AP status
    subprocesses should inherit their normal host or guest loader settings. */
 __attribute__((constructor)) static void private_fixture(void)

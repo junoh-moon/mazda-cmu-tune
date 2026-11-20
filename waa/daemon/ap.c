@@ -14,6 +14,25 @@
 static pid_t worker = -1;
 static int logs = -1;
 static int nms_refusal, preflight_owner;
+/* Each action has at most one killed child awaiting reap. A late status
+   helper must never prevent a down command from releasing the radio. */
+static pid_t pending_up, pending_down, pending_status;
+
+static void reap_pending(pid_t *pid)
+{
+    if (*pid > 0) {
+        pid_t done = waitpid(*pid, NULL, WNOHANG);
+        if (done == *pid || (done < 0 && errno == ECHILD))
+            *pid = 0;
+    }
+}
+
+void ap_reap_pending(void)
+{
+    reap_pending(&pending_up);
+    reap_pending(&pending_down);
+    reap_pending(&pending_status);
+}
 
 static pid_t launch(const char *action, int out)
 {
@@ -54,7 +73,7 @@ static pid_t launch(const char *action, int out)
     return p;
 }
 
-static void retire(pid_t p)
+static void retire(pid_t p, pid_t *pending)
 {
     /* Only this invocation and its descendants are in its private process group. */
     if (p <= 0)
@@ -67,6 +86,7 @@ static void retire(pid_t p)
             return;
         poll(NULL, 0, 20);
     } while (wpp_now_ms() < end);
+    *pending = p;
     note("ap_child_reap_pending pid=%ld", (long)p);
 }
 
@@ -74,6 +94,10 @@ static void retire(pid_t p)
 static int command(const char *action, int timeout, char *output, size_t cap)
 {
     int f[2], status;
+    pid_t *pending = !strcmp(action, "down") ? &pending_down : &pending_status;
+    reap_pending(pending);
+    if (*pending)
+        return -1;
     size_t used = 0;
     int64_t end = wpp_now_ms() + timeout;
     if (pipe2(f, O_CLOEXEC | O_NONBLOCK))
@@ -109,7 +133,7 @@ static int command(const char *action, int timeout, char *output, size_t cap)
         if (done < 0 && errno != EINTR)
             break;
         if (wpp_now_ms() >= end) {
-            retire(p);
+            retire(p, pending);
             note("ap_timeout command=%s", action);
             break;
         }
@@ -175,6 +199,9 @@ int ap_preflight_owner(void)
 
 int ap_start(void)
 {
+    reap_pending(&pending_up);
+    if (pending_up)
+        return -1;
     int f[2];
     if (pipe2(f, O_CLOEXEC | O_NONBLOCK))
         return -1;
@@ -227,7 +254,7 @@ int ap_down(void)
     while (worker > 0 && ap_worker_alive() && wpp_now_ms() < end)
         poll(NULL, 0, 20);
     if (worker > 0) {
-        retire(worker);
+        retire(worker, &pending_up);
         worker = -1;
         rc = ap_release_journal();
     }

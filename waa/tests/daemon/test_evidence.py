@@ -241,4 +241,5 @@ if __name__ == "__main__":
     suite = unittest.TestLoader().loadTestsFromNames(
         [f"{Evidence.__name__}.{name}" for name in Evidence.__dict__ if name.startswith("test_")],
         sys.modules[__name__])
-    sys.exit(not unittest.TextTestRunner(verbosity=2).run(suite).wasSuccessful())
+    ok = unittest.TextTestRunner(verbosity=2).run(suite).wasSuccessful()
+    sys.exit(not (ok and test_daemon.no_fixture_leftovers()))

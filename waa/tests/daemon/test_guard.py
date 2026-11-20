@@ -247,4 +247,6 @@ with tempfile.TemporaryDirectory(prefix="waa-g-") as root:
         died = (d / "daemon.died").read_text()
         assert "0ld-b00t" not in died and died.startswith(f"daemon_gone boot={boot} mono_ms=2\n"), died
         assert died.count("\n") == 2 and died.splitlines()[1].startswith(f"daemon_gone boot={boot} mono_ms="), died
+        # adv4 E2: the guard also keeps the OEM archives around the death.
+        assert (d / "archives-kept").read_text() == "daemon-gone\n"
 print("PASS native guard stops when its owner is gone and leaves daemon.died")

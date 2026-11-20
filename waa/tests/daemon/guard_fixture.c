@@ -53,3 +53,14 @@ int main(int argc, char **argv)
 {
     return ap_guard(argc, argv);
 }
+
+/* The real copy is in snapshot.c (tested in test_storage and the daemon
+   harness); here the guard's call is observed. */
+void keep_oem_archives(const char *why)
+{
+    FILE *f = fopen("archives-kept", "a");
+    if (f) {
+        fprintf(f, "%s\n", why);
+        fclose(f);
+    }
+}

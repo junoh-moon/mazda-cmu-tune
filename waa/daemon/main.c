@@ -53,7 +53,7 @@ static DBusConnection *bus;
 static char owner[256];
 static volatile sig_atomic_t stopping;
 static int marker_stop, overflow_seen, pin_latched, bds_latched;
-static int64_t next_snapshot;
+static int64_t next_snapshot, no_dial_at, no_dial_ms;
 
 /* Pin the already-filtered capture across AP cleanup, OEM rotation and a
    daemon relaunch. The previous boot's exported .1 always keeps its slot. */
@@ -1448,6 +1448,8 @@ static int run(void)
                     first_ready = 0;
                     resource_point("ap-ready");
                     snapshot("ap-ready");
+                    no_dial_ms = atoll(setting("WAA_NO_DIAL_MS", "120000")); /* tests shorten it */
+                    no_dial_at = now + no_dial_ms;
                 }
                 ap_was_ready = 1;
             }
@@ -1546,6 +1548,18 @@ static int run(void)
             snapshot(d.deferred);
         if (d.deferred[0] && d.next_deferred < until)
             until = d.next_deferred;
+        /* No service-16 dial 120 s after the AP came up (a LEVEL3 refusal or
+           a phone that never dials leaves no daemon event): keep the archived
+           OEM segments once, without the failure slot or a charge (adv4 E2). */
+        if (no_dial_at && now >= no_dial_at) {
+            if (!d.seen) {
+                note("no_dial_archives after_ms=%lld", (long long)(now - no_dial_at + no_dial_ms));
+                keep_oem_archives("no-dial");
+            }
+            no_dial_at = 0;
+        }
+        if (no_dial_at && no_dial_at < until)
+            until = no_dial_at;
         if (hold_open() && !d.writing_hold && d.seen + HOLD_AFTER_MS < until)
             until = d.seen + HOLD_AFTER_MS;
         if (!d.held && ((d.phase == WRITE_START && d.hu.ap_ready) ||

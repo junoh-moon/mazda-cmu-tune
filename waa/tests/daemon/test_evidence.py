@@ -8,6 +8,7 @@ a long session by itself.
 """
 
 import os
+import time
 from pathlib import Path
 import sys
 import unittest
@@ -121,6 +122,59 @@ class Evidence(test_daemon.Trial):
         tcp.close()
         self.logged("finish reason=disconnected")
         self.assertFalse((self.state / "volatile.first").exists())
+
+
+    # adv4 E2: failures the daemon never sees still keep the OEM archives.
+    def archives(self):
+        logs = self.root / "running"
+        logs.mkdir()
+        (logs / "log").write_text("00:30:00.000 BLM_AAPA[1] Info (a.c:1 f) live\n")
+        for i in range(1, 5):
+            f = logs / f"log_{i:04}.tar.gz"
+            f.write_bytes(bytes([i]) * 30000)
+            os.utime(f, (1000 + i, 1000 + i))
+        keep = self.root / "oem-keep"
+        self.env.update(WAA_OEM_LOG=str(logs / "log"), WAA_OEM_KEEP=str(keep),
+                        WAA_KLOG_FILE=str(self.root / "absent"))
+        return keep
+
+    def test_no_dial_keeps_the_archives_once(self):
+        keep = self.archives()
+        self.env["WAA_NO_DIAL_MS"] = "1500"
+        self.start()
+        self.logged("no_dial_archives after_ms=", 10)
+        self.logged("oem_archives why=no-dial kept=")
+        self.assertEqual(sorted(p.name for p in keep.iterdir()),
+                         ["log_0002.tar.gz", "log_0003.tar.gz", "log_0004.tar.gz"])
+        self.assertFalse((self.state / "volatile.first").exists())
+        self.assertEqual((self.state / "state").read_text().split()[1], "0")  # no failure charged
+        time.sleep(2)
+        self.assertEqual(self.log().count("no_dial_archives"), 1)
+
+    def test_a_dial_before_the_timer_keeps_nothing(self):
+        keep = self.archives()
+        self.env["WAA_NO_DIAL_MS"] = "3000"
+        self.start()
+        m, link = self.connect()
+        self.addCleanup(os.close, m)
+        link.expect(1, 4)
+        time.sleep(4)
+        self.assertNotIn("no_dial_archives", self.log())
+        self.assertFalse(keep.exists())
+
+    def test_daemon_death_keeps_the_archives(self):
+        keep = self.archives()
+        self.prepare_guard()
+        self.start(bus=False, ready=False)
+        self.logged("bca_ready")
+        wait_for(lambda: (self.root / "guard-samples").exists(), 12)
+        (self.root / "guard-error").unlink()
+        self.daemon.kill()
+        self.daemon.wait(5)
+        wait_for(lambda: (self.state / "daemon.died").exists(), 20)
+        wait_for(lambda: " oem_archives why=daemon-gone " in self.log(), 20)
+        self.assertEqual(sorted(p.name for p in keep.iterdir()),
+                         ["log_0002.tar.gz", "log_0003.tar.gz", "log_0004.tar.gz"])
 
 
 if __name__ == "__main__":

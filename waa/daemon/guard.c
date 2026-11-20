@@ -433,6 +433,9 @@ static void record_owner_gone(void)
     if (!fstat(fd, &st) && S_ISREG(st.st_mode) && st.st_size + n <= 4096 && write(fd, line, (size_t)n) == n)
         fsync(fd);
     close(fd);
+    /* The daemon cannot keep the OEM segments around its own death: the
+       guard does, with the same bounds and receipt row (adv4 opus-a E1). */
+    keep_oem_archives("daemon-gone");
 }
 
 /* Stop promptly on down; sample early only on a session marker transition.

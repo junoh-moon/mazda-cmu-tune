@@ -152,7 +152,7 @@ static void status_row(const dbus_uint32_t v[4], int query)
     note("bca service=%u status=%u device=%u result=%u source=%s", (unsigned)v[0], (unsigned)v[1],
          (unsigned)v[2], (unsigned)v[3], query ? "query" : "signal");
     if (v[0] == WAA_SERVICE_ID) {
-        int idle = !v[2] && (v[1] == 0 || v[1] == 6);
+        int idle = !v[2] && (v[1] == 0 || v[1] == 6) && (v[3] == 0 || v[3] == 103);
         tried16 += !idle;
         last16 = v[1];
         if (query && idle)
@@ -168,8 +168,13 @@ static void status_row(const dbus_uint32_t v[4], int query)
    service is in BCA's table (the wireless build registers it at boot); the
    host fixture BCA answers "service absent" (0,6) instead, hence "none"
    in rehearsals (adv6 fable-b (c) / opus-b). Query and signal rows both
-   count, change-only like the rows themselves; only a row with a device
-   or a status other than 0/6 says the phone tried. */
+   count, change-only like the rows themselves.
+   Two shapes share status 6 and device 0 (stock BCA, adv6c): never tried
+   in this boot has result 103 (BCA's start event resets every row to 6 and
+   103; 0 only before that, from the zeroed table), and a failed connect
+   has the failure code (104) that BCA stores whether or not it signals.
+   Idle is therefore device 0, status 0/6 and result 0/103; any other row
+   says the phone tried. */
 void bca_seen(char *out, size_t cap)
 {
     char hf[40] = "unknown", s16[24] = "none";

@@ -24,12 +24,17 @@
 #include <sys/wait.h>
 #include <time.h>
 
-/* Two aligned 32-bit words also work on the ARMv7 guest. Apply requests only
+/* Aligned 32-bit words also work on the ARMv7 guest. Apply requests only
    on return from the coordinator's five-descriptor poll. Acknowledge on its
    next poll, after that pass has processed timers, I/O and helper results. */
 static volatile unsigned *clock_words;
 static unsigned offset_ms;
 static pid_t coordinator;
+/* In stepped mode I/O consumes no logical time. Once the test releases
+   timeouts, an actual poll expiration advances by exactly its requested wait. */
+enum { WALL_CLOCK, STEPPED, RUN_TIMEOUTS };
+static struct timespec clock_origin;
+static unsigned expired_ms;
 
 int poll(struct pollfd *fds, nfds_t count, int timeout)
 {
@@ -40,8 +45,11 @@ int poll(struct pollfd *fds, nfds_t count, int timeout)
     if (main_loop)
         clock_words[1] = offset_ms;
     int rc = real_poll(fds, count, timeout);
-    if (main_loop)
+    if (main_loop) {
         offset_ms = clock_words[0];
+        if (!rc && timeout > 0 && clock_words[2] == RUN_TIMEOUTS)
+            expired_ms += timeout;
+    }
     return rc;
 }
 
@@ -51,9 +59,12 @@ int clock_gettime(clockid_t id, struct timespec *ts)
     if (!real_clock)
         real_clock = dlsym(RTLD_NEXT, "clock_gettime");
     int rc = real_clock(id, ts);
-    if (!rc && offset_ms && id == CLOCK_MONOTONIC) {
-        long ns = ts->tv_nsec + (long)(offset_ms % 1000) * 1000000;
-        ts->tv_sec += offset_ms / 1000 + ns / 1000000000;
+    if (!rc && clock_words && id == CLOCK_MONOTONIC) {
+        if (clock_words[2] != WALL_CLOCK && getpid() == coordinator)
+            *ts = clock_origin;
+        unsigned ms = offset_ms + expired_ms;
+        long ns = ts->tv_nsec + (long)(ms % 1000) * 1000000;
+        ts->tv_sec += ms / 1000 + ns / 1000000000;
         ts->tv_nsec = ns % 1000000000;
     }
     return rc;
@@ -132,7 +143,8 @@ __attribute__((constructor)) static void private_fixture(void)
         int fd = open(clock, O_RDWR);
         if (fd < 0)
             abort();
-        clock_words = mmap(NULL, 2 * sizeof(unsigned), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+        clock_gettime(CLOCK_MONOTONIC, &clock_origin);
+        clock_words = mmap(NULL, 3 * sizeof(unsigned), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
         if (clock_words == MAP_FAILED)
             abort();
         close(fd);

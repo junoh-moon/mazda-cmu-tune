@@ -208,10 +208,33 @@ class Shim:
         os.close(self.fd)
 
 
+def fixture_processes(root):
+    """Live processes whose command line names a path under root."""
+    mark = (str(root) + "/").encode()
+    found = []
+    for pid in os.listdir("/proc"):
+        if pid.isdigit() and int(pid) != os.getpid():
+            try:
+                if mark in Path(f"/proc/{pid}/cmdline").read_bytes():
+                    found.append(int(pid))
+            except OSError:
+                pass
+    return found
+
+
+FIXTURE_ROOTS = []
+
+
 class Trial(unittest.TestCase):
     def setUp(self):
         self.tmp = self.enterContext(tempfile.TemporaryDirectory(prefix="waa-d-"))
         self.root = Path(self.tmp)
+        FIXTURE_ROOTS.append(self.root)
+        # Runs after every other cleanup, just before the root is removed: an
+        # orphaned AP supervisor (daemon killed) is still stopping its radio
+        # children; without its root its cleanup fails and the fake hostapd
+        # outlives the test (adv6 F4).
+        self.addCleanup(self.reap_fixture_processes)
         self.ap = self.root / "ap"
         self.ap.mkdir(mode=0o700)
         self.state = self.root / "private"
@@ -1745,6 +1768,17 @@ class Trial(unittest.TestCase):
         self.assertEqual(len(self.shim.lines), before, self.log())
         self.assertIn("pty-drop", (self.state / "state").read_text())
 
+    def reap_fixture_processes(self, wait=20):
+        deadline = time.monotonic() + wait
+        while fixture_processes(self.root) and time.monotonic() < deadline:
+            time.sleep(0.1)
+        left = fixture_processes(self.root)
+        for pid in left:
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(pid, signal.SIGKILL)
+        if left:
+            print(f"fixture processes killed after {wait} s: {len(left)}", file=sys.stderr)
+
     def prepare_guard(self):
         # Keep stock commands and kernel interfaces inside the existing fixtures.
         # The AP and daemon share the real worker, live status output and journal.
@@ -2745,7 +2779,18 @@ class Trial(unittest.TestCase):
             os.close(m)
 
 
+def no_fixture_leftovers():
+    """Suite-level check: no process of this run's fixture roots is alive."""
+    left = sorted({pid for root in FIXTURE_ROOTS for pid in fixture_processes(root)})
+    for pid in left:
+        with contextlib.suppress(OSError):
+            print("FAIL fixture process left:", Path(f"/proc/{pid}/cmdline").read_bytes().replace(b"\0", b" ")
+                  .decode(errors="replace")[:160], file=sys.stderr)
+    return not left
+
+
 if __name__ == "__main__":
-    unittest.main(
-        verbosity=2, argv=[sys.argv[0], *os.environ.get("WAA_TESTS", "").split()]
-    )
+    result = unittest.main(
+        verbosity=2, argv=[sys.argv[0], *os.environ.get("WAA_TESTS", "").split()], exit=False
+    ).result
+    sys.exit(not (result.wasSuccessful() and no_fixture_leftovers()))

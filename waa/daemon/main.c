@@ -28,6 +28,7 @@ static struct {
         wired, ap_released;
     unsigned event_rows, suppressed, signals, lapses;
     int from_signal, writing_hold, start_started, joined, hold_only;
+    int btstart_seen;
     int64_t fallback_due;
     unsigned offer_device, dial_id, offer_dial;
     unsigned long long offer_pre_bytes;
@@ -687,6 +688,32 @@ static void arm(void)
 
 /* Profile 1 is the stock LEVEL2 Handsfree service. Check the original
    offer's handle, even when another RFCOMM channel now occupies the PTY. */
+static const char *handsfree_status(const dbus_int32_t fields[4])
+{
+    if (fields[0] != 1 || fields[1] != 3 || fields[2] <= 0 || fields[3] != 100)
+        return "not-connected";
+    return (unsigned)fields[2] == d.offer_device ? "qualified" : "other-handle";
+}
+
+/* An event may bring the next check forward as far as the initial gate.
+   A zero due time means the stock exchange owns the answer or we already sent. */
+static void activation_edge(void)
+{
+    if (d.fallback_due && d.btstart_seen && !strcmp(d.handsfree, "qualified"))
+        d.fallback_due = d.connected_at + 2000;
+}
+
+void activation_handsfree_signal(const dbus_int32_t fields[4])
+{
+    if (!d.activation_due)
+        return;
+    const char *status = handsfree_status(fields);
+    if (strcmp(d.handsfree, status)) {
+        d.handsfree = status;
+        activation_edge();
+    }
+}
+
 static const char *handsfree_peer(dbus_int32_t fields[4])
 {
     if (!bus || !*owner)
@@ -710,10 +737,7 @@ static const char *handsfree_peer(dbus_int32_t fields[4])
             dbus_message_iter_get_basic(&it, &fields[i]);
             dbus_message_iter_next(&it);
         }
-        if (fields[0] != 1 || fields[1] != 3 || fields[2] <= 0 || fields[3] != 100)
-            reason = "not-connected";
-        else
-            reason = (unsigned)fields[2] == d.offer_device ? NULL : "other-handle";
+        reason = handsfree_status(fields);
     }
     if (r)
         dbus_message_unref(r);
@@ -725,6 +749,7 @@ static void observe_activation(const struct receiver *s)
     int64_t now = wpp_now_ms();
     if (!d.connected_at) {
         d.connected_at = now;
+        d.btstart_seen = 0;
         d.handsfree = "unchecked";
         d.fallback_due = now + 2000;
         d.activation_due = now + 15000;
@@ -750,14 +775,20 @@ static void observe_activation(const struct receiver *s)
         fail_handoff("activation-timeout");
         return;
     }
-    if (!d.fallback_due || now < d.fallback_due)
+    if (s->btstart == 1 && !d.btstart_seen) {
+        d.btstart_seen = 1;
+        activation_edge();
+    }
+    if (!d.fallback_due)
         return;
     if (s->pairreq != 0 || s->wired || s->teardown) {
         d.fallback_due = 0;
         return;
     }
+    if (now < d.fallback_due)
+        return;
     dbus_int32_t fields[4] = {-1, -1, -1, -1};
-    const char *reason = handsfree_peer(fields);
+    d.handsfree = handsfree_peer(fields);
     bca_handsfree_row(fields, 1, 0);
     /* Even a failed or slow query can overlap a new receiver or a normal
        pairing exchange. Only the observed attempt may authorize a send. */
@@ -770,10 +801,9 @@ static void observe_activation(const struct receiver *s)
         latest.overflow || latest.stalled || strcmp(latest.pin, "ok") || stopping ||
         wpp_now_ms() >= d.activation_due)
         return;
-    d.handsfree = reason ? reason : "qualified";
-    if (latest.btstart != 1 || reason) {
+    if (latest.btstart != 1 || strcmp(d.handsfree, "qualified")) {
         note("activation_fallback skipped=%s connected_ms=%lld service=%d state=%d device=%d result=%d btstart=%d handsfree=%s",
-             reason ? reason : "btstart", (long long)(now - d.connected_at),
+             strcmp(d.handsfree, "qualified") ? d.handsfree : "btstart", (long long)(now - d.connected_at),
              fields[0], fields[1], fields[2], fields[3], latest.btstart, d.handsfree);
         return;
     }

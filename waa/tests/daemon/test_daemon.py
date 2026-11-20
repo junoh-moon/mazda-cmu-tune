@@ -584,17 +584,35 @@ class Trial(unittest.TestCase):
         self.assertEqual(self.shim.lines, ["arm bca:7 192.168.53.1 5288"] * 2)
 
     def test_late_btstart(self):
-        self.shim.activated = self.shim.pairreq = self.shim.btstart = 0
+        self.check_final_activation_edge(btstart=False)
+
+    def test_last_handsfree_signal(self):
+        self.check_final_activation_edge(btstart=True)
+
+    def check_final_activation_edge(self, btstart):
+        self.use_clock(stepped=True)
+        self.shim.activated = self.shim.pairreq = 0
+        self.shim.btstart = int(btstart)
         self.start()
+        if btstart:
+            self.bca_cmd("state 1 6 0 104 -")
         m, link = self.connect()
         self.addCleanup(os.close, m)
         self.happy(link)
-        self.logged("skipped=btstart", 4)
-        self.assertNotIn("activation_fallback sent=", self.log())
-        self.shim.btstart = 1
-        self.shim.save()
+        self.advance(14.025)
+        missing = "not-connected" if btstart else "btstart"
+        self.logged(f"skipped={missing} connected_ms=14025")
+        self.advance(.044)
+        if btstart:
+            self.bca_cmd("state 1 3 7 100 -")
+            self.bca_cmd("signal 1 3 7 100 -")
+        else:
+            self.shim.btstart = 1
+            self.shim.save()
+        # At +14.069 the regular recheck would be past the +15 s cutoff.
         self.assertTrue(select.select([self.bca.stdout], [], [], 2)[0])
         self.assertEqual(self.bca.stdout.readline().strip(), "pairing 1")
+        self.logged("activation_fallback sent=1 connected_ms=14069")
 
     def test_missing_btstart_times_out(self):
         self.use_clock()

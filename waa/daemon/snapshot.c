@@ -309,7 +309,8 @@ static int private_text(const char *s)
     static const char *const never[] = {"ATPRINT", "AT+", "+CLCC", "+CLIP", "+CNUM", "+CCWA", "+COPS",
                                         "+BINP", "scan", "ssid", "name:", "name=", "name :",
                                         "linkKey", "passkey", "pin code", "DeviceName", "Device Name",
-                                        "EntryLogInfo", "devmgrID", "Mark prev linkkey"};
+                                        "EntryLogInfo", "devmgrID", "Mark prev linkkey",
+                                        "PIN: " /* bds deviceCommandAuthenticate, pairing (adv6 fable-a) */};
     return FIRST(s, never, strcasestr) != NULL;
 }
 
@@ -362,8 +363,9 @@ static int bca_line(const char *s)
         return 1;
     if (strstr(s, "BCA_DispDbg") && (strstr(s, ") Handsfree ") || strstr(s, ") AA Wireless ")))
         return 1;
-    return strcasestr(s, "PairingResult") || strcasestr(s, "pairing result") ||
-           strcasestr(s, "AuthResult") || strcasestr(s, "AA Wireless") ||
+    /* No "AuthResult" or "pairing result": no BCA log call prints them
+       (adv6 fable-a). */
+    return strcasestr(s, "PairingResult") || strcasestr(s, "AA Wireless") ||
            strstr(s, "AndroidAuto pairing") || strstr(s, "BT pairing request");
 }
 
@@ -382,7 +384,7 @@ static const char *const blm_nms[] = {" (blm_nms"};
    identify it. Its wireless projection endpoint (WIFI: constructor,
    registration, credential request; the line with the credentials says
    "SSID", which private_text() drops) and its socket errors (adv5 fable-a 3;
-   the socket module's info lines are per call). */
+   its per-call send/receive lines are level 4 and never print here). */
 static const char *const aap_modules[] = {"::AAP_SESSION::", "::AAP_SESS_WORK::", "::SESSION_CB::",
                                           "::CC_IFACE::", "::CC_CTRL::", "::TRANS_", "::VIDEOSINK",
                                           "::WIFI::", "ERR::OSAL_SOCKET::"};
@@ -396,7 +398,7 @@ static const char *const aap_modules[] = {"::AAP_SESSION::", "::AAP_SESS_WORK::"
    stream security; the serial-port lines carry "(bgspp.c:", kept by BGSPP. */
 static const char *const bluego_words[] = {"serial", "BGSPP", "SPP_", "ServiceConnect", "Authenticat"};
 static const char *const bds_words[] = {"Service Connected", "Connected the service", "Service Disconnected",
-                                        "SIGOUT_CONNECT", "SIGOUT_DISCONNECT", "SIGOUT_SERIAL", "AA Wireless",
+                                        "SIGOUT_CONNECT", "SIGOUT_DISCONNECT", "AA Wireless",
                                         "Serial", "Authenticat", "Pairing", "hciError",
                                         "Disconnected with status"};
 

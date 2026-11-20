@@ -1597,7 +1597,10 @@ static int run(void)
             if (!d.seen) {
                 char seen[96];
                 bca_seen(seen, sizeof seen);
-                note("no_dial_archives after_ms=%lld %s", (long long)(now - no_dial_at + no_dial_ms), seen);
+                /* wired=1: a cable or dongle session exists or existed in this
+                   daemon's life, so no dial is expected (adv6 fable-b (c)). */
+                note("no_dial_archives after_ms=%lld %s wired=%d", (long long)(now - no_dial_at + no_dial_ms),
+                     seen, d.wired || wired_sessions_seen());
                 keep_oem_archives("no-dial");
             }
             no_dial_at = 0;

@@ -420,7 +420,9 @@ class Storage(unittest.TestCase):
             "00:40:00.020 BLUEGO[1494] Info (bgmgr.c:3 bgmgr_Worker) Link key not valid or pairing not allowed, consider repairing!",
             "00:40:00.030 BLUEGO[1494] Info (a2dp.c:4 A2dpStream) Stream Security set",
             "00:40:00.040 Std[] Info (: ) ERR::SSL::40::certificate is not yet valid",
-            "00:40:00.050 Std[] Info (: ) INF::OSAL_SOCKET::91::Socket Send is Success. iSendBytes = 1400",
+            # adv6 fable-a: the stock pairing PIN line (kept before by "Authenticat").
+            "00:40:00.045 BDS[1494] Info (bds_device.c:7 deviceCommandAuthenticate) PIN: 482913",
+            "00:40:00.050 Std[] Info (: ) INF::OSAL_THREAD::91::Thread create succeded. Thread ID = 0x1",
             "00:40:00.060 Std[] Info (: ) INF::WIFI::78::Initializing wifi projection endpoint with BSSID=x, SSID=y, PWD=z, security type=8",
             "00:40:00.600 BCA[2210] Info (bca_state_machine.c:701 bcaEventQueueThread) Posting Event:(7)-"
             "(BCA_HMI_SOME_EVENT) to State:(bcaIdleConnectibleState)",
@@ -515,9 +517,8 @@ class Storage(unittest.TestCase):
             ("BLUEGO[", "BGSPP"): "serial-port (bgspp.c) lines: no service-16 connection in these logs",
             ("BLUEGO[", "SPP_"): "serial-port (bgspp.c) lines: no service-16 connection in these logs",
             ("BLUEGO[", "Authenticat"): "printed on an authentication event: no pairing or failure in these logs",
-            ("BDS[", "SIGOUT_SERIAL"): "serial-port connect event: no service-16 connection in these logs",
             ("BDS[", "Serial"): "bds_serialport.c lines: no service-16 connection in these logs",
-            ("BDS[", "AA Wireless"): "the service's name, printed when it connects: never connected yet",
+            ("BDS[", "AA Wireless"): "our own service's name, printed at every boot of the wireless build: no such boot yet",
             ("BDS[", "Authenticat"): "authentication loss or bond removal: none in these logs",
             ("BDS[", "Pairing"): "pairing events: the phone was paired before these logs",
         }
@@ -551,6 +552,10 @@ class Storage(unittest.TestCase):
             "Bluetooth service connected": r" BDS\[\d+\] .*Service Connected",
             "receiver session": r" Std\[\] .*::AAP_SESSION::",
             "receiver video sink": r" Std\[\] .*::VIDEOSINK",
+            # adv6 fable-b M2-M4
+            "Handsfree status signal": r" BCA\[\d+\] .*BCA_SendSignal_ConnectionStatusResp\) Service Id :1 +Connection Status :\d+ +Device Id :\d+",
+            "stack service connect result": r" BDS\[\d+\] .*Connected the service on device \S+ with status: ",
+            "Wi-Fi interface": r" Generic\[\d+\] .*Update WifiIfcId = \d+",
         }
         missing = [stage for stage, shape in stages.items()
                    if not any(re.search(shape, row) for row in kept)]

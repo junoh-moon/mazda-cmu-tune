@@ -29,6 +29,13 @@ struct snapshot {
     int64_t time;
 };
 static struct snapshot wireless, wired;
+static unsigned wired_sessions;
+
+/* Wired (cable or dongle) sessions this daemon saw start (adv6 F1). */
+unsigned wired_sessions_seen(void)
+{
+    return wired_sessions;
+}
 
 static FILE *proc_file(const char *name)
 {
@@ -299,6 +306,7 @@ void resource_sample(const char *transport, enum sample_point point)
     task_sample(transport, &now);
     if (point == SAMPLE_ACTIVE) {
         *start = now;
+        wired_sessions += start == &wired;
         return;
     }
     for (unsigned i = 0; i < now.cpus && i < start->cpus; i++) {

@@ -145,7 +145,7 @@ class Evidence(test_daemon.Trial):
         self.logged("no_dial_archives after_ms=", 10)
         self.logged("oem_archives why=no-dial kept=")
         # adv5 opus-b (b): the row says what BCA showed (no service-16 row).
-        self.assertRegex(self.log(), r" no_dial_archives after_ms=\d+ bca16_rows=0 last16=none handsfree=\d+/\d+\n")
+        self.assertRegex(self.log(), r" no_dial_archives after_ms=\d+ bca16_tried=0 last16=none handsfree=\d+/\d+ wired=0\n")
         self.assertEqual(sorted(p.name for p in keep.iterdir()),
                          ["log_0002.tar.gz", "log_0003.tar.gz", "log_0004.tar.gz"])
         self.assertFalse((self.state / "volatile.first").exists())
@@ -173,6 +173,26 @@ class Evidence(test_daemon.Trial):
         self.assertEqual(sorted(p.name for p in keep.iterdir()),
                          ["log_0002.tar.gz", "log_0003.tar.gz", "log_0004.tar.gz"])
 
+    def test_no_dial_row_on_the_cars_idle_query_and_a_wired_session(self):
+        # adv6 fable-b (c): on the car the first idle query writes service 16
+        # status 6 device 0; that is not a try. A cable or dongle session in
+        # this daemon's life is named, so the row does not read as a refusal.
+        keep = self.archives()
+        self.env["WAA_NO_DIAL_MS"] = "8000"
+        self.start()
+        self.bca_cmd("state 16 6 0 104 -")
+        self.logged("bca service=16 status=6 device=0", 8)
+        self.shim.busy = 1
+        self.shim.save()
+        self.logged("transport=wired sample=active")
+        self.shim.busy = 0
+        self.shim.save()
+        self.logged("transport=wired sample=end")
+        self.logged("no_dial_archives after_ms=", 12)
+        self.assertRegex(self.log(), r" no_dial_archives after_ms=\d+ bca16_tried=0 last16=6 handsfree=\d+/\d+ wired=1\n")
+        self.logged("oem_archives why=no-dial kept=")
+        self.assertTrue(keep.exists())
+
     def test_no_dial_row_carries_the_service_16_rows_it_saw(self):
         # adv5 opus-b (b): the phone tried (connecting, then failed) but no
         # dial was accepted: the row must not read as if nothing happened.
@@ -184,7 +204,7 @@ class Evidence(test_daemon.Trial):
         self.bca_cmd("signal 16 0 7 104 -")
         self.logged("bca service=16 status=0 device=7")
         self.logged("no_dial_archives after_ms=", 10)
-        self.assertRegex(self.log(), r" no_dial_archives after_ms=\d+ bca16_rows=2 last16=0 handsfree=\d+/\d+\n")
+        self.assertRegex(self.log(), r" no_dial_archives after_ms=\d+ bca16_tried=2 last16=0 handsfree=\d+/\d+ wired=0\n")
         self.logged("oem_archives why=no-dial kept=")
         self.assertTrue(keep.exists())
 

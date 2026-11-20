@@ -293,14 +293,30 @@ class Actor(wpp.AppPhone):
         r.wait("blm", r"^IPC devinfo transport=2 serial=WAA-BCA7", 8, self.bm)
         r.wait("blm", "StartSession: aap_start_session returns 0", 8, self.bm)
         accepted = int(r.logged(r"^(\d+) tcp_accepted source=starting", self.dm)[1])
+        paused = getattr(r, "hf_plan", None) == "daemon-pause"
+        if paused:  # adv4 codex-a: the daemon is descheduled through TLS, discovery and the video setup
+            os.kill(r.daemon.pid, signal.SIGSTOP)
         tls, incoming, outgoing, auth = peer.authenticate(sock, peer.client_hello(sock), r.rig.tmp)
         require(auth == b"\x08\x00", "AuthComplete failed")
         peer.discovery(sock, tls, incoming, outgoing)
         r.wait_state(lambda s: s["state"] == "active", "receiver active")
+        phone = Phone(sock, tls, incoming, outgoing)
+        if paused:  # the BLM's sink setup and StartBtConnection happen before the daemon sees CONNECTED
+            phone.open_channel(1)
+            phone.video_setup(1)
+            r.wait("blm", "ReceiveVideoSinkSetup: Receive VideoSinkSetup callback", 10, self.bm)
+            r.wait_state(lambda s: s.get("btstart") == "1", "btstart=1 while the daemon is stopped", 5)
+            time.sleep(0.5)
+            os.kill(r.daemon.pid, signal.SIGCONT)
         # the daemon's connected evidence; activation (and its `resources ... sample=active`) follows the
         # pairing step (adv1 B11: receiver CONNECTED is not activation)
         connected = int(r.logged(r"^(\d+) tcp_accepted source=active starting_to_active_ms=\d+", self.dm)[1])
-        phone = Phone(sock, tls, incoming, outgoing)
+        if paused:  # the case this scenario exists for: the owned stock start predates the daemon's CONNECTED
+            starts = re.findall(r"^\d+ ev @(\d+) bt-signal a=0x2 b=0x1\b",
+                                (r.rig.tmp / "waa/log").read_text(errors="replace"), re.M)
+            require(starts and int(starts[-1]) < (connected & 0xffffffff),
+                    f"daemon pause: StartBtConnection {starts[-1:]} not before the daemon's CONNECTED @{connected}")
+            print(f"DAEMON PAUSE StartBtConnection @{starts[-1]} < daemon CONNECTED @{connected}", flush=True)
         def drop():
             phone.stop = True
             try:
@@ -319,8 +335,9 @@ class Actor(wpp.AppPhone):
                     r.dbus(r.hmi_bus, "BTPairingResult", "boolean:true")
                 threading.Thread(target=early, daemon=True).start()
             time.sleep(max(0, (connected + LATE_VIDEO_MS) / 1000 - time.monotonic()))
-        phone.open_channel(1)
-        phone.video_setup(1)
+        if not paused:
+            phone.open_channel(1)
+            phone.video_setup(1)
         try:
             r.wait("blm", "ReceiveVideoSinkSetup: Receive VideoSinkSetup callback", 10, self.bm)
         except Exception:
@@ -328,7 +345,7 @@ class Actor(wpp.AppPhone):
                 raise AssertionError("late video: no video-sink setup in the BLM (activation came before it)")
             raise
         phone.open_channel(9)
-        activation(r, phone, self.bm, self.dm, connected)
+        activation(r, phone, self.bm, self.dm, connected, connect_begin)
         dial = int(self.dials[0] * 1000)
         print(f"QEMU dial_to_start_write_ms={self.offer_budget} "
               f"dial_to_observed_accept_ms={accepted - dial} "
@@ -349,16 +366,23 @@ SLACK_MS = 600              # scheduling slack under qemu for the daemon's 100 m
 LATE_VIDEO_MS = 3600  # adv3 codex-a's late-video peer opens channel 1 at CONNECTED + 3.6 s
 
 
-def stock_order(r, mark, dm, connected):
+def stock_order(r, mark, dm, attempt_ms):
     """adv3 codex-a: the fallback answers the BLM's own StartBtConnection, so the stock order must hold:
     video sink setup (BLM) <= StartBtConnection (shim bt-signal a=0x2, btstart=1) <= activation_fallback
-    sent (daemon) <= activation (shim) <= projection_activated (daemon). One CLOCK_MONOTONIC throughout."""
+    sent (daemon) <= activation (shim) <= projection_activated (daemon). One CLOCK_MONOTONIC throughout.
+    The attempt is identified on the shim's own clock: its TCP-accept status event (`status a=0x303`) after
+    the gate's pre-connect time attempt_ms. The daemon's CONNECTED row is NOT a lower bound: a correct stock
+    edge can precede the daemon's observation (adv4 codex-a: daemon descheduled during TLS)."""
     blm = r.text("blm")[mark:]
     log = "".join((r.rig.tmp / "waa" / f).read_text(errors="replace") for f in ("log.1", "log")
                   if (r.rig.tmp / "waa" / f).is_file())
     daemon = r.logs_only()[dm:]
     sink = re.search(r"ReceiveVideoSinkSetup: Receive VideoSinkSetup callback\s+@(\d+)", blm)
-    since = connected & 0xffffffff  # this session's events (a scenario can hold several sessions)
+    floor = attempt_ms & 0xffffffff
+    accepts = [int(t) for t in re.findall(r"^\d+ ev @(\d+) status a=0x303\b", log, re.M) if int(t) >= floor]
+    if not accepts:
+        raise AssertionError(f"stock order: no shim TCP-accept event for this attempt (after @{floor})")
+    since = accepts[0]  # this attempt's events (a scenario can hold several sessions)
     start = [t for t in re.findall(r"^\d+ ev @(\d+) bt-signal a=0x2 b=0x1\b", log, re.M) if int(t) >= since]
     sent = re.search(r"^(\d+) activation_fallback sent=1 ", daemon, re.M)
     act = [t for t in re.findall(r"^\d+ ev @(\d+) activated a=0x1\b", log, re.M) if int(t) >= since]
@@ -419,7 +443,7 @@ def shim_evidence(r, dm):
           + " <= ".join(f"{n}@{t}" for n, t in order), flush=True)
 
 
-def activation(r, phone, mark, dm, connected):
+def activation(r, phone, mark, dm, connected, attempt_ms):
     """adv1 A8/B11. The phone sends the in-session pairing request (GAL 1.5) or skips it (GAL 1.6, bonded
     car: the car profile). BTPairingResult calls are counted at the BLM (`AAPA_BTPairingResult_svc: called`).
     With a request only BCA (stand-in: this gate) answers and the daemon must not send its fallback; without
@@ -491,7 +515,7 @@ def activation(r, phone, mark, dm, connected):
     hf = [t for svc, t in r.bca_queries if svc == 1 and connected + FIRST_CHECK_MS <= t <= sent_at]
     require(fb[4:] == ("1", "3", "7", "100") and len(sent) == 1 and hf,
             f"fallback row {fb}, {len(sent)} sent rows, Handsfree queries {r.bca_queries}")
-    if plan is None:  # the first eligible check sends
+    if plan in (None, "daemon-pause"):  # the first eligible check sends (btstart already set)
         require(not skips and FIRST_CHECK_MS <= sent_ms <= FIRST_CHECK_MS + SLACK_MS,
                 f"fallback at CONNECTED+{sent_ms} ms (first check +{FIRST_CHECK_MS} ms), skips {skips}")
     elif plan == "late-video":  # the daemon waits for btstart (skips allowed), then sends at a recheck
@@ -521,16 +545,23 @@ def activation(r, phone, mark, dm, connected):
     r.wait("blm", "RequestBTPairing: Requesting BTPairing", 10, m2)
     r.wait_state(lambda s: s.get("pairreq") == "1" and s.get("activated") == "1" and s.get("state") == "active",
                  "pairreq=1 after the late request", 5)
+    # adv4 codex-a finding 4: BCA answers that request too; a second positive result leaves the session
+    # active with one activation (a second negative would end projection: connect-mode-mtp)
+    require(r.dbus(r.hmi_bus, "BTPairingResult", "boolean:true").returncode == 0, "BCA answer to the late request")
     time.sleep(3)
     st = r.state()
     log = (r.rig.tmp / "waa/log").read_text(errors="replace")[lm:]
-    require(re.search(r" bt-signal a=0x[12] ", log) and st.get("state") == "active" and calls() == 1 and
-            "finish reason=" not in r.logs_only()[dm2:] and "SwitchConnectMode" not in r.text("blm")[m2:],
-            f"late pairing request after the fallback: {st}; daemon {r.logs_only()[dm2:][-800:]}")
-    print("ACTIVATION late pairing request after the fallback: handed to BCA, session kept", flush=True)
+    blm = r.text("blm")[m2:]
+    require(re.search(r" bt-signal a=0x[12] ", log) and st.get("state") == "active" and calls() == 2 and
+            st.get("activated") == "1" and "finish reason=" not in r.logs_only()[dm2:] and
+            "SwitchConnectMode" not in blm and "ActivateAapSession: Notify BT Connection Complete" not in blm,
+            f"late pairing request after the fallback: {st}, {calls()} BTPairingResult calls; "
+            f"daemon {r.logs_only()[dm2:][-800:]}")
+    print("ACTIVATION late pairing request after the fallback: handed to BCA, its positive answer kept the "
+          "session (one activation, two results)", flush=True)
     if plan is None:
         shim_evidence(r, dm)
-    stock_order(r, mark, dm, connected)
+    stock_order(r, mark, dm, attempt_ms)
 
 
 def exercise(r, args, product, scenario):
@@ -546,7 +577,8 @@ def exercise(r, args, product, scenario):
         updates = re.findall(r"^IPC update-info ip=(\S+) port=(\d+)", r.text("blm"), re.M)
         require(updates == [(r.env["WAA_AP_IP"], "5288")], f"pre-dial receiver updates: {updates}")
         print(f"BEFORE DIAL {scenario} gen={r.state()['gen']} receiver_updates=1", flush=True)
-    r.hf_plan = {"E7-late-hf": "late", "E7-no-hf": "never", "E8-late-video": "late-video"}.get(scenario)
+    r.hf_plan = {"E7-late-hf": "late", "E7-no-hf": "never", "E8-late-video": "late-video",
+                 "E9-daemon-pause": "daemon-pause"}.get(scenario)
     if r.hf_plan in ("late", "never"):  # BCA's Handsfree row before the attempt: failed (BDS status 104)
         r.bca_state("state 1 6 0 104 -")
     actor = Actor(r)
@@ -702,7 +734,7 @@ def main():
     for name in ("qemu", "proot", "cross"):
         parser.add_argument("--" + name, required=True)
     scenarios = ["E1", "E2", "E3", "E4", "E5a", "E5b", "E5c", "E6-armed", "E6", "E7-late-hf", "E7-no-hf",
-                 "E8-late-video"]
+                 "E8-late-video", "E9-daemon-pause"]
     parser.add_argument("--scenarios", nargs="+", choices=scenarios, default=scenarios)
     parser.add_argument("--output", type=Path)
     parser.add_argument("--negative-controls", action="store_true")
@@ -731,7 +763,7 @@ def main():
         report.mkdir(exist_ok=True, parents=True)
         b, shim = blm["build"](args, work)
         # E7 (Handsfree peer late / never usable) exercises the daemon's activation fallback: car profile only
-        chosen = [n for n in args.scenarios if gateprofile.car() or not n.startswith(("E7", "E8")) or n in sys.argv]
+        chosen = [n for n in args.scenarios if gateprofile.car() or not n.startswith(("E7", "E8", "E9")) or n in sys.argv]
         cases = [(name, None, None) for name in chosen]
         if args.negative_controls:
             cases = [("E1", "early-offer", "StartRequest without matching arm-ok"),

@@ -265,3 +265,53 @@ def owner_gone(writable):
 for writable in (True, False):
     owner_gone(writable)
 print("PASS native guard stops when its owner is gone and leaves daemon.died")
+
+
+# adv5 E11: the supervisor's parent-death trap touches stop; a guard that
+# sees stop before the pipe error must still record the death and keep the
+# archives. Stop is present from the start, so the stop branch comes first
+# deterministically; a living owner keeps it an orderly stop.
+def stop_first(owner_alive):
+    with tempfile.TemporaryDirectory(prefix="waa-g-") as root:
+        d = Path(root)
+        (d / "control").mkdir()
+        (d / "session").touch()
+        (d / "stop").touch()
+        r, w = os.pipe()
+        with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as sock, socket.socket(
+            socket.AF_INET, socket.SOCK_DGRAM
+        ) as dhcp:
+            inode = os.fstat(dhcp.fileno()).st_ino
+            (d / "udp").write_text(f"0: 00000000:0043 0 07 0 0 0 0 0 {inode}\n")
+            sock.bind(str(d / "control/wlan0"))
+            p = subprocess.Popen(
+                [sys.argv[1], "--ap-guard", root, ":1.22", "02:10:20:30:40:50", "2437", str(os.getpid())],
+                cwd=root, stderr=w, env=dict(os.environ, WAA_STATE=root),
+                preexec_fn=lambda: signal.signal(signal.SIGPIPE, signal.SIG_IGN))
+            os.close(w)
+            if not owner_alive:
+                os.close(r)
+            try:
+                p.wait(timeout=8)  # the first loop pass finds stop
+            finally:
+                if p.poll() is None:
+                    p.kill()
+                    p.wait()
+            err = b""
+            if owner_alive:
+                with os.fdopen(r, "rb") as f:
+                    err = f.read()
+        if owner_alive:
+            assert p.returncode == 0, (p.returncode, err)
+            assert not (d / "daemon.died").exists() and not (d / "archives-kept").exists()
+            assert b"guard releasing AP" not in err, err
+        else:
+            assert p.returncode == 1, p.returncode
+            died = (d / "daemon.died").read_text()
+            assert died.count("\n") == 1 and died.startswith("daemon_gone boot="), died
+            assert (d / "archives-kept").read_text() == "daemon-gone\n"
+
+
+for owner_alive in (False, True):
+    stop_first(owner_alive)
+print("PASS native guard records a death seen through stop first; a living owner's stop stays orderly")

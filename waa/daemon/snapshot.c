@@ -94,6 +94,17 @@ static int sensitive(const char *s, const char *ssid, const char *key)
            strcasestr(s, "hexdump");
 }
 
+/* The first entry of a fixed word list that find() locates in s, or NULL. */
+static const char *first_of(const char *s, const char *const *list, size_t n,
+                            char *(*find)(const char *, const char *))
+{
+    for (size_t i = 0; i < n; i++)
+        if (find(s, list[i]))
+            return list[i];
+    return NULL;
+}
+#define FIRST(s, list, find) first_of(s, list, sizeof list / sizeof *list, find)
+
 /* No globbing. The AP journal also contains hostapd.conf and private leases.
    Close the directory substitution race and reject pipes/devices/symlinks. */
 static size_t tail(char *out, const char *directory, const char *leaf, size_t budget,
@@ -140,12 +151,7 @@ static size_t tail(char *out, const char *directory, const char *leaf, size_t bu
                 "Sending OFFER", "Sending ACK", "Sending NAK", "sending OFFER", "sending ACK",
                 "sending NAK", "no free IP addresses", "bind", "failed", "error", "started"
             };
-            const char *label = NULL;
-            for (unsigned i = 0; i < sizeof events / sizeof *events; i++)
-                if (strcasestr(p, events[i])) {
-                    label = events[i];
-                    break;
-                }
+            const char *label = FIRST(p, events, strcasestr);
             if (!label) {
                 unknown++;
                 continue;
@@ -294,20 +300,14 @@ static int private_text(const char *s)
                                         "+BINP", "scan", "ssid", "name:", "name=", "name :",
                                         "linkKey", "passkey", "pin code", "DeviceName", "Device Name",
                                         "EntryLogInfo", "devmgrID", "Mark prev linkkey"};
-    for (unsigned i = 0; i < sizeof never / sizeof *never; i++)
-        if (strcasestr(s, never[i]))
-            return 1;
-    return 0;
+    return FIRST(s, never, strcasestr) != NULL;
 }
 
 /* Bluetooth zones also carry phonebook and message content. */
 static int bluetooth_private(const char *s)
 {
     static const char *const never[] = {"vCard", "Phonebook", "Entry ID", "Contact", "Message", "PIM"};
-    for (unsigned i = 0; i < sizeof never / sizeof *never; i++)
-        if (strcasestr(s, never[i]))
-            return 1;
-    return 0;
+    return FIRST(s, never, strcasestr) != NULL;
 }
 
 /* Kernel ring lines (also used for the OEM "kernel" zone). */
@@ -322,13 +322,7 @@ static int kernel_line(const char *s)
        (adv3 D2); names and keys still are. */
     static const char *const never[] = {"name:", "name=", "linkKey", "passkey", "EntryLogInfo", "devmgrID",
                                         "DeviceName"};
-    for (unsigned i = 0; i < sizeof never / sizeof *never; i++)
-        if (strcasestr(s, never[i]))
-            return 0;
-    for (unsigned i = 0; i < sizeof words / sizeof *words; i++)
-        if (strcasestr(s, words[i]))
-            return 1;
-    return 0;
+    return !FIRST(s, never, strcasestr) && FIRST(s, words, strcasestr);
 }
 
 /* First number after "ervice" (BCA writes service NUMBERS: "Service Id :16",
@@ -367,11 +361,10 @@ static int oem_line(const char *s)
     static const char *const security[] = {"not good enough", "Access is granted", "SecProcessToken",
                                            "Incoming connection security failure",
                                            "Link Key Request Negative"};
-    for (unsigned i = 0; (AT("MeSec") || AT("MEIF") || AT("RFCOMM") || AT("BLUEGO[")) &&
-                         i < sizeof security / sizeof *security; i++)
-        if (strstr(s, security[i]))
-            return 2;
-    if (AT("MeSec") || AT("MEIF") || AT("RFCOMM"))
+    int stack = AT("MeSec") || AT("MEIF") || AT("RFCOMM");
+    if ((stack || AT("BLUEGO[")) && FIRST(s, security, strstr))
+        return 2;
+    if (stack)
         return 0;
     /* Clock correlation needs only the newest event rows (75-85 per boot). */
     if (AT("BLM_TIME["))
@@ -390,20 +383,14 @@ static int oem_line(const char *s)
         static const char *const modules[] = {"::AAP_SESSION::", "::AAP_SESS_WORK::", "::SESSION_CB::",
                                               "::CC_IFACE::", "::CC_CTRL::", "::TRANS_", "::SSL",
                                               "::TLS", "::AAP_AUTH", "::VIDEOSINK"};
-        for (unsigned i = 0; i < sizeof modules / sizeof *modules; i++)
-            if (strstr(s, modules[i]))
-                return 2;
-        return 0;
+        return FIRST(s, modules, strstr) ? 2 : 0;
     }
     if ((AT("BLUEGO[") || AT("BCA[") || AT("BDS[")) && bluetooth_private(s))
         return 0;
     if (AT("BLUEGO[")) {
         static const char *const words[] = {"rfcomm", "serial", "BGSPP", "SPP_", "ServiceConnect",
                                             "Accepting channel", "Security", "Authenticat"};
-        for (unsigned i = 0; i < sizeof words / sizeof *words; i++)
-            if (strcasestr(s, words[i]))
-                return 2;
-        return 0;
+        return FIRST(s, words, strcasestr) ? 2 : 0;
     }
     if (AT("BCA[")) {
         int service = service_number(s);
@@ -423,10 +410,7 @@ static int oem_line(const char *s)
                                             "SIGOUT_CONNECT", "SIGOUT_DISCONNECT", "SIGOUT_SERIAL", "AA Wireless",
                                             "rfcomm", "Serial", "Authenticat", "Security", "Pairing", "hciError",
                                             "Disconnected with status"};
-        for (unsigned i = 0; i < sizeof words / sizeof *words; i++)
-            if (strcasestr(s, words[i]))
-                return 2;
-        return 0;
+        return FIRST(s, words, strcasestr) ? 2 : 0;
     }
     return 0;
 #undef AT

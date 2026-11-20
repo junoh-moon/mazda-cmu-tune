@@ -50,7 +50,7 @@ class Evidence(test_daemon.Trial):
 
 
     # adv3 D1: volatile.first takes the caller's decision, not a reason name.
-    RECEIVER = "00:20:00.000 Std[] Info (: ) ERR::SSL::40::certificate is not yet valid"
+    RECEIVER = "00:20:00.000 Std[] Info (: ) ERR::AAP_SESSION::40::certificate is not yet valid"
 
     def oem_with_receiver_line(self):
         oem = self.root / "running_log"

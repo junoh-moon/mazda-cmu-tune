@@ -113,7 +113,6 @@ class Storage(unittest.TestCase):
              "INF::AAP_SESSION::612::Session state changed to 3"),
             ("00:24:33.310 Std[] Info (: ) ERR::TRANS_USB_ACC::88::Read failed rc -5", "ERR::TRANS_USB_ACC::88"),
             ("00:24:33.320 Std[] Info (: ) INF::CC_IFACE::201::Control channel open", "INF::CC_IFACE::201"),
-            ("00:24:33.330 Std[] Info (: ) ERR::SSL::40::certificate is not yet valid", "ERR::SSL::40"),
             ("00:32:38.010 BCA[2210] Info (bca_dbus_interface.c:1367 BCA_SendSignal_ConnectionStatusResp) "
              "Service Id :16  Connection Status :3  Device Id :1", "Service Id :16  Connection Status :3"),
             ("00:32:38.011 BCA[2210] Info (bca_hmi_response.c:61 BCA_sendConnectionStatusResp) Received Service "
@@ -188,8 +187,8 @@ class Storage(unittest.TestCase):
 
     def test_oem_filter_round3(self):
         # adv3: the clock row survives intact (opus-a J1), numbers and device
-        # serials are masked outside the Bluetooth zones too, the stack's
-        # LEVEL3 reasons and the stock pairing wait are kept, BLM_TIME is cut
+        # serials are masked outside the Bluetooth zones too, the stock
+        # pairing wait is kept, BLM_TIME is cut
         # to the newest two rows (fable-a 2(d), fable-b N2), and the stock
         # bds device-entry lines (phone name, link key, address) never reach
         # a snapshot or volatile.first in any zone. Invented values only.
@@ -208,10 +207,9 @@ class Storage(unittest.TestCase):
             "00:33:00.200 BLM_AAPA[777] Info (AapConnectionManager.cpp:300 ReceiveCdrpConnectedDevice) "
             "ReceiveCdrpConnectedDevice : devType=2, serialId=R5CY0000000T, size=12",
             "00:33:00.300 Std[] Info (: ) INF::AAP_SESS_WORK::120::Starting session with connected Serial: 9d123e45",
-            # These five security lines are Blue SDK debug-class (XLOG level 1,
-            # BlueGo class 0x40): the car does not print them at its configured
-            # logLevel="info" (adv4 fable-a N1). Kept for a raised level only;
-            # the info-level lines are in test_oem_filter_round4.
+            # The stack's five LEVEL3 security lines are class 0x40: never
+            # printed at the car's logLevel="info" (level 5, classes up to
+            # 0x10), so no keep word is spent on them (adv5 fable-a 1).
             "00:33:01.000 BLUEGO[1494] Info (mesec.c:1 SecHandle) Link Key is not good enough",
             "00:33:01.100 MeSec[1494] Info (mesec.c:2 SecAccess) Access is granted",
             "00:33:01.200 MEIF[1494] Info (me.c:3 SEC_AccessRequest) SEC_AccessRequest - SecProcessToken returned BT_STATUS_PENDING",
@@ -232,10 +230,12 @@ class Storage(unittest.TestCase):
             self.assertNotIn(clock.format(2, 2, 2, 2), part)
             self.assertIn("clock_rows=5", part)
             for kept in ("caller <num> incoming", "peer dialled <num> now", "serialId=<serial>, size=12",
-                         "connected Serial: <serial>", "Link Key is not good enough", "Access is granted",
-                         "SecProcessToken returned BT_STATUS_PENDING", "Incoming connection security failure.",
+                         "connected Serial: <serial>",
                          "start AndroidAuto pairing.", "Wait for received BT pairing request"):
                 self.assertIn(kept, part, written)
+            for unprinted in ("Link Key is not good enough", "Access is granted", "SecProcessToken",
+                              "Incoming connection security failure."):
+                self.assertNotIn(unprinted, part, written)
             for secret in (name, "Fixture", key[2:], key[2:12], "00112233", "15550001111", "555-000",
                            "R5CY0000000T", "9d123e45", "0a:1b:2c", "devmgrID", "linkKey"):
                 self.assertNotIn(secret, snap, written)
@@ -387,17 +387,10 @@ class Storage(unittest.TestCase):
         self.assertFalse((self.root / "volatile.first").exists())
 
     def test_oem_filter_round4(self):
-        # adv4 E3: the info-level LEVEL3 lines this car prints (fable-a N1);
-        # the radio owners' real zones NMS and Generic/blm_nms (fable-b); the
+        # adv4 E3: the radio owners' real zones NMS and Generic/blm_nms (fable-b); the
         # BLM's saved-device lists masked (fable-b N2); vehicle-state and
         # touch rows dropped (opus-a E3). Line shapes of the car; values invented.
         keep = [
-            ("00:40:00.000 BLUEGO[1494] Info (bgmgr.c:1 bgmgr_Worker) Not in pairing mode, this is a just works pairing",
-             "Not in pairing mode, this is a just works pairing"),
-            ("00:40:00.010 BLUEGO[1494] Info (bgmgr.c:2 bgmgr_Worker) Error code from latest authentication: 0x05",
-             "Error code from latest authentication: 0x05"),
-            ("00:40:00.020 BLUEGO[1494] Info (bgmgr.c:3 bgmgr_Worker) Link key not valid or pairing not allowed, consider repairing!",
-             "consider repairing!"),
             ("00:40:01.000 NMS[700] Info (nms_list.c:9 NMS_Dump_Net) Interface Name[wlan0] MAC Address[a2:fc:3:d4:e5:6]",
              "Interface Name[wlan0] MAC Address[xx:xx:xx:xx:xx:xx]"),
             ("00:40:01.100 Generic[800] Info (blm_nms_hsm.cpp:10 stateTran) BlmNmsHSM:::[ STATE TRAN (Disconnected) ]",
@@ -408,6 +401,12 @@ class Storage(unittest.TestCase):
              "settingsBuf=1d234e56,AB12,0,1,", "ReceiveDeviceSettings: settingsBuf=<serial>"),
         ]
         drop = [
+            # adv5 fable-a 1: class 0x20 stack lines (need logLevel "sparse"),
+            # A2DP stream security, and receiver modules that do not exist.
+            "00:40:00.000 BLUEGO[1494] Info (bgmgr.c:1 bgmgr_Worker) Not in pairing mode, this is a just works pairing",
+            "00:40:00.020 BLUEGO[1494] Info (bgmgr.c:3 bgmgr_Worker) Link key not valid or pairing not allowed, consider repairing!",
+            "00:40:00.030 BLUEGO[1494] Info (a2dp.c:4 A2dpStream) Stream Security set",
+            "00:40:00.040 Std[] Info (: ) ERR::SSL::40::certificate is not yet valid",
             "00:40:03.000 Generic[800] Info (aal_mixer.c:5 f) mixer level 3",
             "00:40:03.100 BLM_NMS[600] Info (x.c:1 f) mode wlan0 idle",
             "00:40:03.200 BLM_AAPA[777] Info (VehicleDataManagerDbusVbsBcm.cpp:40 VbsBcmGearPosWk) cb called. gearPos = 3",

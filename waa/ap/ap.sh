@@ -88,7 +88,7 @@ facts() {
     bssid=unknown; actual_chan=unknown; freq=unknown; ip=unknown; dhcp=down
     enabled=no; raw_state=none
     if identity hostapd; then
-        info=$(busybox timeout -t 2 -s KILL hostapd_cli -p "$s/control" -i wlan0 status); status_rc=$?
+        info=$(bounded hostapd_cli -p "$s/control" -i wlan0 status); status_rc=$?
         [ "$status_rc" = 0 ] || info=
         # Fields belong to the single BSS actually installed by hostapd.
         while IFS= read -r field; do

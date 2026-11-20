@@ -287,6 +287,37 @@ class Storage(unittest.TestCase):
         self.assertIn(" oem_archives why=first-failure kept=none skipped=log_0009.tar.gz:changed candidates=1 kept_bytes=0",
                       (self.root / "daemon.log").read_text())
 
+    def test_a_killed_copy_never_leaves_a_short_file_under_its_name(self):
+        # adv5 codex-b 2: a keeper killed after its first 16 KiB write; the
+        # next keep (the guard's) must end with three complete copies, and no
+        # final name may ever hold a short file.
+        logs = self.root / "running"
+        logs.mkdir()
+        (logs / "log").write_text("live\n")
+        for i in range(1, 4):
+            f = logs / f"log_{i:04}.tar.gz"
+            f.write_bytes(b"\x0a" * 4 + bytes([i]) * (131072 - 4))
+            os.utime(f, (1000 + i, 1000 + i))
+        keep = self.root / "oem-keep"
+        self.env.update(WAA_OEM_LOG=str(logs / "log"), WAA_KLOG_FILE=str(self.root / "absent"))
+
+        def complete():
+            for p in keep.iterdir():
+                if not p.name.startswith("."):
+                    self.assertEqual(p.read_bytes(), (logs / p.name).read_bytes(), p.name)
+
+        self.env["FIXTURE_DIE_COPYING"] = "1"
+        self.run_fixture("snapshot", "first:tcp-timeout", rc=-signal.SIGKILL)
+        complete()
+        del self.env["FIXTURE_DIE_COPYING"]
+        self.run_fixture("keep", "daemon-gone")
+        complete()
+        self.assertEqual(sorted(p.name for p in keep.iterdir() if not p.name.startswith(".")),
+                         ["log_0001.tar.gz", "log_0002.tar.gz", "log_0003.tar.gz"])
+        self.assertEqual([p.name for p in keep.iterdir() if p.name.startswith(".")], [])
+        self.assertIn(" oem_archives why=daemon-gone kept=", (self.root / "daemon.log").read_text())
+        self.assertIn(" skipped=none candidates=3 kept_bytes=393216", (self.root / "daemon.log").read_text())
+
     def test_oem_filter_keeps_d2_lines(self):
         # adv3 D2 (claude-b F2): the shapes of adv3/claude-b/work/filter/lines.log.
         keep = [

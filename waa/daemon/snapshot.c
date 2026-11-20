@@ -666,20 +666,27 @@ void keep_oem_archives(const char *why)
                           st.st_uid != geteuid() || (st.st_mode & 0077));
     for (unsigned i = 0; i < have; i++) {
         const char *reason = NULL;
-        struct stat before, after;
+        struct stat before, after, copy;
+        char part[PATH_MAX];
         if (!ready)
             reason = "keep-dir";
         else if (snprintf(path, sizeof path, "%s/%s", dir, best[i].name) >= (int)sizeof path ||
-                 snprintf(dest, sizeof dest, "%s/%s", keep, best[i].name) >= (int)sizeof dest)
+                 snprintf(dest, sizeof dest, "%s/%s", keep, best[i].name) >= (int)sizeof dest ||
+                 snprintf(part, sizeof part, "%s/.%s.part", keep, best[i].name) >= (int)sizeof part)
             reason = "name";
+        /* Only complete copies ever carry a final name (adv5 codex-b 2). */
+        else if (!lstat(dest, &copy))
+            reason = S_ISREG(copy.st_mode) ? "kept-earlier" : "name";
         int in = reason ? -1 : open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
         if (!reason && (in < 0 || fstat(in, &before)))
             reason = "open";
         else if (!reason && before.st_size > KEEP_BYTES)
             reason = "size";
-        int out = reason ? -1 : open(dest, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+        /* Copied under a dot name, which the exporter's glob does not select:
+           a copy killed half-way is never taken; the next keep overwrites it. */
+        int out = reason ? -1 : open(part, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0600);
         if (!reason && out < 0)
-            reason = errno == EEXIST ? "kept-earlier" : "write";
+            reason = "write";
         ssize_t n = 0;
         while (out >= 0 && (n = read(in, chunk, CHUNK)) > 0 && write(out, chunk, (size_t)n) == n) {}
         if (out >= 0 && n)
@@ -687,12 +694,16 @@ void keep_oem_archives(const char *why)
         else if (out >= 0 && (stat(path, &after) || after.st_size != before.st_size ||
                               after.st_mtime != before.st_mtime))
             reason = "changed";
+        else if (out >= 0 && (fstat(out, &copy) || copy.st_size != before.st_size))
+            reason = "write";
         if (in >= 0)
             close(in);
-        if (out >= 0)
-            close(out);
+        if (out >= 0 && close(out) && !reason)
+            reason = "write";
+        if (out >= 0 && !reason && rename(part, dest))
+            reason = "write";
         if (out >= 0 && reason)
-            unlink(dest); /* a partial or moving copy is not evidence */
+            unlink(part); /* a partial or moving copy is not evidence */
         if (!reason)
             bytes += (unsigned long long)before.st_size;
         char size[24];

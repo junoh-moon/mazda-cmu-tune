@@ -57,6 +57,11 @@ ssize_t __wrap_write(int fd, const void *buf, size_t n)
             close(g);
         }
     }
+    /* A keeper killed after its first archive write (adv5 codex-b 2). */
+    if (getenv("FIXTURE_DIE_COPYING") && n >= 4 && !memcmp(buf, "\x0a\x0a\x0a\x0a", 4)) {
+        (void)__real_write(fd, buf, n);
+        raise(SIGKILL);
+    }
     if (cut && !strcmp(cut, "partial")) {
         (void)__real_write(fd, buf, n / 2);
         raise(SIGKILL);
@@ -98,6 +103,10 @@ int main(int argc, char **argv)
     if (!strcmp(argv[1], "credentials")) {
         char ssid[33], key[64];
         return credentials(ssid, key) ? 1 : printf("%s %s\n", ssid, key) < 0;
+    }
+    if (!strcmp(argv[1], "keep")) { /* the guard's or the no-dial keep */
+        keep_oem_archives(argv[2]);
+        return 0;
     }
     if (!strcmp(argv[1], "reclaim")) {
         reclaim_exported_log();

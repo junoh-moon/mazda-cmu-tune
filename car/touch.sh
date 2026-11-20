@@ -1025,8 +1025,11 @@ waa_read() {
     elif [ -d "$ROOT/data_persist/.mx5dr-install-lock" ]; then W_PRODUCT=transaction
     elif there "$WG/bt-fail" || there "$MX5/logs/bt-fail"; then W_PRODUCT=bt_fence; fi
     W_LOCK=absent; if [ -f "$WAA_DIR/lock" ]; then if waa_lock_held; then W_LOCK=held; else W_LOCK=free; fi; fi
-    W_DREC=$(head -n 1 "$WAA_DIR/state" 2>/dev/null | awk 'NF >= 6 {print $1 " " $4}')
+    # the daemon's record: "<boot> <failures> <stopped> <pid> ..."; stopped=1 when it stopped
+    # offering for this boot (its failure limit). Anything but a plain 0/1 reads as not stopped.
+    W_DREC=$(head -n 1 "$WAA_DIR/state" 2>/dev/null | awk 'NF >= 6 {print $1 " " $4 " " ($3 == "1" ? "stopped" : "offering")}')
     W_DBOOT=${W_DREC%% *}
+    W_DSTOP=no; case "$W_DREC" in *' stopped') W_DSTOP=yes;; esac
     W_DAEMON=no; waa_daemon_alive && W_DAEMON=yes
     W_START=$(awk -v b="boot=$W_B1 " 'NR == 1 {mine = (index($0, b) == 1)} mine && /^failed=/ {f = $1}
         END {if (!mine) print "none"; else if (f != "") print f; else print "launching"}' "$WG/waa-startup" 2>/dev/null)
@@ -1045,7 +1048,9 @@ waa_read() {
             yes:ok)
                 if [ "$W_LOCK" = held ]; then
                     # running: the lifetime lock, the installed daemon alive, its record of this boot
-                    if [ "$W_DAEMON" = yes ] && [ "$W_DBOOT" = "$W_B1" ]; then WT=running; else WR=lock_holder; fi
+                    if [ "$W_DAEMON" = yes ] && [ "$W_DBOOT" = "$W_B1" ]; then
+                        WT=running; [ "$W_DSTOP" = no ] || WT=offers_stopped
+                    else WR=lock_holder; fi
                 elif [ "$W_EXIT" = yes ]; then WT=ended
                 else
                     case "$W_START:$W_STATE" in
@@ -1160,6 +1165,7 @@ waa_status_text() {
         this)
             case "$WT" in
                 running) W_TEXT='Wireless Android Auto is on\nfor this start.\nThe next start is normal again.\nTo stop it now: BACK, SAVE LOGS.';;
+                offers_stopped) W_TEXT='Wireless Android Auto has stopped\nitself for this start.\nThe next start is normal.\nBACK, SAVE LOGS keeps the details.';;
                 starting) W_TEXT='Wireless Android Auto is starting.\nWait 2 minutes, then press REFRESH.';;
                 failed:storage) W_TEXT='Wireless Android Auto did not start:\na storage problem.\nBACK, SAVE LOGS keeps the details.';;
                 unconfirmed) W_TEXT='Can'"'"'t tell if wireless Android\nAuto started.\nBACK, SAVE LOGS keeps the details.';;

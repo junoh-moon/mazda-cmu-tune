@@ -995,6 +995,15 @@ echo BdsMainThread > "$F/proc/4242/comm"; ln -sfn /jci/bds/bds "$F/proc/4242/exe
 echo "$BOOT 0 0 4242 77 boot 0 0" > "$WD/state"
 hold_lock; touch_run 1 0; drop_lock
 check 'this start running (lock, daemon by the CMU exe spelling, record): on for this start' 'screen 2 | grep -q "Wireless Android Auto is on for this start. The next start is normal again. To stop it now: BACK, SAVE LOGS."'
+# round 4 S2: the daemon stopped offering for this start (its record's stopped field, e.g. after
+# three charged failures): it says so; a damaged stopped field keeps the running text
+echo "$BOOT 3 1 4242 77 activation-timeout 0 0" > "$WD/state"
+hold_lock; touch_run 1 0; drop_lock
+check 'this start, the daemon stopped offering (record stopped=1): has stopped itself' 'screen 2 | grep -q "^--confirm|Wireless Android Auto has stopped itself for this start. The next start is normal. BACK, SAVE LOGS keeps the details. " && grep -q "^--confirm|BACK|REFRESH||0$" "$F/dpress"'
+echo "$BOOT 3 x 4242 77 activation-timeout 0 0" > "$WD/state"
+hold_lock; touch_run 1 0; drop_lock
+check 'this start, an unreadable stopped field: the running text as before' 'screen 2 | grep -q "Wireless Android Auto is on for this start."'
+echo "$BOOT 0 0 4242 77 boot 0 0" > "$WD/state"
 ln -sfn '/tmp/mnt/data_persist/mx5-aa-dr/waa/waa-daemon (deleted)' "$F/proc/4243/exe"
 hold_lock; touch_run 1 0; drop_lock
 check 'this start, daemon executable replaced: cannot tell' 'screen 2 | grep -q "Can.t tell if wireless Android Auto is on"'

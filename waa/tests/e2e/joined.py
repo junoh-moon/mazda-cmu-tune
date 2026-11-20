@@ -224,11 +224,25 @@ def build_product(args, work, fault):
     cc = args.cross + "gcc"
     sysroot = subprocess.check_output([cc, "-print-sysroot"], text=True).strip()
     command = ["make", "-s", "-C", WAA, f"BUILD={product}", f"ARM_CC={cc}", f"ARM_SYSROOT={sysroot}"]
-    if fault in ("missing-hold", "wrong-port", "cached-handsfree"):
+    if fault in ("missing-hold", "wrong-port", "cached-handsfree", "cached-on-start", "no-wake-on-start"):
         product.mkdir()
         files = [*sorted((WAA / "daemon").glob("*.c")), WAA / "shim/sha256.c",
                  *(WAA / "wpp" / f for f in ("wpp_proto.c", "wpp_hu.c", "wpp_pty.c"))]
-        if fault == "cached-handsfree":
+        if fault == "cached-on-start":  # adv5/adv6 codex-a: reuse the last positive answer when start is present
+            original = WAA / "daemon/main.c"
+            before = "    d.handsfree = handsfree_peer(fields);"
+            after = ("    static dbus_int32_t previous[4];\n"
+                     "    if (s->btstart == 1 && !strcmp(d.handsfree, \"qualified\"))\n"
+                     "        memcpy(fields, previous, sizeof previous);\n"
+                     "    else {\n        d.handsfree = handsfree_peer(fields);\n"
+                     "        memcpy(previous, fields, sizeof previous);\n    }")
+            (product / "daemon.h").symlink_to(original.with_name("daemon.h"))
+        elif fault == "no-wake-on-start":  # adv6 codex-a: the owned start waits for the ordinary poll
+            original = WAA / "daemon/main.c"
+            before = "        activation_edge(d.connected_at + 2000);"
+            after = "        /* no wake on the owned start */"
+            (product / "daemon.h").symlink_to(original.with_name("daemon.h"))
+        elif fault == "cached-handsfree":
             original = WAA / "daemon/main.c"
             before = "    d.handsfree = handsfree_peer(fields);\n    bca_handsfree_row(fields, 1, 0);"
             after = ("    if (strcmp(d.handsfree, \"qualified\")) {\n        d.handsfree = handsfree_peer(fields);\n"
@@ -338,21 +352,29 @@ class Actor(wpp.AppPhone):
             phone.t.join(3)
             require(not phone.t.is_alive(), "phone reader still running")
         r.stack.callback(drop)
-        late = getattr(r, "hf_plan", None) in ("late-video", "late-video-slow", "hf-withdrawn", "hf-recovers")
-        if late and r.hf_plan not in ("late-video", "late-video-slow"):
-            # adv5 codex-a: the +2 s check finds Handsfree qualified but no StartBtConnection yet (skipped=btstart);
-            # then, BEFORE video opens, the phone's Handsfree link goes away and BCA's queryable row says so
-            r.wait_for_row(r"^\d+ activation_fallback skipped=btstart ", self.dm, FIRST_CHECK_MS / 1000 + 5)
-            n = len(r.bca_states)
-            r.bca_state("state 1 6 0 104 -")
-            wait_for(lambda: any(x[0] == 1 and x[2] == 6 for x in r.bca_states[n:]), "BCA row withdrawn", 5)
-        if late:  # adv3 codex-a: the phone opens its video channel only at CONNECTED + 3.6 s
-            if r.fault == "early-fallback":  # today's daemon behaviour, played by the gate: true at +2 s
-                def early():
-                    time.sleep(max(0, (connected + FIRST_CHECK_MS) / 1000 - time.monotonic()))
-                    r.dbus(r.hmi_bus, "BTPairingResult", "boolean:true")
-                threading.Thread(target=early, daemon=True).start()
+        plan = getattr(r, "hf_plan", None)
+        late = plan in ("late-video", "late-video-slow", "hf-withdrawn", "hf-recovers")
+        if late and r.fault == "early-fallback":  # today's daemon behaviour, played by the gate: true at +2 s
+            def early():
+                time.sleep(max(0, (connected + FIRST_CHECK_MS) / 1000 - time.monotonic()))
+                r.dbus(r.hmi_bus, "BTPairingResult", "boolean:true")
+            threading.Thread(target=early, daemon=True).start()
+        if plan == "late-video-slow":  # adv6 codex-a: video at CONNECTED + 3.6 s while a slow query is in flight
             time.sleep(max(0, (connected + LATE_VIDEO_MS) / 1000 - time.monotonic()))
+        elif late:
+            # adv6 codex-a: anchor the stimuli just after an independently observed ordinary poll (the stand-in's
+            # record), so that more than 600 ms remain before the next one: only a wake on the owned
+            # StartBtConnection can then send within the allowance. E10 withdraws Handsfree just after the
+            # SECOND positive poll, so the last answer before the start is positive.
+            try:
+                poll = observed_poll(r, connected, 2 if plan in ("hf-withdrawn", "hf-recovers") else 1)
+            except AssertionError:  # the daemon keeps polling once a second while the start is missing
+                raise AssertionError("late video: the daemon stopped polling Handsfree before the start")
+            if plan in ("hf-withdrawn", "hf-recovers"):
+                n = len(r.bca_states)
+                r.bca_state("state 1 6 0 104 -")
+                wait_for(lambda: any(x[0] == 1 and x[2] == 6 for x in r.bca_states[n:]), "BCA row withdrawn", 5)
+            time.sleep(max(0, (poll + VIDEO_AFTER_POLL_MS) / 1000 - time.monotonic()))
         if not paused:
             phone.open_channel(1)
             phone.video_setup(1)
@@ -382,7 +404,17 @@ SLACK_MS = 600              # scheduling slack under qemu for the daemon's 100 m
 
 
 LATE_VIDEO_MS = 3600  # adv3 codex-a's late-video peer opens channel 1 at CONNECTED + 3.6 s
+VIDEO_AFTER_POLL_MS = 200  # video Setup this long after an observed ordinary poll's reply (next poll ~1 s later)
 REPLY_SEND_MS = 150   # deciding reply -> sent row: same daemon pass (reply, row, shim reread, send); see activation()
+
+
+def observed_poll(r, connected, n):
+    """Reply time of the n-th qualifying service-1 poll the stand-in answered after CONNECTED + 2 s."""
+    def polls():
+        return [at for svc, entry, reply, at in r.bca_queries
+                if svc == 1 and entry >= connected + FIRST_CHECK_MS - SLACK_MS and reply == (1, 3, 7, 100)]
+    wait_for(lambda: len(polls()) >= n, f"ordinary Handsfree poll {n}", FIRST_CHECK_MS / 1000 + n + 5)
+    return polls()[n - 1]
 
 
 def stock_order(r, mark, dm, attempt_ms):
@@ -524,6 +556,14 @@ def activation(r, phone, mark, dm, connected, attempt_ms):
             print(f"ACTIVATION {gateprofile.name()}: Handsfree withdrawn before video -> no fallback, "
                   f"activation_timeout btstart=1 handsfree=not-connected at CONNECTED+{at} ms", flush=True)
             return
+        # J4b: restore only after an independent negative sample taken AFTER the owned StartBtConnection
+        shim = lambda: "".join((r.rig.tmp / "waa" / f).read_text(errors="replace") for f in ("log.1", "log")
+                               if (r.rig.tmp / "waa" / f).is_file())
+        owned = lambda: [int(t) for t in re.findall(r"^\d+ ev @(\d+) bt-signal a=0x2 b=0x1\b", shim(), re.M)
+                         if int(t) >= (connected & 0xffffffff) + FIRST_CHECK_MS]
+        wait_for(lambda: owned() and any(svc == 1 and (entry & 0xffffffff) >= owned()[0] and reply[1] == 6
+                                         for svc, entry, reply, _ in r.bca_queries),
+                 "a negative Handsfree sample after the owned StartBtConnection", 5)
         r.bca_state("state 1 3 7 100 -")  # the link comes back on the same attempt: the positive control
     if plan == "never":
         r.wait_for_row(r"^\d+ activation_fallback skipped=not-connected ", dm, FIRST_CHECK_MS / 1000 + 5)
@@ -560,7 +600,7 @@ def activation(r, phone, mark, dm, connected, attempt_ms):
     # offered device 7, BDS 100), after CONNECTED + 2 s and after the last skip, and at most REPLY_SEND_MS
     # before the sent row. The daemon sends in the same pass as that reply (log row, final shim reread, send):
     # measured 1-10 ms under qemu, so 150 ms leaves a wide margin for scheduling under load while staying
-    # below the gap a cached answer leaves to the last real reply. The query may
+    # well below the 200 ms anchor after an ordinary poll, which a cached answer cannot beat. The query may
     # have been SAMPLED before the owned StartBtConnection (in flight when it came); the final shim reread
     # sees the start, and the stock order below still holds.
     last_skip = max((int(m[0]) for m in skips), default=0)
@@ -584,9 +624,10 @@ def activation(r, phone, mark, dm, connected, attempt_ms):
         owned = [int(t) for t in re.findall(r"^\d+ ev @(\d+) bt-signal a=0x2 b=0x1\b", log, re.M)
                  if int(t) >= (connected & 0xffffffff) + FIRST_CHECK_MS]
         lag = (sent_at & 0xffffffff) - owned[0] if owned else None
-        require(sent_ms < ACTIVATION_DEADLINE_MS and lag is not None and 0 <= lag <= SLACK_MS,
-                f"late video: sent at CONNECTED+{sent_ms} ms, {lag} ms after the owned StartBtConnection "
-                f"(codex D23: promptly on that edge), skips {skips}")
+        if not (sent_ms < ACTIVATION_DEADLINE_MS and lag is not None and 0 <= lag <= SLACK_MS):
+            print(f"late video: sent at CONNECTED+{sent_ms} ms, {lag} ms after the owned StartBtConnection "
+                  f"(codex D23: promptly on that edge), skips {skips}", flush=True)
+            raise AssertionError("late video: the fallback did not follow the owned StartBtConnection promptly")
         print(f"LATE VIDEO fallback {lag} ms after the BLM's StartBtConnection (CONNECTED+{sent_ms} ms)", flush=True)
     else:  # late: at least one not-connected skip, then a one-second recheck sends
         first_skip = int(skips[0][3]) if skips else -1
@@ -846,8 +887,13 @@ def main():
                 cases.append(("E8-late-video", "early-fallback",
                               "late video: no video-sink setup in the BLM (activation came before it)"))
                 # adv5 codex-a's mutant: the daemon reuses its last positive Handsfree answer at the stock start
-                cases.append(("E10-hf-withdrawn", "cached-handsfree",
+                cases.append(("E10-hf-withdrawn", "cached-handsfree",  # never asks again once qualified
+                              "late video: the daemon stopped polling Handsfree before the start"))
+                # adv6 codex-a's mutants: reuse the last positive answer on the owned start; no wake on it
+                cases.append(("E10-hf-withdrawn", "cached-on-start",
                               "Handsfree withdrawn before video: the daemon sent its fallback without a qualifying answer"))
+                cases.append(("E8-late-video", "no-wake-on-start",
+                              "late video: the fallback did not follow the owned StartBtConnection promptly"))
         normal = build_product(args, work, None)
         for name, passed in chain.teardown_selftest().items():  # teardown classifier controls
             if args.negative_controls:
@@ -855,8 +901,8 @@ def main():
             require(passed, "teardown classifier control missed: " + name)
         for scenario, fault, expected in cases:
             name = fault or scenario
-            product = build_product(args, work, fault) if fault in ("missing-hold", "wrong-port", "cached-handsfree") \
-                else normal
+            product = build_product(args, work, fault) if fault in (
+                "missing-hold", "wrong-port", "cached-handsfree", "cached-on-start", "no-wake-on-start") else normal
             started = time.monotonic()
             case_shim = shim
             if fault == "shim-silent-activation":

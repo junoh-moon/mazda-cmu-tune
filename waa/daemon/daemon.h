@@ -37,6 +37,7 @@ void remember_decision(const char *line, const char *message);
 int snapshot_start(const char *boot);
 int snapshot_save(const char *boot, const char *event, const char *ssid, const char *key);
 void snapshot_first_next(void);
+void keep_oem_archives(const char *why);
 int clock_row(char *out, size_t cap);
 int save_record(const struct record *r);
 int credentials(char ssid[33], char key[64]);

@@ -240,6 +240,8 @@ class Storage(unittest.TestCase):
         # adv3 fable-b T1: the live segment rotates every 16-60 s early in a
         # boot; at the first failure the newest archived segments are kept as
         # they are (bounded: 3 files, each at most 128 KiB), once per boot.
+        # adv4 E1: one receipt row; an oversize newest-three segment is
+        # skipped and named, never backfilled by an older one.
         logs = self.root / "running"
         logs.mkdir()
         (logs / "log").write_text("00:00:01.000 BLM_AAPA[1] Info (a.c:1 f) live\n")
@@ -255,13 +257,31 @@ class Storage(unittest.TestCase):
         self.assertFalse(keep.exists(), "a routine snapshot keeps nothing")
         self.run_fixture("snapshot", "first:tcp-timeout")
         kept = sorted(p.name for p in keep.iterdir())
-        self.assertEqual(kept, ["log_0002.tar.gz", "log_0004.tar.gz", "log_0005.tar.gz"])  # 3 is over the cap
+        self.assertEqual(kept, ["log_0004.tar.gz", "log_0005.tar.gz"])  # 3 is over the cap, 2 not backfilled
         for name in kept:
             self.assertEqual((keep / name).read_bytes(), (logs / name).read_bytes())
         self.assertEqual(keep.stat().st_mode & 0o777, 0o700)
+        row = [r for r in (self.root / "daemon.log").read_text().splitlines() if " oem_archives " in r]
+        self.assertEqual(len(row), 1, row)
+        self.assertRegex(row[0], r" oem_archives why=first-failure kept=log_000[45].tar.gz:\d+,log_000[45].tar.gz:\d+ "
+                                 r"skipped=log_0003.tar.gz:size candidates=5 kept_bytes=90000$")
         (logs / "log_0006.tar.gz").write_bytes(b"\x06" * 1000)
         self.run_fixture("snapshot", "first:phone-silent")
         self.assertEqual(sorted(p.name for p in keep.iterdir()), kept)
+
+    def test_archive_still_being_written_is_dropped(self):
+        # adv4 E1: a segment that grows during the copy is not evidence.
+        logs = self.root / "running"
+        logs.mkdir()
+        (logs / "log").write_text("live\n")
+        newest = logs / "log_0009.tar.gz"
+        newest.write_bytes(b"\x09" * 40000)
+        self.env.update(WAA_OEM_LOG=str(logs / "log"), WAA_KLOG_FILE=str(self.root / "absent"),
+                        FIXTURE_GROW=str(newest))
+        self.run_fixture("snapshot", "first:tcp-timeout")
+        self.assertFalse((self.root / "oem-keep/log_0009.tar.gz").exists())
+        self.assertIn(" oem_archives why=first-failure kept=none skipped=log_0009.tar.gz:changed candidates=1 kept_bytes=0",
+                      (self.root / "daemon.log").read_text())
 
     def test_oem_filter_keeps_d2_lines(self):
         # adv3 D2 (claude-b F2): the shapes of adv3/claude-b/work/filter/lines.log.

@@ -3,6 +3,7 @@
 #define _GNU_SOURCE
 #include "../../daemon/daemon.h"
 #include <errno.h>
+#include <fcntl.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -45,6 +46,17 @@ int __wrap_rename(const char *src, const char *dest)
 ssize_t __real_write(int fd, const void *buf, size_t n);
 ssize_t __wrap_write(int fd, const void *buf, size_t n)
 {
+    /* The stock logger still writing a segment while it is copied (adv4 E1). */
+    const char *grow = getenv("FIXTURE_GROW");
+    static int grown;
+    if (grow && !grown && n >= 4 && !memcmp(buf, "\x09\x09\x09\x09", 4)) { /* while copying it */
+        grown = 1;
+        int g = open(grow, O_WRONLY | O_APPEND);
+        if (g >= 0) {
+            (void)__real_write(g, "more", 4);
+            close(g);
+        }
+    }
     if (cut && !strcmp(cut, "partial")) {
         (void)__real_write(fd, buf, n / 2);
         raise(SIGKILL);

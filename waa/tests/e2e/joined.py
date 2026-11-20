@@ -223,11 +223,17 @@ def build_product(args, work, fault):
     cc = args.cross + "gcc"
     sysroot = subprocess.check_output([cc, "-print-sysroot"], text=True).strip()
     command = ["make", "-s", "-C", WAA, f"BUILD={product}", f"ARM_CC={cc}", f"ARM_SYSROOT={sysroot}"]
-    if fault in ("missing-hold", "wrong-port"):
+    if fault in ("missing-hold", "wrong-port", "cached-handsfree"):
         product.mkdir()
         files = [*sorted((WAA / "daemon").glob("*.c")), WAA / "shim/sha256.c",
                  *(WAA / "wpp" / f for f in ("wpp_proto.c", "wpp_hu.c", "wpp_pty.c"))]
-        if fault == "missing-hold":
+        if fault == "cached-handsfree":
+            original = WAA / "daemon/main.c"
+            before = "    d.handsfree = handsfree_peer(fields);\n    bca_handsfree_row(fields, 1, 0);"
+            after = ("    if (strcmp(d.handsfree, \"qualified\")) {\n        d.handsfree = handsfree_peer(fields);\n"
+                     "        bca_handsfree_row(fields, 1, 0);\n    }")
+            (product / "daemon.h").symlink_to(original.with_name("daemon.h"))
+        elif fault == "missing-hold":
             # Preserve the daemon's successful-write log, suppress only the four PTY bytes.
             original = WAA / "daemon/main.c"
             before = "ssize_t n = write(d.pty, out, len);\n    if (n > 0)"
@@ -331,7 +337,14 @@ class Actor(wpp.AppPhone):
             phone.t.join(3)
             require(not phone.t.is_alive(), "phone reader still running")
         r.stack.callback(drop)
-        late = getattr(r, "hf_plan", None) == "late-video"
+        late = getattr(r, "hf_plan", None) in ("late-video", "hf-withdrawn", "hf-recovers")
+        if late and r.hf_plan != "late-video":
+            # adv5 codex-a: the +2 s check finds Handsfree qualified but no StartBtConnection yet (skipped=btstart);
+            # then, BEFORE video opens, the phone's Handsfree link goes away and BCA's queryable row says so
+            r.wait_for_row(r"^\d+ activation_fallback skipped=btstart ", self.dm, FIRST_CHECK_MS / 1000 + 5)
+            n = len(r.bca_states)
+            r.bca_state("state 1 6 0 104 -")
+            wait_for(lambda: any(x[0] == 1 and x[2] == 6 for x in r.bca_states[n:]), "BCA row withdrawn", 5)
         if late:  # adv3 codex-a: the phone opens its video channel only at CONNECTED + 3.6 s
             if r.fault == "early-fallback":  # today's daemon behaviour, played by the gate: true at +2 s
                 def early():
@@ -492,6 +505,24 @@ def activation(r, phone, mark, dm, connected, attempt_ms):
         r.wait_for_row(r"^\d+ activation_fallback skipped=not-connected ", dm, FIRST_CHECK_MS / 1000 + 5)
         time.sleep(1.2)
         r.bca_state("state 1 3 7 100 -")
+    if plan in ("hf-withdrawn", "hf-recovers"):
+        withdrawn = max(t for svc, t, *_ in r.bca_states if svc == 1)
+        # after the owned StartBtConnection the daemon must ask again and skip on the withdrawn answer
+        r.wait_for_row(r"^\d+ activation_fallback (?:skipped=not-connected|sent=)", dm, 10)
+        require(not rows(r"^\d+ activation_fallback sent="),
+                "Handsfree withdrawn before video: the daemon sent its fallback without a qualifying answer")
+        if plan == "hf-withdrawn":
+            end = r.wait_for_row(r"^(\d+) activation_timeout btstart=1 handsfree=not-connected pairreq=0\b", dm,
+                                 ACTIVATION_DEADLINE_MS / 1000 + 5)
+            at = int(end[1]) - connected
+            require(not rows(r"^\d+ activation_fallback sent=") and calls() == 0 and
+                    ACTIVATION_DEADLINE_MS <= at <= ACTIVATION_DEADLINE_MS + SLACK_MS and
+                    any(svc == 1 and t >= withdrawn and reply[1] == 6 for svc, t, reply in r.bca_queries),
+                    "Handsfree withdrawn before video: the daemon sent its fallback without a qualifying answer")
+            print(f"ACTIVATION {gateprofile.name()}: Handsfree withdrawn before video -> no fallback, "
+                  f"activation_timeout btstart=1 handsfree=not-connected at CONNECTED+{at} ms", flush=True)
+            return
+        r.bca_state("state 1 3 7 100 -")  # the link comes back on the same attempt: the positive control
     if plan == "never":
         r.wait_for_row(r"^\d+ activation_fallback skipped=not-connected ", dm, FIRST_CHECK_MS / 1000 + 5)
         time.sleep(3)
@@ -541,6 +572,9 @@ def activation(r, phone, mark, dm, connected, attempt_ms):
     if plan in (None, "daemon-pause"):  # the first eligible check sends (btstart already set)
         require(not skips and FIRST_CHECK_MS <= sent_ms <= FIRST_CHECK_MS + SLACK_MS,
                 f"fallback at CONNECTED+{sent_ms} ms (first check +{FIRST_CHECK_MS} ms), skips {skips}")
+    elif plan == "hf-recovers":
+        require(skips and sent_ms < ACTIVATION_DEADLINE_MS,
+                f"Handsfree recovery: sent at CONNECTED+{sent_ms} ms, skips {skips}")
     elif plan == "late-video":  # the daemon waits for btstart (skips allowed), then sends promptly on that edge
         log = "".join((r.rig.tmp / "waa" / f).read_text(errors="replace") for f in ("log.1", "log")
                       if (r.rig.tmp / "waa" / f).is_file())
@@ -609,7 +643,8 @@ def exercise(r, args, product, scenario):
         require(updates == [(r.env["WAA_AP_IP"], "5288")], f"pre-dial receiver updates: {updates}")
         print(f"BEFORE DIAL {scenario} gen={r.state()['gen']} receiver_updates=1", flush=True)
     r.hf_plan = {"E7-late-hf": "late", "E7-no-hf": "never", "E8-late-video": "late-video",
-                 "E9-daemon-pause": "daemon-pause"}.get(scenario)
+                 "E9-daemon-pause": "daemon-pause", "E10-hf-withdrawn": "hf-withdrawn",
+                 "E10-hf-recovers": "hf-recovers"}.get(scenario)
     if r.hf_plan in ("late", "never"):  # BCA's Handsfree row before the attempt: failed (BDS status 104)
         r.bca_state("state 1 6 0 104 -")
     actor = Actor(r)
@@ -765,7 +800,7 @@ def main():
     for name in ("qemu", "proot", "cross"):
         parser.add_argument("--" + name, required=True)
     scenarios = ["E1", "E2", "E3", "E4", "E5a", "E5b", "E5c", "E6-armed", "E6", "E7-late-hf", "E7-no-hf",
-                 "E8-late-video", "E9-daemon-pause"]
+                 "E8-late-video", "E9-daemon-pause", "E10-hf-withdrawn", "E10-hf-recovers"]
     parser.add_argument("--scenarios", nargs="+", choices=scenarios, default=scenarios)
     parser.add_argument("--output", type=Path)
     parser.add_argument("--negative-controls", action="store_true")
@@ -794,7 +829,7 @@ def main():
         report.mkdir(exist_ok=True, parents=True)
         b, shim = blm["build"](args, work)
         # E7 (Handsfree peer late / never usable) exercises the daemon's activation fallback: car profile only
-        chosen = [n for n in args.scenarios if gateprofile.car() or not n.startswith(("E7", "E8", "E9")) or n in sys.argv]
+        chosen = [n for n in args.scenarios if gateprofile.car() or not n.startswith(("E7", "E8", "E9", "E10")) or n in sys.argv]
         cases = [(name, None, None) for name in chosen]
         if args.negative_controls:
             cases = [("E1", "early-offer", "StartRequest without matching arm-ok"),
@@ -805,6 +840,9 @@ def main():
                 # today's daemon order played by the gate: BTPairingResult(true) at +2 s before the late video
                 cases.append(("E8-late-video", "early-fallback",
                               "late video: no video-sink setup in the BLM (activation came before it)"))
+                # adv5 codex-a's mutant: the daemon reuses its last positive Handsfree answer at the stock start
+                cases.append(("E10-hf-withdrawn", "cached-handsfree",
+                              "Handsfree withdrawn before video: the daemon sent its fallback without a qualifying answer"))
         normal = build_product(args, work, None)
         for name, passed in chain.teardown_selftest().items():  # teardown classifier controls
             if args.negative_controls:
@@ -812,7 +850,8 @@ def main():
             require(passed, "teardown classifier control missed: " + name)
         for scenario, fault, expected in cases:
             name = fault or scenario
-            product = build_product(args, work, fault) if fault in ("missing-hold", "wrong-port") else normal
+            product = build_product(args, work, fault) if fault in ("missing-hold", "wrong-port", "cached-handsfree") \
+                else normal
             started = time.monotonic()
             case_shim = shim
             if fault == "shim-silent-activation":

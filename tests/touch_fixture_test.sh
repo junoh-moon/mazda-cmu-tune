@@ -1062,7 +1062,8 @@ this start, offers stopped~this_start; daemon_up 1~$SELF~
 this start running, daemon latched itself~this_start WSTATE=waa_disabled; latch pin-failed; daemon_up 0~$SELF~is on for this start
 this start after SAVE LOGS (exit snapshot), latched~this_start WSTATE=waa_disabled; latch pin-failed; printf 'waa-snapshot-v1 boot=%s\nevent=exit\n[end]\n' "\$BOOT" > "\$WD/volatile.snap"~Wireless Android Auto has stopped. The next start is normal.~last time
 probation, the install start~gs PROB=yes~can.t be turned on yet: AA DR was just installed. Restart the car~
-probation, this start waiting for its confirmation~gs PROB=yes SEL=yes CONF=pending~can.t be turned on yet: AA DR is still checking this start. Wait 2 minutes, then press REFRESH.~
+probation, this start waiting for its confirmation (up 299 s)~gs PROB=yes SEL=yes CONF=pending; echo "299.99 1.00" > "\$F/proc/uptime"~can.t be turned on yet: AA DR is still checking this start. Wait 2 minutes, then press REFRESH.~Restart
+probation, this start still unconfirmed at 300 s: restart~gs PROB=yes SEL=yes CONF=pending; echo "300.00 1.00" > "\$F/proc/uptime"~can.t be turned on yet: AA DR was just installed. Restart the car~still checking
 ROWS
 
 # 40g. cannot tell, cannot be turned on

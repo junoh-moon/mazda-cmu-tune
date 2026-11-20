@@ -1010,12 +1010,15 @@ waa_read() {
        [ "$(waa_field status_schema)" = 1 ]; then W_G=ok; fi
     W_VERIFY=$(waa_field verify); W_PERSIST=$(waa_field persist); W_ARM=$(waa_field waa_arm)
     # the product's probation: wireless waits for the first confirmed start after an install.
-    # W_PROB=wait: this start was selected and only waits for its confirmation (about 90 s);
-    # anything else in probation (the install start itself, an unclear reading) needs a restart.
+    # W_PROB=wait: this start was selected and only waits for its confirmation, which runs once,
+    # 90 s after the start script's guard block (about 2 minutes after power-on). Still pending at
+    # 5 minutes means that one run failed: a restart is the way out, as for anything else in
+    # probation (the install start itself, an unclear reading or uptime).
     W_PROB=no
     if [ "$(waa_field probation)" = yes ] && [ "$(waa_field confirmed_this_boot)" != yes ]; then
         W_PROB=yes
-        [ "$(waa_field selected_this_boot):$(waa_field confirmed_this_boot)" != yes:pending ] || W_PROB=wait
+        if [ "$(waa_field selected_this_boot):$(waa_field confirmed_this_boot)" = yes:pending ] &&
+           [ "$(uptime_s)" -lt 300 ] 2>/dev/null; then W_PROB=wait; fi
     fi
     W_INPUTS=$(waa_field waa_inputs); W_STATE=$(waa_field waa_state); W_THIS=$(waa_field waa_this_boot)
     W_IMU=on; there "$MX5/bt-off" && W_IMU=off

@@ -1357,6 +1357,10 @@ static int listener_alive(const char *ip, unsigned port)
     fclose(f);
     return found;
 }
+/* Only kind, ip, port and the receive window are set: the Wi-Fi/credential fields (bssid, ssid, psk, security,
+ * channel count, channels) must stay zero. The stock receiver's cc_wifi_init logs BSSID, SSID and password at
+ * info level (INF::WIFI::141) once they are set; with a zero channel count it stops earlier at its count check
+ * (ERR::WIFI::78, non-fatal). The BLM gate asserts the request's Wi-Fi block is all zero (`wifi=zero`). */
 static int request_listener(uint8_t *s, const char *ip, unsigned port)
 {
     static waa_update_info info;

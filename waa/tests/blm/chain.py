@@ -535,6 +535,10 @@ def level3(r, ok, levels):
     version_request(peer)  # aap_service started a type-2 session on our socket
     r.wait("blm", rf"Store the connected DeviceInfo: .*Serial={PSEUDO}", 10, mark)
     r.wait("blm", rf"IPC devinfo transport=2 serial={PSEUDO}", 10, mark)
+    # adv6 fable-a: the listener request carries no Wi-Fi/credential fields (the stock receiver would log them)
+    updates = re.findall(r"^IPC update-info .* wifi=(\w+)$", r.text("blm"), re.M)
+    if not updates or set(updates) != {"zero"}:
+        raise r.Fail(f"L3: the listener request's Wi-Fi block is not all zero: {updates}")
     r.wait("blm", r"StartSession: aap_start_session returns 0", 15, mark)
     ok("L3", "a: arm -> aap_update_info listener -> TCP accept -> fake devmgr attach -> BLM StoreDeviceInfo/"
        f"StartSession -> start request at the IPC boundary carries transport 2 -> VersionRequest 1.{gateprofile.HU['minor']}")

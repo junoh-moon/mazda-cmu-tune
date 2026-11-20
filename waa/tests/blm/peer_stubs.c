@@ -271,7 +271,11 @@ static void scan_update_info(const uint8_t *b, size_t n)
         memcpy(&port, b + i + 0x80, 4);
         memcpy(&win, b + i + 0x2b4, 4);
         if (!port || port > 65535 || win != 262144) continue;
-        printf("IPC update-info ip=%.15s port=%u\n", (const char *)b + i, port);
+        /* adv6 fable-a: bssid, ssid, psk, security, channel count and channels (+0x84 .. +0x2b4) must stay
+         * zero: the stock receiver logs BSSID/SSID/password at info level once they are set */
+        int wifi_zero = 1;
+        for (size_t k = 0x84; k < 0x2b4 && wifi_zero; k++) wifi_zero = !b[i + k];
+        printf("IPC update-info ip=%.15s port=%u wifi=%s\n", (const char *)b + i, port, wifi_zero ? "zero" : "set");
         return;
     }
 }

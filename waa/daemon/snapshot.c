@@ -402,13 +402,15 @@ struct words {
     char *(*find)(const char *, const char *);
 };
 #define WORDS(list, find) {list, sizeof list / sizeof *list, find}
-enum { SCREENED = 1, BLUETOOTH = 2 };
+/* Every zone goes through private_text() unless it opts out (adv5 codex-b
+   table note): only the kernel row does, with its own name screen. */
+enum { UNSCREENED = 1, BLUETOOTH = 2 };
 
 /* An allowlist by zone AND content (adv2 opus-a N1, fable-b N2). The zone is
    the second field; a line of no listed zone is dropped. In its zone a line
    goes through, in this order:
      1. drop: one of the zone's drop words              -> dropped
-     2. private_text() (every zone but kernel)          -> dropped
+     2. private_text() (unless UNSCREENED: kernel only)  -> dropped
      3. bluetooth_private() (BLUETOOTH zones)           -> dropped
      4. the zone's own rule, or else its keep words     -> kept if one matches
         (a zone with neither is kept whole)
@@ -422,19 +424,19 @@ static const struct zone {
     int (*rule)(const char *);
 } zones[] = {
     /* not the hub_events spam (~30 B/s on this car); its own name screen */
-    {"kernel[", 1, 0, {0}, {0}, kernel_line},
-    {"hostapd", 1, SCREENED, {0}, {0}, NULL},
-    {"udhcpd", 1, SCREENED, {0}, {0}, NULL},
-    {"AAPVIDEO", 1, SCREENED, {0}, {0}, NULL},
-    {"BLM_TIME[", 3, SCREENED, {0}, WORDS(clock_rows, strstr), NULL},
-    {"BLM_AAPA[", 2, SCREENED, WORDS(aapa_noise, strstr), {0}, NULL},
-    {"MMUI_ANDROIDAUTO[", 2, SCREENED, {0}, {0}, NULL},
-    {"NMS[", 2, SCREENED, {0}, {0}, NULL},
-    {"Generic[", 2, SCREENED, {0}, WORDS(blm_nms, strstr), NULL},
-    {"Std[", 2, SCREENED, {0}, WORDS(aap_modules, strstr), NULL},
-    {"BLUEGO[", 2, SCREENED | BLUETOOTH, {0}, WORDS(bluego_words, strcasestr), NULL},
-    {"BCA[", 2, SCREENED | BLUETOOTH, {0}, {0}, bca_line},
-    {"BDS[", 2, SCREENED | BLUETOOTH, {0}, WORDS(bds_words, strcasestr), NULL},
+    {"kernel[", 1, UNSCREENED, {0}, {0}, kernel_line},
+    {"hostapd", 1, 0, {0}, {0}, NULL},
+    {"udhcpd", 1, 0, {0}, {0}, NULL},
+    {"AAPVIDEO", 1, 0, {0}, {0}, NULL},
+    {"BLM_TIME[", 3, 0, {0}, WORDS(clock_rows, strstr), NULL},
+    {"BLM_AAPA[", 2, 0, WORDS(aapa_noise, strstr), {0}, NULL},
+    {"MMUI_ANDROIDAUTO[", 2, 0, {0}, {0}, NULL},
+    {"NMS[", 2, 0, {0}, {0}, NULL},
+    {"Generic[", 2, 0, {0}, WORDS(blm_nms, strstr), NULL},
+    {"Std[", 2, 0, {0}, WORDS(aap_modules, strstr), NULL},
+    {"BLUEGO[", 2, BLUETOOTH, {0}, WORDS(bluego_words, strcasestr), NULL},
+    {"BCA[", 2, BLUETOOTH, {0}, {0}, bca_line},
+    {"BDS[", 2, BLUETOOTH, {0}, WORDS(bds_words, strcasestr), NULL},
 };
 
 static int has(const char *s, const struct words *w)
@@ -453,7 +455,7 @@ static int oem_line(const char *s)
     for (const struct zone *z = zones; z < zones + sizeof zones / sizeof *zones; z++) {
         if (strncmp(zone + 1, z->tag, strlen(z->tag)))
             continue;
-        if (has(s, &z->drop) || ((z->screens & SCREENED) && private_text(s)))
+        if (has(s, &z->drop) || (!(z->screens & UNSCREENED) && private_text(s)))
             return 0;
         if ((z->screens & BLUETOOTH) && bluetooth_private(s))
             return 0;

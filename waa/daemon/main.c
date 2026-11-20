@@ -16,6 +16,7 @@
 
 enum phase { IDLE, WAIT_AP, WAIT_ARM, WRITE_START, OFFERED };
 enum { QUERY_MS = 5000, SAMPLE_MS = 60000, HOLD_AFTER_MS = 1000, FIRST_BUDGET_MS = WPP_PHONE_FIRST_MSG_TIMEOUT_MS - 1000 };
+enum { HANDSFREE_SIGNAL_MS = 200 };
 /* VM report R1/R3: wired minimum 429 MiB, wireless estimate +4–6 MiB.
    Leave room for stock services before admission and during projection. */
 enum { END_KIB = 100 * 1024, NO_ACCEPT_MS = 68000, CREDENTIAL_ACCEPT_MS = 80000, TCP_CONNECT_MS = 40000 };
@@ -29,7 +30,7 @@ static struct {
     unsigned event_rows, suppressed, signals, lapses;
     int from_signal, writing_hold, start_started, joined, hold_only;
     int btstart_seen;
-    int64_t fallback_due;
+    int64_t fallback_due, signal_query_after;
     unsigned offer_device, dial_id, offer_dial;
     unsigned long long offer_pre_bytes;
     int64_t connected_at, activation_due;
@@ -695,12 +696,12 @@ static const char *handsfree_status(const dbus_int32_t fields[4])
     return (unsigned)fields[2] == d.offer_device ? "qualified" : "other-handle";
 }
 
-/* An event may bring the next check forward as far as the initial gate.
+/* An event may bring the next check forward to its earliest eligible time.
    A zero due time means the stock exchange owns the answer or we already sent. */
-static void activation_edge(void)
+static void activation_edge(int64_t earliest)
 {
     if (d.fallback_due && d.btstart_seen && !strcmp(d.handsfree, "qualified"))
-        d.fallback_due = d.connected_at + 2000;
+        d.fallback_due = earliest;
 }
 
 void activation_handsfree_signal(const dbus_int32_t fields[4])
@@ -710,7 +711,7 @@ void activation_handsfree_signal(const dbus_int32_t fields[4])
     const char *status = handsfree_status(fields);
     if (strcmp(d.handsfree, status)) {
         d.handsfree = status;
-        activation_edge();
+        activation_edge(d.signal_query_after);
     }
 }
 
@@ -751,7 +752,7 @@ static void observe_activation(const struct receiver *s)
         d.connected_at = now;
         d.btstart_seen = 0;
         d.handsfree = "unchecked";
-        d.fallback_due = now + 2000;
+        d.signal_query_after = d.fallback_due = now + 2000;
         d.activation_due = now + 15000;
         note("tcp_accepted source=active starting_to_active_ms=%lld",
              d.starting ? (long long)(now - d.starting) : -1LL);
@@ -777,7 +778,7 @@ static void observe_activation(const struct receiver *s)
     }
     if (s->btstart == 1 && !d.btstart_seen) {
         d.btstart_seen = 1;
-        activation_edge();
+        activation_edge(d.connected_at + 2000);
     }
     if (!d.fallback_due)
         return;
@@ -788,6 +789,7 @@ static void observe_activation(const struct receiver *s)
     if (now < d.fallback_due)
         return;
     dbus_int32_t fields[4] = {-1, -1, -1, -1};
+    d.signal_query_after = now + HANDSFREE_SIGNAL_MS;
     d.handsfree = handsfree_peer(fields);
     bca_handsfree_row(fields, 1, 0);
     /* Even a failed or slow query can overlap a new receiver or a normal

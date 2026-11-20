@@ -24,6 +24,8 @@ cases = [
      "third_tcp_attempt_after_join", "'finish reason=tcp-timeout' unexpectedly found"),
     ("main.c", "d.activation_due = now + 15000", "d.activation_due = now + 22000",
      "activation_fallback", "'finish reason=activation-timeout failures=1' not found"),
+    ("main.c", "HANDSFREE_SIGNAL_MS = 200", "HANDSFREE_SIGNAL_MS = 199",
+     "handsfree_query_interval", "early Handsfree requery"),
 ]
 
 with tempfile.TemporaryDirectory(prefix="waa-clock-controls-") as tmp:

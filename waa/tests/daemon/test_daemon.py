@@ -632,9 +632,45 @@ class Trial(unittest.TestCase):
             self.shim.btstart = 1
             self.shim.save()
         # At +14.069 the regular recheck would be past the +15 s cutoff.
+        if btstart:
+            self.logged("bca service=1 status=3 device=7 result=100 source=signal")
+            self.run_poll_timeouts()  # the deferred check must wake the loop itself
         self.assertTrue(select.select([self.bca.stdout], [], [], 2)[0])
         self.assertEqual(self.bca.stdout.readline().strip(), "pairing 1")
-        self.logged("activation_fallback sent=1 connected_ms=14069")
+        self.logged(f"activation_fallback sent=1 connected_ms={14225 if btstart else 14069}")
+
+    def test_handsfree_query_interval(self):
+        self.use_clock(stepped=True)
+        self.shim.activated = self.shim.pairreq = 0
+        self.start()
+        self.bca_cmd("state 1 6 0 104 -")
+        master, link = self.connect()
+        self.addCleanup(os.close, master)
+        self.happy(link)
+        self.advance(2)
+        self.logged("skipped=not-connected connected_ms=2000")
+
+        self.advance(.400)
+        self.bca_cmd("signal 1 3 7 100 -")
+        self.logged("skipped=not-connected connected_ms=2400")
+        for i in range(1, 6):
+            self.advance(.025)
+            self.bca_cmd("signal 1 3 7 100 -")
+            # A following row from the same sender fences each notification.
+            self.bca_cmd(f"signal 2 3 {i} 100 -")
+            self.logged(f"service=2 status=3 device={i} result=100 source=signal")
+
+        self.advance(.074)
+        self.bca_cmd("handsfree-count")
+        self.assertTrue(select.select([self.bca.stdout], [], [], 2)[0])
+        # One registration sample, one gate query and one immediate edge query.
+        self.assertEqual(self.bca.stdout.readline().strip(), "3", "early Handsfree requery")
+        self.run_poll_timeouts()
+        self.logged("skipped=not-connected connected_ms=2600")
+        self.bca_cmd("handsfree-count")
+        self.assertTrue(select.select([self.bca.stdout], [], [], 2)[0])
+        self.assertEqual(self.bca.stdout.readline().strip(), "4")
+        self.assertNotIn("activation_fallback sent=", self.log())
 
     def test_missing_btstart_times_out(self):
         self.use_clock()
@@ -663,6 +699,30 @@ class Trial(unittest.TestCase):
         self.shim.pairreq = self.shim.activated = 1
         self.shim.save()
         self.logged("projection_activated")
+
+    def test_boot_handsfree_rows_around_service16_dial(self):
+        self.use_clock(stepped=True)
+        self.shim.activated = self.shim.pairreq = 0
+        self.bus()
+        self.bca_cmd("state 1 6 0 104 -")
+        self.bca_barrier()
+        self.start(bus=False)
+        self.logged("bca service=1 status=6 device=0 result=104 source=query")
+        self.logged("reply=listen-ok")
+        master, link = self.connect(device=1)
+        self.addCleanup(os.close, master)
+        self.happy(link)
+        self.advance(2)
+        self.logged("skipped=not-connected connected_ms=2000 service=1 state=6 device=0")
+        self.assertFalse(select.select([self.bca.stdout], [], [], .1)[0])
+
+        self.advance(.250)
+        self.bca_cmd("state 1 3 1 100 -")
+        self.bca_cmd("signal 1 3 1 100 -")
+        self.logged("bca service=1 status=3 device=1 result=100 source=signal")
+        self.assertTrue(select.select([self.bca.stdout], [], [], 2)[0])
+        self.assertEqual(self.bca.stdout.readline().strip(), "pairing 1")
+        self.logged("sent=1 connected_ms=2250 service=1 state=3 device=1 result=100")
 
     def test_pair_request_during_handsfree_query(self):
         self.hmi_options = ["--slow-handsfree"]

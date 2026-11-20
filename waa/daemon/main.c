@@ -314,6 +314,11 @@ static void stop_offers(const char *reason)
     }
 }
 
+static void drop_arm(void)
+{
+    d.owned = d.pending = d.retiring = d.end_pending = 0;
+}
+
 /* ServiceTerm can leave both files live indefinitely. Forget command ownership
    before unwinding so cleanup never writes into a retiring or replacement BLM. */
 static void release_generation(const char *reason, const char *gen)
@@ -324,7 +329,7 @@ static void release_generation(const char *reason, const char *gen)
         snapshot(reason);
     }
     d.shim_exit = reason;
-    d.owned = d.pending = d.retiring = d.end_pending = 0;
+    drop_arm();
 }
 
 static void finish(const char *reason, int failed);
@@ -338,7 +343,7 @@ static int generation_ended(const struct receiver *s)
     else if (*d.shim_gen && strcmp(d.shim_gen, s->gen)) {
         note("shim-restarted old=%s gen=%s", d.shim_gen, s->gen);
         d.shim_gen[0] = 0;
-        d.owned = d.pending = d.retiring = d.end_pending = 0;
+        drop_arm();
         if (d.phase >= WAIT_ARM)
             finish("shim-restarted", 0);
         return 1;
@@ -380,17 +385,17 @@ static void retire_offer(void)
             return;
         }
     }
-    d.owned = d.pending = d.retiring = d.end_pending = 0;
+    drop_arm();
 }
 
 static void finish(const char *reason, int failed)
 {
-    int offered = d.phase == OFFERED;
+    int offered = d.phase == OFFERED, charged = failed && offered && !d.active;
     if (d.active)
         resource_sample("wireless", SAMPLE_END);
     if (offered)
         unlink(d.session);
-    if (failed && offered && !d.active) {
+    if (charged) {
         d.record.failures++;
         snprintf(d.record.reason, sizeof d.record.reason, "%s", reason);
         if (d.record.failures >= FAILURE_LIMIT)
@@ -415,7 +420,7 @@ static void finish(const char *reason, int failed)
             d.next_lapse = wpp_now_ms() + 30000;
         }
     }
-    if (failed && offered && !d.active)
+    if (charged)
         snapshot_first_next(); /* the charged failure itself, whatever its name (adv3 D1) */
     if (offered && strcmp(reason, "probe"))
         snapshot(reason);
@@ -501,13 +506,11 @@ static void hangup(void)
 static void bca_status(const struct bca_event *e, int from_signal)
 {
     int64_t observed = wpp_now_ms();
-    static unsigned last_zero;
     static int refused_zero;
     if (e->status == 3 && !e->device) {
-        if (!refused_zero || last_zero != e->status)
+        if (!refused_zero)
             note("bca_refused reason=zero-device status=%u", e->status);
         refused_zero = 1;
-        last_zero = e->status;
         return;
     }
     refused_zero = 0;
@@ -682,8 +685,6 @@ static void arm(void)
         note("arm_pending device=%u listen_boot=1", d.device);
 }
 
-void bca_handsfree_row(const dbus_int32_t fields[4], int query, int baseline);
-
 /* Profile 1 is the stock LEVEL2 Handsfree service. Check the original
    offer's handle, even when another RFCOMM channel now occupies the PTY. */
 static const char *handsfree_peer(dbus_int32_t fields[4])
@@ -719,9 +720,7 @@ static const char *handsfree_peer(dbus_int32_t fields[4])
     return reason;
 }
 
-int shim_state_btstart(struct receiver *s, int *btstart);
-
-static void observe_activation(const struct receiver *s, int btstart)
+static void observe_activation(const struct receiver *s)
 {
     int64_t now = wpp_now_ms();
     if (!d.connected_at) {
@@ -747,7 +746,7 @@ static void observe_activation(const struct receiver *s, int btstart)
         return;
     }
     if (now >= d.activation_due) {
-        note("activation_timeout btstart=%d handsfree=%s pairreq=%d", btstart, d.handsfree, s->pairreq);
+        note("activation_timeout btstart=%d handsfree=%s pairreq=%d", s->btstart, d.handsfree, s->pairreq);
         fail_handoff("activation-timeout");
         return;
     }
@@ -765,17 +764,17 @@ static void observe_activation(const struct receiver *s, int btstart)
     struct receiver latest;
     now = wpp_now_ms();
     d.fallback_due = now + 1000;
-    if (shim_state_btstart(&latest, &btstart) || strcmp(latest.gen, s->gen) || strcmp(latest.serial, s->serial) ||
+    if (shim_state(&latest) || strcmp(latest.gen, s->gen) || strcmp(latest.serial, s->serial) ||
         latest.ended != s->ended || strcmp(latest.state, "active") || latest.pairreq != 0 ||
         latest.activated != 0 || latest.wired || latest.teardown || latest.retired ||
         latest.overflow || latest.stalled || strcmp(latest.pin, "ok") || stopping ||
         wpp_now_ms() >= d.activation_due)
         return;
     d.handsfree = reason ? reason : "qualified";
-    if (btstart != 1 || reason) {
+    if (latest.btstart != 1 || reason) {
         note("activation_fallback skipped=%s connected_ms=%lld service=%d state=%d device=%d result=%d btstart=%d handsfree=%s",
              reason ? reason : "btstart", (long long)(now - d.connected_at),
-             fields[0], fields[1], fields[2], fields[3], btstart, d.handsfree);
+             fields[0], fields[1], fields[2], fields[3], latest.btstart, d.handsfree);
         return;
     }
     d.fallback_due = 0;
@@ -798,8 +797,7 @@ static void observe_activation(const struct receiver *s, int btstart)
 static void receiver_tick(void)
 {
     struct receiver s;
-    int btstart;
-    if (shim_state_btstart(&s, &btstart)) {
+    if (shim_state(&s)) {
         if (shim_control_gone())
             release_generation("fifo-loss", d.shim_gen);
         else
@@ -865,7 +863,7 @@ static void receiver_tick(void)
         d.owned = 0;
         finish("shim-identity-changed", 1);
     } else if (d.phase == OFFERED && !strcmp(s.state, "active") && !d.active) {
-        observe_activation(&s, btstart);
+        observe_activation(&s);
     }
 }
 
@@ -921,6 +919,13 @@ static int prepare_start(void)
     d.start_left = WPP_HDR_LEN + ((size_t)out[0] << 8) + out[1];
     memcpy(d.prior_rx, d.hu.cnt.rx, sizeof d.prior_rx);
     return 1;
+}
+
+/* The PTY still owes the phone a hold before any offer starts. */
+static int hold_open(void)
+{
+    return d.pty >= 0 && (d.phase <= WRITE_START || d.hold_only) && !d.hu.ap_ready && !d.held &&
+           !d.start_started;
 }
 
 static void write_hold(void)
@@ -1035,7 +1040,7 @@ static void session_tick(int revents, int check_shim)
         d.writing_hold = 0;
         d.connected_status = 1; /* Ignore repeats until BCA reports a disconnect. */
     }
-    if (d.pty >= 0 && (d.phase <= WRITE_START || d.hold_only) && !d.hu.ap_ready && !d.held && !d.start_started &&
+    if (hold_open() &&
         (d.writing_hold || d.record.stopped || d.recovery || d.phase == IDLE || d.blocked ||
          access(d.ready, F_OK) || now - d.seen >= HOLD_AFTER_MS)) {
         write_hold();
@@ -1185,12 +1190,9 @@ static int watch_shim(void)
     return fd;
 }
 
-extern int64_t listen_retry_due;
-
 static void observe_idle_shim(int worker)
 {
     struct receiver s;
-    listen_retry_due = 0; /* Only a still-eligible cooldown can rearm the poll. */
     listen_address(worker && !d.ap_released);
     if (shim_state(&s))
         return;
@@ -1239,10 +1241,6 @@ static void minute_sample(const char *transport, int64_t *next, int64_t *until)
     if (*next < *until)
         *until = *next;
 }
-
-void ap_reap_pending(void);
-int ap_preflight_owner(void);
-int nms_radio_idle(void);
 
 /* After a definite preflight refusal, use only existing health ticks. Bound
    observations to the first eligible minute per dial, even if IPC is slow. */
@@ -1548,8 +1546,7 @@ static int run(void)
             snapshot(d.deferred);
         if (d.deferred[0] && d.next_deferred < until)
             until = d.next_deferred;
-        if (d.pty >= 0 && !d.held && !d.writing_hold && (d.phase <= WRITE_START || d.hold_only) && !d.hu.ap_ready &&
-            !d.start_started && d.seen + HOLD_AFTER_MS < until)
+        if (hold_open() && !d.writing_hold && d.seen + HOLD_AFTER_MS < until)
             until = d.seen + HOLD_AFTER_MS;
         if (!d.held && ((d.phase == WRITE_START && d.hu.ap_ready) ||
                         (d.hold_only && d.pty >= 0)) && d.first_deadline < until)

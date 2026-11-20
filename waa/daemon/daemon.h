@@ -21,7 +21,7 @@ struct record {
 struct receiver {
     unsigned long seq, cmd_seq, ended;
     char gen[64], state[16], pin[16], serial[64], last_end[64], detail[16], reply[80];
-    int aap_session, activated, pairreq; /* -1 with shim contract v3.3 */
+    int aap_session, activated, pairreq, btstart; /* -1 when the shim omits them */
     int wired, teardown, ready, retired, overflow, stalled;
     char cleanup[16], why[64];
 };
@@ -57,6 +57,7 @@ void listen_observe(const struct receiver *s, int admit);
 int listen_pending(const char *gen);
 int listen_finish(void);
 int listen_confirmed(const char *gen);
+extern int64_t listen_retry_due;
 int shim_state(struct receiver *s);
 int shim_control_gone(void);
 int shim_command(const char *cmd);
@@ -74,6 +75,8 @@ int bca_message(DBusMessage *m, const char *owner, struct bca_event *e);
 int bca_query(DBusConnection *c, const char *owner, struct bca_event *e);
 int bca_owner(DBusConnection *c, char owner[256]);
 void bca_subscribe(DBusConnection *c);
+void bca_handsfree_row(const dbus_int32_t v[4], int query, int baseline);
+int nms_radio_idle(void);
 
 int ap_start(void);
 int ap_status(char ip[16], char mac[18], unsigned *freq);
@@ -82,5 +85,7 @@ int ap_release_journal(void);
 int ap_worker_alive(void);
 void ap_logs(void);
 int ap_log_fd(void);
+void ap_reap_pending(void);
+int ap_preflight_owner(void);
 int ap_guard(int argc, char **argv);
 #endif

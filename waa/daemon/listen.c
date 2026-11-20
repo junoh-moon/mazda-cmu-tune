@@ -160,6 +160,7 @@ void address_changed(int *fd)
 
 void listen_address(int worker)
 {
+    listen_retry_due = 0; /* Only a still-eligible cooldown can rearm the poll. */
     int present = worker && has_address();
     if (present != address) {
         address = present;

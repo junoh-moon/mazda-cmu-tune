@@ -17,10 +17,61 @@
 
 #ifdef TEST_PRELOAD
 #include <dlfcn.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <sys/mman.h>
+#include <time.h>
+
+/* Two aligned 32-bit words also work on the ARMv7 guest. Apply requests only
+   on return from the coordinator's five-descriptor poll. Acknowledge on its
+   next poll, after that pass has processed timers, I/O and helper results. */
+static volatile unsigned *clock_words;
+static unsigned offset_ms;
+static pid_t coordinator;
+
+int poll(struct pollfd *fds, nfds_t count, int timeout)
+{
+    static int (*real_poll)(struct pollfd *, nfds_t, int);
+    if (!real_poll)
+        real_poll = dlsym(RTLD_NEXT, "poll");
+    int main_loop = clock_words && count == 5 && getpid() == coordinator;
+    if (main_loop)
+        clock_words[1] = offset_ms;
+    int rc = real_poll(fds, count, timeout);
+    if (main_loop)
+        offset_ms = clock_words[0];
+    return rc;
+}
+
+int clock_gettime(clockid_t id, struct timespec *ts)
+{
+    static int (*real_clock)(clockid_t, struct timespec *);
+    if (!real_clock)
+        real_clock = dlsym(RTLD_NEXT, "clock_gettime");
+    int rc = real_clock(id, ts);
+    if (!rc && offset_ms && id == CLOCK_MONOTONIC) {
+        long ns = ts->tv_nsec + (long)(offset_ms % 1000) * 1000000;
+        ts->tv_sec += offset_ms / 1000 + ns / 1000000000;
+        ts->tv_nsec = ns % 1000000000;
+    }
+    return rc;
+}
 /* Limit the substitutions to this product guard process. Its AP status
    subprocesses should inherit their normal host or guest loader settings. */
 __attribute__((constructor)) static void private_fixture(void)
 {
+    const char *clock = getenv("WAA_TEST_CLOCK");
+    if (clock) {
+        int fd = open(clock, O_RDWR);
+        if (fd < 0)
+            abort();
+        clock_words = mmap(NULL, 2 * sizeof(unsigned), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+        if (clock_words == MAP_FAILED)
+            abort();
+        close(fd);
+        coordinator = getpid();
+        unsetenv("WAA_TEST_CLOCK");
+    }
     unsetenv("LD_PRELOAD");
 }
 #define __wrap_socket socket

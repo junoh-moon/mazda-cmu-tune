@@ -454,7 +454,7 @@ static int oem_line(const char *s)
     /* Decide the zone before any content check (most of a segment is other
        zones; this keeps the scan cheap). The set holds every tag's first letter. */
     const char *zone = strchr(s, ' ');
-    if (!zone || !strchr(" hukBASMNG", zone[1]))
+    if (!zone || !strchr("hukBASMNG", zone[1]))
         return 0;
     for (const struct zone *z = zones; z < zones + sizeof zones / sizeof *zones; z++) {
         if (strncmp(zone + 1, z->tag, strlen(z->tag)))
@@ -703,26 +703,29 @@ void keep_oem_archives(const char *why)
             reason = "write";
         ssize_t n = 0;
         while (out >= 0 && (n = read(in, chunk, CHUNK)) > 0 && write(out, chunk, (size_t)n) == n) {}
-        if (out >= 0 && n)
-            reason = "write";
-        else if (out >= 0 && (stat(path, &after) || after.st_size != before.st_size ||
-                              after.st_mtime != before.st_mtime))
-            reason = "changed";
-        else if (out >= 0 && (fstat(out, &copy) || copy.st_size != before.st_size))
-            reason = "write";
+        if (out >= 0) {
+            if (n)
+                reason = "write";
+            else if (stat(path, &after) || after.st_size != before.st_size || after.st_mtime != before.st_mtime)
+                reason = "changed";
+            else if (fstat(out, &copy) || copy.st_size != before.st_size)
+                reason = "write";
+        }
         if (in >= 0)
             close(in);
-        if (out >= 0 && close(out) && !reason)
-            reason = "write";
-        if (out >= 0 && !reason && rename(part, dest))
-            reason = "write";
-        if (out >= 0 && reason)
-            unlink(part); /* a partial or moving copy is not evidence */
-        if (!reason)
-            bytes += (unsigned long long)before.st_size;
+        if (out >= 0) {
+            if (close(out) && !reason)
+                reason = "write";
+            if (!reason && rename(part, dest))
+                reason = "write";
+            if (reason)
+                unlink(part); /* a partial or moving copy is not evidence */
+        }
         char size[24];
-        if (!reason)
+        if (!reason) {
+            bytes += (unsigned long long)before.st_size;
             snprintf(size, sizeof size, "%lld", (long long)before.st_size);
+        }
         char *list = reason ? skipped : kept;
         size_t *at = reason ? &sk : &kn;
         if (*at < sizeof kept - 96)

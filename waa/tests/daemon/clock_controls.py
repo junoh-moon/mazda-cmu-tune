@@ -28,8 +28,7 @@ cases = [
      "handsfree_query_interval", "early Handsfree requery"),
 ]
 
-with tempfile.TemporaryDirectory(prefix="waa-clock-controls-") as tmp:
-    build = Path(tmp)
+def check_mutations(cases, build):
     sources = sorted({src for src, *_ in cases})
     for src in sources:
         code = (waa / "daemon" / src).read_text()
@@ -40,7 +39,7 @@ with tempfile.TemporaryDirectory(prefix="waa-clock-controls-") as tmp:
         (build / src).write_text(code)
     originals = " ".join("daemon/" + src for src in sources)
     copies = " ".join(str(build / src) for src in sources)
-    subprocess.run(["make", "-C", str(waa), "BUILD=" + tmp,
+    subprocess.run(["make", "-C", str(waa), "BUILD=" + str(build),
                     f"DAEMON_SRC=$(filter-out {originals},$(wildcard daemon/*.c)) " +
                     copies + " shim/sha256.c $(CORE) wpp/wpp_pty.c",
                     "DAEMON_FLAGS+=-Idaemon -Iwpp -Os -std=c99 -Wall -Wextra -Werror",
@@ -52,3 +51,9 @@ with tempfile.TemporaryDirectory(prefix="waa-clock-controls-") as tmp:
         if result.returncode != 1 or "FAILED (failures=1)" not in result.stderr or evidence not in result.stderr:
             sys.exit(f"{test} missed its mutation or failed unexpectedly\n{result.stderr}")
         print(f"CAUGHT {test}", flush=True)
+
+# Keep the shipping cutoff and spacing for the one-per-attempt control.
+with tempfile.TemporaryDirectory(prefix="waa-clock-controls-") as tmp:
+    check_mutations(cases, Path(tmp))
+    check_mutations([("main.c", "d.cutoff_query_used = 1;", "d.cutoff_query_used = 0;",
+                      "handsfree_signal_at_cutoff_only_once", "extra pre-cutoff query")], Path(tmp))

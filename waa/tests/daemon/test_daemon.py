@@ -672,6 +672,65 @@ class Trial(unittest.TestCase):
         self.assertEqual(self.bca.stdout.readline().strip(), "4")
         self.assertNotIn("activation_fallback sent=", self.log())
 
+    def negative_handsfree_queries(self, intervals):
+        self.use_clock(stepped=True)
+        self.shim.activated = self.shim.pairreq = 0
+        self.start()
+        self.bca_cmd("state 1 6 0 104 -")
+        master, link = self.connect()
+        self.addCleanup(os.close, master)
+        self.happy(link)
+        for interval in intervals:
+            self.advance(interval)
+            self.logged(f"skipped=not-connected connected_ms={self.offset} ")
+
+    def test_handsfree_signal_crosses_cutoff(self):
+        # The twelve ordinary rechecks each run 67 ms late. The last negative
+        # is at +14.804 s, so normal signal spacing would run out at +15.004 s.
+        self.negative_handsfree_queries([2] + [1.067] * 12)
+        self.advance(.001)
+        self.bca_cmd("state 1 3 7 100 -")
+        self.bca_cmd("signal 1 3 7 100 -")
+        self.assertTrue(select.select([self.bca.stdout], [], [], 2)[0], "missed pre-cutoff result")
+        self.assertEqual(self.bca.stdout.readline().strip(), "pairing 1")
+        self.logged("activation_fallback sent=1 connected_ms=14805 ")
+        self.shim.activated = 1
+        self.shim.save()
+        self.logged("projection_activated connected_ms=14805")
+        self.advance(.195)
+        self.assertEqual(self.log().count("activation_fallback sent="), 1)
+
+    def test_handsfree_signal_at_cutoff_only_once(self):
+        self.negative_handsfree_queries([2, 12.800])
+        self.advance(.001)
+        self.bca_cmd("signal 1 3 7 100 -")  # BCA's actual reply still contradicts the signal
+        self.logged("skipped=not-connected connected_ms=14801 ")
+        self.advance(.001)
+        self.bca_cmd("signal 1 3 7 100 -")
+        self.bca_cmd("signal 2 3 9 100 -")
+        self.logged("service=2 status=3 device=9 result=100 source=signal")
+        self.advance(.197)  # dispatch the second edge with time left to query
+        self.advance(.001)
+        self.logged("finish reason=activation-timeout failures=1")
+        self.bca_cmd("handsfree-count")
+        self.assertTrue(select.select([self.bca.stdout], [], [], 2)[0])
+        # Registration, two ordinary queries, one exception.
+        self.assertEqual(self.bca.stdout.readline().strip(), "4", "extra pre-cutoff query")
+        self.assertNotIn("activation_fallback sent=", self.log())
+
+    def test_handsfree_spacing_just_inside_cutoff(self):
+        self.negative_handsfree_queries([2, 12.799])
+        self.advance(.002)
+        self.bca_cmd("state 1 3 7 100 -")
+        self.bca_cmd("signal 1 3 7 100 -")
+        self.logged("service=1 status=3 device=7 result=100 source=signal")
+        self.advance(.197)
+        self.assertFalse(select.select([self.bca.stdout], [], [], .1)[0], "early pre-cutoff result")
+        self.advance(.001)
+        self.assertTrue(select.select([self.bca.stdout], [], [], 2)[0])
+        self.assertEqual(self.bca.stdout.readline().strip(), "pairing 1")
+        self.logged("activation_fallback sent=1 connected_ms=14999 ")
+
     def test_missing_btstart_times_out(self):
         self.use_clock()
         self.shim.activated = self.shim.pairreq = self.shim.btstart = 0
@@ -1712,12 +1771,15 @@ class Trial(unittest.TestCase):
         (self.root / "lib.sh").symlink_to(script.with_name("lib.sh"))
         self.env["WAA_AP"] = str(wrapper)
 
-    def test_daemon_loss_releases_real_ap(self):
+    def adopt_daemon_children(self):
         libc = ctypes.CDLL(None, use_errno=True)
         prior = ctypes.c_int()
         self.assertEqual(libc.prctl(37, ctypes.byref(prior), 0, 0, 0), 0)
         self.assertEqual(libc.prctl(36, 1, 0, 0, 0), 0)
         self.addCleanup(libc.prctl, 36, prior.value, 0, 0, 0)
+
+    def test_daemon_loss_releases_real_ap(self):
+        self.adopt_daemon_children()
         self.prepare_guard()
         (self.root / "guard-error").unlink()
         self.start(bus=False, ready=False)
@@ -1735,6 +1797,80 @@ class Trial(unittest.TestCase):
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                            timeout=30, check=True)
             wait_for(lambda: os.waitpid(supervisor, os.WNOHANG)[0] == supervisor, 5)
+
+    def check_guard_during_ap_stop(self, trigger, kill=False):
+        self.prepare_guard()
+        (self.root / "guard-error").unlink()
+        archive = self.root / "log_0001.tar.gz"
+        archive.write_bytes(b"before shutdown")
+        keep = self.root / "incident"
+        keep.mkdir(mode=0o700)
+        self.env.update(WAA_OEM_LOG=str(self.root / "log"), WAA_OEM_KEEP=str(keep))
+        if kill:
+            self.adopt_daemon_children()
+            # Inject the death inside the real down command after it found the
+            # occupied session lock. No race against the guard's 300 ms wait.
+            script = Path(self.env["WAA_AP"])
+            stop = 'touch "$s/stop" || die'
+            source = script.read_text()
+            self.assertEqual(source.count(stop), 1)
+            inject = ('echo "$PPID" > "$s/cleanup.pid"\n'
+                      '        kill -KILL "$(cat "$s/victim.pid")"\n        ')
+            script.write_text(source.replace(stop, inject + stop))
+        self.start(bus=False, ready=False)
+        self.logged("stations=0 change=baseline", 25)
+        self.logged("sample=ap-ready", 10)
+        supervisor = int((self.ap / "ready").read_text().split()[1])
+        self.assertFalse(list(keep.iterdir()))
+        if kill:
+            (self.ap / "victim.pid").write_text(str(self.daemon.pid))
+        if trigger == "ready-loss":
+            (self.ap / "ready").unlink()
+            self.shim.save()
+        elif trigger == "pin-failed":
+            self.shim.pin = "failed"
+            self.shim.save()
+        else:
+            (self.state / "daemon.stop").touch()
+
+        if kill:
+            self.assertEqual(self.daemon.wait(20), -signal.SIGKILL)
+            cleanup = int((self.ap / "cleanup.pid").read_text())
+            for child in (supervisor, cleanup):
+                wait_for(lambda: os.waitpid(child, os.WNOHANG)[0] == child, 30)
+        elif trigger == "save":
+            self.assertEqual(self.daemon.wait(30), 0)
+            self.logged("exit reason=stop-marker")
+        else:
+            self.logged("ap-unavailable offers=suspended")
+            wait_for(lambda: not (self.ap / "request").exists(), 30)
+            self.assertIsNone(self.daemon.poll())
+            self.stop_daemon()
+
+        self.assertFalse((self.ap / "request").exists())
+        self.assertFalse((self.root / "address").exists())
+        self.assertFalse((self.root / "rules").read_text().strip())
+        self.assertEqual(self.log().count("oem_archives why=first-failure "), int(trigger == "pin-failed"))
+        self.assertEqual((self.state / "daemon.died").exists(), kill)
+        self.assertEqual(self.log().count("oem_archives why=daemon-gone "), int(kill))
+        if trigger == "pin-failed":
+            self.assertIn(f"why=first-failure kept={archive.name}:", self.log())
+            if kill:
+                self.assertIn(f"why=daemon-gone kept=none skipped={archive.name}:kept-earlier", self.log())
+        if kill or trigger == "pin-failed":
+            self.assertEqual((keep / archive.name).read_bytes(), archive.read_bytes())
+
+    def test_death_during_ap_stop_empty_incident(self):
+        self.check_guard_during_ap_stop("ready-loss", kill=True)
+
+    def test_death_during_ap_stop_after_first_failure(self):
+        self.check_guard_during_ap_stop("pin-failed", kill=True)
+
+    def test_guard_orderly_ap_stop(self):
+        self.check_guard_during_ap_stop("pin-failed")
+
+    def test_guard_save_logs_stop(self):
+        self.check_guard_during_ap_stop("save")
 
     def test_stock_radio_owner_releases_held_dial(self):
         self.use_clock()

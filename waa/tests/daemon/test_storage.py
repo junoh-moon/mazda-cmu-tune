@@ -420,6 +420,8 @@ class Storage(unittest.TestCase):
             "00:40:00.020 BLUEGO[1494] Info (bgmgr.c:3 bgmgr_Worker) Link key not valid or pairing not allowed, consider repairing!",
             "00:40:00.030 BLUEGO[1494] Info (a2dp.c:4 A2dpStream) Stream Security set",
             "00:40:00.040 Std[] Info (: ) ERR::SSL::40::certificate is not yet valid",
+            # adv6 fable-a: the stock pairing PIN line (kept before by "Authenticat").
+            "00:40:00.045 BDS[1494] Info (bds_device.c:7 deviceCommandAuthenticate) PIN: 482913",
             "00:40:00.050 Std[] Info (: ) INF::OSAL_SOCKET::91::Socket Send is Success. iSendBytes = 1400",
             "00:40:00.060 Std[] Info (: ) INF::WIFI::78::Initializing wifi projection endpoint with BSSID=x, SSID=y, PWD=z, security type=8",
             "00:40:00.600 BCA[2210] Info (bca_state_machine.c:701 bcaEventQueueThread) Posting Event:(7)-"

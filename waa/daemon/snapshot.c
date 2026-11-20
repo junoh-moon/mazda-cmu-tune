@@ -309,7 +309,8 @@ static int private_text(const char *s)
     static const char *const never[] = {"ATPRINT", "AT+", "+CLCC", "+CLIP", "+CNUM", "+CCWA", "+COPS",
                                         "+BINP", "scan", "ssid", "name:", "name=", "name :",
                                         "linkKey", "passkey", "pin code", "DeviceName", "Device Name",
-                                        "EntryLogInfo", "devmgrID", "Mark prev linkkey"};
+                                        "EntryLogInfo", "devmgrID", "Mark prev linkkey",
+                                        "PIN: " /* bds deviceCommandAuthenticate, pairing (adv6 fable-a) */};
     return FIRST(s, never, strcasestr) != NULL;
 }
 

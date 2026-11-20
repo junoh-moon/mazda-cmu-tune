@@ -21,6 +21,8 @@ from test_guard_bt import ARG, with_bds, XML as BT_XML  # noqa: E402
 
 HERE, BASE, TOKEN = test_guard.HERE, test_guard.BASE, test_guard.TOKEN
 BOOTS = test_guard_persistent.BOOTS
+# The Linux boot of the installation (menu 1), before BOOTS[0].
+INSTALL_BOOT = '0fffffff-1234-4234-8234-0123456789ab'
 WAA_TOKEN = '/data_persist/mx5-aa-dr/waa/libwaa-jciaapa.so'
 WAA_XML = '/data_persist/mx5-aa-dr/waa/BdsConfiguration.xml'
 PAYLOAD = [('libwaa-jciaapa.so', b'author-fixture shim, not an ELF'), ('waa-daemon', b'author-fixture daemon'),
@@ -136,7 +138,42 @@ class Waa(test_guard_persistent.Fixture):
         self.wstate = self.root / 'data_persist/waa'
         self.wstate.mkdir(mode=0o700)
         self.wstate.chmod(0o700)
+        self.past_probation()
+
+    def past_probation(self):
+        """Menu 1 in an earlier Linux boot; boot 0 is the product's first boot
+        after it, selected and confirmed (the autostart block's `confirm`
+        90 s later) like on the car. waa-arm refuses until then (adv3 fix A1)."""
+        self.put('proc/sys/kernel/random/boot_id', (INSTALL_BOOT + '\n').encode())
         self.enable()
+        self.boot(0)
+        r = self.select()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.sm_process(r.stdout.strip())
+        c = self.call('confirm')
+        self.assertEqual(c.returncode, 0, c.stderr)
+        self.assertEqual((self.state()['probation'], self.state()['confirmed_boot']), ('yes', BOOTS[0]))
+        shutil.rmtree(self.root / 'proc/266')
+
+    def confirmed_boot(self, n):
+        """Boot n selects and is confirmed 90 s later; probation ends for it."""
+        self.boot(n)
+        r = self.select()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.sm_process(r.stdout.strip())
+        c = self.call('confirm')
+        self.assertEqual(c.returncode, 0, c.stderr)
+        shutil.rmtree(self.root / 'proc/266')
+        return r
+
+    def tree(self):
+        """Every entry under the fixture root: type, mode and content."""
+        out = {}
+        for p in sorted(self.root.rglob('*')):
+            st = p.lstat()
+            out[str(p.relative_to(self.root))] = (st.st_mode, os.readlink(p) if p.is_symlink() else
+                                                  p.read_bytes() if p.is_file() else None)
+        return out
 
     def install_waa(self):
         for d in ('waa', 'waa/ap'):
@@ -495,9 +532,11 @@ class Waa(test_guard_persistent.Fixture):
         for p, text in (('normal.trial', self.canonical), ('wcp.trial', self.wcp_canonical)):
             self.put(BASE + '/guard/' + p, text.encode())
         bt_off.unlink()
-        self.enable()
+        self.enable()                       # menu 1 again: probation again (adv3 fix A1)
+        self.waa_arm('probation')
+        self.confirmed_boot(n + 1)
         self.waa_arm()
-        self.expect_wireless(n + 1)
+        self.expect_wireless(n + 2)
         self.assertIn('use=no\nreason=not_installed\n', self.g('bt-last').read_text())
 
     def test_imu_off_needs_positive_evidence(self):
@@ -998,21 +1037,54 @@ class Waa(test_guard_persistent.Fixture):
         self.assertEqual(r.returncode, 3)
         self.assertIn('unable to confirm durable rollback', r.stderr)
         self.assertFalse(self.g('waa-arm').exists())
+        # Boot 0 was confirmed (past probation): two failed resets trip the product.
         self.staged(1)
         self.reset_during('boot1')
-        self.product_boot(2, expect=False)
-        self.waa_arm('product:tripped:probation')
+        self.staged(2)
+        self.reset_during('boot2')
+        self.product_boot(3, expect=False)
+        self.waa_arm('product:tripped:reset_reports')
         for args in (('enable',), ('check',), ('verify',), ('status',), ('confirm',), ('waa-check',), ('waa-cancel',)):
             self.call(*args)
             self.assertFalse(self.g('waa-arm').exists(), args)
 
-    def test_existing_rules_still_apply_to_the_wireless_boot(self):
+    def test_reset_in_the_wireless_boot_latches_the_wireless_fence(self):
+        """adv3 fix A2: the wireless candidate is the product plus wireless, so a
+        reset there belongs to the new part: the wireless fence, not the
+        product's counters. The next ordinary boot still counts by the old rules."""
         self.waa_arm()
         self.expect_wireless(1)
+        before = self.state()
         self.reset_during('wireless boot')
-        self.product_boot(2, expect=False)
-        self.assertEqual(self.state()['tripped'], 'probation')
+        r, text = self.staged(2)
+        self.assertEqual(text, self.canonical)
+        after = self.state()
+        self.assertEqual((after['tripped'], after['previous'], after['fail_count']),
+                         ('no', 'failed_wireless', before['fail_count']))
+        self.assertEqual(after['recent'].count('R'), before['recent'].count('R'))
+        self.assertEqual((self.wstate / 'disable-next-start').read_text(),
+                         'reason=reset-in-wireless-boot boot=%s\n' % BOOTS[1])
         self.assertFalse(self.g('bt-fail').exists())
+        self.waa_arm('waa_disabled')
+        self.reset_during('ordinary boot')
+        self.staged(3)
+        self.assertEqual((self.state()['previous'], self.state()['fail_count']), ('failed_reset', '1'))
+
+    def test_arming_in_probation_writes_nothing(self):
+        """adv3 fix A1: refused like every other pre-claim refusal: no
+        authorization, no receipt, no changed file, whatever stdout does."""
+        self.boot(1)
+        self.enable()                       # menu 1 (again): probation, nothing confirmed
+        before = self.tree()
+        self.waa_arm('probation', new=False)
+        self.waa_arm('probation')
+        self.assertEqual(self.tree(), before)
+        with open('/dev/full', 'w') as devfull:
+            r = subprocess.run(self.command + ['waa-arm', 'new'], env=self.env, stdout=devfull,
+                               stderr=subprocess.PIPE, text=True)
+        self.assertEqual(r.returncode, 2, r.stderr)
+        self.assertEqual(self.tree(), before)
+        self.assertEqual(self.status()['waa_arm'], 'consumed' if self.g('waa-consumed').exists() else 'absent')
 
     def test_stale_temporaries_of_the_new_records_are_removed(self):
         for name in ('.waa-arm.123', '.waa-last.4567'):

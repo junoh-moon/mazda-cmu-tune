@@ -94,5 +94,20 @@ kind=$(MX5DR_FIXTURE_ROOT=$G MX5DR_FIXTURE_GUARD=/proc/self/mem sh -c '. "$1/com
     waa_guard_kind; rc=0; waa_disarm > /dev/null 2>&1 || rc=$?; echo "$waa_kind $rc"' sh "$SRC" 2>/dev/null)
 check 'guard: read error after open is unknown, the request kept' '[ "$kind" = "unknown 1" ] && [ -e "$G/data_persist/mx5-aa-dr/guard/waa-arm" ]'
 
+# 7. a latch of an earlier start is judged after the product-level reasons (round 6, opus-a F1): the
+# screen names the real blocker instead of promising "then it can be turned on"
+: > "$MX5/installed.txt"; : > "$MX5/bt-off"; : > "$USB/waa_arm.sh"; rm -f "$WG/waa-last" "$WAA_DIR/volatile.snap"
+printf 'mx5dr-waa-prepare-v1\nprepared=yes\nreason=ok\n' > "$WG/waa-prepare"
+echo 'reason=reset-in-wireless-boot boot=x' > "$WAA_DIR/disable-next-start"
+latched() {   # $1 = verify; the guard's view of an off start with the wireless stop marker
+    printf '#!/bin/sh\nprintf "status_schema=1\\nverify=%s\\npersist=enabled\\nprobation=no\\nconfirmed_this_boot=yes\\nselected_this_boot=yes\\nwaa_arm=consumed\\nwaa_inputs=ok\\nwaa_state=waa_disabled\\nwaa_this_boot=none\\n"\n' "$1" > "$WG/mx5dr-guard"
+    chmod +x "$WG/mx5dr-guard"; waa_read ok; waa_status_text; }
+latched ok
+check 'latch, product ok: the reset text with its promise' 'case "$W_TEXT" in *"then it can be turned on."*) true;; *) false;; esac'
+latched bad
+check 'latch, AA DR not running: that blocker, no promise' 'case "$W_TEXT" in *"AA DR is not running."*) true;; *) false;; esac'
+rm -f "$USB/waa_arm.sh"; latched ok
+check 'latch, a stick without the wireless parts: that blocker, no promise' 'case "$W_TEXT" in *"this USB stick has no"*) true;; *) false;; esac'
+
 echo "$pass passed, $failn failed"
 [ "$failn" = 0 ]

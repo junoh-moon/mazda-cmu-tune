@@ -1081,9 +1081,9 @@ waa_read() {
         case "$W_STATE" in ok|daemon_stop|waa_bt_fail|waa_disabled|state_missing|daemon_lock_held) ;; *) WR=${WR:-state_unreadable};; esac
     fi
     if [ -n "$WR" ]; then WS=unknown
-    # a latch written in this wireless start is this start's own stop (above), not "last time"
-    elif [ "$W_THIS" != yes:ok ] && { [ "$W_STATE" = waa_bt_fail ] || [ "$W_STATE" = waa_disabled ]; }; then WS=blocked
-    elif [ "$WN" = wireless ]; then WS=requested
+    elif [ "$WN" = wireless ]; then
+        WS=requested   # with a latch of an earlier start it cannot start: "cannot start now"
+        [ "$W_THIS" = yes:ok ] || case "$W_STATE" in waa_bt_fail|waa_disabled) WS=blocked;; esac
     else
         case "$WT" in normal|refused)
             WS=unavailable
@@ -1096,6 +1096,10 @@ waa_read() {
             if [ -z "$WR" ]; then
                 if [ "$W_VERIFY" != ok ] || [ "$W_PERSIST" != enabled ]; then WR=aadr
                 elif [ "$W_INPUTS" != ok ]; then WR=files
+                # a latch of an earlier start, judged after the product-level reasons above so its
+                # text never promises what one of them would refuse (a latch written in this
+                # wireless start is this start's own stop, WS=this)
+                elif [ "$W_STATE" = waa_bt_fail ] || [ "$W_STATE" = waa_disabled ]; then WS=blocked
                 elif [ "$W_PROB" = yes ]; then WR=probation
                 elif [ "$W_PROB" = wait ]; then WR=probation_wait
                 elif [ "$W_STATE" = state_missing ]; then WR=reinstall

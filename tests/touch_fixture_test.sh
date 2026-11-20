@@ -1061,6 +1061,13 @@ this start running~this_start; daemon_up 0~Wireless Android Auto is on for this 
 this start, offers stopped~this_start; daemon_up 1~$SELF~
 this start running, daemon latched itself~this_start WSTATE=waa_disabled; latch pin-failed; daemon_up 0~$SELF~is on for this start
 this start after SAVE LOGS (exit snapshot), latched~this_start WSTATE=waa_disabled; latch pin-failed; printf 'waa-snapshot-v1 boot=%s\nevent=exit\n[end]\n' "\$BOOT" > "\$WD/volatile.snap"~Wireless Android Auto has stopped. The next start is normal.~last time
+reset latch, AA DR not running (round 6 F1)~gs WSTATE=waa_disabled VERIFY=bad; latch reset-in-wireless-boot~${NO}AA DR is not running. Fix it with MORE, TOOLS, REINSTALL.~can be turned on
+reset latch, car files changed~gs WSTATE=waa_disabled INPUTS=bad; latch reset-in-wireless-boot~${NO}car files changed. Use MORE, TOOLS, REINSTALL.~can be turned on
+reset latch, the product's Bluetooth fence~gs WSTATE=waa_disabled; latch reset-in-wireless-boot; : > "\$G/bt-fail"~$NO$BT~can be turned on
+reset latch, not enough space~gs WSTATE=waa_disabled; latch reset-in-wireless-boot; prepared no no_space~${NO}not enough space on the CMU.~can be turned on
+reset latch, not prepared~gs WSTATE=waa_disabled; latch reset-in-wireless-boot; prepared no other~${NO}it is not prepared. Use MORE, TOOLS, REINSTALL.~can be turned on
+setup latch, AA DR not running~gs WSTATE=waa_disabled VERIFY=bad; latch pin-failed~${NO}AA DR is not running.~setup check
+the daemon's bt-fail, AA DR not running~gs WSTATE=waa_bt_fail VERIFY=bad~${NO}AA DR is not running.~Bluetooth
 probation, the install start~gs PROB=yes~can.t be turned on yet: AA DR was just installed. Restart the car~
 probation, this start waiting for its confirmation (up 299 s)~gs PROB=yes SEL=yes CONF=pending; echo "299.99 1.00" > "\$F/proc/uptime"~can.t be turned on yet: AA DR is still checking this start. Wait 2 minutes, then press REFRESH.~Restart
 probation, this start still unconfirmed at 300 s: restart~gs PROB=yes SEL=yes CONF=pending; echo "300.00 1.00" > "\$F/proc/uptime"~can.t be turned on yet: AA DR was just installed. Restart the car~still checking

@@ -238,9 +238,9 @@ class Trial(unittest.TestCase):
         self.hmi_options = []
         self.daemon = None
 
-    def use_clock(self):
+    def use_clock(self, stepped=False):
         self.clock = self.root / "clock"
-        self.clock.write_bytes(struct.pack("=II", 0, 0))
+        self.clock.write_bytes(struct.pack("=III", 0, 0, int(stepped)))
         self.env["WAA_TEST_CLOCK"] = str(self.clock)
         self.offset = 0
 
@@ -251,7 +251,13 @@ class Trial(unittest.TestCase):
         wake = self.shim.path / ".clock"
         wake.touch()
         wake.replace(self.shim.path / "clock")
-        wait_for(lambda: struct.unpack("=II", self.clock.read_bytes())[1] == self.offset)
+        wait_for(lambda: struct.unpack("=III", self.clock.read_bytes())[1] == self.offset)
+
+    def run_poll_timeouts(self):
+        # Release the stepped clock without waking the daemon or publishing state.
+        with self.clock.open("r+b") as f:
+            f.seek(8)
+            f.write(struct.pack("=I", 2))
 
     def memory(self, kib):
         (self.proc.parent / "meminfo").write_text(
@@ -411,7 +417,7 @@ class Trial(unittest.TestCase):
         self.logged("bca service=0 status=6 device=0 result=0 source=query", 1)
 
     def test_listener_worker_busy_recovers_on_held_dial(self):
-        self.use_clock()
+        self.use_clock(stepped=True)
         self.shim.listen_refusal = "worker-busy"
         self.start()
         self.logged("reply=listen-refused:worker-busy")
@@ -419,13 +425,18 @@ class Trial(unittest.TestCase):
         self.addCleanup(os.close, m)
         self.expect_hold(link)
         # Keep the early retry checks as well as the beyond-window case.
+        state = self.state / "listen.state"
         for ticks, minimum in ((2, 2), (5, 3), (5, 3)):
             for _ in range(ticks):
                 self.advance(5)
+                wait_for(lambda: state.read_text().split()[3] == "5")  # withdrawal checkpoint
             wait_for(lambda: len(self.shim.listens) >= minimum)
+        before = int(state.read_text().split()[-1])
+        self.advance(5.452)  # shift the health cadence off the 15 s retry deadline
         self.shim.listen_refusal = None  # recovery has no publication
-        self.advance(16)
-        link.expect(1, 4)
+        self.run_poll_timeouts()
+        link.expect(1, 25)
+        self.assertEqual(int(state.read_text().split()[-1]) - before, 15000)
         self.assertEqual(len(self.shim.lines), 1)
         self.assertEqual((self.state / "listen.state").read_text().split()[4], "1")
 
@@ -1050,21 +1061,32 @@ class Trial(unittest.TestCase):
         self.assertFalse(self.shim.lines)
 
     def test_boot_listen_ready_then_address_retry(self):
-        self.shim.listen_refusal = "update-info-0x1"
+        self.check_address_retry("update-info-0x1", 1000)
+
+    def test_worker_busy_retries_on_address_edge(self):
+        self.check_address_retry("worker-busy", 5000)
+
+    def check_address_retry(self, refusal, cooldown):
+        self.use_clock(stepped=True)
+        self.shim.listen_refusal = refusal
         self.start(ready=False)
         self.logged("listen_ready gen=")
+        self.advance(5)  # complete a health tick before the first send
+        self.advance(1)  # give the send and the health tick distinct deadlines
         self.assertFalse(self.shim.listens)
         (self.ap / "assigned").touch()  # address before DHCP or ready marker
-        self.logged("reply=listen-refused:update-info-0x1")
-        for _ in range(4):
-            self.shim.save()
-            time.sleep(0.1)
+        self.logged("reply=listen-refused:" + refusal)
+        self.advance(.452)
         self.assertEqual(len(self.shim.listens), 1)
         self.shim.listen_refusal = None
         (self.ap / "assigned").unlink()
         self.logged("listen_address present=0")
         (self.ap / "assigned").touch()
-        self.logged("reply=listen-ok")
+        wait_for(lambda: self.log().count("listen_address present=1") == 2)
+        self.run_poll_timeouts()
+        self.logged("reply=listen-ok", 20)
+        sends = [int(row.split()[0]) for row in self.log().splitlines() if " listen_sent " in row]
+        self.assertEqual(sends[1] - sends[0], cooldown)
         self.assertEqual(len(self.shim.listens), 2)
         self.assertFalse((self.ap / "ready").exists())
 
@@ -1101,15 +1123,21 @@ class Trial(unittest.TestCase):
         self.assertTrue(all(b - a >= 1000 for a, b in zip(sent, sent[1:])))
 
     def test_listen_memory_without_phone(self):
+        self.use_clock(stepped=True)
         self.start(ready=False)
         wait_for(lambda: (self.ap / "worker").exists())
+        self.advance(5)
+        self.advance(1)
         self.memory(150 * 1024 - 1)
         (self.ap / "assigned").touch()
         self.logged("memory_block decision=listen")
         self.assertFalse(self.shim.listens)
         self.memory(150 * 1024)
-        self.shim.save()  # Wake the poll loop to sample the new admission memory.
-        self.logged("reply=listen-ok")
+        self.run_poll_timeouts()  # quiet memory recovery is sampled at the health tick
+        self.logged("reply=listen-ok", 20)
+        observations = [int(row.split()[0]) for row in self.log().splitlines()
+                        if " memory_block decision=listen " in row or " listen_sent " in row]
+        self.assertEqual(observations[1] - observations[0], 4000)
         self.assertEqual(len(self.shim.listens), 1)
         self.assertFalse(self.shim.lines)
 

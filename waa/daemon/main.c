@@ -1185,9 +1185,12 @@ static int watch_shim(void)
     return fd;
 }
 
+extern int64_t listen_retry_due;
+
 static void observe_idle_shim(int worker)
 {
     struct receiver s;
+    listen_retry_due = 0; /* Only a still-eligible cooldown can rearm the poll. */
     listen_address(worker && !d.ap_released);
     if (shim_state(&s))
         return;
@@ -1365,6 +1368,10 @@ static int run(void)
                 note("bds_config_missing");
                 break;
             }
+        } else if (listen_retry_due && now >= listen_retry_due) {
+            observe_idle_shim(worker_started);
+            if (d.shim_exit)
+                break;
         }
         if (d.record.stopped) {
             if (d.phase != IDLE)
@@ -1527,6 +1534,8 @@ static int run(void)
             wait = 180;
         /* Keep both phone deadlines independent of notification delivery. */
         int64_t until = next_bds;
+        if (listen_retry_due && listen_retry_due < until)
+            until = listen_retry_due;
         if (cleaning_worker && !d.recovery && ap_until < until)
             until = ap_until;
         if (d.wired)

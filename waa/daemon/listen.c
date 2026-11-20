@@ -13,6 +13,7 @@
 /* The shim publishes the last command only. Keep its endpoint and sequence
    across daemon restarts, including a death between FIFO write and reply. */
 enum listen_phase { FIRST, PENDING, CONFIRMED, RETRY, BLOCKED, WORKER_BUSY };
+enum { EDGE_MS = 1000, BUSY_MS = 5000, LONG_HOLD_MS = 15000 };
 static struct {
     char gen[64];
     enum listen_phase phase;
@@ -24,11 +25,17 @@ static struct {
 
 static int address, dial_present;
 static long long dial_until;
+int64_t listen_retry_due;
 
 void listen_dial(int present)
 {
     dial_present = present;
     dial_until = 0;
+    if (listen_retry_due) {
+        /* A fresh dial or a surviving edge leaves the long-hold cadence. */
+        listen_retry_due = present || l.edge
+            ? l.sent + (l.phase == WORKER_BUSY ? BUSY_MS : EDGE_MS) : 0;
+    }
 }
 
 static const char *ip(void)
@@ -162,8 +169,7 @@ void listen_address(int worker)
     }
 }
 
-/* Called on shim publication, IPv4/worker changes and the existing health
-   check. A held dial can retry on the health timer without a new edge. */
+/* A ready edge or a held dial can outlive the observation that found it. */
 void listen_observe(const struct receiver *s, int admit)
 {
     if (strcmp(l.gen, s->gen))
@@ -215,16 +221,23 @@ void listen_observe(const struct receiver *s, int admit)
     if (!admit || !eligible || (l.phase != FIRST && !retry))
         return;
     int fresh_dial = dial_present && !dial_until;
+    int cooldown = l.phase == WORKER_BUSY || (!l.edge && !fresh_dial) ? BUSY_MS : EDGE_MS;
+    if (l.sent > INT64_MAX - LONG_HOLD_MS) /* invalid checkpoint timestamp */
+        return;
+    int64_t due = retry ? l.sent + cooldown : 0;
+    int64_t earliest = due > now ? due : now;
     /* A withdrawn request has no outstanding worker. A long-held dial can
-       keep trying at most four times a minute after its initial window. */
-    int long_hold = l.phase == WORKER_BUSY && dial_present && dial_until && now >= dial_until;
-    if (!l.edge && !(retry && (fresh_dial || now < dial_until || long_hold)))
+       keep trying at most four times a minute. Check the window at the
+       earliest possible send so its expiry cannot arm a useless wake. */
+    int long_hold = l.phase == WORKER_BUSY && dial_present && dial_until && earliest >= dial_until;
+    if (!l.edge && !(retry && (fresh_dial || earliest < dial_until || long_hold)))
         return;
-    int cooldown = l.phase == WORKER_BUSY || (!l.edge && !fresh_dial) ? 5000 : 1000;
     if (long_hold)
-        cooldown = 15000;
-    if (retry && now - l.sent < cooldown)
+        due = l.sent + LONG_HOLD_MS;
+    if (now < due) {
+        listen_retry_due = due;
         return;
+    }
     long memory = available_kib();
     if (memory < ADMIT_KIB) {
         if (!l.low_memory)

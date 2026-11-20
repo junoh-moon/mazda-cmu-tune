@@ -117,7 +117,7 @@ int nms_radio_idle(void)
 /* What BCA last showed: the Handsfree tuple and the service-16 rows. */
 static dbus_int32_t last[4];
 static int handsfree_seen;
-static unsigned rows16;
+static unsigned tried16;
 static long last16 = -1;
 
 /* Keep the readiness sample, activation queries and signals on one baseline. */
@@ -152,7 +152,7 @@ static void status_row(const dbus_uint32_t v[4], int query)
     note("bca service=%u status=%u device=%u result=%u source=%s", (unsigned)v[0], (unsigned)v[1],
          (unsigned)v[2], (unsigned)v[3], query ? "query" : "signal");
     if (v[0] == WAA_SERVICE_ID) {
-        rows16++;
+        tried16 += v[2] || (v[1] != 0 && v[1] != 6); /* not the idle shape */
         last16 = v[1];
     }
     if (query && v[0] == WAA_SERVICE_ID && !v[2] && (v[1] == 0 || v[1] == 6))
@@ -160,8 +160,15 @@ static void status_row(const dbus_uint32_t v[4], int query)
 }
 
 /* The no-dial row says what BCA did show (adv5 opus-b (b)): the
-   service-16 rows written, the last one's status, the Handsfree state and
-   device; so "no dial" cannot contradict the rows around it. */
+   service-16 rows that are not the idle shape, the last row's status, the
+   Handsfree state and device; so "no dial" cannot contradict the rows
+   around it. Before any dial the car shows "bca16_tried=0 last16=6": the
+   first idle query writes one row, service 16 status 6 device 0, once our
+   service is in BCA's table (the wireless build registers it at boot); the
+   host fixture BCA answers "service absent" (0,6) instead, hence "none"
+   in rehearsals (adv6 fable-b (c) / opus-b). Query and signal rows both
+   count, change-only like the rows themselves; only a row with a device
+   or a status other than 0/6 says the phone tried. */
 void bca_seen(char *out, size_t cap)
 {
     char hf[40] = "unknown", s16[24] = "none";
@@ -171,7 +178,7 @@ void bca_seen(char *out, size_t cap)
         snprintf(hf, sizeof hf, "%s", last[0] < 0 ? "query-failed" : "service-absent");
     if (last16 >= 0)
         snprintf(s16, sizeof s16, "%ld", last16);
-    snprintf(out, cap, "bca16_rows=%u last16=%s handsfree=%s", rows16, s16, hf);
+    snprintf(out, cap, "bca16_tried=%u last16=%s handsfree=%s", tried16, s16, hf);
 }
 
 /* The validated signature fixes the iterator types, including the terminalPath struct. */

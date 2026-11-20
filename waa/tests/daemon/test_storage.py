@@ -383,6 +383,69 @@ class Storage(unittest.TestCase):
         for secret in ("1d234e56", "R5CY0000000T", "ABCD1234EF", "a2:fc"):
             self.assertNotIn(secret, snap)
 
+    def test_oem_filter_on_the_owners_real_logs(self):
+        """adv4 E4: the filter over the owner's exported stock logs (private,
+        not in the repository; skipped when absent). Counts and shapes only:
+        no MAC, no 12+ hex run, no 7+ digit run (the BLM_TIME clock rows'
+        epoch seconds aside), no name or link-key line in the kept output, and
+        per-zone kept counts within the recorded ranges (recorded 2026-11-20 on
+        133 distinct segments, 69.7 MB: AAPVIDEO 400, BCA 195, BDS 516,
+        BLM_AAPA 2541, BLM_TIME 122, BLUEGO 203, Generic 93, MMUI_ANDROIDAUTO
+        895, NMS 100, Std 1340, kernel 12)."""
+        import gzip, io, re, tarfile
+        default = Path(subprocess.run(["git", "rev-parse", "--path-format=absolute", "--git-common-dir"],
+                                      cwd=Path(__file__).parent, capture_output=True, text=True).stdout.strip()).parent
+        logs = Path(os.environ.get("WAA_VEHICLE_LOGS", default / "aa-dr/private-data/vehicle-logs"))
+        # Fixed export layouts only, never a recursive scan.
+        bundles = [b for pat in ("*/mx5dr-logs-*.tar", "*/logs/mx5dr-logs-*.tar", "*/unpacked/mx5dr-logs-*.tar",
+                                 "*/logs/*/aa-dr/mx5dr-logs-*.tar.gz") for b in sorted(logs.glob(pat))]
+        if not bundles:
+            self.skipTest("the owner's exported logs are not on this machine")
+        seen, data = set(), bytearray()
+        for bundle in bundles:
+            with tarfile.open(bundle) as t:
+                for m in t:
+                    if not (m.isfile() and "/oem-logs/running/log_" in m.name and m.name.endswith(".tar.gz.txt")):
+                        continue
+                    raw = t.extractfile(m).read()
+                    digest = hashlib.sha256(raw).digest()
+                    if digest in seen:
+                        continue
+                    seen.add(digest)
+                    with tarfile.open(fileobj=io.BytesIO(raw)) as inner:
+                        for im in inner:
+                            if im.isfile():
+                                data += inner.extractfile(im).read()
+        out = subprocess.run([FIXTURE, "filter", "-"], input=bytes(data), capture_output=True, timeout=300)
+        self.assertEqual(out.returncode, 0)
+        kept = out.stdout.decode("latin-1").splitlines()
+        mac = re.compile(r"(?<![0-9A-Za-z])[0-9a-fA-F]{1,2}([:-])[0-9a-fA-F]{1,2}(\1[0-9a-fA-F]{1,2}){4}(?![0-9A-Za-z])")
+        zones = collections.Counter()
+        bad = collections.Counter()
+        for row in kept:
+            verdict, line = row.split(" ", 1)
+            zone = line.split(" ", 2)[1].split("[")[0]
+            zones[zone] += 1
+            if any(not m.group(0).startswith("xx") for m in mac.finditer(line)):
+                bad["mac", zone] += 1
+            if re.search(r"[0-9a-fA-F]{12,}", line):
+                bad["hex", zone] += 1
+            if verdict != "3" and re.search(r"\d{7,}", line):
+                bad["digits", zone] += 1
+            # The product's own never-list spellings ("ifcName = wlan0" is an interface).
+            if re.search(r"(?i)name:|name=|name :|linkkey|EntryLogInfo|devmgrID|ATPRINT|\+CL(CC|IP)", line):
+                bad["name/key/AT", zone] += 1
+        print(f"\nreal corpus: {len(seen)} segments, {len(data)} bytes, kept {len(kept)}: {sorted(zones.items())}",
+              flush=True)
+        self.assertEqual(bad, collections.Counter(), "privacy invariant broken (counts by kind and zone)")
+        recorded = {"AAPVIDEO": 400, "BCA": 195, "BDS": 516, "BLM_AAPA": 2541, "BLM_TIME": 122, "BLUEGO": 203,
+                    "Generic": 93, "MMUI_ANDROIDAUTO": 895, "NMS": 100, "Std": 1340, "kernel": 12}
+        self.assertEqual(set(zones), set(recorded), "a zone appeared or vanished")
+        for zone, count in recorded.items():
+            # New uploads may add segments; a filter change that halves or
+            # doubles a zone's share is what this catches.
+            self.assertTrue(count * 0.5 <= zones[zone] * 133 / len(seen) <= count * 2, (zone, zones[zone]))
+
     def test_snapshot_reads_the_rotated_shim_log_first(self):
         # adv2 fable-a: the shim rotates log -> log.1; the start of a session
         # can be there. Oldest first, both within the one shim budget.

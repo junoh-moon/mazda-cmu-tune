@@ -444,6 +444,16 @@ static int oem_line(const char *s)
 #undef AT
 }
 
+/* One OEM line through the snapshot's verdict and masks (the real-corpus
+   test, adv4 E4): 0 when dropped, else the masked line in out. */
+int oem_filter(const char *line, char *out, size_t cap)
+{
+    int kept = oem_line(line);
+    if (kept)
+        mask_line(line, kept == 2, out, cap);
+    return kept;
+}
+
 /* Filtered tail of external text: complete lines only, through sensitive()
    and MAC masking, the newest kept lines within budget. Fixed memory. */
 static struct {

@@ -85,6 +85,16 @@ int main(int argc, char **argv)
         }
         return 0;
     }
+    if (!strcmp(argv[1], "filter")) { /* stdin lines -> kept, masked lines on stdout */
+        static char line[65536], out[70000];
+        while (fgets(line, sizeof line, stdin)) {
+            line[strcspn(line, "\n")] = 0;
+            int kept = oem_filter(line, out, sizeof out);
+            if (kept)
+                printf("%d %s\n", kept, out);
+        }
+        return 0;
+    }
     if (!strcmp(argv[1], "credentials")) {
         char ssid[33], key[64];
         return credentials(ssid, key) ? 1 : printf("%s %s\n", ssid, key) < 0;

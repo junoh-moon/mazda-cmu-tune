@@ -391,6 +391,11 @@ class Storage(unittest.TestCase):
         # BLM's saved-device lists masked (fable-b N2); vehicle-state and
         # touch rows dropped (opus-a E3). Line shapes of the car; values invented.
         keep = [
+            # adv5 fable-a 3: the receiver's wireless endpoint and socket errors.
+            ("00:40:00.400 Std[] Info (: ) INF::WIFI::77::Wifi projection endpoint is registered",
+             "INF::WIFI::77::Wifi projection endpoint is registered"),
+            ("00:40:00.410 Std[] Info (: ) ERR::OSAL_SOCKET::90::Socket connect failed. Errno: 113.",
+             "ERR::OSAL_SOCKET::90::Socket connect failed. Errno: 113."),
             # adv5 opus-b E-c1: BCA's side of the receiver's Bluetooth start.
             ("00:40:00.500 BCA[2210] Info (bca_aapa_handler.c:80 BCA_StartBtConnection_cb) enter",
              "BCA_StartBtConnection_cb) enter"),
@@ -415,6 +420,8 @@ class Storage(unittest.TestCase):
             "00:40:00.020 BLUEGO[1494] Info (bgmgr.c:3 bgmgr_Worker) Link key not valid or pairing not allowed, consider repairing!",
             "00:40:00.030 BLUEGO[1494] Info (a2dp.c:4 A2dpStream) Stream Security set",
             "00:40:00.040 Std[] Info (: ) ERR::SSL::40::certificate is not yet valid",
+            "00:40:00.050 Std[] Info (: ) INF::OSAL_SOCKET::91::Socket Send is Success. iSendBytes = 1400",
+            "00:40:00.060 Std[] Info (: ) INF::WIFI::78::Initializing wifi projection endpoint with BSSID=x, SSID=y, PWD=z, security type=8",
             "00:40:00.600 BCA[2210] Info (bca_state_machine.c:701 bcaEventQueueThread) Posting Event:(7)-"
             "(BCA_HMI_SOME_EVENT) to State:(bcaIdleConnectibleState)",
             "00:40:03.000 Generic[800] Info (aal_mixer.c:5 f) mixer level 3",

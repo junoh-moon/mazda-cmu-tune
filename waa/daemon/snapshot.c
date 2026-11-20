@@ -379,9 +379,13 @@ static const char *const aapa_noise[] = {"(VehicleDataManagerDbusVbsBcm.cpp:", "
 static const char *const blm_nms[] = {" (blm_nms"};
 /* The receiver aap_service logs under "Std" (a tag several processes share,
    flush-time stamps): only its session, control and transport modules
-   identify it. */
+   identify it. Its wireless projection endpoint (WIFI: constructor,
+   registration, credential request; the line with the credentials says
+   "SSID", which private_text() drops) and its socket errors (adv5 fable-a 3;
+   the socket module's info lines are per call). */
 static const char *const aap_modules[] = {"::AAP_SESSION::", "::AAP_SESS_WORK::", "::SESSION_CB::",
-                                          "::CC_IFACE::", "::CC_CTRL::", "::TRANS_", "::VIDEOSINK"};
+                                          "::CC_IFACE::", "::CC_CTRL::", "::TRANS_", "::VIDEOSINK",
+                                          "::WIFI::", "ERR::OSAL_SOCKET::"};
 /* Only words a line printed at the car's level can carry (adv5 fable-a 1):
    logLevel="info" is level 5, so the stack prints classes 0x02-0x10. Its
    LEVEL3 refusal and re-authentication lines (class 0x20/0x40, the old

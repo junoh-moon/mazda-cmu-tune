@@ -50,12 +50,25 @@ awk -v action=add -v wireless=1 -f edit_autostart.awk /usr/bin/autostart > /tmp/
 cat /tmp/with-wireless > /usr/bin/autostart''', 'Supply installer-owned caller for replica')
             if not r.check('integration caller installed', rc == 0):
                 return r.summary()
-        # waa-arm refuses while the product is in probation (adv3 fix A1): this
-        # replica stands for the owner's confirmed first boot after the install.
+        # waa-arm refuses while the product is in probation (adv3 fix A1). The
+        # car's order ends it: a restart, the owned autostart block's select,
+        # then its confirm about 90 s later. An arm before that confirm is
+        # still refused; after it, the real rule admits the arm.
         rc, out = r.guest(['/bin/sh', '/data_persist/mx5-aa-dr/tools/waa_arm.sh'], label='Arm refused in probation')
         r.check('arm refused in probation', rc == 1 and 'waa_arm_result=off reason=probation' in out)
-        state = r.base / 'guard/persist-state'
-        state.write_text(state.read_text().replace('\nprobation=yes\n', '\nprobation=no\n'))
+        r.reboot('first start after the install')
+        rc, out = r.sh(r'''trial=$(/data_persist/mx5-aa-dr/guard/mx5dr-guard select /jci/sm/sm.conf) || exit 1
+rm -rf /proc/266; mkdir -p /proc/266/fd
+printf '%s\000' /jci/sm/sm -f "$trial" -e /tmp/smevents.txt > /proc/266/cmdline
+ln -s /jci/sm/sm /proc/266/exe; echo '[SM]MainThread' > /proc/266/comm; touch /proc/266/maps
+/data_persist/mx5-aa-dr/guard/mx5dr-guard status | grep -e '^probation=' -e '^selected_this_boot=' -e '^confirmed_this_boot=' ''',
+                       'Select in the first start after the install')
+        r.check('first start selected, waiting for its confirm',
+                rc == 0 and 'selected_this_boot=yes' in out and 'confirmed_this_boot=pending' in out)
+        rc, out = r.guest(['/bin/sh', '/data_persist/mx5-aa-dr/tools/waa_arm.sh'], label='Arm before the confirm')
+        r.check('arm before the confirm still refused in probation', rc == 1 and 'waa_arm_result=off reason=probation' in out)
+        rc, out = r.guest(['/data_persist/mx5-aa-dr/guard/mx5dr-guard', 'confirm'], label='Confirm of the first start')
+        r.check('first start confirmed', rc == 0)
         rc, out = r.guest(['/bin/sh', '/data_persist/mx5-aa-dr/tools/waa_arm.sh'], label='Explicit test authorization')
         if not r.check('single arm', rc == 0 and 'waa_arm_result=armed' in out):
             return r.summary()

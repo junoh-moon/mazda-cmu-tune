@@ -1173,8 +1173,10 @@ waa_status_text() {
             esac;;
         *)
             case "$WS:$W_STATE:$WR" in
-                blocked:waa_bt_fail:*|*:bt_fence) r='Bluetooth problem last\ntime. BACK, SAVE LOGS keeps the\ndetails.';;
-                blocked:*) r='it stopped itself last\ntime. BACK, SAVE LOGS keeps the\ndetails.';;
+                # a Bluetooth stop stays until REMOVE + INSTALL; the other one is cleared by a
+                # verified SAVE LOGS (prune_logs.sh), after which TURN ON is offered again
+                blocked:waa_bt_fail:*|*:bt_fence) r='Bluetooth problem last\ntime. BACK, SAVE LOGS keeps the\ndetails. To try again: REMOVE,\nthen INSTALL.';;
+                blocked:*) r='it stopped itself last\ntime. BACK, SAVE LOGS keeps the\ndetails; then it can be turned on.';;
                 *:aadr) r='AA DR is not running.\nFix it with MORE, TOOLS, REINSTALL.';;
                 *:space) r='not enough space on\nthe CMU.';;
                 *:firmware) r='this CMU version is\nnot supported.';;

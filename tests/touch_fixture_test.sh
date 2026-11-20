@@ -1025,8 +1025,8 @@ wreset; waa_stick; prepared; mkdir -p "$F/tmp/mx5dr-waa-once"; touch_run 1 0
 check 'launcher attempt of this boot but the guard reports none: cannot tell, never off' 'screen 2 | grep -q "Can.t tell" && wlog "attempt_mismatch" && ! seen "TURN ON"'
 wreset; waa_stick; prepared; echo 'WSTATE=daemon_lock_held' > "$F/gs"; touch_run 1 0
 check 'guard saw the daemon lock held, the probe finds it free: cannot tell' 'screen 2 | grep -q "Can.t tell" && wlog "lock_changed"'
-for c in 'WSTATE=waa_bt_fail|Bluetooth problem last time. BACK, SAVE LOGS keeps the details.' \
-         'WSTATE=waa_disabled|it stopped itself last time. BACK, SAVE LOGS keeps the details.'; do
+for c in 'WSTATE=waa_bt_fail|Bluetooth problem last time. BACK, SAVE LOGS keeps the details. To try again: REMOVE, then INSTALL.' \
+         'WSTATE=waa_disabled|it stopped itself last time. BACK, SAVE LOGS keeps the details; then it can be turned on.'; do
     wreset; waa_stick; prepared; echo "${c%%|*}" > "$F/gs"; touch_run 1 0
     check "cannot be turned on (${c%%|*}): what, why, what to do; no TURN ON" 'screen 2 | grep -q "^--confirm|Wireless Android Auto can.t be turned on: ${c#*|}"'
 done
@@ -1059,7 +1059,7 @@ wreset; waa_stick; prepared; mkdir "$F/data_persist/.mx5dr-install-lock"; : > "$
 check 'abandoned install lock with it on: the wireless screen first, cannot start, TURN OFF' 'screen 1 | grep -q "but it cannot start now. TURN OFF cancels it." && screen 2 | grep -q "Cannot install"'
 for fence in "$G/bt-fail" "$MX/logs/bt-fail"; do
     wreset; waa_stick; prepared; mkdir -p "$(dirname "$fence")"; : > "$fence"; touch_run 1 0; rm -f "$fence"
-    check "cannot be turned on: product Bluetooth fence (${fence#"$MX"/})" 'flat | grep -q "turned on: Bluetooth problem last" && ! seen "TURN ON"'
+    check "cannot be turned on: product Bluetooth fence (${fence#"$MX"/})" 'flat | grep -q "turned on: Bluetooth problem last time. BACK, SAVE LOGS keeps the details. To try again: REMOVE, then INSTALL." && ! seen "TURN ON"'
 done
 
 # 40h. SAVE LOGS with wireless: the warning, then the result in the same words

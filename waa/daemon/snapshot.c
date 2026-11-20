@@ -670,15 +670,14 @@ void keep_oem_archives(const char *why)
             unlink(dest); /* a partial or moving copy is not evidence */
         if (!reason)
             bytes += (unsigned long long)before.st_size;
+        char size[24];
+        if (!reason)
+            snprintf(size, sizeof size, "%lld", (long long)before.st_size);
         char *list = reason ? skipped : kept;
         size_t *at = reason ? &sk : &kn;
-        if (*at < sizeof kept - 96) {
-            if (reason)
-                *at += (size_t)snprintf(list + *at, sizeof kept - *at, "%s%s:%s", *at ? "," : "", best[i].name, reason);
-            else
-                *at += (size_t)snprintf(list + *at, sizeof kept - *at, "%s%s:%lld", *at ? "," : "", best[i].name,
-                                        (long long)before.st_size);
-        }
+        if (*at < sizeof kept - 96)
+            *at += (size_t)snprintf(list + *at, sizeof kept - *at, "%s%s:%s", *at ? "," : "", best[i].name,
+                                    reason ? reason : size);
     }
     note("oem_archives why=%s kept=%s skipped=%s candidates=%u kept_bytes=%llu", why, kn ? kept : "none",
          sk ? skipped : "none", seen, bytes);

@@ -418,9 +418,11 @@ class Trial(unittest.TestCase):
         m, link = self.connect()
         self.addCleanup(os.close, m)
         self.expect_hold(link)
-        for _ in range(12):
-            self.advance(5)
-        self.assertGreaterEqual(len(self.shim.listens), 3)
+        # Keep the early retry checks as well as the beyond-window case.
+        for ticks, minimum in ((2, 2), (5, 3), (5, 3)):
+            for _ in range(ticks):
+                self.advance(5)
+            wait_for(lambda: len(self.shim.listens) >= minimum)
         self.shim.listen_refusal = None  # recovery has no publication
         self.advance(16)
         link.expect(1, 4)
@@ -1665,6 +1667,8 @@ class Trial(unittest.TestCase):
         pid = int(delayed.read_text())
         stat = Path(f"/proc/{pid}/stat")
         self.assertEqual(stat.read_text().split(") ")[1][0], "Z")
+        self.hangup()  # No subsequent status invocation can reap the child for the tick.
+        self.logged("bca service=16 status=6 device=7 result=104")
         (self.ap / "block-status").unlink()
         delayed.unlink()
         self.advance(6)
@@ -2194,6 +2198,9 @@ class Trial(unittest.TestCase):
             length = int(synced.read_text()) if synced.exists() else 0
             durable = (self.state / "daemon.log").read_bytes()[:length].decode()
             self.assertIn(f"resources transport={transport} sample=minute", durable)
+            last_sample_row = next(row for row in reversed(self.log().splitlines())
+                                   if f"transport={transport} " in row)
+            self.assertIn(last_sample_row + "\n", durable)
             self.assertEqual(len(rows), 2)
             self.assertTrue(60000 <= rows[1] - rows[0] <= 66000, rows)
         counters(15)

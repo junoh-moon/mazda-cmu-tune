@@ -133,7 +133,7 @@ class Accounting(w.WithGuard):
         self.assertEqual((r.returncode, r.stdout), (2, ''))
         self.assertEqual(state(self.base)['tripped'], 'probation')
         self.assertEqual(state(self.base)['previous'], 'failed_reset')
-        # Outside probation.
+        # Outside probation: menu1() walks the car's order (two confirmed starts, "CC") first.
         other = Accounting('test_ordinary_reset_accounting_is_unchanged')
         other.setUp()
         self.addCleanup(other.doCleanups)
@@ -142,7 +142,7 @@ class Accounting(w.WithGuard):
         other.reset_report(1)
         other.selected(2, confirm=False)
         s = state(other.base)
-        self.assertEqual((s['previous'], s['fail_count'], s['recent'], s['tripped']), ('failed_reset', '1', 'R', 'no'))
+        self.assertEqual((s['previous'], s['fail_count'], s['recent'], s['tripped']), ('failed_reset', '1', 'CCR', 'no'))
         self.assertFalse((other.root / 'data_persist/waa/disable-next-start').exists())
 
 

@@ -436,12 +436,27 @@ class WithGuard(unittest.TestCase):
             self.pass_probation()
 
     def pass_probation(self):
-        # The product's first boot after menu 1 was confirmed: waa-arm refuses
-        # in probation (adv3 fix A1), so wireless tests start after it.
-        state = self.base / 'guard/persist-state'
-        text = state.read_text()
-        self.assertIn('\nprobation=yes\n', text)
-        state.write_text(text.replace('\nprobation=yes\n', '\nprobation=no\n'))
+        """The car's real order after menu 1: the next start's owned autostart
+        block selects, its `confirm` follows about 90 s later, and the start
+        after that judges it confirmed, which ends probation (waa-arm refuses
+        in probation, adv3 fix A1). Two fixture starts outside the numbers
+        the tests use (boot(n) = 0x30000000 + n); no state file is edited."""
+        boot_file = self.root / 'proc/sys/kernel/random/boot_id'
+        before = boot_file.read_text() if boot_file.exists() else None
+        for n in (0x0e, 0x0f):
+            boot_file.write_text('2f0000%02x-1234-4234-8234-0123456789ab\n' % n)
+            r = self.guard_call('select', '/jci/sm/sm.conf')
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            trial = r.stdout.strip()
+            proc = self.root / 'proc/266'
+            proc.mkdir(parents=True, exist_ok=True)
+            (proc / 'cmdline').write_bytes(b'\0'.join([b'/jci/sm/sm', b'-f', trial[len(str(self.root)):].encode()]) + b'\0')
+            self.assertEqual(self.guard_call('confirm').returncode, 0)
+            shutil.rmtree(proc)
+        st = self.guard_call('status').stdout
+        self.assertIn('\nprobation=no\n', st)
+        if before is not None:
+            boot_file.write_text(before)
 
     def boot(self, n):
         (self.root / 'proc/sys/kernel/random/boot_id').write_text('%08x-1234-4234-8234-0123456789ab\n' % (0x30000000 + n))

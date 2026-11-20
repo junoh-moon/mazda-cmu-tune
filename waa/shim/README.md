@@ -22,7 +22,7 @@ export beyond the eleven hook symbols, and any import of `time`/`sleep`-family f
 | `RM_CONS_UnsubscribeFromEvent` | export | lifecycle boundary: retires the shim (see below), then forwards |
 | `SM_SVC_IsRunning` | export | the BLM's service loop sees the stop: retires the shim (sticky if it comes before activation) |
 | `SM_SVC_HandlePing` | export | runs as a job on jciAAPA's single worker: executes the shim's receiver (listener) request there, so it is never a second requester next to the BLM's own synchronous `aap_*` requests (v3.4); samples `aap_session` |
-| `JCIDBUS_signal_create` | export | the BLM's `NotifyBTConnectionComplete` signal (built only in `ActivateAapSession`) sets `activated`; its `BTPairingRequest`/`StartBtConnection` signals to BCA are logged (`bt-signal`) |
+| `JCIDBUS_signal_create` | export | the BLM's `NotifyBTConnectionComplete` signal (built only in `ActivateAapSession`) sets `activated`; its `StartBtConnection` sets `btstart` (v3.5); both `BTPairingRequest`/`StartBtConnection` are logged (`bt-signal`) |
 | libaap_interface session status word (+0x24) | data, chained | installed only from `aap_start_session` or `arm` (session known live); never touched on a timer |
 | libaap_interface pairing-request word (+0x34) | data, chained | installed with the status word; the phone's in-session Bluetooth pairing request sets `pairreq` |
 

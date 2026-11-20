@@ -1127,7 +1127,11 @@ static void a8_activation(void)
     reset();
     g_real[R_SIGNAL] = (void *)f_signal;
     CHECK(to_active(), "%s", rec);
-    CHECK(!O.activated && !O.pairreq, "x");
+    CHECK(!O.activated && !O.pairreq && !O.btstart, "x");
+    JCIDBUS_signal_create("/com/jci/aapa", "com.jci.aapa", "BTPairingRequest");
+    CHECK(!O.btstart, "a pairing-request signal counted as StartBtConnection");
+    JCIDBUS_signal_create("/com/jci/aapa", "com.jci.aapa", "StartBtConnection"); /* after the video sink setup */
+    CHECK(O.btstart && has("SIG:StartBtConnection"), "StartBtConnection not latched: %s", rec);
     (*(waa_btpair_cb *)(sess + WAA_SESS_BTPAIR_CB))(0, 0); /* the phone's pairing request */
     CHECK(O.pairreq && has("BTP"), "pairing request not seen or not forwarded: %s", rec);
     JCIDBUS_signal_create("/com/jci/aapa", "com.jci.aapa", "NotifyStatusMenuInfo");
@@ -1136,10 +1140,10 @@ static void a8_activation(void)
     CHECK(O.activated && has("SIG:NotifyBTConnectionComplete"), "activation not seen: %s", rec);
     cmd("end");
     dispatch(WAA_ST_INVALID, 0);
-    CHECK(O.activated && O.pairreq, "fields must describe the ended attempt until the next one");
+    CHECK(O.activated && O.pairreq && O.btstart, "fields must describe the ended attempt until the next one");
     CHECK(!strcmp(cmd("arm 02:00:00:00:00:0a 127.0.0.1 5288 Phone"), "arm-ok"), "%s", g_last_cmd);
     dispatch(WAA_ST_TCP_ACCEPTED, 0);
-    CHECK(!O.activated && !O.pairreq, "not reset at the next attempt's start");
+    CHECK(!O.activated && !O.pairreq && !O.btstart, "not reset at the next attempt's start");
     cmd("end");
     dispatch(WAA_ST_INVALID, 0);
     /* a wired session's activation is not the wireless attempt's */
@@ -1148,8 +1152,9 @@ static void a8_activation(void)
     attach(&dev_usb_aa); H3(si_usb); dispatch(WAA_ST_CONNECTED, 0);
     (*(waa_btpair_cb *)(sess + WAA_SESS_BTPAIR_CB))(0, 0);
     JCIDBUS_signal_create("/com/jci/aapa", "com.jci.aapa", "NotifyBTConnectionComplete");
-    CHECK(!O.activated && !O.pairreq, "a wired session set the wireless fields");
-    ok("A8 pairreq/activated: set by the current wireless attempt's pairing request and NotifyBTConnectionComplete only, "
+    JCIDBUS_signal_create("/com/jci/aapa", "com.jci.aapa", "StartBtConnection");
+    CHECK(!O.activated && !O.pairreq && !O.btstart, "a wired session set the wireless fields");
+    ok("A8 pairreq/activated/btstart: set by the current wireless attempt's pairing request, NotifyBTConnectionComplete and StartBtConnection only, "
        "kept after its end, reset at the next attempt's start, never set by a wired session");
 }
 

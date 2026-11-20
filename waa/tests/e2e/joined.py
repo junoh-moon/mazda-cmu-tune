@@ -311,9 +311,22 @@ class Actor(wpp.AppPhone):
             phone.t.join(3)
             require(not phone.t.is_alive(), "phone reader still running")
         r.stack.callback(drop)
+        late = getattr(r, "hf_plan", None) == "late-video"
+        if late:  # adv3 codex-a: the phone opens its video channel only at CONNECTED + 3.6 s
+            if r.fault == "early-fallback":  # today's daemon behaviour, played by the gate: true at +2 s
+                def early():
+                    time.sleep(max(0, (connected + FIRST_CHECK_MS) / 1000 - time.monotonic()))
+                    r.dbus(r.hmi_bus, "BTPairingResult", "boolean:true")
+                threading.Thread(target=early, daemon=True).start()
+            time.sleep(max(0, (connected + LATE_VIDEO_MS) / 1000 - time.monotonic()))
         phone.open_channel(1)
         phone.video_setup(1)
-        r.wait("blm", "ReceiveVideoSinkSetup: Receive VideoSinkSetup callback", 10, self.bm)
+        try:
+            r.wait("blm", "ReceiveVideoSinkSetup: Receive VideoSinkSetup callback", 10, self.bm)
+        except Exception:
+            if late:
+                raise AssertionError("late video: no video-sink setup in the BLM (activation came before it)")
+            raise
         phone.open_channel(9)
         activation(r, phone, self.bm, self.dm, connected)
         dial = int(self.dials[0] * 1000)
@@ -331,6 +344,35 @@ FIRST_CHECK_MS = 2000       # first eligible Handsfree check / fallback: CONNECT
 RECHECK_MS = 1000           # later checks every second while the peer is unconfirmed
 ACTIVATION_DEADLINE_MS = 15000  # CONNECTED + 15 s: activation-timeout
 SLACK_MS = 600              # scheduling slack under qemu for the daemon's 100 ms tick
+
+
+LATE_VIDEO_MS = 3600  # adv3 codex-a's late-video peer opens channel 1 at CONNECTED + 3.6 s
+
+
+def stock_order(r, mark, dm, connected):
+    """adv3 codex-a: the fallback answers the BLM's own StartBtConnection, so the stock order must hold:
+    video sink setup (BLM) <= StartBtConnection (shim bt-signal a=0x2, btstart=1) <= activation_fallback
+    sent (daemon) <= activation (shim) <= projection_activated (daemon). One CLOCK_MONOTONIC throughout."""
+    blm = r.text("blm")[mark:]
+    log = "".join((r.rig.tmp / "waa" / f).read_text(errors="replace") for f in ("log.1", "log")
+                  if (r.rig.tmp / "waa" / f).is_file())
+    daemon = r.logs_only()[dm:]
+    sink = re.search(r"ReceiveVideoSinkSetup: Receive VideoSinkSetup callback\s+@(\d+)", blm)
+    since = connected & 0xffffffff  # this session's events (a scenario can hold several sessions)
+    start = [t for t in re.findall(r"^\d+ ev @(\d+) bt-signal a=0x2 b=0x1\b", log, re.M) if int(t) >= since]
+    sent = re.search(r"^(\d+) activation_fallback sent=1 ", daemon, re.M)
+    act = [t for t in re.findall(r"^\d+ ev @(\d+) activated a=0x1\b", log, re.M) if int(t) >= since]
+    proj = re.search(r"^(\d+) projection_activated ", daemon, re.M)
+    order = [("BLM video sink setup", int(sink[1]) & 0xffffffff if sink else None),
+             ("shim StartBtConnection", int(start[0]) if start else None),
+             ("daemon fallback sent", int(sent[1]) & 0xffffffff if sent else None),
+             ("shim activated", int(act[0]) if act else None),
+             ("daemon projection_activated", int(proj[1]) & 0xffffffff if proj else None)]
+    times = [t for _, t in order]
+    if None in times or times != sorted(times) or r.state().get("btstart") != "1":
+        raise AssertionError(f"stock order sink -> StartBtConnection -> fallback -> activation broken: {order}, "
+                             f"btstart={r.state().get('btstart')}")
+    print("STOCK ORDER " + " <= ".join(f"{n}@{t}" for n, t in order), flush=True)
 
 
 def shim_evidence(r, dm):
@@ -452,6 +494,8 @@ def activation(r, phone, mark, dm, connected):
     if plan is None:  # the first eligible check sends
         require(not skips and FIRST_CHECK_MS <= sent_ms <= FIRST_CHECK_MS + SLACK_MS,
                 f"fallback at CONNECTED+{sent_ms} ms (first check +{FIRST_CHECK_MS} ms), skips {skips}")
+    elif plan == "late-video":  # the daemon waits for btstart (skips allowed), then sends at a recheck
+        require(sent_ms < ACTIVATION_DEADLINE_MS, f"late video: sent at CONNECTED+{sent_ms} ms, skips {skips}")
     else:  # late: at least one not-connected skip, then a one-second recheck sends
         first_skip = int(skips[0][3]) if skips else -1
         require(skips and all(m[2] == "not-connected" for m in skips) and
@@ -486,6 +530,7 @@ def activation(r, phone, mark, dm, connected):
     print("ACTIVATION late pairing request after the fallback: handed to BCA, session kept", flush=True)
     if plan is None:
         shim_evidence(r, dm)
+    stock_order(r, mark, dm, connected)
 
 
 def exercise(r, args, product, scenario):
@@ -501,8 +546,8 @@ def exercise(r, args, product, scenario):
         updates = re.findall(r"^IPC update-info ip=(\S+) port=(\d+)", r.text("blm"), re.M)
         require(updates == [(r.env["WAA_AP_IP"], "5288")], f"pre-dial receiver updates: {updates}")
         print(f"BEFORE DIAL {scenario} gen={r.state()['gen']} receiver_updates=1", flush=True)
-    r.hf_plan = {"E7-late-hf": "late", "E7-no-hf": "never"}.get(scenario)
-    if r.hf_plan:  # BCA's Handsfree row before the attempt: the phone's link has failed (BDS status 104)
+    r.hf_plan = {"E7-late-hf": "late", "E7-no-hf": "never", "E8-late-video": "late-video"}.get(scenario)
+    if r.hf_plan in ("late", "never"):  # BCA's Handsfree row before the attempt: failed (BDS status 104)
         r.bca_state("state 1 6 0 104 -")
     actor = Actor(r)
     if cold:
@@ -656,7 +701,8 @@ def main():
         parser.add_argument("--" + name, required=True, type=Path)
     for name in ("qemu", "proot", "cross"):
         parser.add_argument("--" + name, required=True)
-    scenarios = ["E1", "E2", "E3", "E4", "E5a", "E5b", "E5c", "E6-armed", "E6", "E7-late-hf", "E7-no-hf"]
+    scenarios = ["E1", "E2", "E3", "E4", "E5a", "E5b", "E5c", "E6-armed", "E6", "E7-late-hf", "E7-no-hf",
+                 "E8-late-video"]
     parser.add_argument("--scenarios", nargs="+", choices=scenarios, default=scenarios)
     parser.add_argument("--output", type=Path)
     parser.add_argument("--negative-controls", action="store_true")
@@ -685,7 +731,7 @@ def main():
         report.mkdir(exist_ok=True, parents=True)
         b, shim = blm["build"](args, work)
         # E7 (Handsfree peer late / never usable) exercises the daemon's activation fallback: car profile only
-        chosen = [n for n in args.scenarios if gateprofile.car() or not n.startswith("E7") or n in sys.argv]
+        chosen = [n for n in args.scenarios if gateprofile.car() or not n.startswith(("E7", "E8")) or n in sys.argv]
         cases = [(name, None, None) for name in chosen]
         if args.negative_controls:
             cases = [("E1", "early-offer", "StartRequest without matching arm-ok"),
@@ -693,6 +739,9 @@ def main():
                      ("E3", "missing-hold", "missing complete empty hold")]
             if gateprofile.car():  # a shim that drops its activation evidence row (blm mutation 48)
                 cases.append(("E1", "shim-silent-activation", "shim evidence row missing: activated"))
+                # today's daemon order played by the gate: BTPairingResult(true) at +2 s before the late video
+                cases.append(("E8-late-video", "early-fallback",
+                              "late video: no video-sink setup in the BLM (activation came before it)"))
         normal = build_product(args, work, None)
         for name, passed in chain.teardown_selftest().items():  # teardown classifier controls
             if args.negative_controls:

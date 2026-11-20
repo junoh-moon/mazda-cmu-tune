@@ -610,7 +610,8 @@ def level3_activation(r, ok, phone, mark):
     bonded car); BCA (stand-in: the gate) answers jciAAPA's AAPA_BTPairingRequest with BTPairingResult(true).
     The shim publishes pairreq/activated (A8): receiver CONNECTED (state=active) is not activation."""
     Fail = r.Fail
-    st = r.state()
+    # v3.5: the BLM's StartBtConnection after the video sink setup is latched for the attempt (btstart=1)
+    st = r.wait_state(lambda s: s.get("btstart") == "1", "btstart=1 after the video sink setup", 5)
     if st.get("state") != "active" or st.get("activated") != "0" or st.get("pairreq") != "0":
         raise Fail(f"L3d: before the pairing step: {st}")
     if phone.bt_pairing_request(9, PHONE_MAC):

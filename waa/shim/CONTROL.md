@@ -12,6 +12,18 @@ takes about 10–20 ms and precedes the first phone dial by seconds. This is the
 jciAAPA's own synchronous requests on that worker during a stop. **v3.3 (review round 5):** an activation
 that follows a stop the BLM's service loop already saw comes up `retired`.
 
+**Changes in v3.5 (adversarial review round 3)** — one new field, nothing else changes:
+1. `btstart=<0|1>`: 1 once jciAAPA emitted its `StartBtConnection` signal (Bluetooth::StartBTConnection,
+   which always sends it) while the receiver session belongs to the current wireless attempt (same rule as
+   `activated`/`pairreq`). Set when the BLM builds the signal; reset to 0 when the next attempt reaches
+   `starting`; kept after the attempt ends; never set by a wired session; later emissions in the same attempt
+   change nothing. jciAAPA emits it after the phone's video sink setup (ReceiveVideoSinkSetup /
+   CheckVideoSinkSetup when the sink was already set up) or on an in-session pairing request from an
+   already-paired phone. It is the request that BCA answers with `BTPairingResult(true)`: the daemon's
+   activation fallback must not answer before `btstart=1`. If the BLM activates before it (an early
+   `BTPairingResult(true)`), it skips the video-sink setup and never emits it (adv3 codex-a). If the phone
+   never sets up video, jciAAPA shows its no-video-sink dialog instead and `btstart` stays 0.
+
 **Changes in v3.4 (adversarial review round 1)** — three new fields, one new refusal; a v3.3 daemon keeps
 working but needs `aap_session` to retry a refused `listen` (B1) and `activated`/`pairreq` for the
 activation fallback (B11):
@@ -131,7 +143,7 @@ a failed write is retried every 100 ms until it succeeds.
 gen=<id> seq=<n> ready=<0|1> why=<reason|-> state=<s> teardown=<0|1> cleanup=<confirmed|unconfirmed>
 pin=<pending|ok|failed> retired=<0|1> overflow=<0|1> wired_busy=<0|1> serial=<s|-> ended=<n>
 last_end=<reason> last_detail=<hex> cmd_seq=<n> last_cmd=<reply> drain=<ok|stalled>
-aap_session=<0|1> activated=<0|1> pairreq=<0|1>
+aap_session=<0|1> activated=<0|1> pairreq=<0|1> btstart=<0|1>
 ```
 
 - `gen` identifies this jciAAPA process instance (boot id prefix, pid, start time). A different `gen`

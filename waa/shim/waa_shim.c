@@ -96,6 +96,7 @@ static struct {
     char serial[WAA_DEVINFO_FIELD], name[WAA_DEVINFO_FIELD], mac[18];
     void *obs_session;         /* session the observer was installed on (retired at the boundary) */
     int activated, pairreq;    /* latest attempt: jciAAPA activated it / the phone's pairing request seen */
+    int btstart;               /* latest attempt: jciAAPA emitted StartBtConnection (asks BCA for the BT link) */
     int aap_session;           /* the stock AAP session exists and is connected to aap_service */
 } O;
 static volatile int g_pin = PIN_PENDING;
@@ -1025,7 +1026,7 @@ static int status_observer(void *user, void *info)
                     O.attempt++;
                     O.progress = 0;
                     O.attach_posted = 0;
-                    O.activated = O.pairreq = 0; /* A8: describe this attempt from now on */
+                    O.activated = O.pairreq = O.btstart = 0; /* A8: describe this attempt from now on */
                     O.seq++;
                     /* worker: StoreDeviceInfo + StartSession; the dispatcher re-validates the token */
                     enqueue_fake_locked(K_FAKE_ATTACH, O.attempt);
@@ -1133,8 +1134,18 @@ EXPORT void *JCIDBUS_signal_create(const char *path, const char *iface, const ch
     } else if (g_pin == PIN_OK && member && (member[0] == 'B' || member[0] == 'S') &&
                (!strcmp(member, "BTPairingRequest") || !strcmp(member, "StartBtConnection")) &&
                from_blm(__builtin_return_address(0))) {
-        /* diagnostics: the BLM handed a pairing request to BCA (1) or started the BT connection (2) */
-        push(EV_BT_SIGNAL, member[0] == 'B' ? 1 : 2, 0);
+        /* the BLM handed a pairing request to BCA (1) or started the BT connection (2). StartBtConnection
+         * (Bluetooth::StartBTConnection, after the video sink setup or on an already-paired request) is what
+         * BTPairingResult answers: v3.5 publishes it for the current wireless attempt (`btstart`) */
+        int start = member[0] == 'S', mine = 0;
+        if (start) {
+            LOCK();
+            mine = current_wireless_locked() && !O.btstart;
+            if (mine) { O.btstart = 1; O.seq++; }
+            UNLOCK();
+        }
+        push(EV_BT_SIGNAL, start ? 2 : 1, (uint32_t)mine);
+        if (mine) wake();
     }
     fn real_ = (fn)real(R_SIGNAL);
     return real_ ? real_(path, iface, member) : 0;
@@ -1264,12 +1275,12 @@ static int write_state_from(const char *tmpname) /* each writer thread has its o
     int n = snprintf(b, sizeof b,
         "gen=%s seq=%u ready=%d why=%s state=%s teardown=%d cleanup=%s pin=%s retired=%d overflow=%d "
         "wired_busy=%d serial=%s ended=%u last_end=%s last_detail=%#x cmd_seq=%u last_cmd=%s drain=%s "
-        "aap_session=%d activated=%d pairreq=%d\n",
+        "aap_session=%d activated=%d pairreq=%d btstart=%d\n",
         g_gen, o.seq, !why, why ? why : "-", state_name[o.state], o.teardown,
         o.unconfirmed ? "unconfirmed" : "confirmed", pin_name[g_pin], o.retired, o.overflow,
         o.owner == OWN_WIRED, o.serial[0] ? o.serial : "-", o.ended,
         er >= 0 && er < END_COUNT ? end_name[er] : "?", o.end_detail, g_cmd_seq, g_last_cmd,
-        g_drain_stalled ? "stalled" : "ok", o.aap_session, o.activated, o.pairreq);
+        g_drain_stalled ? "stalled" : "ok", o.aap_session, o.activated, o.pairreq, o.btstart);
     unlink(tmp);
     int fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
     if (fd < 0) return -1;

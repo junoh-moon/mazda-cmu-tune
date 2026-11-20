@@ -428,13 +428,14 @@ static void record_owner_gone(void)
                      (long long)wall.tv_sec * 1000 + wall.tv_nsec / 1000000, (long)getpid());
     struct stat st;
     fd = open(path, O_WRONLY | O_APPEND | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600);
-    if (fd < 0)
-        return;
-    if (!fstat(fd, &st) && S_ISREG(st.st_mode) && st.st_size + n <= 4096 && write(fd, line, (size_t)n) == n)
-        fsync(fd);
-    close(fd);
+    if (fd >= 0) {
+        if (!fstat(fd, &st) && S_ISREG(st.st_mode) && st.st_size + n <= 4096 && write(fd, line, (size_t)n) == n)
+            fsync(fd);
+        close(fd);
+    }
     /* The daemon cannot keep the OEM segments around its own death: the
-       guard does, with the same bounds and receipt row (adv4 opus-a E1). */
+       guard does, with the same bounds and receipt row (adv4 opus-a E1),
+       also when the persistent record cannot be created (adv5 codex-b 2b). */
     keep_oem_archives("daemon-gone");
 }
 

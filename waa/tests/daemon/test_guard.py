@@ -212,41 +212,56 @@ print("PASS native guard: attached hostapd events without MACs, ARP first neighb
 
 # adv1 C2/B6: the guard stops by itself when its owner's pipe has no reader,
 # with SIGPIPE ignored as the daemon passes it on.
-with tempfile.TemporaryDirectory(prefix="waa-g-") as root:
-    d = Path(root)
-    (d / "control").mkdir()
-    (d / "session").touch()
-    with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as sock, socket.socket(
-        socket.AF_INET, socket.SOCK_DGRAM
-    ) as dhcp:
-        inode = os.fstat(dhcp.fileno()).st_ino
-        (d / "udp").write_text(f"0: 00000000:0043 0 07 0 0 0 0 0 {inode}\n")
-        sock.bind(str(d / "control/wlan0"))
-        sock.settimeout(6)
-        ap = Hostapd(sock)
-        # adv3 D5: another boot's record is dropped at guard start, this boot's kept.
-        boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
-        (d / "daemon.died").write_text(f"daemon_gone boot=0ld-b00t mono_ms=1\ndaemon_gone boot={boot} mono_ms=2\n")
-        with guard(root, preexec_fn=lambda: signal.signal(signal.SIGPIPE, signal.SIG_IGN),
-                   env=dict(os.environ, WAA_STATE=root)) as p:
-            try:
-                _, peer = ap.recv()
-                ap.sock.sendto(STATUS, peer)
-                _, peer = ap.recv()  # first loop sample: the guard is running
-                ap.sock.sendto(STATUS, peer)
-                time.sleep(0.3)
-                p.stderr.close()
-                p.wait(timeout=3)
-            finally:
-                if p.poll() is None:
-                    p.kill()
-                    p.wait()
-                    raise AssertionError("guard kept running without its owner")
-        assert p.returncode == 1, p.returncode
-        # adv2 E6: a durable record, since the release row went to a dead pipe.
-        died = (d / "daemon.died").read_text()
-        assert "0ld-b00t" not in died and died.startswith(f"daemon_gone boot={boot} mono_ms=2\n"), died
-        assert died.count("\n") == 2 and died.splitlines()[1].startswith(f"daemon_gone boot={boot} mono_ms="), died
-        # adv4 E2: the guard also keeps the OEM archives around the death.
-        assert (d / "archives-kept").read_text() == "daemon-gone\n"
+def owner_gone(writable):
+    with tempfile.TemporaryDirectory(prefix="waa-g-") as root:
+        d = Path(root)
+        state = d if writable else d / "persist"
+        if not writable:
+            state.mkdir(mode=0o500)
+        (d / "control").mkdir()
+        (d / "session").touch()
+        with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as sock, socket.socket(
+            socket.AF_INET, socket.SOCK_DGRAM
+        ) as dhcp:
+            inode = os.fstat(dhcp.fileno()).st_ino
+            (d / "udp").write_text(f"0: 00000000:0043 0 07 0 0 0 0 0 {inode}\n")
+            sock.bind(str(d / "control/wlan0"))
+            sock.settimeout(6)
+            ap = Hostapd(sock)
+            # adv3 D5: another boot's record is dropped at guard start, this boot's kept.
+            boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+            if writable:
+                (d / "daemon.died").write_text(f"daemon_gone boot=0ld-b00t mono_ms=1\ndaemon_gone boot={boot} mono_ms=2\n")
+            with guard(root, preexec_fn=lambda: signal.signal(signal.SIGPIPE, signal.SIG_IGN),
+                       env=dict(os.environ, WAA_STATE=str(state))) as p:
+                try:
+                    _, peer = ap.recv()
+                    ap.sock.sendto(STATUS, peer)
+                    _, peer = ap.recv()  # first loop sample: the guard is running
+                    ap.sock.sendto(STATUS, peer)
+                    time.sleep(0.3)
+                    p.stderr.close()
+                    p.wait(timeout=3)
+                finally:
+                    if p.poll() is None:
+                        p.kill()
+                        p.wait()
+                        raise AssertionError("guard kept running without its owner")
+            assert p.returncode == 1, p.returncode
+            # adv2 E6: a durable record, since the release row went to a dead pipe.
+            if not writable:
+                assert not (state / "daemon.died").exists()
+                assert (d / "archives-kept").read_text() == "daemon-gone\n"
+                return
+            died = (d / "daemon.died").read_text()
+            assert "0ld-b00t" not in died and died.startswith(f"daemon_gone boot={boot} mono_ms=2\n"), died
+            assert died.count("\n") == 2 and died.splitlines()[1].startswith(f"daemon_gone boot={boot} mono_ms="), died
+            # adv4 E2: the guard also keeps the OEM archives around the death.
+            assert (d / "archives-kept").read_text() == "daemon-gone\n"
+
+
+# adv5 codex-b 2b: a state directory that refuses file creation (read-only or
+# full persist) must not cost the archive keep.
+for writable in (True, False):
+    owner_gone(writable)
 print("PASS native guard stops when its owner is gone and leaves daemon.died")

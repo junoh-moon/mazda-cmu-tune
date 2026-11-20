@@ -117,14 +117,17 @@ elif name == "hostapd_cli":
     if (d / "no-beacon").exists():
         sys.exit(1)
     state = (d / "hostapd-state").read_text().strip() if (d / "hostapd-state").exists() else "ENABLED"
-    print(f"state={state}\nfreq=2437\nchannel=6\nbssid[0]=02:10:20:30:40:50")
+    print(f"state={state}\nfreq=2437\nchannel=6\nbssid[0]=02:10:20:30:40:50", flush=True)
+    if state == "COUNTRY_UPDATE":
+        (d / "country-status-read").touch()
 elif name == "hostapd":
     assert args == [str(d / "ap/hostapd.conf")]
     (d / "hostapd-stdin").write_text(os.readlink("/proc/self/fd/0"))
     if (d / "fail-hostapd").exists():
         sys.exit(42)
     if (d / "hostapd-state").exists():  # never enabled: exit during readiness
-        time.sleep(4)
+        while not (d / "country-status-read").exists():
+            time.sleep(.025)
         sys.exit(3)
     (d / "kind").write_text("AP")
     (d / "sys/address").write_text("02:10:20:30:40:51\n")

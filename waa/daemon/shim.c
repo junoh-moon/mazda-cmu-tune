@@ -51,7 +51,7 @@ int shim_command(const char *cmd)
     return ok ? 0 : -1;
 }
 
-int shim_state(struct receiver *s)
+int shim_state_btstart(struct receiver *s, int *btstart)
 {
     int fd = endpoint("state", O_RDONLY, S_IFREG);
     if (fd < 0)
@@ -66,9 +66,9 @@ int shim_state(struct receiver *s)
     static const char *const names[] = {
         "seq", "cmd_seq", "ended",    "wired_busy",  "teardown", "ready", "retired", "overflow", "state",
         "pin", "serial",  "last_end", "last_detail", "last_cmd", "gen",   "cleanup", "why", "drain"};
-    int *optional[] = {&s->aap_session, &s->activated, &s->pairreq};
-    const char *opt_names[] = {"aap_session", "activated", "pairreq"};
-    s->aap_session = s->activated = s->pairreq = -1;
+    int *optional[] = {&s->aap_session, &s->activated, &s->pairreq, btstart};
+    const char *opt_names[] = {"aap_session", "activated", "pairreq", "btstart"};
+    s->aap_session = s->activated = s->pairreq = *btstart = -1;
     char *values[sizeof names / sizeof names[0]] = {0}, *save = NULL;
     for (char *t = strtok_r(buf, " \t\r\n", &save); t; t = strtok_r(NULL, " \t\r\n", &save)) {
         char *eq = strchr(t, '=');
@@ -127,6 +127,12 @@ int shim_state(struct receiver *s)
     if (!s->stalled && strcmp(drain, "ok"))
         return -1;
     return 0;
+}
+
+int shim_state(struct receiver *s)
+{
+    int btstart;
+    return shim_state_btstart(s, &btstart);
 }
 
 const char *shim_blocked(const struct receiver *s)

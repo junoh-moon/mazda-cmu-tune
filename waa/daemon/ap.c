@@ -13,6 +13,26 @@
 
 static pid_t worker = -1;
 static int logs = -1;
+static int nms_refusal, preflight_owner;
+/* Each action has at most one killed child awaiting reap. A late status
+   helper must never prevent a down command from releasing the radio. */
+static pid_t pending_up, pending_down, pending_status;
+
+static void reap_pending(pid_t *pid)
+{
+    if (*pid > 0) {
+        pid_t done = waitpid(*pid, NULL, WNOHANG);
+        if (done == *pid || (done < 0 && errno == ECHILD))
+            *pid = 0;
+    }
+}
+
+void ap_reap_pending(void)
+{
+    reap_pending(&pending_up);
+    reap_pending(&pending_down);
+    reap_pending(&pending_status);
+}
 
 static pid_t launch(const char *action, int out)
 {
@@ -53,7 +73,7 @@ static pid_t launch(const char *action, int out)
     return p;
 }
 
-static void retire(pid_t p)
+static void retire(pid_t p, pid_t *pending)
 {
     /* Only this invocation and its descendants are in its private process group. */
     if (p <= 0)
@@ -66,6 +86,7 @@ static void retire(pid_t p)
             return;
         poll(NULL, 0, 20);
     } while (wpp_now_ms() < end);
+    *pending = p;
     note("ap_child_reap_pending pid=%ld", (long)p);
 }
 
@@ -73,6 +94,10 @@ static void retire(pid_t p)
 static int command(const char *action, int timeout, char *output, size_t cap)
 {
     int f[2], status;
+    pid_t *pending = !strcmp(action, "down") ? &pending_down : &pending_status;
+    reap_pending(pending);
+    if (*pending)
+        return -1;
     size_t used = 0;
     int64_t end = wpp_now_ms() + timeout;
     if (pipe2(f, O_CLOEXEC | O_NONBLOCK))
@@ -108,7 +133,7 @@ static int command(const char *action, int timeout, char *output, size_t cap)
         if (done < 0 && errno != EINTR)
             break;
         if (wpp_now_ms() >= end) {
-            retire(p);
+            retire(p, pending);
             note("ap_timeout command=%s", action);
             break;
         }
@@ -132,12 +157,12 @@ int ap_log_fd(void)
     return logs;
 }
 
-void ap_logs(void)
+static ssize_t read_logs(void)
 {
     static char line[256];
     static size_t used;
     if (logs < 0)
-        return;
+        return 0;
     char buf[512];
     ssize_t n = read(logs, buf, sizeof buf);
     if (!n) {
@@ -148,6 +173,10 @@ void ap_logs(void)
     for (ssize_t i = 0; i < n; i++) {
         if (buf[i] == '\n') {
             line[used] = 0;
+            if (!strcmp(line, "waa-ap: NMS is using wlan0"))
+                nms_refusal = 1;
+            else if (nms_refusal && !strncmp(line, "waa-ap: preflight blm owner=", 28))
+                preflight_owner = 1;
             /* Only the helper's own diagnostics; never log child output or configs. */
             if (!strncmp(line, "waa-ap: ", 8))
                 note("ap %s", line + 8);
@@ -155,19 +184,33 @@ void ap_logs(void)
         } else if (used + 1 < sizeof line)
             line[used++] = buf[i];
     }
+    return n;
+}
+
+void ap_logs(void)
+{
+    read_logs();
+}
+
+int ap_preflight_owner(void)
+{
+    return preflight_owner;
 }
 
 int ap_start(void)
 {
-    int f[2];
-    if (pipe2(f, O_CLOEXEC | O_NONBLOCK))
-        return -1;
     /* A guard can yield just before its last diagnostic pipe reaches EOF. */
     if (logs >= 0) {
         ap_logs();
         if (logs >= 0)
             close(logs);
+        logs = -1;
     }
+    nms_refusal = preflight_owner = 0;
+    reap_pending(&pending_up);
+    int f[2];
+    if (pending_up || pipe2(f, O_CLOEXEC | O_NONBLOCK))
+        return -1;
     worker = launch("up", f[1]);
     close(f[1]);
     logs = f[0];
@@ -187,6 +230,8 @@ int ap_worker_alive(void)
     pid_t rc = waitpid(worker, &status, WNOHANG);
     if (!rc || (rc < 0 && errno == EINTR))
         return 1;
+    /* A health tick can reap the supervisor before poll delivers its last rows. */
+    for (int chunks = 0; chunks < 128 && read_logs() > 0; chunks++) {}
     note("ap_worker_exit status=%d", rc > 0 ? status : -1);
     worker = -1;
     return 0;
@@ -208,7 +253,7 @@ int ap_down(void)
     while (worker > 0 && ap_worker_alive() && wpp_now_ms() < end)
         poll(NULL, 0, 20);
     if (worker > 0) {
-        retire(worker);
+        retire(worker, &pending_up);
         worker = -1;
         rc = ap_release_journal();
     }

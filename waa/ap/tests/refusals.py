@@ -55,6 +55,7 @@ with tempfile.TemporaryDirectory(prefix="waa-ap-safety-") as tmp:
     (d / "hostapd-state").write_text("COUNTRY_UPDATE")
     r = call("up", "6", "5288")
     assert r.returncode and "hostapd exited during readiness" in r.stderr, r.stderr
+    assert (d / "country-status-read").exists()
     assert "hostapd raw_state=COUNTRY_UPDATE status_rc=0" in r.stderr, r.stderr
     (d / "hostapd-state").unlink()
     (d / "ap/stop").touch()

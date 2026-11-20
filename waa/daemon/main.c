@@ -44,7 +44,7 @@ static struct {
     unsigned creds_requested, creds_written;
     int64_t next_deferred;
     char deferred[80];
-    const char *blocked, *shim_exit;
+    const char *blocked, *shim_exit, *handsfree;
     char wait_reason[sizeof ((struct receiver *)0)->reply];
     char path[32], serial[64], ip[16], mac[18], ssid[33], key[64];
     char shim_phase[16], shim_gen[64], ready[PATH_MAX], session[PATH_MAX], wired_gen[64];
@@ -719,11 +719,14 @@ static const char *handsfree_peer(dbus_int32_t fields[4])
     return reason;
 }
 
-static void observe_activation(const struct receiver *s)
+int shim_state_btstart(struct receiver *s, int *btstart);
+
+static void observe_activation(const struct receiver *s, int btstart)
 {
     int64_t now = wpp_now_ms();
     if (!d.connected_at) {
         d.connected_at = now;
+        d.handsfree = "unchecked";
         d.fallback_due = now + 2000;
         d.activation_due = now + 15000;
         note("tcp_accepted source=active starting_to_active_ms=%lld",
@@ -744,6 +747,7 @@ static void observe_activation(const struct receiver *s)
         return;
     }
     if (now >= d.activation_due) {
+        note("activation_timeout btstart=%d handsfree=%s pairreq=%d", btstart, d.handsfree, s->pairreq);
         fail_handoff("activation-timeout");
         return;
     }
@@ -761,15 +765,17 @@ static void observe_activation(const struct receiver *s)
     struct receiver latest;
     now = wpp_now_ms();
     d.fallback_due = now + 1000;
-    if (shim_state(&latest) || strcmp(latest.gen, s->gen) || strcmp(latest.serial, s->serial) ||
+    if (shim_state_btstart(&latest, &btstart) || strcmp(latest.gen, s->gen) || strcmp(latest.serial, s->serial) ||
         latest.ended != s->ended || strcmp(latest.state, "active") || latest.pairreq != 0 ||
         latest.activated != 0 || latest.wired || latest.teardown || latest.retired ||
         latest.overflow || latest.stalled || strcmp(latest.pin, "ok") || stopping ||
         wpp_now_ms() >= d.activation_due)
         return;
-    if (reason) {
-        note("activation_fallback skipped=%s connected_ms=%lld service=%d state=%d device=%d result=%d",
-             reason, (long long)(now - d.connected_at), fields[0], fields[1], fields[2], fields[3]);
+    d.handsfree = reason ? reason : "qualified";
+    if (btstart != 1 || reason) {
+        note("activation_fallback skipped=%s connected_ms=%lld service=%d state=%d device=%d result=%d btstart=%d handsfree=%s",
+             reason ? reason : "btstart", (long long)(now - d.connected_at),
+             fields[0], fields[1], fields[2], fields[3], btstart, d.handsfree);
         return;
     }
     d.fallback_due = 0;
@@ -792,7 +798,8 @@ static void observe_activation(const struct receiver *s)
 static void receiver_tick(void)
 {
     struct receiver s;
-    if (shim_state(&s)) {
+    int btstart;
+    if (shim_state_btstart(&s, &btstart)) {
         if (shim_control_gone())
             release_generation("fifo-loss", d.shim_gen);
         else
@@ -858,7 +865,7 @@ static void receiver_tick(void)
         d.owned = 0;
         finish("shim-identity-changed", 1);
     } else if (d.phase == OFFERED && !strcmp(s.state, "active") && !d.active) {
-        observe_activation(&s);
+        observe_activation(&s, btstart);
     }
 }
 
@@ -1187,6 +1194,8 @@ static void observe_idle_shim(int worker)
     generation_ended(&s);
     if (d.shim_exit)
         return;
+    if (d.phase != WAIT_AP || s.wired)
+        listen_dial(0);
     listen_observe(&s, !d.recovery && !d.record.stopped && !stopping &&
                    !d.retiring && !d.owned && !d.fatal);
     if (s.overflow && !overflow_seen)
@@ -1217,10 +1226,42 @@ static void minute_sample(const char *transport, int64_t *next, int64_t *until)
     int64_t now = wpp_now_ms();
     if (now >= *next) {
         resource_sample(transport, SAMPLE_MINUTE);
+        int log = open("daemon.log", O_WRONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
+        if (log < 0 || fsync(log))
+            note("minute_log_sync_failed errno=%d", errno);
+        if (log >= 0)
+            close(log);
         *next = now + SAMPLE_MS;
     }
     if (*next < *until)
         *until = *next;
+}
+
+void ap_reap_pending(void);
+int ap_preflight_owner(void);
+int nms_radio_idle(void);
+
+/* After a definite preflight refusal, use only existing health ticks. Bound
+   observations to the first eligible minute per dial, even if IPC is slow. */
+static int stock_retry_ready(int health, int64_t now)
+{
+    static unsigned dial;
+    static int64_t until;
+    if (!d.ap_released || strcmp(d.record.reason, "ap-stock-owner"))
+        return 1;
+    if (!health)
+        return 0;
+    if (dial != d.dial_id) {
+        dial = d.dial_id;
+        until = now + 60000;
+        note("ap_retry waiting=stock-owner dial=%u window_ms=60000", dial);
+    }
+    if (now >= until || !nms_radio_idle())
+        return 0;
+    /* Memory or boot markers may still block admission beyond this window.
+       ap.sh checks live ownership again when those prerequisites recover. */
+    strcpy(d.record.reason, "ap-stock-idle");
+    return 1;
 }
 
 static int radio_boot_ready(void)
@@ -1300,6 +1341,7 @@ static int run(void)
         }
         int health = now >= next_bds;
         if (health) {
+            ap_reap_pending();
             if (stop_requested())
                 break;
             next_bds = now + QUERY_MS;
@@ -1329,7 +1371,7 @@ static int run(void)
                 finish("quiesce", 0);
         } else if (!d.recovery && !cleaning_worker && !worker_started && d.record.pid &&
                    (!d.ap_released || (d.phase == WAIT_AP && !d.retiring && !d.wired)) &&
-                   now >= next_memory) {
+                   now >= next_memory && stock_retry_ready(health, now)) {
             long memory = available_kib();
             if (memory < ADMIT_KIB) {
                 if (!next_memory)
@@ -1369,9 +1411,12 @@ static int run(void)
                     finish("ap-lost", 1);
                 d.ap_released = 1;
                 if (!d.record.stopped) {
-                    if (d.record.radio == AP_RETRY_USED)
+                    int yielded = !alive && !ap_was_ready && ap_preflight_owner();
+                    if (d.record.radio == AP_RETRY_USED && !yielded)
                         stop_offers("ap-retry-exhausted");
                     else {
+                        if (yielded)
+                            strcpy(d.record.reason, "ap-stock-owner");
                         d.record.radio = AP_WAIT_DIAL;
                         persist();
                         if (waiting && d.pty >= 0)

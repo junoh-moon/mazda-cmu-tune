@@ -31,19 +31,20 @@ class Evidence(test_daemon.Trial):
         self.logged("bca_ready")
         wait_for(lambda: (self.root / "guard-samples").exists(), 12)
         (self.root / "guard-error").unlink()
-        self.logged("ap arp_first ip=192.168.53.100 flags=0x2", 20)
-        self.logged("ap receiver_rule packets=3 at=first-nonzero", 20)
+        # Bound observation generously across the real guard’s 16 s sample period.
+        self.logged("ap arp_first ip=192.168.53.100 flags=0x2", 35)
+        self.logged("ap receiver_rule packets=3 at=first-nonzero", 35)
         self.assertNotIn("6a:11:22", self.log())
         # The fake udhcpd used to exit after 90 s; it now lives until stopped.
         # One more guard sample (16 s later) checks the DHCP socket again.
         samples = self.root / "guard-samples"
         seen = len(samples.read_text().splitlines())
-        wait_for(lambda: len(samples.read_text().splitlines()) >= seen + 1, 20)
+        wait_for(lambda: len(samples.read_text().splitlines()) >= seen + 1, 35)
         dhcp_pid = int((self.root / "ap/dhcp.child").read_text().split()[0])
         os.kill(dhcp_pid, 0)
         self.assertNotIn("guard releasing AP: DHCP socket", self.log())
         (self.root / "guard-mode").write_text("1")
-        self.logged("guard releasing AP: NMS owner or mode", 20)
+        self.logged("guard releasing AP: NMS owner or mode", 35)
         self.logged("ap receiver_rule packets=3 at=release")
 
 

@@ -215,9 +215,14 @@ void listen_observe(const struct receiver *s, int admit)
     if (!admit || !eligible || (l.phase != FIRST && !retry))
         return;
     int fresh_dial = dial_present && !dial_until;
-    if (!l.edge && !(retry && (fresh_dial || now < dial_until)))
+    /* A withdrawn request has no outstanding worker. A long-held dial can
+       keep trying at most four times a minute after its initial window. */
+    int long_hold = l.phase == WORKER_BUSY && dial_present && dial_until && now >= dial_until;
+    if (!l.edge && !(retry && (fresh_dial || now < dial_until || long_hold)))
         return;
     int cooldown = l.phase == WORKER_BUSY || (!l.edge && !fresh_dial) ? 5000 : 1000;
+    if (long_hold)
+        cooldown = 15000;
     if (retry && now - l.sent < cooldown)
         return;
     long memory = available_kib();
@@ -228,7 +233,7 @@ void listen_observe(const struct receiver *s, int admit)
         return;
     }
     /* An AP or memory wait can precede the first eligible retry. Allow
-       recovery over the 25 s stock stall, then require a new dial or edge. */
+       the fast cadence across the observed 25 s stock stall. */
     if (retry && fresh_dial)
         dial_until = now + 45000;
     l.low_memory = l.edge = l.warned = 0;

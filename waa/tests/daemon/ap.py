@@ -45,6 +45,9 @@ elif action == "down":
     (run / "address").unlink(missing_ok=True)
     (run / "stop").unlink(missing_ok=True)
 elif action == "status":
+    if (run / "block-status").exists():
+        (run / "delay-waitpid").write_text(str(os.getpid()))
+        time.sleep(15)
     ready = (run / "ready").exists() and (run / "worker").exists()
     print("ready=" + ("yes" if ready else "no"))
     mac = (

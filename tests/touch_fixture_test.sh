@@ -795,9 +795,9 @@ cat > "$G/mx5dr-guard" <<EOF
 [ ! -f "$F/gs.fail" ] || exit 2
 [ ! -f "$F/gs.hook" ] || . "$F/gs.hook"
 arm=absent; [ ! -e "$G/waa-consumed" ] || arm=consumed; [ ! -e "$G/waa-arm" ] || arm=pending
-VERIFY=ok PERSIST=enabled INPUTS=ok WSTATE=ok THIS=none ARM= PROB=no CONF=no
+VERIFY=ok PERSIST=enabled INPUTS=ok WSTATE=ok THIS=none ARM= PROB=no CONF=no SEL=no
 [ ! -f "$F/gs" ] || . "$F/gs"
-printf 'status_schema=1\nverify=%s\npersist=%s\nprobation=%s\nconfirmed_this_boot=%s\nwaa_arm=%s\nwaa_inputs=%s\nwaa_state=%s\nwaa_this_boot=%s\n' "\$VERIFY" "\$PERSIST" "\$PROB" "\$CONF" "\${ARM:-\$arm}" "\$INPUTS" "\$WSTATE" "\$THIS"
+printf 'status_schema=1\nverify=%s\npersist=%s\nprobation=%s\nselected_this_boot=%s\nconfirmed_this_boot=%s\nwaa_arm=%s\nwaa_inputs=%s\nwaa_state=%s\nwaa_this_boot=%s\n' "\$VERIFY" "\$PERSIST" "\$PROB" "\$SEL" "\$CONF" "\${ARM:-\$arm}" "\$INPUTS" "\$WSTATE" "\$THIS"
 EOF
 chmod +x "$G/mx5dr-guard"
 waa_stick() {
@@ -1030,6 +1030,14 @@ check 'cannot be turned on: the phone motion option' 'screen 2 | grep -q "turned
 # adv3 fix A1: the product's probation (the start after an install not yet confirmed)
 wreset; waa_stick; prepared; echo 'PROB=yes' > "$F/gs"; touch_run 1 0
 check 'cannot be turned on yet: AA DR was just installed (probation); no TURN ON' 'screen 2 | grep -q "^--confirm|Wireless Android Auto can.t be turned on yet: AA DR was just installed. Restart the car, wait 2 minutes, then try again." && grep -q "^--confirm|BACK|REFRESH|" "$F/dpress" && ! grep -q "TURN ON" "$F/dpress" && wlog "probation=yes"'
+# round 4 S1: a restarted start that only waits for its confirmation (selected, confirm pending)
+# is told to wait and REFRESH, not to restart again; an unclear pairing keeps the restart text
+wreset; waa_stick; prepared; printf 'PROB=yes\nSEL=yes\nCONF=pending\n' > "$F/gs"; touch_run 1 0
+check 'probation, this start selected and waiting for its confirmation: wait and REFRESH (8c)' 'screen 2 | grep -q "^--confirm|Wireless Android Auto can.t be turned on yet: AA DR is still checking this start. Wait 2 minutes, then press REFRESH. " && ! grep -q "TURN ON" "$F/dpress" && wlog "probation=wait"'
+for gs in 'SEL=no CONF=pending' 'SEL=yes CONF=no' 'SEL= CONF=pending'; do
+    wreset; waa_stick; prepared; printf 'PROB=yes\n%s\n' "$gs" | tr ' ' '\n' > "$F/gs"; touch_run 1 0
+    check "probation, $gs: the restart text (8b), never the wait text" 'screen 2 | grep -q "Restart the car, wait 2 minutes" && ! seen "still checking"'
+done
 wreset; waa_stick; prepared; printf 'PROB=yes\nCONF=yes\n' > "$F/gs"; touch_run 1 0
 check 'probation with this start confirmed: off, TURN ON offered' 'screen 2 | grep -q "Wireless Android Auto is off." && grep -q "^--3-button-dialog|BACK|REFRESH|TURN ON|0$" "$F/dpress"'
 wreset; waa_stick; prepared; echo 'VERIFY=bad' > "$F/gs"; touch_run 1 0

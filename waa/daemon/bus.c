@@ -64,9 +64,9 @@ void bca_subscribe(DBusConnection *c)
                        NULL);
 }
 
-int bca_owner(DBusConnection *c, char owner[256])
+static int bus_owner(DBusConnection *c, const char *svc, char owner[256])
 {
-    const char *svc = BCA, *name;
+    const char *name;
     owner[0] = 0;
     DBusMessage *m = dbus_message_new_method_call(DBUS_SERVICE_DBUS, DBUS_PATH_DBUS,
                                                   DBUS_INTERFACE_DBUS, "GetNameOwner");
@@ -80,6 +80,38 @@ int bca_owner(DBusConnection *c, char owner[256])
     if (r)
         dbus_message_unref(r);
     return owner[0] != 0;
+}
+
+int bca_owner(DBusConnection *c, char owner[256])
+{
+    return bus_owner(c, BCA, owner);
+}
+
+/* Confirm NMS returned (success, idle) for wlan0 on the stock service bus.
+   The normal AP preflight repeats its ownership checks before mutation. */
+int nms_radio_idle(void)
+{
+    DBusConnection *c = bus_open(setting("WAA_SERVICE_BUS", "unix:path=/tmp/dbus_service_socket"));
+    if (!c)
+        return 0;
+    char owner[256];
+    int idle = 0;
+    if (bus_owner(c, "com.jci.blm_nms", owner)) {
+        DBusMessage *m = dbus_message_new_method_call(owner, "/com/jci/blm_nms", "com.jci.blm_nms",
+                                                      "WIFI_GetMode");
+        dbus_int32_t iface = 100, rc, mode;
+        if (m && dbus_message_append_args(m, DBUS_TYPE_INT32, &iface, DBUS_TYPE_INVALID)) {
+            DBusMessage *r = bus_call(c, m);
+            idle = r && dbus_message_has_sender(r, owner) && dbus_message_has_signature(r, "ii") &&
+                   dbus_message_get_args(r, NULL, DBUS_TYPE_INT32, &rc, DBUS_TYPE_INT32, &mode,
+                                         DBUS_TYPE_INVALID) && !rc && !mode;
+            if (r)
+                dbus_message_unref(r);
+        } else if (m)
+            dbus_message_unref(m);
+    }
+    bus_close(c);
+    return idle;
 }
 
 /* Keep the readiness sample, activation queries and signals on one baseline. */

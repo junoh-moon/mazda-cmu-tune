@@ -1228,6 +1228,27 @@ static void minute_sample(const char *transport, int64_t *next, int64_t *until)
         *until = *next;
 }
 
+int ap_preflight_owner(void);
+int nms_radio_idle(void);
+
+/* After a definite preflight refusal, use only existing health ticks. Bound
+   observations to the first eligible minute per dial, even if IPC is slow. */
+static int stock_retry_ready(int health, int64_t now)
+{
+    static unsigned dial;
+    static int64_t until;
+    if (!d.ap_released || strcmp(d.record.reason, "ap-stock-owner"))
+        return 1;
+    if (!health)
+        return 0;
+    if (dial != d.dial_id) {
+        dial = d.dial_id;
+        until = now + 60000;
+        note("ap_retry waiting=stock-owner dial=%u window_ms=60000", dial);
+    }
+    return now < until && nms_radio_idle();
+}
+
 static int radio_boot_ready(void)
 {
     char path[PATH_MAX];
@@ -1334,7 +1355,7 @@ static int run(void)
                 finish("quiesce", 0);
         } else if (!d.recovery && !cleaning_worker && !worker_started && d.record.pid &&
                    (!d.ap_released || (d.phase == WAIT_AP && !d.retiring && !d.wired)) &&
-                   now >= next_memory) {
+                   now >= next_memory && stock_retry_ready(health, now)) {
             long memory = available_kib();
             if (memory < ADMIT_KIB) {
                 if (!next_memory)
@@ -1374,9 +1395,12 @@ static int run(void)
                     finish("ap-lost", 1);
                 d.ap_released = 1;
                 if (!d.record.stopped) {
-                    if (d.record.radio == AP_RETRY_USED)
+                    int yielded = !alive && !ap_was_ready && ap_preflight_owner();
+                    if (d.record.radio == AP_RETRY_USED && !yielded)
                         stop_offers("ap-retry-exhausted");
                     else {
+                        if (yielded)
+                            strcpy(d.record.reason, "ap-stock-owner");
                         d.record.radio = AP_WAIT_DIAL;
                         persist();
                         if (waiting && d.pty >= 0)

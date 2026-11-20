@@ -1586,6 +1586,58 @@ class Trial(unittest.TestCase):
                            timeout=30, check=True)
             wait_for(lambda: os.waitpid(supervisor, os.WNOHANG)[0] == supervisor, 5)
 
+    def test_stock_radio_owner_releases_held_dial(self):
+        self.use_clock()
+        self.prepare_guard()
+        (self.root / "guard-error").unlink()
+        for mode in ("mode", "guard-mode"):
+            (self.root / mode).write_text("1")
+        self.start(bus=False, ready=False)
+        self.logged("bca_ready")
+        m, link = self.connect()
+        self.addCleanup(os.close, m)
+        self.expect_hold(link)
+        self.logged("ap NMS is using wlan0")
+        self.logged("ap_retry requires=eligible-dial")
+        self.logged("ap_retry waiting=stock-owner")
+        self.advance(15)
+        self.assertEqual(self.log().count("ap_start bds="), 1)
+        self.assertEqual((self.root / "rules").read_text(), "")
+        self.assertFalse((self.root / "address").exists())
+        self.assertNotIn("ap_retry remaining=0", self.log())
+        self.memory(150 * 1024 - 1)
+        for mode in ("mode", "guard-mode"):
+            (self.root / mode).write_text("0")
+        self.advance(15)
+        self.assertEqual(self.log().count("ap_start bds="), 1)
+        self.memory(150 * 1024)
+        self.advance(15)
+        link.expect(1, 12)
+        self.assertEqual(self.log().count("ap_retry remaining=0"), 1)
+        self.assertEqual(self.log().count("ap_start bds="), 2)
+
+    def test_stock_radio_observation_window(self):
+        self.use_clock()
+        self.prepare_guard()
+        (self.root / "mode").write_text("2")
+        (self.root / "guard-mode").write_text("2")
+        (self.root / "guard-error").unlink()
+        self.start(bus=False, ready=False)
+        self.logged("bca_ready")
+        master, link = self.connect()
+        self.addCleanup(os.close, master)
+        self.expect_hold(link)
+        self.logged("ap_retry waiting=stock-owner")
+        samples = self.root / "guard-samples"
+        wait_for(samples.exists)
+        for _ in range(12):
+            self.advance(5)
+        seen = samples.read_text()
+        self.assertLessEqual(len(seen.splitlines()), 12)
+        self.advance(65)
+        self.assertEqual(samples.read_text(), seen)
+        self.assertNotIn("ap_retry remaining=0", self.log())
+
     def test_real_ap_script_and_native_guard(self):
         self.prepare_guard()
         # The stock hostapd reports stations only to an ATTACHed monitor.

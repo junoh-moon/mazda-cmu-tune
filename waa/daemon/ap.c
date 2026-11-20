@@ -13,6 +13,7 @@
 
 static pid_t worker = -1;
 static int logs = -1;
+static int nms_refusal, preflight_owner;
 
 static pid_t launch(const char *action, int out)
 {
@@ -132,12 +133,12 @@ int ap_log_fd(void)
     return logs;
 }
 
-void ap_logs(void)
+static ssize_t read_logs(void)
 {
     static char line[256];
     static size_t used;
     if (logs < 0)
-        return;
+        return 0;
     char buf[512];
     ssize_t n = read(logs, buf, sizeof buf);
     if (!n) {
@@ -148,6 +149,10 @@ void ap_logs(void)
     for (ssize_t i = 0; i < n; i++) {
         if (buf[i] == '\n') {
             line[used] = 0;
+            if (!strcmp(line, "waa-ap: NMS is using wlan0"))
+                nms_refusal = 1;
+            else if (nms_refusal && !strncmp(line, "waa-ap: preflight blm owner=", 28))
+                preflight_owner = 1;
             /* Only the helper's own diagnostics; never log child output or configs. */
             if (!strncmp(line, "waa-ap: ", 8))
                 note("ap %s", line + 8);
@@ -155,6 +160,17 @@ void ap_logs(void)
         } else if (used + 1 < sizeof line)
             line[used++] = buf[i];
     }
+    return n;
+}
+
+void ap_logs(void)
+{
+    read_logs();
+}
+
+int ap_preflight_owner(void)
+{
+    return preflight_owner;
 }
 
 int ap_start(void)
@@ -168,6 +184,7 @@ int ap_start(void)
         if (logs >= 0)
             close(logs);
     }
+    nms_refusal = preflight_owner = 0;
     worker = launch("up", f[1]);
     close(f[1]);
     logs = f[0];
@@ -187,6 +204,8 @@ int ap_worker_alive(void)
     pid_t rc = waitpid(worker, &status, WNOHANG);
     if (!rc || (rc < 0 && errno == EINTR))
         return 1;
+    /* A health tick can reap the supervisor before poll delivers its last rows. */
+    for (int chunks = 0; chunks < 128 && read_logs() > 0; chunks++) {}
     note("ap_worker_exit status=%d", rc > 0 ? status : -1);
     worker = -1;
     return 0;

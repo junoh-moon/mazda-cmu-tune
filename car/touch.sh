@@ -1010,15 +1010,21 @@ waa_read() {
        [ "$(waa_field status_schema)" = 1 ]; then W_G=ok; fi
     W_VERIFY=$(waa_field verify); W_PERSIST=$(waa_field persist); W_ARM=$(waa_field waa_arm)
     # the product's probation: wireless waits for the first confirmed start after an install.
-    # W_PROB=wait: this start was selected and only waits for its confirmation (about 90 s);
-    # anything else in probation (the install start itself, an unclear reading) needs a restart.
+    # W_PROB=wait: this start was selected and only waits for its confirmation, which runs once,
+    # 90 s after the start script's guard block (about 2 minutes after power-on). Still pending at
+    # 5 minutes means that one run failed: a restart is the way out, as for anything else in
+    # probation (the install start itself, an unclear reading or uptime).
     W_PROB=no
     if [ "$(waa_field probation)" = yes ] && [ "$(waa_field confirmed_this_boot)" != yes ]; then
         W_PROB=yes
-        [ "$(waa_field selected_this_boot):$(waa_field confirmed_this_boot)" != yes:pending ] || W_PROB=wait
+        if [ "$(waa_field selected_this_boot):$(waa_field confirmed_this_boot)" = yes:pending ] &&
+           [ "$(uptime_s)" -lt 300 ] 2>/dev/null; then W_PROB=wait; fi
     fi
     W_INPUTS=$(waa_field waa_inputs); W_STATE=$(waa_field waa_state); W_THIS=$(waa_field waa_this_boot)
     W_IMU=on; there "$MX5/bt-off" && W_IMU=off
+    # why the wireless stop marker was written (its first word): only a reset in a wireless start
+    # is cleared by SAVE LOGS; the others stay until REMOVE + INSTALL
+    W_LATCH=$(awk 'NR == 1 {print $1; exit}' "$WAA_DIR/disable-next-start" 2>/dev/null)
     W_PRODUCT=ok
     if [ ! -f "$MX5/installed.txt" ]; then W_PRODUCT=not_installed
     elif there "$MX5/pending"; then W_PRODUCT=transaction
@@ -1050,12 +1056,15 @@ waa_read() {
                     # running: the lifetime lock, the installed daemon alive, its record of this boot
                     if [ "$W_DAEMON" = yes ] && [ "$W_DBOOT" = "$W_B1" ]; then
                         WT=running; [ "$W_DSTOP" = no ] || WT=offers_stopped
+                        case "$W_STATE" in waa_bt_fail|waa_disabled) WT=offers_stopped;; esac
                     else WR=lock_holder; fi
                 elif [ "$W_EXIT" = yes ]; then WT=ended
                 else
                     case "$W_START:$W_STATE" in
                         failed=storage*|failed=snapshot*) WT=failed:storage;;
-                        *:waa_bt_fail|*:waa_disabled|*:daemon_stop) WT=ended;;
+                        # it latched itself in this start: "stopped itself for this start"
+                        *:waa_bt_fail|*:waa_disabled) WT=offers_stopped;;
+                        *:daemon_stop) WT=ended;;
                         *) if [ "$W_UP" -lt 150 ]; then WT=starting; else WT=unconfirmed; fi;;
                     esac
                 fi;;
@@ -1069,7 +1078,8 @@ waa_read() {
         case "$W_STATE" in ok|daemon_stop|waa_bt_fail|waa_disabled|state_missing|daemon_lock_held) ;; *) WR=${WR:-state_unreadable};; esac
     fi
     if [ -n "$WR" ]; then WS=unknown
-    elif [ "$W_STATE" = waa_bt_fail ] || [ "$W_STATE" = waa_disabled ]; then WS=blocked
+    # a latch written in this wireless start is this start's own stop (above), not "last time"
+    elif [ "$W_THIS" != yes:ok ] && { [ "$W_STATE" = waa_bt_fail ] || [ "$W_STATE" = waa_disabled ]; }; then WS=blocked
     elif [ "$WN" = wireless ]; then WS=requested
     else
         case "$WT" in normal|refused)
@@ -1173,10 +1183,15 @@ waa_status_text() {
             esac;;
         *)
             case "$WS:$W_STATE:$WR" in
-                # a Bluetooth stop stays until REMOVE + INSTALL; the other one is cleared by a
-                # verified SAVE LOGS (prune_logs.sh), after which TURN ON is offered again
+                # a Bluetooth or setup stop stays until REMOVE + INSTALL; a reset in a wireless
+                # start is cleared by a verified SAVE LOGS (prune_logs.sh), then TURN ON is offered
+                blocked:waa_disabled:*) case "$W_LATCH" in
+                        reason=reset-in-wireless-boot) r='it stopped itself last\ntime. BACK, SAVE LOGS keeps the\ndetails; then it can be turned on.';;
+                        reason=bt-fail-write-failed) r='Bluetooth problem last\ntime. BACK, SAVE LOGS keeps the\ndetails. To try again: REMOVE,\nthen INSTALL.';;
+                        reason=pin-failed|reason=credentials-unavailable) r='a setup check failed\nlast time. BACK, SAVE LOGS keeps\nthe details. To try again: REMOVE,\nthen INSTALL.';;
+                        *) r='it stopped itself last\ntime. BACK, SAVE LOGS keeps the\ndetails.';;
+                    esac;;
                 blocked:waa_bt_fail:*|*:bt_fence) r='Bluetooth problem last\ntime. BACK, SAVE LOGS keeps the\ndetails. To try again: REMOVE,\nthen INSTALL.';;
-                blocked:*) r='it stopped itself last\ntime. BACK, SAVE LOGS keeps the\ndetails; then it can be turned on.';;
                 *:aadr) r='AA DR is not running.\nFix it with MORE, TOOLS, REINSTALL.';;
                 *:space) r='not enough space on\nthe CMU.';;
                 *:firmware) r='this CMU version is\nnot supported.';;
@@ -1252,7 +1267,9 @@ waa_turn_on() {
 waa_screens() {
     WAA_CTX=yes
     w_rounds=0; w_once=no
-    while [ "$w_rounds" -lt 8 ]; do   # bounded in case dialogs fail
+    # bounded in case a dialog keeps answering without a person; high enough that an owner who
+    # presses REFRESH through a "wait 2 minutes" screen is not dropped without a word
+    while [ "$w_rounds" -lt 40 ]; do
         w_rounds=$((w_rounds + 1))
         waa_read "$1"; waa_status_text
         case "$W_BTN" in

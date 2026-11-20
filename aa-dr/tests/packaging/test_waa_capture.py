@@ -216,6 +216,30 @@ class WirelessEvidence(unittest.TestCase):
         self.assertIn('is not in the archive with its current size; nothing deleted', r.stderr)
         self.assertNotIn('waa_latch=', r.stdout)
         self.assertTrue(latch.exists())
+        # every check passed but removing the exported journal fails (I/O error): prune fails,
+        # nothing says cleared and the marker stays (codex-b round 5 finding 1)
+        tools = f.root.parent / 'faulty-tools'
+        tools.mkdir(exist_ok=True)
+        (tools / 'rm').write_text('#!/bin/sh\ncase "$*" in *trace.*.jsonl*) echo "rm: I/O error" >&2; exit 1;; esac\nexec /bin/rm "$@"\n')
+        (tools / 'rm').chmod(0o755)
+        faulty = dict(f.env, PATH=str(tools) + os.pathsep + f.env['PATH'])
+        r = subprocess.run(['sh', str(f.fixture.bundle / 'prune_logs.sh'), str(save())],
+                           env=faulty, capture_output=True, text=True, timeout=30)
+        self.assertNotEqual(r.returncode, 0, r.stdout)
+        self.assertIn('then failed at trace.0.jsonl', r.stderr)
+        self.assertNotIn('waa_latch=', r.stdout)
+        self.assertTrue(latch.exists())
+        # the journals are gone and synced, the marker is unlinked, then the sync fails: the row
+        # says so instead of "kept"
+        (tools / 'rm').unlink()
+        (tools / 'sync').write_text('#!/bin/sh\n[ -e %s ] || exit 1\nexec /bin/sync "$@"\n' % latch)
+        (tools / 'sync').chmod(0o755)
+        r = subprocess.run(['sh', str(f.fixture.bundle / 'prune_logs.sh'), str(save())],
+                           env=faulty, capture_output=True, text=True, timeout=30)
+        self.assertIn('waa_latch=unlinked_not_synced file=disable-next-start reason=sync_failed', r.stdout)
+        self.assertFalse(latch.exists())
+        (tools / 'sync').unlink()
+        latch.write_text('reason=reset-in-wireless-boot boot=x\n')
         # exported and verified: cleared, with its row; bt-fail and the product marker stay
         r = prune(save())
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
@@ -227,6 +251,29 @@ class WirelessEvidence(unittest.TestCase):
         r = prune(save())
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertNotIn('waa_latch=', r.stdout)
+
+    def test_verified_save_keeps_stop_markers_of_other_reasons(self):
+        """Round 5 S2 (opus-a L1): a verified save clears only reason=reset-in-wireless-boot;
+        the daemon's Bluetooth and setup reasons stay until REMOVE + INSTALL."""
+        f = self.fixture(test_debug_export.DebugExportTests)
+        state = f.base.parent / 'waa'
+        state.mkdir(mode=0o700)
+        latch = state / 'disable-next-start'
+        boot = (f.root / 'proc/sys/kernel/random/boot_id').read_text().strip()
+        (f.base / 'logs/capture.done').write_text(boot + '\n')
+        for reason in ('bt-fail-write-failed', 'pin-failed', 'credentials-unavailable'):
+            with self.subTest(reason=reason):
+                latch.write_text('reason=%s boot=x\n' % reason)
+                for old in f.dest.glob('mx5dr-logs-*'):
+                    old.unlink()
+                r = f.run_export()
+                self.assertIn('wireless_export=verified', r.stdout, r.stderr)
+                archive, = f.dest.glob('mx5dr-logs-*.tar')
+                r = subprocess.run(['sh', str(f.fixture.bundle / 'prune_logs.sh'), str(archive)],
+                                   env=f.env, capture_output=True, text=True, timeout=30)
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                self.assertIn('waa_latch=kept file=disable-next-start reason=not_a_reset', r.stdout)
+                self.assertTrue(latch.exists())
 
     def test_verified_purge_rechecks_bytes_and_processes(self):
         f = self.fixture(test_purge.PurgeTests)

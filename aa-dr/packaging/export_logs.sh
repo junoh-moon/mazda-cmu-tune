@@ -206,7 +206,16 @@ printf 'oem_log_scope=retained_unknown_boot\n' >> "$report"
 oem_log_directory running "$ROOT/var/log/running_log"
 # The wireless daemon's copy of the newest archived segments at its first
 # failure of the boot (tmpfs, raw like the ring itself; adv3 fable-b T1).
-[ ! -d "$ROOT/tmp/waa-oem" ] || oem_log_directory incident "$ROOT/tmp/waa-oem"
+# They live on the RAM disk: after a power cut (or with no failure yet) there are none, and the
+# report says so instead of staying silent (adv5 opus-b E-a1). Only final segment names count; the
+# daemon copies under a dot name (.log_*.part) and renames when complete, and "*" skips dot names.
+incident_kept=0
+for log_file in "$ROOT/tmp/waa-oem"/log_*.tar.gz; do [ ! -f "$log_file" ] || incident_kept=1; done
+if [ "$incident_kept" = 1 ] || [ -L "$ROOT/tmp/waa-oem" ]; then
+    oem_log_directory incident "$ROOT/tmp/waa-oem"   # a symlink reads as unavailable there
+else
+    printf 'oem_logs.incident=absent\n' >> "$report"
+fi
 [ "$persist_ok" != 1 ] || oem_log_directory errors "$persist/log/error_logs"
 
 # SM writes its reset reports (meminfo, ps, top, kernel thread stacks, df, dmesg) to /data just

@@ -199,7 +199,12 @@ class DebugExportTests(unittest.TestCase):
         keep = self.root / 'tmp/waa-oem'
         keep.mkdir(parents=True, mode=0o700)
         (keep / 'log_0007.tar.gz').write_bytes(b'kept archive bytes')
+        # adv5 codex-b 2: a copy in progress has a dot name and is never selected
+        (keep / '.log_0008.tar.gz.part').write_bytes(b'partial')
         with self.archive(self.run_export()) as tar:
+            self.assertFalse(any('0008' in m.name for m in tar))
+            self.assertNotIn('oem_logs.incident=absent',
+                             tar.extractfile(self.member(tar, 'collection.txt')).read().decode())
             self.assertEqual(tar.extractfile(self.member(tar, 'oem-logs/running/log.txt')).read(), live)
             self.assertEqual(tar.extractfile(self.member(tar, 'oem-logs/incident/log_0007.tar.gz.txt')).read(),
                              b'kept archive bytes')
@@ -209,6 +214,19 @@ class DebugExportTests(unittest.TestCase):
             member = self.member(tar, 'oem-logs/running/boot.log.txt')
             self.assertEqual(member.size, 128 * 1024)
             self.assertTrue(tar.extractfile(member).read().endswith(b'last failure\n'))
+        # adv5 opus-b E-a1: no kept segment (a power cut empties the RAM disk, or only a copy in
+        # progress), or no directory at all: the report says so
+        (keep / 'log_0007.tar.gz').unlink()
+        for absent in (False, True):
+            if absent:
+                (keep / '.log_0008.tar.gz.part').unlink()
+                keep.rmdir()
+            for old in self.dest.glob('mx5dr-logs-*'):
+                old.unlink()
+            with self.archive(self.run_export()) as tar:
+                self.assertIn('oem_logs.incident=absent\n',
+                              tar.extractfile(self.member(tar, 'collection.txt')).read().decode())
+                self.assertFalse(any('/incident/' in m.name for m in tar))
 
     def test_export_never_creates_archive_or_diagnostics_in_persistent_storage(self):
         before = {str(p.relative_to(self.base)) for p in self.base.rglob('*')}

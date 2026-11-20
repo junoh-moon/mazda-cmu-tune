@@ -1020,6 +1020,56 @@ echo "$BOOT 0 0 4242 77 boot 0 0" > "$WD/state"; ln -sfn /bin/sh "$F/proc/4243/e
 hold_lock; touch_run 1 0; drop_lock
 check 'this start, a process only named like the daemon: cannot tell' 'screen 2 | grep -q "Can.t tell"'
 
+# 40f2. one table of state -> status text (round 5 S4, opus-a (a)2): every combination that reaches a
+# different text, by the latch's reason, in the start that wrote it and in the starts after it.
+# Fields: name ~ setup (after wreset; waa_stick; prepared) ~ text screen 2 must carry ~ text it must not
+latch() { mkdir -p "$WD"; echo "reason=$1 boot=x" > "$WD/disable-next-start"; }
+gs() { printf '%s\n' "$@" > "$F/gs"; }
+this_start() {   # a wireless start past its starting wait: its receipt, the guard's yes:ok
+    printf 'mx5dr-waa-v1\nboot_id=%s\nrequested=yes\ncommitted=yes\nreason=ok\ntrial=/tmp/mx5dr-trial-abc123/sm.conf\n' "$BOOT" > "$G/waa-last"
+    echo "400.00 1.00" > "$F/proc/uptime"; gs THIS=yes:ok "$@"; }
+daemon_up() {    # the installed daemon alive with this start's record ($1 = stopped field), lock held
+    mkdir -p "$F/proc/4243" "$F/proc/4242" "$WD"; ln -sfn /tmp/mnt/data_persist/mx5-aa-dr/waa/waa-daemon "$F/proc/4243/exe"
+    echo waa-daemon > "$F/proc/4243/comm"; echo BdsMainThread > "$F/proc/4242/comm"; ln -sfn /jci/bds/bds "$F/proc/4242/exe"
+    echo "$BOOT 0 ${1:-0} 4242 77 boot 0 0" > "$WD/state"; hold_lock; }
+NO="Wireless Android Auto can.t be turned on: "
+RESET="it stopped itself last time. BACK, SAVE LOGS keeps the details; then it can be turned on."
+BT="Bluetooth problem last time. BACK, SAVE LOGS keeps the details. To try again: REMOVE, then INSTALL."
+SETUP="a setup check failed last time. BACK, SAVE LOGS keeps the details. To try again: REMOVE, then INSTALL."
+SELF="Wireless Android Auto has stopped itself for this start. The next start is normal. BACK, SAVE LOGS keeps the details."
+while IFS='~' read -r name setup want never; do
+    [ -n "$name" ] || continue
+    wreset; waa_stick; prepared; HPID=; eval "$setup"; touch_run 1 0; [ -z "$HPID" ] || drop_lock
+    check "state table: $name" 'screen 2 | grep -q -- "$want" && { [ -z "$never" ] || ! screen 2 | grep -q -- "$never"; }'
+done <<ROWS
+off, nothing latched (also the start after a save that cleared a reset)~:~Wireless Android Auto is off. Turn it on to use it at the next start.~
+off after an earlier explicit stop~gs WSTATE=daemon_stop~Wireless Android Auto is off.~
+on for the next start~: > "\$G/waa-arm"~Wireless Android Auto is on for the next start.~
+next start, latch reset-in-wireless-boot~gs WSTATE=waa_disabled; latch reset-in-wireless-boot~$NO$RESET~
+next start, latch bt-fail-write-failed (L1)~gs WSTATE=waa_disabled; latch bt-fail-write-failed~$NO$BT~can be turned on
+next start, latch pin-failed~gs WSTATE=waa_disabled; latch pin-failed~$NO$SETUP~can be turned on
+next start, latch credentials-unavailable~gs WSTATE=waa_disabled; latch credentials-unavailable~$NO$SETUP~can be turned on
+next start, latch of an unknown reason: no promise~gs WSTATE=waa_disabled; latch other~${NO}it stopped itself last time. BACK, SAVE LOGS keeps the details.~can be turned on
+next start, the daemon's bt-fail~gs WSTATE=waa_bt_fail~$NO$BT~
+the product's Bluetooth fence~: > "\$G/bt-fail"~$NO$BT~
+this start latched reset-in-wireless-boot (L2)~this_start WSTATE=waa_disabled; latch reset-in-wireless-boot~$SELF~last time
+this start latched bt-fail-write-failed (L2)~this_start WSTATE=waa_disabled; latch bt-fail-write-failed~$SELF~last time
+this start latched pin-failed (L2)~this_start WSTATE=waa_disabled; latch pin-failed~$SELF~last time
+this start latched credentials-unavailable (L2)~this_start WSTATE=waa_disabled; latch credentials-unavailable~$SELF~last time
+this start, the daemon's bt-fail~this_start WSTATE=waa_bt_fail~$SELF~last time
+this start running~this_start; daemon_up 0~Wireless Android Auto is on for this start. The next start is normal again.~
+this start, offers stopped~this_start; daemon_up 1~$SELF~
+this start running, daemon latched itself~this_start WSTATE=waa_disabled; latch pin-failed; daemon_up 0~$SELF~is on for this start
+this start after SAVE LOGS (exit snapshot), latched~this_start WSTATE=waa_disabled; latch pin-failed; printf 'waa-snapshot-v1 boot=%s\nevent=exit\n[end]\n' "\$BOOT" > "\$WD/volatile.snap"~Wireless Android Auto has stopped. The next start is normal.~last time
+probation, the install start~gs PROB=yes~can.t be turned on yet: AA DR was just installed. Restart the car~
+probation, this start waiting for its confirmation (up 299 s)~gs PROB=yes SEL=yes CONF=pending; echo "299.99 1.00" > "\$F/proc/uptime"~can.t be turned on yet: AA DR is still checking this start. Wait 2 minutes, then press REFRESH.~Restart
+probation, this start still unconfirmed at 300 s: restart~gs PROB=yes SEL=yes CONF=pending; echo "300.00 1.00" > "\$F/proc/uptime"~can.t be turned on yet: AA DR was just installed. Restart the car~still checking
+ROWS
+
+# round 5 S7 (opus-a L5): an owner pressing REFRESH through "wait 2 minutes" stays on the screen
+wreset; waa_stick; prepared; gs PROB=yes SEL=yes CONF=pending; touch_run 1 1 1 1 1 1 1 1 1 1 1 1 0
+check 'eleven REFRESH presses: the status screen each time (12), then BACK leaves' '[ "$(grep -c "^--confirm|BACK|REFRESH||" "$F/dpress")" = 12 ] && grep -q "^--confirm|BACK|REFRESH||0$" "$F/dpress"'
+
 # 40g. cannot tell, cannot be turned on
 wreset; waa_stick; prepared; hold_lock; touch_run 1 0; drop_lock
 check 'held daemon lock without a wireless start: cannot tell' 'screen 2 | grep -q "Can.t tell" && wlog "lock_holder"'
@@ -1033,7 +1083,9 @@ wreset; waa_stick; prepared; echo 'WSTATE=daemon_lock_held' > "$F/gs"; touch_run
 check 'guard saw the daemon lock held, the probe finds it free: cannot tell' 'screen 2 | grep -q "Can.t tell" && wlog "lock_changed"'
 for c in 'WSTATE=waa_bt_fail|Bluetooth problem last time. BACK, SAVE LOGS keeps the details. To try again: REMOVE, then INSTALL.' \
          'WSTATE=waa_disabled|it stopped itself last time. BACK, SAVE LOGS keeps the details; then it can be turned on.'; do
-    wreset; waa_stick; prepared; echo "${c%%|*}" > "$F/gs"; touch_run 1 0
+    wreset; waa_stick; prepared; echo "${c%%|*}" > "$F/gs"
+    [ "${c%%|*}" != WSTATE=waa_disabled ] || { mkdir -p "$WD"; echo 'reason=reset-in-wireless-boot boot=x' > "$WD/disable-next-start"; }
+    touch_run 1 0
     check "cannot be turned on (${c%%|*}): what, why, what to do; no TURN ON" 'screen 2 | grep -q "^--confirm|Wireless Android Auto can.t be turned on: ${c#*|}"'
 done
 wreset; waa_stick; prepared; echo 'WSTATE=daemon_stop' > "$F/gs"; touch_run 1 0

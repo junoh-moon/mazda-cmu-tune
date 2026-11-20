@@ -700,6 +700,30 @@ class Trial(unittest.TestCase):
         self.shim.save()
         self.logged("projection_activated")
 
+    def test_boot_handsfree_rows_around_service16_dial(self):
+        self.use_clock(stepped=True)
+        self.shim.activated = self.shim.pairreq = 0
+        self.bus()
+        self.bca_cmd("state 1 6 0 104 -")
+        self.bca_barrier()
+        self.start(bus=False)
+        self.logged("bca service=1 status=6 device=0 result=104 source=query")
+        self.logged("reply=listen-ok")
+        master, link = self.connect(device=1)
+        self.addCleanup(os.close, master)
+        self.happy(link)
+        self.advance(2)
+        self.logged("skipped=not-connected connected_ms=2000 service=1 state=6 device=0")
+        self.assertFalse(select.select([self.bca.stdout], [], [], .1)[0])
+
+        self.advance(.250)
+        self.bca_cmd("state 1 3 1 100 -")
+        self.bca_cmd("signal 1 3 1 100 -")
+        self.logged("bca service=1 status=3 device=1 result=100 source=signal")
+        self.assertTrue(select.select([self.bca.stdout], [], [], 2)[0])
+        self.assertEqual(self.bca.stdout.readline().strip(), "pairing 1")
+        self.logged("sent=1 connected_ms=2250 service=1 state=3 device=1 result=100")
+
     def test_pair_request_during_handsfree_query(self):
         self.hmi_options = ["--slow-handsfree"]
         self.shim.activated = self.shim.pairreq = 0

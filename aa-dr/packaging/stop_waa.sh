@@ -7,10 +7,11 @@ validate_persist
 umask 077
 state=$persist/waa
 run=$ROOT/var/run/waa-ap
+shim=$ROOT/tmp/waa
 timeout_result() { echo "waa_stop=timeout alive=$1"; exit 1; }
 if [ ! -e "$state" ] && [ ! -L "$state" ]; then
-    [ ! -e "$run" ] && [ ! -e "$BASE/waa" ] && [ ! -e "$ROOT/tmp/waa/ctl" ] &&
-        [ ! -L "$ROOT/tmp/waa/ctl" ] || timeout_result state_missing
+    [ ! -e "$run" ] && [ ! -e "$BASE/waa" ] && [ ! -e "$shim/ctl" ] &&
+        [ ! -L "$shim/ctl" ] || timeout_result state_missing
     echo waa_stop=not_running
     exit 0
 fi
@@ -64,7 +65,6 @@ fi
 wait_lock 7 daemon
 # A dead daemon releases its flock, but its receiver can still own a session
 # (or an arm waiting in the FIFO). The stop-only entry reconciles that writer.
-shim=$ROOT/tmp/waa
 ap=$BASE/waa/ap/ap.sh
 verify_payload() {
     [ ! -L "$BASE" ] && [ ! -L "$BASE/waa" ] && [ ! -L "$BASE/waa/ap" ] &&
@@ -81,6 +81,11 @@ verify_payload() {
 if [ -e "$run" ] || [ -L "$run" ]; then
     [ -d "$run" ] && [ ! -L "$run" ] || timeout_result unsafe_ap_state
 fi
+# The daemon's exit snapshot of boot $1.
+exit_snapshot() {
+    awk -v head="waa-snapshot-v1 boot=$1" 'NR==1 && $0==head{ok++} NR==2 && $0=="event=exit"{ok++}
+        END{exit !(ok==2 && $0=="[end]")}' "$state/volatile.snap"
+}
 # Nothing left to reconcile: no daemon ran at this call, no AP request, the
 # receiver reports an idle, confirmed, untorn session and this boot's
 # snapshot is the daemon's exit. Running --reconcile-stop again would only
@@ -92,8 +97,7 @@ settled() {
         END {exit !(NR == 1 && v["state"] == "idle" && v["cleanup"] == "confirmed" &&
             v["teardown"] == "0" && v["retired"] == "0")}' "$shim/state" || return 1
     now=$(cat "$ROOT/proc/sys/kernel/random/boot_id") || return 1
-    awk -v head="waa-snapshot-v1 boot=$now" 'NR==1 && $0==head{ok++} NR==2 && $0=="event=exit"{ok++}
-        END{exit !(ok==2 && $0=="[end]")}' "$state/volatile.snap"
+    exit_snapshot "$now"
 }
 if { [ -e "$shim/ctl" ] || [ -L "$shim/ctl" ]; } && ! settled; then
     verify_payload waa-daemon ap/ap.sh ap/lib.sh
@@ -132,9 +136,7 @@ if [ -f "$state/state" ] && [ ! -L "$state/state" ]; then
 fi
 if [ "$daemon_seen" = yes ]; then
     snap=$state/volatile.snap
-    [ -f "$snap" ] && [ ! -L "$snap" ] && awk -v head="waa-snapshot-v1 boot=$boot" '
-        NR==1 && $0==head{ok++} NR==2 && $0=="event=exit"{ok++}
-        END{exit !(ok==2 && $0=="[end]")}' "$snap" || timeout_result exit_evidence_unconfirmed
+    [ -f "$snap" ] && [ ! -L "$snap" ] && exit_snapshot "$boot" || timeout_result exit_evidence_unconfirmed
 fi
 [ "$cancel_ok" = yes ] || timeout_result guard_authorization_unconfirmed
 echo "waa_stop=$result"

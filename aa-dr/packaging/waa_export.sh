@@ -2,7 +2,7 @@
 waa_members='daemon.log daemon.log.1 state state.bad bt-fail disable-next-start volatile.snap volatile.snap.1 volatile.first volatile.first.1 daemon.died launch.log launch.log.1'
 # Before the stop (adv2 E6): was the daemon running, and if not, its last
 # own row and any guard record of its death in this boot. Our rows carry no
-# credential; still screened like every exported line.
+# credential; the daemon's row is still screened against the SSID and key.
 waa_daemon_probe() (
     state=$persist/waa
     waa_private_dir "$state" || { echo 'daemon_running_at_save=unknown'; exit 0; }

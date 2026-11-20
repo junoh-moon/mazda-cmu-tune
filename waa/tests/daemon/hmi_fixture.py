@@ -16,8 +16,12 @@ profiles = {1: (3, 7, 100, "")}
 
 
 class BCA(dbus.service.Object):
+    handsfree_queries = 0
+
     @dbus.service.method(bca, in_signature="u", out_signature="(iiii(ay))")
     def QueryConnectStatus(self, service):
+        if service == 1:
+            self.handsfree_queries += 1
         if service == 1 and "--slow-handsfree" in sys.argv:
             print("handsfree-query", flush=True)
             time.sleep(.35)
@@ -38,6 +42,9 @@ class Receiver(dbus.service.Object):
 
 
 def issue(line):
+    if line == "handsfree-count":
+        print(adapter.handsfree_queries, flush=True)
+        return
     if line == "barrier":
         print("barrier", flush=True)
         return

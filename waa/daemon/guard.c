@@ -443,12 +443,16 @@ static void record_owner_gone(void)
    supervisor's parent-death signal can touch stop while the dying daemon's
    descriptors are still being closed (adv5 E11: EPIPE 1.6 ms after stop on
    ARM), so wait a bounded moment; a living owner costs that moment once per
-   orderly stop. */
+   orderly stop. A death is recorded whichever the guard saw first; returns
+   the release reason, NULL for an orderly stop. */
 enum { OWNER_LOSS_MS = 300 };
-static int owner_gone(int owner)
+static const char *owner_gone(int owner)
 {
     struct pollfd p = {owner, 0, 0};
-    return owner >= 0 && poll(&p, 1, OWNER_LOSS_MS) == 1 && (p.revents & (POLLERR | POLLHUP));
+    if (owner < 0 || poll(&p, 1, OWNER_LOSS_MS) != 1 || !(p.revents & (POLLERR | POLLHUP)))
+        return NULL;
+    record_owner_gone();
+    return "owner gone";
 }
 
 /* Stop promptly on down; sample early only on a session marker transition.
@@ -536,10 +540,7 @@ int ap_guard(int argc, char **argv)
             goto done;
         }
         if (!access(stop, F_OK)) {
-            if (owner_gone(parent)) {
-                why = "owner gone";
-                record_owner_gone();
-            }
+            why = owner_gone(parent);
             goto done;
         }
     }
@@ -552,11 +553,7 @@ int ap_guard(int argc, char **argv)
     int stations = -1;
     for (;;) {
         if (!access(stop, F_OK)) {
-            why = NULL;
-            if (owner_gone(parent)) { /* a death, whichever the guard saw first */
-                why = "owner gone";
-                record_owner_gone();
-            }
+            why = owner_gone(parent);
             break;
         }
         if (!bus)

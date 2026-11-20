@@ -743,8 +743,8 @@ finish_pending_remove() {
 do_fix() {
     [ "$RESTARTED" = 0 ] || return 0   # SAVE LOGS, RESTART on a failure screen already restarts
     if waa_hold; then   # no first screen here: the wireless screen next, then FIX only once off
-        waa_screens "${fw:-ok}" || return 0
-        ! there "$WG/waa-arm" && [ "$WAA_LATCH" = no ] || return 0
+        waa_screens "$fw" || return 0
+        ! waa_on_next || return 0
     fi
     answer=0
     ask_two 'The last install or removal did not\nfinish.\n\nFIX puts the original files back.' LATER FIX || answer=$?
@@ -844,8 +844,7 @@ do_save_all() {
     if [ "$WAA_EV" = yes ]; then
         log_line "save: wireless=${WAA_SAVE:-incomplete}"
         # a skipped or failed AA DR save never verified the wireless stop: no restart offer
-        if [ "$dr_ran" != 1 ] || [ "$dr" != saved ] || [ "${WAA_SAVE:-incomplete}" != complete ]; then
-            # not known to be stopped and withdrawn: no restart offer
+        if [ "$dr_ran" != 1 ] || [ "$dr" != saved ] || [ "$WAA_SAVE" != complete ]; then
             note "$msg\nWireless logs not complete: stay\nparked and press SAVE LOGS again."; return 0
         fi
         answer=0
@@ -937,9 +936,11 @@ WG=$MX5/guard
 WAA_XML=/data_persist/mx5-aa-dr/waa/BdsConfiguration.xml
 WAA_DAEMON=/data_persist/mx5-aa-dr/waa/waa-daemon
 WAA_CTX=no      # this session showed a wireless screen: REMOVE and SAVE LOGS keep the car parked
-WAA_LATCH=no    # a request whose outcome is still unresolved: Unknown with CANCEL until withdrawn
+WAA_LATCH=no    # a request whose outcome is still unresolved: unsure, with TURN OFF until it is off
 waa_on_stick() { [ -d "$USB/waa" ] && [ -f "$USB/waa_arm.sh" ]; }
 there() { [ -e "$1" ] || [ -L "$1" ]; }
+# wireless on for the next start (the guard's file) or this session's result unresolved
+waa_on_next() { there "$WG/waa-arm" || [ "$WAA_LATCH" = yes ]; }
 # the daemon's lifetime lock is held (probed on a read-only fd; the file is never created)
 waa_lock_held() { [ -f "$WAA_DIR/lock" ] && ! ( exec 7< "$WAA_DIR/lock" && flock -n 7 ) 2>/dev/null; }
 # a guard receipt of this boot (the boot id is looked up only when a receipt exists)
@@ -960,10 +961,10 @@ waa_daemon_alive() {
     for p in "$ROOT"/proc/[0-9]*; do [ "$(readlink "$p/exe" 2>/dev/null)" != "$w_exe" ] || return 0; done
     return 1
 }
-# wireless on for the next start (the guard's file) or this session's result unresolved: steps that
-# can restart the CMU (INSTALL, REINSTALL, FIX) wait until it is turned off. 0 = held back (shown).
+# while waa_on_next, steps that can restart the CMU (INSTALL, REINSTALL, FIX) wait until it is
+# turned off. 0 = held back (shown).
 waa_hold() {
-    there "$WG/waa-arm" || [ "$WAA_LATCH" = yes ] || return 1
+    waa_on_next || return 1
     log_line 'wireless: on for the next start or unsure; a step that can restart was refused'
     if waa_on_stick; then note 'Wireless Android Auto is on for\nthe next start. Turn it off first:\nWIRELESS AA, then TURN OFF.'
     else note 'Wireless Android Auto is on for\nthe next start. Turn it off first:\nMORE, SAVE LOGS.'; fi
@@ -1141,7 +1142,7 @@ waa_status_text() {
         return 0
     fi
     if [ "$WN" = wireless ]; then
-        if [ "$WS" = requested ] && [ "$W_PRODUCT" = ok ] && [ "${W_FW:-ok}" = ok ]; then
+        if [ "$WS" = requested ] && [ "$W_PRODUCT" = ok ] && [ "$W_FW" = ok ]; then
             W_TEXT='Wireless Android Auto is on\nfor the next start.'
         else W_TEXT='Wireless Android Auto is on for\nthe next start, but it cannot\nstart now.'; fi
         if waa_on_stick; then W_TEXT="$W_TEXT\nTURN OFF cancels it."; W_BTN=TURNOFF
@@ -1186,7 +1187,7 @@ waa_turn_on() {
     waa_ask 'Turn on wireless Android Auto\nfor the next start?\nDo this only while parked.' CANCEL 'TURN ON'
     [ "$answer" = 1 ] || return 0
     prev_arm=$W_ARM
-    waa_read "${W_FW:-ok}"
+    waa_read "$W_FW"
     if [ "$WS" != ready ] || [ "$W_ARM" != "$prev_arm" ]; then
         log_line "wireless: the car changed ($WS $W_ARM); nothing turned on"
         note 'The car changed meanwhile, so\nnothing was turned on.'; return 0
@@ -1211,7 +1212,7 @@ waa_turn_on() {
             waa_withdraw; waa_off_result; return 0;;
     esac
     # the outcome is known only after reading the car again
-    waa_read "${W_FW:-ok}"
+    waa_read "$W_FW"
     if [ "$WS" != requested ]; then
         log_line "wireless: after turning on the car reads $WS"
         note "$WAA_UNSURE\nNothing was restarted."; return 0
@@ -1224,7 +1225,7 @@ waa_turn_on() {
     fi
     [ "$answer" = 1 ] || return 0
     # checked again at the press: only a car that still reads "on for the next start" restarts
-    waa_read "${W_FW:-ok}"
+    waa_read "$W_FW"
     if [ "$WS" = requested ] && [ "$W_ARM" = pending ]; then do_restart; return 1; fi
     log_line "wireless: at RESTART the car reads $WS; no restart"
     note "$WAA_UNSURE\nNothing was restarted."
@@ -1238,7 +1239,7 @@ waa_screens() {
     w_rounds=0; w_once=no
     while [ "$w_rounds" -lt 8 ]; do   # bounded in case dialogs fail
         w_rounds=$((w_rounds + 1))
-        waa_read "${1:-ok}"; waa_status_text
+        waa_read "$1"; waa_status_text
         case "$W_BTN" in
             TURNON) waa_ask "$W_TEXT" BACK REFRESH 'TURN ON';;
             TURNOFF) waa_ask "$W_TEXT" BACK REFRESH 'TURN OFF';;
@@ -1264,8 +1265,8 @@ waa_screens() {
 # end the session (cannot install, FIX, after a rollback, unsupported version). 1 = restarted.
 waa_residue_first() {
     waa_present || [ "$WAA_LATCH" = yes ] || return 0
-    there "$WG/waa-arm" || [ "$WAA_LATCH" = yes ] || {
-        waa_read "${1:-ok}"; [ "$WS" = unknown ] || [ "$WN" = wireless ] || return 0; }
+    waa_on_next || {
+        waa_read "$1"; [ "$WS" = unknown ] || [ "$WN" = wireless ] || return 0; }
     waa_screens "$1"
 }
 
@@ -1298,9 +1299,9 @@ main_menu() {
         head=$ROWS   # four lines, each ending in \n
         answer=0
         # WIRELESS AA in the middle only with wireless on the stick and prepared on the car, or residue
-        WAA_VIS=no; WAA_HELD=no
-        if waa_present || [ "$WAA_LATCH" = yes ]; then WAA_VIS=yes; waa_read "$fw"; fi
-        if [ "$WAA_VIS" = yes ]; then
+        WAA_HELD=no
+        if waa_present || [ "$WAA_LATCH" = yes ]; then
+            waa_read "$fw"
             if [ "$TODO" -gt 0 ]; then
                 ask_three "${head}INSTALL: marked items, one restart." MORE 'WIRELESS AA' INSTALL || :; act=do_all
             else

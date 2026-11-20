@@ -29,7 +29,7 @@ static struct {
         wired, ap_released;
     unsigned event_rows, suppressed, signals, lapses;
     int from_signal, writing_hold, start_started, joined, hold_only;
-    int btstart_seen, cutoff_query_used;
+    int btstart_seen, cutoff_query_used, wired_seen;
     int64_t fallback_due, signal_query_after;
     unsigned offer_device, dial_id, offer_dial;
     unsigned long long offer_pre_bytes;
@@ -1262,7 +1262,7 @@ static void observe_idle_shim(int worker)
         strcpy(d.wired_gen, s.gen);
         resource_sample("wired", SAMPLE_ACTIVE);
         d.next_wired = wpp_now_ms() + SAMPLE_MS;
-        d.wired = 1;
+        d.wired = d.wired_seen = 1;
     }
 }
 
@@ -1616,7 +1616,7 @@ static int run(void)
                 /* wired=1: a cable or dongle session exists or existed in this
                    daemon's life, so no dial is expected (adv6 fable-b (c)). */
                 note("no_dial_archives after_ms=%lld %s wired=%d", (long long)(now - no_dial_at + no_dial_ms),
-                     seen, d.wired || wired_sessions_seen());
+                     seen, d.wired_seen);
                 keep_oem_archives("no-dial");
             }
             no_dial_at = 0;

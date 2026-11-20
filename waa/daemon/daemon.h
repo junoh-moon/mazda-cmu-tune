@@ -47,7 +47,6 @@ int credentials(char ssid[33], char key[64]);
 int mark_bds_restart(const struct record *r);
 long available_kib(void);
 enum sample_point { SAMPLE_ACTIVE, SAMPLE_MINUTE, SAMPLE_END };
-unsigned wired_sessions_seen(void);
 void resource_sample(const char *transport, enum sample_point point);
 void resource_point(const char *label);
 const char *build_id(void);

@@ -1267,7 +1267,9 @@ waa_turn_on() {
 waa_screens() {
     WAA_CTX=yes
     w_rounds=0; w_once=no
-    while [ "$w_rounds" -lt 8 ]; do   # bounded in case dialogs fail
+    # bounded in case a dialog keeps answering without a person; high enough that an owner who
+    # presses REFRESH through a "wait 2 minutes" screen is not dropped without a word
+    while [ "$w_rounds" -lt 40 ]; do
         w_rounds=$((w_rounds + 1))
         waa_read "$1"; waa_status_text
         case "$W_BTN" in

@@ -1066,6 +1066,10 @@ probation, this start waiting for its confirmation (up 299 s)~gs PROB=yes SEL=ye
 probation, this start still unconfirmed at 300 s: restart~gs PROB=yes SEL=yes CONF=pending; echo "300.00 1.00" > "\$F/proc/uptime"~can.t be turned on yet: AA DR was just installed. Restart the car~still checking
 ROWS
 
+# round 5 S7 (opus-a L5): an owner pressing REFRESH through "wait 2 minutes" stays on the screen
+wreset; waa_stick; prepared; gs PROB=yes SEL=yes CONF=pending; touch_run 1 1 1 1 1 1 1 1 1 1 1 1 0
+check 'eleven REFRESH presses: the status screen each time (12), then BACK leaves' '[ "$(grep -c "^--confirm|BACK|REFRESH||" "$F/dpress")" = 12 ] && grep -q "^--confirm|BACK|REFRESH||0$" "$F/dpress"'
+
 # 40g. cannot tell, cannot be turned on
 wreset; waa_stick; prepared; hold_lock; touch_run 1 0; drop_lock
 check 'held daemon lock without a wireless start: cannot tell' 'screen 2 | grep -q "Can.t tell" && wlog "lock_holder"'

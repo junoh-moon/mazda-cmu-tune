@@ -1,32 +1,26 @@
 #!/bin/sh
-# Optional wireless Android Auto (waa): the explicit, separate authorization
-# of exactly ONE later CMU boot with the wireless candidate that menu 1
-# prepared (guard/normal.waa.trial), and its explicit cancellation. Parked,
-# supervised trial only. No menu or touch entry yet (unit 3 adds it); only
-# tests call this.
+# Optional wireless Android Auto (waa): the owner's TURN ON and TURN OFF of
+# the wireless candidate that menu 1 prepared (guard/normal.waa.trial). Once
+# on, every later CMU boot is wireless until TURN OFF or menu 4 (owner
+# decision 2026-11-21); the guard's latches and checks decide each boot.
 #
-#   sh waa_arm.sh            authorize (refused after an earlier grant: previous_grant)
-#   sh waa_arm.sh --new      authorize again: the operator's explicit new decision
-#   sh waa_arm.sh --cancel   withdraw a pending authorization (works on a partial install)
+#   sh waa_arm.sh            turn on (from the next boot)
+#   sh waa_arm.sh --new      the same (kept for older callers)
+#   sh waa_arm.sh --cancel   turn off (works on a partial install)
 #
 # The last stdout line of every run is exactly one result:
-#   waa_arm_result=armed              rc 0  newly authorized
-#   waa_arm_result=already_pending    rc 0  an authorization was already pending (nothing new)
-#   waa_arm_result=canceled           rc 0  a pending authorization was withdrawn, checked
-#   waa_arm_result=active_this_boot   rc 1  this boot runs the wireless candidate already
-#   waa_arm_result=off reason=<why>   rc 1  refused, nothing to cancel, or no clear answer to
-#                                           an arm (arm_unconfirmed: the wrapper withdrew it),
-#                                           each only after the guard's locked, checked cancel
-#                                           established absence; press again for a new trial
-#   waa_arm_result=uncertain          rc 3  anything else (that cancel failed, a busy guard, a
-#                                           failed precheck): an authorization may be pending;
-#                                           stay parked and run --cancel until it reports
-#                                           canceled or off
-# A retried press never authorizes twice: an already pending request is
-# reported, and once a request was claimed by a boot (guard/waa-consumed) only
-# --new authorizes again. The guard checks, writes and removes guard/waa-arm
-# itself; the first selection in a later boot claims it whatever it decides;
-# menu 1, rebaseline and menu 4 withdraw it.
+#   waa_arm_result=armed              rc 0  turned on now
+#   waa_arm_result=already_pending    rc 0  it was on already (nothing new)
+#   waa_arm_result=canceled           rc 0  turned off, checked
+#   waa_arm_result=off reason=<why>   rc 1  refused, nothing to turn off, or no clear answer to
+#                                           a TURN ON (arm_unconfirmed: the wrapper turned it
+#                                           off again), each only after the guard's locked,
+#                                           checked waa-cancel established it is off
+#   waa_arm_result=uncertain          rc 3  anything else (that turn-off failed, a busy guard,
+#                                           a failed precheck): it may be on; stay parked and
+#                                           run --cancel until it reports canceled or off
+# The guard checks, writes and removes guard/waa-on itself; SAVE LOGS stops
+# wireless only for the rest of its boot; menu 4 turns it off.
 # common.sh can exit while loading. Once loaded, report while the menu
 # locks are still held, including when ash exits on an I/O error.
 trap 'printf "waa_arm_result=uncertain\n"; exit 3' 0
@@ -76,17 +70,17 @@ waa_guard_kind
 checked_off() {
     if answer=$(MX5DR_GUARD_ROOT=$ROOT "$waa_guard" waa-cancel 2>/dev/null); then
         case "$answer" in
-            waa_cancel=absent|waa_cancel=revoked) echo "Wireless AA: nothing pending ($1)."; result "off reason=$1"; exit 1;;
+            waa_cancel=absent|waa_cancel=revoked) echo "Wireless AA is off ($1)."; result "off reason=$1"; exit 1;;
         esac
     fi
-    fail 'Wireless AA: an authorization may be pending; run waa_arm.sh --cancel'
+    fail 'Wireless AA: it may be on; run waa_arm.sh --cancel'
 }
 if [ "$ACTION" = cancel ]; then
     [ "$waa_kind" = current ] || fail 'Cannot confirm cancellation without the installed wireless guard'
     if answer=$(MX5DR_GUARD_ROOT=$ROOT "$waa_guard" waa-cancel 2>/dev/null); then rc=0; else rc=$?; fi
     case "$rc:$answer" in
-        0:waa_cancel=revoked) echo 'Wireless AA authorization withdrawn.'; result canceled; exit 0;;
-        0:waa_cancel=absent) echo 'Wireless AA: nothing was pending.'; result 'off reason=nothing_pending'; exit 1;;
+        0:waa_cancel=revoked) echo 'Wireless AA turned off.'; result canceled; exit 0;;
+        0:waa_cancel=absent) echo 'Wireless AA was off already.'; result 'off reason=nothing_pending'; exit 1;;
     esac
     fail 'Wireless AA cancellation not confirmed; run waa_arm.sh --cancel again'
 fi
@@ -98,13 +92,9 @@ if answer=$(MX5DR_GUARD_ROOT=$ROOT "$waa_guard" waa-arm "$@" 2>/dev/null); then 
 armed=$(printf '%s\n' "$answer" | awk -F= 'NR==1 && NF==2 && $1=="waa_arm" && $2 ~ /^[a-z0-9_:-]+$/ {v=$2} END {if(NR==1) print v}')
 case "$rc:$armed" in
     0:ok) result armed
-          echo 'Wireless AA authorized for exactly one later CMU boot (normal board, parked trial). Menu 1, menu 4 and rebaseline withdraw it.' || :
+          echo 'Wireless AA is on from the next CMU boot until it is turned off (menu 4 too).' || :
           exit 0;;
-    2:pending) echo 'Wireless AA was already authorized for the next boot; nothing new.'; result already_pending; exit 0;;
-    2:active_this_boot) echo 'Wireless AA runs in this boot already; restart the CMU before another trial.'
-          result active_this_boot; exit 1;;
-    2:previous_grant) echo 'An earlier wireless AA authorization was already used: confirm a new trial with --new.'
-          checked_off previous_grant;;
+    2:pending) echo 'Wireless AA was on already; nothing new.'; result already_pending; exit 0;;
     2:?*) echo "Wireless AA not authorized: $armed"; checked_off "$armed";;
 esac
 # No definite answer (lost or garbled acknowledgement, a killed or failed

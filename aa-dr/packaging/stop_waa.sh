@@ -52,16 +52,11 @@ wait_lock 8 launcher
 exec 7>>"$state/lock"
 daemon_seen=no
 if ! flock -n 7; then result=stopped; daemon_seen=yes; fi
+# daemon.stop ends wireless for the rest of THIS boot only: the next boot's
+# selection retires it. The owner's setting (guard/waa-on) stays: SAVE LOGS is
+# not TURN OFF (owner decision 2026-11-21); TURN OFF and menu 4 use the
+# guard's waa-off (waa_arm.sh --cancel, common.sh waa_disarm).
 publish_stop
-cancel_ok=yes
-waa_guard_exec
-if [ -n "$waa_guard" ]; then
-    answer=$(MX5DR_GUARD_ROOT=$ROOT "$waa_guard" waa-cancel) || cancel_ok=no
-    case "$answer" in waa_cancel=absent|waa_cancel=revoked) ;; *) cancel_ok=no;; esac
-elif [ -e "$BASE/guard/waa-arm" ] || [ -L "$BASE/guard/waa-arm" ]; then
-    cancel_ok=no
-fi
-[ ! -e "$BASE/guard/waa-arm" ] && [ ! -L "$BASE/guard/waa-arm" ] || cancel_ok=no
 wait_lock 7 daemon
 # A dead daemon releases its flock, but its receiver can still own a session
 # (or an arm waiting in the FIFO). The stop-only entry reconciles that writer.
@@ -143,5 +138,4 @@ if [ "$daemon_seen" = yes ]; then
     snap=$state/volatile.snap
     [ -f "$snap" ] && [ ! -L "$snap" ] && exit_snapshot "$boot" || timeout_result exit_evidence_unconfirmed
 fi
-[ "$cancel_ok" = yes ] || timeout_result guard_authorization_unconfirmed
 echo "waa_stop=$result"

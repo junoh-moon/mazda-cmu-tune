@@ -1348,7 +1348,9 @@ class Trial(unittest.TestCase):
         master, link = self.connect()
         self.addCleanup(os.close, master)
         self.expect_hold(link)
-        self.logged("ap_retry remaining=0")
+        # The retry starts only after the cleanup child of the first AP has
+        # ended; under eight parallel suites that child alone took 3.1 s.
+        self.logged("ap_retry remaining=0", 20)
         (self.ap / "ready").touch()
         link.expect(1, 6)
         self.assertEqual(len(self.shim.listens), 1)

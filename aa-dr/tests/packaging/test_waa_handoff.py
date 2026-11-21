@@ -226,10 +226,13 @@ exit "$rc"
     def test_the_poll_reads_exe_links_only_of_sm_and_bds_candidates(self):
         """L (fable-a C): the launcher polls /proc every 2 s in every wireless
         start, when the CMU's first CPU has no idle time. With 40 kernel
-        threads (empty cmdline), 20 ordinary processes, the real SM and bds as
-        the car's ps spells them and a process that only calls itself bds, one
-        pass runs readlink (a process each) for the three candidates instead
-        of every entry; the impostor is still told apart by its executable."""
+        threads (empty cmdline), 20 ordinary processes, 55 stock services
+        started through the SM's service launcher (as the car's process
+        listings show them: "/jci/sm/sm_svclauncher -l <name> ...", 53 to 78 a
+        start), the real SM and bds as the car's ps spells them and a process
+        that only calls itself bds, one pass runs readlink (a process each)
+        for the three candidates instead of every entry; the impostor is still
+        told apart by its executable."""
         made = []
         for pid in range(2, 42):                      # kernel threads: no argv, no readable exe
             (self.r.root / 'proc' / str(pid)).mkdir(exist_ok=True)
@@ -237,6 +240,9 @@ exit "$rc"
             made.append(pid)
         for pid in range(100, 120):                   # ordinary processes of the car
             self.argv(pid, '/jci/scripts/some-daemon', '--flag', exe='/bin/busybox')
+            made.append(pid)
+        for pid in range(120, 175):                   # stock services under the SM's launcher
+            self.argv(pid, '/jci/sm/sm_svclauncher', '-l', 'svc%d' % pid, '-n', exe='/jci/sm/sm_svclauncher')
             made.append(pid)
         self.argv(400, 'bds', '-interface', 'dbus', exe='/bin/busybox', comm='bds')   # bds only by name
         made.append(400)

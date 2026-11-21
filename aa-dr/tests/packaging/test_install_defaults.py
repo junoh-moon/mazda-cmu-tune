@@ -37,7 +37,9 @@ hash() { printf 'test-hash'; }
 prepare_arm_boot() { :; }
 validate_persist() { :; }
 lock_mounts() { :; }
-waa_disarm() { :; }
+BASE=$ROOT/data_persist/mx5-aa-dr
+waa_setting_off() { :; }
+waa_update_disarm() { :; }
 waa_active_boot() { return 1; }
 verify_firmware() { echo "mode=$MODE remount=$ALLOW_REMOUNT"; exit 0; }
 ''')

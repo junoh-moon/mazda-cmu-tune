@@ -996,15 +996,23 @@ class TrialMenuTests(unittest.TestCase):
         # No menu2/arm/install command is issued on return; AA occupied the
         # single USB port during the authored previous-boot recording.
         result = self.menu('3\n')
-        self.assertNotEqual(result.returncode, 0)  # Current-boot finish is unproved.
+        # This boot is not the guard's (guard/last-boot names the recorded one), so it started
+        # no collector: with the collector's lock free nothing writes the logs and the finish
+        # has nothing to freeze (wireless round 8 S2; before, it waited for an acknowledgement
+        # that could not come and the save was reported as unconfirmed). The export is
+        # complete; nothing is deleted, because no freeze of this boot was acknowledged.
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         report = (self.usb / 'trial-result.txt').read_text()
         self.assertIn('status_scope=current_boot', report)
         self.assertIn('export_scope=all_retained_boots', report)
         self.assertIn('retained_runtime_last_boot=previous_boot boot_id=' + BOOT.strip(), report)
         self.assertIn('position_records=1 motion_batches=1', report)
         self.assertIn('status_exit=1', report)
-        self.assertIn('finish_exit=1', report)
+        self.assertIn('This boot started no AA DR collector', report)
+        self.assertIn('finish_exit=0', report)
         self.assertIn('export_exit=0', report)
+        self.assertIn('nothing deleted', report)
+        self.assertIn('prune_exit=1', report)
         self.assertIn('Current status is not a verdict on the retained trial', result.stdout)
         archive, = list(self.usb.glob('mx5dr-logs-*.tar')) + list(self.usb.glob('mx5dr-logs-*.tar.gz'))
         self.assertEqual(Path(str(archive) + '.sha256').read_text().split()[0],

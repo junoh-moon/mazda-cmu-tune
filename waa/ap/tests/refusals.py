@@ -2,6 +2,7 @@
 
 import subprocess
 import tempfile
+import time
 from pathlib import Path
 from radio_fixture import kernel_one, radio_fixture, wait_worker
 
@@ -58,6 +59,26 @@ with tempfile.TemporaryDirectory(prefix="waa-ap-safety-") as tmp:
     assert r.returncode and "hostapd exited during readiness" in r.stderr, r.stderr
     assert (d / "country-status-read").exists()
     assert "hostapd raw_state=COUNTRY_UPDATE status_rc=0" in r.stderr, r.stderr
+    # adv9 (fable-a M1, fable-b 1): hostapd runs but never enables, and the
+    # wait is ended from outside ("down": the daemon's 180 s limit, SAVE LOGS,
+    # TURN OFF). The worker must leave the same evidence as a failure; it used
+    # to leave "starting radio" and "session resources released" only.
+    (d / "country-status-read").unlink()
+    (d / "hostapd-state").write_text("UNINITIALIZED")
+    with subprocess.Popen([ap, "up", "6", "5288"], env=env, stdin=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as p:
+        p.stdin.write(creds)
+        p.stdin.close()
+        wait_worker(p, (d / "ap/dhcp.child").exists, "children of the never-enabled AP")
+        time.sleep(3)  # at least one readiness round has looked at hostapd
+        assert p.poll() is None and not (d / "ap/ready").exists()
+        assert call("down").returncode == 0
+        cut = p.stderr.read()
+        assert p.wait(25) == 0, cut
+    for row in ("stopped while waiting for the AP: enabled=no", "hostapd raw_state=UNINITIALIZED status_rc=0",
+                "iw dev wlan0 info rc=0: Interface wlan0 type"):
+        assert row in cut, (row, cut)
+    assert "1234567890" not in cut and "AA fixture" not in cut, cut
+    (d / "country-status-read").touch()
     (d / "hostapd-state").unlink()
     (d / "ap/stop").touch()
     with subprocess.Popen(

@@ -266,10 +266,14 @@ int ap_down(void)
     return rc;
 }
 
-int ap_status(char ip[16], char mac[18], unsigned *freq)
+/* `timeout` in ms. One status is about 30 short processes and two bus calls:
+   on the car a spawned command costs about 60 ms of wall time at 70 s of
+   uptime (v1.6.1's own rows), so about 2 s, not the few hundred ms the old
+   2.5 s limit assumed. */
+int ap_status(char ip[16], char mac[18], unsigned *freq, int timeout)
 {
     char out[1024], extra;
-    int rc = command("status", 2500, out, sizeof out);
+    int rc = command("status", timeout, out, sizeof out);
     if (rc ||
         sscanf(out,
                "ready=yes\nbssid=%17[0-9a-fA-F:]\nip=%15[0-9.]\nchannel=6\n"

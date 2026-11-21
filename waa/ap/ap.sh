@@ -288,7 +288,7 @@ preflight() {
 start_evidence() {
     log "hostapd raw_state=${raw_state:-none} status_rc=${status_rc:-none}"
     radio_evidence
-    dmesg 2>/dev/null | grep -E 'wl1271|wl12xx|wlcore|cfg80211|mac80211' | tail -n 5 |
+    dmesg 2>/dev/null | grep -E 'wl1271|wl12xx|wlcore|cfg80211|mac80211|wlan0:|phy0:' | tail -n 5 |
         while IFS= read -r line; do log "kernel $line"; done
 }
 
@@ -396,10 +396,20 @@ log "starting radio at uptime $(uptime_s)"
 diag=start_evidence
 start_child hostapd hostapd "$s/hostapd.conf"
 start_child dhcp udhcpd -f "$s/dhcp.conf"
+# 30 rounds, not 60: a round costs about 2.3 s on the car (about 60 ms a
+# command at 70 s of uptime, v1.6.1's rows) and up to 5 s when hostapd does not
+# answer, and the daemon ends a try after 180 s by "down", so the reason below
+# must come first. A stop inside the wait (that limit, SAVE LOGS, TURN OFF)
+# leaves the same evidence as a failure: without it a hostapd that runs but
+# never enables would leave no row at all.
 attempt=0
-while [ "$attempt" -lt 60 ]; do
+while [ "$attempt" -lt 30 ]; do
     attempt=$((attempt+1))
-    [ ! -f "$s/stop" ] || exit 0
+    if [ -f "$s/stop" ]; then
+        log "stopped while waiting for the AP: enabled=${enabled:-none} bssid=${bssid:-none} ip=${ip:-none} channel=${actual_chan:-none} freq=${freq:-none} dhcp=${dhcp:-none}"
+        start_evidence
+        exit 0
+    fi
     if facts; then break; fi
     sleep 1
     identity hostapd || die 'hostapd exited during readiness'

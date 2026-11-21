@@ -73,7 +73,7 @@ Shim publications, bus traffic, PTY I/O, address changes and worker diagnostics 
 | Lapse summaries | Previous lapse row | 30 s minimum | Report accumulated lapses on the next eligible lapse | Daemon exit |
 | Shutdown | Leave loop with an owned arm retiring or a listener request pending | Up to 14 s for retirement, then up to 8 s for a pending listener | Report incomplete cleanup if still outstanding | Retirement completes or listener reconciles, loses its FIFO or changes generation |
 
-Synchronous calls can consume part of these intervals. Bus authentication allows 2 s and each explicit bus method call allows 500 ms. Live AP `status` allows 2.5 s and journal-aware `down` allows 24 s per invocation. [AP supervisor](../ap/README.md)
+Synchronous calls can consume part of these intervals. Bus authentication allows 2 s and each explicit bus method call allows 500 ms. Live AP `status` allows 5 s at a dial (10 s for the AP guard's first look) and journal-aware `down` allows 24 s per invocation. [AP supervisor](../ap/README.md)
 
 ## Guard behavior
 

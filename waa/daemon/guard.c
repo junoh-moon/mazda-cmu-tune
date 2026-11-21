@@ -531,7 +531,7 @@ int ap_guard(int argc, char **argv)
     memcpy(baseline, table.bytes, size);
     unsigned initial = 0;
     int counted = 0;
-    while (ap_status(ip, actual, &mhz)) {
+    while (ap_status(ip, actual, &mhz, AP_STATUS_GUARD_MS)) {
         if (++initial >= 3) {
             why = "initial AP facts unavailable";
             goto done;

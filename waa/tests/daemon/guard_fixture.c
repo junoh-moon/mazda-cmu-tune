@@ -42,8 +42,9 @@ DBusMessage *bus_call(DBusConnection *c, DBusMessage *m)
     dbus_message_append_args(r, DBUS_TYPE_INT32, &zero, DBUS_TYPE_INT32, &zero, DBUS_TYPE_INVALID);
     return r;
 }
-int ap_status(char ip[16], char mac[18], unsigned *freq)
+int ap_status(char ip[16], char mac[18], unsigned *freq, int timeout)
 {
+    (void)timeout;
     strcpy(ip, "192.168.53.1");
     strcpy(mac, "02:10:20:30:40:50");
     *freq = 2437;

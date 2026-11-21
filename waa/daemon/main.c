@@ -658,7 +658,7 @@ static void arm(void)
         d.blocked = "boot-listen";
         return;
     }
-    if (ap_status(d.ip, d.mac, &d.freq)) {
+    if (ap_status(d.ip, d.mac, &d.freq, AP_STATUS_DIAL_MS)) {
         defer_admission("ap-facts");
         return;
     }
@@ -921,7 +921,7 @@ static int prepare_start(void)
     /* The AP can go away during the shim's synchronous listener setup. */
     char ip[16], mac[18];
     unsigned freq;
-    if (ap_status(ip, mac, &freq) || strcmp(ip, d.ip) || strcmp(mac, d.mac) || freq != d.freq ||
+    if (ap_status(ip, mac, &freq, AP_STATUS_DIAL_MS) || strcmp(ip, d.ip) || strcmp(mac, d.mac) || freq != d.freq ||
         access(d.ready, F_OK)) {
         defer_admission("ap-lost-before-offer");
         return 0;

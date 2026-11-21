@@ -88,7 +88,9 @@ void bca_seen(char *out, size_t cap);
 int nms_radio_idle(void);
 
 int ap_start(void);
-int ap_status(char ip[16], char mac[18], unsigned *freq);
+#define AP_STATUS_DIAL_MS 5000   /* the daemon's loop waits for it at a dial */
+#define AP_STATUS_GUARD_MS 10000 /* the AP guard's first look: nothing waits on it */
+int ap_status(char ip[16], char mac[18], unsigned *freq, int timeout);
 int ap_down(void);
 int ap_release_journal(void);
 int ap_worker_alive(void);

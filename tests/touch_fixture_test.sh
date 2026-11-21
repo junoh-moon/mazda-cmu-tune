@@ -830,7 +830,7 @@ prepared() { printf 'mx5dr-waa-prepare-v1\nprepared=%s\nreason=%s\n' "${1:-yes}"
 wreset() {
     rm -f "$G/waa-on" "$G/waa-consumed" "$G/waa-last" "$G/waa-startup" "$G/waa-prepare" "$MX/bt-off" "$F/gs" "$F/gs.fail" \
           "$F/gs.hook" "$F/waa.calls" "$F/waa.hook" "$F/dialog.slow" "$F/trial3.extra" "$MX/pending" "$G/bt-fail" "$MX/logs/bt-fail"
-    rm -rf "$WD" "$F/tmp/mx5dr-waa-once" "$F/proc/4242" "$F/proc/4243" "$F/var/run/waa-ap" "$U"/logs-* "$U"/mx5dr-logs-*
+    rm -rf "$WD" "$F/tmp/mx5dr-waa-once" "$F/tmp/waa" "$F/proc/4242" "$F/proc/4243" "$F/var/run/waa-ap" "$U"/logs-* "$U"/mx5dr-logs-*
     echo "123.45 100.00" > "$F/proc/uptime"; echo "$BOOT" > "$F/proc/sys/kernel/random/boot_id"; reset
 }
 wcalls() { cat "$F/waa.calls" 2>/dev/null | tr '\n' '|'; }
@@ -988,6 +988,8 @@ cp "$F/version.ini.held" "$F/jci/version.ini"
 wreset; waa_stick; prepared; : > "$G/waa-on"; mkdir -p "$WD"; echo 'reason=reset-in-wireless-boot boot=x' > "$WD/disable-next-start"
 echo 'WSTATE=waa_disabled' > "$F/gs"; touch_run 0 0
 check 'first screen, on but latched: on but paused (T5)' 'screen 1 | grep -q "Wireless AA is on but paused." && ! screen 1 | grep -q "Wireless Android Auto is on."'
+wreset; waa_stick; prepared; : > "$G/waa-on"; echo 'THIS=no:unconfirmed_starts' > "$F/gs"; touch_run 0 0
+check 'first screen, on but paused after three short starts: on but paused (T5)' 'screen 1 | grep -q "Wireless AA is on but paused."'
 wreset; waa_stick; prepared; : > "$G/waa-on"; touch_run 0 0
 check 'first screen, on: on' 'screen 1 | grep -q "Wireless Android Auto is on." && ! screen 1 | grep -q "paused"'
 # G3 (codex-a 2): the stick's wrapper answers that the installed guard keeps no setting
@@ -1144,6 +1146,9 @@ this_start() {   # a wireless start past its starting wait: the setting, its rec
 phone_log() {    # this boot's daemon.log: its startup row, then the rows given
     mkdir -p "$WD"; { echo "24701 startup boot=$BOOT failures=0 stopped=0 signal_seen=0 build=x"
         for row in "$@"; do echo "24800 $row"; done; } > "$WD/daemon.log"; }
+receiver_wired() {   # the receiver's state file of a start with a cable or dongle session
+    mkdir -p "$F/tmp/waa"
+    echo "gen=g seq=3 ready=1 why=- state=idle teardown=0 cleanup=confirmed pin=ok retired=0 overflow=0 wired_busy=1 serial=- ended=0" > "$F/tmp/waa/state"; }
 daemon_up() {    # the installed daemon alive with this start's record ($1 = stopped field), lock held;
                  # its Wi-Fi up, or with $2 (the record's radio field) not up
     mkdir -p "$F/proc/4243" "$F/proc/4242" "$WD"; ln -sfn /tmp/mnt/data_persist/mx5-aa-dr/waa/waa-daemon "$F/proc/4243/exe"
@@ -1169,6 +1174,8 @@ off after an earlier explicit stop~gs WSTATE=daemon_stop~Wireless Android Auto i
 on, a start that is not wireless~: > "\$G/waa-on"~Wireless Android Auto is on. It starts with the next start.~next start is normal
 on, after SAVE LOGS stopped the start before (daemon.stop left)~: > "\$G/waa-on"; gs WSTATE=daemon_stop~Wireless Android Auto is on. It starts with the next start.~
 on, a reset latch of an earlier start~: > "\$G/waa-on"; gs WSTATE=waa_disabled; latch reset-in-wireless-boot~$P_RESET~can be turned on
+on, paused after three short starts (round 10, the owner's choice)~: > "\$G/waa-on"; gs THIS=no:unconfirmed_starts~Wireless Android Auto is on, but paused: the last 3 starts ran under 2 minutes. It returns after a start that runs 2 minutes. BACK, SAVE LOGS keeps the details.~It starts with the next
+on, three short starts, a stick without the wireless parts: five lines~: > "\$G/waa-on"; gs THIS=no:unconfirmed_starts; base_stick~BACK, SAVE LOGS keeps the details.~needs the wireless stick
 on, a Bluetooth latch~: > "\$G/waa-on"; gs WSTATE=waa_disabled; latch bt-fail-write-failed~$P_BT~starts again
 on, a setup latch~: > "\$G/waa-on"; gs WSTATE=waa_disabled; latch pin-failed~$P_SETUP~starts again
 on, the daemon's bt-fail~: > "\$G/waa-on"; gs WSTATE=waa_bt_fail~$P_BT~
@@ -1199,6 +1206,11 @@ this start, no dial with a wired session: waiting for the phone (round 9 D)~this
 this start, no dial, Hands-free unknown: waiting for the phone (round 9 D)~this_start; daemon_up 0; phone_log "no_dial_archives after_ms=120000 bca16_tried=0 last16=none handsfree=unknown wired=0"~Wireless Android Auto is on and waiting for the phone.~has not connected
 this start, Wi-Fi up, nothing from the phone yet: waiting for the phone (round 9 D)~this_start; daemon_up 0; phone_log~Wireless Android Auto is on and waiting for the phone.~and running
 this start, a dial after the no-dial row: on and running (round 9 D)~this_start; daemon_up 0; phone_log "no_dial_archives after_ms=120000 bca16_tried=0 last16=6 handsfree=3/1 wired=0" "rfcomm source=query device=1 status=3 redial_interval_ms=0 dial=1"~Wireless Android Auto is on and running.~has not connected
+this start, the session ended: waiting again, never the hint (round 10)~this_start; daemon_up 0; phone_log "no_dial_archives after_ms=120000 bca16_tried=0 last16=6 handsfree=3/1 wired=0" "rfcomm source=signal device=1 status=3 redial_interval_ms=0 dial=1" "projection_activated connected_ms=900" "finish reason=pty-drop failures=0 stopped=0 suppressed=0 signals=2 signal_seen=1 pre=0 dial=1 credentials_written=1 connect_status_seen=1"~Wireless Android Auto is on and waiting for the phone.~and running
+this start, a dial whose try failed before the offer: waiting (round 10)~this_start; daemon_up 0; phone_log "rfcomm source=signal device=1 status=3 redial_interval_ms=0 dial=1" "lapse reason=arm-timeout attempts=1 pre=0"~Wireless Android Auto is on and waiting for the phone.~and running
+this start, a second dial after an ended one: running (round 10)~this_start; daemon_up 0; phone_log "rfcomm source=signal device=1 status=3 redial_interval_ms=0 dial=1" "finish reason=probe failures=0 stopped=0 suppressed=0 signals=1 signal_seen=1 pre=0 dial=1" "rfcomm source=signal device=1 status=3 redial_interval_ms=4000 dial=2"~Wireless Android Auto is on and running.~waiting
+this start, no dial, then a cable session in the daemon's rows: no advice (round 10)~this_start; daemon_up 0; phone_log "no_dial_archives after_ms=120000 bca16_tried=0 last16=6 handsfree=3/1 wired=0" "resources transport=wired sample=start load=1.0,1.0,1.0 free_buf_cache_kib=400000 hz=100"~Wireless Android Auto is on and waiting for the phone.~has not connected
+this start, no dial, the receiver says a cable session now: no advice (round 10)~this_start; daemon_up 0; receiver_wired; phone_log "no_dial_archives after_ms=120000 bca16_tried=0 last16=6 handsfree=3/1 wired=0"~Wireless Android Auto is on and waiting for the phone.~has not connected
 this start running, its first Wi-Fi try over (T4)~this_start; daemon_up 0 1~Wireless Android Auto is on, but its Wi-Fi is not ready. It tries again at the next start. BACK, SAVE LOGS keeps the details.~REFRESH
 this start running, its Wi-Fi never tried by 400 s~this_start; daemon_up 0 0~Wireless Android Auto is on, but its Wi-Fi is not ready. Press REFRESH to check again.~and running
 this start, offers stopped~this_start; daemon_up 1~$SELF~
@@ -1218,6 +1230,13 @@ probation, the install start (G4, T9)~gs PROB=yes~Wireless Android Auto is off. 
 probation, this start waiting for its confirmation (up 299 s)~gs PROB=yes SEL=yes CONF=pending; echo "299.99 1.00" > "\$F/proc/uptime"~Wireless Android Auto is off. AA DR is still checking this start; turned on now, it starts with the next start.~one after
 probation, this start still unconfirmed at 300 s~gs PROB=yes SEL=yes CONF=pending; echo "300.00 1.00" > "\$F/proc/uptime"~AA DR checks its install with the next start; turned on now, it starts with the one after.~still checking
 ROWS
+# round 10 (opus-a F3): 30 other rows do not push this start's own startup row (its failures=) off
+# the stick: startup rows have their own window
+wreset; waa_stick; prepared; HPID=; this_start; daemon_up 0
+{ echo "24701 startup boot=$BOOT failures=2 stopped=0 signal_seen=0 build=x"
+  i=0; while [ "$i" -lt 30 ]; do echo "248$i lapse reason=arm-timeout attempts=1 pre=0"; i=$((i+1)); done; } > "$WD/daemon.log"
+touch_run 1 0; [ -z "$HPID" ] || drop_lock
+check 'daemon rows: 30 other rows leave this start startup row on the stick (round 10)' 'wlog "daemon.log 24701 startup boot=$BOOT failures=2" && wlog "daemon.log 24829 lapse reason=arm-timeout" && ! wlog "daemon.log 2480 lapse"'
 
 # round 5 S7 (opus-a L5): an owner pressing REFRESH through "wait 2 minutes" stays on the screen
 wreset; waa_stick; prepared; gs PROB=yes SEL=yes CONF=pending; touch_run 1 1 1 1 1 1 1 1 1 1 1 1 0

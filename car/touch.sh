@@ -1071,32 +1071,39 @@ waa_read() {
     # one can start without a startup row after a rotation). Rows of THIS boot: after any startup
     # row of this boot (the stop helper's reconcile run writes a second one), without the
     # periodic ones, each class its own window, printed in file order: Wi-Fi rows (second word
-    # ap...) the last 40, bca the last 8, the other kept words the last 24; each cut at 300. The
-    # daemon never writes a key, a PIN or an SSID in these rows. The phone (stdout): dialed (an
-    # rfcomm row), no_dial (the latest no-dial row: Hands-free connected, no wired session) or
-    # waiting.
+    # ap...) the last 40, bca the last 8, startup the last 2, the other kept words the last 24;
+    # each cut at 300. The daemon never writes a key, a PIN or an SSID in these rows. The phone
+    # (stdout): dialed (a dial whose session or try has not ended: an rfcomm row with no finish
+    # or lapse row after it), no_dial (the phone never dialed in this start and the latest
+    # no-dial row says Hands-free connected and no wired session, with no wired row after it) or
+    # waiting (also after a session or a failed try ended).
     W_PHONE=waiting; : > "$OUT.rows"
     if [ "$W_DBOOT" = "$W_B1" ] && [ -n "$W_B1" ]; then
         W_PHONE=$(cat "$WAA_DIR/daemon.log.1" "$WAA_DIR/daemon.log" 2>/dev/null | awk -v me="boot=$W_B1" -v out="$OUT.rows" '
-            function keep(c, w) { q++; seq[c, (cnt[c]++) % w] = q; txt[q] = $0 }
+            function keep(c, w,   s) { q++; s = (cnt[c]++) % w; if ((c, s) in seq) delete txt[seq[c, s]]; seq[c, s] = q; txt[q] = $0 }
             $2 == "startup" {mine = ($3 == me); if (mine) seen = 1}
             !mine {next}
-            $2 == "rfcomm" {dialed = 1}
+            $2 == "rfcomm" {ever = 1; live = 1}
+            $2 == "finish" || $2 == "lapse" {live = 0}
             $2 == "no_dial_archives" {nd = (index($0, " handsfree=3/") && index($0, " wired=0")) ? 1 : 0}
+            ($2 == "resources" && index($0, " transport=wired ")) || ($2 == "admission_wait" && index($0, "reason=wired-session")) {nd = 0}
             $2 ~ /^ap/ {keep("a", 40); next}
             $2 == "bca" {keep("b", 8); next}
-            $2 ~ /^(startup|admission_wait|offers_|no_dial|finish|rfcomm|activation_|projection_activated|tcp_accepted|credential|memory_block|bds_config_missing|listen_|lapse|arm_pending|shim|exit|hmi_|wpp=|first_frame|redial_hold_timeout|bca_refused)/ {keep("o", 24)}
+            $2 == "startup" {keep("s", 2); next}
+            $2 ~ /^(admission_wait|offers_|no_dial|finish|rfcomm|activation_|projection_activated|tcp_accepted|credential|memory_block|bds_config_missing|listen_|lapse|arm_pending|shim|exit|hmi_|wpp=|first_frame|redial_hold_timeout|bca_refused|bca_query_failed|bt_fail|state_write|incident_|recover|disable_marker|log_rotated)/ {keep("o", 24)}
             END {
                 if (!seen) print "wireless: daemon.log no rows of this start" > out
                 n = 0
-                for (c = 0; c < 3; c++) { k = substr("abo", c + 1, 1); w = (k == "a") ? 40 : (k == "b") ? 8 : 24
+                for (c = 0; c < 4; c++) { k = substr("abos", c + 1, 1); w = (k == "a") ? 40 : (k == "b") ? 8 : (k == "o") ? 24 : 2
                     m = cnt[k] < w ? cnt[k] : w
                     for (i = 0; i < m; i++) pick[n++] = seq[k, i] }
                 for (i = 0; i < n; i++) for (j = i + 1; j < n; j++) if (pick[j] < pick[i]) { t = pick[i]; pick[i] = pick[j]; pick[j] = t }
                 for (i = 0; i < n; i++) print "wireless: daemon.log " substr(txt[pick[i]], 1, 300) > out
-                print (dialed ? "dialed" : nd ? "no_dial" : "waiting")
+                print (live ? "dialed" : (!ever && nd) ? "no_dial" : "waiting")
             }' 2>/dev/null) || W_PHONE=waiting
         case "$W_PHONE" in dialed|no_dial|waiting) ;; *) W_PHONE=waiting;; esac
+        # the receiver's own word now: a cable or dongle session needs no advice about the phone
+        case " $(head -n 1 "$ROOT/tmp/waa/state" 2>/dev/null) " in *' wired_busy=1 '*) [ "$W_PHONE" != no_dial ] || W_PHONE=waiting;; esac
     fi
     W_START=$(awk -v b="boot=$W_B1 " 'NR == 1 {mine = (index($0, b) == 1)} mine && /^failed=/ {f = $1}
         END {if (!mine) print "none"; else if (f != "") print f; else print "launching"}' "$WG/waa-startup" 2>/dev/null)
@@ -1180,6 +1187,7 @@ waa_read() {
                 elif [ "$W_PROB" = wait ]; then WR=probation_wait
                 elif [ "$W_STATE" = state_missing ]; then WR=reinstall
                 elif [ "$W_IMU" = on ]; then WR=imu
+                elif [ "$WN:$W_THIS" = on:no:unconfirmed_starts ]; then WR=unconfirmed_starts
                 fi
             fi
             # TURN ON is taken in the probation too: the selection waits for its confirmed start
@@ -1190,7 +1198,7 @@ waa_read() {
         *) WS=this;;
         esac
     fi
-    log_line "wireless: boot=$(echo "$W_B1" | cut -c1-8) fw=$W_FW prep=$W_PREP product=$W_PRODUCT guard=$W_G verify=$W_VERIFY persist=$W_PERSIST probation=$W_PROB arm=$W_ARM inputs=$W_INPUTS state=$W_STATE this=$W_THIS imu=$W_IMU lock=$W_LOCK daemon=${W_DREC:-none} ${W_DAP:-failures=none} ap=$W_AP dial=${W_DIAL:-none} alive=$W_DAEMON exit=$W_EXIT startup=${W_START:-none} once=$W_ONCE receipt=$W_RECEIPT up=$W_UP stick=$(waa_on_stick && echo wireless || echo base) -> $WS $WT $WN ${WR:-}"
+    log_line "wireless: boot=$(echo "$W_B1" | cut -c1-8) fw=$W_FW prep=$W_PREP product=$W_PRODUCT guard=$W_G verify=$W_VERIFY persist=$W_PERSIST probation=$W_PROB arm=$W_ARM prev=$(waa_field previous) recent=$(waa_field recent) inputs=$W_INPUTS state=$W_STATE this=$W_THIS imu=$W_IMU lock=$W_LOCK daemon=${W_DREC:-none} ${W_DAP:-failures=none} ap=$W_AP dial=${W_DIAL:-none} alive=$W_DAEMON exit=$W_EXIT startup=${W_START:-none} once=$W_ONCE receipt=$W_RECEIPT up=$W_UP stick=$(waa_on_stick && echo wireless || echo base) -> $WS $WT $WN ${WR:-}"
     [ ! -s "$OUT.rows" ] || cat "$OUT.rows" >> "$LOG" 2>/dev/null; rm -f "$OUT.rows"
     [ ! -f "$WAA_DIR/launch.log" ] || log_line "wireless: launch.log $(tail -n 1 "$WAA_DIR/launch.log" 2>/dev/null | cut -c1-160)"
     [ ! -f "$WG/waa-launch-refusal" ] || log_line "wireless: refusal $(head -n 1 "$WG/waa-launch-refusal" 2>/dev/null | cut -c1-160)"
@@ -1276,6 +1284,7 @@ waa_reason_text() {
         *:files) printf '%s' 'car files changed.\nUse MORE, TOOLS, REINSTALL.';;
         *:not_installed) printf '%s' 'AA DR is not installed.\nUse INSTALL first.';;
         *:no_payload) printf '%s' 'this USB stick has no\nwireless parts.';;
+        *:unconfirmed_starts) printf '%s' 'the last 3 starts ran under\n2 minutes. It returns after a start\nthat runs 2 minutes.';;
         *) printf '%s' 'it is not prepared.\nUse MORE, TOOLS, REINSTALL.';;
     esac
 }
@@ -1340,6 +1349,7 @@ waa_status_text() {
                 '') W_TEXT='Wireless Android Auto is on.\nIt starts with the next start.'
                     [ "$W_GEN" != old ] || W_TEXT='Wireless Android Auto is on for\nthe next start only. For every\nstart, press INSTALL first.';;
                 latch) W_TEXT=$(waa_latch_text);;
+                unconfirmed_starts) W_TEXT="Wireless Android Auto is on, but\npaused: $(waa_reason_text)\nBACK, SAVE LOGS keeps the details.";;
                 probation) W_TEXT='Wireless Android Auto is on. AA\nDR checks its install with the\nnext start; it starts with the\none after.';;
                 probation_wait) W_TEXT='Wireless Android Auto is on.\nAA DR is still checking this\nstart; it starts with the next\nstart.';;
                 *) W_TEXT="Wireless Android Auto is on, but it\ncan't start: $(waa_reason_text)";;
@@ -1350,7 +1360,7 @@ waa_status_text() {
     elif [ "$(printf '%s' "$W_TEXT" | awk '{n += gsub(/\\n/, "")} END {print n + 1}')" -lt 5 ]; then W_TEXT="$W_TEXT\n$WAA_NO_OFF"; fi
 }
 # with the setting on, this start is not wireless for a reason of its own (a latch, AA DR, the
-# stick's parts) or wireless stopped in it (not the probation wait)
+# stick's parts, a run of three short starts) or wireless stopped in it (not the probation wait)
 waa_paused() {
     case "$WS:$WR" in on:|on:probation|on:probation_wait) return 1;; on:*) return 0;; esac
     [ "$WS" = this ] && case "$WT" in running|no_dial|waiting|starting|no_wifi|unconfirmed) false;; *) true;; esac

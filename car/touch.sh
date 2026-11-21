@@ -1041,6 +1041,13 @@ waa_read() {
     W_DREC=$(head -n 1 "$WAA_DIR/state" 2>/dev/null | awk 'NF >= 6 {print $1 " " $4 " " ($3 == "1" ? "stopped" : "offering")}')
     W_DBOOT=${W_DREC%% *}
     W_DSTOP=no; case "$W_DREC" in *' stopped') W_DSTOP=yes;; esac
+    # the car's Wi-Fi for the phone: ap.sh marks it ready. The record also says how often the
+    # daemon failed, the last reason word and how far its two Wi-Fi tries are (radio=0: the first
+    # is still open). Anything that is not such a word prints as "?".
+    W_AP=no; [ ! -f "$ROOT/var/run/waa-ap/ready" ] || W_AP=up
+    W_DAP=$(head -n 1 "$WAA_DIR/state" 2>/dev/null | awk 'NF >= 8 {
+        print "failures=" ($2 ~ /^[0-9]+$/ ? $2 : "?") " why=" ($6 ~ /^[a-z0-9-]+$/ ? substr($6, 1, 32) : "?") " radio=" ($8 ~ /^[0-2]$/ ? $8 : "?")}')
+    W_RADIO=${W_DAP##*radio=}
     W_DAEMON=no; waa_daemon_alive && W_DAEMON=yes
     W_START=$(awk -v b="boot=$W_B1 " 'NR == 1 {mine = (index($0, b) == 1)} mine && /^failed=/ {f = $1}
         END {if (!mine) print "none"; else if (f != "") print f; else print "launching"}' "$WG/waa-startup" 2>/dev/null)
@@ -1061,6 +1068,10 @@ waa_read() {
                     # running: the lifetime lock, the installed daemon alive, its record of this boot
                     if [ "$W_DAEMON" = yes ] && [ "$W_DBOOT" = "$W_B1" ]; then
                         WT=running
+                        # no Wi-Fi yet: the first try is over at about 270 s at the latest
+                        if [ "$W_AP" != up ]; then
+                            if [ "$W_RADIO" = 0 ] && [ "$W_UP" -lt 300 ]; then WT=starting; else WT=no_wifi; fi
+                        fi
                         case "$W_DSTOP:$W_STATE" in yes:*|no:waa_bt_fail|no:waa_disabled) WT=offers_stopped;; esac
                     else WR=lock_holder; fi
                 elif [ "$W_EXIT" = yes ]; then WT=ended
@@ -1111,7 +1122,11 @@ waa_read() {
         *) WS=this;;
         esac
     fi
-    log_line "wireless: boot=$(echo "$W_B1" | cut -c1-8) fw=$W_FW prep=$W_PREP product=$W_PRODUCT guard=$W_G verify=$W_VERIFY persist=$W_PERSIST probation=$W_PROB arm=$W_ARM inputs=$W_INPUTS state=$W_STATE this=$W_THIS imu=$W_IMU lock=$W_LOCK daemon=${W_DREC:-none} alive=$W_DAEMON exit=$W_EXIT startup=${W_START:-none} once=$W_ONCE receipt=$W_RECEIPT up=$W_UP stick=$(waa_on_stick && echo wireless || echo base) -> $WS $WT $WN ${WR:-}"
+    log_line "wireless: boot=$(echo "$W_B1" | cut -c1-8) fw=$W_FW prep=$W_PREP product=$W_PRODUCT guard=$W_G verify=$W_VERIFY persist=$W_PERSIST probation=$W_PROB arm=$W_ARM inputs=$W_INPUTS state=$W_STATE this=$W_THIS imu=$W_IMU lock=$W_LOCK daemon=${W_DREC:-none} ${W_DAP:-failures=none} ap=$W_AP alive=$W_DAEMON exit=$W_EXIT startup=${W_START:-none} once=$W_ONCE receipt=$W_RECEIPT up=$W_UP stick=$(waa_on_stick && echo wireless || echo base) -> $WS $WT $WN ${WR:-}"
+    # why the Wi-Fi is not up, on the stick even when SAVE LOGS cannot run: the daemon's last words
+    # (it never writes a key or a PIN there)
+    [ "$WT" != no_wifi ] || tail -n 6 "$WAA_DIR/daemon.log" 2>/dev/null | cut -c1-200 |
+        while IFS= read -r line; do log_line "wireless: daemon.log $line"; done
     [ ! -f "$WAA_DIR/launch.log" ] || log_line "wireless: launch.log $(tail -n 1 "$WAA_DIR/launch.log" 2>/dev/null | cut -c1-160)"
     [ ! -f "$WG/waa-launch-refusal" ] || log_line "wireless: refusal $(head -n 1 "$WG/waa-launch-refusal" 2>/dev/null | cut -c1-160)"
     [ ! -f "$ROOT/tmp/waa/state" ] || log_line "wireless: receiver $(head -n 3 "$ROOT/tmp/waa/state" 2>/dev/null | tr '\n' ' ' | cut -c1-300)"
@@ -1184,6 +1199,7 @@ waa_status_text() {
         this)
             case "$WT" in
                 running) W_TEXT='Wireless Android Auto is on\nfor this start.\nThe next start is normal again.\nTo stop it now: BACK, SAVE LOGS.';;
+                no_wifi) W_TEXT='Wireless Android Auto could not\nstart its Wi-Fi in this start.\nThe next start is normal again.\nBACK, SAVE LOGS keeps the details.';;
                 offers_stopped) W_TEXT='Wireless Android Auto has stopped\nitself for this start.\nThe next start is normal.\nBACK, SAVE LOGS keeps the details.';;
                 starting) W_TEXT='Wireless Android Auto is starting.\nWait 2 minutes, then press REFRESH.';;
                 failed:storage) W_TEXT='Wireless Android Auto did not start:\na storage problem.\nBACK, SAVE LOGS keeps the details.';;

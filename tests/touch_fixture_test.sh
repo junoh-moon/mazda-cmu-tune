@@ -826,7 +826,7 @@ prepared() { printf 'mx5dr-waa-prepare-v1\nprepared=%s\nreason=%s\n' "${1:-yes}"
 wreset() {
     rm -f "$G/waa-arm" "$G/waa-consumed" "$G/waa-last" "$G/waa-startup" "$G/waa-prepare" "$MX/bt-off" "$F/gs" "$F/gs.fail" \
           "$F/gs.hook" "$F/waa.calls" "$F/waa.hook" "$F/dialog.slow" "$F/trial3.extra" "$MX/pending" "$G/bt-fail" "$MX/logs/bt-fail"
-    rm -rf "$WD" "$F/tmp/mx5dr-waa-once" "$F/proc/4242" "$F/proc/4243" "$U"/logs-* "$U"/mx5dr-logs-*
+    rm -rf "$WD" "$F/tmp/mx5dr-waa-once" "$F/proc/4242" "$F/proc/4243" "$F/var/run/waa-ap" "$U"/logs-* "$U"/mx5dr-logs-*
     echo "123.45 100.00" > "$F/proc/uptime"; echo "$BOOT" > "$F/proc/sys/kernel/random/boot_id"; reset
 }
 wcalls() { cat "$F/waa.calls" 2>/dev/null | tr '\n' '|'; }
@@ -999,8 +999,23 @@ rm -f "$WD/volatile.snap"
 mkdir -p "$F/proc/4243" "$F/proc/4242"; ln -sfn /tmp/mnt/data_persist/mx5-aa-dr/waa/waa-daemon "$F/proc/4243/exe"; echo waa-daemon > "$F/proc/4243/comm"
 echo BdsMainThread > "$F/proc/4242/comm"; ln -sfn /jci/bds/bds "$F/proc/4242/exe"
 echo "$BOOT 0 0 4242 77 boot 0 0" > "$WD/state"
+# car, v1.6.0: the daemon ran but the car's Wi-Fi never came up, and the screen said "on"
 hold_lock; touch_run 1 0; drop_lock
-check 'this start running (lock, daemon by the CMU exe spelling, record): on for this start' 'screen 2 | grep -q "Wireless Android Auto is on for this start. The next start is normal again. To stop it now: BACK, SAVE LOGS."'
+check 'this start running, Wi-Fi not up yet, first try open: starting' 'screen 2 | grep -q "Wireless Android Auto is starting. Wait 2 minutes, then press REFRESH." && wlog "daemon=$BOOT 4242 offering failures=0 why=boot radio=0 ap=no .* -> this starting normal"'
+echo "300.00 1.00" > "$F/proc/uptime"; hold_lock; touch_run 1 0; drop_lock
+check 'this start running, Wi-Fi still not up at 300 s: could not start its Wi-Fi, BACK | REFRESH' 'screen 2 | grep -q "^--confirm|Wireless Android Auto could not start its Wi-Fi in this start. The next start is normal again. BACK, SAVE LOGS keeps the details. " && grep -q "^--confirm|BACK|REFRESH||0$" "$F/dpress"'
+echo "100.00 1.00" > "$F/proc/uptime"; echo "$BOOT 1 0 4242 77 ap-stock-owner 0 1" > "$WD/state"
+printf '%s\n' 'old 1' 'old 2' '85.1 waa-ap: wlan0 is down' '85.2 ap-unavailable offers=suspended' '85.3 a' '85.4 b' '85.5 c' '85.6 ap_retry requires=eligible-dial remaining=1' > "$WD/daemon.log"
+hold_lock; touch_run 1 0; drop_lock
+check 'this start running, the first Wi-Fi try failed (record radio=1): could not start its Wi-Fi' 'screen 2 | grep -q "could not start its Wi-Fi in this start." && wlog "offering failures=1 why=ap-stock-owner radio=1 ap=no .* -> this no_wifi normal"'
+check 'Wi-Fi not up: the daemon'"'"'s last six log lines are on the stick, older ones are not' 'wlog "^wireless: daemon.log 85.1 waa-ap: wlan0 is down$" && wlog "^wireless: daemon.log 85.6 ap_retry requires=eligible-dial remaining=1$" && ! wlog "daemon.log old"'
+echo "$BOOT 0 0 4242 77 Not/A-Word 0 7" > "$WD/state"
+hold_lock; touch_run 1 0; drop_lock
+check 'this start running, record words that are not words: logged as ?, could not start its Wi-Fi' 'screen 2 | grep -q "could not start its Wi-Fi" && wlog "failures=0 why=? radio=? ap=no"'
+echo "$BOOT 0 0 4242 77 boot 0 0" > "$WD/state"
+mkdir -p "$F/var/run/waa-ap"; echo "owner 1 1" > "$F/var/run/waa-ap/ready"
+hold_lock; touch_run 1 0; drop_lock
+check 'this start running (lock, daemon by the CMU exe spelling, record), Wi-Fi up: on for this start' 'screen 2 | grep -q "Wireless Android Auto is on for this start. The next start is normal again. To stop it now: BACK, SAVE LOGS." && wlog "radio=0 ap=up .* -> this running normal" && ! wlog "wireless: daemon.log"'
 # round 4 S2: the daemon stopped offering for this start (its record's stopped field, e.g. after
 # three charged failures): it says so; a damaged stopped field keeps the running text
 echo "$BOOT 3 1 4242 77 activation-timeout 0 0" > "$WD/state"
@@ -1028,10 +1043,12 @@ gs() { printf '%s\n' "$@" > "$F/gs"; }
 this_start() {   # a wireless start past its starting wait: its receipt, the guard's yes:ok
     printf 'mx5dr-waa-v1\nboot_id=%s\nrequested=yes\ncommitted=yes\nreason=ok\ntrial=/tmp/mx5dr-trial-abc123/sm.conf\n' "$BOOT" > "$G/waa-last"
     echo "400.00 1.00" > "$F/proc/uptime"; gs THIS=yes:ok "$@"; }
-daemon_up() {    # the installed daemon alive with this start's record ($1 = stopped field), lock held
+daemon_up() {    # the installed daemon alive with this start's record ($1 = stopped field), lock held;
+                 # its Wi-Fi up, or with $2 (the record's radio field) not up
     mkdir -p "$F/proc/4243" "$F/proc/4242" "$WD"; ln -sfn /tmp/mnt/data_persist/mx5-aa-dr/waa/waa-daemon "$F/proc/4243/exe"
     echo waa-daemon > "$F/proc/4243/comm"; echo BdsMainThread > "$F/proc/4242/comm"; ln -sfn /jci/bds/bds "$F/proc/4242/exe"
-    echo "$BOOT 0 ${1:-0} 4242 77 boot 0 0" > "$WD/state"; hold_lock; }
+    echo "$BOOT 0 ${1:-0} 4242 77 boot 0 ${2:-0}" > "$WD/state"; hold_lock
+    [ -n "${2:-}" ] || { mkdir -p "$F/var/run/waa-ap"; echo "owner 1 1" > "$F/var/run/waa-ap/ready"; }; }
 NO="Wireless Android Auto can.t be turned on: "
 RESET="it stopped itself last time. BACK, SAVE LOGS keeps the details; then it can be turned on."
 BT="Bluetooth problem last time. BACK, SAVE LOGS keeps the details. To try again: REMOVE, then INSTALL."
@@ -1058,7 +1075,10 @@ this start latched pin-failed (L2)~this_start WSTATE=waa_disabled; latch pin-fai
 this start latched credentials-unavailable (L2)~this_start WSTATE=waa_disabled; latch credentials-unavailable~$SELF~last time
 this start, the daemon's bt-fail~this_start WSTATE=waa_bt_fail~$SELF~last time
 this start running~this_start; daemon_up 0~Wireless Android Auto is on for this start. The next start is normal again.~
+this start running, its Wi-Fi failed once~this_start; daemon_up 0 1~Wireless Android Auto could not start its Wi-Fi in this start. The next start is normal again. BACK, SAVE LOGS keeps the details.~is on for this start
+this start running, its Wi-Fi never tried by 400 s~this_start; daemon_up 0 0~Wireless Android Auto could not start its Wi-Fi in this start.~is on for this start
 this start, offers stopped~this_start; daemon_up 1~$SELF~
+this start, offers stopped after both Wi-Fi tries~this_start; daemon_up 1 2~$SELF~could not start
 this start running, daemon latched itself~this_start WSTATE=waa_disabled; latch pin-failed; daemon_up 0~$SELF~is on for this start
 this start after SAVE LOGS (exit snapshot), latched~this_start WSTATE=waa_disabled; latch pin-failed; printf 'waa-snapshot-v1 boot=%s\nevent=exit\n[end]\n' "\$BOOT" > "\$WD/volatile.snap"~Wireless Android Auto has stopped. The next start is normal.~last time
 reset latch, AA DR not running (round 6 F1)~gs WSTATE=waa_disabled VERIFY=bad; latch reset-in-wireless-boot~${NO}AA DR is not running. Fix it with MORE, TOOLS, REINSTALL.~can be turned on

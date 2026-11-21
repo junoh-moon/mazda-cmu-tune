@@ -1,12 +1,22 @@
 """Wireless evidence boundaries alongside legacy synthetic-install tests."""
 import fcntl
+import hashlib
 import os
+import shlex
+import shutil
 import subprocess
 import tarfile
 import unittest
+from pathlib import Path
 
 import test_debug_export
 import test_purge
+
+# The car's own BusyBox (its "timeout" applet), run under qemu-arm.
+QEMU = os.environ.get('QEMU_ARM') or shutil.which('qemu-arm')
+CAR_BUSYBOX = Path(os.environ.get('MX5DR_STOCK_ROOT', '/nonexistent')) / 'bin/busybox'
+CAR_SKIP = '' if QEMU and Path(QEMU).exists() and CAR_BUSYBOX.exists() else \
+    'needs QEMU_ARM and MX5DR_STOCK_ROOT (the stock rootfs)'
 
 
 class WirelessEvidence(unittest.TestCase):
@@ -408,6 +418,47 @@ class WirelessEvidence(unittest.TestCase):
         self.assertFalse(state.exists())
         self.assertFalse(f.base.exists())
         self.assertTrue((f.root / 'data_persist/oem-aa-mod/libpatch.conf').is_file())
+
+    @unittest.skipIf(CAR_SKIP, f'SKIP save after stop on the car BusyBox: {CAR_SKIP}')
+    def test_save_after_stop_finds_the_menu_lock_free_on_the_cars_busybox(self):
+        """Car, v1.6.0: every SAVE LOGS of a wireless start ended "Another installer or USB
+        export is active". The stop ran "busybox timeout ... ap.sh down" under the menu lock;
+        the car's timeout leaves a watcher that inherits the lock and lives up to a second
+        longer, and the export starts within that second. Fixtures skipped the lock and
+        faked the applet, so this runs the car's sequence with both real."""
+        f = self.fixture(test_debug_export.DebugExportTests)
+        state = f.base.parent / 'waa'
+        state.mkdir(mode=0o700)
+        (state / 'daemon.log').write_text('evidence\n')
+        (f.root / 'var/run/waa-ap').mkdir(parents=True, mode=0o700)   # an AP ran in this start
+        (f.root / 'tmp').mkdir(exist_ok=True)                         # home of the menu lock
+        ap = f.base / 'waa/ap'
+        ap.mkdir(parents=True)
+        (ap / 'ap.sh').write_text('#!/bin/sh\n[ "$*" = down ]\n')
+        (ap / 'ap.sh').chmod(0o755)
+        (ap / 'lib.sh').write_text('# fixture\n')
+        (f.base / 'waa/payload.sha256').write_text(''.join(
+            '%s  ap/%s\n' % (hashlib.sha256((ap / name).read_bytes()).hexdigest(), name)
+            for name in ('ap.sh', 'lib.sh')))
+        tools = f.root.parent / 'car-tools'
+        tools.mkdir()
+        (tools / 'busybox').write_text('#!/bin/sh\nexec %s "$@"\n' % shlex.join(
+            [QEMU, '-L', str(CAR_BUSYBOX.parent.parent), str(CAR_BUSYBOX)]))
+        (tools / 'busybox').chmod(0o755)
+        f.env.update(PATH=str(tools) + os.pathsep + f.env['PATH'], MX5DR_FIXTURE_MOUNT_LOCK='1')
+        boot = (f.root / 'proc/sys/kernel/random/boot_id').read_text().strip()
+        (f.base / 'logs/capture.done').write_text(boot + '\n')
+        r = subprocess.run(['sh', str(f.fixture.bundle / 'finish_capture.sh')], env=f.env,
+                           capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn('waa_stop=not_running', r.stdout)
+        r = f.run_export()   # at once, as the menu does
+        self.assertNotIn('Another installer or USB export is active', r.stderr)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn('wireless_export=verified', r.stdout)
+        # and the lifetime lock does not read as a running daemon
+        with (state / 'lock').open('a') as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
     def base_stick(self, stick, base):
         """codex18: a base stick carries the recovery pins, not the wireless

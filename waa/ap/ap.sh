@@ -19,7 +19,10 @@ uptime_s() { awk '{print $1}' /proc/uptime; }
 
 # Bound utilities that talk to a stock daemon, driver or packet filter. Other
 # setup/cleanup utilities operate on local files inside the caller's deadline.
-bounded() { busybox timeout -t 2 -s KILL "$@"; }
+# The car's timeout leaves a watcher for up to a second after the command;
+# without the two locks, or a "down" would keep the control lock held past
+# its exit and refuse an "up" that follows at once.
+bounded() { busybox timeout -t 2 -s KILL "$@" 8>&- 9>&-; }
 ip() { bounded ip "$@"; }
 iw() { bounded iw "$@"; }
 iptables() { bounded iptables "$@"; }

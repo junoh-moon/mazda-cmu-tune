@@ -141,7 +141,13 @@ st 1 armed 0 none 0 arm-ok
     done
 ) &
 standin=$!
-/bin/sh /tmp/mnt/sda1/export_logs.sh /tmp/mnt/sda1
+# The menu's own sequence (trial, choice 3), two processes under the real menu
+# lock: on the car (v1.6.0) the export that followed the stop found the lock
+# still held by the watcher of the stop's "busybox timeout".
+/bin/sh /tmp/mnt/sda1/finish_capture.sh
+finish=$?
+echo "finish_exit=$finish"
+MX5DR_FINISH_RC=$finish /bin/sh /tmp/mnt/sda1/export_logs.sh /tmp/mnt/sda1
 rc=$?
 kill "$standin" 2>/dev/null
 echo "standin_commands=$(tr '\n' ',' < /tmp/standin.log 2>/dev/null)"
@@ -153,6 +159,8 @@ exit "$rc"
         leaked = backup / 'credentials'
         rc, out = r.sh(script, 'Guard -> owned block -> detached launcher -> ARM daemon -> stop/export',
                        timeout=220)
+        r.check('the export right after the stop finds the menu lock free',
+                'finish_exit=0' in out and 'Another installer or USB export is active' not in out)
         if not r.check('real daemon starts, freezes and exports its final row',
                        rc == 0 and 'wireless_export=verified' in out):
             return r.summary()
@@ -167,8 +175,9 @@ exit "$rc"
                 all(key not in data and Path(name).name not in ('credentials', 'hostapd.conf',
                     'dhcp.conf', 'leases', 'environ', 'waa-arm', 'waa-consumed', 'waa-last')
                     for name, data in files.items()))
-        r.check('export joined running session before copying',
-                any(k.endswith('/wireless-stop.txt') and b'waa_stop=stopped' in v for k, v in files.items())
+        r.check('the capture finish joined the running session, the export found it settled',
+                'waa_stop=stopped' in out
+                and any(k.endswith('/wireless-stop.txt') and b'waa_stop=not_running' in v for k, v in files.items())
                 and any(k.endswith('/wireless/decision-startup.txt') and
                         v == b'boot=' + (r.root / 'proc/sys/kernel/random/boot_id').read_bytes().strip() +
                         b' launching\n' for k, v in files.items())

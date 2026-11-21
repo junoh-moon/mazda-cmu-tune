@@ -125,4 +125,19 @@ with tempfile.TemporaryDirectory(prefix="waa-ash-") as tmp:
     r = up()
     assert r.returncode and "free_buf_cache_kib=152000" in r.stderr, r
     assert "ip addr add" not in (d / "calls").read_text()[len(before):]
-print("PASS stock ash up/status/down, private bus, owned rules, children and no-adapter refusals")
+    # The car's own timeout applet (v1.6.0 on the car): it leaves a watcher
+    # that inherits the caller's descriptors for up to a second after the
+    # command. It must not carry the control lock past a finished "down".
+    (d / "bin/busybox").unlink()
+    (d / "bin/busybox").write_text(
+        '#!/bin/sh\nexec ' + shlex.join([qemu, "-L", stock, stock + "/bin/busybox"]) + ' "$@"\n')
+    (d / "bin/busybox").chmod(0o755)
+    before = (d / "calls").read_text()
+    for attempt in range(3):
+        # A journaled request with an owned rule makes "down" ask the packet filter (bounded).
+        (d / "ap/request").write_text("6 5288 192.168.53.1\n")
+        (d / "ap/tcp.owned").touch()
+        r = call("down")
+        assert r.returncode == 0 and "another control request" not in r.stderr, (attempt, r)
+    assert (d / "calls").read_text()[len(before):].count("iptables -C") == 6, "down ran no bounded command"
+print("PASS stock ash up/status/down, private bus, owned rules, children, no-adapter refusals and the car's timeout")

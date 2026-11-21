@@ -99,19 +99,24 @@ settled() {
     now=$(cat "$ROOT/proc/sys/kernel/random/boot_id") || return 1
     exit_snapshot "$now"
 }
+# The car's "busybox timeout" leaves a watcher that inherits every open
+# descriptor and outlives its command by up to a second. Holding the menu
+# lock (9) it made the export that follows refuse with "Another installer or
+# USB export is active" (car, v1.6.0); holding the lifetime lock (7) it reads
+# as a running daemon. Neither command needs the three locks of this script.
 if { [ -e "$shim/ctl" ] || [ -L "$shim/ctl" ]; } && ! settled; then
     verify_payload waa-daemon ap/ap.sh ap/lib.sh
     # Keep launch.lock and the durable stop fence across the lifetime-lock handoff.
     flock -u 7 || timeout_result daemon_lock
     WAA_DIR="$shim" WAA_STATE="$state" WAA_AP_RUN="$run" WAA_AP="$ap" \
-        busybox timeout -t 100 -s KILL "$BASE/waa/waa-daemon" --reconcile-stop ||
+        busybox timeout -t 100 -s KILL "$BASE/waa/waa-daemon" --reconcile-stop 7>&- 8>&- 9>&- ||
         timeout_result receiver_cleanup
     wait_lock 7 daemon
     daemon_seen=yes
     result=stopped
 elif [ -e "$run" ]; then
     verify_payload ap/ap.sh ap/lib.sh
-    busybox timeout -t 45 -s KILL "$ap" down || timeout_result ap_cleanup
+    busybox timeout -t 45 -s KILL "$ap" down 7>&- 8>&- 9>&- || timeout_result ap_cleanup
 fi
 if [ -e "$run" ]; then
     for name in request ready session hostapd.child dhcp.child address.owned tcp.owned dhcp.owned; do

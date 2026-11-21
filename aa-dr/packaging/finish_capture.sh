@@ -23,7 +23,8 @@ fi
 [ -d "$BASE/logs/capture.stop" ] || mkdir "$BASE/logs/capture.stop" || fail 'Cannot request capture freeze'
 sh "$HERE/stop_collector.sh" || fail 'Cannot request collector stop'
 if [ -e "$persist/waa" ] || [ -L "$persist/waa" ] || [ -d "$BASE/waa" ]; then
-    [ -n "$ROOT" ] || lock_mounts
+    # MX5DR_FIXTURE_MOUNT_LOCK=1: a fixture takes the car's kernel lock too.
+    [ -n "$ROOT" ] && [ "${MX5DR_FIXTURE_MOUNT_LOCK:-}" != 1 ] || lock_mounts
     waa_stop_capture --menu-locked || fail 'Incomplete capture: wireless stop unconfirmed; retain all logs'
 fi
 # Fixture-only shortened deadlines make rejection tests fast; target always 15s.

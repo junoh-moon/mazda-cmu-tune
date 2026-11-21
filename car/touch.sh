@@ -1132,8 +1132,8 @@ waa_read() {
     [ "$W_DBOOT" != "$W_B1" ] || [ -z "$W_B1" ] ||
         awk '$2 == "startup" {n = 0}
              $2 == "bca" || $2 ~ /^(startup|ap|admission_wait|offers_|no_dial|finish|rfcomm|activation_|projection_activated|tcp_accepted|credential|memory_block|bds_config_missing|listen_unavailable)/ {row[n++] = $0}
-             END {for (i = 0; i < n; i++) if (i < 14 || i >= n - 14) print row[i]}' "$WAA_DIR/daemon.log" 2>/dev/null |
-            cut -c1-200 | while IFS= read -r line; do log_line "wireless: daemon.log $line"; done
+             END {for (i = 0; i < n; i++) if (i < 14 || i >= n - 14) print "wireless: daemon.log " substr(row[i], 1, 200)}' \
+            "$WAA_DIR/daemon.log" >> "$LOG" 2>/dev/null || :
     [ ! -f "$WAA_DIR/launch.log" ] || log_line "wireless: launch.log $(tail -n 1 "$WAA_DIR/launch.log" 2>/dev/null | cut -c1-160)"
     [ ! -f "$WG/waa-launch-refusal" ] || log_line "wireless: refusal $(head -n 1 "$WG/waa-launch-refusal" 2>/dev/null | cut -c1-160)"
     [ ! -f "$ROOT/tmp/waa/state" ] || log_line "wireless: receiver $(head -n 3 "$ROOT/tmp/waa/state" 2>/dev/null | tr '\n' ' ' | cut -c1-400)"

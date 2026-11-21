@@ -706,7 +706,7 @@ else
 fi
 rm -f "$STUB/sleep" "$F/sleep.calls"
 
-# the stock running log: archives (earliest first) and log.txt; only times and counts are written
+# the stock running log: archives (earliest first) and the live "log" (the car has no log.txt; that is the exported copy's name); only times and counts are written
 RL=$F/var/log/running_log; mkdir -p "$RL/a"
 printf '%s\n' '00:00:07.511 kernel[] Warn (: ) [    1.078993] boot' '00:00:28.110 SYSTEM[287] Error (hardware_signal_io.cpp:403 system_hsrm_AccPoller) <I> ACC ON' \
     '00:00:28.110 SYSTEM[287] Info (state_machine.cpp:2065 system_smm_TopStateHandler) Reporting ACC ON to clients...' \
@@ -722,7 +722,7 @@ printf '%s\n' '00:00:47.655 Std[] Error (: ) Starting link, car major=1 minor=5'
 echo 'not a gzip' > "$RL/log_0002.tar.gz"
 printf '%s\n' '00:01:11.431 SYSTEM[287] Error (hardware_signal_io.cpp:403 system_hsrm_AccPoller) <I> ACC ON' \
     '00:01:19.000 BLM_AAPA[3412] Info (RaceAap.cpp:77 SessionStatusCb) eCurStatus=AAP_SESSION_STATE_CONNECTING, iStatus=0' \
-    '00:01:20.000 BLM_AAPA[3412] Info (RaceAap.cpp:77 SessionStatusCb) eCurStatus=AAP_SESSION_STATE_CONNECTED, iStatus=0' > "$RL/log.txt"
+    '00:01:20.000 BLM_AAPA[3412] Info (RaceAap.cpp:77 SessionStatusCb) eCurStatus=AAP_SESSION_STATE_CONNECTED, iStatus=0' > "$RL/log"
 # kernel log (stub dmesg): hub on 1-1, a device on 1-1.1 coming and going 8 times, another port
 {
     echo '[    1.608042] usb 1-1: new high speed USB device number 2 using fsl-ehci'
@@ -744,7 +744,7 @@ echo 'root:x:0:0:root:/home/r:/bin/sh' > "$F/etc/passwd"; head -c 1234 /dev/zero
 echo '600 (carplayd) S 1 2 3 4 5 6 7 8 9 10 11 4 13 77 20 0' > "$F/proc/600/stat"
 echo '601 (aap_service) S 1 2 3 4 5 6 7 8 9 10 11 4 21 9 20 0' > "$F/proc/601/stat"
 uiboot 1300
-check 'stock log: first ACC ON and first AA CONNECTED (earliest archive first; a broken one skipped)' 'grep -qx "oem_acc_on=28.110" "$log" && grep -qx "oem_aa_connected=59.311" "$log" && grep -Eq "^oem_scan=3 archives log.txt clock_minus_uptime=-?[0-9]+$" "$log"'
+check 'stock log: first ACC ON and first AA CONNECTED (earliest archive first; a broken one skipped)' 'grep -qx "oem_acc_on=28.110" "$log" && grep -qx "oem_aa_connected=59.311" "$log" && grep -Eq "^oem_scan=3 archives log clock_minus_uptime=-?[0-9]+$" "$log"'
 check 'stock log: AA timeline (first CONNECTING and counts, link, version, scanner lines)' 'grep -qx "oem_aa_connecting=48.001" "$log" && grep -qx "oem_aa_connecting_count=2" "$log" && grep -qx "oem_aa_connected_count=2" "$log" && grep -qx "oem_starting_link=47.655" "$log" && grep -qx "oem_phone_version=59.271" "$log" && grep -qx "oem_gst_scanner_lines=2" "$log"'
 check 'stock log: only times, never the phone name or the log line' '! grep -q "Testphone" "$log" && ! grep -q "SessionStatusCb" "$log" && ! grep -q "AccPoller" "$log" && ! grep -q "GStreamer-WARNING" "$log"'
 check 'kernel USB: hub up, first 12 events of 1-1.1 with vendor:product, total count' 'grep -qx "usb_hub_up=16.509" "$log" && [ "$(grep -c "^usb_dev " "$log")" = 12 ] && [ "$(grep "^usb_dev " "$log" | head -n 2 | tr "\n" "|")" = "usb_dev 16.909 found 18d1:4ee1|usb_dev 17.390 disconnect|" ] && grep -qx "usb_dev 20.100 found 18d1:2d00" "$log" && grep -qx "usb_dev_events=16" "$log"'
@@ -755,14 +755,14 @@ export CMUTUNE_OEM_MAX=200; uiboot 1300; unset CMUTUNE_OEM_MAX
 check 'stock log: bounded (nothing read past the byte limit)' 'grep -qx "oem_acc_on=28.110" "$log" && grep -qx "oem_aa_connected=not_found" "$log"'
 # unreadable or missing: said so, the record is complete anyway
 printf '#!/bin/sh\nexit 1\n' > "$STUB/dmesg"; rm -f "$F/home/r/.gstreamer-0.10/registry.arm.bin" "$F/proc/600/stat" "$F/proc/601/stat"
-chmod 000 "$F/proc/stat" "$RL"/log_000[01].tar.gz "$RL/log.txt" "$F/etc/passwd"
+chmod 000 "$F/proc/stat" "$RL"/log_000[01].tar.gz "$RL/log" "$F/etc/passwd"
 if [ -r "$F/proc/stat" ]; then echo 'skip unreadable profiler inputs check (running as root)'
 else
     export CMUTUNE_SELF_STAT=$F/no-such-stat; uiboot 1300; unset CMUTUNE_SELF_STAT
     check 'unreadable inputs: said unavailable / not found, record complete' '[ "$(grep -Ec "^cpu_stat (start|mid|snapshot) 120.00 unavailable$" "$log")" = 3 ] && [ "$(grep -Ec "^self_cpu (before_snapshot|after_snapshot|end) 120.00 unavailable$" "$log")" = 3 ] && grep -qx "oem_acc_on=not_found" "$log" && grep -qx "oem_aa_connected=not_found" "$log" && grep -qx "oem_aa_connecting_count=0" "$log" && grep -qx "oem_starting_link=not_found" "$log" && grep -qx "oem_phone_version=not_found" "$log" && grep -q "^--- smevents" "$log"'
     check 'unreadable inputs: kernel log and GStreamer sources not found' 'grep -qx "kernel_log=not_found" "$log" && ! grep -q "^usb_" "$log" && grep -qx "root_home=not_found" "$log" && grep -qx "gst_registry=not_found" "$log" && grep -qx "gst_child_cpu carplayd not_found" "$log" && grep -qx "gst_child_cpu aap_service not_found" "$log"'
 fi
-chmod 644 "$F/proc/stat" "$RL"/log_000[01].tar.gz "$RL/log.txt" "$F/etc/passwd"
+chmod 644 "$F/proc/stat" "$RL"/log_000[01].tar.gz "$RL/log" "$F/etc/passwd"
 rm -rf "$F/var" "$F/proc/stat" "$F/etc" "$F/home" "$F/proc/600" "$F/proc/601" "$STUB/dmesg" "$STUB/dmesg.txt"
 
 o=$(menu 4 2)

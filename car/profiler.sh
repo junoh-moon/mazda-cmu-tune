@@ -64,13 +64,13 @@ self_cpu() {
         echo "self_cpu $1 $(up) unavailable"
     fi
 }
-# Android Auto start and ACC from the stock running log (process-log writes log.txt and rotates
-# it at 512 KB into log_NNNN.tar.gz; /var is tmpfs, so all of it is from this boot): first "ACC
+# Android Auto start and ACC from the stock running log (process-log writes "log" and rotates
+# it at 512 KB into log_NNNN.tar.gz; "log.txt" is only an exported copy's name; /var is tmpfs, so all of it is from this boot): first "ACC
 # ON", first session CONNECTING / CONNECTED and how often each came, first "Starting link" and
 # "Phone reported version", and how many gst-plugin-scanner lines there were. Its clock is the
 # system clock, which on this unit runs from 0 at power-on like uptime; the difference is
 # recorded. Only times and counts are written, never the rest of a line (it can name the phone).
-# Bounded: the first 8 archives and log.txt, 4 MB of text, lowest priority.
+# Bounded: the first 8 archives and the live log, 4 MB of text, lowest priority.
 OEMLOG=$ROOT/var/log/running_log
 OEM_MAX=${CMUTUNE_OEM_MAX:-4194304}
 oem_first() {
@@ -78,9 +78,9 @@ oem_first() {
     for f in "$OEMLOG"/log_[0-9][0-9][0-9][0-9].tar.gz; do
         [ -f "$f" ] && [ "$#" -lt 8 ] && set -- "$@" "$f"
     done
-    lt=; [ -f "$OEMLOG/log.txt" ] && lt=' log.txt'
+    lt=; [ -f "$OEMLOG/log" ] && lt=' log'
     echo "oem_scan=$# archives$lt clock_minus_uptime=$(($(date +%s) - $(upi)))"
-    { for f; do nice -n 19 tar -xzOf "$f"; done; cat "$OEMLOG/log.txt"; } 2>/dev/null | head -c "$OEM_MAX" |
+    { for f; do nice -n 19 tar -xzOf "$f"; done; cat "$OEMLOG/log"; } 2>/dev/null | head -c "$OEM_MAX" |
         nice -n 19 grep -F -e '<I> ACC ON' -e 'eCurStatus=AAP_SESSION_STATE_CONNECT' -e 'Starting link' \
             -e 'Phone reported version' -e 'gst-plugin-scanner:' 2>/dev/null |
         awk 'function hit(k) {n[k]++; if (!(k in at)) at[k] = s}

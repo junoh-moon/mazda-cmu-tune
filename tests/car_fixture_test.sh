@@ -348,7 +348,6 @@ mkdir -p "$F/orig-boots"; cp "$L"/boot-*.txt "$F/orig-boots/"
 CMUTUNE_POLL_END=0 CMUTUNE_SNAP_AT=0 "$SHELL_BIN" "$F/data_persist/cmu-tune/profiler.sh"
 log=$(ls "$F"/data_persist/cmu-tune/logs/boot-*.txt 2>/dev/null | head -1)
 check 'profiler: wrote a boot log' '[ -n "$log" ] && grep -q "^schema=1" "$log" && grep -q "^state=stock" "$log" && grep -q "^snapshot_uptime=123.45" "$log"'
-check 'profiler: no dbus-monitor here: the signal listener is not started, one line says so' '[ "$(grep -c "^signals_listen=no_dbus_monitor$" "$log")" = 1 ] && ! grep -q -e "^sig " -e "^sig_end" "$log" && [ ! -e "$F/tmp/cmutune-signals.pid" ]'
 # the earlier lines keep their places and formats; the new ones only add lines
 check 'profiler: header lines and sections as before' '[ "$(head -n 5 "$log" | tr "\n" " ")" = "schema=1 boot=11 boot_id=01234567 state=stock profiler_start=123.45 " ] && [ "$(grep "^--- " "$log" | tr "\n" "|")" = "--- meminfo|--- free|--- rss_kb pid name|--- cpu_ticks pid comm utime stime|--- ps|--- top|--- smctl|--- smevents|" ] && [ "$(grep -n -e "^snapshot_uptime=" -e "^loadavg=" -e "^--- meminfo" "$log" | cut -d: -f2 | cut -c1-8 | tr "\n" " ")" = "snapshot loadavg= --- memi " ]'
 check 'profiler: no polled milestones, one line says where they are' '! grep -q "^milestone " "$log" && [ "$(grep -c "^milestones=smevents$" "$log")" = 1 ]'
@@ -383,41 +382,6 @@ else
 fi
 rm -rf "$F/stub"
 
-# The vehicle-signal listener (T6), in a root of its own so that this fixture's boot records stay
-# as they are. A stand-in dbus-monitor keeps its arguments, prints messages as the stock 1.6 one
-# does (the bus's own NameAcquired first) and then waits to be stopped.
-G=$F/sigroot; GL=$G/data_persist/cmu-tune/logs
-mkdir -p "$GL" "$G/tmp" "$G/usr/bin" "$G/proc/sys/kernel/random"
-cp "$F/proc/uptime" "$F/proc/loadavg" "$F/proc/meminfo" "$G/proc/"; cp "$F/proc/sys/kernel/random/boot_id" "$G/proc/sys/kernel/random/"
-cp "$F/data_persist/cmu-tune/profiler.sh" "$G/data_persist/cmu-tune/"
-cat > "$G/usr/bin/dbus-monitor" <<EOF
-#!/bin/sh
-printf '%s\n' "\$@" > "$G/mon.args"
-trap 'echo stopped > "$G/mon.stopped"; exit 0' TERM
-echo 'signal sender=org.freedesktop.DBus -> dest=:1.9 serial=2 path=/org/freedesktop/DBus; interface=org.freedesktop.DBus; member=NameAcquired'
-echo '   string ":1.9"'
-for v in 1 2 3 4; do
-    echo "signal sender=:1.4 -> dest=(null destination) serial=1\$v path=/com/jci/vbs/vwm; interface=com.jci.vbs.vwm; member=KeyState"
-    echo "   byte \$v"
-done
-echo 'signal sender=:1.4 -> dest=(null destination) serial=20 path=/com/jci/vbs/vwm; interface=com.jci.vbs.vwm; member=Turn_Ind_Cmd_Left'
-echo '   boolean true'
-while :; do sleep 1; done
-EOF
-chmod +x "$G/usr/bin/dbus-monitor"
-sig_boot() { CMUTUNE_ROOT=$G CMUTUNE_POLL_END=0 CMUTUNE_SNAP_AT=0 CMUTUNE_SIG_SECS=6 "$SHELL_BIN" "$G/data_persist/cmu-tune/profiler.sh"; }
-sig_boot   # no service bus socket: nothing starts
-check 'signals: no service bus: the listener is not started, one line says so' 'grep -qx "signals_listen=no_bus" "$GL/boot-0001-01234567.txt" && [ ! -e "$G/mon.args" ] && [ ! -e "$G/tmp/cmutune-signals.pid" ]'
-python3 -I -c 'import socket, sys; socket.socket(socket.AF_UNIX).bind(sys.argv[1])' "$G/tmp/dbus_service_socket"
-sig_boot; GR=$GL/boot-0002-01234567.txt
-sp=$(cat "$G/tmp/cmutune-signals.pid" 2>/dev/null)
-check 'signals: the profiler does not wait for the listener (it still runs, its pid kept)' '[ -n "$sp" ] && kill -0 "$sp" 2>/dev/null && [ ! -e "$G/mon.stopped" ] && grep -Eq "^signals_listen=123.45 secs=6$" "$GR"'
-n=0; while ! grep -q "^sig_end" "$GR" && [ "$n" -lt 100 ]; do sleep 0.2; n=$((n + 1)); done
-sleep 1
-check 'signals: dbus-monitor on the service bus socket with the 13 match rules only' '[ "$(sed -n 1,2p "$G/mon.args" | tr "\n" " ")" = "--address unix:path=$G/tmp/dbus_service_socket " ] && [ "$(grep -c "^type=.signal.,interface=.com\.jci\.vbs\.\(vwm\|eem\).,member=.[A-Za-z_]*.$" "$G/mon.args")" = 13 ] && [ "$(wc -l < "$G/mon.args")" = 15 ] && grep -qx "type='"'"'signal'"'"',interface='"'"'com.jci.vbs.eem'"'"',member='"'"'DR_SOC_MON'"'"'" "$G/mon.args"'
-check 'signals: the first 3 messages of each name, uptime and value; the bus messages left out' '[ "$(grep "^sig " "$GR" | tr "\n" "|")" = "sig 123.45 KeyState byte 1|sig 123.45 KeyState byte 2|sig 123.45 KeyState byte 3|sig 123.45 Turn_Ind_Cmd_Left boolean true|" ]'
-check 'signals: stopped by itself after its time, the record says so, nothing left running' '[ -f "$G/mon.stopped" ] && ! kill -0 "$sp" 2>/dev/null && [ "$(grep -c "^sig_end 123.45 lines=4$" "$GR")" = 1 ]'
-
 # SAVE LOGS: a new folder per save; closed logs deleted from the CMU only once their copies match
 USB_LOGS=$(dirname "$PKG")/cmutune-logs
 printf 'old boot\n' | gzip > "$L/boot-0002-aaaa0002.txt.gz"
@@ -448,8 +412,8 @@ o=$(menu 5)
 S1=$USB_LOGS/save-001
 check 'export: GPS receiver info saved (the vehicle-type file, a missing file noted, no bus tool in this fixture)' 'grep -q "^VEHICLE_TYPE=J03 GPS=LEGACY$" "$S1/gps-receiver.txt" && grep -A1 "^== /data_persist/lds_AntennaType.txt" "$S1/gps-receiver.txt" | grep -q "(not there)" && grep -q "^(no dbus-send)$" "$S1/gps-receiver.txt"'
 SG=$S1/signals.txt
-check 'export: signals.txt: both VBS methods noted (no bus tool here), no listener in this boot' '[ "$(grep -A1 -e "^== com.jci.vbs.bcm GetIgnitionStatus$" -e "^== com.jci.vbs.navi GetHUDStatus$" "$SG" | grep -c "^(no dbus-send)$")" = 2 ] && grep -A1 "^== listener$" "$SG" | grep -qx "(not started in this boot)"'
-check 'export: signals.txt: only the asked database values (a binary as hex, a missing name and one without data yet said), not the position' '[ "$(sed -n "/^== smdb vdm_vdt_current_data$/,/^== listener$/p" "$SG" | tr "\n" "|")" = "== smdb vdm_vdt_current_data|PAD_LVLCnt_FL hex 01020304|Battery_StateOfCharge 254|Headlight_OutputControl -2|PAD_LVLCnt_FR missing|PAD_LVLCnt_RL missing|PAD_LVLCnt_RR missing|Fpadunit_F missing|Fpadunit_R missing|FpadtotalFrnt missing|FpadtotalRear missing|BattTracSoc_Pc_Actl missing|Headlight_HiBeam_OutputStatus missing|RLS_Headlight_InputStatus missing|Oil_deteriorate_Level missing|== listener|" ] && ! grep -q -e Latitude -e VehicleSpeed -e 4242 "$SG"'
+check 'export: signals.txt: both VBS methods noted (no bus tool here)' '[ "$(grep -A1 -e "^== com.jci.vbs.bcm GetIgnitionStatus$" -e "^== com.jci.vbs.navi GetHUDStatus$" "$SG" | grep -c "^(no dbus-send)$")" = 2 ]'
+check 'export: signals.txt: only the asked database values (a binary as hex, a missing name and one without data yet said), not the position' '[ "$(sed -n "/^== smdb vdm_vdt_current_data$/,\$p" "$SG" | tr "\n" "|")" = "== smdb vdm_vdt_current_data|PAD_LVLCnt_FL hex 01020304|Battery_StateOfCharge 254|Headlight_OutputControl -2|PAD_LVLCnt_FR missing|PAD_LVLCnt_RL missing|PAD_LVLCnt_RR missing|Fpadunit_F missing|Fpadunit_R missing|FpadtotalFrnt missing|FpadtotalRear missing|BattTracSoc_Pc_Actl missing|Headlight_HiBeam_OutputStatus missing|RLS_Headlight_InputStatus missing|Oil_deteriorate_Level missing|" ] && ! grep -q -e Latitude -e VehicleSpeed -e 4242 "$SG"'
 same_log() { cmp -s "$F/orig-logs/$1" "$S1/$1"; }
 check 'export: every log copied to save-001 with status.txt' 'same_log meters.txt && same_log meters.txt.slip && same_log meters.txt.ds && same_log meters.txt.000001.gz && same_log meters.txt.000002 && same_log meters.txt.ds.000007.gz && same_log meters.txt.slip.1 && same_log boot-0002-aaaa0002.txt.gz && same_log boot-0014-01234567.txt && same_log ui-confirm.txt && [ -f "$S1/status.txt" ] && [ ! -e "$S1/meters.txt.000003.gz.tmp.999999" ] && [ ! -e "$S1/meters.txt.000003.gz.busy.999999" ]'
 check 'export: verified closed logs deleted from the CMU' '[ ! -e "$L/meters.txt.000001.gz" ] && [ ! -e "$L/meters.txt.000002" ] && [ ! -e "$L/meters.txt.ds.000007.gz" ] && [ ! -e "$L/boot-0002-aaaa0002.txt.gz" ] && [ ! -e "$L/boot-0013-01234567.txt.gz" ]'

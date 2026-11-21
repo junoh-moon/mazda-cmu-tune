@@ -221,43 +221,6 @@ done
 sleep_until() { w=$(($1 - $(upi))); [ "$w" -le 0 ] || sleep "$w"; }
 [ "$cpu_mid" = 1 ] || [ "$snapped" = 1 ] || { sleep_until "$CPU_AT"; cpu_stat mid >> "$tmp"; cpu_mid=1; }
 [ "$snapped" = 1 ] || { sleep_until "$SNAP_AT"; while [ "$(upi)" -lt "$SNAP_AT" ]; do sleep 5; done; snapshot; }
-
-# Which vehicle signals this car sends that nothing of ours reads yet: turn indicators, lights,
-# door lock, key, tyre status, the PAD indicator and the battery state-of-charge monitor. These
-# VBS signals only come on a change, so the stock dbus-monitor listens for them on the service
-# bus, started after the snapshot (never in the busy boot window) and only for these 13 names
-# (match rules: nothing else on the bus reaches it). The first SIG_EACH messages of each name go
-# into this boot record as "sig <uptime> <name> <type> <value>" (at most 39 lines, about 2.5 KB);
-# after SIG_SECS it is stopped and "sig_end" follows. Lowest priority; without the tool or the
-# bus nothing starts. SAVE LOGS saves it with the record (and notes its memory and CPU, car/menu).
-SIG_SECS=${CMUTUNE_SIG_SECS:-14400}   # 4 h: a whole drive, also the door and key at its end
-SIG_EACH=3
-SIG_PID=$ROOT/tmp/cmutune-signals.pid
-signals_listen() {
-    mon=$ROOT/usr/bin/dbus-monitor; sock=$ROOT/tmp/dbus_service_socket
-    [ -x "$mon" ] || { echo 'signals_listen=no_dbus_monitor'; return 0; }
-    [ -S "$sock" ] || { echo 'signals_listen=no_bus'; return 0; }
-    set --
-    for m in Turn_Ind_Cmd_Left Turn_Ind_Cmd_Right HeadLght_D_Actl TNS_LampStatus HiBeamIpcDsply_B_Rq \
-             DrLockStat_D_Actl KeyState FLTirePressure_D_Stat RLTirePressure_D_Stat RRTirePressure_D_Stat \
-             TPMSCtlLamp_D_Rq PAD_Ind_Req; do
-        set -- "$@" "type='signal',interface='com.jci.vbs.vwm',member='$m'"
-    done
-    set -- "$@" "type='signal',interface='com.jci.vbs.eem',member='DR_SOC_MON'"
-    rm -f "$SIG_PID"
-    { nice -n 19 "$mon" --address "unix:path=$sock" "$@" 2>/dev/null & echo $! > "$SIG_PID"; wait; } |
-        nice -n 19 awk -v up="$ROOT/proc/uptime" -v each="$SIG_EACH" '
-            function now(  l, a) {l = ""; getline l < up; close(up); split(l, a, " "); return a[1]}
-            /^signal / {m = ""; if (index($0, " interface=com.jci.vbs.")) {m = $0; sub(/.* member=/, "", m)}
-                want = m != "" && ++seen[m] <= each; if (want) t = now(); next}
-            want && /^   / {v = $0; sub(/^ +/, "", v); print "sig " t " " m " " v; fflush(); want = 0; n++}
-            END {print "sig_end " now() " lines=" (n + 0)}' >> "$out" 2>/dev/null &
-    # the time limit: only a process that is still this dbus-monitor is stopped
-    ( sleep "$SIG_SECS"; p=$(cat "$SIG_PID" 2>/dev/null)
-      case "$(tr '\0' ' ' < "/proc/$p/cmdline" 2>/dev/null)" in *dbus-monitor*) kill "$p";; esac ) > /dev/null &
-    echo "signals_listen=$(up) secs=$SIG_SECS"
-} < /dev/null 2>/dev/null
-signals_listen >> "$out"
 # Earlier boot files are gzipped (this boot's stays plain: lines may still be added) with the
 # meters daemon's steps: a temp file, tested, read back and compared, synced, renamed, synced;
 # only then the plain file goes, so a power cut never loses one. Then the oldest go while all

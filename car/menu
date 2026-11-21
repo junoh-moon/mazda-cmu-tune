@@ -224,26 +224,16 @@ bus_ask() {
     cat "$gi_out" 2>/dev/null; rm -f "$gi_out"
 }
 
-# Vehicle signals nothing of ours reads yet, the part a parked car can answer (the boot record
-# holds what the profiler's listener heard while driving): the ignition and head-up display
+# Vehicle values nothing of ours reads yet, once per save: the ignition and head-up display
 # methods of the stock VBS, and brake pad, battery, headlight and oil values of the stock vehicle
 # database. That database is read like the Meters daemon reads it (the file only, never its
-# lock), and only these names are printed (it also holds a position). Then what the listener of
-# this boot costs: its memory and CPU ticks.
+# lock), and only these names are printed (it also holds a position).
 SIG_SMDB='PAD_LVLCnt_FL PAD_LVLCnt_FR PAD_LVLCnt_RL PAD_LVLCnt_RR Fpadunit_F Fpadunit_R FpadtotalFrnt FpadtotalRear Battery_StateOfCharge BattTracSoc_Pc_Actl Headlight_OutputControl Headlight_HiBeam_OutputStatus RLS_Headlight_InputStatus Oil_deteriorate_Level'
 signal_info() {
     bus_ask com.jci.vbs.bcm /com/jci/vbs/bcm com.jci.vbs.bcm.GetIgnitionStatus
     bus_ask com.jci.vbs.navi /com/jci/vbs/navi com.jci.vbs.navi.GetHUDStatus
     echo '== smdb vdm_vdt_current_data'
     smdb_pick "$ROOT/dev/shm/smdb_vdm_vdt_current_data" "$SIG_SMDB"
-    echo '== listener'
-    si_p=$(cat "$ROOT/tmp/cmutune-signals.pid" 2>/dev/null)
-    [ -n "$si_p" ] || { echo '(not started in this boot)'; return 0; }
-    case "$(tr '\0' ' ' < "$ROOT/proc/$si_p/cmdline" 2>/dev/null)" in
-        *dbus-monitor*) awk '{sub(/.*\) /, ""); print "running utime=" $12, "stime=" $13}' "$ROOT/proc/$si_p/stat"
-                        awk '/^VmRSS:/ {print "rss_kb=" $2}' "$ROOT/proc/$si_p/status";;
-        *) echo 'ended';;
-    esac
 }
 # Named values of a stock vehicle database (layout: cmumetersd.c, "SMDB layout"): an int as a
 # number, anything else as up to 32 bytes of hex; a name it does not hold, or holds without data

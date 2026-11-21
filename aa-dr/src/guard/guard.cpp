@@ -212,7 +212,8 @@ const unsigned HEALTHY_RULE_ATTEMPTS=3;  // attempts since the last healthy mark
 // a parking manoeuvre ends a boot before the confirmation, so the old
 // three-unconfirmed and probation-unconfirmed trips switched the product off
 // in ordinary use. Only the SM reset-report rules trip. The consecutive
-// counter is kept (saturating) for diagnostics.
+// counter is kept (saturating) for diagnostics, and a run of three keeps the
+// next boot from being wireless (waa_select, no latch).
 const unsigned UNCONFIRMED_CAP=3;        // saturation of the diagnostic counter
 const unsigned RECENT_WINDOW=10;         // attempts kept in `recent`
 const unsigned RECENT_RESET_TRIP=3;      // failed_reset attempts within the window
@@ -496,9 +497,10 @@ std::string bt_apply(std::string&content,const std::string&boot){
 // consistency, so an update (menu 1) or a rebaseline keeps the setting. A
 // selection records the boot in guard/waa-last before any optional read and
 // publishes the canonical result on every failure. The fallbacks are the
-// latches (a reset in a wireless boot, Bluetooth), the product's probation
-// and each boot's own refusals; the old one-boot files (waa-arm,
-// waa-consumed) are never read, only removed by `waa-off`.
+// latches (a reset in a wireless boot, Bluetooth), the product's probation, a
+// run of unconfirmed boots (self-healing) and each boot's own refusals; the
+// one-boot files of v1.6.0/v1.6.1 (waa-arm, waa-consumed) are never read,
+// only removed by `waa-off` and `waa-cancel`.
 const char*const WAA_TOKEN="/data_persist/mx5-aa-dr/waa/libwaa-jciaapa.so";
 const char*const WAA_XML="/data_persist/mx5-aa-dr/waa/BdsConfiguration.xml";
 const char*const WAA_DIR="/data_persist/mx5-aa-dr/waa/";
@@ -548,7 +550,7 @@ bool waa_payload_ok(const std::string&m){
  return at==m.size();
 }
 // Every optional input against `arm` (null: self-consistency only, as for
-// `waa-arm` and `status`). "" when `candidate` may be published, else why not.
+// `waa-on` and `status`). "" when `candidate` may be published, else why not.
 std::string waa_inputs(const std::string&canonical,const WaaArm*arm,std::string&candidate,WaaArm*found=0){
  std::string want,xml,sha,m;char h[65];
  if(!read_file(prefix+WAA_CANDIDATE,candidate,1024*1024))return "candidate_unreadable";
@@ -574,7 +576,7 @@ std::string waa_inputs(const std::string&canonical,const WaaArm*arm,std::string&
 // type); its `lock` and `state`, when present, regular files that open, the
 // lock not held. Unlike the daemon the guard never creates the directory
 // (menu 1 does). Anything that cannot be checked refuses. `stop`: daemon.stop
-// is reported separately (only an explicit waa-arm may retire it).
+// is reported separately (TURN ON and the next selection retire it).
 std::string waa_state_check(bool*stop=0){
  if(stop)*stop=false;
  std::string storage;if(!persist_storage(storage))return "state_unreadable";
@@ -602,15 +604,16 @@ std::string waa_state_check(bool*stop=0){
  return no;
 }
 // The wireless fence after a reset in a wireless boot (adv3 fix A2): the
-// daemon's own latch file, written the same way (temp, rename, fsync) only
-// when absent, in the existing 0700 directory. Best effort.
-bool waa_latch_reset(const std::string&boot){
+// daemon's own latch file (reason=<why> boot=<judged boot>), written the same
+// way (temp, rename, fsync) only when absent, in the existing 0700 directory.
+// A verified SAVE LOGS (prune_logs.sh) removes it. False when not durable.
+bool waa_latch(const std::string&reason,const std::string&boot){
  std::string storage;if(!persist_storage(storage))return false;
  int fd=open((storage+"/waa").c_str(),O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC);if(fd<0)return false;
  struct stat st;bool ok=!fstat(fd,&st)&&st.st_uid==expected_owner()&&(st.st_mode&0777)==0700;
  if(ok&&!fstatat(fd,"disable-next-start",&st,AT_SYMLINK_NOFOLLOW)){close(fd);return true;}
  ok=ok&&errno==ENOENT;
- const std::string text="reason=reset-in-wireless-boot boot="+boot+"\n";
+ const std::string text="reason="+reason+" boot="+boot+"\n";
  unlinkat(fd,".guard-latch",0);
  int f=ok?openat(fd,".guard-latch",O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW|O_CLOEXEC,0600):-1;
  ok=f>=0&&write_all(f,text)&&fsync(f)==0;
@@ -624,14 +627,25 @@ bool waa_latch_reset(const std::string&boot){
 // the SM runs with the named trial (a later commit failure leaves it unused).
 bool waa_parse_last(const std::string&w,std::string&boot,std::string&committed,std::string&reason,std::string&trial);
 std::string waa_deferred;     // a negative record held back for the judged boot's (see below)
-bool waa_record(const std::string&boot,bool committed,const std::string&reason,const std::string&trial="none"){
+bool waa_unknown=false;       // that evidence could not be read: no wireless in this boot
+bool waa_record(const std::string&boot,bool committed,const std::string&reason,const std::string&trial="none",bool advanced=false){
  // The wireless record of the boot persist-state still names as its open
  // attempt is the evidence for judging that boot (a reset there is the
- // wireless part's): a later boot's negative record never replaces it.
+ // wireless part's): a later boot's negative record never replaces it, and
+ // neither does one that cannot tell (an unreadable record or persist-state)
+ // until this boot's attempt is durable (`advanced`).
  std::string w,b,c,r,t,raw;State st;
- if(!committed&&owned_read("waa-last",w)&&waa_parse_last(w,b,c,r,t)&&c=="yes"&&b!=boot&&
-    owned_read("persist-state",raw)&&parse_state(raw,st)&&st.attempt_boot==b){waa_deferred=reason;return true;}
- return atomic_file("waa-last","mx5dr-waa-v1\nboot_id="+boot+"\nrequested=yes\ncommitted="+(committed?"yes":"no")+"\nreason="+reason+"\ntrial="+trial+"\n");
+ if(!committed&&!advanced&&!absent("waa-last")){
+  bool keep;
+  if(!owned_read("waa-last",w)||!waa_parse_last(w,b,c,r,t)){keep=true;waa_unknown=true;}
+  else if(c!="yes"||b==boot)keep=false;
+  else if(!owned_read("persist-state",raw)||!parse_state(raw,st)){keep=true;waa_unknown=true;}
+  else keep=st.attempt_boot==b;
+  if(keep){waa_deferred=reason;return true;}
+ }
+ const std::string text="mx5dr-waa-v1\nboot_id="+boot+"\nrequested=yes\ncommitted="+(committed?"yes":"no")+"\nreason="+reason+"\ntrial="+trial+"\n";
+ waa_deferred.clear();     // this record supersedes a held-back one (round 8 G5)
+ return atomic_file("waa-last",text);
 }
 // Parsed waa-last; false unless exactly the record format with a valid trial.
 bool waa_parse_last(const std::string&w,std::string&boot,std::string&committed,std::string&reason,std::string&trial){
@@ -651,9 +665,13 @@ bool waa_parse_last(const std::string&w,std::string&boot,std::string&committed,s
  if(reason.empty()||reason.size()>40||reason.find_first_not_of("abcdefghijklmnopqrstuvwxyz_")!=std::string::npos)return false;
  return committed=="yes"?reason=="ok"&&trial_path(trial):trial=="none";
 }
-// True when this boot already selected the wireless candidate.
+// True when this boot already selected the wireless candidate. A record that
+// exists but cannot be read sets waa_unknown (no wireless while unknown).
 bool waa_active_this_boot(const std::string&boot){
- std::string w,b,c,r,t;return owned_read("waa-last",w)&&waa_parse_last(w,b,c,r,t)&&b==boot&&c=="yes";
+ std::string w,b,c,r,t;
+ if(absent("waa-last"))return false;
+ if(!owned_read("waa-last",w)||!waa_parse_last(w,b,c,r,t)){waa_unknown=true;return false;}
+ return b==boot&&c=="yes";
 }
 // Claim of this invocation, taken right after the guard lock (see run()).
 int waa_state=0;              // 0 nothing pending, 1 claimed, 2 claim not usable
@@ -725,7 +743,7 @@ std::string waa_imu_files(const std::string&bt){
 #define MX5DR_WAA_BUDGET_S 3
 #endif
 const long WAA_BUDGET_MS=MX5DR_WAA_BUDGET_S*1000L,WAA_RESERVE_MS=3000;
-int waa_revoke(const char*stage);
+int waa_revoke(const char*stage,bool legacy=false);
 bool waa_retire_stop();
 std::string waa_inputs_bounded(const std::string&canonical,const std::string&bt,std::string&candidate){
  long budget=WAA_BUDGET_MS;
@@ -793,16 +811,26 @@ std::string waa_inputs_bounded(const std::string&canonical,const std::string&bt,
 // known: true when `content` now is the wireless candidate (the canonical
 // bytes then move to `canonical`). `probation`: the product's, after this
 // selection's judgement (an update's own confirmation boot stays normal).
-bool waa_select(std::string&content,std::string&canonical,const std::string&boot,unsigned index,const std::string&bt,bool probation){
+// `unconfirmed`: the product's run of unconfirmed boots after this judgement.
+// From WAA_UNCONFIRMED_PAUSE on this boot is normal (round 8 G2): a boot that
+// dies before the confirmation without an SM report (a kernel hang) looks
+// like a short drive, so a crash loop becomes wireless x3, then normal until
+// a boot stays up to its confirmation (about 90 s after the guard block),
+// and wireless returns by itself. No latch: the car has such runs of three
+// in ordinary use (see UNCONFIRMED_CAP).
+const unsigned WAA_UNCONFIRMED_PAUSE=3;
+bool waa_select(std::string&content,std::string&canonical,const std::string&boot,unsigned index,const std::string&bt,bool probation,unsigned unconfirmed){
  if(waa_state!=1||waa_same_boot)return false;
  std::string no,candidate,on_boot;
  if(!waa_parse_on(waa_request,on_boot))no="on_invalid";
  else if(on_boot==boot)no="turned_on_this_boot";
  else if(probation)no="probation";
+ else if(unconfirmed>=WAA_UNCONFIRMED_PAUSE)no="unconfirmed_starts";
  else if(index!=3)no="wcp";
  else if(bt.compare(0,4,"yes:")==0)no="imu_on";
  else if(bt!="no:off"&&bt!="no:not_installed")no="imu_not_off";
  else if(waa_imu_veto)no="imu_failed";
+ else if(waa_unknown)no="evidence_unreadable";
  else no=waa_inputs_bounded(content,bt,candidate);
  if(!no.empty()){waa_finish(false,no);return false;}
  canonical.swap(content);content.swap(candidate);
@@ -852,13 +880,15 @@ int select_persistent(unsigned index,const std::string&expected){
  if(s.tripped!="no")DECLINE("tripped:"+s.tripped);
  if(!report_fingerprint(reports))DECLINE("reports_unreadable");
  const std::string judged_boot=s.attempt_boot;
- // Was the boot being judged a wireless one? Its consumed authorization's
- // record (no new waa-arm can exist yet, so waa-last is still that boot's).
- evaluate(s,reports,judged_boot!="none"&&waa_active_this_boot(judged_boot));
+ // Was the boot being judged a wireless one? Its record in waa-last (kept
+ // until this boot's attempt is durable, see waa_record).
+ const bool judged_wireless=judged_boot!="none"&&waa_active_this_boot(judged_boot);
+ evaluate(s,reports,judged_wireless);
  // The latch keeps later boots normal until a verified SAVE LOGS; if it
  // cannot be written, the setting itself goes (fail closed), so a lost
  // latch never lets wireless follow a reset again.
- if(s.previous=="failed_wireless"){waa_imu_veto=true;if(!waa_latch_reset(judged_boot))waa_revoke("waa-latch-failed");}
+ if(s.previous=="failed_wireless"){waa_imu_veto=true;if(!waa_latch("reset-in-wireless-boot",judged_boot))waa_revoke("waa-latch-failed");}
+
  // A reset after a boot that started bds with our configuration stops using
  // it until menu 1, whatever else the product decides (best effort record;
  // a lost record is re-derived only by the collector's checks).
@@ -879,7 +909,7 @@ int select_persistent(unsigned index,const std::string&expected){
  hang_point("bt-recorded");
  // Optional wireless AA: only with a request this invocation claimed.
  std::string canonical;
- bool wireless=waa_select(content,canonical,boot,index,bt,s.probation=="yes");
+ bool wireless=waa_select(content,canonical,boot,index,bt,s.probation=="yes",s.unconfirmed);
  std::vector<char> d;int td=stage_trial(content,d);
  if(td<0&&wireless){wireless=false;waa_finish(false,"trial_write_failed");td=stage_trial(canonical,d);}
  if(td<0)DECLINE("trial_write_failed");
@@ -901,7 +931,7 @@ int select_persistent(unsigned index,const std::string&expected){
  }
  if(ok&&wireless){waa_final=true;hang_point("waa-staged");signal(SIGPIPE,SIG_IGN);}
  // The judged boot's record is no longer needed: this boot's own may follow.
- if(ok&&!wireless&&!waa_deferred.empty()&&!waa_same_boot)waa_record(waa_boot,false,waa_deferred);
+ if(ok&&!wireless&&!waa_deferred.empty()&&!waa_same_boot)waa_record(waa_boot,false,waa_deferred,"none",true);
  bool last_published=false;
  if(ok)ok=atomic_file("last-boot",id,&last_published);
  if(!ok){
@@ -948,11 +978,11 @@ std::string verify_reason(bool inputs,const std::string&expected){
 // Removes the setting (guard/waa-on) and the one-boot files of earlier
 // versions (waa-arm, waa-consumed), of any type (an empty directory too),
 // then fsyncs the guard directory and verifies the names are gone. 0 nothing
-// was on, 1 turned off, 3 unconfirmed.
-int waa_revoke(const char*stage){
+// was on, 1 turned off, 3 unconfirmed. `legacy`: the one-boot files only.
+int waa_revoke(const char*stage,bool legacy){
  const char*const files[]={"waa-on","waa-arm","waa-consumed"};
  struct stat st;bool was=false,ok=true;
- for(unsigned i=0;i<3;i++){
+ for(unsigned i=legacy?1:0;i<3;i++){
   // The directory barrier is checked also when the name is already gone (a
   // rename or unlink of an earlier invocation may not be durable yet).
   bool here=!(fstatat(gd,files[i],&st,AT_SYMLINK_NOFOLLOW)&&errno==ENOENT);
@@ -960,7 +990,7 @@ int waa_revoke(const char*stage){
   if(here&&!(unlinkat(gd,files[i],0)==0||(errno==EISDIR&&unlinkat(gd,files[i],AT_REMOVEDIR)==0)||errno==ENOENT))ok=false;
  }
  ok=ok&&sync_dir(gd,stage);
- for(unsigned i=0;ok&&i<3;i++)if(!fstatat(gd,files[i],&st,AT_SYMLINK_NOFOLLOW)||errno!=ENOENT)ok=false;
+ for(unsigned i=legacy?1:0;ok&&i<3;i++)if(!fstatat(gd,files[i],&st,AT_SYMLINK_NOFOLLOW)||errno!=ENOENT)ok=false;
  if(!ok)return 3;
  return was?1:0;
 }
@@ -975,29 +1005,16 @@ bool waa_retire_stop(){
  ok=ok&&fstatat(fd,"daemon.stop",&st,AT_SYMLINK_NOFOLLOW)&&errno==ENOENT;
  close(fd);return ok;
 }
-// adv3 fix A1: product probation not yet passed. A wireless boot is not a
-// probation boot: it waits until the boot after menu 1 is confirmed (this
-// boot's own confirmation counts; evaluate() clears probation only later).
-bool waa_probation(const std::string&boot){
- std::string raw;State s;
- if(!owned_read("persist-state",raw)||!parse_state(raw,s))return true;
- return s.probation=="yes"&&!(s.attempt_boot==boot&&s.confirmed_boot==boot);
-}
-// `waa-on` (and its old name `waa-arm`): the owner's explicit TURN ON, an
-// installer action only. Prints exactly one <key>=<ok|reason> line; a setting
-// whose acknowledgement cannot be delivered is turned off again (rc 3 when
-// even that is unconfirmed). Already on: `waa-on` answers ok, `waa-arm`
-// answers pending (its callers report "already").
+// `waa-on`: the owner's explicit TURN ON, an installer action only. Prints
+// exactly one waa_on=<ok|reason> line; a setting whose acknowledgement cannot
+// be delivered is turned off again (rc 3 when even that is unconfirmed).
+// Already on: ok. The product's probation does not refuse it: the selection
+// waits for the confirmed boot instead.
 int waa_on(const std::string&expected,const char*key){
  signal(SIGPIPE,SIG_IGN);
  std::string code,last,id,tmpl,candidate,no,on,b;bool stop=false;
  size_t n=0;
- bool already=waa_on_read(on,b);
- if(already){
-  bool alias=!strcmp(key,"waa_arm");
-  if(printf("%s=%s\n",key,alias?"pending":"ok")<0||fflush(stdout))return 2;
-  return alias?2:0;
- }
+ if(waa_on_read(on,b))return printf("%s=ok\n",key)<0||fflush(stdout)?2:0;
  if(!absent("waa-on"))no="on_invalid";
  else if(!last_boot_record(last)||!boot_id(id))no="boot_id_invalid";
  else if((code=verify_reason(true,expected))!="ok")no="product:"+code;
@@ -1006,21 +1023,21 @@ int waa_on(const std::string&expected,const char*key){
  else if(!absent("bt-fail")||logs_entry_present("bt-fail"))no="imu_failed";
  else if(!(no=waa_state_check(&stop)).empty()){}
  else{bt_strip(tmpl);no=waa_inputs(tmpl,0,candidate);}
- // Temporary, so after every lasting reason (adv3 fix A1).
- if(no.empty()&&waa_probation(id.substr(0,36)))no="probation";
  if(no.empty()&&stop&&!waa_retire_stop())no="daemon_stop";
  if(!no.empty()){printf("%s=%s\n",key,no.c_str());fflush(stdout);return 2;}
  if(!atomic_file("waa-on",waa_on_text(id.substr(0,36))))return waa_revoke("waa-on-cancel")==3?3:2;
  hang_point("waa-armed");
- if((!strcmp(key,"waa_on")?printf("waa_on=ok\n"):printf("waa_arm=ok\n"))<0||fflush(stdout))return waa_revoke("waa-on-cancel")==3?3:2;
+ if(printf("waa_on=ok\n")<0||fflush(stdout))return waa_revoke("waa-on-cancel")==3?3:2;
  return 0;
 }
-// `waa-off` (and its old name `waa-cancel`): the one durable way to turn
-// wireless off (TURN OFF, menu 4, a wrapper that lost its answer). Under the
-// guard lock. Prints <key>=absent|revoked|unconfirmed.
+// `waa-off`: the one durable way to turn wireless off (TURN OFF, menu 4, a
+// wrapper that lost its answer). `waa-cancel`, the command of the one-boot
+// versions (their TURN OFF and SAVE LOGS, v1.6.0/v1.6.1 sticks), removes only
+// their one-boot files, never the setting. Under the guard lock. Prints
+// <key>=absent|revoked|unconfirmed.
 int waa_off(const char*key){
  signal(SIGPIPE,SIG_IGN);
- int r=waa_revoke("waa-cancel");
+ int r=waa_revoke("waa-cancel",strcmp(key,"waa_off")!=0);
  const char*v=r==0?"absent":r==1?"revoked":"unconfirmed";
  // Literal keys: the menus recognise what an installed guard can do by them.
  int n=!strcmp(key,"waa_off")?printf("waa_off=%s\n",v):printf("waa_cancel=%s\n",v);
@@ -1188,7 +1205,12 @@ int run(int argc,char**argv){
   return 2;
  }
  if(!strcmp(argv[1],"enable"))return argc==2?enable_persistent(expected):2;
- if(!strcmp(argv[1],"waa-arm"))return argc==2||(argc==3&&!strcmp(argv[2],"new"))?waa_on(expected,"waa_arm"):2;
+ // The one-boot request of v1.6.0/v1.6.1 sticks: this guard cannot honour
+ // "exactly one start", so it refuses with its own word (written nothing).
+ if(!strcmp(argv[1],"waa-arm")){
+  if(argc!=2&&!(argc==3&&!strcmp(argv[2],"new")))return 2;
+  printf("waa_arm=old_stick\n");fflush(stdout);return 2;
+ }
  if(!strcmp(argv[1],"waa-on"))return argc==2?waa_on(expected,"waa_on"):2;
  if(strcmp(argv[1],"select")||argc!=3)return 2;
  unsigned index;if(!strcmp(argv[2],"/jci/sm/sm.conf"))index=3;else if(!strcmp(argv[2],"/jci/sm/sm_WCP.conf"))index=5;else return 2;

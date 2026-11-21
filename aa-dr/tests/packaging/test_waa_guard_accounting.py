@@ -50,18 +50,15 @@ class Accounting(w.WithGuard):
         (self.root / 'data/dmesg.out').write_text('[ 40.0] reset report %d\n' % n)
 
     def test_no_wireless_in_probation_until_a_confirmed_boot(self):
+        """Round 8 G4: TURN ON is accepted in probation (right after INSTALL);
+        the selection keeps every start normal until one was confirmed."""
         self.menu1(probation=True)                     # boot 0: install + enable
-        self.assertEqual(self.outcome(self.script('waa_arm.sh')), (1, 'waa_arm_result=off reason=probation'))
-        self.assertFalse((self.base / 'guard/waa-on').exists())
-        self.selected(1, confirm=False)                # boot 1, not yet confirmed
-        self.assertEqual(self.outcome(self.script('waa_arm.sh')), (1, 'waa_arm_result=off reason=probation'))
-        proc = self.root / 'proc/266'
-        proc.mkdir(parents=True, exist_ok=True)
-        trial = state(self.base)['attempt_trial']
-        (proc / 'cmdline').write_bytes(b'\0'.join([b'/jci/sm/sm', b'-f', trial[len(str(self.root)):].encode()]) + b'\0')
-        self.assertEqual(self.guard_call('confirm').returncode, 0)   # "wait 2 minutes"
-        self.assertEqual(state(self.base)['probation'], 'yes')      # cleared only at the next select
         self.assertEqual(self.outcome(self.script('waa_arm.sh')), (0, 'waa_arm_result=armed'))
+        canonical = (self.base / 'guard/normal.trial').read_text().replace(w.imu.ARG, '')
+        self.assertEqual(self.selected(1, confirm=False), canonical)   # boot 1: probation, not confirmed
+        self.assertEqual(self.selected(2), canonical)                  # still probation; confirmed ("2 minutes")
+        self.assertEqual(state(self.base)['probation'], 'yes')         # cleared only at the next select
+        self.assertEqual(self.selected(3), self.i.candidate())         # the start after it: wireless
 
     def test_wireless_reset_in_probation_leaves_the_product_running(self):
         # opus-a's sequence, with the procedure A1 now enforces: boot 1 is the

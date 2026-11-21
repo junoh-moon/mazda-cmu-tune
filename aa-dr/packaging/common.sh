@@ -783,6 +783,22 @@ waa_guard_kind() {
     if [ ! -x "$waa_guard" ]; then waa_kind=inert; return 0; fi
     if [ "$waa_capable" = yes ]; then waa_kind=current; else waa_kind=legacy; fi
 }
+# The installed current guard's own checked turn-off (waa_guard_kind first):
+# `waa-off` with a guard that keeps the setting, `waa-cancel` with a one-start
+# guard (v1.6.0/v1.6.1; with the setting guard that command removes only the
+# one-start files, never guard/waa-on). Sets waa_off to absent, revoked or
+# unclear; returns 1 when unclear.
+waa_guard_off() {
+    waa_off=unclear
+    if [ "$waa_persistent" = yes ]; then
+        waa_answer=$(MX5DR_GUARD_ROOT=$ROOT "$waa_guard" waa-off 2>/dev/null) || return 1
+        case "$waa_answer" in waa_off=absent|waa_off=revoked) waa_off=${waa_answer#waa_off=};; esac
+    else
+        waa_answer=$(MX5DR_GUARD_ROOT=$ROOT "$waa_guard" waa-cancel 2>/dev/null) || return 1
+        case "$waa_answer" in waa_cancel=absent|waa_cancel=revoked) waa_off=${waa_answer#waa_cancel=};; esac
+    fi
+    [ "$waa_off" != unclear ]
+}
 waa_disarm() {
     if [ ! -d "$BASE/guard" ] || [ -L "$BASE/guard" ]; then return 0; fi
     waa_guard_kind
@@ -790,12 +806,9 @@ waa_disarm() {
     # that may be current (the operator retries).
     [ "$waa_kind" != unknown ] || return 1
     if [ "$waa_kind" = current ]; then
-        waa_cancel=$(MX5DR_GUARD_ROOT=$ROOT "$waa_guard" waa-cancel 2>/dev/null) || return 1
-        case "$waa_cancel" in
-            waa_cancel=revoked) echo 'Wireless AA authorization revoked.'; return 0;;
-            waa_cancel=absent) return 0;;
-        esac
-        return 1
+        waa_guard_off || return 1
+        [ "$waa_off" != revoked ] || echo 'Wireless AA authorization revoked.'
+        return 0
     fi
     waa_on_files=no
     for waa_name in waa-arm waa-on; do

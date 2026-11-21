@@ -15,7 +15,9 @@
 #   waa_arm_result=off reason=<why>   rc 1  refused, nothing to turn off, or no clear answer to
 #                                           a TURN ON (arm_unconfirmed: the wrapper turned it
 #                                           off again), each only after the guard's locked,
-#                                           checked waa-cancel established it is off
+#                                           checked turn-off established it is off
+#   waa_arm_result=needs_install      rc 1  TURN ON refused: the installed guard is one of the
+#                                           one-start versions (no waa_on=); nothing changed
 #   waa_arm_result=uncertain          rc 3  anything else (that turn-off failed, a busy guard,
 #                                           a failed precheck): it may be on; stay parked and
 #                                           run --cancel until it reports canceled or off
@@ -40,12 +42,7 @@ finish_arm() {
         # The wrapper itself saw delivery fail. Only withdraw a grant made
         # by this call. A reader can still lose an otherwise successful write.
         if [ "$reply" = armed ]; then
-            if cancel_reply=$(MX5DR_GUARD_ROOT=$ROOT "$waa_guard" waa-cancel); then
-                case "$cancel_reply" in
-                    waa_cancel=absent|waa_cancel=revoked) :;;
-                    *) echo 'Wireless cancellation unconfirmed' >&2;;
-                esac
-            else echo 'Wireless cancellation unconfirmed' >&2; fi
+            waa_guard_off || echo 'Wireless cancellation unconfirmed' >&2
         fi
         arm_rc=3
     fi
@@ -68,33 +65,31 @@ lock
 waa_guard_kind
 # Off only after the guard's locked, checked cancel established absence.
 checked_off() {
-    if answer=$(MX5DR_GUARD_ROOT=$ROOT "$waa_guard" waa-cancel 2>/dev/null); then
-        case "$answer" in
-            waa_cancel=absent|waa_cancel=revoked) echo "Wireless AA is off ($1)."; result "off reason=$1"; exit 1;;
-        esac
-    fi
+    if waa_guard_off; then echo "Wireless AA is off ($1)."; result "off reason=$1"; exit 1; fi
     fail 'Wireless AA: it may be on; run waa_arm.sh --cancel'
 }
 if [ "$ACTION" = cancel ]; then
     [ "$waa_kind" = current ] || fail 'Cannot confirm cancellation without the installed wireless guard'
-    if answer=$(MX5DR_GUARD_ROOT=$ROOT "$waa_guard" waa-cancel 2>/dev/null); then rc=0; else rc=$?; fi
-    case "$rc:$answer" in
-        0:waa_cancel=revoked) echo 'Wireless AA turned off.'; result canceled; exit 0;;
-        0:waa_cancel=absent) echo 'Wireless AA was off already.'; result 'off reason=nothing_pending'; exit 1;;
-    esac
-    fail 'Wireless AA cancellation not confirmed; run waa_arm.sh --cancel again'
+    waa_guard_off || fail 'Wireless AA cancellation not confirmed; run waa_arm.sh --cancel again'
+    if [ "$waa_off" = revoked ]; then echo 'Wireless AA turned off.'; result canceled; exit 0; fi
+    echo 'Wireless AA was off already.'; result 'off reason=nothing_pending'; exit 1
 fi
 regular "$BASE/installed.txt"
 [ ! -e "$BASE/pending" ] || fail 'Incomplete installation transaction: use menu 4, then 1'
 [ "$waa_kind" = current ] || fail 'Guard unavailable or older than wireless AA'
-if [ "$ACTION" = new ]; then set -- new; else set --; fi
-if answer=$(MX5DR_GUARD_ROOT=$ROOT "$waa_guard" waa-arm "$@" 2>/dev/null); then rc=0; else rc=$?; fi
-armed=$(printf '%s\n' "$answer" | awk -F= 'NR==1 && NF==2 && $1=="waa_arm" && $2 ~ /^[a-z0-9_:-]+$/ {v=$2} END {if(NR==1) print v}')
+# A one-start guard (v1.6.0/v1.6.1) cannot keep the setting: its waa-arm would
+# grant one start while this stick promises every start. Menu 1 first.
+if [ "$waa_persistent" != yes ]; then
+    echo 'Wireless AA needs this version installed first (menu 1).'; result needs_install; exit 1
+fi
+waa_was=off; [ ! -f "$BASE/guard/waa-on" ] || waa_was=on
+if answer=$(MX5DR_GUARD_ROOT=$ROOT "$waa_guard" waa-on 2>/dev/null); then rc=0; else rc=$?; fi
+armed=$(printf '%s\n' "$answer" | awk -F= 'NR==1 && NF==2 && $1=="waa_on" && $2 ~ /^[a-z0-9_:-]+$/ {v=$2} END {if(NR==1) print v}')
 case "$rc:$armed" in
-    0:ok) result armed
+    0:ok) if [ "$waa_was" = on ]; then echo 'Wireless AA was on already; nothing new.'; result already_pending; exit 0; fi
+          result armed
           echo 'Wireless AA is on from the next CMU boot until it is turned off (menu 4 too).' || :
           exit 0;;
-    2:pending) echo 'Wireless AA was on already; nothing new.'; result already_pending; exit 0;;
     2:?*) echo "Wireless AA not authorized: $armed"; checked_off "$armed";;
 esac
 # No definite answer (lost or garbled acknowledgement, a killed or failed

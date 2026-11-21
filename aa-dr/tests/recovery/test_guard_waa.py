@@ -38,7 +38,7 @@ TRIAL_RE = re.compile(r'\S*/tmp/mx5dr-trial-[A-Za-z0-9]{6}/sm\.conf')
 REPORTS_RE = re.compile(r'attempt_reports=[0-9a-f]{64}')
 HOST_ONLY = bool(os.environ.get('GUARD_RUNNER'))
 # Independent fault injection (not a guard seam): an LD_PRELOAD interposer
-# that fails a matching create/rename/write with a given errno, `count` times.
+# that fails a matching create/open(read)/rename/write/stat with a given errno, `count` times.
 FAULT_C = r'''
 #define _GNU_SOURCE
 #include <dlfcn.h>
@@ -68,7 +68,7 @@ int openat(int d, const char *p, int fl, ...) {
   static int (*real)(int, const char *, int, ...);
   if (!real) real = dlsym(RTLD_NEXT, "openat");
   mode_t m = 0; if (fl & O_CREAT) { va_list a; va_start(a, fl); m = va_arg(a, int); va_end(a); }
-  int e = (fl & O_CREAT) ? hit("create", p) : 0;
+  int e = (fl & O_CREAT) ? hit("create", p) : hit("open", p);
   if (e) { errno = e; return -1; }
   return real(d, p, fl, m);
 }
@@ -196,17 +196,18 @@ class Waa(test_guard_persistent.Fixture):
             self.skipTest('host-only: LD_PRELOAD errno interposer (no ARM runner, cc present)')
         return dict(self.env, LD_PRELOAD=str(self.fault), WAA_FAULT=spec, **extra)
 
-    def waa_arm(self, expect='ok', env=None, rc=None, new=True):
-        """TURN ON through the old command name `waa-arm` (the menus still call
-        it; `new` is accepted and means the same): it writes guard/waa-on."""
-        if expect not in (None, 'pending') and self.g('waa-on').exists():
-            # each step is a fresh TURN ON (an existing setting answers "pending")
+    def turn_on(self, expect='ok', env=None, rc=None):
+        """TURN ON (`waa-on`): it writes guard/waa-on. expect='already': it was
+        on (answers ok, writes nothing); otherwise each call is a fresh TURN ON."""
+        if expect not in (None, 'already') and self.g('waa-on').exists():
             self.assertEqual(self.call('waa-off').returncode, 0)
-        r = self.call('waa-arm', *(['new'] if new else []), env=env)
+        r = self.call('waa-on', env=env)
         if expect is not None:
-            self.assertEqual(r.stdout, 'waa_arm=%s\n' % expect, r.stderr)
-        self.assertEqual(r.returncode, rc if rc is not None else (0 if expect == 'ok' else 2), r.stdout + r.stderr)
-        if expect == 'ok':
+            self.assertEqual(r.stdout, 'waa_on=%s\n' % ('ok' if expect == 'already' else expect), r.stderr)
+        if expect is not None or rc is not None:
+            self.assertEqual(r.returncode, rc if rc is not None else (0 if expect in ('ok', 'already') else 2),
+                             r.stdout + r.stderr)
+        if expect in ('ok', 'already'):
             self.assertTrue(self.g('waa-on').is_file())
         return r
 
@@ -223,15 +224,29 @@ class Waa(test_guard_persistent.Fixture):
         self.assertEqual(self.last(), dict(boot_id=BOOTS[n], requested='yes', committed=committed, reason=reason,
                                            trial=trial))
 
-    def staged(self, n, name='sm.conf', env=None):
+    def staged(self, n, name='sm.conf', env=None, up=True):
+        """Boot n selects. `up`: it stays up to its confirmation (the
+        autostart block's `confirm` 90 s later), as an ordinary drive does;
+        False: it ends before (a short drive, a crash without an SM report).
+        Three unconfirmed boots in a row pause wireless (G2)."""
         self.boot(n)
         r = self.select(name, env=env)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertRegex(r.stdout, r'/tmp/mx5dr-trial-[A-Za-z0-9]{6}/sm\.conf\n$')
-        return r, pathlib.Path(r.stdout.strip()).read_text()
+        text = pathlib.Path(r.stdout.strip()).read_text()
+        if up:
+            self.stays_up(r)
+        return r, text
 
-    def expect_wireless(self, n):
-        r, text = self.staged(n)
+    def stays_up(self, r):
+        """The boot of selection `r` reaches its confirmation."""
+        self.sm_process(r.stdout.strip())
+        c = self.call('confirm')
+        self.assertEqual(c.returncode, 0, c.stderr)
+        shutil.rmtree(self.root / 'proc/266')
+
+    def expect_wireless(self, n, up=True):
+        r, text = self.staged(n, up=up)
         self.assertEqual(text, self.candidate)
         self.assertEqual(text.count(WAA_TOKEN + ':' + TOKEN + ':'), 1)
         self.record(n, 'ok', 'yes', r.stdout.strip())
@@ -240,8 +255,8 @@ class Waa(test_guard_persistent.Fixture):
         self.assertRegex(self.g('bt-last').read_text(), 'use=no\nreason=(off|not_installed)\n$')
         return r
 
-    def expect_canonical(self, n, reason, name='sm.conf', env=None):
-        r, text = self.staged(n, name, env)
+    def expect_canonical(self, n, reason, name='sm.conf', env=None, up=True):
+        r, text = self.staged(n, name, env, up)
         self.assertEqual(text, self.wcp_canonical if name == 'sm_WCP.conf' else self.canonical)
         self.assertNotIn('/waa/', text)
         if reason is None:
@@ -266,7 +281,7 @@ class Waa(test_guard_persistent.Fixture):
         """The owner's TURN ON (2026-11-21): every later boot is wireless until
         TURN OFF, like aa-dr itself; nothing is consumed by a selection."""
         self.ok_status()
-        self.waa_arm()
+        self.turn_on()
         self.assertEqual(self.g('waa-on').read_text(), self.turned_on(0))
         self.assertEqual(self.g('waa-on').stat().st_mode & 0o777, 0o600)
         self.ok_status(waa_arm='pending')
@@ -280,9 +295,7 @@ class Waa(test_guard_persistent.Fixture):
             shutil.rmtree(self.root / 'proc/266')
         self.assertEqual(self.g('waa-on').read_text(), self.turned_on(0))   # never rewritten
         # A second TURN ON while on: "already" (the old command name says pending).
-        self.waa_arm('pending')
-        r = self.call('waa-on')
-        self.assertEqual((r.returncode, r.stdout), (0, 'waa_on=ok\n'))
+        self.turn_on('already')
         # TURN OFF: later boots are canonical and write no record.
         r = self.call('waa-off')
         self.assertEqual((r.returncode, r.stdout), (0, 'waa_off=revoked\n'))
@@ -291,7 +304,7 @@ class Waa(test_guard_persistent.Fixture):
             self.assertEqual(self.status()['waa_this_boot'], 'none')
         self.assertEqual(self.last()['boot_id'], BOOTS[3])
     def test_same_boot_second_selection_declines_wireless(self):
-        self.waa_arm()
+        self.turn_on()
         self.expect_wireless(1)
         record = self.g('waa-last').read_bytes()
         r = self.select()
@@ -303,11 +316,11 @@ class Waa(test_guard_persistent.Fixture):
     def test_turned_on_in_this_boot_applies_from_the_next(self):
         self.staged(1)
         self.boot(2)
-        self.waa_arm()
+        self.turn_on()
         self.expect_canonical(2, 'turned_on_this_boot')
         self.expect_wireless(3)
     def test_selection_declined_by_aa_dr_keeps_the_setting(self):
-        self.waa_arm()
+        self.turn_on()
         r = self.select()                     # the enabling boot never selects
         self.assertNotEqual(r.returncode, 0)
         self.record(0, 'product_declined')
@@ -321,7 +334,7 @@ class Waa(test_guard_persistent.Fixture):
         self.record(1, 'ok', 'yes', self.state()['attempt_trial'])
         self.assertTrue(self.g('waa-on').is_file())
     def test_wcp_never_gets_a_candidate_and_keeps_the_setting(self):
-        self.waa_arm()
+        self.turn_on()
         self.expect_canonical(1, 'wcp', name='sm_WCP.conf')
         self.expect_wireless(2)
     # ---- U1: the claim comes first ------------------------------------------
@@ -332,7 +345,7 @@ class Waa(test_guard_persistent.Fixture):
         n = 1
         for stage in ('reports', 'bt-recorded', 'fsync'):
             with self.subTest(stage=stage):
-                self.waa_arm()
+                self.turn_on()
                 self.boot(n)
                 r = self.select(env=dict(self.env, MX5DR_GUARD_HANG=stage, MX5DR_GUARD_ALARM='2'))
                 self.assertEqual((r.returncode, r.stdout), (-signal.SIGALRM, ''))
@@ -365,38 +378,36 @@ class Waa(test_guard_persistent.Fixture):
     # ---- U2: arming acknowledgement and cancellation ------------------------
     def test_arming_acknowledgement_failure_revokes(self):
         devfull = open('/dev/full', 'w')
-        r = subprocess.run(self.command + ['waa-arm'], env=self.env, stdout=devfull, stderr=subprocess.PIPE, text=True)
+        r = subprocess.run(self.command + ['waa-on'], env=self.env, stdout=devfull, stderr=subprocess.PIPE, text=True)
         devfull.close()
         self.assertEqual(r.returncode, 2, r.stderr)
-        self.assertFalse(self.g('waa-arm').exists())
+        self.assertFalse(self.g('waa-on').exists())
         rd, wr = os.pipe()
         os.close(rd)
-        r = subprocess.run(self.command + ['waa-arm'], env=self.env, stdout=wr, stderr=subprocess.PIPE, text=True)
+        r = subprocess.run(self.command + ['waa-on'], env=self.env, stdout=wr, stderr=subprocess.PIPE, text=True)
         os.close(wr)
         self.assertEqual(r.returncode, 2, r.stderr)
-        self.assertFalse(self.g('waa-arm').exists())
+        self.assertFalse(self.g('waa-on').exists())
         # The revocation after a lost acknowledgement is itself unconfirmed: rc 3.
         devfull = open('/dev/full', 'w')
-        r = subprocess.run(self.command + ['waa-arm'], env=dict(self.env, MX5DR_GUARD_FAIL_FSYNC='waa-on-cancel'),
+        r = subprocess.run(self.command + ['waa-on'], env=dict(self.env, MX5DR_GUARD_FAIL_FSYNC='waa-on-cancel'),
                            stdout=devfull, stderr=subprocess.PIPE, text=True)
         devfull.close()
         self.assertEqual(r.returncode, 3)
         self.assertIn('unable to confirm durable rollback', r.stderr)
         # A killed arming (after its rename): pending, visible to status.
-        self.g('waa-arm').unlink(missing_ok=True)
-        r = self.call('waa-arm', env=dict(self.env, MX5DR_GUARD_HANG='waa-armed', MX5DR_GUARD_ALARM='2'))
+        self.g('waa-on').unlink(missing_ok=True)
+        r = self.call('waa-on', env=dict(self.env, MX5DR_GUARD_HANG='waa-armed', MX5DR_GUARD_ALARM='2'))
         self.assertEqual((r.returncode, r.stdout), (-signal.SIGALRM, ''))
         self.assertEqual(self.status()['waa_arm'], 'pending')
 
     def test_off(self):
-        for cmd, key in (('waa-off', 'waa_off'), ('waa-cancel', 'waa_cancel')):   # the old name too
-            with self.subTest(cmd=cmd):
-                r = self.call(cmd)
-                self.assertEqual((r.returncode, r.stdout), (0, key + '=absent\n'))
-                self.waa_arm()
-                r = self.call(cmd)
-                self.assertEqual((r.returncode, r.stdout), (0, key + '=revoked\n'))
-                self.assertFalse(self.g('waa-on').exists())
+        r = self.call('waa-off')
+        self.assertEqual((r.returncode, r.stdout), (0, 'waa_off=absent\n'))
+        self.turn_on()
+        r = self.call('waa-off')
+        self.assertEqual((r.returncode, r.stdout), (0, 'waa_off=revoked\n'))
+        self.assertFalse(self.g('waa-on').exists())
         self.g('waa-on').mkdir()                         # odd entry: removed too
         self.assertEqual(self.call('waa-off').stdout, 'waa_off=revoked\n')
         # The one-boot files of earlier versions (migration: wireless starts OFF).
@@ -405,11 +416,11 @@ class Waa(test_guard_persistent.Fixture):
         self.ok_status()                                 # never read as on
         self.assertEqual(self.call('waa-off').stdout, 'waa_off=revoked\n')
         self.assertFalse(self.g('waa-arm').exists() or self.g('waa-consumed').exists())
-        self.waa_arm()
+        self.turn_on()
         r = self.call('waa-off', env=dict(self.env, MX5DR_GUARD_FAIL_FSYNC='waa-cancel'))
         self.assertEqual((r.returncode, r.stdout), (3, 'waa_off=unconfirmed\n'))
         # It waits for a guard invocation holding the lock (bounded, 5 tries).
-        self.waa_arm()
+        self.turn_on()
         self.boot(1)
         p = subprocess.Popen(self.command + ['select', '/jci/sm/sm.conf'], text=True, stdout=subprocess.PIPE,
                              env=dict(self.env, MX5DR_GUARD_HANG='bt-recorded', MX5DR_GUARD_ALARM='2'))
@@ -450,10 +461,10 @@ class Waa(test_guard_persistent.Fixture):
             with self.subTest(case=n, reason=reason):
                 if True:
                     make()
-                    self.waa_arm(reason)
+                    self.turn_on(reason)
                     self.assertEqual(self.status()['waa_state'], reason)
                     self.clear_state()
-                self.waa_arm()
+                self.turn_on()
                 make()
                 self.expect_canonical(n, reason)
                 self.clear_state()
@@ -464,34 +475,34 @@ class Waa(test_guard_persistent.Fixture):
         for make in (lambda: (s / 'daemon.stop').write_text(''), lambda: (s / 'daemon.stop').mkdir(),
                      lambda: (s / 'daemon.stop').symlink_to('/nonexistent')):
             make()
-            self.waa_arm()
+            self.turn_on()
             self.assertFalse(os.path.lexists(s / 'daemon.stop'))
             make()
-            self.expect_wireless(n)
+            self.confirmed_wireless(n)      # confirmed: three short ones in a row would latch (G2)
             self.assertFalse(os.path.lexists(s / 'daemon.stop'))
             n += 1
         (s / 'daemon.stop').mkdir()
         (s / 'daemon.stop/x').write_text('x')        # cannot be retired: that boot stays normal
         self.expect_canonical(n, 'daemon_stop')
         n += 1
-        self.waa_arm('daemon_stop')
+        self.turn_on('daemon_stop')
         shutil.rmtree(s / 'daemon.stop')
         (s / 'bt-fail').write_text('x')
         (s / 'daemon.stop').write_text('')
-        self.waa_arm('waa_bt_fail')
+        self.turn_on('waa_bt_fail')
         self.assertTrue((s / 'bt-fail').exists() and (s / 'daemon.stop').exists())
         self.clear_state()
         (s / 'credentials').write_text('other daemon files do not matter')
-        self.waa_arm()
+        self.turn_on()
         self.expect_wireless(n)
 
     # ---- U6: IMU evidence ----------------------------------------------------
     def test_imu_states(self):
         bt_off = self.root / BASE / 'bt-off'
         bt_off.unlink()
-        self.waa_arm('imu_on')
+        self.turn_on('imu_on')
         bt_off.write_text('off\n')
-        self.waa_arm()
+        self.turn_on()
         bt_off.unlink()
         r, text = self.staged(1)
         self.assertEqual(text, self.normal)
@@ -503,14 +514,14 @@ class Waa(test_guard_persistent.Fixture):
             with self.subTest(record=record):
                 path = self.root / record
                 path.write_text('mx5dr-bt-fail-v1\nboot_id=x\nreason=reset_after_bt\n')
-                self.waa_arm('imu_failed')
+                self.turn_on('imu_failed')
                 path.unlink()
-                self.waa_arm()
+                self.turn_on()
                 path.write_text('mx5dr-bt-fail-v1\nboot_id=x\nreason=reset_after_bt\n')
                 self.expect_canonical(n, 'imu_failed')
                 path.unlink()
                 n += 1
-        self.waa_arm()
+        self.turn_on()
         bt_off.unlink()
         (self.root / BASE / 'bt/BdsConfiguration.xml').write_bytes(BT_XML + b' ')
         self.expect_canonical(n, 'imu_not_off')
@@ -520,9 +531,8 @@ class Waa(test_guard_persistent.Fixture):
             self.put(BASE + '/guard/' + p, text.encode())
         bt_off.unlink()
         self.enable()                       # menu 1 again: probation again (adv3 fix A1)
-        self.waa_arm('probation')
+        self.turn_on()                      # accepted; the probation boot itself stays normal
         self.confirmed_boot(n + 1)
-        self.waa_arm()
         self.expect_wireless(n + 2)
         self.assertIn('use=no\nreason=not_installed\n', self.g('bt-last').read_text())
 
@@ -530,8 +540,8 @@ class Waa(test_guard_persistent.Fixture):
         """A bt-off lookup error counts as present for the IMU (unchanged) but
         is no proof of "off" for wireless."""
         env = self.faulty('stat:bt-off:%d:99' % EIO)
-        self.waa_arm('imu_on', env=env)
-        self.waa_arm()
+        self.turn_on('imu_on', env=env)
+        self.turn_on()
         r, text = self.staged(1, env=env)
         self.assertEqual(text, self.canonical)               # the IMU argument still removed
         self.assertIn('use=no\nreason=off\n', self.g('bt-last').read_text())
@@ -547,7 +557,7 @@ class Waa(test_guard_persistent.Fixture):
         self.sm_process(r.stdout.strip())
         self.assertEqual(self.call('confirm').returncode, 0)
         bt_off.write_text('off\n')
-        self.waa_arm()
+        self.turn_on()
         self.reset_during('IMU boot')
         self.expect_canonical(2, 'imu_failed', env=self.faulty('create:.bt-fail.:%d:9' % ENOSPC))
         self.assertFalse(self.g('bt-fail').exists())
@@ -557,44 +567,44 @@ class Waa(test_guard_persistent.Fixture):
     def test_cancel_is_a_checked_recovery_operation(self):
         """M1: the directory barrier is performed and checked also when the
         name is already gone, and a lost answer is not a success."""
-        r = self.call('waa-cancel', env=dict(self.env, MX5DR_GUARD_FAIL_FSYNC='waa-cancel'))
-        self.assertEqual((r.returncode, r.stdout), (3, 'waa_cancel=unconfirmed\n'))
+        r = self.call('waa-off', env=dict(self.env, MX5DR_GUARD_FAIL_FSYNC='waa-cancel'))
+        self.assertEqual((r.returncode, r.stdout), (3, 'waa_off=unconfirmed\n'))
         for kind in ('full', 'closed'):
-            self.waa_arm()
+            self.turn_on()
             if kind == 'full':
                 out = open('/dev/full', 'w')
             else:
                 rd, wr = os.pipe()
                 os.close(rd)
                 out = wr
-            r = subprocess.run(self.command + ['waa-cancel'], env=self.env, stdout=out, stderr=subprocess.PIPE)
+            r = subprocess.run(self.command + ['waa-off'], env=self.env, stdout=out, stderr=subprocess.PIPE)
             out.close() if kind == 'full' else os.close(out)
             self.assertEqual(r.returncode, 3, kind)
-            self.assertFalse(self.g('waa-arm').exists())
+            self.assertFalse(self.g('waa-on').exists())
         if not HOST_ONLY and shutil.which('strace'):
-            r, lines, gd = self.strace(['waa-cancel'])
-            self.assertEqual(r.stdout, 'waa_cancel=absent\n')
-            self.assertLess(self.first(lines, r'fsync\(%s\)\s*= 0' % gd), self.first(lines, r'write\(1, "waa_cancel=absent'))
+            r, lines, gd = self.strace(['waa-off'])
+            self.assertEqual(r.stdout, 'waa_off=absent\n')
+            self.assertLess(self.first(lines, r'fsync\(%s\)\s*= 0' % gd), self.first(lines, r'write\(1, "waa_off=absent'))
 
     def test_pending_is_reported_before_a_product_refusal(self):
-        self.waa_arm()
+        self.turn_on()
         (self.root / BASE / 'logs/disable-next-start').write_text('x')
-        self.waa_arm('pending')
+        self.turn_on('already')
 
     def test_a_repeated_press_changes_nothing(self):
         """A retried TURN ON while on writes nothing (the setting keeps the boot
         it was turned on in)."""
-        self.waa_arm()
+        self.turn_on()
         self.expect_canonical(1, 'wcp', name='sm_WCP.conf')
         before = self.g('waa-on').read_bytes()
-        self.waa_arm('pending', new=False)
-        self.waa_arm('pending')
+        self.turn_on('already')
+        self.turn_on('already')
         self.assertEqual(self.g('waa-on').read_bytes(), before)
     def test_wireless_only_stalls_stay_in_the_budget(self):
         """M3: the IMU-file and state-directory lookups run in the worker."""
         for n, stage in enumerate(('waa', 'waa-state'), start=1):
             with self.subTest(stage=stage):
-                self.waa_arm()
+                self.turn_on()
                 started = time.monotonic()
                 self.expect_canonical(n, 'inputs_timeout',
                                       env=dict(self.env, MX5DR_GUARD_HANG=stage, MX5DR_GUARD_WAA_BUDGET='1'))
@@ -604,15 +614,15 @@ class Waa(test_guard_persistent.Fixture):
         for n, (seam, reason) in enumerate((('waa-short-answer', 'inputs_failed'), ('waa-truncate', 'inputs_failed'),
                                             ('waa-fork', 'inputs_unavailable')), start=1):
             with self.subTest(seam=seam):
-                self.waa_arm()
+                self.turn_on()
                 self.expect_canonical(n, reason, env=dict(self.env, MX5DR_GUARD_FAIL_FSYNC=seam))
-        self.waa_arm()
+        self.turn_on()
         self.expect_wireless(4)
 
     def test_worker_holds_no_parent_descriptor(self):
         """M3: a worker that outlives a killed parent holds neither the guard
         lock nor the output pipe."""
-        self.waa_arm()
+        self.turn_on()
         self.boot(1)
         p = subprocess.Popen(self.command + ['select', '/jci/sm/sm.conf'], stdout=subprocess.PIPE,
                              env=dict(self.env, MX5DR_GUARD_HANG='waa', MX5DR_GUARD_WAA_BUDGET='5'))
@@ -640,18 +650,18 @@ class Waa(test_guard_persistent.Fixture):
         for reason, make in cases:
             with self.subTest(case=n):
                 make()
-                self.waa_arm(reason)
+                self.turn_on(reason)
                 self.assertEqual(self.status()['waa_state'], reason)
                 n += 1
         (s / 'state').unlink()
         (s / 'state').write_text('ordinary daemon state\n')
         (s / 'lock').write_text('')
         s.chmod(0o2700)                      # the daemon masks 0777: accepted like it
-        self.waa_arm()
+        self.turn_on()
         self.expect_wireless(1)
 
     def test_receipt_fields_are_exact(self):
-        self.waa_arm()
+        self.turn_on()
         self.expect_wireless(1)
         good = self.g('waa-last').read_text()
         self.g('waa-last').write_text(good.replace('requested=yes', 'requested=yesX'))
@@ -661,16 +671,16 @@ class Waa(test_guard_persistent.Fixture):
 
     # ---- U5: an optional stall costs only wireless ---------------------------
     def test_optional_stall_publishes_canonical(self):
-        self.waa_arm()
+        self.turn_on()
         started = time.monotonic()
         self.expect_canonical(1, 'inputs_timeout',
                               env=dict(self.env, MX5DR_GUARD_HANG='waa', MX5DR_GUARD_WAA_BUDGET='1'))
         self.assertLess(time.monotonic() - started, 8)
         # Not enough time left for the optional work: canonical at once.
-        self.waa_arm()
+        self.turn_on()
         self.expect_canonical(2, 'no_time', env=dict(self.env, MX5DR_GUARD_ALARM='3'))
         # A FIFO in place of an optional file is rejected by type, never waited on.
-        self.waa_arm()
+        self.turn_on()
         xml = self.root / BASE / 'waa/BdsConfiguration.xml'
         xml.unlink()
         os.mkfifo(xml, 0o600)
@@ -683,12 +693,12 @@ class Waa(test_guard_persistent.Fixture):
         waa = self.root / BASE / 'waa'
         (waa / 'waa-daemon').chmod(0o600)                # lost execute bit
         self.assertEqual(self.status()['waa_inputs'], 'payload_invalid')
-        self.waa_arm('payload_invalid')
+        self.turn_on('payload_invalid')
         (waa / 'waa-daemon').chmod(0o700)
         (waa / 'ap/ap.sh').chmod(0o600)
-        self.waa_arm('payload_invalid')
+        self.turn_on('payload_invalid')
         (waa / 'ap/ap.sh').chmod(0o700)
-        self.waa_arm()
+        self.turn_on()
         (waa / 'BdsConfiguration.xml').write_bytes(XML + b'\n')
         self.assertEqual(self.status()['waa_inputs'], 'xml_invalid')
         self.expect_canonical(1, 'xml_invalid')
@@ -728,7 +738,7 @@ class Waa(test_guard_persistent.Fixture):
             with self.subTest(case=n, reason=reason):
                 saved = {p: (p.read_bytes(), p.stat().st_mode) for p in
                          [self.g('normal.waa.trial'), manifest] + list(waa.rglob('*')) if p.is_file()}
-                self.waa_arm()
+                self.turn_on()
                 mutate()
                 self.assertEqual(self.status()['waa_inputs'], reason or 'ok')
                 if reason is None:
@@ -742,7 +752,7 @@ class Waa(test_guard_persistent.Fixture):
                     p.write_bytes(b)
                     p.chmod(m & 0o777)
                 self.assertEqual(self.status()['waa_inputs'], 'ok')
-        self.waa_arm()
+        self.turn_on()
         self.expect_wireless(len(cases) + 1)
 
     def test_candidate_must_be_canonical_plus_exactly_two_differences(self):
@@ -756,7 +766,7 @@ class Waa(test_guard_persistent.Fixture):
         for n, text in enumerate(bad, start=1):
             with self.subTest(case=n):
                 cand.write_text(text)
-                self.waa_arm('candidate_mismatch')
+                self.turn_on('candidate_mismatch')
                 self.assertEqual(self.status()['waa_inputs'], 'candidate_mismatch')
                 r = self.call('waa-check')
                 self.assertEqual((r.returncode, r.stdout), (1, 'waa_inputs=candidate_mismatch\n'))
@@ -765,7 +775,7 @@ class Waa(test_guard_persistent.Fixture):
         for p in ('normal.trial', 'wcp.trial'):
             self.put(BASE + '/guard/' + p, self.normal.replace('</services>', '<!-- ' + WAA_TOKEN + ' -->\n</services>').encode())
         self.enable()
-        self.waa_arm('candidate_mismatch')
+        self.turn_on('candidate_mismatch')
 
     def test_permission_ownership_and_type_violations(self):
         waa = self.root / BASE / 'waa'
@@ -782,11 +792,11 @@ class Waa(test_guard_persistent.Fixture):
         ]
         for n, (reason, mutate) in enumerate(cases, start=1):
             with self.subTest(case=n, reason=reason):
-                self.waa_arm()
+                self.turn_on()
                 mutate()
-                self.waa_arm(None)
+                self.turn_on(None)
                 self.expect_canonical(n, reason)
-                self.waa_arm(reason)
+                self.turn_on(reason)
                 for p in [waa, waa / 'ap']:
                     p.chmod(0o700)
                 if (waa / 'ap/ap.saved').exists():
@@ -796,7 +806,7 @@ class Waa(test_guard_persistent.Fixture):
                     (waa / name).chmod(0o700 if name in EXEC else 0o600)
                 for p in (waa / 'payload.sha256', waa / 'BdsConfiguration.xml', self.g('normal.waa.trial')):
                     p.chmod(0o600)
-        self.waa_arm()
+        self.turn_on()
         self.expect_wireless(len(cases) + 1)
 
     def test_oversized_and_absent_payload(self):
@@ -804,10 +814,10 @@ class Waa(test_guard_persistent.Fixture):
         big = b'x' * (2 * 1024 * 1024 + 1)
         (waa / 'libwaa-jciaapa.so').write_bytes(big)
         (waa / 'payload.sha256').write_text(''.join('%s  %s\n' % (sha((waa / n).read_bytes()), n) for n, _ in PAYLOAD))
-        self.waa_arm('payload_invalid')
+        self.turn_on('payload_invalid')
         (waa / 'libwaa-jciaapa.so').write_bytes(b'x' * (2 * 1024 * 1024))
         (waa / 'payload.sha256').write_text(''.join('%s  %s\n' % (sha((waa / n).read_bytes()), n) for n, _ in PAYLOAD))
-        self.waa_arm()
+        self.turn_on()
         (waa / 'libwaa-jciaapa.so').write_bytes(big)
         self.expect_canonical(1, 'payload_invalid')
         good = ''.join('%s  %s\n' % (sha(d), n) for n, d in PAYLOAD)
@@ -817,21 +827,21 @@ class Waa(test_guard_persistent.Fixture):
         for text in (''.join(lines[:3]), ''.join([lines[1], lines[0]] + lines[2:]), good + good.splitlines(True)[0],
                      good.replace('\n', '\r\n'), good.replace('  ', ' '), good + 'x' * 1100):
             (waa / 'payload.sha256').write_text(text)
-            self.waa_arm('manifest_unreadable' if len(text) > 1024 else 'payload_invalid')
+            self.turn_on('manifest_unreadable' if len(text) > 1024 else 'payload_invalid')
         (waa / 'payload.sha256').write_text(good)
         for p in sorted(waa.rglob('*'), reverse=True):
             p.rmdir() if p.is_dir() else p.unlink()
         waa.rmdir()
         self.g('normal.waa.trial').unlink()
         self.ok_status(waa_inputs='absent', waa_this_boot='no:payload_invalid')
-        self.waa_arm('candidate_unreadable')
+        self.turn_on('candidate_unreadable')
         # A one-boot authorization of an earlier version is never read as on.
         forged = 'mx5dr-waa-arm-v1\nboot_id=%s\ncandidate=%s\nxml=%s\nmanifest=%s\n' % (BOOTS[0], 'a' * 64, 'b' * 64, 'c' * 64)
         self.put(BASE + '/guard/waa-arm', forged.encode())
         self.expect_canonical(2, None)
 
     def test_status_reports_a_damaged_setting(self):
-        self.waa_arm()
+        self.turn_on()
         good = self.g('waa-on').read_text()
         for text in (good[:-1], good + '\n', good.replace('v1', 'v2'), good.replace('boot_id=', 'boot_id=x'),
                      good.upper(), 'garbage\n', ''):
@@ -846,8 +856,8 @@ class Waa(test_guard_persistent.Fixture):
         self.g('waa-on').rename(self.g('elsewhere'))
         self.g('waa-on').symlink_to(self.g('elsewhere'))
         self.expect_canonical(2, 'on_invalid')
-        r = self.call('waa-arm')                        # TURN ON never trusts a damaged entry
-        self.assertEqual((r.returncode, r.stdout), (2, 'waa_arm=on_invalid\n'))
+        r = self.call('waa-on')                         # TURN ON never trusts a damaged entry
+        self.assertEqual((r.returncode, r.stdout), (2, 'waa_on=on_invalid\n'))
         self.assertEqual(self.call('waa-off').stdout, 'waa_off=revoked\n')
         self.assertFalse(os.path.lexists(self.g('waa-on')))
     # ---- durability, injected errors, cuts -----------------------------------
@@ -855,7 +865,7 @@ class Waa(test_guard_persistent.Fixture):
         n = 1
         for stage, reason in (('waa-commit', 'record_failed'), ('persist-state', None), ('last-boot', None)):
             with self.subTest(stage=stage):
-                self.waa_arm()
+                self.turn_on()
                 self.boot(n)
                 r = self.select(env=dict(self.env, MX5DR_GUARD_FAIL_FSYNC=stage))
                 self.assertTrue(self.g('waa-on').exists())
@@ -863,6 +873,7 @@ class Waa(test_guard_persistent.Fixture):
                     self.assertEqual(r.returncode, 0, r.stderr)
                     self.assertEqual(pathlib.Path(r.stdout.strip()).read_text(), self.canonical)
                     self.record(n, reason)
+                    self.stays_up(r)
                 else:
                     self.assertNotEqual(r.returncode, 0)
                     self.assertEqual(r.stdout, '')
@@ -870,20 +881,21 @@ class Waa(test_guard_persistent.Fixture):
                 self.assertFalse([p for p in (self.root / 'tmp').glob('mx5dr-trial-*/sm.conf')
                                   if p.read_text() == self.candidate])
                 n += 1
-        self.waa_arm()
+        self.turn_on()
         self.boot(n)
         r = self.select(env=dict(self.env, MX5DR_GUARD_FAIL_FSYNC='waa-last'))
         self.assertEqual(pathlib.Path(r.stdout.strip()).read_text(), self.canonical)
         self.assertEqual(self.last()['committed'], 'no')
+        self.stays_up(r)
         self.expect_wireless(n + 1)        # the setting stays: the next boot tries again
 
     def test_injected_errno_on_each_write_and_rename(self):
         """EROFS/EIO/ENOSPC from an LD_PRELOAD interposer (not a guard seam)."""
         self.faulty('')
-        r = self.call('waa-arm', env=self.faulty('create:.waa-on.:%d:1' % ENOSPC))
+        r = self.call('waa-on', env=self.faulty('create:.waa-on.:%d:1' % ENOSPC))
         self.assertEqual(r.returncode, 2)
         self.assertFalse(self.g('waa-on').exists())
-        r = self.call('waa-arm', env=self.faulty('rename:->waa-on:%d:1' % EIO))
+        r = self.call('waa-on', env=self.faulty('rename:->waa-on:%d:1' % EIO))
         self.assertEqual(r.returncode, 2)
         self.assertFalse(self.g('waa-on').exists())
         cases = [('write:/.waa-last.:%d:1' % EIO, 'record_failed'),
@@ -891,7 +903,7 @@ class Waa(test_guard_persistent.Fixture):
                  ('rename:.waa-last.:%d:2' % EIO, None)]
         for n, (spec, reason) in enumerate(cases, start=1):
             with self.subTest(spec=spec):
-                self.waa_arm()
+                self.turn_on()
                 self.boot(n)
                 r = self.select(env=self.faulty(spec))
                 self.assertEqual(r.returncode, 0, r.stderr)
@@ -899,9 +911,10 @@ class Waa(test_guard_persistent.Fixture):
                 self.assertTrue(self.g('waa-on').exists())
                 if reason:
                     self.record(n, reason)
+                self.stays_up(r)
         for n, spec in enumerate(('rename:.persist-state.:%d:1' % EIO, 'rename:.last-boot.:%d:1' % ENOSPC), start=10):
             with self.subTest(spec=spec):
-                self.waa_arm()
+                self.turn_on()
                 self.boot(n)
                 r = self.select(env=self.faulty(spec))
                 self.assertEqual((r.returncode != 0, r.stdout), (True, ''))
@@ -910,7 +923,7 @@ class Waa(test_guard_persistent.Fixture):
     def test_full_or_closed_stdout_on_select(self):
         for n, kind in ((1, 'full'), (2, 'closed')):
             with self.subTest(kind=kind):
-                self.waa_arm()
+                self.turn_on()
                 self.boot(n)
                 if kind == 'full':
                     out = open('/dev/full', 'w')
@@ -929,7 +942,7 @@ class Waa(test_guard_persistent.Fixture):
     def test_power_cut_after_the_wireless_record(self):
         """Killed after the boot's wireless record, before its path is
         published: that boot ran stock; the next one is wireless again."""
-        self.waa_arm()
+        self.turn_on()
         self.boot(1)
         # The optional work needs more than the 3 s reserve: alarm 5 s.
         r = self.select(env=dict(self.env, MX5DR_GUARD_HANG='waa-staged', MX5DR_GUARD_ALARM='5'))
@@ -939,7 +952,7 @@ class Waa(test_guard_persistent.Fixture):
         self.assertTrue(self.g('waa-on').is_file())
         self.expect_wireless(2)
     def test_concurrent_selection_publishes_at_most_one_wireless(self):
-        self.waa_arm()
+        self.turn_on()
         self.boot(1)
         procs = [subprocess.Popen(self.command + ['select', '/jci/sm/sm.conf'], env=self.env, text=True,
                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE) for _ in range(8)]
@@ -969,7 +982,7 @@ class Waa(test_guard_persistent.Fixture):
         self.fail('missing in trace: ' + pattern)
 
     def test_syscall_order_oracle(self):
-        self.waa_arm()
+        self.turn_on()
         self.boot(1)
         r, lines, gd = self.strace(['select', '/jci/sm/sm.conf'])
         self.assertEqual(pathlib.Path(r.stdout.strip()).read_text(), self.candidate)
@@ -997,22 +1010,22 @@ class Waa(test_guard_persistent.Fixture):
         self.assertLess(self.first(lines, r'fsync\(%s\)\s*= 0' % gd, gone), self.first(lines, r'write\(1, "waa_off=revoked', gone))
     # ---- creation and the existing rules -------------------------------------
     def test_authorization_refusals_and_publication(self):
-        self.waa_arm()
-        self.waa_arm('pending')
+        self.turn_on()
+        self.turn_on('already')
         self.g('waa-on').unlink()
         (self.root / BASE / 'logs/disable-next-start').write_text('x')
-        self.waa_arm('product:runtime_disabled_pending')
+        self.turn_on('product:runtime_disabled_pending')
         (self.root / BASE / 'logs/disable-next-start').unlink()
         self.g('persist').rename(self.g('persist.saved'))
-        self.waa_arm('product:persist_unreadable')
+        self.turn_on('product:persist_unreadable')
         self.g('persist.saved').rename(self.g('persist'))
         self.put(BASE + '/guard/arm', b'x')
-        self.waa_arm('product:arm_present')
+        self.turn_on('product:arm_present')
         self.g('arm').unlink()
-        r = self.call('waa-arm', env=dict(self.env, MX5DR_GUARD_FAIL_FSYNC='waa-on'))
+        r = self.call('waa-on', env=dict(self.env, MX5DR_GUARD_FAIL_FSYNC='waa-on'))
         self.assertEqual(r.returncode, 2)
         self.assertFalse(self.g('waa-on').exists())
-        r = self.call('waa-arm', env=dict(self.env, MX5DR_GUARD_FAIL_FSYNC='waa-on,waa-on-cancel'))
+        r = self.call('waa-on', env=dict(self.env, MX5DR_GUARD_FAIL_FSYNC='waa-on,waa-on-cancel'))
         self.assertEqual(r.returncode, 3)
         self.assertIn('unable to confirm durable rollback', r.stderr)
         self.assertFalse(self.g('waa-on').exists())
@@ -1022,7 +1035,7 @@ class Waa(test_guard_persistent.Fixture):
         self.staged(2)
         self.reset_during('boot2')
         self.product_boot(3, expect=False)
-        self.waa_arm('product:tripped:reset_reports')
+        self.turn_on('product:tripped:reset_reports')
         for args in (('enable',), ('check',), ('verify',), ('status',), ('confirm',), ('waa-check',), ('waa-off',)):
             self.call(*args)
             self.assertFalse(self.g('waa-on').exists(), args)
@@ -1031,7 +1044,7 @@ class Waa(test_guard_persistent.Fixture):
         """adv3 fix A2: the wireless candidate is the product plus wireless, so a
         reset there belongs to the new part: the wireless fence, not the
         product's counters. The next ordinary boot still counts by the old rules."""
-        self.waa_arm()
+        self.turn_on()
         self.expect_wireless(1)
         before = self.state()
         self.reset_during('wireless boot')
@@ -1044,7 +1057,7 @@ class Waa(test_guard_persistent.Fixture):
         self.assertEqual((self.wstate / 'disable-next-start').read_text(),
                          'reason=reset-in-wireless-boot boot=%s\n' % BOOTS[1])
         self.assertFalse(self.g('bt-fail').exists())
-        self.waa_arm('waa_disabled')
+        self.turn_on('waa_disabled')
         self.reset_during('ordinary boot')
         self.staged(3)
         self.assertEqual((self.state()['previous'], self.state()['fail_count']), ('failed_reset', '1'))
@@ -1053,7 +1066,7 @@ class Waa(test_guard_persistent.Fixture):
         """Decision 3 (2026-11-21): a reset in a wireless boot keeps later boots
         normal until a verified SAVE LOGS removes the latch (prune_logs.sh);
         then the setting, still on, applies again by itself."""
-        self.waa_arm()
+        self.turn_on()
         self.expect_wireless(1)
         self.reset_during('wireless boot')
         self.expect_canonical(2, 'imu_failed')    # the judging boot: the veto
@@ -1065,7 +1078,7 @@ class Waa(test_guard_persistent.Fixture):
     def test_a_latch_that_cannot_be_written_turns_the_setting_off(self):
         """Fail closed: without the latch, the setting itself goes, so a lost
         latch never lets wireless follow a reset in a wireless boot."""
-        self.waa_arm()
+        self.turn_on()
         self.expect_wireless(1)
         self.reset_during('wireless boot')
         r, text = self.staged(2, env=self.faulty('create:.guard-latch:%d:1' % ENOSPC))
@@ -1079,7 +1092,7 @@ class Waa(test_guard_persistent.Fixture):
         """Menu 1 again with wireless on (an update): the setting stays; the
         product's probation boot is normal; after its confirmation wireless
         comes back by itself (decisions 2 and 4)."""
-        self.waa_arm()
+        self.turn_on()
         self.expect_wireless(1)
         self.boot(2)
         self.enable()                             # menu 1 in boot 2: probation again
@@ -1090,21 +1103,133 @@ class Waa(test_guard_persistent.Fixture):
         shutil.rmtree(self.root / 'proc/266')
         self.expect_wireless(4)
 
-    def test_arming_in_probation_writes_nothing(self):
-        """adv3 fix A1: refused like every other pre-claim refusal: no
-        authorization, no receipt, no changed file, whatever stdout does."""
+    def test_turning_on_in_probation_waits_for_the_confirmed_start(self):
+        """Round 8 G4: TURN ON right after INSTALL (probation, nothing
+        confirmed yet) is accepted; the selection keeps the probation start
+        normal and the start after its confirmation is wireless."""
         self.boot(1)
         self.enable()                       # menu 1 (again): probation, nothing confirmed
+        self.turn_on()
+        self.assertEqual(self.g('waa-on').read_text(), self.turned_on(1))
+        r = self.expect_canonical(2, 'probation')
+        self.sm_process(r.stdout.strip())
+        self.assertEqual(self.call('confirm').returncode, 0)
+        shutil.rmtree(self.root / 'proc/266')
+        self.expect_wireless(3)
+
+    # ---- round 8: sticks of the one-start versions (v1.6.0, v1.6.1) ----------
+    def test_an_old_sticks_one_start_request_is_refused(self):
+        """G3a: an old stick's TURN ON (`waa-arm`, "for exactly one start")
+        cannot be honoured by a guard that keeps the setting: refused with its
+        own word, nothing written, whatever its stdout does."""
         before = self.tree()
-        self.waa_arm('probation', new=False)
-        self.waa_arm('probation')
-        self.assertEqual(self.tree(), before)
+        for args in (('waa-arm',), ('waa-arm', 'new')):
+            r = self.call(*args)
+            self.assertEqual((r.returncode, r.stdout), (2, 'waa_arm=old_stick\n'))
         with open('/dev/full', 'w') as devfull:
             r = subprocess.run(self.command + ['waa-arm', 'new'], env=self.env, stdout=devfull,
                                stderr=subprocess.PIPE, text=True)
         self.assertEqual(r.returncode, 2, r.stderr)
         self.assertEqual(self.tree(), before)
-        self.assertEqual(self.status()['waa_arm'], 'consumed' if self.g('waa-consumed').exists() else 'absent')
+        self.turn_on()
+        self.assertEqual(self.call('waa-arm').stdout, 'waa_arm=old_stick\n')   # on: unchanged
+        self.assertEqual(self.g('waa-on').read_text(), self.turned_on(0))
+
+    def test_an_old_sticks_cancel_removes_only_its_own_files(self):
+        """G3b: `waa-cancel` is what an old stick's TURN OFF and SAVE LOGS
+        (published stop_waa.sh) send: it removes the one-start files of those
+        versions and never the setting, so a SAVE LOGS with a v1.6.1 stick
+        does not turn wireless off."""
+        self.turn_on()
+        r = self.call('waa-cancel')
+        self.assertEqual((r.returncode, r.stdout), (0, 'waa_cancel=absent\n'))
+        self.assertEqual(self.g('waa-on').read_text(), self.turned_on(0))
+        self.put(BASE + '/guard/waa-arm', b'mx5dr-waa-arm-v1\n')
+        self.put(BASE + '/guard/waa-consumed', b'mx5dr-waa-arm-v1\n')
+        r = self.call('waa-cancel')
+        self.assertEqual((r.returncode, r.stdout), (0, 'waa_cancel=revoked\n'))
+        self.assertFalse(self.g('waa-arm').exists() or self.g('waa-consumed').exists())
+        self.assertTrue(self.g('waa-on').is_file())
+        r = self.call('waa-cancel', env=dict(self.env, MX5DR_GUARD_FAIL_FSYNC='waa-cancel'))
+        self.assertEqual((r.returncode, r.stdout), (3, 'waa_cancel=unconfirmed\n'))
+        self.expect_wireless(1)
+
+    # ---- round 8: evidence that cannot be read; unconfirmed wireless starts --
+    def test_unreadable_evidence_after_a_wireless_start_keeps_its_receipt(self):
+        """G1 (codex-a 1): one read error on persist-state in the start after
+        a wireless start whose SM reported a reset. The old positive receipt
+        stays until the attempt is judged and durably advanced: the reset is
+        still the wireless part's (latch, product counters unchanged) and this
+        start is normal."""
+        self.turn_on()
+        self.expect_wireless(1)
+        before = self.state()
+        self.reset_during('wireless boot')
+        r, text = self.staged(2, env=self.faulty('open:persist-state:%d:1' % EIO))
+        self.assertEqual(text, self.canonical)
+        after = self.state()
+        self.assertEqual((after['previous'], after['fail_count']), ('failed_wireless', before['fail_count']))
+        self.assertEqual((self.wstate / 'disable-next-start').read_text(),
+                         'reason=reset-in-wireless-boot boot=%s\n' % BOOTS[1])
+        self.record(2, 'imu_failed')
+        # Without a reset: the unreadable start is normal, the next one wireless.
+        (self.wstate / 'disable-next-start').unlink()
+        self.expect_wireless(3)
+        r, text = self.staged(4, env=self.faulty('open:persist-state:%d:1' % EIO))
+        self.assertEqual(text, self.canonical)
+        self.record(4, 'evidence_unreadable')
+        self.expect_wireless(5)
+        # A receipt that cannot be read: never replaced before the attempt
+        # moves on, no wireless in that start; the start after is wireless.
+        r, text = self.staged(6, env=self.faulty('open:waa-last:%d:9' % EIO))
+        self.assertEqual(text, self.canonical)
+        self.record(6, 'evidence_unreadable')
+        self.expect_wireless(7)
+
+    def unconfirmed_wireless(self, n):
+        """Boot n is wireless and ends before its confirmation (a short drive,
+        or a crash that leaves no SM report)."""
+        self.expect_wireless(n, up=False)
+
+    def confirmed_wireless(self, n):
+        self.expect_wireless(n)
+
+    def test_a_run_of_unconfirmed_starts_pauses_wireless_until_one_is_confirmed(self):
+        """G2 (fable-a B, decision changed): three starts in a row that end
+        before the confirmation (a crash loop without an SM report looks like
+        short drives) make the next start normal with its own reason; no
+        latch; the first confirmed start lets wireless return by itself."""
+        self.turn_on()
+        for n in (1, 2, 3):
+            self.unconfirmed_wireless(n)
+        self.expect_canonical(4, 'unconfirmed_starts', up=False)   # normal, the setting stays
+        self.assertFalse(os.path.lexists(self.wstate / 'disable-next-start'))
+        self.assertTrue(self.g('waa-on').is_file())
+        self.expect_canonical(5, 'unconfirmed_starts', up=False)   # 4 ended unconfirmed too: still normal
+        self.expect_canonical(6, 'unconfirmed_starts')             # 6 stays up to its confirmation
+        self.expect_wireless(7)
+
+    def test_a_confirmed_start_resets_the_run(self):
+        """G2: U, C, U, U: the run was reset by the confirmed start, so the
+        next start is wireless."""
+        self.turn_on()
+        self.unconfirmed_wireless(1)
+        self.confirmed_wireless(2)
+        self.unconfirmed_wireless(3)
+        self.unconfirmed_wireless(4)
+        self.expect_wireless(5)
+
+    def test_a_later_record_is_not_replaced_by_the_held_back_one(self):
+        """G5 (fable-a E): the start after a wireless start holds its
+        "claimed" record back while the earlier receipt is evidence; when its
+        own wireless record then fails, waa-last ends with that reason, not
+        with the held-back "claimed"."""
+        self.turn_on()
+        self.expect_wireless(1)
+        self.boot(2)
+        r = self.select(env=dict(self.env, MX5DR_GUARD_FAIL_FSYNC='waa-commit'))
+        self.assertEqual(pathlib.Path(r.stdout.strip()).read_text(), self.canonical)
+        self.record(2, 'record_failed')
 
     def test_stale_temporaries_of_the_new_records_are_removed(self):
         for name in ('.waa-arm.123', '.waa-last.4567'):

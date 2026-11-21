@@ -530,6 +530,52 @@ class WithGuard(unittest.TestCase):
         self.assertEqual(self.select(2), cand)
         self.assertFalse(os.path.lexists(state / 'daemon.stop'))
 
+    def old_generation_guard(self):
+        """The guard of v1.6.0/v1.6.1 as the stick sees it: it answers
+        `waa_cancel=` but has no `waa_on=`; `waa-arm` grants one start
+        (guard/waa-arm), `waa-cancel` removes it. Every call is logged."""
+        old = Path(self.root.parent) / 'one-start-guard'
+        log = Path(self.root.parent) / 'one-start-guard.log'
+        g = self.base / 'guard'
+        old.write_text('#!/bin/sh\n# waa_cancel= (a one-start guard)\necho "$*" >> "%s"\n'
+                       'case "$1" in\n'
+                       '  waa-arm) printf "pending\\n" > "%s/waa-arm"; echo waa_arm=ok;;\n'
+                       '  waa-cancel) if [ -e "%s/waa-arm" ]; then rm -f "%s/waa-arm"; echo waa_cancel=revoked; '
+                       'else echo waa_cancel=absent; fi;;\n'
+                       '  *) exit 2;;\nesac\n' % (log, g, g, g))
+        old.chmod(0o755)
+        return old, log
+
+    def test_a_new_stick_on_a_one_start_guard_never_turns_on(self):
+        """G3 (codex-a 2): this stick promises every start; a v1.6.1 guard
+        would grant exactly one. TURN ON answers needs_install and writes
+        nothing; TURN OFF still withdraws an old pending grant through that
+        guard's own waa-cancel (never waa-off, unknown to it)."""
+        self.menu1()
+        old, log = self.old_generation_guard()
+        r = self.arm_with(old)
+        self.assertEqual(self.outcome(r), (1, 'waa_arm_result=needs_install'), r.stderr)
+        self.assertFalse((self.base / 'guard/waa-on').exists() or (self.base / 'guard/waa-arm').exists())
+        self.assertFalse(log.exists())                       # the guard was not even asked
+        (self.base / 'guard/waa-arm').write_text('pending\n')
+        r = self.arm_with(old, '--cancel')
+        self.assertEqual(self.outcome(r), (0, 'waa_arm_result=canceled'), r.stderr)
+        self.assertFalse((self.base / 'guard/waa-arm').exists())
+        self.assertEqual(log.read_text(), 'waa-cancel\n')
+
+    def test_turn_off_uses_waa_off_and_save_logs_of_an_old_stick_keeps_the_setting(self):
+        """G3: with this guard TURN OFF sends waa-off; the published SAVE
+        LOGS of a v1.6.1 stick sends waa-cancel, which leaves the setting."""
+        self.menu1()
+        self.assertEqual(self.outcome(self.script('waa_arm.sh')), (0, 'waa_arm_result=armed'))
+        r = self.guard_call('waa-cancel')                    # what the v1.6.1 stop_waa.sh sends
+        self.assertEqual(r.stdout, 'waa_cancel=absent\n')
+        self.assertTrue((self.base / 'guard/waa-on').exists())
+        r = self.guard_call('waa-arm', 'new')                # the v1.6.1 TURN ON
+        self.assertEqual((r.returncode, r.stdout), (2, 'waa_arm=old_stick\n'))
+        self.assertEqual(self.outcome(self.script('waa_arm.sh', '--cancel')), (0, 'waa_arm_result=canceled'))
+        self.assertFalse((self.base / 'guard/waa-on').exists())
+
     def test_uncertain_outcomes_are_reported_as_such(self):
         self.menu1()
         # The grant was written but its rollback could not be confirmed: the
@@ -558,8 +604,8 @@ class WithGuard(unittest.TestCase):
         # deadline: a shortened one for every call (the old fixture) could
         # expire under load and turn this into uncertain.
         lost_guard = Path(self.root.parent) / 'lost-ack-guard'
-        lost_guard.write_text('#!/bin/sh\n# waa_cancel= (a current guard)\n'
-                              '[ "$1" != waa-arm ] || exec env MX5DR_GUARD_HANG=waa-armed MX5DR_GUARD_ALARM=2 "%s" "$@"\n'
+        lost_guard.write_text('#!/bin/sh\n# waa_cancel= waa_on= (a current guard)\n'
+                              '[ "$1" != waa-on ] || exec env MX5DR_GUARD_HANG=waa-armed MX5DR_GUARD_ALARM=2 "%s" "$@"\n'
                               'exec "%s" "$@"\n' % (self.guard, self.guard))
         lost_guard.chmod(0o755)
         lost = dict(self.env, MX5DR_FIXTURE_GUARD=str(lost_guard))
@@ -571,11 +617,11 @@ class WithGuard(unittest.TestCase):
         # two seconds when the cancel starts: the cancel waits for it (five
         # one-second retries) and still confirms absence.
         held = Path(self.root.parent) / 'held-lock-guard'
-        held.write_text('#!/bin/sh\n# waa_cancel= (a current guard)\n'
-                        'if [ "$1" = waa-cancel ]; then\n'
+        held.write_text('#!/bin/sh\n# waa_cancel= waa_on= (a current guard)\n'
+                        'if [ "$1" = waa-off ]; then\n'
                         '  ( exec 9>>"%s"; flock 9; : > "%s.held"; sleep 2 ) > /dev/null 2>&1 &\n'
                         '  while [ ! -e "%s.held" ]; do sleep 0.1; done; rm -f "%s.held"\nfi\n'
-                        '[ "$1" != waa-arm ] || exec env MX5DR_GUARD_HANG=waa-armed MX5DR_GUARD_ALARM=2 "%s" "$@"\n'
+                        '[ "$1" != waa-on ] || exec env MX5DR_GUARD_HANG=waa-armed MX5DR_GUARD_ALARM=2 "%s" "$@"\n'
                         'exec "%s" "$@"\n' % ((self.base / 'guard/lock',) + (held,) * 3 + (self.guard,) * 2))
         held.chmod(0o755)
         r = subprocess.run(['sh', str(self.bundle / 'waa_arm.sh'), '--new'], env=dict(self.env, MX5DR_FIXTURE_GUARD=str(held)),
@@ -585,8 +631,8 @@ class WithGuard(unittest.TestCase):
         # The same lost answer, and the cancel is busy (a guard whose cancel
         # never gets the lock): uncertain, the pending name as it was.
         busy = Path(self.root.parent) / 'busy-cancel-guard'
-        busy.write_text('#!/bin/sh\n# waa_cancel= (a current guard)\n[ "$1" = waa-cancel ] && exit 2\n'
-                        '[ "$1" != waa-arm ] || exec env MX5DR_GUARD_HANG=waa-armed MX5DR_GUARD_ALARM=2 "%s" "$@"\n'
+        busy.write_text('#!/bin/sh\n# waa_cancel= waa_on= (a current guard)\n[ "$1" = waa-off ] && exit 2\n'
+                        '[ "$1" != waa-on ] || exec env MX5DR_GUARD_HANG=waa-armed MX5DR_GUARD_ALARM=2 "%s" "$@"\n'
                         'exec "%s" "$@"\n' % (self.guard, self.guard))
         busy.chmod(0o755)
         env = dict(lost, MX5DR_FIXTURE_GUARD=str(busy))
@@ -812,8 +858,8 @@ class WithGuard(unittest.TestCase):
         """codex18: a reply with an extra equals-field is not 'ok': withdrawn."""
         self.menu1()
         garbled = Path(self.root.parent) / 'garbled-guard'
-        garbled.write_text('#!/bin/sh\n# waa_cancel= (a current guard)\nif [ "$1" = waa-arm ]; then\n'
-                           '"%s" "$@" >/dev/null && echo waa_arm=ok=damaged; else exec "%s" "$@"; fi\n' % (self.guard, self.guard))
+        garbled.write_text('#!/bin/sh\n# waa_cancel= waa_on= (a current guard)\nif [ "$1" = waa-on ]; then\n'
+                           '"%s" "$@" >/dev/null && echo waa_on=ok=damaged; else exec "%s" "$@"; fi\n' % (self.guard, self.guard))
         garbled.chmod(0o755)
         r = self.arm_with(garbled)
         self.assertEqual(self.outcome(r), (1, 'waa_arm_result=off reason=arm_unconfirmed'), r.stderr)

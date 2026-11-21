@@ -157,6 +157,19 @@ int ap_log_fd(void)
     return logs;
 }
 
+/* The rows up to here reach flash now. A start that dies with the radio and
+   leaves no stock reset report (the case the guard's short-start pause exists
+   for) has nothing else to say how far it came: the log is otherwise synced
+   once a minute. Twice an AP start, before any session. */
+void ap_log_sync(void)
+{
+    int log = open("daemon.log", O_WRONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
+    if (log >= 0) {
+        fsync(log);
+        close(log);
+    }
+}
+
 static ssize_t read_logs(void)
 {
     static char line[256];
@@ -178,8 +191,11 @@ static ssize_t read_logs(void)
             else if (nms_refusal && !strncmp(line, "waa-ap: preflight blm owner=", 28))
                 preflight_owner = 1;
             /* Only the helper's own diagnostics; never log child output or configs. */
-            if (!strncmp(line, "waa-ap: ", 8))
+            if (!strncmp(line, "waa-ap: ", 8)) {
                 note("ap %s", line + 8);
+                if (!strncmp(line + 8, "starting radio", 14))
+                    ap_log_sync();
+            }
             used = 0;
         } else if (used + 1 < sizeof line)
             line[used++] = buf[i];

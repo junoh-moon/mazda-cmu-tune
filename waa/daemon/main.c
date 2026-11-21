@@ -1530,8 +1530,10 @@ static int run(void)
                 ap_until = now + 180000;
                 if (ap_start())
                     note("ap_launch_failed");
-                else
+                else {
                     note("ap_start bds=%ld start=%llu", d.record.pid, d.record.born);
+                    ap_log_sync();
+                }
             }
         }
         if (worker_started) {

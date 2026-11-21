@@ -5,9 +5,13 @@ HERE=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 # every installer, export and the wireless trial wrapper) and, with a guard
 # older than the standing setting, withdraws a pending one-boot wireless
 # authorization, before anything that can end it early. The owner's setting
-# (guard/waa-on) is kept: an update must not turn wireless off.
+# (guard/waa-on) is kept: an update must not turn wireless off. A fresh
+# INSTALL (nothing installed; not the touch screen's repair) starts it off.
 validate_persist
 if [ -z "$ROOT" ] || [ "${MX5DR_FIXTURE_MOUNT_LOCK:-}" = 1 ]; then lock_mounts; fi
+if [ ! -f "$BASE/installed.txt" ] && [ "${MX5DR_REPAIR:-}" != 1 ]; then
+    waa_setting_off || fail 'Cannot remove the wireless AA setting of an earlier installation (the guard is busy or storage failed); nothing changed. Try again.'
+fi
 waa_update_disarm || fail 'Cannot revoke the pending wireless AA authorization (the guard is busy or storage failed); nothing changed. Try again.'
 waa_ab=0
 waa_active_boot || waa_ab=$?

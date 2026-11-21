@@ -828,10 +828,28 @@ waa_disarm() {
 # With an older guard (one-boot authorizations) they withdraw a pending one
 # as before: after that update wireless starts OFF (one TURN ON). Returns 1
 # when it may still be pending.
+# The owner's setting (guard/waa-on) removed outright: through a guard that
+# keeps it (waa-off, under its lock), otherwise unlink, sync, verified gone.
+# Menu 1 uses it where the setting cannot be the owner's current one (round 9
+# H): a fresh INSTALL (no installed.txt; not the touch repair, MX5DR_REPAIR=1)
+# and an INSTALL over a one-start guard, which never read it (a v1.6.x stick's
+# REMOVE or INSTALL leaves it). Returns 1 when it may still exist.
+waa_setting_off() {
+    if [ ! -d "$BASE/guard" ] || [ -L "$BASE/guard" ]; then return 0; fi
+    [ -e "$BASE/guard/waa-on" ] || [ -L "$BASE/guard/waa-on" ] || return 0
+    waa_guard_kind
+    if [ "$waa_kind" = current ] && [ "$waa_persistent" = yes ]; then waa_guard_off || return 1
+    else
+        rm -f "$BASE/guard/waa-on" 2>/dev/null || rmdir "$BASE/guard/waa-on" 2>/dev/null || :
+        sync
+        [ ! -e "$BASE/guard/waa-on" ] && [ ! -L "$BASE/guard/waa-on" ] || return 1
+    fi
+    echo 'The wireless AA setting of an earlier installation was removed: it starts off.'
+}
 waa_update_disarm() {
     if [ ! -d "$BASE/guard" ] || [ -L "$BASE/guard" ]; then return 0; fi
     waa_guard_kind
-    if [ "$waa_kind" != current ] || [ "$waa_persistent" != yes ]; then waa_disarm || return 1; fi
+    if [ "$waa_kind" != current ] || [ "$waa_persistent" != yes ]; then waa_disarm && waa_setting_off || return 1; fi
     # The one-boot files of earlier versions: a guard with the standing setting
     # never reads them (wireless starts OFF after the update that brings it).
     waa_legacy=no

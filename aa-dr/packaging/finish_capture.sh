@@ -29,14 +29,19 @@ if [ -e "$persist/waa" ] || [ -L "$persist/waa" ] || [ -d "$BASE/waa" ]; then
 fi
 # A start the guard did not select (guard/last-boot names another, earlier boot) never
 # started the collector (the autostart block starts it only with a selected
-# trial): with no PID marker and its lock free nothing writes these logs, so
-# they are complete as they are (round 8 S2: the stock start after an
-# interrupted update has no collector to acknowledge a freeze).
+# trial): with its lifetime lock free nothing writes these logs, so they are
+# complete as they are (round 8 S2: the stock start after an interrupted update
+# has no collector to acknowledge a freeze). The collector takes that flock
+# before it writes its PID file, so the free lock decides; a regular PID file
+# left by a power cut does not veto it (round 9 B). A PID marker that is not a
+# regular file, a held or unusable lock, or a selected start: the normal wait.
+# No process is ever signalled.
 last=$(cat "$BASE/guard/last-boot" 2>/dev/null) || last=
+pid=$BASE/logs/collector.pid; lockf=$BASE/logs/collector.lock
 if [ -f "$BASE/guard/last-boot" ] && [ ! -L "$BASE/guard/last-boot" ] && valid_boot_id "$last" && [ "$last" != "$boot_id" ] &&
-   [ ! -e "$BASE/logs/collector.pid" ] && [ ! -L "$BASE/logs/collector.pid" ] &&
-   { [ ! -e "$BASE/logs/collector.lock" ] || ( exec 9< "$BASE/logs/collector.lock" && flock -n 9 ); }; then
-    echo 'This boot started no AA DR collector (stock start): nothing to freeze. Export logs now, before another boot.'
+   { [ ! -e "$pid" ] && [ ! -L "$pid" ] || { [ -f "$pid" ] && [ ! -L "$pid" ]; }; } &&
+   { [ ! -e "$lockf" ] && [ ! -L "$lockf" ] || { [ -f "$lockf" ] && [ ! -L "$lockf" ] && ( exec 9< "$lockf" && flock -n 9 ); }; }; then
+    echo 'This boot started no AA DR collector (stock start, its lock free): nothing to freeze. Export logs now, before another boot.'
     exit 0
 fi
 # Fixture-only shortened deadlines make rejection tests fast; target always 15s.

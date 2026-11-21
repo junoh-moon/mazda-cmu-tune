@@ -1022,28 +1022,41 @@ class WithGuard(unittest.TestCase):
         r = self.i.install()
         self.assertIn('waa_stop=', r.stdout)                 # the accepted update stops it
 
-    def test_an_interrupted_update_can_be_saved_and_repaired_keeping_the_setting(self):
-        """S2 (codex-b 3): an update cut off after it withdrew the product
-        policy (guard/persist gone, pending written) with wireless on. The
-        next start is stock: the guard declines, no collector starts, so SAVE
-        LOGS (finish + export) completes instead of leaving a partial archive,
-        and the touch screen's repair (menu 4 with MX5DR_REPAIR=1, then menu 1)
-        keeps the setting; an explicit REMOVE still turns it off."""
+    def interrupted_update(self):
+        """An update cut off after it withdrew the product policy (guard/persist
+        gone, pending written) with wireless on, the collector running when
+        INSTALL was pressed: its PID file stays (round 9 B). The next start is
+        stock: the guard declines and starts no collector."""
         self.menu1()
         self.boot(1)
         self.assertEqual(self.script('waa_arm.sh').returncode, 0)
         self.assertEqual(self.select(2), self.i.candidate())
         (self.base / 'guard/persist').unlink()
         (self.base / 'pending').write_text('persistent install: baseline configs and autostart\n')
+        (self.base / 'logs/collector.lock').touch()
+        (self.base / 'logs/collector.pid').write_text('4281\n')
         self.boot(3)
         self.assertNotEqual(self.guard_call('select', '/jci/sm/sm.conf').returncode, 0)
-        usb = self.root / 'usb'
-        usb.mkdir()
+
+    def finish(self):
         env = dict(self.env, MX5DR_FIXTURE_FINISH_WAIT='0', MX5DR_FIXTURE_STOP_WAIT='0')
-        f = subprocess.run(['sh', str(self.bundle / 'finish_capture.sh')], env=env, capture_output=True, text=True)
+        return subprocess.run(['sh', str(self.bundle / 'finish_capture.sh')], env=env, capture_output=True, text=True)
+
+    def test_an_interrupted_update_can_be_saved_and_repaired_keeping_the_setting(self):
+        """S2 (codex-b 3) and round 9 B, H: in that stock start a free collector
+        lock decides, a leftover PID file does not veto: SAVE LOGS (finish +
+        export) completes, no partial archive, nothing signalled; the touch
+        screen's repair (menu 4, then menu 1, both with MX5DR_REPAIR=1) keeps
+        the setting; an explicit REMOVE still turns it off."""
+        self.interrupted_update()
+        f = self.finish()
         self.assertEqual(f.returncode, 0, f.stderr)
         self.assertIn('started no AA DR collector', f.stdout)
-        e = subprocess.run(['sh', str(self.bundle / 'export_logs.sh'), str(usb)], env=dict(env, MX5DR_FINISH_RC='0'),
+        self.assertEqual((self.base / 'logs/collector.pid').read_text(), '4281\n')   # never signalled or removed
+        usb = self.root / 'usb'
+        usb.mkdir()
+        e = subprocess.run(['sh', str(self.bundle / 'export_logs.sh'), str(usb)],
+                           env=dict(self.env, MX5DR_FIXTURE_STOP_WAIT='0', MX5DR_FINISH_RC='0'),
                            capture_output=True, text=True)
         self.assertEqual(e.returncode, 0, e.stdout + e.stderr)
         self.assertEqual((len(list(usb.glob('*.tar.partial'))), len(list(usb.glob('*.tar')))), (0, 1))
@@ -1051,21 +1064,69 @@ class WithGuard(unittest.TestCase):
                            capture_output=True, text=True, stdin=subprocess.DEVNULL)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertTrue((self.base / 'guard/waa-on').exists())
-        self.menu1()
+        with patch.dict(os.environ, {'MX5DR_REPAIR': '1'}):
+            self.menu1()                                  # the repair's menu 1
         self.assertTrue((self.base / 'guard/waa-on').exists())
         r = self.script('uninstall.sh')                       # REMOVE
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertFalse((self.base / 'guard/waa-on').exists())
+
+    def test_a_live_or_unclear_collector_keeps_the_freeze_wait(self):
+        """Round 9 B (codex-b probe_mutation: the S2 case alone passed with the
+        lock check deleted): the same stock start with the collector's lock
+        held (a live writer), or a PID marker that is not a regular file, gets
+        the normal wait: no early answer."""
+        import fcntl
+        self.interrupted_update()
+        with open(self.base / 'logs/collector.lock', 'a+') as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            f = self.finish()
+            fcntl.flock(lock, fcntl.LOCK_UN)
+        self.assertNotEqual(f.returncode, 0)
+        self.assertIn('Freeze not confirmed', f.stderr)
+        pid = self.base / 'logs/collector.pid'
+        pid.unlink()
+        pid.symlink_to(self.base / 'logs/collector.lock')
+        f = self.finish()
+        self.assertNotEqual(f.returncode, 0)
+        self.assertNotIn('started no AA DR collector', f.stdout)
+        pid.unlink()
+        self.assertEqual(self.finish().returncode, 0)       # free lock, no marker: complete
 
     def test_a_selected_start_still_needs_the_collector_freeze(self):
         """S2 limit: in a start the guard selected, finish_capture still waits
         for the collector's acknowledgement (here: none, so it fails)."""
         self.menu1()
         self.select(1)
-        env = dict(self.env, MX5DR_FIXTURE_FINISH_WAIT='0', MX5DR_FIXTURE_STOP_WAIT='0')
-        f = subprocess.run(['sh', str(self.bundle / 'finish_capture.sh')], env=env, capture_output=True, text=True)
+        f = self.finish()
         self.assertNotEqual(f.returncode, 0)
         self.assertIn('Freeze not confirmed', f.stderr)
+
+    def test_a_setting_left_by_an_earlier_installation_starts_off(self):
+        """Round 9 H (opus-a S4, codex-a, codex-b 4): a v1.6.x stick's REMOVE
+        sends waa-cancel, which leaves guard/waa-on (modelled here by its
+        residue: installed.txt gone, the setting there). A fresh INSTALL of this
+        version removes it: wireless starts off, no TURN ON was given to it."""
+        self.menu1()
+        self.boot(1)
+        self.assertEqual(self.script('waa_arm.sh').returncode, 0)
+        (self.base / 'installed.txt').unlink()           # what that REMOVE leaves
+        r = self.i.install()
+        self.assertIn('The wireless AA setting of an earlier installation was removed: it starts off.', r.stdout)
+        self.assertFalse((self.base / 'guard/waa-on').exists())
+
+    def test_an_install_over_a_one_start_guard_drops_the_setting(self):
+        """Round 9 H: a v1.6.x guard never reads guard/waa-on; an INSTALL over
+        it (an update from that version) removes one left there."""
+        self.menu1()
+        self.boot(1)
+        self.assertEqual(self.script('waa_arm.sh').returncode, 0)
+        old, log = self.old_generation_guard()
+        with patch.dict(os.environ, {'MX5DR_FIXTURE_GUARD': str(old)}):
+            r = self.i.fx.run_script('install.sh', '--mode=BETA')
+        self.assertIn('The wireless AA setting of an earlier installation was removed: it starts off.', r.stdout)
+        self.assertFalse((self.base / 'guard/waa-on').exists())
+        self.assertIn('waa-cancel', log.read_text())
 
     def test_unknown_boot_identity_refuses_replacement(self):
         """codex16 item 3: a positive receipt with an unreadable kernel boot id

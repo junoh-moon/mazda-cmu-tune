@@ -45,9 +45,9 @@ SHELL_BIN=$STOCK_SHELL
 wreset; waa_stick; prepared; touch_run 1 0
 check 'stock: first screen with WIRELESS AA, the off screen with TURN ON' 'screen 2 | grep -q "Wireless Android Auto is off." && grep -q "^--3-button-dialog|BACK|REFRESH|TURN ON|0$" "$F/dpress"'
 wreset; waa_stick; prepared; touch_run 1 2 1 0 0
-check 'stock: TURN ON, confirm, read back, LATER: one run, on for the next start' '[ "$(wcalls)" = "arm|" ] && seen "Restart now to use it?" && flat | grep -q "TURN OFF cancels it."'
+check 'stock: TURN ON, confirm, read back, LATER: one run, on (every start until TURN OFF)' '[ "$(wcalls)" = "arm|" ] && seen "Restart now to use it?" && flat | grep -q "Wireless Android Auto is on. It starts with the next start." && grep -q "^--3-button-dialog|BACK|REFRESH|TURN OFF|" "$F/dpress"'
 touch_run 1 2 0 0
-check 'stock: TURN OFF turns it off' '[ "$(wcalls)" = "arm|--cancel|" ] && seen "The next start is normal."'
+check 'stock: TURN OFF turns it off' '[ "$(wcalls)" = "arm|--cancel|" ] && flat | grep -q "Wireless Android Auto is off. Every start is as before."'
 check 'stock: LEFT always safe, wireless buttons always in the same places' '[ ! -s "$F/hitbad" ]'
 echo "$pass passed, $failn failed"
 [ "$failn" = 0 ]

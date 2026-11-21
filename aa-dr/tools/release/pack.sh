@@ -11,6 +11,10 @@ toolchain_env; qemu_env
 cd "$SRC" || exit 1
 out=$WORK/evidence/packaging-tests.txt
 wait_load
+# A build with the wireless AA payload: its tests run the candidate ARM daemon and checksum
+# helper of the build stage (as arm.sh passes them); without the folder they would skip, and
+# a skip is not a pass here.
+if [ -d "$WORK/arm/waa" ]; then MX5DR_ARM_BUILD=$WORK/arm; export MX5DR_ARM_BUILD; fi
 MX5DR_STOCK_ROOT=$MX5DR_STOCK_ROOT MX5DR_RELEASE_BUNDLE=$WORK/unpacked MX5DR_TEST_BUILD=$SRC/build \
     nice -n "$REL_NICE" python3 -m unittest discover -s tests/packaging -v > "$out" 2>&1
 e=$?; echo "EXIT=$e" >> "$out"

@@ -160,7 +160,7 @@ int ap_log_fd(void)
 /* The rows up to here reach flash now. A start that dies with the radio and
    leaves no stock reset report (the case the guard's short-start pause exists
    for) has nothing else to say how far it came: the log is otherwise synced
-   once a minute. Twice an AP start, before any session. */
+   only by the minute samples of a session. Best effort, twice an AP start. */
 void ap_log_sync(void)
 {
     int log = open("daemon.log", O_WRONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);

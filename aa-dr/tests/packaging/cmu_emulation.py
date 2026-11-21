@@ -950,11 +950,16 @@ def main():
             else:
                 ack.unlink(missing_ok=True)
             before = set(usb.glob('mx5dr-logs-*.tar'))
-            run("printf '3\\n' | sh /tmp/mnt/sda1/trial", ok=False)
+            # This boot is not the guard's and started no collector: with the collector's
+            # lock free the finish has nothing to freeze and the save is complete (wireless
+            # round 8 S2; it used to wait for an acknowledgement that could not come).
+            # Nothing is deleted: no freeze of THIS boot is acknowledged, old or missing.
+            run("printf '3\\n' | sh /tmp/mnt/sda1/trial")
             report = (usb / 'trial-result.txt').read_text()
             for expected in ('status_scope=current_boot', 'finish_scope=current_boot',
                              'export_scope=all_retained_boots', 'status_exit=1',
-                             'finish_exit=1', 'export_exit=0',
+                             'This boot started no AA DR collector',
+                             'finish_exit=0', 'export_exit=0', 'nothing deleted', 'prune_exit=1',
                              'runtime_current_boot=unavailable',
                              'retained_runtime_last_boot=previous_boot boot_id=' + current_boot,
                              'position_records=1 motion_batches=1',
@@ -971,7 +976,8 @@ def main():
                     (root / 'usr/bin/autostart').read_bytes() == startup and
                     not (base / 'guard/arm').exists(), 'Retrieval changed raw files or startup state')
             print('PASS: rebooted single-port menu3 raw export with ' +
-                  ('old acknowledgement rejected' if old_ack else 'missing acknowledgement unconfirmed'), flush=True)
+                  ('old acknowledgement rejected' if old_ack else 'missing acknowledgement') +
+                  ': complete, nothing deleted', flush=True)
         # Restore the authored boot for the pre-existing same-boot rearm test.
         put(root, '/proc/sys/kernel/random/boot_id', current_boot + '\n')
         put(root, '/proc/uptime', '100.00 0.00\n')

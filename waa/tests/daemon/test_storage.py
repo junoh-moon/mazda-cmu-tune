@@ -835,21 +835,91 @@ class Storage(unittest.TestCase):
         self.assertEqual(old.read_bytes(), b"a" * 32768)
         self.assertTrue(active.read_bytes().startswith(b"b" * 32768))
         self.assertGreater(active.stat().st_size, 1280 * 1024)
-        self.assertNotIn(b"log_capacity_reached", active.read_bytes())
+        # The legacy share was spent before anything was dropped.
+        self.assertNotIn(b"log_rotated_unexported", active.read_bytes())
         self.assertLessEqual(active.stat().st_size + old.stat().st_size, 2560 * 1024)
 
     def test_reclaimed_legacy_segment_keeps_the_combined_cap(self):
         # codex-b #6: a legacy 32 KiB sealed log let the active one grow to
         # ~2.47 MiB; a verified export reclaims the small segment, the large
-        # log rotates into the sealed slot and the next one must take the rest.
+        # log rotates into the sealed slot and the next one takes the rest of
+        # the cap. When that rest is full the large sealed log is the oldest
+        # segment and goes, named by the marker row (fable-b F6).
         old, active = self.root / "daemon.log.1", self.root / "daemon.log"
         active.write_bytes(b"b" * 2588299)
         self.run_fixture("burst")
-        self.assertEqual(old.stat().st_size, 2588299)
+        self.assertLessEqual(old.stat().st_size, 2560 * 1024 - 2588299)
+        self.assertNotIn(b"bbbb", old.read_bytes() + active.read_bytes())
         self.assertLessEqual(active.stat().st_size + old.stat().st_size, 2560 * 1024)
-        self.assertEqual(active.read_bytes().count(b"log_capacity_reached"), 1)
+        self.assertEqual(active.read_bytes().count(b" log_rotated_unexported bytes=2588299\n"), 1)
+        self.assertNotIn(b"log_capacity_reached", active.read_bytes())
 
-    def test_ten_hours_and_saturation_preserve_unexported_logs(self):
+    # fable-b F6: the feature stays on for every start for months; a full log
+    # drops its oldest segment and keeps the newest rows within the same cap.
+    SEG = 1280 * 1024
+
+    def full_logs(self):
+        """Both segments at capacity: daemon.log one row from its rotation."""
+        old, active = self.root / "daemon.log.1", self.root / "daemon.log"
+        old.write_bytes(b"1000 oldest_row\n" * (self.SEG // 16))
+        active.write_bytes(b"2000 middle_row\n" * (self.SEG // 16 - 8))
+        return old, active, active.read_bytes()
+
+    def test_full_log_drops_the_oldest_segment_and_keeps_logging(self):
+        old, active, middle = self.full_logs()
+        self.run_fixture("row", "newest_row_1")
+        self.assertEqual(old.read_bytes(), middle)
+        self.assertEqual([r.split(" ", 1)[1] for r in active.read_text().splitlines()],
+                         [f"log_rotated_unexported bytes={self.SEG}", "newest_row_1"])
+        self.assertNotIn(b"oldest_row", old.read_bytes() + active.read_bytes())
+        # A flood across starts keeps rotating; flash never holds more than the cap.
+        for _ in range(4):
+            self.run_fixture("burst")
+            self.assertLessEqual(active.stat().st_size, self.SEG)
+            self.assertLessEqual(old.stat().st_size + active.stat().st_size, 2 * self.SEG)
+        self.run_fixture("row", "newest_row_2")
+        text = old.read_bytes() + active.read_bytes()
+        self.assertTrue(active.read_text().endswith(" newest_row_2\n"))
+        self.assertNotIn(b"middle_row", text)
+        self.assertIn(f" log_rotated_unexported bytes={self.SEG - 128}\n".encode(), active.read_bytes())
+        self.assertNotIn(b"log_capacity_reached", text)
+
+    def test_exported_closed_segment_is_released_and_rotates_without_a_marker(self):
+        old, active, middle = self.full_logs()
+        (self.root / "export.verified").write_text(
+            "mx5dr-wireless-export-v1\nmx5dr-logs-test.tar\n" + "a" * 64 + "\n"
+            + hashlib.sha256(old.read_bytes()).hexdigest() + "  daemon.log.1\n")
+        self.run_fixture("reclaim")
+        self.assertFalse(old.exists())
+        self.run_fixture("row", "after_export")
+        self.assertEqual(old.read_bytes(), middle)
+        self.assertEqual(active.read_text().split(" ", 1)[1], "after_export\n")
+
+    def test_a_kill_during_the_rotation_leaves_a_usable_log(self):
+        # One rename replaces the oldest segment: a kill at any step leaves
+        # either the old pair or the new pair, never no log and never more
+        # than the cap. A kill after the rename but before the marker row
+        # loses only that row (daemon.log then starts with the next row).
+        for cut in ("before-rename", "after-rename", "before-dir-sync", "after-dir-sync", "partial"):
+            with self.subTest(cut=cut):
+                for p in self.root.glob("daemon.log*"):
+                    p.unlink()
+                old, active, middle = self.full_logs()
+                oldest = old.read_bytes()
+                self.run_fixture("row", "killed_row", cut)
+                self.assertIn(old.read_bytes(), (oldest, middle))
+                if old.read_bytes() == oldest:
+                    self.assertEqual(active.read_bytes(), middle)
+                size = old.stat().st_size + (active.stat().st_size if active.exists() else 0)
+                self.assertLessEqual(size, 2 * self.SEG)
+                self.run_fixture("row", "next_row")
+                self.assertEqual(old.read_bytes(), middle)
+                self.assertTrue(active.read_text().endswith(" next_row\n"))
+                self.assertLessEqual(old.stat().st_size + active.stat().st_size, 2 * self.SEG)
+                if cut == "before-rename":
+                    self.assertIn(f" log_rotated_unexported bytes={self.SEG}\n", active.read_text())
+
+    def test_ten_hours_then_saturation_keeps_the_newest_rows(self):
         proc = self.root / "proc"
         (proc / "net").mkdir(parents=True)
         (proc / "loadavg").write_text("1.20 1.30 1.40\n")
@@ -884,13 +954,15 @@ class Storage(unittest.TestCase):
         for row in history.splitlines(keepends=True):
             costs[row.split()[1].decode()] += len(row)
         print("simulated 10h bytes by row", sorted(costs.items()), "total", len(history), flush=True)
-        digest = hashlib.sha256(closed.read_bytes()).digest()
+        # Saturation drops the ten-hour session's oldest segment, not new rows.
         for _ in range(5):
             self.run_fixture("burst")
         self.assertIn(b"log_rate_limited", current.read_bytes())
-        self.assertEqual(digest, hashlib.sha256(closed.read_bytes()).digest())
+        self.assertNotIn(b"first_session_row", closed.read_bytes() + current.read_bytes())
+        self.assertIn(b" log_rotated_unexported bytes=", closed.read_bytes() + current.read_bytes())
         self.assertLessEqual(current.stat().st_size, 1280 * 1024)
-        self.assertEqual(current.read_bytes().count(b"log_capacity_reached"), 1)
+        self.assertLessEqual(current.stat().st_size + closed.stat().st_size, 2560 * 1024)
+        self.assertNotIn(b"log_capacity_reached", current.read_bytes())
 
 
 if __name__ == "__main__":

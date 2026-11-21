@@ -141,6 +141,10 @@ int main(int argc, char **argv)
         return 0;
     }
     cut = getenv("CUT");
+    if (!strcmp(argv[1], "row")) { /* one admitted row, killable at CUT */
+        note("%s", argv[2]);
+        return 0;
+    }
     if (!strcmp(argv[1], "rotate"))
         return snapshot_start(argv[2]) != 0;
     /* "first:EVENT": the caller's decision that this is a charged or

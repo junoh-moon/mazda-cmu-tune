@@ -38,8 +38,8 @@ int read_text(const char *path, char *buf, size_t cap)
     return (int)n;
 }
 
-/* A closed segment belongs to the exporter. At capacity keep the evidence
-   and reserve room for one explanation of why logging stopped. */
+/* Two segments bound the log on flash. At capacity the oldest goes, so the
+   newest rows always stay; a verified export may release it earlier. */
 enum { LOG_SEGMENT = 1280 * 1024, BURST_BYTES = 6144, BYTES_PER_SEC = 48 };
 
 /* Millibytes preserve fractional credit on closely spaced events. Keep
@@ -79,9 +79,9 @@ static void append_log(const char *line)
         close(dir);
         return;
     }
-    const char full[] = "log_capacity_reached verified_export_required=1\n";
+    char dropped[80] = "";
     size_t len = strlen(line);
-    const off_t reserve = 384 + sizeof full;
+    const off_t reserve = 384;
     if (!lstat("daemon.log", &st)) {
         struct stat old;
         int exists = lstat("daemon.log.1", &old);
@@ -98,23 +98,23 @@ static void append_log(const char *line)
             if (!exists && S_ISREG(old.st_mode) &&
                 (old.st_size <= 32768 || old.st_size > LOG_SEGMENT))
                 cap = 2 * LOG_SEGMENT - old.st_size;
+            /* Both full: the oldest segment goes (fable-b F6). One rename
+               replaces it, so a power cut leaves the old pair or the new
+               one, never no log and never more than the cap; only the
+               marker row after it can be lost. */
             if (st.st_size > cap - reserve) {
-                int fd = open("daemon.log", O_RDWR | O_APPEND | O_NOFOLLOW | O_CLOEXEC);
-                if (fd >= 0) {
-                    char tail[sizeof full - 1];
-                    if (st.st_size <= cap - (off_t)sizeof tail &&
-                        (pread(fd, tail, sizeof tail, st.st_size - sizeof tail) != sizeof tail ||
-                         memcmp(tail, full, sizeof tail)) &&
-                        write(fd, full, sizeof tail) != sizeof tail)
-                        perror("daemon.log capacity row");
-                    close(fd);
-                }
-                goto done;
+                if (rename("daemon.log", "daemon.log.1") || fsync(dir))
+                    goto done;
+                snprintf(dropped, sizeof dropped, "%lld log_rotated_unexported bytes=%lld\n",
+                         (long long)wpp_now_ms(), exists ? -1LL : (long long)old.st_size);
             }
         }
     }
     int fd = open("daemon.log", O_CREAT | O_WRONLY | O_APPEND | O_CLOEXEC | O_NOFOLLOW, 0600);
     if (fd >= 0) {
+        size_t mark = strlen(dropped);
+        if (mark && write(fd, dropped, mark) != (ssize_t)mark)
+            perror("daemon.log rotation row");
         if (write(fd, line, len) != (ssize_t)len)
             perror("daemon.log");
         close(fd);

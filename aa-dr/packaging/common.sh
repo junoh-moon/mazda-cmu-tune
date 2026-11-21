@@ -586,7 +586,8 @@ remove_bt_config() {
 # from a complete bundle folder waa/ whose payload.sha256 lists exactly these
 # four files in this order (byte caps as in the guard). Nothing here ever
 # fails or changes the aa-dr installation; WAA_REASON says why not prepared.
-# The guard selects the candidate only after a separate waa-arm (waa_arm.sh).
+# The guard selects the candidate only while the owner has turned wireless on
+# (guard/waa-on, waa_arm.sh); then on every later boot until it is turned off.
 WAA_FILES='libwaa-jciaapa.so:2097152 waa-daemon:2097152 ap/ap.sh:262144 ap/lib.sh:262144'
 WAA_REASON=''
 waa_bundle_ok() {
@@ -644,6 +645,12 @@ stage_waa() {
     hash "$waa_xml_new" > "$BASE/waa/BdsConfiguration.xml.sha256.new.$$" || return 1
     chmod 0600 "$waa_xml_new" "$BASE/waa/BdsConfiguration.xml.sha256.new.$$" || return 1
     if [ -z "$ROOT" ]; then chown 0 "$waa_xml_new" "$BASE/waa/BdsConfiguration.xml.sha256.new.$$" || return 1; fi
+    stage_waa_candidate "$1"
+}
+# The NORMAL-only candidate (guard/normal.waa.trial.new.$$) of the normal
+# template $1 (menu 1, and rebaseline for its new template: the owner's
+# setting outlives both). Returns 1 with WAA_REASON.
+stage_waa_candidate() {
     WAA_REASON=candidate_failed
     waa_canonical=$BASE/guard/waa-canonical.new.$$
     waa_preload=$BASE/guard/waa-preload.new.$$
@@ -675,7 +682,7 @@ stage_waa() {
     chmod 0600 "$waa_cand" || return 1
 }
 # Publishes what stage_waa staged; the candidate last (its presence is what
-# a later waa-arm checks). Returns 1 on failure.
+# a later TURN ON checks). Returns 1 on failure.
 publish_waa() {
     for waa_name in libwaa-jciaapa.so waa-daemon ap/ap.sh ap/lib.sh payload.sha256 \
         BdsConfiguration.xml BdsConfiguration.xml.sha256; do
@@ -755,7 +762,7 @@ waa_guard_exec() {
 waa_guard_kind() {
     waa_guard=$BASE/guard/mx5dr-guard
     if [ -n "$ROOT" ]; then waa_guard=${MX5DR_FIXTURE_GUARD:-}; fi
-    waa_kind=none
+    waa_kind=none; waa_persistent=no
     if [ -z "$waa_guard" ] || { [ ! -e "$waa_guard" ] && [ ! -L "$waa_guard" ]; }; then waa_guard=''; return 0; fi
     waa_kind=unknown
     [ -f "$waa_guard" ] && [ ! -L "$waa_guard" ] || return 0
@@ -765,6 +772,10 @@ waa_guard_kind() {
     cat "$waa_guard" > /dev/null 2>&1 || return 0
     if grep -q 'waa_cancel=' "$waa_guard" 2>/dev/null; then waa_capable=yes
     elif [ "$?" = 1 ]; then waa_capable=no
+    else return 0; fi
+    # A guard that keeps the owner's setting (guard/waa-on) answers waa_on=.
+    if grep -q 'waa_on=' "$waa_guard" 2>/dev/null; then waa_persistent=yes
+    elif [ "$?" = 1 ]; then waa_persistent=no
     else return 0; fi
     # A readable regular guard file nobody can execute (mode lost) cannot
     # select or hold the guard lock: the menus withdraw beside it, menu 1
@@ -786,11 +797,37 @@ waa_disarm() {
         esac
         return 1
     fi
-    [ -e "$BASE/guard/waa-arm" ] || [ -L "$BASE/guard/waa-arm" ] || return 0
-    rm -f "$BASE/guard/waa-arm" 2>/dev/null || rmdir "$BASE/guard/waa-arm" 2>/dev/null || :
+    waa_on_files=no
+    for waa_name in waa-arm waa-on; do
+        [ -e "$BASE/guard/$waa_name" ] || [ -L "$BASE/guard/$waa_name" ] || continue
+        waa_on_files=yes
+        rm -f "$BASE/guard/$waa_name" 2>/dev/null || rmdir "$BASE/guard/$waa_name" 2>/dev/null || :
+    done
+    [ "$waa_on_files" = yes ] || return 0
     sync
-    [ ! -e "$BASE/guard/waa-arm" ] && [ ! -L "$BASE/guard/waa-arm" ] || return 1
+    for waa_name in waa-arm waa-on; do
+        [ ! -e "$BASE/guard/$waa_name" ] && [ ! -L "$BASE/guard/$waa_name" ] || return 1
+    done
     echo 'Wireless AA authorization revoked.'
+}
+# Menu 1 (an update) and rebaseline keep the owner's wireless setting when the
+# installed guard has one (owner decision 2026-11-21: on until turned off).
+# With an older guard (one-boot authorizations) they withdraw a pending one
+# as before: after that update wireless starts OFF (one TURN ON). Returns 1
+# when it may still be pending.
+waa_update_disarm() {
+    if [ ! -d "$BASE/guard" ] || [ -L "$BASE/guard" ]; then return 0; fi
+    waa_guard_kind
+    if [ "$waa_kind" != current ] || [ "$waa_persistent" != yes ]; then waa_disarm || return 1; fi
+    # The one-boot files of earlier versions: a guard with the standing setting
+    # never reads them (wireless starts OFF after the update that brings it).
+    waa_legacy=no
+    for waa_name in waa-arm waa-consumed; do
+        [ -e "$BASE/guard/$waa_name" ] || [ -L "$BASE/guard/$waa_name" ] || continue
+        waa_legacy=yes
+        rm -f "$BASE/guard/$waa_name" 2>/dev/null || rmdir "$BASE/guard/$waa_name" 2>/dev/null || return 1
+    done
+    [ "$waa_legacy" = no ] || echo 'Wireless AA authorization revoked.'
 }
 # True when the current boot runs the wireless candidate (a positive
 # guard/waa-last of this kernel boot): its files stay until a verified new boot.

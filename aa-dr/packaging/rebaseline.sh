@@ -84,10 +84,11 @@ child() {
     reason runtime_disabled
     [ "$runtime_stop" = no ] || fail 'The runtime asked to stop; use menu 3, then menu 1'
     case "$verify" in
-        ok) # Registering also withdraws a pending wireless AA authorization,
-            # even when nothing else changes (through the guard, checked).
+        ok) # Nothing to register. The owner's wireless setting stays (owner
+            # decision 2026-11-21); with an older guard a pending one-boot
+            # authorization is withdrawn (through the guard, checked).
             reason waa_revoke
-            waa_disarm || fail 'Cannot revoke the pending wireless AA authorization'
+            waa_update_disarm || fail 'Cannot revoke the pending wireless AA authorization'
             final 0 result=done;;
         baseline_edited:*|binding_changed:*) ;;
         runtime_disabled_pending) reason runtime_disabled; fail 'The runtime asked to stop; use menu 3, then menu 1';;
@@ -95,17 +96,22 @@ child() {
         *) reason "guard_$(clean_code "${verify%%:*}")"; fail "Guard state $verify is not a configuration change; use menu 2";;
     esac
     # A changed register replaces the candidate and resets the attempt that a
-    # wireless boot's launcher still checks: not in that boot (or when that
-    # cannot be told). An unchanged register (above) only cancels.
+    # wireless boot's launcher still checks. With wireless on every boot is
+    # wireless: in such a boot it is stopped for the rest of the boot first
+    # (stop_waa.sh, as SAVE LOGS and menu 1); when that cannot be told, no.
     reason waa_active
     waa_ab=0
     waa_active_boot || waa_ab=$?
-    [ "$waa_ab" = 1 ] || fail 'Wireless AA runs in this boot (or that cannot be told); restart the CMU, then register again'
+    [ "$waa_ab" != 2 ] || fail 'Cannot tell whether wireless AA runs in this boot; restart the CMU, then register again'
     reason locked
     ALLOW_REMOUNT=1
     [ -z "$ROOT" ] || ALLOW_REMOUNT=0 # Fixtures never remount the host.
     mount_rw "$persist"
     lock
+    if [ "$waa_ab" = 0 ]; then
+        reason waa_active
+        waa_stop_capture --menu-locked || fail 'Wireless stop incomplete; nothing changed. Try again'
+    fi
     reason firmware
     verify_firmware
     reason baseline_has_token
@@ -183,18 +189,28 @@ child() {
     # enablement: the guard then declines (binding_changed) and the CMU starts
     # stock until this command or menu 1 succeeds. Fail closed throughout.
     stage publish
-    # Optional wireless AA: the candidate and a pending authorization are bound
-    # to the old normal template. Invalidate both (menu 1 prepares it again);
-    # the authorization goes first and durably (guard waa-cancel, checked).
-    waa_disarm || fail 'Cannot revoke the pending wireless AA authorization'
+    # Optional wireless AA: the candidate belongs to the old normal template.
+    # It is built again from the new one (the owner's setting, guard/waa-on,
+    # stays: owner decision 2026-11-21); if that fails it is removed and menu 1
+    # prepares it again. With an older guard a pending one-boot authorization
+    # is withdrawn first, durably (guard waa-cancel, checked).
+    waa_update_disarm || fail 'Cannot revoke the pending wireless AA authorization'
+    waa_rebuilt=no
     if [ -e "$BASE/guard/normal.waa.trial" ] || [ -L "$BASE/guard/normal.waa.trial" ]; then
-        remove_entry "$BASE/guard/normal.waa.trial" || fail 'Cannot invalidate the wireless AA candidate'
-        record_waa no rebaseline || fail 'Cannot record the wireless AA invalidation'
+        if stage_waa_candidate "$BASE/guard/normal.trial.new.$$"; then waa_rebuilt=yes
+        else rm -f "$BASE/guard/normal.waa.trial.new.$$" "$BASE/guard/waa-canonical.new.$$" "$BASE/guard/waa-preload.new.$$" \
+                 "$BASE/guard/waa-undo.new.$$" "$BASE/guard/waa-back.new.$$"
+            remove_entry "$BASE/guard/normal.waa.trial" || fail 'Cannot invalidate the wireless AA candidate'
+            record_waa no rebaseline || fail 'Cannot record the wireless AA invalidation'
+        fi
     fi
     for trial in normal wcp; do
         mv -f "$BASE/guard/$trial.trial.new.$$" "$BASE/guard/$trial.trial"
         mv -f "$BASE/guard/$trial.source.sha256.new.$$" "$BASE/guard/$trial.source.sha256"
     done
+    # The rebuilt candidate last, after the template it was made from.
+    [ "$waa_rebuilt" = no ] || mv -f "$BASE/guard/normal.waa.trial.new.$$" "$BASE/guard/normal.waa.trial" ||
+        fail 'Cannot publish the rebuilt wireless AA candidate'
     sync
     stage check
     guard_run check >/dev/null || fail 'Guard check failed after publishing the new templates'

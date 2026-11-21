@@ -337,13 +337,21 @@ class Install(unittest.TestCase):
         self.assertFalse((self.guard_dir / 'normal.waa.trial').exists())
 
     def test_menu1_revokes_a_pending_authorization(self):
+        """The one-boot files of 1.6.0 (waa-arm, waa-consumed) do not survive
+        an update: the car starts OFF (lead's decision 3, 2026-11-21). The
+        owner's standing setting does survive it."""
         add_payload(self.bundle)
         self.i.install()
         for guard in (True, False):      # the guard's waa-cancel, or unlink + sync without one
             (self.guard_dir / 'waa-arm').write_text('pending\n')
+            (self.guard_dir / 'waa-consumed').write_text('used\n')
             r = self.i.install(guard=guard)
             self.assertIn('Wireless AA authorization revoked.', r.stdout)
             self.assertFalse((self.guard_dir / 'waa-arm').exists())
+            self.assertFalse((self.guard_dir / 'waa-consumed').exists())
+        (self.guard_dir / 'waa-on').write_text('mx5dr-waa-on-v1\nboot_id=30000001-1234-4234-8234-0123456789ab\n')
+        self.i.install()
+        self.assertTrue((self.guard_dir / 'waa-on').exists())
 
     def test_uninstall_revokes_and_keeps_what_a_live_boot_may_use(self):
         add_payload(self.bundle)
@@ -698,8 +706,9 @@ class WithGuard(unittest.TestCase):
 
     def test_menus_never_bypass_a_busy_current_guard(self):
         """M2: a current guard that holds its lock (a selection deciding) makes
-        the menu's revocation unresolved: menu 1 and menu 4 stop, the request
-        and everything else stay; a legacy guard (no waa-cancel) falls back."""
+        menu 4's turn-off unresolved: it stops, the setting and everything else
+        stay; menu 1 keeps the setting and needs no guard lock for it; a legacy
+        guard (no waa-cancel) falls back."""
         import fcntl
         self.menu1()
         self.boot(1)
@@ -708,15 +717,14 @@ class WithGuard(unittest.TestCase):
         fcntl.flock(lock, fcntl.LOCK_EX)
         try:
             with patch.dict(os.environ, {'MX5DR_FIXTURE_GUARD': str(self.guard)}):
-                r = self.i.fx.run_script('install.sh', '--mode=BETA', ok=False)
-                self.assertIn('Cannot revoke the pending wireless AA authorization', r.stderr)
+                # Menu 1 keeps the setting: it never needs the guard's lock for it.
+                self.i.fx.run_script('install.sh', '--mode=BETA')
+                # Menu 4 turns it off through the guard: unresolved, it stops.
                 r = self.i.fx.run_script('uninstall.sh', ok=False)
-                # Menu 4's stop fence needs the same guard cancel: deferred.
-                self.assertIn('Wireless stop incomplete: removal deferred', r.stderr)
+                self.assertIn('Cannot revoke the pending wireless AA authorization', r.stderr)
         finally:
             lock.close()
         self.assertTrue((self.base / 'guard/waa-on').exists())
-        self.assertTrue((self.base / 'guard/persist').exists())
         # A legacy guard implies an install without the private sibling (no stop fence).
         shutil.rmtree(self.root / 'data_persist/waa')
         legacy = Path(self.root.parent) / 'legacy-guard'
@@ -727,27 +735,39 @@ class WithGuard(unittest.TestCase):
         self.assertIn('Wireless AA authorization revoked.', r.stdout)
         self.assertFalse((self.base / 'guard/waa-on').exists())
 
-    def test_menu1_revokes_before_any_early_exit_and_refuses_an_active_boot(self):
+    def test_menu1_keeps_the_setting_and_updates_in_a_wireless_boot(self):
+        """Owner decision 2026-11-21: an update (menu 1) never turns wireless off.
+        With wireless on every boot is wireless, so menu 1 in a wireless boot
+        stops it for the rest of that boot first (stop_waa.sh, as SAVE LOGS and
+        menu 4) and then installs; the update's own boot is normal (probation),
+        the one after it is wireless again without a new TURN ON."""
         self.menu1()
         self.boot(1)
-        self.assertEqual(self.script('waa_arm.sh').returncode, 0)
+        self.assertEqual(self.outcome(self.script('waa_arm.sh')), (0, 'waa_arm_result=armed'))
         (self.bundle / 'bundle-default-mode').write_text('BROKEN\n')
         with patch.dict(os.environ, {'MX5DR_FIXTURE_GUARD': str(self.guard)}):
             r = self.i.fx.run_script('install.sh', ok=False)
         self.assertIn('Invalid bundle default mode', r.stderr)
-        self.assertFalse((self.base / 'guard/waa-on').exists())
+        self.assertTrue((self.base / 'guard/waa-on').exists())
         (self.bundle / 'bundle-default-mode').unlink()
-        # A boot that runs the wireless candidate: no menu 1 (its files stay).
-        self.assertEqual(self.script('waa_arm.sh', '--new').returncode, 0)
-        self.assertEqual(self.select(2), self.i.candidate())
-        shutil.rmtree(self.bundle / 'waa')                  # a base-only bundle
-        r = self.i.install(ok=False)
-        self.assertIn('Wireless AA runs in this boot', r.stderr)
-        for p in ('waa/BdsConfiguration.xml', 'waa/waa-daemon', 'guard/normal.waa.trial'):
-            self.assertTrue((self.base / p).exists(), p)
-        self.boot(3)                                        # a new boot: allowed again
-        self.i.install()
-        self.assertFalse((self.base / 'waa').exists())
+        self.assertEqual(self.select(2), self.i.candidate())    # boot 2: wireless
+        r = self.i.install()                                    # menu 1 in it: allowed
+        self.assertIn('waa_stop=', r.stdout)
+        self.assertTrue((self.root / 'data_persist/waa/daemon.stop').exists())
+        self.assertTrue((self.base / 'guard/waa-on').exists())
+        self.assertEqual(self.guard_call('enable').returncode, 0)
+        canonical = (self.base / 'guard/normal.trial').read_text().replace(imu.ARG, '')
+        self.boot(3)
+        r = self.guard_call('select', '/jci/sm/sm.conf')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(Path(r.stdout.strip()).read_text(), canonical)   # the update's probation boot
+        proc = self.root / 'proc/266'
+        proc.mkdir(parents=True, exist_ok=True)
+        (proc / 'cmdline').write_bytes(b'\0'.join([b'/jci/sm/sm', b'-f', r.stdout.strip()[len(str(self.root)):].encode()]) + b'\0')
+        self.assertEqual(self.guard_call('confirm').returncode, 0)
+        shutil.rmtree(proc)
+        self.assertEqual(self.select(4), self.i.candidate())    # wireless again, by itself
+        self.assertFalse(os.path.lexists(self.root / 'data_persist/waa/daemon.stop'))
 
     def test_unknown_guard_capability_is_unresolved(self):
         """codex16 item 2: a guard whose bytes cannot be read is not 'legacy':
@@ -947,22 +967,26 @@ class WithGuard(unittest.TestCase):
         receipt.write_text(good)
         self.assertEqual(register(), 'result=done')
 
-    def test_changed_rebaseline_waits_for_a_new_boot(self):
+    def test_changed_rebaseline_in_a_wireless_boot_stops_it_first(self):
+        """With wireless on every boot is wireless: a changed register in such a
+        boot stops it for the rest of the boot (stop_waa.sh) and goes on; when
+        the boot cannot be told it refuses with nothing changed."""
         self.wireless_boot()
         tools = self.base / 'tools/rebaseline.sh'
         run = lambda: subprocess.run(['sh', str(tools)], env=self.env, capture_output=True, text=True,
                                      stdin=subprocess.DEVNULL)
-        self.assertEqual(run().stdout.splitlines()[-1], 'result=done')          # unchanged: only cancels
+        self.assertEqual(run().stdout.splitlines()[-1], 'result=done')          # unchanged
         self.i.fx.sm.write_text(self.i.fx.sm.read_text() + '<!-- other tool -->\n')
-        r = run()
-        self.assertEqual(r.stdout.splitlines()[-1], 'result=precheck_failed:waa_active', r.stdout + r.stderr)
-        self.assertTrue((self.base / 'guard/normal.waa.trial').exists())
+        boot = (self.root / 'proc/sys/kernel/random/boot_id').read_text()
         attempt = (self.base / 'guard/persist-state').read_text()
         (self.root / 'proc/sys/kernel/random/boot_id').write_text('garbage\n')
         self.assertEqual(run().stdout.splitlines()[-1], 'result=precheck_failed:waa_active')
         self.assertEqual((self.base / 'guard/persist-state').read_text(), attempt)
-        self.boot(3)
-        self.assertEqual(run().stdout.splitlines()[-1], 'result=done')
+        (self.root / 'proc/sys/kernel/random/boot_id').write_text(boot)
+        r = run()
+        self.assertEqual(r.stdout.splitlines()[-1], 'result=done', r.stdout + r.stderr)
+        self.assertTrue((self.root / 'data_persist/waa/daemon.stop').exists())
+        self.assertIn('<!-- other tool -->', self.i.candidate())
 
     def test_bds_argv_is_matched_exactly(self):
         self.menu1()
@@ -990,62 +1014,59 @@ class WithGuard(unittest.TestCase):
         self.assertFalse((self.base / 'guard/waa-on').exists())
         self.assertIn('waa_state=waa_disabled', self.waa_line())
 
-    def test_rebaseline_invalidates_and_menu1_prepares_again(self):
+    def test_rebaseline_keeps_the_setting_and_rebuilds_the_candidate(self):
+        """Owner decision 2026-11-21: a rebaseline (another tool edited sm.conf;
+        the owner registers it) never turns wireless off. The candidate is
+        built again from the new template; the probation boot that follows is
+        normal, the next one wireless with the other tool's edit."""
         self.menu1()
         self.boot(1)
-        self.assertEqual(self.script('waa_arm.sh').returncode, 0)
+        self.assertEqual(self.outcome(self.script('waa_arm.sh')), (0, 'waa_arm_result=armed'))
         tools = self.base / 'tools/rebaseline.sh'
-        # Nothing changed: registering still withdraws the authorization
-        # (--check stays read-only); the candidate stays valid.
         r = subprocess.run(['sh', str(tools), '--check'], env=self.env, capture_output=True, text=True, stdin=subprocess.DEVNULL)
         self.assertEqual(r.stdout.splitlines()[-1], 'result=match', r.stdout + r.stderr)
-        self.assertTrue((self.base / 'guard/waa-on').exists())
+        before = self.i.candidate()
         r = subprocess.run(['sh', str(tools)], env=self.env, capture_output=True, text=True, stdin=subprocess.DEVNULL)
         self.assertEqual(r.stdout.splitlines()[-1], 'result=done', r.stdout + r.stderr)
-        self.assertFalse((self.base / 'guard/waa-on').exists())
-        self.assertTrue((self.base / 'guard/normal.waa.trial').exists())
-        self.assertEqual(self.script('waa_arm.sh').returncode, 0)
-        # Another tool edits sm.conf: re-registered, the authorization and the
-        # candidate (built from the old template) are gone.
+        self.assertTrue((self.base / 'guard/waa-on').exists())
+        self.assertEqual(self.i.candidate(), before)               # nothing changed: the same bytes
         sm = self.i.fx.sm
         sm.write_text(sm.read_text() + '<!-- other tool -->\n')
         r = subprocess.run(['sh', str(tools)], env=self.env, capture_output=True, text=True, stdin=subprocess.DEVNULL)
         self.assertEqual(r.stdout.splitlines()[-1], 'result=done', r.stdout + r.stderr)
-        self.assertFalse((self.base / 'guard/waa-on').exists())
-        self.assertFalse((self.base / 'guard/normal.waa.trial').exists())
-        self.assertEqual(self.i.prepare_record(), 'mx5dr-waa-prepare-v1\nprepared=no\nreason=rebaseline\n')
-        self.assertIn('waa_prepared=no waa_reason=rebaseline waa_inputs=absent', self.waa_line())
-        self.assertNotIn(WAA_TOKEN, self.select(2))
-        self.assertEqual(self.outcome(self.script('waa_arm.sh')), (1, 'waa_arm_result=off reason=candidate_unreadable'))
-        self.menu1()
-        self.boot(3)
-        self.assertEqual(self.script('waa_arm.sh').returncode, 0)
-        self.assertEqual(self.select(4), self.i.candidate())
+        self.assertTrue((self.base / 'guard/waa-on').exists())
         self.assertIn('<!-- other tool -->', self.i.candidate())
-
-    @unittest.skipUnless(shutil.which('strace'), 'strace missing (host syscall-order oracle)')
-    def test_rebaseline_revocation_order(self):
-        """Independent oracle: the guard's unlink of the authorization and its
-        directory fsync precede the removal of the candidate."""
+        self.assertEqual(self.guard_call('waa-check').stdout, 'waa_inputs=ok\n')
+        self.assertIn('waa_prepared=yes waa_reason=ok waa_inputs=ok waa_arm=pending', self.waa_line())
+        canonical = (self.base / 'guard/normal.trial').read_text().replace(imu.ARG, '')
+        self.boot(2)
+        r = self.guard_call('select', '/jci/sm/sm.conf')
+        self.assertEqual(Path(r.stdout.strip()).read_text(), canonical)   # the probation boot
+        proc = self.root / 'proc/266'
+        proc.mkdir(parents=True, exist_ok=True)
+        (proc / 'cmdline').write_bytes(b'\0'.join([b'/jci/sm/sm', b'-f', r.stdout.strip()[len(str(self.root)):].encode()]) + b'\0')
+        self.assertEqual(self.guard_call('confirm').returncode, 0)
+        shutil.rmtree(proc)
+        self.assertEqual(self.select(3), self.i.candidate())
+    def test_rebaseline_that_cannot_rebuild_removes_the_candidate_and_keeps_the_setting(self):
+        """The candidate cannot be built from the new template (here the
+        installed edit_service.awk fails): it is removed and recorded, the
+        setting stays, boots are canonical until menu 1 prepares it again."""
         self.menu1()
         self.boot(1)
-        self.assertEqual(self.script('waa_arm.sh').returncode, 0)
+        self.assertEqual(self.outcome(self.script('waa_arm.sh')), (0, 'waa_arm_result=armed'))
+        awk = self.base / 'tools/edit_service.awk'
+        keep = awk.read_text()
         self.i.fx.sm.write_text(self.i.fx.sm.read_text() + '<!-- other tool -->\n')
-        log = Path(self.root.parent) / 'rebaseline.trace'
-        r = subprocess.run(['strace', '-f', '-qq', '-s', '256', '-o', str(log), '-e', 'trace=openat,unlinkat,unlink,fsync',
-                            'sh', str(self.base / 'tools/rebaseline.sh')], env=self.env, capture_output=True, text=True,
+        awk.write_text(keep + '\nEND { if (action == "add" && token ~ /waa/) exit 1 }\n')
+        r = subprocess.run(['sh', str(self.base / 'tools/rebaseline.sh')], env=self.env, capture_output=True, text=True,
                            stdin=subprocess.DEVNULL)
+        awk.write_text(keep)
         self.assertEqual(r.stdout.splitlines()[-1], 'result=done', r.stdout + r.stderr)
-        lines = log.read_text().splitlines()
-        gd = [m.group(1) for l in lines for m in [re.search(r'openat\(\d+, "guard", [^)]*O_DIRECTORY[^)]*\) = (\d+)', l)] if m]
-        gone = next(i for i, l in enumerate(lines) if re.search(r'unlinkat\(\d+, "waa-arm", 0\)\s*= 0', l))
-        pid = lines[gone].split()[0]
-        barrier = next(i for i, l in enumerate(lines) if i > gone and l.startswith(pid + ' ') and re.search(r'fsync\(\d+\)\s*= 0', l))
-        candidate = next(i for i, l in enumerate(lines) if re.search(r'unlink(at)?\(.*normal\.waa\.trial"', l))
-        self.assertTrue(gd)
-        self.assertLess(gone, barrier)
-        self.assertLess(barrier, candidate)
-
+        self.assertTrue((self.base / 'guard/waa-on').exists())
+        self.assertFalse((self.base / 'guard/normal.waa.trial').exists())
+        self.assertFalse(list((self.base / 'guard').glob('*.new.*')))
+        self.assertEqual(self.i.prepare_record(), 'mx5dr-waa-prepare-v1\nprepared=no\nreason=rebaseline\n')
 
 if __name__ == '__main__':
     unittest.main()

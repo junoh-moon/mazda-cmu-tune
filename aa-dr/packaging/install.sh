@@ -2,17 +2,22 @@
 HERE=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 . "$HERE/common.sh"
 # Any menu 1 first takes the menu serialization (the kernel mount lock, as
-# every installer, export and the wireless trial wrapper) and withdraws a
-# pending wireless AA authorization, before anything that can end it early.
-# A boot that runs the wireless candidate keeps its files until a verified
-# new boot: no menu 1 in it.
+# every installer, export and the wireless trial wrapper) and, with a guard
+# older than the standing setting, withdraws a pending one-boot wireless
+# authorization, before anything that can end it early. The owner's setting
+# (guard/waa-on) is kept: an update must not turn wireless off.
 validate_persist
 if [ -z "$ROOT" ] || [ "${MX5DR_FIXTURE_MOUNT_LOCK:-}" = 1 ]; then lock_mounts; fi
-waa_disarm || fail 'Cannot revoke the pending wireless AA authorization (the guard is busy or storage failed); nothing changed. Try again.'
+waa_update_disarm || fail 'Cannot revoke the pending wireless AA authorization (the guard is busy or storage failed); nothing changed. Try again.'
 waa_ab=0
 waa_active_boot || waa_ab=$?
 case "$waa_ab" in
-    0) fail 'Wireless AA runs in this boot; nothing changed. Restart the CMU (menu 5) and check menu 2, then menu 1.';;
+    # With wireless on, every boot is wireless: the update stops it for the
+    # rest of this boot first (daemon.stop, the daemon's exit joined; as menu 4
+    # and SAVE LOGS do). Replaced files are new inodes: the shim stays mapped
+    # in the stock process until the restart; the next boot is the update's
+    # normal probation boot.
+    0) waa_stop_capture --menu-locked || fail 'Wireless stop incomplete: nothing changed. Try again.';;
     2) fail 'Cannot tell whether wireless AA runs in this boot (boot ID or record unreadable); nothing changed. Restart the CMU (menu 5), then menu 1.';;
 esac
 MODE=OBSERVE

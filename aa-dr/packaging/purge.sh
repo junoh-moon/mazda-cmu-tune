@@ -53,7 +53,7 @@ AUTOSTART=$ROOT/usr/bin/autostart
 
 # --- 1. Read-only preconditions -------------------------------------------
 check_uninstalled() {
-    for marker in arm persist waa-arm; do
+    for marker in arm persist waa-arm waa-on; do
         if [ -e "$BASE/guard/$marker" ] || [ -L "$BASE/guard/$marker" ]; then
             refuse 3 "guard/$marker present; run 4, then 5, first"
         fi

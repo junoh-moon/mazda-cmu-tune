@@ -191,9 +191,12 @@ exit "$rc"
         r.check('prune leaves private state and removes the exported ordinary journal',
                 rc == 0 and 'prune=done' in out and not (r.base / 'logs/trace.0.jsonl').exists()
                 and (r.base.parent / 'waa/daemon.log').is_file())
-        r.check('receipt consumed', not (r.base / 'guard/waa-arm').exists())
+        # Owner decision 2026-11-21: SAVE LOGS stopped wireless for the rest of
+        # this boot only; the setting stays until TURN OFF or menu 4.
+        r.check('SAVE LOGS kept the wireless setting', (r.base / 'guard/waa-on').is_file()
+                and not (r.base / 'guard/waa-arm').exists())
         rc, out = r.guest(['/bin/sh', '/tmp/mnt/sda1/uninstall.sh'], label='Disarm and remove policy')
-        r.check('uninstalled', rc == 0)
+        r.check('uninstalled, wireless turned off', rc == 0 and not (r.base / 'guard/waa-on').exists())
         r.reboot('off boot')
         state_log = r.base.parent / 'waa/daemon.log'
         saved_log = state_log.read_bytes()

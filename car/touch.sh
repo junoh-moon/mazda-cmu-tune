@@ -1103,11 +1103,13 @@ waa_read() {
             }' 2>/dev/null) || W_PHONE=waiting
         case "$W_PHONE" in no_dial|waiting) ;; *) W_PHONE=waiting;; esac
         # the receiver's own word now (its state file, one line): a cable or dongle session needs
-        # no advice about the phone; a wireless session whose TCP connection it accepted
-        # (starting, then active) is the phone connected: dialed
+        # no advice about the phone; a wireless session is "running" once the receiver is
+        # connected (active) AND the car activated it (activated=1, what the daemon's own
+        # projection_activated row and its activation timeout go by). A connection that is only
+        # accepted or not yet activated can still fail within seconds: waiting, the menus stay open
         case " $(head -n 1 "$ROOT/tmp/waa/state" 2>/dev/null) " in
             *' wired_busy=1 '*) W_PHONE=waiting;;
-            *' state=starting '*|*' state=active '*) W_PHONE=dialed;;
+            *' state=active '*' activated=1 '*) W_PHONE=dialed;;
         esac
     fi
     W_START=$(awk -v b="boot=$W_B1 " 'NR == 1 {mine = (index($0, b) == 1)} mine && /^failed=/ {f = $1}

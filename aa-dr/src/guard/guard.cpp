@@ -212,8 +212,7 @@ const unsigned HEALTHY_RULE_ATTEMPTS=3;  // attempts since the last healthy mark
 // a parking manoeuvre ends a boot before the confirmation, so the old
 // three-unconfirmed and probation-unconfirmed trips switched the product off
 // in ordinary use. Only the SM reset-report rules trip. The consecutive
-// counter is kept (saturating) for diagnostics, and a run of three keeps the
-// next boot from being wireless (waa_select, no latch).
+// counter is kept (saturating) for diagnostics.
 const unsigned UNCONFIRMED_CAP=3;        // saturation of the diagnostic counter
 const unsigned RECENT_WINDOW=10;         // attempts kept in `recent`
 const unsigned RECENT_RESET_TRIP=3;      // failed_reset attempts within the window
@@ -245,6 +244,19 @@ bool trial_path(const std::string&s){
  return true;
 }
 unsigned recent_resets(const std::string&r){unsigned n=0;for(size_t i=0;i<r.size();i++)if(r[i]=='R')n++;return n;}
+// AA DR's two reset rules applied to the wireless part's own resets (mark W;
+// owner 2026-11-22: wireless that stays on uses AA DR's policy): TRIP_FAILURES
+// W marks without a confirmed start (C) between them, read from the newest
+// back (U and the other marks do not end the run, as only a confirmed start
+// resets fail_count), or RECENT_RESET_TRIP W marks in the window.
+bool waa_reset_trips(const std::string&r){
+ unsigned run=0,all=0;bool open=true;
+ for(size_t i=r.size();i-->0;){
+  if(r[i]=='C')open=false;
+  if(r[i]=='W'){all++;if(open)run++;}
+ }
+ return run>=TRIP_FAILURES||all>=RECENT_RESET_TRIP;
+}
 std::string state_text(const State&s){
  char counts[96];snprintf(counts,sizeof counts,"fail_count=%u\nunconfirmed_count=%u\n",s.fail_count,s.unconfirmed);
  char attempts[48];snprintf(attempts,sizeof attempts,"attempts_since_healthy=%u\n",s.attempts);
@@ -265,7 +277,7 @@ bool parse_state(const std::string&raw,State&s){
  if(!uuid36(s.enabled_boot)||(s.probation!="yes"&&s.probation!="no"))return false;
  if(!number(v[2],s.fail_count)||!number(v[3],s.unconfirmed)||!number(v[5],s.attempts))return false;
  if(s.fail_count>TRIP_FAILURES||s.unconfirmed>UNCONFIRMED_CAP)return false;
- if(s.recent!="-"&&(s.recent.empty()||s.recent.size()>RECENT_WINDOW||s.recent.find_first_not_of("RUCB")!=std::string::npos))return false;
+ if(s.recent!="-"&&(s.recent.empty()||s.recent.size()>RECENT_WINDOW||s.recent.find_first_not_of("RUCBW")!=std::string::npos))return false;
  bool none=s.attempt_boot=="none";
  if(none!=(s.attempt_reports=="none")||none!=(s.attempt_trial=="none"))return false;
  if(!none&&(!uuid36(s.attempt_boot)||!hex64(s.attempt_reports)||!trial_path(s.attempt_trial)))return false;
@@ -359,9 +371,10 @@ bool report_fingerprint(std::string&out){
 //   U unconfirmed: neither a new report nor a confirmation (never trips).
 // Only a confirmed attempt resets the consecutive counters and ends probation;
 // probation trips only on an unconfirmed failed attempt (R or B), not on U.
-// A reset in a wireless boot (adv3 fix A2, GUARD_ACCOUNTING.md) is the new
-// part's: recorded as failed_wireless with mark U, no product counter moves,
-// probation is neither ended nor failed; the caller latches the wireless fence.
+//   W a reset in a wireless boot (adv3 fix A2, GUARD_ACCOUNTING.md): the new
+//     part's: failed_wireless, no product counter moves, probation is neither
+//     ended nor failed; the caller latches the wireless fence when the W marks
+//     meet AA DR's own two rules (waa_reset_trips).
 void evaluate(State&s,const std::string&reports,bool wireless_boot=false){
  if(s.attempt_boot=="none"){s.previous="none";s.healthy_previous="none";return;}
  bool reset=s.attempt_reports!=reports;
@@ -370,7 +383,7 @@ void evaluate(State&s,const std::string&reports,bool wireless_boot=false){
  s.healthy_previous=healthy?"yes":"no";
  if(reset&&wireless_boot){
   s.previous="failed_wireless";
-  s.recent=(s.recent=="-"?std::string():s.recent)+'U';
+  s.recent=(s.recent=="-"?std::string():s.recent)+'W';
   if(s.recent.size()>RECENT_WINDOW)s.recent.erase(0,s.recent.size()-RECENT_WINDOW);
   return;
  }
@@ -659,11 +672,13 @@ bool waa_parse_last(const std::string&w,std::string&boot,std::string&committed,s
  return committed=="yes"?reason=="ok"&&trial_path(trial):trial=="none";
 }
 // True when this boot already selected the wireless candidate. A record that
-// exists but cannot be read sets waa_unknown (no wireless while unknown).
+// exists but cannot be read sets waa_unknown (no wireless while unknown) and
+// waa_judge_unreadable (round 9 A: the judgement then takes it as wireless).
+bool waa_judge_unreadable=false;
 bool waa_active_this_boot(const std::string&boot){
  std::string w,b,c,r,t;
  if(absent("waa-last"))return false;
- if(!owned_read("waa-last",w)||!waa_parse_last(w,b,c,r,t)){waa_unknown=true;return false;}
+ if(!owned_read("waa-last",w)||!waa_parse_last(w,b,c,r,t)){waa_unknown=true;waa_judge_unreadable=true;return false;}
  return b==boot&&c=="yes";
 }
 // Claim of this invocation, taken right after the guard lock (see run()).
@@ -802,21 +817,12 @@ std::string waa_inputs_bounded(const std::string&canonical,const std::string&bt,
 // known: true when `content` now is the wireless candidate (the canonical
 // bytes then move to `canonical`). `probation`: the product's, after this
 // selection's judgement (an update's own confirmation boot stays normal).
-// `unconfirmed`: the product's run of unconfirmed boots after this judgement.
-// From WAA_UNCONFIRMED_PAUSE on this boot is normal (round 8 G2): a boot that
-// dies before the confirmation without an SM report (a kernel hang) looks
-// like a short drive, so a crash loop becomes wireless x3, then normal until
-// a boot stays up to its confirmation (about 90 s after the guard block),
-// and wireless returns by itself. No latch: the car has such runs of three
-// in ordinary use (see UNCONFIRMED_CAP).
-const unsigned WAA_UNCONFIRMED_PAUSE=3;
-bool waa_select(std::string&content,std::string&canonical,const std::string&boot,unsigned index,const std::string&bt,bool probation,unsigned unconfirmed){
+bool waa_select(std::string&content,std::string&canonical,const std::string&boot,unsigned index,const std::string&bt,bool probation){
  if(waa_state!=1||waa_same_boot)return false;
  std::string no,candidate,on_boot;
  if(!waa_parse_on(waa_request,on_boot))no="on_invalid";
  else if(on_boot==boot)no="turned_on_this_boot";
  else if(probation)no="probation";
- else if(unconfirmed>=WAA_UNCONFIRMED_PAUSE)no="unconfirmed_starts";
  else if(index!=3)no="wcp";
  else if(bt.compare(0,4,"yes:")==0)no="imu_on";
  else if(bt!="no:off"&&bt!="no:not_installed")no="imu_not_off";
@@ -872,13 +878,18 @@ int select_persistent(unsigned index,const std::string&expected){
  if(!report_fingerprint(reports))DECLINE("reports_unreadable");
  const std::string judged_boot=s.attempt_boot;
  // Was the boot being judged a wireless one? Its record in waa-last (kept
- // until this boot's attempt is durable, see waa_record).
- const bool judged_wireless=judged_boot!="none"&&waa_active_this_boot(judged_boot);
+ // until this boot's attempt is durable, see waa_record). A record that
+ // cannot be read while the setting is on is taken as wireless (round 9 A):
+ // a reset then stays the wireless part's and never charges AA DR. With the
+ // setting off (AA DR only) an unreadable record changes nothing.
+ bool judged_wireless=judged_boot!="none"&&waa_active_this_boot(judged_boot);
+ if(judged_boot!="none"&&waa_judge_unreadable&&waa_state)judged_wireless=true;
  evaluate(s,reports,judged_wireless);
- // The latch keeps later boots normal until a verified SAVE LOGS; if it
- // cannot be written, the setting itself goes (fail closed), so a lost
- // latch never lets wireless follow a reset again.
- if(s.previous=="failed_wireless"){waa_imu_veto=true;if(!waa_latch("reset-in-wireless-boot",judged_boot))waa_revoke("waa-latch-failed");}
+ // A wireless reset below AA DR's trip rules changes nothing for the next
+ // start (owner 2026-11-22). At the rules the latch keeps later boots normal
+ // until a verified SAVE LOGS; if it cannot be written, the setting itself
+ // goes (fail closed), so a lost latch never lets wireless go on.
+ if(s.previous=="failed_wireless"&&waa_reset_trips(s.recent)){waa_imu_veto=true;if(!waa_latch("reset-in-wireless-boot",judged_boot))waa_revoke("waa-latch-failed");}
 
  // A reset after a boot that started bds with our configuration stops using
  // it until menu 1, whatever else the product decides (best effort record;
@@ -900,7 +911,7 @@ int select_persistent(unsigned index,const std::string&expected){
  hang_point("bt-recorded");
  // Optional wireless AA: only with a request this invocation claimed.
  std::string canonical;
- bool wireless=waa_select(content,canonical,boot,index,bt,s.probation=="yes",s.unconfirmed);
+ bool wireless=waa_select(content,canonical,boot,index,bt,s.probation=="yes");
  std::vector<char> d;int td=stage_trial(content,d);
  if(td<0&&wireless){wireless=false;waa_finish(false,"trial_write_failed");td=stage_trial(canonical,d);}
  if(td<0)DECLINE("trial_write_failed");

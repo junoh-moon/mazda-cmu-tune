@@ -214,9 +214,17 @@ echo "wireless=$(grep -c /data_persist/mx5-aa-dr/waa/libwaa-jciaapa.so "$trial")
                 rc == 0 and 'wireless=1' in out and not stop.exists())
         # The CMU resets itself in that wireless start: the SM writes a reset report (/data/*.out)
         # before it stops the watchdog, as on the car (guard report_fingerprint).
+        # Round 9 P2 (owner 2026-11-22): AA DR's own reset rules. One reset in a
+        # wireless start changes nothing; a second one without a confirmed start
+        # between (the start after the first reset is wireless and resets too)
+        # latches the wireless part.
         rc, out = r.sh('echo "replica reset report" > /data/replica-reset.out', 'SM reset report')
-        rc, out = start('start after the reset in a wireless start')
-        r.check('after a reset in a wireless start: normal, the reset latch written',
+        rc, out = start('start after one reset in a wireless start')
+        r.check('one reset in a wireless start: wireless again, nothing latched',
+                rc == 0 and 'wireless=1' in out and not latch.exists())
+        rc, out = r.sh('echo "replica reset report 2" > /data/replica-reset.out', 'second SM reset report')
+        rc, out = start('start after the second reset in a wireless start')
+        r.check('after two resets in wireless starts: normal, the reset latch written',
                 rc == 0 and 'wireless=0' in out and latch.is_file()
                 and latch.read_text().startswith('reason=reset-in-wireless-boot '))
         rc, out = start('start with the reset latch')

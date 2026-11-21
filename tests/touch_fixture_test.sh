@@ -988,8 +988,6 @@ cp "$F/version.ini.held" "$F/jci/version.ini"
 wreset; waa_stick; prepared; : > "$G/waa-on"; mkdir -p "$WD"; echo 'reason=reset-in-wireless-boot boot=x' > "$WD/disable-next-start"
 echo 'WSTATE=waa_disabled' > "$F/gs"; touch_run 0 0
 check 'first screen, on but latched: on but paused (T5)' 'screen 1 | grep -q "Wireless AA is on but paused." && ! screen 1 | grep -q "Wireless Android Auto is on."'
-wreset; waa_stick; prepared; : > "$G/waa-on"; echo 'THIS=no:unconfirmed_starts' > "$F/gs"; touch_run 0 0
-check 'first screen, on but paused after unconfirmed starts: on but paused (T5)' 'screen 1 | grep -q "Wireless AA is on but paused."'
 wreset; waa_stick; prepared; : > "$G/waa-on"; touch_run 0 0
 check 'first screen, on: on' 'screen 1 | grep -q "Wireless Android Auto is on." && ! screen 1 | grep -q "paused"'
 # G3 (codex-a 2): the stick's wrapper answers that the installed guard keeps no setting
@@ -1041,7 +1039,7 @@ ROWS
 i=0; while [ "$i" -lt 30 ]; do echo "$((145000 + i * 60000)) oem_keep why=tick kept=1 bytes=42000" >> "$WD/daemon.log"; i=$((i + 1)); done
 hold_lock; touch_run 1 0; drop_lock
 check 'this start running, the first Wi-Fi try failed (record radio=1): not ready, tries again at the next start (T4)' 'screen 2 | grep -q "Wireless Android Auto is on, but its Wi-Fi is not ready. It tries again at the next start. BACK, SAVE LOGS keeps the details." && ! screen 2 | grep -q "Press REFRESH" && wlog "offering failures=1 why=ap-stock-owner radio=1 ap=no dial=0 .* -> this no_wifi on"'
-check 'Wi-Fi not up: the reason row and what follows it are on the stick; unrelated and periodic rows are not' 'wlog "^wireless: daemon.log 85133 ap wireless adapter unavailable (WIFI_GetMode -9997, 0) after 60 s$" && wlog "^wireless: daemon.log 85135 ap preflight blm owner=" && wlog "^wireless: daemon.log 85237 ap_retry requires=eligible-dial remaining=1$" && wlog "^wireless: daemon.log 24701 startup " && ! wlog "daemon.log 24715" && ! wlog "oem_keep"'
+check 'Wi-Fi not up: the reason row and what follows it are on the stick (listen_ rows too, round 9 C); periodic rows are not' 'wlog "^wireless: daemon.log 85133 ap wireless adapter unavailable (WIFI_GetMode -9997, 0) after 60 s$" && wlog "^wireless: daemon.log 85135 ap preflight blm owner=" && wlog "^wireless: daemon.log 85237 ap_retry requires=eligible-dial remaining=1$" && wlog "^wireless: daemon.log 24701 startup " && wlog "daemon.log 24715 listen_ready" && ! wlog "oem_keep"'
 # the retry failed too and the daemon stopped offering: the stick still gets the reason
 { echo '190001 ap_start bds=4242 start=77'; echo '190500 ap could not start hostapd, inspect /var/run/waa-ap/hostapd.log'; echo '190700 ap_worker_exit status=256'; echo '190701 offers_stopped reason=ap-retry-exhausted'; } >> "$WD/daemon.log"
 echo "$BOOT 1 1 4242 77 ap-retry-exhausted 1 2" > "$WD/state"   # field 7: the phone dialed
@@ -1069,7 +1067,20 @@ waa_rows() {   # $1 = the boot of the second startup row
 cp "$WD/daemon.log" "$WD/daemon.log.keep"; waa_rows "$BOOT" > "$WD/daemon.log"
 hold_lock; touch_run 1 0; drop_lock
 # (each reading of the car writes them: the first screen's and the status screen's)
-check 'daemon rows of this start: both tries reason rows and every Wi-Fi row, the last 14 others, not an earlier start (T3)' 'n=$(grep -c "^wireless: boot=" "$LOG_U"); wlog "readiness failed: .* TRY1$" && wlog "readiness failed: .* TRY2$" && wlog "daemon.log .* ap_retry remaining=0" && [ "$(grep -c "daemon.log .* ap kernel" "$LOG_U")" = $((10 * n)) ] && [ "$(grep -c "daemon.log .* ROW[0-9]*$" "$LOG_U")" = $((14 * n)) ] && wlog "ROW19$" && wlog "ROW6$" && ! wlog "ROW5$" && ! wlog "OLD-START" && ! wlog "oem_keep" && ! grep -q "daemon.log .*\(psk\|passphrase\|pin=\)" "$LOG_U"'
+check 'daemon rows of this start: both tries reason rows and every Wi-Fi row, the dial, the last 8 bca rows, not an earlier start (T3, round 9 C)' 'n=$(grep -c "^wireless: boot=" "$LOG_U"); wlog "readiness failed: .* TRY1$" && wlog "readiness failed: .* TRY2$" && wlog "daemon.log .* ap_retry remaining=0" && [ "$(grep -c "daemon.log .* ap kernel" "$LOG_U")" = $((10 * n)) ] && [ "$(grep -c "daemon.log .* ROW[0-9]*$" "$LOG_U")" = $((8 * n)) ] && wlog "ROW19$" && wlog "ROW12$" && ! wlog "ROW11$" && wlog "daemon.log .* rfcomm source=signal" && wlog "daemon.log .* offers_stopped reason=ap-retry-exhausted" && ! wlog "OLD-START" && ! wlog "oem_keep" && ! grep -q "daemon.log .*\(psk\|passphrase\|pin=\)" "$LOG_U"'
+# round 9 C (codex-b replay of the owner's b0064 log): the stop helper's reconcile run writes a
+# second startup of the same boot; the rows before it stay. The start split over the rotated
+# segment (daemon.log.1) and the active one; a failed handover followed by 20 bca rows.
+{ waa_rows "$BOOT"; echo "30001 startup boot=$BOOT failures=1 stopped=1 signal_seen=1 build=x"; echo "30002 exit reason=stop-marker"; } > "$WD/daemon.log"
+hold_lock; touch_run 1 0; drop_lock
+check 'a second startup of this boot (the stop helper) keeps the rows before it (round 9 C)' 'wlog "readiness failed: .* TRY1$" && wlog "daemon.log 30002 exit reason=stop-marker$"'
+waa_rows "$BOOT" > "$WD/daemon.log.1"
+{ echo "40001 lapse reason=activation-timeout attempts=1 x"; echo "40002 listen_reply gen=g1 reply=refused listen_boot=1 elapsed_ms=812"
+  echo "40003 hmi_unavailable attempt=1"; echo "40004 shim-retired reason=lapse gen=g1 releasing_ap=1"; echo "40005 exit reason=shim-lost"
+  k=0; while [ "$k" -lt 20 ]; do echo "$((40100 + k)) bca service=1 status=3 device=1 result=0 source=signal HROW$k"; k=$((k + 1)); done; } > "$WD/daemon.log"
+hold_lock; touch_run 1 0; drop_lock
+check 'a start over daemon.log.1 and daemon.log; a failed handover then 20 bca rows: every handover row and the first try stay (round 9 C)' 'wlog "readiness failed: .* TRY1$" && wlog "daemon.log 40001 lapse reason=activation-timeout" && wlog "daemon.log 40002 listen_reply gen=g1" && wlog "daemon.log 40003 hmi_unavailable" && wlog "daemon.log 40004 shim-retired" && wlog "daemon.log 40005 exit reason=shim-lost" && wlog "HROW19$" && ! wlog "HROW11$" && ! wlog "daemon.log no rows"'
+rm -f "$WD/daemon.log.1"
 waa_rows "0ther111-0000-4000-8000-000000000000" > "$WD/daemon.log"
 hold_lock; touch_run 1 0; drop_lock
 check 'daemon.log ends with an earlier start (capacity): one line says so, none of its rows (T3)' 'wlog "^wireless: daemon.log no rows of this start$" && ! wlog "TRY1" && ! wlog "OLD-START"'
@@ -1079,8 +1090,9 @@ hold_lock; touch_run 1 0; drop_lock
 check 'this start running, record words that are not words: logged as ?, Wi-Fi not ready' 'screen 2 | grep -q "its Wi-Fi is not ready" && wlog "failures=0 why=? radio=? ap=no"'
 echo "$BOOT 0 0 4242 77 boot 0 0" > "$WD/state"
 mkdir -p "$F/var/run/waa-ap"; echo "owner 1 1" > "$F/var/run/waa-ap/ready"
+echo "190800 rfcomm source=signal device=1 status=3 redial_interval_ms=0 dial=1" >> "$WD/daemon.log"
 hold_lock; touch_run 1 0; drop_lock
-check 'this start running (lock, daemon by the CMU exe spelling, record), Wi-Fi up: on and running, TURN OFF' 'screen 2 | grep -q "Wireless Android Auto is on and running." && grep -q "^--3-button-dialog|BACK|REFRESH|TURN OFF|0$" "$F/dpress" && wlog "radio=0 ap=up dial=0 alive=yes .* -> this running on" && wlog "^wireless: daemon.log 24905 ap_start bds=4242 start=77$"'
+check 'this start running (lock, daemon by the CMU exe spelling, record), Wi-Fi up, the phone dialed: on and running, TURN OFF' 'screen 2 | grep -q "Wireless Android Auto is on and running." && grep -q "^--3-button-dialog|BACK|REFRESH|TURN OFF|0$" "$F/dpress" && wlog "radio=0 ap=up dial=0 alive=yes .* -> this running on" && wlog "^wireless: daemon.log 24905 ap_start bds=4242 start=77$"'
 # round 4 S2: the daemon stopped offering for this start (its record's stopped field, e.g. after
 # three charged failures): it says so; a damaged stopped field keeps the running text
 echo "$BOOT 3 1 4242 77 activation-timeout 0 0" > "$WD/state"
@@ -1129,6 +1141,9 @@ this_start() {   # a wireless start past its starting wait: the setting, its rec
     : > "$G/waa-on"
     printf 'mx5dr-waa-v1\nboot_id=%s\nrequested=yes\ncommitted=yes\nreason=ok\ntrial=/tmp/mx5dr-trial-abc123/sm.conf\n' "$BOOT" > "$G/waa-last"
     echo "400.00 1.00" > "$F/proc/uptime"; gs THIS=yes:ok "$@"; }
+phone_log() {    # this boot's daemon.log: its startup row, then the rows given
+    mkdir -p "$WD"; { echo "24701 startup boot=$BOOT failures=0 stopped=0 signal_seen=0 build=x"
+        for row in "$@"; do echo "24800 $row"; done; } > "$WD/daemon.log"; }
 daemon_up() {    # the installed daemon alive with this start's record ($1 = stopped field), lock held;
                  # its Wi-Fi up, or with $2 (the record's radio field) not up
     mkdir -p "$F/proc/4243" "$F/proc/4242" "$WD"; ln -sfn /tmp/mnt/data_persist/mx5-aa-dr/waa/waa-daemon "$F/proc/4243/exe"
@@ -1159,8 +1174,6 @@ on, a setup latch~: > "\$G/waa-on"; gs WSTATE=waa_disabled; latch pin-failed~$P_
 on, the daemon's bt-fail~: > "\$G/waa-on"; gs WSTATE=waa_bt_fail~$P_BT~
 on, AA DR not running~: > "\$G/waa-on"; gs VERIFY=bad~${ON}AA DR is not running. Fix it with MORE, TOOLS, REINSTALL.~starts with the next
 on, the install start (probation)~: > "\$G/waa-on"; gs PROB=yes~Wireless Android Auto is on. AA DR checks its install with the next start; it starts with the one after.~wait 2 minutes
-on, paused after three unconfirmed starts (G2)~: > "\$G/waa-on"; gs THIS=no:unconfirmed_starts~Wireless Android Auto is on, but paused: it did not finish starting 3 times. It returns after a start that runs 2 minutes. BACK, SAVE LOGS keeps the details.~It starts with the next
-on, three unconfirmed starts, a stick without the wireless parts: five lines~: > "\$G/waa-on"; gs THIS=no:unconfirmed_starts; base_stick~BACK, SAVE LOGS keeps the details.~needs the wireless stick
 on plus the product's Bluetooth fence, a stick without the wireless parts: five lines (T6)~: > "\$G/waa-on"; : > "\$G/bt-fail"; base_stick~${ON}$BT~needs the wireless stick
 an old-generation guard (v1.6.1), off: INSTALL first, no TURN ON (G3)~gs OLDGEN=1~Wireless Android Auto needs this version installed first. Press INSTALL on the first screen.~Turn it on
 an old-generation guard with its one-start grant pending: on for one start (G3)~gs OLDGEN=1 ARM=pending~Wireless Android Auto is on for the next start only. For every start, press INSTALL first.~until
@@ -1180,10 +1193,12 @@ this start latched bt-fail-write-failed (L2)~this_start WSTATE=waa_disabled; lat
 this start latched pin-failed (L2)~this_start WSTATE=waa_disabled; latch pin-failed~$P_SETUP~last time
 this start latched credentials-unavailable (L2)~this_start WSTATE=waa_disabled; latch credentials-unavailable~$P_SETUP~last time
 this start, the daemon's bt-fail~this_start WSTATE=waa_bt_fail~$P_BT~last time
-this start running (the phone dialed)~this_start; daemon_up 0; echo "\$BOOT 0 0 4242 77 boot 1 0" > "\$WD/state"~Wireless Android Auto is on and running.~for this start
-this start, Wi-Fi up 400 s, the phone never dialed (record dial=0): the phone hint (T10)~this_start; daemon_up 0; echo "\$BOOT 0 0 4242 77 boot 0 0" > "\$WD/state"~Wireless Android Auto is on, but the phone has not connected. On the phone: Android Auto, forget this car; Bluetooth off and on. If still nothing: pair it again.~and running
-this start, Wi-Fi up 400 s, the phone dialed (record dial=1): on and running (T10)~this_start; daemon_up 0; echo "\$BOOT 0 0 4242 77 boot 1 0" > "\$WD/state"~Wireless Android Auto is on and running.~has not connected
-this start, Wi-Fi up at 170 s, no dial yet: on and running (T10)~this_start; daemon_up 0; echo "\$BOOT 0 0 4242 77 boot 0 0" > "\$WD/state"; echo "170.00 1.00" > "\$F/proc/uptime"~Wireless Android Auto is on and running.~has not connected
+this start running, the phone dialed (rfcomm row)~this_start; daemon_up 0; phone_log "rfcomm source=signal device=1 status=3 redial_interval_ms=0 dial=1"~Wireless Android Auto is on and running.~waiting
+this start, the phone connected on Bluetooth but never dialed (T10, round 9 D)~this_start; daemon_up 0; phone_log "no_dial_archives after_ms=120000 bca16_tried=0 last16=6 handsfree=3/1 wired=0"~Wireless Android Auto is on, but the phone has not connected. On the phone: Android Auto, forget this car; Bluetooth off and on. If still nothing: pair it again.~and running
+this start, no dial with a wired session: waiting for the phone (round 9 D)~this_start; daemon_up 0; phone_log "no_dial_archives after_ms=120000 bca16_tried=0 last16=6 handsfree=3/1 wired=1"~Wireless Android Auto is on and waiting for the phone.~has not connected
+this start, no dial, Hands-free unknown: waiting for the phone (round 9 D)~this_start; daemon_up 0; phone_log "no_dial_archives after_ms=120000 bca16_tried=0 last16=none handsfree=unknown wired=0"~Wireless Android Auto is on and waiting for the phone.~has not connected
+this start, Wi-Fi up, nothing from the phone yet: waiting for the phone (round 9 D)~this_start; daemon_up 0; phone_log~Wireless Android Auto is on and waiting for the phone.~and running
+this start, a dial after the no-dial row: on and running (round 9 D)~this_start; daemon_up 0; phone_log "no_dial_archives after_ms=120000 bca16_tried=0 last16=6 handsfree=3/1 wired=0" "rfcomm source=query device=1 status=3 redial_interval_ms=0 dial=1"~Wireless Android Auto is on and running.~has not connected
 this start running, its first Wi-Fi try over (T4)~this_start; daemon_up 0 1~Wireless Android Auto is on, but its Wi-Fi is not ready. It tries again at the next start. BACK, SAVE LOGS keeps the details.~REFRESH
 this start running, its Wi-Fi never tried by 400 s~this_start; daemon_up 0 0~Wireless Android Auto is on, but its Wi-Fi is not ready. Press REFRESH to check again.~and running
 this start, offers stopped~this_start; daemon_up 1~$SELF~

@@ -481,13 +481,16 @@ dr_apply() {
             # contract 1, again at the last moment before it is armed (it can stop itself at any
             # time, also during this INSTALL)
             dr_save_first || { REG_WHY=logs_not_saved; return 1; }
+            dr_repair=no
             if mx5dr_pending || [ "$DRH_WHY" = interrupted ]; then   # a cut-off transaction: its menu 4 first
-                # a repair, not a REMOVE: the wireless setting stays (MX5DR_REPAIR, uninstall.sh)
-                ( MX5DR_REPAIR=1; export MX5DR_REPAIR; run_trial 4 ) || :
+                # a repair, not a REMOVE: the wireless setting stays through menu 4 and the menu 1
+                # after it (MX5DR_REPAIR: uninstall.sh, install.sh)
+                dr_repair=yes; ( MX5DR_REPAIR=1; export MX5DR_REPAIR; run_trial 4 ) || :
                 if mx5dr_pending; then REG_WHY=recovery_failed; return 1; fi
             fi
             inst_before=$(md5 "$MX5/installed.txt" 2>/dev/null)
-            run_trial 1 0
+            if [ "$dr_repair" = yes ]; then ( MX5DR_REPAIR=1; export MX5DR_REPAIR; run_trial 1 0 ) || :
+            else run_trial 1 0; fi
             if [ -f "$REBASE" ] && [ "$(car_version)" = "$(usb_version)" ] &&
                [ "$(md5 "$MX5/installed.txt" 2>/dev/null)" != "$inst_before" ]; then reg_call --check
             else reg_rc=x; reg_res=not_installed; fi
@@ -1060,9 +1063,41 @@ waa_read() {
     W_DAP=$(head -n 1 "$WAA_DIR/state" 2>/dev/null | awk 'NF >= 8 {
         print "failures=" ($2 ~ /^[0-9]+$/ ? $2 : "?") " why=" ($6 ~ /^[a-z0-9-]+$/ ? substr($6, 1, 32) : "?") " radio=" ($8 ~ /^[0-2]$/ ? $8 : "?")}')
     W_RADIO=${W_DAP##*radio=}
-    # field 7: the daemon saw the phone's dial of the wireless service in this start (1) or not (0)
+    # field 7 of the record (signal_seen; logged only, round 9 D)
     W_DIAL=$(head -n 1 "$WAA_DIR/state" 2>/dev/null | awk 'NF >= 8 {print ($7 ~ /^[01]$/ ? $7 : "?")}')
     W_DAEMON=no; waa_daemon_alive && W_DAEMON=yes
+    # The story of this start's wireless for the stick, also when SAVE LOGS cannot run, and the
+    # phone's state, in one pass over the daemon's two log segments (the older first; the active
+    # one can start without a startup row after a rotation). Rows of THIS boot: after any startup
+    # row of this boot (the stop helper's reconcile run writes a second one), without the
+    # periodic ones, each class its own window, printed in file order: Wi-Fi rows (second word
+    # ap...) the last 40, bca the last 8, the other kept words the last 24; each cut at 300. The
+    # daemon never writes a key, a PIN or an SSID in these rows. The phone (stdout): dialed (an
+    # rfcomm row), no_dial (the latest no-dial row: Hands-free connected, no wired session) or
+    # waiting.
+    W_PHONE=waiting; : > "$OUT.rows"
+    if [ "$W_DBOOT" = "$W_B1" ] && [ -n "$W_B1" ]; then
+        W_PHONE=$(cat "$WAA_DIR/daemon.log.1" "$WAA_DIR/daemon.log" 2>/dev/null | awk -v me="boot=$W_B1" -v out="$OUT.rows" '
+            function keep(c, w) { q++; seq[c, (cnt[c]++) % w] = q; txt[q] = $0 }
+            $2 == "startup" {mine = ($3 == me); if (mine) seen = 1}
+            !mine {next}
+            $2 == "rfcomm" {dialed = 1}
+            $2 == "no_dial_archives" {nd = (index($0, " handsfree=3/") && index($0, " wired=0")) ? 1 : 0}
+            $2 ~ /^ap/ {keep("a", 40); next}
+            $2 == "bca" {keep("b", 8); next}
+            $2 ~ /^(startup|admission_wait|offers_|no_dial|finish|rfcomm|activation_|projection_activated|tcp_accepted|credential|memory_block|bds_config_missing|listen_|lapse|arm_pending|shim|exit|hmi_|wpp=|first_frame|redial_hold_timeout|bca_refused)/ {keep("o", 24)}
+            END {
+                if (!seen) print "wireless: daemon.log no rows of this start" > out
+                n = 0
+                for (c = 0; c < 3; c++) { k = substr("abo", c + 1, 1); w = (k == "a") ? 40 : (k == "b") ? 8 : 24
+                    m = cnt[k] < w ? cnt[k] : w
+                    for (i = 0; i < m; i++) pick[n++] = seq[k, i] }
+                for (i = 0; i < n; i++) for (j = i + 1; j < n; j++) if (pick[j] < pick[i]) { t = pick[i]; pick[i] = pick[j]; pick[j] = t }
+                for (i = 0; i < n; i++) print "wireless: daemon.log " substr(txt[pick[i]], 1, 300) > out
+                print (dialed ? "dialed" : nd ? "no_dial" : "waiting")
+            }' 2>/dev/null) || W_PHONE=waiting
+        case "$W_PHONE" in dialed|no_dial|waiting) ;; *) W_PHONE=waiting;; esac
+    fi
     W_START=$(awk -v b="boot=$W_B1 " 'NR == 1 {mine = (index($0, b) == 1)} mine && /^failed=/ {f = $1}
         END {if (!mine) print "none"; else if (f != "") print f; else print "launching"}' "$WG/waa-startup" 2>/dev/null)
     W_ONCE=no; [ ! -d "$ROOT/tmp/mx5dr-waa-once" ] || W_ONCE=yes
@@ -1098,9 +1133,10 @@ waa_read() {
                         if [ "$W_AP" != up ]; then
                             if [ "$W_RADIO" = 0 ] && [ "$W_UP" -lt 300 ]; then WT=starting; else WT=no_wifi; fi
                         fi
-                        # Wi-Fi up for 3 minutes and the phone never dialed the wireless service: a
-                        # phone bonded before the service existed keeps its old list (T10)
-                        if [ "$WT" = running ] && [ "$W_DIAL" = 0 ] && [ "$W_UP" -ge 180 ] 2>/dev/null; then WT=no_dial; fi
+                        # Wi-Fi up: what the phone did, from the daemon's rows (round 9 D). No dial
+                        # while Hands-free is connected and no wired session: a phone bonded before
+                        # the service existed keeps its old list (T10)
+                        if [ "$WT" = running ]; then case "$W_PHONE" in no_dial|waiting) WT=$W_PHONE;; esac; fi
                         case "$W_DSTOP:$W_STATE" in yes:*|no:waa_bt_fail|no:waa_disabled) WT=offers_stopped;; esac
                     else WR=lock_holder; fi
                 elif [ "$W_EXIT" = yes ]; then WT=ended
@@ -1144,7 +1180,6 @@ waa_read() {
                 elif [ "$W_PROB" = wait ]; then WR=probation_wait
                 elif [ "$W_STATE" = state_missing ]; then WR=reinstall
                 elif [ "$W_IMU" = on ]; then WR=imu
-                elif [ "$WN:$W_THIS" = on:no:unconfirmed_starts ]; then WR=unconfirmed_starts
                 fi
             fi
             # TURN ON is taken in the probation too: the selection waits for its confirmed start
@@ -1156,18 +1191,7 @@ waa_read() {
         esac
     fi
     log_line "wireless: boot=$(echo "$W_B1" | cut -c1-8) fw=$W_FW prep=$W_PREP product=$W_PRODUCT guard=$W_G verify=$W_VERIFY persist=$W_PERSIST probation=$W_PROB arm=$W_ARM inputs=$W_INPUTS state=$W_STATE this=$W_THIS imu=$W_IMU lock=$W_LOCK daemon=${W_DREC:-none} ${W_DAP:-failures=none} ap=$W_AP dial=${W_DIAL:-none} alive=$W_DAEMON exit=$W_EXIT startup=${W_START:-none} once=$W_ONCE receipt=$W_RECEIPT up=$W_UP stick=$(waa_on_stick && echo wireless || echo base) -> $WS $WT $WN ${WR:-}"
-    # The story of this start's wireless on the stick, also when SAVE LOGS cannot run: the daemon's
-    # rows since the startup row of THIS boot (the kept log can end with an earlier
-    # boot's), without the periodic ones: every Wi-Fi row (second word ap...; the reason of a
-    # failed try and of its retry; at most 40) and the last 14 others, in their order. The daemon
-    # never writes a key or a PIN there.
-    [ "$W_DBOOT" != "$W_B1" ] || [ -z "$W_B1" ] ||
-        awk -v me="boot=$W_B1" '$2 == "startup" {mine = ($3 == me); if (mine) {n = 0; a = 0; o = 0; seen = 1}}
-             mine && ($2 == "bca" || $2 ~ /^(startup|ap|admission_wait|offers_|no_dial|finish|rfcomm|activation_|projection_activated|tcp_accepted|credential|memory_block|bds_config_missing|listen_unavailable)/) {
-                 row[n] = $0; ap[n] = ($2 ~ /^ap/); if (ap[n]) k[n] = ++a; else k[n] = ++o; n++}
-             END {if (!seen) print "wireless: daemon.log no rows of this start"
-                  for (i = 0; i < n; i++) if (ap[i] ? k[i] > a - 40 : k[i] > o - 14) print "wireless: daemon.log " substr(row[i], 1, 200)}' \
-            "$WAA_DIR/daemon.log" >> "$LOG" 2>/dev/null || :
+    [ ! -s "$OUT.rows" ] || cat "$OUT.rows" >> "$LOG" 2>/dev/null; rm -f "$OUT.rows"
     [ ! -f "$WAA_DIR/launch.log" ] || log_line "wireless: launch.log $(tail -n 1 "$WAA_DIR/launch.log" 2>/dev/null | cut -c1-160)"
     [ ! -f "$WG/waa-launch-refusal" ] || log_line "wireless: refusal $(head -n 1 "$WG/waa-launch-refusal" 2>/dev/null | cut -c1-160)"
     [ ! -f "$ROOT/tmp/waa/state" ] || log_line "wireless: receiver $(head -n 3 "$ROOT/tmp/waa/state" 2>/dev/null | tr '\n' ' ' | cut -c1-400)"
@@ -1252,7 +1276,6 @@ waa_reason_text() {
         *:files) printf '%s' 'car files changed.\nUse MORE, TOOLS, REINSTALL.';;
         *:not_installed) printf '%s' 'AA DR is not installed.\nUse INSTALL first.';;
         *:no_payload) printf '%s' 'this USB stick has no\nwireless parts.';;
-        *:unconfirmed_starts) printf '%s' 'it did not finish starting\n3 times. It returns after a start\nthat runs 2 minutes.';;
         *) printf '%s' 'it is not prepared.\nUse MORE, TOOLS, REINSTALL.';;
     esac
 }
@@ -1290,6 +1313,7 @@ waa_status_text() {
             fi
             case "$WT" in
                 running) W_TEXT='Wireless Android Auto is on\nand running.';;
+                waiting) W_TEXT='Wireless Android Auto is on and\nwaiting for the phone.';;
                 no_dial) W_TEXT='Wireless Android Auto is on, but\nthe phone has not connected.\nOn the phone: Android Auto, forget\nthis car; Bluetooth off and on.\nIf still nothing: pair it again.';;
                 starting) W_TEXT='Wireless Android Auto is on\nand starting. Wait 2 minutes,\nthen press REFRESH.';;
                 no_wifi)   # REFRESH only while its first Wi-Fi try can still be running
@@ -1316,7 +1340,6 @@ waa_status_text() {
                 '') W_TEXT='Wireless Android Auto is on.\nIt starts with the next start.'
                     [ "$W_GEN" != old ] || W_TEXT='Wireless Android Auto is on for\nthe next start only. For every\nstart, press INSTALL first.';;
                 latch) W_TEXT=$(waa_latch_text);;
-                unconfirmed_starts) W_TEXT="Wireless Android Auto is on, but\npaused: $(waa_reason_text)\nBACK, SAVE LOGS keeps the details.";;
                 probation) W_TEXT='Wireless Android Auto is on. AA\nDR checks its install with the\nnext start; it starts with the\none after.';;
                 probation_wait) W_TEXT='Wireless Android Auto is on.\nAA DR is still checking this\nstart; it starts with the next\nstart.';;
                 *) W_TEXT="Wireless Android Auto is on, but it\ncan't start: $(waa_reason_text)";;
@@ -1327,10 +1350,10 @@ waa_status_text() {
     elif [ "$(printf '%s' "$W_TEXT" | awk '{n += gsub(/\\n/, "")} END {print n + 1}')" -lt 5 ]; then W_TEXT="$W_TEXT\n$WAA_NO_OFF"; fi
 }
 # with the setting on, this start is not wireless for a reason of its own (a latch, AA DR, the
-# stick's parts, a run of unconfirmed starts) or wireless stopped in it (not the probation wait)
+# stick's parts) or wireless stopped in it (not the probation wait)
 waa_paused() {
     case "$WS:$WR" in on:|on:probation|on:probation_wait) return 1;; on:*) return 0;; esac
-    [ "$WS" = this ] && case "$WT" in running|no_dial|starting|no_wifi|unconfirmed) false;; *) true;; esac
+    [ "$WS" = this ] && case "$WT" in running|no_dial|waiting|starting|no_wifi|unconfirmed) false;; *) true;; esac
 }
 waa_withdraw() { show_progress 'Turning wireless Android Auto off...'; waa_call --cancel; }
 # TURN OFF from a status screen. In a start with positive evidence that wireless runs (W_LIVE:

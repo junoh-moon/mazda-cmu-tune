@@ -1048,6 +1048,8 @@ waa_read() {
     W_DAP=$(head -n 1 "$WAA_DIR/state" 2>/dev/null | awk 'NF >= 8 {
         print "failures=" ($2 ~ /^[0-9]+$/ ? $2 : "?") " why=" ($6 ~ /^[a-z0-9-]+$/ ? substr($6, 1, 32) : "?") " radio=" ($8 ~ /^[0-2]$/ ? $8 : "?")}')
     W_RADIO=${W_DAP##*radio=}
+    # field 7: the daemon saw the phone's dial of the wireless service in this start (1) or not (0)
+    W_DIAL=$(head -n 1 "$WAA_DIR/state" 2>/dev/null | awk 'NF >= 8 {print ($7 ~ /^[01]$/ ? $7 : "?")}')
     W_DAEMON=no; waa_daemon_alive && W_DAEMON=yes
     W_START=$(awk -v b="boot=$W_B1 " 'NR == 1 {mine = (index($0, b) == 1)} mine && /^failed=/ {f = $1}
         END {if (!mine) print "none"; else if (f != "") print f; else print "launching"}' "$WG/waa-startup" 2>/dev/null)
@@ -1122,19 +1124,19 @@ waa_read() {
         *) WS=this;;
         esac
     fi
-    log_line "wireless: boot=$(echo "$W_B1" | cut -c1-8) fw=$W_FW prep=$W_PREP product=$W_PRODUCT guard=$W_G verify=$W_VERIFY persist=$W_PERSIST probation=$W_PROB arm=$W_ARM inputs=$W_INPUTS state=$W_STATE this=$W_THIS imu=$W_IMU lock=$W_LOCK daemon=${W_DREC:-none} ${W_DAP:-failures=none} ap=$W_AP alive=$W_DAEMON exit=$W_EXIT startup=${W_START:-none} once=$W_ONCE receipt=$W_RECEIPT up=$W_UP stick=$(waa_on_stick && echo wireless || echo base) -> $WS $WT $WN ${WR:-}"
+    log_line "wireless: boot=$(echo "$W_B1" | cut -c1-8) fw=$W_FW prep=$W_PREP product=$W_PRODUCT guard=$W_G verify=$W_VERIFY persist=$W_PERSIST probation=$W_PROB arm=$W_ARM inputs=$W_INPUTS state=$W_STATE this=$W_THIS imu=$W_IMU lock=$W_LOCK daemon=${W_DREC:-none} ${W_DAP:-failures=none} ap=$W_AP dial=${W_DIAL:-none} alive=$W_DAEMON exit=$W_EXIT startup=${W_START:-none} once=$W_ONCE receipt=$W_RECEIPT up=$W_UP stick=$(waa_on_stick && echo wireless || echo base) -> $WS $WT $WN ${WR:-}"
     # The story of this start's wireless on the stick, also when SAVE LOGS cannot run: the daemon's
     # rows about its Wi-Fi, the dial and the session since it started, without the periodic ones
     # (they bury a reason within minutes); the first and the last 14. A failed Wi-Fi start writes
     # "<ms> ap <reason>" right after "ap_start". The daemon never writes a key or a PIN there.
     [ "$W_DBOOT" != "$W_B1" ] || [ -z "$W_B1" ] ||
         awk '$2 == "startup" {n = 0}
-             $2 == "bca" || $2 ~ /^(startup|ap|offers_|no_dial|finish|rfcomm|activation_|projection_activated|tcp_accepted|credential|memory_block|bds_config_missing|listen_unavailable)/ {row[n++] = $0}
+             $2 == "bca" || $2 ~ /^(startup|ap|admission_wait|offers_|no_dial|finish|rfcomm|activation_|projection_activated|tcp_accepted|credential|memory_block|bds_config_missing|listen_unavailable)/ {row[n++] = $0}
              END {for (i = 0; i < n; i++) if (i < 14 || i >= n - 14) print row[i]}' "$WAA_DIR/daemon.log" 2>/dev/null |
             cut -c1-200 | while IFS= read -r line; do log_line "wireless: daemon.log $line"; done
     [ ! -f "$WAA_DIR/launch.log" ] || log_line "wireless: launch.log $(tail -n 1 "$WAA_DIR/launch.log" 2>/dev/null | cut -c1-160)"
     [ ! -f "$WG/waa-launch-refusal" ] || log_line "wireless: refusal $(head -n 1 "$WG/waa-launch-refusal" 2>/dev/null | cut -c1-160)"
-    [ ! -f "$ROOT/tmp/waa/state" ] || log_line "wireless: receiver $(head -n 3 "$ROOT/tmp/waa/state" 2>/dev/null | tr '\n' ' ' | cut -c1-300)"
+    [ ! -f "$ROOT/tmp/waa/state" ] || log_line "wireless: receiver $(head -n 3 "$ROOT/tmp/waa/state" 2>/dev/null | tr '\n' ' ' | cut -c1-400)"
 }
 # One wireless dialog: two buttons ($2 $3) or three ($2 $3 $4). answer = 0, 1 (or 2 when a third
 # button was rendered); anything else is 9 (no usable answer). The first-boot confirmation runs

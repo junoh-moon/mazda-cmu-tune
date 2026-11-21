@@ -373,11 +373,25 @@ if (USB / 'waa_arm.sh').exists():
     check("wireless stick: the status screen is a real reading, not \"Can't tell\"", "Can't tell" not in d, d)
     check('wireless stick, after INSTALL and one confirmed restart: off with TURN ON (screen 2)',
           'Wireless Android Auto is off.' in st, st)
-    check('wireless status run changed nothing: no authorization, sm.conf and autostart as before, guard bytes back',
-          not (WG / 'waa-arm').exists() and md5(F / 'jci/sm/sm.conf') == SM_W and md5(F / 'usr/bin/autostart') == AUTO_W
+    check('wireless status run changed nothing: not on, sm.conf and autostart as before, guard bytes back',
+          not (WG / 'waa-on').exists() and md5(F / 'jci/sm/sm.conf') == SM_W and md5(F / 'usr/bin/autostart') == AUTO_W
           and g.read_bytes() == keep and not rb.strip())
     rc, res = rebaseline_check()
     check('wireless status run: AA DR still matches', (rc, res) == (0, 'result=match'), f'{rc} {res}')
+    # TURN ON (owner decision 2026-11-21: on until TURN OFF or REMOVE): the same read-only
+    # wrapper for the screens; the stick's waa_arm.sh asks the testing build of the guard.
+    g.unlink(); g.write_text(f'#!/bin/sh\nexec {GUARD} "$@"\n'); g.chmod(0o755)
+    try:
+        r, d, rb = run_touch('@WIRELESS AA', '@TURN ON', '@TURN ON', '@LATER', '@BACK', '@MORE', '@CLOSE',
+                             label=f'v{NEW}-wireless-turn-on')
+    finally:
+        g.unlink(); g.write_bytes(keep); os.chmod(g, mode)
+    check('TURN ON: on, "It starts with the next start.", no restart asked for (LATER)',
+          (WG / 'waa-on').exists() and 'It starts with the next start.' in d.replace('\\n', ' ') and not rb.strip(), d)
+    boot(enable=False)
+    attempt = dict(l.split('=', 1) for l in (WG / 'persist-state').read_text().splitlines()[1:])['attempt_trial']
+    check('the next start is wireless (the guard selected the candidate)',
+          '/data_persist/mx5-aa-dr/waa/libwaa-jciaapa.so' in Path(attempt).read_text(), attempt)
 else:
     print('     (no wireless parts on this stick: the wireless checks do not apply)', flush=True)
 

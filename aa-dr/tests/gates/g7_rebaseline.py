@@ -9,10 +9,11 @@ Menu 1, a product boot, then: --check (read-only), a no-op register, another
 tool's edit of /jci/sm/sm.conf, a changed register (result=done, the next boot
 is a complete product with the new file), --check again. With a bundle that
 carries waa_arm.sh and --bt-stock (the pinned stock Bluetooth pair copied into
-the replica so menu 1 prepares the optional wireless candidate): a pending
-wireless authorization is withdrawn by the no-op register and by the changed
-one, the candidate is invalidated by the changed one, and no later boot is
-wireless. Before the rebaseline.sh fix (validation/WAA_INSTALLER_UNIT2_2026-11-18.md)
+the replica so menu 1 prepares the optional wireless candidate): wireless is
+turned on; the no-op and the changed register keep it on (owner decision
+2026-11-21: on until TURN OFF or menu 4); the changed one rebuilds the
+candidate from the edited template; the probation boot after it is the
+product, the boot after that wireless with the edited file. Before the rebaseline.sh fix (validation/WAA_INSTALLER_UNIT2_2026-11-18.md)
 the changed register failed here with 'Cannot resolve directory: enabled'.
 Exit 0 pass, 1 fail, 77 skip."""
 import argparse
@@ -54,7 +55,7 @@ def main():
 
     def arm(tag):
         rc, screen = r.guest(['/bin/sh', '/tmp/mnt/sda1/waa_arm.sh'], label=f'waa_arm.sh ({tag})')
-        r.check(f'{tag}: wireless authorization pending', rc == 0 and (g / 'waa-arm').is_file(), last_line(screen))
+        r.check(f'{tag}: wireless turned on', rc == 0 and (g / 'waa-on').is_file(), last_line(screen))
 
     r.emit('\n#### 1. Install and one product boot')
     rc, screen = r.menu('1\n0\n', 'menu 1 install')
@@ -71,13 +72,12 @@ def main():
     rc, screen = r.guest(['/bin/sh', TOOL, '--check'], label='rebaseline --check')
     r.check('--check: result=match rc 0', rc == 0 and last_line(screen) == 'result=match', last_line(screen))
     if waa:
-        r.check('--check is read-only: authorization still pending', (g / 'waa-arm').is_file())
+        r.check('--check is read-only: wireless still on', (g / 'waa-on').is_file())
     rc, screen = r.guest(['/bin/sh', TOOL], label='rebaseline (no-op register)')
     r.check('no-op register: result=done rc 0', rc == 0 and last_line(screen) == 'result=done', last_line(screen))
     if waa:
-        r.check('no-op register withdrew the authorization', not (g / 'waa-arm').exists())
-        r.check('no-op register kept the candidate', (g / 'normal.waa.trial').is_file())
-        arm('before the changed register')
+        r.check('no-op register kept wireless on and the candidate',
+                (g / 'waa-on').is_file() and (g / 'normal.waa.trial').is_file())
 
     r.emit("\n#### 3. Another tool edits /jci/sm/sm.conf; register again")
     sm = r.root / 'jci/sm/sm.conf'
@@ -90,15 +90,18 @@ def main():
             last_line(screen))
     r.check('no mount-path error', 'Cannot resolve directory' not in screen)
     if waa:
-        r.check('changed register withdrew the authorization and the candidate',
-                not (g / 'waa-arm').exists() and not (g / 'normal.waa.trial').exists())
+        cand = (g / 'normal.waa.trial').read_text(errors='replace') if (g / 'normal.waa.trial').is_file() else ''
+        r.check('changed register kept wireless on and rebuilt the candidate from the edited template',
+                (g / 'waa-on').is_file() and 'another tool: service trimmed' in cand and WAA_TOKEN in cand)
     rc, screen = r.guest(['/bin/sh', TOOL, '--check'], label='rebaseline --check after register')
     r.check('--check: match after register', rc == 0 and last_line(screen) == 'result=match', last_line(screen))
     for n in (1, 2):
         chosen = r.autostart_boot(f'boot {n} after register')
         text = (r.root / chosen.lstrip('/')).read_text(errors='replace') if r.selected(chosen) else ''
-        r.check(f'boot {n}: complete product with the edited file, not wireless',
-                r.trial_complete(chosen) and 'another tool: service trimmed' in text and WAA_TOKEN not in text, chosen)
+        wireless = waa and n == 2     # boot 1 is the probation boot of the new enablement
+        r.check(f'boot {n}: complete product with the edited file, ' + ('wireless' if wireless else 'not wireless'),
+                r.trial_complete(chosen) and 'another tool: service trimmed' in text and
+                (WAA_TOKEN in text) == wireless, chosen)
     return r.summary('G7 rebaseline')
 
 

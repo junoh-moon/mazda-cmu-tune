@@ -153,11 +153,12 @@ def main():
     # --pattern keeps only the cut points whose step matches the regular
     # expression (e.g. the steps naming waa files); --bt-stock copies the
     # pinned stock Bluetooth pair into the replica (menu 1 then prepares the
-    # IMU option and the wireless candidate); --waa-arm authorizes a wireless
-    # boot (the bundle's waa_arm.sh) before the uninstall phase.
+    # IMU option and the wireless candidate); --waa-on (old name --waa-arm)
+    # turns wireless on (the bundle's waa_arm.sh) before the uninstall phase:
+    # every later boot is wireless until menu 4 turns it off.
     ap.add_argument('--pattern', default=os.environ.get('MX5DR_G9_PATTERN'))
     ap.add_argument('--bt-stock', action='store_true')
-    ap.add_argument('--waa-arm', action='store_true')
+    ap.add_argument('--waa-on', '--waa-arm', dest='waa_arm', action='store_true')
     a = ap.parse_args()
     if not a.candidate:
         emu.skip('--candidate (or MX5DR_GATE_CANDIDATE) is required')
@@ -227,8 +228,8 @@ def main():
         base.check('uninstall phase prepared: product running', rc == 0 and inst.trial_complete(chosen), chosen)
         if a.waa_arm:
             rc, screen = inst.guest(['/bin/sh', '/tmp/mnt/sda1/waa_arm.sh'], label='prepare: waa_arm.sh')
-            base.check('uninstall phase prepared: wireless authorization pending',
-                       rc == 0 and (inst.base / 'guard/waa-arm').is_file(), f'rc={rc}')
+            base.check('uninstall phase prepared: wireless on',
+                       rc == 0 and (inst.base / 'guard/waa-on').is_file(), f'rc={rc}')
         reset_counter(inst)
         run_phase('uninstall', inst, '4\n', 'menu 4 on a running product')
     total = len(results)

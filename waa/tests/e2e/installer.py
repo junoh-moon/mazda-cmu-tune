@@ -195,9 +195,60 @@ exit "$rc"
         # this boot only; the setting stays until TURN OFF or menu 4.
         r.check('SAVE LOGS kept the wireless setting', (r.base / 'guard/waa-on').is_file()
                 and not (r.base / 'guard/waa-arm').exists())
+
+        # The starts that follow, each with the real guard as the owned autostart block runs it:
+        # select, the SM with that trial, confirm about 90 s later. "wireless=1": the trial
+        # carries the shim (the candidate), "wireless=0": the canonical product.
+        def start(label):
+            r.reboot(label)
+            return r.sh(r'''trial=$(/data_persist/mx5-aa-dr/guard/mx5dr-guard select /jci/sm/sm.conf) || exit 1
+rm -rf /proc/266; mkdir -p /proc/266/fd
+printf '%s\000' /jci/sm/sm -f "$trial" -e /tmp/smevents.txt > /proc/266/cmdline
+ln -s /jci/sm/sm /proc/266/exe; echo '[SM]MainThread' > /proc/266/comm; touch /proc/266/maps
+echo "wireless=$(grep -c /data_persist/mx5-aa-dr/waa/libwaa-jciaapa.so "$trial")"
+/data_persist/mx5-aa-dr/guard/mx5dr-guard confirm''', label)
+        stop = r.base.parent / 'waa/daemon.stop'
+        latch = r.base.parent / 'waa/disable-next-start'
+        rc, out = start('start after SAVE LOGS')
+        r.check('the next start is wireless again by itself; SAVE LOGS\' stop is retired',
+                rc == 0 and 'wireless=1' in out and not stop.exists())
+        # The CMU resets itself in that wireless start: the SM writes a reset report (/data/*.out)
+        # before it stops the watchdog, as on the car (guard report_fingerprint).
+        rc, out = r.sh('echo "replica reset report" > /data/replica-reset.out', 'SM reset report')
+        rc, out = start('start after the reset in a wireless start')
+        r.check('after a reset in a wireless start: normal, the reset latch written',
+                rc == 0 and 'wireless=0' in out and latch.is_file()
+                and latch.read_text().startswith('reason=reset-in-wireless-boot '))
+        rc, out = start('start with the reset latch')
+        r.check('the latch keeps the next start normal too', rc == 0 and 'wireless=0' in out)
+        # SAVE LOGS in this ordinary start: finish, export, then prune of the verified archive.
+        before = {p.name for p in (r.root / 'tmp/mnt/sda1').glob('mx5dr-logs-*')}
+        rc, out = r.sh('''echo fixture-journal > /data_persist/mx5-aa-dr/logs/trace.0.jsonl
+cat /proc/sys/kernel/random/boot_id > /data_persist/mx5-aa-dr/logs/capture.done
+/bin/sh /tmp/mnt/sda1/finish_capture.sh
+MX5DR_FINISH_RC=$? /bin/sh /tmp/mnt/sda1/export_logs.sh /tmp/mnt/sda1''', 'SAVE LOGS with the latch', timeout=220)
+        new = [p for p in (r.root / 'tmp/mnt/sda1').glob('mx5dr-logs-*.tar*')
+               if p.name not in before and not p.name.endswith('.sha256')]
+        ok = rc == 0 and 'wireless_export=verified' in out and len(new) == 1
+        if ok:
+            rc, out = r.sh('cd /tmp/mnt/sda1 || exit 1\nsh prune_logs.sh "/tmp/mnt/sda1/' + new[0].name + '"',
+                           'Prune after the save with the latch')
+            ok = rc == 0 and 'waa_latch=cleared' in out
+        r.check('a verified SAVE LOGS clears the reset latch', ok and not latch.exists())
+        rc, out = start('start after the verified save')
+        r.check('wireless again without a new TURN ON', rc == 0 and 'wireless=1' in out)
+        rc, out = r.guest(['/bin/sh', '/data_persist/mx5-aa-dr/tools/waa_arm.sh', '--cancel'], label='TURN OFF')
+        r.check('TURN OFF', rc == 0 and 'waa_arm_result=canceled' in out and not (r.base / 'guard/waa-on').exists())
+        rc, out = start('start after TURN OFF')
+        r.check('after TURN OFF the next start is normal', rc == 0 and 'wireless=0' in out)
         rc, out = r.guest(['/bin/sh', '/tmp/mnt/sda1/uninstall.sh'], label='Disarm and remove policy')
         r.check('uninstalled, wireless turned off', rc == 0 and not (r.base / 'guard/waa-on').exists())
         r.reboot('off boot')
+        # Menu 4's stop wrote daemon.stop again (the starts since SAVE LOGS retired it): the
+        # private state changed after the last verified save, so menu 6 needs a new one first,
+        # as the touch REMOVE does after its restart (save, then delete).
+        rc, out = r.sh('/bin/sh /tmp/mnt/sda1/export_logs.sh /tmp/mnt/sda1', 'Save after the removal', timeout=220)
+        r.check('the save after the removal is verified', rc == 0 and 'wireless_export=verified' in out)
         state_log = r.base.parent / 'waa/daemon.log'
         saved_log = state_log.read_bytes()
         state_log.write_bytes(b'x' + saved_log[1:])

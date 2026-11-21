@@ -44,7 +44,10 @@ with tempfile.TemporaryDirectory(prefix="waa-ap-safety-") as tmp:
     v6.symlink_to(kernel_one())      # back to the car's state: a kernel file reading 1
     (d / "fail-hostapd").touch()
     (d / "dmesg").write_text("[ 30.1] usb 2-1: new device\n[ 31.2] wlcore: ERROR firmware boot failed\n"
-                             "[ 31.3] cfg80211: Calling CRDA to update world regulatory domain\n")
+                             "[ 31.3] cfg80211: Calling CRDA to update world regulatory domain\n"
+                             "[ 31.4] wl12xx: ssid = FIXTURE-NETWORK-NAME\n"
+                             "[ 31.5] wl12xx: ERROR No SSID in beacon!\n"
+                             "[ 31.6] wlan0: new bssid 02:10:20:30:40:50\n")
     r = call("up", "6", "5288")
     assert r.returncode and "hostapd exited status=42" in r.stderr, r.stderr
     # adv1 C4 (opus-b F6): the start failure says why, on the failure path only.
@@ -52,6 +55,11 @@ with tempfile.TemporaryDirectory(prefix="waa-ap-safety-") as tmp:
                 "kernel [ 31.2] wlcore: ERROR firmware boot failed", "kernel [ 31.3] cfg80211: Calling CRDA"):
         assert row in r.stderr, (row, r.stderr)
     assert "usb 2-1" not in r.stderr
+    # round 11: a row that names the network never; the driver's fixed error rows about it and
+    # the rows with the AP's address stay
+    assert "FIXTURE-NETWORK-NAME" not in r.stderr, r.stderr
+    for row in ("kernel [ 31.5] wl12xx: ERROR No SSID in beacon!", "kernel [ 31.6] wlan0: new bssid"):
+        assert row in r.stderr, (row, r.stderr)
     assert (d / "hostapd-stdin").read_text() == "/dev/null", (d / "hostapd-stdin").read_text()
     (d / "fail-hostapd").unlink()
     (d / "hostapd-state").write_text("COUNTRY_UPDATE")

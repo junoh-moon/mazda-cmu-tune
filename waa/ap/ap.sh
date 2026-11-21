@@ -288,9 +288,10 @@ preflight() {
 start_evidence() {
     log "hostapd raw_state=${raw_state:-none} status_rc=${status_rc:-none}"
     radio_evidence
-    # (never a line that names the network: "ssid", but "bssid" lines stay)
+    # (never a line that names the network: of the rows with "ssid" only the driver's fixed
+    # ERROR rows stay, which carry no value and can be the reason itself; "bssid" rows stay)
     dmesg 2>/dev/null | grep -E 'wl1271|wl12xx|wlcore|cfg80211|mac80211|wlan0:|phy0:' |
-        grep -v -i -E '(^|[^b])ssid' | tail -n 5 |
+        awk 'tolower($0) !~ /(^|[^b])ssid/ || / ERROR /' | tail -n 5 |
         while IFS= read -r line; do log "kernel $line"; done
 }
 

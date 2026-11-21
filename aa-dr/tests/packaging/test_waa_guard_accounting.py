@@ -60,10 +60,10 @@ class Accounting(w.WithGuard):
         self.assertEqual(state(self.base)['probation'], 'yes')         # cleared only at the next select
         self.assertEqual(self.selected(3), self.i.candidate())         # the start after it: wireless
 
-    def test_wireless_reset_in_probation_leaves_the_product_running(self):
-        # opus-a's sequence, with the procedure A1 now enforces: boot 1 is the
-        # confirmed product boot, boot 2 is wireless AND still nominally in
-        # probation (evaluate() clears it only at boot 2's own select). Round 9
+    def test_wireless_resets_leave_the_product_running(self):
+        # Boot 1 is the confirmed product boot (it ends the probation at boot
+        # 2's select: a wireless boot is never a probation boot), boot 2 and
+        # boot 3 are wireless and each ends in an SM board reset. Round 9
         # P2 (owner 2026-11-22): the wireless part follows AA DR's own reset
         # rules: one reset (mark W) changes nothing, two without a confirmed
         # start between latch it. AA DR's counters never move for them.

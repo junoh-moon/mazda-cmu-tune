@@ -212,7 +212,8 @@ const unsigned HEALTHY_RULE_ATTEMPTS=3;  // attempts since the last healthy mark
 // a parking manoeuvre ends a boot before the confirmation, so the old
 // three-unconfirmed and probation-unconfirmed trips switched the product off
 // in ordinary use. Only the SM reset-report rules trip. The consecutive
-// counter is kept (saturating) for diagnostics.
+// counter is kept (saturating) for diagnostics, and a run of three keeps the
+// next boot from being wireless (waa_select, no latch).
 const unsigned UNCONFIRMED_CAP=3;        // saturation of the diagnostic counter
 const unsigned RECENT_WINDOW=10;         // attempts kept in `recent`
 const unsigned RECENT_RESET_TRIP=3;      // failed_reset attempts within the window
@@ -817,12 +818,24 @@ std::string waa_inputs_bounded(const std::string&canonical,const std::string&bt,
 // known: true when `content` now is the wireless candidate (the canonical
 // bytes then move to `canonical`). `probation`: the product's, after this
 // selection's judgement (an update's own confirmation boot stays normal).
-bool waa_select(std::string&content,std::string&canonical,const std::string&boot,unsigned index,const std::string&bt,bool probation){
+// `unconfirmed`: the product's run of unconfirmed boots after this judgement.
+// From WAA_UNCONFIRMED_PAUSE on this boot is normal: a boot that dies before
+// its confirmation without an SM report (a kernel hang or panic) looks like a
+// short drive, and AA DR's own rules have nothing for it (AA DR cannot cause
+// one). If the radio's AP start, at about 72 s of uptime, took the kernel
+// down, every boot would die there, and the stick's first screen comes at 72
+// to 82 s: no TURN OFF could be pressed (round 10, fable-b; owner's choice
+// 2026-11-22). So: wireless three times, then a normal boot that shows the
+// pause and offers TURN OFF; a boot that stays up to its confirmation (about
+// 2 minutes) lets wireless return by itself. No latch.
+const unsigned WAA_UNCONFIRMED_PAUSE=3;
+bool waa_select(std::string&content,std::string&canonical,const std::string&boot,unsigned index,const std::string&bt,bool probation,unsigned unconfirmed){
  if(waa_state!=1||waa_same_boot)return false;
  std::string no,candidate,on_boot;
  if(!waa_parse_on(waa_request,on_boot))no="on_invalid";
  else if(on_boot==boot)no="turned_on_this_boot";
  else if(probation)no="probation";
+ else if(unconfirmed>=WAA_UNCONFIRMED_PAUSE)no="unconfirmed_starts";
  else if(index!=3)no="wcp";
  else if(bt.compare(0,4,"yes:")==0)no="imu_on";
  else if(bt!="no:off"&&bt!="no:not_installed")no="imu_not_off";
@@ -911,7 +924,7 @@ int select_persistent(unsigned index,const std::string&expected){
  hang_point("bt-recorded");
  // Optional wireless AA: only with a request this invocation claimed.
  std::string canonical;
- bool wireless=waa_select(content,canonical,boot,index,bt,s.probation=="yes");
+ bool wireless=waa_select(content,canonical,boot,index,bt,s.probation=="yes",s.unconfirmed);
  std::vector<char> d;int td=stage_trial(content,d);
  if(td<0&&wireless){wireless=false;waa_finish(false,"trial_write_failed");td=stage_trial(canonical,d);}
  if(td<0)DECLINE("trial_write_failed");

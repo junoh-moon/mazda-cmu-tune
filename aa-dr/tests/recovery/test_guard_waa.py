@@ -230,8 +230,7 @@ class Waa(test_guard_persistent.Fixture):
     def staged(self, n, name='sm.conf', env=None, up=True):
         """Boot n selects. `up`: it stays up to its confirmation (the
         autostart block's `confirm` 90 s later), as an ordinary drive does;
-        False: it ends before (a short drive, a crash without an SM report).
-        Three unconfirmed boots in a row pause wireless (G2)."""
+        False: it ends before (a short drive, a crash without an SM report)."""
         self.boot(n)
         r = self.select(name, env=env)
         self.assertEqual(r.returncode, 0, r.stderr)
@@ -1202,8 +1201,15 @@ class Waa(test_guard_persistent.Fixture):
     def test_reset_runs_follow_aa_drs_rules(self):
         """W C W: the confirmed start ends the run, no latch. W C W C W: three
         in the window, latch. W U W: an unconfirmed start does not end the run,
-        latch."""
-        for i, (seq, latches) in enumerate((('WCW', False), ('WCWCW', True), ('WUW', True))):
+        latch. Round 10: three W in exactly ten marks latch; with the first
+        one aged out and a confirmed start between the other two, no latch; a
+        W in a full window is a state the guard still reads. (A W followed by
+        nine unconfirmed starts and another W cannot happen: after three
+        unconfirmed starts no start is wireless until a confirmed one, which
+        ends the run.)"""
+        for i, (seq, latches) in enumerate((('WCW', False), ('WCWCW', True), ('WUW', True),
+                                            ('WCCCWCCCCW', True), ('WCCCCWCCCCW', False),
+                                            ('CCCCCCCCCCW', False), ('WUUW', True))):
             with self.subTest(seq=seq):
                 if i:
                     self.doCleanups(); self.setUp()       # a fresh car for each sequence
@@ -1223,6 +1229,19 @@ class Waa(test_guard_persistent.Fixture):
                     self.assertFalse(os.path.lexists(self.wstate / 'disable-next-start'))
                 self.assertEqual(self.state()['fail_count'], '0')
 
+    def test_an_aa_dr_reset_does_not_count_toward_the_wireless_pause(self):
+        """Round 10 (fable-a F1): a reset in a start that was not wireless is
+        AA DR's (mark R, its fail_count). With one wireless reset after it the
+        wireless part has one, not two: no latch."""
+        self.turn_on()
+        self.expect_canonical(1, 'wcp', name='sm_WCP.conf')
+        self.reset_during('the WCP start 1')      # judged at start 2: R
+        self.wireless_reset(2)                    # judged at start 3: W
+        self.expect_wireless(3)
+        self.assertFalse(os.path.lexists(self.wstate / 'disable-next-start'))
+        st = self.state()
+        self.assertEqual((st['fail_count'], st['recent'][-2:]), ('1', 'RW'))
+
     def test_a_latch_that_cannot_be_written_turns_the_setting_off(self):
         """Fail closed: at the trip rules without the latch, the setting
         itself goes, so a lost latch never lets wireless go on."""
@@ -1236,14 +1255,32 @@ class Waa(test_guard_persistent.Fixture):
         self.assertFalse(self.g('waa-on').exists())
         self.expect_canonical(4, None)
 
-    def test_unconfirmed_starts_never_change_anything_for_wireless(self):
-        """P1 (owner 2026-11-22): as for AA DR, starts that end before their
-        confirmation never stop wireless."""
+    def test_a_run_of_unconfirmed_starts_pauses_wireless_until_one_is_confirmed(self):
+        """Round 10 (fable-b 1; the owner's choice 2026-11-22, round 8's G2
+        back): three starts in a row that end before the confirmation (a
+        crash at the radio start without an SM report looks like short
+        drives, and the stick's screen comes too late to turn it off) make
+        the next start normal with its own reason; no latch; the first
+        confirmed start lets wireless return by itself."""
         self.turn_on()
-        for n in range(1, 7):
-            self.expect_wireless(n, up=False)
-        self.assertEqual(self.state()['unconfirmed_count'], '3')
+        for n in (1, 2, 3):
+            self.unconfirmed_wireless(n)
+        self.expect_canonical(4, 'unconfirmed_starts', up=False)   # normal, the setting stays
+        self.assertFalse(os.path.lexists(self.wstate / 'disable-next-start'))
+        self.assertTrue(self.g('waa-on').is_file())
+        self.expect_canonical(5, 'unconfirmed_starts', up=False)   # 4 ended unconfirmed too: still normal
+        self.expect_canonical(6, 'unconfirmed_starts')             # 6 stays up to its confirmation
         self.expect_wireless(7)
+
+    def test_a_confirmed_start_resets_the_run_of_unconfirmed_starts(self):
+        """U, C, U, U: the run was reset by the confirmed start, so the next
+        start is wireless."""
+        self.turn_on()
+        self.unconfirmed_wireless(1)
+        self.confirmed_wireless(2)
+        self.unconfirmed_wireless(3)
+        self.unconfirmed_wireless(4)
+        self.expect_wireless(5)
 
     def test_an_unreadable_record_at_the_judgement_is_the_wireless_part(self):
         """Round 9 A (codex-a 1, codex-b 1): a confirmed wireless start, an SM

@@ -17,15 +17,21 @@ prepare_storage
 mount_rw "$ROOT/jci/sm"
 mount_rw "$ROOT/usr/bin"
 # A running wireless trial is stopped first (menu/mount lock held, before any
-# policy change or the guard lock): stop_waa publishes daemon.stop, cancels a
-# pending authorization through the guard and joins the daemon's exit. A
-# timeout defers the removal and leaves everything in place.
+# policy change or the guard lock): stop_waa publishes daemon.stop and joins
+# the daemon's exit. A timeout defers the removal and leaves everything in
+# place.
 if [ -e "$persist/waa" ] || [ -L "$persist/waa" ]; then
     waa_stop_capture --menu-locked || fail 'Wireless stop incomplete: removal deferred, the installed product and its policy are kept, nothing changed. Retry menu 4.'
 fi
-# A pending wireless AA authorization goes first, through the guard (under its
-# lock, checked); unresolved stops menu 4 before anything else changes.
-waa_disarm || fail 'Cannot revoke the pending wireless AA authorization (the guard is busy or storage failed); nothing changed. Try again.'
+# The owner's wireless setting goes first, through the guard (under its lock,
+# checked); unresolved stops menu 4 before anything else changes. The touch
+# screen's repair of an interrupted update (menu 4, then 1: MX5DR_REPAIR=1)
+# keeps it, as an update does (round 8 S2); an explicit REMOVE does not.
+if [ "${MX5DR_REPAIR:-}" = 1 ]; then
+    waa_update_disarm || fail 'Cannot revoke the pending wireless AA authorization (the guard is busy or storage failed); nothing changed. Try again.'
+else
+    waa_disarm || fail 'Cannot revoke the pending wireless AA authorization (the guard is busy or storage failed); nothing changed. Try again.'
+fi
 rm -f "$BASE/guard/arm" "$BASE/guard/persist" "$BASE/guard/waa-prepare"
 # The product loaded in this boot keeps running until the reboot (menu 5): ask
 # its worker to stop replacing (it drops to observe-only within a second) so

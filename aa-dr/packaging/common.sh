@@ -840,7 +840,7 @@ waa_update_disarm() {
         waa_legacy=yes
         rm -f "$BASE/guard/$waa_name" 2>/dev/null || rmdir "$BASE/guard/$waa_name" 2>/dev/null || return 1
     done
-    [ "$waa_legacy" = no ] || echo 'Wireless AA authorization revoked.'
+    [ "$waa_legacy" = no ] || echo 'An old one-start wireless AA request was removed (the wireless setting is unchanged).'
 }
 # True when the current boot runs the wireless candidate (a positive
 # guard/waa-last of this kernel boot): its files stay until a verified new boot.

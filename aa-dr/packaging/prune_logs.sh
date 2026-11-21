@@ -62,7 +62,7 @@ fi
 # The wireless stop marker after a reset in a wireless boot (the guard's reason
 # reset-in-wireless-boot) is cleared by a verified, completed save: only after the exported
 # journals were deleted and synced (or there were none), and only when its exact bytes are in
-# the archive (the receipt row, checked again here). Turning wireless on stays a deliberate, one-start action.
+# the archive (the receipt row, checked again here). The owner's setting (guard/waa-on) is not touched: it applies again by itself.
 # The product's own logs/disable-next-start and bt-fail are not touched. The rows say what is
 # true: cleared, kept (the file is still there) or unlinked_not_synced (its removal may not
 # survive a power cut). The exit trap's read-only remount comes after the row; no commit

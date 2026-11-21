@@ -27,6 +27,18 @@ if [ -e "$persist/waa" ] || [ -L "$persist/waa" ] || [ -d "$BASE/waa" ]; then
     [ -n "$ROOT" ] && [ "${MX5DR_FIXTURE_MOUNT_LOCK:-}" != 1 ] || lock_mounts
     waa_stop_capture --menu-locked || fail 'Incomplete capture: wireless stop unconfirmed; retain all logs'
 fi
+# A start the guard did not select (guard/last-boot names another, earlier boot) never
+# started the collector (the autostart block starts it only with a selected
+# trial): with no PID marker and its lock free nothing writes these logs, so
+# they are complete as they are (round 8 S2: the stock start after an
+# interrupted update has no collector to acknowledge a freeze).
+last=$(cat "$BASE/guard/last-boot" 2>/dev/null) || last=
+if [ -f "$BASE/guard/last-boot" ] && [ ! -L "$BASE/guard/last-boot" ] && valid_boot_id "$last" && [ "$last" != "$boot_id" ] &&
+   [ ! -e "$BASE/logs/collector.pid" ] && [ ! -L "$BASE/logs/collector.pid" ] &&
+   { [ ! -e "$BASE/logs/collector.lock" ] || ( exec 9< "$BASE/logs/collector.lock" && flock -n 9 ); }; then
+    echo 'This boot started no AA DR collector (stock start): nothing to freeze. Export logs now, before another boot.'
+    exit 0
+fi
 # Fixture-only shortened deadlines make rejection tests fast; target always 15s.
 limit=15
 if [ -n "$ROOT" ]; then

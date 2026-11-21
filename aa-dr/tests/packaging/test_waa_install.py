@@ -147,7 +147,7 @@ class Install(unittest.TestCase):
     def test_prepared_candidate_payload_and_xml(self):
         add_payload(self.bundle)
         r = self.i.install()
-        self.assertIn('Wireless AA (optional) prepared, not authorized', r.stdout)
+        self.assertIn('Wireless AA (optional) prepared; it is off until TURN ON on the touch screen.', r.stdout)
         self.assertEqual(self.i.prepare_record(), 'mx5dr-waa-prepare-v1\nprepared=yes\nreason=ok\n')
         # The daemon's private state directory, provisioned root-only (0700).
         state = self.root / 'data_persist/waa'
@@ -202,7 +202,7 @@ class Install(unittest.TestCase):
         (self.bundle / 'SHA256SUMS').write_text('%s  waa/waa-daemon\n' % ('0' * 64))
         r = self.i.install(ok=False)
         self.assertIn('Bundle checksum mismatch', r.stderr)
-        self.assertIn('Wireless AA authorization revoked.', r.stdout)
+        self.assertIn('An old one-start wireless AA request was removed', r.stdout)
         self.assertFalse((self.guard_dir / 'waa-arm').exists())
         (self.bundle / 'SHA256SUMS').unlink()
         # Free space for the base install but not for the optional share.
@@ -346,7 +346,8 @@ class Install(unittest.TestCase):
             (self.guard_dir / 'waa-arm').write_text('pending\n')
             (self.guard_dir / 'waa-consumed').write_text('used\n')
             r = self.i.install(guard=guard)
-            self.assertIn('Wireless AA authorization revoked.', r.stdout)
+            self.assertIn('An old one-start wireless AA request was removed' if guard else
+                          'Wireless AA authorization revoked.', r.stdout)
             self.assertFalse((self.guard_dir / 'waa-arm').exists())
             self.assertFalse((self.guard_dir / 'waa-consumed').exists())
         (self.guard_dir / 'waa-on').write_text('mx5dr-waa-on-v1\nboot_id=30000001-1234-4234-8234-0123456789ab\n')
@@ -696,7 +697,7 @@ class WithGuard(unittest.TestCase):
         shutil.copy2(REPO / 'packaging/waa_space.sh', self.bundle / 'waa_space.sh')
         # H2/H3: prepared and guard-accepted.
         r = self.i.install()
-        self.assertIn('prepared, not authorized', r.stdout)
+        self.assertIn('prepared; it is off until TURN ON', r.stdout)
         auto = self.i.fx.autostart.read_text()
         self.assertEqual(auto.count('start_waa.sh'), 1)
         normal = auto.split('BEGIN SMCFG_NORMALMODE')[1].split('END SMCFG_NORMALMODE')[0]
@@ -971,6 +972,100 @@ class WithGuard(unittest.TestCase):
         self.boot(1)
         self.assertEqual(self.script('waa_arm.sh').returncode, 0)
         self.assertEqual(self.select(2), self.i.candidate())     # boot 2 runs the candidate
+
+    def test_base_stick_update_in_a_wireless_boot_keeps_its_runtime_files(self):
+        """S1 (codex-a 3): INSTALL from a stick without the wireless payload in
+        a wireless start. The running SM still names this start's private XML
+        and shim, and the stop of a later REMOVE in the same start needs the AP
+        helpers: only the candidate goes (no wireless at the next start), the
+        rest stays until the restart, and REMOVE then works in this start."""
+        self.wireless_boot()
+        trial = Path((self.base / 'guard/waa-last').read_text().split('trial=')[1].strip())
+        (self.bundle / 'waa').rename(self.bundle / 'offline')
+        (self.bundle / 'stop_waa.sh').unlink()      # a base stick: the helper comes from flash
+        (self.bundle / 'waa_arm.sh').unlink()
+        r = self.i.install()
+        self.assertIn('waa_stop=', r.stdout)
+        for rel in ('waa/BdsConfiguration.xml', 'waa/libwaa-jciaapa.so', 'waa/waa-daemon', 'waa/ap/ap.sh',
+                    'waa/ap/lib.sh', 'waa/payload.sha256', 'guard/waa-on'):
+            self.assertTrue((self.base / rel).exists(), rel)
+        self.assertFalse((self.base / 'guard/normal.waa.trial').exists())
+        self.assertIn(WAA_XML, trial.read_text())
+        # After a stop the AP run directory keeps its two lock files.
+        run = self.root / 'var/run/waa-ap'
+        run.mkdir(parents=True, exist_ok=True)
+        for name in ('control.lock', 'session.lock'):
+            (run / name).touch()
+        # The car's BusyBox 1.19 spells `timeout -t SECS -s SIG` (the host's not).
+        stub = Path(self.root.parent) / 'car-busybox'
+        stub.mkdir(exist_ok=True)
+        (stub / 'busybox').write_text('#!/bin/sh\n[ "$1 $2" = "timeout -t" ] || exec /bin/busybox "$@"\n'
+                                      'secs=$3; shift 3; sig=TERM\n'
+                                      '[ "$1" != -s ] || { sig=$2; shift 2; }\nexec timeout -s "$sig" "$secs" "$@"\n')
+        (stub / 'busybox').chmod(0o755)
+        env = dict(self.env, PATH='%s:%s' % (stub, self.env.get('PATH', os.environ['PATH'])))
+        r = subprocess.run(['sh', str(self.bundle / 'uninstall.sh')], env=env, capture_output=True, text=True,
+                           stdin=subprocess.DEVNULL)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertNotIn('waa_stop=timeout', r.stdout)
+
+    def test_a_refused_update_does_not_stop_wireless(self):
+        """S4 (fable-a F): a damaged stick is refused by the read-only checks
+        before anything is written: wireless keeps running in this start."""
+        self.wireless_boot()
+        (self.bundle / 'SHA256SUMS').write_text('%s  waa/waa-daemon\n' % ('0' * 64))
+        r = self.i.install(ok=False)
+        self.assertIn('Bundle checksum mismatch', r.stderr)
+        self.assertNotIn('waa_stop=', r.stdout)
+        self.assertFalse(os.path.lexists(self.root / 'data_persist/waa/daemon.stop'))
+        (self.bundle / 'SHA256SUMS').unlink()
+        r = self.i.install()
+        self.assertIn('waa_stop=', r.stdout)                 # the accepted update stops it
+
+    def test_an_interrupted_update_can_be_saved_and_repaired_keeping_the_setting(self):
+        """S2 (codex-b 3): an update cut off after it withdrew the product
+        policy (guard/persist gone, pending written) with wireless on. The
+        next start is stock: the guard declines, no collector starts, so SAVE
+        LOGS (finish + export) completes instead of leaving a partial archive,
+        and the touch screen's repair (menu 4 with MX5DR_REPAIR=1, then menu 1)
+        keeps the setting; an explicit REMOVE still turns it off."""
+        self.menu1()
+        self.boot(1)
+        self.assertEqual(self.script('waa_arm.sh').returncode, 0)
+        self.assertEqual(self.select(2), self.i.candidate())
+        (self.base / 'guard/persist').unlink()
+        (self.base / 'pending').write_text('persistent install: baseline configs and autostart\n')
+        self.boot(3)
+        self.assertNotEqual(self.guard_call('select', '/jci/sm/sm.conf').returncode, 0)
+        usb = self.root / 'usb'
+        usb.mkdir()
+        env = dict(self.env, MX5DR_FIXTURE_FINISH_WAIT='0', MX5DR_FIXTURE_STOP_WAIT='0')
+        f = subprocess.run(['sh', str(self.bundle / 'finish_capture.sh')], env=env, capture_output=True, text=True)
+        self.assertEqual(f.returncode, 0, f.stderr)
+        self.assertIn('started no AA DR collector', f.stdout)
+        e = subprocess.run(['sh', str(self.bundle / 'export_logs.sh'), str(usb)], env=dict(env, MX5DR_FINISH_RC='0'),
+                           capture_output=True, text=True)
+        self.assertEqual(e.returncode, 0, e.stdout + e.stderr)
+        self.assertEqual((len(list(usb.glob('*.tar.partial'))), len(list(usb.glob('*.tar')))), (0, 1))
+        r = subprocess.run(['sh', str(self.bundle / 'uninstall.sh')], env=dict(self.env, MX5DR_REPAIR='1'),
+                           capture_output=True, text=True, stdin=subprocess.DEVNULL)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertTrue((self.base / 'guard/waa-on').exists())
+        self.menu1()
+        self.assertTrue((self.base / 'guard/waa-on').exists())
+        r = self.script('uninstall.sh')                       # REMOVE
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertFalse((self.base / 'guard/waa-on').exists())
+
+    def test_a_selected_start_still_needs_the_collector_freeze(self):
+        """S2 limit: in a start the guard selected, finish_capture still waits
+        for the collector's acknowledgement (here: none, so it fails)."""
+        self.menu1()
+        self.select(1)
+        env = dict(self.env, MX5DR_FIXTURE_FINISH_WAIT='0', MX5DR_FIXTURE_STOP_WAIT='0')
+        f = subprocess.run(['sh', str(self.bundle / 'finish_capture.sh')], env=env, capture_output=True, text=True)
+        self.assertNotEqual(f.returncode, 0)
+        self.assertIn('Freeze not confirmed', f.stderr)
 
     def test_unknown_boot_identity_refuses_replacement(self):
         """codex16 item 3: a positive receipt with an unreadable kernel boot id

@@ -11,15 +11,7 @@ if [ -z "$ROOT" ] || [ "${MX5DR_FIXTURE_MOUNT_LOCK:-}" = 1 ]; then lock_mounts; 
 waa_update_disarm || fail 'Cannot revoke the pending wireless AA authorization (the guard is busy or storage failed); nothing changed. Try again.'
 waa_ab=0
 waa_active_boot || waa_ab=$?
-case "$waa_ab" in
-    # With wireless on, every boot is wireless: the update stops it for the
-    # rest of this boot first (daemon.stop, the daemon's exit joined; as menu 4
-    # and SAVE LOGS do). Replaced files are new inodes: the shim stays mapped
-    # in the stock process until the restart; the next boot is the update's
-    # normal probation boot.
-    0) waa_stop_capture --menu-locked || fail 'Wireless stop incomplete: nothing changed. Try again.';;
-    2) fail 'Cannot tell whether wireless AA runs in this boot (boot ID or record unreadable); nothing changed. Restart the CMU (menu 5), then menu 1.';;
-esac
+[ "$waa_ab" != 2 ] || fail 'Cannot tell whether wireless AA runs in this boot (boot ID or record unreadable); nothing changed. Restart the CMU (menu 5), then menu 1.'
 MODE=OBSERVE
 # Maintainer-selected trial default, never shell-sourced and never ASSIST.
 # BETA (SHADOW capture plus the MODEL-domain replacement) is accepted only as
@@ -166,6 +158,15 @@ if [ "$WAA" = 1 ]; then
     fi
 fi
 require_trial_space "$payload_bytes"
+# With wireless on, every boot is wireless: the update stops it for the rest
+# of this boot (daemon.stop, the daemon's exit joined; as menu 4 and SAVE LOGS
+# do), here, after every read-only check and before the first write, so a
+# damaged or wrong stick costs nothing (round 8 S4). Replaced files are new
+# inodes: the shim stays mapped in the stock process until the restart; the
+# next boot is the update's normal probation boot.
+if [ "$waa_ab" = 0 ]; then
+    waa_stop_capture --menu-locked || fail 'Wireless stop incomplete: nothing changed. Try again.'
+fi
 prepare_collector_storage
 [ ! -e "$BASE/pending" ] || fail 'Incomplete transaction (an earlier install was interrupted): choose 4, then 1 again'
 # Rotated trace files of earlier builds above the persistent cap (counted as
@@ -409,9 +410,14 @@ if [ -d "$HERE/waa" ] && [ ! -L "$HERE/waa" ]; then
 fi
 if [ "$WAA" = 1 ]; then
     record_waa yes "$WAA_CHECK" || fail 'Cannot record the wireless AA preparation'
-    echo 'Wireless AA (optional) prepared, not authorized: nothing changes until a separate wireless trial authorization.'
+    if [ -f "$BASE/guard/waa-on" ]; then echo 'Wireless AA (optional) prepared; it stays on (TURN OFF on the touch screen turns it off).'
+    else echo 'Wireless AA (optional) prepared; it is off until TURN ON on the touch screen.'; fi
 else
-    remove_waa 1 || fail 'Cannot remove the old wireless AA files'
+    # In a wireless boot only the candidate goes (round 8 S1, codex-a 3): the
+    # running SM still names this boot's XML and shim, and its stop needs the
+    # AP helpers and their manifest (REMOVE in this boot); they are replaced
+    # or removed by a later menu 1 or menu 4/6 after the restart.
+    if [ "$waa_ab" = 0 ]; then remove_waa 0; else remove_waa 1; fi || fail 'Cannot remove the old wireless AA files'
     if [ -e "$HERE/waa" ] || [ -L "$HERE/waa" ]; then
         record_waa no "$WAA_REASON" || fail 'Cannot record the wireless AA preparation'
         echo "Wireless AA (optional) not prepared: $WAA_REASON."

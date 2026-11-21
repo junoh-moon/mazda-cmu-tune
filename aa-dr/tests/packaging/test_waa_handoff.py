@@ -223,6 +223,46 @@ exit "$rc"
         shutil.rmtree(self.r.root / 'proc/2', ignore_errors=True)
         shutil.rmtree(self.r.root / 'proc/400', ignore_errors=True)
 
+    def test_the_poll_reads_exe_links_only_of_sm_and_bds_candidates(self):
+        """L (fable-a C): the launcher polls /proc every 2 s in every wireless
+        start, when the CMU's first CPU has no idle time. With 40 kernel
+        threads (empty cmdline), 20 ordinary processes, the real SM and bds as
+        the car's ps spells them and a process that only calls itself bds, one
+        pass runs readlink (a process each) for the three candidates instead
+        of every entry; the impostor is still told apart by its executable."""
+        made = []
+        for pid in range(2, 42):                      # kernel threads: no argv, no readable exe
+            (self.r.root / 'proc' / str(pid)).mkdir(exist_ok=True)
+            (self.r.root / 'proc' / str(pid) / 'cmdline').write_bytes(b'')
+            made.append(pid)
+        for pid in range(100, 120):                   # ordinary processes of the car
+            self.argv(pid, '/jci/scripts/some-daemon', '--flag', exe='/bin/busybox')
+            made.append(pid)
+        self.argv(400, 'bds', '-interface', 'dbus', exe='/bin/busybox', comm='bds')   # bds only by name
+        made.append(400)
+        calls = self.r.root / 'readlink.calls'
+        calls.unlink(missing_ok=True)
+        stub = self.r.root / 'test-bin/readlink'
+        stub.write_text('#!/bin/sh\necho "$*" >> /readlink.calls\nexec /bin/busybox readlink "$@"\n')
+        stub.chmod(0o755)
+        self.addCleanup(stub.unlink)
+        try:
+            self.state.chmod(0o2700)
+            self.run_launch()
+            log = self.state / 'launch.log'
+            self.assertTrue((self.r.root / 'tmp/launched').exists(), log.read_text() if log.exists() else '')
+            polled = [l for l in calls.read_text().splitlines() if l.startswith('/proc/')]
+            entries = len(list((self.r.root / 'proc').glob('[0-9]*')))
+            passes = len(polled) // 3
+            print('\nlauncher poll: %d /proc entries, %d passes; readlink forks: before %d, after %d (%s)'
+                  % (entries, passes, entries * passes, len(polled), ' '.join(sorted(set(polled)))))
+            self.assertEqual(sorted(set(polled)), ['/proc/266/exe', '/proc/311/exe', '/proc/400/exe'])
+            self.assertEqual(len(polled), 3 * passes)
+        finally:
+            for pid in made:
+                shutil.rmtree(self.r.root / 'proc' / str(pid), ignore_errors=True)
+            calls.unlink(missing_ok=True)
+
     def test_prelog_failures(self):
         build = os.environ.get('MX5DR_ARM_BUILD')
         if not build:

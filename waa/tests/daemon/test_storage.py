@@ -22,11 +22,16 @@ def body(snapshot):
 def finished(path, data):
     """A stock log segment as the keeper may take it: last written seconds ago.
     The stock log daemon writes a segment under its final name while it is
-    still compressing, so the keeper leaves anything younger than 3 s for its
-    next look (adv7 opus-a F2)."""
+    still compressing (adv7 opus-a F2, codex-a 1)."""
     path.write_bytes(data)
     old = time.time() - 10
     os.utime(path, (old, old))
+    # ... and committed: the stock daemon advances count.bin (its next number,
+    # four bytes little endian) only after the compressor succeeded.
+    count = path.parent / "count.bin"
+    n = int(path.name[4:8]) + 1
+    if not count.exists() or int.from_bytes(count.read_bytes(), "little") < n:
+        count.write_bytes(n.to_bytes(4, "little"))
 
 
 class Storage(unittest.TestCase):
@@ -365,21 +370,37 @@ class Storage(unittest.TestCase):
                          ["log_0001.tar.gz", "log_0002.tar.gz", "log_0003.tar.gz"])
         self.assertEqual((self.root / "oem-keep" / self.kept()[1]).read_bytes(), (logs / "log_0002.tar.gz").read_bytes())
 
-    def test_a_segment_still_being_written_waits_for_the_next_look(self):
-        # adv7 opus-a F2: the stock log daemon compresses straight into the
-        # final name, and a look follows a new number at once. A segment whose
-        # last write is under 3 s old is left (and nothing newer passes it);
-        # once it has been quiet it is kept whole.
+    def test_a_segment_the_stock_daemon_has_not_finished_waits(self):
+        # adv7 codex-a 1 / opus-a F2: the stock log daemon compresses straight
+        # into the final name and advances count.bin afterwards; a look follows
+        # a new number at once. A stalled writer leaves a short file that does
+        # not change for seconds: it is left (nothing newer passes it) until
+        # count.bin says it is finished, then kept whole.
         logs = self.ring([40000])
-        fresh = logs / "log_0002.tar.gz"
-        fresh.write_bytes(b"\x07" * 10)          # as tar leaves it mid-way: short, just written
+        open_one = logs / "log_0002.tar.gz"
+        open_one.write_bytes(b"\x07" * 10)       # as tar leaves it mid-way
+        old = time.time() - 10
+        os.utime(open_one, (old, old))            # ... and stalled since
         self.look(rc=1)
         self.assertEqual([k.split(".", 2)[2] for k in self.kept()], ["log_0001.tar.gz"])
-        self.assertIn("skipped=log_0002.tar.gz:changed", self.rows()[-1])
-        finished(fresh, b"\x07" * 30000)
+        self.assertIn("skipped=log_0002.tar.gz:open", self.rows()[-1])
+        finished(open_one, b"\x07" * 30000)
         self.look()
         self.assertEqual([k.split(".", 2)[2] for k in self.kept()], ["log_0001.tar.gz", "log_0002.tar.gz"])
         self.assertEqual((self.root / "oem-keep" / self.kept()[1]).read_bytes(), b"\x07" * 30000)
+
+    def test_without_the_count_a_just_written_segment_waits(self):
+        # count.bin missing or damaged: the fallback is quiet time, 3 s
+        logs = self.ring([40000])
+        (logs / "count.bin").write_bytes(b"\x01")
+        fresh = logs / "log_0002.tar.gz"
+        fresh.write_bytes(b"\x07" * 10)
+        self.look(rc=1)
+        self.assertIn("skipped=log_0002.tar.gz:changed", self.rows()[-1])
+        old = time.time() - 10
+        os.utime(fresh, (old, old))
+        self.look()
+        self.assertEqual([k.split(".", 2)[2] for k in self.kept()], ["log_0001.tar.gz", "log_0002.tar.gz"])
 
     def test_a_killed_copy_never_leaves_a_short_file_under_its_name(self):
         # adv5 codex-b 2: a keeper killed after its first 16 KiB write; the

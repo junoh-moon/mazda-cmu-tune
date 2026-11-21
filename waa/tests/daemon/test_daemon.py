@@ -1844,6 +1844,11 @@ class Trial(unittest.TestCase):
         (self.root / "guard-error").unlink()
         archive = self.root / "log_0001.tar.gz"
         archive.write_bytes(b"before shutdown")
+        # a finished segment as the stock log daemon leaves it: last written
+        # a while ago and committed in count.bin (test_storage.py finished())
+        old = time.time() - 10
+        os.utime(archive, (old, old))
+        (self.root / "count.bin").write_bytes((2).to_bytes(4, "little"))
         keep = self.root / "incident"
         keep.mkdir(mode=0o700)
         self.env.update(WAA_OEM_LOG=str(self.root / "log"), WAA_OEM_KEEP=str(keep))

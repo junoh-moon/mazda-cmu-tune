@@ -687,6 +687,27 @@ static int ring_dir(char *dir, size_t cap)
     return 0;
 }
 
+/* The stock log daemon's next segment number (count.bin, four bytes little
+   endian). It compresses a segment straight into its final name and advances
+   this number only after the compressor succeeded, so a segment at or above
+   it may be half written (adv7 codex-a 1; the car: archives 0000-0006 with a
+   count of 7). -1 when the file is not there to say. */
+static long ring_committed(const char *dir)
+{
+    char path[PATH_MAX];
+    unsigned char b[5];
+    if (snprintf(path, sizeof path, "%s/count.bin", dir) >= (int)sizeof path)
+        return -1;
+    int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0)
+        return -1;
+    ssize_t n = read(fd, b, sizeof b);
+    close(fd);
+    if (n != 4 || (b[3] & 0x80))
+        return -1;
+    return (long)(b[0] | (unsigned)b[1] << 8 | (unsigned)b[2] << 16 | (unsigned)b[3] << 24);
+}
+
 /* The ring's archived segments by number, oldest first (at most KEEP_RING,
    the oldest ones; the ring holds about 10-20). Returns the count, -1 when
    the ring cannot be read. */
@@ -797,10 +818,11 @@ static const char *copy_segment(const char *path, const char *part, const char *
         return "open";
     }
     *bytes = before.st_size;
-    /* The stock log daemon compresses straight into the final name (tar -czf,
-       no rename), and a look follows a new segment number at once: a segment
-       written in the last seconds may be half done yet unchanged for the
-       milliseconds a copy takes. The next look takes it. */
+    /* Where count.bin cannot say whether the stock log daemon has finished
+       this segment (it writes straight into the final name, and a look
+       follows a new number at once): one written in the last seconds may be
+       half done yet unchanged for the milliseconds a copy takes. The next
+       look takes it. */
     time_t now = time(NULL);
     if (now >= before.st_mtime && now - before.st_mtime < 3) {
         close(in);
@@ -879,6 +901,7 @@ int keep_oem_archives(const char *why, const char *boot)
     unsigned kmore = 0, smore = 0, pruned = 0;
     unsigned long long bytes = 0, pruned_bytes = 0;
     int rc = 0;
+    long committed = ring_committed(dir);
     for (int i = 0; i < have && !rc; i++) {
         if (ring[i].n <= k.high)
             continue;
@@ -895,6 +918,8 @@ int keep_oem_archives(const char *why, const char *boot)
             reason = "gone";
         else if (src.st_size > KEEP_FILE)
             reason = "size";
+        else if (committed >= 0 && ring[i].n >= committed)
+            reason = "open"; /* not finished by the stock log daemon yet */
         if (!reason) {
             struct statvfs v;
             unsigned long long avail = statvfs(keep, &v) ? 0 : (unsigned long long)v.f_bavail * v.f_frsize;

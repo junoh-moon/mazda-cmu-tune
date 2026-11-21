@@ -23,11 +23,16 @@ wait_for = test_daemon.wait_for
 def finished(path, data):
     """A stock log segment as the keeper may take it: last written seconds ago.
     The stock log daemon writes a segment under its final name while it is
-    still compressing, so the keeper leaves anything younger than 3 s for its
-    next look (adv7 opus-a F2)."""
+    still compressing (adv7 opus-a F2, codex-a 1)."""
     path.write_bytes(data)
     old = time.time() - 10
     os.utime(path, (old, old))
+    # ... and committed: the stock daemon advances count.bin (its next number,
+    # four bytes little endian) only after the compressor succeeded.
+    count = path.parent / "count.bin"
+    n = int(path.name[4:8]) + 1
+    if not count.exists() or int.from_bytes(count.read_bytes(), "little") < n:
+        count.write_bytes(n.to_bytes(4, "little"))
 
 
 class Evidence(test_daemon.Trial):

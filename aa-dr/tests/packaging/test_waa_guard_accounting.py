@@ -2,8 +2,9 @@
 
 The host build of the real guard (test_waa_install.setUpModule) on the
 installed fixture tree:
-- A1: no authorization while the product is in probation; the boot after
-  menu 1 that is confirmed ends it for this boot already.
+- A1: no TURN ON while the product is in probation; the boot after menu 1
+  that is confirmed ends it for this boot already. With the setting on, a
+  probation boot (an update) is normal; the next one is wireless again.
 - A2: an SM reset in a wireless boot latches the WIRELESS fence and leaves the
   product's counters, recent-reset window and probation alone; the next boot
   is the product. An ordinary boot's reset is counted exactly as before, also
@@ -51,7 +52,7 @@ class Accounting(w.WithGuard):
     def test_no_wireless_in_probation_until_a_confirmed_boot(self):
         self.menu1(probation=True)                     # boot 0: install + enable
         self.assertEqual(self.outcome(self.script('waa_arm.sh')), (1, 'waa_arm_result=off reason=probation'))
-        self.assertFalse((self.base / 'guard/waa-arm').exists())
+        self.assertFalse((self.base / 'guard/waa-on').exists())
         self.selected(1, confirm=False)                # boot 1, not yet confirmed
         self.assertEqual(self.outcome(self.script('waa_arm.sh')), (1, 'waa_arm_result=off reason=probation'))
         proc = self.root / 'proc/266'
@@ -81,7 +82,8 @@ class Accounting(w.WithGuard):
         self.assertEqual(after['recent'].count('R'), before['recent'].count('R'))
         fence = (self.root / 'data_persist/waa/disable-next-start').read_text()
         self.assertRegex(fence, r'^reason=reset-in-wireless-boot boot=30000002-1234-4234-8234-0123456789ab\n$')
-        self.assertEqual(self.outcome(self.script('waa_arm.sh', '--new')), (1, 'waa_arm_result=off reason=waa_disabled'))
+        # wireless stays on (owner 2026-11-21); the latch keeps the boots normal
+        self.assertEqual(self.outcome(self.script('waa_arm.sh', '--new')), (0, 'waa_arm_result=already_pending'))
         st = self.guard_call('status').stdout
         self.assertIn('persist=enabled\n', st)
         self.assertIn('waa_state=waa_disabled\n', st)
@@ -94,32 +96,28 @@ class Accounting(w.WithGuard):
         self.assertEqual(int(again['fail_count']), int(after['fail_count']) + 1)
         self.assertEqual(again['recent'], after['recent'] + 'R')
 
-    def test_cleared_wireless_marker_does_not_relatch_or_rearm_a_wireless_start(self):
-        """Round 4 S3: a verified SAVE LOGS removes /data_persist/waa/disable-next-start
-        (prune_logs.sh). The guard then neither latches again from the judged boot nor arms a
-        start that already ran wireless; a later start can be turned on deliberately, once."""
+    def test_after_a_cleared_reset_latch_wireless_returns_by_itself(self):
+        """Owner decision 2026-11-21: wireless stays on. A reset in a wireless boot
+        latches /data_persist/waa/disable-next-start (later boots normal); a verified
+        SAVE LOGS removes it (prune_logs.sh); the next boot is wireless again without
+        a new TURN ON, and the judged boot is never judged twice."""
         latch = self.root / 'data_persist/waa/disable-next-start'
         self.menu1(probation=True)
         self.selected(1)
         self.assertEqual(self.outcome(self.script('waa_arm.sh')), (0, 'waa_arm_result=armed'))
         self.assertEqual(self.selected(2, confirm=False), self.i.candidate())   # boot 2: wireless
-        # the daemon latches itself in the wireless boot; SAVE LOGS in that same boot clears it
-        latch.write_text('reason=activation-timeout boot=x\n')
-        latch.unlink()
-        self.assertEqual(self.outcome(self.script('waa_arm.sh', '--new')), (1, 'waa_arm_result=active_this_boot'))
-        self.assertFalse((self.base / 'guard/waa-arm').exists())
-        # boot 2 ended in a reset: boot 3's select latches once (failed_wireless) ...
-        self.reset_report(2)
+        self.assertEqual(self.outcome(self.script('waa_arm.sh', '--new')), (0, 'waa_arm_result=already_pending'))
+        self.reset_report(2)                           # boot 2 ended in a reset
         canonical = (self.base / 'guard/normal.trial').read_text().replace(w.imu.ARG, '')
-        self.assertEqual(self.selected(3), canonical)
+        self.assertEqual(self.selected(3), canonical)  # boot 3 judges it: latch, normal
         self.assertTrue(latch.exists())
-        self.assertEqual(self.outcome(self.script('waa_arm.sh', '--new')), (1, 'waa_arm_result=off reason=waa_disabled'))
-        latch.unlink()                                 # ... and a verified save in boot 3 clears it
-        self.assertEqual(self.outcome(self.script('waa_arm.sh', '--new')), (0, 'waa_arm_result=armed'))
-        self.assertEqual(self.outcome(self.script('waa_arm.sh', '--cancel')), (0, 'waa_arm_result=canceled'))
-        self.selected(4)                               # the judged boot 3 was not wireless
-        self.assertFalse(latch.exists())
+        self.assertEqual(self.selected(4), canonical)  # the latch keeps it normal
         self.assertEqual(state(self.base)['previous'], 'confirmed')
+        latch.unlink()                                 # a verified SAVE LOGS
+        self.assertEqual(self.selected(5), self.i.candidate())
+        self.assertFalse(latch.exists())
+        self.assertEqual(self.outcome(self.script('waa_arm.sh', '--cancel')), (0, 'waa_arm_result=canceled'))
+        self.assertEqual(self.selected(6), canonical)
 
     def test_ordinary_reset_accounting_is_unchanged(self):
         # The same sequence without wireless: byte-for-byte the state the
@@ -153,12 +151,13 @@ class Launcher(Accounting):
         # exits without the "wireless configuration selected" record.
         self.menu1()
         self.selected(1)
-        (self.base / 'guard/waa-arm').write_text('garbage\n')
+        (self.base / 'guard/waa-on').write_text('garbage\n')
+        (self.base / 'guard/waa-on').chmod(0o600)
         self.boot(2)
         r = self.guard_call('select', '/jci/sm/sm.conf')
         self.assertEqual(r.returncode, 0, r.stderr)
         trial = r.stdout.strip()[len(str(self.root)):]
-        self.assertIn('committed=no\nreason=arm_invalid\n', (self.base / 'guard/waa-last').read_text())
+        self.assertIn('committed=no\nreason=on_invalid\n', (self.base / 'guard/waa-last').read_text())
         before = w.tree(self.root)
         r = subprocess.run(['sh', str(self.base / 'tools/start_waa.sh'), '--worker', trial], env=self.env,
                            capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=60)

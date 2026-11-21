@@ -259,8 +259,7 @@ class Trial(unittest.TestCase):
             WAA_AP_RUN=str(self.ap),
         )
         self.env.update(WAA_VAR_RUN=str(self.ap), WAA_BLM_BOOT=str(self.ap / "blm"))
-        for marker in ("blm", "start_network_ready", "start_wifi_ready"):
-            (self.ap / marker).touch()
+        (self.ap / "blm").touch()  # the car keeps only the BLM's boot file (radio_fixture.py)
         self.hmi_options = []
         self.daemon = None
 
@@ -893,7 +892,7 @@ class Trial(unittest.TestCase):
         self.addCleanup(os.close, m)
         self.expect_hold(link)
         wait_for((self.ap / "worker").exists)
-        (self.ap / "start_wifi_ready").unlink()
+        (self.ap / "blm").unlink()
         self.memory(100 * 1024)
         (self.ap / "stop").touch()
         self.logged("ap-unavailable")
@@ -903,7 +902,7 @@ class Trial(unittest.TestCase):
         self.advance(6)
         link.quiet(.2)
         self.assertEqual((self.ap / "calls").read_text().split().count("up"), 1)
-        (self.ap / "start_wifi_ready").touch()
+        (self.ap / "blm").touch()
         self.advance(6)
         link.expect(1, 6)
         self.assertEqual((self.ap / "calls").read_text().split()[:4], ["down", "up", "down", "up"])

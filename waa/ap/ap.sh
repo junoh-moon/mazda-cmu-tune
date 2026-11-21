@@ -208,11 +208,16 @@ radio_memory() {
     [ "$available" -ge "$admit_kib" ] || die "memory below AP floor free_buf_cache_kib=$available"
 }
 
+# Only the BLM's boot file. The ready flags of start_network.sh and
+# start_wifi.sh are no evidence: the stock service manager deletes each one as
+# soon as its script has exited (car: gone at 32 s and 38 s). v1.6.0 waited for
+# them, so the AP never started on the car. The BLM starts after both scripts
+# (sm.conf dependencies) and creates its file on a normal boot; what the
+# scripts leave behind (wlan0 up, IPv6 off, the firewall) is checked below.
 markers() {
     missing=
-    for marker in "$var/start_network_ready" "$var/start_wifi_ready" "${WAA_BLM_BOOT:-/tmp/blmnms_bootjdg}"; do
-        [ -f "$marker" ] || missing="$missing ${marker##*/}"
-    done
+    marker=${WAA_BLM_BOOT:-/tmp/blmnms_bootjdg}
+    [ -f "$marker" ] || missing=" ${marker##*/}"
     [ -z "$missing" ]
 }
 

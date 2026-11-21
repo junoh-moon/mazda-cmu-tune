@@ -52,15 +52,9 @@ sh $ap/ap.sh status; echo "status rc=$?"
 sh $ap/ap.sh down; echo "down rc=$?"
 iptables-save | grep -v '^#' > /tmp/v3.after-real
 cmp -s /tmp/v3.stock /tmp/v3.after-real && echo "after default-path up/down: ruleset byte-identical" || diff /tmp/v3.stock /tmp/v3.after-real
-if [ ! -f /var/run/start_wifi_ready ] || [ ! -f /var/run/start_network_ready ]; then
-    echo "== start_wifi/start_network never completed here (no wl12xx); markers touched by the TEST to reach the next checks"
-    touch /var/run/start_wifi_ready /var/run/start_network_ready
-    timeout -t 120 sh $ap/ap.sh up 6 5288 < /tmp/v3.cred; echo "up rc=$?"
-    sh $ap/ap.sh down; echo "down rc=$?"
-    iptables-save | grep -v '^#' > /tmp/v3.after-markers
-    cmp -s /tmp/v3.stock /tmp/v3.after-markers && echo "after marker up/down: ruleset byte-identical" || diff /tmp/v3.stock /tmp/v3.after-markers
-    ls /var/run/waa-ap 2>&1; ip -4 addr show dev wlan0 2>&1 | head -2
-fi
+# The stock service manager deletes start_wifi_ready / start_network_ready once the scripts exit, here
+# and on the car; ap.sh no longer waits for them (v1.6.0 did, and an earlier version of this script
+# touched them itself, which hid that).
 echo "== BLM NMS queries used by ap.sh (real service if running)"
 DBUS_SYSTEM_BUS_ADDRESS=unix:path=/tmp/dbus_service_socket dbus-send --system --print-reply --reply-timeout=3000 \
     --dest=org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus.GetNameOwner string:com.jci.blm_nms; echo "owner rc=$?"

@@ -8,8 +8,10 @@ from pathlib import Path
 def radio_fixture(d):
     for name in ("ap", "var", "sys", "net", "bin"):
         (d / name).mkdir(mode=0o700, exist_ok=True)
-    for name in ("start_network_ready", "start_wifi_ready"):
-        (d / "var" / name).touch()
+    # As on the car: no start_network_ready / start_wifi_ready. The stock
+    # service manager deletes them when the scripts exit; only the BLM's boot
+    # file (below) stays. v1.6.0's fixture created both, so no test saw the
+    # AP start wait for them forever.
     (d / "sys/flags").write_text("0x1003\n")
     (d / "sys/address").write_text("02:10:20:30:40:50\n")
     (d / "mode").write_text("0")

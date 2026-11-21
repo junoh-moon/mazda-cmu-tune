@@ -1398,15 +1398,10 @@ static int stock_retry_ready(int health, int64_t now)
     return 1;
 }
 
+/* Not the stock scripts' ready flags: the service manager deletes those when
+   the scripts exit (see markers() in ap.sh). */
 static int radio_boot_ready(void)
 {
-    char path[PATH_MAX];
-    const char *var = setting("WAA_VAR_RUN", "/var/run");
-    const char *markers[] = {"start_wifi_ready", "start_network_ready"};
-    for (unsigned i = 0; i < sizeof markers / sizeof markers[0]; i++)
-        if (snprintf(path, sizeof path, "%s/%s", var, markers[i]) >= (int)sizeof path ||
-            access(path, F_OK))
-            return 0;
     return !access(setting("WAA_BLM_BOOT", "/tmp/blmnms_bootjdg"), F_OK);
 }
 

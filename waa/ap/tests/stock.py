@@ -101,17 +101,15 @@ with tempfile.TemporaryDirectory(prefix="waa-ash-") as tmp:
             if l.startswith("dbus-send") and "WIFI_GetMode" in l].__len__() == 1
     del env["WAA_GUARD"]
     (d / "bin/sleep").symlink_to("/bin/true")
-    (d / "var/start_wifi_ready").unlink()
-    (d / "var/start_network_ready").unlink()
+    (d / "var/blmnms_bootjdg").unlink()
     before = (d / "calls").read_text()
     r = up()
-    assert r.returncode == 1 and r.stderr.count("restore incomplete, missing: start_network_ready start_wifi_ready after 60 s") == 1, r
-    assert "preflight missing: start_network_ready start_wifi_ready" in r.stderr, r
+    assert r.returncode == 1 and r.stderr.count("restore incomplete, missing: blmnms_bootjdg after 60 s") == 1, r
+    assert "preflight missing: blmnms_bootjdg" in r.stderr, r
     assert "dbus-send" not in (d / "calls").read_text()[len(before):]
 
     (d / "result").write_text("0")
-    for marker in ("start_wifi_ready", "start_network_ready"):
-        (d / "var" / marker).touch()
+    (d / "var/blmnms_bootjdg").touch()
     (d / "bin/sleep").unlink()
     env["WAA_PROC"] = tmp
     (d / "meminfo").write_text("MemFree: 153597 kB\nCached: 1 kB\nBuffers: 1 kB\n")

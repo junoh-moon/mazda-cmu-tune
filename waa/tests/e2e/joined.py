@@ -121,7 +121,7 @@ class Trial(chain.Run):
         self.radio.mkdir()
         env = radio_fixture(self.radio)
         if cold:
-            (self.radio / "var/start_wifi_ready").unlink()
+            (self.radio / "var/blmnms_bootjdg").unlink()
         self.private = self.radio / "private"
         self.private.mkdir(mode=0o700)
         (self.private / "udp").symlink_to(self.radio / "net/udp")
@@ -698,7 +698,7 @@ def exercise(r, args, product, scenario):
         check_hold(actor.recv(7, "hold"))
         r.stock(args)
         actor.quiet(max(0, actor.dials[0] + 12.5 - time.monotonic()))
-        (r.radio / "var/start_wifi_ready").touch()
+        (r.radio / "var/blmnms_bootjdg").touch()
     if scenario == "E5a":
         check_hold(actor.recv(7, "hold"))
         actor.quiet(1)

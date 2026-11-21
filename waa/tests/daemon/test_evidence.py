@@ -8,6 +8,7 @@ a long session by itself.
 """
 
 import os
+import struct
 import time
 from pathlib import Path
 import sys
@@ -75,6 +76,7 @@ class Evidence(test_daemon.Trial):
         oem = self.oem_with_receiver_line()
         self.shim.activated = self.shim.pairreq = 0
         self.start()
+        self.bca_cmd("state 1 6 0 104 -")  # Handsfree not connected: the gate rechecks every second
         m, link = self.connect()
         self.addCleanup(os.close, m)
         ssid, key = (self.state / "credentials").read_text().splitlines()
@@ -124,39 +126,113 @@ class Evidence(test_daemon.Trial):
         self.assertFalse((self.state / "volatile.first").exists())
 
 
-    # adv4 E2: failures the daemon never sees still keep the OEM archives.
-    def archives(self):
+    # Owner 2026-11-21: during a wireless start every archived stock segment
+    # is kept on flash (adv4 E2: also for failures the daemon never sees).
+    def archives(self, count=4, size=30000):
         logs = self.root / "running"
         logs.mkdir()
         (logs / "log").write_text("00:30:00.000 BLM_AAPA[1] Info (a.c:1 f) live\n")
-        for i in range(1, 5):
-            f = logs / f"log_{i:04}.tar.gz"
-            f.write_bytes(bytes([i]) * 30000)
-            os.utime(f, (1000 + i, 1000 + i))
+        for i in range(1, count + 1):
+            (logs / f"log_{i:04}.tar.gz").write_bytes(bytes([i]) * size)
         keep = self.root / "oem-keep"
         self.env.update(WAA_OEM_LOG=str(logs / "log"), WAA_OEM_KEEP=str(keep),
                         WAA_KLOG_FILE=str(self.root / "absent"))
         return keep
 
-    def test_no_dial_keeps_the_archives_once(self):
+    def kept(self, keep):
+        """Segment names kept, in kept order; each copy holds the ring's bytes."""
+        boot = (self.state / "state").read_text().split()[0]
+        names = []
+        for p in sorted(keep.iterdir()):
+            if p.name.startswith("."):
+                continue
+            seq, b, segment = p.name.split(".", 2)
+            self.assertEqual((len(seq), b), (6, boot), p.name)
+            ring = self.root / "running" / segment
+            if ring.exists():
+                self.assertEqual(p.read_bytes(), ring.read_bytes(), p.name)
+            names.append(segment)
+        return names
+
+    def test_keeps_the_ring_during_the_start_and_at_a_stop(self):
+        # The segments from before the daemon started, each new one at a
+        # later look while the ring drops old ones, and the last one at the
+        # SAVE LOGS stop; nothing twice.
+        keep = self.archives()
+        self.use_clock(stepped=True)
+        self.start()
+        self.logged("oem_keep why=tick kept=log_0001.tar.gz:30000,log_0002.tar.gz:30000,"
+                    "log_0003.tar.gz:30000,log_0004.tar.gz:30000 skipped=none")
+        self.assertEqual(self.kept(keep), [f"log_{i:04}.tar.gz" for i in range(1, 5)])
+        logs = self.root / "running"
+        (logs / "log_0001.tar.gz").unlink()
+        (logs / "log_0005.tar.gz").write_bytes(b"\x05" * 20000)
+        self.advance(15)
+        time.sleep(.5)
+        self.assertEqual(self.log().count(" oem_keep "), 1, "a look within 30 s")
+        self.advance(15)
+        self.logged("oem_keep why=tick kept=log_0005.tar.gz:20000 skipped=none kept_bytes=20000 "
+                    "total_bytes=140000 files=5")
+        self.advance(30)
+        time.sleep(.5)
+        self.assertEqual(self.log().count(" oem_keep "), 2, "nothing new, no row")
+        (logs / "log_0006.tar.gz").write_bytes(b"\x06" * 10000)
+        (self.state / "daemon.stop").touch()
+        self.offset += 5000  # the stop exits before acknowledging the step
+        with self.clock.open("r+b") as f:
+            f.write(struct.pack("=I", self.offset))
+        (self.shim.path / ".clock").touch()
+        (self.shim.path / ".clock").replace(self.shim.path / "clock")
+        self.assertEqual(self.daemon.wait(20), 0)
+        self.assertIn("oem_keep why=stop kept=log_0006.tar.gz:10000 skipped=none", self.log())
+        self.assertEqual(self.kept(keep), [f"log_{i:04}.tar.gz" for i in range(1, 7)])
+        self.assertLess(self.log().index("exit reason=stop-marker"), self.log().index("oem_keep why=stop"))
+
+    def test_a_stalled_flash_write_does_not_move_the_activation_gate(self):
+        # Each keeper write stalls 4 s (flash on this unit can stall for
+        # seconds); the activation gate at +2 s and its 1 s rechecks keep
+        # their time while the copy is in flight.
+        keep = self.archives(count=3, size=10000)
+        self.env["WAA_TEST_KEEP_STALL_MS"] = "4000"
+        self.shim.activated = self.shim.pairreq = 0
+        self.start()
+        self.bca_cmd("state 1 6 0 104 -")  # Handsfree not connected: the gate rechecks every second
+        m, link = self.connect()
+        self.addCleanup(os.close, m)
+        self.happy(link)
+        try:
+            wait_for(lambda: self.log().count("activation_fallback skipped=") >= 2, 6)
+        except AssertionError:
+            self.fail(self.log())
+        rows = self.log().splitlines()
+        gate = [int(r.split("connected_ms=")[1].split()[0]) for r in rows if "activation_fallback skipped=" in r]
+        # A copy in this loop would put the first row at +4 s or later.
+        self.assertTrue(2000 <= gate[0] < 2500 and 3000 <= gate[1] < 3500, gate)
+        self.assertNotIn(" oem_keep ", self.log(), "the copy is still stalled")
+        self.logged("oem_keep why=tick kept=log_0001.tar.gz:10000,log_0002.tar.gz:10000,log_0003.tar.gz:10000", 20)
+        self.assertEqual(self.kept(keep), ["log_0001.tar.gz", "log_0002.tar.gz", "log_0003.tar.gz"])
+
+    def test_no_dial_takes_a_look(self):
         keep = self.archives()
         self.env["WAA_NO_DIAL_MS"] = "1500"
         self.start()
+        self.logged("oem_keep why=tick kept=")
+        (self.root / "running" / "log_0005.tar.gz").write_bytes(b"\x05" * 30000)
         self.logged("no_dial_archives after_ms=", 10)
-        self.logged("oem_archives why=no-dial kept=")
+        self.logged("oem_keep why=no-dial kept=log_0005.tar.gz:30000 skipped=none")
         # adv5 opus-b (b): the row says what BCA showed (no service-16 row).
         self.assertRegex(self.log(), r" no_dial_archives after_ms=\d+ bca16_tried=0 last16=none handsfree=\d+/\d+ wired=0\n")
-        self.assertEqual(sorted(p.name for p in keep.iterdir()),
-                         ["log_0002.tar.gz", "log_0003.tar.gz", "log_0004.tar.gz"])
+        self.assertEqual(self.kept(keep), [f"log_{i:04}.tar.gz" for i in range(1, 6)])
         self.assertFalse((self.state / "volatile.first").exists())
         self.assertEqual((self.state / "state").read_text().split()[1], "0")  # no failure charged
         time.sleep(2)
         self.assertEqual(self.log().count("no_dial_archives"), 1)
+        self.assertEqual(self.log().count("oem_keep why=no-dial"), 1)
 
     def test_no_dial_default_is_two_minutes(self):
         # adv5 codex-b control 3: the shipping default, no override. Nothing
-        # at AP-ready +119,999 ms, the three files at +120,000 ms.
-        keep = self.archives()
+        # at AP-ready +119,999 ms, the look at +120,000 ms.
+        self.archives()
         self.use_clock(stepped=True)
         self.start()
         self.logged("sample=ap-ready")
@@ -166,19 +242,17 @@ class Evidence(test_daemon.Trial):
         self.advance((ready - start + 119999) / 1000)
         time.sleep(0.5)
         self.assertNotIn("no_dial_archives", self.log())
-        self.assertFalse(keep.exists())
+        self.assertNotIn("why=no-dial", self.log())
         self.advance(0.001)
-        self.logged("oem_archives why=no-dial kept=")
+        self.logged("oem_keep why=no-dial kept=")
         self.assertRegex(self.log(), r" no_dial_archives after_ms=120000 ")
-        self.assertEqual(sorted(p.name for p in keep.iterdir()),
-                         ["log_0002.tar.gz", "log_0003.tar.gz", "log_0004.tar.gz"])
 
     def test_no_dial_row_on_the_cars_idle_query_and_a_wired_session(self):
         # adv6 fable-b (c): on the car the first idle query writes service 16
         # status 6 device 0 result 103 (BCA's start-event reset); that is not
         # a try. A cable or dongle session in this daemon's life is named, so
         # the row does not read as a refusal.
-        keep = self.archives()
+        self.archives()
         self.env["WAA_NO_DIAL_MS"] = "8000"
         self.start()
         self.bca_cmd("state 16 6 0 103 -")
@@ -191,22 +265,20 @@ class Evidence(test_daemon.Trial):
         self.logged("transport=wired sample=end")
         self.logged("no_dial_archives after_ms=", 12)
         self.assertRegex(self.log(), r" no_dial_archives after_ms=\d+ bca16_tried=0 last16=6 handsfree=\d+/\d+ wired=1\n")
-        self.logged("oem_archives why=no-dial kept=")
-        self.assertTrue(keep.exists())
+        self.logged("oem_keep why=no-dial kept=")
 
     def test_no_dial_row_carries_the_service_16_rows_it_saw(self):
         # adv5 opus-b (b): the phone tried and failed but no dial was
         # accepted: the row must not read as if nothing happened. The stock
         # failure signal: FAILED (7), device 0, failure code 104 (adv6c).
-        keep = self.archives()
+        self.archives()
         self.env["WAA_NO_DIAL_MS"] = "2500"
         self.start()
         self.bca_cmd("signal 16 7 0 104 -")
         self.logged("bca service=16 status=7 device=0 result=104 source=signal")
         self.logged("no_dial_archives after_ms=", 10)
         self.assertRegex(self.log(), r" no_dial_archives after_ms=\d+ bca16_tried=1 last16=7 handsfree=\d+/\d+ wired=0\n")
-        self.logged("oem_archives why=no-dial kept=")
-        self.assertTrue(keep.exists())
+        self.logged("oem_keep why=no-dial kept=")
 
     def test_no_dial_row_counts_a_failure_seen_only_by_the_query(self):
         # adv6c fable-b: a failed connect BCA does not signal leaves status 6,
@@ -221,7 +293,7 @@ class Evidence(test_daemon.Trial):
         self.assertRegex(self.log(), r" no_dial_archives after_ms=\d+ bca16_tried=1 last16=6 handsfree=\d+/\d+ wired=0\n")
         self.assertNotIn("bca_idle service=16", self.log())
 
-    def test_a_dial_before_the_timer_keeps_nothing(self):
+    def test_a_dial_before_the_timer_takes_no_no_dial_look(self):
         keep = self.archives()
         self.env["WAA_NO_DIAL_MS"] = "3000"
         self.start()
@@ -230,24 +302,26 @@ class Evidence(test_daemon.Trial):
         link.expect(1, 4)
         time.sleep(4)
         self.assertNotIn("no_dial_archives", self.log())
-        self.assertFalse(keep.exists())
+        self.assertNotIn("why=no-dial", self.log())
+        self.assertEqual(len(self.kept(keep)), 4)  # the ordinary looks still keep
 
     def test_daemon_death_keeps_the_archives(self):
         keep = self.archives()
         self.prepare_guard()
         self.start(bus=False, ready=False)
         self.logged("bca_ready")
+        self.logged("oem_keep why=tick kept=")
         wait_for(lambda: (self.root / "guard-samples").exists(), 12)
         (self.root / "guard-error").unlink()
+        # A segment the daemon's next look (30 s) would have kept.
+        (self.root / "running" / "log_0005.tar.gz").write_bytes(b"\x05" * 30000)
         self.daemon.kill()
         self.daemon.wait(5)
         wait_for(lambda: (self.state / "daemon.died").exists(), 20)
-        wait_for(lambda: " oem_archives why=daemon-gone " in self.log(), 20)
-        self.assertEqual(sorted(p.name for p in keep.iterdir()),
-                         ["log_0002.tar.gz", "log_0003.tar.gz", "log_0004.tar.gz"])
+        wait_for(lambda: " oem_keep why=daemon-gone " in self.log(), 20)
+        self.assertIn(" oem_keep why=daemon-gone kept=log_0005.tar.gz:30000 skipped=none", self.log())
         # adv5 codex-b control 4: the copies hold the OEM bytes, not just the names.
-        for p in keep.iterdir():
-            self.assertEqual(p.read_bytes(), (self.root / "running" / p.name).read_bytes(), p.name)
+        self.assertEqual(self.kept(keep), [f"log_{i:04}.tar.gz" for i in range(1, 6)])
 
 
 if __name__ == "__main__":

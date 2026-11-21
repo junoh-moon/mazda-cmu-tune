@@ -134,6 +134,24 @@ int fsync(int fd)
     return rc;
 }
 
+/* A flash write that stalls (WAA_TEST_KEEP_STALL_MS per write) for the
+   stock log keeper's copies only: their dot names end in ".part". */
+ssize_t write(int fd, const void *buf, size_t n)
+{
+    static ssize_t (*real_write)(int, const void *, size_t);
+    if (!real_write)
+        real_write = dlsym(RTLD_NEXT, "write");
+    const char *stall = getenv("WAA_TEST_KEEP_STALL_MS");
+    if (stall) {
+        char link[64], path[4096];
+        snprintf(link, sizeof link, "/proc/self/fd/%d", fd);
+        ssize_t len = readlink(link, path, sizeof path - 1);
+        if (len > 5 && !memcmp(path + len - 5, ".part", 5))
+            poll(NULL, 0, atoi(stall));
+    }
+    return real_write(fd, buf, n);
+}
+
 /* Limit the substitutions to this product guard process. Its AP status
    subprocesses should inherit their normal host or guest loader settings. */
 __attribute__((constructor)) static void private_fixture(void)

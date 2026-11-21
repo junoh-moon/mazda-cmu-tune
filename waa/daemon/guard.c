@@ -434,9 +434,11 @@ static void record_owner_gone(void)
         close(fd);
     }
     /* The daemon cannot keep the OEM segments around its own death: the
-       guard does, with the same bounds and receipt row (adv4 opus-a E1),
-       also when the persistent record cannot be created (adv5 codex-b 2b). */
-    keep_oem_archives("daemon-gone");
+       guard takes the last look, with the same bounds and rows (adv4 opus-a
+       E1), also when the persistent record cannot be created (adv5 codex-b
+       2b). The daemon gone, nothing waits for it; its keeps since the last
+       look are one or two segments. */
+    (void)keep_oem_archives("daemon-gone", boot); /* an unusable directory: the daemon's row */
 }
 
 /* On stop: is the owner's pipe without a reader, i.e. the daemon gone? The

@@ -1863,7 +1863,10 @@ class Trial(unittest.TestCase):
         self.logged("stations=0 change=baseline", 25)
         self.logged("sample=ap-ready", 10)
         supervisor = int((self.ap / "ready").read_text().split()[1])
-        self.assertFalse(list(keep.iterdir()))
+        # The start's own look keeps the segment that was already there.
+        self.logged(f"oem_keep why=tick kept={archive.name}:")
+        copy, = keep.iterdir()
+        self.assertEqual(copy.read_bytes(), archive.read_bytes())
         if kill:
             (self.ap / "victim.pid").write_text(str(self.daemon.pid))
         if trigger == "ready-loss":
@@ -1892,15 +1895,18 @@ class Trial(unittest.TestCase):
         self.assertFalse((self.ap / "request").exists())
         self.assertFalse((self.root / "address").exists())
         self.assertFalse((self.root / "rules").read_text().strip())
-        self.assertEqual(self.log().count("oem_archives why=first-failure "), int(trigger == "pin-failed"))
+        # A trigger's look runs at the coordinator's next pass; a death right
+        # after it can take that look with it (the guard's look follows).
+        first = self.log().count("oem_keep why=first-failure ")
+        self.assertIn(first, (0, 1) if kill else (int(trigger == "pin-failed"),))
         self.assertEqual((self.state / "daemon.died").exists(), kill)
-        self.assertEqual(self.log().count("oem_archives why=daemon-gone "), int(kill))
-        if trigger == "pin-failed":
-            self.assertIn(f"why=first-failure kept={archive.name}:", self.log())
-            if kill:
-                self.assertIn(f"why=daemon-gone kept=none skipped={archive.name}:kept-earlier", self.log())
-        if kill or trigger == "pin-failed":
-            self.assertEqual((keep / archive.name).read_bytes(), archive.read_bytes())
+        self.assertEqual(self.log().count("oem_keep why=daemon-gone "), int(kill))
+        self.assertEqual(self.log().count("oem_keep why=stop "), int(not kill))
+        if trigger == "pin-failed" and not kill:
+            self.assertIn("oem_keep why=first-failure kept=none skipped=none", self.log())
+        if kill:
+            self.assertIn("oem_keep why=daemon-gone kept=none skipped=none", self.log())
+        self.assertEqual([p.read_bytes() for p in keep.iterdir()], [archive.read_bytes()])
 
     def test_death_during_ap_stop_empty_incident(self):
         self.check_guard_during_ap_stop("ready-loss", kill=True)

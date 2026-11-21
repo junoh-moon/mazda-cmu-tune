@@ -9,6 +9,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <unistd.h>
 
 static int64_t now = 1000000000;
@@ -68,6 +69,23 @@ ssize_t __wrap_write(int fd, const void *buf, size_t n)
     }
     return __real_write(fd, buf, n);
 }
+/* The keeper's free-space look (FIXTURE_FREE_KIB: what the partition has free). */
+int __real_statvfs(const char *path, struct statvfs *v);
+int __wrap_statvfs(const char *path, struct statvfs *v)
+{
+    int rc = __real_statvfs(path, v);
+    const char *free_kib = getenv("FIXTURE_FREE_KIB");
+    if (!rc && free_kib) {
+        v->f_frsize = 1024;
+        v->f_bavail = strtoul(free_kib, NULL, 10);
+    }
+    return rc;
+}
+static const char *fixture_boot(void)
+{
+    const char *boot = getenv("FIXTURE_BOOT");
+    return boot ? boot : "11111111-2222-3333-4444-555555555555";
+}
 int main(int argc, char **argv)
 {
     if (argc != 3)
@@ -90,12 +108,10 @@ int main(int argc, char **argv)
         }
         return 0;
     }
-    if (!strcmp(argv[1], "burst-first")) { /* the credit spent at one instant, then a first failure */
+    if (!strcmp(argv[1], "burst-keep")) { /* the credit spent at one instant, then a look */
         for (int i = 0; i < 200; i++)
             note("rfcomm source=signal device=7 status=0 redial_interval_ms=%d", i);
-        snapshot_first_next();
-        return snapshot_save("fixture-boot", "tcp-timeout", "Mazda-AA-12345678",
-                             "0123456789abcdef0123456789abcdef") != 0;
+        return keep_oem_archives(argv[2], fixture_boot());
     }
     if (!strcmp(argv[1], "filter")) { /* stdin lines -> kept, masked lines on stdout */
         static char line[65536], out[70000];
@@ -118,10 +134,8 @@ int main(int argc, char **argv)
         char ssid[33], key[64];
         return credentials(ssid, key) ? 1 : printf("%s %s\n", ssid, key) < 0;
     }
-    if (!strcmp(argv[1], "keep")) { /* the guard's or the no-dial keep */
-        keep_oem_archives(argv[2]);
-        return 0;
-    }
+    if (!strcmp(argv[1], "keep")) /* one look (the keeper child's or the guard's) */
+        return keep_oem_archives(argv[2], fixture_boot());
     if (!strcmp(argv[1], "reclaim")) {
         reclaim_exported_log();
         return 0;
@@ -136,6 +150,10 @@ int main(int argc, char **argv)
         snapshot_first_next();
         event += 6;
     }
-    return snapshot_save("fixture-boot", event, "Mazda-AA-12345678",
-                         "0123456789abcdef0123456789abcdef") != 0;
+    int rc = snapshot_save("fixture-boot", event, "Mazda-AA-12345678",
+                           "0123456789abcdef0123456789abcdef") != 0;
+    const char *look = oem_keep_requested(); /* a trigger asks the coordinator for a look */
+    if (look)
+        printf("look=%s\n", look);
+    return rc;
 }

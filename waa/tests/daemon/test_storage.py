@@ -240,97 +240,209 @@ class Storage(unittest.TestCase):
                            "R5CY0000000T", "9d123e45", "0a:1b:2c", "devmgrID", "linkKey"):
                 self.assertNotIn(secret, snap, written)
 
-    def test_first_failure_keeps_the_newest_oem_archives(self):
-        # adv3 fable-b T1: the live segment rotates every 16-60 s early in a
-        # boot; at the first failure the newest archived segments are kept as
-        # they are (bounded: 3 files, each at most 128 KiB), once per boot.
-        # adv4 E1: one receipt row; an oversize newest-three segment is
-        # skipped and named, never backfilled by an older one.
-        logs = self.root / "running"
-        logs.mkdir()
-        (logs / "log").write_text("00:00:01.000 BLM_AAPA[1] Info (a.c:1 f) live\n")
-        sizes = {1: 40000, 2: 50000, 3: 200000, 4: 30000, 5: 60000}
-        for i, size in sizes.items():
-            f = logs / f"log_{i:04}.tar.gz"
-            f.write_bytes(bytes([i]) * size)
-            os.utime(f, (1000 + i, 1000 + i))
-        (logs / "count.bin").write_bytes(b"\x05")
-        keep = self.root / "oem-keep"
-        self.env.update(WAA_OEM_LOG=str(logs / "log"), WAA_KLOG_FILE=str(self.root / "absent"))
-        self.run_fixture("snapshot", "live")
-        self.assertFalse(keep.exists(), "a routine snapshot keeps nothing")
-        self.run_fixture("snapshot", "first:tcp-timeout")
-        kept = sorted(p.name for p in keep.iterdir())
-        self.assertEqual(kept, ["log_0004.tar.gz", "log_0005.tar.gz"])  # 3 is over the cap, 2 not backfilled
-        for name in kept:
-            self.assertEqual((keep / name).read_bytes(), (logs / name).read_bytes())
-        self.assertEqual(keep.stat().st_mode & 0o777, 0o700)
-        row = [r for r in (self.root / "daemon.log").read_text().splitlines() if " oem_archives " in r]
-        self.assertEqual(len(row), 1, row)
-        self.assertRegex(row[0], r" oem_archives why=first-failure kept=log_000[45].tar.gz:\d+,log_000[45].tar.gz:\d+ "
-                                 r"skipped=log_0003.tar.gz:size candidates=5 kept_bytes=90000$")
-        (logs / "log_0006.tar.gz").write_bytes(b"\x06" * 1000)
-        self.run_fixture("snapshot", "first:phone-silent")
-        self.assertEqual(sorted(p.name for p in keep.iterdir()), kept)
+    # Owner 2026-11-21: every archived stock segment of a wireless start is
+    # kept on flash, oldest first, under per-boot names, within 32 MiB and the
+    # product's free-space floor; one row per look that kept or skipped.
+    BOOT = "11111111-2222-3333-4444-555555555555"
+    NEXT = "99999999-8888-7777-6666-555555555555"
 
-    def test_archive_still_being_written_is_dropped(self):
-        # adv4 E1: a segment that grows during the copy is not evidence.
+    def ring(self, sizes, first=1):
         logs = self.root / "running"
-        logs.mkdir()
-        (logs / "log").write_text("live\n")
-        newest = logs / "log_0009.tar.gz"
-        newest.write_bytes(b"\x09" * 40000)
-        self.env.update(WAA_OEM_LOG=str(logs / "log"), WAA_KLOG_FILE=str(self.root / "absent"),
-                        FIXTURE_GROW=str(newest))
-        self.run_fixture("snapshot", "first:tcp-timeout")
-        self.assertFalse((self.root / "oem-keep/log_0009.tar.gz").exists())
-        self.assertIn(" oem_archives why=first-failure kept=none skipped=log_0009.tar.gz:changed candidates=1 kept_bytes=0",
-                      (self.root / "daemon.log").read_text())
+        logs.mkdir(exist_ok=True)
+        (logs / "log").write_text("00:00:01.000 BLM_AAPA[1] Info (a.c:1 f) live\n")
+        for i, size in enumerate(sizes, first):
+            (logs / f"log_{i:04}.tar.gz").write_bytes(bytes([i % 256]) * size)
+        self.env.update(WAA_OEM_LOG=str(logs / "log"), WAA_KLOG_FILE=str(self.root / "absent"))
+        return logs
+
+    def kept(self):
+        keep = self.root / "oem-keep"
+        return sorted(p.name for p in keep.iterdir() if not p.name.startswith(".")) if keep.exists() else []
+
+    def rows(self):
+        p = self.root / "daemon.log"
+        return [r.split(" ", 1)[1] for r in p.read_text().splitlines() if " oem_keep" in r] if p.exists() else []
+
+    def look(self, why="tick", rc=0, boot=None):
+        env = self.env.copy()
+        env["FIXTURE_BOOT"] = boot or self.BOOT
+        got = subprocess.run([FIXTURE, "keep", why], cwd=self.root, env=env).returncode
+        self.assertEqual(got, rc)
+
+    def test_keeps_every_segment_across_rotations_and_boots(self):
+        logs = self.ring([40000, 50000, 30000])
+        self.look()
+        b = self.BOOT
+        want = [f"000001.{b}.log_0001.tar.gz", f"000002.{b}.log_0002.tar.gz", f"000003.{b}.log_0003.tar.gz"]
+        self.assertEqual(self.kept(), want)
+        keep = self.root / "oem-keep"
+        self.assertEqual(keep.stat().st_mode & 0o777, 0o700)
+        for name in want:
+            self.assertEqual((keep / name).read_bytes(), (logs / name.split(".", 2)[2]).read_bytes())
+        self.assertEqual(self.rows(), ["oem_keep why=tick kept=log_0001.tar.gz:40000,log_0002.tar.gz:50000,"
+                                       "log_0003.tar.gz:30000 skipped=none kept_bytes=120000 total_bytes=120000 files=3"])
+        inode = (keep / want[0]).stat().st_ino
+        # Nothing new: no copy, no row.
+        self.look()
+        self.assertEqual(len(self.rows()), 1)
+        # The ring drops its oldest segment and rotates twice more.
+        (logs / "log_0001.tar.gz").unlink()
+        self.ring([20000, 25000], first=4)
+        self.look()
+        want += [f"000004.{b}.log_0004.tar.gz", f"000005.{b}.log_0005.tar.gz"]
+        self.assertEqual(self.kept(), want)
+        self.assertEqual((keep / want[0]).stat().st_ino, inode, "copied twice")
+        self.assertEqual(self.rows()[-1], "oem_keep why=tick kept=log_0004.tar.gz:20000,log_0005.tar.gz:25000 "
+                                          "skipped=none kept_bytes=45000 total_bytes=165000 files=5")
+        # A reset: the stock numbering starts again; the names carry the boot.
+        for p in logs.glob("log_*.tar.gz"):
+            p.unlink()
+        self.ring([11000, 12000])
+        self.look(boot=self.NEXT)
+        n = self.NEXT
+        self.assertEqual(self.kept(), want + [f"000006.{n}.log_0001.tar.gz", f"000007.{n}.log_0002.tar.gz"])
+        # A named trigger always leaves its row, also with nothing new.
+        self.look("no-dial", boot=self.NEXT)
+        self.assertEqual(self.rows()[-1], "oem_keep why=no-dial kept=none skipped=none kept_bytes=0 "
+                                          "total_bytes=188000 files=7")
+
+    def test_rows_are_bounded_per_look_and_per_hour(self):
+        # A first look after a long ring: names up to the line, then +N.
+        self.ring([1000] * 20)
+        self.look("first-failure")
+        row, = self.rows()
+        self.assertLess(len(row) + 14, 384, row)
+        self.assertRegex(row, r"^oem_keep why=first-failure kept=log_0001.tar.gz:1000,.*,\+\d+ skipped=none "
+                              r"kept_bytes=20000 total_bytes=20000 files=20$")
+        # The worst hour: a new segment at every 30 s look (the ring rotates
+        # every 16-60 s early in a boot, about once a minute later).
+        log = self.root / "daemon.log"
+        before = log.stat().st_size
+        logs = self.root / "running"
+        for i in range(21, 141):
+            self.ring([40000], first=i)
+            (logs / f"log_{i - 16:04}.tar.gz").unlink()  # the ring holds about 16
+            self.look()
+        rows = self.rows()[1:]
+        self.assertEqual(len(rows), 120)
+        hour = log.stat().st_size - before
+        self.assertLess(hour, 120 * 140, hour)  # under 17 KiB an hour, against the 2.5 MiB log cap
+
+    def test_oversize_segment_is_skipped_and_named(self):
+        self.ring([40000, 300 * 1024, 30000])
+        self.look()
+        self.assertEqual([k.split(".", 2)[2] for k in self.kept()], ["log_0001.tar.gz", "log_0003.tar.gz"])
+        self.assertEqual(self.rows(), ["oem_keep why=tick kept=log_0001.tar.gz:40000,log_0003.tar.gz:30000 "
+                                       "skipped=log_0002.tar.gz:size kept_bytes=70000 total_bytes=70000 files=2"])
+
+    def test_segment_changing_during_the_copy_is_retried(self):
+        # adv4 E1: a segment that grows during the copy is not evidence; the
+        # look stops there (no newer segment passes it) and the next one retries.
+        logs = self.ring([40000])
+        (logs / "log_0002.tar.gz").write_bytes(b"\x09" * 40000)
+        self.env["FIXTURE_GROW"] = str(logs / "log_0002.tar.gz")
+        self.ring([30000], first=3)
+        self.look(rc=1)
+        self.assertEqual([k.split(".", 2)[2] for k in self.kept()], ["log_0001.tar.gz"])
+        self.assertEqual(self.rows()[-1], "oem_keep why=tick kept=log_0001.tar.gz:40000 skipped=log_0002.tar.gz:changed "
+                                          "kept_bytes=40000 total_bytes=40000 files=1")
+        del self.env["FIXTURE_GROW"]
+        self.look()
+        self.assertEqual([k.split(".", 2)[2] for k in self.kept()],
+                         ["log_0001.tar.gz", "log_0002.tar.gz", "log_0003.tar.gz"])
+        self.assertEqual((self.root / "oem-keep" / self.kept()[1]).read_bytes(), (logs / "log_0002.tar.gz").read_bytes())
 
     def test_a_killed_copy_never_leaves_a_short_file_under_its_name(self):
         # adv5 codex-b 2: a keeper killed after its first 16 KiB write; the
-        # next keep (the guard's) must end with three complete copies, and no
-        # final name may ever hold a short file.
-        logs = self.root / "running"
-        logs.mkdir()
-        (logs / "log").write_text("live\n")
+        # next look ends with three complete copies and no dot-name leftover.
+        logs = self.ring([])
         for i in range(1, 4):
-            f = logs / f"log_{i:04}.tar.gz"
-            f.write_bytes(b"\x0a" * 4 + bytes([i]) * (131072 - 4))
-            os.utime(f, (1000 + i, 1000 + i))
+            (logs / f"log_{i:04}.tar.gz").write_bytes(b"\x0a" * 4 + bytes([i]) * (131072 - 4))
         keep = self.root / "oem-keep"
-        self.env.update(WAA_OEM_LOG=str(logs / "log"), WAA_KLOG_FILE=str(self.root / "absent"))
 
         def complete():
             for p in keep.iterdir():
                 if not p.name.startswith("."):
-                    self.assertEqual(p.read_bytes(), (logs / p.name).read_bytes(), p.name)
+                    self.assertEqual(p.read_bytes(), (logs / p.name.split(".", 2)[2]).read_bytes(), p.name)
 
         self.env["FIXTURE_DIE_COPYING"] = "1"
-        self.run_fixture("snapshot", "first:tcp-timeout", rc=-signal.SIGKILL)
+        self.look(rc=-signal.SIGKILL)
         complete()
+        self.assertEqual(self.kept(), [])
         del self.env["FIXTURE_DIE_COPYING"]
-        self.run_fixture("keep", "daemon-gone")
+        self.look("daemon-gone")
         complete()
-        self.assertEqual(sorted(p.name for p in keep.iterdir() if not p.name.startswith(".")),
+        self.assertEqual([k.split(".", 2)[2] for k in self.kept()],
                          ["log_0001.tar.gz", "log_0002.tar.gz", "log_0003.tar.gz"])
         self.assertEqual([p.name for p in keep.iterdir() if p.name.startswith(".")], [])
-        self.assertIn(" oem_archives why=daemon-gone kept=", (self.root / "daemon.log").read_text())
-        self.assertIn(" skipped=none candidates=3 kept_bytes=393216", (self.root / "daemon.log").read_text())
+        self.assertIn(" skipped=none kept_bytes=393216 total_bytes=393216 files=3", self.rows()[-1])
+
+    def test_budget_drops_the_oldest_kept_files_first(self):
+        # 32 MiB across boots: 128 kept files of 256 KiB (sparse) from an older
+        # boot fill it; the next segment pushes the oldest one out.
+        keep = self.root / "oem-keep"
+        keep.mkdir(mode=0o700)
+        for seq in range(1, 129):
+            with open(keep / f"{seq:06}.{self.NEXT}.log_{seq:04}.tar.gz", "wb") as f:
+                f.truncate(256 * 1024)
+        self.ring([40000])
+        self.look()
+        names = self.kept()
+        self.assertEqual(len(names), 128)
+        self.assertEqual(names[0], f"000002.{self.NEXT}.log_0002.tar.gz")
+        self.assertEqual(names[-1], f"000129.{self.BOOT}.log_0001.tar.gz")
+        self.assertEqual(self.rows(), ["oem_keep_pruned files=1 bytes=262144 budget_bytes=33554432",
+                                       "oem_keep why=tick kept=log_0001.tar.gz:40000 skipped=none kept_bytes=40000 "
+                                       "total_bytes=33332288 files=128"])
+
+    def test_floor_stops_and_resumes_with_one_row_each(self):
+        # AA DR's floor on the same partition: 8 MiB + 64 KiB free after the copy.
+        self.ring([40000, 30000])
+        self.env["FIXTURE_FREE_KIB"] = str(8256 + 30)
+        self.look(rc=1)
+        self.look(rc=1)
+        self.assertEqual(self.kept(), [])
+        self.assertEqual(self.rows(), ["oem_keep_floor state=reached free_kib=8286 floor_kib=8256 next_bytes=40000"])
+        self.env["FIXTURE_FREE_KIB"] = "100000"
+        self.look()
+        self.assertEqual(len(self.kept()), 2)
+        self.assertEqual(self.rows()[1:], ["oem_keep_floor state=left free_kib=100000 floor_kib=8256",
+                                           "oem_keep why=tick kept=log_0001.tar.gz:40000,log_0002.tar.gz:30000 "
+                                           "skipped=none kept_bytes=70000 total_bytes=70000 files=2"])
+
+    def test_unusable_directory_keeps_nothing_and_no_ram_fallback(self):
+        self.ring([40000])
+        keep = self.root / "oem-keep"
+        keep.mkdir(mode=0o755)
+        self.look(rc=2)
+        self.assertEqual(list(keep.iterdir()), [])
+        keep.rmdir()
+        keep.write_text("not a directory")
+        self.look(rc=2)
+        self.assertEqual(self.rows(), [])
+
+    def test_first_failure_asks_for_a_look_and_copies_nothing_itself(self):
+        # The snapshot writer runs in the coordinator: it only asks (main.c
+        # starts the look in its keeper child).
+        self.ring([40000])
+        got = subprocess.run([FIXTURE, "snapshot", "first:tcp-timeout"], cwd=self.root, env=self.env,
+                             capture_output=True, text=True)
+        self.assertEqual((got.returncode, got.stdout), (0, "look=first-failure\n"))
+        self.assertFalse((self.root / "oem-keep").exists())
+        got = subprocess.run([FIXTURE, "snapshot", "live"], cwd=self.root, env=self.env, capture_output=True, text=True)
+        self.assertEqual(got.stdout, "")
 
     def test_receipt_row_survives_a_spent_log_credit(self):
-        # adv5 codex-b 3: a burst spends the ordinary credit just before the
-        # first failure; the keep's one receipt row still reaches the log.
-        logs = self.root / "running"
-        logs.mkdir()
-        (logs / "log").write_text("live\n")
-        (logs / "log_0001.tar.gz").write_bytes(b"\x01" * 32000)
-        self.env.update(WAA_OEM_LOG=str(logs / "log"), WAA_KLOG_FILE=str(self.root / "absent"))
-        self.run_fixture("burst-first")
+        # adv5 codex-b 3: a burst spends the ordinary credit just before a
+        # look; its row still reaches the log.
+        self.ring([32000])
+        got = subprocess.run([FIXTURE, "burst-keep", "first-failure"], cwd=self.root,
+                             env=dict(self.env, FIXTURE_BOOT=self.BOOT)).returncode
+        self.assertEqual(got, 0)
         text = (self.root / "daemon.log").read_text()
         self.assertIn("log_rate_limited", text)
-        self.assertEqual(text.count(" oem_archives "), 1, text[-400:])
-        self.assertIn(" oem_archives why=first-failure kept=log_0001.tar.gz:32000 skipped=none", text)
+        self.assertEqual(text.count(" oem_keep "), 1, text[-400:])
+        self.assertIn(" oem_keep why=first-failure kept=log_0001.tar.gz:32000 skipped=none", text)
 
     def test_oem_filter_keeps_d2_lines(self):
         # adv3 D2 (claude-b F2): the shapes of adv3/claude-b/work/filter/lines.log.

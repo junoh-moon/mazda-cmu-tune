@@ -7,8 +7,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/klog.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -618,124 +620,339 @@ static size_t kernel_tail(char *out, const char *ssid, const char *key)
     return acc_out(out, KERNEL_TAIL);
 }
 
-/* At the first failure of a boot, keep the newest archived OEM segments as
-   they are (adv3 fable-b T1): early in a boot the live segment rotates every
-   16-60 s, so the attempt's start is already in log_NNNN.tar.gz files the
-   OEM ring drops after ~8-10 minutes. Raw copies on tmpfs (they hold the
-   stock bds device-entry lines), never parsed here; the private export
-   takes them like the raw live segment. Owner bundles: 25-86 KiB each
-   (median 42 KiB); at most KEEP_SEGMENTS of at most KEEP_BYTES each. */
-enum { KEEP_SEGMENTS = 3, KEEP_BYTES = 128 * 1024 };
-/* One receipt row (adv4 codex-b 3, opus-a E2): names kept with bytes, names
-   skipped with the reason, never content. The newest KEEP_SEGMENTS by
-   modification time are the candidates; an oversize one is skipped and
-   recorded, never backfilled by an older segment. A segment whose size or
-   time changes during the copy (the logger may still be writing it) is
-   dropped. Called at the first failure, by the AP guard when the daemon is
-   gone, and once when no dial came (why=). */
-void keep_oem_archives(const char *why)
+/* The stock logger's archived segments (log_NNNN.tar.gz, 512 KiB of text
+   each, 25-86 KiB compressed; owner bundles: median 42 KiB) are kept on flash
+   for the whole wireless start (owner 2026-11-21): the ring is on the RAM
+   disk, drops old segments after ~8-10 minutes and is gone at a reset. Raw
+   copies, never parsed here (they hold the stock bds device-entry lines), in
+   a root-only directory; only the private export takes them, and deletes
+   them after a verified save. Every complete segment not kept yet, oldest
+   first, including those from before the daemon started. The stock numbering
+   restarts every boot: a kept name is <seq>.<boot>.<segment>, seq orders
+   kept files across boots without trusting the wall clock (never set on this
+   car). Bounds: KEEP_BUDGET for the directory (oldest kept files go first),
+   KEEP_FILE per segment, and the free-space floor AA DR's runtime keeps on
+   the same partition (8 MiB + 64 KiB, aa-dr/src/runtime/storage.h). */
+#define KEEP_BUDGET (32ULL * 1024 * 1024)
+#define KEEP_FLOOR (8ULL * 1024 * 1024 + 64 * 1024)
+/* A row fits the 384-byte log line: about 8 kept and 3 skipped names, then +N. */
+enum { KEEP_FILE = 256 * 1024, KEEP_RING = 64, KEPT_LIST = 192, SKIPPED_LIST = 64 };
+
+/* A trigger (first failure, no dial) asks the coordinator for a look; it
+   starts one in its keeper child at the next pass (keep_tick, main.c). */
+static const char *keep_request;
+void oem_keep_soon(const char *why)
 {
-    char dir[PATH_MAX], path[PATH_MAX], dest[PATH_MAX];
-    snprintf(dir, sizeof dir, "%s", setting("WAA_OEM_LOG", "/var/log/running_log/log"));
+    keep_request = why;
+}
+const char *oem_keep_requested(void)
+{
+    const char *why = keep_request;
+    keep_request = NULL;
+    return why;
+}
+
+static const char *keep_path(void)
+{
+    static char path[PATH_MAX];
+    const char *set = getenv("WAA_OEM_KEEP");
+    if (set && *set)
+        return set;
+    snprintf(path, sizeof path, "%s/oem", setting("WAA_STATE", "/data_persist/waa"));
+    return path;
+}
+
+/* log_NNNN.tar.gz -> NNNN, else -1. */
+static long segment_number(const char *name)
+{
+    size_t len = strlen(name);
+    if (strncmp(name, "log_", 4) || len < 12 || len > 24 || strcmp(name + len - 7, ".tar.gz"))
+        return -1;
+    long n = 0;
+    for (const char *p = name + 4; p < name + len - 7; p++) {
+        if (*p < '0' || *p > '9')
+            return -1;
+        n = n * 10 + (*p - '0');
+    }
+    return n;
+}
+
+static int ring_dir(char *dir, size_t cap)
+{
+    snprintf(dir, cap, "%s", setting("WAA_OEM_LOG", "/var/log/running_log/log"));
     char *slash = strrchr(dir, '/');
     if (!slash)
-        return;
+        return -1;
     *slash = 0;
-    const char *keep = setting("WAA_OEM_KEEP", "/tmp/waa-oem");
-    struct { char name[64]; time_t when; } best[KEEP_SEGMENTS];
-    unsigned have = 0, seen = 0;
+    return 0;
+}
+
+/* The ring's archived segments by number, oldest first (at most KEEP_RING,
+   the oldest ones; the ring holds about 10-20). Returns the count, -1 when
+   the ring cannot be read. */
+static struct segment { long n; char name[32]; } ring[KEEP_RING];
+static int ring_list(void)
+{
+    char dir[PATH_MAX], path[PATH_MAX];
+    if (ring_dir(dir, sizeof dir))
+        return -1;
     DIR *d = opendir(dir);
-    if (!d) {
-        note_receipt("oem_archives why=%s kept=none skipped=none candidates=0 kept_bytes=0 dir=unreadable", why);
-        return;
-    }
+    if (!d)
+        return -1;
+    int have = 0;
     struct dirent *e;
     while ((e = readdir(d))) {
-        size_t len = strlen(e->d_name);
+        long n = segment_number(e->d_name);
         struct stat st;
-        if (strncmp(e->d_name, "log_", 4) || len < 11 || len >= sizeof best[0].name ||
-            strcmp(e->d_name + len - 7, ".tar.gz"))
+        if (n < 0 || snprintf(path, sizeof path, "%s/%s", dir, e->d_name) >= (int)sizeof path ||
+            lstat(path, &st) || !S_ISREG(st.st_mode))
             continue;
-        if (snprintf(path, sizeof path, "%s/%s", dir, e->d_name) >= (int)sizeof path || lstat(path, &st) ||
-            !S_ISREG(st.st_mode))
-            continue;
-        seen++;
-        unsigned at = have < KEEP_SEGMENTS ? have++ : KEEP_SEGMENTS;
-        if (at == KEEP_SEGMENTS) { /* replace the oldest kept one if this is newer */
-            unsigned oldest = 0;
-            for (unsigned i = 1; i < KEEP_SEGMENTS; i++)
-                if (best[i].when < best[oldest].when)
-                    oldest = i;
-            if (st.st_mtime <= best[oldest].when)
+        int at = have;
+        if (have == KEEP_RING) {
+            if (n >= ring[KEEP_RING - 1].n)
                 continue;
-            at = oldest;
+            at = KEEP_RING - 1;
+        } else
+            have++;
+        while (at && ring[at - 1].n > n) {
+            ring[at] = ring[at - 1];
+            at--;
         }
-        strcpy(best[at].name, e->d_name);
-        best[at].when = st.st_mtime;
+        ring[at].n = n;
+        strcpy(ring[at].name, e->d_name);
     }
     closedir(d);
-    char kept[3 * 96] = "", skipped[3 * 96] = "";
-    size_t kn = 0, sk = 0;
-    unsigned long long bytes = 0;
-    struct stat st;
-    int ready = have && !((mkdir(keep, 0700) && errno != EEXIST) || lstat(keep, &st) || !S_ISDIR(st.st_mode) ||
-                          st.st_uid != geteuid() || (st.st_mode & 0077));
-    for (unsigned i = 0; i < have; i++) {
-        const char *reason = NULL;
-        struct stat before, after, copy;
-        char part[PATH_MAX];
-        if (!ready)
-            reason = "keep-dir";
-        else if (snprintf(path, sizeof path, "%s/%s", dir, best[i].name) >= (int)sizeof path ||
-                 snprintf(dest, sizeof dest, "%s/%s", keep, best[i].name) >= (int)sizeof dest ||
-                 snprintf(part, sizeof part, "%s/.%s.part", keep, best[i].name) >= (int)sizeof part)
-            reason = "name";
-        /* Only complete copies ever carry a final name (adv5 codex-b 2). */
-        else if (!lstat(dest, &copy))
-            reason = S_ISREG(copy.st_mode) ? "kept-earlier" : "name";
-        int in = reason ? -1 : open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
-        if (!reason && (in < 0 || fstat(in, &before)))
-            reason = "open";
-        else if (!reason && before.st_size > KEEP_BYTES)
-            reason = "size";
-        /* Copied under a dot name, which the exporter's glob does not select:
-           a copy killed half-way is never taken; the next keep overwrites it. */
-        int out = reason ? -1 : open(part, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0600);
-        if (!reason && out < 0)
-            reason = "write";
-        ssize_t n = 0;
-        while (out >= 0 && (n = read(in, chunk, CHUNK)) > 0 && write(out, chunk, (size_t)n) == n) {}
-        if (out >= 0) {
-            if (n)
-                reason = "write";
-            else if (stat(path, &after) || after.st_size != before.st_size || after.st_mtime != before.st_mtime)
-                reason = "changed";
-            else if (fstat(out, &copy) || copy.st_size != before.st_size)
-                reason = "write";
+    return have;
+}
+
+/* The newest archived segment's number, -1 when none (the ring is on tmpfs:
+   no flash access). The coordinator starts a keeper only when it changed. */
+long oem_newest(void)
+{
+    int have = ring_list();
+    return have > 0 ? ring[have - 1].n : -1;
+}
+
+/* What the directory holds: final names only (<seq>.<boot>.log_N.tar.gz),
+   their bytes, the next seq, this boot's newest kept segment and the oldest
+   kept file. Stale copies (dot names) of a killed keeper are removed. */
+struct kept {
+    unsigned long long bytes;
+    unsigned files, next_seq, oldest_seq;
+    long high;
+    char oldest[NAME_MAX + 1];
+};
+static int kept_scan(const char *keep, const char *boot, struct kept *k)
+{
+    memset(k, 0, sizeof *k);
+    k->high = -1;
+    k->next_seq = 1;
+    DIR *d = opendir(keep);
+    if (!d)
+        return -1;
+    struct dirent *e;
+    char path[PATH_MAX];
+    while ((e = readdir(d))) {
+        const char *name = e->d_name;
+        size_t len = strlen(name);
+        if (snprintf(path, sizeof path, "%s/%s", keep, name) >= (int)sizeof path)
+            continue;
+        if (*name == '.') {
+            if (len > 5 && !strcmp(name + len - 5, ".part"))
+                unlink(path);
+            continue;
         }
-        if (in >= 0)
-            close(in);
-        if (out >= 0) {
-            if (close(out) && !reason)
-                reason = "write";
-            if (!reason && rename(part, dest))
-                reason = "write";
-            if (reason)
-                unlink(part); /* a partial or moving copy is not evidence */
+        char *end;
+        unsigned long seq = strtoul(name, &end, 10);
+        struct stat st;
+        if (end != name + 6 || *end != '.' || strlen(end + 1) < 38 || end[37] != '.' ||
+            segment_number(end + 38) < 0 || lstat(path, &st) || !S_ISREG(st.st_mode))
+            continue;
+        k->files++;
+        k->bytes += (unsigned long long)st.st_size;
+        if (seq >= k->next_seq)
+            k->next_seq = (unsigned)seq + 1;
+        if (!k->oldest[0] || seq < k->oldest_seq) {
+            k->oldest_seq = (unsigned)seq;
+            snprintf(k->oldest, sizeof k->oldest, "%s", name);
         }
-        char size[24];
-        if (!reason) {
-            bytes += (unsigned long long)before.st_size;
-            snprintf(size, sizeof size, "%lld", (long long)before.st_size);
-        }
-        char *list = reason ? skipped : kept;
-        size_t *at = reason ? &sk : &kn;
-        if (*at < sizeof kept - 96)
-            *at += (size_t)snprintf(list + *at, sizeof kept - *at, "%s%s:%s", *at ? "," : "", best[i].name,
-                                    reason ? reason : size);
+        if (!strncmp(end + 1, boot, 36) && segment_number(end + 38) > k->high)
+            k->high = segment_number(end + 38);
     }
-    note_receipt("oem_archives why=%s kept=%s skipped=%s candidates=%u kept_bytes=%llu", why, kn ? kept : "none",
-         sk ? skipped : "none", seen, bytes);
+    closedir(d);
+    return 0;
+}
+
+/* One segment to dest under a dot name, renamed only when complete. NULL or
+   the reason it is not kept. A segment whose size or time changes during the
+   copy (the logger still writing it) is not evidence. */
+static const char *copy_segment(const char *path, const char *part, const char *dest, off_t *bytes)
+{
+    struct stat before, after, copy;
+    int in = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (in < 0)
+        return errno == ENOENT ? "gone" : "open";
+    if (fstat(in, &before)) {
+        close(in);
+        return "open";
+    }
+    *bytes = before.st_size;
+    const char *reason = NULL;
+    int out = open(part, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0600);
+    ssize_t n = 0;
+    while (out >= 0 && (n = read(in, chunk, CHUNK)) > 0 && write(out, chunk, (size_t)n) == n) {}
+    if (out < 0 || n)
+        reason = "write";
+    else if (stat(path, &after) || after.st_size != before.st_size || after.st_mtime != before.st_mtime)
+        reason = "changed";
+    else if (fstat(out, &copy) || copy.st_size != before.st_size)
+        reason = "write";
+    close(in);
+    if (out >= 0) {
+        if (close(out) && !reason)
+            reason = "write";
+        if (!reason && rename(part, dest))
+            reason = "write";
+        if (reason)
+            unlink(part); /* a partial or moving copy is not evidence */
+    }
+    return reason;
+}
+
+static void list_add(char *list, size_t cap, size_t *at, unsigned *more, const char *name, const char *what)
+{
+    int n = snprintf(list + *at, cap - *at, "%s%s:%s", *at ? "," : "", name, what);
+    if (n > 0 && *at + (size_t)n < cap)
+        *at += (size_t)n;
+    else {
+        list[*at] = 0;
+        ++*more;
+    }
+}
+
+/* One look: copies every archived segment newer than this boot's newest kept
+   one, oldest first. One row when it kept or skipped something (names and
+   bytes, never content), and always for a named trigger (first-failure,
+   no-dial, daemon-gone, stop); rows for budget pruning and the floor. The
+   floor row comes once per state change: .floor holds the boot that reached
+   it. Returns 0 when everything up to the newest segment was handled, 1 when
+   the look stopped early (floor, a changing segment, a write error; the next
+   look retries), 2 when the directory is unusable (no RAM fallback). */
+int keep_oem_archives(const char *why, const char *boot)
+{
+    char dir[PATH_MAX], path[PATH_MAX], dest[PATH_MAX], part[PATH_MAX];
+    int tick = !strcmp(why, "tick");
+    int have = ring_list();
+    if (have <= 0 || ring_dir(dir, sizeof dir)) {
+        if (!tick)
+            note_receipt("oem_keep why=%s kept=none skipped=none ring=%s", why, have ? "unreadable" : "empty");
+        return 0;
+    }
+    const char *keep = keep_path();
+    struct stat st;
+    char floor_mark[PATH_MAX];
+    if (snprintf(floor_mark, sizeof floor_mark, "%s/.floor", keep) >= (int)sizeof floor_mark ||
+        (mkdir(keep, 0700) && errno != EEXIST) || lstat(keep, &st) || !S_ISDIR(st.st_mode) ||
+        st.st_uid != geteuid() || (st.st_mode & 0077))
+        return 2;
+    int lock = open(keep, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (lock < 0)
+        return 2;
+    /* The guard's look after a death can meet a keeper not yet gone. */
+    while (flock(lock, LOCK_EX) && errno == EINTR) {}
+    struct kept k;
+    if (kept_scan(keep, boot, &k)) {
+        close(lock);
+        return 2;
+    }
+    char kept[KEPT_LIST] = "", skipped[SKIPPED_LIST] = "";
+    size_t kn = 0, sn = 0;
+    unsigned kmore = 0, smore = 0, pruned = 0;
+    unsigned long long bytes = 0, pruned_bytes = 0;
+    int rc = 0;
+    for (int i = 0; i < have && !rc; i++) {
+        if (ring[i].n <= k.high)
+            continue;
+        const char *reason = NULL;
+        off_t size = 0;
+        struct stat src;
+        if (snprintf(path, sizeof path, "%s/%s", dir, ring[i].name) >= (int)sizeof path ||
+            snprintf(dest, sizeof dest, "%s/%06u.%.36s.%s", keep, k.next_seq, boot, ring[i].name) >=
+                (int)sizeof dest ||
+            snprintf(part, sizeof part, "%s/.%06u.part", keep, k.next_seq) >= (int)sizeof part ||
+            strlen(boot) != 36)
+            reason = "name";
+        else if (lstat(path, &src))
+            reason = "gone";
+        else if (src.st_size > KEEP_FILE)
+            reason = "size";
+        if (!reason) {
+            struct statvfs v;
+            unsigned long long avail = statvfs(keep, &v) ? 0 : (unsigned long long)v.f_bavail * v.f_frsize;
+            char text[64];
+            if (avail < KEEP_FLOOR + (unsigned long long)src.st_size) {
+                if (read_text(floor_mark, text, sizeof text) < 0 || strncmp(text, boot, 36)) {
+                    snprintf(text, sizeof text, "%.36s\n", boot);
+                    int fd = open(floor_mark, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0600);
+                    if (fd >= 0) {
+                        if (write(fd, text, strlen(text)) < 0) {}
+                        close(fd);
+                    }
+                    note_receipt("oem_keep_floor state=reached free_kib=%llu floor_kib=%llu next_bytes=%lld",
+                                 avail / 1024, KEEP_FLOOR / 1024, (long long)src.st_size);
+                }
+                rc = 1;
+                break;
+            }
+            if (!lstat(floor_mark, &st) && !unlink(floor_mark))
+                note_receipt("oem_keep_floor state=left free_kib=%llu floor_kib=%llu", avail / 1024,
+                             KEEP_FLOOR / 1024);
+            /* The budget: the oldest kept files go first. */
+            while (k.files && k.bytes + (unsigned long long)src.st_size > KEEP_BUDGET) {
+                struct kept now;
+                char old[PATH_MAX];
+                if (snprintf(old, sizeof old, "%s/%s", keep, k.oldest) >= (int)sizeof old ||
+                    lstat(old, &st) || unlink(old) || kept_scan(keep, boot, &now))
+                    break;
+                pruned++;
+                pruned_bytes += (unsigned long long)st.st_size;
+                now.next_seq = k.next_seq;
+                k = now;
+            }
+            if (k.bytes + (unsigned long long)src.st_size > KEEP_BUDGET)
+                reason = "budget";
+            else
+                reason = copy_segment(path, part, dest, &size);
+        }
+        if (!reason) {
+            bytes += (unsigned long long)size;
+            k.bytes += (unsigned long long)size;
+            k.files++;
+            k.next_seq++;
+            char n[24];
+            snprintf(n, sizeof n, "%lld", (long long)size);
+            list_add(kept, sizeof kept, &kn, &kmore, ring[i].name, n);
+            continue;
+        }
+        list_add(skipped, sizeof skipped, &sn, &smore, ring[i].name, reason);
+        /* Kept as never-keepable: too big, or dropped by the ring meanwhile.
+           Anything else stops the look so no older segment is passed over. */
+        if (strcmp(reason, "size") && strcmp(reason, "gone"))
+            rc = 1;
+    }
+    close(lock);
+    if (pruned)
+        note_receipt("oem_keep_pruned files=%u bytes=%llu budget_bytes=%llu", pruned, pruned_bytes, KEEP_BUDGET);
+    if (kn || sn || !tick) {
+        char km[16] = "", sm[16] = "";
+        if (kmore)
+            snprintf(km, sizeof km, ",+%u", kmore);
+        if (smore)
+            snprintf(sm, sizeof sm, ",+%u", smore);
+        note_receipt("oem_keep why=%s kept=%s%s skipped=%s%s kept_bytes=%llu total_bytes=%llu files=%u", why,
+                     kn ? kept : "none", km, sn ? skipped : "none", sm, bytes, k.bytes, k.files);
+    }
+    return rc;
 }
 
 int snapshot_save(const char *boot, const char *event, const char *ssid, const char *key)
@@ -820,7 +1037,7 @@ int snapshot_save(const char *boot, const char *event, const char *ssid, const c
     if (first) {
         if (atomic_file("volatile.first", text))
             rc = -1;
-        keep_oem_archives("first-failure");
+        oem_keep_soon("first-failure");
     }
     return rc;
 }

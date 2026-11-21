@@ -9,6 +9,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/inotify.h>
+#include <sys/prctl.h>
 #include <sys/stat.h>
 #include <sys/sysmacros.h>
 #include <sys/wait.h>
@@ -1283,6 +1284,89 @@ static void minute_sample(const char *transport, int64_t *next, int64_t *until)
         *until = *next;
 }
 
+/* The stock log keeper (keep_oem_archives) runs in one low-priority child at
+   a time, never in this loop: persistent writes here are synchronous
+   (atomic_file, the minute log sync) and a flash stall on this unit lasts
+   seconds, which the activation gate (+2 s, 1 s rechecks, +15 s cutoff) and
+   the 180-300 ms polls cannot absorb. The child gets no added fsync: its
+   copies reach flash with the daemon's own syncs or the kernel's writeback.
+   A look starts on a health tick at most every KEEP_EVERY_MS when the ring
+   (tmpfs) has a segment the last complete look did not see, at the next
+   pass for a trigger, and once at exit. The child is bounded (KEEP_LIMIT_S),
+   dies with the coordinator, and holds none of its descriptors. */
+enum { KEEP_EVERY_MS = 30000, KEEP_LIMIT_S = 30 };
+static pid_t keeper;
+static long keep_seen = -1;
+static int keep_status;
+
+static void keep_reap(int block)
+{
+    int status;
+    pid_t done;
+    if (keeper <= 0)
+        return;
+    while ((done = waitpid(keeper, &status, block ? 0 : WNOHANG)) < 0 && errno == EINTR) {}
+    if (!done)
+        return;
+    keeper = 0;
+    int rc = done > 0 && WIFEXITED(status) ? WEXITSTATUS(status) : 3;
+    if (rc)
+        keep_seen = -1; /* the next tick looks again */
+    if (rc == 2 && keep_status != 2)
+        note_receipt("oem_keep_dir state=unusable");
+    else if (rc == 3)
+        note_receipt("oem_keep_stopped signal=%d limit_s=%d", done > 0 && WIFSIGNALED(status) ? WTERMSIG(status) : -1,
+                     KEEP_LIMIT_S);
+    keep_status = rc;
+}
+
+static void keep_start(const char *why, long newest)
+{
+    pid_t parent = getpid();
+    pid_t p = fork();
+    if (p < 0) {
+        note("oem_keep_fork_failed errno=%d", errno);
+        return;
+    }
+    if (!p) {
+        for (int fd = 3; fd < 1024; fd++)
+            close(fd);
+        if (prctl(PR_SET_PDEATHSIG, SIGKILL) || getppid() != parent)
+            _exit(1);
+        if (nice(19) < 0) {}
+        alarm(KEEP_LIMIT_S);
+        _exit(keep_oem_archives(why, d.record.boot));
+    }
+    keeper = p;
+    keep_seen = newest;
+}
+
+static void keep_tick(int64_t now, int health)
+{
+    static int64_t next;
+    keep_reap(0);
+    if (keeper)
+        return;
+    const char *why = oem_keep_requested();
+    if (!why && (!health || now < next))
+        return;
+    next = now + KEEP_EVERY_MS;
+    long newest = oem_newest();
+    if (!why && (newest < 0 || newest == keep_seen))
+        return;
+    keep_start(why ? why : "tick", newest);
+}
+
+/* The last look before exit (a SAVE LOGS stop included): the bundle holds
+   every segment up to the stop. */
+static void keep_final(void)
+{
+    keep_reap(1);
+    const char *why = oem_keep_requested();
+    keep_start(why ? why : "stop", -1);
+    keep_reap(1);
+}
+
 /* A held dial can outlive the stock owner. Sample only on eligible health
    ticks: each one for 60 s per dial, then at most one per 30 s. */
 static int stock_retry_ready(int health, int64_t now)
@@ -1421,6 +1505,7 @@ static int run(void)
             if (d.shim_exit)
                 break;
         }
+        keep_tick(now, health);
         if (d.record.stopped) {
             if (d.phase != IDLE)
                 finish("quiesce", 0);
@@ -1617,7 +1702,7 @@ static int run(void)
                    daemon's life, so no dial is expected (adv6 fable-b (c)). */
                 note("no_dial_archives after_ms=%lld %s wired=%d", (long long)(now - no_dial_at + no_dial_ms),
                      seen, d.wired_seen);
-                keep_oem_archives("no-dial");
+                oem_keep_soon("no-dial");
             }
             no_dial_at = 0;
         }
@@ -1858,5 +1943,6 @@ int main(int argc, char **argv)
         snapshot_first_next();
     if (snapshot(rc ? "stop-error" : "exit"))
         rc = -1;
+    keep_final();
     return rc ? 1 : 0;
 }

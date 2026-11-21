@@ -48,7 +48,7 @@ $(ARM_BUILD)/radio-fixture.so: tests/daemon/kernel_fixture.c
 
 $(BUILD)/test_storage: tests/daemon/storage_fixture.c shim/sha256.c daemon/storage.c daemon/snapshot.c daemon/resources.c $(DAEMON_HEADERS)
 	@mkdir -p $(@D)
-	$(CC) $(DAEMON_FLAGS) $(DBUS_CFLAGS) $(filter %.c,$^) -Wl,--wrap=write,--wrap=fsync,--wrap=rename -o $@
+	$(CC) $(DAEMON_FLAGS) $(DBUS_CFLAGS) $(filter %.c,$^) -Wl,--wrap=write,--wrap=fsync,--wrap=rename,--wrap=statvfs -o $@
 .PHONY: test-storage
 test-storage: $(BUILD)/test_storage
 	$(PYTHON) tests/daemon/test_storage.py $(abspath $(BUILD))/test_storage

@@ -1005,17 +1005,39 @@ check 'this start running, Wi-Fi not up yet, first try open: starting' 'screen 2
 echo "300.00 1.00" > "$F/proc/uptime"; hold_lock; touch_run 1 0; drop_lock
 check 'this start running, Wi-Fi still not up at 300 s: could not start its Wi-Fi, BACK | REFRESH' 'screen 2 | grep -q "^--confirm|Wireless Android Auto could not start its Wi-Fi in this start. The next start is normal again. BACK, SAVE LOGS keeps the details. " && grep -q "^--confirm|BACK|REFRESH||0$" "$F/dpress"'
 echo "100.00 1.00" > "$F/proc/uptime"; echo "$BOOT 1 0 4242 77 ap-stock-owner 0 1" > "$WD/state"
-printf '%s\n' 'old 1' 'old 2' '85.1 waa-ap: wlan0 is down' '85.2 ap-unavailable offers=suspended' '85.3 a' '85.4 b' '85.5 c' '85.6 ap_retry requires=eligible-dial remaining=1' > "$WD/daemon.log"
+# the daemon's own rows of a failed Wi-Fi start, as the shipped daemon writes them with the real ap.sh
+# (adv7 opus-b tail_probe: "<ms> ap <reason>" first, then evidence, exit and cleanup rows)
+cat > "$WD/daemon.log" <<'ROWS'
+24701 startup boot=x failures=0 stopped=0 signal_seen=0 build=x
+24715 listen_ready gen=x
+24905 ap_start bds=4242 start=77
+85133 ap wireless adapter unavailable (WIFI_GetMode -9997, 0) after 60 s
+85135 ap preflight blm owner=:1.22 reply=method return int32 -9997 int32 0
+85223 ap iw dev wlan0 info rc=0: Interface wlan0 type managed
+85225 ap uptime 85.22
+85228 ap session resources released
+85228 ap_worker_exit status=256
+85228 ap-unavailable offers=suspended
+85237 ap_retry requires=eligible-dial remaining=1
+85240 oem_keep why=first-failure kept=2 bytes=84000
+ROWS
+# and what buries the reason on a real start: one keeper row a minute, whatever the Wi-Fi does
+i=0; while [ "$i" -lt 30 ]; do echo "$((145000 + i * 60000)) oem_keep why=tick kept=1 bytes=42000" >> "$WD/daemon.log"; i=$((i + 1)); done
 hold_lock; touch_run 1 0; drop_lock
 check 'this start running, the first Wi-Fi try failed (record radio=1): could not start its Wi-Fi' 'screen 2 | grep -q "could not start its Wi-Fi in this start." && wlog "offering failures=1 why=ap-stock-owner radio=1 ap=no .* -> this no_wifi normal"'
-check 'Wi-Fi not up: the daemon'"'"'s last six log lines are on the stick, older ones are not' 'wlog "^wireless: daemon.log 85.1 waa-ap: wlan0 is down$" && wlog "^wireless: daemon.log 85.6 ap_retry requires=eligible-dial remaining=1$" && ! wlog "daemon.log old"'
+check 'Wi-Fi not up: the reason row and what follows it are on the stick; unrelated and periodic rows are not' 'wlog "^wireless: daemon.log 85133 ap wireless adapter unavailable (WIFI_GetMode -9997, 0) after 60 s$" && wlog "^wireless: daemon.log 85135 ap preflight blm owner=" && wlog "^wireless: daemon.log 85237 ap_retry requires=eligible-dial remaining=1$" && wlog "^wireless: daemon.log 24701 startup " && ! wlog "daemon.log 24715" && ! wlog "oem_keep"'
+# the retry failed too and the daemon stopped offering: the stick still gets the reason
+{ echo '190001 ap_start bds=4242 start=77'; echo '190500 ap could not start hostapd, inspect /var/run/waa-ap/hostapd.log'; echo '190700 ap_worker_exit status=256'; echo '190701 offers_stopped reason=ap-retry-exhausted'; } >> "$WD/daemon.log"
+echo "$BOOT 1 1 4242 77 ap-retry-exhausted 0 2" > "$WD/state"
+hold_lock; touch_run 1 0; drop_lock
+check 'offers stopped after the Wi-Fi retry: has stopped itself, and its reason rows are on the stick' 'screen 2 | grep -q "has stopped itself for this start" && wlog "^wireless: daemon.log 190500 ap could not start hostapd" && wlog "daemon.log 190701 offers_stopped reason=ap-retry-exhausted" && wlog "daemon.log 85133 ap wireless adapter unavailable"'
 echo "$BOOT 0 0 4242 77 Not/A-Word 0 7" > "$WD/state"
 hold_lock; touch_run 1 0; drop_lock
 check 'this start running, record words that are not words: logged as ?, could not start its Wi-Fi' 'screen 2 | grep -q "could not start its Wi-Fi" && wlog "failures=0 why=? radio=? ap=no"'
 echo "$BOOT 0 0 4242 77 boot 0 0" > "$WD/state"
 mkdir -p "$F/var/run/waa-ap"; echo "owner 1 1" > "$F/var/run/waa-ap/ready"
 hold_lock; touch_run 1 0; drop_lock
-check 'this start running (lock, daemon by the CMU exe spelling, record), Wi-Fi up: on for this start' 'screen 2 | grep -q "Wireless Android Auto is on for this start. The next start is normal again. To stop it now: BACK, SAVE LOGS." && wlog "radio=0 ap=up .* -> this running normal" && ! wlog "wireless: daemon.log"'
+check 'this start running (lock, daemon by the CMU exe spelling, record), Wi-Fi up: on for this start' 'screen 2 | grep -q "Wireless Android Auto is on for this start. The next start is normal again. To stop it now: BACK, SAVE LOGS." && wlog "radio=0 ap=up .* -> this running normal" && wlog "^wireless: daemon.log 24905 ap_start bds=4242 start=77$"'
 # round 4 S2: the daemon stopped offering for this start (its record's stopped field, e.g. after
 # three charged failures): it says so; a damaged stopped field keeps the running text
 echo "$BOOT 3 1 4242 77 activation-timeout 0 0" > "$WD/state"

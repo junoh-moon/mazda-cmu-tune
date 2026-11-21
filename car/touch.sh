@@ -1123,10 +1123,15 @@ waa_read() {
         esac
     fi
     log_line "wireless: boot=$(echo "$W_B1" | cut -c1-8) fw=$W_FW prep=$W_PREP product=$W_PRODUCT guard=$W_G verify=$W_VERIFY persist=$W_PERSIST probation=$W_PROB arm=$W_ARM inputs=$W_INPUTS state=$W_STATE this=$W_THIS imu=$W_IMU lock=$W_LOCK daemon=${W_DREC:-none} ${W_DAP:-failures=none} ap=$W_AP alive=$W_DAEMON exit=$W_EXIT startup=${W_START:-none} once=$W_ONCE receipt=$W_RECEIPT up=$W_UP stick=$(waa_on_stick && echo wireless || echo base) -> $WS $WT $WN ${WR:-}"
-    # why the Wi-Fi is not up, on the stick even when SAVE LOGS cannot run: the daemon's last words
-    # (it never writes a key or a PIN there)
-    [ "$WT" != no_wifi ] || tail -n 6 "$WAA_DIR/daemon.log" 2>/dev/null | cut -c1-200 |
-        while IFS= read -r line; do log_line "wireless: daemon.log $line"; done
+    # The story of this start's wireless on the stick, also when SAVE LOGS cannot run: the daemon's
+    # rows about its Wi-Fi, the dial and the session since it started, without the periodic ones
+    # (they bury a reason within minutes); the first and the last 14. A failed Wi-Fi start writes
+    # "<ms> ap <reason>" right after "ap_start". The daemon never writes a key or a PIN there.
+    [ "$W_DBOOT" != "$W_B1" ] || [ -z "$W_B1" ] ||
+        awk '$2 == "startup" {n = 0}
+             $2 == "bca" || $2 ~ /^(startup|ap|offers_|no_dial|finish|rfcomm|activation_|projection_activated|tcp_accepted|credential|memory_block|bds_config_missing|listen_unavailable)/ {row[n++] = $0}
+             END {for (i = 0; i < n; i++) if (i < 14 || i >= n - 14) print row[i]}' "$WAA_DIR/daemon.log" 2>/dev/null |
+            cut -c1-200 | while IFS= read -r line; do log_line "wireless: daemon.log $line"; done
     [ ! -f "$WAA_DIR/launch.log" ] || log_line "wireless: launch.log $(tail -n 1 "$WAA_DIR/launch.log" 2>/dev/null | cut -c1-160)"
     [ ! -f "$WG/waa-launch-refusal" ] || log_line "wireless: refusal $(head -n 1 "$WG/waa-launch-refusal" 2>/dev/null | cut -c1-160)"
     [ ! -f "$ROOT/tmp/waa/state" ] || log_line "wireless: receiver $(head -n 3 "$ROOT/tmp/waa/state" 2>/dev/null | tr '\n' ' ' | cut -c1-300)"

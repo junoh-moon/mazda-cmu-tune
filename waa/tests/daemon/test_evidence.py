@@ -20,6 +20,16 @@ import test_daemon  # takes the daemon command line from sys.argv
 wait_for = test_daemon.wait_for
 
 
+def finished(path, data):
+    """A stock log segment as the keeper may take it: last written seconds ago.
+    The stock log daemon writes a segment under its final name while it is
+    still compressing, so the keeper leaves anything younger than 3 s for its
+    next look (adv7 opus-a F2)."""
+    path.write_bytes(data)
+    old = time.time() - 10
+    os.utime(path, (old, old))
+
+
 class Evidence(test_daemon.Trial):
     def test_guard_network_rows_in_the_daemon_harness(self):
         self.prepare_guard()
@@ -133,7 +143,7 @@ class Evidence(test_daemon.Trial):
         logs.mkdir()
         (logs / "log").write_text("00:30:00.000 BLM_AAPA[1] Info (a.c:1 f) live\n")
         for i in range(1, count + 1):
-            (logs / f"log_{i:04}.tar.gz").write_bytes(bytes([i]) * size)
+            finished(logs / f"log_{i:04}.tar.gz", bytes([i]) * size)
         keep = self.root / "oem-keep"
         self.env.update(WAA_OEM_LOG=str(logs / "log"), WAA_OEM_KEEP=str(keep),
                         WAA_KLOG_FILE=str(self.root / "absent"))
@@ -166,7 +176,7 @@ class Evidence(test_daemon.Trial):
         self.assertEqual(self.kept(keep), [f"log_{i:04}.tar.gz" for i in range(1, 5)])
         logs = self.root / "running"
         (logs / "log_0001.tar.gz").unlink()
-        (logs / "log_0005.tar.gz").write_bytes(b"\x05" * 20000)
+        finished(logs / "log_0005.tar.gz", b"\x05" * 20000)
         self.advance(15)
         time.sleep(.5)
         self.assertEqual(self.log().count(" oem_keep "), 1, "a look within 30 s")
@@ -176,7 +186,7 @@ class Evidence(test_daemon.Trial):
         self.advance(30)
         time.sleep(.5)
         self.assertEqual(self.log().count(" oem_keep "), 2, "nothing new, no row")
-        (logs / "log_0006.tar.gz").write_bytes(b"\x06" * 10000)
+        finished(logs / "log_0006.tar.gz", b"\x06" * 10000)
         (self.state / "daemon.stop").touch()
         self.offset += 5000  # the stop exits before acknowledging the step
         with self.clock.open("r+b") as f:
@@ -217,7 +227,7 @@ class Evidence(test_daemon.Trial):
         self.env["WAA_NO_DIAL_MS"] = "1500"
         self.start()
         self.logged("oem_keep why=tick kept=")
-        (self.root / "running" / "log_0005.tar.gz").write_bytes(b"\x05" * 30000)
+        finished(self.root / "running" / "log_0005.tar.gz", b"\x05" * 30000)
         self.logged("no_dial_archives after_ms=", 10)
         self.logged("oem_keep why=no-dial kept=log_0005.tar.gz:30000 skipped=none")
         # adv5 opus-b (b): the row says what BCA showed (no service-16 row).
@@ -314,7 +324,7 @@ class Evidence(test_daemon.Trial):
         wait_for(lambda: (self.root / "guard-samples").exists(), 12)
         (self.root / "guard-error").unlink()
         # A segment the daemon's next look (30 s) would have kept.
-        (self.root / "running" / "log_0005.tar.gz").write_bytes(b"\x05" * 30000)
+        finished(self.root / "running" / "log_0005.tar.gz", b"\x05" * 30000)
         self.daemon.kill()
         self.daemon.wait(5)
         wait_for(lambda: (self.state / "daemon.died").exists(), 20)

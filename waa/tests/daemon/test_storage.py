@@ -8,6 +8,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 FIXTURE = Path(sys.argv.pop()).resolve()
@@ -16,6 +17,16 @@ FIXTURE = Path(sys.argv.pop()).resolve()
 def body(snapshot):
     """Snapshot bytes without the clock anchor row, which changes per write."""
     return re.sub(rb"\nclock mono_ms=-?\d+ realtime_ms=-?\d+ boottime_ms=-?\d+\n", b"\n", snapshot)
+
+
+def finished(path, data):
+    """A stock log segment as the keeper may take it: last written seconds ago.
+    The stock log daemon writes a segment under its final name while it is
+    still compressing, so the keeper leaves anything younger than 3 s for its
+    next look (adv7 opus-a F2)."""
+    path.write_bytes(data)
+    old = time.time() - 10
+    os.utime(path, (old, old))
 
 
 class Storage(unittest.TestCase):
@@ -251,7 +262,7 @@ class Storage(unittest.TestCase):
         logs.mkdir(exist_ok=True)
         (logs / "log").write_text("00:00:01.000 BLM_AAPA[1] Info (a.c:1 f) live\n")
         for i, size in enumerate(sizes, first):
-            (logs / f"log_{i:04}.tar.gz").write_bytes(bytes([i % 256]) * size)
+            finished(logs / f"log_{i:04}.tar.gz", bytes([i % 256]) * size)
         self.env.update(WAA_OEM_LOG=str(logs / "log"), WAA_KLOG_FILE=str(self.root / "absent"))
         return logs
 
@@ -339,7 +350,7 @@ class Storage(unittest.TestCase):
         # adv4 E1: a segment that grows during the copy is not evidence; the
         # look stops there (no newer segment passes it) and the next one retries.
         logs = self.ring([40000])
-        (logs / "log_0002.tar.gz").write_bytes(b"\x09" * 40000)
+        finished(logs / "log_0002.tar.gz", b"\x09" * 40000)
         self.env["FIXTURE_GROW"] = str(logs / "log_0002.tar.gz")
         self.ring([30000], first=3)
         self.look(rc=1)
@@ -347,17 +358,35 @@ class Storage(unittest.TestCase):
         self.assertEqual(self.rows()[-1], "oem_keep why=tick kept=log_0001.tar.gz:40000 skipped=log_0002.tar.gz:changed "
                                           "kept_bytes=40000 total_bytes=40000 files=1")
         del self.env["FIXTURE_GROW"]
+        old = time.time() - 10
+        os.utime(logs / "log_0002.tar.gz", (old, old))  # it has stopped growing since
         self.look()
         self.assertEqual([k.split(".", 2)[2] for k in self.kept()],
                          ["log_0001.tar.gz", "log_0002.tar.gz", "log_0003.tar.gz"])
         self.assertEqual((self.root / "oem-keep" / self.kept()[1]).read_bytes(), (logs / "log_0002.tar.gz").read_bytes())
+
+    def test_a_segment_still_being_written_waits_for_the_next_look(self):
+        # adv7 opus-a F2: the stock log daemon compresses straight into the
+        # final name, and a look follows a new number at once. A segment whose
+        # last write is under 3 s old is left (and nothing newer passes it);
+        # once it has been quiet it is kept whole.
+        logs = self.ring([40000])
+        fresh = logs / "log_0002.tar.gz"
+        fresh.write_bytes(b"\x07" * 10)          # as tar leaves it mid-way: short, just written
+        self.look(rc=1)
+        self.assertEqual([k.split(".", 2)[2] for k in self.kept()], ["log_0001.tar.gz"])
+        self.assertIn("skipped=log_0002.tar.gz:changed", self.rows()[-1])
+        finished(fresh, b"\x07" * 30000)
+        self.look()
+        self.assertEqual([k.split(".", 2)[2] for k in self.kept()], ["log_0001.tar.gz", "log_0002.tar.gz"])
+        self.assertEqual((self.root / "oem-keep" / self.kept()[1]).read_bytes(), b"\x07" * 30000)
 
     def test_a_killed_copy_never_leaves_a_short_file_under_its_name(self):
         # adv5 codex-b 2: a keeper killed after its first 16 KiB write; the
         # next look ends with three complete copies and no dot-name leftover.
         logs = self.ring([])
         for i in range(1, 4):
-            (logs / f"log_{i:04}.tar.gz").write_bytes(b"\x0a" * 4 + bytes([i]) * (131072 - 4))
+            finished(logs / f"log_{i:04}.tar.gz", b"\x0a" * 4 + bytes([i]) * (131072 - 4))
         keep = self.root / "oem-keep"
 
         def complete():

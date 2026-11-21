@@ -797,6 +797,15 @@ static const char *copy_segment(const char *path, const char *part, const char *
         return "open";
     }
     *bytes = before.st_size;
+    /* The stock log daemon compresses straight into the final name (tar -czf,
+       no rename), and a look follows a new segment number at once: a segment
+       written in the last seconds may be half done yet unchanged for the
+       milliseconds a copy takes. The next look takes it. */
+    time_t now = time(NULL);
+    if (now >= before.st_mtime && now - before.st_mtime < 3) {
+        close(in);
+        return "changed";
+    }
     const char *reason = NULL;
     int out = open(part, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0600);
     ssize_t n = 0;

@@ -1116,7 +1116,10 @@ class Trial(unittest.TestCase):
         self.shim.save()
         self.logged("offers_stopped reason=pin-failed")
         self.identity(101)
-        self.logged("bt_fail_marker=present")
+        # The daemon looks at bds once per 5 s tick (QUERY_MS): the usual wait
+        # here is 4.5 s, so the default 6 s left 1.4 s and ran out once under
+        # the ARM emulation while six reviewers' jobs shared the server.
+        self.logged("bt_fail_marker=present", 15)
         self.assertTrue((self.state / "bt-fail").is_file())
 
     def test_bds_after_breaker_marker_error(self):

@@ -680,7 +680,6 @@ class Storage(unittest.TestCase):
             ("BLUEGO[", "SPP_"): "serial-port (bgspp.c) lines: no service-16 connection in these logs",
             ("BLUEGO[", "Authenticat"): "printed on an authentication event: no pairing or failure in these logs",
             ("BDS[", "Serial"): "bds_serialport.c lines: no service-16 connection in these logs",
-            ("BDS[", "AA Wireless"): "our own service's name, printed at every boot of the wireless build: no such boot yet",
             ("BDS[", "Authenticat"): "authentication loss or bond removal: none in these logs",
             ("BDS[", "Pairing"): "pairing events: the phone was paired before these logs",
         }

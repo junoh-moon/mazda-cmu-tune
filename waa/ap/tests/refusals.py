@@ -3,7 +3,7 @@
 import subprocess
 import tempfile
 from pathlib import Path
-from radio_fixture import radio_fixture, wait_worker
+from radio_fixture import kernel_one, radio_fixture, wait_worker
 
 ap = Path(__file__).resolve().parents[1] / "ap.sh"
 with tempfile.TemporaryDirectory(prefix="waa-ap-safety-") as tmp:
@@ -34,12 +34,13 @@ with tempfile.TemporaryDirectory(prefix="waa-ap-safety-") as tmp:
         (d / marker).unlink()
     # adv1 C6 (opus-a F5): IPv6 on wlan0 would expose the stock anonymous D-Bus.
     v6 = d / "procsys/net/ipv6/conf/wlan0/disable_ipv6"
-    v6.parent.mkdir(parents=True)
+    v6.unlink()                      # the fixture's link to a kernel file reading 1
     v6.write_text("0\n")
     r = call("up", "6", "5288")
     assert r.returncode and "IPv6 enabled on wlan0" in r.stderr, r.stderr
     assert not (d / "rules").read_text() and not (d / "ap/hostapd.child").exists()
-    v6.write_text("1\n")
+    v6.unlink()
+    v6.symlink_to(kernel_one())      # back to the car's state: a kernel file reading 1
     (d / "fail-hostapd").touch()
     (d / "dmesg").write_text("[ 30.1] usb 2-1: new device\n[ 31.2] wlcore: ERROR firmware boot failed\n"
                              "[ 31.3] cfg80211: Calling CRDA to update world regulatory domain\n")

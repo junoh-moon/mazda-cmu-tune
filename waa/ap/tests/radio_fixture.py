@@ -5,6 +5,18 @@ import time
 from pathlib import Path
 
 
+def kernel_one():
+    """A sysctl file of the running kernel whose value is 1."""
+    for name in ("tcp_sack", "tcp_window_scaling", "tcp_moderate_rcvbuf", "tcp_timestamps"):
+        path = Path("/proc/sys/net/ipv4") / name
+        try:
+            if path.read_text().strip() == "1":
+                return path
+        except OSError:
+            pass
+    raise AssertionError("no kernel sysctl reading 1 found to stand for wlan0's disable_ipv6")
+
+
 def radio_fixture(d):
     for name in ("ap", "var", "sys", "net", "bin"):
         (d / name).mkdir(mode=0o700, exist_ok=True)
@@ -18,6 +30,16 @@ def radio_fixture(d):
     (d / "rules").write_text("")
     (d / "net/udp").touch()
     (d / "var/blmnms_bootjdg").touch()
+    # As on the car: IPv6 is loaded and the stock script has switched it off
+    # on wlan0, so the setting file exists, reads 1, and is a KERNEL sysctl
+    # file, not a regular one (a shell "read" of such a file returns failure
+    # with the value in hand; v1.6.1 died there). A link to a real sysctl of
+    # this kernel that reads 1 stands for it. v1.6.1's fixture had no such
+    # file at all, so the check never ran in any test or in the VM.
+    v6 = d / "procsys/net/ipv6/conf/wlan0/disable_ipv6"
+    v6.parent.mkdir(parents=True, exist_ok=True)
+    if not v6.is_symlink() and not v6.exists():
+        v6.symlink_to(kernel_one())
     for name in (
         "busybox",
         "iptables",

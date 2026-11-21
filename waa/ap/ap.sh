@@ -275,7 +275,11 @@ preflight() {
     # except in TDE test mode, which would expose the anonymous D-Bus ports (opus-a F5).
     v6=${WAA_PROC_SYS:-/proc/sys}/net/ipv6/conf/wlan0/disable_ipv6
     if [ -e "$v6" ]; then
-        read -r v6_off < "$v6" || die 'cannot read wlan0 IPv6 state'
+        # cat, not the shell's read: read takes one byte at a time, and the
+        # kernel ends a sysctl file at its second read, so read reports failure
+        # although it has the value. v1.6.1 stopped here on the car ("cannot
+        # read wlan0 IPv6 state") with IPv6 correctly off.
+        v6_off=$(cat "$v6") || die 'cannot read wlan0 IPv6 state'
         [ "$v6_off" = 1 ] || die 'IPv6 enabled on wlan0'
     fi
 }

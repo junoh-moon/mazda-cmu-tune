@@ -1335,8 +1335,7 @@ rm -f "$F/tmp/mnt/sdb1/CMUTUNE.ID" "$U/CMUTUNE.ID"
 HOME=/root CT_ROOT=$F $SHELL_BIN -c ": $NAME" 2>/dev/null
 check 'entry: no ID starts nothing' '[ ! -f "$F/entry.calls" ]'
 
-# (a "| while IFS= read -r" loop reads the pipe before it, not the terminal)
-check 'touch.sh never reads the terminal' '! grep -nE "(^|[^_])read |/dev/tty" "$PKG/touch.sh" | grep -v "| while IFS= read -r line; do"'
+check 'touch.sh never reads the terminal' '! grep -nE "(^|[^_])read |/dev/tty" "$PKG/touch.sh"'
 
 echo "$pass passed, $failn failed"
 [ "$failn" = 0 ]

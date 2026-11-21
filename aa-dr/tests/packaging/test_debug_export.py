@@ -195,38 +195,21 @@ class DebugExportTests(unittest.TestCase):
         # adv1 C3: the live segment (syslog-ng rotates at 512 KiB) is taken whole.
         live = b'first line of the live segment\n' + b'y' * (500 * 1024) + b'just before SAVE LOGS\n'
         (running / 'log').write_bytes(live)
-        # adv3 fable-b T1: the daemon's kept archives travel the same way.
-        keep = self.root / 'tmp/waa-oem'
-        keep.mkdir(parents=True, mode=0o700)
-        (keep / 'log_0007.tar.gz').write_bytes(b'kept archive bytes')
-        # adv5 codex-b 2: a copy in progress has a dot name and is never selected
-        (keep / '.log_0008.tar.gz.part').write_bytes(b'partial')
+        # The RAM copy under /tmp/waa-oem is gone: the wireless daemon keeps
+        # the segments on flash and they travel in its private bundle (test_waa_capture).
+        stale = self.root / 'tmp/waa-oem'
+        stale.mkdir(parents=True, mode=0o700)
+        (stale / 'log_0007.tar.gz').write_bytes(b'kept archive bytes')
         with self.archive(self.run_export()) as tar:
-            self.assertFalse(any('0008' in m.name for m in tar))
-            self.assertNotIn('oem_logs.incident=absent',
-                             tar.extractfile(self.member(tar, 'collection.txt')).read().decode())
             self.assertEqual(tar.extractfile(self.member(tar, 'oem-logs/running/log.txt')).read(), live)
-            self.assertEqual(tar.extractfile(self.member(tar, 'oem-logs/incident/log_0007.tar.gz.txt')).read(),
-                             b'kept archive bytes')
+            self.assertFalse(any('/incident/' in m.name for m in tar))
+            self.assertNotIn('oem_logs.incident', tar.extractfile(self.member(tar, 'collection.txt')).read().decode())
             report = tar.extractfile(self.member(tar, 'collection.txt')).read().decode()
             self.assertIn('tmp/redirlogs/stdout.metadata=fifo', report)
             self.assertFalse(any(m.name.endswith('redirlogs/stdout.txt') for m in tar))
             member = self.member(tar, 'oem-logs/running/boot.log.txt')
             self.assertEqual(member.size, 128 * 1024)
             self.assertTrue(tar.extractfile(member).read().endswith(b'last failure\n'))
-        # adv5 opus-b E-a1: no kept segment (a power cut empties the RAM disk, or only a copy in
-        # progress), or no directory at all: the report says so
-        (keep / 'log_0007.tar.gz').unlink()
-        for absent in (False, True):
-            if absent:
-                (keep / '.log_0008.tar.gz.part').unlink()
-                keep.rmdir()
-            for old in self.dest.glob('mx5dr-logs-*'):
-                old.unlink()
-            with self.archive(self.run_export()) as tar:
-                self.assertIn('oem_logs.incident=absent\n',
-                              tar.extractfile(self.member(tar, 'collection.txt')).read().decode())
-                self.assertFalse(any('/incident/' in m.name for m in tar))
 
     def test_export_never_creates_archive_or_diagnostics_in_persistent_storage(self):
         before = {str(p.relative_to(self.base)) for p in self.base.rglob('*')}

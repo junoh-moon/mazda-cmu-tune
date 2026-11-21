@@ -135,6 +135,20 @@ waa_stage() {
         size=$(stat -c %s "$file") || return 1
         capture_bytes=$((capture_bytes + size))
     done
+    # The stock log segments the daemon kept on flash (at most 32 MiB): every
+    # one whole, raw like the ring (never screened or parsed; owner
+    # 2026-11-20). Final names only: a copy in progress has a dot name.
+    keep=$source_state/oem
+    oem_files=0
+    if [ -e "$keep" ] || [ -L "$keep" ]; then
+        waa_private_dir "$keep" || { echo 'wireless_oem=unsafe_directory' >> "$report"; return 1; }
+        for file in "$keep"/[0-9]*.tar.gz; do
+            [ -e "$file" ] || [ -L "$file" ] || continue
+            [ -f "$file" ] && [ ! -L "$file" ] || return 1
+            size=$(stat -c %s "$file") || return 1
+            capture_bytes=$((capture_bytes + size))
+        done
+    fi
     free=$(storage_free_kib "$dest") && [ "$free" -ge $(((3*capture_bytes+1023)/1024)) ] ||
         { echo 'wireless_usb_space=insufficient_or_unknown' >> "$report"; return 1; }
     for member in $waa_members; do
@@ -142,6 +156,14 @@ waa_stage() {
         [ -e "$file" ] || [ -L "$file" ] || continue
         [ -f "$file" ] && [ ! -L "$file" ] && waa_public_file "$file" && cp "$file" "$wireless/$member" || return 1
     done
+    oem_bytes=0
+    for file in "$keep"/[0-9]*.tar.gz; do
+        [ -f "$file" ] && [ ! -L "$file" ] || continue
+        cp "$file" "$wireless/oem-${file##*/}" || return 1
+        oem_files=$((oem_files + 1))
+        oem_bytes=$((oem_bytes + $(stat -c %s "$wireless/oem-${file##*/}")))
+    done
+    echo "wireless_oem_kept=$oem_files bytes=$oem_bytes" >> "$report"
     cp "$ROOT/proc/sys/kernel/random/boot_id" "$wireless/boot-id" || return 1
     # By executable, never by comm ("[SM]MainThread", "BdsMainThread" on the
     # car); entries without a readable exe link (kernel threads) are skipped.
@@ -198,4 +220,21 @@ waa_record_export() (
     { printf 'mx5dr-wireless-export-v1\n%s\n%s\n' "$1" "$digest"
       [ -z "$2" ] || printf '%s\n' "$2"; } > "$tmp" &&
         chmod 0600 "$tmp" && mv -f "$tmp" "$source_state/export.verified" && sync
+)
+# After the verified, synced save only (owner 2026-11-21, as CMU TUNE does):
+# delete from the CMU exactly the kept stock segments this archive holds, each
+# still equal to its staged copy that the readback compared. A segment kept
+# after the listing stays for the next save.
+waa_release_oem() (
+    count=0
+    bytes=0
+    for file in "$wireless"/oem-*; do
+        [ -f "$file" ] || continue
+        kept=$source_state/oem/${file##*/oem-}
+        [ -f "$kept" ] && [ ! -L "$kept" ] && cmp -s "$file" "$kept" && rm -f "$kept" || continue
+        count=$((count + 1))
+        bytes=$((bytes + $(stat -c %s "$file")))
+    done
+    [ "$count" = 0 ] || sync
+    echo "wireless_oem_released=$count bytes=$bytes"
 )

@@ -275,6 +275,104 @@ class WirelessEvidence(unittest.TestCase):
                 self.assertIn('waa_latch=kept file=disable-next-start reason=not_a_reset', r.stdout)
                 self.assertTrue(latch.exists())
 
+    # Owner 2026-11-21: the stock log segments the daemon kept on flash go
+    # whole into the private bundle; only a verified, synced save deletes them
+    # from the car, exactly those it holds.
+    OLD_BOOT = 'a1234567-0123-4321-aaaa-bbbbbbbbbbbb'
+
+    def kept_segments(self, state, count=3, first=1):
+        keep = state / 'oem'
+        keep.mkdir(mode=0o700, exist_ok=True)
+        files = {}
+        for seq in range(first, first + count):
+            name = '%06d.%s.log_%04d.tar.gz' % (seq, self.OLD_BOOT, seq)
+            data = bytes([seq]) * (20000 + seq) + b'\x1f\x8b raw'
+            (keep / name).write_bytes(data)
+            files[name] = data
+        return keep, files
+
+    def test_kept_stock_segments_travel_whole_then_leave_the_car(self):
+        f = self.fixture(test_debug_export.DebugExportTests)
+        state = f.base.parent / 'waa'
+        state.mkdir(mode=0o700)
+        (state / 'daemon.log').write_text('100 oem_keep why=tick kept=log_0001.tar.gz:20001\n')
+        keep, files = self.kept_segments(state)
+        (keep / '.000004.part').write_bytes(b'copy in progress')
+        r = f.run_export()
+        self.assertIn('wireless_export=verified', r.stdout, r.stderr)
+        self.assertIn('wireless_oem_released=3 bytes=%d' % sum(map(len, files.values())), r.stdout)
+        archive, = f.dest.glob('mx5dr-logs-*.tar')
+        first = archive.read_bytes()
+        with f.archive(r) as tar:
+            for name, data in files.items():
+                self.assertEqual(tar.extractfile(f.member(tar, 'wireless/oem-' + name)).read(), data)
+            self.assertFalse(any('000004' in m.name for m in tar))
+            report = tar.extractfile(f.member(tar, 'collection.txt')).read().decode()
+            self.assertIn('wireless_oem_kept=3 bytes=%d\n' % sum(map(len, files.values())), report)
+        self.assertEqual(sorted(p.name for p in keep.iterdir()), ['.000004.part'])
+        # A later (ordinary) start's save: the next kept segments, an earlier
+        # archive on the stick never overwritten.
+        (keep / '.000004.part').unlink()
+        keep, files = self.kept_segments(state, count=2, first=4)
+        r = f.run_export()
+        self.assertIn('wireless_oem_released=2 ', r.stdout, r.stderr)
+        self.assertEqual(list(keep.iterdir()), [])
+        self.assertEqual(len(list(f.dest.glob('mx5dr-logs-*.tar'))), 2)
+        self.assertEqual(archive.read_bytes(), first)
+        r = f.run_export()
+        self.assertIn('wireless_oem_released=0 bytes=0', r.stdout, r.stderr)
+
+    def test_a_segment_kept_after_the_listing_stays_for_the_next_save(self):
+        f = self.fixture(test_debug_export.DebugExportTests)
+        state = f.base.parent / 'waa'
+        state.mkdir(mode=0o700)
+        keep, files = self.kept_segments(state, count=2)
+        late = keep / ('000003.%s.log_0003.tar.gz' % self.OLD_BOOT)
+        commands = f.root / 'commands'
+        commands.mkdir()
+        (commands / 'cp').write_text('#!/bin/sh\ncase "$1" in */oem/000002.*) printf late > "%s";; esac\n'
+                                     'exec /bin/cp "$@"\n' % late)
+        (commands / 'cp').chmod(0o755)
+        f.env['PATH'] = str(commands) + os.pathsep + os.environ['PATH']
+        r = f.run_export()
+        self.assertIn('wireless_oem_released=2 ', r.stdout, r.stderr)
+        self.assertEqual(list(keep.iterdir()), [late])
+
+    def test_incomplete_save_deletes_no_kept_segment(self):
+        f = self.fixture(test_debug_export.DebugExportTests)
+        state = f.base.parent / 'waa'
+        state.mkdir(mode=0o700)
+        keep, files = self.kept_segments(state)
+        # A daemon that does not stop: a partial archive only.
+        f.env['MX5DR_FIXTURE_STOP_WAIT'] = '0'
+        with (state / 'lock').open('w') as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            r = f.run_export()
+        self.assertNotEqual(r.returncode, 0)
+        self.assertNotIn('wireless_oem_released', r.stdout)
+        self.assertEqual({p.name: p.read_bytes() for p in keep.iterdir()}, files)
+        del f.env['MX5DR_FIXTURE_STOP_WAIT']
+        # Too little room on the USB for three copies of the bundle.
+        fake = f.root / 'fakedf'
+        fake.mkdir()
+        (fake / 'df').write_text('#!/bin/sh\necho "Filesystem 1024-blocks Used Available Capacity Mounted"\n'
+                                 'echo "fake 99999 1 100 1% /"\n')
+        (fake / 'df').chmod(0o755)
+        f.env['PATH'] = str(fake) + os.pathsep + os.environ['PATH']
+        r = f.run_export()
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual({p.name: p.read_bytes() for p in keep.iterdir()}, files)
+        # The final archive cannot be published: nothing verified, nothing deleted.
+        f.env['PATH'] = os.environ['PATH']
+        mv = fake / 'mv'
+        mv.write_text('#!/bin/sh\ncase "$1" in *.tar.partial) exit 1;; esac\nexec /bin/mv "$@"\n')
+        mv.chmod(0o755)
+        (fake / 'df').unlink()
+        f.env['PATH'] = str(fake) + os.pathsep + os.environ['PATH']
+        r = f.run_export()
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual({p.name: p.read_bytes() for p in keep.iterdir()}, files)
+
     def test_verified_purge_rechecks_bytes_and_processes(self):
         f = self.fixture(test_purge.PurgeTests)
         f.install_and_uninstall('--mode=SHADOW')
@@ -282,6 +380,9 @@ class WirelessEvidence(unittest.TestCase):
         state.mkdir(mode=0o700)
         log = state / 'daemon.log'
         log.write_bytes(b'original')
+        # The keeper's floor marker stays after a save; REMOVE takes the directory.
+        (state / 'oem').mkdir(mode=0o700)
+        (state / 'oem/.floor').write_text(self.OLD_BOOT + '\n')
         startup = f.base / 'guard/waa-startup'
         startup.write_text('boot=a1234567-0123-4321-aaaa-bbbbbbbbbbbb launching\n')
         r = subprocess.run(['sh', f.usb / 'export_logs.sh', f.usb], env=f.env,

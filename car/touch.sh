@@ -1073,18 +1073,18 @@ waa_read() {
     # periodic ones, each class its own window, printed in file order: Wi-Fi rows (second word
     # ap...) the last 40, bca the last 8, startup the last 2, the other kept words the last 24;
     # each cut at 300. The daemon never writes a key, a PIN or an SSID in these rows. The phone
-    # (stdout): dialed (a dial whose session or try has not ended: an rfcomm row with no finish
-    # or lapse row after it), no_dial (the phone never dialed in this start and the latest
-    # no-dial row says Hands-free connected and no wired session, with no wired row after it) or
-    # waiting (also after a session or a failed try ended).
+    # (stdout): no_dial (the phone never dialed in this start and the latest no-dial row says
+    # Hands-free connected and no wired session, with no wired row after it) or waiting. Whether
+    # a session runs NOW is not in these rows (a phone whose tries fail dials again at once, a
+    # failed try's lapse row is written only every 30 s, a deferred try goes on without a new
+    # dial row): that is the receiver's own state line below.
     W_PHONE=waiting; : > "$OUT.rows"
     if [ "$W_DBOOT" = "$W_B1" ] && [ -n "$W_B1" ]; then
         W_PHONE=$(cat "$WAA_DIR/daemon.log.1" "$WAA_DIR/daemon.log" 2>/dev/null | awk -v me="boot=$W_B1" -v out="$OUT.rows" '
             function keep(c, w,   s) { q++; s = (cnt[c]++) % w; if ((c, s) in seq) delete txt[seq[c, s]]; seq[c, s] = q; txt[q] = $0 }
             $2 == "startup" {mine = ($3 == me); if (mine) seen = 1}
             !mine {next}
-            $2 == "rfcomm" {ever = 1; live = 1}
-            $2 == "finish" || $2 == "lapse" {live = 0}
+            $2 == "rfcomm" {ever = 1}
             $2 == "no_dial_archives" {nd = (index($0, " handsfree=3/") && index($0, " wired=0")) ? 1 : 0}
             ($2 == "resources" && index($0, " transport=wired ")) || ($2 == "admission_wait" && index($0, "reason=wired-session")) {nd = 0}
             $2 ~ /^ap/ {keep("a", 40); next}
@@ -1099,11 +1099,16 @@ waa_read() {
                     for (i = 0; i < m; i++) pick[n++] = seq[k, i] }
                 for (i = 0; i < n; i++) for (j = i + 1; j < n; j++) if (pick[j] < pick[i]) { t = pick[i]; pick[i] = pick[j]; pick[j] = t }
                 for (i = 0; i < n; i++) print "wireless: daemon.log " substr(txt[pick[i]], 1, 300) > out
-                print (live ? "dialed" : (!ever && nd) ? "no_dial" : "waiting")
+                print ((!ever && nd) ? "no_dial" : "waiting")
             }' 2>/dev/null) || W_PHONE=waiting
-        case "$W_PHONE" in dialed|no_dial|waiting) ;; *) W_PHONE=waiting;; esac
-        # the receiver's own word now: a cable or dongle session needs no advice about the phone
-        case " $(head -n 1 "$ROOT/tmp/waa/state" 2>/dev/null) " in *' wired_busy=1 '*) [ "$W_PHONE" != no_dial ] || W_PHONE=waiting;; esac
+        case "$W_PHONE" in no_dial|waiting) ;; *) W_PHONE=waiting;; esac
+        # the receiver's own word now (its state file, one line): a cable or dongle session needs
+        # no advice about the phone; a wireless session whose TCP connection it accepted
+        # (starting, then active) is the phone connected: dialed
+        case " $(head -n 1 "$ROOT/tmp/waa/state" 2>/dev/null) " in
+            *' wired_busy=1 '*) W_PHONE=waiting;;
+            *' state=starting '*|*' state=active '*) W_PHONE=dialed;;
+        esac
     fi
     W_START=$(awk -v b="boot=$W_B1 " 'NR == 1 {mine = (index($0, b) == 1)} mine && /^failed=/ {f = $1}
         END {if (!mine) print "none"; else if (f != "") print f; else print "launching"}' "$WG/waa-startup" 2>/dev/null)

@@ -99,8 +99,8 @@ check 'guard: read error after open is unknown, the request kept' '[ "$kind" = "
 : > "$MX5/installed.txt"; : > "$MX5/bt-off"; : > "$USB/waa_arm.sh"; rm -f "$WG/waa-last" "$WAA_DIR/volatile.snap"
 printf 'mx5dr-waa-prepare-v1\nprepared=yes\nreason=ok\n' > "$WG/waa-prepare"
 echo 'reason=reset-in-wireless-boot boot=x' > "$WAA_DIR/disable-next-start"
-latched() {   # $1 = verify; the guard's view of an off start with the wireless stop marker
-    printf '#!/bin/sh\nprintf "status_schema=1\\nverify=%s\\npersist=enabled\\nprobation=no\\nconfirmed_this_boot=yes\\nselected_this_boot=yes\\nwaa_arm=consumed\\nwaa_inputs=ok\\nwaa_state=waa_disabled\\nwaa_this_boot=none\\n"\n' "$1" > "$WG/mx5dr-guard"
+latched() {   # $1 = verify; the guard's view (a current guard: waa_on=) of an off start with the stop marker
+    printf '#!/bin/sh\nprintf "status_schema=1\\nverify=%s\\npersist=enabled\\nprobation=no\\nconfirmed_this_boot=yes\\nselected_this_boot=yes\\nwaa_arm=consumed\\nwaa_inputs=ok\\nwaa_state=waa_disabled\\nwaa_this_boot=none\\nwaa_on=no\\n"\n' "$1" > "$WG/mx5dr-guard"
     chmod +x "$WG/mx5dr-guard"; waa_read ok; waa_status_text; }
 latched ok
 check 'latch, product ok: the reset text with its promise' 'case "$W_TEXT" in *"then it can be turned on."*) true;; *) false;; esac'
@@ -108,6 +108,21 @@ latched bad
 check 'latch, AA DR not running: that blocker, no promise' 'case "$W_TEXT" in *"AA DR is not running."*) true;; *) false;; esac'
 rm -f "$USB/waa_arm.sh"; latched ok
 check 'latch, a stick without the wireless parts: that blocker, no promise' 'case "$W_TEXT" in *"this USB stick has no"*) true;; *) false;; esac'
+
+# 8. T2 (codex-a 4): FIX entered directly (no first screen) reads the car at the press: an unclear
+# reading holds it (note, then the wireless screen), a clear one asks FIX as before
+fn do_fix "$SRC/touch.sh" > "$W/fix.sh"; . "$W/fix.sh"
+note() { printf 'note %s\n' "$1" >> "$W/fix.log"; }; waa_screens() { echo screens >> "$W/fix.log"; return 0; }
+ask_two() { printf 'ask %s\n' "$1" >> "$W/fix.log"; answer=0; }
+RESTARTED=0; fw=ok; WAA_LATCH=no; : > "$WG/waa-on"; rm -f "$WAA_DIR/disable-next-start"
+fixguard() {   # $1 = the guard's waa_state
+    printf '#!/bin/sh\nprintf "status_schema=1\\nverify=ok\\npersist=enabled\\nprobation=no\\nconfirmed_this_boot=yes\\nselected_this_boot=yes\\nwaa_arm=pending\\nwaa_inputs=ok\\nwaa_state=%s\\nwaa_this_boot=none\\nwaa_on=yes\\n"\n' "$1" > "$WG/mx5dr-guard"
+    chmod +x "$WG/mx5dr-guard"; rm -f "$W/fix.log"; do_fix; }
+fixguard daemon_lock_held
+check 'FIX directly, unclear reading: held (note, wireless screen), FIX not asked' 'grep -q "^note .*Turn it off first" "$W/fix.log" && grep -q "^screens" "$W/fix.log" && ! grep -q "^ask .*FIX puts" "$W/fix.log"'
+fixguard ok
+check 'FIX directly, clear reading with wireless on: FIX asked, no hold' '! grep -q "^note" "$W/fix.log" && grep -q "^ask .*FIX puts" "$W/fix.log"'
+rm -f "$WG/waa-on"
 
 echo "$pass passed, $failn failed"
 [ "$failn" = 0 ]

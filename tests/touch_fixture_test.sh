@@ -803,9 +803,11 @@ cat > "$G/mx5dr-guard" <<EOF
 # as the real guard reports its standing setting guard/waa-on (aa-dr/src/guard print_status,
 # tests/recovery/test_guard_waa.py): waa_on=yes and, for the menus, waa_arm=pending
 arm=absent; on=no; [ ! -e "$G/waa-on" ] || { arm=pending; on=yes; }
-VERIFY=ok PERSIST=enabled INPUTS=ok WSTATE=ok THIS=none ARM= ON= PROB=no CONF=no SEL=no
+VERIFY=ok PERSIST=enabled INPUTS=ok WSTATE=ok THIS=none ARM= ON= PROB=no CONF=no SEL=no OLDGEN=
 [ ! -f "$F/gs" ] || . "$F/gs"
-printf 'status_schema=1\nverify=%s\npersist=%s\nprobation=%s\nselected_this_boot=%s\nconfirmed_this_boot=%s\nwaa_arm=%s\nwaa_inputs=%s\nwaa_state=%s\nwaa_this_boot=%s\nwaa_on=%s\n' "\$VERIFY" "\$PERSIST" "\$PROB" "\$SEL" "\$CONF" "\${ARM:-\$arm}" "\$INPUTS" "\$WSTATE" "\$THIS" "\${ON:-\$on}"
+printf 'status_schema=1\nverify=%s\npersist=%s\nprobation=%s\nselected_this_boot=%s\nconfirmed_this_boot=%s\nwaa_arm=%s\nwaa_inputs=%s\nwaa_state=%s\nwaa_this_boot=%s\n' "\$VERIFY" "\$PERSIST" "\$PROB" "\$SEL" "\$CONF" "\${ARM:-\$arm}" "\$INPUTS" "\$WSTATE" "\$THIS"
+# the guard of v1.6.0/v1.6.1 (OLDGEN=1) has no standing setting: no waa_on= line
+[ -n "\$OLDGEN" ] || printf 'waa_on=%s\n' "\${ON:-\$on}"
 EOF
 chmod +x "$G/mx5dr-guard"
 waa_stick() {
@@ -982,6 +984,18 @@ touch_run 0
 check 'unsupported version record, off: the usual cannot-install screen only' 'screen 1 | grep -q "not supported" && ! seen "Wireless Android Auto"'
 cp "$F/version.ini.held" "$F/jci/version.ini"
 
+# T5: the first screen never says only "on" while wireless cannot start
+wreset; waa_stick; prepared; : > "$G/waa-on"; mkdir -p "$WD"; echo 'reason=reset-in-wireless-boot boot=x' > "$WD/disable-next-start"
+echo 'WSTATE=waa_disabled' > "$F/gs"; touch_run 0 0
+check 'first screen, on but latched: on but paused (T5)' 'screen 1 | grep -q "Wireless AA is on but paused." && ! screen 1 | grep -q "Wireless Android Auto is on."'
+wreset; waa_stick; prepared; : > "$G/waa-on"; echo 'THIS=no:unconfirmed_starts' > "$F/gs"; touch_run 0 0
+check 'first screen, on but paused after unconfirmed starts: on but paused (T5)' 'screen 1 | grep -q "Wireless AA is on but paused."'
+wreset; waa_stick; prepared; : > "$G/waa-on"; touch_run 0 0
+check 'first screen, on: on' 'screen 1 | grep -q "Wireless Android Auto is on." && ! screen 1 | grep -q "paused"'
+# G3 (codex-a 2): the stick's wrapper answers that the installed guard keeps no setting
+wreset; waa_stick; prepared; echo 'echo waa_arm_result=needs_install; exit 1' > "$F/waa.hook"; touch_run 1 2 1 0 0
+check 'TURN ON on a one-start guard: INSTALL first, nothing turned on, nothing withdrawn (G3)' 'flat | grep -q "Wireless Android Auto needs this version installed first. Press INSTALL on the first screen." && [ "$(wcalls)" = "arm|" ]'
+
 # 40f. this start (wireless is on: a start runs wireless only with the setting on)
 wreset; waa_stick; prepared; : > "$G/waa-on"
 printf 'mx5dr-waa-v1\nboot_id=%s\nrequested=yes\ncommitted=yes\nreason=ok\ntrial=/tmp/mx5dr-trial-abc123/sm.conf\n' "$BOOT" > "$G/waa-last"
@@ -994,8 +1008,10 @@ printf 'boot=%s launching\nfailed=storage_open errno=21\n' "$BOOT" > "$G/waa-sta
 check 'this start, storage failure of this boot: did not start' 'screen 2 | grep -q "did not start this time: a storage problem. BACK, SAVE LOGS keeps the details."'
 rm -f "$G/waa-startup"; echo "100.00 1.00" > "$F/proc/uptime"; mkdir -p "$WD"
 printf 'waa-snapshot-v1 boot=%s\nevent=exit\n[end]\n' "$BOOT" > "$WD/volatile.snap"; touch_run 1 0
-check 'this start, exit snapshot of this boot (SAVE LOGS stopped it): paused until the next start' 'screen 2 | grep -q "Wireless Android Auto is paused until the next start: SAVE LOGS stopped it."'
-rm -f "$WD/volatile.snap"
+check 'this start, an exit snapshot without SAVE LOGS stop marker: stopped itself this time (T1)' 'screen 2 | grep -q "Wireless Android Auto stopped itself this time; it tries again at the next start. BACK, SAVE LOGS keeps the details." && ! screen 2 | grep -q "SAVE LOGS stopped it"'
+printf 'THIS=yes:ok\nWSTATE=daemon_stop\n' > "$F/gs"; touch_run 1 0
+check 'this start, exit snapshot and the SAVE LOGS stop marker: paused until the next start' 'screen 2 | grep -q "Wireless Android Auto is paused until the next start: SAVE LOGS stopped it."'
+echo 'THIS=yes:ok' > "$F/gs"; rm -f "$WD/volatile.snap"
 mkdir -p "$F/proc/4243" "$F/proc/4242"; ln -sfn /tmp/mnt/data_persist/mx5-aa-dr/waa/waa-daemon "$F/proc/4243/exe"; echo waa-daemon > "$F/proc/4243/comm"
 echo BdsMainThread > "$F/proc/4242/comm"; ln -sfn /jci/bds/bds "$F/proc/4242/exe"
 echo "$BOOT 0 0 4242 77 boot 0 0" > "$WD/state"
@@ -1007,8 +1023,8 @@ check 'this start running, Wi-Fi still not up at 300 s: not ready (no verdict), 
 echo "100.00 1.00" > "$F/proc/uptime"; echo "$BOOT 1 0 4242 77 ap-stock-owner 0 1" > "$WD/state"
 # the daemon's own rows of a failed Wi-Fi start, as the shipped daemon writes them with the real ap.sh
 # (adv7 opus-b tail_probe: "<ms> ap <reason>" first, then evidence, exit and cleanup rows)
-cat > "$WD/daemon.log" <<'ROWS'
-24701 startup boot=x failures=0 stopped=0 signal_seen=0 build=x
+cat > "$WD/daemon.log" <<ROWS
+24701 startup boot=$BOOT failures=0 stopped=0 signal_seen=0 build=x
 24715 listen_ready gen=x
 24905 ap_start bds=4242 start=77
 85133 ap wireless adapter unavailable (WIFI_GetMode -9997, 0) after 60 s
@@ -1024,13 +1040,40 @@ ROWS
 # and what buries the reason on a real start: one keeper row a minute, whatever the Wi-Fi does
 i=0; while [ "$i" -lt 30 ]; do echo "$((145000 + i * 60000)) oem_keep why=tick kept=1 bytes=42000" >> "$WD/daemon.log"; i=$((i + 1)); done
 hold_lock; touch_run 1 0; drop_lock
-check 'this start running, the first Wi-Fi try failed (record radio=1): Wi-Fi not ready' 'screen 2 | grep -q "but its Wi-Fi is not ready." && wlog "offering failures=1 why=ap-stock-owner radio=1 ap=no dial=0 .* -> this no_wifi on"'
+check 'this start running, the first Wi-Fi try failed (record radio=1): not ready, tries again at the next start (T4)' 'screen 2 | grep -q "Wireless Android Auto is on, but its Wi-Fi is not ready. It tries again at the next start. BACK, SAVE LOGS keeps the details." && ! screen 2 | grep -q "Press REFRESH" && wlog "offering failures=1 why=ap-stock-owner radio=1 ap=no dial=0 .* -> this no_wifi on"'
 check 'Wi-Fi not up: the reason row and what follows it are on the stick; unrelated and periodic rows are not' 'wlog "^wireless: daemon.log 85133 ap wireless adapter unavailable (WIFI_GetMode -9997, 0) after 60 s$" && wlog "^wireless: daemon.log 85135 ap preflight blm owner=" && wlog "^wireless: daemon.log 85237 ap_retry requires=eligible-dial remaining=1$" && wlog "^wireless: daemon.log 24701 startup " && ! wlog "daemon.log 24715" && ! wlog "oem_keep"'
 # the retry failed too and the daemon stopped offering: the stick still gets the reason
 { echo '190001 ap_start bds=4242 start=77'; echo '190500 ap could not start hostapd, inspect /var/run/waa-ap/hostapd.log'; echo '190700 ap_worker_exit status=256'; echo '190701 offers_stopped reason=ap-retry-exhausted'; } >> "$WD/daemon.log"
 echo "$BOOT 1 1 4242 77 ap-retry-exhausted 1 2" > "$WD/state"   # field 7: the phone dialed
 hold_lock; touch_run 1 0; drop_lock
 check 'offers stopped after the Wi-Fi retry: stopped itself this time, and its reason rows are on the stick' 'screen 2 | grep -q "stopped itself this time; it tries again at the next start" && wlog "^wireless: daemon.log 190500 ap could not start hostapd" && wlog "daemon.log 190701 offers_stopped reason=ap-retry-exhausted" && wlog "radio=2 ap=no dial=1 " && wlog "daemon.log 85133 ap wireless adapter unavailable"'
+# T3 (codex-a, fable-b): the rows of THIS start only, every Wi-Fi row and the last 14 others. Row
+# formats of the shipped daemon (waa/daemon note() calls, ap.sh log()): an earlier start's rows,
+# then this start: a failed first try, the phone's dial, a failed retry, 20 periodic bca rows.
+waa_rows() {   # $1 = the boot of the second startup row
+    t=20000; r() { t=$((t + 137)); echo "$t $*"; }
+    r "startup boot=0ther000-0000-4000-8000-000000000000 failures=0 stopped=0 signal_seen=0 build=x"
+    r "ap could not start hostapd OLD-START"
+    r "startup boot=$1 failures=0 stopped=0 signal_seen=0 build=x"
+    r "bca_ready owner=:1.20"; r "ap_start bds=2112 start=1234"
+    burst() { r "ap starting radio at uptime 5$1.20"; r "oem_keep why=tick kept=0003 skipped=none kept_bytes=1 total_bytes=1 files=1"
+              r "ap readiness failed: enabled=no bssid=unknown ip=192.168.53.1 channel=unknown freq=unknown dhcp=up (check firewall/NMS if all ready) TRY$1"
+              r "ap hostapd raw_state=none status_rc=1"; k=1; while [ "$k" -le 5 ]; do r "ap kernel [  11$1.0$k] wl12xx: line $k"; k=$((k + 1)); done
+              r "ap hostapd exited status=1"; r "ap session resources released"; r "ap_worker_exit status=256"; r "ap-unavailable offers=suspended"; }
+    burst 1; r "ap_retry requires=eligible-dial remaining=1"
+    r "bca service=16 status=3 device=1 result=0 source=signal"; r "rfcomm source=signal device=1 status=3 redial_interval_ms=0 dial=1"
+    r "ap_retry remaining=0"; r "ap_start bds=2112 start=1234"; burst 2
+    r "offers_stopped reason=ap-retry-exhausted"
+    k=0; while [ "$k" -lt 20 ]; do r "bca service=$((k % 6 + 1)) status=1 device=1 result=0 source=signal ROW$k"; k=$((k + 1)); done
+}
+cp "$WD/daemon.log" "$WD/daemon.log.keep"; waa_rows "$BOOT" > "$WD/daemon.log"
+hold_lock; touch_run 1 0; drop_lock
+# (each reading of the car writes them: the first screen's and the status screen's)
+check 'daemon rows of this start: both tries reason rows and every Wi-Fi row, the last 14 others, not an earlier start (T3)' 'n=$(grep -c "^wireless: boot=" "$LOG_U"); wlog "readiness failed: .* TRY1$" && wlog "readiness failed: .* TRY2$" && wlog "daemon.log .* ap_retry remaining=0" && [ "$(grep -c "daemon.log .* ap kernel" "$LOG_U")" = $((10 * n)) ] && [ "$(grep -c "daemon.log .* ROW[0-9]*$" "$LOG_U")" = $((14 * n)) ] && wlog "ROW19$" && wlog "ROW6$" && ! wlog "ROW5$" && ! wlog "OLD-START" && ! wlog "oem_keep" && ! grep -q "daemon.log .*\(psk\|passphrase\|pin=\)" "$LOG_U"'
+waa_rows "0ther111-0000-4000-8000-000000000000" > "$WD/daemon.log"
+hold_lock; touch_run 1 0; drop_lock
+check 'daemon.log ends with an earlier start (capacity): one line says so, none of its rows (T3)' 'wlog "^wireless: daemon.log no rows of this start$" && ! wlog "TRY1" && ! wlog "OLD-START"'
+mv "$WD/daemon.log.keep" "$WD/daemon.log"
 echo "$BOOT 0 0 4242 77 Not/A-Word 0 7" > "$WD/state"
 hold_lock; touch_run 1 0; drop_lock
 check 'this start running, record words that are not words: logged as ?, Wi-Fi not ready' 'screen 2 | grep -q "its Wi-Fi is not ready" && wlog "failures=0 why=? radio=? ap=no"'
@@ -1066,6 +1109,12 @@ check 'this start, daemon executable replaced: cannot tell' 'screen 2 | grep -q 
 ln -sfn /tmp/mnt/data_persist/mx5-aa-dr/waa/waa-daemon "$F/proc/4243/exe"; echo "0ther-boot 0 0 4242 77 boot 0 0" > "$WD/state"
 hold_lock; touch_run 1 0; drop_lock
 check 'this start, stale record: cannot tell, TURN OFF' 'screen 2 | grep -q "^--3-button-dialog|Can.t tell if wireless Android"'
+# T2 (codex-a 4): the reading is unclear, but this start's committed receipt and the installed daemon
+# holding its lock say wireless runs: TURN OFF asks, stops it (joined), offers the restart, never "as before"
+printf '#!/bin/sh\necho stop >> "%s/stop.calls"\necho waa_stop=stopped\n' "$F" > "$U/stop_waa.sh"
+hold_lock; touch_run 1 2 1 0 0; drop_lock
+check 'unclear reading with positive evidence of this start: TURN OFF asks, stops it, offers the restart (T2)' 'flat | grep -q "Turn wireless Android Auto off? It stops now." && [ "$(cat "$F/stop.calls")" = stop ] && flat | grep -q "Wireless Android Auto is off. Restart now for wired Android Auto?" && ! seen "Every start is as before" && [ ! -e "$G/waa-on" ]'
+rm -f "$U/stop_waa.sh" "$F/stop.calls" "$F/waa.calls"; : > "$G/waa-on"
 echo "$BOOT 0 0 4242 77 boot 0 0" > "$WD/state"; ln -sfn /bin/sh "$F/proc/4243/exe"
 hold_lock; touch_run 1 0; drop_lock
 check 'this start, a process only named like the daemon: cannot tell' 'screen 2 | grep -q "Can.t tell"'
@@ -1109,7 +1158,14 @@ on, a Bluetooth latch~: > "\$G/waa-on"; gs WSTATE=waa_disabled; latch bt-fail-wr
 on, a setup latch~: > "\$G/waa-on"; gs WSTATE=waa_disabled; latch pin-failed~$P_SETUP~starts again
 on, the daemon's bt-fail~: > "\$G/waa-on"; gs WSTATE=waa_bt_fail~$P_BT~
 on, AA DR not running~: > "\$G/waa-on"; gs VERIFY=bad~${ON}AA DR is not running. Fix it with MORE, TOOLS, REINSTALL.~starts with the next
-on, the install start (probation)~: > "\$G/waa-on"; gs PROB=yes~Wireless Android Auto is on. It starts again once AA DR has checked its update: restart the car, wait 2 minutes.~
+on, the install start (probation)~: > "\$G/waa-on"; gs PROB=yes~Wireless Android Auto is on. AA DR checks its update with the next start; it starts with the one after.~wait 2 minutes
+on, paused after three unconfirmed starts (G2)~: > "\$G/waa-on"; gs THIS=no:unconfirmed_starts~Wireless Android Auto is on, but paused: it did not finish starting 3 times. It returns after a start that runs 2 minutes. BACK, SAVE LOGS keeps the details.~It starts with the next
+on, three unconfirmed starts, a stick without the wireless parts: five lines~: > "\$G/waa-on"; gs THIS=no:unconfirmed_starts; base_stick~BACK, SAVE LOGS keeps the details.~needs the wireless stick
+on plus the product's Bluetooth fence, a stick without the wireless parts: five lines (T6)~: > "\$G/waa-on"; : > "\$G/bt-fail"; base_stick~${ON}$BT~needs the wireless stick
+an old-generation guard (v1.6.1), off: INSTALL first, no TURN ON (G3)~gs OLDGEN=1~Wireless Android Auto needs this version installed first. Press INSTALL on the first screen.~Turn it on
+an old-generation guard with its one-start grant pending: on for one start (G3)~gs OLDGEN=1 ARM=pending~Wireless Android Auto is on for the next start only. For every start, press INSTALL first.~until
+this start, exit snapshot, no stop marker: stopped itself (T1)~this_start; mkdir -p "\$WD"; printf 'waa-snapshot-v1 boot=%s\nevent=exit\n[end]\n' "\$BOOT" > "\$WD/volatile.snap"~$SELF~SAVE LOGS stopped it
+this start, exit snapshot and a setup latch: the latch first (T1)~this_start WSTATE=waa_disabled; latch pin-failed; mkdir -p "\$WD"; printf 'waa-snapshot-v1 boot=%s\nevent=exit\n[end]\n' "\$BOOT" > "\$WD/volatile.snap"~$P_SETUP~SAVE LOGS stopped it
 on, this start waiting for its confirmation~: > "\$G/waa-on"; gs PROB=yes SEL=yes CONF=pending~Wireless Android Auto is on. AA DR is still checking this start; it starts with the next start.~
 on, a stick without the wireless parts: says what turns it off~: > "\$G/waa-on"; base_stick~Wireless Android Auto is on. It starts with the next start. TURN OFF needs the wireless stick.~SAVE LOGS turns it off
 off, latch reset-in-wireless-boot~gs WSTATE=waa_disabled; latch reset-in-wireless-boot~$NO$RESET~
@@ -1124,14 +1180,18 @@ this start latched bt-fail-write-failed (L2)~this_start WSTATE=waa_disabled; lat
 this start latched pin-failed (L2)~this_start WSTATE=waa_disabled; latch pin-failed~$P_SETUP~last time
 this start latched credentials-unavailable (L2)~this_start WSTATE=waa_disabled; latch credentials-unavailable~$P_SETUP~last time
 this start, the daemon's bt-fail~this_start WSTATE=waa_bt_fail~$P_BT~last time
-this start running~this_start; daemon_up 0~Wireless Android Auto is on and running.~for this start
-this start running, its Wi-Fi failed once (no verdict)~this_start; daemon_up 0 1~Wireless Android Auto is on, but its Wi-Fi is not ready. Press REFRESH to check again. BACK, SAVE LOGS keeps the details.~could not
-this start running, its Wi-Fi never tried by 400 s~this_start; daemon_up 0 0~Wireless Android Auto is on, but its Wi-Fi is not ready.~and running
+this start running (the phone dialed)~this_start; daemon_up 0; echo "\$BOOT 0 0 4242 77 boot 1 0" > "\$WD/state"~Wireless Android Auto is on and running.~for this start
+this start, Wi-Fi up 400 s, the phone never dialed (record dial=0): the phone hint (T10)~this_start; daemon_up 0; echo "\$BOOT 0 0 4242 77 boot 0 0" > "\$WD/state"~Wireless Android Auto is on, but the phone has not connected. On the phone: Android Auto, forget this car; Bluetooth off and on. If still nothing: pair it again.~and running
+this start, Wi-Fi up 400 s, the phone dialed (record dial=1): on and running (T10)~this_start; daemon_up 0; echo "\$BOOT 0 0 4242 77 boot 1 0" > "\$WD/state"~Wireless Android Auto is on and running.~has not connected
+this start, Wi-Fi up at 170 s, no dial yet: on and running (T10)~this_start; daemon_up 0; echo "\$BOOT 0 0 4242 77 boot 0 0" > "\$WD/state"; echo "170.00 1.00" > "\$F/proc/uptime"~Wireless Android Auto is on and running.~has not connected
+this start running, its first Wi-Fi try over (T4)~this_start; daemon_up 0 1~Wireless Android Auto is on, but its Wi-Fi is not ready. It tries again at the next start. BACK, SAVE LOGS keeps the details.~REFRESH
+this start running, its Wi-Fi never tried by 400 s~this_start; daemon_up 0 0~Wireless Android Auto is on, but its Wi-Fi is not ready. Press REFRESH to check again.~and running
 this start, offers stopped~this_start; daemon_up 1~$SELF~
 this start, offers stopped after both Wi-Fi tries~this_start; daemon_up 1 2~$SELF~not ready
 this start running, daemon latched itself~this_start WSTATE=waa_disabled; latch pin-failed; daemon_up 0~$P_SETUP~and running
-this start after SAVE LOGS (exit snapshot)~this_start WSTATE=daemon_stop; printf 'waa-snapshot-v1 boot=%s\nevent=exit\n[end]\n' "\$BOOT" > "\$WD/volatile.snap"~Wireless Android Auto is paused until the next start: SAVE LOGS stopped it.~next start is normal
-this start turned off, still running until the restart~this_start; daemon_up 0; rm -f "\$G/waa-on"~Wireless Android Auto is off. It stops at the next restart.~TURN OFF
+this start after SAVE LOGS (exit snapshot)~this_start WSTATE=daemon_stop; mkdir -p "\$WD"; printf 'waa-snapshot-v1 boot=%s\nevent=exit\n[end]\n' "\$BOOT" > "\$WD/volatile.snap"~Wireless Android Auto is paused until the next start: SAVE LOGS stopped it.~next start is normal
+this start turned off, still running until the restart (T7)~this_start; daemon_up 0; rm -f "\$G/waa-on"~Wireless Android Auto is off. It stops at the next restart. To turn it on again, restart first.~TURN OFF
+this start turned off and stopped (T7)~this_start; rm -f "\$G/waa-on"; mkdir -p "\$WD"; printf 'waa-snapshot-v1 boot=%s\nevent=exit\n[end]\n' "\$BOOT" > "\$WD/volatile.snap"~Wireless Android Auto is off. Every start is as before. To turn it on again, restart first.~TURN ON
 reset latch, AA DR not running (round 6 F1)~gs WSTATE=waa_disabled VERIFY=bad; latch reset-in-wireless-boot~${NO}AA DR is not running. Fix it with MORE, TOOLS, REINSTALL.~can be turned on
 reset latch, car files changed~gs WSTATE=waa_disabled INPUTS=bad; latch reset-in-wireless-boot~${NO}car files changed. Use MORE, TOOLS, REINSTALL.~can be turned on
 reset latch, the product's Bluetooth fence~gs WSTATE=waa_disabled; latch reset-in-wireless-boot; : > "\$G/bt-fail"~$NO$BT~can be turned on
@@ -1139,14 +1199,14 @@ reset latch, not enough space~gs WSTATE=waa_disabled; latch reset-in-wireless-bo
 reset latch, not prepared~gs WSTATE=waa_disabled; latch reset-in-wireless-boot; prepared no other~${NO}it is not prepared. Use MORE, TOOLS, REINSTALL.~can be turned on
 setup latch, AA DR not running~gs WSTATE=waa_disabled VERIFY=bad; latch pin-failed~${NO}AA DR is not running.~setup check
 the daemon's bt-fail, AA DR not running~gs WSTATE=waa_bt_fail VERIFY=bad~${NO}AA DR is not running.~Bluetooth
-probation, the install start~gs PROB=yes~can.t be turned on yet: AA DR was just installed. Restart the car~
-probation, this start waiting for its confirmation (up 299 s)~gs PROB=yes SEL=yes CONF=pending; echo "299.99 1.00" > "\$F/proc/uptime"~can.t be turned on yet: AA DR is still checking this start. Wait 2 minutes, then press REFRESH.~Restart
-probation, this start still unconfirmed at 300 s: restart~gs PROB=yes SEL=yes CONF=pending; echo "300.00 1.00" > "\$F/proc/uptime"~can.t be turned on yet: AA DR was just installed. Restart the car~still checking
+probation, the install start (G4, T9)~gs PROB=yes~Wireless Android Auto is off. AA DR checks its install with the next start; turned on now, it starts with the one after.~can.t
+probation, this start waiting for its confirmation (up 299 s)~gs PROB=yes SEL=yes CONF=pending; echo "299.99 1.00" > "\$F/proc/uptime"~Wireless Android Auto is off. AA DR is still checking this start; turned on now, it starts with the next start.~one after
+probation, this start still unconfirmed at 300 s~gs PROB=yes SEL=yes CONF=pending; echo "300.00 1.00" > "\$F/proc/uptime"~AA DR checks its install with the next start; turned on now, it starts with the one after.~still checking
 ROWS
 
 # round 5 S7 (opus-a L5): an owner pressing REFRESH through "wait 2 minutes" stays on the screen
 wreset; waa_stick; prepared; gs PROB=yes SEL=yes CONF=pending; touch_run 1 1 1 1 1 1 1 1 1 1 1 1 0
-check 'eleven REFRESH presses: the status screen each time (12), then BACK leaves' '[ "$(grep -c "^--confirm|BACK|REFRESH||" "$F/dpress")" = 12 ] && grep -q "^--confirm|BACK|REFRESH||0$" "$F/dpress"'
+check 'eleven REFRESH presses: the status screen each time (12), then BACK leaves' '[ "$(grep -c "^--3-button-dialog|BACK|REFRESH|TURN ON|" "$F/dpress")" = 12 ] && grep -q "^--3-button-dialog|BACK|REFRESH|TURN ON|0$" "$F/dpress"'
 
 # 40g. cannot tell, cannot be turned on
 wreset; waa_stick; prepared; hold_lock; touch_run 1 0; drop_lock
@@ -1174,14 +1234,16 @@ wreset; waa_stick; prepared; rm -f "$MX/bt-off"; touch_run 1 0
 check 'cannot be turned on: the phone motion option' 'screen 2 | grep -q "turned on: the phone motion option is on."'
 # adv3 fix A1: the product's probation (the start after an install not yet confirmed)
 wreset; waa_stick; prepared; echo 'PROB=yes' > "$F/gs"; touch_run 1 0
-check 'cannot be turned on yet: AA DR was just installed (probation); no TURN ON' 'screen 2 | grep -q "^--confirm|Wireless Android Auto can.t be turned on yet: AA DR was just installed. Restart the car, wait 2 minutes, then try again." && grep -q "^--confirm|BACK|REFRESH|" "$F/dpress" && ! grep -q "TURN ON" "$F/dpress" && wlog "probation=yes"'
+check 'probation: TURN ON offered, it says when wireless starts (G4, T9)' 'screen 2 | grep -q "^--3-button-dialog|Wireless Android Auto is off. AA DR checks its install with the next start; turned on now, it starts with the one after." && grep -q "^--3-button-dialog|BACK|REFRESH|TURN ON|0$" "$F/dpress" && wlog "probation=yes"'
+wreset; waa_stick; prepared; echo 'PROB=yes' > "$F/gs"; touch_run 1 2 1 0 0
+check 'probation: TURN ON turns it on (the selection waits, not TURN ON), says when it starts' '[ "$(wcalls)" = "arm|" ] && [ -e "$G/waa-on" ] && flat | grep -q "Wireless Android Auto is on. AA DR checks its install with the next start; it starts with the one after. Restart now?"'
 # round 4 S1: a restarted start that only waits for its confirmation (selected, confirm pending)
 # is told to wait and REFRESH, not to restart again; an unclear pairing keeps the restart text
 wreset; waa_stick; prepared; printf 'PROB=yes\nSEL=yes\nCONF=pending\n' > "$F/gs"; touch_run 1 0
-check 'probation, this start selected and waiting for its confirmation: wait and REFRESH (8c)' 'screen 2 | grep -q "^--confirm|Wireless Android Auto can.t be turned on yet: AA DR is still checking this start. Wait 2 minutes, then press REFRESH. " && ! grep -q "TURN ON" "$F/dpress" && wlog "probation=wait"'
+check 'probation, this start selected and waiting for its confirmation: the next start (8c)' 'screen 2 | grep -q "^--3-button-dialog|Wireless Android Auto is off. AA DR is still checking this start; turned on now, it starts with the next start. " && wlog "probation=wait"'
 for gs in 'SEL=no CONF=pending' 'SEL=yes CONF=no' 'SEL= CONF=pending'; do
     wreset; waa_stick; prepared; printf 'PROB=yes\n%s\n' "$gs" | tr ' ' '\n' > "$F/gs"; touch_run 1 0
-    check "probation, $gs: the restart text (8b), never the wait text" 'screen 2 | grep -q "Restart the car, wait 2 minutes" && ! seen "still checking"'
+    check "probation, $gs: the install text (8b), never the wait text" 'screen 2 | grep -q "checks its install with the next start" && ! seen "still checking"'
 done
 wreset; waa_stick; prepared; printf 'PROB=yes\nCONF=yes\n' > "$F/gs"; touch_run 1 0
 check 'probation with this start confirmed: off, TURN ON offered' 'screen 2 | grep -q "Wireless Android Auto is off." && grep -q "^--3-button-dialog|BACK|REFRESH|TURN ON|0$" "$F/dpress"'
@@ -1205,6 +1267,16 @@ check 'save logs: the warning, CANCEL saves nothing' 'seen "SAVE LOGS stops wire
 printf 'finish_exit=0\nexport_exit=0\nwireless_export=verified\n' > "$F/trial3.extra"
 touch_run 2 1 0
 check 'save logs, verified: Wireless logs saved, RESTART offered (LATER)' 'seen "Wireless logs saved." && [ "$(kinds)" = "3 |" ] && ! restarted'
+# S3 (codex-a 5): a save meant to clear the reset latch says whether it did
+rm -rf "$U"/logs-* "$U"/mx5dr-logs-*; reset; echo 'reason=reset-in-wireless-boot boot=x' > "$WD/disable-next-start"
+printf 'finish_exit=0\nexport_exit=0\nwireless_export=verified\nwaa_latch=kept file=disable-next-start reason=remove_failed\n' > "$F/trial3.extra"
+touch_run 2 1 0 0
+check 'save logs, reset latch kept: logs saved, still paused, SAVE LOGS again, no restart offer (S3)' 'flat | grep -q "Wireless Android Auto is still paused: press SAVE LOGS again." && ! seen "Wireless logs saved." && ! restarted'
+rm -rf "$U"/logs-* "$U"/mx5dr-logs-*; reset
+printf 'finish_exit=0\nexport_exit=0\nwireless_export=verified\nwaa_latch=cleared file=disable-next-start reason=verified_export archive=x\n' > "$F/trial3.extra"
+touch_run 2 1 0
+check 'save logs, reset latch cleared: Wireless logs saved, RESTART offered (S3)' 'seen "Wireless logs saved." && ! seen "still paused" && ! restarted'
+rm -f "$WD/disable-next-start"
 rm -rf "$U"/logs-* "$U"/mx5dr-logs-*; reset
 printf 'finish_exit=0\nfinish_exit=1\nexport_exit=0\nwireless_export=verified\n' > "$F/trial3.extra"
 touch_run 2 1 1
@@ -1238,13 +1310,21 @@ printf '[ "${1:-arm}" = --cancel ] && exit 3; : > "%s/waa-on"; exit 0\n' "$G" > 
 touch_run 1 2 1 0 0 2 1 1 0
 check 'unsure, then BACK, MORE, TOOLS, REINSTALL: the hold note, nothing installed' 'flat | grep -q "Can.t tell if wireless Android Auto is on. Turn it off first: WIRELESS AA, then TURN OFF." && ! kinds | grep -q "^1 " && ! restarted'
 rm -f "$F/waa.hook"
+wreset; waa_stick; prepared; : > "$G/waa-on"; echo 'WSTATE=daemon_lock_held' > "$F/gs"
+touch_run 0 2 1 1 0 0
+check 'an unclear reading (no answer of this session pending): REINSTALL holds, read at the press (T2)' 'flat | grep -q "Turn it off first: WIRELESS AA, then TURN OFF." && ! kinds | grep -q "^1 " && ! restarted'
+wreset; waa_stick; prepared; : > "$G/waa-on"; : > "$F/gs.fail"
+touch_run 0 2 1 1 0 0
+check 'a guard that cannot answer and nothing wireless running: no hold, REINSTALL repairs (T2)' '! seen "Turn it off first" && kinds | grep -q "^1 "'
+rm -f "$U"/logs-* "$U"/mx5dr-logs-*; reset; repin
+# (the direct FIX entry with an unclear reading: tests/touch_wireless_units.sh section 8)
 wreset; base_stick; prepared; : > "$G/waa-on"
 touch_run 0 2 1 1 0 0
 check 'base stick, on: no hold either, nothing names SAVE LOGS as the way off' '! seen "Turn it off first" && kinds | grep -q "^1 "'
 rm -f "$U"/logs-* "$U"/mx5dr-logs-*; reset; repin
 wreset; waa_stick; prepared; : > "$G/waa-on"; : > "$F/trial.rmfail"
 touch_run 0 2 2 1 0 0
-check 'remove refused with it on: no restart' 'seen "AA DR could not be removed" && seen "Stay parked; no restart now" && ! restarted'
+check 'remove refused with it on: says so, restarts like without wireless (T8)' 'seen "AA DR could not be removed" && ! seen "Stay parked" && restarted'
 rm -f "$F/trial.rmfail"; wreset; install_mx5dr "$(cat "$U/bundle-version")"; touch_run 1; reset; repin
 wreset; waa_stick; prepared; : > "$G/waa-on"
 touch_run 0 2 2 1 0 0
@@ -1252,7 +1332,7 @@ check 'remove with it on: removed, then a separate restart question (LATER)' 'se
 rm -f "$U/cmutune-remove-pending.txt"; wreset; install_mx5dr "$(cat "$U/bundle-version")"; touch_run 1; reset; repin
 wreset; waa_stick; prepared; : > "$G/waa-on"; install_mx5dr 9.9.9; echo runtime > "$F/reb.mode"
 touch_run 0 0 2 2 1 0 0
-check 'remove, AA DR stays (newer, not following) with it on: stay-parked line within five' 'seen "Stay parked; no restart now" && ! restarted && [ "$(lines_with "Stay parked; no restart now")" -le 5 ]'
+check 'remove, AA DR stays (newer, not following) with it on: no stay-parked line, restarts (T8)' '! seen "Stay parked" && seen "AA DR stays" && restarted'
 rm -f "$U/cmutune-remove-pending.txt"; wreset; install_mx5dr "$(cat "$U/bundle-version")"; touch_run 1; reset; repin
 
 # 40j. off-boot remainder: only the wireless sibling left keeps the mark until trial 6 reports finished

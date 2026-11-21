@@ -27,11 +27,8 @@ fi
 # checked); unresolved stops menu 4 before anything else changes. The touch
 # screen's repair of an interrupted update (menu 4, then 1: MX5DR_REPAIR=1)
 # keeps it, as an update does (round 8 S2); an explicit REMOVE does not.
-if [ "${MX5DR_REPAIR:-}" = 1 ]; then
-    waa_update_disarm || fail 'Cannot revoke the pending wireless AA authorization (the guard is busy or storage failed); nothing changed. Try again.'
-else
-    waa_disarm || fail 'Cannot revoke the pending wireless AA authorization (the guard is busy or storage failed); nothing changed. Try again.'
-fi
+if [ "${MX5DR_REPAIR:-}" = 1 ]; then waa_update_disarm; else waa_disarm; fi ||
+    fail 'Cannot revoke the pending wireless AA authorization (the guard is busy or storage failed); nothing changed. Try again.'
 rm -f "$BASE/guard/arm" "$BASE/guard/persist" "$BASE/guard/waa-prepare"
 # The product loaded in this boot keeps running until the reboot (menu 5): ask
 # its worker to stop replacing (it drops to observe-only within a second) so

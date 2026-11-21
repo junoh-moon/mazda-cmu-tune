@@ -116,13 +116,14 @@ argv_is() { printf '%s\000' "$@" | cmp -s - "$proc/cmdline"; }
 # thread-group leaders. A replaced binary reads "<path> (deleted)": refused.
 # This poll runs every 2 s in every wireless start while the CMU's first CPU
 # has no idle time (fable-a C): only entries whose argv starts like the SM or
-# bds (the shell's own read, no process; it drops the NULs, so a prefix) get
+# bds (the shell's own read of the first 12 bytes, no process; it drops the
+# NULs, so a prefix as long as the longest name below) get
 # the readlink of their executable, which then decides exactly as before.
 observe() {
     sm=0; bds=0
     for proc in "$ROOT"/proc/[0-9]*; do
         first=
-        IFS= read -r first 2>/dev/null < "$proc/cmdline" || :
+        IFS= read -r -n 12 first 2>/dev/null < "$proc/cmdline" || :
         case "$first" in /jci/sm/sm*|/jci/bds/bds*|bds*) ;; *) continue;; esac
         exe=$(readlink "$proc/exe" 2>/dev/null) || continue
         case "$exe" in

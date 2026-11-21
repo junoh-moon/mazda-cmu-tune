@@ -52,8 +52,7 @@ trap '' PIPE
 trap finish_arm 0
 ACTION=arm
 case "$#:${1:-}" in
-    0:) ;;
-    1:--new) ACTION=new;;
+    0:|1:--new) ;;
     1:--cancel) ACTION=cancel;;
     *) fail 'Usage: sh waa_arm.sh [--new|--cancel] (while parked)';;
 esac

@@ -1158,7 +1158,7 @@ on, a Bluetooth latch~: > "\$G/waa-on"; gs WSTATE=waa_disabled; latch bt-fail-wr
 on, a setup latch~: > "\$G/waa-on"; gs WSTATE=waa_disabled; latch pin-failed~$P_SETUP~starts again
 on, the daemon's bt-fail~: > "\$G/waa-on"; gs WSTATE=waa_bt_fail~$P_BT~
 on, AA DR not running~: > "\$G/waa-on"; gs VERIFY=bad~${ON}AA DR is not running. Fix it with MORE, TOOLS, REINSTALL.~starts with the next
-on, the install start (probation)~: > "\$G/waa-on"; gs PROB=yes~Wireless Android Auto is on. AA DR checks its update with the next start; it starts with the one after.~wait 2 minutes
+on, the install start (probation)~: > "\$G/waa-on"; gs PROB=yes~Wireless Android Auto is on. AA DR checks its install with the next start; it starts with the one after.~wait 2 minutes
 on, paused after three unconfirmed starts (G2)~: > "\$G/waa-on"; gs THIS=no:unconfirmed_starts~Wireless Android Auto is on, but paused: it did not finish starting 3 times. It returns after a start that runs 2 minutes. BACK, SAVE LOGS keeps the details.~It starts with the next
 on, three unconfirmed starts, a stick without the wireless parts: five lines~: > "\$G/waa-on"; gs THIS=no:unconfirmed_starts; base_stick~BACK, SAVE LOGS keeps the details.~needs the wireless stick
 on plus the product's Bluetooth fence, a stick without the wireless parts: five lines (T6)~: > "\$G/waa-on"; : > "\$G/bt-fail"; base_stick~${ON}$BT~needs the wireless stick

@@ -806,7 +806,7 @@ logs_dir() {
 do_save_all() {
     WAA_EV=no; WAA_SAVE=
     # a reset latch that a verified save clears (prune_logs.sh): its outcome is shown
-    w_reset=no; [ "$(awk 'NR == 1 {print $1; exit}' "$WAA_DIR/disable-next-start" 2>/dev/null)" != reason=reset-in-wireless-boot ] || w_reset=yes
+    w_reset=no; [ "$(waa_latch_word)" != reason=reset-in-wireless-boot ] || w_reset=yes
     if waa_evidence; then   # it also stops wireless AA: say so first
         WAA_EV=yes; answer=0
         ask_two 'SAVE LOGS stops wireless Android\nAuto until the next start. AA DR\npauses until a restart.' CANCEL 'SAVE LOGS' || :
@@ -941,18 +941,21 @@ waa_on_stick() { [ -d "$USB/waa" ] && [ -f "$USB/waa_arm.sh" ]; }
 there() { [ -e "$1" ] || [ -L "$1" ]; }
 # wireless is on (the owner's setting, guard/waa-on; waa-arm of an older guard) or this
 # session's result is unresolved
-waa_on_next() { there "$WG/waa-on" || there "$WG/waa-arm" || [ "$WAA_LATCH" = yes ]; }
+waa_setting() { there "$WG/waa-on" || there "$WG/waa-arm"; }
+waa_on_next() { waa_setting || [ "$WAA_LATCH" = yes ]; }
 # the daemon's lifetime lock is held (probed on a read-only fd; the file is never created)
 waa_lock_held() { [ -f "$WAA_DIR/lock" ] && ! ( exec 7< "$WAA_DIR/lock" && flock -n 7 ) 2>/dev/null; }
 # a guard receipt of this boot (the boot id is looked up only when a receipt exists)
 waa_this_receipt() { there "$WG/waa-last" && b=$(boot_id) && [ -n "$b" ] && [ "$(sed -n 2p "$WG/waa-last" 2>/dev/null)" = "boot_id=$b" ]; }
 waa_present() {
     if waa_on_stick && there "$WG/waa-prepare"; then return 0; fi
-    there "$WG/waa-on" || there "$WG/waa-arm" || [ -d "$ROOT/tmp/mx5dr-waa-once" ] || waa_lock_held || waa_this_receipt
+    waa_setting || [ -d "$ROOT/tmp/mx5dr-waa-once" ] || waa_lock_held || waa_this_receipt
 }
 # SAVE LOGS also stops wireless (for the rest of this start): a private state directory, the
 # setting, this boot's attempt or receipt
-waa_evidence() { [ "$WAA_CTX" = yes ] || there "$WAA_DIR" || there "$WG/waa-on" || there "$WG/waa-arm" || [ -d "$ROOT/tmp/mx5dr-waa-once" ] || waa_this_receipt; }
+waa_evidence() { [ "$WAA_CTX" = yes ] || there "$WAA_DIR" || waa_setting || [ -d "$ROOT/tmp/mx5dr-waa-once" ] || waa_this_receipt; }
+# why the wireless stop marker was written (its first word)
+waa_latch_word() { awk 'NR == 1 {print $1; exit}' "$WAA_DIR/disable-next-start" 2>/dev/null; }
 waa_field() { printf '%s\n' "$W_STATUS" | awk -F= -v k="$1" '$1 == k {v = substr($0, length(k) + 2); n++} END {if (n == 1) print v}'; }
 # a live process whose executable is the installed daemon (never by comm). The kernel's link
 # names the resolved file: on the CMU /data_persist -> /mnt/data_persist and /mnt -> /tmp/mnt, so
@@ -1038,7 +1041,7 @@ waa_read() {
     W_IMU=on; there "$MX5/bt-off" && W_IMU=off
     # why the wireless stop marker was written (its first word): only a reset in a wireless start
     # is cleared by SAVE LOGS; the others stay until REMOVE + INSTALL
-    W_LATCH=$(awk 'NR == 1 {print $1; exit}' "$WAA_DIR/disable-next-start" 2>/dev/null)
+    W_LATCH=$(waa_latch_word)
     W_PRODUCT=ok
     if [ ! -f "$MX5/installed.txt" ]; then W_PRODUCT=not_installed
     elif there "$MX5/pending"; then W_PRODUCT=transaction
@@ -1154,7 +1157,7 @@ waa_read() {
     fi
     log_line "wireless: boot=$(echo "$W_B1" | cut -c1-8) fw=$W_FW prep=$W_PREP product=$W_PRODUCT guard=$W_G verify=$W_VERIFY persist=$W_PERSIST probation=$W_PROB arm=$W_ARM inputs=$W_INPUTS state=$W_STATE this=$W_THIS imu=$W_IMU lock=$W_LOCK daemon=${W_DREC:-none} ${W_DAP:-failures=none} ap=$W_AP dial=${W_DIAL:-none} alive=$W_DAEMON exit=$W_EXIT startup=${W_START:-none} once=$W_ONCE receipt=$W_RECEIPT up=$W_UP stick=$(waa_on_stick && echo wireless || echo base) -> $WS $WT $WN ${WR:-}"
     # The story of this start's wireless on the stick, also when SAVE LOGS cannot run: the daemon's
-    # rows since the startup row of THIS boot (a capacity-sealed log can end with an earlier
+    # rows since the startup row of THIS boot (the kept log can end with an earlier
     # boot's), without the periodic ones: every Wi-Fi row (second word ap...; the reason of a
     # failed try and of its retry; at most 40) and the last 14 others, in their order. The daemon
     # never writes a key or a PIN there.
@@ -1185,7 +1188,7 @@ waa_ask() {
     fi
     [ "$answer" = 9 ] && log_line "wireless: dialog gave no usable answer" || screen_ok
 }
-# One run of the wrapper; W_RES = armed already active canceled off unknown. Accepted: exactly one
+# One run of the wrapper; W_RES = armed already canceled needs_install off unknown. Accepted: exactly one
 # result line, the last line, ending in a newline, no NUL byte, with an agreeing exit code.
 waa_call() {
     w_rc=0
@@ -1196,11 +1199,10 @@ waa_call() {
     if [ "$(grep -c '^waa_arm_result=' "$OUT")" = 1 ] && [ -s "$OUT" ] && [ -z "$(tail -c 1 "$OUT")" ] &&
        tr -d '\000' < "$OUT" | cmp -s - "$OUT"; then
         case "${1:-arm}:$w_rc:${w_last#waa_arm_result=}" in
-            arm:0:armed|--new:0:armed) W_RES=armed;;
-            arm:0:already_pending|--new:0:already_pending) W_RES=already;;
-            arm:1:active_this_boot|--new:1:active_this_boot) W_RES=active;;
+            arm:0:armed) W_RES=armed;;
+            arm:0:already_pending) W_RES=already;;
             --cancel:0:canceled) W_RES=canceled;;
-            arm:1:needs_install|--new:1:needs_install) W_RES=needs_install;;
+            arm:1:needs_install) W_RES=needs_install;;
             *:1:off\ reason=*) W_OFF=${w_last#waa_arm_result=off reason=}
                 case "$W_OFF" in ''|*[!a-z0-9_:]*) ;; *) W_RES=off;; esac;;
         esac
@@ -1217,6 +1219,8 @@ waa_call() {
 WAA_OFF_NOTE='Wireless Android Auto is off.\nEvery start is as before.'
 WAA_UNSURE='Can'"'"'t tell if wireless Android\nAuto is on.'
 WAA_NO_OFF='TURN OFF needs the wireless stick.'
+WAA_NEEDS_INSTALL='Wireless Android Auto needs this\nversion installed first.\nPress INSTALL on the first screen.'
+WAA_SELF_STOP='Wireless Android Auto stopped\nitself this time; it tries again\nat the next start. BACK, SAVE\nLOGS keeps the details.'
 # why a latch keeps wireless paused (its file's first word; daemon's bt-fail: Bluetooth)
 waa_latch_text() {
     case "$W_STATE:$W_LATCH" in
@@ -1272,7 +1276,7 @@ waa_status_text() {
             W_BTN=TURNON; return 0;;
         blocked|unavailable)
             W_TEXT="Wireless Android Auto can't be\nturned on: $(waa_reason_text)"
-            [ "$WR" != needs_install ] || W_TEXT='Wireless Android Auto needs this\nversion installed first.\nPress INSTALL on the first screen.'
+            [ "$WR" != needs_install ] || W_TEXT=$WAA_NEEDS_INSTALL
             return 0;;
         this)
             if [ "$WN" != on ]; then
@@ -1296,7 +1300,7 @@ waa_status_text() {
                 offers_stopped)
                     case "$W_STATE" in
                         waa_bt_fail|waa_disabled) W_TEXT=$(waa_latch_text);;
-                        *) W_TEXT='Wireless Android Auto stopped\nitself this time; it tries again\nat the next start. BACK, SAVE\nLOGS keeps the details.';;
+                        *) W_TEXT=$WAA_SELF_STOP;;
                     esac;;
                 failed:storage) W_TEXT='Wireless Android Auto did not start\nthis time: a storage problem.\nBACK, SAVE LOGS keeps the details.';;
                 unconfirmed) W_TEXT='Can'"'"'t tell if wireless Android\nAuto started.\nBACK, SAVE LOGS keeps the details.';;
@@ -1304,7 +1308,7 @@ waa_status_text() {
                     case "$W_STATE" in
                         waa_bt_fail|waa_disabled) W_TEXT=$(waa_latch_text);;
                         daemon_stop) W_TEXT='Wireless Android Auto is paused\nuntil the next start: SAVE LOGS\nstopped it.';;
-                        *) W_TEXT='Wireless Android Auto stopped\nitself this time; it tries again\nat the next start. BACK, SAVE\nLOGS keeps the details.';;
+                        *) W_TEXT=$WAA_SELF_STOP;;
                     esac;;
             esac;;
         on)
@@ -1313,7 +1317,7 @@ waa_status_text() {
                     [ "$W_GEN" != old ] || W_TEXT='Wireless Android Auto is on for\nthe next start only. For every\nstart, press INSTALL first.';;
                 latch) W_TEXT=$(waa_latch_text);;
                 unconfirmed_starts) W_TEXT="Wireless Android Auto is on, but\npaused: $(waa_reason_text)\nBACK, SAVE LOGS keeps the details.";;
-                probation) W_TEXT='Wireless Android Auto is on. AA\nDR checks its update with the\nnext start; it starts with the\none after.';;
+                probation) W_TEXT='Wireless Android Auto is on. AA\nDR checks its install with the\nnext start; it starts with the\none after.';;
                 probation_wait) W_TEXT='Wireless Android Auto is on.\nAA DR is still checking this\nstart; it starts with the next\nstart.';;
                 *) W_TEXT="Wireless Android Auto is on, but it\ncan't start: $(waa_reason_text)";;
             esac;;
@@ -1366,10 +1370,10 @@ waa_turn_on() {
         note 'The car changed meanwhile, so\nnothing was turned on.'; return 0
     fi
     show_progress 'Turning wireless Android Auto on...'
-    if [ "$W_ARM" = consumed ]; then waa_call --new; else waa_call ''; fi
+    waa_call ''
     case "$W_RES" in
         armed|already) ;;
-        needs_install) note 'Wireless Android Auto needs this\nversion installed first.\nPress INSTALL on the first screen.'; return 0;;
+        needs_install) note "$WAA_NEEDS_INSTALL"; return 0;;
         off)
             case "$W_OFF" in
                 imu_on) r='the phone motion option is on';;

@@ -2463,7 +2463,11 @@ class Trial(unittest.TestCase):
         wait = int(re.search(r"AP_CLEANUP_WAIT_MS = (\d+)", source)[1])
         down = int(re.search(r'command\("down", (\d+),', source)[1])
         self.assertGreaterEqual(took, wait / 1000)
-        self.assertLessEqual(2 * down + wait + 500, 100000, "down, the wait, retire and down again")
+        # ap.c ap_down's worst case, term by term (adv14c opus O3): down and the retirement of its timed-out
+        # command, the worker's 0.5 s, the wait, the 0.5 s after it, the worker's retirement, down and its
+        # retirement again; a second of margin to stop_waa.sh's 100 s entry
+        worst = (down + 500) + 500 + wait + 500 + 500 + (down + 500)
+        self.assertLessEqual(worst + 1000, 100000, "down, the wait, retire and down again")
 
     def test_stopped_dial_during_ap_cleanup(self):
         self.start()

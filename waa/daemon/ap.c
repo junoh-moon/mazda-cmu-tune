@@ -264,8 +264,9 @@ int ap_release_journal(void)
        30 s in all); 5 s more for its start and its own cleanup. A teardown whose utilities hang
        outlasts that wait: "down" fails and ap_down waits for the cleanup while it holds its lock
        (AP_CLEANUP_WAIT_MS) before retiring it. stop_waa.sh waits 100 s for the stop entry and 120 s
-       for the daemon: down 40 s + the wait 18 s + the retirement 0.5 s + down again 40 s = 98.5 s
-       fits the first (adv14 B-2). */
+       for the daemon; ap_down's worst case fits the first with a second to spare (adv14 B-2, adv14c
+       opus O3): down 40 s + its retirement 0.5 s + the worker's 0.5 s + the wait 16 s + 0.5 s after
+       it + the worker's retirement 0.5 s + down again 40 s + its retirement 0.5 s = 98.5 s. */
     int rc = command("down", 40000, output, sizeof output);
     if (rc)
         note("ap_down_failed rc=%d", rc);
@@ -301,8 +302,8 @@ static int session_locked(void)
 }
 
 /* How long a failed "down" leaves the supervisor's cleanup to finish while it holds its lock:
-   two downs (40 s each), this wait and the retirement's 0.5 s stay within stop_waa.sh's 100 s */
-enum { AP_CLEANUP_WAIT_MS = 18000 };
+   with two downs and the five half-second steps around them, 98.5 s (ap_release_journal) */
+enum { AP_CLEANUP_WAIT_MS = 16000 };
 
 int ap_down(void)
 {

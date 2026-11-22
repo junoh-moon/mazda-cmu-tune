@@ -217,13 +217,101 @@ drain_stations() {
     fi
 }
 
+# Channel-switch probe (README "Channel switch probe"). Can TI's own AP channel
+# switch (nl80211 command 103; stock hostapd's chan_switch needs 102, which
+# this kernel lacks) move the AP without dropping the phone? Tried once per
+# CMU start (the mark lives on the RAM disk), at a stop that costs the session
+# nothing, before the drain; one row, nothing that names the phone or network.
+# About 4 s at most: each later step runs only while its own bound still fits.
+# Any failure leaves one "n/a" row and the teardown exactly as without it.
+chsw_budget=4000
+chsw_now() { chsw_t=$(uptime_ms) && [ -n "$chsw_t" ] || chsw_t=$chsw_end; }
+chsw_left() { chsw_now; [ "$((chsw_end - chsw_t))" -ge "$1" ]; }
+chsw_na() { chsw_now; log "chsw_probe n/a why=$1${2:+ $2} ms=$((chsw_t - chsw_start))"; }
+# hostapd's own idea of its frequency (it follows the kernel's CH_SWITCH_NOTIFY).
+chsw_freq() {
+    chsw_info=$(bounded hostapd_cli -p "$s/control" -i wlan0 status) || return 1
+    printf '%s\n' "$chsw_info" | awk -F= '$1=="freq" && $2 ~ /^[0-9]+$/ {print $2; f=1; exit} END {exit !f}'
+}
+chsw_probe() {
+    chsw_start=$(uptime_ms) && [ -n "$chsw_start" ] || return 0
+    chsw_end=$((chsw_start + chsw_budget))
+    chsw_sta=$(count_stations)
+    case $chsw_sta in 0) return 0;; ''|*[!0-9]*) chsw_na stations; return 0;; esac
+    # The guard compares hostapd's frequency: it must be gone (the supervisor waits for it at a stop).
+    if [ -n "${guard_pid:-}" ] && kill -0 "$guard_pid" 2>/dev/null; then chsw_na guard; return 0; fi
+    chsw_sender=${WAA_GUARD:-}
+    [ -n "$chsw_sender" ] || { chsw_na no-sender; return 0; }
+    chsw_from=$(chsw_freq) || { chsw_na status; return 0; }
+    # Channel 1 from 6 or 11, 6 from 1: 1 is open in every regulatory table
+    # and away from 12/13, whose flags hostapd and the kernel treat apart.
+    case $chsw_from in 2412) chsw_to=2437;; *) chsw_to=2412;; esac
+    # The sender's own bound must still fit (the reads above are bounded at 2 s each).
+    chsw_left 2000 || { chsw_na slow; return 0; }
+    # The one try is spent before the request: a CMU that dies inside it never repeats it.
+    { printf '' > "$s/chsw.done"; } 2>/dev/null || { chsw_na mark; return 0; }
+    # 5 beacon intervals (about 0.5 s) to the switch; the sender waits 1.5 s for the
+    # kernel's answer and the completion event, bounded at 2 s.
+    chsw_out=$(bounded "$chsw_sender" --ch-switch-probe wlan0 "$chsw_to" 5 1500 2>/dev/null)
+    chsw_rc=$?
+    [ "$chsw_rc" != 137 ] || { chsw_na timeout; return 0; }
+    [ "$chsw_rc" = 0 ] || { chsw_na sender; return 0; }
+    # Words of letters, digits, "_", "=" and "-" only (no glob in "set --").
+    case $chsw_out in *[!a-z0-9_=\ -]*) chsw_na output; return 0;; esac
+    set -- $chsw_out
+    [ "$#" = 6 ] && [ "$1" = chsw ] || { chsw_na output; return 0; }
+    shift
+    chsw_sent=; chsw_req=; chsw_event=; chsw_ems=; chsw_efreq=
+    for chsw_field do
+        chsw_value=${chsw_field#*=}
+        chsw_digits=${chsw_value#-}
+        case $chsw_digits in ''|*[!0-9]*) chsw_na output; return 0;; esac
+        case $chsw_field in
+            sent=*) chsw_sent=$chsw_value;; req=*) chsw_req=$chsw_value;; event=*) chsw_event=$chsw_value;;
+            event_ms=*) chsw_ems=$chsw_value;; event_freq=*) chsw_efreq=$chsw_value;;
+        esac
+    done
+    [ -n "$chsw_sent" ] && [ -n "$chsw_req" ] && [ -n "$chsw_event" ] && [ -n "$chsw_ems" ] &&
+        [ -n "$chsw_efreq" ] || { chsw_na output; return 0; }
+    [ "$chsw_sent" = 1 ] || { chsw_na not-sent "req=$chsw_req"; return 0; }
+    chsw_after=n/a; chsw_inactive=n/a; chsw_signal=n/a; chsw_hfreq=n/a; chsw_ping=n/a
+    # Is the station still listed, how long since it was heard, at what signal (numbers only).
+    if chsw_left 2000 && chsw_dump=$(iw dev wlan0 station dump); then
+        set -- $(printf '%s\n' "$chsw_dump" | awk '$1=="Station" {n++}
+            n==1 && $1=="inactive" && $3 ~ /^[0-9]+$/ {ina=$3} n==1 && $1=="signal:" && $2 ~ /^-?[0-9]+$/ {sig=$2}
+            END {printf "%d %s %s\n", n, ina == "" ? "n/a" : ina, sig == "" ? "n/a" : sig}')
+        [ "$#" != 3 ] || { chsw_after=$1; chsw_inactive=$2; chsw_signal=$3; }
+    fi
+    if chsw_left 2000; then chsw_hfreq=$(chsw_freq) || chsw_hfreq=n/a; fi
+    # Without the completion event the transmit queues are still stopped: no ping then.
+    if [ "$chsw_event" = 1 ] && chsw_left 2000; then
+        chsw_peer=$(awk -v p="$prefix." -v me="$ap_ip" 'NR > 1 && $6 == "wlan0" && $3 == "0x2" &&
+            index($1, p) == 1 && $1 != me {print $1; exit}' "$net/arp" 2>/dev/null)
+        if [ -n "$chsw_peer" ]; then
+            if bounded ping -q -c 1 -w 1 "$chsw_peer" >/dev/null 2>&1; then chsw_ping=ok; else chsw_ping=no; fi
+        fi
+    fi
+    chsw_now
+    log "chsw_probe req=$chsw_req event=$chsw_event event_ms=$chsw_ems from=$chsw_from to=$chsw_to event_freq=$chsw_efreq hostapd_freq=$chsw_hfreq sta_before=$chsw_sta sta_after=$chsw_after inactive_ms=$chsw_inactive signal=$chsw_signal ping=$chsw_ping ms=$((chsw_t - chsw_start))"
+}
+
+# $1: the supervisor's exit status, from its EXIT trap only ("down" and the
+# start of "up" give none). The probe runs only at an orderly supervisor exit
+# (0) of a ready AP after a stop request, while the stop came through
+# stop_waa.sh (daemon.stop in the state directory: SAVE LOGS, TURN OFF,
+# INSTALL, REMOVE), once per CMU start. A fault never gets here with 0 and
+# a stop: a readiness failure, hostapd's exit and a guard release exit 1.
 cleanup() {
     [ -f "$s/request" ] || return 0
     read -r channel port saved_ip < "$s/request" && set_network "${saved_ip:-192.168.53.1}" || return 1
+    chsw=no
+    if [ "${1:-}" = 0 ] && [ -f "$s/ready" ] && [ -f "$s/stop" ] && [ ! -e "$s/chsw.done" ] &&
+        [ -e "${WAA_STATE:-/data_persist/waa}/daemon.stop" ]; then chsw=yes; fi
     rm -f "$s/ready" || return 1
     clean_rc=0
     drained=no
     if identity hostapd; then
+        [ "$chsw" = no ] || chsw_probe
         drain_stations; drained=yes; drain_ms=$(($(uptime_ms) - drain_start))
     fi
     remove_rules || clean_rc=1
@@ -476,7 +564,7 @@ report_exit() {
 finish() { rc=$?; trap - EXIT
     report_exit hostapd "${host_pid:-}"
     report_exit dhcp "${dhcp_pid:-}"
-    cleanup || { error 'cleanup incomplete, retry down'; rc=1; }; exit "$rc"; }
+    cleanup "$rc" || { error 'cleanup incomplete, retry down'; rc=1; }; exit "$rc"; }
 trap finish EXIT
 trap 'touch "$s/stop"' HUP INT TERM
 # A unit whose radio refused the tuned lines once (and then ran the plain

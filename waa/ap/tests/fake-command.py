@@ -183,12 +183,15 @@ elif name == "hostapd_cli":
         sys.exit(1)
     state = (d / "hostapd-state").read_text().strip() if (d / "hostapd-state").exists() else "ENABLED"
     state = refused() or state
+    # After a channel switch hostapd 2.6 takes the frequency of the kernel's
+    # CH_SWITCH_NOTIFY (hostapd_event_ch_switch): the fixture's "freq" file.
+    freq = int((d / "freq").read_text()) if (d / "freq").exists() else 2437
     # hostapd 2.6's STATUS fields in its own order (format strings of the car's
     # /usr/sbin/hostapd); the ssid line is there so a test sees it never logged.
-    print(f"state={state}\nphy=phy0\nfreq=2437\nnum_sta_non_erp=0\nnum_sta_no_short_slot_time=0\n"
+    print(f"state={state}\nphy=phy0\nfreq={freq}\nnum_sta_non_erp=0\nnum_sta_no_short_slot_time=0\n"
           "num_sta_no_short_preamble=0\nolbc=0\nnum_sta_ht_no_gf=1\nnum_sta_no_ht=0\nnum_sta_ht_20_mhz=1\n"
           "num_sta_ht40_intolerant=0\nolbc_ht=0\nht_op_mode=0x4\ncac_time_seconds=0\n"
-          "cac_time_left_seconds=N/A\nchannel=6\nsecondary_channel=0\nieee80211n=1\nieee80211ac=0\n"
+          f"cac_time_left_seconds=N/A\nchannel={(freq - 2407) // 5}\nsecondary_channel=0\nieee80211n=1\nieee80211ac=0\n"
           f"beacon_int=100\ndtim_period={1 if tuned() else 2}\nbss[0]=wlan0\nbssid[0]=02:10:20:30:40:50\n"
           "ssid[0]=FIXTURE-NETWORK-NAME\n"
           f"num_sta[0]={len(stations())}", flush=True)
@@ -241,6 +244,10 @@ elif name == "hostapd":
                     f"num_sta[0]={stations}\nstate=ENABLED\nfreq=2437\nchannel=6\nbssid[0]=02:10:20:30:40:50\n".encode(),
                     peer,
                 )
+elif name == "ping" and args[:5] == ["-q", "-c", "1", "-w", "1"]:
+    # ap.sh's channel-switch probe: one echo, one second; only the exit code is read.
+    assert len(args) == 6 and args[5].startswith("192.168.53."), args
+    sys.exit(1 if (d / "phone-silent").exists() else 0)
 elif name == "ping":
     assert args[:5] == ["-q", "-c", "10", "-w", "12"] and len(args) == 6, args
     if (d / "ping-fails").exists():

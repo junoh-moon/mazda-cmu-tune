@@ -15,6 +15,7 @@ struct video_count {
 };
 void video_session_begin(void);
 /* 0 and *c, or -1 when unknown (no begin, an unreadable state, a record unchanged since the begin or none at
-   either end, records skipped, present then gone) */
+   either end, records skipped, present then gone, an open record with pub=edges, an open play-only record whose
+   play was published less than 5 s before) */
 int video_session_count(struct video_count *c);
 #endif

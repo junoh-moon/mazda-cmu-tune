@@ -24,10 +24,16 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <time.h>
 
 enum { SECS = 64, WINDOW = 128, IDLE_RUN = 5, WORST = 10, MINUTE_GAPS = 3 };
+/* An open record's play counts as "played, no frame" once its publication is this old: the car's first frame
+   came 0.11-0.27 s after a play (cmu-20261123-f7c4); 5 s is 18 times that, above the 3 s after which the minute
+   rows call a second without publication quiet, with 2 s more for a publisher thread the CPU delays. */
+enum { PLAY_FRAME_MS = 5000 };
 /* Every key read here: the aacfix gate checks that the real preload writes each of them. */
-static const char *const video_keys[] = {"vidmon", "pid", "probe", "sid", "ended", "starts", "frames", "out",
+static const char *const video_keys[] = {"vidmon", "pid", "pub", "probe", "sid", "ended", "starts", "frames", "out",
                                          "bytes", "keys", "fails", "frame_max", "gap100", "gap250", "gap500",
                                          "gap_max", "gap_at", "out_gap100", "out_gap250", "out_gap500", "out_max",
                                          "out_at", "first_ms", "last_ms", "sec", "fin", "fout", "kib", "fmax",
@@ -42,6 +48,7 @@ static struct {
     long long written[32];                /* the times of its arrival gaps already written (a ring) */
     unsigned nwritten;
     int last;     /* the latest read_state: 0 read, 1 absent, -1 unusable */
+    long long age; /* the latest read: ms since the file's last publication (wall clock), -1 unknown */
     int end_read; /* the end sample's read is in text, for video_session_count */
 } vd;
 static char text[4096];
@@ -110,6 +117,13 @@ static int side(char *row, size_t cap, const char *name, const unsigned *v, cons
                     s[k - 1]);
 }
 
+/* Without its publisher thread the preload publishes only at play and deinit (pub=edges): an open record's
+   frames are not in the file yet (adv14c Fable F1) */
+static int edges_open(void)
+{
+    const char *p = value("pub");
+    return p && !strncmp(p, "edges", 5) && num("ended", 0) != 1;
+}
 static int read_state(void)
 {
     char path[256];
@@ -119,6 +133,15 @@ static int read_state(void)
     if (read_text(path, text, sizeof text) <= 0) {
         vd.last = errno == ENOENT ? 1 : -1;
         return -1;
+    }
+    /* after the read: a newer file then only makes the age shorter. Both are the wall clock (never set on
+       this car: snapshot.c clock_row); a time ahead of it is unknown. */
+    struct stat st;
+    struct timespec t;
+    vd.age = -1;
+    if (!stat(path, &st) && !clock_gettime(CLOCK_REALTIME, &t)) {
+        long long age = ((long long)t.tv_sec - st.st_mtim.tv_sec) * 1000 + (t.tv_nsec - st.st_mtim.tv_nsec) / 1000000;
+        vd.age = age < 0 ? -1 : age;
     }
     /* the record's identity and counters stand alone: a play without a frame publishes sec=-1 (no sampled
        second yet) and is the black screen video_session_count must see (adv14b2 codex V1) */
@@ -136,7 +159,12 @@ static void minute_row(int end)
 {
     long long now_s = wpp_now_ms() / 1000;
     unsigned fin[SECS], fout[SECS], kib[SECS], fmax[SECS];
-    if (read_state() || num("sec", -1) < 0 || list("fin", fin) || list("fout", fout) || list("kib", kib) || list("fmax", fmax)) {
+    int unread = read_state();
+    if (!unread && edges_open()) { /* not rated: the ended record's ring rates these seconds, if it comes */
+        note("video transport=%s state=edges", vd.transport);
+        return;
+    }
+    if (unread || num("sec", -1) < 0 || list("fin", fin) || list("fout", fout) || list("kib", kib) || list("fmax", fmax)) {
         note("video transport=%s state=none", vd.transport);
         vd.done = now_s - 1;
         return;
@@ -460,5 +488,11 @@ int video_session_count(struct video_count *c)
     c->pid = id[0];
     c->frames = id[2] - (same ? b[2] : 0);
     c->starts = id[3] - (same ? b[3] : 0);
-    return c->frames < 0 || c->starts < 0 ? -1 : 0;
+    if (c->frames < 0 || c->starts < 0 || edges_open())
+        return -1;
+    /* An open record played without a frame (adv14c codex C2, Fable F6): frames had a chance only when the
+       play's publication (the record's last: a frame would publish a newer one) is PLAY_FRAME_MS old */
+    if (!c->frames && c->starts > 0 && num("ended", 0) != 1 && vd.age < PLAY_FRAME_MS)
+        return -1;
+    return 0;
 }

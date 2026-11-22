@@ -6,6 +6,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from test_video import play_only, state  # noqa: E402
@@ -23,6 +24,8 @@ for fields in (10, 9):
         (root / "aac/rec-begin").write_text(
             state(500, {}, {}, {}, {}, pid=7, sid=1, ended=1, starts=2, frames=900) + "\n")
         (root / "aac/rec-end").write_text(play_only(pid=7, sid=2, fields=fields) + "\n")
+        # published (played) 10 s before the end: an open play-only record counts after 5 s (video.c)
+        os.utime(root / "aac/rec-end", (time.time() - 10, time.time() - 10))
         r = subprocess.run([sys.argv[1]], env=env, capture_output=True, text=True, timeout=60)
         print(f"[record layout: burst entries of {6 if fields == 10 else 5} fields]\n" + r.stdout + r.stderr, end="")
         ok = ok and r.returncode == 0 and "VWIN PASS" in r.stdout and "real play-only" in r.stdout and "finish reasons" in r.stdout

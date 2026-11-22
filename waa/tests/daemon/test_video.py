@@ -20,7 +20,7 @@ def state(newest, fin, fout, kib, fmax, **extra):
     """A preload state line: per-second lists for the 64 seconds ending at `newest` (dicts second -> value,
     absent seconds 0) and the session counters."""
     first = newest - SECS + 1
-    row = dict(vidmon=1, pid=4242, resolved=1, probe=1, sid=1, ended=0, starts=1, frames=0, out=0, bytes=0,
+    row = dict(vidmon=1, pid=4242, resolved=1, pub="thread", probe=1, sid=1, ended=0, starts=1, frames=0, out=0, bytes=0,
                keys=0, fails=0, frame_max=0, gap100=0, gap250=0, gap500=0, gap_max=0, gap_at=0, out_gap100=0,
                out_gap250=0, out_gap500=0, out_max=0, out_at=0, first_ms=0, last_ms=0, sec=newest)
     row.update(extra)
@@ -32,13 +32,15 @@ def state(newest, fin, fout, kib, fmax, **extra):
     return " ".join(f"{k}={v}" for k, v in row.items())
 
 
-def play_only(pid=4242, sid=1, starts=1, fields=10):
+def play_only(pid=4242, sid=1, starts=1, fields=10, pub="thread", ended=0):
     """The exact line the preload publishes after a successful play on a fresh record with no frame yet
     (waa/aacfix/vidmon.c write_snap: sec=-1, every list zero, no gap; `burst=` with 6 fields per entry, or 5 once
-    the receiver-clock field is gone: both layouts must count, adv14b2 codex V1)."""
+    the receiver-clock field is gone: both layouts must count, adv14b2 codex V1). pub=edges: the publisher thread
+    could not be created; ended=1: the deinit's publication of the same record."""
     zeros = ",".join(["0"] * SECS)
     burst = ",".join(["/".join(["0"] * (6 if fields == 10 else 5))] * 2)
-    return (f"vidmon=1 pid={pid} resolved=1 probe=0 sid={sid} ended=0 starts={starts} frames=0 out=0 bytes=0 "
+    return (f"vidmon=1 pid={pid} resolved=1 pub={pub} probe=0 sid={sid} ended={ended} starts={starts} frames=0 "
+            "out=0 bytes=0 "
             "keys=0 fails=0 frame_max=0 gap100=0 gap250=0 gap500=0 gap_max=0 gap_at=0 out_gap100=0 "
             "out_gap250=0 out_gap500=0 out_max=0 out_at=0 first_ms=0 last_ms=0 sec=-1 "
             f"fin={zeros} fout={zeros} kib={zeros} fmax={zeros} worst=- oworst=- burst={burst}")
@@ -184,8 +186,9 @@ class VideoRows(unittest.TestCase):
             # a record that never changed from CONNECTED to the end (the preload's publisher not running, no
             # state file at all) says nothing about this session: unknown, never "no frames" (adv14b2 O5)
             ("absent both: unknown", None, None, "count -1"),
+            # (an open record's play-only count needs 5 s since its last publication: test_open_records)
             ("absent at begin, a first record played without a frame", None, st(sid=1, starts=1, frames=0),
-             "count 0 4242 0 1"),
+             "count 0 4242 0 1", 5000),
             ("an earlier session's record left unchanged: unknown", old, old, "count -1"),
             ("the next record of the same process", old, st(pid=4242, sid=2, starts=1, frames=1500),
              "count 0 4242 1500 1"),
@@ -199,17 +202,18 @@ class VideoRows(unittest.TestCase):
              "count -1"),
             # a play and no frame (the black screen the video window exists for): the preload's record has no
             # sampled second yet, but its counters are valid (adv14b2 codex V1); both layouts of burst=
-            ("a play-only record (burst 6 fields)", old, play_only(sid=2), "count 0 4242 0 1"),
-            ("a play-only record (burst 5 fields)", old, play_only(sid=2, fields=9), "count 0 4242 0 1"),
+            ("a play-only record (burst 6 fields)", old, play_only(sid=2), "count 0 4242 0 1", 5000),
+            ("a play-only record (burst 5 fields)", old, play_only(sid=2, fields=9), "count 0 4242 0 1", 5000),
             ("a play-only record at the begin is a valid baseline", play_only(sid=2),
              st(sid=2, starts=1, frames=40), "count 0 4242 40 0"),
         ]
-        for what, begin, end, want in cases:
+        for what, begin, end, want, *age in cases:
             with self.subTest(what):
                 out = []
                 lines = ["rm"] if begin is None else [f"w {begin}"]
                 lines += ["t 100000", "b"]
                 lines += ["rm"] if end is None else [f"w {end}"]
+                lines += [f"age {a}" for a in age]
                 lines += ["t 160000", "c"]
                 self.run_script(lines, out)
                 self.assertEqual(len(out), 1, out)
@@ -217,7 +221,8 @@ class VideoRows(unittest.TestCase):
                 self.assertEqual(got, want)
         # without a begin (a session that never reached CONNECTED), and a second count of one begin: unknown
         out = []
-        self.run_script([f"w {old}", "c", "b", f"w {st(pid=4242, sid=2, starts=1, frames=0)}", "c", "c"], out)
+        self.run_script([f"w {old}", "c", "b", f"w {st(pid=4242, sid=2, starts=1, frames=0)}", "age 5000", "c", "c"],
+                        out)
         self.assertEqual([" ".join(x.split()[:2]) for x in out], ["count -1", "count 0", "count -1"])
         self.assertEqual(out[1], "count 0 4242 0 1")
         # at a session's end the count uses video_sample's own final read (no second read of the file):
@@ -227,6 +232,58 @@ class VideoRows(unittest.TestCase):
                                 "t 102000", "s wireless end", "rm", "c"], out)
         self.assertEqual(out, ["count 0 4242 60 1"])
         self.assertIn("video_session transport=wireless sid=1", rows[-1][1])
+
+    def test_open_records_need_an_opportunity_for_frames(self):
+        """adv14c codex C2, Fable F1, F6: a record still open at the session's end says "played, no frame" only when
+        frames had time to come. The car's first frame followed a play by 0.11-0.27 s (cmu-20261123-f7c4); the
+        stock side gave the video focus 11.3 s after connect once, 0.35 s another time, so a play can come moments
+        before an end. A play-only open record counts when its last publication (the play: frames would publish
+        a newer one) is 5 s old or more at the end read; an ended record counts at once. Without the publisher
+        thread (pub=edges) only play and deinit publish: an open record's frames are unknown."""
+        old = state(500, {}, {}, {}, {}, pid=4242, sid=1, ended=1, starts=2, frames=900)
+        cases = [
+            # (what, record at the end, its last publication's age in ms, expected count)
+            ("a play just before the end: unknown", play_only(sid=2), 0, "count -1"),
+            ("a play 4.9 s before the end: unknown", play_only(sid=2), 4900, "count -1"),
+            ("a play 5 s before the end: played, no frame", play_only(sid=2), 5000, "count 0 4242 0 1"),
+            ("an ended play-only record: played, no frame", play_only(sid=2, ended=1), 0, "count 0 4242 0 1"),
+            ("an open record with frames: counted", state(500, {}, {}, {}, {}, sid=2, starts=1, frames=40), 0,
+             "count 0 4242 40 1"),
+            ("a publication in the wall clock's future: unknown", play_only(sid=2), -60000, "count -1"),
+            ("pub=edges, open, no frame published: unknown", play_only(sid=2, pub="edges"), 60000, "count -1"),
+            ("pub=edges, open, frames published at a later play: unknown",
+             state(500, {}, {}, {}, {}, pub="edges", sid=2, starts=2, frames=40), 60000, "count -1"),
+            ("pub=edges, ended (the deinit published every frame): played, no frame",
+             play_only(sid=2, pub="edges", ended=1), 0, "count 0 4242 0 1"),
+            ("pub=edges, ended with frames: counted",
+             state(500, {}, {}, {}, {}, pub="edges", sid=2, ended=1, starts=1, frames=40), 0, "count 0 4242 40 1"),
+        ]
+        for what, end, age, want in cases:
+            with self.subTest(what):
+                out = []
+                self.run_script([f"w {old}", "t 100000", "b", f"w {end}", f"age {age}", "t 120000", "c"], out)
+                self.assertEqual(len(out), 1, out)
+                self.assertEqual(out[0] if want != "count -1" else " ".join(out[0].split()[:2]), want)
+        # the same through the end sample's own read (main.c: the end sample, then the count)
+        out = []
+        self.run_script([f"w {old}", "t 100000", "b", "s wireless active", f"w {play_only(sid=2)}", "age 6000",
+                         "t 120000", "s wireless end", "c"], out)
+        self.assertEqual(out, ["count 0 4242 0 1"])
+
+    def test_minute_row_of_an_edges_record(self):
+        """adv14c Fable F1: with pub=edges an open record's frames reach the file only at the deinit, so its
+        seconds are not rated (they would read as seconds without a frame): state=edges. The ended record's
+        seconds are rated as usual."""
+        fin = {s: 30 for s in range(100, 160)}
+        live = state(160, fin, fin, {s: 100 for s in fin}, {s: 20 for s in fin}, pub="edges", sid=2, starts=1,
+                     frames=0)
+        ended = state(160, fin, fin, {s: 100 for s in fin}, {s: 20 for s in fin}, pub="edges", sid=2, ended=1,
+                      starts=1, frames=1800, out=1800)
+        rows = self.run_script(["t 100000", "s wireless active", f"w {live}", "t 161500", "s wireless minute",
+                                f"w {ended}", "t 162500", "s wireless end"])
+        self.assertEqual(rows[0], ["161500", "video transport=wireless state=edges"])
+        # the seconds skipped at the minute are rated from the ended record (100..160: 160 had no frame)
+        self.assertTrue(rows[1][1].startswith("video transport=wireless n=61 idle=0 lost=0 in=0/30/30/30 "), rows)
 
 
 if __name__ == "__main__":

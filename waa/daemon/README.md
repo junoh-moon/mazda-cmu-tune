@@ -265,7 +265,7 @@ the same time would get the same faster repair. Tests: `tests/daemon/test_tune.p
 
 `vwin.c` logs one row per offered wireless session and decides the next CMU start's `video-window`
 (`waa/aacfix/README.md` "Video window"):
-`vwin state=<window=n|stock|mismatch|error|-> file=<n|stock|-> frames=<n|-> starts=<n|-> connected_ms=<n> next=<n|stock|-> why=<reason|-> misses=<n> [video_pid=<n>] [owner_stop=1]`.
+`vwin state=<window=n|stock|mismatch|error|-> file=<n|stock|-> frames=<n|-> starts=<n|-> connected_ms=<n> next=<n|stock|-> why=<reason|-> misses=<n> [video_pid=<n>] [excused=<finish reason>]`.
 `frames` and `starts` are this session's video frames and stock player plays (`video.c`
 `video_session_count`: the preload's video record at CONNECTED against the one at the end; unknown (`-`)
 when the record never changed from CONNECTED to the end (an earlier session's record left as it was, no state
@@ -281,11 +281,16 @@ are known:
 - no play in such a session: not judged. On the car (cmu-20261123-f7c4, v1.6.3) the player was made and
   played only at the HMI's video focus, 11.3 s after AA_CONNECTED, and its pipeline reached PLAYING 0.27 s
   after the play (the first frame); a drive on the stock screen has no play at all;
-- the stock player was played and no frame came in a shorter CONNECTED session not ended by the owner's stop
-  (`stop-marker`, `sigterm`): a miss (a phone that drops the session at the video setup answer); two in one
+- the stock player was played and no frame came in a shorter CONNECTED session whose end was not excused: a miss (a phone that drops the session at the video setup answer); two in one
   daemon life (one CMU start) write `stock` with `why=vwin-short-no-video`. A short session without a play (a
-  handshake retry, an early Wi-Fi drop, a session that ended before the stock side first played) or one the
-  owner stopped counts nothing. The count is kept in memory only, never in the file (a window that breaks
+  handshake retry, an early Wi-Fi drop, a session that ended before the stock side first played) or an excused
+  end counts nothing. Excused (`vwin_excused`, the row's `excused=`): the owner's stop (`stop-marker`,
+  `sigterm`), a USB takeover (`usb-aa-attach`, `wired-session`, `connect-mode-mtp`), and the daemon's or the
+  service's own shutdowns (`quiesce`, `control`, `service-stop`, `drain-stalled`, `fifo-loss`, `shim-restarted`,
+  `shim-identity-changed`, `shim-state-unavailable`, `bds-restarted`, `low-memory`, `hold-overflow`,
+  `bca-owner-changed`, `hmi-disconnect`, `ap-lost`). Judged: the phone's or the link's ends (`disconnected`,
+  `session-stopped`, `start-timeout`, `start-error`, `pty-drop`, `link-closed`, `phone-status`, `phone-silent`,
+  `wpp-error`). The count is kept in memory only, never in the file (a window that breaks
   video fails every session of a start; short sessions days apart never add up); a `misses=` line an earlier
   build left in `video-window` is ignored.
 The running start never changes; the daemon never creates the file. Gate: `make -C waa test-vwin`.

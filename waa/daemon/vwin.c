@@ -14,13 +14,14 @@
  *     stop (a phone that drops the session at the video setup answer would look like this) counts a miss; two
  *     in one daemon life (one CMU start) -> stock, why=vwin-short-no-video. A short session without a play (a
  *     handshake retry, an early Wi-Fi drop, a session that ended before the stock side first played) or one the
- *     owner stopped (a garage move) counts nothing; every session CONNECTED for VWIN_JUDGE_MS or longer clears
+ *     owner stopped (a garage move), a USB takeover or the daemon's or the service's own shutdown ended (vwin_excused)
+ *     counts nothing; every session CONNECTED for VWIN_JUDGE_MS or longer clears
  *     the count, whatever it showed. The count is kept in memory only: a window that breaks video fails every
  *     session of a start, and ordinary short sessions days apart never add up (adv14b2 O1, hy4 F6).
  * "stock" is lifted only by the installer (INSTALL; TURN ON as for stream-mode).
  * Row: vwin state=<window=n|stock|mismatch|error|-> file=<n|stock|-> frames=<n|-> starts=<n|-> connected_ms=<n>
  *      next=<n|stock|-> why=<reason|-> misses=<n> [video_pid=<n>: a record of another aap_service, unjudged]
- *      [owner_stop=1] */
+ *      [excused=<finish reason>] */
 #define _GNU_SOURCE
 #include "daemon.h"
 #include "vwin.h"
@@ -43,7 +44,7 @@ void vwin_decide(const struct vwin_in *in, struct vwin_out *out)
     if (long_session || in->frames > 0) out->misses = 0;
     if (in->frames != 0 || in->starts <= 0) return; /* unknown, video seen, or never played: not the window's */
     if (long_session) out->why = "vwin-no-video";
-    else if (in->owner_stop) return;
+    else if (in->excused) return;
     else if (++out->misses >= 2) out->why = "vwin-short-no-video";
     else return;
     snprintf(out->next, sizeof out->next, "stock");
@@ -88,8 +89,21 @@ static int write_mode(const char *mode, const char *why)
 
 static unsigned g_misses; /* short played sessions without a frame in this daemon life (vwin_decide) */
 
-/* video: this session's video count (main.c finish, video.c), NULL unknown; owner_stop: the owner ended it */
-void vwin_session_end(int connected, long long connected_ms, const struct video_count *video, int owner_stop)
+int vwin_excused(const char *reason)
+{
+    static const char *const excused[] = {
+        "stop-marker", "sigterm",                                /* the owner's stop */
+        "usb-aa-attach", "wired-session", "connect-mode-mtp",   /* a USB takeover (the shim's end names) */
+        "quiesce", "control", "service-stop", "drain-stalled", "fifo-loss", "shim-restarted", /* the daemon's */
+        "shim-identity-changed", "shim-state-unavailable", "bds-restarted", "low-memory", /* or the service's */
+        "hold-overflow", "bca-owner-changed", "hmi-disconnect", "ap-lost"};                /* own shutdowns */
+    for (unsigned i = 0; i < sizeof excused / sizeof *excused; i++)
+        if (!strcmp(reason, excused[i])) return 1;
+    return 0;
+}
+
+/* video: this session's video count (main.c finish, video.c), NULL unknown; reason: main.c's finish reason */
+void vwin_session_end(int connected, long long connected_ms, const struct video_count *video, const char *reason)
 {
     struct vwin_in in;
     struct vwin_out out;
@@ -114,7 +128,7 @@ void vwin_session_end(int connected, long long connected_ms, const struct video_
         snprintf(other, sizeof other, " video_pid=%lld", video->pid);
     else if (video)
         in.frames = video->frames, in.starts = video->starts;
-    in.owner_stop = owner_stop;
+    in.excused = vwin_excused(reason);
     vwin_decide(&in, &out);
     g_misses = out.misses;
     int changed = have && strcmp(out.next, in.file);
@@ -122,7 +136,7 @@ void vwin_session_end(int connected, long long connected_ms, const struct video_
     char seen[24] = "-", plays[24] = "-";
     if (in.frames >= 0) snprintf(seen, sizeof seen, "%lld", in.frames);
     if (in.starts >= 0) snprintf(plays, sizeof plays, "%lld", in.starts);
-    note("vwin state=%s file=%s frames=%s starts=%s connected_ms=%lld next=%s why=%s misses=%u%s%s%s", in.state,
+    note("vwin state=%s file=%s frames=%s starts=%s connected_ms=%lld next=%s why=%s misses=%u%s%s%s%s", in.state,
          in.file, seen, plays, in.connected_ms, have ? out.next : "-", out.why, out.misses, other,
-         owner_stop ? " owner_stop=1" : "", changed && !wrote ? " write=failed" : "");
+         in.excused ? " excused=" : "", in.excused ? reason : "", changed && !wrote ? " write=failed" : "");
 }

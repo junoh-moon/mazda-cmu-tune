@@ -46,10 +46,10 @@ static void r13(struct vwin_in *in) { in->frames = 0; in->starts = 0; }
 static void r14(struct vwin_in *in) { in->frames = 0; in->starts = 0; in->misses = 1; }
 static void r15(struct vwin_in *in) { in->frames = 0; in->starts = -1; }
 /* a black screen the owner ends: still the window's failure */
-static void r16(struct vwin_in *in) { in->frames = 0; in->owner_stop = 1; }
+static void r16(struct vwin_in *in) { in->frames = 0; in->excused = 1; }
 /* short sessions the owner ends (a garage move, the engine off): no miss, the count stays */
-static void r17(struct vwin_in *in) { in->frames = 0; in->connected_ms = 8000; in->owner_stop = 1; in->misses = 1; }
-static void r18(struct vwin_in *in) { in->frames = 0; in->starts = 0; in->connected_ms = 8000; in->owner_stop = 1; }
+static void r17(struct vwin_in *in) { in->frames = 0; in->connected_ms = 8000; in->excused = 1; in->misses = 1; }
+static void r18(struct vwin_in *in) { in->frames = 0; in->starts = 0; in->connected_ms = 8000; in->excused = 1; }
 /* a short session without a play (a handshake retry, an early Wi-Fi drop, a session that ended before the
  * stock side first played: 11.3 s after AA_CONNECTED on the car): the window was not tested */
 static void r19(struct vwin_in *in) { in->frames = 0; in->starts = 0; in->connected_ms = 2500; }
@@ -57,7 +57,7 @@ static void r20(struct vwin_in *in) { in->frames = 0; in->starts = 0; in->connec
 static void r21(struct vwin_in *in) { in->frames = 0; in->starts = -1; in->connected_ms = 2500; in->misses = 1; }
 /* every session of 15 s or more clears the count, whatever it showed */
 static void r22(struct vwin_in *in) { in->frames = -1; in->starts = -1; in->misses = 1; }
-static void r23(struct vwin_in *in) { in->frames = 0; in->starts = 0; in->owner_stop = 1; in->misses = 1; }
+static void r23(struct vwin_in *in) { in->frames = 0; in->starts = 0; in->excused = 1; in->misses = 1; }
 /* frames unknown in a short session: nothing judged, the count stays */
 static void r24(struct vwin_in *in) { in->frames = -1; in->starts = -1; in->connected_ms = 2500; in->misses = 1; }
 /* a short session with frames clears it */
@@ -81,7 +81,7 @@ static void table(void)
         {"a long session the video never started in (stock screen): not judged", r13, "8", "-", 0},
         {"... and it clears an earlier miss", r14, "8", "-", 0},
         {"plays unknown: a long session is not judged", r15, "8", "-", 0},
-        {"video started, no frame, the owner stopped: stock next", r16, "stock", "vwin-no-video", 0},
+        {"video started, no frame, an excused end (the owner stopped): stock next", r16, "stock", "vwin-no-video", 0},
         {"a short session the owner stopped: no miss", r17, "8", "-", 1},
         {"a short session without video the owner stopped: no miss", r18, "8", "-", 0},
         {"a short session the phone ended before any play: no miss", r19, "8", "-", 0},
@@ -139,7 +139,7 @@ static const char *mode_text(void)
 static void end(long long connected_ms, long long pid, long long frames, long long starts, int owner_stop)
 {
     struct video_count v = {pid, frames, starts};
-    vwin_session_end(1, connected_ms, frames < 0 ? NULL : &v, owner_stop);
+    vwin_session_end(1, connected_ms, frames < 0 ? NULL : &v, owner_stop ? "stop-marker" : "disconnected");
 }
 static void files(void)
 {
@@ -192,6 +192,7 @@ static void files(void)
     CHECK(!strcmp(mode_text(), "8\nmisses=1\n"), "rewritten for a miss: %s", mode_text());
     end(4000, 7, 0, 1, 0);
     CHECK(!strcmp(mode_text(), "stock\nwhy=vwin-short-no-video\n"), "not lowered: %s", mode_text());
+    put(mode, "8\n");
     end(20000, 7, 0, 0, 0); /* clears the count for the rows below */
     /* never created */
     unlink(mode);
@@ -212,6 +213,31 @@ static void files(void)
     printf("ok the files: rows, the record's process, misses in memory, an old misses= line, lowering, never created, unsafe file untouched\n");
 }
 
+/* main.c finish reasons (README "Video window"): the ends that say nothing about the window are excused;
+ * the phone's or the link's ends are judged */
+static void reasons(void)
+{
+    static const char *const excused[] = {"stop-marker", "sigterm", "usb-aa-attach", "wired-session",
+        "connect-mode-mtp", "quiesce", "control", "service-stop", "drain-stalled", "fifo-loss", "shim-restarted",
+        "shim-identity-changed", "shim-state-unavailable", "bds-restarted", "low-memory", "hold-overflow",
+        "bca-owner-changed", "hmi-disconnect", "ap-lost"};
+    static const char *const judged[] = {"disconnected", "session-stopped", "start-timeout", "start-error",
+        "pty-drop", "link-closed", "phone-status", "phone-silent", "wpp-error", "probe"};
+    for (unsigned i = 0; i < sizeof excused / sizeof *excused; i++)
+        CHECK(vwin_excused(excused[i]), "%s judged", excused[i]);
+    for (unsigned i = 0; i < sizeof judged / sizeof *judged; i++)
+        CHECK(!vwin_excused(judged[i]), "%s excused", judged[i]);
+    /* two short played sessions without a frame that a USB attach ended: the window stays (adv14b2 codex V2) */
+    put(getenv("WAA_VIDEO_WINDOW"), "8\n");
+    struct video_count v = {7, 0, 1};
+    vwin_session_end(1, 4000, &v, "usb-aa-attach");
+    vwin_session_end(1, 4000, &v, "wired-session");
+    CHECK(last_row("next=8 why=- misses=0 excused=wired-session") && !strcmp(mode_text(), "8\n"),
+          "a USB takeover counted: %s", mode_text());
+    printf("ok the finish reasons: %u excused, %u judged; a USB takeover counts nothing\n",
+           (unsigned)(sizeof excused / sizeof *excused), (unsigned)(sizeof judged / sizeof *judged));
+}
+
 /* The preload's real records through video.c (test_vwin.py writes rec-begin and rec-end into WAA_AAC_DIR):
  * the record at CONNECTED, then the one at the end of a 20 s session the phone ended */
 static void real_record(void)
@@ -228,7 +254,7 @@ static void real_record(void)
     struct video_count v;
     int known = !video_session_count(&v);
     put(getenv("WAA_VIDEO_WINDOW"), "8\n");
-    vwin_session_end(1, 20000, known ? &v : NULL, 0);
+    vwin_session_end(1, 20000, known ? &v : NULL, "disconnected");
     CHECK(last_row("frames=0 starts=1 connected_ms=20000 next=stock why=vwin-no-video"), "played, no frame: not lowered");
     CHECK(!strcmp(mode_text(), "stock\nwhy=vwin-no-video\n"), "file: %s", mode_text());
     printf("ok a real play-only record of the preload: a 20 s session with a play and no frame lowers the window\n");
@@ -241,6 +267,7 @@ int main(void)
     if (storage_open(&r)) { printf("FAIL storage_open\n"); return 1; }
     table();
     files();
+    reasons();
     real_record();
     if (fails) return 1;
     printf("VWIN PASS\n");

@@ -409,7 +409,7 @@ static void finish(const char *reason, int failed)
         struct video_count v;
         int known = d.connected_at && !video_session_count(&v);
         vwin_session_end(d.connected_at != 0, d.connected_at ? (long long)(wpp_now_ms() - d.connected_at) : 0,
-                         known ? &v : NULL, !strcmp(reason, "stop-marker") || !strcmp(reason, "sigterm"));
+                         known ? &v : NULL, reason);
     }
     if (charged) {
         d.record.failures++;

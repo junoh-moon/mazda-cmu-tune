@@ -12,10 +12,13 @@ struct vwin_in {
     long long connected_ms; /* how long it stayed CONNECTED */
     long long frames;    /* video frames the stock player got in this session; -1 unknown */
     long long starts;    /* stock player plays (the HMI gave AA the video focus) in this session; -1 unknown */
-    int owner_stop;      /* the session ended by the owner's stop (stop-marker, sigterm) */
+    int excused;         /* the session's end says nothing about the window (vwin_excused) */
 };
 struct vwin_out { const char *why; char next[8]; unsigned misses; };
 void vwin_decide(const struct vwin_in *in, struct vwin_out *out);
 /* video: this session's count (video.c video_session_count), NULL when unknown */
-void vwin_session_end(int connected, long long connected_ms, const struct video_count *video, int owner_stop);
+void vwin_session_end(int connected, long long connected_ms, const struct video_count *video, const char *reason);
+/* 1 for a main.c finish reason that says nothing about the window: the owner's stop, a USB takeover, the daemon's
+   or the service's own shutdown */
+int vwin_excused(const char *reason);
 #endif

@@ -25,5 +25,5 @@ for fields in (10, 9):
         (root / "aac/rec-end").write_text(play_only(pid=7, sid=2, fields=fields) + "\n")
         r = subprocess.run([sys.argv[1]], env=env, capture_output=True, text=True, timeout=60)
         print(f"[record layout: burst entries of {6 if fields == 10 else 5} fields]\n" + r.stdout + r.stderr, end="")
-        ok = ok and r.returncode == 0 and "VWIN PASS" in r.stdout and "real play-only" in r.stdout
+        ok = ok and r.returncode == 0 and "VWIN PASS" in r.stdout and "real play-only" in r.stdout and "finish reasons" in r.stdout
 sys.exit(0 if ok else 1)

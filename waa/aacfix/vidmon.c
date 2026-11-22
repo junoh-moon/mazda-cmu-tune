@@ -28,6 +28,7 @@
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <pthread.h>
 #include <sched.h>
 #include <signal.h>
@@ -40,6 +41,7 @@
 #include <sys/syscall.h>
 #include <time.h>
 #include <unistd.h>
+#define PUB_STACK ((size_t)(64 * 1024 > PTHREAD_STACK_MIN ? 64 * 1024 : PTHREAD_STACK_MIN))
 
 #define EXPORT __attribute__((visibility("default")))
 #define VD_LIB "libaap_vdplayer.so"
@@ -302,7 +304,9 @@ static void start_publisher(void) /* once, at a hook's first request (after any 
     struct sched_param sp = {0};
     if (pthread_attr_init(&a)) return;
     pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
-    pthread_attr_setstacksize(&a, 64 * 1024);
+    /* 64 KiB on the car (ARM glibc 2.11.1: PTHREAD_STACK_MIN is 16 KiB). A host whose minimum is larger
+     * (arm64: 128 KiB) would refuse 64 KiB and silently give the default 8 MiB: ask for its minimum. */
+    pthread_attr_setstacksize(&a, PUB_STACK);
     sigfillset(&all);
     pthread_sigmask(SIG_SETMASK, &all, &old); /* inherited by the new thread */
     /* SCHED_OTHER, not the scheduling of the thread that asks first (aap_service gives some of its threads real-time

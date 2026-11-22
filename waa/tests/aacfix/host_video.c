@@ -9,6 +9,7 @@
  * Prints "ok ..." per check and "VIDEO PASS". */
 #define _GNU_SOURCE
 #include <fcntl.h>
+#include <limits.h>
 #include <pthread.h>
 #include <sched.h>
 #include <stdint.h>
@@ -291,7 +292,9 @@ static void stack_margin(void)
 {
     CHECK(pub_policy == SCHED_OTHER, "the publisher runs with policy %d, the creating thread's (SCHED_BATCH %d), not "
           "SCHED_OTHER", pub_policy, SCHED_BATCH);
-    CHECK(pub_lo && pub_size == 65536, "the publisher's stack: %p, %zu bytes", (void *)pub_lo, pub_size);
+    /* what vidmon.c asks for: 64 KiB, or the host's minimum where that is larger (arm64: 128 KiB) */
+    size_t want = 65536 > PTHREAD_STACK_MIN ? 65536 : (size_t)PTHREAD_STACK_MIN;
+    CHECK(pub_lo && pub_size == want, "the publisher's stack: %p, %zu bytes (asked %zu)", (void *)pub_lo, pub_size, want);
     size_t hw = stack_high_water();
     CHECK(hw <= 16384, "the publisher used %zu of its %zu stack bytes (more than 16 KiB)", hw, pub_size);
     printf("ok the publisher runs SCHED_OTHER although made by a SCHED_BATCH thread; it used at most %zu of its %zu "

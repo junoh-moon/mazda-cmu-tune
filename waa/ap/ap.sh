@@ -612,6 +612,10 @@ refused=${WAA_STATE:-/data_persist/waa}/ap-tuned-refused
 # mark goes to flash before a tuned start and is removed once the AP is ready: a start that finds it
 # left behind uses the plain file, the configuration the car has run.
 tried=${WAA_STATE:-/data_persist/waa}/ap-tuned-try
+# What the choice saw, for the start row (a SAVE LOGS shows why a start is plain).
+had_mark=0; had_refused=0
+[ ! -e "$tried" ] || [ -d "$tried" ] || had_mark=1
+[ ! -f "$refused" ] || had_refused=1
 if [ -f "$refused" ]; then profile=plain; reason=remembered
 elif [ -e "$tried" ] && [ ! -d "$tried" ]; then profile=plain; reason=tuned-unfinished
 else profile=tuned; reason=first-choice; fi
@@ -632,7 +636,7 @@ radio_memory
 cat "$sys/address" > "$s/station.mac" || die 'cannot record the station MAC'
 touch "$s/address.owned" && ip addr add "$ap_ip/24" dev wlan0 || die 'cannot assign AP IPv4'
 add_rules || exit 1
-log "starting radio at uptime $(uptime_s)"
+log "starting radio at uptime $(uptime_s) tuned_mark=$had_mark refused=$had_refused"
 diag=start_evidence
 # printf, not ":": a failed redirection of a special built-in would end this shell
 if [ "$profile" = tuned ] && ! { printf '' > "$tried" && made_try=yes && sync; } 2>/dev/null; then

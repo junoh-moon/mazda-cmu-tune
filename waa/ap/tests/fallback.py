@@ -26,6 +26,14 @@ def config_rows(text):
     return [row for row in rows_of(text) if row.startswith("hostapd_config ")]
 
 
+def start_row(rows):
+    """The once-per-start row; it says whether the try mark and the refusal record exist
+    when the start chose its file, so a SAVE LOGS shows why a start is plain."""
+    starts = [r for r in rows_of(rows) if r.startswith("starting radio at uptime ")]
+    assert len(starts) == 1, rows
+    return starts[0]
+
+
 def stopped_start(d, env):
     """One "up" that a stop request ends by itself (the hook in place creates the stop file);
     returns its rows. The worker exits 0 after an orderly cleanup."""
@@ -68,6 +76,7 @@ with tempfile.TemporaryDirectory(prefix="waa-ap-fallback-") as tmp:
     # A unit that takes the tuned lines: one row, tuned in force, nothing remembered.
     rows, config = session(d, env)
     assert config_rows(rows) == ["hostapd_config profile=tuned reason=first-choice"], rows
+    assert start_row(rows).endswith(" tuned_mark=0 refused=0"), rows
     assert config.splitlines()[-3:] == tuned_lines, config
     assert (d / "hostapd-configs").read_text() == "tuned\n"
     assert not (d / MARK).exists() and not (d / TRY).exists()
@@ -112,6 +121,7 @@ with tempfile.TemporaryDirectory(prefix="waa-ap-fallback-") as tmp:
     assert (d / "hostapd-configs").read_text() == "plain\n"
     assert config == plain, config
     assert config_rows(rows) == ["hostapd_config profile=plain reason=remembered"], rows
+    assert start_row(rows).endswith(" tuned_mark=0 refused=1"), rows
 
     # hostapd runs with the tuned lines but never reports ENABLED: after the
     # readiness rounds the tuned hostapd is stopped and plain starts.
@@ -139,6 +149,7 @@ with tempfile.TemporaryDirectory(prefix="waa-ap-fallback-") as tmp:
     rows, config = session(d, env)
     assert (d / "hostapd-configs").read_text() == "plain\n"
     assert config_rows(rows) == ["hostapd_config profile=plain reason=tuned-unfinished"], rows
+    assert start_row(rows).endswith(" tuned_mark=1 refused=0"), rows
     (d / TRY).unlink()
 
     # Remembered plain that fails too: no second fallback, the old failure path.

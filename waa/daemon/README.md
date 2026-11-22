@@ -253,3 +253,15 @@ station); the other TCP on the unit is loopback between local processes, which l
 are unix sockets. A USB network link (eth1, CarPlay's USB NCM) present at
 the same time would get the same faster repair. Tests: `tests/daemon/test_tune.py` (fake `/proc` root through
 `WAA_PROC`, the note through `WAA_VAR_RUN`).
+
+## Video window
+
+`vwin.c` logs one row per offered wireless session and decides the next CMU start's `video-window`
+(`waa/aacfix/README.md` "Video window"):
+`vwin state=<window=n|stock|mismatch|error|-> file=<n|stock|-> frames=<n|-> connected_ms=<n> next=<n|stock|-> why=<reason|-> misses=<n>`.
+Judged only when the preload patched this start, the file still asks for a window, the session reached CONNECTED
+and its video frame count is known: no frame in a session CONNECTED for 15 s or more writes `stock` with
+`why=vwin-no-video`; two shorter CONNECTED sessions in a row without a frame write `stock` with
+`why=vwin-short-no-video`; a frame clears the count. The running start never changes; the daemon never creates the
+file. The frame count is the last argument of the call in `main.c` (`finish`): -1 (unknown, never judged) until it
+is connected to vidmon's per-session `frames=`. Gate: `make -C waa test-vwin`.

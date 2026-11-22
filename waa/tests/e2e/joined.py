@@ -165,6 +165,18 @@ class Trial(chain.Run):
     def stock(self, args, pin_failed=False):
         create_pki(self.rig.tmp, gateprofile.attributes_xml(args.stock))
         binds = [(self.rig.tmp / "fixture.xml", "/etc/aap_system_attributes_UCP.xml")]
+        if getattr(self, "stream", False):  # stream mode aac: the installer's derivation of the live file
+            sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+            from stream_derive import derive
+            d = self.rig.dp / "mx5-aa-dr/waa"
+            d.mkdir(parents=True, exist_ok=True)
+            d.chmod(0o700)
+            fx = self.rig.tmp / "fixture.xml"  # ElementTree writes no final newline; the car's /etc file has one
+            if not fx.read_bytes().endswith(b"\n"):
+                fx.write_bytes(fx.read_bytes() + b"\n")
+            derive(fx, "aac", d / "aap-ucp.aac.xml")
+            (d / "stream-mode").write_text("aac\n")
+            (d / "stream-mode").chmod(0o600)
         if pin_failed:
             altered = self.rig.root / "libaap_interface.so"
             altered.write_bytes((args.stock / "usr/lib/libaap_interface.so").read_bytes() + b"\0")
@@ -675,7 +687,13 @@ def activation(r, phone, mark, dm, connected, attempt_ms):
 
 def exercise(r, args, product, scenario):
     cold = scenario == "E3"
+    r.stream = scenario == "E2-aac"
+    if r.stream:
+        scenario = "E2"
     r.setup(args, product, cold or r.fault == "early-offer")
+    if r.stream:  # the daemon's stream-mode file and the adapter's counters (none: no AAC is played here)
+        r.env["WAA_STREAM_MODE"] = str(r.rig.dp / "mx5-aa-dr/waa/stream-mode")
+        r.env["WAA_AAC_DIR"] = str(r.rig.tmp / "waa-aac")
     if not cold:
         r.stock(args, scenario == "E5a")
     r.start_daemon()
@@ -734,6 +752,14 @@ def exercise(r, args, product, scenario):
         second = Actor(r)
         second.session()
         require(second.arm_gen == actor.arm_gen, "BLM generation changed between E2 sessions")
+        if r.stream:
+            st = r.state()
+            require((st.get("xml"), st.get("stream"), st.get("xml_why")) == ("derived", "aac", "ok"),
+                    f"stream mode not applied: {st}")
+            row = r.logged(r"^\d+ stream mode=aac xml=derived media=none aac_frames=0 aac_err=0 aac_starts=0 "
+                           r"playing=0 next=aac why=- misses=0$", actor.dm)
+            require((r.rig.dp / "mx5-aa-dr/waa/stream-mode").read_text() == "aac\n", "stream-mode changed")
+            print(f"STREAM E2-aac: shim xml=derived stream=aac; daemon row: {row[0].split(' ', 1)[1]}", flush=True)
     if scenario == "E3":
         require(actor.link.received == [9, 1, 3], "unexpected held-link frame sequence")
         require(r.logs_only().count("hold_write_ms=") == 1 and "offer_after_hold_ms=" in r.logs_only(),
@@ -845,7 +871,7 @@ def main():
         parser.add_argument("--" + name, required=True, type=Path)
     for name in ("qemu", "proot", "cross"):
         parser.add_argument("--" + name, required=True)
-    scenarios = ["E1", "E2", "E3", "E4", "E5a", "E5b", "E5c", "E6-armed", "E6", "E7-late-hf", "E7-no-hf",
+    scenarios = ["E1", "E2", "E2-aac", "E3", "E4", "E5a", "E5b", "E5c", "E6-armed", "E6", "E7-late-hf", "E7-no-hf",
                  "E8-late-video", "E8-slow-bca", "E9-daemon-pause", "E10-hf-withdrawn", "E10-hf-recovers"]
     parser.add_argument("--scenarios", nargs="+", choices=scenarios, default=scenarios)
     parser.add_argument("--output", type=Path)

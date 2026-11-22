@@ -55,6 +55,7 @@ ask_two() {   # left returns 0 (safe), right returns 1
     ST_KEEP=no; ! no_screen "$1" || return 0
     dismiss; answer=0; shown=$(uptime_s)
     "$DIALOG" --confirm --title="$TITLE" --text="$1" --ok-label="$2" --cancel-label="$3" >/dev/null 2>&1 || answer=$?
+    answered=$(uptime_s)
     screen_row "$1" "$2" "$3"
     screen_ok
     return "$answer"
@@ -64,16 +65,20 @@ ask_three() { # 0 / 1 / 2 left to right; only navigates or leads to a two-button
     dismiss; answer=0; shown=$(uptime_s)
     "$DIALOG" --3-button-dialog --title="$TITLE" --text="$1" --ok-label="$2" --cancel-label="$3" \
         --button3-label="$4" >/dev/null 2>&1 || answer=$?
+    answered=$(uptime_s)
     screen_row "$1" "$2" "$3" "$4"
     screen_ok
     return "$answer"
 }
 # One touch-log row per dialog (the presses were inferred from times before): its first text line,
 # the uptime it was shown and answered, the button pressed (none(<code>) without a usable answer).
+# shown and answered are read right before the dialog and right after it returned, once: the row
+# and screen_ok use the same two values (a slow append to the USB log in between is not time on
+# screen: adv14 D01).
 screen_row() {
     sr_l=${1%%\\n*}; sr_b="none($answer)"
     case "$answer" in 0) sr_b=$2;; 1) sr_b=${3:-$sr_b};; 2) sr_b=${4:-$sr_b};; esac
-    log_line "screen: $sr_l | shown=$shown answered=$(uptime_s) button=$sr_b"
+    log_line "screen: $sr_l | shown=$shown answered=$answered button=$sr_b"
 }
 note() { ask_two "$1" CLOSE OK || :; }   # either button just closes
 
@@ -85,7 +90,7 @@ screen_ok() {
     [ "$confirmed" = no ] || return 0
     case "$answer" in
         1|2) ;;
-        0) [ $(( $(uptime_s) - ${shown:-0} )) -ge 2 ] || return 0;;
+        0) [ $(( ${answered:-0} - ${shown:-0} )) -ge 2 ] || return 0;;
         *) return 0;;
     esac
     confirmed=yes
@@ -299,8 +304,10 @@ archive_rollbacks() {
        [ -n "$ar_new" ] && [ "$(echo "$ar_new" | wc -l)" = 1 ]; then
         ar_ok=yes; for r in "$BASE"/logs/rollback-*.txt; do cmp -s "$r" "$ar_new/${r##*/}" || ar_ok=no; done
         if [ "$ar_ok" = yes ]; then
-            mkdir -p "$BASE/logs/seen" 2>/dev/null && mv "$BASE"/logs/rollback-*.txt "$BASE/logs/seen/" 2>/dev/null
-            return 0
+            # archived only when the move worked (adv14 D05); otherwise the notice comes again
+            if mkdir -p "$BASE/logs/seen" 2>/dev/null && mv "$BASE"/logs/rollback-*.txt "$BASE/logs/seen/" 2>/dev/null; then return 0; fi
+            log_line 'rollback: saved to the USB, but not moved aside on the car; they stay'
+            return 1
         fi
     fi
     log_line 'rollback: records not saved to the USB; they stay on the car'
@@ -319,7 +326,10 @@ aa_state() { sh "$HERE/aatouch.sh" status 2>/dev/null | sed -n 's/^aatouch: //p'
 dt_state() { sh "$HERE/drivetouch.sh" status 2>/dev/null | sed -n 's/^drivetouch: //p'; }
 aa_on_stick() { [ -f "$USB/third_party/oem-aa-mod/libpatch-blmjciaapa.so" ]; }
 dt_on_stick() { [ -f "$USB/third_party/touchtune/install-patches.sh" ]; }
-row() { printf '%-12s %-18s %s\n' "$1" "$2" "$3"; }
+# 12 + 1 + 15 + 1 + a word of up to 7 letters = 36 (the screen's width): every text a row can carry
+# is at most 15 characters with versions of up to 6 (1.0.14), and every action word at most 7
+# (tests/touch_fixture_test.sh generates them all; adv14 D1: CHECK took a row to 37)
+row() { printf '%-12s %-15s %s\n' "$1" "$2" "$3"; }
 
 # Sets CT_DO, DR_DO (add | update | repair | register | none | block), AT_DO, DT_DO (add | none |
 # check), ROWS (the first-screen table), TODO (how many parts change) and BLOCK (why INSTALL
@@ -328,28 +338,29 @@ plan() {
     force=${1:-}; BLOCK=
     p1=$(state 'phase1    :'); uv=$(head -n 1 "$HERE/version.txt")
     iv=$(head -n 1 "$BASE/installed-version" 2>/dev/null)
-    if [ "$p1" = off ]; then CT_DO=add; ct="not installed > $uv"
-    elif [ -n "$iv" ] && ver_lt "$uv" "$iv"; then CT_DO=none; ct="$iv (USB older)"
+    if [ "$p1" = off ]; then CT_DO=add; ct='not installed'
+    elif [ -n "$iv" ] && ver_lt "$uv" "$iv"; then CT_DO=none; ct="$iv (newer)"
     elif [ -n "$force" ]; then CT_DO=update; ct="$iv again"
     elif [ -z "$iv" ] || ver_lt "$iv" "$uv"; then CT_DO=update; ct="${iv:-old} > $uv"
     else CT_DO=none; ct=$iv; fi
     u=$(usb_version); dr_health
     case "$DRH" in
         absent)
-            if mx5dr_present; then DR_DO=add; dr="not installed > $u"; else DR_DO=none; dr='not on this USB'; fi;;
+            if mx5dr_present; then DR_DO=add; dr='not installed'; else DR_DO=none; dr='not on this USB'; fi;;
         interrupted)   # a first install cut off: nothing installed has records to keep
-            if mx5dr_present; then DR_DO=repair; dr="interrupted > $u"; else DR_DO=none; dr='interrupted, not on USB'; fi;;
+            if mx5dr_present; then DR_DO=repair; dr="failed > $u"; else DR_DO=none; dr='failed, no copy'; fi;;
         unknown)   # a stop cannot be ruled out: only REINSTALL, which saves its logs before arming it
-            DR_DO=block; dr="$(car_version) not running"
+            DR_DO=block; dr="$(car_version) stopped"
             if mx5dr_present && ! usb_older; then
                 BLOCK="AA DR is not running normally\n($DRH_WHY). Use MORE, TOOLS,\nREINSTALL (it saves AA DR logs first)."
                 [ -z "$force" ] || { DR_DO=repair; dr="$(car_version) again"; BLOCK=; }
             else BLOCK="AA DR is not running normally\n($DRH_WHY), and this USB has no\nAA DR $(car_version) or newer to repair it."; fi;;
         *)   # match, mismatch: replaced by a newer copy, or registered again
             case "$DRH" in mismatch) DR_DO=register; dr="$(car_version) off";; *) DR_DO=none; dr=$(car_version);; esac
-            if ! mx5dr_present; then dr="$dr (not on USB)"
+            # (a registration needs no copy on the stick: its row keeps "off" only)
+            if ! mx5dr_present; then [ "$DR_DO" = register ] || dr="$dr, no copy"
             elif usb_newer; then DR_DO=update; dr="$(car_version) > $u"
-            elif usb_older; then dr="$dr (USB older)"
+            elif usb_older; then [ "$DR_DO" = register ] || dr="$dr (newer)"
             elif [ -n "$force" ]; then DR_DO=repair; dr="$(car_version) again"
             fi;;
     esac
@@ -357,7 +368,7 @@ plan() {
     case "$s" in
         on) AT_DO=none; at=installed;;
         old\ *)   # an earlier oem-aa-mod release: its libraries are replaced (UPDATE), nothing else
-            if aa_on_stick; then AT_DO=update; at="${s#old } > $(sed -n '1s/^oem-aa-mod \([0-9][0-9.]*\).*/\1/p' "$USB/third_party/oem-aa-mod/SOURCE.txt" 2>/dev/null)"
+            if aa_on_stick; then AT_DO=update; av=$(sed -n '1s/^oem-aa-mod \([0-9][0-9.]*\).*/\1/p' "$USB/third_party/oem-aa-mod/SOURCE.txt" 2>/dev/null); at="${s#old } > $av"
             else AT_DO=none; at=installed; fi;;
         off) if ! aa_on_stick; then AT_DO=none; at='not on this USB'
              elif [ "$p1" = on ] && [ -n "$iv" ] && ver_lt "$uv" "$iv"; then
@@ -366,12 +377,12 @@ plan() {
              elif sh "$HERE/aatouch.sh" check > "$OUT" 2>&1 && grep -q '^AA touch can be added' "$OUT"; then
                  AT_DO=add; at='not installed'
              else AT_DO=check; at='cannot be added'; log_block 'aatouch check (plan)' "$OUT"; fi;;
-        *) AT_DO=check; at='partly installed';;
+        *) AT_DO=check; at='half installed';;
     esac
     case "$(dt_state)" in
         on) DT_DO=none; dt=set;;
         off) if dt_on_stick; then DT_DO=add; dt='not set'; else DT_DO=none; dt='not on this USB'; fi;;
-        *) DT_DO=check; dt='changed by a tool';;
+        *) DT_DO=check; dt='changed by tool';;
     esac
     TODO=0; ROWS=
     for c in "CMU TUNE|$ct|$CT_DO" "AA DR|$dr|$DR_DO" "AA TOUCH|$at|$AT_DO" "DRIVE TOUCH|$dt|$DT_DO"; do
@@ -595,6 +606,11 @@ do_all() {   # $1 = reinstall (TOOLS) or empty (INSTALL)
     # snapshot below uses the same reading of the menu's status page
     ST_KEEP=no; plan "${1:-}"; ST_KEEP=yes
     if [ -n "$BLOCK" ]; then cannot "$BLOCK"; return 0; fi
+    # what the screen offered was done meanwhile: no step and no restart (adv14 D1)
+    if [ "$TODO" = 0 ]; then
+        log_line 'install: nothing left to do at the press'
+        note 'Nothing to install.\nEverything is up to date.\nNothing was changed.'; return 0
+    fi
     DONE_LIST=; STEP_N=0; CT_RAN=no; AT_RAN=no
     ct_was=$p1   # to_original below sets p1; this keeps what the car had when INSTALL was pressed
     snap > "$OUT.snap0"; ST_KEEP=no; log_block 'install: start' "$OUT.snap0"   # what every failure is compared with
@@ -743,6 +759,7 @@ do_remove() {
 finish_remove() {
     show_progress 'Saving logs to the USB, then\ndeleting the files left on the car...'
     fr_ct=none; fr_dr=none; fr_dir=
+    fr_usb=no   # a save failed at the USB (no folder, or menu 5 could not write): said as such
     if ct_left; then
         if [ "$(state 'phase1    :')" != off ] || [ "$(field "$(state 'profiler  :')")" != off ]; then fr_ct=installed
         else
@@ -756,7 +773,11 @@ finish_remove() {
                 [ -n "$new" ] && [ "$(echo "$new" | wc -l)" = 1 ] && mv "$new" "$fr_dir/cmu-tune" && sync; then
                 run_menu 8 || :
                 ct_left || fr_ct=gone
-            else fr_ct=unsaved; log_line 'remove: CMU TUNE logs not saved to the USB; its files stay'; fi
+            else
+                fr_ct=unsaved; log_line 'remove: CMU TUNE logs not saved to the USB; its files stay'
+                # (menu 5 copied but the folder could not be moved: the USB too)
+                if [ -z "$fr_dir" ] || grep -q -e 'cannot write' -e 'copy failed' -e '^Copied ' "$OUT" 2>/dev/null; then fr_usb=yes; fi
+            fi
         fi
     fi
     if dr_left; then
@@ -767,7 +788,8 @@ finish_remove() {
             # only the wireless sibling left: menu 3 cannot finish without the package; its stopped
             # export (export_logs.sh) verifies the wireless files on its own
             if ! there "$MX5" && there "$ROOT/data_persist/waa"; then fr_save=waa_sibling_export; else fr_save=mx5dr_export; fi
-            if { [ -n "$fr_dir" ] || fr_dir=$(logs_dir); } && "$fr_save" "$fr_dir"; then
+            [ -n "$fr_dir" ] || fr_dir=$(logs_dir) || fr_usb=yes
+            if [ -n "$fr_dir" ] && "$fr_save" "$fr_dir"; then
                 pr_before=$(md5 "$USB/purge-result.txt")
                 WAA_PURGE=no; [ ! -e "$ROOT/data_persist/waa" ] && [ ! -L "$ROOT/data_persist/waa" ] || WAA_PURGE=yes
                 run_trial 6 6 || :
@@ -796,17 +818,25 @@ finish_remove() {
             { printf '%s\npurge=unconfirmed\n' "$(head -n 1 "$REMOVE_MARK" 2>/dev/null)" > "$REMOVE_MARK.new" &&
               mv -f "$REMOVE_MARK.new" "$REMOVE_MARK" && sync; } 2>/dev/null || :
             FR_KEEP_MARK=yes; return 0;;
-        *kept*) note "${fr_msg}Try TOOLS, REMOVE again after a\nrestart. Log: cmutune-touch-log.txt"
-            case "$fr_ct:$fr_dr" in *unsaved*) FR_KEEP_MARK=yes;; esac; return 0;;
-        # the USB could not be written (full): no restart is needed. With REMOVE's mark on this USB
-        # the next entry with it finishes by itself (the mark stays, Codex survey 2026-11-22 item 7)
-        *unsaved*)
-            if [ -f "$REMOVE_MARK" ]; then FR_KEEP_MARK=yes; note "${fr_msg}It finishes when this USB is in\nagain and can be written.\nLog: cmutune-touch-log.txt"
-            else note "${fr_msg}TOOLS, REMOVE again finishes it\nonce the USB can be written.\nLog: cmutune-touch-log.txt"; fi
+        # the USB could not be written: no restart helps that part (also with a part kept)
+        *unsaved*) [ "$fr_usb" = no ] || { fr_usb_note; return 0; }
+            case "$fr_ct:$fr_dr" in
+                *kept*) FR_KEEP_MARK=yes; note "${fr_msg}Try TOOLS, REMOVE again after a\nrestart. Log: cmutune-touch-log.txt";;
+                # a failed save on the car's side (the export or its stop): tried again
+                *) if [ -f "$REMOVE_MARK" ]; then FR_KEEP_MARK=yes; note "${fr_msg}Saving the logs failed; it tries\nagain when this USB is in again.\nLog: cmutune-touch-log.txt"
+                   else note "${fr_msg}Saving the logs failed. TOOLS,\nREMOVE again tries again.\nLog: cmutune-touch-log.txt"; fi;;
+            esac
             return 0;;
+        *kept*) note "${fr_msg}Try TOOLS, REMOVE again after a\nrestart. Log: cmutune-touch-log.txt"; return 0;;
         *) note "Removal finished.\n$fr_msg";;
     esac
     rm -f "$REMOVE_MARK" 2>/dev/null   # nothing is left for a later boot to finish
+}
+# the USB could not be written (full): no restart is needed. With REMOVE's mark on this USB the next
+# entry with it finishes by itself (the mark stays, Codex survey 2026-11-22 item 7)
+fr_usb_note() {
+    if [ -f "$REMOVE_MARK" ]; then FR_KEEP_MARK=yes; note "${fr_msg}It finishes when this USB is in\nagain and can be written.\nLog: cmutune-touch-log.txt"
+    else note "${fr_msg}TOOLS, REMOVE again finishes it\nonce the USB can be written.\nLog: cmutune-touch-log.txt"; fi
 }
 # The mark REMOVE left is from an earlier boot: finish the removal. 1 = nothing to finish: no mark;
 # still the boot that removed (its processes run until the restart); or both parts were installed
@@ -860,6 +890,8 @@ do_fix() {
 }
 
 # The automatic rollback finished (files original): tidy up behind the scenes, then say it once.
+# 1 = the records stay on the car (not saved or not moved aside): the notice comes again at the next
+# entry, and this one goes on to the usual screens (MORE, TOOLS) after it (adv14 D05).
 after_rollback() {
     show_progress 'Saving logs to the USB...'
     reg=ok; mx5dr_align || reg=failed
@@ -868,9 +900,10 @@ after_rollback() {
         do_fix
         return 0
     fi
-    msg='CMU TUNE removed itself (screen did\nnot start twice); logs on the USB.'
-    archive_rollbacks || msg='CMU TUNE removed itself (screen did\nnot start twice); logs stay on car.'
+    msg='CMU TUNE removed itself (screen did\nnot start twice); logs on the USB.'; ar_rc=0
+    archive_rollbacks || { msg='CMU TUNE removed itself (screen did\nnot start twice); logs stay on car.'; ar_rc=1; }
     if [ "$reg" = ok ]; then note "$msg"; else note "$msg\n$(reg_msg)"; fi
+    return "$ar_rc"
 }
 
 boot_logged() {   # this boot's profiler file is published
@@ -922,12 +955,19 @@ do_save_all() {
         [ "$answer" = 1 ] || return 0
     fi
     # this boot's profiler record is still to come (at 180 s after power-on): the profiler is asked
-    # for it now (it looks every 5 s; the record says snapshot_reason=save_logs). Bounded: a record
-    # that does not come is in the next save.
+    # for it now (it looks every 5 s; the record says snapshot_reason=save_logs). A profiler of an
+    # earlier version (the start right after an update) does not know the request: its record is
+    # waited for as before, up to 400 s after power-on (adv14 D04). One that still does not come is
+    # saved as it is, labelled partial (below).
     if boot_log_pending; then
         printf '' > "$ROOT/tmp/cmutune-snap-now" 2>/dev/null   # (": >" failing would end this shell)
         show_progress 'Saving logs...'
         n=0; while boot_log_pending && [ "$n" -lt "${CMUTUNE_SNAP_WAIT:-30}" ]; do sleep 2; n=$((n + 1)); done
+        if boot_log_pending && [ "$(uptime_s)" -lt 400 ]; then
+            left=$((185 - $(uptime_s))); [ "$left" -ge 10 ] || left=10
+            show_progress "Saving logs...\n\nAbout $left s."
+            while boot_log_pending && [ "$(uptime_s)" -lt 400 ] && [ "$n" -lt 200 ]; do sleep 2; n=$((n + 1)); done
+        fi
         if boot_logged; then log_line "save: this boot's profiler record came after about $((n * 2)) s"
         else log_line "save: this boot's profiler record did not come in $((n * 2)) s; it is in the next save"; fi
     fi
@@ -941,6 +981,12 @@ do_save_all() {
         # the one folder this save made (menu 5 takes the first free number, not the highest)
         new=$(ls -d "$USB"/cmutune-logs/save-* 2>/dev/null | not_in "$before")
         if [ -n "$new" ] && [ "$(echo "$new" | wc -l)" = 1 ] && mv "$new" "$dir/cmu-tune"; then ct=saved; fi
+    fi
+    # this start's record is still only in RAM: a copy of it so far, and the screen says partial
+    # (a restart now would lose the rest of it: adv14 D04)
+    if [ "$ct" = saved ] && boot_log_pending; then
+        for f in "$ROOT"/tmp/cmutune-profile.*; do [ ! -f "$f" ] || cp "$f" "$dir/cmu-tune/partial-${f##*/}.txt" 2>/dev/null || :; done
+        ct=partial; log_line "save: this boot's profiler record is not published yet; a partial copy saved"
     fi
     if mx5dr_installed && mx5dr_present; then
         show_progress "Saving logs...\n\nCMU TUNE  $ct\nAA DR     saving"
@@ -989,7 +1035,8 @@ do_tools() {   # return 1 = BACK to More
     ask_three 'Tools\n\nREINSTALL installs CMU TUNE and\nAA DR again (never older than the\ncar), and adds what is missing.' BACK REINSTALL REMOVE || :
     case "$answer" in
         0) return 1;;
-        1) [ "$p1" = on ] || [ "$p1" = off ] || return 0
+        1) # the car as it is at this press (the first screen's reading can be older: adv14 D1)
+           p1=$(state 'phase1    :'); [ "$p1" = on ] || [ "$p1" = off ] || return 0
            answer=0
            ask_two 'Reinstall CMU TUNE and AA DR?\n\nAA DR options go back to their\ndefaults. The unit restarts once.' CANCEL REINSTALL || answer=$?
            [ "$answer" = 1 ] || return 0
@@ -1314,6 +1361,11 @@ waa_read() {
                 elif [ "$W_STATE" = waa_bt_fail ] || [ "$W_STATE" = waa_disabled ]; then WR=latch
                 elif [ "$W_STATE" = state_missing ]; then WR=reinstall
                 elif [ "$W_IMU" = on ]; then WR=imu
+                # this start was refused (guard waa_select) for a reason no restart changes: its
+                # own words, never "it starts with the next start" (adv14 D06); the other refusal
+                # words are one start's (turned on in it, a write that failed) or read above
+                elif [ "$WN" = on ] && [ "$WT" = refused ]; then
+                    case "${W_THIS#no:}" in wcp) WR=wcp;; on_invalid) WR=on_invalid;; imu_not_off) WR=bt_files;; esac
                 fi
             fi
             if [ "$WN" = on ]; then WS=on
@@ -1336,7 +1388,7 @@ waa_read() {
 # only after a usable answer. Every button keeps its place (LEFT back, MIDDLE REFRESH, RIGHT the
 # action); the owner chose fixed places over alternating ones (installer/SCREENS_V4.md).
 waa_ask() {
-    ST_KEEP=no; shown=$(uptime_s); dismiss; answer=0
+    ST_KEEP=no; dismiss; answer=0; shown=$(uptime_s)
     if [ -n "${4:-}" ]; then
         "$DIALOG" --3-button-dialog --title="$TITLE" --text="$1" --ok-label="$2" --cancel-label="$3" \
             --button3-label="$4" >/dev/null 2>&1 || answer=$?
@@ -1345,6 +1397,7 @@ waa_ask() {
         "$DIALOG" --confirm --title="$TITLE" --text="$1" --ok-label="$2" --cancel-label="$3" >/dev/null 2>&1 || answer=$?
         case "$answer" in 0|1) ;; *) answer=9;; esac
     fi
+    answered=$(uptime_s)
     screen_row "$1" "$2" "$3" "${4:-}"
     [ "$answer" = 9 ] && log_line "wireless: dialog gave no usable answer" || screen_ok
 }
@@ -1415,6 +1468,11 @@ waa_reason_text() {
         *:files) printf '%s' 'car files changed.\nUse MORE, TOOLS, REINSTALL.';;
         *:not_installed) printf '%s' 'AA DR is not installed.\nUse INSTALL first.';;
         *:no_payload) printf '%s' 'this USB stick has no\nwireless parts.';;
+        # the CMU's board starts sm_WCP.conf (stock autostart, board type 2): every start
+        *:wcp) printf '%s' 'this CMU model is not\nsupported (wireless CarPlay unit).';;
+        *:on_invalid) printf '%s' 'its setting is damaged.\nPress TURN OFF, then TURN ON.';;
+        # the phone motion parts did not pass their file check (guard bt_decide: not off)
+        *:bt_files) printf '%s' 'a Bluetooth file check\nfailed. Use MORE, TOOLS, REINSTALL.';;
         *) printf '%s' 'it is not prepared.\nUse MORE, TOOLS, REINSTALL.';;
     esac
 }
@@ -1518,7 +1576,7 @@ waa_turn_off() {
         note_ro
         waa_ask "$w_text" LATER RESTART
         [ "$answer" = 1 ] || return 0
-        do_restart; return 1
+        do_restart; [ "$RESTARTED" = 0 ] || return 1; return 0
     fi
     waa_withdraw
     case "$W_RES" in canceled|off) ;; *) log_line 'wireless: turning off is unclear';; esac
@@ -1568,7 +1626,7 @@ waa_turn_on() {
     [ "$answer" = 1 ] || return 0
     # checked again at the press: only a car that still reads "on" restarts
     waa_read "$W_FW"
-    if [ "$WN" = on ] && [ "$WS" != unknown ]; then do_restart; return 1; fi
+    if [ "$WN" = on ] && [ "$WS" != unknown ]; then do_restart; [ "$RESTARTED" = 0 ] || return 1; return 0; fi
     log_line "wireless: at RESTART the car reads $WS; no restart"
     note "$WAA_UNSURE\nNothing was restarted."
     return 0
@@ -1578,7 +1636,8 @@ waa_turn_on() {
 waa_restart() {
     w_shown=$W_TEXT
     waa_read "$W_FW"; waa_status_text
-    if [ "$W_TEXT" = "$w_shown" ]; then do_restart; return 1; fi
+    # 1 only when the restart was issued (do_restart said why not otherwise: adv14 D06)
+    if [ "$W_TEXT" = "$w_shown" ]; then do_restart; [ "$RESTARTED" = 0 ] || return 1; return 0; fi
     log_line "wireless: at RESTART the car reads $WS $WT $WN; no restart"
     note 'The car changed meanwhile, so\nnothing was restarted.'
     return 0
@@ -1644,8 +1703,9 @@ main_menu() {
         *) waa_residue_first "$fw" || return 0; cannot 'Another tool changed the files\nCMU TUNE needs.'; return 0;;
     esac
     if ls "$BASE"/logs/rollback-*.txt >/dev/null 2>&1; then
-        if [ "$p1" = off ]; then waa_residue_first "$fw" || return 0; after_rollback; else do_fix; fi
-        return 0
+        if [ "$p1" != off ]; then do_fix; return 0; fi
+        waa_residue_first "$fw" || return 0
+        after_rollback && return 0   # records stay on the car: the usual screens follow
     fi
     rounds=0
     # BACK from a wireless screen, a held step and BACK from MORE return here; bounded in case a

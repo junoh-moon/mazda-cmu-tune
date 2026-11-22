@@ -1,0 +1,122 @@
+"""Wireless stream mode, installer side (aa-dr/packaging/common.sh waa_stream_*; waa/shim/CONTROL.md
+"Stream mode"): the derived receiver attribute files and stream-mode exist only while wireless is on.
+
+INSTALL with wireless on and TURN ON write them (stream-mode aac, lifting a stock fallback); a
+rebaseline derives again and keeps the mode; TURN OFF, REMOVE (menu 4) and an install that does not
+prepare wireless leave none of them. Each derived file is the LIVE /etc file (the stock NA 74.00.324A
+attribute files, copied into the fixture root from MX5DR_STOCK_ROOT) with a header line and the media
+type changed, nothing else (the video settings byte for byte); a live file in which the media type is
+not found exactly once gives no file.
+"""
+import re
+import shutil
+import subprocess
+import unittest
+
+import test_packaging
+import test_waa_install as w
+
+STREAM = ('aap-ucp.aac.xml', 'aap-plain.aac.xml')
+LIVE = {'aap-ucp.aac.xml': 'etc/aap_system_attributes_UCP.xml', 'aap-plain.aac.xml': 'etc/aap_system_attributes.xml'}
+
+
+def setUpModule():
+    w.setUpModule()
+
+
+def tearDownModule():
+    w.tearDownModule()
+
+
+class Stream(w.WithGuard):
+    def setUp(self):
+        super().setUp()
+        for rel in LIVE.values():
+            (self.root / rel).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(test_packaging.STOCK / rel, self.root / rel)
+
+    def files(self):
+        d = self.base / 'waa'
+        return sorted(p.name for p in d.iterdir() if p.name in STREAM + ('stream-mode',)) if d.is_dir() else []
+
+    def mode(self):
+        return (self.base / 'waa/stream-mode').read_text()
+
+    def turn_on(self):
+        self.assertEqual(self.outcome(self.script('waa_arm.sh')), (0, 'waa_arm_result=armed'))
+
+    def check_derived(self):
+        for name, rel in LIVE.items():
+            live = (self.root / rel).read_text().splitlines(True)
+            got = (self.base / 'waa' / name).read_text().splitlines(True)
+            self.assertEqual(oct((self.base / 'waa' / name).stat().st_mode & 0o777), oct(0o600))
+            self.assertTrue(got[0].startswith('<?xml') and got[1].startswith('<!-- waa-derived mode=aac src-sha256='))
+            body = got[:1] + got[2:]
+            diff = [(a, b) for a, b in zip(live, body) if a != b]
+            self.assertEqual(len(live), len(body))
+            self.assertEqual([b.strip() for _, b in diff], ['<type>AAC_LC_48KHZ_2</type>'], diff)
+            # the video part (and everything but the media type) byte for byte
+            video = lambda t: re.search(r'<video>.*?</video>', ''.join(t), re.S).group(0)
+            self.assertEqual(video(body), video(live))
+            self.assertIn('<fps>60</fps>', video(body))
+
+    def test_on_off_install_remove(self):
+        self.menu1()
+        self.boot(1)
+        self.assertEqual(self.files(), [], 'wireless off: no derived file, no mode file')
+        self.turn_on()
+        self.assertEqual(self.files(), ['aap-plain.aac.xml', 'aap-ucp.aac.xml', 'stream-mode'])
+        self.assertEqual(self.mode(), 'aac\n')
+        self.check_derived()
+        # the daemon lowered the mode for the next start; a rebaseline keeps it and derives again
+        (self.base / 'waa/stream-mode').write_text('stock\nwhy=aac-error\n')
+        (self.base / 'waa/aap-ucp.aac.xml').unlink()
+        sm = self.i.fx.sm
+        sm.write_text(sm.read_text() + '<!-- other tool -->\n')
+        r = subprocess.run(['sh', str(self.base / 'tools/rebaseline.sh')], env=self.env, capture_output=True,
+                           text=True, stdin=subprocess.DEVNULL)
+        self.assertEqual(r.stdout.splitlines()[-1], 'result=done', r.stdout + r.stderr)
+        self.assertEqual(self.mode(), 'stock\nwhy=aac-error\n')
+        self.check_derived()
+        # a new INSTALL lifts it
+        self.menu1()
+        self.assertEqual(self.mode(), 'aac\n')
+        self.check_derived()
+        # TURN OFF: nothing left; TURN ON again: aac
+        (self.base / 'waa/stream-mode').write_text('stock\nwhy=aac-not-playing\n')
+        self.assertEqual(self.outcome(self.script('waa_arm.sh', '--cancel')), (0, 'waa_arm_result=canceled'))
+        self.assertEqual(self.files(), [])
+        self.turn_on()
+        self.assertEqual(self.mode(), 'aac\n')
+        # REMOVE (menu 4)
+        r = self.i.fx.run_script('uninstall.sh')
+        self.assertEqual(self.files(), [], r.stdout)
+
+    def test_live_file_without_exactly_one_media_type_gives_no_file(self):
+        ucp = self.root / LIVE['aap-ucp.aac.xml']
+        text = ucp.read_text()
+        ucp.write_text(text.replace('<type>PCM_48KHZ_2</type>', '<type>AAC_LC_48KHZ_2</type>', 1))
+        plain = self.root / LIVE['aap-plain.aac.xml']
+        block = re.search(r'<stream_media>.*?</stream_media>', plain.read_text(), re.S).group(0)
+        plain.write_text(plain.read_text().replace(block, block + '\n<!--' + block + '-->', 1))
+        self.menu1()
+        self.turn_on()
+        self.assertEqual(self.files(), ['stream-mode'])
+
+    def test_install_without_wireless_leaves_nothing(self):
+        self.menu1()
+        self.turn_on()
+        self.assertNotEqual(self.files(), [])
+        (self.bundle / 'waa/payload.sha256').write_text('broken\n')  # this stick prepares no wireless
+        self.i.install()
+        self.assertEqual(self.files(), [])
+
+
+
+# Only this module's own cases: the inherited WithGuard cases run in test_waa_install.
+for _name in dir(w.WithGuard):
+    if _name.startswith('test_') and _name not in Stream.__dict__:
+        setattr(Stream, _name, None)
+
+if __name__ == '__main__':
+    unittest.main()

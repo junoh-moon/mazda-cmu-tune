@@ -211,6 +211,8 @@ child() {
     # The rebuilt candidate last, after the template it was made from.
     [ "$waa_rebuilt" = no ] || mv -f "$BASE/guard/normal.waa.trial.new.$$" "$BASE/guard/normal.waa.trial" ||
         fail 'Cannot publish the rebuilt wireless AA candidate'
+    # The live /etc attribute files may have changed (an AA touch update): derive again, mode kept.
+    if [ "$waa_rebuilt" = yes ]; then waa_stream_sync 0 || :; else waa_stream_remove || :; fi
     sync
     stage check
     guard_run check >/dev/null || fail 'Guard check failed after publishing the new templates'

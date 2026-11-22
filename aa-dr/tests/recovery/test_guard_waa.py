@@ -19,7 +19,16 @@ import hashlib, os, pathlib, re, shlex, shutil, signal, subprocess, sys, tempfil
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import test_guard  # noqa: E402
 import test_guard_persistent  # noqa: E402
-from test_guard_bt import ARG, with_bds, XML as BT_XML  # noqa: E402
+from test_guard_bt import ARG, XML as BT_XML  # noqa: E402
+import test_guard_bt  # noqa: E402
+WAA_AAC_TOKEN = '/data_persist/mx5-aa-dr/waa/libwaa-aacfix.so'
+# aap_service as the owner's car has it: oem-aa-mod's preload (vehicle-logs/cmu-20261025 jci/sm/sm.conf).
+AAP = ('<service type="process" name="aap_service" path="/usr/bin/aap_service" autorun="yes">'
+       '<environ_var env_name="LD_PRELOAD" env_value="/data_persist/oem-aa-mod/libpatch-aap_service.so"/></service>')
+
+
+def with_bds(text, arg):
+    return test_guard_bt.with_bds(text, arg).replace('</services>', AAP + '</services>')
 
 HERE, BASE, TOKEN = test_guard.HERE, test_guard.BASE, test_guard.TOKEN
 BOOTS = test_guard_persistent.BOOTS
@@ -28,7 +37,8 @@ INSTALL_BOOT = '0fffffff-1234-4234-8234-0123456789ab'
 WAA_TOKEN = '/data_persist/mx5-aa-dr/waa/libwaa-jciaapa.so'
 WAA_XML = '/data_persist/mx5-aa-dr/waa/BdsConfiguration.xml'
 PAYLOAD = [('libwaa-jciaapa.so', b'author-fixture shim, not an ELF'), ('waa-daemon', b'author-fixture daemon'),
-           ('ap/ap.sh', b'#!/bin/sh\n# author fixture\n'), ('ap/lib.sh', b'# author fixture lib\n')]
+           ('ap/ap.sh', b'#!/bin/sh\n# author fixture\n'), ('ap/lib.sh', b'# author fixture lib\n'),
+           ('libwaa-aacfix.so', b'author-fixture AAC adapter, not an ELF')]
 EXEC = ('waa-daemon', 'ap/ap.sh')
 XML = b'<bdsConfig>author fixture waa</bdsConfig>\n'
 # The guard as it was before this unit (last change of guard.cpp); env override.
@@ -107,8 +117,11 @@ def sha(b):
 
 
 def wireless_form(canonical):
+    assert canonical.count('env_value="/data_persist/oem-aa-mod/libpatch-aap_service.so"') == 1
     return (canonical.replace(' env_value="' + TOKEN, ' env_value="' + WAA_TOKEN + ':' + TOKEN)
-            .replace(' args="-interface dbus"', ' args="-interface dbus -configFilePath ' + WAA_XML + '"'))
+            .replace(' args="-interface dbus"', ' args="-interface dbus -configFilePath ' + WAA_XML + '"')
+            .replace('env_value="/data_persist/oem-aa-mod/libpatch-aap_service.so"',
+                     'env_value="' + WAA_AAC_TOKEN + ':/data_persist/oem-aa-mod/libpatch-aap_service.so"'))
 
 
 class Waa(test_guard_persistent.Fixture):

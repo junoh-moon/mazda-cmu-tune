@@ -14,7 +14,7 @@ class Bundle(unittest.TestCase):
             build = Path(tmp)
             for name in ('libmx5dr.so', 'libmx5dr-vimtap.so', 'libmx5dr-ldstap.so',
                          'mx5dr-collector', 'mx5dr-guard', 'mx5dr-sha256',
-                         'waa/libwaa-jciaapa.so', 'waa/waa-daemon'):
+                         'waa/libwaa-jciaapa.so', 'waa/waa-daemon', 'waa/libwaa-aacfix.so'):
                 p = build / name
                 p.parent.mkdir(exist_ok=True)
                 p.write_bytes(name.encode())
@@ -22,7 +22,7 @@ class Bundle(unittest.TestCase):
             r = subprocess.run(['sh', PACK / 'make_bundle.sh', '--shell-only', '--wireless',
                                 build / 'libmx5dr.so', out], capture_output=True, text=True)
             self.assertEqual(r.returncode, 0, r.stderr)
-            names = ('libwaa-jciaapa.so', 'waa-daemon', 'ap/ap.sh', 'ap/lib.sh')
+            names = ('libwaa-jciaapa.so', 'waa-daemon', 'ap/ap.sh', 'ap/lib.sh', 'libwaa-aacfix.so')
             expected = ''.join(hashlib.sha256((out / 'waa' / n).read_bytes()).hexdigest()
                                + '  ' + n + '\n' for n in names)
             self.assertEqual((out / 'waa/payload.sha256').read_text(), expected)

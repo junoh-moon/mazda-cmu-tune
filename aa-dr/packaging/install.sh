@@ -146,7 +146,7 @@ done
 # files (daemon logs, snapshots, launcher logs, metadata, editor staging).
 if [ "$WAA" = 1 ]; then
     waa_bytes=0
-    for name in libwaa-jciaapa.so waa-daemon ap/ap.sh ap/lib.sh; do
+    for name in libwaa-jciaapa.so waa-daemon ap/ap.sh ap/lib.sh libwaa-aacfix.so; do
         waa_bytes=$((waa_bytes + $(wc -c < "$HERE/waa/$name")))
     done
     if ! waa_extra=$(sh "$HERE/waa_space.sh" 2>/dev/null) || [ -z "$waa_extra" ] ||

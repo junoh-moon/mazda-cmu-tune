@@ -519,8 +519,10 @@ const char*const WAA_TOKEN="/data_persist/mx5-aa-dr/waa/libwaa-jciaapa.so";
 const char*const WAA_XML="/data_persist/mx5-aa-dr/waa/BdsConfiguration.xml";
 const char*const WAA_DIR="/data_persist/mx5-aa-dr/waa/";
 const char*const WAA_CANDIDATE="/data_persist/mx5-aa-dr/guard/normal.waa.trial";
-const char*const waa_payload[]={"libwaa-jciaapa.so","waa-daemon","ap/ap.sh","ap/lib.sh"};
-const size_t waa_payload_cap[]={2*1024*1024,2*1024*1024,256*1024,256*1024};
+const char*const waa_payload[]={"libwaa-jciaapa.so","waa-daemon","ap/ap.sh","ap/lib.sh","libwaa-aacfix.so"};
+const size_t waa_payload_cap[]={2*1024*1024,2*1024*1024,256*1024,256*1024,256*1024};
+const unsigned waa_payload_n=sizeof waa_payload/sizeof*waa_payload;
+const char*const WAA_AAC_TOKEN="/data_persist/mx5-aa-dr/waa/libwaa-aacfix.so";
 // guard/waa-on: the boot in which wireless was turned on (it applies from the next one).
 std::string waa_on_text(const std::string&boot){return "mx5dr-waa-on-v1\nboot_id="+boot+"\n";}
 bool waa_parse_on(const std::string&s,std::string&boot){
@@ -537,20 +539,44 @@ bool waa_on_read(std::string&text,std::string&boot){
   waa_parse_on(text,boot);
 }
 size_t occurrences(const std::string&c,const std::string&n){size_t k=0;for(size_t at=c.find(n);at!=std::string::npos;at=c.find(n,at+1))k++;return k;}
+// The AAC adapter (waa/aacfix) first in aap_service's LD_PRELOAD, exactly as
+// packaging/edit_service.awk (target_service=aap_service) writes it: a prefix
+// of an existing single LD_PRELOAD value (the car: oem-aa-mod's
+// libpatch-aap_service.so), or a new environ_var line before the closing tag
+// (8-space indentation, as in the stock sm.conf). Anything else: no form.
+bool waa_transform_aac(std::string&out){
+ const std::string tag="<service type=\"process\" name=\"aap_service\" path=\"/usr/bin/aap_service\"";
+ if(occurrences(out,"name=\"aap_service\"")!=1||occurrences(out,tag)!=1)return false;
+ size_t s=out.find(tag),e=out.find("</service>",s);
+ if(e==std::string::npos)return false;
+ const std::string block=out.substr(s,e-s),pre=" env_name=\"LD_PRELOAD\" env_value=\"";
+ size_t n=occurrences(block,"LD_PRELOAD");
+ if(n>1||block.find("<!--")!=std::string::npos)return false;
+ if(n==1){
+  size_t at=block.find(pre);
+  if(at==std::string::npos||block[at+pre.size()]=='"')return false;
+  out.insert(s+at+pre.size(),std::string(WAA_AAC_TOKEN)+":");
+  return true;
+ }
+ size_t line=out.rfind('\n',e);
+ if(line==std::string::npos||line<s||out.compare(line+1,e-line-1,"        "))return false;
+ out.insert(line+1,"            <environ_var env_name=\"LD_PRELOAD\" env_value=\""+std::string(WAA_AAC_TOKEN)+"\"/>\n");
+ return true;
+}
 // The only wireless form of a canonical normal configuration `c`.
 bool waa_transform(const std::string&c,std::string&out){
  const std::string pre=std::string(" env_value=\"")+token,args=" args=\"-interface dbus\"";
  if(c.find(WAA_DIR)!=std::string::npos||occurrences(c,pre)!=1||occurrences(c,args)!=1)return false;
  out=c;out.insert(out.find(pre)+12,std::string(WAA_TOKEN)+":");
  out.replace(out.find(args),args.size()," args=\"-interface dbus -configFilePath "+std::string(WAA_XML)+"\"");
- return true;
+ return waa_transform_aac(out);
 }
-// Exactly four "<sha256>  <name>\n" lines in the fixed order, each file
+// Exactly five "<sha256>  <name>\n" lines in the fixed order, each file
 // within its byte cap and matching; the daemon and the AP helper executable
 // by their owner. Bounded reads, no helper processes.
 bool waa_payload_ok(const std::string&m){
  size_t at=0;char h[65];
- for(unsigned i=0;i<4;i++){
+ for(unsigned i=0;i<waa_payload_n;i++){
   size_t n=strlen(waa_payload[i]);
   if(m.size()<at+66+n+1||!hex64(m.substr(at,64))||m.compare(at+64,2,"  ")||m.compare(at+66,n,waa_payload[i])||m[at+66+n]!='\n')return false;
   int fd=trusted(prefix+WAA_DIR+waa_payload[i]);if(fd<0)return false;

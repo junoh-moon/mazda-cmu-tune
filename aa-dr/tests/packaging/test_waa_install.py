@@ -26,12 +26,15 @@ TOKEN = test_packaging.TOKEN
 TOUCH = test_packaging.TOUCH
 WAA_TOKEN = '/data_persist/mx5-aa-dr/waa/libwaa-jciaapa.so'
 WAA_XML = '/data_persist/mx5-aa-dr/waa/BdsConfiguration.xml'
+WAA_AAC_TOKEN = '/data_persist/mx5-aa-dr/waa/libwaa-aacfix.so'
+AAC_LINE = '            <environ_var env_name="LD_PRELOAD" env_value="%s"/>\n' % WAA_AAC_TOKEN
 BASE_LOGS = 'data_persist/mx5-aa-dr/logs'
 LINE = ('       <serialPort id="16" name="AA Wireless" noOfInstances="1" critical="false" enabled="true" '
         'uuidServer="4DE17A0052CB11E6BDF40800200C9A66" uuidClient="2AC15DBD01BE4334A0F46B0ED3456B43" writeDelay="3" '
         'securityLevel="LEVEL3"/>\n')
 PAYLOAD = [('libwaa-jciaapa.so', b'placeholder shim (not an ELF)'), ('waa-daemon', b'placeholder daemon'),
-           ('ap/ap.sh', b'#!/bin/sh\n# placeholder\n'), ('ap/lib.sh', b'# placeholder\n')]
+           ('ap/ap.sh', b'#!/bin/sh\n# placeholder\n'), ('ap/lib.sh', b'# placeholder\n'),
+           ('libwaa-aacfix.so', b'placeholder AAC adapter (not an ELF)')]
 # The packaging before this unit (last change of aa-dr/packaging); env override.
 REFERENCE = os.environ.get('MX5DR_PACKAGING_REFERENCE', 'cf5d9257d3c99b3ff1ae9f11e677e60151e054eb')
 
@@ -51,9 +54,21 @@ def add_payload(bundle, payload=PAYLOAD, text=None):
     (bundle / 'waa/payload.sha256').write_text(manifest(payload) if text is None else text)
 
 
+def aac_form(text):
+    """The AAC adapter first in aap_service's preload: the stock aap_service has none, so a new line
+    before its closing tag (an existing value, as on the owner's car, gets the token as a prefix)."""
+    start = text.index('name="aap_service"')
+    end = text.index('        </service>', start)
+    block = text[start:end]
+    if 'LD_PRELOAD' in block:
+        at = start + block.index(' env_name="LD_PRELOAD" env_value="') + len(' env_name="LD_PRELOAD" env_value="')
+        return text[:at] + WAA_AAC_TOKEN + ':' + text[at:]
+    return text[:end] + AAC_LINE + text[end:]
+
+
 def wireless_form(canonical):
-    return (canonical.replace(' env_value="' + TOKEN, ' env_value="' + WAA_TOKEN + ':' + TOKEN)
-            .replace(' args="-interface dbus"', ' args="-interface dbus -configFilePath ' + WAA_XML + '"'))
+    return aac_form(canonical.replace(' env_value="' + TOKEN, ' env_value="' + WAA_TOKEN + ':' + TOKEN)
+                    .replace(' args="-interface dbus"', ' args="-interface dbus -configFilePath ' + WAA_XML + '"'))
 
 
 def tree(root):
@@ -91,10 +106,23 @@ def tearDownModule():
     BUILD.cleanup()
 
 
+# aap_service as the stock sm.conf declares it (NA 74.00.324A jci/sm/sm.conf): the wireless candidate puts
+# the AAC adapter in front of its (absent) preload.
+AAP_SERVICE = ('        <service type="process" name="aap_service" path="/usr/bin/aap_service" autorun="yes" '
+               'retry_count="0" reset_board="yes" stop_timeout="30000" affinity_mask="0x02">\n'
+               '            <dependency type="service" value="devicemanager"/>\n'
+               '        </service>\n')
+
+
 class Installer(imu.Installer):
     def setUp(self):
         super().setUp()
         self.guard_dir = self.base / 'guard'
+        for name in ('sm.conf', 'sm_WCP.conf'):
+            path = self.root / 'jci/sm' / name
+            path.write_text(path.read_text().replace('</services>', AAP_SERVICE + '</services>'))
+        self.fx.original = self.fx.sm.read_bytes()
+        self.fx.original_wcp = self.fx.wcp.read_bytes()
 
     def install(self, mode='BETA', ok=True, guard=True):
         """Menu 1; the guard check of the candidate runs with the host build
@@ -128,16 +156,17 @@ class Install(unittest.TestCase):
         normal = (i.guard_dir / 'normal.trial').read_text()
         canonical = normal.replace(imu.ARG, '')
         cand = i.candidate()
-        # canonical -> candidate: exactly the two differences, nothing else.
+        # canonical -> candidate: exactly the three differences, nothing else.
         self.assertEqual(cand, wireless_form(canonical))
-        a, b = canonical.splitlines(), cand.splitlines()
+        self.assertEqual(cand.count(AAC_LINE), 1)
+        a, b = canonical.splitlines(), cand.replace(AAC_LINE, '', 1).splitlines()
         self.assertEqual(len(a), len(b))
         changed = [(x, y) for x, y in zip(a, b) if x != y]
         self.assertEqual(len(changed), 2, changed)
         self.assertIn('env_value="' + WAA_TOKEN + ':' + TOKEN, changed[0][1] + changed[1][1])
         self.assertIn('args="-interface dbus -configFilePath ' + WAA_XML + '"', changed[0][1] + changed[1][1])
         # candidate -> canonical: undoing exactly those two gives the bytes back.
-        undone = (cand.replace(WAA_TOKEN + ':', '', 1)
+        undone = (cand.replace(AAC_LINE, '', 1).replace(WAA_TOKEN + ':', '', 1)
                   .replace(' -configFilePath ' + WAA_XML + '"', '"', 1))
         self.assertEqual(undone, canonical)
         self.assertNotIn('-wcp', cand)
@@ -278,7 +307,8 @@ class Install(unittest.TestCase):
                 changed.add(k[len(tools):])
         # This unit's scripts plus unit 3a's export/stop wiring.
         self.assertEqual(changed, {'common.sh', 'edit_bds.awk', 'rebaseline.sh', 'uninstall.sh', 'trial_status.sh',
-                                   'edit_autostart.awk', 'export_logs.sh', 'finish_capture.sh'})
+                                   'edit_autostart.awk', 'export_logs.sh', 'finish_capture.sh',
+                                   'edit_service.awk'})  # stream mode: the aap_service target
         scripts = lambda t: {k: (v[:2] if k[len(tools):] in changed else v) for k, v in t.items()}
         self.assertEqual(scripts(tree(self.root)), scripts(tree(old.root)))
         reference = scripts(self.aa_dr_tree(self.i))

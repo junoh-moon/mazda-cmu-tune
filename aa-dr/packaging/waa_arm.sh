@@ -87,6 +87,7 @@ armed=$(printf '%s\n' "$answer" | awk -F= 'NR==1 && NF==2 && $1=="waa_on" && $2 
 case "$rc:$armed" in
     0:ok) if [ "$waa_was" = on ]; then echo 'Wireless AA was on already; nothing new.'; result already_pending; exit 0; fi
           result armed
+          waa_stream_sync 1 || : # TURN ON: the derived files, stream mode aac (lifts a stock fallback)
           echo 'Wireless AA is on from the next CMU boot until it is turned off (menu 4 too).' || :
           exit 0;;
     2:?*) echo "Wireless AA not authorized: $armed"; checked_off "$armed";;

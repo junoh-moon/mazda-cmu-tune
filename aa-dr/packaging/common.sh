@@ -17,6 +17,7 @@ BT_XML=/data_persist/mx5-aa-dr/bt/BdsConfiguration.xml
 BT_ARG=" -configFilePath $BT_XML"
 WAA_TOKEN=/data_persist/mx5-aa-dr/waa/libwaa-jciaapa.so
 WAA_XML=/data_persist/mx5-aa-dr/waa/BdsConfiguration.xml
+WAA_AAC_TOKEN=/data_persist/mx5-aa-dr/waa/libwaa-aacfix.so
 LOCK=$ROOT/data_persist/.mx5dr-install-lock
 MOUNT_LOCK=$ROOT/tmp/.mx5dr-mount.lock
 MOUNT_LOCKED=0
@@ -588,7 +589,7 @@ remove_bt_config() {
 # fails or changes the aa-dr installation; WAA_REASON says why not prepared.
 # The guard selects the candidate only while the owner has turned wireless on
 # (guard/waa-on, waa_arm.sh); then on every later boot until it is turned off.
-WAA_FILES='libwaa-jciaapa.so:2097152 waa-daemon:2097152 ap/ap.sh:262144 ap/lib.sh:262144'
+WAA_FILES='libwaa-jciaapa.so:2097152 waa-daemon:2097152 ap/ap.sh:262144 ap/lib.sh:262144 libwaa-aacfix.so:262144'
 WAA_REASON=''
 waa_bundle_ok() {
     WAA_REASON=payload_absent
@@ -597,10 +598,10 @@ waa_bundle_ok() {
     [ -d "$HERE/waa" ] && [ ! -L "$HERE/waa" ] && [ -d "$HERE/waa/ap" ] && [ ! -L "$HERE/waa/ap" ] || return 1
     waa_manifest=$HERE/waa/payload.sha256
     [ -f "$waa_manifest" ] && [ ! -L "$waa_manifest" ] || return 1
-    [ "$(wc -c < "$waa_manifest")" -le 1024 ] && [ "$(wc -l < "$waa_manifest")" -eq 4 ] || return 1
+    [ "$(wc -c < "$waa_manifest")" -le 1024 ] && [ "$(wc -l < "$waa_manifest")" -eq 5 ] || return 1
     waa_names=$(awk 'length($0)>66 && substr($0,65,2)=="  " && substr($0,1,64) !~ /[^0-9a-f]/ {print substr($0,67); next}
         {print "!"}' "$waa_manifest") || return 1
-    [ "$waa_names" = "$(printf 'libwaa-jciaapa.so\nwaa-daemon\nap/ap.sh\nap/lib.sh')" ] || return 1
+    [ "$waa_names" = "$(printf 'libwaa-jciaapa.so\nwaa-daemon\nap/ap.sh\nap/lib.sh\nlibwaa-aacfix.so')" ] || return 1
     for waa_entry in $WAA_FILES; do
         waa_name=${waa_entry%:*}
         waa_file=$HERE/waa/$waa_name
@@ -664,14 +665,18 @@ stage_waa_candidate() {
     fi
     ! grep -F '/data_persist/mx5-aa-dr/waa/' "$waa_canonical" >/dev/null || return 1
     awk -v action=add -v token="$WAA_TOKEN" -f "$HERE/edit_service.awk" "$waa_canonical" > "$waa_preload" || return 1
-    awk -v what=args -v action=add -v xml="$WAA_XML" -f "$HERE/edit_bds.awk" "$waa_preload" > "$waa_cand" || return 1
-    # The two differences, where they belong: the shim before our preload in
-    # jciAAPA, the waa XML on the stock normal bds arguments.
+    awk -v what=args -v action=add -v xml="$WAA_XML" -f "$HERE/edit_bds.awk" "$waa_preload" > "$waa_back" || return 1
+    awk -v action=add -v token="$WAA_AAC_TOKEN" -v target_service=aap_service -f "$HERE/edit_service.awk" "$waa_back" > "$waa_cand" || return 1
+    # The three differences, where they belong: the shim before our preload in
+    # jciAAPA, the waa XML on the stock normal bds arguments, the AAC adapter
+    # first in aap_service's preload (waa/aacfix; inert unless stream mode aac).
     [ "$(grep -c -F "env_value=\"$WAA_TOKEN:$TOKEN" "$waa_cand")" = 1 ] || return 1
+    [ "$(grep -c -F "env_value=\"$WAA_AAC_TOKEN" "$waa_cand")" = 1 ] || return 1
     [ "$(grep -c -F "args=\"-interface dbus -configFilePath $WAA_XML\"" "$waa_cand")" = 1 ] || return 1
     # Undoing exactly those two gives the canonical bytes back, and the
     # canonical bytes plus the IMU argument (if any) give the template.
-    awk -v action=remove -v token="$WAA_TOKEN" -f "$HERE/edit_service.awk" "$waa_cand" > "$waa_undo" || return 1
+    awk -v action=remove -v token="$WAA_AAC_TOKEN" -v target_service=aap_service -f "$HERE/edit_service.awk" "$waa_cand" > "$waa_back" || return 1
+    awk -v action=remove -v token="$WAA_TOKEN" -f "$HERE/edit_service.awk" "$waa_back" > "$waa_undo" || return 1
     awk -v what=args -v action=remove -v xml="$WAA_XML" -f "$HERE/edit_bds.awk" "$waa_undo" > "$waa_back" || return 1
     cmp -s "$waa_back" "$waa_canonical" || return 1
     if grep -F -- "$BT_ARG" "$1" >/dev/null; then
@@ -684,11 +689,12 @@ stage_waa_candidate() {
 # Publishes what stage_waa staged; the candidate last (its presence is what
 # a later TURN ON checks). Returns 1 on failure.
 publish_waa() {
-    for waa_name in libwaa-jciaapa.so waa-daemon ap/ap.sh ap/lib.sh payload.sha256 \
+    for waa_name in libwaa-jciaapa.so waa-daemon ap/ap.sh ap/lib.sh libwaa-aacfix.so payload.sha256 \
         BdsConfiguration.xml BdsConfiguration.xml.sha256; do
         mv -f "$BASE/waa/$waa_name.new.$$" "$BASE/waa/$waa_name" || return 1
     done
     mv -f "$BASE/guard/normal.waa.trial.new.$$" "$BASE/guard/normal.waa.trial" || return 1
+    waa_stream_sync 1 || : # a new INSTALL: aac again (the daemon's stock is lifted)
 }
 # Removes the candidate and (all=1) the XML and the payload. Menu 4 removes
 # only the candidate: a running wireless boot may still need the rest (bds can
@@ -697,10 +703,12 @@ publish_waa() {
 # removed itself. Returns 1 on failure.
 remove_waa() {
     remove_entry "$BASE/guard/normal.waa.trial" || return 1
+    waa_stream_remove || return 1 # the receiver parsed its file at this start already
     [ "${1:-0}" = 1 ] || return 0
     if [ -L "$BASE/waa" ]; then rm -f "$BASE/waa" || return 1; return 0; fi
     [ -d "$BASE/waa" ] || return 0
-    for waa_name in BdsConfiguration.xml BdsConfiguration.xml.sha256 libwaa-jciaapa.so waa-daemon payload.sha256; do
+    for waa_name in BdsConfiguration.xml BdsConfiguration.xml.sha256 libwaa-jciaapa.so libwaa-aacfix.so waa-daemon payload.sha256 \
+        $WAA_STREAM_FILES stream-mode; do
         remove_entry "$BASE/waa/$waa_name" || return 1
     done
     if [ -L "$BASE/waa/ap" ]; then rm -f "$BASE/waa/ap" || return 1
@@ -709,6 +717,104 @@ remove_waa() {
         rmdir "$BASE/waa/ap" 2>/dev/null || :
     fi
     rmdir "$BASE/waa" 2>/dev/null || :
+}
+# Wireless stream mode (waa/shim/CONTROL.md "Stream mode"): while wireless is
+# on, $BASE/waa holds the receiver attribute files the shim hands to
+# aap_service instead of the live /etc file (AAC-LC media advertised; video
+# and everything else byte for byte),
+# each derived from the LIVE file by the awk program WAA_DERIVE_AWK and headed by the live
+# file's and its own body's SHA-256 (a changed /etc file or a damaged copy
+# makes the shim keep the stock path), and stream-mode (aac|stock; a fresh
+# one says aac; the daemon lowers it to stock for the next start). Nothing here fails the caller:
+# a file that cannot be derived is absent, which the shim treats as stock.
+WAA_STREAM_FILES='aap-ucp.aac.xml aap-plain.aac.xml'
+# Wireless stream mode: the derived receiver attribute file (waa/shim/CONTROL.md, "Stream mode").
+# Narrow, fail-closed text editor of the LIVE /etc/aap_system_attributes*.xml; not an XML parser.
+# POSIX awk. Two uses, both from waa_derive below:
+#   awk -v mode=aac "$WAA_DERIVE_AWK" live.xml    -> the body: the live bytes with exactly one change,
+#       <stream_media> <type>PCM_48KHZ_2</type> -> AAC_LC_48KHZ_2
+#     (the stock receiver keeps PCM as a second media sink by itself); the pattern is required to
+#     occur exactly once in the whole file (comments included), else exit 2 and nothing is used.
+#     Everything else, the video settings included, stays byte for byte.
+#   awk -v header='<!-- ... -->' "$WAA_DERIVE_AWK" body     -> the header as its own line right
+#     after the XML declaration (or first when there is none).
+# The stock parser was shown to reject an ElementTree rewrite of this file (Invalid tag), and to
+# accept these text substitutions (waa/tests/receiver gate, stream cases).
+WAA_DERIVE_AWK='
+function die(s) { print "derive_aap: " s > "/dev/stderr"; bad=1; exit 2 }
+{ all=all $0 "\n" }
+END {
+    if (bad) exit 2
+    if (index(all,"\r")) die("CRLF unsupported")
+    if (header != "") {
+        if (mode != "") die("header and mode")
+        if (header !~ /^<!-- waa-derived mode=aac src-sha256=[0-9a-f]+ body-sha256=[0-9a-f]+ -->$/) die("bad header")
+        if (substr(all,1,5) == "<?xml") {
+            i=index(all,"\n")
+            printf "%s%s\n%s", substr(all,1,i), header, substr(all,i+1)
+        } else printf "%s\n%s", header, all
+        exit 0
+    }
+    if (mode != "aac") die("unsupported mode")
+    if (index(all,"waa-derived")) die("already derived")
+    rest=all; n=0; at=0; pos=1
+    while (match(rest,/<stream_media>[[:space:]]*<type>PCM_48KHZ_2<\/type>/)) {
+        n++; at=pos+RSTART-1; len=RLENGTH; pos=at+len; rest=substr(all,pos)
+    }
+    if (n != 1) die("stream_media: " n " matches")
+    seg=substr(all,at,len); sub(/PCM_48KHZ_2/,"AAC_LC_48KHZ_2",seg)
+    all=substr(all,1,at-1) seg substr(all,at+len)
+    printf "%s", all
+}
+'
+# waa_derive LIVE MODE OUT: OUT, or no OUT and 1.
+waa_derive() {
+    waa_d_tmp=$3.src.$$
+    rm -f "$3" "$waa_d_tmp" "$3.body.$$" "$3.new.$$" || return 1
+    if cp "$1" "$waa_d_tmp" && awk -v mode="$2" "$WAA_DERIVE_AWK" "$waa_d_tmp" > "$3.body.$$" &&
+        waa_d_src=$(hash "$waa_d_tmp") && waa_d_body=$(hash "$3.body.$$") &&
+        awk -v header="<!-- waa-derived mode=$2 src-sha256=$waa_d_src body-sha256=$waa_d_body -->" \
+            "$WAA_DERIVE_AWK" "$3.body.$$" > "$3.new.$$" &&
+        [ "$(wc -l < "$3.new.$$")" -eq $(($(wc -l < "$waa_d_tmp") + 1)) ] &&
+        chmod 0600 "$3.new.$$" && { [ -n "$ROOT" ] || chown 0 "$3.new.$$"; } && mv -f "$3.new.$$" "$3"; then
+        rm -f "$waa_d_tmp" "$3.body.$$"
+        return 0
+    fi
+    rm -f "$3" "$waa_d_tmp" "$3.body.$$" "$3.new.$$"
+    return 1
+}
+# While wireless is on (guard/waa-on): the derived files and stream-mode
+# (RESET=1: aac, for INSTALL and TURN ON; 0 keeps a valid mode, rebaseline);
+# while it is off: none of them.
+waa_stream_sync() {
+    if [ -f "$BASE/guard/waa-on" ] && [ ! -L "$BASE/guard/waa-on" ]; then waa_stream_prepare "$1"; else waa_stream_remove; fi
+}
+# The derived files and (RESET=1, or when absent or not a mode) stream-mode.
+waa_stream_prepare() {
+    [ -d "$BASE/waa" ] && [ ! -L "$BASE/waa" ] || return 1
+    for waa_s in UCP:aap-ucp plain:aap-plain; do
+        waa_s_live=$ROOT/etc/aap_system_attributes.xml
+        [ "${waa_s%%:*}" = plain ] || waa_s_live=$ROOT/etc/aap_system_attributes_UCP.xml
+        waa_s_out=$BASE/waa/${waa_s#*:}.aac.xml
+        if [ -L "$waa_s_live" ] || [ ! -f "$waa_s_live" ] || ! waa_derive "$waa_s_live" aac "$waa_s_out"; then
+            remove_entry "$waa_s_out" || return 1
+        fi
+    done
+    waa_s_now=
+    if [ -f "$BASE/waa/stream-mode" ] && [ ! -L "$BASE/waa/stream-mode" ]; then
+        waa_s_now=$(sed -n '1p' "$BASE/waa/stream-mode" 2>/dev/null) || waa_s_now=
+    fi
+    [ "$1" = 1 ] || case "$waa_s_now" in stock|aac) return 0;; esac
+    remove_entry "$BASE/waa/stream-mode" && printf 'aac\n' > "$BASE/waa/stream-mode.new.$$" &&
+        chmod 0600 "$BASE/waa/stream-mode.new.$$" && { [ -n "$ROOT" ] || chown 0 "$BASE/waa/stream-mode.new.$$"; } &&
+        mv -f "$BASE/waa/stream-mode.new.$$" "$BASE/waa/stream-mode"
+}
+# TURN OFF, REMOVE and every install that does not prepare wireless.
+waa_stream_remove() {
+    [ -d "$BASE/waa" ] && [ ! -L "$BASE/waa" ] || return 0
+    for waa_s in $WAA_STREAM_FILES stream-mode; do
+        remove_entry "$BASE/waa/$waa_s" || return 1
+    done
 }
 # A current base stick has the two recovery digests, without the optional
 # scripts. Only use installed code of the revision this stick understands.
@@ -797,7 +903,8 @@ waa_guard_off() {
         waa_answer=$(MX5DR_GUARD_ROOT=$ROOT "$waa_guard" waa-cancel 2>/dev/null) || return 1
         case "$waa_answer" in waa_cancel=absent|waa_cancel=revoked) waa_off=${waa_answer#waa_cancel=};; esac
     fi
-    [ "$waa_off" != unclear ]
+    [ "$waa_off" != unclear ] || return 1
+    waa_stream_remove || : # off: no derived file, no mode file (menu 6 removes leftovers)
 }
 waa_disarm() {
     if [ ! -d "$BASE/guard" ] || [ -L "$BASE/guard" ]; then return 0; fi

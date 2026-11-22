@@ -24,7 +24,7 @@
  *     build), so the next start offers what the phone uses.
  *   - The adapter kept the stock file although the shim handed on the derived one (offer=stock: the slot repair
  *     was not armed in aap_service): a stock start; why=slot-unarmed on the row, the file is not changed.
-   - Media pushes in an aac start only to a media player whose construction the adapter did not see (its AAC passed
+ *   - Media pushes in an aac start only to a media player whose construction the adapter did not see (its AAC passed
  *     raw, no other count moved: unknown_media_pushes) -> stock, why=aac-unknown-player.
  * The aac-* rules are also judged during an active session, at each minute sample (stream_session_check): the
  * first that holds writes stock at once with a stream_lowered row, so a session that ends with the CMU going down
@@ -50,12 +50,9 @@
 #include "daemon.h"
 #include "stream.h"
 #include <errno.h>
-#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/stat.h>
-#include <unistd.h>
 
 static const char *const keys[] = {"pid", "starts", "wrapped", "errors", "push_fail", "oversize", "no_config",
                                    "bad_config", "pcm_media_players", "pcm_media_pushes", "aac_bytes",
@@ -103,11 +100,11 @@ static const char *broken(const struct stream_in *in)
           * phone, also after earlier music of the session) plays nothing; an earlier Start whose audio never
           * played within 5 s is kept by the adapter (unplayed) when a later Start replaced it */
          : in->unplayed || (in->starts && in->unit_ms >= in->start_ms && in->unit_ms && !in->playing
-           && in->now_ms - in->unit_ms >= 5000) ? "aac-not-playing"
+           && in->now_ms - in->unit_ms >= AAC_PLAY_MS) ? "aac-not-playing"
          /* after PLAYING the stock push refused 500 units in a row (-2, its only refusal; about 10 s of AAC-LC
           * 48 kHz units): the phone sends, nothing plays. Before PLAYING a run is the ordinary wait for the
           * activation. push_fail (any other answer) never counts on this firmware: no rule */
-         : in->playing && in->wait_run >= 500 ? "aac-push-wait"
+         : in->playing && in->wait_run >= AAC_WAIT_RUN ? "aac-push-wait"
          /* the media went to a player the adapter never saw constructed (hy4 R5): its AAC passed raw and no
           * other counter moved */
          : in->unknown_media_pushes && !known ? "aac-unknown-player" : 0;
@@ -171,15 +168,8 @@ static void counters(long long v[NKEYS], long long *start_ms, long long *playing
         if (word(buf, words[i], g_words[i], sizeof g_words[i])) strcpy(g_words[i], "-");
 }
 
-void stream_init(void)
-{
-    long long s, p, g, u, w;
-    counters(base, &s, &p, &g, &base_gap_at, &u, &w);
-    base_start = s;
-}
-
-/* A wireless offer starts (before the phone can connect): the adapter's counts so far are not its session's
- * (a wired session in the same start, an earlier offer) */
+/* A wireless offer starts (before the phone can connect), and once at the daemon's start: the adapter's counts
+ * so far are not its session's (a wired session in the same start, an earlier offer, an earlier daemon) */
 void stream_offer_start(void)
 {
     long long s, p, g, u, w;

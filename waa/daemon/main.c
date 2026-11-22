@@ -1434,7 +1434,7 @@ static int run(void)
     /* Recovery may wait for an old arm or for a previous radio worker.
        Fence both before starting a new AP, while the parent services BCA. */
     struct receiver initial;
-    stream_init(); /* stream.c: the adapter's counts before this daemon's first session */
+    stream_offer_start(); /* stream.c: the adapter's counts before this daemon's first session */
     if (!shim_state(&initial)) {
         if (generation_ended(&initial))
             return ap_down();

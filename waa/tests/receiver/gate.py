@@ -197,12 +197,46 @@ def run_case(args, work, output, mode):
         print(f"PASS {mode} " + " -> ".join(statuses[:len(required)]), flush=True)
 
 
+def stream_session(args, work, output, label, text):
+    """One stream-mode session (stream.py): the fixture XML as given, TLS, discovery."""
+    case = output / label
+    case.mkdir()
+    (work / "fixture.xml").write_text(text)
+    (case / "attributes.xml").write_text(text)
+    with socket.socket() as reservation:
+        reservation.bind(("127.0.0.1", 0))
+        port = reservation.getsockname()[1]
+    arm = [args.proot, "-r", str(args.stock), "-w", "/tmp", "-b", f"{work}:/tmp",
+           "-b", f"{work}/dev:/dev", "-b", "/dev/null", "-b", "/dev/urandom", "-q", args.qemu]
+    with ExitStack() as stack:
+        env = {"PATH": os.defpath, "LC_ALL": "C", "WAA_REQUEST_Q": stack.enter_context(private_queue()),
+               "WAA_EVENT_Q": stack.enter_context(private_queue()),
+               "QEMU_SET_ENV": "LD_LIBRARY_PATH=/jci/lib:/usr/lib:/lib,LD_PRELOAD=/tmp/host_stubs.so"}
+        service_log, client_log = case / "service.log", case / "client.log"
+        service = stack.enter_context(child(arm + ["/usr/bin/aap_service", "disable_hm"], env, service_log))
+        wait_log(service, service_log, "waiting for thread exit")
+        client = stack.enter_context(child(arm + ["/tmp/receiver_client", str(port), "fixture"], env, client_log))
+        wait_log(client, client_log, "attributes 0\n")
+        wait_log(service, service_log, f"IPaddress=127.0.0.1, Port no={port},")
+        with connect(port, 3) as peer:
+            version_request(peer)
+            hello = client_hello(peer)
+            wait_log(client, client_log, "start transport 2 result 0\n")
+            tls, incoming, outgoing, auth = authenticate(peer, hello, work)
+            if auth != b"\x08\x00":
+                raise ValueError(f"{label}: expected successful AuthComplete, got {auth.hex()}")
+            response = discovery(peer, tls, incoming, outgoing)
+        (case / "ServiceDiscoveryResponse.pb").write_bytes(response)
+        return response, service_log.read_text(errors="replace")
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("stock", type=Path)
     for name in ("qemu", "proot", "cc"):
         parser.add_argument(name)
     parser.add_argument("--output", type=Path, help="create a new directory for logs and decrypted discovery")
+    parser.add_argument("--oem-xml", required=True, help="oem-aa-mod 0.10.0's aap_system_attributes_UCP.xml")
     args = parser.parse_args()
     args.stock = args.stock.resolve()
     with tempfile.TemporaryDirectory(prefix="waa-receiver-") as name:
@@ -222,6 +256,8 @@ def main():
         (work / "fixture.xml").rename(work / "baseline.xml")
         for mode in ("stock", "stock-ca", "reconnect", "usb", "expired"):
             run_case(args, work, output, mode)
+        import stream
+        stream.run(args, work, output, lambda label, text: stream_session(args, work, output, label, text))
 
 
 if __name__ == "__main__":

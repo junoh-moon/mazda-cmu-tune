@@ -1,6 +1,6 @@
 # Stock Android Auto receiver TCP gate
 
-Run `waa/tests/receiver/run.sh` on a Linux development host. It starts the pinned NA 74.00.324A service at its own entry point and a separate ARM client linked to the pinned AAP interface. The phone peer connects to loopback. Exit 0 means all five cases passed, 77 means a required input or tool is absent, and other nonzero exits are failures.
+Run `waa/tests/receiver/run.sh` on a Linux development host. It starts the pinned NA 74.00.324A service at its own entry point and a separate ARM client linked to the pinned AAP interface. The phone peer connects to loopback. Exit 0 means all five cases and the stream-mode cases passed, 77 means a required input or tool is absent, and other nonzero exits are failures.
 
 | Case | Assertion |
 |---|---|
@@ -15,3 +15,5 @@ The runner locates the private rootfs, qemu-arm, PRoot and ARM toolchain relativ
 The host supplies two private SysV queues, empty audio-player handles, an empty USB bus and the service's `disable_hm` option. The service and library exchange real IPC messages. All TLS cases that present a test phone certificate require the generated receiver identity at the peer. The fixture supplies keys through a temporary XML and runs the OEM verifier. Keys last for one run. A physical phone, CMU media output and a wired projection session remain hardware tests.
 
 [ARM client and ABI](client.c) · [Peer and framing](peer.py) · [Gate assertions](gate.py) · [Firmware fingerprints](stock.sha256)
+
+Stream mode ([stream.py](stream.py)): for the stock UCP attribute file and oem-aa-mod 0.10.0's (`WAA_OEM_XML`), the file as it is (stock) and the installer's derivation (aac, `waa/tests/stream_derive.py` runs `aa-dr/packaging/common.sh waa_derive`) go through TLS and discovery. Asserted: no XML error; video FPS_60 in both; PCM media only (stock) or PCM and AAC_LC 48 kHz/16/2 (aac); every stock service byte-identical in aac (the AAC sink is the only addition); the derived file differs from the live one in its header line and the media type line only.

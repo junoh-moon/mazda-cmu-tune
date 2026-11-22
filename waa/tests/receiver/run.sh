@@ -20,4 +20,7 @@ done
 (cd "$stock" && sha256sum --check --status "$here/stock.sha256") || { echo "FAIL firmware fingerprint" >&2; exit 1; }
 export PYTHONDONTWRITEBYTECODE=1
 python3 -c 'import cryptography' || skip 'Python cryptography is required for fixture identities'
-exec python3 "$here/gate.py" "$stock" "$qemu" "$proot" "$cc" "$@"
+# Stream-mode cases: oem-aa-mod 0.10.0's attribute file, which the owner's car runs (stream.py).
+oem_xml=${WAA_OEM_XML:-"$main/private/research/oem-aa-mod/pkg-0.10.0/resources/aap_system_attributes_UCP.xml"}
+[ -r "$oem_xml" ] || skip "missing oem-aa-mod attribute XML $oem_xml"
+exec python3 "$here/gate.py" "$stock" "$qemu" "$proot" "$cc" --oem-xml "$oem_xml" "$@"

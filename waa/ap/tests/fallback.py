@@ -15,6 +15,7 @@ from radio_fixture import radio_fixture, wait_worker
 ap = Path(__file__).resolve().parents[1] / "ap.sh"
 CREDS = "AA fallback\nfallback-secret-1\n"
 MARK = "state/ap-tuned-refused"
+TRY = "state/ap-tuned-try"   # written before a tuned radio start, removed once the AP is ready
 
 
 def rows_of(text):
@@ -58,8 +59,26 @@ with tempfile.TemporaryDirectory(prefix="waa-ap-fallback-") as tmp:
     assert config_rows(rows) == ["hostapd_config profile=tuned reason=first-choice"], rows
     assert config.splitlines()[-3:] == tuned_lines, config
     assert (d / "hostapd-configs").read_text() == "tuned\n"
-    assert not (d / MARK).exists()
+    assert not (d / MARK).exists() and not (d / TRY).exists()
     plain = "\n".join(config.splitlines()[:-3]) + "\n"
+
+    # An earlier start did not survive its tuned radio start (the CMU died there: the mark it wrote
+    # before the start is still on flash): this start uses plain and does not try tuned again.
+    (d / TRY).write_text("")
+    rows, config = session(d, env)
+    assert (d / "hostapd-configs").read_text() == "plain\n"
+    assert config == plain, config
+    assert config_rows(rows) == ["hostapd_config profile=plain reason=tuned-unfinished"], rows
+    assert (d / TRY).exists()
+    (d / TRY).unlink()
+
+    # The mark cannot be written (a directory in its place): tuned is not tried at all.
+    (d / TRY).mkdir()
+    rows, config = session(d, env)
+    assert (d / "hostapd-configs").read_text() == "plain\n"
+    assert config == plain, config
+    assert config_rows(rows) == ["hostapd_config profile=plain reason=no-try-record"], rows
+    (d / TRY).rmdir()
 
     # hostapd exits with the tuned lines: the same start runs the plain file,
     # byte for byte, and the unit remembers it.
@@ -74,6 +93,7 @@ with tempfile.TemporaryDirectory(prefix="waa-ap-fallback-") as tmp:
     # The tuned try leaves its evidence before the plain one starts.
     assert rows.index("hostapd raw_state=") < rows.index("profile=plain"), rows
     assert (d / MARK).exists() and oct((d / MARK).stat().st_mode & 0o777) == "0o600"
+    assert not (d / TRY).exists()
     assert "fallback-secret-1" not in (d / MARK).read_text()
 
     # The next start goes straight to plain and says why.

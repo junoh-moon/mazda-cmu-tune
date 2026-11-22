@@ -483,7 +483,14 @@ trap 'touch "$s/stop"' HUP INT TERM
 # file) keeps the plain file: the record sits in the daemon's state directory,
 # which survives reboots, so a refusing unit does not pay the retry each start.
 refused=${WAA_STATE:-/data_persist/waa}/ap-tuned-refused
-if [ -f "$refused" ]; then profile=plain; reason=remembered; else profile=tuned; reason=first-choice; fi
+# The tuned file is new at the radio start, and a CMU that died inside that start would die there at
+# every start (nothing reports it, and the stick's screen may come too late to turn wireless off). So a
+# mark goes to flash before a tuned start and is removed once the AP is ready: a start that finds it
+# left behind uses the plain file, the configuration the car has run.
+tried=${WAA_STATE:-/data_persist/waa}/ap-tuned-try
+if [ -f "$refused" ]; then profile=plain; reason=remembered
+elif [ -e "$tried" ] && [ ! -d "$tried" ]; then profile=plain; reason=tuned-unfinished
+else profile=tuned; reason=first-choice; fi
 write_configs "$profile" || die 'cannot write private AP configuration'
 unset key
 : > "$s/leases" || die 'cannot create lease file'
@@ -497,6 +504,11 @@ touch "$s/address.owned" && ip addr add "$ap_ip/24" dev wlan0 || die 'cannot ass
 add_rules || exit 1
 log "starting radio at uptime $(uptime_s)"
 diag=start_evidence
+# printf, not ":": a failed redirection of a special built-in would end this shell
+if [ "$profile" = tuned ] && ! { printf '' > "$tried" && sync; } 2>/dev/null; then
+    plain_config || die 'cannot write private AP configuration'   # no mark, no tuned try
+    profile=plain; reason=no-try-record
+fi
 # The last hostapd_config row before "ready" names the file in force.
 log "hostapd_config profile=$profile reason=$reason"
 if ! start_ap; then
@@ -521,6 +533,8 @@ if [ "$profile/$reason" = plain/first-choice ]; then
         log 'hostapd_config remembered=no'
     fi
 fi
+# This start survived its tuned try (as tuned, or as its plain fallback): the mark goes.
+if [ "$reason" = first-choice ]; then rm -f "$tried" 2>/dev/null && sync || :; fi
 diag=
 born=$(awk '{print $22}' "/proc/$$/stat") || die 'cannot identify supervisor'
 printf '%s %s %s\n' "$owner" "$$" "$born" > "$s/ready.tmp" && mv "$s/ready.tmp" "$s/ready" || die 'cannot mark AP ready'

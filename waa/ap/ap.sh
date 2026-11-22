@@ -566,17 +566,21 @@ radio_reg() {
 # scan the kernel still runs after a timeout is cancelled by hostapd's own type
 # change (stock mac80211: ieee80211_if_change_type -> ieee80211_do_stop ->
 # ieee80211_scan_cancel -> the driver's wl1271_op_cancel_hw_scan).
-# The scan is a measurement and must never be the reason a start fails twice: a
-# record goes to flash before it (flushed alone, as the try mark) and is removed after
-# it; a start that finds it (the CMU died in a scan) skips the scan from then on
-# (delete ap-scan-try to scan again). A start after an unfinished tuned start
-# (the try mark) is a recovery start: no optional radio operation in it. Without a
-# writable record the scan runs unprotected, as before (the try mark fails there too).
+# The scan is a measurement and must never be the reason a start fails twice. It has no
+# record of its own: on a tuned start the try mark is on flash before it (one commit for the
+# whole window), so a CMU that dies in the scan counts as an unfinished tuned start, and the
+# plain recovery start after it does not scan. After a second one the unit stays plain and
+# never scans again until INSTALL: the row says so. A tuned start whose mark could not be
+# written (it falls back to plain) does not scan either. A start plain for a stable reason
+# (the refusal record) scans without a mark, as before 7a5cdf1.
 radio_scan() {
     scan_from=; scan_to=; scan_ms=-
-    if [ "$had_mark" = 1 ]; then log 'radio_scan n/a why=skipped-after-unfinished ms=-'; return 0; fi
-    if [ -e "$scan_try" ]; then log 'radio_scan n/a why=skipped-scan-unfinished ms=-'; return 0; fi
-    echo 1 | dd of="$scan_try" conv=fsync 2>/dev/null || rm -f "$scan_try" 2>/dev/null || :
+    case $reason in
+        tuned-unfinished) scan_why=skipped-after-unfinished; [ "$unfinished" -lt 2 ] || scan_why=skipped-unfinished-twice;;
+        no-try-record) scan_why=no-mark;;
+        *) scan_why=;;
+    esac
+    if [ -n "$scan_why" ]; then log "radio_scan n/a why=$scan_why ms=-"; return 0; fi
     scan_from=$(uptime_ms) || scan_from=
     scan_out=$(busybox timeout -t 3 -s KILL iw dev wlan0 scan 2>/dev/null 8>&- 9>&-); scan_rc=$?
     scan_to=$(uptime_ms) || scan_to=
@@ -588,7 +592,6 @@ radio_scan() {
         case $scan_row in n=*) ;; aborted) scan_row='n/a why=aborted';; *) scan_row='n/a why=empty';; esac
     fi
     scan_out=
-    rm -f "$scan_try" 2>/dev/null || :
     log "radio_scan $scan_row ms=$scan_ms"
 }
 
@@ -657,8 +660,8 @@ start_child() {
 # hostapd never reported ENABLED; $fell: the reason a tuned start falls back.
 start_ap() {
     ready_facts=no
-    # A stop request since the last check (one while the try mark is flushed, or
-    # while a refused tuned hostapd was stopped) launches nothing (adv13b 1).
+    # A stop request since the last check (one during the ownership recheck, the address
+    # and rules, or while a refused tuned hostapd was stopped) launches nothing (adv13b 1).
     [ ! -f "$s/stop" ] || { log "stopped before the radio start profile=$profile"; exit 0; }
     start_child hostapd hostapd "$s/hostapd.conf" || {
         failed="could not start hostapd, inspect $s/hostapd.log"; fell=tuned-exited; return 1; }
@@ -777,12 +780,14 @@ trap 'touch "$s/stop"' HUP INT TERM
 # file) keeps the plain file: the record sits in the daemon's state directory,
 # which survives reboots, so a refusing unit does not pay the retry each start.
 refused=${WAA_STATE:-/data_persist/waa}/ap-tuned-refused
-# The tuned file is new at the radio start, and a CMU that died inside that start would die there at
-# every start (nothing reports it, and the stick's screen may come too late to turn wireless off). So a
-# mark goes to flash before a tuned start and is removed once the AP is ready: a start that finds it
-# left behind uses the plain file, the configuration the car has run.
+# The tuned file and the neighbour scan are new at the radio start, and a CMU that died inside that
+# start would die there at every start (nothing reports it, and the stick's screen may come too late to
+# turn wireless off). So a mark goes to flash before a tuned start's scan and is removed once the AP is
+# ready: a start that finds it left behind uses the plain file, the configuration the car has run, and
+# no scan.
 tried=${WAA_STATE:-/data_persist/waa}/ap-tuned-try
-scan_try=${WAA_STATE:-/data_persist/waa}/ap-scan-try
+# Every ap-* file in the state directory is a start record of this script: INSTALL forgets them
+# all (aa-dr/packaging/common.sh provision_waa_state).
 # The mark holds the number of tuned starts in a row that did not finish ("1", "2";
 # empty or unreadable counts 1). A plain start that reaches ready after the first
 # writes "1 retry": the next start tries tuned once more (tuned-retry, writing
@@ -808,28 +813,12 @@ flock -u 8 || die 'cannot release control lock'
 preflight
 [ ! -f "$s/stop" ] || exit 0
 diag=
-radio_reg
-# No radio action after a stop request; the scan ends before the address, the
-# firewall and the try mark, outside the window start_ap checks (its own check).
-[ ! -f "$s/stop" ] || exit 0
-radio_scan
-[ ! -f "$s/stop" ] || exit 0
-recheck_owner
-radio_memory
-cat "$sys/address" > "$s/station.mac" || die 'cannot record the station MAC'
-touch "$s/address.owned" && ip addr add "$ap_ip/24" dev wlan0 || die 'cannot assign AP IPv4'
-add_rules || exit 1
-radio_from=$(uptime_ms) || radio_from=
-# pre_ms: the worker's first step to here (preflight, radio_reg, radio_scan, the address and
-# rules); start_ms on the ready row counts from here. Their sum is the worker's time to ready.
-pre_ms=-; [ -z "$worker_from" ] || [ -z "$radio_from" ] || pre_ms=$((radio_from - worker_from))
-log "starting radio at uptime $(uptime_s) pre_ms=$pre_ms tuned_mark=$had_mark refused=$had_refused"
-diag=start_evidence
-# The mark is flushed alone: dd conv=fsync (the car's BusyBox 1.19.2 dd fsyncs
-# once it has written, hence one byte), never a whole-system sync, which at
-# ~50 s of uptime waits for the stock boot's writes (car, v1.6.3: the AP start
-# took 12.1 s against 6.5 s). On the car's relfs (Reliance) a file's fsync
-# commits the volume's transaction, its directory entry included.
+# The try mark of a tuned start, before radio_reg and the scan: one flash commit covers the scan,
+# the ownership recheck, the address and rules and the tuned hostapd. Flushed alone: dd conv=fsync
+# (the car's BusyBox 1.19.2 dd fsyncs once it has written, hence one byte), never a whole-system
+# sync, which at ~50 s of uptime waits for the stock boot's writes (car, v1.6.3: the AP start
+# took 12.1 s against 6.5 s). On the car's relfs (Reliance) a file's fsync commits the volume's
+# transaction, its directory entry included.
 mark_ms=-
 if [ "$profile" = tuned ]; then
     mark_from=$(uptime_ms) || mark_from=
@@ -842,6 +831,24 @@ if [ "$profile" = tuned ]; then
         profile=plain; reason=no-try-record
     fi
 fi
+radio_reg
+# No radio action after a stop request; the scan ends before the address and the
+# firewall, outside the window start_ap checks (its own check).
+[ ! -f "$s/stop" ] || exit 0
+radio_scan
+[ ! -f "$s/stop" ] || exit 0
+recheck_owner
+radio_memory
+cat "$sys/address" > "$s/station.mac" || die 'cannot record the station MAC'
+touch "$s/address.owned" && ip addr add "$ap_ip/24" dev wlan0 || die 'cannot assign AP IPv4'
+add_rules || exit 1
+radio_from=$(uptime_ms) || radio_from=
+# pre_ms: the worker's first step to here (preflight, the try mark's write, radio_reg, radio_scan,
+# the recheck, the address and rules); start_ms on the ready row counts from here. Their sum is
+# the worker's time to ready.
+pre_ms=-; [ -z "$worker_from" ] || [ -z "$radio_from" ] || pre_ms=$((radio_from - worker_from))
+log "starting radio at uptime $(uptime_s) pre_ms=$pre_ms tuned_mark=$had_mark refused=$had_refused"
+diag=start_evidence
 # The last hostapd_config row before "ready" names the file in force.
 log "hostapd_config profile=$profile reason=$reason"
 if ! start_ap; then

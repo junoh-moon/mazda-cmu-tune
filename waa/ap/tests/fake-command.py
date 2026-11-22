@@ -170,8 +170,9 @@ elif name == "iw":
             if os.environ.get("FAKE_SCAN_SLEEP"):  # under the car's real timeout applet
                 time.sleep(float(os.environ["FAKE_SCAN_SLEEP"]))
             sys.exit(137)
-        if (d / "state/ap-scan-try").exists():  # the scan record is on flash while the scan runs
-            (d / "scan-record-seen").touch()
+        (d / "scan-started").touch()
+        if (d / "state/ap-tuned-try").exists():  # the try mark is on flash while the scan runs
+            (d / "scan-mark-seen").touch()
         if (d / "scan-takes-owner").exists():  # the stock side takes wlan0 while the scan runs
             what = (d / "scan-takes-owner").read_text().strip()
             if what == "nms":
@@ -181,7 +182,6 @@ elif name == "iw":
         if (d / "scan-sleep").exists():  # a slow scan inside its bound (its seconds)
             time.sleep(float((d / "scan-sleep").read_text()))
         if (d / "scan-waits-stop").exists():  # a scan in progress while "down" asks the worker to stop
-            (d / "scan-started").touch()
             deadline = time.monotonic() + 3
             while not (d / "ap/stop").exists() and time.monotonic() < deadline:
                 time.sleep(.02)

@@ -238,6 +238,10 @@ check 'install: CMU TUNE on, AA DR follows the new files' 'ct_on && [ "$(regs)" 
 check 'install: the two XM voice plugins are renamed' 'xm_hidden'
 check 'install: the no-radio and CarPlay idle-wait edits are in their libraries' 'nr_on'
 check 'install: TouchTune ran last from a /tmp copy with its entry restored, and set drive touch' 'tt_ran && grep -q "^staged-entry$" "$F/tt.calls" && dt_is_on'
+# The progress window is started in the background (show_progress) and touch.sh ends right
+# after it: its text reaches the dialog log a moment later. Under load (eight suites at once,
+# the car's BusyBox under qemu) this check read the log before the line was there, twice.
+n=0; while ! grep -q "Done. Restarting" "$DLOG" && [ "$n" -lt 30 ]; do sleep 1; n=$((n + 1)); done
 check 'install: no second restart after TouchTune, but its restart is watched' '! restarted && grep -q "Done. Restarting" "$DLOG" && grep -q "^touchtune: it requested the restart; watcher armed" "$LOG_U"'
 n=0; while ! grep -q "fixture: reboot skipped" "$LOG_U" && [ "$n" -lt 10 ]; do sleep 1; n=$((n + 1)); done
 check 'install: watcher fires if the unit is still up' 'grep -q "still up 1 s after SafeReboot" "$LOG_U"'

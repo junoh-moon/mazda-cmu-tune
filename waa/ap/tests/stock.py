@@ -189,5 +189,7 @@ with tempfile.TemporaryDirectory(prefix="waa-ash-") as tmp:
     later = (d / "calls").read_text()[len(before):]
     assert r.returncode == 0 and "stopped before the radio start profile=tuned" in r.stderr, r
     assert "\nhostapd " not in "\n" + later and "\nudhcpd " not in "\n" + later, later
+    # ... and the try mark this worker made goes again (an orderly stop).
+    assert not (d / "state-stop/ap-tuned-try").exists() and "try=cleared reason=stopped" in r.stderr, r
     (d / "bin/sync").unlink()
 print("PASS stock ash up/status/down, private bus, owned rules, children, no-adapter refusals, the car's timeout and the bounded scan")

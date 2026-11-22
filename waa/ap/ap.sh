@@ -585,10 +585,22 @@ report_exit() {
         log "$1 exited status=$status_code"
     fi
 }
+# The try mark stands for "the CMU did not survive a tuned start". A worker
+# that made it and then ends in order on a stop request (TURN OFF, SAVE LOGS,
+# an INSTALL pressed while the radio starts), before any fallback and with a
+# clean release, proves the opposite: the mark goes. An inherited mark, a
+# fault exit, a failed release or a tuned try that already failed keep it.
+made_try=no
 finish() { rc=$?; trap - EXIT
+    stop_seen=no; [ ! -f "$s/stop" ] || stop_seen=yes
     report_exit hostapd "${host_pid:-}"
     report_exit dhcp "${dhcp_pid:-}"
-    cleanup || { error 'cleanup incomplete, retry down'; rc=1; }; exit "$rc"; }
+    cleanup || { error 'cleanup incomplete, retry down'; rc=1; }
+    if [ "$rc/$stop_seen/$made_try/${profile:-}" = 0/yes/yes/tuned ] && [ -e "$tried" ] &&
+        rm -f "$tried" 2>/dev/null; then
+        sync; log 'hostapd_config try=cleared reason=stopped'
+    fi
+    exit "$rc"; }
 trap finish EXIT
 trap 'touch "$s/stop"' HUP INT TERM
 # A unit whose radio refused the tuned lines once (and then ran the plain
@@ -623,7 +635,7 @@ add_rules || exit 1
 log "starting radio at uptime $(uptime_s)"
 diag=start_evidence
 # printf, not ":": a failed redirection of a special built-in would end this shell
-if [ "$profile" = tuned ] && ! { printf '' > "$tried" && sync; } 2>/dev/null; then
+if [ "$profile" = tuned ] && ! { printf '' > "$tried" && made_try=yes && sync; } 2>/dev/null; then
     plain_config || die 'cannot write private AP configuration'   # no mark, no tuned try
     profile=plain; reason=no-try-record
 fi

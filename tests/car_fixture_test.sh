@@ -392,6 +392,9 @@ printf 'seg 1\n' | gzip > "$L/meters.txt.000001.gz"; printf 'seg 2\n' > "$L/mete
 printf 'ds 7\n' | gzip > "$L/meters.txt.ds.000007.gz"; printf 'old 0.7.6\n' > "$L/meters.txt.slip.1"
 printf 'x' > "$L/meters.txt.000003.gz.tmp.999999"; : > "$L/meters.txt.000003.gz.busy.999999"   # a stopped gzip: not copied, not waited for
 printf 'touch_confirmed\n' > "$L/ui-confirm.txt"
+# a rollback record the touch screen moved to seen/ although its USB copy had failed (before
+# v1.6.3 it moved them whatever the copy did: Codex survey 2026-11-22 item 3)
+mkdir -p "$L/seen"; printf 'result=restored\n' > "$L/seen/rollback-9.txt"
 cp -r "$L" "$F/orig-logs"
 printf 'VEHICLE_TYPE=J03 GPS=LEGACY\n' > "$F/data_persist/vehicleType.txt"   # made-up content; lds_AntennaType.txt is left missing
 # the stock vehicle database (SMDB layout of cmumetersd.c), made-up values; it also holds a position
@@ -418,9 +421,10 @@ check 'export: signals.txt: both VBS methods noted (no bus tool here)' '[ "$(gre
 check 'export: signals.txt: only the asked database values (a binary as hex, a missing name and one without data yet said), not the position' '[ "$(sed -n "/^== smdb vdm_vdt_current_data$/,\$p" "$SG" | tr "\n" "|")" = "== smdb vdm_vdt_current_data|PAD_LVLCnt_FL hex 01020304|Battery_StateOfCharge 254|Headlight_OutputControl -2|PAD_LVLCnt_FR missing|PAD_LVLCnt_RL missing|PAD_LVLCnt_RR missing|Fpadunit_F missing|Fpadunit_R missing|FpadtotalFrnt missing|FpadtotalRear missing|BattTracSoc_Pc_Actl missing|Headlight_HiBeam_OutputStatus missing|RLS_Headlight_InputStatus missing|Oil_deteriorate_Level missing|" ] && ! grep -q -e Latitude -e VehicleSpeed -e 4242 "$SG"'
 same_log() { cmp -s "$F/orig-logs/$1" "$S1/$1"; }
 check 'export: every log copied to save-001 with status.txt' 'same_log meters.txt && same_log meters.txt.slip && same_log meters.txt.ds && same_log meters.txt.000001.gz && same_log meters.txt.000002 && same_log meters.txt.ds.000007.gz && same_log meters.txt.slip.1 && same_log boot-0002-aaaa0002.txt.gz && same_log boot-0014-01234567.txt && same_log ui-confirm.txt && [ -f "$S1/status.txt" ] && [ ! -e "$S1/meters.txt.000003.gz.tmp.999999" ] && [ ! -e "$S1/meters.txt.000003.gz.busy.999999" ]'
+check 'export: a rollback record left in seen/ is saved too (seen/), then deleted from the CMU' 'same_log seen/rollback-9.txt && [ ! -e "$L/seen/rollback-9.txt" ]'
 check 'export: verified closed logs deleted from the CMU' '[ ! -e "$L/meters.txt.000001.gz" ] && [ ! -e "$L/meters.txt.000002" ] && [ ! -e "$L/meters.txt.ds.000007.gz" ] && [ ! -e "$L/boot-0002-aaaa0002.txt.gz" ] && [ ! -e "$L/boot-0013-01234567.txt.gz" ]'
 check 'export: live logs, a 0.7.6 .1 file (its writer may still run), this boot record and ui-confirm stay; mark removed' '[ -f "$L/meters.txt.slip.1" ] && [ -f "$L/meters.txt" ] && [ -f "$L/meters.txt.slip" ] && [ -f "$L/meters.txt.ds" ] && [ -f "$L/boot-0014-01234567.txt" ] && [ -f "$L/ui-confirm.txt" ] && [ ! -e "$L/.saving" ]'
-check 'export: says how many were copied and deleted' 'echo "$o" | grep -q "Copied 11 logs to USB.$" && echo "$o" | grep -q "Deleted 5 saved logs from the CMU.$"'
+check 'export: says how many were copied and deleted' 'echo "$o" | grep -q "Copied 12 logs to USB.$" && echo "$o" | grep -q "Deleted 6 saved logs from the CMU.$"'
 printf 'seg 4\n' | gzip > "$L/meters.txt.000004.gz"; printf 'more\n' >> "$L/meters.txt"
 o=$(menu 5)
 check 'export again: a new folder; the first save is not overwritten' '[ -f "$USB_LOGS/save-002/meters.txt.000004.gz" ] && [ ! -e "$L/meters.txt.000004.gz" ] && same_log meters.txt && [ ! -e "$S1/meters.txt.000004.gz" ] && cmp -s "$L/meters.txt" "$USB_LOGS/save-002/meters.txt"'

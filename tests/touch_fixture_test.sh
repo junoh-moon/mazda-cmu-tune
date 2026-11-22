@@ -557,6 +557,12 @@ check 'root still rw after a failure (no helper said so): told at the end, RESTA
 rm -f "$F/proc/mounts" "$F/tt.hook"; reset; dt_on
 # finished automatic rollback: tidied up behind one notice
 printf '4\n0\n' | $SHELL_BIN "$U/cmutune/menu" >/dev/null 2>&1; echo reason=test > "$RB/rollback-6.txt"
+# the USB cannot be written (a file where its save folder goes): the record stays where it is, and
+# the notice says so (it was moved to logs/seen whatever the copy did: Codex survey 2026-11-22 item 3)
+rm -rf "$U/cmutune-logs"; : > "$U/cmutune-logs"
+touch_run
+check 'automatic rollback, USB not written: the record stays on the car, said so' 'grep -q "CMU TUNE removed itself" "$DLOG" && grep -q "not start twice); logs stay on car\." "$DLOG" && [ -f "$RB/rollback-6.txt" ] && [ ! -e "$RB/seen/rollback-6.txt" ] && grep -q "^rollback: records not saved to the USB" "$LOG_U" && ! restarted'
+rm -f "$U/cmutune-logs"; reset
 touch_run
 check 'automatic rollback: one notice, record archived, profiler off, AA DR follows, no restart' 'grep -q "CMU TUNE removed itself" "$DLOG" && [ ! -f "$RB/rollback-6.txt" ] && ! prof_on && pin_ok && ! restarted'
 rm -rf "$U/cmutune-logs"; reset

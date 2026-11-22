@@ -306,16 +306,19 @@ export_copy() {
     [ -n "$cur" ] || cur='*'   # boot unknown: every plain boot record counts as this boot's
     list=$ROOT/tmp/cmutune.save.$$
     : > "$list" || { EX_WHY='cannot write /tmp'; return 1; }
-    for f in "$L"/boot-*.txt "$L"/boot-*.txt.gz "$L"/rollback-*.txt "$L"/ui-confirm.txt "$L"/meters.txt "$L"/meters.txt.*; do
+    # seen/: rollback records the touch screen archived after showing them (an older version did
+    # that also when their USB copy had failed): copied into seen/, deleted once verified
+    for f in "$L"/boot-*.txt "$L"/boot-*.txt.gz "$L"/rollback-*.txt "$L"/ui-confirm.txt "$L"/meters.txt "$L"/meters.txt.* "$L"/seen/rollback-*.txt; do
         [ -f "$f" ] || continue
-        b=${f##*/}
-        case "$b" in *.tmp.*|*.busy.*) continue;; esac
+        b=${f#"$L"/}
+        case "$b" in *.tmp.*|*.busy.*) continue;; seen/*) mkdir -p "$dest/seen" || { EX_WHY='cannot write to USB'; rm -f "$list"; return 1; };; esac
         cp "$f" "$dest/$b" || { EX_WHY="copy failed: $b (USB full?)"; rm -f "$list"; return 1; }
         EX_N=$((EX_N + 1))
         # live: still written (or kept on the CMU); closed: deleted once verified. The .1 files of a
         # 0.7.6 daemon that may still run (it knows no mark) stay; 0.7.7 takes them over at start.
         case "$b" in
             meters.txt|meters.txt.slip|meters.txt.ds|meters.txt.1|meters.txt.slip.1|meters.txt.ds.1) echo "live $b";;
+            seen/*) echo "closed $b";;
             rollback-*|ui-confirm.txt|boot-*-$cur.txt) echo "live $b";;
             *) echo "closed $b";;
         esac >> "$list"

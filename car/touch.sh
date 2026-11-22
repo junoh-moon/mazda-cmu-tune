@@ -280,18 +280,31 @@ to_original() {
     reg=0
     if [ "${1:-}" = noalign ]; then :
     elif [ "$(sm_sum)" != "$before" ] || [ "${1:-}" = always ]; then mx5dr_align || reg=2; fi
-    archive_rollbacks
+    archive_rollbacks || :   # not saved: they stay, and the notice after the restart says so
     if ! run_menu 2 || [ "$(field "$(state 'profiler  :')")" != off ]; then
         log_line 'original: profiler not turned off'; return 1
     fi
     return "$reg"
 }
 
-# Rollback records are exported to the USB, then moved aside so the notice shows once.
+# Rollback records are exported to the USB, then moved aside so the notice shows once: only when
+# the save this made holds the same bytes of each (menu 5 checks every copy too). Otherwise they
+# stay where they are: the notice comes again and tries again, and SAVE LOGS takes them. 1 = not
+# saved (a full USB, Codex survey 2026-11-22 item 3).
 archive_rollbacks() {
     ls "$BASE"/logs/rollback-*.txt >/dev/null 2>&1 || return 0
-    run_menu 5 || :
-    mkdir -p "$BASE/logs/seen" 2>/dev/null && mv "$BASE"/logs/rollback-*.txt "$BASE/logs/seen/" 2>/dev/null
+    ar_before=$(ls -d "$USB"/cmutune-logs/save-* 2>/dev/null)
+    if run_menu 5 && grep -q 'Copied [0-9]* logs to USB' "$OUT" &&
+       ar_new=$(ls -d "$USB"/cmutune-logs/save-* 2>/dev/null | not_in "$ar_before") &&
+       [ -n "$ar_new" ] && [ "$(echo "$ar_new" | wc -l)" = 1 ]; then
+        ar_ok=yes; for r in "$BASE"/logs/rollback-*.txt; do cmp -s "$r" "$ar_new/${r##*/}" || ar_ok=no; done
+        if [ "$ar_ok" = yes ]; then
+            mkdir -p "$BASE/logs/seen" 2>/dev/null && mv "$BASE"/logs/rollback-*.txt "$BASE/logs/seen/" 2>/dev/null
+            return 0
+        fi
+    fi
+    log_line 'rollback: records not saved to the USB; they stay on the car'
+    return 1
 }
 
 # ---------------------------------------------------------------- unified INSTALL (v1.1.0)
@@ -736,12 +749,11 @@ finish_remove() {
             fr_ct=kept
             before=$(ls -d "$USB"/cmutune-logs/save-* 2>/dev/null)
             # its writers must have ended before the save (a record published during it would be
-            # deleted unsaved); logs/seen holds rollback records menu 5 does not copy
+            # deleted unsaved); menu 5 also copies the rollback records of logs/seen
             if ours_running; then log_line 'remove: CMU TUNE of this boot still runs; its files stay until a restart'
             elif fr_dir=$(logs_dir) && run_menu 5 && grep -q 'Copied [0-9]* logs to USB' "$OUT" &&
                 new=$(ls -d "$USB"/cmutune-logs/save-* 2>/dev/null | not_in "$before") &&
-                [ -n "$new" ] && [ "$(echo "$new" | wc -l)" = 1 ] && mv "$new" "$fr_dir/cmu-tune" &&
-                { [ ! -d "$BASE/logs/seen" ] || cp -r "$BASE/logs/seen" "$fr_dir/cmu-tune/seen"; } && sync; then
+                [ -n "$new" ] && [ "$(echo "$new" | wc -l)" = 1 ] && mv "$new" "$fr_dir/cmu-tune" && sync; then
                 run_menu 8 || :
                 ct_left || fr_ct=gone
             else log_line 'remove: CMU TUNE logs not saved to the USB; its files stay'; fi
@@ -847,8 +859,8 @@ after_rollback() {
         do_fix
         return 0
     fi
-    archive_rollbacks
     msg='CMU TUNE removed itself (screen did\nnot start twice); logs on the USB.'
+    archive_rollbacks || msg='CMU TUNE removed itself (screen did\nnot start twice); logs stay on car.'
     if [ "$reg" = ok ]; then note "$msg"; else note "$msg\n$(reg_msg)"; fi
 }
 

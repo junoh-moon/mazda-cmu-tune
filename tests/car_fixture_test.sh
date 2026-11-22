@@ -11,6 +11,8 @@ pass=0; failn=0
 ok() { pass=$((pass+1)); echo "ok   $*"; }
 bad() { failn=$((failn+1)); echo "FAIL $*"; }
 check() { if eval "$2"; then ok "$1"; else bad "$1"; fi; }
+# checkv <name> <condition> <command>: as check; on a failure it also runs <command> (the state read)
+checkv() { if eval "$2"; then ok "$1"; else bad "$1"; eval "$3" 2>&1 | sed 's/^/  | /'; fi; }
 
 F=$(mktemp -d)
 trap 'rm -rf "$F"' EXIT
@@ -712,7 +714,12 @@ check 'stock log: first ACC ON and first AA CONNECTED (earliest archive first; a
 check 'stock log: AA timeline (first CONNECTING and counts, link, version, scanner lines)' 'grep -qx "oem_aa_connecting=48.001" "$log" && grep -qx "oem_aa_connecting_count=2" "$log" && grep -qx "oem_aa_connected_count=2" "$log" && grep -qx "oem_starting_link=47.655" "$log" && grep -qx "oem_phone_version=59.271" "$log" && grep -qx "oem_gst_scanner_lines=2" "$log"'
 check 'stock log: only times, never the phone name or the log line' '! grep -q "Testphone" "$log" && ! grep -q "SessionStatusCb" "$log" && ! grep -q "AccPoller" "$log" && ! grep -q "GStreamer-WARNING" "$log"'
 check 'kernel USB: hub up, first 12 events of 1-1.1 with vendor:product, total count' 'grep -qx "usb_hub_up=16.509" "$log" && [ "$(grep -c "^usb_dev " "$log")" = 12 ] && [ "$(grep "^usb_dev " "$log" | head -n 2 | tr "\n" "|")" = "usb_dev 16.909 found 18d1:4ee1|usb_dev 17.390 disconnect|" ] && grep -qx "usb_dev 20.100 found 18d1:2d00" "$log" && grep -qx "usb_dev_events=16" "$log"'
-check 'kernel USB: no serial, product name or other port' '! grep -q "TESTSERIAL42" "$log" && ! grep -q "Testdongle" "$log" && ! grep -q "0424" "$log"'
+checkv 'kernel USB: no serial number' '! grep -q "TESTSERIAL42" "$log"' 'grep -n "TESTSERIAL42" "$log"'
+checkv 'kernel USB: no product name' '! grep -q "Testdongle" "$log"' 'grep -n "Testdongle" "$log"'
+# the other port's vendor id (0424): not in what the profiler wrote from the kernel log (usb_,
+# kernel_log=), and no raw line of that port anywhere. The rest of the log carries host numbers
+# (meminfo, free, top, the clock) that can hold the digits 0424 by chance.
+checkv 'kernel USB: no other port' '! grep -E "^(usb_|kernel_log=)" "$log" | grep -q "0424" && ! grep -q -e "idVendor=0424" -e "usb 1-1\.2" "$log"' 'grep -n -e "0424" -e "usb 1-1\.2" "$log"'
 check 'gstreamer: root home, registry size and mtime, children CPU of carplayd and aap_service' 'grep -qx "root_home=/home/r" "$log" && grep -Eq "^gst_registry=size=1234 mtime=[0-9]+$" "$log" && grep -qx "gst_child_cpu carplayd cutime=13 cstime=77" "$log" && grep -qx "gst_child_cpu aap_service cutime=21 cstime=9" "$log"'
 check 'per-core CPU: only the cpu0 and cpu1 lines, three times' '[ "$(grep -Ec "^cpu_stat (start|mid|snapshot) 120.00 cpu[01] " "$log")" = 6 ] && [ "$(grep -c "^cpu_stat " "$log")" = 6 ]'
 export CMUTUNE_OEM_MAX=200; uiboot 1300; unset CMUTUNE_OEM_MAX
@@ -737,6 +744,8 @@ done
 # ---- restart: stock SafeReboot first, /sbin/reboot as the fallback (lib.sh safe_reboot) ----
 # A fake dbus-send at $F/usr/bin/dbus-send answers as dbus.mode says; nothing ever restarts here.
 RBL=$F/rb.log
+# the detached restart watcher (lib.sh reboot_watch) that logs to $1 is gone: its lines are written
+watch_done() { n=0; while pgrep -f "cmutune-reboot-watch [0-9]+ $1 " >/dev/null; do [ "$n" -lt 300 ] || return 1; sleep 0.1; n=$((n + 1)); done; }
 sr() { : > "$RBL"; "$SHELL_BIN" -c '. "$1/lib.sh"; safe_reboot "$2"; echo "rc=$?"' sr "$PKG" "$RBL" 2>&1; }
 o=$(sr)
 check 'reboot: no dbus-send -> /sbin/reboot at once' 'echo "$o" | grep -q "^reboot: dbus-send missing; /sbin/reboot" && echo "$o" | grep -q "^fixture: reboot skipped" && echo "$o" | grep -q "^rc=0"'
@@ -762,7 +771,7 @@ check 'reboot: watcher holds neither lock fd' '[ -n "$wpid" ] && [ ! -e "/proc/$
 n=0; while ! grep -q 'fixture: reboot skipped' "$RBL" 2>/dev/null && [ "$n" -lt 10 ]; do sleep 1; n=$((n + 1)); done
 check 'reboot: still up after the wait -> watcher forces /sbin/reboot, logged' 'grep -q "^reboot: still up 2 s after SafeReboot; /sbin/reboot" "$RBL" && grep -q "^fixture: reboot skipped" "$RBL"'
 echo 109 > "$F/dbus.mode"
-o=$(CMUTUNE_REBOOT_WAIT=1 sr); sleep 2
+o=$(CMUTUNE_REBOOT_WAIT=1 sr); watch_done "$RBL"
 check 'reboot: 109 -> shutdown under way, nothing more' 'echo "$o" | grep -q "already under way (SafeReboot 109)" && ! echo "$o" | grep -q "fixture: reboot skipped" && [ ! -s "$RBL" ]'
 echo 110 > "$F/dbus.mode"; o=$(sr)
 check 'reboot: 110 -> /sbin/reboot at once' 'echo "$o" | grep -q "^reboot: SafeReboot refused (110); /sbin/reboot" && echo "$o" | grep -q "^fixture: reboot skipped"'
@@ -776,7 +785,7 @@ echo hang > "$F/dbus.mode"; rm -f "$F/dbus.pid"; o=$(CMUTUNE_DBUS_WAIT=2 sr)
 check 'reboot: no answer (TERM ignored) -> stopped after the wait, /sbin/reboot' 'echo "$o" | grep -q "^reboot: SafeReboot gave no answer in 2 s; /sbin/reboot" && echo "$o" | grep -q "^fixture: reboot skipped" && ! kill -0 "$(cat "$F/dbus.pid")" 2>/dev/null'
 check 'reboot: no temporary files left' '! ls "$F"/tmp/cmutune.sr.* >/dev/null 2>&1'
 echo 100 > "$F/dbus.mode"; mkdir -p "$F/usb"; : > "$F/usb/cmutune-touch-log.txt"
-o=$(CMUTUNE_REBOOT_WAIT=1 menu 6); sleep 2
+o=$(CMUTUNE_REBOOT_WAIT=1 menu 6); watch_done "$F/usb/cmutune-touch-log.txt"
 check 'menu 6: SafeReboot, watcher logs to the touch log' 'echo "$o" | grep -q "reboot: SafeReboot accepted" && grep -q "^reboot: still up 1 s" "$F/usb/cmutune-touch-log.txt"'
 rm -rf "$F/usr" "$F/dbus.mode" "$F/dbus.calls" "$F/dbus.pid"
 

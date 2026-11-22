@@ -422,30 +422,50 @@ class Trial(unittest.TestCase):
             self.assertLess(time.monotonic() - since, 7)
 
     def wakeups(self, seconds):
-        """The daemon's wakeups (voluntary and involuntary context switches) and
-        CPU ticks (utime+stime) over a wall-clock interval, each per second."""
+        """The daemon's wakeups (voluntary context switches) per second over a
+        wall-clock interval, and in self.cpu_ms its own CPU time in ms per
+        second. The CPU time is the scheduler's exact run time (schedstat):
+        utime+stime are sampled in 10 ms ticks, so one unlucky sample in a 3 s
+        window reads 3.3 ms/s for a process that used 0.1 ms. None where the
+        kernel has no schedstat or the daemon runs inside an emulator (the
+        MacBook's ARM run measured 1 tick in 3 s: that is qemu translating,
+        not the daemon working)."""
         def count():
             status = Path(f"/proc/{self.daemon.pid}/status").read_text()
-            stat = Path(f"/proc/{self.daemon.pid}/stat").read_text().rsplit(")", 1)[1].split()
-            return (sum(int(v) for v in re.findall(r"voluntary_ctxt_switches:\s+(\d+)", status)),
-                    int(stat[11]) + int(stat[12]))
+            try:
+                ran = int(Path(f"/proc/{self.daemon.pid}/schedstat").read_text().split()[0])
+            except (OSError, ValueError, IndexError):
+                ran = None
+            return (sum(int(v) for v in re.findall(r"voluntary_ctxt_switches:\s+(\d+)", status)), ran)
         before = count()
         time.sleep(seconds)
         after = count()
-        self.cpu_rate = (after[1] - before[1]) / seconds
+        exact = None not in (before[1], after[1]) and len(DAEMON) == 1
+        self.cpu_ms = (after[1] - before[1]) / 1e6 / seconds if exact else None
         return (after[0] - before[0]) / seconds
 
+    def assert_cpu(self, cpu_ms, what):
+        # Measured on the 4-core server while other jobs ran (two runs): idle
+        # 0.08-0.09, held dial 0.26-0.27 (its 180 ms AP poll), active session
+        # 0.09-0.12 ms/s. The v1.6.3 sampler alone cost 1.14 ms/s here (115 ms/s
+        # on the car, whose TCP table walk is far slower). 0.8 ms/s is three
+        # times the largest healthy value and below the regression.
+        if cpu_ms is None:
+            print(f"{what}: CPU not checked (no schedstat, or emulated)", flush=True)
+        else:
+            self.assertLessEqual(cpu_ms, 0.8, f"{what}: CPU ms a second")
+
     def test_idle_daemon_sleeps(self):
-        # The car (cmu-20261123-f7c4 boot record): the v1.6.3 daemon used about
-        # 830 system ticks a minute already before any session, from its start
-        # to the projection. Idle with the AP up and no dial, it must sleep:
-        # a few wakeups a second at most (its periodic BCA query, the timers).
+        # Idle with the AP up and no dial, the daemon must sleep: a few wakeups
+        # a second at most (its periodic BCA query, the timers). (The car's
+        # v1.6.3 log has no CPU row of the daemon before a session; `self_ms`
+        # on the resources rows now records it.)
         self.start()
         time.sleep(1)
         rate = self.wakeups(4)
-        print(f"idle wakeups/s {rate:.1f} ticks/s {self.cpu_rate:.2f}", flush=True)
+        print(f"idle wakeups/s {rate:.1f} cpu_ms/s {self.cpu_ms}", flush=True)
         self.assertLessEqual(rate, 3, f"idle daemon woke {rate:.1f} times a second")
-        self.assertLessEqual(self.cpu_rate, 1 / 60, "idle CPU ticks a second")
+        self.assert_cpu(self.cpu_ms, "idle")
 
     def test_session_daemon_sleeps(self):
         # The same on the car during the session (~690 ticks a minute): a held
@@ -456,21 +476,19 @@ class Trial(unittest.TestCase):
         self.expect_hold(link)
         time.sleep(1)
         held = self.wakeups(3)
-        held_cpu = self.cpu_rate
-        print(f"held wakeups/s {held:.1f} ticks/s {self.cpu_rate:.2f}", flush=True)
+        held_cpu = self.cpu_ms
+        print(f"held wakeups/s {held:.1f} cpu_ms/s {self.cpu_ms}", flush=True)
         (self.ap / "ready").touch()
         tcp = self.happy(link)
         self.logged("shim=active")
         time.sleep(1)
         active = self.wakeups(3)
-        print(f"active wakeups/s {active:.1f} ticks/s {self.cpu_rate:.2f}", flush=True)
+        print(f"active wakeups/s {active:.1f} cpu_ms/s {self.cpu_ms}", flush=True)
         # (a held dial polls at 180 ms for the AP by design: about 5.5 a second)
         self.assertLessEqual(held, 7, f"held dial: {held:.1f} wakeups a second")
         self.assertLessEqual(active, 3, f"active session: {active:.1f} wakeups a second")
-        # Budget: about 10 ticks (0.1 s of CPU) a minute on the car in every phase;
-        # this host is several times faster, so a tenth of that here.
-        self.assertLessEqual(held_cpu, 1 / 60, "held dial CPU ticks a second")
-        self.assertLessEqual(self.cpu_rate, 1 / 60, "active session CPU ticks a second")
+        self.assert_cpu(held_cpu, "held dial")
+        self.assert_cpu(self.cpu_ms, "active session")
         tcp.close()
 
     def test_handsfree_baseline_and_changes_without_dial(self):

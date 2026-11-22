@@ -256,7 +256,12 @@ int ap_worker_alive(void)
 int ap_release_journal(void)
 {
     char output[512];
-    int rc = command("down", 24000, output, sizeof output);
+    /* ap.sh "down" waits 35 s for the supervisor's teardown (its own sum: channel-switch probe
+       at its cap 7 s + drain 6 s + DHCP 3 s + hostapd 8 s + rules, address and link 3 s = 27 s,
+       about 28 s with the stop's notice); 5 s more for its start and its own cleanup. Timing
+       out here kills the worker's group mid-stop. stop_waa.sh waits 100 s for the stop entry
+       and 120 s for the daemon: two of these after a retire, 81 s, still fit (adv14 B-2). */
+    int rc = command("down", 40000, output, sizeof output);
     if (rc)
         note("ap_down_failed rc=%d", rc);
     return rc;

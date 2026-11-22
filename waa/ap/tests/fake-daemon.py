@@ -32,6 +32,9 @@ step = (d / "chsw").read_text().strip() if (d / "chsw").exists() else "follows"
 if step == "hang":  # what "busybox timeout -t 2 -s KILL" leaves (the fake busybox only execs)
     time.sleep(2)
     os.kill(os.getpid(), 9)
+elif step == "kernel-hang":  # killed at 2 s, but held in the kernel's request about 3 s more
+    time.sleep(5)
+    os.kill(os.getpid(), 9)
 elif step == "garbage":
     print("chsw sent=1 req=zero")
 elif step == "not-sent":  # no nl80211 family: the request is never sent

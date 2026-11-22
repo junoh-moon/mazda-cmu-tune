@@ -329,6 +329,10 @@ elif name == "udhcpd":
     assert args == ["-f", str(d / "ap/dhcp.conf")]
     if (d / "fail-dhcp").exists():
         sys.exit(1)
+    if (d / "dhcp-exit-delay").exists():  # a DHCP daemon that needs this long after TERM
+        import signal
+        delay = float((d / "dhcp-exit-delay").read_text())
+        signal.signal(signal.SIGTERM, lambda *_: (time.sleep(delay), os._exit(0)))
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     s.bind(("127.0.0.1", 0))
     inode = os.fstat(s.fileno()).st_ino

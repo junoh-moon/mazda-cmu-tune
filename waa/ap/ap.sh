@@ -235,6 +235,19 @@ drain_stations() {
 # About 4 s at most: each later step runs only while its own bound still fits.
 # Any failure leaves one "n/a" row and the teardown exactly as without it.
 chsw_budget=4000
+# The probe at its cap: the budget, plus about 3 s the kernel can hold the request while
+# the driver flushes and sends the firmware command (TI: 0.5 s flush, 2 s command).
+chsw_cap=$((chsw_budget + 3000))
+# The teardown after the probe at its documented worst: drain 6 s (its 4 s wait, one
+# count past it, the deletion), DHCP 3 s, hostapd 8 s, rules, address and link 3 s.
+teardown_ms=20000
+# "down" waits this long for the supervisor's lock after its stop request (whose time it
+# writes into the stop file). probe cap 7 s + teardown 20 s = 27 s, plus about 1 s for
+# the guard to see the stop and the trap to start: 28 s, 7 s of margin. The daemon
+# bounds "down" at 40 s (waa/daemon/ap.c: this wait, ap.sh's start and its own
+# cleanup); stop_waa.sh gives a lone "down" 45 s, the daemon's stop entry 100 s and
+# the daemon's exit 120 s (tests/teardown.py checks the order).
+down_wait=35
 chsw_now() { chsw_t=$(uptime_ms) && [ -n "$chsw_t" ] || chsw_t=$chsw_end; }
 chsw_left() { chsw_now; [ "$((chsw_end - chsw_t))" -ge "$1" ]; }
 chsw_na() { chsw_now; log "chsw_probe n/a why=$1${2:+ $2} ms=$((chsw_t - chsw_start))"; }
@@ -246,6 +259,10 @@ chsw_freq() {
 chsw_probe() {
     chsw_start=$(uptime_ms) && [ -n "$chsw_start" ] || return 0
     chsw_end=$((chsw_start + chsw_budget))
+    # What is left of "down"'s wait since the stop request must hold the probe at its cap
+    # and the teardown after it; otherwise "down" (and the daemon after it) gives up mid-stop.
+    chsw_rest=$((stop_at + down_wait * 1000 - chsw_start))
+    [ "$chsw_rest" -ge "$((chsw_cap + teardown_ms))" ] || { chsw_na budget "left_ms=$chsw_rest"; return 0; }
     chsw_sta=$(count_stations)
     case $chsw_sta in 0) return 0;; ''|*[!0-9]*) chsw_na stations; return 0;; esac
     # The guard compares hostapd's frequency: it must be gone (the supervisor waits for it at a stop).
@@ -316,7 +333,12 @@ cleanup() {
     read -r channel port saved_ip < "$s/request" && set_network "${saved_ip:-192.168.53.1}" || return 1
     chsw=no
     if [ "${1:-}" = 0 ] && [ -f "$s/ready" ] && [ -f "$s/stop" ] && [ ! -e "$s/chsw.done" ] &&
-        [ -e "${WAA_STATE:-/data_persist/waa}/daemon.stop" ]; then chsw=yes; fi
+        [ -e "${WAA_STATE:-/data_persist/waa}/daemon.stop" ]; then
+        chsw=yes
+        # The stop request's time ("down" writes it); a signal's stop is seen at once.
+        stop_at=; { read -r stop_at < "$s/stop"; } 2>/dev/null || :
+        case $stop_at in ''|*[!0-9]*) stop_at=$(uptime_ms) || chsw=no;; esac
+    fi
     rm -f "$s/ready" || return 1
     clean_rc=0
     drained=no
@@ -669,8 +691,10 @@ exec 8>"$s/control.lock" 9>"$s/session.lock"
 flock -n 8 || die 'another control request is in progress'
 if [ "$action" = down ]; then
     if ! flock -n 9; then
-        touch "$s/stop" || die 'cannot signal supervisor'
-        for delay in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do sleep 1; flock -n 9 && break; done
+        stop_at=$(uptime_ms) || stop_at=
+        printf '%s\n' "$stop_at" > "$s/stop" || die 'cannot signal supervisor'
+        waited=0
+        while [ "$waited" -lt "$down_wait" ]; do sleep 1; waited=$((waited+1)); flock -n 9 && break; done
         flock -n 9 || die 'timed out waiting for supervisor'
     fi
     rm -f "$s/stop" || die 'could not clear stop marker'

@@ -2380,6 +2380,23 @@ class Trial(unittest.TestCase):
             os.close(master)
         self.logged("held_link_ms=")
 
+    def test_down_bound_covers_the_supervisors_teardown(self):
+        # adv14 B-2: ap.sh "down" waits up to 35 s for the supervisor's teardown at an owner's
+        # stop (the channel-switch probe at its cap and the slowest teardown, 28 s). The daemon's
+        # bound on "down" must not end it first: a timeout kills the worker's group mid-stop.
+        # 30 s here: past the old 24 s bound, inside the new 40 s one.
+        self.start()
+        wait_for(lambda: (self.ap / "worker").exists())
+        (self.ap / "down-delay").write_text("30")
+        (self.state / "daemon.stop").mkdir()
+        self.assertEqual(self.daemon.wait(60), 0)
+        log = self.log()
+        self.assertNotIn("ap_timeout command=down", log)
+        row = next(r for r in log.splitlines() if " ap_cmd action=down " in r)
+        fields = dict(f.split("=", 1) for f in row.split()[2:])
+        self.assertEqual(fields["rc"], "0", row)
+        self.assertGreaterEqual(int(fields["ms"]), 30000, row)
+
     def test_stopped_dial_during_ap_cleanup(self):
         self.start()
         wait_for(lambda: (self.ap / "worker").exists())

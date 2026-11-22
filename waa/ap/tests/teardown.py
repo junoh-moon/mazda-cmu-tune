@@ -7,6 +7,7 @@ fake iw writes those kernel lines when the type changes with a station left.
 """
 
 import os
+import re
 import subprocess
 import tempfile
 import time
@@ -21,7 +22,7 @@ FAULTS = ("failed to initiate cmd remove peer", "Hardware recovery")
 PHONE_IP = "192.168.53.100"
 
 
-def session(d, env, setup=(), phone=True, before_down=None, worker_rc=0):
+def session(d, env, setup=(), phone=True, before_down=None, worker_rc=0, down_timeout=30):
     """One AP session with the phone joined, ended by "down"; returns the worker's rows."""
     for marker, value in setup:
         (d / marker).write_text(value)
@@ -34,7 +35,7 @@ def session(d, env, setup=(), phone=True, before_down=None, worker_rc=0):
         if before_down:
             before_down(p)
         began = time.monotonic()
-        r = subprocess.run([ap, "down"], env=env, capture_output=True, text=True, timeout=30)
+        r = subprocess.run([ap, "down"], env=env, capture_output=True, text=True, timeout=down_timeout)
         rows = p.stderr.read()
         assert p.wait(30) == worker_rc, rows
         took = time.monotonic() - began
@@ -251,5 +252,57 @@ with tempfile.TemporaryDirectory(prefix="waa-ap-teardown-") as tmp:
         unchanged(rows)
         if step == "hang":  # killed at its 2 s bound
             assert took < base + 3, (took, base)
+
+    # ---- The time "down" waits for the supervisor (adv14 B-2) ----------------
+    # The worst the fixture can make of an owner's stop: the sender held in the kernel past its
+    # bound (2 s + about 3 s while the driver flushes and sends the firmware command), a phone
+    # that stays after the deauthentication (the 4 s drain, then deleted by address), a DHCP
+    # daemon and a hostapd that need almost their whole stop waits (3 s, 8 s). Before, "down"
+    # gave up after 20 s and the daemon killed the worker's group mid-stop: no teardown rows.
+    reset()
+    (d / "chsw").write_text("kernel-hang")
+    rows, took = session(d, owner, [stop, arp, ("phone-stays", ""), ("dhcp-exit-delay", "2.8"),
+                                    ("hostapd-exit-delay", "7.8")], down_timeout=60)
+    c = probe(rows)
+    assert c.get("why") == "timeout" and int(c["ms"]) >= 4500, c
+    unchanged(rows, deleted="1")
+    assert int(row(rows, "teardown")["hostapd_stop_ms"]) >= 7000, rows
+    down_wait = int(re.search(r"^down_wait=(\d+)$", ap.read_text(), re.M)[1])
+    assert 20 < took < down_wait, (took, down_wait)
+
+    # The stop request came long ago (its time is in the stop file; here 0, as if the supervisor
+    # saw it only now): what is left of "down"'s wait cannot hold the probe at its cap and the
+    # teardown after it, so no probe, one row, and the one try is kept for a later stop.
+    reset()
+
+    def stale_stop(p):
+        (d / "ap/stop").write_text("0\n")
+        wait_worker_exit(p)
+
+    since = calls_since()
+    rows, _ = session(d, owner, [stop, arp], before_down=stale_stop)
+    c = probe(rows)
+    assert c.get("why") == "budget" and int(c["left_ms"]) < 27000, c
+    assert "--ch-switch-probe" not in (d / "calls").read_text()[since:]
+    assert not mark.exists()
+    unchanged(rows)
+
+# The three layers that wait for a stop stay ordered, inner < middle < outer: "down"'s wait for
+# the supervisor (plus about 3 s for its own start and cleanup) < the daemon's bound on "down"
+# (waa/daemon/ap.c; it may run "down" twice, after retiring its own worker) < stop_waa.sh's
+# bounds (45 s on a lone "down", 100 s on the daemon's stop entry, 120 s for the daemon's exit,
+# which also waits up to 14 s for the offer's retirement).
+root = ap.parents[2]
+down_wait = int(re.search(r"^down_wait=(\d+)$", ap.read_text(), re.M)[1])
+daemon_ms = int(re.search(r'command\("down", (\d+),', (root / "waa/daemon/ap.c").read_text())[1])
+stop_waa = (root / "aa-dr/packaging/stop_waa.sh").read_text()
+lone = int(re.search(r'busybox timeout -t (\d+) -s KILL "\$ap" down', stop_waa)[1])
+entry = int(re.search(r'busybox timeout -t (\d+) -s KILL "\$BASE/waa/waa-daemon" --reconcile-stop', stop_waa)[1])
+limit = int(re.search(r"^limit=(\d+)$", stop_waa, re.M)[1])
+assert down_wait * 1000 + 3000 <= daemon_ms, (down_wait, daemon_ms)
+assert down_wait + 3 <= lone, (down_wait, lone)
+assert 2 * daemon_ms + 1000 <= entry * 1000, (daemon_ms, entry)
+assert 2 * daemon_ms + 1000 + 14000 <= limit * 1000, (daemon_ms, limit)
 print("PASS teardown releases the phone while the AP runs, waits for hostapd, logs and counts kernel faults;"
-      " the channel-switch probe runs once at an owner's stop with the phone joined, bounded, never at a fault")
+      " the channel-switch probe runs once at an owner's stop with the phone joined, bounded, never at a fault"
+      " or when the stop's budget is spent; down waits for the slowest teardown; stop bounds ordered")

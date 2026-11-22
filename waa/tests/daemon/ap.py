@@ -36,6 +36,8 @@ if action == "up":
             os.close(2)
             time.sleep(.35)  # journal released, supervisor still exiting
 elif action == "down":
+    if (run / "down-delay").exists():  # ap.sh "down" waiting for a slow supervisor teardown
+        time.sleep(float((run / "down-delay").read_text()))
     (run / "ready").unlink(missing_ok=True)
     if (run / "worker").exists():
         if (run / "slow-down").exists():

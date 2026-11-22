@@ -692,7 +692,8 @@ born=$(awk '{print $22}' "/proc/$$/stat") || die 'cannot identify supervisor'
 printf '%s %s %s\n' "$owner" "$$" "$born" > "$s/ready.tmp" && mv "$s/ready.tmp" "$s/ready" || die 'cannot mark AP ready'
 ready_to=$(uptime_ms) || ready_to=
 start_ms=-; [ -z "$radio_from" ] || [ -z "$ready_to" ] || start_ms=$((ready_to - radio_from))
-log "ready at uptime $(uptime_s), bssid=$bssid ip=$ip channel=$actual_chan start_ms=$start_ms mark_ms=$mark_ms"
+be=0; [ "$profile" != tuned ] || be=$txop_be   # the phone's best-effort TXOP this AP advertises
+log "ready at uptime $(uptime_s), bssid=$bssid ip=$ip channel=$actual_chan start_ms=$start_ms mark_ms=$mark_ms txop_be=$be"
 if [ -n "${WAA_GUARD:-}" ]; then
     # In daemon mode this single long-lived native guard performs no periodic forks.
     read -r dhcp_pid unused < "$s/dhcp.child" || die 'missing DHCP identity'

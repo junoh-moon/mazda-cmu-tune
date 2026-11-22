@@ -1,0 +1,39 @@
+"""The car's hostapd 2.6 reads the files lib.sh writes (stock rootfs under qemu-user).
+
+The stock build prints nothing (no stdout debug) and cannot start a radio under qemu-user, so the
+evidence is how far it gets: a file it accepts takes it past the configuration reader to the
+nl80211 driver's netlink socket (qemu -strace); a line it refuses ends it before that. A value out
+of range and a misspelt key are the controls: they must stop it.
+"""
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+
+qemu, stock = sys.argv[1:]
+shell = [qemu, "-L", stock, stock + "/bin/busybox", "sh"]
+lib = Path(__file__).resolve().parents[1] / "lib.sh"
+
+with tempfile.TemporaryDirectory(prefix="waa-hostapd-") as tmp:
+    d = Path(tmp)
+    # lib.sh's own writer under the car's ash: the plain file, then the tuned one.
+    subprocess.run(shell + ["-c", '. "$1" && s=$2 ssid=AA key=12345678 channel=6 && write_configs plain && '
+                            'cp "$s/hostapd.conf" "$s/plain.conf" && write_configs tuned', "sh", str(lib), tmp],
+                   check=True, timeout=25)
+    plain = (d / "plain.conf").read_text()
+    tuned = (d / "hostapd.conf").read_text()
+    # The phone's best-effort uplink (its video) gets a 3.008 ms transmit opportunity (94 x 32 us).
+    assert tuned.endswith("\nwmm_ac_be_txop_limit=94\n"), tuned
+
+    def reaches_driver(text):
+        conf = d / "probe.conf"
+        conf.write_text(text)
+        r = subprocess.run([qemu, "-strace", "-L", stock, stock + "/usr/sbin/hostapd", str(conf)],
+                           capture_output=True, text=True, timeout=25)
+        return "socket(PF_NETLINK," in r.stdout + r.stderr
+
+    assert reaches_driver(plain), "the stock hostapd refuses the plain file"
+    assert reaches_driver(tuned), "the stock hostapd refuses the tuned file"
+    for bad in ("wmm_ac_be_txop_limit=70000", "wmm_ac_be_txop_limt=94"):
+        assert not reaches_driver(tuned.replace("wmm_ac_be_txop_limit=94", bad)), bad
+print("PASS stock hostapd 2.6 reads the plain and tuned files and refuses a bad wmm_ac line")

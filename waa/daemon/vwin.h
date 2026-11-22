@@ -2,6 +2,7 @@
 #define WAA_VWIN_H
 /* Video window (waa/aacfix/vwin.c, README.md "Video window"): the per-session row and the next start's
  * video-window file (vwin.c). */
+#include "video.h"
 #define VWIN_JUDGE_MS 15000 /* a CONNECTED session this long without one video frame: the window is blamed */
 struct vwin_in {
     char state[16];      /* the preload's state, first word: window=<n>|stock|mismatch|error ("-" absent) */
@@ -10,8 +11,11 @@ struct vwin_in {
     int connected;       /* this session reached CONNECTED */
     long long connected_ms; /* how long it stayed CONNECTED */
     long long frames;    /* video frames the stock player got in this session; -1 unknown */
+    long long starts;    /* stock player plays (the HMI gave AA the video focus) in this session; -1 unknown */
+    int owner_stop;      /* the session ended by the owner's stop (stop-marker, sigterm) */
 };
 struct vwin_out { const char *why; char next[8]; unsigned misses; };
 void vwin_decide(const struct vwin_in *in, struct vwin_out *out);
-void vwin_session_end(int connected, long long connected_ms, long long frames);
+/* video: this session's count (video.c video_session_count), NULL when unknown */
+void vwin_session_end(int connected, long long connected_ms, const struct video_count *video, int owner_stop);
 #endif

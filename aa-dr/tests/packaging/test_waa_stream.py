@@ -13,11 +13,18 @@ MX5DR_STOCK_ROOT) with a header line and the media type changed, nothing else (t
 for byte); a live file in which the media type is not found exactly once gives no file. The derived files are made only on the pinned stock media
 player library (usr/lib/libaap_adplayer.so, NA 74.00.324A): the AAC adapter's slot repair, without which
 an AAC advert can be silent, is built for that file alone (waa/aacfix/README.md "Slot repair").
+
+video-window (waa/aacfix/README.md "Video window": the stock receiver's video max_unacked, 4..12 or stock)
+follows the same rules: every INSTALL that leaves wireless on writes 8, also over a "stock" the daemon
+wrote after a session without video; TURN ON and a rebaseline keep a valid value (stock or 4..12) and
+write 8 only over an absent or invalid entry; TURN OFF keeps it; REMOVE leaves none.
 """
+import os
 import re
 import shutil
 import subprocess
 import unittest
+from unittest.mock import patch
 
 import test_packaging
 import test_waa_install as w
@@ -44,10 +51,16 @@ class Stream(w.WithGuard):
 
     def files(self):
         d = self.base / 'waa'
-        return sorted(p.name for p in d.iterdir() if p.name in STREAM + ('stream-mode',)) if d.is_dir() else []
+        return sorted(p.name for p in d.iterdir() if p.name in STREAM + ('stream-mode', 'video-window')) if d.is_dir() else []
 
     def mode(self):
         return (self.base / 'waa/stream-mode').read_text()
+
+    def vwin(self):
+        p = self.base / 'waa/video-window'
+        self.assertTrue(p.is_file() and not p.is_symlink(), p)
+        self.assertEqual(oct(p.stat().st_mode & 0o777), oct(0o600))
+        return p.read_text()
 
     def rebaseline(self):
         sm = self.i.fx.sm
@@ -78,8 +91,8 @@ class Stream(w.WithGuard):
             self.assertIn('<fps>60</fps>', video(body))
 
     def test_on_off_install_remove(self):
-        stock = ['stream-mode']
-        aac = ['aap-plain.aac.xml', 'aap-ucp.aac.xml', 'stream-mode']
+        stock = ['stream-mode', 'video-window']
+        aac = ['aap-plain.aac.xml', 'aap-ucp.aac.xml', 'stream-mode', 'video-window']
         self.menu1()
         # the first INSTALL turns wireless on with the stock media sink: no derived file
         self.assertEqual((self.files(), self.mode()), (stock, 'stock\n'))
@@ -119,10 +132,10 @@ class Stream(w.WithGuard):
                 self.menu1()
                 (self.base / 'waa/stream-mode').write_text('aac\n')
                 self.rebaseline()
-                self.assertEqual(len(self.files()), 3)
+                self.assertEqual(len(self.files()), 4)
                 (self.base / 'waa/stream-mode').write_text(before)
                 self.menu1()
-                self.assertEqual((self.files(), self.mode()), (['stream-mode'], 'stock\n'))
+                self.assertEqual((self.files(), self.mode()), (['stream-mode', 'video-window'], 'stock\n'))
 
     def test_rebaseline_while_off_keeps_a_lowered_mode(self):
         """TURN OFF keeps a lowered mode; a rebaseline that rebuilds the candidate while wireless is off
@@ -130,18 +143,18 @@ class Stream(w.WithGuard):
         self.menu1()
         (self.base / 'waa/stream-mode').write_text('stock\nwhy=aac-error\n')
         self.assertEqual(self.outcome(self.script('waa_arm.sh', '--cancel')), (0, 'waa_arm_result=canceled'))
-        self.assertEqual(self.files(), ['stream-mode'])
+        self.assertEqual(self.files(), ['stream-mode', 'video-window'])
         sm = self.i.fx.sm
         sm.write_text(sm.read_text() + '<!-- other tool -->\n')
         r = subprocess.run(['sh', str(self.base / 'tools/rebaseline.sh')], env=self.env, capture_output=True,
                            text=True, stdin=subprocess.DEVNULL)
         self.assertEqual(r.stdout.splitlines()[-1], 'result=done', r.stdout + r.stderr)
         self.assertTrue((self.base / 'guard/normal.waa.trial').is_file(), 'the candidate was rebuilt')
-        self.assertEqual(self.files(), ['stream-mode'])
+        self.assertEqual(self.files(), ['stream-mode', 'video-window'])
         self.assertEqual(self.mode(), 'stock\nwhy=aac-error\n')
         self.pass_probation()
         self.turn_on()
-        self.assertEqual(self.files(), ['stream-mode'])
+        self.assertEqual(self.files(), ['stream-mode', 'video-window'])
         self.assertEqual(self.mode(), 'stock\nwhy=aac-error\n')
 
     def test_live_file_without_exactly_one_media_type_gives_no_file(self):
@@ -155,10 +168,10 @@ class Stream(w.WithGuard):
         (self.base / 'waa/stream-mode').write_text('aac\n')
         self.turn_off()
         self.turn_on()
-        self.assertEqual((self.files(), self.mode()), (['stream-mode'], 'aac\n'))
+        self.assertEqual((self.files(), self.mode()), (['stream-mode', 'video-window'], 'aac\n'))
 
     def test_unpinned_player_library_gives_no_derived_file(self):
-        aac = ['aap-plain.aac.xml', 'aap-ucp.aac.xml', 'stream-mode']
+        aac = ['aap-plain.aac.xml', 'aap-ucp.aac.xml', 'stream-mode', 'video-window']
         self.menu1()
         # control: the pinned library and a mode that says aac derive the files at a rebaseline
         (self.base / 'waa/stream-mode').write_text('aac\n')
@@ -168,21 +181,21 @@ class Stream(w.WithGuard):
         with (self.root / PLAYER).open('ab') as f:
             f.write(b'\0')
         self.rebaseline()
-        self.assertEqual((self.files(), self.mode()), (['stream-mode'], 'aac\n'))
+        self.assertEqual((self.files(), self.mode()), (['stream-mode', 'video-window'], 'aac\n'))
         # a symlink in its place is not the pinned file either
         (self.root / PLAYER).unlink()
         (self.root / PLAYER).symlink_to(test_packaging.STOCK / PLAYER)
         self.rebaseline()
-        self.assertEqual(self.files(), ['stream-mode'])
+        self.assertEqual(self.files(), ['stream-mode', 'video-window'])
         # and none at all
         (self.root / PLAYER).unlink()
         self.rebaseline()
-        self.assertEqual(self.files(), ['stream-mode'])
+        self.assertEqual(self.files(), ['stream-mode', 'video-window'])
 
     def test_every_install_branch_leaves_the_files_of_the_setting(self):
         """Each way through INSTALL's turn-on block ends with the stream files exactly while
         guard/waa-on is there: stock again on every INSTALL that leaves it on, over an aac too."""
-        stock = ['stream-mode']
+        stock = ['stream-mode', 'video-window']
         # prepared, nothing turns it on (a fixture without the target guard): none
         r = self.i.install()
         self.assertIn('fixture: not turned on (no target guard)', r.stdout)
@@ -193,7 +206,7 @@ class Stream(w.WithGuard):
         # already on (an update without the target guard: no enable, no waa-on): stock again
         (self.base / 'waa/stream-mode').write_text('aac\n')
         self.rebaseline()
-        self.assertEqual(len(self.files()), 3)
+        self.assertEqual(len(self.files()), 4)
         r = self.i.install()
         self.assertIn('it stays on (TURN OFF on the touch screen', r.stdout)
         self.assertEqual((self.files(), self.mode()), (stock, 'stock\n'))
@@ -224,6 +237,136 @@ class Stream(w.WithGuard):
         self.i.install()
         self.assertEqual(self.files(), [])
 
+
+    def test_video_window_install_writes_8_and_the_daemons_stock_survives_until_the_next_install(self):
+        self.menu1()  # a fresh INSTALL
+        self.assertEqual(self.vwin(), '8\n')
+        lowered = 'stock\nwhy=vwin-no-video\n'  # the daemon's fallback after a session without video
+        (self.base / 'waa/video-window').write_text(lowered)
+        self.rebaseline()
+        self.assertEqual(self.vwin(), lowered)
+        self.turn_off()
+        self.assertEqual(self.vwin(), lowered)
+        self.turn_on()
+        self.assertEqual(self.vwin(), lowered)
+        # a valid number (with the daemon's misses= line) is kept as it is
+        (self.base / 'waa/video-window').write_text('12\nmisses=1\n')
+        self.rebaseline()
+        self.turn_off()
+        self.turn_on()
+        self.assertEqual(self.vwin(), '12\nmisses=1\n')
+        # an update INSTALL writes 8 again, over stock and over another number
+        for before in (lowered, '4\n'):
+            with self.subTest(before=before):
+                (self.base / 'waa/video-window').write_text(before)
+                self.menu1()
+                self.assertEqual(self.vwin(), '8\n')
+        # REMOVE (menu 4)
+        r = self.i.fx.run_script('uninstall.sh')
+        self.assertEqual(self.files(), [], r.stdout)
+
+    def test_video_window_invalid_or_not_a_regular_file_is_replaced(self):
+        self.menu1()
+        p = self.base / 'waa/video-window'
+        outside = self.root / 'outside'
+        for bad in ('3\n', '13\n', '08\n', ' 8\n', 'stock8\n', '\n', '', 'dir', 'link'):
+            with self.subTest(bad=bad):
+                self.turn_off()
+                if p.is_symlink() or p.is_file():
+                    p.unlink()
+                if bad == 'dir':
+                    p.mkdir()  # an empty directory in its place (mv -f would move the new file into it)
+                elif bad == 'link':
+                    outside.write_text('stock\n')
+                    p.symlink_to(outside)
+                else:
+                    p.write_text(bad)
+                self.turn_on()
+                self.assertEqual(self.vwin(), '8\n')
+                if bad == 'link':
+                    self.assertEqual(outside.read_text(), 'stock\n', 'the link target was not written')
+        # absent at TURN ON (a REMOVE-era install, or deleted by hand): 8
+        self.turn_off()
+        p.unlink()
+        self.turn_on()
+        self.assertEqual(self.vwin(), '8\n')
+
+    def test_video_window_not_written_with_wireless_off(self):
+        r = self.i.install()  # prepared, not turned on
+        self.assertIn('fixture: not turned on (no target guard)', r.stdout)
+        self.assertFalse((self.base / 'waa/video-window').exists())
+        self.menu1()
+        self.turn_off()
+        (self.base / 'waa/video-window').unlink()
+        self.rebaseline()  # a rebaseline while off writes nothing either
+        self.assertFalse((self.base / 'waa/video-window').exists())
+
+    def aac_install(self):
+        """The v1.6.3 car with wireless on: stream-mode aac and both derived files on the pinned player."""
+        self.menu1()
+        (self.base / 'waa/stream-mode').write_text('aac\n')
+        self.rebaseline()
+        self.assertEqual(len(self.files()), 4)
+
+    def cut_install(self, after):
+        """INSTALL (an update) with the power cut right after the mv whose target ends with `after`: the
+        mv completes, then the installer dies (the g9 gate's cut points, in-process)."""
+        stub = self.root.parent / 'cut-bin'
+        stub.mkdir(exist_ok=True)
+        (stub / 'mv').write_text('#!/bin/sh\n/bin/mv "$@"; rc=$?\n'
+                                 'for a; do last=$a; done\n'
+                                 'case "$last" in *%s) kill -9 $PPID;; esac\nexit $rc\n' % after)
+        (stub / 'mv').chmod(0o755)
+        with patch.dict(os.environ, {'PATH': '%s:%s' % (stub, os.environ['PATH'])}):
+            r = self.i.install(target=True, ok=False)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertTrue((self.base / after).exists(), r.stdout + r.stderr)
+        return r
+
+    def assert_no_aac_advert(self):
+        """What the shim reads at the next start: an aac first line AND a derived file (waa_shim.c H12)."""
+        mode = self.base / 'waa/stream-mode'
+        first = mode.read_text().split('\n')[0] if mode.is_file() and not mode.is_symlink() else ''
+        derived = [n for n in STREAM if os.path.lexists(self.base / 'waa' / n)]
+        self.assertFalse(first == 'aac' and derived, (first, derived))
+
+    def cut_leaves_stock(self, after):
+        """adv14 D02: the old aac and its derived files are reset and verified before the update publishes
+        anything; a cut right after the new candidate or the new install record must not boot an AAC
+        offer with the new code."""
+        self.aac_install()
+        self.cut_install(after)
+        self.assert_no_aac_advert()
+        self.assertEqual((self.files(), self.mode()), (['stream-mode', 'video-window'], 'stock\n'))
+
+    def test_update_cut_after_the_new_candidate_leaves_no_aac_advert(self):
+        self.cut_leaves_stock('guard/normal.waa.trial')
+
+    def test_update_cut_after_the_install_record_leaves_no_aac_advert(self):
+        self.cut_leaves_stock('installed.txt')
+
+    def test_directory_at_the_mode_path_is_replaced(self):
+        self.menu1()
+        self.turn_off()
+        (self.base / 'waa/stream-mode').unlink()
+        (self.base / 'waa/stream-mode').mkdir()
+        self.turn_on()
+        self.assertTrue((self.base / 'waa/stream-mode').is_file())
+        self.assertEqual(self.mode(), 'stock\n')
+
+    def test_unverifiable_reset_leaves_wireless_unprepared(self):
+        """A reset that cannot be verified (a directory with content at a derived file's path, which no
+        removal here deletes) fails the wireless part: no candidate, the reason said, never 'prepared'."""
+        self.aac_install()
+        d = self.base / 'waa/aap-ucp.aac.xml'
+        d.unlink()
+        d.mkdir()
+        (d / 'x').write_text('x')
+        r = self.i.install(target=True)
+        self.assertIn('Wireless AA (optional) not prepared: stream_reset_failed.', r.stdout)
+        self.assertNotIn('Wireless AA (optional) prepared', r.stdout)
+        self.assertFalse(os.path.lexists(self.base / 'guard/normal.waa.trial'))
+        self.assert_no_aac_advert()
 
 
 # Only this module's own cases: the inherited WithGuard cases run in test_waa_install.

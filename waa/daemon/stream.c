@@ -11,7 +11,7 @@
  *     after the phone's latest AAC Start or an earlier one (unplayed), or 500 refusals (-2) in a row by the
  *     stock push after PLAYING: aac-push-wait) -> stock, why=aac-<what>. push_fail (any other answer) is no
  *     rule: the pinned stock push returns only 0 or -2. Nothing lifts it: no installer path writes aac
- *     (INSTALL writes stock; TURN OFF, TURN ON and a rebaseline keep the file).
+ *     (INSTALL writes stock, common.sh WAA_STREAM_DEFAULT; TURN OFF, TURN ON and a rebaseline keep the file).
  * The aac mode is dormant in this release: nothing in the tree writes it. It is enabled by a stream-mode file whose
  * first line is aac (aa-dr/packaging/common.sh waa_stream_prepare keeps a valid mode at TURN ON and a rebaseline and
  * derives the attribute files only then; INSTALL resets it to stock).

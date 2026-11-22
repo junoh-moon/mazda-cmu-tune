@@ -93,7 +93,7 @@ the stock play took), read by the daemon per session and at each minute sample o
 an earlier one (`unplayed`), 500 refusals in a row by the stock push after PLAYING (`wait_run`: -2 is its only
 refusal; `push_fail`, any other answer, is counted on both framing paths but stays 0 on this firmware), or media only
 to unknown players sets `stream-mode` to `stock` for the next start (`why=aac-<what>`). Nothing sets `aac` again:
-the mode is dormant in this release, no installer path writes it (INSTALL writes `stock`; TURN OFF, TURN ON and a
+the mode is dormant in this release, no installer path writes it (INSTALL writes `stock`, `aa-dr/packaging/common.sh` `WAA_STREAM_DEFAULT`; TURN OFF, TURN ON and a
 rebaseline keep the file). A later release enables it by writing `aac` as the first line of `stream-mode`, which
 `aa-dr/packaging/common.sh` `waa_stream_prepare` keeps at TURN ON and a rebaseline and derives the files from.
 
@@ -216,7 +216,9 @@ page is ours (0x40000 here, 0x46000 for chswap), so restoring R+X changes nothin
 State: `/tmp/waa-aac/vwin`, one line: `window=<n> pid=<pid>` | `stock why=<absent|stock|invalid> pid=..` |
 `mismatch at=0x400a0 pid=..` | `error why=<mprotect|restore> pid=..`.
 
-Value: 8, written by the installer. At 60 fps 8 frames cover 133 ms of acknowledgement delay (4: 67 ms), at 30 fps
+Value: 8, written by the installer (`aa-dr/packaging/common.sh` `waa_stream_prepare`, as for `stream-mode`): every
+INSTALL that leaves wireless on writes 8, also over the daemon's `stock`; TURN ON and a rebaseline keep a valid value
+(`stock` or 4..12) and write 8 only over an absent or invalid entry; TURN OFF keeps it; REMOVE deletes it. At 60 fps 8 frames cover 133 ms of acknowledgement delay (4: 67 ms), at 30 fps
 267 ms (4: 133 ms); the car's measured round-trip tail is 92.5 ms (a dozing phone, one beacon interval), which 4
 frames at 60 fps do not cover. Extra bytes in flight: at most 4 more frames; the car's busiest second (6.9 Mbit/s at
 about 25 fps) averages about 34 KB a frame, so about 140 KB more at most, on a link with >= 2x headroom (PHY 72 Mbit/s). The bound 12 is the

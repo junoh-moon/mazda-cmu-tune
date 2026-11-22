@@ -794,9 +794,10 @@ waa_derive() {
     return 1
 }
 # While wireless is on (guard/waa-on): stream-mode (RESET=1: stock, for
-# INSTALL, also over an aac; 0 keeps a valid mode, TURN ON and rebaseline) and
-# the derived files while it says aac; while it is off: no derived file, and
-# stream-mode only with RESET=0 (a rebaseline while off keeps a lowered mode,
+# INSTALL, also over an aac; 0 keeps a valid mode, TURN ON and rebaseline),
+# video-window alike (RESET=1: 8, also over stock) and the derived files while
+# stream-mode says aac; while it is off: no derived file, and stream-mode and
+# video-window only with RESET=0 (a rebaseline while off keeps a lowered value,
 # as TURN OFF does).
 waa_stream_sync() {
     if [ -f "$BASE/guard/waa-on" ] && [ ! -L "$BASE/guard/waa-on" ]; then waa_stream_prepare "$1"
@@ -808,8 +809,15 @@ waa_stream_sync() {
 # advert can be silent, so no derived file on any other library. aap_service
 # checks the same at run time (the adapter opens the live file when unarmed).
 WAA_PLAYER_SHA256=9890b470d345ca6c2dc684b49d638fd4e65b902c8ec13f4847403b8855f54360
-# stream-mode stock (RESET=1, or when absent or not a mode; never aac, see
-# above), then the derived files only while it says aac, none otherwise.
+# The stream mode every INSTALL writes (and TURN ON or a rebaseline over an
+# absent or invalid one). Nothing in this release writes aac: the shim and the
+# daemon still honour an aac written by hand. A later release that offers AAC
+# again changes this value, after the daemon judges a broken AAC within the
+# session (not only for the next start) and a wired session can no longer be
+# handed the derived file (both in another branch).
+WAA_STREAM_DEFAULT=stock
+# stream-mode WAA_STREAM_DEFAULT (RESET=1, or when absent or not a mode), then
+# the derived files only while it says aac, none otherwise.
 waa_stream_prepare() {
     [ -d "$BASE/waa" ] && [ ! -L "$BASE/waa" ] || return 1
     waa_s_now=
@@ -819,10 +827,29 @@ waa_stream_prepare() {
     [ "$1" != 1 ] || waa_s_now=
     case "$waa_s_now" in
         stock|aac) ;;
-        *) waa_s_now=stock
-           remove_entry "$BASE/waa/stream-mode" && printf 'stock\n' > "$BASE/waa/stream-mode.new.$$" &&
+        *) waa_s_now=$WAA_STREAM_DEFAULT
+           remove_entry "$BASE/waa/stream-mode" || return 1
+           # an empty directory in its place: mv -f would move the new file into it
+           [ ! -d "$BASE/waa/stream-mode" ] || rmdir "$BASE/waa/stream-mode" || return 1
+           printf '%s\n' "$WAA_STREAM_DEFAULT" > "$BASE/waa/stream-mode.new.$$" &&
                chmod 0600 "$BASE/waa/stream-mode.new.$$" && { [ -n "$ROOT" ] || chown 0 "$BASE/waa/stream-mode.new.$$"; } &&
                mv -f "$BASE/waa/stream-mode.new.$$" "$BASE/waa/stream-mode" || return 1;;
+    esac
+    # video-window (waa/aacfix/README.md "Video window"): 8 at INSTALL, also over the daemon's stock (it
+    # lowers it for the next start after a session without video); TURN ON and rebaseline keep a valid one.
+    waa_s_vwin=
+    if [ -f "$BASE/waa/video-window" ] && [ ! -L "$BASE/waa/video-window" ]; then
+        waa_s_vwin=$(sed -n '1p' "$BASE/waa/video-window" 2>/dev/null) || waa_s_vwin=
+    fi
+    [ "$1" != 1 ] || waa_s_vwin=
+    case "$waa_s_vwin" in
+        stock|4|5|6|7|8|9|10|11|12) ;;
+        *) remove_entry "$BASE/waa/video-window" || return 1
+           # an empty directory in its place: mv -f would move the new file into it
+           [ ! -d "$BASE/waa/video-window" ] || rmdir "$BASE/waa/video-window" || return 1
+           printf '8\n' > "$BASE/waa/video-window.new.$$" &&
+               chmod 0600 "$BASE/waa/video-window.new.$$" && { [ -n "$ROOT" ] || chown 0 "$BASE/waa/video-window.new.$$"; } &&
+               mv -f "$BASE/waa/video-window.new.$$" "$BASE/waa/video-window" || return 1;;
     esac
     [ "$waa_s_now" = aac ] || { waa_stream_remove keep-mode; return; }
     waa_s_player=$ROOT/usr/lib/libaap_adplayer.so
@@ -837,13 +864,32 @@ waa_stream_prepare() {
         fi
     done
 }
-# REMOVE and every install that does not prepare wireless; with keep-mode (TURN OFF, a rebaseline while off) the derived files only.
+# INSTALL, before anything of the new install is published (adv14 D02): the
+# stream selection reset (RESET=1) and verified, so no start of the new code,
+# and no power cut in between, can read an AAC advert left by an older install
+# (v1.6.3: stream-mode aac with its derived files). Returns 1 when the reset
+# cannot be verified; the caller then leaves wireless unprepared.
+waa_stream_reset() {
+    [ -e "$BASE/waa" ] || [ -L "$BASE/waa" ] || return 0   # nothing installed: nothing to select
+    waa_stream_prepare 1 || :
+    for waa_s in $WAA_STREAM_FILES; do
+        [ ! -e "$BASE/waa/$waa_s" ] && [ ! -L "$BASE/waa/$waa_s" ] || return 1
+    done
+    for waa_s in "stream-mode:$WAA_STREAM_DEFAULT" video-window:8; do
+        waa_s_file=$BASE/waa/${waa_s%%:*}
+        [ -f "$waa_s_file" ] && [ ! -L "$waa_s_file" ] &&
+            [ "$(cat "$waa_s_file" 2>/dev/null)" = "${waa_s#*:}" ] || return 1
+    done
+    sync
+}
+# REMOVE and every install that does not prepare wireless; with keep-mode (TURN OFF, a rebaseline while off) the derived files only
+# (stream-mode and video-window stay).
 waa_stream_remove() {
     [ -d "$BASE/waa" ] && [ ! -L "$BASE/waa" ] || return 0
     for waa_s in $WAA_STREAM_FILES; do
         remove_entry "$BASE/waa/$waa_s" || return 1
     done
-    [ "${1:-}" = keep-mode ] || remove_entry "$BASE/waa/stream-mode"
+    [ "${1:-}" = keep-mode ] || { remove_entry "$BASE/waa/stream-mode" && remove_entry "$BASE/waa/video-window"; }
 }
 # A current base stick has the two recovery digests, without the optional
 # scripts. Only use installed code of the revision this stick understands.

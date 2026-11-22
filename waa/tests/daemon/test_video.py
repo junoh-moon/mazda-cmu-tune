@@ -32,7 +32,7 @@ def state(newest, fin, fout, kib, fmax, **extra):
 
 
 class VideoRows(unittest.TestCase):
-    def run_script(self, lines):
+    def run_script(self, lines, out=None):
         with tempfile.TemporaryDirectory(prefix="waa-video-") as name:
             root = Path(name)
             (root / "aac").mkdir(mode=0o700)
@@ -40,6 +40,8 @@ class VideoRows(unittest.TestCase):
             r = subprocess.run([FIXTURE], input="\n".join(lines) + "\n", cwd=root, env=env, capture_output=True,
                                text=True, timeout=60)
             self.assertEqual(r.returncode, 0, r.stderr)
+            if out is not None:
+                out.extend(r.stdout.splitlines())
             log = root / "daemon.log"
             return [x.split(" ", 1) for x in log.read_text().splitlines()] if log.exists() else []
 
@@ -141,6 +143,54 @@ class VideoRows(unittest.TestCase):
                        "in_lt=0/0/0@100000 out_lt=0/0/0@100000 all=0/0/30/30 zero=1/7@120000 frames=1590/1590 "
                        "burst_kib=100@100000 fmax_kib=20"],
         ])
+
+    def test_session_count_for_the_video_window(self):
+        """video_session_count (vwin.c's frame count, main.c finish): the frames and plays of the video
+        record(s) since video_session_begin (CONNECTED), never a count left over from an earlier session of
+        the same aap_service. Plays (starts) are the stock player's gst_media_video_player_play: on the car
+        (cmu-20261123-f7c4) the HMI's video focus, 11.3 s after AA_CONNECTED, made and played the player."""
+        def st(**kw):
+            return state(500, {}, {}, {}, {}, **kw)
+        old = st(pid=4242, sid=1, ended=1, starts=2, frames=900)  # an earlier session's record, deinit done
+        cases = [
+            # (state at begin or None for absent, state at end or None, expected "count ..." line)
+            ("absent both: no video event in this session", None, None, "count 0 0 0 0"),
+            ("absent at begin, a first record played without a frame", None, st(sid=1, starts=1, frames=0),
+             "count 0 4242 0 1"),
+            ("an earlier session's record left unchanged: not taken", old, old, "count 0 0 0 0"),
+            ("the next record of the same process", old, st(pid=4242, sid=2, starts=1, frames=1500),
+             "count 0 4242 1500 1"),
+            ("the same record continued: only the frames since the begin", st(sid=2, starts=1, frames=100),
+             st(sid=2, starts=1, frames=150), "count 0 4242 50 0"),
+            ("a new aap_service's first record", old, st(pid=5000, sid=1, starts=1, frames=30), "count 0 5000 30 1"),
+            ("records skipped (sid 1 -> 3): unknown", old, st(sid=3, starts=1, frames=0), "count -1"),
+            ("present at begin, gone at the end: unknown", old, None, "count -1"),
+            ("a foreign layout at the end: unknown", old, "vidmon=2 pid=4242", "count -1"),
+            ("a foreign layout at the begin: unknown", "vidmon=2 pid=4242", st(sid=1, starts=1, frames=3),
+             "count -1"),
+        ]
+        for what, begin, end, want in cases:
+            with self.subTest(what):
+                out = []
+                lines = ["rm"] if begin is None else [f"w {begin}"]
+                lines += ["t 100000", "b"]
+                lines += ["rm"] if end is None else [f"w {end}"]
+                lines += ["t 160000", "c"]
+                self.run_script(lines, out)
+                self.assertEqual(len(out), 1, out)
+                got = out[0] if not want.startswith("count -1") else " ".join(out[0].split()[:2])
+                self.assertEqual(got, want)
+        # without a begin (a session that never reached CONNECTED), and a second count of one begin: unknown
+        out = []
+        self.run_script([f"w {old}", "c", "b", "c", "c"], out)
+        self.assertEqual([" ".join(x.split()[:2]) for x in out], ["count -1", "count 0", "count -1"])
+        # at a session's end the count uses video_sample's own final read (no second read of the file):
+        # the state removed after the end sample does not change it
+        out = []
+        rows = self.run_script(["rm", "t 100000", "b", "s wireless active", f"w {st(sid=1, starts=1, frames=60)}",
+                                "t 102000", "s wireless end", "rm", "c"], out)
+        self.assertEqual(out, ["count 0 4242 60 1"])
+        self.assertIn("video_session transport=wireless sid=1", rows[-1][1])
 
 
 if __name__ == "__main__":

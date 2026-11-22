@@ -4,6 +4,8 @@
  *   w <text>                       replace $WAA_AAC_DIR/video by <text> and a newline (by rename)
  *   rm                             remove $WAA_AAC_DIR/video
  *   s <transport> <active|minute|end>  video_sample, as resource_sample calls it
+ *   b                              video_session_begin (main.c: the session reached CONNECTED)
+ *   c                              video_session_count, printed as "count <rc> <pid> <frames> <starts>"
  * Run by test_video.py in a temporary directory. */
 #define _GNU_SOURCE
 #include "daemon.h"
@@ -32,7 +34,13 @@ int main(void)
                 return 1;
         } else if (!strcmp(line, "rm"))
             unlink(path);
-        else if (sscanf(line, "s %15s %15s", a, b) == 2)
+        else if (!strcmp(line, "b"))
+            video_session_begin();
+        else if (!strcmp(line, "c")) {
+            struct video_count v = {-9, -9, -9};
+            int rc = video_session_count(&v);
+            printf("count %d %lld %lld %lld\n", rc, v.pid, v.frames, v.starts);
+        } else if (sscanf(line, "s %15s %15s", a, b) == 2)
             video_sample(a, !strcmp(b, "active") ? SAMPLE_ACTIVE : !strcmp(b, "end") ? SAMPLE_END : SAMPLE_MINUTE);
         else
             return 2;

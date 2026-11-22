@@ -148,6 +148,10 @@ cmd_check() {
     need -f MX5DR_LIBPATCH "$MX5DR_LIBPATCH"
     need -f MX5DR_LIBPATCH_091 "$MX5DR_LIBPATCH_091"
     need -d MX5DR_LIBPATCH_DIR "$MX5DR_LIBPATCH_DIR"
+    # the waa gates of the stock stage: oem-aa-mod 0.10.0 beside MX5DR_LIBPATCH (aap_service library, its files)
+    for f in libpatch-aap_service.so resources/libpatch.conf resources/aap_system_attributes_UCP.xml; do
+        need -f "oem-aa-mod 0.10.0 $f (waa gates)" "$(dirname "$MX5DR_LIBPATCH")/$f"
+    done
     need -d MX5DR_VEHICLE_EXPORT "$MX5DR_VEHICLE_EXPORT"
     need -f 'car sm.conf' "$CAR_SM/sm.conf"
     need -f 'car version.ini' "$CAR_SM/../version.ini"
@@ -159,9 +163,12 @@ cmd_check() {
 
     echo "== tools"
     for t in python3 node busybox zip unzip file sha256sum md5sum git make cc c++ g++ gcc flock \
-             nice dbus-daemon dbus-send dbus-monitor; do
+             nice dbus-daemon dbus-send dbus-monitor bash; do
         if command -v "$t" >/dev/null 2>&1; then ok "$t"; else bad "tool missing: $t"; fi
     done
+    # the waa receiver and vwin gates make the fixture phone's TLS identities with it
+    if python3 -c 'import cryptography' 2>/dev/null; then ok 'Python cryptography'
+    else bad 'Python cryptography missing (waa receiver and vwin gates)'; fi
     # g10_soak.sh calls GNU time by this path
     if [ -x /usr/bin/time ]; then ok /usr/bin/time; else bad 'tool missing: /usr/bin/time (G10 soak)'; fi
     cc_v=$("$ARM_CC" -dumpversion 2>/dev/null)

@@ -15,7 +15,8 @@
  *         fmax_kib=<kib> [b500=<frames>/<kib>@<ms> span=<arrival ms>]   (each minute and at the end)
  *   video_gap sid= at= ms= size= before= after= key= quiet= [context]   one per long arrival gap
  *   video_out_gaps sid= at=<ms>/<gap>,...
- *   video_session transport= sid= ... (at the end) */
+ *   video_session transport= sid= ... (at the end)
+ * video_session_begin/count: the frames and plays of this session for vwin.c (see video_session_count). */
 #define _GNU_SOURCE
 #include "video.h"
 #include <errno.h>
@@ -40,6 +41,8 @@ static struct {
     long long gap_pid, gap_sid, out_done; /* the record whose gaps are written; display gaps up to this time */
     long long written[32];                /* the times of its arrival gaps already written (a ring) */
     unsigned nwritten;
+    int last;     /* the latest read_state: 0 read, 1 absent, -1 unusable */
+    int end_read; /* the end sample's read is in text, for video_session_count */
 } vd;
 static char text[4096];
 
@@ -111,11 +114,18 @@ static int read_state(void)
 {
     char path[256];
     snprintf(path, sizeof path, "%s/video", setting("WAA_AAC_DIR", "/tmp/waa-aac"));
-    if (read_text(path, text, sizeof text) <= 0 || num("vidmon", 0) != 1 || num("sec", -1) < 0)
+    vd.last = -1;
+    errno = 0;
+    if (read_text(path, text, sizeof text) <= 0) {
+        vd.last = errno == ENOENT ? 1 : -1;
+        return -1;
+    }
+    if (num("vidmon", 0) != 1 || num("sec", -1) < 0)
         return -1;
     for (unsigned i = 0; i < NKEYS; i++) /* another layout: no row from it */
         if (!value(video_keys[i]))
             return -1;
+    vd.last = 0;
     return 0;
 }
 
@@ -359,5 +369,57 @@ void video_sample(const char *transport, enum sample_point point)
     if (point == SAMPLE_END) {
         session_rows();
         vd.on = 0;
+        vd.end_read = 1;
     }
+}
+
+/* The record at CONNECTED: pid, sid, frames, starts (all 0: no state file yet); set=0 when unusable */
+static struct { int set; long long id[4]; } vbase;
+static int record_id(long long id[4])
+{
+    if (vd.last < 0)
+        return -1;
+    memset(id, 0, 4 * sizeof *id);
+    if (vd.last == 0) {
+        const char *k[4] = {"pid", "sid", "frames", "starts"};
+        for (unsigned i = 0; i < 4; i++)
+            if ((id[i] = num(k[i], -1)) < 0)
+                return -1;
+    }
+    return 0;
+}
+void video_session_begin(void)
+{
+    vd.end_read = 0;
+    read_state();
+    vbase.set = !record_id(vbase.id);
+}
+/* The preload starts a record (sid+1) at the first play or frame after a deinit (the session's end), so a
+ * record unchanged since the begin is an earlier session's (pid 0: no video event in this one), the same
+ * record counts from the begin, and the next one (or a new process's first) counts whole. One read serves
+ * both the end sample's rows and this count (the end sample runs first in main.c finish). */
+int video_session_count(struct video_count *c)
+{
+    long long id[4];
+    if (!vd.end_read)
+        read_state();
+    vd.end_read = 0;
+    int set = vbase.set;
+    vbase.set = 0;
+    if (!set || record_id(id))
+        return -1;
+    const long long *b = vbase.id;
+    if (!memcmp(id, b, sizeof id)) {
+        c->pid = c->frames = c->starts = 0;
+        return 0;
+    }
+    if (!id[0]) /* present at the begin, gone now */
+        return -1;
+    int same = id[0] == b[0] && id[1] == b[1];
+    if (!same && !(id[0] == b[0] ? id[1] == b[1] + 1 : id[1] == 1))
+        return -1;
+    c->pid = id[0];
+    c->frames = id[2] - (same ? b[2] : 0);
+    c->starts = id[3] - (same ? b[3] : 0);
+    return c->frames < 0 || c->starts < 0 ? -1 : 0;
 }

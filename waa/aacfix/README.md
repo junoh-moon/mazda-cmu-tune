@@ -87,7 +87,8 @@ defaulted asc`;
 daemon per session
 (`waa/daemon/stream.c`): an error, a failed or oversize push, a missing/invalid configuration, or no PLAYING within
 5 s of the first audio after the phone's latest AAC Start (`unit_ms`, wrapped or ADTS, cleared at each Start) sets `stream-mode` to `stock` for the next start (`why=aac-<what>`);
-only a new INSTALL or TURN OFF then TURN ON sets `aac` again.
+nothing in this release writes `aac` again: INSTALL writes `stock` (`aa-dr/packaging/common.sh` `WAA_STREAM_DEFAULT`),
+TURN OFF then TURN ON keeps the file; an `aac` is written only by hand.
 
 Arrival evidence (read-only, for the owner's questions "when and how long did the sound cut" and "what bitrate";
 the daemon never falls back on it): for AAC players and the PCM media player (stream 0xa03), each media push

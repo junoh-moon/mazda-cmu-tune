@@ -9,7 +9,8 @@
  *     or oversize push, a codec configuration that is not AAC-LC (HE-AAC: bad_config, its units passed
  *     raw as no_config; a missing one is framed with the advertised default), or no PLAYING within 5 s of the
  *     first audio, wrapped or ADTS, after the phone's latest AAC Start) -> stock, why=aac-<what>. Lifted only by a new
- *     INSTALL (the installer writes aac again); TURN OFF and TURN ON keep the file.
+ *     INSTALL (which writes stock in this release: aa-dr/packaging/common.sh WAA_STREAM_DEFAULT; nothing
+ *     writes aac); TURN OFF and TURN ON keep the file.
  *   - A derived start whose session was accepted (TCP) but never reached CONNECTED counts a miss; two
  *     misses in a row without a CONNECTED derived session in between -> stock, why=derived-no-connect.
  *     A CONNECTED derived session clears the count.

@@ -1016,8 +1016,9 @@ class Storage(unittest.TestCase):
         for row in history.splitlines(keepends=True):
             costs[row.split()[1].decode()] += len(row)
         print("simulated 10h bytes by row", sorted(costs.items()), "total", len(history), flush=True)
-        # Saturation drops the ten-hour session's oldest segment, not new rows.
-        for _ in range(5):
+        # Saturation drops the ten-hour session's oldest segment, not new rows: about 670 KB a flood at
+        # the sustained rate, seven of them past the two 2 MiB segments after the session's 0.6 MB.
+        for _ in range(7):
             self.run_fixture("burst")
         self.assertIn(b"log_rate_limited", current.read_bytes())
         self.assertNotIn(b"first_session_row", closed.read_bytes() + current.read_bytes())
@@ -1025,6 +1026,104 @@ class Storage(unittest.TestCase):
         self.assertLessEqual(current.stat().st_size, self.SEG)
         self.assertLessEqual(current.stat().st_size + closed.stat().st_size, 2 * self.SEG)
         self.assertNotIn(b"log_capacity_reached", current.read_bytes())
+
+    # The car's log writer budget (storage.c BYTES_PER_SEC): what a minute may spend for ever.
+    BUDGET_PER_MINUTE = 56 * 60
+
+    def car_session(self, minutes):
+        """A car session with the car's row mix (cmu-20261123-f7c4, the v1.6.3 session, daemon.log lines
+        663-915): two CPUs, the car's seven matched interrupts with their names, ten sampled processes (six
+        with memory rows) and the counters' growth per minute as the car showed them; synthetic values."""
+        (self.root / "aac").mkdir(mode=0o700)
+        base = self.root / "car-proc"
+        dbg = self.root / "debug"
+        (dbg / "ieee80211/phy0/wl12xx").mkdir(parents=True)
+        (dbg / "ieee80211/phy0/wl12xx/driver_state").write_text(
+            "tx_queue_count[0] = 21\ntx_queue_count[1] = 0\nflags = 0x80a\nap_fw_ps_map = 0x8\n")
+        sta = dbg / "ieee80211/phy0/netdev:wlan0/stations/7a:11:22:33:44:55"
+        sta.mkdir(parents=True)
+        (sta / "flags").write_text("AUTH\nASSOC\nAUTHORIZED\nWME\n")
+        (sta / "last_signal").write_text("-83\n")
+        stats = self.root / "wlan/statistics"
+        stats.mkdir(parents=True)
+        for counter in ("rx_bytes", "rx_packets", "rx_dropped", "tx_bytes", "tx_packets", "tx_dropped"):
+            (stats / counter).write_text("12733\n")
+        irqs = ((35, "GIC  VPU_JPG_IRQ", 0), (44, "GIC  VPU_CODEC_IRQ", 3712), (55, "GIC  mmc0", 113503),
+                (56, "GIC  mmc1", 1437), (72, "GIC  usb_wakeup, fsl ehci pre interrupt, ehci_hcd:usb2", 0),
+                (75, "GIC  usb_wakeup, fsl-usb2-otg, fsl ehci pre interrupt, ehci_hcd:usb1, fsl-usb2-udc", 809),
+                (378, "GPIO  wl12xx", 7279), (29, "GIC  mxc_epit", 6000), (61, "GIC  imx-ipuv3", 3600))
+        tasks = ((3, "ksoftirqd/0", 0, 17), (9, "ksoftirqd/1", 0, 3), (3308, "wl12xx_wq", 0, 0),
+                 (3309, "irq/378-wl12xx", 0, 306), (3733, "aap_service", 277, 182), (3734, "L_jciAAPA", 69, 119),
+                 (5380, "hostapd", 0, 1), (5512, "udhcpd", 0, 0), (6366, "test_storage", 0, 2),
+                 ("daemon", "waa-daemon", 1, 9), (1200, "sm", 1, 1), (1911, "bds", 3, 4))
+        rss = {3733: 7496, 3734: 9460, 5380: 1652, 5512: 664, 6366: 916, "daemon": 1100}
+        for m in range(minutes + 2):
+            proc = base / str(m)
+            (proc / "net").mkdir(parents=True)
+            (proc / "loadavg").write_text(f"{7 + m % 3}.66 4.86 2.02 3/180 {7000 + m}\n")
+            (proc / "meminfo").write_text("MemFree: 120000 kB\nBuffers: 2000 kB\nCached: 300180 kB\n")
+            (proc / "net/snmp").write_text(f"Tcp: InSegs OutSegs RetransSegs\nTcp: {9236 + 19785 * m} "
+                                           f"{9240 + 15800 * m} {11 * m}\n")
+            (proc / "net/netstat").write_text(
+                "TcpExt: PruneCalled DelayedACKs TCPTimeouts TCPFastRetrans TCPOFOQueue TCPBacklogDrop\n"
+                f"TcpExt: 0 {256 * m} {2 * m} {9 * m} {3 * m} 0\n")
+            (proc / "net/tcp").write_text(
+                "  sl  local_address rem_address   st tx_queue rx_queue\n"
+                "   1: 0135A8C0:14A8 6435A8C0:C350 01 00000000:00000000 00:00000000 00000000 0 0 8 1\n")
+            (proc / "mounts").write_text(f"none {dbg} debugfs rw 0 0\n")
+            (proc / "stat").write_text("".join(
+                f"{cpu} {base_user + 1800 * m} {60 * m} {3500 * m} {idle + 6000 * m} {150 * m} 0 {70 * m} 0\n"
+                for cpu, base_user, idle in (("cpu", 1000, 12345), ("cpu0", 600, 4000), ("cpu1", 400, 8345))))
+            (proc / "interrupts").write_text("           CPU0       CPU1       \n" + "".join(
+                f"{n:3}: {start + step * m:10} {0:10}       {name}\n" for n, name, step in irqs
+                for start in (1013,)))
+            for pid, comm, user, system in tasks:
+                task = proc / str(pid)
+                task.mkdir()
+                fields = ["S"] + ["0"] * 19
+                fields[11:13] = [str(user * m), str(system * m)]
+                fields[19] = "499"
+                (task / "stat").write_text(f"{pid} ({comm}) {' '.join(fields)}\n")
+                argv = b"/jci/sm/sm_svclauncher\0-l\0jciAAPA\0/jci/aapa/blmjciaapa.so\0" if pid == 3734 else b"x\0"
+                (task / "cmdline").write_bytes(argv)
+                # aap_service grew 7.5 MB to 30.6 MB in the car's session; jciAAPA a little, now and then
+                grow = {3733: 2304 * m, 3734: 68 * (m // 3)}.get(pid, 0)
+                if pid in rss:
+                    (task / "status").write_text(f"VmRSS: {rss[pid] + grow} kB\nVmHWM: {rss[pid] + grow + 512} kB\n")
+        self.env.update(FIXTURE_PROC=str(base), WAA_DEBUGFS=str(dbg))
+        r = subprocess.run([FIXTURE, "car", str(minutes)], cwd=self.root, env=self.env, timeout=300)
+        self.assertEqual(r.returncode, 0)
+        log = (self.root / "daemon.log").read_bytes()
+        return log, log[log.rfind(b"\n", 0, log.index(b" first_session_row\n")) + 1:].splitlines(keepends=True)
+
+    def test_car_session_fits_the_writer_budget(self):
+        """The car's v1.6.3 session wrote 3.0-4.7 KB a wall minute before this build's rows; the writer
+        allows 3,360 B a minute (and a 6 KiB burst). A 30-minute car session with every row of this build
+        and three long video gaps every minute must lose no row; its ordinary minute (no gap, no
+        Bluetooth change) stays within 70 % of the budget, so the gap rows and a session end still fit."""
+        log, rows = self.car_session(30)
+        per_minute = collections.defaultdict(collections.Counter)
+        start = int(rows[0].split()[0])
+        for row in rows:
+            kind = row.split()[1].decode()
+            minute = (int(row.split()[0]) - start + 59999) // 60000
+            per_minute[minute][kind] += len(row)
+        ordinary = collections.Counter()
+        events = ("video_gap", "video_out_gaps", "bca", "oem_keep")
+        for minute in range(3, 30):
+            for kind, size in per_minute[minute].items():
+                if kind not in events:
+                    ordinary[kind] += size
+        for kind in ordinary:
+            ordinary[kind] //= 27
+        gap_minute = sum(size for kind, size in per_minute[5].items() if kind != "oem_keep")
+        print(f"car minute (ordinary) by row: {sorted(ordinary.items())} total {sum(ordinary.values())}; with three "
+              f"gaps {gap_minute}; budget {self.BUDGET_PER_MINUTE}", flush=True)
+        self.assertEqual(log.count(b" log_rate_limited "), 0, "rows were dropped")
+        self.assertTrue(rows[-1].endswith(b" last_session_row\n"))
+        self.assertEqual(sum(row.count(b" video_gap ") for row in rows), 90)
+        self.assertLessEqual(sum(ordinary.values()), self.BUDGET_PER_MINUTE * 70 // 100)
+        self.assertLessEqual(gap_minute, self.BUDGET_PER_MINUTE)
 
 
 if __name__ == "__main__":

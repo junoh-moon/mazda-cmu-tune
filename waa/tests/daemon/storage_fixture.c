@@ -122,6 +122,79 @@ static void video_state(int last)
     if (f && fprintf(f, "%s\n", text) > 0 && !fclose(f))
         rename(tmp, path);
 }
+/* The car's worst ordinary minute for the video rows: three new long arrival gaps (written the next
+   minute, at most three) and display gaps, in a 25 fps session. */
+static void car_video_state(int minute, int last)
+{
+    static char text[4096];
+    const char *dir = getenv("WAA_AAC_DIR");
+    long long sec = now / 1000;
+    int at = snprintf(text, sizeof text,
+        "vidmon=1 pid=3733 resolved=1 probe=1 sid=1 ended=%d starts=1 frames=%lld out=%lld bytes=%lld keys=%lld "
+        "fails=0 frame_max=131072 gap100=%d gap250=%d gap500=%d gap_max=1734 gap_at=%lld out_gap100=%d "
+        "out_gap250=%d out_gap500=%d out_max=1802 out_at=%lld first_ms=1000001500 last_ms=%lld sec=%lld",
+        last, sec * 25, sec * 25 - 40, sec * 250000, sec / 2, 9 * minute, 3 * minute, minute, (long long)now - 9000,
+        9 * minute, 3 * minute, minute, (long long)now - 8900, (long long)now, sec);
+    const char *names[] = {" fin=", " fout=", " kib=", " fmax="};
+    for (unsigned k = 0; k < 4; k++) {
+        at += snprintf(text + at, sizeof text - at, "%s", names[k]);
+        for (unsigned i = 0; i < 64; i++) {
+            unsigned v[] = {i % 7 ? 27 : 9, i % 7 ? 26 : 8, i % 11 ? 247 : 1312, i % 13 ? 38 : 128};
+            at += snprintf(text + at, sizeof text - at, "%s%u", i ? "," : "", v[k]);
+        }
+    }
+    /* longest first: this minute's three (minute m's at 10, 25 and 40 s of it) and up to seven of the
+       minutes before, written already */
+    at += snprintf(text + at, sizeof text - at, " worst=");
+    for (unsigned i = 0; i < 10 && minute - (int)i / 3 >= 1; i++) {
+        long long t = 1000000000LL + 60000LL * (minute - (int)i / 3) - 50000 + (i % 3) * 15000;
+        at += snprintf(text + at, sizeof text - at, "%s%lld/%u/%u/%u/%u/%u/%u/%u/%d/%u", i ? "," : "", t, 1734 - i * 97,
+                       48213 + i * 1111, 27 - i, 1176 + i * 13, 25 + i, 1390 + i * 7, i == 0, i == 0 ? 15000 : -1,
+                       i == 0 ? 1700 : 33);
+    }
+    at += snprintf(text + at, sizeof text - at, " oworst=");
+    for (unsigned i = 0; i < 10; i++)
+        at += snprintf(text + at, sizeof text - at, "%s%lld/%u", i ? "," : "", (long long)now - 49900 + i * 5000,
+                       1802 - i * 60);
+    at += snprintf(text + at, sizeof text - at, " burst=%lld/%lld/31/1180/495/1000,0/0/0/0/0/0", sec / 60,
+                   (long long)now - 30000);
+    char path[512], tmp[520];
+    snprintf(path, sizeof path, "%s/video", dir);
+    snprintf(tmp, sizeof tmp, "%s.tmp", path);
+    FILE *f = fopen(tmp, "w");
+    if (f && fprintf(f, "%s\n", text) > 0 && !fclose(f))
+        rename(tmp, path);
+}
+/* A row of the car's length (cmu-20261123-f7c4 daemon.log, the v1.6.3 session): synthetic words, no content. */
+static void car_row(const char *kind, int length)
+{
+    char row[400];
+    int n = snprintf(row, sizeof row, "%s", kind);
+    for (int i = 0; n < length - 14 && n < (int)sizeof row - 10; i++) /* "1000000000 " and the newline */
+        n += snprintf(row + n, sizeof row - n, " f%d=%d", i % 10, 100 + i);
+    note("%s", row);
+}
+/* WAA_PROC for the sample of minute m: $FIXTURE_PROC/<m> (test_storage.py writes the car's counters per
+   minute there); this process is the daemon in each. */
+static void car_proc(int m)
+{
+    static char path[512], self[600];
+    snprintf(path, sizeof path, "%s/%d", getenv("FIXTURE_PROC"), m);
+    snprintf(self, sizeof self, "%s/%d", path, (int)getpid());
+    if (symlink("daemon", self) && errno != EEXIST)
+        perror("car_proc");
+    setenv("WAA_PROC", path, 1);
+}
+static void car_rx(long long bytes)
+{
+    char path[512];
+    snprintf(path, sizeof path, "%s/statistics/rx_bytes", getenv("WAA_WLAN_SYS"));
+    FILE *f = fopen(path, "w");
+    if (f) {
+        fprintf(f, "%lld\n", bytes);
+        fclose(f);
+    }
+}
 static const char *fixture_boot(void)
 {
     const char *boot = getenv("FIXTURE_BOOT");
@@ -154,6 +227,75 @@ int main(int argc, char **argv)
         }
         video_state(1);
         resource_sample("wireless", SAMPLE_END);
+        note("last_session_row");
+        return 0;
+    }
+    if (!strcmp(argv[1], "car")) {
+        /* A car session of argv[2] minutes with the car's row mix (the v1.6.3 session of cmu-20261123-f7c4:
+           per minute 10 task, 7 irq, 6 memory and 3 cpu rows; its event rows at their lengths) and every
+           row of this build, the worst ordinary minute for the event rows: three long video gaps a minute. */
+        int minutes = atoi(argv[2]);
+        long long rx = 12733;
+        note("first_session_row");
+        car_row("projection_activated", 45);
+        bca_state(1, 3);
+        bca_state(2, 3);
+        bca_state(4, 3);
+        bca_state(6, 3);
+        bca_state(16, 3);
+        car_proc(0);
+        car_rx(rx);
+        resource_sample("wireless", SAMPLE_ACTIVE);
+        for (int minute = 1; minute <= minutes; minute++) {
+            for (int second = 0; second < 60; second++) {
+                int64_t until = INT64_MAX;
+                now += 1000;
+                rx += 400000 + (second % 9) * 70000;
+                car_rx(rx);
+                link_tick(&until);
+                if (second == 20 || second == 50) /* the stock segments' keeper: receipt rows */
+                    note_receipt("oem_keep why=tick kept=log_0003.tar.gz:46463 skipped=none kept_bytes=46463 "
+                                 "total_bytes=580221 files=8");
+            }
+            if (minute % 10 == 2) /* the stock Bluetooth policy drops and restores profiles (7 rows) */
+                for (int i = 0; i < 7; i++)
+                    car_row("bca", 63);
+            car_video_state(minute, 0);
+            car_proc(minute);
+            resource_sample("wireless", SAMPLE_MINUTE);
+            /* The probe's row at the car's length with tonight's noise field. */
+            note("radio sta=1 sig=-83 txr=72.2 ina=40 mcs=7 sgi=1 noise=-92 rtt=3.835/29.013/92.478 rx=3/3");
+        }
+        /* The end as the car wrote it (daemon.log lines 854-903 of that session, at their lengths), with
+           this build's stream rows and the channel-switch probe at teardown; 42 s after the last minute. */
+        for (int second = 0; second < 42; second++) {
+            int64_t until = INT64_MAX;
+            now += 1000;
+            link_tick(&until);
+        }
+        car_row("ap", 51);
+        car_row("shim=idle", 35);
+        car_row("shim_ended", 48);
+        car_video_state(minutes, 1);
+        car_proc(minutes + 1);
+        resource_sample("wireless", SAMPLE_END);
+        note("stream mode=stock xml=derived media=pcm aac_frames=0 aac_err=0 aac_starts=0 playing=0 next=stock "
+             "why=stock-start misses=0 aac_bytes=0 pcm_bytes=47185920 audio_ms=1795000 gap200=12 gap1000=1 "
+             "gap_max=1312 gap_at=1001234567 push_wait=0 wait_run=0");
+        note("stream-repair media_player=pcm slot_moved=0 reactivated=0 armed=1 offer=stock first=pcm defaulted=0 "
+             "asc=-");
+        car_row("finish", 182);
+        for (int i = 0; i < 7; i++)
+            car_row("bca", 63);
+        car_row("ap_cmd", 38);
+        car_row("ap", 44);
+        car_row("ap chsw_probe", 120);
+        car_row("ap sta_summary", 128);
+        car_row("ap teardown", 112);
+        car_row("ap teardown_kernel", 60);
+        car_row("ap", 36);
+        car_row("ap_worker_exit", 30);
+        car_row("rfcomm_down", 95);
         note("last_session_row");
         return 0;
     }

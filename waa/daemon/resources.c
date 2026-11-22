@@ -31,15 +31,27 @@ struct cpu {
 };
 struct task {
     char comm[32];
-    long pid;
+    long pid, rss, hwm; /* rss, hwm: KiB, for watched processes only (-1 unreadable) */
+    int watched;
     ticks born, user, system;
 };
+struct irq {
+    unsigned irq;
+    ticks count;
+};
+/* One transport's sample. shown: the RSS last written for each watched process, so a minute's memory
+   row names only the processes that moved by MEMORY_STEP_KIB or more since. */
 struct snapshot {
     struct cpu cpu[5];
     struct task task[32];
-    unsigned cpus, tasks;
+    struct irq irq[16];
+    struct {
+        long pid, rss;
+    } shown[16];
+    unsigned cpus, tasks, irqs, nshown;
     int64_t time;
 };
+enum { MEMORY_STEP_KIB = 256 };
 static struct snapshot wireless, wired;
 
 static FILE *proc_file(const char *name)
@@ -168,11 +180,18 @@ static void network_sample(const char *transport)
     note("tcp transport=%s in_segs=%lld out_segs=%lld retrans_segs=%lld", transport, in, out, retrans);
 }
 
-static void irq_sample(const char *transport)
+/* The interrupts that answer the session's questions (radio, decoder, flash, USB). At the start each
+   one's total since boot with its name (one row each); then one row a minute and at the end with the
+   increase of each since the previous sample (d=irq:increase,..., the unchanged left out; d=- none),
+   recovering the totals by summing. An interrupt absent from the previous sample (or with a smaller
+   count) gets its own total row again. */
+static void irq_sample(const char *transport, struct snapshot *snap, const struct snapshot *base)
 {
     FILE *fp = proc_file("interrupts");
     if (!fp)
         return;
+    char row[320];
+    int at = snprintf(row, sizeof row, "irq transport=%s d=", transport), any = 0;
     char line[1024];
     unsigned cpus = 0;
     if (fgets(line, sizeof line, fp)) {
@@ -201,13 +220,27 @@ static void irq_sample(const char *transport)
         p += strspn(p, " \t");
         p[strcspn(p, "\n")] = 0;
         /* vpu: the decoder's interrupt; not a frame count (car 2026-11-23: 5550 against 2427 rendered frames). */
-        if (i == cpus && (strcasestr(p, "wl12") || strcasestr(p, "wlcore") || strcasestr(p, "vpu") ||
-            strcasestr(p, "sdio") || strcasestr(p, "sdhc") || strcasestr(p, "mmc") ||
-            strcasestr(p, "usb") || strcasestr(p, "ehci") || strcasestr(p, "ci_hdrc") ||
-            strcasestr(p, "ohci")))
+        if (i != cpus || !(strcasestr(p, "wl12") || strcasestr(p, "wlcore") || strcasestr(p, "vpu") ||
+                           strcasestr(p, "sdio") || strcasestr(p, "sdhc") || strcasestr(p, "mmc") ||
+                           strcasestr(p, "usb") || strcasestr(p, "ehci") || strcasestr(p, "ci_hdrc") ||
+                           strcasestr(p, "ohci")))
+            continue;
+        if (snap->irqs < sizeof snap->irq / sizeof *snap->irq)
+            snap->irq[snap->irqs++] = (struct irq){irq, count};
+        const struct irq *old = NULL;
+        for (unsigned j = 0; base && j < base->irqs && !old; j++)
+            if (base->irq[j].irq == irq && base->irq[j].count <= count)
+                old = &base->irq[j];
+        if (!old)
             note("irq transport=%s irq=%u count=%llu name=%s", transport, irq, count, p);
+        else if (count > old->count && at < (int)sizeof row - 24) {
+            at += snprintf(row + at, sizeof row - at, "%s%u:%llu", any ? "," : "", irq, count - old->count);
+            any = 1;
+        }
     }
     fclose(fp);
+    if (base)
+        note("%s%s", row, any ? "" : "-");
 }
 
 /* The VM and sm.conf show this launcher owns the BLM. Children inherit its
@@ -231,23 +264,54 @@ static int aapa_launcher(long pid)
            !memcmp(nul + 1, args, sizeof args);
 }
 
-static void task_memory(const char *transport, const char *comm, long pid)
+static void task_memory(struct task *t)
 {
     char leaf[48], line[128];
-    long rss = -1, hwm = -1;
-    snprintf(leaf, sizeof leaf, "%ld/status", pid);
+    t->rss = t->hwm = -1;
+    snprintf(leaf, sizeof leaf, "%ld/status", t->pid);
     FILE *fp = proc_file(leaf);
     if (fp) {
         while (fgets(line, sizeof line, fp)) {
-            (void)sscanf(line, "VmRSS: %ld", &rss);
-            (void)sscanf(line, "VmHWM: %ld", &hwm);
+            (void)sscanf(line, "VmRSS: %ld", &t->rss);
+            (void)sscanf(line, "VmHWM: %ld", &t->hwm);
         }
         fclose(fp);
     }
-    note("memory transport=%s comm=%s pid=%ld rss_kib=%ld hwm_kib=%ld", transport, comm, pid, rss, hwm);
 }
 
-static void task_sample(const char *transport, struct snapshot *snap)
+/* Watched processes' memory, comm.pid:rss/hwm KiB: every one with label (a session's start and end, a
+   one-off point); otherwise (a minute) comm.pid:rss of those whose RSS moved MEMORY_STEP_KIB or more
+   since the value last written for them, and no row when none did. */
+static void memory_row(const char *transport, const char *label, struct snapshot *snap)
+{
+    char row[384];
+    int at = label ? snprintf(row, sizeof row, "memory transport=%s sample=%s kib=", transport, label)
+                   : snprintf(row, sizeof row, "memory transport=%s rss_kib=", transport), any = 0;
+    for (unsigned i = 0; i < snap->tasks; i++) {
+        struct task *t = &snap->task[i];
+        if (!t->watched)
+            continue;
+        unsigned k = 0;
+        while (k < snap->nshown && snap->shown[k].pid != t->pid)
+            k++;
+        if (!label && k < snap->nshown && labs(t->rss - snap->shown[k].rss) < MEMORY_STEP_KIB)
+            continue;
+        if (at > (int)sizeof row - 64)
+            break;
+        at += label ? snprintf(row + at, sizeof row - at, "%s%s.%ld:%ld/%ld", any ? "," : "", t->comm, t->pid,
+                               t->rss, t->hwm)
+                    : snprintf(row + at, sizeof row - at, "%s%s.%ld:%ld", any ? "," : "", t->comm, t->pid, t->rss);
+        any = 1;
+        if (k == snap->nshown && k < sizeof snap->shown / sizeof *snap->shown)
+            snap->shown[snap->nshown++].pid = t->pid;
+        if (k < snap->nshown)
+            snap->shown[k].rss = t->rss;
+    }
+    if (any)
+        note("%s", row);
+}
+
+static void task_sample(struct snapshot *snap)
 {
     DIR *dir = opendir(setting("WAA_PROC", "/proc"));
     if (!dir)
@@ -285,12 +349,15 @@ static void task_sample(const char *transport, struct snapshot *snap)
                 continue;
             comm = "jciAAPA";
         }
-        if (pid == getpid() || !strcmp(comm, "jciAAPA") || !strcmp(comm, "aap_service") ||
-            !strcmp(comm, "hostapd") || !strcmp(comm, "udhcpd") || !strcmp(comm, "waa-guard"))
-            task_memory(transport, comm, pid);
-        else if (!strstr(comm, "wl12") && !strstr(comm, "sdio") && strncmp(comm, "ksoftirqd/", 10))
+        int watched = pid == getpid() || !strcmp(comm, "jciAAPA") || !strcmp(comm, "aap_service") ||
+                      !strcmp(comm, "hostapd") || !strcmp(comm, "udhcpd") || !strcmp(comm, "waa-guard");
+        if (!watched && !strstr(comm, "wl12") && !strstr(comm, "sdio") && strncmp(comm, "ksoftirqd/", 10))
             continue;
         struct task *t = &snap->task[snap->tasks];
+        t->watched = watched;
+        t->pid = pid;
+        if (watched)
+            task_memory(t);
         char *save = NULL, *token = strtok_r(end + 1, " ", &save);
         for (int field = 3; token && field <= 22; field++, token = strtok_r(NULL, " ", &save)) {
             if (field == 14)
@@ -930,6 +997,73 @@ void link_tick(int64_t *until)
         *until = wl.next;
 }
 
+/* Each CPU line's delta since the previous sample, one row: name=user,nice,system,idle,iowait,irq,
+   softirq,steal (a line whose counters went back is left out). */
+static void cpu_row(const char *transport, const struct snapshot *now, const struct snapshot *start)
+{
+    char row[384];
+    int at = snprintf(row, sizeof row, "cpu transport=%s elapsed_ms=%lld", transport,
+                      (long long)(now->time - start->time)), any = 0;
+    for (unsigned i = 0; i < now->cpus && i < start->cpus && at < (int)sizeof row - 100; i++) {
+        if (strcmp(now->cpu[i].name, start->cpu[i].name))
+            continue;
+        ticks t[8];
+        int valid = 1;
+        for (unsigned j = 0; j < 8; j++) {
+            valid &= now->cpu[i].ticks[j] >= start->cpu[i].ticks[j];
+            t[j] = now->cpu[i].ticks[j] - start->cpu[i].ticks[j];
+        }
+        if (valid) {
+            at += snprintf(row + at, sizeof row - at, " %s=%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu", now->cpu[i].name,
+                           t[0], t[1], t[2], t[3], t[4], t[5], t[6], t[7]);
+            any = 1;
+        }
+    }
+    if (any)
+        note("%s", row);
+}
+
+/* The sampled tasks' CPU ticks since the previous sample, one row: n= tasks present in both samples,
+   then comm:utime/stime of those with any tick, the most first; a task without ticks is left out, and
+   +k counts any the row had no room for. */
+static void task_row(const char *transport, const struct snapshot *now, const struct snapshot *start)
+{
+    struct {
+        const char *comm;
+        ticks user, system;
+    } d[32];
+    unsigned n = 0, busy = 0;
+    for (unsigned i = 0; i < now->tasks; i++)
+        for (unsigned j = 0; j < start->tasks; j++) {
+            const struct task *t = &now->task[i], *old = &start->task[j];
+            if (t->pid == old->pid && t->born == old->born && !strcmp(t->comm, old->comm)) {
+                n++;
+                if (t->user != old->user || t->system != old->system) {
+                    d[busy].comm = t->comm;
+                    d[busy].user = t->user - old->user;
+                    d[busy++].system = t->system - old->system;
+                }
+                break;
+            }
+        }
+    if (!n)
+        return;
+    for (unsigned i = 1; i < busy; i++) /* the most ticks first */
+        for (unsigned j = i; j > 0 && d[j].user + d[j].system > d[j - 1].user + d[j - 1].system; j--) {
+            __typeof__(d[0]) x = d[j];
+            d[j] = d[j - 1];
+            d[j - 1] = x;
+        }
+    char row[384];
+    int at = snprintf(row, sizeof row, "task transport=%s n=%u ticks=", transport, n);
+    unsigned i;
+    for (i = 0; i < busy && at < (int)sizeof row - 64; i++)
+        at += snprintf(row + at, sizeof row - at, "%s%s:%llu/%llu", i ? "," : "", d[i].comm, d[i].user, d[i].system);
+    if (i < busy)
+        snprintf(row + at, sizeof row - at, ",+%u", busy - i);
+    note("%s%s", row, busy ? "" : "-");
+}
+
 void resource_sample(const char *transport, enum sample_point point)
 {
     struct snapshot *start = !strcmp(transport, "wired") ? &wired : &wireless;
@@ -943,40 +1077,22 @@ void resource_sample(const char *transport, enum sample_point point)
             link_minute();
     }
     struct snapshot now = { .time = wpp_now_ms() };
-    host_sample(transport, point == SAMPLE_ACTIVE ? "active" : point == SAMPLE_END ? "end" : "minute", &now);
+    const char *label = point == SAMPLE_ACTIVE ? "active" : point == SAMPLE_END ? "end" : "minute";
+    host_sample(transport, label, &now);
     network_sample(transport);
-    irq_sample(transport);
-    task_sample(transport, &now);
+    irq_sample(transport, &now, point == SAMPLE_ACTIVE ? NULL : start);
+    task_sample(&now);
+    if (point != SAMPLE_ACTIVE) {
+        memcpy(now.shown, start->shown, sizeof now.shown);
+        now.nshown = start->nshown;
+    }
+    memory_row(transport, point == SAMPLE_MINUTE ? NULL : label, &now);
     if (point == SAMPLE_ACTIVE) {
         *start = now;
         return;
     }
-    for (unsigned i = 0; i < now.cpus && i < start->cpus; i++) {
-        if (strcmp(now.cpu[i].name, start->cpu[i].name))
-            continue;
-        ticks t[8];
-        memcpy(t, now.cpu[i].ticks, sizeof t);
-        int valid = 1;
-        for (unsigned j = 0; j < 8; j++) {
-            if (t[j] < start->cpu[i].ticks[j])
-                valid = 0;
-            t[j] -= start->cpu[i].ticks[j];
-        }
-        if (valid)
-            note("cpu transport=%s cpu=%s "
-                 "delta=%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu elapsed_ms=%lld",
-                 transport, now.cpu[i].name, t[0], t[1], t[2], t[3], t[4], t[5], t[6], t[7],
-                 (long long)(now.time - start->time));
-    }
-    for (unsigned i = 0; i < now.tasks; i++)
-        for (unsigned j = 0; j < start->tasks; j++) {
-            struct task *t = &now.task[i], *old = &start->task[j];
-            if (t->pid == old->pid && t->born == old->born && !strcmp(t->comm, old->comm)) {
-                note("task transport=%s comm=%s pid=%ld utime=%llu stime=%llu", transport, t->comm,
-                     t->pid, t->user - old->user, t->system - old->system);
-                break;
-            }
-        }
+    cpu_row(transport, &now, start);
+    task_row(transport, &now, start);
     *start = now;
 }
 
@@ -984,9 +1100,12 @@ void resource_sample(const char *transport, enum sample_point point)
    never a delta baseline for a session. */
 void resource_point(const char *label)
 {
-    struct snapshot once = { .time = wpp_now_ms() };
+    static struct snapshot once;
+    memset(&once, 0, sizeof once);
+    once.time = wpp_now_ms();
     host_sample("ap", label, &once);
-    task_sample("ap", &once);
+    task_sample(&once);
+    memory_row("ap", label, &once);
 }
 
 /* The executable's own digest prefix identifies the exact build installed. */

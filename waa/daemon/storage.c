@@ -41,7 +41,7 @@ int read_text(const char *path, char *buf, size_t cap)
 /* Two segments bound the log on flash. At capacity the oldest goes, so the
    newest rows always stay; a verified export may release it earlier. */
 /* 56 B/s (48 before the wireless link rows, about 280 B a minute). One
-   segment alone, what is left just after a rotation, holds 10.4 h at the
+   segment alone, what is left just after a rotation, holds 10.3 h at the
    limit (the owner requires 10 h at all times; 1.25 MiB held 6.5 h); both
    20.8 h, a car session's ~1.3 KB a minute 26 h to 53 h (the 2.7 KB of the
    rows before 2026-11-23: 12.9 h to 25.9 h). */
@@ -50,13 +50,21 @@ enum { LOG_SEGMENT = 2048 * 1024, BURST_BYTES = 6144, BYTES_PER_SEC = 56 };
    irq, wlan and tcp detail) leave to event rows: when the budget runs short
    the detail goes first, never a gap, stream, session or error row first. */
 enum { EVENT_RESERVE = 2048 };
+/* The rows of a session's boundaries and its errors (key_row) may borrow up
+   to KEY_DEBT bytes beyond the credit, repaid at the sustained rate before
+   any other row is written again: four reconnects in a minute carry about
+   12 KB of event rows against 9.5 KB of credit (test_daemon reconnects),
+   and the one row every reader waits for (finish) came last. The long-run
+   rate stays 56 B/s; flash takes at most 8 KiB more once. */
+enum { KEY_DEBT = 8192 };
 
 /* Millibytes preserve fractional credit on closely spaced events. Keep
    decisions in the snapshot even during a diagnostic flood. Recovery emits
    only a few bounded lines from its forked copy. No idle timer or flash I/O. */
 static int64_t credit = BURST_BYTES * 1000;
 static unsigned dropped, dropped_bulk; /* rows not written since the last written row */
-static int spend(size_t bytes, size_t keep)
+/* floor: the credit (bytes) that must remain after the row; negative: debt */
+static int spend(size_t bytes, int64_t floor)
 {
     static int64_t last = -1;
     int64_t now = wpp_now_ms();
@@ -66,15 +74,21 @@ static int spend(size_t bytes, size_t keep)
             credit = BURST_BYTES * 1000;
     }
     last = now;
-    if (credit < (int64_t)(bytes + 80 + keep) * 1000)
+    if (credit - (int64_t)bytes * 1000 < floor * 1000)
         return 0;
     credit -= bytes * 1000;
     return 1;
 }
-static int admit_row(size_t bytes, int bulk)
+enum { ROW_EVENT, ROW_RECEIPT, ROW_BULK, ROW_KEY };
+static int64_t row_floor(int kind)
+{
+    return kind == ROW_BULK ? 80 + EVENT_RESERVE : kind == ROW_KEY ? -KEY_DEBT : 80;
+}
+static int admit_row(size_t bytes, int kind)
 {
     static int limited;
-    if (spend(bytes, bulk ? EVENT_RESERVE : 0)) {
+    int bulk = kind == ROW_BULK;
+    if (spend(bytes, row_floor(kind))) {
         limited = 0;
         return 1;
     }
@@ -146,7 +160,37 @@ done:
     close(dir);
 }
 
-enum { ROW_EVENT, ROW_RECEIPT, ROW_BULK };
+/* A session's path from dial to end, its outcome or an error: the rows the logs are read for (the
+   readers wait for them: car/touch.sh, the trial notes, test_daemon.py). Kinds ending in '=' match as a
+   prefix (shim=active, wpp=START_SENT, first_frame_ms=...), and the session's own measurement rows
+   (resources, link, video, radio). The chatty rows (bca, lapse, listen retries, the keeper's) stay
+   ordinary events. */
+static int key_row(const char *message)
+{
+    static const char *const kinds[] = {"finish", "shim_ended", "shim-retired", "shim-restarted", "shim=",
+                                        "rfcomm", "hold_write_ms=", "first_frame_ms=", "offer_after_hold_ms=",
+                                        "arm_pending", "wpp=", "credential_request", "credential_written",
+                                        "tcp_accepted", "activation_fallback", "projection_activated",
+                                        "stream", "stream-repair", "vwin", "video_session", "video_gap",
+                                        "tcp_tune", "exit", "startup", "rfcomm_down", "offers_suspended",
+                                        "offers_stopped", "memory_block", "ap", "ap_cmd", "ap_down",
+                                        "ap_worker_exit", "ap_ready", "ap_start", "resources", "link", "video",
+                                        "video_out_gaps", "radio", "radio_assoc", "radio_ap", "radio_phy",
+                                        "radio_coex", "chsw_probe"};
+    char kind[40];
+    size_t len = strcspn(message, " \n");
+    if (len >= sizeof kind)
+        return 0;
+    memcpy(kind, message, len);
+    kind[len] = 0;
+    for (unsigned i = 0; i < sizeof kinds / sizeof *kinds; i++) {
+        size_t k = strlen(kinds[i]);
+        if (kinds[i][k - 1] == '=' ? !strncmp(kind, kinds[i], k) : !strcmp(kind, kinds[i]))
+            return 1;
+    }
+    return strstr(kind, "fail") || strstr(kind, "timeout") || strstr(kind, "unknown") ||
+           strstr(kind, "unavailable") || strstr(kind, "invalid") || strstr(kind, "incident");
+}
 static void vnote(int kind, const char *fmt, va_list ap)
 {
     char line[384];
@@ -154,16 +198,18 @@ static void vnote(int kind, const char *fmt, va_list ap)
     vsnprintf(line + n, sizeof line - (size_t)n - 1, fmt, ap);
     strcat(line, "\n");
     remember_decision(line, line + n);
-    int admit = kind == ROW_RECEIPT ? 1 : admit_row(strlen(line), kind == ROW_BULK);
+    if (kind == ROW_EVENT && key_row(line + n))
+        kind = ROW_KEY;
+    int admit = kind == ROW_RECEIPT ? 1 : admit_row(strlen(line), kind);
     /* The rows dropped since the last written one, counted before the next written row (bulk: the
        detail rows the event reserve kept out, which leave no marker of their own). */
     if (admit > 0 && (dropped || dropped_bulk)) {
         char count[96];
         snprintf(count, sizeof count, "%.*slog_rate_limited dropped=%u bulk=%u\n", n, line, dropped, dropped_bulk);
-        if (kind == ROW_RECEIPT || spend(strlen(count), 0)) {
-            append_log(count);
-            dropped = dropped_bulk = 0;
-        }
+        /* charged with the row it precedes: never kept back, at most one per written row */
+        credit -= kind == ROW_RECEIPT ? 0 : (int64_t)strlen(count) * 1000;
+        append_log(count);
+        dropped = dropped_bulk = 0;
     }
     if (admit < 0)
         snprintf(line + n, sizeof line - n, "log_rate_limited detail=volatile.snap\n");

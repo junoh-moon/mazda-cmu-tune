@@ -962,8 +962,11 @@ class Storage(unittest.TestCase):
                            r"BYTES_PER_SEC = (\d+) \};", source)
         reserve = re.search(r"const off_t reserve = (\d+);", source)
         self.assertTrue(consts and reserve, "storage.c constants not found")
+        debt = re.search(r"enum \{ KEY_DEBT = (\d+) \};", source)
+        self.assertTrue(debt, "storage.c KEY_DEBT not found")
         segment = int(consts[1]) * int(consts[2])
-        sealed = segment - int(reserve[1]) - int(consts[3])  # the least a rotation seals, less a burst
+        # the least a rotation seals, less a burst and the most the session rows may borrow
+        sealed = segment - int(reserve[1]) - int(consts[3]) - int(debt[1])
         hours = sealed / int(consts[4]) / 3600
         self.assertGreaterEqual(hours, 10, f"one segment holds {hours:.1f} h at the limit")
         self.assertEqual(self.SEG, segment, "the tests' segment size differs from storage.c")

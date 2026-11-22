@@ -1227,8 +1227,13 @@ void resource_sample(const char *transport, enum sample_point point)
     struct snapshot now = { .time = wpp_now_ms() };
     const char *label = point == SAMPLE_ACTIVE ? "active" : point == SAMPLE_END ? "end" : "minute";
     host_sample(transport, label, &now);
-    network_sample(transport);
-    irq_sample(transport, &now, point == SAMPLE_ACTIVE ? NULL : start);
+    /* An end within 10 s of the previous sample (a minute just written, or a session of a few seconds:
+       reconnects come in bursts) writes no counter detail again, only memory with its high-water marks. */
+    int brief = point == SAMPLE_END && now.time - start->time < 10000;
+    if (!brief) {
+        network_sample(transport);
+        irq_sample(transport, &now, point == SAMPLE_ACTIVE ? NULL : start);
+    }
     task_sample(&now);
     if (point != SAMPLE_ACTIVE) {
         memcpy(now.shown, start->shown, sizeof now.shown);
@@ -1239,8 +1244,10 @@ void resource_sample(const char *transport, enum sample_point point)
         *start = now;
         return;
     }
-    cpu_row(transport, &now, start);
-    task_row(transport, &now, start);
+    if (!brief) {
+        cpu_row(transport, &now, start);
+        task_row(transport, &now, start);
+    }
     *start = now;
 }
 

@@ -2683,8 +2683,11 @@ class Trial(unittest.TestCase):
         counters(30)
         (proc / "net/snmp").write_text("Tcp: InSegs OutSegs\nTcp: 120 121\n")
         (proc / "interrupts").unlink()
+        # An end within 10 s of the minute sample writes no counter detail again: this one comes later.
+        self.advance(10)
         tcp.close()
         self.logged("finish reason=disconnected")
+        self.assertIn("tcp transport=wireless in_segs=120 out_segs=121 retrans_segs=-1", self.log())
         for transport in ("wireless", "wired"):
             self.assertIn(
                 f"transport={transport} sample=end load=0.11,0.22,0.33 free_buf_cache_kib=460800",
@@ -2908,6 +2911,37 @@ class Trial(unittest.TestCase):
         tcp.close()
         wait_for(lambda: self.log().count("finish reason=disconnected") == 2)
         self.assertEqual(mounts.read_text(), "")
+
+    def test_four_reconnects_in_a_minute_keep_every_session_row(self):
+        """Reconnects are common in a car: four wireless sessions within a minute (one every 14 s), each with
+        its dial, start and end rows, overrun the writer's credit (6 KiB burst + 56 B/s). The rows a session is
+        read for (projection_activated, tcp_accepted, the stream and vwin rows, shim_ended, finish) are never
+        the ones dropped; detail rows that were left out are counted on a later row."""
+        self.use_clock(stepped=True)
+        self.radio_session_fixture()
+        self.start()
+        for n in range(1, 5):
+            master, link = self.connect(7 + n)
+            self.addCleanup(os.close, master)
+            tcp = self.happy(link)
+            wait_for(lambda: self.log().count("projection_activated ") == n)
+            tcp.close()
+            wait_for(lambda: self.log().count("finish reason=disconnected") == n)
+            self.hangup()
+            self.advance(14)
+        log = self.log()
+        rows = [r.split(" ", 1)[1] for r in log.splitlines()]
+        for kind in ("projection_activated ", "tcp_accepted source=starting", "shim_ended ", "stream ", "vwin ",
+                     "video_session ", "link ", "resources transport=wireless sample=end", "finish reason=disconnected"):
+            self.assertEqual(sum(r.startswith(kind) for r in rows), 4, kind)
+        times = [int(r.split()[0]) for r in log.splitlines() if " finish " in r]
+        self.assertLess(times[-1] - times[0], 60000)
+        self.assertNotIn("log_rate_limited detail=volatile.snap", log)  # no event row was dropped
+        counted = sum(int(re.search(r" bulk=(\d+)", r)[1]) for r in rows if r.startswith("log_rate_limited dropped="))
+        written = sum(r.split()[0] in ("wlan", "tcp", "irq", "memory", "cpu", "task") for r in rows)
+        print(f"four reconnects: {len(log)} bytes, detail rows written {written}, counted as dropped {counted}",
+              file=sys.stderr)
+        self.assertGreater(counted, 0)  # the detail yielded, and the count says so
 
     def test_wireless_debugfs_mount_failure(self):
         # A mount that fails: n/a once, no umount, the session goes on.

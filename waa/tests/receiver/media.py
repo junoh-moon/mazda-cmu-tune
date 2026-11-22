@@ -1,0 +1,262 @@
+"""AAC-first cases of the receiver gate: the stock aap_service with the product AAC adapter
+(waa/aacfix: slot repair, the derived-file guard and chswap) preloaded, the REAL media player
+(host_stubs.c -DWAA_REAL_PLAYER: only its D-Bus link to the audio manager is replaced), and a fake phone
+that chooses a media sink by rule and streams to it.
+
+The client hands aap_service the installer's derived attribute file at its car path
+(/data_persist/mx5-aa-dr/waa/aap-ucp.aac.xml, client.c mode "derived"), as the shim does in an aac start.
+Asserted per case:
+  - the ServiceDiscoveryResponse lists the AAC_LC media sink FIRST (channel 4) and the PCM media sink on 15,
+    both MEDIA 48 kHz/16/2; the guidance sink stays PCM 16 kHz mono on channel 5; video unchanged;
+  - the adapter's state: offer=aac first=aac armed=1, chswap's state aac-first;
+  - the phone's rule picks the sink: "first" (the first media sink listed), "pcm" (the PCM sink always),
+    "aac" (the AAC sink always); the receiver's own row names the codec the phone set up
+    (ADSINK_CB "Setup callback for StreamType=AAP_AUDIO_STREAM_MEDIA. CodecType=<n>"), and the tone
+    comes out of the real player (ALSA stand-in file), counted by the adapter on the player it reached.
+Message ids and framing: the public Android Auto protocol descriptions (aasdk): frame header (channel,
+flags, length); ChannelOpenRequest 0x0007 {1 priority, 2 channel}; media Setup 0x8000 {1 codec},
+Config 0x8003 (receiver), Start 0x8001 {1 session, 2 config index}, codec configuration 0x0001, data 0x0000
+(u64 timestamp + payload), Ack 0x8004 (receiver).
+"""
+import array
+from contextlib import ExitStack
+import math
+import os
+from pathlib import Path
+import socket
+import struct
+import subprocess
+import sys
+import time
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE.parent))
+from stream_derive import derive  # noqa: E402
+
+AACFIX = HERE.parent.parent / "aacfix"
+ASOUND = ('pcm.androidautoMainAudio { type file slave.pcm "null" file "/tmp/out_player.raw" format "raw" }\n'
+          'pcm.null { type null }\n')
+
+
+def pb(*pairs):
+    out = bytearray()
+    for number, value in pairs:
+        out += bytes([number << 3])
+        while True:
+            byte = value & 127
+            value >>= 7
+            out.append(byte | (128 if value else 0))
+            if not value:
+                break
+    return bytes(out)
+
+
+class Link:
+    def __init__(self, peer, tls, incoming, outgoing):
+        self.peer, self.tls, self.incoming, self.outgoing = peer, tls, incoming, outgoing
+        self.buffer = b""
+        self.acks = 0
+        self.config = None
+        self.opened = {}
+
+    def send(self, channel, flags, message):
+        self.tls.write(message)
+        body = self.outgoing.read()
+        self.peer.sendall(struct.pack(">BBH", channel, flags, len(body)) + body)
+
+    def pump(self, seconds):
+        deadline = time.monotonic() + seconds
+        while True:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                return
+            self.peer.settimeout(left)
+            try:
+                data = self.peer.recv(65536)
+            except socket.timeout:
+                return
+            if not data:
+                raise EOFError("receiver closed")
+            self.buffer += data
+            while len(self.buffer) >= 4:
+                channel, flags, length = struct.unpack(">BBH", self.buffer[:4])
+                extra = 4 if (flags & 3) == 1 else 0  # a first fragment carries the total size
+                if len(self.buffer) < 4 + extra + length:
+                    break
+                body = self.buffer[4 + extra:4 + extra + length]
+                self.buffer = self.buffer[4 + extra + length:]
+                if flags & 8:
+                    self.incoming.write(body)
+                    body = self.tls.read()
+                msg = int.from_bytes(body[:2], "big")
+                if msg == 0x8004:
+                    self.acks += 1
+                elif channel == 0 and msg == 0x000b:  # PingRequest -> PingResponse
+                    self.send(0, 0x0b, struct.pack(">H", 0x000c) + body[2:])
+                elif msg == 0x8003:
+                    self.config = body[2:]
+                elif msg == 0x0008:
+                    self.opened[channel] = body[2:]
+
+
+def tone(raw):
+    """(seconds of non-zero audio, zero-crossing frequency) of s16le stereo 48 kHz."""
+    a = array.array("h")
+    a.frombytes(raw[:len(raw) // 4 * 4])
+    left = [x for x in a[0::2] if x]
+    if len(left) < 4800:
+        return len(left) / 48000, 0
+    zc = sum(1 for i in range(1, len(left)) if (left[i - 1] < 0) != (left[i] < 0))
+    return len(left) / 48000, zc / 2 / (len(left) / 48000)
+
+
+def aac_fixture():
+    """(AudioSpecificConfig, [raw access units]) of the aacfix gate's 1 kHz fixture."""
+    import importlib.util  # the aacfix gate's own parser, one place (its module name is taken here: gate)
+    spec = importlib.util.spec_from_file_location("aacfix_gate", HERE.parent / "aacfix/gate.py")
+    aacfix_gate = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(aacfix_gate)
+    asc, raw, _ = aacfix_gate.adts_frames((HERE.parent / "aacfix/tone-1khz-48k-stereo.aac").read_bytes())
+    return asc, raw
+
+
+def pcm_frames():
+    pcm = array.array("h", [int(8000 * math.sin(2 * math.pi * 1000 * i / 48000)) for i in range(48000 * 3)
+                            for _ in (0, 1)]).tobytes()
+    return [pcm[i:i + 8192] for i in range(0, len(pcm), 8192)]  # the owner's phone: 8192-byte PCM frames
+
+
+def stream_to(link, channel, codec, asc, units):
+    """Open the channel, Setup(codec), Start, then the media: AAC (configuration + units) or PCM frames."""
+    link.pump(0.5)
+    link.send(channel, 0x0f, struct.pack(">H", 7) + pb((1, 0), (2, channel)))  # ChannelOpenRequest
+    link.pump(2)
+    link.send(channel, 0x0b, struct.pack(">H", 0x8000) + pb((1, codec)))  # Setup
+    link.pump(3)
+    if link.config is None:
+        raise RuntimeError(f"no media Config on channel {channel} after Setup({codec})")
+    link.send(channel, 0x0b, struct.pack(">H", 0x8001) + pb((1, 1), (2, 0)))  # Start
+    link.pump(1.5)
+    if asc is not None:
+        link.send(channel, 0x0b, struct.pack(">H", 0x0001) + asc)
+    stamp = int(time.time() * 1e6)
+    step = 21333 if asc is not None else 42667
+    for index, frame in enumerate(units):
+        link.send(channel, 0x0b, struct.pack(">HQ", 0x0000, stamp + index * step) + frame)
+        link.pump(step / 1e6)
+    link.pump(4)
+
+
+def state(path):
+    return dict(kv.split("=", 1) for kv in path.read_text().split()) if path.exists() else {}
+
+
+def run(args, work, output):
+    """The AAC-first cases; raises on the first failure."""
+    from gate import child, private_queue, wait_log
+    from peer import authenticate, client_hello, connect, discovery, version_request
+    import stream
+    prefix = args.cc[:-3] if args.cc.endswith("gcc") else args.cc
+    subprocess.run(["make", "-s", "-C", str(AACFIX), f"OUT={work}", f"CROSS_COMPILE={prefix}"], check=True)
+    flags = [args.cc, "-std=gnu99", "-Wall", "-Wextra", "-Werror", "-O1"]
+    subprocess.run(flags + ["-shared", "-fPIC", "-DWAA_REAL_PLAYER", str(HERE / "host_stubs.c"),
+                            "-o", str(work / "host_stubs_player.so"), "-ldl", "-lpthread"], check=True)
+    subprocess.run(flags + ["-shared", "-fPIC", str(HERE.parent / "aacfix/alsa_pace.c"),
+                            "-o", str(work / "alsa_pace.so"), "-ldl"], check=True)
+    (work / "data").mkdir(exist_ok=True)
+    (work / "data/asound.conf").write_text(ASOUND)
+    waa = work / "waa"
+    waa.mkdir(exist_ok=True)
+    live = work / "media-live.xml"
+    live.write_text(stream.fixture_text(args.stock / "etc/aap_system_attributes_UCP.xml"))
+    derive(live, "aac", waa / "aap-ucp.aac.xml")
+    asc, units = aac_fixture()
+    pcm = pcm_frames()
+    libs = "/jci/lib:/usr/lib/imx-mm/audio-codec:/usr/lib/imx-mm/parser:/usr/lib:/lib"
+    preload = "/tmp/libwaa-aacfix.so:/tmp/host_stubs_player.so:/tmp/alsa_pace.so"
+    # proot's qemu -E overrides LD_LIBRARY_PATH: set it inside the guest
+    (work / "env_player.sh").write_text(f"export HOME=/tmp LD_LIBRARY_PATH={libs} LD_PRELOAD={preload}\n"
+                                        'exec "$@"\n')
+    # GStreamer's plugin registry (HOME=/tmp) once, before the receiver's first session needs it: under qemu-user
+    # its build takes longer than the phone's first exchange may wait
+    (work / "env_gst.sh").write_text(f"export HOME=/tmp LD_LIBRARY_PATH={libs}\nexec \"$@\"\n")
+    r = subprocess.run([args.proot, "-r", str(args.stock), "-w", "/tmp", "-b", f"{work}:/tmp", "-b", "/dev/null", "-q",
+                        args.qemu, "/bin/sh", "/tmp/env_gst.sh", "/usr/bin/gst-inspect-0.10", "aacparse"],
+                       env={"PATH": "/usr/bin:/bin"}, capture_output=True, text=True, timeout=900)
+    if "aacparse" not in r.stdout:
+        raise RuntimeError(f"GStreamer registry: {r.stdout[-500:]} {r.stderr[-500:]}")
+    for rule in ("first", "pcm", "aac"):
+        label = f"media-{rule}"
+        case = output / label
+        case.mkdir()
+        for p in (work / "out_player.raw",):
+            p.unlink(missing_ok=True)
+        for p in (work / "waa-aac").glob("*") if (work / "waa-aac").exists() else ():
+            p.unlink()
+        with socket.socket() as reservation:
+            reservation.bind(("127.0.0.1", 0))
+            port = reservation.getsockname()[1]
+        arm = [args.proot, "-r", str(args.stock), "-w", "/tmp", "-b", f"{work}:/tmp", "-b", f"{work}/dev:/dev",
+               "-b", "/dev/null", "-b", "/dev/urandom", "-b", f"{work}/data:/data",
+               "-b", f"{waa}:/data_persist/mx5-aa-dr/waa", "-q", args.qemu]
+        with ExitStack() as stack:
+            env = {"PATH": os.defpath, "LC_ALL": "C", "WAA_REQUEST_Q": stack.enter_context(private_queue()),
+                   "WAA_EVENT_Q": stack.enter_context(private_queue())}
+            service_log, client_log = case / "service.log", case / "client.log"
+            service = stack.enter_context(child(arm + ["/bin/sh", "/tmp/env_player.sh", "/usr/bin/aap_service",
+                                                       "disable_hm"], env, service_log))
+            wait_log(service, service_log, "waiting for thread exit")
+            client_env = dict(env, QEMU_SET_ENV="LD_LIBRARY_PATH=/jci/lib:/usr/lib:/lib,LD_PRELOAD=/tmp/host_stubs.so")
+            client = stack.enter_context(child(arm + ["/tmp/receiver_client", str(port), "derived"], client_env,
+                                               client_log))
+            wait_log(client, client_log, "attributes 0\n")
+            wait_log(service, service_log, f"IPaddress=127.0.0.1, Port no={port},")
+            with connect(port, 3) as peer:
+                peer.settimeout(60)  # the real players are built when the session starts: seconds under qemu-user
+                version_request(peer)
+                hello = client_hello(peer)
+                wait_log(client, client_log, "start transport 2 result 0\n")
+                tls, incoming, outgoing, auth = authenticate(peer, hello, work)
+                if auth != b"\x08\x00":
+                    raise ValueError(f"{label}: expected successful AuthComplete, got {auth.hex()}")
+                response = discovery(peer, tls, incoming, outgoing)
+                (case / "ServiceDiscoveryResponse.pb").write_bytes(response)
+                _, sinks = stream.services(response)
+                media = [(ch, c, a) for ch, c, s, a, _ in sinks if s == "MEDIA"]
+                guidance = [(ch, c, a) for ch, c, s, a, _ in sinks if s == "GUIDANCE"]
+                want = [(4, "AAC_LC", [((1, 48000), (2, 16), (3, 2))]), (15, "PCM", [((1, 48000), (2, 16), (3, 2))])]
+                if media != want:
+                    raise RuntimeError(f"{label}: media sinks in discovery order {media}, expected {want}")
+                if guidance != [(5, "PCM", [((1, 16000), (2, 16), (3, 1))])]:
+                    raise RuntimeError(f"{label}: guidance sink {guidance}")
+                link = Link(peer, tls, incoming, outgoing)
+                pick = media[0] if rule == "first" else next(m for m in media if m[1] == ("PCM" if rule == "pcm" else "AAC_LC"))
+                aac = pick[1] == "AAC_LC"
+                stream_to(link, pick[0], 2 if aac else 1, asc if aac else None, units if aac else pcm[:60])
+            log = service_log.read_text(errors="replace")
+            setup = f"Setup callback for StreamType=AAP_AUDIO_STREAM_MEDIA. CodecType={2 if aac else 1}"
+            if setup not in log:
+                raise RuntimeError(f"{label}: the receiver did not log {setup!r}")
+            st = state(work / "waa-aac/state")
+            sw = (work / "waa-aac/chswap").read_text().split() if (work / "waa-aac/chswap").exists() else []
+            out = (work / "out_player.raw").read_bytes() if (work / "out_player.raw").exists() else b""
+            (case / "out_player.raw").write_bytes(out)
+            (case / "state").write_text(" ".join(f"{k}={v}" for k, v in st.items()) + "\n")
+            sec, hz = tone(out)
+            common = (st.get("offer") == "aac" and st.get("first") == "aac" and st.get("armed") == "1"
+                      and sw[:1] == ["aac-first"])
+            if aac:
+                ok = (common and int(st.get("starts", 0)) >= 1 and int(st.get("wrapped", 0)) > 100
+                      and int(st.get("playing", 0)) >= 1 and st.get("slot_moved") == "0")
+            else:
+                ok = (common and st.get("pcm_starts") == "1" and int(st.get("pcm_media_pushes", 0)) > 40
+                      and st.get("slot_moved") == "1" and st.get("starts") == "0")
+            if not (ok and sec > 1.0 and 900 < hz < 1150):
+                raise RuntimeError(f"{label}: sink ch{pick[0]} {pick[1]}: {sec:.2f} s at {hz:.0f} Hz, acks "
+                                   f"{link.acks}, chswap {sw}, adapter {st}")
+            print(f"PASS {label}: discovery lists AAC_LC ch4 before PCM ch15, guidance PCM ch5; the phone "
+                  f"({rule}) set up ch{pick[0]} {pick[1]} ({setup.split('. ')[1]}); the tone {sec:.2f} s at "
+                  f"{hz:.0f} Hz; acks {link.acks}; adapter offer={st.get('offer')} first={st.get('first')} "
+                  f"armed={st.get('armed')} slot_moved={st.get('slot_moved')} starts={st.get('starts')} "
+                  f"pcm_starts={st.get('pcm_starts')} wrapped={st.get('wrapped')}; chswap {' '.join(sw[:1])}",
+                  flush=True)

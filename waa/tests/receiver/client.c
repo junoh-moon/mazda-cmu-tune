@@ -1,5 +1,6 @@
 /* ARM32 little-endian, NA 74.00.324A public AAP IPC client ABI. */
 #include <errno.h>
+#include <pthread.h>
 #include <semaphore.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -111,6 +112,28 @@ static int event(void *user, const void *data)
     return 0;
 }
 
+/* Media cases (mode "derived", media.py): jciAAPA's RaceAap::AudioSetup answers the receiver's audio setup
+ * event with aap_audio_setup(session, stream, 1); without it the receiver never starts the media player. */
+extern int aap_audio_setup(void **, uint32_t, uint8_t);
+static void *g_session;
+static int g_grant;
+static void *audio_grant(void *arg)
+{
+    uint32_t kind = (uint32_t)(uintptr_t)arg;
+    usleep(50000);
+    int rc = aap_audio_setup(&g_session, kind, 1);
+    printf("audio setup %#x result %#x\n", kind, rc);
+    return NULL;
+}
+static int audio(void *user, uint32_t kind, uint32_t value)
+{
+    (void)user;
+    printf("audio event %#x %#x\n", kind, value);
+    pthread_t t;
+    if (g_grant && value == 1 && !pthread_create(&t, NULL, audio_grant, (void *)(uintptr_t)kind)) pthread_detach(t);
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     struct wifi_info wifi = {
@@ -120,7 +143,7 @@ int main(int argc, char **argv)
     };
     struct callbacks callbacks = {
         .error = error, .status = status, .stream = stream, .projection = stream,
-        .audio = stream, .pairing = event, .auth = event, .media = event, .phone = event,
+        .audio = audio, .pairing = event, .auth = event, .media = event, .phone = event,
     };
     struct attributes attributes = {
         .vehicle_make = "Test", .model = "Loopback", .year = "2019",
@@ -137,17 +160,21 @@ int main(int argc, char **argv)
     if (argc != 3)
         return 1;
     const char *mode = argv[2];
-    const char *xml = !strcmp(mode, "stock") ? "/etc/aap_system_attributes.xml" : "/tmp/fixture.xml";
+    /* derived: the installer's derived file at its car path, which the AAC adapter in aap_service recognises */
+    const char *xml = !strcmp(mode, "stock") ? "/etc/aap_system_attributes.xml"
+                    : !strcmp(mode, "derived") ? "/data_persist/mx5-aa-dr/waa/aap-ucp.aac.xml" : "/tmp/fixture.xml";
     if (sem_init(&connected, 0, 0) || sem_init(&disconnected, 0, 0) || sem_init(&stopped, 0, 0))
         return 1;
     wifi.port = strtoul(argv[1], NULL, 10);
     if (!wifi.port || wifi.port > 65535)
         return 1;
     alarm(30);
+    g_grant = !strcmp(mode, "derived");
     int rc = aap_create_session(xml, &wifi, &callbacks, &session);
     printf("create %#x\n", rc);
     if (rc || !session)
         return 1;
+    g_session = session;
     rc = aap_set_attributes(&session, &attributes);
     printf("attributes %#x\n", rc);
     if (rc)

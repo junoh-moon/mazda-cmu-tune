@@ -3,17 +3,25 @@
 This file applies to the whole repository (CMU TUNE, AA DR, the wireless Android Auto parts).
 `aa-dr/AGENTS.md` adds AA DR's own history and rules.
 
-## New data: look at everything
+## New data is for every feature
 
-The owner's rule, in the owner's words (2026-11-22):
+Whatever we are working on at the moment, every log the car sends back is collected for all of
+AA DR, CMU TUNE and wireless Android Auto at once. So when new data arrives (a car log upload,
+a drive record, a capture):
 
-> 새로운 데이터가 들어오면 이 레포에서 제공하는, 혹은 제공할 예정인 기능들과 관련하여 전방위적으로 조사할 것.
+1. Keep it first, exactly as it came, under `aa-dr/private-data/vehicle-logs/`.
+2. Answer the question it was sent for.
+3. Then go through it for everything else: every feature this repository provides, and every
+   feature we have been investigating or plan to provide. For each, ask whether this data
+   confirms it, contradicts it, measures something we had only assumed, or makes a parked idea
+   possible.
+4. Write down what was found per feature, including "nothing new", so the next upload is not
+   read from zero.
 
-When new data arrives (a car log upload, a drive record, a capture), do not stop at the question
-it was sent for. Go through it for every feature this repository provides or plans to provide:
-AA DR (position, heading, tunnels, the guard), CMU TUNE (boot time, CPU, the Meters pages, the
-vehicle signals), wireless Android Auto, and whatever is on the roadmap. Keep the upload as it
-came under `aa-dr/private-data/vehicle-logs/` first.
+The topics so far: AA DR (position and heading, tunnels, the garage start, the guard and its
+records), CMU TUNE (boot time and CPU, the Meters pages, the vehicle signals, the touch
+installer), wireless Android Auto (the radio, the session, the phone), and the items on the
+roadmap (`GOALS_KO.md`, `PHASE2_KO.md`).
 
 ## Tests come first
 

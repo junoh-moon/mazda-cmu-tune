@@ -5,6 +5,7 @@
  *   host_slots <state dir> <derived attribute file> <its live file>
  * (the adapter is built with its stream and /etc directories moved to where those two files are).
  * Prints "ok ..." per check and "SLOTS PASS". */
+#include <fcntl.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -35,7 +36,7 @@ static unsigned mkdirs; /* the adapter's publication attempts: each starts with 
 int mkdir(const char *path, mode_t mode) /* exported (-rdynamic): the adapter's call lands here */
 {
     if (dir && !strcmp(path, dir)) mkdirs++;
-    return (int)syscall(SYS_mkdir, path, mode);
+    return (int)syscall(SYS_mkdirat, AT_FDCWD, path, mode); /* arm64 hosts have no SYS_mkdir */
 }
 static const uint8_t asc[2] = {0x11, 0x90}; /* AAC-LC 48 kHz stereo */
 static uint8_t unit[100];

@@ -8,6 +8,7 @@
  * a stalled write would.
  * Prints "ok ..." per check and "VIDEO PASS". */
 #define _GNU_SOURCE
+#include <fcntl.h>
 #include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -53,7 +54,7 @@ int mkdir(const char *path, mode_t mode) /* the preload's publication starts her
             in_slow = 0;
         }
     }
-    return (int)syscall(SYS_mkdir, path, mode);
+    return (int)syscall(SYS_mkdirat, AT_FDCWD, path, mode); /* arm64 hosts have no SYS_mkdir */
 }
 
 static uint8_t frame[3000];

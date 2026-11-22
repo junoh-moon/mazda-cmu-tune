@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "daemon.h"
+#include "service.h"
 #include <ctype.h>
 #include <dirent.h>
 #include <errno.h>
@@ -304,7 +305,7 @@ static void task_sample(const char *transport, struct snapshot *snap)
    firmware's power-save map of the station. The minute sample writes one
    summary row; the radio commands run afterwards in one bounded child. */
 enum { LINK_SECONDS = 64, PROBE_LIMIT_S = 50 };
-enum { PROBE_STA = 1, PROBE_RTT = 2 };
+enum { PROBE_STA = 1, PROBE_RTT = 2, PROBE_NOISE = 4 };
 static const char *const tcpx_key[] = {"TCPOFOQueue", "DelayedACKs", "TCPTimeouts",
                                        "TCPFastRetrans", "PruneCalled", "TCPBacklogDrop"};
 static const char *const tcpx_name[] = {"ofo", "dack", "to", "fr", "prune", "bldrop"};
@@ -314,7 +315,7 @@ static struct {
     int64_t next, last_ms;
     long long last_rx;
     unsigned kbps[LINK_SECONDS], n;
-    unsigned rxq_max, rxq_n, ps_set, ps_n, txq_max;
+    unsigned rxq_max, rxq_n, ps_set, ps_n, txq_max, bt_set, bt_n;
     unsigned long long rxq_sum, txq_sum;
     unsigned phone; /* the receiver's peer, as /proc/net/tcp prints it; never logged */
     long long tcpx[NTCPX];
@@ -444,8 +445,13 @@ static void debugfs_start(void)
     snprintf(wl.phy, sizeof wl.phy, "%.31s", n <= 0 ? "phy0" : base ? base + 1 : target);
 }
 
-/* Firmware power-save map (any station bit: one phone) and the tx queues,
-   from wl12xx's driver_state: only these numbers leave the read buffer. */
+/* Firmware power-save map (any station bit: one phone), the tx queues and
+   bit 11 of the driver's flags, from wl12xx's driver_state: only these numbers
+   leave the read buffer. Bit 11 (WL1271_FLAG_SOFT_GEMINI in this driver) is
+   set and cleared by the firmware's soft-gemini sense event, Bluetooth activity
+   sensed (stock wl12xx.ko: wl1271_event_handle .text 0xbd2c-0xbd5c sets/clears
+   bit 11 of wl+0x50; driver_state_read prints wl+0x50 as "flags = 0x%lx"). A
+   share of samples, not of airtime. */
 static void driver_state(void)
 {
     char path[PATH_MAX], text[4096];
@@ -464,6 +470,10 @@ static void driver_state(void)
             ps = strtoull(v + 3, NULL, 0) != 0;
         else if (!strncmp(l, "tx_queue_count", 14))
             txq += (unsigned)strtoul(v + 3, NULL, 0);
+        else if (!strncmp(l, "flags ", 6)) {
+            wl.bt_set += (unsigned)(strtoul(v + 3, NULL, 0) >> 11 & 1);
+            wl.bt_n++;
+        }
     }
     if (ps < 0)
         return;
@@ -507,6 +517,18 @@ static void link_second(int64_t now)
     station_rows();
 }
 
+/* BCA's latest status per stock Bluetooth service: 1 hands-free, 2 music,
+   4 phone book, 6 messages, 16 ours; -1 not seen since the daemon started. */
+static const unsigned bca_ids[] = {1, 2, 4, 6, WAA_SERVICE_ID};
+static long bca_status[] = {-1, -1, -1, -1, -1};
+
+void bca_state(unsigned service, unsigned status)
+{
+    for (unsigned i = 0; i < sizeof bca_ids / sizeof *bca_ids; i++)
+        if (bca_ids[i] == service)
+            bca_status[i] = status;
+}
+
 static int by_value(const void *a, const void *b)
 {
     unsigned x = *(const unsigned *)a, y = *(const unsigned *)b;
@@ -528,6 +550,8 @@ static void link_minute(void)
     if (wl.ps_n)
         at += snprintf(row + at, sizeof row - at, " ps=%u/%u txq=%u/%llu", wl.ps_set, wl.ps_n,
                        wl.txq_max, wl.txq_sum / wl.ps_n);
+    if (wl.bt_n)
+        at += snprintf(row + at, sizeof row - at, " bt=%u/%u", wl.bt_set, wl.bt_n);
     at += snprintf(row + at, sizeof row - at, " n=%u", wl.n);
     long long now[NTCPX];
     tcpx_read(now);
@@ -536,8 +560,12 @@ static void link_minute(void)
             at += snprintf(row + at, sizeof row - at, " %s=%lld", tcpx_name[i], now[i] - wl.tcpx[i]);
         wl.tcpx[i] = now[i];
     }
+    for (unsigned i = 0; i < sizeof bca_ids / sizeof *bca_ids && at < (int)sizeof row; i++)
+        at += bca_status[i] < 0 ? snprintf(row + at, sizeof row - at, "%s%u.-", i ? "," : " bca=", bca_ids[i])
+                                : snprintf(row + at, sizeof row - at, "%s%u.%ld", i ? "," : " bca=", bca_ids[i],
+                                           bca_status[i]);
     note("%s", row);
-    wl.n = wl.rxq_n = wl.rxq_max = wl.ps_set = wl.ps_n = wl.txq_max = 0;
+    wl.n = wl.rxq_n = wl.rxq_max = wl.ps_set = wl.ps_n = wl.txq_max = wl.bt_set = wl.bt_n = 0;
     wl.rxq_sum = wl.txq_sum = 0;
 }
 
@@ -577,6 +605,8 @@ static void probe_rows(void)
             probe_off |= PROBE_STA;
         if (strstr(l, " rtt=n/a"))
             probe_off |= PROBE_RTT;
+        if (strstr(l, " noise=n/a"))
+            probe_off |= PROBE_NOISE;
         if (strcmp(l, "radio"))
             note("%s", l);
     }
@@ -598,6 +628,13 @@ static const char probe_script[] =
     "    END {printf \"sta=%d\", n; if (n) printf \" sig=%s txr=%s ina=%s\", sig, txr, ina\n"
     "      if (mcs != \"\") printf \" mcs=%s\", mcs; if (sgi) printf \" sgi=1\"}')\"\n"
     "  else row=\"$row sta=n/a\"; fi;;\n"
+    "esac\n"
+    /* wl12xx's survey has one entry, the current channel and its noise (no
+       busy time); no awk: the first word after "noise:". */
+    "case \" $1 \" in *' noise '*) ;; *)\n"
+    "  if out=$(b 2 iw dev wlan0 survey dump); then v=-; case $out in *noise:*) for w in ${out#*noise:}; do v=$w; break; done;; esac\n"
+    "    case $v in -[0-9]|-[0-9][0-9]|-[0-9][0-9][0-9]) ;; *) v=-;; esac; row=\"$row noise=$v\"\n"
+    "  else row=\"$row noise=n/a\"; fi;;\n"
     "esac\n"
     "case \" $1 \" in *' rtt '*) ;; *) if [ \"$2\" != - ]; then\n"
     "  out=$(b 14 ping -q -c 10 -w 12 \"$2\")\n"
@@ -630,14 +667,15 @@ void radio_probe_start(void)
     if (!wl.on)
         return;
     radio_probe_stop();
-    char ap[PATH_MAX], id[64] = "", skip[16], phone[16] = "-", ctrl[PATH_MAX];
+    char ap[PATH_MAX], id[64] = "", skip[24], phone[16] = "-", ctrl[PATH_MAX];
     const char *run = setting("WAA_AP_RUN", "/var/run/waa-ap");
     snprintf(ap, sizeof ap, "%s/hostapd.child", run);
     if (read_text(ap, id, sizeof id) < 0)
         *id = 0;
     int once = strcmp(id, probe_ap) != 0;
     snprintf(probe_ap, sizeof probe_ap, "%s", id);
-    snprintf(skip, sizeof skip, "%s%s", probe_off & PROBE_STA ? "sta " : "", probe_off & PROBE_RTT ? "rtt" : "");
+    snprintf(skip, sizeof skip, "%s%s%s", probe_off & PROBE_STA ? "sta " : "", probe_off & PROBE_RTT ? "rtt " : "",
+             probe_off & PROBE_NOISE ? "noise" : "");
     if (wl.phone)
         snprintf(phone, sizeof phone, "%u.%u.%u.%u", wl.phone & 255, wl.phone >> 8 & 255,
                  wl.phone >> 16 & 255, wl.phone >> 24);

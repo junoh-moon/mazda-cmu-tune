@@ -92,6 +92,12 @@ int main(int argc, char **argv)
         return 2;
     if (!strcmp(argv[1], "retention")) {
         note("first_session_row");
+        /* The stock Bluetooth manager's services as a car session has them (bus.c passes them on). */
+        bca_state(1, 3);
+        bca_state(2, 3);
+        bca_state(4, 0);
+        bca_state(6, 3);
+        bca_state(16, 3);
         resource_sample("wireless", SAMPLE_ACTIVE);
         for (int minute = 0; minute < 600; minute++) {
             for (int second = 0; second < 60; second++) {
@@ -102,7 +108,7 @@ int main(int argc, char **argv)
             resource_sample("wireless", SAMPLE_MINUTE);
             /* The radio probe's row as test_daemon.py's car fixture makes it
                (test_wireless_link_rows); the probe itself runs from main.c. */
-            note("radio sta=1 sig=-45 txr=65.0 ina=304 mcs=7 sgi=1 rtt=1.234/62.345/203.456 rx=10/10");
+            note("radio sta=1 sig=-45 txr=65.0 ina=304 mcs=7 sgi=1 noise=-92 rtt=1.234/62.345/203.456 rx=10/10");
         }
         resource_sample("wireless", SAMPLE_END);
         note("last_session_row");

@@ -2649,11 +2649,16 @@ class Trial(unittest.TestCase):
         state = dbg / "ieee80211/phy0/wl12xx/driver_state"
         state.parent.mkdir(parents=True)
         # wl12xx debugfs.c DRIVER_STATE_PRINT* ("name = value"); an ssid-like
-        # line stands for what the file must never pass on.
-        self.driver_state = lambda ps: state.write_text(
+        # line stands for what the file must never pass on. "flags = 0x%lx"
+        # is wl->flags (the stock wl12xx.ko's driver_state_read loads wl+0x50
+        # for that string, .text 0x15fd8); its bit 11 is set and cleared by
+        # wl1271_event_handle on the firmware's soft-gemini sense event
+        # (vector bit 22, .text 0xbd2c-0xbd5c: _set_bit/_clear_bit(11, wl+0x50)):
+        # the firmware senses Bluetooth activity.
+        self.driver_state = lambda ps, flags=0: state.write_text(
             "tx_blocks_available = 120\ntx_queue_count[0] = 1\ntx_queue_count[1] = 0\n"
-            f"tx_queue_count[2] = 2\ntx_queue_count[3] = 0\nap_fw_ps_map = 0x{ps:x}\n"
-            "ap_ps_map = 0x0\nssid = FIXTURE-NETWORK-NAME\n")
+            f"tx_queue_count[2] = 2\ntx_queue_count[3] = 0\ntx_results_count = 7\nflags = 0x{flags:x}\n"
+            f"ap_fw_ps_map = 0x{ps:x}\nap_ps_map = 0x0\nssid = FIXTURE-NETWORK-NAME\n")
         self.driver_state(8)
         sta = dbg / "ieee80211/phy0/netdev:wlan0/stations/7a:11:22:33:44:55"
         sta.mkdir(parents=True)
@@ -2688,12 +2693,20 @@ class Trial(unittest.TestCase):
         self.logged("transport=wireless sample=active")
         # Once per association, from debugfs: values only, never the address.
         self.logged("radio_assoc flags=AUTH,ASSOC,AUTHORIZED,WME ht=1 htcap=0x016e ampdu=3/5 rxba=0 txba=6")
-        # Per second in memory: 1, 2 and 3 Mbit/s, then a quiet stretch.
-        for second, (rx, rxq, ps) in enumerate(((126000, 0x100, 8), (376000, 0x300, 0),
-                                                (751000, 0x200, 8)), 1):
+        # The stock Bluetooth manager's service states (BCA signals): music and
+        # messages connected (3), phone book disconnected (0); hands-free as the
+        # daemon's activation query found it (3).
+        for service, status in ((2, 3), (4, 0), (6, 3)):
+            self.bca_cmd(f"signal {service} {status} 7 100 -")
+        self.logged("bca service=6 status=3")
+        # Per second in memory: 1, 2 and 3 Mbit/s, then a quiet stretch. Bit 11
+        # of the driver's flags (Bluetooth sensed) in the first second only;
+        # the second has every other bit of the word.
+        for second, (rx, rxq, ps, flags) in enumerate(((126000, 0x100, 8, 0x80a), (376000, 0x300, 0, 0xf7ff),
+                                                       (751000, 0x200, 8, 0)), 1):
             self.rx(rx)
             self.tcp(rxq)
-            self.driver_state(ps)
+            self.driver_state(ps, flags)
             self.advance(1)
             self.assertNotIn("link kbps=", self.log(), "per-second values written before the minute")
         self.tcp(0)
@@ -2701,27 +2714,30 @@ class Trial(unittest.TestCase):
         (self.proc.parent / "interrupts").write_text(
             "     CPU0 CPU1\n 45: 110 43 GIC 78 wl12xx\n 33: 2400 0 GIC  VPU_CODEC_IRQ\n")
         self.advance(57)
-        self.logged("link kbps=3000/2000/1000 rxq=768/384 ps=3/4 txq=3/3 n=4 ofo=3 dack=60 to=0 fr=1 prune=0\n")
+        self.logged("link kbps=3000/2000/1000 rxq=768/384 ps=3/4 txq=3/3 bt=1/4 n=4 ofo=3 dack=60 to=0 fr=1 prune=0 "
+                    "bca=1.3,2.3,4.0,6.3,16.3\n")
         self.logged("irq transport=wireless irq=33 count=2400 name=GIC  VPU_CODEC_IRQ")
-        # The spawned probe (station dump, round trip, once per AP start the
-        # hostapd HT state, the phy and the coexistence switch) after the minute.
-        self.logged("radio sta=1 sig=-45 txr=65.0 ina=304 mcs=7 sgi=1 rtt=1.234/62.345/203.456 rx=10/10\n", 12)
+        # The spawned probe (station dump, the channel's noise, round trip, once
+        # per AP start the hostapd HT state, the phy and the coexistence switch) after the minute.
+        self.logged("radio sta=1 sig=-45 txr=65.0 ina=304 mcs=7 sgi=1 noise=-92 rtt=1.234/62.345/203.456 rx=10/10\n", 12)
         self.logged("radio_ap state=ENABLED olbc=0 num_sta_ht_no_gf=1 num_sta_no_ht=0 num_sta_ht_20_mhz=1 "
                     "olbc_ht=0 ht_op_mode=0x4 channel=6 secondary_channel=0 ieee80211n=1 "
                     "beacon_int=100 dtim_period=2 num_sta=1\n")
-        self.logged("radio_phy bands=1 htcap=0x130 gf=1 sgi20=1 stbc=1 ampdu=8191 mcs=0-7 chans=11/14\n")
+        self.logged("radio_phy bands=1 htcap=0x130 gf=1 sgi20=1 stbc=1 ampdu=8191 mcs=0-7 chans=14/14\n")
         self.logged("radio_coex bt_coex_state=1\n")
         # A command that fails says n/a once and is not run again this session.
         (self.root / "station-dump-fails").touch()
+        (self.root / "survey-fails").touch()
         (self.root / "ping-fails").touch()
         self.advance(60)
-        self.logged("radio sta=n/a rtt=n/a\n", 12)
+        self.logged("radio sta=n/a noise=n/a rtt=n/a\n", 12)
         calls = (self.root / "calls").read_text()
         self.advance(60)
         self.logged("link kbps=0/0/0", 6)
         time.sleep(3)  # a third probe would have run by now
         later = (self.root / "calls").read_text()[len(calls):]
         self.assertNotIn("station dump", later)
+        self.assertNotIn("survey dump", later)
         self.assertNotIn("ping", later)
         log = self.log()
         for once in ("radio_ap ", "radio_phy ", "radio_coex ", "radio_assoc "):

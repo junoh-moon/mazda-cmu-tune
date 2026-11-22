@@ -54,6 +54,8 @@ void resource_sample(const char *transport, enum sample_point point);
 void resource_point(const char *label);
 void link_tick(int64_t *until);
 void radio_probe_start(void);
+/* BCA's latest status of a Bluetooth service (bus.c), for the minute link row. */
+void bca_state(unsigned service, unsigned status);
 void radio_probe_stop(void);
 const char *build_id(void);
 void startup_rows(void);

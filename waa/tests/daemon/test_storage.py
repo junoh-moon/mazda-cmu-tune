@@ -965,7 +965,7 @@ class Storage(unittest.TestCase):
         dbg = self.root / "debug"
         (dbg / "ieee80211/phy0/wl12xx").mkdir(parents=True)
         (dbg / "ieee80211/phy0/wl12xx/driver_state").write_text(
-            "tx_queue_count[0] = 12\ntx_queue_count[1] = 0\nap_fw_ps_map = 0x8\n")
+            "tx_queue_count[0] = 12\ntx_queue_count[1] = 0\nflags = 0x80a\nap_fw_ps_map = 0x8\n")
         (proc / "mounts").write_text(f"none {dbg} debugfs rw 0 0\n")
         stats = self.root / "wlan/statistics"
         stats.mkdir(parents=True)
@@ -989,6 +989,11 @@ class Storage(unittest.TestCase):
         self.assertIn(b"first_session_row", history)
         self.assertIn(b"last_session_row", history)
         self.assertEqual(history.count(b"sample=minute"), 600)
+        # Every row of the session within the sustained rate: nothing dropped,
+        # with the minute fields of the Bluetooth share, BCA's services and noise.
+        self.assertNotIn(b"log_rate_limited", history)
+        for field in (b" bt=60/60 ", b" bca=1.3,2.3,4.0,6.3,16.3\n", b" noise=-92 "):
+            self.assertGreaterEqual(history.count(field), 600, field)
         costs = collections.Counter()
         for row in history.splitlines(keepends=True):
             costs[row.split()[1].decode()] += len(row)

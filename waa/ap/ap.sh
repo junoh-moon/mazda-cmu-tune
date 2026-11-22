@@ -909,8 +909,7 @@ if [ "$reason" = tuned-unfinished ]; then
     fi
 fi
 diag=
-# --- rto_min (fps-20261123 A2) ---------------------------------------------------------------
-# A lost CMU->phone segment (a video acknowledgement) waits for the retransmission timer, at least
+# rto_min (fps-20261123 A2): a lost CMU->phone segment (a video acknowledgement) waits for the retransmission timer, at least
 # 200 ms, and the phone's video waits with it. This subnet's route gets a 100 ms floor; not lower:
 # the phone dozes up to one beacon interval (~102 ms). The connected route exists once hostapd has
 # the interface up; the same proto/scope/src keep it the route the address removal deletes, so
@@ -920,7 +919,6 @@ if ip route change "$subnet" dev wlan0 proto kernel scope link src "$ap_ip" rto_
 else
     log "tcp_tune rto_min=failed rc=$?"
 fi
-# --- end rto_min ------------------------------------------------------------------------------
 born=$(awk '{print $22}' "/proc/$$/stat") || die 'cannot identify supervisor'
 printf '%s %s %s\n' "$owner" "$$" "$born" > "$s/ready.tmp" && mv "$s/ready.tmp" "$s/ready" || die 'cannot mark AP ready'
 now; ready_to=$now_ms

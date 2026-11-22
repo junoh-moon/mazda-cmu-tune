@@ -231,8 +231,8 @@ no `finish`) does not leave `aac` for the next start; the session's row then say
 `phone-pcm` and the misses wait for the session's end. The media rules count only what the adapter saw since this wireless offer started (`stream_offer_start`,
 before the phone can connect: a wired session's PCM in the same start is not charged), and only for a session the
 phone reached (TCP accepted). `media=` names AAC frames first, then PCM pushes, then a bare AAC Start or PCM player.
-Only a new INSTALL writes `aac` again; TURN OFF and
-TURN ON keep the file. The daemon never creates `stream-mode` (absent: stock). Gate: `make -C waa test-stream`.
+Nothing writes `aac` again: the mode is dormant in this release (no installer path writes it; INSTALL writes
+`stock`, TURN OFF and TURN ON keep the file; a `stream-mode` whose first line is `aac` enables it). The daemon never creates `stream-mode` (absent: stock). Gate: `make -C waa test-stream`.
 
 ## Thin-stream TCP during a wireless session
 

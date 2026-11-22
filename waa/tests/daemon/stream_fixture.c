@@ -270,7 +270,7 @@ static void files(void)
     CHECK(has_row("media=aac aac_frames=10 aac_err=1 aac_starts=0 playing=0 next=stock why=aac-error"), "no aac-error row");
     CHECK(!strcmp(mode_text(), "stock\nwhy=aac-error\n"), "mode not lowered for the next start: %s", mode_text());
     /* the running start keeps what the shim chose: a later session of it still reports xml=derived, and
-     * the lowered file stays (only an INSTALL or TURN OFF then TURN ON writes aac again) */
+     * the lowered file stays (nothing writes aac again: no installer path writes it) */
     stream_session_end(1, 1);
     CHECK(has_row("stream mode=aac xml=derived media=none aac_frames=0 aac_err=0 aac_starts=0 playing=0 next=stock why=- misses=0"),
           "second session row");

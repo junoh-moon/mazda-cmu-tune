@@ -92,8 +92,10 @@ the stock play took), read by the daemon per session and at each minute sample o
 5 s of the first audio after the phone's latest AAC Start (`unit_ms`, wrapped or ADTS, cleared at each Start) or of
 an earlier one (`unplayed`), 500 refusals in a row by the stock push after PLAYING (`wait_run`: -2 is its only
 refusal; `push_fail`, any other answer, is counted on both framing paths but stays 0 on this firmware), or media only
-to unknown players sets `stream-mode` to `stock` for the next start (`why=aac-<what>`);
-only a new INSTALL or TURN OFF then TURN ON sets `aac` again.
+to unknown players sets `stream-mode` to `stock` for the next start (`why=aac-<what>`). Nothing sets `aac` again:
+the mode is dormant in this release, no installer path writes it (INSTALL writes `stock`; TURN OFF, TURN ON and a
+rebaseline keep the file). A later release enables it by writing `aac` as the first line of `stream-mode`, which
+`aa-dr/packaging/common.sh` `waa_stream_prepare` keeps at TURN ON and a rebaseline and derives the files from.
 
 Arrival evidence (read-only, for the owner's questions "when and how long did the sound cut" and "what bitrate";
 the daemon never falls back on it): for AAC players and the PCM media player (stream 0xa03), each media push
@@ -206,6 +208,10 @@ object: load bias 0, the first PT_LOAD as listed; ELF header ET_EXEC, entry 0x16
 else nothing. Then mprotect of the page to RWX, one aligned 32-bit store, mprotect back to R+X (on failure the stock
 word is written back), `__clear_cache` over the word. oem-aa-mod's libpatch-aap_service.so patches other places of
 this binary the same way (mprotect + __clear_cache) on the owner's car; it does not touch this page's fingerprint.
+Fable F7 (restoring R+X unconditionally): oem-aa-mod 0.10.0's patcher (`mazda/patches/aap_service/navi/navi.cpp`,
+its constructor) writes one code word at 0x173eb4 (page 0x173000) between its own mprotect RW and R+X, and a vtable
+slot at 0x1f7d2c (page 0x1f7000) between RW and R; it never leaves a code page writable to write later, and neither
+page is ours (0x40000 here, 0x46000 for chswap), so restoring R+X changes nothing of its; no code change.
 
 State: `/tmp/waa-aac/vwin`, one line: `window=<n> pid=<pid>` | `stock why=<absent|stock|invalid> pid=..` |
 `mismatch at=0x400a0 pid=..` | `error why=<mprotect|restore> pid=..`.

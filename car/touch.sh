@@ -921,12 +921,16 @@ do_save_all() {
         ask_two 'SAVE LOGS stops wireless Android\nAuto until the next start. AA DR\npauses until a restart.' CANCEL 'SAVE LOGS' || :
         [ "$answer" = 1 ] || return 0
     fi
-    n=0
-    while boot_log_pending && [ "$n" -lt 30 ] && [ "$(uptime_s)" -lt 400 ]; do
-        left=$((185 - $(uptime_s))); [ "$left" -ge 10 ] || left=10
-        show_progress "Saving logs...\n\nAbout $left s."
-        sleep 10; n=$((n + 1))
-    done
+    # this boot's profiler record is still to come (at 180 s after power-on): the profiler is asked
+    # for it now (it looks every 5 s; the record says snapshot_reason=save_logs). Bounded: a record
+    # that does not come is in the next save.
+    if boot_log_pending; then
+        printf '' > "$ROOT/tmp/cmutune-snap-now" 2>/dev/null   # (": >" failing would end this shell)
+        show_progress 'Saving logs...'
+        n=0; while boot_log_pending && [ "$n" -lt "${CMUTUNE_SNAP_WAIT:-30}" ]; do sleep 2; n=$((n + 1)); done
+        if boot_logged; then log_line "save: this boot's profiler record came after about $((n * 2)) s"
+        else log_line "save: this boot's profiler record did not come in $((n * 2)) s; it is in the next save"; fi
+    fi
     # an incomplete wireless save goes back to the first screen (WAA_HELD), where SAVE LOGS is one
     # press away again: the stick stays in
     dir=$(logs_dir) || { note 'Saving logs did not finish:\nthe USB is not writable.'; [ "$WAA_EV" = no ] || WAA_HELD=yes; return 0; }

@@ -371,6 +371,16 @@ check 'profiler: this boot record stays even over the budget' '[ "$(ls "$L" | gr
 CMUTUNE_POLL_END=0 CMUTUNE_SNAP_AT=0 "$SHELL_BIN" "$F/data_persist/cmu-tune/profiler.sh"
 check 'profiler: a left-over SAVE LOGS mark and gzip temp file are removed at boot' '[ ! -e "$L/.saving" ] && [ ! -e "$L/boot-0008-aaaa0008.txt.gz.tmp.4242" ] && [ -f "$L/boot-0009-aaaa0009.txt.gz" ] && [ -f "$L/boot-0013-01234567.txt.gz" ] && [ -f "$L/boot-0014-01234567.txt" ]'
 rm -f "$L/boot-0009-aaaa0009.txt.gz"
+# SAVE LOGS asks for the snapshot now (touch.sh, a file in /tmp): taken at once instead of at
+# SNAP_AT, marked so the boot can be left out of the 180 s comparisons, the request consumed.
+# Its own root, so the boot count and records of this fixture stay as they are.
+R=$F.req; mkdir -p "$R/proc/sys/kernel/random" "$R/data_persist/cmu-tune/logs" "$R/tmp"
+cp "$F/proc/uptime" "$F/proc/loadavg" "$F/proc/meminfo" "$R/proc/"; cp "$F/proc/sys/kernel/random/boot_id" "$R/proc/sys/kernel/random/"
+cp "$F/data_persist/cmu-tune/profiler.sh" "$R/data_persist/cmu-tune/"; : > "$R/tmp/cmutune-snap-now"
+CMUTUNE_ROOT=$R CMUTUNE_POLL_END=0 CMUTUNE_CPU_AT=100000 CMUTUNE_SNAP_AT=100000 timeout 60 "$SHELL_BIN" "$R/data_persist/cmu-tune/profiler.sh"; rr=$?
+check 'profiler: a SAVE LOGS request: the snapshot at once, marked save_logs, the request consumed' '[ "$rr" = 0 ] && grep -qx "snapshot_reason=save_logs" "$R"/data_persist/cmu-tune/logs/boot-0001-01234567.txt && [ ! -e "$R/tmp/cmutune-snap-now" ]'
+check 'profiler: a snapshot at SNAP_AT has no reason line' '! grep -q "^snapshot_reason=" "$log"'
+rm -rf "$R"
 # SAVE LOGS starting while the profiler gzips (a stub nice makes its mark): that gzip finishes,
 # nothing more is gzipped or deleted
 mkdir -p "$F/stub"; printf '#!/bin/sh\n[ "$3" != gzip ] || : > "%s/.saving"\nPATH=%s exec nice "$@"\n' "$L" "$PATH" > "$F/stub/nice"; chmod +x "$F/stub/nice"
@@ -669,7 +679,8 @@ chmod +x "$STUB/sleep"
 if [ "$(PATH=$STUB:$PATH "$SHELL_BIN" -c 'command -v sleep')" = "$STUB/sleep" ]; then
     : > "$STUB/ps.calls"; rm -f "$F/sleep.calls"
     export CMUTUNE_CPU_AT=150; SNAP=180 uiboot 1300; unset CMUTUNE_CPU_AT
-    check 'no probation: two sleeps (to the middle CPU read, to the snapshot), no polling' '[ "$(tr "\n" " " < "$F/sleep.calls")" = "30 30 " ] && [ "$(wc -l < "$STUB/ps.calls")" = 1 ] && grep -q "^snapshot_uptime=180.00" "$log"'
+    # in 5 s steps, so a SAVE LOGS request is seen within 5 s (one sleep process each)
+    check 'no probation: sleeps in 5 s steps to the middle CPU read and the snapshot, no polling' '[ "$(tr "\n" " " < "$F/sleep.calls")" = "5 5 5 5 5 5 5 5 5 5 5 5 " ] && [ "$(wc -l < "$STUB/ps.calls")" = 1 ] && grep -q "^snapshot_uptime=180.00" "$log"'
     check 'no probation: per-core CPU at start, middle and snapshot' 'grep -qx "cpu_stat start 120.00 cpu0 60 0 30 400 3 0 1 0 0 0" "$log" && grep -q "^cpu_stat mid 150.00 cpu1 " "$log" && grep -q "^cpu_stat snapshot 180.00 cpu0 " "$log"'
 else
     echo "skip profiler sleep check: $SHELL_BIN runs sleep internally"

@@ -285,6 +285,16 @@ touch_run 1 1
 check 'save: RESTART restarts' 'restarted && [ "$(ls -d "$U"/logs-* | wc -l)" = 2 ]'
 check 'save: a second save in the same boot gets -1, the first is kept' '[ -d "$LD" ] && [ -d "$LD-1" ]'
 rm -rf "$U"/logs-*; reset
+# 3a. SAVE LOGS before this boot's profiler record (it comes at 180 s): the profiler is asked for it
+# now; a stand-in profiler answers the request (or publishes at its own time, 25 s here)
+printf 'schema=1\n' > "$F/tmp/cmutune-profile.4242"; rm -f "$F/tmp/cmutune-snap-now" "$F/asked"
+( i=0; while [ "$i" -lt 250 ] && [ ! -e "$F/tmp/cmutune-snap-now" ]; do sleep 0.1; i=$((i + 1)); done
+  [ ! -e "$F/tmp/cmutune-snap-now" ] || : > "$F/asked"
+  printf 'schema=1\nsnapshot_reason=save_logs\n' > "$RB/boot-0001-01234567.txt"; rm -f "$F/tmp/cmutune-profile.4242" "$F/tmp/cmutune-snap-now" ) &
+t0=$(date +%s); touch_run 1 0; t1=$(date +%s); wait
+LD=$(ls -d "$U"/logs-* 2>/dev/null | tail -n 1)
+checkv 'save early in a boot: the profiler is asked, its record is in the save, no 10 s waits' '[ -f "$F/asked" ] && [ -f "$LD/cmu-tune/boot-0001-01234567.txt" ] && [ $((t1 - t0)) -lt 15 ] && grep -q "profiler record came after" "$LOG_U"' 'echo "$((t1 - t0)) s"; ls "$F/asked" "$LD/cmu-tune" 2>&1'
+rm -rf "$U"/logs-* "$RB/boot-0001-01234567.txt"; reset
 
 # 4. AA DR update from the stick (USB newer): trial 1, no TouchTune (already set), our restart
 echo 1.0.6 > "$U/bundle-version"

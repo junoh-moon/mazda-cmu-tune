@@ -1065,21 +1065,21 @@ class Storage(unittest.TestCase):
                            timeout=30)
         self.assertEqual((r.returncode, r.stdout), (0, "found=1 rxq=1234 info=1\n"), r)
 
-    def context_rows(self, worst, mode="1"):
+    def context_rows(self, worst, mode="1", variant=None):
         """The fixture's 70-second session (resources.c ring) and its video gap rows."""
         proc = self.root / "proc"
-        (proc / "net").mkdir(parents=True)
+        (proc / "net").mkdir(parents=True, exist_ok=True)
         (proc / "net/tcp").write_text(
             "  sl  local_address rem_address   st tx_queue rx_queue\n"
             "   1: 0135A8C0:14A8 6435A8C0:C350 01 00000000:00000000 00:00000000 00000000 0 0 8 1\n")
         dbg = self.root / "debug"
-        (dbg / "ieee80211/phy0/wl12xx").mkdir(parents=True)
+        (dbg / "ieee80211/phy0/wl12xx").mkdir(parents=True, exist_ok=True)
         (dbg / "ieee80211/phy0/wl12xx/driver_state").write_text(
             "tx_queue_count[0] = 2\nflags = 0x80a\nap_fw_ps_map = 0x8\n")
         (proc / "mounts").write_text(f"none {dbg} debugfs rw 0 0\n")
-        (self.root / "wlan/statistics").mkdir(parents=True)
-        (self.root / "aac").mkdir(mode=0o700)
-        env = dict(self.env, FIXTURE_DIAG=mode)
+        (self.root / "wlan/statistics").mkdir(parents=True, exist_ok=True)
+        (self.root / "aac").mkdir(mode=0o700, exist_ok=True)
+        env = dict(self.env, FIXTURE_DIAG=mode, **({"FIXTURE_CONTEXT": variant} if variant else {}))
         r = subprocess.run([FIXTURE, "context", worst], cwd=self.root, env=env, timeout=60)
         self.assertEqual(r.returncode, 0)
         return [row for row in (self.root / "daemon.log").read_text().splitlines(keepends=True)
@@ -1116,6 +1116,35 @@ class Storage(unittest.TestCase):
                       "una=0/1/2 rxq=640/650/660\n", rows[0])
         for row in rows:
             self.assertLessEqual(len(row.split(" quiet=15000 ", 1)[-1]), 151, row)
+
+    def test_video_gap_context_only_from_samples_of_its_own_seconds(self):
+        """adv14b2 codex L2: a gap after the ring's newest sample got the last samples' figures; a later
+        wired session's gaps got the wireless session's. Each of the three seconds needs a sample of that
+        second, the ring ends with the wireless session, and wired rows get no wireless context."""
+        gap = "/{}/48213/27/1176/25/1390/1/15000/33"
+        rows = self.context_rows(f"100000{gap.format(300)},71500{gap.format(200)}")
+        tails = [row.split(" quiet=15000", 1)[1] for row in rows]
+        self.assertEqual(tails[0], "\n", rows[0])  # 30 s after the newest sample: nothing of its seconds
+        self.assertRegex(tails[1], r"^ ps=1 bt=1 st=-?\d+ kbps=7000/-/- ")  # its own second and the one before unsampled
+        (self.root / "daemon.log").unlink()
+        rows = self.context_rows(f"65500{gap.format(300)}", variant="wired")
+        self.assertEqual(len(rows), 2, rows)
+        self.assertIn(" sid=1 ", rows[0])
+        self.assertIn(" kbps=", rows[0])
+        self.assertTrue(rows[1].endswith(" quiet=15000\n") and " sid=7 " in rows[1], rows[1])
+
+    def test_every_gap_keeps_the_context_of_when_it_was_first_seen(self):
+        """adv14b2 codex L1: three gap rows a minute, a ring of 72 s: ten long gaps ending in seconds 10-19 had
+        seven rows written a minute or more later, after the ring had moved on, without context; a refused
+        row was marked written. Each candidate's context is taken when it is first seen, kept with it, and a
+        gap counts as written only when its row was admitted (here the second minute's are refused)."""
+        gap = "/{}/48213/27/1176/25/1390/1/15000/33"
+        worst = ",".join(f"{(10 + i) * 1000 + 500}{gap.format(2000 - i)}" for i in range(10))
+        rows = self.context_rows(worst, variant="long")
+        self.assertEqual(len(rows), 10, rows)
+        for row in rows:
+            self.assertIn(" kbps=", row)
+        self.assertEqual(sorted(int(re.search(r" ms=(\d+)", r)[1]) for r in rows), list(range(1991, 2001)))
 
     def test_receiver_connection_is_the_aps_and_survives_a_brief_miss(self):
         """The per-second queue lookup takes the established connection on the receiver's port at the AP's

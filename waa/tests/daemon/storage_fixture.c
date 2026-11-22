@@ -441,7 +441,36 @@ int main(int argc, char **argv)
             return 3;
         now += 1000;
         resource_sample("wireless", SAMPLE_MINUTE);
+        const char *variant = getenv("FIXTURE_CONTEXT");
+        if (variant && !strcmp(variant, "long")) {
+            /* 80 more seconds (the ring moves past the early gaps), the credit spent before the next minute
+               (its gap rows refused), then five quiet minutes and the end (adv14b2 codex L1) */
+            for (int k = 0; k < 80; k++) {
+                int64_t until = INT64_MAX;
+                now += 1000;
+                rx += 12500;
+                car_rx(rx);
+                link_tick(&until);
+            }
+            for (int i = 0; i < 300; i++)
+                note("radio fill=%d", i);
+            resource_sample("wireless", SAMPLE_MINUTE);
+            now += 300000;
+        }
         resource_sample("wireless", SAMPLE_END);
+        if (variant && !strcmp(variant, "wired")) {
+            /* a wired session right after: the same gaps in its own record get no wireless figures (L2) */
+            resource_sample("wired", SAMPLE_ACTIVE);
+            char *sid = strstr(text, " sid=");
+            if (!sid)
+                return 4;
+            sid[5] = '7';
+            f = fopen("aac/video", "w");
+            if (!f || fputs(text, f) < 0 || fclose(f))
+                return 3;
+            now += 1000;
+            resource_sample("wired", SAMPLE_END);
+        }
         return 0;
     }
     if (!strcmp(argv[1], "diag")) {

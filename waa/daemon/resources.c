@@ -892,18 +892,19 @@ const char *video_gap_context(long long at_ms)
 {
     static char out[160];
     *out = 0;
-    unsigned k = 0;
-    const struct second *e = NULL;
-    while (k < ring_n && (e = &ring[(ring_head + RING - ring_n + k) % RING])->at < at_ms)
-        k++;
-    if (!ring_n || (k == 0 && e->at - at_ms >= 1000))
-        return out;
-    const struct second *s[4] = {NULL, NULL, NULL, NULL}; /* k-3 .. k */
-    for (int i = 0; i < 4; i++) {
-        long j = (long)k - 3 + i;
-        if (j >= 0 && j < (long)ring_n)
-            s[i] = &ring[(ring_head + RING - ring_n + (unsigned)j) % RING];
+    /* s[3]: the sample of the second that holds at_ms (taken at or up to 1 s after it), s[2], s[1], s[0]
+       the three seconds before; each only from a sample of that very second, else absent (adv14b2 codex
+       L2: a gap after the newest sample took the last samples' figures) */
+    const struct second *s[4] = {NULL, NULL, NULL, NULL};
+    int any = 0;
+    for (unsigned k = 0; k < ring_n; k++) {
+        const struct second *e = &ring[(ring_head + RING - ring_n + k) % RING];
+        long long i = 3 + (e->at - at_ms >= 0 ? (e->at - at_ms) / 1000 : -((at_ms - e->at + 999) / 1000));
+        if (i >= 0 && i <= 3 && !s[i])
+            s[i] = e, any |= i > 0;
     }
+    if (!any)
+        return out;
     char buf[256];
     int at = 0;
     const struct second **three = s + 1, *last = s[3] ? s[3] : s[2] ? s[2] : s[1];
@@ -1043,6 +1044,7 @@ static void link_start(void)
 static void link_end(void)
 {
     link_minute();
+    ring_n = ring_head = 0; /* the end sample's gap rows were written before (resource_sample): none later */
     radio_probe_stop();
     if (wl.diag)
         close(wl.diag - 1);

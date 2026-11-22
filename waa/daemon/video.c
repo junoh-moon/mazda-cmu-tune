@@ -275,43 +275,71 @@ __attribute__((weak)) const char *video_gap_context(long long at_ms)
 /* The preload's ten longest gaps of its record, each written once: at a minute those that ended more
  * than 3 s ago (their following second is complete and published), at most MINUTE_GAPS a minute and the
  * longest first, at the end the rest. Every entry of the final ten entered the list when it happened, so
- * the rows hold the session's ten longest (and some that were later pushed out of it). */
+ * the rows hold the session's ten longest (and some that were later pushed out of it). A candidate's
+ * context (resources.c, wireless only) is taken when it is first seen, while the ring still covers it, and
+ * kept until its row is admitted: a gap waits for a later minute, and a refused row is tried again
+ * (adv14b2 codex L1, L2). */
+enum { CAPS = 2 * WORST };
+static struct { long long at; char ctx[152]; } cap[CAPS];
+static unsigned ncap;
 static void gap_rows(int end)
 {
     long long pid = num("pid", -1), sid = num("sid", -1), limit = end ? LLONG_MAX : wpp_now_ms() - 3000;
     if (pid != vd.gap_pid || sid != vd.gap_sid) {
         vd.gap_pid = pid, vd.gap_sid = sid, vd.out_done = -1;
         vd.nwritten = 0;
+        ncap = 0;
     }
     long long out_max = vd.out_done;
     /* at/gap/size/before_frames/before_kib/after_frames/after_kib/key/quiet/step, longest first */
+    long long g[WORST][10];
+    unsigned ng = 0;
     const char *v = value("worst");
-    for (unsigned i = 0, rows = 0; v && *v != '-' && i < WORST && (end || rows < MINUTE_GAPS); i++) {
-        long long f[10];
+    while (v && *v != '-' && ng < WORST) {
         char *e = (char *)v;
         for (unsigned j = 0; j < 10; j++) {
             errno = 0;
-            f[j] = strtoll(v, &e, 10);
+            g[ng][j] = strtoll(v, &e, 10);
             if (errno || e == v || (j < 9 ? *e != '/' : *e && !strchr(", \n", *e)))
                 return;
             v = e + 1;
         }
-        unsigned seen = 0;
-        for (unsigned k = 0; k < vd.nwritten && k < 32 && !seen; k++)
-            seen = vd.written[k] == f[0];
-        if (!seen && f[0] <= limit) {
-            const char *more = video_gap_context(f[0]);
-            /* f[9], the preload's "step", is the receiver's own dequeue-time step (adv14 E01), not the phone's:
-               not written. Whether the phone sent nothing or the frames came late is read from the
-               context's per-second kbit/s and TCP fields instead. */
-            note("video_gap sid=%lld at=%lld ms=%lld size=%lld before=%lld/%lld after=%lld/%lld key=%lld "
-                 "quiet=%lld%s%s",
-                 sid, f[0], f[1], f[2], f[3], f[4], f[5], f[6], f[7], f[8], *more ? " " : "", more);
-            vd.written[vd.nwritten++ % 32] = f[0];
-            rows++;
-        }
+        ng++;
         if (*e != ',')
             break;
+    }
+    int wireless = !strcmp(vd.transport, "wireless");
+    unsigned pending[WORST], np = 0;
+    for (unsigned i = 0; i < ng; i++) {
+        unsigned seen = 0, c = 0;
+        for (unsigned k = 0; k < vd.nwritten && k < 32 && !seen; k++)
+            seen = vd.written[k] == g[i][0];
+        if (seen || g[i][0] > limit)
+            continue;
+        pending[np++] = i;
+        while (c < ncap && cap[c].at != g[i][0])
+            c++;
+        if (c == ncap && ncap < CAPS) {
+            cap[ncap].at = g[i][0];
+            snprintf(cap[ncap++].ctx, sizeof cap[0].ctx, "%s", wireless ? video_gap_context(g[i][0]) : "");
+        }
+    }
+    for (unsigned p = 0, rows = 0; p < np && (end || rows < MINUTE_GAPS); p++, rows++) {
+        const long long *f = g[pending[p]];
+        unsigned c = 0;
+        while (c < ncap && cap[c].at != f[0])
+            c++;
+        const char *more = c < ncap ? cap[c].ctx : "";
+        /* f[9], the preload's "step", is the receiver's own dequeue-time step (adv14 E01), not the phone's:
+           not written. Whether the phone sent nothing or the frames came late is read from the
+           context's per-second kbit/s and TCP fields instead. */
+        if (!note("video_gap sid=%lld at=%lld ms=%lld size=%lld before=%lld/%lld after=%lld/%lld key=%lld "
+                  "quiet=%lld%s%s",
+                  sid, f[0], f[1], f[2], f[3], f[4], f[5], f[6], f[7], f[8], *more ? " " : "", more))
+            continue; /* refused: tried again with the same context */
+        vd.written[vd.nwritten++ % 32] = f[0];
+        if (c < ncap)
+            cap[c] = cap[--ncap];
     }
     char row[300];
     int at = 0;

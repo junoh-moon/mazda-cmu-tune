@@ -10,14 +10,15 @@
  * Where the configuration arrives, from the stock aap_service: AudioSinkCallbacks::
  * codecConfigCallback (0x49270) keeps it as a work item that AudioDataWorkItem::run (0x48b04) puts at
  * the FRONT of the queue when playback starts (bufferWorkItemAtFront), and both it and the data go
- * through the same AAPAudioPlayer push. So, per AAC player: the first buffer pushed after
- * gst_media_audio_player_play is the configuration (taken only if it parses as an AAC-LC
- * AudioSpecificConfig); every later buffer is an access unit, whatever its size or first bits.
+ * through the same AAPAudioPlayer push. So, per AAC player, the configuration normally is the first buffer
+ * pushed after gst_media_audio_player_play; it is taken wherever it comes (Fable F3), because no AAC-LC access
+ * unit begins with the five bits of object type 2, 5 or 29 (see the push hook): a 2..5-byte buffer that parses as
+ * an AudioSpecificConfig is the configuration, every other buffer an access unit.
  *
  * Hooks (called through libaap_adplayer.so's PLT; the next definitions are resolved in the constructor:
  * RTLD_NEXT, which is oem-aa-mod's own push hook on the car, else the defining library):
- *   gst_media_audio_player_play         AAC player: its next buffer may be a (new) configuration; the
- *                                       last valid one is kept, because the stock receiver hands the
+ *   gst_media_audio_player_play         AAC player: a new Start (its first audio is stamped); the
+ *                                       last valid configuration is kept, because the stock receiver hands the
  *                                       phone's configuration on once, not at every Start (a pause
  *                                       and resume may come without it)
  *   gst_media_audio_player_push_buffer  AAC player: config taken (not pushed); access units wrapped;
@@ -116,11 +117,10 @@ static struct {
     long long gap_max, gap_at; /* the longest gap of the newest media players and when it ended */
     char asc[11];      /* the last valid configuration taken, hex ("" none) */
 } C;
-/* per AAC player (g_mx): state 0 = the next buffer is the first after a Start (it may be a
- * configuration), 1 = later; cfg = prof/sfi/ch hold a valid configuration (kept over Stop/Start, gone
+/* per AAC player (g_mx): cfg = prof/sfi/ch hold a valid configuration (kept over Stop/Start, gone
  * with the slot: a new player never inherits it, also one at a freed player's address: the slot is
  * cleared when the stock player registers a new AAC player's bus watch) */
-static struct { const void *player; int kind, state, cfg, bad, dflt; unsigned prof, sfi, ch; unsigned long age; long long last; } g_p[SLOTS];
+static struct { const void *player; int kind, cfg, bad, dflt; unsigned prof, sfi, ch; unsigned long age; long long last; } g_p[SLOTS];
 /* bad: the phone's configuration named an AAC other than LC (HE-AAC object type 5 or 29): its units are never
  * framed as LC; kept like cfg until a valid configuration comes. dflt: this Start's units are framed with the
  * advertised default (counted once per Start). */
@@ -349,8 +349,7 @@ EXPORT int gst_media_audio_player_play(void *p, int hi, int a, int b)
     int k = find_locked(p);
     if (k >= 0) g_p[k].last = 0; /* a media player's arrivals are measured from its next push */
     if (k >= 0 && g_p[k].kind == KIND_PCM_MEDIA) count_locked(&C.pcm_starts, 0);
-    if (k >= 0 && g_p[k].kind == KIND_AAC) { /* the phone started an AAC stream: its first buffer may be a configuration */
-        g_p[k].state = 0;
+    if (k >= 0 && g_p[k].kind == KIND_AAC) { /* the phone started an AAC stream */
         g_p[k].dflt = 0;
         C.starts++;
         C.start_ms = mono_ms();
@@ -388,15 +387,14 @@ EXPORT int gst_media_audio_player_push_buffer(void *p, int hi, const uint8_t *da
         errno = e;
         return n_push(p, hi, data, size, ts_lo, ts_hi);
     }
-    int first = g_p[k].state == 0;
-    if (first) g_p[k].state = 1; /* only the first buffer after the start can be the configuration */
     unsigned ot = size >= 2 ? data[0] >> 3 : 0, sfi = size >= 2 ? ((data[0] & 7u) << 1) | (data[1] >> 7) : 0,
              ch = size >= 2 ? (data[1] >> 3) & 15u : 0;
-    /* the configuration: the first buffer after a Start (where the stock receiver replays it), 2..5 bytes, an
-     * AudioSpecificConfig with a valid rate index and channel count; AAC-LC (object type 2) is taken, HE-AAC
-     * (5, 29) marks the stream as not LC; anything else is an access unit (a raw AAC-LC frame from the phone
-     * starts with an SCE/CPE element of instance tag 0: object type 0 or 4..7, never 2, 5 or 29) */
-    int asc_like = first && size >= 2 && size <= 5 && sfi < 13 && ch >= 1 && ch <= 7 && (ot == 2 || ot == 5 || ot == 29);
+    /* the configuration, wherever it comes (the stock receiver replays it first after a Start, but a later one must
+     * not become a 2..5-byte frame): 2..5 bytes, an AudioSpecificConfig with a valid rate index and channel count;
+     * AAC-LC (object type 2) is taken, HE-AAC (5, 29) marks the stream as not LC; anything else is an access unit
+     * (a raw AAC-LC frame from the phone starts with an SCE/CPE element of instance tag 0: object type 0 or 4..7,
+     * never 2, 5 or 29) */
+    int asc_like = size >= 2 && size <= 5 && sfi < 13 && ch >= 1 && ch <= 7 && (ot == 2 || ot == 5 || ot == 29);
     int config = asc_like && ot == 2;
     if (config) {
         g_p[k].prof = ot - 1; g_p[k].sfi = sfi; g_p[k].ch = ch; g_p[k].cfg = 1; g_p[k].bad = 0;

@@ -17,6 +17,7 @@ extern int gst_media_audio_player_play(void *p, int hi, int a, int b);
 extern int gst_media_audio_player_push_buffer(void *p, int hi, const uint8_t *d, size_t n, uint32_t lo, uint32_t th);
 extern void standin_construct(void *player);
 extern size_t standin_last(void);
+extern unsigned standin_pushes(void);
 extern void standin_ret(int r);
 extern uint8_t standin_byte(unsigned i);
 
@@ -82,6 +83,33 @@ static void replacement(void)
           standin_byte(2));
     printf("ok a replacement player at the same address has no configuration (it frames with the advertised default); "
            "the same object keeps its own across Start\n");
+}
+
+/* a codec configuration is taken wherever it comes (Fable F3): no AAC-LC access unit begins with the five bits of
+ * object type 2, 5 or 29, so a 2..5-byte AudioSpecificConfig after some units, or a second, different one mid-stream,
+ * is taken (never pushed as a 2..5-byte frame) and the units after it are framed with it */
+static void late_config(void)
+{
+    static const uint8_t asc441[2] = {0x12, 0x10};
+    standin_construct(obj);
+    gst_media_audio_player_play(obj, 0, 0, 0);
+    for (int i = 0; i < 3; i++)
+        CHECK(push(unit, sizeof unit) == sizeof unit + 7 && standin_byte(2) == 0x4c, "a unit before any configuration "
+              "not framed with the advertised default (48 kHz): byte 2 = %#x", standin_byte(2));
+    unsigned before = standin_pushes();
+    gst_media_audio_player_push_buffer(obj, 0, asc441, sizeof asc441, 0, 0);
+    CHECK(standin_pushes() == before, "a configuration after three units was pushed as a %zu-byte frame",
+          standin_last());
+    CHECK(push(unit, sizeof unit) == sizeof unit + 7 && standin_byte(2) == 0x50, "the unit after a late 44.1 kHz "
+          "configuration not framed with it: byte 2 = %#x", standin_byte(2));
+    before = standin_pushes();
+    gst_media_audio_player_push_buffer(obj, 0, asc, sizeof asc, 0, 0); /* a different one mid-stream: 48 kHz */
+    CHECK(standin_pushes() == before, "a second configuration mid-stream was pushed as a %zu-byte frame",
+          standin_last());
+    CHECK(push(unit, sizeof unit) == sizeof unit + 7 && standin_byte(2) == 0x4c, "the unit after the mid-stream 48 kHz "
+          "configuration not framed with it: byte 2 = %#x", standin_byte(2));
+    printf("ok a configuration after units and a second, different one mid-stream are taken, never pushed; the units "
+           "after each are framed with it\n");
 }
 
 /* the stock push's -2 (kept for later, or no buffer) is counted apart, with the run of them since the
@@ -199,6 +227,7 @@ int main(int argc, char **argv)
     memset(unit, 0x21, sizeof unit);
     memcpy(pcm_obj + 0x6c, &(uint32_t *){pcm_cfg}, sizeof(uint32_t *));
     replacement();
+    late_config();
     shared_block();
     waits();
     unpublishable();

@@ -10,6 +10,7 @@
 #include <string.h>
 
 static size_t g_last;
+static unsigned g_pushes;
 static int g_ret;
 static uint8_t g_first, g_head[8];
 
@@ -18,6 +19,7 @@ int gst_media_audio_player_push_buffer(void *p, int hi, const uint8_t *d, size_t
 {
     (void)p; (void)hi; (void)lo; (void)th;
     g_last = n;
+    g_pushes++;
     g_first = n ? d[0] : 0;
     memset(g_head, 0, sizeof g_head);
     memcpy(g_head, d, n < sizeof g_head ? n : sizeof g_head);
@@ -30,6 +32,7 @@ static int bus_cb(void *bus, void *msg, void *user) { (void)bus; (void)msg; (voi
 /* the stock gst_media_audio_player_init's bus watch registration for a new player object */
 void standin_construct(void *player) { gst_bus_add_watch((void *)1, (void *)bus_cb, player); }
 size_t standin_last(void) { return g_last; }
+unsigned standin_pushes(void) { return g_pushes; }
 uint8_t standin_first(void) { return g_first; }
 uint8_t standin_byte(unsigned i) { return i < sizeof g_head ? g_head[i] : 0; }
 void standin_ret(int r) { g_ret = r; }

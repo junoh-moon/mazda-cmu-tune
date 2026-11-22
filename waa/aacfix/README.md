@@ -15,14 +15,13 @@ player (codec 3, stream 0xa03) the same way. The block is never read later: in a
 construction, so afterwards both players point at a block that says AAC. On the owner's car (2026-11-23,
 `aa-dr/private-data/vehicle-logs/cmu-20261123-f7c4`) the phone set its media up as PCM, and reading the block at
 call time counted the PCM player's four Starts and 2,664 buffers as AAC without a configuration (gate case M
-reproduces it). A PCM player is never changed, whatever the block says. Per player, the first buffer after
-`gst_media_audio_player_play` is the configuration (the stock aap_service replays the configuration at the
-front of the queue at each playback start, AudioDataWorkItem::run) when it is 2..5 bytes and parses as an
-AudioSpecificConfig (rate index < 13, 1..7 channels): object type 2 (AAC-LC) is taken (`configs`, `asc=<hex>`);
-object type 5 or 29 (HE-AAC) is taken but marks the stream as not LC (`bad_config`; its units then pass raw and
-are counted `no_config`, never framed as LC); anything else is an access unit. A raw AAC-LC frame from an encoder
-starts with an SCE or CPE element of instance tag 0, whose first five bits read 0 or 4..7, never 2, 5 or 29, so
-the two cannot be confused. Every later buffer is an access unit.
+reproduces it). A PCM player is never changed, whatever the block says. Per player, a buffer is the configuration
+(the stock aap_service replays it at the front of the queue at each playback start, AudioDataWorkItem::run, but it
+is taken wherever it comes: gate F, host S) when it is 2..5 bytes and parses as an AudioSpecificConfig (rate index
+< 13, 1..7 channels): object type 2 (AAC-LC) is taken (`configs`, `asc=<hex>`); object type 5 or 29 (HE-AAC) is
+taken but marks the stream as not LC (`bad_config`; its units then pass raw and are counted `no_config`, never
+framed as LC); anything else is an access unit. A raw AAC-LC frame from an encoder starts with an SCE or CPE
+element of instance tag 0, whose first five bits read 0 or 4..7, never 2, 5 or 29, so the two cannot be confused.
 Default framing: when no configuration came for the player (none this Start, none kept from an earlier one), its
 access units are framed with the format the receiver advertised for its only AAC media sink, AAC_LC_48KHZ_2
 (AAC-LC, 48 kHz, 2 channels; the XML handler and `cc_audiosink_init` accept no other AAC media type), counted once

@@ -15,8 +15,10 @@ Cases (the decoded audio goes to the ALSA stand-in, a raw file; a tone near 1 kH
      defaulted=0, every unit wrapped (the ADTS header carries its rate; the decoded samples are the same)
   E3 an HE-AAC configuration (object type 5: 2b 10) + the units -> not taken (bad_config=1), units passed raw
      and counted no_config, nothing defaulted: no LC header is put on audio that is not LC
-  F  config + one 2-byte access unit that parses like a configuration + units, adapter -> the 2-byte
-     unit is wrapped (configs=1): only the first buffer after a start can be the configuration
+  F  units before any configuration, then the configuration, units, the configuration again mid-stream, units,
+     adapter -> both configurations taken wherever they come (configs=2), never pushed as audio; every unit
+     wrapped (the first ones with the advertised default, defaulted=1): no AAC-LC access unit begins with the
+     five bits of object type 2, 5 or 29 (Fable F3)
   P  PCM, with and without the adapter     -> the same bytes as far as both played; the adapter counts nothing
      but the PCM media player, its pushes and their bytes. This is a stock-mode start (wireless on, the
      adapter preloaded, one PCM media player): the adapter must be transparent there
@@ -431,7 +433,7 @@ def main():
         f_nocfg = records(work / "nocfg.frames", raw)
         f_cfg441 = records(work / "cfg441.frames", [bytes.fromhex("1210")] + raw)
         f_he = records(work / "he.frames", [bytes.fromhex("2b10")] + raw[:40])
-        f_two = records(work / "two.frames", [asc, asc] + raw[:20])
+        f_two = records(work / "two.frames", raw[:10] + [asc] + raw[10:20] + [asc] + raw[20:40])
         f_resume = work / "resume.frames"  # the configuration once, then a Stop/Start without it
         f_resume.write_bytes(records(work / "resume1.frames", [asc] + raw[:70]).read_bytes() + struct.pack("<I", 0xFFFFFFFF)
                              + records(work / "resume2.frames", raw[70:]).read_bytes())
@@ -544,8 +546,10 @@ def main():
              and st.get("defaulted") == "0" and st.get("no_config") == "40",
              f"E3 an HE-AAC configuration is not taken and nothing is framed as LC: 40 units passed raw: {st}")
         out, st, _ = run_case(args, work, report, "F_twobyte_aacfix", f_two, 1, True)
-        need(st.get("configs") == "1" and st.get("wrapped") == "21",
-             f"F a 2-byte unit after the configuration is wrapped, not taken as configuration: {st}")
+        need(st.get("configs") == "2" and st.get("wrapped") == "40" and st.get("defaulted") == "1"
+             and st.get("no_config") == "0" and st.get("bad_config") == "0" and st.get("asc") == asc.hex(),
+             f"F a configuration after units and again mid-stream: both taken, never pushed, all 40 units wrapped "
+             f"(the first 10 with the advertised default): {st}")
         plain, st0, _ = run_case(args, work, report, "P_pcm_stock", f_pcm, 3, False)
         fixed, st1, _ = run_case(args, work, report, "P_pcm_aacfix", f_pcm, 3, True)
         n1 = int(st1.get("pcm_media_pushes", 0))

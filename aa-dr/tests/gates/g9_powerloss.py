@@ -136,7 +136,12 @@ def recover(r, tag, full):
     chosen = r.autostart_boot(f'{tag}: product boot after recovery')
     r.check(f'{tag}: complete product after menu 4 + menu 1', r.trial_complete(chosen), chosen)
     text = (r.root / chosen.lstrip('/')).read_text(errors='replace') if r.selected(chosen) else ''
-    r.check(f'{tag}: no wireless AA after menu 4 + menu 1', 'libwaa-jciaapa.so' not in text, chosen)
+    # Menu 4 forgets the wireless setting; the menu 1 after it is a fresh INSTALL, which turns
+    # wireless on when it prepared the wireless parts (owner 2026-11-22; --bt-stock): then the
+    # product start after the recovery is wireless, otherwise it never is.
+    prepared = (r.base / 'guard/normal.waa.trial').is_file()
+    r.check(f'{tag}: after menu 4 + menu 1 wireless AA exactly when prepared ({prepared})',
+            ('libwaa-jciaapa.so' in text) == prepared and (r.base / 'guard/waa-on').is_file() == prepared, chosen)
 
 
 def main():
@@ -153,9 +158,9 @@ def main():
     # --pattern keeps only the cut points whose step matches the regular
     # expression (e.g. the steps naming waa files); --bt-stock copies the
     # pinned stock Bluetooth pair into the replica (menu 1 then prepares the
-    # IMU option and the wireless candidate); --waa-on (old name --waa-arm)
-    # turns wireless on (the bundle's waa_arm.sh) before the uninstall phase:
-    # every later boot is wireless until menu 4 turns it off.
+    # IMU option and the wireless candidate, and turns wireless on); --waa-on
+    # (old name --waa-arm) asks the bundle's waa_arm.sh before the uninstall
+    # phase too (already on: kept): every later boot is wireless until menu 4.
     ap.add_argument('--pattern', default=os.environ.get('MX5DR_G9_PATTERN'))
     ap.add_argument('--bt-stock', action='store_true')
     ap.add_argument('--waa-on', '--waa-arm', dest='waa_arm', action='store_true')

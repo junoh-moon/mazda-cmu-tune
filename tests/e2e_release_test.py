@@ -29,7 +29,7 @@ v0.7.7 alone the car has the stock LVDS-only touch-while-driving state, so Touch
 INSTALL; after a unified release (e.g. v0.7.7,v1.1.0 as on the owner's car) it is already on.
 Usage: python3 tests/e2e_release_test.py <release ZIP> <previous ZIP>[,<previous ZIP>...] [work dir]
 """
-import hashlib, os, shutil, subprocess, sys, tempfile, time, zipfile
+import contextlib, hashlib, os, shutil, subprocess, sys, tempfile, time, zipfile
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[1]
@@ -199,6 +199,9 @@ ds.write_text(f'#!/bin/sh\ncase "$*" in *SafeReboot*) echo "$*" >> {RLOG};; esac
 
 ENV = dict(os.environ, CMUTUNE_ROOT=str(F), MX5DR_FIXTURE_ROOT=str(F), MX5DR_FIXTURE_FINISH_WAIT='0',
            MX5DR_FIXTURE_GUARD=str(GUARD), MX5DR_GUARD_ROOT=str(F),
+           # the guard a bundle installs, for install.sh's enable and its wireless turn-on in fixture
+           # mode (a release whose install.sh does not know it gets the edited line of put_usb)
+           MX5DR_FIXTURE_TARGET_GUARD=str(GUARD),
            CMUTUNE_WAIT_MAX='0', CMUTUNE_REBOOT_WAIT='1', CMUTUNE_TT_SETTLE='0', CMUTUNE_OPENSSL=str(OPENSSL),
            MZD_ROOT=str(F), MZD_OPENSSL=str(OPENSSL), MZD_FSYNC=str(BIN / 'bin/fsync'), MZD_JCI_SCRIPTS=str(SETTERS))
 
@@ -349,55 +352,78 @@ boot(enable=False)
 rc, res = rebaseline_check()
 check('after the restart: AA DR still matches', (rc, res) == (0, 'result=match'), f'{rc} {res}')
 
-# The wireless AA parts (an AA DR bundle with waa_arm.sh): INSTALL prepares them and leaves them off.
+# The wireless AA parts (an AA DR bundle with waa_arm.sh): INSTALL prepares them and turns them on,
+# and the start after it is wireless (owner 2026-11-22). Then the owner's real presses: TURN OFF
+# once (kept over an update: REINSTALL), TURN ON once (RESTART offered).
 WG = F / 'data_persist/mx5-aa-dr/guard'
-if (USB / 'waa_arm.sh').exists():
-    prep = (WG / 'waa-prepare').read_text() if (WG / 'waa-prepare').exists() else 'missing'
-    check('INSTALL (wireless stick): the wireless parts are prepared on the car', 'prepared=yes\nreason=ok' in prep, prep)
-    check('INSTALL (wireless stick): wireless is off (no authorization for any start)', not (WG / 'waa-arm').exists())
-    # touch.sh reads the wireless state from the installed guard. That is the production ARM build:
-    # it refuses a non-root user, and this emulation's shell cannot start an ARM program anyway, so
-    # every other run here reads "unusable". For this one read-only run the installed file is a
-    # wrapper around GUARD (the same guard.cpp, the testing build every boot() here uses); the
-    # installed bytes are put back right after it.
+WIRELESS = (USB / 'waa_arm.sh').exists()
+
+
+@contextlib.contextmanager
+def readable_guard():
+    """touch.sh reads the wireless state from the installed guard. That is the production ARM build:
+    it refuses a non-root user, and this emulation's shell cannot start an ARM program anyway, so a
+    run without this reads "unusable". For the runs that read it, the installed file is a wrapper
+    around GUARD (the same guard.cpp, the testing build every boot() here uses); the installed bytes
+    are put back right after (unless the run installed its own, as REINSTALL does)."""
     g = WG / 'mx5dr-guard'; keep = g.read_bytes(); mode = g.stat().st_mode
-    SM_W, AUTO_W = md5(F / 'jci/sm/sm.conf'), md5(F / 'usr/bin/autostart')
     g.unlink(); g.write_text(f'#!/bin/sh\nexec {GUARD} "$@"\n'); g.chmod(0o755)
     try:
-        r, d, rb = run_touch('@WIRELESS AA', '@BACK', '@MORE', '@CLOSE', label=f'v{NEW}-wireless-status')
+        yield
     finally:
-        g.unlink(); g.write_bytes(keep); os.chmod(g, mode)
+        if g.exists() and g.read_text(errors='replace').startswith('#!/bin/sh\nexec '):
+            g.unlink(); g.write_bytes(keep); os.chmod(g, mode)
+
+
+def wireless_start():
+    """The trial the guard selected for the start that boot() just made: wireless or not."""
+    attempt = dict(l.split('=', 1) for l in (WG / 'persist-state').read_text().splitlines()[1:])['attempt_trial']
+    return '/data_persist/mx5-aa-dr/waa/libwaa-jciaapa.so' in Path(attempt).read_text()
+
+
+if WIRELESS:
+    prep = (WG / 'waa-prepare').read_text() if (WG / 'waa-prepare').exists() else 'missing'
+    check('INSTALL (wireless stick): the wireless parts are prepared on the car', 'prepared=yes\nreason=ok' in prep, prep)
+    check('INSTALL (wireless stick): INSTALL turned wireless on (no owner choice was recorded)',
+          (WG / 'waa-on').exists() and not (WG / 'waa-owner-off').exists())
+    check('the start right after INSTALL is wireless, with no further press', wireless_start())
+    SM_W, AUTO_W = md5(F / 'jci/sm/sm.conf'), md5(F / 'usr/bin/autostart')
+    with readable_guard():
+        r, d, rb = run_touch('@WIRELESS AA', '@BACK', '@MORE', '@CLOSE', label=f'v{NEW}-wireless-status')
     st = d.split('\n--', 2)[1] if d.count('\n--') >= 1 else ''
     print(f'     wireless status screen: {st[:200]!r}', flush=True)
     check('wireless stick: the first screen offers WIRELESS AA (pressed by its label)', 'NO_LABEL' not in d and 'NO_ANSWER' not in d, d)
-    check("wireless stick: the status screen is a real reading, not \"Can't tell\"", "Can't tell" not in d, d)
-    check('wireless stick, after INSTALL and one confirmed restart: off with TURN ON (screen 2)',
-          'Wireless Android Auto is off.' in st, st)
-    check('wireless status run changed nothing: not on, sm.conf and autostart as before, guard bytes back',
-          not (WG / 'waa-on').exists() and md5(F / 'jci/sm/sm.conf') == SM_W and md5(F / 'usr/bin/autostart') == AUTO_W
-          and g.read_bytes() == keep and not rb.strip())
+    check('wireless stick: the first screen has the row WIRELESS AA on (five rows, no info line)',
+          'WIRELESS AA  on' in d and 'INSTALL: marked items' not in d and 'Everything is up to date' not in d, d)
+    check("wireless stick: the status screen is a real reading of a wireless start", "Can't tell if wireless Android\\nAuto is on" not in st
+          and 'TURN OFF' not in st and ('Wireless Android Auto is on' in st or "Can't tell if wireless Android\\nAuto started" in st), st)
+    check('wireless status run changed nothing: on, sm.conf and autostart as before',
+          (WG / 'waa-on').exists() and md5(F / 'jci/sm/sm.conf') == SM_W and md5(F / 'usr/bin/autostart') == AUTO_W
+          and not rb.strip())
     rc, res = rebaseline_check()
     check('wireless status run: AA DR still matches', (rc, res) == (0, 'result=match'), f'{rc} {res}')
-    # TURN ON (owner decision 2026-11-21: on until TURN OFF or REMOVE): the same read-only
-    # wrapper for the screens; the stick's waa_arm.sh asks the testing build of the guard.
-    g.unlink(); g.write_text(f'#!/bin/sh\nexec {GUARD} "$@"\n'); g.chmod(0o755)
-    try:
-        r, d, rb = run_touch('@WIRELESS AA', '@TURN ON', '@TURN ON', '@LATER', '@BACK', '@MORE', '@CLOSE',
-                             label=f'v{NEW}-wireless-turn-on')
-    finally:
-        g.unlink(); g.write_bytes(keep); os.chmod(g, mode)
-    check('TURN ON: on, "It starts with the next start.", no restart asked for (LATER)',
-          (WG / 'waa-on').exists() and 'It starts with the next start.' in d.replace('\\n', ' ') and not rb.strip(), d)
+    # TURN OFF once (no question), in a start that runs wireless: off at once, RESTART offered
+    with readable_guard():
+        r, d, rb = run_touch('@WIRELESS AA', '@TURN OFF', '@LATER', '@BACK', '@MORE', '@CLOSE',
+                             label=f'v{NEW}-wireless-turn-off')
+    flat = d.replace('\\n', ' ')
+    check('TURN OFF: one press, off, the owner choice recorded, "Restart now for wired Android Auto?" (LATER)',
+          not (WG / 'waa-on').exists() and (WG / 'waa-owner-off').exists() and 'Turn wireless Android Auto off?' not in flat
+          and 'Restart now' in flat and not rb.strip(), d)
     boot(enable=False)
-    attempt = dict(l.split('=', 1) for l in (WG / 'persist-state').read_text().splitlines()[1:])['attempt_trial']
-    check('the next start is wireless (the guard selected the candidate)',
-          '/data_persist/mx5-aa-dr/waa/libwaa-jciaapa.so' in Path(attempt).read_text(), attempt)
+    check('the start after TURN OFF is not wireless', not wireless_start())
 else:
     print('     (no wireless parts on this stick: the wireless checks do not apply)', flush=True)
 
 collector_ack()
-r, d, rb = run_touch('@SAVE LOGS', '?@SAVE LOGS', '@LATER', label=f'v{NEW}-again-save-logs')
-check('second run: Everything is up to date', 'Everything is up to date' in d, d)
+if WIRELESS:
+    with readable_guard():
+        r, d, rb = run_touch('@SAVE LOGS', '?@SAVE LOGS', '@LATER', label=f'v{NEW}-again-save-logs')
+    check('second run: WIRELESS AA off (the owner turned it off), nothing to install', 'WIRELESS AA  off ' in d
+          and 'WIRELESS AA  off >' not in d, d)
+else:
+    r, d, rb = run_touch('@SAVE LOGS', '?@SAVE LOGS', '@LATER', label=f'v{NEW}-again-save-logs')
+    check('second run: Everything is up to date', 'Everything is up to date' in d, d)
 logs = sorted(USB.glob('logs-*'))
 check('SAVE LOGS: one logs folder with cmu-tune/ and aa-dr/', len(logs) == 1 and (logs[0] / 'cmu-tune').is_dir()
       and any((logs[0] / 'aa-dr').glob('mx5dr-logs-*.sha256')), [str(p) for p in logs])
@@ -412,18 +438,10 @@ if logs:
     check('SAVE LOGS: AA DR archive matches its .sha256', ok)
 boot(enable=False)
 
-# On a wireless stick the car now runs a wireless start (TURN ON above), and touch.sh holds a step
-# that can restart while it cannot read the guard ("Can't tell if wireless Android Auto is on").
-# On the car the installed guard answers; here it cannot run (see the wireless block), so this
-# run reads it through the same wrapper around the testing build, and the bytes go back after.
-if (USB / 'waa_arm.sh').exists():
-    g = WG / 'mx5dr-guard'; keep = g.read_bytes(); mode = g.stat().st_mode
-    g.unlink(); g.write_text(f'#!/bin/sh\nexec {GUARD} "$@"\n'); g.chmod(0o755)
-    try:
+# REINSTALL (an update of what is installed): on a wireless stick it keeps the owner's TURN OFF.
+if WIRELESS:
+    with readable_guard():
         r, d, rb = run_touch('@MORE', '@TOOLS', '@REINSTALL', 1, label=f'v{NEW}-reinstall')
-    finally:
-        if g.exists() and g.read_text(errors='replace').startswith('#!/bin/sh\nexec '):
-            g.unlink(); g.write_bytes(keep); os.chmod(g, mode)   # REINSTALL may have installed its own
 else:
     r, d, rb = run_touch('@MORE', '@TOOLS', '@REINSTALL', 1, label=f'v{NEW}-reinstall')
 check("REINSTALL: not held for an unreadable guard", "Can't tell" not in d, d)
@@ -432,6 +450,18 @@ check('REINSTALL: one SafeReboot request', rb.count('SafeReboot') == 1, rb)
 boot(enable=False)
 rc, res = rebaseline_check()
 check('REINSTALL: AA DR matches after the restart', (rc, res) == (0, 'result=match'), f'{rc} {res}')
+if WIRELESS:
+    check('REINSTALL kept the owner\'s TURN OFF: still off, the start after it not wireless',
+          not (WG / 'waa-on').exists() and (WG / 'waa-owner-off').exists() and not wireless_start())
+    # TURN ON once (no question): on, RESTART offered in every state; RESTART restarts
+    with readable_guard():
+        r, d, rb = run_touch('@WIRELESS AA', '@TURN ON', '@RESTART', label=f'v{NEW}-wireless-turn-on')
+    flat = d.replace('\\n', ' ')
+    check('TURN ON: one press, on, the owner record gone, "Restart now to use it?", RESTART restarts',
+          (WG / 'waa-on').exists() and not (WG / 'waa-owner-off').exists() and 'Turn wireless Android Auto on?' not in flat
+          and 'Restart now to use it?' in flat and rb.count('SafeReboot') == 1, d + rb)
+    boot(enable=False)
+    check('the start after TURN ON is wireless', wireless_start())
 
 logs_before = set(USB.glob('logs-*'))
 r, d, rb = run_touch('@MORE', '@TOOLS', '@REMOVE', 1, '?@RESTART', label=f'v{NEW}-remove')
@@ -488,7 +518,12 @@ check('clean car: both shown as not installed, and the screen leaves no file on 
 r, d, rb = run_touch('@INSTALL', label=f'v{NEW}-install-after-remove')
 check('INSTALL after REMOVE: no failure screen', 'Stopped at' not in d and 'Cannot install' not in d, d)
 check(f'INSTALL after REMOVE: CMU TUNE {NEW} and AA DR {DR_NEW}', ct_version() == NEW and f'version={DR_NEW}' in installed())
+if WIRELESS:
+    check('INSTALL after REMOVE: the first screen showed WIRELESS AA off > on ADD', 'WIRELESS AA  off > on' in d, d)
 boot(enable=False)
+if WIRELESS:
+    check('INSTALL after REMOVE: wireless on again, the start after it wireless',
+          (WG / 'waa-on').exists() and not (WG / 'waa-owner-off').exists() and wireless_start())
 rc, res = rebaseline_check()
 check('INSTALL after REMOVE: AA DR matches after the restart', (rc, res) == (0, 'result=match'), f'{rc} {res}')
 

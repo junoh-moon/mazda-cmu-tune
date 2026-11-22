@@ -9,11 +9,11 @@ Menu 1, a product boot, then: --check (read-only), a no-op register, another
 tool's edit of /jci/sm/sm.conf, a changed register (result=done, the next boot
 is a complete product with the new file), --check again. With a bundle that
 carries waa_arm.sh and --bt-stock (the pinned stock Bluetooth pair copied into
-the replica so menu 1 prepares the optional wireless candidate): wireless is
-turned on; the no-op and the changed register keep it on (owner decision
-2026-11-21: on until TURN OFF or menu 4); the changed one rebuilds the
-candidate from the edited template; the probation boot after it is the
-product, the boot after that wireless with the edited file. Before the rebaseline.sh fix (validation/WAA_INSTALLER_UNIT2_2026-11-18.md)
+the replica so menu 1 prepares the optional wireless candidate): menu 1 turns
+wireless on (owner 2026-11-22); the no-op and the changed register keep it on
+(owner decision 2026-11-21: on until TURN OFF or menu 4); the changed one
+rebuilds the candidate from the edited template; the probation start after it
+and the one after that are wireless with the edited file. Before the rebaseline.sh fix (validation/WAA_INSTALLER_UNIT2_2026-11-18.md)
 the changed register failed here with 'Cannot resolve directory: enabled'.
 Exit 0 pass, 1 fail, 77 skip."""
 import argparse
@@ -61,8 +61,8 @@ def main():
     rc, screen = r.menu('1\n0\n', 'menu 1 install')
     r.check('install rc 0', rc == 0, f'rc={rc}')
     if waa:
-        r.check('wireless candidate prepared', (g / 'normal.waa.trial').is_file() and
-                'Wireless AA (optional) prepared' in screen)
+        r.check('wireless candidate prepared and turned on by menu 1', (g / 'normal.waa.trial').is_file() and
+                'Wireless AA (optional) prepared and turned on' in screen and (g / 'waa-on').is_file())
     chosen = r.autostart_boot('product boot')
     r.check('product boot selected', r.trial_complete(chosen), chosen)
 
@@ -98,7 +98,7 @@ def main():
     for n in (1, 2):
         chosen = r.autostart_boot(f'boot {n} after register')
         text = (r.root / chosen.lstrip('/')).read_text(errors='replace') if r.selected(chosen) else ''
-        wireless = waa and n == 2     # boot 1 is the probation boot of the new enablement
+        wireless = waa                # the probation start is wireless too (owner 2026-11-22)
         r.check(f'boot {n}: complete product with the edited file, ' + ('wireless' if wireless else 'not wireless'),
                 r.trial_complete(chosen) and 'another tool: service trimmed' in text and
                 (WAA_TOKEN in text) == wireless, chosen)

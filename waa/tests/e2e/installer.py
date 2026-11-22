@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
-"""Authorized-shell candidate handoff on the stock ash/ARM guard replica."""
+"""Authorized-shell candidate handoff on the stock ash/ARM guard replica: INSTALL turns
+wireless on and the start after it is wireless (owner 2026-11-22), SAVE LOGS, resets and the
+latch, TURN OFF kept over an update, REMOVE."""
 import argparse
 import os
 from pathlib import Path
@@ -50,12 +52,11 @@ awk -v action=add -v wireless=1 -f edit_autostart.awk /usr/bin/autostart > /tmp/
 cat /tmp/with-wireless > /usr/bin/autostart''', 'Supply installer-owned caller for replica')
             if not r.check('integration caller installed', rc == 0):
                 return r.summary()
-        # Round 8 G4: TURN ON is taken in the product's probation (right after
-        # INSTALL); the selection keeps the probation start normal. The car's
-        # order ends it: a restart, the owned autostart block's select, then
-        # its confirm about 90 s later; the start after that is wireless.
-        rc, out = r.guest(['/bin/sh', '/data_persist/mx5-aa-dr/tools/waa_arm.sh'], label='TURN ON in probation')
-        if not r.check('TURN ON accepted in probation', rc == 0 and 'waa_arm_result=armed' in out):
+        # Owner 2026-11-22: INSTALL turns wireless on (install.sh on the car path runs the
+        # guard's enable, then its waa-on); the start right after it, AA DR's probation start,
+        # is already wireless with no further press.
+        if not r.check('INSTALL turned wireless on', (r.base / 'guard/waa-on').is_file() and
+                       'Wireless AA (optional) prepared and turned on' in out):
             return r.summary()
         r.reboot('first start after the install')
         rc, out = r.sh(r'''trial=$(/data_persist/mx5-aa-dr/guard/mx5dr-guard select /jci/sm/sm.conf) || exit 1
@@ -64,13 +65,13 @@ printf '%s\000' /jci/sm/sm -f "$trial" -e /tmp/smevents.txt > /proc/266/cmdline
 ln -s /jci/sm/sm /proc/266/exe; echo '[SM]MainThread' > /proc/266/comm; touch /proc/266/maps
 /data_persist/mx5-aa-dr/guard/mx5dr-guard status | grep -e '^probation=' -e '^selected_this_boot=' -e '^confirmed_this_boot=' -e '^waa_this_boot=' ''',
                        'Select in the first start after the install')
-        r.check('first start selected, normal (probation), waiting for its confirm',
+        r.check('first start after INSTALL selected wireless, in probation, waiting for its confirm',
                 rc == 0 and 'selected_this_boot=yes' in out and 'confirmed_this_boot=pending' in out
-                and 'waa_this_boot=no:probation' in out)
+                and 'probation=yes' in out and 'waa_this_boot=yes:ok' in out)
         rc, out = r.guest(['/data_persist/mx5-aa-dr/guard/mx5dr-guard', 'confirm'], label='Confirm of the first start')
         r.check('first start confirmed', rc == 0)
         rc, out = r.guest(['/bin/sh', '/data_persist/mx5-aa-dr/tools/waa_arm.sh'], label='TURN ON again: already on')
-        if not r.check('the setting stayed on through the probation', rc == 0 and 'waa_arm_result=already_pending' in out):
+        if not r.check('the setting stayed on', rc == 0 and 'waa_arm_result=already_pending' in out):
             return r.summary()
         r.reboot('selected boot')
         # The normal SM branch executes before there is an SM process. Proc is
@@ -247,10 +248,18 @@ MX5DR_FINISH_RC=$? /bin/sh /tmp/mnt/sda1/export_logs.sh /tmp/mnt/sda1''', 'SAVE 
         r.check('wireless again without a new TURN ON', rc == 0 and 'wireless=1' in out)
         rc, out = r.guest(['/bin/sh', '/data_persist/mx5-aa-dr/tools/waa_arm.sh', '--cancel'], label='TURN OFF')
         r.check('TURN OFF', rc == 0 and 'waa_arm_result=canceled' in out and not (r.base / 'guard/waa-on').exists())
+        r.check('TURN OFF records the owner choice', (r.base / 'guard/waa-owner-off').is_file())
         rc, out = start('start after TURN OFF')
         r.check('after TURN OFF the next start is normal', rc == 0 and 'wireless=0' in out)
+        # Owner 2026-11-22: an update (INSTALL again) keeps the owner's TURN OFF.
+        rc, out = r.guest(['/bin/sh', '/tmp/mnt/sda1/install.sh'], label='Update with wireless turned off')
+        r.check('an update keeps wireless off', rc == 0 and 'it stays off' in out
+                and not (r.base / 'guard/waa-on').exists())
+        rc, out = start('start after the update')
+        r.check('the start after that update is normal', rc == 0 and 'wireless=0' in out)
         rc, out = r.guest(['/bin/sh', '/tmp/mnt/sda1/uninstall.sh'], label='Disarm and remove policy')
-        r.check('uninstalled, wireless turned off', rc == 0 and not (r.base / 'guard/waa-on').exists())
+        r.check('uninstalled, wireless turned off, the owner record gone', rc == 0 and not (r.base / 'guard/waa-on').exists()
+                and not (r.base / 'guard/waa-owner-off').exists())
         r.reboot('off boot')
         # Menu 4's stop wrote daemon.stop again (the starts since SAVE LOGS retired it): the
         # private state changed after the last verified save, so menu 6 needs a new one first,

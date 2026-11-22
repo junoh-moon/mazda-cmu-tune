@@ -149,8 +149,12 @@ done
 # payload (daemon logs, snapshots, launcher logs, metadata, editor staging).
 if [ "$WAA" = 1 ]; then
     waa_bytes=0
+    # the suffix is stripped outside the arithmetic: the car's BusyBox 1.19.2 ash garbles ${name%:*}
+    # inside $(( $( ) )) (a stray byte after the file name, then "arithmetic syntax error")
     for name in $WAA_FILES; do
-        waa_bytes=$((waa_bytes + $(wc -c < "$HERE/waa/${name%:*}")))
+        waa_file=${name%:*}
+        waa_size=$(wc -c < "$HERE/waa/$waa_file")
+        waa_bytes=$((waa_bytes + waa_size))
     done
     if ! waa_extra=$(sh "$HERE/waa_space.sh" 2>/dev/null) || [ -z "$waa_extra" ] ||
        [ -n "$(printf '%s' "$waa_extra" | tr -d '0-9')" ]; then

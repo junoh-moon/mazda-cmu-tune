@@ -558,11 +558,18 @@ struct Options {
     // with a receipt time and a positive transport time not before the newer
     // raw_since_ns; otherwise exclude_reverse(). A recorded CHANGED boundary
     // (reset:true) resets the pipeline with a new source (bus) or session
-    // epoch. NOT reproduced: the same fence for wheel/yaw events and POSITION
-    // callbacks (the request-level checks of ModelSession/ModelBus::reject),
-    // the worker's turn timing of the boundary reads, audit faults. Feed
-    // (default): every recorded REVERSE message is fed, no boundary resets.
-    bool reverse_fence;
+    // epoch. NOT reproduced: POSITION callbacks (the request-level checks of
+    // ModelSession/ModelBus::reject), the worker's turn timing of the
+    // boundary reads, audit faults. Feed (default): every recorded REVERSE
+    // message is fed, no boundary resets.
+    // motion_fence (--motion-fence runtime): the same fence for wheel and yaw
+    // events: one the fence does not admit never reaches the pipeline (the
+    // runtime does not compute it; the raw wheel watch still sees it), and
+    // the recorded boundaries (with their resets) are applied as above. A
+    // late AA session after unobserved driving (2026-11-22 upload, boot 68)
+    // replays as on the car only with it. Feed (default): every recorded
+    // wheel/yaw event is fed.
+    bool reverse_fence, motion_fence;
     uint64_t cadence_ns, grace_ns, truth_lag_ns, truth_gap_ns;
     double course_min_kmh, coverage_min, poll_hdop;
     // Stopped accuracy (validation/STOPPED_ACCURACY_2026-10-10.md); NAN keeps
@@ -842,7 +849,8 @@ void worker_turn(uint64_t now) {
     }
     pending.clear();
     // runtime.cpp: sync_model_boundaries() runs before drain_motion().
-    while (opt.reverse_fence && boundary_index < in.boundaries.size() && in.boundaries[boundary_index].t <= now) {
+    while ((opt.reverse_fence || opt.motion_fence) && boundary_index < in.boundaries.size() &&
+           in.boundaries[boundary_index].t <= now) {
         const Boundary& b = in.boundaries[boundary_index++];
         if (b.reset) {
             mx5_dr_context c = nav.context();
@@ -870,13 +878,17 @@ void worker_turn(uint64_t now) {
                 nav.exclude_reverse(N::LATCH_CLEAR_INPUT_GAP);
             if (record_on) record.motion(r.event, N::research_model_profile());
             if (g3_watch.active && r.event.kind == N::WHEELS) g3_watch.wheel(r.event.received_ns, r.event.raw);
-            if (opt.reverse_fence && r.event.kind == N::REVERSE) {
+            const bool reverse = r.event.kind == N::REVERSE;
+            if (reverse ? opt.reverse_fence : opt.motion_fence) {
                 const uint64_t since = fence.bus_since > fence.session_since ? fence.bus_since : fence.session_since;
                 const bool old_transport = r.event.source_mono_ms > 0 &&
                     uint64_t(r.event.source_mono_ms) <= UINT64_MAX / 1000000ULL &&
                     uint64_t(r.event.source_mono_ms) * 1000000ULL < since;
                 if (!fence.session_available || !fence.bus_available ||
-                    r.event.received_ns < since || old_transport) { nav.exclude_reverse_event(r.event); continue; }
+                    r.event.received_ns < since || old_transport) {
+                    if (reverse) nav.exclude_reverse_event(r.event);
+                    continue;
+                }
             }
             nav.enqueue_raw(r.event);
         }
@@ -1426,6 +1438,7 @@ void usage() {
         "                   [--writer-lag-ms N]\n"
         "                   [--stopped-accuracy-m A] [--stopped-honest-max-m H] [--crawl-speed-mps V]\n"
         "                   [--assume-forward on|off] [--seed-report] [--reverse-fence feed|runtime]\n"
+        "                   [--motion-fence feed|runtime]\n"
         "                   [--acc-cap on|off]\n"
         "                   [--yaw-rail on|off] [--heading-trace FROM:TO:FILE] [--record-out FILE]\n"
         "                   [--payload-out FILE] [--low-gyro on|off]\n"
@@ -1444,7 +1457,7 @@ int main(int argc, char** argv) {
     opt.poll_hdop = 1.0; opt.position_source = "auto";
     opt.engagement = "continuous";
     opt.g3 = "off"; opt.g3_send = false; opt.g3_rt = 0; opt.g3_garage = false; opt.writer_lag_ns = 0;
-    opt.assume_forward = true; opt.seed_report = false; opt.reverse_fence = false;
+    opt.assume_forward = true; opt.seed_report = false; opt.reverse_fence = false; opt.motion_fence = false;
     opt.acc_cap_off = false;
     opt.low_gyro = true;
     opt.yaw_rail = true; opt.trace_from = opt.trace_to = 0;
@@ -1527,6 +1540,11 @@ int main(int argc, char** argv) {
             if (v != "feed" && v != "runtime") usage();
             opt.reverse_fence = v == "runtime";
         }
+        else if (a == "--motion-fence" && more) {
+            const std::string v = argv[++i];
+            if (v != "feed" && v != "runtime") usage();
+            opt.motion_fence = v == "runtime";
+        }
         else if (a == "--acc-cap" && more) {
             const std::string v = argv[++i];
             if (v != "on" && v != "off") { usage(); return 2; }
@@ -1550,7 +1568,7 @@ int main(int argc, char** argv) {
     std::string error;
     if (!load(opt.trip, opt.boot_id, opt.poll_hdop, opt.position_source, &in, &error)) { fprintf(stderr, "replay_beta: %s\n", error.c_str()); return 2; }
 
-    // --reverse-fence runtime: before the first recorded row of a fence kind
+    // --reverse-fence/--motion-fence runtime: before the first recorded row of a fence kind
     // the runtime has no input; a kind never recorded (older builds) admits.
     for (size_t i = 0; i < in.boundaries.size(); ++i) {
         if (in.boundaries[i].bus) fence.bus_available = false; else fence.session_available = false;

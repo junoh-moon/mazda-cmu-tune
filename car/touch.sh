@@ -1625,6 +1625,8 @@ elif finish_pending_remove; then :
 else main_menu; fi
 [ "$RESTARTED" = 1 ] || ensure_registered   # do_restart already ran it
 ro_report
-dismiss   # never leave a progress window behind
+# never leave a progress window behind, except after an accepted restart request: its "Restarting"
+# window stays until the restart takes the screen (killed here, it could vanish before it is drawn)
+[ "$RESTARTED" = 1 ] || dismiss
 rm -f "$OUT" "$OUT.snap0" "$OUT.snap1" "$OUT.err" 2>/dev/null || :
 sync 2>/dev/null || :

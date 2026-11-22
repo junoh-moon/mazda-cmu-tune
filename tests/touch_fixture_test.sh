@@ -13,6 +13,9 @@ pass=0; failn=0
 ok() { pass=$((pass+1)); echo "ok   $*"; }
 bad() { failn=$((failn+1)); echo "FAIL $*"; }
 check() { if eval "$2"; then ok "$1"; else bad "$1"; fi; }
+# checkv <name> <condition> <command>: as check; on a failure it also runs <command> (the state read)
+checkv() { if eval "$2"; then ok "$1"; else bad "$1"; eval "$3" 2>&1 | sed 's/^/  | /'; fi; }
+tails() { for t; do echo "--- $t"; tail -n 12 "$t"; done; }
 # The fixture runs the built package (out/cmutune), not car/: a package built before the last
 # change of car/ would test old code. Every car/ file the package carries must be the same bytes.
 for f in "$REPO"/car/*; do
@@ -49,15 +52,19 @@ ORIG_WS=$ROOTFS/jci/gui/framework/js/Websockets.js
 # stub dialog: --info returns 0; --confirm / --3-button-dialog return the next scripted answer.
 # Its own process name per run (touch.sh dismisses dialogs by name), so two fixtures never meet.
 # dpress: kind|left|middle-or-right|third|answer of each answered dialog (button positions).
+# dialog.linger: a progress window (--info) stays open until touch.sh dismisses it (killall), as
+# touch.sh's own show_progress/dismiss treat the car's jci-dialog --info; a dismissal is logged
+# "killed|<text>". The trap comes first, so a window killed before it could log leaves no line.
 ANS=$F/answers; DLOG=$F/dialogs; DLG=$F/jci/tools/jd$$
 export CMUTUNE_DIALOG=$DLG
 cat > "$DLG" <<EOF
 #!/bin/sh
+[ "\$1" = --info ] && [ -f "$F/dialog.linger" ] && trap 'echo "killed|\$text" >> "$DLOG"; exit 0' TERM
 kind=\$1; text=''; l1=''; l2=''; l3=''
 for a in "\$@"; do case "\$a" in --text=*) text=\${a#--text=};; --ok-label=*) l1=\${a#--ok-label=};;
     --cancel-label=*) l2=\${a#--cancel-label=};; --button3-label=*) l3=\${a#--button3-label=};; esac; done
 echo "\$kind|\$text" >> "$DLOG"; echo "\$kind|\$text" >> "$F/alldialogs"
-[ "\$kind" = --info ] && exit 0
+if [ "\$kind" = --info ]; then [ ! -f "$F/dialog.linger" ] || { sleep 5 & wait \$!; }; exit 0; fi
 # dialog.hook: something changes on the car while this screen is open (runs once)
 if [ -f "$F/dialog.hook" ]; then sh "$F/dialog.hook"; rm -f "$F/dialog.hook"; fi
 if [ -f "$F/dialog.slow" ]; then u=\$(cut -d' ' -f1 "$F/proc/uptime" | cut -d. -f1); echo "\$((u + 3)).00 1.00" > "$F/proc/uptime"; fi
@@ -189,7 +196,13 @@ mkdir -p "$F/usr/bin"; printf '#!/bin/sh\necho "   int32 100"\n' > "$F/usr/bin/d
 
 export CMUTUNE_ROOT=$F CMUTUNE_WAIT_MAX=0 CMUTUNE_REBOOT_WAIT=1 CMUTUNE_TT_SETTLE=0 CMUTUNE_OPENSSL=${TEST_OPENSSL:-$(command -v openssl)}
 LOG_U=$U/cmutune-touch-log.txt
-touch_run() { : > "$DLOG"; : > "$LOG_U"; : > "$F/dpress"; printf '%s\n' "$@" > "$ANS"; $SHELL_BIN "$U/cmutune/touch.sh" >/dev/null 2>&1; }
+# touch.sh leaves writers behind: its progress windows (show_progress starts them in the
+# background) and, after an accepted SafeReboot, the detached restart watcher (1 s here). Both
+# write after touch.sh returned; settle waits until none of this fixture's runs, so a check reads
+# what they wrote and the next run's truncation of the logs does not race them.
+settle() { n=0; while pgrep -x "${DLG##*/}" >/dev/null || pgrep -f "cmutune-reboot-watch [0-9]+ [^ ]+ $F\$" >/dev/null; do
+    [ "$n" -lt 300 ] || { bad 'settle: a window or restart watcher still runs after 30 s'; return 0; }; sleep 0.1; n=$((n + 1)); done; }
+touch_run() { : > "$DLOG"; : > "$LOG_U"; : > "$F/dpress"; printf '%s\n' "$@" > "$ANS"; $SHELL_BIN "$U/cmutune/touch.sh" >/dev/null 2>&1; settle; }
 m5() { md5sum "$1" | cut -d' ' -f1; }
 ORACLE=$REPO/out/cmutune-oracle   # host patcher results for this car (tools/build_package.py)
 want() { awk -v t="$1" '$1==t {print $3}' "$ORACLE/expected.txt"; }
@@ -232,18 +245,15 @@ check 'dialog closed: nothing changed' 'sm_is "$CAR_SUM" && grep -q NO_ANSWER "$
 reset
 
 # 2. INSTALL: CMU TUNE on, AA DR registered, TouchTune last; its SafeReboot is the only restart
-touch_run 1
+: > "$F/dialog.linger"; touch_run 1; rm -f "$F/dialog.linger"
 check 'install: no question after INSTALL, progress shown' 'grep -q "Installing 1 of 3" "$DLOG" && grep -q "Installing 3 of 3" "$DLOG" && left'
 check 'install: CMU TUNE on, AA DR follows the new files' 'ct_on && [ "$(regs)" -ge 1 ] && pin_ok'
 check 'install: the two XM voice plugins are renamed' 'xm_hidden'
 check 'install: the no-radio and CarPlay idle-wait edits are in their libraries' 'nr_on'
 check 'install: TouchTune ran last from a /tmp copy with its entry restored, and set drive touch' 'tt_ran && grep -q "^staged-entry$" "$F/tt.calls" && dt_is_on'
-# The progress window is started in the background (show_progress) and touch.sh ends right
-# after it: its text reaches the dialog log a moment later. Under load (eight suites at once,
-# the car's BusyBox under qemu) this check read the log before the line was there, twice.
-n=0; while ! grep -q "Done. Restarting" "$DLOG" && [ "$n" -lt 30 ]; do sleep 1; n=$((n + 1)); done
-check 'install: no second restart after TouchTune, but its restart is watched' '! restarted && grep -q "Done. Restarting" "$DLOG" && grep -q "^touchtune: it requested the restart; watcher armed" "$LOG_U"'
-n=0; while ! grep -q "fixture: reboot skipped" "$LOG_U" && [ "$n" -lt 10 ]; do sleep 1; n=$((n + 1)); done
+checkv 'install: no second restart after TouchTune' '! restarted' 'tails "$LOG_U"'
+checkv 'install: the progress window says it restarts, and stays until the restart' 'grep -q "^--info|Done. Restarting" "$DLOG" && ! grep -q "^killed|Done. Restarting" "$DLOG"' 'tails "$DLOG"'
+checkv 'install: TouchTune'"'"'s restart is watched' 'grep -q "^touchtune: it requested the restart; watcher armed" "$LOG_U"' 'tails "$LOG_U"'
 check 'install: watcher fires if the unit is still up' 'grep -q "still up 1 s after SafeReboot" "$LOG_U"'
 reset
 
@@ -872,7 +882,7 @@ same_places() {
         $0 ~ /WIRELESS AA/ && !($2 == "MORE" && $3 == "WIRELESS AA" && ($4 == "INSTALL" || $4 == "SAVE LOGS")) { no() }
         END { exit bad }' "$F/dpress"; }
 # every run of this section is checked for both
-touch_run() { : > "$DLOG"; : > "$LOG_U"; : > "$F/dpress"; printf '%s\n' "$@" > "$ANS"; $SHELL_BIN "$U/cmutune/touch.sh" >/dev/null 2>&1
+touch_run() { : > "$DLOG"; : > "$LOG_U"; : > "$F/dpress"; printf '%s\n' "$@" > "$ANS"; $SHELL_BIN "$U/cmutune/touch.sh" >/dev/null 2>&1; settle
               left_safe >> "$F/hitbad" || :; same_places >> "$F/hitbad" || :; }
 : > "$F/hitbad"; W40=$(($(wc -l < "$F/alldialogs") + 1))   # this section's dialogs start here
 # AA DR's stopped export on the stick (only the wireless sibling left after REMOVE): export.ok = verified
@@ -883,7 +893,6 @@ printf '%s\n' '#!/bin/sh' "echo export >> '$F/trial.calls'" \
 
 # 40a. no wireless shown: dialogs and log lines byte-identical to the touch.sh before unit 3b
 REF=${TOUCH_REF:-96f9a54}
-sleep 2   # an earlier INSTALL's restart watcher (CMUTUNE_REBOOT_WAIT=1) writes its line late
 git -C "$REPO" show "$REF:car/touch.sh" > "$F/touch.ref" 2>/dev/null || : > "$F/touch.ref"
 cp "$U/cmutune/touch.sh" "$F/touch.new"
 ab_run() {   # $1 = touch.sh to use, the rest = answers; prints dialogs and log (start line dropped)

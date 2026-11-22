@@ -64,7 +64,8 @@ idle_mode() {
 
 # The readiness reads below run at each status (twice per dial) and each
 # readiness round, at ~60 ms a spawn on the car at boot: matched in the shell
-# (a here-document of this size is no process in ash), not by a pipe to awk/grep.
+# (an expanding here-document costs ash one forked writer, no exec), not by a
+# pipe to awk/grep (two forks and an exec).
 have_addr() {
     ips=$(ip -o -4 addr show dev wlan0) || return 2
     while read -r f1 f2 family cidr rest; do
@@ -141,12 +142,25 @@ status() {
     [ "$ready" = yes ]
 }
 
-# /proc/uptime is "%lu.%02lu ..." (no awk: called each round of the stop and drain waits). A read
-# that fails at the end of the file still has the value; "1$frac" keeps a leading 0 from octal.
-uptime_ms() {
-    up=; read -r up _ < /proc/uptime || :
-    case $up in *[0-9].[0-9][0-9]) ;; *) return 1;; esac
-    echo $((${up%.*} * 1000 + 1${up#*.} * 10 - 1000))
+# /proc/uptime is "%lu.%02lu ...". now sets $now_up (the seconds as the kernel prints them) and
+# $now_ms from one read, in this shell: no fork, no awk (x=$(...) forks a subshell each time). A
+# read that fails at the end of the file still has the value; "1$frac" keeps a leading 0 from
+# octal. Both empty, status 1, when the file says something else.
+now() {
+    now_up=; now_ms=; read -r now_up _ < /proc/uptime || :
+    case $now_up in *[0-9].[0-9][0-9]) ;; *) now_up=; return 1;; esac
+    now_ms=$((${now_up%.*} * 1000 + 1${now_up#*.} * 10 - 1000))
+}
+uptime_ms() { now && echo "$now_ms"; }
+# wlan0's type is managed: a line "type managed" (leading white space only) in $1, the text of
+# "iw dev wlan0 info" (the grep -E '^[[:space:]]*type managed$' it replaces).
+is_managed() {
+    while IFS= read -r kind_line; do
+        [ "${kind_line#"${kind_line%%[![:space:]]*}"}" != "type managed" ] || return 0
+    done <<KIND
+$1
+KIND
+    return 1
 }
 
 # $2: seconds to wait after TERM. hostapd gets 8: on the car (2026-11-22) it
@@ -168,7 +182,7 @@ restore_link() {
     kind=$(iw dev wlan0 info) && read -r flags < "$sys/flags" &&
         read -r mac < "$sys/address" && read -r original < "$s/station.mac" || return 1
     managed=no
-    if printf '%s\n' "$kind" | grep -Eq '^[[:space:]]*type managed$'; then managed=yes; fi
+    if is_managed "$kind"; then managed=yes; fi
     if [ "$managed" = yes ] && [ "$mac" = "$original" ] && [ "$((flags & 1))" = 1 ]; then return 0; fi
     if pidof hostapd wpa_supplicant >/dev/null; then
         log 'deferring link state to the new radio owner'; return 0
@@ -206,7 +220,7 @@ fw_faults() {
 # (2026-11-22: kernel WARNING, watchdog, recovery). Bounded (about 5 s); a
 # failure leaves only the old order, never a longer or incomplete teardown.
 drain_stations() {
-    drain_start=$(uptime_ms)
+    now; drain_start=$now_ms
     faults_before=$(fw_faults)
     sta_before=$(count_stations); sta_after=$sta_before; deauth=skipped; deleted=0
     [ "$sta_before" != 0 ] || return 0
@@ -344,13 +358,14 @@ cleanup() {
     drained=no
     if identity hostapd; then
         [ "$chsw" = no ] || chsw_probe
-        drain_stations; drained=yes; drain_ms=$(($(uptime_ms) - drain_start))
+        drain_stations; drained=yes; now; drain_ms=$((now_ms - drain_start))
     fi
     remove_rules || clean_rc=1
     stop_child dhcp || clean_rc=1
-    stop_start=$(uptime_ms)
+    now; stop_start=$now_ms
     stop_child hostapd 8 || clean_rc=1
-    [ "$drained" = no ] || log "teardown stations_before=$sta_before deauth=$deauth stations_after=$sta_after deleted=$deleted drain_ms=$drain_ms hostapd_stop_ms=$(($(uptime_ms) - stop_start))"
+    now
+    [ "$drained" = no ] || log "teardown stations_before=$sta_before deauth=$deauth stations_after=$sta_after deleted=$deleted drain_ms=$drain_ms hostapd_stop_ms=$((now_ms - stop_start))"
     if [ -f "$s/address.owned" ]; then
         if have_addr; then
             ip addr del "$ap_ip/24" dev wlan0 || { error 'removing session IPv4'; return 1; }
@@ -445,7 +460,7 @@ preflight() {
     flags=$(cat "$sys/flags") || die 'cannot read wlan0 flags'
     [ "$((flags & 1))" = 1 ] || die 'wlan0 is down'
     kind=$(iw dev wlan0 info) || die 'cannot read wlan0 type'
-    printf '%s\n' "$kind" | grep -Eq '^[[:space:]]*type managed$' || die 'wlan0 is not idle in managed mode'
+    is_managed "$kind" || die 'wlan0 is not idle in managed mode'
     ips=$(ip -o -4 addr show dev wlan0) || die 'cannot read wlan0 IPv4'
     [ -z "$ips" ] || die 'wlan0 already has an IPv4 address'
     for selector in root match; do
@@ -548,12 +563,11 @@ reg_summary() {
 
 # Read before the scan: a beacon heard on 12 or 13 can lift their passive flag (cfg80211 beacon hints).
 radio_reg() {
-    reg_from=$(uptime_ms) || reg_from=
-    reg_row=$({ if reg=$(iw reg get 2>/dev/null); then printf '%s\n' "$reg"; else echo '@reg n/a'; fi
-        echo @phy
-        if phy=$(iw phy 2>/dev/null); then printf '%s\n' "$phy"; else echo '@phy n/a'; fi
+    now; reg_from=$now_ms
+    # (a failed command's lines, if any, come before its n/a line, which then wins in the summary)
+    reg_row=$({ iw reg get 2>/dev/null || echo '@reg n/a'; echo @phy; iw phy 2>/dev/null || echo '@phy n/a'
     } | reg_summary) || reg_row=
-    reg_to=$(uptime_ms) || reg_to=
+    now; reg_to=$now_ms
     reg_ms=-; [ -z "$reg_from" ] || [ -z "$reg_to" ] || reg_ms=$((reg_to - reg_from))
     log "radio_reg ${reg_row:-n/a} ms=$reg_ms"
 }
@@ -581,9 +595,9 @@ radio_scan() {
         *) scan_why=;;
     esac
     if [ -n "$scan_why" ]; then log "radio_scan n/a why=$scan_why ms=-"; return 0; fi
-    scan_from=$(uptime_ms) || scan_from=
+    now; scan_from=$now_ms
     scan_out=$(busybox timeout -t 3 -s KILL iw dev wlan0 scan 2>/dev/null 8>&- 9>&-); scan_rc=$?
-    scan_to=$(uptime_ms) || scan_to=
+    now; scan_to=$now_ms
     [ -z "$scan_from" ] || [ -z "$scan_to" ] || scan_ms=$((scan_to - scan_from))
     if [ "$scan_rc" = 137 ]; then scan_row='n/a why=timeout'
     elif [ "$scan_rc" != 0 ]; then scan_row='n/a why=exit'
@@ -608,7 +622,7 @@ recheck_owner() {
     if pidof hostapd wpa_supplicant udhcpd >/dev/null; then die 'an AP, station or DHCP daemon already owns networking'
     elif [ "$?" != 1 ]; then die 'cannot determine radio ownership'; fi
     kind=$(iw dev wlan0 info) || die 'cannot read wlan0 type'
-    printf '%s\n' "$kind" | grep -Eq '^[[:space:]]*type managed$' || die 'wlan0 is not idle in managed mode'
+    is_managed "$kind" || die 'wlan0 is not idle in managed mode'
     diag=
 }
 
@@ -702,7 +716,7 @@ action=${1:-}
 case $action in
     up)
         # The worker's first step: pre_ms on the "starting radio" row counts from here.
-        worker_from=$(uptime_ms) || worker_from=
+        now; worker_from=$now_ms
         [ "$#" = 3 ] || die 'usage: ap.sh up CHANNEL PORT < two-line-credentials'
         channel=$2; port=$3
         IFS= read -r ssid && { IFS= read -r key || [ -n "$key" ]; } || die 'expected SSID and passphrase on stdin'
@@ -821,10 +835,10 @@ diag=
 # transaction, its directory entry included.
 mark_ms=-
 if [ "$profile" = tuned ]; then
-    mark_from=$(uptime_ms) || mark_from=
+    now; mark_from=$now_ms
     echo "$((unfinished + 1))" | dd of="$tried" conv=fsync 2>/dev/null; mark_rc=$?
     [ ! -f "$tried" ] || made_try=yes
-    mark_to=$(uptime_ms) || mark_to=
+    now; mark_to=$now_ms
     [ -z "$mark_from" ] || [ -z "$mark_to" ] || mark_ms=$((mark_to - mark_from))
     if [ "$mark_rc" != 0 ]; then
         plain_config || die 'cannot write private AP configuration'   # no durable mark, no tuned try
@@ -842,12 +856,12 @@ radio_memory
 cat "$sys/address" > "$s/station.mac" || die 'cannot record the station MAC'
 touch "$s/address.owned" && ip addr add "$ap_ip/24" dev wlan0 || die 'cannot assign AP IPv4'
 add_rules || exit 1
-radio_from=$(uptime_ms) || radio_from=
+now; radio_from=$now_ms
 # pre_ms: the worker's first step to here (preflight, the try mark's write, radio_reg, radio_scan,
 # the recheck, the address and rules); start_ms on the ready row counts from here. Their sum is
 # the worker's time to ready.
 pre_ms=-; [ -z "$worker_from" ] || [ -z "$radio_from" ] || pre_ms=$((radio_from - worker_from))
-log "starting radio at uptime $(uptime_s) pre_ms=$pre_ms tuned_mark=$had_mark refused=$had_refused"
+log "starting radio at uptime $now_up pre_ms=$pre_ms tuned_mark=$had_mark refused=$had_refused"
 diag=start_evidence
 # The last hostapd_config row before "ready" names the file in force.
 log "hostapd_config profile=$profile reason=$reason"
@@ -907,10 +921,10 @@ fi
 # --- end rto_min ------------------------------------------------------------------------------
 born=$(awk '{print $22}' "/proc/$$/stat") || die 'cannot identify supervisor'
 printf '%s %s %s\n' "$owner" "$$" "$born" > "$s/ready.tmp" && mv "$s/ready.tmp" "$s/ready" || die 'cannot mark AP ready'
-ready_to=$(uptime_ms) || ready_to=
+now; ready_to=$now_ms
 start_ms=-; [ -z "$radio_from" ] || [ -z "$ready_to" ] || start_ms=$((ready_to - radio_from))
 be=0; [ "$profile" != tuned ] || be=$txop_be   # the phone's best-effort TXOP this AP advertises
-log "ready at uptime $(uptime_s), bssid=$bssid ip=$ip channel=$actual_chan start_ms=$start_ms mark_ms=$mark_ms txop_be=$be"
+log "ready at uptime $now_up, bssid=$bssid ip=$ip channel=$actual_chan start_ms=$start_ms mark_ms=$mark_ms txop_be=$be"
 if [ -n "${WAA_GUARD:-}" ]; then
     # In daemon mode this single long-lived native guard performs no periodic forks.
     read -r dhcp_pid unused < "$s/dhcp.child" || die 'missing DHCP identity'

@@ -104,7 +104,44 @@ static int admit_row(size_t bytes, int kind)
     }
     return 0;
 }
+/* Write stalls: the appends and the minute fsync that took 50 ms or more, and the longest, since the
+   last resources row (log_write_stats). The clock is the daemon's monotonic ms. */
+static unsigned log_stalls;
+static long long log_max_ms;
+static void log_timed(int64_t since)
+{
+    long long ms = (long long)(wpp_now_ms() - since);
+    log_stalls += ms >= 50;
+    if (ms > log_max_ms)
+        log_max_ms = ms;
+}
+void log_write_stats(unsigned *stalls, long long *max_ms)
+{
+    *stalls = log_stalls;
+    *max_ms = log_max_ms;
+    log_stalls = 0;
+    log_max_ms = 0;
+}
+/* The minute sync of daemon.log (main.c): 0, or -1 with errno. */
+int log_sync(void)
+{
+    int64_t since = wpp_now_ms();
+    int log = open("daemon.log", O_WRONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
+    int rc = log < 0 || fsync(log) ? -1 : 0, err = errno;
+    if (log >= 0)
+        close(log);
+    log_timed(since);
+    errno = err;
+    return rc;
+}
+static void append_log_untimed(const char *line);
 static void append_log(const char *line)
+{
+    int64_t since = wpp_now_ms();
+    append_log_untimed(line);
+    log_timed(since);
+}
+static void append_log_untimed(const char *line)
 {
     struct stat st;
     int dir = open(".", O_DIRECTORY | O_RDONLY | O_CLOEXEC);

@@ -496,6 +496,24 @@ class Storage(unittest.TestCase):
         self.assertEqual(text.count(" oem_keep "), 1, text[-400:])
         self.assertIn(" oem_keep why=first-failure kept=log_0001.tar.gz:32000 skipped=none", text)
 
+    def test_resources_row_counts_log_write_stalls_and_reads_the_temperature(self):
+        """A flash that stalls the minute sync: the next resources row says how many appends or syncs
+        took 50 ms or more and the longest (logw=n/ms), and the one after starts again from zero. The
+        SoC's thermal zone (millidegrees) gives temp_c; without the file the field is absent."""
+        thermal = self.root / "thermal_temp"
+        thermal.write_text("52375\n")
+        self.env["WAA_THERMAL"] = str(thermal)
+        self.run_fixture("stall", "70")
+        rows = [r.split(" ", 1)[1] for r in (self.root / "daemon.log").read_text().splitlines()
+                if " resources " in r]
+        self.assertRegex(rows[0], r"^resources transport=ap sample=first .* logw=1/70 temp_c=52$")
+        self.assertRegex(rows[1], r"^resources transport=ap sample=second .* logw=0/0 temp_c=52$")
+        thermal.unlink()
+        (self.root / "daemon.log").unlink()
+        self.run_fixture("stall", "49")
+        rows = [r for r in (self.root / "daemon.log").read_text().splitlines() if " resources " in r]
+        self.assertTrue(rows[0].endswith(" logw=0/49"), rows[0])
+
     def test_detail_rows_yield_to_event_rows(self):
         """When the credit runs short the per-minute detail rows go first: they stop while 2 KiB of
         credit remain for event rows (a video gap, the stream row, the session's end), and the next
@@ -1175,7 +1193,9 @@ class Storage(unittest.TestCase):
                 if pid in rss:
                     (task / "status").write_text(f"VmRSS: {rss[pid] + grow} kB\nVmHWM: {rss[pid] + grow + 512} kB\n")
         # FIXTURE_DIAG: the receiver's queue and TCP_INFO every second, as the car's kernel answers them
-        self.env.update(FIXTURE_PROC=str(base), WAA_DEBUGFS=str(dbg), FIXTURE_DIAG="1")
+        (self.root / "thermal_temp").write_text("61250\n")
+        self.env.update(FIXTURE_PROC=str(base), WAA_DEBUGFS=str(dbg), FIXTURE_DIAG="1",
+                        WAA_THERMAL=str(self.root / "thermal_temp"))
         r = subprocess.run([FIXTURE, "car", str(minutes)], cwd=self.root, env=self.env, timeout=300)
         self.assertEqual(r.returncode, 0)
         log = (self.root / "daemon.log").read_bytes()

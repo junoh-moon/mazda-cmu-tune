@@ -106,10 +106,23 @@ static void host_sample(const char *transport, const char *point, struct snapsho
     long long self_ms = getrusage(RUSAGE_SELF, &self) ? -1 :
         (long long)(self.ru_utime.tv_sec + self.ru_stime.tv_sec) * 1000 +
         (self.ru_utime.tv_usec + self.ru_stime.tv_usec) / 1000;
+    /* logw: daemon.log appends and syncs of 50 ms or more since the previous resources row, and the
+       longest (ms); temp_c: the SoC's anatop thermal zone (the car's kernel log: "Anatop Thermal
+       registered as thermal_zone0"), absent where unreadable. */
+    unsigned stalls;
+    long long longest;
+    log_write_stats(&stalls, &longest);
+    char temp[24] = "", text[24];
+    if (read_text(setting("WAA_THERMAL", "/sys/class/thermal/thermal_zone0/temp"), text, sizeof text) > 0) {
+        char *end;
+        long mc = strtol(text, &end, 10);
+        if (end != text && mc > -100000 && mc < 200000)
+            snprintf(temp, sizeof temp, " temp_c=%ld", mc / 1000);
+    }
     note("resources transport=%s sample=%s load=%s,%s,%s free_buf_cache_kib=%ld "
-         "hz=%ld self_ms=%lld",
+         "hz=%ld self_ms=%lld logw=%u/%lld%s",
          transport, point, load[0], load[1], load[2], available_kib(),
-         sysconf(_SC_CLK_TCK), self_ms);
+         sysconf(_SC_CLK_TCK), self_ms, stalls, longest, temp);
     fp = proc_file("stat");
     if (!fp)
         return;

@@ -26,6 +26,9 @@ static void boundary(const char *name)
 int __real_fsync(int fd);
 int __wrap_fsync(int fd)
 {
+    const char *slow = getenv("FIXTURE_SLOW_SYNC_MS"); /* a flash that stalls the sync (simulated clock) */
+    if (slow)
+        now += atoi(slow);
     struct stat st;
     int dir = !fstat(fd, &st) && S_ISDIR(st.st_mode);
     boundary(dir ? "before-dir-sync" : "before-sync");
@@ -419,6 +422,20 @@ int main(int argc, char **argv)
             now += 100;
             note("rfcomm source=signal device=7 status=0 redial_interval_ms=%d", i);
         }
+        return 0;
+    }
+    if (!strcmp(argv[1], "stall")) {
+        /* The minute sync stalls argv[2] ms, then a quick one; a resources row after each. */
+        setenv("FIXTURE_SLOW_SYNC_MS", argv[2], 1);
+        note("row_before_sync");
+        if (log_sync())
+            return 3;
+        setenv("FIXTURE_SLOW_SYNC_MS", "20", 1);
+        if (log_sync())
+            return 3;
+        unsetenv("FIXTURE_SLOW_SYNC_MS");
+        resource_point("first");
+        resource_point("second");
         return 0;
     }
     if (!strcmp(argv[1], "priority")) {

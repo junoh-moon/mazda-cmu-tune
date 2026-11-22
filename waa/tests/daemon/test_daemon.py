@@ -2854,7 +2854,10 @@ class Trial(unittest.TestCase):
         self.logged("irq transport=wireless d=33:1800\n")
         self.logged("radio_assoc flags=AUTH,ASSOC,AUTHORIZED,WME ht=1 htcap=0x016e ampdu=3/5 rxba=0,6 txba=6")
         # Every phase's resources row carries the daemon's own CPU since its start.
-        self.assertRegex(self.log(), r"resources transport=wireless sample=minute .* self_ms=\d+\n")
+        # ... the log writer's stalls since the previous resources row (logw=<n over 50 ms>/<longest ms>) and
+        # the SoC temperature where a thermal zone is readable (this host's own, if it has one).
+        self.assertRegex(self.log(), r"resources transport=wireless sample=minute .* self_ms=\d+ logw=\d+/\d+"
+                                     r"( temp_c=-?\d+)?\n")
         # The spawned probe (station dump, the channel's noise, round trip, once
         # per AP start the hostapd HT state, the phy and the coexistence switch) after the minute.
         self.logged("radio sta=1 sig=-45 txr=65.0 ina=304 mcs=7 sgi=1 noise=-92 rtt=1.234/62.345/203.456 rx=3/3\n", 12)

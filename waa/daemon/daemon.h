@@ -30,6 +30,10 @@ const char *setting(const char *name, const char *fallback);
 void note(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 void note_receipt(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 void note_detail(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+/* The minute fsync of daemon.log; the write stalls (>= 50 ms) and the longest write or sync since the
+   last call of log_write_stats. */
+int log_sync(void);
+void log_write_stats(unsigned *stalls, long long *max_ms);
 int read_text(const char *path, char *buf, size_t cap);
 void reclaim_exported_log(void);
 int storage_open(struct record *r);

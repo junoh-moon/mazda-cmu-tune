@@ -42,10 +42,6 @@
 #include <unistd.h>
 
 #define EXPORT __attribute__((visibility("default")))
-#ifndef WAA_AAC_DIR /* only the host test (waa/tests/aacfix/host_video.c) moves it */
-#define WAA_AAC_DIR "/tmp/waa-aac"
-#endif
-#define DIR WAA_AAC_DIR
 #define VD_LIB "libaap_vdplayer.so"
 #define GST_LIB "libgstreamer-0.10.so.0"
 enum { SECS = 64, RECENT = 128, WORST = 10, BIG = 32768 };
@@ -99,6 +95,7 @@ static pthread_once_t q_once = PTHREAD_ONCE_INIT;
 static int q_running; /* the publisher thread exists (set once, before the first wake-up) */
 static struct vstate S, E;
 static unsigned s_probes, e_probes;
+int waa_state_write(const char *name, const char *buf, size_t n); /* state.c */
 static int e_pending, v_force; /* v_mx: E waits for its publication; a play asked for one */
 
 static long long mono_ms(void)
@@ -211,9 +208,6 @@ static void snap_locked(void)
 /* p_mx held, v_mx not: S as the state line. Errors are ignored: the measurement never stands in the video's way. */
 static void write_snap(void)
 {
-    struct stat st;
-    if (mkdir(DIR, 0700) && errno != EEXIST) return;
-    if (lstat(DIR, &st) || !S_ISDIR(st.st_mode) || st.st_uid != geteuid() || (st.st_mode & 077)) return;
     static char b[VIDMON_LINE];
     struct gap w[WORST];
     /* each piece stops the line when the buffer is full: nothing is written then (a cut line would mislead the
@@ -257,11 +251,7 @@ static void write_snap(void)
                        S.b[i].frames, (S.b[i].bytes + 1023) / 1024, S.b[i].arrive));
 #undef ADD
     b[at++] = '\n';
-    int fd = open(DIR "/video.tmp", O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0600);
-    if (fd < 0) return;
-    int ok = write(fd, b, (size_t)at) == at;
-    close(fd);
-    if (!ok || rename(DIR "/video.tmp", DIR "/video")) unlink(DIR "/video.tmp");
+    waa_state_write("video", b, (size_t)at);
 }
 
 /* p_mx held: everything due, oldest first: an ended record (E), then the current one when its second was not
@@ -340,17 +330,14 @@ static void publish_ask(int edge)
         return;
     }
     if (!edge) return;
-    int c; /* Fable F5: aap_service cancels its threads (deferred): never cancelled in the write while p_mx is held */
-    pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &c);
-    while (!pthread_mutex_trylock(&p_mx)) {
+    while (!pthread_mutex_trylock(&p_mx)) { /* the writer turns cancellation off (Fable F5): p_mx is never left locked */
         publish_due();
         pthread_mutex_unlock(&p_mx);
         pthread_mutex_lock(&v_mx);
         int more = e_pending || v_force;
         pthread_mutex_unlock(&v_mx);
-        if (!more) break;
+        if (!more) return;
     }
-    pthread_setcancelstate(c, 0);
 }
 
 static void arrival(const uint8_t *d, size_t n)

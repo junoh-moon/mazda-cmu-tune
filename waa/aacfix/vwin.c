@@ -32,7 +32,6 @@
 #include <unistd.h>
 
 #define MODE "/data_persist/mx5-aa-dr/waa/video-window"
-#define DIR "/tmp/waa-aac"
 #define VWIN_MIN 4  /* the stock value */
 #define VWIN_MAX 12 /* README.md "Video window": the bound and why */
 /* chswap.c (hidden): the process, the pinned text, the patch sequence */
@@ -53,19 +52,8 @@ static const uint32_t FP[8] = {
     0x0a000026, /* beq 0x40150 */
 };
 
-static void publish(const char *line)
-{
-    struct stat st;
-    char b[96];
-    if (mkdir(DIR, 0700) && errno != EEXIST) return;
-    if (lstat(DIR, &st) || !S_ISDIR(st.st_mode) || st.st_uid != geteuid() || (st.st_mode & 077)) return;
-    int n = snprintf(b, sizeof b, "%s pid=%d\n", line, (int)getpid());
-    int fd = open(DIR "/vwin.tmp", O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0600);
-    if (fd < 0) return;
-    int ok = write(fd, b, (size_t)n) == n;
-    close(fd);
-    if (!ok || rename(DIR "/vwin.tmp", DIR "/vwin")) unlink(DIR "/vwin.tmp");
-}
+void waa_state_line(const char *name, const char *text); /* state.c */
+static void publish(const char *line) { waa_state_line("vwin", line); }
 
 /* the window the mode file asks for; 0 with *why set when the start stays stock */
 static unsigned wanted(const char **why)

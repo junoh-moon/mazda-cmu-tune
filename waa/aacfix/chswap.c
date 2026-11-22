@@ -25,19 +25,12 @@
  * State: /tmp/waa-aac/chswap, one line "<state> [why=<..>] pid=<pid>", replaced by rename. */
 #define _GNU_SOURCE
 #include <errno.h>
-#include <fcntl.h>
 #include <link.h>
-#include <pthread.h>
 #include <stdint.h>
-#include <stdio.h>
 #include <string.h>
 #include <sys/mman.h>
-#include <sys/stat.h>
 #include <unistd.h>
 
-#ifndef WAA_AAC_DIR
-#define WAA_AAC_DIR "/tmp/waa-aac"
-#endif
 #define EXE "/usr/bin/aap_service"
 enum { WAA_PATCHED, WAA_PATCH_PAGE, WAA_PATCH_MPROTECT, WAA_PATCH_RESTORE }; /* waa_patch; the same in vwin.c */
 #define AAC_AT 0x46238u
@@ -54,24 +47,8 @@ static const struct { uint32_t at, w[4]; } FP[2] = {
               0xeafffe81}},   /* b 0x45c50 */
 };
 
-/* under aacfix's g_mx on a stock thread: cancellation is off for the write (Fable F5, see aacfix.c publish_locked) */
-static void chswap_publish(const char *line)
-{
-    struct stat st;
-    char b[96];
-    int c;
-    pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &c);
-    if (mkdir(WAA_AAC_DIR, 0700) && errno != EEXIST) goto out;
-    if (lstat(WAA_AAC_DIR, &st) || !S_ISDIR(st.st_mode) || st.st_uid != geteuid() || (st.st_mode & 077)) goto out;
-    int n = snprintf(b, sizeof b, "%s pid=%d\n", line, (int)getpid());
-    int fd = open(WAA_AAC_DIR "/chswap.tmp", O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0600);
-    if (fd < 0) goto out;
-    int ok = write(fd, b, (size_t)n) == n;
-    close(fd);
-    if (!ok || rename(WAA_AAC_DIR "/chswap.tmp", WAA_AAC_DIR "/chswap")) unlink(WAA_AAC_DIR "/chswap.tmp");
-out:
-    pthread_setcancelstate(c, 0);
-}
+void waa_state_line(const char *name, const char *text); /* state.c */
+static void chswap_publish(const char *line) { waa_state_line("chswap", line); }
 
 /* ---- shared with vwin.c (hidden: -fvisibility=hidden): the pinned build and the patch of its code ---------- */
 /* 1 when this process is /usr/bin/aap_service (/proc/self/exe) */

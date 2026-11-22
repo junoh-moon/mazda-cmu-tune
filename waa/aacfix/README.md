@@ -3,6 +3,9 @@
 `libwaa-aacfix.so` is preloaded into the stock `aap_service` only by the wireless candidate configuration
 (`aa-dr/packaging/common.sh stage_waa_candidate`: first in aap_service's `LD_PRELOAD`, in front of
 oem-aa-mod's `libpatch-aap_service.so` on the owner's car). A start with wireless off never loads it.
+Its four state files (`/tmp/waa-aac/state`, `video`, `chswap`, `vwin`) have one writer, `state.c`
+(`waa_state_write`: a private 0700 directory of this uid, `<name>.tmp` opened `O_NOFOLLOW` 0600 and truncated, renamed
+over `<name>`, removed on failure; cancellation off for the write).
 
 Why: in stream mode `aac` the receiver advertises an AAC-LC media sink (`waa/shim/CONTROL.md` v3.6). Android
 Auto sends the AudioSpecificConfig and then raw AAC access units; the stock player (`libaap_adplayer.so`,

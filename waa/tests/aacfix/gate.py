@@ -54,7 +54,7 @@ Cases (the decoded audio goes to the ALSA stand-in, a raw file; a tone near 1 kH
   PH host_patch.c: waa_patch (chswap.c), the patch sequence chswap.c and vwin.c share, on a page of the test's own:
      RWX refused -> nothing changed; R+X refused -> the stock words back; patched -> R+X again; words in two
      pages -> nothing done (the failure paths the qemu gates cannot reach)
-  VH host_video.c: vidmon.c built for the host (AddressSanitizer) in front of vstandin.c, the arrival hook and the
+  VH host_video.c: vidmon.c (with state.c, the state writer) built for the host (AddressSanitizer) in front of vstandin.c, the arrival hook and the
      display probe on two threads: a publication stalled in a slow state directory holds up neither the display
      probe nor the arrival hook nor play and deinit (the hooks only wake a publisher thread, which writes the file;
      the session's end with its last frames reaches the file after the stall: hy4 F4); without the thread (its
@@ -246,7 +246,7 @@ def host_patch(work, report):
     host = work / "hostp"
     host.mkdir(parents=True, exist_ok=True)
     subprocess.run(["cc", "-std=gnu99", "-O1", "-Wall", "-Wextra", "-Werror", "-fsanitize=address", "-o",
-                    str(host / "host_patch"), str(HERE / "host_patch.c"), str(AACFIX / "chswap.c"), "-ldl",
+                    str(host / "host_patch"), str(HERE / "host_patch.c"), str(AACFIX / "chswap.c"), str(AACFIX / "state.c"), "-ldl",
                     "-lpthread"], check=True)
     r = subprocess.run([str(host / "host_patch")], capture_output=True, text=True, timeout=60,
                        env={"PATH": "/usr/bin:/bin", "ASAN_OPTIONS": "detect_leaks=0"})
@@ -270,7 +270,8 @@ def host_video(work, report):
         for f in (host / "state").iterdir():
             f.unlink()
         subprocess.run(["cc", *flags, f'-DWAA_AAC_DIR="{host / "state"}"', *extra, "-o", str(host / name),
-                        str(HERE / "host_video.c"), str(AACFIX / "vidmon.c"), f"-L{host}", "-lvstandin",
+                        str(HERE / "host_video.c"), str(AACFIX / "vidmon.c"), str(AACFIX / "state.c"),
+                        f"-L{host}", "-lvstandin",
                         f"-Wl,-rpath,{host}", "-ldl", "-lpthread"], check=True)
         r = subprocess.run([str(host / name), str(host / "state"), *arg], capture_output=True, text=True,
                            timeout=60, env={"PATH": "/usr/bin:/bin", "ASAN_OPTIONS": "detect_leaks=0"})

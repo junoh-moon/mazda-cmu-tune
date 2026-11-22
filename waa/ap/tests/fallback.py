@@ -72,7 +72,8 @@ with tempfile.TemporaryDirectory(prefix="waa-ap-fallback-") as tmp:
     env["WAA_STATE"] = str(d / "state")
     (d / "state").mkdir(mode=0o700)
     env["WAA_AP_READY_ROUNDS"] = "3"
-    tuned_lines = ["dtim_period=1", "supported_rates=60 90 120 180 240 360 480 540", "basic_rates=60 120 240"]
+    tuned_lines = ["dtim_period=1", "supported_rates=60 90 120 180 240 360 480 540", "basic_rates=60 120 240",
+                   "wmm_ac_be_txop_limit=94"]
 
     # No global sync anywhere in a start (car, v1.6.3: the AP start took 12.1 s
     # against 6.5 s, with two whole-system syncs while the stock boot still wrote):
@@ -82,15 +83,16 @@ with tempfile.TemporaryDirectory(prefix="waa-ap-fallback-") as tmp:
     # A unit that takes the tuned lines: one row, tuned in force, nothing remembered.
     rows, config = session(d, env)
     assert "\nsync\n" not in "\n" + (d / "calls").read_text(), "a global sync in the start path"
-    # The once-per-start ready row: the start's own duration and the mark's write.
-    assert re.search(r"waa-ap: ready at uptime [0-9.]+, .* start_ms=\d+ mark_ms=\d+\n", rows), rows
+    # The once-per-start ready row: the start's own duration, the mark's write and the
+    # transmit opportunity the AP advertised for the phone's best-effort traffic (32 us units).
+    assert re.search(r"waa-ap: ready at uptime [0-9.]+, .* start_ms=\d+ mark_ms=\d+ txop_be=94\n", rows), rows
     assert (d / TRY).exists() is False
     assert config_rows(rows) == ["hostapd_config profile=tuned reason=first-choice"], rows
     assert start_row(rows).endswith(" tuned_mark=0 refused=0"), rows
-    assert config.splitlines()[-3:] == tuned_lines, config
+    assert config.splitlines()[-4:] == tuned_lines, config
     assert (d / "hostapd-configs").read_text() == "tuned\n"
     assert not (d / MARK).exists() and not (d / TRY).exists()
-    plain = "\n".join(config.splitlines()[:-3]) + "\n"
+    plain = "\n".join(config.splitlines()[:-4]) + "\n"
 
     # An earlier start did not survive its tuned radio start (the CMU died there: the mark it wrote
     # before the start is still on flash): this start uses plain and does not try tuned again.
@@ -132,7 +134,7 @@ with tempfile.TemporaryDirectory(prefix="waa-ap-fallback-") as tmp:
     assert config == plain, config
     assert config_rows(rows) == ["hostapd_config profile=plain reason=remembered"], rows
     assert start_row(rows).endswith(" tuned_mark=0 refused=1"), rows
-    assert re.search(r"waa-ap: ready at uptime [0-9.]+, .* start_ms=\d+ mark_ms=-\n", rows), rows
+    assert re.search(r"waa-ap: ready at uptime [0-9.]+, .* start_ms=\d+ mark_ms=- txop_be=0\n", rows), rows
 
     # hostapd runs with the tuned lines but never reports ENABLED: after the
     # readiness rounds the tuned hostapd is stopped and plain starts.

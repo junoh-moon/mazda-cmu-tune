@@ -229,13 +229,14 @@ elif name == "hostapd_cli":
     # After a channel switch hostapd 2.6 takes the frequency of the kernel's
     # CH_SWITCH_NOTIFY (hostapd_event_ch_switch): the fixture's "freq" file.
     freq = int((d / "freq").read_text()) if (d / "freq").exists() else 2437
+    bssid = (d / "bssid").read_text().strip() if (d / "bssid").exists() else "02:10:20:30:40:50"
     # hostapd 2.6's STATUS fields in its own order (format strings of the car's
     # /usr/sbin/hostapd); the ssid line is there so a test sees it never logged.
     print(f"state={state}\nphy=phy0\nfreq={freq}\nnum_sta_non_erp=0\nnum_sta_no_short_slot_time=0\n"
           "num_sta_no_short_preamble=0\nolbc=0\nnum_sta_ht_no_gf=1\nnum_sta_no_ht=0\nnum_sta_ht_20_mhz=1\n"
           "num_sta_ht40_intolerant=0\nolbc_ht=0\nht_op_mode=0x4\ncac_time_seconds=0\n"
           f"cac_time_left_seconds=N/A\nchannel={(freq - 2407) // 5}\nsecondary_channel=0\nieee80211n=1\nieee80211ac=0\n"
-          f"beacon_int=100\ndtim_period={1 if tuned() else 2}\nbss[0]=wlan0\nbssid[0]=02:10:20:30:40:50\n"
+          f"beacon_int=100\ndtim_period={1 if tuned() else 2}\nbss[0]=wlan0\nbssid[0]={bssid}\n"
           "ssid[0]=FIXTURE-NETWORK-NAME\n"
           f"num_sta[0]={len(stations())}", flush=True)
     if (d / "stop-on-status").exists():  # a stop request while the worker waits for ENABLED
@@ -298,14 +299,16 @@ elif name == "ping" and args[:5] == ["-q", "-c", "1", "-w", "1"]:
     assert len(args) == 6 and args[5].startswith("192.168.53."), args
     sys.exit(1 if (d / "phone-silent").exists() else 0)
 elif name == "ping":
-    assert args[:5] == ["-q", "-c", "10", "-w", "12"] and len(args) == 6, args
+    # Three pings a minute (hy4, fps-20261123): ten woke a dozing phone for ten seconds at every
+    # minute boundary and took air from the video; three keep min/avg/max and the loss.
+    assert args[:5] == ["-q", "-c", "3", "-w", "4"] and len(args) == 6, args
     if (d / "ping-fails").exists():
         sys.exit(2)  # no statistics at all (e.g. no raw socket)
     # BusyBox 1.19.2 ping -q (the car's /bin/busybox format strings): a header,
     # the statistics, and the round trip only when a reply came back.
-    got = 0 if (d / "phone-silent").exists() else 10
+    got = 0 if (d / "phone-silent").exists() else 3
     print(f"PING {args[5]} ({args[5]}): 56 data bytes\n\n--- {args[5]} ping statistics ---\n"
-          f"10 packets transmitted, {got} packets received, {100 - 10 * got}% packet loss")
+          f"3 packets transmitted, {got} packets received, {(3 - got) * 100 // 3}% packet loss")
     if got:
         print("round-trip min/avg/max = 1.234/62.345/203.456 ms")
     sys.exit(0 if got else 1)

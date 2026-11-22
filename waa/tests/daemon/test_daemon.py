@@ -942,6 +942,20 @@ class Trial(unittest.TestCase):
         (self.ap / "stop").touch()
         self.logged("ap_worker_exit status=0", 3)
 
+    def test_cold_boot_has_no_down_to_run(self):
+        # A cold boot: /var is /tmp/var on the car (a RAM disk), so the AP's private run directory
+        # does not exist. Every record of ours (the request, the children's identities, the owned
+        # markers, the locks) lives there: "ap.sh down" would only create it and release nothing
+        # (about 1.1 s of spawns at ~33 s of uptime on the car, cmu-20261123-f7c4 daemon.log).
+        run = self.root / "cold-run"
+        self.env["WAA_AP_RUN"] = str(run)
+        self.start(ready=False)
+        self.logged("ap_start bds=")
+        wait_for((run / "calls").exists)
+        self.assertEqual((run / "calls").read_text().split()[0], "up", self.log())
+        self.assertIn("ap_down skipped=no-run-dir", self.log())
+        self.assertNotIn("ap_down_failed", self.log())
+
     def test_cleanup_can_finish_before_worker_reap(self):
         self.start()
         (self.ap / "exiting").touch()
@@ -2744,6 +2758,9 @@ class Trial(unittest.TestCase):
         sta.mkdir(parents=True)
         # mac80211 debugfs_sta.c (3.0): one flag a line; ht_capa; agg_status per TID.
         (sta / "flags").write_text("AUTH\nASSOC\nAUTHORIZED\nWME\n")
+        # debugfs_sta.c (3.0, the stock mac80211.ko lists "last_signal" among the station files):
+        # the last received frame's signal, "%d\n" dBm.
+        (sta / "last_signal").write_text("-83\n")
         (sta / "ht_capa").write_text("ht supported\ncap: 0x016e\n\tRX HT20 SGI\n"
                                      "ampdu factor/density: 3/5\nMCS mask: ff 00\nMCS rx highest: 0\n")
         (sta / "agg_status").write_text(
@@ -2799,20 +2816,24 @@ class Trial(unittest.TestCase):
             self.advance(1)
             self.assertNotIn("link kbps=", self.log(), "per-second values written before the minute")
         per_second = sampled()[before:]
-        self.assertEqual(sorted(p.rsplit("/", 1)[1] for p in per_second), ["driver_state"] + ["rx_bytes"] * 3,
-                         per_second)
+        self.assertEqual(sorted(p.rsplit("/", 1)[1] for p in per_second),
+                         ["driver_state", "last_signal"] + ["rx_bytes"] * 3, per_second)
         # The receive aggregation agreement can start after the association row
         # (car, 2026-11-23: rxba=0 read 11 s before the first video frame): it is
         # read again once a minute and written when it changed.
         agg = self.root / "debug/ieee80211/phy0/netdev:wlan0/stations/7a:11:22:33:44:55/agg_status"
         agg.write_text(agg.read_text().replace("06\t\t0\t0x01", "06\t\t1\t0x01"))
+        # The signal with the driver_state samples (every 10 s): one frame's -83 dBm then -40
+        # (car, 2026-11-23: the minute's only sample read -83 during video, -40 after it).
+        (agg.parent / "last_signal").write_text("-40\n")
         self.tcp(0)
         self.netstat(13, 160, 3)
         (self.proc.parent / "interrupts").write_text(
             "     CPU0 CPU1\n 45: 110 43 GIC 78 wl12xx\n 33: 2400 0 GIC  VPU_CODEC_IRQ\n")
         self.advance(57)
         # cpu_ms: the daemon's own user+system CPU in the minute (getrusage), so its cost is never unseen.
-        self.logged("link kbps=3000/2000/1000 rxq=768/384 ps=2/2 txq=3/3 bt=1/2 n=4 ofo=3 dack=60 to=0 fr=1 prune=0 "
+        self.logged("link kbps=3000/2000/1000 rxq=768/384 ps=2/2 txq=3/3 bt=1/2 sig=-83/-61/-40/2 n=4 ofo=3 dack=60 "
+                    "to=0 fr=1 prune=0 "
                     "bca=1.3,2.3,4.0,6.3,16.3 cpu_ms=")
         self.assertRegex(self.log(), r"\n\d+ link kbps=3000/\S+ .* bca=\S+ cpu_ms=\d+\n")
         self.assertEqual(sum(p.endswith("/net/tcp") for p in sampled()), 1, sampled())
@@ -2822,7 +2843,7 @@ class Trial(unittest.TestCase):
         self.assertRegex(self.log(), r"resources transport=wireless sample=minute .* self_ms=\d+\n")
         # The spawned probe (station dump, the channel's noise, round trip, once
         # per AP start the hostapd HT state, the phy and the coexistence switch) after the minute.
-        self.logged("radio sta=1 sig=-45 txr=65.0 ina=304 mcs=7 sgi=1 noise=-92 rtt=1.234/62.345/203.456 rx=10/10\n", 12)
+        self.logged("radio sta=1 sig=-45 txr=65.0 ina=304 mcs=7 sgi=1 noise=-92 rtt=1.234/62.345/203.456 rx=3/3\n", 12)
         self.logged("radio_ap state=ENABLED olbc=0 num_sta_ht_no_gf=1 num_sta_no_ht=0 num_sta_ht_20_mhz=1 "
                     "olbc_ht=0 ht_op_mode=0x4 channel=6 secondary_channel=0 ieee80211n=1 "
                     "beacon_int=100 dtim_period=2 num_sta=1\n")

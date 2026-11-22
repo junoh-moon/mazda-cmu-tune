@@ -1436,7 +1436,7 @@ static int run(void)
         return -1;
     if (!d.recovery) {
         struct receiver s;
-        int down_failed = ap_down();
+        int down_failed = ap_down_needed() ? ap_down() : 0;
         int failed = 0;
         if (!shim_state(&s) && !strcmp(s.pin, "ok") &&
             ((prior_unfinished && !listen_pending(s.gen)) || strcmp(s.state, "idle"))) {

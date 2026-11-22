@@ -42,12 +42,21 @@ validate() {
 # beacon (DTIM 1, the stock NMS AP profiles of this unit use it with this
 # hostapd and driver), and beacons and management frames go at OFDM rates
 # instead of 1 Mbit/s (the driver's 2.4 GHz table has all eight). The stock
-# hostapd 2.6 parses all three lines (qemu-user, 2026-11-22). Left out:
+# hostapd 2.6 parses these three lines (qemu-user, 2026-11-22). Left out:
 # beacon_int=50 (no stock profile uses it; it doubles the beacons the
 # Bluetooth coexistence protects) and U-APSD (a fault would stall the
 # downlink after the phone has joined, which no start check sees).
+# The fourth line is for the phone's uplink, its video: hostapd's WMM
+# parameter element (always sent, wmm_enabled=1; it carries all four access
+# classes, the other three keep hostapd 2.6's defaults) tells the phone a
+# 3.008 ms transmit opportunity (94 x 32 us) for best-effort traffic instead
+# of 0, one frame per channel access. It is the default of the video class.
+# Only what the phone is told changes: the car's own queues are tx_queue_*.
+# The stock hostapd reads the line and refuses a bad value (tests/hostapd_parse.py).
+txop_be=94
 tuned_config() {
-    printf '%s\n' dtim_period=1 'supported_rates=60 90 120 180 240 360 480 540' 'basic_rates=60 120 240'
+    printf '%s\n' dtim_period=1 'supported_rates=60 90 120 180 240 360 480 540' 'basic_rates=60 120 240' \
+        "wmm_ac_be_txop_limit=$txop_be"
 }
 
 # $1 plain: the configuration every car session ran up to c69c81f, byte for

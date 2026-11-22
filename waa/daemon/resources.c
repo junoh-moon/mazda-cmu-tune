@@ -347,6 +347,8 @@ static struct {
     char debugfs[256], phy[32], sta[64]; /* sta: the station's directory name, memory only */
     char assoc[320];                      /* the last radio_assoc row */
     int64_t next_state;                   /* the next driver_state read (every 10 s) */
+    int sig_min, sig_max, sig_sum;        /* last_signal at those reads, dBm; sig_n samples */
+    unsigned sig_n;
 } wl;
 static pid_t probe;
 static int probe_fd = -1;
@@ -520,6 +522,32 @@ static void driver_state(void)
         wl.txq_max = txq;
 }
 
+/* The station's last_signal (mac80211 debugfs_sta.c of 3.0, "%d\n" dBm: the last received frame's
+   level; the car's iw prints no average) with each driver_state read: the minute keeps min, mean
+   and max of those samples instead of the probe's one frame (car, 2026-11-23: -83 during video,
+   -40 after it, unreadable alone). One small file every 10 s in the station directory that
+   station_rows found; no listing of its own. */
+static void signal_sample(void)
+{
+    char dir[PATH_MAX], text[32];
+    if (!*wl.debugfs || !*wl.sta ||
+        snprintf(dir, sizeof dir, "%s/ieee80211/%s/netdev:wlan0/stations/%s", wl.debugfs, wl.phy, wl.sta) >=
+            (int)sizeof dir ||
+        read_small(dir, "last_signal", text, sizeof text) <= 0)
+        return;
+    char *end;
+    long v = strtol(text, &end, 10);
+    if (end == text || v < -127 || v > 0)
+        return;
+    int dbm = (int)v;
+    if (!wl.sig_n || dbm < wl.sig_min)
+        wl.sig_min = dbm;
+    if (!wl.sig_n || dbm > wl.sig_max)
+        wl.sig_max = dbm;
+    wl.sig_sum += dbm;
+    wl.sig_n++;
+}
+
 /* The receiver's established connection in /proc/net/tcp (one walk of the
    kernel's tables): its address pair stays in memory. 1 found. */
 int receiver_find(void)
@@ -622,6 +650,7 @@ static void link_second(int64_t now)
         wl.next_state = now + 10000;
         driver_state();
         station_rows(0);
+        signal_sample();
     }
 }
 
@@ -660,6 +689,9 @@ static void link_minute(void)
                        wl.txq_max, wl.txq_sum / wl.ps_n);
     if (wl.bt_n)
         at += snprintf(row + at, sizeof row - at, " bt=%u/%u", wl.bt_set, wl.bt_n);
+    if (wl.sig_n)
+        at += snprintf(row + at, sizeof row - at, " sig=%d/%d/%d/%u", wl.sig_min, wl.sig_sum / (int)wl.sig_n,
+                       wl.sig_max, wl.sig_n);
     at += snprintf(row + at, sizeof row - at, " n=%u", wl.n);
     long long now[NTCPX];
     tcpx_read(now);
@@ -685,7 +717,8 @@ static void link_minute(void)
         receiver_find();
     if (wl.on)
         station_rows(1);
-    wl.n = wl.rxq_n = wl.rxq_max = wl.ps_set = wl.ps_n = wl.txq_max = wl.bt_set = wl.bt_n = 0;
+    wl.n = wl.rxq_n = wl.rxq_max = wl.ps_set = wl.ps_n = wl.txq_max = wl.bt_set = wl.bt_n = wl.sig_n = 0;
+    wl.sig_sum = 0;
     wl.rxq_sum = wl.txq_sum = 0;
 }
 
@@ -747,7 +780,10 @@ static void probe_rows(void)
 /* Kept with the daemon's source: BusyBox 1.19.2 ash on the car, any POSIX sh
    in the tests. $1 probes to skip, $2 the phone's IPv4 or -, $3 1 once per
    AP start, $4 hostapd's control directory, $5 wlan0's sysfs directory. Each
-   command is bounded by the car's timeout applet (about 60 ms a spawn). */
+   command is bounded by the car's timeout applet (about 60 ms a spawn). Three
+   pings, about 2 s (ten kept a dozing phone awake for ten seconds at each
+   minute boundary and took air from its video: fps-20261123); -w 4 ends the
+   last wait, the applet's 6 s only a ping that hangs. */
 static const char probe_script[] =
     "PATH=${PATH:+$PATH:}/sbin:/usr/sbin:/bin:/usr/bin; export PATH LC_ALL=C\n"
     "b() { t=$1; shift; busybox timeout -t \"$t\" -s KILL \"$@\"; }\n"
@@ -768,7 +804,7 @@ static const char probe_script[] =
     "  else row=\"$row noise=n/a\"; fi;;\n"
     "esac\n"
     "case \" $1 \" in *' rtt '*) ;; *) if [ \"$2\" != - ]; then\n"
-    "  out=$(b 14 ping -q -c 10 -w 12 \"$2\")\n"
+    "  out=$(b 6 ping -q -c 3 -w 4 \"$2\")\n"
     "  row=\"$row $(printf '%s\\n' \"$out\" | awk '/packets transmitted/ {sent=$1; got=$4; ok=1}\n"
     "    /round-trip/ {split($4, v, \"/\"); r=v[1] \"/\" v[2] \"/\" v[3]}\n"
     "    END {if (!ok) printf \"rtt=n/a\"; else printf \"rtt=%s rx=%s/%s\", r == \"\" ? \"-\" : r, got, sent}')\"\n"

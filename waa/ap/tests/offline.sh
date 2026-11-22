@@ -19,12 +19,13 @@ done
 if (write_configs); then exit 1; fi
 if (write_configs other); then exit 1; fi
 # "plain" is the configuration every car session so far ran (c69c81f, the
-# owner's upload of 2026-11-22), byte for byte; "tuned" is it plus three lines.
+# owner's upload of 2026-11-22), byte for byte; "tuned" is it plus four lines.
 printf '%s\n' interface=wlan0 driver=nl80211 "ctrl_interface=$s/control" "ssid=$ssid" hw_mode=g channel=6 \
     auth_algs=1 ignore_broadcast_ssid=0 ieee80211n=1 wmm_enabled=1 'ht_capab=[SHORT-GI-20]' wpa=2 \
     wpa_key_mgmt=WPA-PSK rsn_pairwise=CCMP wpa_pairwise=CCMP "wpa_passphrase=$key" > "$s/plain.expected"
 { cat "$s/plain.expected"
-  printf '%s\n' dtim_period=1 'supported_rates=60 90 120 180 240 360 480 540' 'basic_rates=60 120 240'
+  printf '%s\n' dtim_period=1 'supported_rates=60 90 120 180 240 360 480 540' 'basic_rates=60 120 240' \
+      wmm_ac_be_txop_limit=94
 } > "$s/tuned.expected"
 write_configs plain
 cmp "$s/plain.expected" "$s/hostapd.conf"

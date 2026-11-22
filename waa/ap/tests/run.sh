@@ -35,3 +35,4 @@ printf '%s\n' "$nopath"
 case $nopath in *'PASS stock ash resolves'*) ;; *) exit 1;; esac
 echo 'PASS stock ARM BusyBox shell'
 python3 "$tests/stock.py" "$qemu" "$stock"
+python3 "$tests/hostapd_parse.py" "$qemu" "$stock"

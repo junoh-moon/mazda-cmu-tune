@@ -338,9 +338,54 @@ plan() {
                      repair|register) w=REPAIR; TODO=$((TODO + 1));; check|block) w=CHECK;; *) w=OK;; esac
         ROWS="$ROWS$(row "$n" "$t" "$w")\n"
     done
-    log_line "plan: CT=$CT_DO DR=$DR_DO AT=$AT_DO DT=$DT_DO todo=$TODO block=${BLOCK:+yes}"
+    ROWS4=$ROWS; TODO4=$TODO; waa_rows
+    log_line "plan: CT=$CT_DO DR=$DR_DO AT=$AT_DO DT=$DT_DO${WA_DO:+ WA=$WA_DO} todo=$TODO block=${BLOCK:+yes}"
 }
 
+# The WIRELESS AA row of the first screen (owner 2026-11-22), only with the wireless parts on this
+# stick (otherwise the first screen stays as before). WA_DO: add (INSTALL turns it on: AA DR's
+# menu 1 from this stick does it, or, with AA DR as it is, a TURN ON), on, off (the owner turned
+# it off; INSTALL keeps it off), check (on but not running for a reason the status screen gives,
+# or it cannot be turned on, or the reading is unclear). WA_ROW: the row for the table.
+waa_plan() {
+    WA_DO=; WA_ROW=
+    waa_on_stick || return 0
+    # nothing of AA DR on the car and nothing wireless left over: INSTALL brings it, turned on
+    if [ "$DR_DO" = add ] && ! waa_present && [ "$WAA_LATCH" != yes ]; then WA_DO=add; wt='off > on'
+        WA_ROW="WIRELESS AA|$wt|$WA_DO"; return 0
+    fi
+    waa_read "${fw:-ok}"
+    if [ "$WS" = unknown ]; then WA_DO=check; wt="can't tell"
+    elif [ "$WN" = on ]; then
+        WA_DO=on; wt=on
+        if [ "$WS" = this ]; then
+            case "$WT" in
+                running|waiting|starting) ;;
+                no_dial|no_bt) WA_DO=check;;              # the phone: the status screen says what to do
+                *) WA_DO=check; wt='on, paused';;         # Wi-Fi not ready, stopped, unclear start
+            esac
+        elif [ -n "$WR" ]; then WA_DO=check; wt='on, paused'   # this start not wireless for a reason of its own
+        fi
+    elif [ "$W_OWNER" = off ]; then WA_DO=off; wt=off
+    else
+        case "$DR_DO" in
+            add|update|repair) WA_DO=add;;   # its menu 1 prepares and turns it on
+            *) if [ "$WS" = ready ]; then WA_DO=add; else WA_DO=check; fi;;
+        esac
+        if [ "$WA_DO" = add ]; then wt='off > on'; else wt='not possible'; fi
+    fi
+    WA_ROW="WIRELESS AA|$wt|$WA_DO"
+}
+# The first screen's rows: the four of plan (ROWS4, TODO4) and, with the wireless parts on this
+# stick, the WIRELESS AA row as the car is now (also after BACK from a wireless screen). ROWS ends without
+# a line break when the fifth row is there (the screen shows five lines).
+waa_rows() {
+    ROWS=$ROWS4; TODO=$TODO4
+    waa_plan
+    [ -n "$WA_ROW" ] || return 0
+    case "$WA_DO" in add) w=ADD; TODO=$((TODO + 1));; on) w=OK;; off) w=OFF;; *) w=CHECK;; esac
+    ROWS="$ROWS$(row "WIRELESS AA" "$wt" "$w")"
+}
 # AA DR's state, classified in one place for the plan, the snapshot and the last look before it
 # is armed. DRH:
 #   absent       not installed, nothing left over
@@ -540,6 +585,18 @@ do_all() {   # $1 = reinstall (TOOLS) or empty (INSTALL)
     esac
     step_begin AA_DR
     if ! dr_apply; then step_fail AA_DR "${REG_WHY:-failed}"; return 0; fi
+    # wireless comes with INSTALL: AA DR's menu 1 turned it on; otherwise one TURN ON here
+    if [ "${WA_DO:-}" = add ]; then
+        case "$DR_DO" in
+            add|update|repair) ;;
+            *) waa_call ''
+               case "$W_RES" in
+                   armed|already) ;;
+                   *) log_line "install: wireless not turned on ($W_RES ${W_OFF:-})"
+                      if [ "$TODO" = 1 ]; then note "Couldn't turn on wireless Android\nAuto. WIRELESS AA on the first\nscreen says why."; return 0; fi;;
+               esac;;
+        esac
+    fi
     step_done AA_DR
     if [ "$AT_DO" = update ]; then   # puts its own originals back when it fails
         step_begin AA_TOUCH
@@ -1026,20 +1083,10 @@ waa_read() {
     if [ -f "$g" ] && [ ! -L "$g" ] && [ -x "$g" ] && W_STATUS=$(MX5DR_GUARD_ROOT=$ROOT "$g" status 2>/dev/null) &&
        [ "$(waa_field status_schema)" = 1 ]; then W_G=ok; fi
     W_VERIFY=$(waa_field verify); W_PERSIST=$(waa_field persist); W_ARM=$(waa_field waa_arm)
-    # the product's probation: wireless waits for the first confirmed start after an install.
-    # W_PROB=wait: this start was selected and only waits for its confirmation, which runs once,
-    # 90 s after the start script's guard block (about 2 minutes after power-on). Still pending at
-    # 5 minutes means that one run failed: a restart is the way out, as for anything else in
-    # probation (the install start itself, an unclear reading or uptime).
-    W_PROB=no
-    if [ "$(waa_field probation)" = yes ]; then
-        w_conf=$(waa_field confirmed_this_boot)
-        if [ "$w_conf" != yes ]; then
-            W_PROB=yes
-            if [ "$(waa_field selected_this_boot):$w_conf" = yes:pending ] &&
-               [ "$(uptime_s)" -lt 300 ] 2>/dev/null; then W_PROB=wait; fi
-        fi
-    fi
+    # the product's probation (logged only: it no longer holds wireless back, owner 2026-11-22)
+    W_PROB=$(waa_field probation)
+    # the owner turned it off (TURN OFF; kept over updates, aa-dr common.sh waa_owner_off_write)
+    W_OWNER=no; ! there "$WG/waa-owner-off" || W_OWNER=off
     W_INPUTS=$(waa_field waa_inputs); W_STATE=$(waa_field waa_state); W_THIS=$(waa_field waa_this_boot)
     W_IMU=on; there "$MX5/bt-off" && W_IMU=off
     # why the wireless stop marker was written (its first word): only a reset in a wireless start
@@ -1077,7 +1124,11 @@ waa_read() {
     # Hands-free connected and no wired session, with no wired row after it) or waiting. Whether
     # a session runs NOW is not in these rows (a phone whose tries fail dials again at once, a
     # failed try's lapse row is written only every 30 s, a deferred try goes on without a new
-    # dial row): that is the receiver's own state line below.
+    # dial row): that is the receiver's own state line below. no_bt: the same, but the latest
+    # Hands-free state (bca service=1 rows, change-only, and the no-dial row's handsfree=) is not
+    # connected (status other than 3): on the car 2026-11-22 the screen said "waiting" for minutes
+    # while the phone was off Bluetooth (rows "bca service=1 status=6", "handsfree=6/0"); it dialed
+    # once it was connected again (daemon rows of boot 1fd3515b, cmu-20261122-slhx).
     W_PHONE=waiting; : > "$OUT.rows"
     if [ "$W_DBOOT" = "$W_B1" ] && [ -n "$W_B1" ]; then
         W_PHONE=$(cat "$WAA_DIR/daemon.log.1" "$WAA_DIR/daemon.log" 2>/dev/null | awk -v me="boot=$W_B1" -v out="$OUT.rows" '
@@ -1085,7 +1136,9 @@ waa_read() {
             $2 == "startup" {mine = ($3 == me); if (mine) seen = 1}
             !mine {next}
             $2 == "rfcomm" {ever = 1}
-            $2 == "no_dial_archives" {nd = (index($0, " handsfree=3/") && index($0, " wired=0")) ? 1 : 0}
+            $2 == "bca" && $3 == "service=1" {hf = ($4 ~ /^status=[0-9]+$/) ? substr($4, 8) : ""}
+            $2 == "no_dial_archives" {nd = index($0, " wired=0") ? 1 : 0; hf = ""
+                for (i = 3; i <= NF; i++) if ($i ~ /^handsfree=[0-9]+\//) hf = substr($i, 11, index($i, "/") - 11)}
             ($2 == "resources" && index($0, " transport=wired ")) || ($2 == "admission_wait" && index($0, "reason=wired-session")) {nd = 0}
             $2 ~ /^ap/ {keep("a", 40); next}
             $2 == "bca" {keep("b", 8); next}
@@ -1099,9 +1152,9 @@ waa_read() {
                     for (i = 0; i < m; i++) pick[n++] = seq[k, i] }
                 for (i = 0; i < n; i++) for (j = i + 1; j < n; j++) if (pick[j] < pick[i]) { t = pick[i]; pick[i] = pick[j]; pick[j] = t }
                 for (i = 0; i < n; i++) print "wireless: daemon.log " substr(txt[pick[i]], 1, 300) > out
-                print ((!ever && nd) ? "no_dial" : "waiting")
+                print ((!ever && nd && hf == "3") ? "no_dial" : (!ever && nd && hf != "") ? "no_bt" : "waiting")
             }' 2>/dev/null) || W_PHONE=waiting
-        case "$W_PHONE" in no_dial|waiting) ;; *) W_PHONE=waiting;; esac
+        case "$W_PHONE" in no_dial|no_bt|waiting) ;; *) W_PHONE=waiting;; esac
         # the receiver's own word now (its state file, one line): a cable or dongle session needs
         # no advice about the phone; a wireless session is "running" once the receiver is
         # connected (active) AND the car activated it (activated=1, what the daemon's own
@@ -1124,10 +1177,13 @@ waa_read() {
        { [ "$W_LOCK" = held ] && [ "$W_DAEMON" = yes ]; }; then W_LIVE=yes; fi
     W_UP=$(uptime_s)
     W_B2=$(boot_id)
-    WS=unknown; WT=normal; WN=normal; WR=; W_GEN=current
+    WS=unknown; WT=normal; WN=normal; WR=; W_GEN=current; W_NONE=no
     if [ "$WAA_LATCH" = yes ]; then WR=unresolved
     elif [ -z "$W_B1" ] || [ "$W_B1" != "$W_B2" ]; then WR=boot_changed
     elif [ "$W_G" != ok ]; then WR=guard_status
+        # no guard file at all, AA DR not installed, nothing wireless left: nothing to be unsure
+        # about (a clean car): INSTALL brings it, turned on
+        if ! there "$g" && [ "$W_PRODUCT" = not_installed ] && ! waa_setting && [ "$W_LOCK" = absent ]; then W_NONE=yes; fi
     else
         # WN=on: the owner's setting (waa_on=yes). A guard without waa_on= is one of the one-start
         # versions (v1.6.0/v1.6.1): its pending grant is on for one start (W_GEN=old), and TURN ON
@@ -1150,7 +1206,7 @@ waa_read() {
                         # Wi-Fi up: what the phone did, from the daemon's rows (round 9 D). No dial
                         # while Hands-free is connected and no wired session: a phone bonded before
                         # the service existed keeps its old list (T10)
-                        if [ "$WT" = running ]; then case "$W_PHONE" in no_dial|waiting) WT=$W_PHONE;; esac; fi
+                        if [ "$WT" = running ]; then case "$W_PHONE" in no_dial|no_bt|waiting) WT=$W_PHONE;; esac; fi
                         case "$W_DSTOP:$W_STATE" in yes:*|no:waa_bt_fail|no:waa_disabled) WT=offers_stopped;; esac
                     else WR=lock_holder; fi
                 elif [ "$W_EXIT" = yes ]; then WT=ended
@@ -1172,12 +1228,13 @@ waa_read() {
         [ "$W_STATE" != daemon_lock_held ] || [ "$W_LOCK" = held ] || WR=${WR:-lock_changed}
         case "$W_STATE" in ok|daemon_stop|waa_bt_fail|waa_disabled|state_missing|daemon_lock_held) ;; *) WR=${WR:-state_unreadable};; esac
     fi
-    if [ -n "$WR" ]; then WS=unknown
+    if [ "$W_NONE" = yes ]; then WS=unavailable; WR=not_installed
+    elif [ -n "$WR" ]; then WS=unknown
     else
         case "$WT" in normal|refused)
             # why this start is not wireless and what the next start will do: product-level
             # reasons first, then a latch of an earlier start (its text never promises what one
-            # of them would refuse), the probation and the phone motion option. With wireless on
+            # of them would refuse) and the phone motion option. With wireless on
             # the stick's parts do not matter (they are only needed to turn it on or off).
             if [ "$WN" != on ] && ! waa_on_stick; then WR=no_payload
             elif [ "$WN" != on ] && [ "$W_GEN" = old ]; then WR=needs_install
@@ -1190,22 +1247,18 @@ waa_read() {
                 if [ "$W_VERIFY" != ok ] || [ "$W_PERSIST" != enabled ]; then WR=aadr
                 elif [ "$W_INPUTS" != ok ]; then WR=files
                 elif [ "$W_STATE" = waa_bt_fail ] || [ "$W_STATE" = waa_disabled ]; then WR=latch
-                elif [ "$W_PROB" = yes ]; then WR=probation
-                elif [ "$W_PROB" = wait ]; then WR=probation_wait
                 elif [ "$W_STATE" = state_missing ]; then WR=reinstall
                 elif [ "$W_IMU" = on ]; then WR=imu
-                elif [ "$WN:$W_THIS" = on:no:unconfirmed_starts ]; then WR=unconfirmed_starts
                 fi
             fi
-            # TURN ON is taken in the probation too: the selection waits for its confirmed start
             if [ "$WN" = on ]; then WS=on
             elif [ "$WR" = latch ]; then WS=blocked
-            elif [ -n "$WR" ] && [ "$WR" != probation ] && [ "$WR" != probation_wait ]; then WS=unavailable
+            elif [ -n "$WR" ]; then WS=unavailable
             else WS=ready; fi;;
         *) WS=this;;
         esac
     fi
-    log_line "wireless: boot=$(echo "$W_B1" | cut -c1-8) fw=$W_FW prep=$W_PREP product=$W_PRODUCT guard=$W_G verify=$W_VERIFY persist=$W_PERSIST probation=$W_PROB arm=$W_ARM prev=$(waa_field previous) recent=$(waa_field recent) inputs=$W_INPUTS state=$W_STATE this=$W_THIS imu=$W_IMU lock=$W_LOCK daemon=${W_DREC:-none} ${W_DAP:-failures=none} ap=$W_AP dial=${W_DIAL:-none} alive=$W_DAEMON exit=$W_EXIT startup=${W_START:-none} once=$W_ONCE receipt=$W_RECEIPT up=$W_UP stick=$(waa_on_stick && echo wireless || echo base) -> $WS $WT $WN ${WR:-}"
+    log_line "wireless: boot=$(echo "$W_B1" | cut -c1-8) fw=$W_FW prep=$W_PREP product=$W_PRODUCT guard=$W_G verify=$W_VERIFY persist=$W_PERSIST probation=$W_PROB arm=$W_ARM prev=$(waa_field previous) recent=$(waa_field recent) inputs=$W_INPUTS state=$W_STATE this=$W_THIS imu=$W_IMU lock=$W_LOCK daemon=${W_DREC:-none} ${W_DAP:-failures=none} ap=$W_AP dial=${W_DIAL:-none} alive=$W_DAEMON exit=$W_EXIT startup=${W_START:-none} once=$W_ONCE receipt=$W_RECEIPT up=$W_UP stick=$(waa_on_stick && echo wireless || echo base) owner=$W_OWNER -> $WS $WT $WN ${WR:-}"
     [ ! -s "$OUT.rows" ] || cat "$OUT.rows" >> "$LOG" 2>/dev/null; rm -f "$OUT.rows"
     [ ! -f "$WAA_DIR/launch.log" ] || log_line "wireless: launch.log $(tail -n 1 "$WAA_DIR/launch.log" 2>/dev/null | cut -c1-160)"
     [ ! -f "$WG/waa-launch-refusal" ] || log_line "wireless: refusal $(head -n 1 "$WG/waa-launch-refusal" 2>/dev/null | cut -c1-160)"
@@ -1259,6 +1312,9 @@ WAA_OFF_NOTE='Wireless Android Auto is off.\nEvery start is as before.'
 WAA_UNSURE='Can'"'"'t tell if wireless Android\nAuto is on.'
 WAA_NO_OFF='TURN OFF needs the wireless stick.'
 WAA_NEEDS_INSTALL='Wireless Android Auto needs this\nversion installed first.\nPress INSTALL on the first screen.'
+WAA_BY_INSTALL='Wireless Android Auto is off.\nINSTALL on the first screen\nturns it on.'
+# the phone is not on the car's Bluetooth at all (Hands-free not connected, owner's car 2026-11-22)
+WAA_NO_BT='Wireless Android Auto is on, but\nthe phone is not connected by\nBluetooth. Turn Bluetooth on, or\npair the phone with the car again.'
 WAA_SELF_STOP='Wireless Android Auto stopped\nitself this time; it tries again\nat the next start. BACK, SAVE\nLOGS keeps the details.'
 # why a latch keeps wireless paused (its file's first word; daemon's bt-fail: Bluetooth)
 waa_latch_text() {
@@ -1291,7 +1347,6 @@ waa_reason_text() {
         *:files) printf '%s' 'car files changed.\nUse MORE, TOOLS, REINSTALL.';;
         *:not_installed) printf '%s' 'AA DR is not installed.\nUse INSTALL first.';;
         *:no_payload) printf '%s' 'this USB stick has no\nwireless parts.';;
-        *:unconfirmed_starts) printf '%s' 'the last 3 starts ran under\n2 minutes. It returns after a start\nthat runs 2 minutes.';;
         *) printf '%s' 'it is not prepared.\nUse MORE, TOOLS, REINSTALL.';;
     esac
 }
@@ -1307,15 +1362,13 @@ waa_status_text() {
     fi
     case "$WS" in
         ready)
-            case "$WR" in
-                probation) W_TEXT='Wireless Android Auto is off. AA\nDR checks its install with the\nnext start; turned on now, it\nstarts with the one after.';;
-                probation_wait) W_TEXT='Wireless Android Auto is off. AA\nDR is still checking this start;\nturned on now, it starts with the\nnext start.';;
-                *) W_TEXT='Wireless Android Auto is off.\nTurn it on to use it from the\nnext start on.';;
-            esac
+            W_TEXT='Wireless Android Auto is off.\nTurn it on to use it from the\nnext start on.'
             W_BTN=TURNON; return 0;;
         blocked|unavailable)
             W_TEXT="Wireless Android Auto can't be\nturned on: $(waa_reason_text)"
             [ "$WR" != needs_install ] || W_TEXT=$WAA_NEEDS_INSTALL
+            # nothing installed yet: INSTALL brings it, turned on (owner 2026-11-22)
+            [ "$WR" != not_installed ] || ! waa_on_stick || W_TEXT=$WAA_BY_INSTALL
             return 0;;
         this)
             if [ "$WN" != on ]; then
@@ -1331,6 +1384,7 @@ waa_status_text() {
                 running) W_TEXT='Wireless Android Auto is on\nand running.';;
                 waiting) W_TEXT='Wireless Android Auto is on and\nwaiting for the phone.';;
                 no_dial) W_TEXT='Wireless Android Auto is on, but\nthe phone has not connected.\nOn the phone: Android Auto, forget\nthis car; Bluetooth off and on.\nIf still nothing: pair it again.';;
+                no_bt) W_TEXT=$WAA_NO_BT;;
                 starting) W_TEXT='Wireless Android Auto is on\nand starting. Wait 2 minutes,\nthen press REFRESH.';;
                 no_wifi)   # REFRESH only while its first Wi-Fi try can still be running
                     case "$W_RADIO" in
@@ -1356,9 +1410,6 @@ waa_status_text() {
                 '') W_TEXT='Wireless Android Auto is on.\nIt starts with the next start.'
                     [ "$W_GEN" != old ] || W_TEXT='Wireless Android Auto is on for\nthe next start only. For every\nstart, press INSTALL first.';;
                 latch) W_TEXT=$(waa_latch_text);;
-                unconfirmed_starts) W_TEXT="Wireless Android Auto is on, but\npaused: $(waa_reason_text)\nBACK, SAVE LOGS keeps the details.";;
-                probation) W_TEXT='Wireless Android Auto is on. AA\nDR checks its install with the\nnext start; it starts with the\none after.';;
-                probation_wait) W_TEXT='Wireless Android Auto is on.\nAA DR is still checking this\nstart; it starts with the next\nstart.';;
                 *) W_TEXT="Wireless Android Auto is on, but it\ncan't start: $(waa_reason_text)";;
             esac;;
     esac
@@ -1367,21 +1418,20 @@ waa_status_text() {
     elif [ "$(printf '%s' "$W_TEXT" | awk '{n += gsub(/\\n/, "")} END {print n + 1}')" -lt 5 ]; then W_TEXT="$W_TEXT\n$WAA_NO_OFF"; fi
 }
 # with the setting on, this start is not wireless for a reason of its own (a latch, AA DR, the
-# stick's parts, a run of three short starts) or wireless stopped in it (not the probation wait)
+# stick's parts) or wireless stopped in it
 waa_paused() {
-    case "$WS:$WR" in on:|on:probation|on:probation_wait) return 1;; on:*) return 0;; esac
-    [ "$WS" = this ] && case "$WT" in running|no_dial|waiting|starting|no_wifi|unconfirmed) false;; *) true;; esac
+    case "$WS:$WR" in on:) return 1;; on:*) return 0;; esac
+    [ "$WS" = this ] && case "$WT" in running|no_dial|no_bt|waiting|starting|no_wifi|unconfirmed) false;; *) true;; esac
 }
 waa_withdraw() { show_progress 'Turning wireless Android Auto off...'; waa_call --cancel; }
-# TURN OFF from a status screen. In a start with positive evidence that wireless runs (W_LIVE:
-# this start's committed receipt, or the installed daemon holding its lifetime lock; also when
-# the rest of the reading is unclear) it is asked first (it stops now: the stick's stop helper,
-# joined, as SAVE LOGS stops it), then a restart is offered for wired Android Auto, and "every
-# start is as before" is never said. 1 = the CMU restarts.
+# TURN OFF from a status screen, at once (owner 2026-11-22: no question; the button says what
+# happens). In a start with positive evidence that wireless runs (W_LIVE: this start's committed
+# receipt, or the installed daemon holding its lifetime lock; also when the rest of the reading
+# is unclear) it stops now (the stick's stop helper, joined, as SAVE LOGS stops it) and a restart
+# is offered for wired Android Auto. In any other start the status screen then simply reads off.
+# 1 = the CMU restarts.
 waa_turn_off() {
     if [ "$W_LIVE" = yes ]; then
-        waa_ask 'Turn wireless Android Auto off?\nIt stops now. Wired Android\nAuto works after a restart.' CANCEL 'TURN OFF'
-        [ "$answer" = 1 ] || return 0
         waa_withdraw
         case "$W_RES" in canceled|off) ;; *) log_line 'wireless: turning off is unclear'; return 0;; esac
         show_progress 'Stopping wireless Android Auto...'
@@ -1393,16 +1443,16 @@ waa_turn_off() {
         [ "$answer" = 1 ] || return 0
         do_restart; return 1
     fi
-    waa_withdraw; waa_off_result
+    waa_withdraw
+    case "$W_RES" in canceled|off) ;; *) log_line 'wireless: turning off is unclear';; esac
 }
 # the answer to TURN OFF (also the checked withdrawal after an unclear TURN ON)
 waa_off_result() {
     case "$W_RES" in canceled|off) note "$WAA_OFF_NOTE";; *) log_line 'wireless: turning off is unclear';; esac
 }
-# TURN ON from screen 3 onward. 1 = the CMU restarts.
+# TURN ON from a status screen, at once (owner 2026-11-22: no question). Its result always
+# offers RESTART: the next start is the first wireless one. 1 = the CMU restarts.
 waa_turn_on() {
-    waa_ask 'Turn wireless Android Auto on?\nEvery start uses it until you\nturn it off.' CANCEL 'TURN ON'
-    [ "$answer" = 1 ] || return 0
     prev_arm=$W_ARM
     waa_read "$W_FW"
     if [ "$WS" != ready ] || [ "$W_ARM" != "$prev_arm" ]; then
@@ -1432,13 +1482,7 @@ waa_turn_on() {
         log_line "wireless: after turning on the car reads $WS $WN"
         note "$WAA_UNSURE\nNothing was restarted."; return 0
     fi
-    # in the product's probation the start that confirms it comes first (round 8 G4)
-    case "$WR" in
-        probation_wait) note 'Wireless Android Auto is on. It\nstarts with the next start, after\nthis one has run 2 minutes.'; return 0;;
-        probation) w_text='Wireless Android Auto is on. AA\nDR checks its install with the\nnext start; it starts with the\none after. Restart now?';;
-        *) w_text='Wireless Android Auto is on.\nIt starts with the next start.\nRestart now to use it?';;
-    esac
-    waa_ask "$w_text" LATER RESTART
+    waa_ask 'Wireless Android Auto is on.\nIt starts with the next start.\nRestart now to use it?' LATER RESTART
     if [ "$answer" = 9 ]; then
         # the answer was never shown for sure: turn it off while this screen still works
         log_line 'wireless: the restart question was not confirmed; turning off'
@@ -1459,7 +1503,7 @@ waa_screens() {
     WAA_CTX=yes
     w_rounds=0; w_once=no
     # bounded in case a dialog keeps answering without a person; high enough that an owner who
-    # presses REFRESH through a "wait 2 minutes" screen is not dropped without a word
+    # presses REFRESH through a "starting" screen is not dropped without a word
     while [ "$w_rounds" -lt 40 ]; do
         w_rounds=$((w_rounds + 1))
         waa_read "$1"; waa_status_text
@@ -1524,7 +1568,21 @@ main_menu() {
         # WIRELESS AA in the middle only with wireless on the stick and prepared on the car, or residue.
         # WAA_HELD=yes after a step: a hold note or an incomplete wireless save, back to this screen
         WAA_HELD=no
-        if waa_present || [ "$WAA_LATCH" = yes ]; then
+        if [ -n "$WA_ROW" ]; then
+            # five rows (the fifth is WIRELESS AA), no info line; the buttons as before
+            if [ "$rounds" -gt 1 ]; then waa_rows; head=$ROWS; fi   # BACK from a wireless screen: the row again
+            if [ "$TODO" -gt 0 ]; then
+                ask_three "$head" MORE 'WIRELESS AA' INSTALL || :; act=do_all
+            else
+                ask_three "$head" MORE 'WIRELESS AA' 'SAVE LOGS' || :; act=do_save_all
+            fi
+            case "$answer" in
+                0) do_more || continue; [ "$WAA_HELD" = no ] || continue; return 0;;
+                1) waa_screens "$fw" || return 0; continue;;
+                2) "$act"; [ "$WAA_HELD" = no ] || continue; return 0;;
+                *) return 0;;
+            esac
+        elif waa_present || [ "$WAA_LATCH" = yes ]; then
             waa_read "$fw"
             if [ "$TODO" -gt 0 ]; then
                 ask_three "${head}INSTALL: marked items, one restart." MORE 'WIRELESS AA' INSTALL || :; act=do_all

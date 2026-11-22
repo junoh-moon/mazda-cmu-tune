@@ -131,7 +131,13 @@ status() {
     [ "$ready" = yes ]
 }
 
-uptime_ms() { awk '{printf "%d\n", $1 * 1000}' /proc/uptime; }
+# /proc/uptime is "%lu.%02lu ..." (no awk: called each round of the stop and drain waits). A read
+# that fails at the end of the file still has the value; "1$frac" keeps a leading 0 from octal.
+uptime_ms() {
+    up=; read -r up _ < /proc/uptime || :
+    case $up in *[0-9].[0-9][0-9]) ;; *) return 1;; esac
+    echo $((${up%.*} * 1000 + 1${up#*.} * 10 - 1000))
+}
 
 # $2: seconds to wait after TERM. hostapd gets 8: on the car (2026-11-22) it
 # was still in its driver teardown after the old 3 s.
@@ -176,7 +182,8 @@ stations() {
     dump=$(iw dev wlan0 station dump) || return 1
     printf '%s\n' "$dump" | awk '$1=="Station" && $2 ~ /^[0-9a-fA-F][0-9a-fA-F](:[0-9a-fA-F][0-9a-fA-F])+$/ {print $2}'
 }
-count_stations() { peers=$(stations) && printf '%s' "$peers" | awk 'END {print NR}' || echo unknown; }
+# (addresses hold no IFS or glob characters; an empty list counts 0)
+count_stations() { peers=$(stations) && { set -- $peers; echo $#; } || echo unknown; }
 # Kernel lines of the firmware fault seen at teardown on the car (2026-11-22).
 fw_faults() {
     dmesg 2>/dev/null | awk '/failed to initiate cmd remove peer/ {p++} /Hardware recovery/ {r++}

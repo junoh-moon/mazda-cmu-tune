@@ -69,3 +69,22 @@ for existing in neither dhcp tcp both; do
     cmp "$s/before" "$s/rules"
 done
 echo 'PASS configuration (plain, tuned, fallback), validation, firewall ownership and idempotence'
+# ap.sh's clock and station count (teardown only; ap.sh cannot be sourced): its own
+# definitions, with /proc/uptime replaced by a file of the kernel's format (%lu.%02lu %lu.%02lu).
+fns=$(awk '/^(uptime_ms|count_stations)\(\) /{p=1} p{print} p && /(^}|; })$/{p=0}' "$here/ap.sh")
+[ "$(printf '%s\n' "$fns" | grep -c -e '^uptime_ms() ' -e '^count_stations() ')" = 2 ]
+eval "$(printf '%s\n' "$fns" | sed "s|/proc/uptime|$s/uptime|")"
+for c in '0.00 0.00=0' '0.08 0.10=80' '1.00 1.99=1000' '9.99 1.00=9990' '37.08 70.00=37080' \
+    '123.45 6.00=123450' '4567.29 9.00=4567290' '86399.99 1.00=86399990' '2147483.64 1.00=2147483640'; do
+    printf '%s\n' "${c%=*}" > "$s/uptime"
+    [ "$(uptime_ms)" = "${c#*=}" ] || { echo "FAIL uptime_ms $c: $(uptime_ms)"; exit 1; }
+    printf '%s' "${c%=*}" > "$s/uptime"   # no final newline
+    [ "$(uptime_ms)" = "${c#*=}" ] || { echo "FAIL uptime_ms $c (no newline): $(uptime_ms)"; exit 1; }
+done
+stations() { [ "$listed" != fail ] || return 1; for a in $listed; do echo "$a"; done; }
+for c in '=0' '7a:11:22:33:44:55=1' '7a:11:22:33:44:55 02:00:00:00:00:01=2' \
+    '7a:11:22:33:44:55 02:00:00:00:00:01 02:00:00:00:00:02=3' 'fail=unknown'; do
+    listed=${c%=*}
+    [ "$(count_stations)" = "${c#*=}" ] || { echo "FAIL count_stations $c: $(count_stations)"; exit 1; }
+done
+echo "PASS ap.sh uptime_ms and count_stations on fixed inputs"

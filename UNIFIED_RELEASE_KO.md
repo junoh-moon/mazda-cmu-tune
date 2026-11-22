@@ -105,17 +105,19 @@ START_KO.md                             사용 안내
 
 | 화면 | 내용 | 버튼 |
 |---|---|---|
-| 첫 화면 A (할 일 있음) | 구성요소별 `현재 -> USB`와 할 일(UPDATE/ADD/OK) | `MORE` / `INSTALL` |
+| 첫 화면 A (할 일 있음) | 구성요소별 `현재 -> USB`와 할 일(UPDATE/ADD/OK). 한 줄은 이름 12자, 상태 15자, 할 일 낱말(7자까지)로 36자 안(adv14 D1) | `MORE` / `INSTALL` |
 | 첫 화면 B (모두 최신) | 같은 표 + "Everything is up to date." | `MORE` / `SAVE LOGS` |
 | 첫 화면 C (진행 불가) | 이유 한두 줄 + "Nothing was changed." | `MORE` / `SAVE LOGS` |
+| 할 일 없음 (INSTALL을 누른 순간 다시 읽은 계획이 비어 있음) | `Nothing to install.` `Everything is up to date.` `Nothing was changed.` 단계도 재시작도 없음 | `CLOSE` / `OK` |
 | 진행 | `Installing N of M`, 단계 체크 표시, USB를 빼거나 시동을 끄지 말라는 안내 | 없음 |
 | 성공 | `Done. Restarting...` | 없음 (재부팅) |
 | 실패 | 멈춘 단계, 단계별 done/failed, undone, 재부팅 안 함 | `CLOSE` / `SAVE LOGS` |
 | MORE | (v1.1.0 리뷰 6라운드에서 변경: 설치할 것이 남아 있어도 기록을 저장할 수 있게) | `CLOSE` / `SAVE LOGS` / `TOOLS` |
 | TOOLS | REINSTALL은 확인 창(`CANCEL` / `REINSTALL`, AA DR 옵션이 기본값으로 돌아간다는 안내)을 거칩니다 | `BACK` / `REINSTALL` / `REMOVE` |
 | REMOVE 확인 | 기록을 USB에 저장하고 cmu-tune과 aa-dr의 파일을 차에서 모두 지우며, AA TOUCH와 DRIVE TOUCH는 남으며, 한 번 재시작하니 USB를 꽂아 두라는 안내 | `CANCEL` / `REMOVE` |
-| REMOVE 마무리 (재시작 뒤 자동) | `Removal finished.`와 부분별 한 줄(`nothing left on the car` / `is installed: files stay`). 지우지 못한 부분이 있으면 `files NOT deleted`와 `Try TOOLS, REMOVE again after a restart.` USB에 기록을 쓸 수 없었으면 `kept, logs not saved`와 `It finishes when this USB is in again and can be written.`(USB의 표식이 남아 다음 진입에서 저절로 마침, 재시작 불필요) | `CLOSE` / `OK` |
-| SAVE LOGS 결과 | 저장 폴더, aa-dr이 이번 주행 동안 멈췄다는 안내 | `LATER` / `RESTART` |
+| REMOVE 마무리 (재시작 뒤 자동) | `Removal finished.`와 부분별 한 줄(`nothing left on the car` / `is installed: files stay`). 지우지 못한 부분이 있으면 `files NOT deleted`와 `Try TOOLS, REMOVE again after a restart.` USB에 기록을 쓸 수 없었으면 `kept, logs not saved`와 `It finishes when this USB is in again and can be written.`(USB의 표식이 남아 다음 진입에서 저절로 마침, 재시작 불필요). 다른 부분이 `files NOT deleted`여도 원인이 USB면 재시작을 권하지 않습니다. 저장 실패가 USB 탓으로 확인되지 않으면(AA DR 내보내기 실패 등) `Saving the logs failed; it tries again when this USB is in again.` | `CLOSE` / `OK` |
+| SAVE LOGS 결과 | 저장 폴더, aa-dr이 이번 주행 동안 멈췄다는 안내. 이번 부팅의 기록이 아직 RAM에만 있으면 `CMU TUNE  partial`(adv14 D04) | `LATER` / `RESTART` |
+| 자동 복구 알림 | `CMU TUNE removed itself (screen did not start twice); logs on the USB.` 기록을 USB에 옮기지 못했으면 `...; logs stay on car.`이고, 닫으면 첫 화면으로 이어짐(adv14 D05) | `CLOSE` / `OK` |
 | 마지막 단계 미완료 (루트가 쓰기 가능으로 남음) | `One last step did not finish.` `Restart the CMU now to finish it?` (시동을 껐다 켜도 CMU는 재시작하지 않음) | `LATER` / `RESTART` |
 
 - INSTALL 전에 따로 확인 창을 두지 않습니다. 첫 화면 A가 할 일을 이미 보여 줍니다.

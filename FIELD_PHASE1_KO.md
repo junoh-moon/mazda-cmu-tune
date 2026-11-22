@@ -23,8 +23,9 @@
 주차하고 엔진을 켠 상태에서 하십시오. 끝날 때까지 시동 버튼은 누르지 마십시오.
 
 1. USB를 꽂으십시오. 제목이 `CMU TUNE v…`인 창이 뜹니다. 이미 켜진 CMU에 꽂으면 약 10초, USB를 꽂은 채 시동을 걸면 CMU가 시작 작업으로 바빠 전원이 들어오고 약 1분 뒤입니다(차를 한 번만 읽게 된 판부터의 어림값입니다. 그 전에는 각각 15~23초, 약 75~85초였습니다). 창 본문은 다섯 줄까지만 보이므로(스크롤 안 됨) 모든 창을 다섯 줄 안에 맞췄습니다.
-   - 네 줄에 각각 지금 상태와 할 일이 나옵니다. `ADD`(새로 설치), `UPDATE`(새 버전으로), `REPAIR`(멈춘 것을 다시 설치), `OK`(그대로), `CHECK`(손댈 수 없어 건너뜀)입니다.
+   - 네 줄에 각각 지금 상태와 할 일이 나옵니다. `ADD`(새로 설치), `UPDATE`(새 버전으로), `REPAIR`(멈춘 것을 다시 설치), `OK`(그대로), `CHECK`(손댈 수 없어 건너뜀)입니다. 모든 줄은 화면 너비(36자) 안에 들어갑니다. 설치되지 않은 것은 `not installed`, 차에 USB보다 새 판이 있으면 `(newer)`, 이 USB에 그 부분이 없으면 `no copy`로 나옵니다.
 2. 오른쪽 `INSTALL`을 누르십시오. 더 묻지 않고 바로 진행합니다.
+   - 창을 띄워 둔 사이에 할 일이 이미 끝나 있으면(다른 도구가 같은 일을 한 경우 등) `Nothing to install.`만 보여 주고, 아무 단계도 돌리지 않으며 재시작하지 않습니다.
 3. `Installing 1 of 3. Keep the USB in.` 창이 단계를 보여 줍니다. USB를 빼거나 시동을 끄지 마십시오.
 4. 끝나면 `Done. Restarting...` 뒤에 CMU가 한 번 재시작합니다. DRIVE TOUCH가 있으면(목록에 `(restarts by itself)`) 마지막 단계에서 TouchTune이 스스로 재시작하므로 화면이 갑자기 꺼집니다. 정상입니다. TouchTune의 기록은 USB의 `third_party/touchtune/touchtune.log`에 남습니다.
 5. 화면이 돌아오면 1분쯤 그대로 두십시오. 이것으로 정상 부팅이 확인됩니다.
@@ -45,7 +46,8 @@
     - **USB를 꽂아 둔 채로 두십시오.** 재시작 뒤 화면이 다시 떠서 기록을 USB에 저장하고, 남은 파일을 지우고, `Removal finished.`를 보여 줍니다. 그 창을 닫으면 끝입니다. 기록 저장이 안 된 쪽은 지우지 않습니다.
     - USB를 먼저 뽑았다면 다시 꽂으십시오. 그때 이어서 지웁니다.
     - `files NOT deleted`가 나오면 재시작한 뒤 `MORE` → `TOOLS` → `REMOVE`를 한 번 더 누르십시오.
-    - `kept, logs not saved`가 나오면 USB에 기록을 쓸 수 없었던 것입니다(가득 참). 재시작은 필요 없습니다. USB에 자리를 만든 뒤 다시 꽂으면 이어서 끝납니다.
+    - `kept, logs not saved`와 `... once the USB can be written` 또는 `It finishes when this USB is in again and can be written.`이 나오면 USB에 기록을 쓸 수 없었던 것입니다(가득 참). 다른 부분이 `files NOT deleted`여도 이때는 재시작을 권하지 않습니다. USB에 자리를 만든 뒤 다시 꽂으면 이어서 끝납니다.
+    - `kept, logs not saved`와 `Saving the logs failed`가 나오면 USB가 아니라 차 쪽에서 기록을 꺼내지 못한 것입니다. 다음에 USB를 꽂을 때(또는 `TOOLS` → `REMOVE`) 다시 시도합니다. 되풀이되면 `cmutune-touch-log.txt`를 보내 주십시오.
 
 ## SAVE LOGS
 
@@ -53,6 +55,8 @@
 - CMU TUNE과 AA DR의 기록을 USB의 `logs-b<부팅 번호>-<boot id>` 폴더 하나에 모읍니다(차 시계가 매 부팅 1970년부터 시작해 날짜로는 겹칠 수 있음)(`cmu-tune/`, `aa-dr/`). 이전 저장은 덮어쓰지 않습니다.
 - 복사한 파일을 다시 확인한 뒤에만 CMU에서 지난 기록을 지웁니다.
 - 부팅 후 3분 안에 누르면 이번 부팅의 기록을 그 자리에서 만들게 하고(몇 초) 함께 저장합니다. 그 기록에는 `snapshot_reason=save_logs`가 붙어 3분 시점 비교에서 뺄 수 있습니다.
+  - 업데이트 직후 부팅에는 이전 판의 기록기가 돌고 있어 이 요청을 모릅니다. 그때는 예전처럼 그 기록이 나올 때까지(전원이 들어오고 약 3분) `Saving logs... About N s.`로 기다린 뒤 저장합니다.
+  - 그래도 기록이 나오지 않으면(전원 후 400초가 지나도) 지금까지의 내용을 `partial-…` 파일로 저장하고 결과 창에 `CMU TUNE  partial`이라고 씁니다. `saved`는 이번 부팅 기록까지 다 저장했을 때만 나옵니다.
 - AA DR 기록을 저장하면 이번 주행 동안 AA DR이 멈춥니다. 그래서 끝나면 `LATER | RESTART`를 묻습니다. `RESTART`를 누르면 다시 켜집니다. 단, AA DR이 안전장치로 이미 멈춘 상태였다면 재시작해도 켜지지 않으니 `MORE` → `TOOLS` → `REINSTALL`을 하십시오(화면에도 짧게 나옵니다).
 - 기록을 보내 주실 때는 `logs-…` 폴더 전체와 `cmutune-touch-log.txt`를 주십시오.
 
@@ -66,10 +70,11 @@
   - `This CMU version is not supported.`: 펌웨어가 NA 74.00.324A가 아닙니다.
   - `Another tool changed the files CMU TUNE needs.`: 다른 도구가 같은 파일을 바꿨습니다. 알려 주십시오.
   - `AA DR is not running normally (…)`: AA DR이 스스로 멈췄거나, 업데이트가 끊겼거나, 상태를 알 수 없는 경우입니다(괄호 안이 이유). `MORE` → `TOOLS` → `REINSTALL`을 하십시오. REINSTALL은 AA DR 기록을 먼저 USB에 저장한 뒤 다시 설치하며, 저장에 실패하면 AA DR을 다시 켜지 않습니다. 차에 있는 것보다 오래된 AA DR이 든 USB로는 할 수 없으며, 그때는 필요한 버전을 화면이 알려 줍니다.
-  - 처음 설치가 끊긴 AA DR은 첫 화면에 `interrupted`, `REPAIR`로 나오며, INSTALL이 복구한 뒤 다시 설치합니다.
+  - 처음 설치가 끊긴 AA DR은 첫 화면에 `failed > <판>`, `REPAIR`로 나오며, INSTALL이 복구한 뒤 다시 설치합니다.
 - **화면이 아예 안 뜨거나, 떴다가 꺼지거나, 재시작이 반복될 때**: 손대지 마십시오.
   - 정상 부팅이 두 번 이어서 확인되지 않으면, 세 번째 부팅에서 CMU TUNE이 원래 파일로 자동 복구됩니다.
   - 그 뒤 USB를 꽂으면 `CMU TUNE removed itself` 창이 한 번 뜹니다.
+  - 그 창이 `logs stay on car.`로 끝나면 기록을 USB에 옮기지 못한 것입니다(가득 찬 USB 등). 기록은 차에 남고 다음에 꽂을 때 다시 저장합니다. 창을 닫으면 첫 화면으로 이어지므로 `MORE`(`SAVE LOGS`, `TOOLS`)를 그대로 쓸 수 있습니다.
 - **화면이 계속 재시작되어 창을 누를 수 없을 때 (창 없이 원래대로)**:
   1. PC에서 USB **최상위**에 `CMUTUNE-RESTORE`라는 이름의 **빈 파일**을 만드십시오. 확장자를 붙이지 마십시오.
      - Windows: 메모장에서 아무것도 쓰지 않고 저장할 때 파일 형식을 `모든 파일`로 고르고 이름을 `CMUTUNE-RESTORE`로 하십시오.

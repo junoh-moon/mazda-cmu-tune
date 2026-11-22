@@ -231,7 +231,7 @@ int log_key_row(const char *message)
                                         "radio_coex", "chsw_probe", "stream_lowered", "memory_end",
                                         "shim_end_ack", "shim_end_fallback", "shim_end_reconciled",
                                         "hmi_disconnected", "recovered", "ap_retry", "clock", "limits",
-                                        "credentials_generated", "bds_config_missing"};
+                                        "credentials_generated", "bds_config_missing", "ap_cleanup_wait"};
     char kind[40];
     size_t len = strcspn(message, " \n");
     if (len >= sizeof kind)

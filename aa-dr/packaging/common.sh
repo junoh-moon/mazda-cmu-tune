@@ -816,41 +816,34 @@ WAA_PLAYER_SHA256=9890b470d345ca6c2dc684b49d638fd4e65b902c8ec13f4847403b8855f543
 # session (not only for the next start) and a wired session can no longer be
 # handed the derived file (both in another branch).
 WAA_STREAM_DEFAULT=stock
-# stream-mode WAA_STREAM_DEFAULT (RESET=1, or when absent or not a mode), then
-# the derived files only while it says aac, none otherwise.
+# The video window every INSTALL writes (waa/aacfix/README.md "Video window": the stock
+# receiver's video max_unacked); the preload takes 4..12 (VWIN_MIN, VWIN_MAX in
+# waa/aacfix/vwin.c) or stock, which the daemon writes after a session without video.
+WAA_VWIN_DEFAULT=8
+# waa_mode_file NAME DEFAULT RESET VALID...: waa/NAME kept when its first line is one of
+# VALID and RESET is not 1, else DEFAULT written in its place; the line in force in
+# waa_s_line.
+waa_mode_file() {
+    waa_m=$BASE/waa/$1; waa_s_line=$2; waa_m_reset=$3; shift 3
+    if [ "$waa_m_reset" != 1 ] && [ -f "$waa_m" ] && [ ! -L "$waa_m" ]; then
+        waa_m_now=$(sed -n '1p' "$waa_m" 2>/dev/null) || waa_m_now=
+        for waa_m_ok do [ "$waa_m_now" != "$waa_m_ok" ] || { waa_s_line=$waa_m_now; return 0; }; done
+    fi
+    remove_entry "$waa_m" || return 1
+    # an empty directory in its place: mv -f would move the new file into it
+    [ ! -d "$waa_m" ] || rmdir "$waa_m" || return 1
+    printf '%s\n' "$waa_s_line" > "$waa_m.new.$$" &&
+        chmod 0600 "$waa_m.new.$$" && { [ -n "$ROOT" ] || chown 0 "$waa_m.new.$$"; } &&
+        mv -f "$waa_m.new.$$" "$waa_m"
+}
+# stream-mode WAA_STREAM_DEFAULT and video-window WAA_VWIN_DEFAULT (RESET=1, or when absent
+# or invalid; TURN ON and rebaseline keep a valid one, also the daemon's stock), then the
+# derived files only while stream-mode says aac, none otherwise.
 waa_stream_prepare() {
     [ -d "$BASE/waa" ] && [ ! -L "$BASE/waa" ] || return 1
-    waa_s_now=
-    if [ -f "$BASE/waa/stream-mode" ] && [ ! -L "$BASE/waa/stream-mode" ]; then
-        waa_s_now=$(sed -n '1p' "$BASE/waa/stream-mode" 2>/dev/null) || waa_s_now=
-    fi
-    [ "$1" != 1 ] || waa_s_now=
-    case "$waa_s_now" in
-        stock|aac) ;;
-        *) waa_s_now=$WAA_STREAM_DEFAULT
-           remove_entry "$BASE/waa/stream-mode" || return 1
-           # an empty directory in its place: mv -f would move the new file into it
-           [ ! -d "$BASE/waa/stream-mode" ] || rmdir "$BASE/waa/stream-mode" || return 1
-           printf '%s\n' "$WAA_STREAM_DEFAULT" > "$BASE/waa/stream-mode.new.$$" &&
-               chmod 0600 "$BASE/waa/stream-mode.new.$$" && { [ -n "$ROOT" ] || chown 0 "$BASE/waa/stream-mode.new.$$"; } &&
-               mv -f "$BASE/waa/stream-mode.new.$$" "$BASE/waa/stream-mode" || return 1;;
-    esac
-    # video-window (waa/aacfix/README.md "Video window"): 8 at INSTALL, also over the daemon's stock (it
-    # lowers it for the next start after a session without video); TURN ON and rebaseline keep a valid one.
-    waa_s_vwin=
-    if [ -f "$BASE/waa/video-window" ] && [ ! -L "$BASE/waa/video-window" ]; then
-        waa_s_vwin=$(sed -n '1p' "$BASE/waa/video-window" 2>/dev/null) || waa_s_vwin=
-    fi
-    [ "$1" != 1 ] || waa_s_vwin=
-    case "$waa_s_vwin" in
-        stock|4|5|6|7|8|9|10|11|12) ;;
-        *) remove_entry "$BASE/waa/video-window" || return 1
-           # an empty directory in its place: mv -f would move the new file into it
-           [ ! -d "$BASE/waa/video-window" ] || rmdir "$BASE/waa/video-window" || return 1
-           printf '8\n' > "$BASE/waa/video-window.new.$$" &&
-               chmod 0600 "$BASE/waa/video-window.new.$$" && { [ -n "$ROOT" ] || chown 0 "$BASE/waa/video-window.new.$$"; } &&
-               mv -f "$BASE/waa/video-window.new.$$" "$BASE/waa/video-window" || return 1;;
-    esac
+    waa_mode_file stream-mode "$WAA_STREAM_DEFAULT" "$1" stock aac || return 1
+    waa_s_now=$waa_s_line
+    waa_mode_file video-window "$WAA_VWIN_DEFAULT" "$1" stock 4 5 6 7 8 9 10 11 12 || return 1
     [ "$waa_s_now" = aac ] || { waa_stream_remove keep-mode; return; }
     waa_s_player=$ROOT/usr/lib/libaap_adplayer.so
     waa_s_pinned=0
@@ -875,7 +868,7 @@ waa_stream_reset() {
     for waa_s in $WAA_STREAM_FILES; do
         [ ! -e "$BASE/waa/$waa_s" ] && [ ! -L "$BASE/waa/$waa_s" ] || return 1
     done
-    for waa_s in "stream-mode:$WAA_STREAM_DEFAULT" video-window:8; do
+    for waa_s in "stream-mode:$WAA_STREAM_DEFAULT" "video-window:$WAA_VWIN_DEFAULT"; do
         waa_s_file=$BASE/waa/${waa_s%%:*}
         [ -f "$waa_s_file" ] && [ ! -L "$waa_s_file" ] &&
             [ "$(cat "$waa_s_file" 2>/dev/null)" = "${waa_s#*:}" ] || return 1

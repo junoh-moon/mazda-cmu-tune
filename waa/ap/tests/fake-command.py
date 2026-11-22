@@ -170,6 +170,12 @@ elif name == "iw":
             if os.environ.get("FAKE_SCAN_SLEEP"):  # under the car's real timeout applet
                 time.sleep(float(os.environ["FAKE_SCAN_SLEEP"]))
             sys.exit(137)
+        if (d / "scan-takes-owner").exists():  # the stock side takes wlan0 while the scan runs
+            what = (d / "scan-takes-owner").read_text().strip()
+            if what == "nms":
+                (d / "mode").write_text("1")  # WIFI_GetMode: NMS has wlan0 as a station
+            else:
+                (d / "other-daemon").touch()  # a wpa_supplicant, hostapd or udhcpd appears
         if (d / "scan-sleep").exists():  # a slow scan inside its bound (its seconds)
             time.sleep(float((d / "scan-sleep").read_text()))
         if (d / "scan-waits-stop").exists():  # a scan in progress while "down" asks the worker to stop

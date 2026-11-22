@@ -582,6 +582,23 @@ radio_scan() {
     log "radio_scan $scan_row ms=$scan_ms"
 }
 
+# Preflight's ownership facts are seconds old after radio_reg and radio_scan (up to
+# about 3.5 s): re-read the ones the stock side changes when it takes wlan0 (its NMS
+# as a station, hotspot or CarPlay; a station, AP or DHCP daemon; the interface type)
+# before anything records ownership or changes networking, refusing as preflight
+# does. About 9 processes (bus call, pidof, iw under the timeout applet, awk, grep):
+# about 0.5 s on the car at 60 ms a spawn. An indeterminate bus answer goes on: the
+# readiness check asks the BLM again before ready.
+recheck_owner() {
+    diag=preflight_evidence
+    mode_query; [ "$?" != 1 ] || die "$why"
+    if pidof hostapd wpa_supplicant udhcpd >/dev/null; then die 'an AP, station or DHCP daemon already owns networking'
+    elif [ "$?" != 1 ]; then die 'cannot determine radio ownership'; fi
+    kind=$(iw dev wlan0 info) || die 'cannot read wlan0 type'
+    printf '%s\n' "$kind" | grep -Eq '^[[:space:]]*type managed$' || die 'wlan0 is not idle in managed mode'
+    diag=
+}
+
 # Failure path only (opus-b F6): why hostapd did not reach ENABLED.
 start_evidence() {
     log "hostapd raw_state=${raw_state:-none} status_rc=${status_rc:-none}"
@@ -767,6 +784,7 @@ radio_reg
 [ ! -f "$s/stop" ] || exit 0
 radio_scan
 [ ! -f "$s/stop" ] || exit 0
+recheck_owner
 radio_memory
 cat "$sys/address" > "$s/station.mac" || die 'cannot record the station MAC'
 touch "$s/address.owned" && ip addr add "$ap_ip/24" dev wlan0 || die 'cannot assign AP IPv4'

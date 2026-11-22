@@ -138,4 +138,24 @@ with tempfile.TemporaryDirectory(prefix="waa-ap-scan-") as tmp:
     assert "iw dev wlan0 phy" not in later and "iw phy" in later and "wlan0 scan" not in later, later
     assert [x.split(" ", 1)[0] for x in rows_of(r.stderr) if x.startswith("radio_")] == ["radio_reg"], r.stderr
     (d / "stop-at-phy").unlink()
+    # The stock side takes wlan0 while the scan runs (its NMS as a station or for CarPlay, or one
+    # of the networking daemons starts): preflight's checks are minutes old by then for the scan
+    # window. The worker re-reads the owner facts after the scan and refuses as preflight would,
+    # before it records ownership or changes networking: no address, rule or hostapd.
+    for owner, refusal in (("nms", "NMS is using wlan0"),
+                           ("daemon", "an AP, station or DHCP daemon already owns networking")):
+        (d / "scan-takes-owner").write_text(owner)
+        calls_before = len((d / "calls").read_text())
+        r = subprocess.run([ap, "up", "6", "5288"], env=env, input=CREDS, text=True, capture_output=True,
+                           timeout=60)
+        assert r.returncode == 1 and f"waa-ap: {refusal}\n" in r.stderr, (owner, r.stderr)
+        later = (d / "calls").read_text()[calls_before:]
+        assert "wlan0 scan" in later, later
+        for call in ("ip addr add", "iptables -A", "\nhostapd ", "\nudhcpd "):
+            assert call not in "\n" + later, (owner, call, later)
+        assert not (d / "ap/address.owned").exists() and not (d / "ap/station.mac").exists()
+        assert not any(x.startswith("starting radio") for x in rows_of(r.stderr)), r.stderr
+        (d / "scan-takes-owner").unlink()
+        (d / "mode").write_text("0")
+        (d / "other-daemon").unlink(missing_ok=True)
 print("PASS radio_reg and radio_scan rows before the radio start, failures as n/a rows, nothing identifying")

@@ -811,10 +811,11 @@ waa_stream_sync() {
 WAA_PLAYER_SHA256=9890b470d345ca6c2dc684b49d638fd4e65b902c8ec13f4847403b8855f54360
 # The stream mode every INSTALL writes (and TURN ON or a rebaseline over an
 # absent or invalid one). Nothing in this release writes aac: the shim and the
-# daemon still honour an aac written by hand. A later release that offers AAC
-# again changes this value, after the daemon judges a broken AAC within the
-# session (not only for the next start) and a wired session can no longer be
-# handed the derived file (both in another branch).
+# daemon still honour an aac written by hand. The daemon's judgement of a broken
+# AAC within the session is merged; before a release may offer aac here: a wired
+# session in an aac start is still handed the derived file and nobody judges it,
+# a broken AAC has no recovery within the same start, and the path has never
+# decoded on the car.
 WAA_STREAM_DEFAULT=stock
 # The video window every INSTALL writes (waa/aacfix/README.md "Video window": the stock
 # receiver's video max_unacked); the preload takes 4..12 (VWIN_MIN, VWIN_MAX in

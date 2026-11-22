@@ -226,9 +226,11 @@ class Stream(w.WithGuard):
         self.assertEqual(self.files(), [])
 
     def test_no_installer_path_writes_aac(self):
-        """aac stays a mode the shim and the daemon read; no packaging script writes it."""
-        for path in sorted(test_packaging.PACK.glob('*.sh')):
-            self.assertIsNone(re.search(r"printf\s+'aac", path.read_text()), path.name)
+        """aac stays a mode the shim and the daemon read: the one mode the installer writes
+        (WAA_STREAM_DEFAULT in common.sh, the only value its mode writer takes) is stock. The
+        behaviour tests above show INSTALL, TURN ON and a rebaseline writing it."""
+        found = re.findall(r'^WAA_STREAM_DEFAULT=(.*)$', (test_packaging.PACK / 'common.sh').read_text(), re.M)
+        self.assertEqual(found, ['stock'])
 
     def test_install_without_wireless_leaves_nothing(self):
         self.menu1()

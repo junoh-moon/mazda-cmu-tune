@@ -2,11 +2,18 @@
 #include "daemon.h"
 #include <ctype.h>
 #include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
 #include <limits.h>
+#include <poll.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mount.h>
+#include <sys/prctl.h>
 #include <sys/resource.h>
+#include <sys/wait.h>
 #include <unistd.h>
 #include "../shim/sha256.h"
 
@@ -182,7 +189,8 @@ static void irq_sample(const char *transport)
         }
         p += strspn(p, " \t");
         p[strcspn(p, "\n")] = 0;
-        if (i == cpus && (strcasestr(p, "wl12") || strcasestr(p, "wlcore") ||
+        /* vpu: the decoder's interrupt, about one per decoded frame. */
+        if (i == cpus && (strcasestr(p, "wl12") || strcasestr(p, "wlcore") || strcasestr(p, "vpu") ||
             strcasestr(p, "sdio") || strcasestr(p, "sdhc") || strcasestr(p, "mmc") ||
             strcasestr(p, "usb") || strcasestr(p, "ehci") || strcasestr(p, "ci_hdrc") ||
             strcasestr(p, "ohci")))
@@ -289,9 +297,443 @@ static void task_sample(const char *transport, struct snapshot *snap)
     closedir(dir);
 }
 
+/* Wireless link rows (perf-20261122: the car session ran at ~10 fps and its
+   log could not tell a link ceiling from a latency-bound sender or a slow
+   reader). Every second, in memory only and without spawning: wlan0's rx
+   bytes, the receiver connection's receive queue and, with debugfs, the
+   firmware's power-save map of the station. The minute sample writes one
+   summary row; the radio commands run afterwards in one bounded child. */
+enum { LINK_SECONDS = 64, PROBE_LIMIT_S = 50 };
+enum { PROBE_STA = 1, PROBE_RTT = 2 };
+static const char *const tcpx_key[] = {"TCPOFOQueue", "DelayedACKs", "TCPTimeouts",
+                                       "TCPFastRetrans", "PruneCalled", "TCPBacklogDrop"};
+static const char *const tcpx_name[] = {"ofo", "dack", "to", "fr", "prune", "bldrop"};
+static struct {
+    int on, mounted;
+    int64_t next, last_ms;
+    long long last_rx;
+    unsigned kbps[LINK_SECONDS], n;
+    unsigned rxq_max, rxq_n, ps_set, ps_n, txq_max;
+    unsigned long long rxq_sum, txq_sum;
+    unsigned phone; /* the receiver's peer, as /proc/net/tcp prints it; never logged */
+    long long tcpx[6];
+    char debugfs[256], phy[32], sta[64]; /* sta: the station's directory name, memory only */
+} wl;
+static pid_t probe;
+static int probe_fd = -1;
+static unsigned probe_off;
+static char probe_out[1024], probe_ap[64] = "\n";
+static size_t probe_used;
+
+static void tcpx_read(long long out[6])
+{
+    for (unsigned i = 0; i < 6; i++)
+        out[i] = -1;
+    FILE *fp = proc_file("net/netstat");
+    if (!fp)
+        return;
+    char header[2048], values[2048];
+    while (fgets(header, sizeof header, fp)) {
+        if (strncmp(header, "TcpExt: ", 8) || !fgets(values, sizeof values, fp))
+            continue;
+        char *keys, *vals, *key = strtok_r(header + 8, " \n", &keys), *val = strtok_r(values + 8, " \n", &vals);
+        for (; key && val; key = strtok_r(NULL, " \n", &keys), val = strtok_r(NULL, " \n", &vals))
+            for (unsigned i = 0; i < 6; i++)
+                if (!strcmp(key, tcpx_key[i]))
+                    out[i] = strtoll(val, NULL, 10);
+        break;
+    }
+    fclose(fp);
+}
+
+/* The first station directory under debugfs; its name (an address) stays here. */
+static int station_dir(char *path, size_t cap, char name[64])
+{
+    char dir[PATH_MAX];
+    snprintf(dir, sizeof dir, "%s/ieee80211/%s/netdev:wlan0/stations", wl.debugfs, wl.phy);
+    DIR *d = opendir(dir);
+    struct dirent *e;
+    *name = 0;
+    while (d && (e = readdir(d)))
+        if (*e->d_name != '.') {
+            snprintf(name, 64, "%.63s", e->d_name);
+            break;
+        }
+    if (d)
+        closedir(d);
+    return *name && snprintf(path, cap, "%s/%s", dir, name) < (int)cap;
+}
+
+static int read_small(const char *dir, const char *leaf, char *buf, size_t cap)
+{
+    char path[PATH_MAX];
+    snprintf(path, sizeof path, "%s/%s", dir, leaf);
+    return read_text(path, buf, cap);
+}
+
+/* Once per association: mac80211's flags, HT capability and block-ack state. */
+static void station_rows(void)
+{
+    char dir[PATH_MAX], name[64], text[2048], flags[128] = "", rx[48] = "", tx[48] = "";
+    char cap[16] = "?", ampdu[16] = "?";
+    int ht = -1;
+    if (!*wl.debugfs || !station_dir(dir, sizeof dir, name)) {
+        wl.sta[0] = 0;
+        return;
+    }
+    if (!strcmp(name, wl.sta))
+        return;
+    strcpy(wl.sta, name);
+    if (read_small(dir, "flags", text, sizeof text) > 0)
+        for (char *save, *f = strtok_r(text, "\n", &save); f; f = strtok_r(NULL, "\n", &save))
+            if (strspn(f, "ABCDEFGHIJKLMNOPQRSTUVWXYZ_0123456789") == strlen(f) &&
+                strlen(flags) + strlen(f) + 2 < sizeof flags)
+                snprintf(flags + strlen(flags), sizeof flags - strlen(flags), "%s%s", *flags ? "," : "", f);
+    if (read_small(dir, "ht_capa", text, sizeof text) > 0) {
+        ht = !strncmp(text, "ht supported", 12);
+        char *p = strstr(text, "cap: 0x");
+        if (p)
+            sscanf(p + 5, "%15[0-9a-fx]", cap);
+        if ((p = strstr(text, "ampdu factor/density: ")))
+            sscanf(p + 22, "%15[0-9/]", ampdu);
+    }
+    if (read_small(dir, "agg_status", text, sizeof text) > 0)
+        for (char *save, *l = strtok_r(text, "\n", &save); l; l = strtok_r(NULL, "\n", &save)) {
+            unsigned tid, on_rx, on_tx;
+            char a[16], b[16];
+            if (sscanf(l, "%2u %x %15s %15s %x", &tid, &on_rx, a, b, &on_tx) != 5 || tid > 15)
+                continue;
+            if (on_rx)
+                snprintf(rx + strlen(rx), sizeof rx - strlen(rx), "%s%u", *rx ? "," : "", tid);
+            if (on_tx)
+                snprintf(tx + strlen(tx), sizeof tx - strlen(tx), "%s%u", *tx ? "," : "", tid);
+        }
+    note("radio_assoc flags=%s ht=%d htcap=%s ampdu=%s rxba=%s txba=%s", *flags ? flags : "-", ht, cap,
+         ampdu, *rx ? rx : "-", *tx ? tx : "-");
+}
+
+/* debugfs for the session: the one already mounted, else ours until the end. */
+static void debugfs_start(void)
+{
+    char line[512], dev[64], at[256], type[32];
+    char path[PATH_MAX], target[PATH_MAX];
+    wl.debugfs[0] = 0;
+    wl.mounted = 0;
+    FILE *fp = proc_file("mounts");
+    while (fp && fgets(line, sizeof line, fp))
+        if (sscanf(line, "%63s %255s %31s", dev, at, type) == 3 && !strcmp(type, "debugfs")) {
+            strcpy(wl.debugfs, at);
+            break;
+        }
+    if (fp)
+        fclose(fp);
+    if (!*wl.debugfs) {
+        const char *want = setting("WAA_DEBUGFS", "/sys/kernel/debug");
+        if (mount("none", want, "debugfs", 0, NULL)) {
+            note("radio debugfs=n/a errno=%d", errno);
+            return;
+        }
+        snprintf(wl.debugfs, sizeof wl.debugfs, "%s", want);
+        wl.mounted = 1;
+    }
+    snprintf(path, sizeof path, "%s/phy80211", setting("WAA_WLAN_SYS", "/sys/class/net/wlan0"));
+    ssize_t n = readlink(path, target, sizeof target - 1);
+    target[n > 0 ? n : 0] = 0;
+    const char *base = strrchr(target, '/');
+    snprintf(wl.phy, sizeof wl.phy, "%.31s", n <= 0 ? "phy0" : base ? base + 1 : target);
+}
+
+/* Firmware power-save map (any station bit: one phone) and the tx queues,
+   from wl12xx's driver_state: only these numbers leave the read buffer. */
+static void driver_state(void)
+{
+    char path[PATH_MAX], text[4096];
+    if (!*wl.debugfs)
+        return;
+    snprintf(path, sizeof path, "%s/ieee80211/%s/wl12xx/driver_state", wl.debugfs, wl.phy);
+    if (read_text(path, text, sizeof text) <= 0)
+        return;
+    int ps = -1;
+    unsigned txq = 0;
+    for (char *save, *l = strtok_r(text, "\n", &save); l; l = strtok_r(NULL, "\n", &save)) {
+        char *v = strstr(l, " = ");
+        if (!v)
+            continue;
+        if (!strncmp(l, "ap_fw_ps_map ", 13))
+            ps = strtoull(v + 3, NULL, 0) != 0;
+        else if (!strncmp(l, "tx_queue_count", 14))
+            txq += (unsigned)strtoul(v + 3, NULL, 0);
+    }
+    if (ps < 0)
+        return;
+    wl.ps_set += (unsigned)ps;
+    wl.ps_n++;
+    wl.txq_sum += txq;
+    if (txq > wl.txq_max)
+        wl.txq_max = txq;
+}
+
+static void link_second(int64_t now)
+{
+    long long rx = wlan_counter("rx_bytes");
+    if (rx >= 0 && wl.last_rx >= 0 && rx >= wl.last_rx && now > wl.last_ms &&
+        wl.n < LINK_SECONDS)
+        wl.kbps[wl.n++] = (unsigned)((rx - wl.last_rx) * 8 / (now - wl.last_ms));
+    wl.last_rx = rx;
+    wl.last_ms = now;
+    FILE *fp = proc_file("net/tcp");
+    char line[256];
+    unsigned rxq = 0, seen = 0;
+    while (fp && fgets(line, sizeof line, fp)) {
+        unsigned la, lp, ra, rp, st, txq, q;
+        if (sscanf(line, " %*u: %8x:%4x %8x:%4x %2x %8x:%8x", &la, &lp, &ra, &rp, &st, &txq, &q) == 7 &&
+            lp == RECEIVER_PORT && st == 1) {
+            wl.phone = ra;
+            seen = 1;
+            if (q > rxq)
+                rxq = q;
+        }
+    }
+    if (fp)
+        fclose(fp);
+    if (seen) {
+        wl.rxq_sum += rxq;
+        wl.rxq_n++;
+        if (rxq > wl.rxq_max)
+            wl.rxq_max = rxq;
+    }
+    driver_state();
+    station_rows();
+}
+
+static int by_value(const void *a, const void *b)
+{
+    unsigned x = *(const unsigned *)a, y = *(const unsigned *)b;
+    return x < y ? -1 : x > y;
+}
+
+static void link_minute(void)
+{
+    char row[320];
+    int at = snprintf(row, sizeof row, "link kbps=");
+    if (wl.n) {
+        qsort(wl.kbps, wl.n, sizeof *wl.kbps, by_value);
+        at += snprintf(row + at, sizeof row - at, "%u/%u/%u", wl.kbps[wl.n - 1],
+                       wl.kbps[(wl.n - 1) * 90 / 100], wl.kbps[(wl.n - 1) * 50 / 100]);
+    } else
+        at += snprintf(row + at, sizeof row - at, "n/a");
+    if (wl.rxq_n)
+        at += snprintf(row + at, sizeof row - at, " rxq=%u/%llu", wl.rxq_max, wl.rxq_sum / wl.rxq_n);
+    if (wl.ps_n)
+        at += snprintf(row + at, sizeof row - at, " ps=%u/%u txq=%u/%llu", wl.ps_set, wl.ps_n,
+                       wl.txq_max, wl.txq_sum / wl.ps_n);
+    at += snprintf(row + at, sizeof row - at, " n=%u", wl.n);
+    long long now[6];
+    tcpx_read(now);
+    for (unsigned i = 0; i < 6; i++) {
+        if (now[i] >= 0 && wl.tcpx[i] >= 0 && now[i] >= wl.tcpx[i] && at < (int)sizeof row)
+            at += snprintf(row + at, sizeof row - at, " %s=%lld", tcpx_name[i], now[i] - wl.tcpx[i]);
+        wl.tcpx[i] = now[i];
+    }
+    note("%s", row);
+    wl.n = wl.rxq_n = wl.rxq_max = wl.ps_set = wl.ps_n = wl.txq_max = 0;
+    wl.rxq_sum = wl.txq_sum = 0;
+}
+
+static void link_start(void)
+{
+    radio_probe_stop();
+    memset(&wl, 0, sizeof wl);
+    wl.on = 1;
+    wl.last_ms = wpp_now_ms();
+    wl.last_rx = wlan_counter("rx_bytes");
+    wl.next = wl.last_ms + 1000;
+    tcpx_read(wl.tcpx);
+    probe_off = 0;
+    debugfs_start();
+    station_rows();
+}
+
+static void link_end(void)
+{
+    link_minute();
+    radio_probe_stop();
+    if (wl.mounted && umount(wl.debugfs))
+        note("radio debugfs_umount errno=%d", errno);
+    wl.on = wl.mounted = 0;
+}
+
+/* Output lines of the probe: only "radio..." rows of plain fields; nothing
+   with a colon (an address) passes. */
+static void probe_rows(void)
+{
+    probe_out[probe_used] = 0;
+    for (char *save, *l = strtok_r(probe_out, "\n", &save); l; l = strtok_r(NULL, "\n", &save)) {
+        if (strncmp(l, "radio", 5) || strlen(l) > 200 ||
+            strspn(l, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_=./,+- ") != strlen(l))
+            continue;
+        if (strstr(l, " sta=n/a"))
+            probe_off |= PROBE_STA;
+        if (strstr(l, " rtt=n/a"))
+            probe_off |= PROBE_RTT;
+        if (strcmp(l, "radio"))
+            note("%s", l);
+    }
+    probe_used = 0;
+}
+
+/* Kept with the daemon's source: BusyBox 1.19.2 ash on the car, any POSIX sh
+   in the tests. $1 probes to skip, $2 the phone's IPv4 or -, $3 1 once per
+   AP start, $4 hostapd's control directory, $5 wlan0's sysfs directory. Each
+   command is bounded by the car's timeout applet (about 60 ms a spawn). */
+static const char probe_script[] =
+    "PATH=${PATH:+$PATH:}/sbin:/usr/sbin:/bin:/usr/bin; export PATH LC_ALL=C\n"
+    "b() { t=$1; shift; busybox timeout -t \"$t\" -s KILL \"$@\"; }\n"
+    "row=radio\n"
+    "case \" $1 \" in *' sta '*) ;; *)\n"
+    "  if out=$(b 2 iw dev wlan0 station dump); then row=\"$row $(printf '%s\\n' \"$out\" | awk '\n"
+    "    $1==\"Station\" {n++} n==1 && $1==\"inactive\" {ina=$3} n==1 && $1==\"signal:\" {sig=$2}\n"
+    "    n==1 && $1==\"tx\" && $2==\"bitrate:\" {txr=$3; for (i=4; i<=NF; i++) {if ($i==\"MCS\") mcs=$(i+1); if ($i==\"short\") sgi=1}}\n"
+    "    END {printf \"sta=%d\", n; if (n) printf \" sig=%s txr=%s ina=%s\", sig, txr, ina\n"
+    "      if (mcs != \"\") printf \" mcs=%s\", mcs; if (sgi) printf \" sgi=1\"}')\"\n"
+    "  else row=\"$row sta=n/a\"; fi;;\n"
+    "esac\n"
+    "case \" $1 \" in *' rtt '*) ;; *) if [ \"$2\" != - ]; then\n"
+    "  out=$(b 14 ping -q -c 10 -w 12 \"$2\")\n"
+    "  row=\"$row $(printf '%s\\n' \"$out\" | awk '/packets transmitted/ {sent=$1; got=$4; ok=1}\n"
+    "    /round-trip/ {split($4, v, \"/\"); r=v[1] \"/\" v[2] \"/\" v[3]}\n"
+    "    END {if (!ok) printf \"rtt=n/a\"; else printf \"rtt=%s rx=%s/%s\", r == \"\" ? \"-\" : r, got, sent}')\"\n"
+    "fi;; esac\n"
+    "echo \"$row\"\n"
+    "[ \"$3\" = 1 ] || exit 0\n"
+    "if out=$(b 2 hostapd_cli -p \"$4\" -i wlan0 status); then printf '%s\\n' \"$out\" | awk -F= '\n"
+    "  BEGIN {row=\"radio_ap\"} $1 ~ /^(state|olbc|num_sta_ht_no_gf|num_sta_no_ht|num_sta_ht_20_mhz|olbc_ht|"
+    "ht_op_mode|channel|secondary_channel|ieee80211n|beacon_int|dtim_period|num_sta\\[0\\])$/ && NF == 2 {\n"
+    "  k=$1; sub(/\\[0\\]/, \"\", k); row=row \" \" k \"=\" $2} END {print row}'\n"
+    "else echo 'radio_ap n/a'; fi\n"
+    "if out=$(b 2 iw phy); then printf '%s\\n' \"$out\" | awk '\n"
+    "  /^[ \\t]*Band [0-9]+:/ {bands++} /Capabilities: 0x/ && cap == \"\" {cap=$2} /RX Greenfield/ {gf=1}\n"
+    "  /RX HT20 SGI/ {sgi=1} /RX STBC [0-9]/ {stbc=$3; sub(/-.*/, \"\", stbc)}\n"
+    "  /Maximum RX AMPDU length [0-9]/ {ampdu=$5} /MCS rate indexes supported:/ && mcs == \"\" {mcs=$NF}\n"
+    "  /\\* [0-9]+ MHz \\[/ {if (/disabled/) off++; else on++}\n"
+    "  END {printf \"radio_phy bands=%d htcap=%s gf=%d sgi20=%d stbc=%s ampdu=%s mcs=%s chans=%d/%d\\n\",\n"
+    "    bands, cap, gf, sgi, stbc == \"\" ? 0 : stbc, ampdu, mcs, on, on + off}'\n"
+    "else echo 'radio_phy n/a'; fi\n"
+    "if v=$(cat \"$5/phy80211/device/bt_coex_state\" 2>/dev/null); then echo \"radio_coex bt_coex_state=$v\";\n"
+    "else echo 'radio_coex n/a'; fi\n";
+
+/* After a wireless minute sample (main.c): one low-priority child at a time,
+   its output read without blocking by link_tick and written as rows. */
+void radio_probe_start(void)
+{
+    if (!wl.on)
+        return;
+    radio_probe_stop();
+    char ap[PATH_MAX], id[64] = "", skip[16], phone[16] = "-", ctrl[PATH_MAX];
+    const char *run = setting("WAA_AP_RUN", "/var/run/waa-ap");
+    snprintf(ap, sizeof ap, "%s/hostapd.child", run);
+    if (read_text(ap, id, sizeof id) < 0)
+        *id = 0;
+    int once = strcmp(id, probe_ap) != 0;
+    snprintf(probe_ap, sizeof probe_ap, "%s", id);
+    snprintf(skip, sizeof skip, "%s%s", probe_off & PROBE_STA ? "sta " : "", probe_off & PROBE_RTT ? "rtt" : "");
+    if (wl.phone)
+        snprintf(phone, sizeof phone, "%u.%u.%u.%u", wl.phone & 255, wl.phone >> 8 & 255,
+                 wl.phone >> 16 & 255, wl.phone >> 24);
+    snprintf(ctrl, sizeof ctrl, "%s/control", run);
+    int f[2];
+    if (pipe2(f, O_CLOEXEC | O_NONBLOCK))
+        return;
+    pid_t parent = getpid();
+    pid_t p = fork();
+    if (!p) {
+        setpgid(0, 0); /* sh and its commands go together */
+        int null = open("/dev/null", O_RDWR);
+        if (dup2(f[1], 1) < 0 || null < 0 || dup2(null, 0) < 0 || dup2(null, 2) < 0)
+            _exit(126);
+        for (int fd = 3; fd < 1024; fd++)
+            close(fd);
+        if (prctl(PR_SET_PDEATHSIG, SIGKILL) || getppid() != parent)
+            _exit(1);
+        if (nice(19) < 0) {}
+        alarm(PROBE_LIMIT_S);
+        execl("/bin/sh", "sh", "-c", probe_script, "radio", skip, phone, once ? "1" : "0", ctrl,
+              setting("WAA_WLAN_SYS", "/sys/class/net/wlan0"), (char *)NULL);
+        _exit(127);
+    }
+    close(f[1]);
+    if (p < 0) {
+        close(f[0]);
+        note("radio probe_fork_failed errno=%d", errno);
+        return;
+    }
+    probe = p;
+    probe_fd = f[0];
+    probe_used = 0;
+}
+
+static void probe_read(void)
+{
+    ssize_t n = -1;
+    while (probe_fd >= 0 && (n = read(probe_fd, probe_out + probe_used,
+                                      sizeof probe_out - 1 - probe_used)) > 0)
+        probe_used += (size_t)n;
+    if (probe_fd >= 0 && (n == 0 || probe_used >= sizeof probe_out - 1)) {
+        close(probe_fd);
+        probe_fd = -1;
+        probe_rows();
+    }
+    if (probe > 0 && probe_fd < 0 && waitpid(probe, NULL, WNOHANG) == probe)
+        probe = 0;
+}
+
+/* A probe still running at the next minute or the session's end goes with
+   its process group; its partial output is not written. */
+void radio_probe_stop(void)
+{
+    if (probe_fd >= 0) {
+        close(probe_fd);
+        probe_fd = -1;
+        if (probe > 0)
+            note("radio probe=stopped");
+    }
+    if (probe > 0) {
+        kill(-probe, SIGKILL);
+        kill(probe, SIGKILL);
+        int64_t end = wpp_now_ms() + 500;
+        while (waitpid(probe, NULL, WNOHANG) == 0 && wpp_now_ms() < end)
+            poll(NULL, 0, 20);
+        probe = 0;
+    }
+    probe_used = 0;
+}
+
+/* Every loop pass (main.c). until: NULL outside a wireless session. */
+void link_tick(int64_t *until)
+{
+    probe_read();
+    if (!wl.on || !until)
+        return;
+    int64_t now = wpp_now_ms();
+    if (now >= wl.next) {
+        link_second(now);
+        wl.next = now + 1000;
+    }
+    if (wl.next < *until)
+        *until = wl.next;
+}
+
 void resource_sample(const char *transport, enum sample_point point)
 {
     struct snapshot *start = !strcmp(transport, "wired") ? &wired : &wireless;
+    if (start == &wireless) {
+        if (point == SAMPLE_ACTIVE)
+            link_start();
+        else if (point == SAMPLE_END)
+            link_end();
+        else
+            link_minute();
+    }
     struct snapshot now = { .time = wpp_now_ms() };
     host_sample(transport, point == SAMPLE_ACTIVE ? "active" : point == SAMPLE_END ? "end" : "minute", &now);
     network_sample(transport);

@@ -7,6 +7,7 @@
 #include <linux/if.h>
 #include <linux/netfilter/xt_tcpudp.h>
 #include <linux/netfilter_ipv4/ip_tables.h>
+#include <errno.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -150,6 +151,43 @@ ssize_t write(int fd, const void *buf, size_t n)
             poll(NULL, 0, atoi(stall));
     }
     return real_write(fd, buf, n);
+}
+
+/* debugfs for a wireless session without privileges: WAA_TEST_MOUNT names a
+   file that records each call; "<file>.fail" makes the mount fail (EPERM). */
+static int mount_record(const char *row, const char *target)
+{
+    const char *path = getenv("WAA_TEST_MOUNT");
+    if (!path)
+        return 0;
+    FILE *f = fopen(path, "a");
+    if (f) {
+        fprintf(f, "%s %s%s\n", row, target, *row == 'm' ? " debugfs" : "");
+        fclose(f);
+    }
+    return 1;
+}
+int mount(const char *source, const char *target, const char *type, unsigned long flags, const void *data)
+{
+    const char *path = getenv("WAA_TEST_MOUNT");
+    char fail[4096];
+    if (path && strcmp(source, "none"))
+        abort();
+    if (path && snprintf(fail, sizeof fail, "%s.fail", path) < (int)sizeof fail && !access(fail, F_OK)) {
+        errno = EPERM;
+        return -1;
+    }
+    if (mount_record("mount none", target))
+        return strcmp(type, "debugfs") ? (errno = EINVAL, -1) : 0;
+    int (*real)(const char *, const char *, const char *, unsigned long, const void *) = dlsym(RTLD_NEXT, "mount");
+    return real(source, target, type, flags, data);
+}
+int umount(const char *target)
+{
+    if (mount_record("umount", target))
+        return 0;
+    int (*real)(const char *) = dlsym(RTLD_NEXT, "umount");
+    return real(target);
 }
 
 /* Limit the substitutions to this product guard process. Its AP status

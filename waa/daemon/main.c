@@ -1278,6 +1278,8 @@ static void minute_sample(const char *transport, int64_t *next, int64_t *until)
             note("minute_log_sync_failed errno=%d", errno);
         if (log >= 0)
             close(log);
+        if (!strcmp(transport, "wireless"))
+            radio_probe_start(); /* its rows reach flash with the next sync */
         *next = now + SAMPLE_MS;
     }
     if (*next < *until)
@@ -1678,6 +1680,7 @@ static int run(void)
             until = listen_retry_due;
         if (cleaning_worker && !d.recovery && ap_until < until)
             until = ap_until;
+        link_tick(d.active ? &until : NULL);
         if (d.wired)
             minute_sample("wired", &d.next_wired, &until);
         if (d.active)

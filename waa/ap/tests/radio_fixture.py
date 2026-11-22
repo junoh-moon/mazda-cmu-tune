@@ -51,6 +51,7 @@ def radio_fixture(d):
         "hostapd",
         "udhcpd",
         "dmesg",
+        "ping",
     ):
         (d / "bin" / name).symlink_to(Path(__file__).with_name("fake-command.py"))
     return dict(
@@ -64,6 +65,7 @@ def radio_fixture(d):
         WAA_WLAN_SYS=str(d / "sys"),
         WAA_PROC_NET=str(d / "net"),
         WAA_PROC_SYS=str(d / "procsys"),
+        WAA_DEBUGFS=str(d / "no-debugfs"),  # a wireless session never mounts the host's
     )
 
 

@@ -40,7 +40,9 @@ int read_text(const char *path, char *buf, size_t cap)
 
 /* Two segments bound the log on flash. At capacity the oldest goes, so the
    newest rows always stay; a verified export may release it earlier. */
-enum { LOG_SEGMENT = 1280 * 1024, BURST_BYTES = 6144, BYTES_PER_SEC = 48 };
+/* 56 B/s (48 before the wireless link rows, about 280 B a minute): a full
+   ring still holds 13 h at the limit, a car session's ~2.7 KB a minute 16 h. */
+enum { LOG_SEGMENT = 1280 * 1024, BURST_BYTES = 6144, BYTES_PER_SEC = 56 };
 
 /* Millibytes preserve fractional credit on closely spaced events. Keep
    decisions in the snapshot even during a diagnostic flood. Recovery emits

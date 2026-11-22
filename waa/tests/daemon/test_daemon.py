@@ -257,6 +257,8 @@ class Trial(unittest.TestCase):
             WAA_BDS_XML="/private/bds.xml",
             WAA_AP=str(HERE / "ap.py"),
             WAA_AP_RUN=str(self.ap),
+            # Never the host's debugfs: a session mounts one here if none is listed.
+            WAA_DEBUGFS=str(self.root / "no-debugfs"),
         )
         self.env.update(WAA_VAR_RUN=str(self.ap), WAA_BLM_BOOT=str(self.ap / "blm"))
         (self.ap / "blm").touch()  # the car keeps only the BLM's boot file (radio_fixture.py)
@@ -2610,6 +2612,163 @@ class Trial(unittest.TestCase):
             self.assertNotIn(f"irq transport={transport} irq=90", self.log())
             self.assertNotIn("pid=458", self.log())
         self.assertIn("tcp transport=wireless in_segs=120 out_segs=121 retrans_segs=-1", self.log())
+
+    def radio_session_fixture(self, debugfs=True):
+        """What the car offers a wireless session to measure (perf-20261122)."""
+        proc = self.proc.parent
+        (proc / "loadavg").write_text("0.11 0.22 0.33 2/10 1234\n")
+        (proc / "net").mkdir()
+        # Kernel 3.0 /proc/net/netstat layout: header row, value row; no TCPBacklogDrop here.
+        self.netstat = lambda ofo, dack, fr: (proc / "net/netstat").write_text(
+            "TcpExt: SyncookiesSent PruneCalled DelayedACKs TCPTimeouts TCPFastRetrans TCPOFOQueue\n"
+            f"TcpExt: 0 0 {dack} 1 {fr} {ofo}\nIpExt: InNoRoutes\nIpExt: 0\n")
+        self.netstat(10, 100, 2)
+        # The receiver's connection (local 192.168.53.1:5288, the phone .100), a
+        # listener and another port; the queue fields are hex, as the kernel prints them.
+        self.tcp = lambda rxq: (proc / "net/tcp").write_text(
+            "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n"
+            "   0: 0135A8C0:14A8 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 7 1\n"
+            f"   1: 0135A8C0:14A8 6435A8C0:C350 01 00000000:{rxq:08X} 00:00000000 00000000     0        0 8 1\n"
+            "   2: 0100007F:0035 0100007F:D431 01 00000000:00FFFFFF 00:00000000 00000000     0        0 9 1\n")
+        self.tcp(0)
+        (proc / "interrupts").write_text(
+            "     CPU0 CPU1\n 45: 110 43 GIC 78 wl12xx\n 33: 600 0 GIC  VPU_CODEC_IRQ\n")
+        wlan = self.root / "wlan0"
+        (wlan / "statistics").mkdir(parents=True)
+        self.env["WAA_WLAN_SYS"] = str(wlan)
+        self.rx = lambda n: (wlan / "statistics/rx_bytes").write_text(f"{n}\n")
+        self.rx(1000)
+        phy = self.root / "phy0"
+        (phy / "device").mkdir(parents=True)
+        (phy / "device/bt_coex_state").write_text("1\n")
+        (wlan / "phy80211").symlink_to(phy)
+        dbg = self.root / "debug"
+        state = dbg / "ieee80211/phy0/wl12xx/driver_state"
+        state.parent.mkdir(parents=True)
+        # wl12xx debugfs.c DRIVER_STATE_PRINT* ("name = value"); an ssid-like
+        # line stands for what the file must never pass on.
+        self.driver_state = lambda ps: state.write_text(
+            "tx_blocks_available = 120\ntx_queue_count[0] = 1\ntx_queue_count[1] = 0\n"
+            f"tx_queue_count[2] = 2\ntx_queue_count[3] = 0\nap_fw_ps_map = 0x{ps:x}\n"
+            "ap_ps_map = 0x0\nssid = FIXTURE-NETWORK-NAME\n")
+        self.driver_state(8)
+        sta = dbg / "ieee80211/phy0/netdev:wlan0/stations/7a:11:22:33:44:55"
+        sta.mkdir(parents=True)
+        # mac80211 debugfs_sta.c (3.0): one flag a line; ht_capa; agg_status per TID.
+        (sta / "flags").write_text("AUTH\nASSOC\nAUTHORIZED\nWME\n")
+        (sta / "ht_capa").write_text("ht supported\ncap: 0x016e\n\tRX HT20 SGI\n"
+                                     "ampdu factor/density: 3/5\nMCS mask: ff 00\nMCS rx highest: 0\n")
+        (sta / "agg_status").write_text(
+            "next dialog_token: 0x02\nTID\t\tRX active\tDTKN\tSSN\t\tTX\tDTKN\tpending\n" +
+            "".join(f"{t:02d}\t\t{int(t == 0)}\t0x01\t0x123\t\t{int(t == 6)}\t0x00\t000\n" for t in range(16)))
+        self.env["WAA_DEBUGFS"] = str(dbg)
+        if debugfs:
+            (proc / "mounts").write_text(f"rootfs / rootfs rw 0 0\nnone {dbg} debugfs rw 0 0\n")
+        bin = self.root / "bin"
+        bin.mkdir()
+        for name in ("busybox", "iw", "hostapd_cli", "ping"):
+            (bin / name).symlink_to(HERE.parents[1] / "ap/tests/fake-command.py")
+        self.env.update(FIXTURE=str(self.root), PATH=f"{bin}:" + os.environ["PATH"])
+        # With FIXTURE set the address fixture is the radio's; this AP is ap.py's.
+        (self.root / "address").symlink_to(self.ap / "address")
+        (self.root / "station-list").write_text("7a:11:22:33:44:55\n")
+
+    def test_wireless_link_rows(self):
+        # The car session of 2026-11-22 ran at ~10 fps and its log could not
+        # tell a link ceiling from a latency-bound sender or a slow reader.
+        self.use_clock(stepped=True)
+        self.radio_session_fixture()
+        self.start()
+        master, link = self.connect()
+        self.addCleanup(os.close, master)
+        tcp = self.happy(link)
+        self.logged("transport=wireless sample=active")
+        # Once per association, from debugfs: values only, never the address.
+        self.logged("radio_assoc flags=AUTH,ASSOC,AUTHORIZED,WME ht=1 htcap=0x016e ampdu=3/5 rxba=0 txba=6")
+        # Per second in memory: 1, 2 and 3 Mbit/s, then a quiet stretch.
+        for second, (rx, rxq, ps) in enumerate(((126000, 0x100, 8), (376000, 0x300, 0),
+                                                (751000, 0x200, 8)), 1):
+            self.rx(rx)
+            self.tcp(rxq)
+            self.driver_state(ps)
+            self.advance(1)
+            self.assertNotIn("link kbps=", self.log(), "per-second values written before the minute")
+        self.tcp(0)
+        self.netstat(13, 160, 3)
+        (self.proc.parent / "interrupts").write_text(
+            "     CPU0 CPU1\n 45: 110 43 GIC 78 wl12xx\n 33: 2400 0 GIC  VPU_CODEC_IRQ\n")
+        self.advance(57)
+        self.logged("link kbps=3000/2000/1000 rxq=768/384 ps=3/4 txq=3/3 n=4 ofo=3 dack=60 to=0 fr=1 prune=0\n")
+        self.logged("irq transport=wireless irq=33 count=2400 name=GIC  VPU_CODEC_IRQ")
+        # The spawned probe (station dump, round trip, once per AP start the
+        # hostapd HT state, the phy and the coexistence switch) after the minute.
+        self.logged("radio sta=1 sig=-45 txr=65.0 ina=304 mcs=7 sgi=1 rtt=1.234/62.345/203.456 rx=10/10\n", 12)
+        self.logged("radio_ap state=ENABLED olbc=0 num_sta_ht_no_gf=1 num_sta_no_ht=0 num_sta_ht_20_mhz=1 "
+                    "olbc_ht=0 ht_op_mode=0x4 channel=6 secondary_channel=0 ieee80211n=1 "
+                    "beacon_int=100 dtim_period=2 num_sta=1\n")
+        self.logged("radio_phy bands=1 htcap=0x130 gf=1 sgi20=1 stbc=1 ampdu=8191 mcs=0-7 chans=11/14\n")
+        self.logged("radio_coex bt_coex_state=1\n")
+        # A command that fails says n/a once and is not run again this session.
+        (self.root / "station-dump-fails").touch()
+        (self.root / "ping-fails").touch()
+        self.advance(60)
+        self.logged("radio sta=n/a rtt=n/a\n", 12)
+        calls = (self.root / "calls").read_text()
+        self.advance(60)
+        self.logged("link kbps=0/0/0", 6)
+        time.sleep(3)  # a third probe would have run by now
+        later = (self.root / "calls").read_text()[len(calls):]
+        self.assertNotIn("station dump", later)
+        self.assertNotIn("ping", later)
+        log = self.log()
+        for once in ("radio_ap ", "radio_phy ", "radio_coex ", "radio_assoc "):
+            self.assertEqual(log.count(once), 1, once)
+        for secret in ("7a:11", "FIXTURE-NETWORK-NAME", "192.168.53.100"):
+            self.assertNotIn(secret, log)
+        tcp.close()
+        self.logged("finish reason=disconnected")
+
+    def test_wireless_debugfs_mounted_for_the_session(self):
+        mounts = self.root / "mount-calls"
+        self.env["WAA_TEST_MOUNT"] = str(mounts)
+        self.radio_session_fixture(debugfs=False)
+        self.start()
+        master, link = self.connect()
+        self.addCleanup(os.close, master)
+        tcp = self.happy(link)
+        self.logged("radio_assoc flags=AUTH,ASSOC")
+        self.assertEqual(mounts.read_text(), f"mount none {self.root / 'debug'} debugfs\n")
+        tcp.close()
+        self.logged("finish reason=disconnected")
+        wait_for(lambda: "umount" in mounts.read_text())
+        self.assertEqual(mounts.read_text().splitlines()[1:], [f"umount {self.root / 'debug'}"])
+        self.hangup()
+        # Already mounted (the stock system or a previous owner): used, never unmounted.
+        (self.proc.parent / "mounts").write_text(f"none {self.root / 'debug'} debugfs rw 0 0\n")
+        mounts.write_text("")
+        master, link = self.connect(9)
+        self.addCleanup(os.close, master)
+        tcp = self.happy(link)
+        wait_for(lambda: self.log().count("radio_assoc ") == 2)
+        tcp.close()
+        wait_for(lambda: self.log().count("finish reason=disconnected") == 2)
+        self.assertEqual(mounts.read_text(), "")
+
+    def test_wireless_debugfs_mount_failure(self):
+        # A mount that fails: n/a once, no umount, the session goes on.
+        mounts = self.root / "mount-calls"
+        self.env["WAA_TEST_MOUNT"] = str(mounts)
+        Path(str(mounts) + ".fail").touch()
+        self.radio_session_fixture(debugfs=False)
+        self.start()
+        master, link = self.connect()
+        self.addCleanup(os.close, master)
+        tcp = self.happy(link)
+        self.logged("radio debugfs=n/a errno=1")
+        tcp.close()
+        self.logged("finish reason=disconnected")
+        self.assertFalse(mounts.exists())
+        self.assertNotIn("radio_assoc", self.log())
 
     def test_blocked_first_write(self):
         self.start(ready=False)

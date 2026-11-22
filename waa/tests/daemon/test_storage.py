@@ -928,7 +928,20 @@ class Storage(unittest.TestCase):
                                             for cpu in ("cpu", "cpu0", "cpu1")))
         (proc / "interrupts").write_text("           CPU0 CPU1\n" + "".join(
             f"{i}: 120000 230000 GIC {name}\n" for i, name in enumerate(
-                ("wl12xx", "sdio", "usb-ehci", "uSDHC", "mmc", "ci_hdrc"), 31)))
+                ("wl12xx", "sdio", "usb-ehci", "uSDHC", "mmc", "ci_hdrc", " VPU_CODEC_IRQ"), 31)))
+        # A wireless session's link sources: TCP extensions, the receiver's
+        # connection, the decoder's interrupt and debugfs (wl12xx, a station).
+        (proc / "net/netstat").write_text(
+            "TcpExt: PruneCalled DelayedACKs TCPTimeouts TCPFastRetrans TCPOFOQueue TCPBacklogDrop\n"
+            "TcpExt: 12 34567 89 1234 5678 0\n")
+        (proc / "net/tcp").write_text(
+            "  sl  local_address rem_address   st tx_queue rx_queue\n"
+            "   1: 0135A8C0:14A8 6435A8C0:C350 01 00000000:0001F400 00:00000000 00000000 0 0 8 1\n")
+        dbg = self.root / "debug"
+        (dbg / "ieee80211/phy0/wl12xx").mkdir(parents=True)
+        (dbg / "ieee80211/phy0/wl12xx/driver_state").write_text(
+            "tx_queue_count[0] = 12\ntx_queue_count[1] = 0\nap_fw_ps_map = 0x8\n")
+        (proc / "mounts").write_text(f"none {dbg} debugfs rw 0 0\n")
         stats = self.root / "wlan/statistics"
         stats.mkdir(parents=True)
         for counter in ("rx_bytes", "rx_packets", "rx_dropped", "tx_bytes", "tx_packets", "tx_dropped"):

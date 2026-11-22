@@ -114,11 +114,19 @@ elif name == "iw":
             set_stations([])
         (d / "kind").write_text("managed")
     elif args == ["phy"]:
+        if (d / "stop-at-phy").exists():  # a stop request while radio_reg reads the phy
+            (d / "ap/stop").touch()
         # iw 0.9.21 layout (its format strings) for the wl12xx band object
         # (radio-codex/REPORT.md: HT20, greenfield, SGI-20, RX STBC 1, MCS 0-7;
-        # 2.4 GHz only, world domain: 12-14 disabled).
-        chans = "".join(f"\t\t\t* {2407 + 5 * c} MHz [{c}] ({'disabled' if c > 11 else '20.0 dBm'})\n"
-                        for c in range(1, 14)) + "\t\t\t* 2484 MHz [14] (disabled)\n"
+        # 2.4 GHz only). Channels: wl12xx.ko's table has 1-14, none disabled
+        # (.data+0x9c..0x270, max 25 dBm); the stock cfg80211.ko world table
+        # (.rodata+0x60, the only one: no CRDA answers) caps them at 20 dBm and
+        # marks 12-13 (rule 2457-2482, flags 0x180) and 14 (2474-2494, 0x181)
+        # passive scanning and no IBSS. Printed as iw's info.c does: " (%.1f dBm)",
+        # then the flags in one " (a, b)".
+        chans = "".join(f"\t\t\t* {2407 + 5 * c} MHz [{c}] (20.0 dBm)"
+                        + (" (passive scanning, no IBSS)" if c > 11 else "") + "\n"
+                        for c in range(1, 14)) + "\t\t\t* 2484 MHz [14] (20.0 dBm) (passive scanning, no IBSS)\n"
         print("Wiphy phy0\n\tBand 1:\n\t\tCapabilities: 0x130\n\t\t\tHT20\n\t\t\tStatic SM Power Save\n"
               "\t\t\tRX Greenfield\n\t\t\tRX HT20 SGI\n\t\t\tRX STBC 1-stream\n\t\t\tMax AMSDU length: 3839 bytes\n"
               "\t\t\tNo DSSS/CCK HT40\n\t\tMaximum RX AMPDU length 8191 bytes (exponent: 0x000)\n"
@@ -126,6 +134,41 @@ elif name == "iw":
               "\t\tHT TX/RX MCS rate indexes supported: 0-7\n\t\tFrequencies:\n" + chans +
               "\t\tBitrates (non-HT):\n\t\t\t* 1.0 Mbps\n\t\t\t* 54.0 Mbps\n"
               "\tSupported interface modes:\n\t\t * IBSS\n\t\t * managed\n\t\t * AP\n", end="")
+    elif args == ["reg", "get"]:
+        if (d / "reg-fails").exists():
+            sys.exit(1)
+        # iw 0.9.21 reg.c ("country %s:", "\t(%d - %d @ %d), (", ", %d)", ", %s") over the
+        # stock cfg80211.ko world table (.rodata+0x60: five rules, gain 600 mBi, 2000 mBm,
+        # flags 0, 0x180, 0x181, 0x180, 0x180); the car's boot asks CRDA, which is absent
+        # (kernel-log.txt of cmu-20261122-slhx: "Calling CRDA to update world regulatory domain").
+        print("country 00:\n\t(2402 - 2472 @ 40), (6, 20)\n\t(2457 - 2482 @ 20), (6, 20), PASSIVE-SCAN, NO-IBSS\n"
+              "\t(2474 - 2494 @ 20), (6, 20), NO-OFDM, PASSIVE-SCAN, NO-IBSS\n"
+              "\t(5170 - 5250 @ 40), (6, 20), PASSIVE-SCAN, NO-IBSS\n\t(5735 - 5835 @ 40), (6, 20), PASSIVE-SCAN, NO-IBSS")
+    elif args == ["dev", "wlan0", "survey", "dump"]:
+        if (d / "survey-fails").exists():
+            sys.exit(1)
+        # iw 0.9.21 ("Survey data from %s", "\tfrequency:\t%u MHz", "\tnoise:\t\t%d dBm"):
+        # wl12xx.ko's wl1271_op_get_survey answers index 0 only, the current channel and its noise.
+        print("Survey data from wlan0\n\tfrequency:\t2437 MHz\n\tnoise:\t\t-92 dBm")
+    elif args == ["dev", "wlan0", "scan"]:
+        # One scan before hostapd (ap.sh radio_scan). The output is iw-scan.txt (or a test's
+        # own text in "scan-output"): iw 0.9.21's stock format, see that file's evidence note
+        # in tests/offline.sh. "scan-fails": iw's error exit; "scan-hangs": what the
+        # 4 s "busybox timeout -s KILL" leaves (exit 137, nothing printed).
+        if (d / "scan-fails").exists():
+            print("command failed: Device or resource busy (-16)", file=sys.stderr)
+            sys.exit(2)
+        if (d / "scan-hangs").exists():
+            if os.environ.get("FAKE_SCAN_SLEEP"):  # under the car's real timeout applet
+                time.sleep(float(os.environ["FAKE_SCAN_SLEEP"]))
+            sys.exit(137)
+        if (d / "scan-waits-stop").exists():  # a scan in progress while "down" asks the worker to stop
+            (d / "scan-started").touch()
+            deadline = time.monotonic() + 3
+            while not (d / "ap/stop").exists() and time.monotonic() < deadline:
+                time.sleep(.02)
+        out = d / "scan-output"
+        print((out if out.exists() else Path(__file__).resolve().with_name("iw-scan.txt")).read_text(), end="")
     else:
         print(
             "Interface wlan0\n  type "
@@ -192,6 +235,8 @@ elif name == "hostapd_cli":
           f"beacon_int=100\ndtim_period={1 if tuned() else 2}\nbss[0]=wlan0\nbssid[0]=02:10:20:30:40:50\n"
           "ssid[0]=FIXTURE-NETWORK-NAME\n"
           f"num_sta[0]={len(stations())}", flush=True)
+    if (d / "stop-on-status").exists():  # a stop request while the worker waits for ENABLED
+        (d / "ap/stop").touch()
     if state == "COUNTRY_UPDATE":
         (d / "country-status-read").touch()
 elif name == "hostapd":
@@ -209,6 +254,10 @@ elif name == "hostapd":
         while not (d / "country-status-read").exists():
             time.sleep(.025)
         sys.exit(3)
+    if (d / "stop-on-term").exists():
+        # A stop request (TURN OFF, SAVE LOGS) that arrives while this hostapd is being stopped.
+        import signal
+        signal.signal(signal.SIGTERM, lambda *_: ((d / "ap/stop").touch(), os._exit(0)))
     if (d / "hostapd-exit-delay").exists():
         # A hostapd that needs this long after TERM (driver teardown on the car).
         import signal

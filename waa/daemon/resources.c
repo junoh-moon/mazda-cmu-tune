@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "daemon.h"
+#include "service.h"
 #include <ctype.h>
 #include <dirent.h>
 #include <errno.h>
@@ -10,7 +11,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <arpa/inet.h>
+#include <linux/netlink.h>
 #include <sys/mount.h>
+#include <sys/socket.h>
 #include <sys/prctl.h>
 #include <sys/resource.h>
 #include <sys/wait.h>
@@ -83,10 +87,16 @@ static void host_sample(const char *transport, const char *point, struct snapsho
             (void)sscanf(line, "%23s %23s %23s", load[0], load[1], load[2]);
         fclose(fp);
     }
+    /* self_ms: the daemon's own user+system CPU since it started, in every phase
+       (the car's v1.6.3 boot spent ~6 s of it before any session). */
+    struct rusage self;
+    long long self_ms = getrusage(RUSAGE_SELF, &self) ? -1 :
+        (long long)(self.ru_utime.tv_sec + self.ru_stime.tv_sec) * 1000 +
+        (self.ru_utime.tv_usec + self.ru_stime.tv_usec) / 1000;
     note("resources transport=%s sample=%s load=%s,%s,%s free_buf_cache_kib=%ld "
-         "hz=%ld",
+         "hz=%ld self_ms=%lld",
          transport, point, load[0], load[1], load[2], available_kib(),
-         sysconf(_SC_CLK_TCK));
+         sysconf(_SC_CLK_TCK), self_ms);
     fp = proc_file("stat");
     if (!fp)
         return;
@@ -302,9 +312,21 @@ static void task_sample(const char *transport, struct snapshot *snap)
    reader). Every second, in memory only and without spawning: wlan0's rx
    bytes, the receiver connection's receive queue and, with debugfs, the
    firmware's power-save map of the station. The minute sample writes one
-   summary row; the radio commands run afterwards in one bounded child. */
+   summary row; the radio commands run afterwards in one bounded child.
+   Budget: at most about 1 % of one core. Per second: one sysfs counter, one
+   debugfs driver_state read (kmalloc, the driver mutex, 37 scnprintf; no chip
+   wake, no SDIO: stock wl12xx.ko driver_state_read), one listing of the
+   debugfs stations directory and one inet_diag exact lookup (a hash lookup).
+   Never /proc/net/tcp per second: on the car's 3.0 kernel each read walks the
+   whole established hash (131072 buckets, kernel-log "TCP established hash
+   table entries"), at least twice per open; the v1.6.3 build did that every
+   second and the daemon used ~690 ticks a minute, almost all kernel time
+   (cmu-20261123-f7c4 daemon.log task rows; 7-20 before). It is read once per
+   session to find the receiver's connection, and again at most once a minute
+   while that connection is unknown. cpu_ms on the minute row is the daemon's
+   own CPU, so this cost cannot go unseen again. */
 enum { LINK_SECONDS = 64, PROBE_LIMIT_S = 50 };
-enum { PROBE_STA = 1, PROBE_RTT = 2 };
+enum { PROBE_STA = 1, PROBE_RTT = 2, PROBE_NOISE = 4 };
 static const char *const tcpx_key[] = {"TCPOFOQueue", "DelayedACKs", "TCPTimeouts",
                                        "TCPFastRetrans", "PruneCalled", "TCPBacklogDrop"};
 static const char *const tcpx_name[] = {"ofo", "dack", "to", "fr", "prune", "bldrop"};
@@ -314,11 +336,17 @@ static struct {
     int64_t next, last_ms;
     long long last_rx;
     unsigned kbps[LINK_SECONDS], n;
-    unsigned rxq_max, rxq_n, ps_set, ps_n, txq_max;
+    unsigned rxq_max, rxq_n, ps_set, ps_n, txq_max, bt_set, bt_n;
     unsigned long long rxq_sum, txq_sum;
     unsigned phone; /* the receiver's peer, as /proc/net/tcp prints it; never logged */
+    unsigned local, lport, rport; /* the receiver's connection (found once), memory only */
+    int diag;                     /* inet_diag netlink socket + 1; 0 none */
+    unsigned diag_seq;
+    long long cpu_ms;             /* getrusage user+system at the last minute row */
     long long tcpx[NTCPX];
     char debugfs[256], phy[32], sta[64]; /* sta: the station's directory name, memory only */
+    char assoc[320];                      /* the last radio_assoc row */
+    int64_t next_state;                   /* the next driver_state read (every 10 s) */
 } wl;
 static pid_t probe;
 static int probe_fd = -1;
@@ -372,18 +400,22 @@ static int read_small(const char *dir, const char *leaf, char *buf, size_t cap)
     return read_text(path, buf, cap);
 }
 
-/* Once per association: mac80211's flags, HT capability and block-ack state. */
-static void station_rows(void)
+/* Once per association: mac80211's flags, HT capability and block-ack state;
+   again with recheck (once a minute), written only when it changed (the
+   receive agreement can start after the association: car, 2026-11-23). */
+static void station_rows(int recheck)
 {
     char dir[PATH_MAX], name[64], text[2048], flags[128] = "", rx[48] = "", tx[48] = "";
     char cap[16] = "?", ampdu[16] = "?";
     int ht = -1;
     if (!*wl.debugfs || !station_dir(dir, sizeof dir, name)) {
-        wl.sta[0] = 0;
+        wl.sta[0] = wl.assoc[0] = 0;
         return;
     }
-    if (!strcmp(name, wl.sta))
+    if (!strcmp(name, wl.sta) && !recheck)
         return;
+    if (strcmp(name, wl.sta))
+        wl.assoc[0] = 0;
     strcpy(wl.sta, name);
     if (read_small(dir, "flags", text, sizeof text) > 0)
         for (char *save, *f = strtok_r(text, "\n", &save); f; f = strtok_r(NULL, "\n", &save))
@@ -409,8 +441,13 @@ static void station_rows(void)
             if (on_tx)
                 snprintf(tx + strlen(tx), sizeof tx - strlen(tx), "%s%u", *tx ? "," : "", tid);
         }
-    note("radio_assoc flags=%s ht=%d htcap=%s ampdu=%s rxba=%s txba=%s", *flags ? flags : "-", ht, cap,
-         ampdu, *rx ? rx : "-", *tx ? tx : "-");
+    char row[sizeof wl.assoc];
+    snprintf(row, sizeof row, "radio_assoc flags=%s ht=%d htcap=%s ampdu=%s rxba=%s txba=%s", *flags ? flags : "-",
+             ht, cap, ampdu, *rx ? rx : "-", *tx ? tx : "-");
+    if (strcmp(row, wl.assoc)) {
+        strcpy(wl.assoc, row);
+        note("%s", row);
+    }
 }
 
 /* debugfs for the session: the one already mounted, else ours until the end. */
@@ -444,8 +481,13 @@ static void debugfs_start(void)
     snprintf(wl.phy, sizeof wl.phy, "%.31s", n <= 0 ? "phy0" : base ? base + 1 : target);
 }
 
-/* Firmware power-save map (any station bit: one phone) and the tx queues,
-   from wl12xx's driver_state: only these numbers leave the read buffer. */
+/* Firmware power-save map (any station bit: one phone), the tx queues and
+   bit 11 of the driver's flags, from wl12xx's driver_state: only these numbers
+   leave the read buffer. Bit 11 (WL1271_FLAG_SOFT_GEMINI in this driver) is
+   set and cleared by the firmware's soft-gemini sense event, Bluetooth activity
+   sensed (stock wl12xx.ko: wl1271_event_handle .text 0xbd2c-0xbd5c sets/clears
+   bit 11 of wl+0x50; driver_state_read prints wl+0x50 as "flags = 0x%lx"). A
+   share of samples, not of airtime. */
 static void driver_state(void)
 {
     char path[PATH_MAX], text[4096];
@@ -464,6 +506,10 @@ static void driver_state(void)
             ps = strtoull(v + 3, NULL, 0) != 0;
         else if (!strncmp(l, "tx_queue_count", 14))
             txq += (unsigned)strtoul(v + 3, NULL, 0);
+        else if (!strncmp(l, "flags ", 6)) {
+            wl.bt_set += (unsigned)(strtoul(v + 3, NULL, 0) >> 11 & 1);
+            wl.bt_n++;
+        }
     }
     if (ps < 0)
         return;
@@ -474,6 +520,85 @@ static void driver_state(void)
         wl.txq_max = txq;
 }
 
+/* The receiver's established connection in /proc/net/tcp (one walk of the
+   kernel's tables): its address pair stays in memory. 1 found. */
+int receiver_find(void)
+{
+    FILE *fp = proc_file("net/tcp");
+    char line[256];
+    wl.lport = 0;
+    while (fp && fgets(line, sizeof line, fp)) {
+        unsigned la, lp, ra, rp, st;
+        if (sscanf(line, " %*u: %8x:%4x %8x:%4x %2x", &la, &lp, &ra, &rp, &st) == 5 && lp == RECEIVER_PORT &&
+            st == 1) {
+            wl.local = la; /* as printed: the address's bytes in memory order */
+            wl.phone = ra;
+            wl.lport = lp;
+            wl.rport = rp;
+            break;
+        }
+    }
+    if (fp)
+        fclose(fp);
+    return wl.lport != 0;
+}
+
+/* Its receive queue (rcv_nxt - copied_seq, the rx_queue column of
+   /proc/net/tcp) by one exact inet_diag request: TCPDIAG_GETSOCK with the
+   legacy struct inet_diag_req that the 3.0 kernel takes (inet_diag and
+   tcp_diag are built in: modules.builtin), no cookie. -1: no answer (gone). */
+long receiver_rxq(void)
+{
+    struct {
+        struct nlmsghdr h;
+        uint8_t family, src_len, dst_len, ext;
+        uint16_t sport, dport;
+        uint32_t src[4], dst[4], ifindex, cookie[2], states, dbs;
+    } q;
+    if (!wl.lport)
+        return -1;
+    if (!wl.diag) {
+        int fd = socket(AF_NETLINK, SOCK_DGRAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 4 /* NETLINK_INET_DIAG */);
+        if (fd < 0)
+            return -1;
+        wl.diag = fd + 1;
+    }
+    memset(&q, 0, sizeof q);
+    q.h.nlmsg_len = sizeof q;
+    q.h.nlmsg_type = 18; /* TCPDIAG_GETSOCK */
+    q.h.nlmsg_flags = NLM_F_REQUEST;
+    q.h.nlmsg_seq = ++wl.diag_seq;
+    q.family = AF_INET;
+    q.sport = htons((uint16_t)wl.lport);
+    q.dport = htons((uint16_t)wl.rport);
+    q.src[0] = wl.local;
+    q.dst[0] = wl.phone;
+    q.cookie[0] = q.cookie[1] = ~0u; /* INET_DIAG_NOCOOKIE */
+    q.states = ~0u;
+    struct sockaddr_nl kernel = {.nl_family = AF_NETLINK};
+    if (sendto(wl.diag - 1, &q, sizeof q, 0, (struct sockaddr *)&kernel, sizeof kernel) != (ssize_t)sizeof q)
+        return -1;
+    union {
+        struct nlmsghdr h;
+        unsigned char b[512];
+    } r;
+    /* The kernel answers inside sendto: the reply is queued already. Older
+       replies (a lost earlier answer) are skipped by their sequence number. */
+    for (int tries = 0; tries < 4; tries++) {
+        ssize_t n = recv(wl.diag - 1, &r, sizeof r, MSG_DONTWAIT);
+        if (n < (ssize_t)sizeof r.h || r.h.nlmsg_len > (size_t)n)
+            return -1;
+        if (r.h.nlmsg_seq != q.h.nlmsg_seq)
+            continue;
+        if (r.h.nlmsg_type != 18 || r.h.nlmsg_len < NLMSG_HDRLEN + 72)
+            return -1;
+        uint32_t rq;
+        memcpy(&rq, r.b + NLMSG_HDRLEN + 56, sizeof rq); /* inet_diag_msg.idiag_rqueue */
+        return rq;
+    }
+    return -1;
+}
+
 static void link_second(int64_t now)
 {
     long long rx = wlan_counter("rx_bytes");
@@ -482,29 +607,34 @@ static void link_second(int64_t now)
         wl.kbps[wl.n++] = (unsigned)((rx - wl.last_rx) * 8 / (now - wl.last_ms));
     wl.last_rx = rx;
     wl.last_ms = now;
-    FILE *fp = proc_file("net/tcp");
-    char line[256];
-    unsigned rxq = 0, seen = 0;
-    while (fp && fgets(line, sizeof line, fp)) {
-        unsigned la, lp, ra, rp, st, txq, q;
-        if (sscanf(line, " %*u: %8x:%4x %8x:%4x %2x %8x:%8x", &la, &lp, &ra, &rp, &st, &txq, &q) == 7 &&
-            lp == RECEIVER_PORT && st == 1) {
-            wl.phone = ra;
-            seen = 1;
-            if (q > rxq)
-                rxq = q;
-        }
-    }
-    if (fp)
-        fclose(fp);
-    if (seen) {
+    long q = receiver_rxq();
+    if (q >= 0) {
+        unsigned rxq = (unsigned)q;
         wl.rxq_sum += rxq;
         wl.rxq_n++;
         if (rxq > wl.rxq_max)
             wl.rxq_max = rxq;
+    } else
+        wl.lport = 0; /* looked for again at the next minute row, not before */
+    /* driver_state takes the driver's mutex, which wl12xx's receive thread also
+       needs: every 10 s, not every second; the station listing with it. */
+    if (now >= wl.next_state) {
+        wl.next_state = now + 10000;
+        driver_state();
+        station_rows(0);
     }
-    driver_state();
-    station_rows();
+}
+
+/* BCA's latest status per stock Bluetooth service: 1 hands-free, 2 music,
+   4 phone book, 6 messages, 16 ours; -1 not seen since the daemon started. */
+static const unsigned bca_ids[] = {1, 2, 4, 6, WAA_SERVICE_ID};
+static long bca_status[] = {-1, -1, -1, -1, -1};
+
+void bca_state(unsigned service, unsigned status)
+{
+    for (unsigned i = 0; i < sizeof bca_ids / sizeof *bca_ids; i++)
+        if (bca_ids[i] == service)
+            bca_status[i] = status;
 }
 
 static int by_value(const void *a, const void *b)
@@ -528,6 +658,8 @@ static void link_minute(void)
     if (wl.ps_n)
         at += snprintf(row + at, sizeof row - at, " ps=%u/%u txq=%u/%llu", wl.ps_set, wl.ps_n,
                        wl.txq_max, wl.txq_sum / wl.ps_n);
+    if (wl.bt_n)
+        at += snprintf(row + at, sizeof row - at, " bt=%u/%u", wl.bt_set, wl.bt_n);
     at += snprintf(row + at, sizeof row - at, " n=%u", wl.n);
     long long now[NTCPX];
     tcpx_read(now);
@@ -536,29 +668,56 @@ static void link_minute(void)
             at += snprintf(row + at, sizeof row - at, " %s=%lld", tcpx_name[i], now[i] - wl.tcpx[i]);
         wl.tcpx[i] = now[i];
     }
+    for (unsigned i = 0; i < sizeof bca_ids / sizeof *bca_ids && at < (int)sizeof row; i++)
+        at += bca_status[i] < 0 ? snprintf(row + at, sizeof row - at, "%s%u.-", i ? "," : " bca=", bca_ids[i])
+                                : snprintf(row + at, sizeof row - at, "%s%u.%ld", i ? "," : " bca=", bca_ids[i],
+                                           bca_status[i]);
+    struct rusage self;
+    if (!getrusage(RUSAGE_SELF, &self)) {
+        long long ms = (long long)(self.ru_utime.tv_sec + self.ru_stime.tv_sec) * 1000 +
+                       (self.ru_utime.tv_usec + self.ru_stime.tv_usec) / 1000;
+        if (at < (int)sizeof row)
+            at += snprintf(row + at, sizeof row - at, " cpu_ms=%lld", ms - wl.cpu_ms);
+        wl.cpu_ms = ms;
+    }
     note("%s", row);
-    wl.n = wl.rxq_n = wl.rxq_max = wl.ps_set = wl.ps_n = wl.txq_max = 0;
+    if (wl.on && !wl.lport)
+        receiver_find();
+    if (wl.on)
+        station_rows(1);
+    wl.n = wl.rxq_n = wl.rxq_max = wl.ps_set = wl.ps_n = wl.txq_max = wl.bt_set = wl.bt_n = 0;
     wl.rxq_sum = wl.txq_sum = 0;
 }
 
 static void link_start(void)
 {
     radio_probe_stop();
+    if (wl.diag)
+        close(wl.diag - 1);
     memset(&wl, 0, sizeof wl);
     wl.on = 1;
     wl.last_ms = wpp_now_ms();
     wl.last_rx = wlan_counter("rx_bytes");
     wl.next = wl.last_ms + 1000;
+    wl.next_state = wl.last_ms;
     tcpx_read(wl.tcpx);
+    struct rusage self;
+    if (!getrusage(RUSAGE_SELF, &self))
+        wl.cpu_ms = (long long)(self.ru_utime.tv_sec + self.ru_stime.tv_sec) * 1000 +
+                    (self.ru_utime.tv_usec + self.ru_stime.tv_usec) / 1000;
+    receiver_find();
     probe_off = 0;
     debugfs_start();
-    station_rows();
+    station_rows(0);
 }
 
 static void link_end(void)
 {
     link_minute();
     radio_probe_stop();
+    if (wl.diag)
+        close(wl.diag - 1);
+    wl.diag = 0;
     if (wl.mounted && umount(wl.debugfs))
         note("radio debugfs_umount errno=%d", errno);
     wl.on = wl.mounted = 0;
@@ -577,6 +736,8 @@ static void probe_rows(void)
             probe_off |= PROBE_STA;
         if (strstr(l, " rtt=n/a"))
             probe_off |= PROBE_RTT;
+        if (strstr(l, " noise=n/a"))
+            probe_off |= PROBE_NOISE;
         if (strcmp(l, "radio"))
             note("%s", l);
     }
@@ -598,6 +759,13 @@ static const char probe_script[] =
     "    END {printf \"sta=%d\", n; if (n) printf \" sig=%s txr=%s ina=%s\", sig, txr, ina\n"
     "      if (mcs != \"\") printf \" mcs=%s\", mcs; if (sgi) printf \" sgi=1\"}')\"\n"
     "  else row=\"$row sta=n/a\"; fi;;\n"
+    "esac\n"
+    /* wl12xx's survey has one entry, the current channel and its noise (no
+       busy time); no awk: the first word after "noise:". */
+    "case \" $1 \" in *' noise '*) ;; *)\n"
+    "  if out=$(b 2 iw dev wlan0 survey dump); then v=-; case $out in *noise:*) for w in ${out#*noise:}; do v=$w; break; done;; esac\n"
+    "    case $v in -[0-9]|-[0-9][0-9]|-[0-9][0-9][0-9]) ;; *) v=-;; esac; row=\"$row noise=$v\"\n"
+    "  else row=\"$row noise=n/a\"; fi;;\n"
     "esac\n"
     "case \" $1 \" in *' rtt '*) ;; *) if [ \"$2\" != - ]; then\n"
     "  out=$(b 14 ping -q -c 10 -w 12 \"$2\")\n"
@@ -630,14 +798,15 @@ void radio_probe_start(void)
     if (!wl.on)
         return;
     radio_probe_stop();
-    char ap[PATH_MAX], id[64] = "", skip[16], phone[16] = "-", ctrl[PATH_MAX];
+    char ap[PATH_MAX], id[64] = "", skip[24], phone[16] = "-", ctrl[PATH_MAX];
     const char *run = setting("WAA_AP_RUN", "/var/run/waa-ap");
     snprintf(ap, sizeof ap, "%s/hostapd.child", run);
     if (read_text(ap, id, sizeof id) < 0)
         *id = 0;
     int once = strcmp(id, probe_ap) != 0;
     snprintf(probe_ap, sizeof probe_ap, "%s", id);
-    snprintf(skip, sizeof skip, "%s%s", probe_off & PROBE_STA ? "sta " : "", probe_off & PROBE_RTT ? "rtt" : "");
+    snprintf(skip, sizeof skip, "%s%s%s", probe_off & PROBE_STA ? "sta " : "", probe_off & PROBE_RTT ? "rtt " : "",
+             probe_off & PROBE_NOISE ? "noise" : "");
     if (wl.phone)
         snprintf(phone, sizeof phone, "%u.%u.%u.%u", wl.phone & 255, wl.phone >> 8 & 255,
                  wl.phone >> 16 & 255, wl.phone >> 24);

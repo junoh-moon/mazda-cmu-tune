@@ -1,0 +1,115 @@
+"""radio_reg and radio_scan: rows once per radio start, before hostapd, that never stop or change it.
+
+The scan is the only new radio action (channel-20261122/SYNTHESIS.md): one
+"iw dev wlan0 scan" while wlan0 is up, managed and idle, bounded to 4 s. Its
+row says what a channel choice among 1/6/11 WOULD pick; the AP still starts on
+the requested channel. A scan that fails, times out, is aborted or hears nothing
+writes "radio_scan n/a why=..." and the start goes on as before.
+"""
+
+import re
+import subprocess
+import tempfile
+from pathlib import Path
+from radio_fixture import radio_fixture, wait_worker
+
+ap = Path(__file__).resolve().parents[1] / "ap.sh"
+CREDS = "AA scan\nscan-secret-1\n"
+
+
+def rows_of(text):
+    return [line[len("waa-ap: "):] for line in text.splitlines() if line.startswith("waa-ap: ")]
+
+
+def session(d, env):
+    """One "up" to ready, then "down"; the worker's rows."""
+    with subprocess.Popen([ap, "up", "6", "5288"], env=env, stdin=subprocess.PIPE,
+                          stderr=subprocess.PIPE, text=True) as p:
+        p.stdin.write(CREDS)
+        p.stdin.close()
+        wait_worker(p, (d / "ap/ready").exists, "AP ready", timeout=60)
+        assert "channel=6\n" in (d / "ap/hostapd.conf").read_text()
+        r = subprocess.run([ap, "down"], env=env, capture_output=True, text=True, timeout=30)
+        rows = p.stderr.read()
+        assert p.wait(30) == 0, rows
+    assert r.returncode == 0, (r.stderr, rows)
+    return rows_of(rows)
+
+
+def radio_rows(rows):
+    """The two rows, checked to come once each, in order, before the radio starts."""
+    names = [r.split(" ", 1)[0] for r in rows]
+    assert names.count("radio_reg") == 1 and names.count("radio_scan") == 1, rows
+    reg, scan = names.index("radio_reg"), names.index("radio_scan")
+    start = next(i for i, r in enumerate(rows) if r.startswith("starting radio"))
+    assert reg < scan < start, rows
+    return rows[reg], rows[scan]
+
+
+with tempfile.TemporaryDirectory(prefix="waa-ap-scan-") as tmp:
+    d = Path(tmp)
+    env = radio_fixture(d)
+    env["WAA_STATE"] = str(d / "state")
+    (d / "state").mkdir(mode=0o700)
+
+    # The fixture's neighbours: the summary, the shadow pick, nothing identifying.
+    rows = session(d, env)
+    reg, scan = radio_rows(rows)
+    assert reg == "radio_reg alpha2=00 ch12=passive+noibss ch13=passive+noibss", reg
+    assert re.fullmatch(r"radio_scan n=9 aps=1,0,1,0,0,4,0,0,1,0,1,0,1 top=-62,-,-55,-,-,-48,-,-,-66,-,-75,-,-85 "
+                        r"score=-56/-48/-67 would=11 ms=\d+", scan), scan
+    text = "\n".join(rows)
+    for secret in ("FIXTURE-SSID", "0a:1b:2c", "freq: 2412", "primary channel", "00:50:f2", "02 01 01"):
+        assert secret not in text, (secret, text)
+    calls = (d / "calls").read_text()
+    assert "iw dev wlan0 scan\n" in calls and calls.index("iw dev wlan0 scan") < calls.index("\nhostapd "), calls
+    # The scan's own bound: 4 s on the car's timeout applet (the fake checks the form).
+    assert "busybox timeout -t 4 -s KILL iw dev wlan0 scan\n" in calls, calls
+    assert (d / "kind").read_text() == "managed"
+
+    # Each way the scan can fail: one n/a row, the start goes on.
+    for setup, why in ((lambda: (d / "scan-fails").touch(), "exit"),
+                       (lambda: (d / "scan-hangs").touch(), "timeout"),
+                       (lambda: (d / "scan-output").write_text(""), "empty"),
+                       (lambda: (d / "scan-output").write_text("scan aborted!\n"), "aborted")):
+        setup()
+        _, scan = radio_rows(session(d, env))
+        assert re.fullmatch(rf"radio_scan n/a why={why} ms=\d+", scan), (why, scan)
+        for f in ("scan-fails", "scan-hangs", "scan-output"):
+            (d / f).unlink(missing_ok=True)
+
+    # radio_reg's commands fail: n/a fields, the scan and the start go on.
+    (d / "reg-fails").touch()
+    reg, scan = radio_rows(session(d, env))
+    assert reg == "radio_reg alpha2=n/a ch12=passive+noibss ch13=passive+noibss", reg
+    assert scan.startswith("radio_scan n=9 "), scan
+    (d / "reg-fails").unlink()
+
+    # A stop during the scan ends the start before the radio changes (as one
+    # during preflight): no address, no hostapd, the rows up to the scan.
+    (d / "scan-waits-stop").touch()
+    calls_before = len((d / "calls").read_text())
+    with subprocess.Popen([ap, "up", "6", "5288"], env=env, stdin=subprocess.PIPE,
+                          stderr=subprocess.PIPE, text=True) as p:
+        p.stdin.write(CREDS)
+        p.stdin.close()
+        wait_worker(p, (d / "scan-started").exists, "the scan")
+        r = subprocess.run([ap, "down"], env=env, capture_output=True, text=True, timeout=30)
+        rows = rows_of(p.stderr.read())
+        assert p.wait(30) == 0, rows
+    assert r.returncode == 0, r.stderr
+    later = (d / "calls").read_text()[calls_before:]
+    assert "\nhostapd " not in later and "ip addr add" not in later, later
+    assert [x.split(" ", 1)[0] for x in rows if x.startswith("radio_")] == ["radio_reg", "radio_scan"], rows
+    assert not any(x.startswith("starting radio") for x in rows), rows
+    (d / "scan-waits-stop").unlink()
+    # A stop that arrives before the scan (here while radio_reg reads the phy): no scan at all.
+    (d / "stop-at-phy").touch()
+    calls_before = len((d / "calls").read_text())
+    r = subprocess.run([ap, "up", "6", "5288"], env=env, input=CREDS, text=True, capture_output=True, timeout=60)
+    assert r.returncode == 0 and "session resources released" in r.stderr, r.stderr
+    later = (d / "calls").read_text()[calls_before:]
+    assert "iw dev wlan0 phy" not in later and "iw phy" in later and "wlan0 scan" not in later, later
+    assert [x.split(" ", 1)[0] for x in rows_of(r.stderr) if x.startswith("radio_")] == ["radio_reg"], r.stderr
+    (d / "stop-at-phy").unlink()
+print("PASS radio_reg and radio_scan rows before the radio start, failures as n/a rows, nothing identifying")

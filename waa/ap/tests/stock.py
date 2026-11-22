@@ -1,5 +1,6 @@
 """Stock ash executes the controller and the child-journaling shell under QEMU."""
 from pathlib import Path
+import re
 import shlex
 import subprocess
 import sys
@@ -60,6 +61,11 @@ with tempfile.TemporaryDirectory(prefix="waa-ash-") as tmp:
         assert "teardown stations_before=1 deauth=ok stations_after=0 deleted=0 drain_ms=" in rows, rows
         assert "teardown_kernel remove_peer_failed=0 hw_recovery=0" in rows, rows
         assert "7a:11" not in rows, rows
+        # The rows before the radio start, from the car's ash (the summaries' awk runs on the
+        # car's BusyBox in offline.sh under run.sh).
+        assert "waa-ap: radio_reg alpha2=00 ch12=passive+noibss ch13=passive+noibss\n" in rows, rows
+        assert re.search(r"waa-ap: radio_scan n=9 aps=1,0,1,0,0,4,0,0,1,0,1,0,1 \S+ score=-56/-48/-67 "
+                         r"would=11 ms=\d+\n", rows), rows
     assert call("status").returncode == 1
     assert not (d / "address").exists() and not (d / "rules").read_text()
     assert (d / "kind").read_text() == "managed"
@@ -160,4 +166,30 @@ with tempfile.TemporaryDirectory(prefix="waa-ash-") as tmp:
         r = call("down")
         assert r.returncode == 0 and "another control request" not in r.stderr, (attempt, r)
     assert (d / "calls").read_text()[len(before):].count("iptables -C") == 6, "down ran no bounded command"
-print("PASS stock ash up/status/down, private bus, owned rules, children, no-adapter refusals and the car's timeout")
+    # The car's timeout applet bounds the scan: an iw that does not return is
+    # killed after 4 s, the row says so, and the start goes on to its end.
+    (d / "fail-hostapd").unlink()
+    del env["WAA_PROC"]
+    env["WAA_GUARD"] = str(guard)
+    (d / "scan-hangs").touch()
+    env["FAKE_SCAN_SLEEP"] = "30"
+    r = up()
+    assert r.returncode == 17 and "session resources released" in r.stderr, r
+    m = re.search(r"waa-ap: radio_scan n/a why=timeout ms=(\d+)\n", r.stderr)
+    assert m and 3500 <= int(m[1]) <= 6000, r.stderr
+    (d / "scan-hangs").unlink()
+    # adv13b finding 1 on the car's ash: a stop request that arrives while the
+    # tuned try mark is flushed (dd conv=fsync) launches neither hostapd nor DHCP.
+    env["WAA_STATE"] = str(d / "state-stop")
+    (d / "state-stop").mkdir(mode=0o700)
+    (d / "bin/dd").write_text('#!/bin/sh\ntouch "$WAA_AP_RUN/stop"\nexec /bin/dd "$@"\n')
+    (d / "bin/dd").chmod(0o755)
+    before = (d / "calls").read_text()
+    r = up()
+    later = (d / "calls").read_text()[len(before):]
+    assert r.returncode == 0 and "stopped before the radio start profile=tuned" in r.stderr, r
+    assert "\nhostapd " not in "\n" + later and "\nudhcpd " not in "\n" + later, later
+    # ... and the try mark this worker made goes again (an orderly stop).
+    assert not (d / "state-stop/ap-tuned-try").exists() and "try=cleared reason=stopped" in r.stderr, r
+    (d / "bin/dd").unlink()
+print("PASS stock ash up/status/down, private bus, owned rules, children, no-adapter refusals, the car's timeout and the bounded scan")

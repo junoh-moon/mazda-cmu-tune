@@ -348,6 +348,115 @@ preflight() {
     fi
 }
 
+# Rows for the channel question (channel-20261122/SYNTHESIS.md), once per radio
+# start, before hostapd: they change nothing and never stop the start. Each
+# summary is one awk over the car's iw 0.9.21 text; only counts, channel
+# numbers and signals leave it (no SSID, BSSID or vendor data). The channel of
+# an access point is its HT primary channel, else its DS channel, else the
+# frequency it was heard on (a beacon can be heard on a neighbouring channel).
+# "would" is a shadow value: what a choice among 1/6/11 would take, keeping 6
+# unless another is at least 6 dB emptier (score: the neighbours within four
+# channels, 10^(dBm/10) weighted 1-|distance|/5). The AP starts on the
+# requested channel all the same.
+scan_summary() {
+    awk '
+    function flush(   c, k, d) {
+        if (!inbss) return
+        c = ht != "" ? ht : (ds != "" ? ds : fc)
+        if (c != "" && c >= 1 && c <= 13) {
+            aps[c]++
+            if (sig != "") {
+                if (!(c in top) || sig > top[c]) top[c] = sig
+                for (k = 1; k <= 11; k += 5) {
+                    d = (c > k) ? c - k : k - c
+                    if (d <= 4) score[k] += exp(sig / 10 * log(10)) * (1 - d / 5)
+                }
+            }
+        }
+        inbss = 0
+    }
+    function db(x) { return x > 0 ? sprintf("%.0f", 10 * log(x) / log(10)) : "-" }
+    $1 == "BSS" { flush(); inbss = 1; n++; ht = ""; ds = ""; fc = ""; sig = ""; next }
+    $1 == "freq:" && $2 ~ /^[0-9]+$/ {
+        f = $2 + 0
+        fc = ""
+        if (f == 2484) fc = 14
+        else if (f >= 2412 && f <= 2472 && (f - 2407) % 5 == 0) fc = (f - 2407) / 5
+    }
+    $1 == "signal:" && $3 == "dBm" { v = int($2); if (v >= -120 && v <= 0) sig = v }
+    $1 == "DS" && $2 == "Parameter" && $3 == "set:" && $4 == "channel" && $5 ~ /^[0-9]+$/ { ds = $5 + 0 }
+    $1 == "*" && $2 == "primary" && $3 == "channel:" && $4 ~ /^[0-9]+$/ { ht = $4 + 0 }
+    $0 == "scan aborted!" { aborted = 1 }
+    END {
+        flush()
+        if (!n) { print (aborted ? "aborted" : "empty"); exit }
+        # (no "name (" in a concatenation: BusyBox 1.19 awk reads it as a call)
+        for (c = 1; c <= 13; c++) {
+            a = sprintf("%s%s%d", a, c > 1 ? "," : "", aps[c])
+            t = sprintf("%s%s%s", t, c > 1 ? "," : "", (c in top) ? top[c] : "-")
+        }
+        w = 6
+        for (k = 1; k <= 11; k += 10)
+            if (score[6] > 0 && score[k] * exp(0.6 * log(10)) <= score[6] && (w == 6 || score[k] < score[w])) w = k
+        printf "n=%d aps=%s top=%s score=%s/%s/%s would=%d\n", n, a, t, db(score[1]), db(score[6]), db(score[11]), w
+    }'
+}
+
+# The regulatory country and how the kernel marks channels 12 and 13, from
+# "iw reg get", a line "@phy", then "iw phy" (a failed command: "@reg n/a" or "@phy n/a").
+reg_summary() {
+    awk '
+    $0 == "@phy" { phy = 1; next }
+    $1 == "@reg" { a2 = "n/a" }
+    $1 == "@phy" { c[12] = c[13] = "n/a" }
+    !phy && $1 == "country" && $2 ~ /^[0-9A-Z][0-9A-Z]:$/ { a2 = substr($2, 1, 2) }
+    phy && $1 == "*" && $3 == "MHz" && ($4 == "[12]" || $4 == "[13]") {
+        f = ""
+        if (index($0, "(disabled)")) f = "disabled"
+        else {
+            if (index($0, "passive scanning")) f = "passive"
+            if (index($0, "no IBSS")) f = f == "" ? "noibss" : f "+noibss"
+            if (index($0, "radar detection")) f = f == "" ? "radar" : f "+radar"
+            if (f == "") f = "on"
+        }
+        c[substr($4, 2, 2) + 0] = f
+    }
+    END {
+        printf "alpha2=%s ch12=%s ch13=%s\n", (a2 == "" ? "-" : a2), ((12 in c) ? c[12] : "-"), ((13 in c) ? c[13] : "-")
+    }'
+}
+
+# Read before the scan: a beacon heard on 12 or 13 can lift their passive flag (cfg80211 beacon hints).
+radio_reg() {
+    reg_row=$({ if reg=$(iw reg get 2>/dev/null); then printf '%s\n' "$reg"; else echo '@reg n/a'; fi
+        echo @phy
+        if phy=$(iw phy 2>/dev/null); then printf '%s\n' "$phy"; else echo '@phy n/a'; fi
+    } | reg_summary) || reg_row=
+    log "radio_reg ${reg_row:-n/a}"
+}
+
+# One scan, 4 s at most in all (the car's timeout applet kills iw; 137). wlan0
+# is up, managed and idle here and stays so: the scan changes no interface
+# type, flag, address or route that preflight or the readiness checks read. A
+# scan the kernel still runs after a timeout is cancelled by hostapd's own type
+# change (stock mac80211: ieee80211_if_change_type -> ieee80211_do_stop ->
+# ieee80211_scan_cancel -> the driver's wl1271_op_cancel_hw_scan).
+radio_scan() {
+    scan_from=; scan_to=; scan_ms=-
+    scan_from=$(uptime_ms) || scan_from=
+    scan_out=$(busybox timeout -t 4 -s KILL iw dev wlan0 scan 2>/dev/null 8>&- 9>&-); scan_rc=$?
+    scan_to=$(uptime_ms) || scan_to=
+    [ -z "$scan_from" ] || [ -z "$scan_to" ] || scan_ms=$((scan_to - scan_from))
+    if [ "$scan_rc" = 137 ]; then scan_row='n/a why=timeout'
+    elif [ "$scan_rc" != 0 ]; then scan_row='n/a why=exit'
+    else
+        scan_row=$(printf '%s\n' "$scan_out" | scan_summary) || scan_row=
+        case $scan_row in n=*) ;; aborted) scan_row='n/a why=aborted';; *) scan_row='n/a why=empty';; esac
+    fi
+    scan_out=
+    log "radio_scan $scan_row ms=$scan_ms"
+}
+
 # Failure path only (opus-b F6): why hostapd did not reach ENABLED.
 start_evidence() {
     log "hostapd raw_state=${raw_state:-none} status_rc=${status_rc:-none}"
@@ -390,6 +499,9 @@ start_child() {
 # Returns 1 when hostapd exited ($failed: the reason to die with) or a tuned
 # hostapd never reported ENABLED; $fell: the reason a tuned start falls back.
 start_ap() {
+    # A stop request since the last check (one while the try mark is flushed, or
+    # while a refused tuned hostapd was stopped) launches nothing (adv13b 1).
+    [ ! -f "$s/stop" ] || { log "stopped before the radio start profile=$profile"; exit 0; }
     start_child hostapd hostapd "$s/hostapd.conf" || {
         failed="could not start hostapd, inspect $s/hostapd.log"; fell=tuned-exited; return 1; }
     start_child dhcp udhcpd -f "$s/dhcp.conf" || die "could not start dhcp, inspect $s/dhcp.log"
@@ -473,10 +585,22 @@ report_exit() {
         log "$1 exited status=$status_code"
     fi
 }
+# The try mark stands for "the CMU did not survive a tuned start". A worker
+# that made it and then ends in order on a stop request (TURN OFF, SAVE LOGS,
+# an INSTALL pressed while the radio starts), before any fallback and with a
+# clean release, proves the opposite: the mark goes. An inherited mark, a
+# fault exit, a failed release or a tuned try that already failed keep it.
+made_try=no
 finish() { rc=$?; trap - EXIT
+    stop_seen=no; [ ! -f "$s/stop" ] || stop_seen=yes
     report_exit hostapd "${host_pid:-}"
     report_exit dhcp "${dhcp_pid:-}"
-    cleanup || { error 'cleanup incomplete, retry down'; rc=1; }; exit "$rc"; }
+    cleanup || { error 'cleanup incomplete, retry down'; rc=1; }
+    if [ "$rc/$stop_seen/$made_try/${profile:-}" = 0/yes/yes/tuned ] && [ -e "$tried" ] &&
+        rm -f "$tried" 2>/dev/null; then
+        log 'hostapd_config try=cleared reason=stopped'
+    fi
+    exit "$rc"; }
 trap finish EXIT
 trap 'touch "$s/stop"' HUP INT TERM
 # A unit whose radio refused the tuned lines once (and then ran the plain
@@ -488,6 +612,10 @@ refused=${WAA_STATE:-/data_persist/waa}/ap-tuned-refused
 # mark goes to flash before a tuned start and is removed once the AP is ready: a start that finds it
 # left behind uses the plain file, the configuration the car has run.
 tried=${WAA_STATE:-/data_persist/waa}/ap-tuned-try
+# What the choice saw, for the start row (a SAVE LOGS shows why a start is plain).
+had_mark=0; had_refused=0
+[ ! -e "$tried" ] || [ -d "$tried" ] || had_mark=1
+[ ! -f "$refused" ] || had_refused=1
 if [ -f "$refused" ]; then profile=plain; reason=remembered
 elif [ -e "$tried" ] && [ ! -d "$tried" ]; then profile=plain; reason=tuned-unfinished
 else profile=tuned; reason=first-choice; fi
@@ -498,16 +626,35 @@ flock -u 8 || die 'cannot release control lock'
 preflight
 [ ! -f "$s/stop" ] || exit 0
 diag=
+radio_reg
+# No radio action after a stop request; the scan ends before the address, the
+# firewall and the try mark, outside the window start_ap checks (its own check).
+[ ! -f "$s/stop" ] || exit 0
+radio_scan
+[ ! -f "$s/stop" ] || exit 0
 radio_memory
 cat "$sys/address" > "$s/station.mac" || die 'cannot record the station MAC'
 touch "$s/address.owned" && ip addr add "$ap_ip/24" dev wlan0 || die 'cannot assign AP IPv4'
 add_rules || exit 1
-log "starting radio at uptime $(uptime_s)"
+radio_from=$(uptime_ms) || radio_from=
+log "starting radio at uptime $(uptime_s) tuned_mark=$had_mark refused=$had_refused"
 diag=start_evidence
-# printf, not ":": a failed redirection of a special built-in would end this shell
-if [ "$profile" = tuned ] && ! { printf '' > "$tried" && sync; } 2>/dev/null; then
-    plain_config || die 'cannot write private AP configuration'   # no mark, no tuned try
-    profile=plain; reason=no-try-record
+# The mark is flushed alone: dd conv=fsync (the car's BusyBox 1.19.2 dd fsyncs
+# once it has written, hence one byte), never a whole-system sync, which at
+# ~50 s of uptime waits for the stock boot's writes (car, v1.6.3: the AP start
+# took 12.1 s against 6.5 s). On the car's relfs (Reliance) a file's fsync
+# commits the volume's transaction, its directory entry included.
+mark_ms=-
+if [ "$profile" = tuned ]; then
+    mark_from=$(uptime_ms) || mark_from=
+    echo 1 | dd of="$tried" conv=fsync 2>/dev/null; mark_rc=$?
+    [ ! -f "$tried" ] || made_try=yes
+    mark_to=$(uptime_ms) || mark_to=
+    [ -z "$mark_from" ] || [ -z "$mark_to" ] || mark_ms=$((mark_to - mark_from))
+    if [ "$mark_rc" != 0 ]; then
+        plain_config || die 'cannot write private AP configuration'   # no durable mark, no tuned try
+        profile=plain; reason=no-try-record
+    fi
 fi
 # The last hostapd_config row before "ready" names the file in force.
 log "hostapd_config profile=$profile reason=$reason"
@@ -526,19 +673,26 @@ fi
 [ "$(blm_owner)" = "$owner" ] && facts && idle_mode ||
     die "readiness failed: enabled=$enabled bssid=$bssid ip=$ip channel=$actual_chan freq=$freq dhcp=$dhcp (check firewall/NMS if all ready)"
 # Remembered only once the plain file has proved itself on this start.
+keep_try=no
 if [ "$profile/$reason" = plain/first-choice ]; then
-    if { printf '%s\n' "$fell" > "$refused"; } 2>/dev/null; then
+    if printf '%s\n' "$fell" | dd of="$refused" conv=fsync 2>/dev/null; then
         log 'hostapd_config remembered=plain'
     else
+        # The try mark is then the only record of the refusal (adv13b finding 2):
+        # it stays, so the next start does not try the refused file again.
+        keep_try=yes
         log 'hostapd_config remembered=no'
     fi
 fi
-# This start survived its tuned try (as tuned, or as its plain fallback): the mark goes.
-if [ "$reason" = first-choice ]; then rm -f "$tried" 2>/dev/null && sync || :; fi
+# This start survived its tuned try (as tuned, or as its recorded plain fallback): the mark goes.
+# No flush: a removal lost in a power cut costs one plain start.
+if [ "$reason/$keep_try" = first-choice/no ]; then rm -f "$tried" 2>/dev/null || :; fi
 diag=
 born=$(awk '{print $22}' "/proc/$$/stat") || die 'cannot identify supervisor'
 printf '%s %s %s\n' "$owner" "$$" "$born" > "$s/ready.tmp" && mv "$s/ready.tmp" "$s/ready" || die 'cannot mark AP ready'
-log "ready at uptime $(uptime_s), bssid=$bssid ip=$ip channel=$actual_chan"
+ready_to=$(uptime_ms) || ready_to=
+start_ms=-; [ -z "$radio_from" ] || [ -z "$ready_to" ] || start_ms=$((ready_to - radio_from))
+log "ready at uptime $(uptime_s), bssid=$bssid ip=$ip channel=$actual_chan start_ms=$start_ms mark_ms=$mark_ms"
 if [ -n "${WAA_GUARD:-}" ]; then
     # In daemon mode this single long-lived native guard performs no periodic forks.
     read -r dhcp_pid unused < "$s/dhcp.child" || die 'missing DHCP identity'

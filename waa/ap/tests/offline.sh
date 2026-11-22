@@ -88,3 +88,73 @@ for c in '=0' '7a:11:22:33:44:55=1' '7a:11:22:33:44:55 02:00:00:00:00:01=2' \
     [ "$(count_stations)" = "${c#*=}" ] || { echo "FAIL count_stations $c: $(count_stations)"; exit 1; }
 done
 echo "PASS ap.sh uptime_ms and count_stations on fixed inputs"
+# ap.sh's scan and regulatory summaries (radio_scan, radio_reg), on the shell
+# and awk running this file: the car's BusyBox 1.19.2 under run.sh's ARM pass.
+# Input is what the car's /usr/sbin/iw (0.9.21) prints. iw-scan.txt and bss()
+# below follow its format strings (strings of the stock binary, its scan.c and
+# util.c of that release): "BSS %s (on %s)", "\tfreq: %d", "\tsignal: %d.%.2d dBm",
+# "\tDS Parameter set: channel %d", "\tHT operation:" then "\t\t * primary channel: %d",
+# the SSID printed as received (printable bytes as they are, spaces included),
+# vendor data as hex. The rows may carry counts and signals only.
+fns=$(awk '/^(scan_summary|reg_summary)\(\) \{$/{p=1} p{print} p && /^}$/{p=0}' "$here/ap.sh")
+[ "$(printf '%s\n' "$fns" | grep -c -e '^scan_summary() {$' -e '^reg_summary() {$')" = 2 ] ||
+    { echo "FAIL ap.sh has no scan_summary/reg_summary"; exit 1; }
+eval "$fns"
+check() {
+    [ "$got" = "$1" ] || { echo "FAIL $2: got '$got' want '$1'"; exit 1; }
+}
+# One access point as iw prints it, the lines the summary reads and some it must skip.
+bss() { # $1 BSSID $2 freq $3 dBm $4 SSID [$5 DS channel] [$6 HT primary channel]
+    printf 'BSS %s (on wlan0)\n\tfreq: %s\n\tsignal: %s.00 dBm\n\tlast seen: 10 ms ago\n\tSSID: %s\n' "$1" "$2" "$3" "$4"
+    [ -z "${5:-}" ] || printf '\tDS Parameter set: channel %s\n' "$5"
+    [ -z "${6:-}" ] || printf '\tHT operation:\n\t\t * primary channel: %s\n\t\t * secondary channel offset: no secondary\n' "$6"
+    printf '\tVendor specific: OUI 00:50:f2, data: 02 01 01 84 00 \n'
+}
+# Nine neighbours around 1-13: four on 6 (one heard on 2432, one whose SSID
+# looks like an HT line), 1 by its DS element, 11 by its HT element only, 3 by
+# frequency only, 9 and 13. Score in dB (1/6/11): -56/-48/-67; 1 and 11 are
+# both 6 dB or more below 6, 11 lowest.
+got=$(scan_summary < "$here/tests/iw-scan.txt")
+check 'n=9 aps=1,0,1,0,0,4,0,0,1,0,1,0,1 top=-62,-,-55,-,-,-48,-,-,-66,-,-75,-,-85 score=-56/-48/-67 would=11' 'scan, the fixture'
+case $got in *FIXTURE*|*0a:1b*|*freq:*|*primary*|*00:50*) echo "FAIL identifying text in $got"; exit 1;; esac
+# Less than 6 dB better on 1 (4) and 11 (3): 6 stays.
+got=$({ bss 02:00:00:00:00:01 2437 -60 'six'; bss 02:00:00:00:00:02 2412 -64 one 1; bss 02:00:00:00:00:03 2462 -63 eleven 11 11; } | scan_summary)
+check 'n=3 aps=1,0,0,0,0,1,0,0,0,0,1,0,0 top=-64,-,-,-,-,-60,-,-,-,-,-63,-,- score=-64/-60/-63 would=6' 'scan, 6 kept'
+# 7 dB better on 1: 1.
+got=$({ bss 02:00:00:00:00:01 2437 -60 'six'; bss 02:00:00:00:00:02 2412 -67 one 1; bss 02:00:00:00:00:03 2462 -63 eleven 11 11; } | scan_summary)
+check 'n=3 aps=1,0,0,0,0,1,0,0,0,0,1,0,0 top=-67,-,-,-,-,-60,-,-,-,-,-63,-,- score=-67/-60/-63 would=1' 'scan, 1 clearly emptier'
+# Nobody within four channels of 1: empty beats any signal.
+got=$({ bss 02:00:00:00:00:01 2437 -70 'six' 6; bss 02:00:00:00:00:03 2462 -80 eleven 11; } | scan_summary)
+check 'n=2 aps=0,0,0,0,0,1,0,0,0,0,1,0,0 top=-,-,-,-,-,-70,-,-,-,-,-80,-,- score=-/-70/-80 would=1' 'scan, 1 empty'
+# Only outside 1-13 (5 GHz, 14): counted, no channel, 6 stays.
+got=$({ bss 02:00:00:00:00:01 5180 -50 five; bss 02:00:00:00:00:02 2484 -60 fourteen; } | scan_summary)
+check 'n=2 aps=0,0,0,0,0,0,0,0,0,0,0,0,0 top=-,-,-,-,-,-,-,-,-,-,-,-,- score=-/-/- would=6' 'scan, nothing in 1-13'
+# The channel is the HT primary, else DS, else the frequency: a beacon heard
+# on 2412 from an AP on 6; one on 2437 whose HT says 4; one known by frequency only (7).
+got=$({ bss 02:00:00:00:00:01 2412 -50 a 6; bss 02:00:00:00:00:02 2437 -60 b 5 4; bss 02:00:00:00:00:03 2442 -70 c; } | scan_summary)
+check 'n=3 aps=0,0,0,1,0,1,1,0,0,0,0,0,0 top=-,-,-,-60,-,-50,-70,-,-,-,-,-,- score=-64/-50/-77 would=11' 'scan, channel source'
+got=$(printf '' | scan_summary); check empty 'scan, no output'
+got=$(printf 'scan aborted!\n' | scan_summary); check aborted 'scan, aborted'
+# Regulatory: the stock world table; Korea's (12 and 13 usable); 12 disabled; failures.
+reg00=$(printf 'country 00:\n\t(2402 - 2472 @ 40), (6, 20)\n\t(2457 - 2482 @ 20), (6, 20), PASSIVE-SCAN, NO-IBSS\n')
+phy() { # $1 channel 12's text, $2 channel 13's
+    printf 'Wiphy phy0\n\tBand 1:\n\t\tFrequencies:\n\t\t\t* 2462 MHz [11] (20.0 dBm)\n\t\t\t* 2467 MHz [12] %s\n\t\t\t* 2472 MHz [13] %s\n' "$1" "$2"
+}
+got=$(printf '%s\n@phy\n%s\n' "$reg00" "$(phy '(20.0 dBm) (passive scanning, no IBSS)' '(20.0 dBm) (passive scanning, no IBSS)')" | reg_summary)
+check 'alpha2=00 ch12=passive+noibss ch13=passive+noibss' 'reg, world'
+got=$(printf 'country KR:\n\t(2402 - 2482 @ 40), (N/A, 20)\n@phy\n%s\n' "$(phy '(20.0 dBm)' '(20.0 dBm) (radar detection)')" | reg_summary)
+check 'alpha2=KR ch12=on ch13=radar' 'reg, Korea'
+got=$(printf '@reg n/a\n@phy\n%s\n' "$(phy '(disabled)' '(20.0 dBm) (no IBSS)')" | reg_summary)
+check 'alpha2=n/a ch12=disabled ch13=noibss' 'reg, reg get failed'
+got=$(printf '%s\n@phy\n@phy n/a\n' "$reg00" | reg_summary)
+check 'alpha2=00 ch12=n/a ch13=n/a' 'reg, phy failed'
+got=$(printf 'country 0:\n@phy\nWiphy phy0\n' | reg_summary)
+check 'alpha2=- ch12=- ch13=-' 'reg, nothing recognised'
+echo "PASS ap.sh scan_summary and reg_summary on stock iw text"
+# No whole-system sync in ap.sh: the try mark is flushed alone (dd conv=fsync;
+# BusyBox 1.19.2 dd fsyncs once it has written, so the mark carries one byte).
+if grep -nE '(^|[;&|{(]|then|do|else)[[:space:]]*sync([[:space:];)]|$)' "$here/ap.sh"; then
+    echo "FAIL ap.sh calls sync"; exit 1
+fi
+grep -q 'conv=fsync' "$here/ap.sh" || { echo "FAIL ap.sh does not flush the try mark"; exit 1; }
+echo "PASS ap.sh flushes only its own mark"

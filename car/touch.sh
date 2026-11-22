@@ -1319,6 +1319,11 @@ waa_read() {
                 elif [ "$W_STATE" = waa_bt_fail ] || [ "$W_STATE" = waa_disabled ]; then WR=latch
                 elif [ "$W_STATE" = state_missing ]; then WR=reinstall
                 elif [ "$W_IMU" = on ]; then WR=imu
+                # this start was refused (guard waa_select) for a reason no restart changes: its
+                # own words, never "it starts with the next start" (adv14 D06); the other refusal
+                # words are one start's (turned on in it, a write that failed) or read above
+                elif [ "$WN" = on ] && [ "$WT" = refused ]; then
+                    case "${W_THIS#no:}" in wcp) WR=wcp;; on_invalid) WR=on_invalid;; imu_not_off) WR=bt_files;; esac
                 fi
             fi
             if [ "$WN" = on ]; then WS=on
@@ -1421,6 +1426,11 @@ waa_reason_text() {
         *:files) printf '%s' 'car files changed.\nUse MORE, TOOLS, REINSTALL.';;
         *:not_installed) printf '%s' 'AA DR is not installed.\nUse INSTALL first.';;
         *:no_payload) printf '%s' 'this USB stick has no\nwireless parts.';;
+        # the CMU's board starts sm_WCP.conf (stock autostart, board type 2): every start
+        *:wcp) printf '%s' 'this CMU model is not\nsupported (wireless CarPlay unit).';;
+        *:on_invalid) printf '%s' 'its setting is damaged.\nPress TURN OFF, then TURN ON.';;
+        # the phone motion parts did not pass their file check (guard bt_decide: not off)
+        *:bt_files) printf '%s' 'a Bluetooth file check\nfailed. Use MORE, TOOLS, REINSTALL.';;
         *) printf '%s' 'it is not prepared.\nUse MORE, TOOLS, REINSTALL.';;
     esac
 }
@@ -1524,7 +1534,7 @@ waa_turn_off() {
         note_ro
         waa_ask "$w_text" LATER RESTART
         [ "$answer" = 1 ] || return 0
-        do_restart; return 1
+        do_restart; [ "$RESTARTED" = 0 ] || return 1; return 0
     fi
     waa_withdraw
     case "$W_RES" in canceled|off) ;; *) log_line 'wireless: turning off is unclear';; esac
@@ -1574,7 +1584,7 @@ waa_turn_on() {
     [ "$answer" = 1 ] || return 0
     # checked again at the press: only a car that still reads "on" restarts
     waa_read "$W_FW"
-    if [ "$WN" = on ] && [ "$WS" != unknown ]; then do_restart; return 1; fi
+    if [ "$WN" = on ] && [ "$WS" != unknown ]; then do_restart; [ "$RESTARTED" = 0 ] || return 1; return 0; fi
     log_line "wireless: at RESTART the car reads $WS; no restart"
     note "$WAA_UNSURE\nNothing was restarted."
     return 0
@@ -1584,7 +1594,8 @@ waa_turn_on() {
 waa_restart() {
     w_shown=$W_TEXT
     waa_read "$W_FW"; waa_status_text
-    if [ "$W_TEXT" = "$w_shown" ]; then do_restart; return 1; fi
+    # 1 only when the restart was issued (do_restart said why not otherwise: adv14 D06)
+    if [ "$W_TEXT" = "$w_shown" ]; then do_restart; [ "$RESTARTED" = 0 ] || return 1; return 0; fi
     log_line "wireless: at RESTART the car reads $WS $WT $WN; no restart"
     note 'The car changed meanwhile, so\nnothing was restarted.'
     return 0

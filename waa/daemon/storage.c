@@ -327,6 +327,57 @@ void note_receipt(const char *fmt, ...)
     va_end(ap);
 }
 
+/* A mode file of the installer directory (stream-mode, video-window: absent means stock): its first line as
+   the shim and the preload read it, and with misses the number of its misses= line (0 when none); -1 when
+   absent or unusable (not a regular file of ours, group- or world-writable, an empty or long first line). */
+int mode_read(const char *path, char mode[8], unsigned *misses)
+{
+    char buf[128];
+    struct stat st;
+    int fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0)
+        return -1;
+    ssize_t n = !fstat(fd, &st) && S_ISREG(st.st_mode) && st.st_uid == geteuid() && !(st.st_mode & 022)
+                ? read(fd, buf, sizeof buf - 1) : -1;
+    close(fd);
+    if (n <= 0)
+        return -1;
+    buf[n] = 0;
+    size_t k = strcspn(buf, "\n");
+    if (k == 0 || k >= 8)
+        return -1;
+    memcpy(mode, buf, k);
+    mode[k] = 0;
+    if (misses) {
+        const char *m = strstr(buf + k, "\nmisses=");
+        char *end;
+        long long v = m ? strtoll(m + 8, &end, 10) : 0;
+        *misses = m && end != m + 8 && (!*end || *end == '\n' || *end == ' ') && v > 0 && v < 100 ? (unsigned)v : 0;
+    }
+    return 0;
+}
+/* Replaces a mode file (never creates the directory): "stock" with its why= line, another mode with a
+   misses= line when misses is not 0. 0, or -1 with the file unchanged. */
+int mode_write(const char *path, const char *mode, unsigned misses, const char *why)
+{
+    char tmp[256], text[96];
+    if (snprintf(tmp, sizeof tmp, "%s.new", path) >= (int)sizeof tmp)
+        return -1;
+    int n = !strcmp(mode, "stock") ? snprintf(text, sizeof text, "stock\nwhy=%s\n", why)
+          : misses ? snprintf(text, sizeof text, "%s\nmisses=%u\n", mode, misses) : snprintf(text, sizeof text, "%s\n", mode);
+    unlink(tmp);
+    int fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (fd < 0)
+        return -1;
+    int ok = write(fd, text, (size_t)n) == n && !fsync(fd);
+    close(fd);
+    if (!ok || rename(tmp, path)) {
+        unlink(tmp);
+        return -1;
+    }
+    return 0;
+}
+
 int atomic_file(const char *name, const char *data)
 {
     int fd = open(".new", O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, 0600);

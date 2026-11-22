@@ -43,6 +43,9 @@ int read_text(const char *path, char *buf, size_t cap);
 void reclaim_exported_log(void);
 int storage_open(struct record *r);
 int atomic_file(const char *name, const char *data);
+/* The installer directory's mode files (stream-mode, video-window): storage.c */
+int mode_read(const char *path, char mode[8], unsigned *misses);
+int mode_write(const char *path, const char *mode, unsigned misses, const char *why);
 int mark_disabled(const struct record *r, const char *reason);
 void remember_decision(const char *line, const char *message);
 int snapshot_start(const char *boot);

@@ -149,40 +149,6 @@ static const char *mode_path(void)
 {
     return setting("WAA_STREAM_MODE", "/data_persist/mx5-aa-dr/waa/stream-mode");
 }
-/* stream-mode as the shim reads it (first line) plus our misses= line; -1 when absent or unusable */
-static int read_mode(char mode[8], unsigned *misses)
-{
-    char buf[128];
-    struct stat st;
-    int fd = open(mode_path(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
-    if (fd < 0) return -1;
-    ssize_t n = !fstat(fd, &st) && S_ISREG(st.st_mode) && st.st_uid == geteuid() && !(st.st_mode & 022)
-                ? read(fd, buf, sizeof buf - 1) : -1;
-    close(fd);
-    if (n <= 0) return -1;
-    buf[n] = 0;
-    size_t k = strcspn(buf, "\n");
-    if (k == 0 || k >= 8) return -1;
-    memcpy(mode, buf, k);
-    mode[k] = 0;
-    long long m = 0;
-    *misses = !field(buf + k, "misses", &m) && m > 0 && m < 100 ? (unsigned)m : 0;
-    return 0;
-}
-static int write_mode(const char *mode, unsigned misses, const char *why)
-{
-    char tmp[256], text[96];
-    if (snprintf(tmp, sizeof tmp, "%s.new", mode_path()) >= (int)sizeof tmp) return -1;
-    int n = !strcmp(mode, "stock") ? snprintf(text, sizeof text, "stock\nwhy=%s\n", why)
-          : misses ? snprintf(text, sizeof text, "%s\nmisses=%u\n", mode, misses) : snprintf(text, sizeof text, "%s\n", mode);
-    unlink(tmp);
-    int fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
-    if (fd < 0) return -1;
-    int ok = write(fd, text, (size_t)n) == n && !fsync(fd);
-    close(fd);
-    if (!ok || rename(tmp, mode_path())) { unlink(tmp); return -1; }
-    return 0;
-}
 static char g_words[4][12]; /* armed offer first asc of the latest state ("-" when absent) */
 static void counters(long long v[NKEYS], long long *start_ms, long long *playing_ms, long long *gap_max,
                      long long *gap_at, long long *unit_ms, long long *wait_run)
@@ -235,7 +201,7 @@ static int gather(struct stream_in *in_, long long v[NKEYS], int accepted, int c
         word(shim, "xml", in.xml, sizeof in.xml);
         word(shim, "stream", in.mode, sizeof in.mode);
     }
-    int have = !read_mode(in.file_mode, &in.misses);
+    int have = !mode_read(mode_path(), in.file_mode, &in.misses);
     if (!have) snprintf(in.file_mode, sizeof in.file_mode, "-");
     counters(v, &in.start_ms, &in.playing_ms, &in.gap_max, &in.gap_at, &in.unit_ms, &in.wait_run);
     if (v[0] != base[0]) memset(base, 0, sizeof base); /* aap_service restarted: its counts restarted */
@@ -273,7 +239,7 @@ void stream_session_check(void)
     if (g_lowered || g_check_failed || !gather(&in, v, 1, 1)) return;
     const char *bad = broken(&in);
     if (!bad) return;
-    if (write_mode("stock", 0, bad)) {
+    if (mode_write(mode_path(), "stock", 0, bad)) {
         g_check_failed = 1;
         note("stream_lowered why=%s write=failed", bad);
         return;
@@ -298,7 +264,7 @@ void stream_session_end(int accepted, int connected)
     memcpy(base, v, sizeof base);
     if (in.start_ms) base_start = in.start_ms;
     int changed = have && (strcmp(out.next, in.file_mode) || out.misses != in.misses);
-    int wrote = changed && !write_mode(out.next, out.misses, out.why);
+    int wrote = changed && !mode_write(mode_path(), out.next, out.misses, out.why);
     char at[24] = "-";
     if (in.gap_at) snprintf(at, sizeof at, "%lld", in.gap_at);
     note("stream mode=%s xml=%s media=%s aac_frames=%lld aac_err=%lld aac_starts=%lld playing=%d next=%s why=%s "

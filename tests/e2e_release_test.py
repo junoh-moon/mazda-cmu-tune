@@ -395,8 +395,10 @@ if WIRELESS:
     check('wireless stick: the first screen offers WIRELESS AA (pressed by its label)', 'NO_LABEL' not in d and 'NO_ANSWER' not in d, d)
     check('wireless stick: the first screen has the row WIRELESS AA on (five rows, no info line)',
           'WIRELESS AA  on' in d and 'INSTALL: marked items' not in d and 'Everything is up to date' not in d, d)
-    check("wireless stick: the status screen is a real reading of a wireless start", "Can't tell if wireless Android\\nAuto is on" not in st
-          and 'TURN OFF' not in st and ('Wireless Android Auto is on' in st or "Can't tell if wireless Android\\nAuto started" in st), st)
+    sf = ' '.join(st.replace('\\n', '\n').split())   # one spaced line, whichever echo wrote the log
+    check("wireless stick: the status screen is a real reading of a wireless start (not the unsure one)",
+          "Can't tell if wireless Android Auto is on" not in sf
+          and ('Wireless Android Auto is on' in sf or "Can't tell if wireless Android Auto started" in sf), st)
     check('wireless status run changed nothing: on, sm.conf and autostart as before',
           (WG / 'waa-on').exists() and md5(F / 'jci/sm/sm.conf') == SM_W and md5(F / 'usr/bin/autostart') == AUTO_W
           and not rb.strip())

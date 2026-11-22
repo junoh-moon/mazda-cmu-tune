@@ -102,6 +102,7 @@
 #define MEDIA 0xa03u     /* the media stream id (the player's configuration word 4) */
 #define SLOT 0xe774u     /* the stock library's activation record of stream 0xa03 (resolve) */
 #define ACTIVATED 0x69   /* a player's byte set by AudioActive, cleared by gst_media_audio_player_stop */
+#define NOT_PLAYING_MS 5000 /* audio of a Start not PLAYING by then: the daemon's aac-not-playing (waa/daemon/stream.c) */
 
 static pthread_mutex_t g_mx = PTHREAD_MUTEX_INITIALIZER;
 static struct {
@@ -352,7 +353,7 @@ EXPORT int gst_media_audio_player_play(void *p, int hi, int a, int b)
     if (aac) { /* the phone starts an AAC stream (set before the play: PLAYING may follow it at once) */
         long long now = mono_ms();
         /* the previous Start's audio never reached PLAYING within 5 s: kept, a quiet Start would erase it */
-        if (C.unit_ms && C.playing_ms < C.start_ms && now - C.unit_ms >= 5000) C.unplayed++;
+        if (C.unit_ms && C.playing_ms < C.start_ms && now - C.unit_ms >= NOT_PLAYING_MS) C.unplayed++;
         g_p[k].dflt = 0;
         C.start_ms = now;
         C.unit_ms = 0;

@@ -212,7 +212,7 @@ static void write_snap(void)
     struct gap w[WORST];
     /* each piece stops the line when the buffer is full: nothing is written then (a cut line would mislead the
      * daemon, which reads up to 4095 bytes). Every field is a count or a CLOCK_MONOTONIC time: ten long gaps make
-     * about 1.4 KB (host_video.c); only the types' extremes (4509 bytes: 20-digit times, 10-digit per-second
+     * about 1.2 KB (host_video.c); only the types' extremes (4509 bytes: 20-digit times, 10-digit per-second
      * counts) would not fit. */
 #define ADD(x) do { at += (x); if (at >= (int)sizeof b - 1) return; } while (0)
     int at = 0;
@@ -307,8 +307,8 @@ static void start_publisher(void) /* once, at a hook's first request (after any 
     pthread_sigmask(SIG_SETMASK, &all, &old); /* inherited by the new thread */
     /* SCHED_OTHER, not the scheduling of the thread that asks first (aap_service gives some of its threads real-time
      * priorities: a formatting thread must never run at one); the inherited one only if the explicit one is refused */
-    int x = !pthread_attr_setinheritsched(&a, PTHREAD_EXPLICIT_SCHED) && !pthread_attr_setschedpolicy(&a, SCHED_OTHER) &&
-            !pthread_attr_setschedparam(&a, &sp);
+    int x = !pthread_attr_setinheritsched(&a, PTHREAD_EXPLICIT_SCHED) &&
+            !pthread_attr_setschedpolicy(&a, SCHED_OTHER) && !pthread_attr_setschedparam(&a, &sp);
     q_running = x && !pthread_create(&t, &a, publisher, 0);
     if (!q_running && !pthread_attr_setinheritsched(&a, PTHREAD_INHERIT_SCHED))
         q_running = !pthread_create(&t, &a, publisher, 0);
@@ -330,7 +330,7 @@ static void publish_ask(int edge)
         return;
     }
     if (!edge) return;
-    while (!pthread_mutex_trylock(&p_mx)) { /* the writer turns cancellation off (Fable F5): p_mx is never left locked */
+    while (!pthread_mutex_trylock(&p_mx)) { /* the writer turns cancellation off (F5): p_mx is never left locked */
         publish_due();
         pthread_mutex_unlock(&p_mx);
         pthread_mutex_lock(&v_mx);

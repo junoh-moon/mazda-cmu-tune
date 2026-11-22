@@ -102,7 +102,7 @@
 #define MEDIA 0xa03u     /* the media stream id (the player's configuration word 4) */
 #define SLOT 0xe774u     /* the stock library's activation record of stream 0xa03 (resolve) */
 #define ACTIVATED 0x69   /* a player's byte set by AudioActive, cleared by gst_media_audio_player_stop */
-#define NOT_PLAYING_MS 5000 /* audio of a Start not PLAYING by then: the daemon's aac-not-playing (waa/daemon/stream.c) */
+#define NOT_PLAYING_MS 5000 /* a Start's audio not PLAYING by then: the daemon's aac-not-playing (daemon/stream.c) */
 
 static pthread_mutex_t g_mx = PTHREAD_MUTEX_INITIALIZER;
 static struct {

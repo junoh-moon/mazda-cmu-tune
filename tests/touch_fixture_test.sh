@@ -549,6 +549,40 @@ check 'quick left press (error-like): not a first-boot confirmation' '[ -f "$PRB
 check 'left press held 2 s: first boot confirmed' '[ ! -f "$PRB" ]'
 echo 1 > "$PRB"; touch_run 0 1; rm -rf "$U"/logs-* "$U"/mx5dr-logs-*   # middle = SAVE LOGS
 check 'middle press (SAVE LOGS in More): first boot confirmed' '[ ! -f "$PRB" ]'
+# D01 (adv14 review): a dialog that dies at once with the safe-left code, then a slow append to the
+# USB log (2.1 s in the review's run of the car's ash): the time after the dialog returned is not
+# time on screen. The real dialog functions of touch.sh; a log sink that moves the clock 3 s per
+# screen row; a recorder in place of the menu (menu 7 removes the probation mark).
+D1=$F/d01; rm -rf "$D1"; mkdir -p "$D1/proc" "$D1/base"
+tfn() { awk -v n="$1() {" 'index($0, n) == 1 { p = 1; print; if ($0 !~ /\{ *(#.*)?$/) exit; next } p { print; if ($0 == "}") exit }' "$U/cmutune/touch.sh"; }
+d01() {   # $1 = seconds the dialog stays up, $2 = asker; prints the log row, "confirmed=" and the menu calls
+    echo "100.00 1.00" > "$D1/proc/uptime"; : > "$D1/base/probation"; rm -f "$D1/menu.calls" "$D1/log"
+    printf '#!/bin/sh\nread -r u x < "%s/proc/uptime"; u=${u%%%%.*}; echo "$((u + %s)).00 1.00" > "%s/proc/uptime"\nexit 0\n' "$D1" "$1" "$D1" > "$D1/dlg"
+    chmod +x "$D1/dlg"
+    { printf 'ROOT=%s; BASE=%s/base; DIALOG=%s/dlg; TITLE=t; NO_DIALOG=0; ST_KEEP=no; confirmed=no; answer=0\n' "$D1" "$D1" "$D1"
+      echo 'log_line() { case "$1" in screen:*) read -r u x < "$ROOT/proc/uptime"; u=${u%%.*}; echo "$((u + 3)).00 1.00" > "$ROOT/proc/uptime";; esac; printf "%s\n" "$1" >> "$ROOT/log"; }'
+      # $3 = slow: closing the screen before it takes 3 s too (killall on a busy CMU)
+      if [ -n "${3:-}" ]; then echo 'dismiss() { read -r u x < "$ROOT/proc/uptime"; u=${u%%.*}; echo "$((u + 3)).00 1.00" > "$ROOT/proc/uptime"; }'
+      else echo 'dismiss() { :; }'; fi
+      echo 'run_menu() { echo "menu $*" >> "$ROOT/menu.calls"; }'
+      for f in uptime_s no_screen ask_two ask_three waa_ask screen_row screen_ok; do tfn "$f"; done
+      case "$2" in
+          two) echo 'ask_two "Body" LEFT RIGHT || :';;
+          three) echo 'ask_three "Body" LEFT MID RIGHT || :';;
+          waa) echo 'waa_ask "Body" BACK REFRESH "TURN OFF"';;
+      esac
+      echo 'cat "$ROOT/log"; echo "confirmed=$confirmed"; cat "$ROOT/menu.calls" 2>/dev/null; :'
+    } > "$D1/t.sh"
+    $SHELL_BIN "$D1/t.sh" 2>&1
+}
+for k in two three waa; do
+    checkv "a dialog that returns at once, then a slow log write ($k): not a first-boot confirmation" \
+        'o=$(d01 0 "$k"); echo "$o" | grep -q "^confirmed=no$" && ! echo "$o" | grep -q "^menu 7" && echo "$o" | grep -q "shown=100 answered=100 button="' 'd01 0 "$k"'
+    checkv "a dialog that returns at once after a slow close of the screen before ($k): not a confirmation" \
+        'o=$(d01 0 "$k" slow); echo "$o" | grep -q "^confirmed=no$" && ! echo "$o" | grep -q "^menu 7"' 'd01 0 "$k" slow'
+done
+checkv 'a dialog answered after 2 s, then a slow log write: first boot confirmed' \
+    'o=$(d01 2 two); echo "$o" | grep -q "^confirmed=yes$" && echo "$o" | grep -q "^menu 7$" && echo "$o" | grep -q "shown=100 answered=102 button=LEFT"' 'd01 2 two'
 reset
 # read-only not restored and no restart follows: told at the end (helper wording, then real mount state)
 printf '#!/bin/sh\n[ "$2" != remount,ro ]\n' > "$F/fakemount"; chmod +x "$F/fakemount"

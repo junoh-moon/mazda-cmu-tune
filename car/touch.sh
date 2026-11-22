@@ -55,6 +55,7 @@ ask_two() {   # left returns 0 (safe), right returns 1
     ST_KEEP=no; ! no_screen "$1" || return 0
     dismiss; answer=0; shown=$(uptime_s)
     "$DIALOG" --confirm --title="$TITLE" --text="$1" --ok-label="$2" --cancel-label="$3" >/dev/null 2>&1 || answer=$?
+    answered=$(uptime_s)
     screen_row "$1" "$2" "$3"
     screen_ok
     return "$answer"
@@ -64,16 +65,20 @@ ask_three() { # 0 / 1 / 2 left to right; only navigates or leads to a two-button
     dismiss; answer=0; shown=$(uptime_s)
     "$DIALOG" --3-button-dialog --title="$TITLE" --text="$1" --ok-label="$2" --cancel-label="$3" \
         --button3-label="$4" >/dev/null 2>&1 || answer=$?
+    answered=$(uptime_s)
     screen_row "$1" "$2" "$3" "$4"
     screen_ok
     return "$answer"
 }
 # One touch-log row per dialog (the presses were inferred from times before): its first text line,
 # the uptime it was shown and answered, the button pressed (none(<code>) without a usable answer).
+# shown and answered are read right before the dialog and right after it returned, once: the row
+# and screen_ok use the same two values (a slow append to the USB log in between is not time on
+# screen: adv14 D01).
 screen_row() {
     sr_l=${1%%\\n*}; sr_b="none($answer)"
     case "$answer" in 0) sr_b=$2;; 1) sr_b=${3:-$sr_b};; 2) sr_b=${4:-$sr_b};; esac
-    log_line "screen: $sr_l | shown=$shown answered=$(uptime_s) button=$sr_b"
+    log_line "screen: $sr_l | shown=$shown answered=$answered button=$sr_b"
 }
 note() { ask_two "$1" CLOSE OK || :; }   # either button just closes
 
@@ -85,7 +90,7 @@ screen_ok() {
     [ "$confirmed" = no ] || return 0
     case "$answer" in
         1|2) ;;
-        0) [ $(( $(uptime_s) - ${shown:-0} )) -ge 2 ] || return 0;;
+        0) [ $(( ${answered:-0} - ${shown:-0} )) -ge 2 ] || return 0;;
         *) return 0;;
     esac
     confirmed=yes
@@ -1336,7 +1341,7 @@ waa_read() {
 # only after a usable answer. Every button keeps its place (LEFT back, MIDDLE REFRESH, RIGHT the
 # action); the owner chose fixed places over alternating ones (installer/SCREENS_V4.md).
 waa_ask() {
-    ST_KEEP=no; shown=$(uptime_s); dismiss; answer=0
+    ST_KEEP=no; dismiss; answer=0; shown=$(uptime_s)
     if [ -n "${4:-}" ]; then
         "$DIALOG" --3-button-dialog --title="$TITLE" --text="$1" --ok-label="$2" --cancel-label="$3" \
             --button3-label="$4" >/dev/null 2>&1 || answer=$?
@@ -1345,6 +1350,7 @@ waa_ask() {
         "$DIALOG" --confirm --title="$TITLE" --text="$1" --ok-label="$2" --cancel-label="$3" >/dev/null 2>&1 || answer=$?
         case "$answer" in 0|1) ;; *) answer=9;; esac
     fi
+    answered=$(uptime_s)
     screen_row "$1" "$2" "$3" "${4:-}"
     [ "$answer" = 9 ] && log_line "wireless: dialog gave no usable answer" || screen_ok
 }

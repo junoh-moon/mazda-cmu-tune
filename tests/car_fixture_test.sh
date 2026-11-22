@@ -344,7 +344,11 @@ cp "$VERSION_INI" "$F/jci/version.ini"
 # profiler run (no waiting in the fixture); boot records of earlier boots are gzipped
 L=$F/data_persist/cmu-tune/logs
 echo 10 > "$F/data_persist/cmu-tune/bootcount"
-head -c 150000 /dev/urandom | base64 > "$L/boot-0003-aaaa0003.txt"   # does not compress much
+# does not compress much (about 460 KB gzipped): bigger than the over-budget check's budget below,
+# which counts three of this boot's records, and these hold the host's ps and top (86 KB under
+# host BusyBox, whose ps lists every host process: with 150000 bytes the whole set was under that
+# budget and nothing was deleted); below the profiler's default 1.5 MB budget of the first run
+head -c 450000 /dev/urandom | base64 > "$L/boot-0003-aaaa0003.txt"
 for n in 5 10; do i=0; while [ "$i" -lt 200 ]; do echo "boot $n line $i"; i=$((i + 1)); done > "$L/boot-00$(printf '%02d' $n)-aaaa00$(printf '%02d' $n).txt"; done
 mkdir -p "$F/orig-boots"; cp "$L"/boot-*.txt "$F/orig-boots/"
 CMUTUNE_POLL_END=0 CMUTUNE_SNAP_AT=0 "$SHELL_BIN" "$F/data_persist/cmu-tune/profiler.sh"

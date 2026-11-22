@@ -412,7 +412,21 @@ if logs:
     check('SAVE LOGS: AA DR archive matches its .sha256', ok)
 boot(enable=False)
 
-r, d, rb = run_touch('@MORE', '@TOOLS', '@REINSTALL', 1, label=f'v{NEW}-reinstall')
+# On a wireless stick the car now runs a wireless start (TURN ON above), and touch.sh holds a step
+# that can restart while it cannot read the guard ("Can't tell if wireless Android Auto is on").
+# On the car the installed guard answers; here it cannot run (see the wireless block), so this
+# run reads it through the same wrapper around the testing build, and the bytes go back after.
+if (USB / 'waa_arm.sh').exists():
+    g = WG / 'mx5dr-guard'; keep = g.read_bytes(); mode = g.stat().st_mode
+    g.unlink(); g.write_text(f'#!/bin/sh\nexec {GUARD} "$@"\n'); g.chmod(0o755)
+    try:
+        r, d, rb = run_touch('@MORE', '@TOOLS', '@REINSTALL', 1, label=f'v{NEW}-reinstall')
+    finally:
+        if g.exists() and g.read_text(errors='replace').startswith('#!/bin/sh\nexec '):
+            g.unlink(); g.write_bytes(keep); os.chmod(g, mode)   # REINSTALL may have installed its own
+else:
+    r, d, rb = run_touch('@MORE', '@TOOLS', '@REINSTALL', 1, label=f'v{NEW}-reinstall')
+check("REINSTALL: not held for an unreadable guard", "Can't tell" not in d, d)
 check('REINSTALL: no failure screen', 'Stopped at' not in d and 'Cannot install' not in d, d)
 check('REINSTALL: one SafeReboot request', rb.count('SafeReboot') == 1, rb)
 boot(enable=False)

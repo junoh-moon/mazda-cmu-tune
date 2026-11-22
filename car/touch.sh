@@ -996,20 +996,25 @@ do_save_all() {
     # saved as it is, labelled partial (below).
     if boot_log_pending; then
         printf '' > "$ROOT/tmp/cmutune-snap-now" 2>/dev/null   # (": >" failing would end this shell)
-        show_progress 'Saving logs...'
-        n=0; while boot_log_pending && [ "$n" -lt "${CMUTUNE_SNAP_WAIT:-30}" ]; do sleep 2; n=$((n + 1)); done
-        if boot_log_pending && [ "$(uptime_s)" -lt 400 ]; then
-            left=$((185 - $(uptime_s))); [ "$left" -ge 10 ] || left=10
-            show_progress "Saving logs...\n\nAbout $left s."
-            while boot_log_pending && [ "$(uptime_s)" -lt 400 ] && [ "$n" -lt 200 ]; do sleep 2; n=$((n + 1)); done
-        fi
+        # the window says what is waited for and the most it can still take (the deadline of this
+        # loop, 2 s past it at most), renewed every 10 s (adv14c E5)
+        sw=${CMUTUNE_SNAP_WAIT:-30}; n=0
+        while boot_log_pending; do
+            u=$(uptime_s)
+            [ "$n" -lt "$sw" ] || { [ "$u" -lt 400 ] && [ "$n" -lt 200 ]; } || break
+            if [ $((n % 5)) = 0 ]; then
+                left=$((402 - u)); [ "$left" -ge $((2 * (sw - n))) ] || left=$((2 * (sw - n)))
+                show_progress "Saving logs...\n\nWaiting for this start's log.\nUp to $left s."
+            fi
+            sleep 2; n=$((n + 1))
+        done
         if boot_logged; then log_line "save: this boot's profiler record came after about $((n * 2)) s"
         else log_line "save: this boot's profiler record did not come in $((n * 2)) s; it is in the next save"; fi
     fi
-    # an incomplete wireless save goes back to the first screen (WAA_HELD), where SAVE LOGS is one
-    # press away again: the stick stays in
     # a record of this start is expected when its profiler runs or has published it
     rec_exp=no; { ls "$ROOT"/tmp/cmutune-profile.* || boot_logged; } >/dev/null 2>&1 && rec_exp=yes
+    # an incomplete wireless save goes back to the first screen (WAA_HELD), where SAVE LOGS is one
+    # press away again: the stick stays in
     dir=$(logs_dir) || { note 'Saving logs did not finish:\nthe USB is not writable.'; [ "$WAA_EV" = no ] || WAA_HELD=yes; return 0; }
     ct=failed; dr=skipped; dr_ran=0
     show_progress 'Saving logs...\n\nCMU TUNE  saving\nAA DR     waiting'

@@ -355,6 +355,41 @@ checkv 'save: this start record published while menu 5 copied: copied after it, 
 checkv 'save: a partial copy that cannot be made: not saved, never "partial"' \
     'o=$(d02 partfail); echo "$o" | grep -q "CMU TUNE  failed" && ! echo "$o" | grep -q "partial" && ! echo "$o" | grep -q "not found"' 'd02 partfail'
 chmod 644 "$D2/tmp/cmutune-profile.4242" 2>/dev/null; rm -rf "$D2"
+# 3e. the wait for this start's record says what it waits for and for how long at most (adv14c E5,
+# hy4 E1): an earlier profiler (the start right after an update) ignores the request and publishes
+# about 180-220 s after power-on, so the wait may last until 400 s. Every window shown during the
+# wait names it, and its "Up to N s." is never less than what is still waited; each line fits 36.
+# The real functions; sleep moves the clock; the profiler publishes at $2 s (never: 0).
+d05() {   # $1 = uptime at the press, $2 = publication time; prints "<uptime> progress: <text>" and "<uptime> end"
+    rm -rf "$D2"; mkdir -p "$D2/proc/sys/kernel/random" "$D2/base/logs" "$D2/tmp" "$D2/usb"
+    echo "$1.00 1.00" > "$D2/proc/uptime"; echo 0123456789abcdef > "$D2/proc/sys/kernel/random/boot_id"; echo 7 > "$D2/base/bootcount"
+    printf 'schema=1\n' > "$D2/tmp/cmutune-profile.4242"
+    { printf 'ROOT=%s; BASE=%s/base; USB=%s/usb; OUT=%s/out; LOG=%s/log; PUB=%s\n' "$D2" "$D2" "$D2" "$D2" "$D2" "$2"
+      echo 'log_line() { :; }; note() { :; }; waa_latch_word() { :; }; waa_evidence() { return 1; }; mx5dr_installed() { return 1; }; mx5dr_present() { return 1; }'
+      echo 'show_progress() { printf "%s progress: %s\n" "$(uptime_s)" "$1"; }'
+      echo 'sleep() { read -r u x < "$ROOT/proc/uptime"; u=${u%%.*}; u=$((u + $1)); echo "$u.00 1.00" > "$ROOT/proc/uptime"'
+      echo '    if [ "$PUB" != 0 ] && [ "$u" -ge "$PUB" ] && [ -f "$ROOT/tmp/cmutune-profile.4242" ]; then mv "$ROOT/tmp/cmutune-profile.4242" "$BASE/logs/boot-0007-01234567.txt"; fi; }'
+      echo 'logs_dir() { echo "$(uptime_s) end" >&2; return 1; }'   # the wait is over: stop here
+      for f in uptime_s boot_logged boot_log_pending do_save_all; do tfn "$f"; done
+      echo 'do_save_all 2>&1'
+    } > "$D2/t.sh"
+    $SHELL_BIN "$D2/t.sh" 2>&1
+}
+# each window during the wait: names this start's log, gives a bound that covers the rest of the wait
+wait_ok() { awk '/ end$/ {end = $1} / progress: / {t[++n] = $1; x[n] = $0} END {
+        if (end == "" || n == 0) { print "  no wait or no end"; exit 1 }
+        for (i = 1; i <= n; i++) { s = x[i]
+            if (!index(s, "Waiting for this start" "\047" "s log.")) { print "  does not say what: " s; bad = 1; continue }
+            if (!match(s, /Up to [0-9]+ s\./)) { print "  no bound: " s; bad = 1; continue }
+            b = substr(s, RSTART + 6, RLENGTH - 9) + 0
+            if (t[i] + b < end) { print "  bound " b " s at " t[i] " s, the wait ended at " end " s"; bad = 1 } }
+        exit bad }'; }
+for c in '175 0' '20 0' '20 215' '380 0'; do
+    checkv "save, an earlier profiler (press at ${c% *} s, record at ${c#* } s): the window says what it waits for and for how long" \
+        'o=$(d05 $c); printf "%s\n" "$o" | wait_ok && ! printf "%s\n" "$o" | grep -q -e "About" -e "not found" && printf "%s\n" "$o" | sed "s/^[0-9]* progress: //" | awk "{n = split(\$0, l, /\\\\n/); for (i = 1; i <= n; i++) if (length(l[i]) > 36) bad = 1} END {exit bad}"' \
+        'o=$(d05 $c); printf "%s\n" "$o"; printf "%s\n" "$o" | wait_ok'
+done
+rm -rf "$D2"
 
 # 4. AA DR update from the stick (USB newer): trial 1, no TouchTune (already set), our restart
 echo 1.0.6 > "$U/bundle-version"

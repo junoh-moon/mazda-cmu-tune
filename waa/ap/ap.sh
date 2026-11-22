@@ -255,19 +255,33 @@ drain_stations() {
 # About 4 s at most: each later step runs only while its own bound still fits.
 # Any failure leaves one "n/a" row and the teardown exactly as without it.
 chsw_budget=4000
-# The probe at its cap: the budget, plus about 3 s the kernel can hold the request while
-# the driver flushes and sends the firmware command (TI: 0.5 s flush, 2 s command).
-chsw_cap=$((chsw_budget + 3000))
-# The teardown after the probe at its documented worst: drain 6 s (its 4 s wait, one
-# count past it, the deletion), DHCP 3 s, hostapd 8 s, rules, address and link 3 s.
-teardown_ms=20000
+# The probe at its cap: the budget, the car's timeout watcher holding a captured call's
+# output up to 1 s after its last bounded call, and about 3 s the kernel can hold the
+# request while the driver flushes and sends the firmware command (TI: 0.5 s flush, 2 s
+# command): 8 s.
+chsw_cap=$((chsw_budget + 1000 + 3000))
 # "down" waits this long for the supervisor's lock after its stop request (whose time it
-# writes into the stop file). probe cap 7 s + teardown 20 s = 27 s, plus about 1 s for
-# the guard to see the stop and the trap to start: 28 s, 7 s of margin. The daemon
-# bounds "down" at 40 s (waa/daemon/ap.c: this wait, ap.sh's start and its own
-# cleanup); stop_waa.sh gives a lone "down" 45 s, the daemon's stop entry 100 s and
-# the daemon's exit 120 s (tests/teardown.py checks the order).
+# writes into the stop file); the probe runs only while what is left of that wait holds
+# the probe at its cap and the teardown after it (chsw_teardown_ms). The daemon bounds
+# "down" at 40 s (waa/daemon/ap.c: this wait, ap.sh's start and its own cleanup);
+# stop_waa.sh gives a lone "down" 45 s, the daemon's stop entry 100 s and the daemon's
+# exit 120 s (tests/teardown.py checks the order).
 down_wait=35
+# The teardown after the probe, from what this session owns ($1: the stations listed): its
+# waits (the drain's 4 s, DHCP 3 s, hostapd 8 s) plus 300 ms for each bounded utility call
+# still to come (on the car about 60 ms a spawn at boot, two spawns and the command a call,
+# v1.6.1's rows): the drain's count, deauthentication, the count past its wait, the list,
+# one deletion a station and the recount; three calls for each owned firewall rule; the
+# address's inspection, removal and check; the link's restoration, up to 7. With the phone,
+# both rules and the address: 23 calls, about 22 s. Not covered: utilities that hang at
+# their 2 s bound (about 2-3 s each); such a teardown outlasts "down"'s wait with or
+# without the probe (adv14b2 codex A1: about 41 s before the link).
+chsw_teardown_ms() {
+    chsw_calls=$((6 + $1))
+    for rule in tcp dhcp; do [ ! -f "$s/$rule.owned" ] || chsw_calls=$((chsw_calls + 3)); done
+    [ ! -f "$s/address.owned" ] || chsw_calls=$((chsw_calls + 10))
+    chsw_need=$((chsw_cap + 15000 + chsw_calls * 300))
+}
 chsw_now() { chsw_t=$(uptime_ms) && [ -n "$chsw_t" ] || chsw_t=$chsw_end; }
 chsw_left() { chsw_now; [ "$((chsw_end - chsw_t))" -ge "$1" ]; }
 chsw_na() { chsw_now; log "chsw_probe n/a why=$1${2:+ $2} ms=$((chsw_t - chsw_start))"; }
@@ -277,14 +291,17 @@ chsw_freq() {
     printf '%s\n' "$chsw_info" | awk -F= '$1=="freq" && $2 ~ /^[0-9]+$/ {print $2; f=1; exit} END {exit !f}'
 }
 chsw_probe() {
-    chsw_start=$(uptime_ms) && [ -n "$chsw_start" ] || return 0
+    now && chsw_start=$now_ms || return 0
     chsw_end=$((chsw_start + chsw_budget))
-    # What is left of "down"'s wait since the stop request must hold the probe at its cap
-    # and the teardown after it; otherwise "down" (and the daemon after it) gives up mid-stop.
-    chsw_rest=$((stop_at + down_wait * 1000 - chsw_start))
-    [ "$chsw_rest" -ge "$((chsw_cap + teardown_ms))" ] || { chsw_na budget "left_ms=$chsw_rest"; return 0; }
     chsw_sta=$(count_stations)
     case $chsw_sta in 0) return 0;; ''|*[!0-9]*) chsw_na stations; return 0;; esac
+    # What is left of "down"'s wait since the stop request (one deadline, read after the
+    # count) must hold the probe at its cap and the teardown after it; otherwise "down" (and
+    # the daemon after it) gives up mid-stop.
+    chsw_now
+    chsw_rest=$((stop_at + down_wait * 1000 - chsw_t))
+    chsw_teardown_ms "$chsw_sta"
+    [ "$chsw_rest" -ge "$chsw_need" ] || { chsw_na budget "left_ms=$chsw_rest need_ms=$chsw_need"; return 0; }
     # The guard compares hostapd's frequency: it must be gone (the supervisor waits for it at a stop).
     if [ -n "${guard_pid:-}" ] && kill -0 "$guard_pid" 2>/dev/null; then chsw_na guard; return 0; fi
     chsw_sender=${WAA_GUARD:-}

@@ -296,6 +296,28 @@ with tempfile.TemporaryDirectory(prefix="waa-ap-teardown-") as tmp:
     assert not mark.exists()
     unchanged(rows)
 
+    # adv14b2 opus O6, codex A1: the probe's cap is its 4 s budget, the timeout watcher's extra
+    # second after its last bounded call and about 3 s the kernel can hold the request (8 s); the
+    # teardown after it is its waits (the drain's 4 s, DHCP 3 s, hostapd 8 s) plus about 300 ms for
+    # each bounded call still to come, counted from what this session owns (here one phone, both
+    # rules, the address: 23 calls, about 22 s). The old sum (7 s + 20 s = 27 s) left out two calls
+    # and the watcher: a stop the supervisor sees about 6 s late leaves 27-30 s, too little now.
+    reset()
+
+    def late_stop(p):
+        up = float(Path("/proc/uptime").read_text().split()[0])
+        (d / "ap/stop").write_text("%d\n" % (up * 1000 - 6000))
+        wait_worker_exit(p)
+
+    since = calls_since()
+    rows, _ = session(d, owner, [stop, arp], before_down=late_stop)
+    c = probe(rows)
+    assert c.get("why") == "budget" and 27000 <= int(c["left_ms"]) < int(c["need_ms"]), c
+    assert int(c["need_ms"]) == 8000 + 15000 + 23 * 300, c
+    assert "--ch-switch-probe" not in (d / "calls").read_text()[since:]
+    assert not mark.exists()
+    unchanged(rows)
+
 # The three layers that wait for a stop stay ordered, inner < middle < outer: "down"'s wait for
 # the supervisor (plus about 3 s for its own start and cleanup) < the daemon's bound on "down"
 # (waa/daemon/ap.c; it may run "down" twice, after retiring its own worker) < stop_waa.sh's

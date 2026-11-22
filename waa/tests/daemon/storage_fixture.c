@@ -502,6 +502,21 @@ int main(int argc, char **argv)
         note("finish reason=disconnected");
         return 0;
     }
+    if (!strcmp(argv[1], "memstep")) {
+        /* $FIXTURE_PROC/0..2: a session's start, a minute whose detail rows the spent credit refuses, a
+           minute five minutes later with the same RSS (adv14b2 codex L4, Fable F4) */
+        car_proc(0);
+        resource_sample("wireless", SAMPLE_ACTIVE);
+        now += 60000;
+        for (int i = 0; i < 200; i++)
+            note("radio fill=%d", i);
+        car_proc(1);
+        resource_sample("wireless", SAMPLE_MINUTE);
+        now += 300000;
+        car_proc(2);
+        resource_sample("wireless", SAMPLE_MINUTE);
+        return 0;
+    }
     if (!strcmp(argv[1], "kinds")) { /* stdin: one row message per line -> "key" or "event" */
         static char line[1024];
         while (fgets(line, sizeof line, stdin))

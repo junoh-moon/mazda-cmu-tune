@@ -632,6 +632,30 @@ class Storage(unittest.TestCase):
         self.assertEqual(rows.count("exit reason=sigterm"), 1)
         self.assertEqual(rows[-1], counts[-1])
 
+    def test_a_memory_step_the_budget_refused_is_written_in_the_next_free_minute(self):
+        """aap_service grows 1 MiB in a minute whose detail rows the spent credit refuses, then stays: the
+        step must appear in the next minute that has room (the remembered value moves only with a written
+        row; before, the refused row had already moved it and the plateau was never reported)."""
+        base = self.root / "procs"
+        for m, rss in ((0, 7496), (1, 8520), (2, 8520)):
+            proc = base / str(m)
+            for pid, comm in ((3733, "aap_service"), ("daemon", "waa-daemon")):
+                task = proc / str(pid)
+                task.mkdir(parents=True)
+                fields = ["S"] + ["0"] * 19
+                fields[19] = "499"
+                (task / "stat").write_text(f"{pid} ({comm}) {' '.join(fields)}\n")
+                (task / "cmdline").write_bytes(b"x\0")
+                (task / "status").write_text(f"VmRSS: {rss if pid == 3733 else 1100} kB\nVmHWM: 9000 kB\n")
+        r = subprocess.run([FIXTURE, "memstep", "-"], cwd=self.root, env=dict(self.env, FIXTURE_PROC=str(base)),
+                           capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        rows = [x.split(" ", 1)[1] for x in (self.root / "daemon.log").read_text().splitlines()]
+        memory = [x for x in rows if x.startswith("memory ")]
+        self.assertTrue(memory[0].startswith("memory transport=wireless sample=active kib="), memory)
+        self.assertIn("aap_service.3733:7496/9000", memory[0])
+        self.assertEqual(memory[1:], ["memory transport=wireless rss_kib=aap_service.3733:8520"], rows[-12:])
+
     def test_oem_filter_keeps_d2_lines(self):
         # adv3 D2 (claude-b F2): the shapes of adv3/claude-b/work/filter/lines.log.
         keep = [

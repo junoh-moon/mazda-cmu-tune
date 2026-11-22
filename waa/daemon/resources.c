@@ -298,6 +298,11 @@ static void task_memory(struct task *t)
 static void memory_row(const char *transport, const char *label, struct snapshot *snap)
 {
     char row[384];
+    long rss[sizeof snap->shown / sizeof *snap->shown]; /* the values this row writes, by shown index */
+    long add[sizeof snap->shown / sizeof *snap->shown][2]; /* pid, rss of watched processes new to shown */
+    unsigned nadd = 0;
+    for (unsigned k = 0; k < snap->nshown; k++)
+        rss[k] = snap->shown[k].rss;
     int at = label ? snprintf(row, sizeof row, "memory transport=%s sample=%s kib=", transport, label)
                    : snprintf(row, sizeof row, "memory transport=%s rss_kib=", transport), any = 0;
     for (unsigned i = 0; i < snap->tasks; i++) {
@@ -315,13 +320,21 @@ static void memory_row(const char *transport, const char *label, struct snapshot
                                t->rss, t->hwm)
                     : snprintf(row + at, sizeof row - at, "%s%s.%ld:%ld", any ? "," : "", t->comm, t->pid, t->rss);
         any = 1;
-        if (k == snap->nshown && k < sizeof snap->shown / sizeof *snap->shown)
-            snap->shown[snap->nshown++].pid = t->pid;
         if (k < snap->nshown)
-            snap->shown[k].rss = t->rss;
+            rss[k] = t->rss;
+        else if (snap->nshown + nadd < sizeof snap->shown / sizeof *snap->shown)
+            add[nadd][0] = t->pid, add[nadd++][1] = t->rss;
     }
-    if (any)
-        note_detail("%s", row);
+    /* the remembered values move only with a written row: a step the budget refused is written later
+       (adv14b2 codex L4, Fable F4) */
+    if (!any || !note_detail("%s", row))
+        return;
+    for (unsigned k = 0; k < snap->nshown; k++)
+        snap->shown[k].rss = rss[k];
+    for (unsigned j = 0; j < nadd; j++) {
+        snap->shown[snap->nshown].pid = add[j][0];
+        snap->shown[snap->nshown++].rss = add[j][1];
+    }
 }
 
 static void task_sample(struct snapshot *snap)

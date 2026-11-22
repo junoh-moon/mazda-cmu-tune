@@ -925,6 +925,29 @@ boot_logged() {   # this boot's profiler file is published
 # The profiler of this boot is still writing its record (published about 180 s after power-on).
 # Only a running profiler counts, so a profiler turned on this boot never makes anyone wait.
 boot_log_pending() { ls "$ROOT"/tmp/cmutune-profile.* >/dev/null 2>&1 && ! boot_logged; }
+# $2 holds the start of $1 (the profiler may still add lines to its record) and is not empty
+same_start() { ss_n=$(wc -c < "$2" 2>/dev/null) || return 1; ss_n=$((ss_n)); [ "$ss_n" -gt 0 ] && head -c "$ss_n" "$1" 2>/dev/null | cmp -s - "$2"; }
+# This start's profiler record in the save folder $1 (adv14c E2): saved when its published file is
+# there (menu 5's copy, or copied here when the profiler published it while menu 5 copied), partial
+# when only a copy so far of the record still in RAM could be made (a restart now would lose the
+# rest: adv14 D04), failed otherwise. Every copy is read back. A second look: the record can be
+# published while it is copied.
+this_record() {
+    b=$(cut -c1-8 "$ROOT/proc/sys/kernel/random/boot_id" 2>/dev/null)
+    for tr_try in 1 2; do
+        for tr_f in "$BASE"/logs/boot-*-"$b".txt; do
+            [ -f "$tr_f" ] || continue
+            tr_d=$1/${tr_f##*/}
+            { [ -f "$tr_d" ] || cp "$tr_f" "$tr_d"; } 2>/dev/null && same_start "$tr_f" "$tr_d" && { echo saved; return 0; }
+        done
+        for tr_f in "$ROOT"/tmp/cmutune-profile.*; do
+            [ -f "$tr_f" ] || continue
+            tr_d=$1/partial-${tr_f##*/}.txt
+            cp "$tr_f" "$tr_d" 2>/dev/null && same_start "$tr_f" "$tr_d" && { echo partial; return 0; }
+        done
+    done
+    echo failed
+}
 
 # stdin lines that are not lines of $1 (what a save made: the names after minus those before)
 not_in() { awk -v b="$1" 'BEGIN { n = split(b, a, "\n"); for (i = 1; i <= n; i++) seen[a[i]] = 1 } !($0 in seen)'; }
@@ -985,6 +1008,8 @@ do_save_all() {
     fi
     # an incomplete wireless save goes back to the first screen (WAA_HELD), where SAVE LOGS is one
     # press away again: the stick stays in
+    # a record of this start is expected when its profiler runs or has published it
+    rec_exp=no; { ls "$ROOT"/tmp/cmutune-profile.* || boot_logged; } >/dev/null 2>&1 && rec_exp=yes
     dir=$(logs_dir) || { note 'Saving logs did not finish:\nthe USB is not writable.'; [ "$WAA_EV" = no ] || WAA_HELD=yes; return 0; }
     ct=failed; dr=skipped; dr_ran=0
     show_progress 'Saving logs...\n\nCMU TUNE  saving\nAA DR     waiting'
@@ -994,11 +1019,13 @@ do_save_all() {
         new=$(ls -d "$USB"/cmutune-logs/save-* 2>/dev/null | not_in "$before")
         if [ -n "$new" ] && [ "$(echo "$new" | wc -l)" = 1 ] && mv "$new" "$dir/cmu-tune"; then ct=saved; fi
     fi
-    # this start's record is still only in RAM: a copy of it so far, and the screen says partial
-    # (a restart now would lose the rest of it: adv14 D04)
-    if [ "$ct" = saved ] && boot_log_pending; then
-        for f in "$ROOT"/tmp/cmutune-profile.*; do [ ! -f "$f" ] || cp "$f" "$dir/cmu-tune/partial-${f##*/}.txt" 2>/dev/null || :; done
-        ct=partial; log_line "save: this boot's profiler record is not published yet; a partial copy saved"
+    # saved only with this start's record on the USB (partial: a copy so far of it)
+    if [ "$ct" = saved ] && [ "$rec_exp" = yes ]; then
+        ct=$(this_record "$dir/cmu-tune")
+        case "$ct" in
+            partial) log_line "save: this boot's profiler record is not published yet; a partial copy saved";;
+            failed) log_line "save: this boot's profiler record is not on the USB";;
+        esac
     fi
     if mx5dr_installed && mx5dr_present; then
         show_progress "Saving logs...\n\nCMU TUNE  $ct\nAA DR     saving"

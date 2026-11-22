@@ -328,6 +328,33 @@ CMUTUNE_SNAP_WAIT=1 touch_run 1 0
 LD=$(ls -d "$U"/logs-* 2>/dev/null | tail -n 1)
 checkv 'save, this start record never published: a partial copy, the screen says partial, not saved' 'grep -q "CMU TUNE  partial" "$DLOG" && ! grep -q "CMU TUNE  saved" "$DLOG" && cmp -s "$LD/cmu-tune/partial-cmutune-profile.4242.txt" "$F/tmp/cmutune-profile.4242" && grep -q "AA DR paused until a restart" "$DLOG"' 'ls "$LD/cmu-tune"; grep "^save" "$LOG_U"; cat "$DLOG"'
 rm -rf "$U"/logs-* "$F/tmp/cmutune-profile.4242" "$F/tmp/cmutune-snap-now"; echo "123.45 100.00" > "$F/proc/uptime"; reset
+# 3d. this start's record must be on the USB before the screen says saved (adv14c E2): the real
+# SAVE LOGS functions with menu 5 replaced by a copy helper that copies what it listed (an earlier
+# boot's record) while the profiler publishes this start's record before the copy returns (the
+# review's reproduction); and a partial copy that cannot be written is not called partial
+D2=$F/d02
+d02() {   # $1 = race | partfail; prints the screens, then the files on the USB
+    rm -rf "$D2"; mkdir -p "$D2/proc/sys/kernel/random" "$D2/base/logs" "$D2/tmp" "$D2/usb"
+    echo "401.00 1.00" > "$D2/proc/uptime"; echo 0123456789abcdef > "$D2/proc/sys/kernel/random/boot_id"; echo 7 > "$D2/base/bootcount"
+    printf 'schema=1\nprofiler_start=3.10\n' > "$D2/tmp/cmutune-profile.4242"
+    printf 'schema=1\nboot=6\n' > "$D2/base/logs/boot-0006-89abcdef.txt"
+    { printf 'ROOT=%s; BASE=%s/base; USB=%s/usb; OUT=%s/out; LOG=%s/log; MODE=%s; CMUTUNE_SNAP_WAIT=0\n' "$D2" "$D2" "$D2" "$D2" "$D2" "$1"
+      echo 'log_line() { printf "%s\n" "$1" >> "$LOG"; }; show_progress() { echo "progress: $1"; }; note() { echo "note: $1"; }'
+      echo 'waa_latch_word() { :; }; waa_evidence() { return 1; }; mx5dr_installed() { return 1; }; mx5dr_present() { return 1; }'
+      echo 'run_menu() { d=$USB/cmutune-logs/save-001; mkdir -p "$d"; cp "$BASE/logs/boot-0006-89abcdef.txt" "$d/"'
+      echo '    if [ "$MODE" = race ]; then mv "$ROOT/tmp/cmutune-profile.4242" "$BASE/logs/boot-0007-01234567.txt"; echo snapshot_uptime=180.00 >> "$BASE/logs/boot-0007-01234567.txt"; fi'
+      echo '    echo "Copied 1 logs to USB." > "$OUT"; }'
+      for f in uptime_s boot_logged boot_log_pending not_in logs_dir this_record same_start do_save_all; do tfn "$f"; done
+      echo 'do_save_all; echo "--"; cd "$USB" && find . -type f | sort'
+    } > "$D2/t.sh"
+    [ "$1" != partfail ] || chmod 000 "$D2/tmp/cmutune-profile.4242"
+    $SHELL_BIN "$D2/t.sh" 2>&1
+}
+checkv 'save: this start record published while menu 5 copied: copied after it, then saved' \
+    'o=$(d02 race); echo "$o" | grep -q "CMU TUNE  saved" && echo "$o" | grep -q "^./logs-b0007-01234567/cmu-tune/boot-0007-01234567.txt$" && cmp -s "$D2/base/logs/boot-0007-01234567.txt" "$D2/usb/logs-b0007-01234567/cmu-tune/boot-0007-01234567.txt" && ! echo "$o" | grep -q "not found"' 'd02 race'
+checkv 'save: a partial copy that cannot be made: not saved, never "partial"' \
+    'o=$(d02 partfail); echo "$o" | grep -q "CMU TUNE  failed" && ! echo "$o" | grep -q "partial" && ! echo "$o" | grep -q "not found"' 'd02 partfail'
+chmod 644 "$D2/tmp/cmutune-profile.4242" 2>/dev/null; rm -rf "$D2"
 
 # 4. AA DR update from the stick (USB newer): trial 1, no TouchTune (already set), our restart
 echo 1.0.6 > "$U/bundle-version"

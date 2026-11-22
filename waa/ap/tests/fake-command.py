@@ -30,8 +30,18 @@ def scripted(fixture):
     return lines[0]
 
 
+def stations():
+    """Associated peers, one address a line (the phone, while it is joined)."""
+    p = d / "station-list"
+    return p.read_text().split() if p.exists() else []
+
+
+def set_stations(peers):
+    (d / "station-list").write_text("".join(p + "\n" for p in peers))
+
+
 if name == "busybox":
-    assert args[:5] == ["timeout", "-t", "2", "-s", "KILL"]
+    assert args[0] == "timeout" and args[1] == "-t" and args[2].isdigit() and args[3:5] == ["-s", "KILL"], args
     os.execvp(args[5], args[5:])
 elif name == "iptables":
     p = d / "rules"
@@ -68,8 +78,42 @@ elif name == "ip":
     elif "addr" in args and address.exists():
         print("5: wlan0    inet", address.read_text() or "192.168.53.1/24", "scope global wlan0")
 elif name == "iw":
-    if args[-2:] == ["type", "managed"]:
+    if args[:4] == ["dev", "wlan0", "station", "dump"]:
+        if (d / "station-dump-fails").exists():
+            sys.exit(1)
+        # iw 0.9.21 (the car's /usr/sbin/iw, its format strings): these fields only,
+        # no rx bitrate, retries or failures; MCS and "short GI" follow the rate.
+        for peer in stations():
+            print(f"Station {peer} (on wlan0)\n\tinactive time:\t304 ms\n\trx bytes:\t18816\n"
+                  "\trx packets:\t75\n\ttx bytes:\t5386\n\ttx packets:\t21\n\tsignal:  \t-45 dBm\n"
+                  "\ttx bitrate:\t65.0 MBit/s MCS 7 short GI")
+    elif args[:4] == ["dev", "wlan0", "station", "del"]:
+        if (d / "station-del-fails").exists():
+            sys.exit(1)
+        set_stations([p for p in stations() if p != args[4]])
+    elif args[-2:] == ["type", "managed"]:
+        # The car on 2026-11-22: a station still attached when the type changes
+        # makes the driver send REMOVE_PEER for a stopped AP role; the firmware
+        # hangs (kernel-log.txt 1064.91 s of that upload, these two lines).
+        if stations():
+            with (d / "dmesg").open("a") as k:
+                k.write("[ 1064.912786] wl12xx: ERROR failed to initiate cmd remove peer\n"
+                        "[ 1064.914055] wl12xx: Hardware recovery in progress. FW ver: Rev 7.3.10.0.142\n")
+            set_stations([])
         (d / "kind").write_text("managed")
+    elif args == ["phy"]:
+        # iw 0.9.21 layout (its format strings) for the wl12xx band object
+        # (radio-codex/REPORT.md: HT20, greenfield, SGI-20, RX STBC 1, MCS 0-7;
+        # 2.4 GHz only, world domain: 12-14 disabled).
+        chans = "".join(f"\t\t\t* {2407 + 5 * c} MHz [{c}] ({'disabled' if c > 11 else '20.0 dBm'})\n"
+                        for c in range(1, 14)) + "\t\t\t* 2484 MHz [14] (disabled)\n"
+        print("Wiphy phy0\n\tBand 1:\n\t\tCapabilities: 0x130\n\t\t\tHT20\n\t\t\tStatic SM Power Save\n"
+              "\t\t\tRX Greenfield\n\t\t\tRX HT20 SGI\n\t\t\tRX STBC 1-stream\n\t\t\tMax AMSDU length: 3839 bytes\n"
+              "\t\t\tNo DSSS/CCK HT40\n\t\tMaximum RX AMPDU length 8191 bytes (exponent: 0x000)\n"
+              "\t\tMinimum RX AMPDU time spacing: No restriction (0x00)\n"
+              "\t\tHT TX/RX MCS rate indexes supported: 0-7\n\t\tFrequencies:\n" + chans +
+              "\t\tBitrates (non-HT):\n\t\t\t* 1.0 Mbps\n\t\t\t* 54.0 Mbps\n"
+              "\tSupported interface modes:\n\t\t * IBSS\n\t\t * managed\n\t\t * AP\n", end="")
     else:
         print(
             "Interface wlan0\n  type "
@@ -112,12 +156,28 @@ elif name == "dbus-send":
     print(f"method return\n   int32 {result}\n   int32 " + mode)
 elif name == "pidof":
     sys.exit(0 if (d / "other-daemon").exists() else 1)
+elif name == "hostapd_cli" and args[4:] == ["deauthenticate", "ff:ff:ff:ff:ff:ff"]:
+    assert args[:4] == ["-p", str(d / "ap/control"), "-i", "wlan0"], args
+    if (d / "deauth-fails").exists():
+        sys.exit(255)  # hostapd_cli 2.6 cannot reach the control socket
+    # hostapd 2.6 DEAUTHENTICATE with the broadcast address: a deauth frame to
+    # all, then every station freed (hostapd_free_stas); the reply is "OK".
+    if not (d / "phone-stays").exists():
+        set_stations([])
+    print("OK")
 elif name == "hostapd_cli":
     assert args == ["-p", str(d / "ap/control"), "-i", "wlan0", "status"]
     if (d / "no-beacon").exists():
         sys.exit(1)
     state = (d / "hostapd-state").read_text().strip() if (d / "hostapd-state").exists() else "ENABLED"
-    print(f"state={state}\nfreq=2437\nchannel=6\nbssid[0]=02:10:20:30:40:50", flush=True)
+    # hostapd 2.6's STATUS fields in its own order (format strings of the car's
+    # /usr/sbin/hostapd); the ssid line is there so a test sees it never logged.
+    print(f"state={state}\nphy=phy0\nfreq=2437\nnum_sta_non_erp=0\nnum_sta_no_short_slot_time=0\n"
+          "num_sta_no_short_preamble=0\nolbc=0\nnum_sta_ht_no_gf=1\nnum_sta_no_ht=0\nnum_sta_ht_20_mhz=1\n"
+          "num_sta_ht40_intolerant=0\nolbc_ht=0\nht_op_mode=0x4\ncac_time_seconds=0\n"
+          "cac_time_left_seconds=N/A\nchannel=6\nsecondary_channel=0\nieee80211n=1\nieee80211ac=0\n"
+          f"beacon_int=100\ndtim_period=2\nbss[0]=wlan0\nbssid[0]=02:10:20:30:40:50\nssid[0]=FIXTURE-NETWORK-NAME\n"
+          f"num_sta[0]={len(stations())}", flush=True)
     if state == "COUNTRY_UPDATE":
         (d / "country-status-read").touch()
 elif name == "hostapd":
@@ -129,6 +189,13 @@ elif name == "hostapd":
         while not (d / "country-status-read").exists():
             time.sleep(.025)
         sys.exit(3)
+    if (d / "hostapd-exit-delay").exists():
+        # A hostapd that needs this long after TERM (driver teardown on the car).
+        import signal
+        delay = float((d / "hostapd-exit-delay").read_text())
+        signal.signal(signal.SIGTERM, lambda *_: (time.sleep(delay), os._exit(0)))
+    # hostapd 2.6 exits without removing its stations (radio-claude/REPORT.md):
+    # TERM here leaves station-list as it is.
     (d / "kind").write_text("AP")
     (d / "sys/address").write_text("02:10:20:30:40:51\n")
     ctrl = d / "ap/control"
@@ -154,6 +221,18 @@ elif name == "hostapd":
                     f"num_sta[0]={stations}\nstate=ENABLED\nfreq=2437\nchannel=6\nbssid[0]=02:10:20:30:40:50\n".encode(),
                     peer,
                 )
+elif name == "ping":
+    assert args[:5] == ["-q", "-c", "10", "-w", "12"] and len(args) == 6, args
+    if (d / "ping-fails").exists():
+        sys.exit(2)  # no statistics at all (e.g. no raw socket)
+    # BusyBox 1.19.2 ping -q (the car's /bin/busybox format strings): a header,
+    # the statistics, and the round trip only when a reply came back.
+    got = 0 if (d / "phone-silent").exists() else 10
+    print(f"PING {args[5]} ({args[5]}): 56 data bytes\n\n--- {args[5]} ping statistics ---\n"
+          f"10 packets transmitted, {got} packets received, {100 - 10 * got}% packet loss")
+    if got:
+        print("round-trip min/avg/max = 1.234/62.345/203.456 ms")
+    sys.exit(0 if got else 1)
 elif name == "dmesg":
     if (d / "dmesg").exists():
         print((d / "dmesg").read_text(), end="")

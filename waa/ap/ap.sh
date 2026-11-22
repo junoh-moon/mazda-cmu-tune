@@ -131,11 +131,16 @@ status() {
     [ "$ready" = yes ]
 }
 
+uptime_ms() { awk '{printf "%d\n", $1 * 1000}' /proc/uptime; }
+
+# $2: seconds to wait after TERM. hostapd gets 8: on the car (2026-11-22) it
+# was still in its driver teardown after the old 3 s.
 stop_child() {
     child=$1
     if identity "$child"; then
         kill -TERM "$pid" || { identity "$child" && return 1; }
-        for delay in 1 2 3; do identity "$child" || break; sleep 1; done
+        stop_end=$(($(uptime_ms) + ${2:-3} * 1000))
+        while identity "$child" && [ "$(uptime_ms)" -lt "$stop_end" ]; do sleep 0.2; done
         if identity "$child"; then
             error "$child did not stop, keeping ownership record"; return 1
         fi
@@ -165,14 +170,60 @@ restore_link() {
     ip link set wlan0 up
 }
 
+# The station addresses iw lists, one a line; they stay in this shell (no row
+# names the phone).
+stations() {
+    dump=$(iw dev wlan0 station dump) || return 1
+    printf '%s\n' "$dump" | awk '$1=="Station" && $2 ~ /^[0-9a-fA-F][0-9a-fA-F](:[0-9a-fA-F][0-9a-fA-F])+$/ {print $2}'
+}
+count_stations() { peers=$(stations) && printf '%s' "$peers" | awk 'END {print NR}' || echo unknown; }
+# Kernel lines of the firmware fault seen at teardown on the car (2026-11-22).
+fw_faults() {
+    dmesg 2>/dev/null | awk '/failed to initiate cmd remove peer/ {p++} /Hardware recovery/ {r++}
+        END {printf "%d %d\n", p, r}'
+}
+
+# While hostapd still runs the AP, release every station: hostapd 2.6 exits
+# with its stations attached, the driver then stops the AP role, and the type
+# change's REMOVE_PEER for that stopped role hung the firmware on the car
+# (2026-11-22: kernel WARNING, watchdog, recovery). Bounded (about 5 s); a
+# failure leaves only the old order, never a longer or incomplete teardown.
+drain_stations() {
+    drain_start=$(uptime_ms)
+    faults_before=$(fw_faults)
+    sta_before=$(count_stations); sta_after=$sta_before; deauth=skipped; deleted=0
+    [ "$sta_before" != 0 ] || return 0
+    # The broadcast address frees every station in hostapd 2.6 (hostapd_free_stas).
+    if reply=$(bounded hostapd_cli -p "$s/control" -i wlan0 deauthenticate ff:ff:ff:ff:ff:ff) &&
+        [ "$reply" = OK ]; then deauth=ok; else deauth=failed; fi
+    drain_end=$((drain_start + 4000))
+    while :; do
+        sta_after=$(count_stations)
+        [ "$sta_after" != 0 ] && [ "$(uptime_ms)" -lt "$drain_end" ] || break
+        sleep 0.3
+    done
+    [ "$sta_after" != 0 ] || return 0
+    # Still listed: remove each by address while the role runs.
+    if peers=$(stations); then
+        for peer in $peers; do iw dev wlan0 station del "$peer" && deleted=$((deleted+1)); done
+        sta_after=$(count_stations)
+    fi
+}
+
 cleanup() {
     [ -f "$s/request" ] || return 0
     read -r channel port saved_ip < "$s/request" && set_network "${saved_ip:-192.168.53.1}" || return 1
     rm -f "$s/ready" || return 1
     clean_rc=0
+    drained=no
+    if identity hostapd; then
+        drain_stations; drained=yes; drain_ms=$(($(uptime_ms) - drain_start))
+    fi
     remove_rules || clean_rc=1
     stop_child dhcp || clean_rc=1
-    stop_child hostapd || clean_rc=1
+    stop_start=$(uptime_ms)
+    stop_child hostapd 8 || clean_rc=1
+    [ "$drained" = no ] || log "teardown stations_before=$sta_before deauth=$deauth stations_after=$sta_after deleted=$deleted drain_ms=$drain_ms hostapd_stop_ms=$(($(uptime_ms) - stop_start))"
     if [ -f "$s/address.owned" ]; then
         if have_addr; then
             ip addr del "$ap_ip/24" dev wlan0 || { error 'removing session IPv4'; return 1; }
@@ -183,6 +234,12 @@ cleanup() {
         elif [ "$?" != 1 ]; then error 'cannot verify removal of session IPv4'; return 1
         fi
         restore_link || { error 'could not restore wlan0 station state'; clean_rc=1; }
+    fi
+    if [ "$drained" = yes ]; then
+        # What the kernel said from the drain to here: the next upload shows
+        # whether the order above prevents the car's firmware fault.
+        set -- $faults_before $(fw_faults)
+        [ "$#" != 4 ] || log "teardown_kernel remove_peer_failed=$(($3 - $1)) hw_recovery=$(($4 - $2))"
     fi
     [ "$clean_rc" = 0 ] || return 1
     rm -f "$s/station.mac" "$s/address.owned" "$s/hostapd.conf" "$s/dhcp.conf" "$s/leases" \

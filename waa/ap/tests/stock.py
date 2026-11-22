@@ -48,11 +48,18 @@ with tempfile.TemporaryDirectory(prefix="waa-ash-") as tmp:
             assert "wpa_passphrase= key $with spaces\n" in (d / "ap/hostapd.conf").read_text()
             # adv1 C6 (opus-a F7): no child keeps the credentials on fd 0.
             assert (d / "hostapd-stdin").read_text() == "/dev/null", (d / "hostapd-stdin").read_text()
+            # The phone still joined at "down": the car's ash drains it first
+            # (fractional sleep, uptime arithmetic, the bounded hostapd_cli).
+            (d / "station-list").write_text("7a:11:22:33:44:55\n")
         finally:
             r = call("down")
             assert r.returncode == 0, r
-            worker.wait(10)
-        assert worker.returncode == 0, worker.stderr.read()
+            worker.wait(25)
+        rows = worker.stderr.read()
+        assert worker.returncode == 0, rows
+        assert "teardown stations_before=1 deauth=ok stations_after=0 deleted=0 drain_ms=" in rows, rows
+        assert "teardown_kernel remove_peer_failed=0 hw_recovery=0" in rows, rows
+        assert "7a:11" not in rows, rows
     assert call("status").returncode == 1
     assert not (d / "address").exists() and not (d / "rules").read_text()
     assert (d / "kind").read_text() == "managed"

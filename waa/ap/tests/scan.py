@@ -103,4 +103,13 @@ with tempfile.TemporaryDirectory(prefix="waa-ap-scan-") as tmp:
     assert [x.split(" ", 1)[0] for x in rows if x.startswith("radio_")] == ["radio_reg", "radio_scan"], rows
     assert not any(x.startswith("starting radio") for x in rows), rows
     (d / "scan-waits-stop").unlink()
+    # A stop that arrives before the scan (here while radio_reg reads the phy): no scan at all.
+    (d / "stop-at-phy").touch()
+    calls_before = len((d / "calls").read_text())
+    r = subprocess.run([ap, "up", "6", "5288"], env=env, input=CREDS, text=True, capture_output=True, timeout=60)
+    assert r.returncode == 0 and "session resources released" in r.stderr, r.stderr
+    later = (d / "calls").read_text()[calls_before:]
+    assert "iw dev wlan0 phy" not in later and "iw phy" in later and "wlan0 scan" not in later, later
+    assert [x.split(" ", 1)[0] for x in rows_of(r.stderr) if x.startswith("radio_")] == ["radio_reg"], r.stderr
+    (d / "stop-at-phy").unlink()
 print("PASS radio_reg and radio_scan rows before the radio start, failures as n/a rows, nothing identifying")

@@ -114,6 +114,8 @@ elif name == "iw":
             set_stations([])
         (d / "kind").write_text("managed")
     elif args == ["phy"]:
+        if (d / "stop-at-phy").exists():  # a stop request while radio_reg reads the phy
+            (d / "ap/stop").touch()
         # iw 0.9.21 layout (its format strings) for the wl12xx band object
         # (radio-codex/REPORT.md: HT20, greenfield, SGI-20, RX STBC 1, MCS 0-7;
         # 2.4 GHz only). Channels: wl12xx.ko's table has 1-14, none disabled

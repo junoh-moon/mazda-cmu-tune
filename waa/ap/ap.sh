@@ -611,6 +611,9 @@ preflight
 [ ! -f "$s/stop" ] || exit 0
 diag=
 radio_reg
+# No radio action after a stop request; the scan ends before the address, the
+# firewall and the try mark, outside the window start_ap checks (its own check).
+[ ! -f "$s/stop" ] || exit 0
 radio_scan
 [ ! -f "$s/stop" ] || exit 0
 radio_memory

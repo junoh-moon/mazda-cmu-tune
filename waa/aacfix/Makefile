@@ -1,0 +1,29 @@
+# aacfix: aap_service preload for wireless starts in stream mode aac (NA 74.00.324A only). README.md.
+# Same ARM flags as waa/shim; exactly the three hook exports; libc/libdl/libpthread only.
+MAIN := $(shell git -C $(CURDIR) rev-parse --path-format=absolute --git-common-dir 2>/dev/null | xargs -r dirname)
+CROSS_COMPILE ?= $(MAIN)/aa-dr/tools/m3-toolchain/bin/arm-cortexa9_neon-linux-gnueabi-
+CC := $(CROSS_COMPILE)gcc
+READELF := $(CROSS_COMPILE)readelf
+ARM_FLAGS = -march=armv7-a -mtune=cortex-a9 -mfpu=neon -mfloat-abi=softfp -marm
+CFLAGS = -std=gnu99 -Os -Wall -Wextra -Werror -fPIC -fvisibility=hidden -fno-omit-frame-pointer $(ARM_FLAGS)
+OUT ?= $(CURDIR)/build
+EXPORTS = gst_bus_add_watch gst_media_audio_player_play gst_media_audio_player_push_buffer
+
+all: $(OUT)/libwaa-aacfix.so
+
+$(OUT)/libwaa-aacfix.so: aacfix.c Makefile
+	mkdir -p $(OUT)
+	$(CC) $(CFLAGS) -shared -Wl,-z,defs -Wl,-soname,libwaa-aacfix.so -o $@ aacfix.c -ldl -lpthread
+	@! $(READELF) -d $@ | grep -q TEXTREL || { echo 'TEXTREL in $@'; rm -f $@; exit 1; }
+	@needed=$$($(READELF) -d $@ | sed -n 's/.*Shared library: \[\(.*\)\]/\1/p' | sort | tr '\n' ' '); \
+	  [ "$$needed" = "libc.so.6 libdl.so.2 libpthread.so.0 " ] || { echo "unexpected NEEDED: $$needed"; rm -f $@; exit 1; }
+	@exp=$$($(READELF) --dyn-syms -W $@ | awk '$$4=="FUNC" && $$5=="GLOBAL" && $$7!="UND" && $$8!="_init" && $$8!="_fini" {print $$8}' | sort | tr '\n' ' '); \
+	  [ "$$exp" = "$(EXPORTS) " ] || { echo "unexpected exports: $$exp"; rm -f $@; exit 1; }
+	@vers=$$($(READELF) -V $@ | grep -o 'GLIBC_[0-9.]*' | sort -u | tr '\n' ' '); \
+	  [ "$$vers" = "GLIBC_2.4 " ] || { echo "unexpected symbol versions: $$vers"; rm -f $@; exit 1; }
+	@echo "built $@"
+
+clean:
+	rm -f $(OUT)/libwaa-aacfix.so
+
+.PHONY: all clean

@@ -1,0 +1,65 @@
+/* Test only (ARM, under qemu-user on the stock rootfs). Drives the STOCK libaap_adplayer.so media
+ * player the way aap_service does (aap_plat_aplayer_process_data -> the library's own PLT call of
+ * gst_media_audio_player_push_buffer), with what an Android Auto media stream delivers per message.
+ * Only the D-Bus part of aap_plat_aplayer_init is skipped: the library's own
+ * gst_media_audio_player_init gets the arguments aap_plat_aplayer_init passes; AudioActive (the
+ * audio manager's D-Bus call once its path is open) follows the play request.
+ *
+ *   player <frames> <device> <codec> [<stream>]
+ *     frames: repeated [u32le size][bytes] records, pushed in order, 21.333 ms apart (1024 samples
+ *     at 48 kHz); codec: the player config's codec word (1 AAC, 3 PCM); stream default 0xa03.
+ * Prints "TEST ..." lines; the decoded audio goes to the ALSA stand-in (asound.conf). */
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+struct player_config { /* the layout the stock library reads (codec word 3, stream word 4, device) */
+    uint32_t channels, rate, bits, codec, stream;
+    char device[64];
+};
+extern int gst_media_audio_player_init(void **out, void *cb, struct player_config *cfg, void *user);
+extern int gst_media_audio_player_play(void *p, int hi);
+extern int gst_media_audio_player_stop(void *p, int hi);
+extern int aap_plat_aplayer_process_data(void *h, const uint8_t *d, size_t n, uint32_t x, uint32_t ts_lo,
+                                         uint32_t ts_hi);
+extern void AudioActive(uint32_t stream, int active);
+
+static int callback(void *a, void *b, void *c) { (void)a; (void)b; (void)c; return 0; }
+
+int main(int argc, char **argv)
+{
+    if (argc < 4) return 2;
+    setvbuf(stdout, NULL, _IOLBF, 0);
+    uint32_t stream = argc > 4 ? (uint32_t)strtoul(argv[4], 0, 0) : 0xa03;
+    struct player_config cfg = {2, 48000, 16, (uint32_t)atoi(argv[3]), stream, ""};
+    strncpy(cfg.device, argv[2], sizeof cfg.device - 1);
+    void *out[2] = {0, 0};
+    int rc = gst_media_audio_player_init(out, (void *)callback, &cfg, NULL);
+    printf("TEST init rc=%d\n", rc);
+    if (rc || !out[0]) return 1;
+    rc = gst_media_audio_player_play(out[0], (int)(intptr_t)out[1]);
+    printf("TEST play rc=%d\n", rc);
+    usleep(100000);
+    AudioActive(stream, 1);
+    void *handle[6] = {out[0], out[1], 0, 0, 0, 0}; /* aap_plat_aplayer_init's record */
+    FILE *f = fopen(argv[1], "rb");
+    if (!f) return 1;
+    uint32_t size, n = 0, fails = 0;
+    static uint8_t buf[65536];
+    while (fread(&size, 4, 1, f) == 1 && size <= sizeof buf && fread(buf, 1, size, f) == size) {
+        rc = aap_plat_aplayer_process_data(handle, buf, size, 0, 0, 0);
+        memset(buf, 0x5a, size); /* the caller's buffer is reused at once, as aap_service frees its work item */
+        if (rc) fails++;
+        n++;
+        usleep(n == 1 ? 200000 : 21333);
+    }
+    fclose(f);
+    printf("TEST pushed=%u failed=%u\n", n, fails);
+    sleep(2);
+    rc = gst_media_audio_player_stop(out[0], (int)(intptr_t)out[1]);
+    printf("TEST stop rc=%d\n", rc);
+    sleep(1);
+    return 0;
+}

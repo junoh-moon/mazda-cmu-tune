@@ -1,0 +1,265 @@
+/* aacfix: LD_PRELOAD for the stock aap_service (NA 74.00.324A only), preloaded only by the wireless
+ * candidate configuration (aa-dr/packaging/common.sh stage_waa_candidate), in front of oem-aa-mod's
+ * libpatch-aap_service.so when the car has it. Contract: waa/aacfix/README.md.
+ *
+ * Android Auto's AAC-LC media stream carries the AudioSpecificConfig (codec configuration) and then
+ * one raw AAC access unit per message. The stock media player (libaap_adplayer.so: appsrc without
+ * caps -> aacparse -> beepdec -> alsasink) pushes them unchanged, and aacparse finds no frame: no
+ * sound (waa/tests/aacfix case A). This adapter gives each access unit a 7-byte ADTS header (case B).
+ *
+ * Where the configuration arrives, from the stock aap_service: AudioSinkCallbacks::
+ * codecConfigCallback (0x49270) keeps it as a work item that AudioDataWorkItem::run (0x48b04) puts at
+ * the FRONT of the queue when playback starts (bufferWorkItemAtFront), and both it and the data go
+ * through the same AAPAudioPlayer push. So, per AAC player: the first buffer pushed after
+ * gst_media_audio_player_play is the configuration (taken only if it parses as an AAC-LC
+ * AudioSpecificConfig); every later buffer is an access unit, whatever its size or first bits.
+ *
+ * Hooks (called through libaap_adplayer.so's PLT; the next definitions are resolved in the constructor:
+ * RTLD_NEXT, which is oem-aa-mod's own push hook on the car, else the defining library):
+ *   gst_media_audio_player_play         AAC player: its state starts clean (expects its config)
+ *   gst_media_audio_player_push_buffer  AAC player: config taken (not pushed); access units wrapped;
+ *                                       an ADTS frame passes; before a config, or a unit too large for
+ *                                       ADTS, the buffer passes unchanged and is counted (no_config,
+ *                                       oversize). Any other player: untouched, same arguments.
+ *   gst_bus_add_watch                   only for libaap_adplayer.so's own call for an AAC player: its
+ *                                       bus callback is chained behind a counter of its pipeline's
+ *                                       ERROR messages and PLAYING transitions.
+ * The stock push copies the bytes into a new GstBuffer (gst_buffer_new_and_alloc + memcpy, also in
+ * its bufferingGstBuf retry path) before it returns, so the wrapped copy may live on our stack.
+ * Counts go to /tmp/waa-aac/state (one line, replaced by rename) on each first event, at each start,
+ * at most once a second while they change, and on any bus message of an AAC player (its stop); the daemon reads it per session (waa/daemon/stream.c).
+ * The player layout (config pointer at +0x6c: codec word 3, stream word 4) and the GstMessage fields
+ * (type +0x18, source +0x28) are the stock libaap_adplayer.so's own reads (its push and bus callback)
+ * of GStreamer 0.10; the gate runs them against the stock libraries. */
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <pthread.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <sys/syscall.h>
+#include <time.h>
+#include <unistd.h>
+
+#define EXPORT __attribute__((visibility("default")))
+#define PLAYER_CFG 0x6c
+#define MSG_TYPE 0x18
+#define MSG_SRC 0x28
+#define GST_MESSAGE_ERROR 2
+#define GST_MESSAGE_STATE_CHANGED 0x40
+#define GST_STATE_PLAYING 4
+#define ADTS_MAX 8191 /* the 13-bit frame length */
+#define DIR "/tmp/waa-aac"
+#define GST_LIB "libgstreamer-0.10.so.0"
+#define PLAYER_LIB "libaap_adplayer.so"
+#define SLOTS 8
+
+static pthread_mutex_t g_mx = PTHREAD_MUTEX_INITIALIZER;
+static struct {
+    unsigned aac_players, pcm_media_players, starts, configs, bad_config, no_config, wrapped, adts, oversize,
+        push_fail, errors, playing;
+    long long start_ms, playing_ms; /* the latest AAC start and the first PLAYING after it */
+} C;
+/* per AAC player (g_mx): 0 = waiting for its configuration, 1 = configured */
+static struct { const void *player; int state; unsigned prof, sfi, ch; unsigned long age; } g_p[SLOTS];
+static unsigned long g_age;
+static int g_dirty;           /* counts changed since the last publication (g_mx) */
+static long long g_published; /* when (g_mx) */
+
+typedef int (*push_fn)(void *, int, const uint8_t *, size_t, uint32_t, uint32_t);
+typedef int (*play_fn)(void *, int, int, int);
+typedef int (*bus_fn)(void *bus, void *msg, void *user);
+typedef unsigned (*add_watch_fn)(void *bus, bus_fn func, void *user);
+typedef void (*parse_state_fn)(void *msg, int *old, int *now, int *pending);
+static push_fn n_push;
+static play_fn n_play;
+static add_watch_fn n_watch;
+static parse_state_fn n_parse;
+
+static long long mono_ms(void)
+{
+    struct timespec t;
+    syscall(SYS_clock_gettime, CLOCK_MONOTONIC, &t);
+    return (long long)t.tv_sec * 1000 + t.tv_nsec / 1000000;
+}
+static const uint32_t *player_cfg(const void *p)
+{
+    return p ? *(const uint32_t *const *)((const uint8_t *)p + PLAYER_CFG) : 0;
+}
+static int is_aac(const void *p)
+{
+    const uint32_t *c = player_cfg(p);
+    return c && (c[3] == 1 || c[3] == 2);
+}
+/* The next definition: RTLD_NEXT (aap_service links both libraries, so they are in the global
+ * scope), else the defining library's own handle. */
+static void *next_sym(const char *lib, const char *name)
+{
+    void *p = dlsym(RTLD_NEXT, name);
+    if (!p) {
+        void *h = dlopen(lib, RTLD_NOW | RTLD_NOLOAD);
+        p = h ? dlsym(h, name) : 0;
+        if (h) dlclose(h);
+    }
+    return p;
+}
+__attribute__((constructor)) static void resolve(void)
+{
+    int e = errno;
+    n_push = (push_fn)next_sym(PLAYER_LIB, "gst_media_audio_player_push_buffer");
+    n_play = (play_fn)next_sym(PLAYER_LIB, "gst_media_audio_player_play");
+    n_watch = (add_watch_fn)next_sym(GST_LIB, "gst_bus_add_watch");
+    n_parse = (parse_state_fn)next_sym(GST_LIB, "gst_message_parse_state_changed");
+    errno = e;
+}
+
+/* g_mx held. A private directory of this uid; the file replaced by rename. Errors are ignored. */
+static void publish_locked(void)
+{
+    struct stat st;
+    if (mkdir(DIR, 0700) && errno != EEXIST) return;
+    if (lstat(DIR, &st) || !S_ISDIR(st.st_mode) || st.st_uid != geteuid() || (st.st_mode & 077)) return;
+    char b[400];
+    int n = snprintf(b, sizeof b,
+        "aacfix=1 pid=%d resolved=%d aac_players=%u pcm_media_players=%u starts=%u configs=%u bad_config=%u "
+        "no_config=%u wrapped=%u adts=%u oversize=%u push_fail=%u errors=%u playing=%u start_ms=%lld "
+        "playing_ms=%lld\n",
+        (int)getpid(), n_push && n_play && n_watch && n_parse, C.aac_players, C.pcm_media_players, C.starts,
+        C.configs, C.bad_config, C.no_config, C.wrapped, C.adts, C.oversize, C.push_fail, C.errors, C.playing,
+        C.start_ms, C.playing_ms);
+    int fd = open(DIR "/state.tmp", O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (fd < 0) return;
+    int ok = write(fd, b, (size_t)n) == n;
+    close(fd);
+    if (!ok || rename(DIR "/state.tmp", DIR "/state")) unlink(DIR "/state.tmp");
+    else { g_dirty = 0; g_published = mono_ms(); }
+}
+static void count(unsigned *what)
+{
+    int e = errno;
+    pthread_mutex_lock(&g_mx);
+    unsigned v = ++*what;
+    if (what == &C.playing && C.playing_ms < C.start_ms) C.playing_ms = mono_ms();
+    g_dirty = 1;
+    if (v == 1 || what == &C.playing || mono_ms() - g_published >= 1000) publish_locked(); /* at most ~1/s */
+    pthread_mutex_unlock(&g_mx);
+    errno = e;
+}
+/* g_mx held: the player's slot (created when absent; the least recently used one is reused) */
+static int slot_locked(const void *p)
+{
+    int k = 0;
+    for (int i = 0; i < SLOTS; i++) {
+        if (g_p[i].player == p) { g_p[i].age = ++g_age; return i; }
+        if (g_p[i].age < g_p[k].age) k = i;
+    }
+    memset(&g_p[k], 0, sizeof g_p[k]);
+    g_p[k].player = p;
+    g_p[k].age = ++g_age;
+    return k;
+}
+
+EXPORT int gst_media_audio_player_play(void *p, int hi, int a, int b)
+{
+    if (!n_play) return -2;
+    if (is_aac(p)) { /* the phone started an AAC stream (Setup AAC + Start): a clean state */
+        int e = errno;
+        pthread_mutex_lock(&g_mx);
+        int k = slot_locked(p);
+        g_p[k].state = 0;
+        C.starts++;
+        C.start_ms = mono_ms();
+        publish_locked();
+        pthread_mutex_unlock(&g_mx);
+        errno = e;
+    }
+    return n_play(p, hi, a, b);
+}
+
+EXPORT int gst_media_audio_player_push_buffer(void *p, int hi, const uint8_t *data, size_t size, uint32_t ts_lo,
+                                              uint32_t ts_hi)
+{
+    if (!n_push) return -2;
+    if (!is_aac(p) || !data || !size) return n_push(p, hi, data, size, ts_lo, ts_hi);
+    pthread_mutex_lock(&g_mx);
+    int k = slot_locked(p), first = g_p[k].state == 0;
+    if (first) g_p[k].state = 1; /* only the first buffer after the start can be the configuration */
+    unsigned ot = size >= 2 ? data[0] >> 3 : 0, sfi = size >= 2 ? ((data[0] & 7u) << 1) | (data[1] >> 7) : 0,
+             ch = size >= 2 ? (data[1] >> 3) & 15u : 0;
+    int config = first && size >= 2 && size <= 5 && ot == 2 && sfi < 13 && ch >= 1 && ch <= 7;
+    if (config) { g_p[k].prof = ot - 1; g_p[k].sfi = sfi; g_p[k].ch = ch; g_p[k].state = 2; }
+    int have = g_p[k].state == 2;
+    unsigned prof = g_p[k].prof;
+    sfi = g_p[k].sfi;
+    ch = g_p[k].ch;
+    pthread_mutex_unlock(&g_mx);
+    if (config) { count(&C.configs); return 0; }
+    if (size >= 2 && data[0] == 0xff && (data[1] & 0xf6) == 0xf0) { /* already ADTS */
+        count(&C.adts);
+        return n_push(p, hi, data, size, ts_lo, ts_hi);
+    }
+    if (first) count(&C.bad_config); /* the first buffer was not an AAC-LC configuration */
+    size_t total = size + 7;
+    if (!have || total > ADTS_MAX) { /* the stock behaviour, counted */
+        count(have ? &C.oversize : &C.no_config);
+        return n_push(p, hi, data, size, ts_lo, ts_hi);
+    }
+    uint8_t buf[ADTS_MAX];
+    buf[0] = 0xff;
+    buf[1] = 0xf1; /* MPEG-4, layer 0, no CRC */
+    buf[2] = (uint8_t)((prof << 6) | (sfi << 2) | ((ch & 4) >> 2));
+    buf[3] = (uint8_t)(((ch & 3) << 6) | (total >> 11));
+    buf[4] = (uint8_t)(total >> 3);
+    buf[5] = (uint8_t)(((total & 7) << 5) | 0x1f); /* buffer fullness 0x7ff: VBR */
+    buf[6] = 0xfc;
+    memcpy(buf + 7, data, size);
+    int r = n_push(p, hi, buf, total, ts_lo, ts_hi); /* copied by the stock push before it returns */
+    count(&C.wrapped);
+    if (r) count(&C.push_fail);
+    return r;
+}
+
+/* ---- the AAC player's bus: errors and PLAYING of its pipeline -------------------------------- */
+struct watch { bus_fn orig; void *player; };
+static int watch_cb(void *bus, void *msg, void *user)
+{
+    struct watch *w = user;
+    int e = errno;
+    pthread_mutex_lock(&g_mx); /* any message of the AAC player (its stop, EOS): the latest counts */
+    if (g_dirty) publish_locked();
+    pthread_mutex_unlock(&g_mx);
+    errno = e;
+    if (msg) {
+        uint32_t type = *(const uint32_t *)((const uint8_t *)msg + MSG_TYPE);
+        void *src = *(void *const *)((const uint8_t *)msg + MSG_SRC);
+        if (type == GST_MESSAGE_ERROR) count(&C.errors);
+        else if (type == GST_MESSAGE_STATE_CHANGED && src && src == *(void *const *)w->player && n_parse) {
+            int old = 0, now = 0, pending = 0;
+            n_parse(msg, &old, &now, &pending);
+            if (now == GST_STATE_PLAYING) count(&C.playing);
+        }
+    }
+    return w->orig(bus, msg, w->player);
+}
+EXPORT unsigned gst_bus_add_watch(void *bus, bus_fn func, void *user)
+{
+    if (!n_watch) return 0;
+    Dl_info i;
+    const char *b = 0;
+    int from_player = dladdr(__builtin_return_address(0), &i) && i.dli_fname && (b = strrchr(i.dli_fname, '/')) &&
+                      !strcmp(b + 1, PLAYER_LIB);
+    if (!from_player || !func || !user) return n_watch(bus, func, user);
+    const uint32_t *c = player_cfg(user);
+    if (c && c[3] == 3 && c[4] == 0xa03) count(&C.pcm_media_players);
+    if (!is_aac(user)) return n_watch(bus, func, user);
+    struct watch *w = malloc(sizeof *w); /* lives as long as the watch; one per player */
+    if (!w) return n_watch(bus, func, user);
+    w->orig = func;
+    w->player = user;
+    count(&C.aac_players);
+    return n_watch(bus, watch_cb, w);
+}

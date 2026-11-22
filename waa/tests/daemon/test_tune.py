@@ -118,6 +118,32 @@ class Tune(test_daemon.Trial):
         self.assertEqual(self.values(), ("0", "1"))
         self.assertFalse(self.note().exists())
 
+    def test_failed_restore_keeps_the_originals_for_the_next_session(self):
+        # adv14 C-1: a daemon killed with the knobs set leaves 1/1 and the note "0 1"; the next
+        # daemon's restore fails (here the files are read-only while it starts), so the note
+        # stays and the knobs read 1/1. Its session must take the originals from that note, not
+        # read 1/1 from /proc as the originals and overwrite the note: the boot's true values
+        # would be lost.
+        d = self.sysctls("1", "1")
+        self.note().write_text("0 1\n")
+        for name in KNOBS:
+            (d / name).chmod(0o444)
+        self.start()
+        self.logged("tcp_tune restore=failed want=0/1 why=previous-daemon")
+        self.assertEqual(self.note().read_text(), "0 1\n")
+        for name in KNOBS:
+            (d / name).chmod(0o644)
+        master, link = self.connect()
+        self.addCleanup(os.close, master)
+        tcp = self.happy(link)
+        self.logged("tcp_tune thin=1/1 was=0/1 from=note")
+        self.assertEqual(self.values(), ("1", "1"))
+        self.assertEqual(self.note().read_text(), "0 1\n")
+        tcp.close()
+        self.logged("tcp_tune restored=0/1 why=disconnected")
+        self.assertEqual(self.values(), ("0", "1"))
+        self.assertFalse(self.note().exists())
+
     def test_absent_files_change_nothing(self):
         tcp = self.session()
         self.logged("tcp_tune n/a why=absent")

@@ -14,7 +14,8 @@
    tmpfs (/var/run) before anything is written, and come back at the
    session's end, at every stop, and at the next daemon start of the same
    boot if a daemon died with them set. Without a readable original, or
-   without the note, nothing is written. */
+   without the note, nothing is written. A note that a failed restore left
+   behind is kept and holds the originals: the knobs may still read 1/1. */
 #define _GNU_SOURCE
 #include "tune.h"
 #include "daemon.h"
@@ -90,6 +91,24 @@ static int write_note(const int value[2])
     return 0;
 }
 
+/* The note's two values; -1 without a readable note (errno ENOENT: none). */
+static int read_note(int value[2])
+{
+    char path[PATH_MAX], text[32], *end;
+    note_path(path, sizeof path);
+    if (read_text(path, text, sizeof text) < 0)
+        return -1;
+    errno = 0;
+    long a = strtol(text, &end, 10), b = *end == ' ' ? strtol(end + 1, &end, 10) : -1;
+    if (errno || a < 0 || b < 0 || a > INT_MAX || b > INT_MAX || strcmp(end, "\n")) {
+        errno = EINVAL;
+        return -1;
+    }
+    value[0] = (int)a;
+    value[1] = (int)b;
+    return 0;
+}
+
 static void drop_note(void)
 {
     char path[PATH_MAX];
@@ -101,16 +120,21 @@ void tune_session_start(void)
 {
     if (applied)
         return;
-    int fd[2] = {-1, -1};
+    int fd[2] = {-1, -1}, now[2];
     const char *why = NULL;
     for (unsigned i = 0; i < 2 && !why; i++) {
         char path[PATH_MAX], text[32];
         knob_path(path, sizeof path, i);
         if (read_text(path, text, sizeof text) < 0)
             why = errno == ENOENT ? "absent" : "unreadable";
-        else if (parse(text, &was[i]))
+        else if (parse(text, &now[i]))
             why = "unreadable";
     }
+    /* A note left by a failed restore holds the boot's originals; the knobs may still read
+       1/1 from that session. It is kept and its values are the ones to restore (adv14 C-1). */
+    int kept = !why && !read_note(was);
+    if (!why && !kept)
+        memcpy(was, now, sizeof was);
     /* Both files must take a write before either changes. */
     for (unsigned i = 0; i < 2 && !why; i++) {
         char path[PATH_MAX];
@@ -119,7 +143,7 @@ void tune_session_start(void)
         if (fd[i] < 0)
             why = errno == ENOENT ? "absent" : "read-only";
     }
-    if (!why && write_note(was))
+    if (!why && !kept && write_note(was))
         why = "note";
     if (!why) {
         int ok = 1;
@@ -139,7 +163,7 @@ void tune_session_start(void)
         return;
     }
     applied = 1;
-    note("tcp_tune thin=1/1 was=%d/%d", was[0], was[1]);
+    note("tcp_tune thin=1/1 was=%d/%d%s", was[0], was[1], kept ? " from=note" : "");
 }
 
 static void restore(const int value[2], const char *why)
@@ -162,21 +186,11 @@ void tune_session_end(const char *why)
 
 void tune_recover(void)
 {
-    char path[PATH_MAX], text[32], *end;
-    note_path(path, sizeof path);
-    if (read_text(path, text, sizeof text) < 0) {
+    int value[2];
+    if (read_note(value)) {
         if (errno != ENOENT)
             note("tcp_tune restore=failed why=previous-daemon note=unreadable");
         return;
     }
-    int value[2];
-    errno = 0;
-    long a = strtol(text, &end, 10), b = *end == ' ' ? strtol(end + 1, &end, 10) : -1;
-    if (errno || a < 0 || b < 0 || a > INT_MAX || b > INT_MAX || strcmp(end, "\n")) {
-        note("tcp_tune restore=failed why=previous-daemon note=unreadable");
-        return;
-    }
-    value[0] = (int)a;
-    value[1] = (int)b;
     restore(value, "previous-daemon");
 }

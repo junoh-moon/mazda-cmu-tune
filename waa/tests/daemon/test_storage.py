@@ -1002,7 +1002,7 @@ class Storage(unittest.TestCase):
         # Every row of the session within the sustained rate: nothing dropped,
         # with the minute fields of the Bluetooth share, BCA's services and noise.
         self.assertNotIn(b"log_rate_limited", history)
-        for field in (b" bt=60/60 ", b" bca=1.3,2.3,4.0,6.3,16.3 cpu_ms=", b" noise=-92 "):
+        for field in (b" bt=6/6 ", b" bca=1.3,2.3,4.0,6.3,16.3 cpu_ms=", b" noise=-92 "):
             self.assertGreaterEqual(history.count(field), 600, field)
         costs = collections.Counter()
         for row in history.splitlines(keepends=True):

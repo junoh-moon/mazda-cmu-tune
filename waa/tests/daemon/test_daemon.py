@@ -4,6 +4,7 @@ import contextlib
 import ctypes
 import hashlib
 import os
+import re
 from pathlib import Path
 import select
 import shutil
@@ -419,6 +420,58 @@ class Trial(unittest.TestCase):
         self.logged("hold_write_ms=")
         if since is not None:
             self.assertLess(time.monotonic() - since, 7)
+
+    def wakeups(self, seconds):
+        """The daemon's wakeups (voluntary and involuntary context switches) and
+        CPU ticks (utime+stime) over a wall-clock interval, each per second."""
+        def count():
+            status = Path(f"/proc/{self.daemon.pid}/status").read_text()
+            stat = Path(f"/proc/{self.daemon.pid}/stat").read_text().rsplit(")", 1)[1].split()
+            return (sum(int(v) for v in re.findall(r"voluntary_ctxt_switches:\s+(\d+)", status)),
+                    int(stat[11]) + int(stat[12]))
+        before = count()
+        time.sleep(seconds)
+        after = count()
+        self.cpu_rate = (after[1] - before[1]) / seconds
+        return (after[0] - before[0]) / seconds
+
+    def test_idle_daemon_sleeps(self):
+        # The car (cmu-20261123-f7c4 boot record): the v1.6.3 daemon used about
+        # 830 system ticks a minute already before any session, from its start
+        # to the projection. Idle with the AP up and no dial, it must sleep:
+        # a few wakeups a second at most (its periodic BCA query, the timers).
+        self.start()
+        time.sleep(1)
+        rate = self.wakeups(4)
+        print(f"idle wakeups/s {rate:.1f} ticks/s {self.cpu_rate:.2f}", flush=True)
+        self.assertLessEqual(rate, 3, f"idle daemon woke {rate:.1f} times a second")
+        self.assertLessEqual(self.cpu_rate, 1 / 60, "idle CPU ticks a second")
+
+    def test_session_daemon_sleeps(self):
+        # The same on the car during the session (~690 ticks a minute): a held
+        # dial waiting for the AP, then a running projection, both sleep.
+        self.start(ready=False)
+        master, link = self.connect()
+        self.addCleanup(os.close, master)
+        self.expect_hold(link)
+        time.sleep(1)
+        held = self.wakeups(3)
+        held_cpu = self.cpu_rate
+        print(f"held wakeups/s {held:.1f} ticks/s {self.cpu_rate:.2f}", flush=True)
+        (self.ap / "ready").touch()
+        tcp = self.happy(link)
+        self.logged("shim=active")
+        time.sleep(1)
+        active = self.wakeups(3)
+        print(f"active wakeups/s {active:.1f} ticks/s {self.cpu_rate:.2f}", flush=True)
+        # (a held dial polls at 180 ms for the AP by design: about 5.5 a second)
+        self.assertLessEqual(held, 7, f"held dial: {held:.1f} wakeups a second")
+        self.assertLessEqual(active, 3, f"active session: {active:.1f} wakeups a second")
+        # Budget: about 10 ticks (0.1 s of CPU) a minute on the car in every phase;
+        # this host is several times faster, so a tenth of that here.
+        self.assertLessEqual(held_cpu, 1 / 60, "held dial CPU ticks a second")
+        self.assertLessEqual(self.cpu_rate, 1 / 60, "active session CPU ticks a second")
+        tcp.close()
 
     def test_handsfree_baseline_and_changes_without_dial(self):
         self.use_clock()
@@ -2708,8 +2761,9 @@ class Trial(unittest.TestCase):
         for service, status in ((2, 3), (4, 0), (6, 3)):
             self.bca_cmd(f"signal {service} {status} 7 100 -")
         self.logged("bca service=6 status=3")
-        # What the sampler opens per second: wlan0's rx_bytes and driver_state, nothing
-        # else (no /proc/net/tcp); the session opened /proc/net/tcp once, to find the connection.
+        # What the sampler opens: wlan0's rx_bytes each second, driver_state every
+        # 10 s (it takes the driver mutex the receive thread needs), nothing else (no
+        # /proc/net/tcp); the session opened /proc/net/tcp once, to find the connection.
         opens = self.root / "opens"
         sources = (str(self.proc.parent), str(self.root / "wlan0"), str(self.root / "debug"))
         sampled = lambda: [p for p in opens.read_text().splitlines() if p.startswith(sources)]
@@ -2717,7 +2771,8 @@ class Trial(unittest.TestCase):
         before = len(sampled())
         # Per second in memory: 1, 2 and 3 Mbit/s, then a quiet stretch. Bit 11
         # of the driver's flags (Bluetooth sensed) in the first second only;
-        # the second has every other bit of the word.
+        # the second has every other bit of the word. driver_state is read in the
+        # first second and again at the minute (10 s later or more): two samples.
         for second, (rx, rxq, ps, flags) in enumerate(((126000, 0x100, 8, 0x80a), (376000, 0x300, 0, 0xf7ff),
                                                        (751000, 0x200, 8, 0)), 1):
             self.rx(rx)
@@ -2726,19 +2781,27 @@ class Trial(unittest.TestCase):
             self.advance(1)
             self.assertNotIn("link kbps=", self.log(), "per-second values written before the minute")
         per_second = sampled()[before:]
-        self.assertEqual(sorted(p.rsplit("/", 1)[1] for p in per_second), ["driver_state"] * 3 + ["rx_bytes"] * 3,
+        self.assertEqual(sorted(p.rsplit("/", 1)[1] for p in per_second), ["driver_state"] + ["rx_bytes"] * 3,
                          per_second)
+        # The receive aggregation agreement can start after the association row
+        # (car, 2026-11-23: rxba=0 read 11 s before the first video frame): it is
+        # read again once a minute and written when it changed.
+        agg = self.root / "debug/ieee80211/phy0/netdev:wlan0/stations/7a:11:22:33:44:55/agg_status"
+        agg.write_text(agg.read_text().replace("06\t\t0\t0x01", "06\t\t1\t0x01"))
         self.tcp(0)
         self.netstat(13, 160, 3)
         (self.proc.parent / "interrupts").write_text(
             "     CPU0 CPU1\n 45: 110 43 GIC 78 wl12xx\n 33: 2400 0 GIC  VPU_CODEC_IRQ\n")
         self.advance(57)
         # cpu_ms: the daemon's own user+system CPU in the minute (getrusage), so its cost is never unseen.
-        self.logged("link kbps=3000/2000/1000 rxq=768/384 ps=3/4 txq=3/3 bt=1/4 n=4 ofo=3 dack=60 to=0 fr=1 prune=0 "
+        self.logged("link kbps=3000/2000/1000 rxq=768/384 ps=2/2 txq=3/3 bt=1/2 n=4 ofo=3 dack=60 to=0 fr=1 prune=0 "
                     "bca=1.3,2.3,4.0,6.3,16.3 cpu_ms=")
         self.assertRegex(self.log(), r"\n\d+ link kbps=3000/\S+ .* bca=\S+ cpu_ms=\d+\n")
         self.assertEqual(sum(p.endswith("/net/tcp") for p in sampled()), 1, sampled())
         self.logged("irq transport=wireless irq=33 count=2400 name=GIC  VPU_CODEC_IRQ")
+        self.logged("radio_assoc flags=AUTH,ASSOC,AUTHORIZED,WME ht=1 htcap=0x016e ampdu=3/5 rxba=0,6 txba=6")
+        # Every phase's resources row carries the daemon's own CPU since its start.
+        self.assertRegex(self.log(), r"resources transport=wireless sample=minute .* self_ms=\d+\n")
         # The spawned probe (station dump, the channel's noise, round trip, once
         # per AP start the hostapd HT state, the phy and the coexistence switch) after the minute.
         self.logged("radio sta=1 sig=-45 txr=65.0 ina=304 mcs=7 sgi=1 noise=-92 rtt=1.234/62.345/203.456 rx=10/10\n", 12)
@@ -2762,8 +2825,9 @@ class Trial(unittest.TestCase):
         self.assertNotIn("survey dump", later)
         self.assertNotIn("ping", later)
         log = self.log()
-        for once in ("radio_ap ", "radio_phy ", "radio_coex ", "radio_assoc "):
+        for once in ("radio_ap ", "radio_phy ", "radio_coex "):
             self.assertEqual(log.count(once), 1, once)
+        self.assertEqual(log.count("radio_assoc "), 2)  # the association, then the one change
         for secret in ("7a:11", "FIXTURE-NETWORK-NAME", "192.168.53.100"):
             self.assertNotIn(secret, log)
         tcp.close()

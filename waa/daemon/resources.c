@@ -87,10 +87,16 @@ static void host_sample(const char *transport, const char *point, struct snapsho
             (void)sscanf(line, "%23s %23s %23s", load[0], load[1], load[2]);
         fclose(fp);
     }
+    /* self_ms: the daemon's own user+system CPU since it started, in every phase
+       (the car's v1.6.3 boot spent ~6 s of it before any session). */
+    struct rusage self;
+    long long self_ms = getrusage(RUSAGE_SELF, &self) ? -1 :
+        (long long)(self.ru_utime.tv_sec + self.ru_stime.tv_sec) * 1000 +
+        (self.ru_utime.tv_usec + self.ru_stime.tv_usec) / 1000;
     note("resources transport=%s sample=%s load=%s,%s,%s free_buf_cache_kib=%ld "
-         "hz=%ld",
+         "hz=%ld self_ms=%lld",
          transport, point, load[0], load[1], load[2], available_kib(),
-         sysconf(_SC_CLK_TCK));
+         sysconf(_SC_CLK_TCK), self_ms);
     fp = proc_file("stat");
     if (!fp)
         return;
@@ -339,6 +345,8 @@ static struct {
     long long cpu_ms;             /* getrusage user+system at the last minute row */
     long long tcpx[NTCPX];
     char debugfs[256], phy[32], sta[64]; /* sta: the station's directory name, memory only */
+    char assoc[320];                      /* the last radio_assoc row */
+    int64_t next_state;                   /* the next driver_state read (every 10 s) */
 } wl;
 static pid_t probe;
 static int probe_fd = -1;
@@ -392,18 +400,22 @@ static int read_small(const char *dir, const char *leaf, char *buf, size_t cap)
     return read_text(path, buf, cap);
 }
 
-/* Once per association: mac80211's flags, HT capability and block-ack state. */
-static void station_rows(void)
+/* Once per association: mac80211's flags, HT capability and block-ack state;
+   again with recheck (once a minute), written only when it changed (the
+   receive agreement can start after the association: car, 2026-11-23). */
+static void station_rows(int recheck)
 {
     char dir[PATH_MAX], name[64], text[2048], flags[128] = "", rx[48] = "", tx[48] = "";
     char cap[16] = "?", ampdu[16] = "?";
     int ht = -1;
     if (!*wl.debugfs || !station_dir(dir, sizeof dir, name)) {
-        wl.sta[0] = 0;
+        wl.sta[0] = wl.assoc[0] = 0;
         return;
     }
-    if (!strcmp(name, wl.sta))
+    if (!strcmp(name, wl.sta) && !recheck)
         return;
+    if (strcmp(name, wl.sta))
+        wl.assoc[0] = 0;
     strcpy(wl.sta, name);
     if (read_small(dir, "flags", text, sizeof text) > 0)
         for (char *save, *f = strtok_r(text, "\n", &save); f; f = strtok_r(NULL, "\n", &save))
@@ -429,8 +441,13 @@ static void station_rows(void)
             if (on_tx)
                 snprintf(tx + strlen(tx), sizeof tx - strlen(tx), "%s%u", *tx ? "," : "", tid);
         }
-    note("radio_assoc flags=%s ht=%d htcap=%s ampdu=%s rxba=%s txba=%s", *flags ? flags : "-", ht, cap,
-         ampdu, *rx ? rx : "-", *tx ? tx : "-");
+    char row[sizeof wl.assoc];
+    snprintf(row, sizeof row, "radio_assoc flags=%s ht=%d htcap=%s ampdu=%s rxba=%s txba=%s", *flags ? flags : "-",
+             ht, cap, ampdu, *rx ? rx : "-", *tx ? tx : "-");
+    if (strcmp(row, wl.assoc)) {
+        strcpy(wl.assoc, row);
+        note("%s", row);
+    }
 }
 
 /* debugfs for the session: the one already mounted, else ours until the end. */
@@ -599,8 +616,13 @@ static void link_second(int64_t now)
             wl.rxq_max = rxq;
     } else
         wl.lport = 0; /* looked for again at the next minute row, not before */
-    driver_state();
-    station_rows();
+    /* driver_state takes the driver's mutex, which wl12xx's receive thread also
+       needs: every 10 s, not every second; the station listing with it. */
+    if (now >= wl.next_state) {
+        wl.next_state = now + 10000;
+        driver_state();
+        station_rows(0);
+    }
 }
 
 /* BCA's latest status per stock Bluetooth service: 1 hands-free, 2 music,
@@ -661,6 +683,8 @@ static void link_minute(void)
     note("%s", row);
     if (wl.on && !wl.lport)
         receiver_find();
+    if (wl.on)
+        station_rows(1);
     wl.n = wl.rxq_n = wl.rxq_max = wl.ps_set = wl.ps_n = wl.txq_max = wl.bt_set = wl.bt_n = 0;
     wl.rxq_sum = wl.txq_sum = 0;
 }
@@ -675,6 +699,7 @@ static void link_start(void)
     wl.last_ms = wpp_now_ms();
     wl.last_rx = wlan_counter("rx_bytes");
     wl.next = wl.last_ms + 1000;
+    wl.next_state = wl.last_ms;
     tcpx_read(wl.tcpx);
     struct rusage self;
     if (!getrusage(RUSAGE_SELF, &self))
@@ -683,7 +708,7 @@ static void link_start(void)
     receiver_find();
     probe_off = 0;
     debugfs_start();
-    station_rows();
+    station_rows(0);
 }
 
 static void link_end(void)

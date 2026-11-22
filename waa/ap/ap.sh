@@ -499,6 +499,9 @@ start_child() {
 # Returns 1 when hostapd exited ($failed: the reason to die with) or a tuned
 # hostapd never reported ENABLED; $fell: the reason a tuned start falls back.
 start_ap() {
+    # A stop request since the last check (one during the try mark's sync, or
+    # while a refused tuned hostapd was stopped) launches nothing (adv13b 1).
+    [ ! -f "$s/stop" ] || { log "stopped before the radio start profile=$profile"; exit 0; }
     start_child hostapd hostapd "$s/hostapd.conf" || {
         failed="could not start hostapd, inspect $s/hostapd.log"; fell=tuned-exited; return 1; }
     start_child dhcp udhcpd -f "$s/dhcp.conf" || die "could not start dhcp, inspect $s/dhcp.log"

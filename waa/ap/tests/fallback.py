@@ -26,6 +26,17 @@ def config_rows(text):
     return [row for row in rows_of(text) if row.startswith("hostapd_config ")]
 
 
+def stopped_start(d, env):
+    """One "up" that a stop request ends by itself (the hook in place creates the stop file);
+    returns its rows. The worker exits 0 after an orderly cleanup."""
+    (d / "hostapd-configs").unlink(missing_ok=True)
+    r = subprocess.run([ap, "up", "6", "5288"], env=env, input=CREDS, text=True,
+                       capture_output=True, timeout=90)
+    assert r.returncode == 0, r.stderr
+    assert "session resources released" in r.stderr, r.stderr
+    return r.stderr
+
+
 def session(d, env):
     """One "up" to ready, then "down"; returns the worker's rows and the config in force."""
     (d / "hostapd-configs").unlink(missing_ok=True)
@@ -135,4 +146,33 @@ with tempfile.TemporaryDirectory(prefix="waa-ap-fallback-") as tmp:
     assert config_rows(r.stderr) == ["hostapd_config profile=plain reason=remembered"], r.stderr
     (d / "fail-hostapd").unlink()
     assert not (d / "ap/hostapd.conf").exists() and not (d / "ap/hostapd.plain").exists()
-print("PASS tuned AP configuration, same-start fallback to the plain one, remembered refusal")
+    # Stop requests around the tuned try (TURN OFF, SAVE LOGS, an INSTALL's stop:
+    # the owner can press INSTALL at 45-51 s, the radio starts at about 50 s).
+    (d / MARK).unlink(missing_ok=True)
+    hook = d / "bin/sync"
+    hook.write_text('#!/bin/sh\n[ ! -f "$FIXTURE/stop-at-sync" ] || touch "$WAA_AP_RUN/stop"\nexec /bin/sync "$@"\n')
+    hook.chmod(0o755)
+    # (adv13b finding 1) A stop that arrives while the try mark is synced: no
+    # child is launched at all.
+    (d / "stop-at-sync").touch()
+    before = (d / "calls").read_text()
+    rows = stopped_start(d, env)
+    assert "waa-ap: stopped before the radio start profile=tuned\n" in rows, rows
+    later = (d / "calls").read_text()[len(before):]
+    assert not (d / "hostapd-configs").exists() and "\nhostapd " not in "\n" + later, later
+    assert "\nudhcpd " not in "\n" + later, later
+    (d / "stop-at-sync").unlink()
+    (d / TRY).unlink(missing_ok=True)
+    # A stop that comes once the tuned try has failed (while the tuned hostapd is
+    # stopped for the fallback): the plain file is not launched.
+    env["WAA_AP_READY_ROUNDS"] = "3"
+    (d / "refuse-tuned").write_text("HT_SCAN")
+    (d / "stop-on-term").touch()
+    rows = stopped_start(d, env)
+    assert (d / "hostapd-configs").read_text() == "tuned\n", rows
+    assert "waa-ap: stopped before the radio start profile=plain\n" in rows, rows
+    (d / "stop-on-term").unlink()
+    (d / "refuse-tuned").unlink()
+    (d / TRY).unlink(missing_ok=True)
+    hook.unlink()
+print("PASS tuned AP configuration, same-start fallback to the plain one, remembered refusal, stops before a launch")

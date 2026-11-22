@@ -177,4 +177,17 @@ with tempfile.TemporaryDirectory(prefix="waa-ash-") as tmp:
     assert r.returncode == 17 and "session resources released" in r.stderr, r
     m = re.search(r"waa-ap: radio_scan n/a why=timeout ms=(\d+)\n", r.stderr)
     assert m and 3500 <= int(m[1]) <= 6000, r.stderr
+    (d / "scan-hangs").unlink()
+    # adv13b finding 1 on the car's ash: a stop request that arrives while the
+    # tuned try mark is synced launches neither hostapd nor DHCP.
+    env["WAA_STATE"] = str(d / "state-stop")
+    (d / "state-stop").mkdir(mode=0o700)
+    (d / "bin/sync").write_text('#!/bin/sh\ntouch "$WAA_AP_RUN/stop"\nexec /bin/sync "$@"\n')
+    (d / "bin/sync").chmod(0o755)
+    before = (d / "calls").read_text()
+    r = up()
+    later = (d / "calls").read_text()[len(before):]
+    assert r.returncode == 0 and "stopped before the radio start profile=tuned" in r.stderr, r
+    assert "\nhostapd " not in "\n" + later and "\nudhcpd " not in "\n" + later, later
+    (d / "bin/sync").unlink()
 print("PASS stock ash up/status/down, private bus, owned rules, children, no-adapter refusals, the car's timeout and the bounded scan")

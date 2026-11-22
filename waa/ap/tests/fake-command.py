@@ -233,6 +233,8 @@ elif name == "hostapd_cli":
           f"beacon_int=100\ndtim_period={1 if tuned() else 2}\nbss[0]=wlan0\nbssid[0]=02:10:20:30:40:50\n"
           "ssid[0]=FIXTURE-NETWORK-NAME\n"
           f"num_sta[0]={len(stations())}", flush=True)
+    if (d / "stop-on-status").exists():  # a stop request while the worker waits for ENABLED
+        (d / "ap/stop").touch()
     if state == "COUNTRY_UPDATE":
         (d / "country-status-read").touch()
 elif name == "hostapd":
@@ -250,6 +252,10 @@ elif name == "hostapd":
         while not (d / "country-status-read").exists():
             time.sleep(.025)
         sys.exit(3)
+    if (d / "stop-on-term").exists():
+        # A stop request (TURN OFF, SAVE LOGS) that arrives while this hostapd is being stopped.
+        import signal
+        signal.signal(signal.SIGTERM, lambda *_: ((d / "ap/stop").touch(), os._exit(0)))
     if (d / "hostapd-exit-delay").exists():
         # A hostapd that needs this long after TERM (driver teardown on the car).
         import signal

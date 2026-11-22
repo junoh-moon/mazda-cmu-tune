@@ -62,9 +62,17 @@ idle_mode() {
     return "$1"
 }
 
+# The readiness reads below run at each status (twice per dial) and each
+# readiness round, at ~60 ms a spawn on the car at boot: matched in the shell
+# (a here-document of this size is no process in ash), not by a pipe to awk/grep.
 have_addr() {
     ips=$(ip -o -4 addr show dev wlan0) || return 2
-    printf '%s\n' "$ips" | awk -v cidr="$ap_ip/24" '$3=="inet" && $4==cidr {ok=1} END {exit !ok}'
+    while read -r f1 f2 family cidr rest; do
+        [ "$family $cidr" != "inet $ap_ip/24" ] || return 0
+    done <<IPS
+$ips
+IPS
+    return 1
 }
 
 # Each child has a private config argument. Verify its proc start time as well
@@ -76,17 +84,19 @@ identity() {
     tr '\000' '\n' 2>/dev/null < "/proc/$pid/cmdline" | has_line "$s/$1.conf"
 }
 
+# One listing of DHCP's descriptors (BusyBox ls -l: "N -> socket:[inode]"),
+# not one readlink per descriptor.
 dhcp_live() {
     identity dhcp || return 1
     inodes=$(awk '$2 ~ /:0043$/ {print $10}' "$net/udp") || return 1
+    [ -n "$inodes" ] && fds=$(ls -l "/proc/$pid/fd" 2>/dev/null) || return 1
     for inode in $inodes; do
-        for fd in /proc/"$pid"/fd/*; do
-            [ "$(readlink "$fd" 2>/dev/null)" != "socket:[$inode]" ] || return 0
-        done
+        case $fds in *" -> socket:[$inode]"*) return 0;; esac
     done
     return 1
 }
 
+hex2=':[0-9a-fA-F][0-9a-fA-F]'   # one ":xx" of a MAC address, as a case pattern
 facts() {
     bssid=unknown; actual_chan=unknown; freq=unknown; ip=unknown; dhcp=down
     enabled=no; raw_state=none
@@ -109,7 +119,7 @@ STATUS
     dhcp_live && dhcp=up
     [ "$enabled" = yes ] && [ "$dhcp" = up ] && [ "$ip" = "$ap_ip" ] &&
         [ "$actual_chan" = "$channel" ] && [ "$freq" = "$((2407+5*channel))" ] &&
-        printf '%s\n' "$bssid" | grep -Eiq '^[0-9a-f][02468ace](:[0-9a-f]{2}){5}$' &&
+        case $bssid in [0-9a-fA-F][02468aceACE]$hex2$hex2$hex2$hex2$hex2) ;; *) false;; esac &&
         [ "$bssid" != 00:00:00:00:00:00 ] &&
         dhcp_rule -C && tcp_rule -C
 }

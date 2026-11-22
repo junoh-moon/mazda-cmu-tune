@@ -112,6 +112,11 @@ with tempfile.TemporaryDirectory(prefix="waa-ap-fast-") as t:
     (d / "state").mkdir(mode=0o700)
     (d / "bin/sleep").write_text('#!/bin/sh\necho "sleep $PPID $*" >> "$FIXTURE/calls"\nexec /bin/sleep "$@"\n')
     (d / "bin/sleep").chmod(0o755)
+    # The daemon's guard in place of the shell's own checks, so the status cases below do not end the
+    # session: it only waits for the stop request.
+    (d / "bin/guard").write_text('#!/bin/sh\nwhile [ ! -f "$WAA_AP_RUN/stop" ]; do /bin/sleep 0.05; done\n')
+    (d / "bin/guard").chmod(0o755)
+    env["WAA_GUARD"] = str(d / "bin/guard")
     p = subprocess.Popen([AP, "up", "6", "5288"], env=env, text=True, stdin=subprocess.PIPE)
     try:
         p.stdin.write("AA test\n12345678\n")
@@ -122,6 +127,28 @@ with tempfile.TemporaryDirectory(prefix="waa-ap-fast-") as t:
         waits = [c.split()[2] for c in calls[:first_read] if c.startswith(f"sleep {p.pid} ")]
         assert "1" not in waits, calls[:first_read]
         assert sum(c.startswith("iptables -C ") for c in calls) == 4, calls
+        # What a live status accepts: hostapd's BSSID (a unicast address, any case, never all
+        # zero), the AP's own /24 on wlan0, and DHCP's identity holding the UDP port 67 socket.
+        def ready():
+            r = subprocess.run([AP, "status"], env=env, capture_output=True, text=True, timeout=25)
+            return r.returncode == 0 and "ready=yes\n" in r.stdout
+        assert ready()
+        for bssid, ok in (("02:AB:cd:30:40:50", True), ("03:10:20:30:40:50", False), ("00:00:00:00:00:00", False),
+                          ("02:10:20:30:40", False), ("02:10:20:30:40:5g", False), ("02:10:20:30:40:50:60", False),
+                          ("2:10:20:30:40:50", False)):
+            (d / "bssid").write_text(bssid)
+            assert ready() is ok, bssid
+        (d / "bssid").unlink()
+        for cidr in ("192.168.53.1/16", "192.168.53.10/24", "192.168.53.1/24"):
+            (d / "address").write_text(cidr)
+            assert ready() is (cidr == "192.168.53.1/24"), cidr
+        udp = (d / "net/udp").read_text()
+        port, inode = udp.split()[1], udp.split()[9]
+        for table, ok in ((udp.replace(port, port[:-4] + "0044"), False),
+                          (udp.replace(" " + inode, " 1" + inode), False),
+                          ("0: 00000000:0044 0 07 0 0 0 0 0 1\n" + udp, True)):
+            (d / "net/udp").write_text(table)
+            assert ready() is ok, table
         subprocess.run([AP, "down"], env=env, capture_output=True, timeout=30)
         assert p.wait(30) == 0
     finally:

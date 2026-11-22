@@ -10,7 +10,9 @@ still honour it); TURN OFF, and a rebaseline while wireless is off, remove the d
 mode file; REMOVE (menu 4) and an install that does not prepare wireless leave none of them. Each derived
 file is the LIVE /etc file (the stock NA 74.00.324A attribute files, copied into the fixture root from
 MX5DR_STOCK_ROOT) with a header line and the media type changed, nothing else (the video settings byte
-for byte); a live file in which the media type is not found exactly once gives no file.
+for byte); a live file in which the media type is not found exactly once gives no file. The derived files are made only on the pinned stock media
+player library (usr/lib/libaap_adplayer.so, NA 74.00.324A): the AAC adapter's slot repair, without which
+an AAC advert can be silent, is built for that file alone (waa/aacfix/README.md "Slot repair").
 """
 import re
 import shutil
@@ -22,6 +24,7 @@ import test_waa_install as w
 
 STREAM = ('aap-ucp.aac.xml', 'aap-plain.aac.xml')
 LIVE = {'aap-ucp.aac.xml': 'etc/aap_system_attributes_UCP.xml', 'aap-plain.aac.xml': 'etc/aap_system_attributes.xml'}
+PLAYER = 'usr/lib/libaap_adplayer.so'  # the stock media player library the slot repair is built for
 
 
 def setUpModule():
@@ -35,7 +38,7 @@ def tearDownModule():
 class Stream(w.WithGuard):
     def setUp(self):
         super().setUp()
-        for rel in LIVE.values():
+        for rel in list(LIVE.values()) + [PLAYER]:
             (self.root / rel).parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(test_packaging.STOCK / rel, self.root / rel)
 
@@ -153,6 +156,28 @@ class Stream(w.WithGuard):
         self.turn_off()
         self.turn_on()
         self.assertEqual((self.files(), self.mode()), (['stream-mode'], 'aac\n'))
+
+    def test_unpinned_player_library_gives_no_derived_file(self):
+        aac = ['aap-plain.aac.xml', 'aap-ucp.aac.xml', 'stream-mode']
+        self.menu1()
+        # control: the pinned library and a mode that says aac derive the files at a rebaseline
+        (self.base / 'waa/stream-mode').write_text('aac\n')
+        self.rebaseline()
+        self.assertEqual((self.files(), self.mode()), (aac, 'aac\n'))
+        # one byte more than the pinned build: the slot repair would stay unarmed, so no AAC advert is prepared
+        with (self.root / PLAYER).open('ab') as f:
+            f.write(b'\0')
+        self.rebaseline()
+        self.assertEqual((self.files(), self.mode()), (['stream-mode'], 'aac\n'))
+        # a symlink in its place is not the pinned file either
+        (self.root / PLAYER).unlink()
+        (self.root / PLAYER).symlink_to(test_packaging.STOCK / PLAYER)
+        self.rebaseline()
+        self.assertEqual(self.files(), ['stream-mode'])
+        # and none at all
+        (self.root / PLAYER).unlink()
+        self.rebaseline()
+        self.assertEqual(self.files(), ['stream-mode'])
 
     def test_every_install_branch_leaves_the_files_of_the_setting(self):
         """Each way through INSTALL's turn-on block ends with the stream files exactly while

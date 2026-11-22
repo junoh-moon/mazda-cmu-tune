@@ -11,7 +11,7 @@
 
 static size_t g_last;
 static int g_ret;
-static uint8_t g_first;
+static uint8_t g_first, g_head[8];
 
 int gst_media_audio_player_play(void *p, int hi, int a, int b) { (void)p; (void)hi; (void)a; (void)b; return 0; }
 int gst_media_audio_player_push_buffer(void *p, int hi, const uint8_t *d, size_t n, uint32_t lo, uint32_t th)
@@ -19,6 +19,8 @@ int gst_media_audio_player_push_buffer(void *p, int hi, const uint8_t *d, size_t
     (void)p; (void)hi; (void)lo; (void)th;
     g_last = n;
     g_first = n ? d[0] : 0;
+    memset(g_head, 0, sizeof g_head);
+    memcpy(g_head, d, n < sizeof g_head ? n : sizeof g_head);
     return g_ret;
 }
 unsigned gst_bus_add_watch(void *bus, void *func, void *user) { (void)bus; (void)func; (void)user; return 1; }
@@ -29,4 +31,5 @@ static int bus_cb(void *bus, void *msg, void *user) { (void)bus; (void)msg; (voi
 void standin_construct(void *player) { gst_bus_add_watch((void *)1, (void *)bus_cb, player); }
 size_t standin_last(void) { return g_last; }
 uint8_t standin_first(void) { return g_first; }
+uint8_t standin_byte(unsigned i) { return i < sizeof g_head ? g_head[i] : 0; }
 void standin_ret(int r) { g_ret = r; }

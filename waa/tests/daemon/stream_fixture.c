@@ -74,6 +74,11 @@ static void r20(struct stream_in *in)
     strcpy(in->file_mode, "stock");
     in->pcm_bytes = 1; in->gap1000 = 9; in->gap_max = 9000; in->gap_at = 5000;
 }
+/* the adapter opened the live file although the shim handed on the derived one (the slot repair not armed): a
+ * stock start, said on the row; the file is not touched */
+static void r29(struct stream_in *in) { r18(in); strcpy(in->offer, "stock"); strcpy(in->armed, "0"); }
+/* the phone's PCM was played through the slot repair in an aac start that listed AAC first: still phone-pcm */
+static void r30(struct stream_in *in) { r18(in); in->pcm_starts = 2; in->slot_moved = 1; strcpy(in->offer, "aac"); strcpy(in->first, "aac"); }
 static void table(void)
 {
     struct { const char *what; void (*set)(struct stream_in *); const char *next, *why, *media; unsigned misses; } rows[] = {
@@ -106,6 +111,8 @@ static void table(void)
         {"the file already says stock: nothing lifts it", r16, "stock", "-", "none", 0},
         {"AAC played with long arrival gaps and almost no bytes: the gaps never lower the mode", r19, "aac", "-", "aac", 0},
         {"PCM in a stock-file start with arrival gaps: nothing", r20, "stock", "-", "pcm", 0},
+        {"the adapter kept the stock file (slot repair unarmed): no judgement, the row says why", r29, "aac", "slot-unarmed", "pcm", 0},
+        {"the phone took the PCM sink although AAC was listed first: phone-pcm", r30, "stock", "phone-pcm", "pcm", 0},
     };
     for (unsigned i = 0; i < sizeof rows / sizeof *rows; i++) {
         struct stream_in in = base();
@@ -117,6 +124,18 @@ static void table(void)
               out.media, out.misses);
     }
     printf("ok the fallback table: %u rows\n", (unsigned)(sizeof rows / sizeof *rows));
+    struct { long long starts, pcm_starts; const char *player; } pl[] = {
+        {0, 0, "none"}, {1, 0, "aac"}, {0, 3, "pcm"}, {2, 1, "both"}};
+    for (unsigned i = 0; i < sizeof pl / sizeof *pl; i++) {
+        struct stream_in in = base();
+        struct stream_out out;
+        in.starts = pl[i].starts;
+        in.pcm_starts = pl[i].pcm_starts;
+        stream_decide(&in, &out);
+        CHECK(out.player && !strcmp(out.player, pl[i].player), "media_player for %lld AAC and %lld PCM Starts: %s",
+              pl[i].starts, pl[i].pcm_starts, out.player ? out.player : "(null)");
+    }
+    printf("ok media_player: which media player the phone's Starts reached\n");
 }
 
 static void put(const char *path, const char *text)
@@ -136,7 +155,7 @@ static int has_row(const char *want)
     return read_text(path, buf, sizeof buf) > 0 && strstr(buf, want);
 }
 /* the newest row ends with want */
-static int last_row(const char *want)
+static int last_row_any(const char *want)
 {
     char path[512], buf[65536];
     snprintf(path, sizeof path, "%s/daemon.log", getenv("WAA_STATE"));
@@ -147,6 +166,25 @@ static int last_row(const char *want)
     row = row ? row + 1 : buf;
     size_t k = strlen(row), w = strlen(want);
     return k >= w && !strcmp(row + k - w, want);
+}
+/* the newest row that is not a stream-repair row ends with want */
+static int last_row(const char *want)
+{
+    char path[512], buf[65536];
+    snprintf(path, sizeof path, "%s/daemon.log", getenv("WAA_STATE"));
+    ssize_t n = read_text(path, buf, sizeof buf);
+    if (n <= 0 || buf[n - 1] != '\n') return 0;
+    buf[n - 1] = 0;
+    for (char *row; (row = strrchr(buf, '\n')) || buf[0];) {
+        char *r = row ? row + 1 : buf;
+        if (!strstr(r, " stream-repair ")) {
+            size_t k = strlen(r), w = strlen(want);
+            return k >= w && !strcmp(r + k - w, want);
+        }
+        if (!row) return 0;
+        *row = 0;
+    }
+    return 0;
 }
 static const char *mode_text(void)
 {
@@ -283,13 +321,77 @@ static void files(void)
            "is never written, misses persist and clear\n");
 }
 
-int main(void)
+
+/* The slot repair's row (stream-repair), in its own process (the daemon's row credit, storage.c admit_row, is
+ * one burst of 6 KiB: files() spends most of it). Written after the stream row only when the adapter took part
+ * in an AAC offer (offer=aac|stock) or repaired the slot; never in a stock start. */
+static void repair_rows(void)
+{
+    char shim[512], aac[512];
+    snprintf(shim, sizeof shim, "%s/state", getenv("WAA_DIR"));
+    snprintf(aac, sizeof aac, "%s/state", getenv("WAA_AAC_DIR"));
+    const char *mode = getenv("WAA_STREAM_MODE");
+    put(shim, "gen=x seq=1 ready=1 xml=derived stream=aac xml_why=ok\n");
+    /* the owner's car, 2026-11-23, as it would read with the repair: PCM played through the moved slot */
+    put(mode, "aac\n");
+    put(aac, "aacfix=1 pid=12 resolved=1 aac_players=0 pcm_media_players=0 starts=0 wrapped=0 pcm_media_pushes=0 "
+             "armed=1 pcm_starts=0 slot_moved=0 reactivated=0 offer=aac first=aac\n");
+    stream_init();
+    put(aac, "aacfix=1 pid=12 resolved=1 aac_players=1 pcm_media_players=1 starts=0 configs=0 bad_config=0 no_config=0 "
+             "wrapped=0 adts=0 oversize=0 push_fail=0 errors=0 playing=0 start_ms=0 playing_ms=0 pcm_media_pushes=2664 "
+             "pcm_bytes=21823488 armed=1 pcm_starts=4 slot_moved=1 reactivated=0 offer=aac first=aac\n");
+    stream_session_end(1, 1);
+    CHECK(has_row("media=pcm aac_frames=0 aac_err=0 aac_starts=0 playing=0 next=stock why=phone-pcm misses=0 ")
+          && last_row_any("stream-repair media_player=pcm slot_moved=1 reactivated=0 armed=1 offer=aac first=aac defaulted=0 asc=-"),
+          "the slot repair's row after the car's PCM session");
+    CHECK(!strcmp(mode_text(), "stock\nwhy=phone-pcm\n"), "mode after the car's PCM session: %s", mode_text());
+    /* the adapter kept the stock file (offer=stock): a stock start, why=slot-unarmed, the file untouched */
+    put(mode, "aac\n");
+    put(aac, "aacfix=1 pid=13 resolved=1 aac_players=0 pcm_media_players=0 starts=0 wrapped=0 pcm_media_pushes=0 "
+             "armed=0 offer=stock first=-\n");
+    stream_offer_start();
+    put(aac, "aacfix=1 pid=13 resolved=1 aac_players=0 pcm_media_players=1 starts=0 wrapped=0 pcm_media_pushes=900 "
+             "pcm_starts=1 armed=0 offer=stock first=-\n");
+    stream_session_end(1, 1);
+    CHECK(has_row("media=pcm aac_frames=0 aac_err=0 aac_starts=0 playing=0 next=aac why=slot-unarmed misses=0 ")
+          && last_row_any("stream-repair media_player=pcm slot_moved=0 reactivated=0 armed=0 offer=stock first=-"
+                       " defaulted=0 asc=-"),
+          "the slot-unarmed row");
+    CHECK(!strcmp(mode_text(), "aac\n"), "the mode file changed in a slot-unarmed start: %s", mode_text());
+    /* AAC without a configuration from the phone: framed with the advertised default, said on the row */
+    put(shim, "gen=x seq=1 ready=1 xml=derived stream=aac xml_why=ok\n");
+    put(mode, "aac\n");
+    put(aac, "aacfix=1 pid=15 resolved=1 aac_players=1 starts=0 wrapped=0 armed=1 offer=aac first=aac defaulted=0\n");
+    stream_offer_start();
+    put(aac, "aacfix=1 pid=15 resolved=1 aac_players=1 starts=1 wrapped=400 configs=0 playing=1 start_ms=1000 "
+             "playing_ms=1100 unit_ms=1050 armed=1 offer=aac first=aac defaulted=1\n");
+    stream_session_end(1, 1);
+    CHECK(has_row("media=aac aac_frames=400 aac_err=0 aac_starts=1 playing=1 next=aac why=- ")
+          && last_row_any("stream-repair media_player=aac slot_moved=0 reactivated=0 armed=1 offer=aac first=aac "
+                          "defaulted=1 asc=-"), "the default-framing row");
+    /* a stock start (no offer, nothing repaired): no stream-repair row */
+    put(shim, "gen=x seq=1 ready=1 xml=stock stream=stock xml_why=mode-stock\n");
+    put(aac, "aacfix=1 pid=14 resolved=1 pcm_media_players=1 pcm_media_pushes=0 pcm_starts=0 armed=1\n");
+    stream_offer_start();
+    put(aac, "aacfix=1 pid=14 resolved=1 pcm_media_players=1 pcm_media_pushes=500 pcm_starts=1 armed=1\n");
+    stream_session_end(1, 1);
+    CHECK(last_row_any("stream mode=stock xml=stock media=pcm aac_frames=0 aac_err=0 aac_starts=0 playing=0 next=aac why=- misses=0 aac_bytes=0 pcm_bytes=0 audio_ms=0 gap200=0 gap1000=0 gap_max=0 "
+                       "gap_at=- push_wait=0 wait_run=0"), "a stream-repair row in a stock start");
+    printf("ok the slot repair's row: after the stream row of an AAC offer (media_player, slot moves, armed, offer, "
+           "first), slot-unarmed keeps the file, none in a stock start\n");
+}
+
+int main(int argc, char **argv)
 {
     struct record r;
     memset(&r, 0, sizeof r);
     if (storage_open(&r)) { printf("FAIL storage_open\n"); return 1; }
-    table();
-    files();
+    if (argc > 1 && !strcmp(argv[1], "repair"))
+        repair_rows();
+    else {
+        table();
+        files();
+    }
     printf(fails ? "STREAM FAIL\n" : "STREAM PASS\n");
     return fails != 0;
 }

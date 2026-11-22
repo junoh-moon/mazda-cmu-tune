@@ -6,22 +6,35 @@
  * start: it only rewrites stream-mode (installer directory) for the next one, and never creates it
  * (absent = stock: TURN OFF, REMOVE). The table (stream_decide):
  *   - AAC seen broken in an aac start (the adapter counted an error on the AAC player's bus, a failed
- *     or oversize push, a missing or invalid codec configuration, or no PLAYING within 5 s of the
+ *     or oversize push, a codec configuration that is not AAC-LC (HE-AAC: bad_config, its units passed
+ *     raw as no_config; a missing one is framed with the advertised default), or no PLAYING within 5 s of the
  *     first audio, wrapped or ADTS, after the phone's latest AAC Start) -> stock, why=aac-<what>. Lifted only by a new
  *     INSTALL (the installer writes aac again); TURN OFF and TURN ON keep the file.
  *   - A derived start whose session was accepted (TCP) but never reached CONNECTED counts a miss; two
  *     misses in a row without a CONNECTED derived session in between -> stock, why=derived-no-connect.
  *     A CONNECTED derived session clears the count.
- *   - The phone sent its media as PCM in an aac start (the PCM media sink the receiver keeps cannot play
- *     there: the stock player activates the AAC player only): PCM media pushes and no AAC frames
- *     -> stock, why=phone-pcm.
+ *   - The phone sent its media as PCM in an aac start: PCM media pushes and no AAC frames -> stock,
+ *     why=phone-pcm. The AAC adapter's slot repair makes that PCM audible (waa/aacfix/README.md "Slot repair"),
+ *     but the phone did not take the AAC sink although it was offered (first, when the receiver is the pinned
+ *     build), so the next start offers what the phone uses.
+ *   - The adapter kept the stock file although the shim handed on the derived one (offer=stock: the slot repair
+ *     was not armed in aap_service): a stock start; why=slot-unarmed on the row, the file is not changed.
  * The media rules use only the counts since this offer started (stream_offer_start) and only for a session
  * the phone reached (TCP accepted).
  * Row: stream mode=<aac|stock|-> xml=<derived|stock|-> media=<aac|pcm|none> aac_frames=<n> aac_err=<n>
  *      aac_starts=<n> playing=<0|1> next=<aac|stock|-> why=<reason|-> misses=<n>
  *      aac_bytes=<n> pcm_bytes=<n> audio_ms=<n> gap200=<n> gap1000=<n> gap_max=<ms> gap_at=<ms|->
  *      push_wait=<n> wait_run=<n>
- * The last nine are evidence for the owner (waa/daemon/README.md "Stream mode"), never a fallback. */
+ * then, when the adapter took part in an AAC offer (offer=aac|stock) or repaired the slot, a second row:
+ *      stream-repair media_player=<aac|pcm|both|none> slot_moved=<n> reactivated=<n> armed=<0|1|->
+ *      offer=<aac|stock|-> first=<aac|pcm|-> defaulted=<n> asc=<hex|->
+ * (defaulted: AAC Starts framed with the advertised default because the phone sent no configuration; asc: the
+ * phone's last valid AudioSpecificConfig)
+ * aac_bytes..wait_run are evidence for the owner (waa/daemon/README.md "Stream mode"), never a fallback;
+ * media_player (which media player the phone's Starts reached), slot_moved and reactivated (the adapter's slot
+ * repairs) likewise; armed, offer and first are the adapter's state of this aap_service process ("-": an older
+ * adapter, or the derived file never opened). The phone's setup codec is not visible to the adapter: the
+ * receiver logs it (OEM log, ADSINK_CB "Setup callback for StreamType=AAP_AUDIO_STREAM_MEDIA. CodecType=<n>"). */
 #define _GNU_SOURCE
 #include "daemon.h"
 #include "stream.h"
@@ -35,7 +48,8 @@
 
 static const char *const keys[] = {"pid", "starts", "wrapped", "errors", "push_fail", "oversize", "no_config",
                                    "bad_config", "pcm_media_players", "pcm_media_pushes", "aac_bytes",
-                                   "pcm_bytes", "audio_ms", "gap200", "gap1000", "adts", "push_wait"};
+                                   "pcm_bytes", "audio_ms", "gap200", "gap1000", "adts", "push_wait", "pcm_starts",
+                                   "slot_moved", "reactivated", "defaulted"};
 enum { NKEYS = sizeof keys / sizeof *keys };
 static long long base[NKEYS];   /* the adapter's counters at the end of the previous session */
 static long long base_start; /* start_ms already judged */
@@ -75,6 +89,11 @@ void stream_decide(const struct stream_in *in, struct stream_out *out)
     long long frames = in->wrapped + in->adts;
     out->media = frames > 0 ? "aac" : in->pcm_media_pushes > 0 ? "pcm" : in->starts > 0 ? "aac"
                : in->pcm_media_players > 0 ? "pcm" : "none";
+    out->player = in->starts > 0 && in->pcm_starts > 0 ? "both" : in->starts > 0 ? "aac" : in->pcm_starts > 0 ? "pcm" : "none";
+    if (!strcmp(in->xml, "derived") && !strcmp(in->mode, "aac") && !strcmp(in->offer, "stock")) {
+        out->why = "slot-unarmed"; /* the adapter opened the live file instead: a stock start, the file stays */
+        return;
+    }
     int derived = !strcmp(in->xml, "derived") && !strcmp(in->mode, "aac");
     if (!derived || strcmp(in->file_mode, "aac")) return; /* stock starts and a lowered file: nothing */
     /* media evidence counts only for a session the phone reached (TCP accepted): the counts start at the
@@ -85,9 +104,8 @@ void stream_decide(const struct stream_in *in, struct stream_out *out)
                      * phone, also after earlier music of the session) plays nothing */
                     : in->starts && in->unit_ms >= in->start_ms && in->unit_ms && !in->playing
                       && in->now_ms - in->unit_ms >= 5000 ? "aac-not-playing"
-                    /* the receiver keeps a PCM media sink beside the AAC one, but the stock player has one slot per
-                     * stream id and the audio manager's activation reaches the AAC player only: media the phone
-                     * sends as PCM in an aac start is never played */
+                    /* the phone used the PCM sink the receiver keeps beside the AAC one: audible with the slot
+                     * repair, but nothing to gain from offering AAC to this phone */
                     : in->pcm_media_pushes && !frames ? "phone-pcm" : 0;
     if (in->accepted && !in->connected) out->misses++;
     if (in->connected) out->misses = 0;
@@ -135,10 +153,13 @@ static int write_mode(const char *mode, unsigned misses, const char *why)
     if (!ok || rename(tmp, mode_path())) { unlink(tmp); return -1; }
     return 0;
 }
+static char g_words[4][12]; /* armed offer first asc of the latest state ("-" when absent) */
 static void counters(long long v[NKEYS], long long *start_ms, long long *playing_ms, long long *gap_max,
                      long long *gap_at, long long *unit_ms, long long *wait_run)
 {
-    char buf[640], path[256];
+    char buf[800], path[256];
+    static const char *const words[4] = {"armed", "offer", "first", "asc"};
+    for (unsigned i = 0; i < 4; i++) strcpy(g_words[i], "-");
     memset(v, 0, NKEYS * sizeof *v);
     *start_ms = *playing_ms = *gap_max = *gap_at = *unit_ms = *wait_run = 0; /* an older adapter lacks the newer fields */
     snprintf(path, sizeof path, "%s/state", setting("WAA_AAC_DIR", "/tmp/waa-aac"));
@@ -150,6 +171,8 @@ static void counters(long long v[NKEYS], long long *start_ms, long long *playing
     field(buf, "gap_at", gap_at);
     field(buf, "unit_ms", unit_ms);
     field(buf, "wait_run", wait_run);
+    for (unsigned i = 0; i < 4; i++)
+        if (word(buf, words[i], g_words[i], sizeof g_words[i])) strcpy(g_words[i], "-");
 }
 
 void stream_init(void)
@@ -188,7 +211,12 @@ void stream_session_end(int accepted, int connected)
     if (v[0] != base[0]) memset(base, 0, sizeof base); /* aap_service restarted: its counts restarted */
     long long *d[] = {0, &in.starts, &in.wrapped, &in.errors, &in.push_fail, &in.oversize, &in.no_config,
                       &in.bad_config, &in.pcm_media_players, &in.pcm_media_pushes, &in.aac_bytes,
-                      &in.pcm_bytes, &in.audio_ms, &in.gap200, &in.gap1000, &in.adts, &in.push_wait};
+                      &in.pcm_bytes, &in.audio_ms, &in.gap200, &in.gap1000, &in.adts, &in.push_wait,
+                      &in.pcm_starts, &in.slot_moved, &in.reactivated, &in.defaulted};
+    snprintf(in.armed, sizeof in.armed, "%s", g_words[0]);
+    snprintf(in.offer, sizeof in.offer, "%s", g_words[1]);
+    snprintf(in.first, sizeof in.first, "%s", g_words[2]);
+    snprintf(in.asc, sizeof in.asc, "%s", g_words[3]);
     for (unsigned i = 1; i < NKEYS; i++) *d[i] = v[i] - base[i] > 0 ? v[i] - base[i] : 0;
     if (in.start_ms <= base_start) in.start_ms = 0, in.starts = 0; /* that start was judged already */
     in.playing = in.start_ms && in.playing_ms >= in.start_ms; /* PLAYING after this AAC start */
@@ -212,4 +240,9 @@ void stream_session_end(int accepted, int connected)
          in.starts, (int)in.playing, have ? out.next : "-", out.why, out.misses, in.aac_bytes, in.pcm_bytes,
          in.audio_ms, in.gap200, in.gap1000, in.gap_max, at, in.push_wait, in.wait_run,
          changed && !wrote ? " write=failed" : "");
+    /* the slot repair's row: only when the adapter took part in an AAC offer or repaired the slot (the stream row
+     * is near the daemon's 384-byte row limit) */
+    if (strcmp(in.offer, "-") || in.slot_moved || in.reactivated)
+        note("stream-repair media_player=%s slot_moved=%lld reactivated=%lld armed=%s offer=%s first=%s defaulted=%lld "
+             "asc=%s", out.player, in.slot_moved, in.reactivated, in.armed, in.offer, in.first, in.defaulted, in.asc);
 }

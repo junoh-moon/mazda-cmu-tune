@@ -24,7 +24,10 @@ that follows a stop the BLM's service loop already saw comes up `retired`.
    file without this line> -->` names that mode and both hashes match now. The derived file is the live file with
    one change, the media stream type PCM_48KHZ_2 -> AAC_LC_48KHZ_2 (the receiver then advertises an AAC_LC media
    sink next to the PCM one; video and everything else byte-identical). The installer makes it
-   (aa-dr/packaging/common.sh `waa_derive`) only while wireless is on. Anything else: the caller's own path.
+   (aa-dr/packaging/common.sh `waa_derive`) only while wireless is on and only on the pinned stock media player
+   library. Anything else: the caller's own path. In aap_service the AAC adapter opens the live file instead of the
+   derived one when its slot repair is not armed (`waa/aacfix/README.md` "Offer guard"; the daemon's row:
+   `offer=stock`, `why=slot-unarmed`), and lists the AAC media sink first when it is ("AAC first").
    The next definition (oem-aa-mod's own hook when preloaded after the shim, else libaap_interface) is called
    exactly once per call with the chosen path and its result is returned; the first call's decision is kept
    for the retries (0x104). If no next definition exists the BLM gets -1 (not retried; logged

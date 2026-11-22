@@ -802,6 +802,11 @@ waa_stream_sync() {
     elif [ "$1" = 0 ]; then waa_stream_remove keep-mode
     else waa_stream_remove; fi
 }
+# The stock media player library the AAC adapter's slot repair is built for
+# (waa/aacfix/README.md "Slot repair"; NA 74.00.324A): without the repair an AAC
+# advert can be silent, so no derived file on any other library. aap_service
+# checks the same at run time (the adapter opens the live file when unarmed).
+WAA_PLAYER_SHA256=9890b470d345ca6c2dc684b49d638fd4e65b902c8ec13f4847403b8855f54360
 # stream-mode stock (RESET=1, or when absent or not a mode; never aac, see
 # above), then the derived files only while it says aac, none otherwise.
 waa_stream_prepare() {
@@ -819,10 +824,14 @@ waa_stream_prepare() {
                mv -f "$BASE/waa/stream-mode.new.$$" "$BASE/waa/stream-mode" || return 1;;
     esac
     [ "$waa_s_now" = aac ] || { waa_stream_remove keep-mode; return; }
+    waa_s_player=$ROOT/usr/lib/libaap_adplayer.so
+    waa_s_pinned=0
+    if [ -f "$waa_s_player" ] && [ ! -L "$waa_s_player" ] &&
+        [ "$(hash "$waa_s_player" 2>/dev/null)" = "$WAA_PLAYER_SHA256" ]; then waa_s_pinned=1; fi
     for waa_s in $WAA_STREAM_FILES; do
         case "$waa_s" in aap-ucp.*) waa_s_live=$ROOT/etc/aap_system_attributes_UCP.xml;; *) waa_s_live=$ROOT/etc/aap_system_attributes.xml;; esac
         waa_s_out=$BASE/waa/$waa_s
-        if [ -L "$waa_s_live" ] || [ ! -f "$waa_s_live" ] || ! waa_derive "$waa_s_live" aac "$waa_s_out"; then
+        if [ "$waa_s_pinned" != 1 ] || [ -L "$waa_s_live" ] || [ ! -f "$waa_s_live" ] || ! waa_derive "$waa_s_live" aac "$waa_s_out"; then
             remove_entry "$waa_s_out" || return 1
         fi
     done

@@ -5,17 +5,20 @@
  * gst_media_audio_player_init gets the arguments aap_plat_aplayer_init passes; AudioActive (the
  * audio manager's D-Bus call once its path is open) follows the play request.
  *
- *   player <frames> <device> <codec> [<stream> [shared]]
+ *   player <frames> <device> <codec> [<stream> [shared|shared-before|alone] [late]]
  *     frames: repeated [u32le size][bytes] records, pushed in order, 21.333 ms apart (1024 samples
  *     at 48 kHz); a record of size 0xffffffff (no bytes) is a media Stop followed by a Start, as a
  *     pause and resume on the phone gives; 0xfffffffe is the same without the audio manager's
  *     AudioActive, which then comes with a 0xfffffffd record (data can arrive before it); 0xfffffffc
  *     followed by a u32le n: the pause after the next push is n ms instead of the usual one (a known
  *     arrival gap); codec: the player config's codec word (1 AAC, 3 PCM); stream default 0xa03.
- *     shared: as aap_service's cc_audiosink_init (0x45b14) in an aac-mode start, a second (AAC) media player
- *     is built from the SAME configuration block after its codec word is set to 1; the data still goes to
- *     the first player (the sink the phone opened), and the AAC player, started last, holds the stock
- *     library's one slot per stream type that AudioActive activates.
+ *     shared: as aap_service's cc_audiosink_init (0x45b14) in an aac-mode start, a second media player of the
+ *     other codec (AAC for codec 3, PCM for codec 1) is built from the SAME configuration block after the
+ *     player the data goes to (the sink the phone opened); the player started last holds the stock library's
+ *     one activation slot per stream type (gst_media_audio_player_start), which AudioActive activates.
+ *     shared-before: the other player is built first, from the same block (the data player started last).
+ *     alone: the data player only (as without the word). late: the audio manager's AudioActive comes before the
+ *     play request.
  * Prints "TEST ..." lines; the decoded audio goes to the ALSA stand-in (asound.conf). Writes
  * pushes.txt in the working directory: "p <before> <after> <size>" per push (CLOCK_MONOTONIC us just
  * before and after the call, the clock the adapter reads inside it) and "r" at each Stop/Start. */
@@ -53,21 +56,35 @@ int main(int argc, char **argv)
     uint32_t stream = argc > 4 ? (uint32_t)strtoul(argv[4], 0, 0) : 0xa03;
     struct player_config cfg = {2, 48000, 16, (uint32_t)atoi(argv[3]), stream, ""};
     strncpy(cfg.device, argv[2], sizeof cfg.device - 1);
-    void *out[2] = {0, 0};
-    int rc = gst_media_audio_player_init(out, (void *)callback, &cfg, NULL);
+    void *out[2] = {0, 0}, *other[2] = {0, 0};
+    int shared = argc > 5 && !strcmp(argv[5], "shared"), before = argc > 5 && !strcmp(argv[5], "shared-before");
+    int late = argc > 5 && !strcmp(argv[argc - 1], "late");
+    uint32_t codec = cfg.codec, other_codec = codec == 1 ? 3 : 1;
+    int rc;
+    if (before) { /* the other player first, from the block the data player then reuses */
+        cfg.codec = other_codec;
+        rc = gst_media_audio_player_init(other, (void *)callback, &cfg, NULL);
+        printf("TEST shared other init codec=%u rc=%d\n", other_codec, rc);
+        if (rc || !other[0]) return 1;
+        cfg.codec = codec;
+    }
+    rc = gst_media_audio_player_init(out, (void *)callback, &cfg, NULL);
     printf("TEST init rc=%d\n", rc);
     if (rc || !out[0]) return 1;
-    if (argc > 5 && !strcmp(argv[5], "shared")) {
-        void *aac[2] = {0, 0};
-        cfg.codec = 1;
-        rc = gst_media_audio_player_init(aac, (void *)callback, &cfg, NULL);
-        printf("TEST shared aac init rc=%d\n", rc);
-        if (rc || !aac[0]) return 1;
+    if (shared) {
+        cfg.codec = other_codec;
+        rc = gst_media_audio_player_init(other, (void *)callback, &cfg, NULL);
+        printf("TEST shared other init codec=%u rc=%d\n", other_codec, rc);
+        if (rc || !other[0]) return 1;
+    }
+    if (late) { /* the audio manager's activation first */
+        AudioActive(stream, 1);
+        usleep(300000);
     }
     rc = gst_media_audio_player_play(out[0], (int)(intptr_t)out[1]);
     printf("TEST play rc=%d\n", rc);
     usleep(100000);
-    AudioActive(stream, 1);
+    if (!late) AudioActive(stream, 1);
     void *handle[6] = {out[0], out[1], 0, 0, 0, 0}; /* aap_plat_aplayer_init's record */
     FILE *f = fopen(argv[1], "rb");
     FILE *log = fopen("pushes.txt", "w");

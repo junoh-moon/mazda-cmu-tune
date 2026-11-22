@@ -1,7 +1,9 @@
 /* Test only (host): the adapter (waa/aacfix/aacfix.c, built for the host with its state directory moved
  * into a temporary one) in front of standin.c, with the player object at a fixed address, so that a
  * replacement player at the SAME address (the stock player allocates a new object per session; the gate
- * cannot make the allocator reuse an address) is deterministic. Run by gate.py: host_slots <state dir>.
+ * cannot make the allocator reuse an address) is deterministic. Run by gate.py:
+ *   host_slots <state dir> <derived attribute file> <its live file>
+ * (the adapter is built with its stream and /etc directories moved to where those two files are).
  * Prints "ok ..." per check and "SLOTS PASS". */
 #include <stdint.h>
 #include <stdio.h>
@@ -16,6 +18,7 @@ extern int gst_media_audio_player_push_buffer(void *p, int hi, const uint8_t *d,
 extern void standin_construct(void *player);
 extern size_t standin_last(void);
 extern void standin_ret(int r);
+extern uint8_t standin_byte(unsigned i);
 
 static uint32_t aac_cfg[5] = {2, 48000, 16, 1, 0xa03}; /* channels rate bits codec(AAC) stream */
 static uint32_t pcm_cfg[5] = {2, 48000, 16, 3, 0xa03}; /* PCM media */
@@ -25,6 +28,7 @@ static uint8_t obj[0x80] __attribute__((aligned(8))), pcm_obj[0x80] __attribute_
 static uint32_t shared_cfg[5] = {2, 48000, 16, 3, 0xa03};
 static uint8_t sh_pcm[0x80] __attribute__((aligned(8))), sh_aac[0x80] __attribute__((aligned(8)));
 static const char *dir; /* the adapter's state directory (argv[1]) */
+static const char *derived_xml, *live_xml; /* argv[2], argv[3] */
 static unsigned mkdirs; /* the adapter's publication attempts: each starts with mkdir of its directory */
 int mkdir(const char *path, mode_t mode) /* exported (-rdynamic): the adapter's call lands here */
 {
@@ -57,19 +61,27 @@ static size_t push(const uint8_t *d, size_t n)
     return standin_last();
 }
 
-/* a replacement player at the same address starts without the old one's configuration */
+/* a replacement player at the same address starts without the old one's configuration: the old player's 44.1 kHz
+ * configuration (ADTS byte 2 = 0x50) is kept across its own Stop/Start; the new player frames with the advertised
+ * default, 48 kHz (0x4c) */
 static void replacement(void)
 {
+    static const uint8_t asc441[2] = {0x12, 0x10};
     standin_construct(obj);
     gst_media_audio_player_play(obj, 0, 0, 0);
-    push(asc, sizeof asc);
-    CHECK(push(unit, sizeof unit) == sizeof unit + 7, "the first player's unit not wrapped");
+    push(asc441, sizeof asc441);
+    CHECK(push(unit, sizeof unit) == sizeof unit + 7 && standin_byte(2) == 0x50, "the first player's unit not wrapped "
+          "with its 44.1 kHz configuration: byte 2 = %#x", standin_byte(2));
     gst_media_audio_player_play(obj, 0, 0, 0); /* Stop ... Start of the same object, no new configuration */
-    CHECK(push(unit, sizeof unit) == sizeof unit + 7, "the configuration was not kept across Start");
+    CHECK(push(unit, sizeof unit) == sizeof unit + 7 && standin_byte(2) == 0x50, "the configuration was not kept "
+          "across Start: byte 2 = %#x", standin_byte(2));
     standin_construct(obj); /* a new player object at the old address */
     gst_media_audio_player_play(obj, 0, 0, 0);
-    CHECK(push(unit, sizeof unit) == sizeof unit, "the replacement player wrapped a unit with the old player's configuration");
-    printf("ok a replacement player at the same address has no configuration; the same object keeps it across Start\n");
+    CHECK(push(unit, sizeof unit) == sizeof unit + 7 && standin_byte(2) == 0x4c, "the replacement player did not "
+          "frame with the advertised default (48 kHz) but byte 2 = %#x (0x50: the old player's configuration)",
+          standin_byte(2));
+    printf("ok a replacement player at the same address has no configuration (it frames with the advertised default); "
+           "the same object keeps its own across Start\n");
 }
 
 /* the stock push's -2 (kept for later, or no buffer) is counted apart, with the run of them since the
@@ -145,13 +157,43 @@ static void shared_block(void)
     CHECK(state("starts") == starts + 1 && state("pcm_media_pushes") == pushes + 3 && state("no_config") == raw,
           "the PCM player counted as AAC: starts %lld -> %lld (one AAC Start), pcm_media_pushes %lld -> %lld, "
           "no_config %lld -> %lld", starts, state("starts"), pushes, state("pcm_media_pushes"), raw, state("no_config"));
-    printf("ok two media players on one configuration block: the PCM player's buffers untouched and counted as PCM\n");
+    CHECK(state("armed") == 0 && state("slot_moved") == 0,
+          "the slot repair is armed on a library that is not the pinned one: armed=%lld slot_moved=%lld",
+          state("armed"), state("slot_moved"));
+    printf("ok two media players on one configuration block: the PCM player's buffers untouched and counted as PCM; "
+           "the slot repair stays unarmed on the stand-in library\n");
+}
+
+/* the offer guard on a library that is not the pinned one (the slot repair unarmed): opening the derived
+ * attribute file opens the live file it was derived from, and the state says offer=stock; any other path is
+ * opened as asked */
+static void offer_guard(void)
+{
+    char line[64] = "";
+    FILE *f = fopen(derived_xml, "r");
+    CHECK(f, "the derived path could not be opened at all");
+    if (!fgets(line, sizeof line, f)) line[0] = 0;
+    fclose(f);
+    CHECK(!strcmp(line, "LIVE\n"), "an unarmed adapter let the derived file be read: %s", line);
+    char path[512], buf[1024];
+    snprintf(path, sizeof path, "%s/state", dir);
+    f = fopen(path, "r");
+    size_t n = f ? fread(buf, 1, sizeof buf - 1, f) : 0;
+    if (f) fclose(f);
+    buf[n] = 0;
+    CHECK(strstr(buf, " offer=stock first=-") != 0, "the state does not say offer=stock: %s", buf);
+    f = fopen(live_xml, "r");
+    CHECK(f && fgets(line, sizeof line, f) && !strcmp(line, "LIVE\n"), "the live file itself");
+    fclose(f);
+    printf("ok the offer guard, unarmed: the derived attribute file is never opened, its live source is (offer=stock)\n");
 }
 
 int main(int argc, char **argv)
 {
-    if (argc < 2) return 2;
+    if (argc < 4) return 2;
     dir = argv[1];
+    derived_xml = argv[2];
+    live_xml = argv[3];
     setvbuf(stdout, NULL, _IOLBF, 0);
     memcpy(obj + 0x6c, &(uint32_t *){aac_cfg}, sizeof(uint32_t *));
     memset(unit, 0x21, sizeof unit);
@@ -160,6 +202,7 @@ int main(int argc, char **argv)
     shared_block();
     waits();
     unpublishable();
+    offer_guard();
     printf(fails ? "SLOTS FAIL\n" : "SLOTS PASS\n");
     return fails != 0;
 }

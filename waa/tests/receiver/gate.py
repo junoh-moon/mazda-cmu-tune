@@ -237,6 +237,8 @@ def main():
         parser.add_argument(name)
     parser.add_argument("--output", type=Path, help="create a new directory for logs and decrypted discovery")
     parser.add_argument("--oem-xml", required=True, help="oem-aa-mod 0.10.0's aap_system_attributes_UCP.xml")
+    parser.add_argument("--oem-pkg", required=True, help="oem-aa-mod 0.10.0's package folder (libpatch-aap_service.so)")
+    parser.add_argument("--media-only", action="store_true", help="development: the media cases only (not the gate)")
     args = parser.parse_args()
     args.stock = args.stock.resolve()
     with tempfile.TemporaryDirectory(prefix="waa-receiver-") as name:
@@ -254,10 +256,13 @@ def main():
                                 f"-Wl,-rpath-link,{lib}:{args.stock}/lib"], check=True)
         create_pki(work, args.stock / "etc/aap_system_attributes.xml")
         (work / "fixture.xml").rename(work / "baseline.xml")
-        for mode in ("stock", "stock-ca", "reconnect", "usb", "expired"):
-            run_case(args, work, output, mode)
-        import stream
-        stream.run(args, work, output, lambda label, text: stream_session(args, work, output, label, text))
+        if not args.media_only:
+            for mode in ("stock", "stock-ca", "reconnect", "usb", "expired"):
+                run_case(args, work, output, mode)
+            import stream
+            stream.run(args, work, output, lambda label, text: stream_session(args, work, output, label, text))
+        import media
+        media.run(args, work, output)
 
 
 if __name__ == "__main__":

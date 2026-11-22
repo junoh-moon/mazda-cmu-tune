@@ -236,15 +236,32 @@ tt_ran() { grep -q '^touch-while-driving$' "$F/tt.calls" 2>/dev/null; }
 kinds() { cat "$F/trial.calls" 2>/dev/null | tr '\n' '|'; }
 STOCK_SM=$ROOTFS/jci/sm; CAR_SUM=$(m5 "$CAR_SM/sm.conf")
 
+# one function of the package's touch.sh, as it is (for the checks that call it directly)
+tfn() { awk -v n="$1() {" 'index($0, n) == 1 { p = 1; print; if ($0 !~ /\{ *(#.*)?$/) exit; next } p { print; if ($0 == "}") exit }' "$U/cmutune/touch.sh"; }
+
 # 1. first screen A (the car as it is: AA touch on, LVDS only, CMU TUNE off, AA DR current)
 touch_run 0 0
-check 'screen A: one row per part with what INSTALL does' 'grep -qE "CMU TUNE +not installed > [0-9.]+ +ADD" "$DLOG" && grep -qE "AA DR +1\.0\.4 +OK" "$DLOG" && grep -qE "AA TOUCH +installed +OK" "$DLOG" && grep -qE "DRIVE TOUCH +not set +ADD" "$DLOG" && grep -q "INSTALL: marked items" "$DLOG"'
+check 'screen A: one row per part with what INSTALL does' 'grep -qE "CMU TUNE +not installed +ADD" "$DLOG" && grep -qE "AA DR +1\.0\.4 +OK" "$DLOG" && grep -qE "AA TOUCH +installed +OK" "$DLOG" && grep -qE "DRIVE TOUCH +not set +ADD" "$DLOG" && grep -q "INSTALL: marked items" "$DLOG"'
 check 'screen A: MORE, CLOSE changes nothing' 'sm_is "$CAR_SUM" && ! prof_on && [ ! -f "$F/tt.calls" ] && ! restarted && left'
 # every dialog is one touch-log row: its first text line, uptime shown and answered, the button
 checkv 'touch log: one row per screen with the button pressed' '[ "$(grep -c "^screen: " "$LOG_U")" = 2 ] && grep -q "^screen: CMU TUNE .* | shown=123 answered=123 button=MORE$" "$LOG_U" && grep -q "^screen: More | shown=123 answered=123 button=CLOSE$" "$LOG_U"' 'grep "^screen" "$LOG_U"'
 # step times on the menu's blocks; once per start, the environment the dialog runs in
 checkv 'touch log: menu blocks carry their uptime span' 'grep -q "^== menu  exit=0 uptime=123-123$" "$LOG_U"' 'grep "^== menu" "$LOG_U"'
 checkv 'touch log: one row with the environment (names only, a few values)' '[ "$(grep -c "^touch: env names=" "$LOG_U")" = 1 ] && grep -q "^touch: env names=.*CMUTUNE_ROOT.* XDG_RUNTIME_DIR=[^ ]* WAYLAND_DISPLAY=[^ ]* HOME=[^ ]* PATH=[^ ]* cwd=/[^ ]* parent=[^ ]" "$LOG_U" && ! grep -q "^touch: env.*CMUTUNE_ROOT=" "$LOG_U"' 'grep "^touch:" "$LOG_U"'
+# every first-screen row fits the screen's 36 columns (adv14 D1: CHECK took a row to 37, UPDATE
+# and REPAIR to 38): every text plan() and waa_plan() can put in a row (versions as long as
+# 1.0.14), with every name and every action word, INSTALL included, through the real row()
+rw_texts() { awk '/^plan\(\) \{/ {p = 1} /^# AA DR.s state, classified/ {p = 0} !p {next}
+    { l = $0; while (match(l, /(ct|dr|at|dt|wt)=("[^"]*"|\047[^\047]*\047)/)) {
+        t = substr(l, RSTART, RLENGTH); l = substr(l, RSTART + RLENGTH); sub(/^[a-z]+=/, "", t); t = substr(t, 2, length(t) - 2)
+        gsub(/\$\([^)]*\)|\$\{[^}]*\}|\$[a-z_]+/, "1.0.14", t); print t } }' "$U/cmutune/touch.sh" | sort -u; }
+rw_names() { awk '{ l = $0; while (match(l, /"[A-Z][A-Z ]*\|\$|row "[A-Z][A-Z ]*"/)) { t = substr(l, RSTART, RLENGTH); l = substr(l, RSTART + RLENGTH)
+    gsub(/^row "|"$|^"|\|\$$/, "", t); print t } }' "$U/cmutune/touch.sh" | sort -u; }
+rw_words() { { sed -n 's/.*w=\([A-Z][A-Z]*\).*/\1/p' "$U/cmutune/touch.sh"; grep -o 'w=[A-Z][A-Z]*;' "$U/cmutune/touch.sh" | tr -d 'w=;'; echo INSTALL; } | sort -u; }
+{ tfn row; rw_names | while IFS= read -r n; do rw_texts | while IFS= read -r t; do rw_words | while IFS= read -r w; do
+    printf 'row "%s" "%s" "%s"\n' "$n" "$t" "$w"; done; done; done; } > "$F/rows.sh"
+$SHELL_BIN "$F/rows.sh" > "$F/rows.out" 2>&1
+checkv 'first screen: every row variant fits 36 columns (all names, texts and action words)' '[ "$(wc -l < "$F/rows.out")" -ge 300 ] && awk "length(\$0) > 36 {bad = 1} END {exit bad}" "$F/rows.out" && grep -q "^DRIVE TOUCH  changed by tool CHECK$" "$F/rows.out" && grep -q "^AA DR        failed > 1.0.14 INSTALL$" "$F/rows.out"' 'echo "$(wc -l < "$F/rows.out") rows"; awk "length(\$0) > 36" "$F/rows.out" | sort -u | head -n 20; rw_words | tr "\n" " "; echo; rw_names | tr "\n" "|"'
 touch_run
 check 'dialog closed: nothing changed' 'sm_is "$CAR_SUM" && grep -q NO_ANSWER "$DLOG"'
 check 'touch log: a dialog without an answer says so' 'grep -q "^screen: CMU TUNE .* button=none(9)$" "$LOG_U"'
@@ -464,7 +481,7 @@ rm -rf "$U"/logs-* "$U"/mx5dr-logs-* "$U/cmutune-logs/save-002" "$U/trial.savefa
 # 16i. REINSTALL never installs an older CMU TUNE than the car has
 echo 9.9.9 > "$F/data_persist/cmu-tune/installed-version"
 touch_run 0 2 1 1
-check 'reinstall with an older stick: CMU TUNE row says so, the car keeps its version' 'grep -q "9.9.9 (USB older)" "$DLOG" && [ "$(cat "$F/data_persist/cmu-tune/installed-version")" = 9.9.9 ]'
+check 'reinstall with an older stick: CMU TUNE row says so, the car keeps its version' 'grep -qE "CMU TUNE +9\.9\.9 \(newer\) +OK" "$DLOG" && [ "$(cat "$F/data_persist/cmu-tune/installed-version")" = 9.9.9 ]'
 cat "$U/cmutune/version.txt" > "$F/data_persist/cmu-tune/installed-version"; reset
 # 16j. a stick without the third-party packages never plans to add them
 mv "$U/third_party" "$F/tp.away"; dt_off
@@ -519,7 +536,7 @@ reset; dt_on
 # 18a. a lost registration is repaired whatever the stick carries (older AA DR, or none)
 echo stale > "$F/pin"; echo 0.0.1 > "$U/bundle-version"
 touch_run 0 0
-check 'lost registration, older stick: REPAIR, not up to date' 'grep -qE "AA DR +[0-9.]+ off \(USB older\) +REPAIR" "$DLOG"'
+check 'lost registration, older stick: REPAIR, not up to date' 'grep -qE "AA DR +[0-9.]+ off +REPAIR" "$DLOG"'
 mv "$U/trial" "$F/trial.away"; touch_run 1
 check 'lost registration, no AA DR on the stick: registered with the car'"'"'s own tool' 'pin_ok && restarted'
 mv "$F/trial.away" "$U/trial"; echo "$(car_v)" > "$U/bundle-version"; reset
@@ -570,7 +587,6 @@ check 'middle press (SAVE LOGS in More): first boot confirmed' '[ ! -f "$PRB" ]'
 # time on screen. The real dialog functions of touch.sh; a log sink that moves the clock 3 s per
 # screen row; a recorder in place of the menu (menu 7 removes the probation mark).
 D1=$F/d01; rm -rf "$D1"; mkdir -p "$D1/proc" "$D1/base"
-tfn() { awk -v n="$1() {" 'index($0, n) == 1 { p = 1; print; if ($0 !~ /\{ *(#.*)?$/) exit; next } p { print; if ($0 == "}") exit }' "$U/cmutune/touch.sh"; }
 d01() {   # $1 = seconds the dialog stays up, $2 = asker; prints the log row, "confirmed=" and the menu calls
     echo "100.00 1.00" > "$D1/proc/uptime"; : > "$D1/base/probation"; rm -f "$D1/menu.calls" "$D1/log"
     printf '#!/bin/sh\nread -r u x < "%s/proc/uptime"; u=${u%%%%.*}; echo "$((u + %s)).00 1.00" > "%s/proc/uptime"\nexit 0\n' "$D1" "$1" "$D1" > "$D1/dlg"
@@ -664,7 +680,7 @@ echo "$(car_v)" > "$U/bundle-version"; reset
 # 22. review round 3 (codex): an AA DR install cut off before installed.txt (pending marker left)
 rm -f "$MX/installed.txt"; : > "$MX/pending"
 touch_run 0 0
-check 'interrupted aa dr install: shown as interrupted, REPAIR' 'grep -qE "AA DR +interrupted > [0-9.]+ +REPAIR" "$DLOG"'
+check 'interrupted aa dr install: shown as failed, REPAIR' 'grep -qE "AA DR +failed > [0-9.]+ +REPAIR" "$DLOG"'
 touch_run 1
 check 'interrupted aa dr install: INSTALL recovers it (menu 4) then installs, restarted' '[ "$(kinds)" = "4 |1 0 |" ] && [ -f "$MX/installed.txt" ] && [ ! -e "$MX/pending" ] && pin_ok && restarted'
 reset
@@ -1012,6 +1028,8 @@ printf '%s\n' '#!/bin/sh' "echo export >> '$F/trial.calls'" \
 # from the menu's status pages (the first screen reads the car once now, five times then)
 REF=${TOUCH_REF:-96f9a54}
 git -C "$REPO" show "$REF:car/touch.sh" > "$F/touch.ref" 2>/dev/null || : > "$F/touch.ref"
+# (the first screen's columns since adv14 D1: 15 for the text, every row within 36 characters)
+sed -i "s/%-12s %-18s %s/%-12s %-15s %s/" "$F/touch.ref"
 cp "$U/cmutune/touch.sh" "$F/touch.new"
 # (a status page: from the dashed line to "choice: "; a menu choice's own lines follow that prompt
 # in the old flow, and stand alone in the new one)

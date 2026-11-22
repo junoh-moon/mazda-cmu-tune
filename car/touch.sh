@@ -326,7 +326,10 @@ aa_state() { sh "$HERE/aatouch.sh" status 2>/dev/null | sed -n 's/^aatouch: //p'
 dt_state() { sh "$HERE/drivetouch.sh" status 2>/dev/null | sed -n 's/^drivetouch: //p'; }
 aa_on_stick() { [ -f "$USB/third_party/oem-aa-mod/libpatch-blmjciaapa.so" ]; }
 dt_on_stick() { [ -f "$USB/third_party/touchtune/install-patches.sh" ]; }
-row() { printf '%-12s %-18s %s\n' "$1" "$2" "$3"; }
+# 12 + 1 + 15 + 1 + a word of up to 7 letters = 36 (the screen's width): every text a row can carry
+# is at most 15 characters with versions of up to 6 (1.0.14), and every action word at most 7
+# (tests/touch_fixture_test.sh generates them all; adv14 D1: CHECK took a row to 37)
+row() { printf '%-12s %-15s %s\n' "$1" "$2" "$3"; }
 
 # Sets CT_DO, DR_DO (add | update | repair | register | none | block), AT_DO, DT_DO (add | none |
 # check), ROWS (the first-screen table), TODO (how many parts change) and BLOCK (why INSTALL
@@ -335,28 +338,29 @@ plan() {
     force=${1:-}; BLOCK=
     p1=$(state 'phase1    :'); uv=$(head -n 1 "$HERE/version.txt")
     iv=$(head -n 1 "$BASE/installed-version" 2>/dev/null)
-    if [ "$p1" = off ]; then CT_DO=add; ct="not installed > $uv"
-    elif [ -n "$iv" ] && ver_lt "$uv" "$iv"; then CT_DO=none; ct="$iv (USB older)"
+    if [ "$p1" = off ]; then CT_DO=add; ct='not installed'
+    elif [ -n "$iv" ] && ver_lt "$uv" "$iv"; then CT_DO=none; ct="$iv (newer)"
     elif [ -n "$force" ]; then CT_DO=update; ct="$iv again"
     elif [ -z "$iv" ] || ver_lt "$iv" "$uv"; then CT_DO=update; ct="${iv:-old} > $uv"
     else CT_DO=none; ct=$iv; fi
     u=$(usb_version); dr_health
     case "$DRH" in
         absent)
-            if mx5dr_present; then DR_DO=add; dr="not installed > $u"; else DR_DO=none; dr='not on this USB'; fi;;
+            if mx5dr_present; then DR_DO=add; dr='not installed'; else DR_DO=none; dr='not on this USB'; fi;;
         interrupted)   # a first install cut off: nothing installed has records to keep
-            if mx5dr_present; then DR_DO=repair; dr="interrupted > $u"; else DR_DO=none; dr='interrupted, not on USB'; fi;;
+            if mx5dr_present; then DR_DO=repair; dr="failed > $u"; else DR_DO=none; dr='failed, no copy'; fi;;
         unknown)   # a stop cannot be ruled out: only REINSTALL, which saves its logs before arming it
-            DR_DO=block; dr="$(car_version) not running"
+            DR_DO=block; dr="$(car_version) stopped"
             if mx5dr_present && ! usb_older; then
                 BLOCK="AA DR is not running normally\n($DRH_WHY). Use MORE, TOOLS,\nREINSTALL (it saves AA DR logs first)."
                 [ -z "$force" ] || { DR_DO=repair; dr="$(car_version) again"; BLOCK=; }
             else BLOCK="AA DR is not running normally\n($DRH_WHY), and this USB has no\nAA DR $(car_version) or newer to repair it."; fi;;
         *)   # match, mismatch: replaced by a newer copy, or registered again
             case "$DRH" in mismatch) DR_DO=register; dr="$(car_version) off";; *) DR_DO=none; dr=$(car_version);; esac
-            if ! mx5dr_present; then dr="$dr (not on USB)"
+            # (a registration needs no copy on the stick: its row keeps "off" only)
+            if ! mx5dr_present; then [ "$DR_DO" = register ] || dr="$dr, no copy"
             elif usb_newer; then DR_DO=update; dr="$(car_version) > $u"
-            elif usb_older; then dr="$dr (USB older)"
+            elif usb_older; then [ "$DR_DO" = register ] || dr="$dr (newer)"
             elif [ -n "$force" ]; then DR_DO=repair; dr="$(car_version) again"
             fi;;
     esac
@@ -364,7 +368,7 @@ plan() {
     case "$s" in
         on) AT_DO=none; at=installed;;
         old\ *)   # an earlier oem-aa-mod release: its libraries are replaced (UPDATE), nothing else
-            if aa_on_stick; then AT_DO=update; at="${s#old } > $(sed -n '1s/^oem-aa-mod \([0-9][0-9.]*\).*/\1/p' "$USB/third_party/oem-aa-mod/SOURCE.txt" 2>/dev/null)"
+            if aa_on_stick; then AT_DO=update; av=$(sed -n '1s/^oem-aa-mod \([0-9][0-9.]*\).*/\1/p' "$USB/third_party/oem-aa-mod/SOURCE.txt" 2>/dev/null); at="${s#old } > $av"
             else AT_DO=none; at=installed; fi;;
         off) if ! aa_on_stick; then AT_DO=none; at='not on this USB'
              elif [ "$p1" = on ] && [ -n "$iv" ] && ver_lt "$uv" "$iv"; then
@@ -373,12 +377,12 @@ plan() {
              elif sh "$HERE/aatouch.sh" check > "$OUT" 2>&1 && grep -q '^AA touch can be added' "$OUT"; then
                  AT_DO=add; at='not installed'
              else AT_DO=check; at='cannot be added'; log_block 'aatouch check (plan)' "$OUT"; fi;;
-        *) AT_DO=check; at='partly installed';;
+        *) AT_DO=check; at='half installed';;
     esac
     case "$(dt_state)" in
         on) DT_DO=none; dt=set;;
         off) if dt_on_stick; then DT_DO=add; dt='not set'; else DT_DO=none; dt='not on this USB'; fi;;
-        *) DT_DO=check; dt='changed by a tool';;
+        *) DT_DO=check; dt='changed by tool';;
     esac
     TODO=0; ROWS=
     for c in "CMU TUNE|$ct|$CT_DO" "AA DR|$dr|$DR_DO" "AA TOUCH|$at|$AT_DO" "DRIVE TOUCH|$dt|$DT_DO"; do

@@ -1949,7 +1949,7 @@ class Trial(unittest.TestCase):
             # Inject the death inside the real down command after it found the
             # occupied session lock. No race against the guard's 300 ms wait.
             script = Path(self.env["WAA_AP"])
-            stop = 'touch "$s/stop" || die'
+            stop = r'''printf '%s\n' "$stop_at" > "$s/stop" || die'''
             source = script.read_text()
             self.assertEqual(source.count(stop), 1)
             inject = ('echo "$PPID" > "$s/cleanup.pid"\n'

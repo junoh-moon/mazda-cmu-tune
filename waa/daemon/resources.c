@@ -427,6 +427,7 @@ static struct {
     long long cpu_ms;             /* getrusage user+system at the last minute row */
     long long tcpx[NTCPX];
     char debugfs[256], phy[32], sta[64]; /* sta: the station's directory name, memory only */
+    long long stac[5];                    /* its mac80211 counters at the last link row (-1 unread) */
     char assoc[320];                      /* the last radio_assoc row */
     int64_t next_state;                   /* the next driver_state read (every 10 s) */
     int ps_now, bt_now;                   /* that read's power-save and Bluetooth bits (-1 none yet) */
@@ -502,6 +503,25 @@ static int read_small(const char *dir, const char *leaf, char *buf, size_t cap)
 /* Once per association: mac80211's flags, HT capability and block-ack state;
    again with recheck (once a minute), written only when it changed (the
    receive agreement can start after the association: car, 2026-11-23). */
+/* mac80211's per-station counters (debugfs_sta.c of 3.0; the stock mac80211.ko has these file names;
+   the car's iw 0.9.21 prints none of them): frames retried, frames that failed after all retries,
+   duplicate receptions, received frames dropped, frames filtered (sent while the station dozed). */
+static const char *const stac_file[] = {"tx_retry_count", "tx_retry_failed", "rx_duplicates", "rx_dropped",
+                                        "tx_filtered"};
+static void station_counters(long long out[5])
+{
+    char dir[PATH_MAX], text[32];
+    for (unsigned i = 0; i < 5; i++)
+        out[i] = -1;
+    if (!*wl.debugfs || !*wl.sta ||
+        snprintf(dir, sizeof dir, "%s/ieee80211/%s/netdev:wlan0/stations/%s", wl.debugfs, wl.phy, wl.sta) >=
+            (int)sizeof dir)
+        return;
+    for (unsigned i = 0; i < 5; i++)
+        if (read_small(dir, stac_file[i], text, sizeof text) > 0)
+            out[i] = strtoll(text, NULL, 0);
+}
+
 static void station_rows(int recheck)
 {
     char dir[PATH_MAX], name[64], text[2048], flags[128] = "", rx[48] = "", tx[48] = "";
@@ -513,9 +533,12 @@ static void station_rows(int recheck)
     }
     if (!strcmp(name, wl.sta) && !recheck)
         return;
-    if (strcmp(name, wl.sta))
+    int fresh = strcmp(name, wl.sta) != 0;
+    if (fresh)
         wl.assoc[0] = 0;
     strcpy(wl.sta, name);
+    if (fresh)
+        station_counters(wl.stac); /* a new station: its counters' baseline */
     if (read_small(dir, "flags", text, sizeof text) > 0)
         for (char *save, *f = strtok_r(text, "\n", &save); f; f = strtok_r(NULL, "\n", &save))
             if (strspn(f, "ABCDEFGHIJKLMNOPQRSTUVWXYZ_0123456789") == strlen(f) &&
@@ -944,6 +967,17 @@ static void link_minute(void)
         at += bca_status[i] < 0 ? snprintf(row + at, sizeof row - at, "%s%u.-", i ? "," : " bca=", bca_ids[i])
                                 : snprintf(row + at, sizeof row - at, "%s%u.%ld", i ? "," : " bca=", bca_ids[i],
                                            bca_status[i]);
+    /* sta=<retried>/<failed>/<duplicates>/<rx dropped>/<filtered>: the station's counters in the minute */
+    long long stac[5];
+    station_counters(stac);
+    if (*wl.sta && at < (int)sizeof row - 64) {
+        at += snprintf(row + at, sizeof row - at, " sta=");
+        for (unsigned i = 0; i < 5; i++)
+            at += stac[i] >= 0 && wl.stac[i] >= 0 && stac[i] >= wl.stac[i]
+                      ? snprintf(row + at, sizeof row - at, "%s%lld", i ? "/" : "", stac[i] - wl.stac[i])
+                      : snprintf(row + at, sizeof row - at, "%s-", i ? "/" : "");
+    }
+    memcpy(wl.stac, stac, sizeof stac);
     struct rusage self;
     if (!getrusage(RUSAGE_SELF, &self)) {
         long long ms = (long long)(self.ru_utime.tv_sec + self.ru_stime.tv_sec) * 1000 +

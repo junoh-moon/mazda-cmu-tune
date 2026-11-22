@@ -2774,6 +2774,10 @@ class Trial(unittest.TestCase):
         # debugfs_sta.c (3.0, the stock mac80211.ko lists "last_signal" among the station files):
         # the last received frame's signal, "%d\n" dBm.
         (sta / "last_signal").write_text("-83\n")
+        # debugfs_sta.c (3.0) counters, the stock mac80211.ko's file names (the car's iw prints none of them)
+        self.sta_counters = lambda *v: [(sta / n).write_text(f"{x}\n") for n, x in zip(
+            ("tx_retry_count", "tx_retry_failed", "rx_duplicates", "rx_dropped", "tx_filtered"), v)]
+        self.sta_counters(100, 10, 5, 0, 7)
         (sta / "ht_capa").write_text("ht supported\ncap: 0x016e\n\tRX HT20 SGI\n"
                                      "ampdu factor/density: 3/5\nMCS mask: ff 00\nMCS rx highest: 0\n")
         (sta / "agg_status").write_text(
@@ -2839,6 +2843,7 @@ class Trial(unittest.TestCase):
         # The signal with the driver_state samples (every 10 s): one frame's -83 dBm then -40
         # (car, 2026-11-23: the minute's only sample read -83 during video, -40 after it).
         (agg.parent / "last_signal").write_text("-40\n")
+        self.sta_counters(160, 13, 8, 0, 9)
         self.tcp(0)
         self.netstat(13, 160, 3)
         (self.proc.parent / "interrupts").write_text(
@@ -2847,8 +2852,8 @@ class Trial(unittest.TestCase):
         # cpu_ms: the daemon's own user+system CPU in the minute (getrusage), so its cost is never unseen.
         self.logged("link kbps=3000/2000/1000 rxq=768/384 ps=2/2 txq=3/3 bt=1/2 sig=-83/-61/-40/2 n=4 ofo=3 dack=60 "
                     "to=0 fr=1 prune=0 "
-                    "bca=1.3,2.3,4.0,6.3,16.3 cpu_ms=")
-        self.assertRegex(self.log(), r"\n\d+ link kbps=3000/\S+ .* bca=\S+ cpu_ms=\d+\n")
+                    "bca=1.3,2.3,4.0,6.3,16.3 sta=60/3/3/0/2 cpu_ms=")
+        self.assertRegex(self.log(), r"\n\d+ link kbps=3000/\S+ .* bca=\S+ sta=\S+ cpu_ms=\d+\n")
         self.assertEqual(sum(p.endswith("/net/tcp") for p in sampled()), 1, sampled())
         self.assertIn("irq transport=wireless irq=33 count=600 name=GIC  VPU_CODEC_IRQ\n", self.log())
         self.logged("irq transport=wireless d=33:1800\n")

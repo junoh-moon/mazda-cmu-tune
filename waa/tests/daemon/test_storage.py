@@ -1167,6 +1167,8 @@ class Storage(unittest.TestCase):
         sta.mkdir(parents=True)
         (sta / "flags").write_text("AUTH\nASSOC\nAUTHORIZED\nWME\n")
         (sta / "last_signal").write_text("-83\n")
+        for name in ("tx_retry_count", "tx_retry_failed", "rx_duplicates", "rx_dropped", "tx_filtered"):
+            (sta / name).write_text("123456\n")
         stats = self.root / "wlan/statistics"
         stats.mkdir(parents=True)
         for counter in ("rx_bytes", "rx_packets", "rx_dropped", "tx_bytes", "tx_packets", "tx_dropped"):

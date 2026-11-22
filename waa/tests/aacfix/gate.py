@@ -127,6 +127,9 @@ def main():
         f_adts = records(work / "adts.frames", adts)
         f_nocfg = records(work / "nocfg.frames", raw[:40])
         f_two = records(work / "two.frames", [asc, asc] + raw[:20])
+        f_resume = work / "resume.frames"  # the configuration once, then a Stop/Start without it
+        f_resume.write_bytes(records(work / "resume1.frames", [asc] + raw[:70]).read_bytes() + struct.pack("<I", 0xFFFFFFFF)
+                             + records(work / "resume2.frames", raw[70:]).read_bytes())
         pcm = array.array("h", [int(8000 * math.sin(2 * math.pi * 440 * i / 48000)) for i in range(48000 * 2)
                                 for _ in (0, 1)]).tobytes()
         f_pcm = records(work / "pcm.frames", [pcm[i:i + 4096] for i in range(0, len(pcm), 4096)])
@@ -148,6 +151,17 @@ def main():
              and st.get("errors") == "0" and int(st.get("playing", 0)) >= 1 and st.get("starts") == "1"
              and st.get("aac_players") == "1" and st.get("resolved") == "1" and st.get("no_config") == "0",
              f"B state: one start, config taken, {n} units wrapped, PLAYING seen, no error: {st}")
+        # The stock receiver hands the phone's configuration to the player once (its pending work item is
+        # dropped after the first Start), so a resumed stream may come without it: the adapter keeps the
+        # player's last valid configuration. Checked on the adapter's counts, not on the sound: in this
+        # harness the stock player's own Stop/Start resumes only partly with ANY input (ADTS frames and no
+        # adapter: 1.01 s of the 2.5 s; PCM: 272640 of 384000 bytes), and after its bus error fewer units
+        # reach the push at all (120 of 142 here).
+        out, st, _ = run_case(args, work, report, "B2_resume_aacfix", f_resume, 1, True)
+        need(st.get("starts") == "2" and st.get("configs") == "1" and st.get("bad_config") == "0"
+             and st.get("no_config") == "0" and int(st.get("wrapped", 0)) > 70,
+             f"B2 Stop/Start without a new configuration: the units after it are wrapped with the kept one "
+             f"(70 before it), none passes raw: {st}")
         out, st, _ = run_case(args, work, report, "C_adts_stock", f_adts, 1, False)
         sec, hz = tone(out)
         need(sec > 1.5 and 900 < hz < 1150, f"C ADTS frames, stock player: the tone ({sec:.2f} s at {hz:.0f} Hz)")
@@ -177,7 +191,7 @@ def main():
         if fails:
             print(f"FAIL aacfix gate: {len(fails)} case(s)", flush=True)
             return 1
-        print("PASS aacfix gate: A B C D E F P", flush=True)
+        print("PASS aacfix gate: A B B2 C D E F P", flush=True)
         return 0
 
 

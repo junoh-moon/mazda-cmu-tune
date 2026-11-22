@@ -7,7 +7,9 @@
  *
  *   player <frames> <device> <codec> [<stream>]
  *     frames: repeated [u32le size][bytes] records, pushed in order, 21.333 ms apart (1024 samples
- *     at 48 kHz); codec: the player config's codec word (1 AAC, 3 PCM); stream default 0xa03.
+ *     at 48 kHz); a record of size 0xffffffff (no bytes) is a media Stop followed by a Start, as a
+ *     pause and resume on the phone gives; codec: the player config's codec word (1 AAC, 3 PCM);
+ *     stream default 0xa03.
  * Prints "TEST ..." lines; the decoded audio goes to the ALSA stand-in (asound.conf). */
 #include <stdint.h>
 #include <stdio.h>
@@ -48,7 +50,20 @@ int main(int argc, char **argv)
     if (!f) return 1;
     uint32_t size, n = 0, fails = 0;
     static uint8_t buf[65536];
-    while (fread(&size, 4, 1, f) == 1 && size <= sizeof buf && fread(buf, 1, size, f) == size) {
+    while (fread(&size, 4, 1, f) == 1) {
+        if (size == 0xffffffffu) { /* Stop, then Start again on the same player */
+            usleep(300000);
+            rc = gst_media_audio_player_stop(out[0], (int)(intptr_t)out[1]);
+            printf("TEST restart stop rc=%d\n", rc);
+            usleep(300000);
+            rc = gst_media_audio_player_play(out[0], (int)(intptr_t)out[1]);
+            printf("TEST restart play rc=%d\n", rc);
+            usleep(100000);
+            AudioActive(stream, 1);
+            n = 0;
+            continue;
+        }
+        if (size > sizeof buf || fread(buf, 1, size, f) != size) break;
         rc = aap_plat_aplayer_process_data(handle, buf, size, 0, 0, 0);
         memset(buf, 0x5a, size); /* the caller's buffer is reused at once, as aap_service frees its work item */
         if (rc) fails++;

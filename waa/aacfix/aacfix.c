@@ -16,7 +16,10 @@
  *
  * Hooks (called through libaap_adplayer.so's PLT; the next definitions are resolved in the constructor:
  * RTLD_NEXT, which is oem-aa-mod's own push hook on the car, else the defining library):
- *   gst_media_audio_player_play         AAC player: its state starts clean (expects its config)
+ *   gst_media_audio_player_play         AAC player: its next buffer may be a (new) configuration; the
+ *                                       last valid one is kept, because the stock receiver hands the
+ *                                       phone's configuration on once, not at every Start (a pause
+ *                                       and resume may come without it)
  *   gst_media_audio_player_push_buffer  AAC player: config taken (not pushed); access units wrapped;
  *                                       an ADTS frame passes; before a config, or a unit too large for
  *                                       ADTS, the buffer passes unchanged and is counted (no_config,
@@ -64,9 +67,10 @@ static struct {
         push_fail, errors, playing;
     long long start_ms, playing_ms; /* the latest AAC start and the first PLAYING after it */
 } C;
-/* per AAC player (g_mx): 0 = waiting for its first buffer, 1 = first buffer was no configuration,
- * 2 = configured */
-static struct { const void *player; int state; unsigned prof, sfi, ch; unsigned long age; } g_p[SLOTS];
+/* per AAC player (g_mx): state 0 = the next buffer is the first after a Start (it may be a
+ * configuration), 1 = later; cfg = prof/sfi/ch hold a valid configuration (kept over Stop/Start, gone
+ * with the slot: a new player never inherits it) */
+static struct { const void *player; int state, cfg; unsigned prof, sfi, ch; unsigned long age; } g_p[SLOTS];
 static unsigned long g_age;
 static int g_dirty;           /* counts changed since the last publication (g_mx) */
 static long long g_published; /* when (g_mx) */
@@ -167,7 +171,7 @@ static int slot_locked(const void *p)
 EXPORT int gst_media_audio_player_play(void *p, int hi, int a, int b)
 {
     if (!n_play) return -2;
-    if (is_aac(p)) { /* the phone started an AAC stream (Setup AAC + Start): a clean state */
+    if (is_aac(p)) { /* the phone started an AAC stream: its first buffer may be a configuration */
         int e = errno;
         pthread_mutex_lock(&g_mx);
         int k = slot_locked(p);
@@ -192,8 +196,8 @@ EXPORT int gst_media_audio_player_push_buffer(void *p, int hi, const uint8_t *da
     unsigned ot = size >= 2 ? data[0] >> 3 : 0, sfi = size >= 2 ? ((data[0] & 7u) << 1) | (data[1] >> 7) : 0,
              ch = size >= 2 ? (data[1] >> 3) & 15u : 0;
     int config = first && size >= 2 && size <= 5 && ot == 2 && sfi < 13 && ch >= 1 && ch <= 7;
-    if (config) { g_p[k].prof = ot - 1; g_p[k].sfi = sfi; g_p[k].ch = ch; g_p[k].state = 2; }
-    int have = g_p[k].state == 2;
+    if (config) { g_p[k].prof = ot - 1; g_p[k].sfi = sfi; g_p[k].ch = ch; g_p[k].cfg = 1; }
+    int have = g_p[k].cfg;
     unsigned prof = g_p[k].prof;
     sfi = g_p[k].sfi;
     ch = g_p[k].ch;
@@ -203,7 +207,7 @@ EXPORT int gst_media_audio_player_push_buffer(void *p, int hi, const uint8_t *da
         count(&C.adts);
         return n_push(p, hi, data, size, ts_lo, ts_hi);
     }
-    if (first) count(&C.bad_config); /* the first buffer was not an AAC-LC configuration */
+    if (first && !have) count(&C.bad_config); /* no AAC-LC configuration, now or from an earlier Start */
     size_t total = size + 7;
     if (!have || total > ADTS_MAX) { /* the stock behaviour, counted */
         count(have ? &C.oversize : &C.no_config);

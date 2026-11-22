@@ -1,5 +1,5 @@
 #!/bin/sh
-# Extra flash bytes beyond the four payload sizes already counted by menu 1.
+# Extra flash bytes beyond the WAA_FILES payload sizes already counted by menu 1.
 # Allow active + sealed log (2 x 2 MiB, waa/daemon/storage.c LOG_SEGMENT), two snapshots and one atomic snapshot temporary,
 # both launch logs, metadata, and simultaneous XML/candidate editor outputs,
 # and the daemon's kept stock log segments (32 MiB, one 256 KiB copy in flight).

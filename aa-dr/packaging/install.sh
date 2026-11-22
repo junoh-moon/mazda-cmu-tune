@@ -145,12 +145,12 @@ for name in libmx5dr.so libmx5dr-vimtap.so libmx5dr-ldstap.so mx5dr-collector mx
 done
 # The optional payload never raises the threshold of the base install: when
 # only its share is missing, aa-dr installs without it.
-# waa_space.sh adds what a wireless trial writes on top of the four payload
-# files (daemon logs, snapshots, launcher logs, metadata, editor staging).
+# waa_space.sh adds what a wireless trial writes on top of the WAA_FILES
+# payload (daemon logs, snapshots, launcher logs, metadata, editor staging).
 if [ "$WAA" = 1 ]; then
     waa_bytes=0
-    for name in libwaa-jciaapa.so waa-daemon ap/ap.sh ap/lib.sh libwaa-aacfix.so; do
-        waa_bytes=$((waa_bytes + $(wc -c < "$HERE/waa/$name")))
+    for name in $WAA_FILES; do
+        waa_bytes=$((waa_bytes + $(wc -c < "$HERE/waa/${name%:*}")))
     done
     if ! waa_extra=$(sh "$HERE/waa_space.sh" 2>/dev/null) || [ -z "$waa_extra" ] ||
        [ -n "$(printf '%s' "$waa_extra" | tr -d '0-9')" ]; then

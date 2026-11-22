@@ -584,8 +584,8 @@ remove_bt_config() {
 }
 # Optional wireless Android Auto (waa), unit 2 of the parked trial: the payload
 # is opaque here. Prepared only by menu 1 of the persistent BETA product, only
-# from a complete bundle folder waa/ whose payload.sha256 lists exactly these
-# four files in this order (byte caps as in the guard). Nothing here ever
+# from a complete bundle folder waa/ whose payload.sha256 lists exactly the
+# WAA_FILES payload in this order (byte caps as in the guard). Nothing here ever
 # fails or changes the aa-dr installation; WAA_REASON says why not prepared.
 # The guard selects the candidate only while the owner has turned wireless on
 # (guard/waa-on, waa_arm.sh); then on every later boot until it is turned off.
@@ -598,10 +598,15 @@ waa_bundle_ok() {
     [ -d "$HERE/waa" ] && [ ! -L "$HERE/waa" ] && [ -d "$HERE/waa/ap" ] && [ ! -L "$HERE/waa/ap" ] || return 1
     waa_manifest=$HERE/waa/payload.sha256
     [ -f "$waa_manifest" ] && [ ! -L "$waa_manifest" ] || return 1
-    [ "$(wc -c < "$waa_manifest")" -le 1024 ] && [ "$(wc -l < "$waa_manifest")" -eq 5 ] || return 1
+    waa_list=; waa_n=0
+    for waa_entry in $WAA_FILES; do
+        waa_list="$waa_list${waa_list:+
+}${waa_entry%:*}"; waa_n=$((waa_n + 1))
+    done
+    [ "$(wc -c < "$waa_manifest")" -le 1024 ] && [ "$(wc -l < "$waa_manifest")" -eq "$waa_n" ] || return 1
     waa_names=$(awk 'length($0)>66 && substr($0,65,2)=="  " && substr($0,1,64) !~ /[^0-9a-f]/ {print substr($0,67); next}
         {print "!"}' "$waa_manifest") || return 1
-    [ "$waa_names" = "$(printf 'libwaa-jciaapa.so\nwaa-daemon\nap/ap.sh\nap/lib.sh\nlibwaa-aacfix.so')" ] || return 1
+    [ "$waa_names" = "$waa_list" ] || return 1
     for waa_entry in $WAA_FILES; do
         waa_name=${waa_entry%:*}
         waa_file=$HERE/waa/$waa_name
@@ -615,7 +620,7 @@ waa_bundle_ok() {
 # Stages the payload (root-only), the waa Bluetooth XML (stock plus exactly one
 # service-16 line) and the NORMAL-only candidate built from the freshly
 # generated normal template $1: the canonical result (the template without the
-# IMU argument, as the guard stages it with the IMU off) plus exactly two
+# IMU argument, as the guard stages it with the IMU off) plus exactly three
 # differences, proven by undoing them. Returns 1 with WAA_REASON.
 stage_waa() {
     WAA_REASON=stock_has_waa
@@ -673,7 +678,7 @@ stage_waa_candidate() {
     [ "$(grep -c -F "env_value=\"$WAA_TOKEN:$TOKEN" "$waa_cand")" = 1 ] || return 1
     [ "$(grep -c -F "env_value=\"$WAA_AAC_TOKEN" "$waa_cand")" = 1 ] || return 1
     [ "$(grep -c -F "args=\"-interface dbus -configFilePath $WAA_XML\"" "$waa_cand")" = 1 ] || return 1
-    # Undoing exactly those two gives the canonical bytes back, and the
+    # Undoing exactly those three gives the canonical bytes back, and the
     # canonical bytes plus the IMU argument (if any) give the template.
     awk -v action=remove -v token="$WAA_AAC_TOKEN" -v target_service=aap_service -f "$HERE/edit_service.awk" "$waa_cand" > "$waa_back" || return 1
     awk -v action=remove -v token="$WAA_TOKEN" -f "$HERE/edit_service.awk" "$waa_back" > "$waa_undo" || return 1
@@ -689,8 +694,8 @@ stage_waa_candidate() {
 # Publishes what stage_waa staged; the candidate last (its presence is what
 # a later TURN ON checks). Returns 1 on failure.
 publish_waa() {
-    for waa_name in libwaa-jciaapa.so waa-daemon ap/ap.sh ap/lib.sh libwaa-aacfix.so payload.sha256 \
-        BdsConfiguration.xml BdsConfiguration.xml.sha256; do
+    for waa_entry in $WAA_FILES payload.sha256:0 BdsConfiguration.xml:0 BdsConfiguration.xml.sha256:0; do
+        waa_name=${waa_entry%:*}
         mv -f "$BASE/waa/$waa_name.new.$$" "$BASE/waa/$waa_name" || return 1
     done
     mv -f "$BASE/guard/normal.waa.trial.new.$$" "$BASE/guard/normal.waa.trial" || return 1
@@ -706,8 +711,9 @@ remove_waa() {
     [ "${1:-0}" = 1 ] || return 0
     if [ -L "$BASE/waa" ]; then rm -f "$BASE/waa" || return 1; return 0; fi
     [ -d "$BASE/waa" ] || return 0
-    for waa_name in BdsConfiguration.xml BdsConfiguration.xml.sha256 libwaa-jciaapa.so libwaa-aacfix.so waa-daemon payload.sha256 \
-        $WAA_STREAM_FILES stream-mode; do
+    for waa_entry in BdsConfiguration.xml BdsConfiguration.xml.sha256 $WAA_FILES payload.sha256; do
+        waa_name=${waa_entry%:*}
+        case "$waa_name" in ap/*) continue;; esac   # below, never through a link
         remove_entry "$BASE/waa/$waa_name" || return 1
     done
     if [ -L "$BASE/waa/ap" ]; then rm -f "$BASE/waa/ap" || return 1
@@ -727,8 +733,7 @@ remove_waa() {
 # one says aac; the daemon lowers it to stock for the next start). Nothing here fails the caller:
 # a file that cannot be derived is absent, which the shim treats as stock.
 WAA_STREAM_FILES='aap-ucp.aac.xml aap-plain.aac.xml'
-# Wireless stream mode: the derived receiver attribute file (waa/shim/CONTROL.md, "Stream mode").
-# Narrow, fail-closed text editor of the LIVE /etc/aap_system_attributes*.xml; not an XML parser.
+# WAA_DERIVE_AWK: a narrow, fail-closed text editor of the LIVE /etc/aap_system_attributes*.xml; not an XML parser.
 # POSIX awk. Two uses, both from waa_derive below:
 #   awk -v mode=aac "$WAA_DERIVE_AWK" live.xml    -> the body: the live bytes with exactly one change,
 #       <stream_media> <type>PCM_48KHZ_2</type> -> AAC_LC_48KHZ_2
@@ -791,10 +796,9 @@ waa_stream_sync() {
 # The derived files and (RESET=1, or when absent or not a mode) stream-mode.
 waa_stream_prepare() {
     [ -d "$BASE/waa" ] && [ ! -L "$BASE/waa" ] || return 1
-    for waa_s in UCP:aap-ucp plain:aap-plain; do
-        waa_s_live=$ROOT/etc/aap_system_attributes.xml
-        [ "${waa_s%%:*}" = plain ] || waa_s_live=$ROOT/etc/aap_system_attributes_UCP.xml
-        waa_s_out=$BASE/waa/${waa_s#*:}.aac.xml
+    for waa_s in $WAA_STREAM_FILES; do
+        case "$waa_s" in aap-ucp.*) waa_s_live=$ROOT/etc/aap_system_attributes_UCP.xml;; *) waa_s_live=$ROOT/etc/aap_system_attributes.xml;; esac
+        waa_s_out=$BASE/waa/$waa_s
         if [ -L "$waa_s_live" ] || [ ! -f "$waa_s_live" ] || ! waa_derive "$waa_s_live" aac "$waa_s_out"; then
             remove_entry "$waa_s_out" || return 1
         fi

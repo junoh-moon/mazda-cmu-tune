@@ -213,15 +213,16 @@ class Install(unittest.TestCase):
         self.assertEqual((tree(self.base / 'waa'), self.i.candidate()), first)
 
     def test_install_forgets_the_access_points_tuned_verdicts(self):
-        """The AP worker (waa/ap/ap.sh) keeps two records in the daemon's state directory: ap-tuned-try
-        (on flash before a tuned radio start, removed once the AP is ready; left behind, every later
-        start uses the plain file) and ap-tuned-refused (the radio refused the tuned lines once). A stop
-        inside the tuned start leaves the try mark for good, and a new version may carry another tuned
-        file: an INSTALL that prepares wireless removes both, and nothing else there."""
+        """The AP worker (waa/ap/ap.sh) keeps three records in the daemon's state directory: ap-tuned-try
+        (on flash before a tuned radio start, removed once the AP is ready; an unfinished one makes
+        later starts use the plain file), ap-tuned-refused (the radio refused the tuned lines once) and
+        ap-scan-try (on flash before the neighbour scan; left behind, no later start scans again). A new
+        version may carry another tuned file and another scan: an INSTALL that prepares wireless
+        removes all three, and nothing else there."""
         add_payload(self.bundle)
         self.i.install()
         state = self.root / 'data_persist/waa'
-        for name in ('ap-tuned-try', 'ap-tuned-refused', 'other'):
+        for name in ('ap-tuned-try', 'ap-tuned-refused', 'ap-scan-try', 'other'):
             (state / name).write_text('x\n')
         r = self.i.install()
         self.assertIn('Wireless AA (optional) prepared', r.stdout)

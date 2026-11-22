@@ -1115,7 +1115,8 @@ provision_waa_state() {
         if [ -z "$ROOT" ]; then chown 0 "$waa_state_dir" || return 1; fi
     fi
     [ -d "$waa_state_dir" ] && [ ! -L "$waa_state_dir" ] || return 0
-    remove_entry "$waa_state_dir/ap-tuned-try" && remove_entry "$waa_state_dir/ap-tuned-refused" ||
+    remove_entry "$waa_state_dir/ap-tuned-try" && remove_entry "$waa_state_dir/ap-tuned-refused" &&
+        remove_entry "$waa_state_dir/ap-scan-try" ||
         echo 'Warning: cannot forget the access point start records; it may keep its plain settings.'
 }
 # guard/waa-prepare: menu 1's result for menu 2 (prepared yes/no, reason).

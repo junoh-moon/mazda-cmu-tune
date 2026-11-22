@@ -60,9 +60,9 @@ Cases (the decoded audio goes to the ALSA stand-in, a raw file; a tone near 1 kH
      forked during a stalled write runs the hooks without waiting; without the thread the frames publish nothing
      (pub=edges, Codex P1) and a thread cancelled in a publication leaves no lock (Fable F5); a play without a
      frame is published with every daemon key and its deinit keeps starts=1 (Codex V1); a refused play is no start;
-     the probe count is the session's own sink's; ten gaps with extreme phone timestamps: written whole with the
-     car's 4096-byte line, and nothing written (no cut line, no write past the buffer) when built with a smaller line
-     buffer
+     the probe count is the session's own sink's; ten long gaps (9 fields each, the push's timestamp unread):
+     written whole with the car's 4096-byte line, and nothing written (no cut line, no write past the buffer) when
+     built with a smaller line buffer
 Arrival gaps are checked against the driver's own clock, not against the planned sleeps: the driver records
 CLOCK_MONOTONIC just before and after each push (pushes.txt), and the adapter reads the same clock inside the
 push, so every gap the adapter can have measured lies in a known interval (plus 1 ms for its truncation to
@@ -369,12 +369,11 @@ def video_case(args, work, report, need):
     worst = [list(map(int, w.split("/"))) for w in s1.get("worst", "-").split(",") if w != "-"]
     by_size = {w[2]: w for w in worst}
     a, b, c = by_size.get(50000), by_size.get(4000), by_size.get(4100)
-    # at/gap/size/before_frames/before_kib/after_frames/after_kib/key/quiet/step; the driver stamps message k
-    # with the phone time k * 33333 us, so across each pause the phone's own step is 33 ms: made on time,
-    # arrived late
+    # at/gap/size/before_frames/before_kib/after_frames/after_kib/key/quiet (nine fields: the push's timestamp is
+    # the receiver's own dequeue time, not the phone's, and not kept)
     need(a is not None and a[1] >= 600 and 1 <= a[3] <= 30 and a[5] >= 1 and a[6] >= 49 and a[7] == 1
-         and a[8] >= 29 * 33 + 600 and a[9] == 33 and b is not None and b[1] >= 300 and b[7] == 0 and b[9] == 33
-         and c is not None
+         and a[8] >= 29 * 33 + 600 and b is not None and b[1] >= 300 and b[7] == 0
+         and c is not None and all(len(w) == 9 for w in worst)
          and c[1] >= 150 and 4200 not in by_size and num(s1, "gap_max") >= 600
          and num(s1, "gap500") >= 1 and num(s1, "gap250") >= 2 and num(s1, "gap100") >= 3
          and len(worst) <= 10 and worst == sorted(worst, key=lambda w: -w[1]),
@@ -382,9 +381,9 @@ def video_case(args, work, report, need):
          f"frame, the second before and after it), the frame after a play is not a gap: {s1.get('worst')}")
     bursts = [list(map(int, x.split("/"))) for x in s1.get("burst", "").split(",") if x]
     top = max(bursts, key=lambda x: x[3]) if bursts else None
-    need(len(bursts) == 2 and top and top[3] >= 49 and top[2] >= 1 and top[4] < 500
-         and top[5] == (top[2] - 1) * 33333 // 1000 and top[0] - top[1] // 60000 in (0, 1),
-         f"V the busiest 500 ms holds the 50000-byte IDR; the phone's span is its frames' timestamp span: {bursts}")
+    need(len(bursts) == 2 and all(len(x) == 5 for x in bursts) and top and top[3] >= 49 and top[2] >= 1
+         and top[4] < 500 and top[0] - top[1] // 60000 in (0, 1),
+         f"V the busiest 500 ms holds the 50000-byte IDR (minute/at/frames/kib/arrive_ms): {bursts}")
     fps = [int(x) for x in s1.get("fin", "").split(",") if x]
     fout = [int(x) for x in s1.get("fout", "").split(",") if x]
     kib = [int(x) for x in s1.get("kib", "").split(",") if x]

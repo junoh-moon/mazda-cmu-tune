@@ -145,10 +145,9 @@ and returns its value; a missing next definition returns the stock function's ow
 Hooks (all reached through `libaap_vdplayer.so`'s PLT; signatures from its disassembly: each takes the player
 record and its second word, the push also the data, size and a 64-bit timestamp on the stack):
 - `gst_media_video_player_appsrc_push_buffer(player, hi, data, size, ts)`: one call per H.264 message from
-  `aap_plat_vplayer_process_data`. Before the stock push: the arrival time, the size, the phone's own timestamp
-  (`ts`: aap_service's `AAPVideoPlayer::aap_videoplayer_push_buffer` hands it on unchanged through
-  `process_data`; the stock push does not use it; taken as microseconds, Android Auto's unit) and whether the
-  first slice NAL in its first 64 bytes is an IDR or SPS (a key frame); a nonzero return counts as `fails`.
+  `aap_plat_vplayer_process_data`. Before the stock push: the arrival time, the size and whether the first slice
+  NAL in its first 64 bytes is an IDR or SPS (a key frame); a nonzero return counts as `fails`. `ts` is not read:
+  the stock receiver puts its own dequeue time there, not the phone's, and the stock push does not use it.
 - `gst_element_factory_make`: for the factory `mfw_v4lsink` only (the stock display sink, `sync=FALSE`) a buffer
   probe on the new sink's `sink` pad that takes the time of each decoded frame reaching it and returns TRUE (the
   buffer passes untouched); every other element is made untouched.
@@ -195,10 +194,12 @@ start's first publication truncates and replaces it (`O_CREAT|O_TRUNC|O_NOFOLLOW
 session counts (`frames out bytes keys fails frame_max gap100 gap250 gap500 gap_max gap_at out_gap100 out_gap250
 out_gap500 out_max out_at first_ms last_ms starts sid ended probe`), the per-second lists of the latest 64 seconds
 ending at `sec` (`fin fout kib fmax`: frames in, frames shown, KiB, largest message in KiB) and the ten longest gaps
-(`worst=at/gap/size/before_frames/before_kib/after_frames/after_kib/key/quiet/step,...` with `step` the phone's
-timestamp step across the gap in ms, `oworst=at/gap,...`), and the busiest 500 ms of the current and the previous
-clock minute by bytes (`burst=minute/at/frames/bytes_kib/arrival_ms/phone_ms,...`: a sliding window over the
-latest 128 arrivals, a few additions per frame). Frames after the latest publication in the same second reach the
+(`worst=at/gap/size/before_frames/before_kib/after_frames/after_kib/key/quiet,...`, `oworst=at/gap,...`), and the
+busiest 500 ms of the current and the previous clock minute by bytes (`burst=minute/at/frames/bytes_kib/arrival_ms,...`:
+a sliding window over the latest 128 arrivals, a few additions per frame). Every field is a count or a
+CLOCK_MONOTONIC time: ten long gaps make about 1.3 KB; only the types' extremes (20-digit times, 10-digit
+per-second counts) reach 4509 bytes, over the daemon's 4095, so a line that does not fit the 4096-byte buffer is
+not written at all (never a cut line; VH builds a 1024-byte buffer to see it, `VIDMON_LINE`). Frames after the latest publication in the same second reach the
 file with the next publication (the next second's first arrival, a play, the deinit); when the stream stops without
 a deinit, up to a second of them waits for it.
 
@@ -206,8 +207,8 @@ Gate: case V of `waa/tests/aacfix/run.sh` drives the stock push under qemu-user 
 decoder and sink, so the driver's appsrc feeds a filesink registered under the name `mfw_v4lsink`); case VH runs
 `vidmon.c` on the host with the two hooks on two threads and a stalled state directory. Not covered:
 the real `vpudec` and `mfw_v4lsink` (whether the probe sits on the car's sink pad shows as `probe=1` and `out` > 0
-in the car's rows), the phone's real messages (whether they start with an Annex B start code: `keys` > 0; whether
-its timestamps are microseconds: `step` about 33 between frames at 30 fps), and the cost on the i.MX6.
+in the car's rows), the phone's real messages (whether they start with an Annex B start code: `keys` > 0), and the
+cost on the i.MX6.
 
 ## Video window (`vwin.c`)
 

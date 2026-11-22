@@ -165,10 +165,30 @@ static void probe_no_io(probe_cb shown)
     printf("ok the display probe makes no publication (%u frames over 1.3 s); the deinit publishes its counts\n", n);
 }
 
-/* the phone's timestamps are untrusted: ten long gaps whose phone steps are 17-digit numbers make the longest line
- * the record can have. Built with the line's buffer as on the car (4096) the deinit writes all of it; built with a
- * smaller buffer (VIDMON_LINE, argv[2] "small") the line does not fit and NOTHING is written (no cut line, no write
- * past the buffer: AddressSanitizer) */
+/* the entries of list `key` and the fields of each: 1 when there are `n` entries of `fields` fields each */
+static int shape(const char *text, const char *key, int n, int fields)
+{
+    char pat[32];
+    snprintf(pat, sizeof pat, " %s=", key);
+    const char *p = strstr(text, pat);
+    if (!p) return 0;
+    p += strlen(pat);
+    int entries = 1, f = 1;
+    for (; *p && *p != ' ' && *p != '\n'; p++) {
+        if (*p == '/') f++;
+        if (*p == ',') {
+            if (f != fields) return 0;
+            entries++, f = 1;
+        }
+    }
+    return entries == n && f == fields;
+}
+
+/* ten long gaps make the longest line a session has. The timestamp argument of the push (the receiver's own dequeue
+ * time, not the phone's: unused) is ignored: the extreme values given here appear nowhere; worst= has 9 fields per
+ * gap and burst= 5 per minute. Built with the line's buffer as on the car (4096) the deinit writes all of it; built
+ * with a smaller buffer (VIDMON_LINE, argv[2] "small") the line does not fit and NOTHING is written (no cut line, no
+ * write past the buffer: AddressSanitizer) */
 static void extreme(int small)
 {
     char path[512], buf[8192];
@@ -192,9 +212,11 @@ static void extreme(int small)
         CHECK(!(state("sid") == sid && state("ended") == 1), "a line longer than the buffer was written (%zu bytes)", n);
         printf("ok a line longer than the buffer is not written: the previous whole line stays (%zu bytes)\n", n);
     } else {
-        CHECK(state("sid") == sid && state("ended") == 1 && n < 4096 && strstr(buf, "/-9223372036854775"),
-              "the longest line was not written whole (%zu bytes): %s", n, buf);
-        printf("ok ten gaps with extreme phone steps: the line is written whole (%zu of 4096 bytes)\n", n);
+        CHECK(state("sid") == sid && state("ended") == 1 && n < 4096 && !strstr(buf, "922337") &&
+              shape(buf, "worst", 10, 9) && shape(buf, "burst", 2, 5) && shape(buf, "oworst", 1, 1),
+              "the longest line was not written whole, or carries the push's timestamp (%zu bytes): %s", n, buf);
+        printf("ok ten long gaps: the line is written whole (%zu of 4096 bytes), 9 fields per gap, 5 per burst, no "
+               "timestamp of the push\n", n);
     }
 }
 

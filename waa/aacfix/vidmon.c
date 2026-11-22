@@ -12,9 +12,8 @@
  *     mfw_v4lsink, the sink made by gst_element_factory_make("mfw_v4lsink", ...) through its PLT.
  * Hooks:
  *   gst_media_video_player_appsrc_push_buffer  the arrival of a frame (before the stock push): its
- *       time, size, the phone's timestamp (the u64 aap_service's AAPVideoPlayer::aap_videoplayer_push_buffer
- *       passes on unchanged through process_data; the stock push does not use it; microseconds as
- *       Android Auto sends them) and whether its first slice NAL is an IDR/SPS (a key frame)
+ *       time, size and whether its first slice NAL is an IDR/SPS (a key frame). The u64 ts is not read: the
+ *       stock receiver puts its own dequeue time there, not the phone's (and the stock push does not use it)
  *   gst_element_factory_make                   for the factory "mfw_v4lsink" only: a buffer probe on the
  *       new sink's "sink" pad that takes the time of each decoded frame reaching the display sink and
  *       returns TRUE (the buffer passes untouched); any other factory: untouched
@@ -68,10 +67,10 @@ static probe_fn n_probe;
 static unref_fn n_unref;
 static unsigned g_probes; /* display probes installed since the last deinit: this session's sink (v_mx) */
 
-struct gap { long long at, quiet, step; unsigned gap, size, bf, bb, af, ab, key; };
-struct side { unsigned frames, g100, g250, g500, max, n; long long at, prev, prev_ts; struct gap w[WORST]; };
-/* the busiest 500 ms of a clock minute: first arrival, frames, bytes, arrival span, the phone's span */
-struct burst { long long minute, at; unsigned frames, bytes, arrive, phone; };
+struct gap { long long at, quiet; unsigned gap, size, bf, bb, af, ab, key; };
+struct side { unsigned frames, g100, g250, g500, max, n; long long at, prev; struct gap w[WORST]; };
+/* the busiest 500 ms of a clock minute: first arrival, frames, bytes, arrival span */
+struct burst { long long minute, at; unsigned frames, bytes, arrive; };
 static pthread_mutex_t v_mx = PTHREAD_MUTEX_INITIALIZER;
 struct vstate {
     unsigned sid, ended, starts, keys, fails, frame_max;
@@ -81,7 +80,7 @@ struct vstate {
     unsigned fin[SECS], fout[SECS], bsec[SECS], msec[SECS]; /* per second: frames in/out, bytes, largest */
     struct burst b[2];               /* by clock minute parity */
     /* not published (a publication copies the fields above only) */
-    struct { long long t, ts; unsigned size; } recent[RECENT]; /* the latest arrivals and their phone times */
+    struct { long long t; unsigned size; } recent[RECENT]; /* the latest arrivals */
     unsigned ri, wi, wframes, wbytes; /* the 500 ms window: its oldest entry in recent, its frames and bytes */
 };
 static struct vstate V;
@@ -218,8 +217,9 @@ static void write_snap(void)
     static char b[VIDMON_LINE];
     struct gap w[WORST];
     /* each piece stops the line when the buffer is full: nothing is written then (a cut line would mislead the
-     * daemon; the phone's timestamps are untrusted). Ten gaps with extreme phone steps make about 1.4 KB
-     * (host_video.c). */
+     * daemon, which reads up to 4095 bytes). Every field is a count or a CLOCK_MONOTONIC time: ten long gaps make
+     * about 1.4 KB (host_video.c); only the types' extremes (4509 bytes: 20-digit times, 10-digit per-second
+     * counts) would not fit. */
 #define ADD(x) do { at += (x); if (at >= (int)sizeof b - 1) return; } while (0)
     int at = 0;
     ADD(snprintf(b, sizeof b,
@@ -238,23 +238,23 @@ static void write_snap(void)
     ADD(list(b + at, sizeof b - at, S.bsec, 1024));
     ADD(snprintf(b + at, sizeof b - at, " fmax="));
     ADD(list(b + at, sizeof b - at, S.msec, 1024));
-    /* at/gap/size/before_frames/before_kib/after_frames/after_kib/key/quiet/step, longest first */
+    /* at/gap/size/before_frames/before_kib/after_frames/after_kib/key/quiet, longest first */
     memcpy(w, S.in.w, sizeof w);
     qsort(w, S.in.n, sizeof *w, by_gap);
     ADD(snprintf(b + at, sizeof b - at, " worst=%s", S.in.n ? "" : "-"));
     for (unsigned i = 0; i < S.in.n; i++)
-        ADD(snprintf(b + at, sizeof b - at, "%s%lld/%u/%u/%u/%u/%u/%u/%u/%lld/%lld", i ? "," : "", w[i].at,
+        ADD(snprintf(b + at, sizeof b - at, "%s%lld/%u/%u/%u/%u/%u/%u/%u/%lld", i ? "," : "", w[i].at,
                        w[i].gap, w[i].size, w[i].bf, (w[i].bb + 1023) / 1024, w[i].af, (w[i].ab + 1023) / 1024,
-                       w[i].key, w[i].quiet, w[i].step));
+                       w[i].key, w[i].quiet));
     memcpy(w, S.out.w, sizeof w);
     qsort(w, S.out.n, sizeof *w, by_gap);
     ADD(snprintf(b + at, sizeof b - at, " oworst=%s", S.out.n ? "" : "-"));
     for (unsigned i = 0; i < S.out.n; i++)
         ADD(snprintf(b + at, sizeof b - at, "%s%lld/%u", i ? "," : "", w[i].at, w[i].gap));
     ADD(snprintf(b + at, sizeof b - at, " burst="));
-    for (unsigned i = 0; i < 2; i++) /* minute/at/frames/kib/arrive_ms/phone_ms */
-        ADD(snprintf(b + at, sizeof b - at, "%s%lld/%lld/%u/%u/%u/%u", i ? "," : "", S.b[i].minute, S.b[i].at,
-                       S.b[i].frames, (S.b[i].bytes + 1023) / 1024, S.b[i].arrive, S.b[i].phone));
+    for (unsigned i = 0; i < 2; i++) /* minute/at/frames/kib/arrive_ms */
+        ADD(snprintf(b + at, sizeof b - at, "%s%lld/%lld/%u/%u/%u", i ? "," : "", S.b[i].minute, S.b[i].at,
+                       S.b[i].frames, (S.b[i].bytes + 1023) / 1024, S.b[i].arrive));
 #undef ADD
     b[at++] = '\n';
     int fd = open(DIR "/video.tmp", O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0600);
@@ -353,7 +353,7 @@ static void publish_ask(int edge)
     pthread_setcancelstate(c, 0);
 }
 
-static void arrival(const uint8_t *d, size_t n, long long ts)
+static void arrival(const uint8_t *d, size_t n)
 {
     int key = key_frame(d, n);
     long long now = mono_ms();
@@ -376,7 +376,6 @@ static void arrival(const uint8_t *d, size_t n, long long ts)
     if (g) { /* rare: a gap over 100 ms among the ten longest so far */
         g->size = (unsigned)n, g->key = (unsigned)key, g->af = 1, g->ab = (unsigned)n;
         g->quiet = V.big_ms ? now - V.big_ms : -1;
-        g->step = (ts - V.in.prev_ts) / 1000; /* the phone's own time between the two frames (us -> ms) */
         for (unsigned i = 0; i < RECENT; i++)
             if (V.recent[i].t && V.recent[i].t <= V.in.prev && V.recent[i].t > V.in.prev - 1000)
                 g->bf++, g->bb += V.recent[i].size;
@@ -386,7 +385,7 @@ static void arrival(const uint8_t *d, size_t n, long long ts)
     while (V.wframes && (V.recent[V.wi].t <= now - 500 || V.wframes >= RECENT - 1))
         V.wframes--, V.wbytes -= V.recent[V.wi].size, V.wi = (V.wi + 1) % RECENT;
     if (!V.wframes) V.wi = V.ri;
-    V.recent[V.ri].t = now, V.recent[V.ri].ts = ts, V.recent[V.ri].size = (unsigned)n;
+    V.recent[V.ri].t = now, V.recent[V.ri].size = (unsigned)n;
     V.ri = (V.ri + 1) % RECENT;
     V.wframes++, V.wbytes += (unsigned)n;
     long long minute = now / 60000;
@@ -394,10 +393,10 @@ static void arrival(const uint8_t *d, size_t n, long long ts)
     if (bu->minute != minute) memset(bu, 0, sizeof *bu), bu->minute = minute;
     if (V.wbytes > bu->bytes) {
         bu->at = V.recent[V.wi].t, bu->frames = V.wframes, bu->bytes = V.wbytes;
-        bu->arrive = (unsigned)(now - V.recent[V.wi].t), bu->phone = (unsigned)((ts - V.recent[V.wi].ts) / 1000);
+        bu->arrive = (unsigned)(now - V.recent[V.wi].t);
     }
     if (n >= BIG) V.big_ms = now;
-    V.in.prev = now, V.in.prev_ts = ts;
+    V.in.prev = now;
     pthread_mutex_unlock(&v_mx);
 }
 
@@ -406,7 +405,7 @@ EXPORT int gst_media_video_player_appsrc_push_buffer(void *p, int hi, const uint
 {
     if (!n_push) return 1; /* the stock push's failure */
     int e = errno;
-    if (d && n) arrival(d, n, (long long)(((uint64_t)ts_hi << 32) | ts_lo));
+    if (d && n) arrival(d, n);
     errno = e;
     int r = n_push(p, hi, d, n, ts_lo, ts_hi);
     if (d && n) { /* after the stock push: its failure; at the first frame of a second the publisher is woken */

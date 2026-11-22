@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "daemon.h"
+#include "chsw.h"
 #include "stream.h"
 #include <errno.h>
 #include <fcntl.h>
@@ -1849,6 +1850,8 @@ int main(int argc, char **argv)
 {
     if (argc > 1 && !strcmp(argv[1], "--ap-guard"))
         return ap_guard(argc, argv);
+    if (argc > 1 && !strcmp(argv[1], "--ch-switch-probe"))
+        return ch_switch_probe(argc, argv);
     int reconcile = argc == 2 && !strcmp(argv[1], "--reconcile-stop");
     if (argc != 1 && !reconcile)
         return 64;

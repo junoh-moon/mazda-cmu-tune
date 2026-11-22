@@ -38,6 +38,15 @@ test-ap-guard: $(BUILD)/test_guard
 	$(PYTHON) tests/daemon/test_guard.py $(abspath $(BUILD))/test_guard
 test: test-ap-guard
 
+# The channel-switch sender against constructed netlink buffers (no kernel).
+$(BUILD)/test_chsw: daemon/chsw.c daemon/chsw.h tests/daemon/chsw_test.c
+	@mkdir -p $(@D)
+	$(CC) $(DAEMON_FLAGS) daemon/chsw.c tests/daemon/chsw_test.c -lrt -o $@
+.PHONY: test-chsw
+test-chsw: $(BUILD)/test_chsw
+	./$(BUILD)/test_chsw
+test: test-chsw
+
 $(BUILD)/radio-fixture.so: tests/daemon/kernel_fixture.c
 	@mkdir -p $(@D)
 	$(CC) $(DAEMON_FLAGS) $(DBUS_CFLAGS) -fPIC -shared -DTEST_PRELOAD $< -ldl -o $@

@@ -77,7 +77,15 @@ elif name == "iptables":
         sys.exit(2)
 elif name == "ip":
     address = d / "address"
-    if "add" in args:
+    if args[:1] == ["route"]:
+        # ap.sh's one route call (the rto_min floor). Anything else is new to this
+        # stand-in and must fail loudly (AGENTS.md, stand-ins).
+        if args[1:2] != ["change"]:
+            sys.exit("fake ip: unexpected route call: " + cmd)
+        if (d / "route-change-fails").exists():
+            print("RTNETLINK answers: No such process", file=sys.stderr)
+            sys.exit(2)
+    elif "add" in args:
         address.write_text(args[args.index("add") + 1])
     elif "del" in args:
         address.unlink()

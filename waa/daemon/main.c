@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 #include "daemon.h"
 #include "stream.h"
+#include "vwin.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -400,6 +401,9 @@ static void finish(const char *reason, int failed)
     if (offered) {
         unlink(d.session);
         stream_session_end(d.starting || d.connected_at, d.connected_at != 0); /* stream.c: row, next start */
+        /* vwin.c: row, next start. LEAD HOOK: the last argument is the session's video frame count from
+         * vidmon (/tmp/waa-aac/video frames=); -1 (unknown) leaves the window unjudged */
+        vwin_session_end(d.connected_at != 0, d.connected_at ? (long long)(wpp_now_ms() - d.connected_at) : 0, -1);
     }
     if (charged) {
         d.record.failures++;

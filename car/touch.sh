@@ -346,13 +346,12 @@ plan() {
 # stick (otherwise the first screen stays as before). WA_DO: add (INSTALL turns it on: AA DR's
 # menu 1 from this stick does it, or, with AA DR as it is, a TURN ON), on, off (the owner turned
 # it off; INSTALL keeps it off), check (on but not running for a reason the status screen gives,
-# or it cannot be turned on, or the reading is unclear). WA_ROW: the row for the table.
+# or it cannot be turned on, or the reading is unclear); empty without the row. wt: the row's text.
 waa_plan() {
-    WA_DO=; WA_ROW=
+    WA_DO=
     waa_on_stick || return 0
     # nothing of AA DR on the car and nothing wireless left over: INSTALL brings it, turned on
-    if [ "$DR_DO" = add ] && ! waa_present && [ "$WAA_LATCH" != yes ]; then WA_DO=add; wt='off > on'
-        WA_ROW="WIRELESS AA|$wt|$WA_DO"; return 0
+    if [ "$DR_DO" = add ] && ! waa_present && [ "$WAA_LATCH" != yes ]; then WA_DO=add; wt='off > on'; return 0
     fi
     waa_read "${fw:-ok}"
     if [ "$WS" = unknown ]; then WA_DO=check; wt="can't tell"
@@ -374,7 +373,6 @@ waa_plan() {
         esac
         if [ "$WA_DO" = add ]; then wt='off > on'; else wt='not possible'; fi
     fi
-    WA_ROW="WIRELESS AA|$wt|$WA_DO"
 }
 # The first screen's rows: the four of plan (ROWS4, TODO4) and, with the wireless parts on this
 # stick, the WIRELESS AA row as the car is now (also after BACK from a wireless screen). ROWS ends without
@@ -382,7 +380,7 @@ waa_plan() {
 waa_rows() {
     ROWS=$ROWS4; TODO=$TODO4
     waa_plan
-    [ -n "$WA_ROW" ] || return 0
+    [ -n "$WA_DO" ] || return 0
     case "$WA_DO" in add) w=ADD; TODO=$((TODO + 1));; on) w=OK;; off) w=OFF;; *) w=CHECK;; esac
     ROWS="$ROWS$(row "WIRELESS AA" "$wt" "$w")"
 }
@@ -1446,7 +1444,7 @@ waa_turn_off() {
     waa_withdraw
     case "$W_RES" in canceled|off) ;; *) log_line 'wireless: turning off is unclear';; esac
 }
-# the answer to TURN OFF (also the checked withdrawal after an unclear TURN ON)
+# the checked withdrawal after an unclear TURN ON
 waa_off_result() {
     case "$W_RES" in canceled|off) note "$WAA_OFF_NOTE";; *) log_line 'wireless: turning off is unclear';; esac
 }
@@ -1563,35 +1561,32 @@ main_menu() {
         rounds=$((rounds + 1))
         [ "$rounds" = 1 ] && plan   # once: it runs AA DR's guard checks; BACK shows the same plan
         if [ -n "$BLOCK" ]; then waa_residue_first "$fw" || return 0; cannot "$BLOCK"; return 0; fi
-        head=$ROWS   # four lines, each ending in \n
+        head=$ROWS   # four lines, each ending in \n (five with the WIRELESS AA row, the last without)
         answer=0
-        # WIRELESS AA in the middle only with wireless on the stick and prepared on the car, or residue.
+        # WIRELESS AA in the middle with the wireless parts on the stick (the fifth row), or with
+        # wireless prepared on the car or residue.
         # WAA_HELD=yes after a step: a hold note or an incomplete wireless save, back to this screen
         WAA_HELD=no
-        if [ -n "$WA_ROW" ]; then
-            # five rows (the fifth is WIRELESS AA), no info line; the buttons as before
-            if [ "$rounds" -gt 1 ]; then waa_rows; head=$ROWS; fi   # BACK from a wireless screen: the row again
-            if [ "$TODO" -gt 0 ]; then
-                ask_three "$head" MORE 'WIRELESS AA' INSTALL || :; act=do_all
+        if [ -n "$WA_DO" ] || waa_present || [ "$WAA_LATCH" = yes ]; then
+            if [ -n "$WA_DO" ]; then
+                # five rows (the fifth is WIRELESS AA), no info line; the buttons as before
+                if [ "$rounds" -gt 1 ]; then waa_rows; head=$ROWS; fi   # BACK from a wireless screen: the row again
+                if [ "$TODO" -gt 0 ]; then
+                    ask_three "$head" MORE 'WIRELESS AA' INSTALL || :; act=do_all
+                else
+                    ask_three "$head" MORE 'WIRELESS AA' 'SAVE LOGS' || :; act=do_save_all
+                fi
             else
-                ask_three "$head" MORE 'WIRELESS AA' 'SAVE LOGS' || :; act=do_save_all
-            fi
-            case "$answer" in
-                0) do_more || continue; [ "$WAA_HELD" = no ] || continue; return 0;;
-                1) waa_screens "$fw" || return 0; continue;;
-                2) "$act"; [ "$WAA_HELD" = no ] || continue; return 0;;
-                *) return 0;;
-            esac
-        elif waa_present || [ "$WAA_LATCH" = yes ]; then
-            waa_read "$fw"
-            if [ "$TODO" -gt 0 ]; then
-                ask_three "${head}INSTALL: marked items, one restart." MORE 'WIRELESS AA' INSTALL || :; act=do_all
-            else
-                if [ "$WN" != on ]; then l5='Everything is up to date.'
-                elif waa_paused; then l5='Wireless AA is on but paused.'
-                elif [ "$W_GEN" = old ]; then l5='Wireless AA is on for one start.'
-                else l5='Wireless Android Auto is on.'; fi
-                ask_three "$head$l5" MORE 'WIRELESS AA' 'SAVE LOGS' || :; act=do_save_all
+                waa_read "$fw"
+                if [ "$TODO" -gt 0 ]; then
+                    ask_three "${head}INSTALL: marked items, one restart." MORE 'WIRELESS AA' INSTALL || :; act=do_all
+                else
+                    if [ "$WN" != on ]; then l5='Everything is up to date.'
+                    elif waa_paused; then l5='Wireless AA is on but paused.'
+                    elif [ "$W_GEN" = old ]; then l5='Wireless AA is on for one start.'
+                    else l5='Wireless Android Auto is on.'; fi
+                    ask_three "$head$l5" MORE 'WIRELESS AA' 'SAVE LOGS' || :; act=do_save_all
+                fi
             fi
             case "$answer" in
                 0) do_more || continue; [ "$WAA_HELD" = no ] || continue; return 0;;

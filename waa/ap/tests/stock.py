@@ -60,6 +60,7 @@ with tempfile.TemporaryDirectory(prefix="waa-ash-") as tmp:
         assert worker.returncode == 0, rows
         assert "teardown stations_before=1 deauth=ok stations_after=0 deleted=0 drain_ms=" in rows, rows
         assert "teardown_kernel remove_peer_failed=0 hw_recovery=0" in rows, rows
+        assert "waa-ap: tcp_tune rto_min=ok\n" in rows, rows
         assert "7a:11" not in rows, rows
         # The rows before the radio start, from the car's ash (the summaries' awk runs on the
         # car's BusyBox in offline.sh under run.sh).
@@ -115,8 +116,11 @@ with tempfile.TemporaryDirectory(prefix="waa-ash-") as tmp:
     )
     guard.chmod(0o755)
     env["WAA_GUARD"] = str(guard)
+    (d / "route-change-fails").touch()  # the car's ash ignores a refused rto_min and reaches the guard
     r = up()
     assert r.returncode == 17 and "session resources released" in r.stderr, r
+    assert "waa-ap: tcp_tune rto_min=failed rc=2\n" in r.stderr, r
+    (d / "route-change-fails").unlink()
     assert not (d / "address").exists() and not (d / "rules").read_text()
     # The car's ash runs the same-start fallback: the tuned hostapd exits, the
     # plain file is restored and started, and the refusal is kept.
@@ -200,6 +204,26 @@ with tempfile.TemporaryDirectory(prefix="waa-ash-") as tmp:
         r = call("down")
         assert r.returncode == 0 and "another control request" not in r.stderr, (attempt, r)
     assert (d / "calls").read_text()[len(before):].count("iptables -C") == 6, "down ran no bounded command"
+    # The car's ip (/bin/ip -> /sbin/ip.iproute2, iproute2-ss120105: nopath.sh shows "busybox
+    # timeout" runs it, not BusyBox's applet) parses the route line ap.sh wrote. Unprivileged, a
+    # line it accepts fails only at the netlink call; a keyword it lacks fails while parsing.
+    # "dev lo": this host has no wlan0, and the lookup comes after parsing.
+    route = [line.split()[1:] for line in (d / "calls").read_text().splitlines()
+             if line.startswith("ip route change ")][0]
+    route = ["lo" if word == "wlan0" else word for word in route]
+    assert route[route.index("rto_min") + 1] == "100ms", route
+
+    def stock_ip(words):
+        return subprocess.run([qemu, "-L", stock, "-0", "ip", stock + "/sbin/ip.iproute2", *words],
+                              capture_output=True, text=True, timeout=20)
+    r = stock_ip(route)
+    assert r.returncode == 2 and r.stderr.strip() in (
+        "RTNETLINK answers: Operation not permitted",  # a user (the gates)
+        "RTNETLINK answers: No such process"), r       # root: no such route on lo, nothing changed
+    r = stock_ip(["rto_minx" if word == "rto_min" else word for word in route])
+    assert r.returncode == 255 and 'or "rto_minx" is a garbage' in r.stderr, r
+    r = stock_ip([word.replace("100ms", "100xs") for word in route])
+    assert r.returncode == 255 and '"rto_min" value is invalid' in r.stderr, r
     # The car's timeout applet bounds the scan: an iw that does not return is
     # killed after 4 s, the row says so, and the start goes on to its end.
     (d / "fail-hostapd").unlink()
@@ -226,4 +250,4 @@ with tempfile.TemporaryDirectory(prefix="waa-ash-") as tmp:
     # ... and the try mark this worker made goes again (an orderly stop).
     assert not (d / "state-stop/ap-tuned-try").exists() and "try=cleared reason=stopped" in r.stderr, r
     (d / "bin/dd").unlink()
-print("PASS stock ash up/status/down, private bus, owned rules, children, no-adapter refusals, the car's timeout and the bounded scan")
+print("PASS stock ash up/status/down, private bus, owned rules, children, no-adapter refusals, the car's timeout, the car's ip route line and the bounded scan")

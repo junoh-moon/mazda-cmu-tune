@@ -17,4 +17,5 @@ newest=$("$tc/bin/arm-cortexa9_neon-linux-gnueabi-readelf" -sW "$exe" | sed -n '
 case $newest in 2.[0-9]|2.[0-9].*|2.10|2.11) ;; *) echo "FAIL glibc $newest"; exit 1;; esac
 echo "ARM daemon maximum required GLIBC_$newest"
 python3 tests/daemon/test_daemon.py "$qemu" -L "$root" "$exe"
-exec python3 tests/daemon/test_evidence.py "$qemu" -L "$root" "$exe"
+python3 tests/daemon/test_evidence.py "$qemu" -L "$root" "$exe"
+exec python3 tests/daemon/test_tune.py "$qemu" -L "$root" "$exe"

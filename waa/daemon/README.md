@@ -228,3 +228,41 @@ before the phone can connect: a wired session's PCM in the same start is not cha
 phone reached (TCP accepted). `media=` names AAC frames first, then PCM pushes, then a bare AAC Start or PCM player.
 Only a new INSTALL writes `aac` again; TURN OFF and
 TURN ON keep the file. The daemon never creates `stream-mode` (absent: stock). Gate: `make -C waa test-stream`.
+
+## Thin-stream TCP during a wireless session
+
+`tune.c` (fps-20261123, fable REPORT A1). The CMU's replies to the phone, one acknowledgement per video frame with at
+most 4 frames unacknowledged, are a thin stream: Linux repairs a lost one only after three duplicate acknowledgements
+or the retransmission timer (200 ms and more), and the phone's video waits as long. When projection becomes active
+the daemon reads `/proc/sys/net/ipv4/tcp_thin_dupack` and `tcp_thin_linear_timeouts` (kernel since 2.6.34; the car
+runs 3.0.35), writes the two values to `$WAA_VAR_RUN/waa-tcp-tune` (default `/var/run`, a tmpfs on the car), and
+only then writes `1` to both. Rows:
+
+- `tcp_tune thin=1/1 was=<dupack>/<linear>` at activation, right after `projection_activated`;
+- `tcp_tune n/a why=absent|unreadable|read-only|note|write` when a file is missing or refuses a write, or the note
+  cannot be written; then nothing is changed (both files must open for writing first);
+- `tcp_tune restored=<dupack>/<linear> why=<reason>` with the `finish` reason at session end and at every stop
+  (`sigterm`, `stop-marker`, `quiesce`, …), `exit` for a stop path that skipped `finish`, or `previous-daemon` at
+  the next daemon start of the same boot (including the launcher's stop invocation) when a killed daemon left the
+  note; `tcp_tune restore=failed …` keeps the note for the next start.
+
+The `link` rows between `tcp_tune thin=1/1` and `tcp_tune restored=` ran with the options. `to=` and `fr=` on those
+rows are the CMU's system-wide timeouts and fast retransmits: the expected change is fewer `to` per minute and more
+`fr` relative to it. The options are system-wide, but they act only on a connection that loses a segment while
+fewer than 4 are in flight. During a session that is the receiver's connection on wlan0 (the phone is the AP's only
+station); the other TCP on the unit is loopback between local processes, which loses nothing, and the D-Bus buses
+are unix sockets. A USB network link (eth1, CarPlay's USB NCM) present at
+the same time would get the same faster repair. Tests: `tests/daemon/test_tune.py` (fake `/proc` root through
+`WAA_PROC`, the note through `WAA_VAR_RUN`).
+
+## Video window
+
+`vwin.c` logs one row per offered wireless session and decides the next CMU start's `video-window`
+(`waa/aacfix/README.md` "Video window"):
+`vwin state=<window=n|stock|mismatch|error|-> file=<n|stock|-> frames=<n|-> connected_ms=<n> next=<n|stock|-> why=<reason|-> misses=<n>`.
+Judged only when the preload patched this start, the file still asks for a window, the session reached CONNECTED
+and its video frame count is known: no frame in a session CONNECTED for 15 s or more writes `stock` with
+`why=vwin-no-video`; two shorter CONNECTED sessions in a row without a frame write `stock` with
+`why=vwin-short-no-video`; a frame clears the count. The running start never changes; the daemon never creates the
+file. The frame count is the last argument of the call in `main.c` (`finish`): -1 (unknown, never judged) until it
+is connected to vidmon's per-session `frames=`. Gate: `make -C waa test-vwin`.

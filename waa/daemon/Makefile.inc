@@ -26,6 +26,7 @@ test: test-daemon
 test-daemon: daemon $(BUILD)/fake_bca $(BUILD)/test_guard $(BUILD)/radio-fixture.so
 	$(PYTHON) tests/daemon/test_daemon.py $(abspath $(BUILD))/waa-daemon
 	$(PYTHON) tests/daemon/test_evidence.py $(abspath $(BUILD))/waa-daemon
+	$(PYTHON) tests/daemon/test_tune.py $(abspath $(BUILD))/waa-daemon
 test-daemon-arm:
 	sh tests/daemon/run_arm.sh
 
@@ -78,3 +79,10 @@ $(BUILD)/video_fixture: tests/daemon/video_fixture.c daemon/video.c daemon/stora
 test-video: $(BUILD)/video_fixture
 	$(PYTHON) tests/daemon/test_video.py $(abspath $(BUILD))/video_fixture
 test: test-video
+$(BUILD)/vwin_fixture: tests/daemon/vwin_fixture.c daemon/vwin.c daemon/storage.c daemon/snapshot.c daemon/resources.c shim/sha256.c wpp/wpp_pty.c $(CORE) $(DAEMON_HEADERS)
+	@mkdir -p $(@D)
+	$(CC) $(DAEMON_FLAGS) -Idaemon $(DBUS_CFLAGS) $(filter %.c,$^) $(DBUS_LIBS) -lrt -o $@
+.PHONY: test-vwin
+test-vwin: $(BUILD)/vwin_fixture
+	$(PYTHON) tests/daemon/test_vwin.py $(abspath $(BUILD))/vwin_fixture
+test: test-vwin

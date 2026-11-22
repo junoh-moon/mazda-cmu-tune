@@ -379,7 +379,8 @@ cp "$F/proc/uptime" "$F/proc/loadavg" "$F/proc/meminfo" "$R/proc/"; cp "$F/proc/
 cp "$F/data_persist/cmu-tune/profiler.sh" "$R/data_persist/cmu-tune/"; : > "$R/tmp/cmutune-snap-now"
 CMUTUNE_ROOT=$R CMUTUNE_POLL_END=0 CMUTUNE_CPU_AT=100000 CMUTUNE_SNAP_AT=100000 timeout 60 "$SHELL_BIN" "$R/data_persist/cmu-tune/profiler.sh"; rr=$?
 check 'profiler: a SAVE LOGS request: the snapshot at once, marked save_logs, the request consumed' '[ "$rr" = 0 ] && grep -qx "snapshot_reason=save_logs" "$R"/data_persist/cmu-tune/logs/boot-0001-01234567.txt && [ ! -e "$R/tmp/cmutune-snap-now" ]'
-check 'profiler: a snapshot at SNAP_AT has no reason line' '! grep -q "^snapshot_reason=" "$log"'
+l=$(ls "$L"/boot-*.txt | tail -n 1)   # this fixture's latest record (the first one is gzipped by now)
+check 'profiler: a snapshot at SNAP_AT has no reason line' 'grep -q "^snapshot_uptime=" "$l" && ! grep -q "^snapshot_reason=" "$l"'
 rm -rf "$R"
 # SAVE LOGS starting while the profiler gzips (a stub nice makes its mark): that gzip finishes,
 # nothing more is gzipped or deleted

@@ -1430,6 +1430,7 @@ static int run(void)
     int busfd = -1, worker_started = 0, ap_was_ready = 0, bus_attempts = 0;
     int64_t next_bus = 0, next_bds = 0, next_query = 0, boot = wpp_now_ms(), ap_until = 0;
     int64_t no_dial_at = 0, no_dial_ms = 0;
+    int no_dial_kept = 0;
     int last_query = INT_MIN, watch = -1, read_bus = 1;
     /* Recovery may wait for an old arm or for a previous radio worker.
        Fence both before starting a new AP, while the parent services BCA. */
@@ -1717,11 +1718,20 @@ static int run(void)
                 bca_seen(seen, sizeof seen);
                 /* wired=1: a cable or dongle session exists or existed in this
                    daemon's life, so no dial is expected (adv6 fable-b (c)). */
-                note("no_dial_archives after_ms=%lld %s wired=%d", (long long)(now - no_dial_at + no_dial_ms),
-                     seen, d.wired_seen);
-                oem_keep_soon("no-dial");
-            }
-            no_dial_at = 0;
+                /* the touch screen's answer for a phone that never dialled is this row: one the log budget
+                   refused is written again 5 s later, not given up; the segments are kept once (adv14c codex C3) */
+                int written = note("no_dial_archives after_ms=%lld %s wired=%d",
+                                   (long long)(now - no_dial_at + no_dial_ms), seen, d.wired_seen);
+                if (!no_dial_kept)
+                    oem_keep_soon("no-dial");
+                no_dial_kept = 1;
+                if (!written) {
+                    no_dial_ms += now + 5000 - no_dial_at; /* after_ms stays the time since the AP came up */
+                    no_dial_at = now + 5000;
+                } else
+                    no_dial_at = 0;
+            } else
+                no_dial_at = 0;
         }
         if (no_dial_at && no_dial_at < until)
             until = no_dial_at;

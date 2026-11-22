@@ -495,7 +495,8 @@ if [ "$WAA" = 1 ] && [ "$WAA_CHECK" = ok ]; then
     fi
 fi
 # The stream files follow guard/waa-on as this INSTALL leaves it (a new INSTALL:
-# aac again, the daemon's stock lifted); a WAA dropped to 0 removed them above.
+# stream-mode stock, no derived file, also over an aac); a WAA dropped to 0
+# removed them above.
 if [ "$WAA" = 1 ]; then waa_stream_sync 1 || :; fi
 if [ "$MODE" != OFF ] && [ "$POLICY" = one-boot ]; then
     if ! record_arm_boot; then

@@ -729,9 +729,14 @@ remove_waa() {
 # and everything else byte for byte),
 # each derived from the LIVE file by the awk program WAA_DERIVE_AWK and headed by the live
 # file's and its own body's SHA-256 (a changed /etc file or a damaged copy
-# makes the shim keep the stock path), and stream-mode (aac|stock; a fresh
-# one says aac; the daemon lowers it to stock for the next start). Nothing here fails the caller:
+# makes the shim keep the stock path), and stream-mode (aac|stock; the
+# daemon lowers aac to stock for the next start). Nothing here fails the caller:
 # a file that cannot be derived is absent, which the shim treats as stock.
+# No installer path writes aac (it starts stock, and only aac derives the
+# files): in car upload cmu-20261123-f7c4 the owner's Galaxy S25 took the PCM
+# media sink when the receiver advertised both, and the aac-mode start played
+# nothing. The derivation and the aac mode stay for a later build (the shim
+# and the daemon still honour a stream-mode that says aac).
 WAA_STREAM_FILES='aap-ucp.aac.xml aap-plain.aac.xml'
 # WAA_DERIVE_AWK: a narrow, fail-closed text editor of the LIVE /etc/aap_system_attributes*.xml; not an XML parser.
 # POSIX awk. Two uses, both from waa_derive below:
@@ -787,20 +792,38 @@ waa_derive() {
     rm -f "$3" "$waa_d_tmp" "$3.body.$$" "$3.new.$$"
     return 1
 }
-# While wireless is on (guard/waa-on): the derived files and stream-mode
-# (RESET=1: aac, for INSTALL and TURN ON; 0 keeps a valid mode, rebaseline);
-# while it is off: none of them.
+# While wireless is on (guard/waa-on): stream-mode (RESET=1: stock, for
+# INSTALL, also over an aac; 0 keeps a valid mode, TURN ON and rebaseline) and
+# the derived files while it says aac; while it is off: no derived file, and
+# stream-mode only with RESET=0 (a rebaseline while off keeps a lowered mode,
+# as TURN OFF does).
 waa_stream_sync() {
-    if [ -f "$BASE/guard/waa-on" ] && [ ! -L "$BASE/guard/waa-on" ]; then waa_stream_prepare "$1"; else waa_stream_remove; fi
+    if [ -f "$BASE/guard/waa-on" ] && [ ! -L "$BASE/guard/waa-on" ]; then waa_stream_prepare "$1"
+    elif [ "$1" = 0 ]; then waa_stream_remove keep-mode
+    else waa_stream_remove; fi
 }
 # The stock media player library the AAC adapter's slot repair is built for
 # (waa/aacfix/README.md "Slot repair"; NA 74.00.324A): without the repair an AAC
 # advert can be silent, so no derived file on any other library. aap_service
 # checks the same at run time (the adapter opens the live file when unarmed).
 WAA_PLAYER_SHA256=9890b470d345ca6c2dc684b49d638fd4e65b902c8ec13f4847403b8855f54360
-# The derived files and (RESET=1, or when absent or not a mode) stream-mode.
+# stream-mode stock (RESET=1, or when absent or not a mode; never aac, see
+# above), then the derived files only while it says aac, none otherwise.
 waa_stream_prepare() {
     [ -d "$BASE/waa" ] && [ ! -L "$BASE/waa" ] || return 1
+    waa_s_now=
+    if [ -f "$BASE/waa/stream-mode" ] && [ ! -L "$BASE/waa/stream-mode" ]; then
+        waa_s_now=$(sed -n '1p' "$BASE/waa/stream-mode" 2>/dev/null) || waa_s_now=
+    fi
+    [ "$1" != 1 ] || waa_s_now=
+    case "$waa_s_now" in
+        stock|aac) ;;
+        *) waa_s_now=stock
+           remove_entry "$BASE/waa/stream-mode" && printf 'stock\n' > "$BASE/waa/stream-mode.new.$$" &&
+               chmod 0600 "$BASE/waa/stream-mode.new.$$" && { [ -n "$ROOT" ] || chown 0 "$BASE/waa/stream-mode.new.$$"; } &&
+               mv -f "$BASE/waa/stream-mode.new.$$" "$BASE/waa/stream-mode" || return 1;;
+    esac
+    [ "$waa_s_now" = aac ] || { waa_stream_remove keep-mode; return; }
     waa_s_player=$ROOT/usr/lib/libaap_adplayer.so
     waa_s_pinned=0
     if [ -f "$waa_s_player" ] && [ ! -L "$waa_s_player" ] &&
@@ -812,16 +835,8 @@ waa_stream_prepare() {
             remove_entry "$waa_s_out" || return 1
         fi
     done
-    waa_s_now=
-    if [ -f "$BASE/waa/stream-mode" ] && [ ! -L "$BASE/waa/stream-mode" ]; then
-        waa_s_now=$(sed -n '1p' "$BASE/waa/stream-mode" 2>/dev/null) || waa_s_now=
-    fi
-    [ "$1" = 1 ] || case "$waa_s_now" in stock|aac) return 0;; esac
-    remove_entry "$BASE/waa/stream-mode" && printf 'aac\n' > "$BASE/waa/stream-mode.new.$$" &&
-        chmod 0600 "$BASE/waa/stream-mode.new.$$" && { [ -n "$ROOT" ] || chown 0 "$BASE/waa/stream-mode.new.$$"; } &&
-        mv -f "$BASE/waa/stream-mode.new.$$" "$BASE/waa/stream-mode"
 }
-# REMOVE and every install that does not prepare wireless; with keep-mode (TURN OFF) the derived files only.
+# REMOVE and every install that does not prepare wireless; with keep-mode (TURN OFF, a rebaseline while off) the derived files only.
 waa_stream_remove() {
     [ -d "$BASE/waa" ] && [ ! -L "$BASE/waa" ] || return 0
     for waa_s in $WAA_STREAM_FILES; do
@@ -1040,7 +1055,10 @@ waa_active_boot() {
 }
 # The daemon's private state directory (waa/daemon storage.c): created by an
 # explicit preparation, root-owned, mode 0700. An existing one is left as it
-# is (the guard and menu 2 report a wrong owner or mode as waa_state).
+# is (the guard and menu 2 report a wrong owner or mode as waa_state), except
+# the AP worker's tuned-start verdicts (waa/ap/ap.sh): a try mark left by a
+# stop inside a tuned start would keep every later start plain, and this
+# version may carry another tuned file, so this INSTALL forgets both.
 provision_waa_state() {
     waa_state_dir=$persist/waa
     if [ ! -e "$waa_state_dir" ] && [ ! -L "$waa_state_dir" ]; then
@@ -1049,6 +1067,9 @@ provision_waa_state() {
         (umask 077; mkdir "$waa_state_dir") && chmod 0700 "$waa_state_dir" || return 1
         if [ -z "$ROOT" ]; then chown 0 "$waa_state_dir" || return 1; fi
     fi
+    [ -d "$waa_state_dir" ] && [ ! -L "$waa_state_dir" ] || return 0
+    remove_entry "$waa_state_dir/ap-tuned-try" && remove_entry "$waa_state_dir/ap-tuned-refused" ||
+        echo 'Warning: cannot forget the access point start records; it may keep its plain settings.'
 }
 # guard/waa-prepare: menu 1's result for menu 2 (prepared yes/no, reason).
 record_waa() {

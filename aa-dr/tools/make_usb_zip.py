@@ -14,6 +14,7 @@ import zipfile
 from build_arm import ARTIFACTS, WIRELESS_ARTIFACTS, verify_build
 
 REPO = Path(__file__).resolve().parents[1]
+FIXED_TIME = (2026, 1, 1, 0, 0, 0)
 EXTRA_SOURCES = ('Makefile', 'tools/make_usb_zip.py', 'tools/analyze_logs.py',
                  'tools/build_arm.py', 'tools/fetch_m3_toolchain.py')
 
@@ -93,8 +94,13 @@ def write_verified_zip(bundle, output, sidecar, shell_only=False, beta=False):
             tempfile.NamedTemporaryFile(dir=output.parent, prefix='.' + sidecar.name + '.',
                                          suffix='.partial') as checksum:
         with zipfile.ZipFile(partial.name, 'w', compression=zipfile.ZIP_DEFLATED) as archive:
-            for path in sorted(p for p in bundle.rglob('*') if p.is_file()):
-                archive.write(path, path.relative_to(bundle).as_posix())
+            # Reproducible: the same bundle gives the same bytes, whatever the clock or the umask
+            # (fixed time and modes, as tools/make_release_zip.py writes the unified ZIP).
+            for arc, path in sorted((p.relative_to(bundle).as_posix(), p) for p in bundle.rglob('*') if p.is_file()):
+                info = zipfile.ZipInfo(arc, FIXED_TIME)
+                info.compress_type = zipfile.ZIP_DEFLATED
+                info.external_attr = (0o100755 if os.access(path, os.X_OK) else 0o100644) << 16
+                archive.writestr(info, path.read_bytes())
         # Verify the bytes actually written, including trigger subdirectories.
         with zipfile.ZipFile(partial.name) as archive:
             if archive.testzip() is not None:

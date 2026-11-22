@@ -681,9 +681,8 @@ class Storage(unittest.TestCase):
         # A keep word with no real line is either dead on this car (adv5
         # fable-a 1: the level, or a module that does not exist) or waits for
         # an event these logs do not have. Only the second may stay, named.
+        # (BLUEGO's BGSPP and SPP_ serial-port lines first came with cmu-20261123-f7c4.)
         not_yet = {
-            ("BLUEGO[", "BGSPP"): "serial-port (bgspp.c) lines: no service-16 connection in these logs",
-            ("BLUEGO[", "SPP_"): "serial-port (bgspp.c) lines: no service-16 connection in these logs",
             ("BLUEGO[", "Authenticat"): "printed on an authentication event: no pairing or failure in these logs",
             ("BDS[", "Serial"): "bds_serialport.c lines: no service-16 connection in these logs",
             ("BDS[", "Authenticat"): "authentication loss or bond removal: none in these logs",
@@ -860,6 +859,17 @@ class Storage(unittest.TestCase):
         self.assertEqual(active.read_bytes().count(f" log_rotated_unexported bytes={large}\n".encode()), 1)
         self.assertNotIn(b"log_capacity_reached", active.read_bytes())
 
+    def test_receiver_queue_by_inet_diag_on_a_real_kernel(self):
+        """The per-second receive queue: one exact inet_diag lookup of the connection
+        found once in /proc/net/tcp (a 3.0 kernel walks its whole established hash on
+        every read of that file: 131072 buckets on the car). This host's kernel checks
+        the request's layout and byte order against a real socket; the car's 3.0 has
+        inet_diag and tcp_diag built in (lib/modules/3.0.35/modules.builtin)."""
+        env = dict(self.env, WAA_PROC="/proc")
+        r = subprocess.run([FIXTURE, "diag", "-"], cwd=self.root, env=env, capture_output=True, text=True,
+                           timeout=30)
+        self.assertEqual((r.returncode, r.stdout), (0, "found=1 rxq=1234\n"), r)
+
     def test_one_segment_holds_ten_hours_at_the_limit(self):
         """The owner requires 10 h of the car's logs at all times. Just after a
         rotation only the sealed segment is left: it must hold 10 h of rows at
@@ -965,7 +975,7 @@ class Storage(unittest.TestCase):
         dbg = self.root / "debug"
         (dbg / "ieee80211/phy0/wl12xx").mkdir(parents=True)
         (dbg / "ieee80211/phy0/wl12xx/driver_state").write_text(
-            "tx_queue_count[0] = 12\ntx_queue_count[1] = 0\nap_fw_ps_map = 0x8\n")
+            "tx_queue_count[0] = 12\ntx_queue_count[1] = 0\nflags = 0x80a\nap_fw_ps_map = 0x8\n")
         (proc / "mounts").write_text(f"none {dbg} debugfs rw 0 0\n")
         stats = self.root / "wlan/statistics"
         stats.mkdir(parents=True)
@@ -989,6 +999,11 @@ class Storage(unittest.TestCase):
         self.assertIn(b"first_session_row", history)
         self.assertIn(b"last_session_row", history)
         self.assertEqual(history.count(b"sample=minute"), 600)
+        # Every row of the session within the sustained rate: nothing dropped,
+        # with the minute fields of the Bluetooth share, BCA's services and noise.
+        self.assertNotIn(b"log_rate_limited", history)
+        for field in (b" bt=6/6 ", b" bca=1.3,2.3,4.0,6.3,16.3 cpu_ms=", b" noise=-92 "):
+            self.assertGreaterEqual(history.count(field), 600, field)
         costs = collections.Counter()
         for row in history.splitlines(keepends=True):
             costs[row.split()[1].decode()] += len(row)

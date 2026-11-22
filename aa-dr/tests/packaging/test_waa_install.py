@@ -212,6 +212,28 @@ class Install(unittest.TestCase):
         self.i.install()
         self.assertEqual((tree(self.base / 'waa'), self.i.candidate()), first)
 
+    def test_install_forgets_the_access_points_tuned_verdicts(self):
+        """The AP worker (waa/ap/ap.sh) keeps two records in the daemon's state directory: ap-tuned-try
+        (on flash before a tuned radio start, removed once the AP is ready; left behind, every later
+        start uses the plain file) and ap-tuned-refused (the radio refused the tuned lines once). A stop
+        inside the tuned start leaves the try mark for good, and a new version may carry another tuned
+        file: an INSTALL that prepares wireless removes both, and nothing else there."""
+        add_payload(self.bundle)
+        self.i.install()
+        state = self.root / 'data_persist/waa'
+        for name in ('ap-tuned-try', 'ap-tuned-refused', 'other'):
+            (state / name).write_text('x\n')
+        r = self.i.install()
+        self.assertIn('Wireless AA (optional) prepared', r.stdout)
+        self.assertEqual(sorted(p.name for p in state.iterdir() if p.name.startswith(('ap-', 'other'))), ['other'])
+        self.assertEqual(state.stat().st_mode & 0o7777, 0o700)
+        # an install that prepares no wireless leaves the state directory as it is
+        for name in ('ap-tuned-try', 'ap-tuned-refused'):
+            (state / name).write_text('x\n')
+        r = self.i.install('SHADOW')
+        self.assertIn('not prepared: not_persistent_beta', r.stdout)
+        self.assertTrue((state / 'ap-tuned-try').is_file() and (state / 'ap-tuned-refused').is_file())
+
     def test_prepared_only_when_the_guard_accepts_the_candidate(self):
         """A harmless comment naming the stock bds arguments makes the guard's
         transform ambiguous: the installer's own guard check refuses, so menu 2

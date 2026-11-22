@@ -1,15 +1,18 @@
 """Wireless stream mode, installer side (aa-dr/packaging/common.sh waa_stream_*; waa/shim/CONTROL.md
-"Stream mode"): the derived receiver attribute files and stream-mode exist only while wireless is on.
+"Stream mode"): stream-mode and the derived receiver attribute files exist only while wireless is on.
 
-INSTALL (which turns wireless on, owner 2026-11-22) writes them (stream-mode aac, lifting a stock
-fallback); TURN ON and a rebaseline derive again and keep the mode; TURN OFF removes the derived files
-and keeps the mode file; REMOVE (menu 4) and an install that does not prepare wireless leave none of
-them. Each derived file is the LIVE /etc file (the stock NA 74.00.324A
-attribute files, copied into the fixture root from MX5DR_STOCK_ROOT) with a header line and the media
-type changed, nothing else (the video settings byte for byte); a live file in which the media type is
-not found exactly once gives no file. The derived files are made only on the pinned stock media player
-library (usr/lib/libaap_adplayer.so, NA 74.00.324A): the AAC adapter's slot repair, without which an AAC
-advert can be silent, is built for that file alone (waa/aacfix/README.md "Slot repair").
+No installer path switches compressed audio on (car upload cmu-20261123-f7c4: the owner's Galaxy S25
+took the PCM media sink when both were advertised, and the aac-mode start played nothing). INSTALL
+(fresh or update, which turns wireless on, owner 2026-11-22) writes stream-mode "stock", also over an
+aac, and leaves no derived file; TURN ON and a rebaseline keep the mode (absent: stock) and derive the
+files only while it says aac, a mode only written by hand or by a later build (the shim and the daemon
+still honour it); TURN OFF, and a rebaseline while wireless is off, remove the derived files and keep the
+mode file; REMOVE (menu 4) and an install that does not prepare wireless leave none of them. Each derived
+file is the LIVE /etc file (the stock NA 74.00.324A attribute files, copied into the fixture root from
+MX5DR_STOCK_ROOT) with a header line and the media type changed, nothing else (the video settings byte
+for byte); a live file in which the media type is not found exactly once gives no file. The derived files are made only on the pinned stock media
+player library (usr/lib/libaap_adplayer.so, NA 74.00.324A): the AAC adapter's slot repair, without which
+an AAC advert can be silent, is built for that file alone (waa/aacfix/README.md "Slot repair").
 """
 import re
 import shutil
@@ -46,6 +49,16 @@ class Stream(w.WithGuard):
     def mode(self):
         return (self.base / 'waa/stream-mode').read_text()
 
+    def rebaseline(self):
+        sm = self.i.fx.sm
+        sm.write_text(sm.read_text() + '<!-- other tool -->\n')
+        r = subprocess.run(['sh', str(self.base / 'tools/rebaseline.sh')], env=self.env, capture_output=True,
+                           text=True, stdin=subprocess.DEVNULL)
+        self.assertEqual(r.stdout.splitlines()[-1], 'result=done', r.stdout + r.stderr)
+
+    def turn_off(self):
+        self.assertEqual(self.outcome(self.script('waa_arm.sh', '--cancel')), (0, 'waa_arm_result=canceled'))
+
     def turn_on(self):
         self.assertEqual(self.outcome(self.script('waa_arm.sh')), (0, 'waa_arm_result=armed'))
 
@@ -65,45 +78,71 @@ class Stream(w.WithGuard):
             self.assertIn('<fps>60</fps>', video(body))
 
     def test_on_off_install_remove(self):
+        stock = ['stream-mode']
+        aac = ['aap-plain.aac.xml', 'aap-ucp.aac.xml', 'stream-mode']
         self.menu1()
-        # the first INSTALL turns wireless on after it published: the files are there for the start after it
-        self.assertEqual(self.files(), ['aap-plain.aac.xml', 'aap-ucp.aac.xml', 'stream-mode'])
-        self.assertEqual(self.mode(), 'aac\n')
+        # the first INSTALL turns wireless on with the stock media sink: no derived file
+        self.assertEqual((self.files(), self.mode()), (stock, 'stock\n'))
+        # an aac written by hand (a later build): a rebaseline with wireless on derives the files and keeps it
+        (self.base / 'waa/stream-mode').write_text('aac\n')
+        self.rebaseline()
+        self.assertEqual((self.files(), self.mode()), (aac, 'aac\n'))
         self.check_derived()
-        # the daemon lowered the mode for the next start; a rebaseline keeps it and derives again
+        # the daemon lowered it: a rebaseline keeps stock and removes the derived files
         (self.base / 'waa/stream-mode').write_text('stock\nwhy=aac-error\n')
-        (self.base / 'waa/aap-ucp.aac.xml').unlink()
+        self.rebaseline()
+        self.assertEqual((self.files(), self.mode()), (stock, 'stock\nwhy=aac-error\n'))
+        # TURN OFF and TURN ON keep the mode file; the derived files follow it
+        self.turn_off()
+        self.assertEqual((self.files(), self.mode()), (stock, 'stock\nwhy=aac-error\n'))
+        self.turn_on()
+        self.assertEqual((self.files(), self.mode()), (stock, 'stock\nwhy=aac-error\n'))
+        self.turn_off()
+        (self.base / 'waa/stream-mode').write_text('aac\n')
+        self.turn_on()
+        self.assertEqual((self.files(), self.mode()), (aac, 'aac\n'))
+        self.check_derived()
+        # an absent mode comes back as stock at TURN ON
+        self.turn_off()
+        (self.base / 'waa/stream-mode').unlink()
+        self.turn_on()
+        self.assertEqual((self.files(), self.mode()), (stock, 'stock\n'))
+        # REMOVE (menu 4)
+        r = self.i.fx.run_script('uninstall.sh')
+        self.assertEqual(self.files(), [], r.stdout)
+
+    def test_update_of_an_aac_install_leaves_stock(self):
+        """The v1.6.3 car: stream-mode aac (or stock, lowered by the daemon) with derived files.
+        After the update's INSTALL the files are gone and the mode is stock."""
+        for before in ('aac\n', 'stock\nwhy=aac-not-playing\n'):
+            with self.subTest(before=before):
+                self.menu1()
+                (self.base / 'waa/stream-mode').write_text('aac\n')
+                self.rebaseline()
+                self.assertEqual(len(self.files()), 3)
+                (self.base / 'waa/stream-mode').write_text(before)
+                self.menu1()
+                self.assertEqual((self.files(), self.mode()), (['stream-mode'], 'stock\n'))
+
+    def test_rebaseline_while_off_keeps_a_lowered_mode(self):
+        """TURN OFF keeps a lowered mode; a rebaseline that rebuilds the candidate while wireless is off
+        must keep it too (only the derived files stay away), so the next TURN ON starts with stock."""
+        self.menu1()
+        (self.base / 'waa/stream-mode').write_text('stock\nwhy=aac-error\n')
+        self.assertEqual(self.outcome(self.script('waa_arm.sh', '--cancel')), (0, 'waa_arm_result=canceled'))
+        self.assertEqual(self.files(), ['stream-mode'])
         sm = self.i.fx.sm
         sm.write_text(sm.read_text() + '<!-- other tool -->\n')
         r = subprocess.run(['sh', str(self.base / 'tools/rebaseline.sh')], env=self.env, capture_output=True,
                            text=True, stdin=subprocess.DEVNULL)
         self.assertEqual(r.stdout.splitlines()[-1], 'result=done', r.stdout + r.stderr)
+        self.assertTrue((self.base / 'guard/normal.waa.trial').is_file(), 'the candidate was rebuilt')
+        self.assertEqual(self.files(), ['stream-mode'])
         self.assertEqual(self.mode(), 'stock\nwhy=aac-error\n')
-        self.check_derived()
-        # a new INSTALL lifts it
-        self.menu1()
-        self.assertEqual(self.mode(), 'aac\n')
-        self.check_derived()
-        # TURN OFF and TURN ON keep the mode file (the daemon judges the stopped session after TURN OFF
-        # removed the setting, and the owner's "turn it off, turn it on" must not bring a broken AAC back):
-        # aac stays aac, a lowered stock stays stock; only the derived files go and come back
-        self.assertEqual(self.outcome(self.script('waa_arm.sh', '--cancel')), (0, 'waa_arm_result=canceled'))
-        self.assertEqual(self.files(), ['stream-mode'])
-        self.assertEqual(self.mode(), 'aac\n')
+        self.pass_probation()
         self.turn_on()
-        self.assertEqual(self.mode(), 'aac\n')
-        (self.base / 'waa/stream-mode').write_text('stock\nwhy=aac-not-playing\n')
-        self.assertEqual(self.outcome(self.script('waa_arm.sh', '--cancel')), (0, 'waa_arm_result=canceled'))
         self.assertEqual(self.files(), ['stream-mode'])
-        self.turn_on()
-        self.assertEqual(self.files(), ['aap-plain.aac.xml', 'aap-ucp.aac.xml', 'stream-mode'])
-        self.assertEqual(self.mode(), 'stock\nwhy=aac-not-playing\n')
-        # a new INSTALL lifts it again
-        self.menu1()
-        self.assertEqual(self.mode(), 'aac\n')
-        # REMOVE (menu 4)
-        r = self.i.fx.run_script('uninstall.sh')
-        self.assertEqual(self.files(), [], r.stdout)
+        self.assertEqual(self.mode(), 'stock\nwhy=aac-error\n')
 
     def test_live_file_without_exactly_one_media_type_gives_no_file(self):
         ucp = self.root / LIVE['aap-ucp.aac.xml']
@@ -113,43 +152,53 @@ class Stream(w.WithGuard):
         block = re.search(r'<stream_media>.*?</stream_media>', plain.read_text(), re.S).group(0)
         plain.write_text(plain.read_text().replace(block, block + '\n<!--' + block + '-->', 1))
         self.menu1()
-        self.assertEqual(self.files(), ['stream-mode'])
+        (self.base / 'waa/stream-mode').write_text('aac\n')
+        self.turn_off()
+        self.turn_on()
+        self.assertEqual((self.files(), self.mode()), (['stream-mode'], 'aac\n'))
 
     def test_unpinned_player_library_gives_no_derived_file(self):
+        aac = ['aap-plain.aac.xml', 'aap-ucp.aac.xml', 'stream-mode']
+        self.menu1()
+        # control: the pinned library and a mode that says aac derive the files at a rebaseline
+        (self.base / 'waa/stream-mode').write_text('aac\n')
+        self.rebaseline()
+        self.assertEqual((self.files(), self.mode()), (aac, 'aac\n'))
         # one byte more than the pinned build: the slot repair would stay unarmed, so no AAC advert is prepared
         with (self.root / PLAYER).open('ab') as f:
             f.write(b'\0')
-        self.menu1()
-        self.assertEqual(self.files(), ['stream-mode'])
+        self.rebaseline()
+        self.assertEqual((self.files(), self.mode()), (['stream-mode'], 'aac\n'))
         # a symlink in its place is not the pinned file either
         (self.root / PLAYER).unlink()
         (self.root / PLAYER).symlink_to(test_packaging.STOCK / PLAYER)
-        self.menu1()
+        self.rebaseline()
         self.assertEqual(self.files(), ['stream-mode'])
         # and none at all
         (self.root / PLAYER).unlink()
-        self.menu1()
+        self.rebaseline()
         self.assertEqual(self.files(), ['stream-mode'])
 
     def test_every_install_branch_leaves_the_files_of_the_setting(self):
         """Each way through INSTALL's turn-on block ends with the stream files exactly while
-        guard/waa-on is there: aac again on every INSTALL that leaves it on."""
-        aac = ['aap-plain.aac.xml', 'aap-ucp.aac.xml', 'stream-mode']
+        guard/waa-on is there: stock again on every INSTALL that leaves it on, over an aac too."""
+        stock = ['stream-mode']
         # prepared, nothing turns it on (a fixture without the target guard): none
         r = self.i.install()
         self.assertIn('fixture: not turned on (no target guard)', r.stdout)
         self.assertEqual(self.files(), [])
         # turned on by this INSTALL (the guard's waa-on)
         self.menu1()
-        self.assertEqual(self.files(), aac)
-        # already on (an update without the target guard: no enable, no waa-on): aac again
-        (self.base / 'waa/stream-mode').write_text('stock\nwhy=aac-error\n')
+        self.assertEqual((self.files(), self.mode()), (stock, 'stock\n'))
+        # already on (an update without the target guard: no enable, no waa-on): stock again
+        (self.base / 'waa/stream-mode').write_text('aac\n')
+        self.rebaseline()
+        self.assertEqual(len(self.files()), 3)
         r = self.i.install()
         self.assertIn('it stays on (TURN OFF on the touch screen', r.stdout)
-        self.assertEqual((self.files(), self.mode()), (aac, 'aac\n'))
-        self.check_derived()
+        self.assertEqual((self.files(), self.mode()), (stock, 'stock\n'))
         # turned off by the owner: an INSTALL keeps it off and leaves none
-        self.assertEqual(self.outcome(self.script('waa_arm.sh', '--cancel')), (0, 'waa_arm_result=canceled'))
+        self.turn_off()
         r = self.i.install(target=True)
         self.assertIn('it stays off (turned off on the touch screen', r.stdout)
         self.assertEqual(self.files(), [])
@@ -162,6 +211,11 @@ class Stream(w.WithGuard):
         r = self.i.install(target=True)
         self.assertIn('not prepared: guard_candidate_mismatch', r.stdout)
         self.assertEqual(self.files(), [])
+
+    def test_no_installer_path_writes_aac(self):
+        """aac stays a mode the shim and the daemon read; no packaging script writes it."""
+        for path in sorted(test_packaging.PACK.glob('*.sh')):
+            self.assertIsNone(re.search(r"printf\s+'aac", path.read_text()), path.name)
 
     def test_install_without_wireless_leaves_nothing(self):
         self.menu1()

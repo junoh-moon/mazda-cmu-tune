@@ -7,6 +7,7 @@ when a start fails after reading its configuration), or hostapd keeps running
 and never reports ENABLED.
 """
 
+import re
 import subprocess
 import tempfile
 from pathlib import Path
@@ -24,6 +25,25 @@ def rows_of(text):
 
 def config_rows(text):
     return [row for row in rows_of(text) if row.startswith("hostapd_config ")]
+
+
+def start_row(rows):
+    """The once-per-start row; it says whether the try mark and the refusal record exist
+    when the start chose its file, so a SAVE LOGS shows why a start is plain."""
+    starts = [r for r in rows_of(rows) if r.startswith("starting radio at uptime ")]
+    assert len(starts) == 1, rows
+    return starts[0]
+
+
+def stopped_start(d, env):
+    """One "up" that a stop request ends by itself (the hook in place creates the stop file);
+    returns its rows. The worker exits 0 after an orderly cleanup."""
+    (d / "hostapd-configs").unlink(missing_ok=True)
+    r = subprocess.run([ap, "up", "6", "5288"], env=env, input=CREDS, text=True,
+                       capture_output=True, timeout=90)
+    assert r.returncode == 0, r.stderr
+    assert "session resources released" in r.stderr, r.stderr
+    return r.stderr
 
 
 def session(d, env):
@@ -54,9 +74,19 @@ with tempfile.TemporaryDirectory(prefix="waa-ap-fallback-") as tmp:
     env["WAA_AP_READY_ROUNDS"] = "3"
     tuned_lines = ["dtim_period=1", "supported_rates=60 90 120 180 240 360 480 540", "basic_rates=60 120 240"]
 
+    # No global sync anywhere in a start (car, v1.6.3: the AP start took 12.1 s
+    # against 6.5 s, with two whole-system syncs while the stock boot still wrote):
+    # a "sync" stand-in records every call.
+    (d / "bin/sync").write_text('#!/bin/sh\necho sync >> "$FIXTURE/calls"\n')
+    (d / "bin/sync").chmod(0o755)
     # A unit that takes the tuned lines: one row, tuned in force, nothing remembered.
     rows, config = session(d, env)
+    assert "\nsync\n" not in "\n" + (d / "calls").read_text(), "a global sync in the start path"
+    # The once-per-start ready row: the start's own duration and the mark's write.
+    assert re.search(r"waa-ap: ready at uptime [0-9.]+, .* start_ms=\d+ mark_ms=\d+\n", rows), rows
+    assert (d / TRY).exists() is False
     assert config_rows(rows) == ["hostapd_config profile=tuned reason=first-choice"], rows
+    assert start_row(rows).endswith(" tuned_mark=0 refused=0"), rows
     assert config.splitlines()[-3:] == tuned_lines, config
     assert (d / "hostapd-configs").read_text() == "tuned\n"
     assert not (d / MARK).exists() and not (d / TRY).exists()
@@ -101,6 +131,8 @@ with tempfile.TemporaryDirectory(prefix="waa-ap-fallback-") as tmp:
     assert (d / "hostapd-configs").read_text() == "plain\n"
     assert config == plain, config
     assert config_rows(rows) == ["hostapd_config profile=plain reason=remembered"], rows
+    assert start_row(rows).endswith(" tuned_mark=0 refused=1"), rows
+    assert re.search(r"waa-ap: ready at uptime [0-9.]+, .* start_ms=\d+ mark_ms=-\n", rows), rows
 
     # hostapd runs with the tuned lines but never reports ENABLED: after the
     # readiness rounds the tuned hostapd is stopped and plain starts.
@@ -121,7 +153,15 @@ with tempfile.TemporaryDirectory(prefix="waa-ap-fallback-") as tmp:
     rows, config = session(d, env)
     assert config == plain, config
     assert config_rows(rows)[-1] == "hostapd_config remembered=no", rows
+    # The try mark is then the only record of the refusal: it stays (adv13b
+    # finding 2: it was removed, and the next start tried the refused file again).
+    assert (d / TRY).exists(), rows
     (d / MARK).rmdir()
+    rows, config = session(d, env)
+    assert (d / "hostapd-configs").read_text() == "plain\n"
+    assert config_rows(rows) == ["hostapd_config profile=plain reason=tuned-unfinished"], rows
+    assert start_row(rows).endswith(" tuned_mark=1 refused=0"), rows
+    (d / TRY).unlink()
 
     # Remembered plain that fails too: no second fallback, the old failure path.
     (d / "refuse-tuned").unlink()
@@ -135,4 +175,68 @@ with tempfile.TemporaryDirectory(prefix="waa-ap-fallback-") as tmp:
     assert config_rows(r.stderr) == ["hostapd_config profile=plain reason=remembered"], r.stderr
     (d / "fail-hostapd").unlink()
     assert not (d / "ap/hostapd.conf").exists() and not (d / "ap/hostapd.plain").exists()
-print("PASS tuned AP configuration, same-start fallback to the plain one, remembered refusal")
+    # Stop requests around the tuned try (TURN OFF, SAVE LOGS, an INSTALL's stop:
+    # the owner can press INSTALL at 45-51 s, the radio starts at about 50 s).
+    (d / MARK).unlink(missing_ok=True)
+    # The mark is written and flushed by dd conv=fsync (the car's BusyBox 1.19.2 dd has it).
+    hook = d / "bin/dd"
+    hook.write_text('#!/bin/sh\n[ ! -f "$FIXTURE/stop-at-sync" ] || touch "$WAA_AP_RUN/stop"\nexec /bin/dd "$@"\n')
+    hook.chmod(0o755)
+    # (adv13b finding 1) A stop that arrives while the try mark is flushed: no
+    # child is launched at all.
+    (d / "stop-at-sync").touch()
+    before = (d / "calls").read_text()
+    rows = stopped_start(d, env)
+    assert "waa-ap: stopped before the radio start profile=tuned\n" in rows, rows
+    later = (d / "calls").read_text()[len(before):]
+    assert not (d / "hostapd-configs").exists() and "\nhostapd " not in "\n" + later, later
+    assert "\nudhcpd " not in "\n" + later, later
+    # The mark this worker made goes again: an orderly stop proves the CMU
+    # survived (the start never even launched tuned).
+    assert not (d / TRY).exists(), rows
+    assert "waa-ap: hostapd_config try=cleared reason=stopped\n" in rows, rows
+    (d / "stop-at-sync").unlink()
+    # A stop while the tuned AP waits for ENABLED (the INSTALL case: the owner
+    # presses INSTALL at 45-51 s, the radio starts at about 50 s): the mark goes,
+    # tuned stays the first choice.
+    env["WAA_AP_READY_ROUNDS"] = "30"
+    (d / "refuse-tuned").write_text("HT_SCAN")
+    (d / "stop-on-status").touch()
+    rows = stopped_start(d, env)
+    assert (d / "hostapd-configs").read_text() == "tuned\n", rows
+    assert "stopped while waiting for the AP" in rows, rows
+    assert not (d / TRY).exists() and "try=cleared reason=stopped" in rows, rows
+    (d / "stop-on-status").unlink()
+    (d / "refuse-tuned").unlink()
+    rows, config = session(d, env)
+    assert config_rows(rows) == ["hostapd_config profile=tuned reason=first-choice"], rows
+    # The same stop on a start that found an earlier mark: that mark is evidence, it stays.
+    (d / TRY).write_text("")
+    (d / "stop-on-status").touch()
+    rows = stopped_start(d, env)
+    assert (d / "hostapd-configs").read_text() == "plain\n", rows
+    assert (d / TRY).exists() and "try=cleared" not in rows, rows
+    (d / "stop-on-status").unlink()
+    (d / TRY).unlink()
+    # A stop that comes once the tuned try has failed (while the tuned hostapd is
+    # stopped for the fallback): the plain file is not launched.
+    env["WAA_AP_READY_ROUNDS"] = "3"
+    (d / "refuse-tuned").write_text("HT_SCAN")
+    (d / "stop-on-term").touch()
+    rows = stopped_start(d, env)
+    assert (d / "hostapd-configs").read_text() == "tuned\n", rows
+    assert "waa-ap: stopped before the radio start profile=plain\n" in rows, rows
+    # Tuned already failed on this start: the mark stays (the refusal was not recorded).
+    assert (d / TRY).exists() and "try=cleared" not in rows, rows
+    (d / "stop-on-term").unlink()
+    (d / "refuse-tuned").unlink()
+    (d / TRY).unlink()
+    # A fault exit during the tuned try (DHCP fails) keeps the mark.
+    (d / "fail-dhcp").touch()
+    r = subprocess.run([ap, "up", "6", "5288"], env=env, input=CREDS, text=True, capture_output=True, timeout=60)
+    assert r.returncode and (d / TRY).exists() and "try=cleared" not in r.stderr, r.stderr
+    (d / "fail-dhcp").unlink()
+    (d / TRY).unlink()
+    hook.unlink()
+    assert "\nsync\n" not in "\n" + (d / "calls").read_text(), "a global sync in the start path"
+print("PASS tuned AP configuration, same-start fallback to the plain one, remembered refusal, stops around the tuned try")

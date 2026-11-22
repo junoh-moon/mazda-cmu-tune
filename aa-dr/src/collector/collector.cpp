@@ -612,9 +612,13 @@ int main(int argc, char **argv) {
   // Without the receiver the wait is one sleep per sample: an inotify watch
   // on logs/ wakes it when stop_collector.sh creates the marker, and a
   // signal interrupts poll(). The receiver needs its 50 ms drain slices, as
-  // does a kernel that refuses the watch.
-  int stop_watch = receiver ? -1 : inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
-  if (stop_watch >= 0 && inotify_add_watch(stop_watch, logs_path, IN_CREATE | IN_MOVED_TO) < 0) {
+  // does a kernel that refuses the watch. inotify_init, not inotify_init1:
+  // the latter is GLIBC_2.9 and the ARM build admits GLIBC_2.4 only here.
+  int stop_watch = receiver ? -1 : inotify_init();
+  if (stop_watch >= 0 &&
+      (fcntl(stop_watch, F_SETFD, FD_CLOEXEC) < 0 ||
+       fcntl(stop_watch, F_SETFL, fcntl(stop_watch, F_GETFL) | O_NONBLOCK) < 0 ||
+       inotify_add_watch(stop_watch, logs_path, IN_CREATE | IN_MOVED_TO) < 0)) {
     close(stop_watch);
     stop_watch = -1;
   }

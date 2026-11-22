@@ -14,7 +14,9 @@ int gst_media_video_player_appsrc_push_buffer(void *p, int hi, const uint8_t *d,
     (void)p; (void)hi; (void)d; (void)n; (void)lo; (void)th;
     return 0;
 }
-int gst_media_video_player_play(void *p, int hi, int a, int b) { (void)p; (void)hi; (void)a; (void)b; return 0; }
+static int g_play_ret;
+int gst_media_video_player_play(void *p, int hi, int a, int b) { (void)p; (void)hi; (void)a; (void)b; return g_play_ret; }
+void vstandin_play_ret(int r) { g_play_ret = r; }
 int gst_media_video_player_deinit(void *p, int hi, int a, int b) { (void)p; (void)hi; (void)a; (void)b; return 0; }
 void *gst_element_factory_make(const char *f, const char *n) { (void)f; (void)n; return &g_el; }
 void *gst_element_get_static_pad(void *el, const char *name) { (void)el; (void)name; return &g_pad; }

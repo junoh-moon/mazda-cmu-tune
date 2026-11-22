@@ -1,10 +1,11 @@
 /* Test only (host): the video measurement (waa/aacfix/vidmon.c, compiled into this program with its state directory
  * moved into a temporary one) in front of vstandin.c. Run by gate.py:
  *   host_video <state dir> [small]   (small: built with -DVIDMON_LINE=1024)
- * The car's two video threads are two threads here: the arrival hook (aap_service's video worker, the stock push)
- * and the display probe (the sink's streaming thread). The state directory can be made slow: mkdir, the first call
- * of every publication, is this program's own (the preload's call lands here) and sleeps when asked, as a stalled
- * write would.
+ * The car's two video threads are two threads here: the arrival hook (aap_service's video worker, the stock push;
+ * the receiver acknowledges the frame to the phone only after it returns) and the display probe (the sink's
+ * streaming thread). The state directory can be made slow: mkdir, the first call of every publication, is this
+ * program's own (the preload's call lands here) and, when asked, sleeps in every thread but the test's main one, as
+ * a stalled write would.
  * Prints "ok ..." per check and "VIDEO PASS". */
 #define _GNU_SOURCE
 #include <pthread.h>
@@ -20,14 +21,17 @@
 extern int gst_media_video_player_appsrc_push_buffer(void *p, int hi, const uint8_t *d, size_t n, uint32_t lo,
                                                      uint32_t th);
 extern int gst_media_video_player_deinit(void *p, int hi, int a, int b);
+extern int gst_media_video_player_play(void *p, int hi, int a, int b);
+extern void vstandin_play_ret(int r);
 extern void *gst_element_factory_make(const char *factory, const char *name);
 extern void *vstandin_probe(void);
 typedef int (*probe_cb)(void *pad, void *buf, void *user);
 
 static const char *dir;
 static volatile int slow_ms, in_slow;
-static volatile pid_t slow_tid, count_tid;
-static volatile unsigned counted; /* mkdir calls of the state directory from count_tid */
+static volatile pid_t main_tid, arr_tid, count_tid;
+static volatile unsigned counted, arr_io; /* mkdir calls of the state directory from count_tid, from arr_tid */
+static volatile long long arr_max; /* the longest arrival hook call (us) */
 static int fails;
 #define CHECK(c, ...) do { if (c) break; printf("FAIL %s:%d: ", __func__, __LINE__); printf(__VA_ARGS__); printf("\n"); fails++; return; } while (0)
 
@@ -42,7 +46,8 @@ int mkdir(const char *path, mode_t mode) /* the preload's publication starts her
 {
     if (dir && !strcmp(path, dir)) {
         if (count_tid && tid() == count_tid) counted++;
-        if (slow_ms && tid() == slow_tid) {
+        if (arr_tid && tid() == arr_tid) arr_io++;
+        if (slow_ms && tid() != main_tid) {
             in_slow = 1;
             usleep((useconds_t)slow_ms * 1000);
             in_slow = 0;
@@ -73,16 +78,20 @@ static volatile int stop;
 static void *arrivals(void *arg)
 {
     (void)arg;
-    slow_tid = tid();
+    arr_tid = tid();
     for (int i = 0; !stop && i < 1000; i++) {
+        long long t0 = now_us();
         push((uint64_t)i * 33333);
+        if (now_us() - t0 > arr_max) arr_max = now_us() - t0;
         usleep(5000);
     }
+    arr_tid = 0;
     return 0;
 }
 
-/* a slow state directory on the arrival side does not hold up the display probe (hy4 R1: the publication ran under
- * the mutex both hooks take, so a frame reaching the display waited for the whole file write) */
+/* a slow state directory holds up neither video thread (hy4 R1, Codex A03: the publication ran under the mutex both
+ * hooks take, so a frame reaching the display waited for the whole file write; and on the arrival thread, so the
+ * receiver's acknowledgement of that frame to the phone waited too): the arrival hook never writes the file */
 static void probe_not_held(probe_cb shown)
 {
     pthread_t t;
@@ -99,9 +108,12 @@ static void probe_not_held(probe_cb shown)
     pthread_join(t, 0);
     slow_ms = 0;
     gst_media_video_player_deinit((void *)1, 0, 0, 0);
-    CHECK(seen, "the arrival side never published within 3 s");
-    CHECK(waited < 200000, "the display probe waited %lld us for the arrival side's slow publication (400 ms)", waited);
-    printf("ok the display probe returns in %lld us while the arrival side's publication is stalled 400 ms\n", waited);
+    CHECK(seen, "no publication within 3 s of the first arrival");
+    CHECK(waited < 200000, "the display probe waited %lld us for a slow publication (400 ms)", waited);
+    CHECK(arr_io == 0 && arr_max < 200000, "the arrival hook made %u publications and took up to %lld us while a "
+          "publication was stalled 400 ms", arr_io, arr_max);
+    printf("ok while a publication is stalled 400 ms the display probe returns in %lld us and the arrival hook in at "
+           "most %lld us; the arrival hook writes nothing\n", waited, arr_max);
 }
 
 /* the display probe never writes the file: the arrival side (and play, deinit) publish for it */
@@ -131,8 +143,8 @@ static void probe_no_io(probe_cb shown)
 static void extreme(int small)
 {
     char path[512], buf[8192];
+    long long sid = state("sid") + 1; /* the previous record ended with a published deinit */
     push(0); /* a new record */
-    long long sid = state("sid");
     for (int i = 1; i <= 11; i++) {
         usleep(130000); /* a gap over 100 ms: one of the ten longest */
         push(i % 2 ? 0x8000000000000000ull : 0);
@@ -155,17 +167,39 @@ static void extreme(int small)
     }
 }
 
+/* Codex A1: a play the stock refuses is no start; the display probe count is the session's (a sink made for an
+ * earlier session does not count for the next one) */
+static void play_and_probe(probe_cb shown)
+{
+    (void)shown;
+    push(0); /* a new record (the sink of main's factory call belongs to the earlier sessions) */
+    vstandin_play_ret(1);
+    gst_media_video_player_play((void *)1, 0, 0, 0);
+    vstandin_play_ret(0);
+    gst_media_video_player_play((void *)1, 0, 0, 0);
+    gst_media_video_player_deinit((void *)1, 0, 0, 0);
+    CHECK(state("starts") == 1 && state("probe") == 0, "a refused play counted, or an earlier session's sink: "
+          "starts=%lld probe=%lld", state("starts"), state("probe"));
+    gst_element_factory_make("mfw_v4lsink", "sink"); /* the next session's pipeline */
+    push(0);
+    gst_media_video_player_deinit((void *)1, 0, 0, 0);
+    CHECK(state("probe") == 1, "the session's own sink: probe=%lld", state("probe"));
+    printf("ok a refused play is no start; the probe count is the session's own sink's\n");
+}
+
 int main(int argc, char **argv)
 {
     if (argc < 2) return 2;
     dir = argv[1];
     setvbuf(stdout, NULL, _IOLBF, 0);
+    main_tid = tid();
     memcpy(frame, "\0\0\0\1\x41", 5);
     gst_element_factory_make("mfw_v4lsink", "sink");
     probe_cb shown = (probe_cb)vstandin_probe();
     if (!shown) { printf("FAIL no display probe registered\nVIDEO FAIL\n"); return 1; }
     probe_not_held(shown);
     probe_no_io(shown);
+    play_and_probe(shown);
     extreme(argc > 2 && !strcmp(argv[2], "small"));
     printf(fails ? "VIDEO FAIL\n" : "VIDEO PASS\n");
     return fails != 0;

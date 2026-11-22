@@ -52,8 +52,9 @@ Cases (the decoded audio goes to the ALSA stand-in, a raw file; a tone near 1 kH
      (a replacement player at the same address, which the qemu allocator does not reproduce), and the offer
      guard unarmed
   VH host_video.c: vidmon.c built for the host (AddressSanitizer) in front of vstandin.c, the arrival hook and the
-     display probe on two threads: a publication stalled in a slow state directory does not hold up the display
-     probe, and the probe itself never publishes (the arrival side, play and deinit do); ten gaps with extreme phone
+     display probe on two threads: a publication stalled in a slow state directory holds up neither the display
+     probe nor the arrival hook (a publisher thread the arrival hook wakes writes the file; play and deinit publish
+     themselves); a refused play is no start; the probe count is the session's own sink's; ten gaps with extreme phone
      timestamps: written whole with the car's 4096-byte line, and nothing written (no cut line, no write past the
      buffer) when built with a smaller line buffer
 Arrival gaps are checked against the driver's own clock, not against the planned sleeps: the driver records
@@ -339,10 +340,11 @@ def video_case(args, work, report, need):
     num = lambda st, k: int(st.get(k, -1))
     need(s1.get("vidmon") == "1" and s1.get("resolved") == "1" and num(s1, "sid") == 1 and num(s1, "ended") == 1
          and num(s1, "frames") == len(first) and num(s1, "bytes") == sum(map(len, first))
-         and num(s1, "keys") == 2 and num(s1, "frame_max") == 50000 and num(s1, "starts") == 1
+         and num(s1, "keys") == 2 and num(s1, "frame_max") == 50000 and num(s1, "starts") == 0
          and num(s1, "fails") == 0 and num(s1, "probe") == 1 and num(s1, "out") == len(first),
          f"V session 1 at its deinit: {len(first)} frames in and at the display sink, {sum(map(len, first))} "
-         f"bytes, 2 key frames, largest 50000, one play, no failed push: {s1}")
+         f"bytes, 2 key frames, largest 50000, no start (the driver's play has no player: the stock play refuses "
+         f"it, rc=1; a play the stock takes counts, host case VH), no failed push: {s1}")
     oworst = [list(map(int, w.split("/"))) for w in s1.get("oworst", "-").split(",") if w != "-"]
     need(num(s1, "out_max") >= 450 and oworst and oworst[0][1] == num(s1, "out_max") and len(oworst) <= 10
          and num(s1, "out_gap500") <= num(s1, "out_gap250") <= num(s1, "out_gap100") and num(s1, "out_gap100") >= 1,

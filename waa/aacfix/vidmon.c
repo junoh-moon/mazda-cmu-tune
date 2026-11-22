@@ -22,14 +22,15 @@
  *   gst_media_video_player_deinit              the session's end: the record is published, ended=1;
  *       the next frame or play starts a new record (sid+1)
  * Per frame: one clock read and a few additions under a mutex. The state file /tmp/waa-aac/video (one
- * line, replaced by rename) is written at the first arrival of each new second (after the stock push), at a
- * play and at a deinit: at most about once a second, outside that mutex (write_snap). The display probe never
- * writes it. The daemon reads it (waa/daemon/video.c). */
+ * line, replaced by rename) is written for the first arrival of each new second by a publisher thread the arrival
+ * hook wakes (after the stock push), at a play and at a deinit: at most about once a second, outside that mutex
+ * (write_snap). Neither video thread writes it per frame. The daemon reads it (waa/daemon/video.c). */
 #define _GNU_SOURCE
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
+#include <signal.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -64,7 +65,7 @@ static make_fn n_make;
 static pad_fn n_pad;
 static probe_fn n_probe;
 static unref_fn n_unref;
-static unsigned g_probes; /* display probes installed in this process (v_mx) */
+static unsigned g_probes; /* display probes installed since the last deinit: this session's sink (v_mx) */
 
 struct gap { long long at, quiet, step; unsigned gap, size, bf, bb, af, ab, key; };
 struct side { unsigned frames, g100, g250, g500, max, n; long long at, prev, prev_ts; struct gap w[WORST]; };
@@ -74,7 +75,7 @@ static pthread_mutex_t v_mx = PTHREAD_MUTEX_INITIALIZER;
 struct vstate {
     unsigned sid, ended, starts, keys, fails, frame_max;
     unsigned long long bytes;
-    long long first_ms, last_ms, big_ms, sec, pub_sec;
+    long long first_ms, last_ms, big_ms, sec, pub_sec, asked; /* asked: the second the publisher was asked for */
     struct side in, out;
     unsigned fin[SECS], fout[SECS], bsec[SECS], msec[SECS]; /* per second: frames in/out, bytes, largest */
     struct burst b[2];               /* by clock minute parity */
@@ -83,10 +84,18 @@ struct vstate {
     unsigned ri, wi, wframes, wbytes; /* the 500 ms window: its oldest entry in recent, its frames and bytes */
 };
 static struct vstate V;
-/* The publication (hy4 R1): under v_mx only a copy of the published fields (about 2.6 KB) into S; the line is
- * formatted and written after v_mx is released, so a frame reaching the display never waits for the file. p_mx
- * (taken before v_mx, never by the display probe) keeps one publication at a time and S and the line with it. */
+/* The publication (hy4 R1, Codex A03): under v_mx only a copy of the published fields (about 2.4 KB) into S; the
+ * line is formatted and written after v_mx is released. The once-a-second publication runs in a publisher thread of
+ * this library (publisher), which the arrival hook only wakes: neither video thread formats or writes the file, so
+ * neither the display nor the receiver's acknowledgement of a frame waits for it; a publisher that falls behind
+ * misses a second. Play and deinit (not per frame) publish themselves. p_mx (taken before v_mx, never by the
+ * display probe or the arrival hook) keeps one publication at a time and S and the line with it. */
 static pthread_mutex_t p_mx = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t q_mx = PTHREAD_MUTEX_INITIALIZER; /* q_want: the publisher's wake-up */
+static pthread_cond_t q_cv = PTHREAD_COND_INITIALIZER;
+static int q_want;
+static pthread_once_t q_once = PTHREAD_ONCE_INIT;
+static int q_running; /* the publisher thread exists (set once, before the first wake-up) */
 static struct vstate S;
 static unsigned s_probes;
 
@@ -251,6 +260,43 @@ static void write_snap(void)
     if (!ok || rename(DIR "/video.tmp", DIR "/video")) unlink(DIR "/video.tmp");
 }
 
+/* the publisher: waits for a wake-up, then publishes the latest state once; blocks every signal (they stay with
+ * aap_service's own threads), detached, a small stack; it ends with the process and holds no lock while it waits */
+static void *publisher(void *arg)
+{
+    (void)arg;
+    for (;;) {
+        pthread_mutex_lock(&q_mx);
+        while (!q_want) pthread_cond_wait(&q_cv, &q_mx);
+        q_want = 0;
+        pthread_mutex_unlock(&q_mx);
+        int e = errno;
+        pthread_mutex_lock(&p_mx);
+        pthread_mutex_lock(&v_mx);
+        int due = V.sid && V.sec != V.pub_sec;
+        if (due) snap_locked();
+        pthread_mutex_unlock(&v_mx);
+        if (due) write_snap();
+        pthread_mutex_unlock(&p_mx);
+        errno = e;
+    }
+    return 0;
+}
+static void start_publisher(void) /* once, at the first frame (after any daemon-style fork of aap_service) */
+{
+    pthread_attr_t a;
+    sigset_t all, old;
+    pthread_t t;
+    if (pthread_attr_init(&a)) return;
+    pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
+    pthread_attr_setstacksize(&a, 64 * 1024);
+    sigfillset(&all);
+    pthread_sigmask(SIG_SETMASK, &all, &old); /* inherited by the new thread */
+    q_running = !pthread_create(&t, &a, publisher, 0);
+    pthread_sigmask(SIG_SETMASK, &old, 0);
+    pthread_attr_destroy(&a);
+}
+
 static void arrival(const uint8_t *d, size_t n, long long ts)
 {
     int key = key_frame(d, n);
@@ -307,17 +353,26 @@ EXPORT int gst_media_video_player_appsrc_push_buffer(void *p, int hi, const uint
     if (d && n) arrival(d, n, (long long)(((uint64_t)ts_hi << 32) | ts_lo));
     errno = e;
     int r = n_push(p, hi, d, n, ts_lo, ts_hi);
-    if (d && n) { /* after the stock push: its failure, and the state at the first frame of a second (unless a
-                   * play or deinit is publishing just now: then the next frame does) */
+    if (d && n) { /* after the stock push: its failure; at the first frame of a second the publisher is woken */
         e = errno;
-        int mine = !pthread_mutex_trylock(&p_mx);
+        pthread_once(&q_once, start_publisher);
         pthread_mutex_lock(&v_mx);
         V.fails += r != 0;
-        int due = mine && V.sec != V.pub_sec;
-        if (due) snap_locked();
+        int due = V.sec != V.pub_sec && V.sec != V.asked;
+        if (due) V.asked = V.sec;
         pthread_mutex_unlock(&v_mx);
-        if (due) write_snap();
-        if (mine) pthread_mutex_unlock(&p_mx);
+        if (due && q_running) {
+            pthread_mutex_lock(&q_mx);
+            q_want = 1;
+            pthread_cond_signal(&q_cv);
+            pthread_mutex_unlock(&q_mx);
+        } else if (due && !pthread_mutex_trylock(&p_mx)) { /* no publisher thread: here, never waiting */
+            pthread_mutex_lock(&v_mx);
+            snap_locked();
+            pthread_mutex_unlock(&v_mx);
+            write_snap();
+            pthread_mutex_unlock(&p_mx);
+        }
         errno = e;
     }
     return r;
@@ -327,17 +382,22 @@ EXPORT int gst_media_video_player_play(void *p, int hi, int a, int b)
 {
     if (!n_play) return 1;
     int e = errno;
-    pthread_mutex_lock(&p_mx);
     pthread_mutex_lock(&v_mx);
     if (V.ended || !V.sid) begin_locked();
-    V.starts++;
     V.in.prev = V.out.prev = 0; /* a pause and resume is not a stall */
+    pthread_mutex_unlock(&v_mx);
+    errno = e;
+    int r = n_play(p, hi, a, b);
+    e = errno;
+    pthread_mutex_lock(&p_mx);
+    pthread_mutex_lock(&v_mx);
+    V.starts += !r; /* a play the stock refused is no start */
     snap_locked();
     pthread_mutex_unlock(&v_mx);
     write_snap();
     pthread_mutex_unlock(&p_mx);
     errno = e;
-    return n_play(p, hi, a, b);
+    return r;
 }
 
 EXPORT int gst_media_video_player_deinit(void *p, int hi, int a, int b)
@@ -351,6 +411,7 @@ EXPORT int gst_media_video_player_deinit(void *p, int hi, int a, int b)
         V.ended = 1;
         snap_locked(); /* this record, before a next frame can start the next one */
     }
+    g_probes = 0; /* the next session's pipeline makes its own sink */
     pthread_mutex_unlock(&v_mx);
     if (due) write_snap();
     pthread_mutex_unlock(&p_mx);

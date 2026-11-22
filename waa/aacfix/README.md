@@ -152,10 +152,16 @@ record and its second word, the push also the data, size and a 64-bit timestamp 
 
 Per frame: one clock read and a few additions under a mutex; per long gap (over 100 ms, among the ten longest) a
 walk of the last 128 arrivals for the second before it. State: `/tmp/waa-aac/video`, one line replaced by rename at
-the first arrival of each new second (after the stock push), at a play and at a deinit (at most about once a second,
-about 2 KB). Under the mutex both video hooks share, a publication only copies the published counts (about 2.4 KB);
-the line is formatted and written after it is released, so a frame reaching the display never waits for the file
-(hy4 R1), and the display probe only counts, it never writes. The line holds the
+the first arrival of each new second, at a play and at a deinit (at most about once a second, about 2 KB). Under the
+mutex both video hooks share, a publication only copies the published counts (about 2.4 KB); the line is formatted
+and written after it is released (hy4 R1). The once-a-second publication runs in a publisher thread of the library
+(started at the first frame: detached, 64 KiB stack, every signal blocked, waiting on a condition variable while
+idle, ending with the process), which the arrival hook only wakes after the stock push: neither video thread
+formats or writes the file, so neither the display nor the receiver's acknowledgement of a frame to the phone waits
+for it (Codex A03); a publisher that falls behind misses a second. Without the thread (its creation failed) the
+arrival hook publishes after the stock push with a try-lock, never waiting. Play and deinit publish themselves.
+`starts` counts the plays the stock play took; `probe` counts the display probes installed since the last deinit
+(the session's own sink). The line holds the
 session counts (`frames out bytes keys fails frame_max gap100 gap250 gap500 gap_max gap_at out_gap100 out_gap250
 out_gap500 out_max out_at first_ms last_ms starts sid ended probe`), the per-second lists of the latest 64 seconds
 ending at `sec` (`fin fout kib fmax`: frames in, frames shown, KiB, largest message in KiB) and the ten longest gaps

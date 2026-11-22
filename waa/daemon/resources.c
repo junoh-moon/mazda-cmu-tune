@@ -106,18 +106,25 @@ static void host_sample(const char *transport, const char *point, struct snapsho
     long long self_ms = getrusage(RUSAGE_SELF, &self) ? -1 :
         (long long)(self.ru_utime.tv_sec + self.ru_stime.tv_sec) * 1000 +
         (self.ru_utime.tv_usec + self.ru_stime.tv_usec) / 1000;
-    /* logw: daemon.log appends and syncs of 50 ms or more since this transport's previous resources row, and the
-       longest (ms); temp_c: the SoC's anatop thermal zone (the car's kernel log: "Anatop Thermal
-       registered as thermal_zone0"), absent where unreadable. */
+    /* logw: daemon.log appends and syncs of 50 ms or more since this transport's previous resources row, and
+       the longest (ms). temp_c: the SoC's anatop thermal zone (the car's kernel log: "Thermal sensor with
+       ratio = 181", "Anatop Thermal registered as thermal_zone0", the NXP 3.0.35 driver), read only at the
+       minute sample: that driver measures on each read with 10 ms sleeps (up to about half a second) on this
+       only thread, so never at a session's activation or end or the AP's points (adv14b2 codex M1);
+       temp_ms its duration. The unit is not assumed: 1000 or more is millidegrees, less whole degrees (the
+       NXP driver's); absent where unreadable. */
     unsigned stalls;
     long long longest;
     log_write_stats(transport, &stalls, &longest);
-    char temp[24] = "", text[24];
-    if (read_text(setting("WAA_THERMAL", "/sys/class/thermal/thermal_zone0/temp"), text, sizeof text) > 0) {
+    char temp[48] = "", text[24];
+    int64_t asked = wpp_now_ms();
+    if (!strcmp(point, "minute") &&
+        read_text(setting("WAA_THERMAL", "/sys/class/thermal/thermal_zone0/temp"), text, sizeof text) > 0) {
         char *end;
-        long mc = strtol(text, &end, 10);
-        if (end != text && mc > -100000 && mc < 200000)
-            snprintf(temp, sizeof temp, " temp_c=%ld", mc / 1000);
+        long v = strtol(text, &end, 10);
+        if (end != text && v > -100000 && v < 200000)
+            snprintf(temp, sizeof temp, " temp_c=%ld temp_ms=%lld", v >= 1000 || v <= -1000 ? v / 1000 : v,
+                     (long long)(wpp_now_ms() - asked));
     }
     note("resources transport=%s sample=%s load=%s,%s,%s free_buf_cache_kib=%ld "
          "hz=%ld self_ms=%lld logw=%u/%lld%s",

@@ -490,6 +490,15 @@ int main(int argc, char **argv)
         resource_point("second");
         return 0;
     }
+    if (!strcmp(argv[1], "temp")) { /* a wireless session's active, minute and end samples, then an AP point */
+        resource_sample("wireless", SAMPLE_ACTIVE);
+        now += 60000;
+        resource_sample("wireless", SAMPLE_MINUTE);
+        now += 30000;
+        resource_sample("wireless", SAMPLE_END);
+        resource_point("exit");
+        return 0;
+    }
     if (!strcmp(argv[1], "stall-two")) {
         /* One 70 ms sync stall, then a wired and a wireless minute sample in the same minute, then each
            again with no stall (hy4 F8: the first row of the minute took the other's figure). */

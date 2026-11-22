@@ -496,23 +496,45 @@ class Storage(unittest.TestCase):
         self.assertEqual(text.count(" oem_keep "), 1, text[-400:])
         self.assertIn(" oem_keep why=first-failure kept=log_0001.tar.gz:32000 skipped=none", text)
 
-    def test_resources_row_counts_log_write_stalls_and_reads_the_temperature(self):
+    def test_resources_row_counts_log_write_stalls(self):
         """A flash that stalls the minute sync: the next resources row says how many appends or syncs
-        took 50 ms or more and the longest (logw=n/ms), and the one after starts again from zero. The
-        SoC's thermal zone (millidegrees) gives temp_c; without the file the field is absent."""
-        thermal = self.root / "thermal_temp"
-        thermal.write_text("52375\n")
-        self.env["WAA_THERMAL"] = str(thermal)
+        took 50 ms or more and the longest (logw=n/ms), and the one after starts again from zero."""
         self.run_fixture("stall", "70")
         rows = [r.split(" ", 1)[1] for r in (self.root / "daemon.log").read_text().splitlines()
                 if " resources " in r]
-        self.assertRegex(rows[0], r"^resources transport=ap sample=first .* logw=1/70 temp_c=52$")
-        self.assertRegex(rows[1], r"^resources transport=ap sample=second .* logw=0/0 temp_c=52$")
-        thermal.unlink()
+        self.assertRegex(rows[0], r"^resources transport=ap sample=first .* logw=1/70$")
+        self.assertRegex(rows[1], r"^resources transport=ap sample=second .* logw=0/0$")
         (self.root / "daemon.log").unlink()
         self.run_fixture("stall", "49")
         rows = [r for r in (self.root / "daemon.log").read_text().splitlines() if " resources " in r]
         self.assertTrue(rows[0].endswith(" logw=0/49"), rows[0])
+
+    def test_temperature_only_at_the_minute_sample_in_either_unit(self):
+        """adv14b2 codex M1, Fable item 8: the NXP 3.0.35 anatop driver measures on each read (10 ms sleeps,
+        up to about half a second) on the daemon's only thread: read only at the minute sample, never at a
+        session's activation or end or at the AP's points, with its own duration (temp_ms). The unit is not
+        assumed: 1000 or more is millidegrees, below that whole degrees (that driver's); absent file, no
+        field."""
+        thermal = self.root / "thermal_temp"
+        self.env["WAA_THERMAL"] = str(thermal)
+        for text, want in (("61\n", "61"), ("52375\n", "52"), (None, None)):
+            with self.subTest(text):
+                if text is None:
+                    thermal.unlink()
+                else:
+                    thermal.write_text(text)
+                log = self.root / "daemon.log"
+                if log.exists():
+                    log.unlink()
+                self.run_fixture("temp")
+                rows = [r.split(" ", 1)[1] for r in log.read_text().splitlines() if " resources " in r]
+                self.assertEqual([re.search(r"sample=(\w+)", r)[1] for r in rows], ["active", "minute", "end", "exit"])
+                for r in rows[:1] + rows[2:]:
+                    self.assertNotIn("temp_", r)
+                if want is None:
+                    self.assertNotIn("temp_", rows[1])
+                else:
+                    self.assertRegex(rows[1], rf" logw=\d+/\d+ temp_c={want} temp_ms=\d+$")
 
     def test_each_transport_row_reports_the_stalls_since_its_own_previous_row(self):
         """hy4 F8: a wired and a wireless sample in the same minute both carry the stall since their own

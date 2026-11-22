@@ -3,6 +3,18 @@
 This file applies to the whole repository (CMU TUNE, AA DR, the wireless Android Auto parts).
 `aa-dr/AGENTS.md` adds AA DR's own history and rules.
 
+## New data: look at everything
+
+The owner's rule, in the owner's words (2026-11-22):
+
+> 새로운 데이터가 들어오면 이 레포에서 제공하는, 혹은 제공할 예정인 기능들과 관련하여 전방위적으로 조사할 것.
+
+When new data arrives (a car log upload, a drive record, a capture), do not stop at the question
+it was sent for. Go through it for every feature this repository provides or plans to provide:
+AA DR (position, heading, tunnels, the guard), CMU TUNE (boot time, CPU, the Meters pages, the
+vehicle signals), wireless Android Auto, and whatever is on the roadmap. Keep the upload as it
+came under `aa-dr/private-data/vehicle-logs/` first.
+
 ## Tests come first
 
 The car can be tested only rarely, so the tests are the only check before a change reaches it.

@@ -5,12 +5,15 @@ HERE=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 # every installer, export and the wireless trial wrapper) and, with a guard
 # older than the standing setting, withdraws a pending one-boot wireless
 # authorization, before anything that can end it early. The owner's setting
-# (guard/waa-on) is kept: an update must not turn wireless off. A fresh
-# INSTALL (nothing installed; not the touch screen's repair) starts it off.
+# (guard/waa-on) and the owner's TURN OFF (guard/waa-owner-off) are kept: an
+# update changes neither. A fresh INSTALL (nothing installed; not the touch
+# screen's repair) forgets both left by an earlier installation; at its end
+# it turns wireless on like any INSTALL the owner did not turn off.
 validate_persist
 if [ -z "$ROOT" ] || [ "${MX5DR_FIXTURE_MOUNT_LOCK:-}" = 1 ]; then lock_mounts; fi
 if [ ! -f "$BASE/installed.txt" ] && [ "${MX5DR_REPAIR:-}" != 1 ]; then
     waa_setting_off || fail 'Cannot remove the wireless AA setting of an earlier installation (the guard is busy or storage failed); nothing changed. Try again.'
+    waa_owner_off_clear || fail 'Cannot remove the wireless AA choice of an earlier installation (storage failed); nothing changed. Try again.'
 fi
 waa_update_disarm || fail 'Cannot revoke the pending wireless AA authorization (the guard is busy or storage failed); nothing changed. Try again.'
 waa_ab=0
@@ -414,8 +417,6 @@ if [ -d "$HERE/waa" ] && [ ! -L "$HERE/waa" ]; then
 fi
 if [ "$WAA" = 1 ]; then
     record_waa yes "$WAA_CHECK" || fail 'Cannot record the wireless AA preparation'
-    if [ -f "$BASE/guard/waa-on" ]; then echo 'Wireless AA (optional) prepared; it stays on (TURN OFF on the touch screen turns it off).'
-    else echo 'Wireless AA (optional) prepared; it is off until TURN ON on the touch screen.'; fi
 else
     # In a wireless boot only the candidate goes (round 8 S1, codex-a 3): the
     # running SM still names this boot's XML and shim, and its stop needs the
@@ -455,10 +456,40 @@ if [ -z "$ROOT" ]; then
     else
         [ "$MODE" = OFF ] || "$BASE/guard/mx5dr-guard" arm || fail 'Arm command failed; inspect guard status before reboot'
     fi
+elif [ -n "${MX5DR_FIXTURE_TARGET_GUARD:-}" ]; then
+    # Fixtures that name the host build of the target guard run its enable as
+    # the car does (the guard this bundle just installed).
+    if [ "$POLICY" = persistent ]; then
+        MX5DR_GUARD_ROOT=$ROOT "$MX5DR_FIXTURE_TARGET_GUARD" enable || fail 'Enable command failed; inspect guard status before reboot'
+    fi
 else
     echo 'Fixture staged only; target guard not executed.'
 fi
 PERSIST_PENDING=0
+# Wireless AA comes with INSTALL (owner 2026-11-22): prepared and accepted by
+# the guard, it is turned on here, after the enable, unless the owner turned it
+# off (guard/waa-owner-off) or it is on already; the restart that follows is
+# the first wireless start. A refusal leaves it off (the touch screen says
+# why); an unclear answer may have turned it on, which is what INSTALL wants.
+if [ "$WAA" = 1 ] && [ "$WAA_CHECK" = ok ]; then
+    if [ -f "$BASE/guard/waa-on" ]; then echo 'Wireless AA (optional) prepared; it stays on (TURN OFF on the touch screen turns it off).'
+    elif [ -e "$BASE/guard/waa-owner-off" ] || [ -L "$BASE/guard/waa-owner-off" ]; then
+        echo 'Wireless AA (optional) prepared; it stays off (turned off on the touch screen; TURN ON turns it on).'
+    else
+        waa_target=$BASE/guard/mx5dr-guard
+        if [ -n "$ROOT" ]; then waa_target=${MX5DR_FIXTURE_TARGET_GUARD:-}; fi
+        if [ -z "$waa_target" ]; then echo 'Wireless AA (optional) prepared; fixture: not turned on (no target guard).'
+        else
+            waa_answer=$(MX5DR_GUARD_ROOT=$ROOT "$waa_target" waa-on 2>/dev/null) || :
+            case "$waa_answer" in
+                waa_on=ok) echo 'Wireless AA (optional) prepared and turned on: the next start is wireless.';;
+                waa_on=*) echo "Wireless AA (optional) prepared but not turned on: $(printf '%s' "${waa_answer#waa_on=}" | tr -c 'a-z0-9_:' '_' | cut -c1-40)."
+                          echo 'The touch screen (WIRELESS AA) says why.';;
+                *) echo 'Wireless AA (optional) prepared; no clear answer from the guard about turning it on (the touch screen shows it).';;
+            esac
+        fi
+    fi
+fi
 if [ "$MODE" != OFF ] && [ "$POLICY" = one-boot ]; then
     if ! record_arm_boot; then
         rm -f "$BASE/guard/arm" || fail 'Arming boot marker failed and arm could not be revoked'

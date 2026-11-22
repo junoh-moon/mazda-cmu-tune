@@ -2,9 +2,8 @@
 
 The host build of the real guard (test_waa_install.setUpModule) on the
 installed fixture tree:
-- A1: no TURN ON while the product is in probation; the boot after menu 1
-  that is confirmed ends it for this boot already. With the setting on, a
-  probation boot (an update) is normal; the next one is wireless again.
+- A1 (owner 2026-11-22): the probation does not refuse wireless: the start
+  after menu 1 is wireless and its confirmation ends the probation.
 - A2: an SM reset in a wireless boot latches the WIRELESS fence and leaves the
   product's counters, recent-reset window and probation alone; the next boot
   is the product. An ordinary boot's reset is counted exactly as before, also
@@ -49,27 +48,24 @@ class Accounting(w.WithGuard):
     def reset_report(self, n):
         (self.root / 'data/dmesg.out').write_text('[ 40.0] reset report %d\n' % n)
 
-    def test_no_wireless_in_probation_until_a_confirmed_boot(self):
-        """Round 8 G4: TURN ON is accepted in probation (right after INSTALL);
-        the selection keeps every start normal until one was confirmed."""
-        self.menu1(probation=True)                     # boot 0: install + enable
-        self.assertEqual(self.outcome(self.script('waa_arm.sh')), (0, 'waa_arm_result=armed'))
-        canonical = (self.base / 'guard/normal.trial').read_text().replace(w.imu.ARG, '')
-        self.assertEqual(self.selected(1, confirm=False), canonical)   # boot 1: probation, not confirmed
-        self.assertEqual(self.selected(2), canonical)                  # still probation; confirmed ("2 minutes")
-        self.assertEqual(state(self.base)['probation'], 'yes')         # cleared only at the next select
-        self.assertEqual(self.selected(3), self.i.candidate())         # the start after it: wireless
+    def test_the_start_after_install_is_wireless_in_probation(self):
+        """Owner 2026-11-22: the probation does not refuse wireless; the
+        start after INSTALL (and its TURN ON) is wireless at once, and its
+        confirmation ends the probation."""
+        self.menu1(probation=True)                     # boot 0: install, enable, turned on
+        self.assertEqual(self.outcome(self.script('waa_arm.sh')), (0, 'waa_arm_result=already_pending'))   # INSTALL turned it on
+        self.assertEqual(self.selected(1), self.i.candidate())        # boot 1: probation, wireless, confirmed
+        self.assertEqual(self.selected(2), self.i.candidate())
+        self.assertEqual(state(self.base)['probation'], 'no')
 
     def test_wireless_resets_leave_the_product_running(self):
-        # Boot 1 is the confirmed product boot (it ends the probation at boot
-        # 2's select: a wireless boot is never a probation boot), boot 2 and
+        # Boot 1 is the confirmed (wireless) probation start after INSTALL, boot 2 and
         # boot 3 are wireless and each ends in an SM board reset. Round 9
         # P2 (owner 2026-11-22): the wireless part follows AA DR's own reset
         # rules: one reset (mark W) changes nothing, two without a confirmed
         # start between latch it. AA DR's counters never move for them.
-        self.menu1(probation=True)
+        self.menu1(probation=True)                     # INSTALL turns it on
         self.selected(1)
-        self.assertEqual(self.outcome(self.script('waa_arm.sh')), (0, 'waa_arm_result=armed'))
         self.assertEqual(self.selected(2, confirm=False), self.i.candidate())
         before = state(self.base)
         self.reset_report(2)                           # boot 2 ends in an SM board reset
@@ -107,9 +103,8 @@ class Accounting(w.WithGuard):
         SAVE LOGS removes it (prune_logs.sh); the next boot is wireless again
         without a new TURN ON, and the judged boot is never judged twice."""
         latch = self.root / 'data_persist/waa/disable-next-start'
-        self.menu1(probation=True)
+        self.menu1(probation=True)                     # INSTALL turns it on
         self.selected(1)
-        self.assertEqual(self.outcome(self.script('waa_arm.sh')), (0, 'waa_arm_result=armed'))
         self.assertEqual(self.selected(2, confirm=False), self.i.candidate())   # boot 2: wireless
         self.assertEqual(self.outcome(self.script('waa_arm.sh', '--new')), (0, 'waa_arm_result=already_pending'))
         self.reset_report(2)                           # boot 2 ended in a reset
@@ -131,6 +126,7 @@ class Accounting(w.WithGuard):
         # guard wrote before adv3 fix A2 (probation trips on an unconfirmed
         # reset; outside probation R counts toward fail_count and recent).
         self.menu1(probation=True)
+        self.owner_off()                               # without wireless
         self.selected(1, confirm=False)
         self.reset_report(1)
         self.boot(2)
@@ -143,6 +139,7 @@ class Accounting(w.WithGuard):
         other.setUp()
         self.addCleanup(other.doCleanups)
         other.menu1()
+        other.owner_off()
         other.selected(1, confirm=False)
         other.reset_report(1)
         other.selected(2, confirm=False)

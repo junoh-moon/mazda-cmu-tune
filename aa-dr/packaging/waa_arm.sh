@@ -21,7 +21,9 @@
 #   waa_arm_result=uncertain          rc 3  anything else (that turn-off failed, a busy guard,
 #                                           a failed precheck): it may be on; stay parked and
 #                                           run --cancel until it reports canceled or off
-# The guard checks, writes and removes guard/waa-on itself; SAVE LOGS stops
+# The guard checks, writes and removes guard/waa-on itself; --cancel also
+# records the owner's choice (guard/waa-owner-off, kept by updates), a TURN ON
+# removes it; INSTALL turns wireless on without it. SAVE LOGS stops
 # wireless only for the rest of its boot; menu 4 turns it off.
 # common.sh can exit while loading. Once loaded, report while the menu
 # locks are still held, including when ash exits on an I/O error.
@@ -69,6 +71,9 @@ checked_off() {
 }
 if [ "$ACTION" = cancel ]; then
     [ "$waa_kind" = current ] || fail 'Cannot confirm cancellation without the installed wireless guard'
+    # The owner's choice first (common.sh waa_owner_off_write): an update keeps
+    # it off. Until the setting is gone it still reads on.
+    waa_owner_off_write || fail 'Cannot record that wireless AA is turned off (storage failed); it may be on'
     waa_guard_off || fail 'Wireless AA cancellation not confirmed; run waa_arm.sh --cancel again'
     if [ "$waa_off" = revoked ]; then echo 'Wireless AA turned off.'; result canceled; exit 0; fi
     echo 'Wireless AA was off already.'; result 'off reason=nothing_pending'; exit 1
@@ -85,7 +90,10 @@ waa_was=off; [ ! -f "$BASE/guard/waa-on" ] || waa_was=on
 if answer=$(MX5DR_GUARD_ROOT=$ROOT "$waa_guard" waa-on 2>/dev/null); then rc=0; else rc=$?; fi
 armed=$(printf '%s\n' "$answer" | awk -F= 'NR==1 && NF==2 && $1=="waa_on" && $2 ~ /^[a-z0-9_:-]+$/ {v=$2} END {if(NR==1) print v}')
 case "$rc:$armed" in
-    0:ok) if [ "$waa_was" = on ]; then echo 'Wireless AA was on already; nothing new.'; result already_pending; exit 0; fi
+    # The setting first, then the owner's TURN OFF forgotten (a marker left
+    # beside the setting changes nothing while the setting is there).
+    0:ok) waa_owner_off_clear || echo 'Warning: cannot remove the earlier turn-off record; wireless AA is on.'
+          if [ "$waa_was" = on ]; then echo 'Wireless AA was on already; nothing new.'; result already_pending; exit 0; fi
           result armed
           waa_stream_sync 1 || : # TURN ON: the derived files, stream mode aac (lifts a stock fallback)
           echo 'Wireless AA is on from the next CMU boot until it is turned off (menu 4 too).' || :

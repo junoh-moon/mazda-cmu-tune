@@ -105,5 +105,12 @@ else
 fi
 rm -f "$BASE/pending" "$BASE/installed.txt"
 sync
+# The owner's TURN OFF (guard/waa-owner-off) goes with REMOVE, after
+# installed.txt: cut before, the car is still installed and off stays off; a
+# later INSTALL of a removed car is a fresh one and turns wireless on. The
+# touch screen's repair keeps it, as it keeps the setting.
+if [ "${MX5DR_REPAIR:-}" != 1 ]; then
+    waa_owner_off_clear || echo 'Warning: cannot remove the wireless AA choice; the next INSTALL removes it.'
+fi
 [ "$STALE_LOCK_RECLAIMED" = no ] || echo 'Recovered an interrupted run: choose 5, or 1 to install again.'
 echo 'Removed owned one-boot autostart blocks, the persistent enablement, the owner switches and mx5dr preload tokens; OFF config staged. No restart/kill. Library/logs/backups retained for mapped-code lifetime and diagnosis. After a CMU reboot (menu 5), menu 6 deletes them all.'

@@ -933,7 +933,7 @@ waa_disarm() {
 # Menu 1 (an update) and rebaseline keep the owner's wireless setting when the
 # installed guard has one (owner decision 2026-11-21: on until turned off).
 # With an older guard (one-boot authorizations) they withdraw a pending one
-# as before: after that update wireless starts OFF (one TURN ON). Returns 1
+# as before; that update then turns it on (no choice recorded). Returns 1
 # when it may still be pending.
 # The owner's setting (guard/waa-on) removed outright: through a guard that
 # keeps it (waa-off, under its lock), otherwise unlink, sync, verified gone.
@@ -951,14 +951,40 @@ waa_setting_off() {
         sync
         [ ! -e "$BASE/guard/waa-on" ] && [ ! -L "$BASE/guard/waa-on" ] || return 1
     fi
-    echo 'The wireless AA setting of an earlier installation was removed: it starts off.'
+    echo 'The wireless AA setting of an earlier installation was removed.'
+}
+# The owner's TURN OFF, kept beside the setting (owner 2026-11-22: INSTALL turns
+# wireless on unless the owner turned it off). guard/waa-owner-off only matters
+# while guard/waa-on is absent: the setting decides every start, the marker only
+# tells INSTALL (and the first screen) that "off" was the owner's choice. So
+# TURN OFF writes it BEFORE the setting goes and TURN ON removes it AFTER the
+# setting is written: a power cut between the two steps leaves the old state
+# ("on" with a marker reads on), never an off that a later update turns on.
+# Written temp + rename + sync, then checked; returns 1 when not confirmed.
+waa_owner_off_write() {
+    [ -d "$BASE/guard" ] && [ ! -L "$BASE/guard" ] || return 1
+    waa_mark=$BASE/guard/waa-owner-off
+    if [ -f "$waa_mark" ] && [ ! -L "$waa_mark" ]; then return 0; fi
+    remove_entry "$waa_mark" || return 1
+    printf 'mx5dr-waa-owner-off-v1\n' > "$waa_mark.new.$$" && chmod 0600 "$waa_mark.new.$$" &&
+        mv -f "$waa_mark.new.$$" "$waa_mark" && sync || { rm -f "$waa_mark.new.$$"; return 1; }
+    [ -f "$waa_mark" ] && [ ! -L "$waa_mark" ]
+}
+# TURN ON, REMOVE and a fresh INSTALL forget it (any type of that name; a
+# directory counts as present for the readers, so it goes too).
+waa_owner_off_clear() {
+    waa_mark=$BASE/guard/waa-owner-off
+    [ -e "$waa_mark" ] || [ -L "$waa_mark" ] || return 0
+    rm -f "$waa_mark" 2>/dev/null || rmdir "$waa_mark" 2>/dev/null || :
+    sync
+    [ ! -e "$waa_mark" ] && [ ! -L "$waa_mark" ]
 }
 waa_update_disarm() {
     if [ ! -d "$BASE/guard" ] || [ -L "$BASE/guard" ]; then return 0; fi
     waa_guard_kind
     if [ "$waa_kind" != current ] || [ "$waa_persistent" != yes ]; then waa_disarm && waa_setting_off || return 1; fi
     # The one-boot files of earlier versions: a guard with the standing setting
-    # never reads them (wireless starts OFF after the update that brings it).
+    # never reads them (the update that brings it turns wireless on).
     waa_legacy=no
     for waa_name in waa-arm waa-consumed; do
         [ -e "$BASE/guard/$waa_name" ] || [ -L "$BASE/guard/$waa_name" ] || continue

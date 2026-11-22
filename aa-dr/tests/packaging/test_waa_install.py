@@ -124,13 +124,20 @@ class Installer(imu.Installer):
         self.fx.original = self.fx.sm.read_bytes()
         self.fx.original_wcp = self.fx.wcp.read_bytes()
 
-    def install(self, mode='BETA', ok=True, guard=True):
+    def install(self, mode='BETA', ok=True, guard=True, target=False):
         """Menu 1; the guard check of the candidate runs with the host build
-        (guard=False: a fixture without one, recorded as unverified)."""
+        (guard=False: a fixture without one, recorded as unverified).
+        target=True: the host build also stands for the guard this bundle
+        installs, so menu 1 runs its enable and turns wireless on, as on the
+        car (MX5DR_FIXTURE_TARGET_GUARD)."""
         env = {'MX5DR_FIXTURE_GUARD': str(GUARD)} if guard else {}
+        if target:
+            env['MX5DR_FIXTURE_TARGET_GUARD'] = str(GUARD)
         with patch.dict(os.environ, env):
             if not guard:
                 os.environ.pop('MX5DR_FIXTURE_GUARD', None)
+            if not target:
+                os.environ.pop('MX5DR_FIXTURE_TARGET_GUARD', None)
             return super().install(mode, ok)
 
     def candidate(self):
@@ -176,7 +183,7 @@ class Install(unittest.TestCase):
     def test_prepared_candidate_payload_and_xml(self):
         add_payload(self.bundle)
         r = self.i.install()
-        self.assertIn('Wireless AA (optional) prepared; it is off until TURN ON on the touch screen.', r.stdout)
+        self.assertIn('Wireless AA (optional) prepared; fixture: not turned on (no target guard).', r.stdout)
         self.assertEqual(self.i.prepare_record(), 'mx5dr-waa-prepare-v1\nprepared=yes\nreason=ok\n')
         # The daemon's private state directory, provisioned root-only (0700).
         state = self.root / 'data_persist/waa'
@@ -469,8 +476,10 @@ class WithGuard(unittest.TestCase):
                               capture_output=True, text=True)
 
     def menu1(self, probation=False):
-        self.i.install()
-        self.assertEqual(self.guard_call('enable').returncode, 0)
+        """Menu 1 as on the car: install, the guard's enable and, with the
+        wireless parts prepared, wireless turned on (owner 2026-11-22)."""
+        self.i.install(target=True)
+        self.assertIn('\nprobation=yes\n', self.guard_call('status').stdout)
         if not probation:
             self.pass_probation()
 
@@ -518,29 +527,114 @@ class WithGuard(unittest.TestCase):
     def outcome(self, r):
         return r.returncode, r.stdout.splitlines()[-1] if r.stdout else ''
 
-    def test_turned_on_wireless_stays_on_until_turned_off(self):
-        """Owner decision 2026-11-21: TURN ON once, every later boot is wireless
-        until TURN OFF (waa_arm.sh --cancel) or menu 4."""
+    def owner_off(self):
+        """The owner's TURN OFF (it records guard/waa-owner-off)."""
+        self.assertEqual(self.outcome(self.script('waa_arm.sh', '--cancel')), (0, 'waa_arm_result=canceled'))
+        self.assertTrue((self.base / 'guard/waa-owner-off').is_file())
+        self.assertFalse((self.base / 'guard/waa-on').exists())
+
+    def test_install_turns_on_and_it_stays_on_until_turned_off(self):
+        """Owner 2026-11-22: INSTALL turns wireless on; every later start is
+        wireless until TURN OFF (waa_arm.sh --cancel), which records the
+        owner's choice; TURN ON removes that record again."""
         self.menu1()
-        self.assertEqual(self.waa_line(), 'waa_prepared=yes waa_reason=ok waa_inputs=ok waa_arm=absent waa_state=ok waa_this_boot=none')
-        r = self.script('waa_arm.sh')
-        self.assertEqual(self.outcome(r), (0, 'waa_arm_result=armed'), r.stderr)
-        self.assertIn('Wireless AA is on from the next CMU boot until it is turned off', r.stdout)
-        self.assertFalse((self.root / 'data_persist/.mx5dr-install-lock').exists())
+        self.assertEqual(self.waa_line(), 'waa_prepared=yes waa_reason=ok waa_inputs=ok waa_arm=pending waa_state=ok waa_this_boot=none')
+        self.assertFalse(os.path.lexists(self.base / 'guard/waa-owner-off'))
         self.assertEqual(self.outcome(self.script('waa_arm.sh')), (0, 'waa_arm_result=already_pending'))
-        self.assertIn('waa_arm=pending', self.waa_line())
+        self.assertFalse((self.root / 'data_persist/.mx5dr-install-lock').exists())
         cand = self.i.candidate()
         for n in (1, 2, 3):
             self.assertEqual(self.select(n), cand)
             self.assertEqual(self.waa_line(), 'waa_prepared=yes waa_reason=ok waa_inputs=ok waa_arm=pending waa_state=ok waa_this_boot=yes:ok')
-        self.assertEqual(self.outcome(self.script('waa_arm.sh')), (0, 'waa_arm_result=already_pending'))
         # TURN OFF: the next boot is canonical, and stays so.
-        self.assertEqual(self.outcome(self.script('waa_arm.sh', '--cancel')), (0, 'waa_arm_result=canceled'))
+        self.owner_off()
+        self.assertEqual((self.base / 'guard/waa-owner-off').read_text(), 'mx5dr-waa-owner-off-v1\n')
         self.assertEqual(self.outcome(self.script('waa_arm.sh', '--cancel')), (1, 'waa_arm_result=off reason=nothing_pending'))
-        self.assertFalse((self.base / 'guard/waa-on').exists())
         canonical = (self.base / 'guard/normal.trial').read_text().replace(imu.ARG, '')
         for n in (4, 5):
             self.assertEqual(self.select(n), canonical)
+        r = self.script('waa_arm.sh')                        # TURN ON
+        self.assertEqual(self.outcome(r), (0, 'waa_arm_result=armed'), r.stderr)
+        self.assertIn('Wireless AA is on from the next CMU boot until it is turned off', r.stdout)
+        self.assertFalse(os.path.lexists(self.base / 'guard/waa-owner-off'))
+        self.assertEqual(self.select(6), cand)
+
+    def test_turn_off_is_kept_over_an_update_and_turn_on_too(self):
+        """TURN OFF once: an update keeps it off (no turn-on); TURN ON once:
+        an update keeps it on; REMOVE forgets the choice, so the INSTALL after
+        it turns wireless on; the touch screen's repair keeps the choice."""
+        self.menu1()
+        self.owner_off()
+        r = self.i.install(target=True)                      # an update
+        self.assertIn('Wireless AA (optional) prepared; it stays off (turned off on the touch screen; TURN ON turns it on).', r.stdout)
+        self.assertFalse(os.path.lexists(self.base / 'guard/waa-on'))
+        self.assertTrue((self.base / 'guard/waa-owner-off').is_file())
+        # the repair of an interrupted update (menu 4, then menu 1, MX5DR_REPAIR=1) keeps it
+        r = subprocess.run(['sh', str(self.bundle / 'uninstall.sh')], env=dict(self.env, MX5DR_REPAIR='1'),
+                           capture_output=True, text=True, stdin=subprocess.DEVNULL)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        with patch.dict(os.environ, {'MX5DR_REPAIR': '1'}):
+            self.i.install(target=True)
+        self.assertFalse(os.path.lexists(self.base / 'guard/waa-on'))
+        self.assertTrue((self.base / 'guard/waa-owner-off').is_file())
+        self.assertEqual(self.outcome(self.script('waa_arm.sh')), (0, 'waa_arm_result=armed'))
+        r = self.i.install(target=True)                      # an update with it on
+        self.assertIn('Wireless AA (optional) prepared; it stays on', r.stdout)
+        self.assertTrue((self.base / 'guard/waa-on').is_file())
+        self.owner_off()
+        r = self.script('uninstall.sh')                      # REMOVE
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertFalse(os.path.lexists(self.base / 'guard/waa-owner-off'))
+        self.assertFalse(os.path.lexists(self.base / 'guard/waa-on'))
+        r = self.i.install(target=True)                      # INSTALL after REMOVE
+        self.assertIn('Wireless AA (optional) prepared and turned on: the next start is wireless.', r.stdout)
+        self.assertTrue((self.base / 'guard/waa-on').is_file())
+
+    def test_an_update_of_a_car_that_never_chose_turns_it_on(self):
+        """A v1.6.0-v1.6.2 car with wireless off never recorded a choice
+        (those versions have no waa-owner-off): the update turns it on and the
+        start after it is wireless."""
+        self.menu1()
+        self.assertEqual(self.guard_call('waa-off').stdout, 'waa_off=revoked\n')   # off, as on such a car
+        r = self.i.install(target=True)
+        self.assertIn('Wireless AA (optional) prepared and turned on: the next start is wireless.', r.stdout)
+        self.assertEqual(self.select(1), self.i.candidate())
+
+    def test_a_cut_between_the_two_steps_of_turn_off_reads_on_and_stays_on(self):
+        """TURN OFF writes the choice before the setting goes: a cut after the
+        first step leaves the setting with the record, which reads on and is
+        kept on by an update (never an off that an update turns on); TURN OFF
+        again finishes it. A guard that cannot answer leaves the same state."""
+        self.menu1()
+        (self.base / 'guard/waa-owner-off').write_text('mx5dr-waa-owner-off-v1\n')   # step 1 durable, then the cut
+        r = self.i.install(target=True)
+        self.assertIn('it stays on', r.stdout)
+        self.assertTrue((self.base / 'guard/waa-on').is_file())
+        self.assertEqual(self.select(1), self.i.candidate())
+        self.owner_off()
+        self.assertEqual(self.outcome(self.script('waa_arm.sh')), (0, 'waa_arm_result=armed'))
+        busy = Path(self.root.parent) / 'busy-off-guard'
+        busy.write_text('#!/bin/sh\n# waa_cancel= waa_on= (a current guard)\n[ "$1" = waa-off ] && exit 2\nexec "%s" "$@"\n' % self.guard)
+        busy.chmod(0o755)
+        r = subprocess.run(['sh', str(self.bundle / 'waa_arm.sh'), '--cancel'], env=dict(self.env, MX5DR_FIXTURE_GUARD=str(busy)),
+                           capture_output=True, text=True)
+        self.assertEqual(self.outcome(r), (3, 'waa_arm_result=uncertain'))
+        self.assertTrue((self.base / 'guard/waa-on').is_file())
+        self.assertTrue((self.base / 'guard/waa-owner-off').is_file())
+
+    def test_install_that_the_guard_refuses_leaves_it_off_without_a_choice(self):
+        """A wireless latch of an earlier installation (here the daemon's
+        Bluetooth record, kept until REMOVE) makes the guard refuse the
+        installer's turn-on: INSTALL still succeeds, wireless stays off, no
+        owner choice is recorded (the next INSTALL tries again)."""
+        state = self.root / 'data_persist/waa'
+        state.mkdir(mode=0o700, exist_ok=True)
+        state.chmod(0o700)
+        (state / 'bt-fail').write_text('x\n')
+        r = self.i.install(target=True)
+        self.assertIn('Wireless AA (optional) prepared but not turned on: waa_bt_fail.', r.stdout)
+        self.assertFalse(os.path.lexists(self.base / 'guard/waa-on'))
+        self.assertFalse(os.path.lexists(self.base / 'guard/waa-owner-off'))
 
     def test_save_logs_stops_wireless_for_the_rest_of_its_boot_only(self):
         """SAVE LOGS runs stop_waa.sh (finish_capture/export_logs, menu lock held):
@@ -548,8 +642,7 @@ class WithGuard(unittest.TestCase):
         selection retires the stop and is wireless again (owner 2026-11-21). The
         daemon is not running here (stop_waa reports not_running), as after an
         AP failure on the car (v1.6.0, boot 5a9addf3)."""
-        self.menu1()
-        self.assertEqual(self.outcome(self.script('waa_arm.sh')), (0, 'waa_arm_result=armed'))
+        self.menu1()                                          # INSTALL turns it on
         cand = self.i.candidate()
         self.assertEqual(self.select(1), cand)
         r = self.script('stop_waa.sh', '--menu-locked')
@@ -583,6 +676,7 @@ class WithGuard(unittest.TestCase):
         nothing; TURN OFF still withdraws an old pending grant through that
         guard's own waa-cancel (never waa-off, unknown to it)."""
         self.menu1()
+        self.owner_off()
         old, log = self.old_generation_guard()
         r = self.arm_with(old)
         self.assertEqual(self.outcome(r), (1, 'waa_arm_result=needs_install'), r.stderr)
@@ -597,8 +691,7 @@ class WithGuard(unittest.TestCase):
     def test_turn_off_uses_waa_off_and_save_logs_of_an_old_stick_keeps_the_setting(self):
         """G3: with this guard TURN OFF sends waa-off; the published SAVE
         LOGS of a v1.6.1 stick sends waa-cancel, which leaves the setting."""
-        self.menu1()
-        self.assertEqual(self.outcome(self.script('waa_arm.sh')), (0, 'waa_arm_result=armed'))
+        self.menu1()                                          # on
         r = self.guard_call('waa-cancel')                    # what the v1.6.1 stop_waa.sh sends
         self.assertEqual(r.stdout, 'waa_cancel=absent\n')
         self.assertTrue((self.base / 'guard/waa-on').exists())
@@ -609,6 +702,7 @@ class WithGuard(unittest.TestCase):
 
     def test_uncertain_outcomes_are_reported_as_such(self):
         self.menu1()
+        self.owner_off()
         # The grant was written but its rollback could not be confirmed: the
         # wrapper withdraws it itself through the checked cancel (off), never
         # leaving one press to boot wireless after an unclear answer.
@@ -628,6 +722,7 @@ class WithGuard(unittest.TestCase):
         answer. One press must end off (withdrawn, next boot canonical); only a
         cancel that cannot be confirmed leaves uncertain, the name untouched."""
         self.menu1()
+        self.owner_off()
         self.boot(1)
         # Only the arm call hangs after publishing and is ended by its own
         # (test-shortened) deadline; the wrapper waits for it to exit, so the
@@ -727,7 +822,7 @@ class WithGuard(unittest.TestCase):
         shutil.copy2(REPO / 'packaging/waa_space.sh', self.bundle / 'waa_space.sh')
         # H2/H3: prepared and guard-accepted.
         r = self.i.install()
-        self.assertIn('prepared; it is off until TURN ON', r.stdout)
+        self.assertIn('prepared; fixture: not turned on (no target guard)', r.stdout)
         auto = self.i.fx.autostart.read_text()
         self.assertEqual(auto.count('start_waa.sh'), 1)
         normal = auto.split('BEGIN SMCFG_NORMALMODE')[1].split('END SMCFG_NORMALMODE')[0]
@@ -769,6 +864,7 @@ class WithGuard(unittest.TestCase):
         r = self.script('waa_arm.sh', '--bogus')
         self.assertEqual((r.returncode, lines(r)), (3, ['waa_arm_result=uncertain']))
         self.menu1()
+        self.owner_off()
         self.assertEqual(self.outcome(self.script('waa_arm.sh')), (0, 'waa_arm_result=armed'))
         (self.root / BASE_LOGS / 'disable-next-start').write_text('x')
         r = self.script('waa_arm.sh')
@@ -816,11 +912,10 @@ class WithGuard(unittest.TestCase):
         """Owner decision 2026-11-21: an update (menu 1) never turns wireless off.
         With wireless on every boot is wireless, so menu 1 in a wireless boot
         stops it for the rest of that boot first (stop_waa.sh, as SAVE LOGS and
-        menu 4) and then installs; the update's own boot is normal (probation),
-        the one after it is wireless again without a new TURN ON."""
-        self.menu1()
+        menu 4) and then installs; the update's own start (probation) is
+        wireless again without a new TURN ON (owner 2026-11-22)."""
+        self.menu1()                                          # INSTALL turns it on
         self.boot(1)
-        self.assertEqual(self.outcome(self.script('waa_arm.sh')), (0, 'waa_arm_result=armed'))
         (self.bundle / 'bundle-default-mode').write_text('BROKEN\n')
         with patch.dict(os.environ, {'MX5DR_FIXTURE_GUARD': str(self.guard)}):
             r = self.i.fx.run_script('install.sh', ok=False)
@@ -833,17 +928,8 @@ class WithGuard(unittest.TestCase):
         self.assertTrue((self.root / 'data_persist/waa/daemon.stop').exists())
         self.assertTrue((self.base / 'guard/waa-on').exists())
         self.assertEqual(self.guard_call('enable').returncode, 0)
-        canonical = (self.base / 'guard/normal.trial').read_text().replace(imu.ARG, '')
-        self.boot(3)
-        r = self.guard_call('select', '/jci/sm/sm.conf')
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(Path(r.stdout.strip()).read_text(), canonical)   # the update's probation boot
-        proc = self.root / 'proc/266'
-        proc.mkdir(parents=True, exist_ok=True)
-        (proc / 'cmdline').write_bytes(b'\0'.join([b'/jci/sm/sm', b'-f', r.stdout.strip()[len(str(self.root)):].encode()]) + b'\0')
-        self.assertEqual(self.guard_call('confirm').returncode, 0)
-        shutil.rmtree(proc)
-        self.assertEqual(self.select(4), self.i.candidate())    # wireless again, by itself
+        self.assertEqual(self.select(3), self.i.candidate())    # the update's probation start: wireless (owner 2026-11-22)
+        self.assertEqual(self.select(4), self.i.candidate())
         self.assertFalse(os.path.lexists(self.root / 'data_persist/waa/daemon.stop'))
 
     def test_unknown_guard_capability_is_unresolved(self):
@@ -888,6 +974,7 @@ class WithGuard(unittest.TestCase):
     def test_garbled_arm_reply_is_withdrawn(self):
         """codex18: a reply with an extra equals-field is not 'ok': withdrawn."""
         self.menu1()
+        self.owner_off()
         garbled = Path(self.root.parent) / 'garbled-guard'
         garbled.write_text('#!/bin/sh\n# waa_cancel= waa_on= (a current guard)\nif [ "$1" = waa-on ]; then\n'
                            '"%s" "$@" >/dev/null && echo waa_on=ok=damaged; else exec "%s" "$@"; fi\n' % (self.guard, self.guard))
@@ -901,6 +988,7 @@ class WithGuard(unittest.TestCase):
         this press is withdrawn before the locks go; an already pending one
         (confirmed by an earlier press) never is."""
         self.menu1()
+        self.owner_off()
         with open('/dev/full', 'w') as full:
             r = self.arm_with(None, stdout=full, stderr=subprocess.PIPE)
         self.assertEqual(r.returncode, 3, r.stderr)
@@ -1132,31 +1220,41 @@ class WithGuard(unittest.TestCase):
         self.assertNotEqual(f.returncode, 0)
         self.assertIn('Freeze not confirmed', f.stderr)
 
-    def test_a_setting_left_by_an_earlier_installation_starts_off(self):
-        """Round 9 H (opus-a S4, codex-a, codex-b 4): a v1.6.x stick's REMOVE
-        sends waa-cancel, which leaves guard/waa-on (modelled here by its
-        residue: installed.txt gone, the setting there). A fresh INSTALL of this
-        version removes it: wireless starts off, no TURN ON was given to it."""
+    def test_a_fresh_install_forgets_an_earlier_installations_choice_and_turns_on(self):
+        """Round 9 H, owner 2026-11-22: a v1.6.x stick's REMOVE leaves
+        guard/waa-on (its waa-cancel keeps it), and a REMOVE cut short leaves
+        the owner's record (modelled by their residue: installed.txt gone). A
+        fresh INSTALL removes both and turns wireless on, as any first
+        INSTALL does."""
         self.menu1()
         self.boot(1)
-        self.assertEqual(self.script('waa_arm.sh').returncode, 0)
+        self.owner_off()
+        (self.base / 'guard/waa-on').write_text('mx5dr-waa-on-v1\nboot_id=30000009-1234-4234-8234-0123456789ab\n')
+        (self.base / 'guard/waa-on').chmod(0o600)
         (self.base / 'installed.txt').unlink()           # what that REMOVE leaves
-        r = self.i.install()
-        self.assertIn('The wireless AA setting of an earlier installation was removed: it starts off.', r.stdout)
-        self.assertFalse((self.base / 'guard/waa-on').exists())
+        r = self.i.install(target=True)
+        self.assertIn('The wireless AA setting of an earlier installation was removed.', r.stdout)
+        self.assertIn('Wireless AA (optional) prepared and turned on: the next start is wireless.', r.stdout)
+        self.assertFalse(os.path.lexists(self.base / 'guard/waa-owner-off'))
+        self.assertIn('boot_id=30000001-', (self.base / 'guard/waa-on').read_text())   # written in this boot
 
-    def test_an_install_over_a_one_start_guard_drops_the_setting(self):
+    def test_an_install_over_a_one_start_guard_turns_it_on(self):
         """Round 9 H: a v1.6.x guard never reads guard/waa-on; an INSTALL over
-        it (an update from that version) removes one left there."""
+        it (an update from that version) removes one left there through that
+        guard's own waa-cancel; with the new guard in place INSTALL turns it
+        on (a v1.6.0 or v1.6.1 car never recorded a choice). In this fixture
+        one variable stands for both guards, so the turn-on is the second
+        menu 1; on the car the new guard checks and turns on in the same run."""
         self.menu1()
         self.boot(1)
-        self.assertEqual(self.script('waa_arm.sh').returncode, 0)
         old, log = self.old_generation_guard()
         with patch.dict(os.environ, {'MX5DR_FIXTURE_GUARD': str(old)}):
             r = self.i.fx.run_script('install.sh', '--mode=BETA')
-        self.assertIn('The wireless AA setting of an earlier installation was removed: it starts off.', r.stdout)
+        self.assertIn('The wireless AA setting of an earlier installation was removed.', r.stdout)
         self.assertFalse((self.base / 'guard/waa-on').exists())
         self.assertIn('waa-cancel', log.read_text())
+        r = self.i.install(target=True)
+        self.assertIn('Wireless AA (optional) prepared and turned on: the next start is wireless.', r.stdout)
 
     def test_unknown_boot_identity_refuses_replacement(self):
         """codex16 item 3: a positive receipt with an unreadable kernel boot id
@@ -1249,11 +1347,10 @@ class WithGuard(unittest.TestCase):
     def test_rebaseline_keeps_the_setting_and_rebuilds_the_candidate(self):
         """Owner decision 2026-11-21: a rebaseline (another tool edited sm.conf;
         the owner registers it) never turns wireless off. The candidate is
-        built again from the new template; the probation boot that follows is
-        normal, the next one wireless with the other tool's edit."""
-        self.menu1()
+        built again from the new template; the probation start that follows
+        is already wireless with the other tool's edit (owner 2026-11-22)."""
+        self.menu1()                                          # INSTALL turns it on
         self.boot(1)
-        self.assertEqual(self.outcome(self.script('waa_arm.sh')), (0, 'waa_arm_result=armed'))
         tools = self.base / 'tools/rebaseline.sh'
         r = subprocess.run(['sh', str(tools), '--check'], env=self.env, capture_output=True, text=True, stdin=subprocess.DEVNULL)
         self.assertEqual(r.stdout.splitlines()[-1], 'result=match', r.stdout + r.stderr)
@@ -1270,23 +1367,14 @@ class WithGuard(unittest.TestCase):
         self.assertIn('<!-- other tool -->', self.i.candidate())
         self.assertEqual(self.guard_call('waa-check').stdout, 'waa_inputs=ok\n')
         self.assertIn('waa_prepared=yes waa_reason=ok waa_inputs=ok waa_arm=pending', self.waa_line())
-        canonical = (self.base / 'guard/normal.trial').read_text().replace(imu.ARG, '')
-        self.boot(2)
-        r = self.guard_call('select', '/jci/sm/sm.conf')
-        self.assertEqual(Path(r.stdout.strip()).read_text(), canonical)   # the probation boot
-        proc = self.root / 'proc/266'
-        proc.mkdir(parents=True, exist_ok=True)
-        (proc / 'cmdline').write_bytes(b'\0'.join([b'/jci/sm/sm', b'-f', r.stdout.strip()[len(str(self.root)):].encode()]) + b'\0')
-        self.assertEqual(self.guard_call('confirm').returncode, 0)
-        shutil.rmtree(proc)
+        self.assertEqual(self.select(2), self.i.candidate())     # the probation start: wireless (owner 2026-11-22)
         self.assertEqual(self.select(3), self.i.candidate())
     def test_rebaseline_that_cannot_rebuild_removes_the_candidate_and_keeps_the_setting(self):
         """The candidate cannot be built from the new template (here the
         installed edit_service.awk fails): it is removed and recorded, the
         setting stays, boots are canonical until menu 1 prepares it again."""
-        self.menu1()
+        self.menu1()                                          # INSTALL turns it on
         self.boot(1)
-        self.assertEqual(self.outcome(self.script('waa_arm.sh')), (0, 'waa_arm_result=armed'))
         awk = self.base / 'tools/edit_service.awk'
         keep = awk.read_text()
         self.i.fx.sm.write_text(self.i.fx.sm.read_text() + '<!-- other tool -->\n')

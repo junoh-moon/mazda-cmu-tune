@@ -19,4 +19,24 @@ echo "unittest totals: $(grep -E '^Ran [0-9]+ tests' "$out" | awk '{s+=$2} END {
      "FAILED blocks $(grep -c '^FAILED' "$out")"
 echo "WORKER_BETA_TIMING_RETRY lines: $(grep -c WORKER_BETA_TIMING_RETRY "$out")"
 evidence host-tests.txt
+# The wireless parts' own host suites: `make -k -C waa test` (daemon, evidence, guard, storage,
+# stream, video, video window, channel switch, TCP tune, e2e) and the AP script's suite
+# (host fixtures, the stock ash, stock BusyBox and stock hostapd). Until 1.0.15 only the
+# per-change gates ran them; a link error in one of their fixtures went unnoticed that way.
+# About 20 minutes on the release server (2026-11-23: 05:50-06:10 for both).
+# The release's source is a clone without the private inputs, so the suites get them by name
+# (their own defaults look beside the checkout and would skip here; a skip fails the stage).
+# WORK/source is a link to mono/aa-dr, so the path to waa/ is taken physically.
+outw=$WORK/evidence/host-waa-tests.txt
+need QEMU_ARM; need MX5DR_PROOT
+waa=$(cd -P -- "$SRC/.." && pwd -P)/waa || die 'cannot resolve waa beside the source'
+nice -n "$REL_NICE" make -k -C "$waa" DBUS_CFLAGS="$flags" DBUS_LIBS="$libs" test > "$outw" 2>&1
+ew=$?; echo "WAA_MAKE_EXIT=$ew" >> "$outw"
+WAA_STOCK=$MX5DR_STOCK_ROOT WAA_PROOT=$MX5DR_PROOT QEMU_ARM=$QEMU_ARM \
+    nice -n "$REL_NICE" sh "$waa/ap/tests/run.sh" >> "$outw" 2>&1
+ea=$?; echo "WAA_AP_EXIT=$ea" >> "$outw"
+echo "waa host suites: make test exit $ew, ap suite exit $ea," \
+     "FAILED blocks $(grep -c '^FAILED' "$outw"), skips $(grep -c '^SKIP' "$outw")"
+evidence host-waa-tests.txt
+[ "$ew" = 0 ] && [ "$ea" = 0 ] && ! grep -q '^SKIP' "$outw" || e=1
 exit $e

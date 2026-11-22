@@ -77,7 +77,9 @@ waa_gate() {  # waa_gate NAME CMD...: gate, and a skip (77) fails whatever REL_A
     [ "$e" != 77 ] || rc=1
 }
 oem=$(dirname "$MX5DR_LIBPATCH")
-waa=$SRC/../waa/tests
+# WORK/source is a link to mono/aa-dr: a path through "source/.." only works physically (this
+# server's sh resolves a script's own `cd "$(dirname "$0")"` textually and cannot enter it).
+waa=$(cd -P -- "$SRC/.." && pwd -P)/waa/tests || die 'cannot resolve the waa tests beside the source'
 pr=${MX5DR_PROOT:-$(command -v proot || echo proot)}
 waa_gate waa-aacfix env MX5DR_STOCK_ROOT="$MX5DR_STOCK_ROOT" MX5DR_PROOT="$pr" CROSS_COMPILE="$cross" \
     WAA_OEM_DIR="$oem" sh "$waa"/aacfix/run.sh

@@ -120,7 +120,9 @@ static int read_state(void)
         vd.last = errno == ENOENT ? 1 : -1;
         return -1;
     }
-    if (num("vidmon", 0) != 1 || num("sec", -1) < 0)
+    /* the record's identity and counters stand alone: a play without a frame publishes sec=-1 (no sampled
+       second yet) and is the black screen video_session_count must see (adv14b2 codex V1) */
+    if (num("vidmon", 0) != 1)
         return -1;
     for (unsigned i = 0; i < NKEYS; i++) /* another layout: no row from it */
         if (!value(video_keys[i]))
@@ -134,7 +136,7 @@ static void minute_row(int end)
 {
     long long now_s = wpp_now_ms() / 1000;
     unsigned fin[SECS], fout[SECS], kib[SECS], fmax[SECS];
-    if (read_state() || list("fin", fin) || list("fout", fout) || list("kib", kib) || list("fmax", fmax)) {
+    if (read_state() || num("sec", -1) < 0 || list("fin", fin) || list("fout", fout) || list("kib", kib) || list("fmax", fmax)) {
         note("video transport=%s state=none", vd.transport);
         vd.done = now_s - 1;
         return;

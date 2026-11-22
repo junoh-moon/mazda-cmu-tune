@@ -31,6 +31,18 @@ def state(newest, fin, fout, kib, fmax, **extra):
     return " ".join(f"{k}={v}" for k, v in row.items())
 
 
+def play_only(pid=4242, sid=1, starts=1, fields=10):
+    """The exact line the preload publishes after a successful play on a fresh record with no frame yet
+    (waa/aacfix/vidmon.c write_snap: sec=-1, every list zero, no gap; `burst=` with 6 fields per entry, or 5 once
+    the receiver-clock field is gone: both layouts must count, adv14b2 codex V1)."""
+    zeros = ",".join(["0"] * SECS)
+    burst = ",".join(["/".join(["0"] * (6 if fields == 10 else 5))] * 2)
+    return (f"vidmon=1 pid={pid} resolved=1 probe=0 sid={sid} ended=0 starts={starts} frames=0 out=0 bytes=0 "
+            "keys=0 fails=0 frame_max=0 gap100=0 gap250=0 gap500=0 gap_max=0 gap_at=0 out_gap100=0 "
+            "out_gap250=0 out_gap500=0 out_max=0 out_at=0 first_ms=0 last_ms=0 sec=-1 "
+            f"fin={zeros} fout={zeros} kib={zeros} fmax={zeros} worst=- oworst=- burst={burst}")
+
+
 class VideoRows(unittest.TestCase):
     def run_script(self, lines, out=None):
         with tempfile.TemporaryDirectory(prefix="waa-video-") as name:
@@ -170,6 +182,12 @@ class VideoRows(unittest.TestCase):
             ("a foreign layout at the end: unknown", old, "vidmon=2 pid=4242", "count -1"),
             ("a foreign layout at the begin: unknown", "vidmon=2 pid=4242", st(sid=1, starts=1, frames=3),
              "count -1"),
+            # a play and no frame (the black screen the video window exists for): the preload's record has no
+            # sampled second yet, but its counters are valid (adv14b2 codex V1); both layouts of burst=
+            ("a play-only record (burst 6 fields)", old, play_only(sid=2), "count 0 4242 0 1"),
+            ("a play-only record (burst 5 fields)", old, play_only(sid=2, fields=9), "count 0 4242 0 1"),
+            ("a play-only record at the begin is a valid baseline", play_only(sid=2),
+             st(sid=2, starts=1, frames=40), "count 0 4242 40 0"),
         ]
         for what, begin, end, want in cases:
             with self.subTest(what):

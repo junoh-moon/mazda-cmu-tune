@@ -212,6 +212,28 @@ static void files(void)
     printf("ok the files: rows, the record's process, misses in memory, an old misses= line, lowering, never created, unsafe file untouched\n");
 }
 
+/* The preload's real records through video.c (test_vwin.py writes rec-begin and rec-end into WAA_AAC_DIR):
+ * the record at CONNECTED, then the one at the end of a 20 s session the phone ended */
+static void real_record(void)
+{
+    char dir[512], from[600], to[600];
+    snprintf(dir, sizeof dir, "%s", getenv("WAA_AAC_DIR"));
+    snprintf(to, sizeof to, "%s/video", dir);
+    snprintf(from, sizeof from, "%s/rec-begin", dir);
+    if (access(from, F_OK)) return;
+    rename(from, to);
+    video_session_begin();
+    snprintf(from, sizeof from, "%s/rec-end", dir);
+    rename(from, to);
+    struct video_count v;
+    int known = !video_session_count(&v);
+    put(getenv("WAA_VIDEO_WINDOW"), "8\n");
+    vwin_session_end(1, 20000, known ? &v : NULL, 0);
+    CHECK(last_row("frames=0 starts=1 connected_ms=20000 next=stock why=vwin-no-video"), "played, no frame: not lowered");
+    CHECK(!strcmp(mode_text(), "stock\nwhy=vwin-no-video\n"), "file: %s", mode_text());
+    printf("ok a real play-only record of the preload: a 20 s session with a play and no frame lowers the window\n");
+}
+
 int main(void)
 {
     struct record r;
@@ -219,6 +241,7 @@ int main(void)
     if (storage_open(&r)) { printf("FAIL storage_open\n"); return 1; }
     table();
     files();
+    real_record();
     if (fails) return 1;
     printf("VWIN PASS\n");
     return 0;

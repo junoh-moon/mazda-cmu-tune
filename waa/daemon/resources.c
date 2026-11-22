@@ -151,13 +151,11 @@ static long long wlan_counter(const char *name)
     if (snprintf(path, sizeof path, "%s/statistics/%s",
                  setting("WAA_WLAN_SYS", "/sys/class/net/wlan0"), name) >= (int)sizeof path)
         return -1;
-    FILE *fp = fopen(path, "r");
-    if (!fp)
+    char text[32], *end;
+    if (read_text(path, text, sizeof text) <= 0) /* each second of a session: no stdio buffer */
         return -1;
-    long long value;
-    int ok = fscanf(fp, "%lld", &value) == 1 && value >= 0;
-    fclose(fp);
-    return ok ? value : -1;
+    long long value = strtoll(text, &end, 10);
+    return end != text && value >= 0 ? value : -1;
 }
 
 static void network_sample(const char *transport)

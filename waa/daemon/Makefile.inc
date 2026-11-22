@@ -26,6 +26,7 @@ test: test-daemon
 test-daemon: daemon $(BUILD)/fake_bca $(BUILD)/test_guard $(BUILD)/radio-fixture.so
 	$(PYTHON) tests/daemon/test_daemon.py $(abspath $(BUILD))/waa-daemon
 	$(PYTHON) tests/daemon/test_evidence.py $(abspath $(BUILD))/waa-daemon
+	$(PYTHON) tests/daemon/test_tune.py $(abspath $(BUILD))/waa-daemon
 test-daemon-arm:
 	sh tests/daemon/run_arm.sh
 

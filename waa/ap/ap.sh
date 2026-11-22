@@ -793,6 +793,18 @@ fi
 # No flush: a removal lost in a power cut costs one plain start.
 if [ "$reason/$keep_try" = first-choice/no ]; then rm -f "$tried" 2>/dev/null || :; fi
 diag=
+# --- rto_min (fps-20261123 A2) ---------------------------------------------------------------
+# A lost CMU->phone segment (a video acknowledgement) waits for the retransmission timer, at least
+# 200 ms, and the phone's video waits with it. This subnet's route gets a 100 ms floor; not lower:
+# the phone dozes up to one beacon interval (~102 ms). The connected route exists once hostapd has
+# the interface up; the same proto/scope/src keep it the route the address removal deletes, so
+# "down" has nothing to undo. Ignored on failure. The car's /bin/ip is iproute2-ss120105 (tests).
+if ip route change "$subnet" dev wlan0 proto kernel scope link src "$ap_ip" rto_min 100ms; then
+    log 'tcp_tune rto_min=ok'
+else
+    log "tcp_tune rto_min=failed rc=$?"
+fi
+# --- end rto_min ------------------------------------------------------------------------------
 born=$(awk '{print $22}' "/proc/$$/stat") || die 'cannot identify supervisor'
 printf '%s %s %s\n' "$owner" "$$" "$born" > "$s/ready.tmp" && mv "$s/ready.tmp" "$s/ready" || die 'cannot mark AP ready'
 ready_to=$(uptime_ms) || ready_to=

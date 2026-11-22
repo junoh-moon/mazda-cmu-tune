@@ -2,6 +2,7 @@
 #include "daemon.h"
 #include "chsw.h"
 #include "stream.h"
+#include "tune.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -396,6 +397,7 @@ static void retire_offer(void)
 static void finish(const char *reason, int failed)
 {
     int offered = d.phase == OFFERED, charged = failed && offered && !d.active;
+    tune_session_end(reason); /* tune.c: no-op unless this session set them */
     if (d.active)
         resource_sample("wireless", SAMPLE_END);
     if (offered) {
@@ -774,6 +776,7 @@ static void observe_activation(const struct receiver *s)
         if (s->activated == 1)
             note("projection_activated connected_ms=%lld", (long long)(now - d.connected_at));
         d.active = 1;
+        tune_session_start(); /* tune.c: thin-stream TCP for this session */
         d.fallback_due = d.activation_due = 0;
         resource_sample("wireless", SAMPLE_ACTIVE);
         d.next_wireless = now + SAMPLE_MS;
@@ -1885,6 +1888,7 @@ int main(int argc, char **argv)
     note("startup boot=%s failures=%u stopped=%u signal_seen=%u build=%s", d.record.boot,
          d.record.failures, d.record.stopped, d.record.signal_seen, build_id());
     startup_rows();
+    tune_recover(); /* tune.c: values a killed daemon of this boot left set */
     if (marker_stop || stop_requested()) {
         struct receiver s;
         if (!shim_state(&s) && !s.retired && !s.stalled)
@@ -1943,6 +1947,7 @@ int main(int argc, char **argv)
         return 1;
     unlink(d.session);
     int rc = run();
+    tune_session_end("exit"); /* tune.c: any stop path that skipped finish() */
     resource_point("exit");
     note("exit reason=%s", d.shim_exit ? d.shim_exit : marker_stop ? "stop-marker" : stopping ? "sigterm"
                            : d.record.stopped ? "offers-stopped"

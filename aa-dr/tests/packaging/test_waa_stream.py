@@ -19,10 +19,12 @@ follows the same rules: every INSTALL that leaves wireless on writes 8, also ove
 wrote after a session without video; TURN ON and a rebaseline keep a valid value (stock or 4..12) and
 write 8 only over an absent or invalid entry; TURN OFF keeps it; REMOVE leaves none.
 """
+import os
 import re
 import shutil
 import subprocess
 import unittest
+from unittest.mock import patch
 
 import test_packaging
 import test_waa_install as w
@@ -298,6 +300,73 @@ class Stream(w.WithGuard):
         (self.base / 'waa/video-window').unlink()
         self.rebaseline()  # a rebaseline while off writes nothing either
         self.assertFalse((self.base / 'waa/video-window').exists())
+
+    def aac_install(self):
+        """The v1.6.3 car with wireless on: stream-mode aac and both derived files on the pinned player."""
+        self.menu1()
+        (self.base / 'waa/stream-mode').write_text('aac\n')
+        self.rebaseline()
+        self.assertEqual(len(self.files()), 4)
+
+    def cut_install(self, after):
+        """INSTALL (an update) with the power cut right after the mv whose target ends with `after`: the
+        mv completes, then the installer dies (the g9 gate's cut points, in-process)."""
+        stub = self.root.parent / 'cut-bin'
+        stub.mkdir(exist_ok=True)
+        (stub / 'mv').write_text('#!/bin/sh\n/bin/mv "$@"; rc=$?\n'
+                                 'for a; do last=$a; done\n'
+                                 'case "$last" in *%s) kill -9 $PPID;; esac\nexit $rc\n' % after)
+        (stub / 'mv').chmod(0o755)
+        with patch.dict(os.environ, {'PATH': '%s:%s' % (stub, os.environ['PATH'])}):
+            r = self.i.install(target=True, ok=False)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertTrue((self.base / after).exists(), r.stdout + r.stderr)
+        return r
+
+    def assert_no_aac_advert(self):
+        """What the shim reads at the next start: an aac first line AND a derived file (waa_shim.c H12)."""
+        mode = self.base / 'waa/stream-mode'
+        first = mode.read_text().split('\n')[0] if mode.is_file() and not mode.is_symlink() else ''
+        derived = [n for n in STREAM if os.path.lexists(self.base / 'waa' / n)]
+        self.assertFalse(first == 'aac' and derived, (first, derived))
+
+    def cut_leaves_stock(self, after):
+        """adv14 D02: the old aac and its derived files are reset and verified before the update publishes
+        anything; a cut right after the new candidate or the new install record must not boot an AAC
+        offer with the new code."""
+        self.aac_install()
+        self.cut_install(after)
+        self.assert_no_aac_advert()
+        self.assertEqual((self.files(), self.mode()), (['stream-mode', 'video-window'], 'stock\n'))
+
+    def test_update_cut_after_the_new_candidate_leaves_no_aac_advert(self):
+        self.cut_leaves_stock('guard/normal.waa.trial')
+
+    def test_update_cut_after_the_install_record_leaves_no_aac_advert(self):
+        self.cut_leaves_stock('installed.txt')
+
+    def test_directory_at_the_mode_path_is_replaced(self):
+        self.menu1()
+        self.turn_off()
+        (self.base / 'waa/stream-mode').unlink()
+        (self.base / 'waa/stream-mode').mkdir()
+        self.turn_on()
+        self.assertTrue((self.base / 'waa/stream-mode').is_file())
+        self.assertEqual(self.mode(), 'stock\n')
+
+    def test_unverifiable_reset_leaves_wireless_unprepared(self):
+        """A reset that cannot be verified (a directory with content at a derived file's path, which no
+        removal here deletes) fails the wireless part: no candidate, the reason said, never 'prepared'."""
+        self.aac_install()
+        d = self.base / 'waa/aap-ucp.aac.xml'
+        d.unlink()
+        d.mkdir()
+        (d / 'x').write_text('x')
+        r = self.i.install(target=True)
+        self.assertIn('Wireless AA (optional) not prepared: stream_reset_failed.', r.stdout)
+        self.assertNotIn('Wireless AA (optional) prepared', r.stdout)
+        self.assertFalse(os.path.lexists(self.base / 'guard/normal.waa.trial'))
+        self.assert_no_aac_advert()
 
 
 # Only this module's own cases: the inherited WithGuard cases run in test_waa_install.

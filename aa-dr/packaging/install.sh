@@ -382,6 +382,9 @@ mv -f "$BASE/guard/normal.source.sha256.new.$$" "$BASE/guard/normal.source.sha25
 mv -f "$BASE/guard/wcp.source.sha256.new.$$" "$BASE/guard/wcp.source.sha256"
 # Optional wireless AA: published with the templates it was built from, or
 # removed with any earlier copy. menu 2 reads guard/waa-prepare.
+# The old stream selection first (adv14 D02): reset and verified before the new
+# payload, candidate or install record is published.
+if [ "$WAA" = 1 ] && ! waa_stream_reset; then WAA=0; WAA_REASON=stream_reset_failed; fi
 if [ "$WAA" = 1 ] && ! publish_waa; then WAA=0; WAA_REASON=publish_failed; fi
 if [ "$WAA" = 1 ] && ! provision_waa_state; then WAA=0; WAA_REASON=state_failed; fi
 # The guard's own predicate decides whether the candidate is usable; menu 2

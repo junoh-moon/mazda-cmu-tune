@@ -821,7 +821,10 @@ waa_stream_prepare() {
     case "$waa_s_now" in
         stock|aac) ;;
         *) waa_s_now=stock
-           remove_entry "$BASE/waa/stream-mode" && printf 'stock\n' > "$BASE/waa/stream-mode.new.$$" &&
+           remove_entry "$BASE/waa/stream-mode" || return 1
+           # an empty directory in its place: mv -f would move the new file into it
+           [ ! -d "$BASE/waa/stream-mode" ] || rmdir "$BASE/waa/stream-mode" || return 1
+           printf 'stock\n' > "$BASE/waa/stream-mode.new.$$" &&
                chmod 0600 "$BASE/waa/stream-mode.new.$$" && { [ -n "$ROOT" ] || chown 0 "$BASE/waa/stream-mode.new.$$"; } &&
                mv -f "$BASE/waa/stream-mode.new.$$" "$BASE/waa/stream-mode" || return 1;;
     esac
@@ -853,6 +856,24 @@ waa_stream_prepare() {
             remove_entry "$waa_s_out" || return 1
         fi
     done
+}
+# INSTALL, before anything of the new install is published (adv14 D02): the
+# stream selection reset (RESET=1) and verified, so no start of the new code,
+# and no power cut in between, can read an AAC advert left by an older install
+# (v1.6.3: stream-mode aac with its derived files). Returns 1 when the reset
+# cannot be verified; the caller then leaves wireless unprepared.
+waa_stream_reset() {
+    [ -e "$BASE/waa" ] || [ -L "$BASE/waa" ] || return 0   # nothing installed: nothing to select
+    waa_stream_prepare 1 || :
+    for waa_s in $WAA_STREAM_FILES; do
+        [ ! -e "$BASE/waa/$waa_s" ] && [ ! -L "$BASE/waa/$waa_s" ] || return 1
+    done
+    for waa_s in stream-mode:stock video-window:8; do
+        waa_s_file=$BASE/waa/${waa_s%%:*}
+        [ -f "$waa_s_file" ] && [ ! -L "$waa_s_file" ] &&
+            [ "$(cat "$waa_s_file" 2>/dev/null)" = "${waa_s#*:}" ] || return 1
+    done
+    sync
 }
 # REMOVE and every install that does not prepare wireless; with keep-mode (TURN OFF, a rebaseline while off) the derived files only
 # (stream-mode and video-window stay).

@@ -9,7 +9,7 @@ Cases (the decoded audio goes to the ALSA stand-in, a raw file; a tone near 1 kH
   E  raw access units without the codec configuration, adapter -> passed unchanged, counted no_config
   F  config + one 2-byte access unit that parses like a configuration + units, adapter -> the 2-byte
      unit is wrapped (configs=1): only the first buffer after a start can be the configuration
-  P  PCM, with and without the adapter     -> byte-identical output; the adapter counts nothing
+  P  PCM, with and without the adapter     -> the same bytes as far as both played; the adapter counts nothing
 The driver overwrites its buffer right after each push (as aap_service frees its work item): B decoding
 the tone pins that the stock push copies the bytes before it returns (the adapter's copy is on its stack).
 Fixture: tone-1khz-48k-stereo.aac, our own 1 kHz sine (ffmpeg 6.1.1:
@@ -163,10 +163,17 @@ def main():
              f"F a 2-byte unit after the configuration is wrapped, not taken as configuration: {st}")
         plain, st0, _ = run_case(args, work, report, "P_pcm_stock", f_pcm, 3, False)
         fixed, st1, _ = run_case(args, work, report, "P_pcm_aacfix", f_pcm, 3, True)
-        need(len(plain) > 48000 * 4 and plain == fixed and st1.get("wrapped", "0") == "0"
-             and st1.get("aac_players", "0") == "0" and st1.get("pcm_media_players", "1") == "1",
-             f"P PCM: output byte-identical with and without aacfix ({len(plain)} bytes), nothing counted but "
-             f"the PCM media player: {st1}")
+        # The player stops 2 s after its last push, on the wall clock: whether the sink has written its last
+        # 10 ms period by then differs from run to run, with or without the adapter (MacBook, 24 runs at
+        # eight at once: 357120 or 359040 bytes on either side, never a differing byte). So: every byte both
+        # runs played is the same, and only that tail (under 0.1 s) may be missing from one of them.
+        short = min(len(plain), len(fixed))
+        need(short > 48000 * 4 and plain[:short] == fixed[:short] and abs(len(plain) - len(fixed)) < 19200
+             and st1.get("wrapped", "0") == "0" and st1.get("aac_players", "0") == "0"
+             and st1.get("pcm_media_players", "1") == "1",
+             f"P PCM: every byte played with and without aacfix is the same ({len(plain)} and {len(fixed)} bytes, "
+             f"first difference at {next((k for k, (x, y) in enumerate(zip(plain, fixed)) if x != y), -1)}), "
+             f"nothing counted but the PCM media player: {st1}")
         if fails:
             print(f"FAIL aacfix gate: {len(fails)} case(s)", flush=True)
             return 1

@@ -169,6 +169,17 @@ tmpfs well under a second, checked within 1 s by case V); the frames counted bef
 kept aside is replaced only by the next deinit, so only a whole session shorter than one stalled write could be
 lost. Without the thread (its creation failed) the hook that asks publishes itself with a try-lock, never waiting;
 when the lock is busy, its holder sees the request after its write.
+The publisher thread: made with `PTHREAD_EXPLICIT_SCHED` and `SCHED_OTHER` (not the scheduling of the thread that
+asks first: aap_service runs some threads at real-time priorities; the inherited attributes only if the explicit ones
+are refused). Stack: its deepest call is the line of ten gaps; our frames are about 1 KB on ARM (`-fstack-usage`:
+`write_snap` 832 bytes, the 4 KiB line buffer is static, no other large automatic array) plus `snprintf`/`qsort` of
+libc; case VH measures the whole thread's high-water at about 11 KB of its 64 KiB in its AddressSanitizer build on
+x86-64 (larger frames than the car's), checked at most 16 KiB. A wake-up during a write is not lost (`q_want` is set
+again; the next pass sees it). After `fork()` (aap_service calls `system()`; the child execs at once) a hook run in
+the child would not wait on a lock held by the parent's publisher at the fork: no hook takes `p_mx` except with a
+try-lock; `v_mx` and `q_mx` are held only for a copy or a flag (VH forks during a stalled write and runs push, play
+and deinit in the child); no `pthread_atfork`. A process that exits during a write leaves `video.tmp`: the next
+start's first publication truncates and replaces it (`O_CREAT|O_TRUNC|O_NOFOLLOW`; VH).
 `starts` counts the plays the stock play took; `probe` counts the display probes installed since the last deinit
 (the session's own sink). The line holds the
 session counts (`frames out bytes keys fails frame_max gap100 gap250 gap500 gap_max gap_at out_gap100 out_gap250

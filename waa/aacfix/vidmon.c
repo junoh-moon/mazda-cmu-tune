@@ -30,6 +30,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
+#include <sched.h>
 #include <signal.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -307,12 +308,19 @@ static void start_publisher(void) /* once, at a hook's first request (after any 
     pthread_attr_t a;
     sigset_t all, old;
     pthread_t t;
+    struct sched_param sp = {0};
     if (pthread_attr_init(&a)) return;
     pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
     pthread_attr_setstacksize(&a, 64 * 1024);
     sigfillset(&all);
     pthread_sigmask(SIG_SETMASK, &all, &old); /* inherited by the new thread */
-    q_running = !pthread_create(&t, &a, publisher, 0);
+    /* SCHED_OTHER, not the scheduling of the thread that asks first (aap_service gives some of its threads real-time
+     * priorities: a formatting thread must never run at one); the inherited one only if the explicit one is refused */
+    int x = !pthread_attr_setinheritsched(&a, PTHREAD_EXPLICIT_SCHED) && !pthread_attr_setschedpolicy(&a, SCHED_OTHER) &&
+            !pthread_attr_setschedparam(&a, &sp);
+    q_running = x && !pthread_create(&t, &a, publisher, 0);
+    if (!q_running && !pthread_attr_setinheritsched(&a, PTHREAD_INHERIT_SCHED))
+        q_running = !pthread_create(&t, &a, publisher, 0);
     pthread_sigmask(SIG_SETMASK, &old, 0);
     pthread_attr_destroy(&a);
 }

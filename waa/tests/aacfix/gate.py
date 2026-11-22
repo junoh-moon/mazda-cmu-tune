@@ -55,7 +55,9 @@ Cases (the decoded audio goes to the ALSA stand-in, a raw file; a tone near 1 kH
      display probe on two threads: a publication stalled in a slow state directory holds up neither the display
      probe nor the arrival hook nor play and deinit (the hooks only wake a publisher thread, which writes the file;
      the session's end with its last frames reaches the file after the stall: hy4 F4); without the thread (its
-     creation fails) play and deinit publish themselves with a try-lock; a refused play is no start; the probe
+     creation fails) play and deinit publish themselves with a try-lock; the publisher runs SCHED_OTHER whatever
+     the thread that made it, uses at most 16 KiB of its 64 KiB stack, replaces a video.tmp left behind; a child
+     forked during a stalled write runs the hooks without waiting; a refused play is no start; the probe
      count is the session's own sink's; ten gaps with extreme phone timestamps: written whole with the car's 4096-byte line, and nothing written (no cut line, no write past the
      buffer) when built with a smaller line buffer
 Arrival gaps are checked against the driver's own clock, not against the planned sleeps: the driver records

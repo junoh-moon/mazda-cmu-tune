@@ -10,11 +10,13 @@
 #define _GNU_SOURCE
 #include <fcntl.h>
 #include <pthread.h>
+#include <sched.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/resource.h>
+#include <sys/wait.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <time.h>
@@ -35,6 +37,9 @@ static volatile pid_t main_tid, arr_tid, count_tid;
 static volatile unsigned counted, arr_io; /* mkdir calls of the state directory from count_tid, from arr_tid */
 static volatile long long arr_max; /* the longest arrival hook call (us) */
 static int fails;
+static char *pub_lo; /* the publisher thread's stack (its first mkdir records it) */
+static size_t pub_size;
+static int pub_policy = -1; /* the publisher's scheduling policy */
 #define CHECK(c, ...) do { if (c) break; printf("FAIL %s:%d: ", __func__, __LINE__); printf(__VA_ARGS__); printf("\n"); fails++; return; } while (0)
 
 static pid_t tid(void) { return (pid_t)syscall(SYS_gettid); }
@@ -49,6 +54,15 @@ int mkdir(const char *path, mode_t mode) /* the preload's publication starts her
     if (dir && !strcmp(path, dir)) {
         if (count_tid && tid() == count_tid) counted++;
         if (arr_tid && tid() == arr_tid) arr_io++;
+        if (!pub_lo && tid() != main_tid && tid() != arr_tid) { /* no other thread of this program publishes */
+            pthread_attr_t a;
+            void *lo;
+            pub_policy = sched_getscheduler(0);
+            if (!pthread_getattr_np(pthread_self(), &a)) {
+                if (!pthread_attr_getstack(&a, &lo, &pub_size)) pub_lo = lo;
+                pthread_attr_destroy(&a);
+            }
+        }
         if (slow_ms && tid() != main_tid) {
             in_slow = 1;
             usleep((useconds_t)slow_ms * 1000);
@@ -89,6 +103,8 @@ static void *arrivals(void *arg)
 {
     (void)arg;
     arr_tid = tid();
+    struct sched_param sp = {0};
+    pthread_setschedparam(pthread_self(), SCHED_BATCH, &sp); /* as the car's real-time threads: not for the publisher */
     for (int i = 0; !stop && i < 1000; i++) {
         long long t0 = now_us();
         push((uint64_t)i * 33333);
@@ -236,6 +252,83 @@ static void play_and_probe(probe_cb shown)
     printf("ok a refused play is no start; the probe count is the session's own sink's\n");
 }
 
+/* the frames of the publisher's stack stay in its pages (detect_stack_use_after_return would move them to the heap) */
+const char *__asan_default_options(void);
+const char *__asan_default_options(void) { return "detect_stack_use_after_return=0"; }
+/* the deepest the publisher's stack has been: a new thread's stack is zero pages, so the lowest nonzero byte marks
+ * it (read without AddressSanitizer's checks: the publisher's live frame has its redzones) */
+__attribute__((no_sanitize_address)) static size_t stack_high_water(void)
+{
+    const volatile char *p = pub_lo;
+    size_t i = 0;
+    while (i < pub_size && !p[i]) i++;
+    return pub_size - i;
+}
+/* the deepest publication is the line of ten gaps (extreme); the thread has 64 KiB (vidmon.c start_publisher) */
+static void stack_margin(void)
+{
+    CHECK(pub_policy == SCHED_OTHER, "the publisher runs with policy %d, the creating thread's (SCHED_BATCH %d), not "
+          "SCHED_OTHER", pub_policy, SCHED_BATCH);
+    CHECK(pub_lo && pub_size == 65536, "the publisher's stack: %p, %zu bytes", (void *)pub_lo, pub_size);
+    size_t hw = stack_high_water();
+    CHECK(hw <= 16384, "the publisher used %zu of its %zu stack bytes (more than 16 KiB)", hw, pub_size);
+    printf("ok the publisher runs SCHED_OTHER although made by a SCHED_BATCH thread; it used at most %zu of its %zu "
+           "stack bytes (AddressSanitizer build)\n", hw, pub_size);
+}
+
+/* a process that exited during a write leaves video.tmp behind: the next process's first publication replaces it */
+static void leftover_tmp(void)
+{
+    char path[512];
+    snprintf(path, sizeof path, "%s/video.tmp", dir);
+    CHECK(access(path, F_OK) && state("sid") >= 1, "video.tmp stays, or no publication over it: sid=%lld",
+          state("sid"));
+    printf("ok a video.tmp left behind (5000 bytes) does not stop the first publication\n");
+}
+static void leave_tmp(void)
+{
+    char path[512], junk[5000];
+    snprintf(path, sizeof path, "%s/video.tmp", dir);
+    memset(junk, 'x', sizeof junk);
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    if (fd >= 0) {
+        if (write(fd, junk, sizeof junk) != (ssize_t)sizeof junk) printf("FAIL write video.tmp\n"), fails++;
+        close(fd);
+    }
+}
+
+/* aap_service calls system(): its child holds a copy of every lock as the fork found it. Forked while the publisher
+ * is inside a stalled write (holding p_mx), a child whose hooks ran before its exec does not wait: no hook takes p_mx
+ * (only a try-lock without the thread), and v_mx and q_mx are held only for a copy or a flag */
+static void forked_child(void)
+{
+    long long sid = next_sid++;
+    slow_ms = 400;
+    for (long long until = now_us() + 3000000; !in_slow && now_us() < until;) {
+        push(0);
+        usleep(10000);
+    }
+    int seen = in_slow, st = -1;
+    long long t0 = now_us();
+    pid_t c = fork();
+    if (!c) {
+        alarm(2);
+        push(0);
+        gst_media_video_player_play((void *)1, 0, 0, 0);
+        gst_media_video_player_deinit((void *)1, 0, 0, 0);
+        _exit(0);
+    }
+    if (c > 0) waitpid(c, &st, 0);
+    long long took = now_us() - t0;
+    slow_ms = 0;
+    gst_media_video_player_deinit((void *)1, 0, 0, 0);
+    ended(sid);
+    CHECK(seen && c > 0, "no stalled publication to fork in, or no fork");
+    CHECK(WIFEXITED(st) && !WEXITSTATUS(st) && took < 1000000, "the child's hooks waited: status %#x after %lld us",
+          st, took);
+    printf("ok a child forked during a stalled write runs push, play and deinit at once (%lld us)\n", took);
+}
+
 /* the publisher thread could not be made (RLIMIT_NPROC 0: every thread creation fails): the hooks publish the
  * session's edges themselves (a try-lock, nothing else holds it here): the play and the deinit are in the file when
  * they return */
@@ -272,11 +365,15 @@ int main(int argc, char **argv)
     gst_element_factory_make("mfw_v4lsink", "sink");
     probe_cb shown = (probe_cb)vstandin_probe();
     if (!shown) { printf("FAIL no display probe registered\nVIDEO FAIL\n"); return 1; }
+    leave_tmp();
     probe_not_held(shown);
+    leftover_tmp();
     probe_no_io(shown);
     play_deinit_not_held();
+    forked_child();
     play_and_probe(shown);
     extreme(argc > 2 && !strcmp(argv[2], "small"));
+    stack_margin();
     printf(fails ? "VIDEO FAIL\n" : "VIDEO PASS\n");
     return fails != 0;
 }

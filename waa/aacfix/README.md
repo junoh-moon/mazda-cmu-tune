@@ -19,7 +19,7 @@ construction), so a new player at a freed player's address does not inherit it.
 
 Counters: `/tmp/waa-aac/state` (one line: `starts configs bad_config no_config wrapped adts oversize push_fail
 errors playing start_ms playing_ms aac_players pcm_media_players pcm_media_pushes aac_bytes pcm_bytes audio_ms
-gap200 gap1000 gap_max gap_at unit_ms`), read by the daemon per session
+gap200 gap1000 gap_max gap_at unit_ms push_wait wait_run`), read by the daemon per session
 (`waa/daemon/stream.c`): an error, a failed or oversize push, a missing/invalid configuration, or no PLAYING within
 5 s of the first audio after the phone's latest AAC Start (`unit_ms`, wrapped or ADTS, cleared at each Start) sets `stream-mode` to `stock` for the next start (`why=aac-<what>`);
 only a new INSTALL or TURN OFF then TURN ON sets `aac` again.
@@ -41,6 +41,8 @@ longer gap is a cut unless the phone had sent ahead. 1 s: a cut unless the phone
 ahead. How far ahead it runs is not bounded by the receiver: aap_service acknowledges each frame when it is
 pushed, so its window (24 unacknowledged frames: ~1 s of PCM, ~0.5 s of AAC) limits what waits before the push,
 not the audio queued behind it in appsrc. The phone's real lead is car-only.
+The stock push's -2 for an AAC player (the buffer kept for later, or no GstBuffer) is counted in `push_wait`, with
+`wait_run` the ones since the last accepted push; neither is a failure for the fallback.
 The timestamp aap_service passes with each push is not the phone's: `AudioDataWorkItem::run` replaces the
 phone's timestamp with its own `gettimeofday` just before the push, so phone-side lateness cannot be measured
 here and is not recorded.

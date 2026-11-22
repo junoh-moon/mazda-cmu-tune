@@ -10,6 +10,7 @@ struct stream_in {
         pcm_media_players, pcm_media_pushes, adts; /* the adapter's counts during this session */
     long long playing;       /* PLAYING after its AAC start (0|1) */
     long long start_ms, playing_ms, now_ms; /* CLOCK_MONOTONIC ms; start_ms 0: no AAC start */
+    long long push_wait, wait_run; /* -2 answers of the stock push this session, the run at its end (row only) */
     long long unit_ms;       /* the first audio (wrapped or ADTS) after the latest AAC start (0: none) */
     /* arrival evidence for the row only (stream_decide never reads it): payload bytes, the summed time
      * between media pushes and the gaps over 200 ms / 1 s during this session; the longest gap (ms) and

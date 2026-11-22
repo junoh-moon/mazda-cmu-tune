@@ -161,6 +161,7 @@ def host_slots(work, report):
     """host_slots.c: the adapter built for the host in front of standin.c (a fixed player address)."""
     host = work / "host"
     (host / "state").mkdir(parents=True, exist_ok=True)
+    (host / "state").chmod(0o700)  # the adapter publishes only into a private directory
     flags = ["-std=gnu99", "-O1", "-Wall", "-Wextra", "-Werror"]
     subprocess.run(["cc", *flags, "-fPIC", "-shared", "-o", str(host / "libaap_adplayer.so"), str(HERE / "standin.c")],
                    check=True)
@@ -273,9 +274,9 @@ def main():
                            + records(work / "late3.frames", raw[80:]).read_bytes())
         out, st, _ = run_case(args, work, report, "B3_late_active_aacfix", f_late, 1, True)
         need(st.get("starts") == "2" and st.get("push_fail") == "0" and st.get("no_config") == "0"
-             and int(st.get("wrapped", 0)) > 70,
+             and int(st.get("wrapped", 0)) > 70 and int(st.get("push_wait", 0)) > 0 and st.get("wait_run") == "0",
              f"B3 data before the audio manager's activation after a Stop/Start: kept for later by the stock "
-             f"push, not counted as a failed push: {st}")
+             f"push, not counted as a failed push but in push_wait, the run ended by later accepted pushes: {st}")
         # A Start with no audio after music: the latest Start has no first audio (the daemon owes no PLAYING)
         f_empty = work / "empty.frames"
         f_empty.write_bytes(records(work / "empty1.frames", [asc] + raw[:40]).read_bytes() + struct.pack("<I", 0xFFFFFFFF))

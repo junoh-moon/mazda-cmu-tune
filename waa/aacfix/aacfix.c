@@ -77,7 +77,8 @@
 static pthread_mutex_t g_mx = PTHREAD_MUTEX_INITIALIZER;
 static struct {
     unsigned aac_players, pcm_media_players, pcm_media_pushes, starts, configs, bad_config, no_config, wrapped, adts,
-        oversize, push_fail, errors, playing, gap_short, gap_long;
+        oversize, push_fail, errors, playing, gap_short, gap_long,
+        push_wait, wait_run; /* the stock push's -2 on AAC players; those since its last accepted push */
     long long start_ms, playing_ms; /* the latest AAC start and the first PLAYING after it */
     long long unit_ms; /* the first audio buffer (not the configuration) after the latest AAC start, 0 none */
     unsigned long long aac_bytes, pcm_bytes, audio_ms; /* wrapped AAC units / PCM media payload; time between pushes */
@@ -151,11 +152,11 @@ static void publish_locked(void)
         "aacfix=1 pid=%d resolved=%d aac_players=%u pcm_media_players=%u starts=%u configs=%u bad_config=%u "
         "no_config=%u wrapped=%u adts=%u oversize=%u push_fail=%u errors=%u playing=%u start_ms=%lld "
         "playing_ms=%lld pcm_media_pushes=%u aac_bytes=%llu pcm_bytes=%llu audio_ms=%llu gap200=%u gap1000=%u "
-        "gap_max=%lld gap_at=%lld unit_ms=%lld\n",
+        "gap_max=%lld gap_at=%lld unit_ms=%lld push_wait=%u wait_run=%u\n",
         (int)getpid(), n_push && n_play && n_watch && n_parse, C.aac_players, C.pcm_media_players, C.starts,
         C.configs, C.bad_config, C.no_config, C.wrapped, C.adts, C.oversize, C.push_fail, C.errors, C.playing,
         C.start_ms, C.playing_ms, C.pcm_media_pushes, C.aac_bytes, C.pcm_bytes, C.audio_ms, C.gap_short, C.gap_long,
-        C.gap_max, C.gap_at, C.unit_ms);
+        C.gap_max, C.gap_at, C.unit_ms, C.push_wait, C.wait_run);
     int fd = open(DIR "/state.tmp", O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0600);
     if (fd < 0) return;
     int ok = write(fd, b, (size_t)n) == n;
@@ -203,6 +204,24 @@ static void arrival_locked(int k, long long now)
     C.gap_short += gap >= GAP_SHORT;
     C.gap_long += gap >= GAP_LONG;
     if (gap > C.gap_max) { C.gap_max = gap; C.gap_at = now; }
+}
+/* the stock push's answer for an AAC player: -2 keeps the buffer for later (its bufferingGstBuf list, as
+ * between a Start and the audio manager's activation) or had no GstBuffer; counted apart, never a failure */
+static void answer(int r, long long now)
+{
+    if (r == -2) {
+        int e = errno;
+        pthread_mutex_lock(&g_mx);
+        C.wait_run++;
+        count_locked(&C.push_wait, now);
+        pthread_mutex_unlock(&g_mx);
+        errno = e;
+    } else if (!r && C.wait_run) { /* read without the lock: only a hint; the reset itself is locked */
+        pthread_mutex_lock(&g_mx);
+        C.wait_run = 0;
+        g_dirty = 1;
+        pthread_mutex_unlock(&g_mx);
+    }
 }
 static int is_pcm_media(const void *p)
 {
@@ -271,7 +290,9 @@ EXPORT int gst_media_audio_player_push_buffer(void *p, int hi, const uint8_t *da
     if (config) { count_at(&C.configs, now); return 0; }
     if (size >= 2 && data[0] == 0xff && (data[1] & 0xf6) == 0xf0) { /* already ADTS */
         count_at(&C.adts, now);
-        return n_push(p, hi, data, size, ts_lo, ts_hi);
+        int r = n_push(p, hi, data, size, ts_lo, ts_hi);
+        answer(r, now);
+        return r;
     }
     if (first && !have) count_at(&C.bad_config, now); /* no AAC-LC configuration, now or from an earlier Start */
     size_t total = size + 7;
@@ -298,6 +319,7 @@ EXPORT int gst_media_audio_player_push_buffer(void *p, int hi, const uint8_t *da
     /* -2 is the stock push keeping the buffer for later (its bufferingGstBuf list): ordinary between a
      * Start and the audio manager's activation, as after every pause */
     if (r && r != -2) count_at(&C.push_fail, now);
+    answer(r, now);
     return r;
 }
 

@@ -20,7 +20,8 @@
  * Row: stream mode=<aac|stock|-> xml=<derived|stock|-> media=<aac|pcm|none> aac_frames=<n> aac_err=<n>
  *      aac_starts=<n> playing=<0|1> next=<aac|stock|-> why=<reason|-> misses=<n>
  *      aac_bytes=<n> pcm_bytes=<n> audio_ms=<n> gap200=<n> gap1000=<n> gap_max=<ms> gap_at=<ms|->
- * The last seven are the adapter's arrival evidence (waa/daemon/README.md "Stream mode"), never a fallback. */
+ *      push_wait=<n> wait_run=<n>
+ * The last nine are evidence for the owner (waa/daemon/README.md "Stream mode"), never a fallback. */
 #define _GNU_SOURCE
 #include "daemon.h"
 #include "stream.h"
@@ -34,7 +35,7 @@
 
 static const char *const keys[] = {"pid", "starts", "wrapped", "errors", "push_fail", "oversize", "no_config",
                                    "bad_config", "pcm_media_players", "pcm_media_pushes", "aac_bytes",
-                                   "pcm_bytes", "audio_ms", "gap200", "gap1000", "adts"};
+                                   "pcm_bytes", "audio_ms", "gap200", "gap1000", "adts", "push_wait"};
 enum { NKEYS = sizeof keys / sizeof *keys };
 static long long base[NKEYS];   /* the adapter's counters at the end of the previous session */
 static long long base_start; /* start_ms already judged */
@@ -135,11 +136,11 @@ static int write_mode(const char *mode, unsigned misses, const char *why)
     return 0;
 }
 static void counters(long long v[NKEYS], long long *start_ms, long long *playing_ms, long long *gap_max,
-                     long long *gap_at, long long *unit_ms)
+                     long long *gap_at, long long *unit_ms, long long *wait_run)
 {
     char buf[640], path[256];
     memset(v, 0, NKEYS * sizeof *v);
-    *start_ms = *playing_ms = *gap_max = *gap_at = *unit_ms = 0; /* an older adapter lacks the newer fields */
+    *start_ms = *playing_ms = *gap_max = *gap_at = *unit_ms = *wait_run = 0; /* an older adapter lacks the newer fields */
     snprintf(path, sizeof path, "%s/state", setting("WAA_AAC_DIR", "/tmp/waa-aac"));
     if (read_text(path, buf, sizeof buf) <= 0) return;
     for (unsigned i = 0; i < NKEYS; i++) field(buf, keys[i], &v[i]);
@@ -148,12 +149,13 @@ static void counters(long long v[NKEYS], long long *start_ms, long long *playing
     field(buf, "gap_max", gap_max);
     field(buf, "gap_at", gap_at);
     field(buf, "unit_ms", unit_ms);
+    field(buf, "wait_run", wait_run);
 }
 
 void stream_init(void)
 {
-    long long s, p, g, u;
-    counters(base, &s, &p, &g, &base_gap_at, &u);
+    long long s, p, g, u, w;
+    counters(base, &s, &p, &g, &base_gap_at, &u, &w);
     base_start = s;
 }
 
@@ -161,8 +163,8 @@ void stream_init(void)
  * (a wired session in the same start, an earlier offer) */
 void stream_offer_start(void)
 {
-    long long s, p, g, u;
-    counters(base, &s, &p, &g, &base_gap_at, &u);
+    long long s, p, g, u, w;
+    counters(base, &s, &p, &g, &base_gap_at, &u, &w);
     if (s > base_start) base_start = s;
 }
 
@@ -182,11 +184,11 @@ void stream_session_end(int accepted, int connected)
     int have = !read_mode(in.file_mode, &in.misses);
     if (!have) snprintf(in.file_mode, sizeof in.file_mode, "-");
     long long v[NKEYS];
-    counters(v, &in.start_ms, &in.playing_ms, &in.gap_max, &in.gap_at, &in.unit_ms);
+    counters(v, &in.start_ms, &in.playing_ms, &in.gap_max, &in.gap_at, &in.unit_ms, &in.wait_run);
     if (v[0] != base[0]) memset(base, 0, sizeof base); /* aap_service restarted: its counts restarted */
     long long *d[] = {0, &in.starts, &in.wrapped, &in.errors, &in.push_fail, &in.oversize, &in.no_config,
                       &in.bad_config, &in.pcm_media_players, &in.pcm_media_pushes, &in.aac_bytes,
-                      &in.pcm_bytes, &in.audio_ms, &in.gap200, &in.gap1000, &in.adts};
+                      &in.pcm_bytes, &in.audio_ms, &in.gap200, &in.gap1000, &in.adts, &in.push_wait};
     for (unsigned i = 1; i < NKEYS; i++) *d[i] = v[i] - base[i] > 0 ? v[i] - base[i] : 0;
     if (in.start_ms <= base_start) in.start_ms = 0, in.starts = 0; /* that start was judged already */
     in.playing = in.start_ms && in.playing_ms >= in.start_ms; /* PLAYING after this AAC start */
@@ -204,8 +206,10 @@ void stream_session_end(int accepted, int connected)
     char at[24] = "-";
     if (in.gap_at) snprintf(at, sizeof at, "%lld", in.gap_at);
     note("stream mode=%s xml=%s media=%s aac_frames=%lld aac_err=%lld aac_starts=%lld playing=%d next=%s why=%s "
-         "misses=%u aac_bytes=%lld pcm_bytes=%lld audio_ms=%lld gap200=%lld gap1000=%lld gap_max=%lld gap_at=%s%s",
+         "misses=%u aac_bytes=%lld pcm_bytes=%lld audio_ms=%lld gap200=%lld gap1000=%lld gap_max=%lld gap_at=%s "
+         "push_wait=%lld wait_run=%lld%s",
          in.mode, in.xml, out.media, in.wrapped, in.errors + in.push_fail + in.oversize + in.no_config + in.bad_config,
          in.starts, (int)in.playing, have ? out.next : "-", out.why, out.misses, in.aac_bytes, in.pcm_bytes,
-         in.audio_ms, in.gap200, in.gap1000, in.gap_max, at, changed && !wrote ? " write=failed" : "");
+         in.audio_ms, in.gap200, in.gap1000, in.gap_max, at, in.push_wait, in.wait_run,
+         changed && !wrote ? " write=failed" : "");
 }

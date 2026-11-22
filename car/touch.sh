@@ -602,6 +602,11 @@ do_all() {   # $1 = reinstall (TOOLS) or empty (INSTALL)
     # snapshot below uses the same reading of the menu's status page
     ST_KEEP=no; plan "${1:-}"; ST_KEEP=yes
     if [ -n "$BLOCK" ]; then cannot "$BLOCK"; return 0; fi
+    # what the screen offered was done meanwhile: no step and no restart (adv14 D1)
+    if [ "$TODO" = 0 ]; then
+        log_line 'install: nothing left to do at the press'
+        note 'Nothing to install.\nEverything is up to date.\nNothing was changed.'; return 0
+    fi
     DONE_LIST=; STEP_N=0; CT_RAN=no; AT_RAN=no
     ct_was=$p1   # to_original below sets p1; this keeps what the car had when INSTALL was pressed
     snap > "$OUT.snap0"; ST_KEEP=no; log_block 'install: start' "$OUT.snap0"   # what every failure is compared with

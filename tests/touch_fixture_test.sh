@@ -718,6 +718,12 @@ echo "echo tripped > '$F/reb.mode'" > "$F/dialog.hook"
 touch_run 1 0 0
 check 'aa dr stopped while the screen was open: INSTALL refuses, nothing ran' 'grep -q "not running normally" "$DLOG" && [ ! -f "$F/trial.calls" ] && [ "$(car_v)" != 1.0.9 ] && ! restarted'
 echo "$(car_v)" > "$U/bundle-version"; reset
+# 25a2. what the first screen offered was done while it was open (DRIVE TOUCH set meanwhile): the
+#       plan at the press is empty: no AA DR step, no restart, said so (adv14 D1)
+dt_off; echo "cp '$F/Common.patched.js' '$F/jci/gui/common/js/Common.js'; echo disable > '$F/sys/class/nvram/nv-config/keys/bus_bcm_speed_restriction'; echo disable > '$F/sys/class/nvram/nv-config/keys/lvds_speed_restriction'" > "$F/dialog.hook"
+touch_run 1 0
+checkv 'nothing left to install at the press: no step runs, no restart, said so' 'grep -qE "DRIVE TOUCH +not set +ADD" "$DLOG" && grep -q "Nothing to install" "$DLOG" && ! grep -q "Installing" "$DLOG" && [ "$(regs)" = 0 ] && [ ! -f "$F/trial.calls" ] && ! tt_ran && ! restarted && dt_is_on' 'cat "$DLOG"; grep -e "^plan" -e "^install" "$LOG_U"'
+reset
 # 25b. SAVE LOGS while AA DR is not running for good (not_enabled): no promise that a restart fixes it
 echo notenabled > "$F/reb.mode"
 touch_run 1

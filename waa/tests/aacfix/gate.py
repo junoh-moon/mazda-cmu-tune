@@ -48,6 +48,9 @@ Cases (the decoded audio goes to the ALSA stand-in, a raw file; a tone near 1 kH
   S  host_slots.c: the adapter built for the host in front of standin.c, a player object at a fixed address
      (a replacement player at the same address, which the qemu allocator does not reproduce), and the offer
      guard unarmed
+  VH host_video.c: vidmon.c built for the host (AddressSanitizer) in front of vstandin.c, the arrival hook and the
+     display probe on two threads: a publication stalled in a slow state directory does not hold up the display
+     probe, and the probe itself never publishes (the arrival side, play and deinit do)
 Arrival gaps are checked against the driver's own clock, not against the planned sleeps: the driver records
 CLOCK_MONOTONIC just before and after each push (pushes.txt), and the adapter reads the same clock inside the
 push, so every gap the adapter can have measured lies in a known interval (plus 1 ms for its truncation to
@@ -221,6 +224,23 @@ def host_slots(work, report):
                        env={"PATH": "/usr/bin:/bin", "LD_PRELOAD": str(host / "libwaa-aacfix.so")})
     (report / "S_host_slots.log").write_text(r.stdout + r.stderr)
     return r.returncode == 0 and "SLOTS PASS" in r.stdout, r.stdout + r.stderr
+
+
+def host_video(work, report):
+    """host_video.c: vidmon.c built for the host (AddressSanitizer) in front of vstandin.c, two threads."""
+    host = work / "hostv"
+    (host / "state").mkdir(parents=True, exist_ok=True)
+    (host / "state").chmod(0o700)
+    flags = ["-std=gnu99", "-O1", "-Wall", "-Wextra", "-Werror", "-fsanitize=address", "-fno-omit-frame-pointer"]
+    subprocess.run(["cc", *flags, "-fPIC", "-shared", "-o", str(host / "libvstandin.so"), str(HERE / "vstandin.c")],
+                   check=True)
+    subprocess.run(["cc", *flags, f'-DWAA_AAC_DIR="{host / "state"}"', "-o", str(host / "host_video"),
+                    str(HERE / "host_video.c"), str(AACFIX / "vidmon.c"), f"-L{host}", "-lvstandin",
+                    f"-Wl,-rpath,{host}", "-ldl", "-lpthread"], check=True)
+    r = subprocess.run([str(host / "host_video"), str(host / "state")], capture_output=True, text=True, timeout=60,
+                       env={"PATH": "/usr/bin:/bin", "ASAN_OPTIONS": "detect_leaks=0"})
+    (report / "VH_host_video.log").write_text(r.stdout + r.stderr)
+    return r.returncode == 0 and "VIDEO PASS" in r.stdout, r.stdout + r.stderr
 
 
 def run_case(args, work, report, name, frames, codec, adapter, extra=(), oem=False):
@@ -418,6 +438,8 @@ def main():
 
         ok, text = host_slots(work, report)
         need(ok, "S the adapter's player slots on the host (standin.c, fixed player address):\n" + text.strip())
+        ok, text = host_video(work, report)
+        need(ok, "VH the video measurement on the host (vstandin.c, two threads):\n" + text.strip())
         # O: the offer guard, armed
         (work / "waa").mkdir()
         (work / "waa/aap-ucp.aac.xml").write_text("DERIVED\n")
@@ -629,7 +651,7 @@ def main():
         if fails:
             print(f"FAIL aacfix gate: {len(fails)} case(s)", flush=True)
             return 1
-        print("PASS aacfix gate: S O A B K B2 B3 B4 C D E E2 E3 F P M K2 M2 M3 M4 L M5 G H Q V", flush=True)
+        print("PASS aacfix gate: S VH O A B K B2 B3 B4 C D E E2 E3 F P M K2 M2 M3 M4 L M5 G H Q V", flush=True)
         return 0
 
 

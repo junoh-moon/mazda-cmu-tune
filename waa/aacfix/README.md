@@ -145,7 +145,10 @@ record and its second word, the push also the data, size and a 64-bit timestamp 
 
 Per frame: one clock read and a few additions under a mutex; per long gap (over 100 ms, among the ten longest) a
 walk of the last 128 arrivals for the second before it. State: `/tmp/waa-aac/video`, one line replaced by rename at
-the first event of each new second, at a play and at a deinit (at most about once a second, about 2 KB): the
+the first arrival of each new second (after the stock push), at a play and at a deinit (at most about once a second,
+about 2 KB). Under the mutex both video hooks share, a publication only copies the published counts (about 2.4 KB);
+the line is formatted and written after it is released, so a frame reaching the display never waits for the file
+(hy4 R1), and the display probe only counts, it never writes. The line holds the
 session counts (`frames out bytes keys fails frame_max gap100 gap250 gap500 gap_max gap_at out_gap100 out_gap250
 out_gap500 out_max out_at first_ms last_ms starts sid ended probe`), the per-second lists of the latest 64 seconds
 ending at `sec` (`fin fout kib fmax`: frames in, frames shown, KiB, largest message in KiB) and the ten longest gaps
@@ -153,11 +156,12 @@ ending at `sec` (`fin fout kib fmax`: frames in, frames shown, KiB, largest mess
 timestamp step across the gap in ms, `oworst=at/gap,...`), and the busiest 500 ms of the current and the previous
 clock minute by bytes (`burst=minute/at/frames/bytes_kib/arrival_ms/phone_ms,...`: a sliding window over the
 latest 128 arrivals, a few additions per frame). Frames after the latest publication in the same second reach the
-file with the next publication (the next second's first frame, a play, the deinit); when the stream stops without
+file with the next publication (the next second's first arrival, a play, the deinit); when the stream stops without
 a deinit, up to a second of them waits for it.
 
 Gate: case V of `waa/tests/aacfix/run.sh` drives the stock push under qemu-user (the stock init needs the i.MX
-decoder and sink, so the driver's appsrc feeds a filesink registered under the name `mfw_v4lsink`). Not covered:
+decoder and sink, so the driver's appsrc feeds a filesink registered under the name `mfw_v4lsink`); case VH runs
+`vidmon.c` on the host with the two hooks on two threads and a stalled state directory. Not covered:
 the real `vpudec` and `mfw_v4lsink` (whether the probe sits on the car's sink pad shows as `probe=1` and `out` > 0
 in the car's rows), the phone's real messages (whether they start with an Annex B start code: `keys` > 0; whether
 its timestamps are microseconds: `step` about 33 between frames at 30 fps), and the cost on the i.MX6.

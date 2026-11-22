@@ -22,13 +22,15 @@
  *   gst_media_video_player_deinit              the session's end: the record is published, ended=1;
  *       the next frame or play starts a new record (sid+1)
  * Per frame: one clock read and a few additions under a mutex. The state file /tmp/waa-aac/video (one
- * line, replaced by rename) is written at the first event of each new second, at a play and at a
- * deinit: at most about once a second. The daemon reads it (waa/daemon/video.c). */
+ * line, replaced by rename) is written at the first arrival of each new second (after the stock push), at a
+ * play and at a deinit: at most about once a second, outside that mutex (write_snap). The display probe never
+ * writes it. The daemon reads it (waa/daemon/video.c). */
 #define _GNU_SOURCE
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -39,7 +41,10 @@
 #include <unistd.h>
 
 #define EXPORT __attribute__((visibility("default")))
-#define DIR "/tmp/waa-aac"
+#ifndef WAA_AAC_DIR /* only the host test (waa/tests/aacfix/host_video.c) moves it */
+#define WAA_AAC_DIR "/tmp/waa-aac"
+#endif
+#define DIR WAA_AAC_DIR
 #define VD_LIB "libaap_vdplayer.so"
 #define GST_LIB "libgstreamer-0.10.so.0"
 enum { SECS = 64, RECENT = 128, WORST = 10, BIG = 32768 };
@@ -63,16 +68,24 @@ struct side { unsigned frames, g100, g250, g500, max, n; long long at, prev, pre
 /* the busiest 500 ms of a clock minute: first arrival, frames, bytes, arrival span, the phone's span */
 struct burst { long long minute, at; unsigned frames, bytes, arrive, phone; };
 static pthread_mutex_t v_mx = PTHREAD_MUTEX_INITIALIZER;
-static struct {
+struct vstate {
     unsigned sid, ended, starts, keys, fails, frame_max;
     unsigned long long bytes;
     long long first_ms, last_ms, big_ms, sec, pub_sec;
     struct side in, out;
     unsigned fin[SECS], fout[SECS], bsec[SECS], msec[SECS]; /* per second: frames in/out, bytes, largest */
+    struct burst b[2];               /* by clock minute parity */
+    /* not published (a publication copies the fields above only) */
     struct { long long t, ts; unsigned size; } recent[RECENT]; /* the latest arrivals and their phone times */
     unsigned ri, wi, wframes, wbytes; /* the 500 ms window: its oldest entry in recent, its frames and bytes */
-    struct burst b[2];               /* by clock minute parity */
-} V;
+};
+static struct vstate V;
+/* The publication (hy4 R1): under v_mx only a copy of the published fields (about 2.6 KB) into S; the line is
+ * formatted and written after v_mx is released, so a frame reaching the display never waits for the file. p_mx
+ * (taken before v_mx, never by the display probe) keeps one publication at a time and S and the line with it. */
+static pthread_mutex_t p_mx = PTHREAD_MUTEX_INITIALIZER;
+static struct vstate S;
+static unsigned s_probes;
 
 static long long mono_ms(void)
 {
@@ -168,17 +181,23 @@ static int by_gap(const void *a, const void *b)
 static int list(char *b, size_t cap, const unsigned *v, unsigned div)
 {
     int at = 0;
-    for (long long k = V.sec - SECS + 1; k <= V.sec && at < (int)cap; k++) {
-        unsigned x = k < 0 || V.sec < 0 ? 0 : v[k % SECS];
+    for (long long k = S.sec - SECS + 1; k <= S.sec && at < (int)cap; k++) {
+        unsigned x = k < 0 || S.sec < 0 ? 0 : v[k % SECS];
         at += snprintf(b + at, cap - at, "%s%u", at ? "," : "", div ? (x + div - 1) / div : x);
     }
     return at;
 }
-/* v_mx held. Errors are ignored: the measurement never stands in the video's way. */
-static void publish_locked(void)
+/* p_mx and v_mx held: the record to publish, one attempt per second also when the write fails */
+static void snap_locked(void)
+{
+    memcpy(&S, &V, offsetof(struct vstate, recent));
+    s_probes = g_probes;
+    V.pub_sec = V.sec;
+}
+/* p_mx held, v_mx not: S as the state line. Errors are ignored: the measurement never stands in the video's way. */
+static void write_snap(void)
 {
     struct stat st;
-    V.pub_sec = V.sec; /* one attempt per second, also when it fails */
     if (mkdir(DIR, 0700) && errno != EEXIST) return;
     if (lstat(DIR, &st) || !S_ISDIR(st.st_mode) || st.st_uid != geteuid() || (st.st_mode & 077)) return;
     static char b[4096];
@@ -187,34 +206,34 @@ static void publish_locked(void)
         "vidmon=1 pid=%d resolved=%d probe=%u sid=%u ended=%u starts=%u frames=%u out=%u bytes=%llu keys=%u "
         "fails=%u frame_max=%u gap100=%u gap250=%u gap500=%u gap_max=%u gap_at=%lld out_gap100=%u out_gap250=%u "
         "out_gap500=%u out_max=%u out_at=%lld first_ms=%lld last_ms=%lld sec=%lld fin=",
-        (int)getpid(), n_push && n_play && n_deinit && n_make && n_pad && n_probe && n_unref, g_probes, V.sid, V.ended,
-        V.starts, V.in.frames, V.out.frames, V.bytes, V.keys, V.fails, V.frame_max, V.in.g100, V.in.g250,
-        V.in.g500, V.in.max, V.in.at, V.out.g100, V.out.g250, V.out.g500, V.out.max, V.out.at, V.first_ms,
-        V.last_ms, V.sec);
-    at += list(b + at, sizeof b - at, V.fin, 0);
+        (int)getpid(), n_push && n_play && n_deinit && n_make && n_pad && n_probe && n_unref, s_probes, S.sid, S.ended,
+        S.starts, S.in.frames, S.out.frames, S.bytes, S.keys, S.fails, S.frame_max, S.in.g100, S.in.g250,
+        S.in.g500, S.in.max, S.in.at, S.out.g100, S.out.g250, S.out.g500, S.out.max, S.out.at, S.first_ms,
+        S.last_ms, S.sec);
+    at += list(b + at, sizeof b - at, S.fin, 0);
     at += snprintf(b + at, sizeof b - at, " fout=");
-    at += list(b + at, sizeof b - at, V.fout, 0);
+    at += list(b + at, sizeof b - at, S.fout, 0);
     at += snprintf(b + at, sizeof b - at, " kib=");
-    at += list(b + at, sizeof b - at, V.bsec, 1024);
+    at += list(b + at, sizeof b - at, S.bsec, 1024);
     at += snprintf(b + at, sizeof b - at, " fmax=");
-    at += list(b + at, sizeof b - at, V.msec, 1024);
+    at += list(b + at, sizeof b - at, S.msec, 1024);
     /* at/gap/size/before_frames/before_kib/after_frames/after_kib/key/quiet/step, longest first */
-    memcpy(w, V.in.w, sizeof w);
-    qsort(w, V.in.n, sizeof *w, by_gap);
-    at += snprintf(b + at, sizeof b - at, " worst=%s", V.in.n ? "" : "-");
-    for (unsigned i = 0; i < V.in.n && at < (int)sizeof b; i++)
+    memcpy(w, S.in.w, sizeof w);
+    qsort(w, S.in.n, sizeof *w, by_gap);
+    at += snprintf(b + at, sizeof b - at, " worst=%s", S.in.n ? "" : "-");
+    for (unsigned i = 0; i < S.in.n && at < (int)sizeof b; i++)
         at += snprintf(b + at, sizeof b - at, "%s%lld/%u/%u/%u/%u/%u/%u/%u/%lld/%lld", i ? "," : "", w[i].at,
                        w[i].gap, w[i].size, w[i].bf, (w[i].bb + 1023) / 1024, w[i].af, (w[i].ab + 1023) / 1024,
                        w[i].key, w[i].quiet, w[i].step);
-    memcpy(w, V.out.w, sizeof w);
-    qsort(w, V.out.n, sizeof *w, by_gap);
-    at += snprintf(b + at, sizeof b - at, " oworst=%s", V.out.n ? "" : "-");
-    for (unsigned i = 0; i < V.out.n && at < (int)sizeof b; i++)
+    memcpy(w, S.out.w, sizeof w);
+    qsort(w, S.out.n, sizeof *w, by_gap);
+    at += snprintf(b + at, sizeof b - at, " oworst=%s", S.out.n ? "" : "-");
+    for (unsigned i = 0; i < S.out.n && at < (int)sizeof b; i++)
         at += snprintf(b + at, sizeof b - at, "%s%lld/%u", i ? "," : "", w[i].at, w[i].gap);
     at += snprintf(b + at, sizeof b - at, " burst=");
     for (unsigned i = 0; i < 2 && at < (int)sizeof b; i++) /* minute/at/frames/kib/arrive_ms/phone_ms */
-        at += snprintf(b + at, sizeof b - at, "%s%lld/%lld/%u/%u/%u/%u", i ? "," : "", V.b[i].minute, V.b[i].at,
-                       V.b[i].frames, (V.b[i].bytes + 1023) / 1024, V.b[i].arrive, V.b[i].phone);
+        at += snprintf(b + at, sizeof b - at, "%s%lld/%lld/%u/%u/%u/%u", i ? "," : "", S.b[i].minute, S.b[i].at,
+                       S.b[i].frames, (S.b[i].bytes + 1023) / 1024, S.b[i].arrive, S.b[i].phone);
     if (at >= (int)sizeof b - 1) return;
     b[at++] = '\n';
     int fd = open(DIR "/video.tmp", O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0600);
@@ -280,12 +299,17 @@ EXPORT int gst_media_video_player_appsrc_push_buffer(void *p, int hi, const uint
     if (d && n) arrival(d, n, (long long)(((uint64_t)ts_hi << 32) | ts_lo));
     errno = e;
     int r = n_push(p, hi, d, n, ts_lo, ts_hi);
-    if (d && n) { /* after the stock push: its failure, and the state at the first frame of a second */
+    if (d && n) { /* after the stock push: its failure, and the state at the first frame of a second (unless a
+                   * play or deinit is publishing just now: then the next frame does) */
         e = errno;
+        int mine = !pthread_mutex_trylock(&p_mx);
         pthread_mutex_lock(&v_mx);
         V.fails += r != 0;
-        if (V.sec != V.pub_sec) publish_locked();
+        int due = mine && V.sec != V.pub_sec;
+        if (due) snap_locked();
         pthread_mutex_unlock(&v_mx);
+        if (due) write_snap();
+        if (mine) pthread_mutex_unlock(&p_mx);
         errno = e;
     }
     return r;
@@ -295,12 +319,15 @@ EXPORT int gst_media_video_player_play(void *p, int hi, int a, int b)
 {
     if (!n_play) return 1;
     int e = errno;
+    pthread_mutex_lock(&p_mx);
     pthread_mutex_lock(&v_mx);
     if (V.ended || !V.sid) begin_locked();
     V.starts++;
     V.in.prev = V.out.prev = 0; /* a pause and resume is not a stall */
-    publish_locked();
+    snap_locked();
     pthread_mutex_unlock(&v_mx);
+    write_snap();
+    pthread_mutex_unlock(&p_mx);
     errno = e;
     return n_play(p, hi, a, b);
 }
@@ -309,17 +336,22 @@ EXPORT int gst_media_video_player_deinit(void *p, int hi, int a, int b)
 {
     if (!n_deinit) return 1;
     int e = errno;
+    pthread_mutex_lock(&p_mx);
     pthread_mutex_lock(&v_mx);
-    if (V.sid && !V.ended) {
+    int due = V.sid && !V.ended;
+    if (due) {
         V.ended = 1;
-        publish_locked();
+        snap_locked(); /* this record, before a next frame can start the next one */
     }
     pthread_mutex_unlock(&v_mx);
+    if (due) write_snap();
+    pthread_mutex_unlock(&p_mx);
     errno = e;
     return n_deinit(p, hi, a, b);
 }
 
-/* The display sink's pad: a decoded frame reaches mfw_v4lsink (sync=FALSE: shown on arrival). */
+/* The display sink's pad: a decoded frame reaches mfw_v4lsink (sync=FALSE: shown on arrival). Counts only: the
+ * arrival side, play and deinit publish them (the display drains within a frame or two after the last arrival). */
 static int shown(void *pad, void *buf, void *user)
 {
     (void)pad, (void)buf, (void)user;
@@ -332,7 +364,6 @@ static int shown(void *pad, void *buf, void *user)
         V.out.frames++;
         gap_locked(&V.out, now);
         V.out.prev = now;
-        if (V.sec != V.pub_sec) publish_locked();
     }
     pthread_mutex_unlock(&v_mx);
     errno = e;

@@ -1349,6 +1349,11 @@ def log_files_test(exe, tmp):
               not os.path.exists(log + '.slip.000002'), 'logs: a segment cut off after its .gz was renamed is done again')
         check(os.path.exists(log + '.ds.000001.gz') and gzip.decompress(open(log + '.ds.000001.gz', 'rb').read()) == b'1 old ds\n',
               'logs: the old .ds.1 became segment 000001 (gzipped)')
+        # The oldest segment goes once the gzipped ones pass the budget; with these sizes (about
+        # 400 bytes a segment against 2500) that is the seventh segment's gzip, and how soon the
+        # daemon gets there depends on the machine: wait for the deletion, not for a fixed pause
+        # (under nice 10 this check came too early in two runs of three).
+        wait(lambda: int((segs('meters.txt') or ['x.x.1'])[0].split('.')[2]) > 1, 30)
         ms = segs('meters.txt')
         nums = [int(n.split('.')[2]) for n in ms]
         text = ''.join(open(os.path.join(d0, n), 'rb').read().decode() if not n.endswith('.gz') else

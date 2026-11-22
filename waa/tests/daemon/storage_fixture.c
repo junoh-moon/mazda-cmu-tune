@@ -328,6 +328,18 @@ int main(int argc, char **argv)
         }
         return 0;
     }
+    if (!strcmp(argv[1], "priority")) {
+        /* At one instant: a minute's detail rows more than the credit holds, then the event rows of a
+           session end (a gap, the stream row); then a quiet minute and one more row. */
+        for (int i = 0; i < 60; i++)
+            note_detail("task transport=wireless n=10 ticks=aap_service:180/106,jciAAPA:73/107,row:%d", i);
+        note("video_gap sid=1 at=999998500 ms=1734 step=33 size=48213 before=27/1176 after=25/1390 key=1 "
+             "quiet=15000 kbps=5933/120/4200 rxq=0/0/2900");
+        note("stream mode=stock xml=derived media=pcm aac_frames=0 aac_err=0 aac_starts=0 playing=0 next=stock");
+        now += 60000;
+        note("finish reason=disconnected");
+        return 0;
+    }
     if (!strcmp(argv[1], "burst-keep")) { /* the credit spent at one instant, then a look */
         for (int i = 0; i < 200; i++)
             note("rfcomm source=signal device=7 status=0 redial_interval_ms=%d", i);

@@ -142,7 +142,7 @@ static long long wlan_counter(const char *name)
 
 static void network_sample(const char *transport)
 {
-    note("wlan transport=%s rx_bytes=%lld rx_packets=%lld rx_drops=%lld "
+    note_detail("wlan transport=%s rx_bytes=%lld rx_packets=%lld rx_drops=%lld "
          "tx_bytes=%lld tx_packets=%lld tx_drops=%lld", transport,
          wlan_counter("rx_bytes"), wlan_counter("rx_packets"), wlan_counter("rx_dropped"),
          wlan_counter("tx_bytes"), wlan_counter("tx_packets"), wlan_counter("tx_dropped"));
@@ -177,7 +177,7 @@ static void network_sample(const char *transport)
         }
         fclose(fp);
     }
-    note("tcp transport=%s in_segs=%lld out_segs=%lld retrans_segs=%lld", transport, in, out, retrans);
+    note_detail("tcp transport=%s in_segs=%lld out_segs=%lld retrans_segs=%lld", transport, in, out, retrans);
 }
 
 /* The interrupts that answer the session's questions (radio, decoder, flash, USB). At the start each
@@ -232,7 +232,7 @@ static void irq_sample(const char *transport, struct snapshot *snap, const struc
             if (base->irq[j].irq == irq && base->irq[j].count <= count)
                 old = &base->irq[j];
         if (!old)
-            note("irq transport=%s irq=%u count=%llu name=%s", transport, irq, count, p);
+            note_detail("irq transport=%s irq=%u count=%llu name=%s", transport, irq, count, p);
         else if (count > old->count && at < (int)sizeof row - 24) {
             at += snprintf(row + at, sizeof row - at, "%s%u:%llu", any ? "," : "", irq, count - old->count);
             any = 1;
@@ -240,7 +240,7 @@ static void irq_sample(const char *transport, struct snapshot *snap, const struc
     }
     fclose(fp);
     if (base)
-        note("%s%s", row, any ? "" : "-");
+        note_detail("%s%s", row, any ? "" : "-");
 }
 
 /* The VM and sm.conf show this launcher owns the BLM. Children inherit its
@@ -308,7 +308,7 @@ static void memory_row(const char *transport, const char *label, struct snapshot
             snap->shown[k].rss = t->rss;
     }
     if (any)
-        note("%s", row);
+        note_detail("%s", row);
 }
 
 static void task_sample(struct snapshot *snap)
@@ -1020,7 +1020,7 @@ static void cpu_row(const char *transport, const struct snapshot *now, const str
         }
     }
     if (any)
-        note("%s", row);
+        note_detail("%s", row);
 }
 
 /* The sampled tasks' CPU ticks since the previous sample, one row: n= tasks present in both samples,
@@ -1061,7 +1061,7 @@ static void task_row(const char *transport, const struct snapshot *now, const st
         at += snprintf(row + at, sizeof row - at, "%s%s:%llu/%llu", i ? "," : "", d[i].comm, d[i].user, d[i].system);
     if (i < busy)
         snprintf(row + at, sizeof row - at, ",+%u", busy - i);
-    note("%s%s", row, busy ? "" : "-");
+    note_detail("%s%s", row, busy ? "" : "-");
 }
 
 void resource_sample(const char *transport, enum sample_point point)

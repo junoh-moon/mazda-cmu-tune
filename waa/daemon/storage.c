@@ -43,16 +43,22 @@ int read_text(const char *path, char *buf, size_t cap)
 /* 56 B/s (48 before the wireless link rows, about 280 B a minute). One
    segment alone, what is left just after a rotation, holds 10.4 h at the
    limit (the owner requires 10 h at all times; 1.25 MiB held 6.5 h); both
-   20.8 h, a car session's ~2.7 KB a minute 12.9 h to 25.9 h. */
+   20.8 h, a car session's ~1.3 KB a minute 26 h to 53 h (the 2.7 KB of the
+   rows before 2026-11-23: 12.9 h to 25.9 h). */
 enum { LOG_SEGMENT = 2048 * 1024, BURST_BYTES = 6144, BYTES_PER_SEC = 56 };
+/* The credit the bulk rows (note_detail: the per-minute cpu, task, memory,
+   irq, wlan and tcp detail) leave to event rows: when the budget runs short
+   the detail goes first, never a gap, stream, session or error row first. */
+enum { EVENT_RESERVE = 2048 };
 
 /* Millibytes preserve fractional credit on closely spaced events. Keep
    decisions in the snapshot even during a diagnostic flood. Recovery emits
    only a few bounded lines from its forked copy. No idle timer or flash I/O. */
-static int admit_row(size_t bytes)
+static int64_t credit = BURST_BYTES * 1000;
+static unsigned dropped, dropped_bulk; /* rows not written since the last written row */
+static int spend(size_t bytes, size_t keep)
 {
-    static int64_t last = -1, credit = BURST_BYTES * 1000;
-    static int limited;
+    static int64_t last = -1;
     int64_t now = wpp_now_ms();
     if (last >= 0) {
         credit += (now - last) * BYTES_PER_SEC;
@@ -60,11 +66,23 @@ static int admit_row(size_t bytes)
             credit = BURST_BYTES * 1000;
     }
     last = now;
-    if (credit >= (int64_t)(bytes + 80) * 1000) {
-        credit -= bytes * 1000;
+    if (credit < (int64_t)(bytes + 80 + keep) * 1000)
+        return 0;
+    credit -= bytes * 1000;
+    return 1;
+}
+static int admit_row(size_t bytes, int bulk)
+{
+    static int limited;
+    if (spend(bytes, bulk ? EVENT_RESERVE : 0)) {
         limited = 0;
         return 1;
     }
+    if (bulk) {
+        dropped_bulk++;
+        return 0;
+    }
+    dropped++;
     if (!limited && credit >= 80000) {
         credit -= 80000;
         limited = 1;
@@ -128,14 +146,25 @@ done:
     close(dir);
 }
 
-static void vnote(int receipt, const char *fmt, va_list ap)
+enum { ROW_EVENT, ROW_RECEIPT, ROW_BULK };
+static void vnote(int kind, const char *fmt, va_list ap)
 {
     char line[384];
     int n = snprintf(line, sizeof line, "%lld ", (long long)wpp_now_ms());
     vsnprintf(line + n, sizeof line - (size_t)n - 1, fmt, ap);
     strcat(line, "\n");
     remember_decision(line, line + n);
-    int admit = receipt ? 1 : admit_row(strlen(line));
+    int admit = kind == ROW_RECEIPT ? 1 : admit_row(strlen(line), kind == ROW_BULK);
+    /* The rows dropped since the last written one, counted before the next written row (bulk: the
+       detail rows the event reserve kept out, which leave no marker of their own). */
+    if (admit > 0 && (dropped || dropped_bulk)) {
+        char count[96];
+        snprintf(count, sizeof count, "%.*slog_rate_limited dropped=%u bulk=%u\n", n, line, dropped, dropped_bulk);
+        if (kind == ROW_RECEIPT || spend(strlen(count), 0)) {
+            append_log(count);
+            dropped = dropped_bulk = 0;
+        }
+    }
     if (admit < 0)
         snprintf(line + n, sizeof line - n, "log_rate_limited detail=volatile.snap\n");
     if (admit)
@@ -146,7 +175,16 @@ void note(const char *fmt, ...)
 {
     va_list ap;
     va_start(ap, fmt);
-    vnote(0, fmt, ap);
+    vnote(ROW_EVENT, fmt, ap);
+    va_end(ap);
+}
+
+/* A per-minute detail row: written only while the event reserve stays free. */
+void note_detail(const char *fmt, ...)
+{
+    va_list ap;
+    va_start(ap, fmt);
+    vnote(ROW_BULK, fmt, ap);
     va_end(ap);
 }
 
@@ -157,7 +195,7 @@ void note_receipt(const char *fmt, ...)
 {
     va_list ap;
     va_start(ap, fmt);
-    vnote(1, fmt, ap);
+    vnote(ROW_RECEIPT, fmt, ap);
     va_end(ap);
 }
 

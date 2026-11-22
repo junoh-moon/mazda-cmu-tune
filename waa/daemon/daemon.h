@@ -29,6 +29,7 @@ struct receiver {
 const char *setting(const char *name, const char *fallback);
 void note(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 void note_receipt(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+void note_detail(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 int read_text(const char *path, char *buf, size_t cap);
 void reclaim_exported_log(void);
 int storage_open(struct record *r);

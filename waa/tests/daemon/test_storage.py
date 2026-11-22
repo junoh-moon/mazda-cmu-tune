@@ -496,6 +496,19 @@ class Storage(unittest.TestCase):
         self.assertEqual(text.count(" oem_keep "), 1, text[-400:])
         self.assertIn(" oem_keep why=first-failure kept=log_0001.tar.gz:32000 skipped=none", text)
 
+    def test_detail_rows_yield_to_event_rows(self):
+        """When the credit runs short the per-minute detail rows go first: they stop while 2 KiB of
+        credit remain for event rows (a video gap, the stream row, the session's end), and the next
+        written row is preceded by the count of what was left out."""
+        self.run_fixture("priority")
+        rows = [r.split(" ", 1)[1] for r in (self.root / "daemon.log").read_text().splitlines()]
+        details = [r for r in rows if r.startswith("task ")]
+        self.assertTrue(30 <= len(details) < 60, len(details))
+        self.assertTrue(rows[len(details)].startswith(f"log_rate_limited dropped=0 bulk={60 - len(details)}"), rows)
+        self.assertTrue(rows[len(details) + 1].startswith("video_gap sid=1 at=999998500 "), rows)
+        self.assertTrue(rows[len(details) + 2].startswith("stream mode=stock "), rows)
+        self.assertEqual(rows[len(details) + 3:], ["finish reason=disconnected"])
+
     def test_oem_filter_keeps_d2_lines(self):
         # adv3 D2 (claude-b F2): the shapes of adv3/claude-b/work/filter/lines.log.
         keep = [

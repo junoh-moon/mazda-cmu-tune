@@ -55,6 +55,7 @@ ask_two() {   # left returns 0 (safe), right returns 1
     ST_KEEP=no; ! no_screen "$1" || return 0
     dismiss; answer=0; shown=$(uptime_s)
     "$DIALOG" --confirm --title="$TITLE" --text="$1" --ok-label="$2" --cancel-label="$3" >/dev/null 2>&1 || answer=$?
+    screen_row "$1" "$2" "$3"
     screen_ok
     return "$answer"
 }
@@ -63,8 +64,16 @@ ask_three() { # 0 / 1 / 2 left to right; only navigates or leads to a two-button
     dismiss; answer=0; shown=$(uptime_s)
     "$DIALOG" --3-button-dialog --title="$TITLE" --text="$1" --ok-label="$2" --cancel-label="$3" \
         --button3-label="$4" >/dev/null 2>&1 || answer=$?
+    screen_row "$1" "$2" "$3" "$4"
     screen_ok
     return "$answer"
+}
+# One touch-log row per dialog (the presses were inferred from times before): its first text line,
+# the uptime it was shown and answered, the button pressed (none(<code>) without a usable answer).
+screen_row() {
+    sr_l=${1%%\\n*}; sr_b="none($answer)"
+    case "$answer" in 0) sr_b=$2;; 1) sr_b=${3:-$sr_b};; 2) sr_b=${4:-$sr_b};; esac
+    log_line "screen: $sr_l | shown=$shown answered=$(uptime_s) button=$sr_b"
 }
 note() { ask_two "$1" CLOSE OK || :; }   # either button just closes
 
@@ -85,13 +94,13 @@ screen_ok() {
 }
 
 run_menu() {  # no argument: the menu's status page; else those menu choices, without status pages
-    menu_rc=0
+    menu_rc=0; t0=$(uptime_s)
     if [ "$#" = 0 ]; then   # the status page only
         printf '0\n' | sh "$HERE/menu" > "$OUT" 2>&1 || menu_rc=$?
     else   # the choices only, no status pages; a choice can change what the status page says
         ST_KEEP=no; sh "$HERE/menu" "$@" < /dev/null > "$OUT" 2>&1 || menu_rc=$?
     fi
-    log_block "menu $* exit=$menu_rc" "$OUT"
+    log_block "menu $* exit=$menu_rc uptime=$t0-$(uptime_s)" "$OUT"
     # the root filesystem stayed writable: harmless when a restart follows (it comes back
     # read-only), reported at the end otherwise
     note_ro
@@ -136,10 +145,10 @@ usb_older() {
     ver_lt "$u" "$c"
 }
 run_trial() {
-    trial_rc=0
+    trial_rc=0; t0=$(uptime_s)
     printf '%s\n' "$@" | sh "$USB/trial" > "$OUT" 2>&1 || trial_rc=$?
     note_ro
-    log_block "mx5dr trial $* exit=$trial_rc" "$OUT"
+    log_block "mx5dr trial $* exit=$trial_rc uptime=$t0-$(uptime_s)" "$OUT"
     return "$trial_rc"
 }
 # sh rebaseline.sh [--check]: reg_rc and reg_res (its last stdout line without "result=")
@@ -226,7 +235,9 @@ state() {
 }
 field() { echo "$1" | awk '{print $1}'; }
 
-uptime_s() { cut -d' ' -f1 "$ROOT/proc/uptime" | cut -d. -f1; }
+# whole seconds since power-on, without a process (read of a /proc file can fail with the value
+# read on the CMU: the value counts, the status does not)
+uptime_s() { u_s=; { read -r u_s u_x < "$ROOT/proc/uptime"; } 2>/dev/null; u_s=${u_s%%.*}; echo "${u_s:-0}"; }
 
 do_restart() {
     ensure_registered
@@ -1014,6 +1025,7 @@ WAA_XML=/data_persist/mx5-aa-dr/waa/BdsConfiguration.xml
 WAA_DAEMON=/data_persist/mx5-aa-dr/waa/waa-daemon
 WAA_CTX=no      # this session showed a wireless screen: REMOVE and SAVE LOGS keep the car parked
 WAA_LATCH=no    # a request whose outcome is still unresolved: unsure, with TURN OFF until it is off
+W_ROW_LAST=     # the last daemon row logged: a reading logs only the rows after it
 waa_on_stick() { [ -d "$USB/waa" ] && [ -f "$USB/waa_arm.sh" ]; }
 there() { [ -e "$1" ] || [ -L "$1" ]; }
 # wireless is on (the owner's setting, guard/waa-on; waa-arm of an older guard) or this
@@ -1155,7 +1167,7 @@ waa_read() {
     # once it was connected again (daemon rows of boot 1fd3515b, cmu-20261122-slhx).
     W_PHONE=waiting; : > "$OUT.rows"
     if [ "$W_DBOOT" = "$W_B1" ] && [ -n "$W_B1" ]; then
-        W_PHONE=$(cat "$WAA_DIR/daemon.log.1" "$WAA_DIR/daemon.log" 2>/dev/null | awk -v me="boot=$W_B1" -v out="$OUT.rows" '
+        W_PHONE=$(cat "$WAA_DIR/daemon.log.1" "$WAA_DIR/daemon.log" 2>/dev/null | W_ROW_LAST=$W_ROW_LAST awk -v me="boot=$W_B1" -v out="$OUT.rows" '
             function keep(c, w,   s) { q++; s = (cnt[c]++) % w; if ((c, s) in seq) delete txt[seq[c, s]]; seq[c, s] = q; txt[q] = $0 }
             $2 == "startup" {mine = ($3 == me); if (mine) seen = 1}
             !mine {next}
@@ -1169,13 +1181,17 @@ waa_read() {
             $2 == "startup" {keep("s", 2); next}
             $2 ~ /^(admission_wait|offers_|no_dial|finish|rfcomm|activation_|projection_activated|tcp_accepted|credential|memory_block|bds_config_missing|listen_|lapse|arm_pending|shim|exit|hmi_|wpp=|first_frame|redial_hold_timeout|bca_refused|bca_query_failed|bt_fail|state_write|incident_|recover|disable_marker|log_rotated)/ {keep("o", 24)}
             END {
-                if (!seen) print "wireless: daemon.log no rows of this start" > out
+                nr = 0; if (!seen) row[++nr] = "wireless: daemon.log no rows of this start"
                 n = 0
                 for (c = 0; c < 4; c++) { k = substr("abos", c + 1, 1); w = (k == "a") ? 40 : (k == "b") ? 8 : (k == "o") ? 24 : 2
                     m = cnt[k] < w ? cnt[k] : w
                     for (i = 0; i < m; i++) pick[n++] = seq[k, i] }
                 for (i = 0; i < n; i++) for (j = i + 1; j < n; j++) if (pick[j] < pick[i]) { t = pick[i]; pick[i] = pick[j]; pick[j] = t }
-                for (i = 0; i < n; i++) print "wireless: daemon.log " substr(txt[pick[i]], 1, 300) > out
+                for (i = 0; i < n; i++) row[++nr] = "wireless: daemon.log " substr(txt[pick[i]], 1, 300)
+                # only the rows after the last one logged by an earlier reading (all when it is gone)
+                from = 1; for (i = 1; i <= nr; i++) if (row[i] == ENVIRON["W_ROW_LAST"]) from = i + 1
+                for (i = from; i <= nr; i++) print row[i] > out
+                if (nr) print row[nr] > (out ".last")
                 print ((!ever && nd && hf == "3") ? "no_dial" : (!ever && nd && hf != "") ? "no_bt" : "waiting")
             }' 2>/dev/null) || W_PHONE=waiting
         case "$W_PHONE" in no_dial|no_bt|waiting) ;; *) W_PHONE=waiting;; esac
@@ -1283,7 +1299,9 @@ waa_read() {
         esac
     fi
     log_line "wireless: boot=$(echo "$W_B1" | cut -c1-8) fw=$W_FW prep=$W_PREP product=$W_PRODUCT guard=$W_G verify=$W_VERIFY persist=$W_PERSIST probation=$W_PROB arm=$W_ARM prev=$(waa_field previous) recent=$(waa_field recent) inputs=$W_INPUTS state=$W_STATE this=$W_THIS imu=$W_IMU lock=$W_LOCK daemon=${W_DREC:-none} ${W_DAP:-failures=none} ap=$W_AP dial=${W_DIAL:-none} alive=$W_DAEMON exit=$W_EXIT startup=${W_START:-none} once=$W_ONCE receipt=$W_RECEIPT up=$W_UP stick=$(waa_on_stick && echo wireless || echo base) owner=$W_OWNER -> $WS $WT $WN ${WR:-}"
-    [ ! -s "$OUT.rows" ] || cat "$OUT.rows" >> "$LOG" 2>/dev/null; rm -f "$OUT.rows"
+    [ ! -s "$OUT.rows" ] || cat "$OUT.rows" >> "$LOG" 2>/dev/null
+    [ ! -f "$OUT.rows.last" ] || { IFS= read -r W_ROW_LAST < "$OUT.rows.last"; } 2>/dev/null
+    rm -f "$OUT.rows" "$OUT.rows.last"
     [ ! -f "$WAA_DIR/launch.log" ] || log_line "wireless: launch.log $(tail -n 1 "$WAA_DIR/launch.log" 2>/dev/null | cut -c1-160)"
     [ ! -f "$WG/waa-launch-refusal" ] || log_line "wireless: refusal $(head -n 1 "$WG/waa-launch-refusal" 2>/dev/null | cut -c1-160)"
     [ ! -f "$ROOT/tmp/waa/state" ] || log_line "wireless: receiver $(head -n 3 "$ROOT/tmp/waa/state" 2>/dev/null | tr '\n' ' ' | cut -c1-400)"
@@ -1302,6 +1320,7 @@ waa_ask() {
         "$DIALOG" --confirm --title="$TITLE" --text="$1" --ok-label="$2" --cancel-label="$3" >/dev/null 2>&1 || answer=$?
         case "$answer" in 0|1) ;; *) answer=9;; esac
     fi
+    screen_row "$1" "$2" "$3" "${4:-}"
     [ "$answer" = 9 ] && log_line "wireless: dialog gave no usable answer" || screen_ok
 }
 # One run of the wrapper; W_RES = armed already canceled needs_install off unknown. Accepted: exactly one
@@ -1663,6 +1682,10 @@ cannot() {
 }
 
 log_line "touch: started $(date 2>/dev/null) uptime=$(uptime_s)"
+# the environment the stock scanner starts us in (names only; a few values), for starting these
+# screens from a daemon of our own later
+{ read -r t_pc < "/proc/$PPID/comm"; } 2>/dev/null
+log_line "touch: env names=$(env | awk -F= '/^[A-Za-z_][A-Za-z0-9_]*=/ {printf "%s%s", s, $1; s = " "}') XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR-unset} WAYLAND_DISPLAY=${WAYLAND_DISPLAY-unset} HOME=${HOME-unset} PATH=${PATH-unset} cwd=$(pwd) parent=${t_pc:-?}"
 START_SUM=$(sm_sum)
 ROOT_RW_AT_START=no; root_is_rw && ROOT_RW_AT_START=yes
 if [ "$NO_DIALOG" = 1 ]; then no_dialog_restore

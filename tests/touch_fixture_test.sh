@@ -240,8 +240,14 @@ STOCK_SM=$ROOTFS/jci/sm; CAR_SUM=$(m5 "$CAR_SM/sm.conf")
 touch_run 0 0
 check 'screen A: one row per part with what INSTALL does' 'grep -qE "CMU TUNE +not installed > [0-9.]+ +ADD" "$DLOG" && grep -qE "AA DR +1\.0\.4 +OK" "$DLOG" && grep -qE "AA TOUCH +installed +OK" "$DLOG" && grep -qE "DRIVE TOUCH +not set +ADD" "$DLOG" && grep -q "INSTALL: marked items" "$DLOG"'
 check 'screen A: MORE, CLOSE changes nothing' 'sm_is "$CAR_SUM" && ! prof_on && [ ! -f "$F/tt.calls" ] && ! restarted && left'
+# every dialog is one touch-log row: its first text line, uptime shown and answered, the button
+checkv 'touch log: one row per screen with the button pressed' '[ "$(grep -c "^screen: " "$LOG_U")" = 2 ] && grep -q "^screen: CMU TUNE .* | shown=123 answered=123 button=MORE$" "$LOG_U" && grep -q "^screen: More | shown=123 answered=123 button=CLOSE$" "$LOG_U"' 'grep "^screen" "$LOG_U"'
+# step times on the menu's blocks; once per start, the environment the dialog runs in
+checkv 'touch log: menu blocks carry their uptime span' 'grep -q "^== menu  exit=0 uptime=123-123$" "$LOG_U"' 'grep "^== menu" "$LOG_U"'
+checkv 'touch log: one row with the environment (names only, a few values)' '[ "$(grep -c "^touch: env names=" "$LOG_U")" = 1 ] && grep -q "^touch: env names=.*CMUTUNE_ROOT.* XDG_RUNTIME_DIR=[^ ]* WAYLAND_DISPLAY=[^ ]* HOME=[^ ]* PATH=[^ ]* cwd=/[^ ]* parent=[^ ]" "$LOG_U" && ! grep -q "^touch: env.*CMUTUNE_ROOT=" "$LOG_U"' 'grep "^touch:" "$LOG_U"'
 touch_run
 check 'dialog closed: nothing changed' 'sm_is "$CAR_SUM" && grep -q NO_ANSWER "$DLOG"'
+check 'touch log: a dialog without an answer says so' 'grep -q "^screen: CMU TUNE .* button=none(9)$" "$LOG_U"'
 # the first screen reads the car once: one status run of the menu (each took 2-7 s at boot on the
 # car, five of them took the first screen from about 34 s to about 83 s after power-on: touch log of
 # upload cmu-20261122-slhx, boots 67 and 68)
@@ -913,8 +919,9 @@ git -C "$REPO" show "$REF:car/touch.sh" > "$F/touch.ref" 2>/dev/null || : > "$F/
 cp "$U/cmutune/touch.sh" "$F/touch.new"
 # (a status page: from the dashed line to "choice: "; a menu choice's own lines follow that prompt
 # in the old flow, and stand alone in the new one)
-no_status() { awk '/^== menu  exit=/ {next} $0 == "----------------------------------------" {skip = 1; next}
-    skip && /^choice: / {skip = 0; sub(/^choice: /, ""); if ($0 == "") next} !skip'; }
+# (also without the rows that came later: the screen rows, the environment row, step times)
+no_status() { awk '/^== menu  exit=/ || /^screen: / || /^touch: env / {next} $0 == "----------------------------------------" {skip = 1; next}
+    skip && /^choice: / {skip = 0; sub(/^choice: /, ""); if ($0 == "") next} /^== / {sub(/ uptime=[0-9]*-[0-9]*$/, "")} !skip'; }
 ab_run() {   # $1 = touch.sh to use, the rest = answers; prints dialogs and log (start line dropped)
     t=$1; shift; cp "$t" "$U/cmutune/touch.sh"; rm -rf "$U"/logs-* "$U"/mx5dr-logs-* "$U"/cmutune-logs; reset
     touch_run "$@"; cat "$DLOG"; grep -v '^touch: started' "$LOG_U" | no_status
@@ -944,6 +951,7 @@ touch_run 1 0
 check 'first screen: the usual rows and WIRELESS AA off OFF (turned off by the owner), MORE | WIRELESS AA | SAVE LOGS' 'screen 1 | grep -q "^--3-button-dialog|CMU TUNE .*WIRELESS AA  off  *OFF *$" && ! screen 1 | grep -q "Everything is up to date" && grep -q "^--3-button-dialog|MORE|WIRELESS AA|SAVE LOGS|1$" "$F/dpress"'
 check 'off: BACK | REFRESH | TURN ON with the owner text' 'screen 2 | grep -q "Wireless Android Auto is off. Turn it on to use it from the next start on." && grep -q "^--3-button-dialog|BACK|REFRESH|TURN ON|0$" "$F/dpress"'
 check 'off: BACK returns to the first screen, nothing turned on' 'screen 3 | grep -q "WIRELESS AA  off  *OFF" && [ ! -f "$F/waa.calls" ]'
+check 'off: the wireless screen and its press are in the touch log' 'wlog "^screen: Wireless Android Auto is off. | shown=[0-9]* answered=[0-9]* button=BACK$" && wlog "^screen: CMU TUNE .* button=WIRELESS AA$"'
 check 'off: one log line with the fields' 'wlog "^wireless: boot=01234567 fw=ok prep=yes:ok product=ok guard=ok verify=ok persist=enabled probation=no arm=absent .* owner=off -> ready normal normal"'
 # whether the daemon is alive (a readlink per process) is asked only with the lifetime lock held
 check 'off, no lock: the processes are not searched for the daemon' 'wlog " lock=absent .* alive=- "'
@@ -1150,8 +1158,8 @@ waa_rows() {   # $1 = the boot of the second startup row
 }
 cp "$WD/daemon.log" "$WD/daemon.log.keep"; waa_rows "$BOOT" > "$WD/daemon.log"
 hold_lock; touch_run 1 0; drop_lock
-# (each reading of the car writes them: the first screen's and the status screen's)
-check 'daemon rows of this start: both tries reason rows and every Wi-Fi row, the dial, the last 8 bca rows, not an earlier start (T3, round 9 C)' 'n=$(grep -c "^wireless: boot=" "$LOG_U"); wlog "readiness failed: .* TRY1$" && wlog "readiness failed: .* TRY2$" && wlog "daemon.log .* ap_retry remaining=0" && [ "$(grep -c "daemon.log .* ap kernel" "$LOG_U")" = $((10 * n)) ] && [ "$(grep -c "daemon.log .* ROW[0-9]*$" "$LOG_U")" = $((8 * n)) ] && wlog "ROW19$" && wlog "ROW12$" && ! wlog "ROW11$" && wlog "daemon.log .* rfcomm source=signal" && wlog "daemon.log .* offers_stopped reason=ap-retry-exhausted" && ! wlog "OLD-START" && ! wlog "oem_keep" && ! grep -q "daemon.log .*\(psk\|passphrase\|pin=\)" "$LOG_U"'
+# (the first screen's and the status screen's readings: each row once, the second adds nothing)
+check 'daemon rows of this start: both tries reason rows and every Wi-Fi row, the dial, the last 8 bca rows, not an earlier start (T3, round 9 C)' '[ "$(grep -c "^wireless: boot=" "$LOG_U")" -ge 2 ] && wlog "readiness failed: .* TRY1$" && wlog "readiness failed: .* TRY2$" && wlog "daemon.log .* ap_retry remaining=0" && [ "$(grep -c "daemon.log .* ap kernel" "$LOG_U")" = 10 ] && [ "$(grep -c "daemon.log .* ROW[0-9]*$" "$LOG_U")" = 8 ] && wlog "ROW19$" && wlog "ROW12$" && ! wlog "ROW11$" && wlog "daemon.log .* rfcomm source=signal" && wlog "daemon.log .* offers_stopped reason=ap-retry-exhausted" && ! wlog "OLD-START" && ! wlog "oem_keep" && ! grep -q "daemon.log .*\(psk\|passphrase\|pin=\)" "$LOG_U"'
 # round 9 C (codex-b replay of the owner's b0064 log): the stop helper's reconcile run writes a
 # second startup of the same boot; the rows before it stay. The start split over the rotated
 # segment (daemon.log.1) and the active one; a failed handover followed by 20 bca rows.
@@ -1348,6 +1356,14 @@ wreset; waa_stick; prepared; HPID=; this_start; daemon_up 0
   i=0; while [ "$i" -lt 30 ]; do echo "248$i lapse reason=arm-timeout attempts=1 pre=0"; i=$((i+1)); done; } > "$WD/daemon.log"
 touch_run 1 0; [ -z "$HPID" ] || drop_lock
 check 'daemon rows: 30 other rows leave this start startup row on the stick (round 10)' 'wlog "daemon.log 24701 startup boot=$BOOT failures=2" && wlog "daemon.log 24829 lapse reason=arm-timeout" && ! wlog "daemon.log 2480 lapse"'
+# each daemon row reaches the stick once: a reading logs only the rows newer than the last logged
+# (the upload cmu-20261122-slhx held 262 such lines, 56 of them distinct); a row written while a
+# screen is open comes with the next reading
+wreset; waa_stick; prepared; HPID=; this_start; daemon_up 0
+{ echo "24701 startup boot=$BOOT failures=0 stopped=0 signal_seen=0 build=x"; echo "24702 lapse reason=arm-timeout attempts=1 pre=0"; } > "$WD/daemon.log"
+echo "echo '24703 lapse reason=arm-timeout attempts=2 pre=0' >> '$WD/daemon.log'" > "$F/dialog.hook"
+touch_run 1 1 1 0; [ -z "$HPID" ] || drop_lock
+checkv 'daemon rows: four readings, each row logged once, the new row once after it came' '[ "$(grep -c "^wireless: boot=" "$LOG_U")" -ge 4 ] && [ "$(grep -c "daemon.log 24701 startup" "$LOG_U")" = 1 ] && [ "$(grep -c "daemon.log 24702 lapse" "$LOG_U")" = 1 ] && [ "$(grep -c "daemon.log 24703 lapse" "$LOG_U")" = 1 ]' 'grep -e "daemon.log" -e "^wireless: boot" "$LOG_U"'
 
 # round 5 S7 (opus-a L5): an owner pressing REFRESH through "wait 2 minutes" stays on the screen
 wreset; waa_stick; prepared; this_start; echo "123.45 100.00" > "$F/proc/uptime"; touch_run 1 1 1 1 1 1 1 1 1 1 1 1 0

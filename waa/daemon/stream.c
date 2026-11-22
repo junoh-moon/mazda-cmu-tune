@@ -20,8 +20,8 @@
  * Row: stream mode=<aac|stock|-> xml=<derived|stock|-> media=<aac|pcm|none> aac_frames=<n> aac_err=<n>
  *      aac_starts=<n> playing=<0|1> next=<aac|stock|-> why=<reason|-> misses=<n>
  *      aac_bytes=<n> pcm_bytes=<n> audio_ms=<n> gap200=<n> gap1000=<n> gap_max=<ms> gap_at=<ms|->
- *      push_wait=<n> wait_run=<n>
- * The last nine are evidence for the owner (waa/daemon/README.md "Stream mode"), never a fallback. */
+ *      push_wait=<n> wait_run=<n> defaulted=<n> config_len=<n> first_len=<n> first_bytes=<hex|->
+ * The last thirteen are evidence for the owner (waa/daemon/README.md "Stream mode"), never a fallback. */
 #define _GNU_SOURCE
 #include "daemon.h"
 #include "stream.h"
@@ -35,7 +35,7 @@
 
 static const char *const keys[] = {"pid", "starts", "wrapped", "errors", "push_fail", "oversize", "no_config",
                                    "bad_config", "pcm_media_players", "pcm_media_pushes", "aac_bytes",
-                                   "pcm_bytes", "audio_ms", "gap200", "gap1000", "adts", "push_wait"};
+                                   "pcm_bytes", "audio_ms", "gap200", "gap1000", "adts", "push_wait", "defaulted"};
 enum { NKEYS = sizeof keys / sizeof *keys };
 static long long base[NKEYS];   /* the adapter's counters at the end of the previous session */
 static long long base_start; /* start_ms already judged */
@@ -188,7 +188,8 @@ void stream_session_end(int accepted, int connected)
     if (v[0] != base[0]) memset(base, 0, sizeof base); /* aap_service restarted: its counts restarted */
     long long *d[] = {0, &in.starts, &in.wrapped, &in.errors, &in.push_fail, &in.oversize, &in.no_config,
                       &in.bad_config, &in.pcm_media_players, &in.pcm_media_pushes, &in.aac_bytes,
-                      &in.pcm_bytes, &in.audio_ms, &in.gap200, &in.gap1000, &in.adts, &in.push_wait};
+                      &in.pcm_bytes, &in.audio_ms, &in.gap200, &in.gap1000, &in.adts, &in.push_wait,
+                      &in.defaulted};
     for (unsigned i = 1; i < NKEYS; i++) *d[i] = v[i] - base[i] > 0 ? v[i] - base[i] : 0;
     if (in.start_ms <= base_start) in.start_ms = 0, in.starts = 0; /* that start was judged already */
     in.playing = in.start_ms && in.playing_ms >= in.start_ms; /* PLAYING after this AAC start */
@@ -203,13 +204,22 @@ void stream_session_end(int accepted, int connected)
     if (in.start_ms) base_start = in.start_ms;
     int changed = have && (strcmp(out.next, in.file_mode) || out.misses != in.misses);
     int wrote = changed && !write_mode(out.next, out.misses, out.why);
+    /* the latest Start's first buffer and the last configuration's size: only for a Start of this session */
+    char first[8] = "-", aac[640], path2[256];
+    long long config_len = 0, first_len = 0;
+    snprintf(path2, sizeof path2, "%s/state", setting("WAA_AAC_DIR", "/tmp/waa-aac"));
+    if (in.start_ms && read_text(path2, aac, sizeof aac) > 0) {
+        field(aac, "config_len", &config_len);
+        field(aac, "first_len", &first_len);
+        if (first_len) word(aac, "first_bytes", first, sizeof first);
+    }
     char at[24] = "-";
     if (in.gap_at) snprintf(at, sizeof at, "%lld", in.gap_at);
     note("stream mode=%s xml=%s media=%s aac_frames=%lld aac_err=%lld aac_starts=%lld playing=%d next=%s why=%s "
          "misses=%u aac_bytes=%lld pcm_bytes=%lld audio_ms=%lld gap200=%lld gap1000=%lld gap_max=%lld gap_at=%s "
-         "push_wait=%lld wait_run=%lld%s",
+         "push_wait=%lld wait_run=%lld defaulted=%lld config_len=%lld first_len=%lld first_bytes=%s%s",
          in.mode, in.xml, out.media, in.wrapped, in.errors + in.push_fail + in.oversize + in.no_config + in.bad_config,
          in.starts, (int)in.playing, have ? out.next : "-", out.why, out.misses, in.aac_bytes, in.pcm_bytes,
-         in.audio_ms, in.gap200, in.gap1000, in.gap_max, at, in.push_wait, in.wait_run,
-         changed && !wrote ? " write=failed" : "");
+         in.audio_ms, in.gap200, in.gap1000, in.gap_max, at, in.push_wait, in.wait_run, in.defaulted, config_len,
+         first_len, first, changed && !wrote ? " write=failed" : "");
 }

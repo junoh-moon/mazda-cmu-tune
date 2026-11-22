@@ -16,6 +16,7 @@ extern int gst_media_audio_player_push_buffer(void *p, int hi, const uint8_t *d,
 extern void standin_construct(void *player);
 extern size_t standin_last(void);
 extern void standin_ret(int r);
+extern const uint8_t *standin_head(void);
 
 static uint32_t aac_cfg[5] = {2, 48000, 16, 1, 0xa03}; /* channels rate bits codec(AAC) stream */
 static uint32_t pcm_cfg[5] = {2, 48000, 16, 3, 0xa03}; /* PCM media */
@@ -56,15 +57,18 @@ static size_t push(const uint8_t *d, size_t n)
 /* a replacement player at the same address starts without the old one's configuration */
 static void replacement(void)
 {
+    static const uint8_t asc44[2] = {0x12, 0x10}; /* AAC-LC 44.1 kHz stereo: not the advertised default */
+    const uint8_t *h = standin_head();
     standin_construct(obj);
     gst_media_audio_player_play(obj, 0, 0, 0);
-    push(asc, sizeof asc);
-    CHECK(push(unit, sizeof unit) == sizeof unit + 7, "the first player's unit not wrapped");
+    push(asc44, sizeof asc44);
+    CHECK(push(unit, sizeof unit) == sizeof unit + 7 && h[2] == 0x50, "the first player's unit not wrapped with its configuration");
     gst_media_audio_player_play(obj, 0, 0, 0); /* Stop ... Start of the same object, no new configuration */
     CHECK(push(unit, sizeof unit) == sizeof unit + 7, "the configuration was not kept across Start");
     standin_construct(obj); /* a new player object at the old address */
     gst_media_audio_player_play(obj, 0, 0, 0);
-    CHECK(push(unit, sizeof unit) == sizeof unit, "the replacement player wrapped a unit with the old player's configuration");
+    CHECK(push(unit, sizeof unit) == sizeof unit + 7 && h[2] == 0x4c,
+          "the replacement player's unit: header %02x (0x4c: the advertised default; 0x50: the old player's configuration)", h[2]);
     printf("ok a replacement player at the same address has no configuration; the same object keeps it across Start\n");
 }
 
@@ -115,6 +119,39 @@ static void unpublishable(void)
     printf("ok an unusable state directory: %u publication attempts for 300 pushes, the counts published later\n", tries);
 }
 
+/* what the first buffers after a Start can be (the receiver advertises one AAC type, AAC_LC_48KHZ_2) */
+static void first_buffers(void)
+{
+    static uint8_t big[9000];
+    const uint8_t *h = standin_head();
+    standin_construct(obj); /* a new player: no configuration */
+    gst_media_audio_player_play(obj, 0, 0, 0);
+    /* (a) raw access units from the first buffer: wrapped with the advertised AAC-LC, 48 kHz (index 3), 2 ch */
+    CHECK(push(unit, sizeof unit) == sizeof unit + 7 && h[0] == 0xff && h[1] == 0xf1 && h[2] == 0x4c && (h[3] >> 6) == 2,
+          "a raw first unit without configuration: pushed %zu bytes, header %02x %02x %02x %02x", standin_last(), h[0],
+          h[1], h[2], h[3]);
+    CHECK(state("defaulted") >= 1 && state("first_len") == (long long)sizeof unit && state("first_bytes") == 2121,
+          "defaulted=%lld first_len=%lld first_bytes=%lld", state("defaulted"), state("first_len"), state("first_bytes"));
+    /* (b) a configuration longer than 5 bytes (AAC-LC, 44.1 kHz, 2 ch, an SBR sync extension): taken, not audio */
+    static const uint8_t asc7[7] = {0x12, 0x10, 0x56, 0xe5, 0x00, 0x00, 0x00};
+    push(unit, 3); /* a later unit: the stand-in's last push is now 10 bytes */
+    gst_media_audio_player_play(obj, 0, 0, 0);
+    CHECK(push(asc7, sizeof asc7) == 10, "a 7-byte configuration was pushed as audio");
+    CHECK(push(unit, sizeof unit) == sizeof unit + 7 && h[2] == 0x50 && state("config_len") == 7,
+          "the unit after it: header %02x (want 0x50: LC, index 4), config_len=%lld", h[2], state("config_len"));
+    /* a first buffer that only looks like a configuration (2 bytes, sampling index 15): audio */
+    static const uint8_t odd[2] = {0x17, 0x90};
+    gst_media_audio_player_play(obj, 0, 0, 0);
+    CHECK(push(odd, sizeof odd) == sizeof odd + 7, "an implausible configuration was swallowed");
+    /* (c) ADTS passes as it came; a unit too large for ADTS passes unchanged */
+    static const uint8_t adts[9] = {0xff, 0xf1, 0x4c, 0x80, 0x01, 0x3f, 0xfc, 0x21, 0x21};
+    CHECK(push(adts, sizeof adts) == sizeof adts && h[2] == 0x4c, "an ADTS frame was changed");
+    memset(big, 0x21, sizeof big);
+    CHECK(push(big, sizeof big) == sizeof big, "a unit too large for ADTS was changed");
+    printf("ok first buffers: raw units wrapped with the advertised format, a longer configuration taken, an "
+           "implausible one wrapped as audio, ADTS and oversize units unchanged, the first buffer recorded\n");
+}
+
 int main(int argc, char **argv)
 {
     if (argc < 2) return 2;
@@ -123,6 +160,7 @@ int main(int argc, char **argv)
     memcpy(obj + 0x6c, &(uint32_t *){aac_cfg}, sizeof(uint32_t *));
     memset(unit, 0x21, sizeof unit);
     memcpy(pcm_obj + 0x6c, &(uint32_t *){pcm_cfg}, sizeof(uint32_t *));
+    first_buffers(); /* first: its first events publish the state it reads */
     replacement();
     waits();
     unpublishable();

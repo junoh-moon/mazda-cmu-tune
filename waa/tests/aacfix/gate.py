@@ -8,7 +8,10 @@ Cases (the decoded audio goes to the ALSA stand-in, a raw file; a tone near 1 kH
   B4 raw access units, Stop, Start, no more audio, adapter -> no first audio for the latest Start
   C  ADTS frames, no adapter               -> the tone (the decoder itself works)
   D  ADTS frames, adapter                  -> the tone; frames passed as they came (adts=all, wrapped=0)
-  E  raw access units without the codec configuration, adapter -> passed unchanged, counted no_config
+  E  raw access units without the codec configuration, adapter -> the tone: wrapped with the receiver's only
+     advertised AAC format (AAC_LC_48KHZ_2: AAC-LC, 48 kHz, 2 channels), counted defaulted; the first
+     buffer's length and first two bytes recorded (the owner's S25 sent no configuration the adapter
+     accepted in any of four Starts: aa-dr/private-data/vehicle-logs/cmu-20261123-f7c4)
   F  config + one 2-byte access unit that parses like a configuration + units, adapter -> the 2-byte
      unit is wrapped (configs=1): only the first buffer after a start can be the configuration
   P  PCM, with and without the adapter     -> the same bytes as far as both played; the adapter counts nothing
@@ -224,7 +227,7 @@ def main():
         print(f"fixture: {len(raw)} access units, AudioSpecificConfig {asc.hex()}", flush=True)
         f_raw = records(work / "raw.frames", [asc] + raw)
         f_adts = records(work / "adts.frames", adts)
-        f_nocfg = records(work / "nocfg.frames", raw[:40])
+        f_nocfg = records(work / "nocfg.frames", raw)
         f_two = records(work / "two.frames", [asc, asc] + raw[:20])
         f_resume = work / "resume.frames"  # the configuration once, then a Stop/Start without it
         f_resume.write_bytes(records(work / "resume1.frames", [asc] + raw[:70]).read_bytes() + struct.pack("<I", 0xFFFFFFFF)
@@ -250,6 +253,9 @@ def main():
         need(sec > 1.5 and 900 < hz < 1150, f"B raw units + aacfix: the tone ({sec:.2f} s at {hz:.0f} Hz)")
         need(int(st.get("unit_ms", 0)) >= int(st.get("start_ms", 1)) > 0,
              f"B the first audio after the Start is stamped (unit_ms after start_ms): {st}")
+        need(st.get("first_len") == "2" and st.get("first_bytes") == asc.hex() and st.get("config_len") == "2"
+             and st.get("defaulted") == "0",
+             f"B the first buffer after the Start is the 2-byte configuration, taken, nothing defaulted: {st}")
         need(st.get("configs") == "1" and st.get("wrapped") == str(n) and st.get("push_fail") == "0"
              and st.get("errors") == "0" and int(st.get("playing", 0)) >= 1 and st.get("starts") == "1"
              and st.get("aac_players") == "1" and st.get("resolved") == "1" and st.get("no_config") == "0",
@@ -292,8 +298,13 @@ def main():
              and int(st.get("unit_ms", 0)) >= int(st.get("start_ms", 1)) > 0,
              f"D ADTS frames + aacfix: passed as they came, the tone ({sec:.2f} s at {hz:.0f} Hz): {st}")
         out, st, _ = run_case(args, work, report, "E_noconfig_aacfix", f_nocfg, 1, True)
-        need(st.get("wrapped") == "0" and st.get("no_config") == "40" and st.get("bad_config") == "1",
-             f"E no codec configuration: nothing wrapped with stale values, 40 units counted no_config: {st}")
+        sec, hz = tone(out)
+        need(sec > 1.5 and 900 < hz < 1150 and st.get("wrapped") == str(n) and st.get("defaulted") == str(n)
+             and st.get("configs") == "0" and st.get("no_config") == "0" and st.get("bad_config") == "0"
+             and int(st.get("playing", 0)) >= 1 and st.get("errors") == "0"
+             and st.get("first_len") == str(len(raw[0])) and st.get("first_bytes") == raw[0][:2].hex(),
+             f"E no codec configuration: every unit wrapped with the advertised AAC-LC 48 kHz stereo, the tone "
+             f"({sec:.2f} s at {hz:.0f} Hz), the first buffer recorded ({len(raw[0])} bytes, {raw[0][:2].hex()}): {st}")
         out, st, _ = run_case(args, work, report, "F_twobyte_aacfix", f_two, 1, True)
         need(st.get("configs") == "1" and st.get("wrapped") == "21",
              f"F a 2-byte unit after the configuration is wrapped, not taken as configuration: {st}")

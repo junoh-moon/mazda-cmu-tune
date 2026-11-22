@@ -11,9 +11,9 @@
  * screen, a pause, the time before the first frame), counted apart from the rates.
  * Rows:
  *   video transport= n= idle= lost= in=min/p10/p50/max out=min/p10/p50/max in_lt=<20>/<10>/<run>@<ms>
- *         out_lt=... frames=<in>/<out> burst_kib=<kib>@<ms> fmax_kib=<kib> [b500=<frames>/<kib>@<ms>
- *         span=<arrival ms>/<phone ms>]   (each minute and at the end)
- *   video_gap sid= at= ms= step= size= before= after= key= quiet= [context]   one per long arrival gap
+ *         out_lt=... all=min/p10/p50/max zero=<runs>/<longest s>@<ms> frames=<in>/<out> burst_kib=<kib>@<ms>
+ *         fmax_kib=<kib> [b500=<frames>/<kib>@<ms> span=<arrival ms>]   (each minute and at the end)
+ *   video_gap sid= at= ms= size= before= after= key= quiet= [context]   one per long arrival gap
  *   video_out_gaps sid= at=<ms>/<gap>,...
  *   video_session transport= sid= ... (at the end) */
 #define _GNU_SOURCE
@@ -135,7 +135,7 @@ static void minute_row(int end)
         limit = now_s - 3; /* quiet since the newest publication: no frame in those seconds */
     unsigned lost = 0, n = 0, in[WINDOW], out[WINDOW], k[WINDOW], m[WINDOW];
     long long sec[WINDOW];
-    int idle[WINDOW];
+    int idle[WINDOW], part[WINDOW];
     if (limit - first + 1 > WINDOW) {
         lost += (unsigned)(limit - WINDOW + 1 - first);
         first = limit - WINDOW + 1;
@@ -148,6 +148,9 @@ static void minute_row(int end)
         unsigned i = (unsigned)(s - (newest - SECS + 1)), quiet = s > newest;
         in[n] = quiet ? 0 : fin[i], out[n] = quiet ? 0 : fout[i];
         k[n] = quiet ? 0 : kib[i], m[n] = quiet ? 0 : fmax[i];
+        /* The preload publishes at the first frame of a second; the newest second before a silence holds
+           only what had arrived by then, never corrected: a lower bound, kept out of the floors. */
+        part[n] = !end && s == newest && limit > newest;
         sec[n++] = s;
     }
     if (limit >= first)
@@ -165,10 +168,32 @@ static void minute_row(int end)
             idle[j++] = 0;
         i = j;
     }
+    /* Every second, idle or not (a total freeze inside motion is a run of zero seconds too): the floor
+       over all of them and the zero-frame runs, the longest with the second it began. */
+    unsigned all[WINDOW], na = 0, runs = 0, longest = 0, run = 0;
+    long long run_at = -1, longest_at = -1;
+    for (unsigned i = 0; i < n; i++) {
+        if (part[i]) {
+            run = 0;
+            continue;
+        }
+        all[na++] = in[i];
+        if (in[i]) {
+            run = 0;
+            continue;
+        }
+        if (!run++)
+            runs++, run_at = sec[i];
+        if (run > longest)
+            longest = run, longest_at = run_at;
+    }
+    qsort(all, na, sizeof *all, by_value);
+    for (unsigned i = 0; i < n; i++)
+        idle[i] = idle[i] || part[i]; /* from here: left out of the active-only floor */
     unsigned frames = 0, shown = 0, burst = 0, big = 0;
     long long burst_at = -1;
     for (unsigned i = 0; i < n; i++) {
-        used += !idle[i];
+        used += !idle[i] && !part[i];
         frames += in[i], shown += out[i];
         if (k[i] > burst)
             burst = k[i], burst_at = sec[i];
@@ -183,10 +208,19 @@ static void minute_row(int end)
             at += side(row + at, sizeof row - at, "out", out, idle, sec, n, lt_out, sizeof lt_out);
         else
             at += snprintf(row + at, sizeof row - at, " out=n/a");
-        at += snprintf(row + at, sizeof row - at, "%s%s frames=%u/%u burst_kib=%u@%lld fmax_kib=%u", lt_in, lt_out,
-                       frames, shown, burst, burst_at * 1000, big);
+        at += snprintf(row + at, sizeof row - at, "%s%s", lt_in, lt_out);
     }
-    /* the busiest 500 ms of a clock minute (minute/at/frames/kib/arrive_ms/phone_ms), in this row's seconds */
+    if (na)
+        at += snprintf(row + at, sizeof row - at, " all=%u/%u/%u/%u", all[0], all[(na - 1) * 10 / 100],
+                       all[(na - 1) * 50 / 100], all[na - 1]);
+    if (runs)
+        at += snprintf(row + at, sizeof row - at, " zero=%u/%u@%lld", runs, longest, longest_at * 1000);
+    else if (na)
+        at += snprintf(row + at, sizeof row - at, " zero=0");
+    if (used || frames)
+        at += snprintf(row + at, sizeof row - at, " frames=%u/%u burst_kib=%u@%lld fmax_kib=%u", frames, shown, burst,
+                       burst_at * 1000, big);
+    /* the busiest 500 ms of a clock minute (minute/at/frames/kib/arrive_ms/receiver dequeue ms), in this row's seconds */
     const char *b5 = value("burst");
     long long best[6] = {0};
     for (unsigned i = 0; b5 && i < 2; i++) {
@@ -206,9 +240,12 @@ static void minute_row(int end)
         if (b5 && *e != ',')
             break;
     }
+    /* span: the burst's arrival spread at the stock push (CMU monotonic). The preload's second figure is
+       not the phone's: the stock receiver stamps each frame with its own gettimeofday when its work item
+       runs (VideoDataWorkItem::run, adv14 E01), so it is the receiver's dequeue spread and adds nothing
+       the arrival spread does not show; it is not written. */
     if (best[2])
-        at += snprintf(row + at, sizeof row - at, " b500=%lld/%lld@%lld span=%lld/%lld", best[2], best[3], best[1],
-                       best[4], best[5]);
+        at += snprintf(row + at, sizeof row - at, " b500=%lld/%lld@%lld span=%lld", best[2], best[3], best[1], best[4]);
     note("%s", row);
     gap_rows(end);
 }
@@ -252,9 +289,12 @@ static void gap_rows(int end)
             seen = vd.written[k] == f[0];
         if (!seen && f[0] <= limit) {
             const char *more = video_gap_context(f[0]);
-            note("video_gap sid=%lld at=%lld ms=%lld step=%lld size=%lld before=%lld/%lld after=%lld/%lld key=%lld "
+            /* f[9], the preload's "step", is the receiver's own dequeue-time step (adv14 E01), not the phone's:
+               not written. Whether the phone sent nothing or the frames came late is read from the
+               context's per-second kbit/s and TCP fields instead. */
+            note("video_gap sid=%lld at=%lld ms=%lld size=%lld before=%lld/%lld after=%lld/%lld key=%lld "
                  "quiet=%lld%s%s",
-                 sid, f[0], f[1], f[9], f[2], f[3], f[4], f[5], f[6], f[7], f[8], *more ? " " : "", more);
+                 sid, f[0], f[1], f[2], f[3], f[4], f[5], f[6], f[7], f[8], *more ? " " : "", more);
             vd.written[vd.nwritten++ % 32] = f[0];
             rows++;
         }

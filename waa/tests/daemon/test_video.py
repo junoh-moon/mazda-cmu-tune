@@ -77,25 +77,29 @@ class VideoRows(unittest.TestCase):
             "t 500000", "s wireless active", "t 501000", "s wireless end",  # the same record again
         ])
         self.assertEqual(rows, [
+            # all=: every second's floor, zero=: the zero-frame runs, the longest and where it began; span: the
+            # burst's arrival spread only (the preload's second clock is the receiver's dequeue time: adv14 E01)
             ["161500", "video transport=wireless n=60 idle=0 lost=0 in=0/30/30/30 out=0/29/29/29 "
-                       "in_lt=4/3/4@121000 out_lt=4/3/4@121000 frames=1697/1637 burst_kib=412@130000 fmax_kib=96 "
-                       "b500=25/600@130200 span=480/800"],
-            ["221500", "video transport=wireless n=1 idle=58 lost=0 in=7/7/7/7 out=7/7/7/7 in_lt=1/1/1@160000 "
-                       "out_lt=1/1/1@160000 frames=7/7 burst_kib=20@160000 fmax_kib=15"],
+                       "in_lt=4/3/4@121000 out_lt=4/3/4@121000 all=0/30/30/30 zero=1/2@121000 frames=1697/1637 "
+                       "burst_kib=412@130000 fmax_kib=96 b500=25/600@130200 span=480"],
+            # second 160 was published at its first frames and then nothing came: a lower bound, counted in
+            # frames= but kept out of the floors (it would read as a 7-frame second for ever)
+            ["221500", "video transport=wireless n=0 idle=58 lost=0 all=0/0/0/0 zero=1/58@161000 frames=7/7 "
+                       "burst_kib=20@160000 fmax_kib=15"],
             ["401500", "video transport=wireless n=63 idle=0 lost=118 in=30/30/30/30 out=30/30/30/30 "
-                       "in_lt=0/0/0@337000 out_lt=0/0/0@337000 frames=1890/1890 burst_kib=50@337000 fmax_kib=10 "
-                       "b500=30/700@350000 span=400/990"],
+                       "in_lt=0/0/0@337000 out_lt=0/0/0@337000 all=30/30/30/30 zero=0 frames=1890/1890 "
+                       "burst_kib=50@337000 fmax_kib=10 b500=30/700@350000 span=400"],
             # gaps written once, when their following second is complete (3 s), at most three a minute,
             # longest first: the one at 340 s waits for the end with the one at 399.5 s
-            ["401500", "video_gap sid=3 at=350000 ms=612 step=600 size=48213 before=25/176 after=30/390 key=1 "
+            ["401500", "video_gap sid=3 at=350000 ms=612 size=48213 before=25/176 after=30/390 key=1 "
                        "quiet=15000"],
-            ["401500", "video_gap sid=3 at=360000 ms=300 step=33 size=4000 before=30/90 after=29/88 key=0 quiet=-1"],
-            ["401500", "video_gap sid=3 at=370000 ms=150 step=33 size=4100 before=31/95 after=30/90 key=0 quiet=-1"],
+            ["401500", "video_gap sid=3 at=360000 ms=300 size=4000 before=30/90 after=29/88 key=0 quiet=-1"],
+            ["401500", "video_gap sid=3 at=370000 ms=150 size=4100 before=31/95 after=30/90 key=0 quiet=-1"],
             ["401500", "video_out_gaps sid=3 at=350100/700,360100/280"],
             ["402500", "video transport=wireless n=1 idle=0 lost=0 in=30/30/30/30 out=30/30/30/30 "
-                       "in_lt=0/0/0@400000 out_lt=0/0/0@400000 frames=30/30 burst_kib=50@400000 fmax_kib=10"],
-            ["402500", "video_gap sid=3 at=340000 ms=130 step=33 size=3500 before=30/85 after=30/88 key=0 quiet=-1"],
-            ["402500", "video_gap sid=3 at=399500 ms=120 step=33 size=3000 before=30/80 after=2/6 key=0 quiet=-1"],
+                       "in_lt=0/0/0@400000 out_lt=0/0/0@400000 all=30/30/30/30 zero=0 frames=30/30 burst_kib=50@400000 fmax_kib=10"],
+            ["402500", "video_gap sid=3 at=340000 ms=130 size=3500 before=30/85 after=30/88 key=0 quiet=-1"],
+            ["402500", "video_gap sid=3 at=399500 ms=120 size=3000 before=30/80 after=2/6 key=0 quiet=-1"],
             ["402500", "video_session transport=wireless sid=3 ended=1 starts=2 frames=2000/1990 bytes=20000000 "
                        "keys=12 fails=0 frame_max=98765 in_gaps=5/2/1 in_max=612@350000 out_gaps=6/3/1 "
                        "out_max=700@350100 first_ms=100500 last_ms=400900 probe=1"],
@@ -120,8 +124,22 @@ class VideoRows(unittest.TestCase):
             ["661000", "video transport=wired state=none"],
             ["661000", "video_session transport=wired none"],
             ["761500", "video transport=wireless n=60 idle=0 lost=0 in=25/25/25/25 out=n/a in_lt=0/0/0@700000 "
-                       "frames=1500/0 burst_kib=60@700000 fmax_kib=9"],
+                       "all=25/25/25/25 zero=0 frames=1500/0 burst_kib=60@700000 fmax_kib=9"],
             ["821500", "video transport=wireless state=none"],
+        ])
+
+    def test_a_freeze_inside_motion_is_not_only_idle(self):
+        """Seven seconds without a frame between seconds of 30 frames: the active-only floor leaves them out
+        as idle (five or more), but the all-seconds floor and the zero-frame run keep the freeze, with the
+        second it began (adv14 E02); the gap context then says whether bytes still arrived."""
+        fin = {s: 30 for s in range(100, 160)}
+        fin.update({s: 0 for s in range(120, 127)})
+        a = state(160, fin, fin, {s: 100 for s in fin}, {s: 20 for s in fin})
+        rows = self.run_script(["t 100000", "s wireless active", f"w {a}", "t 161500", "s wireless minute"])
+        self.assertEqual(rows, [
+            ["161500", "video transport=wireless n=53 idle=7 lost=0 in=30/30/30/30 out=30/30/30/30 "
+                       "in_lt=0/0/0@100000 out_lt=0/0/0@100000 all=0/0/30/30 zero=1/7@120000 frames=1590/1590 "
+                       "burst_kib=100@100000 fmax_kib=20"],
         ])
 
 

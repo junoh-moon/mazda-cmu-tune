@@ -115,6 +115,7 @@ ssize_t __wrap_sendto(int fd, const void *buf, size_t n, int flags, const struct
     uint16_t alen = 4 + 104, atype = 2;
     memcpy(diag_reply + 88, &alen, 2);
     memcpy(diag_reply + 90, &atype, 2);
+    info[0] = (max ? 15u : sec % 2) << 16;                /* tcpi_retransmits, the third byte */
     info[2] = max ? 120000000 : 204000 + sec % 2 * 1000;  /* tcpi_rto, us */
     info[6] = max ? 9999 : sec % 4;                        /* tcpi_unacked */
     info[17] = max ? 120000000 : 30000 + sec % 3 * 1000;   /* tcpi_rtt, us */
@@ -443,7 +444,7 @@ int main(int argc, char **argv)
            session end (a gap, the stream row); then a quiet minute and one more row. */
         for (int i = 0; i < 60; i++)
             note_detail("task transport=wireless n=10 ticks=aap_service:180/106,jciAAPA:73/107,row:%d", i);
-        note("video_gap sid=1 at=999998500 ms=1734 step=33 size=48213 before=27/1176 after=25/1390 key=1 "
+        note("video_gap sid=1 at=999998500 ms=1734 size=48213 before=27/1176 after=25/1390 key=1 "
              "quiet=15000 kbps=5933/120/4200 rxq=0/0/2900");
         note("stream mode=stock xml=derived media=pcm aac_frames=0 aac_err=0 aac_starts=0 playing=0 next=stock");
         now += 60000;

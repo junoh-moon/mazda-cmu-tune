@@ -934,14 +934,14 @@ class Storage(unittest.TestCase):
         def second(k):  # what FIXTURE_DIAG and the fixture's rx counter give in session second k
             sec = 1000000 + k
             return dict(kbps=k * 100, rxq=sec % 1000 * 10, rtt=30 + sec % 3, rto=204 + sec % 2, una=sec % 4,
-                        total=sec // 3)
+                        tmo=sec % 2, total=sec // 3)
         def ctx(k, state_k, at):
             s = {i: second(i) for i in range(k - 3, k + 1) if i >= 1}
             field = lambda name: "/".join(str(s[i][name]) if i in s else "-" for i in range(k - 2, k + 1))
             rtx = "/".join(str(s[i]["total"] - s[i - 1]["total"]) if i - 1 in s and i in s else "-"
                            for i in range(k - 2, k + 1))
-            return (f"ps=1 bt=1 st={int((state_k * 1000 - at) / 1000)} kbps={field('kbps')} rxq={field('rxq')} "
-                    f"rtt={field('rtt')} rto={field('rto')} una={field('una')} rtx={rtx}")
+            return (f"ps=1 bt=1 st={int((state_k * 1000 - at) / 1000)} kbps={field('kbps')} tmo={field('tmo')} "
+                    f"rtx={rtx} rto={field('rto')} rtt={field('rtt')} una={field('una')} rxq={field('rxq')}")
         gap = "/{}/48213/27/1176/25/1390/1/15000/33"
         rows = self.context_rows(",".join((f"65500{gap.format(1734)}", f"2500{gap.format(900)}",
                                            f"500{gap.format(500)}", f"-100000{gap.format(400)}")))
@@ -952,8 +952,8 @@ class Storage(unittest.TestCase):
             " " + ctx(1, 1, 500) + "\n",  # the first second: nothing before it
             "\n",                        # older than the ring: no context
         ])
-        self.assertIn(" ps=1 bt=1 st=-4 kbps=6400/6500/6600 rxq=640/650/660 rtt=32/30/31 rto=204/205/204 "
-                      "una=0/1/2 rtx=0/1/0\n", rows[0])
+        self.assertIn(" ps=1 bt=1 st=-4 kbps=6400/6500/6600 tmo=0/1/0 rtx=0/1/0 rto=204/205/204 rtt=32/30/31 "
+                      "una=0/1/2 rxq=640/650/660\n", rows[0])
         for row in rows:
             self.assertLessEqual(len(row.split(" quiet=15000 ", 1)[-1]), 151, row)
 
@@ -965,8 +965,9 @@ class Storage(unittest.TestCase):
         self.assertEqual(len(rows), 1)
         context = rows[0].split(" quiet=9999999 ", 1)[1].rstrip("\n")
         self.assertLessEqual(len(context), 150, context)
-        self.assertRegex(context, r"^ps=1 bt=1 st=-4 kbps=99999/99999/99999 rxq=9999999/9999999/9999999 "
-                                  r"rtt=120000/120000/120000 rto=120000/120000/120000 una=9999/9999/9999$")
+        # cut between fields: the receive queue (last) goes first
+        self.assertRegex(context, r"^ps=1 bt=1 st=-4 kbps=99999/99999/99999 tmo=15/15/15 rtx=\d+/\d+/\d+ "
+                                  r"rto=120000/120000/120000 rtt=120000/120000/120000 una=9999/9999/9999$")
         self.assertLess(len(rows[0]), 384)
         self.assertTrue(rows[0].endswith("\n"))
 

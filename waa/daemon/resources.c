@@ -822,6 +822,8 @@ static int triple(char *out, size_t cap, const char *name, const struct second *
             v = x->tcp.rto_us / 1000;
         else if (x && x->tcp.valid && field == 4)
             v = x->tcp.unacked;
+        else if (x && x->tcp.valid && field == 5)
+            v = x->tcp.retransmits;
         at += v < 0 ? snprintf(out + at, cap - at, "%s-", i ? "/" : "")
                     : snprintf(out + at, cap - at, "%s%lld", i ? "/" : "", v);
     }
@@ -830,8 +832,9 @@ static int triple(char *out, size_t cap, const char *name, const struct second *
 
 /* The daemon's own samples around a video gap that ended at at_ms (video.c's merge point): for the
    second that holds at_ms and the two before it, kbit/s on wlan0, the receiver's receive queue, the
-   reply path's smoothed RTT and RTO (ms), its unacknowledged segments and the retransmissions in each
-   second (tcp_info's total_retrans step), led by the power-save and Bluetooth bits of the latest
+   reply path's smoothed RTT and RTO (ms), its unacknowledged segments, the timeouts in progress
+   (tcpi_retransmits: unrecovered RTO retransmissions of the head segment) and the retransmissions in
+   each second (tcp_info's total_retrans step), led by the power-save and Bluetooth bits of the latest
    driver_state read (every 10 s) and that read's time relative to the gap (st, s). "" when the gap is
    older than the ring or no session ring exists. At most 150 bytes. */
 const char *video_gap_context(long long at_ms)
@@ -856,11 +859,9 @@ const char *video_gap_context(long long at_ms)
     if (last && last->ps >= 0)
         at += snprintf(buf + at, sizeof buf - at, " ps=%d bt=%d st=%lld", last->ps, last->bt,
                        (long long)(last->state_at - at_ms) / 1000);
+    /* the most telling first: a cut at 150 bytes drops the queue fields, not the air or the timeouts */
     at += triple(buf + at, sizeof buf - at, "kbps", three, 0);
-    at += triple(buf + at, sizeof buf - at, "rxq", three, 1);
-    at += triple(buf + at, sizeof buf - at, "rtt", three, 2);
-    at += triple(buf + at, sizeof buf - at, "rto", three, 3);
-    at += triple(buf + at, sizeof buf - at, "una", three, 4);
+    at += triple(buf + at, sizeof buf - at, "tmo", three, 5);
     at += snprintf(buf + at, sizeof buf - at, " rtx=");
     for (int i = 1; i < 4; i++) {
         int ok = s[i] && s[i - 1] && s[i]->tcp.valid && s[i - 1]->tcp.valid &&
@@ -869,6 +870,10 @@ const char *video_gap_context(long long at_ms)
                             s[i]->tcp.total_retrans - s[i - 1]->tcp.total_retrans)
                  : snprintf(buf + at, sizeof buf - at, "%s-", i > 1 ? "/" : "");
     }
+    at += triple(buf + at, sizeof buf - at, "rto", three, 3);
+    at += triple(buf + at, sizeof buf - at, "rtt", three, 2);
+    at += triple(buf + at, sizeof buf - at, "una", three, 4);
+    at += triple(buf + at, sizeof buf - at, "rxq", three, 1);
     if (at > 150) { /* whole fields only */
         buf[150] = 0;
         char *cut = strrchr(buf, ' ');

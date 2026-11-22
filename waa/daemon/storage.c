@@ -205,12 +205,13 @@ done:
     close(dir);
 }
 
-/* A session's path from dial to end, its outcome or an error: the rows the logs are read for (the
-   readers wait for them: car/touch.sh, the trial notes, test_daemon.py). Kinds ending in '=' match as a
-   prefix (shim=active, wpp=START_SENT, first_frame_ms=...), and the session's own measurement rows
-   (resources, link, video, radio). The chatty rows (bca, lapse, listen retries, the keeper's) stay
-   ordinary events. */
-static int key_row(const char *message)
+/* A session's path from dial to end, its decisions, its outcome or an error: the rows the logs are read
+   for (the readers wait for them: car/touch.sh, the trial notes, test_daemon.py), the start's own rows
+   (startup, clock, limits) and the session's measurement rows (resources, link, video, radio). Kinds ending
+   in '=' match as a prefix (shim=active, wpp=START_SENT, first_frame_ms=...). The chatty rows (bca, lapse,
+   listen retries, the keeper's) stay ordinary events; test_storage.py
+   test_every_row_kind_the_daemon_writes_is_classified lists them and fails on a kind in neither list. */
+int log_key_row(const char *message)
 {
     static const char *const kinds[] = {"finish", "shim_ended", "shim-retired", "shim-restarted", "shim=",
                                         "rfcomm", "hold_write_ms=", "first_frame_ms=", "offer_after_hold_ms=",
@@ -221,7 +222,10 @@ static int key_row(const char *message)
                                         "offers_stopped", "memory_block", "ap", "ap_cmd", "ap_down",
                                         "ap_worker_exit", "ap_ready", "ap_start", "resources", "link", "video",
                                         "video_out_gaps", "radio", "radio_assoc", "radio_ap", "radio_phy",
-                                        "radio_coex", "chsw_probe"};
+                                        "radio_coex", "chsw_probe", "stream_lowered", "memory_end",
+                                        "shim_end_ack", "shim_end_fallback", "shim_end_reconciled",
+                                        "hmi_disconnected", "recovered", "ap_retry", "clock", "limits",
+                                        "credentials_generated", "bds_config_missing"};
     char kind[40];
     size_t len = strcspn(message, " \n");
     if (len >= sizeof kind)
@@ -243,7 +247,7 @@ static void vnote(int kind, const char *fmt, va_list ap)
     vsnprintf(line + n, sizeof line - (size_t)n - 1, fmt, ap);
     strcat(line, "\n");
     remember_decision(line, line + n);
-    if (kind == ROW_EVENT && key_row(line + n))
+    if (kind == ROW_EVENT && log_key_row(line + n))
         kind = ROW_KEY;
     /* The rows dropped since the last written one, counted before the next written row (bulk: the
        detail rows the event reserve kept out, which leave no marker of their own); a receipt carries it

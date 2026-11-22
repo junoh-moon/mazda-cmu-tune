@@ -502,6 +502,12 @@ int main(int argc, char **argv)
         note("finish reason=disconnected");
         return 0;
     }
+    if (!strcmp(argv[1], "kinds")) { /* stdin: one row message per line -> "key" or "event" */
+        static char line[1024];
+        while (fgets(line, sizeof line, stdin))
+            printf("%s\n", log_key_row(line) ? "key" : "event");
+        return 0;
+    }
     if (!strcmp(argv[1], "rows")) { /* stdin: "+<ms>" advances the clock, any other line is one note() row */
         static char line[1024];
         while (fgets(line, sizeof line, stdin)) {

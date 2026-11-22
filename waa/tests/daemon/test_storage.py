@@ -561,6 +561,56 @@ class Storage(unittest.TestCase):
                          ["finish reason=fill142", "log_rate_limited dropped=1 bulk=0", "finish reason=near",
                           "finish reason=after", "log_rate_limited dropped=1 bulk=0", "finish reason=later"])
 
+    # Every row kind the daemon's sources write, by class. A kind that is neither a key row (storage.c
+    # log_key_row) nor listed here as ordinary fails the test: a new row must be classified when it is added.
+    ORDINARY = {"admission_wait", "ap_child_reap_pending", "ap_supervisor_still_live", "bca", "bca_bad_signal",
+                "bca_idle", "bca_query", "bca_ready", "bca_refused", "bca_signal_seen", "lapse", "listen_address",
+                "listen_ready", "listen_reconcile", "listen_reply", "listen_sent", "no_dial_archives",
+                "recovery_wait", "rfcomm_second"}
+    BULK = {"cpu", "irq", "memory", "task", "tcp", "wlan"}
+    RECEIPT = {"oem_keep", "oem_keep_dir", "oem_keep_floor", "oem_keep_pruned", "oem_keep_stopped"}
+    # note("%s", row) sites: the kinds their rows start with (checked against the sources' literals below)
+    DYNAMIC = {("resources.c", ""): (4, ["radio_assoc", "link", "radio", "radio_ap", "radio_phy", "radio_coex",
+                                        "clock"]),
+               ("resources.c", "_detail"): (4, ["irq", "memory", "cpu", "task"]),
+               ("video.c", ""): (1, ["video"])}
+
+    def test_every_row_kind_the_daemon_writes_is_classified(self):
+        """hy4 F2: stream_lowered (the mid-session mode decision) was an ordinary, droppable row. The kinds are
+        generated from the note()/note_detail()/note_receipt() format strings of every daemon source."""
+        daemon = Path(__file__).resolve().parents[2] / "daemon"
+        call = re.compile(r'\bnote(_detail|_receipt)?\(\s*"((?:[^"\\]|\\.)*)"')
+        source = {f.name: f.read_text() for f in sorted(daemon.glob("*.c"))}
+        found = {"": set(), "_detail": set(), "_receipt": set()}
+        sites = collections.Counter()
+        for name, text in source.items():
+            for m in call.finditer(text):
+                kind = re.split(r"[ \\]", m[2], 1)[0]
+                if kind.startswith("%s"):
+                    sites[name, m[1] or ""] += 1
+                    continue
+                found[m[1] or ""].add(re.sub(r"%[a-z]+", "x", kind))
+        everything = "\n".join(source.values())
+        for (name, how), (count, kinds) in self.DYNAMIC.items():
+            self.assertEqual(sites[name, how], count, f"note{how}(\"%s\", ...) sites in {name}: classify the new one")
+            for kind in kinds:
+                self.assertRegex(everything, r"[\"'=]" + kind + r"[ =\\\"']", f"{kind}: no row literal")
+                found[how].add(kind)
+        self.assertEqual(sites.keys() - self.DYNAMIC.keys(), set())
+        # shim_end_%s, wpp=%s, shim=%s, first_frame_ms=%lld: the values main.c writes
+        events = found[""] - {"shim_end_x"} | {"shim_end_ack", "shim_end_fallback", "shim_end_reconciled"}
+        events = sorted(events)
+        r = subprocess.run([FIXTURE, "kinds", "-"], input="".join(k + " a=1\n" for k in events), capture_output=True,
+                           text=True, timeout=60)
+        cls = dict(zip(events, r.stdout.split()))
+        ordinary = {k for k, c in cls.items() if c == "event"}
+        self.assertEqual(ordinary - self.ORDINARY, set(), "rows that are neither key nor listed as ordinary")
+        self.assertEqual(self.ORDINARY - ordinary, set(), "listed as ordinary but key or no longer written")
+        self.assertEqual(found["_detail"], self.BULK)
+        self.assertEqual(found["_receipt"], self.RECEIPT)
+        for kind in ("stream_lowered", "memory_end", "shim_end_fallback", "clock", "vwin", "video_gap", "finish"):
+            self.assertEqual(cls[kind], "key", kind)
+
     def test_oem_filter_keeps_d2_lines(self):
         # adv3 D2 (claude-b F2): the shapes of adv3/claude-b/work/filter/lines.log.
         keep = [

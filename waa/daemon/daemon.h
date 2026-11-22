@@ -30,6 +30,8 @@ const char *setting(const char *name, const char *fallback);
 void note(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 void note_receipt(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 void note_detail(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+/* 1 when a note() row of this message is a key row (storage.c: a session's boundaries, decisions and errors) */
+int log_key_row(const char *message);
 /* The minute fsync of daemon.log; the write stalls (>= 50 ms) and the longest write or sync since the
    last call of log_write_stats. */
 int log_sync(void);

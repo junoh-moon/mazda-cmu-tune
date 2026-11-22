@@ -617,7 +617,7 @@ class Storage(unittest.TestCase):
         per-zone kept counts within the recorded ranges (recorded 2026-11-20 on
         133 distinct segments, 69.7 MB: AAPVIDEO 400, BCA 227, BDS 516,
         BLM_AAPA 2541, BLM_TIME 122, BLUEGO 203, Generic 93, MMUI_ANDROIDAUTO
-        895, NMS 100, Std 1351, kernel 12). adv5 E6: every keep word of the
+        895, NMS 100, Std 1351, kernel 12; hostapd since 2026-11-22, one line). adv5 E6: every keep word of the
         zone table keeps at least one real line or is named below as not yet
         seen, and each connection stage keeps at least one line."""
         import gzip, io, re, tarfile
@@ -668,7 +668,12 @@ class Storage(unittest.TestCase):
         self.assertEqual(bad, collections.Counter(), "privacy invariant broken (counts by kind and zone)")
         recorded = {"AAPVIDEO": 400, "BCA": 227, "BDS": 516, "BLM_AAPA": 2541, "BLM_TIME": 122, "BLUEGO": 203,
                     "Generic": 93, "MMUI_ANDROIDAUTO": 895, "NMS": 100, "Std": 1351, "kernel": 12}
-        self.assertEqual(set(zones), set(recorded), "a zone appeared or vanished")
+        # Zones of single events, too few lines for a share: present, nothing more.
+        # hostapd (cmu-20261122-slhx, the first wireless session in a stock
+        # segment): "wlan0: STA <phone MAC> WPA: group key handshake completed
+        # (RSN)", kept whole with the MAC masked (checked above).
+        rare = {"hostapd"}
+        self.assertEqual(set(zones), set(recorded) | rare, "a zone appeared or vanished")
         for zone, count in recorded.items():
             # New uploads may add segments; a filter change that halves or
             # doubles a zone's share is what this catches.

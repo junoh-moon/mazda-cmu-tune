@@ -16,8 +16,12 @@ struct stream_in {
      * between media pushes and the gaps over 200 ms / 1 s during this session; the longest gap (ms) and
      * the CLOCK_MONOTONIC ms of the push that ended it (0: none new in this session) */
     long long aac_bytes, pcm_bytes, audio_ms, gap200, gap1000, gap_max, gap_at;
+    /* the slot repair this session (row only): plays of the PCM media player, slot moves, activations by the
+     * adapter; and the adapter's process state: armed 0|1, offer aac|stock, first aac|pcm ("-" unknown) */
+    long long pcm_starts, slot_moved, reactivated;
+    char armed[8], offer[8], first[8];
 };
-struct stream_out { const char *media, *why; char next[8]; unsigned misses; };
+struct stream_out { const char *media, *why, *player; char next[8]; unsigned misses; };
 void stream_decide(const struct stream_in *in, struct stream_out *out);
 void stream_init(void);
 void stream_offer_start(void);

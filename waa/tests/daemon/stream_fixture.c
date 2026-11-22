@@ -35,8 +35,14 @@ static void r4(struct stream_in *in) { in->starts = 1; in->wrapped = 9; in->push
 static void r5(struct stream_in *in) { in->starts = 1; in->wrapped = 9; in->oversize = 1; in->start_ms = 1000; in->playing = 1; }
 static void r6(struct stream_in *in) { in->starts = 1; in->no_config = 40; in->start_ms = 1000; }
 static void r7(struct stream_in *in) { in->starts = 1; in->bad_config = 1; in->no_config = 3; in->start_ms = 1000; }
-static void r8(struct stream_in *in) { in->starts = 1; in->wrapped = 200; in->start_ms = 94000; }
-static void r9(struct stream_in *in) { in->starts = 1; in->wrapped = 200; in->start_ms = 95100; }
+static void r8(struct stream_in *in) { in->starts = 1; in->wrapped = 200; in->start_ms = 94000; in->unit_ms = 94000; }
+static void r9(struct stream_in *in) { in->starts = 1; in->wrapped = 200; in->start_ms = 95100; in->unit_ms = 95100; }
+/* music played after an earlier Start, Stop, then a Start with no audio: the latest Start owes no PLAYING */
+static void r21(struct stream_in *in) { in->starts = 2; in->wrapped = 500; in->start_ms = 94000; in->unit_ms = 0; }
+/* the stream arrives as ADTS frames (passed unchanged) and never plays */
+static void r22(struct stream_in *in) { in->starts = 1; in->adts = 200; in->start_ms = 94000; in->unit_ms = 94100; }
+/* audio arrived 4.9 s ago, the Start long before it: judged from the audio */
+static void r23(struct stream_in *in) { in->starts = 1; in->wrapped = 200; in->start_ms = 50000; in->unit_ms = 95100; }
 static void r10(struct stream_in *in) { in->accepted = 1; in->connected = 1; }
 static void r11(struct stream_in *in) { in->connected = 0; }
 static void r12(struct stream_in *in) { in->connected = 0; in->misses = 1; }
@@ -73,6 +79,9 @@ static void table(void)
         {"no PLAYING 5 s after the phone started AAC", r8, "stock", "aac-not-playing", "aac", 0},
         {"no PLAYING yet, 4.9 s after the start: not judged", r9, "aac", "-", "aac", 0},
         {"started but the phone sent no audio (paused): no PLAYING is owed", r17, "aac", "-", "aac", 0},
+        {"music, Stop, then a Start with no audio: the latest Start owes no PLAYING", r21, "aac", "-", "aac", 0},
+        {"ADTS frames after the Start and no PLAYING 5 s later", r22, "stock", "aac-not-playing", "aac", 0},
+        {"the first audio of the Start 4.9 s ago: not judged yet", r23, "aac", "-", "aac", 0},
         {"no AAC start at all (the owner played no music): nothing to judge", r10, "aac", "-", "none", 0},
         {"accepted, never CONNECTED: one miss", r11, "aac", "-", "none", 1},
         {"the second miss in a row: stock", r12, "stock", "derived-no-connect", "none", 2},
@@ -215,6 +224,13 @@ static void files(void)
     stream_session_end(1, 1);
     CHECK(has_row("media=aac aac_frames=50 aac_err=0 aac_starts=1 playing=1 next=aac"), "restart counts");
     arrivals(aac);
+    /* the latest Start's first audio (unit_ms) is what PLAYING is judged against, ADTS frames included */
+    put(mode, "aac\n");
+    put(aac, "aacfix=1 pid=9 resolved=1 aac_players=1 starts=1 configs=0 wrapped=0 adts=300 errors=0 push_fail=0 "
+             "oversize=0 no_config=0 bad_config=0 playing=0 start_ms=1000 unit_ms=1500 playing_ms=0\n");
+    stream_session_end(1, 1);
+    CHECK(has_row("aac_starts=1 playing=0 next=stock why=aac-not-playing"), "ADTS without PLAYING was not judged");
+    CHECK(!strcmp(mode_text(), "stock\nwhy=aac-not-playing\n"), "mode: %s", mode_text());
     printf("ok the files: one row per session; a broken AAC session lowers stream-mode to stock for the next start "
            "with its reason, the running start's rows keep xml=derived, nothing lifts stock, an absent or unsafe file "
            "is never written, misses persist and clear\n");

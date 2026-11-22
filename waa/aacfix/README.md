@@ -17,9 +17,9 @@ next definitions are resolved in the constructor.
 
 Counters: `/tmp/waa-aac/state` (one line: `starts configs bad_config no_config wrapped adts oversize push_fail
 errors playing start_ms playing_ms aac_players pcm_media_players pcm_media_pushes aac_bytes pcm_bytes audio_ms
-gap200 gap1000 gap_max gap_at`), read by the daemon per session
+gap200 gap1000 gap_max gap_at unit_ms`), read by the daemon per session
 (`waa/daemon/stream.c`): an error, a failed or oversize push, a missing/invalid configuration, or no PLAYING within
-5 s of the phone starting an AAC stream sets `stream-mode` to `stock` for the next start (`why=aac-<what>`);
+5 s of the first audio after the phone's latest AAC Start (`unit_ms`, wrapped or ADTS, cleared at each Start) sets `stream-mode` to `stock` for the next start (`why=aac-<what>`);
 only a new INSTALL or TURN OFF then TURN ON sets `aac` again.
 
 Arrival evidence (read-only, for the owner's questions "when and how long did the sound cut" and "what bitrate";

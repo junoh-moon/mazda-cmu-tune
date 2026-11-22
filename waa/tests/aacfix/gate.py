@@ -3,7 +3,9 @@
 
 Cases (the decoded audio goes to the ALSA stand-in, a raw file; a tone near 1 kHz must come out; its zero-crossing estimate reads about 1.09 kHz on the decoded output):
   A  raw access units, no adapter          -> no tone (the stock failure this adapter exists for)
-  B  raw access units, adapter             -> the tone; state: configs=1, wrapped=all units, playing, no error
+  B  raw access units, adapter             -> the tone; state: configs=1, wrapped=all units, playing, no error,
+                                              the first audio after the Start stamped (unit_ms)
+  B4 raw access units, Stop, Start, no more audio, adapter -> no first audio for the latest Start
   C  ADTS frames, no adapter               -> the tone (the decoder itself works)
   D  ADTS frames, adapter                  -> the tone; frames passed as they came (adts=all, wrapped=0)
   E  raw access units without the codec configuration, adapter -> passed unchanged, counted no_config
@@ -224,6 +226,8 @@ def main():
         out, st, _ = run_case(args, work, report, "B_raw_aacfix", f_raw, 1, True)
         sec, hz = tone(out)
         need(sec > 1.5 and 900 < hz < 1150, f"B raw units + aacfix: the tone ({sec:.2f} s at {hz:.0f} Hz)")
+        need(int(st.get("unit_ms", 0)) >= int(st.get("start_ms", 1)) > 0,
+             f"B the first audio after the Start is stamped (unit_ms after start_ms): {st}")
         need(st.get("configs") == "1" and st.get("wrapped") == str(n) and st.get("push_fail") == "0"
              and st.get("errors") == "0" and int(st.get("playing", 0)) >= 1 and st.get("starts") == "1"
              and st.get("aac_players") == "1" and st.get("resolved") == "1" and st.get("no_config") == "0",
@@ -251,12 +255,19 @@ def main():
              and int(st.get("wrapped", 0)) > 70,
              f"B3 data before the audio manager's activation after a Stop/Start: kept for later by the stock "
              f"push, not counted as a failed push: {st}")
+        # A Start with no audio after music: the latest Start has no first audio (the daemon owes no PLAYING)
+        f_empty = work / "empty.frames"
+        f_empty.write_bytes(records(work / "empty1.frames", [asc] + raw[:40]).read_bytes() + struct.pack("<I", 0xFFFFFFFF))
+        out, st, _ = run_case(args, work, report, "B4_empty_start_aacfix", f_empty, 1, True)
+        need(st.get("starts") == "2" and st.get("unit_ms") == "0" and int(st.get("start_ms", 0)) > 0,
+             f"B4 music, Stop, then a Start with no audio: no first audio for the latest Start: {st}")
         out, st, _ = run_case(args, work, report, "C_adts_stock", f_adts, 1, False)
         sec, hz = tone(out)
         need(sec > 1.5 and 900 < hz < 1150, f"C ADTS frames, stock player: the tone ({sec:.2f} s at {hz:.0f} Hz)")
         out, st, _ = run_case(args, work, report, "D_adts_aacfix", f_adts, 1, True)
         sec, hz = tone(out)
-        need(sec > 1.5 and 900 < hz < 1150 and st.get("adts") == str(n) and st.get("wrapped") == "0",
+        need(sec > 1.5 and 900 < hz < 1150 and st.get("adts") == str(n) and st.get("wrapped") == "0"
+             and int(st.get("unit_ms", 0)) >= int(st.get("start_ms", 1)) > 0,
              f"D ADTS frames + aacfix: passed as they came, the tone ({sec:.2f} s at {hz:.0f} Hz): {st}")
         out, st, _ = run_case(args, work, report, "E_noconfig_aacfix", f_nocfg, 1, True)
         need(st.get("wrapped") == "0" and st.get("no_config") == "40" and st.get("bad_config") == "1",
@@ -327,7 +338,7 @@ def main():
         if fails:
             print(f"FAIL aacfix gate: {len(fails)} case(s)", flush=True)
             return 1
-        print("PASS aacfix gate: A B B2 B3 C D E F P G H Q", flush=True)
+        print("PASS aacfix gate: A B B2 B3 B4 C D E F P G H Q", flush=True)
         return 0
 
 

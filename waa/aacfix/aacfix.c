@@ -76,6 +76,7 @@ static struct {
     unsigned aac_players, pcm_media_players, pcm_media_pushes, starts, configs, bad_config, no_config, wrapped, adts,
         oversize, push_fail, errors, playing, gap_short, gap_long;
     long long start_ms, playing_ms; /* the latest AAC start and the first PLAYING after it */
+    long long unit_ms; /* the first audio buffer (not the configuration) after the latest AAC start, 0 none */
     unsigned long long aac_bytes, pcm_bytes, audio_ms; /* wrapped AAC units / PCM media payload; time between pushes */
     long long gap_max, gap_at; /* the longest gap of the newest media players and when it ended */
 } C;
@@ -146,11 +147,11 @@ static void publish_locked(void)
         "aacfix=1 pid=%d resolved=%d aac_players=%u pcm_media_players=%u starts=%u configs=%u bad_config=%u "
         "no_config=%u wrapped=%u adts=%u oversize=%u push_fail=%u errors=%u playing=%u start_ms=%lld "
         "playing_ms=%lld pcm_media_pushes=%u aac_bytes=%llu pcm_bytes=%llu audio_ms=%llu gap200=%u gap1000=%u "
-        "gap_max=%lld gap_at=%lld\n",
+        "gap_max=%lld gap_at=%lld unit_ms=%lld\n",
         (int)getpid(), n_push && n_play && n_watch && n_parse, C.aac_players, C.pcm_media_players, C.starts,
         C.configs, C.bad_config, C.no_config, C.wrapped, C.adts, C.oversize, C.push_fail, C.errors, C.playing,
         C.start_ms, C.playing_ms, C.pcm_media_pushes, C.aac_bytes, C.pcm_bytes, C.audio_ms, C.gap_short, C.gap_long,
-        C.gap_max, C.gap_at);
+        C.gap_max, C.gap_at, C.unit_ms);
     int fd = open(DIR "/state.tmp", O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0600);
     if (fd < 0) return;
     int ok = write(fd, b, (size_t)n) == n;
@@ -216,6 +217,7 @@ EXPORT int gst_media_audio_player_play(void *p, int hi, int a, int b)
         g_p[k].last = 0;
         C.starts++;
         C.start_ms = mono_ms();
+        C.unit_ms = 0;
         publish_locked();
         pthread_mutex_unlock(&g_mx);
         errno = e;
@@ -253,7 +255,10 @@ EXPORT int gst_media_audio_player_push_buffer(void *p, int hi, const uint8_t *da
              ch = size >= 2 ? (data[1] >> 3) & 15u : 0;
     int config = first && size >= 2 && size <= 5 && ot == 2 && sfi < 13 && ch >= 1 && ch <= 7;
     if (config) { g_p[k].prof = ot - 1; g_p[k].sfi = sfi; g_p[k].ch = ch; g_p[k].cfg = 1; }
-    else arrival_locked(k, now); /* every access unit is an arrival, wrapped or not */
+    else { /* every access unit is an arrival, wrapped, ADTS or passed raw */
+        arrival_locked(k, now);
+        if (!C.unit_ms) C.unit_ms = now; /* the daemon owes PLAYING only after audio of this Start */
+    }
     int have = g_p[k].cfg;
     unsigned prof = g_p[k].prof;
     sfi = g_p[k].sfi;

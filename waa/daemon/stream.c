@@ -7,7 +7,7 @@
  * (absent = stock: TURN OFF, REMOVE). The table (stream_decide):
  *   - AAC seen broken in an aac start (the adapter counted an error on the AAC player's bus, a failed
  *     or oversize push, a missing or invalid codec configuration, or no PLAYING within 5 s of the
- *     phone starting an AAC stream that carried audio) -> stock, why=aac-<what>. Lifted only by a new
+ *     first audio, wrapped or ADTS, after the phone's latest AAC Start) -> stock, why=aac-<what>. Lifted only by a new
  *     INSTALL (the installer writes aac again); TURN OFF and TURN ON keep the file.
  *   - A derived start whose session was accepted (TCP) but never reached CONNECTED counts a miss; two
  *     misses in a row without a CONNECTED derived session in between -> stock, why=derived-no-connect.
@@ -31,7 +31,7 @@
 
 static const char *const keys[] = {"pid", "starts", "wrapped", "errors", "push_fail", "oversize", "no_config",
                                    "bad_config", "pcm_media_players", "pcm_media_pushes", "aac_bytes",
-                                   "pcm_bytes", "audio_ms", "gap200", "gap1000"};
+                                   "pcm_bytes", "audio_ms", "gap200", "gap1000", "adts"};
 enum { NKEYS = sizeof keys / sizeof *keys };
 static long long base[NKEYS];   /* the adapter's counters at the end of the previous session */
 static long long base_start; /* start_ms already judged */
@@ -71,8 +71,10 @@ void stream_decide(const struct stream_in *in, struct stream_out *out)
     if (!derived || strcmp(in->file_mode, "aac")) return; /* stock starts and a lowered file: nothing */
     const char *bad = in->errors ? "aac-error" : in->push_fail ? "aac-push-fail" : in->oversize ? "aac-oversize"
                     : in->bad_config ? "aac-bad-config" : in->no_config ? "aac-no-config"
-                    /* PLAYING is owed only once audio arrived: a Start alone (a paused phone) plays nothing */
-                    : in->starts && in->wrapped && !in->playing && in->now_ms - in->start_ms >= 5000 ? "aac-not-playing"
+                    /* PLAYING is owed only once audio of the latest Start arrived: a Start alone (a paused
+                     * phone, also after earlier music of the session) plays nothing */
+                    : in->starts && in->unit_ms >= in->start_ms && in->unit_ms && !in->playing
+                      && in->now_ms - in->unit_ms >= 5000 ? "aac-not-playing"
                     /* the receiver keeps a PCM media sink beside the AAC one, but the stock player has one slot per
                      * stream id and the audio manager's activation reaches the AAC player only: media the phone
                      * sends as PCM in an aac start is never played */
@@ -124,11 +126,11 @@ static int write_mode(const char *mode, unsigned misses, const char *why)
     return 0;
 }
 static void counters(long long v[NKEYS], long long *start_ms, long long *playing_ms, long long *gap_max,
-                     long long *gap_at)
+                     long long *gap_at, long long *unit_ms)
 {
     char buf[640], path[256];
     memset(v, 0, NKEYS * sizeof *v);
-    *start_ms = *playing_ms = *gap_max = *gap_at = 0; /* an older adapter has no gap fields: none */
+    *start_ms = *playing_ms = *gap_max = *gap_at = *unit_ms = 0; /* an older adapter lacks the newer fields */
     snprintf(path, sizeof path, "%s/state", setting("WAA_AAC_DIR", "/tmp/waa-aac"));
     if (read_text(path, buf, sizeof buf) <= 0) return;
     for (unsigned i = 0; i < NKEYS; i++) field(buf, keys[i], &v[i]);
@@ -136,12 +138,13 @@ static void counters(long long v[NKEYS], long long *start_ms, long long *playing
     field(buf, "playing_ms", playing_ms);
     field(buf, "gap_max", gap_max);
     field(buf, "gap_at", gap_at);
+    field(buf, "unit_ms", unit_ms);
 }
 
 void stream_init(void)
 {
-    long long s, p, g;
-    counters(base, &s, &p, &g, &base_gap_at);
+    long long s, p, g, u;
+    counters(base, &s, &p, &g, &base_gap_at, &u);
     base_start = s;
 }
 
@@ -161,11 +164,11 @@ void stream_session_end(int accepted, int connected)
     int have = !read_mode(in.file_mode, &in.misses);
     if (!have) snprintf(in.file_mode, sizeof in.file_mode, "-");
     long long v[NKEYS];
-    counters(v, &in.start_ms, &in.playing_ms, &in.gap_max, &in.gap_at);
+    counters(v, &in.start_ms, &in.playing_ms, &in.gap_max, &in.gap_at, &in.unit_ms);
     if (v[0] != base[0]) memset(base, 0, sizeof base); /* aap_service restarted: its counts restarted */
     long long *d[] = {0, &in.starts, &in.wrapped, &in.errors, &in.push_fail, &in.oversize, &in.no_config,
                       &in.bad_config, &in.pcm_media_players, &in.pcm_media_pushes, &in.aac_bytes,
-                      &in.pcm_bytes, &in.audio_ms, &in.gap200, &in.gap1000};
+                      &in.pcm_bytes, &in.audio_ms, &in.gap200, &in.gap1000, &in.adts};
     for (unsigned i = 1; i < NKEYS; i++) *d[i] = v[i] - base[i] > 0 ? v[i] - base[i] : 0;
     if (in.start_ms <= base_start) in.start_ms = 0, in.starts = 0; /* that start was judged already */
     in.playing = in.start_ms && in.playing_ms >= in.start_ms; /* PLAYING after this AAC start */

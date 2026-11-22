@@ -823,19 +823,22 @@ WAA_STREAM_DEFAULT=stock
 WAA_VWIN_DEFAULT=8
 # waa_mode_file NAME DEFAULT RESET VALID...: waa/NAME kept when its first line is one of
 # VALID and RESET is not 1, else DEFAULT written in its place; the line in force in
-# waa_s_line.
+# waa_s_line. A new file is renamed over the old one, never removed first (adv14b2 I1):
+# a failed write leaves the old file and returns 1. Only a link or an empty directory in
+# its place goes first (mv -f would write through the one, into the other).
 waa_mode_file() {
     waa_m=$BASE/waa/$1; waa_s_line=$2; waa_m_reset=$3; shift 3
     if [ "$waa_m_reset" != 1 ] && [ -f "$waa_m" ] && [ ! -L "$waa_m" ]; then
         waa_m_now=$(sed -n '1p' "$waa_m" 2>/dev/null) || waa_m_now=
         for waa_m_ok do [ "$waa_m_now" != "$waa_m_ok" ] || { waa_s_line=$waa_m_now; return 0; }; done
     fi
-    remove_entry "$waa_m" || return 1
-    # an empty directory in its place: mv -f would move the new file into it
-    [ ! -d "$waa_m" ] || rmdir "$waa_m" || return 1
-    printf '%s\n' "$waa_s_line" > "$waa_m.new.$$" &&
+    if [ -L "$waa_m" ]; then rm -f "$waa_m" || return 1
+    elif [ -d "$waa_m" ]; then rmdir "$waa_m" || return 1; fi
+    if printf '%s\n' "$waa_s_line" > "$waa_m.new.$$" &&
         chmod 0600 "$waa_m.new.$$" && { [ -n "$ROOT" ] || chown 0 "$waa_m.new.$$"; } &&
-        mv -f "$waa_m.new.$$" "$waa_m"
+        mv -f "$waa_m.new.$$" "$waa_m"; then return 0; fi
+    rm -f "$waa_m.new.$$"
+    return 1
 }
 # stream-mode WAA_STREAM_DEFAULT and video-window WAA_VWIN_DEFAULT (RESET=1, or when absent
 # or invalid; TURN ON and rebaseline keep a valid one, also the daemon's stock), then the

@@ -347,6 +347,75 @@ class Stream(w.WithGuard):
     def test_update_cut_after_the_install_record_leaves_no_aac_advert(self):
         self.cut_leaves_stock('installed.txt')
 
+    def failing_mv(self, suffix, nth=0):
+        """PATH stand-in for mv that refuses the rename onto a path ending with `suffix` (the nth
+        such rename, 1-based; 0: every one), as a full or failing flash would; the rest run."""
+        stub = self.root.parent / 'mv-bin'
+        stub.mkdir(exist_ok=True)
+        count = self.root.parent / 'mv-count'
+        count.write_text('')
+        (stub / 'mv').write_text('#!/bin/sh\nfor a; do last=$a; done\n'
+                                 'case "$last" in *%s) echo x >> %s\n'
+                                 '  n=$(wc -l < %s); [ %d != 0 ] && [ "$n" != %d ] || exit 1;; esac\n'
+                                 'exec /bin/mv "$@"\n' % (suffix, count, count, nth, nth))
+        (stub / 'mv').chmod(0o755)
+        return patch.dict(os.environ, {'PATH': '%s:%s' % (stub, os.environ['PATH'])})
+
+    def test_install_ending_on_keeps_the_verified_selection(self):
+        """adv14b2 codex I1: INSTALL resets and checks the selection before it publishes; one that
+        ends with wireless on keeps it (no second reset at the end). Before, the end rewrote both
+        files again, removing each first and ignoring a failure: a refused second rename of
+        video-window left none at all, and the trial ran the stock window."""
+        self.menu1()
+        with self.failing_mv('waa/video-window', nth=2):
+            r = self.i.install(target=True)
+        self.assertIn('Wireless AA (optional) prepared', r.stdout)
+        self.assertEqual((self.files(), self.mode(), self.vwin()), (['stream-mode', 'video-window'], 'stock\n', '8\n'))
+
+    def test_install_end_state_for_every_earlier_selection(self):
+        """INSTALL's end (adv14b2 I1: the keeping preparation, no second reset) leaves the same as
+        the old forced second reset for every cell: wireless on or off, stream-mode absent, stock,
+        aac or invalid, video-window absent, 8, the daemon's stock or invalid. On: stock and 8, no
+        derived file; off: none."""
+        self.menu1()
+        modes = {'absent': None, 'stock': 'stock\nwhy=aac-error\n', 'aac': 'aac\n', 'invalid': 'mp3\n'}
+        wins = {'absent': None, '8': '8\n', 'stock': 'stock\nwhy=vwin-no-video\n', 'invalid': '13\n'}
+        for on in (True, False):
+            for mname, mode in modes.items():
+                for wname, win in wins.items():
+                    with self.subTest(on=on, mode=mname, window=wname):
+                        if not on:
+                            self.turn_off()
+                        for name, text in (('stream-mode', mode), ('video-window', win)):
+                            f = self.base / 'waa' / name
+                            f.unlink(missing_ok=True)
+                            if text is not None:
+                                f.write_text(text)
+                        if mname == 'aac':
+                            self.rebaseline() if on else None
+                        self.i.install(target=True)
+                        if on:
+                            self.assertEqual((self.files(), self.mode(), self.vwin()),
+                                             (['stream-mode', 'video-window'], 'stock\n', '8\n'))
+                        else:
+                            self.assertEqual(self.files(), [])
+                            self.pass_probation()
+                            self.turn_on()
+                        self.assert_no_aac_advert()
+
+    def test_a_refused_rename_keeps_the_old_file(self):
+        """A mode file is replaced by a new file renamed over it, never removed first: a rename that
+        fails leaves the old file (TURN ON over an invalid video-window: the preload then runs the
+        stock window, as for an absent one; before, the old file was gone first)."""
+        self.menu1()
+        self.turn_off()
+        (self.base / 'waa/video-window').write_text('13\n')
+        with self.failing_mv('waa/video-window'):
+            subprocess.run(['sh', str(self.bundle / 'waa_arm.sh')], capture_output=True, stdin=subprocess.DEVNULL,
+                           env=dict(self.env, PATH=os.environ['PATH']))
+        self.assertEqual((self.base / 'waa/video-window').read_text(), '13\n')
+        self.assertFalse(list((self.base / 'waa').glob('*.new.*')))
+
     def test_directory_at_the_mode_path_is_replaced(self):
         self.menu1()
         self.turn_off()

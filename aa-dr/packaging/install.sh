@@ -497,10 +497,18 @@ if [ "$WAA" = 1 ] && [ "$WAA_CHECK" = ok ]; then
         fi
     fi
 fi
-# The stream files follow guard/waa-on as this INSTALL leaves it (a new INSTALL:
-# stream-mode stock, no derived file, also over an aac); a WAA dropped to 0
-# removed them above.
-if [ "$WAA" = 1 ]; then waa_stream_sync 1 || :; fi
+# The stream files follow guard/waa-on as this INSTALL leaves it; a WAA dropped to 0
+# removed them above. On: the selection reset and checked before publishing stays (adv14b2
+# I1: no second reset; the keeping preparation writes only what is absent, as after a fresh
+# install, and no derived file for stock). Off: none.
+if [ "$WAA" = 1 ]; then
+    if [ -f "$BASE/guard/waa-on" ] && [ ! -L "$BASE/guard/waa-on" ]; then
+        waa_stream_prepare 0 ||
+            echo 'Wireless AA: the stream settings could not be written; the next start may run the stock audio and video window.'
+    else
+        waa_stream_remove || echo 'Warning: an old wireless stream setting could not be removed (wireless is off).'
+    fi
+fi
 if [ "$MODE" != OFF ] && [ "$POLICY" = one-boot ]; then
     if ! record_arm_boot; then
         rm -f "$BASE/guard/arm" || fail 'Arming boot marker failed and arm could not be revoked'

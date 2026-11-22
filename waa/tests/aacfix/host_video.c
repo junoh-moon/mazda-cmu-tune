@@ -329,28 +329,85 @@ static void forked_child(void)
     printf("ok a child forked during a stalled write runs push, play and deinit at once (%lld us)\n", took);
 }
 
-/* the publisher thread could not be made (RLIMIT_NPROC 0: every thread creation fails): the hooks publish the
- * session's edges themselves (a try-lock, nothing else holds it here): the play and the deinit are in the file when
- * they return */
+/* the state file's text ("" when absent) */
+static const char *line(void)
+{
+    static char buf[8192];
+    char path[512];
+    snprintf(path, sizeof path, "%s/video", dir);
+    FILE *f = fopen(path, "r");
+    size_t n = f ? fread(buf, 1, sizeof buf - 1, f) : 0;
+    if (f) fclose(f);
+    buf[n] = 0;
+    return buf;
+}
+
+/* Codex V1: a play on a fresh record and no frame: published complete (gate.py checks every key the daemon reads in
+ * the "line" outputs), and its deinit keeps starts=1 and ends it */
+static void play_only(void)
+{
+    long long sid = next_sid++;
+    gst_media_video_player_play((void *)1, 0, 0, 0);
+    for (long long until = now_us() + 3000000; state("sid") != sid && now_us() < until;) usleep(2000);
+    printf("line play-only: %s", line());
+    CHECK(state("sid") == sid && state("ended") == 0 && state("starts") == 1 && state("frames") == 0 &&
+          strstr(line(), " pub=thread "), "the play-only record: %s", line());
+    gst_media_video_player_deinit((void *)1, 0, 0, 0);
+    ended(sid);
+    printf("line play-only ended: %s", line());
+    CHECK(state("sid") == sid && state("ended") == 1 && state("starts") == 1 && state("frames") == 0,
+          "the play-only record's end: %s", line());
+    printf("ok a play without a frame is published whole (starts=1 frames=0), its deinit ends it with starts=1\n");
+}
+
+/* a stock thread (aap_service cancels its threads with deferred cancellation: Fable F5) that publishes a play
+ * without the publisher thread and is cancelled inside the stalled write */
+static volatile int go;
+static void *cancelled_play(void *arg)
+{
+    (void)arg;
+    while (!go) usleep(1000);
+    gst_media_video_player_play((void *)1, 0, 0, 0);
+    for (;;) usleep(1000);
+    return 0;
+}
+/* the publisher thread could not be made (RLIMIT_NPROC 0: every thread creation fails): the frames publish nothing
+ * (Codex P1: no formatting or file write on the frame path), the play and the deinit publish the session's edges
+ * themselves (a try-lock) and are in the file when they return, with pub=edges; a thread cancelled while it
+ * publishes leaves no lock behind and its publication whole */
 static int no_thread(void)
 {
     struct rlimit r = {0, 0};
-    pthread_t t;
-    if (setrlimit(RLIMIT_NPROC, &r) || !pthread_create(&t, 0, arrivals, 0)) {
+    pthread_t t, x;
+    pthread_create(&t, 0, cancelled_play, 0);
+    if (setrlimit(RLIMIT_NPROC, &r) || !pthread_create(&x, 0, arrivals, 0)) {
         printf("FAIL a thread can still be made\nVIDEO FAIL\n");
         return 1;
     }
-    push(0), push(0);
+    slow_ms = 400;
+    go = 1;
+    for (long long until = now_us() + 3000000; !in_slow && now_us() < until;) usleep(1000);
+    pthread_cancel(t);
+    pthread_join(t, 0);
+    slow_ms = 0;
+    long long c_starts = state("starts"), c_frames = state("frames");
+    count_tid = tid();
+    for (long long until = now_us() + 1300000; now_us() < until;) push(0), usleep(50000); /* across a second */
+    unsigned io = counted;
+    count_tid = 0;
     gst_media_video_player_play((void *)1, 0, 0, 0);
     long long starts = state("starts"), frames = state("frames");
     push(0);
     gst_media_video_player_deinit((void *)1, 0, 0, 0);
-    if (!(starts == 1 && frames == 2 && state("sid") == 1 && state("ended") == 1 && state("frames") == 3)) {
-        printf("FAIL no_thread: play starts=%lld frames=%lld; deinit sid=%lld ended=%lld frames=%lld\nVIDEO FAIL\n",
-               starts, frames, state("sid"), state("ended"), state("frames"));
+    long long all = state("frames");
+    if (!(c_starts == 1 && c_frames == 0 && io == 0 && starts == 2 && frames >= 20 && state("sid") == 1 &&
+          state("ended") == 1 && all == frames + 1 && strstr(line(), " pub=edges "))) {
+        printf("FAIL no_thread: cancelled play starts=%lld frames=%lld; %u publications from frames; play starts=%lld "
+               "frames=%lld; deinit: %s\nVIDEO FAIL\n", c_starts, c_frames, io, starts, frames, line());
         return 1;
     }
-    printf("ok without the publisher thread the play and the deinit publish themselves\nVIDEO PASS\n");
+    printf("ok without the publisher thread frames publish nothing, the play and the deinit publish themselves "
+           "(pub=edges), also after a thread was cancelled inside a publication\nVIDEO PASS\n");
     return 0;
 }
 
@@ -372,6 +429,7 @@ int main(int argc, char **argv)
     play_deinit_not_held();
     forked_child();
     play_and_probe(shown);
+    play_only();
     extreme(argc > 2 && !strcmp(argv[2], "small"));
     stack_margin();
     printf(fails ? "VIDEO FAIL\n" : "VIDEO PASS\n");

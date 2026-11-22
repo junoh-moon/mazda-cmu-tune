@@ -49,17 +49,20 @@ Cases (the decoded audio goes to the ALSA stand-in, a raw file; a tone near 1 kH
      0.10.0's libpatch-aap_service.so preloaded after the adapter as on the owner's car (its push_buffer,
      sem_timedwait and snd_pcm_* hooks; its libpatch.conf beside it): the tone, the same counts
   S  host_slots.c: the adapter built for the host in front of standin.c, a player object at a fixed address
-     (a replacement player at the same address, which the qemu allocator does not reproduce), and the offer
-     guard unarmed
+     (a replacement player at the same address, which the qemu allocator does not reproduce), the offer
+     guard unarmed, and a thread cancelled inside the state write (no lock left behind: Fable F5)
   VH host_video.c: vidmon.c built for the host (AddressSanitizer) in front of vstandin.c, the arrival hook and the
      display probe on two threads: a publication stalled in a slow state directory holds up neither the display
      probe nor the arrival hook nor play and deinit (the hooks only wake a publisher thread, which writes the file;
      the session's end with its last frames reaches the file after the stall: hy4 F4); without the thread (its
      creation fails) play and deinit publish themselves with a try-lock; the publisher runs SCHED_OTHER whatever
      the thread that made it, uses at most 16 KiB of its 64 KiB stack, replaces a video.tmp left behind; a child
-     forked during a stalled write runs the hooks without waiting; a refused play is no start; the probe
-     count is the session's own sink's; ten gaps with extreme phone timestamps: written whole with the car's 4096-byte line, and nothing written (no cut line, no write past the
-     buffer) when built with a smaller line buffer
+     forked during a stalled write runs the hooks without waiting; without the thread the frames publish nothing
+     (pub=edges, Codex P1) and a thread cancelled in a publication leaves no lock (Fable F5); a play without a
+     frame is published with every daemon key and its deinit keeps starts=1 (Codex V1); a refused play is no start;
+     the probe count is the session's own sink's; ten gaps with extreme phone timestamps: written whole with the
+     car's 4096-byte line, and nothing written (no cut line, no write past the buffer) when built with a smaller line
+     buffer
 Arrival gaps are checked against the driver's own clock, not against the planned sleeps: the driver records
 CLOCK_MONOTONIC just before and after each push (pushes.txt), and the adapter reads the same clock inside the
 push, so every gap the adapter can have measured lies in a known interval (plus 1 ms for its truncation to
@@ -227,7 +230,7 @@ def host_slots(work, report):
                     str(host / "libwaa-aacfix.so"), *[str(AACFIX / c) for c in AACFIX_SOURCES], "-ldl",
                     "-lpthread"], check=True)
     subprocess.run(["cc", *flags, "-rdynamic", "-o", str(host / "host_slots"), str(HERE / "host_slots.c"),
-                    f"-L{host}", "-laap_adplayer", f"-Wl,-rpath,{host}", "-ldl"], check=True)
+                    f"-L{host}", "-laap_adplayer", f"-Wl,-rpath,{host}", "-ldl", "-lpthread"], check=True)
     r = subprocess.run([str(host / "host_slots"), str(host / "state"), str(host / "waa/aap-ucp.aac.xml"),
                         str(host / "etc/aap_system_attributes_UCP.xml")], capture_output=True, text=True, timeout=60,
                        env={"PATH": "/usr/bin:/bin", "LD_PRELOAD": str(host / "libwaa-aacfix.so")})
@@ -258,6 +261,15 @@ def host_video(work, report):
         (report / f"VH_{name}.log").write_text(r.stdout + r.stderr)
         ok = ok and r.returncode == 0 and "VIDEO PASS" in r.stdout
         text += f"{name}:\n" + r.stdout + r.stderr[-3000:]
+        # the lines host_video shows (a play without a frame, Codex V1): every key the daemon reads, the four
+        # per-second lists of 64 numbers each (waa/daemon/video.c read_state, list)
+        keys = daemon_video_keys()
+        for out in (x for x in r.stdout.splitlines() if x.startswith("line ")):
+            st = state_text_of(out.split(": ", 1)[1])
+            whole = bool(keys) and all(k in st for k in keys) and all(
+                re.fullmatch(r"\d+(,\d+){63}", st.get(k, "")) for k in ("fin", "fout", "kib", "fmax"))
+            ok = ok and whole
+            text += f"{'ok' if whole else 'FAIL'} every daemon key and four 64-second lists: {out[:60]}\n"
     return ok, text
 
 
@@ -338,13 +350,11 @@ def video_case(args, work, report, need):
          and t1.count("TEST play rc=1") == 1 and t1.count("TEST deinit rc=1") == 2 and not s0 and not e0,
          f"V the stock video push delivers the same {len(sent)} bytes and return codes with and without the "
          f"adapter ({len(plain)} / {len(fixed)} bytes; {t0} / {t1}); no video state without it")
-    keys = re.search(r"video_keys\[\] = \{([^}]*)\}", (HERE.parent.parent / "daemon/video.c").read_text()
-                     if (HERE.parent.parent / "daemon/video.c").exists() else "")
-    keys = re.findall(r'"([a-z_0-9]+)"', keys[1]) if keys else []
+    keys = daemon_video_keys()
     need(keys and all(k in s1 for k in keys) and all(k in e1 for k in keys),
          f"V the state carries every key the daemon reads ({keys}): {sorted(s1)}")
     num = lambda st, k: int(st.get(k, -1))
-    need(s1.get("vidmon") == "1" and s1.get("resolved") == "1" and num(s1, "sid") == 1 and num(s1, "ended") == 1
+    need(s1.get("vidmon") == "1" and s1.get("resolved") == "1" and s1.get("pub") == "thread" and num(s1, "sid") == 1 and num(s1, "ended") == 1
          and num(s1, "frames") == len(first) and num(s1, "bytes") == sum(map(len, first))
          and num(s1, "keys") == 2 and num(s1, "frame_max") == 50000 and num(s1, "starts") == 0
          and num(s1, "fails") == 0 and num(s1, "probe") == 1 and num(s1, "out") == len(first),
@@ -390,7 +400,18 @@ def video_case(args, work, report, need):
 
 
 def state_text(p):
-    return dict(kv.split("=", 1) for kv in p.read_text().split()) if p.exists() else {}
+    return state_text_of(p.read_text()) if p.exists() else {}
+
+
+def state_text_of(text):
+    return dict(kv.split("=", 1) for kv in text.split() if "=" in kv)
+
+
+def daemon_video_keys():
+    """Every key waa/daemon/video.c reads from the video state (its video_keys[])."""
+    src = HERE.parent.parent / "daemon/video.c"
+    keys = re.search(r"video_keys\[\] = \{([^}]*)\}", src.read_text() if src.exists() else "")
+    return re.findall(r'"([a-z_0-9]+)"', keys[1]) if keys else []
 
 
 def main():

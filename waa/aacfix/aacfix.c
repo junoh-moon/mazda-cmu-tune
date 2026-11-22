@@ -222,8 +222,18 @@ __attribute__((constructor)) static void resolve(void)
 }
 
 /* g_mx held. A private directory of this uid; the file replaced by rename. Errors are ignored: the counts
- * stay dirty, and the once-a-second rule counts from this attempt, so a failing file costs no more tries. */
+ * stay dirty, and the once-a-second rule counts from this attempt, so a failing file costs no more tries.
+ * The write runs on aap_service's audio threads, which it cancels (deferred; Fable F5): cancellation is off for it,
+ * so a cancelled thread never leaves g_mx locked (every later audio hook would wait for good). */
+static void write_state(void);
 static void publish_locked(void)
+{
+    int c;
+    pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &c);
+    write_state();
+    pthread_setcancelstate(c, 0);
+}
+static void write_state(void)
 {
     struct stat st;
     g_published = mono_ms();

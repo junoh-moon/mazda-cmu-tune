@@ -223,10 +223,11 @@ static void write_snap(void)
 #define ADD(x) do { at += (x); if (at >= (int)sizeof b - 1) return; } while (0)
     int at = 0;
     ADD(snprintf(b, sizeof b,
-        "vidmon=1 pid=%d resolved=%d probe=%u sid=%u ended=%u starts=%u frames=%u out=%u bytes=%llu keys=%u "
+        "vidmon=1 pid=%d resolved=%d pub=%s probe=%u sid=%u ended=%u starts=%u frames=%u out=%u bytes=%llu keys=%u "
         "fails=%u frame_max=%u gap100=%u gap250=%u gap500=%u gap_max=%u gap_at=%lld out_gap100=%u out_gap250=%u "
         "out_gap500=%u out_max=%u out_at=%lld first_ms=%lld last_ms=%lld sec=%lld fin=",
-        (int)getpid(), n_push && n_play && n_deinit && n_make && n_pad && n_probe && n_unref, s_probes, S.sid, S.ended,
+        (int)getpid(), n_push && n_play && n_deinit && n_make && n_pad && n_probe && n_unref,
+        q_running ? "thread" : "edges", s_probes, S.sid, S.ended,
         S.starts, S.in.frames, S.out.frames, S.bytes, S.keys, S.fails, S.frame_max, S.in.g100, S.in.g250,
         S.in.g500, S.in.max, S.in.at, S.out.g100, S.out.g250, S.out.g500, S.out.max, S.out.at, S.first_ms,
         S.last_ms, S.sec));
@@ -324,10 +325,11 @@ static void start_publisher(void) /* once, at a hook's first request (after any 
     pthread_sigmask(SIG_SETMASK, &old, 0);
     pthread_attr_destroy(&a);
 }
-/* a hook asks for a publication (v_mx not held): it wakes the publisher; without the thread (its creation failed) it
- * publishes here with a try-lock, never waiting: a publication running elsewhere sees the request after its write
- * (publish_due), or this loop takes p_mx when that one has let it go */
-static void publish_ask(void)
+/* a hook asks for a publication (v_mx not held): it wakes the publisher. Without the thread (its creation failed:
+ * the state says pub=edges) only play and deinit (edge) publish, here, with a try-lock, never waiting: a publication
+ * running elsewhere sees the request after its write (publish_due), or this loop takes p_mx when that one has let it
+ * go. The frames publish nothing then (Codex P1): their counts wait in memory for the next edge. */
+static void publish_ask(int edge)
 {
     pthread_once(&q_once, start_publisher);
     if (q_running) {
@@ -337,14 +339,18 @@ static void publish_ask(void)
         pthread_mutex_unlock(&q_mx);
         return;
     }
+    if (!edge) return;
+    int c; /* Fable F5: aap_service cancels its threads (deferred): never cancelled in the write while p_mx is held */
+    pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &c);
     while (!pthread_mutex_trylock(&p_mx)) {
         publish_due();
         pthread_mutex_unlock(&p_mx);
         pthread_mutex_lock(&v_mx);
         int more = e_pending || v_force;
         pthread_mutex_unlock(&v_mx);
-        if (!more) return;
+        if (!more) break;
     }
+    pthread_setcancelstate(c, 0);
 }
 
 static void arrival(const uint8_t *d, size_t n, long long ts)
@@ -410,7 +416,7 @@ EXPORT int gst_media_video_player_appsrc_push_buffer(void *p, int hi, const uint
         int due = V.sec != V.pub_sec && V.sec != V.asked;
         if (due) V.asked = V.sec;
         pthread_mutex_unlock(&v_mx);
-        if (due) publish_ask();
+        if (due) publish_ask(0);
         errno = e;
     }
     return r;
@@ -431,7 +437,7 @@ EXPORT int gst_media_video_player_play(void *p, int hi, int a, int b)
     V.starts += !r; /* a play the stock refused is no start */
     v_force = 1;
     pthread_mutex_unlock(&v_mx);
-    publish_ask();
+    publish_ask(1);
     errno = e;
     return r;
 }
@@ -451,7 +457,7 @@ EXPORT int gst_media_video_player_deinit(void *p, int hi, int a, int b)
     }
     g_probes = 0; /* the next session's pipeline makes its own sink */
     pthread_mutex_unlock(&v_mx);
-    if (due) publish_ask();
+    if (due) publish_ask(1);
     errno = e;
     return n_deinit(p, hi, a, b);
 }

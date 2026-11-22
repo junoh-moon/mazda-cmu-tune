@@ -96,6 +96,10 @@ to unknown players sets `stream-mode` to `stock` for the next start (`why=aac-<w
 the mode is dormant in this release, no installer path writes it (INSTALL writes `stock`, `aa-dr/packaging/common.sh` `WAA_STREAM_DEFAULT`; TURN OFF, TURN ON and a
 rebaseline keep the file). A later release enables it by writing `aac` as the first line of `stream-mode`, which
 `aa-dr/packaging/common.sh` `waa_stream_prepare` keeps at TURN ON and a rebaseline and derives the files from.
+The state is written on the audio thread that changed a count, under the adapter's mutex (a tmpfs write of about
+800 bytes, at most about once a second), with cancellation disabled for the write (Fable F5: a cancelled audio
+thread would otherwise leave the mutex locked and stop every later push; gate case S). It stays there: handing it
+to the video publisher thread would change when the daemon and the gate see the counts.
 
 Arrival evidence (read-only, for the owner's questions "when and how long did the sound cut" and "what bitrate";
 the daemon never falls back on it): for AAC players and the PCM media player (stream 0xa03), each media push
@@ -167,8 +171,14 @@ share, before a next frame can start the next record) and the publisher writes i
 it is due. A deinit is in the file after at most the write running at that moment plus its own (two writes; on
 tmpfs well under a second, checked within 1 s by case V); the frames counted before the deinit are in it. A record
 kept aside is replaced only by the next deinit, so only a whole session shorter than one stalled write could be
-lost. Without the thread (its creation failed) the hook that asks publishes itself with a try-lock, never waiting;
-when the lock is busy, its holder sees the request after its write.
+lost. Without the thread (its creation failed; the line says `pub=edges`, else `pub=thread`) the frames publish
+nothing (Codex P1: no formatting or file write on the frame path; their counts wait in memory) and play and deinit
+publish themselves with a try-lock, never waiting; when the lock is busy, its holder sees the request after its
+write. aap_service cancels its threads (deferred cancellation, Fable F5): no hook holds one of our mutexes across a
+cancellation point, and the one write that does run under a mutex on a stock thread (that fallback, the audio
+state below, chswap's state) runs with cancellation disabled, so a cancelled thread never leaves a lock behind (VH,
+S). A play without any frame is published whole (`starts=1 frames=0`, `sec=-1`, the four lists 64 zeros, `worst=-`),
+and its deinit keeps `starts=1` with `ended=1` (Codex V1; the daemon judges such a record, `waa/daemon/video.c`).
 The publisher thread: made with `PTHREAD_EXPLICIT_SCHED` and `SCHED_OTHER` (not the scheduling of the thread that
 asks first: aap_service runs some threads at real-time priorities; the inherited attributes only if the explicit ones
 are refused). Stack: its deepest call is the line of ten gaps; our frames are about 1 KB on ARM (`-fstack-usage`:

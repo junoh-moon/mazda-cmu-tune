@@ -70,6 +70,23 @@ int clock_gettime(clockid_t id, struct timespec *ts)
     }
     return rc;
 }
+/* WAA_TEST_OPENS: every path the coordinator opens, one a line (the sampler's
+   reads per second are counted from it). */
+static void note_open(const char *path)
+{
+    static int (*real_open)(const char *, int, ...);
+    const char *log = getenv("WAA_TEST_OPENS");
+    if (!log || !coordinator || getpid() != coordinator)
+        return;
+    if (!real_open)
+        real_open = dlsym(RTLD_NEXT, "open");
+    int fd = real_open(log, O_WRONLY | O_APPEND | O_CREAT | O_CLOEXEC, 0600);
+    if (fd >= 0) {
+        if (write(fd, path, strlen(path)) < 0 || write(fd, "\n", 1) < 0) {}
+        close(fd);
+    }
+}
+
 /* The same-path redial fixture reserves both Unix98 PTYs before dialing.
    Route only the first open to the original slave. A real master close then
    hangs it up without racing other users of the shared devpts allocator. */
@@ -85,6 +102,7 @@ int open(const char *path, int flags, ...)
         mode = va_arg(args, mode_t);
         va_end(args);
     }
+    note_open(path);
     const char *first = getenv("WAA_TEST_FIRST_PTY");
     if (first && !strncmp(path, "/dev/pts/", 9)) {
         int fd = real_open(first, flags, mode);
@@ -234,10 +252,83 @@ static const char *fixture_file(const char *name, const char *sub)
     return p;
 }
 
+#ifdef TEST_PRELOAD
+/* WAA_TEST_DIAG: the kernel's inet_diag for the daemon's receive-queue
+   sampler. A file line "<local ip> <local port> <remote ip> <remote port> <rxq>"
+   is the one established connection the kernel knows; an exact TCPDIAG_GETSOCK
+   (18) request for exactly that pair (legacy struct inet_diag_req, as the car's
+   3.0 kernel takes it; cookie "none") is answered with an inet_diag_msg whose
+   idiag_rqueue is rxq, anything else with NLMSG_ERROR -ENOENT. The reply goes
+   through a Unix datagram pair standing for the netlink socket. */
+static int diag_fd = -1, diag_peer = -1;
+
+ssize_t sendto(int fd, const void *buf, size_t n, int flags, const struct sockaddr *to, socklen_t len)
+{
+    static ssize_t (*real)(int, const void *, size_t, int, const struct sockaddr *, socklen_t);
+    if (!real)
+        real = dlsym(RTLD_NEXT, "sendto");
+    if (fd < 0 || fd != diag_fd)
+        return real(fd, buf, n, flags, to, len);
+    const unsigned char *q = buf;
+    uint32_t want_l = 0, want_r = 0, rxq = 0;
+    unsigned lport = 0, rport = 0;
+    char l[32], r[32];
+    FILE *f = __real_fopen(getenv("WAA_TEST_DIAG"), "r");
+    int have = f && fscanf(f, "%31s %u %31s %u %u", l, &lport, r, &rport, &rxq) == 5;
+    if (f)
+        fclose(f);
+    if (have) {
+        want_l = inet_addr(l);
+        want_r = inet_addr(r);
+    }
+    uint16_t type, nflags, sport, dport;
+    uint32_t seq, src, dst, c0, c1;
+    memcpy(&type, q + 4, 2);
+    memcpy(&nflags, q + 6, 2);
+    memcpy(&seq, q + 8, 4);
+    memcpy(&sport, q + 20, 2);
+    memcpy(&dport, q + 22, 2);
+    memcpy(&src, q + 24, 4);
+    memcpy(&dst, q + 40, 4);
+    memcpy(&c0, q + 60, 4);
+    memcpy(&c1, q + 64, 4);
+    int match = have && n == 76 && type == 18 && nflags == 1 && q[16] == AF_INET && src == want_l &&
+                dst == want_r && sport == htons(lport) && dport == htons(rport) && c0 == ~0u && c1 == ~0u;
+    unsigned char out[16 + 72] = {0};
+    uint32_t total = match ? 16 + 72 : 16 + 20;
+    uint16_t rtype = match ? 18 : 2;
+    memcpy(out, &total, 4);
+    memcpy(out + 4, &rtype, 2);
+    memcpy(out + 8, &seq, 4);
+    if (match) {
+        out[16] = AF_INET;
+        out[17] = 1; /* TCP_ESTABLISHED */
+        memcpy(out + 16 + 56, &rxq, 4);
+    } else {
+        int32_t err = -ENOENT;
+        memcpy(out + 16, &err, 4);
+        memcpy(out + 20, q, 16);
+    }
+    if (write(diag_peer, out, total) != (ssize_t)total)
+        return -1;
+    return (ssize_t)n;
+}
+#endif
+
 int __wrap_socket(int family, int type, int protocol)
 {
     if (family == AF_INET && protocol == IPPROTO_RAW)
         return __real_socket(family, SOCK_DGRAM, 0);
+#ifdef TEST_PRELOAD
+    if (family == AF_NETLINK && protocol == 4 && getenv("WAA_TEST_DIAG")) {
+        int sv[2];
+        if (socketpair(AF_UNIX, SOCK_DGRAM | (type & (SOCK_CLOEXEC | SOCK_NONBLOCK)), 0, sv))
+            return -1;
+        diag_fd = sv[0];
+        diag_peer = sv[1];
+        return sv[0];
+    }
+#endif
     return __real_socket(family, type, protocol);
 }
 
@@ -317,5 +408,8 @@ int __wrap_getsockopt(int fd, int level, int opt, void *out, socklen_t *len)
 
 FILE *__wrap_fopen(const char *path, const char *mode)
 {
+#ifdef TEST_PRELOAD
+    note_open(path);
+#endif
     return __real_fopen(!strcmp(path, "/proc/net/udp") ? "udp" : !strcmp(path, "/proc/net/arp") ? fixture_file("arp", "net/") : path, mode);
 }

@@ -11,7 +11,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <arpa/inet.h>
+#include <linux/netlink.h>
 #include <sys/mount.h>
+#include <sys/socket.h>
 #include <sys/prctl.h>
 #include <sys/resource.h>
 #include <sys/wait.h>
@@ -303,7 +306,19 @@ static void task_sample(const char *transport, struct snapshot *snap)
    reader). Every second, in memory only and without spawning: wlan0's rx
    bytes, the receiver connection's receive queue and, with debugfs, the
    firmware's power-save map of the station. The minute sample writes one
-   summary row; the radio commands run afterwards in one bounded child. */
+   summary row; the radio commands run afterwards in one bounded child.
+   Budget: at most about 1 % of one core. Per second: one sysfs counter, one
+   debugfs driver_state read (kmalloc, the driver mutex, 37 scnprintf; no chip
+   wake, no SDIO: stock wl12xx.ko driver_state_read), one listing of the
+   debugfs stations directory and one inet_diag exact lookup (a hash lookup).
+   Never /proc/net/tcp per second: on the car's 3.0 kernel each read walks the
+   whole established hash (131072 buckets, kernel-log "TCP established hash
+   table entries"), at least twice per open; the v1.6.3 build did that every
+   second and the daemon used ~690 ticks a minute, almost all kernel time
+   (cmu-20261123-f7c4 daemon.log task rows; 7-20 before). It is read once per
+   session to find the receiver's connection, and again at most once a minute
+   while that connection is unknown. cpu_ms on the minute row is the daemon's
+   own CPU, so this cost cannot go unseen again. */
 enum { LINK_SECONDS = 64, PROBE_LIMIT_S = 50 };
 enum { PROBE_STA = 1, PROBE_RTT = 2, PROBE_NOISE = 4 };
 static const char *const tcpx_key[] = {"TCPOFOQueue", "DelayedACKs", "TCPTimeouts",
@@ -318,6 +333,10 @@ static struct {
     unsigned rxq_max, rxq_n, ps_set, ps_n, txq_max, bt_set, bt_n;
     unsigned long long rxq_sum, txq_sum;
     unsigned phone; /* the receiver's peer, as /proc/net/tcp prints it; never logged */
+    unsigned local, lport, rport; /* the receiver's connection (found once), memory only */
+    int diag;                     /* inet_diag netlink socket + 1; 0 none */
+    unsigned diag_seq;
+    long long cpu_ms;             /* getrusage user+system at the last minute row */
     long long tcpx[NTCPX];
     char debugfs[256], phy[32], sta[64]; /* sta: the station's directory name, memory only */
 } wl;
@@ -484,6 +503,85 @@ static void driver_state(void)
         wl.txq_max = txq;
 }
 
+/* The receiver's established connection in /proc/net/tcp (one walk of the
+   kernel's tables): its address pair stays in memory. 1 found. */
+int receiver_find(void)
+{
+    FILE *fp = proc_file("net/tcp");
+    char line[256];
+    wl.lport = 0;
+    while (fp && fgets(line, sizeof line, fp)) {
+        unsigned la, lp, ra, rp, st;
+        if (sscanf(line, " %*u: %8x:%4x %8x:%4x %2x", &la, &lp, &ra, &rp, &st) == 5 && lp == RECEIVER_PORT &&
+            st == 1) {
+            wl.local = la; /* as printed: the address's bytes in memory order */
+            wl.phone = ra;
+            wl.lport = lp;
+            wl.rport = rp;
+            break;
+        }
+    }
+    if (fp)
+        fclose(fp);
+    return wl.lport != 0;
+}
+
+/* Its receive queue (rcv_nxt - copied_seq, the rx_queue column of
+   /proc/net/tcp) by one exact inet_diag request: TCPDIAG_GETSOCK with the
+   legacy struct inet_diag_req that the 3.0 kernel takes (inet_diag and
+   tcp_diag are built in: modules.builtin), no cookie. -1: no answer (gone). */
+long receiver_rxq(void)
+{
+    struct {
+        struct nlmsghdr h;
+        uint8_t family, src_len, dst_len, ext;
+        uint16_t sport, dport;
+        uint32_t src[4], dst[4], ifindex, cookie[2], states, dbs;
+    } q;
+    if (!wl.lport)
+        return -1;
+    if (!wl.diag) {
+        int fd = socket(AF_NETLINK, SOCK_DGRAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 4 /* NETLINK_INET_DIAG */);
+        if (fd < 0)
+            return -1;
+        wl.diag = fd + 1;
+    }
+    memset(&q, 0, sizeof q);
+    q.h.nlmsg_len = sizeof q;
+    q.h.nlmsg_type = 18; /* TCPDIAG_GETSOCK */
+    q.h.nlmsg_flags = NLM_F_REQUEST;
+    q.h.nlmsg_seq = ++wl.diag_seq;
+    q.family = AF_INET;
+    q.sport = htons((uint16_t)wl.lport);
+    q.dport = htons((uint16_t)wl.rport);
+    q.src[0] = wl.local;
+    q.dst[0] = wl.phone;
+    q.cookie[0] = q.cookie[1] = ~0u; /* INET_DIAG_NOCOOKIE */
+    q.states = ~0u;
+    struct sockaddr_nl kernel = {.nl_family = AF_NETLINK};
+    if (sendto(wl.diag - 1, &q, sizeof q, 0, (struct sockaddr *)&kernel, sizeof kernel) != (ssize_t)sizeof q)
+        return -1;
+    union {
+        struct nlmsghdr h;
+        unsigned char b[512];
+    } r;
+    /* The kernel answers inside sendto: the reply is queued already. Older
+       replies (a lost earlier answer) are skipped by their sequence number. */
+    for (int tries = 0; tries < 4; tries++) {
+        ssize_t n = recv(wl.diag - 1, &r, sizeof r, MSG_DONTWAIT);
+        if (n < (ssize_t)sizeof r.h || r.h.nlmsg_len > (size_t)n)
+            return -1;
+        if (r.h.nlmsg_seq != q.h.nlmsg_seq)
+            continue;
+        if (r.h.nlmsg_type != 18 || r.h.nlmsg_len < NLMSG_HDRLEN + 72)
+            return -1;
+        uint32_t rq;
+        memcpy(&rq, r.b + NLMSG_HDRLEN + 56, sizeof rq); /* inet_diag_msg.idiag_rqueue */
+        return rq;
+    }
+    return -1;
+}
+
 static void link_second(int64_t now)
 {
     long long rx = wlan_counter("rx_bytes");
@@ -492,27 +590,15 @@ static void link_second(int64_t now)
         wl.kbps[wl.n++] = (unsigned)((rx - wl.last_rx) * 8 / (now - wl.last_ms));
     wl.last_rx = rx;
     wl.last_ms = now;
-    FILE *fp = proc_file("net/tcp");
-    char line[256];
-    unsigned rxq = 0, seen = 0;
-    while (fp && fgets(line, sizeof line, fp)) {
-        unsigned la, lp, ra, rp, st, txq, q;
-        if (sscanf(line, " %*u: %8x:%4x %8x:%4x %2x %8x:%8x", &la, &lp, &ra, &rp, &st, &txq, &q) == 7 &&
-            lp == RECEIVER_PORT && st == 1) {
-            wl.phone = ra;
-            seen = 1;
-            if (q > rxq)
-                rxq = q;
-        }
-    }
-    if (fp)
-        fclose(fp);
-    if (seen) {
+    long q = receiver_rxq();
+    if (q >= 0) {
+        unsigned rxq = (unsigned)q;
         wl.rxq_sum += rxq;
         wl.rxq_n++;
         if (rxq > wl.rxq_max)
             wl.rxq_max = rxq;
-    }
+    } else
+        wl.lport = 0; /* looked for again at the next minute row, not before */
     driver_state();
     station_rows();
 }
@@ -564,7 +650,17 @@ static void link_minute(void)
         at += bca_status[i] < 0 ? snprintf(row + at, sizeof row - at, "%s%u.-", i ? "," : " bca=", bca_ids[i])
                                 : snprintf(row + at, sizeof row - at, "%s%u.%ld", i ? "," : " bca=", bca_ids[i],
                                            bca_status[i]);
+    struct rusage self;
+    if (!getrusage(RUSAGE_SELF, &self)) {
+        long long ms = (long long)(self.ru_utime.tv_sec + self.ru_stime.tv_sec) * 1000 +
+                       (self.ru_utime.tv_usec + self.ru_stime.tv_usec) / 1000;
+        if (at < (int)sizeof row)
+            at += snprintf(row + at, sizeof row - at, " cpu_ms=%lld", ms - wl.cpu_ms);
+        wl.cpu_ms = ms;
+    }
     note("%s", row);
+    if (wl.on && !wl.lport)
+        receiver_find();
     wl.n = wl.rxq_n = wl.rxq_max = wl.ps_set = wl.ps_n = wl.txq_max = wl.bt_set = wl.bt_n = 0;
     wl.rxq_sum = wl.txq_sum = 0;
 }
@@ -572,12 +668,19 @@ static void link_minute(void)
 static void link_start(void)
 {
     radio_probe_stop();
+    if (wl.diag)
+        close(wl.diag - 1);
     memset(&wl, 0, sizeof wl);
     wl.on = 1;
     wl.last_ms = wpp_now_ms();
     wl.last_rx = wlan_counter("rx_bytes");
     wl.next = wl.last_ms + 1000;
     tcpx_read(wl.tcpx);
+    struct rusage self;
+    if (!getrusage(RUSAGE_SELF, &self))
+        wl.cpu_ms = (long long)(self.ru_utime.tv_sec + self.ru_stime.tv_sec) * 1000 +
+                    (self.ru_utime.tv_usec + self.ru_stime.tv_usec) / 1000;
+    receiver_find();
     probe_off = 0;
     debugfs_start();
     station_rows();
@@ -587,6 +690,9 @@ static void link_end(void)
 {
     link_minute();
     radio_probe_stop();
+    if (wl.diag)
+        close(wl.diag - 1);
+    wl.diag = 0;
     if (wl.mounted && umount(wl.debugfs))
         note("radio debugfs_umount errno=%d", errno);
     wl.on = wl.mounted = 0;

@@ -2628,11 +2628,20 @@ class Trial(unittest.TestCase):
         self.netstat(10, 100, 2)
         # The receiver's connection (local 192.168.53.1:5288, the phone .100), a
         # listener and another port; the queue fields are hex, as the kernel prints them.
-        self.tcp = lambda rxq: (proc / "net/tcp").write_text(
+        # Per second the receive queue comes from inet_diag (built into the car's
+        # kernel, modules.builtin), one exact lookup of the connection found once in
+        # /proc/net/tcp: a 3.0 read of that file walks the whole established hash
+        # (131072 buckets, kernel-log.txt of cmu-20261123-f7c4), and doing it each
+        # second cost the daemon ~690 ticks a minute on the car (daemon.log task rows).
+        # The preload answers the exact lookup for this address pair with the queue
+        # from the "diag" file; any other pair gets ENOENT.
+        diag = self.root / "diag"
+        self.env.update(WAA_TEST_DIAG=str(diag), WAA_TEST_OPENS=str(self.root / "opens"))
+        self.tcp = lambda rxq: (diag.write_text(f"192.168.53.1 5288 192.168.53.100 50000 {rxq}\n"), (proc / "net/tcp").write_text(
             "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n"
             "   0: 0135A8C0:14A8 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 7 1\n"
             f"   1: 0135A8C0:14A8 6435A8C0:C350 01 00000000:{rxq:08X} 00:00000000 00000000     0        0 8 1\n"
-            "   2: 0100007F:0035 0100007F:D431 01 00000000:00FFFFFF 00:00000000 00000000     0        0 9 1\n")
+            "   2: 0100007F:0035 0100007F:D431 01 00000000:00FFFFFF 00:00000000 00000000     0        0 9 1\n"))
         self.tcp(0)
         (proc / "interrupts").write_text(
             "     CPU0 CPU1\n 45: 110 43 GIC 78 wl12xx\n 33: 600 0 GIC  VPU_CODEC_IRQ\n")
@@ -2699,6 +2708,13 @@ class Trial(unittest.TestCase):
         for service, status in ((2, 3), (4, 0), (6, 3)):
             self.bca_cmd(f"signal {service} {status} 7 100 -")
         self.logged("bca service=6 status=3")
+        # What the sampler opens per second: wlan0's rx_bytes and driver_state, nothing
+        # else (no /proc/net/tcp); the session opened /proc/net/tcp once, to find the connection.
+        opens = self.root / "opens"
+        sources = (str(self.proc.parent), str(self.root / "wlan0"), str(self.root / "debug"))
+        sampled = lambda: [p for p in opens.read_text().splitlines() if p.startswith(sources)]
+        self.assertEqual(sum(p.endswith("/net/tcp") for p in sampled()), 1, sampled())
+        before = len(sampled())
         # Per second in memory: 1, 2 and 3 Mbit/s, then a quiet stretch. Bit 11
         # of the driver's flags (Bluetooth sensed) in the first second only;
         # the second has every other bit of the word.
@@ -2709,13 +2725,19 @@ class Trial(unittest.TestCase):
             self.driver_state(ps, flags)
             self.advance(1)
             self.assertNotIn("link kbps=", self.log(), "per-second values written before the minute")
+        per_second = sampled()[before:]
+        self.assertEqual(sorted(p.rsplit("/", 1)[1] for p in per_second), ["driver_state"] * 3 + ["rx_bytes"] * 3,
+                         per_second)
         self.tcp(0)
         self.netstat(13, 160, 3)
         (self.proc.parent / "interrupts").write_text(
             "     CPU0 CPU1\n 45: 110 43 GIC 78 wl12xx\n 33: 2400 0 GIC  VPU_CODEC_IRQ\n")
         self.advance(57)
+        # cpu_ms: the daemon's own user+system CPU in the minute (getrusage), so its cost is never unseen.
         self.logged("link kbps=3000/2000/1000 rxq=768/384 ps=3/4 txq=3/3 bt=1/4 n=4 ofo=3 dack=60 to=0 fr=1 prune=0 "
-                    "bca=1.3,2.3,4.0,6.3,16.3\n")
+                    "bca=1.3,2.3,4.0,6.3,16.3 cpu_ms=")
+        self.assertRegex(self.log(), r"\n\d+ link kbps=3000/\S+ .* bca=\S+ cpu_ms=\d+\n")
+        self.assertEqual(sum(p.endswith("/net/tcp") for p in sampled()), 1, sampled())
         self.logged("irq transport=wireless irq=33 count=2400 name=GIC  VPU_CODEC_IRQ")
         # The spawned probe (station dump, the channel's noise, round trip, once
         # per AP start the hostapd HT state, the phy and the coexistence switch) after the minute.

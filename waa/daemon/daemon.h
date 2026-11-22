@@ -56,6 +56,9 @@ void link_tick(int64_t *until);
 void radio_probe_start(void);
 /* BCA's latest status of a Bluetooth service (bus.c), for the minute link row. */
 void bca_state(unsigned service, unsigned status);
+/* The receiver's connection, found once in /proc/net/tcp; its receive queue by inet_diag (-1 none). */
+int receiver_find(void);
+long receiver_rxq(void);
 void radio_probe_stop(void);
 const char *build_id(void);
 void startup_rows(void);

@@ -860,6 +860,17 @@ class Storage(unittest.TestCase):
         self.assertEqual(active.read_bytes().count(f" log_rotated_unexported bytes={large}\n".encode()), 1)
         self.assertNotIn(b"log_capacity_reached", active.read_bytes())
 
+    def test_receiver_queue_by_inet_diag_on_a_real_kernel(self):
+        """The per-second receive queue: one exact inet_diag lookup of the connection
+        found once in /proc/net/tcp (a 3.0 kernel walks its whole established hash on
+        every read of that file: 131072 buckets on the car). This host's kernel checks
+        the request's layout and byte order against a real socket; the car's 3.0 has
+        inet_diag and tcp_diag built in (lib/modules/3.0.35/modules.builtin)."""
+        env = dict(self.env, WAA_PROC="/proc")
+        r = subprocess.run([FIXTURE, "diag", "-"], cwd=self.root, env=env, capture_output=True, text=True,
+                           timeout=30)
+        self.assertEqual((r.returncode, r.stdout), (0, "found=1 rxq=1234\n"), r)
+
     def test_one_segment_holds_ten_hours_at_the_limit(self):
         """The owner requires 10 h of the car's logs at all times. Just after a
         rotation only the sealed segment is left: it must hold 10 h of rows at
@@ -992,7 +1003,7 @@ class Storage(unittest.TestCase):
         # Every row of the session within the sustained rate: nothing dropped,
         # with the minute fields of the Bluetooth share, BCA's services and noise.
         self.assertNotIn(b"log_rate_limited", history)
-        for field in (b" bt=60/60 ", b" bca=1.3,2.3,4.0,6.3,16.3\n", b" noise=-92 "):
+        for field in (b" bt=60/60 ", b" bca=1.3,2.3,4.0,6.3,16.3 cpu_ms=", b" noise=-92 "):
             self.assertGreaterEqual(history.count(field), 600, field)
         costs = collections.Counter()
         for row in history.splitlines(keepends=True):

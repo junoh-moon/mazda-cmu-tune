@@ -28,15 +28,21 @@ evidence host-tests.txt
 # (their own defaults look beside the checkout and would skip here; a skip fails the stage).
 # WORK/source is a link to mono/aa-dr, so the path to waa/ is taken physically.
 outw=$WORK/evidence/host-waa-tests.txt
-need QEMU_ARM; need MX5DR_PROOT
+need QEMU_ARM; need MX5DR_PROOT; need MX5DR_VEHICLE_EXPORT
 waa=$(cd -P -- "$SRC/.." && pwd -P)/waa || die 'cannot resolve waa beside the source'
-nice -n "$REL_NICE" make -k -C "$waa" DBUS_CFLAGS="$flags" DBUS_LIBS="$libs" test > "$outw" 2>&1
+# The storage suite's filter test reads the owner's exported logs: the folder that holds the
+# export's car folder (…/vehicle-logs/<car folder>/logs → …/vehicle-logs).
+logs=$(dirname "$(dirname "$MX5DR_VEHICLE_EXPORT")")
+WAA_VEHICLE_LOGS=$logs nice -n "$REL_NICE" make -k -C "$waa" DBUS_CFLAGS="$flags" DBUS_LIBS="$libs" test > "$outw" 2>&1
 ew=$?; echo "WAA_MAKE_EXIT=$ew" >> "$outw"
 WAA_STOCK=$MX5DR_STOCK_ROOT WAA_PROOT=$MX5DR_PROOT QEMU_ARM=$QEMU_ARM \
     nice -n "$REL_NICE" sh "$waa/ap/tests/run.sh" >> "$outw" 2>&1
 ea=$?; echo "WAA_AP_EXIT=$ea" >> "$outw"
+# A skip is not a pass here: a script's SKIP line, a unittest total with skipped=N, and the
+# Makefile's note that the sanitizer run was left out all fail the stage.
+skips=$(grep -c -e '^SKIP' -e 'skipped=[1-9]' -e 'sanitizer run skipped' "$outw")
 echo "waa host suites: make test exit $ew, ap suite exit $ea," \
-     "FAILED blocks $(grep -c '^FAILED' "$outw"), skips $(grep -c '^SKIP' "$outw")"
+     "FAILED blocks $(grep -c '^FAILED' "$outw"), skips $skips"
 evidence host-waa-tests.txt
-[ "$ew" = 0 ] && [ "$ea" = 0 ] && ! grep -q '^SKIP' "$outw" || e=1
+[ "$ew" = 0 ] && [ "$ea" = 0 ] && [ "$skips" = 0 ] || e=1
 exit $e

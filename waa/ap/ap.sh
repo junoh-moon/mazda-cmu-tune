@@ -526,14 +526,19 @@ reg_summary() {
 
 # Read before the scan: a beacon heard on 12 or 13 can lift their passive flag (cfg80211 beacon hints).
 radio_reg() {
+    reg_from=$(uptime_ms) || reg_from=
     reg_row=$({ if reg=$(iw reg get 2>/dev/null); then printf '%s\n' "$reg"; else echo '@reg n/a'; fi
         echo @phy
         if phy=$(iw phy 2>/dev/null); then printf '%s\n' "$phy"; else echo '@phy n/a'; fi
     } | reg_summary) || reg_row=
-    log "radio_reg ${reg_row:-n/a}"
+    reg_to=$(uptime_ms) || reg_to=
+    reg_ms=-; [ -z "$reg_from" ] || [ -z "$reg_to" ] || reg_ms=$((reg_to - reg_from))
+    log "radio_reg ${reg_row:-n/a} ms=$reg_ms"
 }
 
-# One scan, 4 s at most in all (the car's timeout applet kills iw; 137). wlan0
+# One scan, 3 s at most in all (the car's timeout applet kills iw; 137): the
+# channel study expected 0.6-0.9 s; the row's ms= shows the car's time with
+# Bluetooth active, and every start pays it before the radio starts. wlan0
 # is up, managed and idle here and stays so: the scan changes no interface
 # type, flag, address or route that preflight or the readiness checks read. A
 # scan the kernel still runs after a timeout is cancelled by hostapd's own type
@@ -542,7 +547,7 @@ radio_reg() {
 radio_scan() {
     scan_from=; scan_to=; scan_ms=-
     scan_from=$(uptime_ms) || scan_from=
-    scan_out=$(busybox timeout -t 4 -s KILL iw dev wlan0 scan 2>/dev/null 8>&- 9>&-); scan_rc=$?
+    scan_out=$(busybox timeout -t 3 -s KILL iw dev wlan0 scan 2>/dev/null 8>&- 9>&-); scan_rc=$?
     scan_to=$(uptime_ms) || scan_to=
     [ -z "$scan_from" ] || [ -z "$scan_to" ] || scan_ms=$((scan_to - scan_from))
     if [ "$scan_rc" = 137 ]; then scan_row='n/a why=timeout'
@@ -642,6 +647,8 @@ same_request() {
 action=${1:-}
 case $action in
     up)
+        # The worker's first step: pre_ms on the "starting radio" row counts from here.
+        worker_from=$(uptime_ms) || worker_from=
         [ "$#" = 3 ] || die 'usage: ap.sh up CHANNEL PORT < two-line-credentials'
         channel=$2; port=$3
         IFS= read -r ssid && { IFS= read -r key || [ -n "$key" ]; } || die 'expected SSID and passphrase on stdin'
@@ -741,7 +748,10 @@ cat "$sys/address" > "$s/station.mac" || die 'cannot record the station MAC'
 touch "$s/address.owned" && ip addr add "$ap_ip/24" dev wlan0 || die 'cannot assign AP IPv4'
 add_rules || exit 1
 radio_from=$(uptime_ms) || radio_from=
-log "starting radio at uptime $(uptime_s) tuned_mark=$had_mark refused=$had_refused"
+# pre_ms: the worker's first step to here (preflight, radio_reg, radio_scan, the address and
+# rules); start_ms on the ready row counts from here. Their sum is the worker's time to ready.
+pre_ms=-; [ -z "$worker_from" ] || [ -z "$radio_from" ] || pre_ms=$((radio_from - worker_from))
+log "starting radio at uptime $(uptime_s) pre_ms=$pre_ms tuned_mark=$had_mark refused=$had_refused"
 diag=start_evidence
 # The mark is flushed alone: dd conv=fsync (the car's BusyBox 1.19.2 dd fsyncs
 # once it has written, hence one byte), never a whole-system sync, which at

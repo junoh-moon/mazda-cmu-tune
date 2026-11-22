@@ -1,7 +1,7 @@
 """radio_reg and radio_scan: rows once per radio start, before hostapd, that never stop or change it.
 
 The scan is the only new radio action (channel-20261122/SYNTHESIS.md): one
-"iw dev wlan0 scan" while wlan0 is up, managed and idle, bounded to 4 s. Its
+"iw dev wlan0 scan" while wlan0 is up, managed and idle, bounded to 3 s. Its
 row says what a channel choice among 1/6/11 WOULD pick; the AP still starts on
 the requested channel. A scan that fails, times out, is aborted or hears nothing
 writes "radio_scan n/a why=..." and the start goes on as before.
@@ -37,13 +37,28 @@ def session(d, env):
 
 
 def radio_rows(rows):
-    """The two rows, checked to come once each, in order, before the radio starts."""
+    """The two rows, checked to come once each, in order, before the radio starts.
+    radio_reg's own time is cut off (checked here): the rest of the row is the summary."""
     names = [r.split(" ", 1)[0] for r in rows]
     assert names.count("radio_reg") == 1 and names.count("radio_scan") == 1, rows
     reg, scan = names.index("radio_reg"), names.index("radio_scan")
     start = next(i for i, r in enumerate(rows) if r.startswith("starting radio"))
     assert reg < scan < start, rows
-    return rows[reg], rows[scan]
+    m = re.fullmatch(r"(radio_reg .*) ms=\d+", rows[reg])
+    assert m, rows[reg]
+    return m[1], rows[scan]
+
+
+def times(rows):
+    """The start's two durations: from the worker's first step to "starting radio" (pre_ms, the
+    preflight and the rows above) and from "starting radio" to ready (start_ms)."""
+    start = [r for r in rows if r.startswith("starting radio at uptime ")]
+    ready = [r for r in rows if r.startswith("ready at uptime ")]
+    assert len(start) == 1 and len(ready) == 1, rows
+    pre = re.fullmatch(r"starting radio at uptime [0-9.]+ pre_ms=(\d+) tuned_mark=[01] refused=[01]", start[0])
+    took = re.search(r" start_ms=(\d+) ", ready[0])
+    assert pre and took, (start, ready)
+    return int(pre[1]), int(took[1])
 
 
 with tempfile.TemporaryDirectory(prefix="waa-ap-scan-") as tmp:
@@ -63,9 +78,20 @@ with tempfile.TemporaryDirectory(prefix="waa-ap-scan-") as tmp:
         assert secret not in text, (secret, text)
     calls = (d / "calls").read_text()
     assert "iw dev wlan0 scan\n" in calls and calls.index("iw dev wlan0 scan") < calls.index("\nhostapd "), calls
-    # The scan's own bound: 4 s on the car's timeout applet (the fake checks the form).
-    assert "busybox timeout -t 4 -s KILL iw dev wlan0 scan\n" in calls, calls
+    # The scan's own bound: 3 s on the car's timeout applet (the fake checks the form).
+    assert "busybox timeout -t 3 -s KILL iw dev wlan0 scan\n" in calls, calls
     assert (d / "kind").read_text() == "managed"
+
+    # The time before the radio start is in the start row (pre_ms), not in start_ms: a slow scan
+    # (2.5 s, inside its bound) makes pre_ms longer and leaves start_ms as it was (start_ms
+    # varies by one readiness round, 1 s; counting the scan would add 2.5 s).
+    pre, took = times(rows)
+    (d / "scan-sleep").write_text("2.5")
+    slow_rows = session(d, env)
+    (d / "scan-sleep").unlink()
+    slow_pre, slow_took = times(slow_rows)
+    assert int(re.search(r" ms=(\d+)$", radio_rows(slow_rows)[1])[1]) >= 2500, slow_rows
+    assert slow_pre - pre >= 2000 and slow_took - took < 2000, (pre, took, slow_pre, slow_took)
 
     # Each way the scan can fail: one n/a row, the start goes on.
     for setup, why in ((lambda: (d / "scan-fails").touch(), "exit"),

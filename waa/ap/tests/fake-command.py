@@ -162,7 +162,7 @@ elif name == "iw":
         # One scan before hostapd (ap.sh radio_scan). The output is iw-scan.txt (or a test's
         # own text in "scan-output"): iw 0.9.21's stock format, see that file's evidence note
         # in tests/offline.sh. "scan-fails": iw's error exit; "scan-hangs": what the
-        # 4 s "busybox timeout -s KILL" leaves (exit 137, nothing printed).
+        # 3 s "busybox timeout -s KILL" leaves (exit 137, nothing printed).
         if (d / "scan-fails").exists():
             print("command failed: Device or resource busy (-16)", file=sys.stderr)
             sys.exit(2)
@@ -170,6 +170,8 @@ elif name == "iw":
             if os.environ.get("FAKE_SCAN_SLEEP"):  # under the car's real timeout applet
                 time.sleep(float(os.environ["FAKE_SCAN_SLEEP"]))
             sys.exit(137)
+        if (d / "scan-sleep").exists():  # a slow scan inside its bound (its seconds)
+            time.sleep(float((d / "scan-sleep").read_text()))
         if (d / "scan-waits-stop").exists():  # a scan in progress while "down" asks the worker to stop
             (d / "scan-started").touch()
             deadline = time.monotonic() + 3

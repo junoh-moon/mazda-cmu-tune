@@ -132,7 +132,14 @@ with tempfile.TemporaryDirectory(prefix="waa-ap-fallback-") as tmp:
     rows, config = session(d, env)
     assert config == plain, config
     assert config_rows(rows)[-1] == "hostapd_config remembered=no", rows
+    # The try mark is then the only record of the refusal: it stays (adv13b
+    # finding 2: it was removed, and the next start tried the refused file again).
+    assert (d / TRY).exists(), rows
     (d / MARK).rmdir()
+    rows, config = session(d, env)
+    assert (d / "hostapd-configs").read_text() == "plain\n"
+    assert config_rows(rows) == ["hostapd_config profile=plain reason=tuned-unfinished"], rows
+    (d / TRY).unlink()
 
     # Remembered plain that fails too: no second fallback, the old failure path.
     (d / "refuse-tuned").unlink()

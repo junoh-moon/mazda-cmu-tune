@@ -656,15 +656,19 @@ fi
 [ "$(blm_owner)" = "$owner" ] && facts && idle_mode ||
     die "readiness failed: enabled=$enabled bssid=$bssid ip=$ip channel=$actual_chan freq=$freq dhcp=$dhcp (check firewall/NMS if all ready)"
 # Remembered only once the plain file has proved itself on this start.
+keep_try=no
 if [ "$profile/$reason" = plain/first-choice ]; then
-    if { printf '%s\n' "$fell" > "$refused"; } 2>/dev/null; then
+    if { printf '%s\n' "$fell" > "$refused" && sync; } 2>/dev/null; then
         log 'hostapd_config remembered=plain'
     else
+        # The try mark is then the only record of the refusal (adv13b finding 2):
+        # it stays, so the next start does not try the refused file again.
+        keep_try=yes
         log 'hostapd_config remembered=no'
     fi
 fi
-# This start survived its tuned try (as tuned, or as its plain fallback): the mark goes.
-if [ "$reason" = first-choice ]; then rm -f "$tried" 2>/dev/null && sync || :; fi
+# This start survived its tuned try (as tuned, or as its recorded plain fallback): the mark goes.
+if [ "$reason/$keep_try" = first-choice/no ]; then rm -f "$tried" 2>/dev/null && sync || :; fi
 diag=
 born=$(awk '{print $22}' "/proc/$$/stat") || die 'cannot identify supervisor'
 printf '%s %s %s\n' "$owner" "$$" "$born" > "$s/ready.tmp" && mv "$s/ready.tmp" "$s/ready" || die 'cannot mark AP ready'

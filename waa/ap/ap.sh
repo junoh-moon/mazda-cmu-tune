@@ -348,6 +348,115 @@ preflight() {
     fi
 }
 
+# Rows for the channel question (channel-20261122/SYNTHESIS.md), once per radio
+# start, before hostapd: they change nothing and never stop the start. Each
+# summary is one awk over the car's iw 0.9.21 text; only counts, channel
+# numbers and signals leave it (no SSID, BSSID or vendor data). The channel of
+# an access point is its HT primary channel, else its DS channel, else the
+# frequency it was heard on (a beacon can be heard on a neighbouring channel).
+# "would" is a shadow value: what a choice among 1/6/11 would take, keeping 6
+# unless another is at least 6 dB emptier (score: the neighbours within four
+# channels, 10^(dBm/10) weighted 1-|distance|/5). The AP starts on the
+# requested channel all the same.
+scan_summary() {
+    awk '
+    function flush(   c, k, d) {
+        if (!inbss) return
+        c = ht != "" ? ht : (ds != "" ? ds : fc)
+        if (c != "" && c >= 1 && c <= 13) {
+            aps[c]++
+            if (sig != "") {
+                if (!(c in top) || sig > top[c]) top[c] = sig
+                for (k = 1; k <= 11; k += 5) {
+                    d = (c > k) ? c - k : k - c
+                    if (d <= 4) score[k] += exp(sig / 10 * log(10)) * (1 - d / 5)
+                }
+            }
+        }
+        inbss = 0
+    }
+    function db(x) { return x > 0 ? sprintf("%.0f", 10 * log(x) / log(10)) : "-" }
+    $1 == "BSS" { flush(); inbss = 1; n++; ht = ""; ds = ""; fc = ""; sig = ""; next }
+    $1 == "freq:" && $2 ~ /^[0-9]+$/ {
+        f = $2 + 0
+        fc = ""
+        if (f == 2484) fc = 14
+        else if (f >= 2412 && f <= 2472 && (f - 2407) % 5 == 0) fc = (f - 2407) / 5
+    }
+    $1 == "signal:" && $3 == "dBm" { v = int($2); if (v >= -120 && v <= 0) sig = v }
+    $1 == "DS" && $2 == "Parameter" && $3 == "set:" && $4 == "channel" && $5 ~ /^[0-9]+$/ { ds = $5 + 0 }
+    $1 == "*" && $2 == "primary" && $3 == "channel:" && $4 ~ /^[0-9]+$/ { ht = $4 + 0 }
+    $0 == "scan aborted!" { aborted = 1 }
+    END {
+        flush()
+        if (!n) { print (aborted ? "aborted" : "empty"); exit }
+        # (no "name (" in a concatenation: BusyBox 1.19 awk reads it as a call)
+        for (c = 1; c <= 13; c++) {
+            a = sprintf("%s%s%d", a, c > 1 ? "," : "", aps[c])
+            t = sprintf("%s%s%s", t, c > 1 ? "," : "", (c in top) ? top[c] : "-")
+        }
+        w = 6
+        for (k = 1; k <= 11; k += 10)
+            if (score[6] > 0 && score[k] * exp(0.6 * log(10)) <= score[6] && (w == 6 || score[k] < score[w])) w = k
+        printf "n=%d aps=%s top=%s score=%s/%s/%s would=%d\n", n, a, t, db(score[1]), db(score[6]), db(score[11]), w
+    }'
+}
+
+# The regulatory country and how the kernel marks channels 12 and 13, from
+# "iw reg get", a line "@phy", then "iw phy" (a failed command: "@reg n/a" or "@phy n/a").
+reg_summary() {
+    awk '
+    $0 == "@phy" { phy = 1; next }
+    $1 == "@reg" { a2 = "n/a" }
+    $1 == "@phy" { c[12] = c[13] = "n/a" }
+    !phy && $1 == "country" && $2 ~ /^[0-9A-Z][0-9A-Z]:$/ { a2 = substr($2, 1, 2) }
+    phy && $1 == "*" && $3 == "MHz" && ($4 == "[12]" || $4 == "[13]") {
+        f = ""
+        if (index($0, "(disabled)")) f = "disabled"
+        else {
+            if (index($0, "passive scanning")) f = "passive"
+            if (index($0, "no IBSS")) f = f == "" ? "noibss" : f "+noibss"
+            if (index($0, "radar detection")) f = f == "" ? "radar" : f "+radar"
+            if (f == "") f = "on"
+        }
+        c[substr($4, 2, 2) + 0] = f
+    }
+    END {
+        printf "alpha2=%s ch12=%s ch13=%s\n", (a2 == "" ? "-" : a2), ((12 in c) ? c[12] : "-"), ((13 in c) ? c[13] : "-")
+    }'
+}
+
+# Read before the scan: a beacon heard on 12 or 13 can lift their passive flag (cfg80211 beacon hints).
+radio_reg() {
+    reg_row=$({ if reg=$(iw reg get 2>/dev/null); then printf '%s\n' "$reg"; else echo '@reg n/a'; fi
+        echo @phy
+        if phy=$(iw phy 2>/dev/null); then printf '%s\n' "$phy"; else echo '@phy n/a'; fi
+    } | reg_summary) || reg_row=
+    log "radio_reg ${reg_row:-n/a}"
+}
+
+# One scan, 4 s at most in all (the car's timeout applet kills iw; 137). wlan0
+# is up, managed and idle here and stays so: the scan changes no interface
+# type, flag, address or route that preflight or the readiness checks read. A
+# scan the kernel still runs after a timeout is cancelled by hostapd's own type
+# change (stock mac80211: ieee80211_if_change_type -> ieee80211_do_stop ->
+# ieee80211_scan_cancel -> the driver's wl1271_op_cancel_hw_scan).
+radio_scan() {
+    scan_from=; scan_to=; scan_ms=-
+    scan_from=$(uptime_ms) || scan_from=
+    scan_out=$(busybox timeout -t 4 -s KILL iw dev wlan0 scan 2>/dev/null 8>&- 9>&-); scan_rc=$?
+    scan_to=$(uptime_ms) || scan_to=
+    [ -z "$scan_from" ] || [ -z "$scan_to" ] || scan_ms=$((scan_to - scan_from))
+    if [ "$scan_rc" = 137 ]; then scan_row='n/a why=timeout'
+    elif [ "$scan_rc" != 0 ]; then scan_row='n/a why=exit'
+    else
+        scan_row=$(printf '%s\n' "$scan_out" | scan_summary) || scan_row=
+        case $scan_row in n=*) ;; aborted) scan_row='n/a why=aborted';; *) scan_row='n/a why=empty';; esac
+    fi
+    scan_out=
+    log "radio_scan $scan_row ms=$scan_ms"
+}
+
 # Failure path only (opus-b F6): why hostapd did not reach ENABLED.
 start_evidence() {
     log "hostapd raw_state=${raw_state:-none} status_rc=${status_rc:-none}"
@@ -498,6 +607,9 @@ flock -u 8 || die 'cannot release control lock'
 preflight
 [ ! -f "$s/stop" ] || exit 0
 diag=
+radio_reg
+radio_scan
+[ ! -f "$s/stop" ] || exit 0
 radio_memory
 cat "$sys/address" > "$s/station.mac" || die 'cannot record the station MAC'
 touch "$s/address.owned" && ip addr add "$ap_ip/24" dev wlan0 || die 'cannot assign AP IPv4'

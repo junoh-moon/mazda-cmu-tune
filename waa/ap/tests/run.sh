@@ -8,6 +8,7 @@ python3 "$tests/lifecycle.py"
 python3 "$tests/refusals.py"
 python3 "$tests/teardown.py"
 python3 "$tests/fallback.py"
+python3 "$tests/scan.py"
 common=$(git -C "$tests" rev-parse --path-format=absolute --git-common-dir)
 main=$(dirname "$common")
 stock=${WAA_STOCK:-$main/private/firmware/na-74.00.324A/rootfs}
@@ -20,7 +21,7 @@ tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 mkdir -p "$tmp/ap/tests" "$tmp/dev"
 cp "$tests/../lib.sh" "$tests/../ap.sh" "$tmp/ap/"
-cp "$tests/offline.sh" "$tests/nopath.sh" "$tmp/ap/tests/"
+cp "$tests/offline.sh" "$tests/nopath.sh" "$tests/iw-scan.txt" "$tmp/ap/tests/"
 arm() {
     "$proot" -r "$stock" -b "$tmp:/tmp" -b "$tmp/dev:/dev" -b /dev/null -b /dev/urandom \
         -w /tmp -q "$qemu" /bin/busybox sh "$@"

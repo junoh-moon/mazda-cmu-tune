@@ -1583,7 +1583,9 @@ rm -f "$F/tmp/mnt/sdb1/CMUTUNE.ID" "$U/CMUTUNE.ID"
 HOME=/root CT_ROOT=$F $SHELL_BIN -c ": $NAME" 2>/dev/null
 check 'entry: no ID starts nothing' '[ ! -f "$F/entry.calls" ]'
 
-check 'touch.sh never reads the terminal' '! grep -nE "(^|[^_])read |/dev/tty" "$PKG/touch.sh"'
+# (a read from a file, its input redirected on the same command, is not the terminal: uptime, a
+# parent's name, the last daemon row)
+check 'touch.sh never reads the terminal' '! grep -v "^ *#" "$PKG/touch.sh" | grep -E "(^|[^_])read " | grep -vE "read -r [A-Za-z_ ]+< \"" | grep -q . && ! grep -q /dev/tty "$PKG/touch.sh"'
 
 echo "$pass passed, $failn failed"
 [ "$failn" = 0 ]

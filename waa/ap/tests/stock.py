@@ -22,6 +22,10 @@ with tempfile.TemporaryDirectory(prefix="waa-ash-") as tmp:
     wrapper.write_text('#!/bin/sh\nexec ' + shlex.join(shell) + ' "$@"\n')
     wrapper.chmod(0o755)
     env["WAA_AP_CHECK_SECONDS"] = "1"
+    # The daemon's state directory, as on the car (/data_persist/waa): without a writable one the
+    # tuned try mark fails, the start is plain and does not scan (why=no-mark).
+    env["WAA_STATE"] = str(d / "state0")
+    (d / "state0").mkdir(mode=0o700)
 
     def call(*args):
         return subprocess.run(ap + list(args), env=env, input=creds, text=True,
@@ -137,7 +141,7 @@ with tempfile.TemporaryDirectory(prefix="waa-ash-") as tmp:
         assert "waa-ap: " + row + "\n" in r.stderr, (row, r)
     assert (d / "state/ap-tuned-refused").exists()
     (d / "refuse-tuned").unlink()
-    del env["WAA_STATE"]
+    env["WAA_STATE"] = str(d / "state0")
     del env["WAA_GUARD"]
     # Advance only the shell's one-second sleeps through its bounded boot grace.
     (d / "bin/sleep").symlink_to("/bin/true")
@@ -238,7 +242,7 @@ with tempfile.TemporaryDirectory(prefix="waa-ash-") as tmp:
     assert m and 2500 <= int(m[1]) <= 5000, r.stderr
     (d / "scan-hangs").unlink()
     # adv13b finding 1 on the car's ash: a stop request that arrives while the
-    # tuned try mark is flushed (dd conv=fsync) launches neither hostapd nor DHCP.
+    # tuned try mark is flushed (dd conv=fsync, before the scan) launches no scan, hostapd or DHCP.
     env["WAA_STATE"] = str(d / "state-stop")
     (d / "state-stop").mkdir(mode=0o700)
     (d / "bin/dd").write_text('#!/bin/sh\ncase "$*" in *ap-tuned-try*) touch "$WAA_AP_RUN/stop";; esac\n'
@@ -247,7 +251,8 @@ with tempfile.TemporaryDirectory(prefix="waa-ash-") as tmp:
     before = (d / "calls").read_text()
     r = up()
     later = (d / "calls").read_text()[len(before):]
-    assert r.returncode == 0 and "stopped before the radio start profile=tuned" in r.stderr, r
+    assert r.returncode == 0 and "waa-ap: starting radio" not in r.stderr, r
+    assert "wlan0 scan" not in later and "ip addr add" not in later, later
     assert "\nhostapd " not in "\n" + later and "\nudhcpd " not in "\n" + later, later
     # ... and the try mark this worker made goes again (an orderly stop).
     assert not (d / "state-stop/ap-tuned-try").exists() and "try=cleared reason=stopped" in r.stderr, r
@@ -273,5 +278,43 @@ with tempfile.TemporaryDirectory(prefix="waa-ash-") as tmp:
     tried.write_text("2\n")
     r = up()
     assert r.returncode == 17 and "waa-ap: hostapd_config try=kept unfinished=2\n" in r.stderr, r
+    assert "waa-ap: radio_scan n/a why=skipped-unfinished-twice ms=-\n" in r.stderr, r
     assert tried.read_text() == "2\n", r
+    tried.unlink()
+    # The one durable write of a tuned start, on the car's ash: the try mark, before radio_reg and
+    # the scan (one flash commit covers the scan, the recheck, the address and the tuned start).
+    (d / "bin/dd").write_text('#!/bin/sh\necho "dd $*" >> "$FIXTURE/calls"\nexec /bin/dd "$@"\n')
+    (d / "bin/dd").chmod(0o755)
+    before = (d / "calls").read_text()
+    r = up()
+    later = (d / "calls").read_text()[len(before):]
+    assert r.returncode == 17 and "waa-ap: hostapd_config profile=tuned reason=first-choice\n" in r.stderr, r
+    assert [l for l in later.splitlines() if l.startswith("dd ")] == [f"dd of={tried} conv=fsync"], later
+    assert (later.index("dd of=") < later.index("iw reg get") < later.index("iw dev wlan0 scan")
+            < later.index("ip addr add") < later.index("\nhostapd ")), later
+    # A death in the scan leaves the mark; the next start, read by the car's ash, is plain without
+    # a scan or a durable write.
+    import os, signal
+    (d / "scan-sleep").write_text("20")
+    (d / "scan-started").unlink(missing_ok=True)
+    with subprocess.Popen(ap + ["up", "6", "5288"], stdin=subprocess.PIPE, env=env, text=True,
+                          stderr=subprocess.DEVNULL, start_new_session=True) as worker:
+        worker.stdin.write(creds)
+        worker.stdin.close()
+        deadline = time.monotonic() + 25
+        while not (d / "scan-started").exists():
+            assert worker.poll() is None and time.monotonic() < deadline, "the scan"
+            time.sleep(0.05)
+        os.killpg(worker.pid, signal.SIGKILL)
+        worker.wait(10)
+    (d / "scan-sleep").unlink()
+    assert call("down").returncode == 0
+    assert tried.read_text() == "1\n"
+    before = (d / "calls").read_text()
+    r = up()
+    later = (d / "calls").read_text()[len(before):]
+    assert r.returncode == 17 and "waa-ap: radio_scan n/a why=skipped-after-unfinished ms=-\n" in r.stderr, r
+    assert "wlan0 scan" not in later and "\ndd " not in "\n" + later, later
+    assert tried.read_text() == "1 retry\n", r
+    (d / "bin/dd").unlink()
 print("PASS stock ash up/status/down, private bus, owned rules, children, no-adapter refusals, the car's timeout, the car's ip route line and the bounded scan")

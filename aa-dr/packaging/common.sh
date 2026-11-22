@@ -811,46 +811,43 @@ waa_stream_sync() {
 WAA_PLAYER_SHA256=9890b470d345ca6c2dc684b49d638fd4e65b902c8ec13f4847403b8855f54360
 # The stream mode every INSTALL writes (and TURN ON or a rebaseline over an
 # absent or invalid one). Nothing in this release writes aac: the shim and the
-# daemon still honour an aac written by hand. A later release that offers AAC
-# again changes this value, after the daemon judges a broken AAC within the
-# session (not only for the next start) and a wired session can no longer be
-# handed the derived file (both in another branch).
+# daemon still honour an aac written by hand. The daemon's judgement of a broken
+# AAC within the session is merged; before a release may offer aac here: a wired
+# session in an aac start is still handed the derived file and nobody judges it,
+# a broken AAC has no recovery within the same start, and the path has never
+# decoded on the car.
 WAA_STREAM_DEFAULT=stock
-# stream-mode WAA_STREAM_DEFAULT (RESET=1, or when absent or not a mode), then
-# the derived files only while it says aac, none otherwise.
+# The video window every INSTALL writes (waa/aacfix/README.md "Video window": the stock
+# receiver's video max_unacked); the preload takes 4..12 (VWIN_MIN, VWIN_MAX in
+# waa/aacfix/vwin.c) or stock, which the daemon writes after a session without video.
+WAA_VWIN_DEFAULT=8
+# waa_mode_file NAME DEFAULT RESET VALID...: waa/NAME kept when its first line is one of
+# VALID and RESET is not 1, else DEFAULT written in its place; the line in force in
+# waa_s_line. A new file is renamed over the old one, never removed first (adv14b2 I1):
+# a failed write leaves the old file and returns 1. Only a link or an empty directory in
+# its place goes first (mv -f would write through the one, into the other).
+waa_mode_file() {
+    waa_m=$BASE/waa/$1; waa_s_line=$2; waa_m_reset=$3; shift 3
+    if [ "$waa_m_reset" != 1 ] && [ -f "$waa_m" ] && [ ! -L "$waa_m" ]; then
+        waa_m_now=$(sed -n '1p' "$waa_m" 2>/dev/null) || waa_m_now=
+        for waa_m_ok do [ "$waa_m_now" != "$waa_m_ok" ] || { waa_s_line=$waa_m_now; return 0; }; done
+    fi
+    if [ -L "$waa_m" ]; then rm -f "$waa_m" || return 1
+    elif [ -d "$waa_m" ]; then rmdir "$waa_m" || return 1; fi
+    if printf '%s\n' "$waa_s_line" > "$waa_m.new.$$" &&
+        chmod 0600 "$waa_m.new.$$" && { [ -n "$ROOT" ] || chown 0 "$waa_m.new.$$"; } &&
+        mv -f "$waa_m.new.$$" "$waa_m"; then return 0; fi
+    rm -f "$waa_m.new.$$"
+    return 1
+}
+# stream-mode WAA_STREAM_DEFAULT and video-window WAA_VWIN_DEFAULT (RESET=1, or when absent
+# or invalid; TURN ON and rebaseline keep a valid one, also the daemon's stock), then the
+# derived files only while stream-mode says aac, none otherwise.
 waa_stream_prepare() {
     [ -d "$BASE/waa" ] && [ ! -L "$BASE/waa" ] || return 1
-    waa_s_now=
-    if [ -f "$BASE/waa/stream-mode" ] && [ ! -L "$BASE/waa/stream-mode" ]; then
-        waa_s_now=$(sed -n '1p' "$BASE/waa/stream-mode" 2>/dev/null) || waa_s_now=
-    fi
-    [ "$1" != 1 ] || waa_s_now=
-    case "$waa_s_now" in
-        stock|aac) ;;
-        *) waa_s_now=$WAA_STREAM_DEFAULT
-           remove_entry "$BASE/waa/stream-mode" || return 1
-           # an empty directory in its place: mv -f would move the new file into it
-           [ ! -d "$BASE/waa/stream-mode" ] || rmdir "$BASE/waa/stream-mode" || return 1
-           printf '%s\n' "$WAA_STREAM_DEFAULT" > "$BASE/waa/stream-mode.new.$$" &&
-               chmod 0600 "$BASE/waa/stream-mode.new.$$" && { [ -n "$ROOT" ] || chown 0 "$BASE/waa/stream-mode.new.$$"; } &&
-               mv -f "$BASE/waa/stream-mode.new.$$" "$BASE/waa/stream-mode" || return 1;;
-    esac
-    # video-window (waa/aacfix/README.md "Video window"): 8 at INSTALL, also over the daemon's stock (it
-    # lowers it for the next start after a session without video); TURN ON and rebaseline keep a valid one.
-    waa_s_vwin=
-    if [ -f "$BASE/waa/video-window" ] && [ ! -L "$BASE/waa/video-window" ]; then
-        waa_s_vwin=$(sed -n '1p' "$BASE/waa/video-window" 2>/dev/null) || waa_s_vwin=
-    fi
-    [ "$1" != 1 ] || waa_s_vwin=
-    case "$waa_s_vwin" in
-        stock|4|5|6|7|8|9|10|11|12) ;;
-        *) remove_entry "$BASE/waa/video-window" || return 1
-           # an empty directory in its place: mv -f would move the new file into it
-           [ ! -d "$BASE/waa/video-window" ] || rmdir "$BASE/waa/video-window" || return 1
-           printf '8\n' > "$BASE/waa/video-window.new.$$" &&
-               chmod 0600 "$BASE/waa/video-window.new.$$" && { [ -n "$ROOT" ] || chown 0 "$BASE/waa/video-window.new.$$"; } &&
-               mv -f "$BASE/waa/video-window.new.$$" "$BASE/waa/video-window" || return 1;;
-    esac
+    waa_mode_file stream-mode "$WAA_STREAM_DEFAULT" "$1" stock aac || return 1
+    waa_s_now=$waa_s_line
+    waa_mode_file video-window "$WAA_VWIN_DEFAULT" "$1" stock 4 5 6 7 8 9 10 11 12 || return 1
     [ "$waa_s_now" = aac ] || { waa_stream_remove keep-mode; return; }
     waa_s_player=$ROOT/usr/lib/libaap_adplayer.so
     waa_s_pinned=0
@@ -864,23 +861,36 @@ waa_stream_prepare() {
         fi
     done
 }
-# INSTALL, before anything of the new install is published (adv14 D02): the
-# stream selection reset (RESET=1) and verified, so no start of the new code,
-# and no power cut in between, can read an AAC advert left by an older install
-# (v1.6.3: stream-mode aac with its derived files). Returns 1 when the reset
-# cannot be verified; the caller then leaves wireless unprepared.
+# INSTALL, before its point of no return (install.sh: the disarm; adv14 D02, adv14b2
+# I2): the stream selection reset (RESET=1) and checked, so no start of the new code,
+# and no power cut in between, can read an AAC advert left by an older install (v1.6.3:
+# stream-mode aac with its derived files). Returns 1 only when the audio cannot be proved
+# stock as the shim reads it (waa/shim create_choose: stream-mode absent or its first line
+# stock, and no derived file a regular file, the only kind it opens); the caller then
+# stops while the previous installation is intact. A video-window not at the default
+# (waa_vwin_ok=no) leaves the old file or none: the start runs that or the stock window,
+# with wireless prepared.
 waa_stream_reset() {
+    waa_vwin_ok=yes
     [ -e "$BASE/waa" ] || [ -L "$BASE/waa" ] || return 0   # nothing installed: nothing to select
-    waa_stream_prepare 1 || :
+    [ -d "$BASE/waa" ] && [ ! -L "$BASE/waa" ] || return 1
+    waa_mode_file stream-mode "$WAA_STREAM_DEFAULT" 1 || :
+    waa_mode_file video-window "$WAA_VWIN_DEFAULT" 1 || :
     for waa_s in $WAA_STREAM_FILES; do
-        [ ! -e "$BASE/waa/$waa_s" ] && [ ! -L "$BASE/waa/$waa_s" ] || return 1
-    done
-    for waa_s in "stream-mode:$WAA_STREAM_DEFAULT" video-window:8; do
-        waa_s_file=$BASE/waa/${waa_s%%:*}
-        [ -f "$waa_s_file" ] && [ ! -L "$waa_s_file" ] &&
-            [ "$(cat "$waa_s_file" 2>/dev/null)" = "${waa_s#*:}" ] || return 1
+        remove_entry "$BASE/waa/$waa_s" || :
+        # an empty directory placeholder goes too (one with content stays: the shim opens none)
+        [ ! -d "$BASE/waa/$waa_s" ] || [ -L "$BASE/waa/$waa_s" ] || rmdir "$BASE/waa/$waa_s" 2>/dev/null || :
     done
     sync
+    waa_s_file=$BASE/waa/video-window
+    [ -f "$waa_s_file" ] && [ ! -L "$waa_s_file" ] &&
+        [ "$(cat "$waa_s_file" 2>/dev/null)" = "$WAA_VWIN_DEFAULT" ] || waa_vwin_ok=no
+    for waa_s in $WAA_STREAM_FILES; do
+        [ ! -f "$BASE/waa/$waa_s" ] || [ -L "$BASE/waa/$waa_s" ] || return 1
+    done
+    waa_s_file=$BASE/waa/stream-mode
+    [ -e "$waa_s_file" ] || [ -L "$waa_s_file" ] || return 0
+    [ -f "$waa_s_file" ] && [ ! -L "$waa_s_file" ] && [ "$(sed -n '1p' "$waa_s_file" 2>/dev/null)" = stock ]
 }
 # REMOVE and every install that does not prepare wireless; with keep-mode (TURN OFF, a rebaseline while off) the derived files only
 # (stream-mode and video-window stay).
@@ -1103,9 +1113,11 @@ waa_active_boot() {
 # The daemon's private state directory (waa/daemon storage.c): created by an
 # explicit preparation, root-owned, mode 0700. An existing one is left as it
 # is (the guard and menu 2 report a wrong owner or mode as waa_state), except
-# the AP worker's tuned-start verdicts (waa/ap/ap.sh): a try mark left by a
-# stop inside a tuned start would keep every later start plain, and this
-# version may carry another tuned file, so this INSTALL forgets both.
+# the AP worker's start records (waa/ap/ap.sh: every ap-* file there): a try
+# mark left by a death inside a tuned start keeps later starts plain and
+# without a scan, and this version may carry another tuned file and scan, so
+# this INSTALL forgets them all, by pattern (remove_entry skips the pattern
+# itself when nothing matches, and directories).
 provision_waa_state() {
     waa_state_dir=$persist/waa
     if [ ! -e "$waa_state_dir" ] && [ ! -L "$waa_state_dir" ]; then
@@ -1115,9 +1127,12 @@ provision_waa_state() {
         if [ -z "$ROOT" ]; then chown 0 "$waa_state_dir" || return 1; fi
     fi
     [ -d "$waa_state_dir" ] && [ ! -L "$waa_state_dir" ] || return 0
-    remove_entry "$waa_state_dir/ap-tuned-try" && remove_entry "$waa_state_dir/ap-tuned-refused" &&
-        remove_entry "$waa_state_dir/ap-scan-try" ||
-        echo 'Warning: cannot forget the access point start records; it may keep its plain settings.'
+    for waa_record in "$waa_state_dir"/ap-*; do
+        remove_entry "$waa_record" || {
+            echo 'Warning: cannot forget the access point start records; it may keep its plain settings.'
+            break
+        }
+    done
 }
 # guard/waa-prepare: menu 1's result for menu 2 (prepared yes/no, reason).
 record_waa() {

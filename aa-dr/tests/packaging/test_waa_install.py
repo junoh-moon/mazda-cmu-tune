@@ -213,20 +213,27 @@ class Install(unittest.TestCase):
         self.assertEqual((tree(self.base / 'waa'), self.i.candidate()), first)
 
     def test_install_forgets_the_access_points_tuned_verdicts(self):
-        """The AP worker (waa/ap/ap.sh) keeps three records in the daemon's state directory: ap-tuned-try
-        (on flash before a tuned radio start, removed once the AP is ready; an unfinished one makes
-        later starts use the plain file), ap-tuned-refused (the radio refused the tuned lines once) and
-        ap-scan-try (on flash before the neighbour scan; left behind, no later start scans again). A new
-        version may carry another tuned file and another scan: an INSTALL that prepares wireless
-        removes all three, and nothing else there."""
+        """The AP worker (waa/ap/ap.sh) keeps its start records in the daemon's state directory, each
+        named ap-*: ap-tuned-try (on flash before a tuned start's scan and radio start, removed once
+        the AP is ready; an unfinished one makes later starts plain and without a scan) and
+        ap-tuned-refused (the radio refused the tuned lines once). ap-scan-try is a stale record of
+        the 2026-11-23 builds. A new version may carry another tuned file and another scan: an
+        INSTALL that prepares wireless removes every ap-* file (by pattern, so a record a later
+        build adds is not missed), never a directory, and nothing else there."""
         add_payload(self.bundle)
         self.i.install()
         state = self.root / 'data_persist/waa'
-        for name in ('ap-tuned-try', 'ap-tuned-refused', 'ap-scan-try', 'other'):
+        # none at all (the pattern matches nothing): no warning
+        r = self.i.install()
+        self.assertNotIn('cannot forget the access point start records', r.stdout)
+        for name in ('ap-tuned-try', 'ap-tuned-refused', 'ap-scan-try', 'ap-a-later-record', 'other'):
             (state / name).write_text('x\n')
+        (state / 'ap-dir').mkdir()
         r = self.i.install()
         self.assertIn('Wireless AA (optional) prepared', r.stdout)
-        self.assertEqual(sorted(p.name for p in state.iterdir() if p.name.startswith(('ap-', 'other'))), ['other'])
+        self.assertNotIn('cannot forget the access point start records', r.stdout)
+        self.assertEqual(sorted(p.name for p in state.iterdir() if p.name.startswith(('ap-', 'other'))),
+                         ['ap-dir', 'other'])
         self.assertEqual(state.stat().st_mode & 0o7777, 0o700)
         # an install that prepares no wireless leaves the state directory as it is
         for name in ('ap-tuned-try', 'ap-tuned-refused'):

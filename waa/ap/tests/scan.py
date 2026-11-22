@@ -7,7 +7,9 @@ the requested channel. A scan that fails, times out, is aborted or hears nothing
 writes "radio_scan n/a why=..." and the start goes on as before.
 """
 
+import os
 import re
+import signal
 import subprocess
 import tempfile
 from pathlib import Path
@@ -66,6 +68,17 @@ with tempfile.TemporaryDirectory(prefix="waa-ap-scan-") as tmp:
     env = radio_fixture(d)
     env["WAA_STATE"] = str(d / "state")
     (d / "state").mkdir(mode=0o700)
+    TRY = d / "state/ap-tuned-try"
+    # Every durable write of a start is a dd conv=fsync (a volume commit on the car's flash):
+    # this stand-in records each one in the call log and then runs the real dd.
+    (d / "bin/dd").write_text('#!/bin/sh\necho "dd $*" >> "$FIXTURE/calls"\nexec /bin/dd "$@"\n')
+    (d / "bin/dd").chmod(0o755)
+
+    def calllog():
+        return (d / "calls").read_text()
+
+    def durable(text):
+        return [line for line in text.splitlines() if line.startswith("dd ") and "conv=fsync" in line]
 
     # The fixture's neighbours: the summary, the shadow pick, nothing identifying.
     rows = session(d, env)
@@ -112,8 +125,10 @@ with tempfile.TemporaryDirectory(prefix="waa-ap-scan-") as tmp:
     (d / "reg-fails").unlink()
 
     # A stop during the scan ends the start before the radio changes (as one
-    # during preflight): no address, no hostapd, the rows up to the scan.
+    # during preflight): no address, no hostapd, the rows up to the scan. The try mark
+    # written before the scan goes with the orderly stop (the worker's trap ran).
     (d / "scan-waits-stop").touch()
+    (d / "scan-started").unlink(missing_ok=True)
     calls_before = len((d / "calls").read_text())
     with subprocess.Popen([ap, "up", "6", "5288"], env=env, stdin=subprocess.PIPE,
                           stderr=subprocess.PIPE, text=True) as p:
@@ -128,6 +143,7 @@ with tempfile.TemporaryDirectory(prefix="waa-ap-scan-") as tmp:
     assert "\nhostapd " not in later and "ip addr add" not in later, later
     assert [x.split(" ", 1)[0] for x in rows if x.startswith("radio_")] == ["radio_reg", "radio_scan"], rows
     assert not any(x.startswith("starting radio") for x in rows), rows
+    assert "hostapd_config try=cleared reason=stopped" in rows and not TRY.exists(), rows
     (d / "scan-waits-stop").unlink()
     # A stop that arrives before the scan (here while radio_reg reads the phy): no scan at all.
     (d / "stop-at-phy").touch()
@@ -158,27 +174,82 @@ with tempfile.TemporaryDirectory(prefix="waa-ap-scan-") as tmp:
         (d / "scan-takes-owner").unlink()
         (d / "mode").write_text("0")
         (d / "other-daemon").unlink(missing_ok=True)
-    # The scan is a measurement: it must never be the reason a start fails twice (adv14 codex).
-    # A record goes to flash before it (ap-scan-try, flushed alone) and is removed after it; a
-    # start that finds it (the CMU died in a scan) skips the scan from then on.
-    record = d / "state/ap-scan-try"
-    (d / "scan-record-seen").unlink(missing_ok=True)
-    session(d, env)
-    assert (d / "scan-record-seen").exists() and not record.exists()
-    record.write_text("1\n")   # as a start that died in its scan leaves it
+    # The scan is a measurement: it must never be the reason a start fails twice (adv14 codex), and
+    # it must not cost a flash commit of its own (adv14b2 O2-O4, hy4 F5). The tuned start's try mark
+    # goes to flash before radio_reg and the scan: one durable write covers the scan, the ownership
+    # recheck, the address and rules and the tuned hostapd. No record of the scan's own.
+    def tuned_start_in_order():
+        (d / "scan-mark-seen").unlink(missing_ok=True)
+        n = len(calllog())
+        rows = session(d, env)
+        later = calllog()[n:]
+        assert "hostapd_config profile=tuned reason=" in "\n".join(rows), rows
+        assert durable(later) == [f"dd of={TRY} conv=fsync"], later
+        scan_at = later.index("iw dev wlan0 scan")
+        recheck_at = later.index("WIFI_GetMode", scan_at)
+        assert (later.index("dd of=") < later.index("iw reg get") < scan_at < recheck_at
+                < later.index("ip addr add") < later.index("\nhostapd ")), later
+        assert (d / "scan-mark-seen").exists() and not TRY.exists(), rows
+        return rows
+
+    rows = tuned_start_in_order()
+    assert re.fullmatch(r"radio_scan n=9 .* ms=\d+", radio_rows(rows)[1]), rows
+
+    def plain_start(scan_row, config):
+        n = len(calllog())
+        rows = session(d, env)
+        later = calllog()[n:]
+        assert radio_rows(rows)[1] == scan_row, rows
+        assert "wlan0 scan" not in later and durable(later) == [], later
+        assert [r for r in rows if r.startswith("hostapd_config ")] == config, rows
+
+    def killed_in_scan():
+        """The CMU dies while the scan runs (an ignition-off, a hang): the worker's whole group is
+        killed, no trap runs; the mark the start wrote before the scan stays."""
+        (d / "scan-sleep").write_text("20")
+        (d / "scan-started").unlink(missing_ok=True)
+        p = subprocess.Popen([ap, "up", "6", "5288"], env=env, stdin=subprocess.PIPE,
+                             stderr=subprocess.DEVNULL, text=True, start_new_session=True)
+        p.stdin.write(CREDS)
+        p.stdin.close()
+        wait_worker(p, (d / "scan-started").exists, "the scan")
+        os.killpg(p.pid, signal.SIGKILL)
+        p.wait(10)
+        (d / "scan-sleep").unlink()
+        r = subprocess.run([ap, "down"], env=env, capture_output=True, text=True, timeout=30)
+        assert r.returncode == 0, r.stderr
+
+    # A death in the scan: the next start is the plain recovery start, without a scan; the start
+    # after it tries tuned once more, with the mark and the scan.
+    killed_in_scan()
+    assert TRY.read_text() == "1\n"
+    plain_start("radio_scan n/a why=skipped-after-unfinished ms=-",
+                ["hostapd_config profile=plain reason=tuned-unfinished", "hostapd_config try=retry-next unfinished=1"])
+    assert TRY.read_text() == "1 retry\n"
+    rows = tuned_start_in_order()
+    assert "hostapd_config profile=tuned reason=tuned-retry" in rows, rows
+    # Two deaths in a row: plain and no scan from then on, until INSTALL forgets the mark (the row
+    # says it is for good).
+    killed_in_scan()
+    plain_start("radio_scan n/a why=skipped-after-unfinished ms=-",
+                ["hostapd_config profile=plain reason=tuned-unfinished", "hostapd_config try=retry-next unfinished=1"])
+    killed_in_scan()
+    assert TRY.read_text() == "2\n"
     for _ in range(2):
-        calls_before = len((d / "calls").read_text())
-        _, scan = radio_rows(session(d, env))
-        assert scan == "radio_scan n/a why=skipped-scan-unfinished ms=-", scan
-        assert "wlan0 scan" not in (d / "calls").read_text()[calls_before:]
-        assert record.exists()
-    record.unlink()
-    # A start after an unfinished tuned start (the tuned try mark is there) is a recovery start:
-    # no optional radio operation in it.
-    (d / "state/ap-tuned-try").write_text("1\n")
-    calls_before = len((d / "calls").read_text())
-    _, scan = radio_rows(session(d, env))
-    assert scan == "radio_scan n/a why=skipped-after-unfinished ms=-", scan
-    assert "wlan0 scan" not in (d / "calls").read_text()[calls_before:]
-    (d / "state/ap-tuned-try").unlink(missing_ok=True)
+        plain_start("radio_scan n/a why=skipped-unfinished-twice ms=-",
+                    ["hostapd_config profile=plain reason=tuned-unfinished", "hostapd_config try=kept unfinished=2"])
+        assert TRY.read_text() == "2\n"
+    TRY.unlink()
+    # Plain for a stable reason (the radio refused the tuned file once): no mark, and the scan runs
+    # (unprotected by a mark, as before 7a5cdf1: the guard's start accounting is the protection).
+    (d / "state/ap-tuned-refused").write_text("tuned-exited\n")
+    n = len(calllog())
+    rows = session(d, env)
+    later = calllog()[n:]
+    assert re.fullmatch(r"radio_scan n=9 .* ms=\d+", radio_rows(rows)[1]), rows
+    assert "iw dev wlan0 scan" in later and durable(later) == [], later
+    assert [r for r in rows if r.startswith("hostapd_config ")] == ["hostapd_config profile=plain reason=remembered"]
+    (d / "state/ap-tuned-refused").unlink()
+    # The scan's own record of 7a5cdf1 is gone: never written, never read.
+    assert "ap-scan-try" not in calllog() and not (d / "state/ap-scan-try").exists()
 print("PASS radio_reg and radio_scan rows before the radio start, failures as n/a rows, nothing identifying")

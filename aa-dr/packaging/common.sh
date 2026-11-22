@@ -876,7 +876,11 @@ waa_stream_reset() {
     [ -d "$BASE/waa" ] && [ ! -L "$BASE/waa" ] || return 1
     waa_mode_file stream-mode "$WAA_STREAM_DEFAULT" 1 || :
     waa_mode_file video-window "$WAA_VWIN_DEFAULT" 1 || :
-    for waa_s in $WAA_STREAM_FILES; do remove_entry "$BASE/waa/$waa_s" || :; done
+    for waa_s in $WAA_STREAM_FILES; do
+        remove_entry "$BASE/waa/$waa_s" || :
+        # an empty directory placeholder goes too (one with content stays: the shim opens none)
+        [ ! -d "$BASE/waa/$waa_s" ] || [ -L "$BASE/waa/$waa_s" ] || rmdir "$BASE/waa/$waa_s" 2>/dev/null || :
+    done
     sync
     waa_s_file=$BASE/waa/video-window
     [ -f "$waa_s_file" ] && [ ! -L "$waa_s_file" ] &&

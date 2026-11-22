@@ -442,6 +442,18 @@ class Stream(w.WithGuard):
         self.assertEqual(self.mode(), 'stock\n')
         self.assert_no_aac_advert()
 
+    def test_an_empty_directory_at_a_derived_path_is_removed(self):
+        """adv14b2 opus O7 / hy4 F7: an empty directory placeholder at a derived file's path goes at
+        INSTALL (as one at the mode paths does); a non-empty one stays (above) and is harmless."""
+        self.aac_install()
+        d = self.base / 'waa/aap-plain.aac.xml'
+        d.unlink()
+        d.mkdir()
+        r = self.i.install(target=True)
+        self.assertIn('Wireless AA (optional) prepared', r.stdout)
+        self.assertFalse(os.path.lexists(d))
+        self.assert_no_aac_advert()
+
     def test_install_window_failure_keeps_wireless(self):
         """A video-window that cannot be written is the stock window (or the old valid value the file
         keeps), not "no wireless": INSTALL says the window tuning is not applied and prepares wireless."""

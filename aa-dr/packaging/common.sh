@@ -861,23 +861,32 @@ waa_stream_prepare() {
         fi
     done
 }
-# INSTALL, before anything of the new install is published (adv14 D02): the
-# stream selection reset (RESET=1) and verified, so no start of the new code,
-# and no power cut in between, can read an AAC advert left by an older install
-# (v1.6.3: stream-mode aac with its derived files). Returns 1 when the reset
-# cannot be verified; the caller then leaves wireless unprepared.
+# INSTALL, before its point of no return (install.sh: the disarm; adv14 D02, adv14b2
+# I2): the stream selection reset (RESET=1) and checked, so no start of the new code,
+# and no power cut in between, can read an AAC advert left by an older install (v1.6.3:
+# stream-mode aac with its derived files). Returns 1 only when the audio cannot be proved
+# stock as the shim reads it (waa/shim create_choose: stream-mode absent or its first line
+# stock, and no derived file a regular file, the only kind it opens); the caller then
+# stops while the previous installation is intact. A video-window not at the default
+# (waa_vwin_ok=no) leaves the old file or none: the start runs that or the stock window,
+# with wireless prepared.
 waa_stream_reset() {
+    waa_vwin_ok=yes
     [ -e "$BASE/waa" ] || [ -L "$BASE/waa" ] || return 0   # nothing installed: nothing to select
-    waa_stream_prepare 1 || :
-    for waa_s in $WAA_STREAM_FILES; do
-        [ ! -e "$BASE/waa/$waa_s" ] && [ ! -L "$BASE/waa/$waa_s" ] || return 1
-    done
-    for waa_s in "stream-mode:$WAA_STREAM_DEFAULT" "video-window:$WAA_VWIN_DEFAULT"; do
-        waa_s_file=$BASE/waa/${waa_s%%:*}
-        [ -f "$waa_s_file" ] && [ ! -L "$waa_s_file" ] &&
-            [ "$(cat "$waa_s_file" 2>/dev/null)" = "${waa_s#*:}" ] || return 1
-    done
+    [ -d "$BASE/waa" ] && [ ! -L "$BASE/waa" ] || return 1
+    waa_mode_file stream-mode "$WAA_STREAM_DEFAULT" 1 || :
+    waa_mode_file video-window "$WAA_VWIN_DEFAULT" 1 || :
+    for waa_s in $WAA_STREAM_FILES; do remove_entry "$BASE/waa/$waa_s" || :; done
     sync
+    waa_s_file=$BASE/waa/video-window
+    [ -f "$waa_s_file" ] && [ ! -L "$waa_s_file" ] &&
+        [ "$(cat "$waa_s_file" 2>/dev/null)" = "$WAA_VWIN_DEFAULT" ] || waa_vwin_ok=no
+    for waa_s in $WAA_STREAM_FILES; do
+        [ ! -f "$BASE/waa/$waa_s" ] || [ -L "$BASE/waa/$waa_s" ] || return 1
+    done
+    waa_s_file=$BASE/waa/stream-mode
+    [ -e "$waa_s_file" ] || [ -L "$waa_s_file" ] || return 0
+    [ -f "$waa_s_file" ] && [ ! -L "$waa_s_file" ] && [ "$(sed -n '1p' "$waa_s_file" 2>/dev/null)" = stock ]
 }
 # REMOVE and every install that does not prepare wireless; with keep-mode (TURN OFF, a rebaseline while off) the derived files only
 # (stream-mode and video-window stay).

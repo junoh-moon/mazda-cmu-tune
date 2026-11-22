@@ -425,18 +425,51 @@ class Stream(w.WithGuard):
         self.assertTrue((self.base / 'waa/stream-mode').is_file())
         self.assertEqual(self.mode(), 'stock\n')
 
-    def test_unverifiable_reset_leaves_wireless_unprepared(self):
-        """A reset that cannot be verified (a directory with content at a derived file's path, which no
-        removal here deletes) fails the wireless part: no candidate, the reason said, never 'prepared'."""
+    def test_a_non_empty_directory_at_a_derived_path_keeps_wireless(self):
+        """adv14b2 codex I2 (hy4 F7, opus O7): a leftover directory with content at a derived file's
+        path, which no removal here deletes, cannot be read as an attribute file (waa/shim
+        create_choose opens a private regular file only), and stream-mode says stock: the audio is
+        provably stock and wireless stays prepared. Before, wireless was dropped after the new
+        version was published, and every later INSTALL failed the same way."""
         self.aac_install()
         d = self.base / 'waa/aap-ucp.aac.xml'
         d.unlink()
         d.mkdir()
         (d / 'x').write_text('x')
         r = self.i.install(target=True)
-        self.assertIn('Wireless AA (optional) not prepared: stream_reset_failed.', r.stdout)
-        self.assertNotIn('Wireless AA (optional) prepared', r.stdout)
-        self.assertFalse(os.path.lexists(self.base / 'guard/normal.waa.trial'))
+        self.assertIn('Wireless AA (optional) prepared', r.stdout)
+        self.assertTrue(os.path.lexists(self.base / 'guard/normal.waa.trial'))
+        self.assertEqual(self.mode(), 'stock\n')
+        self.assert_no_aac_advert()
+
+    def test_install_window_failure_keeps_wireless(self):
+        """A video-window that cannot be written is the stock window (or the old valid value the file
+        keeps), not "no wireless": INSTALL says the window tuning is not applied and prepares wireless."""
+        self.menu1()
+        lowered = 'stock\nwhy=vwin-no-video\n'
+        (self.base / 'waa/video-window').write_text(lowered)
+        with self.failing_mv('waa/video-window'):
+            r = self.i.install(target=True)
+        self.assertEqual(self.vwin(), lowered)
+        self.assertIn('Wireless AA video window: not set to 8', r.stdout)
+        self.assertIn('Wireless AA (optional) prepared', r.stdout)
+        self.assertEqual(self.mode(), 'stock\n')
+
+    def test_unprovable_audio_fails_before_the_old_install_changes(self):
+        """Only an audio selection that cannot be proved stock fails, and INSTALL stops before its point
+        of no return (the disarm): the old aac cannot be replaced (a refused rename), so INSTALL fails
+        and the installed version, its candidate and its arming stay as they were."""
+        self.aac_install()
+        keep = {n: (self.base / n).read_bytes() for n in ('installed.txt', 'guard/normal.waa.trial', 'guard/waa-prepare')}
+        armed = sorted(n for n in ('guard/arm', 'guard/persist') if (self.base / n).exists())
+        self.assertTrue(armed)
+        with self.failing_mv('waa/stream-mode'):
+            r = self.i.install(target=True, ok=False)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn('old compressed-audio selection cannot be set back to stock', r.stdout + r.stderr)
+        self.assertEqual({n: (self.base / n).read_bytes() for n in keep}, keep)
+        self.assertEqual(sorted(n for n in ('guard/arm', 'guard/persist') if (self.base / n).exists()), armed)
+        self.assertFalse((self.base / 'pending').exists())
         self.assert_no_aac_advert()
 
 

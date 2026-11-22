@@ -180,6 +180,16 @@ if [ "$waa_ab" = 0 ]; then
 fi
 prepare_collector_storage
 [ ! -e "$BASE/pending" ] || fail 'Incomplete transaction (an earlier install was interrupted): choose 4, then 1 again'
+# The old stream selection (adv14 D02, adv14b2 I2): reset and checked before the point of no
+# return, the disarm below (until there the previous installation is intact and armed, and a
+# stock selection is safe for it too), so no new payload, candidate or install record is
+# published over an AAC advert. Only audio that cannot be proved stock stops the INSTALL; a
+# video window that cannot be written is reported and leaves wireless prepared.
+if [ "$WAA" = 1 ]; then
+    waa_stream_reset || fail 'Wireless AA: the old compressed-audio selection cannot be set back to stock (waa/stream-mode or a derived file cannot be replaced). Nothing else changed: the installed version stays as it was. Restart the CMU (menu 5), then menu 1 again.'
+    [ "$waa_vwin_ok" = yes ] ||
+        echo "Wireless AA video window: not set to $WAA_VWIN_DEFAULT (waa/video-window cannot be replaced); this install runs the window the file already holds, or the stock one."
+fi
 # Rotated trace files of earlier builds above the persistent cap (counted as
 # free space by require_trial_space).
 prune_oversize_traces
@@ -382,9 +392,6 @@ mv -f "$BASE/guard/normal.source.sha256.new.$$" "$BASE/guard/normal.source.sha25
 mv -f "$BASE/guard/wcp.source.sha256.new.$$" "$BASE/guard/wcp.source.sha256"
 # Optional wireless AA: published with the templates it was built from, or
 # removed with any earlier copy. menu 2 reads guard/waa-prepare.
-# The old stream selection first (adv14 D02): reset and verified before the new
-# payload, candidate or install record is published.
-if [ "$WAA" = 1 ] && ! waa_stream_reset; then WAA=0; WAA_REASON=stream_reset_failed; fi
 if [ "$WAA" = 1 ] && ! publish_waa; then WAA=0; WAA_REASON=publish_failed; fi
 if [ "$WAA" = 1 ] && ! provision_waa_state; then WAA=0; WAA_REASON=state_failed; fi
 # The guard's own predicate decides whether the candidate is usable; menu 2

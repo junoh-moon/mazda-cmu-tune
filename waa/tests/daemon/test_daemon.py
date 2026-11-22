@@ -2430,6 +2430,41 @@ class Trial(unittest.TestCase):
         self.assertEqual(fields["rc"], "0", row)
         self.assertGreaterEqual(int(fields["ms"]), 30000, row)
 
+    def test_failed_down_waits_for_a_teardown_that_holds_its_lock(self):
+        """A "down" that gave up ("timed out waiting for supervisor") while the supervisor's teardown still holds
+        its session lock: the daemon waits for that cleanup (up to AP_CLEANUP_WAIT_MS) instead of killing the
+        worker's group half a second later, which left the address, rules and children behind."""
+        self.start()
+        wait_for(lambda: (self.ap / "worker").exists())
+        (self.ap / "teardown-s").write_text("4")
+        (self.ap / "down-fails").touch()
+        began = time.monotonic()
+        (self.state / "daemon.stop").mkdir()
+        self.assertEqual(self.daemon.wait(60), 0)
+        self.assertTrue((self.ap / "torn-down").exists(), self.log())
+        self.assertGreaterEqual(time.monotonic() - began, 4)
+        self.assertRegex(self.log(), r"\n\d+ ap_cleanup_wait ms=\d+ exited=1\n")
+        self.assertNotIn("ap_child_reap_pending", self.log())
+
+    def test_failed_down_retires_a_teardown_past_its_wait(self):
+        """The wait is bounded: a teardown that still holds its lock after it is retired as before, and the
+        whole stop (down, the wait, the retirement, a second down) fits stop_waa.sh's 100 s entry bound."""
+        self.start()
+        wait_for(lambda: (self.ap / "worker").exists())
+        (self.ap / "teardown-s").write_text("1000")
+        (self.ap / "down-fails").touch()
+        began = time.monotonic()
+        (self.state / "daemon.stop").mkdir()
+        self.assertEqual(self.daemon.wait(60), 0)
+        took = time.monotonic() - began
+        self.assertFalse((self.ap / "torn-down").exists())
+        self.assertRegex(self.log(), r"\n\d+ ap_cleanup_wait ms=\d+ exited=0\n")
+        source = (Path(__file__).resolve().parents[2] / "daemon/ap.c").read_text()
+        wait = int(re.search(r"AP_CLEANUP_WAIT_MS = (\d+)", source)[1])
+        down = int(re.search(r'command\("down", (\d+),', source)[1])
+        self.assertGreaterEqual(took, wait / 1000)
+        self.assertLessEqual(2 * down + wait + 500, 100000, "down, the wait, retire and down again")
+
     def test_stopped_dial_during_ap_cleanup(self):
         self.start()
         wait_for(lambda: (self.ap / "worker").exists())

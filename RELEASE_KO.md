@@ -18,6 +18,7 @@
 - e2e 시험(`tests/e2e_release_test.py`)은 순정 rootfs, 차량 export, qemu-arm을 `release.conf`의 값(`E2E_ROOTFS`, `E2E_EXPORT`, `E2E_QEMU` 환경 변수)으로 받습니다. 직접 돌릴 때 변수가 없으면 저장소 안의 기본 경로를 씁니다.
 - `draft`는 CI_SUMMARY.txt가 그 ZIP(버전, 커밋, sha256)의 것이고 통과일 때만 실행됩니다(`--accept-summary`로 넘기면 그 사실을 `ci/draft-notes.md`에 덧붙인 노트로 올립니다). origin에 같은 태그가 다른 커밋을 가리키면 멈춥니다.
 - 무거운 명령은 `nice -n 10`으로 돌고 `private/research/.heavy.lock`을 잡습니다. 다른 무거운 작업이 잠금을 쥐고 있으면 바로 멈추고, `RELEASE_WAIT=1`이면 기다립니다. `RELEASE_DRY_RUN=1`이면 실행하지 않고 명령만 출력합니다.
+- `aadr`의 `stock` 단계는 무선 AA의 qemu 증명 셋(`waa/tests/aacfix`, `receiver`, `vwin`의 `run.sh`)도 돌립니다(합계 약 6분). 이 게이트의 SKIP(입력·도구 없음)은 언제나 실패이고, `check`가 그 입력(oem-aa-mod 0.10.0의 `libpatch-aap_service.so`·`resources/`, Python cryptography, bash)을 점검합니다.
 - 리뷰(아래 3단계)와 게시·재다운로드 확인(7·8단계)은 아직 사람이 합니다.
 
 v1.1.0부터 릴리즈는 저장소 하나에서 나오는 USB ZIP 하나(`mazda-cmu-tune-vX.Y.Z.zip`)입니다. 이 ZIP에 CMU TUNE, mazda-aa-dr(`aa-dr/`), AA TOUCH(oem-aa-mod), DRIVE TOUCH(TouchTune)가 함께 들어 있습니다. 설계는 [UNIFIED_RELEASE_KO.md](UNIFIED_RELEASE_KO.md)에 있습니다.

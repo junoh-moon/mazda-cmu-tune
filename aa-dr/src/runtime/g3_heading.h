@@ -243,6 +243,29 @@ static const char G3_WORKER_BOOT_TEMP[]=".g3-worker-boot.tmp";
 // that stays in accessory mode longer swaps (cost only).
 static const double G3_TOKEN_MOVED_M=G3_MOVING_MARK_M;
 static const uint64_t G3_TOKEN_SILENT_NS=30000000000ULL;
+// Moved before the session (2026-11-22 upload, boot 68: a wireless session
+// started 409 s into the boot after 753 m of driving; the session/bus fence
+// kept every earlier wheel/yaw event out of the MODEL, so G3 saw 0 m and a
+// carried heading would have been sent about 96 deg wrong). A carried
+// heading is REJECTED (moved_before_session) as soon as the raw wheel watch
+// (G3TokenWatch, every received wheel event) saw, before the first wheel
+// event the MODEL admitted, G3_PRE_SESSION_MOVED_M of distance or a blind
+// reason (a receipt gap above navigation::G3_BOOT_GAP_MAX_NS, a bad wheel
+// value): the rotation in that time is unknown, as for moving_at_boot.
+// Thresholds from the raw wheel rows before the admission in 37 private
+// boots (the release replay chain and boot 68): the 20 boots whose MODEL
+// input was admitted while the car stood had at most 0.07 m before it; the
+// four boots that drove before any admission had 15.6, 129, 753 and 1,985 m.
+// 2 m is the token rule's G3_TOKEN_MOVED_M (the G3Motion::distance_m rule).
+// The largest receipt gap before the admission was 1.43 s in the 30 boots
+// recorded without window gaps (7 persistent recordings with trigger windows
+// show recording gaps of 67-1,958 s, not stream gaps), below the 2 s bound;
+// no bad wheel value was seen. Not part of the rule: a first raw wheel event
+// with a moving wheel (the pipeline's G3_BOOT_FIRST_MOVING): one standing
+// boot's first event had a wheel above zero (0.04 m before its admission),
+// so it would refuse a good heading; the two boots that really drove before
+// their admission passed 2 m. Garage carry only (the watch runs only then).
+static const double G3_PRE_SESSION_MOVED_M=G3_TOKEN_MOVED_M;
 static const uint32_t G3_TOKEN_SEQ_BASE=0x80000000u;
 // Lazy token write failures (fifth fix, review P3): counted apart from the
 // record failures (a failed token write never turns the store off by itself,
@@ -713,8 +736,14 @@ struct G3TokenWatch {
     G3TokenWatch() { reset(); }
     void reset() {
         start_ns=last_ns=0;kmh_per_count=zero_kmh=speed_mps=distance_m=0;active=have=false;why=0;
-        ref_m=0;ref_blind=false;
+        ref_m=0;ref_blind=false;pre_m=0;pre_why=0;admitted=false;
     }
+    // Before the session (G3_PRE_SESSION_*): the raw distance and the first
+    // blind reason ("blind_gap", "wheel_bad") up to and including the first
+    // wheel event the MODEL admitted (admit(), called by the worker after it
+    // handed that event to the pipeline); frozen from then on.
+    double pre_m;const char* pre_why;bool admitted;
+    void admit() { admitted=true; }
     // Raw movement since the last S record with heading of this boot (or
     // since the start): 2 m, a blind gap or a bad wheel value after it means
     // the store no longer says where the car stands (G3Tracker::stop_needs_end).
@@ -737,14 +766,24 @@ struct G3TokenWatch {
             if(raw[i]>40000 || !std::isfinite(w) || w<0)bad=true;
             kmh+=w*0.25;
         }
-        if(bad) { if(!why)why="wheel_bad";ref_blind=true;return; }
+        if(bad) {
+            if(!why)why="wheel_bad";
+            ref_blind=true;
+            if(!admitted && !pre_why)pre_why="wheel_bad";
+            return;
+        }
         if(have && received_ns>last_ns) {
             const uint64_t gap=received_ns-last_ns;
-            if(gap>navigation::G3_BOOT_GAP_MAX_NS) { if(!why)why="blind_gap";ref_blind=true; }
+            if(gap>navigation::G3_BOOT_GAP_MAX_NS) {
+                if(!why)why="blind_gap";
+                ref_blind=true;
+                if(!admitted && !pre_why)pre_why="blind_gap";
+            }
             distance_m+=speed_mps*double(gap<navigation::G3_SPEED_GAP_MAX_NS?gap:navigation::G3_SPEED_GAP_MAX_NS)/1e9;
         }
         if(!have || received_ns>=last_ns) { last_ns=received_ns;speed_mps=kmh/3.6;have=true; }
         if(distance_m>=G3_TOKEN_MOVED_M && !why)why="moved";
+        if(!admitted)pre_m=distance_m;
     }
     const char* check(uint64_t now) {
         if(!active)return 0;
@@ -884,6 +923,10 @@ struct G3Sample {
     bool beta_replacing;         // BETA replaces or overlays sends now (garage carry: no fsync write)
     uint64_t writer_lag_ns;      // journal writer's oldest unwritten row (garage carry: the mark while replacing)
     const char* token_why;       // lazy token: G3TokenWatch::check() (0: no raw-stream trigger yet)
+    // Before the session (G3_PRE_SESSION_*, g3_pre_session): pre_watch = the
+    // raw wheel watch runs; its distance and first blind reason before the
+    // first admitted wheel event.
+    bool pre_watch;double pre_m;const char* pre_why;
 };
 inline G3Sample g3_sample(const navigation::Pipeline& nav,uint64_t now,uint64_t rt_s) {
     G3Sample s;
@@ -909,6 +952,10 @@ inline G3Sample g3_sample(const navigation::Pipeline& nav,uint64_t now,uint64_t 
         }
     }
     return s;
+}
+// The raw wheel watch's view before the session (worker and replay alike).
+inline void g3_pre_session(G3Sample& s,const G3TokenWatch& w) {
+    s.pre_watch=w.active;s.pre_m=w.pre_m;s.pre_why=w.pre_why;
 }
 // The first policy-M-accepted GPS course: an ACCEPTED beta_anchor record whose
 // heading came from the GPS course (1 seed, 5 resync, 9 legacy gate).
@@ -1159,6 +1206,16 @@ public:
                   "\"gap_ms\":%llu,\"m_b\":%.1f}",
                 "g3_store",(unsigned long long)s.now,reason_,g3_state_name(state_),s.motion.boot_motion,
                 (unsigned long long)(s.motion.boot_gap_ns/1000000ULL),s.motion.distance_m);
+        }
+        // The car moved, or was not observed, before the MODEL admitted its
+        // first wheel event (G3_PRE_SESSION_*): that rotation is unknown too.
+        if((state_==G3_CARRIED || state_==G3_CARRIED_UNVERIFIED) && s.pre_watch &&
+           (s.pre_why || s.pre_m>=G3_PRE_SESSION_MOVED_M)) {
+            state_=G3_REJECTED;reason_="moved_before_session";
+            row(j,",\"mono_ns\":%llu,\"event\":\"checked\",\"reason\":\"%s\",\"g3\":\"%s\",\"why\":\"%s\","
+                  "\"m_pre\":%.1f,\"m_b\":%.1f}",
+                "g3_store",(unsigned long long)s.now,reason_,g3_state_name(state_),s.pre_why?s.pre_why:"moved",
+                s.pre_m,std::isfinite(s.motion.distance_m)?s.motion.distance_m:0.0);
         }
         if(session_ns_ && !start_done_) { start_done_=true;session_m0_=s.motion.distance_m;first_row(j,s,"start",0); }
         if(start_done_ && !t30_done_ && s.now>=session_ns_ && s.now-session_ns_>=G3_FIRST_WINDOW_NS) {
@@ -1619,10 +1676,14 @@ private:
                 snprintf(errs,sizeof errs,",\"d_sp\":%ld",lround(g3_wrap180(stock_deg_-travel(s))*10));
             else strcpy(errs,",\"d_sp\":null");
         }
+        // The start row: the raw wheel distance before the first admitted
+        // wheel event (G3_PRE_SESSION_*), when the watch runs.
+        char pre[32]="";
+        if(s.pre_watch && !strcmp(event,"start"))snprintf(pre,sizeof pre,",\"m_pre\":%.1f",s.pre_m);
         row(j,",\"mono_ns\":%llu,\"event\":\"%s\",\"g3\":\"%s\",\"reason\":\"%s\",\"t_s\":%s,\"m_s\":%s,"
-              "\"m_b\":%.1f,\"v\":%.2f,\"rev\":[%d,%d],\"carried\":%s,\"body\":%s,\"unc_d\":%s,\"travel\":%s,\"stock\":%s,"
+              "\"m_b\":%.1f%s,\"v\":%.2f,\"rev\":[%d,%d],\"carried\":%s,\"body\":%s,\"unc_d\":%s,\"travel\":%s,\"stock\":%s,"
               "\"stock_n\":%u,\"stock_zero\":%u,\"stock_none\":%u%s%s}",
-            "g3_first",(unsigned long long)s.now,event,g3_state_name(state_),reason_,t,ms,s.motion.distance_m,
+            "g3_first",(unsigned long long)s.now,event,g3_state_name(state_),reason_,t,ms,s.motion.distance_m,pre,
             std::isfinite(s.motion.speed_mps)?s.motion.speed_mps:0.0,s.motion.first_move_reverse,s.reverse,
             carried,body,uncd,tr,stock,stock_n_,stock_zero_,stock_none_,crs,errs);
     }

@@ -1308,6 +1308,8 @@ void drain_motion(Journal& j,mx5::runtime::MotionBatch& batch,Receiver& motion,
       motion_gap_accept(j,raw,navigation,enabled);
       if(enabled) {navigation.enqueue_raw(raw);holdout.enqueue_raw(raw);}
       else if(raw.kind==N::REVERSE)navigation.exclude_reverse_event(raw); // change not computed
+      // G3 moved_before_session: the watch's pre-session view ends here.
+      if(enabled && watch && raw.kind==N::WHEELS)watch->admit();
       journal_motion(j,batch,raw);
       if(enabled && navigation.status().resets!=resets) {
         // Write the offending raw input before its diagnostic. These are
@@ -2134,6 +2136,7 @@ void* run_worker_association(const char* root,const char* motion_channel,const c
       g3_sample_now.beta_replacing=g3_beta_replacing(beta.state());
       g3_sample_now.writer_lag_ns=journal_writer_lag(j.writer,g3_now).oldest_ns;
       if(g3.token_wanted())g3_sample_now.token_why=g3_watch.check(g3_now);
+      mx5::runtime::g3_pre_session(g3_sample_now,g3_watch);
       const char* g3_block=g3_io_block(j,beta.state(),g3_now,true,g3.garage());
       g3.tick(j,g3_sample_now,found?&course:0,g3_block);
       // Cancel rule (g3_cancel_reason; garage carry exemptions there).

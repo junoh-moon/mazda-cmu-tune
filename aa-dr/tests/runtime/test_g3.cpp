@@ -2145,6 +2145,81 @@ static void token_watch() {
     // An inactive watch (not lazy) never triggers.
     { G3TokenWatch w;raw_wheels(100,raw);w.wheel(1*S,raw);w.wheel(2*S,raw);CHECK(!w.check(100*S)); }
 }
+// Moved before the session (G3_PRE_SESSION_*, 2026-11-22 boot 68): the raw
+// watch's view up to the first wheel event the MODEL admitted, and the
+// tracker's refusal of a carried heading after unobserved motion.
+static void moved_before_session() {
+    const uint64_t MS=1000000ULL;uint16_t raw[4],still[4];raw_wheels(7.2,raw);raw_wheels(0,still);
+    // 7.2 km/h for 1.5 s before the admission: 3 m, frozen at the first
+    // admitted event (the gap into it counts); later driving does not count.
+    { G3TokenWatch w;w.start(0,0.01,-100.0);
+      for(uint64_t t=0;t<1500*MS;t+=100*MS)w.wheel(t,raw);
+      w.wheel(1500*MS,still);w.wheel(1600*MS,still);
+      CHECK(!w.admitted && w.pre_m>2.99 && w.pre_m<3.01 && !w.pre_why);
+      w.admit();
+      for(uint64_t t=1700*MS;t<10*S;t+=100*MS)w.wheel(t,raw);
+      CHECK(w.pre_m>2.99 && w.pre_m<3.01 && w.distance_m>19 && !w.pre_why); }
+    // Standing before the admission: nothing.
+    { G3TokenWatch w;w.start(0,0.01,-100.0);
+      for(uint64_t t=0;t<60*S;t+=100*MS)w.wheel(t,still);
+      w.admit();CHECK(w.pre_m==0 && !w.pre_why); }
+    // A receipt gap above 2 s before the admission (also into the first
+    // admitted event) is blind; one after it is not part of the view.
+    { G3TokenWatch w;w.start(0,0.01,-100.0);w.wheel(1*S,still);w.wheel(3*S+1*MS,still);
+      CHECK(same(w.pre_why,"blind_gap") && w.pre_m==0); }
+    { G3TokenWatch w;w.start(0,0.01,-100.0);w.wheel(1*S,still);w.admit();w.wheel(3*S+1*MS,still);
+      CHECK(!w.pre_why && same(w.why,"blind_gap")); }
+    { G3TokenWatch w;w.start(0,0.01,-100.0);uint16_t bad[4]={10000,10000,40001,10000};w.wheel(1*S,bad);
+      CHECK(same(w.pre_why,"wheel_bad")); }
+    // The first trigger is kept: moved, then a gap.
+    { G3TokenWatch w;w.start(0,0.01,-100.0);
+      for(uint64_t t=0;t<1500*MS;t+=100*MS)w.wheel(t,raw);
+      w.wheel(5*S,still);CHECK(same(w.pre_why,"blind_gap") && same(w.why,"moved")); }
+    adapter::set_bearing_overlay(false);
+    // The tracker: a carried garage heading (chain_depart) with 3 m before
+    // the session, standing at it: REJECTED before the session starts, the
+    // window never opens, the start row journals m_pre.
+    { G3Tracker t=started_garage(depart_record());CHECK(t.state()==G3_CARRIED && !strcmp(t.reason(),"chain_depart"));
+      G3Send g;g.start(true,true);Rows j;
+      G3Sample s=garage_sample(1*S,0,false,0);s.pre_watch=true;s.pre_m=3.04;
+      t.tick(j,s,0,0);
+      CHECK(t.state()==G3_REJECTED && !strcmp(t.reason(),"moved_before_session") &&
+            has(j.last("\"event\":\"checked\""),"\"reason\":\"moved_before_session\",\"g3\":\"REJECTED\",\"why\":\"moved\","
+                                                 "\"m_pre\":3.0,\"m_b\":0.0}"));
+      t.send(location(2*S,true,0,0));
+      s=garage_sample(2*S,0,false,0);s.pre_watch=true;s.pre_m=3.04;t.tick(j,s,0,0);g.tick(j,t,s,view(2*S));
+      CHECK(!g.active() && !adapter::bearing_overlay() && j.count("\"reason\":\"moved_before_session\",\"g3\"")==1);
+      CHECK(has(j.last("\"kind\":\"g3_first\""),"\"event\":\"start\",\"g3\":\"REJECTED\",\"reason\":\"moved_before_session\"") &&
+            has(j.last("\"kind\":\"g3_first\""),"\"m_b\":0.0,\"m_pre\":3.0,\"v\"")); }
+    // A blind gap before the session rejects with its reason.
+    { G3Tracker t=started_garage(depart_record());Rows j;
+      G3Sample s=garage_sample(1*S,0,false,0);s.pre_watch=true;s.pre_why="blind_gap";t.tick(j,s,0,0);
+      CHECK(t.state()==G3_REJECTED && has(j.last("\"event\":\"checked\""),"\"why\":\"blind_gap\",\"m_pre\":0.0")); }
+    // The opposite: 1.9 m (below 2 m) and no blind reason: the heading is
+    // still carried and sent; the start row journals m_pre.
+    { G3Tracker t=started_garage(depart_record());G3Send g;g.start(true,true);Rows j;
+      t.send(location(1*S,true,0,0));
+      G3Sample s=garage_sample(1*S,0,false,0);s.pre_watch=true;s.pre_m=1.9;t.tick(j,s,0,0);g.tick(j,t,s,view(1*S));
+      CHECK(t.state()==G3_CARRIED && g.active() && adapter::bearing_overlay() && !j.count("moved_before_session") &&
+            has(j.last("\"kind\":\"g3_first\""),"\"m_b\":0.0,\"m_pre\":1.9,\"v\""));
+      adapter::set_bearing_overlay(false); }
+    // No watch (pre_watch false, e.g. the g3-garage-off marker): no rule, no field.
+    { G3Tracker t=started_garage(depart_record());Rows j;t.send(location(1*S,true,0,0));
+      G3Sample s=garage_sample(1*S,0,false,0);s.pre_m=100;t.tick(j,s,0,0);
+      CHECK(t.state()==G3_CARRIED && !j.count("moved_before_session") && !j.count("m_pre")); }
+    // CARRIED_UNVERIFIED (not_prev_boot) is rejected too; nothing carried: no row.
+    { G3Tracker t=started_garage(depart_record(),"none",100,BOOT_B,true,G3_LOAD_OK,"unread");
+      CHECK(t.state()==G3_CARRIED_UNVERIFIED);Rows j;
+      G3Sample s=garage_sample(1*S,0,false,0);s.pre_watch=true;s.pre_m=5;t.tick(j,s,0,0);
+      CHECK(t.state()==G3_REJECTED && !strcmp(t.reason(),"moved_before_session")); }
+    { G3Tracker t=started_garage(depart_record(),"none",100,BOOT_B,true,G3_LOAD_MISSING);Rows j;
+      G3Sample s=garage_sample(1*S,0,false,0);s.pre_watch=true;s.pre_m=5;t.tick(j,s,0,0);
+      CHECK(t.state()==G3_UNKNOWN && !j.count("moved_before_session")); }
+    // g3_pre_session copies the watch's view.
+    { G3TokenWatch w;w.start(0,0.01,-100.0);w.pre_m=2.5;w.pre_why="wheel_bad";G3Sample s;memset(&s,0,sizeof s);
+      g3_pre_session(s,w);CHECK(s.pre_watch && s.pre_m==2.5 && same(s.pre_why,"wheel_bad"));
+      G3TokenWatch off;g3_pre_session(s,off);CHECK(!s.pre_watch); }
+}
 // One boot of a chain in directory dir: the runtime's start path (lazy unless
 // garage is off or eager is asked for), then 100 ms steps; every request goes
 // to its target file at once (or fails with force_stage, or per target with
@@ -2730,6 +2805,7 @@ int main(int argc,char** argv) {
     last_start_token();
     token_codec();
     token_watch();
+    moved_before_session();
     token_chain();
     token_gate();
     token_fifth();

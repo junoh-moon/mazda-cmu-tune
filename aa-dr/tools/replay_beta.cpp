@@ -770,6 +770,7 @@ void g3_turn(uint64_t now) {
     sample.beta_replacing = g3_replacing(beta->state());
     sample.writer_lag_ns = opt.writer_lag_ns;
     if (g3.token_wanted()) sample.token_why = g3_watch.check(now);
+    R::g3_pre_session(sample, g3_watch);
     // --g3-garage on: the runtime's garage idle rule (a write without fsync
     // may run while BETA replaces; the tracker requests no fsync then).
     // The runtime's g3_io_block with a store thread, a current journal, a
@@ -891,6 +892,9 @@ void worker_turn(uint64_t now) {
                 }
             }
             nav.enqueue_raw(r.event);
+            // runtime.cpp drain_motion: the watch's pre-session view ends at
+            // the first admitted wheel event.
+            if (r.event.kind == N::WHEELS) g3_watch.admit();
         }
     }
     if (model_tick.due(now)) {
@@ -994,7 +998,9 @@ bool start_product(uint64_t t) {
         } else if (!opt.g3_store.empty()) R::g3_last_start_swap(opt.g3_store.c_str(), boot.c_str(), prev_boot);
         if (!opt.g3_store.empty()) load = R::g3_load(opt.g3_store.c_str(), &stored);
         g3.start(t, true, "replay", boot.c_str(), "none", opt.g3_rt, load, stored, opt.g3_garage, prev_boot, swap);
-        if (g3.token_wanted()) {
+        // runtime.cpp: the watch runs for the lazy token and for every
+        // garage-on tracker (moved_before_session reads it).
+        if (g3.token_wanted() || (g3.active() && g3.garage())) {
             const N::ModelProfile p = N::research_model_profile();
             g3_watch.start(t, p.wheel_kmh_per_count, p.wheel_zero_kmh);
         }

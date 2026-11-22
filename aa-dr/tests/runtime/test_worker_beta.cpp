@@ -126,9 +126,20 @@ static bool token_scenario(const std::string& s) {
     return s=="g3_idle" || s=="g3_restart" || s=="g3_blind" || s=="g3_unadmitted" || s=="g3_token_dir" ||
            s=="g3_stop_moved";
 }
+// Moved before the session (a late, e.g. wireless, AA session): for the
+// first PRE_SESSION_MS every motion event carries a transport time before
+// the session (excluded from the MODEL, as before a late session/bus
+// admission) at 10 Hz and no POSITION/SEND happens; then the g3_send
+// timeline follows, shifted by PRE_SESSION_MS. g3_send_premove: the car
+// rolls 7.2 km/h for 1.5 s (3 m) in that time and stands at the session
+// start: the carried heading is refused (moved_before_session), no bearing
+// is overlaid. g3_send_prestill: it stands throughout: the window opens as
+// in g3_send.
+static bool pre_session_scenario(const std::string& s) { return s=="g3_send_premove" || s=="g3_send_prestill"; }
+static const unsigned PRE_SESSION_MS=3000;
 static bool g3_send_scenario(const std::string& s) {
     return s=="g3_send" || s=="g3_send_conflict" || s=="g3_send_off" || s=="g3_send_abort" ||
-           s=="g3_send_fence";
+           s=="g3_send_fence" || pre_session_scenario(s);
 }
 static bool replaced_overlay(const uint8_t* original);
 // One OEM position callback: POSITION enter, one LOCATION send, leave.
@@ -373,7 +384,7 @@ int main(int argc,char** argv) {
             const int m=open((std::string(root)+"/"+mx5::runtime::G3_OFF_NAME).c_str(),O_WRONLY|O_CREAT|O_EXCL,0600);
             assert(m>=0);close(m);
         }
-        drive_from_ms=6000;fix_course=0.0;
+        drive_from_ms=6000+(pre_session_scenario(scenario)?PRE_SESSION_MS:0);fix_course=0.0;
     }
     // Startup-only fixture injection, as loader_enabled()/bootstrap set them.
     config.mode=5;config.valid=true;config.max_log_bytes=41943040;config.max_log_files=1;
@@ -570,7 +581,8 @@ int main(int argc,char** argv) {
     const unsigned scenario_end=scenario=="budget"?20000:scenario=="main"?9600:
                                 scenario=="nofix_rearm"?17000:lost_gap?gap_end+14400:
                                 scenario=="cadence_gap_speed"?16000:scenario=="g3_park"?68000:scenario=="g3_garage"?72000:scenario=="g3_cancel" || scenario=="g3_move"?70000:scenario=="g3_stop"?63000:scenario=="g3_fault"?66000:g3_send_case?14000:6400;
-    const unsigned end_ms=scenario_end+(shifted?PRELUDE:0)+(scenario=="main"?PRELUDE2:0);
+    const unsigned pre_ms=pre_session_scenario(scenario)?PRE_SESSION_MS:0;
+    const unsigned end_ms=scenario_end+(shifted?PRELUDE:0)+(scenario=="main"?PRELUDE2:0)+pre_ms;
     const uint64_t start=clock_ns(0);
     bool motion=true;
     int g3_inject_t=-1;
@@ -609,18 +621,24 @@ int main(int argc,char** argv) {
         const bool g3_injected=g3_inject_t>=0 && int(t)>=g3_inject_t+300;
         if(scenario=="silence" && !prelude && t==4000)motion=false;
         // nofix: the car drives, then stands still, all before the first fix.
-        const double wheel_kmh=g3_send_case?(ms>=6000?kmh:0.0):(scenario=="nofix" && ms>=2500) || (g3_scenario(scenario) && !prelude && t>=2000 &&
+        const double wheel_kmh=g3_send_case?(ms>=6000+pre_ms?kmh:
+                                            scenario=="g3_send_premove" && ms>=500 && ms<2000?7.2:0.0):(scenario=="nofix" && ms>=2500) || (g3_scenario(scenario) && !prelude && t>=2000 &&
                                   !(scenario=="g3_move" && g3_injected) && !(scenario=="g3_garage" && t>=67000))?0.0:kmh;
         for(unsigned kind=1;kind<=3 && motion;++kind) {
             if(kind==N::YAW && ms%100)continue;
+            // Before the session (pre_ms): 10 Hz, every event excluded (see
+            // pre_session_scenario; g3_unadmitted on the journal lag).
+            if(ms<pre_ms && ms%100)continue;
             // Change-only producer: reverse at boot, then forward (a 1->0
-            // transition, BETA_DECISIONS 3.4), nothing else.
+            // transition, BETA_DECISIONS 3.4), nothing else. The pre-session
+            // scenarios send them when the session starts (admitted).
             // g3_fault (rule F v5): no REVERSE message at all, so the BETA seed
             // and every G3 heading of this boot derive from the assumption.
             if(kind==N::REVERSE && (contradict ? ms!=8000+4400 :
-                                    (no_reverse || scenario=="g3_fault" || (ms!=0 && ms!=100))))continue;
+                                    (no_reverse || scenario=="g3_fault" || (ms!=pre_ms && ms!=pre_ms+100))))continue;
             N::RawEvent r=N::RawEvent();r.kind=static_cast<N::SensorKind>(kind);
-            r.epoch=1;r.receive_seq=++sequence;r.received_ns=now;r.count=1;r.reverse=contradict || ms==0?1:0;
+            r.epoch=1;r.receive_seq=++sequence;r.received_ns=now;r.count=1;r.reverse=contradict || ms==pre_ms?1:0;
+            if(ms<pre_ms)r.source_mono_ms=1;   // before the session: excluded from the MODEL
             // The BETA yaw zero is 2048 (straight); the MODEL keeps its own.
             for(unsigned i=0;i<4;++i)r.raw[i]=kind==N::WHEELS?uint16_t(lround(wheel_kmh*100+10000)):2048;
             if(!sender.send_event(r)) { fprintf(stderr,"motion send failed at %u errno=%d\n",ms,errno);assert(0); }
@@ -643,7 +661,7 @@ int main(int argc,char** argv) {
             if(scenario=="g3_send_abort" && abort_ns && !abort_closed_ns && !A::bearing_overlay())abort_closed_ns=clock_ns(0);
             // g3_send_fence: no POSITION/SEND for 4 s (a dongle reconnect) at 2.5-6.5 s.
             if(scenario=="g3_send_fence" && t>=2500 && t<6500)continue;
-            if(t%500==0)oem_call(ms,1);
+            if(ms>=pre_ms && t%500==0)oem_call(ms,1);
             continue;
         }
         if(scenario=="g3_cancel" || scenario=="g3_move" || scenario=="g3_stop" || scenario=="g3_fault") {
@@ -873,11 +891,41 @@ int main(int argc,char** argv) {
               std::ifstream tf((logs+"/"+mx5::runtime::G3_LAST_START_NAME).c_str());std::string token;std::getline(tf,token);
               assert(strlen(boot)!=36 || token==std::string("mx5g3start 1 ")+boot); }
             unlink((std::string(root)+"/"+mx5::runtime::G3_OFF_NAME).c_str());
+        } else if(scenario=="g3_send_premove") {
+            // The car moved 3 m before the session (never admitted to the
+            // MODEL): the restored heading is not sent; the raw wheel watch's
+            // pre-session distance is journaled (checked row, g3_first start).
+            assert(restore.find("\"event\":\"loaded\",\"reason\":\"chain_ok\",\"g3\":\"CARRIED\"")!=std::string::npos);
+            assert(!bearing && !choice6 && !starts && !ends && !conflicts);
+            std::string checked,first;
+            for(size_t i=0;i<lines.size();++i) {
+                if(lines[i].find("{\"kind\":\"g3_store\"")==0 &&
+                   lines[i].find("\"event\":\"checked\",\"reason\":\"moved_before_session\"")!=std::string::npos)
+                    checked+=lines[i]+"\n";
+                if(lines[i].find("{\"kind\":\"g3_first\"")==0 && lines[i].find("\"event\":\"start\"")!=std::string::npos)
+                    first=lines[i];
+            }
+            printf("  %s  %s\n",checked.c_str(),first.c_str());
+            const size_t at=checked.find("\"m_pre\":");
+            assert(at!=std::string::npos && checked.find('\n')==checked.size()-1);
+            const double m_pre=strtod(checked.c_str()+at+8,0);
+            assert(m_pre>=2.0 && m_pre<4.0 && has_text(checked,"\"why\":\"moved\""));
+            assert(has_text(first,"\"g3\":\"REJECTED\",\"reason\":\"moved_before_session\"") &&
+                   has_text(first,"\"m_pre\":"));
         } else {
             assert(restore.find("\"event\":\"loaded\",\"reason\":\"chain_ok\",\"g3\":\"CARRIED\"")!=std::string::npos);
             assert(starts==1 && ends==1 && bearing>=3 && choice6==bearing);
             // Overlaid while parked (the first send precedes the window).
-            assert(first_ms<=2000);
+            assert(first_ms<=2000+pre_ms);
+            // g3_send_prestill: the watch saw the car stand before the session.
+            if(scenario=="g3_send_prestill") {
+                std::string first;
+                for(size_t i=0;i<lines.size();++i)
+                    if(lines[i].find("{\"kind\":\"g3_first\"")==0 && lines[i].find("\"event\":\"start\"")!=std::string::npos)
+                        first=lines[i];
+                printf("  %s\n",first.c_str());
+                assert(has_text(first,"\"g3\":\"CARRIED\",\"reason\":\"chain_ok\"") && has_text(first,"\"m_pre\":0.0,"));
+            }
             // Generation gate (G3Send::publish, last_generation_ == generation):
             // a candidate is published only after the worker processed a FIX
             // POSITION of the current generation, so the send of the FIRST FIX
@@ -896,7 +944,7 @@ int main(int argc,char** argv) {
               assert(first_overlay<calls.size() && first_overlay>first_fix);
               const size_t at=end_row.find("\"stock\":");assert(at!=std::string::npos);
               assert(strtoull(end_row.c_str()+at+8,0,10)>=1); }
-            if(scenario=="g3_send") {
+            if(scenario=="g3_send" || scenario=="g3_send_prestill") {
                 // The stock trust rule itself (4 gated fixes at 2 Hz after 6 s).
                 assert(e6==2000000 && start_row.find("\"h\":20,")!=std::string::npos && !conflicts);
                 assert(end_row.find("\"reason\":\"trusted\",\"why\":\"stock_course\",\"by\":\"fix\"")!=std::string::npos);

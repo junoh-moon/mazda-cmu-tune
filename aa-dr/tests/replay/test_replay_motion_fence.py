@@ -115,6 +115,32 @@ class MotionFence(unittest.TestCase):
         self.assertGreater(self.first(self.boot_b("moved", "feed", False))["m_b"], 5.5)
         self.assertEqual(self.first(self.boot_b("moved", "runtime", False))["m_b"], 0.0)
 
+    # G3 moved_before_session (runtime/g3_heading.h G3_PRE_SESSION_*).
+    def test_moved_before_the_session_refuses_the_carried_heading(self):
+        b = self.boot_b("moved", "runtime")
+        loaded = [r for r in b["g3"] if r["kind"] == "g3_store" and r["event"] == "loaded"]
+        self.assertEqual([(r["g3"], r["reason"]) for r in loaded], [("CARRIED", "chain_depart")])
+        checked = [r for r in b["g3"] if r["kind"] == "g3_store" and r.get("reason") == "moved_before_session"]
+        self.assertEqual(len(checked), 1, b["g3"])
+        self.assertEqual((checked[0]["g3"], checked[0]["why"], checked[0]["m_b"]), ("REJECTED", "moved", 0.0))
+        self.assertLess(checked[0]["mono_ns"], int(SESSION_S * 1e9))   # at 2 m, before the session
+        first = self.first(b)
+        self.assertEqual((first["g3"], first["reason"]), ("REJECTED", "moved_before_session"))
+        self.assertGreater(first["m_pre"], 5.5)
+        self.assertLess(first["m_pre"], 6.5)
+        self.assertFalse([s for s in b["sends"] if s["choice"] == 6])
+        self.assertFalse([r for r in b["g3"] if r["kind"] == "g3_send" and r["event"] == "start"])
+
+    def test_standing_before_the_session_still_sends_the_heading(self):
+        b = self.boot_b("still", "runtime")
+        first = self.first(b)
+        self.assertEqual((first["g3"], first["reason"], first["m_pre"]), ("CARRIED", "chain_depart", 0.0))
+        self.assertFalse([r for r in b["g3"] if r.get("reason") == "moved_before_session"])
+        overlaid = [s for s in b["sends"] if s["choice"] == 6]
+        self.assertGreaterEqual(len(overlaid), 1, b["g3"])
+        for s in overlaid:
+            self.assertGreaterEqual(s["t_ns"], int(garage.B_EXIT * 1e9))
+
 
 if __name__ == "__main__":
     unittest.main()

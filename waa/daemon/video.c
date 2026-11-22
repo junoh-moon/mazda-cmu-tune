@@ -267,16 +267,6 @@ static void minute_row(int end)
     gap_rows(end);
 }
 
-/* MERGE POINT for the daemon's own per-second context of a gap (power save, Bluetooth activity, TCP
- * state, CPU, ...): a definition elsewhere in the daemon replaces this weak one. It gets the gap's time
- * (the monotonic ms of the frame that ended it) and returns at most about 150 bytes of `key=value` fields
- * (no leading space), or "" for none; the row keeps them after its own fields. */
-__attribute__((weak)) const char *video_gap_context(long long at_ms)
-{
-    (void)at_ms;
-    return "";
-}
-
 /* The preload's ten longest gaps of its record, each written once: at a minute those that ended more
  * than 3 s ago (their following second is complete and published), at most MINUTE_GAPS a minute and the
  * longest first, at the end the rest. Every entry of the final ten entered the list when it happened, so

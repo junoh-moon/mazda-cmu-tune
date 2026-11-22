@@ -226,6 +226,15 @@ with tempfile.TemporaryDirectory(prefix="waa-ap-teardown-") as tmp:
     ordered(since)
     unchanged(rows)
 
+    # A completion for wlan0 that names another frequency is no completion of this switch:
+    # event=2 in the row, and no ping (the queues may still be stopped).
+    reset()
+    (d / "chsw").write_text("other-freq")
+    rows, _ = session(d, owner, [stop, arp])
+    c = probe(rows)
+    assert (c["event"], c["event_freq"], c["ping"]) == ("2", "2462", "n/a"), c
+    unchanged(rows)
+
     # A kernel without the command answers EOPNOTSUPP (95).
     reset()
     (d / "chsw").write_text("refused")

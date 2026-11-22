@@ -216,7 +216,7 @@ int chsw_family_answer(const uint8_t *buf, size_t len, uint32_t seq, uint16_t *f
 
 struct watch {
     uint16_t family;
-    uint32_t ifindex;
+    uint32_t ifindex, freq;
     int acked;
     struct chsw_result *r;
     int64_t sent_at, now;
@@ -242,11 +242,12 @@ static int watch_msg(const uint8_t *m, size_t len, void *arg)
         w->acked = 1;
         w->r->req = err;
     } else if (get16(m + 4) == w->family && len >= HDR + GENL && m[16] == CHSW_CMD_CH_SWITCH_NOTIFY &&
-               !w->r->event) {
+               w->r->event != 1) {
         struct event e = {0, 0};
         attrs(m + HDR + GENL, len - HDR - GENL, event_attr, &e);
         if (e.ifindex == w->ifindex) {
-            w->r->event = 1;
+            /* Only the requested frequency completes this switch; another (or none) is 2. */
+            w->r->event = e.freq == w->freq ? 1 : 2;
             w->r->event_ms = w->now - w->sent_at;
             w->r->event_freq = e.freq;
         }
@@ -300,14 +301,14 @@ void chsw_run(const struct chsw_io *io, uint32_t ifindex, uint32_t freq, uint32_
         r->req = failed();
         return;
     }
-    struct watch w = {family, ifindex, 0, r, io->now(io->ctx), 0};
+    struct watch w = {family, ifindex, freq, 0, r, io->now(io->ctx), 0};
     n = chsw_switch_request(buf, sizeof buf, family, SEQ_SWITCH, ifindex, freq, count);
     if (io->send(io->ctx, buf, n)) {
         r->req = failed();
         return;
     }
     r->sent = 1;
-    while (!(w.acked && (r->req || r->event))) {
+    while (!(w.acked && (r->req || r->event == 1))) {
         int64_t left = end - io->now(io->ctx);
         if (left <= 0)
             return;
@@ -331,7 +332,9 @@ int chsw_format(const struct chsw_result *r, char *out, size_t cap)
 /* ---- the kernel ------------------------------------------------------- */
 static int nl_send(void *ctx, const void *buf, size_t len)
 {
-    return send(*(int *)ctx, buf, len, 0) == (ssize_t)len ? 0 : -1;
+    /* Never waits for socket space (the receive has its own deadline; the kernel's own
+       handling of the request runs inside this call either way). */
+    return send(*(int *)ctx, buf, len, MSG_DONTWAIT) == (ssize_t)len ? 0 : -1;
 }
 static ssize_t nl_recv(void *ctx, void *buf, size_t cap, int timeout_ms)
 {

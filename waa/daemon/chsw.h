@@ -38,7 +38,8 @@ struct chsw_io {
 struct chsw_result {
     int sent;               /* 1 once command 103 went to the kernel */
     int req;                /* 0 acknowledged, errno of the kernel's answer, -1 none in time */
-    int event;              /* 1 when command 88 named this interface */
+    int event;              /* 1: command 88 for this interface and the requested frequency;
+                               2: only for another frequency (or none) */
     long long event_ms;     /* from the request to that event, -1 without one */
     unsigned event_freq;    /* the frequency the event named, 0 without one */
 };

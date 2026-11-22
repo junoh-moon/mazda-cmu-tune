@@ -35,6 +35,8 @@ if step == "hang":  # what "busybox timeout -t 2 -s KILL" leaves (the fake busyb
 elif step == "kernel-hang":  # killed at 2 s, but held in the kernel's request about 3 s more
     time.sleep(5)
     os.kill(os.getpid(), 9)
+elif step == "other-freq":  # a command 88 for wlan0 that names another frequency (chsw.c event=2)
+    print("chsw sent=1 req=0 event=2 event_ms=200 event_freq=2462")
 elif step == "garbage":
     print("chsw sent=1 req=zero")
 elif step == "not-sent":  # no nl80211 family: the request is never sent

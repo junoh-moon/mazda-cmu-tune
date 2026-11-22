@@ -1,9 +1,9 @@
 """Wireless stream mode, installer side (aa-dr/packaging/common.sh waa_stream_*; waa/shim/CONTROL.md
 "Stream mode"): the derived receiver attribute files and stream-mode exist only while wireless is on.
 
-INSTALL with wireless on and TURN ON write them (stream-mode aac, lifting a stock fallback); a
-rebaseline derives again and keeps the mode; TURN OFF, REMOVE (menu 4) and an install that does not
-prepare wireless leave none of them. Each derived file is the LIVE /etc file (the stock NA 74.00.324A
+INSTALL (which turns wireless on, owner 2026-11-22) and TURN ON write them (stream-mode aac, lifting a
+stock fallback); a rebaseline derives again and keeps the mode; TURN OFF, REMOVE (menu 4) and an
+install that does not prepare wireless leave none of them. Each derived file is the LIVE /etc file (the stock NA 74.00.324A
 attribute files, copied into the fixture root from MX5DR_STOCK_ROOT) with a header line and the media
 type changed, nothing else (the video settings byte for byte); a live file in which the media type is
 not found exactly once gives no file.
@@ -62,9 +62,7 @@ class Stream(w.WithGuard):
 
     def test_on_off_install_remove(self):
         self.menu1()
-        self.boot(1)
-        self.assertEqual(self.files(), [], 'wireless off: no derived file, no mode file')
-        self.turn_on()
+        # the first INSTALL turns wireless on after it published: the files are there for the start after it
         self.assertEqual(self.files(), ['aap-plain.aac.xml', 'aap-ucp.aac.xml', 'stream-mode'])
         self.assertEqual(self.mode(), 'aac\n')
         self.check_derived()
@@ -100,12 +98,10 @@ class Stream(w.WithGuard):
         block = re.search(r'<stream_media>.*?</stream_media>', plain.read_text(), re.S).group(0)
         plain.write_text(plain.read_text().replace(block, block + '\n<!--' + block + '-->', 1))
         self.menu1()
-        self.turn_on()
         self.assertEqual(self.files(), ['stream-mode'])
 
     def test_install_without_wireless_leaves_nothing(self):
         self.menu1()
-        self.turn_on()
         self.assertNotEqual(self.files(), [])
         (self.bundle / 'waa/payload.sha256').write_text('broken\n')  # this stick prepares no wireless
         self.i.install()

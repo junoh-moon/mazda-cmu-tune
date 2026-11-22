@@ -487,6 +487,9 @@ if [ "$WAA" = 1 ] && [ "$WAA_CHECK" = ok ]; then
                           echo 'The touch screen (WIRELESS AA) says why.';;
                 *) echo 'Wireless AA (optional) prepared; no clear answer from the guard about turning it on (the touch screen shows it).';;
             esac
+            # publish_waa ran while it was still off and so left no stream files:
+            # written here, for the wireless start that follows (they follow guard/waa-on).
+            waa_stream_sync 1 || :
         fi
     fi
 fi

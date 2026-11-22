@@ -18,6 +18,7 @@ extern int gst_media_audio_player_push_buffer(void *p, int hi, const uint8_t *d,
 extern void standin_construct(void *player);
 extern size_t standin_last(void);
 extern void standin_ret(int r);
+extern uint8_t standin_byte(unsigned i);
 
 static uint32_t aac_cfg[5] = {2, 48000, 16, 1, 0xa03}; /* channels rate bits codec(AAC) stream */
 static uint32_t pcm_cfg[5] = {2, 48000, 16, 3, 0xa03}; /* PCM media */
@@ -60,19 +61,27 @@ static size_t push(const uint8_t *d, size_t n)
     return standin_last();
 }
 
-/* a replacement player at the same address starts without the old one's configuration */
+/* a replacement player at the same address starts without the old one's configuration: the old player's 44.1 kHz
+ * configuration (ADTS byte 2 = 0x50) is kept across its own Stop/Start; the new player frames with the advertised
+ * default, 48 kHz (0x4c) */
 static void replacement(void)
 {
+    static const uint8_t asc441[2] = {0x12, 0x10};
     standin_construct(obj);
     gst_media_audio_player_play(obj, 0, 0, 0);
-    push(asc, sizeof asc);
-    CHECK(push(unit, sizeof unit) == sizeof unit + 7, "the first player's unit not wrapped");
+    push(asc441, sizeof asc441);
+    CHECK(push(unit, sizeof unit) == sizeof unit + 7 && standin_byte(2) == 0x50, "the first player's unit not wrapped "
+          "with its 44.1 kHz configuration: byte 2 = %#x", standin_byte(2));
     gst_media_audio_player_play(obj, 0, 0, 0); /* Stop ... Start of the same object, no new configuration */
-    CHECK(push(unit, sizeof unit) == sizeof unit + 7, "the configuration was not kept across Start");
+    CHECK(push(unit, sizeof unit) == sizeof unit + 7 && standin_byte(2) == 0x50, "the configuration was not kept "
+          "across Start: byte 2 = %#x", standin_byte(2));
     standin_construct(obj); /* a new player object at the old address */
     gst_media_audio_player_play(obj, 0, 0, 0);
-    CHECK(push(unit, sizeof unit) == sizeof unit, "the replacement player wrapped a unit with the old player's configuration");
-    printf("ok a replacement player at the same address has no configuration; the same object keeps it across Start\n");
+    CHECK(push(unit, sizeof unit) == sizeof unit + 7 && standin_byte(2) == 0x4c, "the replacement player did not "
+          "frame with the advertised default (48 kHz) but byte 2 = %#x (0x50: the old player's configuration)",
+          standin_byte(2));
+    printf("ok a replacement player at the same address has no configuration (it frames with the advertised default); "
+           "the same object keeps its own across Start\n");
 }
 
 /* the stock push's -2 (kept for later, or no buffer) is counted apart, with the run of them since the

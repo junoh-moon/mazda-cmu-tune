@@ -18,8 +18,8 @@ struct stream_in {
     long long aac_bytes, pcm_bytes, audio_ms, gap200, gap1000, gap_max, gap_at;
     /* the slot repair this session (row only): plays of the PCM media player, slot moves, activations by the
      * adapter; and the adapter's process state: armed 0|1, offer aac|stock, first aac|pcm ("-" unknown) */
-    long long pcm_starts, slot_moved, reactivated;
-    char armed[8], offer[8], first[8];
+    long long pcm_starts, slot_moved, reactivated, defaulted;
+    char armed[12], offer[12], first[12], asc[12];
 };
 struct stream_out { const char *media, *why, *player; char next[8]; unsigned misses; };
 void stream_decide(const struct stream_in *in, struct stream_out *out);

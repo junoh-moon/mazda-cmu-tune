@@ -8,7 +8,13 @@ Cases (the decoded audio goes to the ALSA stand-in, a raw file; a tone near 1 kH
   B4 raw access units, Stop, Start, no more audio, adapter -> no first audio for the latest Start
   C  ADTS frames, no adapter               -> the tone (the decoder itself works)
   D  ADTS frames, adapter                  -> the tone; frames passed as they came (adts=all, wrapped=0)
-  E  raw access units without the codec configuration, adapter -> passed unchanged, counted no_config
+  E  raw access units without the codec configuration, adapter -> framed with the advertised format (AAC-LC,
+     48 kHz, 2 channels: the receiver's only AAC media sink, AAC_LC_48KHZ_2), the tone, counted defaulted=1
+     (open-headunit, which has real AAC sessions, starts its decoder from the advertised format the same way)
+  E2 a 44.1 kHz AAC-LC configuration (12 10) + the units -> the configuration wins over the default: asc=1210,
+     defaulted=0, every unit wrapped (the ADTS header carries its rate; the decoded samples are the same)
+  E3 an HE-AAC configuration (object type 5: 2b 10) + the units -> not taken (bad_config=1), units passed raw
+     and counted no_config, nothing defaulted: no LC header is put on audio that is not LC
   F  config + one 2-byte access unit that parses like a configuration + units, adapter -> the 2-byte
      unit is wrapped (configs=1): only the first buffer after a start can be the configuration
   P  PCM, with and without the adapter     -> the same bytes as far as both played; the adapter counts nothing
@@ -36,6 +42,9 @@ Cases (the decoded audio goes to the ALSA stand-in, a raw file; a tone near 1 kH
      installer's derived attribute file at its car path opens as itself, twice, and the state says offer=aac
      armed=1 first=pcm (chswap leaves an executable that is not aap_service alone: "skip why=exe"); the unarmed
      guard (the live file opened instead) is in S
+  K  as B (raw units + configuration) and K2 as M (PCM to the PCM player of two on one block), with oem-aa-mod
+     0.10.0's libpatch-aap_service.so preloaded after the adapter as on the owner's car (its push_buffer,
+     sem_timedwait and snd_pcm_* hooks; its libpatch.conf beside it): the tone, the same counts
   S  host_slots.c: the adapter built for the host in front of standin.c, a player object at a fixed address
      (a replacement player at the same address, which the qemu allocator does not reproduce), and the offer
      guard unarmed
@@ -204,11 +213,11 @@ def host_slots(work, report):
     return r.returncode == 0 and "SLOTS PASS" in r.stdout, r.stdout + r.stderr
 
 
-def run_case(args, work, report, name, frames, codec, adapter, extra=()):
+def run_case(args, work, report, name, frames, codec, adapter, extra=(), oem=False):
     for p in (work / "out.raw", work / "waa-aac/state", work / "pushes.txt"):
         if p.exists():
             p.unlink()
-    pre = "/tmp/alsa_pace.so" + (":/tmp/libwaa-aacfix.so" if adapter else "")
+    pre = "/tmp/alsa_pace.so" + (":/tmp/libwaa-aacfix.so" if adapter else "") + (":/tmp/oem/libpatch-aap_service.so" if oem else "")
     libs = "/jci/lib:/usr/lib/imx-mm/audio-codec:/usr/lib/imx-mm/parser:/usr/lib:/lib"
     (work / "env.sh").write_text(f"export HOME=/tmp LD_LIBRARY_PATH={libs} LD_PRELOAD={pre}\nexec \"$@\"\n")
     cmd = [args.proot, "-r", str(args.stock), "-w", "/tmp", "-b", f"{work}:/tmp", "-b", f"{work}/data:/data",
@@ -225,7 +234,7 @@ def run_case(args, work, report, name, frames, codec, adapter, extra=()):
 
 def main():
     ap = argparse.ArgumentParser()
-    for n in ("stock", "qemu", "proot", "cross"):
+    for n in ("stock", "qemu", "proot", "cross", "oem"):
         ap.add_argument("--" + n, required=True)
     ap.add_argument("--output", type=Path)
     args = ap.parse_args()
@@ -236,6 +245,9 @@ def main():
         report.mkdir(parents=True, exist_ok=True)
         (work / "data").mkdir()
         (work / "data/asound.conf").write_text(ASOUND)
+        (work / "oem").mkdir()  # the library and its configuration side by side, as on the car
+        shutil.copy(Path(args.oem) / "libpatch-aap_service.so", work / "oem/libpatch-aap_service.so")
+        shutil.copy(Path(args.oem) / "resources/libpatch.conf", work / "oem/libpatch.conf")
         cc = args.cross + "gcc"
         subprocess.run(["make", "-s", "-C", str(AACFIX), f"OUT={work}", f"CROSS_COMPILE={args.cross}"], check=True)
         subprocess.run([cc, *ARM, "-fPIC", "-shared", "-o", str(work / "alsa_pace.so"), str(HERE / "alsa_pace.c"),
@@ -260,7 +272,9 @@ def main():
         print(f"fixture: {len(raw)} access units, AudioSpecificConfig {asc.hex()}", flush=True)
         f_raw = records(work / "raw.frames", [asc] + raw)
         f_adts = records(work / "adts.frames", adts)
-        f_nocfg = records(work / "nocfg.frames", raw[:40])
+        f_nocfg = records(work / "nocfg.frames", raw)
+        f_cfg441 = records(work / "cfg441.frames", [bytes.fromhex("1210")] + raw)
+        f_he = records(work / "he.frames", [bytes.fromhex("2b10")] + raw[:40])
         f_two = records(work / "two.frames", [asc, asc] + raw[:20])
         f_resume = work / "resume.frames"  # the configuration once, then a Stop/Start without it
         f_resume.write_bytes(records(work / "resume1.frames", [asc] + raw[:70]).read_bytes() + struct.pack("<I", 0xFFFFFFFF)
@@ -309,14 +323,20 @@ def main():
              f"B the first audio after the Start is stamped (unit_ms after start_ms): {st}")
         need(st.get("configs") == "1" and st.get("wrapped") == str(n) and st.get("push_fail") == "0"
              and st.get("errors") == "0" and int(st.get("playing", 0)) >= 1 and st.get("starts") == "1"
-             and st.get("aac_players") == "1" and st.get("resolved") == "1" and st.get("no_config") == "0",
-             f"B state: one start, config taken, {n} units wrapped, PLAYING seen, no error: {st}")
+             and st.get("aac_players") == "1" and st.get("resolved") == "1" and st.get("no_config") == "0"
+             and st.get("asc") == asc.hex() and st.get("defaulted") == "0",
+             f"B state: one start, config taken ({asc.hex()}), {n} units wrapped, PLAYING seen, no error: {st}")
         # The stock receiver hands the phone's configuration to the player once (its pending work item is
         # dropped after the first Start), so a resumed stream may come without it: the adapter keeps the
         # player's last valid configuration. Checked on the adapter's counts, not on the sound: in this
         # harness the stock player's own Stop/Start resumes only partly with ANY input (ADTS frames and no
         # adapter: 1.01 s of the 2.5 s; PCM: 272640 of 384000 bytes), and after its bus error fewer units
         # reach the push at all (120 of 142 here).
+        out, st, _ = run_case(args, work, report, "K_raw_aacfix_oem", f_raw, 1, True, oem=True)
+        sec, hz = tone(out)
+        need(sec > 1.5 and 900 < hz < 1150 and st.get("configs") == "1" and st.get("wrapped") == str(n)
+             and st.get("push_fail") == "0" and st.get("errors") == "0" and int(st.get("playing", 0)) >= 1,
+             f"K raw units + aacfix + oem-aa-mod (car order): the tone ({sec:.2f} s at {hz:.0f} Hz): {st}")
         out, st, _ = run_case(args, work, report, "B2_resume_aacfix", f_resume, 1, True)
         need(st.get("starts") == "2" and st.get("configs") == "1" and st.get("bad_config") == "0"
              and st.get("no_config") == "0" and int(st.get("wrapped", 0)) > 70,
@@ -349,8 +369,22 @@ def main():
              and int(st.get("unit_ms", 0)) >= int(st.get("start_ms", 1)) > 0,
              f"D ADTS frames + aacfix: passed as they came, the tone ({sec:.2f} s at {hz:.0f} Hz): {st}")
         out, st, _ = run_case(args, work, report, "E_noconfig_aacfix", f_nocfg, 1, True)
-        need(st.get("wrapped") == "0" and st.get("no_config") == "40" and st.get("bad_config") == "1",
-             f"E no codec configuration: nothing wrapped with stale values, 40 units counted no_config: {st}")
+        sec, hz = tone(out)
+        need(sec > 1.5 and 900 < hz < 1150 and st.get("wrapped") == str(n) and st.get("defaulted") == "1"
+             and st.get("no_config") == "0" and st.get("bad_config") == "0" and st.get("configs") == "0"
+             and st.get("asc") == "-",
+             f"E no codec configuration: framed with the advertised AAC-LC 48 kHz stereo, the tone ({sec:.2f} s at "
+             f"{hz:.0f} Hz), defaulted=1: {st}")
+        out, st, _ = run_case(args, work, report, "E2_cfg441_aacfix", f_cfg441, 1, True)
+        sec, hz = tone(out)
+        need(sec > 1.5 and st.get("configs") == "1" and st.get("asc") == "1210" and st.get("defaulted") == "0"
+             and st.get("wrapped") == str(n),
+             f"E2 a 44.1 kHz configuration wins over the default (asc=1210), every unit wrapped, sound "
+             f"({sec:.2f} s): {st}")
+        out, st, _ = run_case(args, work, report, "E3_he_aacfix", f_he, 1, True)
+        need(st.get("bad_config") == "1" and st.get("configs") == "0" and st.get("wrapped") == "0"
+             and st.get("defaulted") == "0" and st.get("no_config") == "40",
+             f"E3 an HE-AAC configuration is not taken and nothing is framed as LC: 40 units passed raw: {st}")
         out, st, _ = run_case(args, work, report, "F_twobyte_aacfix", f_two, 1, True)
         need(st.get("configs") == "1" and st.get("wrapped") == "21",
              f"F a 2-byte unit after the configuration is wrapped, not taken as configuration: {st}")
@@ -391,6 +425,13 @@ def main():
              and st.get("pcm_starts") == "1" and st.get("reactivated") == "0",
              f"M PCM media in an aac-mode start (two players, one block) with the adapter: the tone ({sec:.2f} s at "
              f"{hz:.0f} Hz), nothing taken or wrapped, counted as PCM media, the slot moved once: {st}")
+
+        fixed, st, _ = run_case(args, work, report, "K2_shared_aacfix_oem", f_pcm8, 3, True, ("0xa03", "shared"), oem=True)
+        sec, hz = tone(fixed)
+        need(sec > 1.5 and 380 < hz < 520 and st.get("slot_moved") == "1" and st.get("wrapped") == "0"
+             and int(st.get("pcm_media_pushes", 0)) > 0,
+             f"K2 PCM to the PCM player of two on one block + aacfix + oem-aa-mod (car order): the tone "
+             f"({sec:.2f} s at {hz:.0f} Hz): {st}")
 
         def pair(label, frames, codec, extra, stock_sound, moved, react="0", lo=900, hi=1150):
             plain, _, _ = run_case(args, work, report, f"{label}_stock", frames, codec, False, extra)
@@ -460,7 +501,7 @@ def main():
         if fails:
             print(f"FAIL aacfix gate: {len(fails)} case(s)", flush=True)
             return 1
-        print("PASS aacfix gate: S O A B B2 B3 B4 C D E F P M M2 M3 M4 L M5 G H Q", flush=True)
+        print("PASS aacfix gate: S O A B K B2 B3 B4 C D E E2 E3 F P M K2 M2 M3 M4 L M5 G H Q", flush=True)
         return 0
 
 

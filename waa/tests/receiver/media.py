@@ -12,7 +12,9 @@ Asserted per case:
   - the phone's rule picks the sink: "first" (the first media sink listed), "pcm" (the PCM sink always),
     "aac" (the AAC sink always); the receiver's own row names the codec the phone set up
     (ADSINK_CB "Setup callback for StreamType=AAP_AUDIO_STREAM_MEDIA. CodecType=<n>"), and the tone
-    comes out of the real player (ALSA stand-in file), counted by the adapter on the player it reached.
+    comes out of the real player (ALSA stand-in file), counted by the adapter on the player it reached;
+  - media-first-oem: "first" with oem-aa-mod 0.10.0's libpatch-aap_service.so preloaded after the adapter, with
+    its libpatch.conf beside it, as on the owner's car (it also advertises GAL 1.6: use_protocol_v1_6 = true).
 Message ids and framing: the public Android Auto protocol descriptions (aasdk): frame header (channel,
 flags, length); ChannelOpenRequest 0x0007 {1 priority, 2 channel}; media Setup 0x8000 {1 codec},
 Config 0x8003 (receiver), Start 0x8001 {1 session, 2 config index}, codec configuration 0x0001, data 0x0000
@@ -23,6 +25,7 @@ from contextlib import ExitStack
 import math
 import os
 from pathlib import Path
+import shutil
 import socket
 import struct
 import subprocess
@@ -177,6 +180,13 @@ def run(args, work, output):
     # proot's qemu -E overrides LD_LIBRARY_PATH: set it inside the guest
     (work / "env_player.sh").write_text(f"export HOME=/tmp LD_LIBRARY_PATH={libs} LD_PRELOAD={preload}\n"
                                         'exec "$@"\n')
+    oem = work / "oem"
+    oem.mkdir(exist_ok=True)
+    shutil.copy(Path(args.oem_pkg) / "libpatch-aap_service.so", oem / "libpatch-aap_service.so")
+    shutil.copy(Path(args.oem_pkg) / "resources/libpatch.conf", oem / "libpatch.conf")
+    car = "/tmp/libwaa-aacfix.so:/tmp/oem/libpatch-aap_service.so:/tmp/host_stubs_player.so:/tmp/alsa_pace.so"
+    (work / "env_player_oem.sh").write_text(f"export HOME=/tmp LD_LIBRARY_PATH={libs} LD_PRELOAD={car}\n"
+                                            'exec "$@"\n')
     # GStreamer's plugin registry (HOME=/tmp) once, before the receiver's first session needs it: under qemu-user
     # its build takes longer than the phone's first exchange may wait
     (work / "env_gst.sh").write_text(f"export HOME=/tmp LD_LIBRARY_PATH={libs}\nexec \"$@\"\n")
@@ -185,8 +195,9 @@ def run(args, work, output):
                        env={"PATH": "/usr/bin:/bin"}, capture_output=True, text=True, timeout=900)
     if "aacparse" not in r.stdout:
         raise RuntimeError(f"GStreamer registry: {r.stdout[-500:]} {r.stderr[-500:]}")
-    for rule in ("first", "pcm", "aac"):
-        label = f"media-{rule}"
+    for label in ("media-first", "media-pcm", "media-aac", "media-first-oem"):
+        rule = label.split("-")[1]
+        env_script = "/tmp/env_player_oem.sh" if label.endswith("-oem") else "/tmp/env_player.sh"
         case = output / label
         case.mkdir()
         for p in (work / "out_player.raw",):
@@ -203,7 +214,7 @@ def run(args, work, output):
             env = {"PATH": os.defpath, "LC_ALL": "C", "WAA_REQUEST_Q": stack.enter_context(private_queue()),
                    "WAA_EVENT_Q": stack.enter_context(private_queue())}
             service_log, client_log = case / "service.log", case / "client.log"
-            service = stack.enter_context(child(arm + ["/bin/sh", "/tmp/env_player.sh", "/usr/bin/aap_service",
+            service = stack.enter_context(child(arm + ["/bin/sh", env_script, "/usr/bin/aap_service",
                                                        "disable_hm"], env, service_log))
             wait_log(service, service_log, "waiting for thread exit")
             client_env = dict(env, QEMU_SET_ENV="LD_LIBRARY_PATH=/jci/lib:/usr/lib:/lib,LD_PRELOAD=/tmp/host_stubs.so")
@@ -213,7 +224,7 @@ def run(args, work, output):
             wait_log(service, service_log, f"IPaddress=127.0.0.1, Port no={port},")
             with connect(port, 3) as peer:
                 peer.settimeout(60)  # the real players are built when the session starts: seconds under qemu-user
-                version_request(peer)
+                version_request(peer, 6 if label.endswith("-oem") else 5)  # oem-aa-mod advertises GAL 1.6
                 hello = client_hello(peer)
                 wait_log(client, client_log, "start transport 2 result 0\n")
                 tls, incoming, outgoing, auth = authenticate(peer, hello, work)

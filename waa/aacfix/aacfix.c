@@ -21,9 +21,11 @@
  *                                       phone's configuration on once, not at every Start (a pause
  *                                       and resume may come without it)
  *   gst_media_audio_player_push_buffer  AAC player: config taken (not pushed); access units wrapped;
- *                                       an ADTS frame passes; before a config, or a unit too large for
- *                                       ADTS, the buffer passes unchanged and is counted (no_config,
- *                                       oversize). Any other player: untouched, same arguments.
+ *                                       an ADTS frame passes; without any configuration the units are
+ *                                       framed with the advertised AAC-LC 48 kHz stereo (defaulted); after
+ *                                       an HE-AAC configuration, or for a unit too large for ADTS, the
+ *                                       buffer passes unchanged and is counted (no_config, oversize). Any
+ *                                       other player: untouched, same arguments.
  *   gst_bus_add_watch                   only for libaap_adplayer.so's own call for an AAC player: its
  *                                       bus callback is chained behind a counter of its pipeline's
  *                                       ERROR messages and PLAYING transitions.
@@ -105,19 +107,23 @@
 static pthread_mutex_t g_mx = PTHREAD_MUTEX_INITIALIZER;
 static struct {
     unsigned aac_players, pcm_media_players, pcm_media_pushes, starts, configs, bad_config, no_config, wrapped, adts,
-        oversize, push_fail, errors, playing, gap_short, gap_long,
+        oversize, push_fail, errors, playing, gap_short, gap_long, defaulted,
         push_wait, wait_run, /* the stock push's -2 on AAC players; those since its last accepted push */
         pcm_starts, slot_moved, reactivated; /* plays of the PCM media player; slot repairs; activations by us */
     long long start_ms, playing_ms; /* the latest AAC start and the first PLAYING after it */
     long long unit_ms; /* the first audio buffer (not the configuration) after the latest AAC start, 0 none */
     unsigned long long aac_bytes, pcm_bytes, audio_ms; /* wrapped AAC units / PCM media payload; time between pushes */
     long long gap_max, gap_at; /* the longest gap of the newest media players and when it ended */
+    char asc[11];      /* the last valid configuration taken, hex ("" none) */
 } C;
 /* per AAC player (g_mx): state 0 = the next buffer is the first after a Start (it may be a
  * configuration), 1 = later; cfg = prof/sfi/ch hold a valid configuration (kept over Stop/Start, gone
  * with the slot: a new player never inherits it, also one at a freed player's address: the slot is
  * cleared when the stock player registers a new AAC player's bus watch) */
-static struct { const void *player; int kind, state, cfg; unsigned prof, sfi, ch; unsigned long age; long long last; } g_p[SLOTS];
+static struct { const void *player; int kind, state, cfg, bad, dflt; unsigned prof, sfi, ch; unsigned long age; long long last; } g_p[SLOTS];
+/* bad: the phone's configuration named an AAC other than LC (HE-AAC object type 5 or 29): its units are never
+ * framed as LC; kept like cfg until a valid configuration comes. dflt: this Start's units are framed with the
+ * advertised default (counted once per Start). */
 /* kind: what the player is, read from its configuration block when the stock library constructs it (its bus watch
  * registration). Never read later: in an aac-mode start aap_service's cc_audiosink_init (0x45b14) builds the PCM
  * and then the AAC media player from ONE block, writing its codec word (3, then 1) before each construction, so
@@ -219,18 +225,19 @@ static void publish_locked(void)
     g_published = mono_ms();
     if (mkdir(DIR, 0700) && errno != EEXIST) return;
     if (lstat(DIR, &st) || !S_ISDIR(st.st_mode) || st.st_uid != geteuid() || (st.st_mode & 077)) return;
-    char b[720];
+    char b[800];
     int n = snprintf(b, sizeof b,
         "aacfix=1 pid=%d resolved=%d aac_players=%u pcm_media_players=%u starts=%u configs=%u bad_config=%u "
         "no_config=%u wrapped=%u adts=%u oversize=%u push_fail=%u errors=%u playing=%u start_ms=%lld "
         "playing_ms=%lld pcm_media_pushes=%u aac_bytes=%llu pcm_bytes=%llu audio_ms=%llu gap200=%u gap1000=%u "
         "gap_max=%lld gap_at=%lld unit_ms=%lld push_wait=%u wait_run=%u armed=%d pcm_starts=%u slot_moved=%u "
-        "reactivated=%u offer=%s first=%s\n",
+        "reactivated=%u offer=%s first=%s defaulted=%u asc=%s\n",
         (int)getpid(), n_push && n_play && n_watch && n_parse, C.aac_players, C.pcm_media_players, C.starts,
         C.configs, C.bad_config, C.no_config, C.wrapped, C.adts, C.oversize, C.push_fail, C.errors, C.playing,
         C.start_ms, C.playing_ms, C.pcm_media_pushes, C.aac_bytes, C.pcm_bytes, C.audio_ms, C.gap_short, C.gap_long,
         C.gap_max, C.gap_at, C.unit_ms, C.push_wait, C.wait_run, g_slot.player != 0, C.pcm_starts, C.slot_moved,
-        C.reactivated, g_offer == 1 ? "aac" : g_offer == 2 ? "stock" : "-", g_offer != 1 ? "-" : g_first ? "aac" : "pcm");
+        C.reactivated, g_offer == 1 ? "aac" : g_offer == 2 ? "stock" : "-", g_offer != 1 ? "-" : g_first ? "aac" : "pcm", C.defaulted,
+        C.asc[0] ? C.asc : "-");
     int fd = open(DIR "/state.tmp", O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0600);
     if (fd < 0) return;
     int ok = write(fd, b, (size_t)n) == n;
@@ -343,6 +350,7 @@ EXPORT int gst_media_audio_player_play(void *p, int hi, int a, int b)
     if (k >= 0 && g_p[k].kind == KIND_PCM_MEDIA) count_locked(&C.pcm_starts, 0);
     if (k >= 0 && g_p[k].kind == KIND_AAC) { /* the phone started an AAC stream: its first buffer may be a configuration */
         g_p[k].state = 0;
+        g_p[k].dflt = 0;
         C.starts++;
         C.start_ms = mono_ms();
         C.unit_ms = 0;
@@ -383,26 +391,44 @@ EXPORT int gst_media_audio_player_push_buffer(void *p, int hi, const uint8_t *da
     if (first) g_p[k].state = 1; /* only the first buffer after the start can be the configuration */
     unsigned ot = size >= 2 ? data[0] >> 3 : 0, sfi = size >= 2 ? ((data[0] & 7u) << 1) | (data[1] >> 7) : 0,
              ch = size >= 2 ? (data[1] >> 3) & 15u : 0;
-    int config = first && size >= 2 && size <= 5 && ot == 2 && sfi < 13 && ch >= 1 && ch <= 7;
-    if (config) { g_p[k].prof = ot - 1; g_p[k].sfi = sfi; g_p[k].ch = ch; g_p[k].cfg = 1; }
-    else { /* every access unit is an arrival, wrapped, ADTS or passed raw */
+    /* the configuration: the first buffer after a Start (where the stock receiver replays it), 2..5 bytes, an
+     * AudioSpecificConfig with a valid rate index and channel count; AAC-LC (object type 2) is taken, HE-AAC
+     * (5, 29) marks the stream as not LC; anything else is an access unit (a raw AAC-LC frame from the phone
+     * starts with an SCE/CPE element of instance tag 0: object type 0 or 4..7, never 2, 5 or 29) */
+    int asc_like = first && size >= 2 && size <= 5 && sfi < 13 && ch >= 1 && ch <= 7 && (ot == 2 || ot == 5 || ot == 29);
+    int config = asc_like && ot == 2;
+    if (config) {
+        g_p[k].prof = ot - 1; g_p[k].sfi = sfi; g_p[k].ch = ch; g_p[k].cfg = 1; g_p[k].bad = 0;
+        for (size_t i = 0; i < size; i++) snprintf(C.asc + 2 * i, 3, "%02x", data[i]);
+    } else if (asc_like) {
+        g_p[k].bad = 1;
+        g_p[k].cfg = 0;
+    } else { /* every access unit is an arrival, wrapped, ADTS or passed raw */
         arrival_locked(k, now);
         if (!C.unit_ms) C.unit_ms = now; /* the daemon owes PLAYING only after audio of this Start */
     }
-    int have = g_p[k].cfg;
+    int have = g_p[k].cfg, bad = g_p[k].bad, dflt = 0;
     unsigned prof = g_p[k].prof;
     sfi = g_p[k].sfi;
     ch = g_p[k].ch;
+    if (!asc_like && !have && !bad && !(size >= 2 && data[0] == 0xff && (data[1] & 0xf6) == 0xf0)) {
+        /* no configuration from the phone: the format the receiver advertised for its only AAC media sink
+         * (AAC_LC_48KHZ_2: AAC-LC, 48 kHz, 2 channels; README "Default framing") */
+        prof = 1; sfi = 3; ch = 2; have = 1;
+        dflt = !g_p[k].dflt;
+        g_p[k].dflt = 1;
+    }
     pthread_mutex_unlock(&g_mx);
     errno = e;
     if (config) { count_at(&C.configs, now); return 0; }
+    if (asc_like) { count_at(&C.bad_config, now); return 0; } /* not LC: taken, never pushed as audio */
+    if (dflt) count_at(&C.defaulted, now);
     if (size >= 2 && data[0] == 0xff && (data[1] & 0xf6) == 0xf0) { /* already ADTS */
         count_at(&C.adts, now);
         int r = n_push(p, hi, data, size, ts_lo, ts_hi);
         answer(r, now);
         return r;
     }
-    if (first && !have) count_at(&C.bad_config, now); /* no AAC-LC configuration, now or from an earlier Start */
     size_t total = size + 7;
     if (!have || total > ADTS_MAX) { /* the stock behaviour, counted */
         count_at(have ? &C.oversize : &C.no_config, now);

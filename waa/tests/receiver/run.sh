@@ -23,4 +23,10 @@ python3 -c 'import cryptography' || skip 'Python cryptography is required for fi
 # Stream-mode cases: oem-aa-mod 0.10.0's attribute file, which the owner's car runs (stream.py).
 oem_xml=${WAA_OEM_XML:-"$main/private/research/oem-aa-mod/pkg-0.10.0/resources/aap_system_attributes_UCP.xml"}
 [ -r "$oem_xml" ] || skip "missing oem-aa-mod attribute XML $oem_xml"
-exec python3 "$here/gate.py" "$stock" "$qemu" "$proot" "$cc" --oem-xml "$oem_xml" "$@"
+# Media case media-first-oem: the same package's aap_service library (and libpatch.conf), preloaded after the AAC
+# adapter as on the owner's car
+oem_pkg=$(dirname "$(dirname "$oem_xml")")
+[ -r "$oem_pkg/libpatch-aap_service.so" ] && [ -r "$oem_pkg/resources/libpatch.conf" ] || skip "missing $oem_pkg/libpatch-aap_service.so"
+echo "b3a63c334d90be2810e2f22289e91eb71fab94de283edb4e504e00ceac656556  $oem_pkg/libpatch-aap_service.so" |
+    sha256sum --check --status || { echo "FAIL oem-aa-mod fingerprint" >&2; exit 1; }
+exec python3 "$here/gate.py" "$stock" "$qemu" "$proot" "$cc" --oem-xml "$oem_xml" --oem-pkg "$oem_pkg" "$@"

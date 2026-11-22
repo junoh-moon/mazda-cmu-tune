@@ -203,7 +203,9 @@ state; an older adapter without them reads as 0 and `gap_at=-`. They never chang
   accepted push at the session's end: a large `wait_run` is a run of -2 that never recovered.
 When the adapter took part in an AAC offer (or repaired the slot) a second row follows (the stream row is near the
 daemon's 384-byte row limit):
-`stream-repair media_player=<aac|pcm|both|none> slot_moved=<n> reactivated=<n> armed=<0|1|-> offer=<aac|stock|-> first=<aac|pcm|->`.
+`stream-repair media_player=<aac|pcm|both|none> slot_moved=<n> reactivated=<n> armed=<0|1|-> offer=<aac|stock|-> first=<aac|pcm|-> defaulted=<n> asc=<hex|->`.
+`defaulted`: AAC Starts this session framed with the advertised format because the phone sent no configuration;
+`asc`: the phone's last valid AudioSpecificConfig (`1190` = AAC-LC 48 kHz stereo; `-` none yet).
 `media_player`: which media player the phone's Starts reached this session (the AAC player, the PCM player kept
 beside it, or both); `slot_moved`, `reactivated`: the adapter's slot repairs (`waa/aacfix/README.md` "Slot
 repair"); `armed`, `offer`, `first`: the adapter's state in this aap_service process (`offer=stock`: the derived
@@ -214,7 +216,7 @@ A pause by the owner is no gap: it shows as one more `aac_starts` (AAC) and as p
 The adapter publishes at most about once a second, so up to about a second of the session's end can fall into the
 next row's counts.
 The running start never changes (the receiver parsed its file once). In an aac start: an AAC error, a failed or
-oversize push, a missing/invalid codec configuration, or no PLAYING 5 s after the first audio (wrapped or ADTS) of the phone's latest AAC Start (a Start alone, as from a paused phone, owes none, also after earlier music in the session)
+oversize push, a codec configuration that is not AAC-LC (HE-AAC; a missing one is framed with the advertised default, `waa/aacfix/README.md` "Default framing"), or no PLAYING 5 s after the first audio (wrapped or ADTS) of the phone's latest AAC Start (a Start alone, as from a paused phone, owes none, also after earlier music in the session)
 writes `stock` with `why=aac-<what>`; two derived sessions in a row accepted but never CONNECTED write `stock`
 with `why=derived-no-connect` (a CONNECTED one clears the count). Media the phone sends as PCM in an `aac` start
 writes `stock` with `why=phone-pcm` (PCM media pushes and no AAC frames, wrapped or ADTS): the slot repair plays it,

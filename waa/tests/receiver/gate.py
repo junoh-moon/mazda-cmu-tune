@@ -237,6 +237,7 @@ def main():
         parser.add_argument(name)
     parser.add_argument("--output", type=Path, help="create a new directory for logs and decrypted discovery")
     parser.add_argument("--oem-xml", required=True, help="oem-aa-mod 0.10.0's aap_system_attributes_UCP.xml")
+    parser.add_argument("--oem-pkg", required=True, help="oem-aa-mod 0.10.0's package folder (libpatch-aap_service.so)")
     parser.add_argument("--media-only", action="store_true", help="development: the media cases only (not the gate)")
     args = parser.parse_args()
     args.stock = args.stock.resolve()

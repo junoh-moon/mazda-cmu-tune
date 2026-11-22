@@ -17,9 +17,21 @@ construction, so afterwards both players point at a block that says AAC. On the 
 call time counted the PCM player's four Starts and 2,664 buffers as AAC without a configuration (gate case M
 reproduces it). A PCM player is never changed, whatever the block says. Per player, the first buffer after
 `gst_media_audio_player_play` is the configuration (the stock aap_service replays the configuration at the
-front of the queue at each playback start, AudioDataWorkItem::run) and is taken only if it parses as an AAC-LC
-AudioSpecificConfig; every later buffer is an access unit. Before a configuration, and for a unit too large for
-ADTS, buffers pass unchanged and are counted. PCM players and every other call pass through untouched. The
+front of the queue at each playback start, AudioDataWorkItem::run) when it is 2..5 bytes and parses as an
+AudioSpecificConfig (rate index < 13, 1..7 channels): object type 2 (AAC-LC) is taken (`configs`, `asc=<hex>`);
+object type 5 or 29 (HE-AAC) is taken but marks the stream as not LC (`bad_config`; its units then pass raw and
+are counted `no_config`, never framed as LC); anything else is an access unit. A raw AAC-LC frame from an encoder
+starts with an SCE or CPE element of instance tag 0, whose first five bits read 0 or 4..7, never 2, 5 or 29, so
+the two cannot be confused. Every later buffer is an access unit.
+Default framing: when no configuration came for the player (none this Start, none kept from an earlier one), its
+access units are framed with the format the receiver advertised for its only AAC media sink, AAC_LC_48KHZ_2
+(AAC-LC, 48 kHz, 2 channels; the XML handler and `cc_audiosink_init` accept no other AAC media type), counted once
+per Start in `defaulted`. A configuration that comes later wins (gate E2: 44.1 kHz). open-headunit, a head unit
+with real AAC sessions, does the same: its decoder starts from a default AudioSpecificConfig built from the
+advertised sink format and replaces it when a valid MEDIA_MESSAGE_CODEC_CONFIG arrives. This is safe only because
+the adapter knows the player IS the AAC player (its codec taken at construction, 8a20e5a); c9d58ca was reverted
+for reading the codec from the shared block. A unit too large for ADTS passes unchanged (`oversize`; AAC-LC stereo
+is at most 1536 bytes a frame). PCM players and every other call pass through untouched. The
 next definitions are resolved in the constructor. A configuration belongs to one player object: it is kept
 across that object's Stop/Start and dropped when the stock player registers a new AAC player's bus watch (its
 construction), so a new player at a freed player's address does not inherit it.
@@ -69,7 +81,8 @@ aap_service with this adapter and the real player; the phone sets up either sink
 
 Counters: `/tmp/waa-aac/state` (one line: `starts configs bad_config no_config wrapped adts oversize push_fail
 errors playing start_ms playing_ms aac_players pcm_media_players pcm_media_pushes aac_bytes pcm_bytes audio_ms
-gap200 gap1000 gap_max gap_at unit_ms push_wait wait_run armed pcm_starts slot_moved reactivated offer first`;
+gap200 gap1000 gap_max gap_at unit_ms push_wait wait_run armed pcm_starts slot_moved reactivated offer first
+defaulted asc`;
 `pcm_starts`: plays of the PCM media player; `offer`/`first`: `-` until the derived file was opened), read by the
 daemon per session
 (`waa/daemon/stream.c`): an error, a failed or oversize push, a missing/invalid configuration, or no PLAYING within
@@ -101,7 +114,7 @@ The timestamp aap_service passes with each push is not the phone's: `AudioDataWo
 phone's timestamp with its own `gettimeofday` just before the push, so phone-side lateness cannot be measured
 here and is not recorded.
 
-Gate: `waa/tests/aacfix/run.sh` (stock player under qemu-user; cases O A B B2 B3 B4 C D E F P M M2 M3 M4 L M5 G H Q in
+Gate: `waa/tests/aacfix/run.sh` (stock player under qemu-user; cases O A B K B2 B3 B4 C D E E2 E3 F P M K2 M2 M3 M4 L M5 G H Q in
 `gate.py`, and
 S: the adapter built for the host in front of `standin.c` with a player at a fixed address, for a replacement
 player at a freed player's address, which the qemu allocator does not reproduce;

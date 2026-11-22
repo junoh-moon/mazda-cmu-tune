@@ -342,7 +342,7 @@ static void repair_rows(void)
              "pcm_bytes=21823488 armed=1 pcm_starts=4 slot_moved=1 reactivated=0 offer=aac first=aac\n");
     stream_session_end(1, 1);
     CHECK(has_row("media=pcm aac_frames=0 aac_err=0 aac_starts=0 playing=0 next=stock why=phone-pcm misses=0 ")
-          && last_row_any("stream-repair media_player=pcm slot_moved=1 reactivated=0 armed=1 offer=aac first=aac"),
+          && last_row_any("stream-repair media_player=pcm slot_moved=1 reactivated=0 armed=1 offer=aac first=aac defaulted=0 asc=-"),
           "the slot repair's row after the car's PCM session");
     CHECK(!strcmp(mode_text(), "stock\nwhy=phone-pcm\n"), "mode after the car's PCM session: %s", mode_text());
     /* the adapter kept the stock file (offer=stock): a stock start, why=slot-unarmed, the file untouched */
@@ -354,9 +354,21 @@ static void repair_rows(void)
              "pcm_starts=1 armed=0 offer=stock first=-\n");
     stream_session_end(1, 1);
     CHECK(has_row("media=pcm aac_frames=0 aac_err=0 aac_starts=0 playing=0 next=aac why=slot-unarmed misses=0 ")
-          && last_row_any("stream-repair media_player=pcm slot_moved=0 reactivated=0 armed=0 offer=stock first=-"),
+          && last_row_any("stream-repair media_player=pcm slot_moved=0 reactivated=0 armed=0 offer=stock first=-"
+                       " defaulted=0 asc=-"),
           "the slot-unarmed row");
     CHECK(!strcmp(mode_text(), "aac\n"), "the mode file changed in a slot-unarmed start: %s", mode_text());
+    /* AAC without a configuration from the phone: framed with the advertised default, said on the row */
+    put(shim, "gen=x seq=1 ready=1 xml=derived stream=aac xml_why=ok\n");
+    put(mode, "aac\n");
+    put(aac, "aacfix=1 pid=15 resolved=1 aac_players=1 starts=0 wrapped=0 armed=1 offer=aac first=aac defaulted=0\n");
+    stream_offer_start();
+    put(aac, "aacfix=1 pid=15 resolved=1 aac_players=1 starts=1 wrapped=400 configs=0 playing=1 start_ms=1000 "
+             "playing_ms=1100 unit_ms=1050 armed=1 offer=aac first=aac defaulted=1\n");
+    stream_session_end(1, 1);
+    CHECK(has_row("media=aac aac_frames=400 aac_err=0 aac_starts=1 playing=1 next=aac why=- ")
+          && last_row_any("stream-repair media_player=aac slot_moved=0 reactivated=0 armed=1 offer=aac first=aac "
+                          "defaulted=1 asc=-"), "the default-framing row");
     /* a stock start (no offer, nothing repaired): no stream-repair row */
     put(shim, "gen=x seq=1 ready=1 xml=stock stream=stock xml_why=mode-stock\n");
     put(aac, "aacfix=1 pid=14 resolved=1 pcm_media_players=1 pcm_media_pushes=0 pcm_starts=0 armed=1\n");

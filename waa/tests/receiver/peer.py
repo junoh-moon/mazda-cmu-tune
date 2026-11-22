@@ -26,14 +26,16 @@ def connect(port, timeout):
             time.sleep(0.05)
 
 
-def version_request(peer):
+def version_request(peer, minor=5):
+    """The receiver's VersionRequest: 1.5 (stock), 1.6 with oem-aa-mod's aap_service library
+    (use_protocol_v1_6; the phone below still answers 1.5)."""
     header = struct.unpack(">BBH", read_exact(peer, 4))
     if header != (0, 3, 6):
         raise ValueError(f"unexpected VersionRequest header {header}")
     request = struct.unpack(">HHH", read_exact(peer, 6))
-    if request != (1, 1, 5):
+    if request != (1, 1, minor):
         raise ValueError(f"unexpected VersionRequest payload {request}")
-    print("VersionRequest 1.5", flush=True)
+    print(f"VersionRequest 1.{minor}", flush=True)
 
 
 def client_hello(peer):

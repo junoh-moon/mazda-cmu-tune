@@ -19,6 +19,7 @@ struct stream_in {
     /* the slot repair this session (row only): plays of the PCM media player, slot moves, activations by the
      * adapter; and the adapter's process state: armed 0|1, offer aac|stock, first aac|pcm ("-" unknown) */
     long long pcm_starts, slot_moved, reactivated, defaulted;
+    long long unknown_media_pushes; /* media pushes (stream 0xa03) to a player whose kind the adapter did not see */
     char armed[12], offer[12], first[12], asc[12];
 };
 struct stream_out { const char *media, *why, *player; char next[8]; unsigned misses; };
@@ -26,4 +27,5 @@ void stream_decide(const struct stream_in *in, struct stream_out *out);
 void stream_init(void);
 void stream_offer_start(void);
 void stream_session_end(int accepted, int connected);
+void stream_session_check(void);
 #endif

@@ -81,8 +81,11 @@ aap_service with this adapter and the real player; the phone sets up either sink
 Counters: `/tmp/waa-aac/state` (one line: `starts configs bad_config no_config wrapped adts oversize push_fail
 errors playing start_ms playing_ms aac_players pcm_media_players pcm_media_pushes aac_bytes pcm_bytes audio_ms
 gap200 gap1000 gap_max gap_at unit_ms push_wait wait_run armed pcm_starts slot_moved reactivated offer first
-defaulted asc`;
-`pcm_starts`: plays of the PCM media player; `offer`/`first`: `-` until the derived file was opened), read by the
+defaulted asc unknown_media_pushes`;
+`pcm_starts`: plays of the PCM media player; `offer`/`first`: `-` until the derived file was opened;
+`unknown_media_pushes`: in an AAC offer, pushes to a media-stream (0xa03) player whose construction the adapter did
+not see, so its AAC passed raw and nothing else counted: a fingerprint or wrapping change; guidance and voice
+players are not counted, gate case O), read by the
 daemon per session
 (`waa/daemon/stream.c`): an error, a failed or oversize push, a missing/invalid configuration, or no PLAYING within
 5 s of the first audio after the phone's latest AAC Start (`unit_ms`, wrapped or ADTS, cleared at each Start) sets `stream-mode` to `stock` for the next start (`why=aac-<what>`);

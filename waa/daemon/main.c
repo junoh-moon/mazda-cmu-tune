@@ -1290,8 +1290,10 @@ static void minute_sample(const char *transport, int64_t *next, int64_t *until)
             note("minute_log_sync_failed errno=%d", errno);
         if (log >= 0)
             close(log);
-        if (!strcmp(transport, "wireless"))
+        if (!strcmp(transport, "wireless")) {
             radio_probe_start(); /* its rows reach flash with the next sync */
+            stream_session_check(); /* stream.c: a broken AAC session lowers the next start's mode now */
+        }
         *next = now + SAMPLE_MS;
     }
     if (*next < *until)

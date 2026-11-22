@@ -204,7 +204,8 @@ state; an older adapter without them reads as 0 and `gap_at=-`. They never chang
   accepted push at the session's end: a large `wait_run` is a run of -2 that never recovered.
 When the adapter took part in an AAC offer (or repaired the slot) a second row follows (the stream row is near the
 daemon's 384-byte row limit):
-`stream-repair media_player=<aac|pcm|both|none> slot_moved=<n> reactivated=<n> armed=<0|1|-> offer=<aac|stock|-> first=<aac|pcm|-> defaulted=<n> asc=<hex|->`.
+`stream-repair media_player=<aac|pcm|both|none> slot_moved=<n> reactivated=<n> armed=<0|1|-> offer=<aac|stock|-> first=<aac|pcm|-> defaulted=<n> asc=<hex|-> unknown=<n>`
+(`unknown`: media pushes to a player whose construction the adapter did not see).
 `defaulted`: AAC Starts this session framed with the advertised format because the phone sent no configuration;
 `asc`: the phone's last valid AudioSpecificConfig (`1190` = AAC-LC 48 kHz stereo; `-` none yet).
 `media_player`: which media player the phone's Starts reached this session (the AAC player, the PCM player kept
@@ -222,7 +223,12 @@ writes `stock` with `why=aac-<what>`; two derived sessions in a row accepted but
 with `why=derived-no-connect` (a CONNECTED one clears the count). Media the phone sends as PCM in an `aac` start
 writes `stock` with `why=phone-pcm` (PCM media pushes and no AAC frames, wrapped or ADTS): the slot repair plays it,
 but the phone did not take the AAC sink it was offered, so the next start offers what it uses. A start in which the
-adapter kept the stock file (`offer=stock`) is a stock start: `why=slot-unarmed`, the file is not changed. The media rules count only what the adapter saw since this wireless offer started (`stream_offer_start`,
+adapter kept the stock file (`offer=stock`) is a stock start: `why=slot-unarmed`, the file is not changed. Media pushed
+only to a media player whose construction the adapter did not see writes `stock` with `why=aac-unknown-player`.
+The `aac-*` rules are also judged at each minute sample of an active wireless session: the first that holds writes
+`stock` at once (row `stream_lowered why=<reason>`), so a session that ends with the CMU going down (ignition off:
+no `finish`) does not leave `aac` for the next start; the session's row then says `next=stock` with that reason.
+`phone-pcm` and the misses wait for the session's end. The media rules count only what the adapter saw since this wireless offer started (`stream_offer_start`,
 before the phone can connect: a wired session's PCM in the same start is not charged), and only for a session the
 phone reached (TCP accepted). `media=` names AAC frames first, then PCM pushes, then a bare AAC Start or PCM player.
 Only a new INSTALL writes `aac` again; TURN OFF and

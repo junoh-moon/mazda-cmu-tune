@@ -14,7 +14,7 @@ with tempfile.TemporaryDirectory(prefix="waa-stream-") as name:
                WAA_AAC_DIR=str(root / "aac"), WAA_STREAM_MODE=str(root / "inst/stream-mode"))
     ok = True
     # two processes: the daemon's row credit is one 6 KiB burst per process (storage.c admit_row)
-    for part in ([], ["repair"]):
+    for part in ([], ["repair"], ["session"]):
         for d in ("state", "shim", "aac", "inst"):
             for f in (root / d).iterdir():
                 f.unlink()

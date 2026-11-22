@@ -79,6 +79,15 @@ static void r20(struct stream_in *in)
 static void r29(struct stream_in *in) { r18(in); strcpy(in->offer, "stock"); strcpy(in->armed, "0"); }
 /* the phone's PCM was played through the slot repair in an aac start that listed AAC first: still phone-pcm */
 static void r30(struct stream_in *in) { r18(in); in->pcm_starts = 2; in->slot_moved = 1; strcpy(in->offer, "aac"); strcpy(in->first, "aac"); }
+/* the phone's media went to a media player whose construction the adapter did not see (no kind: a fingerprint or
+ * wrapping change): its AAC passes raw and no other counter moves, so only this count shows it (hy4 R5) */
+static void r31(struct stream_in *in) { in->unknown_media_pushes = 300; }
+/* unknown pushes beside PCM the adapter attributed to its PCM media player: phone-pcm, not this rule */
+static void r32(struct stream_in *in) { r18(in); in->unknown_media_pushes = 300; }
+/* unknown pushes beside AAC that played: the media reached a known player */
+static void r33(struct stream_in *in) { r0(in); in->unknown_media_pushes = 5; }
+/* unknown pushes in a session never accepted: no media fallback */
+static void r34(struct stream_in *in) { r31(in); in->accepted = 0; in->connected = 0; }
 static void table(void)
 {
     struct { const char *what; void (*set)(struct stream_in *); const char *next, *why, *media; unsigned misses; } rows[] = {
@@ -113,6 +122,10 @@ static void table(void)
         {"PCM in a stock-file start with arrival gaps: nothing", r20, "stock", "-", "pcm", 0},
         {"the adapter kept the stock file (slot repair unarmed): no judgement, the row says why", r29, "aac", "slot-unarmed", "pcm", 0},
         {"the phone took the PCM sink although AAC was listed first: phone-pcm", r30, "stock", "phone-pcm", "pcm", 0},
+        {"media pushes only to a player of unknown kind: aac-unknown-player", r31, "stock", "aac-unknown-player", "none", 0},
+        {"unknown pushes beside the PCM media player's: phone-pcm", r32, "stock", "phone-pcm", "pcm", 0},
+        {"unknown pushes beside AAC that played: the mode stays", r33, "aac", "-", "aac", 0},
+        {"unknown pushes in a session never accepted: no media fallback", r34, "aac", "-", "none", 0},
     };
     for (unsigned i = 0; i < sizeof rows / sizeof *rows; i++) {
         struct stream_in in = base();
@@ -342,7 +355,7 @@ static void repair_rows(void)
              "pcm_bytes=21823488 armed=1 pcm_starts=4 slot_moved=1 reactivated=0 offer=aac first=aac\n");
     stream_session_end(1, 1);
     CHECK(has_row("media=pcm aac_frames=0 aac_err=0 aac_starts=0 playing=0 next=stock why=phone-pcm misses=0 ")
-          && last_row_any("stream-repair media_player=pcm slot_moved=1 reactivated=0 armed=1 offer=aac first=aac defaulted=0 asc=-"),
+          && last_row_any("stream-repair media_player=pcm slot_moved=1 reactivated=0 armed=1 offer=aac first=aac defaulted=0 asc=- unknown=0"),
           "the slot repair's row after the car's PCM session");
     CHECK(!strcmp(mode_text(), "stock\nwhy=phone-pcm\n"), "mode after the car's PCM session: %s", mode_text());
     /* the adapter kept the stock file (offer=stock): a stock start, why=slot-unarmed, the file untouched */
@@ -355,7 +368,7 @@ static void repair_rows(void)
     stream_session_end(1, 1);
     CHECK(has_row("media=pcm aac_frames=0 aac_err=0 aac_starts=0 playing=0 next=aac why=slot-unarmed misses=0 ")
           && last_row_any("stream-repair media_player=pcm slot_moved=0 reactivated=0 armed=0 offer=stock first=-"
-                       " defaulted=0 asc=-"),
+                       " defaulted=0 asc=- unknown=0"),
           "the slot-unarmed row");
     CHECK(!strcmp(mode_text(), "aac\n"), "the mode file changed in a slot-unarmed start: %s", mode_text());
     /* AAC without a configuration from the phone: framed with the advertised default, said on the row */
@@ -368,7 +381,7 @@ static void repair_rows(void)
     stream_session_end(1, 1);
     CHECK(has_row("media=aac aac_frames=400 aac_err=0 aac_starts=1 playing=1 next=aac why=- ")
           && last_row_any("stream-repair media_player=aac slot_moved=0 reactivated=0 armed=1 offer=aac first=aac "
-                          "defaulted=1 asc=-"), "the default-framing row");
+                          "defaulted=1 asc=- unknown=0"), "the default-framing row");
     /* a stock start (no offer, nothing repaired): no stream-repair row */
     put(shim, "gen=x seq=1 ready=1 xml=stock stream=stock xml_why=mode-stock\n");
     put(aac, "aacfix=1 pid=14 resolved=1 pcm_media_players=1 pcm_media_pushes=0 pcm_starts=0 armed=1\n");
@@ -381,6 +394,92 @@ static void repair_rows(void)
            "first), slot-unarmed keeps the file, none in a stock start\n");
 }
 
+/* The in-session judgement (Fable F1): the daemon's minute sample of an active wireless session runs
+ * stream_session_check, which writes stock as soon as AAC is seen broken, so a session that ends with the CMU going
+ * down (ignition off: finish never runs) does not leave aac for a silent next start. Its own process (row credit). */
+static void session_rows(void)
+{
+    char shim[512], aac[512];
+    snprintf(shim, sizeof shim, "%s/state", getenv("WAA_DIR"));
+    snprintf(aac, sizeof aac, "%s/state", getenv("WAA_AAC_DIR"));
+    const char *mode = getenv("WAA_STREAM_MODE");
+    put(shim, "gen=x seq=1 ready=1 xml=derived stream=aac xml_why=ok\n");
+    /* media pushes to a player of unknown kind: counted on the repair row, and the next start is stock */
+    put(mode, "aac\n");
+    put(aac, "aacfix=1 pid=16 resolved=1 aac_players=1 starts=0 wrapped=0 armed=1 offer=aac first=aac unknown_media_pushes=0\n");
+    stream_offer_start();
+    put(aac, "aacfix=1 pid=16 resolved=1 aac_players=1 starts=0 wrapped=0 armed=1 offer=aac first=aac "
+             "unknown_media_pushes=2664\n");
+    stream_session_end(1, 1);
+    CHECK(has_row("media=none aac_frames=0 aac_err=0 aac_starts=0 playing=0 next=stock why=aac-unknown-player ")
+          && last_row_any("stream-repair media_player=none slot_moved=0 reactivated=0 armed=1 offer=aac first=aac "
+                          "defaulted=0 asc=- unknown=2664")
+          && !strcmp(mode_text(), "stock\nwhy=aac-unknown-player\n"), "the unknown-player row: %s", mode_text());
+    put(mode, "aac\n");
+    put(aac, "aacfix=1 pid=20 resolved=1 aac_players=1 starts=0 wrapped=0 errors=0 armed=1 offer=aac first=aac\n");
+    stream_init();
+    stream_offer_start();
+    /* AAC playing well: nothing changes, also at the second minute */
+    put(aac, "aacfix=1 pid=20 resolved=1 aac_players=1 starts=1 wrapped=3000 errors=0 playing=1 start_ms=1 playing_ms=2 "
+             "unit_ms=1 armed=1 offer=aac first=aac\n");
+    stream_session_check();
+    stream_session_check();
+    CHECK(!strcmp(mode_text(), "aac\n") && !has_row("stream_lowered"), "a good session lowered the mode: %s", mode_text());
+    /* an error on the AAC bus mid-session: stock at once, before any finish */
+    put(aac, "aacfix=1 pid=20 resolved=1 aac_players=1 starts=1 wrapped=3100 errors=1 playing=1 start_ms=1 playing_ms=2 "
+             "unit_ms=1 armed=1 offer=aac first=aac\n");
+    stream_session_check();
+    CHECK(!strcmp(mode_text(), "stock\nwhy=aac-error\n") && last_row_any("stream_lowered why=aac-error"),
+          "an AAC error in the session did not lower the mode at once: %s", mode_text());
+    /* the session's end keeps it (not lifted, not rewritten) and its row says why */
+    stream_session_end(1, 1);
+    CHECK(!strcmp(mode_text(), "stock\nwhy=aac-error\n") && has_row("next=stock why=aac-error misses=0 "),
+          "finish after the in-session lowering: %s", mode_text());
+    /* the next session of the same start (the file says stock now): never judged again */
+    stream_session_check();
+    CHECK(!strcmp(mode_text(), "stock\nwhy=aac-error\n"), "rewritten: %s", mode_text());
+    /* no PLAYING 5 s after the first audio: stock in the session (the CMU then goes down: no finish) */
+    put(mode, "aac\n");
+    put(aac, "aacfix=1 pid=21 resolved=1 aac_players=1 starts=0 wrapped=0 armed=1 offer=aac first=aac\n");
+    stream_offer_start();
+    put(aac, "aacfix=1 pid=21 resolved=1 aac_players=1 starts=1 wrapped=400 playing=0 start_ms=10 unit_ms=10 "
+             "armed=1 offer=aac first=aac\n");
+    stream_session_check();
+    CHECK(!strcmp(mode_text(), "stock\nwhy=aac-not-playing\n"), "not playing: %s", mode_text());
+    stream_session_end(1, 1); /* (the file was written before it: a CMU going down here loses nothing) */
+    /* media pushed only to a player of unknown kind: stock in the session */
+    put(mode, "aac\n");
+    put(aac, "aacfix=1 pid=22 resolved=1 aac_players=0 armed=1 offer=aac first=aac unknown_media_pushes=0\n");
+    stream_offer_start();
+    put(aac, "aacfix=1 pid=22 resolved=1 aac_players=0 armed=1 offer=aac first=aac unknown_media_pushes=900\n");
+    stream_session_check();
+    CHECK(!strcmp(mode_text(), "stock\nwhy=aac-unknown-player\n"), "unknown player: %s", mode_text());
+    stream_session_end(1, 1);
+    /* the phone's PCM is audible (slot repair): not a broken session, judged at the session's end only */
+    put(mode, "aac\n");
+    put(aac, "aacfix=1 pid=23 resolved=1 pcm_media_players=1 pcm_media_pushes=0 armed=1 offer=aac first=aac\n");
+    stream_offer_start();
+    put(aac, "aacfix=1 pid=23 resolved=1 pcm_media_players=1 pcm_media_pushes=900 armed=1 offer=aac first=aac\n");
+    stream_session_check();
+    CHECK(!strcmp(mode_text(), "aac\n"), "phone-pcm judged in the session: %s", mode_text());
+    stream_session_end(1, 1);
+    CHECK(!strcmp(mode_text(), "stock\nwhy=phone-pcm\n"), "phone-pcm at the end: %s", mode_text());
+    /* a stock start and a slot-unarmed start: the check changes nothing */
+    put(mode, "aac\n");
+    put(shim, "gen=x seq=1 ready=1 xml=stock stream=stock xml_why=mode-stock\n");
+    put(aac, "aacfix=1 pid=24 resolved=1 aac_players=1 errors=0 armed=1\n");
+    stream_offer_start();
+    put(aac, "aacfix=1 pid=24 resolved=1 aac_players=1 errors=5 armed=1\n");
+    stream_session_check();
+    put(shim, "gen=x seq=1 ready=1 xml=derived stream=aac xml_why=ok\n");
+    put(aac, "aacfix=1 pid=24 resolved=1 aac_players=1 errors=5 armed=0 offer=stock first=-\n");
+    stream_session_check();
+    CHECK(!strcmp(mode_text(), "aac\n"), "a stock or slot-unarmed start was judged: %s", mode_text());
+    printf("ok the in-session judgement: a broken AAC session writes stock at the minute sample (error, not playing, "
+           "unknown player) with a stream_lowered row; the session's end keeps it and says why; phone-pcm, stock and "
+           "slot-unarmed starts wait for the end\n");
+}
+
 int main(int argc, char **argv)
 {
     struct record r;
@@ -388,6 +487,8 @@ int main(int argc, char **argv)
     if (storage_open(&r)) { printf("FAIL storage_open\n"); return 1; }
     if (argc > 1 && !strcmp(argv[1], "repair"))
         repair_rows();
+    else if (argc > 1 && !strcmp(argv[1], "session"))
+        session_rows();
     else {
         table();
         files();

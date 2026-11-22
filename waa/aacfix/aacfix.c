@@ -59,6 +59,8 @@
  * with its own gettimeofday just before the push (ales_osal_get_current_time_us), so it is not used.
  * The stock push copies the bytes into a new GstBuffer (gst_buffer_new_and_alloc + memcpy, also in
  * its bufferingGstBuf retry path) before it returns, so the wrapped copy may live on our stack.
+ * In an AAC offer, media pushes (stream 0xa03) to a player whose construction (bus watch) was not seen are counted
+ * (unknown_media_pushes): the daemon's aac-unknown-player rule; guidance and voice players are not counted.
  * Counts go to /tmp/waa-aac/state (one line, replaced by rename) on each first event, at each start,
  * at most once a second while they change, and on any bus message of an AAC player (its stop); the daemon reads it per session (waa/daemon/stream.c).
  * The player layout (config pointer at +0x6c: codec word 3, stream word 4) and the GstMessage fields
@@ -110,7 +112,8 @@ static struct {
     unsigned aac_players, pcm_media_players, pcm_media_pushes, starts, configs, bad_config, no_config, wrapped, adts,
         oversize, push_fail, errors, playing, gap_short, gap_long, defaulted,
         push_wait, wait_run, /* the stock push's -2 on AAC players; those since its last accepted push */
-        pcm_starts, slot_moved, reactivated; /* plays of the PCM media player; slot repairs; activations by us */
+        pcm_starts, slot_moved, reactivated, /* plays of the PCM media player; slot repairs; activations by us */
+        unknown_media_pushes; /* in an AAC offer: media pushes to a player whose construction was not seen (hy4 R5) */
     long long start_ms, playing_ms; /* the latest AAC start and the first PLAYING after it */
     long long unit_ms; /* the first audio buffer (not the configuration) after the latest AAC start, 0 none */
     unsigned long long aac_bytes, pcm_bytes, audio_ms; /* wrapped AAC units / PCM media payload; time between pushes */
@@ -225,20 +228,20 @@ static void publish_locked(void)
     g_published = mono_ms();
     if (mkdir(DIR, 0700) && errno != EEXIST) return;
     if (lstat(DIR, &st) || !S_ISDIR(st.st_mode) || st.st_uid != geteuid() || (st.st_mode & 077)) return;
-    char b[800];
+    char b[1024]; /* the daemon reads up to 1023 bytes (waa/daemon/stream.c counters) */
     int n = snprintf(b, sizeof b,
         "aacfix=1 pid=%d resolved=%d aac_players=%u pcm_media_players=%u starts=%u configs=%u bad_config=%u "
         "no_config=%u wrapped=%u adts=%u oversize=%u push_fail=%u errors=%u playing=%u start_ms=%lld "
         "playing_ms=%lld pcm_media_pushes=%u aac_bytes=%llu pcm_bytes=%llu audio_ms=%llu gap200=%u gap1000=%u "
         "gap_max=%lld gap_at=%lld unit_ms=%lld push_wait=%u wait_run=%u armed=%d pcm_starts=%u slot_moved=%u "
-        "reactivated=%u offer=%s first=%s defaulted=%u asc=%s\n",
+        "reactivated=%u offer=%s first=%s defaulted=%u asc=%s unknown_media_pushes=%u\n",
         (int)getpid(), n_push && n_play && n_watch && n_parse, C.aac_players, C.pcm_media_players, C.starts,
         C.configs, C.bad_config, C.no_config, C.wrapped, C.adts, C.oversize, C.push_fail, C.errors, C.playing,
         C.start_ms, C.playing_ms, C.pcm_media_pushes, C.aac_bytes, C.pcm_bytes, C.audio_ms, C.gap_short, C.gap_long,
         C.gap_max, C.gap_at, C.unit_ms, C.push_wait, C.wait_run, g_slot.player != 0, C.pcm_starts, C.slot_moved,
         C.reactivated, g_offer == 1 ? "aac" : g_offer == 2 ? "stock" : "-", g_offer != 1 ? "-" : g_first ? "aac" : "pcm", C.defaulted,
-        C.asc[0] ? C.asc : "-");
-    if (n < 0 || n >= (int)sizeof b) return; /* never a cut line (the longest is under 800 bytes) */
+        C.asc[0] ? C.asc : "-", C.unknown_media_pushes);
+    if (n < 0 || n >= (int)sizeof b) return; /* never a cut line (the longest is about 800 bytes) */
     int fd = open(DIR "/state.tmp", O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0600);
     if (fd < 0) return;
     int ok = write(fd, b, (size_t)n) == n;
@@ -382,6 +385,10 @@ EXPORT int gst_media_audio_player_push_buffer(void *p, int hi, const uint8_t *da
             arrival_locked(k, now);
             C.pcm_bytes += size;
             count_locked(&C.pcm_media_pushes, now);
+        } else if (g_offer == 1) { /* an AAC offer (armed: the pinned library's player layout): a media player whose
+                                    * construction was not seen gets the phone's AAC raw, and no other count moves */
+            const uint32_t *c = player_cfg(p);
+            if (c && c[4] == MEDIA) count_locked(&C.unknown_media_pushes, 0);
         }
         pthread_mutex_unlock(&g_mx);
         errno = e;

@@ -43,7 +43,8 @@ Cases (the decoded audio goes to the ALSA stand-in, a raw file; a tone near 1 kH
   O  the offer guard with the slot repair armed (xmlopen.c maps the stock library like aap_service): the
      installer's derived attribute file at its car path opens as itself, twice, and the state says offer=aac
      armed=1 first=pcm (chswap leaves an executable that is not aap_service alone: "skip why=exe"); the unarmed
-     guard (the live file opened instead) is in S
+     guard (the live file opened instead) is in S. Then pushes to players the adapter never saw constructed: those
+     to the media stream (0xa03) are counted unknown_media_pushes, those to guidance (0xa02) are not
   K  as B (raw units + configuration) and K2 as M (PCM to the PCM player of two on one block), with oem-aa-mod
      0.10.0's libpatch-aap_service.so preloaded after the adapter as on the owner's car (its push_buffer,
      sem_timedwait and snd_pcm_* hooks; its libpatch.conf beside it): the tone, the same counts
@@ -462,7 +463,8 @@ def main():
                                      'exec "$@"\n')
         r = subprocess.run([args.proot, "-r", str(args.stock), "-w", "/tmp", "-b", f"{work}:/tmp",
                             "-b", f"{work}/waa:/data_persist/mx5-aa-dr/waa", "-b", "/dev/null", "-q", args.qemu,
-                            "/bin/sh", "/tmp/env.sh", "/tmp/xmlopen", "/data_persist/mx5-aa-dr/waa/aap-ucp.aac.xml"],
+                            "/bin/sh", "/tmp/env.sh", "/tmp/xmlopen", "/data_persist/mx5-aa-dr/waa/aap-ucp.aac.xml",
+                            "unknown"],
                            env={"PATH": "/usr/bin:/bin"}, capture_output=True, text=True, timeout=120,
                            start_new_session=True)
         (report / "O_offer_armed.log").write_text(r.stdout + r.stderr)
@@ -472,6 +474,11 @@ def main():
              and st.get("armed") == "1" and sw[:2] == ["skip", "why=exe"],
              f"O the derived attribute file with the slot repair armed: opened as itself twice, offer=aac first=pcm, "
              f"chswap {sw}: {r.stdout.strip()} {st}")
+        need("TEST unknown pushes answered -2" in r.stdout and st.get("unknown_media_pushes") == "4"
+             and st.get("aac_players") == "0" and st.get("pcm_media_pushes") == "0" and st.get("no_config") == "0",
+             f"O pushes to players whose construction the adapter never saw, in an AAC offer: the 4 to the media "
+             f"stream counted (unknown_media_pushes), the 3 to guidance not, nothing else counted, the stock push's "
+             f"answers unchanged (hy4 R5): {st}")
         n = len(raw)
         out, st, _ = run_case(args, work, report, "A_raw_stock", f_raw, 1, False)
         sec, hz = tone(out)

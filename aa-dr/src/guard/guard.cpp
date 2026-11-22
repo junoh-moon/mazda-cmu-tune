@@ -511,9 +511,8 @@ std::string bt_apply(std::string&content,const std::string&boot){
 // selection records the boot in guard/waa-last before any optional read and
 // publishes the canonical result on every failure. The fallbacks are the
 // latches (a reset in a wireless boot, Bluetooth) and each boot's own
-// refusals; the
-// one-boot files of v1.6.0/v1.6.1 (waa-arm, waa-consumed) are never read,
-// only removed by `waa-off` and `waa-cancel`.
+// refusals; the one-boot files of v1.6.0/v1.6.1 (waa-arm, waa-consumed) are
+// never read, only removed by `waa-off` and `waa-cancel`.
 const char*const WAA_TOKEN="/data_persist/mx5-aa-dr/waa/libwaa-jciaapa.so";
 const char*const WAA_XML="/data_persist/mx5-aa-dr/waa/BdsConfiguration.xml";
 const char*const WAA_DIR="/data_persist/mx5-aa-dr/waa/";

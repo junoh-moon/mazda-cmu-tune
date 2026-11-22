@@ -64,7 +64,8 @@ static struct {
         push_fail, errors, playing;
     long long start_ms, playing_ms; /* the latest AAC start and the first PLAYING after it */
 } C;
-/* per AAC player (g_mx): 0 = waiting for its configuration, 1 = configured */
+/* per AAC player (g_mx): 0 = waiting for its first buffer, 1 = first buffer was no configuration,
+ * 2 = configured */
 static struct { const void *player; int state; unsigned prof, sfi, ch; unsigned long age; } g_p[SLOTS];
 static unsigned long g_age;
 static int g_dirty;           /* counts changed since the last publication (g_mx) */

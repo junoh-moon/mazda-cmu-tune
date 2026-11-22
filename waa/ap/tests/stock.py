@@ -64,7 +64,8 @@ with tempfile.TemporaryDirectory(prefix="waa-ash-") as tmp:
         assert "7a:11" not in rows, rows
         # The rows before the radio start, from the car's ash (the summaries' awk runs on the
         # car's BusyBox in offline.sh under run.sh).
-        assert "waa-ap: radio_reg alpha2=00 ch12=passive+noibss ch13=passive+noibss\n" in rows, rows
+        assert re.search(r"waa-ap: radio_reg alpha2=00 ch12=passive\+noibss ch13=passive\+noibss ms=\d+\n", rows), rows
+        assert re.search(r"waa-ap: starting radio at uptime [0-9.]+ pre_ms=\d+ tuned_mark=0 refused=0\n", rows), rows
         assert re.search(r"waa-ap: radio_scan n=9 aps=1,0,1,0,0,4,0,0,1,0,1,0,1 \S+ score=-56/-48/-67 "
                          r"would=11 ms=\d+\n", rows), rows
     assert call("status").returncode == 1
@@ -225,7 +226,7 @@ with tempfile.TemporaryDirectory(prefix="waa-ash-") as tmp:
     r = stock_ip([word.replace("100ms", "100xs") for word in route])
     assert r.returncode == 255 and '"rto_min" value is invalid' in r.stderr, r
     # The car's timeout applet bounds the scan: an iw that does not return is
-    # killed after 4 s, the row says so, and the start goes on to its end.
+    # killed after 3 s, the row says so, and the start goes on to its end.
     (d / "fail-hostapd").unlink()
     del env["WAA_PROC"]
     env["WAA_GUARD"] = str(guard)
@@ -234,13 +235,14 @@ with tempfile.TemporaryDirectory(prefix="waa-ash-") as tmp:
     r = up()
     assert r.returncode == 17 and "session resources released" in r.stderr, r
     m = re.search(r"waa-ap: radio_scan n/a why=timeout ms=(\d+)\n", r.stderr)
-    assert m and 3500 <= int(m[1]) <= 6000, r.stderr
+    assert m and 2500 <= int(m[1]) <= 5000, r.stderr
     (d / "scan-hangs").unlink()
     # adv13b finding 1 on the car's ash: a stop request that arrives while the
     # tuned try mark is flushed (dd conv=fsync) launches neither hostapd nor DHCP.
     env["WAA_STATE"] = str(d / "state-stop")
     (d / "state-stop").mkdir(mode=0o700)
-    (d / "bin/dd").write_text('#!/bin/sh\ntouch "$WAA_AP_RUN/stop"\nexec /bin/dd "$@"\n')
+    (d / "bin/dd").write_text('#!/bin/sh\ncase "$*" in *ap-tuned-try*) touch "$WAA_AP_RUN/stop";; esac\n'
+                              'exec /bin/dd "$@"\n')
     (d / "bin/dd").chmod(0o755)
     before = (d / "calls").read_text()
     r = up()
@@ -250,4 +252,26 @@ with tempfile.TemporaryDirectory(prefix="waa-ash-") as tmp:
     # ... and the try mark this worker made goes again (an orderly stop).
     assert not (d / "state-stop/ap-tuned-try").exists() and "try=cleared reason=stopped" in r.stderr, r
     (d / "bin/dd").unlink()
+    # adv14 B-3 on the car's ash: a fault exit of the tuned try (DHCP fails) clears the mark this
+    # worker made (its EXIT trap ran: the CMU survived) ...
+    tried = d / "state-stop/ap-tuned-try"
+    (d / "fail-dhcp").touch()
+    r = up()
+    assert r.returncode == 1 and not tried.exists(), r
+    assert "waa-ap: hostapd_config try=cleared reason=exit rc=1\n" in r.stderr, r
+    (d / "fail-dhcp").unlink()
+    # ... and a mark a dead start left (its count read back, the arithmetic) gives one plain start,
+    # then tuned once more.
+    tried.write_text("1\n")
+    r = up()
+    assert r.returncode == 17 and "waa-ap: hostapd_config profile=plain reason=tuned-unfinished\n" in r.stderr, r
+    assert "waa-ap: hostapd_config try=retry-next unfinished=1\n" in r.stderr, r
+    assert tried.read_text() == "1 retry\n", r
+    r = up()
+    assert r.returncode == 17 and "waa-ap: hostapd_config profile=tuned reason=tuned-retry\n" in r.stderr, r
+    assert not tried.exists(), r
+    tried.write_text("2\n")
+    r = up()
+    assert r.returncode == 17 and "waa-ap: hostapd_config try=kept unfinished=2\n" in r.stderr, r
+    assert tried.read_text() == "2\n", r
 print("PASS stock ash up/status/down, private bus, owned rules, children, no-adapter refusals, the car's timeout, the car's ip route line and the bounded scan")

@@ -235,6 +235,19 @@ drain_stations() {
 # About 4 s at most: each later step runs only while its own bound still fits.
 # Any failure leaves one "n/a" row and the teardown exactly as without it.
 chsw_budget=4000
+# The probe at its cap: the budget, plus about 3 s the kernel can hold the request while
+# the driver flushes and sends the firmware command (TI: 0.5 s flush, 2 s command).
+chsw_cap=$((chsw_budget + 3000))
+# The teardown after the probe at its documented worst: drain 6 s (its 4 s wait, one
+# count past it, the deletion), DHCP 3 s, hostapd 8 s, rules, address and link 3 s.
+teardown_ms=20000
+# "down" waits this long for the supervisor's lock after its stop request (whose time it
+# writes into the stop file). probe cap 7 s + teardown 20 s = 27 s, plus about 1 s for
+# the guard to see the stop and the trap to start: 28 s, 7 s of margin. The daemon
+# bounds "down" at 40 s (waa/daemon/ap.c: this wait, ap.sh's start and its own
+# cleanup); stop_waa.sh gives a lone "down" 45 s, the daemon's stop entry 100 s and
+# the daemon's exit 120 s (tests/teardown.py checks the order).
+down_wait=35
 chsw_now() { chsw_t=$(uptime_ms) && [ -n "$chsw_t" ] || chsw_t=$chsw_end; }
 chsw_left() { chsw_now; [ "$((chsw_end - chsw_t))" -ge "$1" ]; }
 chsw_na() { chsw_now; log "chsw_probe n/a why=$1${2:+ $2} ms=$((chsw_t - chsw_start))"; }
@@ -246,6 +259,10 @@ chsw_freq() {
 chsw_probe() {
     chsw_start=$(uptime_ms) && [ -n "$chsw_start" ] || return 0
     chsw_end=$((chsw_start + chsw_budget))
+    # What is left of "down"'s wait since the stop request must hold the probe at its cap
+    # and the teardown after it; otherwise "down" (and the daemon after it) gives up mid-stop.
+    chsw_rest=$((stop_at + down_wait * 1000 - chsw_start))
+    [ "$chsw_rest" -ge "$((chsw_cap + teardown_ms))" ] || { chsw_na budget "left_ms=$chsw_rest"; return 0; }
     chsw_sta=$(count_stations)
     case $chsw_sta in 0) return 0;; ''|*[!0-9]*) chsw_na stations; return 0;; esac
     # The guard compares hostapd's frequency: it must be gone (the supervisor waits for it at a stop).
@@ -316,7 +333,12 @@ cleanup() {
     read -r channel port saved_ip < "$s/request" && set_network "${saved_ip:-192.168.53.1}" || return 1
     chsw=no
     if [ "${1:-}" = 0 ] && [ -f "$s/ready" ] && [ -f "$s/stop" ] && [ ! -e "$s/chsw.done" ] &&
-        [ -e "${WAA_STATE:-/data_persist/waa}/daemon.stop" ]; then chsw=yes; fi
+        [ -e "${WAA_STATE:-/data_persist/waa}/daemon.stop" ]; then
+        chsw=yes
+        # The stop request's time ("down" writes it); a signal's stop is seen at once.
+        stop_at=; { read -r stop_at < "$s/stop"; } 2>/dev/null || :
+        case $stop_at in ''|*[!0-9]*) stop_at=$(uptime_ms) || chsw=no;; esac
+    fi
     rm -f "$s/ready" || return 1
     clean_rc=0
     drained=no
@@ -526,23 +548,37 @@ reg_summary() {
 
 # Read before the scan: a beacon heard on 12 or 13 can lift their passive flag (cfg80211 beacon hints).
 radio_reg() {
+    reg_from=$(uptime_ms) || reg_from=
     reg_row=$({ if reg=$(iw reg get 2>/dev/null); then printf '%s\n' "$reg"; else echo '@reg n/a'; fi
         echo @phy
         if phy=$(iw phy 2>/dev/null); then printf '%s\n' "$phy"; else echo '@phy n/a'; fi
     } | reg_summary) || reg_row=
-    log "radio_reg ${reg_row:-n/a}"
+    reg_to=$(uptime_ms) || reg_to=
+    reg_ms=-; [ -z "$reg_from" ] || [ -z "$reg_to" ] || reg_ms=$((reg_to - reg_from))
+    log "radio_reg ${reg_row:-n/a} ms=$reg_ms"
 }
 
-# One scan, 4 s at most in all (the car's timeout applet kills iw; 137). wlan0
+# One scan, 3 s at most in all (the car's timeout applet kills iw; 137): the
+# channel study expected 0.6-0.9 s; the row's ms= shows the car's time with
+# Bluetooth active, and every start pays it before the radio starts. wlan0
 # is up, managed and idle here and stays so: the scan changes no interface
 # type, flag, address or route that preflight or the readiness checks read. A
 # scan the kernel still runs after a timeout is cancelled by hostapd's own type
 # change (stock mac80211: ieee80211_if_change_type -> ieee80211_do_stop ->
 # ieee80211_scan_cancel -> the driver's wl1271_op_cancel_hw_scan).
+# The scan is a measurement and must never be the reason a start fails twice: a
+# record goes to flash before it (flushed alone, as the try mark) and is removed after
+# it; a start that finds it (the CMU died in a scan) skips the scan from then on
+# (delete ap-scan-try to scan again). A start after an unfinished tuned start
+# (the try mark) is a recovery start: no optional radio operation in it. Without a
+# writable record the scan runs unprotected, as before (the try mark fails there too).
 radio_scan() {
     scan_from=; scan_to=; scan_ms=-
+    if [ "$had_mark" = 1 ]; then log 'radio_scan n/a why=skipped-after-unfinished ms=-'; return 0; fi
+    if [ -e "$scan_try" ]; then log 'radio_scan n/a why=skipped-scan-unfinished ms=-'; return 0; fi
+    echo 1 | dd of="$scan_try" conv=fsync 2>/dev/null || rm -f "$scan_try" 2>/dev/null || :
     scan_from=$(uptime_ms) || scan_from=
-    scan_out=$(busybox timeout -t 4 -s KILL iw dev wlan0 scan 2>/dev/null 8>&- 9>&-); scan_rc=$?
+    scan_out=$(busybox timeout -t 3 -s KILL iw dev wlan0 scan 2>/dev/null 8>&- 9>&-); scan_rc=$?
     scan_to=$(uptime_ms) || scan_to=
     [ -z "$scan_from" ] || [ -z "$scan_to" ] || scan_ms=$((scan_to - scan_from))
     if [ "$scan_rc" = 137 ]; then scan_row='n/a why=timeout'
@@ -552,7 +588,25 @@ radio_scan() {
         case $scan_row in n=*) ;; aborted) scan_row='n/a why=aborted';; *) scan_row='n/a why=empty';; esac
     fi
     scan_out=
+    rm -f "$scan_try" 2>/dev/null || :
     log "radio_scan $scan_row ms=$scan_ms"
+}
+
+# Preflight's ownership facts are seconds old after radio_reg and radio_scan (up to
+# about 3.5 s): re-read the ones the stock side changes when it takes wlan0 (its NMS
+# as a station, hotspot or CarPlay; a station, AP or DHCP daemon; the interface type)
+# before anything records ownership or changes networking, refusing as preflight
+# does. About 9 processes (bus call, pidof, iw under the timeout applet, awk, grep):
+# about 0.5 s on the car at 60 ms a spawn. An indeterminate bus answer goes on: the
+# readiness check asks the BLM again before ready.
+recheck_owner() {
+    diag=preflight_evidence
+    mode_query; [ "$?" != 1 ] || die "$why"
+    if pidof hostapd wpa_supplicant udhcpd >/dev/null; then die 'an AP, station or DHCP daemon already owns networking'
+    elif [ "$?" != 1 ]; then die 'cannot determine radio ownership'; fi
+    kind=$(iw dev wlan0 info) || die 'cannot read wlan0 type'
+    printf '%s\n' "$kind" | grep -Eq '^[[:space:]]*type managed$' || die 'wlan0 is not idle in managed mode'
+    diag=
 }
 
 # Failure path only (opus-b F6): why hostapd did not reach ENABLED.
@@ -608,6 +662,8 @@ start_ap() {
     [ ! -f "$s/stop" ] || { log "stopped before the radio start profile=$profile"; exit 0; }
     start_child hostapd hostapd "$s/hostapd.conf" || {
         failed="could not start hostapd, inspect $s/hostapd.log"; fell=tuned-exited; return 1; }
+    # The same for a stop that came while hostapd journalled itself: no DHCP.
+    [ ! -f "$s/stop" ] || { log "stopped before the DHCP start profile=$profile"; exit 0; }
     start_child dhcp udhcpd -f "$s/dhcp.conf" || die "could not start dhcp, inspect $s/dhcp.log"
     attempt=0
     while [ "$attempt" -lt "${WAA_AP_READY_ROUNDS:-30}" ]; do
@@ -642,6 +698,8 @@ same_request() {
 action=${1:-}
 case $action in
     up)
+        # The worker's first step: pre_ms on the "starting radio" row counts from here.
+        worker_from=$(uptime_ms) || worker_from=
         [ "$#" = 3 ] || die 'usage: ap.sh up CHANNEL PORT < two-line-credentials'
         channel=$2; port=$3
         IFS= read -r ssid && { IFS= read -r key || [ -n "$key" ]; } || die 'expected SSID and passphrase on stdin'
@@ -662,8 +720,10 @@ exec 8>"$s/control.lock" 9>"$s/session.lock"
 flock -n 8 || die 'another control request is in progress'
 if [ "$action" = down ]; then
     if ! flock -n 9; then
-        touch "$s/stop" || die 'cannot signal supervisor'
-        for delay in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do sleep 1; flock -n 9 && break; done
+        stop_at=$(uptime_ms) || stop_at=
+        printf '%s\n' "$stop_at" > "$s/stop" || die 'cannot signal supervisor'
+        waited=0
+        while [ "$waited" -lt "$down_wait" ]; do sleep 1; waited=$((waited+1)); flock -n 9 && break; done
         flock -n 9 || die 'timed out waiting for supervisor'
     fi
     rm -f "$s/stop" || die 'could not clear stop marker'
@@ -689,20 +749,26 @@ report_exit() {
         log "$1 exited status=$status_code"
     fi
 }
-# The try mark stands for "the CMU did not survive a tuned start". A worker
-# that made it and then ends in order on a stop request (TURN OFF, SAVE LOGS,
-# an INSTALL pressed while the radio starts), before any fallback and with a
-# clean release, proves the opposite: the mark goes. An inherited mark, a
-# fault exit, a failed release or a tuned try that already failed keep it.
+# The try mark stands for "the CMU did not survive a tuned start". This trap
+# running at all proves the opposite for the worker that made it: the mark goes
+# whatever the exit status (a stop request, a DHCP or readiness fault, a failed
+# release), as long as the tuned file is still in force. Kept: an inherited mark,
+# and a tuned try that already failed and fell back to plain (profile=plain; the
+# refusal record, or the mark as its stand-in when that record could not be
+# written). A tuned file that keeps hostapd from ENABLED or makes it exit is
+# that fallback (start_ap's $fell), never this clear; a readiness failure with
+# hostapd ENABLED is the address, DHCP, channel, firewall or BLM, which the
+# tuned lines (DTIM, rates, TXOP) do not touch. A SIGKILL or an ignition-off
+# runs no trap: see the count at the choice below.
 made_try=no
 finish() { rc=$?; trap - EXIT
     stop_seen=no; [ ! -f "$s/stop" ] || stop_seen=yes
     report_exit hostapd "${host_pid:-}"
     report_exit dhcp "${dhcp_pid:-}"
     cleanup "$rc" || { error 'cleanup incomplete, retry down'; rc=1; }
-    if [ "$rc/$stop_seen/$made_try/${profile:-}" = 0/yes/yes/tuned ] && [ -e "$tried" ] &&
-        rm -f "$tried" 2>/dev/null; then
-        log 'hostapd_config try=cleared reason=stopped'
+    if [ "$made_try/${profile:-}" = yes/tuned ] && [ -e "$tried" ] && rm -f "$tried" 2>/dev/null; then
+        if [ "$rc/$stop_seen" = 0/yes ]; then log 'hostapd_config try=cleared reason=stopped'
+        else log "hostapd_config try=cleared reason=exit rc=$rc"; fi
     fi
     exit "$rc"; }
 trap finish EXIT
@@ -716,12 +782,24 @@ refused=${WAA_STATE:-/data_persist/waa}/ap-tuned-refused
 # mark goes to flash before a tuned start and is removed once the AP is ready: a start that finds it
 # left behind uses the plain file, the configuration the car has run.
 tried=${WAA_STATE:-/data_persist/waa}/ap-tuned-try
+scan_try=${WAA_STATE:-/data_persist/waa}/ap-scan-try
+# The mark holds the number of tuned starts in a row that did not finish ("1", "2";
+# empty or unreadable counts 1). A plain start that reaches ready after the first
+# writes "1 retry": the next start tries tuned once more (tuned-retry, writing
+# "2"), so one SIGKILL or ignition-off does not turn tuned off until INSTALL. At 2
+# it stays plain until INSTALL removes the mark: at most two such starts, no loop.
 # What the choice saw, for the start row (a SAVE LOGS shows why a start is plain).
-had_mark=0; had_refused=0
-[ ! -e "$tried" ] || [ -d "$tried" ] || had_mark=1
+had_mark=0; had_refused=0; unfinished=0; mark_word=; retry=no
+if [ -e "$tried" ] && [ ! -d "$tried" ]; then
+    had_mark=1
+    { read -r unfinished mark_word < "$tried"; } 2>/dev/null || :
+    case $unfinished in ''|*[!0-9]*) unfinished=1;; esac
+    [ "$mark_word" != retry ] || [ "$unfinished" -ge 2 ] || retry=yes
+fi
 [ ! -f "$refused" ] || had_refused=1
 if [ -f "$refused" ]; then profile=plain; reason=remembered
-elif [ -e "$tried" ] && [ ! -d "$tried" ]; then profile=plain; reason=tuned-unfinished
+elif [ "$retry" = yes ]; then profile=tuned; reason=tuned-retry
+elif [ "$had_mark" = 1 ]; then profile=plain; reason=tuned-unfinished
 else profile=tuned; reason=first-choice; fi
 write_configs "$profile" || die 'cannot write private AP configuration'
 unset key
@@ -736,12 +814,16 @@ radio_reg
 [ ! -f "$s/stop" ] || exit 0
 radio_scan
 [ ! -f "$s/stop" ] || exit 0
+recheck_owner
 radio_memory
 cat "$sys/address" > "$s/station.mac" || die 'cannot record the station MAC'
 touch "$s/address.owned" && ip addr add "$ap_ip/24" dev wlan0 || die 'cannot assign AP IPv4'
 add_rules || exit 1
 radio_from=$(uptime_ms) || radio_from=
-log "starting radio at uptime $(uptime_s) tuned_mark=$had_mark refused=$had_refused"
+# pre_ms: the worker's first step to here (preflight, radio_reg, radio_scan, the address and
+# rules); start_ms on the ready row counts from here. Their sum is the worker's time to ready.
+pre_ms=-; [ -z "$worker_from" ] || [ -z "$radio_from" ] || pre_ms=$((radio_from - worker_from))
+log "starting radio at uptime $(uptime_s) pre_ms=$pre_ms tuned_mark=$had_mark refused=$had_refused"
 diag=start_evidence
 # The mark is flushed alone: dd conv=fsync (the car's BusyBox 1.19.2 dd fsyncs
 # once it has written, hence one byte), never a whole-system sync, which at
@@ -751,7 +833,7 @@ diag=start_evidence
 mark_ms=-
 if [ "$profile" = tuned ]; then
     mark_from=$(uptime_ms) || mark_from=
-    echo 1 | dd of="$tried" conv=fsync 2>/dev/null; mark_rc=$?
+    echo "$((unfinished + 1))" | dd of="$tried" conv=fsync 2>/dev/null; mark_rc=$?
     [ ! -f "$tried" ] || made_try=yes
     mark_to=$(uptime_ms) || mark_to=
     [ -z "$mark_from" ] || [ -z "$mark_to" ] || mark_ms=$((mark_to - mark_from))
@@ -779,19 +861,30 @@ fi
     die "readiness failed: enabled=$enabled bssid=$bssid ip=$ip channel=$actual_chan freq=$freq dhcp=$dhcp (check firewall/NMS if all ready)"
 # Remembered only once the plain file has proved itself on this start.
 keep_try=no
-if [ "$profile/$reason" = plain/first-choice ]; then
+case $profile/$reason in plain/first-choice|plain/tuned-retry)
     if printf '%s\n' "$fell" | dd of="$refused" conv=fsync 2>/dev/null; then
         log 'hostapd_config remembered=plain'
     else
         # The try mark is then the only record of the refusal (adv13b finding 2):
-        # it stays, so the next start does not try the refused file again.
+        # it stays, at 2 (no retry), so no later start tries the refused file again.
         keep_try=yes
+        echo 2 | dd of="$tried" conv=fsync 2>/dev/null || :
         log 'hostapd_config remembered=no'
-    fi
-fi
+    fi;;
+esac
 # This start survived its tuned try (as tuned, or as its recorded plain fallback): the mark goes.
 # No flush: a removal lost in a power cut costs one plain start.
-if [ "$reason/$keep_try" = first-choice/no ]; then rm -f "$tried" 2>/dev/null || :; fi
+case $reason/$keep_try in first-choice/no|tuned-retry/no) rm -f "$tried" 2>/dev/null || :;; esac
+# A plain start after an unfinished tuned one reached ready: after the first, the next start
+# may try tuned once more; after the second, plain stays. No flush: a lost write costs one
+# more plain start (an empty mark counts 1 and never lifts the count).
+if [ "$reason" = tuned-unfinished ]; then
+    if [ "$unfinished" -lt 2 ] && { printf '%s retry\n' "$unfinished" > "$tried"; } 2>/dev/null; then
+        log "hostapd_config try=retry-next unfinished=$unfinished"
+    else
+        log "hostapd_config try=kept unfinished=$unfinished"
+    fi
+fi
 diag=
 # --- rto_min (fps-20261123 A2) ---------------------------------------------------------------
 # A lost CMU->phone segment (a video acknowledgement) waits for the retransmission timer, at least

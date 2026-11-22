@@ -162,7 +162,7 @@ elif name == "iw":
         # One scan before hostapd (ap.sh radio_scan). The output is iw-scan.txt (or a test's
         # own text in "scan-output"): iw 0.9.21's stock format, see that file's evidence note
         # in tests/offline.sh. "scan-fails": iw's error exit; "scan-hangs": what the
-        # 4 s "busybox timeout -s KILL" leaves (exit 137, nothing printed).
+        # 3 s "busybox timeout -s KILL" leaves (exit 137, nothing printed).
         if (d / "scan-fails").exists():
             print("command failed: Device or resource busy (-16)", file=sys.stderr)
             sys.exit(2)
@@ -170,6 +170,16 @@ elif name == "iw":
             if os.environ.get("FAKE_SCAN_SLEEP"):  # under the car's real timeout applet
                 time.sleep(float(os.environ["FAKE_SCAN_SLEEP"]))
             sys.exit(137)
+        if (d / "state/ap-scan-try").exists():  # the scan record is on flash while the scan runs
+            (d / "scan-record-seen").touch()
+        if (d / "scan-takes-owner").exists():  # the stock side takes wlan0 while the scan runs
+            what = (d / "scan-takes-owner").read_text().strip()
+            if what == "nms":
+                (d / "mode").write_text("1")  # WIFI_GetMode: NMS has wlan0 as a station
+            else:
+                (d / "other-daemon").touch()  # a wpa_supplicant, hostapd or udhcpd appears
+        if (d / "scan-sleep").exists():  # a slow scan inside its bound (its seconds)
+            time.sleep(float((d / "scan-sleep").read_text()))
         if (d / "scan-waits-stop").exists():  # a scan in progress while "down" asks the worker to stop
             (d / "scan-started").touch()
             deadline = time.monotonic() + 3
@@ -266,6 +276,8 @@ elif name == "hostapd":
         while not (d / "country-status-read").exists():
             time.sleep(.025)
         sys.exit(3)
+    if (d / "stop-at-hostapd").exists():  # a stop request right after hostapd's journal
+        (d / "ap/stop").touch()
     if (d / "stop-on-term").exists():
         # A stop request (TURN OFF, SAVE LOGS) that arrives while this hostapd is being stopped.
         import signal
@@ -327,6 +339,10 @@ elif name == "udhcpd":
     assert args == ["-f", str(d / "ap/dhcp.conf")]
     if (d / "fail-dhcp").exists():
         sys.exit(1)
+    if (d / "dhcp-exit-delay").exists():  # a DHCP daemon that needs this long after TERM
+        import signal
+        delay = float((d / "dhcp-exit-delay").read_text())
+        signal.signal(signal.SIGTERM, lambda *_: (time.sleep(delay), os._exit(0)))
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     s.bind(("127.0.0.1", 0))
     inode = os.fstat(s.fileno()).st_ino

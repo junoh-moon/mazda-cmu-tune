@@ -248,6 +248,24 @@ int main(void)
     run(&f, &r, line, sizeof line);
     CHECK(!strcmp(line, "chsw sent=1 req=0 event=1 event_ms=400 event_freq=2412"));
 
+    /* 5b. A command 88 for wlan0 that names another frequency (or none) is no completion of
+       this switch (adv14 codex): event=2 with what it named, read on to the bound; the one that
+       names the requested frequency still counts after it. */
+    memset(&f, 0, sizeof f);
+    push(&f, 3, b, family_answer(b, 1, 1));
+    push(&f, 5, b, error_msg(b, 2, 0));
+    push(&f, 200, b, notify(b, 88, IFINDEX, 2437));
+    run(&f, &r, line, sizeof line);
+    CHECK(!strcmp(line, "chsw sent=1 req=0 event=2 event_ms=205 event_freq=2437"));
+    CHECK(f.clock >= 1500 && f.clock <= 1510);
+    memset(&f, 0, sizeof f);
+    push(&f, 3, b, family_answer(b, 1, 1));
+    push(&f, 5, b, error_msg(b, 2, 0));
+    push(&f, 100, b, notify(b, 88, IFINDEX, 0));
+    push(&f, 300, b, notify(b, 88, IFINDEX, 2412));
+    run(&f, &r, line, sizeof line);
+    CHECK(!strcmp(line, "chsw sent=1 req=0 event=1 event_ms=405 event_freq=2412"));
+
     /* 6. Never a request that could not be observed: no nl80211 family,
        no mlme group, or the group cannot be joined. */
     memset(&f, 0, sizeof f);

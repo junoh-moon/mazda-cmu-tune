@@ -7,7 +7,9 @@ when a start fails after reading its configuration), or hostapd keeps running
 and never reports ENABLED.
 """
 
+import os
 import re
+import signal
 import subprocess
 import tempfile
 from pathlib import Path
@@ -96,12 +98,53 @@ with tempfile.TemporaryDirectory(prefix="waa-ap-fallback-") as tmp:
 
     # An earlier start did not survive its tuned radio start (the CMU died there: the mark it wrote
     # before the start is still on flash): this start uses plain and does not try tuned again.
+    # (An empty mark, as an older build or a power cut can leave it, counts as one unfinished try.)
     (d / TRY).write_text("")
     rows, config = session(d, env)
     assert (d / "hostapd-configs").read_text() == "plain\n"
     assert config == plain, config
-    assert config_rows(rows) == ["hostapd_config profile=plain reason=tuned-unfinished"], rows
-    assert (d / TRY).exists()
+    assert config_rows(rows) == ["hostapd_config profile=plain reason=tuned-unfinished",
+                                 "hostapd_config try=retry-next unfinished=1"], rows
+    # That plain start reached ready: the next start tries tuned once more (adv14 B-3: one
+    # SIGKILL or ignition-off inside a tuned start must not turn tuned off until INSTALL).
+    assert (d / TRY).read_text() == "1 retry\n"
+    rows, config = session(d, env)
+    assert config_rows(rows) == ["hostapd_config profile=tuned reason=tuned-retry"], rows
+    assert config.splitlines()[-4:] == tuned_lines, config
+    assert not (d / TRY).exists(), rows   # it finished: the count starts again
+
+    # A CMU that really dies in a tuned start (here the worker's whole group is killed while the
+    # tuned hostapd waits for ENABLED, as an ignition-off or a hang would leave it): no trap runs.
+    def killed_tuned_start():
+        (d / "refuse-tuned").write_text("HT_SCAN")
+        (d / "hostapd-configs").unlink(missing_ok=True)
+        p = subprocess.Popen([ap, "up", "6", "5288"], env=dict(env, WAA_AP_READY_ROUNDS="30"),
+                             stdin=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, start_new_session=True)
+        p.stdin.write(CREDS)
+        p.stdin.close()
+        wait_worker(p, (d / "hostapd-configs").exists, "the tuned hostapd")
+        os.killpg(p.pid, signal.SIGKILL)
+        p.wait(10)
+        r = subprocess.run([ap, "down"], env=env, capture_output=True, text=True, timeout=30)
+        assert r.returncode == 0, r.stderr
+        (d / "refuse-tuned").unlink()
+        assert (d / "hostapd-configs").read_text() == "tuned\n"
+
+    killed_tuned_start()
+    assert (d / TRY).read_text() == "1\n"
+    rows, config = session(d, env)
+    assert config_rows(rows) == ["hostapd_config profile=plain reason=tuned-unfinished",
+                                 "hostapd_config try=retry-next unfinished=1"], rows
+    killed_tuned_start()   # the retry dies too: the second unfinished try
+    assert (d / TRY).read_text() == "2\n"
+    # From here plain for good (until INSTALL removes the mark): no start loops on a unit that
+    # dies on tuned, at most two such starts in all.
+    for _ in range(2):
+        rows, config = session(d, env)
+        assert (d / "hostapd-configs").read_text() == "plain\n"
+        assert config_rows(rows) == ["hostapd_config profile=plain reason=tuned-unfinished",
+                                     "hostapd_config try=kept unfinished=2"], rows
+        assert (d / TRY).read_text() == "2\n"
     (d / TRY).unlink()
 
     # The mark cannot be written (a directory in its place): tuned is not tried at all.
@@ -158,10 +201,13 @@ with tempfile.TemporaryDirectory(prefix="waa-ap-fallback-") as tmp:
     # The try mark is then the only record of the refusal: it stays (adv13b
     # finding 2: it was removed, and the next start tried the refused file again).
     assert (d / TRY).exists(), rows
+    # It says "given up" (2), so no later start tries the refused file as a retry either.
+    assert (d / TRY).read_text() == "2\n", rows
     (d / MARK).rmdir()
     rows, config = session(d, env)
     assert (d / "hostapd-configs").read_text() == "plain\n"
-    assert config_rows(rows) == ["hostapd_config profile=plain reason=tuned-unfinished"], rows
+    assert config_rows(rows) == ["hostapd_config profile=plain reason=tuned-unfinished",
+                                 "hostapd_config try=kept unfinished=2"], rows
     assert start_row(rows).endswith(" tuned_mark=1 refused=0"), rows
     (d / TRY).unlink()
 
@@ -182,7 +228,9 @@ with tempfile.TemporaryDirectory(prefix="waa-ap-fallback-") as tmp:
     (d / MARK).unlink(missing_ok=True)
     # The mark is written and flushed by dd conv=fsync (the car's BusyBox 1.19.2 dd has it).
     hook = d / "bin/dd"
-    hook.write_text('#!/bin/sh\n[ ! -f "$FIXTURE/stop-at-sync" ] || touch "$WAA_AP_RUN/stop"\nexec /bin/dd "$@"\n')
+    # (only at the try mark's write; the scan's record is written the same way before the scan)
+    hook.write_text('#!/bin/sh\ncase "$*" in *ap-tuned-try*) [ ! -f "$FIXTURE/stop-at-sync" ] || '
+                    'touch "$WAA_AP_RUN/stop";; esac\nexec /bin/dd "$@"\n')
     hook.chmod(0o755)
     # (adv13b finding 1) A stop that arrives while the try mark is flushed: no
     # child is launched at all.
@@ -233,12 +281,24 @@ with tempfile.TemporaryDirectory(prefix="waa-ap-fallback-") as tmp:
     (d / "stop-on-term").unlink()
     (d / "refuse-tuned").unlink()
     (d / TRY).unlink()
-    # A fault exit during the tuned try (DHCP fails) keeps the mark.
+    # A stop request that arrives once hostapd has journalled itself, before DHCP: no DHCP is
+    # launched (the same check as before hostapd), the release is orderly, the mark goes.
+    (d / "stop-at-hostapd").touch()
+    before = (d / "calls").read_text()
+    rows = stopped_start(d, env)
+    later = (d / "calls").read_text()[len(before):]
+    assert "waa-ap: stopped before the DHCP start profile=tuned\n" in rows, rows
+    assert "\nhostapd " in "\n" + later and "\nudhcpd " not in "\n" + later, later
+    assert not (d / TRY).exists() and "try=cleared reason=stopped" in rows, rows
+    (d / "stop-at-hostapd").unlink()
+    # A fault exit during the tuned try that is not the tuned file's (DHCP fails): the worker's
+    # EXIT trap ran, so the CMU survived the tuned start: the mark goes (adv14 B-3; before, it
+    # stayed and every later start was plain until the next INSTALL).
     (d / "fail-dhcp").touch()
     r = subprocess.run([ap, "up", "6", "5288"], env=env, input=CREDS, text=True, capture_output=True, timeout=60)
-    assert r.returncode and (d / TRY).exists() and "try=cleared" not in r.stderr, r.stderr
+    assert r.returncode == 1 and "DHCP exited during readiness" in r.stderr, r.stderr
+    assert not (d / TRY).exists() and "waa-ap: hostapd_config try=cleared reason=exit rc=1\n" in r.stderr, r.stderr
     (d / "fail-dhcp").unlink()
-    (d / TRY).unlink()
     hook.unlink()
     assert "\nsync\n" not in "\n" + (d / "calls").read_text(), "a global sync in the start path"
 print("PASS tuned AP configuration, same-start fallback to the plain one, remembered refusal, stops around the tuned try")

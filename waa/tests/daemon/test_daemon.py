@@ -2630,8 +2630,11 @@ class Trial(unittest.TestCase):
         self.shim.busy = 1
         self.shim.save()
         self.logged("transport=wired sample=active")
-        self.logged("memory transport=wired comm=aap_service pid=456")
-        self.logged("comm=jciAAPA pid=457 rss_kib=7240 hwm_kib=-1")
+        # One memory row of every watched process at the start (comm.pid:rss/hwm, KiB) and the end; a
+        # minute row only for a process whose RSS moved 256 KiB or more since its last written value.
+        self.logged("memory transport=wired sample=active kib=")
+        self.assertIn("aap_service.456:8000/8200", self.log())
+        self.assertIn("jciAAPA.457:7240/-1", self.log())
         def minute(transport):
             # The sample header precedes the per-task reads. Keep the fixture
             # counters stable until the daemon finishes measuring this task.
@@ -2639,8 +2642,9 @@ class Trial(unittest.TestCase):
             self.assertNotIn(f"resources transport={transport} sample=minute", self.log(),
                              "early minute sample")
             self.advance(1)
-            wait_for(lambda: f"task transport={transport} comm=aap_service pid=456 "
-                     "utime=10 stime=5" in self.log())
+            # One task row a minute: the sampled tasks' tick deltas (comm:utime/stime), largest first,
+            # tasks without ticks left out (n counts all sampled).
+            wait_for(lambda: re.search(f"task transport={transport} n=\\d+ ticks=aap_service:10/5\n", self.log()))
             rows = [int(row.split()[0]) for row in self.log().splitlines()
                     if f"resources transport={transport} sample=" in row]
             length = int(synced.read_text()) if synced.exists() else 0
@@ -2661,7 +2665,8 @@ class Trial(unittest.TestCase):
         self.addCleanup(os.close, master)
         tcp = self.happy(link)
         self.logged("transport=wireless sample=active")
-        self.logged("memory transport=wireless comm=aap_service pid=456")
+        self.logged("memory transport=wireless sample=active kib=")
+        (service / "status").write_text("VmRSS: 8400 kB\nVmHWM: 8600 kB\n")
         snap = self.state / "volatile.snap"
         initial = snap.stat().st_ino
         (self.shim.path / "log").write_text("123 state active\n")
@@ -2669,32 +2674,40 @@ class Trial(unittest.TestCase):
         time.sleep(0.2)
         self.assertEqual(snap.stat().st_ino, initial)
         minute("wireless")
+        self.assertIn("memory transport=wireless rss_kib=aap_service.456:8400\n", self.log())
+        self.assertNotIn("memory transport=wired rss_kib=", self.log())
+        # Interrupts: the counts at the start (one row each, with the name), then the minute's increase.
+        self.assertIn("irq transport=wired d=-\n", self.log())
+        self.assertIn("irq transport=wireless d=-\n", self.log())
         wait_for(lambda: "123 state active" in snap.read_text())
         counters(30)
         (proc / "net/snmp").write_text("Tcp: InSegs OutSegs\nTcp: 120 121\n")
         (proc / "interrupts").unlink()
+        # An end within 10 s of the minute sample writes no counter detail again: this one comes later.
+        self.advance(10)
         tcp.close()
         self.logged("finish reason=disconnected")
+        self.assertIn("tcp transport=wireless in_segs=120 out_segs=121 retrans_segs=-1", self.log())
         for transport in ("wireless", "wired"):
             self.assertIn(
                 f"transport={transport} sample=end load=0.11,0.22,0.33 free_buf_cache_kib=460800",
                 self.log(),
             )
-            self.assertIn(
-                f"transport={transport} cpu=cpu0 delta=5,0,0,0,0,0,5,0", self.log()
-            )
-            self.assertIn(
-                f"transport={transport} comm=aap_service pid=456 utime=10 stime=5",
-                self.log(),
-            )
+            # One cpu row: each CPU line's delta (user,nice,system,idle,iowait,irq,softirq,steal).
+            self.assertRegex(self.log(), f"cpu transport={transport} elapsed_ms=\\d+ cpu=5,0,0,0,0,0,5,0 "
+                                         "cpu0=5,0,0,0,0,0,5,0\n")
+            self.assertRegex(self.log(), f"task transport={transport} n=4 ticks=aap_service:10/5\n")
+            rss = "8000/8200" if transport == "wired" else "8400/8600"
+            end = next(row for row in self.log().splitlines()
+                       if f"memory transport={transport} sample=end kib=" in row)
+            for entry in (f"aap_service.456:{rss}", "hostapd.459:1800/-1", f"waa-daemon.{self.daemon.pid}:652/-1"):
+                self.assertIn(entry, end.split("kib=")[1].split(","))
 
             for expected in (
                 "wlan transport=%s rx_bytes=5000000000 rx_packets=72 rx_drops=0 tx_bytes=99 tx_packets=18 tx_drops=-1",
                 "tcp transport=%s in_segs=80 out_segs=75 retrans_segs=4",
                 "irq transport=%s irq=45 count=153", "irq transport=%s irq=50 count=19",
-                "irq transport=%s irq=61 count=56", "memory transport=%s comm=aap_service pid=456 rss_kib=8000 hwm_kib=8200",
-                "memory transport=%s comm=hostapd pid=459 rss_kib=1800 hwm_kib=-1",
-                f"memory transport=%s comm=waa-daemon pid={self.daemon.pid} rss_kib=652 hwm_kib=-1",
+                "irq transport=%s irq=61 count=56",
             ):
                 self.assertIn(expected % transport, self.log())
             self.assertNotIn(f"irq transport={transport} irq=90", self.log())
@@ -2761,6 +2774,10 @@ class Trial(unittest.TestCase):
         # debugfs_sta.c (3.0, the stock mac80211.ko lists "last_signal" among the station files):
         # the last received frame's signal, "%d\n" dBm.
         (sta / "last_signal").write_text("-83\n")
+        # debugfs_sta.c (3.0) counters, the stock mac80211.ko's file names (the car's iw prints none of them)
+        self.sta_counters = lambda *v: [(sta / n).write_text(f"{x}\n") for n, x in zip(
+            ("tx_retry_count", "tx_retry_failed", "rx_duplicates", "rx_dropped", "tx_filtered"), v)]
+        self.sta_counters(100, 10, 5, 0, 7)
         (sta / "ht_capa").write_text("ht supported\ncap: 0x016e\n\tRX HT20 SGI\n"
                                      "ampdu factor/density: 3/5\nMCS mask: ff 00\nMCS rx highest: 0\n")
         (sta / "agg_status").write_text(
@@ -2826,6 +2843,7 @@ class Trial(unittest.TestCase):
         # The signal with the driver_state samples (every 10 s): one frame's -83 dBm then -40
         # (car, 2026-11-23: the minute's only sample read -83 during video, -40 after it).
         (agg.parent / "last_signal").write_text("-40\n")
+        self.sta_counters(160, 13, 8, 0, 9)
         self.tcp(0)
         self.netstat(13, 160, 3)
         (self.proc.parent / "interrupts").write_text(
@@ -2834,13 +2852,17 @@ class Trial(unittest.TestCase):
         # cpu_ms: the daemon's own user+system CPU in the minute (getrusage), so its cost is never unseen.
         self.logged("link kbps=3000/2000/1000 rxq=768/384 ps=2/2 txq=3/3 bt=1/2 sig=-83/-61/-40/2 n=4 ofo=3 dack=60 "
                     "to=0 fr=1 prune=0 "
-                    "bca=1.3,2.3,4.0,6.3,16.3 cpu_ms=")
-        self.assertRegex(self.log(), r"\n\d+ link kbps=3000/\S+ .* bca=\S+ cpu_ms=\d+\n")
+                    "bca=1.3,2.3,4.0,6.3,16.3 sta=60/3/3/0/2 cpu_ms=")
+        self.assertRegex(self.log(), r"\n\d+ link kbps=3000/\S+ .* bca=\S+ sta=\S+ cpu_ms=\d+\n")
         self.assertEqual(sum(p.endswith("/net/tcp") for p in sampled()), 1, sampled())
-        self.logged("irq transport=wireless irq=33 count=2400 name=GIC  VPU_CODEC_IRQ")
+        self.assertIn("irq transport=wireless irq=33 count=600 name=GIC  VPU_CODEC_IRQ\n", self.log())
+        self.logged("irq transport=wireless d=33:1800\n")
         self.logged("radio_assoc flags=AUTH,ASSOC,AUTHORIZED,WME ht=1 htcap=0x016e ampdu=3/5 rxba=0,6 txba=6")
         # Every phase's resources row carries the daemon's own CPU since its start.
-        self.assertRegex(self.log(), r"resources transport=wireless sample=minute .* self_ms=\d+\n")
+        # ... the log writer's stalls since the previous resources row (logw=<n over 50 ms>/<longest ms>) and
+        # the SoC temperature where a thermal zone is readable (this host's own, if it has one).
+        self.assertRegex(self.log(), r"resources transport=wireless sample=minute .* self_ms=\d+ logw=\d+/\d+"
+                                     r"( temp_c=-?\d+)?\n")
         # The spawned probe (station dump, the channel's noise, round trip, once
         # per AP start the hostapd HT state, the phy and the coexistence switch) after the minute.
         self.logged("radio sta=1 sig=-45 txr=65.0 ina=304 mcs=7 sgi=1 noise=-92 rtt=1.234/62.345/203.456 rx=3/3\n", 12)
@@ -2897,6 +2919,43 @@ class Trial(unittest.TestCase):
         tcp.close()
         wait_for(lambda: self.log().count("finish reason=disconnected") == 2)
         self.assertEqual(mounts.read_text(), "")
+
+    def test_four_reconnects_in_a_minute_keep_every_session_row(self):
+        """Reconnects are common in a car: four wireless sessions within a minute (one every 14 s), each with
+        its dial, start and end rows, overrun the writer's credit (6 KiB burst + 56 B/s). The rows a session is
+        read for (projection_activated, tcp_accepted, the stream and vwin rows, shim_ended, finish) are never
+        the ones dropped; detail rows that were left out are counted on a later row."""
+        self.use_clock(stepped=True)
+        self.radio_session_fixture()
+        self.start()
+        for n in range(1, 5):
+            master, link = self.connect(7 + n)
+            self.addCleanup(os.close, master)
+            tcp = self.happy(link)
+            wait_for(lambda: self.log().count("projection_activated ") == n)
+            tcp.close()
+            wait_for(lambda: self.log().count("finish reason=disconnected") == n)
+            self.hangup()
+            self.advance(14)
+        log = self.log()
+        rows = [r.split(" ", 1)[1] for r in log.splitlines()]
+        for kind in ("projection_activated ", "tcp_accepted source=starting", "shim_ended ", "stream ", "vwin ",
+                     "video_session ", "link ", "resources transport=wireless sample=end", "finish reason=disconnected"):
+            self.assertEqual(sum(r.startswith(kind) for r in rows), 4, kind)
+        # every AP status call of a dial says how long it took (checklist S3), not only a slow or failed one
+        status = [r for r in rows if r.startswith("ap_cmd action=status ")]
+        self.assertGreaterEqual(len(status), 4, status)
+        self.assertTrue(all(re.fullmatch(r"ap_cmd action=status ms=\d+ rc=0", r) for r in status), status)
+        times = [int(r.split()[0]) for r in log.splitlines() if " finish " in r]
+        self.assertLess(times[-1] - times[0], 60000)
+        # only chatty rows (bca) may have gone, and each loss is counted on a later row
+        marks = [i for i, r in enumerate(rows) if r.startswith("log_rate_limited detail=")]
+        self.assertTrue(all(any(r.startswith("log_rate_limited dropped=") for r in rows[i:]) for i in marks))
+        counted = sum(int(re.search(r" bulk=(\d+)", r)[1]) for r in rows if r.startswith("log_rate_limited dropped="))
+        written = sum(r.split()[0] in ("wlan", "tcp", "irq", "memory", "cpu", "task") for r in rows)
+        print(f"four reconnects: {len(log)} bytes, detail rows written {written}, counted as dropped {counted}",
+              file=sys.stderr)
+        self.assertGreater(counted, 0)  # the detail yielded, and the count says so
 
     def test_wireless_debugfs_mount_failure(self):
         # A mount that fails: n/a once, no umount, the session goes on.

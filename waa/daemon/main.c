@@ -1285,11 +1285,8 @@ static void minute_sample(const char *transport, int64_t *next, int64_t *until)
     int64_t now = wpp_now_ms();
     if (now >= *next) {
         resource_sample(transport, SAMPLE_MINUTE);
-        int log = open("daemon.log", O_WRONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
-        if (log < 0 || fsync(log))
+        if (log_sync()) /* storage.c: timed for the resources row's logw= */
             note("minute_log_sync_failed errno=%d", errno);
-        if (log >= 0)
-            close(log);
         if (!strcmp(transport, "wireless")) {
             radio_probe_start(); /* its rows reach flash with the next sync */
             stream_session_check(); /* stream.c: a broken AAC session lowers the next start's mode now */

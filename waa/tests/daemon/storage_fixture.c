@@ -2,6 +2,7 @@
    partial temporary write; the production objects carry no fault switches. */
 #define _GNU_SOURCE
 #include "../../daemon/daemon.h"
+#include "../../daemon/video.h"
 #include <arpa/inet.h>
 #include <errno.h>
 #include <netinet/in.h>
@@ -26,6 +27,9 @@ static void boundary(const char *name)
 int __real_fsync(int fd);
 int __wrap_fsync(int fd)
 {
+    const char *slow = getenv("FIXTURE_SLOW_SYNC_MS"); /* a flash that stalls the sync (simulated clock) */
+    if (slow)
+        now += atoi(slow);
     struct stat st;
     int dir = !fstat(fd, &st) && S_ISDIR(st.st_mode);
     boundary(dir ? "before-dir-sync" : "before-sync");
@@ -84,6 +88,73 @@ int __wrap_statvfs(const char *path, struct statvfs *v)
     }
     return rc;
 }
+/* FIXTURE_DIAG: the kernel's answer to the sampler's exact inet_diag request (resources.c receiver_rxq)
+   without a kernel, as a function of the clock: the 3.0 layout, inet_diag_msg (72 bytes) with the queue
+   and an INET_DIAG_INFO attribute carrying struct tcp_info (104 bytes) when idiag_ext asks for it.
+   "max" answers the largest values a car session can show (for the row length). Unset: the real calls. */
+ssize_t __real_sendto(int fd, const void *buf, size_t n, int flags, const struct sockaddr *to, socklen_t len);
+ssize_t __real_recv(int fd, void *buf, size_t n, int flags);
+static unsigned char diag_reply[16 + 72 + 4 + 104];
+static size_t diag_pending;
+ssize_t __wrap_sendto(int fd, const void *buf, size_t n, int flags, const struct sockaddr *to, socklen_t len)
+{
+    const char *mode = getenv("FIXTURE_DIAG");
+    const unsigned char *q = buf;
+    uint16_t type;
+    if (!mode || n != 76 || (memcpy(&type, q + 4, 2), type != 18))
+        return __real_sendto(fd, buf, n, flags, to, len);
+    /* FIXTURE_DIAG_PEER: the one connection the kernel knows (the peer word as /proc/net/tcp prints it);
+       FIXTURE_DIAG_FAIL: it is gone. Either way a miss is NLMSG_ERROR -ENOENT. */
+    const char *peer = getenv("FIXTURE_DIAG_PEER");
+    uint32_t dst;
+    memcpy(&dst, q + 40, 4);
+    if (getenv("FIXTURE_DIAG_FAIL") || (peer && dst != (uint32_t)strtoul(peer, NULL, 16))) {
+        uint32_t len = 16 + 20;
+        int32_t err = -ENOENT;
+        uint16_t etype = 2;
+        memset(diag_reply, 0, sizeof diag_reply);
+        memcpy(diag_reply, &len, 4);
+        memcpy(diag_reply + 4, &etype, 2);
+        memcpy(diag_reply + 8, q + 8, 4);
+        memcpy(diag_reply + 16, &err, 4);
+        diag_pending = len;
+        return (ssize_t)n;
+    }
+    int max = !strcmp(mode, "max");
+    uint32_t sec = (uint32_t)(now / 1000), info[26] = {0};
+    uint32_t total = q[19] & 2 ? sizeof diag_reply : 16 + 72, rq = max ? 9999999 : sec % 1000 * 10;
+    memset(diag_reply, 0, sizeof diag_reply);
+    memcpy(diag_reply, &total, 4);
+    memcpy(diag_reply + 4, &type, 2);
+    memcpy(diag_reply + 8, q + 8, 4); /* the request's sequence number */
+    diag_reply[16] = AF_INET;
+    diag_reply[17] = 1;
+    memcpy(diag_reply + 16 + 56, &rq, 4);
+    uint16_t alen = 4 + 104, atype = 2;
+    memcpy(diag_reply + 88, &alen, 2);
+    memcpy(diag_reply + 90, &atype, 2);
+    info[0] = (max ? 15u : sec % 2) << 16;                /* tcpi_retransmits, the third byte */
+    info[2] = max ? 120000000 : 204000 + sec % 2 * 1000;  /* tcpi_rto, us */
+    info[6] = max ? 9999 : sec % 4;                        /* tcpi_unacked */
+    info[17] = max ? 120000000 : 30000 + sec % 3 * 1000;   /* tcpi_rtt, us */
+    info[25] = max ? sec * 999 : sec / 3;                  /* tcpi_total_retrans */
+    memcpy(diag_reply + 92, info, sizeof info);
+    diag_pending = total;
+    return (ssize_t)n;
+}
+ssize_t __wrap_recv(int fd, void *buf, size_t n, int flags)
+{
+    if (!getenv("FIXTURE_DIAG"))
+        return __real_recv(fd, buf, n, flags);
+    if (!diag_pending || n < diag_pending) {
+        errno = EAGAIN;
+        return -1;
+    }
+    size_t got = diag_pending;
+    memcpy(buf, diag_reply, got);
+    diag_pending = 0;
+    return (ssize_t)got;
+}
 /* The aap_service preload's video state (waa/aacfix/vidmon.c layout, the keys checked against the real
    preload by the aacfix gate) as a 30 fps session leaves it: written before each minute sample, and at
    the end; ten long arrival gaps and ten display gaps early in the session, written once. */
@@ -122,6 +193,79 @@ static void video_state(int last)
     if (f && fprintf(f, "%s\n", text) > 0 && !fclose(f))
         rename(tmp, path);
 }
+/* The car's worst ordinary minute for the video rows: three new long arrival gaps (written the next
+   minute, at most three) and display gaps, in a 25 fps session. */
+static void car_video_state(int minute, int last)
+{
+    static char text[4096];
+    const char *dir = getenv("WAA_AAC_DIR");
+    long long sec = now / 1000;
+    int at = snprintf(text, sizeof text,
+        "vidmon=1 pid=3733 resolved=1 probe=1 sid=1 ended=%d starts=1 frames=%lld out=%lld bytes=%lld keys=%lld "
+        "fails=0 frame_max=131072 gap100=%d gap250=%d gap500=%d gap_max=1734 gap_at=%lld out_gap100=%d "
+        "out_gap250=%d out_gap500=%d out_max=1802 out_at=%lld first_ms=1000001500 last_ms=%lld sec=%lld",
+        last, sec * 25, sec * 25 - 40, sec * 250000, sec / 2, 9 * minute, 3 * minute, minute, (long long)now - 9000,
+        9 * minute, 3 * minute, minute, (long long)now - 8900, (long long)now, sec);
+    const char *names[] = {" fin=", " fout=", " kib=", " fmax="};
+    for (unsigned k = 0; k < 4; k++) {
+        at += snprintf(text + at, sizeof text - at, "%s", names[k]);
+        for (unsigned i = 0; i < 64; i++) {
+            unsigned v[] = {i % 7 ? 27 : 9, i % 7 ? 26 : 8, i % 11 ? 247 : 1312, i % 13 ? 38 : 128};
+            at += snprintf(text + at, sizeof text - at, "%s%u", i ? "," : "", v[k]);
+        }
+    }
+    /* longest first: this minute's three (minute m's at 10, 25 and 40 s of it) and up to seven of the
+       minutes before, written already */
+    at += snprintf(text + at, sizeof text - at, " worst=");
+    for (unsigned i = 0; i < 10 && minute - (int)i / 3 >= 1; i++) {
+        long long t = 1000000000LL + 60000LL * (minute - (int)i / 3) - 50000 + (i % 3) * 15000;
+        at += snprintf(text + at, sizeof text - at, "%s%lld/%u/%u/%u/%u/%u/%u/%u/%d/%u", i ? "," : "", t, 1734 - i * 97,
+                       48213 + i * 1111, 27 - i, 1176 + i * 13, 25 + i, 1390 + i * 7, i == 0, i == 0 ? 15000 : -1,
+                       i == 0 ? 1700 : 33);
+    }
+    at += snprintf(text + at, sizeof text - at, " oworst=");
+    for (unsigned i = 0; i < 10; i++)
+        at += snprintf(text + at, sizeof text - at, "%s%lld/%u", i ? "," : "", (long long)now - 49900 + i * 5000,
+                       1802 - i * 60);
+    at += snprintf(text + at, sizeof text - at, " burst=%lld/%lld/31/1180/495/1000,0/0/0/0/0/0", sec / 60,
+                   (long long)now - 30000);
+    char path[512], tmp[520];
+    snprintf(path, sizeof path, "%s/video", dir);
+    snprintf(tmp, sizeof tmp, "%s.tmp", path);
+    FILE *f = fopen(tmp, "w");
+    if (f && fprintf(f, "%s\n", text) > 0 && !fclose(f))
+        rename(tmp, path);
+}
+/* A row of the car's length (cmu-20261123-f7c4 daemon.log, the v1.6.3 session): synthetic words, no content. */
+static void car_row(const char *kind, int length)
+{
+    char row[400];
+    int n = snprintf(row, sizeof row, "%s", kind);
+    for (int i = 0; n < length - 14 && n < (int)sizeof row - 10; i++) /* "1000000000 " and the newline */
+        n += snprintf(row + n, sizeof row - n, " f%d=%d", i % 10, 100 + i);
+    note("%s", row);
+}
+/* WAA_PROC for the sample of minute m: $FIXTURE_PROC/<m> (test_storage.py writes the car's counters per
+   minute there); this process is the daemon in each. */
+static void car_proc(int m)
+{
+    static char path[512], self[600];
+    snprintf(path, sizeof path, "%s/%d", getenv("FIXTURE_PROC"), m);
+    snprintf(self, sizeof self, "%s/%d", path, (int)getpid());
+    if (symlink("daemon", self) && errno != EEXIST)
+        perror("car_proc");
+    setenv("WAA_PROC", path, 1);
+}
+static void car_rx(long long bytes)
+{
+    char path[512];
+    snprintf(path, sizeof path, "%s/statistics/rx_bytes", getenv("WAA_WLAN_SYS"));
+    FILE *f = fopen(path, "w");
+    if (f) {
+        fprintf(f, "%lld\n", bytes);
+        fclose(f);
+    }
+}
 static const char *fixture_boot(void)
 {
     const char *boot = getenv("FIXTURE_BOOT");
@@ -157,6 +301,149 @@ int main(int argc, char **argv)
         note("last_session_row");
         return 0;
     }
+    if (!strcmp(argv[1], "car")) {
+        /* A car session of argv[2] minutes with the car's row mix (the v1.6.3 session of cmu-20261123-f7c4:
+           per minute 10 task, 7 irq, 6 memory and 3 cpu rows; its event rows at their lengths) and every
+           row of this build, the worst ordinary minute for the event rows: three long video gaps a minute. */
+        int minutes = atoi(argv[2]);
+        long long rx = 12733;
+        note("first_session_row");
+        car_row("projection_activated", 45);
+        bca_state(1, 3);
+        bca_state(2, 3);
+        bca_state(4, 3);
+        bca_state(6, 3);
+        bca_state(16, 3);
+        car_proc(0);
+        car_rx(rx);
+        resource_sample("wireless", SAMPLE_ACTIVE);
+        for (int minute = 1; minute <= minutes; minute++) {
+            for (int second = 0; second < 60; second++) {
+                int64_t until = INT64_MAX;
+                now += 1000;
+                rx += 400000 + (second % 9) * 70000;
+                car_rx(rx);
+                link_tick(&until);
+                if (second == 20 || second == 50) /* the stock segments' keeper: receipt rows */
+                    note_receipt("oem_keep why=tick kept=log_0003.tar.gz:46463 skipped=none kept_bytes=46463 "
+                                 "total_bytes=580221 files=8");
+            }
+            if (minute % 10 == 2) /* the stock Bluetooth policy drops and restores profiles (7 rows) */
+                for (int i = 0; i < 7; i++)
+                    car_row("bca", 63);
+            car_video_state(minute, 0);
+            car_proc(minute);
+            resource_sample("wireless", SAMPLE_MINUTE);
+            /* The probe's row at the car's length with tonight's noise field. */
+            note("radio sta=1 sig=-83 txr=72.2 ina=40 mcs=7 sgi=1 noise=-92 rtt=3.835/29.013/92.478 rx=3/3");
+        }
+        /* The end as the car wrote it (daemon.log lines 854-903 of that session, at their lengths), with
+           this build's stream rows and the channel-switch probe at teardown; 42 s after the last minute. */
+        for (int second = 0; second < 42; second++) {
+            int64_t until = INT64_MAX;
+            now += 1000;
+            link_tick(&until);
+        }
+        car_row("ap", 51);
+        car_row("shim=idle", 35);
+        car_row("shim_ended", 48);
+        car_video_state(minutes, 1);
+        car_proc(minutes + 1);
+        resource_sample("wireless", SAMPLE_END);
+        note("stream mode=stock xml=derived media=pcm aac_frames=0 aac_err=0 aac_starts=0 playing=0 next=stock "
+             "why=stock-start misses=0 aac_bytes=0 pcm_bytes=47185920 audio_ms=1795000 gap200=12 gap1000=1 "
+             "gap_max=1312 gap_at=1001234567 push_wait=0 wait_run=0");
+        note("stream-repair media_player=pcm slot_moved=0 reactivated=0 armed=1 offer=stock first=pcm defaulted=0 "
+             "asc=-");
+        car_row("finish", 182);
+        for (int i = 0; i < 7; i++)
+            car_row("bca", 63);
+        car_row("ap_cmd", 38);
+        car_row("ap", 44);
+        car_row("ap chsw_probe", 120);
+        car_row("ap sta_summary", 128);
+        car_row("ap teardown", 112);
+        car_row("ap teardown_kernel", 60);
+        car_row("ap", 36);
+        car_row("ap_worker_exit", 30);
+        car_row("rfcomm_down", 95);
+        note("last_session_row");
+        return 0;
+    }
+    if (!strcmp(argv[1], "select")) {
+        /* The receiver's connection among two established ones on its port, then answers missing for 2 s,
+           for 3 s, and a new connection found at the minute: one line a second, the newest queue sample. */
+        static const char *plan[] = {"ok", "ok", "ok", "gone", "gone", "ok", "gone", "gone", "gone", "ok", "ok",
+                                     "minute", "ok", NULL};
+        resource_sample("wireless", SAMPLE_ACTIVE);
+        for (unsigned i = 0; plan[i]; i++) {
+            if (!strcmp(plan[i], "minute")) {
+                char path[512];
+                snprintf(path, sizeof path, "%s/net/tcp", getenv("WAA_PROC"));
+                FILE *f = fopen(path, "w");
+                if (!f)
+                    return 3;
+                fputs("  sl  local_address rem_address   st tx_queue rx_queue\n"
+                      "   1: 0135A8C0:14A8 6535A8C0:C351 01 00000000:00000000 00:00000000 00000000 0 0 9 1\n", f);
+                fclose(f);
+                setenv("FIXTURE_DIAG_PEER", "6535A8C0", 1);
+                resource_sample("wireless", SAMPLE_MINUTE);
+                printf("minute\n");
+                continue;
+            }
+            if (!strcmp(plan[i], "gone"))
+                setenv("FIXTURE_DIAG_FAIL", "1", 1);
+            else
+                unsetenv("FIXTURE_DIAG_FAIL");
+            int64_t until = INT64_MAX;
+            now += 1000;
+            link_tick(&until);
+            const char *c = strstr(video_gap_context(now), " rxq=");
+            printf("%s %s\n", plan[i], c ? strrchr(c, '/') + 1 : "none");
+        }
+        return 0;
+    }
+    if (!strcmp(argv[1], "context")) {
+        /* Seventy seconds of a session's per-second samples (wlan0 rx k*100 kbit/s in second k, the
+           FIXTURE_DIAG answers), then the video state's gaps (argv[2]: the worst= list, at times relative to
+           the session's start) written at the minute sample and the end. */
+        int max = !strcmp(getenv("FIXTURE_DIAG"), "max");
+        long long rx = 1000, start = now;
+        car_rx(rx);
+        resource_sample("wireless", SAMPLE_ACTIVE);
+        for (int k = 1; k <= 70; k++) {
+            int64_t until = INT64_MAX;
+            now += 1000;
+            rx += max ? 99999LL * 125 : k * 100LL * 125;
+            car_rx(rx);
+            link_tick(&until);
+        }
+        static char worst[2048], text[4096];
+        int at = 0;
+        for (char *save, *g = strtok_r(argv[2], ",", &save); g; g = strtok_r(NULL, ",", &save)) {
+            char *rest;
+            long long t = strtoll(g, &rest, 10);
+            at += snprintf(worst + at, sizeof worst - at, "%s%lld%s", at ? "," : "", start + t, rest);
+        }
+        at = snprintf(text, sizeof text, "vidmon=1 pid=3733 probe=1 sid=%d ended=0 starts=1 frames=1 out=1 bytes=1 "
+                      "keys=1 fails=0 frame_max=1 gap100=1 gap250=1 gap500=1 gap_max=1 gap_at=1 out_gap100=0 "
+                      "out_gap250=0 out_gap500=0 out_max=0 out_at=0 first_ms=1 last_ms=1 sec=%lld",
+                      max ? 99999 : 1, (long long)now / 1000);
+        const char *names[] = {" fin=", " fout=", " kib=", " fmax="};
+        for (unsigned k = 0; k < 4; k++) {
+            at += snprintf(text + at, sizeof text - at, "%s", names[k]);
+            for (unsigned i = 0; i < 64; i++)
+                at += snprintf(text + at, sizeof text - at, "%s25", i ? "," : "");
+        }
+        snprintf(text + at, sizeof text - at, " worst=%s oworst=- burst=0/0/0/0/0/0,0/0/0/0/0/0\n", worst);
+        FILE *f = fopen("aac/video", "w");
+        if (!f || fputs(text, f) < 0 || fclose(f))
+            return 3;
+        now += 1000;
+        resource_sample("wireless", SAMPLE_MINUTE);
+        resource_sample("wireless", SAMPLE_END);
+        return 0;
+    }
     if (!strcmp(argv[1], "diag")) {
         /* The sampler's receive queue from this host's real kernel: a loopback
            connection on the receiver port with 1234 bytes the server has not read,
@@ -176,7 +463,10 @@ int main(int argc, char **argv)
             return 5;
         usleep(200000);
         int found = receiver_find();
-        printf("found=%d rxq=%ld\n", found, receiver_rxq());
+        long rxq = receiver_rxq();
+        const struct tcp_now *t = receiver_tcp();
+        /* TCP_INFO in the same answer: RTO is never 0 on a live connection (at least 200 ms) */
+        printf("found=%d rxq=%ld info=%d\n", found, rxq, t->valid && t->rto_us >= 200000 && t->unacked == 0);
         return 0;
     }
     if (!strcmp(argv[1], "burst")) {
@@ -184,6 +474,32 @@ int main(int argc, char **argv)
             now += 100;
             note("rfcomm source=signal device=7 status=0 redial_interval_ms=%d", i);
         }
+        return 0;
+    }
+    if (!strcmp(argv[1], "stall")) {
+        /* The minute sync stalls argv[2] ms, then a quick one; a resources row after each. */
+        setenv("FIXTURE_SLOW_SYNC_MS", argv[2], 1);
+        note("row_before_sync");
+        if (log_sync())
+            return 3;
+        setenv("FIXTURE_SLOW_SYNC_MS", "20", 1);
+        if (log_sync())
+            return 3;
+        unsetenv("FIXTURE_SLOW_SYNC_MS");
+        resource_point("first");
+        resource_point("second");
+        return 0;
+    }
+    if (!strcmp(argv[1], "priority")) {
+        /* At one instant: a minute's detail rows more than the credit holds, then the event rows of a
+           session end (a gap, the stream row); then a quiet minute and one more row. */
+        for (int i = 0; i < 60; i++)
+            note_detail("task transport=wireless n=10 ticks=aap_service:180/106,jciAAPA:73/107,row:%d", i);
+        note("video_gap sid=1 at=999998500 ms=1734 size=48213 before=27/1176 after=25/1390 key=1 "
+             "quiet=15000 kbps=5933/120/4200 rxq=0/0/2900");
+        note("stream mode=stock xml=derived media=pcm aac_frames=0 aac_err=0 aac_starts=0 playing=0 next=stock");
+        now += 60000;
+        note("finish reason=disconnected");
         return 0;
     }
     if (!strcmp(argv[1], "burst-keep")) { /* the credit spent at one instant, then a look */

@@ -145,9 +145,10 @@ static int command(const char *action, int timeout, char *output, size_t cap)
     }
     output[used] = 0;
     close(f[0]);
-    /* opus-b F9: a slow or failed helper call is visible (it blocks the loop). */
+    /* opus-b F9: a slow or failed helper call is visible (it blocks the loop). Every status call of a
+       dial too (checklist S3: a handful a session); the AP guard's first look loops and logs only those. */
     long long ms = (long long)(wpp_now_ms() - (end - timeout));
-    if (rc || ms > 1000)
+    if (rc || ms > 1000 || (!strcmp(action, "status") && timeout == AP_STATUS_DIAL_MS))
         note("ap_cmd action=%s ms=%lld rc=%d", action, ms, rc);
     return rc;
 }

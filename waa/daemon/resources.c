@@ -31,15 +31,27 @@ struct cpu {
 };
 struct task {
     char comm[32];
-    long pid;
+    long pid, rss, hwm; /* rss, hwm: KiB, for watched processes only (-1 unreadable) */
+    int watched;
     ticks born, user, system;
 };
+struct irq {
+    unsigned irq;
+    ticks count;
+};
+/* One transport's sample. shown: the RSS last written for each watched process, so a minute's memory
+   row names only the processes that moved by MEMORY_STEP_KIB or more since. */
 struct snapshot {
     struct cpu cpu[5];
     struct task task[32];
-    unsigned cpus, tasks;
+    struct irq irq[16];
+    struct {
+        long pid, rss;
+    } shown[16];
+    unsigned cpus, tasks, irqs, nshown;
     int64_t time;
 };
+enum { MEMORY_STEP_KIB = 256 };
 static struct snapshot wireless, wired;
 
 static FILE *proc_file(const char *name)
@@ -94,10 +106,23 @@ static void host_sample(const char *transport, const char *point, struct snapsho
     long long self_ms = getrusage(RUSAGE_SELF, &self) ? -1 :
         (long long)(self.ru_utime.tv_sec + self.ru_stime.tv_sec) * 1000 +
         (self.ru_utime.tv_usec + self.ru_stime.tv_usec) / 1000;
+    /* logw: daemon.log appends and syncs of 50 ms or more since the previous resources row, and the
+       longest (ms); temp_c: the SoC's anatop thermal zone (the car's kernel log: "Anatop Thermal
+       registered as thermal_zone0"), absent where unreadable. */
+    unsigned stalls;
+    long long longest;
+    log_write_stats(&stalls, &longest);
+    char temp[24] = "", text[24];
+    if (read_text(setting("WAA_THERMAL", "/sys/class/thermal/thermal_zone0/temp"), text, sizeof text) > 0) {
+        char *end;
+        long mc = strtol(text, &end, 10);
+        if (end != text && mc > -100000 && mc < 200000)
+            snprintf(temp, sizeof temp, " temp_c=%ld", mc / 1000);
+    }
     note("resources transport=%s sample=%s load=%s,%s,%s free_buf_cache_kib=%ld "
-         "hz=%ld self_ms=%lld",
+         "hz=%ld self_ms=%lld logw=%u/%lld%s",
          transport, point, load[0], load[1], load[2], available_kib(),
-         sysconf(_SC_CLK_TCK), self_ms);
+         sysconf(_SC_CLK_TCK), self_ms, stalls, longest, temp);
     fp = proc_file("stat");
     if (!fp)
         return;
@@ -130,7 +155,7 @@ static long long wlan_counter(const char *name)
 
 static void network_sample(const char *transport)
 {
-    note("wlan transport=%s rx_bytes=%lld rx_packets=%lld rx_drops=%lld "
+    note_detail("wlan transport=%s rx_bytes=%lld rx_packets=%lld rx_drops=%lld "
          "tx_bytes=%lld tx_packets=%lld tx_drops=%lld", transport,
          wlan_counter("rx_bytes"), wlan_counter("rx_packets"), wlan_counter("rx_dropped"),
          wlan_counter("tx_bytes"), wlan_counter("tx_packets"), wlan_counter("tx_dropped"));
@@ -165,14 +190,21 @@ static void network_sample(const char *transport)
         }
         fclose(fp);
     }
-    note("tcp transport=%s in_segs=%lld out_segs=%lld retrans_segs=%lld", transport, in, out, retrans);
+    note_detail("tcp transport=%s in_segs=%lld out_segs=%lld retrans_segs=%lld", transport, in, out, retrans);
 }
 
-static void irq_sample(const char *transport)
+/* The interrupts that answer the session's questions (radio, decoder, flash, USB). At the start each
+   one's total since boot with its name (one row each); then one row a minute and at the end with the
+   increase of each since the previous sample (d=irq:increase,..., the unchanged left out; d=- none),
+   recovering the totals by summing. An interrupt absent from the previous sample (or with a smaller
+   count) gets its own total row again. */
+static void irq_sample(const char *transport, struct snapshot *snap, const struct snapshot *base)
 {
     FILE *fp = proc_file("interrupts");
     if (!fp)
         return;
+    char row[320];
+    int at = snprintf(row, sizeof row, "irq transport=%s d=", transport), any = 0;
     char line[1024];
     unsigned cpus = 0;
     if (fgets(line, sizeof line, fp)) {
@@ -201,13 +233,27 @@ static void irq_sample(const char *transport)
         p += strspn(p, " \t");
         p[strcspn(p, "\n")] = 0;
         /* vpu: the decoder's interrupt; not a frame count (car 2026-11-23: 5550 against 2427 rendered frames). */
-        if (i == cpus && (strcasestr(p, "wl12") || strcasestr(p, "wlcore") || strcasestr(p, "vpu") ||
-            strcasestr(p, "sdio") || strcasestr(p, "sdhc") || strcasestr(p, "mmc") ||
-            strcasestr(p, "usb") || strcasestr(p, "ehci") || strcasestr(p, "ci_hdrc") ||
-            strcasestr(p, "ohci")))
-            note("irq transport=%s irq=%u count=%llu name=%s", transport, irq, count, p);
+        if (i != cpus || !(strcasestr(p, "wl12") || strcasestr(p, "wlcore") || strcasestr(p, "vpu") ||
+                           strcasestr(p, "sdio") || strcasestr(p, "sdhc") || strcasestr(p, "mmc") ||
+                           strcasestr(p, "usb") || strcasestr(p, "ehci") || strcasestr(p, "ci_hdrc") ||
+                           strcasestr(p, "ohci")))
+            continue;
+        if (snap->irqs < sizeof snap->irq / sizeof *snap->irq)
+            snap->irq[snap->irqs++] = (struct irq){irq, count};
+        const struct irq *old = NULL;
+        for (unsigned j = 0; base && j < base->irqs && !old; j++)
+            if (base->irq[j].irq == irq && base->irq[j].count <= count)
+                old = &base->irq[j];
+        if (!old)
+            note_detail("irq transport=%s irq=%u count=%llu name=%s", transport, irq, count, p);
+        else if (count > old->count && at < (int)sizeof row - 24) {
+            at += snprintf(row + at, sizeof row - at, "%s%u:%llu", any ? "," : "", irq, count - old->count);
+            any = 1;
+        }
     }
     fclose(fp);
+    if (base)
+        note_detail("%s%s", row, any ? "" : "-");
 }
 
 /* The VM and sm.conf show this launcher owns the BLM. Children inherit its
@@ -231,23 +277,54 @@ static int aapa_launcher(long pid)
            !memcmp(nul + 1, args, sizeof args);
 }
 
-static void task_memory(const char *transport, const char *comm, long pid)
+static void task_memory(struct task *t)
 {
     char leaf[48], line[128];
-    long rss = -1, hwm = -1;
-    snprintf(leaf, sizeof leaf, "%ld/status", pid);
+    t->rss = t->hwm = -1;
+    snprintf(leaf, sizeof leaf, "%ld/status", t->pid);
     FILE *fp = proc_file(leaf);
     if (fp) {
         while (fgets(line, sizeof line, fp)) {
-            (void)sscanf(line, "VmRSS: %ld", &rss);
-            (void)sscanf(line, "VmHWM: %ld", &hwm);
+            (void)sscanf(line, "VmRSS: %ld", &t->rss);
+            (void)sscanf(line, "VmHWM: %ld", &t->hwm);
         }
         fclose(fp);
     }
-    note("memory transport=%s comm=%s pid=%ld rss_kib=%ld hwm_kib=%ld", transport, comm, pid, rss, hwm);
 }
 
-static void task_sample(const char *transport, struct snapshot *snap)
+/* Watched processes' memory, comm.pid:rss/hwm KiB: every one with label (a session's start and end, a
+   one-off point); otherwise (a minute) comm.pid:rss of those whose RSS moved MEMORY_STEP_KIB or more
+   since the value last written for them, and no row when none did. */
+static void memory_row(const char *transport, const char *label, struct snapshot *snap)
+{
+    char row[384];
+    int at = label ? snprintf(row, sizeof row, "memory transport=%s sample=%s kib=", transport, label)
+                   : snprintf(row, sizeof row, "memory transport=%s rss_kib=", transport), any = 0;
+    for (unsigned i = 0; i < snap->tasks; i++) {
+        struct task *t = &snap->task[i];
+        if (!t->watched)
+            continue;
+        unsigned k = 0;
+        while (k < snap->nshown && snap->shown[k].pid != t->pid)
+            k++;
+        if (!label && k < snap->nshown && labs(t->rss - snap->shown[k].rss) < MEMORY_STEP_KIB)
+            continue;
+        if (at > (int)sizeof row - 64)
+            break;
+        at += label ? snprintf(row + at, sizeof row - at, "%s%s.%ld:%ld/%ld", any ? "," : "", t->comm, t->pid,
+                               t->rss, t->hwm)
+                    : snprintf(row + at, sizeof row - at, "%s%s.%ld:%ld", any ? "," : "", t->comm, t->pid, t->rss);
+        any = 1;
+        if (k == snap->nshown && k < sizeof snap->shown / sizeof *snap->shown)
+            snap->shown[snap->nshown++].pid = t->pid;
+        if (k < snap->nshown)
+            snap->shown[k].rss = t->rss;
+    }
+    if (any)
+        note_detail("%s", row);
+}
+
+static void task_sample(struct snapshot *snap)
 {
     DIR *dir = opendir(setting("WAA_PROC", "/proc"));
     if (!dir)
@@ -285,12 +362,15 @@ static void task_sample(const char *transport, struct snapshot *snap)
                 continue;
             comm = "jciAAPA";
         }
-        if (pid == getpid() || !strcmp(comm, "jciAAPA") || !strcmp(comm, "aap_service") ||
-            !strcmp(comm, "hostapd") || !strcmp(comm, "udhcpd") || !strcmp(comm, "waa-guard"))
-            task_memory(transport, comm, pid);
-        else if (!strstr(comm, "wl12") && !strstr(comm, "sdio") && strncmp(comm, "ksoftirqd/", 10))
+        int watched = pid == getpid() || !strcmp(comm, "jciAAPA") || !strcmp(comm, "aap_service") ||
+                      !strcmp(comm, "hostapd") || !strcmp(comm, "udhcpd") || !strcmp(comm, "waa-guard");
+        if (!watched && !strstr(comm, "wl12") && !strstr(comm, "sdio") && strncmp(comm, "ksoftirqd/", 10))
             continue;
         struct task *t = &snap->task[snap->tasks];
+        t->watched = watched;
+        t->pid = pid;
+        if (watched)
+            task_memory(t);
         char *save = NULL, *token = strtok_r(end + 1, " ", &save);
         for (int field = 3; token && field <= 22; field++, token = strtok_r(NULL, " ", &save)) {
             if (field == 14)
@@ -326,7 +406,7 @@ static void task_sample(const char *transport, struct snapshot *snap)
    session to find the receiver's connection, and again at most once a minute
    while that connection is unknown. cpu_ms on the minute row is the daemon's
    own CPU, so this cost cannot go unseen again. */
-enum { LINK_SECONDS = 64, PROBE_LIMIT_S = 50 };
+enum { LINK_SECONDS = 64, PROBE_LIMIT_S = 50, DIAG_MISSES = 3 };
 enum { PROBE_STA = 1, PROBE_RTT = 2, PROBE_NOISE = 4 };
 static const char *const tcpx_key[] = {"TCPOFOQueue", "DelayedACKs", "TCPTimeouts",
                                        "TCPFastRetrans", "PruneCalled", "TCPBacklogDrop"};
@@ -342,15 +422,32 @@ static struct {
     unsigned phone; /* the receiver's peer, as /proc/net/tcp prints it; never logged */
     unsigned local, lport, rport; /* the receiver's connection (found once), memory only */
     int diag;                     /* inet_diag netlink socket + 1; 0 none */
+    unsigned misses;              /* consecutive seconds without an answer for that tuple */
     unsigned diag_seq;
     long long cpu_ms;             /* getrusage user+system at the last minute row */
     long long tcpx[NTCPX];
     char debugfs[256], phy[32], sta[64]; /* sta: the station's directory name, memory only */
+    long long stac[5];                    /* its mac80211 counters at the last link row (-1 unread) */
     char assoc[320];                      /* the last radio_assoc row */
     int64_t next_state;                   /* the next driver_state read (every 10 s) */
+    int ps_now, bt_now;                   /* that read's power-save and Bluetooth bits (-1 none yet) */
+    int64_t state_at;                     /* its time */
     int sig_min, sig_max, sig_sum;        /* last_signal at those reads, dBm; sig_n samples */
     unsigned sig_n;
 } wl;
+/* The per-second samples of the latest RING seconds, for the context of a video gap (video_gap_context):
+   what link_second already has, kept instead of dropped. A gap row is written at the minute sample,
+   3 to 63 s after the gap: the ring reaches back 72 s. */
+enum { RING = 72 };
+static struct second {
+    int64_t at;         /* the sample's time: it covers the second before it */
+    long kbps, rxq;     /* -1 none */
+    struct tcp_now tcp; /* the receiver connection's TCP_INFO in the same inet_diag answer */
+    int ps, bt;         /* the latest driver_state read at that time (-1 none) */
+    int64_t state_at;
+} ring[RING];
+static unsigned ring_n, ring_head;
+static struct tcp_now tcp_last;
 static pid_t probe;
 static int probe_fd = -1;
 static unsigned probe_off;
@@ -406,6 +503,25 @@ static int read_small(const char *dir, const char *leaf, char *buf, size_t cap)
 /* Once per association: mac80211's flags, HT capability and block-ack state;
    again with recheck (once a minute), written only when it changed (the
    receive agreement can start after the association: car, 2026-11-23). */
+/* mac80211's per-station counters (debugfs_sta.c of 3.0; the stock mac80211.ko has these file names;
+   the car's iw 0.9.21 prints none of them): frames retried, frames that failed after all retries,
+   duplicate receptions, received frames dropped, frames filtered (sent while the station dozed). */
+static const char *const stac_file[] = {"tx_retry_count", "tx_retry_failed", "rx_duplicates", "rx_dropped",
+                                        "tx_filtered"};
+static void station_counters(long long out[5])
+{
+    char dir[PATH_MAX], text[32];
+    for (unsigned i = 0; i < 5; i++)
+        out[i] = -1;
+    if (!*wl.debugfs || !*wl.sta ||
+        snprintf(dir, sizeof dir, "%s/ieee80211/%s/netdev:wlan0/stations/%s", wl.debugfs, wl.phy, wl.sta) >=
+            (int)sizeof dir)
+        return;
+    for (unsigned i = 0; i < 5; i++)
+        if (read_small(dir, stac_file[i], text, sizeof text) > 0)
+            out[i] = strtoll(text, NULL, 0);
+}
+
 static void station_rows(int recheck)
 {
     char dir[PATH_MAX], name[64], text[2048], flags[128] = "", rx[48] = "", tx[48] = "";
@@ -417,9 +533,12 @@ static void station_rows(int recheck)
     }
     if (!strcmp(name, wl.sta) && !recheck)
         return;
-    if (strcmp(name, wl.sta))
+    int fresh = strcmp(name, wl.sta) != 0;
+    if (fresh)
         wl.assoc[0] = 0;
     strcpy(wl.sta, name);
+    if (fresh)
+        station_counters(wl.stac); /* a new station: its counters' baseline */
     if (read_small(dir, "flags", text, sizeof text) > 0)
         for (char *save, *f = strtok_r(text, "\n", &save); f; f = strtok_r(NULL, "\n", &save))
             if (strspn(f, "ABCDEFGHIJKLMNOPQRSTUVWXYZ_0123456789") == strlen(f) &&
@@ -499,7 +618,7 @@ static void driver_state(void)
     snprintf(path, sizeof path, "%s/ieee80211/%s/wl12xx/driver_state", wl.debugfs, wl.phy);
     if (read_text(path, text, sizeof text) <= 0)
         return;
-    int ps = -1;
+    int ps = -1, bt = -1;
     unsigned txq = 0;
     for (char *save, *l = strtok_r(text, "\n", &save); l; l = strtok_r(NULL, "\n", &save)) {
         char *v = strstr(l, " = ");
@@ -510,12 +629,16 @@ static void driver_state(void)
         else if (!strncmp(l, "tx_queue_count", 14))
             txq += (unsigned)strtoul(v + 3, NULL, 0);
         else if (!strncmp(l, "flags ", 6)) {
-            wl.bt_set += (unsigned)(strtoul(v + 3, NULL, 0) >> 11 & 1);
+            bt = (int)(strtoul(v + 3, NULL, 0) >> 11 & 1);
+            wl.bt_set += (unsigned)bt;
             wl.bt_n++;
         }
     }
     if (ps < 0)
         return;
+    wl.ps_now = ps;
+    wl.bt_now = bt;
+    wl.state_at = wl.last_ms; /* link_second's time of this read */
     wl.ps_set += (unsigned)ps;
     wl.ps_n++;
     wl.txq_sum += txq;
@@ -550,16 +673,22 @@ static void signal_sample(void)
 }
 
 /* The receiver's established connection in /proc/net/tcp (one walk of the
-   kernel's tables): its address pair stays in memory. 1 found. */
+   kernel's tables): its address pair stays in memory. 1 found. Only one on
+   the AP's own address (WAA_AP_IP, as listen.c binds it): another flow on the
+   receiver's port (a wired or loopback peer) is not the phone's (adv14 C1). */
 int receiver_find(void)
 {
     FILE *fp = proc_file("net/tcp");
     char line[256];
+    struct in_addr ap;
+    if (!inet_aton(setting("WAA_AP_IP", "192.168.53.1"), &ap))
+        ap.s_addr = 0;
     wl.lport = 0;
+    wl.misses = 0;
     while (fp && fgets(line, sizeof line, fp)) {
         unsigned la, lp, ra, rp, st;
         if (sscanf(line, " %*u: %8x:%4x %8x:%4x %2x", &la, &lp, &ra, &rp, &st) == 5 && lp == RECEIVER_PORT &&
-            st == 1) {
+            st == 1 && la == ap.s_addr) {
             wl.local = la; /* as printed: the address's bytes in memory order */
             wl.phone = ra;
             wl.lport = lp;
@@ -575,7 +704,45 @@ int receiver_find(void)
 /* Its receive queue (rcv_nxt - copied_seq, the rx_queue column of
    /proc/net/tcp) by one exact inet_diag request: TCPDIAG_GETSOCK with the
    legacy struct inet_diag_req that the 3.0 kernel takes (inet_diag and
-   tcp_diag are built in: modules.builtin), no cookie. -1: no answer (gone). */
+   tcp_diag are built in: modules.builtin), no cookie. -1: no answer (gone).
+   The same request asks for INET_DIAG_INFO (idiag_ext bit 1 << (2 - 1), the
+   3.0 inet_diag.h enum; inet_diag_get_exact passes idiag_ext to the fill,
+   which adds struct tcp_info from tcp_get_info, a copy of socket fields): the
+   reply path's RTT, RTO, unacknowledged and retransmitted segments of that
+   second, read by receiver_tcp; no attribute (another kernel) leaves it
+   invalid and the queue as before. */
+const struct tcp_now *receiver_tcp(void)
+{
+    return &tcp_last;
+}
+static void tcp_info_parse(const unsigned char *a, const unsigned char *end)
+{
+    tcp_last.valid = 0;
+    while (a + 4 <= end) { /* struct rtattr: len, type; 4-byte aligned */
+        uint16_t len, type;
+        memcpy(&len, a, 2);
+        memcpy(&type, a + 2, 2);
+        if (len < 4 || a + len > end)
+            return;
+        if (type == 2 && len >= 4 + 104) { /* INET_DIAG_INFO: struct tcp_info of 3.0, 104 bytes */
+            const unsigned char *t = a + 4;
+            uint32_t v[26];
+            memcpy(v, t, sizeof v);
+            tcp_last.retransmits = t[2];
+            tcp_last.rto_us = v[2];
+            tcp_last.unacked = v[6];
+            tcp_last.lost = v[8];
+            tcp_last.retrans = v[9];
+            tcp_last.rtt_us = v[17];
+            tcp_last.rttvar_us = v[18];
+            tcp_last.cwnd = v[20];
+            tcp_last.total_retrans = v[25];
+            tcp_last.valid = 1;
+            return;
+        }
+        a += (len + 3u) & ~3u;
+    }
+}
 long receiver_rxq(void)
 {
     struct {
@@ -602,6 +769,7 @@ long receiver_rxq(void)
     q.dport = htons((uint16_t)wl.rport);
     q.src[0] = wl.local;
     q.dst[0] = wl.phone;
+    q.ext = 1 << (2 - 1);            /* INET_DIAG_INFO */
     q.cookie[0] = q.cookie[1] = ~0u; /* INET_DIAG_NOCOOKIE */
     q.states = ~0u;
     struct sockaddr_nl kernel = {.nl_family = AF_NETLINK};
@@ -609,8 +777,9 @@ long receiver_rxq(void)
         return -1;
     union {
         struct nlmsghdr h;
-        unsigned char b[512];
+        unsigned char b[1024];
     } r;
+    tcp_last.valid = 0;
     /* The kernel answers inside sendto: the reply is queued already. Older
        replies (a lost earlier answer) are skipped by their sequence number. */
     for (int tries = 0; tries < 4; tries++) {
@@ -623,6 +792,7 @@ long receiver_rxq(void)
             return -1;
         uint32_t rq;
         memcpy(&rq, r.b + NLMSG_HDRLEN + 56, sizeof rq); /* inet_diag_msg.idiag_rqueue */
+        tcp_info_parse(r.b + NLMSG_HDRLEN + 72, r.b + r.h.nlmsg_len);
         return rq;
     }
     return -1;
@@ -631,20 +801,28 @@ long receiver_rxq(void)
 static void link_second(int64_t now)
 {
     long long rx = wlan_counter("rx_bytes");
-    if (rx >= 0 && wl.last_rx >= 0 && rx >= wl.last_rx && now > wl.last_ms &&
-        wl.n < LINK_SECONDS)
-        wl.kbps[wl.n++] = (unsigned)((rx - wl.last_rx) * 8 / (now - wl.last_ms));
+    long kbps = -1;
+    if (rx >= 0 && wl.last_rx >= 0 && rx >= wl.last_rx && now > wl.last_ms) {
+        kbps = (long)((rx - wl.last_rx) * 8 / (now - wl.last_ms));
+        if (wl.n < LINK_SECONDS)
+            wl.kbps[wl.n++] = (unsigned)kbps;
+    }
     wl.last_rx = rx;
     wl.last_ms = now;
     long q = receiver_rxq();
+    struct second *r = &ring[ring_head];
+    ring_head = (ring_head + 1) % RING;
+    if (ring_n < RING)
+        ring_n++;
     if (q >= 0) {
         unsigned rxq = (unsigned)q;
         wl.rxq_sum += rxq;
         wl.rxq_n++;
         if (rxq > wl.rxq_max)
             wl.rxq_max = rxq;
-    } else
-        wl.lport = 0; /* looked for again at the next minute row, not before */
+        wl.misses = 0;
+    } else if (wl.lport && ++wl.misses >= DIAG_MISSES)
+        wl.lport = 0; /* gone: looked for again at the next minute row, not before */
     /* driver_state takes the driver's mutex, which wl12xx's receive thread also
        needs: every 10 s, not every second; the station listing with it. */
     if (now >= wl.next_state) {
@@ -653,6 +831,90 @@ static void link_second(int64_t now)
         station_rows(0);
         signal_sample();
     }
+    *r = (struct second){now, kbps, q, tcp_last, wl.ps_now, wl.bt_now, wl.state_at};
+    if (q < 0)
+        r->tcp.valid = 0;
+}
+
+/* A field of three seconds, oldest first: "-" where the sample has no value. */
+static int triple(char *out, size_t cap, const char *name, const struct second *s[3], int field)
+{
+    int at = snprintf(out, cap, " %s=", name);
+    for (int i = 0; i < 3; i++) {
+        const struct second *x = s[i];
+        long long v = -1;
+        if (x && field == 0)
+            v = x->kbps;
+        else if (x && field == 1)
+            v = x->rxq;
+        else if (x && x->tcp.valid && field == 2)
+            v = x->tcp.rtt_us / 1000;
+        else if (x && x->tcp.valid && field == 3)
+            v = x->tcp.rto_us / 1000;
+        else if (x && x->tcp.valid && field == 4)
+            v = x->tcp.unacked;
+        else if (x && x->tcp.valid && field == 5)
+            v = x->tcp.retransmits;
+        at += v < 0 ? snprintf(out + at, cap - at, "%s-", i ? "/" : "")
+                    : snprintf(out + at, cap - at, "%s%lld", i ? "/" : "", v);
+    }
+    return at;
+}
+
+/* The daemon's own samples around a video gap that ended at at_ms (video.c's merge point): for the
+   second that holds at_ms and the two before it, kbit/s on wlan0, the receiver's receive queue, the
+   reply path's smoothed RTT and RTO (ms), its unacknowledged segments, the timeouts in progress
+   (tcpi_retransmits: unrecovered RTO retransmissions of the head segment) and the retransmissions in
+   each second (tcp_info's total_retrans step), led by the power-save and Bluetooth bits of the latest
+   driver_state read (every 10 s) and that read's time relative to the gap (st, s). "" when the gap is
+   older than the ring or no session ring exists. At most 150 bytes. */
+const char *video_gap_context(long long at_ms)
+{
+    static char out[160];
+    *out = 0;
+    unsigned k = 0;
+    const struct second *e = NULL;
+    while (k < ring_n && (e = &ring[(ring_head + RING - ring_n + k) % RING])->at < at_ms)
+        k++;
+    if (!ring_n || (k == 0 && e->at - at_ms >= 1000))
+        return out;
+    const struct second *s[4] = {NULL, NULL, NULL, NULL}; /* k-3 .. k */
+    for (int i = 0; i < 4; i++) {
+        long j = (long)k - 3 + i;
+        if (j >= 0 && j < (long)ring_n)
+            s[i] = &ring[(ring_head + RING - ring_n + (unsigned)j) % RING];
+    }
+    char buf[256];
+    int at = 0;
+    const struct second **three = s + 1, *last = s[3] ? s[3] : s[2] ? s[2] : s[1];
+    if (last && last->ps >= 0)
+        at += snprintf(buf + at, sizeof buf - at, " ps=%d bt=%d st=%lld", last->ps, last->bt,
+                       (long long)(last->state_at - at_ms) / 1000);
+    /* the most telling first: a cut at 150 bytes drops the queue fields, not the air or the timeouts */
+    at += triple(buf + at, sizeof buf - at, "kbps", three, 0);
+    at += triple(buf + at, sizeof buf - at, "tmo", three, 5);
+    at += snprintf(buf + at, sizeof buf - at, " rtx=");
+    for (int i = 1; i < 4; i++) {
+        int ok = s[i] && s[i - 1] && s[i]->tcp.valid && s[i - 1]->tcp.valid &&
+                 s[i]->tcp.total_retrans >= s[i - 1]->tcp.total_retrans;
+        at += ok ? snprintf(buf + at, sizeof buf - at, "%s%u", i > 1 ? "/" : "",
+                            s[i]->tcp.total_retrans - s[i - 1]->tcp.total_retrans)
+                 : snprintf(buf + at, sizeof buf - at, "%s-", i > 1 ? "/" : "");
+    }
+    at += triple(buf + at, sizeof buf - at, "rto", three, 3);
+    at += triple(buf + at, sizeof buf - at, "rtt", three, 2);
+    at += triple(buf + at, sizeof buf - at, "una", three, 4);
+    at += triple(buf + at, sizeof buf - at, "rxq", three, 1);
+    if (at > 150) { /* whole fields only */
+        buf[150] = 0;
+        char *cut = strrchr(buf, ' ');
+        if (cut)
+            *cut = 0;
+    }
+    size_t len = strlen(buf + 1);
+    memcpy(out, buf + 1, len < sizeof out ? len + 1 : sizeof out);
+    out[sizeof out - 1] = 0;
+    return out;
 }
 
 /* BCA's latest status per stock Bluetooth service: 1 hands-free, 2 music,
@@ -705,6 +967,17 @@ static void link_minute(void)
         at += bca_status[i] < 0 ? snprintf(row + at, sizeof row - at, "%s%u.-", i ? "," : " bca=", bca_ids[i])
                                 : snprintf(row + at, sizeof row - at, "%s%u.%ld", i ? "," : " bca=", bca_ids[i],
                                            bca_status[i]);
+    /* sta=<retried>/<failed>/<duplicates>/<rx dropped>/<filtered>: the station's counters in the minute */
+    long long stac[5];
+    station_counters(stac);
+    if (*wl.sta && at < (int)sizeof row - 64) {
+        at += snprintf(row + at, sizeof row - at, " sta=");
+        for (unsigned i = 0; i < 5; i++)
+            at += stac[i] >= 0 && wl.stac[i] >= 0 && stac[i] >= wl.stac[i]
+                      ? snprintf(row + at, sizeof row - at, "%s%lld", i ? "/" : "", stac[i] - wl.stac[i])
+                      : snprintf(row + at, sizeof row - at, "%s-", i ? "/" : "");
+    }
+    memcpy(wl.stac, stac, sizeof stac);
     struct rusage self;
     if (!getrusage(RUSAGE_SELF, &self)) {
         long long ms = (long long)(self.ru_utime.tv_sec + self.ru_stime.tv_sec) * 1000 +
@@ -729,6 +1002,8 @@ static void link_start(void)
     if (wl.diag)
         close(wl.diag - 1);
     memset(&wl, 0, sizeof wl);
+    ring_n = ring_head = 0;
+    wl.ps_now = wl.bt_now = -1;
     wl.on = 1;
     wl.last_ms = wpp_now_ms();
     wl.last_rx = wlan_counter("rx_bytes");
@@ -930,6 +1205,73 @@ void link_tick(int64_t *until)
         *until = wl.next;
 }
 
+/* Each CPU line's delta since the previous sample, one row: name=user,nice,system,idle,iowait,irq,
+   softirq,steal (a line whose counters went back is left out). */
+static void cpu_row(const char *transport, const struct snapshot *now, const struct snapshot *start)
+{
+    char row[384];
+    int at = snprintf(row, sizeof row, "cpu transport=%s elapsed_ms=%lld", transport,
+                      (long long)(now->time - start->time)), any = 0;
+    for (unsigned i = 0; i < now->cpus && i < start->cpus && at < (int)sizeof row - 100; i++) {
+        if (strcmp(now->cpu[i].name, start->cpu[i].name))
+            continue;
+        ticks t[8];
+        int valid = 1;
+        for (unsigned j = 0; j < 8; j++) {
+            valid &= now->cpu[i].ticks[j] >= start->cpu[i].ticks[j];
+            t[j] = now->cpu[i].ticks[j] - start->cpu[i].ticks[j];
+        }
+        if (valid) {
+            at += snprintf(row + at, sizeof row - at, " %s=%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu", now->cpu[i].name,
+                           t[0], t[1], t[2], t[3], t[4], t[5], t[6], t[7]);
+            any = 1;
+        }
+    }
+    if (any)
+        note_detail("%s", row);
+}
+
+/* The sampled tasks' CPU ticks since the previous sample, one row: n= tasks present in both samples,
+   then comm:utime/stime of those with any tick, the most first; a task without ticks is left out, and
+   +k counts any the row had no room for. */
+static void task_row(const char *transport, const struct snapshot *now, const struct snapshot *start)
+{
+    struct {
+        const char *comm;
+        ticks user, system;
+    } d[32];
+    unsigned n = 0, busy = 0;
+    for (unsigned i = 0; i < now->tasks; i++)
+        for (unsigned j = 0; j < start->tasks; j++) {
+            const struct task *t = &now->task[i], *old = &start->task[j];
+            if (t->pid == old->pid && t->born == old->born && !strcmp(t->comm, old->comm)) {
+                n++;
+                if (t->user != old->user || t->system != old->system) {
+                    d[busy].comm = t->comm;
+                    d[busy].user = t->user - old->user;
+                    d[busy++].system = t->system - old->system;
+                }
+                break;
+            }
+        }
+    if (!n)
+        return;
+    for (unsigned i = 1; i < busy; i++) /* the most ticks first */
+        for (unsigned j = i; j > 0 && d[j].user + d[j].system > d[j - 1].user + d[j - 1].system; j--) {
+            __typeof__(d[0]) x = d[j];
+            d[j] = d[j - 1];
+            d[j - 1] = x;
+        }
+    char row[384];
+    int at = snprintf(row, sizeof row, "task transport=%s n=%u ticks=", transport, n);
+    unsigned i;
+    for (i = 0; i < busy && at < (int)sizeof row - 64; i++)
+        at += snprintf(row + at, sizeof row - at, "%s%s:%llu/%llu", i ? "," : "", d[i].comm, d[i].user, d[i].system);
+    if (i < busy)
+        snprintf(row + at, sizeof row - at, ",+%u", busy - i);
+    note_detail("%s%s", row, busy ? "" : "-");
+}
+
 void resource_sample(const char *transport, enum sample_point point)
 {
     struct snapshot *start = !strcmp(transport, "wired") ? &wired : &wireless;
@@ -943,40 +1285,29 @@ void resource_sample(const char *transport, enum sample_point point)
             link_minute();
     }
     struct snapshot now = { .time = wpp_now_ms() };
-    host_sample(transport, point == SAMPLE_ACTIVE ? "active" : point == SAMPLE_END ? "end" : "minute", &now);
-    network_sample(transport);
-    irq_sample(transport);
-    task_sample(transport, &now);
+    const char *label = point == SAMPLE_ACTIVE ? "active" : point == SAMPLE_END ? "end" : "minute";
+    host_sample(transport, label, &now);
+    /* An end within 10 s of the previous sample (a minute just written, or a session of a few seconds:
+       reconnects come in bursts) writes no counter detail again, only memory with its high-water marks. */
+    int brief = point == SAMPLE_END && now.time - start->time < 10000;
+    if (!brief) {
+        network_sample(transport);
+        irq_sample(transport, &now, point == SAMPLE_ACTIVE ? NULL : start);
+    }
+    task_sample(&now);
+    if (point != SAMPLE_ACTIVE) {
+        memcpy(now.shown, start->shown, sizeof now.shown);
+        now.nshown = start->nshown;
+    }
+    memory_row(transport, point == SAMPLE_MINUTE ? NULL : label, &now);
     if (point == SAMPLE_ACTIVE) {
         *start = now;
         return;
     }
-    for (unsigned i = 0; i < now.cpus && i < start->cpus; i++) {
-        if (strcmp(now.cpu[i].name, start->cpu[i].name))
-            continue;
-        ticks t[8];
-        memcpy(t, now.cpu[i].ticks, sizeof t);
-        int valid = 1;
-        for (unsigned j = 0; j < 8; j++) {
-            if (t[j] < start->cpu[i].ticks[j])
-                valid = 0;
-            t[j] -= start->cpu[i].ticks[j];
-        }
-        if (valid)
-            note("cpu transport=%s cpu=%s "
-                 "delta=%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu elapsed_ms=%lld",
-                 transport, now.cpu[i].name, t[0], t[1], t[2], t[3], t[4], t[5], t[6], t[7],
-                 (long long)(now.time - start->time));
+    if (!brief) {
+        cpu_row(transport, &now, start);
+        task_row(transport, &now, start);
     }
-    for (unsigned i = 0; i < now.tasks; i++)
-        for (unsigned j = 0; j < start->tasks; j++) {
-            struct task *t = &now.task[i], *old = &start->task[j];
-            if (t->pid == old->pid && t->born == old->born && !strcmp(t->comm, old->comm)) {
-                note("task transport=%s comm=%s pid=%ld utime=%llu stime=%llu", transport, t->comm,
-                     t->pid, t->user - old->user, t->system - old->system);
-                break;
-            }
-        }
     *start = now;
 }
 
@@ -984,9 +1315,12 @@ void resource_sample(const char *transport, enum sample_point point)
    never a delta baseline for a session. */
 void resource_point(const char *label)
 {
-    struct snapshot once = { .time = wpp_now_ms() };
+    static struct snapshot once;
+    memset(&once, 0, sizeof once);
+    once.time = wpp_now_ms();
     host_sample("ap", label, &once);
-    task_sample("ap", &once);
+    task_sample(&once);
+    memory_row("ap", label, &once);
 }
 
 /* The executable's own digest prefix identifies the exact build installed. */

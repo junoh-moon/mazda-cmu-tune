@@ -496,6 +496,37 @@ class Storage(unittest.TestCase):
         self.assertEqual(text.count(" oem_keep "), 1, text[-400:])
         self.assertIn(" oem_keep why=first-failure kept=log_0001.tar.gz:32000 skipped=none", text)
 
+    def test_resources_row_counts_log_write_stalls_and_reads_the_temperature(self):
+        """A flash that stalls the minute sync: the next resources row says how many appends or syncs
+        took 50 ms or more and the longest (logw=n/ms), and the one after starts again from zero. The
+        SoC's thermal zone (millidegrees) gives temp_c; without the file the field is absent."""
+        thermal = self.root / "thermal_temp"
+        thermal.write_text("52375\n")
+        self.env["WAA_THERMAL"] = str(thermal)
+        self.run_fixture("stall", "70")
+        rows = [r.split(" ", 1)[1] for r in (self.root / "daemon.log").read_text().splitlines()
+                if " resources " in r]
+        self.assertRegex(rows[0], r"^resources transport=ap sample=first .* logw=1/70 temp_c=52$")
+        self.assertRegex(rows[1], r"^resources transport=ap sample=second .* logw=0/0 temp_c=52$")
+        thermal.unlink()
+        (self.root / "daemon.log").unlink()
+        self.run_fixture("stall", "49")
+        rows = [r for r in (self.root / "daemon.log").read_text().splitlines() if " resources " in r]
+        self.assertTrue(rows[0].endswith(" logw=0/49"), rows[0])
+
+    def test_detail_rows_yield_to_event_rows(self):
+        """When the credit runs short the per-minute detail rows go first: they stop while 2 KiB of
+        credit remain for event rows (a video gap, the stream row, the session's end), and the next
+        written row is preceded by the count of what was left out."""
+        self.run_fixture("priority")
+        rows = [r.split(" ", 1)[1] for r in (self.root / "daemon.log").read_text().splitlines()]
+        details = [r for r in rows if r.startswith("task ")]
+        self.assertTrue(30 <= len(details) < 60, len(details))
+        self.assertTrue(rows[len(details)].startswith(f"log_rate_limited dropped=0 bulk={60 - len(details)}"), rows)
+        self.assertTrue(rows[len(details) + 1].startswith("video_gap sid=1 at=999998500 "), rows)
+        self.assertTrue(rows[len(details) + 2].startswith("stream mode=stock "), rows)
+        self.assertEqual(rows[len(details) + 3:], ["finish reason=disconnected"])
+
     def test_oem_filter_keeps_d2_lines(self):
         # adv3 D2 (claude-b F2): the shapes of adv3/claude-b/work/filter/lines.log.
         keep = [
@@ -865,11 +896,100 @@ class Storage(unittest.TestCase):
         found once in /proc/net/tcp (a 3.0 kernel walks its whole established hash on
         every read of that file: 131072 buckets on the car). This host's kernel checks
         the request's layout and byte order against a real socket; the car's 3.0 has
-        inet_diag and tcp_diag built in (lib/modules/3.0.35/modules.builtin)."""
-        env = dict(self.env, WAA_PROC="/proc")
+        inet_diag and tcp_diag built in (lib/modules/3.0.35/modules.builtin). The same request
+        asks for INET_DIAG_INFO (struct tcp_info, the 3.0 layout of the toolchain's linux/tcp.h,
+        a prefix of every later kernel's): info=1 is its RTO of at least 200 ms and no
+        unacknowledged segment on the server side of this connection."""
+        env = dict(self.env, WAA_PROC="/proc", WAA_AP_IP="127.0.0.1")  # the loopback connection is "the AP's"
         r = subprocess.run([FIXTURE, "diag", "-"], cwd=self.root, env=env, capture_output=True, text=True,
                            timeout=30)
-        self.assertEqual((r.returncode, r.stdout), (0, "found=1 rxq=1234\n"), r)
+        self.assertEqual((r.returncode, r.stdout), (0, "found=1 rxq=1234 info=1\n"), r)
+
+    def context_rows(self, worst, mode="1"):
+        """The fixture's 70-second session (resources.c ring) and its video gap rows."""
+        proc = self.root / "proc"
+        (proc / "net").mkdir(parents=True)
+        (proc / "net/tcp").write_text(
+            "  sl  local_address rem_address   st tx_queue rx_queue\n"
+            "   1: 0135A8C0:14A8 6435A8C0:C350 01 00000000:00000000 00:00000000 00000000 0 0 8 1\n")
+        dbg = self.root / "debug"
+        (dbg / "ieee80211/phy0/wl12xx").mkdir(parents=True)
+        (dbg / "ieee80211/phy0/wl12xx/driver_state").write_text(
+            "tx_queue_count[0] = 2\nflags = 0x80a\nap_fw_ps_map = 0x8\n")
+        (proc / "mounts").write_text(f"none {dbg} debugfs rw 0 0\n")
+        (self.root / "wlan/statistics").mkdir(parents=True)
+        (self.root / "aac").mkdir(mode=0o700)
+        env = dict(self.env, FIXTURE_DIAG=mode)
+        r = subprocess.run([FIXTURE, "context", worst], cwd=self.root, env=env, timeout=60)
+        self.assertEqual(r.returncode, 0)
+        return [row for row in (self.root / "daemon.log").read_text().splitlines(keepends=True)
+                if " video_gap " in row]
+
+    def test_video_gap_context_from_the_per_second_ring(self):
+        """Each video gap row carries the daemon's own samples of the second that holds the gap and the
+        two before it (resources.c video_gap_context): wlan0 kbit/s, the receiver's queue, and from the
+        same per-second inet_diag answer the reply path's RTT, RTO, unacknowledged segments and
+        retransmissions per second; led by the latest power-save/Bluetooth read (every 10 s) and its
+        age. A gap older than the ring gets none."""
+        def second(k):  # what FIXTURE_DIAG and the fixture's rx counter give in session second k
+            sec = 1000000 + k
+            return dict(kbps=k * 100, rxq=sec % 1000 * 10, rtt=30 + sec % 3, rto=204 + sec % 2, una=sec % 4,
+                        tmo=sec % 2, total=sec // 3)
+        def ctx(k, state_k, at):
+            s = {i: second(i) for i in range(k - 3, k + 1) if i >= 1}
+            field = lambda name: "/".join(str(s[i][name]) if i in s else "-" for i in range(k - 2, k + 1))
+            rtx = "/".join(str(s[i]["total"] - s[i - 1]["total"]) if i - 1 in s and i in s else "-"
+                           for i in range(k - 2, k + 1))
+            return (f"ps=1 bt=1 st={int((state_k * 1000 - at) / 1000)} kbps={field('kbps')} tmo={field('tmo')} "
+                    f"rtx={rtx} rto={field('rto')} rtt={field('rtt')} una={field('una')} rxq={field('rxq')}")
+        gap = "/{}/48213/27/1176/25/1390/1/15000/33"
+        rows = self.context_rows(",".join((f"65500{gap.format(1734)}", f"2500{gap.format(900)}",
+                                           f"500{gap.format(500)}", f"-100000{gap.format(400)}")))
+        tails = [row.split(" quiet=15000", 1)[1] for row in rows]
+        self.assertEqual(tails, [
+            " " + ctx(66, 61, 65500) + "\n",  # the second 65..66 s holds it; driver_state read at 61 s
+            " " + ctx(3, 1, 2500) + "\n",
+            " " + ctx(1, 1, 500) + "\n",  # the first second: nothing before it
+            "\n",                        # older than the ring: no context
+        ])
+        self.assertIn(" ps=1 bt=1 st=-4 kbps=6400/6500/6600 tmo=0/1/0 rtx=0/1/0 rto=204/205/204 rtt=32/30/31 "
+                      "una=0/1/2 rxq=640/650/660\n", rows[0])
+        for row in rows:
+            self.assertLessEqual(len(row.split(" quiet=15000 ", 1)[-1]), 151, row)
+
+    def test_receiver_connection_is_the_aps_and_survives_a_brief_miss(self):
+        """The per-second queue lookup takes the established connection on the receiver's port at the AP's
+        own address (another flow on that port is not the phone's: adv14 C1), keeps it through two missing
+        answers, drops it after three and finds the new one at the next minute."""
+        proc = self.root / "proc"
+        (proc / "net").mkdir(parents=True)
+        (proc / "net/tcp").write_text(
+            "  sl  local_address rem_address   st tx_queue rx_queue\n"
+            "   0: 0500000A:14A8 0700000A:C000 01 00000000:00000000 00:00000000 00000000 0 0 7 1\n"
+            "   1: 0135A8C0:14A8 6435A8C0:C350 01 00000000:00000000 00:00000000 00000000 0 0 8 1\n")
+        (self.root / "wlan/statistics").mkdir(parents=True)
+        env = dict(self.env, FIXTURE_DIAG="1", FIXTURE_DIAG_PEER="6435A8C0")
+        r = subprocess.run([FIXTURE, "select", "-"], cwd=self.root, env=env, capture_output=True, text=True,
+                           timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout.split("\n"), [
+            "ok 10", "ok 20", "ok 30", "gone -", "gone -", "ok 60",  # two misses: still the same tuple
+            "gone -", "gone -", "gone -", "ok -", "ok -",            # three: dropped until the minute
+            "minute", "ok 120", ""])
+
+    def test_video_gap_context_fits_the_row_at_the_largest_values(self):
+        """The longest video_gap row a car session can write (ten-digit times, seven-digit sizes, RTO and
+        RTT at TCP's 120 s ceiling, a seven-digit queue) with its context stays within storage.c's
+        384-byte row, the context within 150 bytes, cut only between fields."""
+        rows = self.context_rows("65500/99999/9999999/999/99999/999/99999/1/9999999/99999", "max")
+        self.assertEqual(len(rows), 1)
+        context = rows[0].split(" quiet=9999999 ", 1)[1].rstrip("\n")
+        self.assertLessEqual(len(context), 150, context)
+        # cut between fields: the receive queue (last) goes first
+        self.assertRegex(context, r"^ps=1 bt=1 st=-4 kbps=99999/99999/99999 tmo=15/15/15 rtx=\d+/\d+/\d+ "
+                                  r"rto=120000/120000/120000 rtt=120000/120000/120000 una=9999/9999/9999$")
+        self.assertLess(len(rows[0]), 384)
+        self.assertTrue(rows[0].endswith("\n"))
 
     def test_one_segment_holds_ten_hours_at_the_limit(self):
         """The owner requires 10 h of the car's logs at all times. Just after a
@@ -881,8 +1001,11 @@ class Storage(unittest.TestCase):
                            r"BYTES_PER_SEC = (\d+) \};", source)
         reserve = re.search(r"const off_t reserve = (\d+);", source)
         self.assertTrue(consts and reserve, "storage.c constants not found")
+        debt = re.search(r"enum \{ KEY_DEBT = (\d+) \};", source)
+        self.assertTrue(debt, "storage.c KEY_DEBT not found")
         segment = int(consts[1]) * int(consts[2])
-        sealed = segment - int(reserve[1]) - int(consts[3])  # the least a rotation seals, less a burst
+        # the least a rotation seals, less a burst and the most the session rows may borrow
+        sealed = segment - int(reserve[1]) - int(consts[3]) - int(debt[1])
         hours = sealed / int(consts[4]) / 3600
         self.assertGreaterEqual(hours, 10, f"one segment holds {hours:.1f} h at the limit")
         self.assertEqual(self.SEG, segment, "the tests' segment size differs from storage.c")
@@ -1016,8 +1139,9 @@ class Storage(unittest.TestCase):
         for row in history.splitlines(keepends=True):
             costs[row.split()[1].decode()] += len(row)
         print("simulated 10h bytes by row", sorted(costs.items()), "total", len(history), flush=True)
-        # Saturation drops the ten-hour session's oldest segment, not new rows.
-        for _ in range(5):
+        # Saturation drops the ten-hour session's oldest segment, not new rows: about 670 KB a flood at
+        # the sustained rate, seven of them past the two 2 MiB segments after the session's 0.6 MB.
+        for _ in range(7):
             self.run_fixture("burst")
         self.assertIn(b"log_rate_limited", current.read_bytes())
         self.assertNotIn(b"first_session_row", closed.read_bytes() + current.read_bytes())
@@ -1025,6 +1149,109 @@ class Storage(unittest.TestCase):
         self.assertLessEqual(current.stat().st_size, self.SEG)
         self.assertLessEqual(current.stat().st_size + closed.stat().st_size, 2 * self.SEG)
         self.assertNotIn(b"log_capacity_reached", current.read_bytes())
+
+    # The car's log writer budget (storage.c BYTES_PER_SEC): what a minute may spend for ever.
+    BUDGET_PER_MINUTE = 56 * 60
+
+    def car_session(self, minutes):
+        """A car session with the car's row mix (cmu-20261123-f7c4, the v1.6.3 session, daemon.log lines
+        663-915): two CPUs, the car's seven matched interrupts with their names, ten sampled processes (six
+        with memory rows) and the counters' growth per minute as the car showed them; synthetic values."""
+        (self.root / "aac").mkdir(mode=0o700)
+        base = self.root / "car-proc"
+        dbg = self.root / "debug"
+        (dbg / "ieee80211/phy0/wl12xx").mkdir(parents=True)
+        (dbg / "ieee80211/phy0/wl12xx/driver_state").write_text(
+            "tx_queue_count[0] = 21\ntx_queue_count[1] = 0\nflags = 0x80a\nap_fw_ps_map = 0x8\n")
+        sta = dbg / "ieee80211/phy0/netdev:wlan0/stations/7a:11:22:33:44:55"
+        sta.mkdir(parents=True)
+        (sta / "flags").write_text("AUTH\nASSOC\nAUTHORIZED\nWME\n")
+        (sta / "last_signal").write_text("-83\n")
+        for name in ("tx_retry_count", "tx_retry_failed", "rx_duplicates", "rx_dropped", "tx_filtered"):
+            (sta / name).write_text("123456\n")
+        stats = self.root / "wlan/statistics"
+        stats.mkdir(parents=True)
+        for counter in ("rx_bytes", "rx_packets", "rx_dropped", "tx_bytes", "tx_packets", "tx_dropped"):
+            (stats / counter).write_text("12733\n")
+        irqs = ((35, "GIC  VPU_JPG_IRQ", 0), (44, "GIC  VPU_CODEC_IRQ", 3712), (55, "GIC  mmc0", 113503),
+                (56, "GIC  mmc1", 1437), (72, "GIC  usb_wakeup, fsl ehci pre interrupt, ehci_hcd:usb2", 0),
+                (75, "GIC  usb_wakeup, fsl-usb2-otg, fsl ehci pre interrupt, ehci_hcd:usb1, fsl-usb2-udc", 809),
+                (378, "GPIO  wl12xx", 7279), (29, "GIC  mxc_epit", 6000), (61, "GIC  imx-ipuv3", 3600))
+        tasks = ((3, "ksoftirqd/0", 0, 17), (9, "ksoftirqd/1", 0, 3), (3308, "wl12xx_wq", 0, 0),
+                 (3309, "irq/378-wl12xx", 0, 306), (3733, "aap_service", 277, 182), (3734, "L_jciAAPA", 69, 119),
+                 (5380, "hostapd", 0, 1), (5512, "udhcpd", 0, 0), (6366, "test_storage", 0, 2),
+                 ("daemon", "waa-daemon", 1, 9), (1200, "sm", 1, 1), (1911, "bds", 3, 4))
+        rss = {3733: 7496, 3734: 9460, 5380: 1652, 5512: 664, 6366: 916, "daemon": 1100}
+        for m in range(minutes + 2):
+            proc = base / str(m)
+            (proc / "net").mkdir(parents=True)
+            (proc / "loadavg").write_text(f"{7 + m % 3}.66 4.86 2.02 3/180 {7000 + m}\n")
+            (proc / "meminfo").write_text("MemFree: 120000 kB\nBuffers: 2000 kB\nCached: 300180 kB\n")
+            (proc / "net/snmp").write_text(f"Tcp: InSegs OutSegs RetransSegs\nTcp: {9236 + 19785 * m} "
+                                           f"{9240 + 15800 * m} {11 * m}\n")
+            (proc / "net/netstat").write_text(
+                "TcpExt: PruneCalled DelayedACKs TCPTimeouts TCPFastRetrans TCPOFOQueue TCPBacklogDrop\n"
+                f"TcpExt: 0 {256 * m} {2 * m} {9 * m} {3 * m} 0\n")
+            (proc / "net/tcp").write_text(
+                "  sl  local_address rem_address   st tx_queue rx_queue\n"
+                "   1: 0135A8C0:14A8 6435A8C0:C350 01 00000000:00000000 00:00000000 00000000 0 0 8 1\n")
+            (proc / "mounts").write_text(f"none {dbg} debugfs rw 0 0\n")
+            (proc / "stat").write_text("".join(
+                f"{cpu} {base_user + 1800 * m} {60 * m} {3500 * m} {idle + 6000 * m} {150 * m} 0 {70 * m} 0\n"
+                for cpu, base_user, idle in (("cpu", 1000, 12345), ("cpu0", 600, 4000), ("cpu1", 400, 8345))))
+            (proc / "interrupts").write_text("           CPU0       CPU1       \n" + "".join(
+                f"{n:3}: {start + step * m:10} {0:10}       {name}\n" for n, name, step in irqs
+                for start in (1013,)))
+            for pid, comm, user, system in tasks:
+                task = proc / str(pid)
+                task.mkdir()
+                fields = ["S"] + ["0"] * 19
+                fields[11:13] = [str(user * m), str(system * m)]
+                fields[19] = "499"
+                (task / "stat").write_text(f"{pid} ({comm}) {' '.join(fields)}\n")
+                argv = b"/jci/sm/sm_svclauncher\0-l\0jciAAPA\0/jci/aapa/blmjciaapa.so\0" if pid == 3734 else b"x\0"
+                (task / "cmdline").write_bytes(argv)
+                # aap_service grew 7.5 MB to 30.6 MB in the car's session; jciAAPA a little, now and then
+                grow = {3733: 2304 * m, 3734: 68 * (m // 3)}.get(pid, 0)
+                if pid in rss:
+                    (task / "status").write_text(f"VmRSS: {rss[pid] + grow} kB\nVmHWM: {rss[pid] + grow + 512} kB\n")
+        # FIXTURE_DIAG: the receiver's queue and TCP_INFO every second, as the car's kernel answers them
+        (self.root / "thermal_temp").write_text("61250\n")
+        self.env.update(FIXTURE_PROC=str(base), WAA_DEBUGFS=str(dbg), FIXTURE_DIAG="1",
+                        WAA_THERMAL=str(self.root / "thermal_temp"))
+        r = subprocess.run([FIXTURE, "car", str(minutes)], cwd=self.root, env=self.env, timeout=300)
+        self.assertEqual(r.returncode, 0)
+        log = (self.root / "daemon.log").read_bytes()
+        return log, log[log.rfind(b"\n", 0, log.index(b" first_session_row\n")) + 1:].splitlines(keepends=True)
+
+    def test_car_session_fits_the_writer_budget(self):
+        """The car's v1.6.3 session wrote 3.0-4.7 KB a wall minute before this build's rows; the writer
+        allows 3,360 B a minute (and a 6 KiB burst). A 30-minute car session with every row of this build
+        and three long video gaps every minute must lose no row; its ordinary minute (no gap, no
+        Bluetooth change) stays within 70 % of the budget, so the gap rows and a session end still fit."""
+        log, rows = self.car_session(30)
+        per_minute = collections.defaultdict(collections.Counter)
+        start = int(rows[0].split()[0])
+        for row in rows:
+            kind = row.split()[1].decode()
+            minute = (int(row.split()[0]) - start + 59999) // 60000
+            per_minute[minute][kind] += len(row)
+        ordinary = collections.Counter()
+        events = ("video_gap", "video_out_gaps", "bca", "oem_keep")
+        for minute in range(3, 30):
+            for kind, size in per_minute[minute].items():
+                if kind not in events:
+                    ordinary[kind] += size
+        for kind in ordinary:
+            ordinary[kind] //= 27
+        gap_minute = sum(size for kind, size in per_minute[5].items() if kind != "oem_keep")
+        print(f"car minute (ordinary) by row: {sorted(ordinary.items())} total {sum(ordinary.values())}; with three "
+              f"gaps {gap_minute}; budget {self.BUDGET_PER_MINUTE}", flush=True)
+        self.assertEqual(log.count(b" log_rate_limited "), 0, "rows were dropped")
+        self.assertTrue(rows[-1].endswith(b" last_session_row\n"))
+        self.assertEqual(sum(row.count(b" video_gap ") for row in rows), 90)
+        self.assertLessEqual(sum(ordinary.values()), self.BUDGET_PER_MINUTE * 70 // 100)
+        self.assertLessEqual(gap_minute, self.BUDGET_PER_MINUTE)
 
 
 if __name__ == "__main__":

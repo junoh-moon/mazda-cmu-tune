@@ -41,18 +41,32 @@ int read_text(const char *path, char *buf, size_t cap)
 /* Two segments bound the log on flash. At capacity the oldest goes, so the
    newest rows always stay; a verified export may release it earlier. */
 /* 56 B/s (48 before the wireless link rows, about 280 B a minute). One
-   segment alone, what is left just after a rotation, holds 10.4 h at the
+   segment alone, what is left just after a rotation, holds 10.3 h at the
    limit (the owner requires 10 h at all times; 1.25 MiB held 6.5 h); both
-   20.8 h, a car session's ~2.7 KB a minute 12.9 h to 25.9 h. */
+   20.8 h, a car session's ~1.3 KB a minute 26 h to 53 h (the 2.7 KB of the
+   rows before 2026-11-23: 12.9 h to 25.9 h). */
 enum { LOG_SEGMENT = 2048 * 1024, BURST_BYTES = 6144, BYTES_PER_SEC = 56 };
+/* The credit the bulk rows (note_detail: the per-minute cpu, task, memory,
+   irq, wlan and tcp detail) leave to event rows: when the budget runs short
+   the detail goes first, never a gap, stream, session or error row first. */
+enum { EVENT_RESERVE = 2048 };
+/* The rows of a session's boundaries and its errors (key_row) may borrow up
+   to KEY_DEBT bytes beyond the credit, repaid at the sustained rate before
+   any other row is written again: four reconnects in a minute carry about
+   12 KB of event rows against 9.5 KB of credit (test_daemon reconnects),
+   and the one row every reader waits for (finish) came last. The long-run
+   rate stays 56 B/s; flash takes at most 8 KiB more once. */
+enum { KEY_DEBT = 8192 };
 
 /* Millibytes preserve fractional credit on closely spaced events. Keep
    decisions in the snapshot even during a diagnostic flood. Recovery emits
    only a few bounded lines from its forked copy. No idle timer or flash I/O. */
-static int admit_row(size_t bytes)
+static int64_t credit = BURST_BYTES * 1000;
+static unsigned dropped, dropped_bulk; /* rows not written since the last written row */
+/* floor: the credit (bytes) that must remain after the row; negative: debt */
+static int spend(size_t bytes, int64_t floor)
 {
-    static int64_t last = -1, credit = BURST_BYTES * 1000;
-    static int limited;
+    static int64_t last = -1;
     int64_t now = wpp_now_ms();
     if (last >= 0) {
         credit += (now - last) * BYTES_PER_SEC;
@@ -60,11 +74,29 @@ static int admit_row(size_t bytes)
             credit = BURST_BYTES * 1000;
     }
     last = now;
-    if (credit >= (int64_t)(bytes + 80) * 1000) {
-        credit -= bytes * 1000;
+    if (credit - (int64_t)bytes * 1000 < floor * 1000)
+        return 0;
+    credit -= bytes * 1000;
+    return 1;
+}
+enum { ROW_EVENT, ROW_RECEIPT, ROW_BULK, ROW_KEY };
+static int64_t row_floor(int kind)
+{
+    return kind == ROW_BULK ? 80 + EVENT_RESERVE : kind == ROW_KEY ? -KEY_DEBT : 80;
+}
+static int admit_row(size_t bytes, int kind)
+{
+    static int limited;
+    int bulk = kind == ROW_BULK;
+    if (spend(bytes, row_floor(kind))) {
         limited = 0;
         return 1;
     }
+    if (bulk) {
+        dropped_bulk++;
+        return 0;
+    }
+    dropped++;
     if (!limited && credit >= 80000) {
         credit -= 80000;
         limited = 1;
@@ -72,7 +104,44 @@ static int admit_row(size_t bytes)
     }
     return 0;
 }
+/* Write stalls: the appends and the minute fsync that took 50 ms or more, and the longest, since the
+   last resources row (log_write_stats). The clock is the daemon's monotonic ms. */
+static unsigned log_stalls;
+static long long log_max_ms;
+static void log_timed(int64_t since)
+{
+    long long ms = (long long)(wpp_now_ms() - since);
+    log_stalls += ms >= 50;
+    if (ms > log_max_ms)
+        log_max_ms = ms;
+}
+void log_write_stats(unsigned *stalls, long long *max_ms)
+{
+    *stalls = log_stalls;
+    *max_ms = log_max_ms;
+    log_stalls = 0;
+    log_max_ms = 0;
+}
+/* The minute sync of daemon.log (main.c): 0, or -1 with errno. */
+int log_sync(void)
+{
+    int64_t since = wpp_now_ms();
+    int log = open("daemon.log", O_WRONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
+    int rc = log < 0 || fsync(log) ? -1 : 0, err = errno;
+    if (log >= 0)
+        close(log);
+    log_timed(since);
+    errno = err;
+    return rc;
+}
+static void append_log_untimed(const char *line);
 static void append_log(const char *line)
+{
+    int64_t since = wpp_now_ms();
+    append_log_untimed(line);
+    log_timed(since);
+}
+static void append_log_untimed(const char *line)
 {
     struct stat st;
     int dir = open(".", O_DIRECTORY | O_RDONLY | O_CLOEXEC);
@@ -128,14 +197,57 @@ done:
     close(dir);
 }
 
-static void vnote(int receipt, const char *fmt, va_list ap)
+/* A session's path from dial to end, its outcome or an error: the rows the logs are read for (the
+   readers wait for them: car/touch.sh, the trial notes, test_daemon.py). Kinds ending in '=' match as a
+   prefix (shim=active, wpp=START_SENT, first_frame_ms=...), and the session's own measurement rows
+   (resources, link, video, radio). The chatty rows (bca, lapse, listen retries, the keeper's) stay
+   ordinary events. */
+static int key_row(const char *message)
+{
+    static const char *const kinds[] = {"finish", "shim_ended", "shim-retired", "shim-restarted", "shim=",
+                                        "rfcomm", "hold_write_ms=", "first_frame_ms=", "offer_after_hold_ms=",
+                                        "arm_pending", "wpp=", "credential_request", "credential_written",
+                                        "tcp_accepted", "activation_fallback", "projection_activated",
+                                        "stream", "stream-repair", "vwin", "video_session", "video_gap",
+                                        "tcp_tune", "exit", "startup", "rfcomm_down", "offers_suspended",
+                                        "offers_stopped", "memory_block", "ap", "ap_cmd", "ap_down",
+                                        "ap_worker_exit", "ap_ready", "ap_start", "resources", "link", "video",
+                                        "video_out_gaps", "radio", "radio_assoc", "radio_ap", "radio_phy",
+                                        "radio_coex", "chsw_probe"};
+    char kind[40];
+    size_t len = strcspn(message, " \n");
+    if (len >= sizeof kind)
+        return 0;
+    memcpy(kind, message, len);
+    kind[len] = 0;
+    for (unsigned i = 0; i < sizeof kinds / sizeof *kinds; i++) {
+        size_t k = strlen(kinds[i]);
+        if (kinds[i][k - 1] == '=' ? !strncmp(kind, kinds[i], k) : !strcmp(kind, kinds[i]))
+            return 1;
+    }
+    return strstr(kind, "fail") || strstr(kind, "timeout") || strstr(kind, "unknown") ||
+           strstr(kind, "unavailable") || strstr(kind, "invalid") || strstr(kind, "incident");
+}
+static void vnote(int kind, const char *fmt, va_list ap)
 {
     char line[384];
     int n = snprintf(line, sizeof line, "%lld ", (long long)wpp_now_ms());
     vsnprintf(line + n, sizeof line - (size_t)n - 1, fmt, ap);
     strcat(line, "\n");
     remember_decision(line, line + n);
-    int admit = receipt ? 1 : admit_row(strlen(line));
+    if (kind == ROW_EVENT && key_row(line + n))
+        kind = ROW_KEY;
+    int admit = kind == ROW_RECEIPT ? 1 : admit_row(strlen(line), kind);
+    /* The rows dropped since the last written one, counted before the next written row (bulk: the
+       detail rows the event reserve kept out, which leave no marker of their own). */
+    if (admit > 0 && (dropped || dropped_bulk)) {
+        char count[96];
+        snprintf(count, sizeof count, "%.*slog_rate_limited dropped=%u bulk=%u\n", n, line, dropped, dropped_bulk);
+        /* charged with the row it precedes: never kept back, at most one per written row */
+        credit -= kind == ROW_RECEIPT ? 0 : (int64_t)strlen(count) * 1000;
+        append_log(count);
+        dropped = dropped_bulk = 0;
+    }
     if (admit < 0)
         snprintf(line + n, sizeof line - n, "log_rate_limited detail=volatile.snap\n");
     if (admit)
@@ -146,7 +258,16 @@ void note(const char *fmt, ...)
 {
     va_list ap;
     va_start(ap, fmt);
-    vnote(0, fmt, ap);
+    vnote(ROW_EVENT, fmt, ap);
+    va_end(ap);
+}
+
+/* A per-minute detail row: written only while the event reserve stays free. */
+void note_detail(const char *fmt, ...)
+{
+    va_list ap;
+    va_start(ap, fmt);
+    vnote(ROW_BULK, fmt, ap);
     va_end(ap);
 }
 
@@ -157,7 +278,7 @@ void note_receipt(const char *fmt, ...)
 {
     va_list ap;
     va_start(ap, fmt);
-    vnote(1, fmt, ap);
+    vnote(ROW_RECEIPT, fmt, ap);
     va_end(ap);
 }
 

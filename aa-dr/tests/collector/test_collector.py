@@ -406,7 +406,25 @@ class TraceArchiveTests(unittest.TestCase):
                 loop.wait(5)
             except subprocess.TimeoutExpired:
                 loop.kill()
+        # A plain start_collector.sh launch detaches its own archive loop (and the collector):
+        # wait until no process of this fixture is left, or a late loop recreates
+        # fixture/tmp while the directory is removed ("Directory not empty: 'fixture'").
+        self.assertTrue(self.wait(lambda: not self.fixture_processes(), 5), self.fixture_processes())
         self.tmp.cleanup()
+
+    def fixture_processes(self):
+        mine = (str(self.script).encode(), str(self.base / 'mx5dr-collector').encode())
+        found = []
+        for entry in Path('/proc').iterdir():
+            if not entry.name.isdigit():
+                continue
+            try:
+                cmdline = (entry / 'cmdline').read_bytes()
+            except OSError:
+                continue
+            if any(m in cmdline for m in mine):
+                found.append(int(entry.name))
+        return found
 
     def start(self, budget=None):
         env = dict(os.environ, MX5DR_FIXTURE_ROOT=str(self.fixture), MX5DR_FIXTURE_ARCHIVE_PERIOD='0.05')

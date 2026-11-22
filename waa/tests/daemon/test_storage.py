@@ -878,11 +878,79 @@ class Storage(unittest.TestCase):
         found once in /proc/net/tcp (a 3.0 kernel walks its whole established hash on
         every read of that file: 131072 buckets on the car). This host's kernel checks
         the request's layout and byte order against a real socket; the car's 3.0 has
-        inet_diag and tcp_diag built in (lib/modules/3.0.35/modules.builtin)."""
+        inet_diag and tcp_diag built in (lib/modules/3.0.35/modules.builtin). The same request
+        asks for INET_DIAG_INFO (struct tcp_info, the 3.0 layout of the toolchain's linux/tcp.h,
+        a prefix of every later kernel's): info=1 is its RTO of at least 200 ms and no
+        unacknowledged segment on the server side of this connection."""
         env = dict(self.env, WAA_PROC="/proc")
         r = subprocess.run([FIXTURE, "diag", "-"], cwd=self.root, env=env, capture_output=True, text=True,
                            timeout=30)
-        self.assertEqual((r.returncode, r.stdout), (0, "found=1 rxq=1234\n"), r)
+        self.assertEqual((r.returncode, r.stdout), (0, "found=1 rxq=1234 info=1\n"), r)
+
+    def context_rows(self, worst, mode="1"):
+        """The fixture's 70-second session (resources.c ring) and its video gap rows."""
+        proc = self.root / "proc"
+        (proc / "net").mkdir(parents=True)
+        (proc / "net/tcp").write_text(
+            "  sl  local_address rem_address   st tx_queue rx_queue\n"
+            "   1: 0135A8C0:14A8 6435A8C0:C350 01 00000000:00000000 00:00000000 00000000 0 0 8 1\n")
+        dbg = self.root / "debug"
+        (dbg / "ieee80211/phy0/wl12xx").mkdir(parents=True)
+        (dbg / "ieee80211/phy0/wl12xx/driver_state").write_text(
+            "tx_queue_count[0] = 2\nflags = 0x80a\nap_fw_ps_map = 0x8\n")
+        (proc / "mounts").write_text(f"none {dbg} debugfs rw 0 0\n")
+        (self.root / "wlan/statistics").mkdir(parents=True)
+        (self.root / "aac").mkdir(mode=0o700)
+        env = dict(self.env, FIXTURE_DIAG=mode)
+        r = subprocess.run([FIXTURE, "context", worst], cwd=self.root, env=env, timeout=60)
+        self.assertEqual(r.returncode, 0)
+        return [row for row in (self.root / "daemon.log").read_text().splitlines(keepends=True)
+                if " video_gap " in row]
+
+    def test_video_gap_context_from_the_per_second_ring(self):
+        """Each video gap row carries the daemon's own samples of the second that holds the gap and the
+        two before it (resources.c video_gap_context): wlan0 kbit/s, the receiver's queue, and from the
+        same per-second inet_diag answer the reply path's RTT, RTO, unacknowledged segments and
+        retransmissions per second; led by the latest power-save/Bluetooth read (every 10 s) and its
+        age. A gap older than the ring gets none."""
+        def second(k):  # what FIXTURE_DIAG and the fixture's rx counter give in session second k
+            sec = 1000000 + k
+            return dict(kbps=k * 100, rxq=sec % 1000 * 10, rtt=30 + sec % 3, rto=204 + sec % 2, una=sec % 4,
+                        total=sec // 3)
+        def ctx(k, state_k, at):
+            s = {i: second(i) for i in range(k - 3, k + 1) if i >= 1}
+            field = lambda name: "/".join(str(s[i][name]) if i in s else "-" for i in range(k - 2, k + 1))
+            rtx = "/".join(str(s[i]["total"] - s[i - 1]["total"]) if i - 1 in s and i in s else "-"
+                           for i in range(k - 2, k + 1))
+            return (f"ps=1 bt=1 st={int((state_k * 1000 - at) / 1000)} kbps={field('kbps')} rxq={field('rxq')} "
+                    f"rtt={field('rtt')} rto={field('rto')} una={field('una')} rtx={rtx}")
+        gap = "/{}/48213/27/1176/25/1390/1/15000/33"
+        rows = self.context_rows(",".join((f"65500{gap.format(1734)}", f"2500{gap.format(900)}",
+                                           f"500{gap.format(500)}", f"-100000{gap.format(400)}")))
+        tails = [row.split(" quiet=15000", 1)[1] for row in rows]
+        self.assertEqual(tails, [
+            " " + ctx(66, 61, 65500) + "\n",  # the second 65..66 s holds it; driver_state read at 61 s
+            " " + ctx(3, 1, 2500) + "\n",
+            " " + ctx(1, 1, 500) + "\n",  # the first second: nothing before it
+            "\n",                        # older than the ring: no context
+        ])
+        self.assertIn(" ps=1 bt=1 st=-4 kbps=6400/6500/6600 rxq=640/650/660 rtt=32/30/31 rto=204/205/204 "
+                      "una=0/1/2 rtx=0/1/0\n", rows[0])
+        for row in rows:
+            self.assertLessEqual(len(row.split(" quiet=15000 ", 1)[-1]), 151, row)
+
+    def test_video_gap_context_fits_the_row_at_the_largest_values(self):
+        """The longest video_gap row a car session can write (ten-digit times, seven-digit sizes, RTO and
+        RTT at TCP's 120 s ceiling, a seven-digit queue) with its context stays within storage.c's
+        384-byte row, the context within 150 bytes, cut only between fields."""
+        rows = self.context_rows("65500/99999/9999999/999/99999/999/99999/1/9999999/99999", "max")
+        self.assertEqual(len(rows), 1)
+        context = rows[0].split(" quiet=9999999 ", 1)[1].rstrip("\n")
+        self.assertLessEqual(len(context), 150, context)
+        self.assertRegex(context, r"^ps=1 bt=1 st=-4 kbps=99999/99999/99999 rxq=9999999/9999999/9999999 "
+                                  r"rtt=120000/120000/120000 rto=120000/120000/120000 una=9999/9999/9999$")
+        self.assertLess(len(rows[0]), 384)
+        self.assertTrue(rows[0].endswith("\n"))
 
     def test_one_segment_holds_ten_hours_at_the_limit(self):
         """The owner requires 10 h of the car's logs at all times. Just after a
@@ -1103,7 +1171,8 @@ class Storage(unittest.TestCase):
                 grow = {3733: 2304 * m, 3734: 68 * (m // 3)}.get(pid, 0)
                 if pid in rss:
                     (task / "status").write_text(f"VmRSS: {rss[pid] + grow} kB\nVmHWM: {rss[pid] + grow + 512} kB\n")
-        self.env.update(FIXTURE_PROC=str(base), WAA_DEBUGFS=str(dbg))
+        # FIXTURE_DIAG: the receiver's queue and TCP_INFO every second, as the car's kernel answers them
+        self.env.update(FIXTURE_PROC=str(base), WAA_DEBUGFS=str(dbg), FIXTURE_DIAG="1")
         r = subprocess.run([FIXTURE, "car", str(minutes)], cwd=self.root, env=self.env, timeout=300)
         self.assertEqual(r.returncode, 0)
         log = (self.root / "daemon.log").read_bytes()

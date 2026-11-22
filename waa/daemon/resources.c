@@ -415,9 +415,24 @@ static struct {
     char debugfs[256], phy[32], sta[64]; /* sta: the station's directory name, memory only */
     char assoc[320];                      /* the last radio_assoc row */
     int64_t next_state;                   /* the next driver_state read (every 10 s) */
+    int ps_now, bt_now;                   /* that read's power-save and Bluetooth bits (-1 none yet) */
+    int64_t state_at;                     /* its time */
     int sig_min, sig_max, sig_sum;        /* last_signal at those reads, dBm; sig_n samples */
     unsigned sig_n;
 } wl;
+/* The per-second samples of the latest RING seconds, for the context of a video gap (video_gap_context):
+   what link_second already has, kept instead of dropped. A gap row is written at the minute sample,
+   3 to 63 s after the gap: the ring reaches back 72 s. */
+enum { RING = 72 };
+static struct second {
+    int64_t at;         /* the sample's time: it covers the second before it */
+    long kbps, rxq;     /* -1 none */
+    struct tcp_now tcp; /* the receiver connection's TCP_INFO in the same inet_diag answer */
+    int ps, bt;         /* the latest driver_state read at that time (-1 none) */
+    int64_t state_at;
+} ring[RING];
+static unsigned ring_n, ring_head;
+static struct tcp_now tcp_last;
 static pid_t probe;
 static int probe_fd = -1;
 static unsigned probe_off;
@@ -566,7 +581,7 @@ static void driver_state(void)
     snprintf(path, sizeof path, "%s/ieee80211/%s/wl12xx/driver_state", wl.debugfs, wl.phy);
     if (read_text(path, text, sizeof text) <= 0)
         return;
-    int ps = -1;
+    int ps = -1, bt = -1;
     unsigned txq = 0;
     for (char *save, *l = strtok_r(text, "\n", &save); l; l = strtok_r(NULL, "\n", &save)) {
         char *v = strstr(l, " = ");
@@ -577,12 +592,16 @@ static void driver_state(void)
         else if (!strncmp(l, "tx_queue_count", 14))
             txq += (unsigned)strtoul(v + 3, NULL, 0);
         else if (!strncmp(l, "flags ", 6)) {
-            wl.bt_set += (unsigned)(strtoul(v + 3, NULL, 0) >> 11 & 1);
+            bt = (int)(strtoul(v + 3, NULL, 0) >> 11 & 1);
+            wl.bt_set += (unsigned)bt;
             wl.bt_n++;
         }
     }
     if (ps < 0)
         return;
+    wl.ps_now = ps;
+    wl.bt_now = bt;
+    wl.state_at = wl.last_ms; /* link_second's time of this read */
     wl.ps_set += (unsigned)ps;
     wl.ps_n++;
     wl.txq_sum += txq;
@@ -642,7 +661,45 @@ int receiver_find(void)
 /* Its receive queue (rcv_nxt - copied_seq, the rx_queue column of
    /proc/net/tcp) by one exact inet_diag request: TCPDIAG_GETSOCK with the
    legacy struct inet_diag_req that the 3.0 kernel takes (inet_diag and
-   tcp_diag are built in: modules.builtin), no cookie. -1: no answer (gone). */
+   tcp_diag are built in: modules.builtin), no cookie. -1: no answer (gone).
+   The same request asks for INET_DIAG_INFO (idiag_ext bit 1 << (2 - 1), the
+   3.0 inet_diag.h enum; inet_diag_get_exact passes idiag_ext to the fill,
+   which adds struct tcp_info from tcp_get_info, a copy of socket fields): the
+   reply path's RTT, RTO, unacknowledged and retransmitted segments of that
+   second, read by receiver_tcp; no attribute (another kernel) leaves it
+   invalid and the queue as before. */
+const struct tcp_now *receiver_tcp(void)
+{
+    return &tcp_last;
+}
+static void tcp_info_parse(const unsigned char *a, const unsigned char *end)
+{
+    tcp_last.valid = 0;
+    while (a + 4 <= end) { /* struct rtattr: len, type; 4-byte aligned */
+        uint16_t len, type;
+        memcpy(&len, a, 2);
+        memcpy(&type, a + 2, 2);
+        if (len < 4 || a + len > end)
+            return;
+        if (type == 2 && len >= 4 + 104) { /* INET_DIAG_INFO: struct tcp_info of 3.0, 104 bytes */
+            const unsigned char *t = a + 4;
+            uint32_t v[26];
+            memcpy(v, t, sizeof v);
+            tcp_last.retransmits = t[2];
+            tcp_last.rto_us = v[2];
+            tcp_last.unacked = v[6];
+            tcp_last.lost = v[8];
+            tcp_last.retrans = v[9];
+            tcp_last.rtt_us = v[17];
+            tcp_last.rttvar_us = v[18];
+            tcp_last.cwnd = v[20];
+            tcp_last.total_retrans = v[25];
+            tcp_last.valid = 1;
+            return;
+        }
+        a += (len + 3u) & ~3u;
+    }
+}
 long receiver_rxq(void)
 {
     struct {
@@ -669,6 +726,7 @@ long receiver_rxq(void)
     q.dport = htons((uint16_t)wl.rport);
     q.src[0] = wl.local;
     q.dst[0] = wl.phone;
+    q.ext = 1 << (2 - 1);            /* INET_DIAG_INFO */
     q.cookie[0] = q.cookie[1] = ~0u; /* INET_DIAG_NOCOOKIE */
     q.states = ~0u;
     struct sockaddr_nl kernel = {.nl_family = AF_NETLINK};
@@ -676,8 +734,9 @@ long receiver_rxq(void)
         return -1;
     union {
         struct nlmsghdr h;
-        unsigned char b[512];
+        unsigned char b[1024];
     } r;
+    tcp_last.valid = 0;
     /* The kernel answers inside sendto: the reply is queued already. Older
        replies (a lost earlier answer) are skipped by their sequence number. */
     for (int tries = 0; tries < 4; tries++) {
@@ -690,6 +749,7 @@ long receiver_rxq(void)
             return -1;
         uint32_t rq;
         memcpy(&rq, r.b + NLMSG_HDRLEN + 56, sizeof rq); /* inet_diag_msg.idiag_rqueue */
+        tcp_info_parse(r.b + NLMSG_HDRLEN + 72, r.b + r.h.nlmsg_len);
         return rq;
     }
     return -1;
@@ -698,12 +758,19 @@ long receiver_rxq(void)
 static void link_second(int64_t now)
 {
     long long rx = wlan_counter("rx_bytes");
-    if (rx >= 0 && wl.last_rx >= 0 && rx >= wl.last_rx && now > wl.last_ms &&
-        wl.n < LINK_SECONDS)
-        wl.kbps[wl.n++] = (unsigned)((rx - wl.last_rx) * 8 / (now - wl.last_ms));
+    long kbps = -1;
+    if (rx >= 0 && wl.last_rx >= 0 && rx >= wl.last_rx && now > wl.last_ms) {
+        kbps = (long)((rx - wl.last_rx) * 8 / (now - wl.last_ms));
+        if (wl.n < LINK_SECONDS)
+            wl.kbps[wl.n++] = (unsigned)kbps;
+    }
     wl.last_rx = rx;
     wl.last_ms = now;
     long q = receiver_rxq();
+    struct second *r = &ring[ring_head];
+    ring_head = (ring_head + 1) % RING;
+    if (ring_n < RING)
+        ring_n++;
     if (q >= 0) {
         unsigned rxq = (unsigned)q;
         wl.rxq_sum += rxq;
@@ -720,6 +787,85 @@ static void link_second(int64_t now)
         station_rows(0);
         signal_sample();
     }
+    *r = (struct second){now, kbps, q, tcp_last, wl.ps_now, wl.bt_now, wl.state_at};
+    if (q < 0)
+        r->tcp.valid = 0;
+}
+
+/* A field of three seconds, oldest first: "-" where the sample has no value. */
+static int triple(char *out, size_t cap, const char *name, const struct second *s[3], int field)
+{
+    int at = snprintf(out, cap, " %s=", name);
+    for (int i = 0; i < 3; i++) {
+        const struct second *x = s[i];
+        long long v = -1;
+        if (x && field == 0)
+            v = x->kbps;
+        else if (x && field == 1)
+            v = x->rxq;
+        else if (x && x->tcp.valid && field == 2)
+            v = x->tcp.rtt_us / 1000;
+        else if (x && x->tcp.valid && field == 3)
+            v = x->tcp.rto_us / 1000;
+        else if (x && x->tcp.valid && field == 4)
+            v = x->tcp.unacked;
+        at += v < 0 ? snprintf(out + at, cap - at, "%s-", i ? "/" : "")
+                    : snprintf(out + at, cap - at, "%s%lld", i ? "/" : "", v);
+    }
+    return at;
+}
+
+/* The daemon's own samples around a video gap that ended at at_ms (video.c's merge point): for the
+   second that holds at_ms and the two before it, kbit/s on wlan0, the receiver's receive queue, the
+   reply path's smoothed RTT and RTO (ms), its unacknowledged segments and the retransmissions in each
+   second (tcp_info's total_retrans step), led by the power-save and Bluetooth bits of the latest
+   driver_state read (every 10 s) and that read's time relative to the gap (st, s). "" when the gap is
+   older than the ring or no session ring exists. At most 150 bytes. */
+const char *video_gap_context(long long at_ms)
+{
+    static char out[160];
+    *out = 0;
+    unsigned k = 0;
+    const struct second *e = NULL;
+    while (k < ring_n && (e = &ring[(ring_head + RING - ring_n + k) % RING])->at < at_ms)
+        k++;
+    if (!ring_n || (k == 0 && e->at - at_ms >= 1000))
+        return out;
+    const struct second *s[4] = {NULL, NULL, NULL, NULL}; /* k-3 .. k */
+    for (int i = 0; i < 4; i++) {
+        long j = (long)k - 3 + i;
+        if (j >= 0 && j < (long)ring_n)
+            s[i] = &ring[(ring_head + RING - ring_n + (unsigned)j) % RING];
+    }
+    char buf[256];
+    int at = 0;
+    const struct second **three = s + 1, *last = s[3] ? s[3] : s[2] ? s[2] : s[1];
+    if (last && last->ps >= 0)
+        at += snprintf(buf + at, sizeof buf - at, " ps=%d bt=%d st=%lld", last->ps, last->bt,
+                       (long long)(last->state_at - at_ms) / 1000);
+    at += triple(buf + at, sizeof buf - at, "kbps", three, 0);
+    at += triple(buf + at, sizeof buf - at, "rxq", three, 1);
+    at += triple(buf + at, sizeof buf - at, "rtt", three, 2);
+    at += triple(buf + at, sizeof buf - at, "rto", three, 3);
+    at += triple(buf + at, sizeof buf - at, "una", three, 4);
+    at += snprintf(buf + at, sizeof buf - at, " rtx=");
+    for (int i = 1; i < 4; i++) {
+        int ok = s[i] && s[i - 1] && s[i]->tcp.valid && s[i - 1]->tcp.valid &&
+                 s[i]->tcp.total_retrans >= s[i - 1]->tcp.total_retrans;
+        at += ok ? snprintf(buf + at, sizeof buf - at, "%s%u", i > 1 ? "/" : "",
+                            s[i]->tcp.total_retrans - s[i - 1]->tcp.total_retrans)
+                 : snprintf(buf + at, sizeof buf - at, "%s-", i > 1 ? "/" : "");
+    }
+    if (at > 150) { /* whole fields only */
+        buf[150] = 0;
+        char *cut = strrchr(buf, ' ');
+        if (cut)
+            *cut = 0;
+    }
+    size_t len = strlen(buf + 1);
+    memcpy(out, buf + 1, len < sizeof out ? len + 1 : sizeof out);
+    out[sizeof out - 1] = 0;
+    return out;
 }
 
 /* BCA's latest status per stock Bluetooth service: 1 hands-free, 2 music,
@@ -796,6 +942,8 @@ static void link_start(void)
     if (wl.diag)
         close(wl.diag - 1);
     memset(&wl, 0, sizeof wl);
+    ring_n = ring_head = 0;
+    wl.ps_now = wl.bt_now = -1;
     wl.on = 1;
     wl.last_ms = wpp_now_ms();
     wl.last_rx = wlan_counter("rx_bytes");

@@ -84,6 +84,55 @@ int __wrap_statvfs(const char *path, struct statvfs *v)
     }
     return rc;
 }
+/* FIXTURE_DIAG: the kernel's answer to the sampler's exact inet_diag request (resources.c receiver_rxq)
+   without a kernel, as a function of the clock: the 3.0 layout, inet_diag_msg (72 bytes) with the queue
+   and an INET_DIAG_INFO attribute carrying struct tcp_info (104 bytes) when idiag_ext asks for it.
+   "max" answers the largest values a car session can show (for the row length). Unset: the real calls. */
+ssize_t __real_sendto(int fd, const void *buf, size_t n, int flags, const struct sockaddr *to, socklen_t len);
+ssize_t __real_recv(int fd, void *buf, size_t n, int flags);
+static unsigned char diag_reply[16 + 72 + 4 + 104];
+static size_t diag_pending;
+ssize_t __wrap_sendto(int fd, const void *buf, size_t n, int flags, const struct sockaddr *to, socklen_t len)
+{
+    const char *mode = getenv("FIXTURE_DIAG");
+    const unsigned char *q = buf;
+    uint16_t type;
+    if (!mode || n != 76 || (memcpy(&type, q + 4, 2), type != 18))
+        return __real_sendto(fd, buf, n, flags, to, len);
+    int max = !strcmp(mode, "max");
+    uint32_t sec = (uint32_t)(now / 1000), info[26] = {0};
+    uint32_t total = q[19] & 2 ? sizeof diag_reply : 16 + 72, rq = max ? 9999999 : sec % 1000 * 10;
+    memset(diag_reply, 0, sizeof diag_reply);
+    memcpy(diag_reply, &total, 4);
+    memcpy(diag_reply + 4, &type, 2);
+    memcpy(diag_reply + 8, q + 8, 4); /* the request's sequence number */
+    diag_reply[16] = AF_INET;
+    diag_reply[17] = 1;
+    memcpy(diag_reply + 16 + 56, &rq, 4);
+    uint16_t alen = 4 + 104, atype = 2;
+    memcpy(diag_reply + 88, &alen, 2);
+    memcpy(diag_reply + 90, &atype, 2);
+    info[2] = max ? 120000000 : 204000 + sec % 2 * 1000;  /* tcpi_rto, us */
+    info[6] = max ? 9999 : sec % 4;                        /* tcpi_unacked */
+    info[17] = max ? 120000000 : 30000 + sec % 3 * 1000;   /* tcpi_rtt, us */
+    info[25] = max ? sec * 999 : sec / 3;                  /* tcpi_total_retrans */
+    memcpy(diag_reply + 92, info, sizeof info);
+    diag_pending = total;
+    return (ssize_t)n;
+}
+ssize_t __wrap_recv(int fd, void *buf, size_t n, int flags)
+{
+    if (!getenv("FIXTURE_DIAG"))
+        return __real_recv(fd, buf, n, flags);
+    if (!diag_pending || n < diag_pending) {
+        errno = EAGAIN;
+        return -1;
+    }
+    size_t got = diag_pending;
+    memcpy(buf, diag_reply, got);
+    diag_pending = 0;
+    return (ssize_t)got;
+}
 /* The aap_service preload's video state (waa/aacfix/vidmon.c layout, the keys checked against the real
    preload by the aacfix gate) as a 30 fps session leaves it: written before each minute sample, and at
    the end; ten long arrival gaps and ten display gaps early in the session, written once. */
@@ -299,6 +348,47 @@ int main(int argc, char **argv)
         note("last_session_row");
         return 0;
     }
+    if (!strcmp(argv[1], "context")) {
+        /* Seventy seconds of a session's per-second samples (wlan0 rx k*100 kbit/s in second k, the
+           FIXTURE_DIAG answers), then the video state's gaps (argv[2]: the worst= list, at times relative to
+           the session's start) written at the minute sample and the end. */
+        int max = !strcmp(getenv("FIXTURE_DIAG"), "max");
+        long long rx = 1000, start = now;
+        car_rx(rx);
+        resource_sample("wireless", SAMPLE_ACTIVE);
+        for (int k = 1; k <= 70; k++) {
+            int64_t until = INT64_MAX;
+            now += 1000;
+            rx += max ? 99999LL * 125 : k * 100LL * 125;
+            car_rx(rx);
+            link_tick(&until);
+        }
+        static char worst[2048], text[4096];
+        int at = 0;
+        for (char *save, *g = strtok_r(argv[2], ",", &save); g; g = strtok_r(NULL, ",", &save)) {
+            char *rest;
+            long long t = strtoll(g, &rest, 10);
+            at += snprintf(worst + at, sizeof worst - at, "%s%lld%s", at ? "," : "", start + t, rest);
+        }
+        at = snprintf(text, sizeof text, "vidmon=1 pid=3733 probe=1 sid=%d ended=0 starts=1 frames=1 out=1 bytes=1 "
+                      "keys=1 fails=0 frame_max=1 gap100=1 gap250=1 gap500=1 gap_max=1 gap_at=1 out_gap100=0 "
+                      "out_gap250=0 out_gap500=0 out_max=0 out_at=0 first_ms=1 last_ms=1 sec=%lld",
+                      max ? 99999 : 1, (long long)now / 1000);
+        const char *names[] = {" fin=", " fout=", " kib=", " fmax="};
+        for (unsigned k = 0; k < 4; k++) {
+            at += snprintf(text + at, sizeof text - at, "%s", names[k]);
+            for (unsigned i = 0; i < 64; i++)
+                at += snprintf(text + at, sizeof text - at, "%s25", i ? "," : "");
+        }
+        snprintf(text + at, sizeof text - at, " worst=%s oworst=- burst=0/0/0/0/0/0,0/0/0/0/0/0\n", worst);
+        FILE *f = fopen("aac/video", "w");
+        if (!f || fputs(text, f) < 0 || fclose(f))
+            return 3;
+        now += 1000;
+        resource_sample("wireless", SAMPLE_MINUTE);
+        resource_sample("wireless", SAMPLE_END);
+        return 0;
+    }
     if (!strcmp(argv[1], "diag")) {
         /* The sampler's receive queue from this host's real kernel: a loopback
            connection on the receiver port with 1234 bytes the server has not read,
@@ -318,7 +408,10 @@ int main(int argc, char **argv)
             return 5;
         usleep(200000);
         int found = receiver_find();
-        printf("found=%d rxq=%ld\n", found, receiver_rxq());
+        long rxq = receiver_rxq();
+        const struct tcp_now *t = receiver_tcp();
+        /* TCP_INFO in the same answer: RTO is never 0 on a live connection (at least 200 ms) */
+        printf("found=%d rxq=%ld info=%d\n", found, rxq, t->valid && t->rto_us >= 200000 && t->unacked == 0);
         return 0;
     }
     if (!strcmp(argv[1], "burst")) {

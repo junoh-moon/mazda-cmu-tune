@@ -60,6 +60,12 @@ void bca_state(unsigned service, unsigned status);
 /* The receiver's connection, found once in /proc/net/tcp; its receive queue by inet_diag (-1 none). */
 int receiver_find(void);
 long receiver_rxq(void);
+/* The TCP_INFO of the latest receiver_rxq answer (valid 0: none; rtt, rttvar and rto in microseconds). */
+struct tcp_now {
+    int valid;
+    unsigned retransmits, rto_us, unacked, lost, retrans, rtt_us, rttvar_us, cwnd, total_retrans;
+};
+const struct tcp_now *receiver_tcp(void);
 void radio_probe_stop(void);
 const char *build_id(void);
 void startup_rows(void);

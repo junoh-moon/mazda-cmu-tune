@@ -1103,9 +1103,11 @@ waa_active_boot() {
 # The daemon's private state directory (waa/daemon storage.c): created by an
 # explicit preparation, root-owned, mode 0700. An existing one is left as it
 # is (the guard and menu 2 report a wrong owner or mode as waa_state), except
-# the AP worker's tuned-start verdicts (waa/ap/ap.sh): a try mark left by a
-# stop inside a tuned start would keep every later start plain, and this
-# version may carry another tuned file, so this INSTALL forgets both.
+# the AP worker's start records (waa/ap/ap.sh: every ap-* file there): a try
+# mark left by a death inside a tuned start keeps later starts plain and
+# without a scan, and this version may carry another tuned file and scan, so
+# this INSTALL forgets them all, by pattern (remove_entry skips the pattern
+# itself when nothing matches, and directories).
 provision_waa_state() {
     waa_state_dir=$persist/waa
     if [ ! -e "$waa_state_dir" ] && [ ! -L "$waa_state_dir" ]; then
@@ -1115,9 +1117,12 @@ provision_waa_state() {
         if [ -z "$ROOT" ]; then chown 0 "$waa_state_dir" || return 1; fi
     fi
     [ -d "$waa_state_dir" ] && [ ! -L "$waa_state_dir" ] || return 0
-    remove_entry "$waa_state_dir/ap-tuned-try" && remove_entry "$waa_state_dir/ap-tuned-refused" &&
-        remove_entry "$waa_state_dir/ap-scan-try" ||
-        echo 'Warning: cannot forget the access point start records; it may keep its plain settings.'
+    for waa_record in "$waa_state_dir"/ap-*; do
+        remove_entry "$waa_record" || {
+            echo 'Warning: cannot forget the access point start records; it may keep its plain settings.'
+            break
+        }
+    done
 }
 # guard/waa-prepare: menu 1's result for menu 2 (prepared yes/no, reason).
 record_waa() {

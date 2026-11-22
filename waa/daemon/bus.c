@@ -127,12 +127,11 @@ void bca_handsfree_row(const dbus_int32_t v[4], int query, int baseline)
         return;
     handsfree_seen = 1;
     memcpy(last, v, sizeof last);
-    if (v[0] == 1)
+    if (v[0] == 1) {
         bca_state(1, (unsigned)v[1]);
-    if (v[0] == 1)
         note("bca service=1 status=%u device=%u result=%u source=%s", (unsigned)v[1],
              (unsigned)v[2], (unsigned)v[3], query ? "query" : "signal");
-    else
+    } else
         note("bca service=1 status=unknown reason=%s source=query",
              v[0] < 0 ? "query-failed" : "service-absent");
 }

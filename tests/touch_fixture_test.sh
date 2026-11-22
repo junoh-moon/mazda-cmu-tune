@@ -957,6 +957,12 @@ rm -f "$U"/logs-* "$U"/mx5dr-logs-*; reset; repin
 wreset; waa_stick; prepared; no_choice; echo '[ "${1:-arm}" = --cancel ] || { echo "waa_arm_result=off reason=waa_bt_fail"; exit 1; }' > "$F/waa.hook"; touch_run 2 0 0
 check 'INSTALL of the wireless row alone, refused: says so, no restart' 'flat | grep -q "Couldn.t turn on wireless Android Auto. WIRELESS AA on the first screen says why." && ! restarted'
 rm -f "$F/waa.hook"; reset; repin
+# the first screen stays up however often the owner comes back to it (it closed itself at the fifth
+# return: survey 2026-11-22), and MORE likewise after TOOLS, BACK
+wreset; waa_stick; prepared; touch_run 1 0 1 0 1 0 1 0 1 0 1 0
+check 'six times WIRELESS AA, BACK: the first screen comes back each time (seven)' '[ "$(grep -c "^--3-button-dialog|MORE|WIRELESS AA|" "$F/dpress")" = 7 ] && left'
+wreset; waa_stick; prepared; touch_run 0 2 0 2 0 2 0 2 0 2 0 2 0 0
+check 'MORE, six times TOOLS, BACK, then CLOSE: More comes back each time (seven)' '[ "$(grep -c "^--3-button-dialog|CLOSE|SAVE LOGS|TOOLS|" "$F/dpress")" = 7 ] && left'
 wreset; waa_stick; prepared; touch_run 1 1 0
 check 'REFRESH reads again, nothing asked' '[ "$(grep -c "^wireless: boot=" "$LOG_U")" -ge 3 ] && [ ! -f "$F/waa.calls" ]'
 

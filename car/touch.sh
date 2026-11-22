@@ -937,7 +937,7 @@ do_save_all() {
 # MORE: CLOSE (leave, nothing changed), SAVE LOGS (from any state), TOOLS (below).
 do_more() {
     more_rounds=0
-    while [ "$more_rounds" -lt 5 ]; do   # BACK from TOOLS returns here; bounded in case dialogs fail
+    while [ "$more_rounds" -lt 40 ]; do   # BACK from TOOLS returns here; bounded in case dialogs fail
         more_rounds=$((more_rounds + 1))
         ask_three 'More' CLOSE 'SAVE LOGS' TOOLS || :
         case "$answer" in
@@ -1604,7 +1604,10 @@ main_menu() {
         return 0
     fi
     rounds=0
-    while [ "$rounds" -lt 5 ]; do   # BACK from MORE returns here; bounded in case dialogs fail
+    # BACK from a wireless screen, a held step and BACK from MORE return here; bounded in case a
+    # dialog keeps answering without a person, high enough never to close on the owner (it closed
+    # itself at the fifth return: survey 2026-11-22), as waa_screens
+    while [ "$rounds" -lt 40 ]; do
         rounds=$((rounds + 1))
         [ "$rounds" = 1 ] && plan   # once: it runs AA DR's guard checks; BACK shows the same plan
         if [ -n "$BLOCK" ]; then waa_residue_first "$fw" || return 0; cannot "$BLOCK"; return 0; fi

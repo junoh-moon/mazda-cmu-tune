@@ -258,6 +258,19 @@ static void files(void)
     put(aac, "aacfix=1 pid=10 resolved=1 pcm_media_pushes=1200 starts=0 wrapped=0 push_wait=340 wait_run=300\n");
     stream_session_end(1, 1);
     CHECK(last_row("gap_max=0 gap_at=- push_wait=300 wait_run=300"), "the -2 fields");
+    /* the owner's car, 2026-11-23 (aa-dr/private-data/vehicle-logs/cmu-20261123-f7c4): the phone set its media up as
+     * PCM in an aac start; 2,664 8192-byte buffers over four Starts went to the PCM player. With each player's
+     * codec taken at its construction the adapter reports them as PCM media, and the row says so */
+    put(mode, "aac\n");
+    put(aac, "aacfix=1 pid=12 resolved=1 aac_players=0 pcm_media_players=0 starts=0 wrapped=0 pcm_media_pushes=0\n");
+    stream_offer_start();
+    put(aac, "aacfix=1 pid=12 resolved=1 aac_players=1 pcm_media_players=1 starts=0 configs=0 bad_config=0 no_config=0 "
+             "wrapped=0 adts=0 oversize=0 push_fail=0 errors=0 playing=0 start_ms=0 playing_ms=0 pcm_media_pushes=2664 "
+             "pcm_bytes=21823488\n");
+    stream_session_end(1, 1);
+    CHECK(has_row("media=pcm aac_frames=0 aac_err=0 aac_starts=0 playing=0 next=stock why=phone-pcm misses=0 aac_bytes=0 "
+                  "pcm_bytes=21823488 "), "the car's PCM session row");
+    CHECK(!strcmp(mode_text(), "stock\nwhy=phone-pcm\n"), "mode after the car's PCM session: %s", mode_text());
     /* the latest Start's first audio (unit_ms) is what PLAYING is judged against, ADTS frames included */
     put(mode, "aac\n");
     put(aac, "aacfix=1 pid=9 resolved=1 aac_players=1 starts=1 configs=0 wrapped=0 adts=300 errors=0 push_fail=0 "

@@ -5,13 +5,17 @@
  * gst_media_audio_player_init gets the arguments aap_plat_aplayer_init passes; AudioActive (the
  * audio manager's D-Bus call once its path is open) follows the play request.
  *
- *   player <frames> <device> <codec> [<stream>]
+ *   player <frames> <device> <codec> [<stream> [shared]]
  *     frames: repeated [u32le size][bytes] records, pushed in order, 21.333 ms apart (1024 samples
  *     at 48 kHz); a record of size 0xffffffff (no bytes) is a media Stop followed by a Start, as a
  *     pause and resume on the phone gives; 0xfffffffe is the same without the audio manager's
  *     AudioActive, which then comes with a 0xfffffffd record (data can arrive before it); 0xfffffffc
  *     followed by a u32le n: the pause after the next push is n ms instead of the usual one (a known
  *     arrival gap); codec: the player config's codec word (1 AAC, 3 PCM); stream default 0xa03.
+ *     shared: as aap_service's cc_audiosink_init (0x45b14) in an aac-mode start, a second (AAC) media player
+ *     is built from the SAME configuration block after its codec word is set to 1; the data still goes to
+ *     the first player (the sink the phone opened), and the AAC player, started last, holds the stock
+ *     library's one slot per stream type that AudioActive activates.
  * Prints "TEST ..." lines; the decoded audio goes to the ALSA stand-in (asound.conf). Writes
  * pushes.txt in the working directory: "p <before> <after> <size>" per push (CLOCK_MONOTONIC us just
  * before and after the call, the clock the adapter reads inside it) and "r" at each Stop/Start. */
@@ -53,6 +57,13 @@ int main(int argc, char **argv)
     int rc = gst_media_audio_player_init(out, (void *)callback, &cfg, NULL);
     printf("TEST init rc=%d\n", rc);
     if (rc || !out[0]) return 1;
+    if (argc > 5 && !strcmp(argv[5], "shared")) {
+        void *aac[2] = {0, 0};
+        cfg.codec = 1;
+        rc = gst_media_audio_player_init(aac, (void *)callback, &cfg, NULL);
+        printf("TEST shared aac init rc=%d\n", rc);
+        if (rc || !aac[0]) return 1;
+    }
     rc = gst_media_audio_player_play(out[0], (int)(intptr_t)out[1]);
     printf("TEST play rc=%d\n", rc);
     usleep(100000);

@@ -88,8 +88,13 @@ static struct {
  * configuration), 1 = later; cfg = prof/sfi/ch hold a valid configuration (kept over Stop/Start, gone
  * with the slot: a new player never inherits it, also one at a freed player's address: the slot is
  * cleared when the stock player registers a new AAC player's bus watch) */
-static struct { const void *player; int state, cfg; unsigned prof, sfi, ch; unsigned long age; long long last; } g_p[SLOTS];
-/* last: the player's previous media push since its Start (CLOCK_MONOTONIC ms; 0 none) */
+static struct { const void *player; int kind, state, cfg; unsigned prof, sfi, ch; unsigned long age; long long last; } g_p[SLOTS];
+/* kind: what the player is, read from its configuration block when the stock library constructs it (its bus watch
+ * registration). Never read later: in an aac-mode start aap_service's cc_audiosink_init (0x45b14) builds the PCM
+ * and then the AAC media player from ONE block, writing its codec word (3, then 1) before each construction, so
+ * afterwards both point at a block that says AAC (the owner's car, 2026-11-23: the phone's PCM was counted as AAC).
+ * last: the player's previous media push since its Start (CLOCK_MONOTONIC ms; 0 none) */
+enum { KIND_NONE, KIND_AAC, KIND_PCM_MEDIA };
 static unsigned long g_age;
 static int g_dirty;           /* counts changed since the last publication (g_mx) */
 static long long g_published; /* the last publication attempt (g_mx) */
@@ -113,11 +118,6 @@ static long long mono_ms(void)
 static const uint32_t *player_cfg(const void *p)
 {
     return p ? *(const uint32_t *const *)((const uint8_t *)p + PLAYER_CFG) : 0;
-}
-static int is_aac(const void *p)
-{
-    const uint32_t *c = player_cfg(p);
-    return c && (c[3] == 1 || c[3] == 2);
 }
 /* The next definition: RTLD_NEXT (aap_service links both libraries, so they are in the global
  * scope), else the defining library's own handle. */
@@ -183,18 +183,27 @@ static void count_at(unsigned *what, long long now)
     errno = e;
 }
 static void count(unsigned *what) { count_at(what, 0); }
-/* g_mx held: the player's slot (created when absent; the least recently used one is reused) */
-static int slot_locked(const void *p)
+/* g_mx held: the player's slot, -1 for a player whose construction did not make it a media player */
+static int find_locked(const void *p)
+{
+    for (int i = 0; i < SLOTS; i++)
+        if (g_p[i].player == p) { g_p[i].age = ++g_age; return i; }
+    return -1;
+}
+/* g_mx held: a player just constructed (it may sit at a freed player's address: nothing of that one is kept); a
+ * media player gets a fresh slot (the least recently used one is reused) */
+static void construct_locked(const void *p, int kind)
 {
     int k = 0;
     for (int i = 0; i < SLOTS; i++) {
-        if (g_p[i].player == p) { g_p[i].age = ++g_age; return i; }
+        if (g_p[i].player == p) memset(&g_p[i], 0, sizeof g_p[i]);
         if (g_p[i].age < g_p[k].age) k = i;
     }
+    if (kind == KIND_NONE) return;
     memset(&g_p[k], 0, sizeof g_p[k]);
     g_p[k].player = p;
+    g_p[k].kind = kind;
     g_p[k].age = ++g_age;
-    return k;
 }
 /* g_mx held: a media push of slot k at now */
 static void arrival_locked(int k, long long now)
@@ -225,32 +234,29 @@ static void answer(int r, long long now)
         pthread_mutex_unlock(&g_mx);
     }
 }
-static int is_pcm_media(const void *p)
+/* only at construction (see g_p): AAC (codec word 1..2), PCM media (codec 3, stream 0xa03), or neither */
+static int kind_now(const void *p)
 {
     const uint32_t *c = player_cfg(p);
-    return c && c[3] == 3 && c[4] == 0xa03;
+    return !c ? KIND_NONE : c[3] == 1 || c[3] == 2 ? KIND_AAC : c[3] == 3 && c[4] == 0xa03 ? KIND_PCM_MEDIA : KIND_NONE;
 }
 
 EXPORT int gst_media_audio_player_play(void *p, int hi, int a, int b)
 {
     if (!n_play) return -2;
-    if (is_aac(p)) { /* the phone started an AAC stream: its first buffer may be a configuration */
-        int e = errno;
-        pthread_mutex_lock(&g_mx);
-        int k = slot_locked(p);
+    int e = errno;
+    pthread_mutex_lock(&g_mx);
+    int k = find_locked(p);
+    if (k >= 0) g_p[k].last = 0; /* a media player's arrivals are measured from its next push */
+    if (k >= 0 && g_p[k].kind == KIND_AAC) { /* the phone started an AAC stream: its first buffer may be a configuration */
         g_p[k].state = 0;
-        g_p[k].last = 0;
         C.starts++;
         C.start_ms = mono_ms();
         C.unit_ms = 0;
         publish_locked();
-        pthread_mutex_unlock(&g_mx);
-        errno = e;
-    } else if (is_pcm_media(p)) { /* arrivals are measured from its next push */
-        pthread_mutex_lock(&g_mx);
-        g_p[slot_locked(p)].last = 0;
-        pthread_mutex_unlock(&g_mx);
     }
+    pthread_mutex_unlock(&g_mx);
+    errno = e;
     return n_play(p, hi, a, b);
 }
 
@@ -258,23 +264,22 @@ EXPORT int gst_media_audio_player_push_buffer(void *p, int hi, const uint8_t *da
                                               uint32_t ts_hi)
 {
     if (!n_push) return -2;
+    if (!data || !size) return n_push(p, hi, data, size, ts_lo, ts_hi);
     int e = errno;
-    if (!is_aac(p) || !data || !size) {
-        if (is_pcm_media(p) && data && size) { /* media sent as PCM: the daemon judges it in an aac start */
-            long long now = mono_ms();
-            pthread_mutex_lock(&g_mx);
-            arrival_locked(slot_locked(p), now);
+    pthread_mutex_lock(&g_mx);
+    int k = find_locked(p), kind = k < 0 ? KIND_NONE : g_p[k].kind;
+    long long now = kind == KIND_NONE ? 0 : mono_ms();
+    if (kind != KIND_AAC) { /* any other player is never changed */
+        if (kind == KIND_PCM_MEDIA) { /* media sent as PCM: the daemon judges it in an aac start */
+            arrival_locked(k, now);
             C.pcm_bytes += size;
             count_locked(&C.pcm_media_pushes, now);
-            pthread_mutex_unlock(&g_mx);
-            errno = e;
         }
+        pthread_mutex_unlock(&g_mx);
+        errno = e;
         return n_push(p, hi, data, size, ts_lo, ts_hi);
     }
-    long long now = mono_ms();
-    errno = e;
-    pthread_mutex_lock(&g_mx);
-    int k = slot_locked(p), first = g_p[k].state == 0;
+    int first = g_p[k].state == 0;
     if (first) g_p[k].state = 1; /* only the first buffer after the start can be the configuration */
     unsigned ot = size >= 2 ? data[0] >> 3 : 0, sfi = size >= 2 ? ((data[0] & 7u) << 1) | (data[1] >> 7) : 0,
              ch = size >= 2 ? (data[1] >> 3) & 15u : 0;
@@ -289,6 +294,7 @@ EXPORT int gst_media_audio_player_push_buffer(void *p, int hi, const uint8_t *da
     sfi = g_p[k].sfi;
     ch = g_p[k].ch;
     pthread_mutex_unlock(&g_mx);
+    errno = e;
     if (config) { count_at(&C.configs, now); return 0; }
     if (size >= 2 && data[0] == 0xff && (data[1] & 0xf6) == 0xf0) { /* already ADTS */
         count_at(&C.adts, now);
@@ -355,22 +361,16 @@ EXPORT unsigned gst_bus_add_watch(void *bus, bus_fn func, void *user)
     int from_player = dladdr(__builtin_return_address(0), &i) && i.dli_fname && (b = strrchr(i.dli_fname, '/')) &&
                       !strcmp(b + 1, PLAYER_LIB);
     if (!from_player || !func || !user) return n_watch(bus, func, user);
-    if (is_pcm_media(user) || is_aac(user)) { /* a new media player (per session): its longest gap starts again */
-        int e = errno;
-        pthread_mutex_lock(&g_mx);
-        C.gap_max = C.gap_at = 0;
-        pthread_mutex_unlock(&g_mx);
-        errno = e;
-    }
-    if (is_pcm_media(user)) count(&C.pcm_media_players);
-    if (!is_aac(user)) return n_watch(bus, func, user);
-    int e = errno;
-    pthread_mutex_lock(&g_mx); /* a new player object (the stock player's construction): it may sit at a freed
-                                * player's address, and must not inherit that player's configuration */
-    for (int i = 0; i < SLOTS; i++)
-        if (g_p[i].player == user) memset(&g_p[i], 0, sizeof g_p[i]);
+    /* the stock gst_media_audio_player_init (0x125a8) registers the new player's bus watch while constructing it:
+     * its configuration block holds this player's own codec now (see g_p) */
+    int kind = kind_now(user), e = errno;
+    pthread_mutex_lock(&g_mx);
+    construct_locked(user, kind);
+    if (kind != KIND_NONE) C.gap_max = C.gap_at = 0; /* a new media player (per session): the longest gap again */
     pthread_mutex_unlock(&g_mx);
     errno = e;
+    if (kind == KIND_PCM_MEDIA) count(&C.pcm_media_players);
+    if (kind != KIND_AAC) return n_watch(bus, func, user);
     struct watch *w = malloc(sizeof *w); /* lives as long as the watch; one per player */
     if (!w) return n_watch(bus, func, user);
     w->orig = func;

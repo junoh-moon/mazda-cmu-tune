@@ -8,7 +8,14 @@ Why: in stream mode `aac` the receiver advertises an AAC-LC media sink (`waa/shi
 Auto sends the AudioSpecificConfig and then raw AAC access units; the stock player (`libaap_adplayer.so`,
 appsrc -> aacparse -> beepdec) cannot parse raw units and plays silence. The adapter adds a 7-byte ADTS header.
 
-What it touches: only players whose config codec word is AAC (1..2). Per player, the first buffer after
+What it touches: only players whose configuration block said AAC (codec word 1..2) when the stock library
+constructed them (the bus-watch registration inside `gst_media_audio_player_init`), and it counts the PCM media
+player (codec 3, stream 0xa03) the same way. The block is never read later: in an aac-mode start aap_service's
+`cc_audiosink_init` builds the PCM and then the AAC media player from one block, writing its codec word before each
+construction, so afterwards both players point at a block that says AAC. On the owner's car (2026-11-23,
+`aa-dr/private-data/vehicle-logs/cmu-20261123-f7c4`) the phone set its media up as PCM, and reading the block at
+call time counted the PCM player's four Starts and 2,664 buffers as AAC without a configuration (gate case M
+reproduces it). A PCM player is never changed, whatever the block says. Per player, the first buffer after
 `gst_media_audio_player_play` is the configuration (the stock aap_service replays the configuration at the
 front of the queue at each playback start, AudioDataWorkItem::run) and is taken only if it parses as an AAC-LC
 AudioSpecificConfig; every later buffer is an access unit. Before a configuration, and for a unit too large for

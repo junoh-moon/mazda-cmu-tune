@@ -20,6 +20,10 @@ extern void standin_ret(int r);
 static uint32_t aac_cfg[5] = {2, 48000, 16, 1, 0xa03}; /* channels rate bits codec(AAC) stream */
 static uint32_t pcm_cfg[5] = {2, 48000, 16, 3, 0xa03}; /* PCM media */
 static uint8_t obj[0x80] __attribute__((aligned(8))), pcm_obj[0x80] __attribute__((aligned(8)));
+/* aac-mode start: cc_audiosink_init (aap_service 0x45b14) builds the PCM and then the AAC media player from ONE
+ * configuration block, writing its codec word (3, then 1) before each construction; both keep its pointer */
+static uint32_t shared_cfg[5] = {2, 48000, 16, 3, 0xa03};
+static uint8_t sh_pcm[0x80] __attribute__((aligned(8))), sh_aac[0x80] __attribute__((aligned(8)));
 static const char *dir; /* the adapter's state directory (argv[1]) */
 static unsigned mkdirs; /* the adapter's publication attempts: each starts with mkdir of its directory */
 int mkdir(const char *path, mode_t mode) /* exported (-rdynamic): the adapter's call lands here */
@@ -101,6 +105,7 @@ static void unpublishable(void)
 {
     standin_construct(pcm_obj);
     gst_media_audio_player_play(pcm_obj, 0, 0, 0);
+    long long before = state("pcm_media_pushes");
     chmod(dir, 0755);
     usleep(1100000); /* over a second since the last publication */
     mkdirs = 0;
@@ -110,9 +115,37 @@ static void unpublishable(void)
     usleep(1100000);
     gst_media_audio_player_push_buffer(pcm_obj, 0, unit, sizeof unit, 0, 0);
     CHECK(tries <= 2, "300 pushes made %u publication attempts on an unusable state directory", tries);
-    CHECK(state("pcm_media_pushes") == 301, "the counts were not kept for the next publication: pcm_media_pushes=%lld",
-          state("pcm_media_pushes"));
+    CHECK(state("pcm_media_pushes") == before + 301, "the counts were not kept for the next publication: "
+          "pcm_media_pushes %lld -> %lld", before, state("pcm_media_pushes"));
     printf("ok an unusable state directory: %u publication attempts for 300 pushes, the counts published later\n", tries);
+}
+
+/* the phone's PCM media in an aac-mode start: the PCM player's buffers are never touched, its play is no AAC
+ * Start, and they count as PCM media (the owner's car, 2026-11-23: 2,664 PCM buffers counted as AAC) */
+static void shared_block(void)
+{
+    static uint8_t frame[8192];
+    static const uint8_t looks_like_asc[2] = {0x11, 0x90};
+    memcpy(sh_pcm + 0x6c, &(uint32_t *){shared_cfg}, sizeof(uint32_t *));
+    memcpy(sh_aac + 0x6c, &(uint32_t *){shared_cfg}, sizeof(uint32_t *));
+    shared_cfg[3] = 3;
+    standin_construct(sh_pcm);
+    shared_cfg[3] = 1; /* the block now says AAC for both */
+    standin_construct(sh_aac);
+    long long starts = state("starts"), pushes = state("pcm_media_pushes"), raw = state("no_config");
+    gst_media_audio_player_play(sh_pcm, 0, 0, 0);
+    gst_media_audio_player_push_buffer(sh_pcm, 0, looks_like_asc, sizeof looks_like_asc, 0, 0);
+    CHECK(standin_last() == sizeof looks_like_asc, "the PCM player's first buffer was taken as a configuration");
+    memset(frame, 0x21, sizeof frame);
+    gst_media_audio_player_push_buffer(sh_pcm, 0, frame, 100, 0, 0);
+    CHECK(standin_last() == 100, "a PCM buffer was changed: %zu bytes pushed", standin_last());
+    gst_media_audio_player_push_buffer(sh_pcm, 0, frame, sizeof frame, 0, 0);
+    CHECK(standin_last() == sizeof frame, "an 8192-byte PCM buffer was changed");
+    gst_media_audio_player_play(sh_aac, 0, 0, 0); /* an AAC Start publishes */
+    CHECK(state("starts") == starts + 1 && state("pcm_media_pushes") == pushes + 3 && state("no_config") == raw,
+          "the PCM player counted as AAC: starts %lld -> %lld (one AAC Start), pcm_media_pushes %lld -> %lld, "
+          "no_config %lld -> %lld", starts, state("starts"), pushes, state("pcm_media_pushes"), raw, state("no_config"));
+    printf("ok two media players on one configuration block: the PCM player's buffers untouched and counted as PCM\n");
 }
 
 int main(int argc, char **argv)
@@ -124,6 +157,7 @@ int main(int argc, char **argv)
     memset(unit, 0x21, sizeof unit);
     memcpy(pcm_obj + 0x6c, &(uint32_t *){pcm_cfg}, sizeof(uint32_t *));
     replacement();
+    shared_block();
     waits();
     unpublishable();
     printf(fails ? "SLOTS FAIL\n" : "SLOTS PASS\n");

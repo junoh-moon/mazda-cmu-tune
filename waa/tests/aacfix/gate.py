@@ -12,10 +12,15 @@ Cases (the decoded audio goes to the ALSA stand-in, a raw file; a tone near 1 kH
   F  config + one 2-byte access unit that parses like a configuration + units, adapter -> the 2-byte
      unit is wrapped (configs=1): only the first buffer after a start can be the configuration
   P  PCM, with and without the adapter     -> the same bytes as far as both played; the adapter counts nothing
-     but the PCM media player, its pushes and their bytes
+     but the PCM media player, its pushes and their bytes. This is a stock-mode start (wireless on, the
+     adapter preloaded, one PCM media player): the adapter must be transparent there
   G  raw access units with two known arrival gaps (about 0.7 s and 1.3 s), adapter -> both measured
   H  raw access units, a Stop/Start pause, adapter -> the pause is not an arrival gap
   Q  PCM with a known arrival gap (about 1.1 s), adapter -> measured on the PCM media player
+  M  aac-mode start as the stock receiver builds it: a PCM and an AAC media player on ONE configuration block
+     (its codec word ends as AAC), 8192-byte PCM frames pushed to the PCM player (the owner's Galaxy S25,
+     2026-11-23): with and without the adapter the same output, nothing taken or wrapped, counted as PCM media
+     (in this case the stock library activates the AAC player, so the PCM output is silence either way)
   S  host_slots.c: the adapter built for the host in front of standin.c, a player object at a fixed address
      (a replacement player at the same address, which the qemu allocator does not reproduce)
 Arrival gaps are checked against the driver's own clock, not against the planned sleeps: the driver records
@@ -175,7 +180,7 @@ def host_slots(work, report):
     return r.returncode == 0 and "SLOTS PASS" in r.stdout, r.stdout + r.stderr
 
 
-def run_case(args, work, report, name, frames, codec, adapter):
+def run_case(args, work, report, name, frames, codec, adapter, extra=()):
     for p in (work / "out.raw", work / "waa-aac/state", work / "pushes.txt"):
         if p.exists():
             p.unlink()
@@ -184,7 +189,7 @@ def run_case(args, work, report, name, frames, codec, adapter):
     (work / "env.sh").write_text(f"export HOME=/tmp LD_LIBRARY_PATH={libs} LD_PRELOAD={pre}\nexec \"$@\"\n")
     cmd = [args.proot, "-r", str(args.stock), "-w", "/tmp", "-b", f"{work}:/tmp", "-b", f"{work}/data:/data",
            "-b", "/dev/null", "-b", "/dev/urandom", "-q", args.qemu, "/bin/sh", "/tmp/env.sh", "/tmp/player",
-           f"/tmp/{frames.name}", "androidautoMainAudio", str(codec)]
+           f"/tmp/{frames.name}", "androidautoMainAudio", str(codec), *extra]
     r = subprocess.run(cmd, env={"PATH": "/usr/bin:/bin"}, capture_output=True, text=True, timeout=300,
                        start_new_session=True)
     (report / f"{name}.log").write_text(r.stdout + r.stderr)
@@ -313,6 +318,22 @@ def main():
              f"P PCM: every byte played with and without aacfix is the same ({len(plain)} and {len(fixed)} bytes, "
              f"first difference at {next((k for k, (x, y) in enumerate(zip(plain, fixed)) if x != y), -1)}), "
              f"nothing counted but the PCM media player, its pushes and their {p_bytes} bytes: {st1}")
+        # M: the phone's PCM media in an aac-mode start (two media players on one configuration block)
+        pcm8 = [pcm[i:i + 8192] for i in range(0, len(pcm), 8192)]
+        f_pcm8 = records(work / "pcm8.frames", pcm8)
+        plain, _, _ = run_case(args, work, report, "M_shared_stock", f_pcm8, 3, False, ("0xa03", "shared"))
+        fixed, st, _ = run_case(args, work, report, "M_shared_aacfix", f_pcm8, 3, True, ("0xa03", "shared"))
+        segs = pushes(work)
+        n = int(st.get("pcm_media_pushes", 0))
+        short = min(len(plain), len(fixed))
+        need(plain[:short] == fixed[:short] and abs(len(plain) - len(fixed)) < 19200 and n > 0
+             and st.get("pcm_bytes") == str(sent(segs, [False], n)) and st.get("aac_players") == "1"
+             and st.get("pcm_media_players") == "1" and st.get("starts") == "0" and st.get("wrapped") == "0"
+             and st.get("configs") == "0" and st.get("no_config") == "0" and st.get("bad_config") == "0"
+             and st.get("adts") == "0",
+             f"M PCM media in an aac-mode start (two players, one block): the same output with and without the "
+             f"adapter ({len(plain)} and {len(fixed)} bytes, {tone(fixed)[0]:.2f} s non-zero), nothing taken or "
+             f"wrapped, counted as PCM media: {st}")
         # G: two known arrival gaps in one AAC stream. The pauses are 700 ms (a gap over 200 ms only) and
         # 1300 ms (over both classes); the checks use the driver's own clock (gap_check).
         f_gap = work / "gap.frames"
@@ -360,7 +381,7 @@ def main():
         if fails:
             print(f"FAIL aacfix gate: {len(fails)} case(s)", flush=True)
             return 1
-        print("PASS aacfix gate: S A B B2 B3 B4 C D E F P G H Q", flush=True)
+        print("PASS aacfix gate: S A B B2 B3 B4 C D E F P M G H Q", flush=True)
         return 0
 
 

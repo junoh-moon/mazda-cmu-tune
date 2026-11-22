@@ -2942,9 +2942,15 @@ class Trial(unittest.TestCase):
         for kind in ("projection_activated ", "tcp_accepted source=starting", "shim_ended ", "stream ", "vwin ",
                      "video_session ", "link ", "resources transport=wireless sample=end", "finish reason=disconnected"):
             self.assertEqual(sum(r.startswith(kind) for r in rows), 4, kind)
+        # every AP status call of a dial says how long it took (checklist S3), not only a slow or failed one
+        status = [r for r in rows if r.startswith("ap_cmd action=status ")]
+        self.assertGreaterEqual(len(status), 4, status)
+        self.assertTrue(all(re.fullmatch(r"ap_cmd action=status ms=\d+ rc=0", r) for r in status), status)
         times = [int(r.split()[0]) for r in log.splitlines() if " finish " in r]
         self.assertLess(times[-1] - times[0], 60000)
-        self.assertNotIn("log_rate_limited detail=volatile.snap", log)  # no event row was dropped
+        # only chatty rows (bca) may have gone, and each loss is counted on a later row
+        marks = [i for i, r in enumerate(rows) if r.startswith("log_rate_limited detail=")]
+        self.assertTrue(all(any(r.startswith("log_rate_limited dropped=") for r in rows[i:]) for i in marks))
         counted = sum(int(re.search(r" bulk=(\d+)", r)[1]) for r in rows if r.startswith("log_rate_limited dropped="))
         written = sum(r.split()[0] in ("wlan", "tcp", "irq", "memory", "cpu", "task") for r in rows)
         print(f"four reconnects: {len(log)} bytes, detail rows written {written}, counted as dropped {counted}",

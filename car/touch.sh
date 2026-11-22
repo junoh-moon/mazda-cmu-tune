@@ -932,12 +932,19 @@ do_save_all() {
         [ "$answer" = 1 ] || return 0
     fi
     # this boot's profiler record is still to come (at 180 s after power-on): the profiler is asked
-    # for it now (it looks every 5 s; the record says snapshot_reason=save_logs). Bounded: a record
-    # that does not come is in the next save.
+    # for it now (it looks every 5 s; the record says snapshot_reason=save_logs). A profiler of an
+    # earlier version (the start right after an update) does not know the request: its record is
+    # waited for as before, up to 400 s after power-on (adv14 D04). One that still does not come is
+    # saved as it is, labelled partial (below).
     if boot_log_pending; then
         printf '' > "$ROOT/tmp/cmutune-snap-now" 2>/dev/null   # (": >" failing would end this shell)
         show_progress 'Saving logs...'
         n=0; while boot_log_pending && [ "$n" -lt "${CMUTUNE_SNAP_WAIT:-30}" ]; do sleep 2; n=$((n + 1)); done
+        if boot_log_pending && [ "$(uptime_s)" -lt 400 ]; then
+            left=$((185 - $(uptime_s))); [ "$left" -ge 10 ] || left=10
+            show_progress "Saving logs...\n\nAbout $left s."
+            while boot_log_pending && [ "$(uptime_s)" -lt 400 ] && [ "$n" -lt 200 ]; do sleep 2; n=$((n + 1)); done
+        fi
         if boot_logged; then log_line "save: this boot's profiler record came after about $((n * 2)) s"
         else log_line "save: this boot's profiler record did not come in $((n * 2)) s; it is in the next save"; fi
     fi
@@ -951,6 +958,12 @@ do_save_all() {
         # the one folder this save made (menu 5 takes the first free number, not the highest)
         new=$(ls -d "$USB"/cmutune-logs/save-* 2>/dev/null | not_in "$before")
         if [ -n "$new" ] && [ "$(echo "$new" | wc -l)" = 1 ] && mv "$new" "$dir/cmu-tune"; then ct=saved; fi
+    fi
+    # this start's record is still only in RAM: a copy of it so far, and the screen says partial
+    # (a restart now would lose the rest of it: adv14 D04)
+    if [ "$ct" = saved ] && boot_log_pending; then
+        for f in "$ROOT"/tmp/cmutune-profile.*; do [ ! -f "$f" ] || cp "$f" "$dir/cmu-tune/partial-${f##*/}.txt" 2>/dev/null || :; done
+        ct=partial; log_line "save: this boot's profiler record is not published yet; a partial copy saved"
     fi
     if mx5dr_installed && mx5dr_present; then
         show_progress "Saving logs...\n\nCMU TUNE  $ct\nAA DR     saving"

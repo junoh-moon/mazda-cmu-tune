@@ -295,6 +295,22 @@ t0=$(date +%s); touch_run 1 0; t1=$(date +%s); wait
 LD=$(ls -d "$U"/logs-* 2>/dev/null | tail -n 1)
 checkv 'save early in a boot: the profiler is asked, its record is in the save, no 10 s waits' '[ -f "$F/asked" ] && [ -f "$LD/cmu-tune/boot-0001-01234567.txt" ] && [ $((t1 - t0)) -lt 15 ] && grep -q "profiler record came after" "$LOG_U"' 'echo "$((t1 - t0)) s"; ls "$F/asked" "$LD/cmu-tune" 2>&1'
 rm -rf "$U"/logs-* "$RB/boot-0001-01234567.txt"; reset
+# 3b. the start right after an update: the profiler still running is the earlier version's, which
+# does not know the request and publishes at its own time (about 180 s after power-on; 6 s here,
+# the request's bound 2 s): the save waits for it as before, and only then says saved (adv14 D04)
+printf 'schema=1\n' > "$F/tmp/cmutune-profile.4242"; rm -f "$F/tmp/cmutune-snap-now"
+( sleep 6; printf 'schema=1\nsnapshot_uptime=180.00\n' > "$RB/boot-0001-01234567.txt"; rm -f "$F/tmp/cmutune-profile.4242" ) &
+CMUTUNE_SNAP_WAIT=1 touch_run 1 0; wait
+LD=$(ls -d "$U"/logs-* 2>/dev/null | tail -n 1)
+checkv 'save early, an earlier profiler that ignores the request: its record is waited for, then saved' '[ -f "$LD/cmu-tune/boot-0001-01234567.txt" ] && grep -q "CMU TUNE  saved" "$DLOG" && grep -q "profiler record came after" "$LOG_U"' 'ls "$LD/cmu-tune"; grep "^save" "$LOG_U"'
+rm -rf "$U"/logs-* "$RB/boot-0001-01234567.txt" "$F/tmp/cmutune-snap-now"; reset
+# 3c. a profiler that never publishes (past 400 s): its record so far is saved, labelled partial,
+# and the screen says partial before RESTART is offered (never "saved" for an incomplete save)
+printf 'schema=1\nprofiler_start=3.10\n' > "$F/tmp/cmutune-profile.4242"; echo "401.00 1.00" > "$F/proc/uptime"
+CMUTUNE_SNAP_WAIT=1 touch_run 1 0
+LD=$(ls -d "$U"/logs-* 2>/dev/null | tail -n 1)
+checkv 'save, this start record never published: a partial copy, the screen says partial, not saved' 'grep -q "CMU TUNE  partial" "$DLOG" && ! grep -q "CMU TUNE  saved" "$DLOG" && cmp -s "$LD/cmu-tune/partial-cmutune-profile.4242.txt" "$F/tmp/cmutune-profile.4242" && grep -q "AA DR paused until a restart" "$DLOG"' 'ls "$LD/cmu-tune"; grep "^save" "$LOG_U"; cat "$DLOG"'
+rm -rf "$U"/logs-* "$F/tmp/cmutune-profile.4242" "$F/tmp/cmutune-snap-now"; echo "123.45 100.00" > "$F/proc/uptime"; reset
 
 # 4. AA DR update from the stick (USB newer): trial 1, no TouchTune (already set), our restart
 echo 1.0.6 > "$U/bundle-version"

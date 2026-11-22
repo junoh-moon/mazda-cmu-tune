@@ -212,8 +212,7 @@ const unsigned HEALTHY_RULE_ATTEMPTS=3;  // attempts since the last healthy mark
 // a parking manoeuvre ends a boot before the confirmation, so the old
 // three-unconfirmed and probation-unconfirmed trips switched the product off
 // in ordinary use. Only the SM reset-report rules trip. The consecutive
-// counter is kept (saturating) for diagnostics, and a run of three keeps the
-// next boot from being wireless (waa_select, no latch).
+// counter is kept (saturating) for diagnostics only.
 const unsigned UNCONFIRMED_CAP=3;        // saturation of the diagnostic counter
 const unsigned RECENT_WINDOW=10;         // attempts kept in `recent`
 const unsigned RECENT_RESET_TRIP=3;      // failed_reset attempts within the window
@@ -511,8 +510,8 @@ std::string bt_apply(std::string&content,const std::string&boot){
 // consistency, so an update (menu 1) or a rebaseline keeps the setting. A
 // selection records the boot in guard/waa-last before any optional read and
 // publishes the canonical result on every failure. The fallbacks are the
-// latches (a reset in a wireless boot, Bluetooth), the product's probation, a
-// run of unconfirmed boots (self-healing) and each boot's own refusals; the
+// latches (a reset in a wireless boot, Bluetooth) and each boot's own
+// refusals; the
 // one-boot files of v1.6.0/v1.6.1 (waa-arm, waa-consumed) are never read,
 // only removed by `waa-off` and `waa-cancel`.
 const char*const WAA_TOKEN="/data_persist/mx5-aa-dr/waa/libwaa-jciaapa.so";
@@ -842,26 +841,16 @@ std::string waa_inputs_bounded(const std::string&canonical,const std::string&bt,
 }
 // Persistent normal selection, canonical `content` and IMU decision `bt`
 // known: true when `content` now is the wireless candidate (the canonical
-// bytes then move to `canonical`). `probation`: the product's, after this
-// selection's judgement (an update's own confirmation boot stays normal).
-// `unconfirmed`: the product's run of unconfirmed boots after this judgement.
-// From WAA_UNCONFIRMED_PAUSE on this boot is normal: a boot that dies before
-// its confirmation without an SM report (a kernel hang or panic) looks like a
-// short drive, and AA DR's own rules have nothing for it (AA DR cannot cause
-// one). If the radio's AP start, at about 72 s of uptime, took the kernel
-// down, every boot would die there, and the stick's first screen comes at 72
-// to 82 s: no TURN OFF could be pressed (round 10, fable-b; owner's choice
-// 2026-11-22). So: wireless three times, then a normal boot that shows the
-// pause and offers TURN OFF; a boot that stays up to its confirmation (about
-// 2 minutes) lets wireless return by itself. No latch.
-const unsigned WAA_UNCONFIRMED_PAUSE=3;
-bool waa_select(std::string&content,std::string&canonical,const std::string&boot,unsigned index,const std::string&bt,bool probation,unsigned unconfirmed){
+// bytes then move to `canonical`). Owner 2026-11-22: INSTALL turns wireless
+// on and the start right after it is wireless, so the product's probation
+// does not refuse it (a reset there is the wireless part's W, the probation
+// stays pending), and no run of unconfirmed starts pauses it (the radio's
+// start is measured on the car now; AA DR has no such rule either).
+bool waa_select(std::string&content,std::string&canonical,const std::string&boot,unsigned index,const std::string&bt){
  if(waa_state!=1||waa_same_boot)return false;
  std::string no,candidate,on_boot;
  if(!waa_parse_on(waa_request,on_boot))no="on_invalid";
  else if(on_boot==boot)no="turned_on_this_boot";
- else if(probation)no="probation";
- else if(unconfirmed>=WAA_UNCONFIRMED_PAUSE)no="unconfirmed_starts";
  else if(index!=3)no="wcp";
  else if(bt.compare(0,4,"yes:")==0)no="imu_on";
  else if(bt!="no:off"&&bt!="no:not_installed")no="imu_not_off";
@@ -950,7 +939,7 @@ int select_persistent(unsigned index,const std::string&expected){
  hang_point("bt-recorded");
  // Optional wireless AA: only with a request this invocation claimed.
  std::string canonical;
- bool wireless=waa_select(content,canonical,boot,index,bt,s.probation=="yes",s.unconfirmed);
+ bool wireless=waa_select(content,canonical,boot,index,bt);
  std::vector<char> d;int td=stage_trial(content,d);
  if(td<0&&wireless){wireless=false;waa_finish(false,"trial_write_failed");td=stage_trial(canonical,d);}
  if(td<0)DECLINE("trial_write_failed");
@@ -1049,8 +1038,8 @@ bool waa_retire_stop(){
 // `waa-on`: the owner's explicit TURN ON, an installer action only. Prints
 // exactly one waa_on=<ok|reason> line; a setting whose acknowledgement cannot
 // be delivered is turned off again (rc 3 when even that is unconfirmed).
-// Already on: ok. The product's probation does not refuse it: the selection
-// waits for the confirmed boot instead.
+// Already on: ok. The product's probation does not refuse it (INSTALL itself
+// turns it on; the start after it is wireless).
 int waa_on(const std::string&expected){
  signal(SIGPIPE,SIG_IGN);
  std::string code,last,id,tmpl,candidate,no,on,b;bool stop=false;

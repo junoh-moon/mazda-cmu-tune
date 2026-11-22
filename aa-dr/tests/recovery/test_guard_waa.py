@@ -545,9 +545,9 @@ class Waa(test_guard_persistent.Fixture):
         for p, text in (('normal.trial', self.canonical), ('wcp.trial', self.wcp_canonical)):
             self.put(BASE + '/guard/' + p, text.encode())
         bt_off.unlink()
-        self.enable()                       # menu 1 again: probation again (adv3 fix A1)
-        self.turn_on()                      # accepted; the probation boot itself stays normal
-        self.confirmed_boot(n + 1)
+        self.enable()                       # menu 1 again: probation again
+        self.turn_on()                      # accepted; the probation start is wireless too
+        self.expect_wireless(n + 1)
         self.expect_wireless(n + 2)
         self.assertIn('use=no\nreason=not_installed\n', self.g('bt-last').read_text())
 
@@ -1055,34 +1055,54 @@ class Waa(test_guard_persistent.Fixture):
             self.call(*args)
             self.assertFalse(self.g('waa-on').exists(), args)
 
-    def test_an_update_keeps_the_setting_and_its_probation_boot_is_normal(self):
-        """Menu 1 again with wireless on (an update): the setting stays; the
-        product's probation boot is normal; after its confirmation wireless
-        comes back by itself (decisions 2 and 4)."""
+    def test_an_update_keeps_the_setting_and_its_probation_start_is_wireless(self):
+        """Menu 1 again with wireless on (an update): the setting stays and
+        the product's probation start is already wireless (owner 2026-11-22:
+        INSTALL, restart, wireless; no refusal in probation)."""
         self.turn_on()
         self.expect_wireless(1)
         self.boot(2)
         self.enable()                             # menu 1 in boot 2: probation again
         self.assertTrue(self.g('waa-on').is_file())
-        r = self.expect_canonical(3, 'probation')
-        self.sm_process(r.stdout.strip())
-        self.assertEqual(self.call('confirm').returncode, 0)
-        shutil.rmtree(self.root / 'proc/266')
+        self.expect_wireless(3)                   # probation start, confirmed
         self.expect_wireless(4)
 
-    def test_turning_on_in_probation_waits_for_the_confirmed_start(self):
-        """Round 8 G4: TURN ON right after INSTALL (probation, nothing
-        confirmed yet) is accepted; the selection keeps the probation start
-        normal and the start after its confirmation is wireless."""
+    def test_install_turns_on_and_the_start_after_it_is_wireless(self):
+        """The owner's sequence (2026-11-22): INSTALL (enable, then the
+        installer's own waa-on in the same boot) and the automatic restart;
+        that start, the product's probation start, is wireless with no
+        further press, and its confirmation ends the probation."""
         self.boot(1)
-        self.enable()                       # menu 1 (again): probation, nothing confirmed
-        self.turn_on()
+        self.enable()                       # menu 1: probation, nothing confirmed
+        self.turn_on()                      # INSTALL turns it on in the same boot
         self.assertEqual(self.g('waa-on').read_text(), self.turned_on(1))
-        r = self.expect_canonical(2, 'probation')
-        self.sm_process(r.stdout.strip())
-        self.assertEqual(self.call('confirm').returncode, 0)
-        shutil.rmtree(self.root / 'proc/266')
+        r = self.expect_wireless(2, up=False)
+        self.assertEqual(self.state()['probation'], 'yes')
+        self.stays_up(r)
         self.expect_wireless(3)
+        self.assertEqual(self.state()['probation'], 'no')
+
+    def test_resets_in_probation_wireless_starts_follow_aa_drs_rules(self):
+        """A reset in a wireless probation start is the wireless part's (W):
+        the probation neither ends nor fails; two W without a confirmed start
+        latch wireless; the next start is then AA DR's own check (normal,
+        still in probation) and its confirmation ends the probation."""
+        self.boot(1)
+        self.enable()
+        self.turn_on()
+        self.wireless_reset(2, up=False)
+        self.wireless_reset(3, up=False)
+        st = self.state()
+        self.assertEqual((st['tripped'], st['probation'], st['previous'], st['recent'][-1]),
+                         ('no', 'yes', 'failed_wireless', 'W'))
+        r = self.expect_canonical(4, 'imu_failed', up=False)
+        self.latched(3)
+        st = self.state()
+        self.assertEqual((st['tripped'], st['probation'], st['previous'], st['recent'][-2:]),
+                         ('no', 'yes', 'failed_wireless', 'WW'))
+        self.stays_up(r)
+        self.expect_canonical(5, 'waa_disabled')
+        self.assertEqual(self.state()['probation'], 'no')
 
     # ---- round 8: sticks of the one-start versions (v1.6.0, v1.6.1) ----------
     def test_an_old_sticks_one_start_request_is_refused(self):
@@ -1268,22 +1288,16 @@ class Waa(test_guard_persistent.Fixture):
         self.assertFalse(self.g('waa-on').exists())
         self.expect_canonical(4, None)
 
-    def test_a_run_of_unconfirmed_starts_pauses_wireless_until_one_is_confirmed(self):
-        """Round 10 (fable-b 1; the owner's choice 2026-11-22, round 8's G2
-        back): three starts in a row that end before the confirmation (a
-        crash at the radio start without an SM report looks like short
-        drives, and the stick's screen comes too late to turn it off) make
-        the next start normal with its own reason; no latch; the first
-        confirmed start lets wireless return by itself."""
+    def test_a_run_of_unconfirmed_starts_changes_nothing(self):
+        """Owner 2026-11-22: the short-start pause is gone (the radio's start
+        is measured on the car now). Unconfirmed starts in a row never make a
+        start normal, as for AA DR; no latch, the setting stays."""
         self.turn_on()
-        for n in (1, 2, 3):
+        for n in (1, 2, 3, 4):
             self.unconfirmed_wireless(n)
-        self.expect_canonical(4, 'unconfirmed_starts', up=False)   # normal, the setting stays
+        self.assertEqual(self.state()['unconfirmed_count'], '3')
         self.assertFalse(os.path.lexists(self.wstate / 'disable-next-start'))
-        self.assertTrue(self.g('waa-on').is_file())
-        self.expect_canonical(5, 'unconfirmed_starts', up=False)   # 4 ended unconfirmed too: still normal
-        self.expect_canonical(6, 'unconfirmed_starts')             # 6 stays up to its confirmation
-        self.expect_wireless(7)
+        self.expect_wireless(5)
 
     def test_a_confirmed_start_resets_the_run_of_unconfirmed_starts(self):
         """U, C, U, U: the run was reset by the confirmed start, so the next

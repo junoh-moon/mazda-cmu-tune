@@ -6,6 +6,7 @@
  * (the adapter is built with its stream and /etc directories moved to where those two files are).
  * Prints "ok ..." per check and "SLOTS PASS". */
 #include <fcntl.h>
+#include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -33,9 +34,17 @@ static uint8_t sh_pcm[0x80] __attribute__((aligned(8))), sh_aac[0x80] __attribut
 static const char *dir; /* the adapter's state directory (argv[1]) */
 static const char *derived_xml, *live_xml; /* argv[2], argv[3] */
 static unsigned mkdirs; /* the adapter's publication attempts: each starts with mkdir of its directory */
+static volatile int slow, in_slow; /* a stalled publication: mkdir sleeps (a cancellation point) in other threads */
+static pid_t main_tid;
 int mkdir(const char *path, mode_t mode) /* exported (-rdynamic): the adapter's call lands here */
 {
-    if (dir && !strcmp(path, dir)) mkdirs++;
+    if (dir && !strcmp(path, dir)) {
+        mkdirs++;
+        if (slow && (pid_t)syscall(SYS_gettid) != main_tid) {
+            in_slow = 1;
+            usleep(400000);
+        }
+    }
     return (int)syscall(SYS_mkdirat, AT_FDCWD, path, mode); /* arm64 hosts have no SYS_mkdir */
 }
 static const uint8_t asc[2] = {0x11, 0x90}; /* AAC-LC 48 kHz stereo */
@@ -192,6 +201,37 @@ static void unpublishable(void)
     printf("ok an unusable state directory: %u publication attempts for 300 pushes, the counts published later\n", tries);
 }
 
+/* Fable F5: aap_service cancels its threads (deferred cancellation, e.g. AAPTransport::abortReads,
+ * CoreController::cc_stop_session). A stock thread cancelled while the adapter writes its state (a cancellation point
+ * under g_mx) must not leave g_mx locked: every later audio hook would wait for good */
+static volatile int played;
+static void *play_thread(void *arg)
+{
+    gst_media_audio_player_play(arg, 0, 0, 0); /* an AAC Start publishes its state under g_mx */
+    played = 1;
+    for (;;) usleep(1000);
+    return 0;
+}
+static void cancelled(void)
+{
+    pthread_t t, u;
+    standin_construct(obj);
+    slow = 1;
+    pthread_create(&t, 0, play_thread, obj);
+    for (int i = 0; i < 300 && !in_slow; i++) usleep(10000);
+    pthread_cancel(t);
+    pthread_join(t, 0);
+    slow = 0;
+    played = 0;
+    pthread_create(&u, 0, play_thread, obj); /* the next Start, on another stock thread */
+    for (int i = 0; i < 200 && !played; i++) usleep(10000);
+    CHECK(in_slow && played, "a thread cancelled in the state write left the adapter's mutex locked: the next play "
+          "did not return in 2 s (stalled write seen: %d)", in_slow);
+    pthread_cancel(u);
+    pthread_join(u, 0);
+    printf("ok a thread cancelled during the state write leaves no lock behind: the next play returns\n");
+}
+
 /* the phone's PCM media in an aac-mode start: the PCM player's buffers are never touched, its play is no AAC
  * Start, and they count as PCM media (the owner's car, 2026-11-23: 2,664 PCM buffers counted as AAC) */
 static void shared_block(void)
@@ -255,6 +295,7 @@ int main(int argc, char **argv)
     derived_xml = argv[2];
     live_xml = argv[3];
     setvbuf(stdout, NULL, _IOLBF, 0);
+    main_tid = (pid_t)syscall(SYS_gettid);
     memcpy(obj + 0x6c, &(uint32_t *){aac_cfg}, sizeof(uint32_t *));
     memset(unit, 0x21, sizeof unit);
     memcpy(pcm_obj + 0x6c, &(uint32_t *){pcm_cfg}, sizeof(uint32_t *));
@@ -265,6 +306,7 @@ int main(int argc, char **argv)
     verdicts();
     unpublishable();
     offer_guard();
+    cancelled();
     printf(fails ? "SLOTS FAIL\n" : "SLOTS PASS\n");
     return fails != 0;
 }

@@ -5,9 +5,11 @@ ulimit -c 0
 here=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 common=$(git -C "$here" rev-parse --path-format=absolute --git-common-dir)
 main=$(dirname "$common")
-stock=${WAA_STOCK:-"$main/private/firmware/na-74.00.324A/rootfs"}
+# MX5DR_STOCK_ROOT / MX5DR_PROOT as the aacfix and vwin gates take them (aa-dr/tools/release/stock.sh); WAA_STOCK /
+# WAA_PROOT still work
+stock=${MX5DR_STOCK_ROOT:-${WAA_STOCK:-"$main/private/firmware/na-74.00.324A/rootfs"}}
 qemu=${QEMU_ARM:-"$main/private/tools/qemu/bin/qemu-arm"}
-proot=${WAA_PROOT:-"$main/private/tools/qemu/root/usr/bin/proot"}
+proot=${MX5DR_PROOT:-${WAA_PROOT:-"$main/private/tools/qemu/root/usr/bin/proot"}}
 cc=${CROSS_COMPILE:-"$main/aa-dr/tools/m3-toolchain/bin/arm-cortexa9_neon-linux-gnueabi-"}gcc
 skip() { echo "SKIP $*" >&2; exit 77; }
 for tool in "$cc" "$proot" "$qemu"; do command -v "$tool" >/dev/null || skip "missing $tool"; done
@@ -27,6 +29,6 @@ oem_xml=${WAA_OEM_XML:-"$main/private/research/oem-aa-mod/pkg-0.10.0/resources/a
 # adapter as on the owner's car
 oem_pkg=$(dirname "$(dirname "$oem_xml")")
 [ -r "$oem_pkg/libpatch-aap_service.so" ] && [ -r "$oem_pkg/resources/libpatch.conf" ] || skip "missing $oem_pkg/libpatch-aap_service.so"
-echo "b3a63c334d90be2810e2f22289e91eb71fab94de283edb4e504e00ceac656556  $oem_pkg/libpatch-aap_service.so" |
-    sha256sum --check --status || { echo "FAIL oem-aa-mod fingerprint" >&2; exit 1; }
+# the same fingerprint as the aacfix gate's (one file)
+(cd "$oem_pkg" && sha256sum --check --status "$here/../aacfix/oem.sha256") || { echo "FAIL oem-aa-mod fingerprint" >&2; exit 1; }
 exec python3 "$here/gate.py" "$stock" "$qemu" "$proot" "$cc" --oem-xml "$oem_xml" --oem-pkg "$oem_pkg" "$@"

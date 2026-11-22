@@ -14,7 +14,7 @@
  *     records: repeated [u32le size][u32le sleep ms before it][bytes]; size 0xffffffff (no bytes) calls
  *     gst_media_video_player_play(NULL, 0), 0xfffffffe gst_media_video_player_deinit(NULL, 0): the
  *     stock functions reject the null handle (return 1, nothing touched), so a preload's hooks of
- *     them run on the real stock call; 0xfffffffd copies /tmp/waa-aac/video to <copy>.
+ *     them run on the real stock call; 0xfffffffd copies /tmp/waa-aac/video to <copy>; 0xfffffffc only sleeps.
  * Prints "TEST ..." lines. */
 #include <stdint.h>
 #include <stdio.h>
@@ -68,6 +68,7 @@ int main(int argc, char **argv)
         if (head[1]) usleep(head[1] * 1000);
         if (head[0] == 0xffffffffu) { printf("TEST play rc=%d\n", gst_media_video_player_play(NULL, 0)); continue; }
         if (head[0] == 0xfffffffeu) { printf("TEST deinit rc=%d\n", gst_media_video_player_deinit(NULL, 0)); continue; }
+        if (head[0] == 0xfffffffcu) continue;
         if (head[0] == 0xfffffffdu) {
             FILE *in = fopen("/tmp/waa-aac/video", "rb"), *out = fopen(argv[3], "wb");
             size_t k = in ? fread(buf, 1, sizeof buf, in) : 0;

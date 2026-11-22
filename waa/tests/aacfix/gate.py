@@ -49,14 +49,23 @@ Cases (the decoded audio goes to the ALSA stand-in, a raw file; a tone near 1 kH
      0.10.0's libpatch-aap_service.so preloaded after the adapter as on the owner's car (its push_buffer,
      sem_timedwait and snd_pcm_* hooks; its libpatch.conf beside it): the tone, the same counts
   S  host_slots.c: the adapter built for the host in front of standin.c, a player object at a fixed address
-     (a replacement player at the same address, which the qemu allocator does not reproduce), and the offer
-     guard unarmed
-  VH host_video.c: vidmon.c built for the host (AddressSanitizer) in front of vstandin.c, the arrival hook and the
+     (a replacement player at the same address, which the qemu allocator does not reproduce), the offer
+     guard unarmed, and a thread cancelled inside the state write (no lock left behind: Fable F5)
+  PH host_patch.c: waa_patch (chswap.c), the patch sequence chswap.c and vwin.c share, on a page of the test's own:
+     RWX refused -> nothing changed; R+X refused -> the stock words back; patched -> R+X again; words in two
+     pages -> nothing done (the failure paths the qemu gates cannot reach)
+  VH host_video.c: vidmon.c (with state.c, the state writer) built for the host (AddressSanitizer) in front of vstandin.c, the arrival hook and the
      display probe on two threads: a publication stalled in a slow state directory holds up neither the display
-     probe nor the arrival hook (a publisher thread the arrival hook wakes writes the file; play and deinit publish
-     themselves); a refused play is no start; the probe count is the session's own sink's; ten gaps with extreme phone
-     timestamps: written whole with the car's 4096-byte line, and nothing written (no cut line, no write past the
-     buffer) when built with a smaller line buffer
+     probe nor the arrival hook nor play and deinit (the hooks only wake a publisher thread, which writes the file;
+     the session's end with its last frames reaches the file after the stall: hy4 F4); without the thread (its
+     creation fails) play and deinit publish themselves with a try-lock; the publisher runs SCHED_OTHER whatever
+     the thread that made it, uses at most 16 KiB of its 64 KiB stack, replaces a video.tmp left behind; a child
+     forked during a stalled write runs the hooks without waiting; without the thread the frames publish nothing
+     (pub=edges, Codex P1) and a thread cancelled in a publication leaves no lock (Fable F5); a play without a
+     frame is published with every daemon key and its deinit keeps starts=1 (Codex V1); a refused play is no start;
+     the probe count is the session's own sink's; ten long gaps (9 fields each, the push's timestamp unread):
+     written whole with the car's 4096-byte line, and nothing written (no cut line, no write past the buffer) when
+     built with a smaller line buffer
 Arrival gaps are checked against the driver's own clock, not against the planned sleeps: the driver records
 CLOCK_MONOTONIC just before and after each push (pushes.txt), and the adapter reads the same clock inside the
 push, so every gap the adapter can have measured lies in a known interval (plus 1 ms for its truncation to
@@ -224,12 +233,25 @@ def host_slots(work, report):
                     str(host / "libwaa-aacfix.so"), *[str(AACFIX / c) for c in AACFIX_SOURCES], "-ldl",
                     "-lpthread"], check=True)
     subprocess.run(["cc", *flags, "-rdynamic", "-o", str(host / "host_slots"), str(HERE / "host_slots.c"),
-                    f"-L{host}", "-laap_adplayer", f"-Wl,-rpath,{host}", "-ldl"], check=True)
+                    f"-L{host}", "-laap_adplayer", f"-Wl,-rpath,{host}", "-ldl", "-lpthread"], check=True)
     r = subprocess.run([str(host / "host_slots"), str(host / "state"), str(host / "waa/aap-ucp.aac.xml"),
                         str(host / "etc/aap_system_attributes_UCP.xml")], capture_output=True, text=True, timeout=60,
                        env={"PATH": "/usr/bin:/bin", "LD_PRELOAD": str(host / "libwaa-aacfix.so")})
     (report / "S_host_slots.log").write_text(r.stdout + r.stderr)
     return r.returncode == 0 and "SLOTS PASS" in r.stdout, r.stdout + r.stderr
+
+
+def host_patch(work, report):
+    """host_patch.c: the patch sequence chswap.c and vwin.c share, with mprotect failing on request."""
+    host = work / "hostp"
+    host.mkdir(parents=True, exist_ok=True)
+    subprocess.run(["cc", "-std=gnu99", "-O1", "-Wall", "-Wextra", "-Werror", "-fsanitize=address", "-o",
+                    str(host / "host_patch"), str(HERE / "host_patch.c"), str(AACFIX / "chswap.c"), str(AACFIX / "state.c"), "-ldl",
+                    "-lpthread"], check=True)
+    r = subprocess.run([str(host / "host_patch")], capture_output=True, text=True, timeout=60,
+                       env={"PATH": "/usr/bin:/bin", "ASAN_OPTIONS": "detect_leaks=0"})
+    (report / "PH_host_patch.log").write_text(r.stdout + r.stderr)
+    return r.returncode == 0 and "PATCH PASS" in r.stdout, r.stdout + r.stderr
 
 
 def host_video(work, report):
@@ -241,18 +263,30 @@ def host_video(work, report):
     subprocess.run(["cc", *flags, "-fPIC", "-shared", "-o", str(host / "libvstandin.so"), str(HERE / "vstandin.c")],
                    check=True)
     ok, text = True, ""
-    # the car's line buffer, then a smaller one (the line of ten extreme gaps does not fit: nothing is written)
-    for name, extra in (("host_video", []), ("host_video_small", ["-DVIDMON_LINE=1024", "small"])):
+    # the car's line buffer, then a smaller one (the line of ten extreme gaps does not fit: nothing is written), then
+    # without the publisher thread (its creation fails)
+    for name, extra, arg in (("host_video", [], []), ("host_video_small", ["-DVIDMON_LINE=1024"], ["small"]),
+                             ("host_video_nothread", [], ["nothread"])):
         for f in (host / "state").iterdir():
             f.unlink()
-        subprocess.run(["cc", *flags, f'-DWAA_AAC_DIR="{host / "state"}"', *extra[:1], "-o", str(host / name),
-                        str(HERE / "host_video.c"), str(AACFIX / "vidmon.c"), f"-L{host}", "-lvstandin",
+        subprocess.run(["cc", *flags, f'-DWAA_AAC_DIR="{host / "state"}"', *extra, "-o", str(host / name),
+                        str(HERE / "host_video.c"), str(AACFIX / "vidmon.c"), str(AACFIX / "state.c"),
+                        f"-L{host}", "-lvstandin",
                         f"-Wl,-rpath,{host}", "-ldl", "-lpthread"], check=True)
-        r = subprocess.run([str(host / name), str(host / "state"), *extra[1:]], capture_output=True, text=True,
+        r = subprocess.run([str(host / name), str(host / "state"), *arg], capture_output=True, text=True,
                            timeout=60, env={"PATH": "/usr/bin:/bin", "ASAN_OPTIONS": "detect_leaks=0"})
         (report / f"VH_{name}.log").write_text(r.stdout + r.stderr)
         ok = ok and r.returncode == 0 and "VIDEO PASS" in r.stdout
         text += f"{name}:\n" + r.stdout + r.stderr[-3000:]
+        # the lines host_video shows (a play without a frame, Codex V1): every key the daemon reads, the four
+        # per-second lists of 64 numbers each (waa/daemon/video.c read_state, list)
+        keys = daemon_video_keys()
+        for out in (x for x in r.stdout.splitlines() if x.startswith("line ")):
+            st = state_text_of(out.split(": ", 1)[1])
+            whole = bool(keys) and all(k in st for k in keys) and all(
+                re.fullmatch(r"\d+(,\d+){63}", st.get(k, "")) for k in ("fin", "fout", "kib", "fmax"))
+            ok = ok and whole
+            text += f"{'ok' if whole else 'FAIL'} every daemon key and four 64-second lists: {out[:60]}\n"
     return ok, text
 
 
@@ -282,7 +316,7 @@ def nal(kind, size, tag, start=b"\0\0\0\1"):
 
 
 def video_case(args, work, report, need):
-    PLAY, DEINIT, COPY = 0xFFFFFFFF, 0xFFFFFFFE, 0xFFFFFFFD
+    PLAY, DEINIT, COPY, WAIT = 0xFFFFFFFF, 0xFFFFFFFE, 0xFFFFFFFD, 0xFFFFFFFC
     seq = [(nal(0x67, 40000, 1), 0)]  # SPS first: a key frame of at least 32 KiB
     seq += [(nal(0x41, 3000 + i, 2), 33) for i in range(29)]
     seq += [(nal(0x65, 50000, 3), 600)]  # an IDR after a 600 ms pause
@@ -295,12 +329,13 @@ def video_case(args, work, report, need):
     seq += [(PLAY, 0), (nal(0x41, 4200, 9), 700)]  # after a play: no gap
     seq += [(nal(0x41, 2300 + i, 10), 33) for i in range(5)]
     first = [m for m, _ in seq if not isinstance(m, int)]
-    seq += [(DEINIT, 1500), (COPY, 0)]  # the display side has drained
+    # the display side has drained; the deinit's record is the publisher thread's: it reaches the file within 1 s
+    seq += [(DEINIT, 1500), (COPY, 1000)]
     seq += [(nal(0x41, 2400 + i, 11), 33) for i in range(4)] + [(nal(0x65, 2500, 12, b"\0\0\1"), 33)]
     second = [m for m, _ in seq[len(first) + 3:]]
-    # the session's end as the stock receiver makes it: the deinit publishes the record (within a second
-    # the preload publishes only at the first frame of the next second)
-    seq += [(DEINIT, 1500)]
+    # the session's end as the stock receiver makes it: the deinit has the record published (within a second
+    # the preload publishes only at the first frame of the next second); the driver stays 1 s before it ends
+    seq += [(DEINIT, 1500), (WAIT, 1000)]
     path = work / "video.records"
     path.write_bytes(b"".join(struct.pack("<II", m, ms) if isinstance(m, int) else
                               struct.pack("<II", len(m), ms) + m for m, ms in seq))
@@ -332,13 +367,11 @@ def video_case(args, work, report, need):
          and t1.count("TEST play rc=1") == 1 and t1.count("TEST deinit rc=1") == 2 and not s0 and not e0,
          f"V the stock video push delivers the same {len(sent)} bytes and return codes with and without the "
          f"adapter ({len(plain)} / {len(fixed)} bytes; {t0} / {t1}); no video state without it")
-    keys = re.search(r"video_keys\[\] = \{([^}]*)\}", (HERE.parent.parent / "daemon/video.c").read_text()
-                     if (HERE.parent.parent / "daemon/video.c").exists() else "")
-    keys = re.findall(r'"([a-z_0-9]+)"', keys[1]) if keys else []
+    keys = daemon_video_keys()
     need(keys and all(k in s1 for k in keys) and all(k in e1 for k in keys),
          f"V the state carries every key the daemon reads ({keys}): {sorted(s1)}")
     num = lambda st, k: int(st.get(k, -1))
-    need(s1.get("vidmon") == "1" and s1.get("resolved") == "1" and num(s1, "sid") == 1 and num(s1, "ended") == 1
+    need(s1.get("vidmon") == "1" and s1.get("resolved") == "1" and s1.get("pub") == "thread" and num(s1, "sid") == 1 and num(s1, "ended") == 1
          and num(s1, "frames") == len(first) and num(s1, "bytes") == sum(map(len, first))
          and num(s1, "keys") == 2 and num(s1, "frame_max") == 50000 and num(s1, "starts") == 0
          and num(s1, "fails") == 0 and num(s1, "probe") == 1 and num(s1, "out") == len(first),
@@ -353,12 +386,11 @@ def video_case(args, work, report, need):
     worst = [list(map(int, w.split("/"))) for w in s1.get("worst", "-").split(",") if w != "-"]
     by_size = {w[2]: w for w in worst}
     a, b, c = by_size.get(50000), by_size.get(4000), by_size.get(4100)
-    # at/gap/size/before_frames/before_kib/after_frames/after_kib/key/quiet/step; the driver stamps message k
-    # with the phone time k * 33333 us, so across each pause the phone's own step is 33 ms: made on time,
-    # arrived late
+    # at/gap/size/before_frames/before_kib/after_frames/after_kib/key/quiet (nine fields: the push's timestamp is
+    # the receiver's own dequeue time, not the phone's, and not kept)
     need(a is not None and a[1] >= 600 and 1 <= a[3] <= 30 and a[5] >= 1 and a[6] >= 49 and a[7] == 1
-         and a[8] >= 29 * 33 + 600 and a[9] == 33 and b is not None and b[1] >= 300 and b[7] == 0 and b[9] == 33
-         and c is not None
+         and a[8] >= 29 * 33 + 600 and b is not None and b[1] >= 300 and b[7] == 0
+         and c is not None and all(len(w) == 9 for w in worst)
          and c[1] >= 150 and 4200 not in by_size and num(s1, "gap_max") >= 600
          and num(s1, "gap500") >= 1 and num(s1, "gap250") >= 2 and num(s1, "gap100") >= 3
          and len(worst) <= 10 and worst == sorted(worst, key=lambda w: -w[1]),
@@ -366,9 +398,9 @@ def video_case(args, work, report, need):
          f"frame, the second before and after it), the frame after a play is not a gap: {s1.get('worst')}")
     bursts = [list(map(int, x.split("/"))) for x in s1.get("burst", "").split(",") if x]
     top = max(bursts, key=lambda x: x[3]) if bursts else None
-    need(len(bursts) == 2 and top and top[3] >= 49 and top[2] >= 1 and top[4] < 500
-         and top[5] == (top[2] - 1) * 33333 // 1000 and top[0] - top[1] // 60000 in (0, 1),
-         f"V the busiest 500 ms holds the 50000-byte IDR; the phone's span is its frames' timestamp span: {bursts}")
+    need(len(bursts) == 2 and all(len(x) == 5 for x in bursts) and top and top[3] >= 49 and top[2] >= 1
+         and top[4] < 500 and top[0] - top[1] // 60000 in (0, 1),
+         f"V the busiest 500 ms holds the 50000-byte IDR (minute/at/frames/kib/arrive_ms): {bursts}")
     fps = [int(x) for x in s1.get("fin", "").split(",") if x]
     fout = [int(x) for x in s1.get("fout", "").split(",") if x]
     kib = [int(x) for x in s1.get("kib", "").split(",") if x]
@@ -384,7 +416,18 @@ def video_case(args, work, report, need):
 
 
 def state_text(p):
-    return dict(kv.split("=", 1) for kv in p.read_text().split()) if p.exists() else {}
+    return state_text_of(p.read_text()) if p.exists() else {}
+
+
+def state_text_of(text):
+    return dict(kv.split("=", 1) for kv in text.split() if "=" in kv)
+
+
+def daemon_video_keys():
+    """Every key waa/daemon/video.c reads from the video state (its video_keys[])."""
+    src = HERE.parent.parent / "daemon/video.c"
+    keys = re.search(r"video_keys\[\] = \{([^}]*)\}", src.read_text() if src.exists() else "")
+    return re.findall(r'"([a-z_0-9]+)"', keys[1]) if keys else []
 
 
 def main():
@@ -454,6 +497,9 @@ def main():
         need(ok, "S the adapter's player slots on the host (standin.c, fixed player address):\n" + text.strip())
         ok, text = host_video(work, report)
         need(ok, "VH the video measurement on the host (vstandin.c, two threads):\n" + text.strip())
+        ok, text = host_patch(work, report)
+        need(ok, "PH the patch sequence of chswap.c and vwin.c on the host (mprotect failing on request):\n"
+             + text.strip())
         # O: the offer guard, armed
         (work / "waa").mkdir()
         (work / "waa/aap-ucp.aac.xml").write_text("DERIVED\n")
@@ -673,7 +719,7 @@ def main():
         if fails:
             print(f"FAIL aacfix gate: {len(fails)} case(s)", flush=True)
             return 1
-        print("PASS aacfix gate: S VH O A B K B2 B3 B4 C D E E2 E3 F P M K2 M2 M3 M4 L M5 G H Q V", flush=True)
+        print("PASS aacfix gate: S VH PH O A B K B2 B3 B4 C D E E2 E3 F P M K2 M2 M3 M4 L M5 G H Q V", flush=True)
         return 0
 
 

@@ -3,6 +3,9 @@
 `libwaa-aacfix.so` is preloaded into the stock `aap_service` only by the wireless candidate configuration
 (`aa-dr/packaging/common.sh stage_waa_candidate`: first in aap_service's `LD_PRELOAD`, in front of
 oem-aa-mod's `libpatch-aap_service.so` on the owner's car). A start with wireless off never loads it.
+Its four state files (`/tmp/waa-aac/state`, `video`, `chswap`, `vwin`) have one writer, `state.c`
+(`waa_state_write`: a private 0700 directory of this uid, `<name>.tmp` opened `O_NOFOLLOW` 0600 and truncated, renamed
+over `<name>`, removed on failure; cancellation off for the write).
 
 Why: in stream mode `aac` the receiver advertises an AAC-LC media sink (`waa/shim/CONTROL.md` v3.6). Android
 Auto sends the AudioSpecificConfig and then raw AAC access units; the stock player (`libaap_adplayer.so`,
@@ -72,7 +75,8 @@ AAC at 0x46238, `mov r6,#4` for PCM at 0x46240); the ServiceDiscoveryResponse li
 stock order is PCM (4) before AAC (15). When the offer guard lets the derived file through, chswap exchanges the two
 immediates in the running aap_service (pinned executable: first PT_LOAD at 0x8000 R+X size 0x1e3668, ET_EXEC, entry
 0x16d10, and the media codec branch 0x461fc..0x4620b plus both assignments; mprotect, two stores, mprotect back,
-`__clear_cache`): the AAC sink is listed first on channel 4, the PCM sink on 15 (`first=aac`; `/tmp/waa-aac/chswap`
+`__clear_cache`; the pinned-build check and this sequence are one hidden copy in `chswap.c` that `vwin.c` uses too,
+`waa_aap_exe`, `waa_pinned_text`, `waa_patch`, whose failure paths gate case PH drives): the AAC sink is listed first on channel 4, the PCM sink on 15 (`first=aac`; `/tmp/waa-aac/chswap`
 `aac-first`, else `mismatch`, `error why=...`, `skip why=exe`). The parse comes long before any session builds its
 sinks (the owner's car: 49.1 s and 75.8 s), so no thread runs that code meanwhile. The guidance sink (channel 5) and
 everything else of both media sinks stay as they were. Proof: `waa/tests/receiver` media cases (the stock
@@ -96,6 +100,10 @@ to unknown players sets `stream-mode` to `stock` for the next start (`why=aac-<w
 the mode is dormant in this release, no installer path writes it (INSTALL writes `stock`, `aa-dr/packaging/common.sh` `WAA_STREAM_DEFAULT`; TURN OFF, TURN ON and a
 rebaseline keep the file). A later release enables it by writing `aac` as the first line of `stream-mode`, which
 `aa-dr/packaging/common.sh` `waa_stream_prepare` keeps at TURN ON and a rebaseline and derives the files from.
+The state is written on the audio thread that changed a count, under the adapter's mutex (a tmpfs write of about
+800 bytes, at most about once a second), with cancellation disabled for the write (Fable F5: a cancelled audio
+thread would otherwise leave the mutex locked and stop every later push; gate case S). It stays there: handing it
+to the video publisher thread would change when the daemon and the gate see the counts.
 
 Arrival evidence (read-only, for the owner's questions "when and how long did the sound cut" and "what bitrate";
 the daemon never falls back on it): for AAC players and the PCM media player (stream 0xa03), each media push
@@ -141,36 +149,61 @@ and returns its value; a missing next definition returns the stock function's ow
 Hooks (all reached through `libaap_vdplayer.so`'s PLT; signatures from its disassembly: each takes the player
 record and its second word, the push also the data, size and a 64-bit timestamp on the stack):
 - `gst_media_video_player_appsrc_push_buffer(player, hi, data, size, ts)`: one call per H.264 message from
-  `aap_plat_vplayer_process_data`. Before the stock push: the arrival time, the size, the phone's own timestamp
-  (`ts`: aap_service's `AAPVideoPlayer::aap_videoplayer_push_buffer` hands it on unchanged through
-  `process_data`; the stock push does not use it; taken as microseconds, Android Auto's unit) and whether the
-  first slice NAL in its first 64 bytes is an IDR or SPS (a key frame); a nonzero return counts as `fails`.
+  `aap_plat_vplayer_process_data`. Before the stock push: the arrival time, the size and whether the first slice
+  NAL in its first 64 bytes is an IDR or SPS (a key frame); a nonzero return counts as `fails`. `ts` is not read:
+  the stock receiver puts its own dequeue time there, not the phone's, and the stock push does not use it.
 - `gst_element_factory_make`: for the factory `mfw_v4lsink` only (the stock display sink, `sync=FALSE`) a buffer
   probe on the new sink's `sink` pad that takes the time of each decoded frame reaching it and returns TRUE (the
   buffer passes untouched); every other element is made untouched.
 - `gst_media_video_player_play`: a (re)start, the next frame closes no gap. `gst_media_video_player_deinit`: the
-  record is published with `ended=1`; the next frame or play starts a new record (`sid`+1). Frames still reaching
-  the display after a deinit belong to no record.
+  record ends (`ended=1`) and is kept apart for its publication; the next frame or play starts a new record
+  (`sid`+1). Frames still reaching the display after a deinit belong to no record.
 
 Per frame: one clock read and a few additions under a mutex; per long gap (over 100 ms, among the ten longest) a
 walk of the last 128 arrivals for the second before it. State: `/tmp/waa-aac/video`, one line replaced by rename at
 the first arrival of each new second, at a play and at a deinit (at most about once a second, about 2 KB). Under the
 mutex both video hooks share, a publication only copies the published counts (about 2.4 KB); the line is formatted
 and written after it is released (hy4 R1). The once-a-second publication runs in a publisher thread of the library
-(started at the first frame: detached, 64 KiB stack, every signal blocked, waiting on a condition variable while
+(started at the first frame, play or deinit: detached, 64 KiB stack, every signal blocked, waiting on a condition variable while
 idle, ending with the process), which the arrival hook only wakes after the stock push: neither video thread
 formats or writes the file, so neither the display nor the receiver's acknowledgement of a frame to the phone waits
-for it (Codex A03); a publisher that falls behind misses a second. Without the thread (its creation failed) the
-arrival hook publishes after the stock push with a try-lock, never waiting. Play and deinit publish themselves.
+for it (Codex A03); a publisher that falls behind misses a second. Play and deinit only ask the publisher too (hy4
+F4: they ran a whole publication under the publisher's mutex, so a play at an app transition could wait for a
+stalled write): a play marks the current record, a deinit copies the ended record aside (under the mutex the hooks
+share, before a next frame can start the next record) and the publisher writes it first, then the current record if
+it is due. A deinit is in the file after at most the write running at that moment plus its own (two writes; on
+tmpfs well under a second, checked within 1 s by case V); the frames counted before the deinit are in it. A record
+kept aside is replaced only by the next deinit, so only a whole session shorter than one stalled write could be
+lost. Without the thread (its creation failed; the line says `pub=edges`, else `pub=thread`) the frames publish
+nothing (Codex P1: no formatting or file write on the frame path; their counts wait in memory) and play and deinit
+publish themselves with a try-lock, never waiting; when the lock is busy, its holder sees the request after its
+write. aap_service cancels its threads (deferred cancellation, Fable F5): no hook holds one of our mutexes across a
+cancellation point, and the one write that does run under a mutex on a stock thread (that fallback, the audio
+state below, chswap's state) runs with cancellation disabled, so a cancelled thread never leaves a lock behind (VH,
+S). A play without any frame is published whole (`starts=1 frames=0`, `sec=-1`, the four lists 64 zeros, `worst=-`),
+and its deinit keeps `starts=1` with `ended=1` (Codex V1; the daemon judges such a record, `waa/daemon/video.c`).
+The publisher thread: made with `PTHREAD_EXPLICIT_SCHED` and `SCHED_OTHER` (not the scheduling of the thread that
+asks first: aap_service runs some threads at real-time priorities; the inherited attributes only if the explicit ones
+are refused). Stack: its deepest call is the line of ten gaps; our frames are about 1 KB on ARM (`-fstack-usage`:
+`write_snap` 832 bytes, the 4 KiB line buffer is static, no other large automatic array) plus `snprintf`/`qsort` of
+libc; case VH measures the whole thread's high-water at about 11 KB of its 64 KiB in its AddressSanitizer build on
+x86-64 (larger frames than the car's), checked at most 16 KiB. A wake-up during a write is not lost (`q_want` is set
+again; the next pass sees it). After `fork()` (aap_service calls `system()`; the child execs at once) a hook run in
+the child would not wait on a lock held by the parent's publisher at the fork: no hook takes `p_mx` except with a
+try-lock; `v_mx` and `q_mx` are held only for a copy or a flag (VH forks during a stalled write and runs push, play
+and deinit in the child); no `pthread_atfork`. A process that exits during a write leaves `video.tmp`: the next
+start's first publication truncates and replaces it (`O_CREAT|O_TRUNC|O_NOFOLLOW`; VH).
 `starts` counts the plays the stock play took; `probe` counts the display probes installed since the last deinit
 (the session's own sink). The line holds the
 session counts (`frames out bytes keys fails frame_max gap100 gap250 gap500 gap_max gap_at out_gap100 out_gap250
 out_gap500 out_max out_at first_ms last_ms starts sid ended probe`), the per-second lists of the latest 64 seconds
 ending at `sec` (`fin fout kib fmax`: frames in, frames shown, KiB, largest message in KiB) and the ten longest gaps
-(`worst=at/gap/size/before_frames/before_kib/after_frames/after_kib/key/quiet/step,...` with `step` the phone's
-timestamp step across the gap in ms, `oworst=at/gap,...`), and the busiest 500 ms of the current and the previous
-clock minute by bytes (`burst=minute/at/frames/bytes_kib/arrival_ms/phone_ms,...`: a sliding window over the
-latest 128 arrivals, a few additions per frame). Frames after the latest publication in the same second reach the
+(`worst=at/gap/size/before_frames/before_kib/after_frames/after_kib/key/quiet,...`, `oworst=at/gap,...`), and the
+busiest 500 ms of the current and the previous clock minute by bytes (`burst=minute/at/frames/bytes_kib/arrival_ms,...`:
+a sliding window over the latest 128 arrivals, a few additions per frame). Every field is a count or a
+CLOCK_MONOTONIC time: ten long gaps make about 1.3 KB; only the types' extremes (20-digit times, 10-digit
+per-second counts) reach 4509 bytes, over the daemon's 4095, so a line that does not fit the 4096-byte buffer is
+not written at all (never a cut line; VH builds a 1024-byte buffer to see it, `VIDMON_LINE`). Frames after the latest publication in the same second reach the
 file with the next publication (the next second's first arrival, a play, the deinit); when the stream stops without
 a deinit, up to a second of them waits for it.
 
@@ -178,8 +211,8 @@ Gate: case V of `waa/tests/aacfix/run.sh` drives the stock push under qemu-user 
 decoder and sink, so the driver's appsrc feeds a filesink registered under the name `mfw_v4lsink`); case VH runs
 `vidmon.c` on the host with the two hooks on two threads and a stalled state directory. Not covered:
 the real `vpudec` and `mfw_v4lsink` (whether the probe sits on the car's sink pad shows as `probe=1` and `out` > 0
-in the car's rows), the phone's real messages (whether they start with an Annex B start code: `keys` > 0; whether
-its timestamps are microseconds: `step` about 33 between frames at 30 fps), and the cost on the i.MX6.
+in the car's rows), the phone's real messages (whether they start with an Annex B start code: `keys` > 0), and the
+cost on the i.MX6.
 
 ## Video window (`vwin.c`)
 

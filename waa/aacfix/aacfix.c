@@ -88,10 +88,6 @@
 #define GST_MESSAGE_STATE_CHANGED 0x40
 #define GST_STATE_PLAYING 4
 #define ADTS_MAX 8191 /* the 13-bit frame length */
-#ifndef WAA_AAC_DIR /* only the host test (waa/tests/aacfix/host_slots.c) moves it */
-#define WAA_AAC_DIR "/tmp/waa-aac"
-#endif
-#define DIR WAA_AAC_DIR
 #ifndef WAA_STREAM_DIR /* only the host test moves these two */
 #define WAA_STREAM_DIR "/data_persist/mx5-aa-dr/waa"
 #endif
@@ -106,6 +102,7 @@
 #define MEDIA 0xa03u     /* the media stream id (the player's configuration word 4) */
 #define SLOT 0xe774u     /* the stock library's activation record of stream 0xa03 (resolve) */
 #define ACTIVATED 0x69   /* a player's byte set by AudioActive, cleared by gst_media_audio_player_stop */
+#define NOT_PLAYING_MS 5000 /* a Start's audio not PLAYING by then: the daemon's aac-not-playing (daemon/stream.c) */
 
 static pthread_mutex_t g_mx = PTHREAD_MUTEX_INITIALIZER;
 static struct {
@@ -159,6 +156,7 @@ static const struct { const char *derived, *live; } g_xml[] = {
     {WAA_STREAM_DIR "/aap-plain.aac.xml", WAA_ETC_DIR "/aap_system_attributes.xml"}};
 static int g_offer, g_first; /* g_mx: 0 the derived file never opened, 1 AAC offered, 2 kept stock; 1 AAC first */
 int waa_chswap(void);      /* chswap.c */
+int waa_state_write(const char *name, const char *buf, size_t n); /* state.c */
 
 static long long mono_ms(void)
 {
@@ -221,14 +219,13 @@ __attribute__((constructor)) static void resolve(void)
     errno = e;
 }
 
-/* g_mx held. A private directory of this uid; the file replaced by rename. Errors are ignored: the counts
- * stay dirty, and the once-a-second rule counts from this attempt, so a failing file costs no more tries. */
+/* g_mx held. The state file (state.c: a private directory of this uid, replaced by rename). Errors are ignored: the
+ * counts stay dirty, and the once-a-second rule counts from this attempt, so a failing file costs no more tries.
+ * It runs on aap_service's audio threads, which it cancels (deferred; Fable F5): the writer turns cancellation off,
+ * so a cancelled thread never leaves g_mx locked (every later audio hook would wait for good). */
 static void publish_locked(void)
 {
-    struct stat st;
     g_published = mono_ms();
-    if (mkdir(DIR, 0700) && errno != EEXIST) return;
-    if (lstat(DIR, &st) || !S_ISDIR(st.st_mode) || st.st_uid != geteuid() || (st.st_mode & 077)) return;
     char b[1024]; /* the daemon reads up to 1023 bytes (waa/daemon/stream.c counters) */
     int n = snprintf(b, sizeof b,
         "aacfix=1 pid=%d resolved=%d aac_players=%u pcm_media_players=%u starts=%u configs=%u bad_config=%u "
@@ -243,12 +240,7 @@ static void publish_locked(void)
         C.reactivated, g_offer == 1 ? "aac" : g_offer == 2 ? "stock" : "-", g_offer != 1 ? "-" : g_first ? "aac" : "pcm", C.defaulted,
         C.asc[0] ? C.asc : "-", C.unknown_media_pushes, C.unplayed);
     if (n < 0 || n >= (int)sizeof b) return; /* never a cut line (the longest is about 800 bytes) */
-    int fd = open(DIR "/state.tmp", O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0600);
-    if (fd < 0) return;
-    int ok = write(fd, b, (size_t)n) == n;
-    close(fd);
-    if (!ok || rename(DIR "/state.tmp", DIR "/state")) unlink(DIR "/state.tmp");
-    else g_dirty = 0;
+    if (!waa_state_write("state", b, (size_t)n)) g_dirty = 0;
 }
 /* g_mx held; now: CLOCK_MONOTONIC ms or 0 (read here) */
 static void count_locked(unsigned *what, long long now)
@@ -361,7 +353,7 @@ EXPORT int gst_media_audio_player_play(void *p, int hi, int a, int b)
     if (aac) { /* the phone starts an AAC stream (set before the play: PLAYING may follow it at once) */
         long long now = mono_ms();
         /* the previous Start's audio never reached PLAYING within 5 s: kept, a quiet Start would erase it */
-        if (C.unit_ms && C.playing_ms < C.start_ms && now - C.unit_ms >= 5000) C.unplayed++;
+        if (C.unit_ms && C.playing_ms < C.start_ms && now - C.unit_ms >= NOT_PLAYING_MS) C.unplayed++;
         g_p[k].dflt = 0;
         C.start_ms = now;
         C.unit_ms = 0;

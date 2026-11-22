@@ -34,24 +34,13 @@ import time
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
+sys.path.append(str(HERE.parent / "blm"))  # last: blm/gate.py must not shadow receiver/gate.py (run() imports it)
+from phone import pb  # noqa: E402  (waa/tests/blm/phone.py)
 from stream_derive import derive  # noqa: E402
 
 AACFIX = HERE.parent.parent / "aacfix"
 ASOUND = ('pcm.androidautoMainAudio { type file slave.pcm "null" file "/tmp/out_player.raw" format "raw" }\n'
           'pcm.null { type null }\n')
-
-
-def pb(*pairs):
-    out = bytearray()
-    for number, value in pairs:
-        out += bytes([number << 3])
-        while True:
-            byte = value & 127
-            value >>= 7
-            out.append(byte | (128 if value else 0))
-            if not value:
-                break
-    return bytes(out)
 
 
 class Link:

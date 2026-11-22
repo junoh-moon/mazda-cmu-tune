@@ -39,7 +39,7 @@ HERE = Path(__file__).resolve().parent
 TESTS = HERE.parent
 sys.path[:0] = [str(TESTS / "receiver"), str(TESTS / "blm")]
 from fixture_pki import create_pki  # noqa: E402
-from gate import child, private_queue, wait_log, varint  # noqa: E402  (receiver/gate.py)
+from gate import child, fields, private_queue, wait_log  # noqa: E402  (receiver/gate.py)
 from peer import authenticate, client_hello, connect, discovery, version_request  # noqa: E402
 from phone import Phone, pb  # noqa: E402
 
@@ -54,19 +54,12 @@ class Fail(Exception):
 
 
 def decode(data):
-    """protobuf -> [(field, value)] (varint and length-delimited only, as the Config and Ack use)."""
-    out, pos = [], 0
-    while pos < len(data):
-        tag, pos = varint(data, pos)
-        if tag & 7 == 0:
-            value, pos = varint(data, pos)
-        elif tag & 7 == 2:
-            size, pos = varint(data, pos)
-            value, pos = data[pos:pos + size], pos + size
-        else:
-            raise Fail(f"unexpected wire type in {data.hex()}")
-        out.append((tag >> 3, value))
-    return out
+    """protobuf -> [(field, value)] (receiver/gate.py fields: varint and length-delimited only, as the Config and Ack
+    use); a malformed message fails the case, not the gate."""
+    try:
+        return list(fields(data))
+    except (ValueError, IndexError) as e:
+        raise Fail(f"malformed message {data.hex()}: {e}") from None
 
 
 def media_channels(response):

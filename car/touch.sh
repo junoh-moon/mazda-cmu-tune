@@ -247,7 +247,12 @@ ro_report() {
     [ "$ROOT_RW_AT_START" = yes ] || ! root_is_rw || RO_FAILED=1
     [ "$RO_FAILED" = 1 ] || return 0
     log_line 'readonly: root stays writable until the next restart'
-    note 'One last step did not finish.\nTurn the car off and on again.\n\nLogs: cmutune-touch-log.txt'
+    # only a restart of the CMU finishes it (an engine off and on does not restart the CMU: the
+    # car's own records): RESTART is offered here (owner rule 2026-11-22)
+    answer=0
+    ask_two 'One last step did not finish.\nRestart the CMU now to finish it?\n\nLogs: cmutune-touch-log.txt' LATER RESTART || answer=$?
+    [ "$answer" = 1 ] && do_restart
+    return 0
 }
 
 # Back to the original files (phase 1 off, mazda-aa-dr following them, profiler off, rollback
@@ -1369,20 +1374,25 @@ waa_reason_text() {
         *) printf '%s' 'it is not prepared.\nUse MORE, TOOLS, REINSTALL.';;
     esac
 }
-# The status screen for the last reading: W_TEXT and W_BTN (TURNON, TURNOFF or none). With
-# wireless on, every start is wireless until TURN OFF or REMOVE (owner decision 2026-11-21);
-# a stick without the wrapper offers no TURN ON / TURN OFF and says what turns it off instead.
+# The status screen for the last reading: W_TEXT and the buttons after BACK, W_MID and W_RIGHT
+# (empty: none). Places (owner): LEFT back, MIDDLE REFRESH where a re-read can change what the
+# screen says, RIGHT the one action. A state that only a restart makes take effect (on from the
+# next start; off in a start that ran wireless) offers RESTART on the right in every state (owner
+# rule 2026-11-22); "on from the next start" cannot change by a re-read, so its middle holds
+# TURN OFF there. With wireless on, every start is wireless until TURN OFF or REMOVE (owner
+# decision 2026-11-21); a stick without the wrapper offers no TURN ON / TURN OFF and says what
+# turns it off instead.
 waa_status_text() {
-    W_BTN=none
+    W_MID=REFRESH; W_RIGHT=; w_rst=no
     if [ "$WS" = unknown ]; then
-        if waa_on_stick; then W_TEXT="$WAA_UNSURE\nStay parked and press TURN OFF."; W_BTN=TURNOFF
+        if waa_on_stick; then W_TEXT="$WAA_UNSURE\nStay parked and press TURN OFF."; W_RIGHT='TURN OFF'
         else W_TEXT="$WAA_UNSURE\n$WAA_NO_OFF"; fi
         return 0
     fi
     case "$WS" in
         ready)
             W_TEXT='Wireless Android Auto is off.\nTurn it on to use it from the\nnext start on.'
-            W_BTN=TURNON; return 0;;
+            W_RIGHT='TURN ON'; return 0;;
         blocked|unavailable)
             W_TEXT="Wireless Android Auto can't be\nturned on: $(waa_reason_text)"
             [ "$WR" != needs_install ] || W_TEXT=$WAA_NEEDS_INSTALL
@@ -1397,7 +1407,7 @@ waa_status_text() {
                     *) W_TEXT='Wireless Android Auto is off.\nIt stops at the next restart.';;
                 esac
                 W_TEXT="$W_TEXT\nTo turn it on again, restart first."
-                return 0
+                W_RIGHT=RESTART; return 0
             fi
             case "$WT" in
                 running) W_TEXT='Wireless Android Auto is on\nand running.';;
@@ -1426,15 +1436,19 @@ waa_status_text() {
             esac;;
         on)
             case "$WR" in
-                '') W_TEXT='Wireless Android Auto is on.\nIt starts with the next start.'
+                '') W_TEXT='Wireless Android Auto is on.\nIt starts with the next start.'; w_rst=yes
                     [ "$W_GEN" != old ] || W_TEXT='Wireless Android Auto is on for\nthe next start only. For every\nstart, press INSTALL first.';;
                 latch) W_TEXT=$(waa_latch_text);;
                 *) W_TEXT="Wireless Android Auto is on, but it\ncan't start: $(waa_reason_text)";;
             esac;;
     esac
     # five lines at most: a long reason keeps its own way forward instead of the stick line
-    if waa_on_stick; then W_BTN=TURNOFF
-    elif [ "$(printf '%s' "$W_TEXT" | awk '{n += gsub(/\\n/, "")} END {print n + 1}')" -lt 5 ]; then W_TEXT="$W_TEXT\n$WAA_NO_OFF"; fi
+    if waa_on_stick; then
+        if [ "$w_rst" = yes ]; then W_MID='TURN OFF'; W_RIGHT=RESTART; else W_RIGHT='TURN OFF'; fi
+        return 0
+    fi
+    if [ "$(printf '%s' "$W_TEXT" | awk '{n += gsub(/\\n/, "")} END {print n + 1}')" -lt 5 ]; then W_TEXT="$W_TEXT\n$WAA_NO_OFF"; fi
+    [ "$w_rst" = no ] || W_MID=RESTART   # BACK | RESTART
 }
 # with the setting on, this start is not wireless for a reason of its own (a latch, AA DR, the
 # stick's parts) or wireless stopped in it
@@ -1515,6 +1529,16 @@ waa_turn_on() {
     note "$WAA_UNSURE\nNothing was restarted."
     return 0
 }
+# RESTART on a status screen: the car is read again at the press, and only a car that still
+# shows the same screen restarts. 1 = the CMU restarts.
+waa_restart() {
+    w_shown=$W_TEXT
+    waa_read "$W_FW"; waa_status_text
+    if [ "$W_TEXT" = "$w_shown" ]; then do_restart; return 1; fi
+    log_line "wireless: at RESTART the car reads $WS $WT $WN; no restart"
+    note 'The car changed meanwhile, so\nnothing was restarted.'
+    return 0
+}
 # The wireless status screens (2, 5-8), from the first screen's WIRELESS AA or, with wireless on
 # for the next start or unsure, before a screen that would end the session. $1 = the firmware word.
 # 0 = BACK; 1 = the CMU restarts.
@@ -1526,14 +1550,10 @@ waa_screens() {
     while [ "$w_rounds" -lt 40 ]; do
         w_rounds=$((w_rounds + 1))
         waa_read "$1"; waa_status_text
-        case "$W_BTN" in
-            TURNON) waa_ask "$W_TEXT" BACK REFRESH 'TURN ON';;
-            TURNOFF) waa_ask "$W_TEXT" BACK REFRESH 'TURN OFF';;
-            *) waa_ask "$W_TEXT" BACK REFRESH;;
-        esac
+        waa_ask "$W_TEXT" BACK "$W_MID" "$W_RIGHT"
         case "$answer" in
-            1) continue;;
-            2) ;;
+            1) w_act=$W_MID;;
+            2) w_act=$W_RIGHT;;
             9)  # an unusable screen while the outcome is unresolved: one more checked turn-off
                 if [ "$WAA_LATCH" = yes ] && [ "$w_once" = no ] && waa_on_stick; then
                     w_once=yes; log_line 'wireless: the status screen failed while unresolved; turning off'
@@ -1542,8 +1562,13 @@ waa_screens() {
                 return 0;;
             *) return 0;;
         esac
-        if [ "$W_BTN" = TURNOFF ]; then waa_turn_off || return 1; continue; fi
-        waa_turn_on || return 1
+        case "$w_act" in
+            REFRESH) ;;
+            'TURN OFF') waa_turn_off || return 1;;
+            'TURN ON') waa_turn_on || return 1;;
+            RESTART) waa_restart || return 1;;
+            *) return 0;;
+        esac
     done
     return 0
 }

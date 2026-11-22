@@ -758,8 +758,7 @@ def exercise(r, args, product, scenario):
                     f"stream mode not applied: {st}")
             row = r.logged(r"^\d+ stream mode=aac xml=derived media=none aac_frames=0 aac_err=0 aac_starts=0 "
                            r"playing=0 next=aac why=- misses=0 aac_bytes=0 pcm_bytes=0 audio_ms=0 gap200=0 "
-                           r"gap1000=0 gap_max=0 gap_at=- push_wait=0 wait_run=0 defaulted=0 config_len=0 first_len=0 "
-                           r"first_bytes=-$", actor.dm)
+                           r"gap1000=0 gap_max=0 gap_at=- push_wait=0 wait_run=0$", actor.dm)
             require((r.rig.dp / "mx5-aa-dr/waa/stream-mode").read_text() == "aac\n", "stream-mode changed")
             print(f"STREAM E2-aac: shim xml=derived stream=aac; daemon row: {row[0].split(' ', 1)[1]}", flush=True)
     if scenario == "E3":

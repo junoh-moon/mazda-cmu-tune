@@ -186,8 +186,8 @@ Build outputs are `waa/build/waa-daemon` and `waa/build/arm/waa-daemon`. Host co
 
 `stream.c` logs one row per offered wireless session and decides the next CMU start's stream mode
 (`waa/shim/CONTROL.md` v3.6, `waa/aacfix/README.md`):
-`stream mode=<aac|stock|-> xml=<derived|stock|-> media=<aac|pcm|none> aac_frames=<n> aac_err=<n> aac_starts=<n> playing=<0|1> next=<aac|stock|-> why=<reason|-> misses=<n> aac_bytes=<n> pcm_bytes=<n> audio_ms=<n> gap200=<n> gap1000=<n> gap_max=<ms> gap_at=<ms|-> push_wait=<n> wait_run=<n> defaulted=<n> config_len=<n> first_len=<n> first_bytes=<hex|->`.
-The last thirteen fields are the AAC adapter's evidence for this session (`waa/aacfix/README.md`), read from its
+`stream mode=<aac|stock|-> xml=<derived|stock|-> media=<aac|pcm|none> aac_frames=<n> aac_err=<n> aac_starts=<n> playing=<0|1> next=<aac|stock|-> why=<reason|-> misses=<n> aac_bytes=<n> pcm_bytes=<n> audio_ms=<n> gap200=<n> gap1000=<n> gap_max=<ms> gap_at=<ms|-> push_wait=<n> wait_run=<n>`.
+The last nine fields are the AAC adapter's evidence for this session (`waa/aacfix/README.md`), read from its
 state; an older adapter without them reads as 0 and `gap_at=-`. They never change the stream mode.
 - `aac_bytes`: payload bytes of the AAC access units the adapter wrapped (without the ADTS header).
 - `pcm_bytes`: payload bytes of the PCM media pushes (stream 0xa03).
@@ -201,11 +201,6 @@ state; an older adapter without them reads as 0 and `gap_at=-`. They never chang
 - `push_wait`: AAC pushes the stock push answered -2 this session (the buffer kept for later, ordinary between a
   Start and the audio manager's activation, or no GstBuffer); `wait_run`: of those, the ones since the last
   accepted push at the session's end: a large `wait_run` is a run of -2 that never recovered.
-- `defaulted`: AAC units framed with the receiver's advertised format (AAC-LC, 48 kHz, 2 channels) because no
-  configuration came. `config_len`: the size in bytes of the last configuration taken (0 none). `first_len`,
-  `first_bytes`: the length and the first two bytes (hex) of the first buffer after the phone's latest AAC Start
-  in this session (`-` without one): `1190` is the AAC-LC 48 kHz stereo configuration, `fff1`/`fff9` ADTS, other
-  values a raw unit.
 A pause by the owner is no gap: it shows as one more `aac_starts` (AAC) and as play time missing from `audio_ms`.
 The adapter publishes at most about once a second, so up to about a second of the session's end can fall into the
 next row's counts.

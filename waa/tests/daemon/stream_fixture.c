@@ -165,20 +165,20 @@ static void arrivals(const char *aac)
                   "gap_max=420 gap_at=123456");
     stream_session_end(1, 1);
     CHECK(last_row("aac_frames=0 aac_err=0 aac_starts=0 playing=0 next=aac why=- misses=0 aac_bytes=20000 pcm_bytes=0 "
-                  "audio_ms=1066 gap200=1 gap1000=0 gap_max=420 gap_at=123456 push_wait=0 wait_run=0 defaulted=0 config_len=0 first_len=0 first_bytes=-"), "the first arrival row");
+                  "audio_ms=1066 gap200=1 gap1000=0 gap_max=420 gap_at=123456 push_wait=0 wait_run=0"), "the first arrival row");
     put(aac, AAC8 "wrapped=2850 pcm_media_pushes=0 aac_bytes=1220000 pcm_bytes=0 audio_ms=61066 gap200=4 gap1000=2 "
                   "gap_max=2600 gap_at=170000");
     stream_session_end(1, 1);
     CHECK(last_row("aac_frames=2800 aac_err=0 aac_starts=0 playing=0 next=aac why=- misses=0 aac_bytes=1200000 pcm_bytes=0 "
-                  "audio_ms=60000 gap200=3 gap1000=2 gap_max=2600 gap_at=170000 push_wait=0 wait_run=0 defaulted=0 config_len=0 first_len=0 first_bytes=-"), "deltas and the new longest gap");
+                  "audio_ms=60000 gap200=3 gap1000=2 gap_max=2600 gap_at=170000 push_wait=0 wait_run=0"), "deltas and the new longest gap");
     /* nothing arrived since: the old longest gap is not repeated */
     stream_session_end(1, 1);
     CHECK(last_row("aac_frames=0 aac_err=0 aac_starts=0 playing=0 next=aac why=- misses=0 aac_bytes=0 pcm_bytes=0 "
-                  "audio_ms=0 gap200=0 gap1000=0 gap_max=0 gap_at=- push_wait=0 wait_run=0 defaulted=0 config_len=0 first_len=0 first_bytes=-"), "a stale longest gap was reported again");
+                  "audio_ms=0 gap200=0 gap1000=0 gap_max=0 gap_at=- push_wait=0 wait_run=0"), "a stale longest gap was reported again");
     put(aac, AAC8 "wrapped=2850 pcm_media_pushes=500 aac_bytes=1220000 pcm_bytes=4096000 audio_ms=82399 gap200=4 "
                   "gap1000=2 gap_max=310 gap_at=250000");
     stream_session_end(1, 1);
-    CHECK(last_row("aac_bytes=0 pcm_bytes=4096000 audio_ms=21333 gap200=0 gap1000=0 gap_max=310 gap_at=250000 push_wait=0 wait_run=0 defaulted=0 config_len=0 first_len=0 first_bytes=-"),
+    CHECK(last_row("aac_bytes=0 pcm_bytes=4096000 audio_ms=21333 gap200=0 gap1000=0 gap_max=310 gap_at=250000 push_wait=0 wait_run=0"),
           "a new player's smaller longest gap");
     printf("ok the arrival fields: bytes, play time and gap counts per session, the longest gap and when it ended only "
            "when new, an older adapter state reads as none\n");
@@ -199,7 +199,7 @@ static void files(void)
              "no_config=0 bad_config=0 playing=2 start_ms=5 playing_ms=6\n");
     stream_session_end(1, 1);
     CHECK(has_row("stream mode=aac xml=derived media=aac aac_frames=300 aac_err=0 aac_starts=1 playing=1 next=aac why=- misses=0 "
-                  "aac_bytes=0 pcm_bytes=0 audio_ms=0 gap200=0 gap1000=0 gap_max=0 gap_at=- push_wait=0 wait_run=0 defaulted=0 config_len=0 first_len=0 first_bytes=-\n"),
+                  "aac_bytes=0 pcm_bytes=0 audio_ms=0 gap200=0 gap1000=0 gap_max=0 gap_at=- push_wait=0 wait_run=0\n"),
           "row of a good AAC session missing (an older adapter state without the arrival fields reads as none)");
     CHECK(!strcmp(mode_text(), "aac\n"), "mode changed: %s", mode_text());
     put(aac, "aacfix=1 pid=7 resolved=1 aac_players=1 starts=2 configs=2 wrapped=320 errors=1 push_fail=0 oversize=0 "
@@ -248,7 +248,7 @@ static void files(void)
     stream_offer_start(); /* the wired PCM above came before this offer */
     stream_session_end(1, 1);
     CHECK(!strcmp(mode_text(), "aac\n") && last_row("next=aac why=- misses=0 aac_bytes=0 pcm_bytes=0 audio_ms=0 gap200=0 "
-          "gap1000=0 gap_max=0 gap_at=- push_wait=0 wait_run=0 defaulted=0 config_len=0 first_len=0 first_bytes=-"), "PCM from before the offer charged to it: %s", mode_text());
+          "gap1000=0 gap_max=0 gap_at=- push_wait=0 wait_run=0"), "PCM from before the offer charged to it: %s", mode_text());
     put(aac, "aacfix=1 pid=10 resolved=1 aac_players=1 pcm_media_players=1 pcm_media_pushes=1200 starts=0 wrapped=0\n");
     stream_session_end(1, 1);
     CHECK(!strcmp(mode_text(), "stock\nwhy=phone-pcm\n"), "PCM of the offer itself not judged: %s", mode_text());
@@ -257,20 +257,11 @@ static void files(void)
     stream_session_end(1, 1);
     put(aac, "aacfix=1 pid=10 resolved=1 pcm_media_pushes=1200 starts=0 wrapped=0 push_wait=340 wait_run=300\n");
     stream_session_end(1, 1);
-    CHECK(last_row("gap_max=0 gap_at=- push_wait=300 wait_run=300 defaulted=0 config_len=0 first_len=0 first_bytes=-"), "the -2 fields");
-    /* what the phone sent after its latest Start: the first buffer's length and first two bytes, the size of a
-     * configuration taken, and the units wrapped with the advertised default format */
-    put(aac, "aacfix=1 pid=11 resolved=1 starts=1 start_ms=2000 playing=1 playing_ms=2100 wrapped=600 defaulted=600 "
-             "config_len=0 first_len=371 first_bytes=2117\n");
-    stream_session_end(1, 1);
-    CHECK(last_row("push_wait=0 wait_run=0 defaulted=600 config_len=0 first_len=371 first_bytes=2117"), "first buffer fields");
-    /* no Start in this session: the last Start's first buffer is not repeated */
-    stream_session_end(1, 1);
-    CHECK(last_row("defaulted=0 config_len=0 first_len=0 first_bytes=-"), "a stale first buffer was reported");
+    CHECK(last_row("gap_max=0 gap_at=- push_wait=300 wait_run=300"), "the -2 fields");
     /* the latest Start's first audio (unit_ms) is what PLAYING is judged against, ADTS frames included */
     put(mode, "aac\n");
     put(aac, "aacfix=1 pid=9 resolved=1 aac_players=1 starts=1 configs=0 wrapped=0 adts=300 errors=0 push_fail=0 "
-             "oversize=0 no_config=0 bad_config=0 playing=0 start_ms=3000 unit_ms=3500 playing_ms=0\n");
+             "oversize=0 no_config=0 bad_config=0 playing=0 start_ms=1000 unit_ms=1500 playing_ms=0\n");
     stream_session_end(1, 1);
     CHECK(has_row("aac_starts=1 playing=0 next=stock why=aac-not-playing"), "ADTS without PLAYING was not judged");
     CHECK(!strcmp(mode_text(), "stock\nwhy=aac-not-playing\n"), "mode: %s", mode_text());

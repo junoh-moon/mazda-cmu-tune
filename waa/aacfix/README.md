@@ -11,24 +11,16 @@ appsrc -> aacparse -> beepdec) cannot parse raw units and plays silence. The ada
 What it touches: only players whose config codec word is AAC (1..2). Per player, the first buffer after
 `gst_media_audio_player_play` is the configuration (the stock aap_service replays the configuration at the
 front of the queue at each playback start, AudioDataWorkItem::run) and is taken only if it parses as an AAC-LC
-AudioSpecificConfig (by its leading bits: object type 2, a tabled sampling index, 1..7 channels, at most 16
-bytes, so also one with SBR/PS extension signalling; its size is `config_len`); every later buffer is an access
-unit. Without a configuration (the owner's Galaxy S25 sent none the adapter accepted in any of four Starts on
-2026-11-23, `aa-dr/private-data/vehicle-logs/cmu-20261123-f7c4`: raw units, no sound), units are framed with
-the receiver's only advertised AAC type, AAC_LC_48KHZ_2 (AAC-LC, sampling index 3, 2 channels), counted in
-`defaulted`; a valid configuration after a later Start replaces it. ADTS frames pass as they came; a unit too
-large for ADTS passes unchanged (`oversize`). The latest Start's first buffer is recorded (`first_len`,
-`first_bytes`: its length and first two bytes, which identify the format). PCM players and every other call
-pass through untouched. The
+AudioSpecificConfig; every later buffer is an access unit. Before a configuration, and for a unit too large for
+ADTS, buffers pass unchanged and are counted. PCM players and every other call pass through untouched. The
 next definitions are resolved in the constructor. A configuration belongs to one player object: it is kept
 across that object's Stop/Start and dropped when the stock player registers a new AAC player's bus watch (its
 construction), so a new player at a freed player's address does not inherit it.
 
 Counters: `/tmp/waa-aac/state` (one line: `starts configs bad_config no_config wrapped adts oversize push_fail
 errors playing start_ms playing_ms aac_players pcm_media_players pcm_media_pushes aac_bytes pcm_bytes audio_ms
-gap200 gap1000 gap_max gap_at unit_ms push_wait wait_run defaulted config_len first_len first_bytes`; `no_config`
-and `bad_config` stay 0 since units are framed with the advertised format), read by the daemon per session
-(`waa/daemon/stream.c`): an error, a failed or oversize push, or no PLAYING within
+gap200 gap1000 gap_max gap_at unit_ms push_wait wait_run`), read by the daemon per session
+(`waa/daemon/stream.c`): an error, a failed or oversize push, a missing/invalid configuration, or no PLAYING within
 5 s of the first audio after the phone's latest AAC Start (`unit_ms`, wrapped or ADTS, cleared at each Start) sets `stream-mode` to `stock` for the next start (`why=aac-<what>`);
 only a new INSTALL or TURN OFF then TURN ON sets `aac` again.
 

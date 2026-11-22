@@ -122,3 +122,42 @@ G, H and Q check the gap fields against the driver's own clock around each push,
 Only the car can show: whether the phone opens the AAC sink, its bitrate (now in the row: `aac_bytes` over
 `audio_ms`), the i.MX6 decoder's timing and CPU, the real ALSA device and the audio manager's AudioActive, and
 whether the gaps the row records are what the owner hears as cuts.
+
+## Video measurement (`vidmon.c`)
+
+The same library measures the stock video path, read-only, for the daemon's `video` rows
+(`waa/daemon/README.md` "Reading a parked trial"). Every hook calls the next definition with the same arguments
+and returns its value; a missing next definition returns the stock function's own failure code (1).
+
+Hooks (all reached through `libaap_vdplayer.so`'s PLT; signatures from its disassembly: each takes the player
+record and its second word, the push also the data, size and a 64-bit timestamp on the stack):
+- `gst_media_video_player_appsrc_push_buffer(player, hi, data, size, ts)`: one call per H.264 message from
+  `aap_plat_vplayer_process_data`. Before the stock push: the arrival time, the size, the phone's own timestamp
+  (`ts`: aap_service's `AAPVideoPlayer::aap_videoplayer_push_buffer` hands it on unchanged through
+  `process_data`; the stock push does not use it; taken as microseconds, Android Auto's unit) and whether the
+  first slice NAL in its first 64 bytes is an IDR or SPS (a key frame); a nonzero return counts as `fails`.
+- `gst_element_factory_make`: for the factory `mfw_v4lsink` only (the stock display sink, `sync=FALSE`) a buffer
+  probe on the new sink's `sink` pad that takes the time of each decoded frame reaching it and returns TRUE (the
+  buffer passes untouched); every other element is made untouched.
+- `gst_media_video_player_play`: a (re)start, the next frame closes no gap. `gst_media_video_player_deinit`: the
+  record is published with `ended=1`; the next frame or play starts a new record (`sid`+1). Frames still reaching
+  the display after a deinit belong to no record.
+
+Per frame: one clock read and a few additions under a mutex; per long gap (over 100 ms, among the ten longest) a
+walk of the last 128 arrivals for the second before it. State: `/tmp/waa-aac/video`, one line replaced by rename at
+the first event of each new second, at a play and at a deinit (at most about once a second, about 2 KB): the
+session counts (`frames out bytes keys fails frame_max gap100 gap250 gap500 gap_max gap_at out_gap100 out_gap250
+out_gap500 out_max out_at first_ms last_ms starts sid ended probe`), the per-second lists of the latest 64 seconds
+ending at `sec` (`fin fout kib fmax`: frames in, frames shown, KiB, largest message in KiB) and the ten longest gaps
+(`worst=at/gap/size/before_frames/before_kib/after_frames/after_kib/key/quiet/step,...` with `step` the phone's
+timestamp step across the gap in ms, `oworst=at/gap,...`), and the busiest 500 ms of the current and the previous
+clock minute by bytes (`burst=minute/at/frames/bytes_kib/arrival_ms/phone_ms,...`: a sliding window over the
+latest 128 arrivals, a few additions per frame). Frames after the latest publication in the same second reach the
+file with the next publication (the next second's first frame, a play, the deinit); when the stream stops without
+a deinit, up to a second of them waits for it.
+
+Gate: case V of `waa/tests/aacfix/run.sh` drives the stock push under qemu-user (the stock init needs the i.MX
+decoder and sink, so the driver's appsrc feeds a filesink registered under the name `mfw_v4lsink`). Not covered:
+the real `vpudec` and `mfw_v4lsink` (whether the probe sits on the car's sink pad shows as `probe=1` and `out` > 0
+in the car's rows), the phone's real messages (whether they start with an Annex B start code: `keys` > 0; whether
+its timestamps are microseconds: `step` about 33 between frames at 30 fps), and the cost on the i.MX6.

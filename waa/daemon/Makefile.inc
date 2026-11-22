@@ -55,7 +55,7 @@ $(ARM_BUILD)/radio-fixture.so: tests/daemon/kernel_fixture.c
 	@mkdir -p $(@D)
 	$(ARM_CC) $(DAEMON_FLAGS) $(ARM_FLAGS) -I$(ARM_SYSROOT)/usr/include/dbus-1.0 -I$(ARM_SYSROOT)/usr/lib/dbus-1.0/include -fPIC -shared -DTEST_PRELOAD $< -ldl -o $@
 
-$(BUILD)/test_storage: tests/daemon/storage_fixture.c shim/sha256.c daemon/storage.c daemon/snapshot.c daemon/resources.c $(DAEMON_HEADERS)
+$(BUILD)/test_storage: tests/daemon/storage_fixture.c shim/sha256.c daemon/storage.c daemon/snapshot.c daemon/resources.c daemon/video.c $(DAEMON_HEADERS)
 	@mkdir -p $(@D)
 	$(CC) $(DAEMON_FLAGS) $(DBUS_CFLAGS) $(filter %.c,$^) -Wl,--wrap=write,--wrap=fsync,--wrap=rename,--wrap=statvfs -o $@
 .PHONY: test-storage
@@ -63,10 +63,18 @@ test-storage: $(BUILD)/test_storage
 	$(PYTHON) tests/daemon/test_storage.py $(abspath $(BUILD))/test_storage
 test: test-storage
 
-$(BUILD)/stream_fixture: tests/daemon/stream_fixture.c daemon/stream.c daemon/storage.c daemon/snapshot.c daemon/resources.c shim/sha256.c wpp/wpp_pty.c $(CORE) $(DAEMON_HEADERS)
+$(BUILD)/stream_fixture: tests/daemon/stream_fixture.c daemon/stream.c daemon/storage.c daemon/snapshot.c daemon/resources.c daemon/video.c shim/sha256.c wpp/wpp_pty.c $(CORE) $(DAEMON_HEADERS)
 	@mkdir -p $(@D)
 	$(CC) $(DAEMON_FLAGS) -Idaemon $(DBUS_CFLAGS) $(filter %.c,$^) $(DBUS_LIBS) -lrt -o $@
 .PHONY: test-stream
 test-stream: $(BUILD)/stream_fixture
 	$(PYTHON) tests/daemon/test_stream.py $(abspath $(BUILD))/stream_fixture
 test: test-stream
+
+$(BUILD)/video_fixture: tests/daemon/video_fixture.c daemon/video.c daemon/storage.c daemon/snapshot.c daemon/resources.c shim/sha256.c $(DAEMON_HEADERS)
+	@mkdir -p $(@D)
+	$(CC) $(DAEMON_FLAGS) -Idaemon $(DBUS_CFLAGS) $(filter %.c,$^) -o $@
+.PHONY: test-video
+test-video: $(BUILD)/video_fixture
+	$(PYTHON) tests/daemon/test_video.py $(abspath $(BUILD))/video_fixture
+test: test-video

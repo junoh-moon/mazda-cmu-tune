@@ -674,7 +674,8 @@ stage_waa_candidate() {
     awk -v action=add -v token="$WAA_AAC_TOKEN" -v target_service=aap_service -f "$HERE/edit_service.awk" "$waa_back" > "$waa_cand" || return 1
     # The three differences, where they belong: the shim before our preload in
     # jciAAPA, the waa XML on the stock normal bds arguments, the AAC adapter
-    # first in aap_service's preload (waa/aacfix; inert unless stream mode aac).
+    # first in aap_service's preload (waa/aacfix: the AAC adapter, inert unless stream mode aac,
+    # and the read-only video measurement, waa/aacfix/vidmon.c).
     [ "$(grep -c -F "env_value=\"$WAA_TOKEN:$TOKEN" "$waa_cand")" = 1 ] || return 1
     [ "$(grep -c -F "env_value=\"$WAA_AAC_TOKEN" "$waa_cand")" = 1 ] || return 1
     [ "$(grep -c -F "args=\"-interface dbus -configFilePath $WAA_XML\"" "$waa_cand")" = 1 ] || return 1

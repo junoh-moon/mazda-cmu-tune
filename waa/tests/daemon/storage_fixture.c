@@ -84,6 +84,44 @@ int __wrap_statvfs(const char *path, struct statvfs *v)
     }
     return rc;
 }
+/* The aap_service preload's video state (waa/aacfix/vidmon.c layout, the keys checked against the real
+   preload by the aacfix gate) as a 30 fps session leaves it: written before each minute sample, and at
+   the end; ten long arrival gaps and ten display gaps early in the session, written once. */
+static void video_state(int last)
+{
+    static char text[4096];
+    const char *dir = getenv("WAA_AAC_DIR");
+    if (!dir)
+        return;
+    long long sec = now / 1000;
+    int at = snprintf(text, sizeof text,
+        "vidmon=1 pid=3733 resolved=1 probe=1 sid=1 ended=%d starts=1 frames=%lld out=%lld bytes=%lld keys=%lld "
+        "fails=0 frame_max=98765 gap100=123 gap250=45 gap500=6 gap_max=1234 gap_at=1000123456 out_gap100=234 "
+        "out_gap250=56 out_gap500=7 out_max=2345 out_at=1000234567 first_ms=1000000500 last_ms=%lld sec=%lld",
+        last, sec * 30, sec * 30, sec * 300000, sec / 2, (long long)now, sec);
+    const char *names[] = {" fin=", " fout=", " kib=", " fmax="};
+    unsigned values[] = {30, 30, 293, 41};
+    for (unsigned k = 0; k < 4; k++) {
+        at += snprintf(text + at, sizeof text - at, "%s", names[k]);
+        for (unsigned i = 0; i < 64; i++)
+            at += snprintf(text + at, sizeof text - at, "%s%u", i ? "," : "", values[k]);
+    }
+    at += snprintf(text + at, sizeof text - at, " worst=");
+    for (unsigned i = 0; i < 10; i++)
+        at += snprintf(text + at, sizeof text - at, "%s%lld/%u/48213/25/176/30/390/1/15000/33", i ? "," : "",
+                       1000100000LL + i * 1000, 1234 - i);
+    at += snprintf(text + at, sizeof text - at, " oworst=");
+    for (unsigned i = 0; i < 10; i++)
+        at += snprintf(text + at, sizeof text - at, "%s%lld/%u", i ? "," : "", 1000200000LL + i, 2345 - i);
+    at += snprintf(text + at, sizeof text - at, " burst=%lld/%lld/31/1180/495/1000,0/0/0/0/0/0", sec / 60,
+                   (long long)now - 30000);
+    char path[512], tmp[520];
+    snprintf(path, sizeof path, "%s/video", dir);
+    snprintf(tmp, sizeof tmp, "%s.tmp", path);
+    FILE *f = fopen(tmp, "w");
+    if (f && fprintf(f, "%s\n", text) > 0 && !fclose(f))
+        rename(tmp, path);
+}
 static const char *fixture_boot(void)
 {
     const char *boot = getenv("FIXTURE_BOOT");
@@ -108,11 +146,13 @@ int main(int argc, char **argv)
                 now += 1000;
                 link_tick(&until);
             }
+            video_state(0);
             resource_sample("wireless", SAMPLE_MINUTE);
             /* The radio probe's row as test_daemon.py's car fixture makes it
                (test_wireless_link_rows); the probe itself runs from main.c. */
             note("radio sta=1 sig=-45 txr=65.0 ina=304 mcs=7 sgi=1 noise=-92 rtt=1.234/62.345/203.456 rx=3/3");
         }
+        video_state(1);
         resource_sample("wireless", SAMPLE_END);
         note("last_session_row");
         return 0;

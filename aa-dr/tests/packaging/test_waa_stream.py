@@ -1,9 +1,10 @@
 """Wireless stream mode, installer side (aa-dr/packaging/common.sh waa_stream_*; waa/shim/CONTROL.md
 "Stream mode"): the derived receiver attribute files and stream-mode exist only while wireless is on.
 
-INSTALL (which turns wireless on, owner 2026-11-22) and TURN ON write them (stream-mode aac, lifting a
-stock fallback); a rebaseline derives again and keeps the mode; TURN OFF, REMOVE (menu 4) and an
-install that does not prepare wireless leave none of them. Each derived file is the LIVE /etc file (the stock NA 74.00.324A
+INSTALL (which turns wireless on, owner 2026-11-22) writes them (stream-mode aac, lifting a stock
+fallback); TURN ON and a rebaseline derive again and keep the mode; TURN OFF removes the derived files
+and keeps the mode file; REMOVE (menu 4) and an install that does not prepare wireless leave none of
+them. Each derived file is the LIVE /etc file (the stock NA 74.00.324A
 attribute files, copied into the fixture root from MX5DR_STOCK_ROOT) with a header line and the media
 type changed, nothing else (the video settings byte for byte); a live file in which the media type is
 not found exactly once gives no file.
@@ -80,11 +81,22 @@ class Stream(w.WithGuard):
         self.menu1()
         self.assertEqual(self.mode(), 'aac\n')
         self.check_derived()
-        # TURN OFF: nothing left; TURN ON again: aac
+        # TURN OFF and TURN ON keep the mode file (the daemon judges the stopped session after TURN OFF
+        # removed the setting, and the owner's "turn it off, turn it on" must not bring a broken AAC back):
+        # aac stays aac, a lowered stock stays stock; only the derived files go and come back
+        self.assertEqual(self.outcome(self.script('waa_arm.sh', '--cancel')), (0, 'waa_arm_result=canceled'))
+        self.assertEqual(self.files(), ['stream-mode'])
+        self.assertEqual(self.mode(), 'aac\n')
+        self.turn_on()
+        self.assertEqual(self.mode(), 'aac\n')
         (self.base / 'waa/stream-mode').write_text('stock\nwhy=aac-not-playing\n')
         self.assertEqual(self.outcome(self.script('waa_arm.sh', '--cancel')), (0, 'waa_arm_result=canceled'))
-        self.assertEqual(self.files(), [])
+        self.assertEqual(self.files(), ['stream-mode'])
         self.turn_on()
+        self.assertEqual(self.files(), ['aap-plain.aac.xml', 'aap-ucp.aac.xml', 'stream-mode'])
+        self.assertEqual(self.mode(), 'stock\nwhy=aac-not-playing\n')
+        # a new INSTALL lifts it again
+        self.menu1()
         self.assertEqual(self.mode(), 'aac\n')
         # REMOVE (menu 4)
         r = self.i.fx.run_script('uninstall.sh')

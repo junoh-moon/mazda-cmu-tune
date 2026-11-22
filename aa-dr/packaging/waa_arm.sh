@@ -95,7 +95,7 @@ case "$rc:$armed" in
     0:ok) waa_owner_off_clear || echo 'Warning: cannot remove the earlier turn-off record; wireless AA is on.'
           if [ "$waa_was" = on ]; then echo 'Wireless AA was on already; nothing new.'; result already_pending; exit 0; fi
           result armed
-          waa_stream_sync 1 || : # TURN ON: the derived files, stream mode aac (lifts a stock fallback)
+          waa_stream_sync 0 || : # TURN ON: the derived files; a lowered stream-mode stays (INSTALL lifts it)
           echo 'Wireless AA is on from the next CMU boot until it is turned off (menu 4 too).' || :
           exit 0;;
     2:?*) echo "Wireless AA not authorized: $armed"; checked_off "$armed";;

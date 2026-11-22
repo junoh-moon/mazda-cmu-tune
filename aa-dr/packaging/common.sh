@@ -812,12 +812,13 @@ waa_stream_prepare() {
         chmod 0600 "$BASE/waa/stream-mode.new.$$" && { [ -n "$ROOT" ] || chown 0 "$BASE/waa/stream-mode.new.$$"; } &&
         mv -f "$BASE/waa/stream-mode.new.$$" "$BASE/waa/stream-mode"
 }
-# TURN OFF, REMOVE and every install that does not prepare wireless.
+# REMOVE and every install that does not prepare wireless; with keep-mode (TURN OFF) the derived files only.
 waa_stream_remove() {
     [ -d "$BASE/waa" ] && [ ! -L "$BASE/waa" ] || return 0
-    for waa_s in $WAA_STREAM_FILES stream-mode; do
+    for waa_s in $WAA_STREAM_FILES; do
         remove_entry "$BASE/waa/$waa_s" || return 1
     done
+    [ "${1:-}" = keep-mode ] || remove_entry "$BASE/waa/stream-mode"
 }
 # A current base stick has the two recovery digests, without the optional
 # scripts. Only use installed code of the revision this stick understands.
@@ -907,7 +908,9 @@ waa_guard_off() {
         case "$waa_answer" in waa_cancel=absent|waa_cancel=revoked) waa_off=${waa_answer#waa_cancel=};; esac
     fi
     [ "$waa_off" != unclear ] || return 1
-    waa_stream_remove || : # off: no derived file, no mode file (menu 6 removes leftovers)
+    # off: no derived file. stream-mode stays: the daemon judges the stopped session after this, and a
+    # later TURN ON must not bring back an AAC it lowered (REMOVE and INSTALL remove or rewrite it)
+    waa_stream_remove keep-mode || :
 }
 waa_disarm() {
     if [ ! -d "$BASE/guard" ] || [ -L "$BASE/guard" ]; then return 0; fi

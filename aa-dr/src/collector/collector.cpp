@@ -23,6 +23,8 @@
 #include <unistd.h>
 
 #include <sys/file.h>
+#include <sys/inotify.h>
+#include <poll.h>
 #include <pwd.h>
 #include <grp.h>
 #ifndef MX5_COLLECTOR_TESTING
@@ -372,18 +374,29 @@ void owner_log(Journal &j, DBusConnection *c) {
   }
   dbus_message_unref(r);
 }
-void sensor_log(Journal &j, DBusConnection *c, uint64_t serial) {
+// The poll row's content is constant since the SMDB is no longer read, so it
+// is a heartbeat: written at the first sample, then when a sample begins
+// POLL_HEARTBEAT_NS or more after the previous one (2026-11-22 drive: 1,019
+// identical rows, 49 % of the collector file). Its only liveness reader,
+// trial_status.awk collector_poll_recent, accepts an end_ns up to 8 s old;
+// 4 s plus one sample (1.01 s typical, 3.5 s the slowest seen in the
+// drive) stays inside it. seq stays the sample serial.
+uint64_t poll_heartbeat_ns = 4000000000ULL;   // tests shorten it
+void sensor_log(Journal &j, DBusConnection *c, uint64_t serial, uint64_t *last_poll) {
   char line[4096];
   uint64_t begin = clock_ns(0);
-  snprintf(line, sizeof line,
-           "{\"kind\":\"poll\",\"seq\":%llu,\"begin_ns\":%llu,\"end_ns\":%llu,"
-           "\"speed_raw\":\"smdb_disabled\",\"yaw_raw\":\"smdb_disabled\","
-           "\"gear_raw\":\"smdb_disabled\","
-           "\"freshness\":\"unproven_poll\",\"quality\":\"unknown\",\"assist_"
-           "ready\":false}",
-           (unsigned long long)serial, (unsigned long long)begin,
-           (unsigned long long)clock_ns(0));
-  j.line(line);
+  if (!serial || begin - *last_poll >= poll_heartbeat_ns) {
+    *last_poll = begin;
+    snprintf(line, sizeof line,
+             "{\"kind\":\"poll\",\"seq\":%llu,\"begin_ns\":%llu,\"end_ns\":%llu,"
+             "\"speed_raw\":\"smdb_disabled\",\"yaw_raw\":\"smdb_disabled\","
+             "\"gear_raw\":\"smdb_disabled\","
+             "\"freshness\":\"unproven_poll\",\"quality\":\"unknown\",\"assist_"
+             "ready\":false}",
+             (unsigned long long)serial, (unsigned long long)begin,
+             (unsigned long long)clock_ns(0));
+    j.line(line);
+  }
   DBusMessage *r = call(c, "com.jci.lds.data", "/com/jci/lds/data",
                         "com.jci.lds.data", "GetPosition");
   if (r) {
@@ -494,6 +507,7 @@ int main(int argc, char **argv) {
     else if (!strcmp(argv[i], "--root") && i + 1 < argc) root = argv[++i];
     else if (!strcmp(argv[i], "--bus-address") && i + 1 < argc) bus_address = argv[++i];
     else if (!strcmp(argv[i], "--samples") && i + 1 < argc) max_samples = unsigned(atoi(argv[++i]));
+    else if (!strcmp(argv[i], "--poll-heartbeat-ms") && i + 1 < argc) poll_heartbeat_ns = strtoull(argv[++i], 0, 10) * 1000000ULL;
     else if (!strcmp(argv[i], "--bca-bus-address") && i + 1 < argc) bca_bus_address = argv[++i];
     else if (!strcmp(argv[i], "--pimu-proc-root") && i + 1 < argc) pimu_proc = argv[++i];
     else if (!strcmp(argv[i], "--pimu-ready-flag") && i + 1 < argc) pimu_ready = argv[++i];
@@ -594,7 +608,16 @@ int main(int argc, char **argv) {
   journal.line(line);
   journal.flush();
   DBusConnection *connection = 0;
-  uint64_t serial = 0, started = clock_ns(0);
+  uint64_t serial = 0, started = clock_ns(0), last_poll = 0;
+  // Without the receiver the wait is one sleep per sample: an inotify watch
+  // on logs/ wakes it when stop_collector.sh creates the marker, and a
+  // signal interrupts poll(). The receiver needs its 50 ms drain slices, as
+  // does a kernel that refuses the watch.
+  int stop_watch = receiver ? -1 : inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+  if (stop_watch >= 0 && inotify_add_watch(stop_watch, logs_path, IN_CREATE | IN_MOVED_TO) < 0) {
+    close(stop_watch);
+    stop_watch = -1;
+  }
   const char *reason = "session_limit";
   while (!journal.failed && !stop_requested &&
          clock_ns(0) - started < uint64_t(session_seconds) * 1000000000ULL) {
@@ -605,12 +628,25 @@ int main(int argc, char **argv) {
       dbus_connection_close(connection); dbus_connection_unref(connection); connection = 0;
     }
     if (!connection) connection = connect_bus();
-    sensor_log(journal, connection, serial++);
+    sensor_log(journal, connection, serial++, &last_poll);
     journal.flush();
 #ifdef MX5_COLLECTOR_TESTING
     if (max_samples && serial >= max_samples) { reason = "test_sample_limit"; break; }
 #endif
     // No shared memory, IPC, signal, or restart link to the AA process.
+    if (stop_watch >= 0) {
+      const uint64_t until = clock_ns(0) + uint64_t(config.sample_ms) * 1000000ULL;
+      while (!stop_requested && access(stop_path, F_OK) != 0) {
+        const uint64_t now = clock_ns(0);
+        if (now >= until) break;
+        struct pollfd watch = {stop_watch, POLLIN, 0};
+        if (poll(&watch, 1, int((until - now + 999999ULL) / 1000000ULL)) > 0) {
+          char events[1024];
+          while (read(stop_watch, events, sizeof events) > 0) {}
+        }
+      }
+      continue;
+    }
     unsigned waited = 0;
     while (!stop_requested && waited < config.sample_ms) {
       if (receiver) receiver->drain(pimu_journal);
@@ -620,6 +656,7 @@ int main(int argc, char **argv) {
       waited += 50;
     }
   }
+  if (stop_watch >= 0) close(stop_watch);
   if (receiver) {
     receiver->stop();
     receiver->drain(pimu_journal);

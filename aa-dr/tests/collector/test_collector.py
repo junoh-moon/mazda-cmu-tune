@@ -456,7 +456,10 @@ class CollectorTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         deadline = time.monotonic() + 2
         launched = base / 'logs/launched'
-        while not launched.exists() and time.monotonic() < deadline:
+        # The fixture's `>` creates the file before printf fills it: wait for
+        # the finished line, not for the name (an empty read failed once here).
+        while time.monotonic() < deadline and not (
+                launched.exists() and launched.read_text().endswith('\n')):
             time.sleep(.02)
         self.assertEqual(launched.read_text().strip(), 'unset|unset|--session-seconds 60')
         result = subprocess.run(['sh', str(tools / 'stop_collector.sh')], env=environment, capture_output=True)

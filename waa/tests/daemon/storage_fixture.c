@@ -2,6 +2,7 @@
    partial temporary write; the production objects carry no fault switches. */
 #define _GNU_SOURCE
 #include "../../daemon/daemon.h"
+#include "../../daemon/video.h"
 #include <arpa/inet.h>
 #include <errno.h>
 #include <netinet/in.h>
@@ -102,6 +103,23 @@ ssize_t __wrap_sendto(int fd, const void *buf, size_t n, int flags, const struct
     uint16_t type;
     if (!mode || n != 76 || (memcpy(&type, q + 4, 2), type != 18))
         return __real_sendto(fd, buf, n, flags, to, len);
+    /* FIXTURE_DIAG_PEER: the one connection the kernel knows (the peer word as /proc/net/tcp prints it);
+       FIXTURE_DIAG_FAIL: it is gone. Either way a miss is NLMSG_ERROR -ENOENT. */
+    const char *peer = getenv("FIXTURE_DIAG_PEER");
+    uint32_t dst;
+    memcpy(&dst, q + 40, 4);
+    if (getenv("FIXTURE_DIAG_FAIL") || (peer && dst != (uint32_t)strtoul(peer, NULL, 16))) {
+        uint32_t len = 16 + 20;
+        int32_t err = -ENOENT;
+        uint16_t etype = 2;
+        memset(diag_reply, 0, sizeof diag_reply);
+        memcpy(diag_reply, &len, 4);
+        memcpy(diag_reply + 4, &etype, 2);
+        memcpy(diag_reply + 8, q + 8, 4);
+        memcpy(diag_reply + 16, &err, 4);
+        diag_pending = len;
+        return (ssize_t)n;
+    }
     int max = !strcmp(mode, "max");
     uint32_t sec = (uint32_t)(now / 1000), info[26] = {0};
     uint32_t total = q[19] & 2 ? sizeof diag_reply : 16 + 72, rq = max ? 9999999 : sec % 1000 * 10;
@@ -350,6 +368,39 @@ int main(int argc, char **argv)
         car_row("ap_worker_exit", 30);
         car_row("rfcomm_down", 95);
         note("last_session_row");
+        return 0;
+    }
+    if (!strcmp(argv[1], "select")) {
+        /* The receiver's connection among two established ones on its port, then answers missing for 2 s,
+           for 3 s, and a new connection found at the minute: one line a second, the newest queue sample. */
+        static const char *plan[] = {"ok", "ok", "ok", "gone", "gone", "ok", "gone", "gone", "gone", "ok", "ok",
+                                     "minute", "ok", NULL};
+        resource_sample("wireless", SAMPLE_ACTIVE);
+        for (unsigned i = 0; plan[i]; i++) {
+            if (!strcmp(plan[i], "minute")) {
+                char path[512];
+                snprintf(path, sizeof path, "%s/net/tcp", getenv("WAA_PROC"));
+                FILE *f = fopen(path, "w");
+                if (!f)
+                    return 3;
+                fputs("  sl  local_address rem_address   st tx_queue rx_queue\n"
+                      "   1: 0135A8C0:14A8 6535A8C0:C351 01 00000000:00000000 00:00000000 00000000 0 0 9 1\n", f);
+                fclose(f);
+                setenv("FIXTURE_DIAG_PEER", "6535A8C0", 1);
+                resource_sample("wireless", SAMPLE_MINUTE);
+                printf("minute\n");
+                continue;
+            }
+            if (!strcmp(plan[i], "gone"))
+                setenv("FIXTURE_DIAG_FAIL", "1", 1);
+            else
+                unsetenv("FIXTURE_DIAG_FAIL");
+            int64_t until = INT64_MAX;
+            now += 1000;
+            link_tick(&until);
+            const char *c = strstr(video_gap_context(now), " rxq=");
+            printf("%s %s\n", plan[i], c ? strrchr(c, '/') + 1 : "none");
+        }
         return 0;
     }
     if (!strcmp(argv[1], "context")) {

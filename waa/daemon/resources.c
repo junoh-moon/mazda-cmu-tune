@@ -406,7 +406,7 @@ static void task_sample(struct snapshot *snap)
    session to find the receiver's connection, and again at most once a minute
    while that connection is unknown. cpu_ms on the minute row is the daemon's
    own CPU, so this cost cannot go unseen again. */
-enum { LINK_SECONDS = 64, PROBE_LIMIT_S = 50 };
+enum { LINK_SECONDS = 64, PROBE_LIMIT_S = 50, DIAG_MISSES = 3 };
 enum { PROBE_STA = 1, PROBE_RTT = 2, PROBE_NOISE = 4 };
 static const char *const tcpx_key[] = {"TCPOFOQueue", "DelayedACKs", "TCPTimeouts",
                                        "TCPFastRetrans", "PruneCalled", "TCPBacklogDrop"};
@@ -422,6 +422,7 @@ static struct {
     unsigned phone; /* the receiver's peer, as /proc/net/tcp prints it; never logged */
     unsigned local, lport, rport; /* the receiver's connection (found once), memory only */
     int diag;                     /* inet_diag netlink socket + 1; 0 none */
+    unsigned misses;              /* consecutive seconds without an answer for that tuple */
     unsigned diag_seq;
     long long cpu_ms;             /* getrusage user+system at the last minute row */
     long long tcpx[NTCPX];
@@ -649,16 +650,22 @@ static void signal_sample(void)
 }
 
 /* The receiver's established connection in /proc/net/tcp (one walk of the
-   kernel's tables): its address pair stays in memory. 1 found. */
+   kernel's tables): its address pair stays in memory. 1 found. Only one on
+   the AP's own address (WAA_AP_IP, as listen.c binds it): another flow on the
+   receiver's port (a wired or loopback peer) is not the phone's (adv14 C1). */
 int receiver_find(void)
 {
     FILE *fp = proc_file("net/tcp");
     char line[256];
+    struct in_addr ap;
+    if (!inet_aton(setting("WAA_AP_IP", "192.168.53.1"), &ap))
+        ap.s_addr = 0;
     wl.lport = 0;
+    wl.misses = 0;
     while (fp && fgets(line, sizeof line, fp)) {
         unsigned la, lp, ra, rp, st;
         if (sscanf(line, " %*u: %8x:%4x %8x:%4x %2x", &la, &lp, &ra, &rp, &st) == 5 && lp == RECEIVER_PORT &&
-            st == 1) {
+            st == 1 && la == ap.s_addr) {
             wl.local = la; /* as printed: the address's bytes in memory order */
             wl.phone = ra;
             wl.lport = lp;
@@ -790,8 +797,9 @@ static void link_second(int64_t now)
         wl.rxq_n++;
         if (rxq > wl.rxq_max)
             wl.rxq_max = rxq;
-    } else
-        wl.lport = 0; /* looked for again at the next minute row, not before */
+        wl.misses = 0;
+    } else if (wl.lport && ++wl.misses >= DIAG_MISSES)
+        wl.lport = 0; /* gone: looked for again at the next minute row, not before */
     /* driver_state takes the driver's mutex, which wl12xx's receive thread also
        needs: every 10 s, not every second; the station listing with it. */
     if (now >= wl.next_state) {

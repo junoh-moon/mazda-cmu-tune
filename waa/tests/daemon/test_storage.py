@@ -900,7 +900,7 @@ class Storage(unittest.TestCase):
         asks for INET_DIAG_INFO (struct tcp_info, the 3.0 layout of the toolchain's linux/tcp.h,
         a prefix of every later kernel's): info=1 is its RTO of at least 200 ms and no
         unacknowledged segment on the server side of this connection."""
-        env = dict(self.env, WAA_PROC="/proc")
+        env = dict(self.env, WAA_PROC="/proc", WAA_AP_IP="127.0.0.1")  # the loopback connection is "the AP's"
         r = subprocess.run([FIXTURE, "diag", "-"], cwd=self.root, env=env, capture_output=True, text=True,
                            timeout=30)
         self.assertEqual((r.returncode, r.stdout), (0, "found=1 rxq=1234 info=1\n"), r)
@@ -956,6 +956,26 @@ class Storage(unittest.TestCase):
                       "una=0/1/2 rxq=640/650/660\n", rows[0])
         for row in rows:
             self.assertLessEqual(len(row.split(" quiet=15000 ", 1)[-1]), 151, row)
+
+    def test_receiver_connection_is_the_aps_and_survives_a_brief_miss(self):
+        """The per-second queue lookup takes the established connection on the receiver's port at the AP's
+        own address (another flow on that port is not the phone's: adv14 C1), keeps it through two missing
+        answers, drops it after three and finds the new one at the next minute."""
+        proc = self.root / "proc"
+        (proc / "net").mkdir(parents=True)
+        (proc / "net/tcp").write_text(
+            "  sl  local_address rem_address   st tx_queue rx_queue\n"
+            "   0: 0500000A:14A8 0700000A:C000 01 00000000:00000000 00:00000000 00000000 0 0 7 1\n"
+            "   1: 0135A8C0:14A8 6435A8C0:C350 01 00000000:00000000 00:00000000 00000000 0 0 8 1\n")
+        (self.root / "wlan/statistics").mkdir(parents=True)
+        env = dict(self.env, FIXTURE_DIAG="1", FIXTURE_DIAG_PEER="6435A8C0")
+        r = subprocess.run([FIXTURE, "select", "-"], cwd=self.root, env=env, capture_output=True, text=True,
+                           timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout.split("\n"), [
+            "ok 10", "ok 20", "ok 30", "gone -", "gone -", "ok 60",  # two misses: still the same tuple
+            "gone -", "gone -", "gone -", "ok -", "ok -",            # three: dropped until the minute
+            "minute", "ok 120", ""])
 
     def test_video_gap_context_fits_the_row_at_the_largest_values(self):
         """The longest video_gap row a car session can write (ten-digit times, seven-digit sizes, RTO and

@@ -8,6 +8,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest import mock
 import zipfile
@@ -231,6 +232,33 @@ class ArmReleaseTests(unittest.TestCase):
             self.assertIsNone(archive.testzip())
             self.assertIn('build-info.json', archive.namelist())
         self.assertEqual(set(output.parent.iterdir()), {output, sidecar})
+
+    def test_zip_is_reproducible(self):
+        """Three gate runs of one commit gave three ZIP digests with identical member bytes and modes:
+        the members carried their packaging-time mtimes. Same inputs, same ZIP, whatever the clock,
+        the source mtimes or the umask; members sorted, DEFLATED, 0755 when executable, else 0644."""
+        self.prepare_packaging()
+        first = self.root / 'one' / 'a.zip'
+        self.package(first)
+        time.sleep(2.1)  # past the 2 s resolution of a ZIP timestamp
+        for path in [*self.repo.rglob('*'), *self.build.iterdir()]:
+            if path.is_file():
+                os.utime(path, (1700000000, 1700000000))
+        second = self.root / 'two' / 'a.zip'
+        old = os.umask(0o022 if os.umask(0o002) != 0o022 else 0o002)
+        try:
+            self.package(second)
+        finally:
+            os.umask(old)
+        self.assertEqual(build_arm.digest(first), build_arm.digest(second))
+        with zipfile.ZipFile(first) as archive:
+            infos = archive.infolist()
+            self.assertEqual([i.filename for i in infos], sorted(i.filename for i in infos))
+            self.assertEqual({i.date_time for i in infos}, {(2026, 1, 1, 0, 0, 0)})
+            self.assertEqual({i.compress_type for i in infos}, {zipfile.ZIP_DEFLATED})
+            modes = {i.filename: i.external_attr >> 16 for i in infos}
+        self.assertEqual(set(modes.values()), {0o100644, 0o100755})
+        self.assertEqual((modes['prune_logs.sh'], modes['install.sh']), (0o100755, 0o100644))
 
     def test_zip_late_integrity_failure_leaves_no_outputs_or_temporary_files(self):
         self.prepare_packaging()

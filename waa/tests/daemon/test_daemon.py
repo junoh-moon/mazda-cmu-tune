@@ -627,6 +627,39 @@ class Trial(unittest.TestCase):
         self.logged("finish reason=disconnected")
         self.assertRegex(self.log(), r"finish reason=disconnected .*pre_offer_frames=8:1")
 
+    def test_video_window_row_counts_this_sessions_video(self):
+        """main.c finish -> vwin.c: the frame count is this session's (video.c video_session_count, from the
+        record at CONNECTED to the end), never the earlier session's record of the same aap_service."""
+        aac = self.root / "aac"
+        aac.mkdir(mode=0o700)
+        inst = self.root / "inst"
+        inst.mkdir(mode=0o700)
+        (inst / "video-window").write_text("8\n")
+        (inst / "video-window").chmod(0o600)
+        (aac / "vwin").write_text("window=8 pid=4242\n")
+
+        def video(sid, ended, starts, frames):
+            lists = " ".join(f"{k}=" + ",".join(["0"] * 64) for k in ("fin", "fout", "kib", "fmax"))
+            (aac / "video.t").write_text(
+                f"vidmon=1 pid=4242 resolved=1 probe=1 sid={sid} ended={ended} starts={starts} frames={frames} "
+                f"out={frames} bytes=0 keys=0 fails=0 frame_max=0 gap100=0 gap250=0 gap500=0 gap_max=0 gap_at=0 "
+                "out_gap100=0 out_gap250=0 out_gap500=0 out_max=0 out_at=0 first_ms=0 last_ms=0 sec=10 "
+                f"{lists} worst=- oworst=- burst=0/0/0/0/0/0,0/0/0/0/0/0\n")
+            (aac / "video.t").rename(aac / "video")
+
+        video(1, 1, 2, 900)  # an earlier session's record of this aap_service, deinit done
+        self.env.update(WAA_AAC_DIR=str(aac), WAA_VIDEO_WINDOW=str(inst / "video-window"))
+        self.start()
+        m, link = self.connect()
+        self.addCleanup(os.close, m)
+        tcp = self.happy(link)
+        self.logged("tcp_accepted source=active")
+        video(2, 0, 1, 30)  # this session's record: played, 30 frames
+        tcp.close()
+        self.logged("finish reason=disconnected")
+        self.assertRegex(self.log(), r"vwin state=window=8 file=8 frames=30 starts=1 connected_ms=\d+ next=8 why=- "
+                                     r"misses=0\n")
+
     def test_second_incident_survives_rotation(self):
         oem = self.root / "oem"
         oem.touch()

@@ -7,4 +7,14 @@ void video_sample(const char *transport, enum sample_point point);
 /* MERGE POINT: extra fields for a `video_gap` row at time at_ms ("" for none). video.c has a weak stub;
    a definition elsewhere in the daemon (its per-second ring) replaces it. */
 const char *video_gap_context(long long at_ms);
+/* The session's video for the video window's judgement (vwin.c): video_session_begin when the session
+   reaches CONNECTED (main.c), video_session_count at its end, after the end sample (main.c finish). */
+struct video_count {
+    long long pid;    /* the aap_service of the record; 0: no video event at all since the begin */
+    long long frames; /* frames that arrived at the stock video push since the begin */
+    long long starts; /* stock player plays (the HMI's video focus) since the begin */
+};
+void video_session_begin(void);
+/* 0 and *c, or -1 when unknown (no begin, an unreadable state, records skipped, present then gone) */
+int video_session_count(struct video_count *c);
 #endif

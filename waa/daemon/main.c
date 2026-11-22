@@ -404,9 +404,12 @@ static void finish(const char *reason, int failed)
     if (offered) {
         unlink(d.session);
         stream_session_end(d.starting || d.connected_at, d.connected_at != 0); /* stream.c: row, next start */
-        /* vwin.c: row, next start. LEAD HOOK: the last argument is the session's video frame count from
-         * vidmon (/tmp/waa-aac/video frames=); -1 (unknown) leaves the window unjudged */
-        vwin_session_end(d.connected_at != 0, d.connected_at ? (long long)(wpp_now_ms() - d.connected_at) : 0, -1);
+        /* vwin.c: row, next start, from this session's video (video.c: the record since CONNECTED; the end
+         * sample above already read the state when the session was active) */
+        struct video_count v;
+        int known = d.connected_at && !video_session_count(&v);
+        vwin_session_end(d.connected_at != 0, d.connected_at ? (long long)(wpp_now_ms() - d.connected_at) : 0,
+                         known ? &v : NULL, !strcmp(reason, "stop-marker") || !strcmp(reason, "sigterm"));
     }
     if (charged) {
         d.record.failures++;
@@ -768,6 +771,7 @@ static void observe_activation(const struct receiver *s)
     int64_t now = wpp_now_ms();
     if (!d.connected_at) {
         d.connected_at = now;
+        video_session_begin(); /* video.c: the record before this session, for vwin.c */
         d.btstart_seen = 0;
         d.cutoff_query_used = 0;
         d.handsfree = "unchecked";

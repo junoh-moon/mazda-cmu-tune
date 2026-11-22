@@ -23,6 +23,7 @@ static struct vwin_in base(void)
     in.connected = 1;
     in.connected_ms = 60000;
     in.frames = 1800;
+    in.starts = 1;
     return in;
 }
 static void r0(struct vwin_in *in) { (void)in; }
@@ -38,6 +39,20 @@ static void r9(struct vwin_in *in) { strcpy(in->state, "mismatch"); in->frames =
 static void r10(struct vwin_in *in) { strcpy(in->state, "-"); in->frames = 0; }
 static void r11(struct vwin_in *in) { strcpy(in->file, "stock"); in->frames = 0; }
 static void r12(struct vwin_in *in) { strcpy(in->file, "-"); in->frames = 0; }
+/* The car (cmu-20261123-f7c4, v1.6.3): the stock player is made and played only when the HMI gives AA the
+ * video focus (VideoManager::ReceiveFocusChange -> aap_plat_vplayer_init/play), 11.3 s after AA_CONNECTED
+ * there; a session on the stock screen has no play and no frame, and that is not the window's fault. */
+static void r13(struct vwin_in *in) { in->frames = 0; in->starts = 0; }
+static void r14(struct vwin_in *in) { in->frames = 0; in->starts = 0; in->misses = 1; }
+static void r15(struct vwin_in *in) { in->frames = 0; in->starts = -1; }
+/* a black screen the owner ends: still the window's failure */
+static void r16(struct vwin_in *in) { in->frames = 0; in->owner_stop = 1; }
+/* short sessions the owner ends (a garage move, the engine off): no miss, the count stays */
+static void r17(struct vwin_in *in) { in->frames = 0; in->connected_ms = 8000; in->owner_stop = 1; in->misses = 1; }
+static void r18(struct vwin_in *in) { in->frames = 0; in->starts = 0; in->connected_ms = 8000; in->owner_stop = 1; }
+/* a phone that drops the session at the video setup answer: no play, short, not the owner's stop */
+static void r19(struct vwin_in *in) { in->frames = 0; in->starts = 0; in->connected_ms = 2500; }
+static void r20(struct vwin_in *in) { in->frames = 0; in->starts = 0; in->connected_ms = 2500; in->misses = 1; }
 static void table(void)
 {
     struct { const char *what; void (*set)(struct vwin_in *); const char *next, *why; unsigned misses; } rows[] = {
@@ -54,6 +69,14 @@ static void table(void)
         {"no preload state (wireless off): not judged", r10, "8", "-", 0},
         {"the file already says stock: nothing lifts it", r11, "stock", "-", 0},
         {"no file: nothing to write", r12, "-", "-", 0},
+        {"a long session the video never started in (stock screen): not judged", r13, "8", "-", 0},
+        {"... and it keeps an earlier miss", r14, "8", "-", 1},
+        {"plays unknown: a long session is not judged", r15, "8", "-", 0},
+        {"video started, no frame, the owner stopped: stock next", r16, "stock", "vwin-no-video", 0},
+        {"a short session the owner stopped: no miss", r17, "8", "-", 1},
+        {"a short session without video the owner stopped: no miss", r18, "8", "-", 0},
+        {"a short session the phone ended before any video: one miss", r19, "8", "-", 1},
+        {"the second such session in a row: stock next", r20, "stock", "vwin-short-no-video", 2},
     };
     for (unsigned i = 0; i < sizeof rows / sizeof *rows; i++) {
         struct vwin_in in = base();
@@ -89,6 +112,11 @@ static const char *mode_text(void)
     return buf;
 }
 
+static void end(long long connected_ms, long long pid, long long frames, long long starts, int owner_stop)
+{
+    struct video_count v = {pid, frames, starts};
+    vwin_session_end(1, connected_ms, frames < 0 ? NULL : &v, owner_stop);
+}
 static void files(void)
 {
     char state[512];
@@ -96,41 +124,51 @@ static void files(void)
     const char *mode = getenv("WAA_VIDEO_WINDOW");
     put(state, "window=8 pid=7\n");
     put(mode, "8\n");
-    vwin_session_end(1, 600000, 36000);
-    CHECK(has_row("vwin state=window=8 file=8 frames=36000 connected_ms=600000 next=8 why=- misses=0"), "good session row");
+    end(600000, 7, 36000, 1, 0);
+    CHECK(has_row("vwin state=window=8 file=8 frames=36000 starts=1 connected_ms=600000 next=8 why=- misses=0"),
+          "good session row");
     CHECK(!strcmp(mode_text(), "8\n"), "mode changed: %s", mode_text());
-    /* today's caller: frames unknown -> the row only */
-    vwin_session_end(1, 600000, -1);
-    CHECK(has_row("vwin state=window=8 file=8 frames=- connected_ms=600000 next=8 why=- misses=0"), "unknown-frames row");
+    /* frames unknown (video.c: no count) -> the row only */
+    end(600000, 7, -1, -1, 0);
+    CHECK(has_row("vwin state=window=8 file=8 frames=- starts=- connected_ms=600000 next=8 why=- misses=0"),
+          "unknown-frames row");
     CHECK(!strcmp(mode_text(), "8\n"), "mode changed without a frame count: %s", mode_text());
-    /* a short session without video: the miss is kept in the file, the preload still reads 8 */
-    vwin_session_end(1, 4000, 0);
+    /* the video record of another aap_service process than the patched one: not this start's, not judged */
+    end(600000, 8, 0, 1, 0);
+    CHECK(has_row("vwin state=window=8 file=8 frames=- starts=- connected_ms=600000 next=8 why=- misses=0 video_pid=8"),
+          "foreign pid row");
+    CHECK(!strcmp(mode_text(), "8\n"), "judged a foreign record: %s", mode_text());
+    /* no video event at all since the session began (pid 0): a known zero */
+    end(4000, 0, 0, 0, 0);
     CHECK(!strcmp(mode_text(), "8\nmisses=1\n"), "miss not kept: %s", mode_text());
-    vwin_session_end(1, 4000, 0);
+    end(4000, 7, 0, 0, 0);
     CHECK(has_row("next=stock why=vwin-short-no-video misses=2"), "no short-session row");
     CHECK(!strcmp(mode_text(), "stock\nwhy=vwin-short-no-video\n"), "not lowered: %s", mode_text());
     /* the running start keeps its window: a later session still reports the patched state, the file stays */
-    vwin_session_end(1, 600000, 0);
+    end(600000, 7, 0, 1, 0);
     CHECK(!strcmp(mode_text(), "stock\nwhy=vwin-short-no-video\n"), "lifted: %s", mode_text());
     put(mode, "8\n");
-    vwin_session_end(1, 20000, 0);
+    end(20000, 7, 0, 0, 0);
+    CHECK(!strcmp(mode_text(), "8\n"), "lowered with the video never started: %s", mode_text());
+    end(20000, 7, 0, 2, 1);
     CHECK(!strcmp(mode_text(), "stock\nwhy=vwin-no-video\n"), "long session not lowered: %s", mode_text());
     /* never created */
     unlink(mode);
-    vwin_session_end(1, 20000, 0);
-    CHECK(access(mode, F_OK) && has_row("file=- frames=0 connected_ms=20000 next=- why=-"), "the daemon created video-window");
+    end(20000, 7, 0, 1, 0);
+    CHECK(access(mode, F_OK) && has_row("file=- frames=0 starts=1 connected_ms=20000 next=- why=-"),
+          "the daemon created video-window");
     /* no preload state: not judged */
     unlink(state);
     put(mode, "8\n");
-    vwin_session_end(1, 20000, 0);
+    end(20000, 0, 0, 1, 0);
     CHECK(!strcmp(mode_text(), "8\n") && has_row("vwin state=- file=8"), "judged without the preload: %s", mode_text());
     /* an unsafe file (group-writable) is not ours to rewrite */
     put(state, "window=8 pid=7\n");
     chmod(mode, 0620);
-    vwin_session_end(1, 20000, 0);
+    end(20000, 7, 0, 1, 0);
     chmod(mode, 0600);
     CHECK(!strcmp(mode_text(), "8\n"), "rewrote an unsafe file: %s", mode_text());
-    printf("ok the files: rows, misses, lowering, never created, unsafe file untouched\n");
+    printf("ok the files: rows, the record's process, misses, lowering, never created, unsafe file untouched\n");
 }
 
 int main(void)

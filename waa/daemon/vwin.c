@@ -3,14 +3,20 @@
  * constructor; nothing here changes the running start: only video-window (installer directory) is rewritten,
  * and never created (absent = stock). The table (vwin_decide), judged only when the preload patched this
  * start (state window=<n>), the file still asks for a window, the session reached CONNECTED and the number of
- * video frames is known:
+ * video frames is known (video.c video_session_count, from the record of the patched aap_service):
  *   - a video frame arrived -> the window stays; the short-session count clears;
- *   - no video frame in a session CONNECTED for VWIN_JUDGE_MS or longer -> stock, why=vwin-no-video;
- *   - no video frame in a shorter CONNECTED session (a phone that drops the session at the video setup
- *     answer would look like this) counts a miss; two in a row -> stock, why=vwin-short-no-video.
+ *   - no video frame although the stock player was played (the HMI gave AA the video focus; the phone's
+ *     frames follow within a fraction of a second, car cmu-20261123-f7c4: PAUSED->PLAYING 0.27 s after the
+ *     play) in a session CONNECTED for VWIN_JUDGE_MS or longer -> stock, why=vwin-no-video, whoever ended it;
+ *   - no play in a long session: not judged (the owner on the stock screen; the car's v1.6.3 session had
+ *     its first play 11.3 s after AA_CONNECTED, and a whole drive can have none);
+ *   - no video frame in a shorter CONNECTED session that the owner did not stop (a phone that drops the
+ *     session at the video setup answer would look like this) counts a miss; two in a row -> stock,
+ *     why=vwin-short-no-video. A short session the owner stopped (a garage move) counts nothing.
  * "stock" is lifted only by the installer (INSTALL; TURN ON as for stream-mode).
- * Row: vwin state=<window=n|stock|mismatch|error|-> file=<n|stock|-> frames=<n|-> connected_ms=<n>
- *      next=<n|stock|-> why=<reason|-> misses=<n> */
+ * Row: vwin state=<window=n|stock|mismatch|error|-> file=<n|stock|-> frames=<n|-> starts=<n|-> connected_ms=<n>
+ *      next=<n|stock|-> why=<reason|-> misses=<n> [video_pid=<n>: a record of another aap_service, unjudged]
+ *      [owner_stop=1] */
 #define _GNU_SOURCE
 #include "daemon.h"
 #include "vwin.h"
@@ -33,7 +39,10 @@ void vwin_decide(const struct vwin_in *in, struct vwin_out *out)
         out->misses = 0;
         return;
     }
-    if (in->connected_ms >= VWIN_JUDGE_MS) out->why = "vwin-no-video";
+    if (in->connected_ms >= VWIN_JUDGE_MS) {
+        if (in->starts <= 0) return; /* the video never started: not the window's */
+        out->why = "vwin-no-video";
+    } else if (in->owner_stop) return;
     else if (++out->misses >= 2) out->why = "vwin-short-no-video";
     else return;
     snprintf(out->next, sizeof out->next, "stock");
@@ -79,29 +88,39 @@ static int write_mode(const char *mode, unsigned misses, const char *why)
     return 0;
 }
 
-/* frames: video frames the stock player got in this session, -1 unknown (main.c: the LEAD HOOK) */
-void vwin_session_end(int connected, long long connected_ms, long long frames)
+/* video: this session's video count (main.c finish, video.c), NULL unknown; owner_stop: the owner ended it */
+void vwin_session_end(int connected, long long connected_ms, const struct video_count *video, int owner_stop)
 {
     struct vwin_in in;
     struct vwin_out out;
-    char buf[128], path[256];
+    char buf[128], path[256], other[32] = "";
+    long long pid = -1;
     memset(&in, 0, sizeof in);
     snprintf(in.state, sizeof in.state, "-");
     snprintf(path, sizeof path, "%s/vwin", setting("WAA_AAC_DIR", "/tmp/waa-aac"));
     if (read_text(path, buf, sizeof buf) > 0) {
         size_t k = strcspn(buf, " \n");
         if (k && k < sizeof in.state) memcpy(in.state, buf, k), in.state[k] = 0;
+        const char *p = strstr(buf, " pid=");
+        if (p) pid = strtoll(p + 5, NULL, 10);
     }
     int have = !read_mode(in.file, &in.misses);
     if (!have) snprintf(in.file, sizeof in.file, "-");
     in.connected = connected;
     in.connected_ms = connected ? connected_ms : 0;
-    in.frames = frames;
+    in.frames = in.starts = -1;
+    if (video && video->pid && video->pid != pid) /* not the patched process's record */
+        snprintf(other, sizeof other, " video_pid=%lld", video->pid);
+    else if (video)
+        in.frames = video->frames, in.starts = video->starts;
+    in.owner_stop = owner_stop;
     vwin_decide(&in, &out);
     int changed = have && (strcmp(out.next, in.file) || out.misses != in.misses);
     int wrote = changed && !write_mode(out.next, out.misses, out.why);
-    char seen[24] = "-";
+    char seen[24] = "-", plays[24] = "-";
     if (in.frames >= 0) snprintf(seen, sizeof seen, "%lld", in.frames);
-    note("vwin state=%s file=%s frames=%s connected_ms=%lld next=%s why=%s misses=%u%s", in.state, in.file, seen,
-         in.connected_ms, have ? out.next : "-", out.why, out.misses, changed && !wrote ? " write=failed" : "");
+    if (in.starts >= 0) snprintf(plays, sizeof plays, "%lld", in.starts);
+    note("vwin state=%s file=%s frames=%s starts=%s connected_ms=%lld next=%s why=%s misses=%u%s%s%s", in.state,
+         in.file, seen, plays, in.connected_ms, have ? out.next : "-", out.why, out.misses, other,
+         owner_stop ? " owner_stop=1" : "", changed && !wrote ? " write=failed" : "");
 }

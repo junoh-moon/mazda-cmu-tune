@@ -72,8 +72,8 @@ done
 echo 'PASS configuration (plain, tuned, fallback), validation, firewall ownership and idempotence'
 # ap.sh's clock and station count (teardown only; ap.sh cannot be sourced): its own
 # definitions, with /proc/uptime replaced by a file of the kernel's format (%lu.%02lu %lu.%02lu).
-fns=$(awk '/^(uptime_ms|count_stations)\(\) /{p=1} p{print} p && /(^}|; })$/{p=0}' "$here/ap.sh")
-[ "$(printf '%s\n' "$fns" | grep -c -e '^uptime_ms() ' -e '^count_stations() ')" = 2 ]
+fns=$(awk '/^(now|uptime_ms|count_stations)\(\) /{p=1} p{print} p && /(^}|; })$/{p=0}' "$here/ap.sh")
+[ "$(printf '%s\n' "$fns" | grep -c -e '^now() ' -e '^uptime_ms() ' -e '^count_stations() ')" = 3 ]
 eval "$(printf '%s\n' "$fns" | sed "s|/proc/uptime|$s/uptime|")"
 for c in '0.00 0.00=0' '0.08 0.10=80' '1.00 1.99=1000' '9.99 1.00=9990' '37.08 70.00=37080' \
     '123.45 6.00=123450' '4567.29 9.00=4567290' '86399.99 1.00=86399990' '2147483.64 1.00=2147483640'; do
@@ -81,14 +81,19 @@ for c in '0.00 0.00=0' '0.08 0.10=80' '1.00 1.99=1000' '9.99 1.00=9990' '37.08 7
     [ "$(uptime_ms)" = "${c#*=}" ] || { echo "FAIL uptime_ms $c: $(uptime_ms)"; exit 1; }
     printf '%s' "${c%=*}" > "$s/uptime"   # no final newline
     [ "$(uptime_ms)" = "${c#*=}" ] || { echo "FAIL uptime_ms $c (no newline): $(uptime_ms)"; exit 1; }
+    # now: the same value in $now_ms, and the kernel's text in $now_up, from one read
+    now && [ "$now_ms" = "${c#*=}" ] && [ "$now_up" = "${c%% *}" ] ||
+        { echo "FAIL now $c: $now_up $now_ms"; exit 1; }
 done
+printf 'garbage\n' > "$s/uptime"
+! now && [ -z "$now_up$now_ms" ] || { echo "FAIL now on a bad file: $now_up $now_ms"; exit 1; }
 stations() { [ "$listed" != fail ] || return 1; for a in $listed; do echo "$a"; done; }
 for c in '=0' '7a:11:22:33:44:55=1' '7a:11:22:33:44:55 02:00:00:00:00:01=2' \
     '7a:11:22:33:44:55 02:00:00:00:00:01 02:00:00:00:00:02=3' 'fail=unknown'; do
     listed=${c%=*}
     [ "$(count_stations)" = "${c#*=}" ] || { echo "FAIL count_stations $c: $(count_stations)"; exit 1; }
 done
-echo "PASS ap.sh uptime_ms and count_stations on fixed inputs"
+echo "PASS ap.sh now, uptime_ms and count_stations on fixed inputs"
 # ap.sh's scan and regulatory summaries (radio_scan, radio_reg), on the shell
 # and awk running this file: the car's BusyBox 1.19.2 under run.sh's ARM pass.
 # Input is what the car's /usr/sbin/iw (0.9.21) prints. iw-scan.txt and bss()

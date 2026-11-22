@@ -2,8 +2,8 @@
 "Stream mode"): the derived receiver attribute files and stream-mode exist only while wireless is on.
 
 INSTALL (which turns wireless on, owner 2026-11-22) writes them (stream-mode aac, lifting a stock
-fallback); TURN ON and a rebaseline derive again and keep the mode; TURN OFF removes the derived files
-and keeps the mode file; REMOVE (menu 4) and an install that does not prepare wireless leave none of
+fallback); TURN ON and a rebaseline derive again and keep the mode; TURN OFF, and a rebaseline while
+wireless is off, remove the derived files and keep the mode file; REMOVE (menu 4) and an install that does not prepare wireless leave none of
 them. Each derived file is the LIVE /etc file (the stock NA 74.00.324A
 attribute files, copied into the fixture root from MX5DR_STOCK_ROOT) with a header line and the media
 type changed, nothing else (the video settings byte for byte); a live file in which the media type is
@@ -101,6 +101,26 @@ class Stream(w.WithGuard):
         # REMOVE (menu 4)
         r = self.i.fx.run_script('uninstall.sh')
         self.assertEqual(self.files(), [], r.stdout)
+
+    def test_rebaseline_while_off_keeps_a_lowered_mode(self):
+        """TURN OFF keeps a lowered mode; a rebaseline that rebuilds the candidate while wireless is off
+        must keep it too (only the derived files stay away), so the next TURN ON starts with stock."""
+        self.menu1()
+        (self.base / 'waa/stream-mode').write_text('stock\nwhy=aac-error\n')
+        self.assertEqual(self.outcome(self.script('waa_arm.sh', '--cancel')), (0, 'waa_arm_result=canceled'))
+        self.assertEqual(self.files(), ['stream-mode'])
+        sm = self.i.fx.sm
+        sm.write_text(sm.read_text() + '<!-- other tool -->\n')
+        r = subprocess.run(['sh', str(self.base / 'tools/rebaseline.sh')], env=self.env, capture_output=True,
+                           text=True, stdin=subprocess.DEVNULL)
+        self.assertEqual(r.stdout.splitlines()[-1], 'result=done', r.stdout + r.stderr)
+        self.assertTrue((self.base / 'guard/normal.waa.trial').is_file(), 'the candidate was rebuilt')
+        self.assertEqual(self.files(), ['stream-mode'])
+        self.assertEqual(self.mode(), 'stock\nwhy=aac-error\n')
+        self.pass_probation()
+        self.turn_on()
+        self.assertEqual(self.files(), ['aap-plain.aac.xml', 'aap-ucp.aac.xml', 'stream-mode'])
+        self.assertEqual(self.mode(), 'stock\nwhy=aac-error\n')
 
     def test_live_file_without_exactly_one_media_type_gives_no_file(self):
         ucp = self.root / LIVE['aap-ucp.aac.xml']

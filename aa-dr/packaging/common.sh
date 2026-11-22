@@ -788,10 +788,13 @@ waa_derive() {
     return 1
 }
 # While wireless is on (guard/waa-on): the derived files and stream-mode
-# (RESET=1: aac, for INSTALL and TURN ON; 0 keeps a valid mode, rebaseline);
-# while it is off: none of them.
+# (RESET=1: aac, for INSTALL; 0 keeps a valid mode, TURN ON and rebaseline);
+# while it is off: no derived file, and stream-mode only with RESET=0 (a
+# rebaseline while off keeps a lowered mode, as TURN OFF does).
 waa_stream_sync() {
-    if [ -f "$BASE/guard/waa-on" ] && [ ! -L "$BASE/guard/waa-on" ]; then waa_stream_prepare "$1"; else waa_stream_remove; fi
+    if [ -f "$BASE/guard/waa-on" ] && [ ! -L "$BASE/guard/waa-on" ]; then waa_stream_prepare "$1"
+    elif [ "$1" = 0 ]; then waa_stream_remove keep-mode
+    else waa_stream_remove; fi
 }
 # The derived files and (RESET=1, or when absent or not a mode) stream-mode.
 waa_stream_prepare() {
@@ -812,7 +815,7 @@ waa_stream_prepare() {
         chmod 0600 "$BASE/waa/stream-mode.new.$$" && { [ -n "$ROOT" ] || chown 0 "$BASE/waa/stream-mode.new.$$"; } &&
         mv -f "$BASE/waa/stream-mode.new.$$" "$BASE/waa/stream-mode"
 }
-# REMOVE and every install that does not prepare wireless; with keep-mode (TURN OFF) the derived files only.
+# REMOVE and every install that does not prepare wireless; with keep-mode (TURN OFF, a rebaseline while off) the derived files only.
 waa_stream_remove() {
     [ -d "$BASE/waa" ] && [ ! -L "$BASE/waa" ] || return 0
     for waa_s in $WAA_STREAM_FILES; do

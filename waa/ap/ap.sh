@@ -479,10 +479,15 @@ start_child() {
         shift; exec 9>&-; exec "$@"' sh "$s/$child.child" "$@" 8>&- >>"$s/$child.log" 2>&1 &
     started_pid=$!
     case $child in hostapd) host_pid=$started_pid;; dhcp) dhcp_pid=$started_pid;; esac
-    for attempt in 1 2 3; do
+    # The journal is the child's first command: polled in tenths of a second for
+    # about 3 s (whole seconds cost the car's start about 2 s; fractional sleep
+    # runs on its BusyBox 1.19.2, stop_child uses it too).
+    polls=0
+    while [ "$polls" -lt 30 ]; do
         [ ! -s "$s/$child.child" ] || return 0
         kill -0 "$started_pid" 2>/dev/null || return 1
-        sleep 1
+        sleep 0.1
+        polls=$((polls+1))
     done
     [ -s "$s/$child.child" ] || {
         kill "$started_pid" 2>/dev/null || :
@@ -499,6 +504,7 @@ start_child() {
 # Returns 1 when hostapd exited ($failed: the reason to die with) or a tuned
 # hostapd never reported ENABLED; $fell: the reason a tuned start falls back.
 start_ap() {
+    ready_facts=no
     # A stop request since the last check (one while the try mark is flushed, or
     # while a refused tuned hostapd was stopped) launches nothing (adv13b 1).
     [ ! -f "$s/stop" ] || { log "stopped before the radio start profile=$profile"; exit 0; }
@@ -513,7 +519,7 @@ start_ap() {
             start_evidence
             exit 0
         fi
-        if facts; then return 0; fi
+        if facts; then ready_facts=yes; return 0; fi
         sleep 1
         identity hostapd || { failed='hostapd exited during readiness'; fell=tuned-exited; return 1; }
         identity dhcp || die 'DHCP exited during readiness'
@@ -670,7 +676,8 @@ if ! start_ap; then
     log "hostapd_config profile=plain reason=$fell"
     start_ap || die "$failed"
 fi
-[ "$(blm_owner)" = "$owner" ] && facts && idle_mode ||
+# (facts just ended start_ap's wait: not read again, 1-2 s of spawns on the car)
+[ "$(blm_owner)" = "$owner" ] && { [ "$ready_facts" = yes ] || facts; } && idle_mode ||
     die "readiness failed: enabled=$enabled bssid=$bssid ip=$ip channel=$actual_chan freq=$freq dhcp=$dhcp (check firewall/NMS if all ready)"
 # Remembered only once the plain file has proved itself on this start.
 keep_try=no

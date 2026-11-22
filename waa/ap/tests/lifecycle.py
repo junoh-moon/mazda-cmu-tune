@@ -99,3 +99,33 @@ with tempfile.TemporaryDirectory(prefix="waa-ap-") as t:
             p.terminate()
             p.wait(10)
 print("PASS busy NMS, DHCP failure rollback, live status, repeated up/down and cleanup")
+
+# The happy path from the radio start to ready (car, v1.6.3: 12.1 s; each readiness read of the
+# facts costs 1-2 s of spawns there): a child's journal is polled for in tenths of a second, not
+# whole seconds, and the facts that ended the wait are not read again at once. A read that finds
+# everything ready is the one that checks the two firewall rules (the && chain stops earlier
+# otherwise), so the rule checks count those reads; add_rules makes the first two.
+with tempfile.TemporaryDirectory(prefix="waa-ap-fast-") as t:
+    d = Path(t)
+    env = radio_fixture(d)
+    env["WAA_STATE"] = str(d / "state")
+    (d / "state").mkdir(mode=0o700)
+    (d / "bin/sleep").write_text('#!/bin/sh\necho "sleep $PPID $*" >> "$FIXTURE/calls"\nexec /bin/sleep "$@"\n')
+    (d / "bin/sleep").chmod(0o755)
+    p = subprocess.Popen([AP, "up", "6", "5288"], env=env, text=True, stdin=subprocess.PIPE)
+    try:
+        p.stdin.write("AA test\n12345678\n")
+        p.stdin.close()
+        wait_worker(p, (d / "ap/ready").exists, "AP ready")
+        calls = (d / "calls").read_text().splitlines()
+        first_read = next(i for i, c in enumerate(calls) if c.startswith("hostapd_cli ") and c.endswith(" status"))
+        waits = [c.split()[2] for c in calls[:first_read] if c.startswith(f"sleep {p.pid} ")]
+        assert "1" not in waits, calls[:first_read]
+        assert sum(c.startswith("iptables -C ") for c in calls) == 4, calls
+        subprocess.run([AP, "down"], env=env, capture_output=True, timeout=30)
+        assert p.wait(30) == 0
+    finally:
+        if p.poll() is None:
+            p.terminate()
+            p.wait(10)
+print("PASS the start polls for its children and reads the ready facts once")

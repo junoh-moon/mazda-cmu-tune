@@ -10,6 +10,8 @@ ap = Path(__file__).resolve().parents[1] / "ap.sh"
 with tempfile.TemporaryDirectory(prefix="waa-ap-safety-") as tmp:
     d = Path(tmp)
     env = radio_fixture(d)
+    env["WAA_STATE"] = str(d / "state")
+    (d / "state").mkdir(mode=0o700)
     creds = "AA fixture\n1234567890\n"
 
     def call(*args):
@@ -48,8 +50,17 @@ with tempfile.TemporaryDirectory(prefix="waa-ap-safety-") as tmp:
                              "[ 31.4] wl12xx: ssid = FIXTURE-NETWORK-NAME\n"
                              "[ 31.5] wl12xx: ERROR No SSID in beacon!\n"
                              "[ 31.6] wlan0: new bssid 02:10:20:30:40:50\n")
+    (d / "hostapd-configs").unlink(missing_ok=True)
     r = call("up", "6", "5288")
-    assert r.returncode and "hostapd exited status=42" in r.stderr, r.stderr
+    # A hostapd that fails with every configuration: the tuned start falls back
+    # once to the plain one, which fails the same way; nothing is remembered.
+    assert r.returncode and r.stderr.count("hostapd exited status=42") == 2, r.stderr
+    assert (d / "hostapd-configs").read_text() == "tuned\nplain\n", r.stderr
+    assert r.stderr.count("waa-ap: hostapd_config ") == 2, r.stderr
+    assert "waa-ap: hostapd_config profile=tuned reason=first-choice\n" in r.stderr, r.stderr
+    assert "waa-ap: hostapd_config profile=plain reason=tuned-exited\n" in r.stderr, r.stderr
+    assert "hostapd exited during readiness" in r.stderr, r.stderr
+    assert not (d / "state/ap-tuned-refused").exists()
     # adv1 C4 (opus-b F6): the start failure says why, on the failure path only.
     for row in ("hostapd raw_state=none", "iw dev wlan0 info rc=0: Interface wlan0 type",
                 "kernel [ 31.2] wlcore: ERROR firmware boot failed", "kernel [ 31.3] cfg80211: Calling CRDA"):

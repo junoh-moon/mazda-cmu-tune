@@ -78,6 +78,21 @@ with tempfile.TemporaryDirectory(prefix="waa-ash-") as tmp:
     r = up()
     assert r.returncode == 17 and "session resources released" in r.stderr, r
     assert not (d / "address").exists() and not (d / "rules").read_text()
+    # The car's ash runs the same-start fallback: the tuned hostapd exits, the
+    # plain file is restored and started, and the refusal is kept.
+    env["WAA_STATE"] = str(d / "state")
+    (d / "state").mkdir(mode=0o700)
+    (d / "refuse-tuned").write_text("exit")
+    (d / "hostapd-configs").unlink(missing_ok=True)
+    r = up()
+    assert r.returncode == 17 and "session resources released" in r.stderr, r
+    assert (d / "hostapd-configs").read_text() == "tuned\nplain\n", r
+    for row in ("hostapd_config profile=tuned reason=first-choice", "hostapd_config profile=plain reason=tuned-exited",
+                "hostapd_config remembered=plain"):
+        assert "waa-ap: " + row + "\n" in r.stderr, (row, r)
+    assert (d / "state/ap-tuned-refused").exists()
+    (d / "refuse-tuned").unlink()
+    del env["WAA_STATE"]
     del env["WAA_GUARD"]
     # Advance only the shell's one-second sleeps through its bounded boot grace.
     (d / "bin/sleep").symlink_to("/bin/true")

@@ -38,7 +38,22 @@ validate() {
     [ "$port" -ge 1024 ] && [ "$port" -le 65535 ] || { error 'receiver port outside 1024..65535'; return 1; }
 }
 
+# Lower the delay of the car's TCP ACKs to a dozing phone: it wakes for every
+# beacon (DTIM 1, the stock NMS AP profiles of this unit use it with this
+# hostapd and driver), and beacons and management frames go at OFDM rates
+# instead of 1 Mbit/s (the driver's 2.4 GHz table has all eight). The stock
+# hostapd 2.6 parses all three lines (qemu-user, 2026-11-22). Left out:
+# beacon_int=50 (no stock profile uses it; it doubles the beacons the
+# Bluetooth coexistence protects) and U-APSD (a fault would stall the
+# downlink after the phone has joined, which no start check sees).
+tuned_config() {
+    printf '%s\n' dtim_period=1 'supported_rates=60 90 120 180 240 360 480 540' 'basic_rates=60 120 240'
+}
+
+# $1 plain: the configuration every car session ran up to c69c81f, byte for
+# byte; tuned: the same with tuned_config's lines at the end.
 write_configs() {
+    case ${1:-} in tuned|plain) ;; *) return 1;; esac
     cat > "$s/hostapd.conf" <<CONFIG || return 1
 interface=wlan0
 driver=nl80211
@@ -57,6 +72,7 @@ rsn_pairwise=CCMP
 wpa_pairwise=CCMP
 wpa_passphrase=$key
 CONFIG
+    [ "$1" = plain ] || tuned_config >> "$s/hostapd.conf" || return 1
     cat > "$s/dhcp.conf" <<CONFIG
 interface wlan0
 start $prefix.100
@@ -67,6 +83,13 @@ option lease 3600
 lease_file $s/leases
 pidfile $s/udhcpd.pid
 CONFIG
+}
+
+# The plain file from the tuned one (the passphrase is no longer in memory):
+# drop exactly tuned_config's lines; ssid= and wpa_passphrase= never match.
+plain_config() {
+    tuned_config | awk 'NR == FNR {drop[$0] = 1; next} !($0 in drop)' - "$s/hostapd.conf" > "$s/hostapd.plain" &&
+        mv "$s/hostapd.plain" "$s/hostapd.conf"
 }
 
 tcp_rule() {

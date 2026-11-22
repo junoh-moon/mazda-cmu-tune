@@ -242,7 +242,7 @@ cleanup() {
         [ "$#" != 4 ] || log "teardown_kernel remove_peer_failed=$(($3 - $1)) hw_recovery=$(($4 - $2))"
     fi
     [ "$clean_rc" = 0 ] || return 1
-    rm -f "$s/station.mac" "$s/address.owned" "$s/hostapd.conf" "$s/dhcp.conf" "$s/leases" \
+    rm -f "$s/station.mac" "$s/address.owned" "$s/hostapd.conf" "$s/hostapd.plain" "$s/dhcp.conf" "$s/leases" \
         "$s/udhcpd.pid" "$s/stop" "$s/session" "$s/request" || return 1
     log 'session resources released'
 }
@@ -365,14 +365,45 @@ start_child() {
     case $child in hostapd) host_pid=$started_pid;; dhcp) dhcp_pid=$started_pid;; esac
     for attempt in 1 2 3; do
         [ ! -s "$s/$child.child" ] || return 0
-        kill -0 "$started_pid" 2>/dev/null || die "could not start $child, inspect $s/$child.log"
+        kill -0 "$started_pid" 2>/dev/null || return 1
         sleep 1
     done
     [ -s "$s/$child.child" ] || {
         kill "$started_pid" 2>/dev/null || :
         die "could not journal $child"
     }
+}
 
+# 30 rounds, not 60: a round costs about 2.3 s on the car (about 60 ms a
+# command at 70 s of uptime, v1.6.1's rows) and up to 5 s when hostapd does not
+# answer, and the daemon ends a try after 180 s by "down", so the reason below
+# must come first. A stop inside the wait (that limit, SAVE LOGS, TURN OFF)
+# leaves the same evidence as a failure: without it a hostapd that runs but
+# never enables would leave no row at all.
+# Returns 1 when hostapd exited ($failed: the reason to die with) or a tuned
+# hostapd never reported ENABLED; $fell: the reason a tuned start falls back.
+start_ap() {
+    start_child hostapd hostapd "$s/hostapd.conf" || {
+        failed="could not start hostapd, inspect $s/hostapd.log"; fell=tuned-exited; return 1; }
+    start_child dhcp udhcpd -f "$s/dhcp.conf" || die "could not start dhcp, inspect $s/dhcp.log"
+    attempt=0
+    while [ "$attempt" -lt "${WAA_AP_READY_ROUNDS:-30}" ]; do
+        attempt=$((attempt+1))
+        if [ -f "$s/stop" ]; then
+            log "stopped while waiting for the AP: enabled=${enabled:-none} bssid=${bssid:-none} ip=${ip:-none} channel=${actual_chan:-none} freq=${freq:-none} dhcp=${dhcp:-none}"
+            start_evidence
+            exit 0
+        fi
+        if facts; then return 0; fi
+        sleep 1
+        identity hostapd || { failed='hostapd exited during readiness'; fell=tuned-exited; return 1; }
+        identity dhcp || die 'DHCP exited during readiness'
+    done
+    # The readiness check below names everything else (and a plain file that
+    # never enabled): only a tuned hostapd that never enabled falls back.
+    [ "$enabled" != yes ] && [ "$profile" = tuned ] || return 0
+    fell="tuned-not-enabled state=$raw_state"
+    return 1
 }
 
 same_request() {
@@ -441,7 +472,12 @@ finish() { rc=$?; trap - EXIT
     cleanup || { error 'cleanup incomplete, retry down'; rc=1; }; exit "$rc"; }
 trap finish EXIT
 trap 'touch "$s/stop"' HUP INT TERM
-write_configs || die 'cannot write private AP configuration'
+# A unit whose radio refused the tuned lines once (and then ran the plain
+# file) keeps the plain file: the record sits in the daemon's state directory,
+# which survives reboots, so a refusing unit does not pay the retry each start.
+refused=${WAA_STATE:-/data_persist/waa}/ap-tuned-refused
+if [ -f "$refused" ]; then profile=plain; reason=remembered; else profile=tuned; reason=first-choice; fi
+write_configs "$profile" || die 'cannot write private AP configuration'
 unset key
 : > "$s/leases" || die 'cannot create lease file'
 flock -u 8 || die 'cannot release control lock'
@@ -454,29 +490,30 @@ touch "$s/address.owned" && ip addr add "$ap_ip/24" dev wlan0 || die 'cannot ass
 add_rules || exit 1
 log "starting radio at uptime $(uptime_s)"
 diag=start_evidence
-start_child hostapd hostapd "$s/hostapd.conf"
-start_child dhcp udhcpd -f "$s/dhcp.conf"
-# 30 rounds, not 60: a round costs about 2.3 s on the car (about 60 ms a
-# command at 70 s of uptime, v1.6.1's rows) and up to 5 s when hostapd does not
-# answer, and the daemon ends a try after 180 s by "down", so the reason below
-# must come first. A stop inside the wait (that limit, SAVE LOGS, TURN OFF)
-# leaves the same evidence as a failure: without it a hostapd that runs but
-# never enables would leave no row at all.
-attempt=0
-while [ "$attempt" -lt 30 ]; do
-    attempt=$((attempt+1))
-    if [ -f "$s/stop" ]; then
-        log "stopped while waiting for the AP: enabled=${enabled:-none} bssid=${bssid:-none} ip=${ip:-none} channel=${actual_chan:-none} freq=${freq:-none} dhcp=${dhcp:-none}"
-        start_evidence
-        exit 0
-    fi
-    if facts; then break; fi
-    sleep 1
-    identity hostapd || die 'hostapd exited during readiness'
-    identity dhcp || die 'DHCP exited during readiness'
-done
+# The last hostapd_config row before "ready" names the file in force.
+log "hostapd_config profile=$profile reason=$reason"
+if ! start_ap; then
+    [ "$profile" = tuned ] || die "$failed"
+    # Same-start fallback, once. No station can be joined to an AP that exited
+    # or never enabled, so the plain stop order (no drain) is safe here.
+    report_exit hostapd "${host_pid:-}"
+    start_evidence
+    stop_child dhcp && stop_child hostapd 8 || die 'could not stop the tuned AP'
+    plain_config || die 'cannot write private AP configuration'
+    profile=plain
+    log "hostapd_config profile=plain reason=$fell"
+    start_ap || die "$failed"
+fi
 [ "$(blm_owner)" = "$owner" ] && facts && idle_mode ||
     die "readiness failed: enabled=$enabled bssid=$bssid ip=$ip channel=$actual_chan freq=$freq dhcp=$dhcp (check firewall/NMS if all ready)"
+# Remembered only once the plain file has proved itself on this start.
+if [ "$profile/$reason" = plain/first-choice ]; then
+    if { printf '%s\n' "$fell" > "$refused"; } 2>/dev/null; then
+        log 'hostapd_config remembered=plain'
+    else
+        log 'hostapd_config remembered=no'
+    fi
+fi
 diag=
 born=$(awk '{print $22}' "/proc/$$/stat") || die 'cannot identify supervisor'
 printf '%s %s %s\n' "$owner" "$$" "$born" > "$s/ready.tmp" && mv "$s/ready.tmp" "$s/ready" || die 'cannot mark AP ready'

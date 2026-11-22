@@ -1,0 +1,118 @@
+"""The tuned AP configuration and its same-start fallback to the plain one.
+
+"plain" is what every car session so far ran (c69c81f); "tuned" adds three
+lines (lib.sh tuned_config). A radio that refuses them is modelled two ways:
+hostapd exits (the car's hostapd 2.6 under qemu-user exits 1 with no output
+when a start fails after reading its configuration), or hostapd keeps running
+and never reports ENABLED.
+"""
+
+import subprocess
+import tempfile
+from pathlib import Path
+from radio_fixture import radio_fixture, wait_worker
+
+ap = Path(__file__).resolve().parents[1] / "ap.sh"
+CREDS = "AA fallback\nfallback-secret-1\n"
+MARK = "state/ap-tuned-refused"
+
+
+def rows_of(text):
+    return [line[len("waa-ap: "):] for line in text.splitlines() if line.startswith("waa-ap: ")]
+
+
+def config_rows(text):
+    return [row for row in rows_of(text) if row.startswith("hostapd_config ")]
+
+
+def session(d, env):
+    """One "up" to ready, then "down"; returns the worker's rows and the config in force."""
+    (d / "hostapd-configs").unlink(missing_ok=True)
+    with subprocess.Popen([ap, "up", "6", "5288"], env=env, stdin=subprocess.PIPE,
+                          stderr=subprocess.PIPE, text=True) as p:
+        p.stdin.write(CREDS)
+        p.stdin.close()
+        wait_worker(p, (d / "ap/ready").exists, "AP ready", timeout=60)
+        status = subprocess.run([ap, "status"], env=env, capture_output=True, text=True, timeout=25)
+        assert status.returncode == 0 and "ready=yes" in status.stdout, status
+        config = (d / "ap/hostapd.conf").read_text()
+        r = subprocess.run([ap, "down"], env=env, capture_output=True, text=True, timeout=30)
+        rows = p.stderr.read()
+        assert p.wait(30) == 0, rows
+    assert r.returncode == 0, (r.stderr, rows)
+    assert "fallback-secret-1" not in rows and "AA fallback" not in rows, rows
+    assert "session resources released" in rows, rows
+    return rows, config
+
+
+with tempfile.TemporaryDirectory(prefix="waa-ap-fallback-") as tmp:
+    d = Path(tmp)
+    env = radio_fixture(d)
+    env["WAA_STATE"] = str(d / "state")
+    (d / "state").mkdir(mode=0o700)
+    env["WAA_AP_READY_ROUNDS"] = "3"
+    tuned_lines = ["dtim_period=1", "supported_rates=60 90 120 180 240 360 480 540", "basic_rates=60 120 240"]
+
+    # A unit that takes the tuned lines: one row, tuned in force, nothing remembered.
+    rows, config = session(d, env)
+    assert config_rows(rows) == ["hostapd_config profile=tuned reason=first-choice"], rows
+    assert config.splitlines()[-3:] == tuned_lines, config
+    assert (d / "hostapd-configs").read_text() == "tuned\n"
+    assert not (d / MARK).exists()
+    plain = "\n".join(config.splitlines()[:-3]) + "\n"
+
+    # hostapd exits with the tuned lines: the same start runs the plain file,
+    # byte for byte, and the unit remembers it.
+    (d / "refuse-tuned").write_text("exit")
+    rows, config = session(d, env)
+    assert (d / "hostapd-configs").read_text() == "tuned\nplain\n"
+    assert config == plain, config
+    assert config_rows(rows) == ["hostapd_config profile=tuned reason=first-choice",
+                                 "hostapd_config profile=plain reason=tuned-exited",
+                                 "hostapd_config remembered=plain"], rows
+    assert "hostapd exited status=1" in rows, rows
+    # The tuned try leaves its evidence before the plain one starts.
+    assert rows.index("hostapd raw_state=") < rows.index("profile=plain"), rows
+    assert (d / MARK).exists() and oct((d / MARK).stat().st_mode & 0o777) == "0o600"
+    assert "fallback-secret-1" not in (d / MARK).read_text()
+
+    # The next start goes straight to plain and says why.
+    rows, config = session(d, env)
+    assert (d / "hostapd-configs").read_text() == "plain\n"
+    assert config == plain, config
+    assert config_rows(rows) == ["hostapd_config profile=plain reason=remembered"], rows
+
+    # hostapd runs with the tuned lines but never reports ENABLED: after the
+    # readiness rounds the tuned hostapd is stopped and plain starts.
+    (d / MARK).unlink()
+    (d / "refuse-tuned").write_text("HT_SCAN")
+    rows, config = session(d, env)
+    assert (d / "hostapd-configs").read_text() == "tuned\nplain\n"
+    assert config == plain, config
+    assert config_rows(rows) == ["hostapd_config profile=tuned reason=first-choice",
+                                 "hostapd_config profile=plain reason=tuned-not-enabled state=HT_SCAN",
+                                 "hostapd_config remembered=plain"], rows
+    assert (d / MARK).exists()
+
+    # The record cannot be written (here a directory in its place, which also
+    # holds for root): the AP still comes up plain and says so.
+    (d / MARK).unlink()
+    (d / MARK).mkdir()
+    rows, config = session(d, env)
+    assert config == plain, config
+    assert config_rows(rows)[-1] == "hostapd_config remembered=no", rows
+    (d / MARK).rmdir()
+
+    # Remembered plain that fails too: no second fallback, the old failure path.
+    (d / "refuse-tuned").unlink()
+    (d / MARK).write_text("")
+    (d / "fail-hostapd").touch()
+    (d / "hostapd-configs").unlink()
+    r = subprocess.run([ap, "up", "6", "5288"], env=env, input=CREDS, text=True,
+                       capture_output=True, timeout=60)
+    assert r.returncode and "hostapd exited during readiness" in r.stderr, r.stderr
+    assert (d / "hostapd-configs").read_text() == "plain\n"
+    assert config_rows(r.stderr) == ["hostapd_config profile=plain reason=remembered"], r.stderr
+    (d / "fail-hostapd").unlink()
+    assert not (d / "ap/hostapd.conf").exists() and not (d / "ap/hostapd.plain").exists()
+print("PASS tuned AP configuration, same-start fallback to the plain one, remembered refusal")

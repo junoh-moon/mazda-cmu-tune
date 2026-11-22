@@ -2061,6 +2061,9 @@ class Trial(unittest.TestCase):
                 ),
             )
             self.logged("bssid=02:10:20:30:40:50")
+            # The AP's config row reaches the daemon log (the AP reads WAA_STATE for its record).
+            self.logged("ap hostapd_config profile=tuned reason=first-choice")
+            self.assertFalse((self.state / "ap-tuned-refused").exists())
             self.logged("stations=1")
             tcp = socket.create_connection(self.shim.tcp, timeout=2)
             self.addCleanup(tcp.close)

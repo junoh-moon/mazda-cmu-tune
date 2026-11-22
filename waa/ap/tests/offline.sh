@@ -14,12 +14,28 @@ validate
 for addr in '127.0.0.2' '127..0.1' '192.168.053.1' '256.0.0.1' '1.2.3.4.1'; do
     if (set_network "$addr"); then exit 1; fi
 done
-(set_network 127.0.0.1 && write_configs &&
+(set_network 127.0.0.1 && write_configs plain &&
     has_line 'start 127.0.0.100' "$s/dhcp.conf" && has_line 'end 127.0.0.105' "$s/dhcp.conf")
-write_configs
-has_line "ssid=$ssid" "$s/hostapd.conf"
-has_line "wpa_passphrase=$key" "$s/hostapd.conf"
-for line in wpa=2 rsn_pairwise=CCMP wpa_pairwise=CCMP wpa_key_mgmt=WPA-PSK channel=6; do has_line "$line" "$s/hostapd.conf"; done
+if (write_configs); then exit 1; fi
+if (write_configs other); then exit 1; fi
+# "plain" is the configuration every car session so far ran (c69c81f, the
+# owner's upload of 2026-11-22), byte for byte; "tuned" is it plus three lines.
+printf '%s\n' interface=wlan0 driver=nl80211 "ctrl_interface=$s/control" "ssid=$ssid" hw_mode=g channel=6 \
+    auth_algs=1 ignore_broadcast_ssid=0 ieee80211n=1 wmm_enabled=1 'ht_capab=[SHORT-GI-20]' wpa=2 \
+    wpa_key_mgmt=WPA-PSK rsn_pairwise=CCMP wpa_pairwise=CCMP "wpa_passphrase=$key" > "$s/plain.expected"
+{ cat "$s/plain.expected"
+  printf '%s\n' dtim_period=1 'supported_rates=60 90 120 180 240 360 480 540' 'basic_rates=60 120 240'
+} > "$s/tuned.expected"
+write_configs plain
+cmp "$s/plain.expected" "$s/hostapd.conf"
+write_configs tuned
+cmp "$s/tuned.expected" "$s/hostapd.conf"
+# The fallback turns the tuned file back into the plain one, byte for byte.
+plain_config
+cmp "$s/plain.expected" "$s/hostapd.conf"
+[ "$(stat -c %a "$s/hostapd.conf")" = 600 ]
+plain_config
+cmp "$s/plain.expected" "$s/hostapd.conf"
 has_line 'interface wlan0' "$s/dhcp.conf"
 if grep -E '^(opt|option) (router|dns)' "$s/dhcp.conf"; then exit 1; fi
 for channel in 0 12 '6=1'; do if (validate); then exit 1; fi; done
@@ -52,4 +68,4 @@ for existing in neither dhcp tcp both; do
     remove_rules; remove_rules
     cmp "$s/before" "$s/rules"
 done
-echo 'PASS configuration, validation, firewall ownership and idempotence'
+echo 'PASS configuration (plain, tuned, fallback), validation, firewall ownership and idempotence'

@@ -40,6 +40,18 @@ def set_stations(peers):
     (d / "station-list").write_text("".join(p + "\n" for p in peers))
 
 
+def tuned():
+    """The AP configuration in force carries the tuned lines (lib.sh tuned_config)."""
+    conf = d / "ap/hostapd.conf"
+    return conf.exists() and "dtim_period=1" in conf.read_text().splitlines()
+
+
+def refused():
+    """What a radio that refuses the tuned lines does: "exit", or the state it stays in."""
+    p = d / "refuse-tuned"
+    return p.read_text().strip() if p.exists() and tuned() else None
+
+
 if name == "busybox":
     assert args[0] == "timeout" and args[1] == "-t" and args[2].isdigit() and args[3:5] == ["-s", "KILL"], args
     os.execvp(args[5], args[5:])
@@ -170,19 +182,27 @@ elif name == "hostapd_cli":
     if (d / "no-beacon").exists():
         sys.exit(1)
     state = (d / "hostapd-state").read_text().strip() if (d / "hostapd-state").exists() else "ENABLED"
+    state = refused() or state
     # hostapd 2.6's STATUS fields in its own order (format strings of the car's
     # /usr/sbin/hostapd); the ssid line is there so a test sees it never logged.
     print(f"state={state}\nphy=phy0\nfreq=2437\nnum_sta_non_erp=0\nnum_sta_no_short_slot_time=0\n"
           "num_sta_no_short_preamble=0\nolbc=0\nnum_sta_ht_no_gf=1\nnum_sta_no_ht=0\nnum_sta_ht_20_mhz=1\n"
           "num_sta_ht40_intolerant=0\nolbc_ht=0\nht_op_mode=0x4\ncac_time_seconds=0\n"
           "cac_time_left_seconds=N/A\nchannel=6\nsecondary_channel=0\nieee80211n=1\nieee80211ac=0\n"
-          f"beacon_int=100\ndtim_period=2\nbss[0]=wlan0\nbssid[0]=02:10:20:30:40:50\nssid[0]=FIXTURE-NETWORK-NAME\n"
+          f"beacon_int=100\ndtim_period={1 if tuned() else 2}\nbss[0]=wlan0\nbssid[0]=02:10:20:30:40:50\n"
+          "ssid[0]=FIXTURE-NETWORK-NAME\n"
           f"num_sta[0]={len(stations())}", flush=True)
     if state == "COUNTRY_UPDATE":
         (d / "country-status-read").touch()
 elif name == "hostapd":
     assert args == [str(d / "ap/hostapd.conf")]
     (d / "hostapd-stdin").write_text(os.readlink("/proc/self/fd/0"))
+    with (d / "hostapd-configs").open("a") as out:
+        print("tuned" if tuned() else "plain", file=out)
+    if refused() == "exit":
+        # The car's /usr/sbin/hostapd (2.6) under qemu-user, 2026-11-22: a start
+        # that fails after the configuration is read exits 1 and prints nothing.
+        sys.exit(1)
     if (d / "fail-hostapd").exists():
         sys.exit(42)
     if (d / "hostapd-state").exists():  # never enabled: exit during readiness

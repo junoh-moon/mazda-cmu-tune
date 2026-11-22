@@ -39,6 +39,7 @@ validate_persist() { :; }
 lock_mounts() { :; }
 BASE=$ROOT/data_persist/mx5-aa-dr
 waa_setting_off() { :; }
+waa_owner_off_clear() { :; }
 waa_update_disarm() { :; }
 waa_active_boot() { return 1; }
 verify_firmware() { echo "mode=$MODE remount=$ALLOW_REMOUNT"; exit 0; }

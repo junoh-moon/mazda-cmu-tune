@@ -487,12 +487,12 @@ if [ "$WAA" = 1 ] && [ "$WAA_CHECK" = ok ]; then
                           echo 'The touch screen (WIRELESS AA) says why.';;
                 *) echo 'Wireless AA (optional) prepared; no clear answer from the guard about turning it on (the touch screen shows it).';;
             esac
-            # publish_waa ran while it was still off and so left no stream files:
-            # written here, for the wireless start that follows (they follow guard/waa-on).
-            waa_stream_sync 1 || :
         fi
     fi
 fi
+# The stream files follow guard/waa-on as this INSTALL leaves it (a new INSTALL:
+# aac again, the daemon's stock lifted); a WAA dropped to 0 removed them above.
+if [ "$WAA" = 1 ]; then waa_stream_sync 1 || :; fi
 if [ "$MODE" != OFF ] && [ "$POLICY" = one-boot ]; then
     if ! record_arm_boot; then
         rm -f "$BASE/guard/arm" || fail 'Arming boot marker failed and arm could not be revoked'

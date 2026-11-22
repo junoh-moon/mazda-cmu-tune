@@ -100,6 +100,38 @@ class Stream(w.WithGuard):
         self.menu1()
         self.assertEqual(self.files(), ['stream-mode'])
 
+    def test_every_install_branch_leaves_the_files_of_the_setting(self):
+        """Each way through INSTALL's turn-on block ends with the stream files exactly while
+        guard/waa-on is there: aac again on every INSTALL that leaves it on."""
+        aac = ['aap-plain.aac.xml', 'aap-ucp.aac.xml', 'stream-mode']
+        # prepared, nothing turns it on (a fixture without the target guard): none
+        r = self.i.install()
+        self.assertIn('fixture: not turned on (no target guard)', r.stdout)
+        self.assertEqual(self.files(), [])
+        # turned on by this INSTALL (the guard's waa-on)
+        self.menu1()
+        self.assertEqual(self.files(), aac)
+        # already on (an update without the target guard: no enable, no waa-on): aac again
+        (self.base / 'waa/stream-mode').write_text('stock\nwhy=aac-error\n')
+        r = self.i.install()
+        self.assertIn('it stays on (TURN OFF on the touch screen', r.stdout)
+        self.assertEqual((self.files(), self.mode()), (aac, 'aac\n'))
+        self.check_derived()
+        # turned off by the owner: an INSTALL keeps it off and leaves none
+        self.assertEqual(self.outcome(self.script('waa_arm.sh', '--cancel')), (0, 'waa_arm_result=canceled'))
+        r = self.i.install(target=True)
+        self.assertIn('it stays off (turned off on the touch screen', r.stdout)
+        self.assertEqual(self.files(), [])
+        self.pass_probation()
+        self.turn_on()
+        # already on, an INSTALL whose candidate the guard refuses (WAA drops to 0 after publishing): none
+        (self.base / 'waa/stream-mode').write_text('stock\nwhy=aac-error\n')
+        sm = self.i.fx.sm
+        sm.write_text(sm.read_text().replace('</services>', '<!-- was: args="-interface dbus" -->\n</services>'))
+        r = self.i.install(target=True)
+        self.assertIn('not prepared: guard_candidate_mismatch', r.stdout)
+        self.assertEqual(self.files(), [])
+
     def test_install_without_wireless_leaves_nothing(self):
         self.menu1()
         self.assertNotEqual(self.files(), [])

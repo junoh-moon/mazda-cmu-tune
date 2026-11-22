@@ -694,7 +694,6 @@ publish_waa() {
         mv -f "$BASE/waa/$waa_name.new.$$" "$BASE/waa/$waa_name" || return 1
     done
     mv -f "$BASE/guard/normal.waa.trial.new.$$" "$BASE/guard/normal.waa.trial" || return 1
-    waa_stream_sync 1 || : # a new INSTALL: aac again (the daemon's stock is lifted)
 }
 # Removes the candidate and (all=1) the XML and the payload. Menu 4 removes
 # only the candidate: a running wireless boot may still need the rest (bds can

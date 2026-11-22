@@ -1,0 +1,75 @@
+/* Test only (host): the patch sequence chswap.c and vwin.c share (waa_patch in waa/aacfix/chswap.c, compiled into
+ * this program) on a page of this program's own, with mprotect made to fail on request: the failure paths the qemu
+ * gates cannot reach (the stock aap_service's mprotect never fails there). Run by gate.py (case VH):
+ *   host_patch
+ * Prints "ok ..." per check and "PATCH PASS". */
+#define _GNU_SOURCE
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+
+int waa_patch(const uintptr_t *at, const uint32_t *now, const uint32_t *old, unsigned n);
+enum { WAA_PATCHED, WAA_PATCH_PAGE, WAA_PATCH_MPROTECT, WAA_PATCH_RESTORE }; /* as in chswap.c */
+
+static int calls, fail_at; /* mprotect calls; the call (1-based) that fails, 0 none */
+int mprotect(void *addr, size_t len, int prot) /* chswap.c's call lands here */
+{
+    if (++calls == fail_at) return -1;
+    return (int)syscall(SYS_mprotect, addr, len, prot);
+}
+
+static int fails;
+/* "ok <what>" or "FAIL <what>" */
+#define REPORT(c, ...) do { printf((c) ? "ok " : "FAIL "); printf(__VA_ARGS__); printf("\n"); fails += !(c); } while (0)
+
+/* the protection of the page holding p, from /proc/self/maps ("r-xp" ...) */
+static void prot_of(const void *p, char out[5])
+{
+    char line[256];
+    FILE *f = fopen("/proc/self/maps", "r");
+    strcpy(out, "?");
+    while (f && fgets(line, sizeof line, f)) {
+        unsigned long lo, hi;
+        char perm[5];
+        if (sscanf(line, "%lx-%lx %4s", &lo, &hi, perm) == 3 && (uintptr_t)p >= lo && (uintptr_t)p < hi) {
+            strcpy(out, perm);
+            break;
+        }
+    }
+    if (f) fclose(f);
+}
+
+int main(void)
+{
+    setvbuf(stdout, NULL, _IOLBF, 0);
+    long pg = sysconf(_SC_PAGESIZE);
+    uint32_t *page = mmap(0, (size_t)pg * 2, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (page == MAP_FAILED) { printf("FAIL mmap\nPATCH FAIL\n"); return 1; }
+    const uint32_t stock[2] = {0xe3a0600fu, 0xe3a06004u}, mine[2] = {0xe3a06004u, 0xe3a0600fu};
+    const uintptr_t at[2] = {(uintptr_t)&page[2], (uintptr_t)&page[4]};
+    char perm[5];
+    struct { int fail; int want; uint32_t w0, w1; const char *perm, *what; } cases[] = {
+        {1, WAA_PATCH_MPROTECT, 0xe3a0600fu, 0xe3a06004u, "r-xp", "RWX refused: nothing changed"},
+        {2, WAA_PATCH_RESTORE, 0xe3a0600fu, 0xe3a06004u, "rwxp", "R+X refused: the stock words back"},
+        {0, WAA_PATCHED, 0xe3a06004u, 0xe3a0600fu, "r-xp", "patched, R+X again"},
+    };
+    for (unsigned k = 0; k < sizeof cases / sizeof *cases; k++) {
+        syscall(SYS_mprotect, page, (size_t)pg, PROT_READ | PROT_WRITE);
+        page[2] = stock[0], page[4] = stock[1];
+        syscall(SYS_mprotect, page, (size_t)pg, PROT_READ | PROT_EXEC);
+        calls = 0, fail_at = cases[k].fail;
+        int r = waa_patch(at, mine, stock, 2);
+        prot_of(page, perm);
+        REPORT(r == cases[k].want && page[2] == cases[k].w0 && page[4] == cases[k].w1 && !strcmp(perm, cases[k].perm),
+               "%s: rc %d (want %d), words %08x %08x, %s", cases[k].what, r, cases[k].want, page[2], page[4], perm);
+    }
+    const uintptr_t split[2] = {(uintptr_t)&page[2], (uintptr_t)((char *)page + pg)};
+    calls = 0, fail_at = 0;
+    int r = waa_patch(split, mine, stock, 2);
+    REPORT(r == WAA_PATCH_PAGE && calls == 0, "words in two pages: nothing done (rc %d, %d mprotect calls)", r, calls);
+    printf(fails ? "PATCH FAIL\n" : "PATCH PASS\n");
+    return fails != 0;
+}

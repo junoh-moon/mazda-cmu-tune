@@ -25,19 +25,21 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
-#include <link.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
-#include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
 #define MODE "/data_persist/mx5-aa-dr/waa/video-window"
 #define DIR "/tmp/waa-aac"
-#define EXE "/usr/bin/aap_service"
 #define VWIN_MIN 4  /* the stock value */
 #define VWIN_MAX 12 /* README.md "Video window": the bound and why */
+/* chswap.c (hidden): the process, the pinned text, the patch sequence */
+int waa_aap_exe(void);
+int waa_pinned_text(void);
+int waa_patch(const uintptr_t *at, const uint32_t *now, const uint32_t *old, unsigned n);
+enum { WAA_PATCHED, WAA_PATCH_PAGE, WAA_PATCH_MPROTECT, WAA_PATCH_RESTORE };
 #define AT 0x400a0u
 #define FP_AT 0x40094u
 static const uint32_t FP[8] = {
@@ -88,32 +90,11 @@ static unsigned wanted(const char **why)
     return b[0] && v >= VWIN_MIN && v <= VWIN_MAX ? v : 0;
 }
 
-static int is_exe(void)
-{
-    char p[sizeof EXE + 1];
-    ssize_t n = readlink("/proc/self/exe", p, sizeof p);
-    return n == (ssize_t)strlen(EXE) && !memcmp(p, EXE, (size_t)n);
-}
-
-/* dl_iterate_phdr lists the main program first: its first PT_LOAD is the pinned text mapping */
-static int first_object(struct dl_phdr_info *i, size_t size, void *ok)
-{
-    (void)size;
-    for (int k = 0; k < i->dlpi_phnum; k++) {
-        const ElfW(Phdr) *h = &i->dlpi_phdr[k];
-        if (h->p_type != PT_LOAD) continue;
-        *(int *)ok = i->dlpi_addr == 0 && h->p_vaddr == 0x8000 && h->p_offset == 0 && h->p_filesz == 0x1e3668 &&
-                     (h->p_flags & (PF_R | PF_W | PF_X)) == (PF_R | PF_X);
-        break;
-    }
-    return 1; /* the first object only */
-}
-
 __attribute__((constructor)) static void vwin(void)
 {
     int e = errno;
     const char *why = 0;
-    if (!is_exe()) goto out;
+    if (!waa_aap_exe()) goto out;
     unsigned v = wanted(&why);
     char line[64];
     if (!v) {
@@ -121,34 +102,20 @@ __attribute__((constructor)) static void vwin(void)
         publish(line);
         goto out;
     }
-    int same = 0;
-    dl_iterate_phdr(first_object, &same);
-    const ElfW(Ehdr) *eh = (const ElfW(Ehdr) *)0x8000;
     const volatile uint32_t *fp = (const volatile uint32_t *)FP_AT;
-    same = same && eh->e_type == ET_EXEC && eh->e_entry == 0x16d10; /* only read once the mapping is known */
+    int same = waa_pinned_text();
     for (unsigned k = 0; same && k < sizeof FP / sizeof *FP; k++) same = fp[k] == FP[k];
     if (!same) {
         publish("mismatch at=0x400a0");
         goto out;
     }
-    long pg = sysconf(_SC_PAGESIZE);
-    uintptr_t page = AT & ~(uintptr_t)(pg - 1);
-    volatile uint32_t *w = (volatile uint32_t *)AT;
+    const uintptr_t at = AT;
     const uint32_t old = FP[3], now = 0xe3a03000u | v;
-    if (mprotect((void *)page, (size_t)pg, PROT_READ | PROT_WRITE | PROT_EXEC)) {
-        publish("error why=mprotect");
-        goto out;
+    switch (waa_patch(&at, &now, &old, 1)) {
+    case WAA_PATCHED: snprintf(line, sizeof line, "window=%u", v), publish(line); break;
+    case WAA_PATCH_MPROTECT: publish("error why=mprotect"); break;
+    default: publish("error why=restore"); /* the stock word is back */
     }
-    *w = now;
-    if (mprotect((void *)page, (size_t)pg, PROT_READ | PROT_EXEC)) {
-        *w = old; /* still writable: leave the stock word */
-        __builtin___clear_cache((char *)AT, (char *)AT + 4);
-        publish("error why=restore");
-        goto out;
-    }
-    __builtin___clear_cache((char *)AT, (char *)AT + 4);
-    snprintf(line, sizeof line, "window=%u", v);
-    publish(line);
 out:
     errno = e;
 }

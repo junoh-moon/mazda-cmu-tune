@@ -72,7 +72,8 @@ AAC at 0x46238, `mov r6,#4` for PCM at 0x46240); the ServiceDiscoveryResponse li
 stock order is PCM (4) before AAC (15). When the offer guard lets the derived file through, chswap exchanges the two
 immediates in the running aap_service (pinned executable: first PT_LOAD at 0x8000 R+X size 0x1e3668, ET_EXEC, entry
 0x16d10, and the media codec branch 0x461fc..0x4620b plus both assignments; mprotect, two stores, mprotect back,
-`__clear_cache`): the AAC sink is listed first on channel 4, the PCM sink on 15 (`first=aac`; `/tmp/waa-aac/chswap`
+`__clear_cache`; the pinned-build check and this sequence are one hidden copy in `chswap.c` that `vwin.c` uses too,
+`waa_aap_exe`, `waa_pinned_text`, `waa_patch`, whose failure paths gate case PH drives): the AAC sink is listed first on channel 4, the PCM sink on 15 (`first=aac`; `/tmp/waa-aac/chswap`
 `aac-first`, else `mismatch`, `error why=...`, `skip why=exe`). The parse comes long before any session builds its
 sinks (the owner's car: 49.1 s and 75.8 s), so no thread runs that code meanwhile. The guidance sink (channel 5) and
 everything else of both media sinks stay as they were. Proof: `waa/tests/receiver` media cases (the stock

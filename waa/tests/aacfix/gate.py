@@ -51,6 +51,9 @@ Cases (the decoded audio goes to the ALSA stand-in, a raw file; a tone near 1 kH
   S  host_slots.c: the adapter built for the host in front of standin.c, a player object at a fixed address
      (a replacement player at the same address, which the qemu allocator does not reproduce), the offer
      guard unarmed, and a thread cancelled inside the state write (no lock left behind: Fable F5)
+  PH host_patch.c: waa_patch (chswap.c), the patch sequence chswap.c and vwin.c share, on a page of the test's own:
+     RWX refused -> nothing changed; R+X refused -> the stock words back; patched -> R+X again; words in two
+     pages -> nothing done (the failure paths the qemu gates cannot reach)
   VH host_video.c: vidmon.c built for the host (AddressSanitizer) in front of vstandin.c, the arrival hook and the
      display probe on two threads: a publication stalled in a slow state directory holds up neither the display
      probe nor the arrival hook nor play and deinit (the hooks only wake a publisher thread, which writes the file;
@@ -236,6 +239,19 @@ def host_slots(work, report):
                        env={"PATH": "/usr/bin:/bin", "LD_PRELOAD": str(host / "libwaa-aacfix.so")})
     (report / "S_host_slots.log").write_text(r.stdout + r.stderr)
     return r.returncode == 0 and "SLOTS PASS" in r.stdout, r.stdout + r.stderr
+
+
+def host_patch(work, report):
+    """host_patch.c: the patch sequence chswap.c and vwin.c share, with mprotect failing on request."""
+    host = work / "hostp"
+    host.mkdir(parents=True, exist_ok=True)
+    subprocess.run(["cc", "-std=gnu99", "-O1", "-Wall", "-Wextra", "-Werror", "-fsanitize=address", "-o",
+                    str(host / "host_patch"), str(HERE / "host_patch.c"), str(AACFIX / "chswap.c"), "-ldl",
+                    "-lpthread"], check=True)
+    r = subprocess.run([str(host / "host_patch")], capture_output=True, text=True, timeout=60,
+                       env={"PATH": "/usr/bin:/bin", "ASAN_OPTIONS": "detect_leaks=0"})
+    (report / "PH_host_patch.log").write_text(r.stdout + r.stderr)
+    return r.returncode == 0 and "PATCH PASS" in r.stdout, r.stdout + r.stderr
 
 
 def host_video(work, report):
@@ -480,6 +496,9 @@ def main():
         need(ok, "S the adapter's player slots on the host (standin.c, fixed player address):\n" + text.strip())
         ok, text = host_video(work, report)
         need(ok, "VH the video measurement on the host (vstandin.c, two threads):\n" + text.strip())
+        ok, text = host_patch(work, report)
+        need(ok, "PH the patch sequence of chswap.c and vwin.c on the host (mprotect failing on request):\n"
+             + text.strip())
         # O: the offer guard, armed
         (work / "waa").mkdir()
         (work / "waa/aap-ucp.aac.xml").write_text("DERIVED\n")
@@ -699,7 +718,7 @@ def main():
         if fails:
             print(f"FAIL aacfix gate: {len(fails)} case(s)", flush=True)
             return 1
-        print("PASS aacfix gate: S VH O A B K B2 B3 B4 C D E E2 E3 F P M K2 M2 M3 M4 L M5 G H Q V", flush=True)
+        print("PASS aacfix gate: S VH PH O A B K B2 B3 B4 C D E E2 E3 F P M K2 M2 M3 M4 L M5 G H Q V", flush=True)
         return 0
 
 

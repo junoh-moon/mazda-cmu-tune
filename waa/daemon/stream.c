@@ -27,23 +27,11 @@
 #include <unistd.h>
 
 static const char *const keys[] = {"pid", "starts", "wrapped", "errors", "push_fail", "oversize", "no_config",
-                                   "bad_config", "playing", "aac_players", "pcm_media_players"};
-static long long base[11];   /* the adapter's counters at the end of the previous session */
+                                   "bad_config", "pcm_media_players"};
+enum { NKEYS = sizeof keys / sizeof *keys };
+static long long base[NKEYS];   /* the adapter's counters at the end of the previous session */
 static long long base_start; /* start_ms already judged */
 
-/* key=value of a one-line file; 0 on success */
-static int field(const char *line, const char *key, long long *v)
-{
-    size_t n = strlen(key);
-    for (const char *p = line; (p = strstr(p, key)); p += n)
-        if ((p == line || p[-1] == ' ' || p[-1] == '\n') && p[n] == '=') {
-            char *end;
-            errno = 0;
-            *v = strtoll(p + n + 1, &end, 10);
-            return errno || (*end && *end != ' ' && *end != '\n');
-        }
-    return -1;
-}
 static int word(const char *line, const char *key, char *out, size_t cap)
 {
     size_t n = strlen(key);
@@ -56,6 +44,15 @@ static int word(const char *line, const char *key, char *out, size_t cap)
             return 0;
         }
     return -1;
+}
+/* key=<integer> of a one-line file; 0 on success */
+static int field(const char *line, const char *key, long long *v)
+{
+    char w[24], *end;
+    if (word(line, key, w, sizeof w)) return -1;
+    errno = 0;
+    *v = strtoll(w, &end, 10);
+    return errno || *end;
 }
 
 void stream_decide(const struct stream_in *in, struct stream_out *out)
@@ -116,14 +113,14 @@ static int write_mode(const char *mode, unsigned misses, const char *why)
     if (!ok || rename(tmp, mode_path())) { unlink(tmp); return -1; }
     return 0;
 }
-static void counters(long long v[11], long long *start_ms, long long *playing_ms)
+static void counters(long long v[NKEYS], long long *start_ms, long long *playing_ms)
 {
     char buf[512], path[256];
-    memset(v, 0, 11 * sizeof *v);
+    memset(v, 0, NKEYS * sizeof *v);
     *start_ms = *playing_ms = 0;
     snprintf(path, sizeof path, "%s/state", setting("WAA_AAC_DIR", "/tmp/waa-aac"));
     if (read_text(path, buf, sizeof buf) <= 0) return;
-    for (unsigned i = 0; i < 11; i++) field(buf, keys[i], &v[i]);
+    for (unsigned i = 0; i < NKEYS; i++) field(buf, keys[i], &v[i]);
     field(buf, "start_ms", start_ms);
     field(buf, "playing_ms", playing_ms);
 }
@@ -150,12 +147,12 @@ void stream_session_end(int accepted, int connected)
     }
     int have = !read_mode(in.file_mode, &in.misses);
     if (!have) snprintf(in.file_mode, sizeof in.file_mode, "-");
-    long long v[11];
+    long long v[NKEYS];
     counters(v, &in.start_ms, &in.playing_ms);
     if (v[0] != base[0]) memset(base, 0, sizeof base); /* aap_service restarted: its counts restarted */
     long long *d[] = {0, &in.starts, &in.wrapped, &in.errors, &in.push_fail, &in.oversize, &in.no_config,
-                      &in.bad_config, &in.playing, &in.aac_players, &in.pcm_media_players};
-    for (unsigned i = 1; i < 11; i++) *d[i] = v[i] - base[i] > 0 ? v[i] - base[i] : 0;
+                      &in.bad_config, &in.pcm_media_players};
+    for (unsigned i = 1; i < NKEYS; i++) *d[i] = v[i] - base[i] > 0 ? v[i] - base[i] : 0;
     if (in.start_ms <= base_start) in.start_ms = 0, in.starts = 0; /* that start was judged already */
     in.playing = in.start_ms && in.playing_ms >= in.start_ms; /* PLAYING after this AAC start */
     in.accepted = accepted;

@@ -308,6 +308,7 @@ enum { PROBE_STA = 1, PROBE_RTT = 2 };
 static const char *const tcpx_key[] = {"TCPOFOQueue", "DelayedACKs", "TCPTimeouts",
                                        "TCPFastRetrans", "PruneCalled", "TCPBacklogDrop"};
 static const char *const tcpx_name[] = {"ofo", "dack", "to", "fr", "prune", "bldrop"};
+enum { NTCPX = sizeof tcpx_key / sizeof *tcpx_key };
 static struct {
     int on, mounted;
     int64_t next, last_ms;
@@ -316,7 +317,7 @@ static struct {
     unsigned rxq_max, rxq_n, ps_set, ps_n, txq_max;
     unsigned long long rxq_sum, txq_sum;
     unsigned phone; /* the receiver's peer, as /proc/net/tcp prints it; never logged */
-    long long tcpx[6];
+    long long tcpx[NTCPX];
     char debugfs[256], phy[32], sta[64]; /* sta: the station's directory name, memory only */
 } wl;
 static pid_t probe;
@@ -325,9 +326,9 @@ static unsigned probe_off;
 static char probe_out[1024], probe_ap[64] = "\n";
 static size_t probe_used;
 
-static void tcpx_read(long long out[6])
+static void tcpx_read(long long out[NTCPX])
 {
-    for (unsigned i = 0; i < 6; i++)
+    for (unsigned i = 0; i < NTCPX; i++)
         out[i] = -1;
     FILE *fp = proc_file("net/netstat");
     if (!fp)
@@ -338,7 +339,7 @@ static void tcpx_read(long long out[6])
             continue;
         char *keys, *vals, *key = strtok_r(header + 8, " \n", &keys), *val = strtok_r(values + 8, " \n", &vals);
         for (; key && val; key = strtok_r(NULL, " \n", &keys), val = strtok_r(NULL, " \n", &vals))
-            for (unsigned i = 0; i < 6; i++)
+            for (unsigned i = 0; i < NTCPX; i++)
                 if (!strcmp(key, tcpx_key[i]))
                     out[i] = strtoll(val, NULL, 10);
         break;
@@ -528,9 +529,9 @@ static void link_minute(void)
         at += snprintf(row + at, sizeof row - at, " ps=%u/%u txq=%u/%llu", wl.ps_set, wl.ps_n,
                        wl.txq_max, wl.txq_sum / wl.ps_n);
     at += snprintf(row + at, sizeof row - at, " n=%u", wl.n);
-    long long now[6];
+    long long now[NTCPX];
     tcpx_read(now);
-    for (unsigned i = 0; i < 6; i++) {
+    for (unsigned i = 0; i < NTCPX; i++) {
         if (now[i] >= 0 && wl.tcpx[i] >= 0 && now[i] >= wl.tcpx[i] && at < (int)sizeof row)
             at += snprintf(row + at, sizeof row - at, " %s=%lld", tcpx_name[i], now[i] - wl.tcpx[i]);
         wl.tcpx[i] = now[i];

@@ -1,0 +1,165 @@
+/* Test only (host): the adapter (waa/aacfix/aacfix.c, built for the host with its state directory moved
+ * into a temporary one) in front of standin.c, with the player object at a fixed address, so that a
+ * replacement player at the SAME address (the stock player allocates a new object per session; the gate
+ * cannot make the allocator reuse an address) is deterministic. Run by gate.py: host_slots <state dir>.
+ * Prints "ok ..." per check and "SLOTS PASS". */
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+
+extern int gst_media_audio_player_play(void *p, int hi, int a, int b);
+extern int gst_media_audio_player_push_buffer(void *p, int hi, const uint8_t *d, size_t n, uint32_t lo, uint32_t th);
+extern void standin_construct(void *player);
+extern size_t standin_last(void);
+extern void standin_ret(int r);
+
+static uint32_t aac_cfg[5] = {2, 48000, 16, 1, 0xa03}; /* channels rate bits codec(AAC) stream */
+static uint32_t pcm_cfg[5] = {2, 48000, 16, 3, 0xa03}; /* PCM media */
+static uint8_t obj[0x80] __attribute__((aligned(8))), pcm_obj[0x80] __attribute__((aligned(8)));
+/* aac-mode start: cc_audiosink_init (aap_service 0x45b14) builds the PCM and then the AAC media player from ONE
+ * configuration block, writing its codec word (3, then 1) before each construction; both keep its pointer */
+static uint32_t shared_cfg[5] = {2, 48000, 16, 3, 0xa03};
+static uint8_t sh_pcm[0x80] __attribute__((aligned(8))), sh_aac[0x80] __attribute__((aligned(8)));
+static const char *dir; /* the adapter's state directory (argv[1]) */
+static unsigned mkdirs; /* the adapter's publication attempts: each starts with mkdir of its directory */
+int mkdir(const char *path, mode_t mode) /* exported (-rdynamic): the adapter's call lands here */
+{
+    if (dir && !strcmp(path, dir)) mkdirs++;
+    return (int)syscall(SYS_mkdir, path, mode);
+}
+static const uint8_t asc[2] = {0x11, 0x90}; /* AAC-LC 48 kHz stereo */
+static uint8_t unit[100];
+static int fails;
+#define CHECK(c, ...) do { if (c) break; printf("FAIL %s:%d: ", __func__, __LINE__); printf(__VA_ARGS__); printf("\n"); fails++; return; } while (0)
+
+/* key=<n> of the adapter's state, -1 when absent */
+static long long state(const char *key)
+{
+    char path[512], buf[1024], pat[64];
+    snprintf(path, sizeof path, "%s/state", dir);
+    FILE *f = fopen(path, "r");
+    if (!f) return -1;
+    size_t n = fread(buf, 1, sizeof buf - 1, f);
+    fclose(f);
+    buf[n] = 0;
+    snprintf(pat, sizeof pat, " %s=", key);
+    const char *at = strstr(buf, pat);
+    return at ? atoll(at + strlen(pat)) : -1;
+}
+
+static size_t push(const uint8_t *d, size_t n)
+{
+    gst_media_audio_player_push_buffer(obj, 0, d, n, 0, 0);
+    return standin_last();
+}
+
+/* a replacement player at the same address starts without the old one's configuration */
+static void replacement(void)
+{
+    standin_construct(obj);
+    gst_media_audio_player_play(obj, 0, 0, 0);
+    push(asc, sizeof asc);
+    CHECK(push(unit, sizeof unit) == sizeof unit + 7, "the first player's unit not wrapped");
+    gst_media_audio_player_play(obj, 0, 0, 0); /* Stop ... Start of the same object, no new configuration */
+    CHECK(push(unit, sizeof unit) == sizeof unit + 7, "the configuration was not kept across Start");
+    standin_construct(obj); /* a new player object at the old address */
+    gst_media_audio_player_play(obj, 0, 0, 0);
+    CHECK(push(unit, sizeof unit) == sizeof unit, "the replacement player wrapped a unit with the old player's configuration");
+    printf("ok a replacement player at the same address has no configuration; the same object keeps it across Start\n");
+}
+
+/* the stock push's -2 (kept for later, or no buffer) is counted apart, with the run of them since the
+ * last accepted push; it is no failure */
+static void waits(void)
+{
+    standin_construct(obj);
+    gst_media_audio_player_play(obj, 0, 0, 0);
+    push(asc, sizeof asc);
+    standin_ret(-2);
+    for (int i = 0; i < 5; i++) push(unit, sizeof unit);
+    gst_media_audio_player_play(obj, 0, 0, 0); /* a Start publishes */
+    CHECK(state("push_wait") == 5 && state("wait_run") == 5 && state("push_fail") == 0,
+          "five -2 answers: push_wait=%lld wait_run=%lld push_fail=%lld", state("push_wait"), state("wait_run"),
+          state("push_fail"));
+    standin_ret(0);
+    push(unit, sizeof unit);
+    standin_ret(-2);
+    push(unit, sizeof unit);
+    standin_ret(0);
+    gst_media_audio_player_play(obj, 0, 0, 0);
+    CHECK(state("push_wait") == 6 && state("wait_run") == 1, "after an accepted push and one more -2: push_wait=%lld "
+          "wait_run=%lld", state("push_wait"), state("wait_run"));
+    push(unit, sizeof unit);
+    gst_media_audio_player_play(obj, 0, 0, 0);
+    CHECK(state("wait_run") == 0, "an accepted push ends the run: wait_run=%lld", state("wait_run"));
+    printf("ok the stock push's -2 is counted apart (push_wait) with the run since the last accepted push (wait_run)\n");
+}
+
+/* the state cannot be published (here: the directory is not private): the adapter tries again at most about
+ * once a second, not on every push, and keeps the counts for the next publication */
+static void unpublishable(void)
+{
+    standin_construct(pcm_obj);
+    gst_media_audio_player_play(pcm_obj, 0, 0, 0);
+    long long before = state("pcm_media_pushes");
+    chmod(dir, 0755);
+    usleep(1100000); /* over a second since the last publication */
+    mkdirs = 0;
+    for (int i = 0; i < 300; i++) gst_media_audio_player_push_buffer(pcm_obj, 0, unit, sizeof unit, 0, 0);
+    unsigned tries = mkdirs;
+    chmod(dir, 0700);
+    usleep(1100000);
+    gst_media_audio_player_push_buffer(pcm_obj, 0, unit, sizeof unit, 0, 0);
+    CHECK(tries <= 2, "300 pushes made %u publication attempts on an unusable state directory", tries);
+    CHECK(state("pcm_media_pushes") == before + 301, "the counts were not kept for the next publication: "
+          "pcm_media_pushes %lld -> %lld", before, state("pcm_media_pushes"));
+    printf("ok an unusable state directory: %u publication attempts for 300 pushes, the counts published later\n", tries);
+}
+
+/* the phone's PCM media in an aac-mode start: the PCM player's buffers are never touched, its play is no AAC
+ * Start, and they count as PCM media (the owner's car, 2026-11-23: 2,664 PCM buffers counted as AAC) */
+static void shared_block(void)
+{
+    static uint8_t frame[8192];
+    static const uint8_t looks_like_asc[2] = {0x11, 0x90};
+    memcpy(sh_pcm + 0x6c, &(uint32_t *){shared_cfg}, sizeof(uint32_t *));
+    memcpy(sh_aac + 0x6c, &(uint32_t *){shared_cfg}, sizeof(uint32_t *));
+    shared_cfg[3] = 3;
+    standin_construct(sh_pcm);
+    shared_cfg[3] = 1; /* the block now says AAC for both */
+    standin_construct(sh_aac);
+    long long starts = state("starts"), pushes = state("pcm_media_pushes"), raw = state("no_config");
+    gst_media_audio_player_play(sh_pcm, 0, 0, 0);
+    gst_media_audio_player_push_buffer(sh_pcm, 0, looks_like_asc, sizeof looks_like_asc, 0, 0);
+    CHECK(standin_last() == sizeof looks_like_asc, "the PCM player's first buffer was taken as a configuration");
+    memset(frame, 0x21, sizeof frame);
+    gst_media_audio_player_push_buffer(sh_pcm, 0, frame, 100, 0, 0);
+    CHECK(standin_last() == 100, "a PCM buffer was changed: %zu bytes pushed", standin_last());
+    gst_media_audio_player_push_buffer(sh_pcm, 0, frame, sizeof frame, 0, 0);
+    CHECK(standin_last() == sizeof frame, "an 8192-byte PCM buffer was changed");
+    gst_media_audio_player_play(sh_aac, 0, 0, 0); /* an AAC Start publishes */
+    CHECK(state("starts") == starts + 1 && state("pcm_media_pushes") == pushes + 3 && state("no_config") == raw,
+          "the PCM player counted as AAC: starts %lld -> %lld (one AAC Start), pcm_media_pushes %lld -> %lld, "
+          "no_config %lld -> %lld", starts, state("starts"), pushes, state("pcm_media_pushes"), raw, state("no_config"));
+    printf("ok two media players on one configuration block: the PCM player's buffers untouched and counted as PCM\n");
+}
+
+int main(int argc, char **argv)
+{
+    if (argc < 2) return 2;
+    dir = argv[1];
+    setvbuf(stdout, NULL, _IOLBF, 0);
+    memcpy(obj + 0x6c, &(uint32_t *){aac_cfg}, sizeof(uint32_t *));
+    memset(unit, 0x21, sizeof unit);
+    memcpy(pcm_obj + 0x6c, &(uint32_t *){pcm_cfg}, sizeof(uint32_t *));
+    replacement();
+    shared_block();
+    waits();
+    unpublishable();
+    printf(fails ? "SLOTS FAIL\n" : "SLOTS PASS\n");
+    return fails != 0;
+}

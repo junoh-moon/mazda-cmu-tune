@@ -1,0 +1,32 @@
+/* Test only (host): a stand-in for the stock libaap_adplayer.so (built under that name, so the adapter's
+ * gst_bus_add_watch hook sees its own library's call) for host_slots.c. It stands for the stock
+ * library's entry points the adapter wraps, with the calls and arguments the gate's qemu cases show the
+ * real one making: gst_media_audio_player_init registers the player's bus watch with the player as user
+ * data (aac_players counts it in every qemu case); play, push and the bus watch take the player object,
+ * whose config pointer sits at +0x6c (the stock push's own read). Only what the adapter reads is here;
+ * everything that needs the real player runs in gate.py's qemu cases. */
+#include <stddef.h>
+#include <stdint.h>
+#include <string.h>
+
+static size_t g_last;
+static int g_ret;
+static uint8_t g_first;
+
+int gst_media_audio_player_play(void *p, int hi, int a, int b) { (void)p; (void)hi; (void)a; (void)b; return 0; }
+int gst_media_audio_player_push_buffer(void *p, int hi, const uint8_t *d, size_t n, uint32_t lo, uint32_t th)
+{
+    (void)p; (void)hi; (void)lo; (void)th;
+    g_last = n;
+    g_first = n ? d[0] : 0;
+    return g_ret;
+}
+unsigned gst_bus_add_watch(void *bus, void *func, void *user) { (void)bus; (void)func; (void)user; return 1; }
+void gst_message_parse_state_changed(void *m, int *o, int *n, int *p) { (void)m; *o = *n = *p = 0; }
+
+static int bus_cb(void *bus, void *msg, void *user) { (void)bus; (void)msg; (void)user; return 1; }
+/* the stock gst_media_audio_player_init's bus watch registration for a new player object */
+void standin_construct(void *player) { gst_bus_add_watch((void *)1, (void *)bus_cb, player); }
+size_t standin_last(void) { return g_last; }
+uint8_t standin_first(void) { return g_first; }
+void standin_ret(int r) { g_ret = r; }

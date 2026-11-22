@@ -7,12 +7,19 @@ struct stream_in {
     unsigned misses;         /* derived sessions in a row accepted but never CONNECTED */
     int accepted, connected; /* this session: TCP accepted / receiver CONNECTED */
     long long starts, wrapped, errors, push_fail, oversize, no_config, bad_config,
-        pcm_media_players, pcm_media_pushes; /* the adapter's counts during this session */
+        pcm_media_players, pcm_media_pushes, adts; /* the adapter's counts during this session */
     long long playing;       /* PLAYING after its AAC start (0|1) */
     long long start_ms, playing_ms, now_ms; /* CLOCK_MONOTONIC ms; start_ms 0: no AAC start */
+    long long push_wait, wait_run; /* -2 answers of the stock push this session, the run at its end (row only) */
+    long long unit_ms;       /* the first audio (wrapped or ADTS) after the latest AAC start (0: none) */
+    /* arrival evidence for the row only (stream_decide never reads it): payload bytes, the summed time
+     * between media pushes and the gaps over 200 ms / 1 s during this session; the longest gap (ms) and
+     * the CLOCK_MONOTONIC ms of the push that ended it (0: none new in this session) */
+    long long aac_bytes, pcm_bytes, audio_ms, gap200, gap1000, gap_max, gap_at;
 };
 struct stream_out { const char *media, *why; char next[8]; unsigned misses; };
 void stream_decide(const struct stream_in *in, struct stream_out *out);
 void stream_init(void);
+void stream_offer_start(void);
 void stream_session_end(int accepted, int connected);
 #endif

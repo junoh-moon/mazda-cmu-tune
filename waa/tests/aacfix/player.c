@@ -5,17 +5,26 @@
  * gst_media_audio_player_init gets the arguments aap_plat_aplayer_init passes; AudioActive (the
  * audio manager's D-Bus call once its path is open) follows the play request.
  *
- *   player <frames> <device> <codec> [<stream>]
+ *   player <frames> <device> <codec> [<stream> [shared]]
  *     frames: repeated [u32le size][bytes] records, pushed in order, 21.333 ms apart (1024 samples
  *     at 48 kHz); a record of size 0xffffffff (no bytes) is a media Stop followed by a Start, as a
  *     pause and resume on the phone gives; 0xfffffffe is the same without the audio manager's
- *     AudioActive, which then comes with a 0xfffffffd record (data can arrive before it); codec: the player config's codec word (1 AAC, 3 PCM);
- *     stream default 0xa03.
- * Prints "TEST ..." lines; the decoded audio goes to the ALSA stand-in (asound.conf). */
+ *     AudioActive, which then comes with a 0xfffffffd record (data can arrive before it); 0xfffffffc
+ *     followed by a u32le n: the pause after the next push is n ms instead of the usual one (a known
+ *     arrival gap); codec: the player config's codec word (1 AAC, 3 PCM); stream default 0xa03.
+ *     shared: as aap_service's cc_audiosink_init (0x45b14) in an aac-mode start, a second (AAC) media player
+ *     is built from the SAME configuration block after its codec word is set to 1; the data still goes to
+ *     the first player (the sink the phone opened), and the AAC player, started last, holds the stock
+ *     library's one slot per stream type that AudioActive activates.
+ * Prints "TEST ..." lines; the decoded audio goes to the ALSA stand-in (asound.conf). Writes
+ * pushes.txt in the working directory: "p <before> <after> <size>" per push (CLOCK_MONOTONIC us just
+ * before and after the call, the clock the adapter reads inside it) and "r" at each Stop/Start. */
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/syscall.h>
+#include <time.h>
 #include <unistd.h>
 
 struct player_config { /* the layout the stock library reads (codec word 3, stream word 4, device) */
@@ -30,6 +39,12 @@ extern int aap_plat_aplayer_process_data(void *h, const uint8_t *d, size_t n, ui
 extern void AudioActive(uint32_t stream, int active);
 
 static int callback(void *a, void *b, void *c) { (void)a; (void)b; (void)c; return 0; }
+static long long mono_us(void)
+{
+    struct timespec t;
+    syscall(SYS_clock_gettime, CLOCK_MONOTONIC, &t);
+    return (long long)t.tv_sec * 1000000 + t.tv_nsec / 1000;
+}
 
 int main(int argc, char **argv)
 {
@@ -42,21 +57,31 @@ int main(int argc, char **argv)
     int rc = gst_media_audio_player_init(out, (void *)callback, &cfg, NULL);
     printf("TEST init rc=%d\n", rc);
     if (rc || !out[0]) return 1;
+    if (argc > 5 && !strcmp(argv[5], "shared")) {
+        void *aac[2] = {0, 0};
+        cfg.codec = 1;
+        rc = gst_media_audio_player_init(aac, (void *)callback, &cfg, NULL);
+        printf("TEST shared aac init rc=%d\n", rc);
+        if (rc || !aac[0]) return 1;
+    }
     rc = gst_media_audio_player_play(out[0], (int)(intptr_t)out[1]);
     printf("TEST play rc=%d\n", rc);
     usleep(100000);
     AudioActive(stream, 1);
     void *handle[6] = {out[0], out[1], 0, 0, 0, 0}; /* aap_plat_aplayer_init's record */
     FILE *f = fopen(argv[1], "rb");
-    if (!f) return 1;
-    uint32_t size, n = 0, fails = 0;
+    FILE *log = fopen("pushes.txt", "w");
+    if (!f || !log) return 1;
+    uint32_t size, n = 0, fails = 0, pause_ms = 0;
     static uint8_t buf[65536];
     while (fread(&size, 4, 1, f) == 1) {
         if (size == 0xfffffffdu) { AudioActive(stream, 1); continue; }
+        if (size == 0xfffffffcu) { if (fread(&pause_ms, 4, 1, f) != 1) break; continue; }
         if (size == 0xffffffffu || size == 0xfffffffeu) { /* Stop, then Start again on the same player */
             usleep(300000);
             rc = gst_media_audio_player_stop(out[0], (int)(intptr_t)out[1]);
             printf("TEST restart stop rc=%d\n", rc);
+            fprintf(log, "r\n");
             usleep(300000);
             rc = gst_media_audio_player_play(out[0], (int)(intptr_t)out[1]);
             printf("TEST restart play rc=%d\n", rc);
@@ -66,13 +91,17 @@ int main(int argc, char **argv)
             continue;
         }
         if (size > sizeof buf || fread(buf, 1, size, f) != size) break;
+        long long before = mono_us();
         rc = aap_plat_aplayer_process_data(handle, buf, size, 0, 0, 0);
+        fprintf(log, "p %lld %lld %u\n", before, mono_us(), size);
         memset(buf, 0x5a, size); /* the caller's buffer is reused at once, as aap_service frees its work item */
         if (rc) fails++;
         n++;
-        usleep(n == 1 ? 200000 : 21333);
+        usleep(pause_ms ? pause_ms * 1000 : n == 1 ? 200000 : 21333);
+        pause_ms = 0;
     }
     fclose(f);
+    fclose(log);
     printf("TEST pushed=%u failed=%u\n", n, fails);
     sleep(2);
     rc = gst_media_audio_player_stop(out[0], (int)(intptr_t)out[1]);

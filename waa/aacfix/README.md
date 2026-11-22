@@ -8,19 +8,58 @@ Why: in stream mode `aac` the receiver advertises an AAC-LC media sink (`waa/shi
 Auto sends the AudioSpecificConfig and then raw AAC access units; the stock player (`libaap_adplayer.so`,
 appsrc -> aacparse -> beepdec) cannot parse raw units and plays silence. The adapter adds a 7-byte ADTS header.
 
-What it touches: only players whose config codec word is AAC (1..2). Per player, the first buffer after
+What it touches: only players whose configuration block said AAC (codec word 1..2) when the stock library
+constructed them (the bus-watch registration inside `gst_media_audio_player_init`), and it counts the PCM media
+player (codec 3, stream 0xa03) the same way. The block is never read later: in an aac-mode start aap_service's
+`cc_audiosink_init` builds the PCM and then the AAC media player from one block, writing its codec word before each
+construction, so afterwards both players point at a block that says AAC. On the owner's car (2026-11-23,
+`aa-dr/private-data/vehicle-logs/cmu-20261123-f7c4`) the phone set its media up as PCM, and reading the block at
+call time counted the PCM player's four Starts and 2,664 buffers as AAC without a configuration (gate case M
+reproduces it). A PCM player is never changed, whatever the block says. Per player, the first buffer after
 `gst_media_audio_player_play` is the configuration (the stock aap_service replays the configuration at the
 front of the queue at each playback start, AudioDataWorkItem::run) and is taken only if it parses as an AAC-LC
 AudioSpecificConfig; every later buffer is an access unit. Before a configuration, and for a unit too large for
 ADTS, buffers pass unchanged and are counted. PCM players and every other call pass through untouched. The
-next definitions are resolved in the constructor.
+next definitions are resolved in the constructor. A configuration belongs to one player object: it is kept
+across that object's Stop/Start and dropped when the stock player registers a new AAC player's bus watch (its
+construction), so a new player at a freed player's address does not inherit it.
 
 Counters: `/tmp/waa-aac/state` (one line: `starts configs bad_config no_config wrapped adts oversize push_fail
-errors playing start_ms playing_ms aac_players pcm_media_players`), read by the daemon per session
+errors playing start_ms playing_ms aac_players pcm_media_players pcm_media_pushes aac_bytes pcm_bytes audio_ms
+gap200 gap1000 gap_max gap_at unit_ms push_wait wait_run`), read by the daemon per session
 (`waa/daemon/stream.c`): an error, a failed or oversize push, a missing/invalid configuration, or no PLAYING within
-5 s of the phone starting an AAC stream sets `stream-mode` to `stock` for the next start (`why=aac-<what>`);
+5 s of the first audio after the phone's latest AAC Start (`unit_ms`, wrapped or ADTS, cleared at each Start) sets `stream-mode` to `stock` for the next start (`why=aac-<what>`);
 only a new INSTALL or TURN OFF then TURN ON sets `aac` again.
 
-Gate: `waa/tests/aacfix/run.sh` (stock player under qemu-user; cases A B C D E F P in `gate.py`).
-Only the car can show: whether the phone opens the AAC sink, its bitrate, the i.MX6 decoder's timing and CPU,
-the real ALSA device and the audio manager's AudioActive.
+Arrival evidence (read-only, for the owner's questions "when and how long did the sound cut" and "what bitrate";
+the daemon never falls back on it): for AAC players and the PCM media player (stream 0xa03), each media push
+reads CLOCK_MONOTONIC once (the clock the push already read for the once-a-second publication) and, under the
+existing mutex, adds the time since the same player's previous push to `audio_ms`, counts it in `gap200` when it
+is 200 ms or more and in `gap1000` when it is 1 s or more, and keeps the longest (`gap_max`, ms) with the stamp
+of the push that ended it (`gap_at`, CLOCK_MONOTONIC ms, the clock of the daemon's row prefix). `aac_bytes` is the
+payload of the wrapped access units (without the 7-byte header), `pcm_bytes` that of the PCM media pushes. The
+configuration is not an arrival. Each `gst_media_audio_player_play` (Start) starts the player's measurement
+again, so a pause (the phone's Stop ... Start; aap_service pushes nothing between them) is no gap; it shows as one
+more `starts` (AAC) and as time missing from `audio_ms`. `gap_max`/`gap_at` restart with each new media player
+(aap_service creates them per session). The state file is written exactly as before: no new publication point.
+The once-a-second rule counts from each attempt, so a state file that cannot be written costs one try a second,
+not one per push; the counts stay for the next successful one.
+200 ms: the stock pipeline (appsrc -> aacparse -> beepdec -> alsasink, or audioconvert for PCM) has no queue
+element and sets no alsasink buffer-time, so the sink's default 200 ms ring is the only buffer it always has; a
+longer gap is a cut unless the phone had sent ahead. 1 s: a cut unless the phone had sent more than a second
+ahead. How far ahead it runs is not bounded by the receiver: aap_service acknowledges each frame when it is
+pushed, so its window (24 unacknowledged frames: ~1 s of PCM, ~0.5 s of AAC) limits what waits before the push,
+not the audio queued behind it in appsrc. The phone's real lead is car-only.
+The stock push's -2 for an AAC player (the buffer kept for later, or no GstBuffer) is counted in `push_wait`, with
+`wait_run` the ones since the last accepted push; neither is a failure for the fallback.
+The timestamp aap_service passes with each push is not the phone's: `AudioDataWorkItem::run` replaces the
+phone's timestamp with its own `gettimeofday` just before the push, so phone-side lateness cannot be measured
+here and is not recorded.
+
+Gate: `waa/tests/aacfix/run.sh` (stock player under qemu-user; cases A B B2 B3 B4 C D E F P G H Q in `gate.py`, and
+S: the adapter built for the host in front of `standin.c` with a player at a fixed address, for a replacement
+player at a freed player's address, which the qemu allocator does not reproduce;
+G, H and Q check the gap fields against the driver's own clock around each push, the byte totals exactly).
+Only the car can show: whether the phone opens the AAC sink, its bitrate (now in the row: `aac_bytes` over
+`audio_ms`), the i.MX6 decoder's timing and CPU, the real ALSA device and the audio manager's AudioActive, and
+whether the gaps the row records are what the owner hears as cuts.

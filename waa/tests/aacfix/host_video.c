@@ -1,6 +1,6 @@
 /* Test only (host): the video measurement (waa/aacfix/vidmon.c, compiled into this program with its state directory
  * moved into a temporary one) in front of vstandin.c. Run by gate.py:
- *   host_video <state dir> [small]   (small: built with -DVIDMON_LINE=1024)
+ *   host_video <state dir> [small|nothread]   (small: built with -DVIDMON_LINE=1024; nothread: no thread can be made)
  * The car's two video threads are two threads here: the arrival hook (aap_service's video worker, the stock push;
  * the receiver acknowledges the frame to the phone only after it returns) and the display probe (the sink's
  * streaming thread). The state directory can be made slow: mkdir, the first call of every publication, is this
@@ -14,6 +14,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <time.h>
@@ -75,6 +76,14 @@ static long long state(const char *key)
     return at ? atoll(at + strlen(pat)) : -1;
 }
 
+/* the deinit's publication is the publisher's: wait (up to 3 s) until the file shows record sid ended */
+static long long next_sid = 1; /* the record the next test makes (each test ends its records with a deinit) */
+static void ended(long long sid)
+{
+    for (long long until = now_us() + 3000000; !(state("sid") == sid && state("ended") == 1) && now_us() < until;)
+        usleep(2000);
+}
+
 static volatile int stop;
 static void *arrivals(void *arg)
 {
@@ -109,6 +118,7 @@ static void probe_not_held(probe_cb shown)
     pthread_join(t, 0);
     slow_ms = 0;
     gst_media_video_player_deinit((void *)1, 0, 0, 0);
+    ended(next_sid++);
     CHECK(seen, "no publication within 3 s of the first arrival");
     CHECK(waited < 200000, "the display probe waited %lld us for a slow publication (400 ms)", waited);
     CHECK(arr_io == 0 && arr_max < 200000, "the arrival hook made %u publications and took up to %lld us while a "
@@ -120,6 +130,7 @@ static void probe_not_held(probe_cb shown)
 /* the display probe never writes the file: the arrival side (and play, deinit) publish for it */
 static void probe_no_io(probe_cb shown)
 {
+    long long sid = next_sid++;
     push(0); /* a new record */
     count_tid = tid();
     counted = 0;
@@ -131,6 +142,7 @@ static void probe_no_io(probe_cb shown)
     unsigned io = counted;
     count_tid = 0;
     gst_media_video_player_deinit((void *)1, 0, 0, 0);
+    ended(sid);
     CHECK(io == 0, "the display probe started %u publications", io);
     CHECK(state("ended") == 1 && state("frames") == 1 && state("out") == n, "the deinit did not publish the display "
           "side's %u frames: ended=%lld frames=%lld out=%lld", n, state("ended"), state("frames"), state("out"));
@@ -144,13 +156,15 @@ static void probe_no_io(probe_cb shown)
 static void extreme(int small)
 {
     char path[512], buf[8192];
-    long long sid = state("sid") + 1; /* the previous record ended with a published deinit */
+    long long sid = next_sid++;
     push(0); /* a new record */
     for (int i = 1; i <= 11; i++) {
         usleep(130000); /* a gap over 100 ms: one of the ten longest */
         push(i % 2 ? 0x8000000000000000ull : 0);
     }
     gst_media_video_player_deinit((void *)1, 0, 0, 0);
+    if (!small) ended(sid);
+    else usleep(300000); /* nothing will be written: give the publisher time to try */
     snprintf(path, sizeof path, "%s/video", dir);
     FILE *f = fopen(path, "r");
     size_t n = f ? fread(buf, 1, sizeof buf - 1, f) : 0;
@@ -168,24 +182,83 @@ static void extreme(int small)
     }
 }
 
+/* hy4 F4: play and deinit (the stock threads of an app transition and of the session's end) never wait for a
+ * publication: while the publisher's write is stalled 400 ms both return at once, and the session's end with its
+ * last frames and its start reaches the file after the stall */
+static void play_deinit_not_held(void)
+{
+    long long sid = next_sid++;
+    slow_ms = 400;
+    unsigned n = 0;
+    for (long long until = now_us() + 3000000; !in_slow && now_us() < until; n++) { /* the next second's first frame */
+        push(0);
+        usleep(10000);
+    }
+    int seen = in_slow;
+    push(0), n++; /* the session's last frame, right before its end */
+    long long t0 = now_us();
+    gst_media_video_player_play((void *)1, 0, 0, 0);
+    long long t1 = now_us();
+    gst_media_video_player_deinit((void *)1, 0, 0, 0);
+    long long t2 = now_us();
+    slow_ms = 0;
+    ended(sid);
+    CHECK(seen, "no publication within 3 s");
+    CHECK(t1 - t0 < 50000 && t2 - t1 < 50000, "while a publication was stalled 400 ms the play took %lld us and the "
+          "deinit %lld us", t1 - t0, t2 - t1);
+    CHECK(state("sid") == sid && state("ended") == 1 && state("frames") == n && state("starts") == 1,
+          "the session's end did not reach the file after the stall: sid=%lld (want %lld) ended=%lld frames=%lld "
+          "(want %u) starts=%lld", state("sid"), sid, state("ended"), state("frames"), n, state("starts"));
+    printf("ok while a publication is stalled 400 ms the play returns in %lld us and the deinit in %lld us; the "
+           "ended record (%u frames, 1 start) reaches the file after the stall\n", t1 - t0, t2 - t1, n);
+}
+
 /* Codex A1: a play the stock refuses is no start; the display probe count is the session's (a sink made for an
  * earlier session does not count for the next one) */
 static void play_and_probe(probe_cb shown)
 {
     (void)shown;
+    long long sid = next_sid++;
     push(0); /* a new record (the sink of main's factory call belongs to the earlier sessions) */
     vstandin_play_ret(1);
     gst_media_video_player_play((void *)1, 0, 0, 0);
     vstandin_play_ret(0);
     gst_media_video_player_play((void *)1, 0, 0, 0);
     gst_media_video_player_deinit((void *)1, 0, 0, 0);
+    ended(sid);
     CHECK(state("starts") == 1 && state("probe") == 0, "a refused play counted, or an earlier session's sink: "
           "starts=%lld probe=%lld", state("starts"), state("probe"));
     gst_element_factory_make("mfw_v4lsink", "sink"); /* the next session's pipeline */
     push(0);
     gst_media_video_player_deinit((void *)1, 0, 0, 0);
+    ended(next_sid++);
     CHECK(state("probe") == 1, "the session's own sink: probe=%lld", state("probe"));
     printf("ok a refused play is no start; the probe count is the session's own sink's\n");
+}
+
+/* the publisher thread could not be made (RLIMIT_NPROC 0: every thread creation fails): the hooks publish the
+ * session's edges themselves (a try-lock, nothing else holds it here): the play and the deinit are in the file when
+ * they return */
+static int no_thread(void)
+{
+    struct rlimit r = {0, 0};
+    pthread_t t;
+    if (setrlimit(RLIMIT_NPROC, &r) || !pthread_create(&t, 0, arrivals, 0)) {
+        printf("FAIL a thread can still be made\nVIDEO FAIL\n");
+        return 1;
+    }
+    push(0), push(0);
+    gst_media_video_player_play((void *)1, 0, 0, 0);
+    long long starts = state("starts"), frames = state("frames");
+    push(0);
+    gst_media_video_player_deinit((void *)1, 0, 0, 0);
+    if (!(starts == 1 && frames == 2 && state("sid") == 1 && state("ended") == 1 && state("frames") == 3)) {
+        printf("FAIL no_thread: play starts=%lld frames=%lld; deinit sid=%lld ended=%lld frames=%lld\nVIDEO FAIL\n",
+               starts, frames, state("sid"), state("ended"), state("frames"));
+        return 1;
+    }
+    printf("ok without the publisher thread the play and the deinit publish themselves\nVIDEO PASS\n");
+    return 0;
 }
 
 int main(int argc, char **argv)
@@ -194,12 +267,14 @@ int main(int argc, char **argv)
     dir = argv[1];
     setvbuf(stdout, NULL, _IOLBF, 0);
     main_tid = tid();
+    if (argc > 2 && !strcmp(argv[2], "nothread")) return no_thread();
     memcpy(frame, "\0\0\0\1\x41", 5);
     gst_element_factory_make("mfw_v4lsink", "sink");
     probe_cb shown = (probe_cb)vstandin_probe();
     if (!shown) { printf("FAIL no display probe registered\nVIDEO FAIL\n"); return 1; }
     probe_not_held(shown);
     probe_no_io(shown);
+    play_deinit_not_held();
     play_and_probe(shown);
     extreme(argc > 2 && !strcmp(argv[2], "small"));
     printf(fails ? "VIDEO FAIL\n" : "VIDEO PASS\n");

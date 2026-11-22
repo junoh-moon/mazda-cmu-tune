@@ -53,9 +53,10 @@ Cases (the decoded audio goes to the ALSA stand-in, a raw file; a tone near 1 kH
      guard unarmed
   VH host_video.c: vidmon.c built for the host (AddressSanitizer) in front of vstandin.c, the arrival hook and the
      display probe on two threads: a publication stalled in a slow state directory holds up neither the display
-     probe nor the arrival hook (a publisher thread the arrival hook wakes writes the file; play and deinit publish
-     themselves); a refused play is no start; the probe count is the session's own sink's; ten gaps with extreme phone
-     timestamps: written whole with the car's 4096-byte line, and nothing written (no cut line, no write past the
+     probe nor the arrival hook nor play and deinit (the hooks only wake a publisher thread, which writes the file;
+     the session's end with its last frames reaches the file after the stall: hy4 F4); without the thread (its
+     creation fails) play and deinit publish themselves with a try-lock; a refused play is no start; the probe
+     count is the session's own sink's; ten gaps with extreme phone timestamps: written whole with the car's 4096-byte line, and nothing written (no cut line, no write past the
      buffer) when built with a smaller line buffer
 Arrival gaps are checked against the driver's own clock, not against the planned sleeps: the driver records
 CLOCK_MONOTONIC just before and after each push (pushes.txt), and the adapter reads the same clock inside the
@@ -241,14 +242,16 @@ def host_video(work, report):
     subprocess.run(["cc", *flags, "-fPIC", "-shared", "-o", str(host / "libvstandin.so"), str(HERE / "vstandin.c")],
                    check=True)
     ok, text = True, ""
-    # the car's line buffer, then a smaller one (the line of ten extreme gaps does not fit: nothing is written)
-    for name, extra in (("host_video", []), ("host_video_small", ["-DVIDMON_LINE=1024", "small"])):
+    # the car's line buffer, then a smaller one (the line of ten extreme gaps does not fit: nothing is written), then
+    # without the publisher thread (its creation fails)
+    for name, extra, arg in (("host_video", [], []), ("host_video_small", ["-DVIDMON_LINE=1024"], ["small"]),
+                             ("host_video_nothread", [], ["nothread"])):
         for f in (host / "state").iterdir():
             f.unlink()
-        subprocess.run(["cc", *flags, f'-DWAA_AAC_DIR="{host / "state"}"', *extra[:1], "-o", str(host / name),
+        subprocess.run(["cc", *flags, f'-DWAA_AAC_DIR="{host / "state"}"', *extra, "-o", str(host / name),
                         str(HERE / "host_video.c"), str(AACFIX / "vidmon.c"), f"-L{host}", "-lvstandin",
                         f"-Wl,-rpath,{host}", "-ldl", "-lpthread"], check=True)
-        r = subprocess.run([str(host / name), str(host / "state"), *extra[1:]], capture_output=True, text=True,
+        r = subprocess.run([str(host / name), str(host / "state"), *arg], capture_output=True, text=True,
                            timeout=60, env={"PATH": "/usr/bin:/bin", "ASAN_OPTIONS": "detect_leaks=0"})
         (report / f"VH_{name}.log").write_text(r.stdout + r.stderr)
         ok = ok and r.returncode == 0 and "VIDEO PASS" in r.stdout
@@ -282,7 +285,7 @@ def nal(kind, size, tag, start=b"\0\0\0\1"):
 
 
 def video_case(args, work, report, need):
-    PLAY, DEINIT, COPY = 0xFFFFFFFF, 0xFFFFFFFE, 0xFFFFFFFD
+    PLAY, DEINIT, COPY, WAIT = 0xFFFFFFFF, 0xFFFFFFFE, 0xFFFFFFFD, 0xFFFFFFFC
     seq = [(nal(0x67, 40000, 1), 0)]  # SPS first: a key frame of at least 32 KiB
     seq += [(nal(0x41, 3000 + i, 2), 33) for i in range(29)]
     seq += [(nal(0x65, 50000, 3), 600)]  # an IDR after a 600 ms pause
@@ -295,12 +298,13 @@ def video_case(args, work, report, need):
     seq += [(PLAY, 0), (nal(0x41, 4200, 9), 700)]  # after a play: no gap
     seq += [(nal(0x41, 2300 + i, 10), 33) for i in range(5)]
     first = [m for m, _ in seq if not isinstance(m, int)]
-    seq += [(DEINIT, 1500), (COPY, 0)]  # the display side has drained
+    # the display side has drained; the deinit's record is the publisher thread's: it reaches the file within 1 s
+    seq += [(DEINIT, 1500), (COPY, 1000)]
     seq += [(nal(0x41, 2400 + i, 11), 33) for i in range(4)] + [(nal(0x65, 2500, 12, b"\0\0\1"), 33)]
     second = [m for m, _ in seq[len(first) + 3:]]
-    # the session's end as the stock receiver makes it: the deinit publishes the record (within a second
-    # the preload publishes only at the first frame of the next second)
-    seq += [(DEINIT, 1500)]
+    # the session's end as the stock receiver makes it: the deinit has the record published (within a second
+    # the preload publishes only at the first frame of the next second); the driver stays 1 s before it ends
+    seq += [(DEINIT, 1500), (WAIT, 1000)]
     path = work / "video.records"
     path.write_bytes(b"".join(struct.pack("<II", m, ms) if isinstance(m, int) else
                               struct.pack("<II", len(m), ms) + m for m, ms in seq))

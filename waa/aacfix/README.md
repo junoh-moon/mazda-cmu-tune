@@ -149,19 +149,26 @@ record and its second word, the push also the data, size and a 64-bit timestamp 
   probe on the new sink's `sink` pad that takes the time of each decoded frame reaching it and returns TRUE (the
   buffer passes untouched); every other element is made untouched.
 - `gst_media_video_player_play`: a (re)start, the next frame closes no gap. `gst_media_video_player_deinit`: the
-  record is published with `ended=1`; the next frame or play starts a new record (`sid`+1). Frames still reaching
-  the display after a deinit belong to no record.
+  record ends (`ended=1`) and is kept apart for its publication; the next frame or play starts a new record
+  (`sid`+1). Frames still reaching the display after a deinit belong to no record.
 
 Per frame: one clock read and a few additions under a mutex; per long gap (over 100 ms, among the ten longest) a
 walk of the last 128 arrivals for the second before it. State: `/tmp/waa-aac/video`, one line replaced by rename at
 the first arrival of each new second, at a play and at a deinit (at most about once a second, about 2 KB). Under the
 mutex both video hooks share, a publication only copies the published counts (about 2.4 KB); the line is formatted
 and written after it is released (hy4 R1). The once-a-second publication runs in a publisher thread of the library
-(started at the first frame: detached, 64 KiB stack, every signal blocked, waiting on a condition variable while
+(started at the first frame, play or deinit: detached, 64 KiB stack, every signal blocked, waiting on a condition variable while
 idle, ending with the process), which the arrival hook only wakes after the stock push: neither video thread
 formats or writes the file, so neither the display nor the receiver's acknowledgement of a frame to the phone waits
-for it (Codex A03); a publisher that falls behind misses a second. Without the thread (its creation failed) the
-arrival hook publishes after the stock push with a try-lock, never waiting. Play and deinit publish themselves.
+for it (Codex A03); a publisher that falls behind misses a second. Play and deinit only ask the publisher too (hy4
+F4: they ran a whole publication under the publisher's mutex, so a play at an app transition could wait for a
+stalled write): a play marks the current record, a deinit copies the ended record aside (under the mutex the hooks
+share, before a next frame can start the next record) and the publisher writes it first, then the current record if
+it is due. A deinit is in the file after at most the write running at that moment plus its own (two writes; on
+tmpfs well under a second, checked within 1 s by case V); the frames counted before the deinit are in it. A record
+kept aside is replaced only by the next deinit, so only a whole session shorter than one stalled write could be
+lost. Without the thread (its creation failed) the hook that asks publishes itself with a try-lock, never waiting;
+when the lock is busy, its holder sees the request after its write.
 `starts` counts the plays the stock play took; `probe` counts the display probes installed since the last deinit
 (the session's own sink). The line holds the
 session counts (`frames out bytes keys fails frame_max gap100 gap250 gap500 gap_max gap_at out_gap100 out_gap250

@@ -188,7 +188,7 @@ Build outputs are `waa/build/waa-daemon` and `waa/build/arm/waa-daemon`. Host co
 (`waa/shim/CONTROL.md` v3.6, `waa/aacfix/README.md`):
 `stream mode=<aac|stock|-> xml=<derived|stock|-> media=<aac|pcm|none> aac_frames=<n> aac_err=<n> aac_starts=<n> playing=<0|1> next=<aac|stock|-> why=<reason|-> misses=<n>`.
 The running start never changes (the receiver parsed its file once). In an aac start: an AAC error, a failed or
-oversize push, a missing/invalid codec configuration, or no PLAYING 5 s after the phone started an AAC stream
+oversize push, a missing/invalid codec configuration, or no PLAYING 5 s after the phone started an AAC stream that carried audio (a Start alone, as from a paused phone, owes none)
 writes `stock` with `why=aac-<what>`; two derived sessions in a row accepted but never CONNECTED write `stock`
 with `why=derived-no-connect` (a CONNECTED one clears the count). Only a new INSTALL or TURN OFF then TURN ON
 writes `aac` again. The daemon never creates `stream-mode` (absent: stock). Gate: `make -C waa test-stream`.

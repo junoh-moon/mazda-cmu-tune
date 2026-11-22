@@ -66,7 +66,8 @@ void stream_decide(const struct stream_in *in, struct stream_out *out)
     if (!derived || strcmp(in->file_mode, "aac")) return; /* stock starts and a lowered file: nothing */
     const char *bad = in->errors ? "aac-error" : in->push_fail ? "aac-push-fail" : in->oversize ? "aac-oversize"
                     : in->bad_config ? "aac-bad-config" : in->no_config ? "aac-no-config"
-                    : in->starts && !in->playing && in->now_ms - in->start_ms >= 5000 ? "aac-not-playing" : 0;
+                    /* PLAYING is owed only once audio arrived: a Start alone (a paused phone) plays nothing */
+                    : in->starts && in->wrapped && !in->playing && in->now_ms - in->start_ms >= 5000 ? "aac-not-playing" : 0;
     if (in->accepted && !in->connected) out->misses++;
     if (in->connected) out->misses = 0;
     if (bad) out->why = bad;

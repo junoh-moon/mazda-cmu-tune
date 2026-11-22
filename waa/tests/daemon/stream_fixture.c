@@ -44,6 +44,7 @@ static void r13(struct stream_in *in) { in->misses = 1; }
 static void r14(struct stream_in *in) { in->accepted = 0; in->connected = 0; in->misses = 1; }
 static void r15(struct stream_in *in) { strcpy(in->xml, "stock"); strcpy(in->mode, "stock"); in->connected = 0; in->misses = 1; in->errors = 3; }
 static void r16(struct stream_in *in) { strcpy(in->file_mode, "stock"); in->errors = 0; }
+static void r17(struct stream_in *in) { in->starts = 1; in->start_ms = 1000; }
 static void table(void)
 {
     struct { const char *what; void (*set)(struct stream_in *); const char *next, *why, *media; unsigned misses; } rows[] = {
@@ -57,6 +58,7 @@ static void table(void)
         {"an invalid codec configuration", r7, "stock", "aac-bad-config", "aac", 0},
         {"no PLAYING 5 s after the phone started AAC", r8, "stock", "aac-not-playing", "aac", 0},
         {"no PLAYING yet, 4.9 s after the start: not judged", r9, "aac", "-", "aac", 0},
+        {"started but the phone sent no audio (paused): no PLAYING is owed", r17, "aac", "-", "aac", 0},
         {"no AAC start at all (the owner played no music): nothing to judge", r10, "aac", "-", "none", 0},
         {"accepted, never CONNECTED: one miss", r11, "aac", "-", "none", 1},
         {"the second miss in a row: stock", r12, "stock", "derived-no-connect", "none", 2},

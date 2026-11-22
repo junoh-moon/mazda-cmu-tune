@@ -273,7 +273,8 @@ static void minute_row(int end)
  * the rows hold the session's ten longest (and some that were later pushed out of it). A candidate's
  * context (resources.c, wireless only) is taken when it is first seen, while the ring still covers it, and
  * kept until its row is admitted: a gap waits for a later minute, and a refused row is tried again
- * (adv14b2 codex L1, L2). */
+ * (adv14b2 codex L1, L2); a gap that leaves the ten before its row is admitted is never written and gives
+ * its context back (adv14c codex C1). */
 enum { CAPS = 2 * WORST };
 static struct { long long at; char ctx[152]; } cap[CAPS];
 static unsigned ncap;
@@ -307,6 +308,17 @@ static void gap_rows(int end)
         ng++;
         if (*e != ',')
             break;
+    }
+    /* a gap pushed out of the ten is never written: its slot goes back before newcomers are captured (the
+       table filled with them on a worsening drive and later, longer gaps lost their context: adv14c codex C1) */
+    for (unsigned c = 0; c < ncap;) {
+        unsigned i = 0;
+        while (i < ng && g[i][0] != cap[c].at)
+            i++;
+        if (i == ng)
+            cap[c] = cap[--ncap];
+        else
+            c++;
     }
     int wireless = !strcmp(vd.transport, "wireless");
     unsigned pending[WORST], np = 0;

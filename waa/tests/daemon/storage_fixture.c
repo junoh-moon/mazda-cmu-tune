@@ -484,6 +484,33 @@ int main(int argc, char **argv)
             resource_sample("wireless", SAMPLE_MINUTE);
             now += 300000;
         }
+        if (variant && !strcmp(variant, "worsening")) {
+            /* six more minutes, each with ten new gaps longer than the minute before's (the preload's ten
+               longest are replaced every minute), all inside the ring at their first minute sample
+               (adv14c codex C1, Fable F2) */
+            for (int m = 1; m <= 6; m++) {
+                for (int k = 0; k < 60; k++) {
+                    int64_t until = INT64_MAX;
+                    now += 1000;
+                    rx += 12500;
+                    car_rx(rx);
+                    link_tick(&until);
+                }
+                char *w = strstr(text, " worst=");
+                if (!w)
+                    return 4;
+                int n = (int)(w - text) + snprintf(w, sizeof text - (size_t)(w - text), " worst=");
+                for (int i = 0; i < 10; i++)
+                    n += snprintf(text + n, sizeof text - (size_t)n, "%s%lld/%d/48213/27/1176/25/1390/1/15000",
+                                  i ? "," : "", (long long)now - 55000 + i * 5000, 1000 * (m + 1) + 100 - i);
+                snprintf(text + n, sizeof text - (size_t)n, " oworst=- burst=0/0/0/0/0/0,0/0/0/0/0/0\n");
+                f = fopen("aac/video", "w");
+                if (!f || fputs(text, f) < 0 || fclose(f))
+                    return 3;
+                resource_sample("wireless", SAMPLE_MINUTE);
+            }
+            now += 1000;
+        }
         resource_sample("wireless", SAMPLE_END);
         if (variant && !strcmp(variant, "wired")) {
             /* a wired session right after: the same gaps in its own record get no wireless figures (L2) */

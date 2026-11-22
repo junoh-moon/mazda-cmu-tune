@@ -303,6 +303,7 @@ ssize_t sendto(int fd, const void *buf, size_t n, int flags, const struct sockad
     if (match) {
         out[16] = AF_INET;
         out[17] = 1; /* TCP_ESTABLISHED */
+        memcpy(out + 20, q + 20, 48); /* the socket's id, as the kernel answers it (resources.c checks it) */
         memcpy(out + 16 + 56, &rxq, 4);
     } else {
         int32_t err = -ENOENT;

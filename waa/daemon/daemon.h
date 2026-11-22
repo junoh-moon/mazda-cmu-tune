@@ -27,9 +27,12 @@ struct receiver {
 };
 
 const char *setting(const char *name, const char *fallback);
-void note(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+/* note, note_detail: 1 when the row was written, 0 when the log budget refused it */
+int note(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 void note_receipt(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
-void note_detail(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+int note_detail(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+/* After a session's finish row or the daemon's exit row (written: that row's note result) */
+void log_final(const char *end, int written);
 /* 1 when a note() row of this message is a key row (storage.c: a session's boundaries, decisions and errors) */
 int log_key_row(const char *message);
 /* The minute fsync of daemon.log; the write stalls (>= 50 ms) and the longest write or sync since the

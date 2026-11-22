@@ -240,7 +240,7 @@ int log_key_row(const char *message)
     return strstr(kind, "fail") || strstr(kind, "timeout") || strstr(kind, "unknown") ||
            strstr(kind, "unavailable") || strstr(kind, "invalid") || strstr(kind, "incident");
 }
-static void vnote(int kind, const char *fmt, va_list ap)
+static int vnote(int kind, const char *fmt, va_list ap)
 {
     char line[384];
     int n = snprintf(line, sizeof line, "%lld ", (long long)wpp_now_ms());
@@ -273,23 +273,41 @@ static void vnote(int kind, const char *fmt, va_list ap)
         snprintf(line + n, sizeof line - n, "log_rate_limited detail=volatile.snap\n");
     if (admit)
         append_log(line);
+    return admit > 0;
 }
 
-void note(const char *fmt, ...)
+/* 1 when the row was written (admitted), 0 when the budget refused it */
+int note(const char *fmt, ...)
 {
     va_list ap;
     va_start(ap, fmt);
-    vnote(ROW_EVENT, fmt, ap);
+    int written = vnote(ROW_EVENT, fmt, ap);
     va_end(ap);
+    return written;
+}
+
+/* The end of a session (main.c finish) or of the daemon (exit): the one short row that is always written,
+   uncharged, when the end's own row was refused or a count is pending (adv14b2 codex L4): the log never
+   lacks both the outcome and the loss counts. At most one per session end or exit, about 80 bytes. */
+void log_final(const char *end, int end_written)
+{
+    if (end_written && !dropped && !dropped_bulk)
+        return;
+    char row[160];
+    snprintf(row, sizeof row, "%lld log_rate_limited dropped=%u bulk=%u end=%.40s%s\n", (long long)wpp_now_ms(),
+             dropped, dropped_bulk, end, end_written ? "" : " end_row=dropped");
+    append_log(row);
+    dropped = dropped_bulk = 0;
 }
 
 /* A per-minute detail row: written only while the event reserve stays free. */
-void note_detail(const char *fmt, ...)
+int note_detail(const char *fmt, ...)
 {
     va_list ap;
     va_start(ap, fmt);
-    vnote(ROW_BULK, fmt, ap);
+    int written = vnote(ROW_BULK, fmt, ap);
     va_end(ap);
+    return written;
 }
 
 /* The one receipt row of an archive keep, the only record of what was

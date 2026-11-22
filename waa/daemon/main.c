@@ -425,9 +425,10 @@ static void finish(const char *reason, int failed)
         if (offered)
             snprintf(stages, sizeof stages, " credentials_written=%d connect_status_seen=%d",
                      d.creds_written != 0, d.connect_status_seen);
-        note("finish reason=%s failures=%u stopped=%u suppressed=%u signals=%u signal_seen=%u %s dial=%u%s",
-             reason, d.record.failures, d.record.stopped, d.suppressed, d.signals,
-             d.record.signal_seen, counts, offered ? d.offer_dial : d.dial_id, stages);
+        int written = note("finish reason=%s failures=%u stopped=%u suppressed=%u signals=%u signal_seen=%u %s dial=%u%s",
+                           reason, d.record.failures, d.record.stopped, d.suppressed, d.signals,
+                           d.record.signal_seen, counts, offered ? d.offer_dial : d.dial_id, stages);
+        log_final(reason, written); /* storage.c: the outcome and the loss counts are never both lost */
     } else {
         d.lapses++;
         if (wpp_now_ms() >= d.next_lapse) {
@@ -1956,9 +1957,10 @@ int main(int argc, char **argv)
     int rc = run();
     tune_session_end("exit"); /* tune.c: any stop path that skipped finish() */
     resource_point("exit");
-    note("exit reason=%s", d.shim_exit ? d.shim_exit : marker_stop ? "stop-marker" : stopping ? "sigterm"
-                           : d.record.stopped ? "offers-stopped"
-                                              : d.record.reason);
+    int written = note("exit reason=%s", d.shim_exit ? d.shim_exit : marker_stop ? "stop-marker" : stopping ? "sigterm"
+                                         : d.record.stopped ? "offers-stopped"
+                                                            : d.record.reason);
+    log_final("exit", written);
     if (rc)
         snapshot_first_next();
     if (snapshot(rc ? "stop-error" : "exit"))

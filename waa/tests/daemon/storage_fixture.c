@@ -508,14 +508,18 @@ int main(int argc, char **argv)
             printf("%s\n", log_key_row(line) ? "key" : "event");
         return 0;
     }
-    if (!strcmp(argv[1], "rows")) { /* stdin: "+<ms>" advances the clock, any other line is one note() row */
+    if (!strcmp(argv[1], "rows")) { /* stdin: "+<ms>" advances the clock, "!final <end>" log_final with the last
+                                       row's admission, any other line is one note() row */
         static char line[1024];
+        int written = 1;
         while (fgets(line, sizeof line, stdin)) {
             line[strcspn(line, "\n")] = 0;
             if (line[0] == '+')
                 now += atoll(line + 1);
+            else if (!strncmp(line, "!final ", 7)) /* main.c: after the finish or exit row */
+                log_final(line + 7, written);
             else
-                note("%s", line);
+                written = note("%s", line);
         }
         return 0;
     }

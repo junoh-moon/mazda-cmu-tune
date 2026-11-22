@@ -611,6 +611,27 @@ class Storage(unittest.TestCase):
         for kind in ("stream_lowered", "memory_end", "shim_end_fallback", "clock", "vwin", "video_gap", "finish"):
             self.assertEqual(cls[kind], "key", kind)
 
+    def test_session_end_and_exit_leave_the_outcome_and_the_loss_counts(self):
+        """adv14b2 codex L4, Fable F3: with the borrow spent, a refused finish and the pending dropped count
+        must not both vanish: the session's end (and an orderly exit) writes one short uncharged row with the
+        count, the end and whether the finish row itself was lost; nothing when nothing is pending."""
+        source = (Path(__file__).resolve().parents[2] / "daemon/storage.c").read_text()
+        room = int(re.search(r"BURST_BYTES = (\d+)", source)[1]) + int(re.search(r"KEY_DEBT = (\d+)", source)[1])
+        fill = [f"radio n={i:03d} pad=".ljust(100 - len("1000000000 ") - 1, "x") for i in range(room // 100 + 1)]
+        # the fill's last row is refused and writes the count alone (once a minute); the rest stays pending
+        rows = self.rows_at(fill + ["bca first=1", "bca second=1", "finish reason=disconnected failures=0",
+                                    "!final disconnected", "+300000", "exit reason=sigterm", "!final exit"]
+                            + fill + ["bca third=1", "exit reason=sigterm", "!final exit"])
+        self.assertNotIn("finish reason=disconnected failures=0", rows)
+        counts = [r for r in rows if r.startswith("log_rate_limited")]
+        self.assertEqual(counts, ["log_rate_limited dropped=1 bulk=0",
+                                  "log_rate_limited dropped=3 bulk=0 end=disconnected end_row=dropped",
+                                  "log_rate_limited dropped=1 bulk=0",
+                                  "log_rate_limited dropped=2 bulk=0 end=exit end_row=dropped"])
+        # nothing pending and the exit row written: no final row
+        self.assertEqual(rows.count("exit reason=sigterm"), 1)
+        self.assertEqual(rows[-1], counts[-1])
+
     def test_oem_filter_keeps_d2_lines(self):
         # adv3 D2 (claude-b F2): the shapes of adv3/claude-b/work/filter/lines.log.
         keep = [

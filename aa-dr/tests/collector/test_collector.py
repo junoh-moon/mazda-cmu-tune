@@ -149,6 +149,93 @@ class CollectorTests(unittest.TestCase):
         self.assertIn('position_poll_error', [row['kind'] for row in rows])
         self.assertFalse(list((self.root / 'logs').glob('trace.*')))
 
+    def check_heartbeat(self, rows, heartbeat_ms):
+        """The poll row (constant content: the SMDB is not read) is written at
+        the first sample and then once a sample begins heartbeat_ms or more
+        after the previous poll row. Sample times are measured from the
+        per-sample position rows, so the bound follows the run's own pace."""
+        polls = [r for r in rows if r['kind'] == 'poll']
+        samples = [r['observed_at_mono_ns'] for r in rows
+                   if r['kind'] in ('position_poll', 'position_poll_error')]
+        self.assertTrue(polls, rows)
+        self.assertEqual(polls[0]['seq'], 0)
+        pace = max([b - a for a, b in zip(samples, samples[1:])] or [0])
+        for a, b in zip(polls, polls[1:]):
+            gap = b['begin_ns'] - a['begin_ns']
+            self.assertGreaterEqual(gap, heartbeat_ms * 1000000)
+            self.assertLessEqual(gap, heartbeat_ms * 1000000 + pace + 50000000)
+        self.assertLess(len(polls), max(2, len(samples)))
+        return polls
+
+    def test_poll_row_is_a_heartbeat(self):
+        # 2026-11-22 drive: 1,019 identical poll rows were 49 % of the
+        # collector file. Liveness readers (trial_status.awk, window 8 s) need
+        # one at least every few seconds, not every sample.
+        p = self.spawn('--samples', '7', '--poll-heartbeat-ms', '1200')
+        p.communicate(timeout=10)
+        self.assertEqual(p.returncode, 0)
+        rows = self.rows()
+        self.assertEqual(len([r for r in rows if r['kind'] == 'position_poll_error']), 7)
+        polls = self.check_heartbeat(rows, 1200)
+        self.assertLess(len(polls), 7)
+        self.assertEqual(rows[-1]['samples'], 7)
+        for row in polls:
+            self.assertEqual(row['speed_raw'], 'smdb_disabled')
+            self.assertEqual(row['freshness'], 'unproven_poll')
+
+    def long_wait(self):
+        """A collector asleep in a 3 s sample wait (its first sample done)."""
+        self.config.write_text('mode=OBSERVE\nmax_log_bytes=65536\nmax_log_files=2\nsample_ms=3000\n')
+        p = self.spawn()
+        deadline = time.monotonic() + 3
+        log = self.root / 'logs/collector.0.jsonl'
+        while not (log.exists() and 'position_poll_error' in log.read_text()):
+            self.assertLess(time.monotonic(), deadline, 'no first sample')
+            self.assertIsNone(p.poll())
+            time.sleep(.02)
+        return p
+
+    def test_stop_marker_ends_a_long_wait_at_once(self):
+        # stop_collector.sh only creates the marker; finish_capture.sh then
+        # waits for the PID file to go. The wait must not hide the marker.
+        p = self.long_wait()
+        started = time.monotonic()
+        (self.root / 'logs/collector.stop').mkdir()
+        p.communicate(timeout=5)
+        self.assertLess(time.monotonic() - started, 1.0)
+        self.assertEqual(self.rows()[-1]['reason'], 'stop_marker')
+        self.assertEqual(self.rows()[-1]['samples'], 1)
+
+    def test_signal_ends_a_long_wait_at_once(self):
+        p = self.long_wait()
+        started = time.monotonic()
+        p.send_signal(signal.SIGTERM)
+        p.communicate(timeout=5)
+        self.assertLess(time.monotonic() - started, 1.0)
+        self.assertEqual(p.returncode, 0)
+        self.assertEqual(self.rows()[-1]['reason'], 'signal')
+
+    def test_wait_wakes_once_per_sample(self):
+        # The receiver is off by default; without it the wait sleeps once per
+        # sample instead of 20 times a second (50 ms slices). Voluntary
+        # context switches of the main thread count the wake-ups.
+        self.config.write_text('mode=OBSERVE\nmax_log_bytes=65536\nmax_log_files=2\nsample_ms=1000\n')
+        p = self.spawn()
+        self.wait_boot(p)
+        status = Path('/proc/%d/status' % p.pid)
+        def switches():
+            for line in status.read_text().splitlines():
+                if line.startswith('voluntary_ctxt_switches:'):
+                    return int(line.split()[1])
+            self.fail('no voluntary_ctxt_switches')
+        before, started = switches(), time.monotonic()
+        time.sleep(3)
+        after, elapsed = switches(), time.monotonic() - started
+        self.assertIsNone(p.poll())
+        # One sleep per 1 s sample plus file and bus work: a few per second.
+        # 50 ms slices give about 20 per second.
+        self.assertLess((after - before) / elapsed, 6, (before, after, elapsed))
+
     def test_invalid_off_and_production_no_test_overrides(self):
         for config in ('mode=OFF\n', 'mode=ASSIST\n'):
             self.config.write_text(config)
@@ -274,7 +361,9 @@ class CollectorTests(unittest.TestCase):
         errors = [r for r in rows if r['kind'] == 'position_poll_error']
         self.assertEqual(len(errors), 3, rows)
         self.assertTrue(all(r['reason'] == 'unavailable' for r in errors))
-        self.assertEqual(len([r for r in rows if r['kind'] == 'poll']), 3)
+        # The constant poll row is a heartbeat (see test_poll_row_is_a_heartbeat):
+        # the first sample writes it, later samples only after 4 s.
+        self.check_heartbeat(rows, 4000)
         self.assertEqual(rows[-1]['kind'], 'collector_stop')
         self.assertEqual(rows[-1]['samples'], 3)
         self.assertGreaterEqual(len(stuck.conns), 3, 'a new connection per sample')

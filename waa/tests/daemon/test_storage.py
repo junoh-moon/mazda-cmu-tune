@@ -1195,6 +1195,96 @@ class Storage(unittest.TestCase):
         self.assertLess(len(rows[0]), 384)
         self.assertTrue(rows[0].endswith("\n"))
 
+    # The widest value each row field can hold on the car (hy4 item 2 notes, adv14b2 codex "Row sizes"), with
+    # its bound: a CMU start (one aap_service, whose counters these are) shorter than a day, so an event
+    # counted at most once a millisecond (a frame, a push, a gap) stays within 8 digits (the producers' %u
+    # would allow 10: codex's envelope, which no car start reaches); bytes of a day's 48 kHz stereo PCM 11
+    # digits (12 kept); a duration in ms 11; CLOCK_MONOTONIC ms within three years of uptime 11; the 802.11n
+    # radio's kbit/s 5; a minute's deltas 7. A field missing here fails the test: a new field needs a width.
+    WIDTH = {
+        "counter": 8, "aac_err": 9, "bytes": 12, "ms": 11, "time": 11, "connected_ms": 8, "pid": 5,
+        "mode": 5, "xml": 7, "media": 4, "next": 5, "why": 18, "media_player": 4, "armed": 1, "offer": 5,
+        "first": 3, "asc": 11, "state": 15, "file": 5, "transport": 8, "sample": 6, "load": 6, "kib": 7,
+        "hz": 4, "playing": 1, "key": 1, "context": 151,
+    }
+    FIELD = {  # field name -> width class, per conversion of that field in order
+        "aac_frames": "counter", "aac_starts": "counter", "gap200": "counter", "gap1000": "counter",
+        "push_wait": "counter", "wait_run": "counter", "misses": "counter", "slot_moved": "counter",
+        "reactivated": "counter", "defaulted": "counter", "unknown": "counter", "frames": "counter",
+        "starts": "counter", "sid": "counter", "ended": "counter", "keys": "counter", "fails": "counter",
+        "frame_max": "counter", "in_gaps": "counter", "out_gaps": "counter", "probe": "counter",
+        "before": "counter", "after": "counter", "size": "counter", "quiet": "ms", "logw": "counter",
+        "aac_bytes": "bytes", "pcm_bytes": "bytes", "bytes": "bytes", "audio_ms": "ms", "gap_max": "ms",
+        "gap_at": "time", "at": "time", "first_ms": "time", "last_ms": "time", "in_max": ("ms", "time"),
+        "out_max": ("ms", "time"), "self_ms": "ms", "free_buf_cache_kib": "kib", "ms": "ms",
+    }
+    TAILS = {  # the optional %s fields at a row's end: their longest text
+        "stream": [" write=failed"],
+        "vwin": [" video_pid=99999", " excused=", "shim-identity-changed", " write=failed"],
+        "resources": [" temp_c=-99 temp_ms=999"],
+        "video_gap": [" ", "x" * 150],
+    }
+
+    def row_max(self, kind, fmt):
+        """The longest on-flash length of a row of this format: an 11-digit timestamp, a space, the body
+        with every field at its widest, a newline."""
+        tails = list(self.TAILS.get(kind, []))
+        pieces = re.split(r"(%[a-z]+)", fmt)
+        conversions = [i for i, p in enumerate(pieces) if p.startswith("%")]
+        tail_at = dict(zip(conversions[len(conversions) - len(tails):], tails)) if tails else {}
+        out, name, index = [], kind, 0
+        for i, piece in enumerate(pieces):
+            if not piece.startswith("%"):
+                out.append(piece)
+                m = re.search(r"(\w+)=[^ =]*$", piece)
+                if m:
+                    name, index = m[1], 0
+                continue
+            if i in tail_at:
+                self.assertEqual(piece, "%s", f"{kind}: the tail is not a %s")
+                out.append(tail_at[i])
+                continue
+            cls = self.FIELD.get(name, name)
+            if isinstance(cls, tuple):
+                cls = cls[min(index, len(cls) - 1)]
+            self.assertIn(cls, self.WIDTH, f"{kind}: field {name} has no width")
+            out.append("9" * self.WIDTH[cls] if piece != "%s" else "x" * self.WIDTH[cls])
+            index += 1
+        return len("1" * 11 + " ") + len("".join(out)) + 1
+
+    def test_no_row_can_be_cut(self):
+        """storage.c cuts a row at 383 bytes on flash (char line[384] with the newline): a cut row mis-parses,
+        worse than a missing field. Each row kind at its widest must fit (hy4 item 2, adv14b2 codex Row
+        sizes). The single-format rows come from their note() format strings; video and link are built
+        piece by piece and are computed from the same widths below."""
+        daemon = Path(__file__).resolve().parents[2] / "daemon"
+        widest = {}
+        for file, kind in (("stream.c", "stream"), ("stream.c", "stream-repair"), ("vwin.c", "vwin"),
+                           ("resources.c", "resources"), ("video.c", "video_session"), ("video.c", "video_gap")):
+            text = (daemon / file).read_text()
+            fmts = ["".join(re.findall(r'"((?:[^"\\]|\\.)*)"', m[1])) for m in
+                    re.finditer(r'\bnote\(\s*((?:"(?:[^"\\]|\\.)*"\s*)+)', text)]
+            fmts = [f for f in fmts if f.startswith(kind + " ")]
+            self.assertTrue(fmts, kind)
+            widest[kind] = max(self.row_max(kind, f) for f in fmts)
+        # video (video.c minute_row): n/idle <= 128 s, lost <= 5 digits, frames a second 3 digits, the sums of
+        # 128 s 5, KiB a second 5, a frame's KiB 4, times 11
+        t, c3 = "9" * 11, "999"  # (frames a second: 3 digits)
+        widest["video"] = 12 + len(
+            f"video transport=wireless n={c3} idle={c3} lost=99999 in={c3}/{c3}/{c3}/{c3} out={c3}/{c3}/{c3}/{c3}"
+            f" in_lt={c3}/{c3}/{c3}@{t} out_lt={c3}/{c3}/{c3}@{t} all={c3}/{c3}/{c3}/{c3} zero={c3}/{c3}@{t}"
+            f" frames=99999/99999 burst_kib=99999@{t} fmax_kib=9999 b500={c3}/99999@{t} span=9999") + 1
+        # link (resources.c link_minute): kbit/s 5 digits, a queue 7, minute deltas 7, signal -100, six
+        # driver_state reads a minute, BCA statuses 2 digits, the daemon's CPU ms of a minute 5
+        d7 = "9" * 7
+        widest["link"] = 12 + len(
+            f"link kbps=99999/99999/99999 rxq={d7}/{d7} ps=6/6 txq=999/999 bt=6/6 sig=-100/-100/-100/6 n=64"
+            f" ofo={d7} dack={d7} to={d7} fr={d7} prune={d7} bldrop={d7} bca=1.99,2.99,4.99,6.99,16.99"
+            f" sta={d7}/{d7}/{d7}/{d7}/{d7} cpu_ms=99999") + 1
+        print("row maxima (bytes on flash):", dict(sorted(widest.items())), file=sys.stderr)
+        for kind, n in widest.items():
+            self.assertLessEqual(n, 383, f"{kind} can reach {n} bytes")
+
     def test_one_segment_holds_ten_hours_at_the_limit(self):
         """The owner requires 10 h of the car's logs at all times. Just after a
         rotation only the sealed segment is left: it must hold 10 h of rows at

@@ -204,7 +204,9 @@ state; an older adapter without them reads as 0 and `gap_at=-`. They never chang
   Start and the audio manager's activation, or no GstBuffer); `wait_run`: of those, the ones since the last
   accepted push at the session's end: a large `wait_run` is a run of -2 that never recovered.
 When the adapter took part in an AAC offer (or repaired the slot) a second row follows (the stream row is near the
-daemon's 384-byte row limit):
+daemon's row limit: 383 bytes on flash with its newline; `test_no_row_can_be_cut` computes every session row at
+its widest from the format strings: stream 360, video_session 371, video 306, video_gap with its context 303, link
+275, vwin 213, resources 182, stream-repair 167):
 `stream-repair media_player=<aac|pcm|both|none> slot_moved=<n> reactivated=<n> armed=<0|1|-> offer=<aac|stock|-> first=<aac|pcm|-> defaulted=<n> asc=<hex|-> unknown=<n>`
 (`unknown`: media pushes to a player whose construction the adapter did not see).
 `defaulted`: AAC Starts this session framed with the advertised format because the phone sent no configuration;

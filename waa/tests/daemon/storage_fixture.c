@@ -128,7 +128,16 @@ ssize_t __wrap_sendto(int fd, const void *buf, size_t n, int flags, const struct
     memcpy(diag_reply + 4, &type, 2);
     memcpy(diag_reply + 8, q + 8, 4); /* the request's sequence number */
     diag_reply[16] = AF_INET;
-    diag_reply[17] = 1;
+    /* the socket the kernel found, as 3.0's exact lookup answers: the established one (state 1) with the
+       requested four-tuple; FIXTURE_DIAG_STATE=10 the listener (its own port and address, no peer), =6 a
+       TIME_WAIT record of the tuple (adv14b2 codex L3) */
+    const char *state = getenv("FIXTURE_DIAG_STATE");
+    diag_reply[17] = state ? (unsigned char)atoi(state) : 1;
+    if (state && atoi(state) == 10) {
+        memcpy(diag_reply + 20, q + 20, 2);  /* idiag_sport */
+        memcpy(diag_reply + 24, q + 24, 16); /* idiag_src */
+    } else
+        memcpy(diag_reply + 20, q + 20, 48); /* inet_diag_sockid */
     memcpy(diag_reply + 16 + 56, &rq, 4);
     uint16_t alen = 4 + 104, atype = 2;
     memcpy(diag_reply + 88, &alen, 2);
@@ -368,6 +377,24 @@ int main(int argc, char **argv)
         car_row("ap_worker_exit", 30);
         car_row("rfcomm_down", 95);
         note("last_session_row");
+        return 0;
+    }
+    if (!strcmp(argv[1], "select-state")) {
+        /* the receiver's connection, then answers that describe the listener or a TIME_WAIT record of the
+           tuple: misses, three of them drop it until the minute */
+        static const char *plan[] = {"ok", "listen", "tw", "listen", "ok", NULL};
+        resource_sample("wireless", SAMPLE_ACTIVE);
+        for (unsigned i = 0; plan[i]; i++) {
+            if (!strcmp(plan[i], "ok"))
+                unsetenv("FIXTURE_DIAG_STATE");
+            else
+                setenv("FIXTURE_DIAG_STATE", !strcmp(plan[i], "tw") ? "6" : "10", 1);
+            int64_t until = INT64_MAX;
+            now += 1000;
+            link_tick(&until);
+            const char *c = strstr(video_gap_context(now), " rxq=");
+            printf("%s %s\n", plan[i], c ? strrchr(c, '/') + 1 : "none");
+        }
         return 0;
     }
     if (!strcmp(argv[1], "select")) {

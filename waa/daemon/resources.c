@@ -810,6 +810,16 @@ long receiver_rxq(void)
             continue;
         if (r.h.nlmsg_type != 18 || r.h.nlmsg_len < NLMSG_HDRLEN + 72)
             return -1;
+        /* the answer must describe the requested socket: 3.0's exact lookup falls back to the listener when
+           the established child is gone, or answers a TIME_WAIT record (adv14b2 codex L3). inet_diag_msg:
+           family, state, then inet_diag_sockid at 4 (sport, dport, src[4], dst[4]); anything else is a miss */
+        const unsigned char *m = r.b + NLMSG_HDRLEN;
+        uint32_t src, dst;
+        memcpy(&src, m + 8, 4);
+        memcpy(&dst, m + 24, 4);
+        if (m[0] != AF_INET || m[1] != 1 /* TCP_ESTABLISHED */ || memcmp(m + 4, &q.sport, 2) ||
+            memcmp(m + 6, &q.dport, 2) || src != wl.local || dst != wl.phone)
+            return -1;
         uint32_t rq;
         memcpy(&rq, r.b + NLMSG_HDRLEN + 56, sizeof rq); /* inet_diag_msg.idiag_rqueue */
         tcp_info_parse(r.b + NLMSG_HDRLEN + 72, r.b + r.h.nlmsg_len);

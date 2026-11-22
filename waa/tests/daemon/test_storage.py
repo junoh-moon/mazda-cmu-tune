@@ -1166,6 +1166,21 @@ class Storage(unittest.TestCase):
             "gone -", "gone -", "gone -", "ok -", "ok -",            # three: dropped until the minute
             "minute", "ok 120", ""])
 
+    def test_receiver_queue_only_from_the_established_tuple(self):
+        """adv14b2 codex L3: 3.0's exact inet_diag lookup can answer with the listener when the established
+        child is gone, or with a TIME_WAIT record; each was taken as the receiver's queue and reset the miss
+        count. Only an answer describing the requested IPv4 ESTABLISHED four-tuple counts."""
+        proc = self.root / "proc"
+        (proc / "net").mkdir(parents=True)
+        (proc / "net/tcp").write_text(
+            "  sl  local_address rem_address   st tx_queue rx_queue\n"
+            "   1: 0135A8C0:14A8 6435A8C0:C350 01 00000000:00000000 00:00000000 00000000 0 0 8 1\n")
+        (self.root / "wlan/statistics").mkdir(parents=True)
+        r = subprocess.run([FIXTURE, "select-state", "-"], cwd=self.root, env=dict(self.env, FIXTURE_DIAG="1"),
+                           capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout.split("\n"), ["ok 10", "listen -", "tw -", "listen -", "ok -", ""])
+
     def test_video_gap_context_fits_the_row_at_the_largest_values(self):
         """The longest video_gap row a car session can write (ten-digit times, seven-digit sizes, RTO and
         RTT at TCP's 120 s ceiling, a seven-digit queue) with its context stays within storage.c's

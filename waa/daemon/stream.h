@@ -10,6 +10,10 @@ struct stream_in {
         pcm_media_players, pcm_media_pushes; /* the adapter's counts during this session */
     long long playing;       /* PLAYING after its AAC start (0|1) */
     long long start_ms, playing_ms, now_ms; /* CLOCK_MONOTONIC ms; start_ms 0: no AAC start */
+    /* arrival evidence for the row only (stream_decide never reads it): payload bytes, the summed time
+     * between media pushes and the gaps over 200 ms / 1 s during this session; the longest gap (ms) and
+     * the CLOCK_MONOTONIC ms of the push that ended it (0: none new in this session) */
+    long long aac_bytes, pcm_bytes, audio_ms, gap200, gap1000, gap_max, gap_at;
 };
 struct stream_out { const char *media, *why; char next[8]; unsigned misses; };
 void stream_decide(const struct stream_in *in, struct stream_out *out);

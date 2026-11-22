@@ -46,6 +46,18 @@ static void r15(struct stream_in *in) { strcpy(in->xml, "stock"); strcpy(in->mod
 static void r16(struct stream_in *in) { strcpy(in->file_mode, "stock"); in->errors = 0; }
 static void r17(struct stream_in *in) { in->starts = 1; in->start_ms = 1000; }
 static void r18(struct stream_in *in) { in->pcm_media_players = 1; in->pcm_media_pushes = 300; }
+/* the arrival evidence is for the owner, never a fallback */
+static void r19(struct stream_in *in)
+{
+    r0(in);
+    in->aac_bytes = 1; in->audio_ms = 600000; in->gap200 = 90; in->gap1000 = 40; in->gap_max = 30000; in->gap_at = 5000;
+}
+static void r20(struct stream_in *in)
+{
+    r18(in);
+    strcpy(in->file_mode, "stock");
+    in->pcm_bytes = 1; in->gap1000 = 9; in->gap_max = 9000; in->gap_at = 5000;
+}
 static void table(void)
 {
     struct { const char *what; void (*set)(struct stream_in *); const char *next, *why, *media; unsigned misses; } rows[] = {
@@ -68,6 +80,8 @@ static void table(void)
         {"not accepted (no phone): no miss", r14, "aac", "-", "none", 1},
         {"a stock start (shim xml=stock): never judged", r15, "aac", "-", "none", 1},
         {"the file already says stock: nothing lifts it", r16, "stock", "-", "none", 0},
+        {"AAC played with long arrival gaps and almost no bytes: the gaps never lower the mode", r19, "aac", "-", "aac", 0},
+        {"PCM in a stock-file start with arrival gaps: nothing", r20, "stock", "-", "pcm", 0},
     };
     for (unsigned i = 0; i < sizeof rows / sizeof *rows; i++) {
         struct stream_in in = base();
@@ -97,11 +111,53 @@ static int has_row(const char *want)
     snprintf(path, sizeof path, "%s/daemon.log", getenv("WAA_STATE"));
     return read_text(path, buf, sizeof buf) > 0 && strstr(buf, want);
 }
+/* the newest row ends with want */
+static int last_row(const char *want)
+{
+    char path[512], buf[65536];
+    snprintf(path, sizeof path, "%s/daemon.log", getenv("WAA_STATE"));
+    ssize_t n = read_text(path, buf, sizeof buf);
+    if (n <= 0 || buf[n - 1] != '\n') return 0;
+    buf[n - 1] = 0;
+    char *row = strrchr(buf, '\n');
+    row = row ? row + 1 : buf;
+    size_t k = strlen(row), w = strlen(want);
+    return k >= w && !strcmp(row + k - w, want);
+}
 static const char *mode_text(void)
 {
     static char buf[128];
     if (read_text(getenv("WAA_STREAM_MODE"), buf, sizeof buf) < 0) strcpy(buf, "(absent)");
     return buf;
+}
+
+#define AAC8 "aacfix=1 pid=8 resolved=1 aac_players=1 starts=1 configs=1 errors=0 push_fail=0 oversize=0 no_config=0 " \
+             "bad_config=0 playing=1 start_ms=900 playing_ms=950 pcm_media_players=1 "
+/* the arrival fields: byte and gap counts per session as deltas; the longest gap and its CLOCK_MONOTONIC
+ * stamp only when it is new since the last row (the adapter keeps them per player, not per session) */
+static void arrivals(const char *aac)
+{
+    put(aac, AAC8 "wrapped=50 pcm_media_pushes=0 aac_bytes=20000 pcm_bytes=0 audio_ms=1066 gap200=1 gap1000=0 "
+                  "gap_max=420 gap_at=123456");
+    stream_session_end(1, 1);
+    CHECK(last_row("aac_frames=0 aac_err=0 aac_starts=0 playing=0 next=aac why=- misses=0 aac_bytes=20000 pcm_bytes=0 "
+                  "audio_ms=1066 gap200=1 gap1000=0 gap_max=420 gap_at=123456"), "the first arrival row");
+    put(aac, AAC8 "wrapped=2850 pcm_media_pushes=0 aac_bytes=1220000 pcm_bytes=0 audio_ms=61066 gap200=4 gap1000=2 "
+                  "gap_max=2600 gap_at=170000");
+    stream_session_end(1, 1);
+    CHECK(last_row("aac_frames=2800 aac_err=0 aac_starts=0 playing=0 next=aac why=- misses=0 aac_bytes=1200000 pcm_bytes=0 "
+                  "audio_ms=60000 gap200=3 gap1000=2 gap_max=2600 gap_at=170000"), "deltas and the new longest gap");
+    /* nothing arrived since: the old longest gap is not repeated */
+    stream_session_end(1, 1);
+    CHECK(last_row("aac_frames=0 aac_err=0 aac_starts=0 playing=0 next=aac why=- misses=0 aac_bytes=0 pcm_bytes=0 "
+                  "audio_ms=0 gap200=0 gap1000=0 gap_max=0 gap_at=-"), "a stale longest gap was reported again");
+    put(aac, AAC8 "wrapped=2850 pcm_media_pushes=500 aac_bytes=1220000 pcm_bytes=4096000 audio_ms=82399 gap200=4 "
+                  "gap1000=2 gap_max=310 gap_at=250000");
+    stream_session_end(1, 1);
+    CHECK(last_row("aac_bytes=0 pcm_bytes=4096000 audio_ms=21333 gap200=0 gap1000=0 gap_max=310 gap_at=250000"),
+          "a new player's smaller longest gap");
+    printf("ok the arrival fields: bytes, play time and gap counts per session, the longest gap and when it ended only "
+           "when new, an older adapter state reads as none\n");
 }
 
 static void files(void)
@@ -118,8 +174,9 @@ static void files(void)
     put(aac, "aacfix=1 pid=7 resolved=1 aac_players=1 starts=2 configs=2 wrapped=310 errors=0 push_fail=0 oversize=0 "
              "no_config=0 bad_config=0 playing=2 start_ms=5 playing_ms=6\n");
     stream_session_end(1, 1);
-    CHECK(has_row("stream mode=aac xml=derived media=aac aac_frames=300 aac_err=0 aac_starts=1 playing=1 next=aac why=- misses=0"),
-          "row of a good AAC session missing");
+    CHECK(has_row("stream mode=aac xml=derived media=aac aac_frames=300 aac_err=0 aac_starts=1 playing=1 next=aac why=- misses=0 "
+                  "aac_bytes=0 pcm_bytes=0 audio_ms=0 gap200=0 gap1000=0 gap_max=0 gap_at=-\n"),
+          "row of a good AAC session missing (an older adapter state without the arrival fields reads as none)");
     CHECK(!strcmp(mode_text(), "aac\n"), "mode changed: %s", mode_text());
     put(aac, "aacfix=1 pid=7 resolved=1 aac_players=1 starts=2 configs=2 wrapped=320 errors=1 push_fail=0 oversize=0 "
              "no_config=0 bad_config=0 playing=2 start_ms=5 playing_ms=6\n");
@@ -157,6 +214,7 @@ static void files(void)
              "no_config=0 bad_config=0 playing=1 start_ms=900 playing_ms=950\n");
     stream_session_end(1, 1);
     CHECK(has_row("media=aac aac_frames=50 aac_err=0 aac_starts=1 playing=1 next=aac"), "restart counts");
+    arrivals(aac);
     printf("ok the files: one row per session; a broken AAC session lowers stream-mode to stock for the next start "
            "with its reason, the running start's rows keep xml=derived, nothing lifts stock, an absent or unsafe file "
            "is never written, misses persist and clear\n");

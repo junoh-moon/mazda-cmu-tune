@@ -10,6 +10,16 @@ Cases (the decoded audio goes to the ALSA stand-in, a raw file; a tone near 1 kH
   F  config + one 2-byte access unit that parses like a configuration + units, adapter -> the 2-byte
      unit is wrapped (configs=1): only the first buffer after a start can be the configuration
   P  PCM, with and without the adapter     -> the same bytes as far as both played; the adapter counts nothing
+     but the PCM media player, its pushes and their bytes
+  G  raw access units with two known arrival gaps (about 0.7 s and 1.3 s), adapter -> both measured
+  H  raw access units, a Stop/Start pause, adapter -> the pause is not an arrival gap
+  Q  PCM with a known arrival gap (about 1.1 s), adapter -> measured on the PCM media player
+Arrival gaps are checked against the driver's own clock, not against the planned sleeps: the driver records
+CLOCK_MONOTONIC just before and after each push (pushes.txt), and the adapter reads the same clock inside the
+push, so every gap the adapter can have measured lies in a known interval (plus 1 ms for its truncation to
+ms). Counts and the longest gap must fall inside the intervals these bounds allow, whatever the host's load;
+byte totals are exact. The adapter publishes its state at most about once a second (unchanged), so the state
+read after a case holds the counts up to some push: every check is made over the arrivals it counts.
 The driver overwrites its buffer right after each push (as aap_service frees its work item): B decoding
 the tone pins that the stock push copies the bytes before it returns (the adapter's copy is on its stack).
 Fixture: tone-1khz-48k-stereo.aac, our own 1 kHz sine (ffmpeg 6.1.1:
@@ -76,8 +86,75 @@ def state(work):
     return dict(kv.split("=", 1) for kv in p.read_text().split())
 
 
+GAP_SHORT, GAP_LONG = 200, 1000  # the adapter's two gap classes (waa/aacfix/README.md)
+
+
+def pushes(work):
+    """pushes.txt -> segments (split at each Stop/Start) of (before_us, after_us, size)."""
+    segs = [[]]
+    for line in (work / "pushes.txt").read_text().splitlines():
+        w = line.split()
+        if w[0] == "r":
+            segs.append([])
+        else:
+            segs[-1].append((int(w[1]), int(w[2]), int(w[3])))
+    return segs
+
+
+def measured(segs, config_first, n):
+    """The first n arrivals the adapter measured (a configuration is none), per segment: the adapter publishes
+    at most about once a second, so its state holds the counts up to some push; n = its arrival count."""
+    out, left = [], n
+    for seg, cfg in zip(segs, config_first):
+        m = (seg[1:] if cfg else seg)[:max(left, 0)]
+        left -= len(m)
+        out.append(m)
+    return out
+
+
+def gap_check(segs, st, config_first, n):
+    """What the adapter's gap fields may be, from the driver's clock, over the first n arrivals.
+    config_first[i]: segment i starts with a codec configuration (taken by the adapter, not an arrival).
+    Returns (failures, summary)."""
+    ivs, lo_sum, hi_sum = [], 0, 0
+    for m in measured(segs, config_first, n):
+        for a, b in zip(m, m[1:]):
+            ivs.append(((b[0] - a[1]) / 1000 - 1, (b[1] - a[0]) / 1000 + 1, b))
+        if len(m) > 1:
+            lo_sum += (m[-1][0] - m[0][1]) / 1000 - 1
+            hi_sum += (m[-1][1] - m[0][0]) / 1000 + 1
+    got = {k: int(st.get(k, -1)) for k in ("gap200", "gap1000", "gap_max", "gap_at", "audio_ms")}
+    if not ivs:
+        return [f"no measured intervals in the first {n} arrivals: {got}"], ""
+    bad = []
+    for key, t in (("gap200", GAP_SHORT), ("gap1000", GAP_LONG)):
+        least, most = sum(lo >= t for lo, _, _ in ivs), sum(hi >= t for _, hi, _ in ivs)
+        if not least <= got[key] <= most:
+            bad.append(f"{key}={got[key]} outside {least}..{most}")
+    top_lo, top_hi = max(lo for lo, _, _ in ivs), max(hi for _, hi, _ in ivs)
+    if not top_lo <= got["gap_max"] <= top_hi:
+        bad.append(f"gap_max={got['gap_max']} outside {top_lo:.1f}..{top_hi:.1f}")
+    if not any(lo <= got["gap_max"] <= hi and b[0] // 1000 <= got["gap_at"] <= b[1] // 1000 for lo, hi, b in ivs):
+        bad.append(f"gap_at={got['gap_at']} is not the arrival that ended a gap of {got['gap_max']} ms")
+    if not lo_sum <= got["audio_ms"] <= hi_sum:
+        bad.append(f"audio_ms={got['audio_ms']} outside {lo_sum:.0f}..{hi_sum:.0f}")
+    lows = sorted(lo for lo, _, _ in ivs)
+    return bad, (f"{n} arrivals published of {sum(len(x) for x in measured(segs, config_first, 10**9))}, "
+                 f"{len(ivs)} intervals, driver-side longest {top_lo:.0f}..{top_hi:.0f} ms, next longest "
+                 f"{lows[-2] if len(lows) > 1 else 0:.0f} ms, median {lows[len(lows) // 2]:.1f} ms; adapter {got}")
+
+
+def sent(segs, config_first, n):
+    """Payload bytes of the first n arrivals."""
+    return sum(x[2] for m in measured(segs, config_first, n) for x in m)
+
+
+def pause(ms):
+    return struct.pack("<II", 0xFFFFFFFC, ms)
+
+
 def run_case(args, work, report, name, frames, codec, adapter):
-    for p in (work / "out.raw", work / "waa-aac/state"):
+    for p in (work / "out.raw", work / "waa-aac/state", work / "pushes.txt"):
         if p.exists():
             p.unlink()
     pre = "/tmp/alsa_pace.so" + (":/tmp/libwaa-aacfix.so" if adapter else "")
@@ -189,6 +266,8 @@ def main():
              f"F a 2-byte unit after the configuration is wrapped, not taken as configuration: {st}")
         plain, st0, _ = run_case(args, work, report, "P_pcm_stock", f_pcm, 3, False)
         fixed, st1, _ = run_case(args, work, report, "P_pcm_aacfix", f_pcm, 3, True)
+        n1 = int(st1.get("pcm_media_pushes", 0))
+        p_bytes = sent(pushes(work), [False], n1)
         # The player stops 2 s after its last push, on the wall clock: whether the sink has written its last
         # 10 ms period by then differs from run to run, with or without the adapter (MacBook, 24 runs at
         # eight at once: 357120 or 359040 bytes on either side, never a differing byte). So: every byte both
@@ -196,14 +275,59 @@ def main():
         short = min(len(plain), len(fixed))
         need(short > 48000 * 4 and plain[:short] == fixed[:short] and abs(len(plain) - len(fixed)) < 19200
              and st1.get("wrapped", "0") == "0" and st1.get("aac_players", "0") == "0"
-             and st1.get("pcm_media_players", "1") == "1" and int(st1.get("pcm_media_pushes", 0)) > 0,
+             and st1.get("pcm_media_players", "1") == "1" and int(st1.get("pcm_media_pushes", 0)) > 0
+             and st1.get("pcm_bytes") == str(p_bytes) and st1.get("aac_bytes") == "0",
              f"P PCM: every byte played with and without aacfix is the same ({len(plain)} and {len(fixed)} bytes, "
              f"first difference at {next((k for k, (x, y) in enumerate(zip(plain, fixed)) if x != y), -1)}), "
-             f"nothing counted but the PCM media player and its pushes: {st1}")
+             f"nothing counted but the PCM media player, its pushes and their {p_bytes} bytes: {st1}")
+        # G: two known arrival gaps in one AAC stream. The pauses are 700 ms (a gap over 200 ms only) and
+        # 1300 ms (over both classes); the checks use the driver's own clock (gap_check).
+        f_gap = work / "gap.frames"
+        f_gap.write_bytes(records(work / "gap1.frames", [asc] + raw[:49]).read_bytes() + pause(700)
+                          + records(work / "gap2.frames", raw[49:90]).read_bytes() + pause(1300)
+                          + records(work / "gap3.frames", raw[90:120]).read_bytes())
+        out, st, _ = run_case(args, work, report, "G_gaps_aacfix", f_gap, 1, True)
+        segs = pushes(work)
+        n = int(st.get("wrapped", 0))
+        bad, summary = gap_check(segs, st, [True], n)
+        # the push that ends a gap of a second or more always publishes (a second since the last publication)
+        need(not bad and n > 90 and st.get("aac_bytes") == str(sent(segs, [True], n))
+             and st.get("pcm_bytes") == "0" and int(st.get("gap1000", 0)) >= 1 and int(st.get("gap200", 0)) >= 2
+             and int(st.get("gap_max", 0)) >= 1300,
+             f"G two arrival gaps (0.7 s, 1.3 s): counted in their classes, the longest and when it ended, "
+             f"the payload bytes of the wrapped units: {bad} {summary}")
+        # H: a Stop/Start pause (the driver's restart: 0.3 s, Stop, 0.3 s, Start, 0.1 s, AudioActive) between
+        # two runs of units; the first push after the Start is followed by the usual 21 ms, not 200 ms
+        f_pause = work / "pause.frames"
+        f_pause.write_bytes(records(work / "pause1.frames", [asc] + raw[:60]).read_bytes() + struct.pack("<I", 0xFFFFFFFF)
+                            + pause(21) + records(work / "pause2.frames", raw[60:120]).read_bytes())
+        out, st, _ = run_case(args, work, report, "H_pause_aacfix", f_pause, 1, True)
+        segs = pushes(work)
+        n = int(st.get("wrapped", 0))
+        bad, summary = gap_check(segs, st, [True, False], n)
+        across = (segs[1][0][0] - segs[0][-1][1]) / 1000 - 1  # the pause, had it been counted
+        # the Start publishes, and the 60 units after it take over a second: the state holds some of them
+        need(not bad and len(segs) == 2 and n > 60 and across >= 600 and int(st.get("gap_max", 0)) < across
+             and st.get("starts") == "2" and st.get("aac_bytes") == str(sent(segs, [True, False], n)),
+             f"H a Stop/Start pause of at least {across:.0f} ms between arrivals is not a gap (the Start starts "
+             f"the measurement again): {bad} {summary}")
+        # Q: PCM media with a known arrival gap of 1.1 s
+        chunks = [pcm[i:i + 4096] for i in range(0, len(pcm), 4096)]
+        f_pgap = work / "pgap.frames"
+        f_pgap.write_bytes(pause(21) + records(work / "pgap1.frames", chunks[:20]).read_bytes() + pause(1100)
+                           + records(work / "pgap2.frames", chunks[20:60]).read_bytes())
+        out, st, _ = run_case(args, work, report, "Q_pcm_gap_aacfix", f_pgap, 3, True)
+        segs = pushes(work)
+        n = int(st.get("pcm_media_pushes", 0))
+        bad, summary = gap_check(segs, st, [False], n)
+        need(not bad and n > 20 and st.get("pcm_bytes") == str(sent(segs, [False], n))
+             and st.get("aac_bytes") == "0" and int(st.get("gap1000", 0)) >= 1 and int(st.get("gap_max", 0)) >= 1100,
+             f"Q PCM media with a 1.1 s arrival gap: measured on the PCM media player, with the payload bytes: "
+             f"{bad} {summary}")
         if fails:
             print(f"FAIL aacfix gate: {len(fails)} case(s)", flush=True)
             return 1
-        print("PASS aacfix gate: A B B2 B3 C D E F P", flush=True)
+        print("PASS aacfix gate: A B B2 B3 C D E F P G H Q", flush=True)
         return 0
 
 

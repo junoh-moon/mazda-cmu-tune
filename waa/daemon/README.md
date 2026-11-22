@@ -186,7 +186,21 @@ Build outputs are `waa/build/waa-daemon` and `waa/build/arm/waa-daemon`. Host co
 
 `stream.c` logs one row per offered wireless session and decides the next CMU start's stream mode
 (`waa/shim/CONTROL.md` v3.6, `waa/aacfix/README.md`):
-`stream mode=<aac|stock|-> xml=<derived|stock|-> media=<aac|pcm|none> aac_frames=<n> aac_err=<n> aac_starts=<n> playing=<0|1> next=<aac|stock|-> why=<reason|-> misses=<n>`.
+`stream mode=<aac|stock|-> xml=<derived|stock|-> media=<aac|pcm|none> aac_frames=<n> aac_err=<n> aac_starts=<n> playing=<0|1> next=<aac|stock|-> why=<reason|-> misses=<n> aac_bytes=<n> pcm_bytes=<n> audio_ms=<n> gap200=<n> gap1000=<n> gap_max=<ms> gap_at=<ms|->`.
+The last seven fields are the AAC adapter's arrival evidence for this session (`waa/aacfix/README.md`), read
+from its state; an older adapter without them reads as 0 and `gap_at=-`. They never change the stream mode.
+- `aac_bytes`: payload bytes of the AAC access units the adapter wrapped (without the ADTS header).
+- `pcm_bytes`: payload bytes of the PCM media pushes (stream 0xa03).
+- `audio_ms`: the summed time between consecutive media pushes of a player from its Start on (gaps included,
+  pauses between Stop and Start not). Average bitrate: `aac_bytes * 8 / audio_ms` kbit/s (`pcm_bytes` the same).
+- `gap200`, `gap1000`: arrival gaps (time between consecutive media pushes of one started player) of at least
+  200 ms (longer than the stock sink's own 200 ms ring) and at least 1 s.
+- `gap_max`: the longest arrival gap in ms; `gap_at`: the CLOCK_MONOTONIC ms of the push that ended it, the same
+  clock as each row's leading number, so the gap ran from `gap_at - gap_max` to `gap_at` and lines up with the
+  per-minute `link` rows. `0` and `-` when no gap is newer than the previous `stream` row's.
+A pause by the owner is no gap: it shows as one more `aac_starts` (AAC) and as play time missing from `audio_ms`.
+The adapter publishes at most about once a second, so up to about a second of the session's end can fall into the
+next row's counts.
 The running start never changes (the receiver parsed its file once). In an aac start: an AAC error, a failed or
 oversize push, a missing/invalid codec configuration, or no PLAYING 5 s after the phone started an AAC stream that carried audio (a Start alone, as from a paused phone, owes none)
 writes `stock` with `why=aac-<what>`; two derived sessions in a row accepted but never CONNECTED write `stock`

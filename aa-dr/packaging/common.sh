@@ -729,9 +729,14 @@ remove_waa() {
 # and everything else byte for byte),
 # each derived from the LIVE file by the awk program WAA_DERIVE_AWK and headed by the live
 # file's and its own body's SHA-256 (a changed /etc file or a damaged copy
-# makes the shim keep the stock path), and stream-mode (aac|stock; a fresh
-# one says aac; the daemon lowers it to stock for the next start). Nothing here fails the caller:
+# makes the shim keep the stock path), and stream-mode (aac|stock; the
+# daemon lowers aac to stock for the next start). Nothing here fails the caller:
 # a file that cannot be derived is absent, which the shim treats as stock.
+# No installer path writes aac (it starts stock, and only aac derives the
+# files): in car upload cmu-20261123-f7c4 the owner's Galaxy S25 took the PCM
+# media sink when the receiver advertised both, and the aac-mode start played
+# nothing. The derivation and the aac mode stay for a later build (the shim
+# and the daemon still honour a stream-mode that says aac).
 WAA_STREAM_FILES='aap-ucp.aac.xml aap-plain.aac.xml'
 # WAA_DERIVE_AWK: a narrow, fail-closed text editor of the LIVE /etc/aap_system_attributes*.xml; not an XML parser.
 # POSIX awk. Two uses, both from waa_derive below:
@@ -787,18 +792,33 @@ waa_derive() {
     rm -f "$3" "$waa_d_tmp" "$3.body.$$" "$3.new.$$"
     return 1
 }
-# While wireless is on (guard/waa-on): the derived files and stream-mode
-# (RESET=1: aac, for INSTALL; 0 keeps a valid mode, TURN ON and rebaseline);
-# while it is off: no derived file, and stream-mode only with RESET=0 (a
-# rebaseline while off keeps a lowered mode, as TURN OFF does).
+# While wireless is on (guard/waa-on): stream-mode (RESET=1: stock, for
+# INSTALL, also over an aac; 0 keeps a valid mode, TURN ON and rebaseline) and
+# the derived files while it says aac; while it is off: no derived file, and
+# stream-mode only with RESET=0 (a rebaseline while off keeps a lowered mode,
+# as TURN OFF does).
 waa_stream_sync() {
     if [ -f "$BASE/guard/waa-on" ] && [ ! -L "$BASE/guard/waa-on" ]; then waa_stream_prepare "$1"
     elif [ "$1" = 0 ]; then waa_stream_remove keep-mode
     else waa_stream_remove; fi
 }
-# The derived files and (RESET=1, or when absent or not a mode) stream-mode.
+# stream-mode stock (RESET=1, or when absent or not a mode; never aac, see
+# above), then the derived files only while it says aac, none otherwise.
 waa_stream_prepare() {
     [ -d "$BASE/waa" ] && [ ! -L "$BASE/waa" ] || return 1
+    waa_s_now=
+    if [ -f "$BASE/waa/stream-mode" ] && [ ! -L "$BASE/waa/stream-mode" ]; then
+        waa_s_now=$(sed -n '1p' "$BASE/waa/stream-mode" 2>/dev/null) || waa_s_now=
+    fi
+    [ "$1" != 1 ] || waa_s_now=
+    case "$waa_s_now" in
+        stock|aac) ;;
+        *) waa_s_now=stock
+           remove_entry "$BASE/waa/stream-mode" && printf 'stock\n' > "$BASE/waa/stream-mode.new.$$" &&
+               chmod 0600 "$BASE/waa/stream-mode.new.$$" && { [ -n "$ROOT" ] || chown 0 "$BASE/waa/stream-mode.new.$$"; } &&
+               mv -f "$BASE/waa/stream-mode.new.$$" "$BASE/waa/stream-mode" || return 1;;
+    esac
+    [ "$waa_s_now" = aac ] || { waa_stream_remove keep-mode; return; }
     for waa_s in $WAA_STREAM_FILES; do
         case "$waa_s" in aap-ucp.*) waa_s_live=$ROOT/etc/aap_system_attributes_UCP.xml;; *) waa_s_live=$ROOT/etc/aap_system_attributes.xml;; esac
         waa_s_out=$BASE/waa/$waa_s
@@ -806,14 +826,6 @@ waa_stream_prepare() {
             remove_entry "$waa_s_out" || return 1
         fi
     done
-    waa_s_now=
-    if [ -f "$BASE/waa/stream-mode" ] && [ ! -L "$BASE/waa/stream-mode" ]; then
-        waa_s_now=$(sed -n '1p' "$BASE/waa/stream-mode" 2>/dev/null) || waa_s_now=
-    fi
-    [ "$1" = 1 ] || case "$waa_s_now" in stock|aac) return 0;; esac
-    remove_entry "$BASE/waa/stream-mode" && printf 'aac\n' > "$BASE/waa/stream-mode.new.$$" &&
-        chmod 0600 "$BASE/waa/stream-mode.new.$$" && { [ -n "$ROOT" ] || chown 0 "$BASE/waa/stream-mode.new.$$"; } &&
-        mv -f "$BASE/waa/stream-mode.new.$$" "$BASE/waa/stream-mode"
 }
 # REMOVE and every install that does not prepare wireless; with keep-mode (TURN OFF, a rebaseline while off) the derived files only.
 waa_stream_remove() {

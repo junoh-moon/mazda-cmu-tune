@@ -59,7 +59,7 @@ def generate_noops(lib, out, implemented):
     out.write_text("\n".join(body) + "\n")
 
 
-PRODUCT_EXPORTS = {"CDRP_ConnectedDeviceSignal_enable", "CDRP_SetConfirmationDialogResult", "CDRP_SetDeviceSettings",
+PRODUCT_EXPORTS = {"aap_create_session", "CDRP_ConnectedDeviceSignal_enable", "CDRP_SetConfirmationDialogResult", "CDRP_SetDeviceSettings",
                    "RM_CONS_UnsubscribeFromEvent", "SM_SVC_IsRunning", "aap_device_connection_status", "aap_start_session",
                    "eDevMgrGetDeviceSettings", "eDevMgrRegisterProcess", "JCIDBUS_signal_create", "SM_SVC_HandlePing"}
 FORBIDDEN_IMPORTS = {"time", "sleep", "usleep", "nanosleep", "gettimeofday", "alarm"}
@@ -108,9 +108,19 @@ def level0(args, work, src, report):
     """L0: the shim's ownership windows with fake BLM callbacks (host compiler, product source as is)."""
     exe = work / "unit_shim"
     cc = os.environ.get("HOST_CC", "gcc")
+    # H12: oem-aa-mod's aap_create_session hook stand-in, after the executable in the lookup order
+    standin = work / "liboem_create_standin.so"
+    subprocess.run([cc, "-shared", "-fPIC", "-o", str(standin), str(HERE / "oem_create_standin.c")], check=True)
     subprocess.run([cc, "-std=gnu99", "-O1", "-Wall", "-Wextra", "-Wno-unused-function", "-Wno-format-truncation",
-                    f"-I{src}", "-o", str(exe), str(HERE / "unit_shim.c"), str(src / "sha256.c"), "-ldl",
-                    "-lpthread"], check=True)
+                    f"-I{src}", "-o", str(exe), str(HERE / "unit_shim.c"), str(src / "sha256.c"), str(standin),
+                    f"-Wl,-rpath,{work}", "-ldl", "-lpthread"], check=True)
+    # H12's fixture: the stock UCP attribute file and the installer's own derivations of it
+    stream = work / "unit-stream"
+    stream.mkdir(mode=0o700)
+    shutil.copyfile(args.stock / "etc/aap_system_attributes_UCP.xml", stream / "live.xml")
+    sys.path.insert(0, str(HERE.parent))
+    from stream_derive import derive
+    derive(stream / "live.xml", "aac", stream / "aap-ucp.aac.xml")
     # The 1 s publication checks (F3c, R4) time the control thread's open/write/rename of the state
     # file; on the shared server's disk a metadata stall can exceed that (1/40 runs on /tmp, 0/60 on
     # tmpfs), so the state directory lives in memory when /dev/shm exists.
@@ -118,7 +128,7 @@ def level0(args, work, src, report):
     d = Path(tempfile.mkdtemp(prefix="waa-unit-", dir=shm)) if shm.is_dir() else work / "unit-dir"
     d.chmod(0o700) if d.exists() else d.mkdir(mode=0o700)
     try:
-        r = subprocess.run([str(exe), str(d)], capture_output=True, text=True, timeout=120)
+        r = subprocess.run([str(exe), str(d), str(stream)], capture_output=True, text=True, timeout=120)
     finally:
         if d.parent == shm:
             shutil.rmtree(d, ignore_errors=True)
@@ -226,7 +236,8 @@ def slots(text):
 def level1(args, work, b, shim, report):
     hooks = ["eDevMgrRegisterProcess", "eDevMgrGetDeviceSettings", "aap_start_session",
              "aap_device_connection_status", "CDRP_SetDeviceSettings", "CDRP_ConnectedDeviceSignal_enable",
-             "CDRP_SetConfirmationDialogResult", "RM_CONS_UnsubscribeFromEvent", "SM_SVC_IsRunning"]
+             "CDRP_SetConfirmationDialogResult", "RM_CONS_UnsubscribeFromEvent", "SM_SVC_IsRunning",
+             "aap_create_session"]
     baseline = {}
     for case, names in PRELOADS.items():
         rig = Rig(args, work, "l1-" + case, b, shim)
@@ -241,6 +252,11 @@ def level1(args, work, b, shim, report):
         has_shim = "waa" in names
         for h in hooks:
             want = "libwaa-jciaapa.so" if has_shim else None
+            # H12: libpatch exports aap_create_session too; preloaded before the shim (not the product
+            # order) it binds first and the stock path is used (H12 never runs: fail-safe)
+            if h == "aap_create_session" and has_shim and "libpatch" in names and \
+                    names.index("libpatch") < names.index("waa"):
+                want = "libpatch-blmjciaapa.so"
             if has_shim and s[h][0] != want:
                 raise Fail(f"L1 {case}: slot {h} bound to {s[h]}, expected the shim")
             if not has_shim and s[h][0] == "libwaa-jciaapa.so":

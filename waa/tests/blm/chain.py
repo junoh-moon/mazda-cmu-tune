@@ -516,6 +516,12 @@ def level2(r, ok, pin_fail=False, stock=False):
     act = re.search(r"pinned .*\(hashing (\d+) ms, activation (\d+) ms\)", (r.rig.tmp / "waa/log").read_text())
     if not act:
         raise Fail("L2: no activation timing in the shim log")
+    want = ("derived", "aac", "ok") if getattr(r, "stream", False) else ("stock", "stock", "mode-absent")
+    if (st.get("xml"), st.get("stream"), st.get("xml_why")) != want:
+        raise Fail(f"L2: H12 decision {st.get('xml')}/{st.get('stream')}/{st.get('xml_why')}, expected {want}")
+    row = "create-session xml=%s mode=%s why=%s" % want
+    if shim_log(r).count(row) != 1:
+        raise Fail(f"L2: expected exactly one '{row}' row in the shim log")
     ok("L2", f"BLM service running: worker + AapProc up, aap_create_session=0, devmgr mirror table and CDRP "
        f"device callback wrapped (seen at the peers), settings ready; shim ready=1 gen={st['gen']}; "
        f"synchronous activation on the BLM init thread {act.group(2)} ms (hashing {act.group(1)} ms, qemu)")
@@ -838,6 +844,8 @@ def run_chain(args, work, b, shim, report, levels, Rig, preload, guest_env, Fail
         if not any(l in levels for l in ("L3", "L4", "L5", "L6")):
             break  # L2 alone: one chain is enough
     if "L2" in levels:
+        print("== chain stream: stream-mode aac, the installer's derived attribute file, product preloads", flush=True)
+        run_one(args, work, b, shim, report, levels, Rig, preload, guest_env, Fail, ok, "stream", CHAINS["product"])
         print("== chain pin-fail: altered libaap_interface.so", flush=True)
         run_one(args, work, b, shim, report, levels, Rig, preload, guest_env, Fail, ok, "pin-fail", ["waa"])
     if "L4" in levels:
@@ -886,6 +894,20 @@ def _run_one(args, work, b, shim, report, levels, Rig, preload, guest_env, Fail,
         from fixture_pki import create_pki
         create_pki(r.rig.tmp, gateprofile.attributes_xml(args.stock))
         binds = [(r.rig.tmp / "fixture.xml", "/etc/aap_system_attributes_UCP.xml")]
+        r.stream = label == "stream"
+        if r.stream:  # H12: the installer's derivation of the live (bound) file, mode aac (CONTROL.md v3.6)
+            import sys as _sys
+            _sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+            from stream_derive import derive
+            d = r.rig.dp / "mx5-aa-dr/waa"
+            d.mkdir(parents=True, exist_ok=True)
+            d.chmod(0o700)
+            fx = r.rig.tmp / "fixture.xml"  # ElementTree writes no final newline; the car's /etc file has one
+            if not fx.read_bytes().endswith(b"\n"):
+                fx.write_bytes(fx.read_bytes() + b"\n")
+            derive(fx, "aac", d / "aap-ucp.aac.xml")
+            (d / "stream-mode").write_text("aac\n")
+            (d / "stream-mode").chmod(0o600)
         if label == "pin-fail":
             altered = r.rig.root / "libaap_interface.so"
             altered.write_bytes((args.stock / "usr/lib/libaap_interface.so").read_bytes() + b"\0")
@@ -913,6 +935,8 @@ def _run_one(args, work, b, shim, report, levels, Rig, preload, guest_env, Fail,
             return collide(r, ok)
         if label == "pin-fail":
             return
+        if label == "stream":
+            return level2_stream(r, ok)
         if label.startswith("shutdown-stock"):
             shutdown(r, ok, "absent")
             return
@@ -942,6 +966,32 @@ def _run_one(args, work, b, shim, report, levels, Rig, preload, guest_env, Fail,
                "followed by an acknowledged ping")
         if "L4" in levels:
             shutdown(r, ok, "idle", port)
+
+
+def level2_stream(r, ok):
+    """The receiver, given the derived file by the shim through oem-aa-mod's own aap_create_session hook
+    (libpatch-blmjciaapa.so is preloaded after the shim in this chain), advertises what that file says:
+    video FPS_60 as the live file, PCM and AAC_LC media sinks."""
+    import sys as _sys
+    _sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "receiver"))
+    from peer import connect, version_request, client_hello, authenticate, discovery
+    import stream as rstream
+    port = free_port()
+    st = r.ctl(f"arm {PHONE_MAC} 127.0.0.1 {port} Fixture phone")
+    if st["last_cmd"] != "arm-ok":
+        raise r.Fail(f"stream chain: arm refused {st}")
+    peer = connect(port, 5)
+    version_request(peer)
+    tls, incoming, outgoing, auth = authenticate(peer, client_hello(peer), r.rig.tmp)
+    response = discovery(peer, tls, incoming, outgoing)
+    raw, sinks = rstream.services(response)
+    what = rstream.check("L2 stream chain", "aac", sinks, raw, None)
+    bad = [l for l in r.text("service").splitlines() if "Failed to get the config from XML" in l or "Invalid tag" in l]
+    if bad:
+        raise r.Fail(f"L2 stream chain: the receiver rejected the derived file: {bad[:2]}")
+    ok("L2", f"stream chain (shim : aa-dr : libpatch): stream-mode aac -> H12 hands the derived file on through "
+       f"oem-aa-mod's hook; the stock receiver advertises {what}; no XML error; xml=derived in the state, one log row")
+    peer.close()
 
 
 def level3_min(r, port):

@@ -2,7 +2,8 @@
  * lifecycle boundary directly, with fake BLM callbacks and fake real functions, through the windows
  * the BLM chain cannot schedule deterministically (waa/shim/README.md, review round 2 R1-R6).
  * The product source is included unchanged; the gate's negative controls patch a copy of it.
- *   unit_shim <tmpdir>   -> prints "ok ..." per case, "UNIT PASS" at the end, exit 0 */
+ *   unit_shim <tmpdir> <stream-fixture>   -> prints "ok ..." per case, "UNIT PASS" at the end, exit 0
+ * (<stream-fixture>: see h12_create_session; gate.py makes it with the installer's derivation) */
 #define _GNU_SOURCE
 #include <unistd.h>
 /* Every read() in the shim goes through unit_read (declared before the product source is included):
@@ -1176,9 +1177,241 @@ static void j2_blm_range(void)
     ok("J2 the worker hook accepts only calls from the BLM's cached segment range");
 }
 
+/* ---- H12: the stream-mode decision table (CONTROL.md v3.6) ------------------------------------
+ * dir: a fixture made by the gate with the REAL installer derivation (waa/tests/stream_derive.py):
+ * live.xml (the stock UCP attribute file) and aap-ucp.aac.xml derived from it. */
+extern int standin_calls, standin_rc;
+extern char standin_path[256];
+static char h12_dir[160], h12_live[192];
+static void h12_put(const char *name, const char *from, mode_t mode)
+{
+    char a[256], b[256], buf[70000];
+    snprintf(a, sizeof a, "%s/%s", h12_dir, from);
+    snprintf(b, sizeof b, "%s/persist/%s", h12_dir, name);
+    unlink(b);
+    int in = open(a, O_RDONLY), out = open(b, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    ssize_t n = in >= 0 ? read(in, buf, sizeof buf) : -1;
+    if (n > 0 && write(out, buf, (size_t)n) != n) n = -1;
+    close(in); close(out);
+    chmod(b, mode);
+    if (n <= 0) { printf("FAIL h12 fixture %s\n", a); g_fail = 1; }
+}
+static void h12_write(const char *path, const char *data, size_t n)
+{
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    if (fd < 0 || write(fd, data, n) != (ssize_t)n) g_fail = 1;
+    if (fd >= 0) close(fd);
+}
+static void h12_mode(const char *text)
+{
+    char p[256];
+    snprintf(p, sizeof p, "%s/persist/stream-mode", h12_dir);
+    unlink(p);
+    if (text) h12_write(p, text, strlen(text));
+}
+static void h12_clear(void)
+{
+    char p[256];
+    const char *names[] = {"aap-ucp.aac.xml", "stream-mode"};
+    for (int i = 0; i < 2; i++) { snprintf(p, sizeof p, "%s/persist/%s", h12_dir, names[i]); unlink(p); }
+}
+/* One decision through the exported hook, as the BLM makes it: the path the oem stand-in (the next
+ * object, as libpatch on the car) received, and the decision's reason. */
+static const char *h12_call(const char *xml, const char **why)
+{
+    memset(&g_cs, 0, sizeof g_cs);
+    standin_calls = 0;
+    standin_path[0] = 0;
+    void *s = 0;
+    int r = aap_create_session(xml, 0, (void *)1, &s);
+    *why = g_cs.state ? g_cs.why : "(none)";
+    return standin_calls == 1 && r == 0 ? standin_path : "(not chained once)";
+}
+static void h12_create_session(const char *dir)
+{
+    reset();
+    snprintf(h12_dir, sizeof h12_dir, "%s", dir);
+    snprintf(h12_live, sizeof h12_live, "%s/live.xml", dir);
+    char persist[200], d_aac[256], p[256];
+    snprintf(persist, sizeof persist, "%s/persist", dir);
+    mkdir(persist, 0700);
+    snprintf(g_stream_dir, sizeof g_stream_dir, "%s", persist);
+    g_xml_map[0].stock = h12_live;
+    snprintf(d_aac, sizeof d_aac, "%s/aap-ucp.aac.xml", persist);
+    const char *why, *got;
+    struct { const char *mode; int put; const char *want_path, *want_why; const char *what; } rows[] = {
+        {0, 1, h12_live, "mode-absent", "no stream-mode file (TURN OFF, REMOVE, an older install): stock"},
+        {"stock\n", 1, h12_live, "mode-stock", "stream-mode stock (the daemon's fallback): stock"},
+        {"aac30\n", 1, h12_live, "mode-invalid", "an unknown mode: stock"},
+        {"aac\n", 0, h12_live, "derived-absent", "aac without its derived file: stock"},
+        {"aac\n", 1, d_aac, "ok", "aac with its valid derived file: the derived path"},
+        {"aac", 1, d_aac, "ok", "aac without a newline"},
+        {"aac\nmisses=1\n", 1, d_aac, "ok", "a second line (the daemon's own record) does not change the mode"},
+    };
+    for (unsigned i = 0; i < sizeof rows / sizeof *rows; i++) {
+        h12_clear();
+        h12_mode(rows[i].mode);
+        if (rows[i].put) h12_put("aap-ucp.aac.xml", "aap-ucp.aac.xml", 0600);
+        got = h12_call(h12_live, &why);
+        CHECK(!strcmp(got, rows[i].want_path) && !strcmp(why, rows[i].want_why), "row %u (%s): got %s why=%s", i, rows[i].what, got, why);
+    }
+    {   /* the mode file: group/other-writable, a symbolic link, a FIFO (must not block the BLM's init) */
+        char m[256], t[256];
+        snprintf(m, sizeof m, "%s/stream-mode", persist);
+        h12_clear(); h12_put("aap-ucp.aac.xml", "aap-ucp.aac.xml", 0600);
+        h12_mode("aac\n"); chmod(m, 0620);
+        got = h12_call(h12_live, &why);
+        CHECK(!strcmp(got, h12_live) && !strcmp(why, "mode-invalid"), "group-writable mode file: %s %s", got, why);
+        h12_mode(0);
+        snprintf(t, sizeof t, "%s/mode-target", dir);
+        h12_write(t, "aac\n", 4);
+        CHECK(!symlink(t, m), "symlink");
+        got = h12_call(h12_live, &why);
+        CHECK(!strcmp(got, h12_live) && !strcmp(why, "mode-invalid"), "linked mode file: %s %s", got, why);
+        unlink(m);
+        CHECK(!mkfifo(m, 0600), "mkfifo");
+        long long t0 = mono_ms();
+        got = h12_call(h12_live, &why);
+        CHECK(!strcmp(got, h12_live) && !strcmp(why, "mode-invalid") && mono_ms() - t0 < 200,
+              "FIFO mode file: %s %s after %lld ms", got, why, mono_ms() - t0);
+        unlink(m);
+        h12_mode("aac\n");
+        CHECK(!mkfifo(d_aac, 0600) || (unlink(d_aac), !mkfifo(d_aac, 0600)), "mkfifo");
+        t0 = mono_ms();
+        got = h12_call(h12_live, &why);
+        CHECK(!strcmp(got, h12_live) && !strcmp(why, "derived-unsafe") && mono_ms() - t0 < 200,
+              "FIFO derived file: %s %s after %lld ms", got, why, mono_ms() - t0);
+        unlink(d_aac);
+    }
+    /* unsafe or damaged derived files and a changed live file: stock */
+    {   /* the damaged variants, made from the real derived file */
+        char a[256], b[256], buf[70000];
+        snprintf(a, sizeof a, "%s/aap-ucp.aac.xml", dir);
+        int in = open(a, O_RDONLY);
+        ssize_t n = read(in, buf, sizeof buf);
+        close(in);
+        CHECK(n > 600, "fixture size %zd", n);
+        snprintf(b, sizeof b, "%s/truncated.xml", dir);
+        h12_write(b, buf, (size_t)n - 40);
+        snprintf(b, sizeof b, "%s/small.xml", dir);
+        h12_write(b, buf, 200);
+        char *m = strstr(buf, "<!-- waa-derived mode=aac ");
+        CHECK(m != 0, "no header in the derived fixture");
+        memcpy(m + 22, "pcm", 3); /* the header says another mode; the body is intact */
+        snprintf(b, sizeof b, "%s/othermode.xml", dir);
+        h12_write(b, buf, (size_t)n);
+        memcpy(m + 22, "aac", 3);
+        buf[n - 100] ^= 0x20;
+        snprintf(b, sizeof b, "%s/flipped.xml", dir);
+        h12_write(b, buf, (size_t)n);
+    }
+    struct { const char *from; mode_t mode; int link; const char *want_why; } bad[] = {
+        {"aap-ucp.aac.xml", 0620, 0, "derived-unsafe"},  /* group-writable */
+        {"aap-ucp.aac.xml", 0602, 0, "derived-unsafe"},  /* other-writable */
+        {"aap-ucp.aac.xml", 0600, 1, "derived-unsafe"},  /* a symbolic link to a valid file */
+        {"truncated.xml", 0600, 0, "derived-corrupt"},   /* a power cut while it was written */
+        {"flipped.xml", 0600, 0, "derived-corrupt"},     /* one body byte changed */
+        {"small.xml", 0600, 0, "derived-unsafe"},        /* below 256 bytes */
+        {"othermode.xml", 0600, 0, "derived-mode"},      /* its header names another mode */
+    };
+    for (unsigned i = 0; i < sizeof bad / sizeof *bad; i++) {
+        h12_clear();
+        h12_mode("aac\n");
+        if (bad[i].link) {
+            snprintf(p, sizeof p, "%s/aap-ucp.aac.xml", dir);
+            CHECK(!symlink(p, d_aac), "symlink");
+        } else h12_put("aap-ucp.aac.xml", bad[i].from, bad[i].mode);
+        got = h12_call(h12_live, &why);
+        CHECK(!strcmp(got, h12_live) && !strcmp(why, bad[i].want_why), "bad %u (%s): got %s why=%s", i, bad[i].from, got, why);
+    }
+    h12_clear();
+    h12_mode("aac\n");
+    h12_put("aap-ucp.aac.xml", "aap-ucp.aac.xml", 0600);
+    {   /* an AA touch reinstall rewrote /etc: the header's source hash no longer matches */
+        char keep[256];
+        snprintf(keep, sizeof keep, "%s.keep", h12_live);
+        CHECK(!link(h12_live, keep), "link");
+        unlink(h12_live);
+        int in = open(keep, O_RDONLY), out = open(h12_live, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+        char buf[70000];
+        ssize_t n = read(in, buf, sizeof buf);
+        CHECK(n > 0 && write(out, buf, (size_t)n) == n && write(out, "\n", 1) == 1, "copy");
+        close(in); close(out);
+        got = h12_call(h12_live, &why);
+        rename(keep, h12_live);
+        CHECK(!strcmp(got, h12_live) && !strcmp(why, "source-changed"), "changed live file: got %s why=%s", got, why);
+    }
+    got = h12_call("/etc/aap_system_attributes_OTHER.xml", &why);
+    CHECK(!strcmp(got, "/etc/aap_system_attributes_OTHER.xml") && !strcmp(why, "unknown-path"), "unknown path: %s %s", got, why);
+    /* the semantics of the chain: the bytes the next object can open are the derived file's */
+    got = h12_call(h12_live, &why);
+    {
+        char a[256], x[70000], y[70000];
+        snprintf(a, sizeof a, "%s/aap-ucp.aac.xml", dir);
+        int f1 = open(got, O_RDONLY), f2 = open(a, O_RDONLY);
+        ssize_t n1 = read(f1, x, sizeof x), n2 = read(f2, y, sizeof y);
+        close(f1); close(f2);
+        CHECK(n1 > 0 && n1 == n2 && !memcmp(x, y, (size_t)n1) && strstr(x, "AAC_LC_48KHZ_2"),
+              "the next object did not receive the derived bytes (%s)", got);
+    }
+    /* the decision is taken once per process (= per CMU start): a retry (0x104) reuses it, and a
+     * mode change inside the start changes nothing */
+    memset(&g_cs, 0, sizeof g_cs);
+    void *s = 0;
+    standin_calls = 0;
+    aap_create_session(h12_live, 0, (void *)1, &s);
+    h12_mode("stock\n");
+    aap_create_session(h12_live, 0, (void *)1, &s);
+    CHECK(standin_calls == 2 && !strcmp(standin_path, d_aac), "retry: calls %d path %s", standin_calls, standin_path);
+    /* one log row per decision */
+    snprintf(p, sizeof p, "%s/h12.log", dir);
+    g_log = open(p, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    log_create_session();
+    log_create_session();
+    close(g_log);
+    g_log = -1;
+    char row[512] = "";
+    int fd = open(p, O_RDONLY);
+    ssize_t n = read(fd, row, sizeof row - 1);
+    close(fd);
+    row[n > 0 ? n : 0] = 0;
+    CHECK(strstr(row, "create-session xml=derived mode=aac why=ok\n") && !strstr(strstr(row, "create-session") + 1, "create-session"),
+          "log rows: %s", row);
+    /* not the pinned BLM's call: the caller's path, no decision */
+    Dl_info self;
+    dladdr((void *)h12_create_session, &self);
+    g_blm_lo = (uintptr_t)self.dli_fbase + 0x100000; g_blm_hi = g_blm_lo + 0x1000;
+    got = h12_call(h12_live, &why);
+    g_blm_lo = g_blm_hi = 0;
+    CHECK(!strcmp(got, h12_live) && !strcmp(why, "(none)"), "a call from outside the BLM: %s %s", got, why);
+    g_pin = PIN_FAILED;
+    got = h12_call(h12_live, &why);
+    g_pin = PIN_OK;
+    CHECK(!strcmp(got, h12_live) && !strcmp(why, "(none)"), "failed pin: %s %s", got, why);
+    standin_rc = 0x104;
+    memset(&g_cs, 0, sizeof g_cs);
+    CHECK(aap_create_session(h12_live, 0, 0, &s) == 0x104, "the next result is returned unchanged");
+    standin_rc = 0;
+    /* fail open: with no next definition at all the BLM gets an error it does not retry (it retries
+     * only 0x104), never a hang or an endless retry; the decision is not taken */
+    memset(&g_cs, 0, sizeof g_cs);
+    int r = create_unresolved(h12_live);
+    CHECK(r != 0x104 && r != 0 && !g_cs.state, "unresolved next: %#x", r);
+    h12_clear();
+    memset(&g_cs, 0, sizeof g_cs);
+    g_xml_map[0].stock = "/etc/aap_system_attributes_UCP.xml";
+    snprintf(g_stream_dir, sizeof g_stream_dir, "%s", STREAM_DIR);
+    ok("H12 aap_create_session: the derived path only for the pinned BLM's stock path with stream-mode aac and a "
+       "private, intact derived file of that mode made from the live file as it is now; otherwise the caller's path "
+       "(mode absent/stock/invalid/unsafe/linked/FIFO without blocking, derived absent/unsafe/linked/FIFO/truncated/"
+       "altered/other mode, live file changed, unknown path, other caller, failed pin); oem-aa-mod's hook (the next "
+       "object) called exactly once per call, receives the derived bytes, its result returned; the first decision "
+       "kept for the start; one log row; no next definition: a non-retried error");
+}
+
 int main(int argc, char **argv)
 {
-    if (argc != 2) return 2;
+    if (argc != 3) return 2;
     snprintf(g_dir, sizeof g_dir, "%s", argv[1]); /* retirement publishes from its own thread */
     setvbuf(stdout, 0, _IOLBF, 0);
     pthread_once(&g_once, noop); /* no activation: the harness sets the pinned state itself */
@@ -1233,6 +1466,7 @@ int main(int argc, char **argv)
     a7_log_rotation(argv[1]);
     a8_activation();
     j2_blm_range();
+    h12_create_session(argv[2]);
 
     /* R4 with the real control thread on a private directory */
     snprintf(g_dir, sizeof g_dir, "%s", argv[1]);

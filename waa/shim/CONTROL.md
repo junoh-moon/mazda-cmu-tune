@@ -12,6 +12,30 @@ takes about 10–20 ms and precedes the first phone dial by seconds. This is the
 jciAAPA's own synchronous requests on that worker during a stop. **v3.3 (review round 5):** an activation
 that follows a stop the BLM's service loop already saw comes up `retired`.
 
+**Changes in v3.6 (stream mode)** — three new fields, nothing else changes:
+1. Hook H12 `aap_create_session`. jciAAPA (RaceAap::Init) hands aap_service one of two constant attribute files
+   once per jciAAPA lifetime; aap_service parses it once, so a mode applies to a whole **CMU start** (every
+   session of it, cable and dongle included) and a change of `stream-mode` takes effect at the **next** start.
+   The shim hands on `/data_persist/mx5-aa-dr/waa/<aap-ucp|aap-plain>.aac.xml` instead of
+   `/etc/aap_system_attributes_UCP.xml` / `/etc/aap_system_attributes.xml` only when: the caller is the pinned
+   BLM; `/data_persist/mx5-aa-dr/waa/stream-mode` is a regular file of this uid, not group/other-writable,
+   opened non-blocking (a FIFO there never blocks), whose first line is `aac`; the derived file passes the same
+   checks, is 256 B..64 KiB, and its header line `<!-- waa-derived mode=aac src-sha256=<live file> body-sha256=<the
+   file without this line> -->` names that mode and both hashes match now. The derived file is the live file with
+   one change, the media stream type PCM_48KHZ_2 -> AAC_LC_48KHZ_2 (the receiver then advertises an AAC_LC media
+   sink next to the PCM one; video and everything else byte-identical). The installer makes it
+   (aa-dr/packaging/common.sh `waa_derive`) only while wireless is on. Anything else: the caller's own path.
+   The next definition (oem-aa-mod's own hook when preloaded after the shim, else libaap_interface) is called
+   exactly once per call with the chosen path and its result is returned; the first call's decision is kept
+   for the retries (0x104). If no next definition exists the BLM gets -1 (not retried; logged
+   `ev create-session-unresolved`).
+2. State fields `xml=<derived|stock|->`, `stream=<aac|stock|->` (the mode this start runs), `xml_why=<reason|->`
+   (`ok`, `mode-absent`, `mode-stock`, `mode-invalid`, `derived-absent`, `derived-unsafe`, `derived-corrupt`,
+   `derived-mode`, `source-changed`, `unknown-path`); `-` before H12 ran. One log row per start:
+   `create-session xml=<..> mode=<..> why=<..>`.
+3. The daemon (waa/daemon/stream.c) logs one `stream ...` row per wireless session and may lower `stream-mode`
+   to `stock` for the next start (the fallback table is in stream.c); it never creates the file.
+
 **Changes in v3.5 (adversarial review round 3)** — one new field, nothing else changes:
 1. `btstart=<0|1>`: 1 once jciAAPA emitted its `StartBtConnection` signal (Bluetooth::StartBTConnection,
    which always sends it) while the receiver session belongs to the current wireless attempt (same rule as
@@ -143,7 +167,7 @@ a failed write is retried every 100 ms until it succeeds.
 gen=<id> seq=<n> ready=<0|1> why=<reason|-> state=<s> teardown=<0|1> cleanup=<confirmed|unconfirmed>
 pin=<pending|ok|failed> retired=<0|1> overflow=<0|1> wired_busy=<0|1> serial=<s|-> ended=<n>
 last_end=<reason> last_detail=<hex> cmd_seq=<n> last_cmd=<reply> drain=<ok|stalled>
-aap_session=<0|1> activated=<0|1> pairreq=<0|1> btstart=<0|1>
+aap_session=<0|1> activated=<0|1> pairreq=<0|1> btstart=<0|1> xml=<s> stream=<s> xml_why=<s>
 ```
 
 - `gen` identifies this jciAAPA process instance (boot id prefix, pid, start time). A different `gen`

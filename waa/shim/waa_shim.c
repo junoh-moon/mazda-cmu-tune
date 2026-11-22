@@ -26,6 +26,8 @@
  *                                        Bluetooth pairing request reached jciAAPA (`pairreq`)
  *   H11 JCIDBUS_signal_create            the BLM's NotifyBTConnectionComplete signal: jciAAPA
  *                                        activated the session (`activated`)
+ *   H12 aap_create_session               stream mode: the installer's derived attribute XML (AAC-LC
+ *                                        media advertised) instead of the stock path, when safe
  *
  * Ownership: one mutex (g_mx) protects the ownership record (attempt state and token, receiver
  * session owner, teardown, held-event ring, identity, readiness inputs). Critical sections only
@@ -123,12 +125,13 @@ enum { EV_FAKE_ATTACH = 1, EV_FAKE_DETACH, EV_START_WIFI, EV_DEVCONN_WIFI, EV_CD
        EV_SETTINGS_FAKE, EV_HOLD, EV_REPLAY, EV_STATUS, EV_REGISTERED, EV_CDRP_REGISTERED,
        EV_OBSERVER, EV_CANCEL_HELD, EV_OVERFLOW, EV_WIRED_START, EV_CONFIRM_SWALLOW, EV_RETIRED,
        EV_DROP_STALE, EV_START_ERROR, EV_DIRECT, EV_START_RESULT, EV_PAIRREQ, EV_ACTIVATED, EV_REQUEST,
-       EV_START_ENDED, EV_BT_SIGNAL };
+       EV_START_ENDED, EV_BT_SIGNAL, EV_CREATE_UNRESOLVED };
 static const char *const ev_name[] = {"", "fake-attach", "fake-detach", "start-transport-2",
     "devconn-transport-2", "cdrp-set-swallowed", "settings-answered", "hold", "replay", "status",
     "devmgr-registered", "cdrp-registered", "observer-installed", "held-cancelled", "hold-overflow",
     "wired-start", "cdrp-confirm-swallowed", "retired", "held-stale-dropped", "start-error", "direct",
-    "start-result", "pairing-request", "activated", "receiver-request", "attempt-start-error", "bt-signal"};
+    "start-result", "pairing-request", "activated", "receiver-request", "attempt-start-error", "bt-signal",
+    "create-session-unresolved"};
 /* t: the event's own monotonic ms (low 32 bits), taken when it happened, not when it is logged */
 struct ev { volatile uint32_t seq; uint32_t t, code, a, b; };
 static struct ev g_ring[64];
@@ -145,15 +148,15 @@ static void push(uint32_t code, uint32_t a, uint32_t b)
 
 /* ---- real functions --------------------------------------------------------------------- */
 enum { R_REGISTER, R_SETTINGS, R_START, R_DEVCONN, R_CDRP_SET, R_CDRP_CONFIRM, R_CDRP_ENABLE,
-       R_RM_UNSUB, R_UPDATE, R_SIGNAL, R_COUNT };
+       R_RM_UNSUB, R_UPDATE, R_SIGNAL, R_CREATE, R_COUNT };
 static void *volatile g_real[R_COUNT];
 static const char *const r_lib[R_COUNT] = {"libdevmgr_interface.so", "libdevmgr_interface.so",
     "libaap_interface.so", "libaap_interface.so", "libjcicdrp_client.so", "libjcicdrp_client.so",
-    "libjcicdrp_client.so", "libjcirm_consumer.so", "libaap_interface.so", "libjcidbus.so"};
+    "libjcicdrp_client.so", "libjcirm_consumer.so", "libaap_interface.so", "libjcidbus.so", "libaap_interface.so"};
 static const char *const r_name[R_COUNT] = {"eDevMgrRegisterProcess", "eDevMgrGetDeviceSettings",
     "aap_start_session", "aap_device_connection_status", "CDRP_SetDeviceSettings",
     "CDRP_SetConfirmationDialogResult", "CDRP_ConnectedDeviceSignal_enable", "RM_CONS_UnsubscribeFromEvent",
-    "aap_update_info", "JCIDBUS_signal_create"};
+    "aap_update_info", "JCIDBUS_signal_create", "aap_create_session"};
 static void *real(int i) /* errno-preserving; resolved during activation */
 {
     void *p = g_real[i];
@@ -1209,6 +1212,122 @@ EXPORT int SM_SVC_HandlePing(void *ctx)
     return r;
 }
 
+/* ---- H12: aap_create_session (stream mode, CONTROL.md v3.6) -------------------------------
+ * RaceAap::Init (BLM 0x9c64c) hands one of two constant attribute XML paths to
+ * aap_create_session once per jciAAPA lifetime (retried on 0x104); aap_service parses that file
+ * once into the attributes of every session of this start. In a wireless start the shim hands
+ * on the installer's derived copy (AAC-LC media advertised, all else byte-identical) instead, only when all of
+ * this holds, else the caller's own path:
+ *   - the caller is the pinned BLM and the path is one of the two stock paths;
+ *   - $STREAM/stream-mode is a private regular file whose first line is aac (read once per start:
+ *     a change takes effect at the next CMU start);
+ *   - $STREAM/<aap-ucp|aap-plain>.<mode>.xml is a private regular file of 256 B..64 KiB whose
+ *     header (aa-dr/packaging/common.sh WAA_DERIVE_AWK) names that mode, the SHA-256 of the live stock file
+ *     and the SHA-256 of the file without the header line, and both match now.
+ * Chaining: RTLD_NEXT first (oem-aa-mod's libpatch-blmjciaapa.so exports the same symbol and is
+ * preloaded after the shim), else libaap_interface; exactly one call per call. The first call's
+ * decision is kept for the retries and logged once (`create-session ...`) by the control thread. */
+#define STREAM_DIR "/data_persist/mx5-aa-dr/waa"
+static char g_stream_dir[96] = STREAM_DIR;
+static struct { const char *stock, *name; } g_xml_map[] = {
+    {"/etc/aap_system_attributes_UCP.xml", "aap-ucp"}, {"/etc/aap_system_attributes.xml", "aap-plain"}};
+static char g_xml_derived[160];
+static struct { volatile int state; const char *use; char mode[8], why[24]; } g_cs; /* 1 decided, 2 logged */
+/* The file is ours (the jciAAPA uid, root on the car), regular and not writable by others. */
+static int open_private(const char *p, struct stat *st)
+{
+    int fd = open(p, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0) return errno == ENOENT ? -2 : -1;
+    if (fstat(fd, st) || !S_ISREG(st->st_mode) || st->st_uid != geteuid() || (st->st_mode & 022)) { close(fd); return -1; }
+    return fd;
+}
+static const char *create_choose(const char *xml, char mode[8], const char **why)
+{
+    char p[160], buf[300];
+    struct stat st;
+    snprintf(mode, 8, "stock");
+    int k = -1;
+    for (int i = 0; xml && i < 2; i++) if (!strcmp(xml, g_xml_map[i].stock)) k = i;
+    if (k < 0) { *why = "unknown-path"; return xml; }
+    snprintf(p, sizeof p, "%s/stream-mode", g_stream_dir);
+    int fd = open_private(p, &st);
+    if (fd == -2) { *why = "mode-absent"; return xml; }
+    ssize_t n = fd < 0 ? -1 : read(fd, buf, 64);
+    if (fd >= 0) close(fd);
+    if (n < 0 || st.st_size > 64) { *why = "mode-invalid"; return xml; }
+    buf[n] = 0;
+    buf[strcspn(buf, "\n")] = 0;
+    if (!strcmp(buf, "stock")) { *why = "mode-stock"; return xml; }
+    if (strcmp(buf, "aac")) { *why = "mode-invalid"; return xml; }
+    char want[8];
+    snprintf(want, sizeof want, "%s", buf);
+    snprintf(g_xml_derived, sizeof g_xml_derived, "%s/%s.%s.xml", g_stream_dir, g_xml_map[k].name, want);
+    fd = open_private(g_xml_derived, &st);
+    if (fd == -2) { *why = "derived-absent"; return xml; }
+    if (fd < 0 || st.st_size < 256 || st.st_size > 65536) {
+        if (fd >= 0) close(fd);
+        *why = "derived-unsafe";
+        return xml;
+    }
+    static char file[65536 + 1];
+    size_t have = 0;
+    while (have < (size_t)st.st_size && (n = read(fd, file + have, (size_t)st.st_size - have)) > 0) have += (size_t)n;
+    close(fd);
+    if (have != (size_t)st.st_size) { *why = "derived-corrupt"; return xml; }
+    file[have] = 0;
+    /* the header: the first line, or the second after the XML declaration */
+    char *h = file, *e;
+    if (!strncmp(h, "<?xml", 5) && (e = strchr(h, '\n'))) h = e + 1;
+    char hm[8], src[65], body[65], tail[8];
+    e = strchr(h, '\n');
+    if (!e || e - h > 250 ||
+        sscanf(h, "<!-- waa-derived mode=%7[a-z0-9] src-sha256=%64[0-9a-f] body-sha256=%64[0-9a-f] %3s", hm, src, body, tail) != 4 ||
+        strcmp(tail, "-->") || strlen(src) != 64 || strlen(body) != 64) { *why = "derived-corrupt"; return xml; }
+    size_t hl = (size_t)(e + 1 - h);
+    memmove(h, e + 1, have - (size_t)(e + 1 - file)); /* the body: the file without the header line */
+    char got[65];
+    waa_sha256_bytes(file, have - hl, got);
+    if (strcmp(got, body)) { *why = "derived-corrupt"; return xml; }
+    if (strcmp(hm, want)) { *why = "derived-mode"; return xml; }
+    if (!waa_sha256_file(xml, got) || strcmp(got, src)) { *why = "source-changed"; return xml; }
+    snprintf(mode, 8, "%s", want);
+    *why = "ok";
+    return g_xml_derived;
+}
+typedef int (*waa_create_fn)(const char *, const void *, const void *, void **);
+/* No next definition at all (neither a later preload nor libaap_interface, which the BLM links and
+ * activation resolved): the BLM gets an error that RaceAap::Init does not retry (it retries 0x104
+ * only), so the start goes on without Android Auto exactly as with a missing libaap_interface;
+ * logged as `ev create-session-unresolved`. No decision is taken. */
+static int create_unresolved(const char *xml)
+{
+    push(EV_CREATE_UNRESOLVED, xml ? (uint32_t)strlen(xml) : 0, 0);
+    wake();
+    return -1;
+}
+EXPORT int aap_create_session(const char *xml, const void *wifi, const void *cbs, void **session)
+{
+    int e = errno;
+    waa_create_fn next = (waa_create_fn)dlsym(RTLD_NEXT, "aap_create_session");
+    errno = e;
+    if (!next) next = (waa_create_fn)real(R_CREATE);
+    if (!next) return create_unresolved(xml);
+    const char *use = xml;
+    if (g_cs.state) use = g_cs.use == g_xml_derived ? g_xml_derived : xml; /* a retry: the first decision */
+    else if (pinned() && from_blm(__builtin_return_address(0))) {
+        const char *why = "";
+        e = errno;
+        use = create_choose(xml, g_cs.mode, &why);
+        errno = e;
+        snprintf(g_cs.why, sizeof g_cs.why, "%s", why);
+        g_cs.use = use;
+        __sync_synchronize();
+        g_cs.state = 1;
+        wake();
+    }
+    return next(use, wifi, cbs, session);
+}
+
 /* ======================================================================================= */
 /* Control thread (all file I/O, hashing, IPC, replay)                                      */
 /* ======================================================================================= */
@@ -1267,23 +1386,26 @@ static const char *why_not_ready_locked(void)
 }
 static int write_state_from(const char *tmpname) /* each writer thread has its own temp name */
 {
-    char tmp[128], path[128], b[720];
+    char tmp[128], path[128], b[800];
     snprintf(tmp, sizeof tmp, "%s/%s", g_dir, tmpname);
     snprintf(path, sizeof path, "%s/state", g_dir);
     LOCK(); /* one coherent snapshot; formatting happens outside the lock */
     const char *why = why_not_ready_locked();
     __typeof__(O) o = O;
     UNLOCK();
+    int cs = g_cs.state != 0; /* H12's decision is published before its state (barrier in H12) */
+    __sync_synchronize();
     int er = o.end_reason;
     int n = snprintf(b, sizeof b,
         "gen=%s seq=%u ready=%d why=%s state=%s teardown=%d cleanup=%s pin=%s retired=%d overflow=%d "
         "wired_busy=%d serial=%s ended=%u last_end=%s last_detail=%#x cmd_seq=%u last_cmd=%s drain=%s "
-        "aap_session=%d activated=%d pairreq=%d btstart=%d\n",
+        "aap_session=%d activated=%d pairreq=%d btstart=%d xml=%s stream=%s xml_why=%s\n",
         g_gen, o.seq, !why, why ? why : "-", state_name[o.state], o.teardown,
         o.unconfirmed ? "unconfirmed" : "confirmed", pin_name[g_pin], o.retired, o.overflow,
         o.owner == OWN_WIRED, o.serial[0] ? o.serial : "-", o.ended,
         er >= 0 && er < END_COUNT ? end_name[er] : "?", o.end_detail, g_cmd_seq, g_last_cmd,
-        g_drain_stalled ? "stalled" : "ok", o.aap_session, o.activated, o.pairreq, o.btstart);
+        g_drain_stalled ? "stalled" : "ok", o.aap_session, o.activated, o.pairreq, o.btstart,
+        !cs ? "-" : g_cs.use == g_xml_derived ? "derived" : "stock", cs ? g_cs.mode : "-", cs ? g_cs.why : "-");
     unlink(tmp);
     int fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
     if (fd < 0) return -1;
@@ -1604,6 +1726,15 @@ static void tick_locked(long long now)
     }
 }
 
+/* H12's decision, one row, from the control thread (the hook may run before it exists) */
+static void log_create_session(void)
+{
+    if (g_cs.state != 1) return;
+    __sync_synchronize();
+    g_cs.state = 2;
+    lg("create-session xml=%s mode=%s why=%s\n", g_cs.use == g_xml_derived ? "derived" : "stock", g_cs.mode, g_cs.why);
+    LOCK(); O.seq++; UNLOCK(); /* publish xml/stream */
+}
 static void *control_thread(void *arg)
 {
     int fd = (int)(intptr_t)arg;
@@ -1615,6 +1746,7 @@ static void *control_thread(void *arg)
     for (;;) {
         /* work first, then sleep: every hook-side change writes a wake byte after it is visible */
         drain_ring();
+        log_create_session();
         LOCK();
         int s = O.state;
         tick_locked(mono_ms());

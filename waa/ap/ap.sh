@@ -737,20 +737,26 @@ report_exit() {
         log "$1 exited status=$status_code"
     fi
 }
-# The try mark stands for "the CMU did not survive a tuned start". A worker
-# that made it and then ends in order on a stop request (TURN OFF, SAVE LOGS,
-# an INSTALL pressed while the radio starts), before any fallback and with a
-# clean release, proves the opposite: the mark goes. An inherited mark, a
-# fault exit, a failed release or a tuned try that already failed keep it.
+# The try mark stands for "the CMU did not survive a tuned start". This trap
+# running at all proves the opposite for the worker that made it: the mark goes
+# whatever the exit status (a stop request, a DHCP or readiness fault, a failed
+# release), as long as the tuned file is still in force. Kept: an inherited mark,
+# and a tuned try that already failed and fell back to plain (profile=plain; the
+# refusal record, or the mark as its stand-in when that record could not be
+# written). A tuned file that keeps hostapd from ENABLED or makes it exit is
+# that fallback (start_ap's $fell), never this clear; a readiness failure with
+# hostapd ENABLED is the address, DHCP, channel, firewall or BLM, which the
+# tuned lines (DTIM, rates, TXOP) do not touch. A SIGKILL or an ignition-off
+# runs no trap: see the count at the choice below.
 made_try=no
 finish() { rc=$?; trap - EXIT
     stop_seen=no; [ ! -f "$s/stop" ] || stop_seen=yes
     report_exit hostapd "${host_pid:-}"
     report_exit dhcp "${dhcp_pid:-}"
     cleanup "$rc" || { error 'cleanup incomplete, retry down'; rc=1; }
-    if [ "$rc/$stop_seen/$made_try/${profile:-}" = 0/yes/yes/tuned ] && [ -e "$tried" ] &&
-        rm -f "$tried" 2>/dev/null; then
-        log 'hostapd_config try=cleared reason=stopped'
+    if [ "$made_try/${profile:-}" = yes/tuned ] && [ -e "$tried" ] && rm -f "$tried" 2>/dev/null; then
+        if [ "$rc/$stop_seen" = 0/yes ]; then log 'hostapd_config try=cleared reason=stopped'
+        else log "hostapd_config try=cleared reason=exit rc=$rc"; fi
     fi
     exit "$rc"; }
 trap finish EXIT
@@ -764,12 +770,23 @@ refused=${WAA_STATE:-/data_persist/waa}/ap-tuned-refused
 # mark goes to flash before a tuned start and is removed once the AP is ready: a start that finds it
 # left behind uses the plain file, the configuration the car has run.
 tried=${WAA_STATE:-/data_persist/waa}/ap-tuned-try
+# The mark holds the number of tuned starts in a row that did not finish ("1", "2";
+# empty or unreadable counts 1). A plain start that reaches ready after the first
+# writes "1 retry": the next start tries tuned once more (tuned-retry, writing
+# "2"), so one SIGKILL or ignition-off does not turn tuned off until INSTALL. At 2
+# it stays plain until INSTALL removes the mark: at most two such starts, no loop.
 # What the choice saw, for the start row (a SAVE LOGS shows why a start is plain).
-had_mark=0; had_refused=0
-[ ! -e "$tried" ] || [ -d "$tried" ] || had_mark=1
+had_mark=0; had_refused=0; unfinished=0; mark_word=; retry=no
+if [ -e "$tried" ] && [ ! -d "$tried" ]; then
+    had_mark=1
+    { read -r unfinished mark_word < "$tried"; } 2>/dev/null || :
+    case $unfinished in ''|*[!0-9]*) unfinished=1;; esac
+    [ "$mark_word" != retry ] || [ "$unfinished" -ge 2 ] || retry=yes
+fi
 [ ! -f "$refused" ] || had_refused=1
 if [ -f "$refused" ]; then profile=plain; reason=remembered
-elif [ -e "$tried" ] && [ ! -d "$tried" ]; then profile=plain; reason=tuned-unfinished
+elif [ "$retry" = yes ]; then profile=tuned; reason=tuned-retry
+elif [ "$had_mark" = 1 ]; then profile=plain; reason=tuned-unfinished
 else profile=tuned; reason=first-choice; fi
 write_configs "$profile" || die 'cannot write private AP configuration'
 unset key
@@ -803,7 +820,7 @@ diag=start_evidence
 mark_ms=-
 if [ "$profile" = tuned ]; then
     mark_from=$(uptime_ms) || mark_from=
-    echo 1 | dd of="$tried" conv=fsync 2>/dev/null; mark_rc=$?
+    echo "$((unfinished + 1))" | dd of="$tried" conv=fsync 2>/dev/null; mark_rc=$?
     [ ! -f "$tried" ] || made_try=yes
     mark_to=$(uptime_ms) || mark_to=
     [ -z "$mark_from" ] || [ -z "$mark_to" ] || mark_ms=$((mark_to - mark_from))
@@ -831,19 +848,30 @@ fi
     die "readiness failed: enabled=$enabled bssid=$bssid ip=$ip channel=$actual_chan freq=$freq dhcp=$dhcp (check firewall/NMS if all ready)"
 # Remembered only once the plain file has proved itself on this start.
 keep_try=no
-if [ "$profile/$reason" = plain/first-choice ]; then
+case $profile/$reason in plain/first-choice|plain/tuned-retry)
     if printf '%s\n' "$fell" | dd of="$refused" conv=fsync 2>/dev/null; then
         log 'hostapd_config remembered=plain'
     else
         # The try mark is then the only record of the refusal (adv13b finding 2):
-        # it stays, so the next start does not try the refused file again.
+        # it stays, at 2 (no retry), so no later start tries the refused file again.
         keep_try=yes
+        echo 2 | dd of="$tried" conv=fsync 2>/dev/null || :
         log 'hostapd_config remembered=no'
-    fi
-fi
+    fi;;
+esac
 # This start survived its tuned try (as tuned, or as its recorded plain fallback): the mark goes.
 # No flush: a removal lost in a power cut costs one plain start.
-if [ "$reason/$keep_try" = first-choice/no ]; then rm -f "$tried" 2>/dev/null || :; fi
+case $reason/$keep_try in first-choice/no|tuned-retry/no) rm -f "$tried" 2>/dev/null || :;; esac
+# A plain start after an unfinished tuned one reached ready: after the first, the next start
+# may try tuned once more; after the second, plain stays. No flush: a lost write costs one
+# more plain start (an empty mark counts 1 and never lifts the count).
+if [ "$reason" = tuned-unfinished ]; then
+    if [ "$unfinished" -lt 2 ] && { printf '%s retry\n' "$unfinished" > "$tried"; } 2>/dev/null; then
+        log "hostapd_config try=retry-next unfinished=$unfinished"
+    else
+        log "hostapd_config try=kept unfinished=$unfinished"
+    fi
+fi
 diag=
 # --- rto_min (fps-20261123 A2) ---------------------------------------------------------------
 # A lost CMU->phone segment (a video acknowledgement) waits for the retransmission timer, at least

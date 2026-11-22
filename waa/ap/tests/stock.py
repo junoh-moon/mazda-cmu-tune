@@ -251,4 +251,26 @@ with tempfile.TemporaryDirectory(prefix="waa-ash-") as tmp:
     # ... and the try mark this worker made goes again (an orderly stop).
     assert not (d / "state-stop/ap-tuned-try").exists() and "try=cleared reason=stopped" in r.stderr, r
     (d / "bin/dd").unlink()
+    # adv14 B-3 on the car's ash: a fault exit of the tuned try (DHCP fails) clears the mark this
+    # worker made (its EXIT trap ran: the CMU survived) ...
+    tried = d / "state-stop/ap-tuned-try"
+    (d / "fail-dhcp").touch()
+    r = up()
+    assert r.returncode == 1 and not tried.exists(), r
+    assert "waa-ap: hostapd_config try=cleared reason=exit rc=1\n" in r.stderr, r
+    (d / "fail-dhcp").unlink()
+    # ... and a mark a dead start left (its count read back, the arithmetic) gives one plain start,
+    # then tuned once more.
+    tried.write_text("1\n")
+    r = up()
+    assert r.returncode == 17 and "waa-ap: hostapd_config profile=plain reason=tuned-unfinished\n" in r.stderr, r
+    assert "waa-ap: hostapd_config try=retry-next unfinished=1\n" in r.stderr, r
+    assert tried.read_text() == "1 retry\n", r
+    r = up()
+    assert r.returncode == 17 and "waa-ap: hostapd_config profile=tuned reason=tuned-retry\n" in r.stderr, r
+    assert not tried.exists(), r
+    tried.write_text("2\n")
+    r = up()
+    assert r.returncode == 17 and "waa-ap: hostapd_config try=kept unfinished=2\n" in r.stderr, r
+    assert tried.read_text() == "2\n", r
 print("PASS stock ash up/status/down, private bus, owned rules, children, no-adapter refusals, the car's timeout, the car's ip route line and the bounded scan")

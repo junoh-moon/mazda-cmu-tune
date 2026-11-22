@@ -1042,7 +1042,7 @@ wreset; waa_stick; prepared; : > "$G/waa-on"
 printf 'mx5dr-waa-v1\nboot_id=%s\nrequested=yes\ncommitted=yes\nreason=ok\ntrial=/tmp/mx5dr-trial-abc123/sm.conf\n' "$BOOT" > "$G/waa-last"
 echo 'THIS=yes:ok' > "$F/gs"
 touch_run 1 0
-check 'this start, early: starting, BACK | REFRESH | TURN OFF' 'screen 2 | grep -q "Wireless Android Auto is on and starting. Wait 2 minutes, then press REFRESH." && grep -q "^--3-button-dialog|BACK|REFRESH|TURN OFF|0$" "$F/dpress"'
+check 'this start, early: starting, BACK | REFRESH | TURN OFF' 'screen 2 | grep -q "Wireless Android Auto is on and starting. Press REFRESH to see the newest state." && grep -q "^--3-button-dialog|BACK|REFRESH|TURN OFF|0$" "$F/dpress"'
 echo "400.00 1.00" > "$F/proc/uptime"; touch_run 1 0
 check 'this start, after the wait without dated failure: cannot tell if it started' 'screen 2 | grep -q "Can.t tell if wireless Android Auto started."'
 printf 'boot=%s launching\nfailed=storage_open errno=21\n' "$BOOT" > "$G/waa-startup"; touch_run 1 0
@@ -1058,7 +1058,7 @@ echo BdsMainThread > "$F/proc/4242/comm"; ln -sfn /jci/bds/bds "$F/proc/4242/exe
 echo "$BOOT 0 0 4242 77 boot 0 0" > "$WD/state"
 # car, v1.6.0: the daemon ran but the car's Wi-Fi never came up, and the screen said "on"
 hold_lock; touch_run 1 0; drop_lock
-check 'this start running, Wi-Fi not up yet, first try open: starting' 'screen 2 | grep -q "Wireless Android Auto is on and starting. Wait 2 minutes, then press REFRESH." && wlog "daemon=$BOOT 4242 offering failures=0 why=boot radio=0 ap=no .* -> this starting on"'
+check 'this start running, Wi-Fi not up yet, first try open: starting' 'screen 2 | grep -q "Wireless Android Auto is on and starting. Press REFRESH to see the newest state." && wlog "daemon=$BOOT 4242 offering failures=0 why=boot radio=0 ap=no .* -> this starting on"'
 echo "300.00 1.00" > "$F/proc/uptime"; hold_lock; touch_run 1 0; drop_lock
 check 'this start running, Wi-Fi still not up at 300 s: not ready (no verdict), BACK | REFRESH | TURN OFF' 'screen 2 | grep -q "^--3-button-dialog|Wireless Android Auto is on, but its Wi-Fi is not ready. Press REFRESH to check again. BACK, SAVE LOGS keeps the details. " && grep -q "^--3-button-dialog|BACK|REFRESH|TURN OFF|0$" "$F/dpress"'
 echo "100.00 1.00" > "$F/proc/uptime"; echo "$BOOT 1 0 4242 77 ap-stock-owner 0 1" > "$WD/state"

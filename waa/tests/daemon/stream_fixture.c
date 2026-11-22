@@ -41,6 +41,14 @@ static void r9(struct stream_in *in) { in->starts = 1; in->wrapped = 200; in->st
 static void r21(struct stream_in *in) { in->starts = 2; in->wrapped = 500; in->start_ms = 94000; in->unit_ms = 0; }
 /* the stream arrives as ADTS frames (passed unchanged) and never plays */
 static void r22(struct stream_in *in) { in->starts = 1; in->adts = 200; in->start_ms = 94000; in->unit_ms = 94100; }
+/* PCM pushed before an offer that never reached TCP acceptance (a wired session): not this session's */
+static void r24(struct stream_in *in) { in->accepted = 0; in->connected = 0; in->pcm_media_players = 1; in->pcm_media_pushes = 300; }
+/* an AAC Start without audio beside the phone's PCM media: the phone used PCM */
+static void r25(struct stream_in *in) { in->starts = 1; in->start_ms = 1000; in->pcm_media_players = 1; in->pcm_media_pushes = 300; }
+/* AAC frames beside a few PCM pushes: the phone used AAC */
+static void r26(struct stream_in *in) { r0(in); in->pcm_media_pushes = 3; }
+/* an error on the AAC bus in a session never accepted: no media fallback */
+static void r27(struct stream_in *in) { r3(in); in->accepted = 0; in->connected = 0; }
 /* audio arrived 4.9 s ago, the Start long before it: judged from the audio */
 static void r23(struct stream_in *in) { in->starts = 1; in->wrapped = 200; in->start_ms = 50000; in->unit_ms = 95100; }
 static void r10(struct stream_in *in) { in->accepted = 1; in->connected = 1; }
@@ -82,6 +90,10 @@ static void table(void)
         {"music, Stop, then a Start with no audio: the latest Start owes no PLAYING", r21, "aac", "-", "aac", 0},
         {"ADTS frames after the Start and no PLAYING 5 s later", r22, "stock", "aac-not-playing", "aac", 0},
         {"the first audio of the Start 4.9 s ago: not judged yet", r23, "aac", "-", "aac", 0},
+        {"PCM before an offer that was never accepted: no fallback", r24, "aac", "-", "pcm", 0},
+        {"an AAC Start without audio beside PCM media: phone-pcm", r25, "stock", "phone-pcm", "pcm", 0},
+        {"AAC frames beside a few PCM pushes: AAC was used", r26, "aac", "-", "aac", 0},
+        {"an AAC error in a session never accepted: no media fallback", r27, "aac", "-", "aac", 0},
         {"no AAC start at all (the owner played no music): nothing to judge", r10, "aac", "-", "none", 0},
         {"accepted, never CONNECTED: one miss", r11, "aac", "-", "none", 1},
         {"the second miss in a row: stock", r12, "stock", "derived-no-connect", "none", 2},
@@ -224,6 +236,19 @@ static void files(void)
     stream_session_end(1, 1);
     CHECK(has_row("media=aac aac_frames=50 aac_err=0 aac_starts=1 playing=1 next=aac"), "restart counts");
     arrivals(aac);
+    /* the counts are this offer's: PCM a wired session pushed before the offer starts is not charged to it */
+    put(mode, "aac\n");
+    put(aac, "aacfix=1 pid=10 resolved=1 aac_players=1 pcm_media_players=1 pcm_media_pushes=0 starts=0 wrapped=0\n");
+    stream_offer_start();
+    stream_session_end(1, 1);
+    put(aac, "aacfix=1 pid=10 resolved=1 aac_players=1 pcm_media_players=1 pcm_media_pushes=900 starts=0 wrapped=0\n");
+    stream_offer_start(); /* the wired PCM above came before this offer */
+    stream_session_end(1, 1);
+    CHECK(!strcmp(mode_text(), "aac\n") && last_row("next=aac why=- misses=0 aac_bytes=0 pcm_bytes=0 audio_ms=0 gap200=0 "
+          "gap1000=0 gap_max=0 gap_at=-"), "PCM from before the offer charged to it: %s", mode_text());
+    put(aac, "aacfix=1 pid=10 resolved=1 aac_players=1 pcm_media_players=1 pcm_media_pushes=1200 starts=0 wrapped=0\n");
+    stream_session_end(1, 1);
+    CHECK(!strcmp(mode_text(), "stock\nwhy=phone-pcm\n"), "PCM of the offer itself not judged: %s", mode_text());
     /* the latest Start's first audio (unit_ms) is what PLAYING is judged against, ADTS frames included */
     put(mode, "aac\n");
     put(aac, "aacfix=1 pid=9 resolved=1 aac_players=1 starts=1 configs=0 wrapped=0 adts=300 errors=0 push_fail=0 "

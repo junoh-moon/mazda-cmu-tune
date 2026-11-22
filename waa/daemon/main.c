@@ -1163,6 +1163,7 @@ static void session_tick(int revents, int check_shim)
                 d.frame_left = 0;
                 if (d.held)
                     note("offer_after_hold_ms=%lld", (long long)(written - d.held));
+                stream_offer_start(); /* stream.c: this session's counts start here */
                 d.phase = OFFERED;
                 int fd = open(d.session, O_WRONLY | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600);
                 if (fd >= 0)

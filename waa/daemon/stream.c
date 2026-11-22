@@ -13,7 +13,10 @@
  *     misses in a row without a CONNECTED derived session in between -> stock, why=derived-no-connect.
  *     A CONNECTED derived session clears the count.
  *   - The phone sent its media as PCM in an aac start (the PCM media sink the receiver keeps cannot play
- *     there: the stock player activates the AAC player only) -> stock, why=phone-pcm.
+ *     there: the stock player activates the AAC player only): PCM media pushes and no AAC frames
+ *     -> stock, why=phone-pcm.
+ * The media rules use only the counts since this offer started (stream_offer_start) and only for a session
+ * the phone reached (TCP accepted).
  * Row: stream mode=<aac|stock|-> xml=<derived|stock|-> media=<aac|pcm|none> aac_frames=<n> aac_err=<n>
  *      aac_starts=<n> playing=<0|1> next=<aac|stock|-> why=<reason|-> misses=<n>
  *      aac_bytes=<n> pcm_bytes=<n> audio_ms=<n> gap200=<n> gap1000=<n> gap_max=<ms> gap_at=<ms|->
@@ -66,10 +69,16 @@ void stream_decide(const struct stream_in *in, struct stream_out *out)
     snprintf(out->next, sizeof out->next, "%s", in->file_mode);
     out->why = "-";
     out->misses = in->misses;
-    out->media = in->starts > 0 || in->wrapped > 0 ? "aac" : in->pcm_media_players > 0 ? "pcm" : "none";
+    /* what the phone sent: AAC frames (wrapped or ADTS), else PCM media pushes; an AAC Start or a PCM
+     * player without audio only names the sink it opened */
+    long long frames = in->wrapped + in->adts;
+    out->media = frames > 0 ? "aac" : in->pcm_media_pushes > 0 ? "pcm" : in->starts > 0 ? "aac"
+               : in->pcm_media_players > 0 ? "pcm" : "none";
     int derived = !strcmp(in->xml, "derived") && !strcmp(in->mode, "aac");
     if (!derived || strcmp(in->file_mode, "aac")) return; /* stock starts and a lowered file: nothing */
-    const char *bad = in->errors ? "aac-error" : in->push_fail ? "aac-push-fail" : in->oversize ? "aac-oversize"
+    /* media evidence counts only for a session the phone reached (TCP accepted): the counts start at the
+     * offer (stream_offer_start), before the phone can send */
+    const char *bad = !in->accepted ? 0 : in->errors ? "aac-error" : in->push_fail ? "aac-push-fail" : in->oversize ? "aac-oversize"
                     : in->bad_config ? "aac-bad-config" : in->no_config ? "aac-no-config"
                     /* PLAYING is owed only once audio of the latest Start arrived: a Start alone (a paused
                      * phone, also after earlier music of the session) plays nothing */
@@ -78,7 +87,7 @@ void stream_decide(const struct stream_in *in, struct stream_out *out)
                     /* the receiver keeps a PCM media sink beside the AAC one, but the stock player has one slot per
                      * stream id and the audio manager's activation reaches the AAC player only: media the phone
                      * sends as PCM in an aac start is never played */
-                    : in->pcm_media_pushes && !in->starts && !in->wrapped ? "phone-pcm" : 0;
+                    : in->pcm_media_pushes && !frames ? "phone-pcm" : 0;
     if (in->accepted && !in->connected) out->misses++;
     if (in->connected) out->misses = 0;
     if (bad) out->why = bad;
@@ -146,6 +155,15 @@ void stream_init(void)
     long long s, p, g, u;
     counters(base, &s, &p, &g, &base_gap_at, &u);
     base_start = s;
+}
+
+/* A wireless offer starts (before the phone can connect): the adapter's counts so far are not its session's
+ * (a wired session in the same start, an earlier offer) */
+void stream_offer_start(void)
+{
+    long long s, p, g, u;
+    counters(base, &s, &p, &g, &base_gap_at, &u);
+    if (s > base_start) base_start = s;
 }
 
 void stream_session_end(int accepted, int connected)

@@ -205,5 +205,9 @@ The running start never changes (the receiver parsed its file once). In an aac s
 oversize push, a missing/invalid codec configuration, or no PLAYING 5 s after the first audio (wrapped or ADTS) of the phone's latest AAC Start (a Start alone, as from a paused phone, owes none, also after earlier music in the session)
 writes `stock` with `why=aac-<what>`; two derived sessions in a row accepted but never CONNECTED write `stock`
 with `why=derived-no-connect` (a CONNECTED one clears the count). Media the phone sends as PCM in an `aac` start
-writes `stock` with `why=phone-pcm` (that sink cannot play there). Only a new INSTALL writes `aac` again; TURN OFF and
+writes `stock` with `why=phone-pcm` (PCM media pushes and no AAC frames, wrapped or ADTS: that sink cannot play
+there). The media rules count only what the adapter saw since this wireless offer started (`stream_offer_start`,
+before the phone can connect: a wired session's PCM in the same start is not charged), and only for a session the
+phone reached (TCP accepted). `media=` names AAC frames first, then PCM pushes, then a bare AAC Start or PCM player.
+Only a new INSTALL writes `aac` again; TURN OFF and
 TURN ON keep the file. The daemon never creates `stream-mode` (absent: stock). Gate: `make -C waa test-stream`.

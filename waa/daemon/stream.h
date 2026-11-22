@@ -19,5 +19,6 @@ struct stream_in {
 struct stream_out { const char *media, *why; char next[8]; unsigned misses; };
 void stream_decide(const struct stream_in *in, struct stream_out *out);
 void stream_init(void);
+void stream_offer_start(void);
 void stream_session_end(int accepted, int connected);
 #endif

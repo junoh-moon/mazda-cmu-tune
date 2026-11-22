@@ -114,8 +114,9 @@ START_KO.md                             사용 안내
 | MORE | (v1.1.0 리뷰 6라운드에서 변경: 설치할 것이 남아 있어도 기록을 저장할 수 있게) | `CLOSE` / `SAVE LOGS` / `TOOLS` |
 | TOOLS | REINSTALL은 확인 창(`CANCEL` / `REINSTALL`, AA DR 옵션이 기본값으로 돌아간다는 안내)을 거칩니다 | `BACK` / `REINSTALL` / `REMOVE` |
 | REMOVE 확인 | 기록을 USB에 저장하고 cmu-tune과 aa-dr의 파일을 차에서 모두 지우며, AA TOUCH와 DRIVE TOUCH는 남으며, 한 번 재시작하니 USB를 꽂아 두라는 안내 | `CANCEL` / `REMOVE` |
-| REMOVE 마무리 (재시작 뒤 자동) | `Removal finished.`와 부분별 한 줄(`nothing left on the car` / `is installed: files stay`). 지우지 못한 부분이 있으면 `files NOT deleted`와 `Try TOOLS, REMOVE again after a restart.` | `CLOSE` / `OK` |
+| REMOVE 마무리 (재시작 뒤 자동) | `Removal finished.`와 부분별 한 줄(`nothing left on the car` / `is installed: files stay`). 지우지 못한 부분이 있으면 `files NOT deleted`와 `Try TOOLS, REMOVE again after a restart.` USB에 기록을 쓸 수 없었으면 `kept, logs not saved`와 `It finishes when this USB is in again and can be written.`(USB의 표식이 남아 다음 진입에서 저절로 마침, 재시작 불필요) | `CLOSE` / `OK` |
 | SAVE LOGS 결과 | 저장 폴더, aa-dr이 이번 주행 동안 멈췄다는 안내 | `LATER` / `RESTART` |
+| 마지막 단계 미완료 (루트가 쓰기 가능으로 남음) | `One last step did not finish.` `Restart the CMU now to finish it?` (시동을 껐다 켜도 CMU는 재시작하지 않음) | `LATER` / `RESTART` |
 
 - INSTALL 전에 따로 확인 창을 두지 않습니다. 첫 화면 A가 할 일을 이미 보여 줍니다.
 - aa-dr 자체 메뉴(CHECK, 고급 스위치)로 가는 버튼은 두지 않습니다. 상태는 첫 화면이, 로그는 SAVE LOGS가 맡습니다.

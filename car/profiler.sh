@@ -15,12 +15,19 @@ CPU_AT=${CMUTUNE_CPU_AT:-60}          # per-core CPU read in between (also at st
 SNAP_AT=${CMUTUNE_SNAP_AT:-180}       # snapshot at this uptime
 HOLD=${CMUTUNE_CONFIRM_HOLD:-60}      # UI must stay up this long (same PIDs) to confirm phase 1
 CONFIRM_END=${CMUTUNE_CONFIRM_END:-300}   # keep watching for confirmation until this uptime
+# SAVE LOGS (touch.sh) asks for the snapshot now with this file: the waits below look for it every
+# 5 s (the poll below every second); the record then says snapshot_reason=save_logs, so the boot
+# can be left out of comparisons at SNAP_AT
+REQ=$ROOT/tmp/cmutune-snap-now
 [ -d "$LOGDIR" ] || exit 0
 # SAVE LOGS (car/menu) cannot run before this first stage: its mark is left from a cut-off run,
 # and so are temp and busy files of the boot-record gzip and pruning (see the end)
 rm -f "$LOGDIR/.saving" "$LOGDIR"/boot-*.gz.tmp.* "$LOGDIR"/boot-*.gz.busy.* "$LOGDIR"/boot.prune.busy.*
 
 up() { cut -d' ' -f1 "$ROOT/proc/uptime"; }
+# whole seconds since power-on into u_r, without a process (a read of a /proc file can fail with
+# the value read on the CMU: the value counts)
+upi_r() { u_r=; { read -r u_r u_y < "$ROOT/proc/uptime"; } 2>/dev/null; u_r=${u_r%%.*}; }
 upi() { up | cut -d. -f1; }
 
 bootid=$(cut -c1-8 "$ROOT/proc/sys/kernel/random/boot_id" 2>/dev/null)
@@ -150,6 +157,7 @@ snapped=0
 snapshot() {
     {
         echo "snapshot_uptime=$(up)"
+        [ ! -e "$REQ" ] || echo "snapshot_reason=save_logs"
         echo "loadavg=$(cat "$ROOT/proc/loadavg")"
         self_cpu before_snapshot
         cpu_stat snapshot
@@ -173,7 +181,7 @@ snapshot() {
         echo "--- smevents"; head -c 65536 "$ROOT/tmp/smevents.txt" 2>/dev/null
     } >> "$tmp" 2>/dev/null
     mv -f "$tmp" "$out" 2>/dev/null || cp "$tmp" "$out"
-    rm -f "$tmp"; tmp=$out; snapped=1
+    rm -f "$tmp" "$REQ"; tmp=$out; snapped=1
     sync
     self_cpu after_snapshot >> "$tmp"
 }
@@ -200,7 +208,7 @@ while armed_booted && [ "$polls" -le "$CONFIRM_END" ]; do   # count bounds it if
     [ "$u" -lt "$CONFIRM_END" ] || break
     listing=$(ps 2>/dev/null)
     [ "$cpu_mid" = 1 ] || [ "$u" -lt "$CPU_AT" ] || { cpu_stat mid >> "$tmp"; cpu_mid=1; }
-    [ "$snapped" = 1 ] || [ "$u" -lt "$SNAP_AT" ] || snapshot
+    [ "$snapped" = 1 ] || { [ "$u" -lt "$SNAP_AT" ] && [ ! -e "$REQ" ]; } || snapshot
     if armed_booted; then
         pm=$(pid_of L_jciMMUI); po=$(pid_of /jci/opera/opera)
         if [ -z "$pm" ] || [ -z "$po" ]; then
@@ -218,9 +226,11 @@ while armed_booted && [ "$polls" -le "$CONFIRM_END" ]; do   # count bounds it if
 done
 ! armed_booted || echo "unconfirmed $(up)" >> "$tmp"
 
-sleep_until() { w=$(($1 - $(upi))); [ "$w" -le 0 ] || sleep "$w"; }
-[ "$cpu_mid" = 1 ] || [ "$snapped" = 1 ] || { sleep_until "$CPU_AT"; cpu_stat mid >> "$tmp"; cpu_mid=1; }
-[ "$snapped" = 1 ] || { sleep_until "$SNAP_AT"; while [ "$(upi)" -lt "$SNAP_AT" ]; do sleep 5; done; snapshot; }
+# sleeps in 5 s steps (one sleep process each, no polling of anything else) until uptime $1 or a
+# SAVE LOGS request
+wait_until() { upi_r; while [ "${u_r:-0}" -lt "$1" ] && [ ! -e "$REQ" ]; do sleep 5; upi_r; done; }
+[ "$cpu_mid" = 1 ] || [ "$snapped" = 1 ] || { wait_until "$CPU_AT"; cpu_stat mid >> "$tmp"; cpu_mid=1; }
+[ "$snapped" = 1 ] || { wait_until "$SNAP_AT"; snapshot; }
 # Earlier boot files are gzipped (this boot's stays plain: lines may still be added) with the
 # meters daemon's steps: a temp file, tested, read back and compared, synced, renamed, synced;
 # only then the plain file goes, so a power cut never loses one. Then the oldest go while all

@@ -47,24 +47,33 @@ NO_DIALOG=0; [ ! -f "$USB/CMUTUNE-RESTORE" ] || NO_DIALOG=1
 no_screen() { [ "$NO_DIALOG" = 1 ] || return 1; log_line "screen not shown: $1"; answer=0; }
 dismiss() { [ "$NO_DIALOG" = 1 ] || killall -q "${DIALOG##*/}" 2>/dev/null || :; }
 show_progress() {
-    ! no_screen "$1" || return 0
+    ST_KEEP=no; ! no_screen "$1" || return 0
     dismiss
     "$DIALOG" --info --title="$TITLE" --text="$1" --no-cancel >/dev/null 2>&1 &
 }
 ask_two() {   # left returns 0 (safe), right returns 1
-    ! no_screen "$1" || return 0
+    ST_KEEP=no; ! no_screen "$1" || return 0
     dismiss; answer=0; shown=$(uptime_s)
     "$DIALOG" --confirm --title="$TITLE" --text="$1" --ok-label="$2" --cancel-label="$3" >/dev/null 2>&1 || answer=$?
+    screen_row "$1" "$2" "$3"
     screen_ok
     return "$answer"
 }
 ask_three() { # 0 / 1 / 2 left to right; only navigates or leads to a two-button confirm
-    ! no_screen "$1" || return 0
+    ST_KEEP=no; ! no_screen "$1" || return 0
     dismiss; answer=0; shown=$(uptime_s)
     "$DIALOG" --3-button-dialog --title="$TITLE" --text="$1" --ok-label="$2" --cancel-label="$3" \
         --button3-label="$4" >/dev/null 2>&1 || answer=$?
+    screen_row "$1" "$2" "$3" "$4"
     screen_ok
     return "$answer"
+}
+# One touch-log row per dialog (the presses were inferred from times before): its first text line,
+# the uptime it was shown and answered, the button pressed (none(<code>) without a usable answer).
+screen_row() {
+    sr_l=${1%%\\n*}; sr_b="none($answer)"
+    case "$answer" in 0) sr_b=$2;; 1) sr_b=${3:-$sr_b};; 2) sr_b=${4:-$sr_b};; esac
+    log_line "screen: $sr_l | shown=$shown answered=$(uptime_s) button=$sr_b"
 }
 note() { ask_two "$1" CLOSE OK || :; }   # either button just closes
 
@@ -84,10 +93,14 @@ screen_ok() {
     run_menu 7 || :
 }
 
-run_menu() {  # feed cmu-tune menu lines; a trailing 0 exits the menu
-    menu_rc=0
-    printf '%s\n' "$@" 0 | sh "$HERE/menu" > "$OUT" 2>&1 || menu_rc=$?
-    log_block "menu $* exit=$menu_rc" "$OUT"
+run_menu() {  # no argument: the menu's status page; else those menu choices, without status pages
+    menu_rc=0; t0=$(uptime_s)
+    if [ "$#" = 0 ]; then   # the status page only
+        printf '0\n' | sh "$HERE/menu" > "$OUT" 2>&1 || menu_rc=$?
+    else   # the choices only, no status pages; a choice can change what the status page says
+        ST_KEEP=no; sh "$HERE/menu" "$@" < /dev/null > "$OUT" 2>&1 || menu_rc=$?
+    fi
+    log_block "menu $* exit=$menu_rc uptime=$t0-$(uptime_s)" "$OUT"
     # the root filesystem stayed writable: harmless when a restart follows (it comes back
     # read-only), reported at the end otherwise
     note_ro
@@ -132,10 +145,10 @@ usb_older() {
     ver_lt "$u" "$c"
 }
 run_trial() {
-    trial_rc=0
+    trial_rc=0; t0=$(uptime_s)
     printf '%s\n' "$@" | sh "$USB/trial" > "$OUT" 2>&1 || trial_rc=$?
     note_ro
-    log_block "mx5dr trial $* exit=$trial_rc" "$OUT"
+    log_block "mx5dr trial $* exit=$trial_rc uptime=$t0-$(uptime_s)" "$OUT"
     return "$trial_rc"
 }
 # sh rebaseline.sh [--check]: reg_rc and reg_res (its last stdout line without "result=")
@@ -210,10 +223,21 @@ ensure_registered() {
 # md5 of the two files mazda-aa-dr pins; compared before and after every phase 1 action.
 sm_sum() { cat "$ROOT/jci/sm/sm.conf" "$ROOT/jci/sm/sm_WCP.conf" 2>/dev/null | md5sum | cut -d' ' -f1; }
 
-state() { run_menu >/dev/null 2>&1; awk -v k="$1" 'index($0, k)==1 {sub(/^[^:]*: */, ""); print; exit}' "$OUT"; }
+# One line of the menu's status page. Each call reads the car again (a status run of the menu, 2-7 s
+# each at boot on the car: touch log of upload cmu-20261122-slhx), except while ST_KEEP=yes: then
+# the last reading ($OUT.st) is used. It is kept only from main_menu's one reading up to the first
+# screen, and from the plan of an INSTALL press to its start snapshot; any screen (dialog or
+# progress window) and any menu choice end it.
+ST_KEEP=no
+state() {
+    if [ "$ST_KEEP" != yes ] || [ ! -f "$OUT.st" ]; then st_o=$OUT; OUT=$OUT.st; run_menu >/dev/null 2>&1; OUT=$st_o; fi
+    awk -v k="$1" 'index($0, k)==1 {sub(/^[^:]*: */, ""); print; exit}' "$OUT.st"
+}
 field() { echo "$1" | awk '{print $1}'; }
 
-uptime_s() { cut -d' ' -f1 "$ROOT/proc/uptime" | cut -d. -f1; }
+# whole seconds since power-on, without a process (read of a /proc file can fail with the value
+# read on the CMU: the value counts, the status does not)
+uptime_s() { u_s=; { read -r u_s u_x < "$ROOT/proc/uptime"; } 2>/dev/null; u_s=${u_s%%.*}; echo "${u_s:-0}"; }
 
 do_restart() {
     ensure_registered
@@ -234,7 +258,12 @@ ro_report() {
     [ "$ROOT_RW_AT_START" = yes ] || ! root_is_rw || RO_FAILED=1
     [ "$RO_FAILED" = 1 ] || return 0
     log_line 'readonly: root stays writable until the next restart'
-    note 'One last step did not finish.\nTurn the car off and on again.\n\nLogs: cmutune-touch-log.txt'
+    # only a restart of the CMU finishes it (an engine off and on does not restart the CMU: the
+    # car's own records): RESTART is offered here (owner rule 2026-11-22)
+    answer=0
+    ask_two 'One last step did not finish.\nRestart the CMU now to finish it?\n\nLogs: cmutune-touch-log.txt' LATER RESTART || answer=$?
+    [ "$answer" = 1 ] && do_restart
+    return 0
 }
 
 # Back to the original files (phase 1 off, mazda-aa-dr following them, profiler off, rollback
@@ -251,18 +280,31 @@ to_original() {
     reg=0
     if [ "${1:-}" = noalign ]; then :
     elif [ "$(sm_sum)" != "$before" ] || [ "${1:-}" = always ]; then mx5dr_align || reg=2; fi
-    archive_rollbacks
+    archive_rollbacks || :   # not saved: they stay, and the notice after the restart says so
     if ! run_menu 2 || [ "$(field "$(state 'profiler  :')")" != off ]; then
         log_line 'original: profiler not turned off'; return 1
     fi
     return "$reg"
 }
 
-# Rollback records are exported to the USB, then moved aside so the notice shows once.
+# Rollback records are exported to the USB, then moved aside so the notice shows once: only when
+# the save this made holds the same bytes of each (menu 5 checks every copy too). Otherwise they
+# stay where they are: the notice comes again and tries again, and SAVE LOGS takes them. 1 = not
+# saved (a full USB, Codex survey 2026-11-22 item 3).
 archive_rollbacks() {
     ls "$BASE"/logs/rollback-*.txt >/dev/null 2>&1 || return 0
-    run_menu 5 || :
-    mkdir -p "$BASE/logs/seen" 2>/dev/null && mv "$BASE"/logs/rollback-*.txt "$BASE/logs/seen/" 2>/dev/null
+    ar_before=$(ls -d "$USB"/cmutune-logs/save-* 2>/dev/null)
+    if run_menu 5 && grep -q 'Copied [0-9]* logs to USB' "$OUT" &&
+       ar_new=$(ls -d "$USB"/cmutune-logs/save-* 2>/dev/null | not_in "$ar_before") &&
+       [ -n "$ar_new" ] && [ "$(echo "$ar_new" | wc -l)" = 1 ]; then
+        ar_ok=yes; for r in "$BASE"/logs/rollback-*.txt; do cmp -s "$r" "$ar_new/${r##*/}" || ar_ok=no; done
+        if [ "$ar_ok" = yes ]; then
+            mkdir -p "$BASE/logs/seen" 2>/dev/null && mv "$BASE"/logs/rollback-*.txt "$BASE/logs/seen/" 2>/dev/null
+            return 0
+        fi
+    fi
+    log_line 'rollback: records not saved to the USB; they stay on the car'
+    return 1
 }
 
 # ---------------------------------------------------------------- unified INSTALL (v1.1.0)
@@ -549,12 +591,13 @@ aa_ok() { note_ro; menu_said "$1"; }   # the AA TOUCH script's last run ($OUT) f
 do_all() {   # $1 = reinstall (TOOLS) or empty (INSTALL)
     ! waa_hold || return 0   # these steps can restart the CMU (TouchTune's own restart too)
     # the car may have changed while the screen was open (AA DR can stop itself at any time):
-    # plan again from the car as it is now, and refuse what the new plan refuses
-    plan "${1:-}"
+    # plan again from the car as it is now, and refuse what the new plan refuses; the start
+    # snapshot below uses the same reading of the menu's status page
+    ST_KEEP=no; plan "${1:-}"; ST_KEEP=yes
     if [ -n "$BLOCK" ]; then cannot "$BLOCK"; return 0; fi
     DONE_LIST=; STEP_N=0; CT_RAN=no; AT_RAN=no
     ct_was=$p1   # to_original below sets p1; this keeps what the car had when INSTALL was pressed
-    snap > "$OUT.snap0"; log_block 'install: start' "$OUT.snap0"   # what every failure is compared with
+    snap > "$OUT.snap0"; ST_KEEP=no; log_block 'install: start' "$OUT.snap0"   # what every failure is compared with
     # REINSTALL of an AA DR that is not running normally: its logs first, before anything changes
     case "$DR_DO" in update|repair) dr_save_first || { step_fail AA_DR logs_not_saved; return 0; };; esac
     STEPS=
@@ -706,15 +749,14 @@ finish_remove() {
             fr_ct=kept
             before=$(ls -d "$USB"/cmutune-logs/save-* 2>/dev/null)
             # its writers must have ended before the save (a record published during it would be
-            # deleted unsaved); logs/seen holds rollback records menu 5 does not copy
+            # deleted unsaved); menu 5 also copies the rollback records of logs/seen
             if ours_running; then log_line 'remove: CMU TUNE of this boot still runs; its files stay until a restart'
             elif fr_dir=$(logs_dir) && run_menu 5 && grep -q 'Copied [0-9]* logs to USB' "$OUT" &&
                 new=$(ls -d "$USB"/cmutune-logs/save-* 2>/dev/null | not_in "$before") &&
-                [ -n "$new" ] && [ "$(echo "$new" | wc -l)" = 1 ] && mv "$new" "$fr_dir/cmu-tune" &&
-                { [ ! -d "$BASE/logs/seen" ] || cp -r "$BASE/logs/seen" "$fr_dir/cmu-tune/seen"; } && sync; then
+                [ -n "$new" ] && [ "$(echo "$new" | wc -l)" = 1 ] && mv "$new" "$fr_dir/cmu-tune" && sync; then
                 run_menu 8 || :
                 ct_left || fr_ct=gone
-            else log_line 'remove: CMU TUNE logs not saved to the USB; its files stay'; fi
+            else fr_ct=unsaved; log_line 'remove: CMU TUNE logs not saved to the USB; its files stay'; fi
         fi
     fi
     if dr_left; then
@@ -733,7 +775,7 @@ finish_remove() {
                 # gone without that report is unconfirmed (the mark stays, trial 6 checks again)
                 if ! dr_left && { [ "$WAA_PURGE" = no ] || purge_finished "$pr_before"; }; then fr_dr=gone
                 elif ! dr_left; then fr_dr=unconfirmed; fi
-            else log_line 'remove: AA DR logs not saved to the USB; its files stay'; fi
+            else fr_dr=unsaved; log_line 'remove: AA DR logs not saved to the USB; its files stay'; fi
         fi
     fi
     sync
@@ -743,6 +785,7 @@ finish_remove() {
         case "${fr_p#*|}" in
             gone) fr_msg="$fr_msg${fr_p%|*}: nothing left on the car.\n";;
             kept) fr_msg="$fr_msg${fr_p%|*}: files NOT deleted.\n";;
+            unsaved) fr_msg="$fr_msg${fr_p%|*}: kept, logs not saved.\n";;
             installed) fr_msg="$fr_msg${fr_p%|*} is installed: files stay.\n";;
             unconfirmed) fr_msg="$fr_msg${fr_p%|*}: deleted; the final report\nis missing. Checked next time.\n";;
         esac
@@ -753,7 +796,14 @@ finish_remove() {
             { printf '%s\npurge=unconfirmed\n' "$(head -n 1 "$REMOVE_MARK" 2>/dev/null)" > "$REMOVE_MARK.new" &&
               mv -f "$REMOVE_MARK.new" "$REMOVE_MARK" && sync; } 2>/dev/null || :
             FR_KEEP_MARK=yes; return 0;;
-        *kept*) note "${fr_msg}Try TOOLS, REMOVE again after a\nrestart. Log: cmutune-touch-log.txt"; return 0;;
+        *kept*) note "${fr_msg}Try TOOLS, REMOVE again after a\nrestart. Log: cmutune-touch-log.txt"
+            case "$fr_ct:$fr_dr" in *unsaved*) FR_KEEP_MARK=yes;; esac; return 0;;
+        # the USB could not be written (full): no restart is needed. With REMOVE's mark on this USB
+        # the next entry with it finishes by itself (the mark stays, Codex survey 2026-11-22 item 7)
+        *unsaved*)
+            if [ -f "$REMOVE_MARK" ]; then FR_KEEP_MARK=yes; note "${fr_msg}It finishes when this USB is in\nagain and can be written.\nLog: cmutune-touch-log.txt"
+            else note "${fr_msg}TOOLS, REMOVE again finishes it\nonce the USB can be written.\nLog: cmutune-touch-log.txt"; fi
+            return 0;;
         *) note "Removal finished.\n$fr_msg";;
     esac
     rm -f "$REMOVE_MARK" 2>/dev/null   # nothing is left for a later boot to finish
@@ -782,8 +832,9 @@ finish_pending_remove() {
        { dr_left && ! mx5dr_installed && ! mx5dr_pending; }; then
         finish_remove; fp_rc=0
     else log_line 'remove: nothing left to delete (installed again, or already gone); mark dropped'; fi
-    # the wireless sibling still there, or deleted without a final report: the mark stays
-    if there "$ROOT/data_persist/waa" || [ "$FR_KEEP_MARK" = yes ]; then log_line 'remove: wireless removal not confirmed; mark kept'; return "$fp_rc"; fi
+    # the wireless sibling still there, deleted without a final report, or logs that could not be
+    # saved: the mark stays
+    if there "$ROOT/data_persist/waa" || [ "$FR_KEEP_MARK" = yes ]; then log_line 'remove: not finished; mark kept'; return "$fp_rc"; fi
     rm -f "$REMOVE_MARK" 2>/dev/null; sync
     return "$fp_rc"
 }
@@ -817,8 +868,8 @@ after_rollback() {
         do_fix
         return 0
     fi
-    archive_rollbacks
     msg='CMU TUNE removed itself (screen did\nnot start twice); logs on the USB.'
+    archive_rollbacks || msg='CMU TUNE removed itself (screen did\nnot start twice); logs stay on car.'
     if [ "$reg" = ok ]; then note "$msg"; else note "$msg\n$(reg_msg)"; fi
 }
 
@@ -870,12 +921,16 @@ do_save_all() {
         ask_two 'SAVE LOGS stops wireless Android\nAuto until the next start. AA DR\npauses until a restart.' CANCEL 'SAVE LOGS' || :
         [ "$answer" = 1 ] || return 0
     fi
-    n=0
-    while boot_log_pending && [ "$n" -lt 30 ] && [ "$(uptime_s)" -lt 400 ]; do
-        left=$((185 - $(uptime_s))); [ "$left" -ge 10 ] || left=10
-        show_progress "Saving logs...\n\nAbout $left s."
-        sleep 10; n=$((n + 1))
-    done
+    # this boot's profiler record is still to come (at 180 s after power-on): the profiler is asked
+    # for it now (it looks every 5 s; the record says snapshot_reason=save_logs). Bounded: a record
+    # that does not come is in the next save.
+    if boot_log_pending; then
+        printf '' > "$ROOT/tmp/cmutune-snap-now" 2>/dev/null   # (": >" failing would end this shell)
+        show_progress 'Saving logs...'
+        n=0; while boot_log_pending && [ "$n" -lt "${CMUTUNE_SNAP_WAIT:-30}" ]; do sleep 2; n=$((n + 1)); done
+        if boot_logged; then log_line "save: this boot's profiler record came after about $((n * 2)) s"
+        else log_line "save: this boot's profiler record did not come in $((n * 2)) s; it is in the next save"; fi
+    fi
     # an incomplete wireless save goes back to the first screen (WAA_HELD), where SAVE LOGS is one
     # press away again: the stick stays in
     dir=$(logs_dir) || { note 'Saving logs did not finish:\nthe USB is not writable.'; [ "$WAA_EV" = no ] || WAA_HELD=yes; return 0; }
@@ -918,7 +973,7 @@ do_save_all() {
 # MORE: CLOSE (leave, nothing changed), SAVE LOGS (from any state), TOOLS (below).
 do_more() {
     more_rounds=0
-    while [ "$more_rounds" -lt 5 ]; do   # BACK from TOOLS returns here; bounded in case dialogs fail
+    while [ "$more_rounds" -lt 40 ]; do   # BACK from TOOLS returns here; bounded in case dialogs fail
         more_rounds=$((more_rounds + 1))
         ask_three 'More' CLOSE 'SAVE LOGS' TOOLS || :
         case "$answer" in
@@ -995,6 +1050,7 @@ WAA_XML=/data_persist/mx5-aa-dr/waa/BdsConfiguration.xml
 WAA_DAEMON=/data_persist/mx5-aa-dr/waa/waa-daemon
 WAA_CTX=no      # this session showed a wireless screen: REMOVE and SAVE LOGS keep the car parked
 WAA_LATCH=no    # a request whose outcome is still unresolved: unsure, with TURN OFF until it is off
+W_ROW_LAST=     # the last daemon row logged: a reading logs only the rows after it
 waa_on_stick() { [ -d "$USB/waa" ] && [ -f "$USB/waa_arm.sh" ]; }
 there() { [ -e "$1" ] || [ -L "$1" ]; }
 # wireless is on (the owner's setting, guard/waa-on; waa-arm of an older guard) or this
@@ -1018,9 +1074,11 @@ waa_field() { printf '%s\n' "$W_STATUS" | awk -F= -v k="$1" '$1 == k {v = substr
 # a live process whose executable is the installed daemon (never by comm). The kernel's link
 # names the resolved file: on the CMU /data_persist -> /mnt/data_persist and /mnt -> /tmp/mnt, so
 # it reads /tmp/mnt/data_persist/...; a replaced file reads "... (deleted)" and never matches.
+# $1 = the pid of the daemon's record, looked at first (each other process costs one readlink).
 waa_daemon_alive() {
     w_exe=$(readlink -f "$ROOT$WAA_DAEMON" 2>/dev/null) || w_exe=$ROOT$WAA_DAEMON
     w_exe=${w_exe#"$ROOT"}
+    case "${1:-}" in ''|*[!0-9]*) ;; *) [ "$(readlink "$ROOT/proc/$1/exe" 2>/dev/null)" != "$w_exe" ] || return 0;; esac
     for p in "$ROOT"/proc/[0-9]*; do [ "$(readlink "$p/exe" 2>/dev/null)" != "$w_exe" ] || return 0; done
     return 1
 }
@@ -1110,7 +1168,12 @@ waa_read() {
     W_RADIO=${W_DAP##*radio=}
     # field 7 of the record (signal_seen; logged only, round 9 D)
     W_DIAL=$(head -n 1 "$WAA_DIR/state" 2>/dev/null | awk 'NF >= 8 {print ($7 ~ /^[01]$/ ? $7 : "?")}')
-    W_DAEMON=no; waa_daemon_alive && W_DAEMON=yes
+    # the installed daemon alive: only asked where it counts (the lifetime lock held); "-" = not asked
+    W_DAEMON=-
+    if [ "$W_LOCK" = held ]; then
+        w_pid=${W_DREC#* }; w_pid=${w_pid%% *}
+        W_DAEMON=no; ! waa_daemon_alive "$w_pid" || W_DAEMON=yes
+    fi
     # The story of this start's wireless for the stick, also when SAVE LOGS cannot run, and the
     # phone's state, in one pass over the daemon's two log segments (the older first; the active
     # one can start without a startup row after a rotation). Rows of THIS boot: after any startup
@@ -1129,7 +1192,7 @@ waa_read() {
     # once it was connected again (daemon rows of boot 1fd3515b, cmu-20261122-slhx).
     W_PHONE=waiting; : > "$OUT.rows"
     if [ "$W_DBOOT" = "$W_B1" ] && [ -n "$W_B1" ]; then
-        W_PHONE=$(cat "$WAA_DIR/daemon.log.1" "$WAA_DIR/daemon.log" 2>/dev/null | awk -v me="boot=$W_B1" -v out="$OUT.rows" '
+        W_PHONE=$(cat "$WAA_DIR/daemon.log.1" "$WAA_DIR/daemon.log" 2>/dev/null | W_ROW_LAST=$W_ROW_LAST awk -v me="boot=$W_B1" -v out="$OUT.rows" '
             function keep(c, w,   s) { q++; s = (cnt[c]++) % w; if ((c, s) in seq) delete txt[seq[c, s]]; seq[c, s] = q; txt[q] = $0 }
             $2 == "startup" {mine = ($3 == me); if (mine) seen = 1}
             !mine {next}
@@ -1143,13 +1206,17 @@ waa_read() {
             $2 == "startup" {keep("s", 2); next}
             $2 ~ /^(admission_wait|offers_|no_dial|finish|rfcomm|activation_|projection_activated|tcp_accepted|credential|memory_block|bds_config_missing|listen_|lapse|arm_pending|shim|exit|hmi_|wpp=|first_frame|redial_hold_timeout|bca_refused|bca_query_failed|bt_fail|state_write|incident_|recover|disable_marker|log_rotated)/ {keep("o", 24)}
             END {
-                if (!seen) print "wireless: daemon.log no rows of this start" > out
+                nr = 0; if (!seen) row[++nr] = "wireless: daemon.log no rows of this start"
                 n = 0
                 for (c = 0; c < 4; c++) { k = substr("abos", c + 1, 1); w = (k == "a") ? 40 : (k == "b") ? 8 : (k == "o") ? 24 : 2
                     m = cnt[k] < w ? cnt[k] : w
                     for (i = 0; i < m; i++) pick[n++] = seq[k, i] }
                 for (i = 0; i < n; i++) for (j = i + 1; j < n; j++) if (pick[j] < pick[i]) { t = pick[i]; pick[i] = pick[j]; pick[j] = t }
-                for (i = 0; i < n; i++) print "wireless: daemon.log " substr(txt[pick[i]], 1, 300) > out
+                for (i = 0; i < n; i++) row[++nr] = "wireless: daemon.log " substr(txt[pick[i]], 1, 300)
+                # only the rows after the last one logged by an earlier reading (all when it is gone)
+                from = 1; for (i = 1; i <= nr; i++) if (row[i] == ENVIRON["W_ROW_LAST"]) from = i + 1
+                for (i = from; i <= nr; i++) print row[i] > out
+                if (nr) print row[nr] > (out ".last")
                 print ((!ever && nd && hf == "3") ? "no_dial" : (!ever && nd && hf != "") ? "no_bt" : "waiting")
             }' 2>/dev/null) || W_PHONE=waiting
         case "$W_PHONE" in no_dial|no_bt|waiting) ;; *) W_PHONE=waiting;; esac
@@ -1257,7 +1324,9 @@ waa_read() {
         esac
     fi
     log_line "wireless: boot=$(echo "$W_B1" | cut -c1-8) fw=$W_FW prep=$W_PREP product=$W_PRODUCT guard=$W_G verify=$W_VERIFY persist=$W_PERSIST probation=$W_PROB arm=$W_ARM prev=$(waa_field previous) recent=$(waa_field recent) inputs=$W_INPUTS state=$W_STATE this=$W_THIS imu=$W_IMU lock=$W_LOCK daemon=${W_DREC:-none} ${W_DAP:-failures=none} ap=$W_AP dial=${W_DIAL:-none} alive=$W_DAEMON exit=$W_EXIT startup=${W_START:-none} once=$W_ONCE receipt=$W_RECEIPT up=$W_UP stick=$(waa_on_stick && echo wireless || echo base) owner=$W_OWNER -> $WS $WT $WN ${WR:-}"
-    [ ! -s "$OUT.rows" ] || cat "$OUT.rows" >> "$LOG" 2>/dev/null; rm -f "$OUT.rows"
+    [ ! -s "$OUT.rows" ] || cat "$OUT.rows" >> "$LOG" 2>/dev/null
+    [ ! -f "$OUT.rows.last" ] || { IFS= read -r W_ROW_LAST < "$OUT.rows.last"; } 2>/dev/null
+    rm -f "$OUT.rows" "$OUT.rows.last"
     [ ! -f "$WAA_DIR/launch.log" ] || log_line "wireless: launch.log $(tail -n 1 "$WAA_DIR/launch.log" 2>/dev/null | cut -c1-160)"
     [ ! -f "$WG/waa-launch-refusal" ] || log_line "wireless: refusal $(head -n 1 "$WG/waa-launch-refusal" 2>/dev/null | cut -c1-160)"
     [ ! -f "$ROOT/tmp/waa/state" ] || log_line "wireless: receiver $(head -n 3 "$ROOT/tmp/waa/state" 2>/dev/null | tr '\n' ' ' | cut -c1-400)"
@@ -1267,7 +1336,7 @@ waa_read() {
 # only after a usable answer. Every button keeps its place (LEFT back, MIDDLE REFRESH, RIGHT the
 # action); the owner chose fixed places over alternating ones (installer/SCREENS_V4.md).
 waa_ask() {
-    shown=$(uptime_s); dismiss; answer=0
+    ST_KEEP=no; shown=$(uptime_s); dismiss; answer=0
     if [ -n "${4:-}" ]; then
         "$DIALOG" --3-button-dialog --title="$TITLE" --text="$1" --ok-label="$2" --cancel-label="$3" \
             --button3-label="$4" >/dev/null 2>&1 || answer=$?
@@ -1276,6 +1345,7 @@ waa_ask() {
         "$DIALOG" --confirm --title="$TITLE" --text="$1" --ok-label="$2" --cancel-label="$3" >/dev/null 2>&1 || answer=$?
         case "$answer" in 0|1) ;; *) answer=9;; esac
     fi
+    screen_row "$1" "$2" "$3" "${4:-}"
     [ "$answer" = 9 ] && log_line "wireless: dialog gave no usable answer" || screen_ok
 }
 # One run of the wrapper; W_RES = armed already canceled needs_install off unknown. Accepted: exactly one
@@ -1348,20 +1418,25 @@ waa_reason_text() {
         *) printf '%s' 'it is not prepared.\nUse MORE, TOOLS, REINSTALL.';;
     esac
 }
-# The status screen for the last reading: W_TEXT and W_BTN (TURNON, TURNOFF or none). With
-# wireless on, every start is wireless until TURN OFF or REMOVE (owner decision 2026-11-21);
-# a stick without the wrapper offers no TURN ON / TURN OFF and says what turns it off instead.
+# The status screen for the last reading: W_TEXT and the buttons after BACK, W_MID and W_RIGHT
+# (empty: none). Places (owner): LEFT back, MIDDLE REFRESH where a re-read can change what the
+# screen says, RIGHT the one action. A state that only a restart makes take effect (on from the
+# next start; off in a start that ran wireless) offers RESTART on the right in every state (owner
+# rule 2026-11-22); "on from the next start" cannot change by a re-read, so its middle holds
+# TURN OFF there. With wireless on, every start is wireless until TURN OFF or REMOVE (owner
+# decision 2026-11-21); a stick without the wrapper offers no TURN ON / TURN OFF and says what
+# turns it off instead.
 waa_status_text() {
-    W_BTN=none
+    W_MID=REFRESH; W_RIGHT=; w_rst=no
     if [ "$WS" = unknown ]; then
-        if waa_on_stick; then W_TEXT="$WAA_UNSURE\nStay parked and press TURN OFF."; W_BTN=TURNOFF
+        if waa_on_stick; then W_TEXT="$WAA_UNSURE\nStay parked and press TURN OFF."; W_RIGHT='TURN OFF'
         else W_TEXT="$WAA_UNSURE\n$WAA_NO_OFF"; fi
         return 0
     fi
     case "$WS" in
         ready)
             W_TEXT='Wireless Android Auto is off.\nTurn it on to use it from the\nnext start on.'
-            W_BTN=TURNON; return 0;;
+            W_RIGHT='TURN ON'; return 0;;
         blocked|unavailable)
             W_TEXT="Wireless Android Auto can't be\nturned on: $(waa_reason_text)"
             [ "$WR" != needs_install ] || W_TEXT=$WAA_NEEDS_INSTALL
@@ -1376,7 +1451,7 @@ waa_status_text() {
                     *) W_TEXT='Wireless Android Auto is off.\nIt stops at the next restart.';;
                 esac
                 W_TEXT="$W_TEXT\nTo turn it on again, restart first."
-                return 0
+                W_RIGHT=RESTART; return 0
             fi
             case "$WT" in
                 running) W_TEXT='Wireless Android Auto is on\nand running.';;
@@ -1405,15 +1480,19 @@ waa_status_text() {
             esac;;
         on)
             case "$WR" in
-                '') W_TEXT='Wireless Android Auto is on.\nIt starts with the next start.'
+                '') W_TEXT='Wireless Android Auto is on.\nIt starts with the next start.'; w_rst=yes
                     [ "$W_GEN" != old ] || W_TEXT='Wireless Android Auto is on for\nthe next start only. For every\nstart, press INSTALL first.';;
                 latch) W_TEXT=$(waa_latch_text);;
                 *) W_TEXT="Wireless Android Auto is on, but it\ncan't start: $(waa_reason_text)";;
             esac;;
     esac
     # five lines at most: a long reason keeps its own way forward instead of the stick line
-    if waa_on_stick; then W_BTN=TURNOFF
-    elif [ "$(printf '%s' "$W_TEXT" | awk '{n += gsub(/\\n/, "")} END {print n + 1}')" -lt 5 ]; then W_TEXT="$W_TEXT\n$WAA_NO_OFF"; fi
+    if waa_on_stick; then
+        if [ "$w_rst" = yes ]; then W_MID='TURN OFF'; W_RIGHT=RESTART; else W_RIGHT='TURN OFF'; fi
+        return 0
+    fi
+    if [ "$(printf '%s' "$W_TEXT" | awk '{n += gsub(/\\n/, "")} END {print n + 1}')" -lt 5 ]; then W_TEXT="$W_TEXT\n$WAA_NO_OFF"; fi
+    [ "$w_rst" = no ] || W_MID=RESTART   # BACK | RESTART
 }
 # with the setting on, this start is not wireless for a reason of its own (a latch, AA DR, the
 # stick's parts) or wireless stopped in it
@@ -1494,6 +1573,16 @@ waa_turn_on() {
     note "$WAA_UNSURE\nNothing was restarted."
     return 0
 }
+# RESTART on a status screen: the car is read again at the press, and only a car that still
+# shows the same screen restarts. 1 = the CMU restarts.
+waa_restart() {
+    w_shown=$W_TEXT
+    waa_read "$W_FW"; waa_status_text
+    if [ "$W_TEXT" = "$w_shown" ]; then do_restart; return 1; fi
+    log_line "wireless: at RESTART the car reads $WS $WT $WN; no restart"
+    note 'The car changed meanwhile, so\nnothing was restarted.'
+    return 0
+}
 # The wireless status screens (2, 5-8), from the first screen's WIRELESS AA or, with wireless on
 # for the next start or unsure, before a screen that would end the session. $1 = the firmware word.
 # 0 = BACK; 1 = the CMU restarts.
@@ -1505,14 +1594,10 @@ waa_screens() {
     while [ "$w_rounds" -lt 40 ]; do
         w_rounds=$((w_rounds + 1))
         waa_read "$1"; waa_status_text
-        case "$W_BTN" in
-            TURNON) waa_ask "$W_TEXT" BACK REFRESH 'TURN ON';;
-            TURNOFF) waa_ask "$W_TEXT" BACK REFRESH 'TURN OFF';;
-            *) waa_ask "$W_TEXT" BACK REFRESH;;
-        esac
+        waa_ask "$W_TEXT" BACK "$W_MID" "$W_RIGHT"
         case "$answer" in
-            1) continue;;
-            2) ;;
+            1) w_act=$W_MID;;
+            2) w_act=$W_RIGHT;;
             9)  # an unusable screen while the outcome is unresolved: one more checked turn-off
                 if [ "$WAA_LATCH" = yes ] && [ "$w_once" = no ] && waa_on_stick; then
                     w_once=yes; log_line 'wireless: the status screen failed while unresolved; turning off'
@@ -1521,8 +1606,13 @@ waa_screens() {
                 return 0;;
             *) return 0;;
         esac
-        if [ "$W_BTN" = TURNOFF ]; then waa_turn_off || return 1; continue; fi
-        waa_turn_on || return 1
+        case "$w_act" in
+            REFRESH) ;;
+            'TURN OFF') waa_turn_off || return 1;;
+            'TURN ON') waa_turn_on || return 1;;
+            RESTART) waa_restart || return 1;;
+            *) return 0;;
+        esac
     done
     return 0
 }
@@ -1536,8 +1626,9 @@ waa_residue_first() {
 }
 
 main_menu() {
-    run_menu >/dev/null 2>&1
-    fw=$(state 'firmware  :'); p1=$(state 'phase1    :')
+    # one reading of the car for everything up to the first screen (the first plan too)
+    ST_KEEP=no; fw=$(state 'firmware  :'); ST_KEEP=yes
+    p1=$(state 'phase1    :')
     # Screens below that end the session before the first screen: with wireless on for the next
     # start or unsure, the wireless screen comes first (FIX shows it after its hold note).
     if [ "$fw" != ok ]; then
@@ -1557,7 +1648,10 @@ main_menu() {
         return 0
     fi
     rounds=0
-    while [ "$rounds" -lt 5 ]; do   # BACK from MORE returns here; bounded in case dialogs fail
+    # BACK from a wireless screen, a held step and BACK from MORE return here; bounded in case a
+    # dialog keeps answering without a person, high enough never to close on the owner (it closed
+    # itself at the fifth return: survey 2026-11-22), as waa_screens
+    while [ "$rounds" -lt 40 ]; do
         rounds=$((rounds + 1))
         [ "$rounds" = 1 ] && plan   # once: it runs AA DR's guard checks; BACK shows the same plan
         if [ -n "$BLOCK" ]; then waa_residue_first "$fw" || return 0; cannot "$BLOCK"; return 0; fi
@@ -1613,6 +1707,10 @@ cannot() {
 }
 
 log_line "touch: started $(date 2>/dev/null) uptime=$(uptime_s)"
+# the environment the stock scanner starts us in (names only; a few values), for starting these
+# screens from a daemon of our own later
+{ read -r t_pc < "/proc/$PPID/comm"; } 2>/dev/null
+log_line "touch: env names=$(env | awk -F= '/^[A-Za-z_][A-Za-z0-9_]*=/ {printf "%s%s", s, $1; s = " "}') XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR-unset} WAYLAND_DISPLAY=${WAYLAND_DISPLAY-unset} HOME=${HOME-unset} PATH=${PATH-unset} cwd=$(pwd) parent=${t_pc:-?}"
 START_SUM=$(sm_sum)
 ROOT_RW_AT_START=no; root_is_rw && ROOT_RW_AT_START=yes
 if [ "$NO_DIALOG" = 1 ]; then no_dialog_restore
@@ -1623,5 +1721,5 @@ ro_report
 # never leave a progress window behind, except after an accepted restart request: its "Restarting"
 # window stays until the restart takes the screen (killed here, it could vanish before it is drawn)
 [ "$RESTARTED" = 1 ] || dismiss
-rm -f "$OUT" "$OUT.snap0" "$OUT.snap1" "$OUT.err" 2>/dev/null || :
+rm -f "$OUT" "$OUT.st" "$OUT.snap0" "$OUT.snap1" "$OUT.err" 2>/dev/null || :
 sync 2>/dev/null || :

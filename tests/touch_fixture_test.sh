@@ -240,12 +240,29 @@ STOCK_SM=$ROOTFS/jci/sm; CAR_SUM=$(m5 "$CAR_SM/sm.conf")
 touch_run 0 0
 check 'screen A: one row per part with what INSTALL does' 'grep -qE "CMU TUNE +not installed > [0-9.]+ +ADD" "$DLOG" && grep -qE "AA DR +1\.0\.4 +OK" "$DLOG" && grep -qE "AA TOUCH +installed +OK" "$DLOG" && grep -qE "DRIVE TOUCH +not set +ADD" "$DLOG" && grep -q "INSTALL: marked items" "$DLOG"'
 check 'screen A: MORE, CLOSE changes nothing' 'sm_is "$CAR_SUM" && ! prof_on && [ ! -f "$F/tt.calls" ] && ! restarted && left'
+# every dialog is one touch-log row: its first text line, uptime shown and answered, the button
+checkv 'touch log: one row per screen with the button pressed' '[ "$(grep -c "^screen: " "$LOG_U")" = 2 ] && grep -q "^screen: CMU TUNE .* | shown=123 answered=123 button=MORE$" "$LOG_U" && grep -q "^screen: More | shown=123 answered=123 button=CLOSE$" "$LOG_U"' 'grep "^screen" "$LOG_U"'
+# step times on the menu's blocks; once per start, the environment the dialog runs in
+checkv 'touch log: menu blocks carry their uptime span' 'grep -q "^== menu  exit=0 uptime=123-123$" "$LOG_U"' 'grep "^== menu" "$LOG_U"'
+checkv 'touch log: one row with the environment (names only, a few values)' '[ "$(grep -c "^touch: env names=" "$LOG_U")" = 1 ] && grep -q "^touch: env names=.*CMUTUNE_ROOT.* XDG_RUNTIME_DIR=[^ ]* WAYLAND_DISPLAY=[^ ]* HOME=[^ ]* PATH=[^ ]* cwd=/[^ ]* parent=[^ ]" "$LOG_U" && ! grep -q "^touch: env.*CMUTUNE_ROOT=" "$LOG_U"' 'grep "^touch:" "$LOG_U"'
 touch_run
 check 'dialog closed: nothing changed' 'sm_is "$CAR_SUM" && grep -q NO_ANSWER "$DLOG"'
+check 'touch log: a dialog without an answer says so' 'grep -q "^screen: CMU TUNE .* button=none(9)$" "$LOG_U"'
+# the first screen reads the car once: one status run of the menu (each took 2-7 s at boot on the
+# car, five of them took the first screen from about 34 s to about 83 s after power-on: touch log of
+# upload cmu-20261122-slhx, boots 67 and 68)
+status_runs() { grep -c '^== menu  exit=' "$LOG_U"; }
+checkv 'first screen: one status run of the menu before it' '[ "$(status_runs)" = 1 ]' 'grep "^== menu" "$LOG_U"'
 reset
 
 # 2. INSTALL: CMU TUNE on, AA DR registered, TouchTune last; its SafeReboot is the only restart
 : > "$F/dialog.linger"; touch_run 1; rm -f "$F/dialog.linger"
+# the INSTALL press plans again from the car (the car can change while the first screen is open)
+# with one status run, and the start snapshot right after it uses that same reading
+press_runs() { awk '/^plan: / {p++} p >= 1 && /^== menu  exit=/ {n++} /^== install: start/ {exit} END {print n + 0}' "$LOG_U"; }
+checkv 'install: one status run before the first screen, one for the INSTALL press' '[ "$(awk '"'"'/^plan: / {exit} /^== menu  exit=/ {n++} END {print n + 0}'"'"' "$LOG_U")" = 1 ] && [ "$(press_runs)" = 1 ] && [ "$(grep -c "^plan: " "$LOG_U")" = 2 ]' 'grep -e "^== menu" -e "^plan: " -e "^== install" "$LOG_U"'
+# a menu choice (turn on, export, ...) runs that choice only: no status page around it
+checkv 'install: menu choices print no status page (one per status run only)' '[ "$(grep -c "^firmware  :" "$LOG_U")" = "$(status_runs)" ] && grep -q "^== menu 3 " "$LOG_U"' 'grep -e "^== menu" -e "^firmware  :" "$LOG_U"'
 check 'install: no question after INSTALL, progress shown' 'grep -q "Installing 1 of 3" "$DLOG" && grep -q "Installing 3 of 3" "$DLOG" && left'
 check 'install: CMU TUNE on, AA DR follows the new files' 'ct_on && [ "$(regs)" -ge 1 ] && pin_ok'
 check 'install: the two XM voice plugins are renamed' 'xm_hidden'
@@ -268,6 +285,16 @@ touch_run 1 1
 check 'save: RESTART restarts' 'restarted && [ "$(ls -d "$U"/logs-* | wc -l)" = 2 ]'
 check 'save: a second save in the same boot gets -1, the first is kept' '[ -d "$LD" ] && [ -d "$LD-1" ]'
 rm -rf "$U"/logs-*; reset
+# 3a. SAVE LOGS before this boot's profiler record (it comes at 180 s): the profiler is asked for it
+# now; a stand-in profiler answers the request (or publishes at its own time, 25 s here)
+printf 'schema=1\n' > "$F/tmp/cmutune-profile.4242"; rm -f "$F/tmp/cmutune-snap-now" "$F/asked"
+( i=0; while [ "$i" -lt 250 ] && [ ! -e "$F/tmp/cmutune-snap-now" ]; do sleep 0.1; i=$((i + 1)); done
+  [ ! -e "$F/tmp/cmutune-snap-now" ] || : > "$F/asked"
+  printf 'schema=1\nsnapshot_reason=save_logs\n' > "$RB/boot-0001-01234567.txt"; rm -f "$F/tmp/cmutune-profile.4242" "$F/tmp/cmutune-snap-now" ) &
+t0=$(date +%s); touch_run 1 0; t1=$(date +%s); wait
+LD=$(ls -d "$U"/logs-* 2>/dev/null | tail -n 1)
+checkv 'save early in a boot: the profiler is asked, its record is in the save, no 10 s waits' '[ -f "$F/asked" ] && [ -f "$LD/cmu-tune/boot-0001-01234567.txt" ] && [ $((t1 - t0)) -lt 15 ] && grep -q "profiler record came after" "$LOG_U"' 'echo "$((t1 - t0)) s"; ls "$F/asked" "$LD/cmu-tune" 2>&1'
+rm -rf "$U"/logs-* "$RB/boot-0001-01234567.txt"; reset
 
 # 4. AA DR update from the stick (USB newer): trial 1, no TouchTune (already set), our restart
 echo 1.0.6 > "$U/bundle-version"
@@ -527,18 +554,25 @@ reset
 printf '#!/bin/sh\n[ "$2" != remount,ro ]\n' > "$F/fakemount"; chmod +x "$F/fakemount"
 printf 'rootfs / rootfs ro 0 0\n' > "$F/proc/mounts"
 ct_off_car; echo '1 precheck_failed:locked' > "$F/reb.mode"
-CMUTUNE_MOUNT=$F/fakemount touch_run 1 0
-check 'read-only not restored (menu said so), no restart: told at the end' '! restarted && grep -q "One last step did not finish" "$DLOG" && grep -q "^readonly: root stays writable" "$LOG_U"'
+CMUTUNE_MOUNT=$F/fakemount touch_run 1 0 0
+# only a restart finishes it (an engine off and on does not restart the CMU): LATER | RESTART
+check 'read-only not restored (menu said so): told at the end, LATER | RESTART, LATER does not restart' '! restarted && grep -q "One last step did not finish" "$DLOG" && grep -q "^readonly: root stays writable" "$LOG_U" && grep -q "^--confirm|LATER|RESTART||0$" "$F/dpress" && ! grep -q "Turn the car off" "$DLOG" && left'
 rm -f "$F/fakemount"; reset; repin
 rm -f "$F/proc/mounts"; touch_run 1; reset   # CMU TUNE on again
 printf 'rootfs / rootfs ro 0 0\n' > "$F/proc/mounts"
 echo "printf 'rootfs / rootfs rw 0 0\\n' > '$F/proc/mounts'" > "$F/tt.hook"   # TouchTune leaves / rw, says so only in its log
 dt_off; : > "$F/tt.fail"
-touch_run 1 0
-check 'root still rw after a failure (no helper said so): told at the end' '! restarted && grep -q "Stopped at: DRIVE TOUCH" "$DLOG" && grep -q "One last step did not finish" "$DLOG"'
+touch_run 1 0 1
+check 'root still rw after a failure (no helper said so): told at the end, RESTART restarts' 'grep -q "Stopped at: DRIVE TOUCH" "$DLOG" && grep -q "One last step did not finish" "$DLOG" && grep -q "^--confirm|LATER|RESTART||1$" "$F/dpress" && restarted'
 rm -f "$F/proc/mounts" "$F/tt.hook"; reset; dt_on
 # finished automatic rollback: tidied up behind one notice
 printf '4\n0\n' | $SHELL_BIN "$U/cmutune/menu" >/dev/null 2>&1; echo reason=test > "$RB/rollback-6.txt"
+# the USB cannot be written (a file where its save folder goes): the record stays where it is, and
+# the notice says so (it was moved to logs/seen whatever the copy did: Codex survey 2026-11-22 item 3)
+rm -rf "$U/cmutune-logs"; : > "$U/cmutune-logs"
+touch_run
+check 'automatic rollback, USB not written: the record stays on the car, said so' 'grep -q "CMU TUNE removed itself" "$DLOG" && grep -q "not start twice); logs stay on car\." "$DLOG" && [ -f "$RB/rollback-6.txt" ] && [ ! -e "$RB/seen/rollback-6.txt" ] && grep -q "^rollback: records not saved to the USB" "$LOG_U" && ! restarted'
+rm -f "$U/cmutune-logs"; reset
 touch_run
 check 'automatic rollback: one notice, record archived, profiler off, AA DR follows, no restart' 'grep -q "CMU TUNE removed itself" "$DLOG" && [ ! -f "$RB/rollback-6.txt" ] && ! prof_on && pin_ok && ! restarted'
 rm -rf "$U/cmutune-logs"; reset
@@ -724,11 +758,13 @@ touch_run 0 2 2 1; reset
 echo "fedcba9876543210" > "$F/proc/sys/kernel/random/boot_id"
 rm -rf "$U/cmutune-logs"; : > "$U/cmutune-logs"; : > "$F/trial.savefail"
 touch_run 0
-check 'after the restart, logs not saved: nothing is deleted, said so, no restart' '[ -d "$CT/logs" ] && [ -d "$MX" ] && [ "$(kinds)" = "3 |" ] && grep -q "CMU TUNE: files NOT deleted" "$DLOG" && grep -q "AA DR: files NOT deleted" "$DLOG" && ! restarted'
+# (a full USB: no restart helps, the mark on this USB stays and its next entry finishes: Codex
+# survey 2026-11-22 item 7; the mark was dropped and REMOVE had to be found again)
+check 'after the restart, logs not saved: nothing is deleted, said so, no restart asked, mark kept' '[ -d "$CT/logs" ] && [ -d "$MX" ] && [ "$(kinds)" = "3 |" ] && grep -q "CMU TUNE: kept, logs not saved." "$DLOG" && grep -q "AA DR: kept, logs not saved." "$DLOG" && grep -q "It finishes when this USB is in" "$DLOG" && ! grep -qi "restart" "$DLOG" && ! restarted && [ -f "$MARK" ]'
 check 'after the restart, logs not saved: the log says why' 'grep -q "CMU TUNE logs not saved to the USB" "$LOG_U" && grep -q "AA DR logs not saved to the USB" "$LOG_U"'
 rm -f "$U/cmutune-logs" "$F/trial.savefail"; rm -rf "$U"/logs-* "$U"/mx5dr-logs-*; reset
-touch_run 0 2 2 1 0
-check 'then REMOVE again: logs saved, files deleted' '[ "$(kinds)" = "3 |6 6 |" ] && ls -d "$U"/logs-*/cmu-tune >/dev/null 2>&1 && [ ! -e "$CT" ] && [ ! -e "$MX" ] && ! restarted'
+touch_run 0
+check 'the next entry with the USB writable: finishes by itself (logs saved, files deleted, mark gone)' '[ "$(kinds)" = "3 |6 6 |" ] && ls -d "$U"/logs-*/cmu-tune >/dev/null 2>&1 && [ ! -e "$CT" ] && [ ! -e "$MX" ] && grep -q "Removal finished" "$DLOG" && [ ! -f "$MARK" ] && ! restarted'
 rm -rf "$U"/logs-* "$U"/mx5dr-logs-*; echo "0123456789abcdef" > "$F/proc/sys/kernel/random/boot_id"
 install_mx5dr "$(cat "$U/bundle-version")"; reset; touch_run 1; reset
 
@@ -868,17 +904,20 @@ drop_lock() { kill "$HPID" 2>/dev/null; wait "$HPID" 2>/dev/null; pkill -P $$ sl
 # so the kernel names the installed daemon /tmp/mnt/data_persist/... in /proc/<pid>/exe.
 mkdir -p "$F/tmp/mnt"; mv "$F/data_persist" "$F/tmp/mnt/data_persist"; ln -s tmp/mnt "$F/mnt"; ln -s mnt/data_persist "$F/data_persist"
 # The owner's rules (installer/SCREENS_V4.md): LEFT is always a safe one; on the wireless screens
-# the buttons keep fixed places: status BACK | REFRESH [| TURN ON or TURN OFF] (each acts at once,
-# owner 2026-11-22: no confirm question), restart LATER | RESTART; the first screen keeps MORE left
-# and gets WIRELESS AA in the middle.
+# the buttons keep fixed places: status BACK | REFRESH [| TURN ON or TURN OFF or RESTART] (each acts
+# at once, owner 2026-11-22: no confirm question), restart LATER | RESTART; a state only a restart
+# makes take effect offers RESTART on the right (owner 2026-11-22), and "on from the next start",
+# which no re-read can change, is BACK | TURN OFF | RESTART (BACK | RESTART without the wrapper);
+# the first screen keeps MORE left and gets WIRELESS AA in the middle.
 left_safe() {
     awk -F'|' '$2 !~ /^(BACK|LATER|CLOSE|CANCEL|MORE)$/ { print "  left not safe: " $2 " (" $3 "|" $4 ")"; bad = 1 }
         END { exit bad }' "$F/dpress"; }
 same_places() {
     awk -F'|' 'function no() { print "  out of place: " $1 " " $2 "|" $3 "|" $4; bad = 1 }
-        $0 ~ /\|REFRESH\|/ && !($2 == "BACK" && $3 == "REFRESH" && ($4 == "" || $4 == "TURN ON" || $4 == "TURN OFF")) { no() }
-        $0 ~ /TURN ON|TURN OFF/ && $3 != "REFRESH" { no() }
-        $0 ~ /\|RESTART\|/ && $3 == "RESTART" && $2 != "LATER" { no() }
+        $0 ~ /\|REFRESH\|/ && !($2 == "BACK" && $3 == "REFRESH" && ($4 == "" || $4 == "TURN ON" || $4 == "TURN OFF" || $4 == "RESTART")) { no() }
+        $0 ~ /TURN ON|TURN OFF/ && $3 != "REFRESH" && !($2 == "BACK" && $3 == "TURN OFF" && $4 == "RESTART") { no() }
+        $0 ~ /\|RESTART\|/ && $3 == "RESTART" && $2 != "LATER" && !($1 == "--confirm" && $2 == "BACK") { no() }
+        $0 ~ /\|RESTART\|/ && $4 == "RESTART" && $2 != "BACK" { no() }
         $0 ~ /WIRELESS AA/ && !($2 == "MORE" && $3 == "WIRELESS AA" && ($4 == "INSTALL" || $4 == "SAVE LOGS")) { no() }
         END { exit bad }' "$F/dpress"; }
 # every run of this section is checked for both
@@ -891,13 +930,19 @@ printf '%s\n' '#!/bin/sh' "echo export >> '$F/trial.calls'" \
     "n=\$(ls '$U'/mx5dr-logs-*.sha256 2>/dev/null | wc -l); : > '$U'/mx5dr-logs-e\$n.tar; echo x > '$U'/mx5dr-logs-e\$n.tar.sha256" \
     'echo wireless_export=verified' > "$U/export_logs.sh"
 
-# 40a. no wireless shown: dialogs and log lines byte-identical to the touch.sh before unit 3b
+# 40a. no wireless shown: dialogs and log lines byte-identical to the touch.sh before unit 3b, apart
+# from the menu's status pages (the first screen reads the car once now, five times then)
 REF=${TOUCH_REF:-96f9a54}
 git -C "$REPO" show "$REF:car/touch.sh" > "$F/touch.ref" 2>/dev/null || : > "$F/touch.ref"
 cp "$U/cmutune/touch.sh" "$F/touch.new"
+# (a status page: from the dashed line to "choice: "; a menu choice's own lines follow that prompt
+# in the old flow, and stand alone in the new one)
+# (also without the rows that came later: the screen rows, the environment row, step times)
+no_status() { awk '/^== menu  exit=/ || /^screen: / || /^touch: env / {next} $0 == "----------------------------------------" {skip = 1; next}
+    skip && /^choice: / {skip = 0; sub(/^choice: /, ""); if ($0 == "") next} /^== / {sub(/ uptime=[0-9]*-[0-9]*$/, "")} !skip'; }
 ab_run() {   # $1 = touch.sh to use, the rest = answers; prints dialogs and log (start line dropped)
     t=$1; shift; cp "$t" "$U/cmutune/touch.sh"; rm -rf "$U"/logs-* "$U"/mx5dr-logs-* "$U"/cmutune-logs; reset
-    touch_run "$@"; cat "$DLOG"; grep -v '^touch: started' "$LOG_U"
+    touch_run "$@"; cat "$DLOG"; grep -v '^touch: started' "$LOG_U" | no_status
 }
 # (a first run settles one-time state, e.g. the first press confirming an install, before comparing)
 same_flow() { [ -s "$F/touch.ref" ] && ab_run "$F/touch.ref" "$@" > /dev/null &&
@@ -924,7 +969,10 @@ touch_run 1 0
 check 'first screen: the usual rows and WIRELESS AA off OFF (turned off by the owner), MORE | WIRELESS AA | SAVE LOGS' 'screen 1 | grep -q "^--3-button-dialog|CMU TUNE .*WIRELESS AA  off  *OFF *$" && ! screen 1 | grep -q "Everything is up to date" && grep -q "^--3-button-dialog|MORE|WIRELESS AA|SAVE LOGS|1$" "$F/dpress"'
 check 'off: BACK | REFRESH | TURN ON with the owner text' 'screen 2 | grep -q "Wireless Android Auto is off. Turn it on to use it from the next start on." && grep -q "^--3-button-dialog|BACK|REFRESH|TURN ON|0$" "$F/dpress"'
 check 'off: BACK returns to the first screen, nothing turned on' 'screen 3 | grep -q "WIRELESS AA  off  *OFF" && [ ! -f "$F/waa.calls" ]'
+check 'off: the wireless screen and its press are in the touch log' 'wlog "^screen: Wireless Android Auto is off. | shown=[0-9]* answered=[0-9]* button=BACK$" && wlog "^screen: CMU TUNE .* button=WIRELESS AA$"'
 check 'off: one log line with the fields' 'wlog "^wireless: boot=01234567 fw=ok prep=yes:ok product=ok guard=ok verify=ok persist=enabled probation=no arm=absent .* owner=off -> ready normal normal"'
+# whether the daemon is alive (a readlink per process) is asked only with the lifetime lock held
+check 'off, no lock: the processes are not searched for the daemon' 'wlog " lock=absent .* alive=- "'
 # off without the owner's record (a v1.6.2 car with it off): INSTALL turns it on, so the row says so
 wreset; waa_stick; prepared; no_choice; touch_run 0 0
 check 'off, never turned off by the owner: WIRELESS AA off > on ADD, and INSTALL in place of SAVE LOGS' 'screen 1 | grep -q "WIRELESS AA  off > on  *ADD" && grep -q "^--3-button-dialog|MORE|WIRELESS AA|INSTALL|0$" "$F/dpress"'
@@ -935,6 +983,12 @@ rm -f "$U"/logs-* "$U"/mx5dr-logs-*; reset; repin
 wreset; waa_stick; prepared; no_choice; echo '[ "${1:-arm}" = --cancel ] || { echo "waa_arm_result=off reason=waa_bt_fail"; exit 1; }' > "$F/waa.hook"; touch_run 2 0 0
 check 'INSTALL of the wireless row alone, refused: says so, no restart' 'flat | grep -q "Couldn.t turn on wireless Android Auto. WIRELESS AA on the first screen says why." && ! restarted'
 rm -f "$F/waa.hook"; reset; repin
+# the first screen stays up however often the owner comes back to it (it closed itself at the fifth
+# return: survey 2026-11-22), and MORE likewise after TOOLS, BACK
+wreset; waa_stick; prepared; touch_run 1 0 1 0 1 0 1 0 1 0 1 0
+check 'six times WIRELESS AA, BACK: the first screen comes back each time (seven)' '[ "$(grep -c "^--3-button-dialog|MORE|WIRELESS AA|" "$F/dpress")" = 7 ] && left'
+wreset; waa_stick; prepared; touch_run 0 2 0 2 0 2 0 2 0 2 0 2 0 0
+check 'MORE, six times TOOLS, BACK, then CLOSE: More comes back each time (seven)' '[ "$(grep -c "^--3-button-dialog|CLOSE|SAVE LOGS|TOOLS|" "$F/dpress")" = 7 ] && left'
 wreset; waa_stick; prepared; touch_run 1 1 0
 check 'REFRESH reads again, nothing asked' '[ "$(grep -c "^wireless: boot=" "$LOG_U")" -ge 3 ] && [ ! -f "$F/waa.calls" ]'
 
@@ -944,13 +998,26 @@ wreset; waa_stick; prepared
 touch_run 1 2 0 0
 check 'turn on: one press, one run of the wrapper, no question' '[ "$(wcalls)" = "arm|" ] && ! seen "Turn wireless Android Auto on?" && ! grep -q "^--confirm|CANCEL|" "$F/dpress"'
 check 'turn on: restart question LATER | RESTART; LATER keeps running' 'flat | grep -q "Wireless Android Auto is on. It starts with the next start. Restart now to use it?" && grep -q "^--confirm|LATER|RESTART||0$" "$F/dpress" && ! restarted'
-check 'turn on, LATER: on, starts with the next start, TURN OFF in the same place' 'flat | grep -q "Wireless Android Auto is on. It starts with the next start." && grep -q "^--3-button-dialog|BACK|REFRESH|TURN OFF|0$" "$F/dpress"'
+check 'turn on, LATER: on, starts with the next start, BACK | TURN OFF | RESTART' 'flat | grep -q "Wireless Android Auto is on. It starts with the next start." && grep -q "^--3-button-dialog|BACK|TURN OFF|RESTART|0$" "$F/dpress"'
 check 'turn on clears the owner record' '[ ! -e "$G/waa-owner-off" ]'
 touch_run 0 0
 check 'first screen then says: WIRELESS AA on OK' 'screen 1 | grep -q "WIRELESS AA  on  *OK"'
 wreset; waa_stick; prepared
 touch_run 1 2 1
 check 'turn on, RESTART: read again at the press, then the restart' '[ "$(wcalls)" = "arm|" ] && restarted && [ "$(grep -c "^wireless: boot=" "$LOG_U")" -ge 4 ]'
+# LATER, then a change of mind in the same start (Codex survey item 6): RESTART on the status screen
+wreset; waa_stick; prepared
+touch_run 1 2 0 2
+check 'turn on, LATER, then RESTART on the status screen: read again at the press, one restart' '[ "$(wcalls)" = "arm|" ] && restarted && [ "$(grep -c "^restart: requested" "$LOG_U")" = 1 ] && grep -q "^--3-button-dialog|BACK|TURN OFF|RESTART|2$" "$F/dpress" && [ "$(grep -c "^wireless: boot=" "$LOG_U")" -ge 4 ]'
+wreset; waa_stick; prepared; : > "$G/waa-on"
+# the guard stops answering from its third reading (first screen, status screen, the press)
+rm -f "$F/gs.n"; echo "n=\$((\$(cat '$F/gs.n' 2>/dev/null || echo 0) + 1)); echo \$n > '$F/gs.n'; [ \$n -lt 3 ] || exit 2" > "$F/gs.hook"
+touch_run 1 2 0 0
+check 'on from the next start, the car changes before RESTART: no restart, said so, the new screen' '! restarted && seen "The car changed meanwhile, so" && wlog "at RESTART the car reads unknown" && flat | grep -q "Can.t tell if wireless Android Auto is on."'
+rm -f "$F/gs.hook" "$F/gs.n"
+wreset; waa_stick; prepared; : > "$G/waa-on"
+touch_run 1 1 0 0
+check 'on from the next start: TURN OFF in the middle turns it off at once' '[ "$(wcalls)" = "--cancel|" ] && [ ! -e "$G/waa-on" ] && screen 4 | grep -q "Wireless Android Auto is off. Turn it on to use it from the next start on." && ! restarted'
 wreset; waa_stick; prepared
 printf '[ "${1:-arm}" = --cancel ] || { : > "%s/waa-on"; echo waa_arm_result=already_pending; exit 0; }\n' "$G" > "$F/waa.hook"
 touch_run 1 2 0 0
@@ -1001,12 +1068,12 @@ check 'refused: the owner reason, it stays off' 'flat | grep -q "Couldn.t turn o
 # 40e. on (every start until TURN OFF, owner 2026-11-21): TURN OFF; base stick: what turns it off;
 # before session-ending screens
 wreset; waa_stick; prepared; no_choice; : > "$G/waa-on"
-touch_run 1 2 0 0
+touch_run 1 1 0 0
 check 'on, a start that is not wireless: TURN OFF turns it off at once, the status screen reads off, no question, no note' '[ "$(wcalls)" = "--cancel|" ] && screen 4 | grep -q "Wireless Android Auto is off. Turn it on to use it from the next start on." && [ ! -e "$G/waa-on" ] && [ -e "$G/waa-owner-off" ] && ! seen "Turn wireless Android Auto off?" && ! seen "Every start is as before"'
 check 'after TURN OFF the first screen says WIRELESS AA off OFF (an update keeps it off)' 'screen 5 | grep -q "WIRELESS AA  off  *OFF"'
 wreset; base_stick; prepared; : > "$G/waa-on"
 touch_run 1 0
-check 'base stick, on: no TURN OFF; says what turns it off' 'flat | grep -q "Wireless Android Auto is on. It starts with the next start. TURN OFF needs the wireless stick." && grep -q "^--confirm|BACK|REFRESH||0$" "$F/dpress" && [ ! -f "$F/waa.calls" ] && ! seen "SAVE LOGS turns it off"'
+check 'base stick, on: no TURN OFF; says what turns it off' 'flat | grep -q "Wireless Android Auto is on. It starts with the next start. TURN OFF needs the wireless stick." && grep -q "^--confirm|BACK|RESTART||0$" "$F/dpress" && [ ! -f "$F/waa.calls" ] && ! seen "SAVE LOGS turns it off"'
 wreset; base_stick; prepared; : > "$G/waa-on"; echo 'WSTATE=waa_disabled' > "$F/gs"
 touch_run 1 0
 check 'base stick, on but latched: paused, and what turns it off' 'flat | grep -q "Wireless Android Auto is paused: it stopped itself. BACK, SAVE LOGS keeps the details. TURN OFF needs the wireless stick."'
@@ -1109,8 +1176,8 @@ waa_rows() {   # $1 = the boot of the second startup row
 }
 cp "$WD/daemon.log" "$WD/daemon.log.keep"; waa_rows "$BOOT" > "$WD/daemon.log"
 hold_lock; touch_run 1 0; drop_lock
-# (each reading of the car writes them: the first screen's and the status screen's)
-check 'daemon rows of this start: both tries reason rows and every Wi-Fi row, the dial, the last 8 bca rows, not an earlier start (T3, round 9 C)' 'n=$(grep -c "^wireless: boot=" "$LOG_U"); wlog "readiness failed: .* TRY1$" && wlog "readiness failed: .* TRY2$" && wlog "daemon.log .* ap_retry remaining=0" && [ "$(grep -c "daemon.log .* ap kernel" "$LOG_U")" = $((10 * n)) ] && [ "$(grep -c "daemon.log .* ROW[0-9]*$" "$LOG_U")" = $((8 * n)) ] && wlog "ROW19$" && wlog "ROW12$" && ! wlog "ROW11$" && wlog "daemon.log .* rfcomm source=signal" && wlog "daemon.log .* offers_stopped reason=ap-retry-exhausted" && ! wlog "OLD-START" && ! wlog "oem_keep" && ! grep -q "daemon.log .*\(psk\|passphrase\|pin=\)" "$LOG_U"'
+# (the first screen's and the status screen's readings: each row once, the second adds nothing)
+check 'daemon rows of this start: both tries reason rows and every Wi-Fi row, the dial, the last 8 bca rows, not an earlier start (T3, round 9 C)' '[ "$(grep -c "^wireless: boot=" "$LOG_U")" -ge 2 ] && wlog "readiness failed: .* TRY1$" && wlog "readiness failed: .* TRY2$" && wlog "daemon.log .* ap_retry remaining=0" && [ "$(grep -c "daemon.log .* ap kernel" "$LOG_U")" = 10 ] && [ "$(grep -c "daemon.log .* ROW[0-9]*$" "$LOG_U")" = 8 ] && wlog "ROW19$" && wlog "ROW12$" && ! wlog "ROW11$" && wlog "daemon.log .* rfcomm source=signal" && wlog "daemon.log .* offers_stopped reason=ap-retry-exhausted" && ! wlog "OLD-START" && ! wlog "oem_keep" && ! grep -q "daemon.log .*\(psk\|passphrase\|pin=\)" "$LOG_U"'
 # round 9 C (codex-b replay of the owner's b0064 log): the stop helper's reconcile run writes a
 # second startup of the same boot; the rows before it stay. The start split over the rotated
 # segment (daemon.log.1) and the active one; a failed handover followed by 20 bca rows.
@@ -1153,6 +1220,10 @@ echo "$BOOT 0 0 4242 77 boot 0 0" > "$WD/state"
 printf '#!/bin/sh\necho stop >> "%s/stop.calls"\n[ ! -f "%s/stop.fail" ] || exit 1\necho waa_stop=stopped\n' "$F" "$F" > "$U/stop_waa.sh"
 hold_lock; touch_run 1 2 0 0; drop_lock
 check 'TURN OFF in a wireless start: at once (no question), off, stopped now, restart offered (LATER)' '! seen "Turn wireless Android Auto off?" && [ "$(wcalls)" = "--cancel|" ] && [ "$(cat "$F/stop.calls")" = stop ] && flat | grep -q "Wireless Android Auto is off. Restart now for wired Android Auto?" && grep -q "^--confirm|LATER|RESTART||0$" "$F/dpress" && ! restarted && [ ! -e "$G/waa-on" ]'
+check 'TURN OFF in a wireless start, LATER: the off screen keeps RESTART (BACK | REFRESH | RESTART)' 'flat | grep -q "To turn it on again, restart first." && grep -q "^--3-button-dialog|BACK|REFRESH|RESTART|0$" "$F/dpress"'
+: > "$G/waa-on"; rm -f "$F/waa.calls" "$F/stop.calls"
+hold_lock; touch_run 1 2 0 2; drop_lock
+check 'TURN OFF in a wireless start, LATER, then RESTART on the off screen: one restart' 'restarted && [ "$(grep -c "^restart: requested" "$LOG_U")" = 1 ] && grep -q "^--3-button-dialog|BACK|REFRESH|RESTART|2$" "$F/dpress"'
 : > "$G/waa-on"; rm -f "$F/waa.calls" "$F/stop.calls"; : > "$F/stop.fail"
 hold_lock; touch_run 1 2 1; drop_lock
 check 'TURN OFF in a wireless start, the stop fails: off, stops at the restart, RESTART restarts' 'flat | grep -q "Wireless Android Auto is off. It stops at the next restart. Restart now?" && restarted && [ ! -e "$G/waa-on" ]'
@@ -1303,6 +1374,14 @@ wreset; waa_stick; prepared; HPID=; this_start; daemon_up 0
   i=0; while [ "$i" -lt 30 ]; do echo "248$i lapse reason=arm-timeout attempts=1 pre=0"; i=$((i+1)); done; } > "$WD/daemon.log"
 touch_run 1 0; [ -z "$HPID" ] || drop_lock
 check 'daemon rows: 30 other rows leave this start startup row on the stick (round 10)' 'wlog "daemon.log 24701 startup boot=$BOOT failures=2" && wlog "daemon.log 24829 lapse reason=arm-timeout" && ! wlog "daemon.log 2480 lapse"'
+# each daemon row reaches the stick once: a reading logs only the rows newer than the last logged
+# (the upload cmu-20261122-slhx held 262 such lines, 56 of them distinct); a row written while a
+# screen is open comes with the next reading
+wreset; waa_stick; prepared; HPID=; this_start; daemon_up 0
+{ echo "24701 startup boot=$BOOT failures=0 stopped=0 signal_seen=0 build=x"; echo "24702 lapse reason=arm-timeout attempts=1 pre=0"; } > "$WD/daemon.log"
+echo "echo '24703 lapse reason=arm-timeout attempts=2 pre=0' >> '$WD/daemon.log'" > "$F/dialog.hook"
+touch_run 1 1 1 0; [ -z "$HPID" ] || drop_lock
+checkv 'daemon rows: four readings, each row logged once, the new row once after it came' '[ "$(grep -c "^wireless: boot=" "$LOG_U")" -ge 4 ] && [ "$(grep -c "daemon.log 24701 startup" "$LOG_U")" = 1 ] && [ "$(grep -c "daemon.log 24702 lapse" "$LOG_U")" = 1 ] && [ "$(grep -c "daemon.log 24703 lapse" "$LOG_U")" = 1 ]' 'grep -e "daemon.log" -e "^wireless: boot" "$LOG_U"'
 
 # round 5 S7 (opus-a L5): an owner pressing REFRESH through "wait 2 minutes" stays on the screen
 wreset; waa_stick; prepared; this_start; echo "123.45 100.00" > "$F/proc/uptime"; touch_run 1 1 1 1 1 1 1 1 1 1 1 1 0
@@ -1504,7 +1583,9 @@ rm -f "$F/tmp/mnt/sdb1/CMUTUNE.ID" "$U/CMUTUNE.ID"
 HOME=/root CT_ROOT=$F $SHELL_BIN -c ": $NAME" 2>/dev/null
 check 'entry: no ID starts nothing' '[ ! -f "$F/entry.calls" ]'
 
-check 'touch.sh never reads the terminal' '! grep -nE "(^|[^_])read |/dev/tty" "$PKG/touch.sh"'
+# (a read from a file, its input redirected on the same command, is not the terminal: uptime, a
+# parent's name, the last daemon row)
+check 'touch.sh never reads the terminal' '! grep -v "^ *#" "$PKG/touch.sh" | grep -E "(^|[^_])read " | grep -vE "read -r [A-Za-z_ ]+< \"" | grep -q . && ! grep -q /dev/tty "$PKG/touch.sh"'
 
 echo "$pass passed, $failn failed"
 [ "$failn" = 0 ]

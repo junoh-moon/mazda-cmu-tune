@@ -313,6 +313,17 @@ archive_rollbacks() {
     log_line 'rollback: records not saved to the USB; they stay on the car'
     return 1
 }
+# The automatic rollback finished: one of its records says so (car/boot.sh writes result=restored
+# only when every file is original again; an unfinished one is retried at every boot and leaves
+# result=incomplete). Such a record only waits to be saved, it never asks for FIX (adv14c E1).
+rollback_done() { grep -q '^result=restored$' "$BASE"/logs/rollback-*.txt 2>/dev/null; }
+# A working install superseded the finished rollback: its records go to logs/seen, where SAVE LOGS
+# (menu 5) still copies them and deletes them once the USB copy is verified.
+retire_rollbacks() {
+    ls "$BASE"/logs/rollback-*.txt >/dev/null 2>&1 || return 0
+    mkdir -p "$BASE/logs/seen" 2>/dev/null && mv "$BASE"/logs/rollback-*.txt "$BASE/logs/seen/" 2>/dev/null ||
+        log_line 'rollback: records not moved aside after the install; they stay'
+}
 
 # ---------------------------------------------------------------- unified INSTALL (v1.1.0)
 # One button brings every part to this stick (UNIFIED_RELEASE_KO.md section 5):
@@ -638,6 +649,7 @@ do_all() {   # $1 = reinstall (TOOLS) or empty (INSTALL)
         step_begin CMU_TUNE
         CT_RAN=yes
         if ! ct_apply; then step_fail CMU_TUNE failed; return 0; fi
+        ! rollback_done || retire_rollbacks
         step_done CMU_TUNE;;
     esac
     step_begin AA_DR
@@ -1703,9 +1715,13 @@ main_menu() {
         *) waa_residue_first "$fw" || return 0; cannot 'Another tool changed the files\nCMU TUNE needs.'; return 0;;
     esac
     if ls "$BASE"/logs/rollback-*.txt >/dev/null 2>&1; then
-        if [ "$p1" != off ]; then do_fix; return 0; fi
-        waa_residue_first "$fw" || return 0
-        after_rollback && return 0   # records stay on the car: the usual screens follow
+        if [ "$p1" = off ]; then
+            waa_residue_first "$fw" || return 0
+            after_rollback && return 0   # records stay on the car: the usual screens follow
+        # installed again since a finished rollback (an install of an earlier version kept its
+        # records): they only wait for SAVE LOGS
+        elif rollback_done; then retire_rollbacks
+        else do_fix; return 0; fi
     fi
     rounds=0
     # BACK from a wireless screen, a held step and BACK from MORE return here; bounded in case a

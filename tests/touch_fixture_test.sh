@@ -655,6 +655,22 @@ touch_run 1; reset; echo result=incomplete > "$RB/rollback-7.txt"
 touch_run 1
 check 'unfinished rollback: FIX restores, AA DR follows, restarted' 'sm_is "$ORIG_SM" && ! prof_on && pin_ok && grep -q "Fixed. Restarting" "$DLOG" && restarted && [ ! -f "$RB/rollback-7.txt" ]'
 rm -rf "$U/cmutune-logs"; reset
+# 20b. a finished rollback (its record says result=restored, car/boot.sh) whose record could not be
+# saved, then a successful INSTALL (adv14c E1): the next entry is the usual first screen, never FIX
+# (FIX would undo the working install), and SAVE LOGS still takes the record to the USB
+printf '4\n0\n' | $SHELL_BIN "$U/cmutune/menu" >/dev/null 2>&1   # what the rollback leaves: phase 1 off, profiler on
+printf 'result=restored\nreason=two boots without UI confirmation\n' > "$RB/rollback-8.txt"
+rm -rf "$U/cmutune-logs"; : > "$U/cmutune-logs"   # the USB cannot take the save
+touch_run 0 1   # the notice: CLOSE; the first screen: INSTALL
+checkv 'finished rollback, record not saved, INSTALL: CMU TUNE on again, restarted' 'grep -q "not start twice); logs stay on car\." "$DLOG" && ct_on && restarted' 'grep -e "^screen" -e "^rollback" -e "^restart" "$LOG_U"'
+touch_run 0 0   # the next entry after the restart: MORE, CLOSE
+checkv 'finished rollback, then a working install: the next entry is the usual first screen, no FIX' '! grep -q "did not" "$DLOG" && grep -q "^screen: CMU TUNE .* button=MORE$" "$LOG_U" && grep -q "Everything is up to date" "$DLOG" && ct_on && ! restarted && left' 'grep "^screen" "$LOG_U"'
+rm -f "$U/cmutune-logs"; touch_run 1 0   # a USB that can be written: SAVE LOGS, LATER
+checkv 'finished rollback, then a working install: SAVE LOGS takes the record to the USB' 'ls "$U"/logs-*/cmu-tune/rollback-8.txt "$U"/logs-*/cmu-tune/seen/rollback-8.txt 2>/dev/null | grep -q . && grep -q "CMU TUNE  saved" "$DLOG" && ct_on' 'ls -R "$U"/logs-* | head -n 20; grep "^screen" "$LOG_U"'
+# the same record left in place by the install of an earlier version: it waits for SAVE LOGS in seen/
+printf 'result=restored\nreason=two boots without UI confirmation\n' > "$RB/rollback-9.txt"; touch_run 0 0
+check 'a finished rollback record an earlier install left: usual first screen, the record waits in seen/' '! grep -q "did not" "$DLOG" && [ -f "$RB/seen/rollback-9.txt" ] && [ ! -f "$RB/rollback-9.txt" ] && ct_on && ! restarted'
+printf '4\n2\n0\n' | $SHELL_BIN "$U/cmutune/menu" >/dev/null 2>&1; rm -rf "$U/cmutune-logs" "$U"/logs-* "$U"/mx5dr-logs-* "$RB/seen"; reset; repin
 # half-finished files: LATER changes nothing; FIX restores and restarts
 mkdir -p "$BK"; cp -p "$F/jci/sm/sm.conf" "$BK/jci__sm__sm.conf.orig"
 cp -p "$ORACLE/sm.conf" "$F/jci/sm/sm.conf"; echo stale > "$F/pin"

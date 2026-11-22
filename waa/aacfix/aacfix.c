@@ -64,7 +64,10 @@
 #define GST_MESSAGE_STATE_CHANGED 0x40
 #define GST_STATE_PLAYING 4
 #define ADTS_MAX 8191 /* the 13-bit frame length */
-#define DIR "/tmp/waa-aac"
+#ifndef WAA_AAC_DIR /* only the host test (waa/tests/aacfix/host_slots.c) moves it */
+#define WAA_AAC_DIR "/tmp/waa-aac"
+#endif
+#define DIR WAA_AAC_DIR
 #define GST_LIB "libgstreamer-0.10.so.0"
 #define PLAYER_LIB "libaap_adplayer.so"
 #define SLOTS 8
@@ -82,7 +85,8 @@ static struct {
 } C;
 /* per AAC player (g_mx): state 0 = the next buffer is the first after a Start (it may be a
  * configuration), 1 = later; cfg = prof/sfi/ch hold a valid configuration (kept over Stop/Start, gone
- * with the slot: a new player never inherits it) */
+ * with the slot: a new player never inherits it, also one at a freed player's address: the slot is
+ * cleared when the stock player registers a new AAC player's bus watch) */
 static struct { const void *player; int state, cfg; unsigned prof, sfi, ch; unsigned long age; long long last; } g_p[SLOTS];
 /* last: the player's previous media push since its Start (CLOCK_MONOTONIC ms; 0 none) */
 static unsigned long g_age;
@@ -336,6 +340,13 @@ EXPORT unsigned gst_bus_add_watch(void *bus, bus_fn func, void *user)
     }
     if (is_pcm_media(user)) count(&C.pcm_media_players);
     if (!is_aac(user)) return n_watch(bus, func, user);
+    int e = errno;
+    pthread_mutex_lock(&g_mx); /* a new player object (the stock player's construction): it may sit at a freed
+                                * player's address, and must not inherit that player's configuration */
+    for (int i = 0; i < SLOTS; i++)
+        if (g_p[i].player == user) memset(&g_p[i], 0, sizeof g_p[i]);
+    pthread_mutex_unlock(&g_mx);
+    errno = e;
     struct watch *w = malloc(sizeof *w); /* lives as long as the watch; one per player */
     if (!w) return n_watch(bus, func, user);
     w->orig = func;

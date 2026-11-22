@@ -16,6 +16,8 @@ Cases (the decoded audio goes to the ALSA stand-in, a raw file; a tone near 1 kH
   G  raw access units with two known arrival gaps (about 0.7 s and 1.3 s), adapter -> both measured
   H  raw access units, a Stop/Start pause, adapter -> the pause is not an arrival gap
   Q  PCM with a known arrival gap (about 1.1 s), adapter -> measured on the PCM media player
+  S  host_slots.c: the adapter built for the host in front of standin.c, a player object at a fixed address
+     (a replacement player at the same address, which the qemu allocator does not reproduce)
 Arrival gaps are checked against the driver's own clock, not against the planned sleeps: the driver records
 CLOCK_MONOTONIC just before and after each push (pushes.txt), and the adapter reads the same clock inside the
 push, so every gap the adapter can have measured lies in a known interval (plus 1 ms for its truncation to
@@ -155,6 +157,23 @@ def pause(ms):
     return struct.pack("<II", 0xFFFFFFFC, ms)
 
 
+def host_slots(work, report):
+    """host_slots.c: the adapter built for the host in front of standin.c (a fixed player address)."""
+    host = work / "host"
+    (host / "state").mkdir(parents=True, exist_ok=True)
+    flags = ["-std=gnu99", "-O1", "-Wall", "-Wextra", "-Werror"]
+    subprocess.run(["cc", *flags, "-fPIC", "-shared", "-o", str(host / "libaap_adplayer.so"), str(HERE / "standin.c")],
+                   check=True)
+    subprocess.run(["cc", *flags, "-fPIC", "-shared", f'-DWAA_AAC_DIR="{host / "state"}"', "-o",
+                    str(host / "libwaa-aacfix.so"), str(AACFIX / "aacfix.c"), "-ldl", "-lpthread"], check=True)
+    subprocess.run(["cc", *flags, "-rdynamic", "-o", str(host / "host_slots"), str(HERE / "host_slots.c"),
+                    f"-L{host}", "-laap_adplayer", f"-Wl,-rpath,{host}", "-ldl"], check=True)
+    r = subprocess.run([str(host / "host_slots"), str(host / "state")], capture_output=True, text=True, timeout=60,
+                       env={"PATH": "/usr/bin:/bin", "LD_PRELOAD": str(host / "libwaa-aacfix.so")})
+    (report / "S_host_slots.log").write_text(r.stdout + r.stderr)
+    return r.returncode == 0 and "SLOTS PASS" in r.stdout, r.stdout + r.stderr
+
+
 def run_case(args, work, report, name, frames, codec, adapter):
     for p in (work / "out.raw", work / "waa-aac/state", work / "pushes.txt"):
         if p.exists():
@@ -219,6 +238,8 @@ def main():
             if not cond:
                 fails.append(what)
 
+        ok, text = host_slots(work, report)
+        need(ok, "S the adapter's player slots on the host (standin.c, fixed player address):\n" + text.strip())
         n = len(raw)
         out, st, _ = run_case(args, work, report, "A_raw_stock", f_raw, 1, False)
         sec, hz = tone(out)
@@ -338,7 +359,7 @@ def main():
         if fails:
             print(f"FAIL aacfix gate: {len(fails)} case(s)", flush=True)
             return 1
-        print("PASS aacfix gate: A B B2 B3 B4 C D E F P G H Q", flush=True)
+        print("PASS aacfix gate: S A B B2 B3 B4 C D E F P G H Q", flush=True)
         return 0
 
 

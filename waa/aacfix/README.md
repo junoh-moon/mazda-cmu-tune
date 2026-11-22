@@ -13,7 +13,9 @@ What it touches: only players whose config codec word is AAC (1..2). Per player,
 front of the queue at each playback start, AudioDataWorkItem::run) and is taken only if it parses as an AAC-LC
 AudioSpecificConfig; every later buffer is an access unit. Before a configuration, and for a unit too large for
 ADTS, buffers pass unchanged and are counted. PCM players and every other call pass through untouched. The
-next definitions are resolved in the constructor.
+next definitions are resolved in the constructor. A configuration belongs to one player object: it is kept
+across that object's Stop/Start and dropped when the stock player registers a new AAC player's bus watch (its
+construction), so a new player at a freed player's address does not inherit it.
 
 Counters: `/tmp/waa-aac/state` (one line: `starts configs bad_config no_config wrapped adts oversize push_fail
 errors playing start_ms playing_ms aac_players pcm_media_players pcm_media_pushes aac_bytes pcm_bytes audio_ms
@@ -43,7 +45,9 @@ The timestamp aap_service passes with each push is not the phone's: `AudioDataWo
 phone's timestamp with its own `gettimeofday` just before the push, so phone-side lateness cannot be measured
 here and is not recorded.
 
-Gate: `waa/tests/aacfix/run.sh` (stock player under qemu-user; cases A B B2 B3 C D E F P G H Q in `gate.py`;
+Gate: `waa/tests/aacfix/run.sh` (stock player under qemu-user; cases A B B2 B3 B4 C D E F P G H Q in `gate.py`, and
+S: the adapter built for the host in front of `standin.c` with a player at a fixed address, for a replacement
+player at a freed player's address, which the qemu allocator does not reproduce;
 G, H and Q check the gap fields against the driver's own clock around each push, the byte totals exactly).
 Only the car can show: whether the phone opens the AAC sink, its bitrate (now in the row: `aac_bytes` over
 `audio_ms`), the i.MX6 decoder's timing and CPU, the real ALSA device and the audio manager's AudioActive, and

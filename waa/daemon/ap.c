@@ -262,6 +262,19 @@ int ap_release_journal(void)
     return rc;
 }
 
+/* At a cold boot the AP's private run directory does not exist (/var is /tmp/var, a RAM disk on
+   the car). Every record of ours lives in it (the request, the children's identities, the owned
+   address and rule markers, the locks), so a "down" there would only create it and release
+   nothing: about 1.1 s of spawns at ~33 s of uptime on the car (cmu-20261123-f7c4). 0: skip. */
+int ap_down_needed(void)
+{
+    if (access(setting("WAA_AP_RUN", "/var/run/waa-ap"), F_OK) && errno == ENOENT) {
+        note("ap_down skipped=no-run-dir");
+        return 0;
+    }
+    return 1;
+}
+
 int ap_down(void)
 {
     int rc = ap_release_journal();

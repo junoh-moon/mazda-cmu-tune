@@ -924,6 +924,20 @@ class Trial(unittest.TestCase):
         (self.ap / "stop").touch()
         self.logged("ap_worker_exit status=0", 3)
 
+    def test_cold_boot_has_no_down_to_run(self):
+        # A cold boot: /var is /tmp/var on the car (a RAM disk), so the AP's private run directory
+        # does not exist. Every record of ours (the request, the children's identities, the owned
+        # markers, the locks) lives there: "ap.sh down" would only create it and release nothing
+        # (about 1.1 s of spawns at ~33 s of uptime on the car, cmu-20261123-f7c4 daemon.log).
+        run = self.root / "cold-run"
+        self.env["WAA_AP_RUN"] = str(run)
+        self.start(ready=False)
+        self.logged("ap_start bds=")
+        wait_for((run / "calls").exists)
+        self.assertEqual((run / "calls").read_text().split()[0], "up", self.log())
+        self.assertIn("ap_down skipped=no-run-dir", self.log())
+        self.assertNotIn("ap_down_failed", self.log())
+
     def test_cleanup_can_finish_before_worker_reap(self):
         self.start()
         (self.ap / "exiting").touch()

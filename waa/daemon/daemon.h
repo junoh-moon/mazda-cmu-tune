@@ -100,6 +100,7 @@ int ap_start(void);
 #define AP_STATUS_GUARD_MS 10000 /* the AP guard's first look: nothing waits on it */
 int ap_status(char ip[16], char mac[18], unsigned *freq, int timeout);
 int ap_down(void);
+int ap_down_needed(void);
 void ap_log_sync(void);
 int ap_release_journal(void);
 int ap_worker_alive(void);

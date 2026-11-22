@@ -9,6 +9,7 @@ from pathlib import Path
 
 run = Path(os.environ["WAA_AP_RUN"])
 action = sys.argv[1]
+run.mkdir(mode=0o700, exist_ok=True)  # as ap.sh: every action creates the private run directory
 with (run / "calls").open("a") as f:
     print(action, file=f)
 if action == "up":

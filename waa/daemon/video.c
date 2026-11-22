@@ -1,0 +1,323 @@
+/* Video continuity rows (waa/daemon/README.md "Reading a parked trial"). Read-only: the source is the
+ * aap_service preload's state file /tmp/waa-aac/video (waa/aacfix/vidmon.c), read at each minute sample
+ * and at the session's end; nothing runs here between them. The preload keeps, per second of the
+ * monotonic clock (the clock of these rows), the frames that arrived at the stock video push (in), the
+ * decoded frames that reached the display sink's pad (out), their bytes and the largest frame, for the
+ * latest 64 seconds; per video session its gap counts and its ten longest gaps.
+ *
+ * A second with any event made the preload publish in that second, so a second after the newest
+ * published one and more than 3 s ago had no frame at all (the stream was quiet). Runs of at least
+ * five seconds without any frame on either side are idle (projection without video: the phone's own
+ * screen, a pause, the time before the first frame), counted apart from the rates.
+ * Rows:
+ *   video transport= n= idle= lost= in=min/p10/p50/max out=min/p10/p50/max in_lt=<20>/<10>/<run>@<ms>
+ *         out_lt=... frames=<in>/<out> burst_kib=<kib>@<ms> fmax_kib=<kib> [b500=<frames>/<kib>@<ms>
+ *         span=<arrival ms>/<phone ms>]   (each minute and at the end)
+ *   video_gap sid= at= ms= step= size= before= after= key= quiet= [context]   one per long arrival gap
+ *   video_out_gaps sid= at=<ms>/<gap>,...
+ *   video_session transport= sid= ... (at the end) */
+#define _GNU_SOURCE
+#include "video.h"
+#include <errno.h>
+#include <limits.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+enum { SECS = 64, WINDOW = 128, IDLE_RUN = 5, WORST = 10, MINUTE_GAPS = 3 };
+/* Every key read here: the aacfix gate checks that the real preload writes each of them. */
+static const char *const video_keys[] = {"vidmon", "pid", "probe", "sid", "ended", "starts", "frames", "out",
+                                         "bytes", "keys", "fails", "frame_max", "gap100", "gap250", "gap500",
+                                         "gap_max", "gap_at", "out_gap100", "out_gap250", "out_gap500", "out_max",
+                                         "out_at", "first_ms", "last_ms", "sec", "fin", "fout", "kib", "fmax",
+                                         "worst", "oworst", "burst"};
+enum { NKEYS = sizeof video_keys / sizeof *video_keys };
+static struct {
+    int on;
+    char transport[12];
+    long long done; /* the newest second already in a row */
+    long long rep[4]; /* pid, sid, frames, out of the record last written as video_session */
+    long long gap_pid, gap_sid, out_done; /* the record whose gaps are written; display gaps up to this time */
+    long long written[32];                /* the times of its arrival gaps already written (a ring) */
+    unsigned nwritten;
+} vd;
+static char text[4096];
+
+static const char *value(const char *key)
+{
+    size_t n = strlen(key);
+    for (const char *p = text; (p = strstr(p, key)); p += n)
+        if ((p == text || p[-1] == ' ') && p[n] == '=')
+            return p + n + 1;
+    return NULL;
+}
+static long long num(const char *key, long long fallback)
+{
+    const char *v = value(key);
+    char *end;
+    if (!v)
+        return fallback;
+    errno = 0;
+    long long x = strtoll(v, &end, 10);
+    return errno || end == v || (*end && *end != ' ' && *end != '\n') ? fallback : x;
+}
+/* a list of SECS numbers, oldest second first */
+static int list(const char *key, unsigned out[SECS])
+{
+    const char *v = value(key);
+    for (unsigned i = 0; v && i < SECS; i++) {
+        char *end;
+        unsigned long x = strtoul(v, &end, 10);
+        if (end == v || (i + 1 < SECS ? *end != ',' : *end && *end != ' ' && *end != '\n'))
+            return -1;
+        out[i] = (unsigned)x;
+        v = end + 1;
+    }
+    return v ? 0 : -1;
+}
+
+static int by_value(const void *a, const void *b)
+{
+    unsigned x = *(const unsigned *)a, y = *(const unsigned *)b;
+    return x < y ? -1 : x > y;
+}
+/* min/p10/p50/max and the seconds below 20 and 10 frames, the longest run below 20, the worst second */
+static int side(char *row, size_t cap, const char *name, const unsigned *v, const int *idle, const long long *sec,
+                unsigned n, char *lt, size_t ltcap)
+{
+    unsigned s[WINDOW], k = 0, lt20 = 0, lt10 = 0, run = 0, longest = 0;
+    long long worst = -1;
+    unsigned low = ~0u;
+    for (unsigned i = 0; i < n; i++) {
+        if (idle[i]) {
+            run = 0;
+            continue;
+        }
+        s[k++] = v[i];
+        lt20 += v[i] < 20, lt10 += v[i] < 10;
+        run = v[i] < 20 ? run + 1 : 0;
+        if (run > longest)
+            longest = run;
+        if (v[i] < low)
+            low = v[i], worst = sec[i];
+    }
+    qsort(s, k, sizeof *s, by_value);
+    snprintf(lt, ltcap, " %s_lt=%u/%u/%u@%lld", name, lt20, lt10, longest, worst * 1000);
+    return snprintf(row, cap, " %s=%u/%u/%u/%u", name, s[0], s[(k - 1) * 10 / 100], s[(k - 1) * 50 / 100],
+                    s[k - 1]);
+}
+
+static int read_state(void)
+{
+    char path[256];
+    snprintf(path, sizeof path, "%s/video", setting("WAA_AAC_DIR", "/tmp/waa-aac"));
+    if (read_text(path, text, sizeof text) <= 0 || num("vidmon", 0) != 1 || num("sec", -1) < 0)
+        return -1;
+    for (unsigned i = 0; i < NKEYS; i++) /* another layout: no row from it */
+        if (!value(video_keys[i]))
+            return -1;
+    return 0;
+}
+
+static void gap_rows(int end);
+static void minute_row(int end)
+{
+    long long now_s = wpp_now_ms() / 1000;
+    unsigned fin[SECS], fout[SECS], kib[SECS], fmax[SECS];
+    if (read_state() || list("fin", fin) || list("fout", fout) || list("kib", kib) || list("fmax", fmax)) {
+        note("video transport=%s state=none", vd.transport);
+        vd.done = now_s - 1;
+        return;
+    }
+    long long newest = num("sec", -1), limit = end ? newest : newest - 1, first = vd.done + 1;
+    int probe = num("probe", 0) > 0;
+    if (now_s - 3 > limit)
+        limit = now_s - 3; /* quiet since the newest publication: no frame in those seconds */
+    unsigned lost = 0, n = 0, in[WINDOW], out[WINDOW], k[WINDOW], m[WINDOW];
+    long long sec[WINDOW];
+    int idle[WINDOW];
+    if (limit - first + 1 > WINDOW) {
+        lost += (unsigned)(limit - WINDOW + 1 - first);
+        first = limit - WINDOW + 1;
+    }
+    for (long long s = first; s <= limit; s++) {
+        if (s < newest - SECS + 1) {
+            lost++;
+            continue;
+        }
+        unsigned i = (unsigned)(s - (newest - SECS + 1)), quiet = s > newest;
+        in[n] = quiet ? 0 : fin[i], out[n] = quiet ? 0 : fout[i];
+        k[n] = quiet ? 0 : kib[i], m[n] = quiet ? 0 : fmax[i];
+        sec[n++] = s;
+    }
+    if (limit >= first)
+        vd.done = limit;
+    unsigned idles = 0, used = 0;
+    for (unsigned i = 0; i < n;) { /* zero runs of IDLE_RUN seconds or more */
+        unsigned j = i;
+        while (j < n && !in[j] && (!probe || !out[j]))
+            j++;
+        for (unsigned x = i; x < j; x++)
+            idle[x] = j - i >= IDLE_RUN;
+        if (j - i >= IDLE_RUN)
+            idles += j - i;
+        if (j == i)
+            idle[j++] = 0;
+        i = j;
+    }
+    unsigned frames = 0, shown = 0, burst = 0, big = 0;
+    long long burst_at = -1;
+    for (unsigned i = 0; i < n; i++) {
+        used += !idle[i];
+        frames += in[i], shown += out[i];
+        if (k[i] > burst)
+            burst = k[i], burst_at = sec[i];
+        if (m[i] > big)
+            big = m[i];
+    }
+    char row[384], lt_in[48], lt_out[48] = "";
+    int at = snprintf(row, sizeof row, "video transport=%s n=%u idle=%u lost=%u", vd.transport, used, idles, lost);
+    if (used) {
+        at += side(row + at, sizeof row - at, "in", in, idle, sec, n, lt_in, sizeof lt_in);
+        if (probe)
+            at += side(row + at, sizeof row - at, "out", out, idle, sec, n, lt_out, sizeof lt_out);
+        else
+            at += snprintf(row + at, sizeof row - at, " out=n/a");
+        at += snprintf(row + at, sizeof row - at, "%s%s frames=%u/%u burst_kib=%u@%lld fmax_kib=%u", lt_in, lt_out,
+                       frames, shown, burst, burst_at * 1000, big);
+    }
+    /* the busiest 500 ms of a clock minute (minute/at/frames/kib/arrive_ms/phone_ms), in this row's seconds */
+    const char *b5 = value("burst");
+    long long best[6] = {0};
+    for (unsigned i = 0; b5 && i < 2; i++) {
+        long long f[6];
+        char *e = (char *)b5;
+        for (unsigned j = 0; j < 6; j++) {
+            errno = 0;
+            f[j] = strtoll(b5, &e, 10);
+            if (errno || e == b5 || (j < 5 ? *e != '/' : *e && !strchr(", \n", *e)))
+                b5 = NULL;
+            if (!b5)
+                break;
+            b5 = e + 1;
+        }
+        if (b5 && f[2] > 0 && f[1] >= first * 1000 && f[1] < (limit + 1) * 1000 && f[3] > best[3])
+            memcpy(best, f, sizeof best);
+        if (b5 && *e != ',')
+            break;
+    }
+    if (best[2])
+        at += snprintf(row + at, sizeof row - at, " b500=%lld/%lld@%lld span=%lld/%lld", best[2], best[3], best[1],
+                       best[4], best[5]);
+    note("%s", row);
+    gap_rows(end);
+}
+
+/* MERGE POINT for the daemon's own per-second context of a gap (power save, Bluetooth activity, TCP
+ * state, CPU, ...): a definition elsewhere in the daemon replaces this weak one. It gets the gap's time
+ * (the monotonic ms of the frame that ended it) and returns at most about 150 bytes of `key=value` fields
+ * (no leading space), or "" for none; the row keeps them after its own fields. */
+__attribute__((weak)) const char *video_gap_context(long long at_ms)
+{
+    (void)at_ms;
+    return "";
+}
+
+/* The preload's ten longest gaps of its record, each written once: at a minute those that ended more
+ * than 3 s ago (their following second is complete and published), at most MINUTE_GAPS a minute and the
+ * longest first, at the end the rest. Every entry of the final ten entered the list when it happened, so
+ * the rows hold the session's ten longest (and some that were later pushed out of it). */
+static void gap_rows(int end)
+{
+    long long pid = num("pid", -1), sid = num("sid", -1), limit = end ? LLONG_MAX : wpp_now_ms() - 3000;
+    if (pid != vd.gap_pid || sid != vd.gap_sid) {
+        vd.gap_pid = pid, vd.gap_sid = sid, vd.out_done = -1;
+        vd.nwritten = 0;
+    }
+    long long out_max = vd.out_done;
+    /* at/gap/size/before_frames/before_kib/after_frames/after_kib/key/quiet/step, longest first */
+    const char *v = value("worst");
+    for (unsigned i = 0, rows = 0; v && *v != '-' && i < WORST && (end || rows < MINUTE_GAPS); i++) {
+        long long f[10];
+        char *e = (char *)v;
+        for (unsigned j = 0; j < 10; j++) {
+            errno = 0;
+            f[j] = strtoll(v, &e, 10);
+            if (errno || e == v || (j < 9 ? *e != '/' : *e && !strchr(", \n", *e)))
+                return;
+            v = e + 1;
+        }
+        unsigned seen = 0;
+        for (unsigned k = 0; k < vd.nwritten && k < 32 && !seen; k++)
+            seen = vd.written[k] == f[0];
+        if (!seen && f[0] <= limit) {
+            const char *more = video_gap_context(f[0]);
+            note("video_gap sid=%lld at=%lld ms=%lld step=%lld size=%lld before=%lld/%lld after=%lld/%lld key=%lld "
+                 "quiet=%lld%s%s",
+                 sid, f[0], f[1], f[9], f[2], f[3], f[4], f[5], f[6], f[7], f[8], *more ? " " : "", more);
+            vd.written[vd.nwritten++ % 32] = f[0];
+            rows++;
+        }
+        if (*e != ',')
+            break;
+    }
+    char row[300];
+    int at = 0;
+    v = value("oworst"); /* at/gap */
+    for (unsigned i = 0; v && *v != '-' && i < WORST; i++) {
+        char *e;
+        long long t = strtoll(v, &e, 10), g = *e == '/' ? strtoll(e + 1, &e, 10) : -1;
+        if (g < 0 || (*e && !strchr(", \n", *e)))
+            break;
+        if (t > vd.out_done && t <= limit && at < (int)sizeof row - 32) {
+            at += snprintf(row + at, sizeof row - at, "%s%lld/%lld", at ? "," : "", t, g);
+            if (t > out_max)
+                out_max = t;
+        }
+        if (*e != ',')
+            break;
+        v = e + 1;
+    }
+    if (at)
+        note("video_out_gaps sid=%lld at=%s", sid, row);
+    vd.out_done = end ? out_max : limit > out_max ? limit : out_max;
+}
+
+static void session_rows(void)
+{
+    if (read_state()) {
+        note("video_session transport=%s none", vd.transport);
+        return;
+    }
+    long long id[4] = {num("pid", -1), num("sid", -1), num("frames", -1), num("out", -1)};
+    if (!memcmp(id, vd.rep, sizeof id)) { /* nothing new since the last session's row */
+        note("video_session transport=%s none", vd.transport);
+        return;
+    }
+    memcpy(vd.rep, id, sizeof id);
+    note("video_session transport=%s sid=%lld ended=%lld starts=%lld frames=%lld/%lld bytes=%lld keys=%lld "
+         "fails=%lld frame_max=%lld in_gaps=%lld/%lld/%lld in_max=%lld@%lld out_gaps=%lld/%lld/%lld "
+         "out_max=%lld@%lld first_ms=%lld last_ms=%lld probe=%lld",
+         vd.transport, id[1], num("ended", -1), num("starts", -1), id[2], id[3], num("bytes", -1), num("keys", -1),
+         num("fails", -1), num("frame_max", -1), num("gap100", -1), num("gap250", -1), num("gap500", -1),
+         num("gap_max", -1), num("gap_at", -1), num("out_gap100", -1), num("out_gap250", -1),
+         num("out_gap500", -1), num("out_max", -1), num("out_at", -1), num("first_ms", -1), num("last_ms", -1),
+         num("probe", -1));
+}
+
+void video_sample(const char *transport, enum sample_point point)
+{
+    if (point == SAMPLE_ACTIVE) {
+        vd.on = 1;
+        snprintf(vd.transport, sizeof vd.transport, "%s", transport);
+        vd.done = wpp_now_ms() / 1000 - 1;
+        return;
+    }
+    if (!vd.on || strcmp(vd.transport, transport))
+        return;
+    minute_row(point == SAMPLE_END);
+    if (point == SAMPLE_END) {
+        session_rows();
+        vd.on = 0;
+    }
+}

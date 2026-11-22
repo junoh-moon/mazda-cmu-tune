@@ -40,7 +40,8 @@ class Storage(unittest.TestCase):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.env = dict(os.environ, WAA_PROC=str(self.root / "proc"),
                         WAA_WLAN_SYS=str(self.root / "wlan"), WAA_DIR=str(self.root / "shim"),
-                        WAA_AP_RUN=str(self.root / "ap"), WAA_OEM_KEEP=str(self.root / "oem-keep"))
+                        WAA_AP_RUN=str(self.root / "ap"), WAA_OEM_KEEP=str(self.root / "oem-keep"),
+                        WAA_AAC_DIR=str(self.root / "aac"))
 
     def run_fixture(self, action, value="-", cut=None, rc=None):
         env = self.env.copy()
@@ -944,6 +945,7 @@ class Storage(unittest.TestCase):
                     self.assertIn(f" log_rotated_unexported bytes={self.SEG}\n", active.read_text())
 
     def test_ten_hours_then_saturation_keeps_the_newest_rows(self):
+        (self.root / "aac").mkdir(mode=0o700)  # the preload's video state (storage_fixture.c video_state)
         proc = self.root / "proc"
         (proc / "net").mkdir(parents=True)
         (proc / "loadavg").write_text("1.20 1.30 1.40\n")
@@ -989,6 +991,12 @@ class Storage(unittest.TestCase):
         self.assertIn(b"first_session_row", history)
         self.assertIn(b"last_session_row", history)
         self.assertEqual(history.count(b"sample=minute"), 600)
+        # The video rows at their car length: one a minute and the session's end rows (waa/daemon/video.c).
+        self.assertEqual(history.count(b" video transport=wireless n=60 idle=0 lost=0 in=30/30/30/30 "), 600)
+        self.assertEqual(history.count(b" b500=31/1180@"), 600)
+        self.assertEqual(history.count(b" video_session transport=wireless sid=1 "), 1)
+        self.assertEqual(history.count(b" video_gap sid=1 "), 10)
+        self.assertEqual(history.count(b" video_out_gaps sid=1 "), 1)
         costs = collections.Counter()
         for row in history.splitlines(keepends=True):
             costs[row.split()[1].decode()] += len(row)

@@ -16,6 +16,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 #include "../shim/sha256.h"
+#include "video.h"
 
 /* The CMU has two cores; bound output on
    development hosts. Linux's aggregate row still includes every online CPU. */
@@ -189,7 +190,7 @@ static void irq_sample(const char *transport)
         }
         p += strspn(p, " \t");
         p[strcspn(p, "\n")] = 0;
-        /* vpu: the decoder's interrupt, about one per decoded frame. */
+        /* vpu: the decoder's interrupt; not a frame count (car 2026-11-23: 5550 against 2427 rendered frames). */
         if (i == cpus && (strcasestr(p, "wl12") || strcasestr(p, "wlcore") || strcasestr(p, "vpu") ||
             strcasestr(p, "sdio") || strcasestr(p, "sdhc") || strcasestr(p, "mmc") ||
             strcasestr(p, "usb") || strcasestr(p, "ehci") || strcasestr(p, "ci_hdrc") ||
@@ -727,6 +728,7 @@ void link_tick(int64_t *until)
 void resource_sample(const char *transport, enum sample_point point)
 {
     struct snapshot *start = !strcmp(transport, "wired") ? &wired : &wireless;
+    video_sample(transport, point); /* video.c: the preload's video rows */
     if (start == &wireless) {
         if (point == SAMPLE_ACTIVE)
             link_start();

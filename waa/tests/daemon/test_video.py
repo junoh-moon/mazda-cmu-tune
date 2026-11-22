@@ -1,0 +1,130 @@
+"""Runs video_fixture.c (the daemon's video rows, waa/daemon/video.c) in a private temporary directory.
+Usage: test_video.py <video_fixture executable>
+
+The state lines below are written in the layout of the aap_service preload (waa/aacfix/vidmon.c); the
+aacfix gate (waa/tests/aacfix/gate.py case V) checks that the real preload, driving the stock video push
+under qemu, writes every key video.c reads (video_keys), so this stand-in cannot drift from it unseen."""
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+
+FIXTURE = None
+SECS = 64
+
+
+def state(newest, fin, fout, kib, fmax, **extra):
+    """A preload state line: per-second lists for the 64 seconds ending at `newest` (dicts second -> value,
+    absent seconds 0) and the session counters."""
+    first = newest - SECS + 1
+    row = dict(vidmon=1, pid=4242, resolved=1, probe=1, sid=1, ended=0, starts=1, frames=0, out=0, bytes=0,
+               keys=0, fails=0, frame_max=0, gap100=0, gap250=0, gap500=0, gap_max=0, gap_at=0, out_gap100=0,
+               out_gap250=0, out_gap500=0, out_max=0, out_at=0, first_ms=0, last_ms=0, sec=newest)
+    row.update(extra)
+    for name, values in (("fin", fin), ("fout", fout), ("kib", kib), ("fmax", fmax)):
+        row[name] = ",".join(str(values.get(s, 0)) for s in range(first, newest + 1))
+    row.setdefault("burst", "0/0/0/0/0/0,0/0/0/0/0/0")
+    row.setdefault("worst", "-")
+    row.setdefault("oworst", "-")
+    return " ".join(f"{k}={v}" for k, v in row.items())
+
+
+class VideoRows(unittest.TestCase):
+    def run_script(self, lines):
+        with tempfile.TemporaryDirectory(prefix="waa-video-") as name:
+            root = Path(name)
+            (root / "aac").mkdir(mode=0o700)
+            env = dict(os.environ, WAA_AAC_DIR=str(root / "aac"))
+            r = subprocess.run([FIXTURE], input="\n".join(lines) + "\n", cwd=root, env=env, capture_output=True,
+                               text=True, timeout=60)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            log = root / "daemon.log"
+            return [x.split(" ", 1) for x in log.read_text().splitlines()] if log.exists() else []
+
+    def test_minutes_stall_quiet_lost_and_session_end(self):
+        # A minute with a stall: 30 frames a second arrive, then 12, 0, 0, 5 (the display one fewer, then
+        # 10, 0, 0, 3); a 412 KiB second and a 96 KiB frame in second 130.
+        fin = {s: 30 for s in range(100, 160)}
+        fin.update({120: 12, 121: 0, 122: 0, 123: 5, 160: 7})
+        fout = {s: 29 for s in range(100, 160)}
+        fout.update({120: 10, 121: 0, 122: 0, 123: 3, 160: 7})
+        kib = {s: 100 for s in range(100, 160)}
+        kib.update({130: 412, 160: 20})
+        fmax = {s: 20 for s in range(100, 160)}
+        fmax.update({130: 96, 160: 15})
+        # The busiest 500 ms of clock minute 2: 25 frames, 600 KiB, arrived over 480 ms, made over 800 ms.
+        a = state(160, fin, fout, kib, fmax, burst="2/130200/25/600/480/800,1/0/0/0/0/0")
+        late = state(400, {s: 30 for s in range(337, 401)}, {s: 30 for s in range(337, 401)},
+                     {s: 50 for s in range(337, 401)}, {s: 10 for s in range(337, 401)},
+                     sid=3, ended=1, starts=2, frames=2000, out=1990, bytes=20000000, keys=12, frame_max=98765,
+                     gap100=5, gap250=2, gap500=1, gap_max=612, gap_at=350000, out_gap100=6, out_gap250=3,
+                     out_gap500=1, out_max=700, out_at=350100, first_ms=100500, last_ms=400900,
+                     # longest first; the 612 ms gap is a quiet screen (the phone's own step 600 ms), the
+                     # others frames made on time (33 ms) that arrived late
+                     worst="350000/612/48213/25/176/30/390/1/15000/600,360000/300/4000/30/90/29/88/0/-1/33,"
+                           "370000/150/4100/31/95/30/90/0/-1/33,340000/130/3500/30/85/30/88/0/-1/33,"
+                           "399500/120/3000/30/80/2/6/0/-1/33",
+                     burst="6/361000/20/300/450/460,5/350000/30/700/400/990",
+                     oworst="350100/700,360100/280")
+        rows = self.run_script([
+            "t 100000", "s wireless active", f"w {a}",
+            "t 161500", "s wireless minute",   # seconds 100..159; 160 is still the preload's current second
+            "t 221500", "s wireless minute",   # nothing published since: 160, then 58 seconds without a frame
+            f"w {late}", "t 401500", "s wireless minute",  # three minutes late: only the ring's 64 s are left
+            "t 402500", "s wireless end",
+            "t 500000", "s wireless active", "t 501000", "s wireless end",  # the same record again
+        ])
+        self.assertEqual(rows, [
+            ["161500", "video transport=wireless n=60 idle=0 lost=0 in=0/30/30/30 out=0/29/29/29 "
+                       "in_lt=4/3/4@121000 out_lt=4/3/4@121000 frames=1697/1637 burst_kib=412@130000 fmax_kib=96 "
+                       "b500=25/600@130200 span=480/800"],
+            ["221500", "video transport=wireless n=1 idle=58 lost=0 in=7/7/7/7 out=7/7/7/7 in_lt=1/1/1@160000 "
+                       "out_lt=1/1/1@160000 frames=7/7 burst_kib=20@160000 fmax_kib=15"],
+            ["401500", "video transport=wireless n=63 idle=0 lost=118 in=30/30/30/30 out=30/30/30/30 "
+                       "in_lt=0/0/0@337000 out_lt=0/0/0@337000 frames=1890/1890 burst_kib=50@337000 fmax_kib=10 "
+                       "b500=30/700@350000 span=400/990"],
+            # gaps written once, when their following second is complete (3 s), at most three a minute,
+            # longest first: the one at 340 s waits for the end with the one at 399.5 s
+            ["401500", "video_gap sid=3 at=350000 ms=612 step=600 size=48213 before=25/176 after=30/390 key=1 "
+                       "quiet=15000"],
+            ["401500", "video_gap sid=3 at=360000 ms=300 step=33 size=4000 before=30/90 after=29/88 key=0 quiet=-1"],
+            ["401500", "video_gap sid=3 at=370000 ms=150 step=33 size=4100 before=31/95 after=30/90 key=0 quiet=-1"],
+            ["401500", "video_out_gaps sid=3 at=350100/700,360100/280"],
+            ["402500", "video transport=wireless n=1 idle=0 lost=0 in=30/30/30/30 out=30/30/30/30 "
+                       "in_lt=0/0/0@400000 out_lt=0/0/0@400000 frames=30/30 burst_kib=50@400000 fmax_kib=10"],
+            ["402500", "video_gap sid=3 at=340000 ms=130 step=33 size=3500 before=30/85 after=30/88 key=0 quiet=-1"],
+            ["402500", "video_gap sid=3 at=399500 ms=120 step=33 size=3000 before=30/80 after=2/6 key=0 quiet=-1"],
+            ["402500", "video_session transport=wireless sid=3 ended=1 starts=2 frames=2000/1990 bytes=20000000 "
+                       "keys=12 fails=0 frame_max=98765 in_gaps=5/2/1 in_max=612@350000 out_gaps=6/3/1 "
+                       "out_max=700@350100 first_ms=100500 last_ms=400900 probe=1"],
+            ["501000", "video transport=wireless n=0 idle=0 lost=0"],
+            ["501000", "video_session transport=wireless none"],
+        ])
+        for _, row in rows:
+            self.assertLess(len(row) + 12, 384, row)  # storage.c's row limit, with the time prefix
+
+    def test_no_state_other_transport_no_probe_and_foreign_layout(self):
+        steady = state(760, {s: 25 for s in range(697, 761)}, {}, {s: 60 for s in range(697, 761)},
+                       {s: 9 for s in range(697, 761)}, probe=0)
+        rows = self.run_script([
+            "rm", "t 600000", "s wired active",
+            "t 660000", "s wireless minute",  # another transport's sample: not this session's
+            "s wired minute", "t 661000", "s wired end",
+            f"w {steady}", "t 700000", "s wireless active", "t 761500", "s wireless minute",
+            f"w {steady.replace(' oworst=-', '')}", "t 821500", "s wireless minute",
+        ])
+        self.assertEqual(rows, [
+            ["660000", "video transport=wired state=none"],
+            ["661000", "video transport=wired state=none"],
+            ["661000", "video_session transport=wired none"],
+            ["761500", "video transport=wireless n=60 idle=0 lost=0 in=25/25/25/25 out=n/a in_lt=0/0/0@700000 "
+                       "frames=1500/0 burst_kib=60@700000 fmax_kib=9"],
+            ["821500", "video transport=wireless state=none"],
+        ])
+
+
+if __name__ == "__main__":
+    FIXTURE = sys.argv.pop(1)
+    unittest.main()

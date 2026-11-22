@@ -320,20 +320,23 @@ with tempfile.TemporaryDirectory(prefix="waa-ap-teardown-") as tmp:
 
 # The three layers that wait for a stop stay ordered, inner < middle < outer: "down"'s wait for
 # the supervisor (plus about 3 s for its own start and cleanup) < the daemon's bound on "down"
-# (waa/daemon/ap.c; it may run "down" twice, after retiring its own worker) < stop_waa.sh's
+# (waa/daemon/ap.c; it may run "down" twice, and between the two it waits AP_CLEANUP_WAIT_MS for a
+# cleanup that still holds the session lock before retiring its own worker) < stop_waa.sh's
 # bounds (45 s on a lone "down", 100 s on the daemon's stop entry, 120 s for the daemon's exit,
 # which also waits up to 14 s for the offer's retirement).
 root = ap.parents[2]
 down_wait = int(re.search(r"^down_wait=(\d+)$", ap.read_text(), re.M)[1])
-daemon_ms = int(re.search(r'command\("down", (\d+),', (root / "waa/daemon/ap.c").read_text())[1])
+ap_c = (root / "waa/daemon/ap.c").read_text()
+daemon_ms = int(re.search(r'command\("down", (\d+),', ap_c)[1])
+cleanup_wait_ms = int(re.search(r"AP_CLEANUP_WAIT_MS = (\d+)", ap_c)[1])
 stop_waa = (root / "aa-dr/packaging/stop_waa.sh").read_text()
 lone = int(re.search(r'busybox timeout -t (\d+) -s KILL "\$ap" down', stop_waa)[1])
 entry = int(re.search(r'busybox timeout -t (\d+) -s KILL "\$BASE/waa/waa-daemon" --reconcile-stop', stop_waa)[1])
 limit = int(re.search(r"^limit=(\d+)$", stop_waa, re.M)[1])
 assert down_wait * 1000 + 3000 <= daemon_ms, (down_wait, daemon_ms)
 assert down_wait + 3 <= lone, (down_wait, lone)
-assert 2 * daemon_ms + 1000 <= entry * 1000, (daemon_ms, entry)
-assert 2 * daemon_ms + 1000 + 14000 <= limit * 1000, (daemon_ms, limit)
+assert 2 * daemon_ms + cleanup_wait_ms + 1000 <= entry * 1000, (daemon_ms, cleanup_wait_ms, entry)
+assert 2 * daemon_ms + cleanup_wait_ms + 1000 + 14000 <= limit * 1000, (daemon_ms, cleanup_wait_ms, limit)
 print("PASS teardown releases the phone while the AP runs, waits for hostapd, logs and counts kernel faults;"
       " the channel-switch probe runs once at an owner's stop with the phone joined, bounded, never at a fault"
       " or when the stop's budget is spent; down waits for the slowest teardown; stop bounds ordered")

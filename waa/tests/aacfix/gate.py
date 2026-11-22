@@ -50,7 +50,9 @@ Cases (the decoded audio goes to the ALSA stand-in, a raw file; a tone near 1 kH
      guard unarmed
   VH host_video.c: vidmon.c built for the host (AddressSanitizer) in front of vstandin.c, the arrival hook and the
      display probe on two threads: a publication stalled in a slow state directory does not hold up the display
-     probe, and the probe itself never publishes (the arrival side, play and deinit do)
+     probe, and the probe itself never publishes (the arrival side, play and deinit do); ten gaps with extreme phone
+     timestamps: written whole with the car's 4096-byte line, and nothing written (no cut line, no write past the
+     buffer) when built with a smaller line buffer
 Arrival gaps are checked against the driver's own clock, not against the planned sleeps: the driver records
 CLOCK_MONOTONIC just before and after each push (pushes.txt), and the adapter reads the same clock inside the
 push, so every gap the adapter can have measured lies in a known interval (plus 1 ms for its truncation to
@@ -234,13 +236,20 @@ def host_video(work, report):
     flags = ["-std=gnu99", "-O1", "-Wall", "-Wextra", "-Werror", "-fsanitize=address", "-fno-omit-frame-pointer"]
     subprocess.run(["cc", *flags, "-fPIC", "-shared", "-o", str(host / "libvstandin.so"), str(HERE / "vstandin.c")],
                    check=True)
-    subprocess.run(["cc", *flags, f'-DWAA_AAC_DIR="{host / "state"}"', "-o", str(host / "host_video"),
-                    str(HERE / "host_video.c"), str(AACFIX / "vidmon.c"), f"-L{host}", "-lvstandin",
-                    f"-Wl,-rpath,{host}", "-ldl", "-lpthread"], check=True)
-    r = subprocess.run([str(host / "host_video"), str(host / "state")], capture_output=True, text=True, timeout=60,
-                       env={"PATH": "/usr/bin:/bin", "ASAN_OPTIONS": "detect_leaks=0"})
-    (report / "VH_host_video.log").write_text(r.stdout + r.stderr)
-    return r.returncode == 0 and "VIDEO PASS" in r.stdout, r.stdout + r.stderr
+    ok, text = True, ""
+    # the car's line buffer, then a smaller one (the line of ten extreme gaps does not fit: nothing is written)
+    for name, extra in (("host_video", []), ("host_video_small", ["-DVIDMON_LINE=1024", "small"])):
+        for f in (host / "state").iterdir():
+            f.unlink()
+        subprocess.run(["cc", *flags, f'-DWAA_AAC_DIR="{host / "state"}"', *extra[:1], "-o", str(host / name),
+                        str(HERE / "host_video.c"), str(AACFIX / "vidmon.c"), f"-L{host}", "-lvstandin",
+                        f"-Wl,-rpath,{host}", "-ldl", "-lpthread"], check=True)
+        r = subprocess.run([str(host / name), str(host / "state"), *extra[1:]], capture_output=True, text=True,
+                           timeout=60, env={"PATH": "/usr/bin:/bin", "ASAN_OPTIONS": "detect_leaks=0"})
+        (report / f"VH_{name}.log").write_text(r.stdout + r.stderr)
+        ok = ok and r.returncode == 0 and "VIDEO PASS" in r.stdout
+        text += f"{name}:\n" + r.stdout + r.stderr[-3000:]
+    return ok, text
 
 
 def run_case(args, work, report, name, frames, codec, adapter, extra=(), oem=False):

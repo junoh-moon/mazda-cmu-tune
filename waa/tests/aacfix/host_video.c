@@ -1,6 +1,6 @@
 /* Test only (host): the video measurement (waa/aacfix/vidmon.c, compiled into this program with its state directory
  * moved into a temporary one) in front of vstandin.c. Run by gate.py:
- *   host_video <state dir>
+ *   host_video <state dir> [small]   (small: built with -DVIDMON_LINE=1024)
  * The car's two video threads are two threads here: the arrival hook (aap_service's video worker, the stock push)
  * and the display probe (the sink's streaming thread). The state directory can be made slow: mkdir, the first call
  * of every publication, is this program's own (the preload's call lands here) and sleeps when asked, as a stalled
@@ -124,6 +124,37 @@ static void probe_no_io(probe_cb shown)
     printf("ok the display probe makes no publication (%u frames over 1.3 s); the deinit publishes its counts\n", n);
 }
 
+/* the phone's timestamps are untrusted: ten long gaps whose phone steps are 17-digit numbers make the longest line
+ * the record can have. Built with the line's buffer as on the car (4096) the deinit writes all of it; built with a
+ * smaller buffer (VIDMON_LINE, argv[2] "small") the line does not fit and NOTHING is written (no cut line, no write
+ * past the buffer: AddressSanitizer) */
+static void extreme(int small)
+{
+    char path[512], buf[8192];
+    push(0); /* a new record */
+    long long sid = state("sid");
+    for (int i = 1; i <= 11; i++) {
+        usleep(130000); /* a gap over 100 ms: one of the ten longest */
+        push(i % 2 ? 0x8000000000000000ull : 0);
+    }
+    gst_media_video_player_deinit((void *)1, 0, 0, 0);
+    snprintf(path, sizeof path, "%s/video", dir);
+    FILE *f = fopen(path, "r");
+    size_t n = f ? fread(buf, 1, sizeof buf - 1, f) : 0;
+    if (f) fclose(f);
+    buf[n] = 0;
+    int whole = n && buf[n - 1] == '\n' && strstr(buf, " burst=") && !strchr(buf, '\n')[1];
+    CHECK(whole, "the state is not one whole line (%zu bytes): %s", n, buf);
+    if (small) {
+        CHECK(!(state("sid") == sid && state("ended") == 1), "a line longer than the buffer was written (%zu bytes)", n);
+        printf("ok a line longer than the buffer is not written: the previous whole line stays (%zu bytes)\n", n);
+    } else {
+        CHECK(state("sid") == sid && state("ended") == 1 && n < 4096 && strstr(buf, "/-9223372036854775"),
+              "the longest line was not written whole (%zu bytes): %s", n, buf);
+        printf("ok ten gaps with extreme phone steps: the line is written whole (%zu of 4096 bytes)\n", n);
+    }
+}
+
 int main(int argc, char **argv)
 {
     if (argc < 2) return 2;
@@ -135,6 +166,7 @@ int main(int argc, char **argv)
     if (!shown) { printf("FAIL no display probe registered\nVIDEO FAIL\n"); return 1; }
     probe_not_held(shown);
     probe_no_io(shown);
+    extreme(argc > 2 && !strcmp(argv[2], "small"));
     printf(fails ? "VIDEO FAIL\n" : "VIDEO PASS\n");
     return fails != 0;
 }

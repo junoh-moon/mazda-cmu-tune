@@ -238,6 +238,7 @@ static void publish_locked(void)
         C.gap_max, C.gap_at, C.unit_ms, C.push_wait, C.wait_run, g_slot.player != 0, C.pcm_starts, C.slot_moved,
         C.reactivated, g_offer == 1 ? "aac" : g_offer == 2 ? "stock" : "-", g_offer != 1 ? "-" : g_first ? "aac" : "pcm", C.defaulted,
         C.asc[0] ? C.asc : "-");
+    if (n < 0 || n >= (int)sizeof b) return; /* never a cut line (the longest is under 800 bytes) */
     int fd = open(DIR "/state.tmp", O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0600);
     if (fd < 0) return;
     int ok = write(fd, b, (size_t)n) == n;

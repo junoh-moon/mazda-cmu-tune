@@ -48,6 +48,9 @@
 #define VD_LIB "libaap_vdplayer.so"
 #define GST_LIB "libgstreamer-0.10.so.0"
 enum { SECS = 64, RECENT = 128, WORST = 10, BIG = 32768 };
+#ifndef VIDMON_LINE /* the state line's buffer; only the host test (waa/tests/aacfix/host_video.c) makes it smaller */
+#define VIDMON_LINE 4096
+#endif
 
 typedef int (*vpush_fn)(void *, int, const uint8_t *, size_t, uint32_t, uint32_t);
 typedef int (*vcall_fn)(void *, int, int, int);
@@ -200,41 +203,46 @@ static void write_snap(void)
     struct stat st;
     if (mkdir(DIR, 0700) && errno != EEXIST) return;
     if (lstat(DIR, &st) || !S_ISDIR(st.st_mode) || st.st_uid != geteuid() || (st.st_mode & 077)) return;
-    static char b[4096];
+    static char b[VIDMON_LINE];
     struct gap w[WORST];
-    int at = snprintf(b, sizeof b,
+    /* each piece stops the line when the buffer is full: nothing is written then (a cut line would mislead the
+     * daemon; the phone's timestamps are untrusted). Ten gaps with extreme phone steps make about 1.4 KB
+     * (host_video.c). */
+#define ADD(x) do { at += (x); if (at >= (int)sizeof b - 1) return; } while (0)
+    int at = 0;
+    ADD(snprintf(b, sizeof b,
         "vidmon=1 pid=%d resolved=%d probe=%u sid=%u ended=%u starts=%u frames=%u out=%u bytes=%llu keys=%u "
         "fails=%u frame_max=%u gap100=%u gap250=%u gap500=%u gap_max=%u gap_at=%lld out_gap100=%u out_gap250=%u "
         "out_gap500=%u out_max=%u out_at=%lld first_ms=%lld last_ms=%lld sec=%lld fin=",
         (int)getpid(), n_push && n_play && n_deinit && n_make && n_pad && n_probe && n_unref, s_probes, S.sid, S.ended,
         S.starts, S.in.frames, S.out.frames, S.bytes, S.keys, S.fails, S.frame_max, S.in.g100, S.in.g250,
         S.in.g500, S.in.max, S.in.at, S.out.g100, S.out.g250, S.out.g500, S.out.max, S.out.at, S.first_ms,
-        S.last_ms, S.sec);
-    at += list(b + at, sizeof b - at, S.fin, 0);
-    at += snprintf(b + at, sizeof b - at, " fout=");
-    at += list(b + at, sizeof b - at, S.fout, 0);
-    at += snprintf(b + at, sizeof b - at, " kib=");
-    at += list(b + at, sizeof b - at, S.bsec, 1024);
-    at += snprintf(b + at, sizeof b - at, " fmax=");
-    at += list(b + at, sizeof b - at, S.msec, 1024);
+        S.last_ms, S.sec));
+    ADD(list(b + at, sizeof b - at, S.fin, 0));
+    ADD(snprintf(b + at, sizeof b - at, " fout="));
+    ADD(list(b + at, sizeof b - at, S.fout, 0));
+    ADD(snprintf(b + at, sizeof b - at, " kib="));
+    ADD(list(b + at, sizeof b - at, S.bsec, 1024));
+    ADD(snprintf(b + at, sizeof b - at, " fmax="));
+    ADD(list(b + at, sizeof b - at, S.msec, 1024));
     /* at/gap/size/before_frames/before_kib/after_frames/after_kib/key/quiet/step, longest first */
     memcpy(w, S.in.w, sizeof w);
     qsort(w, S.in.n, sizeof *w, by_gap);
-    at += snprintf(b + at, sizeof b - at, " worst=%s", S.in.n ? "" : "-");
-    for (unsigned i = 0; i < S.in.n && at < (int)sizeof b; i++)
-        at += snprintf(b + at, sizeof b - at, "%s%lld/%u/%u/%u/%u/%u/%u/%u/%lld/%lld", i ? "," : "", w[i].at,
+    ADD(snprintf(b + at, sizeof b - at, " worst=%s", S.in.n ? "" : "-"));
+    for (unsigned i = 0; i < S.in.n; i++)
+        ADD(snprintf(b + at, sizeof b - at, "%s%lld/%u/%u/%u/%u/%u/%u/%u/%lld/%lld", i ? "," : "", w[i].at,
                        w[i].gap, w[i].size, w[i].bf, (w[i].bb + 1023) / 1024, w[i].af, (w[i].ab + 1023) / 1024,
-                       w[i].key, w[i].quiet, w[i].step);
+                       w[i].key, w[i].quiet, w[i].step));
     memcpy(w, S.out.w, sizeof w);
     qsort(w, S.out.n, sizeof *w, by_gap);
-    at += snprintf(b + at, sizeof b - at, " oworst=%s", S.out.n ? "" : "-");
-    for (unsigned i = 0; i < S.out.n && at < (int)sizeof b; i++)
-        at += snprintf(b + at, sizeof b - at, "%s%lld/%u", i ? "," : "", w[i].at, w[i].gap);
-    at += snprintf(b + at, sizeof b - at, " burst=");
-    for (unsigned i = 0; i < 2 && at < (int)sizeof b; i++) /* minute/at/frames/kib/arrive_ms/phone_ms */
-        at += snprintf(b + at, sizeof b - at, "%s%lld/%lld/%u/%u/%u/%u", i ? "," : "", S.b[i].minute, S.b[i].at,
-                       S.b[i].frames, (S.b[i].bytes + 1023) / 1024, S.b[i].arrive, S.b[i].phone);
-    if (at >= (int)sizeof b - 1) return;
+    ADD(snprintf(b + at, sizeof b - at, " oworst=%s", S.out.n ? "" : "-"));
+    for (unsigned i = 0; i < S.out.n; i++)
+        ADD(snprintf(b + at, sizeof b - at, "%s%lld/%u", i ? "," : "", w[i].at, w[i].gap));
+    ADD(snprintf(b + at, sizeof b - at, " burst="));
+    for (unsigned i = 0; i < 2; i++) /* minute/at/frames/kib/arrive_ms/phone_ms */
+        ADD(snprintf(b + at, sizeof b - at, "%s%lld/%lld/%u/%u/%u/%u", i ? "," : "", S.b[i].minute, S.b[i].at,
+                       S.b[i].frames, (S.b[i].bytes + 1023) / 1024, S.b[i].arrive, S.b[i].phone));
+#undef ADD
     b[at++] = '\n';
     int fd = open(DIR "/video.tmp", O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0600);
     if (fd < 0) return;

@@ -35,6 +35,7 @@ def finished(path, data):
 
 
 class Storage(unittest.TestCase):
+    SEG = 2048 * 1024  # storage.c LOG_SEGMENT (test_one_segment_holds_ten_hours_at_the_limit)
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.env = dict(os.environ, WAA_PROC=str(self.root / "proc"),
@@ -342,7 +343,7 @@ class Storage(unittest.TestCase):
         rows = self.rows()[1:]
         self.assertEqual(len(rows), 120)
         hour = log.stat().st_size - before
-        self.assertLess(hour, 120 * 140, hour)  # under 17 KiB an hour, against the 2.5 MiB log cap
+        self.assertLess(hour, 120 * 140, hour)  # under 17 KiB an hour, against the 4 MiB log cap
 
     def test_oversize_segment_is_skipped_and_named(self):
         self.ring([40000, 300 * 1024, 30000])
@@ -829,14 +830,14 @@ class Storage(unittest.TestCase):
         old, active = self.root / "daemon.log.1", self.root / "daemon.log"
         old.write_bytes(b"a" * 32768)
         active.write_bytes(b"b" * 32768)
-        for _ in range(3):
+        for _ in range(4):  # about 672 KB each at the rate limit
             self.run_fixture("burst")
         self.assertEqual(old.read_bytes(), b"a" * 32768)
         self.assertTrue(active.read_bytes().startswith(b"b" * 32768))
-        self.assertGreater(active.stat().st_size, 1280 * 1024)
+        self.assertGreater(active.stat().st_size, self.SEG)
         # The legacy share was spent before anything was dropped.
         self.assertNotIn(b"log_rotated_unexported", active.read_bytes())
-        self.assertLessEqual(active.stat().st_size + old.stat().st_size, 2560 * 1024)
+        self.assertLessEqual(active.stat().st_size + old.stat().st_size, 2 * self.SEG)
 
     def test_reclaimed_legacy_segment_keeps_the_combined_cap(self):
         # codex-b #6: a legacy 32 KiB sealed log let the active one grow to
@@ -845,17 +846,36 @@ class Storage(unittest.TestCase):
         # the cap. When that rest is full the large sealed log is the oldest
         # segment and goes, named by the marker row (fable-b F6).
         old, active = self.root / "daemon.log.1", self.root / "daemon.log"
-        active.write_bytes(b"b" * 2588299)
+        large = 2 * self.SEG - 33141  # 2588299 with the 1.25 MiB segments
+        active.write_bytes(b"b" * large)
         self.run_fixture("burst")
-        self.assertLessEqual(old.stat().st_size, 2560 * 1024 - 2588299)
+        self.assertLessEqual(old.stat().st_size, 2 * self.SEG - large)
         self.assertNotIn(b"bbbb", old.read_bytes() + active.read_bytes())
-        self.assertLessEqual(active.stat().st_size + old.stat().st_size, 2560 * 1024)
-        self.assertEqual(active.read_bytes().count(b" log_rotated_unexported bytes=2588299\n"), 1)
+        self.assertLessEqual(active.stat().st_size + old.stat().st_size, 2 * self.SEG)
+        self.assertEqual(active.read_bytes().count(f" log_rotated_unexported bytes={large}\n".encode()), 1)
         self.assertNotIn(b"log_capacity_reached", active.read_bytes())
+
+    def test_one_segment_holds_ten_hours_at_the_limit(self):
+        """The owner requires 10 h of the car's logs at all times. Just after a
+        rotation only the sealed segment is left: it must hold 10 h of rows at
+        the sustained rate limit after a full burst (arithmetic on storage.c's
+        own constants, so a change of the rate or the size breaks it)."""
+        source = (Path(__file__).resolve().parents[2] / "daemon/storage.c").read_text()
+        consts = re.search(r"enum \{ LOG_SEGMENT = (\d+) \* (\d+), BURST_BYTES = (\d+), "
+                           r"BYTES_PER_SEC = (\d+) \};", source)
+        reserve = re.search(r"const off_t reserve = (\d+);", source)
+        self.assertTrue(consts and reserve, "storage.c constants not found")
+        segment = int(consts[1]) * int(consts[2])
+        sealed = segment - int(reserve[1]) - int(consts[3])  # the least a rotation seals, less a burst
+        hours = sealed / int(consts[4]) / 3600
+        self.assertGreaterEqual(hours, 10, f"one segment holds {hours:.1f} h at the limit")
+        self.assertEqual(self.SEG, segment, "the tests' segment size differs from storage.c")
+        # The installer's flash budget counts both segments.
+        space = (Path(__file__).resolve().parents[3] / "aa-dr/packaging/waa_space.sh").read_text()
+        self.assertEqual(int(re.search(r"echo \$\(\((\d+)\*1024 \+", space)[1]) * 1024, 2 * segment)
 
     # fable-b F6: the feature stays on for every start for months; a full log
     # drops its oldest segment and keeps the newest rows within the same cap.
-    SEG = 1280 * 1024
 
     def full_logs(self):
         """Both segments at capacity: daemon.log one row from its rotation."""
@@ -958,7 +978,9 @@ class Storage(unittest.TestCase):
             (task / "status").write_text("VmRSS: 10000 kB\nVmHWM: 11000 kB\n")
         self.run_fixture("retention")
         current, closed = self.root / "daemon.log", self.root / "daemon.log.1"
-        history = closed.read_bytes() + current.read_bytes()
+        # Ten session hours fit in one segment: what is left after a rotation.
+        self.assertFalse(closed.exists())
+        history = current.read_bytes()
         self.assertIn(b"first_session_row", history)
         self.assertIn(b"last_session_row", history)
         self.assertEqual(history.count(b"sample=minute"), 600)
@@ -972,8 +994,8 @@ class Storage(unittest.TestCase):
         self.assertIn(b"log_rate_limited", current.read_bytes())
         self.assertNotIn(b"first_session_row", closed.read_bytes() + current.read_bytes())
         self.assertIn(b" log_rotated_unexported bytes=", closed.read_bytes() + current.read_bytes())
-        self.assertLessEqual(current.stat().st_size, 1280 * 1024)
-        self.assertLessEqual(current.stat().st_size + closed.stat().st_size, 2560 * 1024)
+        self.assertLessEqual(current.stat().st_size, self.SEG)
+        self.assertLessEqual(current.stat().st_size + closed.stat().st_size, 2 * self.SEG)
         self.assertNotIn(b"log_capacity_reached", current.read_bytes())
 
 

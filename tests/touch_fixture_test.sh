@@ -740,6 +740,13 @@ dt_off; echo "cp '$F/Common.patched.js' '$F/jci/gui/common/js/Common.js'; echo d
 touch_run 1 0
 checkv 'nothing left to install at the press: no step runs, no restart, said so' 'grep -qE "DRIVE TOUCH +not set +ADD" "$DLOG" && grep -q "Nothing to install" "$DLOG" && ! grep -q "Installing" "$DLOG" && [ "$(regs)" = 0 ] && [ ! -f "$F/trial.calls" ] && ! tt_ran && ! restarted && dt_is_on' 'cat "$DLOG"; grep -e "^plan" -e "^install" "$LOG_U"'
 reset
+# 25a3. another tool changed the files while the first screen was open: REINSTALL decides on the car
+#       as it is at the press, not on the reading the first screen was drawn from (adv14 D1); (at
+#       the end the safety net registers AA DR for the files now in place, as before)
+cp -p "$F/jci/sm/sm.conf" "$F/sm.keep"; echo "echo '<!-- other tool -->' >> '$F/jci/sm/sm.conf'" > "$F/dialog.hook"
+touch_run 0 2 1 1
+check 'files changed by another tool while the screen was open: REINSTALL does not run, no restart' '[ ! -f "$F/trial.calls" ] && ! grep -q "Reinstall CMU TUNE and AA DR?" "$DLOG" && ! restarted'
+cp -p "$F/sm.keep" "$F/jci/sm/sm.conf"; rm -f "$F/sm.keep"; reset
 # 25b. SAVE LOGS while AA DR is not running for good (not_enabled): no promise that a restart fixes it
 echo notenabled > "$F/reb.mode"
 touch_run 1

@@ -1035,7 +1035,8 @@ do_tools() {   # return 1 = BACK to More
     ask_three 'Tools\n\nREINSTALL installs CMU TUNE and\nAA DR again (never older than the\ncar), and adds what is missing.' BACK REINSTALL REMOVE || :
     case "$answer" in
         0) return 1;;
-        1) [ "$p1" = on ] || [ "$p1" = off ] || return 0
+        1) # the car as it is at this press (the first screen's reading can be older: adv14 D1)
+           p1=$(state 'phase1    :'); [ "$p1" = on ] || [ "$p1" = off ] || return 0
            answer=0
            ask_two 'Reinstall CMU TUNE and AA DR?\n\nAA DR options go back to their\ndefaults. The unit restarts once.' CANCEL REINSTALL || answer=$?
            [ "$answer" = 1 ] || return 0

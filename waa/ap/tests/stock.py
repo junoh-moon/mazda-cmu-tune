@@ -179,11 +179,11 @@ with tempfile.TemporaryDirectory(prefix="waa-ash-") as tmp:
     assert m and 3500 <= int(m[1]) <= 6000, r.stderr
     (d / "scan-hangs").unlink()
     # adv13b finding 1 on the car's ash: a stop request that arrives while the
-    # tuned try mark is synced launches neither hostapd nor DHCP.
+    # tuned try mark is flushed (dd conv=fsync) launches neither hostapd nor DHCP.
     env["WAA_STATE"] = str(d / "state-stop")
     (d / "state-stop").mkdir(mode=0o700)
-    (d / "bin/sync").write_text('#!/bin/sh\ntouch "$WAA_AP_RUN/stop"\nexec /bin/sync "$@"\n')
-    (d / "bin/sync").chmod(0o755)
+    (d / "bin/dd").write_text('#!/bin/sh\ntouch "$WAA_AP_RUN/stop"\nexec /bin/dd "$@"\n')
+    (d / "bin/dd").chmod(0o755)
     before = (d / "calls").read_text()
     r = up()
     later = (d / "calls").read_text()[len(before):]
@@ -191,5 +191,5 @@ with tempfile.TemporaryDirectory(prefix="waa-ash-") as tmp:
     assert "\nhostapd " not in "\n" + later and "\nudhcpd " not in "\n" + later, later
     # ... and the try mark this worker made goes again (an orderly stop).
     assert not (d / "state-stop/ap-tuned-try").exists() and "try=cleared reason=stopped" in r.stderr, r
-    (d / "bin/sync").unlink()
+    (d / "bin/dd").unlink()
 print("PASS stock ash up/status/down, private bus, owned rules, children, no-adapter refusals, the car's timeout and the bounded scan")

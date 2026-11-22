@@ -7,6 +7,7 @@ when a start fails after reading its configuration), or hostapd keeps running
 and never reports ENABLED.
 """
 
+import re
 import subprocess
 import tempfile
 from pathlib import Path
@@ -73,8 +74,17 @@ with tempfile.TemporaryDirectory(prefix="waa-ap-fallback-") as tmp:
     env["WAA_AP_READY_ROUNDS"] = "3"
     tuned_lines = ["dtim_period=1", "supported_rates=60 90 120 180 240 360 480 540", "basic_rates=60 120 240"]
 
+    # No global sync anywhere in a start (car, v1.6.3: the AP start took 12.1 s
+    # against 6.5 s, with two whole-system syncs while the stock boot still wrote):
+    # a "sync" stand-in records every call.
+    (d / "bin/sync").write_text('#!/bin/sh\necho sync >> "$FIXTURE/calls"\n')
+    (d / "bin/sync").chmod(0o755)
     # A unit that takes the tuned lines: one row, tuned in force, nothing remembered.
     rows, config = session(d, env)
+    assert "\nsync\n" not in "\n" + (d / "calls").read_text(), "a global sync in the start path"
+    # The once-per-start ready row: the start's own duration and the mark's write.
+    assert re.search(r"waa-ap: ready at uptime [0-9.]+, .* start_ms=\d+ mark_ms=\d+\n", rows), rows
+    assert (d / TRY).exists() is False
     assert config_rows(rows) == ["hostapd_config profile=tuned reason=first-choice"], rows
     assert start_row(rows).endswith(" tuned_mark=0 refused=0"), rows
     assert config.splitlines()[-3:] == tuned_lines, config
@@ -122,6 +132,7 @@ with tempfile.TemporaryDirectory(prefix="waa-ap-fallback-") as tmp:
     assert config == plain, config
     assert config_rows(rows) == ["hostapd_config profile=plain reason=remembered"], rows
     assert start_row(rows).endswith(" tuned_mark=0 refused=1"), rows
+    assert re.search(r"waa-ap: ready at uptime [0-9.]+, .* start_ms=\d+ mark_ms=-\n", rows), rows
 
     # hostapd runs with the tuned lines but never reports ENABLED: after the
     # readiness rounds the tuned hostapd is stopped and plain starts.
@@ -167,10 +178,11 @@ with tempfile.TemporaryDirectory(prefix="waa-ap-fallback-") as tmp:
     # Stop requests around the tuned try (TURN OFF, SAVE LOGS, an INSTALL's stop:
     # the owner can press INSTALL at 45-51 s, the radio starts at about 50 s).
     (d / MARK).unlink(missing_ok=True)
-    hook = d / "bin/sync"
-    hook.write_text('#!/bin/sh\n[ ! -f "$FIXTURE/stop-at-sync" ] || touch "$WAA_AP_RUN/stop"\nexec /bin/sync "$@"\n')
+    # The mark is written and flushed by dd conv=fsync (the car's BusyBox 1.19.2 dd has it).
+    hook = d / "bin/dd"
+    hook.write_text('#!/bin/sh\n[ ! -f "$FIXTURE/stop-at-sync" ] || touch "$WAA_AP_RUN/stop"\nexec /bin/dd "$@"\n')
     hook.chmod(0o755)
-    # (adv13b finding 1) A stop that arrives while the try mark is synced: no
+    # (adv13b finding 1) A stop that arrives while the try mark is flushed: no
     # child is launched at all.
     (d / "stop-at-sync").touch()
     before = (d / "calls").read_text()
@@ -226,4 +238,5 @@ with tempfile.TemporaryDirectory(prefix="waa-ap-fallback-") as tmp:
     (d / "fail-dhcp").unlink()
     (d / TRY).unlink()
     hook.unlink()
+    assert "\nsync\n" not in "\n" + (d / "calls").read_text(), "a global sync in the start path"
 print("PASS tuned AP configuration, same-start fallback to the plain one, remembered refusal, stops around the tuned try")

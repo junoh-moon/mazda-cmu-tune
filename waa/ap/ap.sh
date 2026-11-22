@@ -499,7 +499,7 @@ start_child() {
 # Returns 1 when hostapd exited ($failed: the reason to die with) or a tuned
 # hostapd never reported ENABLED; $fell: the reason a tuned start falls back.
 start_ap() {
-    # A stop request since the last check (one during the try mark's sync, or
+    # A stop request since the last check (one while the try mark is flushed, or
     # while a refused tuned hostapd was stopped) launches nothing (adv13b 1).
     [ ! -f "$s/stop" ] || { log "stopped before the radio start profile=$profile"; exit 0; }
     start_child hostapd hostapd "$s/hostapd.conf" || {
@@ -598,7 +598,7 @@ finish() { rc=$?; trap - EXIT
     cleanup || { error 'cleanup incomplete, retry down'; rc=1; }
     if [ "$rc/$stop_seen/$made_try/${profile:-}" = 0/yes/yes/tuned ] && [ -e "$tried" ] &&
         rm -f "$tried" 2>/dev/null; then
-        sync; log 'hostapd_config try=cleared reason=stopped'
+        log 'hostapd_config try=cleared reason=stopped'
     fi
     exit "$rc"; }
 trap finish EXIT
@@ -636,12 +636,25 @@ radio_memory
 cat "$sys/address" > "$s/station.mac" || die 'cannot record the station MAC'
 touch "$s/address.owned" && ip addr add "$ap_ip/24" dev wlan0 || die 'cannot assign AP IPv4'
 add_rules || exit 1
+radio_from=$(uptime_ms) || radio_from=
 log "starting radio at uptime $(uptime_s) tuned_mark=$had_mark refused=$had_refused"
 diag=start_evidence
-# printf, not ":": a failed redirection of a special built-in would end this shell
-if [ "$profile" = tuned ] && ! { printf '' > "$tried" && made_try=yes && sync; } 2>/dev/null; then
-    plain_config || die 'cannot write private AP configuration'   # no mark, no tuned try
-    profile=plain; reason=no-try-record
+# The mark is flushed alone: dd conv=fsync (the car's BusyBox 1.19.2 dd fsyncs
+# once it has written, hence one byte), never a whole-system sync, which at
+# ~50 s of uptime waits for the stock boot's writes (car, v1.6.3: the AP start
+# took 12.1 s against 6.5 s). On the car's relfs (Reliance) a file's fsync
+# commits the volume's transaction, its directory entry included.
+mark_ms=-
+if [ "$profile" = tuned ]; then
+    mark_from=$(uptime_ms) || mark_from=
+    echo 1 | dd of="$tried" conv=fsync 2>/dev/null; mark_rc=$?
+    [ ! -f "$tried" ] || made_try=yes
+    mark_to=$(uptime_ms) || mark_to=
+    [ -z "$mark_from" ] || [ -z "$mark_to" ] || mark_ms=$((mark_to - mark_from))
+    if [ "$mark_rc" != 0 ]; then
+        plain_config || die 'cannot write private AP configuration'   # no durable mark, no tuned try
+        profile=plain; reason=no-try-record
+    fi
 fi
 # The last hostapd_config row before "ready" names the file in force.
 log "hostapd_config profile=$profile reason=$reason"
@@ -662,7 +675,7 @@ fi
 # Remembered only once the plain file has proved itself on this start.
 keep_try=no
 if [ "$profile/$reason" = plain/first-choice ]; then
-    if { printf '%s\n' "$fell" > "$refused" && sync; } 2>/dev/null; then
+    if printf '%s\n' "$fell" | dd of="$refused" conv=fsync 2>/dev/null; then
         log 'hostapd_config remembered=plain'
     else
         # The try mark is then the only record of the refusal (adv13b finding 2):
@@ -672,11 +685,14 @@ if [ "$profile/$reason" = plain/first-choice ]; then
     fi
 fi
 # This start survived its tuned try (as tuned, or as its recorded plain fallback): the mark goes.
-if [ "$reason/$keep_try" = first-choice/no ]; then rm -f "$tried" 2>/dev/null && sync || :; fi
+# No flush: a removal lost in a power cut costs one plain start.
+if [ "$reason/$keep_try" = first-choice/no ]; then rm -f "$tried" 2>/dev/null || :; fi
 diag=
 born=$(awk '{print $22}' "/proc/$$/stat") || die 'cannot identify supervisor'
 printf '%s %s %s\n' "$owner" "$$" "$born" > "$s/ready.tmp" && mv "$s/ready.tmp" "$s/ready" || die 'cannot mark AP ready'
-log "ready at uptime $(uptime_s), bssid=$bssid ip=$ip channel=$actual_chan"
+ready_to=$(uptime_ms) || ready_to=
+start_ms=-; [ -z "$radio_from" ] || [ -z "$ready_to" ] || start_ms=$((ready_to - radio_from))
+log "ready at uptime $(uptime_s), bssid=$bssid ip=$ip channel=$actual_chan start_ms=$start_ms mark_ms=$mark_ms"
 if [ -n "${WAA_GUARD:-}" ]; then
     # In daemon mode this single long-lived native guard performs no periodic forks.
     read -r dhcp_pid unused < "$s/dhcp.child" || die 'missing DHCP identity'

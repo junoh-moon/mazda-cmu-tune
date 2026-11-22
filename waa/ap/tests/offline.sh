@@ -151,3 +151,10 @@ check 'alpha2=00 ch12=n/a ch13=n/a' 'reg, phy failed'
 got=$(printf 'country 0:\n@phy\nWiphy phy0\n' | reg_summary)
 check 'alpha2=- ch12=- ch13=-' 'reg, nothing recognised'
 echo "PASS ap.sh scan_summary and reg_summary on stock iw text"
+# No whole-system sync in ap.sh: the try mark is flushed alone (dd conv=fsync;
+# BusyBox 1.19.2 dd fsyncs once it has written, so the mark carries one byte).
+if grep -nE '(^|[;&|{(]|then|do|else)[[:space:]]*sync([[:space:];)]|$)' "$here/ap.sh"; then
+    echo "FAIL ap.sh calls sync"; exit 1
+fi
+grep -q 'conv=fsync' "$here/ap.sh" || { echo "FAIL ap.sh does not flush the try mark"; exit 1; }
+echo "PASS ap.sh flushes only its own mark"

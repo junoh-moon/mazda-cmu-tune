@@ -755,6 +755,7 @@ do_remove() {
 finish_remove() {
     show_progress 'Saving logs to the USB, then\ndeleting the files left on the car...'
     fr_ct=none; fr_dr=none; fr_dir=
+    fr_usb=no   # a save failed at the USB (no folder, or menu 5 could not write): said as such
     if ct_left; then
         if [ "$(state 'phase1    :')" != off ] || [ "$(field "$(state 'profiler  :')")" != off ]; then fr_ct=installed
         else
@@ -768,7 +769,11 @@ finish_remove() {
                 [ -n "$new" ] && [ "$(echo "$new" | wc -l)" = 1 ] && mv "$new" "$fr_dir/cmu-tune" && sync; then
                 run_menu 8 || :
                 ct_left || fr_ct=gone
-            else fr_ct=unsaved; log_line 'remove: CMU TUNE logs not saved to the USB; its files stay'; fi
+            else
+                fr_ct=unsaved; log_line 'remove: CMU TUNE logs not saved to the USB; its files stay'
+                # (menu 5 copied but the folder could not be moved: the USB too)
+                if [ -z "$fr_dir" ] || grep -q -e 'cannot write' -e 'copy failed' -e '^Copied ' "$OUT" 2>/dev/null; then fr_usb=yes; fi
+            fi
         fi
     fi
     if dr_left; then
@@ -779,7 +784,8 @@ finish_remove() {
             # only the wireless sibling left: menu 3 cannot finish without the package; its stopped
             # export (export_logs.sh) verifies the wireless files on its own
             if ! there "$MX5" && there "$ROOT/data_persist/waa"; then fr_save=waa_sibling_export; else fr_save=mx5dr_export; fi
-            if { [ -n "$fr_dir" ] || fr_dir=$(logs_dir); } && "$fr_save" "$fr_dir"; then
+            [ -n "$fr_dir" ] || fr_dir=$(logs_dir) || fr_usb=yes
+            if [ -n "$fr_dir" ] && "$fr_save" "$fr_dir"; then
                 pr_before=$(md5 "$USB/purge-result.txt")
                 WAA_PURGE=no; [ ! -e "$ROOT/data_persist/waa" ] && [ ! -L "$ROOT/data_persist/waa" ] || WAA_PURGE=yes
                 run_trial 6 6 || :
@@ -808,17 +814,25 @@ finish_remove() {
             { printf '%s\npurge=unconfirmed\n' "$(head -n 1 "$REMOVE_MARK" 2>/dev/null)" > "$REMOVE_MARK.new" &&
               mv -f "$REMOVE_MARK.new" "$REMOVE_MARK" && sync; } 2>/dev/null || :
             FR_KEEP_MARK=yes; return 0;;
-        *kept*) note "${fr_msg}Try TOOLS, REMOVE again after a\nrestart. Log: cmutune-touch-log.txt"
-            case "$fr_ct:$fr_dr" in *unsaved*) FR_KEEP_MARK=yes;; esac; return 0;;
-        # the USB could not be written (full): no restart is needed. With REMOVE's mark on this USB
-        # the next entry with it finishes by itself (the mark stays, Codex survey 2026-11-22 item 7)
-        *unsaved*)
-            if [ -f "$REMOVE_MARK" ]; then FR_KEEP_MARK=yes; note "${fr_msg}It finishes when this USB is in\nagain and can be written.\nLog: cmutune-touch-log.txt"
-            else note "${fr_msg}TOOLS, REMOVE again finishes it\nonce the USB can be written.\nLog: cmutune-touch-log.txt"; fi
+        # the USB could not be written: no restart helps that part (also with a part kept)
+        *unsaved*) [ "$fr_usb" = no ] || { fr_usb_note; return 0; }
+            case "$fr_ct:$fr_dr" in
+                *kept*) FR_KEEP_MARK=yes; note "${fr_msg}Try TOOLS, REMOVE again after a\nrestart. Log: cmutune-touch-log.txt";;
+                # a failed save on the car's side (the export or its stop): tried again
+                *) if [ -f "$REMOVE_MARK" ]; then FR_KEEP_MARK=yes; note "${fr_msg}Saving the logs failed; it tries\nagain when this USB is in again.\nLog: cmutune-touch-log.txt"
+                   else note "${fr_msg}Saving the logs failed. TOOLS,\nREMOVE again tries again.\nLog: cmutune-touch-log.txt"; fi;;
+            esac
             return 0;;
+        *kept*) note "${fr_msg}Try TOOLS, REMOVE again after a\nrestart. Log: cmutune-touch-log.txt"; return 0;;
         *) note "Removal finished.\n$fr_msg";;
     esac
     rm -f "$REMOVE_MARK" 2>/dev/null   # nothing is left for a later boot to finish
+}
+# the USB could not be written (full): no restart is needed. With REMOVE's mark on this USB the next
+# entry with it finishes by itself (the mark stays, Codex survey 2026-11-22 item 7)
+fr_usb_note() {
+    if [ -f "$REMOVE_MARK" ]; then FR_KEEP_MARK=yes; note "${fr_msg}It finishes when this USB is in\nagain and can be written.\nLog: cmutune-touch-log.txt"
+    else note "${fr_msg}TOOLS, REMOVE again finishes it\nonce the USB can be written.\nLog: cmutune-touch-log.txt"; fi
 }
 # The mark REMOVE left is from an earlier boot: finish the removal. 1 = nothing to finish: no mark;
 # still the boot that removed (its processes run until the restart); or both parts were installed

@@ -831,6 +831,20 @@ touch_run 0
 check 'the next entry with the USB writable: finishes by itself (logs saved, files deleted, mark gone)' '[ "$(kinds)" = "3 |6 6 |" ] && ls -d "$U"/logs-*/cmu-tune >/dev/null 2>&1 && [ ! -e "$CT" ] && [ ! -e "$MX" ] && grep -q "Removal finished" "$DLOG" && [ ! -f "$MARK" ] && ! restarted'
 rm -rf "$U"/logs-* "$U"/mx5dr-logs-*; echo "0123456789abcdef" > "$F/proc/sys/kernel/random/boot_id"
 install_mx5dr "$(cat "$U/bundle-version")"; reset; touch_run 1; reset
+# 29g. REMOVE with neither installed: CMU TUNE's logs cannot be written to the USB, AA DR's files
+#      are in use (kept): the USB is named, no restart is recommended for it (adv14 D1)
+printf '4\n2\n0\n' | $SHELL_BIN "$U/cmutune/menu" >/dev/null 2>&1; rm -f "$MX/installed.txt"; repin
+rm -rf "$U/cmutune-logs"; : > "$U/cmutune-logs"; : > "$F/trial.purgefail"
+touch_run 0 2 2 1 0
+checkv 'remove, CMU TUNE logs not written to the USB, AA DR in use: the USB named, no restart advice' '[ -d "$CT/logs" ] && [ -d "$MX" ] && grep -q "CMU TUNE: kept, logs not saved." "$DLOG" && grep -q "AA DR: files NOT deleted." "$DLOG" && grep -q "once the USB can be written" "$DLOG" && ! awk "/CMU TUNE: kept, logs not saved/ {p = 1} p" "$DLOG" | grep -qi "restart" && ! restarted' 'cat "$DLOG"'
+rm -f "$U/cmutune-logs" "$F/trial.purgefail"; rm -rf "$U"/logs-* "$U"/mx5dr-logs-*; reset
+# 29h. only AA DR's files left and its export fails on the car (not the USB): no USB advice
+rm -rf "$CT"; : > "$F/trial.savefail"
+touch_run 0 2 2 1 0
+checkv 'remove, AA DR export fails on the car: said the save failed, no USB advice, files kept' '[ -d "$MX" ] && grep -q "AA DR: kept, logs not saved." "$DLOG" && grep -q "Saving the logs failed" "$DLOG" && ! grep -q "USB can be written" "$DLOG" && ! restarted' 'cat "$DLOG"'
+rm -f "$F/trial.savefail"; rm -rf "$U"/logs-* "$U"/mx5dr-logs-*; reset
+touch_run 0 2 2 1 0; rm -rf "$U"/logs-* "$U"/mx5dr-logs-*; reset   # AA DR's files go
+install_mx5dr "$(cat "$U/bundle-version")"; reset; touch_run 1; reset
 
 # 30. review round 8 (codex): a pre-rebaseline AA DR cannot report a stop: INSTALL refuses,
 #     REINSTALL saves its logs first, then updates it

@@ -304,8 +304,10 @@ archive_rollbacks() {
        [ -n "$ar_new" ] && [ "$(echo "$ar_new" | wc -l)" = 1 ]; then
         ar_ok=yes; for r in "$BASE"/logs/rollback-*.txt; do cmp -s "$r" "$ar_new/${r##*/}" || ar_ok=no; done
         if [ "$ar_ok" = yes ]; then
-            mkdir -p "$BASE/logs/seen" 2>/dev/null && mv "$BASE"/logs/rollback-*.txt "$BASE/logs/seen/" 2>/dev/null
-            return 0
+            # archived only when the move worked (adv14 D05); otherwise the notice comes again
+            if mkdir -p "$BASE/logs/seen" 2>/dev/null && mv "$BASE"/logs/rollback-*.txt "$BASE/logs/seen/" 2>/dev/null; then return 0; fi
+            log_line 'rollback: saved to the USB, but not moved aside on the car; they stay'
+            return 1
         fi
     fi
     log_line 'rollback: records not saved to the USB; they stay on the car'
@@ -865,6 +867,8 @@ do_fix() {
 }
 
 # The automatic rollback finished (files original): tidy up behind the scenes, then say it once.
+# 1 = the records stay on the car (not saved or not moved aside): the notice comes again at the next
+# entry, and this one goes on to the usual screens (MORE, TOOLS) after it (adv14 D05).
 after_rollback() {
     show_progress 'Saving logs to the USB...'
     reg=ok; mx5dr_align || reg=failed
@@ -873,9 +877,10 @@ after_rollback() {
         do_fix
         return 0
     fi
-    msg='CMU TUNE removed itself (screen did\nnot start twice); logs on the USB.'
-    archive_rollbacks || msg='CMU TUNE removed itself (screen did\nnot start twice); logs stay on car.'
+    msg='CMU TUNE removed itself (screen did\nnot start twice); logs on the USB.'; ar_rc=0
+    archive_rollbacks || { msg='CMU TUNE removed itself (screen did\nnot start twice); logs stay on car.'; ar_rc=1; }
     if [ "$reg" = ok ]; then note "$msg"; else note "$msg\n$(reg_msg)"; fi
+    return "$ar_rc"
 }
 
 boot_logged() {   # this boot's profiler file is published
@@ -1661,8 +1666,9 @@ main_menu() {
         *) waa_residue_first "$fw" || return 0; cannot 'Another tool changed the files\nCMU TUNE needs.'; return 0;;
     esac
     if ls "$BASE"/logs/rollback-*.txt >/dev/null 2>&1; then
-        if [ "$p1" = off ]; then waa_residue_first "$fw" || return 0; after_rollback; else do_fix; fi
-        return 0
+        if [ "$p1" != off ]; then do_fix; return 0; fi
+        waa_residue_first "$fw" || return 0
+        after_rollback && return 0   # records stay on the car: the usual screens follow
     fi
     rounds=0
     # BACK from a wireless screen, a held step and BACK from MORE return here; bounded in case a

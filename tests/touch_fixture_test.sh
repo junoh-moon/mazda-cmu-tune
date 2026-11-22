@@ -604,9 +604,17 @@ printf '4\n0\n' | $SHELL_BIN "$U/cmutune/menu" >/dev/null 2>&1; echo reason=test
 # the USB cannot be written (a file where its save folder goes): the record stays where it is, and
 # the notice says so (it was moved to logs/seen whatever the copy did: Codex survey 2026-11-22 item 3)
 rm -rf "$U/cmutune-logs"; : > "$U/cmutune-logs"
-touch_run
+touch_run 0 0 0
 check 'automatic rollback, USB not written: the record stays on the car, said so' 'grep -q "CMU TUNE removed itself" "$DLOG" && grep -q "not start twice); logs stay on car\." "$DLOG" && [ -f "$RB/rollback-6.txt" ] && [ ! -e "$RB/seen/rollback-6.txt" ] && grep -q "^rollback: records not saved to the USB" "$LOG_U" && ! restarted'
+# (adv14 D05: the notice ended every entry with this USB, so MORE and TOOLS were out of reach)
+checkv 'automatic rollback, USB not written: CLOSE goes on to the first screen and MORE' 'grep -q "^screen: CMU TUNE removed itself .* button=CLOSE$" "$LOG_U" && grep -q "^screen: CMU TUNE .* button=MORE$" "$LOG_U" && grep -q "^screen: More .* button=CLOSE$" "$LOG_U" && left' 'grep "^screen" "$LOG_U"'
 rm -f "$U/cmutune-logs"; reset
+# the copy reached the USB but the record cannot be moved aside on the car (a file where seen/
+# goes): not called archived; it stays, and the notice comes again next time
+mkdir -p "$RB"; rm -rf "$RB/seen"; : > "$RB/seen"
+touch_run 0 0 0
+checkv 'automatic rollback, record not moved aside on the car: said to stay, first screen follows' 'grep -q "not start twice); logs stay on car\." "$DLOG" && [ -f "$RB/rollback-6.txt" ] && grep -q "^rollback: saved to the USB, but not moved aside on the car" "$LOG_U" && grep -q "^screen: More .* button=CLOSE$" "$LOG_U"' 'grep -e "^screen" -e "^rollback" "$LOG_U"'
+rm -f "$RB/seen"; rm -rf "$U/cmutune-logs"; reset
 touch_run
 check 'automatic rollback: one notice, record archived, profiler off, AA DR follows, no restart' 'grep -q "CMU TUNE removed itself" "$DLOG" && [ ! -f "$RB/rollback-6.txt" ] && ! prof_on && pin_ok && ! restarted'
 rm -rf "$U/cmutune-logs"; reset

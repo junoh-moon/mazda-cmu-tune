@@ -267,19 +267,25 @@ the same time would get the same faster repair. Tests: `tests/daemon/test_tune.p
 (`waa/aacfix/README.md` "Video window"):
 `vwin state=<window=n|stock|mismatch|error|-> file=<n|stock|-> frames=<n|-> starts=<n|-> connected_ms=<n> next=<n|stock|-> why=<reason|-> misses=<n> [video_pid=<n>] [owner_stop=1]`.
 `frames` and `starts` are this session's video frames and stock player plays (`video.c`
-`video_session_count`: the preload's video record at CONNECTED against the one at the end, so a record left
-by an earlier session of the same `aap_service` counts 0; unknown (`-`) when the state is unreadable, was
-there at CONNECTED and is gone, or records were skipped; `video_pid=` when the record belongs to another
+`video_session_count`: the preload's video record at CONNECTED against the one at the end; unknown (`-`)
+when the record never changed from CONNECTED to the end (an earlier session's record left as it was, no state
+file at either end: the preload's publisher may not have run, so this is no "no frames"), when the state is
+unreadable, was there at CONNECTED and is gone, or records were skipped; `video_pid=` when the record belongs to another
 `aap_service` process than the patched one (the pid in `/tmp/waa-aac/vwin`), unjudged). Judged only when the
 preload patched this start, the file still asks for a window, the session reached CONNECTED and the counts
 are known:
-- a frame arrived: the window stays, the short-session count clears;
+- a frame arrived: the window stays, the short-session count clears; so does every session CONNECTED for
+  15 s or more, whatever it showed;
 - the stock player was played (the HMI gave AA the video focus) and no frame came in a session CONNECTED
   for 15 s or more: `stock` with `why=vwin-no-video`, whoever ended it;
 - no play in such a session: not judged. On the car (cmu-20261123-f7c4, v1.6.3) the player was made and
   played only at the HMI's video focus, 11.3 s after AA_CONNECTED, and its pipeline reached PLAYING 0.27 s
   after the play (the first frame); a drive on the stock screen has no play at all;
-- no frame in a shorter CONNECTED session not ended by the owner's stop (`stop-marker`, `sigterm`) counts a
-  miss (a phone that drops the session at the video setup answer); two in a row write `stock` with
-  `why=vwin-short-no-video`. A short session the owner stopped counts nothing.
+- the stock player was played and no frame came in a shorter CONNECTED session not ended by the owner's stop
+  (`stop-marker`, `sigterm`): a miss (a phone that drops the session at the video setup answer); two in one
+  daemon life (one CMU start) write `stock` with `why=vwin-short-no-video`. A short session without a play (a
+  handshake retry, an early Wi-Fi drop, a session that ended before the stock side first played) or one the
+  owner stopped counts nothing. The count is kept in memory only, never in the file (a window that breaks
+  video fails every session of a start; short sessions days apart never add up); a `misses=` line an earlier
+  build left in `video-window` is ignored.
 The running start never changes; the daemon never creates the file. Gate: `make -C waa test-vwin`.

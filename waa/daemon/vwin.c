@@ -10,9 +10,13 @@
  *     play) in a session CONNECTED for VWIN_JUDGE_MS or longer -> stock, why=vwin-no-video, whoever ended it;
  *   - no play in a long session: not judged (the owner on the stock screen; the car's v1.6.3 session had
  *     its first play 11.3 s after AA_CONNECTED, and a whole drive can have none);
- *   - no video frame in a shorter CONNECTED session that the owner did not stop (a phone that drops the
- *     session at the video setup answer would look like this) counts a miss; two in a row -> stock,
- *     why=vwin-short-no-video. A short session the owner stopped (a garage move) counts nothing.
+ *   - no video frame although the stock player was played in a shorter CONNECTED session that the owner did not
+ *     stop (a phone that drops the session at the video setup answer would look like this) counts a miss; two
+ *     in one daemon life (one CMU start) -> stock, why=vwin-short-no-video. A short session without a play (a
+ *     handshake retry, an early Wi-Fi drop, a session that ended before the stock side first played) or one the
+ *     owner stopped (a garage move) counts nothing; every session CONNECTED for VWIN_JUDGE_MS or longer clears
+ *     the count, whatever it showed. The count is kept in memory only: a window that breaks video fails every
+ *     session of a start, and ordinary short sessions days apart never add up (adv14b2 O1, hy4 F6).
  * "stock" is lifted only by the installer (INSTALL; TURN ON as for stream-mode).
  * Row: vwin state=<window=n|stock|mismatch|error|-> file=<n|stock|-> frames=<n|-> starts=<n|-> connected_ms=<n>
  *      next=<n|stock|-> why=<reason|-> misses=<n> [video_pid=<n>: a record of another aap_service, unjudged]
@@ -34,15 +38,12 @@ void vwin_decide(const struct vwin_in *in, struct vwin_out *out)
     out->why = "-";
     out->misses = in->misses;
     int patched = !strncmp(in->state, "window=", 7), asks = in->file[0] >= '0' && in->file[0] <= '9';
-    if (!patched || !asks || !in->connected || in->frames < 0) return;
-    if (in->frames > 0) {
-        out->misses = 0;
-        return;
-    }
-    if (in->connected_ms >= VWIN_JUDGE_MS) {
-        if (in->starts <= 0) return; /* the video never started: not the window's */
-        out->why = "vwin-no-video";
-    } else if (in->owner_stop) return;
+    if (!patched || !asks || !in->connected) return;
+    int long_session = in->connected_ms >= VWIN_JUDGE_MS;
+    if (long_session || in->frames > 0) out->misses = 0;
+    if (in->frames != 0 || in->starts <= 0) return; /* unknown, video seen, or never played: not the window's */
+    if (long_session) out->why = "vwin-no-video";
+    else if (in->owner_stop) return;
     else if (++out->misses >= 2) out->why = "vwin-short-no-video";
     else return;
     snprintf(out->next, sizeof out->next, "stock");
@@ -52,8 +53,9 @@ static const char *mode_path(void)
 {
     return setting("WAA_VIDEO_WINDOW", "/data_persist/mx5-aa-dr/waa/video-window");
 }
-/* video-window as the preload reads it (first line) plus our misses= line; -1 when absent or unusable */
-static int read_mode(char mode[8], unsigned *misses)
+/* video-window as the preload reads it (first line); a misses= line an earlier build wrote is ignored; -1 when
+ * absent or unusable */
+static int read_mode(char mode[8])
 {
     char buf[80];
     struct stat st;
@@ -68,17 +70,13 @@ static int read_mode(char mode[8], unsigned *misses)
     if (k == 0 || k >= 8) return -1;
     memcpy(mode, buf, k);
     mode[k] = 0;
-    const char *m = strstr(buf + k, "\nmisses=");
-    long v = m ? strtol(m + 8, 0, 10) : 0;
-    *misses = v > 0 && v < 100 ? (unsigned)v : 0;
     return 0;
 }
-static int write_mode(const char *mode, unsigned misses, const char *why)
+static int write_mode(const char *mode, const char *why)
 {
     char tmp[256], text[96];
     if (snprintf(tmp, sizeof tmp, "%s.new", mode_path()) >= (int)sizeof tmp) return -1;
-    int n = !strcmp(mode, "stock") ? snprintf(text, sizeof text, "stock\nwhy=%s\n", why)
-          : misses ? snprintf(text, sizeof text, "%s\nmisses=%u\n", mode, misses) : snprintf(text, sizeof text, "%s\n", mode);
+    int n = !strcmp(mode, "stock") ? snprintf(text, sizeof text, "stock\nwhy=%s\n", why) : snprintf(text, sizeof text, "%s\n", mode);
     unlink(tmp);
     int fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
     if (fd < 0) return -1;
@@ -87,6 +85,8 @@ static int write_mode(const char *mode, unsigned misses, const char *why)
     if (!ok || rename(tmp, mode_path())) { unlink(tmp); return -1; }
     return 0;
 }
+
+static unsigned g_misses; /* short played sessions without a frame in this daemon life (vwin_decide) */
 
 /* video: this session's video count (main.c finish, video.c), NULL unknown; owner_stop: the owner ended it */
 void vwin_session_end(int connected, long long connected_ms, const struct video_count *video, int owner_stop)
@@ -104,7 +104,8 @@ void vwin_session_end(int connected, long long connected_ms, const struct video_
         const char *p = strstr(buf, " pid=");
         if (p) pid = strtoll(p + 5, NULL, 10);
     }
-    int have = !read_mode(in.file, &in.misses);
+    int have = !read_mode(in.file);
+    in.misses = g_misses;
     if (!have) snprintf(in.file, sizeof in.file, "-");
     in.connected = connected;
     in.connected_ms = connected ? connected_ms : 0;
@@ -115,8 +116,9 @@ void vwin_session_end(int connected, long long connected_ms, const struct video_
         in.frames = video->frames, in.starts = video->starts;
     in.owner_stop = owner_stop;
     vwin_decide(&in, &out);
-    int changed = have && (strcmp(out.next, in.file) || out.misses != in.misses);
-    int wrote = changed && !write_mode(out.next, out.misses, out.why);
+    g_misses = out.misses;
+    int changed = have && strcmp(out.next, in.file);
+    int wrote = changed && !write_mode(out.next, out.why);
     char seen[24] = "-", plays[24] = "-";
     if (in.frames >= 0) snprintf(seen, sizeof seen, "%lld", in.frames);
     if (in.starts >= 0) snprintf(plays, sizeof plays, "%lld", in.starts);

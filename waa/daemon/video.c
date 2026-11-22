@@ -394,9 +394,10 @@ void video_session_begin(void)
     read_state();
     vbase.set = !record_id(vbase.id);
 }
-/* The preload starts a record (sid+1) at the first play or frame after a deinit (the session's end), so a
- * record unchanged since the begin is an earlier session's (pid 0: no video event in this one), the same
- * record counts from the begin, and the next one (or a new process's first) counts whole. One read serves
+/* The preload starts a record (sid+1) at the first play or frame after a deinit (the session's end), so the
+ * same record counts from the begin and the next one (or a new process's first) counts whole. A record
+ * unchanged since the begin (an earlier session's, or none at both ends) is unknown, never "no frames": the
+ * preload's publisher may not have run (adv14b2 O5); a session without a play is not judged anyway. One read serves
  * both the end sample's rows and this count (the end sample runs first in main.c finish). */
 int video_session_count(struct video_count *c)
 {
@@ -409,11 +410,7 @@ int video_session_count(struct video_count *c)
     if (!set || record_id(id))
         return -1;
     const long long *b = vbase.id;
-    if (!memcmp(id, b, sizeof id)) {
-        c->pid = c->frames = c->starts = 0;
-        return 0;
-    }
-    if (!id[0]) /* present at the begin, gone now */
+    if (!memcmp(id, b, sizeof id) || !id[0]) /* unchanged, or present at the begin and gone now */
         return -1;
     int same = id[0] == b[0] && id[1] == b[1];
     if (!same && !(id[0] == b[0] ? id[1] == b[1] + 1 : id[1] == 1))

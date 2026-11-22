@@ -50,9 +50,18 @@ static void r16(struct vwin_in *in) { in->frames = 0; in->owner_stop = 1; }
 /* short sessions the owner ends (a garage move, the engine off): no miss, the count stays */
 static void r17(struct vwin_in *in) { in->frames = 0; in->connected_ms = 8000; in->owner_stop = 1; in->misses = 1; }
 static void r18(struct vwin_in *in) { in->frames = 0; in->starts = 0; in->connected_ms = 8000; in->owner_stop = 1; }
-/* a phone that drops the session at the video setup answer: no play, short, not the owner's stop */
+/* a short session without a play (a handshake retry, an early Wi-Fi drop, a session that ended before the
+ * stock side first played: 11.3 s after AA_CONNECTED on the car): the window was not tested */
 static void r19(struct vwin_in *in) { in->frames = 0; in->starts = 0; in->connected_ms = 2500; }
 static void r20(struct vwin_in *in) { in->frames = 0; in->starts = 0; in->connected_ms = 2500; in->misses = 1; }
+static void r21(struct vwin_in *in) { in->frames = 0; in->starts = -1; in->connected_ms = 2500; in->misses = 1; }
+/* every session of 15 s or more clears the count, whatever it showed */
+static void r22(struct vwin_in *in) { in->frames = -1; in->starts = -1; in->misses = 1; }
+static void r23(struct vwin_in *in) { in->frames = 0; in->starts = 0; in->owner_stop = 1; in->misses = 1; }
+/* frames unknown in a short session: nothing judged, the count stays */
+static void r24(struct vwin_in *in) { in->frames = -1; in->starts = -1; in->connected_ms = 2500; in->misses = 1; }
+/* a short session with frames clears it */
+static void r25(struct vwin_in *in) { in->connected_ms = 2500; in->misses = 1; }
 static void table(void)
 {
     struct { const char *what; void (*set)(struct vwin_in *); const char *next, *why; unsigned misses; } rows[] = {
@@ -70,13 +79,18 @@ static void table(void)
         {"the file already says stock: nothing lifts it", r11, "stock", "-", 0},
         {"no file: nothing to write", r12, "-", "-", 0},
         {"a long session the video never started in (stock screen): not judged", r13, "8", "-", 0},
-        {"... and it keeps an earlier miss", r14, "8", "-", 1},
+        {"... and it clears an earlier miss", r14, "8", "-", 0},
         {"plays unknown: a long session is not judged", r15, "8", "-", 0},
         {"video started, no frame, the owner stopped: stock next", r16, "stock", "vwin-no-video", 0},
         {"a short session the owner stopped: no miss", r17, "8", "-", 1},
         {"a short session without video the owner stopped: no miss", r18, "8", "-", 0},
-        {"a short session the phone ended before any video: one miss", r19, "8", "-", 1},
-        {"the second such session in a row: stock next", r20, "stock", "vwin-short-no-video", 2},
+        {"a short session the phone ended before any play: no miss", r19, "8", "-", 0},
+        {"... nor after an earlier miss", r20, "8", "-", 1},
+        {"a short session whose plays are unknown: no miss", r21, "8", "-", 1},
+        {"a long session with unknown counts clears the count", r22, "8", "-", 0},
+        {"a long session the owner stopped without a play clears the count", r23, "8", "-", 0},
+        {"a short session with unknown counts: the count stays", r24, "8", "-", 1},
+        {"a short session with frames clears the count", r25, "8", "-", 0},
     };
     for (unsigned i = 0; i < sizeof rows / sizeof *rows; i++) {
         struct vwin_in in = base();
@@ -104,6 +118,16 @@ static int has_row(const char *want)
     char path[512], buf[65536];
     snprintf(path, sizeof path, "%s/daemon.log", getenv("WAA_STATE"));
     return read_text(path, buf, sizeof buf) > 0 && strstr(buf, want);
+}
+/* the newest row contains want */
+static int last_row(const char *want)
+{
+    char path[512], buf[65536];
+    snprintf(path, sizeof path, "%s/daemon.log", getenv("WAA_STATE"));
+    if (read_text(path, buf, sizeof buf) <= 1) return 0;
+    buf[strlen(buf) - 1] = 0;
+    const char *nl = strrchr(buf, '\n');
+    return strstr(nl ? nl + 1 : buf, want) != NULL;
 }
 static const char *mode_text(void)
 {
@@ -138,11 +162,19 @@ static void files(void)
     CHECK(has_row("vwin state=window=8 file=8 frames=- starts=- connected_ms=600000 next=8 why=- misses=0 video_pid=8"),
           "foreign pid row");
     CHECK(!strcmp(mode_text(), "8\n"), "judged a foreign record: %s", mode_text());
-    /* no video event at all since the session began (pid 0): a known zero */
-    end(4000, 0, 0, 0, 0);
-    CHECK(!strcmp(mode_text(), "8\nmisses=1\n"), "miss not kept: %s", mode_text());
+    /* the count lives in memory for this start only: a short played session without a frame is a miss, the
+     * file is not written */
+    end(4000, 7, 0, 1, 0);
+    CHECK(last_row("connected_ms=4000 next=8 why=- misses=1") && !strcmp(mode_text(), "8\n"), "miss: %s", mode_text());
+    /* a session of 15 s or more clears it, whatever it showed (here: no play) */
+    end(20000, 7, 0, 0, 0);
+    CHECK(last_row("connected_ms=20000 next=8 why=- misses=0"), "long session kept the count");
+    /* a short session without a play counts nothing */
     end(4000, 7, 0, 0, 0);
-    CHECK(has_row("next=stock why=vwin-short-no-video misses=2"), "no short-session row");
+    CHECK(last_row("connected_ms=4000 next=8 why=- misses=0"), "short session without a play counted");
+    end(4000, 7, 0, 1, 0);
+    end(3000, 7, 0, 1, 0);
+    CHECK(last_row("next=stock why=vwin-short-no-video misses=2"), "no short-session row");
     CHECK(!strcmp(mode_text(), "stock\nwhy=vwin-short-no-video\n"), "not lowered: %s", mode_text());
     /* the running start keeps its window: a later session still reports the patched state, the file stays */
     end(600000, 7, 0, 1, 0);
@@ -152,6 +184,15 @@ static void files(void)
     CHECK(!strcmp(mode_text(), "8\n"), "lowered with the video never started: %s", mode_text());
     end(20000, 7, 0, 2, 1);
     CHECK(!strcmp(mode_text(), "stock\nwhy=vwin-no-video\n"), "long session not lowered: %s", mode_text());
+    /* a file with the misses= line of an earlier build: read as its window, the line is not this start's count */
+    put(mode, "8\nmisses=1\n");
+    end(4000, 7, 0, 1, 0);
+    CHECK(last_row("vwin state=window=8 file=8 frames=0 starts=1 connected_ms=4000 next=8 why=- misses=1"),
+          "leftover misses= counted");
+    CHECK(!strcmp(mode_text(), "8\nmisses=1\n"), "rewritten for a miss: %s", mode_text());
+    end(4000, 7, 0, 1, 0);
+    CHECK(!strcmp(mode_text(), "stock\nwhy=vwin-short-no-video\n"), "not lowered: %s", mode_text());
+    end(20000, 7, 0, 0, 0); /* clears the count for the rows below */
     /* never created */
     unlink(mode);
     end(20000, 7, 0, 1, 0);
@@ -168,7 +209,7 @@ static void files(void)
     end(20000, 7, 0, 1, 0);
     chmod(mode, 0600);
     CHECK(!strcmp(mode_text(), "8\n"), "rewrote an unsafe file: %s", mode_text());
-    printf("ok the files: rows, the record's process, misses, lowering, never created, unsafe file untouched\n");
+    printf("ok the files: rows, the record's process, misses in memory, an old misses= line, lowering, never created, unsafe file untouched\n");
 }
 
 int main(void)

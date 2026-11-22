@@ -154,10 +154,12 @@ class VideoRows(unittest.TestCase):
         old = st(pid=4242, sid=1, ended=1, starts=2, frames=900)  # an earlier session's record, deinit done
         cases = [
             # (state at begin or None for absent, state at end or None, expected "count ..." line)
-            ("absent both: no video event in this session", None, None, "count 0 0 0 0"),
+            # a record that never changed from CONNECTED to the end (the preload's publisher not running, no
+            # state file at all) says nothing about this session: unknown, never "no frames" (adv14b2 O5)
+            ("absent both: unknown", None, None, "count -1"),
             ("absent at begin, a first record played without a frame", None, st(sid=1, starts=1, frames=0),
              "count 0 4242 0 1"),
-            ("an earlier session's record left unchanged: not taken", old, old, "count 0 0 0 0"),
+            ("an earlier session's record left unchanged: unknown", old, old, "count -1"),
             ("the next record of the same process", old, st(pid=4242, sid=2, starts=1, frames=1500),
              "count 0 4242 1500 1"),
             ("the same record continued: only the frames since the begin", st(sid=2, starts=1, frames=100),
@@ -182,8 +184,9 @@ class VideoRows(unittest.TestCase):
                 self.assertEqual(got, want)
         # without a begin (a session that never reached CONNECTED), and a second count of one begin: unknown
         out = []
-        self.run_script([f"w {old}", "c", "b", "c", "c"], out)
+        self.run_script([f"w {old}", "c", "b", f"w {st(pid=4242, sid=2, starts=1, frames=0)}", "c", "c"], out)
         self.assertEqual([" ".join(x.split()[:2]) for x in out], ["count -1", "count 0", "count -1"])
+        self.assertEqual(out[1], "count 0 4242 0 1")
         # at a session's end the count uses video_sample's own final read (no second read of the file):
         # the state removed after the end sample does not change it
         out = []

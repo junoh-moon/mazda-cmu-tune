@@ -7,7 +7,7 @@
 struct vwin_in {
     char state[16];      /* the preload's state, first word: window=<n>|stock|mismatch|error ("-" absent) */
     char file[8];        /* video-window's first line now ("-" absent) */
-    unsigned misses;     /* short CONNECTED patched sessions in a row without a video frame */
+    unsigned misses;     /* short played CONNECTED sessions without a frame in this daemon life */
     int connected;       /* this session reached CONNECTED */
     long long connected_ms; /* how long it stayed CONNECTED */
     long long frames;    /* video frames the stock player got in this session; -1 unknown */

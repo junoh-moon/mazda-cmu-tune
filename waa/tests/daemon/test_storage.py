@@ -514,6 +514,15 @@ class Storage(unittest.TestCase):
         rows = [r for r in (self.root / "daemon.log").read_text().splitlines() if " resources " in r]
         self.assertTrue(rows[0].endswith(" logw=0/49"), rows[0])
 
+    def test_each_transport_row_reports_the_stalls_since_its_own_previous_row(self):
+        """hy4 F8: a wired and a wireless sample in the same minute both carry the stall since their own
+        previous resources row; the first did not take it from the other."""
+        self.run_fixture("stall-two")
+        rows = [r.split(" ", 1)[1] for r in (self.root / "daemon.log").read_text().splitlines()
+                if " resources " in r]
+        got = [(re.search(r"transport=(\w+)", r)[1], re.search(r" logw=(\S+)", r)[1]) for r in rows]
+        self.assertEqual(got, [("wired", "1/70"), ("wireless", "1/70"), ("wired", "0/0"), ("wireless", "0/0")])
+
     def test_detail_rows_yield_to_event_rows(self):
         """When the credit runs short the per-minute detail rows go first: they stop while 2 KiB of
         credit remain for event rows (a video gap, the stream row, the session's end), and the next

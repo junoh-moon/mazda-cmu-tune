@@ -490,6 +490,21 @@ int main(int argc, char **argv)
         resource_point("second");
         return 0;
     }
+    if (!strcmp(argv[1], "stall-two")) {
+        /* One 70 ms sync stall, then a wired and a wireless minute sample in the same minute, then each
+           again with no stall (hy4 F8: the first row of the minute took the other's figure). */
+        note("row_before_sync");
+        setenv("FIXTURE_SLOW_SYNC_MS", "70", 1);
+        if (log_sync())
+            return 3;
+        unsetenv("FIXTURE_SLOW_SYNC_MS");
+        resource_sample("wired", SAMPLE_MINUTE);
+        resource_sample("wireless", SAMPLE_MINUTE);
+        now += 60000;
+        resource_sample("wired", SAMPLE_MINUTE);
+        resource_sample("wireless", SAMPLE_MINUTE);
+        return 0;
+    }
     if (!strcmp(argv[1], "priority")) {
         /* At one instant: a minute's detail rows more than the credit holds, then the event rows of a
            session end (a gap, the stream row); then a quiet minute and one more row. */

@@ -113,22 +113,28 @@ static int admit_row(size_t bytes, size_t extra, int kind, int *with)
     return 0;
 }
 /* Write stalls: the appends and the minute fsync that took 50 ms or more, and the longest, since the
-   last resources row (log_write_stats). The clock is the daemon's monotonic ms. */
-static unsigned log_stalls;
-static long long log_max_ms;
+   previous resources row of the same transport (log_write_stats: wireless, wired, the AP's one-off
+   points), so a wired and a wireless row of one minute each report their own interval (hy4 F8). The
+   clock is the daemon's monotonic ms. */
+enum { LOGW_WIRELESS, LOGW_WIRED, LOGW_AP, LOGW_SLOTS };
+static unsigned log_stalls[LOGW_SLOTS];
+static long long log_max_ms[LOGW_SLOTS];
 static void log_timed(int64_t since)
 {
     long long ms = (long long)(wpp_now_ms() - since);
-    log_stalls += ms >= 50;
-    if (ms > log_max_ms)
-        log_max_ms = ms;
+    for (unsigned i = 0; i < LOGW_SLOTS; i++) {
+        log_stalls[i] += ms >= 50;
+        if (ms > log_max_ms[i])
+            log_max_ms[i] = ms;
+    }
 }
-void log_write_stats(unsigned *stalls, long long *max_ms)
+void log_write_stats(const char *transport, unsigned *stalls, long long *max_ms)
 {
-    *stalls = log_stalls;
-    *max_ms = log_max_ms;
-    log_stalls = 0;
-    log_max_ms = 0;
+    unsigned i = !strcmp(transport, "wireless") ? LOGW_WIRELESS : !strcmp(transport, "wired") ? LOGW_WIRED : LOGW_AP;
+    *stalls = log_stalls[i];
+    *max_ms = log_max_ms[i];
+    log_stalls[i] = 0;
+    log_max_ms[i] = 0;
 }
 /* The minute sync of daemon.log (main.c): 0, or -1 with errno. */
 int log_sync(void)

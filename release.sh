@@ -573,6 +573,8 @@ cmd_unified() {
         t "$f-bb" env "TEST_SHELL=$L/bin/bbsh" sh "tests/${f}_test.sh" "$SM" "$RF"
         t "$f-car" env "TEST_SHELL=$L/bin/carsh" sh "tests/${f}_test.sh" "$SM" "$RF"
     done
+    # the wireless touch entry with the CMU's own BusyBox utilities (PRoot + qemu-arm over the stock root)
+    t touch_wireless_stock env "QEMU_ARM=$QEMU_ARM" "MX5DR_PROOT=$MX5DR_PROOT" sh tests/touch_wireless_stock.sh "$SM" "$RF"
     A=$U/third_party/oem-aa-mod
     t aatouch-sh sh tests/aatouch_test.sh "$SM" "$RF" "$A"
     t aatouch-bb env "TEST_SHELL=$L/bin/bbsh" sh tests/aatouch_test.sh "$SM" "$RF" "$A"

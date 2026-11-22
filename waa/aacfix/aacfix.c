@@ -92,7 +92,7 @@ static struct { const void *player; int state, cfg; unsigned prof, sfi, ch; unsi
 /* last: the player's previous media push since its Start (CLOCK_MONOTONIC ms; 0 none) */
 static unsigned long g_age;
 static int g_dirty;           /* counts changed since the last publication (g_mx) */
-static long long g_published; /* when (g_mx) */
+static long long g_published; /* the last publication attempt (g_mx) */
 
 typedef int (*push_fn)(void *, int, const uint8_t *, size_t, uint32_t, uint32_t);
 typedef int (*play_fn)(void *, int, int, int);
@@ -141,10 +141,12 @@ __attribute__((constructor)) static void resolve(void)
     errno = e;
 }
 
-/* g_mx held. A private directory of this uid; the file replaced by rename. Errors are ignored. */
+/* g_mx held. A private directory of this uid; the file replaced by rename. Errors are ignored: the counts
+ * stay dirty, and the once-a-second rule counts from this attempt, so a failing file costs no more tries. */
 static void publish_locked(void)
 {
     struct stat st;
+    g_published = mono_ms();
     if (mkdir(DIR, 0700) && errno != EEXIST) return;
     if (lstat(DIR, &st) || !S_ISDIR(st.st_mode) || st.st_uid != geteuid() || (st.st_mode & 077)) return;
     char b[640];
@@ -162,7 +164,7 @@ static void publish_locked(void)
     int ok = write(fd, b, (size_t)n) == n;
     close(fd);
     if (!ok || rename(DIR "/state.tmp", DIR "/state")) unlink(DIR "/state.tmp");
-    else { g_dirty = 0; g_published = mono_ms(); }
+    else g_dirty = 0;
 }
 /* g_mx held; now: CLOCK_MONOTONIC ms or 0 (read here) */
 static void count_locked(unsigned *what, long long now)

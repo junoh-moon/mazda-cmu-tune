@@ -35,6 +35,8 @@ configuration is not an arrival. Each `gst_media_audio_player_play` (Start) star
 again, so a pause (the phone's Stop ... Start; aap_service pushes nothing between them) is no gap; it shows as one
 more `starts` (AAC) and as time missing from `audio_ms`. `gap_max`/`gap_at` restart with each new media player
 (aap_service creates them per session). The state file is written exactly as before: no new publication point.
+The once-a-second rule counts from each attempt, so a state file that cannot be written costs one try a second,
+not one per push; the counts stay for the next successful one.
 200 ms: the stock pipeline (appsrc -> aacparse -> beepdec -> alsasink, or audioconvert for PCM) has no queue
 element and sets no alsasink buffer-time, so the sink's default 200 ms ring is the only buffer it always has; a
 longer gap is a cut unless the phone had sent ahead. 1 s: a cut unless the phone had sent more than a second

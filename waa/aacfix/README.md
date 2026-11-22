@@ -81,14 +81,18 @@ aap_service with this adapter and the real player; the phone sets up either sink
 Counters: `/tmp/waa-aac/state` (one line: `starts configs bad_config no_config wrapped adts oversize push_fail
 errors playing start_ms playing_ms aac_players pcm_media_players pcm_media_pushes aac_bytes pcm_bytes audio_ms
 gap200 gap1000 gap_max gap_at unit_ms push_wait wait_run armed pcm_starts slot_moved reactivated offer first
-defaulted asc unknown_media_pushes`;
+defaulted asc unknown_media_pushes unplayed`;
 `pcm_starts`: plays of the PCM media player; `offer`/`first`: `-` until the derived file was opened;
 `unknown_media_pushes`: in an AAC offer, pushes to a media-stream (0xa03) player whose construction the adapter did
 not see, so its AAC passed raw and nothing else counted: a fingerprint or wrapping change; guidance and voice
-players are not counted, gate case O), read by the
-daemon per session
-(`waa/daemon/stream.c`): an error, a failed or oversize push, a missing/invalid configuration, or no PLAYING within
-5 s of the first audio after the phone's latest AAC Start (`unit_ms`, wrapped or ADTS, cleared at each Start) sets `stream-mode` to `stock` for the next start (`why=aac-<what>`);
+players are not counted, gate case O; `unplayed`: AAC Starts whose first audio did not reach PLAYING within 5 s and
+that a later Start replaced, so a quiet Start does not erase the earlier unmet PLAYING; `starts` counts only plays
+the stock play took), read by the daemon per session and at each minute sample of an active session
+(`waa/daemon/stream.c`): an error, an oversize push, a missing/invalid configuration, no PLAYING within
+5 s of the first audio after the phone's latest AAC Start (`unit_ms`, wrapped or ADTS, cleared at each Start) or of
+an earlier one (`unplayed`), 500 refusals in a row by the stock push after PLAYING (`wait_run`: -2 is its only
+refusal; `push_fail`, any other answer, is counted on both framing paths but stays 0 on this firmware), or media only
+to unknown players sets `stream-mode` to `stock` for the next start (`why=aac-<what>`);
 only a new INSTALL or TURN OFF then TURN ON sets `aac` again.
 
 Arrival evidence (read-only, for the owner's questions "when and how long did the sound cut" and "what bitrate";
@@ -111,7 +115,8 @@ ahead. How far ahead it runs is not bounded by the receiver: aap_service acknowl
 pushed, so its window (24 unacknowledged frames: ~1 s of PCM, ~0.5 s of AAC) limits what waits before the push,
 not the audio queued behind it in appsrc. The phone's real lead is car-only.
 The stock push's -2 for an AAC player (the buffer kept for later, or no GstBuffer) is counted in `push_wait`, with
-`wait_run` the ones since the last accepted push; neither is a failure for the fallback.
+`wait_run` the ones since the last accepted push; before PLAYING after the latest Start a run is the ordinary wait for
+the audio manager's activation, after it a run of 500 is the daemon's `aac-push-wait`.
 The timestamp aap_service passes with each push is not the phone's: `AudioDataWorkItem::run` replaces the
 phone's timestamp with its own `gettimeofday` just before the push, so phone-side lateness cannot be measured
 here and is not recorded.

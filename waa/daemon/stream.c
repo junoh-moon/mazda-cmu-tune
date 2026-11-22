@@ -5,10 +5,12 @@
  * shim decided at aap_create_session (its state: xml=, stream=). This file never changes the running
  * start: it only rewrites stream-mode (installer directory) for the next one, and never creates it
  * (absent = stock: TURN OFF, REMOVE). The table (stream_decide):
- *   - AAC seen broken in an aac start (the adapter counted an error on the AAC player's bus, a failed
- *     or oversize push, a codec configuration that is not AAC-LC (HE-AAC: bad_config, its units passed
- *     raw as no_config; a missing one is framed with the advertised default), or no PLAYING within 5 s of the
- *     first audio, wrapped or ADTS, after the phone's latest AAC Start) -> stock, why=aac-<what>. Lifted only by a new
+ *   - AAC seen broken in an aac start (the adapter counted an error on the AAC player's bus, an oversize push,
+ *     a codec configuration that is not AAC-LC (HE-AAC: bad_config, its units passed raw as no_config; a missing
+ *     one is framed with the advertised default), no PLAYING within 5 s of the first audio, wrapped or ADTS,
+ *     after the phone's latest AAC Start or an earlier one (unplayed), or 500 refusals (-2) in a row by the
+ *     stock push after PLAYING: aac-push-wait) -> stock, why=aac-<what>. push_fail (any other answer) is no
+ *     rule: the pinned stock push returns only 0 or -2. Lifted only by a new
  *     INSTALL (the installer writes aac again); TURN OFF and TURN ON keep the file.
  *   - A derived start whose session was accepted (TCP) but never reached CONNECTED counts a miss; two
  *     misses in a row without a CONNECTED derived session in between -> stock, why=derived-no-connect.
@@ -55,7 +57,7 @@
 static const char *const keys[] = {"pid", "starts", "wrapped", "errors", "push_fail", "oversize", "no_config",
                                    "bad_config", "pcm_media_players", "pcm_media_pushes", "aac_bytes",
                                    "pcm_bytes", "audio_ms", "gap200", "gap1000", "adts", "push_wait", "pcm_starts",
-                                   "slot_moved", "reactivated", "defaulted", "unknown_media_pushes"};
+                                   "slot_moved", "reactivated", "defaulted", "unknown_media_pushes", "unplayed"};
 enum { NKEYS = sizeof keys / sizeof *keys };
 static long long base[NKEYS];   /* the adapter's counters at the end of the previous session */
 static long long base_start; /* start_ms already judged */
@@ -92,12 +94,17 @@ static const char *broken(const struct stream_in *in)
         !strcmp(in->offer, "stock"))
         return 0;
     long long frames = in->wrapped + in->adts, known = frames + in->no_config + in->oversize + in->pcm_media_pushes;
-    return in->errors ? "aac-error" : in->push_fail ? "aac-push-fail" : in->oversize ? "aac-oversize"
+    return in->errors ? "aac-error" : in->oversize ? "aac-oversize"
          : in->bad_config ? "aac-bad-config" : in->no_config ? "aac-no-config"
          /* PLAYING is owed only once audio of the latest Start arrived: a Start alone (a paused
-          * phone, also after earlier music of the session) plays nothing */
-         : in->starts && in->unit_ms >= in->start_ms && in->unit_ms && !in->playing
-           && in->now_ms - in->unit_ms >= 5000 ? "aac-not-playing"
+          * phone, also after earlier music of the session) plays nothing; an earlier Start whose audio never
+          * played within 5 s is kept by the adapter (unplayed) when a later Start replaced it */
+         : in->unplayed || (in->starts && in->unit_ms >= in->start_ms && in->unit_ms && !in->playing
+           && in->now_ms - in->unit_ms >= 5000) ? "aac-not-playing"
+         /* after PLAYING the stock push refused 500 units in a row (-2, its only refusal; about 10 s of AAC-LC
+          * 48 kHz units): the phone sends, nothing plays. Before PLAYING a run is the ordinary wait for the
+          * activation. push_fail (any other answer) never counts on this firmware: no rule */
+         : in->playing && in->wait_run >= 500 ? "aac-push-wait"
          /* the media went to a player the adapter never saw constructed (hy4 R5): its AAC passed raw and no
           * other counter moved */
          : in->unknown_media_pushes && !known ? "aac-unknown-player" : 0;
@@ -232,7 +239,7 @@ static int gather(struct stream_in *in_, long long v[NKEYS], int accepted, int c
     long long *d[] = {0, &in.starts, &in.wrapped, &in.errors, &in.push_fail, &in.oversize, &in.no_config,
                       &in.bad_config, &in.pcm_media_players, &in.pcm_media_pushes, &in.aac_bytes,
                       &in.pcm_bytes, &in.audio_ms, &in.gap200, &in.gap1000, &in.adts, &in.push_wait,
-                      &in.pcm_starts, &in.slot_moved, &in.reactivated, &in.defaulted, &in.unknown_media_pushes};
+                      &in.pcm_starts, &in.slot_moved, &in.reactivated, &in.defaulted, &in.unknown_media_pushes, &in.unplayed};
     snprintf(in.armed, sizeof in.armed, "%s", g_words[0]);
     snprintf(in.offer, sizeof in.offer, "%s", g_words[1]);
     snprintf(in.first, sizeof in.first, "%s", g_words[2]);

@@ -6,11 +6,11 @@ struct stream_in {
     char file_mode[8];       /* stream-mode's first line now ("-" absent) */
     unsigned misses;         /* derived sessions in a row accepted but never CONNECTED */
     int accepted, connected; /* this session: TCP accepted / receiver CONNECTED */
-    long long starts, wrapped, errors, push_fail, oversize, no_config, bad_config,
+    long long starts, wrapped, errors, push_fail /* always 0 on this firmware: row only */, oversize, no_config, bad_config,
         pcm_media_players, pcm_media_pushes, adts; /* the adapter's counts during this session */
     long long playing;       /* PLAYING after its AAC start (0|1) */
     long long start_ms, playing_ms, now_ms; /* CLOCK_MONOTONIC ms; start_ms 0: no AAC start */
-    long long push_wait, wait_run; /* -2 answers of the stock push this session, the run at its end (row only) */
+    long long push_wait, wait_run; /* -2 answers of the stock push this session, the run now (aac-push-wait after PLAYING) */
     long long unit_ms;       /* the first audio (wrapped or ADTS) after the latest AAC start (0: none) */
     /* arrival evidence for the row only (stream_decide never reads it): payload bytes, the summed time
      * between media pushes and the gaps over 200 ms / 1 s during this session; the longest gap (ms) and
@@ -20,6 +20,7 @@ struct stream_in {
      * adapter; and the adapter's process state: armed 0|1, offer aac|stock, first aac|pcm ("-" unknown) */
     long long pcm_starts, slot_moved, reactivated, defaulted;
     long long unknown_media_pushes; /* media pushes (stream 0xa03) to a player whose kind the adapter did not see */
+    long long unplayed;      /* AAC Starts whose audio did not reach PLAYING within 5 s, replaced by a later Start */
     char armed[12], offer[12], first[12], asc[12];
 };
 struct stream_out { const char *media, *why, *player; char next[8]; unsigned misses; };

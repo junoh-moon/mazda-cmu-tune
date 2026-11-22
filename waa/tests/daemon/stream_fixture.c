@@ -31,6 +31,7 @@ static void r0(struct stream_in *in) { in->starts = 1; in->wrapped = 500; in->st
 static void r1(struct stream_in *in) { in->pcm_media_players = 1; }
 static void r2(struct stream_in *in) { (void)in; }
 static void r3(struct stream_in *in) { in->starts = 1; in->wrapped = 9; in->errors = 1; in->start_ms = 1000; in->playing = 1; }
+/* push_fail: the pinned stock push returns only 0 or -2 (Fable F8), so the count stays 0 and is no rule */
 static void r4(struct stream_in *in) { in->starts = 1; in->wrapped = 9; in->push_fail = 2; in->start_ms = 1000; in->playing = 1; }
 static void r5(struct stream_in *in) { in->starts = 1; in->wrapped = 9; in->oversize = 1; in->start_ms = 1000; in->playing = 1; }
 static void r6(struct stream_in *in) { in->starts = 1; in->no_config = 40; in->start_ms = 1000; }
@@ -49,8 +50,15 @@ static void r25(struct stream_in *in) { in->starts = 1; in->start_ms = 1000; in-
 static void r26(struct stream_in *in) { r0(in); in->pcm_media_pushes = 3; }
 /* an error on the AAC bus in a session never accepted: no media fallback */
 static void r27(struct stream_in *in) { r3(in); in->accepted = 0; in->connected = 0; }
-/* the stock push kept buffers for later (-2) throughout: counted on the row, never a fallback */
-static void r28(struct stream_in *in) { r0(in); in->push_wait = 4000; in->wait_run = 3000; }
+/* the stock push kept buffers for later (-2) before PLAYING after the latest Start (waiting for the activation):
+ * counted on the row, never a fallback */
+static void r28(struct stream_in *in) { r0(in); in->playing = 0; in->playing_ms = 0; in->push_wait = 4000; in->wait_run = 3000; }
+/* Codex A01: after PLAYING the stock push refused every unit (-2, its only refusal) for 500 in a row (about 10 s of
+ * AAC-LC 48 kHz units): silent while the phone sends -> stock */
+static void r35(struct stream_in *in) { r0(in); in->push_wait = 500; in->wait_run = 500; }
+static void r36(struct stream_in *in) { r0(in); in->push_wait = 499; in->wait_run = 499; }
+/* an earlier Start's audio never reached PLAYING within 5 s, then a quiet Start replaced it (unplayed) */
+static void r37(struct stream_in *in) { r21(in); in->unplayed = 1; }
 /* audio arrived 4.9 s ago, the Start long before it: judged from the audio */
 static void r23(struct stream_in *in) { in->starts = 1; in->wrapped = 200; in->start_ms = 50000; in->unit_ms = 95100; }
 static void r10(struct stream_in *in) { in->accepted = 1; in->connected = 1; }
@@ -96,7 +104,7 @@ static void table(void)
         {"the phone sent its media as PCM: in an aac start that sink cannot play, so stock next", r18, "stock", "phone-pcm", "pcm", 0},
         {"no media at all", r2, "aac", "-", "none", 0},
         {"an error on the AAC player's bus", r3, "stock", "aac-error", "aac", 0},
-        {"a failed push", r4, "stock", "aac-push-fail", "aac", 0},
+        {"push_fail (never counted on this firmware) is no rule", r4, "aac", "-", "aac", 0},
         {"a unit too large for ADTS", r5, "stock", "aac-oversize", "aac", 0},
         {"no codec configuration", r6, "stock", "aac-no-config", "aac", 0},
         {"an invalid codec configuration", r7, "stock", "aac-bad-config", "aac", 0},
@@ -110,7 +118,10 @@ static void table(void)
         {"an AAC Start without audio beside PCM media: phone-pcm", r25, "stock", "phone-pcm", "pcm", 0},
         {"AAC frames beside a few PCM pushes: AAC was used", r26, "aac", "-", "aac", 0},
         {"an AAC error in a session never accepted: no media fallback", r27, "aac", "-", "aac", 0},
-        {"a long run of -2 from the stock push: on the row only", r28, "aac", "-", "aac", 0},
+        {"a long run of -2 before PLAYING after the latest Start: on the row only", r28, "aac", "-", "aac", 0},
+        {"500 -2 answers in a row after PLAYING: stock", r35, "stock", "aac-push-wait", "aac", 0},
+        {"499 -2 answers in a row after PLAYING: not yet", r36, "aac", "-", "aac", 0},
+        {"an earlier Start unmet PLAYING, a quiet Start after it: aac-not-playing", r37, "stock", "aac-not-playing", "aac", 0},
         {"no AAC start at all (the owner played no music): nothing to judge", r10, "aac", "-", "none", 0},
         {"accepted, never CONNECTED: one miss", r11, "aac", "-", "none", 1},
         {"the second miss in a row: stock", r12, "stock", "derived-no-connect", "none", 2},

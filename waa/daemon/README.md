@@ -217,8 +217,8 @@ StreamType=AAP_AUDIO_STREAM_MEDIA. CodecType=<n>", 1 PCM, 2 AAC-LC; a buffered S
 A pause by the owner is no gap: it shows as one more `aac_starts` (AAC) and as play time missing from `audio_ms`.
 The adapter publishes at most about once a second, so up to about a second of the session's end can fall into the
 next row's counts.
-The running start never changes (the receiver parsed its file once). In an aac start: an AAC error, a failed or
-oversize push, a codec configuration that is not AAC-LC (HE-AAC; a missing one is framed with the advertised default, `waa/aacfix/README.md` "Default framing"), or no PLAYING 5 s after the first audio (wrapped or ADTS) of the phone's latest AAC Start (a Start alone, as from a paused phone, owes none, also after earlier music in the session)
+The running start never changes (the receiver parsed its file once). In an aac start: an AAC error, an
+oversize push, a codec configuration that is not AAC-LC (HE-AAC; a missing one is framed with the advertised default, `waa/aacfix/README.md` "Default framing"), no PLAYING 5 s after the first audio (wrapped or ADTS) of the phone's latest AAC Start (a Start alone, as from a paused phone, owes none, also after earlier music in the session) or of an earlier Start a later one replaced (`unplayed`), or 500 refusals in a row by the stock push after PLAYING (`aac-push-wait`: -2 is the only refusal the pinned push returns; before PLAYING a run is the ordinary wait for the activation)
 writes `stock` with `why=aac-<what>`; two derived sessions in a row accepted but never CONNECTED write `stock`
 with `why=derived-no-connect` (a CONNECTED one clears the count). Media the phone sends as PCM in an `aac` start
 writes `stock` with `why=phone-pcm` (PCM media pushes and no AAC frames, wrapped or ADTS): the slot repair plays it,

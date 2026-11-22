@@ -19,6 +19,7 @@ extern void standin_construct(void *player);
 extern size_t standin_last(void);
 extern unsigned standin_pushes(void);
 extern void standin_ret(int r);
+extern void standin_play_ret(int r);
 extern uint8_t standin_byte(unsigned i);
 
 static uint32_t aac_cfg[5] = {2, 48000, 16, 1, 0xa03}; /* channels rate bits codec(AAC) stream */
@@ -139,6 +140,36 @@ static void waits(void)
     printf("ok the stock push's -2 is counted apart (push_wait) with the run since the last accepted push (wait_run)\n");
 }
 
+/* Codex A01: a push the stock refuses otherwise than -2 counts the same on the wrapped and the ADTS path (push_fail;
+ * the pinned stock push returns only 0 or -2, so it stays 0 on the car); a failed play is no AAC Start; a Start whose
+ * audio arrived but never reached PLAYING within 5 s is kept as unplayed when a later (quiet) Start replaces it */
+static void verdicts(void)
+{
+    static const uint8_t adts[9] = {0xff, 0xf1, 0x4c, 0x80, 0x01, 0x3f, 0xfc, 0x21, 0x21};
+    standin_construct(obj);
+    gst_media_audio_player_play(obj, 0, 0, 0);
+    long long fail0 = state("push_fail"), starts0 = state("starts"), unplayed0 = state("unplayed");
+    standin_ret(-1);
+    push(unit, sizeof unit);
+    gst_media_audio_player_push_buffer(obj, 0, adts, sizeof adts, 0, 0);
+    standin_ret(0);
+    standin_play_ret(1);
+    gst_media_audio_player_play(obj, 0, 0, 0); /* refused: no Start */
+    standin_play_ret(0);
+    usleep(1100000);
+    push(unit, sizeof unit); /* publishes (a second since the last publication) */
+    CHECK(state("push_fail") == fail0 + 2, "a refused push on the wrapped and the ADTS path: push_fail %lld -> %lld",
+          fail0, state("push_fail"));
+    CHECK(state("starts") == starts0, "a refused play counted as an AAC Start: starts %lld -> %lld", starts0,
+          state("starts"));
+    usleep(5100000); /* the audio of this Start is over 5 s old and PLAYING never came */
+    gst_media_audio_player_play(obj, 0, 0, 0); /* a quiet Start: no audio follows */
+    CHECK(state("unplayed") == (unplayed0 < 0 ? 0 : unplayed0) + 1 && state("unit_ms") == 0, "a quiet Start erased the "
+          "earlier unmet PLAYING: unplayed %lld -> %lld, unit_ms=%lld", unplayed0, state("unplayed"), state("unit_ms"));
+    printf("ok refused pushes count alike on both framing paths; a refused play is no Start; an unmet PLAYING is kept "
+           "over a later quiet Start (unplayed)\n");
+}
+
 /* the state cannot be published (here: the directory is not private): the adapter tries again at most about
  * once a second, not on every push, and keeps the counts for the next publication */
 static void unpublishable(void)
@@ -230,6 +261,7 @@ int main(int argc, char **argv)
     late_config();
     shared_block();
     waits();
+    verdicts();
     unpublishable();
     offer_guard();
     printf(fails ? "SLOTS FAIL\n" : "SLOTS PASS\n");

@@ -11,10 +11,10 @@
 
 static size_t g_last;
 static unsigned g_pushes;
-static int g_ret;
+static int g_ret, g_play_ret;
 static uint8_t g_first, g_head[8];
 
-int gst_media_audio_player_play(void *p, int hi, int a, int b) { (void)p; (void)hi; (void)a; (void)b; return 0; }
+int gst_media_audio_player_play(void *p, int hi, int a, int b) { (void)p; (void)hi; (void)a; (void)b; return g_play_ret; }
 int gst_media_audio_player_push_buffer(void *p, int hi, const uint8_t *d, size_t n, uint32_t lo, uint32_t th)
 {
     (void)p; (void)hi; (void)lo; (void)th;
@@ -36,3 +36,5 @@ unsigned standin_pushes(void) { return g_pushes; }
 uint8_t standin_first(void) { return g_first; }
 uint8_t standin_byte(unsigned i) { return i < sizeof g_head ? g_head[i] : 0; }
 void standin_ret(int r) { g_ret = r; }
+/* the stock play's 1: a null handle or a player without a pipeline (its only failures) */
+void standin_play_ret(int r) { g_play_ret = r; }

@@ -47,19 +47,19 @@ NO_DIALOG=0; [ ! -f "$USB/CMUTUNE-RESTORE" ] || NO_DIALOG=1
 no_screen() { [ "$NO_DIALOG" = 1 ] || return 1; log_line "screen not shown: $1"; answer=0; }
 dismiss() { [ "$NO_DIALOG" = 1 ] || killall -q "${DIALOG##*/}" 2>/dev/null || :; }
 show_progress() {
-    ! no_screen "$1" || return 0
+    ST_KEEP=no; ! no_screen "$1" || return 0
     dismiss
     "$DIALOG" --info --title="$TITLE" --text="$1" --no-cancel >/dev/null 2>&1 &
 }
 ask_two() {   # left returns 0 (safe), right returns 1
-    ! no_screen "$1" || return 0
+    ST_KEEP=no; ! no_screen "$1" || return 0
     dismiss; answer=0; shown=$(uptime_s)
     "$DIALOG" --confirm --title="$TITLE" --text="$1" --ok-label="$2" --cancel-label="$3" >/dev/null 2>&1 || answer=$?
     screen_ok
     return "$answer"
 }
 ask_three() { # 0 / 1 / 2 left to right; only navigates or leads to a two-button confirm
-    ! no_screen "$1" || return 0
+    ST_KEEP=no; ! no_screen "$1" || return 0
     dismiss; answer=0; shown=$(uptime_s)
     "$DIALOG" --3-button-dialog --title="$TITLE" --text="$1" --ok-label="$2" --cancel-label="$3" \
         --button3-label="$4" >/dev/null 2>&1 || answer=$?
@@ -84,9 +84,13 @@ screen_ok() {
     run_menu 7 || :
 }
 
-run_menu() {  # feed cmu-tune menu lines; a trailing 0 exits the menu
+run_menu() {  # no argument: the menu's status page; else those menu choices, without status pages
     menu_rc=0
-    printf '%s\n' "$@" 0 | sh "$HERE/menu" > "$OUT" 2>&1 || menu_rc=$?
+    if [ "$#" = 0 ]; then   # the status page only
+        printf '0\n' | sh "$HERE/menu" > "$OUT" 2>&1 || menu_rc=$?
+    else   # the choices only, no status pages; a choice can change what the status page says
+        ST_KEEP=no; sh "$HERE/menu" "$@" < /dev/null > "$OUT" 2>&1 || menu_rc=$?
+    fi
     log_block "menu $* exit=$menu_rc" "$OUT"
     # the root filesystem stayed writable: harmless when a restart follows (it comes back
     # read-only), reported at the end otherwise
@@ -210,7 +214,16 @@ ensure_registered() {
 # md5 of the two files mazda-aa-dr pins; compared before and after every phase 1 action.
 sm_sum() { cat "$ROOT/jci/sm/sm.conf" "$ROOT/jci/sm/sm_WCP.conf" 2>/dev/null | md5sum | cut -d' ' -f1; }
 
-state() { run_menu >/dev/null 2>&1; awk -v k="$1" 'index($0, k)==1 {sub(/^[^:]*: */, ""); print; exit}' "$OUT"; }
+# One line of the menu's status page. Each call reads the car again (a status run of the menu, 2-7 s
+# each at boot on the car: touch log of upload cmu-20261122-slhx), except while ST_KEEP=yes: then
+# the last reading ($OUT.st) is used. It is kept only from main_menu's one reading up to the first
+# screen, and from the plan of an INSTALL press to its start snapshot; any screen (dialog or
+# progress window) and any menu choice end it.
+ST_KEEP=no
+state() {
+    if [ "$ST_KEEP" != yes ] || [ ! -f "$OUT.st" ]; then st_o=$OUT; OUT=$OUT.st; run_menu >/dev/null 2>&1; OUT=$st_o; fi
+    awk -v k="$1" 'index($0, k)==1 {sub(/^[^:]*: */, ""); print; exit}' "$OUT.st"
+}
 field() { echo "$1" | awk '{print $1}'; }
 
 uptime_s() { cut -d' ' -f1 "$ROOT/proc/uptime" | cut -d. -f1; }
@@ -549,12 +562,13 @@ aa_ok() { note_ro; menu_said "$1"; }   # the AA TOUCH script's last run ($OUT) f
 do_all() {   # $1 = reinstall (TOOLS) or empty (INSTALL)
     ! waa_hold || return 0   # these steps can restart the CMU (TouchTune's own restart too)
     # the car may have changed while the screen was open (AA DR can stop itself at any time):
-    # plan again from the car as it is now, and refuse what the new plan refuses
-    plan "${1:-}"
+    # plan again from the car as it is now, and refuse what the new plan refuses; the start
+    # snapshot below uses the same reading of the menu's status page
+    ST_KEEP=no; plan "${1:-}"; ST_KEEP=yes
     if [ -n "$BLOCK" ]; then cannot "$BLOCK"; return 0; fi
     DONE_LIST=; STEP_N=0; CT_RAN=no; AT_RAN=no
     ct_was=$p1   # to_original below sets p1; this keeps what the car had when INSTALL was pressed
-    snap > "$OUT.snap0"; log_block 'install: start' "$OUT.snap0"   # what every failure is compared with
+    snap > "$OUT.snap0"; ST_KEEP=no; log_block 'install: start' "$OUT.snap0"   # what every failure is compared with
     # REINSTALL of an AA DR that is not running normally: its logs first, before anything changes
     case "$DR_DO" in update|repair) dr_save_first || { step_fail AA_DR logs_not_saved; return 0; };; esac
     STEPS=
@@ -1018,9 +1032,11 @@ waa_field() { printf '%s\n' "$W_STATUS" | awk -F= -v k="$1" '$1 == k {v = substr
 # a live process whose executable is the installed daemon (never by comm). The kernel's link
 # names the resolved file: on the CMU /data_persist -> /mnt/data_persist and /mnt -> /tmp/mnt, so
 # it reads /tmp/mnt/data_persist/...; a replaced file reads "... (deleted)" and never matches.
+# $1 = the pid of the daemon's record, looked at first (each other process costs one readlink).
 waa_daemon_alive() {
     w_exe=$(readlink -f "$ROOT$WAA_DAEMON" 2>/dev/null) || w_exe=$ROOT$WAA_DAEMON
     w_exe=${w_exe#"$ROOT"}
+    case "${1:-}" in ''|*[!0-9]*) ;; *) [ "$(readlink "$ROOT/proc/$1/exe" 2>/dev/null)" != "$w_exe" ] || return 0;; esac
     for p in "$ROOT"/proc/[0-9]*; do [ "$(readlink "$p/exe" 2>/dev/null)" != "$w_exe" ] || return 0; done
     return 1
 }
@@ -1110,7 +1126,12 @@ waa_read() {
     W_RADIO=${W_DAP##*radio=}
     # field 7 of the record (signal_seen; logged only, round 9 D)
     W_DIAL=$(head -n 1 "$WAA_DIR/state" 2>/dev/null | awk 'NF >= 8 {print ($7 ~ /^[01]$/ ? $7 : "?")}')
-    W_DAEMON=no; waa_daemon_alive && W_DAEMON=yes
+    # the installed daemon alive: only asked where it counts (the lifetime lock held); "-" = not asked
+    W_DAEMON=-
+    if [ "$W_LOCK" = held ]; then
+        w_pid=${W_DREC#* }; w_pid=${w_pid%% *}
+        W_DAEMON=no; ! waa_daemon_alive "$w_pid" || W_DAEMON=yes
+    fi
     # The story of this start's wireless for the stick, also when SAVE LOGS cannot run, and the
     # phone's state, in one pass over the daemon's two log segments (the older first; the active
     # one can start without a startup row after a rotation). Rows of THIS boot: after any startup
@@ -1267,7 +1288,7 @@ waa_read() {
 # only after a usable answer. Every button keeps its place (LEFT back, MIDDLE REFRESH, RIGHT the
 # action); the owner chose fixed places over alternating ones (installer/SCREENS_V4.md).
 waa_ask() {
-    shown=$(uptime_s); dismiss; answer=0
+    ST_KEEP=no; shown=$(uptime_s); dismiss; answer=0
     if [ -n "${4:-}" ]; then
         "$DIALOG" --3-button-dialog --title="$TITLE" --text="$1" --ok-label="$2" --cancel-label="$3" \
             --button3-label="$4" >/dev/null 2>&1 || answer=$?
@@ -1536,8 +1557,9 @@ waa_residue_first() {
 }
 
 main_menu() {
-    run_menu >/dev/null 2>&1
-    fw=$(state 'firmware  :'); p1=$(state 'phase1    :')
+    # one reading of the car for everything up to the first screen (the first plan too)
+    ST_KEEP=no; fw=$(state 'firmware  :'); ST_KEEP=yes
+    p1=$(state 'phase1    :')
     # Screens below that end the session before the first screen: with wireless on for the next
     # start or unsure, the wireless screen comes first (FIX shows it after its hold note).
     if [ "$fw" != ok ]; then
@@ -1623,5 +1645,5 @@ ro_report
 # never leave a progress window behind, except after an accepted restart request: its "Restarting"
 # window stays until the restart takes the screen (killed here, it could vanish before it is drawn)
 [ "$RESTARTED" = 1 ] || dismiss
-rm -f "$OUT" "$OUT.snap0" "$OUT.snap1" "$OUT.err" 2>/dev/null || :
+rm -f "$OUT" "$OUT.st" "$OUT.snap0" "$OUT.snap1" "$OUT.err" 2>/dev/null || :
 sync 2>/dev/null || :

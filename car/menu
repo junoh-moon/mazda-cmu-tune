@@ -16,7 +16,7 @@ status() {
     echo "cmu-tune $(cat "$HERE/version.txt")  uptime $(cut -d' ' -f1 "$ROOT/proc/uptime" | cut -d. -f1)s"
     echo "firmware  : $fw"
     echo "profiler  : $(prof_state) ($nlogs boot logs)"
-    echo "phase1    : $(item_state phase1)"
+    st_p1=$(item_state phase1); echo "phase1    : $st_p1"
     echo "console   : $(console_state)"
     echo "menus     : $(item_state menus)"
     echo "cache     : $(item_state cache)"
@@ -25,7 +25,7 @@ status() {
     echo "noradio   : $(item_state noradio)"
     echo "cpidle    : $(item_state cpidle)"
     p=confirmed; [ -f "$BASE/probation" ] && p="pending ($(cat "$BASE/probation") boots)"
-    [ "$(item_state phase1)" = on ] || p=-
+    [ "$st_p1" = on ] || p=-
     echo "label     : $(cat "$BASE/state" 2>/dev/null || echo none)  ui: $p"
     ls "$BASE"/logs/rollback-*.txt >/dev/null 2>&1 && echo "ROLLBACK happened: see export"
 }
@@ -382,17 +382,8 @@ do_reboot() {
     safe_reboot "$(dirname "$HERE")/cmutune-touch-log.txt" || echo 'FAIL: the CMU did not restart'
 }
 
-while :; do
-    echo '----------------------------------------'
-    status
-    echo '1 profiler on    2 profiler off'
-    echo '3 phase1 on      4 phase1 off'
-    echo '5 export logs    6 reboot'
-    echo '7 screen ok      8 delete all files'
-    echo '0 exit'
-    printf 'choice: '
-    read -r c || exit 0
-    case "$c" in
+choose() {
+    case "$1" in
         1) profiler_on;;
         2) profiler_off;;
         3) phase1_on;;
@@ -404,4 +395,23 @@ while :; do
         0) finish_mounts; exit 0;;
         *) echo 'unknown choice';;
     esac
+}
+
+# sh menu <choice>... (the touch screen): those choices only, without the status pages (each one
+# reads every file of the manifest: 2-7 s at boot on the car), then exit as choice 0 does
+if [ "$#" -gt 0 ]; then
+    for c; do choose "$c"; done
+    choose 0
+fi
+while :; do
+    echo '----------------------------------------'
+    status
+    echo '1 profiler on    2 profiler off'
+    echo '3 phase1 on      4 phase1 off'
+    echo '5 export logs    6 reboot'
+    echo '7 screen ok      8 delete all files'
+    echo '0 exit'
+    printf 'choice: '
+    read -r c || exit 0
+    choose "$c"
 done

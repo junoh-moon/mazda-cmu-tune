@@ -242,10 +242,21 @@ check 'screen A: one row per part with what INSTALL does' 'grep -qE "CMU TUNE +n
 check 'screen A: MORE, CLOSE changes nothing' 'sm_is "$CAR_SUM" && ! prof_on && [ ! -f "$F/tt.calls" ] && ! restarted && left'
 touch_run
 check 'dialog closed: nothing changed' 'sm_is "$CAR_SUM" && grep -q NO_ANSWER "$DLOG"'
+# the first screen reads the car once: one status run of the menu (each took 2-7 s at boot on the
+# car, five of them took the first screen from about 34 s to about 83 s after power-on: touch log of
+# upload cmu-20261122-slhx, boots 67 and 68)
+status_runs() { grep -c '^== menu  exit=' "$LOG_U"; }
+checkv 'first screen: one status run of the menu before it' '[ "$(status_runs)" = 1 ]' 'grep "^== menu" "$LOG_U"'
 reset
 
 # 2. INSTALL: CMU TUNE on, AA DR registered, TouchTune last; its SafeReboot is the only restart
 : > "$F/dialog.linger"; touch_run 1; rm -f "$F/dialog.linger"
+# the INSTALL press plans again from the car (the car can change while the first screen is open)
+# with one status run, and the start snapshot right after it uses that same reading
+press_runs() { awk '/^plan: / {p++} p >= 1 && /^== menu  exit=/ {n++} /^== install: start/ {exit} END {print n + 0}' "$LOG_U"; }
+checkv 'install: one status run before the first screen, one for the INSTALL press' '[ "$(awk '"'"'/^plan: / {exit} /^== menu  exit=/ {n++} END {print n + 0}'"'"' "$LOG_U")" = 1 ] && [ "$(press_runs)" = 1 ] && [ "$(grep -c "^plan: " "$LOG_U")" = 2 ]' 'grep -e "^== menu" -e "^plan: " -e "^== install" "$LOG_U"'
+# a menu choice (turn on, export, ...) runs that choice only: no status page around it
+checkv 'install: menu choices print no status page (one per status run only)' '[ "$(grep -c "^firmware  :" "$LOG_U")" = "$(status_runs)" ] && grep -q "^== menu 3 " "$LOG_U"' 'grep -e "^== menu" -e "^firmware  :" "$LOG_U"'
 check 'install: no question after INSTALL, progress shown' 'grep -q "Installing 1 of 3" "$DLOG" && grep -q "Installing 3 of 3" "$DLOG" && left'
 check 'install: CMU TUNE on, AA DR follows the new files' 'ct_on && [ "$(regs)" -ge 1 ] && pin_ok'
 check 'install: the two XM voice plugins are renamed' 'xm_hidden'
@@ -891,13 +902,15 @@ printf '%s\n' '#!/bin/sh' "echo export >> '$F/trial.calls'" \
     "n=\$(ls '$U'/mx5dr-logs-*.sha256 2>/dev/null | wc -l); : > '$U'/mx5dr-logs-e\$n.tar; echo x > '$U'/mx5dr-logs-e\$n.tar.sha256" \
     'echo wireless_export=verified' > "$U/export_logs.sh"
 
-# 40a. no wireless shown: dialogs and log lines byte-identical to the touch.sh before unit 3b
+# 40a. no wireless shown: dialogs and log lines byte-identical to the touch.sh before unit 3b, apart
+# from the menu's status pages (the first screen reads the car once now, five times then)
 REF=${TOUCH_REF:-96f9a54}
 git -C "$REPO" show "$REF:car/touch.sh" > "$F/touch.ref" 2>/dev/null || : > "$F/touch.ref"
 cp "$U/cmutune/touch.sh" "$F/touch.new"
+no_status() { awk '/^== menu  exit=/ {skip = 1; next} skip && /^choice: ?$/ {skip = 0; next} !skip'; }
 ab_run() {   # $1 = touch.sh to use, the rest = answers; prints dialogs and log (start line dropped)
     t=$1; shift; cp "$t" "$U/cmutune/touch.sh"; rm -rf "$U"/logs-* "$U"/mx5dr-logs-* "$U"/cmutune-logs; reset
-    touch_run "$@"; cat "$DLOG"; grep -v '^touch: started' "$LOG_U"
+    touch_run "$@"; cat "$DLOG"; grep -v '^touch: started' "$LOG_U" | no_status
 }
 # (a first run settles one-time state, e.g. the first press confirming an install, before comparing)
 same_flow() { [ -s "$F/touch.ref" ] && ab_run "$F/touch.ref" "$@" > /dev/null &&
@@ -925,6 +938,8 @@ check 'first screen: the usual rows and WIRELESS AA off OFF (turned off by the o
 check 'off: BACK | REFRESH | TURN ON with the owner text' 'screen 2 | grep -q "Wireless Android Auto is off. Turn it on to use it from the next start on." && grep -q "^--3-button-dialog|BACK|REFRESH|TURN ON|0$" "$F/dpress"'
 check 'off: BACK returns to the first screen, nothing turned on' 'screen 3 | grep -q "WIRELESS AA  off  *OFF" && [ ! -f "$F/waa.calls" ]'
 check 'off: one log line with the fields' 'wlog "^wireless: boot=01234567 fw=ok prep=yes:ok product=ok guard=ok verify=ok persist=enabled probation=no arm=absent .* owner=off -> ready normal normal"'
+# whether the daemon is alive (a readlink per process) is asked only with the lifetime lock held
+check 'off, no lock: the processes are not searched for the daemon' 'wlog " lock=absent .* alive=- "'
 # off without the owner's record (a v1.6.2 car with it off): INSTALL turns it on, so the row says so
 wreset; waa_stick; prepared; no_choice; touch_run 0 0
 check 'off, never turned off by the owner: WIRELESS AA off > on ADD, and INSTALL in place of SAVE LOGS' 'screen 1 | grep -q "WIRELESS AA  off > on  *ADD" && grep -q "^--3-button-dialog|MORE|WIRELESS AA|INSTALL|0$" "$F/dpress"'

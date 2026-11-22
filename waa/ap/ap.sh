@@ -16,6 +16,12 @@ log() { printf 'waa-ap: %s\n' "$*" >&2; }
 oneline() { awk '!/ssid/ {gsub(/[[:space:]]+/, " "); sub(/^ /, ""); sub(/ $/, "")
     if ($0 != "") { printf "%s%s", sep, $0; sep = " " } }'; }
 uptime_s() { awk '{print $1}' /proc/uptime; }
+# durable FILE TEXT: FILE holds the line TEXT on flash when this returns 0. Flushed alone: dd
+# conv=fsync (the car's BusyBox 1.19.2 dd fsyncs once it has written, so the text needs one byte),
+# never a whole-system sync, which at ~50 s of uptime waits for the stock boot's writes (car,
+# v1.6.3: the AP start took 12.1 s against 6.5 s). On the car's relfs (Reliance) a file's fsync
+# commits the whole volume's transaction, its directory entry included: each call is a flash commit.
+durable() { printf '%s\n' "$2" | dd of="$1" conv=fsync 2>/dev/null; }
 
 # Bound utilities that talk to a stock daemon, driver or packet filter. Other
 # setup/cleanup utilities operate on local files inside the caller's deadline.
@@ -827,16 +833,12 @@ flock -u 8 || die 'cannot release control lock'
 preflight
 [ ! -f "$s/stop" ] || exit 0
 diag=
-# The try mark of a tuned start, before radio_reg and the scan: one flash commit covers the scan,
-# the ownership recheck, the address and rules and the tuned hostapd. Flushed alone: dd conv=fsync
-# (the car's BusyBox 1.19.2 dd fsyncs once it has written, hence one byte), never a whole-system
-# sync, which at ~50 s of uptime waits for the stock boot's writes (car, v1.6.3: the AP start
-# took 12.1 s against 6.5 s). On the car's relfs (Reliance) a file's fsync commits the volume's
-# transaction, its directory entry included.
+# The try mark of a tuned start, before radio_reg and the scan: one flash commit (durable) covers
+# the scan, the ownership recheck, the address and rules and the tuned hostapd.
 mark_ms=-
 if [ "$profile" = tuned ]; then
     now; mark_from=$now_ms
-    echo "$((unfinished + 1))" | dd of="$tried" conv=fsync 2>/dev/null; mark_rc=$?
+    durable "$tried" "$((unfinished + 1))"; mark_rc=$?
     [ ! -f "$tried" ] || made_try=yes
     now; mark_to=$now_ms
     [ -z "$mark_from" ] || [ -z "$mark_to" ] || mark_ms=$((mark_to - mark_from))
@@ -883,13 +885,13 @@ fi
 # Remembered only once the plain file has proved itself on this start.
 keep_try=no
 case $profile/$reason in plain/first-choice|plain/tuned-retry)
-    if printf '%s\n' "$fell" | dd of="$refused" conv=fsync 2>/dev/null; then
+    if durable "$refused" "$fell"; then
         log 'hostapd_config remembered=plain'
     else
         # The try mark is then the only record of the refusal (adv13b finding 2):
         # it stays, at 2 (no retry), so no later start tries the refused file again.
         keep_try=yes
-        echo 2 | dd of="$tried" conv=fsync 2>/dev/null || :
+        durable "$tried" 2 || :
         log 'hostapd_config remembered=no'
     fi;;
 esac

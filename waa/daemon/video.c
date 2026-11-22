@@ -232,21 +232,26 @@ static void minute_row(int end)
     if (used || frames)
         at += snprintf(row + at, sizeof row - at, " frames=%u/%u burst_kib=%u@%lld fmax_kib=%u", frames, shown, burst,
                        burst_at * 1000, big);
-    /* the busiest 500 ms of a clock minute (minute/at/frames/kib/arrive_ms/receiver dequeue ms), in this row's seconds */
+    /* the busiest 500 ms of a clock minute (minute/at/frames/kib/arrive_ms[/receiver dequeue ms]: the last is
+       being removed from the preload, so both 5 and 6 fields are read), in this row's seconds */
     const char *b5 = value("burst");
     long long best[6] = {0};
     for (unsigned i = 0; b5 && i < 2; i++) {
-        long long f[6];
+        long long f[6] = {0};
         char *e = (char *)b5;
         for (unsigned j = 0; j < 6; j++) {
             errno = 0;
             f[j] = strtoll(b5, &e, 10);
-            if (errno || e == b5 || (j < 5 ? *e != '/' : *e && !strchr(", \n", *e)))
+            if (errno || e == b5 || (*e != '/' && (j < 4 || (*e && !strchr(", \n", *e)))))
                 b5 = NULL;
             if (!b5)
                 break;
             b5 = e + 1;
+            if (*e != '/')
+                break;
         }
+        if (b5 && *e == '/') /* more than 6: another layout */
+            b5 = NULL;
         if (b5 && f[2] > 0 && f[1] >= first * 1000 && f[1] < (limit + 1) * 1000 && f[3] > best[3])
             memcpy(best, f, sizeof best);
         if (b5 && *e != ',')
@@ -291,7 +296,8 @@ static void gap_rows(int end)
         ncap = 0;
     }
     long long out_max = vd.out_done;
-    /* at/gap/size/before_frames/before_kib/after_frames/after_kib/key/quiet/step, longest first */
+    /* at/gap/size/before_frames/before_kib/after_frames/after_kib/key/quiet[/step], longest first: the
+       preload's step (the receiver's clock) is being removed, so both 9 and 10 fields are read */
     long long g[WORST][10];
     unsigned ng = 0;
     const char *v = value("worst");
@@ -300,10 +306,14 @@ static void gap_rows(int end)
         for (unsigned j = 0; j < 10; j++) {
             errno = 0;
             g[ng][j] = strtoll(v, &e, 10);
-            if (errno || e == v || (j < 9 ? *e != '/' : *e && !strchr(", \n", *e)))
+            if (errno || e == v || (*e != '/' && (j < 8 || (*e && !strchr(", \n", *e)))))
                 return;
             v = e + 1;
+            if (*e != '/')
+                break;
         }
+        if (*e == '/') /* more than 10: another layout */
+            return;
         ng++;
         if (*e != ',')
             break;

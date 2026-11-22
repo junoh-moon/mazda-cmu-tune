@@ -747,7 +747,10 @@ static void probe_rows(void)
 /* Kept with the daemon's source: BusyBox 1.19.2 ash on the car, any POSIX sh
    in the tests. $1 probes to skip, $2 the phone's IPv4 or -, $3 1 once per
    AP start, $4 hostapd's control directory, $5 wlan0's sysfs directory. Each
-   command is bounded by the car's timeout applet (about 60 ms a spawn). */
+   command is bounded by the car's timeout applet (about 60 ms a spawn). Three
+   pings, about 2 s (ten kept a dozing phone awake for ten seconds at each
+   minute boundary and took air from its video: fps-20261123); -w 4 ends the
+   last wait, the applet's 6 s only a ping that hangs. */
 static const char probe_script[] =
     "PATH=${PATH:+$PATH:}/sbin:/usr/sbin:/bin:/usr/bin; export PATH LC_ALL=C\n"
     "b() { t=$1; shift; busybox timeout -t \"$t\" -s KILL \"$@\"; }\n"
@@ -768,7 +771,7 @@ static const char probe_script[] =
     "  else row=\"$row noise=n/a\"; fi;;\n"
     "esac\n"
     "case \" $1 \" in *' rtt '*) ;; *) if [ \"$2\" != - ]; then\n"
-    "  out=$(b 14 ping -q -c 10 -w 12 \"$2\")\n"
+    "  out=$(b 6 ping -q -c 3 -w 4 \"$2\")\n"
     "  row=\"$row $(printf '%s\\n' \"$out\" | awk '/packets transmitted/ {sent=$1; got=$4; ok=1}\n"
     "    /round-trip/ {split($4, v, \"/\"); r=v[1] \"/\" v[2] \"/\" v[3]}\n"
     "    END {if (!ok) printf \"rtt=n/a\"; else printf \"rtt=%s rx=%s/%s\", r == \"\" ? \"-\" : r, got, sent}')\"\n"

@@ -291,14 +291,16 @@ elif name == "hostapd":
                     peer,
                 )
 elif name == "ping":
-    assert args[:5] == ["-q", "-c", "10", "-w", "12"] and len(args) == 6, args
+    # Three pings a minute (hy4, fps-20261123): ten woke a dozing phone for ten seconds at every
+    # minute boundary and took air from the video; three keep min/avg/max and the loss.
+    assert args[:5] == ["-q", "-c", "3", "-w", "4"] and len(args) == 6, args
     if (d / "ping-fails").exists():
         sys.exit(2)  # no statistics at all (e.g. no raw socket)
     # BusyBox 1.19.2 ping -q (the car's /bin/busybox format strings): a header,
     # the statistics, and the round trip only when a reply came back.
-    got = 0 if (d / "phone-silent").exists() else 10
+    got = 0 if (d / "phone-silent").exists() else 3
     print(f"PING {args[5]} ({args[5]}): 56 data bytes\n\n--- {args[5]} ping statistics ---\n"
-          f"10 packets transmitted, {got} packets received, {100 - 10 * got}% packet loss")
+          f"3 packets transmitted, {got} packets received, {(3 - got) * 100 // 3}% packet loss")
     if got:
         print("round-trip min/avg/max = 1.234/62.345/203.456 ms")
     sys.exit(0 if got else 1)

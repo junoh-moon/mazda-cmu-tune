@@ -41,7 +41,7 @@ int read_text(const char *path, char *buf, size_t cap)
 /* Two segments bound the log on flash. At capacity the oldest goes, so the
    newest rows always stay; a verified export may release it earlier. */
 /* 56 B/s (48 before the wireless link rows, about 280 B a minute). One
-   segment alone, what is left just after a rotation, holds 10.3 h at the
+   segment alone, what is left just after a rotation, holds 10.1 h at the
    limit (the owner requires 10 h at all times; 1.25 MiB held 6.5 h); both
    20.8 h, a car session's ~1.3 KB a minute 26 h to 53 h (the 2.7 KB of the
    rows before 2026-11-23: 12.9 h to 25.9 h). */
@@ -57,6 +57,10 @@ enum { EVENT_RESERVE = 2048 };
    and the one row every reader waits for (finish) came last. The long-run
    rate stays 56 B/s; flash takes at most 8 KiB more once. */
 enum { KEY_DEBT = 8192 };
+/* A refused event or key row writes the pending count alone, uncharged, at most once per COUNT_ALONE_MS
+   (about 50 bytes a minute at most, 0.8 B/s beside the 56): a refused finish leaves a trace, and a flood
+   that never leaves room for the count beside a row still shows its drops. */
+enum { COUNT_ALONE_MS = 60000 };
 
 /* Millibytes preserve fractional credit on closely spaced events. Keep
    decisions in the snapshot even during a diagnostic flood. Recovery emits
@@ -84,11 +88,15 @@ static int64_t row_floor(int kind)
 {
     return kind == ROW_BULK ? 80 + EVENT_RESERVE : kind == ROW_KEY ? -KEY_DEBT : 80;
 }
-static int admit_row(size_t bytes, int kind)
+/* extra: the pending count row's bytes, written before this row only when both fit the row's floor (*with
+   set); otherwise the row alone, and the count waits for the next written row (hy4 F1: charged after the
+   row, it took the credit below the floor and the borrow of the next key row). */
+static int admit_row(size_t bytes, size_t extra, int kind, int *with)
 {
     static int limited;
     int bulk = kind == ROW_BULK;
-    if (spend(bytes, row_floor(kind))) {
+    *with = extra && spend(bytes + extra, row_floor(kind));
+    if (*with || spend(bytes, row_floor(kind))) {
         limited = 0;
         return 1;
     }
@@ -237,16 +245,25 @@ static void vnote(int kind, const char *fmt, va_list ap)
     remember_decision(line, line + n);
     if (kind == ROW_EVENT && key_row(line + n))
         kind = ROW_KEY;
-    int admit = kind == ROW_RECEIPT ? 1 : admit_row(strlen(line), kind);
     /* The rows dropped since the last written one, counted before the next written row (bulk: the
-       detail rows the event reserve kept out, which leave no marker of their own). */
-    if (admit > 0 && (dropped || dropped_bulk)) {
-        char count[96];
+       detail rows the event reserve kept out, which leave no marker of their own); a receipt carries it
+       uncharged like itself. */
+    char count[96] = "";
+    if (dropped || dropped_bulk)
         snprintf(count, sizeof count, "%.*slog_rate_limited dropped=%u bulk=%u\n", n, line, dropped, dropped_bulk);
-        /* charged with the row it precedes: never kept back, at most one per written row */
-        credit -= kind == ROW_RECEIPT ? 0 : (int64_t)strlen(count) * 1000;
+    int with = kind == ROW_RECEIPT && *count;
+    int admit = kind == ROW_RECEIPT ? 1 : admit_row(strlen(line), strlen(count), kind, &with);
+    if (admit > 0 && with) {
         append_log(count);
         dropped = dropped_bulk = 0;
+    }
+    static int64_t alone_at = INT64_MIN / 2;
+    int64_t now = wpp_now_ms();
+    if (!admit && kind != ROW_BULK && now - alone_at >= COUNT_ALONE_MS) {
+        snprintf(count, sizeof count, "%.*slog_rate_limited dropped=%u bulk=%u\n", n, line, dropped, dropped_bulk);
+        append_log(count);
+        dropped = dropped_bulk = 0;
+        alone_at = now;
     }
     if (admit < 0)
         snprintf(line + n, sizeof line - n, "log_rate_limited detail=volatile.snap\n");

@@ -527,6 +527,40 @@ class Storage(unittest.TestCase):
         self.assertTrue(rows[len(details) + 2].startswith("stream mode=stock "), rows)
         self.assertEqual(rows[len(details) + 3:], ["finish reason=disconnected"])
 
+    def rows_at(self, lines):
+        """The fixture's note() rows from a script ("+<ms>" advances the clock); the written rows' messages."""
+        r = subprocess.run([FIXTURE, "rows", "-"], cwd=self.root, env=self.env, input="\n".join(lines) + "\n",
+                           capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return [row.split(" ", 1)[1] for row in (self.root / "daemon.log").read_text().splitlines()]
+
+    def test_dropped_count_row_never_pushes_the_credit_below_the_borrow_floor(self):
+        """hy4 F1: the log_rate_limited count row is charged after the row it precedes was admitted. Near the
+        borrow floor (KEY_DEBT below zero) it must stay within that floor, so a key row that fits the documented
+        borrow after the clock repaid some credit is written; the count goes with the first row it fits beside. Walk: key rows to just above the floor, one
+        ordinary row dropped, one small key row (with the count row before it), 2 s of repayment (112 B), then a
+        100-byte key row: within the floor only if the count row did not take the credit below it."""
+        source = (Path(__file__).resolve().parents[2] / "daemon/storage.c").read_text()
+        burst = int(re.search(r"BURST_BYTES = (\d+)", source)[1])
+        debt = int(re.search(r"enum \{ KEY_DEBT = (\d+) \};", source)[1])
+        stamp = len("1000000000 ")
+        def key(size, tag):  # a key row of exactly size bytes on flash
+            text = f"finish reason={tag} pad="
+            return text + "x" * (size - stamp - len(text) - 1)
+        room = burst + debt  # bytes the key rows may take at one instant
+        fill = [key(100, f"fill{i}") for i in range(room // 100)]
+        left = room - 100 * len(fill)  # above the floor
+        self.assertTrue(30 < left < 60, left)
+        # the first refused row writes the count alone (uncharged, once a minute); the second waits
+        rows = self.rows_at(fill + ["bca dropped=1", "bca dropped=2", key(left - 6, "near"), "+2000",
+                                    key(100, "after"), "+60000", key(100, "later")])
+        self.assertFalse([r for r in rows if r.startswith("bca ")], rows[-6:])
+        # the count waits for a row it fits beside, and is never lost
+        got = [r.split(" pad=")[0] for r in rows[-6:]]
+        self.assertEqual(got,
+                         ["finish reason=fill142", "log_rate_limited dropped=1 bulk=0", "finish reason=near",
+                          "finish reason=after", "log_rate_limited dropped=1 bulk=0", "finish reason=later"])
+
     def test_oem_filter_keeps_d2_lines(self):
         # adv3 D2 (claude-b F2): the shapes of adv3/claude-b/work/filter/lines.log.
         keep = [
@@ -1006,7 +1040,10 @@ class Storage(unittest.TestCase):
         segment = int(consts[1]) * int(consts[2])
         # the least a rotation seals, less a burst and the most the session rows may borrow
         sealed = segment - int(reserve[1]) - int(consts[3]) - int(debt[1])
-        hours = sealed / int(consts[4]) / 3600
+        # plus the uncharged count row a refused row may write alone, once per COUNT_ALONE_MS (its longest)
+        alone = int(re.search(r"enum \{ COUNT_ALONE_MS = (\d+) \};", source)[1])
+        count = len("1000000000 log_rate_limited dropped=4294967295 bulk=4294967295\n")
+        hours = sealed / (int(consts[4]) + count * 1000 / alone) / 3600
         self.assertGreaterEqual(hours, 10, f"one segment holds {hours:.1f} h at the limit")
         self.assertEqual(self.SEG, segment, "the tests' segment size differs from storage.c")
         # The installer's flash budget counts both segments.

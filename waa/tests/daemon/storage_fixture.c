@@ -502,6 +502,17 @@ int main(int argc, char **argv)
         note("finish reason=disconnected");
         return 0;
     }
+    if (!strcmp(argv[1], "rows")) { /* stdin: "+<ms>" advances the clock, any other line is one note() row */
+        static char line[1024];
+        while (fgets(line, sizeof line, stdin)) {
+            line[strcspn(line, "\n")] = 0;
+            if (line[0] == '+')
+                now += atoll(line + 1);
+            else
+                note("%s", line);
+        }
+        return 0;
+    }
     if (!strcmp(argv[1], "burst-keep")) { /* the credit spent at one instant, then a look */
         for (int i = 0; i < 200; i++)
             note("rfcomm source=signal device=7 status=0 redial_interval_ms=%d", i);

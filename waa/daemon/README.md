@@ -181,3 +181,14 @@ waa/tests/daemon/run_arm.sh
 ```
 
 Build outputs are `waa/build/waa-daemon` and `waa/build/arm/waa-daemon`. Host compilation uses libdbus development headers and the system libdbus runtime. The Makefile also recognizes this project's extracted Ubuntu development-header cache. Override `DBUS_CFLAGS` and `DBUS_LIBS` for another layout. The ARM runner uses the m3 sysroot, Cortex-A9 softfp, QEMU and stock rootfs; it checks the glibc symbol floor and returns 77 for missing private inputs. The host and ARM gates execute the production daemon and its self-selected guard with real private-bus traffic. The test substitutes privileged kernel interfaces, radio commands, BCA, NMS and the shim peer. [Daemon test coverage](../tests/daemon/README.md)
+
+## Stream mode
+
+`stream.c` logs one row per offered wireless session and decides the next CMU start's stream mode
+(`waa/shim/CONTROL.md` v3.6, `waa/aacfix/README.md`):
+`stream mode=<aac|stock|-> xml=<derived|stock|-> media=<aac|pcm|none> aac_frames=<n> aac_err=<n> aac_starts=<n> playing=<0|1> next=<aac|stock|-> why=<reason|-> misses=<n>`.
+The running start never changes (the receiver parsed its file once). In an aac start: an AAC error, a failed or
+oversize push, a missing/invalid codec configuration, or no PLAYING 5 s after the phone started an AAC stream
+writes `stock` with `why=aac-<what>`; two derived sessions in a row accepted but never CONNECTED write `stock`
+with `why=derived-no-connect` (a CONNECTED one clears the count). Only a new INSTALL or TURN OFF then TURN ON
+writes `aac` again. The daemon never creates `stream-mode` (absent: stock). Gate: `make -C waa test-stream`.

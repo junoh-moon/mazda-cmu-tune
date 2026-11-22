@@ -53,3 +53,11 @@ $(BUILD)/test_storage: tests/daemon/storage_fixture.c shim/sha256.c daemon/stora
 test-storage: $(BUILD)/test_storage
 	$(PYTHON) tests/daemon/test_storage.py $(abspath $(BUILD))/test_storage
 test: test-storage
+
+$(BUILD)/stream_fixture: tests/daemon/stream_fixture.c daemon/stream.c daemon/storage.c daemon/snapshot.c daemon/resources.c shim/sha256.c wpp/wpp_pty.c $(CORE) $(DAEMON_HEADERS)
+	@mkdir -p $(@D)
+	$(CC) $(DAEMON_FLAGS) -Idaemon $(DBUS_CFLAGS) $(filter %.c,$^) $(DBUS_LIBS) -lrt -o $@
+.PHONY: test-stream
+test-stream: $(BUILD)/stream_fixture
+	$(PYTHON) tests/daemon/test_stream.py $(abspath $(BUILD))/stream_fixture
+test: test-stream

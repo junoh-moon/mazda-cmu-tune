@@ -24,7 +24,7 @@
  *     build), so the next start offers what the phone uses.
  *   - The adapter kept the stock file although the shim handed on the derived one (offer=stock: the slot repair
  *     was not armed in aap_service): a stock start; why=slot-unarmed on the row, the file is not changed.
-   - Media pushes in an aac start only to a media player whose construction the adapter did not see (its AAC passed
+ *   - Media pushes in an aac start only to a media player whose construction the adapter did not see (its AAC passed
  *     raw, no other count moved: unknown_media_pushes) -> stock, why=aac-unknown-player.
  * The aac-* rules are also judged during an active session, at each minute sample (stream_session_check): the
  * first that holds writes stock at once with a stream_lowered row, so a session that ends with the CMU going down
@@ -50,12 +50,9 @@
 #include "daemon.h"
 #include "stream.h"
 #include <errno.h>
-#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/stat.h>
-#include <unistd.h>
 
 static const char *const keys[] = {"pid", "starts", "wrapped", "errors", "push_fail", "oversize", "no_config",
                                    "bad_config", "pcm_media_players", "pcm_media_pushes", "aac_bytes",
@@ -103,11 +100,11 @@ static const char *broken(const struct stream_in *in)
           * phone, also after earlier music of the session) plays nothing; an earlier Start whose audio never
           * played within 5 s is kept by the adapter (unplayed) when a later Start replaced it */
          : in->unplayed || (in->starts && in->unit_ms >= in->start_ms && in->unit_ms && !in->playing
-           && in->now_ms - in->unit_ms >= 5000) ? "aac-not-playing"
+           && in->now_ms - in->unit_ms >= AAC_PLAY_MS) ? "aac-not-playing"
          /* after PLAYING the stock push refused 500 units in a row (-2, its only refusal; about 10 s of AAC-LC
           * 48 kHz units): the phone sends, nothing plays. Before PLAYING a run is the ordinary wait for the
           * activation. push_fail (any other answer) never counts on this firmware: no rule */
-         : in->playing && in->wait_run >= 500 ? "aac-push-wait"
+         : in->playing && in->wait_run >= AAC_WAIT_RUN ? "aac-push-wait"
          /* the media went to a player the adapter never saw constructed (hy4 R5): its AAC passed raw and no
           * other counter moved */
          : in->unknown_media_pushes && !known ? "aac-unknown-player" : 0;
@@ -149,40 +146,6 @@ static const char *mode_path(void)
 {
     return setting("WAA_STREAM_MODE", "/data_persist/mx5-aa-dr/waa/stream-mode");
 }
-/* stream-mode as the shim reads it (first line) plus our misses= line; -1 when absent or unusable */
-static int read_mode(char mode[8], unsigned *misses)
-{
-    char buf[128];
-    struct stat st;
-    int fd = open(mode_path(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
-    if (fd < 0) return -1;
-    ssize_t n = !fstat(fd, &st) && S_ISREG(st.st_mode) && st.st_uid == geteuid() && !(st.st_mode & 022)
-                ? read(fd, buf, sizeof buf - 1) : -1;
-    close(fd);
-    if (n <= 0) return -1;
-    buf[n] = 0;
-    size_t k = strcspn(buf, "\n");
-    if (k == 0 || k >= 8) return -1;
-    memcpy(mode, buf, k);
-    mode[k] = 0;
-    long long m = 0;
-    *misses = !field(buf + k, "misses", &m) && m > 0 && m < 100 ? (unsigned)m : 0;
-    return 0;
-}
-static int write_mode(const char *mode, unsigned misses, const char *why)
-{
-    char tmp[256], text[96];
-    if (snprintf(tmp, sizeof tmp, "%s.new", mode_path()) >= (int)sizeof tmp) return -1;
-    int n = !strcmp(mode, "stock") ? snprintf(text, sizeof text, "stock\nwhy=%s\n", why)
-          : misses ? snprintf(text, sizeof text, "%s\nmisses=%u\n", mode, misses) : snprintf(text, sizeof text, "%s\n", mode);
-    unlink(tmp);
-    int fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
-    if (fd < 0) return -1;
-    int ok = write(fd, text, (size_t)n) == n && !fsync(fd);
-    close(fd);
-    if (!ok || rename(tmp, mode_path())) { unlink(tmp); return -1; }
-    return 0;
-}
 static char g_words[4][12]; /* armed offer first asc of the latest state ("-" when absent) */
 static void counters(long long v[NKEYS], long long *start_ms, long long *playing_ms, long long *gap_max,
                      long long *gap_at, long long *unit_ms, long long *wait_run)
@@ -205,15 +168,8 @@ static void counters(long long v[NKEYS], long long *start_ms, long long *playing
         if (word(buf, words[i], g_words[i], sizeof g_words[i])) strcpy(g_words[i], "-");
 }
 
-void stream_init(void)
-{
-    long long s, p, g, u, w;
-    counters(base, &s, &p, &g, &base_gap_at, &u, &w);
-    base_start = s;
-}
-
-/* A wireless offer starts (before the phone can connect): the adapter's counts so far are not its session's
- * (a wired session in the same start, an earlier offer) */
+/* A wireless offer starts (before the phone can connect), and once at the daemon's start: the adapter's counts
+ * so far are not its session's (a wired session in the same start, an earlier offer, an earlier daemon) */
 void stream_offer_start(void)
 {
     long long s, p, g, u, w;
@@ -235,7 +191,7 @@ static int gather(struct stream_in *in_, long long v[NKEYS], int accepted, int c
         word(shim, "xml", in.xml, sizeof in.xml);
         word(shim, "stream", in.mode, sizeof in.mode);
     }
-    int have = !read_mode(in.file_mode, &in.misses);
+    int have = !mode_read(mode_path(), in.file_mode, &in.misses);
     if (!have) snprintf(in.file_mode, sizeof in.file_mode, "-");
     counters(v, &in.start_ms, &in.playing_ms, &in.gap_max, &in.gap_at, &in.unit_ms, &in.wait_run);
     if (v[0] != base[0]) memset(base, 0, sizeof base); /* aap_service restarted: its counts restarted */
@@ -273,7 +229,7 @@ void stream_session_check(void)
     if (g_lowered || g_check_failed || !gather(&in, v, 1, 1)) return;
     const char *bad = broken(&in);
     if (!bad) return;
-    if (write_mode("stock", 0, bad)) {
+    if (mode_write(mode_path(), "stock", 0, bad)) {
         g_check_failed = 1;
         note("stream_lowered why=%s write=failed", bad);
         return;
@@ -298,7 +254,7 @@ void stream_session_end(int accepted, int connected)
     memcpy(base, v, sizeof base);
     if (in.start_ms) base_start = in.start_ms;
     int changed = have && (strcmp(out.next, in.file_mode) || out.misses != in.misses);
-    int wrote = changed && !write_mode(out.next, out.misses, out.why);
+    int wrote = changed && !mode_write(mode_path(), out.next, out.misses, out.why);
     char at[24] = "-";
     if (in.gap_at) snprintf(at, sizeof at, "%lld", in.gap_at);
     note("stream mode=%s xml=%s media=%s aac_frames=%lld aac_err=%lld aac_starts=%lld playing=%d next=%s why=%s "

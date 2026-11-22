@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """An AP with an externally controlled readiness edge. All effects are in the fixture."""
 
+import fcntl
 import os
 import signal
 import sys
@@ -16,6 +17,9 @@ if action == "up":
     assert sys.stdin.readline().strip() and sys.stdin.readline().strip()
     signal.signal(signal.SIGTERM, lambda *_: (run / "stop").touch())
     (run / "worker").write_text(str(os.getpid()))
+    # as ap.sh: the supervisor holds the session lock for the radio session, including its cleanup
+    lock = open(run / "session.lock", "w")
+    fcntl.flock(lock, fcntl.LOCK_EX)
     if (run / "ready-on-up").exists():
         (run / "ready-on-up").replace(run / "ready")
     try:
@@ -29,6 +33,9 @@ if action == "up":
                     address.unlink()
                 print("waa-ap: address changed", flush=True)
             time.sleep(0.03)
+        if (run / "teardown-s").exists():  # a teardown still making progress after "down" gave up
+            time.sleep(float((run / "teardown-s").read_text()))
+            (run / "torn-down").touch()
     finally:
         (run / "worker").unlink(missing_ok=True)
         if (run / "exiting").exists():
@@ -36,6 +43,10 @@ if action == "up":
             os.close(2)
             time.sleep(.35)  # journal released, supervisor still exiting
 elif action == "down":
+    if (run / "down-fails").exists():  # ap.sh "down": "timed out waiting for supervisor" (once)
+        (run / "down-fails").unlink()
+        (run / "stop").touch()
+        sys.exit(1)
     if (run / "down-delay").exists():  # ap.sh "down" waiting for a slow supervisor teardown
         time.sleep(float((run / "down-delay").read_text()))
     (run / "ready").unlink(missing_ok=True)

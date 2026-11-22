@@ -1,6 +1,9 @@
 #ifndef WAA_STREAM_H
 #define WAA_STREAM_H
 /* Stream mode: the per-session row and the next start's mode (stream.c). */
+/* aac-not-playing: no PLAYING this long after the first audio of an AAC Start (ms); aac-push-wait: this many
+   refusals (-2) in a row by the stock push after PLAYING (about 10 s of AAC-LC 48 kHz units) */
+enum { AAC_PLAY_MS = 5000, AAC_WAIT_RUN = 500 };
 struct stream_in {
     char xml[16], mode[8];   /* the shim's decision for this start: derived|stock, aac|stock ("-" unknown) */
     char file_mode[8];       /* stream-mode's first line now ("-" absent) */
@@ -25,7 +28,7 @@ struct stream_in {
 };
 struct stream_out { const char *media, *why, *player; char next[8]; unsigned misses; };
 void stream_decide(const struct stream_in *in, struct stream_out *out);
-void stream_init(void);
+/* a wireless offer starts, and once at the daemon's start: the adapter's counts so far are not a session's */
 void stream_offer_start(void);
 void stream_session_end(int accepted, int connected);
 void stream_session_check(void);

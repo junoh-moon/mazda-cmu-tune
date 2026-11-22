@@ -7,6 +7,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/prctl.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -257,11 +258,14 @@ int ap_worker_alive(void)
 int ap_release_journal(void)
 {
     char output[512];
-    /* ap.sh "down" waits 35 s for the supervisor's teardown (its own sum: channel-switch probe
-       at its cap 7 s + drain 6 s + DHCP 3 s + hostapd 8 s + rules, address and link 3 s = 27 s,
-       about 28 s with the stop's notice); 5 s more for its start and its own cleanup. Timing
-       out here kills the worker's group mid-stop. stop_waa.sh waits 100 s for the stop entry
-       and 120 s for the daemon: two of these after a retire, 81 s, still fit (adv14 B-2). */
+    /* ap.sh "down" waits 35 s for the supervisor's teardown (waa/ap/README.md: the probe only
+       while what is left of that wait holds it at its 8 s cap and the teardown after it, counted
+       from what the session owns: with the phone, both rules and the address 23 bounded calls and
+       30 s in all); 5 s more for its start and its own cleanup. A teardown whose utilities hang
+       outlasts that wait: "down" fails and ap_down waits for the cleanup while it holds its lock
+       (AP_CLEANUP_WAIT_MS) before retiring it. stop_waa.sh waits 100 s for the stop entry and 120 s
+       for the daemon: down 40 s + the wait 18 s + the retirement 0.5 s + down again 40 s = 98.5 s
+       fits the first (adv14 B-2). */
     int rc = command("down", 40000, output, sizeof output);
     if (rc)
         note("ap_down_failed rc=%d", rc);
@@ -281,17 +285,51 @@ int ap_down_needed(void)
     return 1;
 }
 
+/* 1 while a process (the supervisor: ap.sh holds it for the radio session including its cleanup,
+   its children close it) holds the AP's session lock */
+static int session_locked(void)
+{
+    char path[512];
+    if (snprintf(path, sizeof path, "%s/session.lock", setting("WAA_AP_RUN", "/var/run/waa-ap")) >= (int)sizeof path)
+        return 0;
+    int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0)
+        return 0;
+    int held = flock(fd, LOCK_SH | LOCK_NB) && errno == EWOULDBLOCK;
+    close(fd); /* also releases our shared lock when we got it */
+    return held;
+}
+
+/* How long a failed "down" leaves the supervisor's cleanup to finish while it holds its lock:
+   two downs (40 s each), this wait and the retirement's 0.5 s stay within stop_waa.sh's 100 s */
+enum { AP_CLEANUP_WAIT_MS = 18000 };
+
 int ap_down(void)
 {
     int rc = ap_release_journal();
     int64_t end = wpp_now_ms() + 500;
     while (worker > 0 && ap_worker_alive() && wpp_now_ms() < end)
         poll(NULL, 0, 20);
+    int waited = 0;
+    if (worker > 0 && session_locked()) {
+        /* still tearing down (a hung utility outlasted down's wait): killing its group now would
+           leave the address, the rules or a child behind */
+        int64_t from = wpp_now_ms();
+        while (worker > 0 && wpp_now_ms() - from < AP_CLEANUP_WAIT_MS && session_locked() && ap_worker_alive()) {
+            read_logs();
+            poll(NULL, 0, 100);
+        }
+        for (end = wpp_now_ms() + 500; worker > 0 && ap_worker_alive() && wpp_now_ms() < end;)
+            poll(NULL, 0, 20); /* the lock released: the supervisor is exiting */
+        waited = 1;
+        note("ap_cleanup_wait ms=%lld exited=%d", (long long)(wpp_now_ms() - from), worker <= 0);
+    }
     if (worker > 0) {
         retire(worker, &pending_up);
         worker = -1;
         rc = ap_release_journal();
-    }
+    } else if (waited && rc)
+        rc = ap_release_journal(); /* the cleanup finished after down gave up: down again for its journal */
     if (logs >= 0) {
         ap_logs();
         if (logs >= 0)

@@ -128,7 +128,16 @@ ssize_t __wrap_sendto(int fd, const void *buf, size_t n, int flags, const struct
     memcpy(diag_reply + 4, &type, 2);
     memcpy(diag_reply + 8, q + 8, 4); /* the request's sequence number */
     diag_reply[16] = AF_INET;
-    diag_reply[17] = 1;
+    /* the socket the kernel found, as 3.0's exact lookup answers: the established one (state 1) with the
+       requested four-tuple; FIXTURE_DIAG_STATE=10 the listener (its own port and address, no peer), =6 a
+       TIME_WAIT record of the tuple (adv14b2 codex L3) */
+    const char *state = getenv("FIXTURE_DIAG_STATE");
+    diag_reply[17] = state ? (unsigned char)atoi(state) : 1;
+    if (state && atoi(state) == 10) {
+        memcpy(diag_reply + 20, q + 20, 2);  /* idiag_sport */
+        memcpy(diag_reply + 24, q + 24, 16); /* idiag_src */
+    } else
+        memcpy(diag_reply + 20, q + 20, 48); /* inet_diag_sockid */
     memcpy(diag_reply + 16 + 56, &rq, 4);
     uint16_t alen = 4 + 104, atype = 2;
     memcpy(diag_reply + 88, &alen, 2);
@@ -370,6 +379,24 @@ int main(int argc, char **argv)
         note("last_session_row");
         return 0;
     }
+    if (!strcmp(argv[1], "select-state")) {
+        /* the receiver's connection, then answers that describe the listener or a TIME_WAIT record of the
+           tuple: misses, three of them drop it until the minute */
+        static const char *plan[] = {"ok", "listen", "tw", "listen", "ok", NULL};
+        resource_sample("wireless", SAMPLE_ACTIVE);
+        for (unsigned i = 0; plan[i]; i++) {
+            if (!strcmp(plan[i], "ok"))
+                unsetenv("FIXTURE_DIAG_STATE");
+            else
+                setenv("FIXTURE_DIAG_STATE", !strcmp(plan[i], "tw") ? "6" : "10", 1);
+            int64_t until = INT64_MAX;
+            now += 1000;
+            link_tick(&until);
+            const char *c = strstr(video_gap_context(now), " rxq=");
+            printf("%s %s\n", plan[i], c ? strrchr(c, '/') + 1 : "none");
+        }
+        return 0;
+    }
     if (!strcmp(argv[1], "select")) {
         /* The receiver's connection among two established ones on its port, then answers missing for 2 s,
            for 3 s, and a new connection found at the minute: one line a second, the newest queue sample. */
@@ -441,7 +468,36 @@ int main(int argc, char **argv)
             return 3;
         now += 1000;
         resource_sample("wireless", SAMPLE_MINUTE);
+        const char *variant = getenv("FIXTURE_CONTEXT");
+        if (variant && !strcmp(variant, "long")) {
+            /* 80 more seconds (the ring moves past the early gaps), the credit spent before the next minute
+               (its gap rows refused), then five quiet minutes and the end (adv14b2 codex L1) */
+            for (int k = 0; k < 80; k++) {
+                int64_t until = INT64_MAX;
+                now += 1000;
+                rx += 12500;
+                car_rx(rx);
+                link_tick(&until);
+            }
+            for (int i = 0; i < 300; i++)
+                note("radio fill=%d", i);
+            resource_sample("wireless", SAMPLE_MINUTE);
+            now += 300000;
+        }
         resource_sample("wireless", SAMPLE_END);
+        if (variant && !strcmp(variant, "wired")) {
+            /* a wired session right after: the same gaps in its own record get no wireless figures (L2) */
+            resource_sample("wired", SAMPLE_ACTIVE);
+            char *sid = strstr(text, " sid=");
+            if (!sid)
+                return 4;
+            sid[5] = '7';
+            f = fopen("aac/video", "w");
+            if (!f || fputs(text, f) < 0 || fclose(f))
+                return 3;
+            now += 1000;
+            resource_sample("wired", SAMPLE_END);
+        }
         return 0;
     }
     if (!strcmp(argv[1], "diag")) {
@@ -490,6 +546,30 @@ int main(int argc, char **argv)
         resource_point("second");
         return 0;
     }
+    if (!strcmp(argv[1], "temp")) { /* a wireless session's active, minute and end samples, then an AP point */
+        resource_sample("wireless", SAMPLE_ACTIVE);
+        now += 60000;
+        resource_sample("wireless", SAMPLE_MINUTE);
+        now += 30000;
+        resource_sample("wireless", SAMPLE_END);
+        resource_point("exit");
+        return 0;
+    }
+    if (!strcmp(argv[1], "stall-two")) {
+        /* One 70 ms sync stall, then a wired and a wireless minute sample in the same minute, then each
+           again with no stall (hy4 F8: the first row of the minute took the other's figure). */
+        note("row_before_sync");
+        setenv("FIXTURE_SLOW_SYNC_MS", "70", 1);
+        if (log_sync())
+            return 3;
+        unsetenv("FIXTURE_SLOW_SYNC_MS");
+        resource_sample("wired", SAMPLE_MINUTE);
+        resource_sample("wireless", SAMPLE_MINUTE);
+        now += 60000;
+        resource_sample("wired", SAMPLE_MINUTE);
+        resource_sample("wireless", SAMPLE_MINUTE);
+        return 0;
+    }
     if (!strcmp(argv[1], "priority")) {
         /* At one instant: a minute's detail rows more than the credit holds, then the event rows of a
            session end (a gap, the stream row); then a quiet minute and one more row. */
@@ -500,6 +580,42 @@ int main(int argc, char **argv)
         note("stream mode=stock xml=derived media=pcm aac_frames=0 aac_err=0 aac_starts=0 playing=0 next=stock");
         now += 60000;
         note("finish reason=disconnected");
+        return 0;
+    }
+    if (!strcmp(argv[1], "memstep")) {
+        /* $FIXTURE_PROC/0..2: a session's start, a minute whose detail rows the spent credit refuses, a
+           minute five minutes later with the same RSS (adv14b2 codex L4, Fable F4) */
+        car_proc(0);
+        resource_sample("wireless", SAMPLE_ACTIVE);
+        now += 60000;
+        for (int i = 0; i < 200; i++)
+            note("radio fill=%d", i);
+        car_proc(1);
+        resource_sample("wireless", SAMPLE_MINUTE);
+        now += 300000;
+        car_proc(2);
+        resource_sample("wireless", SAMPLE_MINUTE);
+        return 0;
+    }
+    if (!strcmp(argv[1], "kinds")) { /* stdin: one row message per line -> "key" or "event" */
+        static char line[1024];
+        while (fgets(line, sizeof line, stdin))
+            printf("%s\n", log_key_row(line) ? "key" : "event");
+        return 0;
+    }
+    if (!strcmp(argv[1], "rows")) { /* stdin: "+<ms>" advances the clock, "!final <end>" log_final with the last
+                                       row's admission, any other line is one note() row */
+        static char line[1024];
+        int written = 1;
+        while (fgets(line, sizeof line, stdin)) {
+            line[strcspn(line, "\n")] = 0;
+            if (line[0] == '+')
+                now += atoll(line + 1);
+            else if (!strncmp(line, "!final ", 7)) /* main.c: after the finish or exit row */
+                log_final(line + 7, written);
+            else
+                written = note("%s", line);
+        }
         return 0;
     }
     if (!strcmp(argv[1], "burst-keep")) { /* the credit spent at one instant, then a look */

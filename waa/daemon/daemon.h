@@ -27,17 +27,25 @@ struct receiver {
 };
 
 const char *setting(const char *name, const char *fallback);
-void note(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+/* note, note_detail: 1 when the row was written, 0 when the log budget refused it */
+int note(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 void note_receipt(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
-void note_detail(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+int note_detail(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+/* After a session's finish row or the daemon's exit row (written: that row's note result) */
+void log_final(const char *end, int written);
+/* 1 when a note() row of this message is a key row (storage.c: a session's boundaries, decisions and errors) */
+int log_key_row(const char *message);
 /* The minute fsync of daemon.log; the write stalls (>= 50 ms) and the longest write or sync since the
-   last call of log_write_stats. */
+   previous call of log_write_stats for the same transport (wireless, wired, anything else: the AP's points). */
 int log_sync(void);
-void log_write_stats(unsigned *stalls, long long *max_ms);
+void log_write_stats(const char *transport, unsigned *stalls, long long *max_ms);
 int read_text(const char *path, char *buf, size_t cap);
 void reclaim_exported_log(void);
 int storage_open(struct record *r);
 int atomic_file(const char *name, const char *data);
+/* The installer directory's mode files (stream-mode, video-window): storage.c */
+int mode_read(const char *path, char mode[8], unsigned *misses);
+int mode_write(const char *path, const char *mode, unsigned misses, const char *why);
 int mark_disabled(const struct record *r, const char *reason);
 void remember_decision(const char *line, const char *message);
 int snapshot_start(const char *boot);

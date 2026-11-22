@@ -5,6 +5,7 @@ The state lines below are written in the layout of the aap_service preload (waa/
 aacfix gate (waa/tests/aacfix/gate.py case V) checks that the real preload, driving the stock video push
 under qemu, writes every key video.c reads (video_keys), so this stand-in cannot drift from it unseen."""
 import os
+import re
 from pathlib import Path
 import subprocess
 import sys
@@ -29,6 +30,28 @@ def state(newest, fin, fout, kib, fmax, **extra):
     row.setdefault("worst", "-")
     row.setdefault("oworst", "-")
     return " ".join(f"{k}={v}" for k, v in row.items())
+
+
+def play_only(pid=4242, sid=1, starts=1, fields=10):
+    """The exact line the preload publishes after a successful play on a fresh record with no frame yet
+    (waa/aacfix/vidmon.c write_snap: sec=-1, every list zero, no gap; `burst=` with 6 fields per entry, or 5 once
+    the receiver-clock field is gone: both layouts must count, adv14b2 codex V1)."""
+    zeros = ",".join(["0"] * SECS)
+    burst = ",".join(["/".join(["0"] * (6 if fields == 10 else 5))] * 2)
+    return (f"vidmon=1 pid={pid} resolved=1 probe=0 sid={sid} ended=0 starts={starts} frames=0 out=0 bytes=0 "
+            "keys=0 fails=0 frame_max=0 gap100=0 gap250=0 gap500=0 gap_max=0 gap_at=0 out_gap100=0 "
+            "out_gap250=0 out_gap500=0 out_max=0 out_at=0 first_ms=0 last_ms=0 sec=-1 "
+            f"fin={zeros} fout={zeros} kib={zeros} fmax={zeros} worst=- oworst=- burst={burst}")
+
+
+def without_receiver_clock(line):
+    """A state line as the preload writes it once the receiver-clock fields are gone: each worst= entry
+    loses its 10th field (step), each burst= entry its 6th (the receiver's dequeue spread)."""
+    def cut(m, fields):
+        return m[1] + ",".join("/".join(e.split("/")[:fields - 1]) if e.count("/") == fields - 1 else e
+                              for e in m[2].split(","))
+    line = re.sub(r"(\bworst=)(\S+)", lambda m: cut(m, 10), line)
+    return re.sub(r"(\bburst=)(\S+)", lambda m: cut(m, 6), line)
 
 
 class VideoRows(unittest.TestCase):
@@ -70,14 +93,15 @@ class VideoRows(unittest.TestCase):
                            "399500/120/3000/30/80/2/6/0/-1/33",
                      burst="6/361000/20/300/450/460,5/350000/30/700/400/990",
                      oworst="350100/700,360100/280")
-        rows = self.run_script([
+        script = [
             "t 100000", "s wireless active", f"w {a}",
             "t 161500", "s wireless minute",   # seconds 100..159; 160 is still the preload's current second
             "t 221500", "s wireless minute",   # nothing published since: 160, then 58 seconds without a frame
             f"w {late}", "t 401500", "s wireless minute",  # three minutes late: only the ring's 64 s are left
             "t 402500", "s wireless end",
             "t 500000", "s wireless active", "t 501000", "s wireless end",  # the same record again
-        ])
+        ]
+        rows = self.run_script(script)
         self.assertEqual(rows, [
             # all=: every second's floor, zero=: the zero-frame runs, the longest and where it began; span: the
             # burst's arrival spread only (the preload's second clock is the receiver's dequeue time: adv14 E01)
@@ -110,6 +134,9 @@ class VideoRows(unittest.TestCase):
         ])
         for _, row in rows:
             self.assertLess(len(row) + 12, 384, row)  # storage.c's row limit, with the time prefix
+        # the preload's layout without the receiver's clock (worst= entries of 9 fields, burst= of 5): the same
+        # rows, so the daemon and the preload can be updated in either order (never state=none)
+        self.assertEqual(self.run_script([without_receiver_clock(x) for x in script]), rows)
 
     def test_no_state_other_transport_no_probe_and_foreign_layout(self):
         steady = state(760, {s: 25 for s in range(697, 761)}, {}, {s: 60 for s in range(697, 761)},
@@ -154,10 +181,12 @@ class VideoRows(unittest.TestCase):
         old = st(pid=4242, sid=1, ended=1, starts=2, frames=900)  # an earlier session's record, deinit done
         cases = [
             # (state at begin or None for absent, state at end or None, expected "count ..." line)
-            ("absent both: no video event in this session", None, None, "count 0 0 0 0"),
+            # a record that never changed from CONNECTED to the end (the preload's publisher not running, no
+            # state file at all) says nothing about this session: unknown, never "no frames" (adv14b2 O5)
+            ("absent both: unknown", None, None, "count -1"),
             ("absent at begin, a first record played without a frame", None, st(sid=1, starts=1, frames=0),
              "count 0 4242 0 1"),
-            ("an earlier session's record left unchanged: not taken", old, old, "count 0 0 0 0"),
+            ("an earlier session's record left unchanged: unknown", old, old, "count -1"),
             ("the next record of the same process", old, st(pid=4242, sid=2, starts=1, frames=1500),
              "count 0 4242 1500 1"),
             ("the same record continued: only the frames since the begin", st(sid=2, starts=1, frames=100),
@@ -168,6 +197,12 @@ class VideoRows(unittest.TestCase):
             ("a foreign layout at the end: unknown", old, "vidmon=2 pid=4242", "count -1"),
             ("a foreign layout at the begin: unknown", "vidmon=2 pid=4242", st(sid=1, starts=1, frames=3),
              "count -1"),
+            # a play and no frame (the black screen the video window exists for): the preload's record has no
+            # sampled second yet, but its counters are valid (adv14b2 codex V1); both layouts of burst=
+            ("a play-only record (burst 6 fields)", old, play_only(sid=2), "count 0 4242 0 1"),
+            ("a play-only record (burst 5 fields)", old, play_only(sid=2, fields=9), "count 0 4242 0 1"),
+            ("a play-only record at the begin is a valid baseline", play_only(sid=2),
+             st(sid=2, starts=1, frames=40), "count 0 4242 40 0"),
         ]
         for what, begin, end, want in cases:
             with self.subTest(what):
@@ -182,8 +217,9 @@ class VideoRows(unittest.TestCase):
                 self.assertEqual(got, want)
         # without a begin (a session that never reached CONNECTED), and a second count of one begin: unknown
         out = []
-        self.run_script([f"w {old}", "c", "b", "c", "c"], out)
+        self.run_script([f"w {old}", "c", "b", f"w {st(pid=4242, sid=2, starts=1, frames=0)}", "c", "c"], out)
         self.assertEqual([" ".join(x.split()[:2]) for x in out], ["count -1", "count 0", "count -1"])
+        self.assertEqual(out[1], "count 0 4242 0 1")
         # at a session's end the count uses video_sample's own final read (no second read of the file):
         # the state removed after the end sample does not change it
         out = []

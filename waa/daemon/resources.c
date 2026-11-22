@@ -106,18 +106,25 @@ static void host_sample(const char *transport, const char *point, struct snapsho
     long long self_ms = getrusage(RUSAGE_SELF, &self) ? -1 :
         (long long)(self.ru_utime.tv_sec + self.ru_stime.tv_sec) * 1000 +
         (self.ru_utime.tv_usec + self.ru_stime.tv_usec) / 1000;
-    /* logw: daemon.log appends and syncs of 50 ms or more since the previous resources row, and the
-       longest (ms); temp_c: the SoC's anatop thermal zone (the car's kernel log: "Anatop Thermal
-       registered as thermal_zone0"), absent where unreadable. */
+    /* logw: daemon.log appends and syncs of 50 ms or more since this transport's previous resources row, and
+       the longest (ms). temp_c: the SoC's anatop thermal zone (the car's kernel log: "Thermal sensor with
+       ratio = 181", "Anatop Thermal registered as thermal_zone0", the NXP 3.0.35 driver), read only at the
+       minute sample: that driver measures on each read with 10 ms sleeps (up to about half a second) on this
+       only thread, so never at a session's activation or end or the AP's points (adv14b2 codex M1);
+       temp_ms its duration. The unit is not assumed: 1000 or more is millidegrees, less whole degrees (the
+       NXP driver's); absent where unreadable. */
     unsigned stalls;
     long long longest;
-    log_write_stats(&stalls, &longest);
-    char temp[24] = "", text[24];
-    if (read_text(setting("WAA_THERMAL", "/sys/class/thermal/thermal_zone0/temp"), text, sizeof text) > 0) {
+    log_write_stats(transport, &stalls, &longest);
+    char temp[48] = "", text[24];
+    int64_t asked = wpp_now_ms();
+    if (!strcmp(point, "minute") &&
+        read_text(setting("WAA_THERMAL", "/sys/class/thermal/thermal_zone0/temp"), text, sizeof text) > 0) {
         char *end;
-        long mc = strtol(text, &end, 10);
-        if (end != text && mc > -100000 && mc < 200000)
-            snprintf(temp, sizeof temp, " temp_c=%ld", mc / 1000);
+        long v = strtol(text, &end, 10);
+        if (end != text && v > -100000 && v < 200000)
+            snprintf(temp, sizeof temp, " temp_c=%ld temp_ms=%lld", v >= 1000 || v <= -1000 ? v / 1000 : v,
+                     (long long)(wpp_now_ms() - asked));
     }
     note("resources transport=%s sample=%s load=%s,%s,%s free_buf_cache_kib=%ld "
          "hz=%ld self_ms=%lld logw=%u/%lld%s",
@@ -144,13 +151,11 @@ static long long wlan_counter(const char *name)
     if (snprintf(path, sizeof path, "%s/statistics/%s",
                  setting("WAA_WLAN_SYS", "/sys/class/net/wlan0"), name) >= (int)sizeof path)
         return -1;
-    FILE *fp = fopen(path, "r");
-    if (!fp)
+    char text[32], *end;
+    if (read_text(path, text, sizeof text) <= 0) /* each second of a session: no stdio buffer */
         return -1;
-    long long value;
-    int ok = fscanf(fp, "%lld", &value) == 1 && value >= 0;
-    fclose(fp);
-    return ok ? value : -1;
+    long long value = strtoll(text, &end, 10);
+    return end != text && value >= 0 ? value : -1;
 }
 
 static void network_sample(const char *transport)
@@ -298,6 +303,11 @@ static void task_memory(struct task *t)
 static void memory_row(const char *transport, const char *label, struct snapshot *snap)
 {
     char row[384];
+    long rss[sizeof snap->shown / sizeof *snap->shown]; /* the values this row writes, by shown index */
+    long add[sizeof snap->shown / sizeof *snap->shown][2]; /* pid, rss of watched processes new to shown */
+    unsigned nadd = 0;
+    for (unsigned k = 0; k < snap->nshown; k++)
+        rss[k] = snap->shown[k].rss;
     int at = label ? snprintf(row, sizeof row, "memory transport=%s sample=%s kib=", transport, label)
                    : snprintf(row, sizeof row, "memory transport=%s rss_kib=", transport), any = 0;
     for (unsigned i = 0; i < snap->tasks; i++) {
@@ -315,13 +325,21 @@ static void memory_row(const char *transport, const char *label, struct snapshot
                                t->rss, t->hwm)
                     : snprintf(row + at, sizeof row - at, "%s%s.%ld:%ld", any ? "," : "", t->comm, t->pid, t->rss);
         any = 1;
-        if (k == snap->nshown && k < sizeof snap->shown / sizeof *snap->shown)
-            snap->shown[snap->nshown++].pid = t->pid;
         if (k < snap->nshown)
-            snap->shown[k].rss = t->rss;
+            rss[k] = t->rss;
+        else if (snap->nshown + nadd < sizeof snap->shown / sizeof *snap->shown)
+            add[nadd][0] = t->pid, add[nadd++][1] = t->rss;
     }
-    if (any)
-        note_detail("%s", row);
+    /* the remembered values move only with a written row: a step the budget refused is written later
+       (adv14b2 codex L4, Fable F4) */
+    if (!any || !note_detail("%s", row))
+        return;
+    for (unsigned k = 0; k < snap->nshown; k++)
+        snap->shown[k].rss = rss[k];
+    for (unsigned j = 0; j < nadd; j++) {
+        snap->shown[snap->nshown].pid = add[j][0];
+        snap->shown[snap->nshown++].rss = add[j][1];
+    }
 }
 
 static void task_sample(struct snapshot *snap)
@@ -790,6 +808,16 @@ long receiver_rxq(void)
             continue;
         if (r.h.nlmsg_type != 18 || r.h.nlmsg_len < NLMSG_HDRLEN + 72)
             return -1;
+        /* the answer must describe the requested socket: 3.0's exact lookup falls back to the listener when
+           the established child is gone, or answers a TIME_WAIT record (adv14b2 codex L3). inet_diag_msg:
+           family, state, then inet_diag_sockid at 4 (sport, dport, src[4], dst[4]); anything else is a miss */
+        const unsigned char *m = r.b + NLMSG_HDRLEN;
+        uint32_t src, dst;
+        memcpy(&src, m + 8, 4);
+        memcpy(&dst, m + 24, 4);
+        if (m[0] != AF_INET || m[1] != 1 /* TCP_ESTABLISHED */ || memcmp(m + 4, &q.sport, 2) ||
+            memcmp(m + 6, &q.dport, 2) || src != wl.local || dst != wl.phone)
+            return -1;
         uint32_t rq;
         memcpy(&rq, r.b + NLMSG_HDRLEN + 56, sizeof rq); /* inet_diag_msg.idiag_rqueue */
         tcp_info_parse(r.b + NLMSG_HDRLEN + 72, r.b + r.h.nlmsg_len);
@@ -872,18 +900,19 @@ const char *video_gap_context(long long at_ms)
 {
     static char out[160];
     *out = 0;
-    unsigned k = 0;
-    const struct second *e = NULL;
-    while (k < ring_n && (e = &ring[(ring_head + RING - ring_n + k) % RING])->at < at_ms)
-        k++;
-    if (!ring_n || (k == 0 && e->at - at_ms >= 1000))
-        return out;
-    const struct second *s[4] = {NULL, NULL, NULL, NULL}; /* k-3 .. k */
-    for (int i = 0; i < 4; i++) {
-        long j = (long)k - 3 + i;
-        if (j >= 0 && j < (long)ring_n)
-            s[i] = &ring[(ring_head + RING - ring_n + (unsigned)j) % RING];
+    /* s[3]: the sample of the second that holds at_ms (taken at or up to 1 s after it), s[2], s[1], s[0]
+       the three seconds before; each only from a sample of that very second, else absent (adv14b2 codex
+       L2: a gap after the newest sample took the last samples' figures) */
+    const struct second *s[4] = {NULL, NULL, NULL, NULL};
+    int any = 0;
+    for (unsigned k = 0; k < ring_n; k++) {
+        const struct second *e = &ring[(ring_head + RING - ring_n + k) % RING];
+        long long i = 3 + (e->at - at_ms >= 0 ? (e->at - at_ms) / 1000 : -((at_ms - e->at + 999) / 1000));
+        if (i >= 0 && i <= 3 && !s[i])
+            s[i] = e, any |= i > 0;
     }
+    if (!any)
+        return out;
     char buf[256];
     int at = 0;
     const struct second **three = s + 1, *last = s[3] ? s[3] : s[2] ? s[2] : s[1];
@@ -1023,6 +1052,7 @@ static void link_start(void)
 static void link_end(void)
 {
     link_minute();
+    ring_n = ring_head = 0; /* the end sample's gap rows were written before (resource_sample): none later */
     radio_probe_stop();
     if (wl.diag)
         close(wl.diag - 1);

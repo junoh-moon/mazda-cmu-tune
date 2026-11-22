@@ -496,23 +496,54 @@ class Storage(unittest.TestCase):
         self.assertEqual(text.count(" oem_keep "), 1, text[-400:])
         self.assertIn(" oem_keep why=first-failure kept=log_0001.tar.gz:32000 skipped=none", text)
 
-    def test_resources_row_counts_log_write_stalls_and_reads_the_temperature(self):
+    def test_resources_row_counts_log_write_stalls(self):
         """A flash that stalls the minute sync: the next resources row says how many appends or syncs
-        took 50 ms or more and the longest (logw=n/ms), and the one after starts again from zero. The
-        SoC's thermal zone (millidegrees) gives temp_c; without the file the field is absent."""
-        thermal = self.root / "thermal_temp"
-        thermal.write_text("52375\n")
-        self.env["WAA_THERMAL"] = str(thermal)
+        took 50 ms or more and the longest (logw=n/ms), and the one after starts again from zero."""
         self.run_fixture("stall", "70")
         rows = [r.split(" ", 1)[1] for r in (self.root / "daemon.log").read_text().splitlines()
                 if " resources " in r]
-        self.assertRegex(rows[0], r"^resources transport=ap sample=first .* logw=1/70 temp_c=52$")
-        self.assertRegex(rows[1], r"^resources transport=ap sample=second .* logw=0/0 temp_c=52$")
-        thermal.unlink()
+        self.assertRegex(rows[0], r"^resources transport=ap sample=first .* logw=1/70$")
+        self.assertRegex(rows[1], r"^resources transport=ap sample=second .* logw=0/0$")
         (self.root / "daemon.log").unlink()
         self.run_fixture("stall", "49")
         rows = [r for r in (self.root / "daemon.log").read_text().splitlines() if " resources " in r]
         self.assertTrue(rows[0].endswith(" logw=0/49"), rows[0])
+
+    def test_temperature_only_at_the_minute_sample_in_either_unit(self):
+        """adv14b2 codex M1, Fable item 8: the NXP 3.0.35 anatop driver measures on each read (10 ms sleeps,
+        up to about half a second) on the daemon's only thread: read only at the minute sample, never at a
+        session's activation or end or at the AP's points, with its own duration (temp_ms). The unit is not
+        assumed: 1000 or more is millidegrees, below that whole degrees (that driver's); absent file, no
+        field."""
+        thermal = self.root / "thermal_temp"
+        self.env["WAA_THERMAL"] = str(thermal)
+        for text, want in (("61\n", "61"), ("52375\n", "52"), (None, None)):
+            with self.subTest(text):
+                if text is None:
+                    thermal.unlink()
+                else:
+                    thermal.write_text(text)
+                log = self.root / "daemon.log"
+                if log.exists():
+                    log.unlink()
+                self.run_fixture("temp")
+                rows = [r.split(" ", 1)[1] for r in log.read_text().splitlines() if " resources " in r]
+                self.assertEqual([re.search(r"sample=(\w+)", r)[1] for r in rows], ["active", "minute", "end", "exit"])
+                for r in rows[:1] + rows[2:]:
+                    self.assertNotIn("temp_", r)
+                if want is None:
+                    self.assertNotIn("temp_", rows[1])
+                else:
+                    self.assertRegex(rows[1], rf" logw=\d+/\d+ temp_c={want} temp_ms=\d+$")
+
+    def test_each_transport_row_reports_the_stalls_since_its_own_previous_row(self):
+        """hy4 F8: a wired and a wireless sample in the same minute both carry the stall since their own
+        previous resources row; the first did not take it from the other."""
+        self.run_fixture("stall-two")
+        rows = [r.split(" ", 1)[1] for r in (self.root / "daemon.log").read_text().splitlines()
+                if " resources " in r]
+        got = [(re.search(r"transport=(\w+)", r)[1], re.search(r" logw=(\S+)", r)[1]) for r in rows]
+        self.assertEqual(got, [("wired", "1/70"), ("wireless", "1/70"), ("wired", "0/0"), ("wireless", "0/0")])
 
     def test_detail_rows_yield_to_event_rows(self):
         """When the credit runs short the per-minute detail rows go first: they stop while 2 KiB of
@@ -526,6 +557,135 @@ class Storage(unittest.TestCase):
         self.assertTrue(rows[len(details) + 1].startswith("video_gap sid=1 at=999998500 "), rows)
         self.assertTrue(rows[len(details) + 2].startswith("stream mode=stock "), rows)
         self.assertEqual(rows[len(details) + 3:], ["finish reason=disconnected"])
+
+    def rows_at(self, lines):
+        """The fixture's note() rows from a script ("+<ms>" advances the clock); the written rows' messages."""
+        r = subprocess.run([FIXTURE, "rows", "-"], cwd=self.root, env=self.env, input="\n".join(lines) + "\n",
+                           capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return [row.split(" ", 1)[1] for row in (self.root / "daemon.log").read_text().splitlines()]
+
+    def test_dropped_count_row_never_pushes_the_credit_below_the_borrow_floor(self):
+        """hy4 F1: the log_rate_limited count row is charged after the row it precedes was admitted. Near the
+        borrow floor (KEY_DEBT below zero) it must stay within that floor, so a key row that fits the documented
+        borrow after the clock repaid some credit is written; the count goes with the first row it fits beside. Walk: key rows to just above the floor, one
+        ordinary row dropped, one small key row (with the count row before it), 2 s of repayment (112 B), then a
+        100-byte key row: within the floor only if the count row did not take the credit below it."""
+        source = (Path(__file__).resolve().parents[2] / "daemon/storage.c").read_text()
+        burst = int(re.search(r"BURST_BYTES = (\d+)", source)[1])
+        debt = int(re.search(r"enum \{ KEY_DEBT = (\d+) \};", source)[1])
+        stamp = len("1000000000 ")
+        def key(size, tag):  # a key row of exactly size bytes on flash
+            text = f"finish reason={tag} pad="
+            return text + "x" * (size - stamp - len(text) - 1)
+        room = burst + debt  # bytes the key rows may take at one instant
+        fill = [key(100, f"fill{i}") for i in range(room // 100)]
+        left = room - 100 * len(fill)  # above the floor
+        self.assertTrue(30 < left < 60, left)
+        # the first refused row writes the count alone (uncharged, once a minute); the second waits
+        rows = self.rows_at(fill + ["bca dropped=1", "bca dropped=2", key(left - 6, "near"), "+2000",
+                                    key(100, "after"), "+60000", key(100, "later")])
+        self.assertFalse([r for r in rows if r.startswith("bca ")], rows[-6:])
+        # the count waits for a row it fits beside, and is never lost
+        got = [r.split(" pad=")[0] for r in rows[-6:]]
+        self.assertEqual(got,
+                         ["finish reason=fill142", "log_rate_limited dropped=1 bulk=0", "finish reason=near",
+                          "finish reason=after", "log_rate_limited dropped=1 bulk=0", "finish reason=later"])
+
+    # Every row kind the daemon's sources write, by class. A kind that is neither a key row (storage.c
+    # log_key_row) nor listed here as ordinary fails the test: a new row must be classified when it is added.
+    ORDINARY = {"admission_wait", "ap_child_reap_pending", "ap_supervisor_still_live", "bca", "bca_bad_signal",
+                "bca_idle", "bca_query", "bca_ready", "bca_refused", "bca_signal_seen", "lapse", "listen_address",
+                "listen_ready", "listen_reconcile", "listen_reply", "listen_sent", "no_dial_archives",
+                "recovery_wait", "rfcomm_second"}
+    BULK = {"cpu", "irq", "memory", "task", "tcp", "wlan"}
+    RECEIPT = {"oem_keep", "oem_keep_dir", "oem_keep_floor", "oem_keep_pruned", "oem_keep_stopped"}
+    # note("%s", row) sites: the kinds their rows start with (checked against the sources' literals below)
+    DYNAMIC = {("resources.c", ""): (4, ["radio_assoc", "link", "radio", "radio_ap", "radio_phy", "radio_coex",
+                                        "clock"]),
+               ("resources.c", "_detail"): (4, ["irq", "memory", "cpu", "task"]),
+               ("video.c", ""): (1, ["video"])}
+
+    def test_every_row_kind_the_daemon_writes_is_classified(self):
+        """hy4 F2: stream_lowered (the mid-session mode decision) was an ordinary, droppable row. The kinds are
+        generated from the note()/note_detail()/note_receipt() format strings of every daemon source."""
+        daemon = Path(__file__).resolve().parents[2] / "daemon"
+        call = re.compile(r'\bnote(_detail|_receipt)?\(\s*"((?:[^"\\]|\\.)*)"')
+        source = {f.name: f.read_text() for f in sorted(daemon.glob("*.c"))}
+        found = {"": set(), "_detail": set(), "_receipt": set()}
+        sites = collections.Counter()
+        for name, text in source.items():
+            for m in call.finditer(text):
+                kind = re.split(r"[ \\]", m[2], 1)[0]
+                if kind.startswith("%s"):
+                    sites[name, m[1] or ""] += 1
+                    continue
+                found[m[1] or ""].add(re.sub(r"%[a-z]+", "x", kind))
+        everything = "\n".join(source.values())
+        for (name, how), (count, kinds) in self.DYNAMIC.items():
+            self.assertEqual(sites[name, how], count, f"note{how}(\"%s\", ...) sites in {name}: classify the new one")
+            for kind in kinds:
+                self.assertRegex(everything, r"[\"'=]" + kind + r"[ =\\\"']", f"{kind}: no row literal")
+                found[how].add(kind)
+        self.assertEqual(sites.keys() - self.DYNAMIC.keys(), set())
+        # shim_end_%s, wpp=%s, shim=%s, first_frame_ms=%lld: the values main.c writes
+        events = found[""] - {"shim_end_x"} | {"shim_end_ack", "shim_end_fallback", "shim_end_reconciled"}
+        events = sorted(events)
+        r = subprocess.run([FIXTURE, "kinds", "-"], input="".join(k + " a=1\n" for k in events), capture_output=True,
+                           text=True, timeout=60)
+        cls = dict(zip(events, r.stdout.split()))
+        ordinary = {k for k, c in cls.items() if c == "event"}
+        self.assertEqual(ordinary - self.ORDINARY, set(), "rows that are neither key nor listed as ordinary")
+        self.assertEqual(self.ORDINARY - ordinary, set(), "listed as ordinary but key or no longer written")
+        self.assertEqual(found["_detail"], self.BULK)
+        self.assertEqual(found["_receipt"], self.RECEIPT)
+        for kind in ("stream_lowered", "memory_end", "shim_end_fallback", "clock", "vwin", "video_gap", "finish"):
+            self.assertEqual(cls[kind], "key", kind)
+
+    def test_session_end_and_exit_leave_the_outcome_and_the_loss_counts(self):
+        """adv14b2 codex L4, Fable F3: with the borrow spent, a refused finish and the pending dropped count
+        must not both vanish: the session's end (and an orderly exit) writes one short uncharged row with the
+        count, the end and whether the finish row itself was lost; nothing when nothing is pending."""
+        source = (Path(__file__).resolve().parents[2] / "daemon/storage.c").read_text()
+        room = int(re.search(r"BURST_BYTES = (\d+)", source)[1]) + int(re.search(r"KEY_DEBT = (\d+)", source)[1])
+        fill = [f"radio n={i:03d} pad=".ljust(100 - len("1000000000 ") - 1, "x") for i in range(room // 100 + 1)]
+        # the fill's last row is refused and writes the count alone (once a minute); the rest stays pending
+        rows = self.rows_at(fill + ["bca first=1", "bca second=1", "finish reason=disconnected failures=0",
+                                    "!final disconnected", "+300000", "exit reason=sigterm", "!final exit"]
+                            + fill + ["bca third=1", "exit reason=sigterm", "!final exit"])
+        self.assertNotIn("finish reason=disconnected failures=0", rows)
+        counts = [r for r in rows if r.startswith("log_rate_limited")]
+        self.assertEqual(counts, ["log_rate_limited dropped=1 bulk=0",
+                                  "log_rate_limited dropped=3 bulk=0 end=disconnected end_row=dropped",
+                                  "log_rate_limited dropped=1 bulk=0",
+                                  "log_rate_limited dropped=2 bulk=0 end=exit end_row=dropped"])
+        # nothing pending and the exit row written: no final row
+        self.assertEqual(rows.count("exit reason=sigterm"), 1)
+        self.assertEqual(rows[-1], counts[-1])
+
+    def test_a_memory_step_the_budget_refused_is_written_in_the_next_free_minute(self):
+        """aap_service grows 1 MiB in a minute whose detail rows the spent credit refuses, then stays: the
+        step must appear in the next minute that has room (the remembered value moves only with a written
+        row; before, the refused row had already moved it and the plateau was never reported)."""
+        base = self.root / "procs"
+        for m, rss in ((0, 7496), (1, 8520), (2, 8520)):
+            proc = base / str(m)
+            for pid, comm in ((3733, "aap_service"), ("daemon", "waa-daemon")):
+                task = proc / str(pid)
+                task.mkdir(parents=True)
+                fields = ["S"] + ["0"] * 19
+                fields[19] = "499"
+                (task / "stat").write_text(f"{pid} ({comm}) {' '.join(fields)}\n")
+                (task / "cmdline").write_bytes(b"x\0")
+                (task / "status").write_text(f"VmRSS: {rss if pid == 3733 else 1100} kB\nVmHWM: 9000 kB\n")
+        r = subprocess.run([FIXTURE, "memstep", "-"], cwd=self.root, env=dict(self.env, FIXTURE_PROC=str(base)),
+                           capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        rows = [x.split(" ", 1)[1] for x in (self.root / "daemon.log").read_text().splitlines()]
+        memory = [x for x in rows if x.startswith("memory ")]
+        self.assertTrue(memory[0].startswith("memory transport=wireless sample=active kib="), memory)
+        self.assertIn("aap_service.3733:7496/9000", memory[0])
+        self.assertEqual(memory[1:], ["memory transport=wireless rss_kib=aap_service.3733:8520"], rows[-12:])
 
     def test_oem_filter_keeps_d2_lines(self):
         # adv3 D2 (claude-b F2): the shapes of adv3/claude-b/work/filter/lines.log.
@@ -905,21 +1065,21 @@ class Storage(unittest.TestCase):
                            timeout=30)
         self.assertEqual((r.returncode, r.stdout), (0, "found=1 rxq=1234 info=1\n"), r)
 
-    def context_rows(self, worst, mode="1"):
+    def context_rows(self, worst, mode="1", variant=None):
         """The fixture's 70-second session (resources.c ring) and its video gap rows."""
         proc = self.root / "proc"
-        (proc / "net").mkdir(parents=True)
+        (proc / "net").mkdir(parents=True, exist_ok=True)
         (proc / "net/tcp").write_text(
             "  sl  local_address rem_address   st tx_queue rx_queue\n"
             "   1: 0135A8C0:14A8 6435A8C0:C350 01 00000000:00000000 00:00000000 00000000 0 0 8 1\n")
         dbg = self.root / "debug"
-        (dbg / "ieee80211/phy0/wl12xx").mkdir(parents=True)
+        (dbg / "ieee80211/phy0/wl12xx").mkdir(parents=True, exist_ok=True)
         (dbg / "ieee80211/phy0/wl12xx/driver_state").write_text(
             "tx_queue_count[0] = 2\nflags = 0x80a\nap_fw_ps_map = 0x8\n")
         (proc / "mounts").write_text(f"none {dbg} debugfs rw 0 0\n")
-        (self.root / "wlan/statistics").mkdir(parents=True)
-        (self.root / "aac").mkdir(mode=0o700)
-        env = dict(self.env, FIXTURE_DIAG=mode)
+        (self.root / "wlan/statistics").mkdir(parents=True, exist_ok=True)
+        (self.root / "aac").mkdir(mode=0o700, exist_ok=True)
+        env = dict(self.env, FIXTURE_DIAG=mode, **({"FIXTURE_CONTEXT": variant} if variant else {}))
         r = subprocess.run([FIXTURE, "context", worst], cwd=self.root, env=env, timeout=60)
         self.assertEqual(r.returncode, 0)
         return [row for row in (self.root / "daemon.log").read_text().splitlines(keepends=True)
@@ -957,6 +1117,35 @@ class Storage(unittest.TestCase):
         for row in rows:
             self.assertLessEqual(len(row.split(" quiet=15000 ", 1)[-1]), 151, row)
 
+    def test_video_gap_context_only_from_samples_of_its_own_seconds(self):
+        """adv14b2 codex L2: a gap after the ring's newest sample got the last samples' figures; a later
+        wired session's gaps got the wireless session's. Each of the three seconds needs a sample of that
+        second, the ring ends with the wireless session, and wired rows get no wireless context."""
+        gap = "/{}/48213/27/1176/25/1390/1/15000/33"
+        rows = self.context_rows(f"100000{gap.format(300)},71500{gap.format(200)}")
+        tails = [row.split(" quiet=15000", 1)[1] for row in rows]
+        self.assertEqual(tails[0], "\n", rows[0])  # 30 s after the newest sample: nothing of its seconds
+        self.assertRegex(tails[1], r"^ ps=1 bt=1 st=-?\d+ kbps=7000/-/- ")  # its own second and the one before unsampled
+        (self.root / "daemon.log").unlink()
+        rows = self.context_rows(f"65500{gap.format(300)}", variant="wired")
+        self.assertEqual(len(rows), 2, rows)
+        self.assertIn(" sid=1 ", rows[0])
+        self.assertIn(" kbps=", rows[0])
+        self.assertTrue(rows[1].endswith(" quiet=15000\n") and " sid=7 " in rows[1], rows[1])
+
+    def test_every_gap_keeps_the_context_of_when_it_was_first_seen(self):
+        """adv14b2 codex L1: three gap rows a minute, a ring of 72 s: ten long gaps ending in seconds 10-19 had
+        seven rows written a minute or more later, after the ring had moved on, without context; a refused
+        row was marked written. Each candidate's context is taken when it is first seen, kept with it, and a
+        gap counts as written only when its row was admitted (here the second minute's are refused)."""
+        gap = "/{}/48213/27/1176/25/1390/1/15000/33"
+        worst = ",".join(f"{(10 + i) * 1000 + 500}{gap.format(2000 - i)}" for i in range(10))
+        rows = self.context_rows(worst, variant="long")
+        self.assertEqual(len(rows), 10, rows)
+        for row in rows:
+            self.assertIn(" kbps=", row)
+        self.assertEqual(sorted(int(re.search(r" ms=(\d+)", r)[1]) for r in rows), list(range(1991, 2001)))
+
     def test_receiver_connection_is_the_aps_and_survives_a_brief_miss(self):
         """The per-second queue lookup takes the established connection on the receiver's port at the AP's
         own address (another flow on that port is not the phone's: adv14 C1), keeps it through two missing
@@ -977,6 +1166,21 @@ class Storage(unittest.TestCase):
             "gone -", "gone -", "gone -", "ok -", "ok -",            # three: dropped until the minute
             "minute", "ok 120", ""])
 
+    def test_receiver_queue_only_from_the_established_tuple(self):
+        """adv14b2 codex L3: 3.0's exact inet_diag lookup can answer with the listener when the established
+        child is gone, or with a TIME_WAIT record; each was taken as the receiver's queue and reset the miss
+        count. Only an answer describing the requested IPv4 ESTABLISHED four-tuple counts."""
+        proc = self.root / "proc"
+        (proc / "net").mkdir(parents=True)
+        (proc / "net/tcp").write_text(
+            "  sl  local_address rem_address   st tx_queue rx_queue\n"
+            "   1: 0135A8C0:14A8 6435A8C0:C350 01 00000000:00000000 00:00000000 00000000 0 0 8 1\n")
+        (self.root / "wlan/statistics").mkdir(parents=True)
+        r = subprocess.run([FIXTURE, "select-state", "-"], cwd=self.root, env=dict(self.env, FIXTURE_DIAG="1"),
+                           capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout.split("\n"), ["ok 10", "listen -", "tw -", "listen -", "ok -", ""])
+
     def test_video_gap_context_fits_the_row_at_the_largest_values(self):
         """The longest video_gap row a car session can write (ten-digit times, seven-digit sizes, RTO and
         RTT at TCP's 120 s ceiling, a seven-digit queue) with its context stays within storage.c's
@@ -990,6 +1194,96 @@ class Storage(unittest.TestCase):
                                   r"rto=120000/120000/120000 rtt=120000/120000/120000 una=9999/9999/9999$")
         self.assertLess(len(rows[0]), 384)
         self.assertTrue(rows[0].endswith("\n"))
+
+    # The widest value each row field can hold on the car (hy4 item 2 notes, adv14b2 codex "Row sizes"), with
+    # its bound: a CMU start (one aap_service, whose counters these are) shorter than a day, so an event
+    # counted at most once a millisecond (a frame, a push, a gap) stays within 8 digits (the producers' %u
+    # would allow 10: codex's envelope, which no car start reaches); bytes of a day's 48 kHz stereo PCM 11
+    # digits (12 kept); a duration in ms 11; CLOCK_MONOTONIC ms within three years of uptime 11; the 802.11n
+    # radio's kbit/s 5; a minute's deltas 7. A field missing here fails the test: a new field needs a width.
+    WIDTH = {
+        "counter": 8, "aac_err": 9, "bytes": 12, "ms": 11, "time": 11, "connected_ms": 8, "pid": 5,
+        "mode": 5, "xml": 7, "media": 4, "next": 5, "why": 18, "media_player": 4, "armed": 1, "offer": 5,
+        "first": 3, "asc": 11, "state": 15, "file": 5, "transport": 8, "sample": 6, "load": 6, "kib": 7,
+        "hz": 4, "playing": 1, "key": 1, "context": 151,
+    }
+    FIELD = {  # field name -> width class, per conversion of that field in order
+        "aac_frames": "counter", "aac_starts": "counter", "gap200": "counter", "gap1000": "counter",
+        "push_wait": "counter", "wait_run": "counter", "misses": "counter", "slot_moved": "counter",
+        "reactivated": "counter", "defaulted": "counter", "unknown": "counter", "frames": "counter",
+        "starts": "counter", "sid": "counter", "ended": "counter", "keys": "counter", "fails": "counter",
+        "frame_max": "counter", "in_gaps": "counter", "out_gaps": "counter", "probe": "counter",
+        "before": "counter", "after": "counter", "size": "counter", "quiet": "ms", "logw": "counter",
+        "aac_bytes": "bytes", "pcm_bytes": "bytes", "bytes": "bytes", "audio_ms": "ms", "gap_max": "ms",
+        "gap_at": "time", "at": "time", "first_ms": "time", "last_ms": "time", "in_max": ("ms", "time"),
+        "out_max": ("ms", "time"), "self_ms": "ms", "free_buf_cache_kib": "kib", "ms": "ms",
+    }
+    TAILS = {  # the optional %s fields at a row's end: their longest text
+        "stream": [" write=failed"],
+        "vwin": [" video_pid=99999", " excused=", "shim-identity-changed", " write=failed"],
+        "resources": [" temp_c=-99 temp_ms=999"],
+        "video_gap": [" ", "x" * 150],
+    }
+
+    def row_max(self, kind, fmt):
+        """The longest on-flash length of a row of this format: an 11-digit timestamp, a space, the body
+        with every field at its widest, a newline."""
+        tails = list(self.TAILS.get(kind, []))
+        pieces = re.split(r"(%[a-z]+)", fmt)
+        conversions = [i for i, p in enumerate(pieces) if p.startswith("%")]
+        tail_at = dict(zip(conversions[len(conversions) - len(tails):], tails)) if tails else {}
+        out, name, index = [], kind, 0
+        for i, piece in enumerate(pieces):
+            if not piece.startswith("%"):
+                out.append(piece)
+                m = re.search(r"(\w+)=[^ =]*$", piece)
+                if m:
+                    name, index = m[1], 0
+                continue
+            if i in tail_at:
+                self.assertEqual(piece, "%s", f"{kind}: the tail is not a %s")
+                out.append(tail_at[i])
+                continue
+            cls = self.FIELD.get(name, name)
+            if isinstance(cls, tuple):
+                cls = cls[min(index, len(cls) - 1)]
+            self.assertIn(cls, self.WIDTH, f"{kind}: field {name} has no width")
+            out.append("9" * self.WIDTH[cls] if piece != "%s" else "x" * self.WIDTH[cls])
+            index += 1
+        return len("1" * 11 + " ") + len("".join(out)) + 1
+
+    def test_no_row_can_be_cut(self):
+        """storage.c cuts a row at 383 bytes on flash (char line[384] with the newline): a cut row mis-parses,
+        worse than a missing field. Each row kind at its widest must fit (hy4 item 2, adv14b2 codex Row
+        sizes). The single-format rows come from their note() format strings; video and link are built
+        piece by piece and are computed from the same widths below."""
+        daemon = Path(__file__).resolve().parents[2] / "daemon"
+        widest = {}
+        for file, kind in (("stream.c", "stream"), ("stream.c", "stream-repair"), ("vwin.c", "vwin"),
+                           ("resources.c", "resources"), ("video.c", "video_session"), ("video.c", "video_gap")):
+            text = (daemon / file).read_text()
+            fmts = ["".join(re.findall(r'"((?:[^"\\]|\\.)*)"', m[1])) for m in
+                    re.finditer(r'\bnote\(\s*((?:"(?:[^"\\]|\\.)*"\s*)+)', text)]
+            fmts = [f for f in fmts if f.startswith(kind + " ")]
+            self.assertTrue(fmts, kind)
+            widest[kind] = max(self.row_max(kind, f) for f in fmts)
+        # video (video.c minute_row): n/idle <= 128 s, lost <= 5 digits, frames a second 3 digits, the sums of
+        # 128 s 5, KiB a second 5, a frame's KiB 4, times 11
+        t, c3 = "9" * 11, "999"  # (frames a second: 3 digits)
+        widest["video"] = 12 + len(
+            f"video transport=wireless n={c3} idle={c3} lost=99999 in={c3}/{c3}/{c3}/{c3} out={c3}/{c3}/{c3}/{c3}"
+            f" in_lt={c3}/{c3}/{c3}@{t} out_lt={c3}/{c3}/{c3}@{t} all={c3}/{c3}/{c3}/{c3} zero={c3}/{c3}@{t}"
+            f" frames=99999/99999 burst_kib=99999@{t} fmax_kib=9999 b500={c3}/99999@{t} span=9999") + 1
+        # link (resources.c link_minute): kbit/s 5 digits, a queue 7, minute deltas 7, signal -100, six
+        # driver_state reads a minute, BCA statuses 2 digits, the daemon's CPU ms of a minute 5
+        d7 = "9" * 7
+        widest["link"] = 12 + len(
+            f"link kbps=99999/99999/99999 rxq={d7}/{d7} ps=6/6 txq=999/999 bt=6/6 sig=-100/-100/-100/6 n=64"
+            f" ofo={d7} dack={d7} to={d7} fr={d7} prune={d7} bldrop={d7} bca=1.99,2.99,4.99,6.99,16.99"
+            f" sta={d7}/{d7}/{d7}/{d7}/{d7} cpu_ms=99999") + 1
+        print("row maxima (bytes on flash):", dict(sorted(widest.items())), file=sys.stderr)
+        for kind, n in widest.items():
+            self.assertLessEqual(n, 383, f"{kind} can reach {n} bytes")
 
     def test_one_segment_holds_ten_hours_at_the_limit(self):
         """The owner requires 10 h of the car's logs at all times. Just after a
@@ -1006,7 +1300,10 @@ class Storage(unittest.TestCase):
         segment = int(consts[1]) * int(consts[2])
         # the least a rotation seals, less a burst and the most the session rows may borrow
         sealed = segment - int(reserve[1]) - int(consts[3]) - int(debt[1])
-        hours = sealed / int(consts[4]) / 3600
+        # plus the uncharged count row a refused row may write alone, once per COUNT_ALONE_MS (its longest)
+        alone = int(re.search(r"enum \{ COUNT_ALONE_MS = (\d+) \};", source)[1])
+        count = len("1000000000 log_rate_limited dropped=4294967295 bulk=4294967295\n")
+        hours = sealed / (int(consts[4]) + count * 1000 / alone) / 3600
         self.assertGreaterEqual(hours, 10, f"one segment holds {hours:.1f} h at the limit")
         self.assertEqual(self.SEG, segment, "the tests' segment size differs from storage.c")
         # The installer's flash budget counts both segments.

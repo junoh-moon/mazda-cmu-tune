@@ -55,12 +55,12 @@ static void r27(struct stream_in *in) { r3(in); in->accepted = 0; in->connected 
 static void r28(struct stream_in *in) { r0(in); in->playing = 0; in->playing_ms = 0; in->push_wait = 4000; in->wait_run = 3000; }
 /* Codex A01: after PLAYING the stock push refused every unit (-2, its only refusal) for 500 in a row (about 10 s of
  * AAC-LC 48 kHz units): silent while the phone sends -> stock */
-static void r35(struct stream_in *in) { r0(in); in->push_wait = 500; in->wait_run = 500; }
-static void r36(struct stream_in *in) { r0(in); in->push_wait = 499; in->wait_run = 499; }
+static void r35(struct stream_in *in) { r0(in); in->push_wait = AAC_WAIT_RUN; in->wait_run = AAC_WAIT_RUN; }
+static void r36(struct stream_in *in) { r0(in); in->push_wait = AAC_WAIT_RUN - 1; in->wait_run = AAC_WAIT_RUN - 1; }
 /* an earlier Start's audio never reached PLAYING within 5 s, then a quiet Start replaced it (unplayed) */
 static void r37(struct stream_in *in) { r21(in); in->unplayed = 1; }
 /* audio arrived 4.9 s ago, the Start long before it: judged from the audio */
-static void r23(struct stream_in *in) { in->starts = 1; in->wrapped = 200; in->start_ms = 50000; in->unit_ms = 95100; }
+static void r23(struct stream_in *in) { in->starts = 1; in->wrapped = 200; in->start_ms = 50000; in->unit_ms = 100000 - AAC_PLAY_MS + 100; }
 static void r10(struct stream_in *in) { in->accepted = 1; in->connected = 1; }
 static void r11(struct stream_in *in) { in->connected = 0; }
 static void r12(struct stream_in *in) { in->connected = 0; in->misses = 1; }
@@ -256,7 +256,7 @@ static void files(void)
     put(mode, "aac\n");
     put(aac, "aacfix=1 pid=7 resolved=1 aac_players=1 starts=1 configs=1 wrapped=10 errors=0 push_fail=0 oversize=0 "
              "no_config=0 bad_config=0 playing=1 start_ms=1 playing_ms=2\n");
-    stream_init(); /* the counts before the first session are not this daemon's */
+    stream_offer_start(); /* the counts before the first session are not this daemon's */
     put(aac, "aacfix=1 pid=7 resolved=1 aac_players=1 starts=2 configs=2 wrapped=310 errors=0 push_fail=0 oversize=0 "
              "no_config=0 bad_config=0 playing=2 start_ms=5 playing_ms=6\n");
     stream_session_end(1, 1);
@@ -360,7 +360,7 @@ static void repair_rows(void)
     put(mode, "aac\n");
     put(aac, "aacfix=1 pid=12 resolved=1 aac_players=0 pcm_media_players=0 starts=0 wrapped=0 pcm_media_pushes=0 "
              "armed=1 pcm_starts=0 slot_moved=0 reactivated=0 offer=aac first=aac\n");
-    stream_init();
+    stream_offer_start();
     put(aac, "aacfix=1 pid=12 resolved=1 aac_players=1 pcm_media_players=1 starts=0 configs=0 bad_config=0 no_config=0 "
              "wrapped=0 adts=0 oversize=0 push_fail=0 errors=0 playing=0 start_ms=0 playing_ms=0 pcm_media_pushes=2664 "
              "pcm_bytes=21823488 armed=1 pcm_starts=4 slot_moved=1 reactivated=0 offer=aac first=aac\n");
@@ -428,7 +428,7 @@ static void session_rows(void)
           && !strcmp(mode_text(), "stock\nwhy=aac-unknown-player\n"), "the unknown-player row: %s", mode_text());
     put(mode, "aac\n");
     put(aac, "aacfix=1 pid=20 resolved=1 aac_players=1 starts=0 wrapped=0 errors=0 armed=1 offer=aac first=aac\n");
-    stream_init();
+    stream_offer_start();
     stream_offer_start();
     /* AAC playing well: nothing changes, also at the second minute */
     put(aac, "aacfix=1 pid=20 resolved=1 aac_players=1 starts=1 wrapped=3000 errors=0 playing=1 start_ms=1 playing_ms=2 "

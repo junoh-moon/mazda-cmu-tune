@@ -41,7 +41,7 @@ int read_text(const char *path, char *buf, size_t cap)
 /* Two segments bound the log on flash. At capacity the oldest goes, so the
    newest rows always stay; a verified export may release it earlier. */
 /* 56 B/s (48 before the wireless link rows, about 280 B a minute). One
-   segment alone, what is left just after a rotation, holds 10.3 h at the
+   segment alone, what is left just after a rotation, holds 10.1 h at the
    limit (the owner requires 10 h at all times; 1.25 MiB held 6.5 h); both
    20.8 h, a car session's ~1.3 KB a minute 26 h to 53 h (the 2.7 KB of the
    rows before 2026-11-23: 12.9 h to 25.9 h). */
@@ -57,6 +57,10 @@ enum { EVENT_RESERVE = 2048 };
    and the one row every reader waits for (finish) came last. The long-run
    rate stays 56 B/s; flash takes at most 8 KiB more once. */
 enum { KEY_DEBT = 8192 };
+/* A refused event or key row writes the pending count alone, uncharged, at most once per COUNT_ALONE_MS
+   (about 50 bytes a minute at most, 0.8 B/s beside the 56): a refused finish leaves a trace, and a flood
+   that never leaves room for the count beside a row still shows its drops. */
+enum { COUNT_ALONE_MS = 60000 };
 
 /* Millibytes preserve fractional credit on closely spaced events. Keep
    decisions in the snapshot even during a diagnostic flood. Recovery emits
@@ -84,11 +88,15 @@ static int64_t row_floor(int kind)
 {
     return kind == ROW_BULK ? 80 + EVENT_RESERVE : kind == ROW_KEY ? -KEY_DEBT : 80;
 }
-static int admit_row(size_t bytes, int kind)
+/* extra: the pending count row's bytes, written before this row only when both fit the row's floor (*with
+   set); otherwise the row alone, and the count waits for the next written row (hy4 F1: charged after the
+   row, it took the credit below the floor and the borrow of the next key row). */
+static int admit_row(size_t bytes, size_t extra, int kind, int *with)
 {
     static int limited;
     int bulk = kind == ROW_BULK;
-    if (spend(bytes, row_floor(kind))) {
+    *with = extra && spend(bytes + extra, row_floor(kind));
+    if (*with || spend(bytes, row_floor(kind))) {
         limited = 0;
         return 1;
     }
@@ -105,22 +113,28 @@ static int admit_row(size_t bytes, int kind)
     return 0;
 }
 /* Write stalls: the appends and the minute fsync that took 50 ms or more, and the longest, since the
-   last resources row (log_write_stats). The clock is the daemon's monotonic ms. */
-static unsigned log_stalls;
-static long long log_max_ms;
+   previous resources row of the same transport (log_write_stats: wireless, wired, the AP's one-off
+   points), so a wired and a wireless row of one minute each report their own interval (hy4 F8). The
+   clock is the daemon's monotonic ms. */
+enum { LOGW_WIRELESS, LOGW_WIRED, LOGW_AP, LOGW_SLOTS };
+static unsigned log_stalls[LOGW_SLOTS];
+static long long log_max_ms[LOGW_SLOTS];
 static void log_timed(int64_t since)
 {
     long long ms = (long long)(wpp_now_ms() - since);
-    log_stalls += ms >= 50;
-    if (ms > log_max_ms)
-        log_max_ms = ms;
+    for (unsigned i = 0; i < LOGW_SLOTS; i++) {
+        log_stalls[i] += ms >= 50;
+        if (ms > log_max_ms[i])
+            log_max_ms[i] = ms;
+    }
 }
-void log_write_stats(unsigned *stalls, long long *max_ms)
+void log_write_stats(const char *transport, unsigned *stalls, long long *max_ms)
 {
-    *stalls = log_stalls;
-    *max_ms = log_max_ms;
-    log_stalls = 0;
-    log_max_ms = 0;
+    unsigned i = !strcmp(transport, "wireless") ? LOGW_WIRELESS : !strcmp(transport, "wired") ? LOGW_WIRED : LOGW_AP;
+    *stalls = log_stalls[i];
+    *max_ms = log_max_ms[i];
+    log_stalls[i] = 0;
+    log_max_ms[i] = 0;
 }
 /* The minute sync of daemon.log (main.c): 0, or -1 with errno. */
 int log_sync(void)
@@ -197,12 +211,13 @@ done:
     close(dir);
 }
 
-/* A session's path from dial to end, its outcome or an error: the rows the logs are read for (the
-   readers wait for them: car/touch.sh, the trial notes, test_daemon.py). Kinds ending in '=' match as a
-   prefix (shim=active, wpp=START_SENT, first_frame_ms=...), and the session's own measurement rows
-   (resources, link, video, radio). The chatty rows (bca, lapse, listen retries, the keeper's) stay
-   ordinary events. */
-static int key_row(const char *message)
+/* A session's path from dial to end, its decisions, its outcome or an error: the rows the logs are read
+   for (the readers wait for them: car/touch.sh, the trial notes, test_daemon.py), the start's own rows
+   (startup, clock, limits) and the session's measurement rows (resources, link, video, radio). Kinds ending
+   in '=' match as a prefix (shim=active, wpp=START_SENT, first_frame_ms=...). The chatty rows (bca, lapse,
+   listen retries, the keeper's) stay ordinary events; test_storage.py
+   test_every_row_kind_the_daemon_writes_is_classified lists them and fails on a kind in neither list. */
+int log_key_row(const char *message)
 {
     static const char *const kinds[] = {"finish", "shim_ended", "shim-retired", "shim-restarted", "shim=",
                                         "rfcomm", "hold_write_ms=", "first_frame_ms=", "offer_after_hold_ms=",
@@ -213,7 +228,10 @@ static int key_row(const char *message)
                                         "offers_stopped", "memory_block", "ap", "ap_cmd", "ap_down",
                                         "ap_worker_exit", "ap_ready", "ap_start", "resources", "link", "video",
                                         "video_out_gaps", "radio", "radio_assoc", "radio_ap", "radio_phy",
-                                        "radio_coex", "chsw_probe"};
+                                        "radio_coex", "chsw_probe", "stream_lowered", "memory_end",
+                                        "shim_end_ack", "shim_end_fallback", "shim_end_reconciled",
+                                        "hmi_disconnected", "recovered", "ap_retry", "clock", "limits",
+                                        "credentials_generated", "bds_config_missing", "ap_cleanup_wait"};
     char kind[40];
     size_t len = strcspn(message, " \n");
     if (len >= sizeof kind)
@@ -228,47 +246,74 @@ static int key_row(const char *message)
     return strstr(kind, "fail") || strstr(kind, "timeout") || strstr(kind, "unknown") ||
            strstr(kind, "unavailable") || strstr(kind, "invalid") || strstr(kind, "incident");
 }
-static void vnote(int kind, const char *fmt, va_list ap)
+static int vnote(int kind, const char *fmt, va_list ap)
 {
     char line[384];
     int n = snprintf(line, sizeof line, "%lld ", (long long)wpp_now_ms());
     vsnprintf(line + n, sizeof line - (size_t)n - 1, fmt, ap);
     strcat(line, "\n");
     remember_decision(line, line + n);
-    if (kind == ROW_EVENT && key_row(line + n))
+    if (kind == ROW_EVENT && log_key_row(line + n))
         kind = ROW_KEY;
-    int admit = kind == ROW_RECEIPT ? 1 : admit_row(strlen(line), kind);
     /* The rows dropped since the last written one, counted before the next written row (bulk: the
-       detail rows the event reserve kept out, which leave no marker of their own). */
-    if (admit > 0 && (dropped || dropped_bulk)) {
-        char count[96];
+       detail rows the event reserve kept out, which leave no marker of their own); a receipt carries it
+       uncharged like itself. */
+    char count[96] = "";
+    if (dropped || dropped_bulk)
         snprintf(count, sizeof count, "%.*slog_rate_limited dropped=%u bulk=%u\n", n, line, dropped, dropped_bulk);
-        /* charged with the row it precedes: never kept back, at most one per written row */
-        credit -= kind == ROW_RECEIPT ? 0 : (int64_t)strlen(count) * 1000;
+    int with = kind == ROW_RECEIPT && *count;
+    int admit = kind == ROW_RECEIPT ? 1 : admit_row(strlen(line), strlen(count), kind, &with);
+    if (admit > 0 && with) {
         append_log(count);
         dropped = dropped_bulk = 0;
+    }
+    static int64_t alone_at = INT64_MIN / 2;
+    int64_t now = wpp_now_ms();
+    if (!admit && kind != ROW_BULK && now - alone_at >= COUNT_ALONE_MS) {
+        snprintf(count, sizeof count, "%.*slog_rate_limited dropped=%u bulk=%u\n", n, line, dropped, dropped_bulk);
+        append_log(count);
+        dropped = dropped_bulk = 0;
+        alone_at = now;
     }
     if (admit < 0)
         snprintf(line + n, sizeof line - n, "log_rate_limited detail=volatile.snap\n");
     if (admit)
         append_log(line);
+    return admit > 0;
 }
 
-void note(const char *fmt, ...)
+/* 1 when the row was written (admitted), 0 when the budget refused it */
+int note(const char *fmt, ...)
 {
     va_list ap;
     va_start(ap, fmt);
-    vnote(ROW_EVENT, fmt, ap);
+    int written = vnote(ROW_EVENT, fmt, ap);
     va_end(ap);
+    return written;
+}
+
+/* The end of a session (main.c finish) or of the daemon (exit): the one short row that is always written,
+   uncharged, when the end's own row was refused or a count is pending (adv14b2 codex L4): the log never
+   lacks both the outcome and the loss counts. At most one per session end or exit, about 80 bytes. */
+void log_final(const char *end, int end_written)
+{
+    if (end_written && !dropped && !dropped_bulk)
+        return;
+    char row[160];
+    snprintf(row, sizeof row, "%lld log_rate_limited dropped=%u bulk=%u end=%.40s%s\n", (long long)wpp_now_ms(),
+             dropped, dropped_bulk, end, end_written ? "" : " end_row=dropped");
+    append_log(row);
+    dropped = dropped_bulk = 0;
 }
 
 /* A per-minute detail row: written only while the event reserve stays free. */
-void note_detail(const char *fmt, ...)
+int note_detail(const char *fmt, ...)
 {
     va_list ap;
     va_start(ap, fmt);
-    vnote(ROW_BULK, fmt, ap);
+    int written = vnote(ROW_BULK, fmt, ap);
     va_end(ap);
+    return written;
 }
 
 /* The one receipt row of an archive keep, the only record of what was
@@ -280,6 +325,57 @@ void note_receipt(const char *fmt, ...)
     va_start(ap, fmt);
     vnote(ROW_RECEIPT, fmt, ap);
     va_end(ap);
+}
+
+/* A mode file of the installer directory (stream-mode, video-window: absent means stock): its first line as
+   the shim and the preload read it, and with misses the number of its misses= line (0 when none); -1 when
+   absent or unusable (not a regular file of ours, group- or world-writable, an empty or long first line). */
+int mode_read(const char *path, char mode[8], unsigned *misses)
+{
+    char buf[128];
+    struct stat st;
+    int fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0)
+        return -1;
+    ssize_t n = !fstat(fd, &st) && S_ISREG(st.st_mode) && st.st_uid == geteuid() && !(st.st_mode & 022)
+                ? read(fd, buf, sizeof buf - 1) : -1;
+    close(fd);
+    if (n <= 0)
+        return -1;
+    buf[n] = 0;
+    size_t k = strcspn(buf, "\n");
+    if (k == 0 || k >= 8)
+        return -1;
+    memcpy(mode, buf, k);
+    mode[k] = 0;
+    if (misses) {
+        const char *m = strstr(buf + k, "\nmisses=");
+        char *end;
+        long long v = m ? strtoll(m + 8, &end, 10) : 0;
+        *misses = m && end != m + 8 && (!*end || *end == '\n' || *end == ' ') && v > 0 && v < 100 ? (unsigned)v : 0;
+    }
+    return 0;
+}
+/* Replaces a mode file (never creates the directory): "stock" with its why= line, another mode with a
+   misses= line when misses is not 0. 0, or -1 with the file unchanged. */
+int mode_write(const char *path, const char *mode, unsigned misses, const char *why)
+{
+    char tmp[256], text[96];
+    if (snprintf(tmp, sizeof tmp, "%s.new", path) >= (int)sizeof tmp)
+        return -1;
+    int n = !strcmp(mode, "stock") ? snprintf(text, sizeof text, "stock\nwhy=%s\n", why)
+          : misses ? snprintf(text, sizeof text, "%s\nmisses=%u\n", mode, misses) : snprintf(text, sizeof text, "%s\n", mode);
+    unlink(tmp);
+    int fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (fd < 0)
+        return -1;
+    int ok = write(fd, text, (size_t)n) == n && !fsync(fd);
+    close(fd);
+    if (!ok || rename(tmp, path)) {
+        unlink(tmp);
+        return -1;
+    }
+    return 0;
 }
 
 int atomic_file(const char *name, const char *data)

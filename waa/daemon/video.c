@@ -120,7 +120,9 @@ static int read_state(void)
         vd.last = errno == ENOENT ? 1 : -1;
         return -1;
     }
-    if (num("vidmon", 0) != 1 || num("sec", -1) < 0)
+    /* the record's identity and counters stand alone: a play without a frame publishes sec=-1 (no sampled
+       second yet) and is the black screen video_session_count must see (adv14b2 codex V1) */
+    if (num("vidmon", 0) != 1)
         return -1;
     for (unsigned i = 0; i < NKEYS; i++) /* another layout: no row from it */
         if (!value(video_keys[i]))
@@ -134,7 +136,7 @@ static void minute_row(int end)
 {
     long long now_s = wpp_now_ms() / 1000;
     unsigned fin[SECS], fout[SECS], kib[SECS], fmax[SECS];
-    if (read_state() || list("fin", fin) || list("fout", fout) || list("kib", kib) || list("fmax", fmax)) {
+    if (read_state() || num("sec", -1) < 0 || list("fin", fin) || list("fout", fout) || list("kib", kib) || list("fmax", fmax)) {
         note("video transport=%s state=none", vd.transport);
         vd.done = now_s - 1;
         return;
@@ -230,21 +232,26 @@ static void minute_row(int end)
     if (used || frames)
         at += snprintf(row + at, sizeof row - at, " frames=%u/%u burst_kib=%u@%lld fmax_kib=%u", frames, shown, burst,
                        burst_at * 1000, big);
-    /* the busiest 500 ms of a clock minute (minute/at/frames/kib/arrive_ms/receiver dequeue ms), in this row's seconds */
+    /* the busiest 500 ms of a clock minute (minute/at/frames/kib/arrive_ms[/receiver dequeue ms]: the last is
+       being removed from the preload, so both 5 and 6 fields are read), in this row's seconds */
     const char *b5 = value("burst");
     long long best[6] = {0};
     for (unsigned i = 0; b5 && i < 2; i++) {
-        long long f[6];
+        long long f[6] = {0};
         char *e = (char *)b5;
         for (unsigned j = 0; j < 6; j++) {
             errno = 0;
             f[j] = strtoll(b5, &e, 10);
-            if (errno || e == b5 || (j < 5 ? *e != '/' : *e && !strchr(", \n", *e)))
+            if (errno || e == b5 || (*e != '/' && (j < 4 || (*e && !strchr(", \n", *e)))))
                 b5 = NULL;
             if (!b5)
                 break;
             b5 = e + 1;
+            if (*e != '/')
+                break;
         }
+        if (b5 && *e == '/') /* more than 6: another layout */
+            b5 = NULL;
         if (b5 && f[2] > 0 && f[1] >= first * 1000 && f[1] < (limit + 1) * 1000 && f[3] > best[3])
             memcpy(best, f, sizeof best);
         if (b5 && *e != ',')
@@ -260,56 +267,79 @@ static void minute_row(int end)
     gap_rows(end);
 }
 
-/* MERGE POINT for the daemon's own per-second context of a gap (power save, Bluetooth activity, TCP
- * state, CPU, ...): a definition elsewhere in the daemon replaces this weak one. It gets the gap's time
- * (the monotonic ms of the frame that ended it) and returns at most about 150 bytes of `key=value` fields
- * (no leading space), or "" for none; the row keeps them after its own fields. */
-__attribute__((weak)) const char *video_gap_context(long long at_ms)
-{
-    (void)at_ms;
-    return "";
-}
-
 /* The preload's ten longest gaps of its record, each written once: at a minute those that ended more
  * than 3 s ago (their following second is complete and published), at most MINUTE_GAPS a minute and the
  * longest first, at the end the rest. Every entry of the final ten entered the list when it happened, so
- * the rows hold the session's ten longest (and some that were later pushed out of it). */
+ * the rows hold the session's ten longest (and some that were later pushed out of it). A candidate's
+ * context (resources.c, wireless only) is taken when it is first seen, while the ring still covers it, and
+ * kept until its row is admitted: a gap waits for a later minute, and a refused row is tried again
+ * (adv14b2 codex L1, L2). */
+enum { CAPS = 2 * WORST };
+static struct { long long at; char ctx[152]; } cap[CAPS];
+static unsigned ncap;
 static void gap_rows(int end)
 {
     long long pid = num("pid", -1), sid = num("sid", -1), limit = end ? LLONG_MAX : wpp_now_ms() - 3000;
     if (pid != vd.gap_pid || sid != vd.gap_sid) {
         vd.gap_pid = pid, vd.gap_sid = sid, vd.out_done = -1;
         vd.nwritten = 0;
+        ncap = 0;
     }
     long long out_max = vd.out_done;
-    /* at/gap/size/before_frames/before_kib/after_frames/after_kib/key/quiet/step, longest first */
+    /* at/gap/size/before_frames/before_kib/after_frames/after_kib/key/quiet[/step], longest first: the
+       preload's step (the receiver's clock) is being removed, so both 9 and 10 fields are read */
+    long long g[WORST][10];
+    unsigned ng = 0;
     const char *v = value("worst");
-    for (unsigned i = 0, rows = 0; v && *v != '-' && i < WORST && (end || rows < MINUTE_GAPS); i++) {
-        long long f[10];
+    while (v && *v != '-' && ng < WORST) {
         char *e = (char *)v;
         for (unsigned j = 0; j < 10; j++) {
             errno = 0;
-            f[j] = strtoll(v, &e, 10);
-            if (errno || e == v || (j < 9 ? *e != '/' : *e && !strchr(", \n", *e)))
+            g[ng][j] = strtoll(v, &e, 10);
+            if (errno || e == v || (*e != '/' && (j < 8 || (*e && !strchr(", \n", *e)))))
                 return;
             v = e + 1;
+            if (*e != '/')
+                break;
         }
-        unsigned seen = 0;
-        for (unsigned k = 0; k < vd.nwritten && k < 32 && !seen; k++)
-            seen = vd.written[k] == f[0];
-        if (!seen && f[0] <= limit) {
-            const char *more = video_gap_context(f[0]);
-            /* f[9], the preload's "step", is the receiver's own dequeue-time step (adv14 E01), not the phone's:
-               not written. Whether the phone sent nothing or the frames came late is read from the
-               context's per-second kbit/s and TCP fields instead. */
-            note("video_gap sid=%lld at=%lld ms=%lld size=%lld before=%lld/%lld after=%lld/%lld key=%lld "
-                 "quiet=%lld%s%s",
-                 sid, f[0], f[1], f[2], f[3], f[4], f[5], f[6], f[7], f[8], *more ? " " : "", more);
-            vd.written[vd.nwritten++ % 32] = f[0];
-            rows++;
-        }
+        if (*e == '/') /* more than 10: another layout */
+            return;
+        ng++;
         if (*e != ',')
             break;
+    }
+    int wireless = !strcmp(vd.transport, "wireless");
+    unsigned pending[WORST], np = 0;
+    for (unsigned i = 0; i < ng; i++) {
+        unsigned seen = 0, c = 0;
+        for (unsigned k = 0; k < vd.nwritten && k < 32 && !seen; k++)
+            seen = vd.written[k] == g[i][0];
+        if (seen || g[i][0] > limit)
+            continue;
+        pending[np++] = i;
+        while (c < ncap && cap[c].at != g[i][0])
+            c++;
+        if (c == ncap && ncap < CAPS) {
+            cap[ncap].at = g[i][0];
+            snprintf(cap[ncap++].ctx, sizeof cap[0].ctx, "%s", wireless ? video_gap_context(g[i][0]) : "");
+        }
+    }
+    for (unsigned p = 0, rows = 0; p < np && (end || rows < MINUTE_GAPS); p++, rows++) {
+        const long long *f = g[pending[p]];
+        unsigned c = 0;
+        while (c < ncap && cap[c].at != f[0])
+            c++;
+        const char *more = c < ncap ? cap[c].ctx : "";
+        /* f[9], the preload's "step", is the receiver's own dequeue-time step (adv14 E01), not the phone's:
+           not written. Whether the phone sent nothing or the frames came late is read from the
+           context's per-second kbit/s and TCP fields instead. */
+        if (!note("video_gap sid=%lld at=%lld ms=%lld size=%lld before=%lld/%lld after=%lld/%lld key=%lld "
+                  "quiet=%lld%s%s",
+                  sid, f[0], f[1], f[2], f[3], f[4], f[5], f[6], f[7], f[8], *more ? " " : "", more))
+            continue; /* refused: tried again with the same context */
+        vd.written[vd.nwritten++ % 32] = f[0];
+        if (c < ncap)
+            cap[c] = cap[--ncap];
     }
     char row[300];
     int at = 0;
@@ -394,9 +424,10 @@ void video_session_begin(void)
     read_state();
     vbase.set = !record_id(vbase.id);
 }
-/* The preload starts a record (sid+1) at the first play or frame after a deinit (the session's end), so a
- * record unchanged since the begin is an earlier session's (pid 0: no video event in this one), the same
- * record counts from the begin, and the next one (or a new process's first) counts whole. One read serves
+/* The preload starts a record (sid+1) at the first play or frame after a deinit (the session's end), so the
+ * same record counts from the begin and the next one (or a new process's first) counts whole. A record
+ * unchanged since the begin (an earlier session's, or none at both ends) is unknown, never "no frames": the
+ * preload's publisher may not have run (adv14b2 O5); a session without a play is not judged anyway. One read serves
  * both the end sample's rows and this count (the end sample runs first in main.c finish). */
 int video_session_count(struct video_count *c)
 {
@@ -409,11 +440,7 @@ int video_session_count(struct video_count *c)
     if (!set || record_id(id))
         return -1;
     const long long *b = vbase.id;
-    if (!memcmp(id, b, sizeof id)) {
-        c->pid = c->frames = c->starts = 0;
-        return 0;
-    }
-    if (!id[0]) /* present at the begin, gone now */
+    if (!memcmp(id, b, sizeof id) || !id[0]) /* unchanged, or present at the begin and gone now */
         return -1;
     int same = id[0] == b[0] && id[1] == b[1];
     if (!same && !(id[0] == b[0] ? id[1] == b[1] + 1 : id[1] == 1))

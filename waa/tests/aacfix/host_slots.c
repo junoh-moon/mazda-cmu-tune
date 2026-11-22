@@ -145,7 +145,11 @@ static void shared_block(void)
     CHECK(state("starts") == starts + 1 && state("pcm_media_pushes") == pushes + 3 && state("no_config") == raw,
           "the PCM player counted as AAC: starts %lld -> %lld (one AAC Start), pcm_media_pushes %lld -> %lld, "
           "no_config %lld -> %lld", starts, state("starts"), pushes, state("pcm_media_pushes"), raw, state("no_config"));
-    printf("ok two media players on one configuration block: the PCM player's buffers untouched and counted as PCM\n");
+    CHECK(state("armed") == 0 && state("slot_moved") == 0,
+          "the slot repair is armed on a library that is not the pinned one: armed=%lld slot_moved=%lld",
+          state("armed"), state("slot_moved"));
+    printf("ok two media players on one configuration block: the PCM player's buffers untouched and counted as PCM; "
+           "the slot repair stays unarmed on the stand-in library\n");
 }
 
 int main(int argc, char **argv)

@@ -27,6 +27,19 @@
  *   gst_bus_add_watch                   only for libaap_adplayer.so's own call for an AAC player: its
  *                                       bus callback is chained behind a counter of its pipeline's
  *                                       ERROR messages and PLAYING transitions.
+ * Slot repair (README.md "Slot repair"): the stock library keeps ONE activation slot per stream id
+ * (media 0xa03: .bss 0xe774, the player at +8, its mutex at +0x0c, a "valid" byte at +0x24).
+ * gst_media_audio_player_start (0x39f4, from init) writes each new player into it, and AudioActive
+ * (0x49a8, the audio manager's activation) moves the SLOT's player to PLAYING. In an aac-mode start
+ * aap_service builds two media players (PCM, then AAC), so the AAC player owns the slot while the phone's
+ * play and data may go to the PCM player: silence (the owner's car, 2026-11-23). At the play of a media
+ * player P the hook puts P in the slot, under the slot's own mutex (AudioActive holds it for its whole
+ * activation), when the slot is valid and holds the other media player. When that other player had already
+ * been activated (its +0x69 byte, set by AudioActive and cleared by stop: the activation came before the
+ * play), the hook then calls AudioActive(0xa03, 1) itself after the play, as the audio manager did for the
+ * wrong player: with one player the stock library activates even a player not played yet (gate case L).
+ * Armed only when the mapped library is the pinned build (resolve: symbol offsets, the four PC-relative
+ * references to the slot); unarmed, play passes through untouched.
  * Arrival evidence, AAC players and the PCM media player (stream 0xa03) alike, read-only: the payload
  * bytes, and per player the CLOCK_MONOTONIC time between consecutive media pushes (the configuration is
  * not one), summed (audio_ms) and counted over 200 ms and over 1 s, with the longest and the stamp of the
@@ -73,12 +86,16 @@
 #define SLOTS 8
 #define GAP_SHORT 200 /* ms: over the stock sink's own ring (alsasink's default 200 ms; the player sets none) */
 #define GAP_LONG 1000 /* ms: a cut unless the phone had sent more than a second ahead (README) */
+#define MEDIA 0xa03u     /* the media stream id (the player's configuration word 4) */
+#define SLOT 0xe774u     /* the stock library's activation record of stream 0xa03 (resolve) */
+#define ACTIVATED 0x69   /* a player's byte set by AudioActive, cleared by gst_media_audio_player_stop */
 
 static pthread_mutex_t g_mx = PTHREAD_MUTEX_INITIALIZER;
 static struct {
     unsigned aac_players, pcm_media_players, pcm_media_pushes, starts, configs, bad_config, no_config, wrapped, adts,
         oversize, push_fail, errors, playing, gap_short, gap_long,
-        push_wait, wait_run; /* the stock push's -2 on AAC players; those since its last accepted push */
+        push_wait, wait_run, /* the stock push's -2 on AAC players; those since its last accepted push */
+        pcm_starts, slot_moved, reactivated; /* plays of the PCM media player; slot repairs; activations by us */
     long long start_ms, playing_ms; /* the latest AAC start and the first PLAYING after it */
     long long unit_ms; /* the first audio buffer (not the configuration) after the latest AAC start, 0 none */
     unsigned long long aac_bytes, pcm_bytes, audio_ms; /* wrapped AAC units / PCM media payload; time between pushes */
@@ -108,6 +125,9 @@ static push_fn n_push;
 static play_fn n_play;
 static add_watch_fn n_watch;
 static parse_state_fn n_parse;
+typedef void (*active_fn)(uint32_t stream, int active);
+static active_fn n_active;
+static struct { void **player; pthread_mutex_t *mx; volatile uint8_t *valid; } g_slot; /* armed: player set */
 
 static long long mono_ms(void)
 {
@@ -131,6 +151,33 @@ static void *next_sym(const char *lib, const char *name)
     }
     return p;
 }
+static uint32_t word_at(const uint8_t *base, uint32_t off) { uint32_t v; memcpy(&v, base + off, 4); return v; }
+/* "add rX, pc, rY" at add with its literal at lit: the address it computes (from the base) */
+static uint32_t pcrel(const uint8_t *base, uint32_t add, uint32_t lit) { return add + 8 + word_at(base, lit); }
+/* The slot repair is armed only on the pinned libaap_adplayer.so (NA 74.00.324A, sha256 9890b470...), mapped:
+ * AudioActive at +0x49a8 and gst_media_audio_player_play at +0x3c7c, and the four references to the 0xa03 slot
+ * decode to +0xe774 with their own instructions: gst_media_audio_player_start's store of the player
+ * (0x3bd8 add r6,pc,r6 / 0x3be0 str r5,[r6,#8]), AudioActive's read (0x4a78 add r4,pc,r4 / 0x4a8c ldrne
+ * r4,[r4,#8]), and gst_media_audio_player_deinit's two clears (0x48fc add r5,pc,r5; 0x48b0 add r3,pc,r3). */
+static void arm_slot(void)
+{
+    void *h = dlopen(PLAYER_LIB, RTLD_NOW | RTLD_NOLOAD);
+    void *aa = h ? dlsym(h, "AudioActive") : 0, *pl = h ? dlsym(h, "gst_media_audio_player_play") : 0;
+    if (h) dlclose(h); /* the library stays: aap_service links it */
+    Dl_info i;
+    const uint8_t *b = aa && pl && dladdr(aa, &i) ? (const uint8_t *)i.dli_fbase : 0;
+    if (!b || (const uint8_t *)aa - b != 0x49a8 || (const uint8_t *)pl - b != 0x3c7c) return;
+    if (word_at(b, 0x3bd8) != 0xe08f6006 || word_at(b, 0x3be0) != 0xe5865008 || pcrel(b, 0x3bd8, 0x3c74) != SLOT ||
+        word_at(b, 0x4a78) != 0xe08f4004 || word_at(b, 0x4a8c) != 0x15944008 || pcrel(b, 0x4a78, 0x4ca4) != SLOT ||
+        word_at(b, 0x48fc) != 0xe08f5005 || pcrel(b, 0x48fc, 0x499c) != SLOT ||
+        word_at(b, 0x48b0) != 0xe08f3003 || pcrel(b, 0x48b0, 0x498c) != SLOT)
+        return;
+    uint8_t *s = (uint8_t *)b + SLOT;
+    n_active = (active_fn)aa; /* the library's own definition, not a hook in front of it */
+    g_slot.mx = (pthread_mutex_t *)(s + 0x0c);
+    g_slot.valid = s + 0x24;
+    g_slot.player = (void **)(s + 0x08);
+}
 __attribute__((constructor)) static void resolve(void)
 {
     int e = errno;
@@ -138,6 +185,7 @@ __attribute__((constructor)) static void resolve(void)
     n_play = (play_fn)next_sym(PLAYER_LIB, "gst_media_audio_player_play");
     n_watch = (add_watch_fn)next_sym(GST_LIB, "gst_bus_add_watch");
     n_parse = (parse_state_fn)next_sym(GST_LIB, "gst_message_parse_state_changed");
+    arm_slot();
     errno = e;
 }
 
@@ -149,16 +197,18 @@ static void publish_locked(void)
     g_published = mono_ms();
     if (mkdir(DIR, 0700) && errno != EEXIST) return;
     if (lstat(DIR, &st) || !S_ISDIR(st.st_mode) || st.st_uid != geteuid() || (st.st_mode & 077)) return;
-    char b[640];
+    char b[720];
     int n = snprintf(b, sizeof b,
         "aacfix=1 pid=%d resolved=%d aac_players=%u pcm_media_players=%u starts=%u configs=%u bad_config=%u "
         "no_config=%u wrapped=%u adts=%u oversize=%u push_fail=%u errors=%u playing=%u start_ms=%lld "
         "playing_ms=%lld pcm_media_pushes=%u aac_bytes=%llu pcm_bytes=%llu audio_ms=%llu gap200=%u gap1000=%u "
-        "gap_max=%lld gap_at=%lld unit_ms=%lld push_wait=%u wait_run=%u\n",
+        "gap_max=%lld gap_at=%lld unit_ms=%lld push_wait=%u wait_run=%u armed=%d pcm_starts=%u slot_moved=%u "
+        "reactivated=%u\n",
         (int)getpid(), n_push && n_play && n_watch && n_parse, C.aac_players, C.pcm_media_players, C.starts,
         C.configs, C.bad_config, C.no_config, C.wrapped, C.adts, C.oversize, C.push_fail, C.errors, C.playing,
         C.start_ms, C.playing_ms, C.pcm_media_pushes, C.aac_bytes, C.pcm_bytes, C.audio_ms, C.gap_short, C.gap_long,
-        C.gap_max, C.gap_at, C.unit_ms, C.push_wait, C.wait_run);
+        C.gap_max, C.gap_at, C.unit_ms, C.push_wait, C.wait_run, g_slot.player != 0, C.pcm_starts, C.slot_moved,
+        C.reactivated);
     int fd = open(DIR "/state.tmp", O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0600);
     if (fd < 0) return;
     int ok = write(fd, b, (size_t)n) == n;
@@ -241,13 +291,34 @@ static int kind_now(const void *p)
     return !c ? KIND_NONE : c[3] == 1 || c[3] == 2 ? KIND_AAC : c[3] == 3 && c[4] == 0xa03 ? KIND_PCM_MEDIA : KIND_NONE;
 }
 
+/* The slot repair for a media player p about to be played: 1 when the slot moved to p and the player it held had
+ * been activated already (the caller then activates p after its play). Never holds g_mx. */
+static int slot_take(void *p)
+{
+    const uint32_t *c = player_cfg(p);
+    if (!g_slot.player || !c || c[4] != MEDIA) return 0;
+    pthread_mutex_lock(g_slot.mx);
+    void *was = *g_slot.player;
+    /* valid first: the stock deinit clears it (under this mutex) before it frees its player */
+    int move = *g_slot.valid && was && was != p;
+    const uint32_t *wc = move ? player_cfg(was) : 0;
+    move = wc && wc[4] == MEDIA;
+    int active = move && ((const volatile uint8_t *)was)[ACTIVATED];
+    if (move) *g_slot.player = p;
+    pthread_mutex_unlock(g_slot.mx);
+    if (move) count(&C.slot_moved);
+    return active;
+}
+
 EXPORT int gst_media_audio_player_play(void *p, int hi, int a, int b)
 {
     if (!n_play) return -2;
     int e = errno;
+    int activate = slot_take(p);
     pthread_mutex_lock(&g_mx);
     int k = find_locked(p);
     if (k >= 0) g_p[k].last = 0; /* a media player's arrivals are measured from its next push */
+    if (k >= 0 && g_p[k].kind == KIND_PCM_MEDIA) count_locked(&C.pcm_starts, 0);
     if (k >= 0 && g_p[k].kind == KIND_AAC) { /* the phone started an AAC stream: its first buffer may be a configuration */
         g_p[k].state = 0;
         C.starts++;
@@ -257,7 +328,14 @@ EXPORT int gst_media_audio_player_play(void *p, int hi, int a, int b)
     }
     pthread_mutex_unlock(&g_mx);
     errno = e;
-    return n_play(p, hi, a, b);
+    int r = n_play(p, hi, a, b);
+    if (activate && !r) { /* the audio manager activated the other player before this play: do it for p */
+        e = errno;
+        n_active(MEDIA, 1);
+        count(&C.reactivated);
+        errno = e;
+    }
+    return r;
 }
 
 EXPORT int gst_media_audio_player_push_buffer(void *p, int hi, const uint8_t *data, size_t size, uint32_t ts_lo,

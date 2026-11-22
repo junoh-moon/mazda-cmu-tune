@@ -19,8 +19,19 @@ Cases (the decoded audio goes to the ALSA stand-in, a raw file; a tone near 1 kH
   Q  PCM with a known arrival gap (about 1.1 s), adapter -> measured on the PCM media player
   M  aac-mode start as the stock receiver builds it: a PCM and an AAC media player on ONE configuration block
      (its codec word ends as AAC), 8192-byte PCM frames pushed to the PCM player (the owner's Galaxy S25,
-     2026-11-23): with and without the adapter the same output, nothing taken or wrapped, counted as PCM media
-     (in this case the stock library activates the AAC player, so the PCM output is silence either way)
+     2026-11-23). Without the adapter: silence, the car's own rows (the stock library's one activation slot per
+     stream holds the AAC player, started last: "AudioActive. IsPlayed=0", "Active request denay"). With the
+     adapter: the tone (its slot repair puts the played player in the slot before the activation), nothing taken
+     or wrapped, counted as PCM media, armed=1 slot_moved=1
+  M2 the same block, PCM built first, the phone's AAC (ADTS frames) to the AAC player: the tone with and without
+     the adapter, slot_moved=0 (the AAC player already holds the slot)
+  M3 the block with the AAC player built first, ADTS frames to it: silence without the adapter (the mirror of M),
+     the tone with it, slot_moved=1
+  M4 AAC built first, PCM to the PCM player (built last): the tone with and without the adapter, slot_moved=0
+  L  one PCM media player, the audio manager's AudioActive BEFORE the play request: the stock library recovers
+     (it moves the slot's player to PLAYING even when it was not played yet), the tone without the adapter
+  M5 as M, AudioActive before play: silence without the adapter; with it the tone, as in L: the repair moves the
+     slot and, because the other player was already activated, activates the played one (reactivated=1)
   S  host_slots.c: the adapter built for the host in front of standin.c, a player object at a fixed address
      (a replacement player at the same address, which the qemu allocator does not reproduce)
 Arrival gaps are checked against the driver's own clock, not against the planned sleeps: the driver records
@@ -314,26 +325,53 @@ def main():
         need(short > 48000 * 4 and plain[:short] == fixed[:short] and abs(len(plain) - len(fixed)) < 19200
              and st1.get("wrapped", "0") == "0" and st1.get("aac_players", "0") == "0"
              and st1.get("pcm_media_players", "1") == "1" and int(st1.get("pcm_media_pushes", 0)) > 0
-             and st1.get("pcm_bytes") == str(p_bytes) and st1.get("aac_bytes") == "0",
+             and st1.get("pcm_bytes") == str(p_bytes) and st1.get("aac_bytes") == "0"
+             and st1.get("armed") == "1" and st1.get("slot_moved") == "0" and st1.get("pcm_starts") == "1",
              f"P PCM: every byte played with and without aacfix is the same ({len(plain)} and {len(fixed)} bytes, "
              f"first difference at {next((k for k, (x, y) in enumerate(zip(plain, fixed)) if x != y), -1)}), "
-             f"nothing counted but the PCM media player, its pushes and their {p_bytes} bytes: {st1}")
+             f"nothing counted but the PCM media player, its pushes and their {p_bytes} bytes; the slot repair armed "
+             f"and idle (one media player): {st1}")
         # M: the phone's PCM media in an aac-mode start (two media players on one configuration block)
         pcm8 = [pcm[i:i + 8192] for i in range(0, len(pcm), 8192)]
         f_pcm8 = records(work / "pcm8.frames", pcm8)
-        plain, _, _ = run_case(args, work, report, "M_shared_stock", f_pcm8, 3, False, ("0xa03", "shared"))
+        plain, _, log0 = run_case(args, work, report, "M_shared_stock", f_pcm8, 3, False, ("0xa03", "shared"))
         fixed, st, _ = run_case(args, work, report, "M_shared_aacfix", f_pcm8, 3, True, ("0xa03", "shared"))
         segs = pushes(work)
         n = int(st.get("pcm_media_pushes", 0))
-        short = min(len(plain), len(fixed))
-        need(plain[:short] == fixed[:short] and abs(len(plain) - len(fixed)) < 19200 and n > 0
+        sec0, _ = tone(plain)
+        sec, hz = tone(fixed)
+        need(sec0 < 0.5 and "AudioActive. IsPlayed=0" in log0 and "Active request denay" in log0,
+             f"M without the adapter: silence ({sec0:.2f} s) and the car's rows (IsPlayed=0, Active request denay)")
+        need(sec > 1.5 and 380 < hz < 520 and n > 0
              and st.get("pcm_bytes") == str(sent(segs, [False], n)) and st.get("aac_players") == "1"
              and st.get("pcm_media_players") == "1" and st.get("starts") == "0" and st.get("wrapped") == "0"
              and st.get("configs") == "0" and st.get("no_config") == "0" and st.get("bad_config") == "0"
-             and st.get("adts") == "0",
-             f"M PCM media in an aac-mode start (two players, one block): the same output with and without the "
-             f"adapter ({len(plain)} and {len(fixed)} bytes, {tone(fixed)[0]:.2f} s non-zero), nothing taken or "
-             f"wrapped, counted as PCM media: {st}")
+             and st.get("adts") == "0" and st.get("armed") == "1" and st.get("slot_moved") == "1"
+             and st.get("pcm_starts") == "1" and st.get("reactivated") == "0",
+             f"M PCM media in an aac-mode start (two players, one block) with the adapter: the tone ({sec:.2f} s at "
+             f"{hz:.0f} Hz), nothing taken or wrapped, counted as PCM media, the slot moved once: {st}")
+
+        def pair(label, frames, codec, extra, stock_sound, moved, react="0", lo=900, hi=1150):
+            plain, _, _ = run_case(args, work, report, f"{label}_stock", frames, codec, False, extra)
+            fixed, st, _ = run_case(args, work, report, f"{label}_aacfix", frames, codec, True, extra)
+            s0, h0 = tone(plain)
+            s1, h1 = tone(fixed)
+            heard0 = s0 > 1.5 and lo < h0 < hi
+            need(heard0 == stock_sound and (stock_sound or s0 < 0.5),
+                 f"{label} without the adapter: {'the tone' if stock_sound else 'silence'} ({s0:.2f} s at {h0:.0f} Hz)")
+            need(s1 > 1.5 and lo < h1 < hi and st.get("armed") == "1" and st.get("slot_moved") == moved
+                 and st.get("reactivated") == react,
+                 f"{label} with the adapter: the tone ({s1:.2f} s at {h1:.0f} Hz), slot_moved={moved} "
+                 f"reactivated={react}: {st}")
+
+        pair("M2", f_adts, 1, ("0xa03", "shared-before"), True, "0")
+        pair("M3", f_adts, 1, ("0xa03", "shared"), False, "1")
+        pair("M4", f_pcm, 3, ("0xa03", "shared-before"), True, "0", lo=380, hi=520)
+        out, _, _ = run_case(args, work, report, "L_late_stock", f_pcm, 3, False, ("0xa03", "alone", "late"))
+        sec, hz = tone(out)
+        need(sec > 1.5 and 380 < hz < 520, f"L one player, AudioActive before play, no adapter: the stock library "
+             f"recovers, the tone ({sec:.2f} s at {hz:.0f} Hz)")
+        pair("M5", f_pcm, 3, ("0xa03", "shared", "late"), False, "1", react="1", lo=380, hi=520)
         # G: two known arrival gaps in one AAC stream. The pauses are 700 ms (a gap over 200 ms only) and
         # 1300 ms (over both classes); the checks use the driver's own clock (gap_check).
         f_gap = work / "gap.frames"
@@ -381,7 +419,7 @@ def main():
         if fails:
             print(f"FAIL aacfix gate: {len(fails)} case(s)", flush=True)
             return 1
-        print("PASS aacfix gate: S A B B2 B3 B4 C D E F P M G H Q", flush=True)
+        print("PASS aacfix gate: S A B B2 B3 B4 C D E F P M M2 M3 M4 L M5 G H Q", flush=True)
         return 0
 
 

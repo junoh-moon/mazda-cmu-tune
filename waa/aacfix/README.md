@@ -24,9 +24,30 @@ next definitions are resolved in the constructor. A configuration belongs to one
 across that object's Stop/Start and dropped when the stock player registers a new AAC player's bus watch (its
 construction), so a new player at a freed player's address does not inherit it.
 
+Slot repair: the stock `libaap_adplayer.so` keeps ONE activation slot per stream id (media 0xa03: .bss 0xe774; the
+player at +8, its mutex at +0x0c, a "valid" byte at +0x24). `gst_media_audio_player_start` (0x39f4, run by init)
+writes every new player into it; `AudioActive` (0x49a8, the audio manager's activation, reached through the library's
+own PLT) locks the mutex and moves the slot's player to PLAYING; `gst_media_audio_player_play` (0x3c7c) only flags
+the player it is given; each 0xa03 `deinit` clears valid and the player. In an aac-mode start aap_service builds the
+PCM and then the AAC media player, so the AAC player owns the slot. The owner's phone played the PCM sink: its play
+and data went to the PCM player, the activation to the AAC player, and the music was silent (2026-11-23,
+`cmu-20261123-f7c4`; gate case M reproduces the car's rows `AudioActive. IsPlayed=0` and `Active request denay`).
+At the play of a media player P (aap_service's call through the library's PLT, before the audio manager's
+activation) the adapter puts P in the slot, under the slot's mutex, when the slot is valid and holds the other media
+player (`slot_moved`). When that player had already been activated (its byte +0x69, set by AudioActive and cleared
+by stop: the activation came before the play), the adapter calls the library's `AudioActive(0xa03, 1)` after P's
+play (`reactivated`): with ONE player the stock library activates even a player that was not played yet (gate
+case L), so the repaired pair recovers the same way (M5). With one media player (a stock-advert start) the slot
+already holds P and nothing changes. Armed (`armed=1`) only when the mapped library is the pinned build: its
+`AudioActive` at +0x49a8, `gst_media_audio_player_play` at +0x3c7c, and the four PC-relative references to the slot
+(start's store, AudioActive's read, deinit's two clears) decode to +0xe774 with their own instruction words;
+otherwise play passes through untouched (`armed=0`). Gate cases M M2 M3 M4 M5 (both creation orders, data to either
+player, activation before play), L (the stock single-player behaviour), P (one player: armed and idle).
+
 Counters: `/tmp/waa-aac/state` (one line: `starts configs bad_config no_config wrapped adts oversize push_fail
 errors playing start_ms playing_ms aac_players pcm_media_players pcm_media_pushes aac_bytes pcm_bytes audio_ms
-gap200 gap1000 gap_max gap_at unit_ms push_wait wait_run`), read by the daemon per session
+gap200 gap1000 gap_max gap_at unit_ms push_wait wait_run armed pcm_starts slot_moved reactivated`; `pcm_starts`:
+plays of the PCM media player), read by the daemon per session
 (`waa/daemon/stream.c`): an error, a failed or oversize push, a missing/invalid configuration, or no PLAYING within
 5 s of the first audio after the phone's latest AAC Start (`unit_ms`, wrapped or ADTS, cleared at each Start) sets `stream-mode` to `stock` for the next start (`why=aac-<what>`);
 only a new INSTALL or TURN OFF then TURN ON sets `aac` again.
@@ -56,7 +77,8 @@ The timestamp aap_service passes with each push is not the phone's: `AudioDataWo
 phone's timestamp with its own `gettimeofday` just before the push, so phone-side lateness cannot be measured
 here and is not recorded.
 
-Gate: `waa/tests/aacfix/run.sh` (stock player under qemu-user; cases A B B2 B3 B4 C D E F P G H Q in `gate.py`, and
+Gate: `waa/tests/aacfix/run.sh` (stock player under qemu-user; cases A B B2 B3 B4 C D E F P M M2 M3 M4 L M5 G H Q in
+`gate.py`, and
 S: the adapter built for the host in front of `standin.c` with a player at a fixed address, for a replacement
 player at a freed player's address, which the qemu allocator does not reproduce;
 G, H and Q check the gap fields against the driver's own clock around each push, the byte totals exactly).

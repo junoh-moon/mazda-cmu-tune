@@ -164,6 +164,11 @@ static void minute_row(int end)
         note("video transport=%s state=edges", vd.transport);
         return;
     }
+    if (!unread && num("sec", -1) < 0 && num("starts", 0) > 0) { /* played, no frame yet: a black screen (F5) */
+        note("video transport=%s state=play-only starts=%lld", vd.transport, num("starts", 0));
+        vd.done = now_s - 1;
+        return;
+    }
     if (unread || num("sec", -1) < 0 || list("fin", fin) || list("fout", fout) || list("kib", kib) || list("fmax", fmax)) {
         note("video transport=%s state=none", vd.transport);
         vd.done = now_s - 1;

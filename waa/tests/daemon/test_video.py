@@ -285,6 +285,15 @@ class VideoRows(unittest.TestCase):
         # the seconds skipped at the minute are rated from the ended record (100..160: 160 had no frame)
         self.assertTrue(rows[1][1].startswith("video transport=wireless n=61 idle=0 lost=0 in=0/30/30/30 "), rows)
 
+    def test_minute_row_of_a_play_only_record(self):
+        """adv14c Fable F5: a record played without a frame yet (sec=-1) is the black screen; the minute row says
+        so at once (state=play-only with its plays), not state=none until the session's end."""
+        rows = self.run_script(["t 100000", "s wireless active", f"w {play_only(sid=2, starts=2)}", "t 161500",
+                                "s wireless minute", f"w {play_only(sid=2, starts=0)}", "t 221500",
+                                "s wireless minute"])
+        self.assertEqual(rows, [["161500", "video transport=wireless state=play-only starts=2"],
+                                ["221500", "video transport=wireless state=none"]])
+
 
 if __name__ == "__main__":
     FIXTURE = sys.argv.pop(1)

@@ -8,7 +8,8 @@
  *   player <frames> <device> <codec> [<stream>]
  *     frames: repeated [u32le size][bytes] records, pushed in order, 21.333 ms apart (1024 samples
  *     at 48 kHz); a record of size 0xffffffff (no bytes) is a media Stop followed by a Start, as a
- *     pause and resume on the phone gives; codec: the player config's codec word (1 AAC, 3 PCM);
+ *     pause and resume on the phone gives; 0xfffffffe is the same without the audio manager's
+ *     AudioActive, which then comes with a 0xfffffffd record (data can arrive before it); codec: the player config's codec word (1 AAC, 3 PCM);
  *     stream default 0xa03.
  * Prints "TEST ..." lines; the decoded audio goes to the ALSA stand-in (asound.conf). */
 #include <stdint.h>
@@ -51,7 +52,8 @@ int main(int argc, char **argv)
     uint32_t size, n = 0, fails = 0;
     static uint8_t buf[65536];
     while (fread(&size, 4, 1, f) == 1) {
-        if (size == 0xffffffffu) { /* Stop, then Start again on the same player */
+        if (size == 0xfffffffdu) { AudioActive(stream, 1); continue; }
+        if (size == 0xffffffffu || size == 0xfffffffeu) { /* Stop, then Start again on the same player */
             usleep(300000);
             rc = gst_media_audio_player_stop(out[0], (int)(intptr_t)out[1]);
             printf("TEST restart stop rc=%d\n", rc);
@@ -59,7 +61,7 @@ int main(int argc, char **argv)
             rc = gst_media_audio_player_play(out[0], (int)(intptr_t)out[1]);
             printf("TEST restart play rc=%d\n", rc);
             usleep(100000);
-            AudioActive(stream, 1);
+            if (size == 0xffffffffu) AudioActive(stream, 1);
             n = 0;
             continue;
         }

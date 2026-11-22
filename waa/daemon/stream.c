@@ -7,12 +7,13 @@
  * (absent = stock: TURN OFF, REMOVE). The table (stream_decide):
  *   - AAC seen broken in an aac start (the adapter counted an error on the AAC player's bus, a failed
  *     or oversize push, a missing or invalid codec configuration, or no PLAYING within 5 s of the
- *     phone starting an AAC stream) -> stock, why=aac-<what>. Lifted only by a new INSTALL or by
- *     TURN OFF then TURN ON (the installer writes aac again).
+ *     phone starting an AAC stream that carried audio) -> stock, why=aac-<what>. Lifted only by a new
+ *     INSTALL (the installer writes aac again); TURN OFF and TURN ON keep the file.
  *   - A derived start whose session was accepted (TCP) but never reached CONNECTED counts a miss; two
  *     misses in a row without a CONNECTED derived session in between -> stock, why=derived-no-connect.
  *     A CONNECTED derived session clears the count.
- *   - The phone never opened the AAC sink: media=pcm, the mode stays.
+ *   - The phone sent its media as PCM in an aac start (the PCM media sink the receiver keeps cannot play
+ *     there: the stock player activates the AAC player only) -> stock, why=phone-pcm.
  * Row: stream mode=<aac|stock|-> xml=<derived|stock|-> media=<aac|pcm|none> aac_frames=<n> aac_err=<n>
  *      aac_starts=<n> playing=<0|1> next=<aac|stock|-> why=<reason|-> misses=<n> */
 #define _GNU_SOURCE
@@ -27,7 +28,7 @@
 #include <unistd.h>
 
 static const char *const keys[] = {"pid", "starts", "wrapped", "errors", "push_fail", "oversize", "no_config",
-                                   "bad_config", "pcm_media_players"};
+                                   "bad_config", "pcm_media_players", "pcm_media_pushes"};
 enum { NKEYS = sizeof keys / sizeof *keys };
 static long long base[NKEYS];   /* the adapter's counters at the end of the previous session */
 static long long base_start; /* start_ms already judged */
@@ -67,7 +68,11 @@ void stream_decide(const struct stream_in *in, struct stream_out *out)
     const char *bad = in->errors ? "aac-error" : in->push_fail ? "aac-push-fail" : in->oversize ? "aac-oversize"
                     : in->bad_config ? "aac-bad-config" : in->no_config ? "aac-no-config"
                     /* PLAYING is owed only once audio arrived: a Start alone (a paused phone) plays nothing */
-                    : in->starts && in->wrapped && !in->playing && in->now_ms - in->start_ms >= 5000 ? "aac-not-playing" : 0;
+                    : in->starts && in->wrapped && !in->playing && in->now_ms - in->start_ms >= 5000 ? "aac-not-playing"
+                    /* the receiver keeps a PCM media sink beside the AAC one, but the stock player has one slot per
+                     * stream id and the audio manager's activation reaches the AAC player only: media the phone
+                     * sends as PCM in an aac start is never played */
+                    : in->pcm_media_pushes && !in->starts && !in->wrapped ? "phone-pcm" : 0;
     if (in->accepted && !in->connected) out->misses++;
     if (in->connected) out->misses = 0;
     if (bad) out->why = bad;
@@ -152,7 +157,7 @@ void stream_session_end(int accepted, int connected)
     counters(v, &in.start_ms, &in.playing_ms);
     if (v[0] != base[0]) memset(base, 0, sizeof base); /* aap_service restarted: its counts restarted */
     long long *d[] = {0, &in.starts, &in.wrapped, &in.errors, &in.push_fail, &in.oversize, &in.no_config,
-                      &in.bad_config, &in.pcm_media_players};
+                      &in.bad_config, &in.pcm_media_players, &in.pcm_media_pushes};
     for (unsigned i = 1; i < NKEYS; i++) *d[i] = v[i] - base[i] > 0 ? v[i] - base[i] : 0;
     if (in.start_ms <= base_start) in.start_ms = 0, in.starts = 0; /* that start was judged already */
     in.playing = in.start_ms && in.playing_ms >= in.start_ms; /* PLAYING after this AAC start */

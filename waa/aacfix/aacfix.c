@@ -63,8 +63,8 @@
 
 static pthread_mutex_t g_mx = PTHREAD_MUTEX_INITIALIZER;
 static struct {
-    unsigned aac_players, pcm_media_players, starts, configs, bad_config, no_config, wrapped, adts, oversize,
-        push_fail, errors, playing;
+    unsigned aac_players, pcm_media_players, pcm_media_pushes, starts, configs, bad_config, no_config, wrapped, adts,
+        oversize, push_fail, errors, playing;
     long long start_ms, playing_ms; /* the latest AAC start and the first PLAYING after it */
 } C;
 /* per AAC player (g_mx): state 0 = the next buffer is the first after a Start (it may be a
@@ -132,10 +132,10 @@ static void publish_locked(void)
     int n = snprintf(b, sizeof b,
         "aacfix=1 pid=%d resolved=%d aac_players=%u pcm_media_players=%u starts=%u configs=%u bad_config=%u "
         "no_config=%u wrapped=%u adts=%u oversize=%u push_fail=%u errors=%u playing=%u start_ms=%lld "
-        "playing_ms=%lld\n",
+        "playing_ms=%lld pcm_media_pushes=%u\n",
         (int)getpid(), n_push && n_play && n_watch && n_parse, C.aac_players, C.pcm_media_players, C.starts,
         C.configs, C.bad_config, C.no_config, C.wrapped, C.adts, C.oversize, C.push_fail, C.errors, C.playing,
-        C.start_ms, C.playing_ms);
+        C.start_ms, C.playing_ms, C.pcm_media_pushes);
     int fd = open(DIR "/state.tmp", O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0600);
     if (fd < 0) return;
     int ok = write(fd, b, (size_t)n) == n;
@@ -189,7 +189,11 @@ EXPORT int gst_media_audio_player_push_buffer(void *p, int hi, const uint8_t *da
                                               uint32_t ts_hi)
 {
     if (!n_push) return -2;
-    if (!is_aac(p) || !data || !size) return n_push(p, hi, data, size, ts_lo, ts_hi);
+    if (!is_aac(p) || !data || !size) {
+        const uint32_t *c = player_cfg(p); /* media sent as PCM: the daemon judges it in an aac start */
+        if (c && c[3] == 3 && c[4] == 0xa03 && data && size) count(&C.pcm_media_pushes);
+        return n_push(p, hi, data, size, ts_lo, ts_hi);
+    }
     pthread_mutex_lock(&g_mx);
     int k = slot_locked(p), first = g_p[k].state == 0;
     if (first) g_p[k].state = 1; /* only the first buffer after the start can be the configuration */
@@ -224,7 +228,9 @@ EXPORT int gst_media_audio_player_push_buffer(void *p, int hi, const uint8_t *da
     memcpy(buf + 7, data, size);
     int r = n_push(p, hi, buf, total, ts_lo, ts_hi); /* copied by the stock push before it returns */
     count(&C.wrapped);
-    if (r) count(&C.push_fail);
+    /* -2 is the stock push keeping the buffer for later (its bufferingGstBuf list): ordinary between a
+     * Start and the audio manager's activation, as after every pause */
+    if (r && r != -2) count(&C.push_fail);
     return r;
 }
 

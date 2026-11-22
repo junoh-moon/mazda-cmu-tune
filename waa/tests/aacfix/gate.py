@@ -162,6 +162,18 @@ def main():
              and st.get("no_config") == "0" and int(st.get("wrapped", 0)) > 70,
              f"B2 Stop/Start without a new configuration: the units after it are wrapped with the kept one "
              f"(70 before it), none passes raw: {st}")
+        # After a Stop the stock push answers -2 until the audio manager has activated the player again: it
+        # keeps the buffer for later (its bufferingGstBuf list). That is the stock player's ordinary bridge,
+        # not a failed push.
+        f_late = work / "late.frames"
+        f_late.write_bytes(records(work / "late1.frames", [asc] + raw[:70]).read_bytes() + struct.pack("<I", 0xFFFFFFFE)
+                           + records(work / "late2.frames", raw[70:80]).read_bytes() + struct.pack("<I", 0xFFFFFFFD)
+                           + records(work / "late3.frames", raw[80:]).read_bytes())
+        out, st, _ = run_case(args, work, report, "B3_late_active_aacfix", f_late, 1, True)
+        need(st.get("starts") == "2" and st.get("push_fail") == "0" and st.get("no_config") == "0"
+             and int(st.get("wrapped", 0)) > 70,
+             f"B3 data before the audio manager's activation after a Stop/Start: kept for later by the stock "
+             f"push, not counted as a failed push: {st}")
         out, st, _ = run_case(args, work, report, "C_adts_stock", f_adts, 1, False)
         sec, hz = tone(out)
         need(sec > 1.5 and 900 < hz < 1150, f"C ADTS frames, stock player: the tone ({sec:.2f} s at {hz:.0f} Hz)")
@@ -184,14 +196,14 @@ def main():
         short = min(len(plain), len(fixed))
         need(short > 48000 * 4 and plain[:short] == fixed[:short] and abs(len(plain) - len(fixed)) < 19200
              and st1.get("wrapped", "0") == "0" and st1.get("aac_players", "0") == "0"
-             and st1.get("pcm_media_players", "1") == "1",
+             and st1.get("pcm_media_players", "1") == "1" and int(st1.get("pcm_media_pushes", 0)) > 0,
              f"P PCM: every byte played with and without aacfix is the same ({len(plain)} and {len(fixed)} bytes, "
              f"first difference at {next((k for k, (x, y) in enumerate(zip(plain, fixed)) if x != y), -1)}), "
-             f"nothing counted but the PCM media player: {st1}")
+             f"nothing counted but the PCM media player and its pushes: {st1}")
         if fails:
             print(f"FAIL aacfix gate: {len(fails)} case(s)", flush=True)
             return 1
-        print("PASS aacfix gate: A B B2 C D E F P", flush=True)
+        print("PASS aacfix gate: A B B2 B3 C D E F P", flush=True)
         return 0
 
 

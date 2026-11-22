@@ -7,7 +7,7 @@ struct stream_in {
     unsigned misses;         /* derived sessions in a row accepted but never CONNECTED */
     int accepted, connected; /* this session: TCP accepted / receiver CONNECTED */
     long long starts, wrapped, errors, push_fail, oversize, no_config, bad_config,
-        pcm_media_players;   /* the adapter's counts during this session */
+        pcm_media_players, pcm_media_pushes; /* the adapter's counts during this session */
     long long playing;       /* PLAYING after its AAC start (0|1) */
     long long start_ms, playing_ms, now_ms; /* CLOCK_MONOTONIC ms; start_ms 0: no AAC start */
 };

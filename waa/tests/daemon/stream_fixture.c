@@ -45,11 +45,13 @@ static void r14(struct stream_in *in) { in->accepted = 0; in->connected = 0; in-
 static void r15(struct stream_in *in) { strcpy(in->xml, "stock"); strcpy(in->mode, "stock"); in->connected = 0; in->misses = 1; in->errors = 3; }
 static void r16(struct stream_in *in) { strcpy(in->file_mode, "stock"); in->errors = 0; }
 static void r17(struct stream_in *in) { in->starts = 1; in->start_ms = 1000; }
+static void r18(struct stream_in *in) { in->pcm_media_players = 1; in->pcm_media_pushes = 300; }
 static void table(void)
 {
     struct { const char *what; void (*set)(struct stream_in *); const char *next, *why, *media; unsigned misses; } rows[] = {
         {"AAC played: the mode stays", r0, "aac", "-", "aac", 0},
-        {"the phone never opened the AAC sink: media=pcm, the mode stays", r1, "aac", "-", "pcm", 0},
+        {"a PCM media player exists but carried nothing: the mode stays", r1, "aac", "-", "pcm", 0},
+        {"the phone sent its media as PCM: in an aac start that sink cannot play, so stock next", r18, "stock", "phone-pcm", "pcm", 0},
         {"no media at all", r2, "aac", "-", "none", 0},
         {"an error on the AAC player's bus", r3, "stock", "aac-error", "aac", 0},
         {"a failed push", r4, "stock", "aac-push-fail", "aac", 0},

@@ -228,7 +228,9 @@ with tempfile.TemporaryDirectory(prefix="waa-ap-fallback-") as tmp:
     (d / MARK).unlink(missing_ok=True)
     # The mark is written and flushed by dd conv=fsync (the car's BusyBox 1.19.2 dd has it).
     hook = d / "bin/dd"
-    hook.write_text('#!/bin/sh\n[ ! -f "$FIXTURE/stop-at-sync" ] || touch "$WAA_AP_RUN/stop"\nexec /bin/dd "$@"\n')
+    # (only at the try mark's write; the scan's record is written the same way before the scan)
+    hook.write_text('#!/bin/sh\ncase "$*" in *ap-tuned-try*) [ ! -f "$FIXTURE/stop-at-sync" ] || '
+                    'touch "$WAA_AP_RUN/stop";; esac\nexec /bin/dd "$@"\n')
     hook.chmod(0o755)
     # (adv13b finding 1) A stop that arrives while the try mark is flushed: no
     # child is launched at all.
@@ -279,6 +281,16 @@ with tempfile.TemporaryDirectory(prefix="waa-ap-fallback-") as tmp:
     (d / "stop-on-term").unlink()
     (d / "refuse-tuned").unlink()
     (d / TRY).unlink()
+    # A stop request that arrives once hostapd has journalled itself, before DHCP: no DHCP is
+    # launched (the same check as before hostapd), the release is orderly, the mark goes.
+    (d / "stop-at-hostapd").touch()
+    before = (d / "calls").read_text()
+    rows = stopped_start(d, env)
+    later = (d / "calls").read_text()[len(before):]
+    assert "waa-ap: stopped before the DHCP start profile=tuned\n" in rows, rows
+    assert "\nhostapd " in "\n" + later and "\nudhcpd " not in "\n" + later, later
+    assert not (d / TRY).exists() and "try=cleared reason=stopped" in rows, rows
+    (d / "stop-at-hostapd").unlink()
     # A fault exit during the tuned try that is not the tuned file's (DHCP fails): the worker's
     # EXIT trap ran, so the CMU survived the tuned start: the mark goes (adv14 B-3; before, it
     # stayed and every later start was plain until the next INSTALL).

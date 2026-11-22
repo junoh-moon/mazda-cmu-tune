@@ -170,6 +170,8 @@ elif name == "iw":
             if os.environ.get("FAKE_SCAN_SLEEP"):  # under the car's real timeout applet
                 time.sleep(float(os.environ["FAKE_SCAN_SLEEP"]))
             sys.exit(137)
+        if (d / "state/ap-scan-try").exists():  # the scan record is on flash while the scan runs
+            (d / "scan-record-seen").touch()
         if (d / "scan-takes-owner").exists():  # the stock side takes wlan0 while the scan runs
             what = (d / "scan-takes-owner").read_text().strip()
             if what == "nms":
@@ -274,6 +276,8 @@ elif name == "hostapd":
         while not (d / "country-status-read").exists():
             time.sleep(.025)
         sys.exit(3)
+    if (d / "stop-at-hostapd").exists():  # a stop request right after hostapd's journal
+        (d / "ap/stop").touch()
     if (d / "stop-on-term").exists():
         # A stop request (TURN OFF, SAVE LOGS) that arrives while this hostapd is being stopped.
         import signal

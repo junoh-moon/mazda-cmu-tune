@@ -566,8 +566,17 @@ radio_reg() {
 # scan the kernel still runs after a timeout is cancelled by hostapd's own type
 # change (stock mac80211: ieee80211_if_change_type -> ieee80211_do_stop ->
 # ieee80211_scan_cancel -> the driver's wl1271_op_cancel_hw_scan).
+# The scan is a measurement and must never be the reason a start fails twice: a
+# record goes to flash before it (flushed alone, as the try mark) and is removed after
+# it; a start that finds it (the CMU died in a scan) skips the scan from then on
+# (delete ap-scan-try to scan again). A start after an unfinished tuned start
+# (the try mark) is a recovery start: no optional radio operation in it. Without a
+# writable record the scan runs unprotected, as before (the try mark fails there too).
 radio_scan() {
     scan_from=; scan_to=; scan_ms=-
+    if [ "$had_mark" = 1 ]; then log 'radio_scan n/a why=skipped-after-unfinished ms=-'; return 0; fi
+    if [ -e "$scan_try" ]; then log 'radio_scan n/a why=skipped-scan-unfinished ms=-'; return 0; fi
+    echo 1 | dd of="$scan_try" conv=fsync 2>/dev/null || rm -f "$scan_try" 2>/dev/null || :
     scan_from=$(uptime_ms) || scan_from=
     scan_out=$(busybox timeout -t 3 -s KILL iw dev wlan0 scan 2>/dev/null 8>&- 9>&-); scan_rc=$?
     scan_to=$(uptime_ms) || scan_to=
@@ -579,6 +588,7 @@ radio_scan() {
         case $scan_row in n=*) ;; aborted) scan_row='n/a why=aborted';; *) scan_row='n/a why=empty';; esac
     fi
     scan_out=
+    rm -f "$scan_try" 2>/dev/null || :
     log "radio_scan $scan_row ms=$scan_ms"
 }
 
@@ -652,6 +662,8 @@ start_ap() {
     [ ! -f "$s/stop" ] || { log "stopped before the radio start profile=$profile"; exit 0; }
     start_child hostapd hostapd "$s/hostapd.conf" || {
         failed="could not start hostapd, inspect $s/hostapd.log"; fell=tuned-exited; return 1; }
+    # The same for a stop that came while hostapd journalled itself: no DHCP.
+    [ ! -f "$s/stop" ] || { log "stopped before the DHCP start profile=$profile"; exit 0; }
     start_child dhcp udhcpd -f "$s/dhcp.conf" || die "could not start dhcp, inspect $s/dhcp.log"
     attempt=0
     while [ "$attempt" -lt "${WAA_AP_READY_ROUNDS:-30}" ]; do
@@ -770,6 +782,7 @@ refused=${WAA_STATE:-/data_persist/waa}/ap-tuned-refused
 # mark goes to flash before a tuned start and is removed once the AP is ready: a start that finds it
 # left behind uses the plain file, the configuration the car has run.
 tried=${WAA_STATE:-/data_persist/waa}/ap-tuned-try
+scan_try=${WAA_STATE:-/data_persist/waa}/ap-scan-try
 # The mark holds the number of tuned starts in a row that did not finish ("1", "2";
 # empty or unreadable counts 1). A plain start that reaches ready after the first
 # writes "1 retry": the next start tries tuned once more (tuned-retry, writing

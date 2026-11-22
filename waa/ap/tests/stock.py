@@ -241,7 +241,8 @@ with tempfile.TemporaryDirectory(prefix="waa-ash-") as tmp:
     # tuned try mark is flushed (dd conv=fsync) launches neither hostapd nor DHCP.
     env["WAA_STATE"] = str(d / "state-stop")
     (d / "state-stop").mkdir(mode=0o700)
-    (d / "bin/dd").write_text('#!/bin/sh\ntouch "$WAA_AP_RUN/stop"\nexec /bin/dd "$@"\n')
+    (d / "bin/dd").write_text('#!/bin/sh\ncase "$*" in *ap-tuned-try*) touch "$WAA_AP_RUN/stop";; esac\n'
+                              'exec /bin/dd "$@"\n')
     (d / "bin/dd").chmod(0o755)
     before = (d / "calls").read_text()
     r = up()

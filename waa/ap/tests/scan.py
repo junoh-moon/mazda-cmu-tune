@@ -158,4 +158,27 @@ with tempfile.TemporaryDirectory(prefix="waa-ap-scan-") as tmp:
         (d / "scan-takes-owner").unlink()
         (d / "mode").write_text("0")
         (d / "other-daemon").unlink(missing_ok=True)
+    # The scan is a measurement: it must never be the reason a start fails twice (adv14 codex).
+    # A record goes to flash before it (ap-scan-try, flushed alone) and is removed after it; a
+    # start that finds it (the CMU died in a scan) skips the scan from then on.
+    record = d / "state/ap-scan-try"
+    (d / "scan-record-seen").unlink(missing_ok=True)
+    session(d, env)
+    assert (d / "scan-record-seen").exists() and not record.exists()
+    record.write_text("1\n")   # as a start that died in its scan leaves it
+    for _ in range(2):
+        calls_before = len((d / "calls").read_text())
+        _, scan = radio_rows(session(d, env))
+        assert scan == "radio_scan n/a why=skipped-scan-unfinished ms=-", scan
+        assert "wlan0 scan" not in (d / "calls").read_text()[calls_before:]
+        assert record.exists()
+    record.unlink()
+    # A start after an unfinished tuned start (the tuned try mark is there) is a recovery start:
+    # no optional radio operation in it.
+    (d / "state/ap-tuned-try").write_text("1\n")
+    calls_before = len((d / "calls").read_text())
+    _, scan = radio_rows(session(d, env))
+    assert scan == "radio_scan n/a why=skipped-after-unfinished ms=-", scan
+    assert "wlan0 scan" not in (d / "calls").read_text()[calls_before:]
+    (d / "state/ap-tuned-try").unlink(missing_ok=True)
 print("PASS radio_reg and radio_scan rows before the radio start, failures as n/a rows, nothing identifying")

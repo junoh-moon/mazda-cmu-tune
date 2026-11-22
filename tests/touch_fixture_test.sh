@@ -748,11 +748,13 @@ touch_run 0 2 2 1; reset
 echo "fedcba9876543210" > "$F/proc/sys/kernel/random/boot_id"
 rm -rf "$U/cmutune-logs"; : > "$U/cmutune-logs"; : > "$F/trial.savefail"
 touch_run 0
-check 'after the restart, logs not saved: nothing is deleted, said so, no restart' '[ -d "$CT/logs" ] && [ -d "$MX" ] && [ "$(kinds)" = "3 |" ] && grep -q "CMU TUNE: files NOT deleted" "$DLOG" && grep -q "AA DR: files NOT deleted" "$DLOG" && ! restarted'
+# (a full USB: no restart helps, the mark on this USB stays and its next entry finishes: Codex
+# survey 2026-11-22 item 7; the mark was dropped and REMOVE had to be found again)
+check 'after the restart, logs not saved: nothing is deleted, said so, no restart asked, mark kept' '[ -d "$CT/logs" ] && [ -d "$MX" ] && [ "$(kinds)" = "3 |" ] && grep -q "CMU TUNE: kept, logs not saved." "$DLOG" && grep -q "AA DR: kept, logs not saved." "$DLOG" && grep -q "It finishes when this USB is in" "$DLOG" && ! grep -qi "restart" "$DLOG" && ! restarted && [ -f "$MARK" ]'
 check 'after the restart, logs not saved: the log says why' 'grep -q "CMU TUNE logs not saved to the USB" "$LOG_U" && grep -q "AA DR logs not saved to the USB" "$LOG_U"'
 rm -f "$U/cmutune-logs" "$F/trial.savefail"; rm -rf "$U"/logs-* "$U"/mx5dr-logs-*; reset
-touch_run 0 2 2 1 0
-check 'then REMOVE again: logs saved, files deleted' '[ "$(kinds)" = "3 |6 6 |" ] && ls -d "$U"/logs-*/cmu-tune >/dev/null 2>&1 && [ ! -e "$CT" ] && [ ! -e "$MX" ] && ! restarted'
+touch_run 0
+check 'the next entry with the USB writable: finishes by itself (logs saved, files deleted, mark gone)' '[ "$(kinds)" = "3 |6 6 |" ] && ls -d "$U"/logs-*/cmu-tune >/dev/null 2>&1 && [ ! -e "$CT" ] && [ ! -e "$MX" ] && grep -q "Removal finished" "$DLOG" && [ ! -f "$MARK" ] && ! restarted'
 rm -rf "$U"/logs-* "$U"/mx5dr-logs-*; echo "0123456789abcdef" > "$F/proc/sys/kernel/random/boot_id"
 install_mx5dr "$(cat "$U/bundle-version")"; reset; touch_run 1; reset
 

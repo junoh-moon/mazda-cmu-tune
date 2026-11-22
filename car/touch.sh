@@ -756,7 +756,7 @@ finish_remove() {
                 [ -n "$new" ] && [ "$(echo "$new" | wc -l)" = 1 ] && mv "$new" "$fr_dir/cmu-tune" && sync; then
                 run_menu 8 || :
                 ct_left || fr_ct=gone
-            else log_line 'remove: CMU TUNE logs not saved to the USB; its files stay'; fi
+            else fr_ct=unsaved; log_line 'remove: CMU TUNE logs not saved to the USB; its files stay'; fi
         fi
     fi
     if dr_left; then
@@ -775,7 +775,7 @@ finish_remove() {
                 # gone without that report is unconfirmed (the mark stays, trial 6 checks again)
                 if ! dr_left && { [ "$WAA_PURGE" = no ] || purge_finished "$pr_before"; }; then fr_dr=gone
                 elif ! dr_left; then fr_dr=unconfirmed; fi
-            else log_line 'remove: AA DR logs not saved to the USB; its files stay'; fi
+            else fr_dr=unsaved; log_line 'remove: AA DR logs not saved to the USB; its files stay'; fi
         fi
     fi
     sync
@@ -785,6 +785,7 @@ finish_remove() {
         case "${fr_p#*|}" in
             gone) fr_msg="$fr_msg${fr_p%|*}: nothing left on the car.\n";;
             kept) fr_msg="$fr_msg${fr_p%|*}: files NOT deleted.\n";;
+            unsaved) fr_msg="$fr_msg${fr_p%|*}: kept, logs not saved.\n";;
             installed) fr_msg="$fr_msg${fr_p%|*} is installed: files stay.\n";;
             unconfirmed) fr_msg="$fr_msg${fr_p%|*}: deleted; the final report\nis missing. Checked next time.\n";;
         esac
@@ -795,7 +796,14 @@ finish_remove() {
             { printf '%s\npurge=unconfirmed\n' "$(head -n 1 "$REMOVE_MARK" 2>/dev/null)" > "$REMOVE_MARK.new" &&
               mv -f "$REMOVE_MARK.new" "$REMOVE_MARK" && sync; } 2>/dev/null || :
             FR_KEEP_MARK=yes; return 0;;
-        *kept*) note "${fr_msg}Try TOOLS, REMOVE again after a\nrestart. Log: cmutune-touch-log.txt"; return 0;;
+        *kept*) note "${fr_msg}Try TOOLS, REMOVE again after a\nrestart. Log: cmutune-touch-log.txt"
+            case "$fr_ct:$fr_dr" in *unsaved*) FR_KEEP_MARK=yes;; esac; return 0;;
+        # the USB could not be written (full): no restart is needed. With REMOVE's mark on this USB
+        # the next entry with it finishes by itself (the mark stays, Codex survey 2026-11-22 item 7)
+        *unsaved*)
+            if [ -f "$REMOVE_MARK" ]; then FR_KEEP_MARK=yes; note "${fr_msg}It finishes when this USB is in\nagain and can be written.\nLog: cmutune-touch-log.txt"
+            else note "${fr_msg}TOOLS, REMOVE again finishes it\nonce the USB can be written.\nLog: cmutune-touch-log.txt"; fi
+            return 0;;
         *) note "Removal finished.\n$fr_msg";;
     esac
     rm -f "$REMOVE_MARK" 2>/dev/null   # nothing is left for a later boot to finish
@@ -824,8 +832,9 @@ finish_pending_remove() {
        { dr_left && ! mx5dr_installed && ! mx5dr_pending; }; then
         finish_remove; fp_rc=0
     else log_line 'remove: nothing left to delete (installed again, or already gone); mark dropped'; fi
-    # the wireless sibling still there, or deleted without a final report: the mark stays
-    if there "$ROOT/data_persist/waa" || [ "$FR_KEEP_MARK" = yes ]; then log_line 'remove: wireless removal not confirmed; mark kept'; return "$fp_rc"; fi
+    # the wireless sibling still there, deleted without a final report, or logs that could not be
+    # saved: the mark stays
+    if there "$ROOT/data_persist/waa" || [ "$FR_KEEP_MARK" = yes ]; then log_line 'remove: not finished; mark kept'; return "$fp_rc"; fi
     rm -f "$REMOVE_MARK" 2>/dev/null; sync
     return "$fp_rc"
 }

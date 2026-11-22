@@ -7,7 +7,9 @@ and keeps the mode file; REMOVE (menu 4) and an install that does not prepare wi
 them. Each derived file is the LIVE /etc file (the stock NA 74.00.324A
 attribute files, copied into the fixture root from MX5DR_STOCK_ROOT) with a header line and the media
 type changed, nothing else (the video settings byte for byte); a live file in which the media type is
-not found exactly once gives no file.
+not found exactly once gives no file. The derived files are made only on the pinned stock media player
+library (usr/lib/libaap_adplayer.so, NA 74.00.324A): the AAC adapter's slot repair, without which an AAC
+advert can be silent, is built for that file alone (waa/aacfix/README.md "Slot repair").
 """
 import re
 import shutil
@@ -19,6 +21,7 @@ import test_waa_install as w
 
 STREAM = ('aap-ucp.aac.xml', 'aap-plain.aac.xml')
 LIVE = {'aap-ucp.aac.xml': 'etc/aap_system_attributes_UCP.xml', 'aap-plain.aac.xml': 'etc/aap_system_attributes.xml'}
+PLAYER = 'usr/lib/libaap_adplayer.so'  # the stock media player library the slot repair is built for
 
 
 def setUpModule():
@@ -32,7 +35,7 @@ def tearDownModule():
 class Stream(w.WithGuard):
     def setUp(self):
         super().setUp()
-        for rel in LIVE.values():
+        for rel in list(LIVE.values()) + [PLAYER]:
             (self.root / rel).parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(test_packaging.STOCK / rel, self.root / rel)
 
@@ -109,6 +112,22 @@ class Stream(w.WithGuard):
         plain = self.root / LIVE['aap-plain.aac.xml']
         block = re.search(r'<stream_media>.*?</stream_media>', plain.read_text(), re.S).group(0)
         plain.write_text(plain.read_text().replace(block, block + '\n<!--' + block + '-->', 1))
+        self.menu1()
+        self.assertEqual(self.files(), ['stream-mode'])
+
+    def test_unpinned_player_library_gives_no_derived_file(self):
+        # one byte more than the pinned build: the slot repair would stay unarmed, so no AAC advert is prepared
+        with (self.root / PLAYER).open('ab') as f:
+            f.write(b'\0')
+        self.menu1()
+        self.assertEqual(self.files(), ['stream-mode'])
+        # a symlink in its place is not the pinned file either
+        (self.root / PLAYER).unlink()
+        (self.root / PLAYER).symlink_to(test_packaging.STOCK / PLAYER)
+        self.menu1()
+        self.assertEqual(self.files(), ['stream-mode'])
+        # and none at all
+        (self.root / PLAYER).unlink()
         self.menu1()
         self.assertEqual(self.files(), ['stream-mode'])
 

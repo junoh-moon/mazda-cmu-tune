@@ -40,6 +40,12 @@
  * wrong player: with one player the stock library activates even a player not played yet (gate case L).
  * Armed only when the mapped library is the pinned build (resolve: symbol offsets, the four PC-relative
  * references to the slot); unarmed, play passes through untouched.
+ * The AAC offer needs the repair (README.md "Offer guard"): aap_service parses the attribute file the shim
+ * handed to aap_create_session once, at create session, opening it with fopen (ales_osal_fopen, also for its
+ * size). The hook below sees that path. The installer's derived file (AAC-LC media advertised) is opened only
+ * when the slot repair is armed in this process (offer=aac); else the live stock file it was derived from is
+ * opened instead (offer=stock why=slot-unarmed): an AAC advert without the repair is the v1.6.3 silent case.
+ * With the repair armed, chswap.c lists the AAC media sink first (first=aac) when aap_service is the pinned build.
  * Arrival evidence, AAC players and the PCM media player (stream 0xa03) alike, read-only: the payload
  * bytes, and per player the CLOCK_MONOTONIC time between consecutive media pushes (the configuration is
  * not one), summed (audio_ms) and counted over 200 ms and over 1 s, with the longest and the stamp of the
@@ -81,6 +87,12 @@
 #define WAA_AAC_DIR "/tmp/waa-aac"
 #endif
 #define DIR WAA_AAC_DIR
+#ifndef WAA_STREAM_DIR /* only the host test moves these two */
+#define WAA_STREAM_DIR "/data_persist/mx5-aa-dr/waa"
+#endif
+#ifndef WAA_ETC_DIR
+#define WAA_ETC_DIR "/etc"
+#endif
 #define GST_LIB "libgstreamer-0.10.so.0"
 #define PLAYER_LIB "libaap_adplayer.so"
 #define SLOTS 8
@@ -128,6 +140,15 @@ static parse_state_fn n_parse;
 typedef void (*active_fn)(uint32_t stream, int active);
 static active_fn n_active;
 static struct { void **player; pthread_mutex_t *mx; volatile uint8_t *valid; } g_slot; /* armed: player set */
+typedef FILE *(*fopen_fn)(const char *path, const char *mode);
+static fopen_fn n_fopen;
+/* the installer's derived attribute files and the live files they come from (aa-dr/packaging/common.sh
+ * waa_stream_prepare; the shim's g_xml_map) */
+static const struct { const char *derived, *live; } g_xml[] = {
+    {WAA_STREAM_DIR "/aap-ucp.aac.xml", WAA_ETC_DIR "/aap_system_attributes_UCP.xml"},
+    {WAA_STREAM_DIR "/aap-plain.aac.xml", WAA_ETC_DIR "/aap_system_attributes.xml"}};
+static int g_offer, g_first; /* g_mx: 0 the derived file never opened, 1 AAC offered, 2 kept stock; 1 AAC first */
+int waa_chswap(void);      /* chswap.c */
 
 static long long mono_ms(void)
 {
@@ -185,6 +206,7 @@ __attribute__((constructor)) static void resolve(void)
     n_play = (play_fn)next_sym(PLAYER_LIB, "gst_media_audio_player_play");
     n_watch = (add_watch_fn)next_sym(GST_LIB, "gst_bus_add_watch");
     n_parse = (parse_state_fn)next_sym(GST_LIB, "gst_message_parse_state_changed");
+    n_fopen = (fopen_fn)dlsym(RTLD_NEXT, "fopen");
     arm_slot();
     errno = e;
 }
@@ -203,12 +225,12 @@ static void publish_locked(void)
         "no_config=%u wrapped=%u adts=%u oversize=%u push_fail=%u errors=%u playing=%u start_ms=%lld "
         "playing_ms=%lld pcm_media_pushes=%u aac_bytes=%llu pcm_bytes=%llu audio_ms=%llu gap200=%u gap1000=%u "
         "gap_max=%lld gap_at=%lld unit_ms=%lld push_wait=%u wait_run=%u armed=%d pcm_starts=%u slot_moved=%u "
-        "reactivated=%u\n",
+        "reactivated=%u offer=%s first=%s\n",
         (int)getpid(), n_push && n_play && n_watch && n_parse, C.aac_players, C.pcm_media_players, C.starts,
         C.configs, C.bad_config, C.no_config, C.wrapped, C.adts, C.oversize, C.push_fail, C.errors, C.playing,
         C.start_ms, C.playing_ms, C.pcm_media_pushes, C.aac_bytes, C.pcm_bytes, C.audio_ms, C.gap_short, C.gap_long,
         C.gap_max, C.gap_at, C.unit_ms, C.push_wait, C.wait_run, g_slot.player != 0, C.pcm_starts, C.slot_moved,
-        C.reactivated);
+        C.reactivated, g_offer == 1 ? "aac" : g_offer == 2 ? "stock" : "-", g_offer != 1 ? "-" : g_first ? "aac" : "pcm");
     int fd = open(DIR "/state.tmp", O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0600);
     if (fd < 0) return;
     int ok = write(fd, b, (size_t)n) == n;
@@ -455,4 +477,30 @@ EXPORT unsigned gst_bus_add_watch(void *bus, bus_fn func, void *user)
     w->player = user;
     count(&C.aac_players);
     return n_watch(bus, watch_cb, w);
+}
+
+/* ---- the offer guard: aap_service opens the attribute file the shim chose ---------------------- */
+EXPORT FILE *fopen(const char *path, const char *mode)
+{
+    if (!n_fopen) {
+        n_fopen = (fopen_fn)dlsym(RTLD_NEXT, "fopen");
+        if (!n_fopen) { errno = ENOSYS; return 0; }
+    }
+    for (unsigned k = 0; path && k < sizeof g_xml / sizeof *g_xml; k++) {
+        if (strcmp(path, g_xml[k].derived)) continue;
+        int e = errno;
+        pthread_mutex_lock(&g_mx);
+        if (!g_slot.player) { /* no repair, no AAC advert: the live file it was derived from */
+            path = g_xml[k].live;
+            if (g_offer != 2) { g_offer = 2; publish_locked(); }
+        } else if (!g_offer) { /* once per process; a second open (the stock code reads the size first) changes nothing */
+            g_offer = 1;
+            g_first = waa_chswap();
+            publish_locked();
+        }
+        pthread_mutex_unlock(&g_mx);
+        errno = e;
+        break;
+    }
+    return n_fopen(path, mode);
 }

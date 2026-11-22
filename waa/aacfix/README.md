@@ -44,10 +44,34 @@ already holds P and nothing changes. Armed (`armed=1`) only when the mapped libr
 otherwise play passes through untouched (`armed=0`). Gate cases M M2 M3 M4 M5 (both creation orders, data to either
 player, activation before play), L (the stock single-player behaviour), P (one player: armed and idle).
 
+Offer guard: aap_service parses the attribute file the shim handed to `aap_create_session` once per start, at create
+session, opening it with `fopen` (its `ales_osal_fopen`, also for the size). The adapter exports `fopen`: when the path
+is one of the installer's derived files (`/data_persist/mx5-aa-dr/waa/aap-ucp.aac.xml`, `aap-plain.aac.xml`) and the
+slot repair is NOT armed in this process, the live file it was derived from (`/etc/aap_system_attributes_UCP.xml`,
+`/etc/aap_system_attributes.xml`) is opened instead (`offer=stock`; the daemon's row says `why=slot-unarmed`): an AAC
+advert without the repair is the v1.6.3 silent case, and this is the last point before the receiver reads the
+advert, in the process that holds the repair. Armed: the derived file is opened as asked (`offer=aac`), and chswap
+runs once. Every other path passes through. The installer derives the files only on the pinned
+`usr/lib/libaap_adplayer.so` (`aa-dr/packaging/common.sh` `WAA_PLAYER_SHA256`). Gate cases S (unarmed, host) and O
+(armed, qemu).
+
+AAC first (`chswap.c`): with the AAC advert, the receiver's media codec list is [PCM_48KHZ_2, AAC_LC_48KHZ_2] and
+`CCAudioSink::cc_audiosink_init` (0x45b14) registers each media sink on a channel fixed by its codec (`mov r6,#15` for
+AAC at 0x46238, `mov r6,#4` for PCM at 0x46240); the ServiceDiscoveryResponse lists services by channel id, so the
+stock order is PCM (4) before AAC (15). When the offer guard lets the derived file through, chswap exchanges the two
+immediates in the running aap_service (pinned executable: first PT_LOAD at 0x8000 R+X size 0x1e3668, ET_EXEC, entry
+0x16d10, and the media codec branch 0x461fc..0x4620b plus both assignments; mprotect, two stores, mprotect back,
+`__clear_cache`): the AAC sink is listed first on channel 4, the PCM sink on 15 (`first=aac`; `/tmp/waa-aac/chswap`
+`aac-first`, else `mismatch`, `error why=...`, `skip why=exe`). The parse comes long before any session builds its
+sinks (the owner's car: 49.1 s and 75.8 s), so no thread runs that code meanwhile. The guidance sink (channel 5) and
+everything else of both media sinks stay as they were. Proof: `waa/tests/receiver` media cases (the stock
+aap_service with this adapter and the real player; the phone sets up either sink and the tone plays).
+
 Counters: `/tmp/waa-aac/state` (one line: `starts configs bad_config no_config wrapped adts oversize push_fail
 errors playing start_ms playing_ms aac_players pcm_media_players pcm_media_pushes aac_bytes pcm_bytes audio_ms
-gap200 gap1000 gap_max gap_at unit_ms push_wait wait_run armed pcm_starts slot_moved reactivated`; `pcm_starts`:
-plays of the PCM media player), read by the daemon per session
+gap200 gap1000 gap_max gap_at unit_ms push_wait wait_run armed pcm_starts slot_moved reactivated offer first`;
+`pcm_starts`: plays of the PCM media player; `offer`/`first`: `-` until the derived file was opened), read by the
+daemon per session
 (`waa/daemon/stream.c`): an error, a failed or oversize push, a missing/invalid configuration, or no PLAYING within
 5 s of the first audio after the phone's latest AAC Start (`unit_ms`, wrapped or ADTS, cleared at each Start) sets `stream-mode` to `stock` for the next start (`why=aac-<what>`);
 only a new INSTALL or TURN OFF then TURN ON sets `aac` again.
@@ -77,7 +101,7 @@ The timestamp aap_service passes with each push is not the phone's: `AudioDataWo
 phone's timestamp with its own `gettimeofday` just before the push, so phone-side lateness cannot be measured
 here and is not recorded.
 
-Gate: `waa/tests/aacfix/run.sh` (stock player under qemu-user; cases A B B2 B3 B4 C D E F P M M2 M3 M4 L M5 G H Q in
+Gate: `waa/tests/aacfix/run.sh` (stock player under qemu-user; cases O A B B2 B3 B4 C D E F P M M2 M3 M4 L M5 G H Q in
 `gate.py`, and
 S: the adapter built for the host in front of `standin.c` with a player at a fixed address, for a replacement
 player at a freed player's address, which the qemu allocator does not reproduce;

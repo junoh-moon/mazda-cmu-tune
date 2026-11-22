@@ -1,7 +1,9 @@
 /* Test only (host): the adapter (waa/aacfix/aacfix.c, built for the host with its state directory moved
  * into a temporary one) in front of standin.c, with the player object at a fixed address, so that a
  * replacement player at the SAME address (the stock player allocates a new object per session; the gate
- * cannot make the allocator reuse an address) is deterministic. Run by gate.py: host_slots <state dir>.
+ * cannot make the allocator reuse an address) is deterministic. Run by gate.py:
+ *   host_slots <state dir> <derived attribute file> <its live file>
+ * (the adapter is built with its stream and /etc directories moved to where those two files are).
  * Prints "ok ..." per check and "SLOTS PASS". */
 #include <stdint.h>
 #include <stdio.h>
@@ -25,6 +27,7 @@ static uint8_t obj[0x80] __attribute__((aligned(8))), pcm_obj[0x80] __attribute_
 static uint32_t shared_cfg[5] = {2, 48000, 16, 3, 0xa03};
 static uint8_t sh_pcm[0x80] __attribute__((aligned(8))), sh_aac[0x80] __attribute__((aligned(8)));
 static const char *dir; /* the adapter's state directory (argv[1]) */
+static const char *derived_xml, *live_xml; /* argv[2], argv[3] */
 static unsigned mkdirs; /* the adapter's publication attempts: each starts with mkdir of its directory */
 int mkdir(const char *path, mode_t mode) /* exported (-rdynamic): the adapter's call lands here */
 {
@@ -152,10 +155,36 @@ static void shared_block(void)
            "the slot repair stays unarmed on the stand-in library\n");
 }
 
+/* the offer guard on a library that is not the pinned one (the slot repair unarmed): opening the derived
+ * attribute file opens the live file it was derived from, and the state says offer=stock; any other path is
+ * opened as asked */
+static void offer_guard(void)
+{
+    char line[64] = "";
+    FILE *f = fopen(derived_xml, "r");
+    CHECK(f, "the derived path could not be opened at all");
+    if (!fgets(line, sizeof line, f)) line[0] = 0;
+    fclose(f);
+    CHECK(!strcmp(line, "LIVE\n"), "an unarmed adapter let the derived file be read: %s", line);
+    char path[512], buf[1024];
+    snprintf(path, sizeof path, "%s/state", dir);
+    f = fopen(path, "r");
+    size_t n = f ? fread(buf, 1, sizeof buf - 1, f) : 0;
+    if (f) fclose(f);
+    buf[n] = 0;
+    CHECK(strstr(buf, " offer=stock first=-") != 0, "the state does not say offer=stock: %s", buf);
+    f = fopen(live_xml, "r");
+    CHECK(f && fgets(line, sizeof line, f) && !strcmp(line, "LIVE\n"), "the live file itself");
+    fclose(f);
+    printf("ok the offer guard, unarmed: the derived attribute file is never opened, its live source is (offer=stock)\n");
+}
+
 int main(int argc, char **argv)
 {
-    if (argc < 2) return 2;
+    if (argc < 4) return 2;
     dir = argv[1];
+    derived_xml = argv[2];
+    live_xml = argv[3];
     setvbuf(stdout, NULL, _IOLBF, 0);
     memcpy(obj + 0x6c, &(uint32_t *){aac_cfg}, sizeof(uint32_t *));
     memset(unit, 0x21, sizeof unit);
@@ -164,6 +193,7 @@ int main(int argc, char **argv)
     shared_block();
     waits();
     unpublishable();
+    offer_guard();
     printf(fails ? "SLOTS FAIL\n" : "SLOTS PASS\n");
     return fails != 0;
 }

@@ -32,8 +32,13 @@ Cases (the decoded audio goes to the ALSA stand-in, a raw file; a tone near 1 kH
      (it moves the slot's player to PLAYING even when it was not played yet), the tone without the adapter
   M5 as M, AudioActive before play: silence without the adapter; with it the tone, as in L: the repair moves the
      slot and, because the other player was already activated, activates the played one (reactivated=1)
+  O  the offer guard with the slot repair armed (xmlopen.c maps the stock library like aap_service): the
+     installer's derived attribute file at its car path opens as itself, twice, and the state says offer=aac
+     armed=1 first=pcm (chswap leaves an executable that is not aap_service alone: "skip why=exe"); the unarmed
+     guard (the live file opened instead) is in S
   S  host_slots.c: the adapter built for the host in front of standin.c, a player object at a fixed address
-     (a replacement player at the same address, which the qemu allocator does not reproduce)
+     (a replacement player at the same address, which the qemu allocator does not reproduce), and the offer
+     guard unarmed
 Arrival gaps are checked against the driver's own clock, not against the planned sleeps: the driver records
 CLOCK_MONOTONIC just before and after each push (pushes.txt), and the adapter reads the same clock inside the
 push, so every gap the adapter can have measured lies in a known interval (plus 1 ms for its truncation to
@@ -59,6 +64,7 @@ import tempfile
 
 HERE = Path(__file__).resolve().parent
 AACFIX = HERE.parent.parent / "aacfix"
+AACFIX_SOURCES = sorted(p.name for p in AACFIX.glob("*.c"))  # the library's sources (its Makefile builds them all)
 ARM = ["-std=gnu99", "-O1", "-Wall", "-Wextra", "-Werror", "-march=armv7-a", "-mfpu=neon",
        "-mfloat-abi=softfp", "-marm"]
 ASOUND = ('pcm.androidautoMainAudio { type file slave.pcm "null" file "/tmp/out.raw" format "raw" }\n'
@@ -181,11 +187,18 @@ def host_slots(work, report):
     flags = ["-std=gnu99", "-O1", "-Wall", "-Wextra", "-Werror"]
     subprocess.run(["cc", *flags, "-fPIC", "-shared", "-o", str(host / "libaap_adplayer.so"), str(HERE / "standin.c")],
                    check=True)
-    subprocess.run(["cc", *flags, "-fPIC", "-shared", f'-DWAA_AAC_DIR="{host / "state"}"', "-o",
-                    str(host / "libwaa-aacfix.so"), str(AACFIX / "aacfix.c"), "-ldl", "-lpthread"], check=True)
+    for d in ("waa", "etc"):
+        (host / d).mkdir(exist_ok=True)
+    (host / "waa/aap-ucp.aac.xml").write_text("DERIVED\n")
+    (host / "etc/aap_system_attributes_UCP.xml").write_text("LIVE\n")
+    subprocess.run(["cc", *flags, "-fPIC", "-shared", f'-DWAA_AAC_DIR="{host / "state"}"',
+                    f'-DWAA_STREAM_DIR="{host / "waa"}"', f'-DWAA_ETC_DIR="{host / "etc"}"', "-o",
+                    str(host / "libwaa-aacfix.so"), *[str(AACFIX / c) for c in AACFIX_SOURCES], "-ldl",
+                    "-lpthread"], check=True)
     subprocess.run(["cc", *flags, "-rdynamic", "-o", str(host / "host_slots"), str(HERE / "host_slots.c"),
                     f"-L{host}", "-laap_adplayer", f"-Wl,-rpath,{host}", "-ldl"], check=True)
-    r = subprocess.run([str(host / "host_slots"), str(host / "state")], capture_output=True, text=True, timeout=60,
+    r = subprocess.run([str(host / "host_slots"), str(host / "state"), str(host / "waa/aap-ucp.aac.xml"),
+                        str(host / "etc/aap_system_attributes_UCP.xml")], capture_output=True, text=True, timeout=60,
                        env={"PATH": "/usr/bin:/bin", "LD_PRELOAD": str(host / "libwaa-aacfix.so")})
     (report / "S_host_slots.log").write_text(r.stdout + r.stderr)
     return r.returncode == 0 and "SLOTS PASS" in r.stdout, r.stdout + r.stderr
@@ -236,6 +249,13 @@ def main():
                                                  "libgthread-2.0.so.0", "libgmodule-2.0.so.0", "libasound.so.2")],
                         "-Wl,--allow-shlib-undefined",
                         f"-Wl,-rpath-link,{lib}:{args.stock}/lib:{args.stock}/jci/lib"], check=True)
+        subprocess.run([cc, *ARM, "-o", str(work / "xmlopen"), str(HERE / "xmlopen.c"), f"-L{lib}",
+                        f"-L{args.stock}/jci/lib", "-Wl,--no-as-needed", "-laap_adplayer",
+                        *[str(lib / n) for n in ("libgstreamer-0.10.so.0", "libgstbase-0.10.so.0",
+                                                 "libgstapp-0.10.so.0", "libgobject-2.0.so.0", "libglib-2.0.so.0",
+                                                 "libgthread-2.0.so.0", "libgmodule-2.0.so.0", "libasound.so.2")],
+                        "-Wl,--allow-shlib-undefined",
+                        f"-Wl,-rpath-link,{lib}:{args.stock}/lib:{args.stock}/jci/lib"], check=True)
         asc, raw, adts = adts_frames((HERE / "tone-1khz-48k-stereo.aac").read_bytes())
         print(f"fixture: {len(raw)} access units, AudioSpecificConfig {asc.hex()}", flush=True)
         f_raw = records(work / "raw.frames", [asc] + raw)
@@ -257,6 +277,27 @@ def main():
 
         ok, text = host_slots(work, report)
         need(ok, "S the adapter's player slots on the host (standin.c, fixed player address):\n" + text.strip())
+        # O: the offer guard, armed
+        (work / "waa").mkdir()
+        (work / "waa/aap-ucp.aac.xml").write_text("DERIVED\n")
+        for p in (work / "waa-aac/state", work / "waa-aac/chswap"):
+            if p.exists():
+                p.unlink()
+        libs = "/jci/lib:/usr/lib:/lib"
+        (work / "env.sh").write_text(f"export HOME=/tmp LD_LIBRARY_PATH={libs} LD_PRELOAD=/tmp/libwaa-aacfix.so\n"
+                                     'exec "$@"\n')
+        r = subprocess.run([args.proot, "-r", str(args.stock), "-w", "/tmp", "-b", f"{work}:/tmp",
+                            "-b", f"{work}/waa:/data_persist/mx5-aa-dr/waa", "-b", "/dev/null", "-q", args.qemu,
+                            "/bin/sh", "/tmp/env.sh", "/tmp/xmlopen", "/data_persist/mx5-aa-dr/waa/aap-ucp.aac.xml"],
+                           env={"PATH": "/usr/bin:/bin"}, capture_output=True, text=True, timeout=120,
+                           start_new_session=True)
+        (report / "O_offer_armed.log").write_text(r.stdout + r.stderr)
+        st = state(work)
+        sw = (work / "waa-aac/chswap").read_text().split() if (work / "waa-aac/chswap").exists() else []
+        need(r.stdout.count("TEST xml DERIVED") == 2 and st.get("offer") == "aac" and st.get("first") == "pcm"
+             and st.get("armed") == "1" and sw[:2] == ["skip", "why=exe"],
+             f"O the derived attribute file with the slot repair armed: opened as itself twice, offer=aac first=pcm, "
+             f"chswap {sw}: {r.stdout.strip()} {st}")
         n = len(raw)
         out, st, _ = run_case(args, work, report, "A_raw_stock", f_raw, 1, False)
         sec, hz = tone(out)
@@ -419,7 +460,7 @@ def main():
         if fails:
             print(f"FAIL aacfix gate: {len(fails)} case(s)", flush=True)
             return 1
-        print("PASS aacfix gate: S A B B2 B3 B4 C D E F P M M2 M3 M4 L M5 G H Q", flush=True)
+        print("PASS aacfix gate: S O A B B2 B3 B4 C D E F P M M2 M3 M4 L M5 G H Q", flush=True)
         return 0
 
 

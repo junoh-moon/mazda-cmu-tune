@@ -793,13 +793,22 @@ waa_derive() {
 waa_stream_sync() {
     if [ -f "$BASE/guard/waa-on" ] && [ ! -L "$BASE/guard/waa-on" ]; then waa_stream_prepare "$1"; else waa_stream_remove; fi
 }
+# The stock media player library the AAC adapter's slot repair is built for
+# (waa/aacfix/README.md "Slot repair"; NA 74.00.324A): without the repair an AAC
+# advert can be silent, so no derived file on any other library. aap_service
+# checks the same at run time (the adapter opens the live file when unarmed).
+WAA_PLAYER_SHA256=9890b470d345ca6c2dc684b49d638fd4e65b902c8ec13f4847403b8855f54360
 # The derived files and (RESET=1, or when absent or not a mode) stream-mode.
 waa_stream_prepare() {
     [ -d "$BASE/waa" ] && [ ! -L "$BASE/waa" ] || return 1
+    waa_s_player=$ROOT/usr/lib/libaap_adplayer.so
+    waa_s_pinned=0
+    if [ -f "$waa_s_player" ] && [ ! -L "$waa_s_player" ] &&
+        [ "$(hash "$waa_s_player" 2>/dev/null)" = "$WAA_PLAYER_SHA256" ]; then waa_s_pinned=1; fi
     for waa_s in $WAA_STREAM_FILES; do
         case "$waa_s" in aap-ucp.*) waa_s_live=$ROOT/etc/aap_system_attributes_UCP.xml;; *) waa_s_live=$ROOT/etc/aap_system_attributes.xml;; esac
         waa_s_out=$BASE/waa/$waa_s
-        if [ -L "$waa_s_live" ] || [ ! -f "$waa_s_live" ] || ! waa_derive "$waa_s_live" aac "$waa_s_out"; then
+        if [ "$waa_s_pinned" != 1 ] || [ -L "$waa_s_live" ] || [ ! -f "$waa_s_live" ] || ! waa_derive "$waa_s_live" aac "$waa_s_out"; then
             remove_entry "$waa_s_out" || return 1
         fi
     done

@@ -300,10 +300,17 @@ static void minute_row(int end)
     /* H8: the arrival gaps above 100/250/500 ms and the key-frame count are
      * cumulative in the preload; publish their deltas and the first frame's
      * stamp at every minute, including on a drive that ends with a power cut. */
-    static long long base_g[3], base_keys;
+    static long long base_g[3], base_keys, base_rec[2] = {-1, -1};
     long long g100 = num("gap100", -1), g250 = num("gap250", -1), g500 = num("gap500", -1);
     long long keys = num("keys", -1), first_ms = num("first_ms", -1);
     if (g100 >= 0 && g250 >= 0 && g500 >= 0 && keys >= 0) {
+        /* a new record (the next session's sid, a new aap_service's pid) counts from zero */
+        long long rec[2] = {num("pid", -1), num("sid", -1)};
+        if (memcmp(rec, base_rec, sizeof rec)) {
+            memset(base_g, 0, sizeof base_g);
+            base_keys = 0;
+            memcpy(base_rec, rec, sizeof rec);
+        }
         long long d[3] = {g100 - base_g[0], g250 - base_g[1], g500 - base_g[2]};
         for (unsigned i = 0; i < 3; i++)
             if (d[i] < 0) d[i] = 0;

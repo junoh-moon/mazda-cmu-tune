@@ -84,6 +84,28 @@ class VideoRows(unittest.TestCase):
         self.assertTrue(any(r[1].startswith("video_worst sid=1 at=") and " in=3 out=3 kib=10" in r[1]
                             for r in rows), rows)
 
+    def test_gap_deltas_restart_with_a_new_record(self):
+        """H8 note (adv17): g= and keys= are deltas of the preload record's cumulative counts. A new record
+        (the next session's sid, or a new aap_service's pid) counts from zero: its first minute must not be
+        compared with the previous record's totals (which clamped it to g=0/0/0 keys=0)."""
+        ones = {s: 30 for s in range(100, 160)}
+        a = state(160, ones, ones, ones, ones, sid=1, keys=12, gap100=5, gap250=2, gap500=1)
+        later = {s: 30 for s in range(500, 560)}
+        b = state(560, later, later, later, later, sid=2, keys=3, gap100=2, gap250=1, gap500=0)
+        c = state(960, {s: 30 for s in range(900, 960)}, {s: 30 for s in range(900, 960)},
+                  {s: 30 for s in range(900, 960)}, {s: 30 for s in range(900, 960)},
+                  pid=5151, sid=1, keys=4, gap100=1, gap250=0, gap500=0)
+        rows = self.run_script(["t 100000", "s wireless active", f"w {a}", "t 161500", "s wireless minute",
+                                "t 162000", "s wireless end",
+                                "t 500000", "s wireless active", f"w {b}", "t 561500", "s wireless minute",
+                                "t 562000", "s wireless end",
+                                "t 900000", "s wireless active", f"w {c}", "t 961500", "s wireless minute"])
+        minutes = [r[1] for r in rows if r[1].startswith("video transport=wireless n=60")]
+        self.assertEqual(len(minutes), 3, rows)
+        self.assertTrue(minutes[0].endswith(" g=5/2/1 keys=12"), minutes[0])
+        self.assertTrue(minutes[1].endswith(" g=2/1/0 keys=3"), minutes[1])
+        self.assertTrue(minutes[2].endswith(" g=1/0/0 keys=4"), minutes[2])
+
     def test_minutes_stall_quiet_lost_and_session_end(self):
         # A minute with a stall: 30 frames a second arrive, then 12, 0, 0, 5 (the display one fewer, then
         # 10, 0, 0, 3); a 412 KiB second and a 96 KiB frame in second 130.

@@ -493,7 +493,7 @@ after a power cut). Every value is under 24 characters; every row fits the 383-b
 | `stream_stop gen sess n dur act_ms stop_ms units own_nz0 own_nz dev_nz resc_wait session` | a finished Start (a jump of `n` folds several) | Start | 1 s poll when `ls_n` grows, ≤6/minute | a Start unfinished at the cut; earlier finished Starts already on flash |
 | `stream_verdict ... dev_nz act_ms commit=<ok\|fail>` | verdict evidence and strike/mode write result | process/session | 1 s poll, end | none once the row was synced; `commit` tells whether strike 2's mode write landed |
 | `stream selftest ... / stream_selftest ...` | boot's saved mode and why, strike+PCM state, `strike_boot=same\|other` | boot | daemon start | nothing (durable files); the boot of the mode write is not known (no boot stamp in `stream-mode`) |
-| `video ... g=<over100>/<250>/<500> keys=<n>` | arrival-gap deltas and key frames | session | each minute | the current minute |
+| `video ... g=<over100>/<250>/<500> keys=<n>` | arrival-gap deltas and key frames since the previous minute of the same preload record (a new sid or pid counts from zero) | session | each minute | the current minute |
 | `video_worst sid at in out kib <context>` | one sub-10-fps non-idle second, context capped at 80 B | minute | at most one per minute | the current minute's stutter second |
 | `projection_activated connected_ms vwin=<state>` | video window in force | session | activation | nothing (the row is event-durable) |
 | `ap arp_first seen=1 flags=<hex>` | a neighbour was seen — never its address | AP start | event | nothing |

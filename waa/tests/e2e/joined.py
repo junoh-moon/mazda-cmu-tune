@@ -693,6 +693,28 @@ def activation(r, phone, mark, dm, connected, attempt_ms):
     stock_order(r, mark, dm, attempt_ms)
 
 
+# The v3 state lines the real preload publishes (waa/tests/aacfix gate, fault builds and receiver gate).
+# This harness has no media player, so the lines stand in for what the preload observed; the audio path
+# itself is proved by the aacfix and receiver gates with the stock library under qemu.
+V3_HEALTHY = ("aacfix=1 gen=30 sess=1 offer=aac offer_why=- advert=aac path=own own_units=142 own_pcm=573440 "
+              "own_first_ms=122 own_err=0 own_wait=0 rescued=140 resc_ok=140 resc_wait=0 own_drop=0 own_cpu_ms=1234 "
+              "first_write_ms=150 switch=0 switch_why=- verdict=- verdict_why=- win_units=0 win_out=0 "
+              "own_rebuild=0 stop_ms_max=612 dev_nz=140 own_nz=142 xrun=0 own_q_max=2 "
+              "own_sched=2/16>other own_aff=0x3 verdict_ms=0\n")
+# OWN_CHAIN="aacparse ! beepdec ! audioresample ! identity drop-probability=1.0": one rebuild, then
+# the second pipeline fails before any PCM (win_units >= 141, win_out 0) and the process verdicts.
+V3_NOOUT = ("aacfix=1 gen=30 sess=1 offer=aac offer_why=- advert=pcm path=own own_units=235 own_pcm=0 "
+            "own_first_ms=-1 own_err=1 own_wait=0 rescued=0 resc_ok=0 resc_wait=0 own_drop=0 own_cpu_ms=100 "
+            "first_write_ms=-1 switch=0 switch_why=- verdict=aac-dead verdict_why=own-noout "
+            "win_units=235 win_out=0 own_rebuild=1 stop_ms_max=612 dev_nz=0 own_nz=235 xrun=0 own_q_max=141 "
+            "own_sched=2/16>other>fail own_aff=0x3 verdict_ms=12345\n")
+V3_PCM = ("aacfix=1 gen=30 sess=1 offer=aac offer_why=- advert=aac path=pcm own_units=0 own_pcm=0 "
+          "own_first_ms=-1 own_err=0 own_wait=0 rescued=71 resc_ok=71 resc_wait=0 own_drop=0 own_cpu_ms=0 "
+          "first_write_ms=-1 switch=0 switch_why=- verdict=- verdict_why=- win_units=0 win_out=0 "
+          "own_rebuild=0 stop_ms_max=612 dev_nz=0 own_nz=0 xrun=0 own_q_max=0 "
+          "own_sched=2/16>other own_aff=0x3 verdict_ms=0\n")
+
+
 def exercise(r, args, product, scenario):
     cold = scenario == "E3"
     r.variant = scenario
@@ -829,7 +851,7 @@ def exercise(r, args, product, scenario):
             st = state_file.read_text() if state_file.exists() else "(no state)"
             require(mode.read_text() == "stock\nwhy=selftest-error\n", "the self-test decision was lifted")
             print(f"STREAM E2-aac-fail: PCM advert, preload {st.strip()}", flush=True)
-        if r.variant in ("E2-aac", "E2-aac-switch"):
+        if r.stream:
             # The fake phone received the preload's real AAC-only discovery (ONE media sink, AAC-LC).
             _, sinks = stream.services(actor.discovery)
             media = [(ch, c) for ch, c, s, a, _ in sinks if s == "MEDIA"]
@@ -837,55 +859,51 @@ def exercise(r, args, product, scenario):
             sw = (r.rig.tmp / "waa-aac/chswap").read_text().split()
             require(sw[:1] == ["aac-only"], f"the real preload did not patch the codec list: {sw}")
             print(f"DISCOVERY E2-aac: one media sink {media}, chswap {' '.join(sw[:2])}", flush=True)
-        if r.variant == "E2-aac-verdict":
-            # The adapter publishes a verdict mid-session; the daemon writes stock within 2 s WITHOUT
-            # ending the session (SPEC.md "The design" 5).
-            # the preload's real verdict line (REPORT-3-preload.md): advert already pcm, stock path, switch=1
-            (r.rig.tmp / "waa-aac/state").write_text(
-                "aacfix=1 gen=30 sess=1 offer=aac offer_why=- advert=pcm path=stock own_units=235 own_pcm=0 "
-                "own_first_ms=-1 own_err=1 own_wait=0 rescued=0 resc_ok=0 resc_wait=0 own_drop=0 own_cpu_ms=0 "
-                "first_write_ms=-1 switch=1 switch_why=stock-noout verdict=aac-dead verdict_why=stock-noout "
-                "win_units=235 win_out=0 xrun=0 own_q_max=0 own_sched=- own_aff=- verdict_ms=12345\n")
-            wait_for(lambda: "stream_verdict why=stock-noout strike=1 at=12345" in r.logs_only()[actor.dm:], 2)
+        if r.variant == "E2-aac-noout":
+            # The aacfix gate's fault build (OWN_CHAIN="aacparse ! beepdec ! audioresample ! identity
+            # drop-probability=1.0") rebuilds once, then fails before any PCM. The daemon records one
+            # strike within 2 s and leaves this session up; mode stays aac.
+            (r.rig.tmp / "waa-aac/state").write_text(V3_NOOUT)
+            wait_for(lambda: "stream_verdict why=own-noout strike=1 at=12345" in r.logs_only()[actor.dm:], 2)
             require(mode.read_text() == "aac\n", "the first strike lowered the mode: " + mode.read_text())
-            require(re.search(r"stream_verdict why=stock-noout strike=1 at=12345 session=wireless", r.logs_only()[actor.dm:]),
+            require(re.search(r"stream_verdict why=own-noout strike=1 at=12345 session=wireless", r.logs_only()[actor.dm:]),
                     "no stream_verdict row:\n" + r.logs_only()[actor.dm:][-1500:])
             require("shim_ended" not in r.logs_only()[actor.dm:], "the verdict ended the session")
-            print("STREAM E2-aac-verdict: first strike recorded within 2 s, mode aac, session still up", flush=True)
+            print("STREAM E2-aac-noout: one rebuild, own-noout, strike 1, mode aac, session still up", flush=True)
         drop()
-        if r.variant in ("E2-aac", "E2-aac-switch"):
-            # The preload's REAL state lines (support/REPORT-3-preload.md). Publish after the phone's
-            # drop so its deinit cannot overwrite them before the daemon's session-end read. This
-            # harness has no real player; the receiver gate proves the audio itself.
-            line = ("aacfix=1 gen=30 sess=1 offer=aac offer_why=- advert=aac path=own own_units=142 own_pcm=573440 "
-                    "own_first_ms=122 own_err=0 own_wait=0 rescued=140 resc_ok=140 resc_wait=0 own_drop=0 "
-                    "own_cpu_ms=1234 first_write_ms=150 switch=0 switch_why=- verdict=- verdict_why=- win_units=0 "
-                    "win_out=0 xrun=0 own_q_max=2 own_sched=1/0 own_aff=2 verdict_ms=0\n"
-                    if r.variant == "E2-aac" else
-                    "aacfix=1 gen=30 sess=1 offer=aac offer_why=- advert=aac path=stock own_units=4 own_pcm=0 "
-                    "own_first_ms=-1 own_err=1 own_wait=0 rescued=0 resc_ok=0 resc_wait=0 own_drop=0 own_cpu_ms=0 "
-                    "first_write_ms=-1 switch=1 switch_why=- verdict=- verdict_why=- win_units=0 win_out=0 xrun=0 "
-                    "own_q_max=0 own_sched=- own_aff=- verdict_ms=0 "
-                    "starts=1 wrapped=4 start_ms=1000 playing_ms=1600 playing=1\n")
-            (r.rig.tmp / "waa-aac/state").write_text(line)
+        if r.variant == "E2-aac":
+            # A strike from another boot must be cleared by a healthy v3 session (141 units, half the
+            # eligible PCM, a rescue accept, no verdict). Publish after the drop so the preload's
+            # deinit cannot overwrite the line before the daemon's session-end read.
+            strike = r.rig.dp / "mx5-aa-dr/waa/aac-strike"
+            strike.write_text("n=1 boot=boot-0 pcm=0\n")
+            (r.rig.tmp / "waa-aac/state").write_text(V3_HEALTHY)
+        if r.variant == "E2-aac-pcm":
+            (r.rig.tmp / "waa-aac/state").write_text(V3_PCM)
         r.logged(r"shim_ended reason=disconnected", actor.dm)
         r.logged("transport=wireless sample=end", actor.dm)
         r.wait_state(lambda s: s["ready"] == "1", "cleanup confirmed")
         actor.quiet(0.5)
         actor.close()
-        if r.variant == "E2-aac-verdict":
+        if r.variant == "E2-aac":
+            require("stream_strike cleared" in r.logs_only()[actor.dm:], "a healthy v3 session did not clear the strike")
+            require(not (r.rig.dp / "mx5-aa-dr/waa/aac-strike").exists(), "the strike file survived health")
+        if r.variant == "E2-aac-noout":
             require(mode.read_text() == "aac\n", "the session's end changed the first-strike mode")
             verdict_rows = [line for line in r.logs_only().splitlines() if "stream_verdict" in line]
-            require("stream_verdict why=stock-noout strike=1 at=12345 session=wireless win_units=235 win_out=0" in r.logs_only(),
+            require("stream_verdict why=own-noout strike=1 at=12345 session=wireless win_units=235 win_out=0" in r.logs_only(),
                     "no wireless verdict row (found {}):\n{}".format(
                         verdict_rows, "\n".join(verdict_rows) + r.logs_only()[-800:]))
-            require("stream-aac gen=30 sess=1 advert=pcm path=stock own_units=235 own_pcm=0 own_first_ms=-1 "
-                    "own_err=1 own_wait=0 rescued=0 resc_ok=0 resc_wait=0 switch=1 switch_why=stock-noout "
-                    "verdict=aac-dead verdict_why=stock-noout offer_why=- session=wireless" in r.logs_only(),
+            require("stream-aac gen=30 sess=1 advert=pcm path=own own_units=235 own_pcm=0 own_first_ms=-1 "
+                    "own_err=1 own_wait=0 rescued=0 resc_ok=0 resc_wait=0 switch=0 switch_why=- "
+                    "verdict=aac-dead verdict_why=own-noout offer_why=- session=wireless" in r.logs_only(),
                     "no wireless verdict stream-aac row:\n" + r.logs_only()[-1500:])
-            return
+            require("stream-aac2 gen=30 sess=1 verdict_ms=12345 own_drop=0 own_cpu_ms=100 first_write_ms=-1 "
+                    "win_units=235 win_out=0 xrun=0 own_q_max=141 own_rebuild=1 stop_ms_max=612 dev_nz=0 "
+                    "own_nz=235 own_sched=2/16>other>fail own_aff=0x3 idle_err=0 session=wireless" in r.logs_only(),
+                    "no verdict stream-aac2 row with own_rebuild:\n" + r.logs_only()[-1500:])
         second = Actor(r)
-        second.session()
+        drop2 = second.session()
         require(second.arm_gen == actor.arm_gen, "BLM generation changed between E2 sessions")
         if r.stream:
             st = r.state()
@@ -899,19 +917,39 @@ def exercise(r, args, product, scenario):
                         "own_first_ms=122 own_err=0 own_wait=0 rescued=140 resc_ok=140 resc_wait=0 switch=0 "
                         "switch_why=- verdict=- verdict_why=- offer_why=- session=wireless" in r.logs_only(),
                         "no real own-path stream-aac row:\n" + r.logs_only()[-1500:])
-                require("stream-aac2 gen=30 sess=1 verdict_ms=0 own_drop=0 own_cpu_ms=1234 first_write_ms=150 win_units=0 "
-                        "win_out=0 xrun=0 own_q_max=2 own_sched=1/0 own_aff=2 idle_err=0 session=wireless" in r.logs_only(),
-                        "no real own-path measurement row:\n" + r.logs_only()[-1500:])
-            else:  # E2-aac-switch
-                row = r.logged(r"^\d+ stream mode=aac xml=derived media=aac aac_frames=4 aac_err=0 aac_starts=1 "
-                               r"playing=1 next=aac why=- misses=0 aac_bytes=0 pcm_bytes=0 audio_ms=0 gap200=0 "
-                               r"gap1000=0 gap_max=0 gap_at=- push_wait=0 wait_run=0$", actor.dm)
-                require("stream-aac gen=30 sess=1 advert=aac path=stock own_units=4 own_pcm=0 own_first_ms=-1 "
-                        "own_err=1 own_wait=0 rescued=0 resc_ok=0 resc_wait=0 switch=1 switch_why=- verdict=- "
-                        "verdict_why=- offer_why=- session=wireless" in r.logs_only(),
-                        "no real switch stream-aac row:\n" + r.logs_only()[-1500:])
-            require(mode.read_text() == "aac\n", "stream-mode changed")
-            print(f"STREAM E2-aac: real preload advert + own-path line; daemon row: {row[0].split(' ', 1)[1]}", flush=True)
+                require("stream-aac2 gen=30 sess=1 verdict_ms=0 own_drop=0 own_cpu_ms=1234 first_write_ms=150 "
+                        "win_units=0 win_out=0 xrun=0 own_q_max=2 own_rebuild=0 stop_ms_max=612 dev_nz=140 "
+                        "own_nz=142 own_sched=2/16>other own_aff=0x3 idle_err=0 session=wireless" in r.logs_only(),
+                        "no real own-path measurement row with the SPEC3 keys:\n" + r.logs_only()[-1500:])
+                print(f"STREAM E2-aac: real preload v3 advert and healthy line, strike cleared; daemon row: "
+                      f"{row[0].split(' ', 1)[1]}", flush=True)
+            if r.variant == "E2-aac-noout":
+                # The same failing build on a second boot: a fresh strike file makes this verdict strike 2.
+                (r.rig.dp / "mx5-aa-dr/waa/aac-strike").write_text("n=1 boot=boot-0 pcm=0\n")
+                (r.rig.tmp / "waa-aac/strike-recorded").unlink(missing_ok=True)
+                (r.rig.tmp / "waa-aac/state").write_text(
+                    V3_NOOUT.replace("sess=1", "sess=2").replace("verdict_ms=12345", "verdict_ms=12346"))
+                wait_for(lambda: mode.read_text() == "stock\nwhy=aac-dead\n", 3)
+                require("stream_verdict why=own-noout strike=2 at=12346 session=wireless" in r.logs_only()[second.dm:],
+                        "the second boot did not lower the mode:\n" + r.logs_only()[second.dm:][-1500:])
+                print("STREAM E2-aac-noout: second boot, strike 2 -> stock why=aac-dead", flush=True)
+            if r.variant == "E2-aac-pcm":
+                # Second wireless session with PCM at the AAC sink: two in a row settle on phone-pcm.
+                (r.rig.tmp / "waa-aac/state").write_text(V3_PCM.replace("sess=1", "sess=2"))
+                (r.rig.tmp / "waa-aac/state").write_text(
+                    V3_PCM.replace("sess=1", "sess=2").replace("rescued=71 resc_ok=71", "rescued=142 resc_ok=142"))
+                drop2()
+                # the mode write happens just before the session's stream row, so wait for that row
+                r.logged(r"stream mode=aac xml=derived media=pcm .* next=stock why=phone-pcm", second.dm)
+                require(mode.read_text() == "stock\nwhy=phone-pcm\n",
+                        "two wireless PCM sessions did not settle on phone-pcm: " + mode.read_text())
+                print("STREAM E2-aac-pcm: two wireless PCM sessions -> stock why=phone-pcm", flush=True)
+            if r.variant == "E2-aac":
+                require(mode.read_text() == "aac\n", "stream-mode changed")
+            if r.variant == "E2-aac-noout":
+                require(mode.read_text() == "stock\nwhy=aac-dead\n", "the second-boot mode changed")
+            if r.variant == "E2-aac-pcm":
+                require(mode.read_text() == "stock\nwhy=phone-pcm\n", "phone-pcm mode changed")
     if scenario == "E3":
         require(actor.link.received == [9, 1, 3], "unexpected held-link frame sequence")
         require(r.logs_only().count("hold_write_ms=") == 1 and "offer_after_hold_ms=" in r.logs_only(),
@@ -1023,7 +1061,7 @@ def main():
         parser.add_argument("--" + name, required=True, type=Path)
     for name in ("qemu", "proot", "cross"):
         parser.add_argument("--" + name, required=True)
-    scenarios = ["E1", "E2", "E2-aac", "E2-aac-switch", "E2-aac-verdict", "E2-aac-wired", "E2-aac-fail", "E3", "E4", "E5a", "E5b", "E5c",
+    scenarios = ["E1", "E2", "E2-aac", "E2-aac-noout", "E2-aac-pcm", "E2-aac-wired", "E2-aac-fail", "E3", "E4", "E5a", "E5b", "E5c",
                  "E6-armed", "E6", "E7-late-hf", "E7-no-hf", "E8-late-video", "E8-slow-bca", "E9-daemon-pause",
                  "E10-hf-withdrawn", "E10-hf-recovers"]
     parser.add_argument("--scenarios", nargs="+", choices=scenarios, default=scenarios)

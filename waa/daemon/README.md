@@ -324,7 +324,7 @@ time is the same monotonic clock as the row's leading number. The daemon never c
 (absent = stock).
 Gates: `make -C waa test-stream test-storage`, the packaging modules for INSTALL/TURN ON, the ARM
 daemon build and `waa/tests/daemon/selftest_live.py` with the real script under the stock ash. The
-e2e cases `E2-aac`, `E2-aac-switch`, `E2-aac-verdict`, `E2-aac-wired` and `E2-aac-fail` drive the
+e2e cases `E2-aac`, `E2-aac-noout`, `E2-aac-pcm`, `E2-aac-wired` and `E2-aac-fail` drive the
 rows through the stock receiver with the real preload (the e2e harness has no real player: the
 receiver gate proves the audio path).
 

@@ -859,6 +859,35 @@ static void pcm_and_wired(void)
     printf("ok phone-pcm needs two wireless sessions; two wired sessions are not connection misses\n");
 }
 
+/* B01: PCM arrived at the AAC-only media sink, but the rescue player could not init/start, so
+ * `rescued` and `resc_ok` stay 0: the old rule saw no vote at all and called the session "none".
+ * `pcm_bytes` is incremented by the preload's PCM-into-AAC-sink hook BEFORE it tries the rescue
+ * player (aacfix.c:964-969), so it is the arrival evidence. Two such wireless sessions in a row
+ * must settle on phone-pcm and the summary row must call them PCM. */
+static void pcm_arrival(void)
+{
+    char aac[512], shim[512];
+    const char *mode = getenv("WAA_STREAM_MODE");
+    snprintf(aac, sizeof aac, "%s/state", getenv("WAA_AAC_DIR"));
+    snprintf(shim, sizeof shim, "%s/state", getenv("WAA_DIR"));
+    put(shim, "gen=x seq=1 ready=1 xml=derived stream=aac xml_why=ok\n");
+    unlink(strike_path()); unlink(flag_path());
+    put(mode, "aac\n");
+    put(aac, "aacfix=1 pid=42 gen=4242 sess=1 advert=aac path=none pcm_bytes=0 rescued=0 verdict=-\n");
+    stream_offer_start();
+    put(aac, "aacfix=1 pid=42 gen=4242 sess=1 advert=aac path=pcm pcm_bytes=2457600 rescued=0 resc_ok=0 "
+             "own_units=0 wrapped=0 adts=0 starts=0 verdict=- verdict_ms=0\n");
+    stream_session_end(1, 1, "wireless");
+    CHECK(!strcmp(mode_text(), "aac\n") &&
+          has_row("stream mode=aac xml=derived media=pcm aac_frames=0 aac_err=0 aac_starts=0 playing=0 next=aac why=-"),
+          "PCM arrival with no rescue player was not read as a PCM session: %s", mode_text());
+    put(aac, "aacfix=1 pid=42 gen=4242 sess=2 advert=aac path=pcm pcm_bytes=4915200 rescued=0 resc_ok=0 "
+             "own_units=0 wrapped=0 adts=0 starts=0 verdict=- verdict_ms=0\n");
+    stream_session_end(1, 1, "wireless");
+    CHECK(!strcmp(mode_text(), "stock\nwhy=phone-pcm\n"), "two PCM-arrival sessions did not lower: %s", mode_text());
+    printf("ok PCM at the AAC-only sink is a PCM session even when the rescue player never started\n");
+}
+
 /* Codex A10 / Fable N5: one row then back off on a failed mode write, and unique temp names. */
 static void write_failure(void)
 {
@@ -1332,6 +1361,8 @@ int main(int argc, char **argv)
         healthy_v3();
     else if (argc > 1 && !strcmp(argv[1], "writefail"))
         write_failure();
+    else if (argc > 1 && !strcmp(argv[1], "pcmarrival"))
+        pcm_arrival();
     else if (argc > 1 && !strcmp(argv[1], "selftest-race")) {
         /* A child that prints pass and exits a moment later: the old parent read the line, killed the
          * process group and called the resulting signal 9 a timeout. */

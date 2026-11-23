@@ -10,11 +10,13 @@
  *     everything: stock, why=<reason>. The 1 s poll (stream_verdict_check) writes it in the running session
  *     with a stream_verdict row; nothing ends the session. Worst case (self-test passed, both paths fail):
  *     this session's music is silent, the next session/start is PCM.
- *   - PCM sent into the AAC-only media sink (path=pcm, rescued>0 and NO AAC unit: no own_units, no
- *     wrapped/ADTS frames) -> stock, why=phone-pcm after the session (SPEC.md "The design" 4). The
- *     preload counts EVERY rescue-player buffer in rescued, including the PCM its own decoder produced:
- *     a healthy path=own (own_pcm>0) session stays aac, whatever rescued says; the older counter rules
- *     below are not applied to a path-bearing state either. SPEC3 removed the stock fallback path:
+ *   - PCM sent into the AAC-only media sink (path=pcm, fresh pcm_bytes at that sink and NO AAC unit:
+ *     no own_units, no wrapped/ADTS frames) -> stock, why=phone-pcm after the session (SPEC.md "The
+ *     design" 4). pcm_bytes is the preload's arrival counter, written before the rescue player is
+ *     built, so a session with a rescue player that cannot start still votes. The preload counts EVERY
+ *     rescue-player buffer in rescued, including the PCM its own decoder produced: a healthy path=own
+ *     (own_pcm>0) session stays aac, whatever rescued says; the older counter rules below are not
+ *     applied to a path-bearing state either. SPEC3 removed the stock fallback path:
  *     the preload publishes only path=none|own|pcm, switch=0 and switch_why=-.
  *   - the older counter rules remain for an adapter that reports no path (aac-error, aac-oversize,
  *     aac-bad-config, aac-no-config, aac-not-playing, aac-push-wait, aac-unknown-player); push_fail is no
@@ -180,8 +182,11 @@ void stream_decide(const struct stream_in *in, struct stream_out *out)
     if (!strcmp(in->path, "own") && in->own_units > 0)
         frames = in->own_units;
     out->aac_frames = frames;
-    out->media = frames > 0 ? "aac" : in->pcm_media_pushes > 0 || in->rescued > 0 ? "pcm" : in->starts > 0 ? "aac"
-               : in->pcm_media_players > 0 ? "pcm" : "none";
+    /* B01: pcm_bytes is the preload's arrival counter for PCM pushed into the AAC-only sink; it is
+     * incremented before the rescue player is built, so it still shows arrival when the rescue player
+     * could not start and `rescued`/`resc_ok` stay 0. The summary must call such a session PCM. */
+    out->media = frames > 0 ? "aac" : in->pcm_bytes > 0 || in->pcm_media_pushes > 0 || in->rescued > 0 ? "pcm"
+               : in->starts > 0 ? "aac" : in->pcm_media_players > 0 ? "pcm" : "none";
     out->player = in->starts > 0 && in->pcm_starts > 0 ? "both" : in->starts > 0 ? "aac" : in->pcm_starts > 0 ? "pcm" : "none";
     /* The preload opened the live file because this unit's self-test marker was not pass. The marker
      * rules (INSTALL / the daemon's own re-run) already own the mode: report why on the row, but write
@@ -203,10 +208,13 @@ void stream_decide(const struct stream_in *in, struct stream_out *out)
     /* A verdict is a strike, not an immediate switch: the mode is lowered only at the second strike on
      * another boot (SPEC2 principle 5). The strike itself was recorded by the poll or the end path. */
     const char *bad = verdict && in->verdict_fresh && in->strike_n >= 2 ? verdict : 0;
-    /* PCM at the AAC-only sink in a WIRELESS session: the phone's choice, not a decoder fault. Two sessions
-     * in a row are needed; wired sessions never count. */
-    if (!verdict && in->accepted && in->wireless && !strcmp(in->path, "pcm") && in->rescued > 0 &&
-        !in->own_units && !frames && in->pcm_run >= 2) {
+    /* PCM at the AAC-only sink in a WIRELESS session: the phone's choice, not a decoder fault. B01: the
+     * vote rests on fresh PCM BYTES at that sink (pcm_bytes, a process counter read as this session's
+     * delta) with no AAC unit, not on `rescued`: a rescue player that cannot init/start leaves every
+     * buffer before that count and the drive silent without any vote. Two sessions in a row are needed;
+     * wired sessions never count. */
+    if (!verdict && in->accepted && in->wireless && !strcmp(in->path, "pcm") &&
+        (in->pcm_bytes > 0 || in->rescued > 0) && !in->own_units && !frames && in->pcm_run >= 2) {
         bad = "phone-pcm";
         out->misses = 0;
     }
@@ -560,8 +568,8 @@ static int gather(struct stream_in *in_, long long v[NKEYS], int accepted, int c
     strike_read(&n, boot, &pcm, why);
     in.strike_n = n;
     long long frames = in.wrapped + in.adts;
-    int pcm_session = in.wireless && in.accepted && !strcmp(in.path, "pcm") && in.rescued > 0 &&
-                      !in.own_units && !frames && !strcmp(in.verdict, "-");
+    int pcm_session = in.wireless && in.accepted && !strcmp(in.path, "pcm") &&
+                      (in.pcm_bytes > 0 || in.rescued > 0) && !in.own_units && !frames && !strcmp(in.verdict, "-");
     in.pcm_run = pcm_session ? pcm + 1 : 0;
     *in_ = in;
     return have;

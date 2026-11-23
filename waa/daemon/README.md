@@ -323,6 +323,10 @@ widths (U7/L10; `test_no_row_can_be_cut`) the maxima are `stream` 374, `stream-a
 
 `stream-aac2 gen=<pid> sess=<n> verdict_ms=<ms> own_drop=<n> own_cpu_ms=<n> first_write_ms=<ms|-1> win_units=<n> win_out=<n> xrun=<n> own_q_max=<n> own_rebuild=<n> stop_ms_max=<ms> dev_nz=<frames> own_nz=<units> own_sched=<policy>/<prio>[>other][>fail] own_aff=<mask> idle_err=<n> session=<wireless|wired> [sample=minute]`
 
+The minute forms (`sample=minute`) leave out the constants `own_wait`, `switch=0 switch_why=-` (stream-aac) and the
+session's `own_sched`/`own_aff` (stream-aac2, written at the early sample and the end); the bytes pay for the
+changing fields of the minute `stream-aac3` (DECISIONS-MEAS H3, adv17 C4).
+
 Definitions (SPEC2's additive keys plus SPEC3's; `gen` is the `aap_service` pid and `sess` its 1-based
 session count): `resc_ok`/`resc_wait` are accepted/refused rescue-player buffers, `rescued` is EVERY
 buffer handed to it (own-path buffers included), `own_drop` units dropped to bound the appsrc queue,
@@ -490,7 +494,7 @@ after a power cut). Every value is under 24 characters; every row fits the 383-b
 | row | keys | scope | written | a power cut loses |
 |---|---|---|---|---|
 | `stream-aac`, `stream-aac2` | the two path-evidence rows below; `sample=early\|minute` added | session | early, each minute, end | the current unsynced minute; an early sample keeps the first 20 s |
-| `stream-aac3 gen sess starts stops rx aac_bytes pcm_bytes audio_ms gap200 gap1000 gap_max gap_at act_ms act_max own_fail own_nz0 pi pcm_vote sample session` | arrival bytes, gaps, activation delay, PI, phone-pcm vote shadow | session | early, end; the minute form keeps only `starts aac_bytes audio_ms gap200 gap1000 gap_max gap_at act_ms own_nz0` | nothing after the last synced sample; before phase 8 all of it was end-only |
+| `stream-aac3 gen sess starts stops rx aac_bytes pcm_bytes audio_ms gap200 gap1000 gap_max gap_at act_ms act_max own_fail own_nz0 pi pcm_vote sample session` | arrival bytes, gaps, activation delay, PI, phone-pcm vote shadow | session | early, end; each minute too, with every changing field (only `gen sess pi` are left to early/end) | nothing after the last synced sample; before phase 8 all of it was end-only |
 | `stream-repair ... [sample=early]` | slot repair, ASC, armed/offer/first, idle stock errors | session | early and end | the end copy only |
 | `stream_stop gen sess n dur act_ms stop_ms units own_nz0 own_nz dev_nz resc_wait session` | a finished Start (a jump of `n` folds several) | Start | 1 s poll when `ls_n` grows, ≤6/minute | a Start unfinished at the cut; earlier finished Starts already on flash |
 | `stream_verdict ... dev_nz act_ms commit=<ok\|fail>` | verdict evidence and strike/mode write result | process/session | 1 s poll, end | none once the row was synced; `commit` tells whether strike 2's mode write landed |

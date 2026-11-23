@@ -1295,12 +1295,17 @@ static void minute_rows(void)
              "own_sched=1/0 own_aff=2 verdict=- verdict_ms=0 switch=0 start_ms=1 playing=0\n");
     stream_session_check("wireless");
     stream_minute_row("wireless"); /* main.c does both at each minute sample */
+    /* C4 (adv17 codex F6): the minute form leaves out the constants (switch=0 switch_why=-, own_wait; the
+     * session's own_sched/own_aff stay on the early and end rows) and carries the CHANGING arrival
+     * fields on stream-aac3 instead (stops rx pcm_bytes act_max own_fail pcm_vote) */
     CHECK(has_row("stream-aac gen=4242 sess=1 advert=aac path=own own_units=142 own_pcm=573440 own_skip=0 own_first_ms=122 "
-                  "own_err=0 own_wait=0 rescued=140 resc_ok=140 resc_wait=0 switch=0 switch_why=- verdict=- "
+                  "own_err=0 rescued=140 resc_ok=140 resc_wait=0 verdict=- "
                   "verdict_why=- offer_why=- session=wireless sample=minute") &&
           has_row("stream-aac2 gen=4242 sess=1 verdict_ms=0 own_drop=0 own_cpu_ms=1234 first_write_ms=150 win_units=0 win_out=0 "
-                  "xrun=0 own_q_max=2 own_rebuild=0 stop_ms_max=0 dev_nz=0 own_nz=0 own_sched=1/0 own_aff=2 "
-                   "idle_err=0 session=wireless sample=minute"),
+                  "xrun=0 own_q_max=2 own_rebuild=0 stop_ms_max=0 dev_nz=0 own_nz=0 "
+                   "idle_err=0 session=wireless sample=minute") &&
+          has_row("stream-aac3 starts=0 stops=0 rx=0 aac_bytes=0 pcm_bytes=0 audio_ms=0 gap200=0 gap1000=0 gap_max=0 "
+                  "gap_at=0 act_ms=-1 act_max=-1 own_fail=- own_nz0=0 pcm_vote=0 sample=minute session=wireless"),
           "no minute stream-aac row with every SPEC2 key");
     stream_session_end(1, 1, "wireless");
     CHECK(!strcmp(mode_text(), "aac\n"), "the minute row changed the mode: %s", mode_text());
@@ -1397,11 +1402,11 @@ static void v3_state(void)
     pad_line(aac, V3_HEALTHY_BASE, 2040);
     stream_minute_row("wireless");
     CHECK(has_row("stream-aac gen=4242 sess=1 advert=aac path=own own_units=142 own_pcm=573440 own_skip=0 own_first_ms=122 "
-                  "own_err=0 own_wait=0 rescued=0 resc_ok=140 resc_wait=0 switch=0 switch_why=- verdict=- "
+                  "own_err=0 rescued=0 resc_ok=140 resc_wait=0 verdict=- "
                   "verdict_why=- offer_why=- session=wireless sample=minute") &&
           has_row("stream-aac2 gen=4242 sess=1 verdict_ms=0 own_drop=0 own_cpu_ms=12 first_write_ms=-1 "
                   "win_units=0 win_out=0 xrun=0 own_q_max=2 own_rebuild=0 stop_ms_max=612 dev_nz=140 own_nz=142 "
-                  "own_sched=2/16>other>fail own_aff=0xffffffff idle_err=0 session=wireless sample=minute"),
+                  "idle_err=0 session=wireless sample=minute"),
           "a 2040-byte healthy v3 line produced no minute row with every key");
     /* Phase 4's decision stands in v3: aac-he is a strike like aac-dead/aac-unknown-player, recorded
      * under its own verdict_why, and one strike keeps the mode aac. */

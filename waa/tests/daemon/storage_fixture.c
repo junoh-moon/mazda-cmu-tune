@@ -349,10 +349,12 @@ int main(int argc, char **argv)
             /* Fable S4: the two stream-aac key rows at each minute sample, at their widest (369/376 bytes
              * with SPEC3's four new keys): an ignition-off drive has no finish row, so the minute rows
              * are the only path evidence. */
-            car_row("stream-aac", 369);
-            car_row("stream-aac2", 376);
-            /* H3: the third row's minute form (constants only at early/end). */
-            car_row("stream-aac3", 213);
+            /* C4 (adv17): the minute forms without switch/switch_why/own_wait and own_sched/own_aff
+             * (50 and 45 bytes less at the widest) and the third row with its changing fields
+             * (stops rx pcm_bytes act_max own_fail pcm_vote: 95 bytes more; constants only at early/end) */
+            car_row("stream-aac", 319);
+            car_row("stream-aac2", 331);
+            car_row("stream-aac3", 308);
             /* The probe's row at the car's length with tonight's noise field. */
             note("radio sta=1 sig=-83 txr=72.2 ina=40 mcs=7 sgi=1 noise=-92 rtt=3.835/29.013/92.478 rx=3/3");
         }

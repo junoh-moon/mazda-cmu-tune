@@ -828,8 +828,10 @@ long receiver_rxq(void)
 }
 
 /* H9: ONE small /proc/stat read per second, only while a wireless session runs.
- * The four first ticks of a cpu line are user,nice,system,idle; we need idle only. */
-static ticks g_stat_last[2][4];
+ * F5: idle over all the ticks of the second (user, nice, system, idle, iowait, irq, softirq, steal; an
+ * older kernel's missing fields read 0): Wi-Fi softirq or a flash stall (iowait) is not idle. The first
+ * sample after link_start is the average since boot: it only sets the base (-1). */
+static ticks g_stat_last[2][8];
 static int g_stat_have;
 static void stat_idle(int out[2])
 {
@@ -843,15 +845,14 @@ static void stat_idle(int out[2])
         if (!strncmp(line, "cpu0 ", 5)) cpu = 0;
         else if (!strncmp(line, "cpu1 ", 5)) cpu = 1;
         if (cpu < 0) continue;
-        ticks t[4] = {0};
-        if (sscanf(line + 5, "%llu %llu %llu %llu", &t[0], &t[1], &t[2], &t[3]) == 4) {
-            ticks all = 0, idle = t[3];
-            for (unsigned i = 0; i < 4; i++) all += t[i];
-            all -= g_stat_have ? g_stat_last[cpu][0] + g_stat_last[cpu][1] +
-                                  g_stat_last[cpu][2] + g_stat_last[cpu][3] : 0;
-            idle -= g_stat_have ? g_stat_last[cpu][3] : 0;
-            if (all > 0)
-                out[cpu] = (int)(idle * 100 / all);
+        ticks t[8] = {0};
+        if (sscanf(line + 5, "%llu %llu %llu %llu %llu %llu %llu %llu", &t[0], &t[1], &t[2], &t[3], &t[4],
+                   &t[5], &t[6], &t[7]) >= 4) {
+            ticks all = 0, was = 0;
+            for (unsigned i = 0; i < 8; i++)
+                all += t[i], was += g_stat_last[cpu][i];
+            if (g_stat_have && all > was && t[3] >= g_stat_last[cpu][3])
+                out[cpu] = (int)((t[3] - g_stat_last[cpu][3]) * 100 / (all - was));
             memcpy(g_stat_last[cpu], t, sizeof t);
         }
     }

@@ -444,6 +444,25 @@ int main(int argc, char **argv)
         }
         return 0;
     }
+    if (!strcmp(argv[1], "idle")) {
+        /* F5: the /proc/stat lines of argv[2] (separated by '|', one per second) and, after each second,
+           the gap context of that very second on stdout. */
+        char path[600];
+        snprintf(path, sizeof path, "%s/stat", getenv("WAA_PROC"));
+        resource_sample("wireless", SAMPLE_ACTIVE);
+        for (char *save, *line = strtok_r(argv[2], "|", &save); line; line = strtok_r(NULL, "|", &save)) {
+            FILE *f = fopen(path, "w");
+            if (!f)
+                return 1;
+            fprintf(f, "cpu  0 0 0 0 0 0 0 0 0 0\n%s\n", line);
+            fclose(f);
+            int64_t until = INT64_MAX;
+            now += 1000;
+            link_tick(&until);
+            printf("[%s]\n", video_gap_context(now));
+        }
+        return 0;
+    }
     if (!strcmp(argv[1], "context")) {
         /* Seventy seconds of a session's per-second samples (wlan0 rx k*100 kbit/s in second k, the
            FIXTURE_DIAG answers), then the video state's gaps (argv[2]: the worst= list, at times relative to

@@ -1370,6 +1370,23 @@ class Storage(unittest.TestCase):
         self.assertIn('" top=', task.group(1))
         self.assertIn("!d[j].watched", task.group(1), "top= must name unwatched tasks only")
 
+    def test_idle_counts_every_busy_tick_and_skips_the_first_sample(self):
+        """F5 (adv17): idle= is idle over ALL the ticks of the second (user, nice, system, idle, iowait,
+        irq, softirq, steal). A second with 50 % Wi-Fi softirq and 50 % idle is idle=50, not 100. The
+        first sample after link_start is the average since boot: no idle= from it."""
+        (self.root / "proc").mkdir(exist_ok=True)
+        (self.root / "wlan/statistics").mkdir(parents=True, exist_ok=True)
+        first = "cpu0 100 0 100 800 0 0 0 0 0 0\ncpu1 100 0 100 800 0 0 0 0 0 0"
+        # second 2: +50 idle and +50 softirq on cpu0; +25 iowait, +25 irq, +50 idle on cpu1
+        second = "cpu0 100 0 100 850 0 0 50 0 0 0\ncpu1 100 0 100 850 25 25 0 0 0 0"
+        r = subprocess.run([FIXTURE, "idle", f"{first}|{second}"], cwd=self.root, env=self.env,
+                           capture_output=True, text=True, timeout=30)
+        self.assertEqual(r.returncode, 0, r)
+        lines = r.stdout.splitlines()
+        self.assertEqual(len(lines), 2, r.stdout)
+        self.assertNotIn("idle=", lines[0], "the first sample is the average since boot")
+        self.assertIn(" idle=50/50]", lines[1])
+
     def test_no_row_can_be_cut(self):
         """storage.c cuts a row at 383 bytes on flash (char line[384] with the newline): a cut row mis-parses,
         worse than a missing field. Each row kind at its widest must fit (hy4 item 2, adv14b2 codex Row

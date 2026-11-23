@@ -596,8 +596,8 @@ class Storage(unittest.TestCase):
     # log_key_row) nor listed here as ordinary fails the test: a new row must be classified when it is added.
     ORDINARY = {"admission_wait", "ap_child_reap_pending", "ap_supervisor_still_live", "bca", "bca_bad_signal",
                 "bca_idle", "bca_query", "bca_ready", "bca_refused", "bca_signal_seen", "lapse", "listen_address",
-                "listen_ready", "listen_reconcile", "listen_reply", "listen_sent", "no_dial_archives",
-                "recovery_wait", "rfcomm_second"}
+                "listen_ready", "listen_reconcile", "listen_reply", "listen_sent", "recovery_wait",
+                "rfcomm_second"}
     BULK = {"cpu", "irq", "memory", "task", "tcp", "wlan"}
     RECEIPT = {"oem_keep", "oem_keep_dir", "oem_keep_floor", "oem_keep_pruned", "oem_keep_stopped"}
     # note("%s", row) sites: the kinds their rows start with (checked against the sources' literals below)
@@ -639,7 +639,9 @@ class Storage(unittest.TestCase):
         self.assertEqual(self.ORDINARY - ordinary, set(), "listed as ordinary but key or no longer written")
         self.assertEqual(found["_detail"], self.BULK)
         self.assertEqual(found["_receipt"], self.RECEIPT)
-        for kind in ("stream_lowered", "memory_end", "shim_end_fallback", "clock", "vwin", "video_gap", "finish"):
+        # no_dial_archives: the touch screen's answer for a phone that never dialled (car/touch.sh, adv14c codex C3)
+        for kind in ("stream_lowered", "memory_end", "shim_end_fallback", "clock", "vwin", "video_gap", "finish",
+                     "no_dial_archives"):
             self.assertEqual(cls[kind], "key", kind)
 
     def test_session_end_and_exit_leave_the_outcome_and_the_loss_counts(self):
@@ -1145,6 +1147,20 @@ class Storage(unittest.TestCase):
         for row in rows:
             self.assertIn(" kbps=", row)
         self.assertEqual(sorted(int(re.search(r" ms=(\d+)", r)[1]) for r in rows), list(range(1991, 2001)))
+
+    def test_a_worsening_session_keeps_the_context_of_every_written_gap(self):
+        """adv14c codex C1, Fable F2: each minute's ten gaps longer than the last replace the preload's ten
+        longest. Captured gaps pushed out of that list before their row was admitted kept their slots; the 20
+        slots filled within minutes and the later, larger gaps were written without context although the ring
+        covered them when first seen. A gap that leaves the list gives its slot back."""
+        gap = "/{}/48213/27/1176/25/1390/1/15000/33"
+        worst = ",".join(f"{(10 + i) * 1000 + 500}{gap.format(1000 - i)}" for i in range(10))
+        rows = self.context_rows(worst, variant="worsening")
+        # three a minute for seven minutes, the rest of the final ten at the end
+        self.assertEqual(len(rows), 7 * 3 + 7, rows)
+        missing = [r.split(" video_gap ", 1)[1].split(" size=")[0] for r in rows if " kbps=" not in r]
+        self.assertEqual(missing, [])
+        self.assertEqual(sorted(int(re.search(r" ms=(\d+)", r)[1]) for r in rows)[-10:], list(range(7091, 7101)))
 
     def test_receiver_connection_is_the_aps_and_survives_a_brief_miss(self):
         """The per-second queue lookup takes the established connection on the receiver's port at the AP's

@@ -7,7 +7,8 @@
  *   - a video frame arrived -> the window stays; the short-session count clears;
  *   - no video frame although the stock player was played (the HMI gave AA the video focus; the phone's
  *     frames follow within a fraction of a second, car cmu-20261123-f7c4: PAUSED->PLAYING 0.27 s after the
- *     play) in a session CONNECTED for VWIN_JUDGE_MS or longer -> stock, why=vwin-no-video, whoever ended it;
+ *     play) in a session CONNECTED for VWIN_JUDGE_MS or longer -> stock, why=vwin-no-video, whoever ended it
+ *     (a record still open counts only when its play is 5 s old or the preload publishes frames: video.c);
  *   - no play in a long session: not judged (the owner on the stock screen; the car's v1.6.3 session had
  *     its first play 11.3 s after AA_CONNECTED, and a whole drive can have none);
  *   - no video frame although the stock player was played in a shorter CONNECTED session that the owner did not

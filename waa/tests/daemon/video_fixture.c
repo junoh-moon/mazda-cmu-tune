@@ -3,6 +3,8 @@
  *   t <ms>                         set the monotonic clock
  *   w <text>                       replace $WAA_AAC_DIR/video by <text> and a newline (by rename)
  *   rm                             remove $WAA_AAC_DIR/video
+ *   age <ms>                       set its modification time <ms> before the wall clock's now (the last
+ *                                  publication; video.c compares it with the wall clock at its read)
  *   s <transport> <active|minute|end>  video_sample, as resource_sample calls it
  *   b                              video_session_begin (main.c: the session reached CONNECTED)
  *   c                              video_session_count, printed as "count <rc> <pid> <frames> <starts>"
@@ -10,9 +12,12 @@
 #define _GNU_SOURCE
 #include "daemon.h"
 #include "video.h"
+#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 
 static int64_t now = 1000;
@@ -34,7 +39,16 @@ int main(void)
                 return 1;
         } else if (!strcmp(line, "rm"))
             unlink(path);
-        else if (!strcmp(line, "b"))
+        else if (!strncmp(line, "age ", 4)) {
+            long long ms = strtoll(line + 4, NULL, 10);
+            struct timespec t[2];
+            clock_gettime(CLOCK_REALTIME, &t[0]);
+            long long at = (long long)t[0].tv_sec * 1000 + t[0].tv_nsec / 1000000 - ms;
+            t[0].tv_sec = (time_t)(at / 1000), t[0].tv_nsec = (long)(at % 1000) * 1000000;
+            t[1] = t[0];
+            if (utimensat(AT_FDCWD, path, t, 0))
+                return 1;
+        } else if (!strcmp(line, "b"))
             video_session_begin();
         else if (!strcmp(line, "c")) {
             struct video_count v = {-9, -9, -9};

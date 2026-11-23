@@ -175,7 +175,7 @@ static void video_state(int last)
         return;
     long long sec = now / 1000;
     int at = snprintf(text, sizeof text,
-        "vidmon=1 pid=3733 resolved=1 probe=1 sid=1 ended=%d starts=1 frames=%lld out=%lld bytes=%lld keys=%lld "
+        "vidmon=1 pid=3733 resolved=1 pub=thread probe=1 sid=1 ended=%d starts=1 frames=%lld out=%lld bytes=%lld keys=%lld "
         "fails=0 frame_max=98765 gap100=123 gap250=45 gap500=6 gap_max=1234 gap_at=1000123456 out_gap100=234 "
         "out_gap250=56 out_gap500=7 out_max=2345 out_at=1000234567 first_ms=1000000500 last_ms=%lld sec=%lld",
         last, sec * 30, sec * 30, sec * 300000, sec / 2, (long long)now, sec);
@@ -210,7 +210,7 @@ static void car_video_state(int minute, int last)
     const char *dir = getenv("WAA_AAC_DIR");
     long long sec = now / 1000;
     int at = snprintf(text, sizeof text,
-        "vidmon=1 pid=3733 resolved=1 probe=1 sid=1 ended=%d starts=1 frames=%lld out=%lld bytes=%lld keys=%lld "
+        "vidmon=1 pid=3733 resolved=1 pub=thread probe=1 sid=1 ended=%d starts=1 frames=%lld out=%lld bytes=%lld keys=%lld "
         "fails=0 frame_max=131072 gap100=%d gap250=%d gap500=%d gap_max=1734 gap_at=%lld out_gap100=%d "
         "out_gap250=%d out_gap500=%d out_max=1802 out_at=%lld first_ms=1000001500 last_ms=%lld sec=%lld",
         last, sec * 25, sec * 25 - 40, sec * 250000, sec / 2, 9 * minute, 3 * minute, minute, (long long)now - 9000,
@@ -452,7 +452,7 @@ int main(int argc, char **argv)
             long long t = strtoll(g, &rest, 10);
             at += snprintf(worst + at, sizeof worst - at, "%s%lld%s", at ? "," : "", start + t, rest);
         }
-        at = snprintf(text, sizeof text, "vidmon=1 pid=3733 probe=1 sid=%d ended=0 starts=1 frames=1 out=1 bytes=1 "
+        at = snprintf(text, sizeof text, "vidmon=1 pid=3733 pub=thread probe=1 sid=%d ended=0 starts=1 frames=1 out=1 bytes=1 "
                       "keys=1 fails=0 frame_max=1 gap100=1 gap250=1 gap500=1 gap_max=1 gap_at=1 out_gap100=0 "
                       "out_gap250=0 out_gap500=0 out_max=0 out_at=0 first_ms=1 last_ms=1 sec=%lld",
                       max ? 99999 : 1, (long long)now / 1000);
@@ -483,6 +483,33 @@ int main(int argc, char **argv)
                 note("radio fill=%d", i);
             resource_sample("wireless", SAMPLE_MINUTE);
             now += 300000;
+        }
+        if (variant && !strcmp(variant, "worsening")) {
+            /* six more minutes, each with ten new gaps longer than the minute before's (the preload's ten
+               longest are replaced every minute), all inside the ring at their first minute sample
+               (adv14c codex C1, Fable F2) */
+            for (int m = 1; m <= 6; m++) {
+                for (int k = 0; k < 60; k++) {
+                    int64_t until = INT64_MAX;
+                    now += 1000;
+                    rx += 12500;
+                    car_rx(rx);
+                    link_tick(&until);
+                }
+                char *w = strstr(text, " worst=");
+                if (!w)
+                    return 4;
+                int n = (int)(w - text) + snprintf(w, sizeof text - (size_t)(w - text), " worst=");
+                for (int i = 0; i < 10; i++)
+                    n += snprintf(text + n, sizeof text - (size_t)n, "%s%lld/%d/48213/27/1176/25/1390/1/15000",
+                                  i ? "," : "", (long long)now - 55000 + i * 5000, 1000 * (m + 1) + 100 - i);
+                snprintf(text + n, sizeof text - (size_t)n, " oworst=- burst=0/0/0/0/0/0,0/0/0/0/0/0\n");
+                f = fopen("aac/video", "w");
+                if (!f || fputs(text, f) < 0 || fclose(f))
+                    return 3;
+                resource_sample("wireless", SAMPLE_MINUTE);
+            }
+            now += 1000;
         }
         resource_sample("wireless", SAMPLE_END);
         if (variant && !strcmp(variant, "wired")) {

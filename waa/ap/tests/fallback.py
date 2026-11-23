@@ -112,6 +112,18 @@ with tempfile.TemporaryDirectory(prefix="waa-ap-fallback-") as tmp:
     assert config_rows(rows) == ["hostapd_config profile=tuned reason=tuned-retry"], rows
     assert config.splitlines()[-4:] == tuned_lines, config
     assert not (d / TRY).exists(), rows   # it finished: the count starts again
+    # adv14c A1: a retry that reaches ready flushes the mark as cleared ("0") before the unlink.
+    # When that write fails, the row says the 2 on flash can come back with a power cut; the
+    # unlink still runs.
+    (d / TRY).write_text("1 retry\n")
+    (d / "bin/dd").write_text('#!/bin/sh\nin=$(cat)\n[ "$in" != 0 ] || exit 1\n'
+                              'printf "%s\\n" "$in" | /bin/dd "$@"\n')
+    (d / "bin/dd").chmod(0o755)
+    rows, config = session(d, env)
+    assert config_rows(rows) == ["hostapd_config profile=tuned reason=tuned-retry",
+                                 "hostapd_config try=clear-unflushed unfinished=2"], rows
+    assert not (d / TRY).exists(), rows
+    (d / "bin/dd").unlink()
 
     # A CMU that really dies in a tuned start (here the worker's whole group is killed while the
     # tuned hostapd waits for ENABLED, as an ignition-off or a hang would leave it): no trap runs.
@@ -156,6 +168,33 @@ with tempfile.TemporaryDirectory(prefix="waa-ap-fallback-") as tmp:
     # ... and the scan, which the mark would have covered, is not run without it (adv14b2 codex A2).
     assert "waa-ap: radio_scan n/a why=no-mark ms=-\n" in rows, rows
     (d / TRY).rmdir()
+    # adv14c O1: the write fails but leaves a file behind (an fsync error after the text was
+    # written; ENOSPC after the truncation). The start is plain (no-try-record) and removes what
+    # it left, so a leftover 2 cannot keep every later start plain without a scan until INSTALL.
+    hook = d / "bin/dd"
+    for entry, leaves in (("1 retry\n", '/bin/dd "$@"'), ("", 'for a do case $a in of=*) : > "${a#of=}";; esac; done')):
+        if entry:
+            (d / TRY).write_text(entry)
+        hook.write_text(f'#!/bin/sh\n{leaves}\nexit 1\n')
+        hook.chmod(0o755)
+        rows, config = session(d, env)
+        assert config == plain, config
+        assert config_rows(rows) == ["hostapd_config try=cleared reason=write-failed",
+                                     "hostapd_config profile=plain reason=no-try-record"], rows
+        assert "waa-ap: radio_scan n/a why=no-mark ms=-\n" in rows, rows
+        assert not (d / TRY).exists(), rows
+        hook.unlink()
+        rows, config = session(d, env)
+        assert config_rows(rows) == ["hostapd_config profile=tuned reason=first-choice"], rows
+    # ... and when that removal fails too (here the directory turns read-only), the row says so.
+    hook.write_text('#!/bin/sh\n/bin/dd "$@"\nchmod 500 "$WAA_STATE"\nexit 1\n')
+    hook.chmod(0o755)
+    rows, config = session(d, env)
+    (d / "state").chmod(0o700)
+    assert config_rows(rows) == ["hostapd_config try=left reason=write-failed",
+                                 "hostapd_config profile=plain reason=no-try-record"], rows
+    hook.unlink()
+    (d / TRY).unlink()
 
     # hostapd exits with the tuned lines: the same start runs the plain file,
     # byte for byte, and the unit remembers it.

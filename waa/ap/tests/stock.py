@@ -272,9 +272,27 @@ with tempfile.TemporaryDirectory(prefix="waa-ash-") as tmp:
     assert r.returncode == 17 and "waa-ap: hostapd_config profile=plain reason=tuned-unfinished\n" in r.stderr, r
     assert "waa-ap: hostapd_config try=retry-next unfinished=1\n" in r.stderr, r
     assert tried.read_text() == "1 retry\n", r
+    # adv14c A1 on the car's ash: the retry writes "2" to flash, and once ready it writes the mark
+    # once more, cleared, before it unlinks it. The dd stand-in keeps what each flush wrote: a power
+    # cut right after ready leaves that content, which the next start reads as no mark (tuned,
+    # first choice, with the scan).
+    (d / "bin/dd").write_text('#!/bin/sh\necho "dd $*" >> "$FIXTURE/calls"\n/bin/dd "$@" || exit\n'
+                              'for a do case $a in of=*) cp "${a#of=}" "$FIXTURE/flushed.${a##*/}";; esac; done\n')
+    (d / "bin/dd").chmod(0o755)
+    before = (d / "calls").read_text()
     r = up()
+    later = (d / "calls").read_text()[len(before):]
     assert r.returncode == 17 and "waa-ap: hostapd_config profile=tuned reason=tuned-retry\n" in r.stderr, r
     assert not tried.exists(), r
+    assert [l for l in later.splitlines() if l.startswith("dd ")] == [f"dd of={tried} conv=fsync"] * 2, later
+    tried.write_text((d / "flushed.ap-tuned-try").read_text())
+    before = (d / "calls").read_text()
+    r = up()
+    later = (d / "calls").read_text()[len(before):]
+    assert r.returncode == 17 and "waa-ap: hostapd_config profile=tuned reason=first-choice\n" in r.stderr, r
+    assert "iw dev wlan0 scan" in later and not tried.exists(), r
+    assert [l for l in later.splitlines() if l.startswith("dd ")] == [f"dd of={tried} conv=fsync"], later
+    (d / "bin/dd").unlink()
     tried.write_text("2\n")
     r = up()
     assert r.returncode == 17 and "waa-ap: hostapd_config try=kept unfinished=2\n" in r.stderr, r

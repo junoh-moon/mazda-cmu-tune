@@ -561,9 +561,11 @@ scan_summary() {
 }
 
 # The regulatory country and how the kernel marks channels 12 and 13, from
-# "iw reg get", a line "@phy", then "iw phy" (a failed command: "@reg n/a" or "@phy n/a").
+# "iw reg get", a line "@phy", then "iw phy" (a failed command: "@reg n/a" or "@phy n/a"),
+# each marker after an empty line (skipped).
 reg_summary() {
     awk '
+    NF == 0 { next }
     $0 == "@phy" { phy = 1; next }
     $1 == "@reg" { a2 = "n/a" }
     $1 == "@phy" { c[12] = c[13] = "n/a" }
@@ -587,9 +589,10 @@ reg_summary() {
 # Read before the scan: a beacon heard on 12 or 13 can lift their passive flag (cfg80211 beacon hints).
 radio_reg() {
     now; reg_from=$now_ms
-    # (a failed command's lines, if any, come before its n/a line, which then wins in the summary)
-    reg_row=$({ iw reg get 2>/dev/null || echo '@reg n/a'; echo @phy; iw phy 2>/dev/null || echo '@phy n/a'
-    } | reg_summary) || reg_row=
+    # (a failed command's lines, if any, come before its n/a line, which then wins in the summary;
+    # each marker starts a line of its own: output cut without a final newline must not swallow it)
+    reg_row=$({ iw reg get 2>/dev/null || printf '\n@reg n/a\n'; printf '\n@phy\n'
+        iw phy 2>/dev/null || printf '\n@phy n/a\n'; } | reg_summary) || reg_row=
     now; reg_to=$now_ms
     reg_ms=-; [ -z "$reg_from" ] || [ -z "$reg_to" ] || reg_ms=$((reg_to - reg_from))
     log "radio_reg ${reg_row:-n/a} ms=$reg_ms"
@@ -835,7 +838,10 @@ had_mark=0; had_refused=0; unfinished=0; mark_word=; retry=no
 if [ -e "$tried" ] && [ ! -d "$tried" ]; then
     had_mark=1
     { read -r unfinished mark_word < "$tried"; } 2>/dev/null || :
-    case $unfinished in ''|*[!0-9]*) unfinished=1;; esac
+    case $unfinished in
+        0) had_mark=0; mark_word=;;   # cleared (a retry's retired 2 that a power cut brought back)
+        ''|*[!0-9]*) unfinished=1;;
+    esac
     [ "$mark_word" != retry ] || [ "$unfinished" -ge 2 ] || retry=yes
 fi
 [ ! -f "$refused" ] || had_refused=1
@@ -860,6 +866,13 @@ if [ "$profile" = tuned ]; then
     now; mark_to=$now_ms
     [ -z "$mark_from" ] || [ -z "$mark_to" ] || mark_ms=$((mark_to - mark_from))
     if [ "$mark_rc" != 0 ]; then
+        # A failed write can leave the file (ENOSPC after the truncation, an fsync error after
+        # the text): not a mark of this start; a leftover 2 would keep later starts plain (adv14c O1).
+        made_try=no
+        if [ -f "$tried" ]; then
+            if rm -f "$tried" 2>/dev/null; then log 'hostapd_config try=cleared reason=write-failed'
+            else log 'hostapd_config try=left reason=write-failed'; fi
+        fi
         plain_config || die 'cannot write private AP configuration'   # no durable mark, no tuned try
         profile=plain; reason=no-try-record
     fi
@@ -913,7 +926,11 @@ case $profile/$reason in plain/first-choice|plain/tuned-retry)
     fi;;
 esac
 # This start survived its tuned try (as tuned, or as its recorded plain fallback): the mark goes.
-# No flush: a removal lost in a power cut costs one plain start.
+# First choice: no flush, a removal lost in a power cut brings back 1 and costs one plain start.
+# A retry flushes "0" (cleared, read as no mark) over its 2 first: a lost unlink would bring back
+# 2, plain and no scan until INSTALL (adv14c A1). If that write fails, the row says a cut can.
+case $reason/$keep_try in tuned-retry/no)
+    durable "$tried" 0 || log 'hostapd_config try=clear-unflushed unfinished=2';; esac
 case $reason/$keep_try in first-choice/no|tuned-retry/no) rm -f "$tried" 2>/dev/null || :;; esac
 # A plain start after an unfinished tuned one reached ready: after the first, the next start
 # may try tuned once more; after the second, plain stays. No flush: a lost write costs one

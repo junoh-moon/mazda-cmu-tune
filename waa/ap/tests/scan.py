@@ -70,8 +70,11 @@ with tempfile.TemporaryDirectory(prefix="waa-ap-scan-") as tmp:
     (d / "state").mkdir(mode=0o700)
     TRY = d / "state/ap-tuned-try"
     # Every durable write of a start is a dd conv=fsync (a volume commit on the car's flash):
-    # this stand-in records each one in the call log and then runs the real dd.
-    (d / "bin/dd").write_text('#!/bin/sh\necho "dd $*" >> "$FIXTURE/calls"\nexec /bin/dd "$@"\n')
+    # this stand-in records each one in the call log, runs the real dd and keeps what it wrote
+    # (flushed.<name>): what a power cut right after leaves of that file, whatever came later
+    # without a flush (an unlink, a plain rewrite).
+    (d / "bin/dd").write_text('#!/bin/sh\necho "dd $*" >> "$FIXTURE/calls"\n/bin/dd "$@" || exit\n'
+                              'for a do case $a in of=*) cp "${a#of=}" "$FIXTURE/flushed.${a##*/}";; esac; done\n')
     (d / "bin/dd").chmod(0o755)
 
     def calllog():
@@ -178,13 +181,15 @@ with tempfile.TemporaryDirectory(prefix="waa-ap-scan-") as tmp:
     # it must not cost a flash commit of its own (adv14b2 O2-O4, hy4 F5). The tuned start's try mark
     # goes to flash before radio_reg and the scan: one durable write covers the scan, the ownership
     # recheck, the address and rules and the tuned hostapd. No record of the scan's own.
-    def tuned_start_in_order():
+    def tuned_start_in_order(writes=1):
+        """A tuned start: its try mark on flash first (one durable write), then radio_reg and the
+        scan. A retry that reaches ready writes the mark once more, cleared (writes=2)."""
         (d / "scan-mark-seen").unlink(missing_ok=True)
         n = len(calllog())
         rows = session(d, env)
         later = calllog()[n:]
         assert "hostapd_config profile=tuned reason=" in "\n".join(rows), rows
-        assert durable(later) == [f"dd of={TRY} conv=fsync"], later
+        assert durable(later) == [f"dd of={TRY} conv=fsync"] * writes, later
         scan_at = later.index("iw dev wlan0 scan")
         recheck_at = later.index("WIFI_GetMode", scan_at)
         assert (later.index("dd of=") < later.index("iw reg get") < scan_at < recheck_at
@@ -226,8 +231,18 @@ with tempfile.TemporaryDirectory(prefix="waa-ap-scan-") as tmp:
     plain_start("radio_scan n/a why=skipped-after-unfinished ms=-",
                 ["hostapd_config profile=plain reason=tuned-unfinished", "hostapd_config try=retry-next unfinished=1"])
     assert TRY.read_text() == "1 retry\n"
-    rows = tuned_start_in_order()
+    rows = tuned_start_in_order(writes=2)
     assert "hostapd_config profile=tuned reason=tuned-retry" in rows, rows
+    # adv14c A1: the retry wrote "2" to flash before its scan. It reached ready: its unlink must
+    # not be the only thing between that "2" and a power cut (the next flash commit can be up to
+    # a minute away; an owner who moves the car in a garage cuts power then). A cut right after
+    # ready leaves the last flushed content: it must read as no mark, so the next start is the
+    # tuned first choice with the scan, not plain and no scan until INSTALL.
+    TRY.write_text((d / "flushed.ap-tuned-try").read_text())
+    rows = tuned_start_in_order()
+    assert "hostapd_config profile=tuned reason=first-choice" in rows, rows
+    assert re.fullmatch(r"radio_scan n=9 .* ms=\d+", radio_rows(rows)[1]), rows
+    assert any(r.endswith(" tuned_mark=0 refused=0") for r in rows if r.startswith("starting radio")), rows
     # Two deaths in a row: plain and no scan from then on, until INSTALL forgets the mark (the row
     # says it is for good).
     killed_in_scan()

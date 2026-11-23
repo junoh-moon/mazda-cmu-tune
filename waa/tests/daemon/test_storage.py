@@ -1223,7 +1223,7 @@ class Storage(unittest.TestCase):
         "first": 3, "asc": 11, "state": 15, "file": 5, "transport": 8, "sample": 6, "load": 6, "kib": 7,
         "hz": 4, "playing": 1, "key": 1, "context": 151, "advert": 5, "path": 5, "session": 8,
         "stream_selftest": 64, "stream_selftest_result": 4, "gen": 5, "sess": 8, "switch_why": 12,
-        "own_sched": 5, "own_aff": 8, "boot": 36, "n": 1,
+        "own_sched": 15, "own_aff": 10, "boot": 36, "n": 1, "u7": 7, "l10": 10,
     }
     FIELD = {  # field name -> width class, per conversion of that field in order
         "aac_frames": "counter", "aac_starts": "counter", "gap200": "counter", "gap1000": "counter",
@@ -1241,7 +1241,7 @@ class Storage(unittest.TestCase):
         "win_units": "counter", "win_out": "bytes", "xrun": "counter", "own_q_max": "counter",
         "switch_why": "switch_why", "verdict_why": "why", "own_sched": "own_sched", "own_aff": "own_aff",
         "idle_err": "counter", "own_err": "counter", "verdict": "why", "verdict_ms": "time", "boot": "boot", "n": "n",
-        "strike": "n",
+        "strike": "n", "own_rebuild": "u7", "stop_ms_max": "l10", "dev_nz": "l10", "own_nz": "u7",
     }
     TAILS = {  # the optional %s fields at a row's end: their longest text
         "stream": [" write=failed"],
@@ -1295,6 +1295,11 @@ class Storage(unittest.TestCase):
                     re.finditer(r'\bnote\(\s*((?:"(?:[^"\\]|\\.)*"\s*)+)', text)]
             fmts = [f for f in fmts if f.startswith(kind + " ")]
             self.assertTrue(fmts, kind)
+            if kind == "stream-aac2":
+                # SPEC3: the four new keys belong to the second evidence row, at the real 7/10-digit
+                # widths the preload prints (U7/L10), not the older conservative 8/11/12 classes.
+                for key in ("own_rebuild=", "stop_ms_max=", "dev_nz=", "own_nz="):
+                    self.assertIn(key, fmts[0], f"stream-aac2 is missing {key}")
             widest[kind] = max(self.row_max(kind, f) for f in fmts)
         # video (video.c minute_row): n/idle <= 128 s, lost <= 5 digits, frames a second 3 digits, the sums of
         # 128 s 5, KiB a second 5, a frame's KiB 4, times 11

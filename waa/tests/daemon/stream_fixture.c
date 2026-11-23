@@ -930,11 +930,135 @@ static void minute_rows(void)
                   "own_err=0 own_wait=0 rescued=140 resc_ok=140 resc_wait=0 switch=0 switch_why=- verdict=- "
                   "verdict_why=- offer_why=- session=wireless sample=minute") &&
           has_row("stream-aac2 gen=4242 sess=1 verdict_ms=0 own_drop=0 own_cpu_ms=1234 first_write_ms=150 win_units=0 win_out=0 "
-                  "xrun=0 own_q_max=2 own_sched=1/0 own_aff=2 idle_err=0 session=wireless sample=minute"),
+                  "xrun=0 own_q_max=2 own_rebuild=0 stop_ms_max=0 dev_nz=0 own_nz=0 own_sched=1/0 own_aff=2 "
+                   "idle_err=0 session=wireless sample=minute"),
           "no minute stream-aac row with every SPEC2 key");
     stream_session_end(1, 1, "wireless");
     CHECK(!strcmp(mode_text(), "aac\n"), "the minute row changed the mode: %s", mode_text());
     printf("ok the minute stream-aac row carries every SPEC2 key and does not judge the mode\n");
+}
+
+/* SPEC3: the v3 state line has 70 keys and is at most 2040 bytes at the envelope, read into 2048 in the
+ * daemon. These two lines carry every key in the preload's order, with the longest words v3 can print.
+ * pad_v3_line() grows them to exactly 2040 bytes (an ignored extra key) plus the newline. */
+#define V3_VERDICT_BASE \
+    "aacfix=1 pid=4242 gen=4242 sess=1 starts=1 wrapped=235 errors=1 push_fail=0 oversize=0 no_config=0 " \
+    "bad_config=0 pcm_media_players=0 pcm_media_pushes=0 aac_bytes=0 pcm_bytes=0 audio_ms=0 gap200=0 " \
+    "gap1000=0 adts=0 push_wait=0 pcm_starts=0 slot_moved=0 reactivated=0 defaulted=0 " \
+    "unknown_media_pushes=0 unplayed=0 own_units=235 own_pcm=0 own_err=1 own_first_ms=-1 rescued=0 " \
+    "switch=0 verdict_ms=55555 start_ms=1 playing_ms=0 gap_max=0 gap_at=0 unit_ms=0 wait_run=0 " \
+    "armed=1 offer=aac first=aac asc=- advert=pcm path=none verdict=aac-unknown-player playing=0 " \
+    "resc_ok=0 resc_wait=0 own_drop=0 own_cpu_ms=12 first_write_ms=-1 switch_why=- verdict_why=- " \
+    "win_units=235 win_out=0 advert_req=- own_rebuild=1 stop_ms_max=612 dev_nz=0 own_nz=0 " \
+    "own_q_max=141 xrun=0 resolved=1 aac_players=1 configs=1 offer_why=- own_wait=0 " \
+    "own_aff=0xffffffff own_sched=2/16>other>fail"
+#define V3_HEALTHY_BASE \
+    "aacfix=1 pid=4242 gen=4242 sess=1 starts=1 wrapped=142 errors=0 push_fail=0 oversize=0 no_config=0 " \
+    "bad_config=0 pcm_media_players=0 pcm_media_pushes=0 aac_bytes=0 pcm_bytes=0 audio_ms=0 gap200=0 " \
+    "gap1000=0 adts=0 push_wait=0 pcm_starts=0 slot_moved=0 reactivated=0 defaulted=0 " \
+    "unknown_media_pushes=0 unplayed=0 own_units=142 own_pcm=573440 own_err=0 own_first_ms=122 rescued=0 " \
+    "switch=0 verdict_ms=0 start_ms=1 playing_ms=0 gap_max=0 gap_at=0 unit_ms=0 wait_run=0 " \
+    "armed=1 offer=aac first=aac asc=- advert=aac path=own verdict=- playing=0 " \
+    "resc_ok=140 resc_wait=0 own_drop=0 own_cpu_ms=12 first_write_ms=-1 switch_why=- verdict_why=- " \
+    "win_units=0 win_out=0 advert_req=- own_rebuild=0 stop_ms_max=612 dev_nz=140 own_nz=142 " \
+    "own_q_max=2 xrun=0 resolved=1 aac_players=1 configs=1 offer_why=- own_wait=0 " \
+    "own_aff=0xffffffff own_sched=2/16>other>fail"
+
+static void pad_v3_line(const char *path, const char *base)
+{
+    char line[2200];
+    size_t n = strlen(base), pad = 2040 - n;
+    if (n > 2035 || pad < 6) { printf("FAIL pad_v3_line: base is %zu bytes\n", n); fails++; return; }
+    memcpy(line, base, n);
+    int k = snprintf(line + n, sizeof line - n, " pad=");
+    size_t z = n + (size_t)k, x = pad - 5;
+    for (size_t i = 0; i < x; i++) line[z + i] = 'x';
+    line[z + x] = '\n';
+    line[z + x + 1] = 0;
+    put(path, line);
+}
+
+/* Items 1 and 2: a whole 2040-byte v3 line must be read (a 1024-byte reader rejects it whole), and every
+ * word copied from it must hold v3's longest value: aac-unknown-player (18), 2/16>other>fail (15),
+ * 0xffffffff (10). A truncated verdict must not read as another verdict or as no verdict at all. */
+static void v3_state(void)
+{
+    char aac[512], shim[512];
+    const char *mode = getenv("WAA_STREAM_MODE");
+    snprintf(aac, sizeof aac, "%s/state", getenv("WAA_AAC_DIR"));
+    snprintf(shim, sizeof shim, "%s/state", getenv("WAA_DIR"));
+    put(shim, "gen=x seq=1 ready=1 xml=derived stream=aac xml_why=ok\n");
+    unlink(strike_path()); unlink(flag_path());
+    put(mode, "aac\n");
+    put(aac, "aacfix=1 gen=4242 sess=1 advert=aac path=none verdict=-\n");
+    stream_offer_start();
+    pad_v3_line(aac, V3_VERDICT_BASE);
+    stream_verdict_check("wireless");
+    CHECK(has_row("stream_verdict why=aac-unknown-player strike=1 at=55555 session=wireless win_units=235 win_out=0"),
+          "the 2040-byte v3 verdict line was ignored (no full verdict word / no state at all): %s", mode_text());
+    stream_session_end(1, 1, "wireless");
+    CHECK(has_row("stream-aac gen=4242 sess=1 advert=pcm path=none own_units=235 own_pcm=0 own_first_ms=-1 "
+                  "own_err=1 own_wait=0 rescued=0 resc_ok=0 resc_wait=0 switch=0 switch_why=- "
+                  "verdict=aac-unknown-player verdict_why=- offer_why=- session=wireless") &&
+          has_row("stream-aac2 gen=4242 sess=1 verdict_ms=55555 own_drop=0 own_cpu_ms=12 first_write_ms=-1 "
+                  "win_units=235 win_out=0 xrun=0 own_q_max=141 own_rebuild=1 stop_ms_max=612 dev_nz=0 own_nz=0 "
+                  "own_sched=2/16>other>fail own_aff=0xffffffff idle_err=0 session=wireless"),
+          "a v3 verdict word or path-evidence word was truncated in the rows");
+    unlink(strike_path()); unlink(flag_path());
+    put(mode, "aac\n");
+    put(aac, "aacfix=1 gen=4242 sess=1 advert=aac path=none verdict=-\n");
+    stream_offer_start();
+    pad_v3_line(aac, V3_HEALTHY_BASE);
+    stream_minute_row("wireless");
+    CHECK(has_row("stream-aac gen=4242 sess=1 advert=aac path=own own_units=142 own_pcm=573440 own_first_ms=122 "
+                  "own_err=0 own_wait=0 rescued=0 resc_ok=140 resc_wait=0 switch=0 switch_why=- verdict=- "
+                  "verdict_why=- offer_why=- session=wireless sample=minute") &&
+          has_row("stream-aac2 gen=4242 sess=1 verdict_ms=0 own_drop=0 own_cpu_ms=12 first_write_ms=-1 "
+                  "win_units=0 win_out=0 xrun=0 own_q_max=2 own_rebuild=0 stop_ms_max=612 dev_nz=140 own_nz=142 "
+                  "own_sched=2/16>other>fail own_aff=0xffffffff idle_err=0 session=wireless sample=minute"),
+          "a 2040-byte healthy v3 line produced no minute row with every key");
+    printf("ok the 2040-byte v3 line: every key read, the longest verdict and path words kept whole\n");
+}
+
+/* Item 4: what clears a strike under v3. Both sides of every bound (141 units, half the DECODED-ELIGIBLE
+ * units' PCM with own_drop subtracted, a rescue accept, no verdict, path=own). */
+static void healthy_v3(void)
+{
+    char aac[512], shim[512];
+    const char *mode = getenv("WAA_STREAM_MODE");
+    snprintf(aac, sizeof aac, "%s/state", getenv("WAA_AAC_DIR"));
+    snprintf(shim, sizeof shim, "%s/state", getenv("WAA_DIR"));
+    put(shim, "gen=x seq=1 ready=1 xml=derived stream=aac xml_why=ok\n");
+    static const struct { const char *what; const char *line; int clears; } cases[] = {
+        {"140 units", "aacfix=1 gen=4242 sess=1 advert=aac path=own verdict=- own_units=140 own_pcm=286720 "
+                      "own_drop=0 resc_ok=140\n", 0},
+        {"141 units, PCM one byte short", "aacfix=1 gen=4242 sess=1 advert=aac path=own verdict=- own_units=141 "
+                      "own_pcm=288767 own_drop=0 resc_ok=140\n", 0},
+        {"141 units, PCM exactly half", "aacfix=1 gen=4242 sess=1 advert=aac path=own verdict=- own_units=141 "
+                      "own_pcm=288768 own_drop=0 resc_ok=140\n", 1},
+        {"no rescue accept", "aacfix=1 gen=4242 sess=1 advert=aac path=own verdict=- own_units=141 "
+                      "own_pcm=288768 own_drop=0 resc_ok=0\n", 0},
+        {"a verdict is never health", "aacfix=1 gen=4242 sess=1 advert=aac path=own verdict=aac-dead "
+                      "verdict_why=own-noout own_units=141 own_pcm=288768 own_drop=0 resc_ok=140\n", 0},
+        {"path=pcm is not the own path", "aacfix=1 gen=4242 sess=1 advert=aac path=pcm verdict=- "
+                      "own_units=141 own_pcm=288768 own_drop=0 resc_ok=140\n", 0},
+        {"100 dropped units, PCM exactly half of the 42 eligible", "aacfix=1 gen=4242 sess=1 advert=aac path=own "
+                      "verdict=- own_units=142 own_pcm=86016 own_drop=100 resc_ok=140\n", 1},
+        {"100 dropped units, PCM one byte short", "aacfix=1 gen=4242 sess=1 advert=aac path=own verdict=- "
+                      "own_units=142 own_pcm=86015 own_drop=100 resc_ok=140\n", 0},
+    };
+    for (unsigned i = 0; i < sizeof cases / sizeof *cases; i++) {
+        put_strike("n=1 boot=boot-1 pcm=0\n"); unlink(flag_path());
+        put(mode, "aac\n");
+        put(aac, "aacfix=1 gen=4242 sess=1 advert=aac path=none verdict=-\n");
+        stream_offer_start();
+        put(aac, cases[i].line);
+        stream_session_end(1, 1, "wireless");
+        CHECK(!!access(strike_path(), F_OK) == (unsigned)cases[i].clears, "%s: strike file %s (expected %s): %s",
+              cases[i].what, access(strike_path(), F_OK) ? "absent" : "present",
+              cases[i].clears ? "cleared" : "kept", strike_text());
+    }
+    printf("ok v3 health: 141 units, half the eligible PCM, a rescue accept, no verdict, path=own\n");
 }
 
 int main(int argc, char **argv)
@@ -953,6 +1077,10 @@ int main(int argc, char **argv)
         strike_table();
     else if (argc > 1 && !strcmp(argv[1], "minute"))
         minute_rows();
+    else if (argc > 1 && !strcmp(argv[1], "v3"))
+        v3_state();
+    else if (argc > 1 && !strcmp(argv[1], "healthy"))
+        healthy_v3();
     else if (argc > 1 && !strcmp(argv[1], "writefail"))
         write_failure();
     else if (argc > 1 && !strcmp(argv[1], "selftest-race")) {

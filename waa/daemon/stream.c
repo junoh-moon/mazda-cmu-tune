@@ -13,8 +13,9 @@
  *   - PCM sent into the AAC-only media sink (path=pcm, rescued>0 and NO AAC unit: no own_units, no
  *     wrapped/ADTS frames) -> stock, why=phone-pcm after the session (SPEC.md "The design" 4). The
  *     preload counts EVERY rescue-player buffer in rescued, including the PCM its own decoder produced:
- *     a healthy path=own (own_pcm>0) or path=stock (frames reached PLAYING) session stays aac, whatever
- *     rescued says; the older counter rules below are not applied to those paths either.
+ *     a healthy path=own (own_pcm>0) session stays aac, whatever rescued says; the older counter rules
+ *     below are not applied to a path-bearing state either. SPEC3 removed the stock fallback path:
+ *     the preload publishes only path=none|own|pcm, switch=0 and switch_why=-.
  *   - the older counter rules remain for an adapter that reports no path (aac-error, aac-oversize,
  *     aac-bad-config, aac-no-config, aac-not-playing, aac-push-wait, aac-unknown-player); push_fail is no
  *     rule (the pinned stock push returns 0 or -2). Nothing lifts a lowered file.
@@ -33,7 +34,7 @@
  *      aac_bytes=<n> pcm_bytes=<n> audio_ms=<n> gap200=<n> gap1000=<n> gap_max=<ms> gap_at=<ms|->
  *      push_wait=<n> wait_run=<n>
  * The new fields do not fit the writer's 384-byte limit, so they get their own key row after it:
- *      stream-aac advert=<aac|pcm|stock|-> path=<none|own|stock|pcm|-> own_units=<n> own_pcm=<n>
+ *      stream-aac advert=<aac|pcm|stock|-> path=<none|own|pcm|-> own_units=<n> own_pcm=<n>
  *      own_first_ms=<ms|-1> rescued=<n> switch=<0|1> session=<wireless|wired>
  *      offer_why=<-|slot-unarmed|selftest|advert> own_wait=<n>
  * then, when the adapter took part in an AAC offer (offer=aac|stock) or repaired the slot:
@@ -68,17 +69,18 @@ static const char *const keys[] = {"pid", "starts", "wrapped", "errors", "push_f
                                    "slot_moved", "reactivated", "defaulted", "unknown_media_pushes", "unplayed",
                                    "own_units", "own_pcm", "own_err", "own_first_ms", "rescued", "switch", "verdict_ms", "own_wait",
                                    "gen", "sess", "resc_ok", "resc_wait", "own_drop", "own_cpu_ms", "first_write_ms",
-                                   "win_units", "win_out", "xrun", "own_q_max"};
+                                   "win_units", "win_out", "xrun", "own_q_max", "own_rebuild", "stop_ms_max", "dev_nz", "own_nz"};
 enum { NKEYS = sizeof keys / sizeof *keys, K_OWN_FIRST = 26, K_VERDICT_MS = 29, K_OLD = 31,
        K_GEN = 31, K_SESS, K_RESC_OK, K_RESC_WAIT, K_OWN_DROP, K_OWN_CPU, K_FIRST_WRITE, K_WIN_UNITS, K_WIN_OUT,
-       K_XRUN, K_OWN_Q_MAX };
+       K_XRUN, K_OWN_Q_MAX, K_OWN_REBUILD, K_STOP_MS_MAX, K_DEV_NZ, K_OWN_NZ };
 static long long base[NKEYS];   /* the adapter's counters at the end of the previous session */
 static int g_has_own_units;  /* the state carried own_units= (a path is reported even when it is zero) */
 static long long base_start; /* start_ms already judged */
 static long long base_gap_at; /* the longest gap already reported (its stamp) */
 static int absolute_key(unsigned i)
 {
-    return i == K_GEN || i == K_SESS || i == K_FIRST_WRITE || i == K_WIN_UNITS || i == K_WIN_OUT || i == K_OWN_Q_MAX;
+    return i == K_GEN || i == K_SESS || i == K_FIRST_WRITE || i == K_WIN_UNITS || i == K_WIN_OUT || i == K_OWN_Q_MAX ||
+           i == K_STOP_MS_MAX; /* the longest Stop this process, not a per-session delta */
 }
 
 static void putword(char *dst, size_t cap, const char *src)
@@ -118,17 +120,18 @@ static int reports_path(const struct stream_in *in)
 {
     return (*in->path && strcmp(in->path, "-")) || in->has_own_units;
 }
-/* SPEC2 "Daemon rules": an own session needs 141 units, at least half their 4096-byte PCM and a rescue
- * accept; a stock session after a switch needs PLAYING. A verdict of this session is never health. */
+/* SPEC3: there is one playback path (own decode -> rescue PCM), so there is no stock health. A healthy
+ * own session has 141 fed units, a rescue accept, and at least half of the PCM those units stand for:
+ * a unit dropped to bound the queue (own_drop) owes no PCM. A verdict of this session is never health. */
 static int healthy_aac(const struct stream_in *in)
 {
-    if (strcmp(in->verdict, "-"))
+    long long owed;
+    if (strcmp(in->verdict, "-") || strcmp(in->path, "own"))
         return 0;
-    if (!strcmp(in->path, "own"))
-        return in->own_units >= 141 && in->own_pcm >= in->own_units * 4096 / 2 && in->resc_ok > 0;
-    if (!strcmp(in->path, "stock"))
-        return in->switched && in->playing;
-    return 0;
+    owed = in->own_units - in->own_drop;
+    if (owed < 0)
+        owed = 0;
+    return in->own_units >= 141 && in->resc_ok > 0 && in->own_pcm >= owed * 4096 / 2;
 }
 /* An aac start (the derived file parsed, the file still aac) whose AAC is seen broken in a session the phone reached:
  * the reason, else 0. Judged at each minute sample of an active session (stream_session_check) and at its end. */
@@ -232,7 +235,7 @@ static int mode_aac(void)
 static void counters(long long v[NKEYS], long long *start_ms, long long *playing_ms, long long *gap_max,
                      long long *gap_at, long long *unit_ms, long long *wait_run)
 {
-    char buf[1024], path[256];
+    char buf[2048], path[256]; /* SPEC3: a full state line is up to 2040 bytes; read_text rejects a short read whole */
     static const char *const words[14] = {"armed", "offer", "first", "asc", "advert", "path", "verdict", "offer_why",
                                           "gen", "sess", "switch_why", "verdict_why", "own_sched", "own_aff"};
     for (unsigned i = 0; i < 14; i++) strcpy(g_words[i], "-");
@@ -461,7 +464,7 @@ static int gather(struct stream_in *in_, long long v[NKEYS], int accepted, int c
                           &in.pcm_starts, &in.slot_moved, &in.reactivated, &in.defaulted, &in.unknown_media_pushes, &in.unplayed,
                           &in.own_units, &in.own_pcm, &in.own_err, &in.own_first_ms, &in.rescued, &in.switched, &in.verdict_ms, &in.own_wait,
                           &in.sess /* K_GEN is a string below */, &in.sess, &in.resc_ok, &in.resc_wait, &in.own_drop,
-                          &in.own_cpu_ms, &in.first_write_ms, &in.win_units, &in.win_out, &in.xrun, &in.own_q_max};
+                          &in.own_cpu_ms, &in.first_write_ms, &in.win_units, &in.win_out, &in.xrun, &in.own_q_max, &in.own_rebuild, &in.stop_ms_max, &in.dev_nz, &in.own_nz};
     putword(in.armed, sizeof in.armed, g_words[0]);
     putword(in.offer, sizeof in.offer, g_words[1]);
     putword(in.first, sizeof in.first, g_words[2]);
@@ -514,7 +517,7 @@ void stream_verdict_check(const char *session)
 {
     if (g_lowered || !g_poll_aac)
         return;
-    char path[256], buf[1024], why[16] = "-", gen[16] = "-", verdict_why[24] = "-";
+    char path[256], buf[2048], why[24] = "-", gen[16] = "-", verdict_why[24] = "-";
     long long ms = 0, sess = 0, units = 0, out = 0;
     snprintf(path, sizeof path, "%s/state", setting("WAA_AAC_DIR", "/tmp/waa-aac"));
     if (read_text(path, buf, sizeof buf) <= 0)
@@ -551,10 +554,11 @@ static void stream_aac_rows(const struct stream_in *in, const char *when, const 
          in->own_first_ms, in->own_err, in->own_wait, in->rescued, in->resc_ok, in->resc_wait, in->switched,
          in->switch_why, in->verdict, in->verdict_why, in->offer_why, session, tail);
     note("stream-aac2 gen=%s sess=%lld verdict_ms=%lld own_drop=%lld own_cpu_ms=%lld first_write_ms=%lld "
-         "win_units=%lld win_out=%lld xrun=%lld own_q_max=%lld own_sched=%s own_aff=%s idle_err=%lld session=%s%s",
+         "win_units=%lld win_out=%lld xrun=%lld own_q_max=%lld own_rebuild=%lld stop_ms_max=%lld dev_nz=%lld "
+         "own_nz=%lld own_sched=%s own_aff=%s idle_err=%lld session=%s%s",
          in->gen, in->sess, in->verdict_ms, in->own_drop, in->own_cpu_ms, in->first_write_ms, in->win_units,
-         in->win_out, in->xrun, in->own_q_max, in->own_sched, in->own_aff, !strcmp(in->path, "own") ? in->errors : 0,
-         session, tail);
+         in->win_out, in->xrun, in->own_q_max, in->own_rebuild, in->stop_ms_max, in->dev_nz, in->own_nz,
+         in->own_sched, in->own_aff, !strcmp(in->path, "own") ? in->errors : 0, session, tail);
 }
 
 void stream_minute_row(const char *session)

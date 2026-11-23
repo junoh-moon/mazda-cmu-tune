@@ -29,12 +29,16 @@ struct stream_in {
     /* the on-car adapter's AAC paths (SPEC.md "Interface"): advert of this process, the path carrying media
      * now, its own decoder's units/bytes/errors and first PCM latency, the PCM rescue count, the own->stock
      * switch, and the verdict with its CLOCK_MONOTONIC stamp ("-" / 0 when an older adapter omits them) */
-    char advert[8], path[8], verdict[16];
+    /* verdict holds aac-unknown-player (18) and own_sched 2/16>other>fail (15): never truncate a word
+     * read from the preload, or a verdict turns into a different verdict (or into no verdict at all). */
+    char advert[8], path[8], verdict[24];
     long long own_units, own_pcm, own_err, own_first_ms, own_wait, rescued, switched, verdict_ms;
     /* SPEC2 (additive state keys): the producer's generation and session, its own accounting, the
-     * evidence window that decided a verdict/switch, and the scheduling/queue measurements. */
-    char gen[16], switch_why[24], verdict_why[24], own_sched[16], own_aff[24];
+     * evidence window that decided a verdict/switch, and the scheduling/queue measurements.
+     * SPEC3 adds the rebuild count, the longest Stop, and this Start's non-zero evidence. */
+    char gen[16], switch_why[24], verdict_why[24], own_sched[24], own_aff[24];
     long long sess, resc_ok, resc_wait, own_drop, own_cpu_ms, first_write_ms, win_units, win_out, xrun, own_q_max;
+    long long own_rebuild, stop_ms_max, dev_nz, own_nz;
     int has_own_units; /* the state carried own_units= even when its value is zero */
     int wireless;      /* 0: a wired session (never a connection miss, never a phone-pcm count) */
     int verdict_fresh; /* gen = the live aap_service pid and sess >= the watched session */

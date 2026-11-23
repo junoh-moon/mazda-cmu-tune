@@ -1296,12 +1296,15 @@ EXPORT int gst_media_audio_player_deinit(void *p, int hi)
     int mine = p && p == M.aac;
     void *pcm = mine ? M.pcm[0] : 0;
     int hp = (int)(intptr_t)M.pcm[1];
+    if (mine) M.o_off = 1; /* as at a Stop: a unit still arriving on the work thread builds no pipeline now */
     pthread_mutex_unlock(&g_mx);
     if (mine) {
         own_destroy();
         if (pcm) n_deinit(pcm, hp);
         pthread_mutex_lock(&g_mx);
         memset(&M, 0, sizeof M); /* the next session starts from nothing; the counts and the verdict stay */
+        M.o_off = 1; /* ... and its first pipeline only after its play: a unit of p still arriving before the stock
+                      * deinit below builds no pipeline or rescue player for a player that is going */
         pthread_mutex_unlock(&g_mx);
     }
     if (media) {

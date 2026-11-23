@@ -49,8 +49,9 @@ long snd_pcm_writei(void *pcm, const void *buf, unsigned long frames)
         struct timespec t = {(time_t)((due - ns) / 1000000000LL), (long)((due - ns) % 1000000000LL)};
         nanosleep(&t, 0);
     }
-    /* one zeroed buffer, never written and never freed: two sink threads (the rescue and the AAC player) write to the
-     * media device at once (a buffer reallocated per call was freed under the other thread: heap corruption) */
+    /* one zeroed buffer, never written and never freed. One sink thread writes the media device at a time (the rescue
+     * player's, a new one after each Stop/Start; the AAC player's sink is never fed), so the reallocating buffer
+     * before this one did not race either (hang26 measured W15/W26: one writer, 1920-byte writes) */
     static const char z[1 << 18];
     static int zero = -1;
     if (zero < 0) zero = getenv("WAA_ZERO_MEDIA") != 0;

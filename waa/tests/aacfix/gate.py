@@ -1142,11 +1142,38 @@ def main():
         fed = sum(1 for i in range(0, len(log) - 1, 2) if pipe and log[i] == pipe.group(1))
         need(fed >= 100, f"W0 the AAC player's pipeline pointer is where its buffers go: {fed} of {len(log) // 2} pushes")
         video_case(args, work, report, need)
+        loopquit_case(args, work, report, need)
         if fails:
             print(f"FAIL aacfix gate: {len(fails)} case(s)", flush=True)
             return 1
-        print("PASS aacfix gate: T SC SW S VH PH O O2 O3 O4 A B K B2 B3 B4 C D E E2 E3 F P M K2 M2 M3 M4 L M5 G H Q W0-W30 V", flush=True)
+        print("PASS aacfix gate: T SC SW S VH PH O O2 O3 O4 A B K B2 B3 B4 C D E E2 E3 F P M K2 M2 M3 M4 L M5 G H Q W0-W30 V LQ", flush=True)
         return 0
+
+
+def loopquit_case(args, work, report, need):
+    """LQ (hang26): GLib 2.22.1's g_main_loop_quit is lost when it lands between the loop thread's is_running check and
+    its prepare, and the stock player's deinit then waits for good in pthread_join (gst_media_audio_player_stop_quit).
+    loopquit_race.c puts the quit into that gap on purpose with the STOCK GLib under qemu: without the adapter quits
+    are lost (the case can see the bug: at a loss rate of 1/2 per round, 0 of 20 by chance is below 1e-6; hang26
+    measured 39 of 40); with libwaa-aacfix.so preloaded (loopquit.c) none of twice as many is lost."""
+    lib = args.stock / "usr/lib"
+    subprocess.run([args.cross + "gcc", *ARM, "-o", str(work / "loopquit_race"), str(HERE / "loopquit_race.c"),
+                    f"-L{lib}", str(lib / "libglib-2.0.so.0"), str(lib / "libgthread-2.0.so.0"), "-lpthread",
+                    "-Wl,--allow-shlib-undefined", f"-Wl,-rpath-link,{lib}:{args.stock}/lib"], check=True)
+    got = {}
+    for label, pre, rounds in (("LQ_stock", "", 20), ("LQ_aacfix", "/tmp/libwaa-aacfix.so", 40)):
+        (work / "lq.sh").write_text(f"export LD_LIBRARY_PATH=/usr/lib:/lib LD_PRELOAD={pre}\n"
+                                    f"exec /tmp/loopquit_race {rounds}\n")
+        r = run_group([args.proot, "-r", str(args.stock), "-w", "/tmp", "-b", f"{work}:/tmp", "-q", args.qemu,
+                       "/bin/sh", "/tmp/lq.sh"], 120)
+        (report / f"{label}.log").write_text(r.stdout + r.stderr)
+        m = re.search(r"rounds=(\d+) lost_quits=(\d+)", r.stdout)
+        got[label] = (int(m.group(1)), int(m.group(2))) if m else None
+    s, a = got["LQ_stock"], got["LQ_aacfix"]
+    need(s is not None and s[0] == 20 and s[1] > 0,
+         f"LQ the stock GLib loses a quit put between the loop's is_running check and its prepare: {s} (rounds, lost)")
+    need(a is not None and a[0] == 40 and a[1] == 0,
+         f"LQ with the adapter (loopquit.c: a 20 ms timeout source after the quit) no quit is lost: {a} (rounds, lost)")
 
 
 if __name__ == "__main__":

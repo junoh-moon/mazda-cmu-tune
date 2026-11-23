@@ -40,4 +40,8 @@ void stream_session_end(int accepted, int connected, const char *session);
 void stream_session_check(const char *session);
 /* the 1 s poll while a session runs: read the adapter state once, write a verdict at once. No mode file read. */
 void stream_verdict_check(const char *session);
+/* at daemon start: row for the marker, and one child re-run when the marker is missing or of another build;
+ * the child is reaped beside the log keeper's, never in the main loop. */
+void stream_selftest_start(void);
+void stream_selftest_reap(int block);
 #endif

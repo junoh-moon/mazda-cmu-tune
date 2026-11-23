@@ -521,9 +521,66 @@ class Trial(unittest.TestCase):
         a = self.root / "waa-aac"
         a.mkdir(exist_ok=True)
         (a / "state").write_text(state)
+        # a fresh marker of this build: the daemon's start-time self-test re-run stays off in these tests
+        build = hashlib.sha256(Path(DAEMON[-1]).read_bytes()).hexdigest()[:12]
+        (d / "aac-selftest").write_text("pass ms=1 bytes=1 build=" + build + "\n")
+        (d / "aac-selftest").chmod(0o600)
         self.env["WAA_STREAM_MODE"] = str(d / "stream-mode")
+        self.env["WAA_SELFTEST"] = str(d / "aac-selftest")
         self.env["WAA_AAC_DIR"] = str(a)
         return d / "stream-mode", a / "state"
+
+    def selftest_payload(self, outcome="pass", boot_ms="60000", marker=None):
+        """A stand-in for the other track's payload script and clip, and a stand-in for the installer's marker."""
+        d = self.root / "payload"
+        d.mkdir(exist_ok=True)
+        (d / "aac-selftest.sh").write_text(
+            '#!/bin/sh\ncase "${MX5DR_FIXTURE_SELFTEST:-pass}" in\n'
+            '  pass) echo "pass ms=10 bytes=100"; exit 0;;\n'
+            '  *) echo "fail why=error ms=10"; exit 1;;\n'
+            'esac\n')
+        (d / "aac-selftest.aac").write_bytes(b"a stand-in clip")
+        if marker is not None:
+            (d / "aac-selftest").write_text(marker)
+            (d / "aac-selftest").chmod(0o600)
+        mode = d / "stream-mode"
+        mode.write_text("aac\n")
+        mode.chmod(0o600)
+        self.env.update(WAA_PAYLOAD_DIR=str(d), WAA_SELFTEST=str(d / "aac-selftest"),
+                        WAA_STREAM_MODE=str(mode), WAA_SELFTEST_BOOT_MS=boot_ms,
+                        MX5DR_FIXTURE_SELFTEST=outcome)
+        return d / "aac-selftest", mode
+
+    def test_aac_selftest_rerun_at_daemon_start(self):
+        """A stale marker in an aac start is re-run once in a child; a fail result writes stock at once."""
+        marker, mode = self.selftest_payload(outcome="fail:error", marker="pass ms=1 bytes=1 build=stale\n")
+        self.start()
+        self.logged("stream_selftest pass ms=1 bytes=1 build=stale")
+        wait_for(lambda: marker.exists() and "stale" not in marker.read_text())
+        build = hashlib.sha256(Path(DAEMON[-1]).read_bytes()).hexdigest()[:12]
+        self.assertEqual(marker.read_text(), "fail why=error ms=10 build=" + build + "\n")
+        wait_for(lambda: mode.read_text() == "stock\nwhy=selftest-error\n")
+        self.logged("stream_selftest_result fail why=error")
+        print("aac selftest: stale marker re-run in a child, stock written at start", flush=True)
+
+    def test_aac_selftest_fresh_marker_needs_no_rerun(self):
+        build = hashlib.sha256(Path(DAEMON[-1]).read_bytes()).hexdigest()[:12]
+        marker, mode = self.selftest_payload(outcome="fail:error", marker="pass ms=1 bytes=1 build=" + build + "\n")
+        before = marker.read_text()
+        self.start()
+        self.logged("stream_selftest pass ms=1 bytes=1 build=" + build)
+        time.sleep(2)
+        self.assertEqual(marker.read_text(), before)
+        self.assertEqual(mode.read_text(), "aac\n", "a fail stand-in was run against a fresh marker")
+
+    def test_aac_selftest_waits_until_thirty_seconds_after_boot(self):
+        marker, mode = self.selftest_payload(outcome="pass", boot_ms="1000",
+                                             marker="pass ms=1 bytes=1 build=stale\n")
+        self.start()
+        self.logged("stream_selftest pass ms=1 bytes=1 build=stale")
+        time.sleep(2)
+        self.assertEqual(marker.read_text(), "pass ms=1 bytes=1 build=stale\n", "the child ran before 30 s")
+        self.assertEqual(mode.read_text(), "aac\n")
 
     def test_aac_verdict_written_within_two_seconds(self):
         """The 1 s poll acts on the adapter's verdict in the running session: mode file first, then its row,
@@ -550,6 +607,7 @@ class Trial(unittest.TestCase):
         self.shim.busy = 1
         self.shim.save()
         self.logged("transport=wired sample=active")
+        time.sleep(0.2)  # let the daemon settle on this wired generation before the state changes
         state.write_text("advert=aac path=pcm rescued=300 verdict=- verdict_ms=0\n")
         self.shim.busy = 0
         self.shim.save()

@@ -43,9 +43,16 @@
 #include "daemon.h"
 #include "stream.h"
 #include <errno.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/prctl.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
 
 static const char *const keys[] = {"pid", "starts", "wrapped", "errors", "push_fail", "oversize", "no_config",
                                    "bad_config", "pcm_media_players", "pcm_media_pushes", "aac_bytes",
@@ -327,4 +334,161 @@ void stream_session_end(int accepted, int connected, const char *session)
         note("stream-repair media_player=%s slot_moved=%lld reactivated=%lld armed=%s offer=%s first=%s defaulted=%lld "
              "asc=%s unknown=%lld", out.player, in.slot_moved, in.reactivated, in.armed, in.offer, in.first, in.defaulted,
              in.asc, in.unknown_media_pushes);
+}
+
+/* The daemon's re-run of the on-car self-test (SPEC.md "The design" 1): the installer normally wrote the
+ * marker, but a mode file that says aac with no marker (or one of another build) must not reach a session.
+ * The work is in one child, at least SELFTEST_BOOT_MS after boot, never in the main loop: file I/O here
+ * stalls for seconds on this unit's flash. Its own hard bound is 20 s (the script self-bounds at 15 s). */
+enum { SELFTEST_BOOT_MS = 30000, SELFTEST_LIMIT_MS = 20000 };
+static pid_t selftest_child;
+
+static const char *selftest_path(void)
+{
+    return setting("WAA_SELFTEST", "/data_persist/mx5-aa-dr/waa/aac-selftest");
+}
+static const char *payload_dir(void)
+{
+    return setting("WAA_PAYLOAD_DIR", "/data_persist/mx5-aa-dr/waa");
+}
+static long long boot_ms(void)
+{
+    const char *override = setting("WAA_SELFTEST_BOOT_MS", ""); /* fixture-only: the car reads CLOCK_BOOTTIME */
+    struct timespec t;
+#ifndef CLOCK_BOOTTIME
+#define CLOCK_BOOTTIME 7
+#endif
+    if (*override)
+        return atoll(override);
+    return clock_gettime(CLOCK_BOOTTIME, &t) ? 0 : (long long)t.tv_sec * 1000 + t.tv_nsec / 1000000;
+}
+static int atomic_marker(const char *path, const char *text)
+{
+    char tmp[256];
+    if (snprintf(tmp, sizeof tmp, "%s.new.%ld", path, (long)getpid()) >= (int)sizeof tmp)
+        return -1;
+    int fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (fd < 0)
+        return -1;
+    size_t len = strlen(text);
+    int ok = write(fd, text, len) == (ssize_t)len && !fsync(fd);
+    close(fd);
+    if (!ok || rename(tmp, path)) {
+        unlink(tmp);
+        return -1;
+    }
+    return 0;
+}
+/* The child: a fail reason is one of the marker's five tokens; "timeout" is our hard bound. */
+static void selftest_child_run(void)
+{
+    pid_t parent = getppid();
+    for (int fd = 3; fd < 1024; fd++)
+        close(fd);
+    if (prctl(PR_SET_PDEATHSIG, SIGKILL) || getppid() != parent)
+        _exit(1);
+    if (nice(19) < 0) {}
+    alarm(SELFTEST_LIMIT_MS / 1000 + 5);
+    while (boot_ms() < SELFTEST_BOOT_MS)
+        sleep(1); /* the alarm bounds a unit whose clock never reaches 30 s */
+    char tmpl[128], script[256], clip[256], line[256] = "";
+    snprintf(tmpl, sizeof tmpl, "/tmp/waa-selftest.XXXXXX");
+    if (!mkdtemp(tmpl))
+        _exit(1);
+    snprintf(script, sizeof script, "%s/aac-selftest.sh", payload_dir());
+    snprintf(clip, sizeof clip, "%s/aac-selftest.aac", payload_dir());
+    int p[2];
+    if (pipe(p)) {
+        rmdir(tmpl);
+        _exit(1);
+    }
+    pid_t g = fork();
+    if (g == 0) {
+        setpgid(0, 0);
+        close(p[0]);
+        dup2(p[1], STDOUT_FILENO);
+        close(p[1]);
+        execl("/bin/sh", "sh", script, clip, tmpl, (char *)NULL);
+        _exit(127);
+    }
+    int status = 0;
+    if (g > 0) {
+        close(p[1]);
+        struct pollfd f = {p[0], POLLIN, 0};
+        int rc = poll(&f, 1, SELFTEST_LIMIT_MS);
+        if (rc > 0) {
+            ssize_t n = read(p[0], line, sizeof line - 1);
+            if (n > 0)
+                line[n] = 0;
+        }
+        kill(-g, SIGKILL); /* the script self-bounds at 15 s; this is the hard backstop */
+        while (waitpid(g, &status, 0) < 0 && errno == EINTR) {}
+    }
+    close(p[0]);
+    size_t k = strcspn(line, "\n");
+    line[k] = 0;
+    char ms[24] = "", bytes[24] = "", why[24] = "";
+    int exited = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+    int pass = exited == 0 && !strncmp(line, "pass ms=", 8) &&
+               !word(line, "ms", ms, sizeof ms) && !word(line, "bytes", bytes, sizeof bytes);
+    if (!pass) {
+        word(line, "ms", ms, sizeof ms); /* keep the script's wall time in the marker */
+        if (exited < 0)
+            snprintf(why, sizeof why, "timeout");
+        else if (word(line, "why", why, sizeof why))
+            snprintf(why, sizeof why, "missing");
+        if (strcmp(why, "eos") && strcmp(why, "error") && strcmp(why, "short") &&
+            strcmp(why, "timeout") && strcmp(why, "missing"))
+            snprintf(why, sizeof why, "missing");
+        snprintf(line, sizeof line, "fail why=%s ms=%s", why, *ms ? ms : "0");
+    }
+    char marker[320];
+    snprintf(marker, sizeof marker, "%s build=%s\n", line, build_id());
+    if (!atomic_marker(selftest_path(), marker))
+        note("stream_selftest_result %s why=%s", pass ? "pass" : "fail", pass ? "-" : why);
+    if (!pass) {
+        char reason[48];
+        snprintf(reason, sizeof reason, "selftest-%s", why);
+        mode_write(mode_path(), "stock", 0, reason);
+    }
+    rmdir(tmpl);
+    _exit(0);
+}
+void stream_selftest_reap(int block)
+{
+    if (!selftest_child)
+        return;
+    int status;
+    pid_t done;
+    while ((done = waitpid(selftest_child, &status, block ? 0 : WNOHANG)) < 0 && errno == EINTR) {}
+    if (!done)
+        return;
+    selftest_child = 0;
+}
+
+void stream_selftest_start(void)
+{
+    char path[256], buf[512], line[256] = "(absent)", want[16] = "-";
+    snprintf(path, sizeof path, "%s", selftest_path());
+    if (read_text(path, buf, sizeof buf) > 0) {
+        size_t k = strcspn(buf, "\n");
+        if (k && k < sizeof line) {
+            memcpy(line, buf, k);
+            line[k] = 0;
+        }
+    }
+    note("stream_selftest %s", line); /* one row at every daemon start, in any mode */
+    if (!mode_aac())
+        return;
+    word(line, "build", want, sizeof want);
+    if (!strcmp(want, build_id()))
+        return; /* a fresh marker from this build's INSTALL */
+    pid_t p = fork();
+    if (p < 0)
+        return;
+    if (!p) {
+        selftest_child_run();
+        _exit(0);
+    }
+    selftest_child = p;
 }

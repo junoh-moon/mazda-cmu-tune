@@ -1335,6 +1335,7 @@ static void keep_reap(int block)
 {
     int status;
     pid_t done;
+    stream_selftest_reap(0); /* a self-test re-run child, never waited for in the main loop */
     if (keeper <= 0)
         return;
     while ((done = waitpid(keeper, &status, block ? 0 : WNOHANG)) < 0 && errno == EINTR) {}
@@ -1449,6 +1450,7 @@ static int run(void)
        Fence both before starting a new AP, while the parent services BCA. */
     struct receiver initial;
     stream_offer_start(); /* stream.c: the adapter's counts before this daemon's first session */
+    stream_selftest_start(); /* stream.c: row for the marker, one child re-run if it is missing or stale */
     if (!shim_state(&initial)) {
         if (generation_ended(&initial))
             return ap_down();

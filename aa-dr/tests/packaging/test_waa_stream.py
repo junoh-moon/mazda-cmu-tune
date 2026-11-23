@@ -373,6 +373,22 @@ class Stream(w.WithGuard):
         self.i.fx.run_script('uninstall.sh')
         self.assertFalse((self.base / 'waa/aac-selftest').exists())
 
+    def test_remove_deletes_the_strike_file_and_the_boot_flag(self):
+        """Fable B10: REMOVE must take the durable strike and the tmpfs flag with it. Only INSTALL
+        called waa_aac_strike_clear before, so a verdict debt survived menu 4 into the next build."""
+        self.selftest_install('pass', target=True)
+        flagdir = self.root / 'tmp/waa-aac'
+        flagdir.mkdir(parents=True, exist_ok=True)
+        strike = self.root / 'aac-strike/aac-strike'
+        strike.parent.mkdir(parents=True, exist_ok=True)
+        strike.write_text('n=1 boot=old pcm=0 why=own-noout\n')
+        flag = flagdir / 'strike-recorded'
+        flag.write_text('')
+        with patch.dict(os.environ, {'WAA_AAC_STRIKE': str(strike), 'WAA_AAC_DIR': str(flagdir)}):
+            self.i.fx.run_script('uninstall.sh')
+        self.assertFalse(strike.exists(), 'REMOVE left the durable strike behind')
+        self.assertFalse(flag.exists(), 'REMOVE left the boot flag behind')
+
     def test_install_off_then_turn_on_starts_in_aac(self):
         """A08 walk: the owner has wireless off, INSTALL still tests the new build, and a later
         TURN ON must derive aac from the marker that install kept."""

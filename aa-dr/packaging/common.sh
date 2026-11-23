@@ -1049,6 +1049,11 @@ waa_stream_remove() {
     for waa_s in $WAA_STREAM_FILES; do
         remove_entry "$BASE/waa/$waa_s" || return 1
     done
+    # Fable B10: only INSTALL used to clear the debt. A full removal (REMOVE, failed rebaseline) must
+    # take the durable strike and the tmpfs flag with it, or the next build inherits a verdict debt.
+    if [ -z "${1:-}" ]; then
+        waa_aac_strike_clear || return 1
+    fi
     if [ "${1:-}" = keep-mode ]; then return 0; fi
     remove_entry "$BASE/waa/stream-mode" || return 1
     remove_entry "$BASE/waa/video-window" || return 1

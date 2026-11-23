@@ -944,9 +944,9 @@ def exercise(r, args, product, scenario):
                         "the derived file was removed before the next start")
                 print(f"STREAM E2-aac-repair: next start xml=derived stream=aac, media sink {media}", flush=True)
             if r.variant == "E2-aac":
-                row = r.logged(r"^\d+ stream mode=aac xml=derived media=aac aac_frames=142 aac_err=0 aac_starts=0 "
-                               r"playing=0 next=aac why=- own_fail=- misses=0 aac_bytes=0 pcm_bytes=0 audio_ms=0 gap200=0 "
-                               r"gap1000=0 gap_max=0 gap_at=- push_wait=0 wait_run=0$", actor.dm)
+                row = r.logged(r"^\d+ stream mode=aac xml=derived media=aac aac_frames=142 aac_err=0 aac_starts=- "
+                               r"playing=- next=aac why=- own_fail=- misses=0 aac_bytes=0 pcm_bytes=0 audio_ms=0 gap200=0 "
+                               r"gap1000=0 gap_max=0 gap_at=- push_wait=- wait_run=-$", actor.dm)
                 require("stream-aac gen=30 sess=1 advert=aac path=own own_units=142 own_pcm=573440 own_skip=0 "
                         "own_first_ms=122 own_err=0 own_wait=0 rescued=140 resc_ok=140 resc_wait=0 switch=0 "
                         "switch_why=- verdict=- verdict_why=- offer_why=- session=wireless" in r.logs_only(),

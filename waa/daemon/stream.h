@@ -24,12 +24,13 @@ struct stream_in {
     long long pcm_starts, slot_moved, reactivated, defaulted;
     long long unknown_media_pushes; /* media pushes (stream 0xa03) to a player whose kind the adapter did not see */
     long long unplayed;      /* AAC Starts whose audio did not reach PLAYING within 5 s, replaced by a later Start */
-    char armed[12], offer[12], first[12], asc[12];
+    char armed[12], offer[12], first[12], asc[12], offer_why[16]; /* offer_why: the live file was opened because
+                                                                     slot-unarmed|selftest|advert */
     /* the on-car adapter's AAC paths (SPEC.md "Interface"): advert of this process, the path carrying media
      * now, its own decoder's units/bytes/errors and first PCM latency, the PCM rescue count, the own->stock
      * switch, and the verdict with its CLOCK_MONOTONIC stamp ("-" / 0 when an older adapter omits them) */
     char advert[8], path[8], verdict[16];
-    long long own_units, own_pcm, own_err, own_first_ms, rescued, switched, verdict_ms;
+    long long own_units, own_pcm, own_err, own_first_ms, own_wait, rescued, switched, verdict_ms;
 };
 struct stream_out { const char *media, *why, *player; char next[8]; unsigned misses; long long aac_frames; };
 void stream_decide(const struct stream_in *in, struct stream_out *out);

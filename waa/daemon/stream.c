@@ -35,6 +35,7 @@
  * The new fields do not fit the writer's 384-byte limit, so they get their own key row after it:
  *      stream-aac advert=<aac|pcm|stock|-> path=<none|own|stock|pcm|-> own_units=<n> own_pcm=<n>
  *      own_first_ms=<ms|-1> rescued=<n> switch=<0|1> session=<wireless|wired>
+ *      offer_why=<-|slot-unarmed|selftest|advert> own_wait=<n>
  * then, when the adapter took part in an AAC offer (offer=aac|stock) or repaired the slot:
  *      stream-repair media_player=<aac|pcm|both|none> slot_moved=<n> reactivated=<n> armed=<0|1|->
  *      offer=<aac|stock|-> first=<aac|pcm|-> defaulted=<n> asc=<hex|->
@@ -60,7 +61,7 @@ static const char *const keys[] = {"pid", "starts", "wrapped", "errors", "push_f
                                    "bad_config", "pcm_media_players", "pcm_media_pushes", "aac_bytes",
                                    "pcm_bytes", "audio_ms", "gap200", "gap1000", "adts", "push_wait", "pcm_starts",
                                    "slot_moved", "reactivated", "defaulted", "unknown_media_pushes", "unplayed",
-                                   "own_units", "own_pcm", "own_err", "own_first_ms", "rescued", "switch", "verdict_ms"};
+                                   "own_units", "own_pcm", "own_err", "own_first_ms", "rescued", "switch", "verdict_ms", "own_wait"};
 enum { NKEYS = sizeof keys / sizeof *keys, K_OWN_FIRST = 26, K_VERDICT_MS = 29 };
 static long long base[NKEYS];   /* the adapter's counters at the end of the previous session */
 static long long base_start; /* start_ms already judged */
@@ -142,6 +143,13 @@ void stream_decide(const struct stream_in *in, struct stream_out *out)
     out->media = frames > 0 ? "aac" : in->pcm_media_pushes > 0 || in->rescued > 0 ? "pcm" : in->starts > 0 ? "aac"
                : in->pcm_media_players > 0 ? "pcm" : "none";
     out->player = in->starts > 0 && in->pcm_starts > 0 ? "both" : in->starts > 0 ? "aac" : in->pcm_starts > 0 ? "pcm" : "none";
+    /* The preload opened the live file because this unit's self-test marker was not pass. The marker
+     * rules (INSTALL / the daemon's own re-run) already own the mode: report why on the row, but write
+     * no fallback here, so an aac file is not silently rewritten by a session that never got an offer. */
+    if (!strcmp(in->verdict, "-") && !strcmp(in->offer_why, "selftest")) {
+        out->why = "selftest";
+        return;
+    }
     if (!strcmp(in->xml, "derived") && !strcmp(in->mode, "aac") && !strcmp(in->offer, "stock")) {
         out->why = "slot-unarmed"; /* the adapter opened the live file instead: a stock start, the file stays */
         return;
@@ -170,8 +178,8 @@ static const char *mode_path(void)
     return setting("WAA_STREAM_MODE", "/data_persist/mx5-aa-dr/waa/stream-mode");
 }
 /* armed offer first asc, then the new advert path verdict, of the latest state ("-" when absent) */
-static char g_words[7][16];
-enum { W_ADVERT = 4, W_PATH = 5, W_VERDICT = 6 };
+static char g_words[8][16];
+enum { W_ADVERT = 4, W_PATH = 5, W_VERDICT = 6, W_OFFER_WHY = 7 };
 /* cached at offer start so the 1 s poll reads only the adapter state, not the mode file */
 static int g_poll_aac;
 static int mode_aac(void)
@@ -184,8 +192,8 @@ static void counters(long long v[NKEYS], long long *start_ms, long long *playing
                      long long *gap_at, long long *unit_ms, long long *wait_run)
 {
     char buf[1024], path[256];
-    static const char *const words[7] = {"armed", "offer", "first", "asc", "advert", "path", "verdict"};
-    for (unsigned i = 0; i < 7; i++) strcpy(g_words[i], "-");
+    static const char *const words[8] = {"armed", "offer", "first", "asc", "advert", "path", "verdict", "offer_why"};
+    for (unsigned i = 0; i < 8; i++) strcpy(g_words[i], "-");
     memset(v, 0, NKEYS * sizeof *v);
     *start_ms = *playing_ms = *gap_max = *gap_at = *unit_ms = *wait_run = 0; /* an older adapter lacks the newer fields */
     snprintf(path, sizeof path, "%s/state", setting("WAA_AAC_DIR", "/tmp/waa-aac"));
@@ -197,7 +205,7 @@ static void counters(long long v[NKEYS], long long *start_ms, long long *playing
     field(buf, "gap_at", gap_at);
     field(buf, "unit_ms", unit_ms);
     field(buf, "wait_run", wait_run);
-    for (unsigned i = 0; i < 7; i++)
+    for (unsigned i = 0; i < 8; i++)
         if (word(buf, words[i], g_words[i], sizeof g_words[i])) strcpy(g_words[i], "-");
 }
 
@@ -235,11 +243,12 @@ static int gather(struct stream_in *in_, long long v[NKEYS], int accepted, int c
                       &in.bad_config, &in.pcm_media_players, &in.pcm_media_pushes, &in.aac_bytes,
                       &in.pcm_bytes, &in.audio_ms, &in.gap200, &in.gap1000, &in.adts, &in.push_wait,
                       &in.pcm_starts, &in.slot_moved, &in.reactivated, &in.defaulted, &in.unknown_media_pushes, &in.unplayed,
-                      &in.own_units, &in.own_pcm, &in.own_err, &in.own_first_ms, &in.rescued, &in.switched, &in.verdict_ms};
+                      &in.own_units, &in.own_pcm, &in.own_err, &in.own_first_ms, &in.rescued, &in.switched, &in.verdict_ms, &in.own_wait};
     putword(in.armed, sizeof in.armed, g_words[0]);
     putword(in.offer, sizeof in.offer, g_words[1]);
     putword(in.first, sizeof in.first, g_words[2]);
     putword(in.asc, sizeof in.asc, g_words[3]);
+    putword(in.offer_why, sizeof in.offer_why, g_words[W_OFFER_WHY]);
     for (unsigned i = 1; i < NKEYS; i++) *d[i] = v[i] - base[i] > 0 ? v[i] - base[i] : 0;
     in.own_first_ms = v[K_OWN_FIRST] ? v[K_OWN_FIRST] : -1; /* a latency and a stamp, not per-session deltas */
     in.verdict_ms = v[K_VERDICT_MS];
@@ -332,10 +341,10 @@ void stream_session_end(int accepted, int connected, const char *session)
          changed && !wrote ? " write=failed" : "");
     /* the new state keys get their own key row: the stream row above is near the writer's 384-byte limit */
     if (strcmp(in.advert, "-") || strcmp(in.path, "-") || in.own_units || in.own_pcm || in.rescued || in.switched ||
-        strcmp(in.verdict, "-"))
+        strcmp(in.verdict, "-") || strcmp(in.offer_why, "-") || in.own_wait)
         note("stream-aac advert=%s path=%s own_units=%lld own_pcm=%lld own_first_ms=%lld rescued=%lld switch=%lld "
-             "session=%s", in.advert, in.path, in.own_units, in.own_pcm, in.own_first_ms, in.rescued, in.switched,
-             session);
+             "session=%s offer_why=%s own_wait=%lld", in.advert, in.path, in.own_units, in.own_pcm, in.own_first_ms,
+             in.rescued, in.switched, session, in.offer_why, in.own_wait);
     /* the slot repair's row: only when the adapter took part in an AAC offer or repaired the slot (the stream row
      * is near the daemon's 384-byte row limit) */
     if (strcmp(in.offer, "-") || in.slot_moved || in.reactivated)

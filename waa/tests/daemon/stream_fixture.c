@@ -22,7 +22,7 @@ static struct stream_in base(void)
     strcpy(in.xml, "derived");
     strcpy(in.mode, "aac");
     strcpy(in.file_mode, "aac");
-    strcpy(in.advert, "-"); strcpy(in.path, "-"); strcpy(in.verdict, "-"); in.own_first_ms = -1;
+    strcpy(in.advert, "-"); strcpy(in.path, "-"); strcpy(in.verdict, "-"); strcpy(in.offer_why, "-"); in.own_first_ms = -1;
     in.accepted = in.connected = 1;
     in.now_ms = 100000;
     return in;
@@ -70,6 +70,13 @@ static void l_verdict(struct stream_in *in)
 {
     strcpy(in->advert, "pcm"); strcpy(in->path, "stock"); strcpy(in->verdict, "aac-dead");
     in->verdict_ms = 123456; in->switched = 1; in->starts = 1; in->wrapped = 4;
+}
+/* the preload refused the derived file: its marker was not pass (REPORT-3-preload.md's "no marker" line).
+ * The installer/daemon self-test owns the mode: the daemon reports why but writes no fallback here. */
+static void l_selftest(struct stream_in *in)
+{
+    strcpy(in->offer, "stock"); strcpy(in->offer_why, "selftest");
+    strcpy(in->advert, "stock"); strcpy(in->path, "none"); in->own_wait = 3;
 }
 static void r0(struct stream_in *in) { in->starts = 1; in->wrapped = 500; in->start_ms = 1000; in->playing_ms = 1500; in->playing = 1; }
 static void r1(struct stream_in *in) { in->pcm_media_players = 1; }
@@ -185,6 +192,7 @@ static void table(void)
         {"the preload's stock line after a switch", l_stock, "aac", "-", "aac", 0},
         {"the preload's pcm line: no AAC unit at all", l_pcm, "stock", "phone-pcm", "pcm", 0},
         {"the preload's verdict line", l_verdict, "stock", "aac-dead", "aac", 0},
+        {"the preload refused the offer: the marker was not pass", l_selftest, "aac", "selftest", "none", 0},
     };
     for (unsigned i = 0; i < sizeof rows / sizeof *rows; i++) {
         struct stream_in in = base();
@@ -605,6 +613,11 @@ static void real_state_lines(void)
                 "path=stock own_units=4 own_pcm=0 own_first_ms=-1 own_err=1 own_wait=0 rescued=0 switch=1 "
                 "verdict=aac-dead verdict_ms=123456",
          "stock\nwhy=aac-dead\n", "next=stock why=aac-dead"},
+        {"selftest", "aacfix=1 pid=34 offer=stock advert=stock path=none verdict=-\n",
+         "aacfix=1 pid=34 starts=0 wrapped=0 adts=0 errors=0 playing=0 offer=stock offer_why=selftest "
+                "advert=stock path=none own_units=0 own_pcm=0 own_first_ms=-1 own_err=0 own_wait=3 rescued=0 "
+                "switch=0 verdict=- verdict_ms=0",
+         "aac\n", "next=aac why=selftest"},
     };
     put(shim, "gen=x seq=1 ready=1 xml=derived stream=aac xml_why=ok\n");
     for (unsigned i = 0; i < sizeof cases / sizeof *cases; i++) {
@@ -617,6 +630,10 @@ static void real_state_lines(void)
         stream_session_end(1, 1, "wireless");
         CHECK(!strcmp(mode_text(), cases[i].want_mode) && has_row(cases[i].want_row),
               "%s: mode=%s, no row %s", cases[i].what, mode_text(), cases[i].want_row);
+        if (!strcmp(cases[i].what, "selftest"))
+            CHECK(has_row("stream-aac advert=stock path=none own_units=0 own_pcm=0 own_first_ms=-1 rescued=0 "
+                          "switch=0 session=wireless offer_why=selftest own_wait=3"),
+                  "the refused offer's keys are missing from the stream-aac row");
     }
     printf("ok the preload's real state lines: own_pcm/own_units decide, rescued includes own-path PCM\n");
 }

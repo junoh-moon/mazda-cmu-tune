@@ -1393,7 +1393,12 @@ def log_files_test(exe, tmp):
               'logs: a left-over SAVE LOGS mark is removed and logged')
     finally:
         stop(d)
-    # a segment gzip cannot read: kept plain, logged, not retried at once
+    # a segment gzip cannot read: kept plain, logged, not retried at once. In an empty folder: the
+    # daemon gzips one segment at a time, meters.txt's first, and the sub-tests above can leave a
+    # plain meters.txt segment (its gzip cut off by stop) whose gzip ends in syncs (a whole-disk
+    # sync where there is no fsync applet); under I/O load that took 7.6 to over 40 s, past the wait
+    # below. Alone, the bad segment is the first gzip at start (0.1 s under the same load).
+    shutil.rmtree(d0); os.makedirs(d0)
     bad = log + '.ds.000090'
     open(bad, 'w').write('cannot read\n'); os.chmod(bad, 0)
     readable = os.access(bad, os.R_OK)   # root reads it anyway
@@ -1402,7 +1407,7 @@ def log_files_test(exe, tmp):
         if readable:
             print('skip unreadable-segment check (running as root)')
         else:
-            ok = wait(lambda: 'log gzip of meters.txt.ds.000090 failed (exit 1): kept plain' in open(log).read(), 8)
+            ok = wait(lambda: os.path.exists(log) and 'log gzip of meters.txt.ds.000090 failed (exit 1): kept plain' in open(log).read(), 8)
             check(ok and os.path.exists(bad) and not os.path.exists(bad + '.gz') and not any(n.startswith('meters.txt.ds.000090.gz.') for n in names()),
                   'logs: a failed gzip keeps the plain segment and leaves no temp file')
     finally:

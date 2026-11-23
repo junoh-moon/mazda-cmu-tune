@@ -20,17 +20,17 @@ WAA = HERE.parents[1]
 
 def run(exe, qemu, proot, stock, root, boot_ms="0"):
     payload = root / "payload/waa"
-    payload.mkdir(parents=True)
+    payload.mkdir(parents=True, mode=0o700)
     for name in ("aac-selftest.sh", "aac-selftest.aac"):
         shutil.copy2(WAA / "aacfix" / name, payload / name)
-    (payload / "waa-daemon").write_text("fixture daemon for the marker build id\n")
-    build = hashlib.sha256((payload / "waa-daemon").read_bytes()).hexdigest()[:12]
+    # build_id() in the daemon hashes /proc/self/exe: here that is the ARM stream fixture.
+    build = hashlib.sha256(exe.read_bytes()).hexdigest()[:12]
     (payload / "aac-selftest").write_text(f"pass ms=99 bytes=99 build=stale\n")
     (payload / "aac-selftest").chmod(0o600)
     (payload / "stream-mode").write_text("aac\n")
     (payload / "stream-mode").chmod(0o600)
     state = root / "state"
-    state.mkdir()
+    state.mkdir(mode=0o700)
     env = {"PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "LC_ALL": "C",
            "WAA_STATE": "/tmp/state", "WAA_PAYLOAD_DIR": "/tmp/payload/waa",
            "WAA_SELFTEST": "/tmp/payload/waa/aac-selftest",
@@ -62,9 +62,9 @@ def main():
               f"build={build}" in marker and any("stream_selftest_result pass why=-" in x for x in lines))
         print(out.strip())
         print("\n".join(lines))
-        print(f"marker={marker.strip()}")
+        print(f"marker={marker.strip()} rc={r.returncode} build={build}")
         if not ok:
-            print("FAIL: the daemon killed a passing real self-test (Codex A06)", file=sys.stderr)
+            print("FAIL: the real-script self-test gate did not pass (Codex A06)", file=sys.stderr)
             return 1
         if old:
             with tempfile.TemporaryDirectory(prefix="waa-selftest-old-") as oldtmp:

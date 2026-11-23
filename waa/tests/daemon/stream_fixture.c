@@ -933,11 +933,17 @@ static void pass_marker_repair(void)
     snprintf(line, sizeof line, "pass ms=1530 bytes=581632 build=%s\n", build_id());
     put(getenv("WAA_SELFTEST"), line);
     put(mode, "stock\nwhy=selftest-timeout\n");
-    char derived[512];
+    /* F2 (adv17): the real derived files are several KB (the shim refuses one under 256 bytes); the
+     * header test must not depend on the whole file fitting a small buffer. */
+    char derived[512], body[4096];
+    int k = snprintf(body, sizeof body, "<?xml version=\"1.0\"?>\n<!-- waa-derived mode=aac src-sha256=%064d "
+                     "body-sha256=%064d -->\n", 0, 0);
+    memset(body + k, 'x', 2400);
+    strcpy(body + k + 2400, "\n<stream_media/>\n");
     snprintf(derived, sizeof derived, "%s/aap-ucp.aac.xml", getenv("WAA_PAYLOAD_DIR"));
-    put(derived, "<?xml version=\"1.0\"?>\n<!-- waa-derived mode=aac src-sha256=ab body-sha256=cd -->\n<stream_media/>\n");
+    put(derived, body);
     snprintf(derived, sizeof derived, "%s/aap-plain.aac.xml", getenv("WAA_PAYLOAD_DIR"));
-    put(derived, "<?xml version=\"1.0\"?>\n<!-- waa-derived mode=aac src-sha256=ab body-sha256=cd -->\n<stream_media/>\n");
+    put(derived, body);
     stream_selftest_start();
     stream_selftest_reap(1);
     read_text(getenv("WAA_SELFTEST"), marker, sizeof marker);

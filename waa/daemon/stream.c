@@ -1242,8 +1242,17 @@ static int derived_ready(void)
             return 0;
         if (lstat(path, &st) || !S_ISREG(st.st_mode) || st.st_uid != geteuid() || (st.st_mode & 022))
             return 0;
-        int n = read_text(path, buf, sizeof buf);
-        if (n <= 0 || !strstr(buf, "waa-derived mode=aac"))
+        /* F2: the files are several KB; only the header (line 2) is needed, so read just its first
+         * bytes (read_text refuses a file that fills the buffer) */
+        int fd = open(path, O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC);
+        if (fd < 0)
+            return 0;
+        ssize_t n = read(fd, buf, sizeof buf - 1);
+        close(fd);
+        if (n <= 0)
+            return 0;
+        buf[n] = 0;
+        if (!strstr(buf, "waa-derived mode=aac"))
             return 0;
     }
     return 1;

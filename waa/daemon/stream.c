@@ -10,10 +10,11 @@
  *     everything: stock, why=<reason>. The 1 s poll (stream_verdict_check) writes it in the running session
  *     with a stream_verdict row; nothing ends the session. Worst case (self-test passed, both paths fail):
  *     this session's music is silent, the next session/start is PCM.
- *   - PCM that arrived at the AAC-only media sink and was played by the rescue player (rescued>0, no AAC
- *     units) -> stock, why=phone-pcm after the session (SPEC.md "The design" 4). A healthy path=own
- *     (own_pcm>0) or path=stock (frames reached PLAYING) session stays aac: the adapter judged it, so the
- *     older counter rules below are not applied to it.
+ *   - PCM sent into the AAC-only media sink (path=pcm, rescued>0 and NO AAC unit: no own_units, no
+ *     wrapped/ADTS frames) -> stock, why=phone-pcm after the session (SPEC.md "The design" 4). The
+ *     preload counts EVERY rescue-player buffer in rescued, including the PCM its own decoder produced:
+ *     a healthy path=own (own_pcm>0) or path=stock (frames reached PLAYING) session stays aac, whatever
+ *     rescued says; the older counter rules below are not applied to those paths either.
  *   - the older counter rules remain for an adapter that reports no path (aac-error, aac-oversize,
  *     aac-bad-config, aac-no-config, aac-not-playing, aac-push-wait, aac-unknown-player); push_fail is no
  *     rule (the pinned stock push returns 0 or -2). Nothing lifts a lowered file.
@@ -27,6 +28,7 @@
  * verdict at the session's end and the misses wait for that end. The media rules use only the counts since
  * this offer started (stream_offer_start) and only for a session the phone reached (TCP accepted).
  * Row: stream mode=<aac|stock|-> xml=<derived|stock|-> media=<aac|pcm|none> aac_frames=<n> aac_err=<n>
+ *      (aac_frames is own_units on the own path: that path never feeds the stock player)
  *      aac_starts=<n> playing=<0|1> next=<aac|stock|-> why=<reason|-> misses=<n>
  *      aac_bytes=<n> pcm_bytes=<n> audio_ms=<n> gap200=<n> gap1000=<n> gap_max=<ms> gap_at=<ms|->
  *      push_wait=<n> wait_run=<n>
@@ -129,9 +131,14 @@ void stream_decide(const struct stream_in *in, struct stream_out *out)
     snprintf(out->next, sizeof out->next, "%s", in->file_mode);
     out->why = "-";
     out->misses = in->misses;
-    /* what the phone sent: AAC frames (wrapped or ADTS), else PCM media pushes; an AAC Start or a PCM
-     * player without audio only names the sink it opened */
+    /* What the phone sent: AAC frames, else PCM media pushes; an AAC Start or a PCM player without audio
+     * only names the sink it opened. The own path feeds the rescue player but never the stock player, so
+     * wrapped/adts stay 0 there: its units are the AAC frames, and `rescued` also counts the PCM the own
+     * decoder produced (the preload counts every rescue-player buffer). */
     long long frames = in->wrapped + in->adts;
+    if (!strcmp(in->path, "own") && in->own_units > 0)
+        frames = in->own_units;
+    out->aac_frames = frames;
     out->media = frames > 0 ? "aac" : in->pcm_media_pushes > 0 || in->rescued > 0 ? "pcm" : in->starts > 0 ? "aac"
                : in->pcm_media_players > 0 ? "pcm" : "none";
     out->player = in->starts > 0 && in->pcm_starts > 0 ? "both" : in->starts > 0 ? "aac" : in->pcm_starts > 0 ? "pcm" : "none";
@@ -148,7 +155,8 @@ void stream_decide(const struct stream_in *in, struct stream_out *out)
     const char *bad = strcmp(in->verdict, "-") ? in->verdict : broken(in);
     /* PCM that arrived at the AAC-only media sink and was played by the rescue player: the next start offers
      * what this phone uses (judged at the session's end only: the audio was not silent) */
-    if (!strcmp(in->verdict, "-") && !bad && in->accepted && in->rescued > 0 && !frames) bad = "phone-pcm";
+    if (!strcmp(in->verdict, "-") && !bad && in->accepted && !strcmp(in->path, "pcm") && in->rescued > 0 &&
+        !in->own_units && !frames) bad = "phone-pcm";
     if (in->accepted && !in->connected) out->misses++;
     if (in->connected) out->misses = 0;
     if (bad) out->why = bad;
@@ -318,7 +326,7 @@ void stream_session_end(int accepted, int connected, const char *session)
     note("stream mode=%s xml=%s media=%s aac_frames=%lld aac_err=%lld aac_starts=%lld playing=%d next=%s why=%s "
          "misses=%u aac_bytes=%lld pcm_bytes=%lld audio_ms=%lld gap200=%lld gap1000=%lld gap_max=%lld gap_at=%s "
          "push_wait=%lld wait_run=%lld%s",
-         in.mode, in.xml, out.media, in.wrapped, in.errors + in.push_fail + in.oversize + in.no_config + in.bad_config,
+         in.mode, in.xml, out.media, out.aac_frames, in.errors + in.push_fail + in.oversize + in.no_config + in.bad_config,
          in.starts, (int)in.playing, have ? out.next : "-", out.why, out.misses, in.aac_bytes, in.pcm_bytes,
          in.audio_ms, in.gap200, in.gap1000, in.gap_max, at, in.push_wait, in.wait_run,
          changed && !wrote ? " write=failed" : "");

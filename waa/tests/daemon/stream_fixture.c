@@ -47,6 +47,30 @@ static void n2(struct stream_in *in) { strcpy(in->advert, "aac"); strcpy(in->pat
 static void n3(struct stream_in *in) { strcpy(in->advert, "aac"); strcpy(in->path, "pcm"); in->rescued = 300; in->pcm_bytes = 2457600; }
 static void n4(struct stream_in *in) { n2(in); n3(in); }
 static void n5(struct stream_in *in) { n0(in); in->rescued = 5; }
+/* The preload's real state lines (support/REPORT-3-preload.md). `rescued` counts EVERY PCM buffer the
+ * rescue player played, including the own decoder's: a healthy own session has rescued=140 with
+ * wrapped=adts=0, because the own path never feeds the stock player. Judge from path/own_units/own_pcm. */
+static void l_own(struct stream_in *in)
+{
+    strcpy(in->advert, "aac"); strcpy(in->path, "own");
+    in->own_units = 142; in->own_pcm = 573440; in->own_first_ms = 122; in->own_err = 0;
+    in->rescued = 140; in->switched = 0;
+}
+static void l_stock(struct stream_in *in)
+{
+    strcpy(in->advert, "aac"); strcpy(in->path, "stock"); in->switched = 1;
+    in->starts = 1; in->wrapped = 4; in->start_ms = 1000; in->playing_ms = 1600; in->playing = 1;
+    in->own_units = 4; in->own_pcm = 0; in->own_first_ms = -1; in->own_err = 1; in->rescued = 0;
+}
+static void l_pcm(struct stream_in *in)
+{
+    strcpy(in->advert, "aac"); strcpy(in->path, "pcm"); in->rescued = 71; in->own_first_ms = -1;
+}
+static void l_verdict(struct stream_in *in)
+{
+    strcpy(in->advert, "pcm"); strcpy(in->path, "stock"); strcpy(in->verdict, "aac-dead");
+    in->verdict_ms = 123456; in->switched = 1; in->starts = 1; in->wrapped = 4;
+}
 static void r0(struct stream_in *in) { in->starts = 1; in->wrapped = 500; in->start_ms = 1000; in->playing_ms = 1500; in->playing = 1; }
 static void r1(struct stream_in *in) { in->pcm_media_players = 1; }
 static void r2(struct stream_in *in) { (void)in; }
@@ -156,6 +180,11 @@ static void table(void)
         {"PCM rescued from the AAC-only sink, no AAC units: phone-pcm", n3, "stock", "phone-pcm", "pcm", 0},
         {"a verdict beats a rescue", n4, "stock", "aac-dead", "pcm", 0},
         {"a rescue beside AAC that played is not phone-pcm", n5, "aac", "-", "aac", 0},
+        /* the preload's real state lines: rescued includes own-path PCM; it is not phone-pcm */
+        {"the preload's healthy own line: rescued=140, wrapped=adts=0", l_own, "aac", "-", "aac", 0},
+        {"the preload's stock line after a switch", l_stock, "aac", "-", "aac", 0},
+        {"the preload's pcm line: no AAC unit at all", l_pcm, "stock", "phone-pcm", "pcm", 0},
+        {"the preload's verdict line", l_verdict, "stock", "aac-dead", "aac", 0},
     };
     for (unsigned i = 0; i < sizeof rows / sizeof *rows; i++) {
         struct stream_in in = base();
@@ -547,6 +576,51 @@ static void session_rows(void)
            "slot-unarmed starts wait for the end\n");
 }
 
+/* The preload's real state lines, read through the daemon's state-file parser (not just constructed
+ * structs): the row's media/aac_frames and the next mode must tell the truth for the own path. */
+static void real_state_lines(void)
+{
+    char shim[512], aac[512];
+    snprintf(shim, sizeof shim, "%s/state", getenv("WAA_DIR"));
+    snprintf(aac, sizeof aac, "%s/state", getenv("WAA_AAC_DIR"));
+    const char *mode = getenv("WAA_STREAM_MODE");
+    static const struct { const char *what, *baseline, *line, *want_mode, *want_row; } cases[] = {
+        {"own", "aacfix=1 pid=30 offer=aac advert=aac path=none verdict=-\n",
+         "aacfix=1 pid=30 starts=0 wrapped=0 adts=0 errors=0 playing=0 offer=aac offer_why=- advert=aac "
+                "path=own own_units=142 own_pcm=573440 own_first_ms=122 own_err=0 own_wait=0 rescued=140 switch=0 "
+                "verdict=- verdict_ms=0",
+         "aac\n", "media=aac aac_frames=142 aac_err=0 aac_starts=0 playing=0 next=aac why=-"},
+        {"stock after a switch", "aacfix=1 pid=31 offer=aac advert=aac path=none verdict=-\n",
+         "aacfix=1 pid=31 starts=1 wrapped=4 adts=0 errors=0 playing=1 start_ms=1000 playing_ms=1600 offer=aac offer_why=- "
+                "advert=aac path=stock own_units=4 own_pcm=0 own_first_ms=-1 own_err=1 own_wait=0 rescued=0 switch=1 "
+                "verdict=- verdict_ms=0",
+         "aac\n", "media=aac aac_frames=4 aac_err=0 aac_starts=1 playing=1 next=aac why=-"},
+        {"pcm", "aacfix=1 pid=32 offer=aac advert=aac path=none verdict=-\n",
+         "aacfix=1 pid=32 starts=0 wrapped=0 adts=0 errors=0 playing=0 offer=aac offer_why=- advert=aac "
+                "path=pcm own_units=0 own_pcm=0 own_first_ms=-1 own_err=0 own_wait=0 rescued=71 switch=0 "
+                "verdict=- verdict_ms=0",
+         "stock\nwhy=phone-pcm\n", "media=pcm aac_frames=0 aac_err=0 aac_starts=0 playing=0 next=stock why=phone-pcm"},
+        {"verdict", "aacfix=1 pid=33 offer=aac advert=aac path=none verdict=-\n",
+         "aacfix=1 pid=33 starts=1 wrapped=4 adts=0 errors=0 playing=0 offer=aac offer_why=- advert=pcm "
+                "path=stock own_units=4 own_pcm=0 own_first_ms=-1 own_err=1 own_wait=0 rescued=0 switch=1 "
+                "verdict=aac-dead verdict_ms=123456",
+         "stock\nwhy=aac-dead\n", "next=stock why=aac-dead"},
+    };
+    put(shim, "gen=x seq=1 ready=1 xml=derived stream=aac xml_why=ok\n");
+    for (unsigned i = 0; i < sizeof cases / sizeof *cases; i++) {
+        put(mode, "aac\n");
+        /* the offer starts before this session's units arrive: the baseline line has the same aap_service
+         * pid and no counts, so the real line below is this offer's delta, not a zero delta */
+        put(aac, cases[i].baseline);
+        stream_offer_start();
+        put(aac, cases[i].line);
+        stream_session_end(1, 1, "wireless");
+        CHECK(!strcmp(mode_text(), cases[i].want_mode) && has_row(cases[i].want_row),
+              "%s: mode=%s, no row %s", cases[i].what, mode_text(), cases[i].want_row);
+    }
+    printf("ok the preload's real state lines: own_pcm/own_units decide, rescued includes own-path PCM\n");
+}
+
 int main(int argc, char **argv)
 {
     struct record r;
@@ -556,6 +630,8 @@ int main(int argc, char **argv)
         repair_rows();
     else if (argc > 1 && !strcmp(argv[1], "session"))
         session_rows();
+    else if (argc > 1 && !strcmp(argv[1], "real"))
+        real_state_lines();
     else {
         table();
         files();

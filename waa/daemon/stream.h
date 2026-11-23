@@ -31,7 +31,7 @@ struct stream_in {
     char advert[8], path[8], verdict[16];
     long long own_units, own_pcm, own_err, own_first_ms, rescued, switched, verdict_ms;
 };
-struct stream_out { const char *media, *why, *player; char next[8]; unsigned misses; };
+struct stream_out { const char *media, *why, *player; char next[8]; unsigned misses; long long aac_frames; };
 void stream_decide(const struct stream_in *in, struct stream_out *out);
 /* a session's offer starts (wireless or wired), and once at the daemon's start: the adapter's counts so far are
  * not this session's. 1 when the mode file says aac (the caller then arms the 1 s verdict poll). */

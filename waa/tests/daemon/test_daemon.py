@@ -1017,7 +1017,7 @@ class Trial(unittest.TestCase):
         self.logged("activation_fallback sent=1 connected_ms=14805 ")
         self.shim.activated = 1
         self.shim.save()
-        self.logged("projection_activated connected_ms=14805")
+        self.logged("projection_activated connected_ms=14805 vwin=-")
         self.advance(.195)
         self.assertEqual(self.log().count("activation_fallback sent="), 1)
 

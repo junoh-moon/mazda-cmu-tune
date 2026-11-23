@@ -330,10 +330,13 @@ static void minute_row(int end)
          * stutter at an app change could otherwise leave no row at all. */
         unsigned worst = UINT_MAX, wi = 0;
         int have = 0;
-        for (unsigned i = 0; i < n; i++)
-            if (!idle[i] && !part[i] && in[i] < 10 && in[i] < worst) {
-                worst = in[i], wi = i, have = 1;
+        for (unsigned i = 0; i < n; i++) {
+            /* C6: a display-only stall (frames arrived, few shown) counts too when the probe measures it */
+            unsigned v = probe && out[i] < in[i] ? out[i] : in[i];
+            if (!idle[i] && !part[i] && v < 10 && v < worst) {
+                worst = v, wi = i, have = 1;
             }
+        }
         long long at = have ? sec[wi] * 1000 : 0;
         if (have && at > vd.worst_at) {
             char ctx[181], idle[24] = "";

@@ -84,6 +84,21 @@ class VideoRows(unittest.TestCase):
         self.assertTrue(any(r[1].startswith("video_worst sid=1 at=") and " in=3 out=3 kib=10" in r[1]
                             for r in rows), rows)
 
+    def test_worst_second_includes_a_display_only_stall(self):
+        """C6 (adv17 codex F8): a second whose frames arrived (in=30) but did not reach the display
+        (out=2) is a stutter the driver sees; with the display probe installed the worst-second row names
+        it. Without the probe (out unknown) only the arrival side counts."""
+        fin = {s: 30 for s in range(100, 160)}
+        fout = dict(fin)
+        fout[130] = 2
+        kib = {s: 10 for s in range(100, 160)}
+        rows = self.run_script(["t 100000", "s wireless active", f"w {state(160, fin, fout, kib, kib)}",
+                                "t 161500", "s wireless minute"])
+        self.assertTrue(any(r[1].startswith("video_worst sid=1 at=130000 in=30 out=2 ") for r in rows), rows)
+        rows = self.run_script(["t 100000", "s wireless active", f"w {state(160, fin, fout, kib, kib, probe=0)}",
+                                "t 161500", "s wireless minute"])
+        self.assertFalse([r for r in rows if r[1].startswith("video_worst ")], rows)
+
     def test_gap_deltas_restart_with_a_new_record(self):
         """H8 note (adv17): g= and keys= are deltas of the preload record's cumulative counts. A new record
         (the next session's sid, or a new aap_service's pid) counts from zero: its first minute must not be

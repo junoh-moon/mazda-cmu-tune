@@ -443,8 +443,11 @@ Other events:
   phone (its music stays silent until TURN OFF). Cost: one small read a second while following (the stock
   log grows about 12 KB/s in a session), no new timer.
 - `stream_strike cleared|clear=failed|unreadable reset=0` — the strike file was cleared by health (`clear=failed`: its
-  unlink, directory fsync or wired rewrite failed, nothing was cleared; tried again at the next sample) or rewritten
-  after damage.
+  unlink, directory fsync or wired rewrite failed; tried again at the next sample) or rewritten after damage.
+  A strike or mode replacement (or the clear's unlink) whose rename is visible but whose directory fsync failed
+  is NOT reported as committed (`commit=fail`, `clear=failed`, `stream_mode_write_failed`); the directory is
+  synced again at the 1 s poll and the minute sample, and a retried strike rewrites the same record without
+  counting again. A clear whose unlink succeeded keeps the same-session memory of the cleared strike even then.
 - `stream_mode_write_failed why=<reason>` — at most one attempted mode write and one row a second;
   the mode file's temporary name is unique to the writing process, so the coordinator and the re-run
   child cannot unlink each other's staging file.

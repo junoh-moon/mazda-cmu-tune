@@ -1412,7 +1412,7 @@ class Storage(unittest.TestCase):
     def test_durable_renames_sync_their_directory(self):
         """C5 (adv17 codex F7): the strike and mode files are replaced by a rename after the file's fsync;
         the rename itself reaches flash only with the directory's fsync, which must follow it (as the
-        strike file's removal already does)."""
+        strike file's removal already does). G5: its failure is returned, never reported as committed."""
         daemon = Path(__file__).resolve().parents[2] / "daemon"
         for file, fn in (("stream.c", "strike_write"), ("storage.c", "mode_write_boot")):
             text = (daemon / file).read_text()
@@ -1420,7 +1420,9 @@ class Storage(unittest.TestCase):
                              r"\([^)]*\)\s*\{(.*?)\n\}", text, re.S)
             self.assertIsNotNone(body, fn)
             body = body.group(1) or body.group(2)
-            self.assertIn("sync_parent(", body[body.index("rename("):], f"{fn}: no directory fsync after the rename")
+            # G5: and its result decides the return value (a failed directory fsync is not a commit)
+            self.assertRegex(body[body.index("rename("):], r"return sync_parent_due\(",
+                             f"{fn}: no directory fsync after the rename, or its result ignored")
 
     def test_no_row_can_be_cut(self):
         """storage.c cuts a row at 383 bytes on flash (char line[384] with the newline): a cut row mis-parses,

@@ -408,9 +408,10 @@ static int strike_write(int n, const char *boot, int pcm, const char *why)
         unlink(tmp);
         return -1;
     }
-    sync_parent(strike_path()); /* C5: the rename durable too */
     g_lower_checked = 0; /* a new record: finish_lowering looks again */
-    return 0;
+    /* C5/G5: the rename durable too; -3 when only the directory fsync failed (visible, not committed:
+     * a retry rewrites the same record and counts nothing again) */
+    return sync_parent_due(strike_path()) ? -3 : 0;
 }
 /* B10: a failed write is retried with a growing backoff, never once a second. The fixture may shorten
  * the first step with WAA_WRITE_BACKOFF_MS (the clock otherwise is the daemon's monotonic ms). */
@@ -522,7 +523,7 @@ static int strike_remove(void)
     if (unlink(strike_path()))
         return errno == ENOENT ? 0 : -1;
     g_lower_checked = 0;
-    return sync_parent(strike_path()); /* C5: a clear not on flash is not a clear */
+    return sync_parent_due(strike_path()) ? -3 : 0; /* C5: a clear not on flash is not a clear (G5: -3) */
 }
 /* D1: the same health rule at the minute sample and at the session end. Once the file is gone strike_read
  * gives n=0, so there is one `stream_strike cleared` row however many minute samples follow. */
@@ -536,16 +537,22 @@ static int strike_clear_healthy(const struct stream_in *in, int *n, int *pcm, co
          * count back instead of removing the file. */
         if (!*n)
             return 0;
-        if (strike_write(0, g_boot, *pcm, "-")) {
+        int rc = strike_write(0, g_boot, *pcm, "-");
+        if (rc == -1) {
             note("stream_strike clear=failed");
             return 0;
         }
-        g_cleared_n = *n;
+        g_cleared_n = *n; /* G5 (opus X2): also when only the directory fsync failed (rc -3) */
         snprintf(g_cleared_boot, sizeof g_cleared_boot, "%s", boot);
         snprintf(g_cleared_key, sizeof g_cleared_key, "%s/%lld", in->gen, in->sess);
         *n = 0;
+        if (rc) {
+            note("stream_strike clear=failed"); /* visible, directory sync pending (sync_due_retry) */
+            return 0;
+        }
     } else {
-        if (strike_remove()) {
+        int rc = strike_remove();
+        if (rc == -1) {
             note("stream_strike clear=failed"); /* C5: the record may still be there next boot */
             return 0;
         }
@@ -556,6 +563,12 @@ static int strike_clear_healthy(const struct stream_in *in, int *n, int *pcm, co
         }
         *n = 0;
         *pcm = 0;
+        if (rc) {
+            /* G5 (opus X2): the file is gone, only its directory fsync failed: the memory above stays,
+             * the sync is retried, but the clear is not announced as done */
+            note("stream_strike clear=failed");
+            return 0;
+        }
     }
     note("stream_strike cleared");
     return 1;
@@ -643,7 +656,8 @@ static int record_verdict(const char *why, long long at, const char *session, co
     int rc = strike_write_backed(n, g_boot, pcm, why), ok = !rc;
     /* H5: one row says whether the strike AND (at n=2) the mode write committed. */
     const char *commit = ok ? "ok" : "fail";
-    if (n >= 2 && mode_aac()) { /* (mode stock: a power cut had already finished the lowering) */
+    /* (mode stock: a power cut had already finished the lowering). G5: only from a committed record */
+    if (n >= 2 && (ok || was >= 2) && mode_aac()) {
         finish_lowering(); /* acts on the DURABLE record only (C2) */
         if (ok)
             commit = g_lowered ? "ok" : "fail";
@@ -851,6 +865,7 @@ void stream_verdict_check(const char *session)
     char path[256], buf[2048], why[24] = "-", gen[16] = "-", verdict_why[24] = "-";
     long long ms = 0, sess = 0, units = 0, out = 0, nz = 0, nz0 = 0, devnz = 0, act = 0;
     follow_tick(); /* G1: the stock log's new lines while the Setups are awaited */
+    sync_due_retry(); /* G5: a rename whose directory fsync failed */
     snprintf(path, sizeof path, "%s/state", setting("WAA_AAC_DIR", "/tmp/waa-aac"));
     if (read_text(path, buf, sizeof buf) <= 0)
         return;

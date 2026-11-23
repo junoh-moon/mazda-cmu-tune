@@ -376,6 +376,22 @@ int sync_parent(const char *path)
     close(fd);
     return rc ? -1 : 0;
 }
+/* G5: a rename that is visible but whose directory fsync failed is not committed. The directory is
+   remembered and synced again by sync_due_retry() (the 1 s poll and the minute sample), without the
+   writer counting anything again. 0, or -1 (sync pending). */
+static char g_sync_due[512];
+int sync_parent_due(const char *path)
+{
+    if (!sync_parent(path))
+        return 0;
+    snprintf(g_sync_due, sizeof g_sync_due, "%s", path);
+    return -1;
+}
+void sync_due_retry(void)
+{
+    if (*g_sync_due && !sync_parent(g_sync_due))
+        g_sync_due[0] = 0;
+}
 /* Replaces a mode file (never creates the directory): "stock" with its why= line, another mode with a
    misses= line when misses is not 0. 0, or -1 with the file unchanged. */
 int mode_write(const char *path, const char *mode, unsigned misses, const char *why)
@@ -408,8 +424,9 @@ int mode_write_boot(const char *path, const char *mode, unsigned misses, const c
         unlink(tmp);
         return -1;
     }
-    sync_parent(path); /* the new file is in place either way; this makes the rename durable */
-    return 0;
+    /* the new file is in place either way; only the directory fsync makes the rename durable (G5: -3
+     * when it failed: visible, not committed) */
+    return sync_parent_due(path) ? -3 : 0;
 }
 
 int atomic_file(const char *name, const char *data)

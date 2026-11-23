@@ -6,6 +6,7 @@
 #include "daemon.h"
 #include "stream.h"
 #include <dirent.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -26,8 +27,14 @@ DIR *__wrap_opendir(const char *path)
 /* C10: count the syncs of daemon.log (the fixture links with -Wl,--wrap=fsync) */
 static int g_log_syncs;
 int __real_fsync(int fd);
+static int g_dir_fsync_fail; /* G5: a directory fsync fails with EIO */
 int __wrap_fsync(int fd)
 {
+    struct stat st;
+    if (g_dir_fsync_fail && !fstat(fd, &st) && S_ISDIR(st.st_mode)) {
+        errno = EIO;
+        return -1;
+    }
     char link[64], target[512];
     snprintf(link, sizeof link, "/proc/self/fd/%d", fd);
     ssize_t n = readlink(link, target, sizeof target - 1);
@@ -1961,6 +1968,60 @@ static void clear_end_then_verdict(void)
     printf("ok G4: a later session's fault starts from nothing after a healthy session ended\n");
 }
 
+/* G5 (adv17b codex D4, hy4 C5, opus X2): a failed directory fsync after a rename is not a commit. The
+ * renamed state is visible; a retry syncs it without counting again. A clear whose unlink succeeded keeps
+ * the same-session memory even when only the directory fsync failed. */
+static void dir_sync_fail(void)
+{
+    char aac[512], shim[512];
+    const char *mode = getenv("WAA_STREAM_MODE");
+    snprintf(aac, sizeof aac, "%s/state", getenv("WAA_AAC_DIR"));
+    snprintf(shim, sizeof shim, "%s/state", getenv("WAA_DIR"));
+    put(shim, "gen=x seq=1 ready=1 xml=derived stream=aac xml_why=ok\n");
+    /* (a) the mode writer */
+    put(mode, "aac\n");
+    g_dir_fsync_fail = 1;
+    int rc = mode_write(mode, "stock", 0, "x");
+    g_dir_fsync_fail = 0;
+    CHECK(rc != 0 && !strcmp(mode_text(), "stock\nwhy=x\n"), "an unsynced rename reported success (%d)", rc);
+    /* (b) strike 2 with the directory fsync failing: commit=fail, no flag; the retry counts no third */
+    unlink(flag_path());
+    put_strike("n=1 boot=boot-0 pcm=0 why=own-noout\n");
+    stream_set_boot("boot-1");
+    put(mode, "aac\n");
+    put(aac, "aacfix=1 gen=4242 sess=1 advert=aac path=none verdict=-\n");
+    stream_offer_start();
+    put(aac, VERDICT_LINE "\n");
+    setenv("WAA_WRITE_BACKOFF_MS", "1", 1);
+    g_dir_fsync_fail = 1;
+    stream_verdict_check("wireless");
+    g_dir_fsync_fail = 0;
+    CHECK(has_row("strike=2 at=55555") && has_row("commit=fail") && !has_row("commit=ok") && access(flag_path(), F_OK) &&
+          !strcmp(mode_text(), "aac\n"), "an unsynced strike was reported committed: %s / %s", strike_text(), mode_text());
+    usleep(5000);
+    stream_verdict_check("wireless");
+    CHECK(has_row_count("commit=ok", 1) && strstr(strike_text(), "n=2 boot=boot-1") &&
+          !strcmp(mode_text(), "stock\nwhy=aac-dead\n"), "the retry: %s / %s", strike_text(), mode_text());
+    unsetenv("WAA_WRITE_BACKOFF_MS");
+    stream_session_end(1, 1, "wireless");
+    /* (c) a wireless clear: unlink done, directory fsync failed: the session's memory stays */
+    unlink(flag_path());
+    put_strike("n=1 boot=boot-0 pcm=0 why=own-noout\n");
+    stream_set_boot("boot-2");
+    put(mode, "aac\n");
+    put(aac, "aacfix=1 gen=4242 sess=1 advert=aac path=none verdict=-\n");
+    stream_offer_start();
+    put(aac, HEALTHY_OWN "\n");
+    g_dir_fsync_fail = 1;
+    stream_session_check("wireless");
+    g_dir_fsync_fail = 0;
+    CHECK(has_row("stream_strike clear=failed") && access(strike_path(), F_OK), "the clear: %s", strike_text());
+    put(aac, VERDICT_LINE "\n");
+    stream_verdict_check("wireless");
+    CHECK(strstr(strike_text(), "n=2 boot=boot-2"), "the memory of the clear was dropped: %s", strike_text());
+    printf("ok G5: a failed directory fsync is not a commit; the retry counts nothing twice\n");
+}
+
 /* C10 (adv17 fable F4): the verdict row carries numbers found on no other row and the 1 s poll writes it
  * between minute syncs: one sync of daemon.log follows it, so a power cut before the minute keeps it. */
 static void verdict_sync(void)
@@ -2794,6 +2855,8 @@ int main(int argc, char **argv)
         clear_then_verdict();
     else if (argc > 1 && !strcmp(argv[1], "clearend"))
         clear_end_then_verdict();
+    else if (argc > 1 && !strcmp(argv[1], "dirsync"))
+        dir_sync_fail();
     else if (argc > 1 && !strcmp(argv[1], "verdictsync"))
         verdict_sync();
     else if (argc > 1 && !strcmp(argv[1], "misspublished"))

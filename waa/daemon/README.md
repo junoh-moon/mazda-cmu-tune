@@ -218,7 +218,11 @@ an accepted-never-CONNECTED wireless session on two DIFFERENT boots. A saved `mi
 id (the previous format) is unproven: the first new loss rewrites it as one miss of this boot. A wireless session clears the
 saved count the moment CONNECTED is seen (a durable mode write then, not at the session's end, which a
 power cut never reaches); a clear whose write fails or falls inside the write backoff stays due and is
-retried at the early and minute samples while the file still holds that same miss. Only the preload's `verdict=` (through
+retried at the early and minute samples while the file still holds that same miss. A
+`derived-no-connect` lowering written in this boot is revoked when a later attempt of the same boot
+CONNECTS in an aac start (the shim's `xml=derived stream=aac`) and the file still says exactly `stock
+why=derived-no-connect`: mode `aac` again, one synced key row `stream_connect_revoked session=wireless`
+(memory only, like the `no-media-setup` revocation; a true advert failure never reaches CONNECTED). Only the preload's `verdict=` (through
 the strike rule below), the `phone-pcm` rule and the `no-media-setup` rule (below) can lower the mode. `aac-dead`, `aac-he` and
 `aac-unknown-player` are verdicts, each recorded as one strike under its own `verdict_why`; the
 `aac-unknown-player` counter rule above remains only for a state with no path. Priming is allowed: 3

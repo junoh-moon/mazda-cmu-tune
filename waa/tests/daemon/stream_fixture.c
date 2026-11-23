@@ -2287,6 +2287,42 @@ static void miss_clear_retry(void)
     printf("ok H5: a failed CONNECTED clear is retried at the samples while the miss matches\n");
 }
 
+/* H13 (Fable S1, walkG2 e/f): boot A ends with one accepted-never-CONNECTED attempt; boot B's first attempt
+ * fails too and lowers (derived-no-connect); a retry that CONNECTS in boot B, still an aac start, brings
+ * aac back (memory only). No CONNECTED in B, or another boot: the lowering stays. */
+static void connect_revoke(void)
+{
+    char aac[512], shim[512];
+    const char *mode = getenv("WAA_STREAM_MODE");
+    snprintf(aac, sizeof aac, "%s/state", getenv("WAA_AAC_DIR"));
+    snprintf(shim, sizeof shim, "%s/state", getenv("WAA_DIR"));
+    put(shim, "gen=x seq=1 ready=1 xml=derived stream=aac xml_why=ok\n");
+    unlink(strike_path()); unlink(flag_path());
+    for (int c = 0; c < 3; c++) {
+        put(mode, "aac\nmisses=1 boot=boot-A\n");
+        stream_set_boot("boot-B");
+        put(aac, "aacfix=1 gen=4242 sess=1 offer=aac advert=aac path=none own_units=0 verdict=-\n");
+        stream_offer_start();
+        stream_session_end(1, 0, "wireless");
+        CHECK(!strcmp(mode_text(), "stock\nwhy=derived-no-connect\n"), "B's first loss did not lower: %s", mode_text());
+        if (c == 2)
+            stream_set_boot("boot-C");
+        put(aac, "aacfix=1 gen=4242 sess=2 offer=aac advert=aac path=none own_units=0 verdict=-\n");
+        stream_offer_start();
+        if (c != 1)
+            stream_connected();
+        if (c == 0)
+            CHECK(!strcmp(mode_text(), "aac\n") && has_row_count("stream_connect_revoked session=wireless", 1),
+                  "a CONNECTED retry in the same boot kept stock: %s", mode_text());
+        else
+            CHECK(!strcmp(mode_text(), "stock\nwhy=derived-no-connect\n") &&
+                  has_row_count("stream_connect_revoked", 1), "%s: %s", c == 1 ? "no CONNECTED" : "another boot",
+                  mode_text());
+        stream_session_end(1, c != 1, "wireless");
+    }
+    printf("ok H13: a CONNECTED retry in the same boot revokes a derived-no-connect lowering\n");
+}
+
 /* H14 (Fable N7): the shim refuses a mode file over 64 bytes (waa_shim.c, st_size > 64). The widest file
  * the daemon writes (two-digit misses and the longest boot id it keeps) must stay within it, and a boot id
  * longer than the printed one must still match itself (one miss per boot). */
@@ -3326,6 +3362,8 @@ int main(int argc, char **argv)
         verdict_sync();
     else if (argc > 1 && !strcmp(argv[1], "misspublished"))
         miss_published();
+    else if (argc > 1 && !strcmp(argv[1], "connectrevoke"))
+        connect_revoke();
     else if (argc > 1 && !strcmp(argv[1], "modewidth"))
         mode_width();
     else if (argc > 1 && !strcmp(argv[1], "missclear"))

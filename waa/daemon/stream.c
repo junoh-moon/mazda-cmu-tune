@@ -303,6 +303,7 @@ static void counters(long long v[NKEYS], long long *start_ms, long long *playing
 /* ---- the strike rule (SPEC2 principle 5) ------------------------------------------------------ */
 static char g_boot[48];
 static int g_setup_revocable; /* G1(g): this boot wrote stock why=no-media-setup (memory only) */
+static int g_noconnect_revocable; /* H13: this boot wrote stock why=derived-no-connect (memory only) */
 static int g_clear_due;        /* H5: a CONNECTED clear of the saved miss still owed ... */
 static char g_clear_boot[48];  /* ... for the miss of this boot= word */
 /* C11: the decoder strike a healthy sample cleared in this boot, kept in memory: a fault that appears
@@ -332,6 +333,7 @@ void stream_set_boot(const char *boot)
     g_cleared_n = 0; /* C11: the memory of a clear is for one boot */
     g_setup_revocable = 0; /* G1(g): so is a revocable no-media-setup lowering */
     g_clear_due = 0;
+    g_noconnect_revocable = 0;
 }
 /* The running aap_service pid. The fixture injects it; the daemon reads /proc, never the state file's own
  * claim: a verdict of a dead producer must not outlive a fresh INSTALL (Codex A07). */
@@ -605,9 +607,36 @@ static void miss_clear(int connected_now)
         return; /* another miss was saved since: not the one this CONNECTED cleared */
     g_clear_due = mode_write_backed("aac", 0, "-") != 0;
 }
+/* H13 (Fable S1): two ordinary losses (the last of boot A, the first of boot B) lower to
+ * derived-no-connect at once; a retry of boot B that CONNECTS in the same aac start proves the advert
+ * works: aac again, one synced key row. A true advert failure never reaches CONNECTED. */
+static void noconnect_revoke(void)
+{
+    char shim[2048], path[256], xml[16] = "", st[8] = "", mode[64];
+    if (!g_noconnect_revocable)
+        return;
+    snprintf(path, sizeof path, "%s/state", setting("WAA_DIR", "/tmp/waa"));
+    if (read_text(path, shim, sizeof shim) <= 0 || word(shim, "xml", xml, sizeof xml) || strcmp(xml, "derived") ||
+        word(shim, "stream", st, sizeof st) || strcmp(st, "aac"))
+        return; /* not an aac start: this CONNECTED proves nothing about the advert */
+    ssize_t n = read_text(mode_path(), mode, sizeof mode);
+    if (n <= 0 && !(n < 0 && errno == ENOENT))
+        return;
+    if (n <= 0 || strcmp(mode, "stock\nwhy=derived-no-connect\n")) {
+        g_noconnect_revocable = 0; /* something else wrote the mode since */
+        return;
+    }
+    if (mode_write_backed("aac", 0, "-"))
+        return;
+    g_noconnect_revocable = 0;
+    note("stream_connect_revoked session=wireless");
+    if (log_sync())
+        note("connect_log_sync_failed errno=%d", errno);
+}
 void stream_connected(void)
 {
     miss_clear(1);
+    noconnect_revoke();
 }
 /* One writer of the canonical verdict reason. A durable n=2 with mode still aac is a transition that a
  * power cut left half done: finish it (now, or at the next start) without another self-test, and only
@@ -1516,6 +1545,8 @@ void stream_session_end(int accepted, int connected, const char *session)
     int wrote = changed && !mode_write_backed(out.next, out.misses, out.why);
     /* G7: a lowering first committed at this end (its rows below are in no synced sample batch) */
     int end_lowered = (wrote && !strcmp(out.next, "stock")) || (verdict_lowered && !was_lowered);
+    if (wrote && !strcmp(out.why, "derived-no-connect"))
+        g_noconnect_revocable = 1; /* H13 */
     char at[24] = "-", tail[40] = "";
     if (in.gap_at) snprintf(at, sizeof at, "%lld", in.gap_at);
     /* D10c: the shim's xml_why (why the stock attribute file was served) on a stock row. One tail field:

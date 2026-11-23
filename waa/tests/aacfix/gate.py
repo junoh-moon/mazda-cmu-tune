@@ -143,6 +143,82 @@ def tone(raw):
     return len(left) / 48000, zc / 2 / (len(left) / 48000)
 
 
+def bands(raw, rate=48000):
+    """Seconds of the capture (s16le stereo, appended writes of every player) per tone: 'a' about 1 kHz (1000 Hz on the
+    own path, 1089 Hz on the stock path's 44.1 kHz), 'b' about 1.5 kHz (1500 / 1633 Hz), 'z' all-zero, 'o' other;
+    from the zero crossings of each 0.1 s block of the left channel."""
+    a = array.array("h")
+    a.frombytes(raw[:len(raw) // 4 * 4])
+    left, blk, out = a[0::2], rate // 10, {"a": 0.0, "b": 0.0, "z": 0.0, "o": 0.0}
+    for i in range(0, len(left) - blk + 1, blk):
+        x = left[i:i + blk]
+        if not any(x):
+            out["z"] += 0.1
+            continue
+        hz = sum(1 for j in range(1, blk) if (x[j - 1] < 0) != (x[j] < 0)) * 5
+        out["a" if 900 <= hz <= 1150 else "b" if 1400 <= hz <= 1700 else "o"] += 0.1
+    return {k: round(v, 1) for k, v in out.items()}
+
+
+def script(path, ops):
+    """Frames for player.c from ops: ("u", [units]) paced 21.3 ms apart; ("gap", ms): the pause after the unit before
+    it is ms long; ("burst", n): the next n units without a pause; ("restart",): a Stop and a Start (with
+    AudioActive)."""
+    out = []
+    for op in ops:
+        if op[0] == "u":
+            out += [struct.pack("<I", len(x)) + x for x in op[1]]
+        elif op[0] == "gap":
+            out.insert(len(out) - 1, struct.pack("<II", 0xFFFFFFFC, op[1]))
+        elif op[0] == "burst":
+            out.append(struct.pack("<II", 0xFFFFFFFB, op[1]))
+        elif op[0] == "restart":
+            out.append(struct.pack("<I", 0xFFFFFFFF))
+    path.write_bytes(b"".join(out))
+    return path
+
+
+def host_sched(work, report):
+    """host_sched.c: own_sched.c's rule for the own decode thread's policy (a real-time one goes back to SCHED_OTHER)."""
+    host = work / "hosts"
+    host.mkdir(parents=True, exist_ok=True)
+    subprocess.run(["cc", "-std=gnu99", "-O1", "-Wall", "-Wextra", "-Werror", "-o", str(host / "host_sched"),
+                    str(HERE / "host_sched.c"), str(AACFIX / "own_sched.c"), "-lpthread"], check=True)
+    r = subprocess.run([str(host / "host_sched")], capture_output=True, text=True, timeout=60)
+    (report / "SC_host_sched.log").write_text(r.stdout + r.stderr)
+    return r.returncode == 0 and "SCHED PASS" in r.stdout, r.stdout + r.stderr
+
+
+# the longest each string value can be (aacfix.c): verdict aac-unknown-player, offer_why slot-unarmed, asc 5 bytes hex
+STATE_STR = {"offer": 5, "first": 3, "asc": 10, "advert": 5, "path": 5, "verdict": 18, "switch_why": 9,
+             "verdict_why": 14, "advert_req": 5, "offer_why": 12, "own_sched": 15}
+# what the daemon reads besides waa/daemon/stream.c keys[] (its fields and words), and SPEC2's keys for it
+STATE_DAEMON = ["start_ms", "playing_ms", "gap_max", "gap_at", "unit_ms", "wait_run", "armed", "offer", "first", "asc",
+                "advert", "path", "verdict", "playing", "gen", "sess", "resc_ok", "resc_wait", "own_drop", "own_cpu_ms",
+                "first_write_ms", "switch_why", "verdict_why", "win_units", "win_out", "advert_req"]
+
+
+def state_width():
+    """(longest line, longest daemon part, missing daemon keys) of aacfix.c's state line with every value at its widest:
+    counts saturate at 7 digits (U7), 64-bit values at 10 (L10), pids have at most 7 digits (pid_max 4194304)."""
+    src = (AACFIX / "aacfix.c").read_text()
+    a = src.index('"aacfix=1 pid=%d')
+    fmt = "".join(re.findall(r'"((?:[^"\\]|\\.)*)"', src[a:src.index('\\n",', a) + 4])).replace("\\n", "")
+    daemon_src = (HERE.parent.parent / "daemon/stream.c").read_text()
+    keys = re.findall(r'"([a-z_0-9]+)"', daemon_src[daemon_src.index("keys[] = {"):daemon_src.index("};", daemon_src.index("keys[] = {"))])
+    want = set(keys) | set(STATE_DAEMON)
+    total, part, seen = 0, 0, set()
+    for tok in fmt.split():
+        k, v = tok.split("=", 1)
+        w = (STATE_STR[k] if v == "%s" else 7 if k in ("pid", "gen") else 1 if v == "%d" else 7 if v == "%u"
+             else 10 if v in ("%lld", "0x%x") else len(v))
+        total += len(k) + 2 + w
+        seen.add(k)
+        if want <= seen and not part:
+            part = total
+    return total, part or total, sorted(want - seen)
+
+
 def state(work):
     p = work / "waa-aac/state"
     if not p.exists():
@@ -334,12 +410,13 @@ def host_video(work, report):
 
 
 def run_case(args, work, report, name, frames, codec, adapter, extra=(), oem=False, lib="libwaa-aacfix.so"):
-    for p in (work / "out.raw", work / "waa-aac/state", work / "pushes.txt"):
+    for p in (work / "out.raw", work / "waa-aac/state", work / "pushes.txt", work / "capture.raw"):
         if p.exists():
             p.unlink()
     pre = "/tmp/alsa_pace.so" + (f":/tmp/{lib}" if adapter else "") + (":/tmp/oem/libpatch-aap_service.so" if oem else "")
     libs = "/jci/lib:/usr/lib/imx-mm/audio-codec:/usr/lib/imx-mm/parser:/usr/lib:/lib"
-    (work / "env.sh").write_text(f"export HOME=/tmp LD_LIBRARY_PATH={libs} LD_PRELOAD={pre}\nexec \"$@\"\n")
+    (work / "env.sh").write_text(f"export HOME=/tmp LD_LIBRARY_PATH={libs} LD_PRELOAD={pre} "
+                                 f"WAA_CAPTURE=/tmp/capture.raw\nexec \"$@\"\n")
     cmd = [args.proot, "-r", str(args.stock), "-w", "/tmp", "-b", f"{work}:/tmp", "-b", f"{work}/data:/data",
            "-b", f"{work}/waa:/data_persist/mx5-aa-dr/waa",
            "-b", "/dev/null", "-b", "/dev/urandom", "-q", args.qemu, "/bin/sh", "/tmp/env.sh", "/tmp/player",
@@ -493,10 +570,13 @@ def main():
         cc = args.cross + "gcc"
         subprocess.run(["make", "-s", "-C", str(AACFIX), f"OUT={work}", f"CROSS_COMPILE={args.cross}"], check=True)
         # the own decode path's fault builds (Makefile OWN_CHAIN): a chain that cannot be built, one that never outputs
-        for name, chain in (("nochain", "aacparse ! nosuchdecoder ! audioresample"),
-                            ("noout", "aacparse ! beepdec ! audioresample ! identity drop-probability=1.0")):
+        # and a slow decoder (a stall: 30 ms per unit against 21.3 ms of audio), and a rescue player that refuses
+        for name, var in (("nochain", "OWN_CHAIN=aacparse ! nosuchdecoder ! audioresample"),
+                          ("noout", "OWN_CHAIN=aacparse ! beepdec ! audioresample ! identity drop-probability=1.0"),
+                          ("slow", "OWN_CHAIN=aacparse ! beepdec ! identity sleep-time=30000 ! audioresample"),
+                          ("refuse", "RESCUE_REFUSE=1")):
             subprocess.run(["make", "-s", "-C", str(AACFIX), f"OUT={work / name}", f"CROSS_COMPILE={args.cross}",
-                            f"OWN_CHAIN={chain}"], check=True)
+                            var], check=True)
             shutil.copy(work / name / "libwaa-aacfix.so", work / f"libwaa-aacfix-{name}.so")
         subprocess.run([cc, *ARM, "-fPIC", "-shared", "-o", str(work / "alsa_pace.so"), str(HERE / "alsa_pace.c"),
                         "-ldl"], check=True)
@@ -548,6 +628,12 @@ def main():
         ok, text = host_video(work, report)
         need(ok, "VH the video measurement on the host (vstandin.c, two threads):\n" + text.strip())
         selftest(args, work, report, need)
+        ok, text = host_sched(work, report)
+        need(ok, "SC the own decode thread's scheduling (host, interposed pthread calls):\n" + text.strip())
+        longest, daemon_part, missing = state_width()
+        need(daemon_part <= 1023 and not missing,
+             f"SW the state line at its widest: {longest} bytes; every key the daemon reads within the first "
+             f"{daemon_part} bytes (its buffer: 1024 with the NUL); missing {missing}")
         ok, text = host_patch(work, report)
         need(ok, "PH the patch sequence of chswap.c and vwin.c on the host (mprotect failing on request):\n"
              + text.strip())
@@ -797,18 +883,29 @@ def main():
         f_resume_raw = work / "resume_raw.frames"
         f_resume_raw.write_bytes(records(work / "rr1.frames", raw[:70]).read_bytes() + struct.pack("<I", 0xFFFFFFFF)
                                  + records(work / "rr2.frames", raw[70:]).read_bytes())
-        junk = [bytes((i * 37 + k * 11) % 251 for k in range(300)) for i in range(500)]  # 10.7 s: 3 s own, then 5 s stock
+        junk = [bytes((i * 37 + k * 11) % 251 for k in range(300)) for i in range(500)]  # 94 own, then 235+ stock
         f_junk = records(work / "junk.frames", junk)
         offer = ("0xa03", "alone", "offer")
 
         def wcase(label, frames, codec, lib, what, check):
             out, st, text = run_case(args, work, report, label, frames, codec, True, offer, lib=lib)
             sec, hz = tone(out)
+            cap = bands((work / "capture.raw").read_bytes()) if (work / "capture.raw").exists() else {}
             keys = ("path", "own_units", "own_pcm", "own_first_ms", "own_err", "own_wait", "rescued", "switch",
-                    "verdict", "wrapped", "defaulted", "configs", "playing", "pcm_starts", "offer", "advert")
+                    "verdict", "wrapped", "defaulted", "configs", "playing", "pcm_starts", "offer", "advert", "sess",
+                    "switch_why", "verdict_why", "win_units", "win_out", "resc_ok", "resc_wait", "own_drop",
+                    "own_cpu_ms", "first_write_ms", "own_aff")
             summary = " ".join(f"{k}={st.get(k)}" for k in keys)
-            need(check(sec, hz, st) and "TEST deinit rc=0" in text,
-                 f"{label} {what}: {sec:.2f} s at {hz:.0f} Hz; {summary}")
+            stops = re.findall(r"stop rc=\d+ ms=(\d+)", text)
+            pushes = [l.split() for l in (work / "pushes.txt").read_text().splitlines()] if (work / "pushes.txt").exists() else []
+            slow = max([(int(p[2]) - int(p[1])) // 1000 for p in pushes if p[0] == "p"], default=0)
+            try:
+                ok = check(sec, hz, st, cap)
+            except TypeError:
+                ok = check(sec, hz, st)
+            need(ok and "TEST deinit rc=0" in text,
+                 f"{label} {what}: {sec:.2f} s at {hz:.0f} Hz; capture {cap}; stop ms {stops}; longest push "
+                 f"{slow} ms; {summary}")
             return st
 
         num = lambda st, k: int(st.get(k, -9))
@@ -816,24 +913,29 @@ def main():
               "raw units, no configuration: decoded by the own path at 48 kHz into the rescue PCM player",
               lambda sec, hz, st: sec > 1.5 and 900 < hz < 1060 and st.get("path") == "own" and num(st, "own_units") == len(raw)
               and num(st, "own_pcm") > 400000 and 0 <= num(st, "own_first_ms") < 3000 and st.get("switch") == "0"
-              and st.get("defaulted") == "1" and st.get("offer") == "aac" and st.get("verdict") == "-")
+              and st.get("defaulted") == "1" and st.get("offer") == "aac" and st.get("verdict") == "-"
+              and st.get("sess") == "1" and st.get("gen") == st.get("pid") and num(st, "resc_ok") > 100
+              and num(st, "resc_wait") < 20 and 0 <= num(st, "first_write_ms") < 3000 and num(st, "own_cpu_ms") > 0
+              and st.get("switch_why") == "-" and st.get("own_aff", "-") != "-")
         wcase("W2_own_cfg", f_raw, 1, "libwaa-aacfix.so", "configuration + units: the own path",
               lambda sec, hz, st: sec > 1.5 and 900 < hz < 1060 and st.get("path") == "own" and num(st, "own_units") == len(raw)
               and st.get("configs") == "1" and st.get("defaulted") == "0" and st.get("switch") == "0")
         wcase("W3_own_nochain", f_raw_all, 1, "libwaa-aacfix-nochain.so",
               "the own pipeline cannot be built: the stock path plays in the same session (switch=1)",
               lambda sec, hz, st: sec > 1.5 and 1060 < hz < 1150 and st.get("path") == "stock" and st.get("switch") == "1"
-              and num(st, "own_err") >= 1 and num(st, "wrapped") == len(raw) and st.get("verdict") == "-")
-        wcase("W4_own_noout", f_raw_all, 1, "libwaa-aacfix-noout.so",
-              "the own path yields no PCM within 3 s: the stock path plays in the same session (switch=1; the units "
-              "of those 3 s are lost)",
+              and num(st, "own_err") >= 1 and num(st, "wrapped") == len(raw) and st.get("verdict") == "-"
+              and st.get("switch_why") == "own-build")
+        wcase("W4_own_noout", records(work / "raw2.frames", raw + raw), 1, "libwaa-aacfix-noout.so",
+              "the own path yields no PCM: after a window of 141 units the stock path plays in the same session "
+              "(switch=1, own-noout; those units are dropped)",
               lambda sec, hz, st: sec > 0.3 and 1060 < hz < 1150 and st.get("path") == "stock" and st.get("switch") == "1"
-              and num(st, "own_pcm") == 0 and num(st, "own_units") > 0 and num(st, "wrapped") > 0
-              and st.get("verdict") == "-")
+              and num(st, "own_pcm") == 0 and num(st, "own_units") == 141 and num(st, "wrapped") > 0
+              and st.get("verdict") == "-" and st.get("switch_why") == "own-noout" and num(st, "own_drop") == 141)
         wcase("W5_both_fail", f_junk, 1, "libwaa-aacfix.so",
-              "not AAC at all: the own path fails, then the stock path does not play within 5 s: verdict aac-dead",
+              "not AAC at all: the own path stalls, then the stock path gives no sound over 235 units: verdict aac-dead",
               lambda sec, hz, st: st.get("switch") == "1" and st.get("verdict") == "aac-dead"
-              and num(st, "verdict_ms") > 0 and st.get("path") == "stock")
+              and num(st, "verdict_ms") > 0 and st.get("path") == "stock"
+              and st.get("verdict_why") in ("stock-noout", "stock-noplay", "stock-error") and num(st, "win_units") >= 1)
         pcm48 = array.array("h", [int(8000 * math.sin(2 * math.pi * 1000 * i / 48000)) for i in range(48000 * 3)
                                   for _ in (0, 1)]).tobytes()
         f_pcm_aac = records(work / "pcm_aac.frames", [pcm48[i:i + 8192] for i in range(0, len(pcm48), 8192)])
@@ -846,11 +948,73 @@ def main():
               "plays (the file device starts its file again at the reopen: the second part only)",
               lambda sec, hz, st: sec > 1.4 and 900 < hz < 1060 and st.get("path") == "own"
               and num(st, "own_units") == len(raw) and st.get("switch") == "0" and st.get("starts") == "2")
+        # SPEC2 (aac3 SPEC2.md "Preload rules"): judged on units received, priming allowed, a fresh observation at each
+        # (re)start, health per window, the 94-unit bound, the stock window of 235 units, silence
+        _, raw_b, _ = adts_frames((HERE / "tone-1500hz-48k-stereo.aac").read_bytes())
+        _, sil, _ = adts_frames((HERE / "silence-48k-stereo.aac").read_bytes())
+        clean = lambda st: st.get("verdict") == "-" and st.get("verdict_why") == "-"
+        own_ok = lambda st: st.get("path") == "own" and st.get("switch") == "0" and st.get("switch_why") == "-" and clean(st)
+        wcase("W8_three_then_gap", script(work / "w8.frames", [("u", raw[:3]), ("u", raw[3:4]), ("gap", 6000),
+                                                                  ("u", raw[4:])]), 1, "libwaa-aacfix.so",
+              "three units, 6 s without media, then the rest: no judgement without media (Codex A01)",
+              lambda sec, hz, st, cap: own_ok(st) and cap.get("a", 0) >= 2.0 and num(st, "own_units") == len(raw))
+        wcase("W9_pause_early", script(work / "w9.frames", [("u", raw[:47]), ("restart",), ("u", raw_b)]), 1,
+              "libwaa-aacfix.so", "a pause 1 s after the start, 1 kHz before and 1.5 kHz after: both heard (A03)",
+              lambda sec, hz, st, cap: own_ok(st) and cap.get("a", 0) >= 0.5 and cap.get("b", 0) >= 2.0
+              and st.get("starts") == "2")
+        wcase("W10_stop_start_x3", script(work / "w10.frames", [("u", raw[:40]), ("restart",), ("u", raw_b[:40]),
+                                                                  ("restart",), ("u", raw[40:80]), ("restart",),
+                                                                  ("u", raw_b[40:])]), 1, "libwaa-aacfix.so",
+              "Stop/Start three times, the tones alternating: every part heard, no switch",
+              lambda sec, hz, st, cap: own_ok(st) and cap.get("a", 0) >= 1.0 and cap.get("b", 0) >= 1.5
+              and st.get("starts") == "4")
+        wcase("W11_gap_4s_early", script(work / "w11.frames", [("u", raw[:20]), ("gap", 4000), ("u", raw[20:])]), 1,
+              "libwaa-aacfix.so", "a 4 s gap in the first second: no switch",
+              lambda sec, hz, st, cap: own_ok(st) and cap.get("a", 0) >= 2.0)
+        wcase("W12_burst", script(work / "w12.frames", [("u", raw[:50]), ("gap", 2000), ("burst", 47),
+                                                         ("u", raw[50:])]), 1, "libwaa-aacfix.so",
+              "a 2 s gap, then 1 s of units at once: no switch",
+              lambda sec, hz, st, cap: own_ok(st) and cap.get("a", 0) >= 2.0)
+        wcase("W13_silence_own", script(work / "w13.frames", [("u", sil + sil)]), 1, "libwaa-aacfix.so",
+              "6 s of encoded digital silence on the own path: healthy (the PCM counts, whatever its amplitude)",
+              lambda sec, hz, st, cap: own_ok(st) and num(st, "own_pcm") > 800000)
+        wcase("W14_silence_stock", script(work / "w14.frames", [("u", sil * 3)]), 1, "libwaa-aacfix-nochain.so",
+              "9 s of encoded digital silence on the stock path (own path unbuildable): no verdict (silent units do not "
+              "fill the stock window)",
+              lambda sec, hz, st, cap: st.get("path") == "stock" and st.get("switch") == "1" and clean(st)
+              and st.get("switch_why") == "own-build")
+        wcase("W15_pause_then_switch", script(work / "w15.frames", [("u", raw[:30]), ("restart",), ("u", raw + raw)]),
+              1, "libwaa-aacfix-noout.so",
+              "a pause on the own path (the idle stock AAC player posts its parser error), then the own path stalls: "
+              "the stock path plays, the old error does not count (A03)",
+              lambda sec, hz, st, cap: st.get("path") == "stock" and st.get("switch") == "1" and clean(st)
+              and st.get("switch_why") == "own-noout" and cap.get("a", 0) >= 1.0)
+        wcase("W16_slow_decoder", script(work / "w16.frames", [("u", raw * 4)]), 1, "libwaa-aacfix-slow.so",
+              "a decoder slower than the stream (30 ms a unit): the backlog reaches 94 units, switch own-stall (A05)",
+              lambda sec, hz, st, cap: st.get("path") == "stock" and st.get("switch") == "1" and clean(st)
+              and st.get("switch_why") == "own-stall" and 94 <= num(st, "win_units") and cap.get("a", 0) >= 1.0)
+        wcase("W17_rescue_refused", script(work / "w17.frames", [("u", raw * 3)]), 1, "libwaa-aacfix-refuse.so",
+              "a rescue player that refuses every buffer (each refusal sleeps 40 ms, as the stock push): after 3 s of "
+              "refusals the stock path plays (A02)",
+              lambda sec, hz, st, cap: st.get("path") == "stock" and st.get("switch") == "1" and clean(st)
+              and st.get("switch_why") == "rescue" and num(st, "resc_ok") == 0 and num(st, "resc_wait") >= 20
+              and cap.get("a", 0) >= 1.0)
+        wcase("W18_first_start_5", script(work / "w18.frames", [("u", raw[:5]), ("restart",), ("u", raw)]), 1,
+              "libwaa-aacfix.so", "a first Start of 5 units (no PCM yet), a Stop, then the rest (Fable F2): no switch",
+              lambda sec, hz, st, cap: own_ok(st) and cap.get("a", 0) >= 2.0 and st.get("starts") == "2")
+        wcase("W19_stock_resume", script(work / "w19.frames", [("u", raw + raw[:70]), ("restart",),
+                                                                 ("u", raw[70:] + raw)]), 1, "libwaa-aacfix-nochain.so",
+              "the stock path with 4.5 s of good AAC, a Stop and a Start 5 s after the switch (Fable F1): no verdict at "
+              "the Start's first unit; the stock AAC player's own flow error after its resume (emulation: also without "
+              "the adapter) is a real stock-error",
+              lambda sec, hz, st, cap: st.get("path") == "stock" and st.get("switch_why") == "own-build"
+              and cap.get("a", 0) >= 2.0 and (clean(st) or (st.get("verdict_why") == "stock-error"
+                                                             and num(st, "win_units") >= 2)))
         video_case(args, work, report, need)
         if fails:
             print(f"FAIL aacfix gate: {len(fails)} case(s)", flush=True)
             return 1
-        print("PASS aacfix gate: T S VH PH O O2 O3 O4 A B K B2 B3 B4 C D E E2 E3 F P M K2 M2 M3 M4 L M5 G H Q W1-W7 V", flush=True)
+        print("PASS aacfix gate: T SC SW S VH PH O O2 O3 O4 A B K B2 B3 B4 C D E E2 E3 F P M K2 M2 M3 M4 L M5 G H Q W1-W19 V", flush=True)
         return 0
 
 

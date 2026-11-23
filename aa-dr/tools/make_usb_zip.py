@@ -114,7 +114,8 @@ def write_verified_zip(bundle, output, sidecar, shell_only=False, beta=False):
             if shell_only:
                 required |= set(ARTIFACTS) | {name + '.sha256' for name in ARTIFACTS}
             if 'waa/payload.sha256' in archive.namelist():
-                payload = ['libwaa-jciaapa.so', 'waa-daemon', 'ap/ap.sh', 'ap/lib.sh', 'libwaa-aacfix.so']
+                payload = ['libwaa-jciaapa.so', 'waa-daemon', 'ap/ap.sh', 'ap/lib.sh', 'libwaa-aacfix.so',
+                           'aac-selftest.sh', 'aac-selftest.aac']
                 inner = ''.join(hashlib.sha256(archive.read('waa/' + name)).hexdigest()
                                 + '  ' + name + '\n' for name in payload)
                 if archive.read('waa/payload.sha256') != inner.encode():

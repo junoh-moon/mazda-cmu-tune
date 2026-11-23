@@ -221,6 +221,83 @@ class ArmReleaseTests(unittest.TestCase):
         self.assertEqual(build_arm.verify_build(self.repo, output)['source_files'],
                          build_arm.source_inputs(self.repo))
 
+    def test_wireless_build_stages_the_selftest_payload(self):
+        """The bundle expects the two self-test payload files beside libwaa-aacfix.so in the build
+        directory (make_bundle.sh copies them from there). Drive the real build_arm.main with injected
+        paths: a wireless build must stage both files and record them as wireless inputs."""
+        waa = self.root / 'waa'  # build_arm.wireless_inputs() reads repo.parent / 'waa'
+        for name in ('Makefile', 'shim/Makefile', 'aacfix/Makefile', 'ap/ap.sh', 'ap/lib.sh',
+                     'aacfix/aac-selftest.sh', 'aacfix/aac-selftest.aac'):
+            path = waa / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text('fixture ' + name + '\n')
+        output = self.root / 'wireless-arm'
+
+        def fake_make(command, **kwargs):
+            if not command or command[0] != 'make':
+                return subprocess.CompletedProcess(command, 0)
+            option = next((a for a in command if a.startswith(('OUT=', 'BUILD='))), None)
+            daemon_target = next((a for a in command if str(a).endswith('/waa-daemon')), None)
+            out = (Path(daemon_target).parent if daemon_target else
+                   Path(option.split('=', 1)[1]) if option else Path(output))
+            out.mkdir(parents=True, exist_ok=True)
+            cwd = Path(kwargs['cwd'])
+            if daemon_target:
+                (out / 'waa-daemon').write_bytes(elf_header('waa-daemon'))
+            elif option and option.startswith('OUT='):
+                name = ('libwaa-jciaapa.so' if cwd.name == 'shim' else 'libwaa-aacfix.so')
+                (out / name).write_bytes(elf_header(name))
+            else:
+                for name in build_arm.ARTIFACTS:
+                    (out / name).write_bytes(elf_header(name))
+            return subprocess.CompletedProcess(command, 0)
+
+        with mock.patch.object(build_arm, 'REPO', self.repo), \
+                mock.patch.object(build_arm, 'verify_toolchain', return_value=self.record['toolchain']), \
+                mock.patch.object(build_arm, 'check_attributes', return_value={'validation_fixture': True}), \
+                mock.patch.object(build_arm.subprocess, 'run', side_effect=fake_make), \
+                mock.patch.object(sys, 'argv', ['build_arm.py', '--build-dir', str(output), '--wireless',
+                                               '--toolchain', str(self.root / 'unused-toolchain')]):
+            build_arm.main()
+        for name in ('aac-selftest.sh', 'aac-selftest.aac'):
+            self.assertEqual((output / 'waa' / name).read_bytes(),
+                             (waa / 'aacfix' / name).read_bytes(), name + ' not staged in the build directory')
+            self.assertIn('aacfix/' + name, build_arm.wireless_inputs(self.repo))
+        record = json.loads((output / build_arm.RECORD).read_text())
+        self.assertTrue(record.get('wireless_sources'))
+        self.assertEqual(build_arm.verify_build(self.repo, output)['wireless_sources'], record['wireless_sources'])
+
+    def test_zip_verifies_the_selftest_payload_hashes(self):
+        """make_usb_zip recomputes the inner waa/payload.sha256; it must expect both self-test files
+        that make_bundle.sh now stages, in the same order (a five-name list rejects a real bundle)."""
+        self.prepare_packaging()
+        source_waa = self.root / 'waa'  # build_arm.wireless_inputs reads repo.parent / 'waa'
+        (source_waa / 'aacfix').mkdir(parents=True)
+        (source_waa / 'aacfix/aac-selftest.sh').write_text('fixture script\n')
+        (source_waa / 'aacfix/aac-selftest.aac').write_bytes(b'fixture clip')
+        (source_waa / 'ap').mkdir()
+        (source_waa / 'ap/ap.sh').write_text('fixture ap\n')
+        (source_waa / 'ap/lib.sh').write_text('fixture lib\n')
+        waa = self.build / 'waa'
+        waa.mkdir()
+        names = ('libwaa-jciaapa.so', 'waa-daemon', 'ap/ap.sh', 'ap/lib.sh', 'libwaa-aacfix.so',
+                 'aac-selftest.sh', 'aac-selftest.aac')
+        for name in names:
+            path = waa / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(elf_header(name) if name.endswith(('.so', '-daemon')) else ('fixture ' + name).encode())
+        (waa / 'payload.sha256').write_text(''.join(
+            build_arm.digest(waa / name) + '  ' + name + '\n' for name in names))
+        for name in build_arm.WIRELESS_ARTIFACTS:
+            self.record['artifacts'][name] = build_arm.digest(self.build / name)
+        self.record['wireless_sources'] = build_arm.wireless_inputs(self.repo)
+        self.write_record()
+        output = self.root / 'wireless.zip'
+        self.package(output)
+        with zipfile.ZipFile(output) as archive:
+            self.assertIn('waa/aac-selftest.sh', archive.namelist())
+            self.assertIn('waa/aac-selftest.aac', archive.namelist())
+
     def test_zip_matching_validation_fixture_succeeds(self):
         self.prepare_packaging()
         output = self.root / 'published' / 'matched-fixture.zip'

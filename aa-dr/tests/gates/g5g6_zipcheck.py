@@ -125,7 +125,8 @@ def main():
         arts = info.get('artifacts', {})
         binaries = BINARIES
         if any(n.startswith('waa/') for n in files) or 'waa/waa-daemon' in arts:
-            payload = ('libwaa-jciaapa.so', 'waa-daemon', 'ap/ap.sh', 'ap/lib.sh', 'libwaa-aacfix.so')
+            payload = ('libwaa-jciaapa.so', 'waa-daemon', 'ap/ap.sh', 'ap/lib.sh', 'libwaa-aacfix.so',
+               'aac-selftest.sh', 'aac-selftest.aac')
             members = {'waa/' + name for name in payload}
             check('wireless payload and lifecycle scripts present',
                   members | {'waa/payload.sha256', 'waa_arm.sh', 'start_waa.sh', 'stop_waa.sh', 'waa_export.sh', 'waa_space.sh'} <= files)

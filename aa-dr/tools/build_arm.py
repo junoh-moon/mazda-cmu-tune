@@ -20,13 +20,17 @@ TARGET = 'arm-cortexa9_neon-linux-gnueabi'
 ARTIFACTS = ('libmx5dr.so', 'libmx5dr-vimtap.so', 'libmx5dr-ldstap.so', 'mx5dr-collector',
              'mx5dr-guard', 'mx5dr-sha256')
 WIRELESS_ARTIFACTS = ('waa/libwaa-jciaapa.so', 'waa/libwaa-aacfix.so', 'waa/waa-daemon')
+# The decoder self-test the installer and the daemon run on the car. make_bundle.sh copies them from
+# the build directory; the source lives next to the preload so the wireless build stages both bytes.
+WIRELESS_PAYLOAD = ('aac-selftest.sh', 'aac-selftest.aac')
 RECORD = 'arm-build.json'
 
 
 def wireless_inputs(repo):
     root = repo.parent / 'waa'
     patterns = ('Makefile', 'daemon/*.c', 'daemon/*.h', 'daemon/Makefile.inc',
-                'shim/Makefile', 'shim/*.c', 'shim/*.h', 'aacfix/Makefile', 'aacfix/*.c', 'wpp/*.c', 'wpp/*.h',
+                'shim/Makefile', 'shim/*.c', 'shim/*.h', 'aacfix/Makefile', 'aacfix/*.c',
+                'aacfix/aac-selftest.sh', 'aacfix/aac-selftest.aac', 'wpp/*.c', 'wpp/*.h',
                 'ap/ap.sh', 'ap/lib.sh')
     return {p.relative_to(root).as_posix(): digest(p)
             for pattern in patterns for p in sorted(root.glob(pattern))}
@@ -39,6 +43,16 @@ LDS_TLS_REGRESSION_LIMIT = 512
 # static TLS image failed an authored 16 KiB-thread QEMU-user boundary probe.
 # This catches that regression; it does not establish OEM stack headroom.
 AA_TLS_REGRESSION_LIMIT = 512
+
+
+def stage_wireless_payload(repo, out):
+    """Copy the two self-test payload files into the build directory verbatim."""
+    root = repo.parent / 'waa' / 'aacfix'
+    for name in WIRELESS_PAYLOAD:
+        source = root / name
+        if not source.is_file():
+            raise ValueError('Missing wireless payload source: ' + str(source))
+        (out / name).write_bytes(source.read_bytes())
 
 
 def digest(path):
@@ -211,6 +225,7 @@ def main():
                                        'ARM_SYSROOT=' + str(toolchain / TARGET / 'sysroot')])):
             subprocess.run(['make', *targets], cwd=REPO.parent / 'waa' / folder,
                            env=build_environment(), check=True)
+        stage_wireless_payload(REPO, out)
         if wireless_inputs(REPO) != wireless:
             raise ValueError('Wireless build inputs changed during compilation')
         artifacts += WIRELESS_ARTIFACTS

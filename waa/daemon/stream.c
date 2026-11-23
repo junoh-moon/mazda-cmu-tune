@@ -1095,7 +1095,7 @@ static void follow_feed(const char *buf, size_t n)
                 F.line[F.len++] = c;
             continue;
         }
-        int codec, kind = setup_line(F.line, F.len, &codec);
+        int codec = -1, kind = setup_line(F.line, F.len, &codec); /* set only for a Setup line (kind > 0) */
         F.len = 0;
         if (kind == 1)
             F.media = codec;

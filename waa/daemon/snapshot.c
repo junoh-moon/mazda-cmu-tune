@@ -304,19 +304,26 @@ static void mask_line(const char *line, int phone, char *out, size_t cap)
     *out = 0;
 }
 
+/* "name:" or "name=" with any prefix (remoteName:, btName=), except the audio manager's DBus label
+   "methodName:", which names a method (H10). */
+static int names_something(const char *s)
+{
+    for (const char *p = s; (p = strcasestr(p, "name")) != NULL; p += 4)
+        if ((p[4] == ':' || p[4] == '=') && !(p - s >= 6 && !strncasecmp(p - 6, "method", 6)))
+            return 1;
+    return 0;
+}
+
 /* Never kept from any zone: hands-free AT traffic (caller numbers and names),
    Wi-Fi scan results, device names, link keys, phonebook/message content. */
 static int private_text(const char *s)
 {
     static const char *const never[] = {"ATPRINT", "AT+", "+CLCC", "+CLIP", "+CNUM", "+CCWA", "+COPS",
-                                        /* H10: a leading space keeps the DBus
-                                         * `methodName:` label from being read
-                                         * as a device name (it names a method). */
-                                        "+BINP", "scan", "ssid", " name:", " name=", "name :",
+                                        "+BINP", "scan", "ssid", "name :",
                                         "linkKey", "passkey", "pin code", "DeviceName", "Device Name",
                                         "EntryLogInfo", "devmgrID", "Mark prev linkkey",
                                         "PIN: " /* bds deviceCommandAuthenticate, pairing (adv6 fable-a) */};
-    return FIRST(s, never, strcasestr) != NULL;
+    return names_something(s) || FIRST(s, never, strcasestr) != NULL;
 }
 
 /* Bluetooth zones also carry phonebook and message content. */

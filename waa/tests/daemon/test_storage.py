@@ -148,6 +148,9 @@ class Storage(unittest.TestCase):
             ("00:32:40.000 BLM_AAPA[777] Info (AapConnectionManager.cpp:300 ReceiveSessionStatus) session connected",
              "ReceiveSessionStatus) session connected"),
             ("00:32:40.100 kernel[] Info (: ) [ 1424.000000] wlcore: firmware booted", "wlcore: firmware booted"),
+            # The audio manager's method label is not a device name (the name words below still are).
+            ("00:32:40.200 AUDIO_MGR[300] Info (am.cpp:10 notify) methodName: audioActive, args: FIXTURE,false",
+             "methodName: audioActive, args: FIXTURE,false"),
         ]
         drop = [
             "00:24:33.400 Std[] Info (: ) INF::AP::[CORE-MAZ] [0x1a] enter pushGstBuf_to_appsrc",
@@ -172,6 +175,10 @@ class Storage(unittest.TestCase):
             '00:00:01.000 BLUEGO[1] Info (atp.c:257 AT_TEncode) ATPRINT RECEIVE: +CLCC: 1,1,4,0,0,"+821012345678",145',
             '00:00:01.100 BLUEGO[1] Info (hf_util.c:226 HfParseRfcommData) ATPRINT RECEIVE: +CLIP: "+821099998888",145,,,"Mom"',
             "00:00:02.000 BLUEGO[1] Info (x) remote addr=001122334455 name=Owner's Galaxy S25",
+            # A name word glued to a prefix is a name all the same (only the DBus label methodName: is not).
+            "00:00:02.050 BLM_AAPA[2] Info (x) connected remoteName:Pixel-Of-Owner ok",
+            "00:00:02.060 BLM_AAPA[2] Info (x) connected btName=Pixel-Of-Owner ok",
+            "00:00:02.070 AUDIO_MGR[300] Info (x) methodName: audioActive, friendlyName: Pixel-Of-Owner",
             "00:00:02.100 BLUEGO[1] Info (x) bdaddr 0x00:0x11:0x22:0x33:0x44:0x55",
             "00:00:02.200 BLUEGO[1] Info (x) bdaddr 00 11 22 33 44 55",
             "00:00:03.000 BLM_AAPA[2] Info (x) key half 0123456789abcdef",
@@ -196,7 +203,7 @@ class Storage(unittest.TestCase):
         for line in drop:
             self.assertNotIn(line.split(") ", 1)[1][:30], part, line)
         for secret in ("+15550001111", "Fixture", "FixtureHome", "1F2E3D4C", "CLCC", "CLIP", "ATPRINT",
-                       "821012345678", "821099998888", "Mom", "Galaxy", "001122334455", "00:11:22",
+                       "821012345678", "821099998888", "Mom", "Galaxy", "Pixel-Of", "001122334455", "00:11:22",
                        "0x00", "00 11 22", "00-11", "02:11:22", "0123456789abcdef", "ASNFZ4", "HomeWifi",
                        "12345678 upper", key.upper(), "0a:1b", "a:1b:2c"):
             self.assertNotIn(secret, part)
@@ -855,7 +862,7 @@ class Storage(unittest.TestCase):
             if verdict != "3" and re.search(r"\d{7,}", line):
                 bad["digits", zone] += 1
             # The product's own never-list spellings ("ifcName = wlan0" is an interface).
-            if re.search(r"(?i)\bname:|\bname=|name :|linkkey|EntryLogInfo|devmgrID|ATPRINT|\+CL(CC|IP)", line):
+            if re.search(r"(?i)(?<!method)name:|name=|name :|linkkey|EntryLogInfo|devmgrID|ATPRINT|\+CL(CC|IP)", line):
                 bad["name/key/AT", zone] += 1
         print(f"\nreal corpus: {len(seen)} segments, {len(data)} bytes, kept {len(kept)}: {sorted(zones.items())}",
               flush=True)

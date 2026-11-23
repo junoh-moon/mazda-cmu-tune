@@ -156,6 +156,25 @@ got=$(printf '%s\n@phy\n@phy n/a\n' "$reg00" | reg_summary)
 check 'alpha2=00 ch12=n/a ch13=n/a' 'reg, phy failed'
 got=$(printf 'country 0:\n@phy\nWiphy phy0\n' | reg_summary)
 check 'alpha2=- ch12=- ch13=-' 'reg, nothing recognised'
+# radio_reg itself (adv14c A2): a query cut off without its final newline that then fails must
+# not join the failure line or the separator to that text (an earlier country value or channel
+# flags would then pass as valid). ap.sh's own radio_reg, with iw, the clock and the row stubbed.
+eval "$(awk '/^radio_reg\(\) \{$/{p=1} p{print} p && /^}$/{p=0}' "$here/ap.sh")"
+command -v radio_reg >/dev/null || { echo "FAIL ap.sh has no radio_reg"; exit 1; }
+now() { now_ms=7; }
+log() { got=$*; }
+iw() {
+    case $1/$iwcut in
+        reg/reg) printf 'country KR:\n\t(2402 - 2482 @ 40), (N/A, 20)\n\t(2457'; return 1;;
+        reg/*) printf 'country KR:\n\t(2402 - 2482 @ 40), (N/A, 20)\n';;
+        phy/phy) printf 'Wiphy phy0\n\t\tFrequencies:\n\t\t\t* 2467 MHz [12] (20.0 dBm)\n\t\t\t* 2472 MHz [13] (20.0 dBm)\n\t\t\t* 24'; return 1;;
+        phy/*) phy '(20.0 dBm)' '(20.0 dBm) (radar detection)';;
+    esac
+}
+iwcut=none; radio_reg; check 'radio_reg alpha2=KR ch12=on ch13=radar ms=0' 'radio_reg, complete'
+iwcut=reg; radio_reg; check 'radio_reg alpha2=n/a ch12=on ch13=radar ms=0' 'radio_reg, reg get cut and failed'
+iwcut=phy; radio_reg; check 'radio_reg alpha2=KR ch12=n/a ch13=n/a ms=0' 'radio_reg, phy cut and failed'
+unset -f iw now log
 echo "PASS ap.sh scan_summary and reg_summary on stock iw text"
 # No whole-system sync in ap.sh: the try mark is flushed alone (dd conv=fsync;
 # BusyBox 1.19.2 dd fsyncs once it has written, so the mark carries one byte).

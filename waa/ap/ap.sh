@@ -561,9 +561,11 @@ scan_summary() {
 }
 
 # The regulatory country and how the kernel marks channels 12 and 13, from
-# "iw reg get", a line "@phy", then "iw phy" (a failed command: "@reg n/a" or "@phy n/a").
+# "iw reg get", a line "@phy", then "iw phy" (a failed command: "@reg n/a" or "@phy n/a"),
+# each marker after an empty line (skipped).
 reg_summary() {
     awk '
+    NF == 0 { next }
     $0 == "@phy" { phy = 1; next }
     $1 == "@reg" { a2 = "n/a" }
     $1 == "@phy" { c[12] = c[13] = "n/a" }
@@ -587,9 +589,10 @@ reg_summary() {
 # Read before the scan: a beacon heard on 12 or 13 can lift their passive flag (cfg80211 beacon hints).
 radio_reg() {
     now; reg_from=$now_ms
-    # (a failed command's lines, if any, come before its n/a line, which then wins in the summary)
-    reg_row=$({ iw reg get 2>/dev/null || echo '@reg n/a'; echo @phy; iw phy 2>/dev/null || echo '@phy n/a'
-    } | reg_summary) || reg_row=
+    # (a failed command's lines, if any, come before its n/a line, which then wins in the summary;
+    # each marker starts a line of its own: output cut without a final newline must not swallow it)
+    reg_row=$({ iw reg get 2>/dev/null || printf '\n@reg n/a\n'; printf '\n@phy\n'
+        iw phy 2>/dev/null || printf '\n@phy n/a\n'; } | reg_summary) || reg_row=
     now; reg_to=$now_ms
     reg_ms=-; [ -z "$reg_from" ] || [ -z "$reg_to" ] || reg_ms=$((reg_to - reg_from))
     log "radio_reg ${reg_row:-n/a} ms=$reg_ms"

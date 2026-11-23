@@ -875,10 +875,10 @@ class Storage(unittest.TestCase):
         # A keep word with no real line is either dead on this car (adv5
         # fable-a 1: the level, or a module that does not exist) or waits for
         # an event these logs do not have. Only the second may stay, named.
-        # (BLUEGO's BGSPP and SPP_ serial-port lines first came with cmu-20261123-f7c4.)
+        # (BLUEGO's BGSPP and SPP_ serial-port lines first came with cmu-20261123-f7c4,
+        # BDS's bds_serialport.c lines with cmu-20261123-q9BT: a stock segment that holds the service-16 connection.)
         not_yet = {
             ("BLUEGO[", "Authenticat"): "printed on an authentication event: no pairing or failure in these logs",
-            ("BDS[", "Serial"): "bds_serialport.c lines: no service-16 connection in these logs",
             ("BDS[", "Authenticat"): "authentication loss or bond removal: none in these logs",
             ("BDS[", "Pairing"): "pairing events: the phone was paired before these logs",
         }

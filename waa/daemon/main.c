@@ -784,8 +784,18 @@ static void observe_activation(const struct receiver *s)
              d.starting ? (long long)(now - d.starting) : -1LL);
     }
     if (s->activated == 1 || s->activated < 0) {
-        if (s->activated == 1)
-            note("projection_activated connected_ms=%lld", (long long)(now - d.connected_at));
+        if (s->activated == 1) {
+            /* H8: the window in force (read once here, from the preload's tmpfs
+             * state) is the missing explanation for a stutter in this session. */
+            char vbuf[128], vwin[24] = "-";
+            char vpath[256];
+            snprintf(vpath, sizeof vpath, "%s/vwin", setting("WAA_AAC_DIR", "/tmp/waa-aac"));
+            if (read_text(vpath, vbuf, sizeof vbuf) > 0) {
+                size_t k = strcspn(vbuf, " \n");
+                if (k && k < sizeof vwin) { memcpy(vwin, vbuf, k); vwin[k] = 0; }
+            }
+            note("projection_activated connected_ms=%lld vwin=%s", (long long)(now - d.connected_at), vwin);
+        }
         d.active = 1;
         tune_session_start(); /* tune.c: thin-stream TCP for this session */
         d.fallback_due = d.activation_due = 0;

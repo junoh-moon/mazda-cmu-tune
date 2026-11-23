@@ -45,6 +45,7 @@ static struct {
     long long done; /* the newest second already in a row */
     long long rep[4]; /* pid, sid, frames, out of the record last written as video_session */
     long long gap_pid, gap_sid, out_done; /* the record whose gaps are written; display gaps up to this time */
+    long long worst_at;                   /* H8: newest second already written as video_worst */
     long long written[32];                /* the times of its arrival gaps already written (a ring) */
     unsigned nwritten;
     int last;     /* the latest read_state: 0 read, 1 absent, -1 unusable */
@@ -296,6 +297,52 @@ static void minute_row(int end)
        the arrival spread does not show; it is not written. */
     if (best[2])
         at += snprintf(row + at, sizeof row - at, " b500=%lld/%lld@%lld span=%lld", best[2], best[3], best[1], best[4]);
+    /* H8: the arrival gaps above 100/250/500 ms and the key-frame count are
+     * cumulative in the preload; publish their deltas and the first frame's
+     * stamp at every minute, including on a drive that ends with a power cut. */
+    static long long base_g[3], base_keys;
+    long long g100 = num("gap100", -1), g250 = num("gap250", -1), g500 = num("gap500", -1);
+    long long keys = num("keys", -1), first_ms = num("first_ms", -1);
+    if (g100 >= 0 && g250 >= 0 && g500 >= 0 && keys >= 0) {
+        long long d[3] = {g100 - base_g[0], g250 - base_g[1], g500 - base_g[2]};
+        for (unsigned i = 0; i < 3; i++)
+            if (d[i] < 0) d[i] = 0;
+        long long dk = keys - base_keys;
+        if (dk < 0) dk = 0;
+        /* first_ms is a session constant (already on video_session at the end);
+         * leave it off the minute row so the ordinary car minute stays under 70%. */
+        (void)first_ms;
+        if (at < (int)sizeof row - 40)
+            at += snprintf(row + at, sizeof row - at, " g=%lld/%lld/%lld keys=%lld", d[0], d[1], d[2], dk);
+        memcpy(base_g, (long long[]){g100, g250, g500}, sizeof base_g);
+        base_keys = keys;
+    }
+    if (!end && !strcmp(vd.transport, "wireless")) {
+        /* H8: one row for the worst non-idle second below 10 fps in this
+         * minute; the gap list only keeps the session's ten longest, so a
+         * stutter at an app change could otherwise leave no row at all. */
+        unsigned worst = UINT_MAX, wi = 0;
+        int have = 0;
+        for (unsigned i = 0; i < n; i++)
+            if (!idle[i] && !part[i] && in[i] < 10 && in[i] < worst) {
+                worst = in[i], wi = i, have = 1;
+            }
+        long long at = have ? sec[wi] * 1000 : 0;
+        if (have && at > vd.worst_at) {
+            char ctx[152];
+            snprintf(ctx, sizeof ctx, "%s", video_gap_context(at));
+            /* a shorter, whole-field context keeps the worst three-gap car
+             * minute inside the 3,360 B budget even with this row every minute */
+            if (strlen(ctx) > 80) {
+                char *cut = ctx + 80;
+                while (cut > ctx && cut[-1] != ' ') cut--;
+                *cut = 0;
+            }
+            note("video_worst sid=%lld at=%lld in=%u out=%u kib=%u%s%s",
+                 num("sid", -1), at, in[wi], out[wi], k[wi], *ctx ? " " : "", ctx);
+            vd.worst_at = at;
+        }
+    }
     note("%s", row);
     gap_rows(end);
 }
@@ -403,9 +450,11 @@ static void gap_rows(int end)
             break;
         v = e + 1;
     }
-    if (at)
-        note("video_out_gaps sid=%lld at=%s", sid, row);
-    vd.out_done = end ? out_max : limit > out_max ? limit : out_max;
+    /* H8: a refused output-gap row stays pending for the next sample instead
+     * of advancing past it (the gap is still the newest evidence we have). */
+    int out_posted = !at || note("video_out_gaps sid=%lld at=%s", sid, row);
+    if (out_posted)
+        vd.out_done = end ? out_max : limit > out_max ? limit : out_max;
 }
 
 static void session_rows(void)
@@ -436,6 +485,7 @@ void video_sample(const char *transport, enum sample_point point)
         vd.on = 1;
         snprintf(vd.transport, sizeof vd.transport, "%s", transport);
         vd.done = wpp_now_ms() / 1000 - 1;
+        vd.worst_at = 0;
         return;
     }
     if (!vd.on || strcmp(vd.transport, transport))

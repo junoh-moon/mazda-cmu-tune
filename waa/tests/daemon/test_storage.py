@@ -597,7 +597,7 @@ class Storage(unittest.TestCase):
     ORDINARY = {"admission_wait", "ap_child_reap_pending", "ap_supervisor_still_live", "bca", "bca_bad_signal",
                 "bca_idle", "bca_query", "bca_ready", "bca_refused", "bca_signal_seen", "lapse", "listen_address",
                 "listen_ready", "listen_reconcile", "listen_reply", "listen_sent", "recovery_wait",
-                "rfcomm_second", "stream_pcm_vote", "stream-aac3", "stream_stop"}
+                "rfcomm_second", "stream_pcm_vote", "stream-aac3", "stream_stop", "video_worst"}
     BULK = {"cpu", "irq", "memory", "task", "tcp", "wlan"}
     RECEIPT = {"oem_keep", "oem_keep_dir", "oem_keep_floor", "oem_keep_pruned", "oem_keep_stopped"}
     # note("%s", row) sites: the kinds their rows start with (checked against the sources' literals below)
@@ -1246,7 +1246,8 @@ class Storage(unittest.TestCase):
         "strike": "n", "own_rebuild": "u7", "stop_ms_max": "l10", "dev_nz": "l10", "own_nz": "u7",
         "own_skip": "u7", "own_fail": "own_fail", "strike_boot": "strike_boot", "pcm": "n", "first_why": "why",
         "stops": "u7", "rx": "u7", "act_ms": "l10", "act_max": "l10",
-        "dur": "l10", "stop_ms": "l10", "units": "u7", "commit": "commit", "pi": "n", "pcm_vote": "n",
+        "dur": "l10", "stop_ms": "l10", "units": "u7", "commit": "commit",
+        "in": "counter", "out": "counter", "pi": "n", "pcm_vote": "n",
         "dur": "l10", "stop_ms": "l10", "units": "u7",
     }
     # The preload saturates every numeric state key (U7/L10 in aacfix.c:publish_locked), so the stream rows
@@ -1268,7 +1269,7 @@ class Storage(unittest.TestCase):
         "stream-aac": [" sample=minute"], "stream-aac2": [" sample=minute"],
         "vwin": [" video_pid=99999", " excused=", "shim-identity-changed", " write=failed"],
         "resources": [" temp_c=-99 temp_ms=999"],
-        "video_gap": [" ", "x" * 150],
+        "video_gap": [" ", "x" * 150], "video_worst": [" ", "x" * 80],
     }
 
     def row_max(self, kind, fmt):
@@ -1353,7 +1354,7 @@ class Storage(unittest.TestCase):
         daemon = Path(__file__).resolve().parents[2] / "daemon"
         widest = {}
         for file, kind in (("stream.c", "stream"), ("stream.c", "stream-repair"), ("stream.c", "stream-aac"),
-                           ("stream.c", "stream-aac2"), ("stream.c", "stream-aac3"), ("stream.c", "stream_stop"), ("stream.c", "stream_verdict"), ("stream.c", "stream_verdict_stale"), ("stream.c", "stream_strike"),
+                           ("stream.c", "stream-aac2"), ("stream.c", "stream-aac3"), ("stream.c", "stream_stop"), ("video.c", "video_worst"), ("stream.c", "stream_verdict"), ("stream.c", "stream_verdict_stale"), ("stream.c", "stream_strike"),
                            ("stream.c", "stream_mode_write_failed"), ("stream.c", "stream_selftest"),
                            ("stream.c", "stream_selftest_result"), ("stream.c", "stream_selftest_repair"),
                            ("stream.c", "stream_lowered"), ("vwin.c", "vwin"),
@@ -1380,7 +1381,8 @@ class Storage(unittest.TestCase):
         widest["video"] = 12 + len(
             f"video transport=wireless n={c3} idle={c3} lost=99999 in={c3}/{c3}/{c3}/{c3} out={c3}/{c3}/{c3}/{c3}"
             f" in_lt={c3}/{c3}/{c3}@{t} out_lt={c3}/{c3}/{c3}@{t} all={c3}/{c3}/{c3}/{c3} zero={c3}/{c3}@{t}"
-            f" frames=99999/99999 burst_kib=99999@{t} fmax_kib=9999 b500={c3}/99999@{t} span=9999") + 1
+            f" frames=99999/99999 burst_kib=99999@{t} fmax_kib=9999 b500={c3}/99999@{t} span=9999"
+            f" g={c3}/{c3}/{c3} keys={c3}") + 1
         # link (resources.c link_minute): kbit/s 5 digits, a queue 7, minute deltas 7, signal -100, six
         # driver_state reads a minute, BCA statuses 2 digits, the daemon's CPU ms of a minute 5
         d7 = "9" * 7
@@ -1641,7 +1643,7 @@ class Storage(unittest.TestCase):
             minute = (int(row.split()[0]) - start + 59999) // 60000
             per_minute[minute][kind] += len(row)
         ordinary = collections.Counter()
-        events = ("video_gap", "video_out_gaps", "bca", "oem_keep")
+        events = ("video_gap", "video_out_gaps", "video_worst", "bca", "oem_keep")
         for minute in range(3, 30):
             for kind, size in per_minute[minute].items():
                 if kind not in events:

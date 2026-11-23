@@ -297,7 +297,8 @@ static long long live_producer_pid(void)
     const char *injected = setting("WAA_AAP_PID", "");
     if (*injected)
         return atoll(injected);
-    DIR *d = opendir("/proc");
+    const char *proc = setting("WAA_PROC", "/proc");
+    DIR *d = opendir(proc);
     if (!d)
         return 0;
     long long pid = 0;
@@ -305,8 +306,8 @@ static long long live_producer_pid(void)
     while ((e = readdir(d))) {
         if (!isdigit((unsigned char)e->d_name[0]))
             continue;
-        char path[80], comm[32] = "";
-        snprintf(path, sizeof path, "/proc/%.16s/comm", e->d_name);
+        char path[128], comm[32] = "";
+        snprintf(path, sizeof path, "%s/%.16s/comm", proc, e->d_name);
         int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
         if (fd < 0)
             continue;
@@ -445,7 +446,9 @@ static int mode_write_backed(const char *mode, unsigned misses, const char *why)
 static int record_verdict(const char *why, long long at, const char *session, const char *gen, long long sess,
                           long long win_units, long long win_out)
 {
-    if (!fresh_verdict(gen, sess) || g_flag_at_start || !access(flag_path(), F_OK))
+    /* D7: the per-boot flag is checked FIRST: fresh_verdict() walks /proc for the live producer, and after a
+     * strike is recorded no further verdict can count this boot, so the 1 s poll must not pay that cost. */
+    if (g_flag_at_start || !access(flag_path(), F_OK) || !fresh_verdict(gen, sess))
         return 0;
     int n, pcm;
     char boot[48];
@@ -556,7 +559,9 @@ static int g_check_failed;
  * label). The poll reads one small file; the strike's own I/O is in the child/child-safe helper above. */
 void stream_verdict_check(const char *session)
 {
-    if (g_lowered || !g_poll_aac)
+    /* D7: once this boot has a strike, no verdict in this boot can count: skip the state read and the
+     * freshness check (/proc walk) for the rest of the boot. */
+    if (g_lowered || !g_poll_aac || g_flag_at_start || !access(flag_path(), F_OK))
         return;
     char path[256], buf[2048], why[24] = "-", gen[16] = "-", verdict_why[24] = "-";
     long long ms = 0, sess = 0, units = 0, out = 0;

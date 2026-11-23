@@ -14,6 +14,15 @@
 #include <unistd.h>
 
 static int fails;
+/* The D7 poll cost: count the daemon's opendir("/proc") calls (the live-producer lookup) without changing
+ * stream.c. The stream_fixture target links with -Wl,--wrap=opendir. */
+static int g_proc_walks, g_count_proc;
+DIR *__real_opendir(const char *path);
+DIR *__wrap_opendir(const char *path)
+{
+    if (g_count_proc) g_proc_walks++; /* the fixture points WAA_PROC at a private directory */
+    return __real_opendir(path);
+}
 static const char *strike_path(void);
 static const char *flag_path(void);
 static void put_strike(const char *text);
@@ -1208,6 +1217,43 @@ static void pcm_reset(void)
     printf("ok a wireless AAC session breaks the PCM run; two consecutive PCM sessions still settle on phone-pcm\n");
 }
 
+/* D7: once this boot has a strike, the 1 s verdict poll must not walk /proc on every remaining second. */
+static void proc_cost(void)
+{
+    char aac[512], shim[512];
+    const char *mode = getenv("WAA_STREAM_MODE");
+    snprintf(aac, sizeof aac, "%s/state", getenv("WAA_AAC_DIR"));
+    snprintf(shim, sizeof shim, "%s/state", getenv("WAA_DIR"));
+    put(shim, "gen=x seq=1 ready=1 xml=derived stream=aac xml_why=ok\n");
+    unlink(strike_path()); unlink(flag_path());
+    stream_set_boot("boot-1");
+    put(mode, "aac\n");
+    /* a private /proc with one live aap_service (pid 4242): no WAA_AAP_PID shortcut, so fresh_verdict must walk */
+    char proc[512], pid_dir[576];
+    snprintf(proc, sizeof proc, "%s/proc", getenv("WAA_STATE"));
+    snprintf(pid_dir, sizeof pid_dir, "%s/4242", proc);
+    mkdir(proc, 0700); mkdir(pid_dir, 0700);
+    char comm[576];
+    if (snprintf(comm, sizeof comm, "%s/comm", pid_dir) >= (int)sizeof comm) { fails++; return; }
+    put(comm, "aap_service\n");
+    setenv("WAA_PROC", proc, 1);
+    unsetenv("WAA_AAP_PID");
+    put_strike("n=0 boot=boot-1 pcm=0\n");
+    put(aac, "aacfix=1 gen=4242 sess=1 advert=aac path=none verdict=-\n");
+    stream_offer_start();
+    put(aac, VERDICT_LINE "\n");
+    g_proc_walks = 0;
+    g_count_proc = 1;
+    stream_verdict_check("wireless"); /* the first verdict checks the live producer and sets the flag */
+    CHECK(g_proc_walks == 1, "the first verdict did not look up the live producer: %d", g_proc_walks);
+    g_proc_walks = 0;
+    for (int i = 0; i < 50; i++)
+        stream_verdict_check("wireless"); /* the state still carries the same verdict */
+    CHECK(g_proc_walks == 0, "the 1 s poll walked /proc %d times after the strike was recorded", g_proc_walks);
+    CHECK(has_row_count("stream_verdict why=own-noout strike=", 1), "a second strike was recorded in this boot");
+    printf("ok the verdict poll stops walking /proc after this boot's strike (50 polls: %d walks)\n", g_proc_walks);
+}
+
 int main(int argc, char **argv)
 {
     struct record r;
@@ -1257,6 +1303,8 @@ int main(int argc, char **argv)
         damaged_strike();
     else if (argc > 1 && !strcmp(argv[1], "pcmreset"))
         pcm_reset();
+    else if (argc > 1 && !strcmp(argv[1], "proccost"))
+        proc_cost();
     else if (argc > 1 && !strcmp(argv[1], "pcm"))
         pcm_and_wired();
     else if (argc > 1 && !strcmp(argv[1], "selftest-live")) {

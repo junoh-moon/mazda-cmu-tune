@@ -382,11 +382,9 @@ static void task_sample(struct snapshot *snap)
             comm = "waa-daemon";
         else if (*self && !strcmp(comm, self))
             comm = "waa-guard"; /* the AP guard runs this executable */
-        else if (!strcmp(comm, "L_jciAAPA") || !strcmp(comm, "sm_svclauncher") || !strcmp(comm, "jciAAPA")) {
-            if (!aapa_launcher(pid))
-                continue;
-            comm = "jciAAPA";
-        }
+        else if ((!strcmp(comm, "L_jciAAPA") || !strcmp(comm, "sm_svclauncher") || !strcmp(comm, "jciAAPA")) &&
+                 aapa_launcher(pid))
+            comm = "jciAAPA"; /* G8: any other launcher is an ordinary process, ranked for top= */
         int watched = pid == getpid() || !strcmp(comm, "jciAAPA") || !strcmp(comm, "aap_service") ||
                       !strcmp(comm, "hostapd") || !strcmp(comm, "udhcpd") || !strcmp(comm, "waa-guard");
         if (!watched && !strstr(comm, "wl12") && !strstr(comm, "sdio") && strncmp(comm, "ksoftirqd/", 10)) {
@@ -1373,8 +1371,11 @@ static void task_row(const char *transport, const struct snapshot *now, const st
     unsigned i;
     for (i = 0; i < busy && i < 4 && at < (int)sizeof row - 64; i++)
         at += snprintf(row + at, sizeof row - at, "%s%s:%llu/%llu", i ? "," : "", d[i].comm, d[i].user, d[i].system);
+    /* G8: finish ticks= (its suffix, or "-" with no busy task) before top= is appended */
     if (i < busy)
-        snprintf(row + at, sizeof row - at, ",+%u", busy - i);
+        at += snprintf(row + at, sizeof row - at, ",+%u", busy - i);
+    else if (!busy)
+        at += snprintf(row + at, sizeof row - at, "-");
     /* H9: the three busiest tasks we do NOT watch (the decode thread can be
      * anonymous): from the same minute /proc walk, no extra scan. C6: ranked over
      * every process of the walk, not only the threads this row keeps. */
@@ -1411,7 +1412,7 @@ static void task_row(const char *transport, const struct snapshot *now, const st
     if (at < (int)sizeof row - 80)
         for (unsigned k = 0; k < 3 && top[k].comm; k++)
             at += snprintf(row + at, sizeof row - at, "%s%s:%llu", k ? "," : " top=", top[k].comm, top[k].cpu);
-    note_detail("%s%s", row, busy ? "" : "-");
+    note_detail("%s", row);
 }
 
 void resource_sample(const char *transport, enum sample_point point)

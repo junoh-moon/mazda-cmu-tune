@@ -1637,7 +1637,7 @@ class Storage(unittest.TestCase):
     # The car's log writer budget (storage.c BYTES_PER_SEC): what a minute may spend for ever.
     BUDGET_PER_MINUTE = 56 * 60
 
-    def car_session(self, minutes):
+    def car_session(self, minutes, extra=(), idle=False):
         """A car session with the car's row mix (cmu-20261123-f7c4, the v1.6.3 session, daemon.log lines
         663-915): two CPUs, the car's seven matched interrupts with their names, ten sampled processes (six
         with memory rows) and the counters' growth per minute as the car showed them; synthetic values."""
@@ -1665,6 +1665,9 @@ class Storage(unittest.TestCase):
                  (3309, "irq/378-wl12xx", 0, 306), (3733, "aap_service", 277, 182), (3734, "L_jciAAPA", 69, 119),
                  (5380, "hostapd", 0, 1), (5512, "udhcpd", 0, 0), (6366, "test_storage", 0, 2),
                  ("daemon", "waa-daemon", 1, 9), (1200, "sm", 1, 1), (1911, "bds", 3, 4))
+        if idle:  # G8: every task of the ticks= list idle; only an unwatched process works
+            tasks = tuple((pid, comm, 0, 0) for pid, comm, _, _ in tasks if comm != "bds") + ((1911, "bds", 3, 4),)
+        tasks += tuple(extra)
         rss = {3733: 7496, 3734: 9460, 5380: 1652, 5512: 664, 6366: 916, "daemon": 1100}
         for m in range(minutes + 2):
             proc = base / str(m)
@@ -1693,7 +1696,8 @@ class Storage(unittest.TestCase):
                 fields[11:13] = [str(user * m), str(system * m)]
                 fields[19] = "499"
                 (task / "stat").write_text(f"{pid} ({comm}) {' '.join(fields)}\n")
-                argv = b"/jci/sm/sm_svclauncher\0-l\0jciAAPA\0/jci/aapa/blmjciaapa.so\0" if pid == 3734 else b"x\0"
+                argv = (b"/jci/sm/sm_svclauncher\0-l\0jciAAPA\0/jci/aapa/blmjciaapa.so\0" if pid == 3734 else
+                        b"/jci/sm/sm_svclauncher\0-l\0other\0/jci/other.so\0" if comm == "sm_svclauncher" else b"x\0")
                 (task / "cmdline").write_bytes(argv)
                 # aap_service grew 7.5 MB to 30.6 MB in the car's session; jciAAPA a little, now and then
                 grow = {3733: 2304 * m, 3734: 68 * (m // 3)}.get(pid, 0)
@@ -1716,6 +1720,25 @@ class Storage(unittest.TestCase):
         tasks = [r.decode() for r in rows if b" task transport=wireless " in r]
         self.assertTrue(tasks, rows)
         self.assertTrue(all(" top=irq/378-wl12xx:306,ksoftirqd/0:17,bds:7" in t for t in tasks), tasks)
+
+    def test_task_row_keeps_its_suffix_and_ranks_launchers(self):
+        """G8 (adv17b codex D7): the ticks= list is finished (its ",+k" for the tasks left out, or "-" when
+        none had ticks) before top= is appended; an sm_svclauncher that is not jciAAPA's is an ordinary
+        process in the top= ranking."""
+        log, rows = self.car_session(1, extra=((4000, "sm_svclauncher", 0, 50),))
+        tasks = [r.decode() for r in rows if b" task transport=wireless " in r]
+        self.assertTrue(tasks, rows)
+        for t in tasks:
+            self.assertRegex(t, r" ticks=([^ ,]+:\d+/\d+,){3}[^ ,]+:\d+/\d+,\+\d+ top=", t)
+            self.assertIn(" top=irq/378-wl12xx:306,sm_svclauncher:50,ksoftirqd/0:17\n", t)
+
+    def test_task_row_with_every_task_idle(self):
+        """G8: no task of the ticks= list had ticks: "ticks=-", then top= (it used to print
+        "ticks= top=...-")."""
+        log, rows = self.car_session(1, idle=True)
+        tasks = [r.decode() for r in rows if b" task transport=wireless " in r]
+        self.assertTrue(tasks, rows)
+        self.assertTrue(all(t.endswith(" ticks=- top=bds:7\n") for t in tasks), tasks)
 
     def test_car_session_fits_the_writer_budget(self):
         """The car's v1.6.3 session wrote 3.0-4.7 KB a wall minute before this build's rows; the writer

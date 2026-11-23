@@ -200,15 +200,17 @@ mx5dr_align() {
     REG_WHY=$reg_res
     return 1
 }
+# a machine word on a screen line, cut to $2 columns (the touch log has it whole)
+scr_word() { printf '%s' "$1" | cut -c1-"$2"; }
 reg_msg() {
     case "$REG_WHY" in
         legacy) printf '%s' 'AA DR on this car is too old to\nfollow the change and stays off.\nUse MORE, TOOLS, REINSTALL.';;
         update_failed) printf '%s' 'AA DR could not be updated.';;
-        tripped:*) printf '%s' "AA DR had stopped itself\n(${REG_WHY#tripped:}). It stays off until\nMORE, TOOLS, REINSTALL.";;
-        partial:*) printf '%s' "AA DR update stopped half way\n(${REG_WHY#partial:}). It stays off until\nMORE, TOOLS, REINSTALL.";;
+        tripped:*) printf '%s' 'AA DR had stopped itself. It\nstays off until MORE, TOOLS,\nREINSTALL.';;
+        partial:*) printf '%s' 'AA DR update stopped half way.\nIt stays off until MORE, TOOLS,\nREINSTALL.';;
         *:runtime_disabled) printf '%s' 'AA DR is set to stay off at the\nnext start. MORE, TOOLS, REINSTALL\nturns it on.';;
         precheck_failed:locked) printf '%s' 'Another installer was busy, so\nAA DR was not updated.';;
-        *) printf '%s' "AA DR could not be updated\n(${REG_WHY:-unknown}).";;
+        *) printf '%s' 'AA DR could not be updated.';;   # the touch log has its result word
     esac
 }
 
@@ -369,9 +371,9 @@ plan() {
         unknown)   # a stop cannot be ruled out: only REINSTALL, which saves its logs before arming it
             DR_DO=block; dr="$(car_version) stopped"
             if mx5dr_present && ! usb_older; then
-                BLOCK="AA DR is not running normally\n($DRH_WHY). Use MORE, TOOLS,\nREINSTALL (it saves AA DR logs first)."
+                BLOCK="AA DR is not running normally\n($(scr_word "$DRH_WHY" 33)).\nUse MORE, TOOLS, REINSTALL\n(it saves AA DR logs first)."
                 [ -z "$force" ] || { DR_DO=repair; dr="$(car_version) again"; BLOCK=; }
-            else BLOCK="AA DR is not running normally\n($DRH_WHY), and this USB has no\nAA DR $(car_version) or newer to repair it."; fi;;
+            else BLOCK="AA DR is not running normally\n($(scr_word "$DRH_WHY" 33)).\nThis USB has no AA DR $(car_version)\nor newer to repair it."; fi;;
         *)   # match, mismatch: replaced by a newer copy, or registered again
             case "$DRH" in mismatch) DR_DO=register; dr="$(car_version) off";; *) DR_DO=none; dr=$(car_version);; esac
             # (a registration needs no copy on the stick: its row keeps "off" only)
@@ -523,8 +525,11 @@ compare_to_start() {
     DR_NOTE=$(awk -F'|' 'NR == FNR {was[$1] = $2; next}
         $1 == "AA_DR" && was[$1] != $2 && $2 != "none" && $2 !~ / follows$/ {
             print "AA DR is off: use TOOLS, REINSTALL." }' "$OUT.snap0" "$OUT.snap1")
+    # (a second line when "Changed: " and the names would pass 36 columns)
     PARTS=$(awk -F'|' 'NR == FNR {was[$1] = $2; next}
-        $1 != "sm" && was[$1] != $2 {k = $1; gsub(/_/, " ", k); s = s sep k; sep = ", "} END {print s}' \
+        $1 != "sm" && was[$1] != $2 {k = $1; gsub(/_/, " ", k)
+            if (s == "") l = k; else if (length(l) + 2 + length(k) > 27) { s = s ",\\n"; l = k } else { s = s ", "; l = l ", " k }
+            s = s k} END {print s}' \
         "$OUT.snap0" "$OUT.snap1")
 }
 
@@ -552,15 +557,15 @@ step_fail() {
     log_block 'install: compared with the start' "$OUT.snap1"
     [ -z "$CHANGED" ] || log_line "install: changed from the start: $(printf '%b' "$CHANGED" | tr '\n' ';')"
     if [ -z "$PARTS" ]; then what='Nothing was changed.'; else what="Changed: $PARTS"; fi
-    # at most two notes, the most urgent first
-    notes=0
+    # five lines at most: the notes that fit below, the most urgent first
+    fl=$(printf '%s' "$what" | awk '{n += gsub(/\\n/, "")} END {print n + 1}'); fl=$((fl + 2))   # lines so far
     for n in "$([ "$mixed" = no ] || echo 'CMU TUNE files mixed: use FIX.')" "$DR_NOTE" \
              "$([ "${DR_EXPORTED:-no}" != yes ] || ! mx5dr_installed || echo 'AA DR paused until a restart.')"; do
-        [ -n "$n" ] && [ "$notes" -lt 2 ] || continue
-        what="$what\n$n"; notes=$((notes + 1))
+        [ -n "$n" ] && [ "$fl" -lt 5 ] || continue
+        what="$what\n$n"; fl=$((fl + 1))
     done
     answer=0
-    ask_two "Stopped at: $(lbl "$1") ($2).\n$what\nNot restarted. cmutune-touch-log.txt" CLOSE 'SAVE LOGS' || answer=$?
+    ask_two "Stopped: $(lbl "$1"). Not restarted.\nWhy: $(scr_word "$2" 31)\n$what" CLOSE 'SAVE LOGS' || answer=$?
     [ "$answer" = 1 ] && do_save_all
     [ "$mixed" = no ] || do_fix
 }
@@ -775,7 +780,7 @@ do_remove() {
 # refuse while anything of theirs is installed, in use or still running, and then delete nothing.
 # A part that is installed (it stayed, or was installed again since) keeps its files. No restart.
 finish_remove() {
-    show_progress 'Saving logs to the USB, then\ndeleting the files left on the car...'
+    show_progress 'Saving logs to the USB, then\ndeleting what is left on the car...'
     fr_ct=none; fr_dr=none; fr_dir=
     fr_usb=no   # a save failed at the USB (no folder, or menu 5 could not write): said as such
     if ct_left; then
@@ -871,7 +876,7 @@ finish_pending_remove() {
         trial_rc=1; ! mx5dr_present || run_trial 6 6 || :
         if [ "$trial_rc" != 0 ] || ! grep -q 'Nothing to delete: the package' "$OUT"; then
             log_line 'remove: absence not confirmed; mark kept'
-            note 'AA DR removal could not be\nconfirmed. It is checked again\nnext time. Log: cmutune-touch-log.txt'; return 0
+            note 'AA DR removal could not be\nconfirmed. It is checked again\nnext time.\nLog: cmutune-touch-log.txt'; return 0
         fi
         log_line 'remove: trial 6 confirms nothing of AA DR is left'
         head -n 1 "$REMOVE_MARK" > "$REMOVE_MARK.new" 2>/dev/null && mv -f "$REMOVE_MARK.new" "$REMOVE_MARK" 2>/dev/null

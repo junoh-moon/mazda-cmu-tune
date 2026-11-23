@@ -262,6 +262,14 @@ rw_words() { { sed -n 's/.*w=\([A-Z][A-Z]*\).*/\1/p' "$U/cmutune/touch.sh"; grep
     printf 'row "%s" "%s" "%s"\n' "$n" "$t" "$w"; done; done; done; } > "$F/rows.sh"
 $SHELL_BIN "$F/rows.sh" > "$F/rows.out" 2>&1
 checkv 'first screen: every row variant fits 36 columns (all names, texts and action words)' '[ "$(wc -l < "$F/rows.out")" -ge 300 ] && awk "length(\$0) > 36 {bad = 1} END {exit bad}" "$F/rows.out" && grep -q "^DRIVE TOUCH  changed by tool CHECK$" "$F/rows.out" && grep -q "^AA DR        failed > 1.0.14 INSTALL$" "$F/rows.out"' 'echo "$(wc -l < "$F/rows.out") rows"; awk "length(\$0) > 36" "$F/rows.out" | sort -u | head -n 20; rw_words | tr "\n" " "; echo; rw_names | tr "\n" "|"'
+# every line of every screen text fits 36 columns (adv14c E6): tests/touch_screen_width.py reads
+# the texts from touch.sh itself; the list of changed parts of a failure screen comes from the real
+# compare_to_start with all four parts changed (its longest value)
+printf 'CMU_TUNE|a\nAA_DR|a\nAA_TOUCH|a\nDRIVE_TOUCH|a\nsm|a\n' > "$F/cw.snap0"
+{ printf 'OUT=%s/cw\n' "$F"; tfn compare_to_start
+  echo 'snap() { printf "CMU_TUNE|b\nAA_DR|b\nAA_TOUCH|b\nDRIVE_TOUCH|b\nsm|b\n"; }; compare_to_start; printf "%s" "$PARTS"'; } > "$F/cw.sh"
+CW_PARTS=$($SHELL_BIN "$F/cw.sh" 2>&1)
+checkv 'every screen text: each line within 36 columns (all dialog texts, longest values)' 'python3 -I "$REPO/tests/touch_screen_width.py" "$U/cmutune/touch.sh" "PARTS=$CW_PARTS" > "$F/cw.out" 2>&1' 'echo "PARTS=$CW_PARTS"; cat "$F/cw.out"'
 touch_run
 check 'dialog closed: nothing changed' 'sm_is "$CAR_SUM" && grep -q NO_ANSWER "$DLOG"'
 check 'touch log: a dialog without an answer says so' 'grep -q "^screen: CMU TUNE .* button=none(9)$" "$LOG_U"'
@@ -461,7 +469,7 @@ reset
 ct_stock_on; mv "$AP/libpatch-svcjcinavi.so" "$F/svcjcinavi.away"
 touch_run 1 0
 mv "$F/svcjcinavi.away" "$AP/libpatch-svcjcinavi.so"
-check 'incomplete aa touch package: planned as cannot be added, not a failure' 'grep -qE "AA TOUCH +cannot be added +CHECK" "$DLOG" && ! grep -q "Stopped at" "$DLOG" && ! restarted'
+check 'incomplete aa touch package: planned as cannot be added, not a failure' 'grep -qE "AA TOUCH +cannot be added +CHECK" "$DLOG" && ! grep -q "Stopped: " "$DLOG" && ! restarted'
 check 'aa touch fails: CMU TUNE back on over the same files, AA DR follows' 'sm_is "$CT_STOCK" && prof_on && [ ! -d "$OA" ] && pin_ok'
 reset
 
@@ -470,13 +478,13 @@ printf '4\n2\n0\n' | sh "$U/cmutune/menu" >/dev/null 2>&1; cp "$CAR_SM/sm.conf" 
 chmod 555 "$F/jci/gui/framework/js"
 touch_run 1 0
 chmod 755 "$F/jci/gui/framework/js"
-check 'cmu tune fails: told, original files, not restarted' 'grep -q "Stopped at: CMU TUNE" "$DLOG" && sm_is "$CAR_SUM" && ! prof_on && ! restarted && pin_ok'
+check 'cmu tune fails: told, original files, not restarted' 'grep -q "Stopped: CMU TUNE. Not restarted." "$DLOG" && sm_is "$CAR_SUM" && ! prof_on && ! restarted && pin_ok'
 reset
 
 # 11. DRIVE TOUCH fails (TouchTune refuses): CMU TUNE and AA DR stay done, no restart
 dt_off; : > "$F/tt.fail"
 touch_run 1 0
-check 'drive touch fails: told, earlier parts done, not restarted' 'grep -q "Stopped at: DRIVE TOUCH" "$DLOG" && ct_on && pin_ok && tt_ran && ! dt_is_on && ! restarted'
+check 'drive touch fails: told, earlier parts done, not restarted' 'grep -q "Stopped: DRIVE TOUCH. Not restarted." "$DLOG" && ct_on && pin_ok && tt_ran && ! dt_is_on && ! restarted'
 reset; dt_on
 
 # 12. cannot install: firmware or files changed by another tool -> screen C, nothing changes
@@ -514,7 +522,7 @@ reset
 # 16d. AA DR cannot register after CMU TUNE went on: CMU TUNE taken back, AA DR matches again
 ct_off_car; echo '1 precheck_failed:locked' > "$F/reb.mode"
 touch_run 1 0
-check 'aa dr fails after cmu tune: stopped, CMU TUNE back to original, AA DR matches, no restart' 'grep -q "Stopped at: AA DR" "$DLOG" && grep -q "Nothing was changed" "$DLOG" && sm_is "$CAR_SUM" && ! prof_on && pin_ok && ! restarted'
+check 'aa dr fails after cmu tune: stopped, CMU TUNE back to original, AA DR matches, no restart' 'grep -q "Stopped: AA DR. Not restarted." "$DLOG" && grep -q "Nothing was changed" "$DLOG" && sm_is "$CAR_SUM" && ! prof_on && pin_ok && ! restarted'
 reset
 # 16e. same after AA TOUCH and CMU TUNE (CMU TUNE was on): everything back as before INSTALL
 ct_stock_on; CT_STOCK=$(m5 "$F/jci/sm/sm.conf"); echo '1 precheck_failed:locked' > "$F/reb.mode"
@@ -552,7 +560,7 @@ check 'no packages on the stick: DRIVE TOUCH not on this USB, OK' 'grep -qE "DRI
 mv "$F/tp.away" "$U/third_party"; reset
 # 16k. TouchTune patched but could not request the restart: done, and we restart
 : > "$F/tt.norestart"; touch_run 1
-check 'touchtune without its restart: drive touch on, our restart' 'dt_is_on && restarted && ! grep -q "Stopped at" "$DLOG"'
+check 'touchtune without its restart: drive touch on, our restart' 'dt_is_on && restarted && ! grep -q "Stopped: " "$DLOG"'
 reset
 
 # 17. findings of review round 2 (codex)
@@ -591,7 +599,7 @@ touch_run 1; reset   # AA TOUCH added for the next checks
 # 17e. TouchTune changes a key and cannot put it back: not called undone
 dt_off; : > "$F/tt.failkey"
 touch_run 1 0
-check 'touchtune leaves a key changed: the screen shows the changed key' 'grep -q "Stopped at: DRIVE TOUCH" "$DLOG" && grep -q "Changed: DRIVE TOUCH" "$DLOG" && grep -q "DRIVE TOUCH: off Common.js=stock bus=enable" "$LOG_U"'
+check 'touchtune leaves a key changed: the screen shows the changed key' 'grep -q "Stopped: DRIVE TOUCH. Not restarted." "$DLOG" && grep -q "Changed: DRIVE TOUCH" "$DLOG" && grep -q "DRIVE TOUCH: off Common.js=stock bus=enable" "$LOG_U"'
 reset; dt_on
 
 # 18. findings of review round 2 (code-review)
@@ -605,7 +613,7 @@ mv "$F/trial.away" "$U/trial"; echo "$(car_v)" > "$U/bundle-version"; reset
 # 18b. AA DR not on the car, its install fails after CMU TUNE went on: all back, said so truthfully
 ct_off_car; rm -f "$MX/installed.txt"; rm -rf "$MX/tools"; : > "$F/trial.fail"
 touch_run 1 0
-check 'aa dr install fails, none on the car: CMU TUNE back to original, nothing changed' 'grep -q "Stopped at: AA DR" "$DLOG" && grep -q "Nothing was changed" "$DLOG" && sm_is "$CAR_SUM" && ! prof_on && ! restarted'
+check 'aa dr install fails, none on the car: CMU TUNE back to original, nothing changed' 'grep -q "Stopped: AA DR. Not restarted." "$DLOG" && grep -q "Nothing was changed" "$DLOG" && sm_is "$CAR_SUM" && ! prof_on && ! restarted'
 install_mx5dr "$(cat "$U/bundle-version")"; reset
 # 18c. AA DR update fails after AA TOUCH + CMU TUNE: files back as before, said so (not "could not")
 ct_stock_on; CT_STOCK=$(m5 "$F/jci/sm/sm.conf"); echo 9.9.9 > "$U/bundle-version"; : > "$F/trial.fail"
@@ -620,7 +628,7 @@ cp "$ROOTFS/etc/aap_system_attributes.xml" "$ROOTFS/etc/aap_system_attributes_UC
 chmod 555 "$F/jci/gui/framework/js"; echo '1 precheck_failed:locked' > "$F/reb.mode"
 touch_run 1 0
 chmod 755 "$F/jci/gui/framework/js"
-check 'aa touch in, cmu tune fails, aa dr locked: AA TOUCH and CMU TUNE taken back, AA DR still matches, nothing changed' 'grep -q "Stopped at: CMU TUNE" "$DLOG" && grep -q "Nothing was changed" "$DLOG" && [ ! -f "$OA/libpatch-blmjciaapa.so" ] && pin_ok && ! restarted'
+check 'aa touch in, cmu tune fails, aa dr locked: AA TOUCH and CMU TUNE taken back, AA DR still matches, nothing changed' 'grep -q "Stopped: CMU TUNE. Not restarted." "$DLOG" && grep -q "Nothing was changed" "$DLOG" && [ ! -f "$OA/libpatch-blmjciaapa.so" ] && pin_ok && ! restarted'
 rm -f "$F/reb.mode"; repin; reset
 
 # 18e. REMOVE with no AA DR on the stick: CMU TUNE removed, AA DR said to stay
@@ -714,7 +722,7 @@ printf 'rootfs / rootfs ro 0 0\n' > "$F/proc/mounts"
 echo "printf 'rootfs / rootfs rw 0 0\\n' > '$F/proc/mounts'" > "$F/tt.hook"   # TouchTune leaves / rw, says so only in its log
 dt_off; : > "$F/tt.fail"
 touch_run 1 0 1
-check 'root still rw after a failure (no helper said so): told at the end, RESTART restarts' 'grep -q "Stopped at: DRIVE TOUCH" "$DLOG" && grep -q "One last step did not finish" "$DLOG" && grep -q "^--confirm|LATER|RESTART||1$" "$F/dpress" && restarted'
+check 'root still rw after a failure (no helper said so): told at the end, RESTART restarts' 'grep -q "Stopped: DRIVE TOUCH. Not restarted." "$DLOG" && grep -q "One last step did not finish" "$DLOG" && grep -q "^--confirm|LATER|RESTART||1$" "$F/dpress" && restarted'
 rm -f "$F/proc/mounts" "$F/tt.hook"; reset; dt_on
 # finished automatic rollback: tidied up behind one notice
 printf '4\n0\n' | $SHELL_BIN "$U/cmutune/menu" >/dev/null 2>&1; echo reason=test > "$RB/rollback-6.txt"
@@ -770,7 +778,7 @@ reset; repin
 touch_run 1; reset   # everything current first, so AA DR is the only step
 echo stale > "$F/pin"; echo '1 precheck_failed:locked' > "$F/reb.mode"
 touch_run 1 0
-check 'only AA DR, fails: nothing changed, the reason in the title, one registration try' 'grep -q "Stopped at: AA DR (precheck_failed:locked)" "$DLOG" && grep -q "Nothing was changed" "$DLOG" && [ "$(regs)" = 1 ] && ! restarted'
+check 'only AA DR, fails: nothing changed, the reason on the screen, one registration try' 'grep -q "Stopped: AA DR. Not restarted." "$DLOG" && grep -q "Why: precheck_failed:locked" "$DLOG" && grep -q "Nothing was changed" "$DLOG" && [ "$(regs)" = 1 ] && ! restarted'
 reset; repin
 # 21b. AA DR fails after a CMU TUNE UPDATE: CMU TUNE comes back at the stick's version, said so
 echo 0.0.1 > "$F/data_persist/cmu-tune/installed-version"; echo 9.9.9 > "$U/bundle-version"; : > "$F/trial.fail"
@@ -816,7 +824,7 @@ echo "$(car_v)" > "$U/bundle-version"; reset; touch_run 1; reset
 # 23d. AA DR not ready and this stick cannot repair it: the screen says what is needed (no loop)
 echo notenabled > "$F/reb.mode"; echo 0.0.1 > "$U/bundle-version"
 touch_run 0 0
-check 'not ready, older stick: screen C names the USB it needs' 'grep -q "this USB has no" "$DLOG" && [ ! -f "$F/trial.calls" ]'
+check 'not ready, older stick: screen C names the USB it needs' 'grep -q "This USB has no AA DR" "$DLOG" && [ ! -f "$F/trial.calls" ]'
 echo "$(car_v)" > "$U/bundle-version"; reset
 
 # 24. review round 4 (codex): TouchTune leaves Common.js patched but both keys as before
@@ -825,7 +833,7 @@ cp "$F/Common.patched.js" "$F/jci/gui/common/js/Common.js"
 EOF
 : > "$F/tt.fail"
 touch_run 1 0
-check 'touchtune leaves Common.js patched, keys restored: the screen shows Common.js changed' 'grep -q "Stopped at: DRIVE TOUCH" "$DLOG" && grep -q "Changed: DRIVE TOUCH" "$DLOG" && grep "changed from the start" "$LOG_U" | grep -q "Common.js=stock.*Common.js=patched"'
+check 'touchtune leaves Common.js patched, keys restored: the screen shows Common.js changed' 'grep -q "Stopped: DRIVE TOUCH. Not restarted." "$DLOG" && grep -q "Changed: DRIVE TOUCH" "$DLOG" && grep "changed from the start" "$LOG_U" | grep -q "Common.js=stock.*Common.js=patched"'
 rm -f "$F/tt.hook"; reset; dt_on
 
 # 25. review round 5 (codex)
@@ -875,7 +883,7 @@ export CMUTUNE_AATOUCH_KNOWN=$F/aaknown
 touch_run 0 0
 check 'aa touch of an earlier release: UPDATE offered with both versions' 'grep -qE "AA TOUCH +0\.9\.1 > 0\.10\.0 +UPDATE" "$DLOG"'
 touch_run 1
-check 'aa touch update: libraries replaced, libpatch.conf kept, one restart' 'grep -q "AA touch updated (0.9.1 -> 0.10.0)" "$LOG_U" && [ "$(cat "$OA/libpatch-blmjciaapa.so")" = libpatch-blmjciaapa.so ] && [ "$(md5sum "$OA/libpatch.conf" | cut -d" " -f1)" = "$AACONF" ] && restarted && ! grep -q "Stopped at" "$DLOG"'
+check 'aa touch update: libraries replaced, libpatch.conf kept, one restart' 'grep -q "AA touch updated (0.9.1 -> 0.10.0)" "$LOG_U" && [ "$(cat "$OA/libpatch-blmjciaapa.so")" = libpatch-blmjciaapa.so ] && [ "$(md5sum "$OA/libpatch.conf" | cut -d" " -f1)" = "$AACONF" ] && restarted && ! grep -q "Stopped: " "$DLOG"'
 unset CMUTUNE_AATOUCH_KNOWN; ct_off_car; reset
 # 26c. installed AA DR stopped and cut off mid-update (its check says "pending" first, as the real one):
 #      INSTALL refuses; REINSTALL saves its logs first, then recovers (menu 4) and installs (menu 1)
@@ -1004,7 +1012,7 @@ check 'remove stopped aa dr: logs saved, then removed' '[ "$(kinds)" = "3 |4 |" 
 rm -rf "$U"/logs-* "$U"/mx5dr-logs-*; reset; touch_run 1; reset; repin
 # 31e. same-version REINSTALL whose trial 1 fails before writing: reported as failed, not done
 : > "$F/trial.fail"; touch_run 0 2 1 1
-check 'same-version reinstall, trial 1 fails: Stopped at AA DR, not Done' 'grep -q "Stopped at: AA DR" "$DLOG" && ! grep -q "^Done" "$DLOG"'
+check 'same-version reinstall, trial 1 fails: Stopped: AA DR, not Done' 'grep -q "Stopped: AA DR. Not restarted." "$DLOG" && ! grep -q "^Done" "$DLOG"'
 reset; touch_run 1; reset; repin
 # 31f. REINSTALL with nothing on the stick to reinstall (car has newer CMU TUNE and AA DR): told, no restart
 v_car=$(car_v); sed -i "s/^version=.*/version=9.9.9/" "$MX/installed.txt"; echo 9.9.9 > "$F/data_persist/cmu-tune/installed-version"

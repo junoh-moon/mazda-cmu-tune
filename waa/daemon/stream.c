@@ -297,6 +297,7 @@ static void counters(long long v[NKEYS], long long *start_ms, long long *playing
 
 /* ---- the strike rule (SPEC2 principle 5) ------------------------------------------------------ */
 static char g_boot[48];
+static int g_setup_revocable; /* G1(g): this boot wrote stock why=no-media-setup (memory only) */
 /* C11: the decoder strike a healthy sample cleared in this boot, kept in memory: a fault that appears
  * later in the session must not start again from zero on every boot */
 static int g_cleared_n;
@@ -321,6 +322,7 @@ void stream_set_boot(const char *boot)
     snprintf(g_boot, sizeof g_boot, "%.47s", b);
     g_flag_at_start = !access(flag_path(), F_OK);
     g_cleared_n = 0; /* C11: the memory of a clear is for one boot */
+    g_setup_revocable = 0; /* G1(g): so is a revocable no-media-setup lowering */
 }
 /* The running aap_service pid. The fixture injects it; the daemon reads /proc, never the state file's own
  * claim: a verdict of a dead producer must not outlive a fresh INSTALL (Codex A07). */
@@ -367,6 +369,7 @@ static char g_watch_gen[16] = "-";
 static char g_pcm_voted_key[64]; /* H7: gen/sess whose phone-pcm run was already written at a minute */
 static int g_setup_state; /* N1: 0 not decided in this session, 2 decided */
 static int g_setup_pending; /* G1: a confirmed no-media-setup lowering whose mode write has not succeeded */
+static void setup_revoke(const char *buf, const char *session);
 static void follow_start(void), follow_close(void), follow_tick(void); /* G1: the stock log follower below */
 static int fresh_verdict(const char *gen, long long sess)
 {
@@ -699,7 +702,7 @@ int stream_offer_start(void)
     g_last_ls_n = 0;
     field(g_state_line, "ls_n", &g_last_ls_n);
     snprintf(g_ls_key, sizeof g_ls_key, "%s/%lld", g_words[8], base[K_SESS]);
-    return g_poll_aac;
+    return g_poll_aac || g_setup_revocable; /* G1(g): the poll also watches a revocable lowering */
 }
 
 
@@ -846,6 +849,7 @@ void stream_verdict_check(const char *session)
     if (read_text(path, buf, sizeof buf) <= 0)
         return;
     stream_stop_rows(buf, session);
+    setup_revoke(buf, session); /* G1(g) */
     /* D7/H4: once this boot has a strike, no verdict in this boot can count:
      * skip the freshness check's /proc walk, but not the state read above. */
     if (g_lowered || !g_poll_aac || g_flag_at_start || !access(flag_path(), F_OK)) {
@@ -1204,7 +1208,37 @@ static void setup_lower(const char *session)
         return;
     g_setup_pending = 0;
     g_lowered = "no-media-setup";
+    g_setup_revocable = 1;
     note("stream_lowered why=no-media-setup session=%s", session);
+}
+/* G1(g) (Fable): a phone may set media up lazily. A no-media-setup lowering written in THIS boot is
+ * undone when a wireless session of this boot then shows media arriving at the preload (own_rx, PCM
+ * bytes, a Start of a media player) in the state the 1 s poll reads anyway. Kept in memory only: a
+ * daemon restarted within the boot leaves the lowering in place. */
+static void setup_revoke(const char *buf, const char *session)
+{
+    long long rx = 0, pcm = 0, starts = 0, pstarts = 0;
+    char mode[64];
+    if (!g_setup_revocable || strcmp(session, "wireless"))
+        return;
+    field(buf, "own_rx", &rx);
+    field(buf, "pcm_bytes", &pcm);
+    field(buf, "starts", &starts);
+    field(buf, "pcm_starts", &pstarts);
+    if (!(rx > 0 || pcm > base[11] || starts > base[1] || pstarts > base[17]))
+        return;
+    if (read_text(mode_path(), mode, sizeof mode) <= 0 || strcmp(mode, "stock\nwhy=no-media-setup\n")) {
+        g_setup_revocable = 0; /* something else wrote the mode since */
+        return;
+    }
+    if (mode_write_backed("aac", 0, "-"))
+        return;
+    g_setup_revocable = 0;
+    if (g_lowered && !strcmp(g_lowered, "no-media-setup"))
+        g_lowered = 0;
+    note("stream_setup_revoked session=%s", session);
+    if (log_sync())
+        note("setup_log_sync_failed errno=%d", errno);
 }
 void stream_setup_joined(void)
 {
@@ -1226,26 +1260,32 @@ static void stream_setup_check(const struct stream_in *in, const char *session, 
     if (!F.on && !F.lost)
         follow_lost("lost"); /* nothing followed this session from its offer */
     follow_tick();
-    if (!minute && (F.guidance < 0 || F.behind ||
-                    (F.media < 0 && wpp_now_ms() - F.guidance_ms < SETUP_HOLD_MS)))
+    /* Fable: Setups are flushed in batches; guidance without media is decided no earlier than
+     * SETUP_HOLD_MS after the guidance line was read (a media line in a later batch still counts) */
+    const char *hs = setting("WAA_SETUP_HOLD_MS", ""); /* fixture-only */
+    long long hold = *hs ? atoll(hs) : SETUP_HOLD_MS;
+    int young = F.guidance >= 0 && F.media < 0 && wpp_now_ms() - F.guidance_ms < hold;
+    if (!F.lost && (young || (!minute && (F.guidance < 0 || F.behind))))
         return;
     if (F.behind)
         follow_lost("lost"); /* the minute could not read up to now */
     g_setup_state = 2;
     follow_close();
     if (F.media < 0 && F.guidance < 0) {
-        note("stream_setup n/a why=%s", F.lost ? F.why : "absent");
+        note("stream_setup n/a why=%s session=%s", F.lost ? F.why : "absent", session);
         return;
     }
     char m[12] = "none", g[12] = "none"; /* codecs are 0..999 (setup_line) */
     if (F.media >= 0) snprintf(m, sizeof m, "%d", F.media);
     if (F.guidance >= 0) snprintf(g, sizeof g, "%d", F.guidance);
-    note("stream_setup media=%s guidance=%s cov=%s", m, g, F.lost ? "lost" : "ok");
+    note("stream_setup media=%s guidance=%s cov=%s session=%s", m, g, F.lost ? "lost" : "ok", session);
     /* the rule: guidance set up, media not, in a range followed from the offer, and nothing of media
      * arrived at the preload (any arrival or a Start of a media player vetoes) */
     int arrival = in->rx || in->pcm_bytes || in->starts || in->pcm_starts || in->own_units || in->wrapped ||
                   in->adts || in->pcm_media_pushes || in->rescued || in->aac_bytes;
-    if (F.lost || F.guidance < 0 || F.media >= 0 || arrival || g_lowered || !mode_aac())
+    /* Fable N1-C: only a wireless session (a wired one may be another phone on the cable) */
+    if (F.lost || F.guidance < 0 || F.media >= 0 || arrival || strcmp(session, "wireless") || g_lowered ||
+        !mode_aac())
         return;
     g_setup_pending = 1;
     setup_lower(session);

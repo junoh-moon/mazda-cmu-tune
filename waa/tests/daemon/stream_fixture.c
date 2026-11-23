@@ -2116,7 +2116,7 @@ static void setup_rows(void)
     oem_append(OTHER_LINE("00:01:08.200") SETUP_LINE("00:01:08.233", "MEDIA") SETUP_LINE("00:01:08.233", "GUIDANCE"));
     tick();
     stream_early_sample("wireless");
-    CHECK(has_row_count("stream_setup media=1 guidance=1 cov=ok\n", 1) && !strcmp(mode_text(), "aac\n"),
+    CHECK(has_row_count("stream_setup media=1 guidance=1 cov=ok session=wireless\n", 1) && !strcmp(mode_text(), "aac\n"),
           "media+guidance: %s", mode_text());
     stream_minute_row("wireless");
     CHECK(has_row_count("stream_setup ", 1), "a second stream_setup row in one session");
@@ -2128,7 +2128,7 @@ static void setup_rows(void)
     oem_append(OTHER_LINE("00:01:20.000"));
     tick();
     stream_early_sample("wireless");
-    CHECK(has_row_count("stream_setup media=1 guidance=1 cov=ok\n", 2) && !strcmp(mode_text(), "aac\n"),
+    CHECK(has_row_count("stream_setup media=1 guidance=1 cov=ok session=wireless\n", 2) && !strcmp(mode_text(), "aac\n"),
           "the pair sealed into the archive was lost: %s", mode_text());
     stream_session_end(1, 1, "wireless");
     /* (3) media at .999, guidance at the next .000 */
@@ -2136,7 +2136,7 @@ static void setup_rows(void)
     oem_append(SETUP_LINE("00:01:08.999", "MEDIA") SETUP_LINE("00:01:09.000", "GUIDANCE"));
     tick();
     stream_early_sample("wireless");
-    CHECK(has_row_count("stream_setup media=1 guidance=1 cov=ok\n", 3) && !strcmp(mode_text(), "aac\n"),
+    CHECK(has_row_count("stream_setup media=1 guidance=1 cov=ok session=wireless\n", 3) && !strcmp(mode_text(), "aac\n"),
           "a pair across a second boundary: %s", mode_text());
     stream_session_end(1, 1, "wireless");
     /* (4) guidance first, media 2 s later: the early sample right after the guidance waits */
@@ -2149,7 +2149,7 @@ static void setup_rows(void)
     oem_append(SETUP_LINE("00:01:10.000", "MEDIA"));
     tick();
     stream_minute_row("wireless");
-    CHECK(has_row_count("stream_setup media=1 guidance=1 cov=ok\n", 4) && !strcmp(mode_text(), "aac\n"),
+    CHECK(has_row_count("stream_setup media=1 guidance=1 cov=ok session=wireless\n", 4) && !strcmp(mode_text(), "aac\n"),
           "media 2 s after guidance: %s", mode_text());
     stream_session_end(1, 1, "wireless");
     /* (5) media in the old file, a rotation, a new file that begins with the guidance line */
@@ -2158,7 +2158,7 @@ static void setup_rows(void)
     oem_rotate(1, SETUP_LINE("00:01:08.234", "GUIDANCE"));
     tick();
     stream_early_sample("wireless");
-    CHECK(has_row_count("stream_setup media=1 guidance=1 cov=ok\n", 5) && !strcmp(mode_text(), "aac\n"),
+    CHECK(has_row_count("stream_setup media=1 guidance=1 cov=ok session=wireless\n", 5) && !strcmp(mode_text(), "aac\n"),
           "a new file beginning with guidance: %s", mode_text());
     stream_session_end(1, 1, "wireless");
     /* (6) an older session's guidance before this offer, this session's media after it */
@@ -2167,24 +2167,63 @@ static void setup_rows(void)
     tick();
     stream_early_sample("wireless");
     stream_minute_row("wireless");
-    CHECK(has_row_count("stream_setup media=1 guidance=none cov=ok\n", 1) && !strcmp(mode_text(), "aac\n"),
+    CHECK(has_row_count("stream_setup media=1 guidance=none cov=ok session=wireless\n", 1) && !strcmp(mode_text(), "aac\n"),
           "an older session's guidance decided: %s", mode_text());
     stream_session_end(1, 1, "wireless");
     /* (7) guidance only, but the preload saw media arrive (150 fed AAC units): the veto */
+    setenv("WAA_SETUP_HOLD_MS", "0", 1);
     setup_session("");
     oem_append(SETUP_LINE("00:01:08.233", "GUIDANCE"));
     tick();
     put(aac_state(), "aacfix=1 gen=4242 sess=1 advert=aac path=own own_units=150 own_rx=150 own_pcm=614400 "
                      "starts=1 start_ms=5 verdict=-\n");
     stream_minute_row("wireless");
-    CHECK(has_row_count("stream_setup media=none guidance=1 cov=ok\n", 1) && !strcmp(mode_text(), "aac\n"),
+    CHECK(has_row_count("stream_setup media=none guidance=1 cov=ok session=wireless\n", 1) && !strcmp(mode_text(), "aac\n"),
           "guidance only beside fed AAC units lowered: %s", mode_text());
     stream_session_end(1, 1, "wireless");
+    unsetenv("WAA_SETUP_HOLD_MS");
     printf("ok G1: the Setup lines are followed from the offer; no false lowering in seven shapes\n");
+}
+static void setup_late(void)
+{
+    /* (8) Fable: lines flushed between the early and the minute sample (023c1cab shape) */
+    setup_session("");
+    oem_append(OTHER_LINE("00:01:08.000"));
+    tick();
+    stream_early_sample("wireless");
+    oem_append(SETUP_LINE("00:01:50.000", "MEDIA") SETUP_LINE("00:01:50.000", "GUIDANCE"));
+    tick();
+    stream_minute_row("wireless");
+    CHECK(has_row_count("stream_setup media=1 guidance=1 cov=ok session=wireless\n", 1), "late lines: %s", mode_text());
+    stream_session_end(1, 1, "wireless");
+    /* (9) the 1fd3515b shape: read at a tick, the segment sealed 7 s later, the next ticks go on */
+    setup_session("");
+    oem_append(SETUP_LINE("00:01:08.233", "MEDIA") SETUP_LINE("00:01:08.233", "GUIDANCE"));
+    tick();
+    oem_rotate(1, OTHER_LINE("00:01:15.600"));
+    tick();
+    stream_early_sample("wireless");
+    CHECK(has_row_count("stream_setup media=1 guidance=1 cov=ok session=wireless\n", 2), "read then sealed");
+    stream_session_end(1, 1, "wireless");
+    /* (10) guidance alone, read moments before the minute: no decision before 5 s; media in a later batch
+     * still counts */
+    setup_session("");
+    oem_append(SETUP_LINE("00:01:58.000", "GUIDANCE"));
+    tick();
+    stream_minute_row("wireless");
+    CHECK(has_row_count("stream_setup ", 2) && !strcmp(mode_text(), "aac\n"), "decided 0 s after the guidance");
+    oem_append(SETUP_LINE("00:01:59.000", "MEDIA"));
+    tick();
+    stream_minute_row("wireless");
+    CHECK(has_row_count("stream_setup media=1 guidance=1 cov=ok session=wireless\n", 3) && !strcmp(mode_text(), "aac\n"),
+          "media in a later batch: %s", mode_text());
+    stream_session_end(1, 1, "wireless");
+    printf("ok G1: late lines, a segment sealed after the read, and the 5 s hold\n");
 }
 /* the shapes that lower, and the ones whose coverage is not proven */
 static void setup_lower(void)
 {
+    setenv("WAA_SETUP_HOLD_MS", "0", 1); /* the 5 s hold is setup_rows (10)'s business */
     /* (0) neither line in two samples: n/a why=absent, no change */
     setup_session("");
     oem_append(OTHER_LINE("00:01:08.000"));
@@ -2192,7 +2231,7 @@ static void setup_lower(void)
     stream_early_sample("wireless");
     stream_minute_row("wireless");
     stream_minute_row("wireless");
-    CHECK(has_row_count("stream_setup n/a why=absent\n", 1) && !strcmp(mode_text(), "aac\n"),
+    CHECK(has_row_count("stream_setup n/a why=absent session=wireless\n", 1) && !strcmp(mode_text(), "aac\n"),
           "neither: %s", mode_text());
     stream_session_end(1, 1, "wireless");
     /* (1) guidance only after a rotation (the guidance line itself split across the two files) */
@@ -2203,7 +2242,7 @@ static void setup_lower(void)
     tick();
     stream_early_sample("wireless");
     stream_minute_row("wireless");
-    CHECK(has_row_count("stream_setup media=none guidance=1 cov=ok\n", 1) && lowered() &&
+    CHECK(has_row_count("stream_setup media=none guidance=1 cov=ok session=wireless\n", 1) && lowered() &&
           has_row("stream_lowered why=no-media-setup"), "guidance only across a rotation: %s", mode_text());
     stream_session_end(1, 1, "wireless");
     CHECK(lowered() && has_row("next=stock why=no-media-setup"), "the end changed the mode: %s", mode_text());
@@ -2215,7 +2254,7 @@ static void setup_lower(void)
     oem_append(SETUP_LINE("00:01:08.233", "GUIDANCE"));
     tick();
     stream_minute_row("wireless");
-    CHECK(has_row_count("stream_setup n/a why=lost\n", 1) && !strcmp(mode_text(), "aac\n"),
+    CHECK(has_row_count("stream_setup n/a why=lost session=wireless\n", 1) && !strcmp(mode_text(), "aac\n"),
           "a truncated log lowered: %s", mode_text());
     stream_session_end(1, 1, "wireless");
     /* (3) two rotations between ticks (count.bin + 2): a whole file was never read */
@@ -2224,7 +2263,7 @@ static void setup_lower(void)
     oem_rotate(2, SETUP_LINE("00:01:08.233", "GUIDANCE"));
     tick();
     stream_minute_row("wireless");
-    CHECK(has_row_count("stream_setup n/a why=lost\n", 2) && !strcmp(mode_text(), "aac\n"),
+    CHECK(has_row_count("stream_setup n/a why=lost session=wireless\n", 2) && !strcmp(mode_text(), "aac\n"),
           "a skipped file lowered: %s", mode_text());
     stream_session_end(1, 1, "wireless");
     /* (4) the daemon joined a running session (its start, or a wired session already active) */
@@ -2233,7 +2272,7 @@ static void setup_lower(void)
     oem_append(SETUP_LINE("00:01:08.233", "GUIDANCE"));
     tick();
     stream_minute_row("wireless");
-    CHECK(has_row_count("stream_setup n/a why=lost\n", 3) && !strcmp(mode_text(), "aac\n"),
+    CHECK(has_row_count("stream_setup n/a why=lost session=wireless\n", 3) && !strcmp(mode_text(), "aac\n"),
           "a session joined mid-way lowered: %s", mode_text());
     stream_session_end(1, 1, "wireless");
     /* (5) a confirmed lowering whose mode write fails is retried at the next sample */
@@ -2255,8 +2294,64 @@ static void setup_lower(void)
           mode_text());
     unsetenv("WAA_WRITE_BACKOFF_MS");
     stream_session_end(1, 1, "wireless");
+    /* (6) Fable N1-C: a wired session (another phone on the cable) writes the row and never lowers */
+    setup_session("");
+    oem_append(SETUP_LINE("00:01:08.233", "GUIDANCE"));
+    tick();
+    stream_minute_row("wired");
+    CHECK(has_row_count("stream_setup media=none guidance=1 cov=ok session=wired\n", 1) && !strcmp(mode_text(), "aac\n"),
+          "a wired session lowered: %s", mode_text());
+    stream_session_end(1, 1, "wired");
     printf("ok G1: guidance only lowers across a rotation; truncation, a skipped file, a joined session do not; a "
            "failed write is retried\n");
+}
+
+/* G1(g) (Fable): a phone that sets media up lazily. A no-media-setup lowering of THIS boot is revoked
+ * when a wireless session of this boot then shows media arrival at the 1 s poll. */
+static void setup_revoke(void)
+{
+    setenv("WAA_SETUP_HOLD_MS", "0", 1);
+    stream_set_boot("boot-1");
+    setup_session("");
+    oem_append(SETUP_LINE("00:01:08.233", "GUIDANCE"));
+    tick();
+    stream_minute_row("wireless");
+    CHECK(lowered(), "not lowered: %s", mode_text());
+    /* the same session: media arrives later */
+    put(aac_state(), "aacfix=1 gen=4242 sess=1 advert=aac path=own own_rx=3 own_units=0 verdict=-\n");
+    int syncs = g_log_syncs;
+    tick();
+    CHECK(!strcmp(mode_text(), "aac\n") && has_row_count("stream_setup_revoked session=wireless", 1) &&
+          g_log_syncs > syncs, "not revoked in the session: %s", mode_text());
+    stream_session_end(1, 1, "wireless");
+    CHECK(has_row("next=aac why=-"), "the end row still says lowered");
+    /* a later session of the same boot: lowered, ended; the next session (mode stock) shows PCM arrival */
+    setup_session("");
+    oem_append(SETUP_LINE("00:01:08.233", "GUIDANCE"));
+    tick();
+    stream_minute_row("wireless");
+    CHECK(lowered(), "not lowered again: %s", mode_text());
+    stream_session_end(1, 1, "wireless");
+    put(aac_state(), "aacfix=1 gen=4242 sess=2 advert=aac path=none pcm_bytes=0 verdict=-\n");
+    CHECK(stream_offer_start(), "the poll is not armed for a revocable lowering");
+    put(aac_state(), "aacfix=1 gen=4242 sess=2 advert=aac path=pcm pcm_bytes=81920 rescued=10 verdict=-\n");
+    tick();
+    CHECK(!strcmp(mode_text(), "aac\n") && has_row_count("stream_setup_revoked session=wireless", 2),
+          "not revoked in a later session: %s", mode_text());
+    stream_session_end(1, 1, "wireless");
+    /* another boot: the lowering stays */
+    setup_session("");
+    oem_append(SETUP_LINE("00:01:08.233", "GUIDANCE"));
+    tick();
+    stream_minute_row("wireless");
+    stream_session_end(1, 1, "wireless");
+    stream_set_boot("boot-2");
+    put(aac_state(), "aacfix=1 gen=4242 sess=3 advert=aac path=none pcm_bytes=0 verdict=-\n");
+    stream_offer_start();
+    put(aac_state(), "aacfix=1 gen=4242 sess=3 advert=aac path=pcm pcm_bytes=81920 rescued=10 verdict=-\n");
+    tick();
+    CHECK(lowered() && has_row_count("stream_setup_revoked", 2), "revoked on another boot: %s", mode_text());
+    printf("ok G1: a no-media-setup lowering is revoked by media arrival in the same boot\n");
 }
 
 /* C5 (adv17 codex F7): (a) a healthy clear whose unlink fails is not announced as a clear; (b) after
@@ -2675,6 +2770,10 @@ int main(int argc, char **argv)
         stop_refused();
     else if (argc > 1 && !strcmp(argv[1], "setup"))
         setup_rows();
+    else if (argc > 1 && !strcmp(argv[1], "setuplate"))
+        setup_late();
+    else if (argc > 1 && !strcmp(argv[1], "setuprevoke"))
+        setup_revoke();
     else if (argc > 1 && !strcmp(argv[1], "setuplower"))
         setup_lower();
     else if (argc > 1 && !strcmp(argv[1], "clearpoll"))

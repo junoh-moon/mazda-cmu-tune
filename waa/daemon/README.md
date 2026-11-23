@@ -402,7 +402,8 @@ Other events:
   `stock why=selftest-timeout` (a cut between the marker and mode writes) is completed from the marker
   without another self-test, and only when both derived AAC XMLs are present. `mode=stock why=aac-dead
   n=2` is the same row for a durable second strike completed at startup.
-- `stream_setup media=<codec|none> guidance=<codec|none> cov=<ok|lost>` or `stream_setup n/a why=<open|read|lost|absent>`
+- `stream_setup media=<codec|none> guidance=<codec|none> cov=<ok|lost> session=<wireless|wired>` or
+  `stream_setup n/a why=<open|read|lost|absent> session=<wireless|wired>`
   — a key row, once per session of an AAC-only advert (`advert=aac`) in an aac start: which audio streams the phone
   set up. The stock receiver logs `::ADSINK_CB::` `Setup callback for StreamType=AAP_AUDIO_STREAM_MEDIA.
   CodecType=<n>` and the same for `GUIDANCE` at session start, long before any music (seconds after
@@ -418,14 +419,24 @@ Other events:
   file truncated in place, `count.bin` not exactly one step on at a rotation (a file never read), an open
   or read error, the tick unable to reach the end by the deciding sample, or no offer of this session
   seen (the daemon started mid-session). Nothing is paired by time: within the followed range of THIS
-  session, was a media Setup seen, was a guidance Setup seen, with which codec. The row is written at the
-  early sample when guidance was seen (and media too, or the guidance line is at least 5 s old), else at
-  the first minute sample; then the follower stops. `n/a why=absent`: neither line in that range.
-  The rule: coverage `ok`, guidance seen, media not, NOTHING of media at the preload in this session
+  session, was a media Setup seen (before or after the guidance line), was a guidance Setup seen, with
+  which codec. The receiver's stdout reaches the log in flushed batches (in the owner's four archived
+  sessions 0.5, 4.7, 11.4 and 51.5 s after `projection_activated`), so "guidance without media" is never
+  decided sooner than 5 s after the guidance line was read. The row is written at the early sample when
+  guidance was seen (with media, or 5 s old), else at the first minute sample (a guidance line younger
+  than 5 s waits for the next minute); then the follower stops. `n/a why=absent`: neither line by the
+  first minute.
+  The rule: a WIRELESS session (a wired one may be another phone: it writes the row, never lowers),
+  coverage `ok`, guidance seen, media not, NOTHING of media at the preload in this session
   (`own_rx`, `pcm_bytes`, AAC or PCM Starts, units, pushes all zero: any media arrival vetoes), advert and
   mode file `aac` → `stock why=no-media-setup` (one `stream_lowered why=no-media-setup` row), from the next
   start and sticky until INSTALL like `phone-pcm`; "no music played" cannot produce it. A failed mode write
-  keeps the confirmed lowering pending and is retried at the following samples until it succeeds. Media set
+  keeps the confirmed lowering pending and is retried at the following samples until it succeeds.
+  Revocation: a phone may set media up lazily. When a wireless session of the SAME boot later shows media
+  arriving (own_rx, PCM bytes, a media player Start, read by the 1 s poll, which stays armed for this),
+  the mode goes back to `aac` with one synced key row `stream_setup_revoked session=wireless`. The memory
+  of "lowered by no-media-setup in this boot" is the daemon's only: after a daemon restart within the boot,
+  or on a later boot, the lowering stays until INSTALL. Media set
   up with any codec, `cov=lost` or `n/a` changes nothing. If the receiver's INFO logging were off, or the
   line's format differed, both samples read `n/a why=absent` and the rule cannot rescue a guidance-only
   phone (its music stays silent until TURN OFF). Cost: one small read a second while following (the stock

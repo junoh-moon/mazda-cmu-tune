@@ -604,7 +604,7 @@ class Storage(unittest.TestCase):
     ORDINARY = {"admission_wait", "ap_child_reap_pending", "ap_supervisor_still_live", "bca", "bca_bad_signal",
                 "bca_idle", "bca_query", "bca_ready", "bca_refused", "bca_signal_seen", "lapse", "listen_address",
                 "listen_ready", "listen_reconcile", "listen_reply", "listen_sent", "recovery_wait",
-                "rfcomm_second", "stream_pcm_vote", "stream-aac3", "stream_stop", "video_worst"}
+                "rfcomm_second", "stream_pcm_vote", "stream_stop", "video_worst"}
     BULK = {"cpu", "irq", "memory", "task", "tcp", "wlan"}
     RECEIPT = {"oem_keep", "oem_keep_dir", "oem_keep_floor", "oem_keep_pruned", "oem_keep_stopped"}
     # note("%s", row) sites: the kinds their rows start with (checked against the sources' literals below)
@@ -647,8 +647,10 @@ class Storage(unittest.TestCase):
         self.assertEqual(found["_detail"], self.BULK)
         self.assertEqual(found["_receipt"], self.RECEIPT)
         # no_dial_archives: the touch screen's answer for a phone that never dialled (car/touch.sh, adv14c codex C3)
+        # stream-aac3 (F6, adv17): its early and end forms are the only copy of rx/act_max/pi, as stream-aac
+        # and stream-aac2 are of theirs
         for kind in ("stream_lowered", "memory_end", "shim_end_fallback", "clock", "vwin", "video_gap", "finish",
-                     "no_dial_archives"):
+                     "no_dial_archives", "stream-aac3"):
             self.assertEqual(cls[kind], "key", kind)
 
     def test_session_end_and_exit_leave_the_outcome_and_the_loss_counts(self):

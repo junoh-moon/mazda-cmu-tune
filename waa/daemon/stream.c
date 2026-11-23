@@ -399,11 +399,12 @@ static long long write_backoff_ms(void)
 }
 static long long g_strike_fail_at;
 static unsigned g_strike_backoff;
+/* -1 a failed attempt, -2 no attempt (inside the backoff: F4, the caller writes no row for it) */
 static int strike_write_backed(int n, const char *boot, int pcm, const char *why)
 {
     long long now = wpp_now_ms();
     if (g_strike_fail_at && now - g_strike_fail_at < g_strike_backoff)
-        return -1;
+        return -2;
     if (!strike_write(n, boot, pcm, why)) {
         g_strike_fail_at = 0;
         g_strike_backoff = 0;
@@ -593,7 +594,7 @@ static int record_verdict(const char *why, long long at, const char *session, co
         if (n > 2) n = 2;
     } else if (n < 1)
         n = 1;
-    int ok = !strike_write_backed(n, g_boot, pcm, why);
+    int rc = strike_write_backed(n, g_boot, pcm, why), ok = !rc;
     /* H5: one row says whether the strike AND (at n=2) the mode write committed. */
     const char *commit = ok ? "ok" : "fail";
     if (n >= 2) {
@@ -606,9 +607,9 @@ static int record_verdict(const char *why, long long at, const char *session, co
     }
     if (ok)
         strike_flag_set();
-    if (!ok)
+    if (rc == -1) /* a real attempt failed (F4: none inside the backoff, so no row each second) */
         note("stream_verdict why=%s strike=%d at=%lld session=%s write=failed", why, n, at, session);
-    else
+    else if (ok)
         /* c242069/H5: own_nz = non-zero PCM accepted since the rescue player's activation,
          * own_nz0 = non-zero PCM decoded in this Start, dev_nz = device frames in the window,
          * act_ms = the activation delay. All Start-scoped absolutes. */
@@ -923,9 +924,10 @@ void stream_session_check(const char *session)
          * the next minute of the same session writes nothing. */
         int vote = in.pcm_run > 2 ? 2 : in.pcm_run; /* F1: the record holds 0..2, as at the end */
         if (in.wireless && vote > pcm) {
-            if (strike_write_backed(n, boot, vote, why)) {
+            int rc = strike_write_backed(n, boot, vote, why);
+            if (rc == -1) {
                 note("stream_pcm_vote write=failed n=%d pcm=%d", n, vote);
-            } else {
+            } else if (!rc) {
                 snprintf(g_pcm_voted_key, sizeof g_pcm_voted_key, "%s/%lld", in.gen, in.sess);
             }
         }

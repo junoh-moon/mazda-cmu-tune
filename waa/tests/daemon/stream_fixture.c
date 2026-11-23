@@ -1123,6 +1123,35 @@ static void strike_write_retry(void)
     printf("ok a failed strike write keeps the flag free and is retried after a backoff\n");
 }
 
+/* F4 (adv17 W): while a failed strike write is backed off, the 1 s poll makes no attempt and must not
+ * write a `stream_verdict ... write=failed` row each second (a full or read-only flash). */
+static void strike_fail_rows(void)
+{
+    char aac[512], shim[512], inst[512];
+    const char *mode = getenv("WAA_STREAM_MODE");
+    snprintf(aac, sizeof aac, "%s/state", getenv("WAA_AAC_DIR"));
+    snprintf(shim, sizeof shim, "%s/state", getenv("WAA_DIR"));
+    snprintf(inst, sizeof inst, "%s", mode);
+    char *slash = strrchr(inst, '/');
+    if (slash) *slash = 0;
+    put(shim, "gen=x seq=1 ready=1 xml=derived stream=aac xml_why=ok\n");
+    unlink(strike_path()); unlink(flag_path());
+    stream_set_boot("boot-1");
+    put(mode, "aac\n");
+    put(aac, "aacfix=1 gen=4242 sess=1 advert=aac path=none verdict=-\n");
+    stream_offer_start();
+    put(aac, VERDICT_LINE "\n");
+    setenv("WAA_WRITE_BACKOFF_MS", "60000", 1);
+    if (chmod(inst, 0500)) { printf("FAIL strike_fail_rows: chmod\n"); fails++; return; }
+    for (int i = 0; i < 20; i++)
+        stream_verdict_check("wireless");
+    chmod(inst, 0700);
+    unsetenv("WAA_WRITE_BACKOFF_MS");
+    CHECK(has_row_count("write=failed", 2) && has_row_count("stream_strike write=failed", 1),
+          "20 polls inside the backoff wrote more than one attempt's rows");
+    printf("ok F4: a backed-off strike write writes no row per poll\n");
+}
+
 /* B07: a partly recognisable but malformed strike line must read as ZERO strikes. Each case starts
  * with a current-boot verdict: if the file were kept, the stored other-boot n=1 would become strike 2
  * and write stock for good. A valid record is the control. */
@@ -2062,6 +2091,8 @@ int main(int argc, char **argv)
         h6();
     else if (argc > 1 && !strcmp(argv[1], "h7"))
         h7();
+    else if (argc > 1 && !strcmp(argv[1], "strikefailrows"))
+        strike_fail_rows();
     else if (argc > 1 && !strcmp(argv[1], "prevend"))
         prev_end();
     else if (argc > 1 && !strcmp(argv[1], "pcmcut"))

@@ -952,7 +952,7 @@ def exercise(r, args, product, scenario):
                       f"{row[0].split(' ', 1)[1]}", flush=True)
             if r.variant == "E2-aac-noout":
                 # The same failing build on a second boot: a fresh strike file makes this verdict strike 2.
-                (r.rig.dp / "mx5-aa-dr/waa/aac-strike").write_text("n=1 boot=boot-0 pcm=0\n")
+                (r.rig.dp / "mx5-aa-dr/waa/aac-strike").write_text("n=1 boot=boot-0 pcm=0 why=own-noout\n")
                 (r.rig.tmp / "waa-aac/strike-recorded").unlink(missing_ok=True)
                 (r.rig.tmp / "waa-aac/state").write_text(
                     V3_NOOUT.replace("sess=1", "sess=2").replace("verdict_ms=12345", "verdict_ms=12346"))

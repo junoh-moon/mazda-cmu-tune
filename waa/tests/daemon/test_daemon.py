@@ -619,7 +619,7 @@ class Trial(unittest.TestCase):
         self.assertNotIn("shim_ended", self.log()[mark:], "the verdict ended the session")
         # another boot, same producer: the second strike lowers the mode
         strike = Path(self.env["WAA_AAC_STRIKE"])
-        strike.write_text("n=1 boot=boot-0 pcm=0\n")
+        strike.write_text("n=1 boot=boot-0 pcm=0 why=own-noout\n")
         (Path(self.env["WAA_AAC_DIR"]) / "strike-recorded").unlink(missing_ok=True)
         state.write_text("gen=4242 sess=2 advert=aac path=none own_pcm=0 verdict=aac-dead "
                          "verdict_why=own-noout win_units=235 win_out=0 verdict_ms=4321\n")

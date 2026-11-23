@@ -1373,7 +1373,7 @@ class Storage(unittest.TestCase):
         task = re.search(r"static void task_row\([^)]*\)\s*\{(.*?)\n\}", resources, re.S)
         self.assertIsNotNone(task, "task_row not found")
         self.assertIn('" top=', task.group(1))
-        self.assertIn("!d[j].watched", task.group(1), "top= must name unwatched tasks only")
+        self.assertIn("if (d[j].watched)\n                continue;", task.group(1), "top= must name unwatched tasks only")
 
     def test_video_worst_context_keeps_the_cpu_idle(self):
         """C6 (adv17 codex F8): the video_worst row's context is cut to 80 bytes; the CPU idle of that
@@ -1703,6 +1703,15 @@ class Storage(unittest.TestCase):
         self.assertEqual(r.returncode, 0)
         log = (self.root / "daemon.log").read_bytes()
         return log, log[log.rfind(b"\n", 0, log.index(b" first_session_row\n")) + 1:].splitlines(keepends=True)
+
+    def test_top_ranks_every_unwatched_process(self):
+        """C6 (adv17 codex F8): top= names the busiest tasks we do not watch, ranked over every process of
+        the minute's /proc walk, not only over the radio/softirq threads the task row keeps (the car's bds
+        at 7 ticks a minute outranks ksoftirqd/1 at 3)."""
+        log, rows = self.car_session(3)
+        tasks = [r.decode() for r in rows if b" task transport=wireless " in r]
+        self.assertTrue(tasks, rows)
+        self.assertTrue(all(" top=irq/378-wl12xx:306,ksoftirqd/0:17,bds:7" in t for t in tasks), tasks)
 
     def test_car_session_fits_the_writer_budget(self):
         """The car's v1.6.3 session wrote 3.0-4.7 KB a wall minute before this build's rows; the writer

@@ -44,6 +44,13 @@ struct irq {
 struct snapshot {
     struct cpu cpu[5];
     struct task task[32];
+    /* C6: every other process of the same walk (pid, start, CPU ticks), only for ranking top= */
+    struct {
+        long pid;
+        ticks born, cpu;
+        char comm[16];
+    } other[256];
+    unsigned others;
     struct irq irq[16];
     struct {
         long pid, rss;
@@ -382,8 +389,22 @@ static void task_sample(struct snapshot *snap)
         }
         int watched = pid == getpid() || !strcmp(comm, "jciAAPA") || !strcmp(comm, "aap_service") ||
                       !strcmp(comm, "hostapd") || !strcmp(comm, "udhcpd") || !strcmp(comm, "waa-guard");
-        if (!watched && !strstr(comm, "wl12") && !strstr(comm, "sdio") && strncmp(comm, "ksoftirqd/", 10))
+        if (!watched && !strstr(comm, "wl12") && !strstr(comm, "sdio") && strncmp(comm, "ksoftirqd/", 10)) {
+            ticks f[3] = {0}; /* utime, stime, starttime (fields 14, 15, 22) */
+            char *save = NULL, *token = strtok_r(end + 1, " ", &save);
+            int field = 3;
+            for (; token && field <= 22; field++, token = strtok_r(NULL, " ", &save))
+                if (field == 14 || field == 15 || field == 22)
+                    f[field == 14 ? 0 : field == 15 ? 1 : 2] = strtoull(token, NULL, 10);
+            if (field > 22 && snap->others < sizeof snap->other / sizeof snap->other[0]) {
+                __typeof__(snap->other[0]) *o = &snap->other[snap->others++];
+                o->pid = pid;
+                o->born = f[2];
+                o->cpu = f[0] + f[1];
+                snprintf(o->comm, sizeof o->comm, "%.15s", comm);
+            }
             continue;
+        }
         struct task *t = &snap->task[snap->tasks];
         t->watched = watched;
         t->pid = pid;
@@ -1355,15 +1376,41 @@ static void task_row(const char *transport, const struct snapshot *now, const st
     if (i < busy)
         snprintf(row + at, sizeof row - at, ",+%u", busy - i);
     /* H9: the three busiest tasks we do NOT watch (the decode thread can be
-     * anonymous): from the same minute /proc walk, no extra scan. */
-    unsigned shown = 0;
-    if (at < (int)sizeof row - 80)
-        for (unsigned j = 0; j < busy && shown < 3; j++)
-            if (!d[j].watched) {
-                at += snprintf(row + at, sizeof row - at, "%s%s:%llu", shown ? "," : " top=", d[j].comm,
-                               d[j].user + d[j].system);
-                shown++;
+     * anonymous): from the same minute /proc walk, no extra scan. C6: ranked over
+     * every process of the walk, not only the threads this row keeps. */
+    struct {
+        const char *comm;
+        ticks cpu;
+    } top[3] = {{0, 0}, {0, 0}, {0, 0}};
+    for (unsigned j = 0; j < busy + now->others; j++) {
+        const char *comm = NULL;
+        ticks cpu = 0;
+        if (j < busy) {
+            if (d[j].watched)
+                continue;
+            comm = d[j].comm, cpu = d[j].user + d[j].system;
+        } else {
+            const __typeof__(now->other[0]) *o = &now->other[j - busy];
+            for (unsigned k = 0; k < start->others; k++)
+                if (start->other[k].pid == o->pid && start->other[k].born == o->born) {
+                    if (o->cpu > start->other[k].cpu)
+                        comm = o->comm, cpu = o->cpu - start->other[k].cpu;
+                    break;
+                }
+        }
+        if (!comm)
+            continue;
+        for (unsigned k = 0; k < 3; k++)
+            if (!top[k].comm || cpu > top[k].cpu) {
+                for (unsigned m = 2; m > k; m--)
+                    top[m] = top[m - 1];
+                top[k].comm = comm, top[k].cpu = cpu;
+                break;
             }
+    }
+    if (at < (int)sizeof row - 80)
+        for (unsigned k = 0; k < 3 && top[k].comm; k++)
+            at += snprintf(row + at, sizeof row - at, "%s%s:%llu", k ? "," : " top=", top[k].comm, top[k].cpu);
     note_detail("%s%s", row, busy ? "" : "-");
 }
 

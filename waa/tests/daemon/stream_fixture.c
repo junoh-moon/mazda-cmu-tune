@@ -955,6 +955,39 @@ static void pass_marker_repair(void)
     printf("ok a cut pass-marker repair completes once, and only with the derived files present\n");
 }
 
+/* F11 at the MINUTE sample: the idle stock player's errors/unplayed/no-PLAYING and the minute check
+ * itself must never lower a path-bearing own session, with own_pcm=0 (three units, then a gap) or a
+ * cold decoder (no first PCM yet). Only a verdict/strike or phone-pcm may act on it. */
+static void idle_minute(void)
+{
+    char aac[512], shim[512];
+    const char *mode = getenv("WAA_STREAM_MODE");
+    snprintf(aac, sizeof aac, "%s/state", getenv("WAA_AAC_DIR"));
+    snprintf(shim, sizeof shim, "%s/state", getenv("WAA_DIR"));
+    put(shim, "gen=x seq=1 ready=1 xml=derived stream=aac xml_why=ok\n");
+    unlink(strike_path()); unlink(flag_path());
+    stream_set_boot("boot-1");
+    put(mode, "aac\n");
+    put(aac, "aacfix=1 gen=4242 sess=1 advert=aac path=none verdict=-\n");
+    stream_offer_start();
+    /* errors=9 is the idle stock AAC player after eight pauses; unplayed=1 and the 6 s gap would be
+     * aac-not-playing in a pathless state. own_pcm=0 keeps the deficit from being health either. */
+    put(aac, "aacfix=1 gen=4242 sess=1 advert=aac path=own starts=1 wrapped=3 errors=9 unplayed=1 "
+             "playing=0 start_ms=1000 unit_ms=94000 playing_ms=0 now_ms=100000 own_units=3 own_pcm=0 "
+             "first_write_ms=-1 verdict=- verdict_ms=0\n");
+    stream_session_check("wireless");
+    stream_minute_row("wireless");
+    CHECK(!strcmp(mode_text(), "aac\n") && !has_row("stream_lowered") && !has_row("aac-error"),
+          "idle stock errors lowered the mode at the minute sample: %s", mode_text());
+    /* a cold decoder at the minute sample: still path=own, no PCM, no verdict */
+    put(aac, "aacfix=1 gen=4242 sess=1 advert=aac path=own starts=1 own_units=3 own_pcm=0 errors=1 "
+             "unplayed=0 playing=0 verdict=- verdict_ms=0\n");
+    stream_session_check("wireless");
+    CHECK(!strcmp(mode_text(), "aac\n") && !has_row("stream_lowered"),
+          "a cold decoder lowered the mode at the minute sample: %s", mode_text());
+    printf("ok idle stock counters and a cold decoder never lower a path-bearing session at a minute\n");
+}
+
 /* B11 / Fable B3(1): on the car the daemon starts BEFORE aap_service, so /tmp/waa-aac does not exist
  * when the repair token is claimed. The daemon must create and validate the private 0700 directory
  * itself, then run the re-test, and must remove leftover *.new.<pid>.<n> write temps at startup. */
@@ -1752,6 +1785,8 @@ int main(int argc, char **argv)
         stale_row();
     else if (argc > 1 && !strcmp(argv[1], "widthmax"))
         state_width_max();
+    else if (argc > 1 && !strcmp(argv[1], "idleminute"))
+        idle_minute();
     else if (argc > 1 && !strcmp(argv[1], "selftest-race")) {
         /* A child that prints pass and exits a moment later: the old parent read the line, killed the
          * process group and called the resulting signal 9 a timeout. */

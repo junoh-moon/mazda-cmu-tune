@@ -346,6 +346,10 @@ int main(int argc, char **argv)
             car_video_state(minute, 0);
             car_proc(minute);
             resource_sample("wireless", SAMPLE_MINUTE);
+            /* Fable S4: the two stream-aac key rows at each minute sample, at their widest (369/288 bytes):
+             * an ignition-off drive has no finish row, so the minute rows are the only path evidence. */
+            car_row("stream-aac", 369);
+            car_row("stream-aac2", 288);
             /* The probe's row at the car's length with tonight's noise field. */
             note("radio sta=1 sig=-83 txr=72.2 ina=40 mcs=7 sgi=1 noise=-92 rtt=3.835/29.013/92.478 rx=3/3");
         }

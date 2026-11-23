@@ -31,7 +31,19 @@ struct stream_in {
      * switch, and the verdict with its CLOCK_MONOTONIC stamp ("-" / 0 when an older adapter omits them) */
     char advert[8], path[8], verdict[16];
     long long own_units, own_pcm, own_err, own_first_ms, own_wait, rescued, switched, verdict_ms;
+    /* SPEC2 (additive state keys): the producer's generation and session, its own accounting, the
+     * evidence window that decided a verdict/switch, and the scheduling/queue measurements. */
+    char gen[16], switch_why[24], verdict_why[24], own_sched[16], own_aff[24];
+    long long sess, resc_ok, resc_wait, own_drop, own_cpu_ms, first_write_ms, win_units, win_out, xrun, own_q_max;
+    int has_own_units; /* the state carried own_units= even when its value is zero */
+    int wireless;      /* 0: a wired session (never a connection miss, never a phone-pcm count) */
+    int verdict_fresh; /* gen = the live aap_service pid and sess >= the watched session */
+    int strike_n;      /* the strike count AFTER this verdict was recorded (0 when none) */
+    int pcm_run;       /* consecutive WIRELESS PCM sessions including this one */
 };
+/* The boot id and the live aap_service pid are read from the daemon's own record and /proc; fixtures may
+ * inject them with WAA_BOOT_ID and WAA_AAP_PID (as they inject paths with WAA_*_DIR/setting()). */
+void stream_set_boot(const char *boot);
 struct stream_out { const char *media, *why, *player; char next[8]; unsigned misses; long long aac_frames; };
 void stream_decide(const struct stream_in *in, struct stream_out *out);
 /* a session's offer starts (wireless or wired), and once at the daemon's start: the adapter's counts so far are
@@ -39,6 +51,8 @@ void stream_decide(const struct stream_in *in, struct stream_out *out);
 int stream_offer_start(void);
 void stream_session_end(int accepted, int connected, const char *session);
 void stream_session_check(const char *session);
+/* the same path evidence at each minute sample, for a drive that ends without a finish row */
+void stream_minute_row(const char *session);
 /* the 1 s poll while a session runs: read the adapter state once, write a verdict at once. No mode file read. */
 void stream_verdict_check(const char *session);
 /* at daemon start: row for the marker, and one child re-run when the marker is missing or of another build;

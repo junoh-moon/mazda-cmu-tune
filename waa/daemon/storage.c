@@ -223,7 +223,8 @@ int log_key_row(const char *message)
                                         "rfcomm", "hold_write_ms=", "first_frame_ms=", "offer_after_hold_ms=",
                                         "arm_pending", "wpp=", "credential_request", "credential_written",
                                         "tcp_accepted", "activation_fallback", "projection_activated",
-                                        "stream", "stream-repair", "stream-aac", "stream_verdict", "stream_selftest", "stream_selftest_result",
+                                        "stream", "stream-repair", "stream-aac", "stream-aac2", "stream_verdict", "stream_strike",
+                                        "stream_mode_write_failed", "stream_selftest", "stream_selftest_result", "stream_selftest_repair",
                                          "vwin", "video_session", "video_gap",
                                         "tcp_tune", "exit", "startup", "rfcomm_down", "offers_suspended",
                                         "offers_stopped", "memory_block", "ap", "ap_cmd", "ap_down",
@@ -363,12 +364,19 @@ int mode_read(const char *path, char mode[8], unsigned *misses)
 int mode_write(const char *path, const char *mode, unsigned misses, const char *why)
 {
     char tmp[256], text[96];
-    if (snprintf(tmp, sizeof tmp, "%s.new", path) >= (int)sizeof tmp)
-        return -1;
+    /* The coordinator and the self-test re-run child can both write a mode file (Codex A10): a shared
+     * .new name lets one unlink the other's staging file. Unique names with O_EXCL cannot cross. */
+    static unsigned seq;
     int n = !strcmp(mode, "stock") ? snprintf(text, sizeof text, "stock\nwhy=%s\n", why)
           : misses ? snprintf(text, sizeof text, "%s\nmisses=%u\n", mode, misses) : snprintf(text, sizeof text, "%s\n", mode);
-    unlink(tmp);
-    int fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+    int fd = -1;
+    for (unsigned i = 0; i < 8; i++) {
+        if (snprintf(tmp, sizeof tmp, "%s.new.%ld.%u", path, (long)getpid(), ++seq) >= (int)sizeof tmp)
+            return -1;
+        fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+        if (fd >= 0 || errno != EEXIST)
+            break;
+    }
     if (fd < 0)
         return -1;
     int ok = write(fd, text, (size_t)n) == n && !fsync(fd);

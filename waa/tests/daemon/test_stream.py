@@ -11,10 +11,16 @@ with tempfile.TemporaryDirectory(prefix="waa-stream-") as name:
     for d in ("state", "shim", "aac", "inst"):
         (root / d).mkdir(mode=0o700)
     env = dict(os.environ, WAA_STATE=str(root / "state"), WAA_DIR=str(root / "shim"),
-               WAA_AAC_DIR=str(root / "aac"), WAA_STREAM_MODE=str(root / "inst/stream-mode"))
+               WAA_AAC_DIR=str(root / "aac"), WAA_STREAM_MODE=str(root / "inst/stream-mode"),
+               WAA_AAC_STRIKE=str(root / "inst/aac-strike"), WAA_BOOT_ID="boot-1", WAA_AAP_PID="4242")
     ok = True
     # two processes: the daemon's row credit is one 6 KiB burst per process (storage.c admit_row)
-    for part in ([], ["repair"], ["session"], ["real"]):
+    for d in ("state", "shim", "aac", "inst", "payload"):
+        (root / d).mkdir(mode=0o700, exist_ok=True)
+    env.update(WAA_PAYLOAD_DIR=str(root / "payload"), WAA_SELFTEST=str(root / "inst/aac-selftest"),
+               WAA_SELFTEST_BOOT_MS="0")
+    for part in ([], ["repair"], ["session"], ["real"], ["strike"], ["minute"], ["pcm"], ["writefail"],
+                 ["selftest-race"]):
         for d in ("state", "shim", "aac", "inst"):
             for f in (root / d).iterdir():
                 f.unlink()

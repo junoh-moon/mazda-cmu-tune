@@ -249,7 +249,9 @@ process cannot undo a fresh INSTALL. The poll (once a second) and the session en
   (one format: `commit=fail` when the strike write failed; no row while a failed write is backed off).
   One `log_sync()` follows the row (timed into `logw`, `verdict_log_sync_failed errno=` if it fails): its
   numbers are on no other row and the 1 s poll writes it between minute syncs. `stream_lowered` and a
-  lowering `stream_setup` are written at the early or minute sample, which the sample's own sync follows.
+  lowering `stream_setup` are written at the early or minute sample, which the sample's own sync follows; a
+  lowering newly committed outside such a batch (the poll's retry after `commit=fail`, a lowering first
+  written at a session end) gets one `log_sync()` of its own after its rows.
   `own_nz` is the non-zero PCM handed over to the rescue player after its activation in this Start
   (accepted or refused by the stock push);
   `own_nz0` is the non-zero PCM decoded in this Start. Together they tell the two `not-routed` cases

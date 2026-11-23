@@ -876,7 +876,10 @@ void stream_verdict_check(const char *session)
     if (g_lowered || !g_poll_aac || g_flag_at_start || !access(flag_path(), F_OK)) {
         /* the strike is already recorded (or this is a restart): a cut may still have left the durable
          * n=2 with mode aac. Retry that one write with backoff, without another self-test or verdict. */
+        int was = g_lowered != 0;
         finish_lowering();
+        if (!was && g_lowered && log_sync()) /* G7: its row is outside any synced batch */
+            note("verdict_log_sync_failed errno=%d", errno);
         return;
     }
     if (word(buf, "verdict", why, sizeof why) || !strcmp(why, "-"))
@@ -1407,6 +1410,8 @@ void stream_session_end(int accepted, int connected, const char *session)
     /* the adapter keeps the longest gap per player: it is this session's only if it ended after the last row's */
     if (in.gap_at <= base_gap_at) in.gap_at = in.gap_max = 0;
     else base_gap_at = in.gap_at;
+    int was_lowered = g_lowered != 0;
+    setup_lower(session); /* G1: a confirmed no-media-setup lowering still pending */
     stream_decide(&in, &out);
     /* B10: the canonical aac-dead write already happened in record_verdict/finish_lowering. Do not
      * write the mode a second time with the specific verdict_why: that detail belongs in the verdict
@@ -1442,6 +1447,7 @@ void stream_session_end(int accepted, int connected, const char *session)
                 finish_lowering();
             if (g_lowered) {
                 verdict_lowered = 1;
+                was_lowered = 0; /* G7: lowered here, at the end */
                 g_lowered = 0;
             } else {
                 out.why = "-";
@@ -1452,6 +1458,8 @@ void stream_session_end(int accepted, int connected, const char *session)
     }
     int changed = !verdict_lowered && have && (strcmp(out.next, in.file_mode) || out.misses != in.misses);
     int wrote = changed && !mode_write_backed(out.next, out.misses, out.why);
+    /* G7: a lowering first committed at this end (its rows below are in no synced sample batch) */
+    int end_lowered = (wrote && !strcmp(out.next, "stock")) || (verdict_lowered && !was_lowered);
     char at[24] = "-", tail[40] = "";
     if (in.gap_at) snprintf(at, sizeof at, "%lld", in.gap_at);
     /* D10c: the shim's xml_why (why the stock attribute file was served) on a stock row. One tail field:
@@ -1487,6 +1495,8 @@ void stream_session_end(int accepted, int connected, const char *session)
     /* F3: the rows above compare against the previous session's base (verdict=prev) */
     memcpy(base, v, sizeof base);
     if (in.start_ms) base_start = in.start_ms;
+    if (end_lowered && log_sync())
+        note("end_log_sync_failed errno=%d", errno);
 }
 
 /* The daemon's re-run of the on-car self-test (SPEC.md "The design" 1): the installer normally wrote the

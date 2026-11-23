@@ -2060,6 +2060,52 @@ static void end_pcm_commit(void)
     printf("ok G6: the end lowers for phone-pcm only from the committed vote\n");
 }
 
+/* G7 (adv17b codex D6): a lowering newly committed outside an already synced batch gets one log sync: the
+ * poll's retry after commit=fail, and a lowering first written at a session end. */
+static void lowering_sync(void)
+{
+    char aac[512], shim[512], dir[512], strike[600], mdir[512];
+    const char *mode = getenv("WAA_STREAM_MODE");
+    snprintf(aac, sizeof aac, "%s/state", getenv("WAA_AAC_DIR"));
+    snprintf(shim, sizeof shim, "%s/state", getenv("WAA_DIR"));
+    snprintf(dir, sizeof dir, "%s/strike", getenv("WAA_STATE"));
+    mkdir(dir, 0700);
+    snprintf(strike, sizeof strike, "%s/aac-strike", dir);
+    setenv("WAA_AAC_STRIKE", strike, 1);
+    snprintf(mdir, sizeof mdir, "%s", mode);
+    *strrchr(mdir, '/') = 0;
+    put(shim, "gen=x seq=1 ready=1 xml=derived stream=aac xml_why=ok\n");
+    unlink(flag_path());
+    put_strike("n=1 boot=boot-0 pcm=0 why=own-noout\n");
+    stream_set_boot("boot-1");
+    put(mode, "aac\n");
+    put(aac, "aacfix=1 gen=4242 sess=1 advert=aac path=none verdict=-\n");
+    stream_offer_start();
+    put(aac, VERDICT_LINE "\n");
+    setenv("WAA_WRITE_BACKOFF_MS", "1", 1);
+    chmod(mdir, 0500);
+    stream_verdict_check("wireless");
+    chmod(mdir, 0700);
+    CHECK(has_row("commit=fail") && !strcmp(mode_text(), "aac\n"), "the fixture's mode write did not fail");
+    usleep(5000);
+    int before = g_log_syncs;
+    stream_verdict_check("wireless");
+    CHECK(!strcmp(mode_text(), "stock\nwhy=aac-dead\n") && g_log_syncs == before + 1,
+          "the retried lowering was not synced (%d syncs)", g_log_syncs - before);
+    stream_session_end(1, 1, "wireless");
+    /* a lowering first written at an end (two misses on two boots) */
+    put(mode, "aac\nmisses=1 boot=boot-0\n");
+    unlink(strike_path()); unlink(flag_path());
+    put(aac, "aacfix=1 gen=4242 sess=2 offer=aac advert=aac path=none own_units=0 verdict=-\n");
+    stream_offer_start();
+    before = g_log_syncs;
+    stream_session_end(1, 0, "wireless");
+    CHECK(!strcmp(mode_text(), "stock\nwhy=derived-no-connect\n") && g_log_syncs == before + 1,
+          "the end's lowering was not synced (%d syncs)", g_log_syncs - before);
+    unsetenv("WAA_WRITE_BACKOFF_MS");
+    printf("ok G7: one sync after a lowering committed outside a synced batch\n");
+}
+
 /* C10 (adv17 fable F4): the verdict row carries numbers found on no other row and the 1 s poll writes it
  * between minute syncs: one sync of daemon.log follows it, so a power cut before the minute keeps it. */
 static void verdict_sync(void)
@@ -2897,6 +2943,8 @@ int main(int argc, char **argv)
         dir_sync_fail();
     else if (argc > 1 && !strcmp(argv[1], "endpcm"))
         end_pcm_commit();
+    else if (argc > 1 && !strcmp(argv[1], "lowersync"))
+        lowering_sync();
     else if (argc > 1 && !strcmp(argv[1], "verdictsync"))
         verdict_sync();
     else if (argc > 1 && !strcmp(argv[1], "misspublished"))

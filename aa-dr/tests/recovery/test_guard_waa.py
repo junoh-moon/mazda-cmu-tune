@@ -38,7 +38,9 @@ WAA_TOKEN = '/data_persist/mx5-aa-dr/waa/libwaa-jciaapa.so'
 WAA_XML = '/data_persist/mx5-aa-dr/waa/BdsConfiguration.xml'
 PAYLOAD = [('libwaa-jciaapa.so', b'author-fixture shim, not an ELF'), ('waa-daemon', b'author-fixture daemon'),
            ('ap/ap.sh', b'#!/bin/sh\n# author fixture\n'), ('ap/lib.sh', b'# author fixture lib\n'),
-           ('libwaa-aacfix.so', b'author-fixture AAC adapter, not an ELF')]
+           ('libwaa-aacfix.so', b'author-fixture AAC adapter, not an ELF'),
+           ('aac-selftest.sh', b'#!/bin/sh\n# author fixture self-test\n'),
+           ('aac-selftest.aac', b'author fixture AAC clip\n')]
 EXEC = ('waa-daemon', 'ap/ap.sh')
 XML = b'<bdsConfig>author fixture waa</bdsConfig>\n'
 # The guard as it was before this unit (last change of guard.cpp); env override.

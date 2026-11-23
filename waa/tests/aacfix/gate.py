@@ -98,6 +98,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import time
 
 HERE = Path(__file__).resolve().parent
 AACFIX = HERE.parent.parent / "aacfix"
@@ -214,6 +215,48 @@ def sent(segs, config_first, n):
 
 def pause(ms):
     return struct.pack("<II", 0xFFFFFFFC, ms)
+
+
+def selftest(args, work, report, need):
+    """T: the payload's decoder self-test (waa/aacfix/aac-selftest.sh, SPEC.md "Interface") on the stock rootfs with
+    the stock BusyBox ash: the shipped clip passes; a corrupt clip, a decoder that hangs (a stub gst-launch that sleeps),
+    and a missing plugin fail with their reason, the hang within the script's own 15 s bound; the private directory
+    keeps nothing it created."""
+    t = work / "selftest"
+    t.mkdir()
+    shutil.copy(AACFIX / "aac-selftest.sh", t / "aac-selftest.sh")
+    shutil.copy(AACFIX / "aac-selftest.aac", t / "aac-selftest.aac")
+    (t / "bad.aac").write_bytes(bytes((i * 37 + 11) % 251 for i in range(50000)))
+    (t / "hang.sh").write_text("#!/bin/sh\nexec sleep 60\n")  # a decoder that never ends
+    (t / "hang.sh").chmod(0o755)
+    (t / "noplugins").mkdir()
+    cases = (("T1", "aac-selftest.aac", "", r"^pass ms=\d+ bytes=(\d+)$", 0),
+             ("T2", "bad.aac", "", r"^fail why=(error|eos|short) ms=\d+$", 1),
+             ("T3", "aac-selftest.aac", "GST_LAUNCH=/tmp/selftest/hang.sh", r"^fail why=timeout ms=(\d+)$", 1),
+             ("T4", "aac-selftest.aac", "GST_PLUGIN_DIR=/tmp/selftest/noplugins", r"^fail why=missing ms=\d+$", 1))
+    import re
+    for label, clip, seam, want, code in cases:
+        run_dir = t / "run"
+        (work / "st.sh").write_text(f"export PATH=/usr/bin:/bin:/usr/sbin:/sbin {seam}\n"
+                                    f"/bin/sh /tmp/selftest/aac-selftest.sh /tmp/selftest/{clip} /tmp/selftest/run\n"
+                                    "echo \"exit=$?\"\n")
+        t0 = time.monotonic()
+        r = subprocess.run([args.proot, "-r", str(args.stock), "-w", "/tmp", "-b", f"{work}:/tmp", "-b", "/dev",
+                            "-b", "/proc", "-q", args.qemu, "/bin/sh", "/tmp/st.sh"], env={"PATH": "/usr/bin:/bin"},
+                           capture_output=True, text=True, timeout=300, start_new_session=True)
+        wall = time.monotonic() - t0
+        (report / f"{label}_selftest.log").write_text(r.stdout + r.stderr)
+        lines = r.stdout.strip().splitlines()
+        rc = int(lines.pop()[5:]) if lines and lines[-1].startswith("exit=") else -1
+        m = re.match(want, lines[0]) if len(lines) == 1 else None
+        left = sorted(p.name for p in run_dir.iterdir()) if run_dir.exists() else []
+        ok = m is not None and rc == code and not left
+        if label == "T1":
+            ok = ok and int(m.group(1)) >= 518400
+        if label == "T3":
+            ok = ok and 14000 <= int(m.group(1)) <= 17000 and wall < 60
+        need(ok, f"{label} self-test {clip} {seam or '(stock tools)'}: exit {rc}, {lines}, "
+                 f"{wall:.1f} s under qemu, left in the directory: {left}")
 
 
 def host_slots(work, report):
@@ -497,6 +540,7 @@ def main():
         need(ok, "S the adapter's player slots on the host (standin.c, fixed player address):\n" + text.strip())
         ok, text = host_video(work, report)
         need(ok, "VH the video measurement on the host (vstandin.c, two threads):\n" + text.strip())
+        selftest(args, work, report, need)
         ok, text = host_patch(work, report)
         need(ok, "PH the patch sequence of chswap.c and vwin.c on the host (mprotect failing on request):\n"
              + text.strip())
@@ -743,7 +787,7 @@ def main():
         if fails:
             print(f"FAIL aacfix gate: {len(fails)} case(s)", flush=True)
             return 1
-        print("PASS aacfix gate: S VH PH O A B K B2 B3 B4 C D E E2 E3 F P M K2 M2 M3 M4 L M5 G H Q V", flush=True)
+        print("PASS aacfix gate: T S VH PH O O2 O3 O4 A B K B2 B3 B4 C D E E2 E3 F P M K2 M2 M3 M4 L M5 G H Q V", flush=True)
         return 0
 
 

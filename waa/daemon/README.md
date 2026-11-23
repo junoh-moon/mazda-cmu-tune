@@ -188,8 +188,8 @@ Build outputs are `waa/build/waa-daemon` and `waa/build/arm/waa-daemon`. Host co
 
 This is the compressed-media ladder (SPEC.md "The design"). Mode `aac` is an **AAC-only media advert**:
 the derived attribute file still lists PCM then AAC-LC, the preload patches the codec-list getter to
-`[AAC, 0]` before the first session, and guidance/voice/system stay PCM. The old "both sinks, AAC first"
-advert is gone (today's Android Auto prefers PCM over Wi-Fi when both are offered). The installer turns
+`[AAC, 0]` before the first session, and guidance/voice/system stay PCM. The earlier two-sink
+advert is not used (today's Android Auto prefers PCM over Wi-Fi when both are offered). The installer turns
 `aac` on only after the on-car decoder self-test passes; the marker
 `/data_persist/mx5-aa-dr/waa/aac-selftest` holds the one-line result with `build=<the daemon's digest prefix>`.
 A verdict, or PCM that had to be rescued from the AAC-only sink, lowers the mode to `stock` for the next
@@ -209,15 +209,18 @@ these as 0 and `gap_at=-`.
 The new state keys do not fit the writer's 383-byte row limit (the `stream` row reaches 360 at its widest),
 so a second key row follows it whenever the adapter reported them:
 
-`stream-aac advert=<aac|pcm|stock|-> path=<none|own|stock|pcm|-> own_units=<n> own_pcm=<n> own_first_ms=<ms|-1> rescued=<n> switch=<0|1> session=<wireless|wired>`
+`stream-aac advert=<aac|pcm|stock|-> path=<none|own|stock|pcm|-> own_units=<n> own_pcm=<n> own_first_ms=<ms|-1> rescued=<n> switch=<0|1> session=<wireless|wired> offer_why=<-|slot-unarmed|selftest|advert> own_wait=<n>`
 
 `advert` is what the codec-list patch made this process advertise (`pcm` after a verdict); `path` is the
 path carrying media now: `own` (the preload's own decoder into the everyday PCM player), `stock` (the
 stock AAC player after a switch), `pcm` (the rescue player for PCM sent into the AAC sink), `none`.
 `own_units`/`own_pcm`/`own_err`/`own_first_ms` are the own decoder's units, PCM bytes, errors and the
-latency from its first unit to its first PCM; `rescued` counts PCM buffers the rescue player played;
-`switch` says the own path gave up and the stock path took over in the same session. `session` is the
-transport, so a wired Android Auto session in a wireless-enabled start is judged and labelled the same way.
+latency from its first unit to its first PCM; `rescued` counts EVERY PCM buffer the rescue player played, own-path buffers included: it is not by itself
+a sign the phone sent PCM. `offer_why=selftest` says the preload opened the live file because the self-test
+marker was not `pass` (the marker rules own the mode; no fallback write here); `own_wait` is the adapter's
+stock-push wait count. `switch` says the own path gave up and the stock path took over in the same session.
+`session` is the transport, so a wired Android Auto session in a wireless-enabled start is judged and
+labelled the same way.
 
 When the adapter took part in an AAC offer a third row follows:
 
@@ -241,20 +244,25 @@ Events of the ladder:
 - `stream_lowered why=<reason> session=<wireless|wired>` — the minute sample found an older counter rule
   and wrote `stock` at once. A verdict mid-session uses `stream_verdict` instead.
 - The state keys are judged in `stream_decide`: a verdict from the adapter wins and writes
-  `stock why=<verdict>` (at the session's end if the poll did not already do it); `rescued>0` with no AAC
-  units writes `stock why=phone-pcm` after the session (the audio was heard, nothing was gained); a
-  healthy `path=own` (PCM produced) or `path=stock` (frames reached PLAYING after a switch) stays `aac`.
+  `stock why=<verdict>` (at the session's end if the poll did not already do it); `path=pcm` with `rescued>0` and no AAC
+  unit (`own_units=0`, no wrapped/ADTS frames) writes `stock why=phone-pcm` after the session (the audio was
+  heard, nothing was gained). A healthy `path=own` (`own_pcm>0`; its rescue-player buffers are included in
+  `rescued`) or `path=stock` (frames reached PLAYING after a switch) stays `aac`.
   Older counter rules (aac-error, aac-oversize, aac-bad-config, aac-no-config, aac-not-playing,
   aac-push-wait, aac-unknown-player) still apply to an adapter that reports no path. Two derived sessions
   accepted but never CONNECTED write `stock why=derived-no-connect` (a CONNECTED one clears the count);
-  `offer=stock` writes `why=slot-unarmed` without touching the file.
+  `offer=stock` writes `why=slot-unarmed` without touching the file. `offer_why=selftest` writes
+  `why=selftest` without touching the file: the marker rules already decided the mode, so no fallback is
+  written here.
 
 **Reading a session.** Start at `stream mode=` for what the shim chose (`xml=derived stream=aac` in the
 shim state) and what the next start will run (`next=`). Then read `stream-aac`: `advert=aac path=own
-own_pcm=<bytes> own_first_ms=<ms> switch=0` is the healthy compressed session; `path=stock switch=1` means
-the own decoder failed and the stock player took over without dropping the session; `path=pcm rescued=<n>`
-means the phone sent PCM into the AAC sink and was played by the rescue player — the mode should then be
-`stock why=phone-pcm`. A `stream_verdict` row names the reason and the time (the same clock as the row's
+own_pcm=<bytes> own_first_ms=<ms> switch=0` is the healthy compressed session: `rescued` also counts its
+PCM, and the `stream` row says `media=aac aac_frames=<own_units>` (that path never feeds the stock player).
+`path=stock switch=1` means the own decoder failed and the stock player took over without dropping the session;
+`path=pcm rescued=<n>` with no AAC unit means the phone sent PCM into the AAC sink and was played by the rescue
+player — the mode should then be `stock why=phone-pcm`. `offer_why=selftest` says the preload refused the offer
+because the marker was not `pass`; the self-test rows name the marker and its result. A `stream_verdict` row names the reason and the time (the same clock as the row's
 leading number); a verdict session's music may be silent for that one session, the next one is PCM. The
 daemon never creates `stream-mode` (absent = stock). Gate: `make -C waa test-stream test-storage`; the
 e2e cases `E2-aac`, `E2-aac-verdict` and `E2-aac-wired` drive the same rows through the stock receiver.

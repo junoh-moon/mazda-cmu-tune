@@ -108,8 +108,9 @@ reaches the one AAC player; nothing ends the session. `path=` names the path of 
   rescue player stopped, the AAC player back in the 0xa03 slot and activated, and from this unit on the units go
   ADTS-framed into the stock AAC player as before (its chain resamples to 44.1 kHz).
 - `pcm`: a media buffer longer than any AAC-LC unit (> 2048 bytes; a stereo AAC-LC unit is at most 1536) at the AAC
-  player is PCM sent into the AAC sink: played through the rescue player at once (`rescued`), the daemon settles on
-  stock after the session (`why=phone-pcm`).
+  player is PCM sent into the AAC sink: played through the rescue player at once (`rescued`). The daemon settles on
+  stock after the session (`why=phone-pcm`) only when NO AAC unit came (`own_units=0`, `wrapped=adts=0`): `rescued`
+  also counts the PCM the own decoder produced, so it is not by itself a sign that the phone sent PCM.
 Verdict (`verdict=`, `verdict_ms=` CLOCK_MONOTONIC): `aac-dead` when the stock path, from STOCK_PLAYING_MS (5 s) after
 its first unit, is not PLAYING, or its AAC player's bus has posted an error in this session, or the media device got
 less than half the frames its units stand for (the adapter counts the frames written to that ALSA device through
@@ -149,10 +150,17 @@ the stock play took), read by the daemon per session and at each minute sample o
 5 s of the first audio after the phone's latest AAC Start (`unit_ms`, wrapped or ADTS, cleared at each Start) or of
 an earlier one (`unplayed`), 500 refusals in a row by the stock push after PLAYING (`wait_run`: -2 is its only
 refusal; `push_fail`, any other answer, is counted on both framing paths but stays 0 on this firmware), or media only
-to unknown players sets `stream-mode` to `stock` for the next start (`why=aac-<what>`). Nothing sets `aac` again:
-the mode is dormant in this release, no installer path writes it (INSTALL writes `stock`, `aa-dr/packaging/common.sh` `WAA_STREAM_DEFAULT`; TURN OFF, TURN ON and a
-rebaseline keep the file). A later release enables it by writing `aac` as the first line of `stream-mode`, which
-`aa-dr/packaging/common.sh` `waa_stream_prepare` keeps at TURN ON and a rebaseline and derives the files from.
+to unknown players sets `stream-mode` to `stock` for the next start (`why=aac-<what>`) only for an adapter that
+reports no playback path. The ladder (SPEC.md "The design"; `waa/daemon/README.md` "Stream mode"): INSTALL runs
+this unit's decoder self-test and writes `aac` only when the marker says `pass`, otherwise `stock
+why=selftest-<reason>` (`aa-dr/packaging/common.sh` `waa_selftest_run`/`waa_selftest_default`); the daemon's start-time re-run and its
+1 s verdict poll write the same marker and mode rules. A derived session the adapter judged healthy keeps `aac`: `path=own` with `own_pcm>0`, or
+`path=stock` with wrapped/ADTS frames after the switch. `path=pcm` with rescued PCM and no AAC unit settles on
+`stock why=phone-pcm` at the session's end; a verdict (`aac-dead`, `aac-he`, `aac-unknown-player`) writes `stock`
+at once, in the running session. Nothing lifts `stock`: TURN ON and a rebaseline keep it until the next INSTALL.
+The daemon rows are `stream` (whose `media=`/`aac_frames=` tell the truth: `aac_frames=own_units` on the own path),
+`stream-aac advert= path= own_units= own_pcm= own_first_ms= rescued= switch= offer_why= own_wait= session=`,
+`stream-repair`, `stream_verdict why= at= session=` and `stream_selftest <marker line>` at start.
 The state is written on the audio thread that changed a count, under the adapter's mutex (a tmpfs write of about
 800 bytes, at most about once a second), with cancellation disabled for the write (Fable F5: a cancelled audio
 thread would otherwise leave the mutex locked and stop every later push; gate case S). It stays there: handing it

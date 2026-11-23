@@ -363,7 +363,7 @@ static void minute_row(int end)
  * (adv14b2 codex L1, L2); a gap that leaves the ten before its row is admitted is never written and gives
  * its context back (adv14c codex C1). */
 enum { CAPS = 2 * WORST };
-static struct { long long at; char ctx[152]; } cap[CAPS];
+static struct { long long at; char ctx[181]; } cap[CAPS]; /* C6: the whole 180-byte context */
 static unsigned ncap;
 static void gap_rows(int end)
 {

@@ -1219,6 +1219,9 @@ class Storage(unittest.TestCase):
         # cut between fields: the receive queue (last) goes first
         self.assertRegex(context, r"^ps=1 bt=1 st=-4 kbps=99999/99999/99999 tmo=15/15/15 rtx=\d+/\d+/\d+ "
                                   r"rto=120000/120000/120000 rtt=120000/120000/120000 una=9999/9999/9999")
+        # C6 (adv17 codex F8): the gap's kept copy holds the producer's whole 180-byte context: the last
+        # field is whole (three seconds), not cut at byte 151
+        self.assertRegex(context, r" \w+=[^ /]+/[^ /]+/[^ /]+$", "the context was cut inside a field")
         self.assertLess(len(rows[0]), 384)
         self.assertTrue(rows[0].endswith("\n"))
 

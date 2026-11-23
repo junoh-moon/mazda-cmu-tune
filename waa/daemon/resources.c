@@ -932,7 +932,7 @@ static int triple(char *out, size_t cap, const char *name, const struct second *
    (tcpi_retransmits: unrecovered RTO retransmissions of the head segment) and the retransmissions in
    each second (tcp_info's total_retrans step), led by the power-save and Bluetooth bits of the latest
    driver_state read (every 10 s) and that read's time relative to the gap (st, s). "" when the gap is
-   older than the ring or no session ring exists. At most 150 bytes. */
+   older than the ring or no session ring exists. At most 180 bytes. */
 const char *video_gap_context(long long at_ms)
 {
     static char out[190];

@@ -890,6 +890,44 @@ static void pcm_arrival(void)
     printf("ok PCM at the AAC-only sink is a PCM session even when the rescue player never started\n");
 }
 
+/* B04: a cut after the self-test wrote its PASS marker but before the mode was replaced leaves a
+ * current-build pass marker with stock why=selftest-timeout. The next start must finish it WITHOUT
+ * another self-test, and say "repaired" only when the derived files are there too. */
+static void pass_marker_repair(void)
+{
+    char inst[512], script[512], marker[256] = "", line[256];
+    const char *mode = getenv("WAA_STREAM_MODE");
+    snprintf(inst, sizeof inst, "%s", mode);
+    char *slash = strrchr(inst, '/');
+    if (slash) *slash = 0;
+    snprintf(script, sizeof script, "%s/aac-selftest.sh", getenv("WAA_PAYLOAD_DIR"));
+    put(script, "#!/bin/sh\necho 'fail why=error ms=1'\nexit 1\n"); /* must NOT run */
+    snprintf(line, sizeof line, "pass ms=1530 bytes=581632 build=%s\n", build_id());
+    put(getenv("WAA_SELFTEST"), line);
+    put(mode, "stock\nwhy=selftest-timeout\n");
+    char derived[512];
+    snprintf(derived, sizeof derived, "%s/aap-ucp.aac.xml", getenv("WAA_PAYLOAD_DIR"));
+    put(derived, "<?xml version=\"1.0\"?>\n<!-- waa-derived mode=aac src-sha256=ab body-sha256=cd -->\n<stream_media/>\n");
+    snprintf(derived, sizeof derived, "%s/aap-plain.aac.xml", getenv("WAA_PAYLOAD_DIR"));
+    put(derived, "<?xml version=\"1.0\"?>\n<!-- waa-derived mode=aac src-sha256=ab body-sha256=cd -->\n<stream_media/>\n");
+    stream_selftest_start();
+    stream_selftest_reap(1);
+    read_text(getenv("WAA_SELFTEST"), marker, sizeof marker);
+    CHECK(!strcmp(mode_text(), "aac\n") && !strncmp(marker, "pass ms=1530 bytes=581632", 25) &&
+          has_row_count("stream_selftest_repair mode=aac next=start", 1) && !has_row("stream_selftest_result"),
+          "the pass-marker repair re-tested or lied: %s / %s", mode_text(), marker);
+    /* without the derived files the shim would serve stock: no repair, no "repaired" row */
+    unlink(derived);
+    put(mode, "stock\nwhy=selftest-timeout\n");
+    put(getenv("WAA_SELFTEST"), line);
+    stream_selftest_start();
+    stream_selftest_reap(1);
+    CHECK(!strcmp(mode_text(), "stock\nwhy=selftest-timeout\n") &&
+          has_row_count("stream_selftest_repair mode=aac next=start", 1),
+          "a repair without derived files was announced: %s", mode_text());
+    printf("ok a cut pass-marker repair completes once, and only with the derived files present\n");
+}
+
 /* B11 / Fable B3(1): on the car the daemon starts BEFORE aap_service, so /tmp/waa-aac does not exist
  * when the repair token is claimed. The daemon must create and validate the private 0700 directory
  * itself, then run the re-test, and must remove leftover *.new.<pid>.<n> write temps at startup. */
@@ -1597,6 +1635,8 @@ int main(int argc, char **argv)
         strike_write_retry();
     else if (argc > 1 && !strcmp(argv[1], "privatedir"))
         private_dir();
+    else if (argc > 1 && !strcmp(argv[1], "passrepair"))
+        pass_marker_repair();
     else if (argc > 1 && !strcmp(argv[1], "selftest-race")) {
         /* A child that prints pass and exits a moment later: the old parent read the line, killed the
          * process group and called the resulting signal 9 a timeout. */

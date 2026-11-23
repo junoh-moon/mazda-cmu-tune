@@ -1042,6 +1042,25 @@ static void cleanup_write_temps(const char *dir)
     }
     closedir(d);
 }
+/* B04: a pass marker only proves repair when this build wrote it AND INSTALL's derived attribute
+ * files are still there — without them the shim would serve stock even after mode says aac. */
+static int derived_ready(void)
+{
+    const char *dir = payload_dir();
+    static const char *const names[] = {"aap-ucp.aac.xml", "aap-plain.aac.xml"};
+    char path[512], buf[256];
+    for (unsigned i = 0; i < sizeof names / sizeof *names; i++) {
+        struct stat st;
+        if (snprintf(path, sizeof path, "%s/%s", dir, names[i]) >= (int)sizeof path)
+            return 0;
+        if (lstat(path, &st) || !S_ISREG(st.st_mode) || st.st_uid != geteuid() || (st.st_mode & 022))
+            return 0;
+        int n = read_text(path, buf, sizeof buf);
+        if (n <= 0 || !strstr(buf, "waa-derived mode=aac"))
+            return 0;
+    }
+    return 1;
+}
 static void cleanup_own_temps(const char *path)
 {
     char dir[512];
@@ -1084,16 +1103,28 @@ void stream_selftest_start(void)
     }
     int aac = mode_aac();
     if (!aac) {
-        /* SPEC2 Additions: one repair re-run per boot when INSTALL settled on stock because the test
-         * timed out and this build's marker still says timeout. */
-        char retry[256], why[24] = "-";
+        char retry[256], why[24] = "-", ms[24] = "-", bytes[24] = "-";
         snprintf(retry, sizeof retry, "%s/selftest-retry", setting("WAA_AAC_DIR", "/tmp/waa-aac"));
         snprintf(path, sizeof path, "%s", mode_path());
-        if (read_text(path, mode, sizeof mode) <= 0 || strncmp(mode, "stock\n", 6) ||
+        int have_mode = read_text(path, mode, sizeof mode) > 0;
+        word(line, "build", want, sizeof want);
+        /* B04: a power cut between INSTALL's/child's PASS marker and the mode write leaves both files
+         * disagreeing. Finish the transition from that marker: no second self-test, and no "repaired"
+         * row unless the marker, the derived files and the saved mode all agree. */
+        if (have_mode && !strncmp(mode, "stock\n", 6) && !word(mode, "why", why, sizeof why) &&
+            !strcmp(why, "selftest-timeout") && !strncmp(line, "pass ms=", 8) &&
+            !word(line, "ms", ms, sizeof ms) && !word(line, "bytes", bytes, sizeof bytes) &&
+            !strcmp(want, build_id()) && derived_ready()) {
+            if (!mode_write_backed("aac", 0, "-"))
+                note("stream_selftest_repair mode=aac next=start");
+            return;
+        }
+        /* SPEC2 Additions: one repair re-run per boot when INSTALL settled on stock because the test
+         * timed out and this build's marker still says timeout. */
+        if (!have_mode || strncmp(mode, "stock\n", 6) ||
             word(mode, "why", why, sizeof why) || strcmp(why, "selftest-timeout") ||
             !access(retry, F_OK))
             return;
-        word(line, "build", want, sizeof want);
         if (strcmp(want, build_id()) || strncmp(line, "fail why=timeout", 16))
             return;
         int fd = open(retry, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);

@@ -1826,7 +1826,7 @@ static void h23(void)
     stream_offer_start();
     put(aac, "aacfix=1 pid=42 gen=4242 sess=1 advert=aac path=own own_units=142 own_pcm=573440 "
              "aac_bytes=20000 pcm_bytes=100000 audio_ms=1000 gap200=1 gap1000=0 gap_max=420 gap_at=123456 "
-             "start_ms=1000 starts=1 stops=0 rx=142 act_ms=7 act_max=7 pi=1 own_nz0=5 offer=aac armed=1 first=aac "
+             "start_ms=1000 starts=1 stops=0 act_ms=7 act_max=7 own_rx=142 pi=1 own_nz0=5 offer=aac armed=1 first=aac "
              "own_fail=- verdict=-\n");
     stream_early_sample("wireless");
     CHECK(has_row("stream-aac gen=4242 sess=1 advert=aac path=own own_units=142")

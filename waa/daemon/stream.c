@@ -652,7 +652,7 @@ static int gather(struct stream_in *in_, long long v[NKEYS], int accepted, int c
     /* H2/H3: preload keys P1/P2/P4 absent from an older adapter read 0 (or -1 for a latency). */
     in.act_ms = in.act_max = -1;
     field(g_state_line, "stops", &in.stops);
-    field(g_state_line, "rx", &in.rx);
+    field(g_state_line, "own_rx", &in.rx); /* preload P4 name */
     field(g_state_line, "act_ms", &in.act_ms);
     field(g_state_line, "act_max", &in.act_max);
     if (!field(g_state_line, "pi", &extra))

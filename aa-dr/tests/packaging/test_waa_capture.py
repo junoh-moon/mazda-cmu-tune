@@ -34,6 +34,18 @@ class WirelessEvidence(unittest.TestCase):
         secret = b'04b29257ce26cf170f4493ac5dd65912'
         (private / 'credentials').write_bytes(b'Mazda-AA-fixture\n' + secret + b'\n')
         (private / 'launch.log').write_text('receipt refused\n')
+        # H13: the five state files that decide what a session actually did
+        # must be exported at SAVE LOGS. None holds a credential (checked by
+        # waa_public_file below); their formats are fixed by the daemon.
+        state_rows = {
+            'stream-mode': 'aac\nwhy=-\n',
+            'video-window': '8\n',
+            'aac-selftest': 'pass ms=10 bytes=100 build=' + secret[:12].decode() + '\n',
+            'aac-strike': 'n=1 boot=boot-1 pcm=0 why=own-noout\n',
+            'payload.sha256': 'a' * 32 + '  waa-daemon\n',
+        }
+        for name, text in state_rows.items():
+            (private / name).write_text(text)
         for directory in (f.base / 'backups' / 'old', f.base / 'waa'):
             directory.mkdir()
             (directory / 'credentials').write_bytes(secret)
@@ -67,6 +79,8 @@ class WirelessEvidence(unittest.TestCase):
             self.assertGreater(len(rotated), 32768)
             self.assertEqual(tar.extractfile(f.member(tar, 'wireless/shim-log.1')).read(), rotated)
             self.assertEqual(tar.extractfile(f.member(tar, 'wireless/decision-last.txt')).read(), b'decision')
+            for name, text in state_rows.items():
+                self.assertEqual(tar.extractfile(f.member(tar, 'wireless/' + name)).read().decode(), text, name)
             self.assertEqual(tar.extractfile(f.member(tar, 'wireless/decision-startup.txt')).read(), startup)
 
     def test_child_log_export_masks_mac_and_ip(self):

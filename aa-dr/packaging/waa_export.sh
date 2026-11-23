@@ -1,5 +1,8 @@
 # Sourced after common.sh. Keep the private sibling out of recursive tar.
-waa_members='daemon.log daemon.log.1 state state.bad bt-fail disable-next-start volatile.snap volatile.snap.1 volatile.first volatile.first.1 daemon.died launch.log launch.log.1'
+# H13: the durable decision state is exported with the logs. None of these
+# files holds a credential (all are fixed words, counts or hashes); each is
+# screened by waa_public_file() like every other member.
+waa_members='daemon.log daemon.log.1 state state.bad bt-fail disable-next-start volatile.snap volatile.snap.1 volatile.first volatile.first.1 daemon.died launch.log launch.log.1 stream-mode video-window aac-selftest aac-strike payload.sha256'
 # Before the stop (adv2 E6): was the daemon running, and if not, its last
 # own row and any guard record of its death in this boot. Our rows carry no
 # credential; the daemon's row is still screened against the SSID and key.

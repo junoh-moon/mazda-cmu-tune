@@ -677,6 +677,29 @@ for k in two three waa; do
 done
 checkv 'a dialog answered after 2 s, then a slow log write: first boot confirmed' \
     'o=$(d01 2 two); echo "$o" | grep -q "^confirmed=yes$" && echo "$o" | grep -q "^menu 7$" && echo "$o" | grep -q "shown=100 answered=102 button=LEFT"' 'd01 2 two'
+# adv14c E4: a two-button dialog has no answer 2 (it is not a press: never a confirmation), and the
+# first-boot confirmation counts only once menu 7 removed the probation mark (a removal that did
+# not happen is tried again at the next press). The real dialog functions; the dialog answers from
+# $D1/codes (one per screen, each kept on screen 3 s); menu 7 fails to remove the mark once with
+# $D1/fail7.
+d04() {   # $1 = answer codes, $2 = fail7 or empty; prints the log rows, "confirmed=", the menu calls and the mark
+    echo "100.00 1.00" > "$D1/proc/uptime"; echo 1 > "$D1/base/probation"; rm -f "$D1/menu.calls" "$D1/log" "$D1/fail7"
+    printf '%s\n' $1 > "$D1/codes"; [ -z "${2:-}" ] || : > "$D1/fail7"
+    printf '#!/bin/sh\nread -r u x < "%s/proc/uptime"; u=${u%%%%.*}; echo "$((u + 3)).00 1.00" > "%s/proc/uptime"\nc=$(head -n 1 "%s/codes"); sed -i 1d "%s/codes"; exit "$c"\n' "$D1" "$D1" "$D1" "$D1" > "$D1/dlg"
+    chmod +x "$D1/dlg"
+    { printf 'ROOT=%s; BASE=%s/base; DIALOG=%s/dlg; TITLE=t; NO_DIALOG=0; ST_KEEP=no; confirmed=no; answer=0\n' "$D1" "$D1" "$D1"
+      echo 'log_line() { printf "%s\n" "$1" >> "$ROOT/log"; }; dismiss() { :; }'
+      echo 'run_menu() { echo "menu $*" >> "$ROOT/menu.calls"; [ "$1" = 7 ] || return 0; if [ -f "$ROOT/fail7" ]; then rm -f "$ROOT/fail7"; else rm -f "$BASE/probation"; fi; }'
+      for f in uptime_s no_screen ask_two ask_three screen_row screen_ok; do tfn "$f"; done
+      for c in $1; do echo 'ask_two "Body" LEFT RIGHT || :'; done
+      echo 'cat "$ROOT/log"; echo "confirmed=$confirmed"; cat "$ROOT/menu.calls" 2>/dev/null; [ -f "$BASE/probation" ] && echo mark=kept || echo mark=gone'
+    } > "$D1/t.sh"
+    $SHELL_BIN "$D1/t.sh" 2>&1
+}
+checkv 'a two-button dialog that returns 2: no press, not a first-boot confirmation' \
+    'o=$(d04 2); echo "$o" | grep -q "^confirmed=no$" && ! echo "$o" | grep -q "^menu 7" && echo "$o" | grep -q "^mark=kept$" && echo "$o" | grep -q "button=none("' 'd04 2'
+checkv 'menu 7 did not remove the probation mark: the next press tries again and confirms' \
+    'o=$(d04 "1 1" fail7); [ "$(echo "$o" | grep -c "^menu 7$")" = 2 ] && echo "$o" | grep -q "^confirmed=yes$" && echo "$o" | grep -q "^mark=gone$"' 'd04 "1 1" fail7'
 reset
 # read-only not restored and no restart follows: told at the end (helper wording, then real mount state)
 printf '#!/bin/sh\n[ "$2" != remount,ro ]\n' > "$F/fakemount"; chmod +x "$F/fakemount"

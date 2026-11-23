@@ -55,6 +55,7 @@ ask_two() {   # left returns 0 (safe), right returns 1
     ST_KEEP=no; ! no_screen "$1" || return 0
     dismiss; answer=0; shown=$(uptime_s)
     "$DIALOG" --confirm --title="$TITLE" --text="$1" --ok-label="$2" --cancel-label="$3" >/dev/null 2>&1 || answer=$?
+    case "$answer" in 0|1) ;; *) answer=9;; esac   # two buttons: any other code is no press (adv14c E4)
     answered=$(uptime_s)
     screen_row "$1" "$2" "$3"
     screen_ok
@@ -93,9 +94,14 @@ screen_ok() {
         0) [ $(( ${answered:-0} - ${shown:-0} )) -ge 2 ] || return 0;;
         *) return 0;;
     esac
-    confirmed=yes
-    [ -f "$BASE/probation" ] || return 0
+    [ -f "$BASE/probation" ] || { confirmed=yes; return 0; }
     run_menu 7 || :
+    # confirmed once menu 7 removed the mark; a mark it could have removed (1, 2) and did not is
+    # tried again at the next press (0 and 3+ it never removes: adv14c E4)
+    case "$(cat "$BASE/probation" 2>/dev/null)" in
+        1|2) log_line 'confirm: the probation mark is still there; tried again at the next press';;
+        *) confirmed=yes;;
+    esac
 }
 
 run_menu() {  # no argument: the menu's status page; else those menu choices, without status pages

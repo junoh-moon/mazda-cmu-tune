@@ -2242,6 +2242,44 @@ static void miss_boots(void)
     printf("ok G2: a miss counts once per boot; CONNECTED clears it at once\n");
 }
 
+/* H5 (adv17c codex C4, opus N7): the miss clear at a wireless CONNECTED that fails (or falls inside a write
+ * backoff) stays due and is retried at the following samples while the saved miss still matches. */
+static void miss_clear_retry(void)
+{
+    char aac[512], shim[512], dir[512];
+    const char *mode = getenv("WAA_STREAM_MODE");
+    snprintf(aac, sizeof aac, "%s/state", getenv("WAA_AAC_DIR"));
+    snprintf(shim, sizeof shim, "%s/state", getenv("WAA_DIR"));
+    snprintf(dir, sizeof dir, "%s", mode);
+    *strrchr(dir, '/') = 0;
+    put(shim, "gen=x seq=1 ready=1 xml=derived stream=aac xml_why=ok\n");
+    unlink(strike_path()); unlink(flag_path());
+    put(mode, "aac\nmisses=1 boot=boot-A\n");
+    setenv("WAA_WRITE_BACKOFF_MS", "1", 1);
+    /* boot B: CONNECTED, the clear's rename fails once; a healthy minute; a power cut */
+    stream_set_boot("boot-B");
+    put(aac, "aacfix=1 gen=4242 sess=1 offer=aac advert=aac path=none own_units=0 verdict=-\n");
+    stream_offer_start();
+    chmod(dir, 0500);
+    stream_connected();
+    chmod(dir, 0700);
+    CHECK(!strcmp(mode_text(), "aac\nmisses=1 boot=boot-A\n"), "the fixture's clear did not fail: %s", mode_text());
+    usleep(5000);
+    put(aac, HEALTHY_OWN "\n");
+    stream_session_check("wireless");
+    stream_minute_row("wireless");
+    CHECK(!strcmp(mode_text(), "aac\n"), "the failed clear was not retried at the minute: %s", mode_text());
+    /* boot C: an ordinary loss is one miss of C, not a lowering */
+    stream_set_boot("boot-C");
+    put(aac, "aacfix=1 gen=4242 sess=2 offer=aac advert=aac path=none own_units=0 verdict=-\n");
+    stream_offer_start();
+    stream_session_end(1, 0, "wireless");
+    CHECK(!strcmp(mode_text(), "aac\nmisses=1 boot=boot-C\n"), "loss, good drive with a failed clear, loss: %s",
+          mode_text());
+    unsetenv("WAA_WRITE_BACKOFF_MS");
+    printf("ok H5: a failed CONNECTED clear is retried at the samples while the miss matches\n");
+}
+
 /* C7: a stream_stop row the writer refused (no credit) is not published: the count does not advance and
  * the minute's credit of six is not spent, so a later poll writes it. */
 static void stop_refused(void)
@@ -3224,6 +3262,8 @@ int main(int argc, char **argv)
         verdict_sync();
     else if (argc > 1 && !strcmp(argv[1], "misspublished"))
         miss_published();
+    else if (argc > 1 && !strcmp(argv[1], "missclear"))
+        miss_clear_retry();
     else if (argc > 1 && !strcmp(argv[1], "missboots"))
         miss_boots();
     else if (argc > 1 && !strcmp(argv[1], "stoprefused"))

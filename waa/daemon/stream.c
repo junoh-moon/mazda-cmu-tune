@@ -298,6 +298,8 @@ static void counters(long long v[NKEYS], long long *start_ms, long long *playing
 /* ---- the strike rule (SPEC2 principle 5) ------------------------------------------------------ */
 static char g_boot[48];
 static int g_setup_revocable; /* G1(g): this boot wrote stock why=no-media-setup (memory only) */
+static int g_clear_due;        /* H5: a CONNECTED clear of the saved miss still owed ... */
+static char g_clear_boot[48];  /* ... for the miss of this boot= word */
 /* C11: the decoder strike a healthy sample cleared in this boot, kept in memory: a fault that appears
  * later in the session must not start again from zero on every boot */
 static int g_cleared_n;
@@ -324,6 +326,7 @@ void stream_set_boot(const char *boot)
     g_flag_at_start = !access(flag_path(), F_OK);
     g_cleared_n = 0; /* C11: the memory of a clear is for one boot */
     g_setup_revocable = 0; /* G1(g): so is a revocable no-media-setup lowering */
+    g_clear_due = 0;
 }
 /* The running aap_service pid. The fixture injects it; the daemon reads /proc, never the state file's own
  * claim: a verdict of a dead producer must not outlive a fresh INSTALL (Codex A07). */
@@ -578,12 +581,28 @@ static int mode_write_backed(const char *mode, unsigned misses, const char *why)
     note("stream_mode_write_failed why=%s", why);
     return -1;
 }
+/* H5: the saved miss a CONNECTED clear still owes (its boot= word), retried at the samples while the file
+ * holds that same miss: a failed write or one inside the write backoff must not survive a good drive */
+static void miss_clear(int connected_now)
+{
+    char m[8], mbuf[128], mb[48] = "";
+    unsigned misses = 0;
+    if (!connected_now && !g_clear_due)
+        return;
+    g_clear_due = 0;
+    if (mode_read(mode_path(), m, &misses) || strcmp(m, "aac") || !misses)
+        return;
+    if (read_text(mode_path(), mbuf, sizeof mbuf) > 0)
+        word(mbuf, "boot", mb, sizeof mb);
+    if (connected_now)
+        snprintf(g_clear_boot, sizeof g_clear_boot, "%s", mb);
+    else if (strcmp(mb, g_clear_boot))
+        return; /* another miss was saved since: not the one this CONNECTED cleared */
+    g_clear_due = mode_write_backed("aac", 0, "-") != 0;
+}
 void stream_connected(void)
 {
-    char m[8];
-    unsigned misses = 0;
-    if (!mode_read(mode_path(), m, &misses) && !strcmp(m, "aac") && misses)
-        mode_write_backed("aac", 0, "-"); /* durable: mode_write fsyncs the file and its directory */
+    miss_clear(1);
 }
 /* One writer of the canonical verdict reason. A durable n=2 with mode still aac is a transition that a
  * power cut left half done: finish it (now, or at the next start) without another self-test, and only
@@ -1349,6 +1368,7 @@ void stream_early_sample(const char *session)
         stream_repair_row(&in, "early");
     stream_setup_check(&in, session, 0);
     pcm_run_sample(&in); /* G3 */
+    miss_clear(0); /* H5 */
 }
 
 void stream_minute_row(const char *session)
@@ -1370,6 +1390,7 @@ void stream_session_check(const char *session)
     struct stream_in in;
     long long v[NKEYS];
     stream_verdict_check(session);
+    miss_clear(0); /* H5: a CONNECTED clear that failed, retried while its miss is still saved */
     if (g_lowered || g_check_failed || !gather(&in, v, 1, 1, session)) return;
     if (strcmp(in.verdict, "-") && in.verdict_fresh)
         record_verdict(strcmp(in.verdict_why, "-") ? in.verdict_why : in.verdict, in.verdict_ms, session,

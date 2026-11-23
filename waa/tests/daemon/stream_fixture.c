@@ -2716,6 +2716,32 @@ static void repair_pair(void)
     printf("ok C1: no aac without its pass marker; an aac mode with a non-pass marker is re-tested\n");
 }
 
+/* G9 (adv17b codex D8): a passing repair re-run whose mode write fails must not announce next=aac. */
+static void repair_mode_fail(void)
+{
+    char script[512], dir[512], marker[600], line[1024], mdir[512];
+    const char *mode = getenv("WAA_STREAM_MODE");
+    snprintf(dir, sizeof dir, "%s/marker", getenv("WAA_STATE"));
+    mkdir(dir, 0700);
+    snprintf(marker, sizeof marker, "%s/aac-selftest", dir);
+    setenv("WAA_SELFTEST", marker, 1);
+    snprintf(mdir, sizeof mdir, "%s", mode);
+    *strrchr(mdir, '/') = 0;
+    snprintf(script, sizeof script, "%s/aac-selftest.sh", getenv("WAA_PAYLOAD_DIR"));
+    /* the mode's directory turns read-only while the test runs: the aac write fails */
+    snprintf(line, sizeof line, "#!/bin/sh\nchmod 0500 '%s'\necho 'pass ms=1530 bytes=581632'\nexit 0\n", mdir);
+    put(script, line);
+    snprintf(line, sizeof line, "fail why=timeout ms=17000 build=%s\n", build_id());
+    put(marker, line);
+    put(mode, "stock\nwhy=selftest-timeout\n");
+    stream_selftest_start();
+    stream_selftest_reap(1);
+    chmod(mdir, 0700);
+    CHECK(!strcmp(mode_text(), "stock\nwhy=selftest-timeout\n"), "the fixture's mode write did not fail: %s", mode_text());
+    CHECK(has_row("stream_selftest_result pass") && !has_row("next=aac"), "next=aac without the mode write");
+    printf("ok G9: next=aac only after the repair's mode write succeeded\n");
+}
+
 /* F1 (adv17 P): wireless PCM drives that each end with a power cut (the normal end of a drive). The
  * second one's minute sample makes the run durable at pcm=2: it must also lower the mode there, as the
  * orderly end would, or no later boot ever settles it. */
@@ -2969,6 +2995,8 @@ int main(int argc, char **argv)
         rx_breaks_pcm();
     else if (argc > 1 && !strcmp(argv[1], "endstrikefail"))
         end_strike_fail();
+    else if (argc > 1 && !strcmp(argv[1], "repairmode"))
+        repair_mode_fail();
     else if (argc > 1 && !strcmp(argv[1], "repairpair"))
         repair_pair();
     else if (argc > 1 && !strcmp(argv[1], "strikefailrows"))

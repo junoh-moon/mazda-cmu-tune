@@ -1639,21 +1639,20 @@ static void selftest_child_run(void)
     char marker[320];
     snprintf(marker, sizeof marker, "%s build=%s\n", line, build_id());
     int marked = !atomic_marker(selftest_path(), marker);
+    /* SPEC2 Additions: a pass in the repair run writes aac for the NEXT start (this start is stock).
+     * C1: only over its own pass marker: aac beside a non-pass marker makes the shim choose the derived
+     * files while the preload opens stock. G9: next=aac is announced only after that write succeeded. */
+    int next_aac = pass && g_selftest_repair && marked && !mode_write_backed("aac", 0, "-");
     if (marked)
         /* the new marker's measured ms/bytes belong in the same-boot result row too (Codex B09) */
         note("stream_selftest_result %s why=%s ms=%s bytes=%s%s", pass ? "pass" : "fail", pass ? "-" : why,
-             *ms ? ms : "0", pass ? bytes : "0", pass && g_selftest_repair ? " next=aac" : "");
+             *ms ? ms : "0", pass ? bytes : "0", next_aac ? " next=aac" : "");
     if (!pass) {
         char reason[48];
         snprintf(reason, sizeof reason, "selftest-%s", why);
         mode_write_backed("stock", 0, reason);
-    } else if (g_selftest_repair && marked) {
-        /* SPEC2 Additions: a pass in the repair run writes aac for the NEXT start (this start is stock).
-         * C1: only over its own pass marker: aac beside a non-pass marker makes the shim choose the
-         * derived files while the preload opens stock. */
-        if (!mode_write_backed("aac", 0, "-"))
-            note("stream_selftest_repair mode=aac next=start");
-    }
+    } else if (next_aac)
+        note("stream_selftest_repair mode=aac next=start");
     rmdir(tmpl);
     _exit(0);
 }

@@ -439,10 +439,21 @@ static int strike_clear_healthy(const struct stream_in *in, int *n, int *pcm)
 {
     if (!healthy_aac(in) || !in->accepted || strcmp(in->verdict, "-") || (!*n && !*pcm))
         return 0;
-    strike_remove();
+    if (!in->wireless) {
+        /* B06: a wired healthy end settles only the decoder strike. The wireless phone-pcm run lives in
+         * the same file: unlinking it here would erase an earlier wireless vote. Write the surviving pcm
+         * count back instead of removing the file. */
+        if (!*n)
+            return 0;
+        *n = 0;
+        if (strike_write(0, g_boot, *pcm, "-"))
+            note("stream_strike unreadable write=failed");
+    } else {
+        strike_remove();
+        *n = 0;
+        *pcm = 0;
+    }
     note("stream_strike cleared");
-    *n = 0;
-    *pcm = 0;
     return 1;
 }
 /* One mode writer for the parent and the re-run child, at most one attempted write and one row a second

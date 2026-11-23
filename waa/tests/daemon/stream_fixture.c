@@ -888,6 +888,34 @@ static void pcm_arrival(void)
     printf("ok PCM at the AAC-only sink is a PCM session even when the rescue player never started\n");
 }
 
+/* B06: the phone-pcm run belongs to wireless sessions only. A wired healthy end used to unlink the
+ * shared strike file (clearing both n and pcm) and a wired PCM end could add to or clear the run. */
+static void wired_streak(void)
+{
+    char aac[512], shim[512];
+    const char *mode = getenv("WAA_STREAM_MODE");
+    snprintf(aac, sizeof aac, "%s/state", getenv("WAA_AAC_DIR"));
+    snprintf(shim, sizeof shim, "%s/state", getenv("WAA_DIR"));
+    put(shim, "gen=x seq=1 ready=1 xml=derived stream=aac xml_why=ok\n");
+    unlink(flag_path());
+    stream_set_boot("boot-1");
+    put_strike("n=0 boot=boot-1 pcm=2\n");
+    put(mode, "aac\n");
+    put(aac, "aacfix=1 gen=4242 sess=1 advert=aac path=none verdict=-\n");
+    stream_offer_start();
+    put(aac, HEALTHY_OWN "\n");
+    stream_session_end(1, 1, "wired");
+    CHECK(strstr(strike_text(), "pcm=2") && !strcmp(mode_text(), "aac\n"),
+          "a wired healthy end erased the wireless PCM run: %s / %s", strike_text(), mode_text());
+    put_strike("n=1 boot=boot-1 pcm=2 why=own-noout\n"); unlink(flag_path());
+    put(aac, "aacfix=1 gen=4242 sess=2 advert=aac path=pcm pcm_bytes=2457600 rescued=300 resc_ok=300 "
+             "own_units=0 verdict=- verdict_ms=0\n");
+    stream_session_end(1, 1, "wired");
+    CHECK(strstr(strike_text(), "pcm=2") && !strcmp(mode_text(), "aac\n"),
+          "a wired PCM end changed the wireless PCM run: %s / %s", strike_text(), mode_text());
+    printf("ok a wired session leaves the wireless PCM run alone, healthy or PCM\n");
+}
+
 /* Codex A10 / Fable N5: one row then back off on a failed mode write, and unique temp names. */
 static void write_failure(void)
 {
@@ -1368,6 +1396,8 @@ int main(int argc, char **argv)
         write_failure();
     else if (argc > 1 && !strcmp(argv[1], "pcmarrival"))
         pcm_arrival();
+    else if (argc > 1 && !strcmp(argv[1], "wiredstreak"))
+        wired_streak();
     else if (argc > 1 && !strcmp(argv[1], "selftest-race")) {
         /* A child that prints pass and exits a moment later: the old parent read the line, killed the
          * process group and called the resulting signal 9 a timeout. */

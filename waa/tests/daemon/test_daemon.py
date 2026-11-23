@@ -1620,10 +1620,23 @@ class Trial(unittest.TestCase):
 
     def test_ap_relaunch_keeps_boot_listen(self):
         self.start()
-        (self.ap / "ready").unlink()
-        (self.ap / "stop").touch()
-        self.logged("ap_retry requires=eligible-dial")
-        (self.ap / "stop").unlink(missing_ok=True)
+        # The supervisor not scheduled while the AP goes away (a loaded host: the Mac gate's eight parallel
+        # suites, 2026-11-23): the daemon's "down" child writes its stop before the supervisor has seen any
+        supervisor = int((self.ap / "worker").read_text())
+        os.kill(supervisor, signal.SIGSTOP)
+        try:
+            (self.ap / "ready").unlink()
+            (self.ap / "stop").touch()
+            self.logged("ap_retry requires=eligible-dial")
+            calls = self.ap / "calls"
+            wait_for(lambda: calls.read_text().split().count("down") >= 2)
+            time.sleep(0.3)  # that "down" has written its stop
+            # The test leaves "stop" alone: removing it here took the daemon's stop request away, the supervisor
+            # never saw one, and the fixture's "down" returned 0 after its 3 s with the supervisor alive, which
+            # the daemon rightly called fatal (ap_supervisor_still_live). "down" itself clears it at its end, as
+            # ap.sh does, before the retry starts (the retry waits for that cleanup child).
+        finally:
+            os.kill(supervisor, signal.SIGCONT)
         master, link = self.connect()
         self.addCleanup(os.close, master)
         self.expect_hold(link)

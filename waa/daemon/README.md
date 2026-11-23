@@ -307,8 +307,10 @@ buffer handed to it (own-path buffers included), `own_drop` units dropped to bou
 write errors, `own_q_max` the largest undecoded-unit backlog, `own_sched`/`own_aff` the decode
 thread's policy/priority and affinity as observed inside the task. SPEC3 adds `own_rebuild` (pipeline
 rebuilds in this session), `stop_ms_max` (longest synchronous Stop this process, in ms), `dev_nz`
-(non-zero frames at the media device this Start) and `own_nz` (units' worth of non-zero decoded PCM
-this Start; with `dev_nz` this is the `not-routed` evidence). `sample=minute` marks the minute snapshot.
+(non-zero frames at the media device this Start) and `own_nz` (units' worth of non-zero PCM **accepted
+by the rescue player** in this Start, after aac5p; with `dev_nz` this is the `not-routed` evidence;
+the preload's `own_nz0` counts decoded non-zero units before acceptance and is not read here).
+`sample=minute` marks the minute snapshot.
 `own_skip` is decoded PCM units discarded to keep the newest audio (per session); `own_fail` is the
 reason of the latest pipeline failure (per session, `-` when none).
 

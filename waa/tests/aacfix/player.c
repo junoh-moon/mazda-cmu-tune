@@ -13,7 +13,10 @@
  *     followed by a u32le n: the pause after the next push is n ms instead of the usual one (a known
  *     arrival gap); 0xfffffffb followed by a u32le n: the next n pushes follow each other without a pause (a
  *     burst); 0xfffffffa: a media Stop with no Start after it (the receiver's queue may still deliver data behind
- *     it); codec: the player config's codec word (1 AAC, 3 PCM); stream default 0xa03.
+ *     it); 0xfffffff9: two Stops at once (the session thread's and the media work thread's, as at a session end
+ *     inside the phone's Stop), then a Start with AudioActive; 0xfffffff7: the two Stops at once, the deinit, a NEW
+ *     session's player (init, play, AudioActive) that the following data goes to (Fable N1, s5/s6);
+ *     codec: the player config's codec word (1 AAC, 3 PCM); stream default 0xa03.
  *     shared: as aap_service's cc_audiosink_init (0x45b14) in an aac-mode start, a second media player of the
  *     other codec (AAC for codec 3, PCM for codec 1) is built from the SAME configuration block after the
  *     player the data goes to (the sink the phone opened); the player started last holds the stock library's
@@ -24,10 +27,12 @@
  *     alone: the data player only (as without the word). late: the audio manager's AudioActive comes before the
  *     play request. offer: first opens the installer's derived attribute file at its car path, as aap_service does
  *     at create session (the adapter's offer guard: an AAC offer when the self-test marker says pass), and at the end
- *     deinits the data player as the stock receiver does at a session's end.
+ *     deinits the data player as the stock receiver does at a session's end. deinitrace: the last unit keeps being
+ *     pushed from another thread every 2 ms through the final Stop and the deinit.
  * Prints "TEST ..." lines; the decoded audio goes to the ALSA stand-in (asound.conf). Writes
  * pushes.txt in the working directory: "p <before> <after> <size>" per push (CLOCK_MONOTONIC us just
  * before and after the call, the clock the adapter reads inside it) and "r" at each Stop/Start. */
+#include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -49,6 +54,44 @@ extern int aap_plat_aplayer_process_data(void *h, const uint8_t *d, size_t n, ui
 extern void AudioActive(uint32_t stream, int active);
 
 static int callback(void *a, void *b, void *c) { (void)a; (void)b; (void)c; return 0; }
+static long long mono_us(void);
+static void *g_h[2]; /* the data player for the threads below */
+static void *stop_thread(void *a) /* the other of two Stops at once */
+{
+    (void)a;
+    long long t0 = mono_us();
+    int rc = gst_media_audio_player_stop(g_h[0], (int)(intptr_t)g_h[1]);
+    printf("TEST race stop(thread) rc=%d ms=%lld\n", rc, (mono_us() - t0) / 1000);
+    return 0;
+}
+static void race_stops(void *p, void *hi) /* two Stops at once: this thread's and stop_thread's */
+{
+    pthread_t t;
+    g_h[0] = p, g_h[1] = hi;
+    pthread_create(&t, 0, stop_thread, 0);
+    long long t0 = mono_us();
+    int rc = gst_media_audio_player_stop(p, (int)(intptr_t)hi);
+    printf("TEST race stop(main) rc=%d ms=%lld\n", rc, (mono_us() - t0) / 1000);
+    pthread_join(t, 0);
+}
+static uint8_t g_unit[4096];
+static size_t g_unit_n;
+static volatile int g_pusher_run;
+static void *push_thread(void *a) /* deinitrace: the last unit again and again */
+{
+    (void)a;
+    void *handle[6] = {g_h[0], g_h[1], 0, 0, 0, 0};
+    unsigned n = 0;
+    while (g_pusher_run) {
+        uint8_t b[sizeof g_unit];
+        memcpy(b, g_unit, g_unit_n);
+        aap_plat_aplayer_process_data(handle, b, g_unit_n, 0, 0, 0);
+        n++;
+        usleep(2000);
+    }
+    printf("TEST pusher pushed=%u\n", n);
+    return 0;
+}
 static long long mono_us(void)
 {
     struct timespec t;
@@ -118,6 +161,27 @@ int main(int argc, char **argv)
             usleep(300000);
             continue;
         }
+        if (size == 0xfffffff9u || size == 0xfffffff7u) { /* two Stops at once; f7: deinit and a new session */
+            race_stops(out[0], out[1]);
+            fprintf(log, "r\n");
+            usleep(300000);
+            if (size == 0xfffffff7u) {
+                printf("TEST session-end deinit rc=%d\n", gst_media_audio_player_deinit(out[0], (int)(intptr_t)out[1]));
+                usleep(300000);
+                out[0] = out[1] = 0;
+                rc = gst_media_audio_player_init(out, (void *)callback, &cfg, NULL);
+                printf("TEST session 2 init rc=%d\n", rc);
+                if (rc || !out[0]) return 1;
+                printf("TEST aac pipeline=%p\n", *(void **)out[0]); /* the new player's (the latest line counts) */
+                handle[0] = out[0], handle[1] = out[1];
+            }
+            rc = gst_media_audio_player_play(out[0], (int)(intptr_t)out[1]);
+            printf("TEST restart play rc=%d\n", rc);
+            usleep(100000);
+            AudioActive(stream, 1);
+            n = 0;
+            continue;
+        }
         if (size == 0xffffffffu || size == 0xfffffffeu) { /* Stop, then Start again on the same player */
             usleep(300000);
             long long t0 = mono_us();
@@ -136,6 +200,7 @@ int main(int argc, char **argv)
         long long before = mono_us();
         rc = aap_plat_aplayer_process_data(handle, buf, size, 0, 0, 0);
         fprintf(log, "p %lld %lld %u\n", before, mono_us(), size);
+        if (size <= sizeof g_unit) memcpy(g_unit, buf, size), g_unit_n = size;
         memset(buf, 0x5a, size); /* the caller's buffer is reused at once, as aap_service frees its work item */
         if (rc) fails++;
         n++;
@@ -146,11 +211,22 @@ int main(int argc, char **argv)
     fclose(f);
     fclose(log);
     printf("TEST pushed=%u failed=%u\n", n, fails);
-    sleep(2);
+    int deinit_race = 0;
+    for (int i = 5; i < argc; i++) deinit_race |= !strcmp(argv[i], "deinitrace");
+    pthread_t pt;
+    if (deinit_race && g_unit_n) { /* units keep arriving on another thread through the Stop and the deinit */
+        g_h[0] = out[0], g_h[1] = out[1];
+        g_pusher_run = 1;
+        pthread_create(&pt, 0, push_thread, 0);
+        usleep(300000);
+    } else
+        deinit_race = 0, sleep(2);
     long long t0 = mono_us();
     rc = gst_media_audio_player_stop(out[0], (int)(intptr_t)out[1]);
     printf("TEST stop rc=%d ms=%lld\n", rc, (mono_us() - t0) / 1000);
-    sleep(1);
+    if (deinit_race) usleep(50000);
+    else sleep(1);
     if (offer) printf("TEST deinit rc=%d\n", gst_media_audio_player_deinit(out[0], (int)(intptr_t)out[1]));
+    if (deinit_race) g_pusher_run = 0, pthread_join(pt, 0), sleep(1);
     return 0;
 }

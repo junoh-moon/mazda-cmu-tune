@@ -181,6 +181,10 @@ def script(path, ops):
             out.append(struct.pack("<I", 0xFFFFFFFD))
         elif op[0] == "stop":  # a Stop with no Start after it
             out.append(struct.pack("<I", 0xFFFFFFFA))
+        elif op[0] == "race-restart":  # two Stops at once (session thread and work thread), then a Start (activated)
+            out.append(struct.pack("<I", 0xFFFFFFF9))
+        elif op[0] == "race-session-end":  # two Stops at once, the deinit, a new session's player (played, activated)
+            out.append(struct.pack("<I", 0xFFFFFFF7))
     path.write_bytes(b"".join(out))
     return path
 
@@ -693,7 +697,7 @@ def main():
                         "-ldl"], check=True)
         lib = args.stock / "usr/lib"
         subprocess.run([cc, *ARM, "-o", str(work / "player"), str(HERE / "player.c"), f"-L{lib}",
-                        f"-L{args.stock}/jci/lib", "-Wl,--no-as-needed", "-laap_adplayer",
+                        f"-L{args.stock}/jci/lib", "-Wl,--no-as-needed", "-laap_adplayer", "-lpthread",
                         # the libraries aap_service links for the player (its NEEDED list)
                         *[str(lib / n) for n in ("libgstreamer-0.10.so.0", "libgstbase-0.10.so.0",
                                                  "libgstapp-0.10.so.0", "libgobject-2.0.so.0", "libglib-2.0.so.0",
@@ -1252,6 +1256,35 @@ def main():
               lambda sec, hz, st, cap: st.get("path") == "pcm" and clean(st) and num(st, "rescued") == 20
               and num(st, "own_skip") == 40 * 2 and num(st, "pcm_bytes") == sum(map(len, pa[:20] + pb[:40]))
               and cap.get("b", 0) == 0 and num(st, "stops") == 2 and num(st, "ls_n") == 1)
+        # Fable N1 on the real stock library: buffers refused and listed by the stock push (a later Start not activated),
+        # then two Stops at once (the session-end stop inside the phone's Stop), a Start, music; s5 also with units pushed
+        # from another thread through the last Stop and the deinit. Before the fix the second Stop could stop the AAC
+        # player before the rescue player: the listed PCM went into the AAC player's appsrc and its next activation
+        # crashed (5 of 6 runs). s6, the control: the same race at a session end (deinit, a new session's player).
+        # Every run must finish, nothing may enter the AAC player's pipeline, and the music after the race is heard.
+        s5 = [("u", raw[:16]), ("activate",), ("u", raw[16:96]), ("restart-withheld",), ("u", raw[:40]),
+              ("race-restart",), ("u", raw_b[:100]), ("race-restart",), ("u", raw_b[:60])]
+        s6 = [("u", raw[:16]), ("activate",), ("u", raw[16:96]), ("restart-withheld",), ("u", raw[:40]),
+              ("race-session-end",), ("u", raw_b[:150])]
+        for label, ops, extra, runs, least in (("W34_two_stops", s5, ("noactive", "deinitrace"), 6, 3.0),
+                                               ("W35_two_stops_session_end", s6, ("noactive",), 3, 2.5)):
+            frames = script(work / f"{label}.frames", ops)
+            bad = []
+            for i in range(runs):
+                try:
+                    _, st, text = run_case(args, work, report, f"{label}_{i}", frames, 1, True, offer + extra)
+                except RuntimeError as x:
+                    bad.append(f"run {i}: {str(x).splitlines()[0]}")
+                    continue
+                cap = bands((work / "capture.raw").read_bytes()) if (work / "capture.raw").exists() else {}
+                pipe = re.findall(r"TEST aac pipeline=(\S+)", text)  # the latest AAC player's (s6: session 2's)
+                log = (work / "appsrc.log").read_text().split() if (work / "appsrc.log").exists() else []
+                fed = sum(1 for j in range(0, len(log) - 1, 2) if pipe and log[j] == pipe[-1])
+                if not ("TEST deinit rc=0" in text and not fed and cap.get("b", 0) >= least and clean(st)):
+                    bad.append(f"run {i}: fed {fed}, capture {cap}, verdict {st.get('verdict')}, "
+                               f"{' '.join(x for x in text.splitlines() if 'race stop' in x)}")
+            need(not bad, f"{label} two Stops at once after refused buffers ({runs} runs, Fable N1): every run ends, "
+                          f"nothing enters the AAC player's pipeline, at least {least} s of the music after the race: {bad}")
         # the stock AAC player fed by the adapter (no offer: the plain adapter of a stock-advert start): the pipeline
         # pointer the cases above compare with is the one its buffers enter (player.c "TEST aac pipeline")
         out, st, text = run_case(args, work, report, "W0_pointer_check", records(work / "w0.frames", raw), 1, True,
@@ -1265,7 +1298,7 @@ def main():
         if fails:
             print(f"FAIL aacfix gate: {len(fails)} case(s)", flush=True)
             return 1
-        print("PASS aacfix gate: T SC SW S VH PH O O2 O3 O4 A B K B2 B3 B4 C D E E2 E3 F P P2 M K2 M2 M3 M4 L M5 G H Q W0-W33 V LQ", flush=True)
+        print("PASS aacfix gate: T SC SW S VH PH O O2 O3 O4 A B K B2 B3 B4 C D E E2 E3 F P P2 M K2 M2 M3 M4 L M5 G H Q W0-W35 V LQ", flush=True)
         return 0
 
 

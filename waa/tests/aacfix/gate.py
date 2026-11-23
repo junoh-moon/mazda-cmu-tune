@@ -163,7 +163,7 @@ def bands(raw, rate=48000):
 def script(path, ops):
     """Frames for player.c from ops: ("u", [units]) paced 21.3 ms apart; ("gap", ms): the pause after the unit before
     it is ms long; ("burst", n): the next n units without a pause; ("restart",): a Stop and a Start (with
-    AudioActive)."""
+    AudioActive); ("restart-withheld",): a Stop and a Start without it (the stock push refuses until the next)."""
     out = []
     for op in ops:
         if op[0] == "u":
@@ -174,6 +174,8 @@ def script(path, ops):
             out.append(struct.pack("<II", 0xFFFFFFFB, op[1]))
         elif op[0] == "restart":
             out.append(struct.pack("<I", 0xFFFFFFFF))
+        elif op[0] == "restart-withheld":  # Stop and Start, the activation withheld until the next restart
+            out.append(struct.pack("<I", 0xFFFFFFFE))
     path.write_bytes(b"".join(out))
     return path
 
@@ -195,7 +197,8 @@ STATE_STR = {"offer": 5, "first": 3, "asc": 10, "advert": 5, "path": 5, "verdict
 # what the daemon reads besides waa/daemon/stream.c keys[] (its fields and words), and SPEC2's keys for it
 STATE_DAEMON = ["start_ms", "playing_ms", "gap_max", "gap_at", "unit_ms", "wait_run", "armed", "offer", "first", "asc",
                 "advert", "path", "verdict", "playing", "gen", "sess", "resc_ok", "resc_wait", "own_drop", "own_cpu_ms",
-                "first_write_ms", "switch_why", "verdict_why", "win_units", "win_out", "advert_req"]
+                "first_write_ms", "switch_why", "verdict_why", "win_units", "win_out", "advert_req", "own_rebuild",
+                "stop_ms_max", "dev_nz", "own_nz", "own_q_max", "xrun"]
 
 
 def state_width():
@@ -483,14 +486,14 @@ def host_video(work, report):
     return ok, text
 
 
-def run_case(args, work, report, name, frames, codec, adapter, extra=(), oem=False, lib="libwaa-aacfix.so"):
-    for p in (work / "out.raw", work / "waa-aac/state", work / "pushes.txt", work / "capture.raw"):
+def run_case(args, work, report, name, frames, codec, adapter, extra=(), oem=False, lib="libwaa-aacfix.so", env=""):
+    for p in (work / "out.raw", work / "waa-aac/state", work / "pushes.txt", work / "capture.raw", work / "appsrc.log"):
         if p.exists():
             p.unlink()
     pre = "/tmp/alsa_pace.so" + (f":/tmp/{lib}" if adapter else "") + (":/tmp/oem/libpatch-aap_service.so" if oem else "")
     libs = "/jci/lib:/usr/lib/imx-mm/audio-codec:/usr/lib/imx-mm/parser:/usr/lib:/lib"
     (work / "env.sh").write_text(f"export HOME=/tmp LD_LIBRARY_PATH={libs} LD_PRELOAD={pre} "
-                                 f"WAA_CAPTURE=/tmp/capture.raw\nexec \"$@\"\n")
+                                 f"WAA_CAPTURE=/tmp/capture.raw WAA_APPSRC_LOG=/tmp/appsrc.log {env}\nexec \"$@\"\n")
     cmd = [args.proot, "-r", str(args.stock), "-w", "/tmp", "-b", f"{work}:/tmp", "-b", f"{work}/data:/data",
            "-b", f"{work}/waa:/data_persist/mx5-aa-dr/waa",
            "-b", "/dev/null", "-b", "/dev/urandom", "-q", args.qemu, "/bin/sh", "/tmp/env.sh", "/tmp/player",
@@ -643,12 +646,14 @@ def main():
         shutil.copy(Path(args.oem) / "resources/libpatch.conf", work / "oem/libpatch.conf")
         cc = args.cross + "gcc"
         subprocess.run(["make", "-s", "-C", str(AACFIX), f"OUT={work}", f"CROSS_COMPILE={args.cross}"], check=True)
-        # the own decode path's fault builds (Makefile OWN_CHAIN): a chain that cannot be built, one that never outputs
-        # and a slow decoder (a stall: 30 ms per unit against 21.3 ms of audio), and a rescue player that refuses
+        # the own decode path's fault builds (Makefile OWN_CHAIN, COLD_MS): a chain that cannot be built, one that never
+        # outputs, a slow decoder (30 ms per unit against 21.3 ms of audio), one whose every pipeline posts a bus
+        # ERROR after 100 buffers, and a cold decoder (its streaming thread stalls 5 s at its first buffer)
         for name, var in (("nochain", "OWN_CHAIN=aacparse ! nosuchdecoder ! audioresample"),
                           ("noout", "OWN_CHAIN=aacparse ! beepdec ! audioresample ! identity drop-probability=1.0"),
                           ("slow", "OWN_CHAIN=aacparse ! beepdec ! identity sleep-time=30000 ! audioresample"),
-                          ("refuse", "RESCUE_REFUSE=1")):
+                          ("buserr", "OWN_CHAIN=aacparse ! beepdec ! identity error-after=100 ! audioresample"),
+                          ("cold", "COLD_MS=5000")):
             subprocess.run(["make", "-s", "-C", str(AACFIX), f"OUT={work / name}", f"CROSS_COMPILE={args.cross}",
                             var], check=True)
             shutil.copy(work / name / "libwaa-aacfix.so", work / f"libwaa-aacfix-{name}.so")
@@ -705,9 +710,9 @@ def main():
         ok, text = host_sched(work, report)
         need(ok, "SC the own decode thread's scheduling (host, interposed pthread calls):\n" + text.strip())
         longest, daemon_part, missing = state_width()
-        need(daemon_part <= 1023 and not missing,
-             f"SW the state line at its widest: {longest} bytes; every key the daemon reads within the first "
-             f"{daemon_part} bytes (its buffer: 1024 with the NUL); missing {missing}")
+        need(longest <= 2040 and not missing,
+             f"SW the state line at its widest: {longest} bytes (SPEC3: at most 2040, the daemon reads 2048); every "
+             f"key the daemon reads present (within the first {daemon_part} bytes); missing {missing}")
         installer_selftest(args, work, report, need)
         ok, text = host_patch(work, report)
         need(ok, "PH the patch sequence of chswap.c and vwin.c on the host (mprotect failing on request):\n"
@@ -951,145 +956,146 @@ def main():
              and st.get("aac_bytes") == "0" and int(st.get("gap1000", 0)) >= 1 and int(st.get("gap_max", 0)) >= 1100,
              f"Q PCM media with a 1.1 s arrival gap: measured on the PCM media player, with the payload bytes: "
              f"{bad} {summary}")
-        # W: the playback paths of an AAC offer (README "Playback paths"; SPEC.md): one AAC player (the AAC-only
-        # advert), the derived file opened first (player.c offer) with the self-test marker "pass"
+        # W: the playback path of an AAC offer (README "Playback path"; SPEC3.md): one AAC player (the AAC-only advert),
+        # the derived file opened first (player.c offer) with the self-test marker "pass". The stock AAC player is never
+        # fed: every case checks that no buffer reached its pipeline (alsa_pace.c WAA_APPSRC_LOG)
         (work / "waa/aac-selftest").write_text("pass ms=1900 bytes=576000 build=gate\n")
-        f_raw_all = records(work / "rawall.frames", raw)  # Google's phone on an AAC-only sink: no configuration
-        f_resume_raw = work / "resume_raw.frames"
-        f_resume_raw.write_bytes(records(work / "rr1.frames", raw[:70]).read_bytes() + struct.pack("<I", 0xFFFFFFFF)
-                                 + records(work / "rr2.frames", raw[70:]).read_bytes())
-        junk = [bytes((i * 37 + k * 11) % 251 for k in range(300)) for i in range(500)]  # 94 own, then 235+ stock
-        f_junk = records(work / "junk.frames", junk)
+        _, raw_b, _ = adts_frames((HERE / "tone-1500hz-48k-stereo.aac").read_bytes())
+        _, sil, _ = adts_frames((HERE / "silence-48k-stereo.aac").read_bytes())
+        _, quiet, _ = adts_frames((HERE / "quiet-95db-48k-stereo.aac").read_bytes())
         offer = ("0xa03", "alone", "offer")
 
-        def wcase(label, frames, codec, lib, what, check):
-            out, st, text = run_case(args, work, report, label, frames, codec, True, offer, lib=lib)
+        def wcase(label, ops, lib, what, check, extra=(), env="", pipelines=True):
+            frames = script(work / f"{label}.frames", ops)
+            out, st, text = run_case(args, work, report, label, frames, 1, True, offer + tuple(extra), lib=lib, env=env)
             sec, hz = tone(out)
             cap = bands((work / "capture.raw").read_bytes()) if (work / "capture.raw").exists() else {}
-            keys = ("path", "own_units", "own_pcm", "own_first_ms", "own_err", "own_wait", "rescued", "switch",
-                    "verdict", "wrapped", "defaulted", "configs", "playing", "pcm_starts", "offer", "advert", "sess",
-                    "switch_why", "verdict_why", "win_units", "win_out", "resc_ok", "resc_wait", "own_drop",
-                    "own_cpu_ms", "first_write_ms", "own_aff")
+            pipe = re.search(r"TEST aac pipeline=(\S+)", text)
+            log = (work / "appsrc.log").read_text().split() if (work / "appsrc.log").exists() else []
+            fed = [int(log[i + 1]) for i in range(0, len(log) - 1, 2) if pipe and log[i] == pipe.group(1)]
+            others = sum(1 for i in range(0, len(log) - 1, 2) if not pipe or log[i] != pipe.group(1))
+            keys = ("path", "own_units", "own_pcm", "own_first_ms", "own_err", "rescued", "switch", "verdict",
+                    "verdict_why", "win_units", "win_out", "own_rebuild", "own_drop", "own_q_max", "resc_ok",
+                    "resc_wait", "own_nz", "dev_nz", "first_write_ms", "stop_ms_max", "own_cpu_ms", "own_sched",
+                    "own_aff", "sess", "starts", "wrapped", "advert")
             summary = " ".join(f"{k}={st.get(k)}" for k in keys)
             stops = re.findall(r"stop rc=\d+ ms=(\d+)", text)
-            pushes = [l.split() for l in (work / "pushes.txt").read_text().splitlines()] if (work / "pushes.txt").exists() else []
-            slow = max([(int(p[2]) - int(p[1])) // 1000 for p in pushes if p[0] == "p"], default=0)
-            try:
-                ok = check(sec, hz, st, cap)
-            except TypeError:
-                ok = check(sec, hz, st)
-            need(ok and "TEST deinit rc=0" in text,
-                 f"{label} {what}: {sec:.2f} s at {hz:.0f} Hz; capture {cap}; stop ms {stops}; longest push "
-                 f"{slow} ms; {summary}")
+            need(check(sec, hz, st, cap) and "TEST deinit rc=0" in text and not fed and (others > 0) == pipelines,
+                 f"{label} {what}: {sec:.2f} s at {hz:.0f} Hz; capture {cap}; stop ms {stops}; buffers into the AAC "
+                 f"player {len(fed)} {fed[:3]}, into other appsrcs {others}; {summary}")
             return st
 
         num = lambda st, k: int(st.get(k, -9))
-        wcase("W1_own_raw", f_raw_all, 1, "libwaa-aacfix.so",
-              "raw units, no configuration: decoded by the own path at 48 kHz into the rescue PCM player",
-              lambda sec, hz, st: sec > 1.5 and 900 < hz < 1060 and st.get("path") == "own" and num(st, "own_units") == len(raw)
-              and num(st, "own_pcm") > 400000 and 0 <= num(st, "own_first_ms") < 3000 and st.get("switch") == "0"
-              and st.get("defaulted") == "1" and st.get("offer") == "aac" and st.get("verdict") == "-"
-              and st.get("sess") == "1" and st.get("gen") == st.get("pid") and num(st, "resc_ok") > 100
-              and num(st, "resc_wait") < 20 and 0 <= num(st, "first_write_ms") < 3000 and num(st, "own_cpu_ms") > 0
-              and st.get("switch_why") == "-" and st.get("own_aff", "-") != "-")
-        wcase("W2_own_cfg", f_raw, 1, "libwaa-aacfix.so", "configuration + units: the own path",
-              lambda sec, hz, st: sec > 1.5 and 900 < hz < 1060 and st.get("path") == "own" and num(st, "own_units") == len(raw)
-              and st.get("configs") == "1" and st.get("defaulted") == "0" and st.get("switch") == "0")
-        wcase("W3_own_nochain", f_raw_all, 1, "libwaa-aacfix-nochain.so",
-              "the own pipeline cannot be built: the stock path plays in the same session (switch=1)",
-              lambda sec, hz, st: sec > 1.5 and 1060 < hz < 1150 and st.get("path") == "stock" and st.get("switch") == "1"
-              and num(st, "own_err") >= 1 and num(st, "wrapped") == len(raw) and st.get("verdict") == "-"
-              and st.get("switch_why") == "own-build")
-        wcase("W4_own_noout", records(work / "raw2.frames", raw + raw), 1, "libwaa-aacfix-noout.so",
-              "the own path yields no PCM: after a window of 141 units the stock path plays in the same session "
-              "(switch=1, own-noout; those units are dropped)",
-              lambda sec, hz, st: sec > 0.3 and 1060 < hz < 1150 and st.get("path") == "stock" and st.get("switch") == "1"
-              and num(st, "own_pcm") == 0 and num(st, "own_units") == 141 and num(st, "wrapped") > 0
-              and st.get("verdict") == "-" and st.get("switch_why") == "own-noout" and num(st, "own_drop") == 141)
-        wcase("W5_both_fail", f_junk, 1, "libwaa-aacfix.so",
-              "not AAC at all: the own path stalls, then the stock path gives no sound over 235 units: verdict aac-dead",
-              lambda sec, hz, st: st.get("switch") == "1" and st.get("verdict") == "aac-dead"
-              and num(st, "verdict_ms") > 0 and st.get("path") == "stock"
-              and st.get("verdict_why") in ("stock-noout", "stock-noplay", "stock-error") and num(st, "win_units") >= 1)
-        pcm48 = array.array("h", [int(8000 * math.sin(2 * math.pi * 1000 * i / 48000)) for i in range(48000 * 3)
-                                  for _ in (0, 1)]).tobytes()
-        f_pcm_aac = records(work / "pcm_aac.frames", [pcm48[i:i + 8192] for i in range(0, len(pcm48), 8192)])
-        wcase("W6_pcm_into_aac", f_pcm_aac, 1, "libwaa-aacfix.so",
-              "8192-byte PCM pushed to the AAC player: played through the rescue PCM player (path=pcm)",
-              lambda sec, hz, st: sec > 1.5 and 900 < hz < 1150 and st.get("path") == "pcm" and num(st, "rescued") > 30
-              and st.get("wrapped") == "0" and st.get("oversize") == "0")
-        wcase("W7_own_stop_start", f_resume_raw, 1, "libwaa-aacfix.so",
-              "a Stop and Start mid-stream on the own path: the pipeline rebuilt, the second part (72 units, 1.54 s) "
-              "plays (the file device starts its file again at the reopen: the second part only)",
-              lambda sec, hz, st: sec > 1.4 and 900 < hz < 1060 and st.get("path") == "own"
-              and num(st, "own_units") == len(raw) and st.get("switch") == "0" and st.get("starts") == "2")
-        # SPEC2 (aac3 SPEC2.md "Preload rules"): judged on units received, priming allowed, a fresh observation at each
-        # (re)start, health per window, the 94-unit bound, the stock window of 235 units, silence
-        _, raw_b, _ = adts_frames((HERE / "tone-1500hz-48k-stereo.aac").read_bytes())
-        _, sil, _ = adts_frames((HERE / "silence-48k-stereo.aac").read_bytes())
-        clean = lambda st: st.get("verdict") == "-" and st.get("verdict_why") == "-"
-        own_ok = lambda st: st.get("path") == "own" and st.get("switch") == "0" and st.get("switch_why") == "-" and clean(st)
-        wcase("W8_three_then_gap", script(work / "w8.frames", [("u", raw[:3]), ("u", raw[3:4]), ("gap", 6000),
-                                                                  ("u", raw[4:])]), 1, "libwaa-aacfix.so",
-              "three units, 6 s without media, then the rest: no judgement without media (Codex A01)",
-              lambda sec, hz, st, cap: own_ok(st) and cap.get("a", 0) >= 2.0 and num(st, "own_units") == len(raw))
-        wcase("W9_pause_early", script(work / "w9.frames", [("u", raw[:47]), ("restart",), ("u", raw_b)]), 1,
-              "libwaa-aacfix.so", "a pause 1 s after the start, 1 kHz before and 1.5 kHz after: both heard (A03)",
-              lambda sec, hz, st, cap: own_ok(st) and cap.get("a", 0) >= 0.5 and cap.get("b", 0) >= 2.0
+        clean = lambda st: st.get("verdict") == "-" and st.get("verdict_why") == "-" and st.get("switch") == "0"
+        own_ok = lambda st: st.get("path") == "own" and clean(st) and st.get("own_rebuild") == "0"
+        heard = lambda cap, s: cap.get("a", 0) >= s
+        wcase("W1_healthy", [("u", raw)], "libwaa-aacfix.so",
+              "a healthy track: decoded by the own path at 48 kHz into the rescue PCM player",
+              lambda sec, hz, st, cap: own_ok(st) and 900 < hz < 1060 and heard(cap, 2.5)
+              and num(st, "own_units") == len(raw) and num(st, "own_pcm") > 400000 and 0 <= num(st, "own_first_ms") < 3000
+              and st.get("defaulted") == "1" and st.get("sess") == "1" and st.get("gen") == st.get("pid")
+              and num(st, "resc_ok") > 100 and 0 <= num(st, "first_write_ms") < 3000 and num(st, "own_cpu_ms") > 0
+              and num(st, "own_nz") >= 100 and num(st, "dev_nz") > 0 and st.get("own_sched", "-").startswith("other/0")
+              and st.get("own_aff") not in (None, "0x0"))
+        wcase("W2_config", [("u", [asc] + raw)], "libwaa-aacfix.so", "configuration + units: the own path",
+              lambda sec, hz, st, cap: own_ok(st) and heard(cap, 2.5) and st.get("configs") == "1"
+              and st.get("defaulted") == "0")
+        wcase("W3_three_then_gap", [("u", raw[:3]), ("u", raw[3:4]), ("gap", 6000), ("u", raw[4:])],
+              "libwaa-aacfix.so", "three units, 6 s without media, then the rest: nothing judged",
+              lambda sec, hz, st, cap: own_ok(st) and heard(cap, 2.5) and num(st, "own_units") == len(raw))
+        wcase("W4_five_stop_start", [("u", raw[:5]), ("restart",), ("u", raw)], "libwaa-aacfix.so",
+              "5 units, a Stop, a Start, then the track", lambda sec, hz, st, cap: own_ok(st) and heard(cap, 2.5)
               and st.get("starts") == "2")
-        wcase("W10_stop_start_x3", script(work / "w10.frames", [("u", raw[:40]), ("restart",), ("u", raw_b[:40]),
-                                                                  ("restart",), ("u", raw[40:80]), ("restart",),
-                                                                  ("u", raw_b[40:])]), 1, "libwaa-aacfix.so",
-              "Stop/Start three times, the tones alternating: every part heard, no switch",
+        wcase("W5_pause_early", [("u", raw[:47]), ("restart",), ("u", raw_b)], "libwaa-aacfix.so",
+              "a pause 1 s after the start, 1 kHz before and 1.5 kHz after: both heard",
+              lambda sec, hz, st, cap: own_ok(st) and cap.get("a", 0) >= 0.5 and cap.get("b", 0) >= 2.0
+              and num(st, "stop_ms_max") > 0)
+        wcase("W6_mute_x3", [("u", raw[:40]), ("restart",), ("u", raw_b[:40]), ("restart",), ("u", raw[40:80]),
+                             ("restart",), ("u", raw_b[40:])], "libwaa-aacfix.so",
+              "mute three times within 10 s (Stop/Start), the tones alternating: every part heard",
               lambda sec, hz, st, cap: own_ok(st) and cap.get("a", 0) >= 1.0 and cap.get("b", 0) >= 1.5
               and st.get("starts") == "4")
-        wcase("W11_gap_4s_early", script(work / "w11.frames", [("u", raw[:20]), ("gap", 4000), ("u", raw[20:])]), 1,
-              "libwaa-aacfix.so", "a 4 s gap in the first second: no switch",
-              lambda sec, hz, st, cap: own_ok(st) and cap.get("a", 0) >= 2.0)
-        wcase("W12_burst", script(work / "w12.frames", [("u", raw[:50]), ("gap", 2000), ("burst", 47),
-                                                         ("u", raw[50:])]), 1, "libwaa-aacfix.so",
-              "a 2 s gap, then 1 s of units at once: no switch",
-              lambda sec, hz, st, cap: own_ok(st) and cap.get("a", 0) >= 2.0)
-        wcase("W13_silence_own", script(work / "w13.frames", [("u", sil + sil)]), 1, "libwaa-aacfix.so",
-              "6 s of encoded digital silence on the own path: healthy (the PCM counts, whatever its amplitude)",
+        wcase("W7_gap_then_burst", [("u", raw[:20]), ("gap", 4000), ("burst", 188), ("u", (raw * 2)[20:208]),
+                                    ("u", raw)], "libwaa-aacfix.so",
+              "a 4 s gap, then 188 units at once: no failure, what exceeds 141 undecoded units dropped, sound resumes",
+              lambda sec, hz, st, cap: own_ok(st) and heard(cap, 3.0) and num(st, "own_q_max") <= 141)
+        wcase("W8_cold_decoder", [("u", raw * 3)], "libwaa-aacfix-cold.so",
+              "a cold decoder (no PCM for 5 s, 235 units offered), then it decodes: no failure, no verdict",
+              lambda sec, hz, st, cap: own_ok(st) and num(st, "own_first_ms") >= 5000 and heard(cap, 2.0)
+              and num(st, "own_drop") > 0 and num(st, "own_q_max") <= 141)
+        wcase("W9_never_outputs", [("u", raw * 6)], "libwaa-aacfix-noout.so",
+              "a decoder that never outputs: rebuilt once, then verdict own-noout (PCM only for later sessions)",
+              lambda sec, hz, st, cap: st.get("path") == "own" and st.get("verdict") == "aac-dead"
+              and st.get("verdict_why") == "own-noout" and st.get("own_rebuild") == "1" and num(st, "win_units") >= 141
+              and st.get("switch") == "0")
+        wcase("W10_cannot_build", [("u", raw)], "libwaa-aacfix-nochain.so",
+              "a pipeline that cannot be built: tried again once, then verdict own-build",
+              lambda sec, hz, st, cap: st.get("verdict") == "aac-dead" and st.get("verdict_why") == "own-build"
+              and st.get("own_rebuild") == "1" and st.get("switch") == "0", pipelines=False)
+        wcase("W11_bus_error", [("u", raw * 3)], "libwaa-aacfix-buserr.so",
+              "a bus error after 100 buffers of every pipeline: rebuilt, music goes on, no verdict (each rebuilt "
+              "pipeline gave PCM before its error)",
+              lambda sec, hz, st, cap: st.get("path") == "own" and clean(st) and num(st, "own_rebuild") >= 1
+              and heard(cap, 4.0))
+        wcase("W12_slow_decoder", [("u", raw * 4)], "libwaa-aacfix-slow.so",
+              "a decoder slower than the stream: the queue is bounded by dropping (141), PCM goes on: no failure",
+              lambda sec, hz, st, cap: own_ok(st) and num(st, "own_drop") > 0 and num(st, "own_q_max") <= 141
+              and heard(cap, 4.0))
+        wcase("W13_quiet", [("u", quiet)], "libwaa-aacfix.so",
+              "6 s of music at -95 dBFS (decoded to zero): no verdict of any kind",
               lambda sec, hz, st, cap: own_ok(st) and num(st, "own_pcm") > 800000)
-        wcase("W14_silence_stock", script(work / "w14.frames", [("u", sil * 3)]), 1, "libwaa-aacfix-nochain.so",
-              "9 s of encoded digital silence on the stock path (own path unbuildable): no verdict (silent units do not "
-              "fill the stock window)",
-              lambda sec, hz, st, cap: st.get("path") == "stock" and st.get("switch") == "1" and clean(st)
-              and st.get("switch_why") == "own-build")
-        wcase("W15_pause_then_switch", script(work / "w15.frames", [("u", raw[:30]), ("restart",), ("u", raw + raw)]),
-              1, "libwaa-aacfix-noout.so",
-              "a pause on the own path (the idle stock AAC player posts its parser error), then the own path stalls: "
-              "the stock path plays, the old error does not count (A03)",
-              lambda sec, hz, st, cap: st.get("path") == "stock" and st.get("switch") == "1" and clean(st)
-              and st.get("switch_why") == "own-noout" and cap.get("a", 0) >= 1.0)
-        wcase("W16_slow_decoder", script(work / "w16.frames", [("u", raw * 4)]), 1, "libwaa-aacfix-slow.so",
-              "a decoder slower than the stream (30 ms a unit): the backlog reaches 94 units, switch own-stall (A05)",
-              lambda sec, hz, st, cap: st.get("path") == "stock" and st.get("switch") == "1" and clean(st)
-              and st.get("switch_why") == "own-stall" and 94 <= num(st, "win_units") and cap.get("a", 0) >= 1.0)
-        wcase("W17_rescue_refused", script(work / "w17.frames", [("u", raw * 3)]), 1, "libwaa-aacfix-refuse.so",
-              "a rescue player that refuses every buffer (each refusal sleeps 40 ms, as the stock push): after 3 s of "
-              "refusals the stock path plays (A02)",
-              lambda sec, hz, st, cap: st.get("path") == "stock" and st.get("switch") == "1" and clean(st)
-              and st.get("switch_why") == "rescue" and num(st, "resc_ok") == 0 and num(st, "resc_wait") >= 20
-              and cap.get("a", 0) >= 1.0)
-        wcase("W18_first_start_5", script(work / "w18.frames", [("u", raw[:5]), ("restart",), ("u", raw)]), 1,
-              "libwaa-aacfix.so", "a first Start of 5 units (no PCM yet), a Stop, then the rest (Fable F2): no switch",
-              lambda sec, hz, st, cap: own_ok(st) and cap.get("a", 0) >= 2.0 and st.get("starts") == "2")
-        wcase("W19_stock_resume", script(work / "w19.frames", [("u", raw + raw[:70]), ("restart",),
-                                                                 ("u", raw[70:] + raw)]), 1, "libwaa-aacfix-nochain.so",
-              "the stock path with 4.5 s of good AAC, a Stop and a Start 5 s after the switch (Fable F1): no verdict at "
-              "the Start's first unit; the stock AAC player's own flow error after its resume (emulation: also without "
-              "the adapter) is a real stock-error",
-              lambda sec, hz, st, cap: st.get("path") == "stock" and st.get("switch_why") == "own-build"
-              and cap.get("a", 0) >= 2.0 and (clean(st) or (st.get("verdict_why") == "stock-error"
-                                                             and num(st, "win_units") >= 2)))
+        wcase("W14_silence", [("u", sil * 3)], "libwaa-aacfix.so", "9 s of encoded digital silence: no verdict",
+              lambda sec, hz, st, cap: own_ok(st) and num(st, "own_pcm") > 1200000 and num(st, "own_nz") == 0)
+        wcase("W15_not_routed", [("u", raw * 3)], "libwaa-aacfix.so",
+              "audible music decoded while the media device gets nothing but zeros: verdict not-routed",
+              lambda sec, hz, st, cap: st.get("verdict") == "aac-dead" and st.get("verdict_why") == "not-routed"
+              and num(st, "dev_nz") == 0 and num(st, "win_units") >= 235 and st.get("own_rebuild") == "0",
+              env="WAA_ZERO_MEDIA=1")
+        wcase("W16_refused_silent", [("u", sil[:20]), ("restart-withheld",), ("u", sil * 10)], "libwaa-aacfix.so",
+              "after a Stop the stream is not activated again for 30 s while the phone sends silence: the stock push "
+              "refuses the rescue player's buffers (-2, held for later), nothing judged",
+              lambda sec, hz, st, cap: own_ok(st) and num(st, "resc_wait") > 100)
+        wcase("W17_refused_stop_start", [("u", raw[:40]), ("restart-withheld",), ("u", raw[40:100]), ("restart",),
+                                         ("u", raw_b)], "libwaa-aacfix.so",
+              "R01: after a Stop the stream is not activated again, so the REAL stock push refuses the rescue player's "
+              "buffers and holds them on its retry list; then Stop (rescue first, then the AAC player, on one thread) "
+              "and Start with activation: the 1.5 kHz part is heard and no buffer ever enters the AAC player's pipeline",
+              lambda sec, hz, st, cap: own_ok(st) and num(st, "resc_wait") > 0 and cap.get("a", 0) >= 0.5
+              and cap.get("b", 0) >= 2.0 and st.get("starts") == "3")
+        wcase("W19_refused_music", [("u", raw[:20]), ("restart-withheld",), ("u", raw * 8)], "libwaa-aacfix.so",
+              "after a Stop the stream is not activated again while the phone sends 24 s of music: every push of the "
+              "Start refused (each refusal sleeps 40 ms in the stock push, so the decoder gives about 25 units a "
+              "second), 470 units' worth of decoded sound and none at the device: verdict not-routed",
+              lambda sec, hz, st, cap: st.get("verdict") == "aac-dead" and st.get("verdict_why") == "not-routed"
+              and num(st, "win_units") >= 470 and num(st, "dev_nz") == 0 and st.get("own_rebuild") == "0")
+        race = [("u", raw[:60])]
+        for _ in range(8):
+            race += [("restart-withheld",), ("u", raw[:30]), ("restart",), ("u", raw[:60])]
+        wcase("W20_stop_race", race, "libwaa-aacfix.so",
+              "Fable B1 on the real stock library: 60 units, then 8 x (Stop, Start without activation, 30 units refused "
+              "and listed by the stock push, Stop, Start with activation, 60 units): the rescue player stops first, "
+              "then the AAC player, on one thread; no crash, the music of every activated Start heard",
+              lambda sec, hz, st, cap: own_ok(st) and st.get("starts") == "17" and num(st, "resc_wait") > 0
+              and heard(cap, 8.0))
+        pcm48 = array.array("h", [int(8000 * math.sin(2 * math.pi * 1000 * i / 48000)) for i in range(48000 * 3)
+                                  for _ in (0, 1)]).tobytes()
+        wcase("W18_pcm_into_aac", [("u", [pcm48[i:i + 8192] for i in range(0, len(pcm48), 8192)])], "libwaa-aacfix.so",
+              "8192-byte PCM pushed to the AAC player: played through the rescue PCM player (path=pcm)",
+              lambda sec, hz, st, cap: heard(cap, 1.5) and st.get("path") == "pcm" and num(st, "rescued") > 30
+              and st.get("wrapped") == "0" and clean(st))
+        # the stock AAC player fed by the adapter (no offer: the plain adapter of a stock-advert start): the pipeline
+        # pointer the cases above compare with is the one its buffers enter (player.c "TEST aac pipeline")
+        out, st, text = run_case(args, work, report, "W0_pointer_check", records(work / "w0.frames", raw), 1, True,
+                                 ("0xa03", "alone"))
+        pipe = re.search(r"TEST aac pipeline=(\S+)", text)
+        log = (work / "appsrc.log").read_text().split() if (work / "appsrc.log").exists() else []
+        fed = sum(1 for i in range(0, len(log) - 1, 2) if pipe and log[i] == pipe.group(1))
+        need(fed >= 100, f"W0 the AAC player's pipeline pointer is where its buffers go: {fed} of {len(log) // 2} pushes")
         video_case(args, work, report, need)
         if fails:
             print(f"FAIL aacfix gate: {len(fails)} case(s)", flush=True)
             return 1
-        print("PASS aacfix gate: T SC SW S VH PH O O2 O3 O4 A B K B2 B3 B4 C D E E2 E3 F P M K2 M2 M3 M4 L M5 G H Q W1-W19 V", flush=True)
+        print("PASS aacfix gate: T SC SW S VH PH O O2 O3 O4 A B K B2 B3 B4 C D E E2 E3 F P M K2 M2 M3 M4 L M5 G H Q W0-W20 V", flush=True)
         return 0
 
 

@@ -597,7 +597,7 @@ class Storage(unittest.TestCase):
     ORDINARY = {"admission_wait", "ap_child_reap_pending", "ap_supervisor_still_live", "bca", "bca_bad_signal",
                 "bca_idle", "bca_query", "bca_ready", "bca_refused", "bca_signal_seen", "lapse", "listen_address",
                 "listen_ready", "listen_reconcile", "listen_reply", "listen_sent", "recovery_wait",
-                "rfcomm_second"}
+                "rfcomm_second", "stream_pcm_vote"}
     BULK = {"cpu", "irq", "memory", "task", "tcp", "wlan"}
     RECEIPT = {"oem_keep", "oem_keep_dir", "oem_keep_floor", "oem_keep_pruned", "oem_keep_stopped"}
     # note("%s", row) sites: the kinds their rows start with (checked against the sources' literals below)
@@ -855,13 +855,15 @@ class Storage(unittest.TestCase):
             if verdict != "3" and re.search(r"\d{7,}", line):
                 bad["digits", zone] += 1
             # The product's own never-list spellings ("ifcName = wlan0" is an interface).
-            if re.search(r"(?i)name:|name=|name :|linkkey|EntryLogInfo|devmgrID|ATPRINT|\+CL(CC|IP)", line):
+            if re.search(r"(?i)\bname:|\bname=|name :|linkkey|EntryLogInfo|devmgrID|ATPRINT|\+CL(CC|IP)", line):
                 bad["name/key/AT", zone] += 1
         print(f"\nreal corpus: {len(seen)} segments, {len(data)} bytes, kept {len(kept)}: {sorted(zones.items())}",
               flush=True)
         self.assertEqual(bad, collections.Counter(), "privacy invariant broken (counts by kind and zone)")
         recorded = {"AAPVIDEO": 400, "BCA": 227, "BDS": 516, "BLM_AAPA": 2541, "BLM_TIME": 122, "BLUEGO": 203,
-                    "Generic": 93, "MMUI_ANDROIDAUTO": 895, "NMS": 100, "Std": 1351, "kernel": 12}
+                    "Generic": 93, "MMUI_ANDROIDAUTO": 895, "NMS": 100, "Std": 1351, "kernel": 12,
+                    # H10: below-hook audio evidence (narrow word match, measured on this corpus).
+                    "AUDIO_MGR": 580, "VBS_BUS_AM": 109}
         # Zones of single events, too few lines for a share: present, nothing more.
         # hostapd (cmu-20261122-slhx, the first wireless session in a stock
         # segment): "wlan0: STA <phone MAC> WPA: group key handshake completed
@@ -878,7 +880,6 @@ class Storage(unittest.TestCase):
         # (BLUEGO's BGSPP and SPP_ serial-port lines first came with cmu-20261123-f7c4.)
         not_yet = {
             ("BLUEGO[", "Authenticat"): "printed on an authentication event: no pairing or failure in these logs",
-            ("BDS[", "Serial"): "bds_serialport.c lines: no service-16 connection in these logs",
             ("BDS[", "Authenticat"): "authentication loss or bond removal: none in these logs",
             ("BDS[", "Pairing"): "pairing events: the phone was paired before these logs",
         }

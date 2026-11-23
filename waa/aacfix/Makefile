@@ -1,5 +1,5 @@
 # aacfix: aap_service preload for wireless starts in stream mode aac (NA 74.00.324A only). README.md.
-# Same ARM flags as waa/shim; exactly the hook exports (audio: aacfix.c, video measurement: vidmon.c);
+# Same ARM flags as waa/shim; exactly the hook exports (audio: aacfix.c, video measurement: vidmon.c, loop quit: loopquit.c);
 # libc/libdl/libpthread only.
 MAIN := $(shell git -C $(CURDIR) rev-parse --path-format=absolute --git-common-dir 2>/dev/null | xargs -r dirname)
 CROSS_COMPILE ?= $(MAIN)/aa-dr/tools/m3-toolchain/bin/arm-cortexa9_neon-linux-gnueabi-
@@ -28,15 +28,15 @@ endif
 ifneq ($(REFUSE_AFTER),)
 CFLAGS += -DWAA_REFUSE_AFTER=$(REFUSE_AFTER)
 endif
-EXPORTS = fopen gst_bus_add_watch gst_element_factory_make gst_media_audio_player_deinit gst_media_audio_player_play \
+EXPORTS = fopen g_main_loop_quit gst_bus_add_watch gst_element_factory_make gst_media_audio_player_deinit gst_media_audio_player_play \
 	gst_media_audio_player_push_buffer gst_media_audio_player_stop gst_media_video_player_appsrc_push_buffer \
 	gst_media_video_player_deinit gst_media_video_player_play snd_pcm_writei
 
 all: $(OUT)/libwaa-aacfix.so
 
-$(OUT)/libwaa-aacfix.so: aacfix.c chswap.c own_sched.c state.c vidmon.c vwin.c Makefile
+$(OUT)/libwaa-aacfix.so: aacfix.c chswap.c loopquit.c own_sched.c state.c vidmon.c vwin.c Makefile
 	mkdir -p $(OUT)
-	$(CC) $(CFLAGS) -shared -Wl,-z,defs -Wl,-soname,libwaa-aacfix.so -o $@ aacfix.c chswap.c own_sched.c state.c vidmon.c vwin.c -ldl -lpthread
+	$(CC) $(CFLAGS) -shared -Wl,-z,defs -Wl,-soname,libwaa-aacfix.so -o $@ aacfix.c chswap.c loopquit.c own_sched.c state.c vidmon.c vwin.c -ldl -lpthread
 	@! $(READELF) -d $@ | grep -q TEXTREL || { echo 'TEXTREL in $@'; rm -f $@; exit 1; }
 	@needed=$$($(READELF) -d $@ | sed -n 's/.*Shared library: \[\(.*\)\]/\1/p' | sort | tr '\n' ' '); \
 	  [ "$$needed" = "libc.so.6 libdl.so.2 libpthread.so.0 " ] || { echo "unexpected NEEDED: $$needed"; rm -f $@; exit 1; }

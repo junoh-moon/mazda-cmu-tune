@@ -2330,6 +2330,47 @@ static void rx_breaks_pcm(void)
     printf("ok C3: AAC arrival without a fed unit breaks the phone-pcm run\n");
 }
 
+/* G3 (adv17b codex D2, hy4 N-C3): AAC observed at a sample of a wireless session breaks the saved
+ * phone-pcm run then, not only at an orderly end (a drive ends with a power cut). Decoder debt stays. */
+static void rx_breaks_pcm_cut(void)
+{
+    char aac[512], shim[512];
+    const char *mode = getenv("WAA_STREAM_MODE");
+    snprintf(aac, sizeof aac, "%s/state", getenv("WAA_AAC_DIR"));
+    snprintf(shim, sizeof shim, "%s/state", getenv("WAA_DIR"));
+    put(shim, "gen=x seq=1 ready=1 xml=derived stream=aac xml_why=ok\n");
+    unlink(strike_path()); unlink(flag_path());
+    put(mode, "aac\n");
+    stream_set_boot("boot-1");
+    put(aac, "aacfix=1 gen=4242 sess=1 advert=aac path=none pcm_bytes=0 verdict=-\n");
+    stream_offer_start();
+    put(aac, "aacfix=1 gen=4242 sess=1 advert=aac path=pcm pcm_bytes=2457600 rescued=300 verdict=-\n");
+    stream_session_check("wireless"); /* PCM drive, cut */
+    CHECK(strstr(strike_text(), "pcm=1"), "no first vote: %s", strike_text());
+    stream_set_boot("boot-2");
+    put(aac, "aacfix=1 gen=4242 sess=2 advert=aac path=none pcm_bytes=0 verdict=-\n");
+    stream_offer_start();
+    put(aac, "aacfix=1 gen=4242 sess=2 advert=aac path=own own_rx=1 own_units=0 own_fail=build verdict=-\n");
+    stream_session_check("wireless"); /* AAC arrived, unfed; cut */
+    CHECK(access(strike_path(), F_OK), "AAC at the minute did not break the PCM run: %s", strike_text());
+    stream_set_boot("boot-3");
+    put(aac, "aacfix=1 gen=4242 sess=3 advert=aac path=none pcm_bytes=0 verdict=-\n");
+    stream_offer_start();
+    put(aac, "aacfix=1 gen=4242 sess=3 advert=aac path=pcm pcm_bytes=2457600 rescued=300 verdict=-\n");
+    stream_session_check("wireless");
+    CHECK(!strcmp(mode_text(), "aac\n") && strstr(strike_text(), "pcm=1"), "two PCM drives apart were joined: %s / %s",
+          mode_text(), strike_text());
+    /* decoder debt survives; the early sample breaks the run too */
+    put_strike("n=1 boot=boot-0 pcm=1 why=own-noout\n");
+    stream_set_boot("boot-4");
+    put(aac, "aacfix=1 gen=4242 sess=4 advert=aac path=none pcm_bytes=0 verdict=-\n");
+    stream_offer_start();
+    put(aac, "aacfix=1 gen=4242 sess=4 advert=aac path=own own_rx=60 own_units=60 verdict=-\n");
+    stream_early_sample("wireless");
+    CHECK(!strcmp(strike_text(), "n=1 boot=boot-0 pcm=0 why=own-noout\n"), "the early sample: %s", strike_text());
+    printf("ok G3: AAC seen at a sample breaks the phone-pcm run, decoder debt kept\n");
+}
+
 /* C2 (adv17 codex F3b): at a session end only the second strike's write fails. The durable record still
  * says n=1, so nothing may lower the mode from the proposed count (it used to write `stock why=own-noout`,
  * the detailed reason, beside n=1). The one canonical verdict mode write is finish_lowering's aac-dead. */
@@ -2638,6 +2679,8 @@ int main(int argc, char **argv)
         setup_lower();
     else if (argc > 1 && !strcmp(argv[1], "clearpoll"))
         clear_and_poll();
+    else if (argc > 1 && !strcmp(argv[1], "rxcut"))
+        rx_breaks_pcm_cut();
     else if (argc > 1 && !strcmp(argv[1], "rxbreakspcm"))
         rx_breaks_pcm();
     else if (argc > 1 && !strcmp(argv[1], "endstrikefail"))

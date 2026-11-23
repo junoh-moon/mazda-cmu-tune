@@ -297,7 +297,8 @@ count. The second one writes `stock why=phone-pcm`, at that session's first minu
 run is capped at 2 there as at the end; a drive normally ends in a power cut, so no end runs), and a
 durable `pcm=2` that a cut left with the mode still `aac` is finished at the next minute sample or
 daemon start with one `stream_selftest_repair mode=stock why=phone-pcm pcm=2` row. A later wireless session with AAC units
-(`own_units > 0`, or AAC received but never fed, `own_rx > 0`; no PCM in the AAC sink) breaks the run and sets `pcm=0`, even when that session was
+(`own_units > 0`, or AAC received but never fed, `own_rx > 0`; no PCM in the AAC sink) breaks the run and sets `pcm=0`
+(only that field: decoder debt stays) at the early sample, a minute sample or its end, whichever sees it first, even when that session was
 not healthy enough to clear a strike. Connection misses (`derived-no-connect`) are also wireless-only
 in every branch, including when the adapter's state file is unavailable.
 

@@ -659,6 +659,25 @@ static int record_verdict(const char *why, long long at, const char *session, co
     return ok ? n : was; /* C2: the committed count, never the proposed one */
 }
 
+/* C3/G3: AAC from the phone in this wireless session (fed units, or AAC that arrived unfed: own_rx) with no
+ * PCM vote of its own: an earlier PCM session's run is stale. Only the pcm field is cleared (decoder debt
+ * stays). One operation for the early/minute samples and the end: 1 when it tried a write. */
+static int pcm_run_break(const struct stream_in *in, int n, int *pcm, const char *boot, const char *why)
+{
+    if (!in->wireless || !in->accepted || !(in->own_units > 0 || in->rx > 0) || in->pcm_run || !*pcm)
+        return 0;
+    if (!(n ? strike_write_backed(n, boot, 0, why) : strike_remove()))
+        *pcm = 0;
+    return 1;
+}
+static void pcm_run_sample(const struct stream_in *in)
+{
+    int n, pcm;
+    char boot[48], why[24];
+    strike_read(&n, boot, &pcm, why);
+    pcm_run_break(in, n, &pcm, boot, why);
+}
+
 /* A wireless offer starts (before the phone can connect), and once at the daemon's start: the adapter's counts
  * so far are not its session's (a wired session in the same start, an earlier offer, an earlier daemon) */
 int stream_offer_start(void)
@@ -1246,6 +1265,7 @@ void stream_early_sample(const char *session)
     if (strcmp(in.offer, "-") || in.slot_moved || in.reactivated)
         stream_repair_row(&in, "early");
     stream_setup_check(&in, session, 0);
+    pcm_run_sample(&in); /* G3 */
 }
 
 void stream_minute_row(const char *session)
@@ -1276,7 +1296,8 @@ void stream_session_check(const char *session)
         int n, pcm;
         char boot[48], why[24];
         strike_read(&n, boot, &pcm, why);
-        strike_clear_healthy(&in, &n, &pcm, boot);
+        if (!strike_clear_healthy(&in, &n, &pcm, boot))
+            pcm_run_break(&in, n, &pcm, boot, why); /* G3: at the minute, not only at an orderly end */
         /* H7: a phone-pcm vote reaches flash at the first minute sample, not
          * only at an orderly end (a drive ends with a power cut). pcm_run is
          * the saved count + 1, so after this write the file already holds it:
@@ -1340,23 +1361,17 @@ void stream_session_end(int accepted, int connected, const char *session)
     g_setup_pending = 0;
     follow_close();
     {
-        int n, pcm, cleared_pcm = 0;
+        int n, pcm, broke = 0;
         char boot[48], why[24];
         strike_read(&n, boot, &pcm, why);
         if (!strike_clear_healthy(&in, &n, &pcm, boot)) {
-            /* D6: two WIRELESS PCM sessions in a row. AAC units in this session, or AAC that arrived
-             * unfed (own_rx, C3), with no PCM sent into the AAC-only sink, break the run: the phone used AAC here, so an earlier PCM session is stale. */
-            if (in.wireless && in.accepted && (in.own_units > 0 || in.rx > 0) && !in.pcm_run && pcm) {
-                pcm = 0;
-                cleared_pcm = 1;
-            }
+            /* D6: two WIRELESS PCM sessions in a row; AAC in this session breaks the run (C3/G3) */
+            broke = pcm_run_break(&in, n, &pcm, boot, why);
             if (in.pcm_run)
                 pcm = in.pcm_run > 2 ? 2 : in.pcm_run;
         }
-        if (in.wireless && (pcm || n))
+        if (!broke && in.wireless && (pcm || n))
             strike_write_backed(n, boot, pcm, why);
-        else if (cleared_pcm)
-            strike_remove();
     }
     int changed = !verdict_lowered && have && (strcmp(out.next, in.file_mode) || out.misses != in.misses);
     int wrote = changed && !mode_write_backed(out.next, out.misses, out.why);

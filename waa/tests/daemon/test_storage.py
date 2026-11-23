@@ -1457,7 +1457,7 @@ class Storage(unittest.TestCase):
             f"video transport=wireless n={c3} idle={c3} lost=99999 in={c3}/{c3}/{c3}/{c3} out={c3}/{c3}/{c3}/{c3}"
             f" in_lt={c3}/{c3}/{c3}@{t} out_lt={c3}/{c3}/{c3}@{t} all={c3}/{c3}/{c3}/{c3} zero={c3}/{c3}@{t}"
             f" frames=99999/99999 burst_kib=99999@{t} fmax_kib=9999 b500={c3}/99999@{t} span=9999"
-            f" g={c3}/{c3}/{c3} keys={c3}") + 1
+            f" g={c3}/{c3}/{c3} keys={c3} first={t}") + 1  # first=: once a session (C12)
         # link (resources.c link_minute): kbit/s 5 digits, a queue 7, minute deltas 7, signal -100, six
         # driver_state reads a minute, BCA statuses 2 digits, the daemon's CPU ms of a minute 5
         d7 = "9" * 7

@@ -99,6 +99,20 @@ class VideoRows(unittest.TestCase):
                                 "t 161500", "s wireless minute"])
         self.assertFalse([r for r in rows if r[1].startswith("video_worst ")], rows)
 
+    def test_first_picture_on_the_first_minute_row(self):
+        """C12 (adv17 fable F11): the time of the first picture (first_ms) was only on the end row, which a
+        power cut never reaches. The session's first minute row with a picture carries it once (once per preload record)."""
+        ones = {s: 30 for s in range(100, 160)}
+        a = state(160, ones, ones, ones, ones, first_ms=100500)
+        later = {s: 30 for s in range(160, 220)}
+        b = state(220, later, later, later, later, first_ms=100500)
+        rows = self.run_script(["t 100000", "s wireless active", f"w {a}", "t 161500", "s wireless minute",
+                                f"w {b}", "t 221500", "s wireless minute"])
+        minutes = [r[1] for r in rows if r[1].startswith("video transport=wireless n=")]
+        self.assertEqual(len(minutes), 2, rows)
+        self.assertTrue(minutes[0].endswith(" first=100500"), minutes[0])
+        self.assertNotIn(" first=", minutes[1])
+
     def test_gap_deltas_restart_with_a_new_record(self):
         """H8 note (adv17): g= and keys= are deltas of the preload record's cumulative counts. A new record
         (the next session's sid, or a new aap_service's pid) counts from zero: its first minute must not be
@@ -172,7 +186,7 @@ class VideoRows(unittest.TestCase):
                        "burst_kib=20@160000 fmax_kib=15 g=0/0/0 keys=0"],
             ["401500", "video transport=wireless n=63 idle=0 lost=118 in=30/30/30/30 out=30/30/30/30 "
                        "in_lt=0/0/0@337000 out_lt=0/0/0@337000 all=30/30/30/30 zero=0 frames=1890/1890 "
-                       "burst_kib=50@337000 fmax_kib=10 b500=30/700@350000 span=400 g=5/2/1 keys=12"],
+                       "burst_kib=50@337000 fmax_kib=10 b500=30/700@350000 span=400 g=5/2/1 keys=12 first=100500"],
             # gaps written once, when their following second is complete (3 s), at most three a minute,
             # longest first: the one at 340 s waits for the end with the one at 399.5 s
             ["401500", "video_gap sid=3 at=350000 ms=612 size=48213 before=25/176 after=30/390 key=1 "

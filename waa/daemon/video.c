@@ -46,6 +46,7 @@ static struct {
     long long rep[4]; /* pid, sid, frames, out of the record last written as video_session */
     long long gap_pid, gap_sid, out_done; /* the record whose gaps are written; display gaps up to this time */
     long long worst_at;                   /* H8: newest second already written as video_worst */
+    long long first_shown;                /* C12: the first_ms already written on a minute row */
     long long written[32];                /* the times of its arrival gaps already written (a ring) */
     unsigned nwritten;
     int last;     /* the latest read_state: 0 read, 1 absent, -1 unusable */
@@ -316,11 +317,14 @@ static void minute_row(int end)
             if (d[i] < 0) d[i] = 0;
         long long dk = keys - base_keys;
         if (dk < 0) dk = 0;
-        /* first_ms is a session constant (already on video_session at the end);
-         * leave it off the minute row so the ordinary car minute stays under 70%. */
-        (void)first_ms;
         if (at < (int)sizeof row - 40)
             at += snprintf(row + at, sizeof row - at, " g=%lld/%lld/%lld keys=%lld", d[0], d[1], d[2], dk);
+        /* C12: first_ms is a record constant (on video_session at the end, which a power cut never
+         * reaches): once, on the first minute row that has it; the ordinary minute stays as is */
+        if (first_ms > 0 && first_ms != vd.first_shown && at < (int)sizeof row - 20) {
+            at += snprintf(row + at, sizeof row - at, " first=%lld", first_ms);
+            vd.first_shown = first_ms;
+        }
         memcpy(base_g, (long long[]){g100, g250, g500}, sizeof base_g);
         base_keys = keys;
     }

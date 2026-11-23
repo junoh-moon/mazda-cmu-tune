@@ -1224,6 +1224,7 @@ class Storage(unittest.TestCase):
         "hz": 4, "playing": 1, "key": 1, "context": 151, "advert": 5, "path": 5, "session": 8,
         "stream_selftest": 64, "stream_selftest_result": 4, "gen": 5, "sess": 8, "switch_why": 12,
         "own_sched": 15, "own_aff": 10, "boot": 36, "n": 1, "u7": 7, "l10": 10,
+        "own_fail": 9, "strike_boot": 5, "xml_why": 15,
     }
     FIELD = {  # field name -> width class, per conversion of that field in order
         "aac_frames": "counter", "aac_starts": "counter", "gap200": "counter", "gap1000": "counter",
@@ -1242,9 +1243,24 @@ class Storage(unittest.TestCase):
         "switch_why": "switch_why", "verdict_why": "why", "own_sched": "own_sched", "own_aff": "own_aff",
         "idle_err": "counter", "own_err": "counter", "verdict": "why", "verdict_ms": "time", "boot": "boot", "n": "n",
         "strike": "n", "own_rebuild": "u7", "stop_ms_max": "l10", "dev_nz": "l10", "own_nz": "u7",
+        "own_skip": "u7", "own_fail": "own_fail", "strike_boot": "strike_boot", "pcm": "n", "first_why": "why",
+    }
+    # The preload saturates every numeric state key (U7/L10 in aacfix.c:publish_locked), so the stream rows
+    # carry bounded counts, not the %u envelope the conservative classes above assume. Using the real widths
+    # is what leaves room for own_skip/own_fail under storage.c's 383-byte cut (adv16 opus-b item 10d).
+    REAL = {
+        "aac_frames": "u7", "aac_err": "u7", "aac_starts": "u7", "aac_bytes": "l10", "pcm_bytes": "l10",
+        "audio_ms": "l10", "gap200": "u7", "gap1000": "u7", "gap_max": "l10", "gap_at": "l10",
+        "push_wait": "u7", "wait_run": "u7", "misses": "u7", "sess": "u7", "idle_err": "u7",
+        "own_units": "u7", "own_pcm": "l10", "own_first_ms": "l10", "rescued": "u7", "resc_ok": "u7",
+        "resc_wait": "u7", "own_wait": "u7", "own_drop": "u7", "own_cpu_ms": "u7", "first_write_ms": "l10",
+        "win_units": "u7", "win_out": "l10", "xrun": "u7", "own_q_max": "u7", "own_rebuild": "u7",
+        "stop_ms_max": "l10", "dev_nz": "l10", "own_nz": "u7", "own_skip": "u7",
     }
     TAILS = {  # the optional %s fields at a row's end: their longest text
-        "stream": [" write=failed"],
+        # a stock start never rewrites the mode, so xml_why and write=failed cannot both be on this row
+        "stream": [" xml_why=derived-corrupt"],
+        "stream-aac": [" sample=minute"], "stream-aac2": [" sample=minute"],
         "vwin": [" video_pid=99999", " excused=", "shim-identity-changed", " write=failed"],
         "resources": [" temp_c=-99 temp_ms=999"],
         "video_gap": [" ", "x" * 150],
@@ -1269,7 +1285,7 @@ class Storage(unittest.TestCase):
                 self.assertEqual(piece, "%s", f"{kind}: the tail is not a %s")
                 out.append(tail_at[i])
                 continue
-            cls = self.FIELD.get(name, name)
+            cls = (self.REAL if kind.startswith("stream") else self.FIELD).get(name, self.FIELD.get(name, name))
             if isinstance(cls, tuple):
                 cls = cls[min(index, len(cls) - 1)]
             self.assertIn(cls, self.WIDTH, f"{kind}: field {name} has no width")
@@ -1300,6 +1316,11 @@ class Storage(unittest.TestCase):
                 # widths the preload prints (U7/L10), not the older conservative 8/11/12 classes.
                 for key in ("own_rebuild=", "stop_ms_max=", "dev_nz=", "own_nz="):
                     self.assertIn(key, fmts[0], f"stream-aac2 is missing {key}")
+            if kind == "stream-aac":
+                # own_skip fits here (own_fail does not); on stream-aac2 it would cut sample=minute.
+                self.assertIn("own_skip=", fmts[0], "stream-aac is missing own_skip")
+            if kind == "stream":
+                self.assertIn("own_fail=", fmts[0], "stream is missing own_fail")
             widest[kind] = max(self.row_max(kind, f) for f in fmts)
         # video (video.c minute_row): n/idle <= 128 s, lost <= 5 digits, frames a second 3 digits, the sums of
         # 128 s 5, KiB a second 5, a frame's KiB 4, times 11

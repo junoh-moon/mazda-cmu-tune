@@ -614,7 +614,7 @@ class Trial(unittest.TestCase):
         mark = len(self.log())
         state.write_text("gen=4242 sess=1 advert=aac path=none own_pcm=0 verdict=aac-dead "
                          "verdict_why=own-noout win_units=235 win_out=0 verdict_ms=4321\n")
-        wait_for(lambda: "stream_verdict why=own-noout strike=1 at=4321" in self.log()[mark:], 3)
+        wait_for(lambda: "stream_verdict why=own-noout first_why=- strike=1 at=4321" in self.log()[mark:], 3)
         self.assertEqual(mode.read_text(), "aac\n")
         self.assertNotIn("shim_ended", self.log()[mark:], "the verdict ended the session")
         # another boot, same producer: the second strike lowers the mode
@@ -624,7 +624,7 @@ class Trial(unittest.TestCase):
         state.write_text("gen=4242 sess=2 advert=aac path=none own_pcm=0 verdict=aac-dead "
                          "verdict_why=own-noout win_units=235 win_out=0 verdict_ms=4321\n")
         wait_for(lambda: mode.read_text() == "stock\nwhy=aac-dead\n", 3)
-        self.assertRegex(self.log()[mark:], r"stream_verdict why=own-noout strike=2 at=4321 session=wireless")
+        self.assertRegex(self.log()[mark:], r"stream_verdict why=own-noout first_why=own-noout strike=2 at=4321 session=wireless")
         print("aac verdict: strike 1 in 2 s keeps aac; strike 2 lowers, session still up", flush=True)
         tcp.close()
 
@@ -643,7 +643,7 @@ class Trial(unittest.TestCase):
         self.logged("transport=wired sample=end")
         time.sleep(1.2)
         self.assertEqual(mode.read_text(), "aac\n", "a wired PCM session counted as phone-pcm")
-        self.assertIn("stream-aac gen=4242 sess=1 advert=aac path=pcm own_units=0 own_pcm=0 own_first_ms=-1 "
+        self.assertIn("stream-aac gen=4242 sess=1 advert=aac path=pcm own_units=0 own_pcm=0 own_skip=0 own_first_ms=-1 "
                       "own_err=0 own_wait=0 rescued=300 resc_ok=300 resc_wait=0 switch=0 switch_why=- verdict=- "
                       "verdict_why=- offer_why=- session=wired", self.log())
         print("aac wired: rescued PCM judged as wired, mode stays aac, session=wired row", flush=True)

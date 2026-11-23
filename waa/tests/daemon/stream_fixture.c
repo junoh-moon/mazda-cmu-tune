@@ -308,16 +308,16 @@ static void arrivals(const char *aac)
     put(aac, AAC8 "wrapped=50 pcm_media_pushes=0 aac_bytes=20000 pcm_bytes=0 audio_ms=1066 gap200=1 gap1000=0 "
                   "gap_max=420 gap_at=123456");
     stream_session_end(1, 1, "wireless");
-    CHECK(last_row("aac_frames=0 aac_err=0 aac_starts=0 playing=0 next=aac why=- misses=0 aac_bytes=20000 pcm_bytes=0 "
+    CHECK(last_row("aac_frames=0 aac_err=0 aac_starts=0 playing=0 next=aac why=- own_fail=- misses=0 aac_bytes=20000 pcm_bytes=0 "
                   "audio_ms=1066 gap200=1 gap1000=0 gap_max=420 gap_at=123456 push_wait=0 wait_run=0"), "the first arrival row");
     put(aac, AAC8 "wrapped=2850 pcm_media_pushes=0 aac_bytes=1220000 pcm_bytes=0 audio_ms=61066 gap200=4 gap1000=2 "
                   "gap_max=2600 gap_at=170000");
     stream_session_end(1, 1, "wireless");
-    CHECK(last_row("aac_frames=2800 aac_err=0 aac_starts=0 playing=0 next=aac why=- misses=0 aac_bytes=1200000 pcm_bytes=0 "
+    CHECK(last_row("aac_frames=2800 aac_err=0 aac_starts=0 playing=0 next=aac why=- own_fail=- misses=0 aac_bytes=1200000 pcm_bytes=0 "
                   "audio_ms=60000 gap200=3 gap1000=2 gap_max=2600 gap_at=170000 push_wait=0 wait_run=0"), "deltas and the new longest gap");
     /* nothing arrived since: the old longest gap is not repeated */
     stream_session_end(1, 1, "wireless");
-    CHECK(last_row("aac_frames=0 aac_err=0 aac_starts=0 playing=0 next=aac why=- misses=0 aac_bytes=0 pcm_bytes=0 "
+    CHECK(last_row("aac_frames=0 aac_err=0 aac_starts=0 playing=0 next=aac why=- own_fail=- misses=0 aac_bytes=0 pcm_bytes=0 "
                   "audio_ms=0 gap200=0 gap1000=0 gap_max=0 gap_at=- push_wait=0 wait_run=0"), "a stale longest gap was reported again");
     put(aac, AAC8 "wrapped=2850 pcm_media_pushes=500 aac_bytes=1220000 pcm_bytes=4096000 audio_ms=82399 gap200=4 "
                   "gap1000=2 gap_max=310 gap_at=250000");
@@ -342,7 +342,7 @@ static void files(void)
     put(aac, "aacfix=1 pid=7 resolved=1 aac_players=1 starts=2 configs=2 wrapped=310 errors=0 push_fail=0 oversize=0 "
              "no_config=0 bad_config=0 playing=2 start_ms=5 playing_ms=6\n");
     stream_session_end(1, 1, "wireless");
-    CHECK(has_row("stream mode=aac xml=derived media=aac aac_frames=300 aac_err=0 aac_starts=1 playing=1 next=aac why=- misses=0 "
+    CHECK(has_row("stream mode=aac xml=derived media=aac aac_frames=300 aac_err=0 aac_starts=1 playing=1 next=aac why=- own_fail=- misses=0 "
                   "aac_bytes=0 pcm_bytes=0 audio_ms=0 gap200=0 gap1000=0 gap_max=0 gap_at=- push_wait=0 wait_run=0\n"),
           "row of a good AAC session missing (an older adapter state without the arrival fields reads as none)");
     CHECK(!strcmp(mode_text(), "aac\n"), "mode changed: %s", mode_text());
@@ -354,7 +354,7 @@ static void files(void)
     /* the running start keeps what the shim chose: a later session of it still reports xml=derived, and
      * the lowered file stays (nothing writes aac again: no installer path writes it) */
     stream_session_end(1, 1, "wireless");
-    CHECK(has_row("stream mode=aac xml=derived media=none aac_frames=0 aac_err=0 aac_starts=0 playing=0 next=stock why=- misses=0"),
+    CHECK(has_row("stream mode=aac xml=derived media=none aac_frames=0 aac_err=0 aac_starts=0 playing=0 next=stock why=- own_fail=- misses=0"),
           "second session row");
     CHECK(!strcmp(mode_text(), "stock\nwhy=aac-error\n"), "lifted: %s", mode_text());
     /* never created: TURN OFF removed it */
@@ -391,7 +391,7 @@ static void files(void)
     put(aac, "aacfix=1 pid=10 resolved=1 aac_players=1 advert=aac path=pcm rescued=900 starts=0 wrapped=0\n");
     stream_offer_start(); /* the wired PCM above came before this offer */
     stream_session_end(1, 1, "wireless");
-    CHECK(!strcmp(mode_text(), "aac\n") && last_row("next=aac why=- misses=0 aac_bytes=0 pcm_bytes=0 audio_ms=0 gap200=0 "
+    CHECK(!strcmp(mode_text(), "aac\n") && last_row("next=aac why=- own_fail=- misses=0 aac_bytes=0 pcm_bytes=0 audio_ms=0 gap200=0 "
           "gap1000=0 gap_max=0 gap_at=- push_wait=0 wait_run=0"), "PCM from before the offer charged to it: %s", mode_text());
     /* SPEC2: two wireless PCM sessions in a row, not one, settle on phone-pcm */
     put(aac, "aacfix=1 pid=10 resolved=1 aac_players=1 advert=aac path=pcm rescued=1000 starts=0 wrapped=0\n");
@@ -416,13 +416,13 @@ static void files(void)
              "no_config=0 wrapped=0 adts=0 oversize=0 push_fail=0 errors=0 playing=0 start_ms=0 playing_ms=0 "
              "pcm_bytes=21823488\n");
     stream_session_end(1, 1, "wireless");
-    CHECK(has_row("media=pcm aac_frames=0 aac_err=0 aac_starts=0 playing=0 next=aac why=- misses=0 aac_bytes=0 "
+    CHECK(has_row("media=pcm aac_frames=0 aac_err=0 aac_starts=0 playing=0 next=aac why=- own_fail=- misses=0 aac_bytes=0 "
                   "pcm_bytes=21823488 "), "the first rescued PCM session row");
     put(aac, "aacfix=1 pid=12 resolved=1 aac_players=1 advert=aac path=pcm rescued=3000 starts=0 configs=0 bad_config=0 "
              "no_config=0 wrapped=0 adts=0 oversize=0 push_fail=0 errors=0 playing=0 start_ms=0 playing_ms=0 "
              "pcm_bytes=24576000\n");
     stream_session_end(1, 1, "wireless");
-    CHECK(has_row("media=pcm aac_frames=0 aac_err=0 aac_starts=0 playing=0 next=stock why=phone-pcm misses=0 aac_bytes=0 "),
+    CHECK(has_row("media=pcm aac_frames=0 aac_err=0 aac_starts=0 playing=0 next=stock why=phone-pcm own_fail=- misses=0 aac_bytes=0 "),
           "the second rescued PCM session row");
     CHECK(!strcmp(mode_text(), "stock\nwhy=phone-pcm\n"), "mode after two car PCM sessions: %s", mode_text());
     /* the latest Start's first audio (unit_ms) is what PLAYING is judged against, ADTS frames included */
@@ -461,7 +461,7 @@ static void repair_rows(void)
              "no_config=0 wrapped=0 adts=0 oversize=0 push_fail=0 errors=0 playing=0 start_ms=0 playing_ms=0 "
              "pcm_bytes=24576000 armed=1 pcm_starts=4 slot_moved=1 reactivated=0 offer=aac first=aac\n");
     stream_session_end(1, 1, "wireless");
-    CHECK(has_row("media=pcm aac_frames=0 aac_err=0 aac_starts=0 playing=0 next=stock why=phone-pcm misses=0 ")
+    CHECK(has_row("media=pcm aac_frames=0 aac_err=0 aac_starts=0 playing=0 next=stock why=phone-pcm own_fail=- misses=0 ")
           && has_row("stream-repair media_player=pcm slot_moved=1 reactivated=0 armed=1 offer=aac first=aac defaulted=0 asc=- unknown=0"),
           "the slot repair's row after the car's PCM session");
     CHECK(!strcmp(mode_text(), "stock\nwhy=phone-pcm\n"), "mode after the car's PCM session: %s", mode_text());
@@ -473,7 +473,7 @@ static void repair_rows(void)
     put(aac, "aacfix=1 pid=13 resolved=1 aac_players=0 pcm_media_players=1 starts=0 wrapped=0 pcm_media_pushes=900 "
              "pcm_starts=1 armed=0 offer=stock first=-\n");
     stream_session_end(1, 1, "wireless");
-    CHECK(has_row("media=pcm aac_frames=0 aac_err=0 aac_starts=0 playing=0 next=aac why=slot-unarmed misses=0 ")
+    CHECK(has_row("media=pcm aac_frames=0 aac_err=0 aac_starts=0 playing=0 next=aac why=slot-unarmed own_fail=- misses=0 ")
           && last_row_any("stream-repair media_player=pcm slot_moved=0 reactivated=0 armed=0 offer=stock first=-"
                        " defaulted=0 asc=- unknown=0"),
           "the slot-unarmed row");
@@ -495,8 +495,8 @@ static void repair_rows(void)
     stream_offer_start();
     put(aac, "aacfix=1 pid=14 resolved=1 pcm_media_players=1 pcm_media_pushes=500 pcm_starts=1 armed=1\n");
     stream_session_end(1, 1, "wireless");
-    CHECK(last_row_any("stream mode=stock xml=stock media=pcm aac_frames=0 aac_err=0 aac_starts=0 playing=0 next=aac why=- misses=0 aac_bytes=0 pcm_bytes=0 audio_ms=0 gap200=0 gap1000=0 gap_max=0 "
-                       "gap_at=- push_wait=0 wait_run=0"), "a stream-repair row in a stock start");
+    CHECK(last_row_any("stream mode=stock xml=stock media=pcm aac_frames=0 aac_err=0 aac_starts=0 playing=0 next=aac why=- own_fail=- misses=0 aac_bytes=0 pcm_bytes=0 audio_ms=0 gap200=0 gap1000=0 gap_max=0 "
+                       "gap_at=- push_wait=0 wait_run=0 xml_why=mode-stock"), "xml_why on a stock row");
     printf("ok the slot repair's row: after the stream row of an AAC offer (media_player, slot moves, armed, offer, "
            "first), slot-unarmed keeps the file, none in a stock start\n");
 }
@@ -540,7 +540,7 @@ static void session_rows(void)
           "an AAC error in the session did not lower the mode at once: %s", mode_text());
     /* the session's end keeps it (not lifted, not rewritten) and its row says why */
     stream_session_end(1, 1, "wireless");
-    CHECK(!strcmp(mode_text(), "stock\nwhy=aac-error\n") && has_row("next=stock why=aac-error misses=0 "),
+    CHECK(!strcmp(mode_text(), "stock\nwhy=aac-error\n") && has_row("next=stock why=aac-error own_fail=- misses=0 "),
           "finish after the in-session lowering: %s", mode_text());
     /* the next session of the same start (the file says stock now): never judged again */
     stream_session_check("wireless");
@@ -587,7 +587,7 @@ static void session_rows(void)
              "win_units=235 win_out=0 verdict_ms=55555 switch=0\n");
     stream_verdict_check("wireless");
     CHECK(!strcmp(mode_text(), "aac\n") &&
-          has_row("stream_verdict why=own-noout strike=1 at=55555 session=wireless win_units=235 win_out=0"),
+          has_row("stream_verdict why=own-noout first_why=- strike=1 at=55555 session=wireless win_units=235 win_out=0"),
           "the first strike changed the mode or missed its row: %s", mode_text());
     stream_session_end(1, 1, "wireless");
     CHECK(!strcmp(mode_text(), "aac\n"), "the first strike was lifted: %s", mode_text());
@@ -612,7 +612,7 @@ static void session_rows(void)
     CHECK(!strcmp(mode_text(), "aac\n"), "phone-pcm judged in a wired session: %s", mode_text());
     stream_session_end(1, 1, "wired");
     CHECK(!strcmp(mode_text(), "aac\n") &&
-          has_row("stream-aac gen=4242 sess=1 advert=aac path=pcm own_units=0 own_pcm=0 own_first_ms=-1 "
+          has_row("stream-aac gen=4242 sess=1 advert=aac path=pcm own_units=0 own_pcm=0 own_skip=0 own_first_ms=-1 "
                   "own_err=0 own_wait=0 rescued=400 resc_ok=0 resc_wait=0 switch=0 switch_why=- verdict=- "
                   "verdict_why=- offer_why=- session=wired"),
           "a wired PCM session was judged as phone-pcm: %s", mode_text());
@@ -638,7 +638,7 @@ static void session_rows(void)
     stream_session_check("wireless");
     stream_session_end(1, 1, "wireless");
     CHECK(!strcmp(mode_text(), "aac\n") &&
-          has_row("stream-aac gen=- sess=0 advert=aac path=own own_units=900 own_pcm=1843200 own_first_ms=22 "
+          has_row("stream-aac gen=- sess=0 advert=aac path=own own_units=900 own_pcm=1843200 own_skip=0 own_first_ms=22 "
                   "own_err=0 own_wait=0 rescued=0 resc_ok=0 resc_wait=0 switch=0 switch_why=- verdict=- "
                   "verdict_why=- offer_why=- session=wireless"), "the healthy own-path row: %s", mode_text());
     printf("ok the in-session judgement: a broken AAC session writes stock at the minute sample (error, not playing, "
@@ -657,22 +657,22 @@ static void real_state_lines(void)
     static const struct { const char *what, *baseline, *line, *want_mode, *want_row; } cases[] = {
         {"own", "aacfix=1 pid=30 offer=aac advert=aac path=none verdict=-\n",
          "aacfix=1 pid=30 starts=0 wrapped=0 adts=0 errors=0 playing=0 offer=aac offer_why=- advert=aac "
-                "path=own own_units=142 own_pcm=573440 own_first_ms=122 own_err=0 own_wait=0 rescued=140 switch=0 "
+                "path=own own_units=142 own_pcm=573440 own_skip=0 own_first_ms=122 own_err=0 own_wait=0 rescued=140 switch=0 "
                 "verdict=- verdict_ms=0",
          "aac\n", "media=aac aac_frames=142 aac_err=0 aac_starts=0 playing=0 next=aac why=-"},
         {"pcm", "aacfix=1 pid=32 offer=aac advert=aac path=none verdict=-\n",
          "aacfix=1 pid=32 starts=0 wrapped=0 adts=0 errors=0 playing=0 offer=aac offer_why=- advert=aac "
-                "path=pcm own_units=0 own_pcm=0 own_first_ms=-1 own_err=0 own_wait=0 rescued=71 switch=0 "
+                "path=pcm own_units=0 own_pcm=0 own_skip=0 own_first_ms=-1 own_err=0 own_wait=0 rescued=71 switch=0 "
                 "verdict=- verdict_ms=0",
          "aac\n", "media=pcm aac_frames=0 aac_err=0 aac_starts=0 playing=0 next=aac why=-"},
         {"verdict", "aacfix=1 pid=33 offer=aac advert=aac path=none verdict=-\n",
          "aacfix=1 pid=33 starts=1 wrapped=4 adts=0 errors=0 playing=0 offer=aac offer_why=- advert=pcm "
-                "path=none own_units=4 own_pcm=0 own_first_ms=-1 own_err=1 own_wait=0 rescued=0 switch=0 "
+                "path=none own_units=4 own_pcm=0 own_skip=0 own_first_ms=-1 own_err=1 own_wait=0 rescued=0 switch=0 "
                 "verdict=aac-dead verdict_ms=123456",
          "aac\n", "next=aac why=-"},
         {"selftest", "aacfix=1 pid=34 offer=stock advert=stock path=none verdict=-\n",
          "aacfix=1 pid=34 starts=0 wrapped=0 adts=0 errors=0 playing=0 offer=stock offer_why=selftest "
-                "advert=stock path=none own_units=0 own_pcm=0 own_first_ms=-1 own_err=0 own_wait=3 rescued=0 "
+                "advert=stock path=none own_units=0 own_pcm=0 own_skip=0 own_first_ms=-1 own_err=0 own_wait=3 rescued=0 "
                 "switch=0 verdict=- verdict_ms=0",
          "aac\n", "next=aac why=selftest"},
     };
@@ -688,7 +688,7 @@ static void real_state_lines(void)
         CHECK(!strcmp(mode_text(), cases[i].want_mode) && has_row(cases[i].want_row),
               "%s: mode=%s, no row %s", cases[i].what, mode_text(), cases[i].want_row);
         if (!strcmp(cases[i].what, "selftest"))
-            CHECK(has_row("stream-aac gen=- sess=0 advert=stock path=none own_units=0 own_pcm=0 own_first_ms=-1 "
+            CHECK(has_row("stream-aac gen=- sess=0 advert=stock path=none own_units=0 own_pcm=0 own_skip=0 own_first_ms=-1 "
                           "own_err=0 own_wait=3 rescued=0 resc_ok=0 resc_wait=0 switch=0 switch_why=- verdict=- "
                           "verdict_why=- offer_why=selftest session=wireless"),
                   "the refused offer's keys are missing from the stream-aac row");
@@ -744,7 +744,7 @@ static void strike_table(void)
     stream_verdict_check("wireless");
     stream_session_end(1, 1, "wireless");
     CHECK(!strcmp(mode_text(), "aac\n") && strstr(strike_text(), "n=1") && strstr(strike_text(), "boot=boot-1") &&
-          has_row("stream_verdict why=own-noout strike=1 at=55555 session=wireless win_units=235 win_out=0"),
+          has_row("stream_verdict why=own-noout first_why=- strike=1 at=55555 session=wireless win_units=235 win_out=0"),
           "boot 1 verdict: mode=%s strike=%s", mode_text(), strike_text());
     /* a second verdict in the same boot is not a second strike (flag) */
     stream_offer_start();
@@ -752,7 +752,7 @@ static void strike_table(void)
     stream_verdict_check("wireless");
     stream_session_end(1, 1, "wireless");
     CHECK(!strcmp(mode_text(), "aac\n") && strstr(strike_text(), "n=1") &&
-          has_row_count("stream_verdict why=own-noout strike=", 1), "two strikes in one boot: %s", strike_text());
+          has_row_count("stream_verdict why=own-noout first_why=- strike=", 1), "two strikes in one boot: %s", strike_text());
     /* boot 2: a healthy own session clears the strike */
     stream_set_boot("boot-2");
     unlink(flag_path()); stream_set_boot("boot-2"); /* a new boot sees an absent tmpfs flag */
@@ -781,8 +781,10 @@ static void strike_table(void)
     stream_offer_start();
     put(aac, VERDICT_LINE "\n");
     stream_verdict_check("wireless");
-    CHECK(!strcmp(mode_text(), "stock\nwhy=aac-dead\n") && strstr(strike_text(), "n=2"),
-          "the second strike did not lower the mode: %s / %s", mode_text(), strike_text());
+    CHECK(!strcmp(mode_text(), "stock\nwhy=aac-dead\n") && strstr(strike_text(), "n=2") &&
+          strstr(strike_text(), "why=own-noout") &&
+          has_row("stream_verdict why=own-noout first_why=own-noout strike=2"),
+          "the second strike did not lower the mode or name the first reason: %s / %s", mode_text(), strike_text());
     stream_session_end(1, 1, "wireless");
     CHECK(!strcmp(mode_text(), "stock\nwhy=aac-dead\n"), "the end lifted the second strike: %s", mode_text());
     /* a stale gen (another aap_service) adds nothing */
@@ -851,7 +853,7 @@ static void pcm_and_wired(void)
     put(aac, "aacfix=1 gen=4242 sess=2 advert=aac path=own own_units=142 own_pcm=573440 resc_ok=140 verdict=-\n");
     stream_session_end(1, 0, "wired");
     CHECK(!strcmp(mode_text(), "aac\n") && has_row("stream-aac gen=4242 sess=1 advert=aac path=own own_units=142 "
-          "own_pcm=573440 own_first_ms=-1 own_err=0 own_wait=0 rescued=0 resc_ok=140 resc_wait=0 switch=0 "
+          "own_pcm=573440 own_skip=0 own_first_ms=-1 own_err=0 own_wait=0 rescued=0 resc_ok=140 resc_wait=0 switch=0 "
           "switch_why=- verdict=- verdict_why=- offer_why=- session=wired"),
           "two wired sessions became misses: %s", mode_text());
     printf("ok phone-pcm needs two wireless sessions; two wired sessions are not connection misses\n");
@@ -915,7 +917,7 @@ static void minute_rows(void)
              "own_sched=1/0 own_aff=2 verdict=- verdict_ms=0 switch=0 start_ms=1 playing=0\n");
     stream_session_check("wireless");
     stream_minute_row("wireless"); /* main.c does both at each minute sample */
-    CHECK(has_row("stream-aac gen=4242 sess=1 advert=aac path=own own_units=142 own_pcm=573440 own_first_ms=122 "
+    CHECK(has_row("stream-aac gen=4242 sess=1 advert=aac path=own own_units=142 own_pcm=573440 own_skip=0 own_first_ms=122 "
                   "own_err=0 own_wait=0 rescued=140 resc_ok=140 resc_wait=0 switch=0 switch_why=- verdict=- "
                   "verdict_why=- offer_why=- session=wireless sample=minute") &&
           has_row("stream-aac2 gen=4242 sess=1 verdict_ms=0 own_drop=0 own_cpu_ms=1234 first_write_ms=150 win_units=0 win_out=0 "
@@ -983,10 +985,10 @@ static void v3_state(void)
     stream_offer_start();
     pad_v3_line(aac, V3_VERDICT_BASE);
     stream_verdict_check("wireless");
-    CHECK(has_row("stream_verdict why=aac-unknown-player strike=1 at=55555 session=wireless win_units=235 win_out=0"),
+    CHECK(has_row("stream_verdict why=aac-unknown-player first_why=- strike=1 at=55555 session=wireless win_units=235 win_out=0"),
           "the 2040-byte v3 verdict line was ignored (no full verdict word / no state at all): %s", mode_text());
     stream_session_end(1, 1, "wireless");
-    CHECK(has_row("stream-aac gen=4242 sess=1 advert=pcm path=none own_units=235 own_pcm=0 own_first_ms=-1 "
+    CHECK(has_row("stream-aac gen=4242 sess=1 advert=pcm path=none own_units=235 own_pcm=0 own_skip=0 own_first_ms=-1 "
                   "own_err=1 own_wait=0 rescued=0 resc_ok=0 resc_wait=0 switch=0 switch_why=- "
                   "verdict=aac-unknown-player verdict_why=- offer_why=- session=wireless") &&
           has_row("stream-aac2 gen=4242 sess=1 verdict_ms=55555 own_drop=0 own_cpu_ms=12 first_write_ms=-1 "
@@ -999,7 +1001,7 @@ static void v3_state(void)
     stream_offer_start();
     pad_v3_line(aac, V3_HEALTHY_BASE);
     stream_minute_row("wireless");
-    CHECK(has_row("stream-aac gen=4242 sess=1 advert=aac path=own own_units=142 own_pcm=573440 own_first_ms=122 "
+    CHECK(has_row("stream-aac gen=4242 sess=1 advert=aac path=own own_units=142 own_pcm=573440 own_skip=0 own_first_ms=122 "
                   "own_err=0 own_wait=0 rescued=0 resc_ok=140 resc_wait=0 switch=0 switch_why=- verdict=- "
                   "verdict_why=- offer_why=- session=wireless sample=minute") &&
           has_row("stream-aac2 gen=4242 sess=1 verdict_ms=0 own_drop=0 own_cpu_ms=12 first_write_ms=-1 "
@@ -1016,7 +1018,7 @@ static void v3_state(void)
              "win_units=141 win_out=0 verdict_ms=4321\n");
     stream_verdict_check("wireless");
     CHECK(!strcmp(mode_text(), "aac\n") &&
-          has_row("stream_verdict why=he-aac strike=1 at=4321 session=wireless win_units=141 win_out=0"),
+          has_row("stream_verdict why=he-aac first_why=- strike=1 at=4321 session=wireless win_units=141 win_out=0"),
           "aac-he was not kept as one strike: %s", mode_text());
     printf("ok the 2040-byte v3 line: every key read, the longest verdict and path words kept whole\n");
 }
@@ -1099,7 +1101,7 @@ static void session2(void)
     stream_offer_start();
     full_session_line(aac, 1, 3000, 3000ULL * 4096, 2900, 2900, 10, 5000, 100);
     stream_session_end(1, 1, "wireless");
-    CHECK(has_row("stream-aac gen=4242 sess=1 advert=aac path=own own_units=3000 own_pcm=12288000 own_first_ms=120 "
+    CHECK(has_row("stream-aac gen=4242 sess=1 advert=aac path=own own_units=3000 own_pcm=12288000 own_skip=0 own_first_ms=120 "
                   "own_err=0 own_wait=0 rescued=2900 resc_ok=2900 resc_wait=0"), "session 1's keys");
     /* the same aap_service: the preload reset S.* but kept growing C.*. The daemon used to subtract the
      * previous session's S.* values, so session 2 showed resc_ok=0, own_cpu_ms=0, dev_nz=0, own_nz=0. */
@@ -1107,7 +1109,7 @@ static void session2(void)
     stream_offer_start();
     full_session_line(aac, 2, 3600, 3600ULL * 4096, 3490, 590, 20, 4000, 100);
     stream_session_end(1, 1, "wireless");
-    CHECK(has_row("stream-aac gen=4242 sess=2 advert=aac path=own own_units=600 own_pcm=2457600 own_first_ms=120 "
+    CHECK(has_row("stream-aac gen=4242 sess=2 advert=aac path=own own_units=600 own_pcm=2457600 own_skip=0 own_first_ms=120 "
                   "own_err=0 own_wait=0 rescued=590 resc_ok=590 resc_wait=0") &&
           has_row("stream-aac2 gen=4242 sess=2 verdict_ms=0 own_drop=0 own_cpu_ms=20 first_write_ms=150 win_units=0 "
                   "win_out=0 xrun=0 own_q_max=3 own_rebuild=0 stop_ms_max=600 dev_nz=4000 own_nz=100"),
@@ -1250,7 +1252,7 @@ static void proc_cost(void)
     for (int i = 0; i < 50; i++)
         stream_verdict_check("wireless"); /* the state still carries the same verdict */
     CHECK(g_proc_walks == 0, "the 1 s poll walked /proc %d times after the strike was recorded", g_proc_walks);
-    CHECK(has_row_count("stream_verdict why=own-noout strike=", 1), "a second strike was recorded in this boot");
+    CHECK(has_row_count("stream_verdict why=own-noout first_why=- strike=", 1), "a second strike was recorded in this boot");
     printf("ok the verdict poll stops walking /proc after this boot's strike (50 polls: %d walks)\n", g_proc_walks);
 }
 
@@ -1276,9 +1278,36 @@ static void gen_change(void)
     setenv("WAA_AAP_PID", "5252", 1);
     stream_verdict_check("wireless");
     CHECK(strstr(strike_text(), "n=1") && !strcmp(mode_text(), "aac\n") &&
-          has_row("stream_verdict why=own-noout strike=1 at=55555 session=wireless"),
+          has_row("stream_verdict why=own-noout first_why=- strike=1 at=55555 session=wireless"),
           "the new process's session 1 was taken for a stale verdict: %s / %s", strike_text(), mode_text());
     printf("ok a new aap_service generation restarts the watched session number\n");
+}
+
+/* D10a: the startup row says what strike record this boot inherited, including a reason carried from an
+ * earlier boot and the old file with no why= field. */
+static void startup_row(void)
+{
+    const char *mode = getenv("WAA_STREAM_MODE");
+    unlink(strike_path()); unlink(flag_path());
+    put(mode, "aac\n");
+    put_strike("n=1 boot=boot-0 pcm=2 why=own-stall\n");
+    stream_set_boot("boot-1");
+    stream_selftest_start();
+    stream_selftest_reap(1);
+    CHECK(has_row(" strike=1 pcm=2 strike_boot=other why=own-stall"),
+          "the startup row did not show the strike carried from another boot");
+    /* a file written before why= existed stays valid, and an absent file is a clean zero */
+    put_strike("n=1 boot=boot-1 pcm=0\n");
+    stream_selftest_start();
+    stream_selftest_reap(1);
+    CHECK(has_row(" strike=1 pcm=0 strike_boot=same why=-"),
+          "an old strike file without why= was rejected");
+    unlink(strike_path());
+    stream_selftest_start();
+    stream_selftest_reap(1);
+    CHECK(has_row(" strike=0 pcm=0 strike_boot=none why=-"),
+          "an absent strike file was not shown as zero");
+    printf("ok the startup row carries the strike record (n, pcm, boot, reason)\n");
 }
 
 int main(int argc, char **argv)
@@ -1334,6 +1363,8 @@ int main(int argc, char **argv)
         proc_cost();
     else if (argc > 1 && !strcmp(argv[1], "genchange"))
         gen_change();
+    else if (argc > 1 && !strcmp(argv[1], "startuprow"))
+        startup_row();
     else if (argc > 1 && !strcmp(argv[1], "pcm"))
         pcm_and_wired();
     else if (argc > 1 && !strcmp(argv[1], "selftest-live")) {

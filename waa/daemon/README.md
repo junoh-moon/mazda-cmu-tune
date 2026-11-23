@@ -128,7 +128,7 @@ At attempt end, offer suspension, retirement, overflow and exit the daemon colle
 
 Budget **4 MiB for append logs** (two 2 MiB segments), plus **192 KiB** peak for two snapshots and the temporary replacement. Allow filesystem blocks, small private state and installation files separately. A process can emit a 6 KiB burst, then 56 bytes/s (201,600 bytes per session-hour; 48 before the wireless link rows of perf-20261122, which a car session at about 2.4 KB a minute would have brought within 5 % of the limit). A diagnostic storm produces a `log_rate_limited detail=volatile.snap` row; admission/teardown decisions still enter the in-memory snapshot tail. Rows have three priorities. The per-sample detail rows (`cpu`, `task`, `memory`, `irq`, `wlan`, `tcp`) are written only while 2 KiB of credit stay free. The key rows, listed in `storage.c` `log_key_row` (a session's boundaries from dial to end, its decisions and outcome, the start's own rows, the session's measurement rows and every kind naming a failure, timeout, unknown, unavailable, invalid or incident; `test_every_row_kind_the_daemon_writes_is_classified` fails on a row kind written by the sources that is neither key nor listed as ordinary), may borrow up to 8 KiB beyond the credit (`KEY_DEBT`), repaid at the sustained rate before anything else is written; the remaining chatty rows (`bca`, `lapse`, listener retries, the keeper's) use the credit as it stands. So when the budget runs short the detail goes first, then the chatty rows, and a session's rows last: four reconnects within a minute (`test_four_reconnects_in_a_minute_keep_every_session_row`, about 2.5 KB of rows each) keep every session's rows. The long-run rate stays 56 B/s and flash takes at most 8 KiB more once. The borrow is finite: one session from dial to `finish` writes about 2.2-2.5 KB of rows in the test's reconnects (measured on `test_four_reconnects_in_a_minute_keep_every_session_row`: 2,522 B the first, 2,239 B each after; the largest are `resources` 251 B, `stream` 206 B, `finish` 187 B), and a car session's start and end about 4 KB with the video, AP and Bluetooth rows. From full credit the burst and the borrow (6,144 + 8,192 = 14,336 B at once, plus 3,360 B a minute) hold 6 such test sessions at one instant and 7 within a minute, or 3 and 4 car sessions; after that the sustained rate carries one test session every 40 s (a car session every 70 s or so). Beyond that key rows are dropped, oldest credit first, and every drop is counted: the count goes beside the next row that fits, alone once a minute when a row is refused, and on the `finish`/`exit` row's `log_final` (below). The end-of-session `stream` row (~210-300 B) keeps its always-zero AAC fields in a stock start: `waa/tests/e2e/joined.py` and the tests read them by name, and an absent field is not read as zero there. `log_rate_limited dropped=<event rows> bulk=<detail rows>` counts the rows left out since the last count. It is written before the next row only when both fit that row's floor together (charged with it, so it never takes the borrow a key row needs); otherwise it waits for the next written row. A refused event or key row writes the pending count alone and uncharged, at most once a minute (`COUNT_ALONE_MS`, at most about 60 bytes a minute), so a long flood still shows its drops. A session's end (after `finish`) and the daemon's orderly exit (after `exit`) write `log_rate_limited dropped=<n> bulk=<n> end=<reason> [end_row=dropped]` uncharged when a count is pending or that row itself was refused (`log_final`, at most one per end, about 80 bytes), so the log never lacks both the outcome and the loss counts; only a power cut can still take a pending count. A session end within 10 s of the previous sample (a minute just written, or a session of a few seconds) writes `resources` and the `memory` end row (with the high-water marks) but no `wlan`, `tcp`, `irq`, `cpu` or `task` again: those few seconds of counters go with the next sample's baseline (a car end burst is about 3.6 KB with the AP's teardown and Bluetooth rows, 0.8 KB of it detail). Stable idle has no timed log rows or retention timer. Changes such as a dial, AP station transition or failure still produce rows. At two full segments the oldest segment is dropped and logging continues; a `log_rotated_unexported bytes=<n>` row records that older rows existed. The newest rows always stay, within the same 4 MiB on flash. Ten hours at the sustained limit use 2,016,000 bytes, which fit in one segment (less its 384-byte reserve, one 6 KiB burst and the 8 KiB the session rows may borrow): just after a rotation, when only the sealed segment is left, it still holds 10.1 h at the limit with the uncharged count row once a minute (the owner requires 10 h at all times; `test_one_segment_holds_ten_hours_at_the_limit` checks this on the constants). Both segments hold 20.8 h at the limit, and 26 h to 52 h of a car session at about 1.35 KB a minute (13 h to 26 h at the 2.7 KB of the rows before 2026-11-23). Until the 2026-11-22 change the segments were 1.25 MiB: 6.5 h at the limit after a rotation. What is guaranteed is per daemon process: one process writes at most the burst and the borrow at once (14,336 B) and 56 B/s after that, plus the uncharged rows (an archive keep's receipt, one per keep; the dropped count written alone, at most once a minute; `log_final`, at most one per session end or exit). A daemon restart starts with a full burst and borrow again, so a start that restarts the daemon often, or many keeps, shorten the 10 h accordingly. The legacy rule above (a sealed segment of 32 KiB or less lets the active one use the rest of the 4 MiB) can leave, after two rotations, a 32 KiB sealed segment where a 4 MB one was (adv14b2 codex L5; `test_reclaimed_legacy_segment_keeps_the_combined_cap` is that sequence). It needs a sealed segment of 32 KiB or less, which only builds before 2026-11-18 wrote: since then a segment is sealed at its full size (1.25 MiB, now 2 MiB, less 384 B), and the owner's exports of 2026-11-22 and 2026-11-23 hold no `daemon.log.1` at all, so it cannot occur on the owner's car and is left as it is. Beyond that the oldest rows are overwritten unless SAVE LOGS exported them first. Existing unexported segments spend part of the available budget.
 
-The ten-hour test uses the real sampler and writer with a simulated clock, two CPUs, seven IRQs, four userspace processes and eight kernel workers. Its per-hour byte costs (including start and end amortized over ten hours) are about 8,293 resources, 6,780 CPU, 2,880 task, 32 memory, 2,330 IRQ, 9,556 WLAN, 5,289 TCP, 7,810 link, 6,120 radio and 14,600 video. Stable session total is about **63,874 bytes/h** (168,655 before the compact detail rows of 2026-11-23), 18 B/s against the 56 B/s limit; the test fails if any row of the ten hours is rate-limited. The car's own mix is heavier: `test_car_session_fits_the_writer_budget` runs 30 minutes with the car's row counts and lengths (two CPUs, the car's seven matched interrupts with their names, ten sampled tasks, six watched processes, aap_service growing about 2 MB a minute as it did on the car, the receiver's queue and TCP_INFO every second) and every row of this build, with three long video gaps every minute and the two `stream-aac` minute rows of v3 (at their widest, 369 + 376 bytes): an ordinary minute is about 2,113 bytes (63 % of the 3,360-byte budget), a minute with three gap rows and their context about 2,964 (88 %), and the test fails on any rate-limited row or an ordinary minute above 70 % of the budget. A 30-minute session with minute rows loses no row. Connection and end rows are event-driven and share the same byte limit. This fixture measures text volume; the owner's IRQ names, process counts and counter widths can differ.
+The ten-hour test uses the real sampler and writer with a simulated clock, two CPUs, seven IRQs, four userspace processes and eight kernel workers. Its per-hour byte costs (including start and end amortized over ten hours) are about 8,293 resources, 6,780 CPU, 2,880 task, 32 memory, 2,330 IRQ, 9,556 WLAN, 5,289 TCP, 7,810 link, 6,120 radio and 14,600 video. Stable session total is about **63,874 bytes/h** (168,655 before the compact detail rows of 2026-11-23), 18 B/s against the 56 B/s limit; the test fails if any row of the ten hours is rate-limited. The car's own mix is heavier: `test_car_session_fits_the_writer_budget` runs 30 minutes with the car's row counts and lengths (two CPUs, the car's seven matched interrupts with their names, ten sampled tasks, six watched processes, aap_service growing about 2 MB a minute as it did on the car, the receiver's queue and TCP_INFO every second) and every row of this build, with three long video gaps every minute and the two `stream-aac` minute rows of v3 (at their real widest, 383 + 369 bytes): an ordinary minute is about 2,113 bytes (63 % of the 3,360-byte budget), a minute with three gap rows and their context about 2,964 (88 %), and the test fails on any rate-limited row or an ordinary minute above 70 % of the budget. A 30-minute session with minute rows loses no row. Connection and end rows are event-driven and share the same byte limit. This fixture measures text volume; the owner's IRQ names, process counts and counter widths can differ.
 
 ## Reading a parked trial
 
@@ -228,20 +228,28 @@ The verdict is not a switch. It is a **strike**, recorded only when the state's 
 process cannot undo a fresh INSTALL. The poll (once a second) and the session end use the same test.
 
 - A strike file `/data_persist/mx5-aa-dr/waa/aac-strike` holds ONE line:
-  `n=<1|2> boot=<boot id> pcm=<0..2>`. `n` is the strike count, `boot` the boot of the last strike,
-  and `pcm` the run of consecutive wireless PCM sessions. A per-boot tmpfs flag
+  `n=<1|2> boot=<boot id> pcm=<0..2> why=<reason of the latest strike>`. `n` is the strike count,
+  `boot` the boot of the last strike, `pcm` the run of consecutive wireless PCM sessions, and `why`
+  the reason that produced the latest strike (an older file without `why=` is still valid and reads as
+  `-`). A per-boot tmpfs flag
   `/tmp/waa-aac/strike-recorded` makes the recording idempotent: one strike per boot, and a daemon
   that starts with the flag already there adds nothing.
 - On a fresh verdict: if the stored boot differs from this boot, increment `n` (up to 2); on the same
   boot keep `n`. Write the file and the flag, and log
-  `stream_verdict why=<verdict_why> strike=<n> at=<verdict_ms> session=<wireless|wired> win_units=<n> win_out=<n> gen=<pid> sess=<n>`.
+  `stream_verdict why=<verdict_why> first_why=<reason stored for the previous strike> strike=<n> at=<verdict_ms> session=<wireless|wired> win_units=<n> win_out=<n> gen=<pid> sess=<n>`.
 - `n=1` keeps mode `aac`: this boot's later sessions still get PCM-only from the preload, but a reboot
   gets another chance. Only `n=2` **on a different boot** writes `stock why=aac-dead`.
-- A healthy AAC session end clears the strikes (file removed, `stream_strike cleared`). Health under
-  v3 is `path=own`, no verdict, `own_units ≥ 141`, `resc_ok > 0`, and decoded PCM at least half of what
-  the DECODED-ELIGIBLE units stand for: `own_pcm ≥ (own_units − own_drop) × 4096 / 2`. Units dropped to
-  bound the queue (`own_drop`) owe no PCM, so a catch-up burst is not judged as silence. Health is
-  recent, not lifetime: the preload re-checks every window of 141 fed units.
+- A healthy AAC session clears the strikes at the MINUTE sample as well as at the session end (file
+  removed with a directory fsync, one `stream_strike cleared` row, never one per minute). A drive
+  normally ends with the unit losing power, so no session end ever runs; without the minute clear any
+  two verdicts on two boots would keep the feature off for good. Health under v3 is `path=own`, no
+  verdict, `first_write_ms ≥ 0` (sound reached the media device), `own_units ≥ 141`, `resc_ok > 0`,
+  and decoded PCM at least half of what the DECODED-ELIGIBLE units stand for:
+  `own_pcm ≥ (own_units − own_drop) × 4096 / 2`. Units dropped to bound the queue (`own_drop`) owe no
+  PCM, so a catch-up burst is not judged as silence. The preload's `C.own_pcm += n` counts EVERY decoded
+  buffer, including units later discarded to keep the newest audio (`own_skip`): skipped units still
+  count as PCM here and owe no separate deduction. Health is recent, not lifetime: the preload
+  re-checks every window of 141 fed units.
 - INSTALL clears the strike file and the tmpfs flag; REMOVE removes the marker and the strike file.
 - A verdict whose `gen` is not the live producer, or a second verdict in the same boot, records
   nothing. An unreadable or garbled strike file is treated as zero strikes and rewritten
@@ -250,13 +258,27 @@ process cannot undo a fresh INSTALL. The poll (once a second) and the session en
 
 `phone-pcm` needs TWO wireless sessions in a row with rescued PCM and zero AAC units; the count lives
 in the same strike file's `pcm=` field. One session is not evidence of the phone's choice; wired
-sessions never count. The second one writes `stock why=phone-pcm`.
+sessions never count. The second one writes `stock why=phone-pcm`. A later wireless session with AAC
+units (`own_units > 0`, no PCM in the AAC sink) breaks the run and sets `pcm=0`, even when that session
+was not healthy enough to clear a strike.
+
+Two cost/correctness details of the 1 s verdict poll: the per-boot flag is checked BEFORE the
+`fresh_verdict()` `/proc` lookup, so after a strike no `/proc` walk happens for the rest of the boot
+(the host fixture counts 50 walks before, 0 after); and when `aap_service` restarts (a new `gen`) the
+watched session number starts again at 1, so a verdict in the new process's first sessions is not
+mistaken for a stale one.
 
 ### Rows and keys
 
 One row per offered session (wireless or wired):
 
-`stream mode=<aac|stock|-> xml=<derived|stock|-> media=<aac|pcm|none> aac_frames=<n> aac_err=<n> aac_starts=<n> playing=<0|1> next=<aac|stock|-> why=<reason|-> misses=<n> aac_bytes=<n> pcm_bytes=<n> audio_ms=<n> gap200=<n> gap1000=<n> gap_max=<ms> gap_at=<ms|-> push_wait=<n> wait_run=<n>`
+`stream mode=<aac|stock|-> xml=<derived|stock|-> media=<aac|pcm|none> aac_frames=<n> aac_err=<n> aac_starts=<n> playing=<0|1> next=<aac|stock|-> why=<reason|-> own_fail=<reason|-> misses=<n> aac_bytes=<n> pcm_bytes=<n> audio_ms=<n> gap200=<n> gap1000=<n> gap_max=<ms> gap_at=<ms|-> push_wait=<n> wait_run=<n> [xml_why=<reason>]`
+
+`xml_why` is the shim's published reason for serving the stock attribute file (`mode-stock`,
+`derived-absent`, `derived-unsafe`, `derived-corrupt`, `mode-absent`, `mode-invalid`, `unknown-path`);
+it appears on the row whenever `xml=stock`, and a stock start never rewrites the mode, so it shares
+the row's one tail field with `write=failed`. `own_fail` is the preload's reason for its latest
+pipeline failure in this session (`-` when none).
 
 `aac_frames` is `own_units` on the own path (that path never feeds the stock player). For `path=own`
 the idle stock player's EOS/parser errors are **not** a decoder fault: `aac_err=0` on the `stream` row
@@ -267,10 +289,12 @@ never a fallback: `aac_bytes`/`pcm_bytes` payload bytes, `audio_ms` the summed t
 answers and `wait_run` the run at the end.
 
 The full path evidence is written at each minute sample (a drive that ends with the CMU going down has
-no finish row, and the state is on tmpfs) and at the session end. Two rows are used because one would
-pass the writer's 383-byte cut (369 and 376 bytes at their widest; `test_no_row_can_be_cut`):
+no finish row, and the state is on tmpfs) and at the session end. Two rows are used because one would pass the writer's 383-byte cut. At the preload's real saturated
+widths (U7/L10; `test_no_row_can_be_cut`) the maxima are `stream` 374, `stream-aac` 383 and
+`stream-aac2` 369 bytes. `own_skip` is on the FIRST evidence row and `own_fail` on the `stream` row:
+on `stream-aac2` another key would pass the cut and lose `sample=minute`.
 
-`stream-aac gen=<pid> sess=<n> advert=<aac|pcm|stock|-> path=<none|own|pcm|-> own_units=<n> own_pcm=<n> own_first_ms=<ms|-1> own_err=<n> own_wait=<n> rescued=<n> resc_ok=<n> resc_wait=<n> switch=<0> switch_why=<-> verdict=<-|aac-dead|aac-he|aac-unknown-player> verdict_why=<-|own-build|own-error|own-noout|own-stall|not-routed|he-aac|unknown-player> offer_why=<-|slot-unarmed|selftest|advert> session=<wireless|wired> [sample=minute]`
+`stream-aac gen=<pid> sess=<n> advert=<aac|pcm|stock|-> path=<none|own|pcm|-> own_units=<n> own_pcm=<n> own_skip=<n> own_first_ms=<ms|-1> own_err=<n> own_wait=<n> rescued=<n> resc_ok=<n> resc_wait=<n> switch=<0> switch_why=<-> verdict=<-|aac-dead|aac-he|aac-unknown-player> verdict_why=<-|own-build|own-error|own-noout|own-stall|not-routed|he-aac|unknown-player> offer_why=<-|slot-unarmed|selftest|advert> session=<wireless|wired> [sample=minute]`
 
 `stream-aac2 gen=<pid> sess=<n> verdict_ms=<ms> own_drop=<n> own_cpu_ms=<n> first_write_ms=<ms|-1> win_units=<n> win_out=<n> xrun=<n> own_q_max=<n> own_rebuild=<n> stop_ms_max=<ms> dev_nz=<frames> own_nz=<units> own_sched=<policy>/<prio>[>other][>fail] own_aff=<mask> idle_err=<n> session=<wireless|wired> [sample=minute]`
 
@@ -285,6 +309,21 @@ thread's policy/priority and affinity as observed inside the task. SPEC3 adds `o
 rebuilds in this session), `stop_ms_max` (longest synchronous Stop this process, in ms), `dev_nz`
 (non-zero frames at the media device this Start) and `own_nz` (units' worth of non-zero decoded PCM
 this Start; with `dev_nz` this is the `not-routed` evidence). `sample=minute` marks the minute snapshot.
+`own_skip` is decoded PCM units discarded to keep the newest audio (per session); `own_fail` is the
+reason of the latest pipeline failure (per session, `-` when none).
+
+**Which keys are per session and which are lifetime.** The preload's `C` struct lives for the whole
+`aap_service` process; its `S` struct is zeroed by `session_open`. The daemon reads `S.*` keys as
+absolute values and `C.*` keys as deltas since the previous session end (`base`). A key in the wrong
+class shows zero or a stale difference in session 2 of one process.
+
+| Lifetime `C.*` — read as deltas | Per session `S.*` — read absolute |
+| --- | --- |
+| `starts`, `wrapped`, `errors`, `push_fail`, `oversize`, `no_config`, `bad_config`, `pcm_media_players`, `pcm_media_pushes`, `aac_bytes`, `pcm_bytes`, `audio_ms`, `gap200`, `gap1000`, `adts`, `push_wait`, `pcm_starts`, `slot_moved`, `reactivated`, `defaulted`, `unknown_media_pushes`, `unplayed`, `own_units`, `own_pcm`, `own_err`, `rescued`, `own_wait`, `verdict_ms` | `sess`, `gen` (string), `resc_ok`, `resc_wait`, `own_drop`, `own_cpu_ms`, `first_write_ms`, `win_units`, `win_out`, `xrun`, `own_rebuild`, `dev_nz`, `own_nz` (`S.nz / UNIT_PCM`), `own_q_max`, `stop_ms_max`, `own_first_ms` (latency), `own_skip`, `own_fail` (string) |
+
+`pid` detects an `aap_service` restart (the base is cleared). Stamps and word values
+(`verdict`, `verdict_why`, `offer_why`, `own_sched`, `own_aff`, `asc`, `advert`, `path`, `switch_why`)
+are never subtracted.
 
 When the adapter took part in an AAC offer a third row follows:
 
@@ -292,8 +331,11 @@ When the adapter took part in an AAC offer a third row follows:
 
 Other events:
 
-- `stream_selftest <the marker line>` — one row at every daemon start (`(absent)` when there is no
-  marker). A stale/missing marker in an aac start makes ONE low-priority child re-run the real script
+- `stream_selftest <the marker line> strike=<n> pcm=<n> strike_boot=<same|other|none> why=<reason>`
+  — one row at every daemon start (`(absent)` when there is no marker). The last four fields are the
+  strike record as read at startup: `none` when there is no file, `same`/`other` when its boot equals
+  or differs from this boot, and the reason of the latest strike. A count carried from an earlier boot
+  is now visible in one row. A stale/missing marker in an aac start makes ONE low-priority child re-run the real script
   (at least 30 s after boot, with the execution budget armed only after that wait); it waits for the
   child's own exit until the absolute deadline and kills the process group only at expiry. A pass line
   plus a normal exit is a pass — reading `pass ms=1530 bytes=581632` is NOT a reason to kill the child.
@@ -324,9 +366,11 @@ time is the same monotonic clock as the row's leading number. The daemon never c
 (absent = stock).
 Gates: `make -C waa test-stream test-storage`, the packaging modules for INSTALL/TURN ON, the ARM
 daemon build and `waa/tests/daemon/selftest_live.py` with the real script under the stock ash. The
-e2e cases `E2-aac`, `E2-aac-noout`, `E2-aac-pcm`, `E2-aac-wired` and `E2-aac-fail` drive the
-rows through the stock receiver with the real preload (the e2e harness has no real player: the
-receiver gate proves the audio path).
+e2e cases `E2-aac`, `E2-aac-noout`, `E2-aac-pcm`, `E2-aac-wired`, `E2-aac-fail` and `E2-aac-repair`
+drive the rows through the stock receiver with the real preload (the e2e harness has no real player:
+the receiver gate proves the audio path). `E2-aac-repair` asserts what the SHIM offers at the next
+start after a timeout repair (`xml=derived stream=aac xml_why=ok`, one AAC-LC media sink), not only
+that the mode file says `aac`.
 
 ## Thin-stream TCP during a wireless session
 

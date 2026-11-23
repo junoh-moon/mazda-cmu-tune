@@ -6,6 +6,7 @@
 enum { AAC_PLAY_MS = 5000, AAC_WAIT_RUN = 500 };
 struct stream_in {
     char xml[16], mode[8];   /* the shim's decision for this start: derived|stock, aac|stock ("-" unknown) */
+    char xml_why[24];        /* the shim's xml_why (why a stock attribute file was served), "-" when unknown */
     char file_mode[8];       /* stream-mode's first line now ("-" absent) */
     unsigned misses;         /* derived sessions in a row accepted but never CONNECTED */
     int accepted, connected; /* this session: TCP accepted / receiver CONNECTED */
@@ -36,9 +37,9 @@ struct stream_in {
     /* SPEC2 (additive state keys): the producer's generation and session, its own accounting, the
      * evidence window that decided a verdict/switch, and the scheduling/queue measurements.
      * SPEC3 adds the rebuild count, the longest Stop, and this Start's non-zero evidence. */
-    char gen[16], switch_why[24], verdict_why[24], own_sched[24], own_aff[24];
+    char gen[16], switch_why[24], verdict_why[24], own_sched[24], own_aff[24], own_fail[16];
     long long sess, resc_ok, resc_wait, own_drop, own_cpu_ms, first_write_ms, win_units, win_out, xrun, own_q_max;
-    long long own_rebuild, stop_ms_max, dev_nz, own_nz;
+    long long own_rebuild, stop_ms_max, dev_nz, own_nz, own_skip;
     int has_own_units; /* the state carried own_units= even when its value is zero */
     int wireless;      /* 0: a wired session (never a connection miss, never a phone-pcm count) */
     int verdict_fresh; /* gen = the live aap_service pid and sess >= the watched session */

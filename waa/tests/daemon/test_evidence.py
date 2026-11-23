@@ -49,7 +49,7 @@ class Evidence(test_daemon.Trial):
         wait_for(lambda: (self.root / "guard-samples").exists(), 12)
         (self.root / "guard-error").unlink()
         # Bound observation generously across the real guard’s 16 s sample period.
-        self.logged("ap arp_first ip=192.168.53.100 flags=0x2", 35)
+        self.logged("ap arp_first seen=1 flags=0x2", 35)
         self.logged("ap receiver_rule packets=3 at=first-nonzero", 35)
         self.assertNotIn("6a:11:22", self.log())
         # The fake udhcpd used to exit after 90 s; it now lives until stopped.

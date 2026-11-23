@@ -1,4 +1,5 @@
-/* Test only (aacfix gate, receiver gate): makes the ALSA null/file stand-in consume audio in real time (48 kHz), like a
+/* Test only (aacfix gate, receiver gate): makes the ALSA null/file stand-in consume audio in real time (each handle at
+ * the rate it was opened with: the rescue player and the own path 48 kHz, the stock AAC player's decoder 44.1 kHz), like a
  * real device, so the decoded stream is not drowned in underrun silence. With WAA_CAPTURE set, every write to the
  * media device (androidautoMainAudio) is also APPENDED to that file: the ALSA file plugin starts its file again at
  * each open of the device, so it keeps only the last player's audio (a pause, a switch). With WAA_ZERO_MEDIA set the
@@ -16,6 +17,27 @@
 typedef long (*wfn)(void *, const void *, unsigned long);
 typedef const char *(*nfn)(void *);
 typedef long (*bfn)(void *, long);
+typedef int (*hcfn)(void *, void *);
+typedef int (*hrfn)(const void *, unsigned *, int *);
+typedef unsigned long (*hsfn)(void);
+/* the rate the handle was set up with (snd_pcm_hw_params_current, then _get_rate), 48000 when it cannot be read */
+static long long rate_of(void *pcm)
+{
+    static hcfn cur;
+    static hrfn get;
+    static hsfn size;
+    if (!cur) {
+        cur = (hcfn)dlsym(RTLD_DEFAULT, "snd_pcm_hw_params_current");
+        get = (hrfn)dlsym(RTLD_DEFAULT, "snd_pcm_hw_params_get_rate");
+        size = (hsfn)dlsym(RTLD_DEFAULT, "snd_pcm_hw_params_sizeof");
+    }
+    unsigned rate = 0;
+    int dir = 0;
+    void *p = cur && get && size ? calloc(1, size()) : 0;
+    if (p && (cur(pcm, p) || get(p, &rate, &dir))) rate = 0;
+    free(p);
+    return rate >= 8000 && rate <= 192000 ? rate : 48000;
+}
 long snd_pcm_writei(void *pcm, const void *buf, unsigned long frames)
 {
     static wfn next;
@@ -31,20 +53,21 @@ long snd_pcm_writei(void *pcm, const void *buf, unsigned long frames)
         name = (nfn)dlsym(RTLD_DEFAULT, "snd_pcm_name");
         bytes = (bfn)dlsym(RTLD_DEFAULT, "snd_pcm_frames_to_bytes");
     }
-    /* paced by the clock, per handle: the write of frame f is due at the handle's first write + f / 48000 s (a sleep
+    /* paced by the clock, per handle: the write of frame f is due at the handle's first write + f / rate s (a sleep
      * per write would drift: under qemu the write itself takes time, the device would run slow and a player's queue
-     * would grow without end) */
-    static struct { void *pcm; long long t0, frames; } h[8];
+     * would grow without end); rate: the handle's own (a 44.1 kHz handle paced at 48 kHz runs 8.8 % fast) */
+    static struct { void *pcm; long long t0, frames, rate; } h[8];
     int k = 0;
     while (k < 8 && h[k].pcm && h[k].pcm != pcm) k++;
     if (k == 8) k = 0;
     struct timespec now;
     clock_gettime(CLOCK_MONOTONIC, &now);
     long long ns = (long long)now.tv_sec * 1000000000LL + now.tv_nsec;
-    if (h[k].pcm != pcm || ns - (h[k].t0 + h[k].frames * 1000000000LL / 48000) > 200000000LL)
+    if (h[k].pcm != pcm) h[k].rate = rate_of(pcm);
+    if (h[k].pcm != pcm || ns - (h[k].t0 + h[k].frames * 1000000000LL / h[k].rate) > 200000000LL)
         h[k].pcm = pcm, h[k].t0 = ns, h[k].frames = 0; /* a new handle, or idle (an underrun): the clock again */
     h[k].frames += (long long)frames;
-    long long due = h[k].t0 + h[k].frames * 1000000000LL / 48000;
+    long long due = h[k].t0 + h[k].frames * 1000000000LL / h[k].rate;
     if (due > ns) {
         struct timespec t = {(time_t)((due - ns) / 1000000000LL), (long)((due - ns) % 1000000000LL)};
         nanosleep(&t, 0);

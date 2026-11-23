@@ -855,7 +855,9 @@ def main():
              f"B4 music, Stop, then a Start with no audio: no first audio for the latest Start: {st}")
         out, st, _ = run_case(args, work, report, "C_adts_stock", f_adts, 1, False)
         sec, hz = tone(out)
-        need(sec > 1.5 and 900 < hz < 1150, f"C ADTS frames, stock player: the tone ({sec:.2f} s at {hz:.0f} Hz)")
+        # the whole 3 s clip at the stock decoder's 44.1 kHz is 2.76 s of 48 kHz-counted samples: with the device paced at
+        # its own rate (alsa_pace.c) all of it plays (2.74 s); paced at 48 kHz the device ran 8.8 % fast and 1.7-2.1 s did
+        need(sec > 2.5 and 900 < hz < 1150, f"C ADTS frames, stock player: the whole tone ({sec:.2f} s at {hz:.0f} Hz)")
         out, st, _ = run_case(args, work, report, "D_adts_aacfix", f_adts, 1, True)
         sec, hz = tone(out)
         need(sec > 1.5 and 900 < hz < 1150 and st.get("adts") == str(n) and st.get("wrapped") == "0"

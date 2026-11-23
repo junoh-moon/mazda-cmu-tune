@@ -701,11 +701,12 @@ def exercise(r, args, product, scenario):
     if r.stream or r.selftest_fail:
         require(args.aacfix.is_file(), "MX5DR_ARM_BUILD/waa/libwaa-aacfix.so is missing")
         r.real_preload = True
-        # The daemon injects the live aap_service pid for the verdict's freshness rule; in this harness
-        # aap_service runs under qemu, so the fixture publishes pid=30 and injects the same value.
-        r.env["WAA_AAP_PID"] = "30"
         scenario = "E2"
     r.setup(args, product, cold or r.fault == "early-offer")
+    if r.stream or r.selftest_fail:
+        # A later daemon rule reads the live aap_service pid; this harness runs it under qemu, so the
+        # fixture state publishes pid=30 and the same value is injected after setup creates r.env.
+        r.env["WAA_AAP_PID"] = "30"
     if r.selftest_fail:
         # the installer's self-test failed on this unit: marker of this build, mode stock, live adverts
         d = r.rig.dp / "mx5-aa-dr/waa"

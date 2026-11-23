@@ -1201,14 +1201,14 @@ class Storage(unittest.TestCase):
     def test_video_gap_context_fits_the_row_at_the_largest_values(self):
         """The longest video_gap row a car session can write (ten-digit times, seven-digit sizes, RTO and
         RTT at TCP's 120 s ceiling, a seven-digit queue) with its context stays within storage.c's
-        384-byte row, the context within 150 bytes, cut only between fields."""
+        384-byte row, the context within 180 bytes (H9 adds idle), cut only between fields."""
         rows = self.context_rows("65500/99999/9999999/999/99999/999/99999/1/9999999/99999", "max")
         self.assertEqual(len(rows), 1)
         context = rows[0].split(" quiet=9999999 ", 1)[1].rstrip("\n")
-        self.assertLessEqual(len(context), 150, context)
+        self.assertLessEqual(len(context), 180, context)
         # cut between fields: the receive queue (last) goes first
         self.assertRegex(context, r"^ps=1 bt=1 st=-4 kbps=99999/99999/99999 tmo=15/15/15 rtx=\d+/\d+/\d+ "
-                                  r"rto=120000/120000/120000 rtt=120000/120000/120000 una=9999/9999/9999$")
+                                  r"rto=120000/120000/120000 rtt=120000/120000/120000 una=9999/9999/9999")
         self.assertLess(len(rows[0]), 384)
         self.assertTrue(rows[0].endswith("\n"))
 
@@ -1269,7 +1269,7 @@ class Storage(unittest.TestCase):
         "stream-aac": [" sample=minute"], "stream-aac2": [" sample=minute"],
         "vwin": [" video_pid=99999", " excused=", "shim-identity-changed", " write=failed"],
         "resources": [" temp_c=-99 temp_ms=999"],
-        "video_gap": [" ", "x" * 150], "video_worst": [" ", "x" * 80],
+        "video_gap": [" ", "x" * 180], "video_worst": [" ", "x" * 80],
     }
 
     def row_max(self, kind, fmt):
@@ -1345,6 +1345,22 @@ class Storage(unittest.TestCase):
         self.assertIn("at < (int)sizeof row", body)
         self.assertRegex(body, r"if \(at > \(int\)sizeof row - 1\).*at = \(int\)sizeof row - 1",
                          "the accumulator is not clamped before the next snprintf")
+
+    def test_cpu_at_the_stutter_is_sampled_once_a_second(self):
+        """H9: one small /proc/stat read per active second (in link_second,
+         * which the 1 s poll calls only while a session runs), carried in the
+         * gap context as idle= and in the minute task row as top=."""
+        resources = (Path(__file__).resolve().parents[2] / "daemon/resources.c").read_text()
+        fn = re.search(r"static void link_second\([^)]*\)\s*\{(.*?)\n\}", resources, re.S)
+        self.assertIsNotNone(fn, "link_second not found")
+        self.assertEqual(fn.group(1).count("stat_idle(r->idle)"), 1, "exactly one stat read per second")
+        context = re.search(r"const char \*video_gap_context\([^)]*\)\s*\{(.*?)\n\}", resources, re.S)
+        self.assertIsNotNone(context, "video_gap_context not found")
+        self.assertIn('" idle=', context.group(1))
+        task = re.search(r"static void task_row\([^)]*\)\s*\{(.*?)\n\}", resources, re.S)
+        self.assertIsNotNone(task, "task_row not found")
+        self.assertIn('" top=', task.group(1))
+        self.assertIn("!d[j].watched", task.group(1), "top= must name unwatched tasks only")
 
     def test_no_row_can_be_cut(self):
         """storage.c cuts a row at 383 bytes on flash (char line[384] with the newline): a cut row mis-parses,

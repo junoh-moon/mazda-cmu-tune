@@ -463,6 +463,7 @@ static struct second {
     struct tcp_now tcp; /* the receiver connection's TCP_INFO in the same inet_diag answer */
     int ps, bt;         /* the latest driver_state read at that time (-1 none) */
     int64_t state_at;
+    int idle[2];        /* H9: cpu0/cpu1 idle percent of the second, -1 none (one /proc/stat read) */
 } ring[RING];
 static unsigned ring_n, ring_head;
 static struct tcp_now tcp_last;
@@ -826,6 +827,38 @@ long receiver_rxq(void)
     return -1;
 }
 
+/* H9: ONE small /proc/stat read per second, only while a wireless session runs.
+ * The four first ticks of a cpu line are user,nice,system,idle; we need idle only. */
+static ticks g_stat_last[2][4];
+static int g_stat_have;
+static void stat_idle(int out[2])
+{
+    out[0] = out[1] = -1;
+    FILE *fp = proc_file("stat");
+    if (!fp)
+        return;
+    char line[256];
+    while (fgets(line, sizeof line, fp)) {
+        int cpu = -1;
+        if (!strncmp(line, "cpu0 ", 5)) cpu = 0;
+        else if (!strncmp(line, "cpu1 ", 5)) cpu = 1;
+        if (cpu < 0) continue;
+        ticks t[4] = {0};
+        if (sscanf(line + 5, "%llu %llu %llu %llu", &t[0], &t[1], &t[2], &t[3]) == 4) {
+            ticks all = 0, idle = t[3];
+            for (unsigned i = 0; i < 4; i++) all += t[i];
+            all -= g_stat_have ? g_stat_last[cpu][0] + g_stat_last[cpu][1] +
+                                  g_stat_last[cpu][2] + g_stat_last[cpu][3] : 0;
+            idle -= g_stat_have ? g_stat_last[cpu][3] : 0;
+            if (all > 0)
+                out[cpu] = (int)(idle * 100 / all);
+            memcpy(g_stat_last[cpu], t, sizeof t);
+        }
+    }
+    fclose(fp);
+    g_stat_have = 1;
+}
+
 static void link_second(int64_t now)
 {
     long long rx = wlan_counter("rx_bytes");
@@ -839,6 +872,7 @@ static void link_second(int64_t now)
     wl.last_ms = now;
     long q = receiver_rxq();
     struct second *r = &ring[ring_head];
+    stat_idle(r->idle);
     ring_head = (ring_head + 1) % RING;
     if (ring_n < RING)
         ring_n++;
@@ -859,7 +893,9 @@ static void link_second(int64_t now)
         station_rows(0);
         signal_sample();
     }
-    *r = (struct second){now, kbps, q, tcp_last, wl.ps_now, wl.bt_now, wl.state_at};
+    /* stat_idle() filled r->idle before this assignment; keep it. */
+    r->at = now; r->kbps = kbps; r->rxq = q; r->tcp = tcp_last;
+    r->ps = wl.ps_now; r->bt = wl.bt_now; r->state_at = wl.state_at;
     if (q < 0)
         r->tcp.valid = 0;
 }
@@ -898,7 +934,7 @@ static int triple(char *out, size_t cap, const char *name, const struct second *
    older than the ring or no session ring exists. At most 150 bytes. */
 const char *video_gap_context(long long at_ms)
 {
-    static char out[160];
+    static char out[190];
     *out = 0;
     /* s[3]: the sample of the second that holds at_ms (taken at or up to 1 s after it), s[2], s[1], s[0]
        the three seconds before; each only from a sample of that very second, else absent (adv14b2 codex
@@ -934,8 +970,11 @@ const char *video_gap_context(long long at_ms)
     at += triple(buf + at, sizeof buf - at, "rtt", three, 2);
     at += triple(buf + at, sizeof buf - at, "una", three, 4);
     at += triple(buf + at, sizeof buf - at, "rxq", three, 1);
-    if (at > 150) { /* whole fields only */
-        buf[150] = 0;
+    /* H9: the watched second's own CPU idle, from the one-per-second read. */
+    if (s[3] && s[3]->idle[0] >= 0 && s[3]->idle[1] >= 0)
+        at += snprintf(buf + at, sizeof buf - at, " idle=%d/%d", s[3]->idle[0], s[3]->idle[1]);
+    if (at > 180) { /* whole fields only */
+        buf[180] = 0;
         char *cut = strrchr(buf, ' ');
         if (cut)
             *cut = 0;
@@ -1044,6 +1083,7 @@ static void link_start(void)
         close(wl.diag - 1);
     memset(&wl, 0, sizeof wl);
     ring_n = ring_head = 0;
+    g_stat_have = 0;
     wl.ps_now = wl.bt_now = -1;
     wl.on = 1;
     wl.last_ms = wpp_now_ms();
@@ -1281,6 +1321,7 @@ static void task_row(const char *transport, const struct snapshot *now, const st
     struct {
         const char *comm;
         ticks user, system;
+        int watched;
     } d[32];
     unsigned n = 0, busy = 0;
     for (unsigned i = 0; i < now->tasks; i++)
@@ -1291,7 +1332,8 @@ static void task_row(const char *transport, const struct snapshot *now, const st
                 if (t->user != old->user || t->system != old->system) {
                     d[busy].comm = t->comm;
                     d[busy].user = t->user - old->user;
-                    d[busy++].system = t->system - old->system;
+                    d[busy].system = t->system - old->system;
+                    d[busy++].watched = t->watched;
                 }
                 break;
             }
@@ -1307,10 +1349,20 @@ static void task_row(const char *transport, const struct snapshot *now, const st
     char row[384];
     int at = snprintf(row, sizeof row, "task transport=%s n=%u ticks=", transport, n);
     unsigned i;
-    for (i = 0; i < busy && at < (int)sizeof row - 64; i++)
+    for (i = 0; i < busy && i < 4 && at < (int)sizeof row - 64; i++)
         at += snprintf(row + at, sizeof row - at, "%s%s:%llu/%llu", i ? "," : "", d[i].comm, d[i].user, d[i].system);
     if (i < busy)
         snprintf(row + at, sizeof row - at, ",+%u", busy - i);
+    /* H9: the three busiest tasks we do NOT watch (the decode thread can be
+     * anonymous): from the same minute /proc walk, no extra scan. */
+    unsigned shown = 0;
+    if (at < (int)sizeof row - 80)
+        for (unsigned j = 0; j < busy && shown < 3; j++)
+            if (!d[j].watched) {
+                at += snprintf(row + at, sizeof row - at, "%s%s:%llu", shown ? "," : " top=", d[j].comm,
+                               d[j].user + d[j].system);
+                shown++;
+            }
     note_detail("%s%s", row, busy ? "" : "-");
 }
 

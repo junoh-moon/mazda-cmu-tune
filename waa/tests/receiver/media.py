@@ -203,13 +203,13 @@ def aac_only(st, sw):
 # (label, preload, marker, sessions): each session (sinks the discovery must list, what the phone sends, check of
 # (tone seconds, tone Hz, state, chswap words) -> bool, what the check means)
 OWN = lambda st: st.get("path") == "own" and int(st.get("own_pcm", 0)) > 100000 and st.get("switch") == "0" \
-    and 0 <= int(st.get("own_first_ms", -1)) < 3000 and st.get("verdict") == "-"
+    and 0 <= int(st.get("own_first_ms", -1)) < 3000 and st.get("verdict") == "-" and st.get("own_rebuild") == "0"
 OWN2 = lambda st: st.get("path") == "own" and st.get("switch") == "0" and st.get("switch_why") == "-" \
-    and st.get("verdict") == "-" and st.get("verdict_why") == "-"
+    and st.get("verdict") == "-" and st.get("verdict_why") == "-" and st.get("own_rebuild") == "0"
 CASES = [
     ("aac-only", "plain", PASS, [
         ([(4, "AAC_LC")], "aac-raw", lambda sec, hz, st, sw, cap: sec > 1.0 and 900 < hz < 1060 and aac_only(st, sw)
-         and OWN(st) and st.get("defaulted") == "1",
+         and OWN(st) and st.get("defaulted") == "1" and int(st.get("dev_nz", 0)) > 0,
          "AAC-only advert; the phone's raw units (no configuration) decoded by the own path at 48 kHz")]),
     ("aac-only-cfg", "plain", PASS, [
         ([(4, "AAC_LC")], "aac-cfg", lambda sec, hz, st, sw, cap: sec > 1.0 and 900 < hz < 1060 and aac_only(st, sw)
@@ -221,58 +221,58 @@ CASES = [
         ([(4, "AAC_LC")], "pcm-into-aac", lambda sec, hz, st, sw, cap: sec > 1.0 and 900 < hz < 1150 and aac_only(st, sw)
          and st.get("path") == "pcm" and int(st.get("rescued", 0)) > 30 and st.get("oversize") == "0",
          "a phone that sets up PCM on the AAC-only sink: played through the rescue PCM player")]),
-    ("own-fail", "nochain", PASS, [
-        ([(4, "AAC_LC")], "aac-raw", lambda sec, hz, st, sw, cap: sec > 1.0 and 1060 < hz < 1150 and aac_only(st, sw)
-         and st.get("path") == "stock" and st.get("switch") == "1" and int(st.get("wrapped", 0)) > 100
-         and st.get("verdict") == "-", "the own pipeline cannot be built: the stock AAC player plays, same session")]),
-    ("verdict", "plain", PASS, [
-        ([(4, "AAC_LC")], "garbage", lambda sec, hz, st, sw, cap: st.get("switch") == "1" and st.get("verdict") == "aac-dead"
-         and st.get("verdict_why", "-") != "-" and st.get("sess") == "1"
-         and st.get("advert") == "pcm" and sw[:1] == ["pcm-only"],
-         "not AAC: own path then stock path fail: verdict aac-dead, PCM only for later sessions"),
+    ("cannot-build", "nochain", PASS, [
+        ([(4, "AAC_LC")], "aac-raw", lambda sec, hz, st, sw, cap: st.get("offer") == "aac" and sw[:1] == ["pcm-only"]
+         and st.get("advert") == "pcm" and st.get("verdict") == "aac-dead" and st.get("verdict_why") == "own-build" and st.get("own_rebuild") == "1" and st.get("switch") == "0",
+         "the own pipeline cannot be built: tried again once, then verdict own-build (the stock AAC player is never fed)")]),
+    ("verdict", "noout", PASS, [
+        ([(4, "AAC_LC")], "aac-raw6", lambda sec, hz, st, sw, cap: st.get("verdict") == "aac-dead"
+         and st.get("verdict_why") == "own-noout" and st.get("own_rebuild") == "1" and st.get("advert") == "pcm"
+         and sw[:1] == ["pcm-only"] and st.get("sess") == "1",
+         "a decoder that never outputs: rebuilt once, then verdict own-noout, PCM only for later sessions"),
         ([(4, "PCM")], "pcm", lambda sec, hz, st, sw, cap: sec > 1.0 and 900 < hz < 1150 and st.get("advert") == "pcm"
-         and st.get("sess") == "2" and st.get("path") == "none" and st.get("switch") == "0"
-         and st.get("own_first_ms") == "-1" and st.get("verdict") == "aac-dead",
+         and st.get("sess") == "2" and st.get("path") == "none" and st.get("own_first_ms") == "-1"
+         and st.get("verdict") == "aac-dead",
          "the next session of the same process lists PCM only (channel 4) and PCM plays; nothing of session 1's path "
-         "is shown for it (A11), the verdict stays for the process")]),
+         "is shown for it, the verdict stays for the process")]),
+    ("bus-error", "buserr", PASS, [
+        ([(4, "AAC_LC")], "aac-raw3", lambda sec, hz, st, sw, cap: st.get("path") == "own" and st.get("verdict") == "-"
+         and int(st.get("own_rebuild", 0)) >= 1 and cap.get("a", 0) >= 4.0,
+         "a bus error after 100 buffers of every own pipeline: rebuilt, music goes on, no verdict")]),
+    ("not-routed", "zero", PASS, [
+        ([(4, "AAC_LC")], "aac-raw3", lambda sec, hz, st, sw, cap: st.get("verdict") == "aac-dead"
+         and st.get("verdict_why") == "not-routed" and st.get("dev_nz") == "0" and st.get("own_rebuild") == "0",
+         "audible music decoded while the media device gets only zeros: verdict not-routed")]),
     ("stop-start", "plain", PASS, [
         ([(4, "AAC_LC")], "aac-stop-start", lambda sec, hz, st, sw, cap: aac_only(st, sw) and OWN2(st)
          and st.get("starts") == "2" and cap.get("a", 0) >= 1.0 and cap.get("b", 0) >= 2.0,
          "a Stop and Start mid-stream on the own path: 1 kHz before, 1.5 kHz after, both heard")]),
     ("pause-early", "plain", PASS, [
         ([(4, "AAC_LC")], "pause-early", lambda sec, hz, st, sw, cap: OWN2(st) and cap.get("a", 0) >= 0.5
-         and cap.get("b", 0) >= 2.0, "a pause 1 s after the start (Codex A03): both tones heard, no switch")]),
-    ("stop-start-x3", "plain", PASS, [
+         and cap.get("b", 0) >= 2.0, "a pause 1 s after the start: both tones heard")]),
+    ("mute-x3", "plain", PASS, [
         ([(4, "AAC_LC")], "x3", lambda sec, hz, st, sw, cap: OWN2(st) and st.get("starts") == "4"
          and cap.get("a", 0) >= 1.0 and cap.get("b", 0) >= 1.5, "Stop/Start three times, alternating tones")]),
     ("three-then-gap", "plain", PASS, [
         ([(4, "AAC_LC")], "three-gap", lambda sec, hz, st, sw, cap: OWN2(st) and cap.get("a", 0) >= 2.0,
-         "three units, 6 s without media, then the rest (Codex A01): the own path, no switch")]),
+         "three units, 6 s without media, then the rest: nothing judged")]),
     ("first-start-5", "plain", PASS, [
         ([(4, "AAC_LC")], "five", lambda sec, hz, st, sw, cap: OWN2(st) and cap.get("a", 0) >= 2.0,
-         "a first Start of 5 units, a Stop, then the rest (Fable F2): no switch")]),
-    ("gap-4s", "plain", PASS, [
-        ([(4, "AAC_LC")], "gap4", lambda sec, hz, st, sw, cap: OWN2(st) and cap.get("a", 0) >= 2.0,
-         "a 4 s gap in the first second: no switch")]),
-    ("burst", "plain", PASS, [
-        ([(4, "AAC_LC")], "burst", lambda sec, hz, st, sw, cap: OWN2(st) and cap.get("a", 0) >= 2.0,
-         "a 2 s gap, then 1 s of units at once: no switch")]),
-    ("silence-own", "plain", PASS, [
-        ([(4, "AAC_LC")], "silence", lambda sec, hz, st, sw, cap: OWN2(st) and int(st.get("own_pcm", 0)) > 800000,
-         "6 s of encoded digital silence on the own path: healthy")]),
-    ("silence-stock", "nochain", PASS, [
-        ([(4, "AAC_LC")], "silence9", lambda sec, hz, st, sw, cap: st.get("path") == "stock" and st.get("switch") == "1"
-         and st.get("switch_why") == "own-build" and st.get("verdict") == "-" and st.get("verdict_why") == "-",
-         "9 s of encoded digital silence on the stock path: no verdict")]),
-    ("rescue-refused", "refuse", PASS, [
-        ([(4, "AAC_LC")], "aac-raw3", lambda sec, hz, st, sw, cap: st.get("path") == "stock" and st.get("switch") == "1"
-         and st.get("switch_why") == "rescue" and st.get("verdict") == "-" and int(st.get("resc_wait", 0)) >= 20
-         and st.get("resc_ok") == "0" and cap.get("a", 0) >= 1.0,
-         "a rescue player that refuses every buffer (A02): after 3 s of refusals the stock AAC player plays")]),
+         "a first Start of 5 units, a Stop, then the rest")]),
+    ("gap-burst", "plain", PASS, [
+        ([(4, "AAC_LC")], "burst188", lambda sec, hz, st, sw, cap: OWN2(st) and cap.get("a", 0) >= 3.0
+         and int(st.get("own_q_max", 999)) <= 141, "a 4 s gap, then 188 units at once: no failure, sound resumes")]),
+    ("quiet", "plain", PASS, [
+        ([(4, "AAC_LC")], "quiet", lambda sec, hz, st, sw, cap: OWN2(st) and int(st.get("own_pcm", 0)) > 800000,
+         "6 s of music at -95 dBFS: no verdict of any kind")]),
+    ("silence", "plain", PASS, [
+        ([(4, "AAC_LC")], "silence9", lambda sec, hz, st, sw, cap: OWN2(st) and st.get("own_nz") == "0",
+         "9 s of encoded digital silence: no verdict")]),
     ("two-sessions", "plain", PASS, [
         ([(4, "AAC_LC")], "aac-raw", lambda sec, hz, st, sw, cap: sec > 1.0 and OWN(st), "session 1: the own path"),
         ([(4, "AAC_LC")], "aac-raw", lambda sec, hz, st, sw, cap: sec > 1.0 and 900 < hz < 1060 and st.get("path") == "own"
-         and st.get("advert") == "aac", "session 2 of the same process: AAC only again, the own path again")]),
+         and st.get("advert") == "aac" and st.get("sess") == "2",
+         "session 2 of the same process: AAC only again, the own path again")]),
     ("no-selftest", "plain", None, [
         ([(4, "PCM")], "pcm", lambda sec, hz, st, sw, cap: sec > 1.0 and 900 < hz < 1150 and st.get("offer") == "stock"
          and st.get("offer_why") == "selftest" and st.get("advert") == "stock" and not sw,
@@ -302,6 +302,7 @@ def run(args, work, output):
     asc, units = aac_fixture()
     _, units_b = aac_fixture("tone-1500hz-48k-stereo.aac")
     _, sil = aac_fixture("silence-48k-stereo.aac")
+    _, quiet = aac_fixture("quiet-95db-48k-stereo.aac")
     pcm = pcm_frames()
     libs = "/jci/lib:/usr/lib/imx-mm/audio-codec:/usr/lib/imx-mm/parser:/usr/lib:/lib"
     oem = work / "oem"
@@ -312,16 +313,22 @@ def run(args, work, output):
     subprocess.run(["make", "-s", "-C", str(AACFIX), f"OUT={work / 'nochain'}", f"CROSS_COMPILE={prefix}",
                     "OWN_CHAIN=aacparse ! nosuchdecoder ! audioresample"], check=True)
     shutil.copy(work / "nochain/libwaa-aacfix.so", work / "libwaa-aacfix-nochain.so")
-    subprocess.run(["make", "-s", "-C", str(AACFIX), f"OUT={work / 'refuse'}", f"CROSS_COMPILE={prefix}",
-                    "RESCUE_REFUSE=1"], check=True)  # a rescue player that refuses every buffer
-    shutil.copy(work / "refuse/libwaa-aacfix.so", work / "libwaa-aacfix-refuse.so")
+    for name, chain in (("noout", "aacparse ! beepdec ! audioresample ! identity drop-probability=1.0"),
+                        ("buserr", "aacparse ! beepdec ! identity error-after=100 ! audioresample")):
+        subprocess.run(["make", "-s", "-C", str(AACFIX), f"OUT={work / name}", f"CROSS_COMPILE={prefix}",
+                        f"OWN_CHAIN={chain}"], check=True)  # one that never outputs; a bus error after 100 buffers
+        shutil.copy(work / name / "libwaa-aacfix.so", work / f"libwaa-aacfix-{name}.so")
     preloads = {"plain": "/tmp/libwaa-aacfix.so:/tmp/host_stubs_player.so:/tmp/alsa_pace.so",
                 "nochain": "/tmp/libwaa-aacfix-nochain.so:/tmp/host_stubs_player.so:/tmp/alsa_pace.so",
-                "refuse": "/tmp/libwaa-aacfix-refuse.so:/tmp/host_stubs_player.so:/tmp/alsa_pace.so",
+                "noout": "/tmp/libwaa-aacfix-noout.so:/tmp/host_stubs_player.so:/tmp/alsa_pace.so",
+                "buserr": "/tmp/libwaa-aacfix-buserr.so:/tmp/host_stubs_player.so:/tmp/alsa_pace.so",
+                # the zeroing stand-in in front of the adapter: its snd_pcm_writei hook sees the zeros
+                "zero": "/tmp/alsa_pace.so:/tmp/libwaa-aacfix.so:/tmp/host_stubs_player.so",
                 "oem": "/tmp/libwaa-aacfix.so:/tmp/oem/libpatch-aap_service.so:/tmp/host_stubs_player.so:/tmp/alsa_pace.so"}
     for name, pre in preloads.items():  # proot's qemu -E overrides LD_LIBRARY_PATH: set it inside the guest
         (work / f"env_{name}.sh").write_text(f"export HOME=/tmp LD_LIBRARY_PATH={libs} LD_PRELOAD={pre} "
-                                             "WAA_CAPTURE=/tmp/capture.raw\n"
+                                             "WAA_CAPTURE=/tmp/capture.raw" + (" WAA_ZERO_MEDIA=1" if name == "zero" else "")
+                                             + "\n"
                                              'exec "$@"\n')
     # GStreamer's plugin registry (HOME=/tmp) once, before the receiver's first session needs it: under qemu-user
     # its build takes longer than the phone's first exchange may wait
@@ -390,9 +397,6 @@ def run(args, work, output):
                         stream_to(link, ch, 2, None, units, step=21333)
                     elif send == "pcm-into-aac":  # a phone that sets up PCM on the AAC-only sink
                         stream_to(link, ch, 1, None, pcm[:60])
-                    elif send == "garbage":  # not AAC at all: every decoder fails
-                        stream_to(link, ch, 2, None, [bytes((i * 37 + k) % 251 for k in range(300)) for i in range(500)],
-                                  step=21333)  # 10.7 s: past the own path's 3 s and the stock path's 5 s
                     elif send == "aac-stop-start":  # the phone pauses mid-stream and resumes (distinct tones)
                         play_script(link, ch, 2, [("u", units[:70]), ("restart",), ("u", units_b)])
                     elif send == "pause-early":
@@ -406,15 +410,19 @@ def run(args, work, output):
                         play_script(link, ch, 2, [("u", units[:5]), ("restart",), ("u", units)])
                     elif send == "gap4":
                         play_script(link, ch, 2, [("u", units[:20]), ("gap", 4), ("u", units[20:])])
-                    elif send == "burst":
-                        play_script(link, ch, 2, [("u", units[:50]), ("gap", 2), ("burst", units[50:97]),
-                                                  ("u", units[97:])])
                     elif send == "silence":
                         play_script(link, ch, 2, [("u", sil + sil)])
                     elif send == "silence9":
                         play_script(link, ch, 2, [("u", sil * 3)])
                     elif send == "aac-raw3":
                         play_script(link, ch, 2, [("u", units * 3)])
+                    elif send == "aac-raw6":
+                        play_script(link, ch, 2, [("u", units * 6)])
+                    elif send == "burst188":
+                        play_script(link, ch, 2, [("u", units[:20]), ("gap", 4), ("burst", (units * 2)[20:208]),
+                                                  ("u", units)])
+                    elif send == "quiet":
+                        play_script(link, ch, 2, [("u", quiet)])
                 finally:
                     peer.close()  # the phone's drop (one per session; the client restarts the transport)
                 if n < len(sessions):
@@ -433,7 +441,8 @@ def run(args, work, output):
                 keys = ("offer", "offer_why", "advert", "path", "own_units", "own_pcm", "own_first_ms", "own_err",
                         "rescued", "switch", "verdict", "wrapped", "defaulted", "oversize", "playing", "slot_moved",
                         "gen", "sess", "switch_why", "verdict_why", "win_units", "win_out", "resc_ok", "resc_wait",
-                        "own_drop", "own_cpu_ms", "first_write_ms", "own_aff")
+                        "own_drop", "own_cpu_ms", "first_write_ms", "own_aff", "own_rebuild", "own_nz", "dev_nz",
+                        "own_q_max", "stop_ms_max", "own_sched")
                 summary = " ".join(f"{k}={st.get(k)}" for k in keys if k in st)
                 if not check(sec, hz, st, sw, cap):
                     raise RuntimeError(f"{label}/{n}: {what}: NOT met: media {media}, {sec:.2f} s at {hz:.0f} Hz, capture {cap}, "

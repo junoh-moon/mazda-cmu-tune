@@ -5,7 +5,7 @@
  * gst_media_audio_player_init gets the arguments aap_plat_aplayer_init passes; AudioActive (the
  * audio manager's D-Bus call once its path is open) follows the play request.
  *
- *   player <frames> <device> <codec> [<stream> [shared|shared-before|alone] [late] [offer]]
+ *   player <frames> <device> <codec> [<stream> [shared|shared-before|alone] [late] [offer] [noactive]]
  *     frames: repeated [u32le size][bytes] records, pushed in order, 21.333 ms apart (1024 samples
  *     at 48 kHz); a record of size 0xffffffff (no bytes) is a media Stop followed by a Start, as a
  *     pause and resume on the phone gives; 0xfffffffe is the same without the audio manager's
@@ -18,6 +18,8 @@
  *     player the data goes to (the sink the phone opened); the player started last holds the stock library's
  *     one activation slot per stream type (gst_media_audio_player_start), which AudioActive activates.
  *     shared-before: the other player is built first, from the same block (the data player started last).
+ *     noactive: no AudioActive after the first play (the audio manager withholds the stream until a 0xfffffffd or
+ *     0xffffffff record): every push of the stream's players is refused by the stock push (-2, kept for later).
  *     alone: the data player only (as without the word). late: the audio manager's AudioActive comes before the
  *     play request. offer: first opens the installer's derived attribute file at its car path, as aap_service does
  *     at create session (the adapter's offer guard: an AAC offer when the self-test marker says pass), and at the end
@@ -62,8 +64,9 @@ int main(int argc, char **argv)
     strncpy(cfg.device, argv[2], sizeof cfg.device - 1);
     void *out[2] = {0, 0}, *other[2] = {0, 0};
     int shared = argc > 5 && !strcmp(argv[5], "shared"), before = argc > 5 && !strcmp(argv[5], "shared-before");
-    int late = 0, offer = 0;
-    for (int i = 5; i < argc; i++) late |= !strcmp(argv[i], "late"), offer |= !strcmp(argv[i], "offer");
+    int late = 0, offer = 0, noactive = 0;
+    for (int i = 5; i < argc; i++)
+        late |= !strcmp(argv[i], "late"), offer |= !strcmp(argv[i], "offer"), noactive |= !strcmp(argv[i], "noactive");
     if (offer) { /* aap_service's create session: the attribute file (twice: size, then parse) */
         for (int i = 0; i < 2; i++) {
             FILE *x = fopen("/data_persist/mx5-aa-dr/waa/aap-ucp.aac.xml", "r");
@@ -95,7 +98,8 @@ int main(int argc, char **argv)
     rc = gst_media_audio_player_play(out[0], (int)(intptr_t)out[1]);
     printf("TEST play rc=%d\n", rc);
     usleep(100000);
-    if (!late) AudioActive(stream, 1);
+    if (!late && !noactive) AudioActive(stream, 1);
+    printf("TEST aac pipeline=%p\n", *(void **)out[0]); /* the player's pipeline: its first word (gate case W0) */
     void *handle[6] = {out[0], out[1], 0, 0, 0, 0}; /* aap_plat_aplayer_init's record */
     FILE *f = fopen(argv[1], "rb");
     FILE *log = fopen("pushes.txt", "w");

@@ -1,8 +1,9 @@
-/* own_sched.c: the own decode thread's scheduling, affinity and CPU time (aacfix.c "the playback paths"; README.md
- * "Playback paths"). The own pipeline's streaming thread is created by GStreamer on aap_service's media work thread
- * and inherits that thread's policy and affinity (aap_service runs pinned to the second core, sm.conf affinity_mask
- * 0x02). It keeps the affinity: the car's first core is the busy one (README "CPU placement"). A real-time policy is
- * NOT kept: decoding must never run above the video threads, so the thread goes back to SCHED_OTHER (priority 0). */
+/* own_sched.c: the own decode thread's scheduling, affinity and CPU time (aacfix.c "the playback path"; README.md
+ * "Scheduling"). The own pipeline's streaming thread comes from GLib's shared pool: it may carry what the stock audio
+ * code gave a stock task before (SCHED_RR 16 and CPU 0, libaap_adplayer.so's stream-status handler lib+0x2420) or
+ * inherit the media work thread's (SCHED_FIFO 15). At its first buffer, before any element works on it, the thread
+ * takes SCHED_OTHER priority 0 and every online CPU (the car's CPU 0 is the busy one): never a real-time policy, and
+ * no stock thread is touched. */
 #define _GNU_SOURCE
 #include <pthread.h>
 #include <sched.h>
@@ -11,36 +12,31 @@
 #include <time.h>
 #include <unistd.h>
 
-/* Called once on the own streaming thread. out: "<policy>/<priority>" as inherited, then ">other" when a real-time
- * policy was reset (">fail" when the reset was refused). 1 when it reset the policy. */
-int waa_own_sched(char *out, size_t n)
+/* On the own streaming thread. out: "<policy>/<priority>" as observed after the calls, ">fail" appended when one of
+ * them failed; *aff: the CPU mask (CPUs 0..31) as observed after them (0: unknown). 0 when both calls succeeded. */
+int waa_own_sched(char *out, size_t n, unsigned *aff)
 {
-    int pol = 0;
+    int pol = -1, fail = 0;
     struct sched_param sp = {0};
-    if (pthread_getschedparam(pthread_self(), &pol, &sp)) {
-        snprintf(out, n, "?");
-        return 0;
-    }
-    int rt = pol == SCHED_FIFO || pol == SCHED_RR, reset = 0;
-    if (rt) {
+    if (pthread_getschedparam(pthread_self(), &pol, &sp)) fail = 1;
+    else if (pol != SCHED_OTHER || sp.sched_priority) {
         struct sched_param zero = {0};
-        reset = !pthread_setschedparam(pthread_self(), SCHED_OTHER, &zero);
+        fail = pthread_setschedparam(pthread_self(), SCHED_OTHER, &zero) != 0;
     }
-    snprintf(out, n, "%s/%d%s", pol == SCHED_FIFO ? "fifo" : pol == SCHED_RR ? "rr" : pol == SCHED_OTHER ? "other" : "x",
-             sp.sched_priority, rt ? (reset ? ">other" : ">fail") : "");
-    return reset;
-}
-
-/* the calling thread's CPU affinity, CPUs 0..31 as a mask (0: unknown) */
-unsigned waa_own_aff(void)
-{
     cpu_set_t s;
     CPU_ZERO(&s);
-    if (sched_getaffinity(0, sizeof s, &s)) return 0;
-    unsigned m = 0;
-    for (int i = 0; i < 32; i++)
-        if (CPU_ISSET(i, &s)) m |= 1u << i;
-    return m;
+    long cpus = sysconf(_SC_NPROCESSORS_ONLN);
+    for (long i = 0; i < (cpus > 0 ? cpus : 1) && i < CPU_SETSIZE; i++) CPU_SET(i, &s);
+    if (sched_setaffinity(0, sizeof s, &s)) fail = 1;
+    if (pthread_getschedparam(pthread_self(), &pol, &sp)) pol = -1;
+    *aff = 0;
+    CPU_ZERO(&s);
+    if (!sched_getaffinity(0, sizeof s, &s))
+        for (int i = 0; i < 32; i++)
+            if (CPU_ISSET(i, &s)) *aff |= 1u << i;
+    snprintf(out, n, "%s/%d%s", pol == SCHED_FIFO ? "fifo" : pol == SCHED_RR ? "rr" : pol == SCHED_OTHER ? "other" : "x",
+             sp.sched_priority, fail ? ">fail" : "");
+    return fail;
 }
 
 /* the calling thread's CPU time in us (CLOCK_THREAD_CPUTIME_ID) */

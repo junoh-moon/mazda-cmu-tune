@@ -13,9 +13,9 @@ OWN_CHAIN ?=
 ifneq ($(OWN_CHAIN),)
 CFLAGS += -DWAA_OWN_CHAIN='"$(OWN_CHAIN)"'
 endif
-# ... and a rescue player that refuses every buffer (aacfix.c WAA_RESCUE_REFUSE)
-ifneq ($(RESCUE_REFUSE),)
-CFLAGS += -DWAA_RESCUE_REFUSE
+# ... and a cold decoder: its streaming thread stalls this many ms at its first buffer (aacfix.c WAA_COLD_MS)
+ifneq ($(COLD_MS),)
+CFLAGS += -DWAA_COLD_MS=$(COLD_MS)
 endif
 EXPORTS = fopen gst_bus_add_watch gst_element_factory_make gst_media_audio_player_deinit gst_media_audio_player_play \
 	gst_media_audio_player_push_buffer gst_media_audio_player_stop gst_media_video_player_appsrc_push_buffer \

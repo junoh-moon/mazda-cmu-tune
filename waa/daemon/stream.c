@@ -659,14 +659,23 @@ void stream_session_end(int accepted, int connected, const char *session)
     g_lowered = 0;
     g_check_failed = 0;
     {
-        int n, pcm;
+        int n, pcm, cleared_pcm = 0;
         char boot[48];
         strike_read(&n, boot, &pcm);
-        if (!strike_clear_healthy(&in, &n, &pcm) && in.pcm_run) {
-            pcm = in.pcm_run > 2 ? 2 : in.pcm_run;
+        if (!strike_clear_healthy(&in, &n, &pcm)) {
+            /* D6: two WIRELESS PCM sessions in a row. AAC units in this session (and no PCM sent into the
+             * AAC-only sink) break the run: the phone used AAC here, so an earlier PCM session is stale. */
+            if (in.wireless && in.accepted && in.own_units > 0 && !in.pcm_run && pcm) {
+                pcm = 0;
+                cleared_pcm = 1;
+            }
+            if (in.pcm_run)
+                pcm = in.pcm_run > 2 ? 2 : in.pcm_run;
         }
         if (in.wireless && (pcm || n))
             strike_write(n, boot, pcm);
+        else if (cleared_pcm)
+            strike_remove();
     }
     memcpy(base, v, sizeof base);
     if (in.start_ms) base_start = in.start_ms;

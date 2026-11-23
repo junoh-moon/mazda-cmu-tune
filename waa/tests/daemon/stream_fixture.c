@@ -1174,6 +1174,40 @@ static void damaged_strike(void)
     printf("ok a damaged strike file starts at zero with this boot's id\n");
 }
 
+/* D6: phone-pcm is two wireless PCM sessions IN A ROW. An earlier PCM session's count must be forgotten when
+ * a later wireless session carried AAC units, even when that session was not healthy enough to clear a strike. */
+static void pcm_reset(void)
+{
+    char aac[512], shim[512];
+    const char *mode = getenv("WAA_STREAM_MODE");
+    snprintf(aac, sizeof aac, "%s/state", getenv("WAA_AAC_DIR"));
+    snprintf(shim, sizeof shim, "%s/state", getenv("WAA_DIR"));
+    put(shim, "gen=x seq=1 ready=1 xml=derived stream=aac xml_why=ok\n");
+    unlink(strike_path()); unlink(flag_path());
+    stream_set_boot("boot-1");
+    put(mode, "aac\n");
+    put_strike("n=0 boot=boot-1 pcm=1\n");
+    put(aac, "aacfix=1 gen=4242 sess=1 advert=aac path=none verdict=-\n");
+    stream_offer_start();
+    /* AAC reached the sink, but too little PCM to be healthy: this must still break the PCM run */
+    put(aac, "aacfix=1 gen=4242 sess=1 advert=aac path=own own_units=50 own_pcm=0 rescued=0 "
+             "resc_ok=0 verdict=- verdict_ms=0\n");
+    stream_session_end(1, 1, "wireless");
+    CHECK(access(strike_path(), F_OK) || strstr(strike_text(), "pcm=0"),
+          "AAC units did not reset the PCM run: %s", strike_text());
+    CHECK(!strcmp(mode_text(), "aac\n"), "the AAC session lowered the mode: %s", mode_text());
+    /* a PCM session after a fresh pcm=1 is still the second in a row: stock */
+    put_strike("n=0 boot=boot-1 pcm=1\n"); unlink(flag_path());
+    put(mode, "aac\n");
+    put(aac, "aacfix=1 gen=4242 sess=2 advert=aac path=none verdict=-\n");
+    stream_offer_start();
+    put(aac, "aacfix=1 gen=4242 sess=2 advert=aac path=pcm own_units=0 own_pcm=0 rescued=300 "
+             "resc_ok=300 verdict=- verdict_ms=0\n");
+    stream_session_end(1, 1, "wireless");
+    CHECK(!strcmp(mode_text(), "stock\nwhy=phone-pcm\n"), "two PCM sessions did not lower: %s", mode_text());
+    printf("ok a wireless AAC session breaks the PCM run; two consecutive PCM sessions still settle on phone-pcm\n");
+}
+
 int main(int argc, char **argv)
 {
     struct record r;
@@ -1221,6 +1255,8 @@ int main(int argc, char **argv)
         minclear();
     else if (argc > 1 && !strcmp(argv[1], "damaged"))
         damaged_strike();
+    else if (argc > 1 && !strcmp(argv[1], "pcmreset"))
+        pcm_reset();
     else if (argc > 1 && !strcmp(argv[1], "pcm"))
         pcm_and_wired();
     else if (argc > 1 && !strcmp(argv[1], "selftest-live")) {

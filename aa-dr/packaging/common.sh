@@ -840,7 +840,7 @@ waa_selftest_timeout() {
     (
         sleep "$waa_st_secs"
         kill -KILL -"$waa_st_pid" 2>/dev/null || :
-    ) &
+    ) >/dev/null 2>&1 &  # do not hold the $( ) stdout pipe: a fast pass must return at once (D4)
     waa_st_watch=$!
     wait "$waa_st_pid"
     waa_st_rc=$?

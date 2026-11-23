@@ -33,8 +33,9 @@ struct stream_in {
 };
 struct stream_out { const char *media, *why, *player; char next[8]; unsigned misses; };
 void stream_decide(const struct stream_in *in, struct stream_out *out);
-/* a wireless offer starts, and once at the daemon's start: the adapter's counts so far are not a session's */
-void stream_offer_start(void);
+/* a session's offer starts (wireless or wired), and once at the daemon's start: the adapter's counts so far are
+ * not this session's. 1 when the mode file says aac (the caller then arms the 1 s verdict poll). */
+int stream_offer_start(void);
 void stream_session_end(int accepted, int connected, const char *session);
 void stream_session_check(const char *session);
 /* the 1 s poll while a session runs: read the adapter state once, write a verdict at once. No mode file read. */

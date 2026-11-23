@@ -188,12 +188,13 @@ static void counters(long long v[NKEYS], long long *start_ms, long long *playing
 
 /* A wireless offer starts (before the phone can connect), and once at the daemon's start: the adapter's counts
  * so far are not its session's (a wired session in the same start, an earlier offer, an earlier daemon) */
-void stream_offer_start(void)
+int stream_offer_start(void)
 {
     long long s, p, g, u, w;
     counters(base, &s, &p, &g, &base_gap_at, &u, &w);
     if (s > base_start) base_start = s;
     g_poll_aac = mode_aac(); /* the poll's one read per second is off in a stock start */
+    return g_poll_aac;
 }
 
 /* this session's input: the shim's decision, the mode file (1 when it is usable), the adapter's counts since the

@@ -58,6 +58,7 @@ class Shim:
         self.detail = 0
         self.busy = self.teardown = 0
         self.wired_deadline = 0
+        self.xml, self.stream_mode = "derived", "aac"  # the shim's choice, read by the daemon's stream judgement
         self.refuse = False
         self.hold = False
         self.arm_delay = 0
@@ -104,6 +105,7 @@ class Shim:
                 f"cleanup={self.cleanup} future=ignored ready={int(why == '-')} why={why} "
                 f"drain={self.drain} retired={self.retired} overflow={self.overflow} gen={self.generation} "
                 f"seq={self.seq} state={self.state} pin={self.pin} wired_busy={self.busy} teardown={self.teardown} "
+                f"xml={self.xml} stream={self.stream_mode} "
                 f"serial={self.serial} ended={self.ended} last_end={self.reason} "
                 f"last_detail={hex(self.detail) if self.detail else '0'} cmd_seq={self.cmd} last_cmd={self.reply}\n"
             )
@@ -345,7 +347,7 @@ class Trial(unittest.TestCase):
         self.assertTrue(select.select([self.bca.stdout], [], [], 6)[0])
         self.assertEqual(self.bca.stdout.readline().strip(), "barrier")
 
-    def start(self, bus=True, ready=True):
+    def start(self, bus=True, ready=True, trace=None):
         if ready:
             (self.ap / "ready-on-up").touch()
         if bus:
@@ -354,6 +356,8 @@ class Trial(unittest.TestCase):
         self.env["WAA_FIXTURE_ADDR"] = str(self.root / "address" if "FIXTURE" in self.env else self.ap / "address")
         preload = "LD_PRELOAD=" + fixture
         cmd = [*DAEMON[:-1], "-E", preload] if len(DAEMON) > 1 else ["env", preload]
+        if trace is not None:  # syscalls of this daemon, to measure the 1 s aac poll's file reads
+            cmd = ["strace", "-f", "-e", "trace=openat", "-o", str(trace), *cmd]
         self.daemon = subprocess.Popen([*cmd, DAEMON[-1]], env=self.env)
         self.addCleanup(self.stop_daemon)
         if bus:
@@ -376,6 +380,23 @@ class Trial(unittest.TestCase):
 
     def stop_daemon(self):
         if self.daemon and self.daemon.poll() is None:
+            if self.daemon.args[0] == "strace":
+                # strace does not forward a signal to its tracees: stop the daemon child first.
+                for entry in Path("/proc").iterdir():
+                    if not entry.name.isdigit():
+                        continue
+                    try:
+                        ppid = int((entry / "stat").read_text().rsplit(") ", 1)[1].split()[1])
+                    except (OSError, ValueError, IndexError):
+                        continue
+                    if ppid == self.daemon.pid:
+                        try: os.kill(int(entry.name), signal.SIGTERM)
+                        except ProcessLookupError: pass
+                time.sleep(1)
+                if self.daemon.poll() is None:
+                    self.daemon.kill()
+                self.daemon.wait(15)
+                return
             self.daemon.terminate()
             try:
                 self.daemon.wait(25)
@@ -490,6 +511,86 @@ class Trial(unittest.TestCase):
         self.assert_cpu(held_cpu, "held dial")
         self.assert_cpu(self.cpu_ms, "active session")
         tcp.close()
+
+    def aac_state(self, mode="aac\n", state="advert=aac path=none verdict=- verdict_ms=0\n"):
+        """A real installer mode file and a stand-in for the other track's adapter state file."""
+        d = self.root / "dp/mx5-aa-dr/waa"
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "stream-mode").write_text(mode)
+        (d / "stream-mode").chmod(0o600)
+        a = self.root / "waa-aac"
+        a.mkdir(exist_ok=True)
+        (a / "state").write_text(state)
+        self.env["WAA_STREAM_MODE"] = str(d / "stream-mode")
+        self.env["WAA_AAC_DIR"] = str(a)
+        return d / "stream-mode", a / "state"
+
+    def test_aac_verdict_written_within_two_seconds(self):
+        """The 1 s poll acts on the adapter's verdict in the running session: mode file first, then its row,
+        no ByeBye and no end of the session (SPEC.md "The design" 5)."""
+        mode, state = self.aac_state()
+        self.start()
+        master, link = self.connect()
+        self.addCleanup(os.close, master)
+        tcp = self.happy(link)
+        self.logged("shim=active")
+        mark = len(self.log())
+        state.write_text("advert=aac path=none own_pcm=0 verdict=aac-dead verdict_ms=4321\n")
+        wait_for(lambda: mode.read_text() == "stock\nwhy=aac-dead\n", 2)
+        self.assertRegex(self.log()[mark:], r"stream_verdict why=aac-dead at=4321 session=wireless")
+        self.assertNotIn("shim_ended", self.log()[mark:], "the verdict ended the session")
+        print("aac verdict: mode stock within 2 s, session still up", flush=True)
+        tcp.close()
+
+    def test_aac_wired_session_is_judged(self):
+        """A wired Android Auto session in a wireless-enabled aac start gets the same judgement and its own
+        row label (SPEC.md "The design" 5)."""
+        mode, state = self.aac_state()
+        self.start()
+        self.shim.busy = 1
+        self.shim.save()
+        self.logged("transport=wired sample=active")
+        state.write_text("advert=aac path=pcm rescued=300 verdict=- verdict_ms=0\n")
+        self.shim.busy = 0
+        self.shim.save()
+        self.logged("transport=wired sample=end")
+        wait_for(lambda: mode.read_text() == "stock\nwhy=phone-pcm\n")
+        self.assertIn("stream-aac advert=aac path=pcm own_units=0 own_pcm=0 own_first_ms=-1 rescued=300 switch=0 "
+                      "session=wired", self.log())
+        print("aac wired: rescued PCM judged, session=wired row", flush=True)
+
+    def test_aac_poll_reads_one_file_a_second_and_only_in_an_aac_session(self):
+        """Measured with strace: the poll adds one openat of the adapter's state per second while an aac
+        session runs, none while idle and none in a stock start."""
+        mode, state = self.aac_state()
+        trace = self.root / "trace-aac"
+        self.start(trace=trace)
+        count = lambda: trace.read_text().count(str(state)) if trace.exists() else 0
+        time.sleep(2)
+        idle = count()
+        master, link = self.connect()
+        self.addCleanup(os.close, master)
+        tcp = self.happy(link)
+        self.logged("shim=active")
+        mark = count()
+        time.sleep(3)
+        active = count() - mark
+        self.assertGreaterEqual(active, 2, f"no 1 s poll: {active} reads in 3 s")
+        self.assertLessEqual(active, 4, f"the poll read more than one file a second: {active} reads in 3 s")
+        self.assertLessEqual(idle, 1, f"the poll ran outside a session: {idle} reads")
+        tcp.close()
+        self.logged("shim_ended reason=disconnected")
+        # a new offer in a stock start: the poll is not armed at all
+        mode.write_text("stock\nwhy=selftest-error\n")
+        m, l = self.connect()
+        self.addCleanup(os.close, m)
+        t2 = self.happy(l)
+        self.logged("shim=active")
+        mark = count()
+        time.sleep(3)
+        self.assertEqual(count() - mark, 0, "the poll ran in a stock start")
+        t2.close()
+        print(f"aac poll: {idle} idle reads, {active} reads in 3 s of a session, 0 in a stock session", flush=True)
 
     def test_handsfree_baseline_and_changes_without_dial(self):
         self.use_clock()

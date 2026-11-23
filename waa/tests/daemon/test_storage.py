@@ -1329,6 +1329,22 @@ class Storage(unittest.TestCase):
         self.assertEqual(body.count("log_sync()"), 1, "one extra sync, not one per row")
         self.assertIn("d.next_early = 0", body, "one sample per session")
 
+    def test_link_formatter_cannot_silently_drop_late_fields(self):
+        """H15: link_minute()'s private buffer is smaller than the writer's row
+        cap, and its `at` accumulator uses snprintf's would-be length, so an
+        unexpectedly wide value can make the next size argument underflow and
+        silently lose the late `sta`/`cpu_ms` fields."""
+        resources = (Path(__file__).resolve().parents[2] / "daemon/resources.c").read_text()
+        fn = re.search(r"static void link_minute\([^)]*\)\s*\{(.*?)\n\}", resources, re.S)
+        self.assertIsNotNone(fn, "link_minute not found")
+        body = fn.group(1)
+        m = re.search(r"char row\[(\d+)\]", body)
+        self.assertIsNotNone(m, "link_minute's private buffer")
+        self.assertGreaterEqual(int(m.group(1)), 384, "the private buffer is smaller than the row cap")
+        self.assertIn("at < (int)sizeof row", body)
+        self.assertRegex(body, r"if \(at > \(int\)sizeof row - 1\).*at = \(int\)sizeof row - 1",
+                         "the accumulator is not clamped before the next snprintf")
+
     def test_no_row_can_be_cut(self):
         """storage.c cuts a row at 383 bytes on flash (char line[384] with the newline): a cut row mis-parses,
         worse than a missing field. Each row kind at its widest must fit (hy4 item 2, adv14b2 codex Row

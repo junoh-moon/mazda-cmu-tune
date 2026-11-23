@@ -966,45 +966,56 @@ static int by_value(const void *a, const void *b)
 
 static void link_minute(void)
 {
-    char row[320];
+    /* H15: the writer's row cap is 383, not 320. snprintf returns the would-be
+     * length; clamp the accumulator so a wide value cannot underflow the size
+     * argument and silently drop the late sta/cpu_ms fields. */
+    char row[384];
+#define LPRINT(...) do { \
+        if (at > (int)sizeof row - 1) at = (int)sizeof row - 1; \
+        int written = snprintf(row + at, sizeof row - (size_t)at, __VA_ARGS__); \
+        if (written > 0) at += written; \
+        if (at > (int)sizeof row - 1) at = (int)sizeof row - 1; \
+    } while (0)
     int at = snprintf(row, sizeof row, "link kbps=");
     if (wl.n) {
         qsort(wl.kbps, wl.n, sizeof *wl.kbps, by_value);
-        at += snprintf(row + at, sizeof row - at, "%u/%u/%u", wl.kbps[wl.n - 1],
+        LPRINT("%u/%u/%u", wl.kbps[wl.n - 1],
                        wl.kbps[(wl.n - 1) * 90 / 100], wl.kbps[(wl.n - 1) * 50 / 100]);
     } else
-        at += snprintf(row + at, sizeof row - at, "n/a");
+        LPRINT("n/a");
     if (wl.rxq_n)
-        at += snprintf(row + at, sizeof row - at, " rxq=%u/%llu", wl.rxq_max, wl.rxq_sum / wl.rxq_n);
+        LPRINT(" rxq=%u/%llu", wl.rxq_max, wl.rxq_sum / wl.rxq_n);
     if (wl.ps_n)
-        at += snprintf(row + at, sizeof row - at, " ps=%u/%u txq=%u/%llu", wl.ps_set, wl.ps_n,
+        LPRINT(" ps=%u/%u txq=%u/%llu", wl.ps_set, wl.ps_n,
                        wl.txq_max, wl.txq_sum / wl.ps_n);
     if (wl.bt_n)
-        at += snprintf(row + at, sizeof row - at, " bt=%u/%u", wl.bt_set, wl.bt_n);
+        LPRINT(" bt=%u/%u", wl.bt_set, wl.bt_n);
     if (wl.sig_n)
-        at += snprintf(row + at, sizeof row - at, " sig=%d/%d/%d/%u", wl.sig_min, wl.sig_sum / (int)wl.sig_n,
+        LPRINT(" sig=%d/%d/%d/%u", wl.sig_min, wl.sig_sum / (int)wl.sig_n,
                        wl.sig_max, wl.sig_n);
-    at += snprintf(row + at, sizeof row - at, " n=%u", wl.n);
+    LPRINT(" n=%u", wl.n);
     long long now[NTCPX];
     tcpx_read(now);
     for (unsigned i = 0; i < NTCPX; i++) {
         if (now[i] >= 0 && wl.tcpx[i] >= 0 && now[i] >= wl.tcpx[i] && at < (int)sizeof row)
-            at += snprintf(row + at, sizeof row - at, " %s=%lld", tcpx_name[i], now[i] - wl.tcpx[i]);
+            LPRINT(" %s=%lld", tcpx_name[i], now[i] - wl.tcpx[i]);
         wl.tcpx[i] = now[i];
     }
     for (unsigned i = 0; i < sizeof bca_ids / sizeof *bca_ids && at < (int)sizeof row; i++)
-        at += bca_status[i] < 0 ? snprintf(row + at, sizeof row - at, "%s%u.-", i ? "," : " bca=", bca_ids[i])
-                                : snprintf(row + at, sizeof row - at, "%s%u.%ld", i ? "," : " bca=", bca_ids[i],
-                                           bca_status[i]);
+        if (bca_status[i] < 0)
+            LPRINT("%s%u.-", i ? "," : " bca=", bca_ids[i]);
+        else
+            LPRINT("%s%u.%ld", i ? "," : " bca=", bca_ids[i], bca_status[i]);
     /* sta=<retried>/<failed>/<duplicates>/<rx dropped>/<filtered>: the station's counters in the minute */
     long long stac[5];
     station_counters(stac);
     if (*wl.sta && at < (int)sizeof row - 64) {
-        at += snprintf(row + at, sizeof row - at, " sta=");
+        LPRINT(" sta=");
         for (unsigned i = 0; i < 5; i++)
-            at += stac[i] >= 0 && wl.stac[i] >= 0 && stac[i] >= wl.stac[i]
-                      ? snprintf(row + at, sizeof row - at, "%s%lld", i ? "/" : "", stac[i] - wl.stac[i])
-                      : snprintf(row + at, sizeof row - at, "%s-", i ? "/" : "");
+            if (stac[i] >= 0 && wl.stac[i] >= 0 && stac[i] >= wl.stac[i])
+                LPRINT("%s%lld", i ? "/" : "", stac[i] - wl.stac[i]);
+            else
+                LPRINT("%s-", i ? "/" : "");
     }
     memcpy(wl.stac, stac, sizeof stac);
     struct rusage self;
@@ -1012,10 +1023,11 @@ static void link_minute(void)
         long long ms = (long long)(self.ru_utime.tv_sec + self.ru_stime.tv_sec) * 1000 +
                        (self.ru_utime.tv_usec + self.ru_stime.tv_usec) / 1000;
         if (at < (int)sizeof row)
-            at += snprintf(row + at, sizeof row - at, " cpu_ms=%lld", ms - wl.cpu_ms);
+            LPRINT(" cpu_ms=%lld", ms - wl.cpu_ms);
         wl.cpu_ms = ms;
     }
     note("%s", row);
+#undef LPRINT
     if (wl.on && !wl.lport)
         receiver_find();
     if (wl.on)

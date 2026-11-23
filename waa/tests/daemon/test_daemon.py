@@ -613,8 +613,8 @@ class Trial(unittest.TestCase):
         self.logged("shim=active")
         mark = len(self.log())
         state.write_text("gen=4242 sess=1 advert=aac path=none own_pcm=0 verdict=aac-dead "
-                         "verdict_why=stock-noout win_units=235 win_out=0 verdict_ms=4321\n")
-        wait_for(lambda: "stream_verdict why=stock-noout strike=1 at=4321" in self.log()[mark:], 3)
+                         "verdict_why=own-noout win_units=235 win_out=0 verdict_ms=4321\n")
+        wait_for(lambda: "stream_verdict why=own-noout strike=1 at=4321" in self.log()[mark:], 3)
         self.assertEqual(mode.read_text(), "aac\n")
         self.assertNotIn("shim_ended", self.log()[mark:], "the verdict ended the session")
         # another boot, same producer: the second strike lowers the mode
@@ -622,9 +622,9 @@ class Trial(unittest.TestCase):
         strike.write_text("n=1 boot=boot-0 pcm=0\n")
         (Path(self.env["WAA_AAC_DIR"]) / "strike-recorded").unlink(missing_ok=True)
         state.write_text("gen=4242 sess=2 advert=aac path=none own_pcm=0 verdict=aac-dead "
-                         "verdict_why=stock-noout win_units=235 win_out=0 verdict_ms=4321\n")
+                         "verdict_why=own-noout win_units=235 win_out=0 verdict_ms=4321\n")
         wait_for(lambda: mode.read_text() == "stock\nwhy=aac-dead\n", 3)
-        self.assertRegex(self.log()[mark:], r"stream_verdict why=stock-noout strike=2 at=4321 session=wireless")
+        self.assertRegex(self.log()[mark:], r"stream_verdict why=own-noout strike=2 at=4321 session=wireless")
         print("aac verdict: strike 1 in 2 s keeps aac; strike 2 lowers, session still up", flush=True)
         tcp.close()
 

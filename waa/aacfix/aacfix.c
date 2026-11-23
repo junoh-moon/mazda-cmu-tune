@@ -869,8 +869,11 @@ static void deliver(void *p, const uint8_t *f, size_t n, long long now)
      * Start the stock push accepts everything before the activation), while the media device got no non-zero frame in
      * this Start: (a) activated: ROUTED units' worth of non-zero PCM handed to it since the byte was first seen set;
      * (b) never activated in this Start: UNROUTED units' worth of non-zero PCM decoded (handed over, refused or
-     * skipped). The phone streams audible media only after the head unit granted it focus, and a withdrawn focus
-     * reaches the players as the phone's Stop. */
+     * skipped). The phone streams audible media only after the head unit granted it focus. A focus the car takes
+     * back (a call) is NOT told to the players: the audio manager mutes and re-sources below the hook, the byte stays
+     * set and the phone's Stop follows seconds later (car log 2026-11-23: 3.1 s), so (a) cannot fire in a Start that
+     * already reached the device. A media Start made while a call holds the cabin is never activated: (b) can fire
+     * there after 12.8 s of audible media (one strike; the README names the limit). */
     unsigned long long nz = S.act ? S.nz_act : S.nz0, dev = __sync_fetch_and_add(&S.dev_nz, 0);
     if (C.verdict[0] == '-' && !dev && nz >= (unsigned long long)(S.act ? ROUTED : UNROUTED) * UNIT_PCM)
         verdict_locked("aac-dead", "not-routed", (unsigned)(nz / UNIT_PCM), dev, now);

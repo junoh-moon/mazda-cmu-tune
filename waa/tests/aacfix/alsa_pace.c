@@ -63,9 +63,10 @@ long snd_pcm_writei(void *pcm, const void *buf, unsigned long frames)
     struct timespec now;
     clock_gettime(CLOCK_MONOTONIC, &now);
     long long ns = (long long)now.tv_sec * 1000000000LL + now.tv_nsec;
-    if (h[k].pcm != pcm) h[k].rate = rate_of(pcm);
-    if (h[k].pcm != pcm || ns - (h[k].t0 + h[k].frames * 1000000000LL / h[k].rate) > 200000000LL)
-        h[k].pcm = pcm, h[k].t0 = ns, h[k].frames = 0; /* a new handle, or idle (an underrun): the clock again */
+    /* the rate is read at every write: an address can be reused by a new handle with another rate (adv17b P2) */
+    long long rate = rate_of(pcm);
+    if (h[k].pcm != pcm || rate != h[k].rate || ns - (h[k].t0 + h[k].frames * 1000000000LL / h[k].rate) > 200000000LL)
+        h[k].pcm = pcm, h[k].t0 = ns, h[k].frames = 0, h[k].rate = rate; /* a new handle or rate, or idle: the clock again */
     h[k].frames += (long long)frames;
     long long due = h[k].t0 + h[k].frames * 1000000000LL / h[k].rate;
     if (due > ns) {

@@ -454,6 +454,23 @@ def host_slots(work, report):
     return r.returncode == 0 and "SLOTS PASS" in r.stdout, r.stdout + r.stderr
 
 
+def host_pace(work, report):
+    """host_pace.c: alsa_pace.c paces a handle address reused with another rate at the new rate (adv17b codex P2)."""
+    host = work / "hostpace"
+    host.mkdir(parents=True, exist_ok=True)
+    flags = ["-std=gnu99", "-O1", "-Wall", "-Wextra", "-Werror"]
+    subprocess.run(["cc", *flags, "-fPIC", "-shared", "-DBACKEND", "-o", str(host / "libasound.so"),
+                    str(HERE / "host_pace.c")], check=True)
+    subprocess.run(["cc", *flags, "-o", str(host / "host_pace"), str(HERE / "host_pace.c"), f"-L{host}", "-lasound",
+                    f"-Wl,-rpath,{host}"], check=True)
+    subprocess.run(["cc", "-std=gnu99", "-O1", "-fPIC", "-shared", "-o", str(host / "alsa_pace.so"),
+                    str(HERE / "alsa_pace.c"), "-ldl"], check=True)
+    r = subprocess.run([str(host / "host_pace")], capture_output=True, text=True, timeout=60,
+                       env={"PATH": "/usr/bin:/bin", "LD_PRELOAD": str(host / "alsa_pace.so")})
+    (report / "AP_host_pace.log").write_text(r.stdout + r.stderr)
+    return r.returncode == 0 and "PACE PASS" in r.stdout, r.stdout + r.stderr
+
+
 def host_patch(work, report):
     """host_patch.c: the patch sequence chswap.c and vwin.c share, with mprotect failing on request."""
     host = work / "hostp"
@@ -754,6 +771,8 @@ def main():
         ok, text = host_patch(work, report)
         need(ok, "PH the patch sequence of chswap.c and vwin.c on the host (mprotect failing on request):\n"
              + text.strip())
+        ok, text = host_pace(work, report)
+        need(ok, "AP the test device paces a reused handle address at its new rate (host):\n" + text.strip())
         # O: the offer guard, armed, on a unit whose own decoder self-test passed (SPEC.md "Interface")
         (work / "waa").mkdir()
         (work / "waa/aap-ucp.aac.xml").write_text("DERIVED\n")

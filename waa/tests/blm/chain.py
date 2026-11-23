@@ -518,7 +518,9 @@ def level2(r, ok, pin_fail=False, stock=False):
     act = re.search(r"pinned .*\(hashing (\d+) ms, activation (\d+) ms\)", (r.rig.tmp / "waa/log").read_text())
     if not act:
         raise Fail("L2: no activation timing in the shim log")
-    want = ("derived", "aac", "ok") if getattr(r, "stream", False) else ("stock", "stock", "mode-absent")
+    want = (("derived", "aac", "ok") if getattr(r, "stream", False) else
+            ("stock", "stock", "mode-stock") if getattr(r, "selftest_fail", False) else
+            ("stock", "stock", "mode-absent"))
     if (st.get("xml"), st.get("stream"), st.get("xml_why")) != want:
         raise Fail(f"L2: H12 decision {st.get('xml')}/{st.get('stream')}/{st.get('xml_why')}, expected {want}")
     row = "create-session xml=%s mode=%s why=%s" % want

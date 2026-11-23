@@ -186,56 +186,78 @@ Build outputs are `waa/build/waa-daemon` and `waa/build/arm/waa-daemon`. Host co
 
 ## Stream mode
 
-`stream.c` logs one row per offered wireless session and decides the next CMU start's stream mode
-(`waa/shim/CONTROL.md` v3.6, `waa/aacfix/README.md`):
-`stream mode=<aac|stock|-> xml=<derived|stock|-> media=<aac|pcm|none> aac_frames=<n> aac_err=<n> aac_starts=<n> playing=<0|1> next=<aac|stock|-> why=<reason|-> misses=<n> aac_bytes=<n> pcm_bytes=<n> audio_ms=<n> gap200=<n> gap1000=<n> gap_max=<ms> gap_at=<ms|-> push_wait=<n> wait_run=<n>`.
-The last nine fields are the AAC adapter's evidence for this session (`waa/aacfix/README.md`), read from its
-state; an older adapter without them reads as 0 and `gap_at=-`. They never change the stream mode.
-- `aac_bytes`: payload bytes of the AAC access units the adapter wrapped (without the ADTS header).
-- `pcm_bytes`: payload bytes of the PCM media pushes (stream 0xa03).
-- `audio_ms`: the summed time between consecutive media pushes of a player from its Start on (gaps included,
-  pauses between Stop and Start not). Average bitrate: `aac_bytes * 8 / audio_ms` kbit/s (`pcm_bytes` the same).
-- `gap200`, `gap1000`: arrival gaps (time between consecutive media pushes of one started player) of at least
-  200 ms (longer than the stock sink's own 200 ms ring) and at least 1 s.
-- `gap_max`: the longest arrival gap in ms; `gap_at`: the CLOCK_MONOTONIC ms of the push that ended it, the same
-  clock as each row's leading number, so the gap ran from `gap_at - gap_max` to `gap_at` and lines up with the
-  per-minute `link` rows. `0` and `-` when no gap is newer than the previous `stream` row's.
-- `push_wait`: AAC pushes the stock push answered -2 this session (the buffer kept for later, ordinary between a
-  Start and the audio manager's activation, or no GstBuffer); `wait_run`: of those, the ones since the last
-  accepted push at the session's end: a large `wait_run` is a run of -2 that never recovered.
-When the adapter took part in an AAC offer (or repaired the slot) a second row follows (the stream row is near the
-daemon's row limit: 383 bytes on flash with its newline; `test_no_row_can_be_cut` computes every session row at
-its widest from the format strings: stream 360, video_session 371, video 306, video_gap with its context 303, link
-275, vwin 213, resources 182, stream-repair 167):
+This is the compressed-media ladder (SPEC.md "The design"). Mode `aac` is an **AAC-only media advert**:
+the derived attribute file still lists PCM then AAC-LC, the preload patches the codec-list getter to
+`[AAC, 0]` before the first session, and guidance/voice/system stay PCM. The old "both sinks, AAC first"
+advert is gone (today's Android Auto prefers PCM over Wi-Fi when both are offered). The installer turns
+`aac` on only after the on-car decoder self-test passes; the marker
+`/data_persist/mx5-aa-dr/waa/aac-selftest` holds the one-line result with `build=<the daemon's digest prefix>`.
+A verdict, or PCM that had to be rescued from the AAC-only sink, lowers the mode to `stock` for the next
+start; nothing ends a running session. A unit that settled on `stock` stays there until the next INSTALL.
+
+`stream.c` writes one row per offered session (wireless or wired) and the daemon's mode-file decisions:
+
+`stream mode=<aac|stock|-> xml=<derived|stock|-> media=<aac|pcm|none> aac_frames=<n> aac_err=<n> aac_starts=<n> playing=<0|1> next=<aac|stock|-> why=<reason|-> misses=<n> aac_bytes=<n> pcm_bytes=<n> audio_ms=<n> gap200=<n> gap1000=<n> gap_max=<ms> gap_at=<ms|-> push_wait=<n> wait_run=<n>`
+
+The arrival fields are the adapter's evidence, never a fallback: `aac_bytes`/`pcm_bytes` payload bytes,
+`audio_ms` the summed time between consecutive pushes of one started player (average kbit/s is
+`bytes * 8 / audio_ms`), `gap200`/`gap1000` arrival gaps over 200 ms / 1 s, `gap_max` and `gap_at` the
+longest gap and the CLOCK_MONOTONIC ms of the push that ended it (0 / `-` when no newer gap). `push_wait`
+counts -2 answers of the stock push and `wait_run` the run at the session's end. An older adapter reads
+these as 0 and `gap_at=-`.
+
+The new state keys do not fit the writer's 383-byte row limit (the `stream` row reaches 360 at its widest),
+so a second key row follows it whenever the adapter reported them:
+
+`stream-aac advert=<aac|pcm|stock|-> path=<none|own|stock|pcm|-> own_units=<n> own_pcm=<n> own_first_ms=<ms|-1> rescued=<n> switch=<0|1> session=<wireless|wired>`
+
+`advert` is what the codec-list patch made this process advertise (`pcm` after a verdict); `path` is the
+path carrying media now: `own` (the preload's own decoder into the everyday PCM player), `stock` (the
+stock AAC player after a switch), `pcm` (the rescue player for PCM sent into the AAC sink), `none`.
+`own_units`/`own_pcm`/`own_err`/`own_first_ms` are the own decoder's units, PCM bytes, errors and the
+latency from its first unit to its first PCM; `rescued` counts PCM buffers the rescue player played;
+`switch` says the own path gave up and the stock path took over in the same session. `session` is the
+transport, so a wired Android Auto session in a wireless-enabled start is judged and labelled the same way.
+
+When the adapter took part in an AAC offer a third row follows:
+
 `stream-repair media_player=<aac|pcm|both|none> slot_moved=<n> reactivated=<n> armed=<0|1|-> offer=<aac|stock|-> first=<aac|pcm|-> defaulted=<n> asc=<hex|-> unknown=<n>`
-(`unknown`: media pushes to a player whose construction the adapter did not see).
-`defaulted`: AAC Starts this session framed with the advertised format because the phone sent no configuration;
-`asc`: the phone's last valid AudioSpecificConfig (`1190` = AAC-LC 48 kHz stereo; `-` none yet).
-`media_player`: which media player the phone's Starts reached this session (the AAC player, the PCM player kept
-beside it, or both); `slot_moved`, `reactivated`: the adapter's slot repairs (`waa/aacfix/README.md` "Slot
-repair"); `armed`, `offer`, `first`: the adapter's state in this aap_service process (`offer=stock`: the derived
-file was handed on but the repair was not armed, so the live file was parsed). The phone's setup codec is not
-visible to the adapter: the receiver logs it in the OEM log (`ADSINK_CB` "Setup callback for
-StreamType=AAP_AUDIO_STREAM_MEDIA. CodecType=<n>", 1 PCM, 2 AAC-LC; a buffered Std row).
-A pause by the owner is no gap: it shows as one more `aac_starts` (AAC) and as play time missing from `audio_ms`.
-The adapter publishes at most about once a second, so up to about a second of the session's end can fall into the
-next row's counts.
-The running start never changes (the receiver parsed its file once). In an aac start: an AAC error, an
-oversize push, a codec configuration that is not AAC-LC (HE-AAC; a missing one is framed with the advertised default, `waa/aacfix/README.md` "Default framing"), no PLAYING 5 s after the first audio (wrapped or ADTS) of the phone's latest AAC Start (a Start alone, as from a paused phone, owes none, also after earlier music in the session) or of an earlier Start a later one replaced (`unplayed`), or 500 refusals in a row by the stock push after PLAYING (`aac-push-wait`: -2 is the only refusal the pinned push returns; before PLAYING a run is the ordinary wait for the activation)
-writes `stock` with `why=aac-<what>`; two derived sessions in a row accepted but never CONNECTED write `stock`
-with `why=derived-no-connect` (a CONNECTED one clears the count). Media the phone sends as PCM in an `aac` start
-writes `stock` with `why=phone-pcm` (PCM media pushes and no AAC frames, wrapped or ADTS): the slot repair plays it,
-but the phone did not take the AAC sink it was offered, so the next start offers what it uses. A start in which the
-adapter kept the stock file (`offer=stock`) is a stock start: `why=slot-unarmed`, the file is not changed. Media pushed
-only to a media player whose construction the adapter did not see writes `stock` with `why=aac-unknown-player`.
-The `aac-*` rules are also judged at each minute sample of an active wireless session: the first that holds writes
-`stock` at once (row `stream_lowered why=<reason>`), so a session that ends with the CMU going down (ignition off:
-no `finish`) does not leave `aac` for the next start; the session's row then says `next=stock` with that reason.
-`phone-pcm` and the misses wait for the session's end. The media rules count only what the adapter saw since this wireless offer started (`stream_offer_start`,
-before the phone can connect: a wired session's PCM in the same start is not charged), and only for a session the
-phone reached (TCP accepted). `media=` names AAC frames first, then PCM pushes, then a bare AAC Start or PCM player.
-Nothing writes `aac` again: the mode is dormant in this release (no installer path writes it; INSTALL writes
-`stock`, TURN OFF and TURN ON keep the file; a `stream-mode` whose first line is `aac` enables it). The daemon never creates `stream-mode` (absent: stock). Gate: `make -C waa test-stream`.
+
+(`offer=stock`: the derived file was handed on but the repair was not armed and the live file was parsed;
+`defaulted`: AAC Starts framed with the advertised format because no configuration came, `1190` is
+AAC-LC 48 kHz stereo). The phone's setup codec is not visible to the adapter: the receiver logs it in the
+OEM log (`ADSINK_CB` "Setup callback for StreamType=AAP_AUDIO_STREAM_MEDIA. CodecType=<n>", 1 PCM, 2 AAC-LC).
+
+Events of the ladder:
+
+- `stream_selftest <the marker line>` — one row at every daemon start (`(absent)` when there is no marker).
+  A stale or missing marker in an aac start makes the daemon re-run the test once in a low-priority child
+  (at least 30 s after boot, bounded, like the log keeper; never in the main loop); a fail writes
+  `stock why=selftest-<reason>` before the first session.
+- `stream_verdict why=<reason> at=<ms> session=<wireless|wired>` — the daemon acted on the adapter's
+  verdict. While a session runs in an aac start it polls the state **once a second** (one small file read;
+  measured 3 reads in 3 s, zero while idle and zero in a stock start), so an ignition-off cannot lose the
+  verdict. In stock starts and outside a session there is no poll deadline at all.
+- `stream_lowered why=<reason> session=<wireless|wired>` — the minute sample found an older counter rule
+  and wrote `stock` at once. A verdict mid-session uses `stream_verdict` instead.
+- The state keys are judged in `stream_decide`: a verdict from the adapter wins and writes
+  `stock why=<verdict>` (at the session's end if the poll did not already do it); `rescued>0` with no AAC
+  units writes `stock why=phone-pcm` after the session (the audio was heard, nothing was gained); a
+  healthy `path=own` (PCM produced) or `path=stock` (frames reached PLAYING after a switch) stays `aac`.
+  Older counter rules (aac-error, aac-oversize, aac-bad-config, aac-no-config, aac-not-playing,
+  aac-push-wait, aac-unknown-player) still apply to an adapter that reports no path. Two derived sessions
+  accepted but never CONNECTED write `stock why=derived-no-connect` (a CONNECTED one clears the count);
+  `offer=stock` writes `why=slot-unarmed` without touching the file.
+
+**Reading a session.** Start at `stream mode=` for what the shim chose (`xml=derived stream=aac` in the
+shim state) and what the next start will run (`next=`). Then read `stream-aac`: `advert=aac path=own
+own_pcm=<bytes> own_first_ms=<ms> switch=0` is the healthy compressed session; `path=stock switch=1` means
+the own decoder failed and the stock player took over without dropping the session; `path=pcm rescued=<n>`
+means the phone sent PCM into the AAC sink and was played by the rescue player — the mode should then be
+`stock why=phone-pcm`. A `stream_verdict` row names the reason and the time (the same clock as the row's
+leading number); a verdict session's music may be silent for that one session, the next one is PCM. The
+daemon never creates `stream-mode` (absent = stock). Gate: `make -C waa test-stream test-storage`; the
+e2e cases `E2-aac`, `E2-aac-verdict` and `E2-aac-wired` drive the same rows through the stock receiver.
 
 ## Thin-stream TCP during a wireless session
 

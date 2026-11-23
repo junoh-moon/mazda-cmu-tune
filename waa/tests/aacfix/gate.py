@@ -217,7 +217,8 @@ def state_width():
     fmt = "".join(re.findall(r'"((?:[^"\\]|\\.)*)"', src[a:src.index('\\n",', a) + 4])).replace("\\n", "")
     daemon_src = (HERE.parent.parent / "daemon/stream.c").read_text()
     keys = re.findall(r'"([a-z_0-9]+)"', daemon_src[daemon_src.index("keys[] = {"):daemon_src.index("};", daemon_src.index("keys[] = {"))])
-    want = set(keys) | set(STATE_DAEMON)
+    # ... and every key the daemon reads by name outside that list (a key the preload does not print reads as absent)
+    want = set(keys) | set(STATE_DAEMON) | set(re.findall(r'\bfield\(\w+, "([a-z_0-9]+)"', daemon_src))
     total, part, seen, widest, order = 0, 0, set(), (0, ""), []
     for tok in fmt.split():
         k, v = tok.split("=", 1)

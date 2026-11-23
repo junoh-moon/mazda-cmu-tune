@@ -1929,6 +1929,38 @@ static void clear_then_verdict(void)
     printf("ok C11: a verdict after a same-boot clear counts from the cleared record\n");
 }
 
+/* G4 (adv17b codex D3): the remembered cleared strike belongs to the session whose healthy minute cleared
+ * it. When that session ends, a LATER separate session's fault starts from nothing. */
+static void clear_end_then_verdict(void)
+{
+    char aac[512], shim[512];
+    const char *mode = getenv("WAA_STREAM_MODE");
+    snprintf(aac, sizeof aac, "%s/state", getenv("WAA_AAC_DIR"));
+    snprintf(shim, sizeof shim, "%s/state", getenv("WAA_DIR"));
+    put(shim, "gen=x seq=1 ready=1 xml=derived stream=aac xml_why=ok\n");
+    unlink(flag_path());
+    put_strike("n=1 boot=boot-0 pcm=0 why=own-noout\n");
+    stream_set_boot("boot-1");
+    put(mode, "aac\n");
+    put(aac, "aacfix=1 gen=4242 sess=1 advert=aac path=none verdict=-\n");
+    stream_offer_start();
+    put(aac, HEALTHY_OWN "\n");
+    stream_session_check("wireless");
+    CHECK(access(strike_path(), F_OK), "no clear: %s", strike_text());
+    stream_session_end(1, 1, "wireless"); /* the healthy session ends */
+    put(aac, "aacfix=1 gen=4242 sess=2 advert=aac path=none verdict=-\n");
+    stream_offer_start();
+    char line[600];
+    snprintf(line, sizeof line, "%s\n", VERDICT_LINE);
+    char *p = strstr(line, "sess=1");
+    if (p) p[5] = '2';
+    put(aac, line);
+    stream_verdict_check("wireless");
+    CHECK(strstr(strike_text(), "n=1 boot=boot-1") && !strcmp(mode_text(), "aac\n"),
+          "a later session inherited the cleared strike: %s / %s", strike_text(), mode_text());
+    printf("ok G4: a later session's fault starts from nothing after a healthy session ended\n");
+}
+
 /* C10 (adv17 fable F4): the verdict row carries numbers found on no other row and the 1 s poll writes it
  * between minute syncs: one sync of daemon.log follows it, so a power cut before the minute keeps it. */
 static void verdict_sync(void)
@@ -2760,6 +2792,8 @@ int main(int argc, char **argv)
         h7();
     else if (argc > 1 && !strcmp(argv[1], "clearverdict"))
         clear_then_verdict();
+    else if (argc > 1 && !strcmp(argv[1], "clearend"))
+        clear_end_then_verdict();
     else if (argc > 1 && !strcmp(argv[1], "verdictsync"))
         verdict_sync();
     else if (argc > 1 && !strcmp(argv[1], "misspublished"))

@@ -144,7 +144,9 @@ until the next session begins.
   count is still zero, so it cannot fire in a Start that already reached the device, and no interval in that log
   comes near (b). A phone's Stop alone changes nothing at the audio manager.
   Known limit: a media Start made while a call holds the cabin is never activated; if the phone streams audible
-  media into it for 12.8 s, (b) fires (one strike, PCM for this boot; a healthy session clears it). Not seen in
+  media into it for 12.8 s, (b) fires (one strike, PCM for this boot). A healthy session clears it for later sessions and
+  later boots; a later fault in the SAME session that cleared it counts on from the cleared strike (daemon
+  README, strike rule). Not seen in
   the car logs so far.
 - `pcm`: a media buffer longer than any AAC-LC unit (> 2048 bytes; a stereo AAC-LC unit is at most 1536) at the AAC
   player is PCM sent into the AAC sink: played through the rescue player (`rescued`). While the rescue player is not

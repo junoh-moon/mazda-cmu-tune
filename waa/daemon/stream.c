@@ -302,6 +302,7 @@ static int g_setup_revocable; /* G1(g): this boot wrote stock why=no-media-setup
  * later in the session must not start again from zero on every boot */
 static int g_cleared_n;
 static char g_cleared_boot[48];
+static char g_cleared_key[40]; /* G4: the producer session (gen/sess) whose healthy sample cleared it */
 static int g_flag_at_start; /* a daemon that starts with the flag never records another strike this boot */
 static long long g_watch_sess = 1; /* the session the daemon is watching, from the offer's state line */
 static unsigned g_unique;
@@ -541,6 +542,7 @@ static int strike_clear_healthy(const struct stream_in *in, int *n, int *pcm, co
         }
         g_cleared_n = *n;
         snprintf(g_cleared_boot, sizeof g_cleared_boot, "%s", boot);
+        snprintf(g_cleared_key, sizeof g_cleared_key, "%s/%lld", in->gen, in->sess);
         *n = 0;
     } else {
         if (strike_remove()) {
@@ -550,6 +552,7 @@ static int strike_clear_healthy(const struct stream_in *in, int *n, int *pcm, co
         if (*n) {
             g_cleared_n = *n;
             snprintf(g_cleared_boot, sizeof g_cleared_boot, "%s", boot);
+            snprintf(g_cleared_key, sizeof g_cleared_key, "%s/%lld", in->gen, in->sess);
         }
         *n = 0;
         *pcm = 0;
@@ -624,7 +627,10 @@ static int record_verdict(const char *why, long long at, const char *session, co
     int n, pcm;
     char boot[48], first_why[24];
     strike_read(&n, boot, &pcm, first_why);
-    if (!n && g_cleared_n) { /* C11: this boot cleared a strike before the fault appeared: count from it */
+    char key[40];
+    snprintf(key, sizeof key, "%s/%lld", gen, sess);
+    /* C11: this SESSION cleared a strike before the fault appeared: count from it (G4: only that one) */
+    if (!n && g_cleared_n && !strcmp(key, g_cleared_key)) {
         n = g_cleared_n;
         snprintf(boot, sizeof boot, "%s", g_cleared_boot);
     }
@@ -1382,6 +1388,7 @@ void stream_session_end(int accepted, int connected, const char *session)
     if (in.strike_n >= 2)
         finish_lowering();
     in.strike_n = 0;
+    g_cleared_n = 0; /* G4: the cleared strike was this session's; a later session starts from nothing */
     /* the adapter keeps the longest gap per player: it is this session's only if it ended after the last row's */
     if (in.gap_at <= base_gap_at) in.gap_at = in.gap_max = 0;
     else base_gap_at = in.gap_at;

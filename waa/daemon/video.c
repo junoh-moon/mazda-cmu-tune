@@ -47,6 +47,7 @@ static struct {
     long long gap_pid, gap_sid, out_done; /* the record whose gaps are written; display gaps up to this time */
     long long worst_at;                   /* H8: newest second already written as video_worst */
     long long first_shown;                /* C12: the first_ms already written on a minute row */
+    long long before[2];                  /* H6: pid, sid of a record already ended at this session's start */
     long long written[32];                /* the times of its arrival gaps already written (a ring) */
     unsigned nwritten;
     int last;     /* the latest read_state: 0 read, 1 absent, -1 unusable */
@@ -156,6 +157,11 @@ static int read_state(void)
     return 0;
 }
 
+/* H6: the record read last belongs to this session (it is not the one already ended at its start) */
+static int own_record(void)
+{
+    return num("pid", -1) != vd.before[0] || num("sid", -1) != vd.before[1];
+}
 static void gap_rows(int end);
 static void minute_row(int end)
 {
@@ -322,7 +328,7 @@ static void minute_row(int end)
             at += snprintf(row + at, sizeof row - at, " g=%lld/%lld/%lld keys=%lld", d[0], d[1], d[2], dk);
         /* C12: first_ms is a record constant (on video_session at the end, which a power cut never
          * reaches): once, on the first minute row that has it; the ordinary minute stays as is */
-        if (first_ms > 0 && first_ms != vd.first_shown && at < (int)sizeof row - 20) {
+        if (first_ms > 0 && first_ms != vd.first_shown && own_record() && at < (int)sizeof row - 20) {
             at += snprintf(row + at, sizeof row - at, " first=%lld", first_ms);
             first_new = first_ms; /* G10: shown once the row is admitted */
         }
@@ -511,7 +517,7 @@ void video_early(const char *transport)
     if (!vd.on || strcmp(vd.transport, transport) || read_state())
         return;
     long long first_ms = num("first_ms", -1);
-    if (first_ms > 0 && first_ms != vd.first_shown &&
+    if (first_ms > 0 && first_ms != vd.first_shown && own_record() &&
         note("video_first transport=%s sid=%lld first_ms=%lld", vd.transport, num("sid", -1), first_ms))
         vd.first_shown = first_ms;
 }
@@ -522,6 +528,11 @@ void video_sample(const char *transport, enum sample_point point)
         snprintf(vd.transport, sizeof vd.transport, "%s", transport);
         vd.done = wpp_now_ms() / 1000 - 1;
         vd.worst_at = 0;
+        /* H6: a record already ended when this session starts is an earlier session's (a restarted
+         * daemon finds it on disk): its first picture is not this session's */
+        vd.before[0] = vd.before[1] = -1;
+        if (!read_state() && num("ended", 0) == 1)
+            vd.before[0] = num("pid", -1), vd.before[1] = num("sid", -1);
         return;
     }
     if (!vd.on || strcmp(vd.transport, transport))

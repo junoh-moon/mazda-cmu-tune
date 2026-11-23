@@ -127,6 +127,21 @@ class VideoRows(unittest.TestCase):
         self.assertEqual(len(minutes), 1, rows)
         self.assertNotIn(" first=", minutes[0])
 
+    def test_first_picture_only_of_this_session_record(self):
+        """H6 (adv17c codex C9): a restarted daemon finds the previous session's ended record on disk; the new
+        session shows no picture. Neither the early sample nor a minute row may stamp that record's first
+        picture on this session. A record this session starts (sid+1) is stamped."""
+        ones = {s: 30 for s in range(40, 100)}
+        old = state(99, ones, ones, ones, ones, first_ms=50500, ended=1)
+        rows = self.run_script(["t 99000", f"w {old}", "t 100000", "s wireless active", "t 120000", "e wireless",
+                                "t 160000", "s wireless minute"])
+        self.assertFalse([r for r in rows if r[1].startswith("video_first ") or " first=" in r[1]], rows)
+        new = {s: 30 for s in range(130, 190)}
+        b = state(189, new, new, new, new, sid=2, first_ms=130500)
+        rows = self.run_script(["t 99000", f"w {old}", "t 100000", "s wireless active", f"w {b}", "t 190000",
+                                "e wireless"])
+        self.assertIn(["190000", "video_first transport=wireless sid=2 first_ms=130500"], rows)
+
     def test_first_picture_kept_when_its_row_is_refused(self):
         """G10: the stamp is marked shown only when the writer admitted its row: a refused first minute row
         leaves it for the next admitted one."""

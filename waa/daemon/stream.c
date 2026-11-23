@@ -278,6 +278,7 @@ static void counters(long long v[NKEYS], long long *start_ms, long long *playing
     snprintf(path, sizeof path, "%s/state", setting("WAA_AAC_DIR", "/tmp/waa-aac"));
     if (read_text(path, buf, sizeof buf) <= 0) {
         g_has_own_units = 0;
+        memset(g_present, 0, sizeof g_present); /* H9: no key of an earlier read is present now */
         g_state_line[0] = 0;
         return;
     }

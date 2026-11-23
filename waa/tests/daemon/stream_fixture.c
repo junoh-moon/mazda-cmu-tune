@@ -2287,6 +2287,24 @@ static void miss_clear_retry(void)
     printf("ok H5: a failed CONNECTED clear is retried at the samples while the miss matches\n");
 }
 
+/* H9 (simplify review): when the adapter state cannot be read, the presence flags of the previous read
+ * must not make own_first_ms / first_write_ms read 0 (measured) instead of -1 (unavailable). */
+static void absent_state(void)
+{
+    char aac[512], shim[512];
+    snprintf(aac, sizeof aac, "%s/state", getenv("WAA_AAC_DIR"));
+    snprintf(shim, sizeof shim, "%s/state", getenv("WAA_DIR"));
+    put(shim, "gen=x seq=1 ready=1 xml=derived stream=aac xml_why=ok\n");
+    put(getenv("WAA_STREAM_MODE"), "aac\n");
+    put(aac, HEALTHY_OWN "\n");
+    stream_offer_start();
+    unlink(aac);
+    stream_minute_row("wireless");
+    CHECK(has_row("own_first_ms=-1 ") && has_row("first_write_ms=-1 ") && !has_row("own_first_ms=0 ") &&
+          !has_row("first_write_ms=0 "), "stale presence flags read as measured zeros");
+    printf("ok H9: an unreadable state reads its latencies as unavailable\n");
+}
+
 /* H13 (Fable S1, walkG2 e/f): boot A ends with one accepted-never-CONNECTED attempt; boot B's first attempt
  * fails too and lowers (derived-no-connect); a retry that CONNECTS in boot B, still an aac start, brings
  * aac back (memory only). No CONNECTED in B, or another boot: the lowering stays. */
@@ -3362,6 +3380,8 @@ int main(int argc, char **argv)
         verdict_sync();
     else if (argc > 1 && !strcmp(argv[1], "misspublished"))
         miss_published();
+    else if (argc > 1 && !strcmp(argv[1], "absentstate"))
+        absent_state();
     else if (argc > 1 && !strcmp(argv[1], "connectrevoke"))
         connect_revoke();
     else if (argc > 1 && !strcmp(argv[1], "modewidth"))

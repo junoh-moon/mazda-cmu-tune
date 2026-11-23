@@ -835,7 +835,10 @@ had_mark=0; had_refused=0; unfinished=0; mark_word=; retry=no
 if [ -e "$tried" ] && [ ! -d "$tried" ]; then
     had_mark=1
     { read -r unfinished mark_word < "$tried"; } 2>/dev/null || :
-    case $unfinished in ''|*[!0-9]*) unfinished=1;; esac
+    case $unfinished in
+        0) had_mark=0; mark_word=;;   # cleared (a retry's retired 2 that a power cut brought back)
+        ''|*[!0-9]*) unfinished=1;;
+    esac
     [ "$mark_word" != retry ] || [ "$unfinished" -ge 2 ] || retry=yes
 fi
 [ ! -f "$refused" ] || had_refused=1
@@ -913,7 +916,11 @@ case $profile/$reason in plain/first-choice|plain/tuned-retry)
     fi;;
 esac
 # This start survived its tuned try (as tuned, or as its recorded plain fallback): the mark goes.
-# No flush: a removal lost in a power cut costs one plain start.
+# First choice: no flush, a removal lost in a power cut brings back 1 and costs one plain start.
+# A retry flushes "0" (cleared, read as no mark) over its 2 first: a lost unlink would bring back
+# 2, plain and no scan until INSTALL (adv14c A1). If that write fails, the row says a cut can.
+case $reason/$keep_try in tuned-retry/no)
+    durable "$tried" 0 || log 'hostapd_config try=clear-unflushed unfinished=2';; esac
 case $reason/$keep_try in first-choice/no|tuned-retry/no) rm -f "$tried" 2>/dev/null || :;; esac
 # A plain start after an unfinished tuned one reached ready: after the first, the next start
 # may try tuned once more; after the second, plain stays. No flush: a lost write costs one

@@ -77,6 +77,7 @@ enum { NKEYS = sizeof keys / sizeof *keys, K_OWN_FIRST = 26, K_VERDICT_MS = 29, 
        K_GEN = 31, K_SESS, K_RESC_OK, K_RESC_WAIT, K_OWN_DROP, K_OWN_CPU, K_FIRST_WRITE, K_WIN_UNITS, K_WIN_OUT,
        K_XRUN, K_OWN_Q_MAX, K_OWN_REBUILD, K_STOP_MS_MAX, K_DEV_NZ, K_OWN_NZ, K_OWN_SKIP, K_OWN_NZ0 };
 static long long base[NKEYS];   /* the adapter's counters at the end of the previous session */
+static int g_present[NKEYS];    /* H6: the key was in this state line, so a measured 0 stays 0 (not -1) */
 static int g_has_own_units;  /* the state carried own_units= (a path is reported even when it is zero) */
 static long long base_start; /* start_ms already judged */
 static long long base_gap_at; /* the longest gap already reported (its stamp) */
@@ -262,7 +263,10 @@ static void counters(long long v[NKEYS], long long *start_ms, long long *playing
         g_has_own_units = 0;
         return;
     }
-    for (unsigned i = 0; i < NKEYS; i++) field(buf, keys[i], &v[i]);
+    for (unsigned i = 0; i < NKEYS; i++) {
+        int rc = field(buf, keys[i], &v[i]);
+        g_present[i] = !rc;
+    }
     {
         long long dummy;
         g_has_own_units = !field(buf, "own_units", &dummy);
@@ -653,8 +657,10 @@ static int gather(struct stream_in *in_, long long v[NKEYS], int accepted, int c
         if (i == K_GEN) continue; /* gen is the string in gen[], not a numeric field */
         *d[i] = absolute_key(i) ? v[i] : (v[i] - base[i] > 0 ? v[i] - base[i] : 0);
     }
-    in.own_first_ms = v[K_OWN_FIRST] ? v[K_OWN_FIRST] : -1; /* a latency and a stamp, not per-session deltas */
-    in.first_write_ms = v[K_FIRST_WRITE] > 0 ? v[K_FIRST_WRITE] : -1;
+    /* H6: a latency of 0 ms is a measurement, not an unavailable value; only an absent
+     * (or rejected) key becomes -1. A real 0 ms stamped by the preload is otherwise lost. */
+    in.own_first_ms = g_present[K_OWN_FIRST] ? v[K_OWN_FIRST] : -1; /* a latency, not a per-session delta */
+    in.first_write_ms = g_present[K_FIRST_WRITE] ? v[K_FIRST_WRITE] : -1;
     in.verdict_ms = v[K_VERDICT_MS];
     in.has_own_units = g_has_own_units;
     putword(in.advert, sizeof in.advert, g_words[W_ADVERT]);
@@ -735,11 +741,18 @@ static void stream_aac_rows(const struct stream_in *in, const char *when, const 
     if (!strcmp(in->advert, "-") && !strcmp(in->path, "-") && !in->own_units && !in->own_pcm && !in->rescued &&
         !in->switched && !strcmp(in->verdict, "-") && !strcmp(in->offer_why, "-") && !in->own_wait && !*when)
         return;
+    /* H6: the verdict is latched for the life of the aap_service process. Its stamp does not change
+     * across later sessions, so an unchanged verdict_ms (delta 0 against the previous session) is
+     * from an earlier session and is marked `prev` rather than presented as this session's verdict. */
+    const char *verdict = in->verdict;
+    if (strcmp(verdict, "-") && in->verdict_ms > 0 && in->verdict_ms == base[K_VERDICT_MS] &&
+        in->sess > base[K_SESS])
+        verdict = "prev";
     note("stream-aac gen=%s sess=%lld advert=%s path=%s own_units=%lld own_pcm=%lld own_skip=%lld "
          "own_first_ms=%lld own_err=%lld own_wait=%lld rescued=%lld resc_ok=%lld resc_wait=%lld switch=%lld "
          "switch_why=%s verdict=%s verdict_why=%s offer_why=%s session=%s%s", in->gen, in->sess, in->advert,
          in->path, in->own_units, in->own_pcm, in->own_skip, in->own_first_ms, in->own_err, in->own_wait,
-         in->rescued, in->resc_ok, in->resc_wait, in->switched, in->switch_why, in->verdict, in->verdict_why,
+         in->rescued, in->resc_ok, in->resc_wait, in->switched, in->switch_why, verdict, in->verdict_why,
          in->offer_why, session, tail);
     note("stream-aac2 gen=%s sess=%lld verdict_ms=%lld own_drop=%lld own_cpu_ms=%lld first_write_ms=%lld "
          "win_units=%lld win_out=%lld xrun=%lld own_q_max=%lld own_rebuild=%lld stop_ms_max=%lld dev_nz=%lld "
@@ -840,13 +853,25 @@ void stream_session_end(int accepted, int connected, const char *session)
         snprintf(tail, sizeof tail, " xml_why=%s", in.xml_why);
     else if (changed && !wrote)
         snprintf(tail, sizeof tail, " write=failed");
-    note("stream mode=%s xml=%s media=%s aac_frames=%lld aac_err=%lld aac_starts=%lld playing=%d next=%s why=%s "
+    /* H6: on the own path the stock player is idle; its starts/PLAYING/refusal counters
+     * describe work we did not do. Print '-' instead of presenting them as ours. */
+    int own = !strcmp(in.path, "own");
+    char aac_starts[24], playing[8], push_wait[24], wait_run[24];
+    if (own) {
+        strcpy(aac_starts, "-"); strcpy(playing, "-"); strcpy(push_wait, "-"); strcpy(wait_run, "-");
+    } else {
+        snprintf(aac_starts, sizeof aac_starts, "%lld", in.starts);
+        snprintf(playing, sizeof playing, "%d", (int)in.playing);
+        snprintf(push_wait, sizeof push_wait, "%lld", in.push_wait);
+        snprintf(wait_run, sizeof wait_run, "%lld", in.wait_run);
+    }
+    note("stream mode=%s xml=%s media=%s aac_frames=%lld aac_err=%lld aac_starts=%s playing=%s next=%s why=%s "
          "own_fail=%s misses=%u aac_bytes=%lld pcm_bytes=%lld audio_ms=%lld gap200=%lld gap1000=%lld gap_max=%lld "
-         "gap_at=%s push_wait=%lld wait_run=%lld%s",
+         "gap_at=%s push_wait=%s wait_run=%s%s",
          in.mode, in.xml, out.media, out.aac_frames,
-         !strcmp(in.path, "own") ? 0 : in.errors + in.push_fail + in.oversize + in.no_config + in.bad_config,
-         in.starts, (int)in.playing, have ? out.next : "-", out.why, in.own_fail, out.misses, in.aac_bytes, in.pcm_bytes,
-         in.audio_ms, in.gap200, in.gap1000, in.gap_max, at, in.push_wait, in.wait_run, tail);
+         own ? 0 : in.errors + in.push_fail + in.oversize + in.no_config + in.bad_config,
+         aac_starts, playing, have ? out.next : "-", out.why, in.own_fail, out.misses, in.aac_bytes, in.pcm_bytes,
+         in.audio_ms, in.gap200, in.gap1000, in.gap_max, at, push_wait, wait_run, tail);
     stream_aac_rows(&in, "", session);
     /* the slot repair's row: only when the adapter took part in an AAC offer or repaired the slot */
     if (strcmp(in.offer, "-") || in.slot_moved || in.reactivated)

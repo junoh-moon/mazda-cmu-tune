@@ -688,7 +688,7 @@ static void real_state_lines(void)
          "aacfix=1 pid=30 starts=0 wrapped=0 adts=0 errors=0 playing=0 offer=aac offer_why=- advert=aac "
                 "path=own own_units=142 own_pcm=573440 own_skip=0 own_first_ms=122 own_err=0 own_wait=0 rescued=140 switch=0 "
                 "verdict=- verdict_ms=0",
-         "aac\n", "media=aac aac_frames=142 aac_err=0 aac_starts=0 playing=0 next=aac why=-"},
+         "aac\n", "media=aac aac_frames=142 aac_err=0 aac_starts=- playing=- next=aac why=-"},
         {"pcm", "aacfix=1 pid=32 offer=aac advert=aac path=none verdict=-\n",
          "aacfix=1 pid=32 starts=0 wrapped=0 adts=0 errors=0 playing=0 offer=aac offer_why=- advert=aac "
                 "path=pcm own_units=0 own_pcm=0 own_skip=0 own_first_ms=-1 own_err=0 own_wait=0 rescued=71 switch=0 "
@@ -1741,6 +1741,52 @@ static void stale_row(void)
     printf("ok a stale verdict gets one row per session, then the live verdict is recorded\n");
 }
 
+/* H6: three rows that mislead. (a) the verdict is process-latched, so a later
+ * session of the same aap_service must mark it `prev`; (b) starts/playing/waits
+ * on the own path describe the idle stock player, not our decode; (c) a measured
+ * 0 ms first-write/first-unit latency is 0, never -1. */
+static void h6(void)
+{
+    char aac[512], shim[512], mode[512];
+    snprintf(shim, sizeof shim, "%s/state", getenv("WAA_DIR"));
+    snprintf(aac, sizeof aac, "%s/state", getenv("WAA_AAC_DIR"));
+    snprintf(mode, sizeof mode, "%s", getenv("WAA_STREAM_MODE"));
+    put(shim, "gen=x seq=1 ready=1 xml=derived stream=aac xml_why=ok\n");
+    unlink(strike_path()); unlink(flag_path());
+    put(mode, "aac\n");
+    put(aac, "aacfix=1 pid=42 gen=4242 sess=1 advert=aac path=own own_units=142 own_pcm=573440 "
+             "starts=1 playing=1 push_wait=7 wait_run=3 verdict=-\n");
+    stream_offer_start();
+    put(aac, "aacfix=1 pid=42 gen=4242 sess=1 advert=aac path=own own_units=142 own_pcm=573440 "
+             "starts=1 playing=1 push_wait=7 wait_run=3 verdict=-\n");
+    stream_session_end(1, 1, "wireless");
+    CHECK(has_row("aac_starts=- playing=- next=aac"), "own path printed the idle stock player's starts/playing");
+    CHECK(has_row("push_wait=- wait_run=-"), "own path printed the idle stock player's waits");
+    /* a verdict created in session 1, still latched in session 2 of the process */
+    unlink(strike_path()); unlink(flag_path());
+    put(mode, "aac\n");
+    put(aac, "aacfix=1 gen=4242 sess=1 advert=aac path=none verdict=aac-dead verdict_why=own-noout "
+             "verdict_ms=55555 win_units=235 win_out=0\n");
+    stream_offer_start();
+    put(aac, "aacfix=1 gen=4242 sess=1 advert=aac path=none verdict=aac-dead verdict_why=own-noout "
+             "verdict_ms=55555 win_units=235 win_out=0\n");
+    stream_verdict_check("wireless");
+    stream_session_end(1, 1, "wireless");
+    put(aac, "aacfix=1 gen=4242 sess=2 advert=aac path=none verdict=aac-dead verdict_why=own-noout "
+             "verdict_ms=55555 win_units=235 win_out=0\n");
+    stream_minute_row("wireless");
+    CHECK(has_row("sess=2 advert=aac path=none own_units=0 own_pcm=0") &&
+          has_row("verdict=prev verdict_why=own-noout offer_why=- session=wireless sample=minute"),
+          "a verdict of an earlier session was not marked prev");
+    /* a measured zero must stay zero */
+    put(aac, "aacfix=1 gen=4242 sess=2 advert=aac path=own own_units=142 own_pcm=573440 "
+             "first_write_ms=0 own_first_ms=0 verdict=-\n");
+    stream_minute_row("wireless");
+    CHECK(has_row("own_cpu_ms=0 first_write_ms=0"), "a measured 0 ms first write became -1");
+    CHECK(has_row("own_first_ms=0 own_err"), "a measured 0 ms first unit became -1");
+    printf("ok H6: stale verdict=prev, own path hides stock counters, 0 ms stays 0\n");
+}
+
 int main(int argc, char **argv)
 {
     struct record r;
@@ -1787,6 +1833,8 @@ int main(int argc, char **argv)
         state_width_max();
     else if (argc > 1 && !strcmp(argv[1], "idleminute"))
         idle_minute();
+    else if (argc > 1 && !strcmp(argv[1], "h6"))
+        h6();
     else if (argc > 1 && !strcmp(argv[1], "selftest-race")) {
         /* A child that prints pass and exits a moment later: the old parent read the line, killed the
          * process group and called the resulting signal 9 a timeout. */

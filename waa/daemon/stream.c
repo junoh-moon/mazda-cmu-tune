@@ -77,7 +77,8 @@ enum { NKEYS = sizeof keys / sizeof *keys, K_OWN_FIRST = 26, K_VERDICT_MS = 29, 
        K_GEN = 31, K_SESS, K_RESC_OK, K_RESC_WAIT, K_OWN_DROP, K_OWN_CPU, K_FIRST_WRITE, K_WIN_UNITS, K_WIN_OUT,
        K_XRUN, K_OWN_Q_MAX, K_OWN_REBUILD, K_STOP_MS_MAX, K_DEV_NZ, K_OWN_NZ, K_OWN_SKIP, K_OWN_NZ0 };
 static char g_state_line[2048]; /* H2/H3: this session's state line, for the additive preload keys */
-static long long g_last_ls_n;      /* H4: the last finished-Start count published by the poll */
+static long long g_last_ls_n;      /* H4: the last finished-Start count published by the poll ... */
+static char g_ls_key[40];          /* ... of this preload session (gen/sess): a new one counts from nothing */
 static unsigned g_stop_rows;       /* H4: at most six stop rows a minute (reset by the minute sample) */
 static long long base[NKEYS];   /* the adapter's counters at the end of the previous session */
 static int g_present[NKEYS];    /* H6: the key was in this state line, so a measured 0 stays 0 (not -1) */
@@ -622,7 +623,11 @@ int stream_offer_start(void)
     if (base[K_SESS] > 0)
         g_watch_sess = base[K_SESS];
     g_poll_aac = mode_aac(); /* the poll's one read per second is off in a stock start */
-    g_last_ls_n = 0; /* H4: the finished-Start tally starts with this offer */
+    /* H4: the state still shows the session before this offer until the next one opens: its finished
+     * Starts are not this offer's (the phone reconnecting in one boot) */
+    g_last_ls_n = 0;
+    field(g_state_line, "ls_n", &g_last_ls_n);
+    snprintf(g_ls_key, sizeof g_ls_key, "%s/%lld", g_words[8], base[K_SESS]);
     return g_poll_aac;
 }
 
@@ -724,9 +729,16 @@ static int g_check_failed;
  * preload's ls_* keys; a jump of n folds several Starts into one row. */
 static void stream_stop_rows(const char *buf, const char *session)
 {
-    long long n = 0, dur = 0, act = -1, stop = -1, units = 0, nz0 = 0, nz = 0, dev = 0, wait = 0;
-    char gen[16] = "-";
+    long long n = 0, dur = 0, act = -1, stop = -1, units = 0, nz0 = 0, nz = 0, dev = 0, wait = 0, sess = 0;
+    char gen[16] = "-", key[40];
     field(buf, "ls_n", &n);
+    field(buf, "sess", &sess);
+    word(buf, "gen", gen, sizeof gen);
+    snprintf(key, sizeof key, "%s/%lld", gen, sess);
+    if (strcmp(key, g_ls_key)) { /* another preload session: its count starts from nothing */
+        snprintf(g_ls_key, sizeof g_ls_key, "%s", key);
+        g_last_ls_n = 0;
+    }
     if (n <= g_last_ls_n || g_stop_rows >= 6)
         return;
     field(buf, "ls_dur", &dur);
@@ -737,9 +749,6 @@ static void stream_stop_rows(const char *buf, const char *session)
     field(buf, "ls_nz", &nz);
     field(buf, "ls_dev", &dev);
     field(buf, "ls_wait", &wait);
-    word(buf, "gen", gen, sizeof gen);
-    long long sess = 0;
-    field(buf, "sess", &sess);
     note("stream_stop gen=%s sess=%lld n=%lld dur=%lld act_ms=%lld stop_ms=%lld units=%lld "
          "own_nz0=%lld own_nz=%lld dev_nz=%lld resc_wait=%lld session=%s",
          gen, sess, n, dur, act, stop, units, nz0, nz, dev, wait, session);

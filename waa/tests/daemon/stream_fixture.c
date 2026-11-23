@@ -1870,6 +1870,15 @@ static void h4(void)
     stream_verdict_check("wireless");
     CHECK(has_row_count("stream_stop gen=4242 sess=1", 2) && has_row("stream_stop gen=4242 sess=1 n=4"),
           "a jump in finished Starts did not advance the row");
+    /* the phone reconnects in the same boot: the state still shows the earlier session until the next
+     * one opens. Its last Start is not reported again, and the next session counts from nothing. */
+    stream_offer_start();
+    stream_verdict_check("wireless");
+    CHECK(has_row_count("stream_stop gen=4242 sess=1", 2), "the earlier session's Start was reported again");
+    put(aac, "aacfix=1 pid=42 gen=4242 sess=2 advert=aac path=own verdict=- ls_n=1 ls_dur=900 ls_act=9 "
+             "ls_stop=14 ls_units=40 ls_nz0=7 ls_nz=39 ls_dev=4 ls_wait=0\n");
+    stream_verdict_check("wireless");
+    CHECK(has_row("stream_stop gen=4242 sess=2 n=1 dur=900"), "the next session's first finished Start has no row");
     printf("ok H4: finished Starts are read at the poll even after this boot's strike\n");
 }
 

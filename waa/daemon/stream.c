@@ -589,6 +589,7 @@ static int record_verdict(const char *why, long long at, const char *session, co
     int n, pcm;
     char boot[48], first_why[24];
     strike_read(&n, boot, &pcm, first_why);
+    int was = n; /* C2: what stays durable when this write fails */
     if (strcmp(boot, g_boot)) {
         n = n >= 2 ? 2 : n + 1;
         if (n > 2) n = 2;
@@ -617,7 +618,7 @@ static int record_verdict(const char *why, long long at, const char *session, co
              "own_nz=%lld own_nz0=%lld dev_nz=%lld act_ms=%lld gen=%s sess=%lld commit=%s",
              why, first_why, n, at, session, win_units, win_out, own_nz, own_nz0, dev_nz, act_ms, gen, sess,
              commit);
-    return n;
+    return ok ? n : was; /* C2: the committed count, never the proposed one */
 }
 
 /* A wireless offer starts (before the phone can connect), and once at the daemon's start: the adapter's counts
@@ -957,6 +958,11 @@ void stream_session_end(int accepted, int connected, const char *session)
                                in.gen, in.sess, in.win_units, in.win_out, in.own_nz, in.own_nz0, in.dev_nz, in.act_ms, 1);
         in.strike_n = n;
     }
+    /* C2: the canonical verdict mode write is finish_lowering's (aac-dead, from the durable record),
+     * never stream_decide's detailed reason: finish a committed n=2 here and judge without it */
+    if (in.strike_n >= 2)
+        finish_lowering();
+    in.strike_n = 0;
     /* the adapter keeps the longest gap per player: it is this session's only if it ended after the last row's */
     if (in.gap_at <= base_gap_at) in.gap_at = in.gap_max = 0;
     else base_gap_at = in.gap_at;
@@ -965,7 +971,10 @@ void stream_session_end(int accepted, int connected, const char *session)
      * write the mode a second time with the specific verdict_why: that detail belongs in the verdict
      * row, and the mode file must have one writer. */
     int verdict_lowered = g_lowered != 0;
-    if (g_lowered) out.why = g_lowered; /* lowered during the session: the file already says it */
+    if (g_lowered) { /* lowered during the session: the file already says it */
+        out.why = g_lowered;
+        snprintf(out.next, sizeof out.next, "stock");
+    }
     g_lowered = 0;
     g_check_failed = 0;
     g_pcm_voted_key[0] = 0; /* the end closes this session: its next vote (if any) is another one */

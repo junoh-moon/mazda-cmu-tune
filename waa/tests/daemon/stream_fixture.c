@@ -1872,6 +1872,43 @@ static void prev_end(void)
     printf("ok F3: the end row of a later session marks the latched verdict prev\n");
 }
 
+/* C2 (adv17 codex F3b): at a session end only the second strike's write fails. The durable record still
+ * says n=1, so nothing may lower the mode from the proposed count (it used to write `stock why=own-noout`,
+ * the detailed reason, beside n=1). The one canonical verdict mode write is finish_lowering's aac-dead. */
+static void end_strike_fail(void)
+{
+    char aac[512], shim[512], dir[512], strike[600];
+    const char *mode = getenv("WAA_STREAM_MODE");
+    snprintf(aac, sizeof aac, "%s/state", getenv("WAA_AAC_DIR"));
+    snprintf(shim, sizeof shim, "%s/state", getenv("WAA_DIR"));
+    snprintf(dir, sizeof dir, "%s/strike", getenv("WAA_STATE"));
+    mkdir(dir, 0700);
+    snprintf(strike, sizeof strike, "%s/aac-strike", dir);
+    setenv("WAA_AAC_STRIKE", strike, 1);
+    put(shim, "gen=x seq=1 ready=1 xml=derived stream=aac xml_why=ok\n");
+    unlink(flag_path());
+    put_strike("n=1 boot=boot-0 pcm=0 why=own-noout\n");
+    stream_set_boot("boot-1");
+    put(mode, "aac\n");
+    put(aac, "aacfix=1 gen=4242 sess=1 advert=aac path=none verdict=-\n");
+    stream_offer_start();
+    put(aac, VERDICT_LINE "\n");
+    setenv("WAA_WRITE_BACKOFF_MS", "1", 1);
+    chmod(dir, 0500);
+    stream_session_end(1, 1, "wireless");
+    chmod(dir, 0700);
+    usleep(5000);
+    CHECK(!strcmp(strike_text(), "n=1 boot=boot-0 pcm=0 why=own-noout\n"), "the strike changed: %s", strike_text());
+    CHECK(!strcmp(mode_text(), "aac\n"), "a failed second strike lowered the mode: %s", mode_text());
+    /* the write succeeds at the next end: the canonical reason */
+    stream_session_end(1, 1, "wireless");
+    CHECK(strstr(strike_text(), "n=2") && !strcmp(mode_text(), "stock\nwhy=aac-dead\n") &&
+          has_row("next=stock why=aac-dead"),
+          "the committed second strike did not lower with aac-dead: %s / %s", strike_text(), mode_text());
+    unsetenv("WAA_WRITE_BACKOFF_MS");
+    printf("ok C2: the end lowers from the committed strike count only, with the canonical reason\n");
+}
+
 /* C1 (adv17 codex F2): the repair pair can fail the other way round. (a) The re-run passes but its
  * marker write fails: the old timeout marker stays, so the mode must stay stock (an aac mode with a
  * non-pass marker makes the shim choose derived while the preload opens stock). (b) That mismatch
@@ -2127,6 +2164,8 @@ int main(int argc, char **argv)
         h6();
     else if (argc > 1 && !strcmp(argv[1], "h7"))
         h7();
+    else if (argc > 1 && !strcmp(argv[1], "endstrikefail"))
+        end_strike_fail();
     else if (argc > 1 && !strcmp(argv[1], "repairpair"))
         repair_pair();
     else if (argc > 1 && !strcmp(argv[1], "strikefailrows"))

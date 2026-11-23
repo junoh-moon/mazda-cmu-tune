@@ -597,7 +597,7 @@ class Storage(unittest.TestCase):
     ORDINARY = {"admission_wait", "ap_child_reap_pending", "ap_supervisor_still_live", "bca", "bca_bad_signal",
                 "bca_idle", "bca_query", "bca_ready", "bca_refused", "bca_signal_seen", "lapse", "listen_address",
                 "listen_ready", "listen_reconcile", "listen_reply", "listen_sent", "recovery_wait",
-                "rfcomm_second", "stream_pcm_vote", "stream-aac3"}
+                "rfcomm_second", "stream_pcm_vote", "stream-aac3", "stream_stop"}
     BULK = {"cpu", "irq", "memory", "task", "tcp", "wlan"}
     RECEIPT = {"oem_keep", "oem_keep_dir", "oem_keep_floor", "oem_keep_pruned", "oem_keep_stopped"}
     # note("%s", row) sites: the kinds their rows start with (checked against the sources' literals below)
@@ -1245,7 +1245,9 @@ class Storage(unittest.TestCase):
         "idle_err": "counter", "own_err": "counter", "verdict": "why", "verdict_ms": "time", "boot": "boot", "n": "n",
         "strike": "n", "own_rebuild": "u7", "stop_ms_max": "l10", "dev_nz": "l10", "own_nz": "u7",
         "own_skip": "u7", "own_fail": "own_fail", "strike_boot": "strike_boot", "pcm": "n", "first_why": "why",
-        "stops": "u7", "rx": "u7", "act_ms": "l10", "act_max": "l10", "pi": "n", "pcm_vote": "n",
+        "stops": "u7", "rx": "u7", "act_ms": "l10", "act_max": "l10",
+        "dur": "l10", "stop_ms": "l10", "units": "u7", "pi": "n", "pcm_vote": "n",
+        "dur": "l10", "stop_ms": "l10", "units": "u7",
     }
     # The preload saturates every numeric state key (U7/L10 in aacfix.c:publish_locked), so the stream rows
     # carry bounded counts, not the %u envelope the conservative classes above assume. Using the real widths
@@ -1335,7 +1337,7 @@ class Storage(unittest.TestCase):
         daemon = Path(__file__).resolve().parents[2] / "daemon"
         widest = {}
         for file, kind in (("stream.c", "stream"), ("stream.c", "stream-repair"), ("stream.c", "stream-aac"),
-                           ("stream.c", "stream-aac2"), ("stream.c", "stream-aac3"), ("stream.c", "stream_verdict"), ("stream.c", "stream_verdict_stale"), ("stream.c", "stream_strike"),
+                           ("stream.c", "stream-aac2"), ("stream.c", "stream-aac3"), ("stream.c", "stream_stop"), ("stream.c", "stream_verdict"), ("stream.c", "stream_verdict_stale"), ("stream.c", "stream_strike"),
                            ("stream.c", "stream_mode_write_failed"), ("stream.c", "stream_selftest"),
                            ("stream.c", "stream_selftest_result"), ("stream.c", "stream_selftest_repair"),
                            ("stream.c", "stream_lowered"), ("vwin.c", "vwin"),

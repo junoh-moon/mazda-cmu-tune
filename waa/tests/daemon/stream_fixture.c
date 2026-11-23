@@ -1842,6 +1842,37 @@ static void h23(void)
     printf("ok H2/H3: the early sample carries all three rows with sample=early\n");
 }
 
+/* H4: finished Starts are published by the 1 s poll even after this boot's
+ * strike; the poll stops walking /proc then, but keeps reading the state. */
+static void h4(void)
+{
+    char aac[512], shim[512], mode[512];
+    snprintf(shim, sizeof shim, "%s/state", getenv("WAA_DIR"));
+    snprintf(aac, sizeof aac, "%s/state", getenv("WAA_AAC_DIR"));
+    snprintf(mode, sizeof mode, "%s", getenv("WAA_STREAM_MODE"));
+    put(shim, "gen=x seq=1 ready=1 xml=derived stream=aac xml_why=ok\n");
+    unlink(strike_path()); unlink(flag_path());
+    put(mode, "aac\n");
+    put(aac, "aacfix=1 pid=42 gen=4242 sess=1 advert=aac path=own verdict=-\n");
+    stream_offer_start();
+    /* a strike recorded this boot must not stop the stop-row poll */
+    put_strike("n=1 boot=boot-1 pcm=0 why=own-noout\n"); put(flag_path(), "1\n");
+    put(aac, "aacfix=1 pid=42 gen=4242 sess=1 advert=aac path=own verdict=- ls_n=2 ls_dur=1800 ls_act=7 "
+             "ls_stop=12 ls_units=141 ls_nz0=5 ls_nz=140 ls_dev=2 ls_wait=3\n");
+    stream_verdict_check("wireless");
+    CHECK(has_row("stream_stop gen=4242 sess=1 n=2 dur=1800 act_ms=7 stop_ms=12 units=141 "
+                  "own_nz0=5 own_nz=140 dev_nz=2 resc_wait=3"), "no stop row after the strike");
+    /* the same count at the next poll writes nothing; a jump writes one row with the new n */
+    stream_verdict_check("wireless");
+    CHECK(has_row_count("stream_stop gen=4242 sess=1", 1), "a finished Start was reported twice");
+    put(aac, "aacfix=1 pid=42 gen=4242 sess=1 advert=aac path=own verdict=- ls_n=4 ls_dur=1900 ls_act=8 "
+             "ls_stop=13 ls_units=142 ls_nz0=6 ls_nz=141 ls_dev=3 ls_wait=4\n");
+    stream_verdict_check("wireless");
+    CHECK(has_row_count("stream_stop gen=4242 sess=1", 2) && has_row("stream_stop gen=4242 sess=1 n=4"),
+          "a jump in finished Starts did not advance the row");
+    printf("ok H4: finished Starts are read at the poll even after this boot's strike\n");
+}
+
 int main(int argc, char **argv)
 {
     struct record r;
@@ -1894,6 +1925,8 @@ int main(int argc, char **argv)
         h7();
     else if (argc > 1 && !strcmp(argv[1], "h23"))
         h23();
+    else if (argc > 1 && !strcmp(argv[1], "h4"))
+        h4();
     else if (argc > 1 && !strcmp(argv[1], "selftest-race")) {
         /* A child that prints pass and exits a moment later: the old parent read the line, killed the
          * process group and called the resulting signal 9 a timeout. */

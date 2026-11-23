@@ -77,6 +77,8 @@ enum { NKEYS = sizeof keys / sizeof *keys, K_OWN_FIRST = 26, K_VERDICT_MS = 29, 
        K_GEN = 31, K_SESS, K_RESC_OK, K_RESC_WAIT, K_OWN_DROP, K_OWN_CPU, K_FIRST_WRITE, K_WIN_UNITS, K_WIN_OUT,
        K_XRUN, K_OWN_Q_MAX, K_OWN_REBUILD, K_STOP_MS_MAX, K_DEV_NZ, K_OWN_NZ, K_OWN_SKIP, K_OWN_NZ0 };
 static char g_state_line[2048]; /* H2/H3: this session's state line, for the additive preload keys */
+static long long g_last_ls_n;      /* H4: the last finished-Start count published by the poll */
+static unsigned g_stop_rows;       /* H4: at most six stop rows a minute (reset by the minute sample) */
 static long long base[NKEYS];   /* the adapter's counters at the end of the previous session */
 static int g_present[NKEYS];    /* H6: the key was in this state line, so a measured 0 stays 0 (not -1) */
 static int g_has_own_units;  /* the state carried own_units= (a path is reported even when it is zero) */
@@ -613,6 +615,7 @@ int stream_offer_start(void)
     if (base[K_SESS] > 0)
         g_watch_sess = base[K_SESS];
     g_poll_aac = mode_aac(); /* the poll's one read per second is off in a stock start */
+    g_last_ls_n = 0; /* H4: the finished-Start tally starts with this offer */
     return g_poll_aac;
 }
 
@@ -709,24 +712,53 @@ static int gather(struct stream_in *in_, long long v[NKEYS], int accepted, int c
  * strike helpers above: a verdict now sets them only after the canonical mode write succeeded. */
 static int g_check_failed;
 
+/* H4: the 1 s poll keeps reading the state after this boot's strike; only the
+ * freshness check's /proc walk is skipped. A finished Start is latched in the
+ * preload's ls_* keys; a jump of n folds several Starts into one row. */
+static void stream_stop_rows(const char *buf, const char *session)
+{
+    long long n = 0, dur = 0, act = -1, stop = -1, units = 0, nz0 = 0, nz = 0, dev = 0, wait = 0;
+    char gen[16] = "-";
+    field(buf, "ls_n", &n);
+    if (n <= g_last_ls_n || g_stop_rows >= 6)
+        return;
+    field(buf, "ls_dur", &dur);
+    field(buf, "ls_act", &act);
+    field(buf, "ls_stop", &stop);
+    field(buf, "ls_units", &units);
+    field(buf, "ls_nz0", &nz0);
+    field(buf, "ls_nz", &nz);
+    field(buf, "ls_dev", &dev);
+    field(buf, "ls_wait", &wait);
+    word(buf, "gen", gen, sizeof gen);
+    long long sess = 0;
+    field(buf, "sess", &sess);
+    note("stream_stop gen=%s sess=%lld n=%lld dur=%lld act_ms=%lld stop_ms=%lld units=%lld "
+         "own_nz0=%lld own_nz=%lld dev_nz=%lld resc_wait=%lld session=%s",
+         gen, sess, n, dur, act, stop, units, nz0, nz, dev, wait, session);
+    g_last_ls_n = n;
+    g_stop_rows++;
+}
+
 /* A verdict in the LIVE producer's state is recorded at once by the 1 s poll (with the transport as its
  * label). The poll reads one small file; the strike's own I/O is in the child/child-safe helper above. */
 void stream_verdict_check(const char *session)
 {
-    /* D7: once this boot has a strike, no verdict in this boot can count: skip the state read and the
-     * freshness check (/proc walk) for the rest of the boot. */
-    if (g_lowered || !g_poll_aac || g_flag_at_start || !access(flag_path(), F_OK)) {
-        /* the strike is already recorded (or this is a restart): a cut may still have left the durable
-         * n=2 with mode aac. Retry that one write with backoff, without another self-test or verdict. */
-        finish_lowering();
-        return;
-    }
     static char stale_key[64]; /* one row per (gen,sess), not one per second */
     char path[256], buf[2048], why[24] = "-", gen[16] = "-", verdict_why[24] = "-";
     long long ms = 0, sess = 0, units = 0, out = 0, nz = 0, nz0 = 0;
     snprintf(path, sizeof path, "%s/state", setting("WAA_AAC_DIR", "/tmp/waa-aac"));
     if (read_text(path, buf, sizeof buf) <= 0)
         return;
+    stream_stop_rows(buf, session);
+    /* D7/H4: once this boot has a strike, no verdict in this boot can count:
+     * skip the freshness check's /proc walk, but not the state read above. */
+    if (g_lowered || !g_poll_aac || g_flag_at_start || !access(flag_path(), F_OK)) {
+        /* the strike is already recorded (or this is a restart): a cut may still have left the durable
+         * n=2 with mode aac. Retry that one write with backoff, without another self-test or verdict. */
+        finish_lowering();
+        return;
+    }
     if (word(buf, "verdict", why, sizeof why) || !strcmp(why, "-"))
         return;
     field(buf, "verdict_ms", &ms);
@@ -836,6 +868,7 @@ void stream_minute_row(const char *session)
 {
     struct stream_in in;
     long long v[NKEYS];
+    g_stop_rows = 0; /* H4: a fresh credit of six stop rows each minute */
     if (!gather(&in, v, 1, 1, session))
         return;
     stream_aac_rows(&in, "minute", session);

@@ -1293,6 +1293,23 @@ class Storage(unittest.TestCase):
             index += 1
         return len("1" * 11 + " ") + len("".join(out)) + 1
 
+    def test_minute_sync_after_all_minute_rows(self):
+        """H1: the single minute fsync must come AFTER every minute row. Today
+        stream_minute_row() writes the AAC evidence after log_sync(), so a power
+        cut in that minute loses the whole minute's audio rows."""
+        main = (Path(__file__).resolve().parents[2] / "daemon/main.c").read_text()
+        fn = re.search(r"static void minute_sample\([^)]*\)\s*\{(.*?)\n\}", main, re.S)
+        self.assertIsNotNone(fn, "minute_sample not found")
+        body = fn.group(1)
+        self.assertEqual(body.count("log_sync()"), 1, "one fsync per minute, not one per row")
+        keys = ("resource_sample", "stream_session_check", "stream_minute_row", "log_sync")
+        for key in keys:
+            self.assertIn(key + "(", body, f"minute_sample lost {key}")
+        pos = {key: body.index(key + "(") for key in keys}
+        self.assertLess(pos["resource_sample"], pos["log_sync"], "the resources row must precede the sync")
+        self.assertLess(pos["stream_session_check"], pos["log_sync"], "the verdict row must precede the sync")
+        self.assertLess(pos["stream_minute_row"], pos["log_sync"], "the AAC rows must precede the sync")
+
     def test_no_row_can_be_cut(self):
         """storage.c cuts a row at 383 bytes on flash (char line[384] with the newline): a cut row mis-parses,
         worse than a missing field. Each row kind at its widest must fit (hy4 item 2, adv14b2 codex Row

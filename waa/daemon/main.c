@@ -1304,13 +1304,16 @@ static void minute_sample(const char *transport, int64_t *next, int64_t *until)
     int64_t now = wpp_now_ms();
     if (now >= *next) {
         resource_sample(transport, SAMPLE_MINUTE);
-        if (log_sync()) /* storage.c: timed for the resources row's logw= */
-            note("minute_log_sync_failed errno=%d", errno);
         if (!strcmp(transport, "wireless"))
             radio_probe_start(); /* its rows reach flash with the next sync */
         stream_session_check(transport); /* stream.c: a broken AAC session lowers the next start's mode now,
                                           * judged for a wired session too, with its own row label */
         stream_minute_row(transport); /* Fable S4: the path evidence of a drive that never reaches its finish */
+        /* H1: one sync for the whole minute, AFTER every row. Before this the
+         * stream rows were written after the sync and a cut in that minute
+         * lost them; their logw= is timed by log_sync into the next row. */
+        if (log_sync())
+            note("minute_log_sync_failed errno=%d", errno);
         *next = now + SAMPLE_MS;
     }
     if (*next < *until)

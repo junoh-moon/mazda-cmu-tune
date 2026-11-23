@@ -21,9 +21,9 @@
  *   - the older counter rules remain for an adapter that reports no path (aac-error, aac-oversize,
  *     aac-bad-config, aac-no-config, aac-not-playing, aac-push-wait, aac-unknown-player); push_fail is no
  *     rule (the pinned stock push returns 0 or -2). Nothing lifts a lowered file.
- *   - N1: in a session of an AAC-only advert, the stock log shows the phone's audio Setups at session
- *     start: guidance set up with no media setup beside it -> stock, why=no-media-setup at once (the
- *     early sample, or the first minute when the log did not have them yet); one occurrence suffices.
+ *   - N1: in a session of an AAC-only advert, the stock log (followed from the offer, G1) shows the phone's audio Setups at session
+ *     start: guidance set up and no media setup in the followed range, nothing of media at the preload ->
+ *     stock, why=no-media-setup (decided at the early sample or the first minute); one occurrence suffices.
  *   - A derived WIRELESS session accepted (TCP) but never CONNECTED counts a miss; two in a row -> stock,
  *     why=derived-no-connect; a CONNECTED wireless session clears it. Wired ends never touch the count.
  *   - The adapter kept the stock file although the shim handed on the derived one (offer=stock): a stock
@@ -361,7 +361,9 @@ static const char *g_lowered;
 static char g_lowered_buf[24]; /* a verdict string read from the state file must outlive the call */
 static char g_watch_gen[16] = "-";
 static char g_pcm_voted_key[64]; /* H7: gen/sess whose phone-pcm run was already written at a minute */
-static int g_setup_state; /* N1: 0 not looked at in this session, 1 retry at the first minute, 2 done */
+static int g_setup_state; /* N1: 0 not decided in this session, 2 decided */
+static int g_setup_pending; /* G1: a confirmed no-media-setup lowering whose mode write has not succeeded */
+static void follow_start(void), follow_close(void), follow_tick(void); /* G1: the stock log follower below */
 static int fresh_verdict(const char *gen, long long sess)
 {
     long long pid = strtoll(gen, NULL, 10);
@@ -656,7 +658,12 @@ int stream_offer_start(void)
     if (base[K_SESS] > 0)
         g_watch_sess = base[K_SESS];
     g_poll_aac = mode_aac(); /* the poll's one read per second is off in a stock start */
-    g_setup_state = 0; /* N1: a new session's Setup lines */
+    g_setup_state = 0; /* N1: a new session's Setup lines, followed from here in an aac start (G1) */
+    g_setup_pending = 0;
+    if (g_poll_aac)
+        follow_start();
+    else
+        follow_close();
     /* H4: the state still shows the session before this offer until the next one opens: its finished
      * Starts are not this offer's (the phone reconnecting in one boot) */
     g_last_ls_n = 0;
@@ -798,6 +805,7 @@ void stream_verdict_check(const char *session)
     static char stale_key[64]; /* one row per (gen,sess), not one per second */
     char path[256], buf[2048], why[24] = "-", gen[16] = "-", verdict_why[24] = "-";
     long long ms = 0, sess = 0, units = 0, out = 0, nz = 0, nz0 = 0, devnz = 0, act = 0;
+    follow_tick(); /* G1: the stock log's new lines while the Setups are awaited */
     snprintf(path, sizeof path, "%s/state", setting("WAA_AAC_DIR", "/tmp/waa-aac"));
     if (read_text(path, buf, sizeof buf) <= 0)
         return;
@@ -923,21 +931,35 @@ static void stream_repair_row(const struct stream_in *in, const char *when)
          in->offer, in->first, in->defaulted, in->asc, in->unknown_media_pushes, tail);
 }
 
-/* N1: which audio streams the phone set up. The stock receiver logs both Setups at session start, long
- * before any music (Std, two adjacent lines of one second):
+/* N1/G1: which audio streams the phone set up. The stock receiver logs both Setups at session start, long
+ * before any music (Std lines):
  *   <hh:mm:ss.mmm> Std[] Info (: ) INF::ADSINK_CB::208::Setup callback for StreamType=AAP_AUDIO_STREAM_MEDIA. CodecType=<n>
  * and the same for AAP_AUDIO_STREAM_GUIDANCE. Under the AAC-only advert, guidance set up with no media
- * setup beside it means the phone opened no media stream: music would be silent in every session and
- * nothing else ends it. One bounded read of at most the last 1 MiB of the live stock log, at the early
- * sample (and once more at the first minute when neither line was there); no new poll. */
-enum { SETUP_SCAN = 1 << 20 };
-static int setup_line(const char *line, size_t len, char sec[9], int *codec)
+ * setup means the phone opened no media stream: music would be silent in every session.
+ * The live log is FOLLOWED from the offer: a one-time scan at the sample missed lines already sealed into
+ * an archive (q9BT: 0.6 s after the Setups) and paired lines of other sessions. The stock logger
+ * (/jci/tools/process-log under syslog-ng) appends in chunks of up to 1 KiB; past 512 KiB it archives
+ * `log` into log_NNNN.tar.gz, advances count.bin (on success) and REMOVES `log`, and the next chunk
+ * creates a new one. So the descriptor held here still reads the old file to its end, a rotation cuts
+ * mid-line (the partial line carries over), and count.bin tells one rotation from two. */
+enum { FOLLOW_TICK = 256 * 1024, SETUP_HOLD_MS = 5000, SETUP_LINE_MAX = 2048 };
+static struct {
+    int on, fd;            /* following this session; the file read now (-1: the next file is not there yet) */
+    dev_t dev;
+    ino_t ino;
+    off_t at;              /* bytes of that file read */
+    long count;            /* the logger's count.bin for that file (-1 unknown) */
+    int lost, behind;      /* coverage not proven since the offer; the last tick did not reach the end */
+    const char *why;       /* why coverage was lost: open|read|lost */
+    int skip;              /* drop bytes up to the next newline */
+    size_t len;
+    char line[SETUP_LINE_MAX];
+    int media, guidance;   /* the codecs seen, -1 none */
+    long long guidance_ms; /* when the guidance line was read */
+} F = {0, -1, 0, 0, 0, -1, 0, 0, 0, 0, 0, "", -1, -1, 0};
+static int setup_line(const char *line, size_t len, int *codec)
 {
     static const char tag[] = "::ADSINK_CB::", what[] = "Setup callback for StreamType=AAP_AUDIO_STREAM_";
-    if (len < 13 || !isdigit((unsigned char)line[0]) || !isdigit((unsigned char)line[1]) || line[2] != ':' ||
-        !isdigit((unsigned char)line[3]) || !isdigit((unsigned char)line[4]) || line[5] != ':' ||
-        !isdigit((unsigned char)line[6]) || !isdigit((unsigned char)line[7]))
-        return 0;
     const char *t = memmem(line, len, tag, sizeof tag - 1);
     const char *w = t ? memmem(t, len - (size_t)(t - line), what, sizeof what - 1) : NULL;
     if (!w)
@@ -948,125 +970,249 @@ static int setup_line(const char *line, size_t len, char sec[9], int *codec)
     const char *c = kind ? memmem(w, left, "CodecType=", 10) : NULL;
     if (!c || c + 10 >= line + len || !isdigit((unsigned char)c[10]))
         return 0;
-    long v = strtol(c + 10, NULL, 10);
+    long v = 0;
+    for (const char *p = c + 10; p < line + len && isdigit((unsigned char)*p) && v <= 999; p++)
+        v = v * 10 + (*p - '0');
     if (v > 999) /* the receiver's codec enum is small: anything else is not this line */
         return 0;
     *codec = (int)v;
-    memcpy(sec, line, 8);
-    sec[8] = 0;
     return kind;
 }
-/* 0 with media/guidance (-1 none), or -1: why says what was missing */
-static int setup_scan(int *media, int *guidance, const char **why)
+static const char *oem_log(void)
 {
-    static char chunk[65536];
-    int fd = open(setting("WAA_OEM_LOG", "/var/log/running_log/log"), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
-    struct stat st;
-    if (fd < 0 || fstat(fd, &st) || !S_ISREG(st.st_mode)) {
-        if (fd >= 0)
-            close(fd);
-        *why = "open";
+    return setting("WAA_OEM_LOG", "/var/log/running_log/log");
+}
+/* count.bin beside the log: four bytes little endian (snapshot.c ring_committed), -1 when unreadable */
+static long oem_count(void)
+{
+    char path[512];
+    unsigned char b[5];
+    snprintf(path, sizeof path, "%s", oem_log());
+    char *slash = strrchr(path, '/');
+    if (!slash || (size_t)(slash - path) + 11 > sizeof path)
         return -1;
-    }
-    off_t at = st.st_size > SETUP_SCAN ? st.st_size - SETUP_SCAN : 0;
-    char before = '\n';
-    if (at && pread(fd, &before, 1, at - 1) != 1)
-        before = 0;
-    int skip = before != '\n'; /* a line cut by the start of the scanned part is not read */
-    char m_sec[9] = "", g_sec[9] = "", sec[9], low[9] = "";
-    int m_codec = -1, g_codec = -1, g_media = -1, codec, have_m = 0, have_g = 0, failed = 0;
-    /* C8: the car logs MEDIA right before GUIDANCE. "Guidance without media" counts only when the scan
-     * demonstrably covers the lines before the guidance line: it began at the file's start, or a whole
-     * line of an EARLIER second was read before it. Otherwise the media line may lie just outside. */
-    int covered = at == 0, g_covered = 0;
-    size_t carry = 0;
-    for (;;) {
-        ssize_t got = pread(fd, chunk + carry, sizeof chunk - carry, at);
-        if (got < 0)
-            failed = 1;
-        if (got <= 0)
-            break;
-        at += got;
-        size_t len = carry + (size_t)got, from = 0;
-        for (char *nl; (nl = memchr(chunk + from, '\n', len - from)); from = (size_t)(nl - chunk) + 1) {
-            const char *line = chunk + from;
-            size_t n = (size_t)(nl - line);
-            if (skip) {
-                skip = 0;
-                continue;
-            }
-            int kind = setup_line(line, n, sec, &codec);
-            if (kind == 2)
-                g_covered = covered || (*low && strcmp(low, sec) < 0);
-            if (n >= 8 && isdigit((unsigned char)line[0]) && isdigit((unsigned char)line[1]) && line[2] == ':' &&
-                isdigit((unsigned char)line[3]) && isdigit((unsigned char)line[4]) && line[5] == ':' &&
-                isdigit((unsigned char)line[6]) && isdigit((unsigned char)line[7]) &&
-                (!*low || memcmp(line, low, 8) < 0)) {
-                memcpy(low, line, 8); /* the earliest second read so far */
-                low[8] = 0;
-            }
-            if (kind == 1) {
-                have_m = 1, m_codec = codec;
-                memcpy(m_sec, sec, sizeof sec);
-                if (have_g && g_media < 0 && !strcmp(g_sec, sec))
-                    g_media = codec; /* the media line after its guidance line */
-            } else if (kind == 2) {
-                have_g = 1, g_codec = codec;
-                memcpy(g_sec, sec, sizeof sec);
-                g_media = have_m && !strcmp(m_sec, sec) ? m_codec : -1;
-            }
-        }
-        carry = len - from;
-        if (carry == sizeof chunk) { /* a line longer than the chunk: not a Setup line */
-            carry = 0;
-            skip = 1;
-        }
-        memmove(chunk, chunk + from, carry);
-    }
+    strcpy(slash + 1, "count.bin");
+    int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0)
+        return -1;
+    ssize_t n = read(fd, b, sizeof b);
     close(fd);
-    if (failed) {
-        *why = "read";
+    if (n != 4 || (b[3] & 0x80))
         return -1;
+    return (long)(b[0] | (unsigned)b[1] << 8 | (unsigned)b[2] << 16 | (unsigned)b[3] << 24);
+}
+static void follow_close(void)
+{
+    if (F.fd >= 0)
+        close(F.fd);
+    F.fd = -1;
+    F.on = 0;
+}
+static void follow_lost(const char *why)
+{
+    follow_close();
+    if (!F.lost)
+        F.why = why;
+    F.lost = 1;
+}
+static void follow_feed(const char *buf, size_t n)
+{
+    for (size_t i = 0; i < n; i++) {
+        char c = buf[i];
+        if (F.skip) {
+            F.skip = c != '\n';
+            continue;
+        }
+        if (c != '\n') {
+            if (F.len == sizeof F.line) { /* not a Setup line: drop it */
+                F.len = 0;
+                F.skip = 1;
+            } else
+                F.line[F.len++] = c;
+            continue;
+        }
+        int codec, kind = setup_line(F.line, F.len, &codec);
+        F.len = 0;
+        if (kind == 1)
+            F.media = codec;
+        else if (kind == 2) {
+            if (F.guidance < 0)
+                F.guidance_ms = wpp_now_ms();
+            F.guidance = codec;
+        }
     }
-    if (!have_g && !have_m) {
-        *why = "absent";
-        return -1;
+}
+/* read the held file up to `end` within the tick's budget; -1 after a read error */
+static int follow_read(off_t end, size_t *budget)
+{
+    static char buf[16384];
+    while (F.at < end && *budget) {
+        size_t want = sizeof buf;
+        if ((off_t)want > end - F.at) want = (size_t)(end - F.at);
+        if (want > *budget) want = *budget;
+        ssize_t got = pread(F.fd, buf, want, F.at);
+        if (got < 0) {
+            follow_lost("read");
+            return -1;
+        }
+        if (!got)
+            break;
+        follow_feed(buf, (size_t)got);
+        F.at += got;
+        *budget -= (size_t)got;
     }
-    if (have_g && g_media < 0 && !g_covered) {
-        *why = "edge"; /* C8: no evidence that the media line is absent rather than just outside */
-        return -1;
-    }
-    *guidance = have_g ? g_codec : -1;
-    *media = have_g ? g_media : m_codec;
     return 0;
 }
-static void stream_setup_check(const struct stream_in *in, const char *session, int minute)
+static int follow_open(void)
 {
-    if (g_setup_state == 2 || (minute && g_setup_state != 1))
+    F.fd = open(oem_log(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    struct stat st;
+    if (F.fd < 0 || fstat(F.fd, &st) || !S_ISREG(st.st_mode)) {
+        follow_lost("open");
+        return -1;
+    }
+    F.dev = st.st_dev;
+    F.ino = st.st_ino;
+    F.at = 0;
+    return 0;
+}
+/* at the offer of an aac start: this file from its current end on */
+static void follow_start(void)
+{
+    follow_close();
+    F.lost = F.behind = F.skip = 0;
+    F.why = "";
+    F.len = 0;
+    F.media = F.guidance = -1;
+    F.on = 1;
+    F.count = oem_count();
+    struct stat st;
+    if (lstat(oem_log(), &st) && errno == ENOENT)
+        return; /* removed and not created again yet: all of the next file is this session's */
+    if (follow_open())
         return;
-    if (strcmp(in->advert, "aac")) {
-        g_setup_state = 2; /* not an AAC-only advert: nothing to ask of this session */
+    if (fstat(F.fd, &st)) {
+        follow_lost("open");
         return;
     }
-    int media = -1, guidance = -1;
-    const char *why = "-";
-    if (setup_scan(&media, &guidance, &why)) {
-        note("stream_setup n/a why=%s", why);
-        g_setup_state = minute ? 2 : 1;
+    char last = '\n';
+    F.at = st.st_size;
+    if (F.at && pread(F.fd, &last, 1, F.at - 1) != 1)
+        last = 0;
+    F.skip = last != '\n'; /* the rest of a line begun before the offer */
+}
+/* the 1 s tick: what was appended since, across a rotation; one bounded read up to the size seen now */
+static void follow_tick(void)
+{
+    if (!F.on)
+        return;
+    size_t budget = FOLLOW_TICK;
+    struct stat ps;
+    int have = !lstat(oem_log(), &ps);
+    if (!have && errno != ENOENT) {
+        follow_lost("open");
         return;
     }
-    g_setup_state = 2;
-    char m[12] = "none", g[12] = "none"; /* codecs are 0..999 (setup_line) */
-    if (media >= 0) snprintf(m, sizeof m, "%d", media);
-    if (guidance >= 0) snprintf(g, sizeof g, "%d", guidance);
-    note("stream_setup media=%s guidance=%s", m, g);
-    /* the rule: guidance set up and media not -> the next start offers stock (sticky until INSTALL) */
-    if (guidance < 0 || media >= 0 || g_lowered || !mode_aac())
+    F.behind = 0;
+    if (F.fd >= 0) {
+        struct stat fs;
+        if (fstat(F.fd, &fs)) {
+            follow_lost("read");
+            return;
+        }
+        if (fs.st_size < F.at) { /* truncated in place: what was written meanwhile is unknown */
+            follow_lost("lost");
+            return;
+        }
+        if (follow_read(fs.st_size, &budget))
+            return;
+        if (F.at < fs.st_size) {
+            F.behind = 1; /* the budget ran out: the next tick goes on */
+            return;
+        }
+        if (have && ps.st_dev == F.dev && ps.st_ino == F.ino)
+            return;
+        /* rotated: this file is complete (the logger removed it); the next one counts one step on */
+        long c = oem_count();
+        if (F.count < 0 || c != F.count + 1) {
+            follow_lost("lost");
+            return;
+        }
+        F.count = c;
+        close(F.fd);
+        F.fd = -1;
+    }
+    if (!have)
+        return; /* the next file is not created yet */
+    if (!S_ISREG(ps.st_mode) || oem_count() != F.count) {
+        follow_lost(S_ISREG(ps.st_mode) ? "lost" : "open");
         return;
+    }
+    if (follow_open())
+        return;
+    struct stat fs;
+    if (fstat(F.fd, &fs) || follow_read(fs.st_size, &budget))
+        return;
+    F.behind = F.at < fs.st_size;
+}
+/* the lowering is retried at every later sample until the mode write succeeds (Codex D8) */
+static void setup_lower(const char *session)
+{
+    if (!g_setup_pending)
+        return;
+    if (g_lowered || !mode_aac()) {
+        g_setup_pending = 0;
+        return;
+    }
     if (mode_write_backed("stock", 0, "no-media-setup"))
         return;
+    g_setup_pending = 0;
     g_lowered = "no-media-setup";
     note("stream_lowered why=no-media-setup session=%s", session);
+}
+void stream_setup_joined(void)
+{
+    follow_lost("lost");
+}
+/* at the early sample when guidance was read (and media too, or the guidance is SETUP_HOLD_MS old),
+ * else at the first minute: one row, then the follower stops */
+static void stream_setup_check(const struct stream_in *in, const char *session, int minute)
+{
+    if (g_setup_state == 2) {
+        setup_lower(session);
+        return;
+    }
+    if (strcmp(in->advert, "aac")) {
+        g_setup_state = 2; /* not an AAC-only advert: nothing to ask of this session */
+        follow_close();
+        return;
+    }
+    if (!F.on && !F.lost)
+        follow_lost("lost"); /* nothing followed this session from its offer */
+    follow_tick();
+    if (!minute && (F.guidance < 0 || F.behind ||
+                    (F.media < 0 && wpp_now_ms() - F.guidance_ms < SETUP_HOLD_MS)))
+        return;
+    if (F.behind)
+        follow_lost("lost"); /* the minute could not read up to now */
+    g_setup_state = 2;
+    follow_close();
+    if (F.media < 0 && F.guidance < 0) {
+        note("stream_setup n/a why=%s", F.lost ? F.why : "absent");
+        return;
+    }
+    char m[12] = "none", g[12] = "none"; /* codecs are 0..999 (setup_line) */
+    if (F.media >= 0) snprintf(m, sizeof m, "%d", F.media);
+    if (F.guidance >= 0) snprintf(g, sizeof g, "%d", F.guidance);
+    note("stream_setup media=%s guidance=%s cov=%s", m, g, F.lost ? "lost" : "ok");
+    /* the rule: guidance set up, media not, in a range followed from the offer, and nothing of media
+     * arrived at the preload (any arrival or a Start of a media player vetoes) */
+    int arrival = in->rx || in->pcm_bytes || in->starts || in->pcm_starts || in->own_units || in->wrapped ||
+                  in->adts || in->pcm_media_pushes || in->rescued || in->aac_bytes;
+    if (F.lost || F.guidance < 0 || F.media >= 0 || arrival || g_lowered || !mode_aac())
+        return;
+    g_setup_pending = 1;
+    setup_lower(session);
 }
 
 /* H2: one early sample per session, 20 s after activation (main.c's timer),
@@ -1174,6 +1320,8 @@ void stream_session_end(int accepted, int connected, const char *session)
     g_check_failed = 0;
     g_pcm_voted_key[0] = 0; /* the end closes this session: its next vote (if any) is another one */
     g_setup_state = 0;      /* N1: the next session (a wired one has no offer start) looks again */
+    g_setup_pending = 0;
+    follow_close();
     {
         int n, pcm, cleared_pcm = 0;
         char boot[48], why[24];

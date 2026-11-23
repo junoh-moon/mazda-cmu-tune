@@ -1240,6 +1240,7 @@ class Storage(unittest.TestCase):
         "own_sched": 15, "own_aff": 10, "boot": 36, "n": 1, "u7": 7, "l10": 10,
         "own_fail": 9, "strike_boot": 5, "xml_why": 15, "strike_why": 23, "commit": 4,
         "guidance": 4,  # stream_setup: a codec number 0..999 or none (stream.c setup_line)
+        "cov": 4,  # stream_setup: ok or lost
     }
     FIELD = {  # field name -> width class, per conversion of that field in order
         "aac_frames": "counter", "aac_starts": "counter", "gap200": "counter", "gap1000": "counter",

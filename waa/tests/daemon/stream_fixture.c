@@ -2002,24 +2002,51 @@ static void stop_refused(void)
     printf("ok C7: a refused stream_stop row is written at a later poll\n");
 }
 
-/* N1: the stock receiver logs, at session start, which audio streams the phone set up: two adjacent Std
+/* N1/G1: the stock receiver logs, at session start, which audio streams the phone set up: two adjacent Std
  * lines (evidence: the shape of the owner's car logs, q9bt/oem/all.log lines 11272-11273 and
  * q9bt/fable/oem-f7c4/all.log 12213-12214, private; the values here are invented). Guidance set up with no
- * media setup beside it means the phone opened no media stream under the AAC-only advert. */
+ * media setup means the phone opened no media stream under the AAC-only advert. The daemon FOLLOWS the
+ * live log from the offer on (G1). The stock logger (/jci/tools/process-log, fed by syslog-ng) appends in
+ * chunks of up to 1 KiB; past 512 KiB it archives `log` into log_NNNN.tar.gz, advances count.bin and
+ * removes `log`; the next chunk creates a new `log`. So a rotation cuts mid-line, the old file stays
+ * readable through a held descriptor, and count.bin says how many rotations happened. oem_rotate() does
+ * exactly that. */
 #define SETUP_LINE(t, type) t " Std[] Info (: ) INF::ADSINK_CB::208::Setup callback for StreamType=AAP_AUDIO_STREAM_" \
                             type ". CodecType=1\n"
 #define OTHER_LINE(t) t " Std[] Info (: ) INF::AC_PH_CB::289::Phone status callback called\n"
-static void setup_session(const char *oem_text, size_t pad_before)
+static char g_oem[512];
+static void oem_count(unsigned n)
 {
-    char aac[512], shim[512], oem[512];
+    char path[600];
+    unsigned char b[4] = {(unsigned char)n, (unsigned char)(n >> 8), 0, 0};
+    snprintf(path, sizeof path, "%s/count.bin", getenv("WAA_STATE"));
+    FILE *f = fopen(path, "wb");
+    if (f) { fwrite(b, 1, 4, f); fclose(f); }
+}
+static unsigned g_oem_n;
+static void oem_append(const char *text)
+{
+    int fd = open(g_oem, O_WRONLY | O_CREAT | O_APPEND, 0600);
+    if (fd >= 0) { if (write(fd, text, strlen(text)) < 0) {} close(fd); }
+}
+/* process-log's order: archive, count.bin + steps, remove; the next chunk creates the new file */
+static void oem_rotate(unsigned steps, const char *head)
+{
+    oem_count(g_oem_n += steps);
+    unlink(g_oem);
+    if (head) oem_append(head);
+}
+static void setup_session(const char *before_offer)
+{
+    char aac[512], shim[512];
     snprintf(aac, sizeof aac, "%s/state", getenv("WAA_AAC_DIR"));
     snprintf(shim, sizeof shim, "%s/state", getenv("WAA_DIR"));
-    snprintf(oem, sizeof oem, "%s/oem-log", getenv("WAA_STATE"));
-    setenv("WAA_OEM_LOG", oem, 1);
-    FILE *f = fopen(oem, "w");
-    for (size_t i = 0; f && i < pad_before; i += 64) /* filler lines of exactly 64 bytes */
-        fputs("00:00:01.000 Std[] Info (: ) INF::AC_PH_CB::53::Phone status ok\n", f);
-    if (f) { fputs(oem_text, f); fclose(f); }
+    snprintf(g_oem, sizeof g_oem, "%s/log", getenv("WAA_STATE"));
+    setenv("WAA_OEM_LOG", g_oem, 1);
+    unlink(g_oem);
+    oem_count(g_oem_n = 7);
+    oem_append(OTHER_LINE("00:00:59.000"));
+    oem_append(before_offer);
     put(shim, "gen=x seq=1 ready=1 xml=derived stream=aac xml_why=ok\n");
     unlink(strike_path()); unlink(flag_path());
     put(getenv("WAA_STREAM_MODE"), "aac\n");
@@ -2027,100 +2054,163 @@ static void setup_session(const char *oem_text, size_t pad_before)
     stream_offer_start();
     put(aac, "aacfix=1 gen=4242 sess=1 advert=aac path=none own_units=0 verdict=-\n");
 }
-/* C8: `before` (outside the scanned last 1 MiB), then `head` at the very start of it, then filler lines
- * without a time (64 bytes each) up to exactly 1 MiB */
-static char *setup_window(const char *before, const char *head)
+static void tick(void) { stream_verdict_check("wireless"); }
+static const char *aac_state(void)
 {
-    size_t b = strlen(before), h = strlen(head), want = b + (1u << 20);
-    char *body = malloc(want + 1);
-    memcpy(body, before, b);
-    memcpy(body + b, head, h);
-    for (size_t i = b + h; i < want; i++)
-        body[i] = (i + 1 - b - h) % 64 == 0 ? '\n' : 'x';
-    body[want - 1] = '\n';
-    body[want] = 0;
-    return body;
+    static char p[512];
+    snprintf(p, sizeof p, "%s/state", getenv("WAA_AAC_DIR"));
+    return p;
 }
+static int lowered(void) { return !strcmp(mode_text(), "stock\nwhy=no-media-setup\n"); }
+/* the shapes that must never lower: both Setups seen, in any timing or file */
 static void setup_rows(void)
 {
-    /* (1) media and guidance set up: nothing changes */
-    setup_session(OTHER_LINE("00:01:08.200") SETUP_LINE("00:01:08.233", "MEDIA") SETUP_LINE("00:01:08.233", "GUIDANCE")
-                  OTHER_LINE("00:01:08.300"), 0);
+    /* (1) the ordinary pair */
+    setup_session("");
+    oem_append(OTHER_LINE("00:01:08.200") SETUP_LINE("00:01:08.233", "MEDIA") SETUP_LINE("00:01:08.233", "GUIDANCE"));
+    tick();
     stream_early_sample("wireless");
-    CHECK(has_row_count("stream_setup media=1 guidance=1\n", 1) && !strcmp(mode_text(), "aac\n"),
+    CHECK(has_row_count("stream_setup media=1 guidance=1 cov=ok\n", 1) && !strcmp(mode_text(), "aac\n"),
           "media+guidance: %s", mode_text());
+    stream_minute_row("wireless");
+    CHECK(has_row_count("stream_setup ", 1), "a second stream_setup row in one session");
     stream_session_end(1, 1, "wireless");
-    /* (2) guidance only: the next start is stock why=no-media-setup */
-    setup_session(SETUP_LINE("00:02:00.100", "GUIDANCE") OTHER_LINE("00:02:00.200"), 0);
+    /* (2) the q9BT shape: the pair, and the stock segment sealed 0.6 s later, mid-line, before any tick */
+    setup_session("");
+    oem_append(SETUP_LINE("00:01:08.233", "MEDIA") SETUP_LINE("00:01:08.233", "GUIDANCE") "00:01:08.868 Std[] Info (: ) INF::AC_");
+    oem_rotate(1, "PH_CB::289::Phone status callback called\n" OTHER_LINE("00:01:09.000"));
+    oem_append(OTHER_LINE("00:01:20.000"));
+    tick();
     stream_early_sample("wireless");
-    CHECK(has_row_count("stream_setup media=none guidance=1\n", 1) &&
-          !strcmp(mode_text(), "stock\nwhy=no-media-setup\n") && has_row("stream_lowered why=no-media-setup"),
-          "guidance only: %s", mode_text());
+    CHECK(has_row_count("stream_setup media=1 guidance=1 cov=ok\n", 2) && !strcmp(mode_text(), "aac\n"),
+          "the pair sealed into the archive was lost: %s", mode_text());
     stream_session_end(1, 1, "wireless");
-    CHECK(!strcmp(mode_text(), "stock\nwhy=no-media-setup\n") && has_row("next=stock why=no-media-setup"),
-          "the end changed the no-media-setup mode: %s", mode_text());
-    /* (3) neither in the scanned part: n/a, tried once more at the first minute, then no more */
-    setup_session(OTHER_LINE("00:03:00.000"), 0);
+    /* (3) media at .999, guidance at the next .000 */
+    setup_session("");
+    oem_append(SETUP_LINE("00:01:08.999", "MEDIA") SETUP_LINE("00:01:09.000", "GUIDANCE"));
+    tick();
+    stream_early_sample("wireless");
+    CHECK(has_row_count("stream_setup media=1 guidance=1 cov=ok\n", 3) && !strcmp(mode_text(), "aac\n"),
+          "a pair across a second boundary: %s", mode_text());
+    stream_session_end(1, 1, "wireless");
+    /* (4) guidance first, media 2 s later: the early sample right after the guidance waits */
+    setup_session("");
+    oem_append(SETUP_LINE("00:01:08.000", "GUIDANCE"));
+    tick();
+    stream_early_sample("wireless");
+    CHECK(!has_row_count("stream_setup ", 4) && !strcmp(mode_text(), "aac\n"),
+          "decided on a guidance line read moments ago: %s", mode_text());
+    oem_append(SETUP_LINE("00:01:10.000", "MEDIA"));
+    tick();
+    stream_minute_row("wireless");
+    CHECK(has_row_count("stream_setup media=1 guidance=1 cov=ok\n", 4) && !strcmp(mode_text(), "aac\n"),
+          "media 2 s after guidance: %s", mode_text());
+    stream_session_end(1, 1, "wireless");
+    /* (5) media in the old file, a rotation, a new file that begins with the guidance line */
+    setup_session("");
+    oem_append(SETUP_LINE("00:01:08.233", "MEDIA"));
+    oem_rotate(1, SETUP_LINE("00:01:08.234", "GUIDANCE"));
+    tick();
+    stream_early_sample("wireless");
+    CHECK(has_row_count("stream_setup media=1 guidance=1 cov=ok\n", 5) && !strcmp(mode_text(), "aac\n"),
+          "a new file beginning with guidance: %s", mode_text());
+    stream_session_end(1, 1, "wireless");
+    /* (6) an older session's guidance before this offer, this session's media after it */
+    setup_session(SETUP_LINE("00:00:59.500", "GUIDANCE"));
+    oem_append(SETUP_LINE("00:01:08.233", "MEDIA"));
+    tick();
+    stream_early_sample("wireless");
+    stream_minute_row("wireless");
+    CHECK(has_row_count("stream_setup media=1 guidance=none cov=ok\n", 1) && !strcmp(mode_text(), "aac\n"),
+          "an older session's guidance decided: %s", mode_text());
+    stream_session_end(1, 1, "wireless");
+    /* (7) guidance only, but the preload saw media arrive (150 fed AAC units): the veto */
+    setup_session("");
+    oem_append(SETUP_LINE("00:01:08.233", "GUIDANCE"));
+    tick();
+    put(aac_state(), "aacfix=1 gen=4242 sess=1 advert=aac path=own own_units=150 own_rx=150 own_pcm=614400 "
+                     "starts=1 start_ms=5 verdict=-\n");
+    stream_minute_row("wireless");
+    CHECK(has_row_count("stream_setup media=none guidance=1 cov=ok\n", 1) && !strcmp(mode_text(), "aac\n"),
+          "guidance only beside fed AAC units lowered: %s", mode_text());
+    stream_session_end(1, 1, "wireless");
+    printf("ok G1: the Setup lines are followed from the offer; no false lowering in seven shapes\n");
+}
+/* the shapes that lower, and the ones whose coverage is not proven */
+static void setup_lower(void)
+{
+    /* (0) neither line in two samples: n/a why=absent, no change */
+    setup_session("");
+    oem_append(OTHER_LINE("00:01:08.000"));
+    tick();
     stream_early_sample("wireless");
     stream_minute_row("wireless");
     stream_minute_row("wireless");
-    CHECK(has_row_count("stream_setup n/a why=absent\n", 2) && !strcmp(mode_text(), "aac\n"),
-          "neither: retried other than once, or the mode changed: %s", mode_text());
+    CHECK(has_row_count("stream_setup n/a why=absent\n", 1) && !strcmp(mode_text(), "aac\n"),
+          "neither: %s", mode_text());
     stream_session_end(1, 1, "wireless");
-    /* (4) an older session's pair, then a newer session with guidance only: the newest decides */
-    setup_session(SETUP_LINE("00:04:00.100", "MEDIA") SETUP_LINE("00:04:00.100", "GUIDANCE")
-                  OTHER_LINE("00:09:00.000") SETUP_LINE("00:09:30.500", "GUIDANCE"), 0);
+    /* (1) guidance only after a rotation (the guidance line itself split across the two files) */
+    setup_session("");
+    oem_append(OTHER_LINE("00:01:00.000") "00:01:08.233 Std[] Info (: ) INF::ADSINK_CB::208::Setup callback for St");
+    tick();
+    oem_rotate(1, "reamType=AAP_AUDIO_STREAM_GUIDANCE. CodecType=1\n" OTHER_LINE("00:01:08.300"));
+    tick();
     stream_early_sample("wireless");
-    CHECK(has_row_count("stream_setup media=none guidance=1\n", 2) &&
-          !strcmp(mode_text(), "stock\nwhy=no-media-setup\n"), "the older pair decided: %s", mode_text());
+    stream_minute_row("wireless");
+    CHECK(has_row_count("stream_setup media=none guidance=1 cov=ok\n", 1) && lowered() &&
+          has_row("stream_lowered why=no-media-setup"), "guidance only across a rotation: %s", mode_text());
     stream_session_end(1, 1, "wireless");
-    /* (5) the 1 MiB boundary: a guidance-only line cut by it is not read */
-    const char *g = SETUP_LINE("00:05:00.100", "GUIDANCE");
-    size_t keep = 40; /* the boundary falls 40 bytes before the end of that line */
-    /* the guidance line, then filler lines, the file 1 MiB + (len - keep) long */
-    size_t len = strlen(g), want = (1u << 20) + len - keep;
-    char *body = malloc(want + 1);
-    memcpy(body, g, len);
-    for (size_t i = len; i < want; i++)
-        body[i] = (i + 1 - len) % 64 == 0 ? '\n' : 'x';
-    body[want - 1] = '\n';
-    body[want] = 0;
-    setup_session(body, 0);
-    stream_early_sample("wireless");
-    CHECK(has_row_count("stream_setup n/a why=absent\n", 3) && !strcmp(mode_text(), "aac\n"),
-          "a line cut by the 1 MiB boundary was read: %s", mode_text());
-    free(body);
+    CHECK(lowered() && has_row("next=stock why=no-media-setup"), "the end changed the mode: %s", mode_text());
+    /* (2) truncation in place: continuity is not proven */
+    setup_session("");
+    oem_append(OTHER_LINE("00:01:00.000"));
+    tick();
+    if (truncate(g_oem, 0)) {}
+    oem_append(SETUP_LINE("00:01:08.233", "GUIDANCE"));
+    tick();
+    stream_minute_row("wireless");
+    CHECK(has_row_count("stream_setup n/a why=lost\n", 1) && !strcmp(mode_text(), "aac\n"),
+          "a truncated log lowered: %s", mode_text());
     stream_session_end(1, 1, "wireless");
-    /* C8: the car logs MEDIA immediately before GUIDANCE. A window that starts between them, or inside
-     * the media line, sees guidance alone: that is no evidence (n/a why=edge), never a lowering. */
-    char *w = setup_window(SETUP_LINE("00:05:00.100", "MEDIA"), SETUP_LINE("00:05:00.100", "GUIDANCE"));
-    setup_session(w, 0);
-    free(w);
-    stream_early_sample("wireless");
-    CHECK(has_row_count("stream_setup n/a why=edge\n", 1) && !strcmp(mode_text(), "aac\n"),
-          "a window starting at the guidance line lowered the mode: %s", mode_text());
+    /* (3) two rotations between ticks (count.bin + 2): a whole file was never read */
+    setup_session("");
+    tick();
+    oem_rotate(2, SETUP_LINE("00:01:08.233", "GUIDANCE"));
+    tick();
+    stream_minute_row("wireless");
+    CHECK(has_row_count("stream_setup n/a why=lost\n", 2) && !strcmp(mode_text(), "aac\n"),
+          "a skipped file lowered: %s", mode_text());
     stream_session_end(1, 1, "wireless");
-    const char *m = SETUP_LINE("00:05:00.100", "MEDIA");
-    char before[256], head[512];
-    snprintf(before, sizeof before, "%.30s", m);
-    snprintf(head, sizeof head, "%s%s", m + 30, SETUP_LINE("00:05:00.100", "GUIDANCE"));
-    w = setup_window(before, head);
-    setup_session(w, 0);
-    free(w);
-    stream_early_sample("wireless");
-    CHECK(has_row_count("stream_setup n/a why=edge\n", 2) && !strcmp(mode_text(), "aac\n"),
-          "a window starting inside the media line lowered the mode: %s", mode_text());
+    /* (4) the daemon joined a running session (its start, or a wired session already active) */
+    setup_session("");
+    stream_setup_joined();
+    oem_append(SETUP_LINE("00:01:08.233", "GUIDANCE"));
+    tick();
+    stream_minute_row("wireless");
+    CHECK(has_row_count("stream_setup n/a why=lost\n", 3) && !strcmp(mode_text(), "aac\n"),
+          "a session joined mid-way lowered: %s", mode_text());
     stream_session_end(1, 1, "wireless");
-    /* control: an earlier second read before a genuine guidance-only pair: the window covers it */
-    w = setup_window(SETUP_LINE("00:05:00.100", "MEDIA"),
-                     OTHER_LINE("00:05:59.000") SETUP_LINE("00:06:00.100", "GUIDANCE"));
-    setup_session(w, 0);
-    free(w);
-    stream_early_sample("wireless");
-    CHECK(has_row_count("stream_setup media=none guidance=1\n", 3) &&
-          !strcmp(mode_text(), "stock\nwhy=no-media-setup\n"), "a covered guidance-only session was not lowered: %s",
+    /* (5) a confirmed lowering whose mode write fails is retried at the next sample */
+    setup_session("");
+    oem_append(SETUP_LINE("00:01:08.233", "GUIDANCE"));
+    tick();
+    char dir[512];
+    snprintf(dir, sizeof dir, "%s", getenv("WAA_STREAM_MODE"));
+    *strrchr(dir, '/') = 0;
+    setenv("WAA_WRITE_BACKOFF_MS", "1", 1);
+    chmod(dir, 0500);
+    stream_minute_row("wireless");
+    chmod(dir, 0700);
+    CHECK(!strcmp(mode_text(), "aac\n") && has_row_count("stream_lowered why=no-media-setup", 1),
+          "the fixture's write did not fail: %s", mode_text());
+    usleep(5000);
+    stream_minute_row("wireless");
+    CHECK(lowered() && has_row_count("stream_lowered why=no-media-setup", 2), "the failed lowering was not retried: %s",
           mode_text());
-    printf("ok N1: stream_setup rows and the no-media-setup rule\n");
+    unsetenv("WAA_WRITE_BACKOFF_MS");
+    stream_session_end(1, 1, "wireless");
+    printf("ok G1: guidance only lowers across a rotation; truncation, a skipped file, a joined session do not; a "
+           "failed write is retried\n");
 }
 
 /* C5 (adv17 codex F7): (a) a healthy clear whose unlink fails is not announced as a clear; (b) after
@@ -2496,6 +2586,8 @@ int main(int argc, char **argv)
         stop_refused();
     else if (argc > 1 && !strcmp(argv[1], "setup"))
         setup_rows();
+    else if (argc > 1 && !strcmp(argv[1], "setuplower"))
+        setup_lower();
     else if (argc > 1 && !strcmp(argv[1], "clearpoll"))
         clear_and_poll();
     else if (argc > 1 && !strcmp(argv[1], "rxbreakspcm"))

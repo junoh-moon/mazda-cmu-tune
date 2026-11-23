@@ -397,20 +397,34 @@ Other events:
   `stock why=selftest-timeout` (a cut between the marker and mode writes) is completed from the marker
   without another self-test, and only when both derived AAC XMLs are present. `mode=stock why=aac-dead
   n=2` is the same row for a durable second strike completed at startup.
-- `stream_setup media=<codec|none> guidance=<codec|none>` or `stream_setup n/a why=<open|read|absent|edge>` — a
-  key row, once per session of an AAC-only advert (`advert=aac`), at the early sample: the stock
-  receiver's two Setup lines (`::ADSINK_CB::` `Setup callback for StreamType=AAP_AUDIO_STREAM_MEDIA.
-  CodecType=<n>` and the same for `GUIDANCE`, logged together at session start, long before any music)
-  read from one bounded read of at most the last 1 MiB of the live stock log (`WAA_OEM_LOG`; a line cut
-  by the start of that part is not read). The LAST guidance Setup and the media Setup of the same second
-  decide. The car logs the media line right before the guidance line, so guidance alone counts only when
-  the read began at the file's start or read a whole line of an earlier second before it; otherwise
-  `n/a why=edge`. `n/a` (the log rotated past them, or not flushed yet) is tried once more at the first minute
-  sample, then given up for the session. Guidance set up with no media setup beside it means the phone
-  opened no media stream under this advert (music would be silent in every session): the mode becomes
-  `stock why=no-media-setup` at once (one `stream_lowered why=no-media-setup` row), from the next start and
-  sticky until INSTALL like `phone-pcm`; one occurrence is enough, because "no music played" cannot
-  produce it. Media set up with any codec, or `n/a`, changes nothing.
+- `stream_setup media=<codec|none> guidance=<codec|none> cov=<ok|lost>` or `stream_setup n/a why=<open|read|lost|absent>`
+  — a key row, once per session of an AAC-only advert (`advert=aac`) in an aac start: which audio streams the phone
+  set up. The stock receiver logs `::ADSINK_CB::` `Setup callback for StreamType=AAP_AUDIO_STREAM_MEDIA.
+  CodecType=<n>` and the same for `GUIDANCE` at session start, long before any music (seconds after
+  `projection_activated` in the owner's logs). The receiver prints this INFO line on every stock boot (its
+  start-up log preference enables INFO for its modules), and only for codec 1, 2 or 4.
+  The daemon FOLLOWS the live stock log (`WAA_OEM_LOG`) from the offer: at the offer it holds the file open
+  at its current end; the 1 s poll reads what was appended (at most 256 KiB a tick, up to the size seen at
+  the tick's start, a partial last line carried over). The stock logger (`process-log` under syslog-ng)
+  appends in chunks of up to 1 KiB and, past 512 KiB, archives `log` into `log_NNNN.tar.gz`, advances
+  `count.bin` and removes `log`; the next chunk creates a new file. So a rotation cuts mid-line, the held
+  descriptor still reads the old file to its end, and the follower then reads the new file from its start
+  (the line split across the two files is joined). Coverage is `lost` when continuity cannot be proven: the
+  file truncated in place, `count.bin` not exactly one step on at a rotation (a file never read), an open
+  or read error, the tick unable to reach the end by the deciding sample, or no offer of this session
+  seen (the daemon started mid-session). Nothing is paired by time: within the followed range of THIS
+  session, was a media Setup seen, was a guidance Setup seen, with which codec. The row is written at the
+  early sample when guidance was seen (and media too, or the guidance line is at least 5 s old), else at
+  the first minute sample; then the follower stops. `n/a why=absent`: neither line in that range.
+  The rule: coverage `ok`, guidance seen, media not, NOTHING of media at the preload in this session
+  (`own_rx`, `pcm_bytes`, AAC or PCM Starts, units, pushes all zero: any media arrival vetoes), advert and
+  mode file `aac` → `stock why=no-media-setup` (one `stream_lowered why=no-media-setup` row), from the next
+  start and sticky until INSTALL like `phone-pcm`; "no music played" cannot produce it. A failed mode write
+  keeps the confirmed lowering pending and is retried at the following samples until it succeeds. Media set
+  up with any codec, `cov=lost` or `n/a` changes nothing. If the receiver's INFO logging were off, or the
+  line's format differed, both samples read `n/a why=absent` and the rule cannot rescue a guidance-only
+  phone (its music stays silent until TURN OFF). Cost: one small read a second while following (the stock
+  log grows about 12 KB/s in a session), no new timer.
 - `stream_strike cleared|clear=failed|unreadable reset=0` — the strike file was cleared by health (`clear=failed`: its
   unlink, directory fsync or wired rewrite failed, nothing was cleared; tried again at the next sample) or rewritten
   after damage.

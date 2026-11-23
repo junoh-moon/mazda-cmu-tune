@@ -1302,6 +1302,8 @@ static void observe_idle_shim(int worker)
         d.next_early = wpp_now_ms() + 20000; /* H2: wired detection is the early sample's edge */
         if (stream_offer_start()) /* a wired session in a wireless-enabled aac start is judged too */
             d.next_aac = wpp_now_ms() + 1000;
+        if (s.activated > 0)
+            stream_setup_joined(); /* G1: found already projecting (this daemon started mid-session) */
         d.wired = d.wired_seen = 1;
     }
 }
@@ -1472,6 +1474,7 @@ static int run(void)
     struct receiver initial;
     stream_set_boot(d.record.boot); /* SPEC2 strikes: the boot id and the tmpfs flag seen at this start */
     stream_offer_start(); /* stream.c: the adapter's counts before this daemon's first session */
+    stream_setup_joined(); /* G1: no session's offer: nothing is followed until one */
     stream_selftest_start(); /* stream.c: row for the marker, one child re-run if it is missing or stale */
     if (!shim_state(&initial)) {
         if (generation_ended(&initial))

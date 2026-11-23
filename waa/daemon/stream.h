@@ -58,6 +58,9 @@ void stream_decide(const struct stream_in *in, struct stream_out *out);
 /* a session's offer starts (wireless or wired), and once at the daemon's start: the adapter's counts so far are
  * not this session's. 1 when the mode file says aac (the caller then arms the 1 s verdict poll). */
 int stream_offer_start(void);
+/* G1: the daemon joined a session already under way (its own start, a wired session already active): the
+ * stock log's Setup lines of this session cannot be proven covered, so they never lower the mode */
+void stream_setup_joined(void);
 void stream_session_end(int accepted, int connected, const char *session);
 void stream_session_check(const char *session);
 /* the same path evidence at each minute sample, for a drive that ends without a finish row */

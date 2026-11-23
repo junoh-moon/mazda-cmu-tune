@@ -552,7 +552,10 @@ class Trial(unittest.TestCase):
         self.env.update(WAA_PAYLOAD_DIR=str(d), WAA_SELFTEST=str(d / "aac-selftest"),
                         WAA_STREAM_MODE=str(mode), WAA_SELFTEST_BOOT_MS=boot_ms,
                         WAA_AAC_DIR=str(d / "aac"), MX5DR_FIXTURE_SELFTEST=outcome)
-        (d / "aac").mkdir(exist_ok=True)
+        # The daemon now creates/validates this private directory with the same rule the preload's
+        # state.c uses (0700, this uid, no group/other bits): a 0755 fixture would refuse the repair.
+        (d / "aac").mkdir(mode=0o700, exist_ok=True)
+        (d / "aac").chmod(0o700)
         return d / "aac-selftest", mode
 
     def test_aac_selftest_rerun_at_daemon_start(self):

@@ -2458,15 +2458,15 @@ static void setup_late(void)
 static void setup_lower(void)
 {
     setenv("WAA_SETUP_HOLD_MS", "0", 1); /* the 5 s hold is setup_rows (10)'s business */
-    /* (0) neither line in two samples: n/a why=absent, no change */
+    /* (0) neither line in the early and two minute samples: no row yet (H11: n/a why=absent comes at the
+     * third minute, setup_minutes), no change */
     setup_session("");
     oem_append(OTHER_LINE("00:01:08.000"));
     tick();
     stream_early_sample("wireless");
     stream_minute_row("wireless");
     stream_minute_row("wireless");
-    CHECK(has_row_count("stream_setup n/a why=absent session=wireless\n", 1) && !strcmp(mode_text(), "aac\n"),
-          "neither: %s", mode_text());
+    CHECK(!has_row("stream_setup ") && !strcmp(mode_text(), "aac\n"), "neither: %s", mode_text());
     stream_session_end(1, 1, "wireless");
     /* (1) guidance only after a rotation (the guidance line itself split across the two files) */
     setup_session("");
@@ -2588,6 +2588,74 @@ static void setup_revoke(void)
     printf("ok G1: a no-media-setup lowering is revoked by media arrival in the same boot\n");
 }
 
+/* H2 (adv17c codex C6): an offer can wait minutes for the phone and the stock log rotates every 17-64 s;
+ * the Setup lines come seconds after the TCP accept. The follower restarts at the accept, so two rotations
+ * between the offer and the accept do not lose the session's coverage. */
+static void setup_accept(void)
+{
+    char chunk[12 * 1024 + 1];
+    setenv("WAA_SETUP_HOLD_MS", "0", 1);
+    memset(chunk, 'x', sizeof chunk - 1);
+    chunk[sizeof chunk - 2] = '\n';
+    chunk[sizeof chunk - 1] = 0;
+    for (int with_media = 0; with_media < 2; with_media++) {
+        stream_set_boot("boot-1");
+        setup_session("");
+        for (int t = 0; t < 50; t++) { /* 50 s at 12 KiB/s, two segments sealed, no tick before the accept */
+            oem_append(chunk);
+            if (t == 20 || t == 40)
+                oem_rotate(1, NULL);
+        }
+        stream_accepted();
+        if (with_media)
+            oem_append(SETUP_LINE("00:02:00.233", "MEDIA"));
+        oem_append(SETUP_LINE("00:02:00.233", "GUIDANCE"));
+        tick();
+        stream_early_sample("wireless");
+        stream_minute_row("wireless");
+        if (!with_media)
+            CHECK(has_row_count("stream_setup media=none guidance=1 cov=ok session=wireless\n", 1) && lowered(),
+                  "a guidance-only phone after a slow accept: %s", mode_text());
+        else
+            CHECK(has_row_count("stream_setup media=1 guidance=1 cov=ok session=wireless\n", 1) &&
+                  !strcmp(mode_text(), "aac\n"), "the control with media: %s", mode_text());
+        stream_session_end(1, 1, "wireless");
+    }
+    unsetenv("WAA_SETUP_HOLD_MS");
+    printf("ok H2: the Setup follower restarts at the TCP accept\n");
+}
+/* H11 (hy4 G1-R2, Fable N4): the owner's sessions had the Setup lines up to 51.5 s after activation. With no
+ * line read, the minute samples keep following, up to the third; then n/a why=absent. */
+static void setup_minutes(void)
+{
+    setenv("WAA_SETUP_HOLD_MS", "0", 1);
+    stream_set_boot("boot-1");
+    setup_session("");
+    tick();
+    stream_early_sample("wireless");
+    stream_minute_row("wireless");
+    CHECK(!has_row("stream_setup ") && !strcmp(mode_text(), "aac\n"), "decided at the first minute with no line");
+    oem_append(SETUP_LINE("00:02:10.000", "GUIDANCE"));
+    tick();
+    stream_minute_row("wireless");
+    CHECK(has_row_count("stream_setup media=none guidance=1 cov=ok session=wireless\n", 1) && lowered(),
+          "guidance read after the first minute: %s", mode_text());
+    stream_session_end(1, 1, "wireless");
+    /* neither line: n/a why=absent at the third minute sample, once */
+    setup_session("");
+    tick();
+    stream_early_sample("wireless");
+    stream_minute_row("wireless");
+    stream_minute_row("wireless");
+    CHECK(!has_row("stream_setup n/a"), "n/a before the third minute");
+    stream_minute_row("wireless");
+    stream_minute_row("wireless");
+    CHECK(has_row_count("stream_setup n/a why=absent session=wireless\n", 1) && !strcmp(mode_text(), "aac\n"),
+          "neither line in three minutes: %s", mode_text());
+    stream_session_end(1, 1, "wireless");
+    unsetenv("WAA_SETUP_HOLD_MS");
+    printf("ok H11: the minute samples keep following until a Setup line, up to the third\n");
+}
 /* H1 (adv17c opus R1/S8, codex C7): only media arriving under an AAC-only advert revokes a no-media-setup
  * lowering; PCM played under the stock advert of a later session proves nothing about AAC media. */
 static void revoke_advert(void)
@@ -3083,6 +3151,10 @@ int main(int argc, char **argv)
         clear_end_then_verdict();
     else if (argc > 1 && !strcmp(argv[1], "dirsync"))
         dir_sync_fail();
+    else if (argc > 1 && !strcmp(argv[1], "setupaccept"))
+        setup_accept();
+    else if (argc > 1 && !strcmp(argv[1], "setupminutes"))
+        setup_minutes();
     else if (argc > 1 && !strcmp(argv[1], "revokeadvert"))
         revoke_advert();
     else if (argc > 1 && !strcmp(argv[1], "dirsyncsetup"))

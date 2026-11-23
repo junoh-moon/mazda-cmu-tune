@@ -774,6 +774,8 @@ static void observe_activation(const struct receiver *s)
     int64_t now = wpp_now_ms();
     if (!d.connected_at) {
         d.connected_at = now;
+        if (!d.starting)
+            stream_accepted(); /* H2: the accept first seen here (no "starting" state was observed) */
         stream_connected(); /* G2: a CONNECTED wireless session clears the saved misses now, not at its end */
         video_session_begin(); /* video.c: the record before this session, for vwin.c */
         d.btstart_seen = 0;
@@ -924,6 +926,7 @@ static void receiver_tick(void)
         if (!strcmp(s.state, "starting")) {
             d.starting = wpp_now_ms();
             note("tcp_accepted source=starting");
+            stream_accepted(); /* H2: the Setup follower of this offer starts again at the accept */
         }
     }
     if (s.ended != d.ended || !strcmp(s.state, "idle")) {

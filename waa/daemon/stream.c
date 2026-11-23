@@ -370,6 +370,8 @@ static char g_watch_gen[16] = "-";
 static char g_pcm_voted_key[64]; /* H7: gen/sess whose phone-pcm run was already written at a minute */
 static int g_setup_state; /* N1: 0 not decided in this session, 2 decided */
 static int g_setup_pending; /* G1: a confirmed no-media-setup lowering whose mode write has not succeeded */
+static int g_follow_accept; /* H2: this offer's follower starts again at the session's TCP accept */
+static int g_setup_minutes; /* H11: the minute samples that looked for this session's Setup lines */
 static void setup_revoke(const char *buf, const char *session);
 static void follow_start(void), follow_close(void), follow_tick(void); /* G1: the stock log follower below */
 static int fresh_verdict(const char *gen, long long sess)
@@ -692,6 +694,8 @@ int stream_offer_start(void)
     g_poll_aac = mode_aac(); /* the poll's one read per second is off in a stock start */
     g_setup_state = 0; /* N1: a new session's Setup lines, followed from here in an aac start (G1) */
     g_setup_pending = 0;
+    g_setup_minutes = 0;
+    g_follow_accept = g_poll_aac;
     if (g_poll_aac)
         follow_start();
     else
@@ -1246,12 +1250,23 @@ static void setup_revoke(const char *buf, const char *session)
     if (log_sync())
         note("setup_log_sync_failed errno=%d", errno);
 }
+/* H2: an offer can wait minutes for the phone while the stock log rotates every 17-64 s (and the 1 s tick
+ * runs only from the activation): followed from the offer, two rotations before the first tick lose the
+ * coverage. The Setup lines come seconds after the accept, so a session's coverage starts there. */
+void stream_accepted(void)
+{
+    if (!g_follow_accept)
+        return;
+    g_follow_accept = 0;
+    follow_start();
+}
 void stream_setup_joined(void)
 {
+    g_follow_accept = 0;
     follow_lost("lost");
 }
 /* at the early sample when guidance was read (and media too, or the guidance is SETUP_HOLD_MS old),
- * else at the first minute: one row, then the follower stops */
+ * else at the first minute sample with a line (up to the third, H11): one row, then the follower stops */
 static void stream_setup_check(const struct stream_in *in, const char *session, int minute)
 {
     if (g_setup_state == 2) {
@@ -1271,7 +1286,12 @@ static void stream_setup_check(const struct stream_in *in, const char *session, 
     const char *hs = setting("WAA_SETUP_HOLD_MS", ""); /* fixture-only */
     long long hold = *hs ? atoll(hs) : SETUP_HOLD_MS;
     int young = F.guidance >= 0 && F.media < 0 && wpp_now_ms() - F.guidance_ms < hold;
-    if (!F.lost && (young || (!minute && (F.guidance < 0 || F.behind))))
+    /* H11: no line read yet: the minute samples keep following, up to the third (the owner's sessions had
+     * them 0.5-51.5 s after the activation); a young guidance line waits one more minute */
+    int none = F.guidance < 0 && F.media < 0;
+    if (minute && g_setup_minutes < 4)
+        g_setup_minutes++;
+    if (!F.lost && (young || (!minute && (F.guidance < 0 || F.behind)) || (minute && none && g_setup_minutes < 3)))
         return;
     if (F.behind)
         follow_lost("lost"); /* the minute could not read up to now */
@@ -1408,6 +1428,8 @@ void stream_session_end(int accepted, int connected, const char *session)
     g_pcm_voted_key[0] = 0; /* the end closes this session: its next vote (if any) is another one */
     g_setup_state = 0;      /* N1: the next session (a wired one has no offer start) looks again */
     g_setup_pending = 0;
+    g_setup_minutes = 0;
+    g_follow_accept = 0;
     follow_close();
     {
         int n, pcm, broke = 0;

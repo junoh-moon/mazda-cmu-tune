@@ -62,6 +62,9 @@ int stream_offer_start(void);
 /* G1: the daemon joined a session already under way (its own start, a wired session already active): the
  * stock log's Setup lines of this session cannot be proven covered, so they never lower the mode */
 void stream_setup_joined(void);
+/* H2: the wireless session's TCP accept (the daemon's first sign of the phone): the Setup follower of this
+ * offer starts again here */
+void stream_accepted(void);
 /* G2: a wireless session reached CONNECTED: the saved miss count is cleared now, durably */
 void stream_connected(void);
 void stream_session_end(int accepted, int connected, const char *session);

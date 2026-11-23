@@ -414,8 +414,10 @@ Other events:
   CodecType=<n>` and the same for `GUIDANCE` at session start, long before any music (seconds after
   `projection_activated` in the owner's logs). The receiver prints this INFO line on every stock boot (its
   start-up log preference enables INFO for its modules), and only for codec 1, 2 or 4.
-  The daemon FOLLOWS the live stock log (`WAA_OEM_LOG`) from the offer: at the offer it holds the file open
-  at its current end; the 1 s poll reads what was appended (at most 256 KiB a tick, up to the size seen at
+  The daemon FOLLOWS the live stock log (`WAA_OEM_LOG`) from the session's TCP accept (a wireless session; a
+  wired one from its detection): at the offer, and again at the accept (an offer can wait minutes for the
+  phone while the log rotates every 17-64 s, and the Setup lines come seconds after the accept), it holds
+  the file open at its current end; the 1 s poll (from the activation) reads what was appended (at most 256 KiB a tick, up to the size seen at
   the tick's start, a partial last line carried over). The stock logger (`process-log` under syslog-ng)
   appends in chunks of up to 1 KiB and, past 512 KiB, archives `log` into `log_NNNN.tar.gz`, advances
   `count.bin` and removes `log`; the next chunk creates a new file. So a rotation cuts mid-line, the held
@@ -428,9 +430,9 @@ Other events:
   which codec. The receiver's stdout reaches the log in flushed batches (in the owner's four archived
   sessions 0.5, 4.7, 11.4 and 51.5 s after `projection_activated`), so "guidance without media" is never
   decided sooner than 5 s after the guidance line was read. The row is written at the early sample when
-  guidance was seen (with media, or 5 s old), else at the first minute sample (a guidance line younger
-  than 5 s waits for the next minute); then the follower stops. `n/a why=absent`: neither line by the
-  first minute.
+  guidance was seen (with media, or 5 s old), else at the first minute sample that has read a line (up to
+  the third; a guidance line younger than 5 s waits for the next minute); then the follower stops.
+  `n/a why=absent`: neither line by the third minute sample.
   The rule: a WIRELESS session (a wired one may be another phone: it writes the row, never lowers),
   coverage `ok`, guidance seen, media not, NOTHING of media at the preload in this session
   (`own_rx`, `pcm_bytes`, AAC or PCM Starts, units, pushes all zero: any media arrival vetoes), advert and

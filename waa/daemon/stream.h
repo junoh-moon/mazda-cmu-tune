@@ -25,11 +25,18 @@ struct stream_in {
     long long unknown_media_pushes; /* media pushes (stream 0xa03) to a player whose kind the adapter did not see */
     long long unplayed;      /* AAC Starts whose audio did not reach PLAYING within 5 s, replaced by a later Start */
     char armed[12], offer[12], first[12], asc[12];
+    /* the on-car adapter's AAC paths (SPEC.md "Interface"): advert of this process, the path carrying media
+     * now, its own decoder's units/bytes/errors and first PCM latency, the PCM rescue count, the own->stock
+     * switch, and the verdict with its CLOCK_MONOTONIC stamp ("-" / 0 when an older adapter omits them) */
+    char advert[8], path[8], verdict[16];
+    long long own_units, own_pcm, own_err, own_first_ms, rescued, switched, verdict_ms;
 };
 struct stream_out { const char *media, *why, *player; char next[8]; unsigned misses; };
 void stream_decide(const struct stream_in *in, struct stream_out *out);
 /* a wireless offer starts, and once at the daemon's start: the adapter's counts so far are not a session's */
 void stream_offer_start(void);
-void stream_session_end(int accepted, int connected);
-void stream_session_check(void);
+void stream_session_end(int accepted, int connected, const char *session);
+void stream_session_check(const char *session);
+/* the 1 s poll while a session runs: read the adapter state once, write a verdict at once. No mode file read. */
+void stream_verdict_check(const char *session);
 #endif

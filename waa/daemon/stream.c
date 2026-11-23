@@ -225,16 +225,17 @@ void stream_decide(const struct stream_in *in, struct stream_out *out)
         bad = "phone-pcm";
         out->misses = 0;
     }
-    if (!path) { /* the older counter rules stay only for a preload that reports no path */
-        /* B08: connection misses are a WIRELESS rule in every branch, also when the state file is
-         * unavailable (no path -> this branch): a wired end leaves the saved miss count untouched. */
-        if (in->wireless && in->accepted && !in->connected) out->misses++;
-        if (in->wireless && in->connected) out->misses = 0;
-        if (!bad) {
-            bad = broken(in);
-            if (!bad && in->wireless && out->misses >= 2) bad = "derived-no-connect";
-        }
-    }
+    /* C9: the preload publishes its state at the offer (path=none own_units=0), so a session the phone
+     * never CONNECTED still "reports a path". Connection misses count whenever no path is in use. */
+    int unused = (!*in->path || !strcmp(in->path, "-") || !strcmp(in->path, "none")) && !in->own_units &&
+                 !in->pcm_bytes;
+    /* B08: connection misses are a WIRELESS rule in every branch, also when the state file is
+     * unavailable: a wired end leaves the saved miss count untouched. */
+    if (in->wireless && in->connected) out->misses = 0;
+    else if ((!path || unused) && in->wireless && in->accepted) out->misses++;
+    if (!path && !bad) /* the older counter rules stay only for a preload that reports no path (F11) */
+        bad = broken(in);
+    if (!bad && (!path || unused) && in->wireless && out->misses >= 2) bad = "derived-no-connect";
     if (!bad) return;
     out->why = bad;
     snprintf(out->next, sizeof out->next, "stock");

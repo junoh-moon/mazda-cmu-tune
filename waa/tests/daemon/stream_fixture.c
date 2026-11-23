@@ -1880,6 +1880,37 @@ static void prev_end(void)
     printf("ok F3: the end row of a later session marks the latched verdict prev\n");
 }
 
+/* C9 (adv17 fable M1/F2): the preload publishes its state at the offer with path=none own_units=0, so
+ * every aac start "reports a path". A wireless session accepted (TCP) but never CONNECTED must still count
+ * a connection miss when no path is in use; two in a row lower the mode. A CONNECTED session between them
+ * clears the count; a wired session never counts. */
+static void miss_published(void)
+{
+    char aac[512], shim[512];
+    const char *mode = getenv("WAA_STREAM_MODE");
+    snprintf(aac, sizeof aac, "%s/state", getenv("WAA_AAC_DIR"));
+    snprintf(shim, sizeof shim, "%s/state", getenv("WAA_DIR"));
+    put(shim, "gen=x seq=1 ready=1 xml=derived stream=aac xml_why=ok\n");
+    unlink(strike_path()); unlink(flag_path());
+    put(mode, "aac\n");
+    put(aac, "aacfix=1 gen=4242 sess=1 offer=aac advert=aac path=none own_units=0 verdict=-\n");
+    stream_offer_start();
+    stream_session_end(1, 0, "wireless");
+    CHECK(!strcmp(mode_text(), "aac\nmisses=1\n"), "the first miss was not counted: %s", mode_text());
+    stream_offer_start();
+    stream_session_end(1, 1, "wireless"); /* CONNECTED: clears */
+    CHECK(!strcmp(mode_text(), "aac\n"), "a connected session did not clear the misses: %s", mode_text());
+    stream_offer_start();
+    stream_session_end(1, 0, "wireless");
+    stream_session_end(1, 0, "wired");
+    CHECK(!strcmp(mode_text(), "aac\nmisses=1\n"), "a wired end changed the miss count: %s", mode_text());
+    stream_offer_start();
+    stream_session_end(1, 0, "wireless");
+    CHECK(!strcmp(mode_text(), "stock\nwhy=derived-no-connect\n") && has_row("next=stock why=derived-no-connect"),
+          "two accepted-never-connected sessions did not lower: %s", mode_text());
+    printf("ok C9: connection misses count under a published path=none state\n");
+}
+
 /* C7: a stream_stop row the writer refused (no credit) is not published: the count does not advance and
  * the minute's credit of six is not spent, so a later poll writes it. */
 static void stop_refused(void)
@@ -2389,6 +2420,8 @@ int main(int argc, char **argv)
         h6();
     else if (argc > 1 && !strcmp(argv[1], "h7"))
         h7();
+    else if (argc > 1 && !strcmp(argv[1], "misspublished"))
+        miss_published();
     else if (argc > 1 && !strcmp(argv[1], "stoprefused"))
         stop_refused();
     else if (argc > 1 && !strcmp(argv[1], "setup"))

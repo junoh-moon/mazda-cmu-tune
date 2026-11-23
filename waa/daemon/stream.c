@@ -373,31 +373,61 @@ static int strike_write(int n, const char *boot, int pcm, const char *why)
     }
     return 0;
 }
+/* B07: a boot id (UUID or the fixture's boot-<name>) and a reason are single tokens: letters, digits,
+ * '-' and '_' only. A '?', a space, a control byte or an '=' is not a record this daemon wrote. */
+static int strike_token(const char *s)
+{
+    if (!*s)
+        return 0;
+    for (; *s; s++)
+        if (!isalnum((unsigned char)*s) && *s != '-' && *s != '_')
+            return 0;
+    return 1;
+}
+/* One line only: an optional newline at the end is fine, a second non-empty line is not. */
+static int strike_one_line(const char *buf)
+{
+    const char *p = strchr(buf, '\n');
+    if (!p)
+        return 1;
+    for (; *p; p++)
+        if (!isspace((unsigned char)*p))
+            return 0;
+    return 1;
+}
 /* An unreadable, garbled or foreign file is evidence we did NOT observe: treat it as zero strikes and
  * rewrite it. The safe side is AAC: a false zero costs at most one more session of fallback, while a
- * false strike would turn compressed audio off for good (the failure the owner must not see). */
+ * false strike would turn compressed audio off for good (the failure the owner must not see). Every
+ * field is parsed into a temporary and the whole record validated before anything is published. */
 static int strike_read(int *n, char boot[48], int *pcm, char why[24])
 {
-    char buf[256];
-    char w[48];
+    char buf[256], w[48], tb[48], tw[24];
+    int tn, tpcm = 0;
     *n = 0; *pcm = 0;
     snprintf(why, 24, "-");
     snprintf(boot, 48, "%s", g_boot);
     ssize_t len = read_text(strike_path(), buf, sizeof buf);
     if (len < 0 && errno == ENOENT)
         return -1; /* no strike file yet: a clean zero, nothing to repair (no row on every state read) */
-    if (len <= 0 || strlen(buf) > 80 || buf[strcspn(buf, "\n")] == 0)
+    if (len <= 0 || !*buf || strlen(buf) > 80 || !strike_one_line(buf))
         goto rewrite;
     if (word(buf, "n", w, sizeof w) || (strcmp(w, "0") && strcmp(w, "1") && strcmp(w, "2")))
         goto rewrite;
-    *n = atoi(w);
-    if (word(buf, "boot", boot, 48) || !*boot || strlen(boot) > 40)
+    tn = atoi(w);
+    if (word(buf, "boot", tb, sizeof tb) || !strike_token(tb) || strlen(tb) > 40)
         goto rewrite;
-    if (!word(buf, "pcm", w, sizeof w))
-        *pcm = atoi(w) > 2 ? 0 : atoi(w);
-    /* A file written before the reason field was added is still valid: "-" when it has no why=. */
-    if (word(buf, "why", why, 24)) /* word() filled it when the field was present */
-        snprintf(why, 24, "-");
+    if (!word(buf, "pcm", w, sizeof w)) {
+        if (strlen(w) != 1 || *w < '0' || *w > '2')
+            goto rewrite;
+        tpcm = *w - '0';
+    }
+    snprintf(tw, sizeof tw, "-");
+    if (!word(buf, "why", tw, sizeof tw) && !strike_token(tw))
+        goto rewrite;
+    *n = tn;
+    *pcm = tpcm;
+    snprintf(boot, 48, "%s", tb);
+    snprintf(why, 24, "%s", tw);
     return 0;
 rewrite:
     /* The rewrite already wrote a clean zero: never hand the damaged parse back to the caller. run2 had

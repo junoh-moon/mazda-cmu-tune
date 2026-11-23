@@ -888,6 +888,41 @@ static void pcm_arrival(void)
     printf("ok PCM at the AAC-only sink is a PCM session even when the rescue player never started\n");
 }
 
+/* B07: a partly recognisable but malformed strike line must read as ZERO strikes. Each case starts
+ * with a current-boot verdict: if the file were kept, the stored other-boot n=1 would become strike 2
+ * and write stock for good. A valid record is the control. */
+static void malformed_strike(void)
+{
+    char aac[512], shim[512];
+    const char *mode = getenv("WAA_STREAM_MODE");
+    snprintf(aac, sizeof aac, "%s/state", getenv("WAA_AAC_DIR"));
+    snprintf(shim, sizeof shim, "%s/state", getenv("WAA_DIR"));
+    put(shim, "gen=x seq=1 ready=1 xml=derived stream=aac xml_why=ok\n");
+    stream_set_boot("boot-1");
+    static const struct { const char *what; const char *line; int valid; } cases[] = {
+        {"no boot field", "n=2 pcm=0\n", 0},
+        {"a question mark as boot id", "n=1 boot=? pcm=0\n", 0},
+        {"a non-numeric pcm", "n=1 boot=boot-0 pcm=?\n", 0},
+        {"a negative pcm", "n=1 boot=boot-0 pcm=-1\n", 0},
+        {"a second line", "n=1 boot=boot-0 pcm=0\njunk\n", 0},
+        {"a reason on a second line", "n=1 boot=boot-0 pcm=0\nwhy=own-noout\n", 0},
+        {"a valid other-boot record", "n=1 boot=boot-0 pcm=0 why=own-noout\n", 1},
+    };
+    for (unsigned i = 0; i < sizeof cases / sizeof *cases; i++) {
+        unlink(strike_path()); unlink(flag_path());
+        put_strike(cases[i].line);
+        put(mode, "aac\n");
+        put(aac, "aacfix=1 gen=4242 sess=1 advert=aac path=none verdict=-\n");
+        stream_offer_start();
+        put(aac, VERDICT_LINE "\n");
+        stream_verdict_check("wireless");
+        CHECK(!strcmp(mode_text(), cases[i].valid ? "stock\nwhy=aac-dead\n" : "aac\n") &&
+              strstr(strike_text(), cases[i].valid ? "n=2" : "n=1"),
+              "%s: mode=%s strike=%s", cases[i].what, mode_text(), strike_text());
+    }
+    printf("ok a malformed strike line reads as zero; a complete valid record is kept\n");
+}
+
 /* B08: a wired end must never add a derived-no-connect miss, even when the preload's state file is
  * unavailable (then the state reports no path and the old counter rules are active). The wireless
  * control with the same mode and no state must still count its second miss. */
@@ -1422,6 +1457,8 @@ int main(int argc, char **argv)
         wired_streak();
     else if (argc > 1 && !strcmp(argv[1], "misswired"))
         miss_wired();
+    else if (argc > 1 && !strcmp(argv[1], "malformed"))
+        malformed_strike();
     else if (argc > 1 && !strcmp(argv[1], "selftest-race")) {
         /* A child that prints pass and exits a moment later: the old parent read the line, killed the
          * process group and called the resulting signal 9 a timeout. */

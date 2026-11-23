@@ -1412,7 +1412,8 @@ class Storage(unittest.TestCase):
     def test_durable_renames_sync_their_directory(self):
         """C5 (adv17 codex F7): the strike and mode files are replaced by a rename after the file's fsync;
         the rename itself reaches flash only with the directory's fsync, which must follow it (as the
-        strike file's removal already does). G5: its failure is returned, never reported as committed."""
+        strike file's removal already does). H4: once the rename is visible the write is done; a failed directory
+        fsync is handed to sync_parent_after (one row, a backed-off retry), never turned into a failed write."""
         daemon = Path(__file__).resolve().parents[2] / "daemon"
         for file, fn in (("stream.c", "strike_write"), ("storage.c", "mode_write_boot")):
             text = (daemon / file).read_text()
@@ -1420,9 +1421,8 @@ class Storage(unittest.TestCase):
                              r"\([^)]*\)\s*\{(.*?)\n\}", text, re.S)
             self.assertIsNotNone(body, fn)
             body = body.group(1) or body.group(2)
-            # G5: and its result decides the return value (a failed directory fsync is not a commit)
-            self.assertRegex(body[body.index("rename("):], r"return sync_parent_due\(",
-                             f"{fn}: no directory fsync after the rename, or its result ignored")
+            self.assertRegex(body[body.index("rename("):], r"sync_parent_after\([^;]*\);\s*(/\*.*?\*/\s*)?return 0;",
+                             f"{fn}: no directory fsync after the rename, or the visible rename is not the write")
 
     def test_no_row_can_be_cut(self):
         """storage.c cuts a row at 383 bytes on flash (char line[384] with the newline): a cut row mis-parses,

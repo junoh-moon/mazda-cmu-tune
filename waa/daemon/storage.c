@@ -224,7 +224,7 @@ int log_key_row(const char *message)
                                         "arm_pending", "wpp=", "credential_request", "credential_written",
                                         "tcp_accepted", "activation_fallback", "projection_activated",
                                         "stream", "stream-repair", "stream-aac", "stream-aac2", "stream-aac3", "stream_setup", "stream_setup_revoked", "stream_verdict", "stream_verdict_stale", "stream_strike",
-                                        "stream_mode_write_failed", "stream_selftest", "stream_selftest_result", "stream_selftest_repair",
+                                        "stream_mode_write_failed", "stream_dirsync", "stream_selftest", "stream_selftest_result", "stream_selftest_repair",
                                          "vwin", "video_session", "video_gap", "video_first",
                                         "tcp_tune", "exit", "startup", "rfcomm_down", "offers_suspended",
                                         "offers_stopped", "memory_block", "ap", "ap_cmd", "ap_down",
@@ -376,21 +376,50 @@ int sync_parent(const char *path)
     close(fd);
     return rc ? -1 : 0;
 }
-/* G5: a rename that is visible but whose directory fsync failed is not committed. The directory is
-   remembered and synced again by sync_due_retry() (the 1 s poll and the minute sample), without the
-   writer counting anything again. 0, or -1 (sync pending). */
+/* B10: a failed write is retried with a growing backoff, never once a second. The fixture may shorten
+   the first step with WAA_WRITE_BACKOFF_MS (the clock otherwise is the daemon's monotonic ms). */
+long long write_backoff_ms(void)
+{
+    const char *s = setting("WAA_WRITE_BACKOFF_MS", "");
+    long long v = *s ? atoll(s) : 2000;
+    return v > 0 ? v : 0;
+}
+/* H4: a rename that is visible IS the write for every decision of the daemon. Its directory fsync makes
+   it durable; when that fails, one `stream_dirsync failed` row, and sync_due_retry() (the 1 s poll and the
+   minute sample) syncs the directory again with the write backoff until it succeeds (one `stream_dirsync
+   ok` row). Nothing is counted or written again. The strike and mode files share one directory. */
 static char g_sync_due[512];
-int sync_parent_due(const char *path)
+static long long g_sync_at;
+static unsigned g_sync_step;
+static void sync_backoff(void)
+{
+    g_sync_at = wpp_now_ms();
+    if (!g_sync_step)
+        g_sync_step = (unsigned)write_backoff_ms();
+    else if (g_sync_step < 60000)
+        g_sync_step *= 2;
+}
+void sync_parent_after(const char *path, const char *what)
 {
     if (!sync_parent(path))
-        return 0;
+        return;
+    if (!*g_sync_due) {
+        note("stream_dirsync failed what=%s", what);
+        sync_backoff();
+    }
     snprintf(g_sync_due, sizeof g_sync_due, "%s", path);
-    return -1;
 }
 void sync_due_retry(void)
 {
-    if (*g_sync_due && !sync_parent(g_sync_due))
-        g_sync_due[0] = 0;
+    if (!*g_sync_due || wpp_now_ms() - g_sync_at < g_sync_step)
+        return;
+    if (sync_parent(g_sync_due)) {
+        sync_backoff();
+        return;
+    }
+    g_sync_due[0] = 0;
+    g_sync_step = 0;
+    note("stream_dirsync ok");
 }
 /* Replaces a mode file (never creates the directory): "stock" with its why= line, another mode with a
    misses= line when misses is not 0. 0, or -1 with the file unchanged. */
@@ -424,9 +453,8 @@ int mode_write_boot(const char *path, const char *mode, unsigned misses, const c
         unlink(tmp);
         return -1;
     }
-    /* the new file is in place either way; only the directory fsync makes the rename durable (G5: -3
-     * when it failed: visible, not committed) */
-    return sync_parent_due(path) ? -3 : 0;
+    sync_parent_after(path, "mode"); /* H4: the new file is in place: done; durable with its directory */
+    return 0;
 }
 
 int atomic_file(const char *name, const char *data)

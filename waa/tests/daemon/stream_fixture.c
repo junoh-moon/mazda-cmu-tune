@@ -28,10 +28,13 @@ DIR *__wrap_opendir(const char *path)
 static int g_log_syncs;
 int __real_fsync(int fd);
 static int g_dir_fsync_fail; /* G5: a directory fsync fails with EIO */
+static int g_dir_fsyncs;     /* H4: directory fsync attempts */
 int __wrap_fsync(int fd)
 {
     struct stat st;
-    if (g_dir_fsync_fail && !fstat(fd, &st) && S_ISDIR(st.st_mode)) {
+    int dir = !fstat(fd, &st) && S_ISDIR(st.st_mode);
+    g_dir_fsyncs += dir;
+    if (g_dir_fsync_fail && dir) {
         errno = EIO;
         return -1;
     }
@@ -1968,9 +1971,9 @@ static void clear_end_then_verdict(void)
     printf("ok G4: a later session's fault starts from nothing after a healthy session ended\n");
 }
 
-/* G5 (adv17b codex D4, hy4 C5, opus X2): a failed directory fsync after a rename is not a commit. The
- * renamed state is visible; a retry syncs it without counting again. A clear whose unlink succeeded keeps
- * the same-session memory even when only the directory fsync failed. */
+/* H4 (adv17c codex C3/C5/C8, opus N1): a rename that is visible IS the write for every in-memory decision.
+ * A failed directory fsync is one `stream_dirsync failed` row and a retry with the write backoff until it
+ * succeeds (one `stream_dirsync ok` row); nothing is counted or written again. */
 static void dir_sync_fail(void)
 {
     char aac[512], shim[512];
@@ -1978,13 +1981,24 @@ static void dir_sync_fail(void)
     snprintf(aac, sizeof aac, "%s/state", getenv("WAA_AAC_DIR"));
     snprintf(shim, sizeof shim, "%s/state", getenv("WAA_DIR"));
     put(shim, "gen=x seq=1 ready=1 xml=derived stream=aac xml_why=ok\n");
-    /* (a) the mode writer */
+    /* (a) the mode writer: done, one row; a persistent error is not retried every tick (backoff) */
     put(mode, "aac\n");
     g_dir_fsync_fail = 1;
     int rc = mode_write(mode, "stock", 0, "x");
+    int rc2 = mode_write(mode, "stock", 0, "y");
+    CHECK(rc == 0 && rc2 == 0 && !strcmp(mode_text(), "stock\nwhy=y\n") &&
+          has_row_count("stream_dirsync failed what=mode\n", 1), "a visible rename was not done (%d %d)", rc, rc2);
+    int tries = g_dir_fsyncs;
+    for (int i = 0; i < 10; i++)
+        stream_verdict_check("wireless");
+    CHECK(g_dir_fsyncs - tries <= 1, "%d directory fsyncs in ten ticks", g_dir_fsyncs - tries);
     g_dir_fsync_fail = 0;
-    CHECK(rc != 0 && !strcmp(mode_text(), "stock\nwhy=x\n"), "an unsynced rename reported success (%d)", rc);
-    /* (b) strike 2 with the directory fsync failing: commit=fail, no flag; the retry counts no third */
+    usleep(2100000); /* the first step of the write backoff (2 s) */
+    setenv("WAA_WRITE_BACKOFF_MS", "1", 1);
+    stream_verdict_check("wireless");
+    stream_verdict_check("wireless");
+    CHECK(has_row_count("stream_dirsync ok\n", 1), "the directory sync was not retried");
+    /* (b) strike 2 with the directory fsync failing: committed at once (commit=ok, the flag, the lowering) */
     unlink(flag_path());
     put_strike("n=1 boot=boot-0 pcm=0 why=own-noout\n");
     stream_set_boot("boot-1");
@@ -1992,19 +2006,18 @@ static void dir_sync_fail(void)
     put(aac, "aacfix=1 gen=4242 sess=1 advert=aac path=none verdict=-\n");
     stream_offer_start();
     put(aac, VERDICT_LINE "\n");
-    setenv("WAA_WRITE_BACKOFF_MS", "1", 1);
     g_dir_fsync_fail = 1;
     stream_verdict_check("wireless");
     g_dir_fsync_fail = 0;
-    CHECK(has_row("strike=2 at=55555") && has_row("commit=fail") && !has_row("commit=ok") && access(flag_path(), F_OK) &&
-          !strcmp(mode_text(), "aac\n"), "an unsynced strike was reported committed: %s / %s", strike_text(), mode_text());
+    CHECK(has_row_count("commit=ok", 1) && !has_row("commit=fail") && !access(flag_path(), F_OK) &&
+          strstr(strike_text(), "n=2 boot=boot-1") && !strcmp(mode_text(), "stock\nwhy=aac-dead\n") &&
+          has_row_count("stream_dirsync failed what=strike\n", 1),
+          "a visible strike was not committed: %s / %s", strike_text(), mode_text());
     usleep(5000);
     stream_verdict_check("wireless");
-    CHECK(has_row_count("commit=ok", 1) && strstr(strike_text(), "n=2 boot=boot-1") &&
-          !strcmp(mode_text(), "stock\nwhy=aac-dead\n"), "the retry: %s / %s", strike_text(), mode_text());
-    unsetenv("WAA_WRITE_BACKOFF_MS");
+    CHECK(has_row_count("commit=ok", 1) && has_row_count("stream_dirsync ok\n", 2), "the retry: %s", strike_text());
     stream_session_end(1, 1, "wireless");
-    /* (c) a wireless clear: unlink done, directory fsync failed: the session's memory stays */
+    /* (c) a wireless clear: unlink done, directory fsync failed: cleared, and the session's memory stays */
     unlink(flag_path());
     put_strike("n=1 boot=boot-0 pcm=0 why=own-noout\n");
     stream_set_boot("boot-2");
@@ -2015,11 +2028,40 @@ static void dir_sync_fail(void)
     g_dir_fsync_fail = 1;
     stream_session_check("wireless");
     g_dir_fsync_fail = 0;
-    CHECK(has_row("stream_strike clear=failed") && access(strike_path(), F_OK), "the clear: %s", strike_text());
+    CHECK(has_row_count("stream_strike cleared", 1) && !has_row("clear=failed") && access(strike_path(), F_OK),
+          "the clear: %s", strike_text());
     put(aac, VERDICT_LINE "\n");
     stream_verdict_check("wireless");
     CHECK(strstr(strike_text(), "n=2 boot=boot-2"), "the memory of the clear was dropped: %s", strike_text());
-    printf("ok G5: a failed directory fsync is not a commit; the retry counts nothing twice\n");
+    stream_session_end(1, 1, "wireless");
+    /* (d) codex C3: the first PCM vote's rename lands, its directory fsync fails once: one vote, not two */
+    unlink(strike_path()); unlink(flag_path());
+    stream_set_boot("boot-3");
+    put(mode, "aac\n");
+    put(aac, "aacfix=1 gen=4242 sess=2 advert=aac path=none pcm_bytes=0 verdict=-\n");
+    stream_offer_start();
+    put(aac, "aacfix=1 gen=4242 sess=2 advert=aac path=pcm pcm_bytes=2457600 rescued=300 verdict=-\n");
+    g_dir_fsync_fail = 1;
+    stream_session_check("wireless");
+    g_dir_fsync_fail = 0;
+    usleep(5000);
+    stream_session_check("wireless");
+    CHECK(strstr(strike_text(), "pcm=1") && !strcmp(mode_text(), "aac\n") && !has_row("stream_pcm_vote write=failed"),
+          "one PCM vote counted twice in one session: %s / %s", strike_text(), mode_text());
+    stream_session_end(1, 1, "wireless");
+    CHECK(strstr(strike_text(), "pcm=1") && !strcmp(mode_text(), "aac\n"), "the end counted it again: %s", strike_text());
+    /* (e) the END's second PCM vote and its lowering with the directory fsync failing: file and row agree */
+    put_strike("n=0 boot=boot-3 pcm=1 why=-\n");
+    put(mode, "aac\n");
+    stream_offer_start();
+    put(aac, "aacfix=1 gen=4242 sess=3 advert=aac path=pcm pcm_bytes=4915200 rescued=600 verdict=-\n");
+    g_dir_fsync_fail = 1;
+    stream_session_end(1, 1, "wireless");
+    g_dir_fsync_fail = 0;
+    CHECK(strstr(strike_text(), "pcm=2") && !strcmp(mode_text(), "stock\nwhy=phone-pcm\n") &&
+          has_row("next=stock why=phone-pcm"), "the end row and the files disagree: %s / %s", strike_text(), mode_text());
+    unsetenv("WAA_WRITE_BACKOFF_MS");
+    printf("ok H4: a visible rename is the write; a failed directory fsync is one row and a backed-off retry\n");
 }
 
 /* G6 (adv17b codex D5): the END path's phone-pcm lowering follows the committed vote, as at the minute:
@@ -2546,6 +2588,35 @@ static void setup_revoke(void)
     printf("ok G1: a no-media-setup lowering is revoked by media arrival in the same boot\n");
 }
 
+/* H4 (adv17c codex C5, opus N1): a no-media-setup mode rename whose directory fsync fails is the lowering:
+ * its stream_lowered row, g_lowered and the revocation all follow, and a later AAC arrival revokes it. */
+static void dir_sync_setup(void)
+{
+    setenv("WAA_SETUP_HOLD_MS", "0", 1);
+    setenv("WAA_WRITE_BACKOFF_MS", "1", 1);
+    stream_set_boot("boot-1");
+    setup_session("");
+    oem_append(SETUP_LINE("00:01:08.233", "GUIDANCE"));
+    tick();
+    g_dir_fsync_fail = 1;
+    stream_minute_row("wireless");
+    g_dir_fsync_fail = 0;
+    CHECK(lowered() && has_row_count("stream_lowered why=no-media-setup session=wireless", 1) &&
+          has_row_count("stream_dirsync failed what=mode\n", 1), "the visible lowering was not done: %s", mode_text());
+    usleep(5000);
+    tick();
+    stream_minute_row("wireless");
+    CHECK(lowered() && has_row_count("stream_lowered why=no-media-setup", 1) && has_row_count("stream_dirsync ok\n", 1),
+          "the directory retry: %s", mode_text());
+    put(aac_state(), "aacfix=1 gen=4242 sess=1 advert=aac path=own own_rx=3 own_units=0 verdict=-\n");
+    tick();
+    CHECK(!strcmp(mode_text(), "aac\n") && has_row_count("stream_setup_revoked session=wireless", 1),
+          "the lowering was not revocable: %s", mode_text());
+    unsetenv("WAA_WRITE_BACKOFF_MS");
+    unsetenv("WAA_SETUP_HOLD_MS");
+    printf("ok H4: a no-media-setup lowering with a failed directory fsync is lowered and revocable\n");
+}
+
 /* C5 (adv17 codex F7): (a) a healthy clear whose unlink fails is not announced as a clear; (b) after
  * this boot's strike the 1 s poll does not re-read the durable strike file every second to see whether
  * a lowering is pending: once it found none, only a new strike write makes it look again. */
@@ -2982,6 +3053,8 @@ int main(int argc, char **argv)
         clear_end_then_verdict();
     else if (argc > 1 && !strcmp(argv[1], "dirsync"))
         dir_sync_fail();
+    else if (argc > 1 && !strcmp(argv[1], "dirsyncsetup"))
+        dir_sync_setup();
     else if (argc > 1 && !strcmp(argv[1], "endpcm"))
         end_pcm_commit();
     else if (argc > 1 && !strcmp(argv[1], "lowersync"))

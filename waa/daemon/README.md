@@ -265,7 +265,7 @@ process cannot undo a fresh INSTALL. The poll (once a second) and the session en
 - `n=1` keeps mode `aac`: this boot's later sessions still get PCM-only from the preload, but a reboot
   gets another chance. Only `n=2` **on a different boot** writes `stock why=aac-dead`.
 - A healthy AAC session clears the strikes at the MINUTE sample as well as at the session end (file
-  removed with a directory fsync, one `stream_strike cleared` row only once both succeeded, never one per minute). A drive
+  removed, one `stream_strike cleared` row once the unlink succeeded, never one per minute). A drive
   normally ends with the unit losing power, so no session end ever runs; without the minute clear any
   two verdicts on two boots would keep the feature off for good. The cleared count is kept in memory for
   the rest of THAT session (its producer gen/sess): a verdict later in the same session counts from it (a
@@ -447,11 +447,13 @@ Other events:
   phone (its music stays silent until TURN OFF). Cost: one small read a second while following (the stock
   log grows about 12 KB/s in a session), no new timer.
 - `stream_strike cleared|clear=failed|unreadable reset=0` — the strike file was cleared by health (`clear=failed`: its
-  unlink, directory fsync or wired rewrite failed; tried again at the next sample) or rewritten after damage.
-  A strike or mode replacement (or the clear's unlink) whose rename is visible but whose directory fsync failed
-  is NOT reported as committed (`commit=fail`, `clear=failed`, `stream_mode_write_failed`); the directory is
-  synced again at the 1 s poll and the minute sample, and a retried strike rewrites the same record without
-  counting again. A clear whose unlink succeeded keeps the same-session memory of the cleared strike even then.
+  unlink or wired rewrite failed; tried again at the next sample) or rewritten after damage.
+- `stream_dirsync failed what=<strike|mode>` / `stream_dirsync ok` — the directory-sync rule: a strike or mode
+  replacement (or the clear's unlink) is done the moment its rename (unlink) is visible, for every decision
+  of the daemon (counts, latches, lowering, revocation, rows). Its directory fsync only makes it durable:
+  when that fails, one `failed` row; the directory is synced again at the 1 s poll and the minute sample
+  with the write backoff (2 s doubling to 60 s), and one `ok` row when it succeeds. Nothing is counted or
+  written again. A re-run child's failed directory sync dies with the child (its row stays).
 - `stream_mode_write_failed why=<reason>` — at most one attempted mode write and one row a second;
   the mode file's temporary name is unique to the writing process, so the coordinator and the re-run
   child cannot unlink each other's staging file.

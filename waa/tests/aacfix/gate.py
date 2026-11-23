@@ -335,6 +335,80 @@ def selftest(args, work, report, need):
                  f"{wall:.1f} s under qemu, left in the directory: {left}")
 
 
+def installer_selftest(args, work, report, need):
+    """The payload script through the real installer path (aa-dr/packaging/common.sh waa_selftest_run)
+    on the stock rootfs and its BusyBox ash: a shipped clip passes, a corrupt clip fails, and when the
+    installer's hard bound cuts the script the marker says timeout and NO decoder child survives."""
+    t = work / "installer-selftest"
+    (t / "payload/waa").mkdir(parents=True)
+    (t / "guestroot/data_persist/mx5-aa-dr").mkdir(parents=True)
+    (t / "guestroot/.mx5dr-fixture").write_text("fixture\n")
+    (t / "payload/common.sh").write_bytes((HERE.parents[2] / "aa-dr/packaging/common.sh").read_bytes())
+    for name in ("aac-selftest.sh", "aac-selftest.aac"):
+        (t / "payload/waa" / name).write_bytes((AACFIX / name).read_bytes())
+    (t / "payload/waa/waa-daemon").write_text("fixture daemon for the marker build id\n")
+    (t / "payload/mx5dr-sha256").write_bytes((with_sha_helper(args, work) / "mx5dr-sha256").read_bytes())
+    (t / "payload/waa/aacfix-installer-hang.sh").write_text("#!/bin/sh\nsleep 61 &\nwait\n")
+    (t / "payload/waa/aacfix-installer-hang.sh").chmod(0o755)
+    wrapper = t / "wrapper.sh"
+    wrapper.write_text(
+        'export PATH=/usr/bin:/bin:/usr/sbin:/sbin\n'
+        'export MX5DR_FIXTURE_ROOT=/tmp/guestroot\n'
+        'HERE=/tmp/payload\n'
+        '. "$HERE/common.sh"\n'
+        'set +e\n'
+        'waa_selftest_run\n'
+        'echo "selftest_rc=$?"\n'
+        'echo "marker=$(cat /tmp/guestroot/data_persist/mx5-aa-dr/waa/aac-selftest 2>/dev/null)"\n'
+        'echo "default=$WAA_STREAM_DEFAULT why=$WAA_STREAM_WHY"\n')
+    def run(label, clip=None, limit=None, hang=False):
+        marker = t / "guestroot/data_persist/mx5-aa-dr/waa/aac-selftest"
+        marker.unlink(missing_ok=True)
+        if clip == "bad":
+            (t / "payload/waa/aac-selftest.aac").write_bytes(bytes((i * 37 + 11) % 251 for i in range(50000)))
+        else:
+            (t / "payload/waa/aac-selftest.aac").write_bytes((AACFIX / "aac-selftest.aac").read_bytes())
+        env = {"PATH": "/usr/bin:/bin"}
+        if hang:
+            env.update(GST_LAUNCH="/tmp/payload/waa/aacfix-installer-hang.sh")
+        if limit:
+            env.update(MX5DR_FIXTURE_SELFTEST_LIMIT=str(limit))
+        log = report / (label + "_installer.log")
+        # A file, not a pipe: a surviving decoder child must not keep the caller waiting for EOF.
+        with log.open("w") as out:
+            subprocess.run([args.proot, "-r", str(args.stock), "-w", "/tmp", "-b", f"{t}:/tmp",
+                            "-b", "/dev", "-b", "/proc", "-q", args.qemu, "/bin/sh", "/tmp/wrapper.sh"],
+                           env=env, stdout=out, stderr=subprocess.STDOUT, timeout=120, start_new_session=True)
+        text = log.read_text()
+        # the decoder child is a bare "sleep 61" under qemu, not the stub's path: look for it too
+        survivors = subprocess.run(["pgrep", "-af", "sleep 61"], capture_output=True,
+                                   text=True).stdout.strip()
+        return text, survivors
+
+    text, survivors = run("T5_installer_pass")
+    need("pass ms=" in text and "bytes=581632" in text and "selftest_rc=0" in text and
+         "default=aac" in text and not survivors,
+         f"T5 the shipped clip through the installer on the stock BusyBox: {text.strip()} {survivors}")
+    text, survivors = run("T6_installer_fail", clip="bad")
+    need("fail why=error ms=" in text and "default=stock why=selftest-error" in text and not survivors,
+         f"T6 a corrupt clip through the installer: {text.strip()} {survivors}")
+    text, survivors = run("T7_installer_hardbound", limit=1, hang=True)
+    need("fail why=timeout ms=1000" in text and "default=stock why=selftest-timeout" in text and not survivors,
+         f"T7 the hard bound cuts the script: marker timeout, no decoder child left: {text.strip()} "
+         f"survivors={survivors}")
+
+
+def with_sha_helper(args, work):
+    """The static ARM hash helper the installer uses when the stock BusyBox has no sha256sum applet."""
+    out = work / "installer-sha"
+    out.mkdir(exist_ok=True)
+    sysroot = str(Path(args.cross).parent.parent / (Path(args.cross).name.rstrip("-") + "/sysroot"))
+    subprocess.run(["make", "-s", "-C", str(HERE.parents[2] / "aa-dr"), "BUILD=" + str(out),
+                    "ARM_PREFIX=" + args.cross, "ARM_SYSROOT=" + sysroot, str(out / "mx5dr-sha256")],
+                   check=True, stdout=subprocess.DEVNULL)
+    return out
+
+
 def host_slots(work, report):
     """host_slots.c: the adapter built for the host in front of standin.c (a fixed player address)."""
     host = work / "host"
@@ -634,6 +708,7 @@ def main():
         need(daemon_part <= 1023 and not missing,
              f"SW the state line at its widest: {longest} bytes; every key the daemon reads within the first "
              f"{daemon_part} bytes (its buffer: 1024 with the NUL); missing {missing}")
+        installer_selftest(args, work, report, need)
         ok, text = host_patch(work, report)
         need(ok, "PH the patch sequence of chswap.c and vwin.c on the host (mprotect failing on request):\n"
              + text.strip())

@@ -528,9 +528,12 @@ class Trial(unittest.TestCase):
         self.env["WAA_STREAM_MODE"] = str(d / "stream-mode")
         self.env["WAA_SELFTEST"] = str(d / "aac-selftest")
         self.env["WAA_AAC_DIR"] = str(a)
+        # SPEC2's freshness: the state's gen must be the live producer pid; the fixture injects both
+        self.env["WAA_AAP_PID"] = "4242"
+        self.env["WAA_AAC_STRIKE"] = str(d / "aac-strike")
         return d / "stream-mode", a / "state"
 
-    def selftest_payload(self, outcome="pass", boot_ms="60000", marker=None):
+    def selftest_payload(self, outcome="pass", boot_ms="60000", marker=None, mode_text="aac\n"):
         """A stand-in for the other track's payload script and clip, and a stand-in for the installer's marker."""
         d = self.root / "payload"
         d.mkdir(exist_ok=True)
@@ -544,11 +547,12 @@ class Trial(unittest.TestCase):
             (d / "aac-selftest").write_text(marker)
             (d / "aac-selftest").chmod(0o600)
         mode = d / "stream-mode"
-        mode.write_text("aac\n")
+        mode.write_text(mode_text)
         mode.chmod(0o600)
         self.env.update(WAA_PAYLOAD_DIR=str(d), WAA_SELFTEST=str(d / "aac-selftest"),
                         WAA_STREAM_MODE=str(mode), WAA_SELFTEST_BOOT_MS=boot_ms,
-                        MX5DR_FIXTURE_SELFTEST=outcome)
+                        WAA_AAC_DIR=str(d / "aac"), MX5DR_FIXTURE_SELFTEST=outcome)
+        (d / "aac").mkdir(exist_ok=True)
         return d / "aac-selftest", mode
 
     def test_aac_selftest_rerun_at_daemon_start(self):
@@ -582,9 +586,25 @@ class Trial(unittest.TestCase):
         self.assertEqual(marker.read_text(), "pass ms=1 bytes=1 build=stale\n", "the child ran before 30 s")
         self.assertEqual(mode.read_text(), "aac\n")
 
+    def test_aac_selftest_timeout_repair_reruns_once_per_boot(self):
+        """SPEC2 Additions: mode stock why=selftest-timeout with this build's timeout marker gets one
+        re-run at the next start; a pass writes aac for the NEXT start (this start stays stock)."""
+        build = hashlib.sha256(Path(DAEMON[-1]).read_bytes()).hexdigest()[:12]
+        marker, mode = self.selftest_payload(
+            outcome="pass", boot_ms="0", marker=f"fail why=timeout ms=17000 build={build}\n",
+            mode_text="stock\nwhy=selftest-timeout\n")
+        self.start()
+        wait_for(lambda: marker.read_text().startswith("pass ms="), 5)
+        wait_for(lambda: mode.read_text() == "aac\n", 5)
+        self.logged("stream_selftest_result pass why=- next=aac")
+        self.logged("stream_selftest_repair mode=aac next=start")
+        self.assertTrue((Path(self.env["WAA_AAC_DIR"]) / "selftest-retry").exists(),
+                        "the once-per-boot repair flag was not written")
+        print("aac selftest: timeout repair re-run passed, mode aac for next start", flush=True)
+
     def test_aac_verdict_written_within_two_seconds(self):
-        """The 1 s poll acts on the adapter's verdict in the running session: mode file first, then its row,
-        no ByeBye and no end of the session (SPEC.md "The design" 5)."""
+        """The 1 s poll records a strike for the live producer's verdict within 2 s, WITHOUT ending the
+        session. The first strike keeps aac; a second strike on another boot writes stock (SPEC2)."""
         mode, state = self.aac_state()
         self.start()
         master, link = self.connect()
@@ -592,11 +612,20 @@ class Trial(unittest.TestCase):
         tcp = self.happy(link)
         self.logged("shim=active")
         mark = len(self.log())
-        state.write_text("advert=aac path=none own_pcm=0 verdict=aac-dead verdict_ms=4321\n")
-        wait_for(lambda: mode.read_text() == "stock\nwhy=aac-dead\n", 2)
-        self.assertRegex(self.log()[mark:], r"stream_verdict why=aac-dead at=4321 session=wireless")
+        state.write_text("gen=4242 sess=1 advert=aac path=none own_pcm=0 verdict=aac-dead "
+                         "verdict_why=stock-noout win_units=235 win_out=0 verdict_ms=4321\n")
+        wait_for(lambda: "stream_verdict why=stock-noout strike=1 at=4321" in self.log()[mark:], 3)
+        self.assertEqual(mode.read_text(), "aac\n")
         self.assertNotIn("shim_ended", self.log()[mark:], "the verdict ended the session")
-        print("aac verdict: mode stock within 2 s, session still up", flush=True)
+        # another boot, same producer: the second strike lowers the mode
+        strike = Path(self.env["WAA_AAC_STRIKE"])
+        strike.write_text("n=1 boot=boot-0 pcm=0\n")
+        (Path(self.env["WAA_AAC_DIR"]) / "strike-recorded").unlink(missing_ok=True)
+        state.write_text("gen=4242 sess=2 advert=aac path=none own_pcm=0 verdict=aac-dead "
+                         "verdict_why=stock-noout win_units=235 win_out=0 verdict_ms=4321\n")
+        wait_for(lambda: mode.read_text() == "stock\nwhy=aac-dead\n", 3)
+        self.assertRegex(self.log()[mark:], r"stream_verdict why=stock-noout strike=2 at=4321 session=wireless")
+        print("aac verdict: strike 1 in 2 s keeps aac; strike 2 lowers, session still up", flush=True)
         tcp.close()
 
     def test_aac_wired_session_is_judged(self):
@@ -608,14 +637,16 @@ class Trial(unittest.TestCase):
         self.shim.save()
         self.logged("transport=wired sample=active")
         time.sleep(0.2)  # let the daemon settle on this wired generation before the state changes
-        state.write_text("advert=aac path=pcm rescued=300 verdict=- verdict_ms=0\n")
+        state.write_text("gen=4242 sess=1 advert=aac path=pcm rescued=300 resc_ok=300 verdict=- verdict_ms=0\n")
         self.shim.busy = 0
         self.shim.save()
         self.logged("transport=wired sample=end")
-        wait_for(lambda: mode.read_text() == "stock\nwhy=phone-pcm\n")
-        self.assertIn("stream-aac advert=aac path=pcm own_units=0 own_pcm=0 own_first_ms=-1 rescued=300 switch=0 "
-                      "session=wired", self.log())
-        print("aac wired: rescued PCM judged, session=wired row", flush=True)
+        time.sleep(1.2)
+        self.assertEqual(mode.read_text(), "aac\n", "a wired PCM session counted as phone-pcm")
+        self.assertIn("stream-aac gen=4242 sess=1 advert=aac path=pcm own_units=0 own_pcm=0 own_first_ms=-1 "
+                      "own_err=0 own_wait=0 rescued=300 resc_ok=300 resc_wait=0 switch=0 switch_why=- verdict=- "
+                      "verdict_why=- offer_why=- session=wired", self.log())
+        print("aac wired: rescued PCM judged as wired, mode stays aac, session=wired row", flush=True)
 
     def test_aac_poll_reads_one_file_a_second_and_only_in_an_aac_session(self):
         """Measured with strace: the poll adds one openat of the adapter's state per second while an aac

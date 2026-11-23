@@ -27,6 +27,7 @@ import chain
 import gateprofile  # adv1 A9: stock or car profile (WAA_PROFILE), phone model
 import fake_phone as wpp
 import peer
+import stream  # receiver gate's discovery parser: the media sinks the fake phone received
 from fixture_pki import create_pki
 from phone import Phone
 from radio_fixture import radio_fixture
@@ -178,6 +179,12 @@ class Trial(chain.Run):
             derive(fx, "aac", d / "aap-ucp.aac.xml")
             (d / "stream-mode").write_text("aac\n")
             (d / "stream-mode").chmod(0o600)
+        if getattr(self, "real_preload", False):
+            # the ACTUAL adapter from the ARM build, first in aap_service's LD_PRELOAD as INSTALL writes it
+            p = self.rig.dp / "mx5-aa-dr/waa"
+            p.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(args.aacfix, p / "libwaa-aacfix.so")
+            self.service_preload_extra = "/data_persist/mx5-aa-dr/waa/libwaa-aacfix.so"
         if pin_failed:
             altered = self.rig.root / "libaap_interface.so"
             altered.write_bytes((args.stock / "usr/lib/libaap_interface.so").read_bytes() + b"\0")
@@ -336,7 +343,7 @@ class Actor(wpp.AppPhone):
             os.kill(r.daemon.pid, signal.SIGSTOP)
         tls, incoming, outgoing, auth = peer.authenticate(sock, peer.client_hello(sock), r.rig.tmp)
         require(auth == b"\x08\x00", "AuthComplete failed")
-        peer.discovery(sock, tls, incoming, outgoing)
+        self.discovery = peer.discovery(sock, tls, incoming, outgoing)
         r.wait_state(lambda s: s["state"] == "active", "receiver active")
         phone = Phone(sock, tls, incoming, outgoing)
         if paused:  # the BLM's sink setup and StartBtConnection happen before the daemon sees CONNECTED
@@ -689,13 +696,40 @@ def activation(r, phone, mark, dm, connected, attempt_ms):
 def exercise(r, args, product, scenario):
     cold = scenario == "E3"
     r.variant = scenario
-    r.stream = scenario.startswith("E2-aac")  # aac-only advert; the state file stands in for the preload
-    if r.stream:
+    r.selftest_fail = scenario == "E2-aac-fail"
+    r.stream = scenario.startswith("E2-aac") and not r.selftest_fail  # aac-only advert with the REAL preload
+    if r.stream or r.selftest_fail:
+        require(args.aacfix.is_file(), "MX5DR_ARM_BUILD/waa/libwaa-aacfix.so is missing")
+        r.real_preload = True
         scenario = "E2"
     r.setup(args, product, cold or r.fault == "early-offer")
+    if r.stream or r.selftest_fail:
+        # A later daemon rule reads the live aap_service pid; this harness runs it under qemu, so the
+        # fixture state publishes pid=30 and the same value is injected after setup creates r.env.
+        r.env["WAA_AAP_PID"] = "30"
+        # the strike file lives in the installer directory on the car; the stock rootfs is read-only
+        # here, so point the daemon at the writable dynamic-persist fixture directory instead.
+        d = r.rig.dp / "mx5-aa-dr/waa"
+        d.mkdir(parents=True, exist_ok=True)
+        r.env["WAA_AAC_STRIKE"] = str(d / "aac-strike")
+    if r.selftest_fail:
+        # the installer's self-test failed on this unit: marker of this build, mode stock, live adverts
+        d = r.rig.dp / "mx5-aa-dr/waa"
+        d.mkdir(parents=True, exist_ok=True)
+        build = hashlib.sha256((product / "arm/waa-daemon").read_bytes()).hexdigest()[:12]
+        (d / "aac-selftest").write_text(f"fail why=error ms=860 build={build}\n")
+        (d / "aac-selftest").chmod(0o600)
+        (d / "stream-mode").write_text("stock\nwhy=selftest-error\n")
+        (d / "stream-mode").chmod(0o600)
+        a = r.rig.tmp / "waa-aac"
+        a.mkdir(exist_ok=True, mode=0o700)
+        a.chmod(0o700)
+        r.env["WAA_STREAM_MODE"] = str(d / "stream-mode")
+        r.env["WAA_SELFTEST"] = str(d / "aac-selftest")
     if r.stream:
-        # Until the preload track is merged the adapter's state is driven by hand. The mode file and a
-        # marker of this build keep the daemon's start-time self-test re-run off.
+        # The marker of this build keeps the daemon's start-time self-test re-run off. The preload
+        # publishes its own offer state; only the post-discovery state lines below stand in for media
+        # (this harness has no real player, so the audio path itself is proved by waa/tests/receiver).
         d = r.rig.dp / "mx5-aa-dr/waa"
         d.mkdir(parents=True, exist_ok=True)
         mode = d / "stream-mode"
@@ -703,8 +737,8 @@ def exercise(r, args, product, scenario):
         (d / "aac-selftest").write_text(f"pass ms=1 bytes=1 build={build}\n")
         (d / "aac-selftest").chmod(0o600)
         a = r.rig.tmp / "waa-aac"
-        a.mkdir(exist_ok=True)
-        (a / "state").write_text("advert=aac path=none verdict=- verdict_ms=0\n")
+        a.mkdir(exist_ok=True, mode=0o700)
+        a.chmod(0o700)  # state.c refuses a directory that is not private to this uid
         r.env["WAA_STREAM_MODE"] = str(mode)
         r.env["WAA_SELFTEST"] = str(d / "aac-selftest")
         r.env["WAA_AAC_DIR"] = str(a)
@@ -731,14 +765,21 @@ def exercise(r, args, product, scenario):
         r.peer("usb-aa-attach")
         r.wait_state(lambda s: s.get("wired_busy") == "1", "wired session up", 10)
         r.logged("transport=wired sample=active")
-        (a / "state").write_text("advert=aac path=pcm rescued=300 verdict=- verdict_ms=0\n")
+        (a / "state").write_text(
+            "aacfix=1 gen=30 sess=1 offer=aac offer_why=- advert=aac path=pcm own_units=0 own_pcm=0 "
+            "own_first_ms=-1 own_err=0 own_wait=0 rescued=71 resc_ok=71 resc_wait=0 own_drop=0 own_cpu_ms=0 "
+            "first_write_ms=-1 switch=0 switch_why=- verdict=- verdict_ms=0\n")
         r.peer("usb-aa-detach")
         r.wait_state(lambda s: s.get("wired_busy") == "0", "wired session ended", 10)
         mode = r.rig.dp / "mx5-aa-dr/waa/stream-mode"
-        wait_for(lambda: mode.read_text() == "stock\nwhy=phone-pcm\n", 5)
-        require("stream-aac advert=aac path=pcm own_units=0 own_pcm=0 own_first_ms=-1 rescued=300 switch=0 "
-                "session=wired" in r.logs_only(), "no wired stream-aac row:\n" + r.logs_only()[-1500:])
-        print("STREAM E2-aac-wired: rescued PCM judged, mode stock, session=wired row", flush=True)
+        time.sleep(1.5)
+        # SPEC2: one wired session is neither a wireless connection miss nor a phone-pcm vote.
+        require(mode.read_text() == "aac\n", "a wired session lowered the mode: " + mode.read_text())
+        require("stream-aac gen=30 sess=1 advert=aac path=pcm own_units=0 own_pcm=0 own_first_ms=-1 "
+                "own_err=0 own_wait=0 rescued=71 resc_ok=71 resc_wait=0 switch=0 switch_why=- verdict=- "
+                "verdict_why=- offer_why=- session=wired" in r.logs_only(),
+                "no wired stream-aac row:\n" + r.logs_only()[-1500:])
+        print("STREAM E2-aac-wired: rescued PCM on a wired session judged, mode aac, session=wired row", flush=True)
         return
     actor = Actor(r)
     if cold:
@@ -773,25 +814,75 @@ def exercise(r, args, product, scenario):
         drop = actor.session()
     if scenario == "E2":
         mode = r.rig.dp / "mx5-aa-dr/waa/stream-mode"
+        if r.variant == "E2-aac-fail":
+            _, sinks = stream.services(actor.discovery)
+            media = [(ch, c) for ch, c, s, a, _ in sinks if s == "MEDIA"]
+            require(media == [(4, "PCM")], f"a failed self-test must advertise PCM only: {media}")
+            build = hashlib.sha256((product / "arm/waa-daemon").read_bytes()).hexdigest()[:12]
+            require(f"stream_selftest fail why=error ms=860 build={build}" in r.logs_only(),
+                    "no selftest-fail start row:\n" + r.logs_only()[-1500:])
+            # INSTALL does not derive an AAC file when the marker failed: the receiver parses the live
+            # file and the preload is never asked for a derived one (offer_why stays "-"). The
+            # derived-file refusal (offer_why=selftest) is covered by the stream fixture and the
+            # receiver gate's no-selftest case.
+            state_file = r.rig.tmp / "waa-aac/state"
+            st = state_file.read_text() if state_file.exists() else "(no state)"
+            require(mode.read_text() == "stock\nwhy=selftest-error\n", "the self-test decision was lifted")
+            print(f"STREAM E2-aac-fail: PCM advert, preload {st.strip()}", flush=True)
+        if r.variant in ("E2-aac", "E2-aac-switch"):
+            # The fake phone received the preload's real AAC-only discovery (ONE media sink, AAC-LC).
+            _, sinks = stream.services(actor.discovery)
+            media = [(ch, c) for ch, c, s, a, _ in sinks if s == "MEDIA"]
+            require(media == [(4, "AAC_LC")], f"the real preload did not advertise one AAC-LC sink: {media}")
+            sw = (r.rig.tmp / "waa-aac/chswap").read_text().split()
+            require(sw[:1] == ["aac-only"], f"the real preload did not patch the codec list: {sw}")
+            print(f"DISCOVERY E2-aac: one media sink {media}, chswap {' '.join(sw[:2])}", flush=True)
         if r.variant == "E2-aac-verdict":
             # The adapter publishes a verdict mid-session; the daemon writes stock within 2 s WITHOUT
             # ending the session (SPEC.md "The design" 5).
-            (r.rig.tmp / "waa-aac/state").write_text("advert=aac path=none verdict=aac-dead verdict_ms=12345\n")
-            wait_for(lambda: mode.read_text() == "stock\nwhy=aac-dead\n", 2)
-            require(re.search(r"stream_verdict why=aac-dead at=12345 session=wireless", r.logs_only()[actor.dm:]),
+            # the preload's real verdict line (REPORT-3-preload.md): advert already pcm, stock path, switch=1
+            (r.rig.tmp / "waa-aac/state").write_text(
+                "aacfix=1 gen=30 sess=1 offer=aac offer_why=- advert=pcm path=stock own_units=235 own_pcm=0 "
+                "own_first_ms=-1 own_err=1 own_wait=0 rescued=0 resc_ok=0 resc_wait=0 own_drop=0 own_cpu_ms=0 "
+                "first_write_ms=-1 switch=1 switch_why=stock-noout verdict=aac-dead verdict_why=stock-noout "
+                "win_units=235 win_out=0 xrun=0 own_q_max=0 own_sched=- own_aff=- verdict_ms=12345\n")
+            wait_for(lambda: "stream_verdict why=stock-noout strike=1 at=12345" in r.logs_only()[actor.dm:], 2)
+            require(mode.read_text() == "aac\n", "the first strike lowered the mode: " + mode.read_text())
+            require(re.search(r"stream_verdict why=stock-noout strike=1 at=12345 session=wireless", r.logs_only()[actor.dm:]),
                     "no stream_verdict row:\n" + r.logs_only()[actor.dm:][-1500:])
             require("shim_ended" not in r.logs_only()[actor.dm:], "the verdict ended the session")
-            print("STREAM E2-aac-verdict: mode stock within 2 s, session still up", flush=True)
+            print("STREAM E2-aac-verdict: first strike recorded within 2 s, mode aac, session still up", flush=True)
         drop()
+        if r.variant in ("E2-aac", "E2-aac-switch"):
+            # The preload's REAL state lines (support/REPORT-3-preload.md). Publish after the phone's
+            # drop so its deinit cannot overwrite them before the daemon's session-end read. This
+            # harness has no real player; the receiver gate proves the audio itself.
+            line = ("aacfix=1 gen=30 sess=1 offer=aac offer_why=- advert=aac path=own own_units=142 own_pcm=573440 "
+                    "own_first_ms=122 own_err=0 own_wait=0 rescued=140 resc_ok=140 resc_wait=0 own_drop=0 "
+                    "own_cpu_ms=1234 first_write_ms=150 switch=0 switch_why=- verdict=- verdict_why=- win_units=0 "
+                    "win_out=0 xrun=0 own_q_max=2 own_sched=1/0 own_aff=2 verdict_ms=0\n"
+                    if r.variant == "E2-aac" else
+                    "aacfix=1 gen=30 sess=1 offer=aac offer_why=- advert=aac path=stock own_units=4 own_pcm=0 "
+                    "own_first_ms=-1 own_err=1 own_wait=0 rescued=0 resc_ok=0 resc_wait=0 own_drop=0 own_cpu_ms=0 "
+                    "first_write_ms=-1 switch=1 switch_why=- verdict=- verdict_why=- win_units=0 win_out=0 xrun=0 "
+                    "own_q_max=0 own_sched=- own_aff=- verdict_ms=0 "
+                    "starts=1 wrapped=4 start_ms=1000 playing_ms=1600 playing=1\n")
+            (r.rig.tmp / "waa-aac/state").write_text(line)
         r.logged(r"shim_ended reason=disconnected", actor.dm)
         r.logged("transport=wireless sample=end", actor.dm)
         r.wait_state(lambda s: s["ready"] == "1", "cleanup confirmed")
         actor.quiet(0.5)
         actor.close()
         if r.variant == "E2-aac-verdict":
-            require(mode.read_text() == "stock\nwhy=aac-dead\n", "the session's end lifted the verdict")
-            require("stream-aac advert=aac path=none own_units=0 own_pcm=0 own_first_ms=-1 rescued=0 switch=0 "
-                    "session=wireless" in r.logs_only(), "no wireless stream-aac row:\n" + r.logs_only()[-1500:])
+            require(mode.read_text() == "aac\n", "the session's end changed the first-strike mode")
+            verdict_rows = [line for line in r.logs_only().splitlines() if "stream_verdict" in line]
+            require("stream_verdict why=stock-noout strike=1 at=12345 session=wireless win_units=235 win_out=0" in r.logs_only(),
+                    "no wireless verdict row (found {}):\n{}".format(
+                        verdict_rows, "\n".join(verdict_rows) + r.logs_only()[-800:]))
+            require("stream-aac gen=30 sess=1 advert=pcm path=stock own_units=235 own_pcm=0 own_first_ms=-1 "
+                    "own_err=1 own_wait=0 rescued=0 resc_ok=0 resc_wait=0 switch=1 switch_why=stock-noout "
+                    "verdict=aac-dead verdict_why=stock-noout offer_why=- session=wireless" in r.logs_only(),
+                    "no wireless verdict stream-aac row:\n" + r.logs_only()[-1500:])
             return
         second = Actor(r)
         second.session()
@@ -800,14 +891,27 @@ def exercise(r, args, product, scenario):
             st = r.state()
             require((st.get("xml"), st.get("stream"), st.get("xml_why")) == ("derived", "aac", "ok"),
                     f"stream mode not applied: {st}")
-            row = r.logged(r"^\d+ stream mode=aac xml=derived media=none aac_frames=0 aac_err=0 aac_starts=0 "
-                           r"playing=0 next=aac why=- misses=0 aac_bytes=0 pcm_bytes=0 audio_ms=0 gap200=0 "
-                           r"gap1000=0 gap_max=0 gap_at=- push_wait=0 wait_run=0$", actor.dm)
-            # the single AAC advert: all seven new keys are on their own row (the stream row is near 384 bytes)
-            require("stream-aac advert=aac path=none own_units=0 own_pcm=0 own_first_ms=-1 rescued=0 switch=0 "
-                    "session=wireless" in r.logs_only(), "no single-AAC-advert row:\n" + r.logs_only()[-1500:])
+            if r.variant == "E2-aac":
+                row = r.logged(r"^\d+ stream mode=aac xml=derived media=aac aac_frames=142 aac_err=0 aac_starts=0 "
+                               r"playing=0 next=aac why=- misses=0 aac_bytes=0 pcm_bytes=0 audio_ms=0 gap200=0 "
+                               r"gap1000=0 gap_max=0 gap_at=- push_wait=0 wait_run=0$", actor.dm)
+                require("stream-aac gen=30 sess=1 advert=aac path=own own_units=142 own_pcm=573440 "
+                        "own_first_ms=122 own_err=0 own_wait=0 rescued=140 resc_ok=140 resc_wait=0 switch=0 "
+                        "switch_why=- verdict=- verdict_why=- offer_why=- session=wireless" in r.logs_only(),
+                        "no real own-path stream-aac row:\n" + r.logs_only()[-1500:])
+                require("stream-aac2 gen=30 sess=1 verdict_ms=0 own_drop=0 own_cpu_ms=1234 first_write_ms=150 win_units=0 "
+                        "win_out=0 xrun=0 own_q_max=2 own_sched=1/0 own_aff=2 idle_err=0 session=wireless" in r.logs_only(),
+                        "no real own-path measurement row:\n" + r.logs_only()[-1500:])
+            else:  # E2-aac-switch
+                row = r.logged(r"^\d+ stream mode=aac xml=derived media=aac aac_frames=4 aac_err=0 aac_starts=1 "
+                               r"playing=1 next=aac why=- misses=0 aac_bytes=0 pcm_bytes=0 audio_ms=0 gap200=0 "
+                               r"gap1000=0 gap_max=0 gap_at=- push_wait=0 wait_run=0$", actor.dm)
+                require("stream-aac gen=30 sess=1 advert=aac path=stock own_units=4 own_pcm=0 own_first_ms=-1 "
+                        "own_err=1 own_wait=0 rescued=0 resc_ok=0 resc_wait=0 switch=1 switch_why=- verdict=- "
+                        "verdict_why=- offer_why=- session=wireless" in r.logs_only(),
+                        "no real switch stream-aac row:\n" + r.logs_only()[-1500:])
             require(mode.read_text() == "aac\n", "stream-mode changed")
-            print(f"STREAM E2-aac: shim xml=derived stream=aac; daemon row: {row[0].split(' ', 1)[1]}", flush=True)
+            print(f"STREAM E2-aac: real preload advert + own-path line; daemon row: {row[0].split(' ', 1)[1]}", flush=True)
     if scenario == "E3":
         require(actor.link.received == [9, 1, 3], "unexpected held-link frame sequence")
         require(r.logs_only().count("hold_write_ms=") == 1 and "offer_after_hold_ms=" in r.logs_only(),
@@ -919,13 +1023,15 @@ def main():
         parser.add_argument("--" + name, required=True, type=Path)
     for name in ("qemu", "proot", "cross"):
         parser.add_argument("--" + name, required=True)
-    scenarios = ["E1", "E2", "E2-aac", "E2-aac-verdict", "E2-aac-wired", "E3", "E4", "E5a", "E5b", "E5c",
+    scenarios = ["E1", "E2", "E2-aac", "E2-aac-switch", "E2-aac-verdict", "E2-aac-wired", "E2-aac-fail", "E3", "E4", "E5a", "E5b", "E5c",
                  "E6-armed", "E6", "E7-late-hf", "E7-no-hf", "E8-late-video", "E8-slow-bca", "E9-daemon-pause",
                  "E10-hf-withdrawn", "E10-hf-recovers"]
     parser.add_argument("--scenarios", nargs="+", choices=scenarios, default=scenarios)
     parser.add_argument("--output", type=Path)
     parser.add_argument("--negative-controls", action="store_true")
     args = parser.parse_args()
+    # the real preload from the same ARM build as the daemon (MX5DR_ARM_BUILD/waa), not a stand-in
+    args.aacfix = Path(args.mx5dr).parent / "waa/libwaa-aacfix.so"
     if gateprofile.car() and gateprofile.missing():
         print(f"FAIL car profile inputs missing in WAA_CAR_PROFILE={os.environ.get('WAA_CAR_PROFILE', '')}: "
               f"{gateprofile.missing()} (WAA_PROFILE=stock runs the stock profile only)", file=sys.stderr)

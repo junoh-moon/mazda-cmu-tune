@@ -20,6 +20,12 @@ $(ARM_BUILD)/waa-daemon: $(DAEMON_SRC) $(DAEMON_HEADERS)
 	@mkdir -p $(@D)
 	$(ARM_CC) $(DAEMON_FLAGS) $(ARM_FLAGS) -I$(ARM_SYSROOT)/usr/include/dbus-1.0 -I$(ARM_SYSROOT)/usr/lib/dbus-1.0/include $(DAEMON_SRC) -ldbus-1 -lrt -o $@
 
+# The stream fixture cross-built for QEMU: the daemon's self-test re-run with the REAL payload script
+# under the stock BusyBox ash (tests/daemon/selftest_live.py).
+$(ARM_BUILD)/stream_fixture: tests/daemon/stream_fixture.c daemon/stream.c daemon/storage.c daemon/snapshot.c daemon/resources.c daemon/video.c shim/sha256.c wpp/wpp_pty.c $(CORE) $(DAEMON_HEADERS)
+	@mkdir -p $(@D)
+	$(ARM_CC) $(DAEMON_FLAGS) $(ARM_FLAGS) -Idaemon -I$(ARM_SYSROOT)/usr/include/dbus-1.0 -I$(ARM_SYSROOT)/usr/lib/dbus-1.0/include $(filter %.c,$^) -ldbus-1 -lrt -o $@
+
 .PHONY: daemon test-daemon test-daemon-arm
 daemon: $(BUILD)/waa-daemon
 test: test-daemon

@@ -1222,6 +1222,8 @@ class Storage(unittest.TestCase):
         "mode": 5, "xml": 7, "media": 4, "next": 5, "why": 18, "media_player": 4, "armed": 1, "offer": 5,
         "first": 3, "asc": 11, "state": 15, "file": 5, "transport": 8, "sample": 6, "load": 6, "kib": 7,
         "hz": 4, "playing": 1, "key": 1, "context": 151, "advert": 5, "path": 5, "session": 8,
+        "stream_selftest": 64, "stream_selftest_result": 4, "gen": 5, "sess": 8, "switch_why": 12,
+        "own_sched": 5, "own_aff": 8, "boot": 36, "n": 1,
     }
     FIELD = {  # field name -> width class, per conversion of that field in order
         "aac_frames": "counter", "aac_starts": "counter", "gap200": "counter", "gap1000": "counter",
@@ -1234,6 +1236,12 @@ class Storage(unittest.TestCase):
         "gap_at": "time", "at": "time", "first_ms": "time", "last_ms": "time", "in_max": ("ms", "time"),
         "out_max": ("ms", "time"), "self_ms": "ms", "free_buf_cache_kib": "kib", "ms": "ms",
         "own_units": "counter", "own_pcm": "bytes", "own_first_ms": "ms", "rescued": "counter", "switch": "playing",
+        "own_wait": "counter", "offer_why": "why", "gen": "pid", "sess": "counter", "resc_ok": "counter",
+        "resc_wait": "counter", "own_drop": "counter", "own_cpu_ms": "ms", "first_write_ms": "ms",
+        "win_units": "counter", "win_out": "bytes", "xrun": "counter", "own_q_max": "counter",
+        "switch_why": "switch_why", "verdict_why": "why", "own_sched": "own_sched", "own_aff": "own_aff",
+        "idle_err": "counter", "own_err": "counter", "verdict": "why", "verdict_ms": "time", "boot": "boot", "n": "n",
+        "strike": "n",
     }
     TAILS = {  # the optional %s fields at a row's end: their longest text
         "stream": [" write=failed"],
@@ -1276,7 +1284,11 @@ class Storage(unittest.TestCase):
         piece by piece and are computed from the same widths below."""
         daemon = Path(__file__).resolve().parents[2] / "daemon"
         widest = {}
-        for file, kind in (("stream.c", "stream"), ("stream.c", "stream-repair"), ("stream.c", "stream-aac"), ("vwin.c", "vwin"),
+        for file, kind in (("stream.c", "stream"), ("stream.c", "stream-repair"), ("stream.c", "stream-aac"),
+                           ("stream.c", "stream-aac2"), ("stream.c", "stream_verdict"), ("stream.c", "stream_strike"),
+                           ("stream.c", "stream_mode_write_failed"), ("stream.c", "stream_selftest"),
+                           ("stream.c", "stream_selftest_result"), ("stream.c", "stream_selftest_repair"),
+                           ("stream.c", "stream_lowered"), ("vwin.c", "vwin"),
                            ("resources.c", "resources"), ("video.c", "video_session"), ("video.c", "video_gap")):
             text = (daemon / file).read_text()
             fmts = ["".join(re.findall(r'"((?:[^"\\]|\\.)*)"', m[1])) for m in

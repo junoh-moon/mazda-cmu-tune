@@ -180,9 +180,13 @@ if [ "$waa_ab" = 0 ]; then
 fi
 prepare_collector_storage
 [ ! -e "$BASE/pending" ] || fail 'Incomplete transaction (an earlier install was interrupted): choose 4, then 1 again'
-# The on-car decoder self-test runs ONCE here: the wireless daemon was stopped above, and this is
-# before the point of no return (the disarm below). Its result decides this INSTALL's stream mode.
-# Then the selection this INSTALL decided is reset and verified before anything new is published.
+# The strikes of the previous build do not survive INSTALL (SPEC2 "Installer rules"): clear both
+# the durable counter and the per-boot tmpfs flag before the new daemon can read them.
+waa_aac_strike_clear || echo 'Warning: the previous AAC strike record could not be cleared; the next start may inherit it.'
+# The on-car decoder self-test runs here (once, or twice when the first result is a timeout): the
+# wireless daemon was stopped above, and this is before the point of no return (the disarm below).
+# Its result decides this INSTALL's stream mode. Then the selection this INSTALL decided is reset
+# and verified before anything new is published.
 if [ "$WAA" = 1 ]; then
     waa_selftest_run || fail 'Wireless AA: the decoder self-test could not run or its result could not be saved. Nothing else changed: the installed version stays as it was. Restart the CMU (menu 5), then menu 1 again.'
     waa_stream_reset || fail 'Wireless AA: the compressed-audio selection decided by this INSTALL cannot be written and verified (waa/stream-mode or a derived file cannot be replaced). Nothing else changed: the installed version stays as it was. Restart the CMU (menu 5), then menu 1 again.'
@@ -506,13 +510,14 @@ fi
 # The stream files follow guard/waa-on as this INSTALL leaves it; a WAA dropped to 0
 # removed them above. On: the selection the self-test decided and that was verified before
 # publishing stays (adv14b2 I1: no second reset; the keeping preparation writes only what is
-# absent, and no derived file for stock). Off: none.
+# absent, and no derived file for stock). Off: no stream files, but keep-marker retains this
+# build's passing self-test result for a later TURN ON (A08).
 if [ "$WAA" = 1 ]; then
     if [ -f "$BASE/guard/waa-on" ] && [ ! -L "$BASE/guard/waa-on" ]; then
         waa_stream_prepare 0 ||
             echo 'Wireless AA: the stream settings could not be written; the next start may run the stock audio and video window.'
     else
-        waa_stream_remove || echo 'Warning: an old wireless stream setting could not be removed (wireless is off).'
+        waa_stream_remove keep-marker || echo 'Warning: an old wireless stream setting could not be removed (wireless is off).'
     fi
 fi
 if [ "$MODE" != OFF ] && [ "$POLICY" = one-boot ]; then

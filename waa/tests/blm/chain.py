@@ -163,7 +163,9 @@ def start_stack(r, args, names, binds=()):
     base = r.rig.cmd(list(binds))
     tag = r.rig.root.name
     r.logs["service"] = r.report / f"{tag}-aap_service.log"
-    env = r.guest_env(gateprofile.service_preloads("/data_persist/host_stubs.so"), WAA_REQUEST_Q=q1, WAA_EVENT_Q=q2)
+    env = r.guest_env(gateprofile.service_preloads("/data_persist/host_stubs.so",
+                                                  getattr(r, "service_preload_extra", "")),
+                      WAA_REQUEST_Q=q1, WAA_EVENT_Q=q2)
     service = st.enter_context(child(base + ["/usr/bin/aap_service", "disable_hm"], env, r.logs["service"]))
     r.wait("service", "waiting for thread exit")
     r.logs["blm"] = r.report / f"{tag}-blm.log"
@@ -516,7 +518,9 @@ def level2(r, ok, pin_fail=False, stock=False):
     act = re.search(r"pinned .*\(hashing (\d+) ms, activation (\d+) ms\)", (r.rig.tmp / "waa/log").read_text())
     if not act:
         raise Fail("L2: no activation timing in the shim log")
-    want = ("derived", "aac", "ok") if getattr(r, "stream", False) else ("stock", "stock", "mode-absent")
+    want = (("derived", "aac", "ok") if getattr(r, "stream", False) else
+            ("stock", "stock", "mode-stock") if getattr(r, "selftest_fail", False) else
+            ("stock", "stock", "mode-absent"))
     if (st.get("xml"), st.get("stream"), st.get("xml_why")) != want:
         raise Fail(f"L2: H12 decision {st.get('xml')}/{st.get('stream')}/{st.get('xml_why')}, expected {want}")
     row = "create-session xml=%s mode=%s why=%s" % want

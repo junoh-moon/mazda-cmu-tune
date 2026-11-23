@@ -317,6 +317,9 @@ int main(int argc, char **argv)
         int minutes = atoi(argv[2]);
         long long rx = 12733;
         note("first_session_row");
+        /* the self-test rows at their widest (test_storage.test_no_row_can_be_cut: 93 and 63 bytes) */
+        car_row("stream_selftest", 93);
+        car_row("stream_selftest_result", 63);
         car_row("projection_activated", 45);
         bca_state(1, 3);
         bca_state(2, 3);
@@ -343,6 +346,10 @@ int main(int argc, char **argv)
             car_video_state(minute, 0);
             car_proc(minute);
             resource_sample("wireless", SAMPLE_MINUTE);
+            /* Fable S4: the two stream-aac key rows at each minute sample, at their widest (369/288 bytes):
+             * an ignition-off drive has no finish row, so the minute rows are the only path evidence. */
+            car_row("stream-aac", 369);
+            car_row("stream-aac2", 288);
             /* The probe's row at the car's length with tonight's noise field. */
             note("radio sta=1 sig=-83 txr=72.2 ina=40 mcs=7 sgi=1 noise=-92 rtt=3.835/29.013/92.478 rx=3/3");
         }
@@ -364,6 +371,10 @@ int main(int argc, char **argv)
              "gap_max=1312 gap_at=1001234567 push_wait=0 wait_run=0");
         note("stream-repair media_player=pcm slot_moved=0 reactivated=0 armed=1 offer=stock first=pcm defaulted=0 "
              "asc=-");
+        /* the preload's key row and the verdict/lowered events at their widest (93/95/80/202 bytes) */
+        car_row("stream-aac", 202);
+        car_row("stream_verdict", 95);
+        car_row("stream_lowered", 80);
         car_row("finish", 182);
         for (int i = 0; i < 7; i++)
             car_row("bca", 63);

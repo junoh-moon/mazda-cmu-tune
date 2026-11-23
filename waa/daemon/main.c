@@ -1310,6 +1310,7 @@ static void minute_sample(const char *transport, int64_t *next, int64_t *until)
             radio_probe_start(); /* its rows reach flash with the next sync */
         stream_session_check(transport); /* stream.c: a broken AAC session lowers the next start's mode now,
                                           * judged for a wired session too, with its own row label */
+        stream_minute_row(transport); /* Fable S4: the path evidence of a drive that never reaches its finish */
         *next = now + SAMPLE_MS;
     }
     if (*next < *until)
@@ -1450,6 +1451,7 @@ static int run(void)
     /* Recovery may wait for an old arm or for a previous radio worker.
        Fence both before starting a new AP, while the parent services BCA. */
     struct receiver initial;
+    stream_set_boot(d.record.boot); /* SPEC2 strikes: the boot id and the tmpfs flag seen at this start */
     stream_offer_start(); /* stream.c: the adapter's counts before this daemon's first session */
     stream_selftest_start(); /* stream.c: row for the marker, one child re-run if it is missing or stale */
     if (!shim_state(&initial)) {

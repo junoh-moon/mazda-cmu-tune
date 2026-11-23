@@ -140,7 +140,7 @@ COMMIT_MAP = os.path.join(REPO, 'aa-dr/docs/MONOREPO_COMMIT_MAP.txt')
 MX5DR_SHIPPED = ('aa-dr/src', 'aa-dr/packaging', 'aa-dr/Makefile', 'aa-dr/tools/analyze_logs.py')
 # the optional wireless payload's inputs (aa-dr/tools/build_arm.py wireless_inputs), checked when the
 # bundle carries waa/
-WAA_SHIPPED = ('waa/Makefile', 'waa/daemon', 'waa/shim', 'waa/wpp', 'waa/ap')
+WAA_SHIPPED = ('waa/Makefile', 'waa/daemon', 'waa/shim', 'waa/aacfix', 'waa/wpp', 'waa/ap')
 
 
 def git(*args):

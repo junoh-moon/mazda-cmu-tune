@@ -1354,6 +1354,12 @@ def log_files_test(exe, tmp):
         # daemon gets there depends on the machine: wait for the deletion, not for a fixed pause
         # (under nice 10 this check came too early in two runs of three).
         wait(lambda: int((segs('meters.txt') or ['x.x.1'])[0].split('.')[2]) > 1, 30)
+        # Read the folder the way SAVE LOGS does (car/menu export_copy): its mark first, then wait
+        # (up to its 60 s) until no busy file is left. Without the mark a gzip can be caught with
+        # the plain segment and its .gz both there, or remove a segment between listing and reading.
+        # The mark stays for the SAVE LOGS check below.
+        open(os.path.join(d0, '.saving'), 'w').close()
+        wait(lambda: not any('.busy.' in n for n in names()), 60)
         ms = segs('meters.txt')
         nums = [int(n.split('.')[2]) for n in ms]
         text = ''.join(open(os.path.join(d0, n), 'rb').read().decode() if not n.endswith('.gz') else

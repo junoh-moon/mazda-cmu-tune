@@ -243,6 +243,9 @@ process cannot undo a fresh INSTALL. The poll (once a second) and the session en
   boot keep `n`. Write the file and the flag, and log
   `stream_verdict why=<verdict_why> first_why=<reason stored for the previous strike> strike=<n> at=<verdict_ms> session=<wireless|wired> win_units=<n> win_out=<n> own_nz=<n> own_nz0=<n> dev_nz=<n> act_ms=<ms> gen=<pid> sess=<n> commit=<ok|fail>`
   (one format: `commit=fail` when the strike write failed; no row while a failed write is backed off).
+  One `log_sync()` follows the row (timed into `logw`, `verdict_log_sync_failed errno=` if it fails): its
+  numbers are on no other row and the 1 s poll writes it between minute syncs. `stream_lowered` and a
+  lowering `stream_setup` are written at the early or minute sample, which the sample's own sync follows.
   `own_nz` is the non-zero PCM handed over to the rescue player after its activation in this Start
   (accepted or refused by the stock push);
   `own_nz0` is the non-zero PCM decoded in this Start. Together they tell the two `not-routed` cases

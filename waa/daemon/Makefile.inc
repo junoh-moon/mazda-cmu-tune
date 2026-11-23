@@ -72,8 +72,9 @@ test: test-storage
 
 $(BUILD)/stream_fixture: tests/daemon/stream_fixture.c daemon/stream.c daemon/storage.c daemon/snapshot.c daemon/resources.c daemon/video.c shim/sha256.c wpp/wpp_pty.c $(CORE) $(DAEMON_HEADERS)
 	@mkdir -p $(@D)
-	# --wrap=opendir: the fixture counts the daemon's /proc walks (the D7 poll cost) without patching stream.c
-	$(CC) $(DAEMON_FLAGS) -Idaemon $(DBUS_CFLAGS) $(filter %.c,$^) -Wl,--wrap=opendir $(DBUS_LIBS) -lrt -o $@
+	# --wrap=opendir: the fixture counts the daemon's /proc walks (the D7 poll cost) without patching stream.c;
+	# --wrap=fsync: it counts the syncs of daemon.log (C10)
+	$(CC) $(DAEMON_FLAGS) -Idaemon $(DBUS_CFLAGS) $(filter %.c,$^) -Wl,--wrap=opendir,--wrap=fsync $(DBUS_LIBS) -lrt -o $@
 .PHONY: test-stream
 test-stream: $(BUILD)/stream_fixture
 	$(PYTHON) tests/daemon/test_stream.py $(abspath $(BUILD))/stream_fixture

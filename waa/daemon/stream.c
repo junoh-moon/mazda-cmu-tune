@@ -622,6 +622,10 @@ static int record_verdict(const char *why, long long at, const char *session, co
              "own_nz=%lld own_nz0=%lld dev_nz=%lld act_ms=%lld gen=%s sess=%lld commit=%s",
              why, first_why, n, at, session, win_units, win_out, own_nz, own_nz0, dev_nz, act_ms, gen, sess,
              commit);
+    /* C10: its numbers are on no other row and the poll writes it between minute syncs: one sync (timed
+     * into logw like the early sample's). At most once per boot, plus failed attempts after backoff. */
+    if (rc != -2 && log_sync())
+        note("verdict_log_sync_failed errno=%d", errno);
     return ok ? n : was; /* C2: the committed count, never the proposed one */
 }
 

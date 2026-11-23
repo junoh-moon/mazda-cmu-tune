@@ -23,6 +23,18 @@ DIR *__wrap_opendir(const char *path)
     if (g_count_proc) g_proc_walks++; /* the fixture points WAA_PROC at a private directory */
     return __real_opendir(path);
 }
+/* C10: count the syncs of daemon.log (the fixture links with -Wl,--wrap=fsync) */
+static int g_log_syncs;
+int __real_fsync(int fd);
+int __wrap_fsync(int fd)
+{
+    char link[64], target[512];
+    snprintf(link, sizeof link, "/proc/self/fd/%d", fd);
+    ssize_t n = readlink(link, target, sizeof target - 1);
+    if (n > 11 && (target[n] = 0, !strcmp(target + n - 11, "/daemon.log")))
+        g_log_syncs++;
+    return __real_fsync(fd);
+}
 static const char *strike_path(void);
 static const char *flag_path(void);
 static void put_strike(const char *text);
@@ -1880,6 +1892,28 @@ static void prev_end(void)
     printf("ok F3: the end row of a later session marks the latched verdict prev\n");
 }
 
+/* C10 (adv17 fable F4): the verdict row carries numbers found on no other row and the 1 s poll writes it
+ * between minute syncs: one sync of daemon.log follows it, so a power cut before the minute keeps it. */
+static void verdict_sync(void)
+{
+    char aac[512], shim[512];
+    snprintf(aac, sizeof aac, "%s/state", getenv("WAA_AAC_DIR"));
+    snprintf(shim, sizeof shim, "%s/state", getenv("WAA_DIR"));
+    put(shim, "gen=x seq=1 ready=1 xml=derived stream=aac xml_why=ok\n");
+    unlink(strike_path()); unlink(flag_path());
+    put(getenv("WAA_STREAM_MODE"), "aac\n");
+    put(aac, "aacfix=1 gen=4242 sess=1 advert=aac path=none verdict=-\n");
+    stream_offer_start();
+    put(aac, VERDICT_LINE "\n");
+    int before = g_log_syncs;
+    stream_verdict_check("wireless");
+    CHECK(has_row("stream_verdict why=own-noout") && g_log_syncs == before + 1,
+          "the verdict row was not synced (%d syncs)", g_log_syncs - before);
+    stream_verdict_check("wireless"); /* recorded: no more rows, no more syncs */
+    CHECK(g_log_syncs == before + 1, "a second sync without a row");
+    printf("ok C10: one sync after the verdict row\n");
+}
+
 /* C9 (adv17 fable M1/F2): the preload publishes its state at the offer with path=none own_units=0, so
  * every aac start "reports a path". A wireless session accepted (TCP) but never CONNECTED must still count
  * a connection miss when no path is in use; two in a row lower the mode. A CONNECTED session between them
@@ -2420,6 +2454,8 @@ int main(int argc, char **argv)
         h6();
     else if (argc > 1 && !strcmp(argv[1], "h7"))
         h7();
+    else if (argc > 1 && !strcmp(argv[1], "verdictsync"))
+        verdict_sync();
     else if (argc > 1 && !strcmp(argv[1], "misspublished"))
         miss_published();
     else if (argc > 1 && !strcmp(argv[1], "stoprefused"))

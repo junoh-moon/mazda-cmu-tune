@@ -502,7 +502,7 @@ after a power cut). Every value is under 24 characters; every row fits the 383-b
 | `stream_verdict ... dev_nz act_ms commit=<ok\|fail>` | verdict evidence and strike/mode write result | process/session | 1 s poll, end | none once the row was synced; `commit` tells whether strike 2's mode write landed |
 | `stream selftest ... / stream_selftest ...` | boot's saved mode and why, strike+PCM state, `strike_boot=same\|other` | boot | daemon start | nothing (durable files); the boot of the mode write is not known (no boot stamp in `stream-mode`) |
 | `video ... g=<over100>/<250>/<500> keys=<n>` | arrival-gap deltas and key frames since the previous minute of the same preload record (a new sid or pid counts from zero) | session | each minute | the current minute |
-| `video_worst sid at in out kib <context>` | one sub-10-fps non-idle second, context capped at 80 B | minute | at most one per minute | the current minute's stutter second |
+| `video_worst sid at in out kib <context>` | one sub-10-fps non-idle second, context capped at 80 B at a field boundary, its `idle=` kept | minute | at most one per minute | the current minute's stutter second |
 | `projection_activated connected_ms vwin=<state>` | video window in force | session | activation | nothing (the row is event-durable) |
 | `ap arp_first seen=1 flags=<hex>` | a neighbour was seen — never its address | AP start | event | nothing |
 | `waa_selftest_attempts=<n>`, `waa_selftest_first=<line>` in `installed.txt`; five state files in the SAVE LOGS archive | INSTALL attempts/first result; `stream-mode`, `video-window`, `aac-selftest`, `aac-strike`, `payload.sha256` | install/export | INSTALL / SAVE LOGS | nothing once written (files are durable) |

@@ -465,6 +465,47 @@ int main(int argc, char **argv)
         }
         return 0;
     }
+    if (!strcmp(argv[1], "worstidle")) {
+        /* C6: seventy seconds with a per-second /proc/stat (10 % busy on each CPU), then a video minute
+           whose second argv[2] (0..63 of the state's window) had 3 frames: its video_worst row. */
+        char path[600];
+        snprintf(path, sizeof path, "%s/stat", getenv("WAA_PROC"));
+        long long rx = 1000;
+        car_rx(rx);
+        resource_sample("wireless", SAMPLE_ACTIVE);
+        for (int k = 1; k <= 70; k++) {
+            FILE *f = fopen(path, "w");
+            if (!f)
+                return 1;
+            fprintf(f, "cpu  0 0 0 0 0 0 0 0 0 0\ncpu0 %d 0 0 %d 0 0 0 0 0 0\ncpu1 %d 0 0 %d 0 0 0 0 0 0\n",
+                    10 * k, 90 * k, 10 * k, 90 * k);
+            fclose(f);
+            int64_t until = INT64_MAX;
+            now += 1000;
+            rx += k * 100LL * 125;
+            car_rx(rx);
+            link_tick(&until);
+        }
+        static char text[4096];
+        int at = snprintf(text, sizeof text, "vidmon=1 pid=3733 pub=thread probe=1 sid=1 ended=0 starts=1 frames=1 "
+                          "out=1 bytes=1 keys=1 fails=0 frame_max=1 gap100=1 gap250=1 gap500=1 gap_max=1 gap_at=1 "
+                          "out_gap100=0 out_gap250=0 out_gap500=0 out_max=0 out_at=0 first_ms=1 last_ms=1 sec=%lld",
+                          (long long)now / 1000);
+        const char *names[] = {" fin=", " fout=", " kib=", " fmax="};
+        int low = atoi(argv[2]);
+        for (unsigned k = 0; k < 4; k++) {
+            at += snprintf(text + at, sizeof text - at, "%s", names[k]);
+            for (int i = 0; i < 64; i++)
+                at += snprintf(text + at, sizeof text - at, "%s%d", i ? "," : "", k < 2 && i == low ? 3 : 25);
+        }
+        snprintf(text + at, sizeof text - at, " worst=- oworst=- burst=0/0/0/0/0/0,0/0/0/0/0/0\n");
+        FILE *f = fopen("aac/video", "w");
+        if (!f || fputs(text, f) < 0 || fclose(f))
+            return 3;
+        now += 1000;
+        resource_sample("wireless", SAMPLE_MINUTE);
+        return 0;
+    }
     if (!strcmp(argv[1], "context")) {
         /* Seventy seconds of a session's per-second samples (wlan0 rx k*100 kbit/s in second k, the
            FIXTURE_DIAG answers), then the video state's gaps (argv[2]: the worst= list, at times relative to

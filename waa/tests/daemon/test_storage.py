@@ -1375,6 +1375,21 @@ class Storage(unittest.TestCase):
         self.assertIn('" top=', task.group(1))
         self.assertIn("!d[j].watched", task.group(1), "top= must name unwatched tasks only")
 
+    def test_video_worst_context_keeps_the_cpu_idle(self):
+        """C6 (adv17 codex F8): the video_worst row's context is cut to 80 bytes; the CPU idle of that
+        second (H9's idle=, the last field of the context) must survive the cut."""
+        (self.root / "proc").mkdir(exist_ok=True)
+        (self.root / "wlan/statistics").mkdir(parents=True, exist_ok=True)
+        (self.root / "aac").mkdir(mode=0o700, exist_ok=True)
+        r = subprocess.run([FIXTURE, "worstidle", "40"], cwd=self.root, env=dict(self.env, FIXTURE_DIAG="1"),
+                           capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 0, r)
+        rows = [row for row in (self.root / "daemon.log").read_text().splitlines() if " video_worst " in row]
+        self.assertEqual(len(rows), 1, rows)
+        context = rows[0].split(" kib=25 ", 1)[1]
+        self.assertLessEqual(len(context), 80, context)
+        self.assertTrue(context.endswith(" idle=90/90"), rows[0])
+
     def test_idle_counts_every_busy_tick_and_skips_the_first_sample(self):
         """F5 (adv17): idle= is idle over ALL the ticks of the second (user, nice, system, idle, iowait,
         irq, softirq, steal). A second with 50 % Wi-Fi softirq and 50 % idle is idle=50, not 100. The

@@ -336,15 +336,24 @@ static void minute_row(int end)
             }
         long long at = have ? sec[wi] * 1000 : 0;
         if (have && at > vd.worst_at) {
-            char ctx[152];
+            char ctx[181], idle[24] = "";
             snprintf(ctx, sizeof ctx, "%s", video_gap_context(at));
             /* a shorter, whole-field context keeps the worst three-gap car
-             * minute inside the 3,360 B budget even with this row every minute */
-            if (strlen(ctx) > 80) {
-                char *cut = ctx + 80;
-                while (cut > ctx && cut[-1] != ' ') cut--;
+             * minute inside the 3,360 B budget even with this row every minute;
+             * C6: the second's CPU idle (the context's last field) is kept */
+            char *id = strstr(ctx, " idle=");
+            if (id) {
+                snprintf(idle, sizeof idle, "%s", id);
+                *id = 0;
+            }
+            size_t room = 80 - strlen(idle);
+            if (strlen(ctx) > room) {
+                char *cut = ctx + room;
+                while (cut > ctx && *cut != ' ') cut--;
                 *cut = 0;
             }
+            size_t len = strlen(ctx);
+            snprintf(ctx + len, sizeof ctx - len, "%s", len ? idle : idle + (*idle == ' '));
             note("video_worst sid=%lld at=%lld in=%u out=%u kib=%u%s%s",
                  num("sid", -1), at, in[wi], out[wi], k[wi], *ctx ? " " : "", ctx);
             vd.worst_at = at;

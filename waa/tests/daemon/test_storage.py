@@ -597,7 +597,7 @@ class Storage(unittest.TestCase):
     ORDINARY = {"admission_wait", "ap_child_reap_pending", "ap_supervisor_still_live", "bca", "bca_bad_signal",
                 "bca_idle", "bca_query", "bca_ready", "bca_refused", "bca_signal_seen", "lapse", "listen_address",
                 "listen_ready", "listen_reconcile", "listen_reply", "listen_sent", "recovery_wait",
-                "rfcomm_second", "stream_pcm_vote"}
+                "rfcomm_second", "stream_pcm_vote", "stream-aac3"}
     BULK = {"cpu", "irq", "memory", "task", "tcp", "wlan"}
     RECEIPT = {"oem_keep", "oem_keep_dir", "oem_keep_floor", "oem_keep_pruned", "oem_keep_stopped"}
     # note("%s", row) sites: the kinds their rows start with (checked against the sources' literals below)
@@ -1245,6 +1245,7 @@ class Storage(unittest.TestCase):
         "idle_err": "counter", "own_err": "counter", "verdict": "why", "verdict_ms": "time", "boot": "boot", "n": "n",
         "strike": "n", "own_rebuild": "u7", "stop_ms_max": "l10", "dev_nz": "l10", "own_nz": "u7",
         "own_skip": "u7", "own_fail": "own_fail", "strike_boot": "strike_boot", "pcm": "n", "first_why": "why",
+        "stops": "u7", "rx": "u7", "act_ms": "l10", "act_max": "l10", "pi": "n", "pcm_vote": "n",
     }
     # The preload saturates every numeric state key (U7/L10 in aacfix.c:publish_locked), so the stream rows
     # carry bounded counts, not the %u envelope the conservative classes above assume. Using the real widths
@@ -1257,6 +1258,7 @@ class Storage(unittest.TestCase):
         "resc_wait": "u7", "own_wait": "u7", "own_drop": "u7", "own_cpu_ms": "u7", "first_write_ms": "l10",
         "win_units": "u7", "win_out": "l10", "xrun": "u7", "own_q_max": "u7", "own_rebuild": "u7",
         "stop_ms_max": "l10", "dev_nz": "l10", "own_nz": "u7", "own_nz0": "u7", "own_skip": "u7",
+        "stops": "u7", "rx": "u7", "act_ms": "l10", "act_max": "l10",
     }
     TAILS = {  # the optional %s fields at a row's end: their longest text
         # a stock start never rewrites the mode, so xml_why and write=failed cannot both be on this row
@@ -1311,6 +1313,20 @@ class Storage(unittest.TestCase):
         self.assertLess(pos["stream_session_check"], pos["log_sync"], "the verdict row must precede the sync")
         self.assertLess(pos["stream_minute_row"], pos["log_sync"], "the AAC rows must precede the sync")
 
+    def test_early_sample_is_one_timer_edge_and_one_extra_sync(self):
+        """H2/H3: the early sample is armed on the daemon's existing activation
+         * and wired-detection edges, runs on its main timer (never a stock
+         * thread or a new poll), and issues one extra log_sync counted in logw."""
+        main = (Path(__file__).resolve().parents[2] / "daemon/main.c").read_text()
+        self.assertGreaterEqual(main.count("d.next_early = now + 20000"), 1, "wireless activation edge")
+        self.assertGreaterEqual(main.count("d.next_early = wpp_now_ms() + 20000"), 1, "wired detection edge")
+        fn = re.search(r"if \(d\.next_early && \(d\.active \|\| d\.wired\)\) \{(.*?)\n        \}", main, re.S)
+        self.assertIsNotNone(fn, "early sample is not on the main poll")
+        body = fn.group(1)
+        self.assertIn("stream_early_sample(", body)
+        self.assertEqual(body.count("log_sync()"), 1, "one extra sync, not one per row")
+        self.assertIn("d.next_early = 0", body, "one sample per session")
+
     def test_no_row_can_be_cut(self):
         """storage.c cuts a row at 383 bytes on flash (char line[384] with the newline): a cut row mis-parses,
         worse than a missing field. Each row kind at its widest must fit (hy4 item 2, adv14b2 codex Row
@@ -1319,7 +1335,7 @@ class Storage(unittest.TestCase):
         daemon = Path(__file__).resolve().parents[2] / "daemon"
         widest = {}
         for file, kind in (("stream.c", "stream"), ("stream.c", "stream-repair"), ("stream.c", "stream-aac"),
-                           ("stream.c", "stream-aac2"), ("stream.c", "stream_verdict"), ("stream.c", "stream_verdict_stale"), ("stream.c", "stream_strike"),
+                           ("stream.c", "stream-aac2"), ("stream.c", "stream-aac3"), ("stream.c", "stream_verdict"), ("stream.c", "stream_verdict_stale"), ("stream.c", "stream_strike"),
                            ("stream.c", "stream_mode_write_failed"), ("stream.c", "stream_selftest"),
                            ("stream.c", "stream_selftest_result"), ("stream.c", "stream_selftest_repair"),
                            ("stream.c", "stream_lowered"), ("vwin.c", "vwin"),

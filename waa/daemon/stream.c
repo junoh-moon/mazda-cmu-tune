@@ -76,6 +76,7 @@ static const char *const keys[] = {"pid", "starts", "wrapped", "errors", "push_f
 enum { NKEYS = sizeof keys / sizeof *keys, K_OWN_FIRST = 26, K_VERDICT_MS = 29, K_OLD = 31,
        K_GEN = 31, K_SESS, K_RESC_OK, K_RESC_WAIT, K_OWN_DROP, K_OWN_CPU, K_FIRST_WRITE, K_WIN_UNITS, K_WIN_OUT,
        K_XRUN, K_OWN_Q_MAX, K_OWN_REBUILD, K_STOP_MS_MAX, K_DEV_NZ, K_OWN_NZ, K_OWN_SKIP, K_OWN_NZ0 };
+static char g_state_line[2048]; /* H2/H3: this session's state line, for the additive preload keys */
 static long long base[NKEYS];   /* the adapter's counters at the end of the previous session */
 static int g_present[NKEYS];    /* H6: the key was in this state line, so a measured 0 stays 0 (not -1) */
 static int g_has_own_units;  /* the state carried own_units= (a path is reported even when it is zero) */
@@ -261,8 +262,10 @@ static void counters(long long v[NKEYS], long long *start_ms, long long *playing
     snprintf(path, sizeof path, "%s/state", setting("WAA_AAC_DIR", "/tmp/waa-aac"));
     if (read_text(path, buf, sizeof buf) <= 0) {
         g_has_own_units = 0;
+        g_state_line[0] = 0;
         return;
     }
+    snprintf(g_state_line, sizeof g_state_line, "%s", buf);
     for (unsigned i = 0; i < NKEYS; i++) {
         int rc = field(buf, keys[i], &v[i]);
         g_present[i] = !rc;
@@ -620,6 +623,7 @@ static int gather(struct stream_in *in_, long long v[NKEYS], int accepted, int c
 {
     struct stream_in in;
     char shim[2048], path[256];
+    long long extra;
     memset(&in, 0, sizeof in);
     snprintf(in.xml, sizeof in.xml, "-");
     snprintf(in.mode, sizeof in.mode, "-");
@@ -635,6 +639,14 @@ static int gather(struct stream_in *in_, long long v[NKEYS], int accepted, int c
     int have = !mode_read(mode_path(), in.file_mode, &in.misses);
     if (!have) snprintf(in.file_mode, sizeof in.file_mode, "-");
     counters(v, &in.start_ms, &in.playing_ms, &in.gap_max, &in.gap_at, &in.unit_ms, &in.wait_run);
+    /* H2/H3: preload keys P1/P2/P4 absent from an older adapter read 0 (or -1 for a latency). */
+    in.act_ms = in.act_max = -1;
+    field(g_state_line, "stops", &in.stops);
+    field(g_state_line, "rx", &in.rx);
+    field(g_state_line, "act_ms", &in.act_ms);
+    field(g_state_line, "act_max", &in.act_max);
+    if (!field(g_state_line, "pi", &extra))
+        in.pi = extra != 0;
     if (v[0] != base[0]) memset(base, 0, sizeof base); /* aap_service restarted: its counts restarted */
     long long *d[NKEYS] = {0, &in.starts, &in.wrapped, &in.errors, &in.push_fail, &in.oversize, &in.no_config,
                           &in.bad_config, &in.pcm_media_players, &in.pcm_media_pushes, &in.aac_bytes,
@@ -744,7 +756,8 @@ void stream_verdict_check(const char *session)
  * an own session: it is NOT a decoder fault and is never added to aac_err. */
 static void stream_aac_rows(const struct stream_in *in, const char *when, const char *session)
 {
-    const char *tail = !strcmp(when, "minute") ? " sample=minute" : "";
+    const char *tail = !strcmp(when, "minute") ? " sample=minute"
+                     : !strcmp(when, "early") ? " sample=early" : "";
     if (!strcmp(in->advert, "-") && !strcmp(in->path, "-") && !in->own_units && !in->own_pcm && !in->rescued &&
         !in->switched && !strcmp(in->verdict, "-") && !strcmp(in->offer_why, "-") && !in->own_wait && !*when)
         return;
@@ -769,6 +782,56 @@ static void stream_aac_rows(const struct stream_in *in, const char *when, const 
          in->own_sched, in->own_aff, !strcmp(in->path, "own") ? in->errors : 0, session, tail);
 }
 
+/* H3: the arrival evidence that today only the end row carries, on a third
+ * key row written at the early sample, each minute and at the end. `pcm_vote`
+ * is a shadow of the phone-pcm run (the committed vote stays in the strike
+ * file). A short drive ending in a power cut still has these numbers. */
+static void stream_aac3_row(const struct stream_in *in, const char *when, const char *session)
+{
+    if (!strcmp(when, "minute")) {
+        /* H3: the once-per-session constants go in the early and end rows only.
+         * The minute form stays narrow enough for the 70% car-minute budget. */
+        note("stream-aac3 starts=%lld aac_bytes=%lld audio_ms=%lld gap200=%lld gap1000=%lld gap_max=%lld "
+             "gap_at=%lld act_ms=%lld own_nz0=%lld sample=%s session=%s",
+             in->starts, in->aac_bytes, in->audio_ms, in->gap200, in->gap1000, in->gap_max, in->gap_at,
+             in->act_ms, in->own_nz0, when, session);
+        return;
+    }
+    note("stream-aac3 gen=%s sess=%lld starts=%lld stops=%lld rx=%lld aac_bytes=%lld pcm_bytes=%lld "
+         "audio_ms=%lld gap200=%lld gap1000=%lld gap_max=%lld gap_at=%lld act_ms=%lld act_max=%lld "
+         "own_fail=%s own_nz0=%lld pi=%d pcm_vote=%d sample=%s session=%s",
+         in->gen, in->sess, in->starts, in->stops, in->rx, in->aac_bytes, in->pcm_bytes, in->audio_ms,
+         in->gap200, in->gap1000, in->gap_max, in->gap_at, in->act_ms, in->act_max, in->own_fail,
+         in->own_nz0, in->pi, in->pcm_run, when, session);
+}
+
+/* H3: the slot-repair/configuration evidence once at the early sample and at
+ * the end (not only at the end, which a power cut never reaches). One writer. */
+static void stream_repair_row(const struct stream_in *in, const char *when)
+{
+    struct stream_out out;
+    stream_decide(in, &out);
+    const char *tail = !strcmp(when, "early") ? " sample=early" : "";
+    note("stream-repair media_player=%s slot_moved=%lld reactivated=%lld armed=%s offer=%s first=%s "
+         "defaulted=%lld asc=%s unknown=%lld%s", out.player, in->slot_moved, in->reactivated, in->armed,
+         in->offer, in->first, in->defaulted, in->asc, in->unknown_media_pushes, tail);
+}
+
+/* H2: one early sample per session, 20 s after activation (main.c's timer),
+ * on the daemon's existing timer path - never a stock thread or a new poll.
+ * main.c issues the one extra log_sync() after these rows (counted in logw). */
+void stream_early_sample(const char *session)
+{
+    struct stream_in in;
+    long long v[NKEYS];
+    if (!gather(&in, v, 1, 1, session))
+        return;
+    stream_aac_rows(&in, "early", session);
+    stream_aac3_row(&in, "early", session);
+    if (strcmp(in.offer, "-") || in.slot_moved || in.reactivated)
+        stream_repair_row(&in, "early");
+}
+
 void stream_minute_row(const char *session)
 {
     struct stream_in in;
@@ -776,6 +839,7 @@ void stream_minute_row(const char *session)
     if (!gather(&in, v, 1, 1, session))
         return;
     stream_aac_rows(&in, "minute", session);
+    stream_aac3_row(&in, "minute", session);
 }
 
 /* The minute sample of an active wireless OR wired session (main.c): the same freshness rule as the 1 s poll,
@@ -892,11 +956,10 @@ void stream_session_end(int accepted, int connected, const char *session)
          aac_starts, playing, have ? out.next : "-", out.why, in.own_fail, out.misses, in.aac_bytes, in.pcm_bytes,
          in.audio_ms, in.gap200, in.gap1000, in.gap_max, at, push_wait, wait_run, tail);
     stream_aac_rows(&in, "", session);
+    stream_aac3_row(&in, "end", session);
     /* the slot repair's row: only when the adapter took part in an AAC offer or repaired the slot */
     if (strcmp(in.offer, "-") || in.slot_moved || in.reactivated)
-        note("stream-repair media_player=%s slot_moved=%lld reactivated=%lld armed=%s offer=%s first=%s defaulted=%lld "
-             "asc=%s unknown=%lld", out.player, in.slot_moved, in.reactivated, in.armed, in.offer, in.first, in.defaulted,
-             in.asc, in.unknown_media_pushes);
+        stream_repair_row(&in, "end");
 }
 
 /* The daemon's re-run of the on-car self-test (SPEC.md "The design" 1): the installer normally wrote the

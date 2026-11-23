@@ -40,6 +40,10 @@ struct stream_in {
     char gen[16], switch_why[24], verdict_why[24], own_sched[24], own_aff[24], own_fail[16];
     long long sess, resc_ok, resc_wait, own_drop, own_cpu_ms, first_write_ms, win_units, win_out, xrun, own_q_max;
     long long own_rebuild, stop_ms_max, dev_nz, own_nz, own_nz0, own_skip;
+    /* H2/H3: the once-per-session constants and the end-only arrival evidence, sampled early too.
+     * These key names are the preload P1/P2/P4 state keys; an older adapter that omits them reads 0/-1. */
+    long long stops, rx, act_ms, act_max;
+    int pi;
     int has_own_units; /* the state carried own_units= even when its value is zero */
     int wireless;      /* 0: a wired session (never a connection miss, never a phone-pcm count) */
     int verdict_fresh; /* gen = the live aap_service pid and sess >= the watched session */
@@ -58,6 +62,8 @@ void stream_session_end(int accepted, int connected, const char *session);
 void stream_session_check(const char *session);
 /* the same path evidence at each minute sample, for a drive that ends without a finish row */
 void stream_minute_row(const char *session);
+/* one early sample per session (20 s after activation) on the daemon's timer */
+void stream_early_sample(const char *session);
 /* the 1 s poll while a session runs: read the adapter state once, write a verdict at once. No mode file read. */
 void stream_verdict_check(const char *session);
 /* at daemon start: row for the marker, and one child re-run when the marker is missing or of another build;

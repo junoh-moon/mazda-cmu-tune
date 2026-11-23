@@ -42,7 +42,7 @@ static struct {
     size_t start_left, frame_left;
     int writing_credentials, connect_status_seen;
     uint32_t prior_rx[WPP_TYPE_COUNT];
-    int64_t held, offered_at, no_accept_until, retry_arm, next_wireless, next_wired, next_aac;
+    int64_t held, offered_at, no_accept_until, retry_arm, next_wireless, next_wired, next_aac, next_early;
     unsigned device, freq;
     unsigned long cmd_seq, ended;
     int64_t seen, end_warn, first_deadline, arm_until, starting, next_lapse;
@@ -405,6 +405,7 @@ static void finish(const char *reason, int failed)
         unlink(d.session);
         stream_session_end(d.starting || d.connected_at, d.connected_at != 0, "wireless"); /* stream.c: row, next start */
         d.next_aac = 0;
+        d.next_early = 0;
         /* vwin.c: row, next start, from this session's video (video.c: the record since CONNECTED; the end
          * sample above already read the state when the session was active) */
         struct video_count v;
@@ -790,6 +791,7 @@ static void observe_activation(const struct receiver *s)
         d.fallback_due = d.activation_due = 0;
         resource_sample("wireless", SAMPLE_ACTIVE);
         d.next_wireless = now + SAMPLE_MS;
+        d.next_early = now + 20000; /* H2: one early sample on this timer, not on a stock thread */
         if (d.record.failures) {
             d.record.failures = 0;
             strcpy(d.record.reason, "active");
@@ -1273,6 +1275,7 @@ static void observe_idle_shim(int worker)
         resource_sample("wired", SAMPLE_END);
         stream_session_end(s.aap_session > 0, s.activated > 0, "wired"); /* same judgement as a wireless session */
         d.next_aac = 0;
+        d.next_early = 0;
         d.wired = 0;
     }
     if (s.wired && d.phase == WAIT_AP) {
@@ -1284,6 +1287,7 @@ static void observe_idle_shim(int worker)
         strcpy(d.wired_gen, s.gen);
         resource_sample("wired", SAMPLE_ACTIVE);
         d.next_wired = wpp_now_ms() + SAMPLE_MS;
+        d.next_early = wpp_now_ms() + 20000; /* H2: wired detection is the early sample's edge */
         if (stream_offer_start()) /* a wired session in a wireless-enabled aac start is judged too */
             d.next_aac = wpp_now_ms() + 1000;
         d.wired = d.wired_seen = 1;
@@ -1733,6 +1737,18 @@ static int run(void)
             }
             if (d.next_aac < until)
                 until = d.next_aac;
+        }
+        /* H2: one early sample per session on this same timer path (20 s after
+         * activation/wired detection). One extra log sync, timed into logw. */
+        if (d.next_early && (d.active || d.wired)) {
+            if (now >= d.next_early) {
+                stream_early_sample(d.wired && !d.active ? "wired" : "wireless");
+                if (log_sync())
+                    note("early_log_sync_failed errno=%d", errno);
+                d.next_early = 0;
+            }
+            if (d.next_early && d.next_early < until)
+                until = d.next_early;
         }
         if (d.phase != IDLE && now >= next_snapshot)
             snapshot("live");

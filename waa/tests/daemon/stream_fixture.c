@@ -310,7 +310,8 @@ static int last_row(const char *want)
     buf[n - 1] = 0;
     for (char *row; (row = strrchr(buf, '\n')) || buf[0];) {
         char *r = row ? row + 1 : buf;
-        if (!strstr(r, " stream-repair ") && !strstr(r, " stream-aac ") && !strstr(r, " stream-aac2 ")) {
+        if (!strstr(r, " stream-repair ") && !strstr(r, " stream-aac ") && !strstr(r, " stream-aac2 ") &&
+            !strstr(r, " stream-aac3 ")) {
             size_t k = strlen(r), w = strlen(want);
             return k >= w && !strcmp(r + k - w, want);
         }
@@ -522,7 +523,7 @@ static void repair_rows(void)
     stream_offer_start();
     put(aac, "aacfix=1 pid=14 resolved=1 pcm_media_players=1 pcm_media_pushes=500 pcm_starts=1 armed=1\n");
     stream_session_end(1, 1, "wireless");
-    CHECK(last_row_any("stream mode=stock xml=stock media=pcm aac_frames=0 aac_err=0 aac_starts=0 playing=0 next=aac why=- own_fail=- misses=0 aac_bytes=0 pcm_bytes=0 audio_ms=0 gap200=0 gap1000=0 gap_max=0 "
+    CHECK(has_row("stream mode=stock xml=stock media=pcm aac_frames=0 aac_err=0 aac_starts=0 playing=0 next=aac why=- own_fail=- misses=0 aac_bytes=0 pcm_bytes=0 audio_ms=0 gap200=0 gap1000=0 gap_max=0 "
                        "gap_at=- push_wait=0 wait_run=0 xml_why=mode-stock"), "xml_why on a stock row");
     printf("ok the slot repair's row: after the stream row of an AAC offer (media_player, slot moves, armed, offer, "
            "first), slot-unarmed keeps the file, none in a stock start\n");
@@ -1809,6 +1810,38 @@ static void h7(void)
     printf("ok H7: the phone-pcm run is durable at the first minute sample, once per session\n");
 }
 
+/* H2/H3: one early sample per session writes the two AAC rows, the new third
+ * row with the arrival evidence that used to be end-only, and the repair row
+ * once. All three carry sample=early and reach flash before the extra sync. */
+static void h23(void)
+{
+    char aac[512], shim[512], mode[512];
+    snprintf(shim, sizeof shim, "%s/state", getenv("WAA_DIR"));
+    snprintf(aac, sizeof aac, "%s/state", getenv("WAA_AAC_DIR"));
+    snprintf(mode, sizeof mode, "%s", getenv("WAA_STREAM_MODE"));
+    put(shim, "gen=x seq=1 ready=1 xml=derived stream=aac xml_why=ok\n");
+    unlink(strike_path()); unlink(flag_path());
+    put(mode, "aac\n");
+    put(aac, "aacfix=1 pid=42 gen=4242 sess=1 advert=aac path=none verdict=-\n");
+    stream_offer_start();
+    put(aac, "aacfix=1 pid=42 gen=4242 sess=1 advert=aac path=own own_units=142 own_pcm=573440 "
+             "aac_bytes=20000 pcm_bytes=100000 audio_ms=1000 gap200=1 gap1000=0 gap_max=420 gap_at=123456 "
+             "start_ms=1000 starts=1 stops=0 rx=142 act_ms=7 act_max=7 pi=1 own_nz0=5 offer=aac armed=1 first=aac "
+             "own_fail=- verdict=-\n");
+    stream_early_sample("wireless");
+    CHECK(has_row("stream-aac gen=4242 sess=1 advert=aac path=own own_units=142")
+          && has_row("session=wireless sample=early"),
+          "no early stream-aac row");
+    CHECK(has_row("stream-aac2 gen=4242 sess=1 verdict_ms=0") && has_row("idle_err=0 session=wireless sample=early"), "no early stream-aac2 row");
+    CHECK(has_row("stream-aac3 gen=4242 sess=1 starts=1 stops=0 rx=142 aac_bytes=20000 pcm_bytes=100000 "
+                  "audio_ms=1000 gap200=1 gap1000=0 gap_max=420 gap_at=123456 act_ms=7 act_max=7 "
+                  "own_fail=- own_nz0=5 pi=1 pcm_vote=0 sample=early session=wireless"),
+          "no early third row with the arrival evidence");
+    CHECK(has_row("stream-repair media_player=aac slot_moved=0 reactivated=0 armed=1 offer=aac first=aac "
+                  "defaulted=0 asc=- unknown=0 sample=early"), "no early repair row");
+    printf("ok H2/H3: the early sample carries all three rows with sample=early\n");
+}
+
 int main(int argc, char **argv)
 {
     struct record r;
@@ -1859,6 +1892,8 @@ int main(int argc, char **argv)
         h6();
     else if (argc > 1 && !strcmp(argv[1], "h7"))
         h7();
+    else if (argc > 1 && !strcmp(argv[1], "h23"))
+        h23();
     else if (argc > 1 && !strcmp(argv[1], "selftest-race")) {
         /* A child that prints pass and exits a moment later: the old parent read the line, killed the
          * process group and called the resulting signal 9 a timeout. */

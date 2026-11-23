@@ -351,6 +351,8 @@ int main(int argc, char **argv)
              * are the only path evidence. */
             car_row("stream-aac", 369);
             car_row("stream-aac2", 376);
+            /* H3: the third row's minute form (constants only at early/end). */
+            car_row("stream-aac3", 213);
             /* The probe's row at the car's length with tonight's noise field. */
             note("radio sta=1 sig=-83 txr=72.2 ina=40 mcs=7 sgi=1 noise=-92 rtt=3.835/29.013/92.478 rx=3/3");
         }

@@ -117,9 +117,10 @@
 
 static pthread_mutex_t g_mx = PTHREAD_MUTEX_INITIALIZER;
 static int g_pi; /* g_mx inherits priority: the protocol and the init both answered 0 (pi=) */
-/* held only across the stock stop calls of stream 0xa03 (the rescue player, then the AAC player), never together with
- * g_mx: the stock players of the stream share one retry list, and the session-end stop (session thread: exe 0x35c68
- * -> 0x4571c -> 0x45740) and the phone's Stop (media work thread) must not run them at once (Opus F4) */
+/* held only across a media Stop's own pipeline teardown and its stock stop calls of stream 0xa03 (the rescue player,
+ * then the AAC player); g_mx may be taken inside it, never the other way round: the stock players of the stream share
+ * one retry list, and the session-end stop (session thread: exe 0x35c68 -> 0x4571c -> 0x45740) and the phone's Stop
+ * (media work thread) must not run them at once (Opus F4) */
 static pthread_mutex_t g_stop_mx = PTHREAD_MUTEX_INITIALIZER;
 static struct {
     unsigned aac_players, pcm_media_players, pcm_media_pushes, starts, configs, bad_config, no_config, wrapped, adts,
@@ -916,10 +917,17 @@ static void deliver(void *p, const uint8_t *f, size_t n, long long now)
 static int pcm_into_aac(void *p, const uint8_t *d, size_t n, long long now)
 {
     pthread_mutex_lock(&g_mx);
-    if (!M.aac) { M.aac = p; M.first_ms = now; }
-    int first = M.path != PATH_PCM;
+    if (!M.aac) M.aac = p;
+    if (!M.first_ms) M.first_ms = now;
+    int first = M.path != PATH_PCM, off = M.o_off;
     M.path = S.path = PATH_PCM;
+    if (off) { /* a Stop or the deinit came: nothing is built or handed over until the next Start (Codex F5); answered
+                * taken, counted as discarded */
+        S.skip_bytes += n, g_dirty = 1;
+        if (first) publish_locked();
+    }
     pthread_mutex_unlock(&g_mx);
+    if (off) return 0;
     if (first) own_destroy();
     if (rescue_live()) return -2;
     pthread_mutex_lock(&g_mx);
@@ -952,6 +960,8 @@ EXPORT int gst_media_audio_player_play(void *p, int hi, int a, int b)
         C.start_ms = now;
         C.unit_ms = 0;
         M.o_off = 0;             /* a fresh pipeline at this Start's first unit */
+        if (g_offer == 1 && !M.aac) M.aac = p; /* the session's AAC player from its play: a Stop before its first unit
+                                                 * is its Stop too (Codex F5) */
         stale = M.pipe != 0;     /* a Start without a Stop before it: the live pipeline goes first */
         if (M.rebuild == 2) M.rebuild = 1;
         S.dev_nz = S.nz_act = S.nz0 = 0; /* the routing evidence of this Start */
@@ -1255,10 +1265,15 @@ EXPORT int gst_media_audio_player_stop(void *p, int hi)
     int hp = (int)(intptr_t)M.pcm[1];
     if (mine) M.live = 0, M.o_off = 1; /* no pipeline until the next Start (a unit queued behind the Stop) */
     pthread_mutex_unlock(&g_mx);
+    const uint32_t *c = player_cfg(p);
+    int media = c && c[4] == MEDIA;
+    if (media) pthread_mutex_lock(&g_stop_mx); /* the session-end stop (session thread) and the phone's (work thread) */
+    /* the own pipeline goes under g_stop_mx: a second Stop that finds it detached waits here until the first has joined
+     * its streaming thread (Codex F5) */
     if (mine) own_destroy();
-    /* a Stop of the session's AAC player; the Start it finishes is taken once its pipeline is gone (nothing more is
-     * handed over; the next play resets S.st) and latched after the stock stops (their time is part of it); a second
-     * Stop finishes nothing */
+    /* a Stop of the session's AAC player; the Start it finishes is taken (test and clear of S.st.play_ms under g_mx: by
+     * exactly one Stop) once its pipeline is gone (nothing more is handed over; the next play resets S.st) and latched
+     * after the stock stops (their time is part of it); a second Stop finishes nothing */
     pthread_mutex_lock(&g_mx);
     int k = find_locked(p), aac = k >= 0 && g_p[k].kind == KIND_AAC, open = aac && S.st.play_ms;
     unsigned sess = S.sess;
@@ -1270,9 +1285,6 @@ EXPORT int gst_media_audio_player_stop(void *p, int hi)
         ls.dev = __sync_fetch_and_add(&S.dev_nz, 0);
     }
     pthread_mutex_unlock(&g_mx);
-    const uint32_t *c = player_cfg(p);
-    int media = c && c[4] == MEDIA;
-    if (media) pthread_mutex_lock(&g_stop_mx); /* the session-end stop (session thread) and the phone's (work thread) */
     if (pcm) n_stop(pcm, hp);
     errno = e;
     int r = n_stop(p, hi);

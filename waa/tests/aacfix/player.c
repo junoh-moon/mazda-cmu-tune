@@ -12,7 +12,8 @@
  *     AudioActive, which then comes with a 0xfffffffd record (data can arrive before it); 0xfffffffc
  *     followed by a u32le n: the pause after the next push is n ms instead of the usual one (a known
  *     arrival gap); 0xfffffffb followed by a u32le n: the next n pushes follow each other without a pause (a
- *     burst); codec: the player config's codec word (1 AAC, 3 PCM); stream default 0xa03.
+ *     burst); 0xfffffffa: a media Stop with no Start after it (the receiver's queue may still deliver data behind
+ *     it); codec: the player config's codec word (1 AAC, 3 PCM); stream default 0xa03.
  *     shared: as aap_service's cc_audiosink_init (0x45b14) in an aac-mode start, a second media player of the
  *     other codec (AAC for codec 3, PCM for codec 1) is built from the SAME configuration block after the
  *     player the data goes to (the sink the phone opened); the player started last holds the stock library's
@@ -110,6 +111,13 @@ int main(int argc, char **argv)
         if (size == 0xfffffffdu) { AudioActive(stream, 1); continue; }
         if (size == 0xfffffffcu) { if (fread(&pause_ms, 4, 1, f) != 1) break; continue; }
         if (size == 0xfffffffbu) { if (fread(&burst, 4, 1, f) != 1) break; continue; }
+        if (size == 0xfffffffau) { /* a Stop without a Start after it (data queued behind it may follow) */
+            usleep(300000);
+            rc = gst_media_audio_player_stop(out[0], (int)(intptr_t)out[1]);
+            printf("TEST stop-only rc=%d\n", rc);
+            usleep(300000);
+            continue;
+        }
         if (size == 0xffffffffu || size == 0xfffffffeu) { /* Stop, then Start again on the same player */
             usleep(300000);
             long long t0 = mono_us();

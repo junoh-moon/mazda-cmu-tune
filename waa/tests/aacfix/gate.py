@@ -179,6 +179,8 @@ def script(path, ops):
             out.append(struct.pack("<I", 0xFFFFFFFE))
         elif op[0] == "activate":  # the audio manager's AudioActive now (after a restart-withheld)
             out.append(struct.pack("<I", 0xFFFFFFFD))
+        elif op[0] == "stop":  # a Stop with no Start after it
+            out.append(struct.pack("<I", 0xFFFFFFFA))
     path.write_bytes(b"".join(out))
     return path
 
@@ -1223,6 +1225,20 @@ def main():
               and num(st, "own_skip") == (len(pa) - 50) * 2 and num(st, "pcm_bytes") == sum(map(len, pa + pb))
               and cap.get("b", 0) >= 1.5 and cap.get("a", 0) <= 2.6 and num(st, "act_ms") >= 0,
               extra=("noactive",))
+        # Codex F5: a Stop of the session's AAC player before its first unit, then units (or PCM) queued behind it with no
+        # Start: the Stop is recognised as the session's (its AAC player is known from its play), so nothing is built for
+        # the stopped player (no pipeline, no rescue player): the units are dropped (own_drop), not fed
+        wcase("W32_stop_before_unit", [("stop",), ("u", raw)], "libwaa-aacfix.so",
+              "an empty Start, a Stop, then a track queued behind the Stop: no pipeline, no rescue player",
+              lambda sec, hz, st, cap: st.get("path") == "own" and clean(st) and num(st, "own_units") == 0
+              and num(st, "own_drop") == len(raw) and num(st, "own_rx") == len(raw) and num(st, "rescued") == 0
+              and num(st, "own_rebuild") == 0 and num(st, "stops") == 2 and num(st, "ls_n") == 1, pipelines=False)
+        # ... and PCM into the AAC sink after a Stop: nothing handed to the rescue player until the next Start (own_skip)
+        wcase("W33_pcm_after_stop", [("u", pa[:20]), ("stop",), ("u", pb[:40])], "libwaa-aacfix.so",
+              "20 PCM buffers, a Stop, 40 more queued behind it: the 40 never reach the rescue player",
+              lambda sec, hz, st, cap: st.get("path") == "pcm" and clean(st) and num(st, "rescued") == 20
+              and num(st, "own_skip") == 40 * 2 and num(st, "pcm_bytes") == sum(map(len, pa[:20] + pb[:40]))
+              and cap.get("b", 0) == 0 and num(st, "stops") == 2 and num(st, "ls_n") == 1)
         # the stock AAC player fed by the adapter (no offer: the plain adapter of a stock-advert start): the pipeline
         # pointer the cases above compare with is the one its buffers enter (player.c "TEST aac pipeline")
         out, st, text = run_case(args, work, report, "W0_pointer_check", records(work / "w0.frames", raw), 1, True,
@@ -1236,7 +1252,7 @@ def main():
         if fails:
             print(f"FAIL aacfix gate: {len(fails)} case(s)", flush=True)
             return 1
-        print("PASS aacfix gate: T SC SW S VH PH O O2 O3 O4 A B K B2 B3 B4 C D E E2 E3 F P M K2 M2 M3 M4 L M5 G H Q W0-W31 V LQ", flush=True)
+        print("PASS aacfix gate: T SC SW S VH PH O O2 O3 O4 A B K B2 B3 B4 C D E E2 E3 F P M K2 M2 M3 M4 L M5 G H Q W0-W33 V LQ", flush=True)
         return 0
 
 

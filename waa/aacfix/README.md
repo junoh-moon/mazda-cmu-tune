@@ -163,9 +163,13 @@ begins). After a verdict a Start still gets a fresh pipeline, not judged again.
 Stop (the phone's pause; a mute press on this car): the own pipeline goes; the rescue player is stopped first, then
 the AAC player, both on this thread: the stock players of stream 0xa03 share one retry list (`libaap_adplayer.so`
 `listGstBufMedia`, drained by a stop and by a push), so no two stock operations on it may run at once (Codex R01).
-Both stop calls run under one mutex held only across them (never with the adapter's own lock), so the session-end
-stop (session thread: exe 0x35c68 -> 0x4571c -> 0x45740) and a queued phone Stop (media work thread) cannot run them
-at once. `stop_ms_max`: the session's longest; under qemu 0.48-0.71 s in the gates' order (the activation before the first
+The own pipeline's teardown and both stop calls run under one mutex held only across them (the adapter's own lock
+may be taken inside it, never the other way round), so the session-end stop (session thread: exe 0x35c68 -> 0x4571c ->
+0x45740) and a queued phone Stop (media work thread) cannot run them at once, and a second Stop waits until the first
+has joined the pipeline's streaming thread. The session's AAC player is known from its play in an AAC offer, so a Stop
+before its first unit stops the session too: a unit or a PCM buffer queued behind any Stop (or arriving after the
+deinit) builds no pipeline and no rescue player and is answered 0 (units in `own_drop`, PCM in `own_skip`; gate cases
+W32, W33) until the next Start. `stop_ms_max`: the session's longest; under qemu 0.48-0.71 s in the gates' order (the activation before the first
 unit), about 0.88 s in the car's order (the first unit before the activation: the idle AAC player's stock stop then
 waits its full 550 ms; 1.12-1.18 s inside the activation delay), about 1.1 s with refused buffers held. It runs on the
 media sink's own work thread; only the next media Start waits behind it. Expect 860-880 ms on the car.
@@ -234,7 +238,7 @@ Scope of every key (as `aacfix.c` keeps them; a session's values stay until the 
 
 `own_first_ms` is the session's first pipeline only; `win_units win_out` belong to the session in which the verdict
 fell (later sessions of the process show 0 with the process's `verdict`); `sess` is the preload's count of sessions.
-Gate: `waa/tests/aacfix` W0..W31, SC, SW; `waa/tests/receiver` media cases. Fault builds for the gates only: `make
+Gate: `waa/tests/aacfix` W0..W33, SC, SW; `waa/tests/receiver` media cases. Fault builds for the gates only: `make
 OWN_CHAIN="<elements>"` (a chain that cannot be built, one that never outputs, a slow one, a bus error after 5, 100
 or 1500 buffers), `make COLD_MS=<ms>` (the streaming thread stalls at its first buffer), `make STALL_AFTER=<n>`
 (every pipeline gives no PCM after n buffers), `make FAIL_FIRST=<n>` (the first n pipelines give none), `make

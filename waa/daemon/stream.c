@@ -128,19 +128,17 @@ static int reports_path(const struct stream_in *in)
 {
     return (*in->path && strcmp(in->path, "-")) || in->has_own_units;
 }
-/* SPEC3: there is one playback path (own decode -> rescue PCM), so there is no stock health. A healthy
- * own session has 141 fed units, a rescue accept, and at least half of the PCM those units stand for:
- * a unit dropped to bound the queue (own_drop) owes no PCM. A verdict of this session is never health. */
+/* SPEC3: one playback path (own decode -> rescue PCM), so there is no stock health. B02: a healthy own
+ * session has 141 fed units, a rescue accept, at least half of those 141 units' PCM in ABSOLUTE terms,
+ * and a first write to the media device. own_drop is not a denominator: the preload mixes units that
+ * were and were not counted as fed, so own_units - own_drop can reach 0. A decoder that keeps producing
+ * a small fraction is the preload's rebuild/verdict business. A verdict is never health. */
 static int healthy_aac(const struct stream_in *in)
 {
-    long long owed;
     if (strcmp(in->verdict, "-") || strcmp(in->path, "own"))
         return 0;
-    owed = in->own_units - in->own_drop;
-    if (owed < 0)
-        owed = 0;
     return in->own_units >= 141 && in->resc_ok > 0 && in->first_write_ms >= 0 &&
-           in->own_pcm >= owed * 4096 / 2; /* D5: decoded PCM is not enough: sound must reach the device */
+           in->own_pcm >= 141 * 4096 / 2; /* 288768 bytes: half of 141 units at 48 kHz stereo 16 bit */
 }
 /* An aac start (the derived file parsed, the file still aac) whose AAC is seen broken in a session the phone reached:
  * the reason, else 0. Judged at each minute sample of an active session (stream_session_check) and at its end. */

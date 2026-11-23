@@ -1076,10 +1076,15 @@ static void healthy_v3(void)
                       "verdict_why=own-noout own_units=141 own_pcm=288768 own_drop=0 resc_ok=140\n", 0},
         {"path=pcm is not the own path", "aacfix=1 gen=4242 sess=1 advert=aac path=pcm verdict=- "
                       "own_units=141 own_pcm=288768 own_drop=0 resc_ok=140\n", 0},
-        {"100 dropped units, PCM exactly half of the 42 eligible", "aacfix=1 gen=4242 sess=1 advert=aac path=own "
-                      "verdict=- own_units=142 own_pcm=86016 own_drop=100 resc_ok=140 first_write_ms=150\n", 1},
-        {"100 dropped units, PCM one byte short", "aacfix=1 gen=4242 sess=1 advert=aac path=own verdict=- "
-                      "own_units=142 own_pcm=86015 own_drop=100 resc_ok=140\n", 0},
+        {"185 accepted but unrouted units: no device write", "aacfix=1 gen=4242 sess=1 advert=aac path=own "
+                       "verdict=- own_units=185 own_pcm=757760 own_drop=0 resc_ok=140 first_write_ms=-1\n", 0},
+        {"141 fed, 160 dropped, one decoded buffer", "aacfix=1 gen=4242 sess=1 advert=aac path=own "
+                       "verdict=- own_units=141 own_pcm=4096 own_drop=160 resc_ok=140 first_write_ms=150\n", 0},
+        {"160 dropped but half of 141 units decoded: clear", "aacfix=1 gen=4242 sess=1 advert=aac path=own "
+                      "verdict=- own_units=141 own_pcm=288768 own_drop=160 resc_ok=140 first_write_ms=150\n", 1},
+        {"a decoder with a small fraction over many units is the preload's verdict", "aacfix=1 gen=4242 sess=1 "
+                      "advert=aac path=own verdict=- own_units=1410 own_pcm=288768 own_drop=0 resc_ok=140 "
+                      "first_write_ms=150\n", 1},
     };
     for (unsigned i = 0; i < sizeof cases / sizeof *cases; i++) {
         put_strike("n=1 boot=boot-1 pcm=0\n"); unlink(flag_path());

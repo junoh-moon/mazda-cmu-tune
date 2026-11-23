@@ -518,6 +518,7 @@ def level2(r, ok, pin_fail=False, stock=False):
     act = re.search(r"pinned .*\(hashing (\d+) ms, activation (\d+) ms\)", (r.rig.tmp / "waa/log").read_text())
     if not act:
         raise Fail("L2: no activation timing in the shim log")
+    # E2-aac-repair lets the daemon repair before the receiver starts, so this start must be derived.
     want = (("derived", "aac", "ok") if getattr(r, "stream", False) else
             ("stock", "stock", "mode-stock") if getattr(r, "selftest_fail", False) else
             ("stock", "stock", "mode-absent"))

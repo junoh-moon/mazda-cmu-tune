@@ -50,7 +50,8 @@ def wait_for(fn, label, seconds=10, r=None):
             time.sleep(0.025)
         extra = 0 if extended or r is None else r.race_extension(label)
         if not extra:
-            raise AssertionError("timeout waiting for " + label)
+            tail = r.logs_only()[-2000:] if r is not None and hasattr(r, "logs_only") else ""
+            raise AssertionError("timeout waiting for " + label + ("\n" + tail if tail else ""))
         extended, until = True, time.monotonic() + extra
 
 
@@ -177,9 +178,9 @@ class Trial(chain.Run):
             if not fx.read_bytes().endswith(b"\n"):
                 fx.write_bytes(fx.read_bytes() + b"\n")
             derive(fx, "aac", d / "aap-ucp.aac.xml")
-            (d / "stream-mode").write_text(
-                "stock\nwhy=selftest-timeout\n" if getattr(self, "repair", False) else "aac\n")
-            (d / "stream-mode").chmod(0o600)
+            if not getattr(self, "repair", False):  # the repair already wrote aac for this next start
+                (d / "stream-mode").write_text("aac\n")
+                (d / "stream-mode").chmod(0o600)
         if getattr(self, "real_preload", False):
             # the ACTUAL adapter from the ARM build, first in aap_service's LD_PRELOAD as INSTALL writes it
             p = self.rig.dp / "mx5-aa-dr/waa"
@@ -771,10 +772,27 @@ def exercise(r, args, product, scenario):
             # files are kept (D3). The daemon re-runs the test at boot and writes mode aac for NEXT start.
             (d / "aac-selftest").write_text(f"fail why=timeout ms=17000 build={build}\n")
             (d / "aac-selftest").chmod(0o600)
+            mode.write_text("stock\nwhy=selftest-timeout\n")  # INSTALL's settled mode, before the boot repair
+            mode.chmod(0o600)
             r.env["WAA_SELFTEST_BOOT_MS"] = "0"
+            # The boot re-run executes the real payload script with the stock ash. Give it a fast pass
+            # stand-in under a private payload dir; the installer's marker/mode paths stay the same.
+            payload = r.rig.tmp / "selftest-payload"
+            payload.mkdir(exist_ok=True)
+            (payload / "aac-selftest.sh").write_text('#!/bin/sh\necho "pass ms=1 bytes=1"\nexit 0\n')
+            (payload / "aac-selftest.aac").write_bytes(b"placeholder AAC clip")
+            r.env["WAA_PAYLOAD_DIR"] = str(payload)
+    if r.repair:
+        # The shim decides the attribute file once per aap_service lifetime. To prove what the NEXT
+        # start is offered, let the daemon's boot repair finish BEFORE the receiver starts.
+        r.start_daemon()
+        r.logged(r"stream_selftest_result pass .* next=aac", seconds=15)
+        require(mode.read_text() == "aac\n", "the repair pass did not write mode aac: " + mode.read_text())
+        print("STREAM E2-aac-repair: boot re-run passed, mode aac for next start", flush=True)
     if not cold:
         r.stock(args, scenario == "E5a")
-    r.start_daemon()
+    if not r.repair:
+        r.start_daemon()
     if not cold and scenario != "E5a" and r.fault != "early-offer":
         r.logged("ap stations=0", seconds=20)
     if scenario in ("E1", "E2") and not r.fault:
@@ -844,17 +862,6 @@ def exercise(r, args, product, scenario):
         drop = actor.session()
     if scenario == "E2":
         mode = r.rig.dp / "mx5-aa-dr/waa/stream-mode"
-        if r.repair:
-            # Walk the repair end to end: INSTALL settled on timeout (mode stock, derived files kept),
-            # the boot re-run passes and only then writes mode aac for the NEXT start. This start was
-            # decided stock by the shim before the daemon ran; check the mode and the log here, and the
-            # shim's offer at the next session below.
-            r.logged(r"stream_selftest_result pass .* next=aac", seconds=15)
-            require(mode.read_text() == "aac\n", "the repair pass did not write mode aac: " + mode.read_text())
-            st = r.state()
-            require((st.get("xml"), st.get("stream")) == ("stock", "stock"),
-                    f"the running start changed with the repair: {st}")
-            print("STREAM E2-aac-repair: boot re-run passed, mode aac for next start", flush=True)
         if r.variant == "E2-aac-fail":
             _, sinks = stream.services(actor.discovery)
             media = [(ch, c) for ch, c, s, a, _ in sinks if s == "MEDIA"]
@@ -870,7 +877,7 @@ def exercise(r, args, product, scenario):
             st = state_file.read_text() if state_file.exists() else "(no state)"
             require(mode.read_text() == "stock\nwhy=selftest-error\n", "the self-test decision was lifted")
             print(f"STREAM E2-aac-fail: PCM advert, preload {st.strip()}", flush=True)
-        if r.stream and not r.repair:
+        if r.stream:
             # The fake phone received the preload's real AAC-only discovery (ONE media sink, AAC-LC).
             _, sinks = stream.services(actor.discovery)
             media = [(ch, c) for ch, c, s, a, _ in sinks if s == "MEDIA"]

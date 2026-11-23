@@ -791,8 +791,10 @@ static void observe_activation(const struct receiver *s)
             char vpath[256];
             snprintf(vpath, sizeof vpath, "%s/vwin", setting("WAA_AAC_DIR", "/tmp/waa-aac"));
             if (read_text(vpath, vbuf, sizeof vbuf) > 0) {
-                size_t k = strcspn(vbuf, " \n");
-                if (k && k < sizeof vwin) { memcpy(vwin, vbuf, k); vwin[k] = 0; }
+                /* C13: "window=<n>" prints as vwin=<n>; the other states (mismatch, error ...) as they are */
+                const char *v = strncmp(vbuf, "window=", 7) ? vbuf : vbuf + 7;
+                size_t k = strcspn(v, " \n");
+                if (k && k < sizeof vwin) { memcpy(vwin, v, k); vwin[k] = 0; }
             }
             note("projection_activated connected_ms=%lld vwin=%s", (long long)(now - d.connected_at), vwin);
         }

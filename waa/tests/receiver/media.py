@@ -160,13 +160,41 @@ def aac_only(st, sw):
 
 # (label, preload, marker, sessions): each session (sinks the discovery must list, what the phone sends, check of
 # (tone seconds, tone Hz, state, chswap words) -> bool, what the check means)
+OWN = lambda st: st.get("path") == "own" and int(st.get("own_pcm", 0)) > 100000 and st.get("switch") == "0" \
+    and 0 <= int(st.get("own_first_ms", -1)) < 3000 and st.get("verdict") == "-"
 CASES = [
     ("aac-only", "plain", PASS, [
-        ([(4, "AAC_LC")], "aac-cfg", lambda sec, hz, st, sw: sec > 1.0 and 900 < hz < 1150 and aac_only(st, sw)
-         and int(st.get("wrapped", 0)) > 100, "AAC-only advert, the phone's AAC plays")]),
+        ([(4, "AAC_LC")], "aac-raw", lambda sec, hz, st, sw: sec > 1.0 and 900 < hz < 1060 and aac_only(st, sw)
+         and OWN(st) and st.get("defaulted") == "1",
+         "AAC-only advert; the phone's raw units (no configuration) decoded by the own path at 48 kHz")]),
+    ("aac-only-cfg", "plain", PASS, [
+        ([(4, "AAC_LC")], "aac-cfg", lambda sec, hz, st, sw: sec > 1.0 and 900 < hz < 1060 and aac_only(st, sw)
+         and OWN(st) and st.get("configs") == "1", "the same with a codec configuration")]),
     ("aac-only-oem", "oem", PASS, [
-        ([(4, "AAC_LC")], "aac-cfg", lambda sec, hz, st, sw: sec > 1.0 and 900 < hz < 1150 and aac_only(st, sw),
-         "AAC-only advert with oem-aa-mod after the adapter, the phone's AAC plays")]),
+        ([(4, "AAC_LC")], "aac-raw", lambda sec, hz, st, sw: sec > 1.0 and 900 < hz < 1060 and aac_only(st, sw)
+         and OWN(st), "with oem-aa-mod after the adapter, as on the owner's car")]),
+    ("pcm-into-aac", "plain", PASS, [
+        ([(4, "AAC_LC")], "pcm-into-aac", lambda sec, hz, st, sw: sec > 1.0 and 900 < hz < 1150 and aac_only(st, sw)
+         and st.get("path") == "pcm" and int(st.get("rescued", 0)) > 30 and st.get("oversize") == "0",
+         "a phone that sets up PCM on the AAC-only sink: played through the rescue PCM player")]),
+    ("own-fail", "nochain", PASS, [
+        ([(4, "AAC_LC")], "aac-raw", lambda sec, hz, st, sw: sec > 1.0 and 1060 < hz < 1150 and aac_only(st, sw)
+         and st.get("path") == "stock" and st.get("switch") == "1" and int(st.get("wrapped", 0)) > 100
+         and st.get("verdict") == "-", "the own pipeline cannot be built: the stock AAC player plays, same session")]),
+    ("verdict", "plain", PASS, [
+        ([(4, "AAC_LC")], "garbage", lambda sec, hz, st, sw: st.get("switch") == "1" and st.get("verdict") == "aac-dead"
+         and st.get("advert") == "pcm" and sw[:1] == ["pcm-only"],
+         "not AAC: own path then stock path fail: verdict aac-dead, PCM only for later sessions"),
+        ([(4, "PCM")], "pcm", lambda sec, hz, st, sw: sec > 1.0 and 900 < hz < 1150 and st.get("advert") == "pcm",
+         "the next session of the same process lists PCM only (channel 4) and PCM plays")]),
+    ("stop-start", "plain", PASS, [
+        ([(4, "AAC_LC")], "aac-stop-start", lambda sec, hz, st, sw: sec > 1.0 and 900 < hz < 1060 and aac_only(st, sw)
+         and st.get("path") == "own" and st.get("switch") == "0" and st.get("starts") == "2",
+         "a Stop and Start mid-stream on the own path")]),
+    ("two-sessions", "plain", PASS, [
+        ([(4, "AAC_LC")], "aac-raw", lambda sec, hz, st, sw: sec > 1.0 and OWN(st), "session 1: the own path"),
+        ([(4, "AAC_LC")], "aac-raw", lambda sec, hz, st, sw: sec > 1.0 and 900 < hz < 1060 and st.get("path") == "own"
+         and st.get("advert") == "aac", "session 2 of the same process: AAC only again, the own path again")]),
     ("no-selftest", "plain", None, [
         ([(4, "PCM")], "pcm", lambda sec, hz, st, sw: sec > 1.0 and 900 < hz < 1150 and st.get("offer") == "stock"
          and st.get("offer_why") == "selftest" and st.get("advert") == "stock" and not sw,
@@ -200,7 +228,12 @@ def run(args, work, output):
     oem.mkdir(exist_ok=True)
     shutil.copy(Path(args.oem_pkg) / "libpatch-aap_service.so", oem / "libpatch-aap_service.so")
     shutil.copy(Path(args.oem_pkg) / "resources/libpatch.conf", oem / "libpatch.conf")
+    # the own decode path's fault build (Makefile OWN_CHAIN): a chain that cannot be built
+    subprocess.run(["make", "-s", "-C", str(AACFIX), f"OUT={work / 'nochain'}", f"CROSS_COMPILE={prefix}",
+                    "OWN_CHAIN=aacparse ! nosuchdecoder ! audioresample"], check=True)
+    shutil.copy(work / "nochain/libwaa-aacfix.so", work / "libwaa-aacfix-nochain.so")
     preloads = {"plain": "/tmp/libwaa-aacfix.so:/tmp/host_stubs_player.so:/tmp/alsa_pace.so",
+                "nochain": "/tmp/libwaa-aacfix-nochain.so:/tmp/host_stubs_player.so:/tmp/alsa_pace.so",
                 "oem": "/tmp/libwaa-aacfix.so:/tmp/oem/libpatch-aap_service.so:/tmp/host_stubs_player.so:/tmp/alsa_pace.so"}
     for name, pre in preloads.items():  # proot's qemu -E overrides LD_LIBRARY_PATH: set it inside the guest
         (work / f"env_{name}.sh").write_text(f"export HOME=/tmp LD_LIBRARY_PATH={libs} LD_PRELOAD={pre}\n"
@@ -272,8 +305,8 @@ def run(args, work, output):
                     elif send == "pcm-into-aac":  # a phone that sets up PCM on the AAC-only sink
                         stream_to(link, ch, 1, None, pcm[:60])
                     elif send == "garbage":  # not AAC at all: every decoder fails
-                        stream_to(link, ch, 2, None, [bytes((i * 37 + k) % 251 for k in range(300)) for i in range(140)],
-                                  step=21333)
+                        stream_to(link, ch, 2, None, [bytes((i * 37 + k) % 251 for k in range(300)) for i in range(500)],
+                                  step=21333)  # 10.7 s: past the own path's 3 s and the stock path's 5 s
                     elif send == "aac-stop-start":  # the phone pauses mid-stream and resumes
                         stream_to(link, ch, 2, None, units[:70], step=21333, restart=units[70:])
                 finally:

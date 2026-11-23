@@ -333,14 +333,15 @@ def host_video(work, report):
     return ok, text
 
 
-def run_case(args, work, report, name, frames, codec, adapter, extra=(), oem=False):
+def run_case(args, work, report, name, frames, codec, adapter, extra=(), oem=False, lib="libwaa-aacfix.so"):
     for p in (work / "out.raw", work / "waa-aac/state", work / "pushes.txt"):
         if p.exists():
             p.unlink()
-    pre = "/tmp/alsa_pace.so" + (":/tmp/libwaa-aacfix.so" if adapter else "") + (":/tmp/oem/libpatch-aap_service.so" if oem else "")
+    pre = "/tmp/alsa_pace.so" + (f":/tmp/{lib}" if adapter else "") + (":/tmp/oem/libpatch-aap_service.so" if oem else "")
     libs = "/jci/lib:/usr/lib/imx-mm/audio-codec:/usr/lib/imx-mm/parser:/usr/lib:/lib"
     (work / "env.sh").write_text(f"export HOME=/tmp LD_LIBRARY_PATH={libs} LD_PRELOAD={pre}\nexec \"$@\"\n")
     cmd = [args.proot, "-r", str(args.stock), "-w", "/tmp", "-b", f"{work}:/tmp", "-b", f"{work}/data:/data",
+           "-b", f"{work}/waa:/data_persist/mx5-aa-dr/waa",
            "-b", "/dev/null", "-b", "/dev/urandom", "-q", args.qemu, "/bin/sh", "/tmp/env.sh", "/tmp/player",
            f"/tmp/{frames.name}", "androidautoMainAudio", str(codec), *extra]
     r = subprocess.run(cmd, env={"PATH": "/usr/bin:/bin"}, capture_output=True, text=True, timeout=300,
@@ -491,6 +492,12 @@ def main():
         shutil.copy(Path(args.oem) / "resources/libpatch.conf", work / "oem/libpatch.conf")
         cc = args.cross + "gcc"
         subprocess.run(["make", "-s", "-C", str(AACFIX), f"OUT={work}", f"CROSS_COMPILE={args.cross}"], check=True)
+        # the own decode path's fault builds (Makefile OWN_CHAIN): a chain that cannot be built, one that never outputs
+        for name, chain in (("nochain", "aacparse ! nosuchdecoder ! audioresample"),
+                            ("noout", "aacparse ! beepdec ! audioresample ! identity drop-probability=1.0")):
+            subprocess.run(["make", "-s", "-C", str(AACFIX), f"OUT={work / name}", f"CROSS_COMPILE={args.cross}",
+                            f"OWN_CHAIN={chain}"], check=True)
+            shutil.copy(work / name / "libwaa-aacfix.so", work / f"libwaa-aacfix-{name}.so")
         subprocess.run([cc, *ARM, "-fPIC", "-shared", "-o", str(work / "alsa_pace.so"), str(HERE / "alsa_pace.c"),
                         "-ldl"], check=True)
         lib = args.stock / "usr/lib"
@@ -783,11 +790,67 @@ def main():
              and st.get("aac_bytes") == "0" and int(st.get("gap1000", 0)) >= 1 and int(st.get("gap_max", 0)) >= 1100,
              f"Q PCM media with a 1.1 s arrival gap: measured on the PCM media player, with the payload bytes: "
              f"{bad} {summary}")
+        # W: the playback paths of an AAC offer (README "Playback paths"; SPEC.md): one AAC player (the AAC-only
+        # advert), the derived file opened first (player.c offer) with the self-test marker "pass"
+        (work / "waa/aac-selftest").write_text("pass ms=1900 bytes=576000 build=gate\n")
+        f_raw_all = records(work / "rawall.frames", raw)  # Google's phone on an AAC-only sink: no configuration
+        f_resume_raw = work / "resume_raw.frames"
+        f_resume_raw.write_bytes(records(work / "rr1.frames", raw[:70]).read_bytes() + struct.pack("<I", 0xFFFFFFFF)
+                                 + records(work / "rr2.frames", raw[70:]).read_bytes())
+        junk = [bytes((i * 37 + k * 11) % 251 for k in range(300)) for i in range(500)]  # 10.7 s: 3 s own, then 5 s stock
+        f_junk = records(work / "junk.frames", junk)
+        offer = ("0xa03", "alone", "offer")
+
+        def wcase(label, frames, codec, lib, what, check):
+            out, st, text = run_case(args, work, report, label, frames, codec, True, offer, lib=lib)
+            sec, hz = tone(out)
+            keys = ("path", "own_units", "own_pcm", "own_first_ms", "own_err", "own_wait", "rescued", "switch",
+                    "verdict", "wrapped", "defaulted", "configs", "playing", "pcm_starts", "offer", "advert")
+            summary = " ".join(f"{k}={st.get(k)}" for k in keys)
+            need(check(sec, hz, st) and "TEST deinit rc=0" in text,
+                 f"{label} {what}: {sec:.2f} s at {hz:.0f} Hz; {summary}")
+            return st
+
+        num = lambda st, k: int(st.get(k, -9))
+        wcase("W1_own_raw", f_raw_all, 1, "libwaa-aacfix.so",
+              "raw units, no configuration: decoded by the own path at 48 kHz into the rescue PCM player",
+              lambda sec, hz, st: sec > 1.5 and 900 < hz < 1060 and st.get("path") == "own" and num(st, "own_units") == len(raw)
+              and num(st, "own_pcm") > 400000 and 0 <= num(st, "own_first_ms") < 3000 and st.get("switch") == "0"
+              and st.get("defaulted") == "1" and st.get("offer") == "aac" and st.get("verdict") == "-")
+        wcase("W2_own_cfg", f_raw, 1, "libwaa-aacfix.so", "configuration + units: the own path",
+              lambda sec, hz, st: sec > 1.5 and 900 < hz < 1060 and st.get("path") == "own" and num(st, "own_units") == len(raw)
+              and st.get("configs") == "1" and st.get("defaulted") == "0" and st.get("switch") == "0")
+        wcase("W3_own_nochain", f_raw_all, 1, "libwaa-aacfix-nochain.so",
+              "the own pipeline cannot be built: the stock path plays in the same session (switch=1)",
+              lambda sec, hz, st: sec > 1.5 and 1060 < hz < 1150 and st.get("path") == "stock" and st.get("switch") == "1"
+              and num(st, "own_err") >= 1 and num(st, "wrapped") == len(raw) and st.get("verdict") == "-")
+        wcase("W4_own_noout", f_raw_all, 1, "libwaa-aacfix-noout.so",
+              "the own path yields no PCM within 3 s: the stock path plays in the same session (switch=1; the units "
+              "of those 3 s are lost)",
+              lambda sec, hz, st: sec > 0.3 and 1060 < hz < 1150 and st.get("path") == "stock" and st.get("switch") == "1"
+              and num(st, "own_pcm") == 0 and num(st, "own_units") > 0 and num(st, "wrapped") > 0
+              and st.get("verdict") == "-")
+        wcase("W5_both_fail", f_junk, 1, "libwaa-aacfix.so",
+              "not AAC at all: the own path fails, then the stock path does not play within 5 s: verdict aac-dead",
+              lambda sec, hz, st: st.get("switch") == "1" and st.get("verdict") == "aac-dead"
+              and num(st, "verdict_ms") > 0 and st.get("path") == "stock")
+        pcm48 = array.array("h", [int(8000 * math.sin(2 * math.pi * 1000 * i / 48000)) for i in range(48000 * 3)
+                                  for _ in (0, 1)]).tobytes()
+        f_pcm_aac = records(work / "pcm_aac.frames", [pcm48[i:i + 8192] for i in range(0, len(pcm48), 8192)])
+        wcase("W6_pcm_into_aac", f_pcm_aac, 1, "libwaa-aacfix.so",
+              "8192-byte PCM pushed to the AAC player: played through the rescue PCM player (path=pcm)",
+              lambda sec, hz, st: sec > 1.5 and 900 < hz < 1150 and st.get("path") == "pcm" and num(st, "rescued") > 30
+              and st.get("wrapped") == "0" and st.get("oversize") == "0")
+        wcase("W7_own_stop_start", f_resume_raw, 1, "libwaa-aacfix.so",
+              "a Stop and Start mid-stream on the own path: the pipeline rebuilt, the second part (72 units, 1.54 s) "
+              "plays (the file device starts its file again at the reopen: the second part only)",
+              lambda sec, hz, st: sec > 1.4 and 900 < hz < 1060 and st.get("path") == "own"
+              and num(st, "own_units") == len(raw) and st.get("switch") == "0" and st.get("starts") == "2")
         video_case(args, work, report, need)
         if fails:
             print(f"FAIL aacfix gate: {len(fails)} case(s)", flush=True)
             return 1
-        print("PASS aacfix gate: T S VH PH O O2 O3 O4 A B K B2 B3 B4 C D E E2 E3 F P M K2 M2 M3 M4 L M5 G H Q V", flush=True)
+        print("PASS aacfix gate: T S VH PH O O2 O3 O4 A B K B2 B3 B4 C D E E2 E3 F P M K2 M2 M3 M4 L M5 G H Q W1-W7 V", flush=True)
         return 0
 
 

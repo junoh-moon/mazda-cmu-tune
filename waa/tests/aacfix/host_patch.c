@@ -66,6 +66,21 @@ int main(void)
         REPORT(r == cases[k].want && page[2] == cases[k].w0 && page[4] == cases[k].w1 && !strcmp(perm, cases[k].perm),
                "%s: rc %d (want %d), words %08x %08x, %s", cases[k].what, r, cases[k].want, page[2], page[4], perm);
     }
+    /* the codec-list words of the AAC-only advert (chswap.c waa_advert: getter 0x177c8 and 0x177d4) */
+    const uint32_t lstock[2] = {0xe8980003u, 0xe8850003u}, laac[2] = {0xe5980004u, 0xe5850000u};
+    const uintptr_t lat[2] = {(uintptr_t)&page[9], (uintptr_t)&page[12]};
+    for (int fail = 0; fail <= 2; fail++) {
+        syscall(SYS_mprotect, page, (size_t)pg, PROT_READ | PROT_WRITE);
+        page[9] = lstock[0], page[12] = lstock[1];
+        syscall(SYS_mprotect, page, (size_t)pg, PROT_READ | PROT_EXEC);
+        calls = 0, fail_at = fail;
+        int want = fail == 1 ? WAA_PATCH_MPROTECT : fail == 2 ? WAA_PATCH_RESTORE : WAA_PATCHED;
+        int r = waa_patch(lat, laac, lstock, 2);
+        const uint32_t *w = fail ? lstock : laac;
+        REPORT(r == want && page[9] == w[0] && page[12] == w[1],
+               "codec list AAC-only, mprotect call %d refused: rc %d (want %d), words %08x %08x", fail, r, want,
+               page[9], page[12]);
+    }
     const uintptr_t split[2] = {(uintptr_t)&page[2], (uintptr_t)((char *)page + pg)};
     calls = 0, fail_at = 0;
     int r = waa_patch(split, mine, stock, 2);

@@ -5,7 +5,7 @@
  * gst_media_audio_player_init gets the arguments aap_plat_aplayer_init passes; AudioActive (the
  * audio manager's D-Bus call once its path is open) follows the play request.
  *
- *   player <frames> <device> <codec> [<stream> [shared|shared-before|alone] [late]]
+ *   player <frames> <device> <codec> [<stream> [shared|shared-before|alone] [late] [offer]]
  *     frames: repeated [u32le size][bytes] records, pushed in order, 21.333 ms apart (1024 samples
  *     at 48 kHz); a record of size 0xffffffff (no bytes) is a media Stop followed by a Start, as a
  *     pause and resume on the phone gives; 0xfffffffe is the same without the audio manager's
@@ -18,7 +18,9 @@
  *     one activation slot per stream type (gst_media_audio_player_start), which AudioActive activates.
  *     shared-before: the other player is built first, from the same block (the data player started last).
  *     alone: the data player only (as without the word). late: the audio manager's AudioActive comes before the
- *     play request.
+ *     play request. offer: first opens the installer's derived attribute file at its car path, as aap_service does
+ *     at create session (the adapter's offer guard: an AAC offer when the self-test marker says pass), and at the end
+ *     deinits the data player as the stock receiver does at a session's end.
  * Prints "TEST ..." lines; the decoded audio goes to the ALSA stand-in (asound.conf). Writes
  * pushes.txt in the working directory: "p <before> <after> <size>" per push (CLOCK_MONOTONIC us just
  * before and after the call, the clock the adapter reads inside it) and "r" at each Stop/Start. */
@@ -37,6 +39,7 @@ struct player_config { /* the layout the stock library reads (codec word 3, stre
 extern int gst_media_audio_player_init(void **out, void *cb, struct player_config *cfg, void *user);
 extern int gst_media_audio_player_play(void *p, int hi);
 extern int gst_media_audio_player_stop(void *p, int hi);
+extern int gst_media_audio_player_deinit(void *p, int hi);
 extern int aap_plat_aplayer_process_data(void *h, const uint8_t *d, size_t n, uint32_t x, uint32_t ts_lo,
                                          uint32_t ts_hi);
 extern void AudioActive(uint32_t stream, int active);
@@ -58,7 +61,14 @@ int main(int argc, char **argv)
     strncpy(cfg.device, argv[2], sizeof cfg.device - 1);
     void *out[2] = {0, 0}, *other[2] = {0, 0};
     int shared = argc > 5 && !strcmp(argv[5], "shared"), before = argc > 5 && !strcmp(argv[5], "shared-before");
-    int late = argc > 5 && !strcmp(argv[argc - 1], "late");
+    int late = 0, offer = 0;
+    for (int i = 5; i < argc; i++) late |= !strcmp(argv[i], "late"), offer |= !strcmp(argv[i], "offer");
+    if (offer) { /* aap_service's create session: the attribute file (twice: size, then parse) */
+        for (int i = 0; i < 2; i++) {
+            FILE *x = fopen("/data_persist/mx5-aa-dr/waa/aap-ucp.aac.xml", "r");
+            if (x) fclose(x);
+        }
+    }
     uint32_t codec = cfg.codec, other_codec = codec == 1 ? 3 : 1;
     int rc;
     if (before) { /* the other player first, from the block the data player then reuses */
@@ -124,5 +134,6 @@ int main(int argc, char **argv)
     rc = gst_media_audio_player_stop(out[0], (int)(intptr_t)out[1]);
     printf("TEST stop rc=%d\n", rc);
     sleep(1);
+    if (offer) printf("TEST deinit rc=%d\n", gst_media_audio_player_deinit(out[0], (int)(intptr_t)out[1]));
     return 0;
 }

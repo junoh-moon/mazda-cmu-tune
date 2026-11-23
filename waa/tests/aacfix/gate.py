@@ -500,9 +500,10 @@ def main():
         ok, text = host_patch(work, report)
         need(ok, "PH the patch sequence of chswap.c and vwin.c on the host (mprotect failing on request):\n"
              + text.strip())
-        # O: the offer guard, armed
+        # O: the offer guard, armed, on a unit whose own decoder self-test passed (SPEC.md "Interface")
         (work / "waa").mkdir()
         (work / "waa/aap-ucp.aac.xml").write_text("DERIVED\n")
+        (work / "waa/aac-selftest").write_text("pass ms=1900 bytes=576000 build=gate\n")
         for p in (work / "waa-aac/state", work / "waa-aac/chswap"):
             if p.exists():
                 p.unlink()
@@ -519,14 +520,37 @@ def main():
         st = state(work)
         sw = (work / "waa-aac/chswap").read_text().split() if (work / "waa-aac/chswap").exists() else []
         need(r.stdout.count("TEST xml DERIVED") == 2 and st.get("offer") == "aac" and st.get("first") == "pcm"
-             and st.get("armed") == "1" and sw[:2] == ["skip", "why=exe"],
-             f"O the derived attribute file with the slot repair armed: opened as itself twice, offer=aac first=pcm, "
-             f"chswap {sw}: {r.stdout.strip()} {st}")
+             and st.get("armed") == "1" and sw[:2] == ["skip", "why=exe"] and st.get("advert") == "stock"
+             and st.get("offer_why") == "-",
+             f"O the derived attribute file with the slot repair armed and the self-test passed: opened as itself "
+             f"twice, offer=aac first=pcm, advert=stock (not aap_service: nothing to patch), chswap {sw}: "
+             f"{r.stdout.strip()} {st}")
         need("TEST unknown pushes answered -2" in r.stdout and st.get("unknown_media_pushes") == "4"
              and st.get("aac_players") == "0" and st.get("pcm_media_pushes") == "0" and st.get("no_config") == "0",
              f"O pushes to players whose construction the adapter never saw, in an AAC offer: the 4 to the media "
              f"stream counted (unknown_media_pushes), the 3 to guidance not, nothing else counted, the stock push's "
              f"answers unchanged (hy4 R5): {st}")
+        # O2/O3: no AAC offer without this unit's passed self-test: the live file is opened (SPEC.md "Interface")
+        live = (args.stock / "etc/aap_system_attributes_UCP.xml").read_text().splitlines()[0]
+        for label, marker in (("O2", None), ("O3", "fail why=eos ms=900 build=gate\n"), ("O4", "passed\n")):
+            for p in (work / "waa-aac/state", work / "waa-aac/chswap", work / "waa/aac-selftest"):
+                if p.exists():
+                    p.unlink()
+            if marker:
+                (work / "waa/aac-selftest").write_text(marker)
+            r = subprocess.run([args.proot, "-r", str(args.stock), "-w", "/tmp", "-b", f"{work}:/tmp",
+                                "-b", f"{work}/waa:/data_persist/mx5-aa-dr/waa", "-b", "/dev/null", "-q", args.qemu,
+                                "/bin/sh", "/tmp/env.sh", "/tmp/xmlopen", "/data_persist/mx5-aa-dr/waa/aap-ucp.aac.xml"],
+                               env={"PATH": "/usr/bin:/bin"}, capture_output=True, text=True, timeout=120,
+                               start_new_session=True)
+            (report / f"{label}_offer_selftest.log").write_text(r.stdout + r.stderr)
+            st = state(work)
+            need(r.stdout.count("TEST xml " + live) == 2 and st.get("offer") == "stock"
+                 and st.get("offer_why") == "selftest" and st.get("advert") == "stock"
+                 and not (work / "waa-aac/chswap").exists(),
+                 f"{label} self-test marker {marker!r}: the live attribute file opened instead (twice), offer=stock "
+                 f"offer_why=selftest, nothing patched: {r.stdout.strip()[:200]} {st}")
+        (work / "waa/aac-selftest").write_text("pass ms=1900 bytes=576000 build=gate\n")
         n = len(raw)
         out, st, _ = run_case(args, work, report, "A_raw_stock", f_raw, 1, False)
         sec, hz = tone(out)

@@ -155,7 +155,12 @@ static const struct { const char *derived, *live; } g_xml[] = {
     {WAA_STREAM_DIR "/aap-ucp.aac.xml", WAA_ETC_DIR "/aap_system_attributes_UCP.xml"},
     {WAA_STREAM_DIR "/aap-plain.aac.xml", WAA_ETC_DIR "/aap_system_attributes.xml"}};
 static int g_offer, g_first; /* g_mx: 0 the derived file never opened, 1 AAC offered, 2 kept stock; 1 AAC first */
-int waa_chswap(void);      /* chswap.c */
+static const char *g_offer_why = "-"; /* g_mx: why the live file was opened (slot-unarmed, selftest, advert) */
+static int g_advert;                  /* g_mx: WAA_ADVERT_* in force (chswap.c) */
+enum { WAA_ADVERT_STOCK, WAA_ADVERT_AAC, WAA_ADVERT_PCM }; /* as in chswap.c */
+static const char *const g_advert_name[] = {"stock", "aac", "pcm"};
+int waa_advert(int mode);  /* chswap.c */
+int waa_aap_exe(void);     /* chswap.c */
 int waa_state_write(const char *name, const char *buf, size_t n); /* state.c */
 
 static long long mono_ms(void)
@@ -232,13 +237,14 @@ static void publish_locked(void)
         "no_config=%u wrapped=%u adts=%u oversize=%u push_fail=%u errors=%u playing=%u start_ms=%lld "
         "playing_ms=%lld pcm_media_pushes=%u aac_bytes=%llu pcm_bytes=%llu audio_ms=%llu gap200=%u gap1000=%u "
         "gap_max=%lld gap_at=%lld unit_ms=%lld push_wait=%u wait_run=%u armed=%d pcm_starts=%u slot_moved=%u "
-        "reactivated=%u offer=%s first=%s defaulted=%u asc=%s unknown_media_pushes=%u unplayed=%u\n",
+        "reactivated=%u offer=%s first=%s defaulted=%u asc=%s unknown_media_pushes=%u unplayed=%u advert=%s "
+        "offer_why=%s\n",
         (int)getpid(), n_push && n_play && n_watch && n_parse, C.aac_players, C.pcm_media_players, C.starts,
         C.configs, C.bad_config, C.no_config, C.wrapped, C.adts, C.oversize, C.push_fail, C.errors, C.playing,
         C.start_ms, C.playing_ms, C.pcm_media_pushes, C.aac_bytes, C.pcm_bytes, C.audio_ms, C.gap_short, C.gap_long,
         C.gap_max, C.gap_at, C.unit_ms, C.push_wait, C.wait_run, g_slot.player != 0, C.pcm_starts, C.slot_moved,
         C.reactivated, g_offer == 1 ? "aac" : g_offer == 2 ? "stock" : "-", g_offer != 1 ? "-" : g_first ? "aac" : "pcm", C.defaulted,
-        C.asc[0] ? C.asc : "-", C.unknown_media_pushes, C.unplayed);
+        C.asc[0] ? C.asc : "-", C.unknown_media_pushes, C.unplayed, g_advert_name[g_advert], g_offer_why);
     if (n < 0 || n >= (int)sizeof b) return; /* never a cut line (the longest is about 800 bytes) */
     if (!waa_state_write("state", b, (size_t)n)) g_dirty = 0;
 }
@@ -517,6 +523,19 @@ EXPORT unsigned gst_bus_add_watch(void *bus, bus_fn func, void *user)
 }
 
 /* ---- the offer guard: aap_service opens the attribute file the shim chose ---------------------- */
+#ifndef WAA_SELFTEST /* only the host test moves it */
+#define WAA_SELFTEST WAA_STREAM_DIR "/aac-selftest"
+#endif
+/* the installer's decoder self-test on this unit (SPEC.md "Interface"): the marker's first word is "pass" */
+static int selftest_passed(void)
+{
+    char b[16] = "";
+    int fd = open(WAA_SELFTEST, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0) return 0;
+    ssize_t n = read(fd, b, sizeof b - 1);
+    close(fd);
+    return n >= 4 && !memcmp(b, "pass", 4) && (n == 4 || b[4] == ' ' || b[4] == '\n');
+}
 EXPORT FILE *fopen(const char *path, const char *mode)
 {
     if (!n_fopen) {
@@ -526,15 +545,22 @@ EXPORT FILE *fopen(const char *path, const char *mode)
     for (unsigned k = 0; path && k < sizeof g_xml / sizeof *g_xml; k++) {
         if (strcmp(path, g_xml[k].derived)) continue;
         int e = errno;
+        int passed = selftest_passed(); /* read before our mutex: no file I/O under it here */
         pthread_mutex_lock(&g_mx);
-        if (!g_slot.player) { /* no repair, no AAC advert: the live file it was derived from */
-            path = g_xml[k].live;
-            if (g_offer != 2) { g_offer = 2; publish_locked(); }
-        } else if (!g_offer) { /* once per process; a second open (the stock code reads the size first) changes nothing */
-            g_offer = 1;
-            g_first = waa_chswap();
+        if (!g_offer) { /* once per process; a second open (the stock code reads the size first) follows the first */
+            /* the AAC offer needs the slot repair, this unit's own decoder self-test, and the AAC-only advert */
+            g_offer_why = !g_slot.player ? "slot-unarmed" : !passed ? "selftest" : "-";
+            if (g_offer_why[0] == '-') {
+                g_advert = waa_advert(WAA_ADVERT_AAC);
+                /* in aap_service the advert must be AAC only (the old "both sinks" advert is not offered); another
+                 * process (the gates' drivers) has no advert to patch */
+                if (g_advert != WAA_ADVERT_AAC && waa_aap_exe()) g_offer_why = "advert";
+            }
+            g_offer = g_offer_why[0] == '-' ? 1 : 2;
+            g_first = g_advert == WAA_ADVERT_AAC;
             publish_locked();
         }
+        if (g_offer == 2) path = g_xml[k].live; /* no AAC advert: the live file it was derived from */
         pthread_mutex_unlock(&g_mx);
         errno = e;
         break;

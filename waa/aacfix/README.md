@@ -60,32 +60,41 @@ player, activation before play), L (the stock single-player behaviour), P (one p
 
 Offer guard: aap_service parses the attribute file the shim handed to `aap_create_session` once per start, at create
 session, opening it with `fopen` (its `ales_osal_fopen`, also for the size). The adapter exports `fopen`: when the path
-is one of the installer's derived files (`/data_persist/mx5-aa-dr/waa/aap-ucp.aac.xml`, `aap-plain.aac.xml`) and the
-slot repair is NOT armed in this process, the live file it was derived from (`/etc/aap_system_attributes_UCP.xml`,
-`/etc/aap_system_attributes.xml`) is opened instead (`offer=stock`; the daemon's row says `why=slot-unarmed`): an AAC
-advert without the repair is the v1.6.3 silent case, and this is the last point before the receiver reads the
-advert, in the process that holds the repair. Armed: the derived file is opened as asked (`offer=aac`), and chswap
-runs once. Every other path passes through. The installer derives the files only on the pinned
-`usr/lib/libaap_adplayer.so` (`aa-dr/packaging/common.sh` `WAA_PLAYER_SHA256`). Gate cases S (unarmed, host) and O
-(armed, qemu).
+is one of the installer's derived files (`/data_persist/mx5-aa-dr/waa/aap-ucp.aac.xml`, `aap-plain.aac.xml`), AAC is
+offered (`offer=aac`) only when, in this process, (1) the slot repair is armed, (2) this unit's decoder self-test
+passed: `/data_persist/mx5-aa-dr/waa/aac-selftest` begins with the word `pass` (SPEC.md "Interface"; written by the
+installer and the daemon), and (3) in aap_service, the AAC-only advert below is in force. Otherwise the live file it
+was derived from (`/etc/aap_system_attributes_UCP.xml`, `/etc/aap_system_attributes.xml`) is opened instead
+(`offer=stock`, `offer_why=slot-unarmed|selftest|advert`). The decision is taken at the first open and kept for the
+process (the stock code opens the file twice: size, then parse). Every other path passes through. The installer
+derives the files only on the pinned `usr/lib/libaap_adplayer.so` (`aa-dr/packaging/common.sh` `WAA_PLAYER_SHA256`).
+Gate cases S (unarmed, host), O (armed, self-test passed), O2 O3 O4 (no marker, `fail ...`, `passed`: the live file).
 
-AAC first (`chswap.c`): with the AAC advert, the receiver's media codec list is [PCM_48KHZ_2, AAC_LC_48KHZ_2] and
-`CCAudioSink::cc_audiosink_init` (0x45b14) registers each media sink on a channel fixed by its codec (`mov r6,#15` for
-AAC at 0x46238, `mov r6,#4` for PCM at 0x46240); the ServiceDiscoveryResponse lists services by channel id, so the
-stock order is PCM (4) before AAC (15). When the offer guard lets the derived file through, chswap exchanges the two
-immediates in the running aap_service (pinned executable: first PT_LOAD at 0x8000 R+X size 0x1e3668, ET_EXEC, entry
-0x16d10, and the media codec branch 0x461fc..0x4620b plus both assignments; mprotect, two stores, mprotect back,
-`__clear_cache`; the pinned-build check and this sequence are one hidden copy in `chswap.c` that `vwin.c` uses too,
-`waa_aap_exe`, `waa_pinned_text`, `waa_patch`, whose failure paths gate case PH drives): the AAC sink is listed first on channel 4, the PCM sink on 15 (`first=aac`; `/tmp/waa-aac/chswap`
-`aac-first`, else `mismatch`, `error why=...`, `skip why=exe`). The parse comes long before any session builds its
-sinks (the owner's car: 49.1 s and 75.8 s), so no thread runs that code meanwhile. The guidance sink (channel 5) and
-everything else of both media sinks stay as they were. Proof: `waa/tests/receiver` media cases (the stock
-aap_service with this adapter and the real player; the phone sets up either sink and the tone plays).
+AAC-only advert (`chswap.c` `waa_advert`): the phone keeps one sink per audio stream and over Wi-Fi prefers PCM when
+both are offered, so AAC must be the ONLY media sink. CoreController::cc_init zeroes a two-word array on its stack
+(0x390b0/0x390b4), fills it through AAPConfigurations::aap_config_get_audio_config (0x1757c; its media case ends at
+0x177c4..0x177d4 with `ldm r8,{r0,r1}` / `stm r5,{r0,r1}`, r8 = the attribute list [PCM_48KHZ_2, AAC_LC_48KHZ_2] of the
+derived file) and hands it to `CCAudioSink::cc_audiosink_init` (0x39160), which stops at the first zero entry as for
+a stock one-entry list; the getter runs at every session. AAC only (`advert=aac`, `/tmp/waa-aac/chswap` `aac-only`):
+0x177c8 `e8980003` -> `e5980004` (`ldr r0,[r8,#4]`) and 0x177d4 `e8850003` -> `e5850000` (`str r0,[r5]`): [AAC, 0];
+and the channel words `mov r6,#15`/`mov r6,#4` at 0x46238/0x46240 exchanged so the AAC sink sits on channel 4, the
+stock media channel. PCM only (`advert=pcm`, `pcm-only`; applied at a verdict, for every LATER session of the
+process): 0x177c8 back to `e8980003`, 0x177d4 `e5850000`: [PCM, 0], channel words back to stock (PCM on 4).
+Pinned executable (first PT_LOAD at 0x8000 R+X size 0x1e3668, ET_EXEC, entry 0x16d10), the getter's five words
+0x177c4..0x177d4 (each patched word stock or ours), the media codec branch 0x461fc..0x4620b and the channel words
+(stock or swapped); otherwise `mismatch` and nothing changes. The list is patched first (a failure there:
+`error why=<page|mprotect|restore> step=list`, nothing advertised differently, and the offer guard opens the live
+file: `offer_why=advert`); a failed channel step keeps the list (`aac-only error ... step=channel`: the one media sink
+on channel 15). The sequence (`waa_aap_exe`, `waa_pinned_text`, `waa_patch`: mprotect, stores, mprotect back,
+`__clear_cache`) is one hidden copy that `vwin.c` uses too; gate case PH drives its failure paths. The parse comes
+long before any session builds its sinks (the owner's car: 49.1 s and 75.8 s). Guidance (channel 5) and the other
+sinks are untouched. Proof: `waa/tests/receiver` media cases.
 
 Counters: `/tmp/waa-aac/state` (one line: `starts configs bad_config no_config wrapped adts oversize push_fail
 errors playing start_ms playing_ms aac_players pcm_media_players pcm_media_pushes aac_bytes pcm_bytes audio_ms
 gap200 gap1000 gap_max gap_at unit_ms push_wait wait_run armed pcm_starts slot_moved reactivated offer first
-defaulted asc unknown_media_pushes unplayed`;
+defaulted asc unknown_media_pushes unplayed advert offer_why`; `advert`: `aac` (AAC only), `pcm` (PCM only after a
+verdict) or `stock` (unpatched); `offer_why`: why the live file was opened (`-` none);
 `pcm_starts`: plays of the PCM media player; `offer`/`first`: `-` until the derived file was opened;
 `unknown_media_pushes`: in an AAC offer, pushes to a media-stream (0xa03) player whose construction the adapter did
 not see, so its AAC passed raw and nothing else counted: a fingerprint or wrapping change; guidance and voice

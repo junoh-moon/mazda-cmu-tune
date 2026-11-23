@@ -597,7 +597,7 @@ class Storage(unittest.TestCase):
     ORDINARY = {"admission_wait", "ap_child_reap_pending", "ap_supervisor_still_live", "bca", "bca_bad_signal",
                 "bca_idle", "bca_query", "bca_ready", "bca_refused", "bca_signal_seen", "lapse", "listen_address",
                 "listen_ready", "listen_reconcile", "listen_reply", "listen_sent", "recovery_wait",
-                "rfcomm_second"}
+                "rfcomm_second", "stream_pcm_vote", "stream-aac3", "stream_stop", "video_worst"}
     BULK = {"cpu", "irq", "memory", "task", "tcp", "wlan"}
     RECEIPT = {"oem_keep", "oem_keep_dir", "oem_keep_floor", "oem_keep_pruned", "oem_keep_stopped"}
     # note("%s", row) sites: the kinds their rows start with (checked against the sources' literals below)
@@ -855,13 +855,15 @@ class Storage(unittest.TestCase):
             if verdict != "3" and re.search(r"\d{7,}", line):
                 bad["digits", zone] += 1
             # The product's own never-list spellings ("ifcName = wlan0" is an interface).
-            if re.search(r"(?i)name:|name=|name :|linkkey|EntryLogInfo|devmgrID|ATPRINT|\+CL(CC|IP)", line):
+            if re.search(r"(?i)\bname:|\bname=|name :|linkkey|EntryLogInfo|devmgrID|ATPRINT|\+CL(CC|IP)", line):
                 bad["name/key/AT", zone] += 1
         print(f"\nreal corpus: {len(seen)} segments, {len(data)} bytes, kept {len(kept)}: {sorted(zones.items())}",
               flush=True)
         self.assertEqual(bad, collections.Counter(), "privacy invariant broken (counts by kind and zone)")
         recorded = {"AAPVIDEO": 400, "BCA": 227, "BDS": 516, "BLM_AAPA": 2541, "BLM_TIME": 122, "BLUEGO": 203,
-                    "Generic": 93, "MMUI_ANDROIDAUTO": 895, "NMS": 100, "Std": 1351, "kernel": 12}
+                    "Generic": 93, "MMUI_ANDROIDAUTO": 895, "NMS": 100, "Std": 1351, "kernel": 12,
+                    # H10: below-hook audio evidence (narrow word match, measured on this corpus).
+                    "AUDIO_MGR": 580, "VBS_BUS_AM": 109}
         # Zones of single events, too few lines for a share: present, nothing more.
         # hostapd (cmu-20261122-slhx, the first wireless session in a stock
         # segment): "wlan0: STA <phone MAC> WPA: group key handshake completed
@@ -1200,14 +1202,14 @@ class Storage(unittest.TestCase):
     def test_video_gap_context_fits_the_row_at_the_largest_values(self):
         """The longest video_gap row a car session can write (ten-digit times, seven-digit sizes, RTO and
         RTT at TCP's 120 s ceiling, a seven-digit queue) with its context stays within storage.c's
-        384-byte row, the context within 150 bytes, cut only between fields."""
+        384-byte row, the context within 180 bytes (H9 adds idle), cut only between fields."""
         rows = self.context_rows("65500/99999/9999999/999/99999/999/99999/1/9999999/99999", "max")
         self.assertEqual(len(rows), 1)
         context = rows[0].split(" quiet=9999999 ", 1)[1].rstrip("\n")
-        self.assertLessEqual(len(context), 150, context)
+        self.assertLessEqual(len(context), 180, context)
         # cut between fields: the receive queue (last) goes first
         self.assertRegex(context, r"^ps=1 bt=1 st=-4 kbps=99999/99999/99999 tmo=15/15/15 rtx=\d+/\d+/\d+ "
-                                  r"rto=120000/120000/120000 rtt=120000/120000/120000 una=9999/9999/9999$")
+                                  r"rto=120000/120000/120000 rtt=120000/120000/120000 una=9999/9999/9999")
         self.assertLess(len(rows[0]), 384)
         self.assertTrue(rows[0].endswith("\n"))
 
@@ -1224,7 +1226,7 @@ class Storage(unittest.TestCase):
         "hz": 4, "playing": 1, "key": 1, "context": 151, "advert": 5, "path": 5, "session": 8,
         "stream_selftest": 64, "stream_selftest_result": 4, "gen": 5, "sess": 8, "switch_why": 12,
         "own_sched": 15, "own_aff": 10, "boot": 36, "n": 1, "u7": 7, "l10": 10,
-        "own_fail": 9, "strike_boot": 5, "xml_why": 15, "strike_why": 23,
+        "own_fail": 9, "strike_boot": 5, "xml_why": 15, "strike_why": 23, "commit": 4,
     }
     FIELD = {  # field name -> width class, per conversion of that field in order
         "aac_frames": "counter", "aac_starts": "counter", "gap200": "counter", "gap1000": "counter",
@@ -1244,6 +1246,10 @@ class Storage(unittest.TestCase):
         "idle_err": "counter", "own_err": "counter", "verdict": "why", "verdict_ms": "time", "boot": "boot", "n": "n",
         "strike": "n", "own_rebuild": "u7", "stop_ms_max": "l10", "dev_nz": "l10", "own_nz": "u7",
         "own_skip": "u7", "own_fail": "own_fail", "strike_boot": "strike_boot", "pcm": "n", "first_why": "why",
+        "stops": "u7", "rx": "u7", "act_ms": "l10", "act_max": "l10",
+        "dur": "l10", "stop_ms": "l10", "units": "u7", "commit": "commit",
+        "in": "counter", "out": "counter", "pi": "n", "pcm_vote": "n",
+        "dur": "l10", "stop_ms": "l10", "units": "u7",
     }
     # The preload saturates every numeric state key (U7/L10 in aacfix.c:publish_locked), so the stream rows
     # carry bounded counts, not the %u envelope the conservative classes above assume. Using the real widths
@@ -1256,6 +1262,7 @@ class Storage(unittest.TestCase):
         "resc_wait": "u7", "own_wait": "u7", "own_drop": "u7", "own_cpu_ms": "u7", "first_write_ms": "l10",
         "win_units": "u7", "win_out": "l10", "xrun": "u7", "own_q_max": "u7", "own_rebuild": "u7",
         "stop_ms_max": "l10", "dev_nz": "l10", "own_nz": "u7", "own_nz0": "u7", "own_skip": "u7",
+        "stops": "u7", "rx": "u7", "act_ms": "l10", "act_max": "l10",
     }
     TAILS = {  # the optional %s fields at a row's end: their longest text
         # a stock start never rewrites the mode, so xml_why and write=failed cannot both be on this row
@@ -1263,7 +1270,7 @@ class Storage(unittest.TestCase):
         "stream-aac": [" sample=minute"], "stream-aac2": [" sample=minute"],
         "vwin": [" video_pid=99999", " excused=", "shim-identity-changed", " write=failed"],
         "resources": [" temp_c=-99 temp_ms=999"],
-        "video_gap": [" ", "x" * 150],
+        "video_gap": [" ", "x" * 180], "video_worst": [" ", "x" * 80],
     }
 
     def row_max(self, kind, fmt):
@@ -1293,6 +1300,69 @@ class Storage(unittest.TestCase):
             index += 1
         return len("1" * 11 + " ") + len("".join(out)) + 1
 
+    def test_minute_sync_after_all_minute_rows(self):
+        """H1: the single minute fsync must come AFTER every minute row. Today
+        stream_minute_row() writes the AAC evidence after log_sync(), so a power
+        cut in that minute loses the whole minute's audio rows."""
+        main = (Path(__file__).resolve().parents[2] / "daemon/main.c").read_text()
+        fn = re.search(r"static void minute_sample\([^)]*\)\s*\{(.*?)\n\}", main, re.S)
+        self.assertIsNotNone(fn, "minute_sample not found")
+        body = fn.group(1)
+        self.assertEqual(body.count("log_sync()"), 1, "one fsync per minute, not one per row")
+        keys = ("resource_sample", "stream_session_check", "stream_minute_row", "log_sync")
+        for key in keys:
+            self.assertIn(key + "(", body, f"minute_sample lost {key}")
+        pos = {key: body.index(key + "(") for key in keys}
+        self.assertLess(pos["resource_sample"], pos["log_sync"], "the resources row must precede the sync")
+        self.assertLess(pos["stream_session_check"], pos["log_sync"], "the verdict row must precede the sync")
+        self.assertLess(pos["stream_minute_row"], pos["log_sync"], "the AAC rows must precede the sync")
+
+    def test_early_sample_is_one_timer_edge_and_one_extra_sync(self):
+        """H2/H3: the early sample is armed on the daemon's existing activation
+         * and wired-detection edges, runs on its main timer (never a stock
+         * thread or a new poll), and issues one extra log_sync counted in logw."""
+        main = (Path(__file__).resolve().parents[2] / "daemon/main.c").read_text()
+        self.assertGreaterEqual(main.count("d.next_early = now + 20000"), 1, "wireless activation edge")
+        self.assertGreaterEqual(main.count("d.next_early = wpp_now_ms() + 20000"), 1, "wired detection edge")
+        fn = re.search(r"if \(d\.next_early && \(d\.active \|\| d\.wired\)\) \{(.*?)\n        \}", main, re.S)
+        self.assertIsNotNone(fn, "early sample is not on the main poll")
+        body = fn.group(1)
+        self.assertIn("stream_early_sample(", body)
+        self.assertEqual(body.count("log_sync()"), 1, "one extra sync, not one per row")
+        self.assertIn("d.next_early = 0", body, "one sample per session")
+
+    def test_link_formatter_cannot_silently_drop_late_fields(self):
+        """H15: link_minute()'s private buffer is smaller than the writer's row
+        cap, and its `at` accumulator uses snprintf's would-be length, so an
+        unexpectedly wide value can make the next size argument underflow and
+        silently lose the late `sta`/`cpu_ms` fields."""
+        resources = (Path(__file__).resolve().parents[2] / "daemon/resources.c").read_text()
+        fn = re.search(r"static void link_minute\([^)]*\)\s*\{(.*?)\n\}", resources, re.S)
+        self.assertIsNotNone(fn, "link_minute not found")
+        body = fn.group(1)
+        m = re.search(r"char row\[(\d+)\]", body)
+        self.assertIsNotNone(m, "link_minute's private buffer")
+        self.assertGreaterEqual(int(m.group(1)), 384, "the private buffer is smaller than the row cap")
+        self.assertIn("at < (int)sizeof row", body)
+        self.assertRegex(body, r"if \(at > \(int\)sizeof row - 1\).*at = \(int\)sizeof row - 1",
+                         "the accumulator is not clamped before the next snprintf")
+
+    def test_cpu_at_the_stutter_is_sampled_once_a_second(self):
+        """H9: one small /proc/stat read per active second (in link_second,
+         * which the 1 s poll calls only while a session runs), carried in the
+         * gap context as idle= and in the minute task row as top=."""
+        resources = (Path(__file__).resolve().parents[2] / "daemon/resources.c").read_text()
+        fn = re.search(r"static void link_second\([^)]*\)\s*\{(.*?)\n\}", resources, re.S)
+        self.assertIsNotNone(fn, "link_second not found")
+        self.assertEqual(fn.group(1).count("stat_idle(r->idle)"), 1, "exactly one stat read per second")
+        context = re.search(r"const char \*video_gap_context\([^)]*\)\s*\{(.*?)\n\}", resources, re.S)
+        self.assertIsNotNone(context, "video_gap_context not found")
+        self.assertIn('" idle=', context.group(1))
+        task = re.search(r"static void task_row\([^)]*\)\s*\{(.*?)\n\}", resources, re.S)
+        self.assertIsNotNone(task, "task_row not found")
+        self.assertIn('" top=', task.group(1))
+        self.assertIn("!d[j].watched", task.group(1), "top= must name unwatched tasks only")
+
     def test_no_row_can_be_cut(self):
         """storage.c cuts a row at 383 bytes on flash (char line[384] with the newline): a cut row mis-parses,
         worse than a missing field. Each row kind at its widest must fit (hy4 item 2, adv14b2 codex Row
@@ -1301,7 +1371,7 @@ class Storage(unittest.TestCase):
         daemon = Path(__file__).resolve().parents[2] / "daemon"
         widest = {}
         for file, kind in (("stream.c", "stream"), ("stream.c", "stream-repair"), ("stream.c", "stream-aac"),
-                           ("stream.c", "stream-aac2"), ("stream.c", "stream_verdict"), ("stream.c", "stream_verdict_stale"), ("stream.c", "stream_strike"),
+                           ("stream.c", "stream-aac2"), ("stream.c", "stream-aac3"), ("stream.c", "stream_stop"), ("video.c", "video_worst"), ("stream.c", "stream_verdict"), ("stream.c", "stream_verdict_stale"), ("stream.c", "stream_strike"),
                            ("stream.c", "stream_mode_write_failed"), ("stream.c", "stream_selftest"),
                            ("stream.c", "stream_selftest_result"), ("stream.c", "stream_selftest_repair"),
                            ("stream.c", "stream_lowered"), ("vwin.c", "vwin"),
@@ -1328,7 +1398,8 @@ class Storage(unittest.TestCase):
         widest["video"] = 12 + len(
             f"video transport=wireless n={c3} idle={c3} lost=99999 in={c3}/{c3}/{c3}/{c3} out={c3}/{c3}/{c3}/{c3}"
             f" in_lt={c3}/{c3}/{c3}@{t} out_lt={c3}/{c3}/{c3}@{t} all={c3}/{c3}/{c3}/{c3} zero={c3}/{c3}@{t}"
-            f" frames=99999/99999 burst_kib=99999@{t} fmax_kib=9999 b500={c3}/99999@{t} span=9999") + 1
+            f" frames=99999/99999 burst_kib=99999@{t} fmax_kib=9999 b500={c3}/99999@{t} span=9999"
+            f" g={c3}/{c3}/{c3} keys={c3}") + 1
         # link (resources.c link_minute): kbit/s 5 digits, a queue 7, minute deltas 7, signal -100, six
         # driver_state reads a minute, BCA statuses 2 digits, the daemon's CPU ms of a minute 5
         d7 = "9" * 7
@@ -1589,7 +1660,7 @@ class Storage(unittest.TestCase):
             minute = (int(row.split()[0]) - start + 59999) // 60000
             per_minute[minute][kind] += len(row)
         ordinary = collections.Counter()
-        events = ("video_gap", "video_out_gaps", "bca", "oem_keep")
+        events = ("video_gap", "video_out_gaps", "video_worst", "bca", "oem_keep")
         for minute in range(3, 30):
             for kind, size in per_minute[minute].items():
                 if kind not in events:

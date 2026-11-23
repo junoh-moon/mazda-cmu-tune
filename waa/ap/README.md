@@ -76,3 +76,13 @@ runs the recorded line through it under qemu, where it fails only at the netlink
 lacks fails while parsing. To lower the floor the car's rows would need to show the phone not dozing while streaming
 (`ps=` near 0 on the `link` rows) with timeouts still left; to remove it, `to=` per minute not falling while
 `retrans_segs` per minute rises.
+
+## Measurement completeness (phase 8): the skipped channel-switch probe
+
+`chsw_probe n/a why=no-station ms=<n>` is now written on an otherwise silent orderly
+stop when no station is joined. Before this the helper returned without a row, so a
+reader could not tell "the probe was not tried" from "the probe failed". The row is an
+AP-start/stop event on the daemon's log; a drive that ends with a power cut never reaches
+the teardown, so the power-cut case still has no probe row by design. All failure-path
+evidence that echoes a command's output (`oneline`) or kernel lines (`start_evidence`)
+masks MAC addresses and IPv4 addresses before `log()` forwards them to `daemon.log`.

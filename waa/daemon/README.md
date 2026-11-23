@@ -472,3 +472,37 @@ are known:
   video fails every session of a start; short sessions days apart never add up); a `misses=` line an earlier
   build left in `video-window` is ignored.
 The running start never changes; the daemon never creates the file. Gate: `make -C waa test-vwin`.
+
+## Measurement completeness (phase 8): rows, scope and power-cut loss
+
+All rows below are written by the daemon into `daemon.log`. A row is *durable* only after
+the next `log_sync()`: the minute's single fsync is now **after** all its rows (H1), and
+the early sample adds one extra sync (counted in `resources logw=`). A power cut can lose
+the unsynced tail. `gen` is the `aap_service` pid, `sess` its session count; `sample=` is
+`early` (20 s after activation/wired detection), `minute` or `end` (end rows are absent
+after a power cut). Every value is under 24 characters; every row fits the 383-byte cut.
+
+| row | keys | scope | written | a power cut loses |
+|---|---|---|---|---|
+| `stream-aac`, `stream-aac2` | the two path-evidence rows below; `sample=early\|minute` added | session | early, each minute, end | the current unsynced minute; an early sample keeps the first 20 s |
+| `stream-aac3 gen sess starts stops rx aac_bytes pcm_bytes audio_ms gap200 gap1000 gap_max gap_at act_ms act_max own_fail own_nz0 pi pcm_vote sample session` | arrival bytes, gaps, activation delay, PI, phone-pcm vote shadow | session | early, end; the minute form keeps only `starts aac_bytes audio_ms gap200 gap1000 gap_max gap_at act_ms own_nz0` | nothing after the last synced sample; before phase 8 all of it was end-only |
+| `stream-repair ... [sample=early]` | slot repair, ASC, armed/offer/first, idle stock errors | session | early and end | the end copy only |
+| `stream_stop gen sess n dur act_ms stop_ms units own_nz0 own_nz dev_nz resc_wait session` | a finished Start (a jump of `n` folds several) | Start | 1 s poll when `ls_n` grows, ≤6/minute | a Start unfinished at the cut; earlier finished Starts already on flash |
+| `stream_verdict ... dev_nz act_ms commit=<ok\|fail>` | verdict evidence and strike/mode write result | process/session | 1 s poll, end | none once the row was synced; `commit` tells whether strike 2's mode write landed |
+| `stream selftest ... / stream_selftest ...` | boot's saved mode and why, strike+PCM state, `strike_boot=same\|other` | boot | daemon start | nothing (durable files); the boot of the mode write is not known (no boot stamp in `stream-mode`) |
+| `video ... g=<over100>/<250>/<500> keys=<n>` | arrival-gap deltas and key frames | session | each minute | the current minute |
+| `video_worst sid at in out kib <context>` | one sub-10-fps non-idle second, context capped at 80 B | minute | at most one per minute | the current minute's stutter second |
+| `projection_activated connected_ms vwin=<state>` | video window in force | session | activation | nothing (the row is event-durable) |
+| `ap arp_first seen=1 flags=<hex>` | a neighbour was seen — never its address | AP start | event | nothing |
+| `waa_selftest_attempts=<n>`, `waa_selftest_first=<line>` in `installed.txt`; five state files in the SAVE LOGS archive | INSTALL attempts/first result; `stream-mode`, `video-window`, `aac-selftest`, `aac-strike`, `payload.sha256` | install/export | INSTALL / SAVE LOGS | nothing once written (files are durable) |
+
+Corrections to older readings: a verdict from an earlier session prints `verdict=prev`; on
+`path=own` the stock player's `aac_starts`, `playing`, `push_wait` and `wait_run` print `-`;
+a measured 0 ms `own_first_ms`/`first_write_ms` is `0`, not `-1`; the phone-pcm run is
+written at the first minute sample (once per session), not only at the end.
+
+Cap of the 16 KiB OEM tail: AUDIO_MGR state-change lines, VBS_BUS_AM mute lines and the
+Std `::ADSINK_CB::`/`::AUDIO_SINK::` modules are now kept; see the phase 8 report for the
+measured ~1,493 B/min and the narrowing used.
+
+Gate: `make -C waa test` (stream, storage, video, daemon, guard).

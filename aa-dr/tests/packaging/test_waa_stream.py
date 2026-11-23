@@ -331,6 +331,11 @@ class Stream(w.WithGuard):
         self.assertLess(second, lines.index('Compressed audio: on'))
         self.assertEqual(self.marker(), 'pass ms=1899 bytes=534376 build=' + self.marker_build() + '\n')
         self.assertEqual((self.files(), self.mode()), (AAC, 'aac\n'))
+        # H12: the durable record says how many attempts this INSTALL made and
+        # what the FIRST one answered; the marker itself keeps its format.
+        installed = (self.base / 'installed.txt').read_text()
+        self.assertIn('waa_selftest_attempts=2\n', installed)
+        self.assertIn('waa_selftest_first=fail why=timeout ms=1900\n', installed)
 
     def test_selftest_timeout_then_error_is_final(self):
         state = self.root.parent / 'selftest-attempts'

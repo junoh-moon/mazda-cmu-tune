@@ -2,6 +2,7 @@
 import fcntl
 import hashlib
 import os
+import re
 import shlex
 import shutil
 import subprocess
@@ -33,6 +34,18 @@ class WirelessEvidence(unittest.TestCase):
         secret = b'04b29257ce26cf170f4493ac5dd65912'
         (private / 'credentials').write_bytes(b'Mazda-AA-fixture\n' + secret + b'\n')
         (private / 'launch.log').write_text('receipt refused\n')
+        # H13: the five state files that decide what a session actually did
+        # must be exported at SAVE LOGS. None holds a credential (checked by
+        # waa_public_file below); their formats are fixed by the daemon.
+        state_rows = {
+            'stream-mode': 'aac\nwhy=-\n',
+            'video-window': '8\n',
+            'aac-selftest': 'pass ms=10 bytes=100 build=' + secret[:12].decode() + '\n',
+            'aac-strike': 'n=1 boot=boot-1 pcm=0 why=own-noout\n',
+            'payload.sha256': 'a' * 32 + '  waa-daemon\n',
+        }
+        for name, text in state_rows.items():
+            (private / name).write_text(text)
         for directory in (f.base / 'backups' / 'old', f.base / 'waa'):
             directory.mkdir()
             (directory / 'credentials').write_bytes(secret)
@@ -66,7 +79,29 @@ class WirelessEvidence(unittest.TestCase):
             self.assertGreater(len(rotated), 32768)
             self.assertEqual(tar.extractfile(f.member(tar, 'wireless/shim-log.1')).read(), rotated)
             self.assertEqual(tar.extractfile(f.member(tar, 'wireless/decision-last.txt')).read(), b'decision')
+            for name, text in state_rows.items():
+                self.assertEqual(tar.extractfile(f.member(tar, 'wireless/' + name)).read().decode(), text, name)
             self.assertEqual(tar.extractfile(f.member(tar, 'wireless/decision-startup.txt')).read(), startup)
+
+    def test_child_log_export_masks_mac_and_ip(self):
+        """H14: the AP child logs (hostapd, udhcpd) carry the peer's MAC and the
+        phone's leased IP. The awk that screens them for the export must mask
+        both, not drop only credential lines. Run the REAL awk text from
+        waa_export.sh, so a change of the filter changes this test."""
+        script = (Path(__file__).resolve().parents[2] / 'packaging/waa_export.sh').read_text()
+        m = re.search(r'tail -c "\$cap" "\$file" \| awk[^\n]*\'(.*?)\'\s*>\s*"\$wireless/\$member"',
+                      script, re.S)
+        self.assertIsNotNone(m, 'the child-log screening awk changed shape')
+        awk = m.group(1)
+        sample = ('wlan0: STA 6a:11:22:33:44:55 WPA: group key handshake completed (RSN)\n'
+                  'wlan0: AP-STA-CONNECTED 6a:11:22:33:44:55\n'
+                  'udhcpd: sending OFFER of 192.168.53.100\n')
+        out = subprocess.run(['awk', '-v', 'creds=/dev/null', '-v', 'cap=32768', '-v', 'bytes=100', awk],
+                             input=sample, capture_output=True, text=True, check=True).stdout
+        self.assertNotIn('6a:11:22:33:44:55', out)
+        self.assertIn('xx:xx:xx:xx:xx:xx', out)
+        self.assertNotIn('192.168.53.100', out)
+        self.assertIn('x.x.x.x', out)
 
     def test_dead_daemon_is_recorded_with_its_last_row(self):
         # adv2 E6: SAVE LOGS says the daemon was not running, quotes its last

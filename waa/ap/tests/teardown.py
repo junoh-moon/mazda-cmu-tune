@@ -169,11 +169,13 @@ with tempfile.TemporaryDirectory(prefix="waa-ap-teardown-") as tmp:
     no_probe(rows, since)
     unchanged(rows)
 
-    # No station at the stop: no probe, and the one try is kept for later.
+    # No station at the stop: no probe, and the one try is kept for later,
+    # but the skip is now a row on flash (H11) instead of a silent return.
     reset()
     since = calls_since()
     rows, _ = session(d, owner, [stop, arp], phone=False)
-    no_probe(rows, since)
+    assert "waa-ap: chsw_probe n/a why=no-station" in rows, rows
+    assert "--ch-switch-probe" not in (d / "calls").read_text()[since:], since
     assert not mark.exists()
 
     # Not an owner's stop (no daemon.stop: the shutdown's SIGTERM, the

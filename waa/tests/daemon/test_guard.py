@@ -200,7 +200,8 @@ with tempfile.TemporaryDirectory(prefix="waa-g-") as root:
     assert "sta event=connected sta=1 suppressed=0" in text, text
     assert text.count("sta event=") == 8, text  # burst bound
     assert "sta_summary connected=2 disconnected=12 psk_mismatch=1 rejected=0 ap_disabled=0 suppressed=7 stations=2 events=attached" in text, text
-    assert "arp_first ip=192.168.53.100 flags=0x2" in text and text.count("arp_first") == 1, text
+    assert "arp_first seen=1 flags=0x2" in text and text.count("arp_first") == 1, text
+    assert "192.168.53.100" not in text and "10.0.0.7" not in text and "arp_first ip=" not in text, text
     assert "receiver_rule packets=3 at=first-nonzero" in text, text
     assert "receiver_rule packets=3 at=release" in text, text
     assert PHONE not in text and "6a:11" not in text, text

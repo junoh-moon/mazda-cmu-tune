@@ -71,6 +71,9 @@ with tempfile.TemporaryDirectory(prefix="waa-ap-safety-") as tmp:
     assert "FIXTURE-NETWORK-NAME" not in r.stderr, r.stderr
     for row in ("kernel [ 31.5] wl12xx: ERROR No SSID in beacon!", "kernel [ 31.6] wlan0: new bssid"):
         assert row in r.stderr, (row, r.stderr)
+    # H14: a kernel line that carries a station MAC must not put it on flash.
+    assert "02:10:20:30:40:50" not in r.stderr, r.stderr
+    assert "kernel [ 31.6] wlan0: new bssid xx:xx:xx:xx:xx:xx" in r.stderr, r.stderr
     assert (d / "hostapd-stdin").read_text() == "/dev/null", (d / "hostapd-stdin").read_text()
     (d / "fail-hostapd").unlink()
     (d / "hostapd-state").write_text("COUNTRY_UPDATE")

@@ -1017,7 +1017,7 @@ class Trial(unittest.TestCase):
         self.logged("activation_fallback sent=1 connected_ms=14805 ")
         self.shim.activated = 1
         self.shim.save()
-        self.logged("projection_activated connected_ms=14805")
+        self.logged("projection_activated connected_ms=14805 vwin=-")
         self.advance(.195)
         self.assertEqual(self.log().count("activation_fallback sent="), 1)
 
@@ -3129,7 +3129,7 @@ class Trial(unittest.TestCase):
             self.assertNotIn("link kbps=", self.log(), "per-second values written before the minute")
         per_second = sampled()[before:]
         self.assertEqual(sorted(p.rsplit("/", 1)[1] for p in per_second),
-                         ["driver_state", "last_signal"] + ["rx_bytes"] * 3, per_second)
+                         ["driver_state", "last_signal"] + ["rx_bytes"] * 3 + ["stat"] * 3, per_second)  # H9: one /proc/stat read per active second
         # The receive aggregation agreement can start after the association row
         # (car, 2026-11-23: rxba=0 read 11 s before the first video frame): it is
         # read again once a minute and written when it changed.

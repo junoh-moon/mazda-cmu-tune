@@ -76,7 +76,11 @@ static const char *const keys[] = {"pid", "starts", "wrapped", "errors", "push_f
 enum { NKEYS = sizeof keys / sizeof *keys, K_OWN_FIRST = 26, K_VERDICT_MS = 29, K_OLD = 31,
        K_GEN = 31, K_SESS, K_RESC_OK, K_RESC_WAIT, K_OWN_DROP, K_OWN_CPU, K_FIRST_WRITE, K_WIN_UNITS, K_WIN_OUT,
        K_XRUN, K_OWN_Q_MAX, K_OWN_REBUILD, K_STOP_MS_MAX, K_DEV_NZ, K_OWN_NZ, K_OWN_SKIP, K_OWN_NZ0 };
+static char g_state_line[2048]; /* H2/H3: this session's state line, for the additive preload keys */
+static long long g_last_ls_n;      /* H4: the last finished-Start count published by the poll */
+static unsigned g_stop_rows;       /* H4: at most six stop rows a minute (reset by the minute sample) */
 static long long base[NKEYS];   /* the adapter's counters at the end of the previous session */
+static int g_present[NKEYS];    /* H6: the key was in this state line, so a measured 0 stays 0 (not -1) */
 static int g_has_own_units;  /* the state carried own_units= (a path is reported even when it is zero) */
 static long long base_start; /* start_ms already judged */
 static long long base_gap_at; /* the longest gap already reported (its stamp) */
@@ -260,9 +264,14 @@ static void counters(long long v[NKEYS], long long *start_ms, long long *playing
     snprintf(path, sizeof path, "%s/state", setting("WAA_AAC_DIR", "/tmp/waa-aac"));
     if (read_text(path, buf, sizeof buf) <= 0) {
         g_has_own_units = 0;
+        g_state_line[0] = 0;
         return;
     }
-    for (unsigned i = 0; i < NKEYS; i++) field(buf, keys[i], &v[i]);
+    snprintf(g_state_line, sizeof g_state_line, "%s", buf);
+    for (unsigned i = 0; i < NKEYS; i++) {
+        int rc = field(buf, keys[i], &v[i]);
+        g_present[i] = !rc;
+    }
     {
         long long dummy;
         g_has_own_units = !field(buf, "own_units", &dummy);
@@ -341,6 +350,7 @@ static long long live_producer_pid(void)
 static const char *g_lowered;
 static char g_lowered_buf[24]; /* a verdict string read from the state file must outlive the call */
 static char g_watch_gen[16] = "-";
+static char g_pcm_voted_key[64]; /* H7: gen/sess whose phone-pcm run was already written at a minute */
 static int fresh_verdict(const char *gen, long long sess)
 {
     long long pid = strtoll(gen, NULL, 10);
@@ -561,7 +571,8 @@ static void finish_lowering(void)
 /* Record one strike for a verdict of the live producer. Called by the 1 s poll and by the end path with
  * the same freshness rule; the flag makes the two calls idempotent for this boot. */
 static int record_verdict(const char *why, long long at, const char *session, const char *gen, long long sess,
-                          long long win_units, long long win_out, long long own_nz, long long own_nz0, int already_fresh)
+                          long long win_units, long long win_out, long long own_nz, long long own_nz0,
+                           long long dev_nz, long long act_ms, int already_fresh)
 {
     /* D7: the per-boot flag is checked FIRST: fresh_verdict() walks /proc for the live producer, and after a
      * strike is recorded no further verdict can count this boot, so the 1 s poll must not pay that cost. */
@@ -576,22 +587,28 @@ static int record_verdict(const char *why, long long at, const char *session, co
     } else if (n < 1)
         n = 1;
     int ok = !strike_write_backed(n, g_boot, pcm, why);
+    /* H5: one row says whether the strike AND (at n=2) the mode write committed. */
+    const char *commit = ok ? "ok" : "fail";
+    if (n >= 2) {
+        if (!mode_aac())
+            commit = ok ? "ok" : "fail"; /* a power cut had already finished the lowering */
+        else {
+            finish_lowering();
+            commit = g_lowered ? "ok" : "fail";
+        }
+    }
+    if (ok)
+        strike_flag_set();
     if (!ok)
         note("stream_verdict why=%s strike=%d at=%lld session=%s write=failed", why, n, at, session);
     else
-        /* c242069: own_nz = non-zero PCM accepted since the rescue player's activation, own_nz0 =
-         * non-zero PCM decoded in this Start. Both are Start-scoped absolutes; they distinguish the two
-         * not-routed cases. They fit here (max ~212 B); on stream-aac2 a 16-byte own_nz0= would reach
-         * 385 B and cut sample=minute, so that row keeps only own_nz. */
+        /* c242069/H5: own_nz = non-zero PCM accepted since the rescue player's activation,
+         * own_nz0 = non-zero PCM decoded in this Start, dev_nz = device frames in the window,
+         * act_ms = the activation delay. All Start-scoped absolutes. */
         note("stream_verdict why=%s first_why=%s strike=%d at=%lld session=%s win_units=%lld win_out=%lld "
-             "own_nz=%lld own_nz0=%lld gen=%s sess=%lld", why, first_why, n, at, session, win_units, win_out,
-             own_nz, own_nz0, gen, sess);
-    /* B10: the flag and the lowered mark are completion marks: set them only after their write succeeded,
-     * so a transient I/O error can be retried with backoff instead of losing this boot's verdict. */
-    if (ok)
-        strike_flag_set();
-    if (n >= 2)
-        finish_lowering();
+             "own_nz=%lld own_nz0=%lld dev_nz=%lld act_ms=%lld gen=%s sess=%lld commit=%s",
+             why, first_why, n, at, session, win_units, win_out, own_nz, own_nz0, dev_nz, act_ms, gen, sess,
+             commit);
     return n;
 }
 
@@ -605,6 +622,7 @@ int stream_offer_start(void)
     if (base[K_SESS] > 0)
         g_watch_sess = base[K_SESS];
     g_poll_aac = mode_aac(); /* the poll's one read per second is off in a stock start */
+    g_last_ls_n = 0; /* H4: the finished-Start tally starts with this offer */
     return g_poll_aac;
 }
 
@@ -615,6 +633,7 @@ static int gather(struct stream_in *in_, long long v[NKEYS], int accepted, int c
 {
     struct stream_in in;
     char shim[2048], path[256];
+    long long extra;
     memset(&in, 0, sizeof in);
     snprintf(in.xml, sizeof in.xml, "-");
     snprintf(in.mode, sizeof in.mode, "-");
@@ -630,6 +649,14 @@ static int gather(struct stream_in *in_, long long v[NKEYS], int accepted, int c
     int have = !mode_read(mode_path(), in.file_mode, &in.misses);
     if (!have) snprintf(in.file_mode, sizeof in.file_mode, "-");
     counters(v, &in.start_ms, &in.playing_ms, &in.gap_max, &in.gap_at, &in.unit_ms, &in.wait_run);
+    /* H2/H3: preload keys P1/P2/P4 absent from an older adapter read 0 (or -1 for a latency). */
+    in.act_ms = in.act_max = -1;
+    field(g_state_line, "stops", &in.stops);
+    field(g_state_line, "rx", &in.rx);
+    field(g_state_line, "act_ms", &in.act_ms);
+    field(g_state_line, "act_max", &in.act_max);
+    if (!field(g_state_line, "pi", &extra))
+        in.pi = extra != 0;
     if (v[0] != base[0]) memset(base, 0, sizeof base); /* aap_service restarted: its counts restarted */
     long long *d[NKEYS] = {0, &in.starts, &in.wrapped, &in.errors, &in.push_fail, &in.oversize, &in.no_config,
                           &in.bad_config, &in.pcm_media_players, &in.pcm_media_pushes, &in.aac_bytes,
@@ -653,8 +680,10 @@ static int gather(struct stream_in *in_, long long v[NKEYS], int accepted, int c
         if (i == K_GEN) continue; /* gen is the string in gen[], not a numeric field */
         *d[i] = absolute_key(i) ? v[i] : (v[i] - base[i] > 0 ? v[i] - base[i] : 0);
     }
-    in.own_first_ms = v[K_OWN_FIRST] ? v[K_OWN_FIRST] : -1; /* a latency and a stamp, not per-session deltas */
-    in.first_write_ms = v[K_FIRST_WRITE] > 0 ? v[K_FIRST_WRITE] : -1;
+    /* H6: a latency of 0 ms is a measurement, not an unavailable value; only an absent
+     * (or rejected) key becomes -1. A real 0 ms stamped by the preload is otherwise lost. */
+    in.own_first_ms = g_present[K_OWN_FIRST] ? v[K_OWN_FIRST] : -1; /* a latency, not a per-session delta */
+    in.first_write_ms = g_present[K_FIRST_WRITE] ? v[K_FIRST_WRITE] : -1;
     in.verdict_ms = v[K_VERDICT_MS];
     in.has_own_units = g_has_own_units;
     putword(in.advert, sizeof in.advert, g_words[W_ADVERT]);
@@ -675,6 +704,12 @@ static int gather(struct stream_in *in_, long long v[NKEYS], int accepted, int c
     int pcm_session = in.wireless && in.accepted && !strcmp(in.path, "pcm") &&
                       (in.pcm_bytes > 0 || in.rescued > 0) && !in.own_units && !frames && !strcmp(in.verdict, "-");
     in.pcm_run = pcm_session ? pcm + 1 : 0;
+    if (in.pcm_run) {
+        char key[64];
+        snprintf(key, sizeof key, "%s/%lld", in.gen, in.sess);
+        if (!strcmp(key, g_pcm_voted_key))
+            in.pcm_run = pcm; /* already written by a minute sample of this session */
+    }
     *in_ = in;
     return have;
 }
@@ -684,24 +719,53 @@ static int gather(struct stream_in *in_, long long v[NKEYS], int accepted, int c
  * strike helpers above: a verdict now sets them only after the canonical mode write succeeded. */
 static int g_check_failed;
 
+/* H4: the 1 s poll keeps reading the state after this boot's strike; only the
+ * freshness check's /proc walk is skipped. A finished Start is latched in the
+ * preload's ls_* keys; a jump of n folds several Starts into one row. */
+static void stream_stop_rows(const char *buf, const char *session)
+{
+    long long n = 0, dur = 0, act = -1, stop = -1, units = 0, nz0 = 0, nz = 0, dev = 0, wait = 0;
+    char gen[16] = "-";
+    field(buf, "ls_n", &n);
+    if (n <= g_last_ls_n || g_stop_rows >= 6)
+        return;
+    field(buf, "ls_dur", &dur);
+    field(buf, "ls_act", &act);
+    field(buf, "ls_stop", &stop);
+    field(buf, "ls_units", &units);
+    field(buf, "ls_nz0", &nz0);
+    field(buf, "ls_nz", &nz);
+    field(buf, "ls_dev", &dev);
+    field(buf, "ls_wait", &wait);
+    word(buf, "gen", gen, sizeof gen);
+    long long sess = 0;
+    field(buf, "sess", &sess);
+    note("stream_stop gen=%s sess=%lld n=%lld dur=%lld act_ms=%lld stop_ms=%lld units=%lld "
+         "own_nz0=%lld own_nz=%lld dev_nz=%lld resc_wait=%lld session=%s",
+         gen, sess, n, dur, act, stop, units, nz0, nz, dev, wait, session);
+    g_last_ls_n = n;
+    g_stop_rows++;
+}
+
 /* A verdict in the LIVE producer's state is recorded at once by the 1 s poll (with the transport as its
  * label). The poll reads one small file; the strike's own I/O is in the child/child-safe helper above. */
 void stream_verdict_check(const char *session)
 {
-    /* D7: once this boot has a strike, no verdict in this boot can count: skip the state read and the
-     * freshness check (/proc walk) for the rest of the boot. */
+    static char stale_key[64]; /* one row per (gen,sess), not one per second */
+    char path[256], buf[2048], why[24] = "-", gen[16] = "-", verdict_why[24] = "-";
+    long long ms = 0, sess = 0, units = 0, out = 0, nz = 0, nz0 = 0, devnz = 0, act = 0;
+    snprintf(path, sizeof path, "%s/state", setting("WAA_AAC_DIR", "/tmp/waa-aac"));
+    if (read_text(path, buf, sizeof buf) <= 0)
+        return;
+    stream_stop_rows(buf, session);
+    /* D7/H4: once this boot has a strike, no verdict in this boot can count:
+     * skip the freshness check's /proc walk, but not the state read above. */
     if (g_lowered || !g_poll_aac || g_flag_at_start || !access(flag_path(), F_OK)) {
         /* the strike is already recorded (or this is a restart): a cut may still have left the durable
          * n=2 with mode aac. Retry that one write with backoff, without another self-test or verdict. */
         finish_lowering();
         return;
     }
-    static char stale_key[64]; /* one row per (gen,sess), not one per second */
-    char path[256], buf[2048], why[24] = "-", gen[16] = "-", verdict_why[24] = "-";
-    long long ms = 0, sess = 0, units = 0, out = 0, nz = 0, nz0 = 0;
-    snprintf(path, sizeof path, "%s/state", setting("WAA_AAC_DIR", "/tmp/waa-aac"));
-    if (read_text(path, buf, sizeof buf) <= 0)
-        return;
     if (word(buf, "verdict", why, sizeof why) || !strcmp(why, "-"))
         return;
     field(buf, "verdict_ms", &ms);
@@ -712,6 +776,8 @@ void stream_verdict_check(const char *session)
     field(buf, "win_out", &out);
     field(buf, "own_nz", &nz); /* Start-scoped: unlike the lifetime counters, read as absolute */
     field(buf, "own_nz0", &nz0);
+    field(buf, "dev_nz", &devnz); /* H5: Start-scoped device evidence */
+    field(buf, "act_ms", &act);
     word(buf, "gen", gen, sizeof gen);
     word(buf, "verdict_why", verdict_why, sizeof verdict_why);
     char key[64];
@@ -723,7 +789,8 @@ void stream_verdict_check(const char *session)
         note("stream_verdict_stale gen=%s sess=%lld verdict=%s session=%s", gen, sess, why, session);
         return;
     }
-    record_verdict(strcmp(verdict_why, "-") ? verdict_why : why, ms, session, gen, sess, units, out, nz, nz0, 1);
+    record_verdict(strcmp(verdict_why, "-") ? verdict_why : why, ms, session, gen, sess, units, out, nz, nz0,
+                   devnz, act, 1);
 }
 
 /* The full path evidence in two key rows (one row would pass the writer's 384-byte cut): the same keys at
@@ -731,15 +798,23 @@ void stream_verdict_check(const char *session)
  * an own session: it is NOT a decoder fault and is never added to aac_err. */
 static void stream_aac_rows(const struct stream_in *in, const char *when, const char *session)
 {
-    const char *tail = !strcmp(when, "minute") ? " sample=minute" : "";
+    const char *tail = !strcmp(when, "minute") ? " sample=minute"
+                     : !strcmp(when, "early") ? " sample=early" : "";
     if (!strcmp(in->advert, "-") && !strcmp(in->path, "-") && !in->own_units && !in->own_pcm && !in->rescued &&
         !in->switched && !strcmp(in->verdict, "-") && !strcmp(in->offer_why, "-") && !in->own_wait && !*when)
         return;
+    /* H6: the verdict is latched for the life of the aap_service process. Its stamp does not change
+     * across later sessions, so an unchanged verdict_ms (delta 0 against the previous session) is
+     * from an earlier session and is marked `prev` rather than presented as this session's verdict. */
+    const char *verdict = in->verdict;
+    if (strcmp(verdict, "-") && in->verdict_ms > 0 && in->verdict_ms == base[K_VERDICT_MS] &&
+        in->sess > base[K_SESS])
+        verdict = "prev";
     note("stream-aac gen=%s sess=%lld advert=%s path=%s own_units=%lld own_pcm=%lld own_skip=%lld "
          "own_first_ms=%lld own_err=%lld own_wait=%lld rescued=%lld resc_ok=%lld resc_wait=%lld switch=%lld "
          "switch_why=%s verdict=%s verdict_why=%s offer_why=%s session=%s%s", in->gen, in->sess, in->advert,
          in->path, in->own_units, in->own_pcm, in->own_skip, in->own_first_ms, in->own_err, in->own_wait,
-         in->rescued, in->resc_ok, in->resc_wait, in->switched, in->switch_why, in->verdict, in->verdict_why,
+         in->rescued, in->resc_ok, in->resc_wait, in->switched, in->switch_why, verdict, in->verdict_why,
          in->offer_why, session, tail);
     note("stream-aac2 gen=%s sess=%lld verdict_ms=%lld own_drop=%lld own_cpu_ms=%lld first_write_ms=%lld "
          "win_units=%lld win_out=%lld xrun=%lld own_q_max=%lld own_rebuild=%lld stop_ms_max=%lld dev_nz=%lld "
@@ -749,13 +824,65 @@ static void stream_aac_rows(const struct stream_in *in, const char *when, const 
          in->own_sched, in->own_aff, !strcmp(in->path, "own") ? in->errors : 0, session, tail);
 }
 
-void stream_minute_row(const char *session)
+/* H3: the arrival evidence that today only the end row carries, on a third
+ * key row written at the early sample, each minute and at the end. `pcm_vote`
+ * is a shadow of the phone-pcm run (the committed vote stays in the strike
+ * file). A short drive ending in a power cut still has these numbers. */
+static void stream_aac3_row(const struct stream_in *in, const char *when, const char *session)
+{
+    if (!strcmp(when, "minute")) {
+        /* H3: the once-per-session constants go in the early and end rows only.
+         * The minute form stays narrow enough for the 70% car-minute budget. */
+        note("stream-aac3 starts=%lld aac_bytes=%lld audio_ms=%lld gap200=%lld gap1000=%lld gap_max=%lld "
+             "gap_at=%lld act_ms=%lld own_nz0=%lld sample=%s session=%s",
+             in->starts, in->aac_bytes, in->audio_ms, in->gap200, in->gap1000, in->gap_max, in->gap_at,
+             in->act_ms, in->own_nz0, when, session);
+        return;
+    }
+    note("stream-aac3 gen=%s sess=%lld starts=%lld stops=%lld rx=%lld aac_bytes=%lld pcm_bytes=%lld "
+         "audio_ms=%lld gap200=%lld gap1000=%lld gap_max=%lld gap_at=%lld act_ms=%lld act_max=%lld "
+         "own_fail=%s own_nz0=%lld pi=%d pcm_vote=%d sample=%s session=%s",
+         in->gen, in->sess, in->starts, in->stops, in->rx, in->aac_bytes, in->pcm_bytes, in->audio_ms,
+         in->gap200, in->gap1000, in->gap_max, in->gap_at, in->act_ms, in->act_max, in->own_fail,
+         in->own_nz0, in->pi, in->pcm_run, when, session);
+}
+
+/* H3: the slot-repair/configuration evidence once at the early sample and at
+ * the end (not only at the end, which a power cut never reaches). One writer. */
+static void stream_repair_row(const struct stream_in *in, const char *when)
+{
+    struct stream_out out;
+    stream_decide(in, &out);
+    const char *tail = !strcmp(when, "early") ? " sample=early" : "";
+    note("stream-repair media_player=%s slot_moved=%lld reactivated=%lld armed=%s offer=%s first=%s "
+         "defaulted=%lld asc=%s unknown=%lld%s", out.player, in->slot_moved, in->reactivated, in->armed,
+         in->offer, in->first, in->defaulted, in->asc, in->unknown_media_pushes, tail);
+}
+
+/* H2: one early sample per session, 20 s after activation (main.c's timer),
+ * on the daemon's existing timer path - never a stock thread or a new poll.
+ * main.c issues the one extra log_sync() after these rows (counted in logw). */
+void stream_early_sample(const char *session)
 {
     struct stream_in in;
     long long v[NKEYS];
     if (!gather(&in, v, 1, 1, session))
         return;
+    stream_aac_rows(&in, "early", session);
+    stream_aac3_row(&in, "early", session);
+    if (strcmp(in.offer, "-") || in.slot_moved || in.reactivated)
+        stream_repair_row(&in, "early");
+}
+
+void stream_minute_row(const char *session)
+{
+    struct stream_in in;
+    long long v[NKEYS];
+    g_stop_rows = 0; /* H4: a fresh credit of six stop rows each minute */
+    if (!gather(&in, v, 1, 1, session))
+        return;
     stream_aac_rows(&in, "minute", session);
+    stream_aac3_row(&in, "minute", session);
 }
 
 /* The minute sample of an active wireless OR wired session (main.c): the same freshness rule as the 1 s poll,
@@ -768,13 +895,24 @@ void stream_session_check(const char *session)
     if (g_lowered || g_check_failed || !gather(&in, v, 1, 1, session)) return;
     if (strcmp(in.verdict, "-") && in.verdict_fresh)
         record_verdict(strcmp(in.verdict_why, "-") ? in.verdict_why : in.verdict, in.verdict_ms, session,
-                       in.gen, in.sess, in.win_units, in.win_out, in.own_nz, in.own_nz0, 1);
+                       in.gen, in.sess, in.win_units, in.win_out, in.own_nz, in.own_nz0, in.dev_nz, in.act_ms, 1);
     if (g_lowered) return;
     {
         int n, pcm;
         char boot[48], why[24];
         strike_read(&n, boot, &pcm, why);
         strike_clear_healthy(&in, &n, &pcm);
+        /* H7: a phone-pcm vote reaches flash at the first minute sample, not
+         * only at an orderly end (a drive ends with a power cut). pcm_run is
+         * the saved count + 1, so after this write the file already holds it:
+         * the next minute of the same session writes nothing. */
+        if (in.wireless && in.pcm_run > pcm) {
+            if (strike_write_backed(n, boot, in.pcm_run, why)) {
+                note("stream_pcm_vote write=failed n=%d pcm=%d", n, in.pcm_run);
+            } else {
+                snprintf(g_pcm_voted_key, sizeof g_pcm_voted_key, "%s/%lld", in.gen, in.sess);
+            }
+        }
     }
     const char *bad = broken(&in);
     if (!bad) return;
@@ -795,7 +933,7 @@ void stream_session_end(int accepted, int connected, const char *session)
     /* the end path uses exactly the poll's freshness rule: an old verdict cannot undo a fresh INSTALL */
     if (strcmp(in.verdict, "-") && in.verdict_fresh) {
         int n = record_verdict(strcmp(in.verdict_why, "-") ? in.verdict_why : in.verdict, in.verdict_ms, session,
-                               in.gen, in.sess, in.win_units, in.win_out, in.own_nz, in.own_nz0, 1);
+                               in.gen, in.sess, in.win_units, in.win_out, in.own_nz, in.own_nz0, in.dev_nz, in.act_ms, 1);
         in.strike_n = n;
     }
     /* the adapter keeps the longest gap per player: it is this session's only if it ended after the last row's */
@@ -809,6 +947,7 @@ void stream_session_end(int accepted, int connected, const char *session)
     if (g_lowered) out.why = g_lowered; /* lowered during the session: the file already says it */
     g_lowered = 0;
     g_check_failed = 0;
+    g_pcm_voted_key[0] = 0; /* the end closes this session: its next vote (if any) is another one */
     {
         int n, pcm, cleared_pcm = 0;
         char boot[48], why[24];
@@ -840,19 +979,30 @@ void stream_session_end(int accepted, int connected, const char *session)
         snprintf(tail, sizeof tail, " xml_why=%s", in.xml_why);
     else if (changed && !wrote)
         snprintf(tail, sizeof tail, " write=failed");
-    note("stream mode=%s xml=%s media=%s aac_frames=%lld aac_err=%lld aac_starts=%lld playing=%d next=%s why=%s "
+    /* H6: on the own path the stock player is idle; its starts/PLAYING/refusal counters
+     * describe work we did not do. Print '-' instead of presenting them as ours. */
+    int own = !strcmp(in.path, "own");
+    char aac_starts[24], playing[8], push_wait[24], wait_run[24];
+    if (own) {
+        strcpy(aac_starts, "-"); strcpy(playing, "-"); strcpy(push_wait, "-"); strcpy(wait_run, "-");
+    } else {
+        snprintf(aac_starts, sizeof aac_starts, "%lld", in.starts);
+        snprintf(playing, sizeof playing, "%d", (int)in.playing);
+        snprintf(push_wait, sizeof push_wait, "%lld", in.push_wait);
+        snprintf(wait_run, sizeof wait_run, "%lld", in.wait_run);
+    }
+    note("stream mode=%s xml=%s media=%s aac_frames=%lld aac_err=%lld aac_starts=%s playing=%s next=%s why=%s "
          "own_fail=%s misses=%u aac_bytes=%lld pcm_bytes=%lld audio_ms=%lld gap200=%lld gap1000=%lld gap_max=%lld "
-         "gap_at=%s push_wait=%lld wait_run=%lld%s",
+         "gap_at=%s push_wait=%s wait_run=%s%s",
          in.mode, in.xml, out.media, out.aac_frames,
-         !strcmp(in.path, "own") ? 0 : in.errors + in.push_fail + in.oversize + in.no_config + in.bad_config,
-         in.starts, (int)in.playing, have ? out.next : "-", out.why, in.own_fail, out.misses, in.aac_bytes, in.pcm_bytes,
-         in.audio_ms, in.gap200, in.gap1000, in.gap_max, at, in.push_wait, in.wait_run, tail);
+         own ? 0 : in.errors + in.push_fail + in.oversize + in.no_config + in.bad_config,
+         aac_starts, playing, have ? out.next : "-", out.why, in.own_fail, out.misses, in.aac_bytes, in.pcm_bytes,
+         in.audio_ms, in.gap200, in.gap1000, in.gap_max, at, push_wait, wait_run, tail);
     stream_aac_rows(&in, "", session);
+    stream_aac3_row(&in, "end", session);
     /* the slot repair's row: only when the adapter took part in an AAC offer or repaired the slot */
     if (strcmp(in.offer, "-") || in.slot_moved || in.reactivated)
-        note("stream-repair media_player=%s slot_moved=%lld reactivated=%lld armed=%s offer=%s first=%s defaulted=%lld "
-             "asc=%s unknown=%lld", out.player, in.slot_moved, in.reactivated, in.armed, in.offer, in.first, in.defaulted,
-             in.asc, in.unknown_media_pushes);
+        stream_repair_row(&in, "end");
 }
 
 /* The daemon's re-run of the on-car self-test (SPEC.md "The design" 1): the installer normally wrote the

@@ -309,7 +309,10 @@ static void mask_line(const char *line, int phone, char *out, size_t cap)
 static int private_text(const char *s)
 {
     static const char *const never[] = {"ATPRINT", "AT+", "+CLCC", "+CLIP", "+CNUM", "+CCWA", "+COPS",
-                                        "+BINP", "scan", "ssid", "name:", "name=", "name :",
+                                        /* H10: a leading space keeps the DBus
+                                         * `methodName:` label from being read
+                                         * as a device name (it names a method). */
+                                        "+BINP", "scan", "ssid", " name:", " name=", "name :",
                                         "linkKey", "passkey", "pin code", "DeviceName", "Device Name",
                                         "EntryLogInfo", "devmgrID", "Mark prev linkkey",
                                         "PIN: " /* bds deviceCommandAuthenticate, pairing (adv6 fable-a) */};
@@ -389,7 +392,18 @@ static const char *const blm_nms[] = {" (blm_nms"};
    its per-call send/receive lines are level 4 and never print here). */
 static const char *const aap_modules[] = {"::AAP_SESSION::", "::AAP_SESS_WORK::", "::SESSION_CB::",
                                           "::CC_IFACE::", "::CC_CTRL::", "::TRANS_", "::VIDEOSINK",
-                                          "::WIFI::", "ERR::OSAL_SOCKET::"};
+                                          "::WIFI::", "ERR::OSAL_SOCKET::",
+                                          /* H10: the media sink's codec setup and the audio thread's
+                                           * priority/affinity are the only Std lines that explain why a
+                                           * session using AAC was or was not routed to the device. */
+                                          "::ADSINK_CB::", "::AUDIO_SINK::"};
+/* H10: the audio manager's activation/focus/mode changes and the amplifier's
+   mute transitions are the evidence below our ALSA hook. Narrow to the words
+   that name a state change (not every focus request/response pair). */
+static const char *const audio_mgr_words[] = {"methodName: audioActive", "methodName: onModeChange",
+                                              "methodName: onAudioFocusChange",
+                                              "methodName: onRequestAudioFocusResult"};
+static const char *const vbs_mute_words[] = {"SetMute", "SetUnMute", "EventMute_On", "EventMute_Off"};
 /* Only words a line printed at the car's level can carry (adv5 fable-a 1):
    logLevel="info" is level 5, so the stack prints classes 0x02-0x10. Its
    LEVEL3 refusal and re-authentication lines (class 0x20/0x40, the old
@@ -435,6 +449,10 @@ static const struct zone {
     {"kernel[", 1, UNSCREENED, {0}, {0}, kernel_line},
     {"hostapd", 1, 0, {0}, {0}, NULL},
     {"udhcpd", 1, 0, {0}, {0}, NULL},
+    /* H10: below-hook audio evidence. Class 2 (phone-number masking) like the
+       other BLM tags; private_text() still screens credentials. */
+    {"AUDIO_MGR[", 2, 0, {0}, WORDS(audio_mgr_words, strstr), NULL},
+    {"VBS_BUS_AM[", 2, 0, {0}, WORDS(vbs_mute_words, strstr), NULL},
     {"AAPVIDEO", 1, 0, {0}, {0}, NULL},
     {"BLM_TIME[", 3, 0, {0}, WORDS(clock_rows, strstr), NULL},
     {"BLM_AAPA[", 2, 0, WORDS(aapa_noise, strstr), {0}, NULL},
@@ -458,7 +476,7 @@ static int oem_line(const char *s)
     /* Decide the zone before any content check (most of a segment is other
        zones; this keeps the scan cheap). The set holds every tag's first letter. */
     const char *zone = strchr(s, ' ');
-    if (!zone || !strchr("hukBASMNG", zone[1]))
+    if (!zone || !strchr("hukBASMVNG", zone[1])) /* V: VBS_BUS_AM (H10) */
         return 0;
     for (const struct zone *z = zones; z < zones + sizeof zones / sizeof *zones; z++) {
         if (strncmp(zone + 1, z->tag, strlen(z->tag)))

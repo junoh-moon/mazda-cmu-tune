@@ -335,6 +335,10 @@ static long long live_producer_pid(void)
     closedir(d);
     return pid;
 }
+/* The in-session lowered mark and the reason it carries (SPEC2). Declared here so the transition
+ * helpers below can set it only AFTER the canonical mode write succeeded. */
+static const char *g_lowered;
+static char g_lowered_buf[24]; /* a verdict string read from the state file must outlive the call */
 static char g_watch_gen[16] = "-";
 static int fresh_verdict(const char *gen, long long sess)
 {
@@ -372,6 +376,34 @@ static int strike_write(int n, const char *boot, int pcm, const char *why)
         return -1;
     }
     return 0;
+}
+/* B10: a failed write is retried with a growing backoff, never once a second. The fixture may shorten
+ * the first step with WAA_WRITE_BACKOFF_MS (the clock otherwise is the daemon's monotonic ms). */
+static long long write_backoff_ms(void)
+{
+    const char *s = setting("WAA_WRITE_BACKOFF_MS", "");
+    long long v = *s ? atoll(s) : 2000;
+    return v > 0 ? v : 0;
+}
+static long long g_strike_fail_at;
+static unsigned g_strike_backoff;
+static int strike_write_backed(int n, const char *boot, int pcm, const char *why)
+{
+    long long now = wpp_now_ms();
+    if (g_strike_fail_at && now - g_strike_fail_at < g_strike_backoff)
+        return -1;
+    if (!strike_write(n, boot, pcm, why)) {
+        g_strike_fail_at = 0;
+        g_strike_backoff = 0;
+        return 0;
+    }
+    g_strike_fail_at = now;
+    if (!g_strike_backoff)
+        g_strike_backoff = (unsigned)write_backoff_ms();
+    else if (g_strike_backoff < 60000)
+        g_strike_backoff *= 2;
+    note("stream_strike write=failed why=%s", why);
+    return -1;
 }
 /* B07: a boot id (UUID or the fixture's boot-<name>) and a reason are single tokens: letters, digits,
  * '-' and '_' only. A '?', a space, a control byte or an '=' is not a record this daemon wrote. */
@@ -491,18 +523,39 @@ static int strike_clear_healthy(const struct stream_in *in, int *n, int *pcm)
 /* One mode writer for the parent and the re-run child, at most one attempted write and one row a second
  * (Fable N5, Codex A10). Unique temp names keep the two writers from sharing a pathname. */
 static long long g_write_fail_at;
+static unsigned g_write_backoff;
 static int mode_write_backed(const char *mode, unsigned misses, const char *why)
 {
     long long now = wpp_now_ms();
-    if (now - g_write_fail_at < 1000 && g_write_fail_at)
+    if (g_write_fail_at && now - g_write_fail_at < g_write_backoff)
         return -1;
     if (!mode_write(mode_path(), mode, misses, why)) {
         g_write_fail_at = 0;
+        g_write_backoff = 0;
         return 0;
     }
     g_write_fail_at = now;
+    if (!g_write_backoff)
+        g_write_backoff = (unsigned)write_backoff_ms();
+    else if (g_write_backoff < 60000)
+        g_write_backoff *= 2;
     note("stream_mode_write_failed why=%s", why);
     return -1;
+}
+/* One writer of the canonical verdict reason. A durable n=2 with mode still aac is a transition that a
+ * power cut left half done: finish it (now, or at the next start) without another self-test, and only
+ * announce it when marker/debt/mode agree — here the durable strike and the successful mode write. */
+static void finish_lowering(void)
+{
+    int n, pcm;
+    char boot[48], why[24];
+    if (g_lowered || strike_read(&n, boot, &pcm, why) || n < 2 || !mode_aac())
+        return;
+    if (mode_write_backed("stock", 0, "aac-dead"))
+        return;
+    snprintf(g_lowered_buf, sizeof g_lowered_buf, "aac-dead");
+    g_lowered = g_lowered_buf;
+    note("stream_selftest_repair mode=stock why=aac-dead n=2");
 }
 /* Record one strike for a verdict of the live producer. Called by the 1 s poll and by the end path with
  * the same freshness rule; the flag makes the two calls idempotent for this boot. */
@@ -521,14 +574,18 @@ static int record_verdict(const char *why, long long at, const char *session, co
         if (n > 2) n = 2;
     } else if (n < 1)
         n = 1;
-    if (strike_write(n, g_boot, pcm, why))
+    int ok = !strike_write_backed(n, g_boot, pcm, why);
+    if (!ok)
         note("stream_verdict why=%s strike=%d at=%lld session=%s write=failed", why, n, at, session);
     else
         note("stream_verdict why=%s first_why=%s strike=%d at=%lld session=%s win_units=%lld win_out=%lld "
              "gen=%s sess=%lld", why, first_why, n, at, session, win_units, win_out, gen, sess);
-    strike_flag_set();
+    /* B10: the flag and the lowered mark are completion marks: set them only after their write succeeded,
+     * so a transient I/O error can be retried with backoff instead of losing this boot's verdict. */
+    if (ok)
+        strike_flag_set();
     if (n >= 2)
-        mode_write_backed("stock", 0, "aac-dead");
+        finish_lowering();
     return n;
 }
 
@@ -617,9 +674,8 @@ static int gather(struct stream_in *in_, long long v[NKEYS], int accepted, int c
 }
 
 /* why this start's mode was lowered during the current session (stream_session_check), 0 none; a failed write is
- * tried no more in the session (its end judges again) */
-static const char *g_lowered;
-static char g_lowered_buf[24]; /* a verdict string read from the state file must outlive the call */
+ * tried no more in the session (its end judges again). g_lowered and its buffer are declared with the
+ * strike helpers above: a verdict now sets them only after the canonical mode write succeeded. */
 static int g_check_failed;
 
 /* A verdict in the LIVE producer's state is recorded at once by the 1 s poll (with the transport as its
@@ -628,8 +684,12 @@ void stream_verdict_check(const char *session)
 {
     /* D7: once this boot has a strike, no verdict in this boot can count: skip the state read and the
      * freshness check (/proc walk) for the rest of the boot. */
-    if (g_lowered || !g_poll_aac || g_flag_at_start || !access(flag_path(), F_OK))
+    if (g_lowered || !g_poll_aac || g_flag_at_start || !access(flag_path(), F_OK)) {
+        /* the strike is already recorded (or this is a restart): a cut may still have left the durable
+         * n=2 with mode aac. Retry that one write with backoff, without another self-test or verdict. */
+        finish_lowering();
         return;
+    }
     char path[256], buf[2048], why[24] = "-", gen[16] = "-", verdict_why[24] = "-";
     long long ms = 0, sess = 0, units = 0, out = 0;
     snprintf(path, sizeof path, "%s/state", setting("WAA_AAC_DIR", "/tmp/waa-aac"));
@@ -645,11 +705,7 @@ void stream_verdict_check(const char *session)
     field(buf, "win_out", &out);
     word(buf, "gen", gen, sizeof gen);
     word(buf, "verdict_why", verdict_why, sizeof verdict_why);
-    int n = record_verdict(strcmp(verdict_why, "-") ? verdict_why : why, ms, session, gen, sess, units, out);
-    if (n >= 2) {
-        snprintf(g_lowered_buf, sizeof g_lowered_buf, "%s", strcmp(verdict_why, "-") ? verdict_why : why);
-        g_lowered = g_lowered_buf;
-    }
+    record_verdict(strcmp(verdict_why, "-") ? verdict_why : why, ms, session, gen, sess, units, out);
 }
 
 /* The full path evidence in two key rows (one row would pass the writer's 384-byte cut): the same keys at
@@ -728,6 +784,10 @@ void stream_session_end(int accepted, int connected, const char *session)
     if (in.gap_at <= base_gap_at) in.gap_at = in.gap_max = 0;
     else base_gap_at = in.gap_at;
     stream_decide(&in, &out);
+    /* B10: the canonical aac-dead write already happened in record_verdict/finish_lowering. Do not
+     * write the mode a second time with the specific verdict_why: that detail belongs in the verdict
+     * row, and the mode file must have one writer. */
+    int verdict_lowered = g_lowered != 0;
     if (g_lowered) out.why = g_lowered; /* lowered during the session: the file already says it */
     g_lowered = 0;
     g_check_failed = 0;
@@ -746,13 +806,13 @@ void stream_session_end(int accepted, int connected, const char *session)
                 pcm = in.pcm_run > 2 ? 2 : in.pcm_run;
         }
         if (in.wireless && (pcm || n))
-            strike_write(n, boot, pcm, why);
+            strike_write_backed(n, boot, pcm, why);
         else if (cleared_pcm)
             strike_remove();
     }
     memcpy(base, v, sizeof base);
     if (in.start_ms) base_start = in.start_ms;
-    int changed = have && (strcmp(out.next, in.file_mode) || out.misses != in.misses);
+    int changed = !verdict_lowered && have && (strcmp(out.next, in.file_mode) || out.misses != in.misses);
     int wrote = changed && !mode_write_backed(out.next, out.misses, out.why);
     char at[24] = "-", tail[40] = "";
     if (in.gap_at) snprintf(at, sizeof at, "%lld", in.gap_at);
@@ -963,6 +1023,9 @@ void stream_selftest_start(void)
         snprintf(s_boot, sizeof s_boot, "%s", strcmp(sboot, g_boot) ? "other" : "same");
     }
     note("stream_selftest %s strike=%d pcm=%d strike_boot=%s why=%s", line, strike_n, strike_pcm, s_boot, swhy);
+    /* B10: a power cut between the durable second strike and the mode replacement is finished here,
+     * before any session, with one row and no self-test re-run. */
+    finish_lowering();
     int aac = mode_aac();
     if (!aac) {
         /* SPEC2 Additions: one repair re-run per boot when INSTALL settled on stock because the test

@@ -602,7 +602,9 @@ static void session_rows(void)
     CHECK(!strcmp(mode_text(), "stock\nwhy=aac-dead\n"), "the second strike did not lower: %s", mode_text());
     stream_session_end(1, 1, "wireless");
     CHECK(!strcmp(mode_text(), "stock\nwhy=aac-dead\n"), "the end lifted the second strike: %s", mode_text());
-    /* a wired session is judged the same way, with its own row label */
+    /* a wired session is judged the same way, with its own row label. The prior boot-3 verdict left a
+     * durable n=2: the new aac mode implies the transition was completed, so start from a clean debt. */
+    unlink(strike_path()); unlink(flag_path());
     put(mode, "aac\n");
     put(shim, "gen=x seq=1 ready=1 xml=derived stream=aac xml_why=ok\n");
     put(aac, "aacfix=1 gen=4242 sess=1 advert=aac path=own own_pcm=2048 own_units=100 verdict=- verdict_ms=0\n");
@@ -888,6 +890,83 @@ static void pcm_arrival(void)
     printf("ok PCM at the AAC-only sink is a PCM session even when the rescue player never started\n");
 }
 
+/* B10: the end-only path (no 1 s poll) records the second strike and lowers the mode. The canonical
+ * reason is aac-dead; the specific verdict_why stays in the verdict row, not in the mode file. */
+static void end_only_reason(void)
+{
+    char aac[512], shim[512];
+    const char *mode = getenv("WAA_STREAM_MODE");
+    snprintf(aac, sizeof aac, "%s/state", getenv("WAA_AAC_DIR"));
+    snprintf(shim, sizeof shim, "%s/state", getenv("WAA_DIR"));
+    put(shim, "gen=x seq=1 ready=1 xml=derived stream=aac xml_why=ok\n");
+    unlink(flag_path());
+    put_strike("n=1 boot=boot-0 pcm=0 why=own-noout\n");
+    stream_set_boot("boot-1");
+    put(mode, "aac\n");
+    put(aac, "aacfix=1 gen=4242 sess=1 advert=aac path=none verdict=-\n");
+    stream_offer_start();
+    put(aac, VERDICT_LINE "\n");
+    stream_session_end(1, 1, "wireless");
+    CHECK(!strcmp(mode_text(), "stock\nwhy=aac-dead\n") &&
+          has_row("stream_verdict why=own-noout first_why=own-noout strike=2 at=55555 session=wireless"),
+          "end-only verdict wrote the detailed reason into the mode file: %s", mode_text());
+    printf("ok an end-only verdict keeps aac-dead in the mode and its detail in the verdict row\n");
+}
+
+/* B10: a power cut after the durable second strike but before the mode write leaves n=2 with mode aac.
+ * The next daemon start must finish that transition with one row and no self-test re-run. */
+static void startup_n2(void)
+{
+    char inst[512], script[512];
+    const char *mode = getenv("WAA_STREAM_MODE");
+    snprintf(inst, sizeof inst, "%s", mode);
+    char *slash = strrchr(inst, '/');
+    if (slash) *slash = 0;
+    snprintf(script, sizeof script, "%s/aac-selftest.sh", getenv("WAA_PAYLOAD_DIR"));
+    put(script, "#!/bin/sh\necho 'pass ms=1530 bytes=581632'\nexit 0\n");
+    put_strike("n=2 boot=boot-0 pcm=0 why=own-noout\n");
+    unlink(flag_path());
+    stream_set_boot("boot-1");
+    put(mode, "aac\n");
+    stream_selftest_start();
+    stream_selftest_reap(1);
+    CHECK(!strcmp(mode_text(), "stock\nwhy=aac-dead\n") &&
+          has_row_count("stream_selftest_repair mode=stock why=aac-dead n=2", 1),
+          "a durable n=2 was not completed at startup: %s", mode_text());
+    printf("ok a durable n=2 with mode aac is completed once at daemon start\n");
+}
+
+/* B10: a failed strike write must not consume the per-boot flag; the verdict is retried after a backoff. */
+static void strike_write_retry(void)
+{
+    char aac[512], shim[512], inst[512];
+    const char *mode = getenv("WAA_STREAM_MODE");
+    snprintf(aac, sizeof aac, "%s/state", getenv("WAA_AAC_DIR"));
+    snprintf(shim, sizeof shim, "%s/state", getenv("WAA_DIR"));
+    snprintf(inst, sizeof inst, "%s", mode);
+    char *slash = strrchr(inst, '/');
+    if (slash) *slash = 0;
+    put(shim, "gen=x seq=1 ready=1 xml=derived stream=aac xml_why=ok\n");
+    unlink(strike_path()); unlink(flag_path());
+    stream_set_boot("boot-1");
+    put(mode, "aac\n");
+    put(aac, "aacfix=1 gen=4242 sess=1 advert=aac path=none verdict=-\n");
+    stream_offer_start();
+    put(aac, VERDICT_LINE "\n");
+    setenv("WAA_WRITE_BACKOFF_MS", "20", 1);
+    if (chmod(inst, 0500)) { printf("FAIL strike_write_retry: chmod\n"); fails++; return; }
+    stream_verdict_check("wireless");
+    CHECK(access(flag_path(), F_OK) && !strcmp(mode_text(), "aac\n"),
+          "a failed strike write consumed the boot flag: %s", mode_text());
+    chmod(inst, 0700);
+    usleep(60000);
+    stream_verdict_check("wireless");
+    CHECK(!access(flag_path(), F_OK) && strstr(strike_text(), "n=1"),
+          "a failed strike write was not retried: %s", strike_text());
+    unsetenv("WAA_WRITE_BACKOFF_MS");
+    printf("ok a failed strike write keeps the flag free and is retried after a backoff\n");
+}
+
 /* B07: a partly recognisable but malformed strike line must read as ZERO strikes. Each case starts
  * with a current-boot verdict: if the file were kept, the stored other-boot n=1 would become strike 2
  * and write stock for good. A valid record is the control. */
@@ -987,7 +1066,7 @@ static void write_failure(void)
     if (slash) *slash = 0;
     put(shim, "gen=x seq=1 ready=1 xml=derived stream=aac xml_why=ok\n");
     put(mode, "aac\n");
-    put_strike("n=1 boot=boot-0 pcm=0\n"); /* another boot: this verdict is strike 2 and tries a mode write */
+    put_strike("n=2 boot=boot-0 pcm=0 why=own-noout\n"); /* a durable second strike: the mode write is the one that fails */
     put(aac, "aacfix=1 gen=4242 sess=1 advert=aac path=none verdict=-\n");
     stream_offer_start();
     put(aac, "aacfix=1 gen=4242 sess=1 advert=pcm path=none verdict=aac-dead verdict_why=own-noout "
@@ -1459,6 +1538,12 @@ int main(int argc, char **argv)
         miss_wired();
     else if (argc > 1 && !strcmp(argv[1], "malformed"))
         malformed_strike();
+    else if (argc > 1 && !strcmp(argv[1], "endonly"))
+        end_only_reason();
+    else if (argc > 1 && !strcmp(argv[1], "startupn2"))
+        startup_n2();
+    else if (argc > 1 && !strcmp(argv[1], "strikefail"))
+        strike_write_retry();
     else if (argc > 1 && !strcmp(argv[1], "selftest-race")) {
         /* A child that prints pass and exits a moment later: the old parent read the line, killed the
          * process group and called the resulting signal 9 a timeout. */

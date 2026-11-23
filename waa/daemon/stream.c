@@ -951,8 +951,12 @@ static int setup_scan(int *media, int *guidance, const char **why)
     if (at && pread(fd, &before, 1, at - 1) != 1)
         before = 0;
     int skip = before != '\n'; /* a line cut by the start of the scanned part is not read */
-    char m_sec[9] = "", g_sec[9] = "", sec[9];
+    char m_sec[9] = "", g_sec[9] = "", sec[9], low[9] = "";
     int m_codec = -1, g_codec = -1, g_media = -1, codec, have_m = 0, have_g = 0, failed = 0;
+    /* C8: the car logs MEDIA right before GUIDANCE. "Guidance without media" counts only when the scan
+     * demonstrably covers the lines before the guidance line: it began at the file's start, or a whole
+     * line of an EARLIER second was read before it. Otherwise the media line may lie just outside. */
+    int covered = at == 0, g_covered = 0;
     size_t carry = 0;
     for (;;) {
         ssize_t got = pread(fd, chunk + carry, sizeof chunk - carry, at);
@@ -970,6 +974,15 @@ static int setup_scan(int *media, int *guidance, const char **why)
                 continue;
             }
             int kind = setup_line(line, n, sec, &codec);
+            if (kind == 2)
+                g_covered = covered || (*low && strcmp(low, sec) < 0);
+            if (n >= 8 && isdigit((unsigned char)line[0]) && isdigit((unsigned char)line[1]) && line[2] == ':' &&
+                isdigit((unsigned char)line[3]) && isdigit((unsigned char)line[4]) && line[5] == ':' &&
+                isdigit((unsigned char)line[6]) && isdigit((unsigned char)line[7]) &&
+                (!*low || memcmp(line, low, 8) < 0)) {
+                memcpy(low, line, 8); /* the earliest second read so far */
+                low[8] = 0;
+            }
             if (kind == 1) {
                 have_m = 1, m_codec = codec;
                 memcpy(m_sec, sec, sizeof sec);
@@ -995,6 +1008,10 @@ static int setup_scan(int *media, int *guidance, const char **why)
     }
     if (!have_g && !have_m) {
         *why = "absent";
+        return -1;
+    }
+    if (have_g && g_media < 0 && !g_covered) {
+        *why = "edge"; /* C8: no evidence that the media line is absent rather than just outside */
         return -1;
     }
     *guidance = have_g ? g_codec : -1;

@@ -1930,6 +1930,20 @@ static void setup_session(const char *oem_text, size_t pad_before)
     stream_offer_start();
     put(aac, "aacfix=1 gen=4242 sess=1 advert=aac path=none own_units=0 verdict=-\n");
 }
+/* C8: `before` (outside the scanned last 1 MiB), then `head` at the very start of it, then filler lines
+ * without a time (64 bytes each) up to exactly 1 MiB */
+static char *setup_window(const char *before, const char *head)
+{
+    size_t b = strlen(before), h = strlen(head), want = b + (1u << 20);
+    char *body = malloc(want + 1);
+    memcpy(body, before, b);
+    memcpy(body + b, head, h);
+    for (size_t i = b + h; i < want; i++)
+        body[i] = (i + 1 - b - h) % 64 == 0 ? '\n' : 'x';
+    body[want - 1] = '\n';
+    body[want] = 0;
+    return body;
+}
 static void setup_rows(void)
 {
     /* (1) media and guidance set up: nothing changes */
@@ -1963,7 +1977,7 @@ static void setup_rows(void)
     CHECK(has_row_count("stream_setup media=none guidance=1\n", 2) &&
           !strcmp(mode_text(), "stock\nwhy=no-media-setup\n"), "the older pair decided: %s", mode_text());
     stream_session_end(1, 1, "wireless");
-    /* (5) the 1 MiB boundary: a guidance-only line cut by it is not read; one that starts exactly at it is */
+    /* (5) the 1 MiB boundary: a guidance-only line cut by it is not read */
     const char *g = SETUP_LINE("00:05:00.100", "GUIDANCE");
     size_t keep = 40; /* the boundary falls 40 bytes before the end of that line */
     /* the guidance line, then filler lines, the file 1 MiB + (len - keep) long */
@@ -1978,19 +1992,37 @@ static void setup_rows(void)
     stream_early_sample("wireless");
     CHECK(has_row_count("stream_setup n/a why=absent\n", 3) && !strcmp(mode_text(), "aac\n"),
           "a line cut by the 1 MiB boundary was read: %s", mode_text());
-    stream_session_end(1, 1, "wireless");
-    /* the line starts exactly at the boundary: it is whole and decides */
-    want = 1u << 20;
-    memcpy(body, g, len);
-    for (size_t i = len; i < want; i++)
-        body[i] = (i + 1 - len) % 64 == 0 ? '\n' : 'x';
-    body[want - 1] = '\n';
-    body[want] = 0;
-    setup_session(body, 64); /* 64 bytes of filler before it: the scan starts exactly at the line */
     free(body);
+    stream_session_end(1, 1, "wireless");
+    /* C8: the car logs MEDIA immediately before GUIDANCE. A window that starts between them, or inside
+     * the media line, sees guidance alone: that is no evidence (n/a why=edge), never a lowering. */
+    char *w = setup_window(SETUP_LINE("00:05:00.100", "MEDIA"), SETUP_LINE("00:05:00.100", "GUIDANCE"));
+    setup_session(w, 0);
+    free(w);
+    stream_early_sample("wireless");
+    CHECK(has_row_count("stream_setup n/a why=edge\n", 1) && !strcmp(mode_text(), "aac\n"),
+          "a window starting at the guidance line lowered the mode: %s", mode_text());
+    stream_session_end(1, 1, "wireless");
+    const char *m = SETUP_LINE("00:05:00.100", "MEDIA");
+    char before[256], head[512];
+    snprintf(before, sizeof before, "%.30s", m);
+    snprintf(head, sizeof head, "%s%s", m + 30, SETUP_LINE("00:05:00.100", "GUIDANCE"));
+    w = setup_window(before, head);
+    setup_session(w, 0);
+    free(w);
+    stream_early_sample("wireless");
+    CHECK(has_row_count("stream_setup n/a why=edge\n", 2) && !strcmp(mode_text(), "aac\n"),
+          "a window starting inside the media line lowered the mode: %s", mode_text());
+    stream_session_end(1, 1, "wireless");
+    /* control: an earlier second read before a genuine guidance-only pair: the window covers it */
+    w = setup_window(SETUP_LINE("00:05:00.100", "MEDIA"),
+                     OTHER_LINE("00:05:59.000") SETUP_LINE("00:06:00.100", "GUIDANCE"));
+    setup_session(w, 0);
+    free(w);
     stream_early_sample("wireless");
     CHECK(has_row_count("stream_setup media=none guidance=1\n", 3) &&
-          !strcmp(mode_text(), "stock\nwhy=no-media-setup\n"), "the line at the boundary was dropped: %s", mode_text());
+          !strcmp(mode_text(), "stock\nwhy=no-media-setup\n"), "a covered guidance-only session was not lowered: %s",
+          mode_text());
     printf("ok N1: stream_setup rows and the no-media-setup rule\n");
 }
 

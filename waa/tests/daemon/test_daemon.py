@@ -599,7 +599,7 @@ class Trial(unittest.TestCase):
         self.start()
         wait_for(lambda: marker.read_text().startswith("pass ms="), 5)
         wait_for(lambda: mode.read_text() == "aac\n", 5)
-        self.logged("stream_selftest_result pass why=- next=aac")
+        self.logged("stream_selftest_result pass why=- ms=10 bytes=100 next=aac")
         self.logged("stream_selftest_repair mode=aac next=start")
         self.assertTrue((Path(self.env["WAA_AAC_DIR"]) / "selftest-retry").exists(),
                         "the once-per-boot repair flag was not written")

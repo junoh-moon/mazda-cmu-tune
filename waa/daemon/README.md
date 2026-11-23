@@ -214,7 +214,8 @@ check — **do not apply**. The `derived-no-connect` misses still count while no
 none or `-`, no `own_units`, no PCM bytes): the preload publishes `path=none` at every offer, so a session
 the phone never CONNECTED looks like that (adv17 C9). A miss counts at most once per boot: the
 mode file's second line names the boot of the latest miss (`misses=<n> boot=<id>`), so lowering needs
-an accepted-never-CONNECTED wireless session on two DIFFERENT boots. A wireless session clears the
+an accepted-never-CONNECTED wireless session on two DIFFERENT boots. A saved `misses=<n>` without a boot
+id (the previous format) is unproven: the first new loss rewrites it as one miss of this boot. A wireless session clears the
 saved count the moment CONNECTED is seen (a durable mode write then, not at the session's end, which a
 power cut never reaches); a clear whose write fails or falls inside the write backoff stays due and is
 retried at the early and minute samples while the file still holds that same miss. Only the preload's `verdict=` (through

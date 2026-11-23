@@ -54,7 +54,8 @@ struct stream_in {
 /* The boot id and the live aap_service pid are read from the daemon's own record and /proc; fixtures may
  * inject them with WAA_BOOT_ID and WAA_AAP_PID (as they inject paths with WAA_*_DIR/setting()). */
 void stream_set_boot(const char *boot);
-struct stream_out { const char *media, *why, *player; char next[8]; unsigned misses; long long aac_frames; };
+/* stamp: the saved miss had no boot id and is rewritten as one miss of this boot (H8) */
+struct stream_out { const char *media, *why, *player; char next[8]; unsigned misses; long long aac_frames; int stamp; };
 void stream_decide(const struct stream_in *in, struct stream_out *out);
 /* a session's offer starts (wireless or wired), and once at the daemon's start: the adapter's counts so far are
  * not this session's. 1 when the mode file says aac (the caller then arms the 1 s verdict poll). */

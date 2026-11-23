@@ -234,7 +234,11 @@ void stream_decide(const struct stream_in *in, struct stream_out *out)
     /* G2: a miss counts at most once per boot (the saved miss names its boot): lowering needs an
      * accepted-never-CONNECTED session on two different boots with no CONNECTED wireless session between
      * them (stream_connected clears the count the moment CONNECTED is seen) */
+    /* H8: a saved miss without a boot id (the previous format) is unproven: this loss is one miss of
+     * this boot (the file is rewritten with its boot), never the second */
     if (in->wireless && in->connected) out->misses = 0;
+    else if ((!path || unused) && in->wireless && in->accepted && in->misses && !*in->miss_boot)
+        out->misses = 1, out->stamp = 1;
     else if ((!path || unused) && in->wireless && in->accepted && (!in->misses || strcmp(in->miss_boot, in->boot)))
         out->misses++;
     if (!path && !bad) /* the older counter rules stay only for a preload that reports no path (F11) */
@@ -1507,7 +1511,7 @@ void stream_session_end(int accepted, int connected, const char *session)
             }
         }
     }
-    int changed = !verdict_lowered && have && (strcmp(out.next, in.file_mode) || out.misses != in.misses);
+    int changed = !verdict_lowered && have && (strcmp(out.next, in.file_mode) || out.misses != in.misses || out.stamp);
     int wrote = changed && !mode_write_backed(out.next, out.misses, out.why);
     /* G7: a lowering first committed at this end (its rows below are in no synced sample batch) */
     int end_lowered = (wrote && !strcmp(out.next, "stock")) || (verdict_lowered && !was_lowered);

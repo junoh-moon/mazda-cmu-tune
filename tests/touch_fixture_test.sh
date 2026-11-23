@@ -1487,7 +1487,10 @@ off, AA DR's install start (probation): the plain off text~gs PROB=yes~Wireless 
 on, a run of unconfirmed starts: no pause any more~: > "\$G/waa-on"; gs THIS=no:unconfirmed_starts~It starts with the next start.~2 minutes
 on, this start refused because it was turned on in it: the next start (adv14 D06)~: > "\$G/waa-on"; gs THIS=no:turned_on_this_boot~Wireless Android Auto is on. It starts with the next start.~can.t start
 on, this start refused: a wireless CarPlay unit, which a restart does not change (adv14 D06)~: > "\$G/waa-on"; gs THIS=no:wcp~${ON}this CMU model is not supported (wireless CarPlay unit).~next start
-on, this start refused: its setting is damaged (adv14 D06)~: > "\$G/waa-on"; gs THIS=no:on_invalid~${ON}its setting is damaged. Press TURN OFF, then TURN ON.~next start
+on, the standing setting damaged (the guard reads waa_on=invalid): the damaged-setting screen (adv14c E3)~: > "\$G/waa-on"; gs ON=invalid ARM=invalid~${ON}its setting is damaged. Press TURN OFF, then TURN ON.~Can.t tell
+on, this start refused a damaged setting that is valid now: it starts with the next start (adv14c E3)~: > "\$G/waa-on"; gs THIS=no:on_invalid~Wireless Android Auto is on. It starts with the next start.~damaged
+off in the start a wireless CarPlay unit refused: the refusal stays, no TURN ON (adv14c E3)~gs THIS=no:wcp~${NO}this CMU model is not supported (wireless CarPlay unit).~Turn it on
+off, a later start: the guard's last record is a wireless CarPlay unit's refusal (adv14c E3)~printf 'mx5dr-waa-v1\nboot_id=earlier-boot\nrequested=yes\ncommitted=no\nreason=wcp\ntrial=none\n' > "\$G/waa-last"~${NO}this CMU model is not supported (wireless CarPlay unit).~Turn it on
 on, this start refused: a Bluetooth file check (adv14 D06)~: > "\$G/waa-on"; gs THIS=no:imu_not_off~${ON}a Bluetooth file check failed. Use MORE, TOOLS, REINSTALL.~next start
 this start, the phone not on Bluetooth, the owner's car 2026-11-22 (Hands-free status 6, no dial)~this_start; daemon_up 0; phone_log "bca service=1 status=3 device=1 result=100 source=signal" "bca service=1 status=6 device=1 result=103 source=signal" "bca service=1 status=6 device=0 result=103 source=signal" "no_dial_archives after_ms=120001 bca16_tried=0 last16=6 handsfree=6/0 wired=0"~Wireless Android Auto is on, but the phone is not connected by Bluetooth. Turn Bluetooth on, or pair the phone with the car again.~waiting
 this start, not on Bluetooth at the no-dial row, Hands-free connected since: the dial hint~this_start; daemon_up 0; phone_log "no_dial_archives after_ms=120001 bca16_tried=0 last16=6 handsfree=6/0 wired=0" "bca service=1 status=3 device=1 result=100 source=signal"~Wireless Android Auto is on, but the phone has not connected.~not connected by
@@ -1551,6 +1554,14 @@ wreset; waa_stick; prepared; : > "$G/waa-on"; gs THIS=no:wcp; touch_run 1 1 0
 check 'on, refused for a reason a restart does not change: BACK | REFRESH | TURN OFF, no RESTART' '[ "$(grep -c "^--3-button-dialog|BACK|REFRESH|TURN OFF|" "$F/dpress")" = 2 ] && ! grep -q "RESTART" "$F/dpress" && ! restarted'
 wreset; waa_stick; prepared; : > "$G/waa-on"; gs THIS=no:turned_on_this_boot; touch_run 1 0
 check 'on, refused only because it was turned on in this start: BACK | TURN OFF | RESTART' 'grep -q "^--3-button-dialog|BACK|TURN OFF|RESTART|0$" "$F/dpress"'
+# adv14c E3: after TURN ON, and again at the RESTART press, the restart is offered and done only
+# where the status screen would offer it (on, nothing that keeps the next start from being wireless)
+wreset; waa_stick; prepared; echo "printf 'INPUTS=bad\\n' > '$F/gs'" > "$F/waa.hook"; touch_run 1 2 0 0 0
+checkv 'TURN ON, then the car reads on but unable to start: no restart question, the status screen says why' '[ "$(wcalls)" = "arm|" ] && ! seen "Restart now to use it?" && flat | grep -q "Wireless Android Auto is on, but it can.t start: car files changed." && ! grep -q "|RESTART|" "$F/dpress" && ! restarted' 'cat "$F/dpress"; flat'
+wreset; waa_stick; prepared; echo "printf 'INPUTS=bad\\n' > '$F/gs'" > "$F/dialog.hook.next"
+echo "mv '$F/dialog.hook.next' '$F/dialog.hook'" > "$F/waa.hook"; touch_run 1 2 1 0 0 0
+checkv 'TURN ON, RESTART pressed while the car came to read unable to start: no restart' '[ "$(wcalls)" = "arm|" ] && seen "Restart now to use it?" && ! restarted && seen "nothing was restarted"' 'cat "$F/dpress"; flat; grep "^wireless: at RESTART" "$LOG_U"'
+rm -f "$F/dialog.hook.next" "$F/dialog.hook"
 # a RESTART that the CMU refused (the reboot itself failed) is not a restart: the failure is said
 # and the status screen comes back (the real functions; the reboot and the car reading are stubs)
 D6=$F/d06; rm -rf "$D6"; mkdir -p "$D6"
@@ -1559,7 +1570,7 @@ d06() {   # $1 = waa_restart | waa_turn_off | waa_turn_on; prints the notes, the
       echo 'log_line() { :; }; log_block() { :; }; note_ro() { :; }; show_progress() { :; }; ensure_registered() { :; }'
       echo 'note() { echo "note: $1"; }; waa_ask() { answer=1; }; safe_reboot() { return 1; }'
       echo 'waa_status_text() { W_TEXT=same; }; waa_withdraw() { W_RES=canceled; }; waa_call() { W_RES=armed; }'
-      for f in uptime_s do_restart waa_restart waa_turn_off waa_turn_on; do tfn "$f"; done
+      for f in uptime_s do_restart waa_restart_ok waa_restart waa_turn_off waa_turn_on; do tfn "$f"; done
       # waa_turn_on reads the car three times: ready before, then on (twice)
       echo 'n=0; waa_read() { n=$((n + 1)); if [ "$n" = 1 ]; then WS=ready; else WS=on; fi; WN=on; }'
       echo "$1; echo \"rc=\$? RESTARTED=\$RESTARTED\""

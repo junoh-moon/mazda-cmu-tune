@@ -1235,6 +1235,11 @@ waa_read() {
     # the owner turned it off (TURN OFF; kept over updates, aa-dr common.sh waa_owner_off_write)
     W_OWNER=no; ! there "$WG/waa-owner-off" || W_OWNER=off
     W_INPUTS=$(waa_field waa_inputs); W_STATE=$(waa_field waa_state); W_THIS=$(waa_field waa_this_boot)
+    # a board that never starts wireless (it runs sm_WCP.conf, a wireless CarPlay unit: guard
+    # waa_select "wcp"): this start's refusal, or the guard's last record of an earlier start (it
+    # stays after TURN OFF; the board does not change), adv14c E3
+    W_WCP=no
+    if [ "$W_THIS" = no:wcp ] || [ "$(sed -n 5p "$WG/waa-last" 2>/dev/null)" = reason=wcp ]; then W_WCP=yes; fi
     W_IMU=on; there "$MX5/bt-off" && W_IMU=off
     # why the wireless stop marker was written (its first word): only a reset in a wireless start
     # is cleared by SAVE LOGS; the others stay until REMOVE + INSTALL
@@ -1333,7 +1338,7 @@ waa_read() {
        { [ "$W_LOCK" = held ] && [ "$W_DAEMON" = yes ]; }; then W_LIVE=yes; fi
     W_UP=$(uptime_s)
     W_B2=$(boot_id)
-    WS=unknown; WT=normal; WN=normal; WR=; W_GEN=current; W_NONE=no
+    WS=unknown; WT=normal; WN=normal; WR=; W_GEN=current; W_NONE=no; W_BAD=no
     if [ "$WAA_LATCH" = yes ]; then WR=unresolved
     elif [ -z "$W_B1" ] || [ "$W_B1" != "$W_B2" ]; then WR=boot_changed
     elif [ "$W_G" != ok ]; then WR=guard_status
@@ -1346,6 +1351,7 @@ waa_read() {
         # needs this version installed first (it could only grant one start).
         case "$(waa_field waa_on):$W_ARM" in
             yes:*) WN=on;; no:*) ;;
+            invalid:*) WN=on; W_BAD=yes;;   # the setting is there but damaged (guard waa_on_read)
             :pending) WN=on; W_GEN=old;; :absent|:consumed) W_GEN=old;;
             *) WR=request_record;;
         esac
@@ -1392,7 +1398,10 @@ waa_read() {
             # reasons first, then a latch of an earlier start (its text never promises what one
             # of them would refuse) and the phone motion option. With wireless on
             # the stick's parts do not matter (they are only needed to turn it on or off).
-            if [ "$WN" != on ] && ! waa_on_stick; then WR=no_payload
+            # the board, then the setting as it is now (not an older start's refusal of it)
+            if [ "$W_WCP" = yes ]; then WR=wcp
+            elif [ "$W_BAD" = yes ]; then WR=on_invalid
+            elif [ "$WN" != on ] && ! waa_on_stick; then WR=no_payload
             elif [ "$WN" != on ] && [ "$W_GEN" = old ]; then WR=needs_install
             elif [ "$W_FW" != ok ]; then WR=firmware
             elif [ "$W_PRODUCT" != ok ]; then WR=$W_PRODUCT
@@ -1409,7 +1418,7 @@ waa_read() {
                 # own words, never "it starts with the next start" (adv14 D06); the other refusal
                 # words are one start's (turned on in it, a write that failed) or read above
                 elif [ "$WN" = on ] && [ "$WT" = refused ]; then
-                    case "${W_THIS#no:}" in wcp) WR=wcp;; on_invalid) WR=on_invalid;; imu_not_off) WR=bt_files;; esac
+                    case "${W_THIS#no:}" in imu_not_off) WR=bt_files;; esac
                 fi
             fi
             if [ "$WN" = on ]; then WS=on
@@ -1602,6 +1611,9 @@ waa_paused() {
     case "$WS:$WR" in on:) return 1;; on:*) return 0;; esac
     [ "$WS" = this ] && case "$WT" in running|no_dial|no_bt|waiting|starting|no_wifi|unconfirmed) false;; *) true;; esac
 }
+# a restart makes the next start wireless: what the status screen offers RESTART for (on, nothing
+# that keeps the next start from being wireless)
+waa_restart_ok() { [ "$WS" = on ] && [ -z "$WR" ]; }
 waa_withdraw() { show_progress 'Turning wireless Android Auto off...'; waa_call --cancel; }
 # TURN OFF from a status screen, at once (owner 2026-11-22: no question; the button says what
 # happens). In a start with positive evidence that wireless runs (W_LIVE: this start's committed
@@ -1661,6 +1673,9 @@ waa_turn_on() {
         log_line "wireless: after turning on the car reads $WS $WN"
         note "$WAA_UNSURE\nNothing was restarted."; return 0
     fi
+    # on, but the next start cannot be wireless: no restart offered; the status screen that
+    # follows says why (adv14c E3)
+    if ! waa_restart_ok; then log_line "wireless: on, but the car reads $WS ${WR:-}; no restart offered"; return 0; fi
     waa_ask 'Wireless Android Auto is on.\nIt starts with the next start.\nRestart now to use it?' LATER RESTART
     if [ "$answer" = 9 ]; then
         # the answer was never shown for sure: turn it off while this screen still works
@@ -1670,9 +1685,10 @@ waa_turn_on() {
     [ "$answer" = 1 ] || return 0
     # checked again at the press: only a car that still reads "on" restarts
     waa_read "$W_FW"
-    if [ "$WN" = on ] && [ "$WS" != unknown ]; then do_restart; [ "$RESTARTED" = 0 ] || return 1; return 0; fi
-    log_line "wireless: at RESTART the car reads $WS; no restart"
-    note "$WAA_UNSURE\nNothing was restarted."
+    if waa_restart_ok; then do_restart; [ "$RESTARTED" = 0 ] || return 1; return 0; fi
+    log_line "wireless: at RESTART the car reads $WS ${WR:-}; no restart"
+    if [ "$WS" = unknown ]; then note "$WAA_UNSURE\nNothing was restarted."
+    else note 'The car changed meanwhile, so\nnothing was restarted.'; fi
     return 0
 }
 # RESTART on a status screen: the car is read again at the press, and only a car that still

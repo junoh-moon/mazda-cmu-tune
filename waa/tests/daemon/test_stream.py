@@ -23,7 +23,8 @@ with tempfile.TemporaryDirectory(prefix="waa-stream-") as name:
     for part in ([], ["repair"], ["session"], ["real"], ["strike"], ["minute"], ["v3"], ["healthy"], ["pcm"], ["writefail"],
                  ["selftest-race"], ["session2"], ["minclear"], ["damaged"], ["pcmreset"], ["proccost"], ["genchange"],
                  ["startuprow"], ["pcmarrival"], ["wiredstreak"], ["misswired"], ["malformed"],
-                 ["endonly"], ["startupn2"], ["strikefail"], ["privatedir"], ["passrepair"], ["stalerow"]):
+                 ["endonly"], ["startupn2"], ["strikefail"], ["privatedir"], ["passrepair"], ["stalerow"],
+                 ["widthmax"]):
         for d in ("state", "shim", "aac", "inst"):
             for f in (root / d).iterdir():
                 if f.is_dir():

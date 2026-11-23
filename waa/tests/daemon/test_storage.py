@@ -1224,7 +1224,7 @@ class Storage(unittest.TestCase):
         "hz": 4, "playing": 1, "key": 1, "context": 151, "advert": 5, "path": 5, "session": 8,
         "stream_selftest": 64, "stream_selftest_result": 4, "gen": 5, "sess": 8, "switch_why": 12,
         "own_sched": 15, "own_aff": 10, "boot": 36, "n": 1, "u7": 7, "l10": 10,
-        "own_fail": 9, "strike_boot": 5, "xml_why": 15,
+        "own_fail": 9, "strike_boot": 5, "xml_why": 15, "strike_why": 23,
     }
     FIELD = {  # field name -> width class, per conversion of that field in order
         "aac_frames": "counter", "aac_starts": "counter", "gap200": "counter", "gap1000": "counter",
@@ -1255,7 +1255,7 @@ class Storage(unittest.TestCase):
         "own_units": "u7", "own_pcm": "l10", "own_first_ms": "l10", "rescued": "u7", "resc_ok": "u7",
         "resc_wait": "u7", "own_wait": "u7", "own_drop": "u7", "own_cpu_ms": "u7", "first_write_ms": "l10",
         "win_units": "u7", "win_out": "l10", "xrun": "u7", "own_q_max": "u7", "own_rebuild": "u7",
-        "stop_ms_max": "l10", "dev_nz": "l10", "own_nz": "u7", "own_skip": "u7",
+        "stop_ms_max": "l10", "dev_nz": "l10", "own_nz": "u7", "own_nz0": "u7", "own_skip": "u7",
     }
     TAILS = {  # the optional %s fields at a row's end: their longest text
         # a stock start never rewrites the mode, so xml_why and write=failed cannot both be on this row
@@ -1301,7 +1301,7 @@ class Storage(unittest.TestCase):
         daemon = Path(__file__).resolve().parents[2] / "daemon"
         widest = {}
         for file, kind in (("stream.c", "stream"), ("stream.c", "stream-repair"), ("stream.c", "stream-aac"),
-                           ("stream.c", "stream-aac2"), ("stream.c", "stream_verdict"), ("stream.c", "stream_strike"),
+                           ("stream.c", "stream-aac2"), ("stream.c", "stream_verdict"), ("stream.c", "stream_verdict_stale"), ("stream.c", "stream_strike"),
                            ("stream.c", "stream_mode_write_failed"), ("stream.c", "stream_selftest"),
                            ("stream.c", "stream_selftest_result"), ("stream.c", "stream_selftest_repair"),
                            ("stream.c", "stream_lowered"), ("vwin.c", "vwin"),

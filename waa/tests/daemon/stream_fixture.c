@@ -1237,11 +1237,28 @@ static void minute_rows(void)
     "own_q_max=2 xrun=0 resolved=1 aac_players=1 configs=1 offer_why=- own_wait=0 " \
     "own_aff=0xffffffff own_sched=2/16>other>fail"
 
-static void pad_v3_line(const char *path, const char *base)
+/* c242069's real envelope: every U7 at 7 digits, every L10 at 10, the longest words and the new
+ * Start key own_nz0. 1284 bytes plus LF, under the preload's 2048-byte formatter and the daemon's reader. */
+#define V3_MAX_BASE \
+    "aacfix=1 pid=99999 gen=99999 sess=9999999 starts=9999999 wrapped=9999999 errors=9999999 push_fail=9999999 " \
+    "oversize=9999999 no_config=9999999 bad_config=9999999 pcm_media_players=9999999 pcm_media_pushes=9999999 " \
+    "aac_bytes=9999999999 pcm_bytes=9999999999 audio_ms=9999999999 gap200=9999999 gap1000=9999999 adts=9999999 " \
+    "push_wait=9999999 pcm_starts=9999999 slot_moved=9999999 reactivated=9999999 defaulted=9999999 " \
+    "unknown_media_pushes=9999999 unplayed=9999999 own_units=9999999 own_pcm=9999999999 own_err=9999999 " \
+    "own_first_ms=9999999999 rescued=9999999 switch=0 verdict_ms=9999999999 start_ms=9999999999 " \
+    "playing_ms=9999999999 gap_max=9999999999 gap_at=9999999999 unit_ms=9999999999 wait_run=9999999 " \
+    "armed=1 offer=aac first=aac asc=1122334455 advert=pcm path=none verdict=aac-unknown-player playing=9999999 " \
+    "resc_ok=9999999 resc_wait=9999999 own_drop=9999999 own_skip=9999999 own_cpu_ms=9999999 " \
+    "first_write_ms=9999999999 switch_why=- verdict_why=aac-unknown-player win_units=9999999 win_out=9999999999 " \
+    "advert_req=- own_rebuild=9999999 own_fail=own-stall stop_ms_max=9999999999 dev_nz=9999999999 " \
+    "own_nz=9999999 own_nz0=9999999 own_q_max=9999999 xrun=9999999 resolved=1 aac_players=9999999 configs=9999999 " \
+    "offer_why=slot-unarmed own_wait=9999999 own_aff=0xffffffff own_sched=2/16>other>fail"
+
+static void pad_line(const char *path, const char *base, size_t total)
 {
     char line[2200];
-    size_t n = strlen(base), pad = 2040 - n;
-    if (n > 2035 || pad < 6) { printf("FAIL pad_v3_line: base is %zu bytes\n", n); fails++; return; }
+    size_t n = strlen(base), pad = total - n;
+    if (n > total - 5 || pad < 6) { printf("FAIL pad_line: base is %zu bytes\n", n); fails++; return; }
     memcpy(line, base, n);
     int k = snprintf(line + n, sizeof line - n, " pad=");
     size_t z = n + (size_t)k, x = pad - 5;
@@ -1265,7 +1282,7 @@ static void v3_state(void)
     put(mode, "aac\n");
     put(aac, "aacfix=1 gen=4242 sess=1 advert=aac path=none verdict=-\n");
     stream_offer_start();
-    pad_v3_line(aac, V3_VERDICT_BASE);
+    pad_line(aac, V3_VERDICT_BASE, 2040);
     stream_verdict_check("wireless");
     CHECK(has_row("stream_verdict why=aac-unknown-player first_why=- strike=1 at=55555 session=wireless win_units=235 win_out=0"),
           "the 2040-byte v3 verdict line was ignored (no full verdict word / no state at all): %s", mode_text());
@@ -1281,7 +1298,7 @@ static void v3_state(void)
     put(mode, "aac\n");
     put(aac, "aacfix=1 gen=4242 sess=1 advert=aac path=none verdict=-\n");
     stream_offer_start();
-    pad_v3_line(aac, V3_HEALTHY_BASE);
+    pad_line(aac, V3_HEALTHY_BASE, 2040);
     stream_minute_row("wireless");
     CHECK(has_row("stream-aac gen=4242 sess=1 advert=aac path=own own_units=142 own_pcm=573440 own_skip=0 own_first_ms=122 "
                   "own_err=0 own_wait=0 rescued=0 resc_ok=140 resc_wait=0 switch=0 switch_why=- verdict=- "
@@ -1303,6 +1320,36 @@ static void v3_state(void)
           has_row("stream_verdict why=he-aac first_why=- strike=1 at=4321 session=wireless win_units=141 win_out=0"),
           "aac-he was not kept as one strike: %s", mode_text());
     printf("ok the 2040-byte v3 line: every key read, the longest verdict and path words kept whole\n");
+}
+
+/* c242069's actual maximum-width state line: every value at U7/L10 width, every word at its longest,
+ * 1293 bytes with the trailing x-pad. The 2048-byte reader and every word() buffer must still hold it,
+ * and the two not-routed counters (own_nz / own_nz0) must survive on the verdict row. */
+static void state_width_max(void)
+{
+    char aac[512], shim[512];
+    const char *mode = getenv("WAA_STREAM_MODE");
+    snprintf(aac, sizeof aac, "%s/state", getenv("WAA_AAC_DIR"));
+    snprintf(shim, sizeof shim, "%s/state", getenv("WAA_DIR"));
+    put(shim, "gen=x seq=1 ready=1 xml=derived stream=aac xml_why=ok\n");
+    unlink(strike_path()); unlink(flag_path());
+    stream_set_boot("boot-1");
+    setenv("WAA_AAP_PID", "99999", 1);
+    put(mode, "aac\n");
+    put(aac, "aacfix=1 pid=99999 gen=99999 sess=1 advert=aac path=none verdict=-\n");
+    stream_offer_start();
+    pad_line(aac, V3_MAX_BASE, 1293);
+    stream_verdict_check("wireless");
+    CHECK(has_row("stream_verdict why=aac-unknown-player first_why=- strike=1 at=9999999999 session=wireless "
+                  "win_units=9999999 win_out=9999999999 own_nz=9999999 own_nz0=9999999"),
+          "the 1293-byte state line lost a word or a Start counter");
+    stream_session_end(1, 1, "wireless");
+    CHECK(has_row("verdict=aac-unknown-player") && has_row("own_sched=2/16>other>fail own_aff=0xffffffff") &&
+          has_row("verdict_why=aac-unknown-player offer_why=slot-unarmed"),
+          "the longest words were truncated on the end rows");
+    unsetenv("WAA_AAP_PID");
+    setenv("WAA_AAP_PID", "4242", 1);
+    printf("ok the 1293-byte state line at maximum widths: every word and Start counter read whole\n");
 }
 
 /* Item 4: what clears a strike under v3. Both sides of every bound (141 units, half the DECODED-ELIGIBLE
@@ -1676,6 +1723,8 @@ int main(int argc, char **argv)
         pass_marker_repair();
     else if (argc > 1 && !strcmp(argv[1], "stalerow"))
         stale_row();
+    else if (argc > 1 && !strcmp(argv[1], "widthmax"))
+        state_width_max();
     else if (argc > 1 && !strcmp(argv[1], "selftest-race")) {
         /* A child that prints pass and exits a moment later: the old parent read the line, killed the
          * process group and called the resulting signal 9 a timeout. */

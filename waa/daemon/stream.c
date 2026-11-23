@@ -72,10 +72,10 @@ static const char *const keys[] = {"pid", "starts", "wrapped", "errors", "push_f
                                    "slot_moved", "reactivated", "defaulted", "unknown_media_pushes", "unplayed",
                                    "own_units", "own_pcm", "own_err", "own_first_ms", "rescued", "switch", "verdict_ms", "own_wait",
                                    "gen", "sess", "resc_ok", "resc_wait", "own_drop", "own_cpu_ms", "first_write_ms",
-                                   "win_units", "win_out", "xrun", "own_q_max", "own_rebuild", "stop_ms_max", "dev_nz", "own_nz", "own_skip"};
+                                   "win_units", "win_out", "xrun", "own_q_max", "own_rebuild", "stop_ms_max", "dev_nz", "own_nz", "own_skip", "own_nz0"};
 enum { NKEYS = sizeof keys / sizeof *keys, K_OWN_FIRST = 26, K_VERDICT_MS = 29, K_OLD = 31,
        K_GEN = 31, K_SESS, K_RESC_OK, K_RESC_WAIT, K_OWN_DROP, K_OWN_CPU, K_FIRST_WRITE, K_WIN_UNITS, K_WIN_OUT,
-       K_XRUN, K_OWN_Q_MAX, K_OWN_REBUILD, K_STOP_MS_MAX, K_DEV_NZ, K_OWN_NZ, K_OWN_SKIP };
+       K_XRUN, K_OWN_Q_MAX, K_OWN_REBUILD, K_STOP_MS_MAX, K_DEV_NZ, K_OWN_NZ, K_OWN_SKIP, K_OWN_NZ0 };
 static long long base[NKEYS];   /* the adapter's counters at the end of the previous session */
 static int g_has_own_units;  /* the state carried own_units= (a path is reported even when it is zero) */
 static long long base_start; /* start_ms already judged */
@@ -89,7 +89,7 @@ static int absolute_key(unsigned i)
      * rescued, own_wait and the v1 counters) keep growing, so those stay deltas. */
     return i == K_GEN || i == K_SESS || i == K_FIRST_WRITE || i == K_WIN_UNITS || i == K_WIN_OUT || i == K_OWN_Q_MAX ||
            i == K_STOP_MS_MAX || i == K_RESC_OK || i == K_RESC_WAIT || i == K_OWN_DROP || i == K_OWN_CPU ||
-           i == K_XRUN || i == K_OWN_REBUILD || i == K_DEV_NZ || i == K_OWN_NZ || i == K_OWN_SKIP;
+           i == K_XRUN || i == K_OWN_REBUILD || i == K_DEV_NZ || i == K_OWN_NZ || i == K_OWN_NZ0 || i == K_OWN_SKIP;
 }
 
 static void putword(char *dst, size_t cap, const char *src)
@@ -561,7 +561,7 @@ static void finish_lowering(void)
 /* Record one strike for a verdict of the live producer. Called by the 1 s poll and by the end path with
  * the same freshness rule; the flag makes the two calls idempotent for this boot. */
 static int record_verdict(const char *why, long long at, const char *session, const char *gen, long long sess,
-                          long long win_units, long long win_out, int already_fresh)
+                          long long win_units, long long win_out, long long own_nz, long long own_nz0, int already_fresh)
 {
     /* D7: the per-boot flag is checked FIRST: fresh_verdict() walks /proc for the live producer, and after a
      * strike is recorded no further verdict can count this boot, so the 1 s poll must not pay that cost. */
@@ -579,8 +579,13 @@ static int record_verdict(const char *why, long long at, const char *session, co
     if (!ok)
         note("stream_verdict why=%s strike=%d at=%lld session=%s write=failed", why, n, at, session);
     else
+        /* c242069: own_nz = non-zero PCM accepted since the rescue player's activation, own_nz0 =
+         * non-zero PCM decoded in this Start. Both are Start-scoped absolutes; they distinguish the two
+         * not-routed cases. They fit here (max ~212 B); on stream-aac2 a 16-byte own_nz0= would reach
+         * 385 B and cut sample=minute, so that row keeps only own_nz. */
         note("stream_verdict why=%s first_why=%s strike=%d at=%lld session=%s win_units=%lld win_out=%lld "
-             "gen=%s sess=%lld", why, first_why, n, at, session, win_units, win_out, gen, sess);
+             "own_nz=%lld own_nz0=%lld gen=%s sess=%lld", why, first_why, n, at, session, win_units, win_out,
+             own_nz, own_nz0, gen, sess);
     /* B10: the flag and the lowered mark are completion marks: set them only after their write succeeded,
      * so a transient I/O error can be retried with backoff instead of losing this boot's verdict. */
     if (ok)
@@ -632,7 +637,7 @@ static int gather(struct stream_in *in_, long long v[NKEYS], int accepted, int c
                           &in.pcm_starts, &in.slot_moved, &in.reactivated, &in.defaulted, &in.unknown_media_pushes, &in.unplayed,
                           &in.own_units, &in.own_pcm, &in.own_err, &in.own_first_ms, &in.rescued, &in.switched, &in.verdict_ms, &in.own_wait,
                           &in.sess /* K_GEN is a string below */, &in.sess, &in.resc_ok, &in.resc_wait, &in.own_drop,
-                          &in.own_cpu_ms, &in.first_write_ms, &in.win_units, &in.win_out, &in.xrun, &in.own_q_max, &in.own_rebuild, &in.stop_ms_max, &in.dev_nz, &in.own_nz, &in.own_skip};
+                          &in.own_cpu_ms, &in.first_write_ms, &in.win_units, &in.win_out, &in.xrun, &in.own_q_max, &in.own_rebuild, &in.stop_ms_max, &in.dev_nz, &in.own_nz, &in.own_skip, &in.own_nz0};
     putword(in.armed, sizeof in.armed, g_words[0]);
     putword(in.offer, sizeof in.offer, g_words[1]);
     putword(in.first, sizeof in.first, g_words[2]);
@@ -693,7 +698,7 @@ void stream_verdict_check(const char *session)
     }
     static char stale_key[64]; /* one row per (gen,sess), not one per second */
     char path[256], buf[2048], why[24] = "-", gen[16] = "-", verdict_why[24] = "-";
-    long long ms = 0, sess = 0, units = 0, out = 0;
+    long long ms = 0, sess = 0, units = 0, out = 0, nz = 0, nz0 = 0;
     snprintf(path, sizeof path, "%s/state", setting("WAA_AAC_DIR", "/tmp/waa-aac"));
     if (read_text(path, buf, sizeof buf) <= 0)
         return;
@@ -705,6 +710,8 @@ void stream_verdict_check(const char *session)
     out = 0;
     field(buf, "win_units", &units);
     field(buf, "win_out", &out);
+    field(buf, "own_nz", &nz); /* Start-scoped: unlike the lifetime counters, read as absolute */
+    field(buf, "own_nz0", &nz0);
     word(buf, "gen", gen, sizeof gen);
     word(buf, "verdict_why", verdict_why, sizeof verdict_why);
     char key[64];
@@ -716,7 +723,7 @@ void stream_verdict_check(const char *session)
         note("stream_verdict_stale gen=%s sess=%lld verdict=%s session=%s", gen, sess, why, session);
         return;
     }
-    record_verdict(strcmp(verdict_why, "-") ? verdict_why : why, ms, session, gen, sess, units, out, 1);
+    record_verdict(strcmp(verdict_why, "-") ? verdict_why : why, ms, session, gen, sess, units, out, nz, nz0, 1);
 }
 
 /* The full path evidence in two key rows (one row would pass the writer's 384-byte cut): the same keys at
@@ -761,7 +768,7 @@ void stream_session_check(const char *session)
     if (g_lowered || g_check_failed || !gather(&in, v, 1, 1, session)) return;
     if (strcmp(in.verdict, "-") && in.verdict_fresh)
         record_verdict(strcmp(in.verdict_why, "-") ? in.verdict_why : in.verdict, in.verdict_ms, session,
-                       in.gen, in.sess, in.win_units, in.win_out, 1);
+                       in.gen, in.sess, in.win_units, in.win_out, in.own_nz, in.own_nz0, 1);
     if (g_lowered) return;
     {
         int n, pcm;
@@ -788,7 +795,7 @@ void stream_session_end(int accepted, int connected, const char *session)
     /* the end path uses exactly the poll's freshness rule: an old verdict cannot undo a fresh INSTALL */
     if (strcmp(in.verdict, "-") && in.verdict_fresh) {
         int n = record_verdict(strcmp(in.verdict_why, "-") ? in.verdict_why : in.verdict, in.verdict_ms, session,
-                               in.gen, in.sess, in.win_units, in.win_out, 1);
+                               in.gen, in.sess, in.win_units, in.win_out, in.own_nz, in.own_nz0, 1);
         in.strike_n = n;
     }
     /* the adapter keeps the longest gap per player: it is this session's only if it ended after the last row's */

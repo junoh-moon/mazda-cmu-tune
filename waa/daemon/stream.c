@@ -986,8 +986,6 @@ void stream_session_end(int accepted, int connected, const char *session)
         else if (cleared_pcm)
             strike_remove();
     }
-    memcpy(base, v, sizeof base);
-    if (in.start_ms) base_start = in.start_ms;
     int changed = !verdict_lowered && have && (strcmp(out.next, in.file_mode) || out.misses != in.misses);
     int wrote = changed && !mode_write_backed(out.next, out.misses, out.why);
     char at[24] = "-", tail[40] = "";
@@ -1022,6 +1020,9 @@ void stream_session_end(int accepted, int connected, const char *session)
     /* the slot repair's row: only when the adapter took part in an AAC offer or repaired the slot */
     if (strcmp(in.offer, "-") || in.slot_moved || in.reactivated)
         stream_repair_row(&in, "end");
+    /* F3: the rows above compare against the previous session's base (verdict=prev) */
+    memcpy(base, v, sizeof base);
+    if (in.start_ms) base_start = in.start_ms;
 }
 
 /* The daemon's re-run of the on-car self-test (SPEC.md "The design" 1): the installer normally wrote the

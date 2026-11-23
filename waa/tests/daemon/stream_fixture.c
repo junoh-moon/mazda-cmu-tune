@@ -1816,6 +1816,33 @@ static void h7(void)
     printf("ok H7: the phone-pcm run is durable at the first minute sample, once per session\n");
 }
 
+/* F3 (adv17 V): the END stream-aac row of a later session of the same aap_service must mark the
+ * process-latched verdict `prev` too, not only its minute rows. */
+static void prev_end(void)
+{
+    char aac[512], shim[512], mode[512];
+    snprintf(shim, sizeof shim, "%s/state", getenv("WAA_DIR"));
+    snprintf(aac, sizeof aac, "%s/state", getenv("WAA_AAC_DIR"));
+    snprintf(mode, sizeof mode, "%s", getenv("WAA_STREAM_MODE"));
+    put(shim, "gen=x seq=1 ready=1 xml=derived stream=aac xml_why=ok\n");
+    unlink(strike_path()); unlink(flag_path());
+    put(mode, "aac\n");
+    put(aac, "aacfix=1 gen=4242 sess=1 advert=aac path=none verdict=-\n");
+    stream_offer_start();
+    put(aac, "aacfix=1 gen=4242 sess=1 advert=aac path=none verdict=aac-dead verdict_why=own-noout "
+             "verdict_ms=55555 win_units=235 win_out=0\n");
+    stream_verdict_check("wireless");
+    stream_session_end(1, 1, "wireless");
+    stream_offer_start();
+    put(aac, "aacfix=1 gen=4242 sess=2 advert=aac path=none verdict=aac-dead verdict_why=own-noout "
+             "verdict_ms=55555 win_units=235 win_out=0\n");
+    stream_session_end(1, 1, "wireless");
+    CHECK(has_row("sess=2 advert=aac path=none") &&
+          has_row("verdict=prev verdict_why=own-noout offer_why=- session=wireless\n"),
+          "the end row of session 2 did not mark the earlier verdict prev");
+    printf("ok F3: the end row of a later session marks the latched verdict prev\n");
+}
+
 /* F1 (adv17 P): wireless PCM drives that each end with a power cut (the normal end of a drive). The
  * second one's minute sample makes the run durable at pcm=2: it must also lower the mode there, as the
  * orderly end would, or no later boot ever settles it. */
@@ -2035,6 +2062,8 @@ int main(int argc, char **argv)
         h6();
     else if (argc > 1 && !strcmp(argv[1], "h7"))
         h7();
+    else if (argc > 1 && !strcmp(argv[1], "prevend"))
+        prev_end();
     else if (argc > 1 && !strcmp(argv[1], "pcmcut"))
         pcm_cut();
     else if (argc > 1 && !strcmp(argv[1], "pcm3"))

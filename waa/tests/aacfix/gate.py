@@ -1209,6 +1209,20 @@ def main():
               lambda sec, hz, st, cap: heard(cap, 1.5) and st.get("path") == "pcm" and num(st, "rescued") > 30
               and st.get("wrapped") == "0" and clean(st) and 0 <= num(st, "act_ms") < 3000
               and num(st, "dev_nz") > 0 and num(st, "first_write_ms") >= 0 and st.get("own_rx") == "0")
+        # Codex F4: PCM into the AAC sink on a session's first Start that is not activated (the stock push accepts and
+        # keeps everything before the activation): at most 50 buffers handed to the rescue player before it, the rest
+        # discarded (own_skip, 4096-byte units) and answered taken; every buffer still in pcm_bytes
+        sine = lambda hz, s: array.array("h", [int(8000 * math.sin(2 * math.pi * hz * i / 48000)) for i in range(48000 * s)
+                                               for _ in (0, 1)]).tobytes()
+        pa = [x[i:i + 8192] for x in (sine(1000, 7),) for i in range(0, len(x), 8192)][:150]
+        pb = [x[i:i + 8192] for x in (sine(1500, 6),) for i in range(0, len(x), 8192)]
+        wcase("W31_pcm_hold", [("u", pa), ("activate",), ("u", pb)], "libwaa-aacfix.so",
+              f"{len(pa)} PCM buffers (1 kHz) into the AAC sink before the activation, then {len(pb)} (1.5 kHz) after "
+              "it: the rescue player is handed 50 before it (the rest own_skip, answered 0), the new tone heard after it",
+              lambda sec, hz, st, cap: st.get("path") == "pcm" and clean(st) and num(st, "rescued") == 50 + len(pb)
+              and num(st, "own_skip") == (len(pa) - 50) * 2 and num(st, "pcm_bytes") == sum(map(len, pa + pb))
+              and cap.get("b", 0) >= 1.5 and cap.get("a", 0) <= 2.6 and num(st, "act_ms") >= 0,
+              extra=("noactive",))
         # the stock AAC player fed by the adapter (no offer: the plain adapter of a stock-advert start): the pipeline
         # pointer the cases above compare with is the one its buffers enter (player.c "TEST aac pipeline")
         out, st, text = run_case(args, work, report, "W0_pointer_check", records(work / "w0.frames", raw), 1, True,
@@ -1222,7 +1236,7 @@ def main():
         if fails:
             print(f"FAIL aacfix gate: {len(fails)} case(s)", flush=True)
             return 1
-        print("PASS aacfix gate: T SC SW S VH PH O O2 O3 O4 A B K B2 B3 B4 C D E E2 E3 F P M K2 M2 M3 M4 L M5 G H Q W0-W30 V LQ", flush=True)
+        print("PASS aacfix gate: T SC SW S VH PH O O2 O3 O4 A B K B2 B3 B4 C D E E2 E3 F P M K2 M2 M3 M4 L M5 G H Q W0-W31 V LQ", flush=True)
         return 0
 
 

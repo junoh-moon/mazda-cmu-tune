@@ -515,7 +515,8 @@ static int slot_take(void *p)
  * got no non-zero frame in the Start): 235 units' worth of non-zero PCM handed to the rescue player since its activation,
  * or, never activated, 600 units' worth decoded. Over 141 undecoded units a unit is dropped; over 47, and beyond 50
  * buffers per Start while the rescue player is not activated, the decoded PCM is discarded (the newest is kept).
- * PCM sent into the AAC sink (a buffer no AAC-LC unit can be) goes to the rescue player (path pcm). */
+ * PCM sent into the AAC sink (a buffer no AAC-LC unit can be) goes to the rescue player (path pcm), with the same
+ * 50-buffer bound while it is not activated. */
 #ifndef WAA_OWN_CHAIN /* only the gates' fault builds change it (Makefile OWN_CHAIN) */
 #define WAA_OWN_CHAIN "aacparse ! beepdec ! audioresample"
 #endif
@@ -922,10 +923,15 @@ static int pcm_into_aac(void *p, const uint8_t *d, size_t n, long long now)
     if (first) own_destroy();
     if (rescue_live()) return -2;
     pthread_mutex_lock(&g_mx);
-    act_locked(now);
+    /* as own_buffer: while the rescue player is not activated, at most HOLD buffers per Start (on a session's first
+     * Start the stock push accepts and keeps everything before the activation); the rest is discarded (own_skip, in
+     * 4096-byte units) and answered taken, so the receiver does not retry it (Codex F4) */
+    int skip = !act_locked(now) && S.handed >= HOLD;
+    if (skip) S.skip_bytes += n, g_dirty = 1;
+    else S.handed++;
     if (first) publish_locked(); /* published at the change of path */
     pthread_mutex_unlock(&g_mx);
-    return rescue_push(d, n);
+    return skip ? 0 : rescue_push(d, n);
 }
 
 EXPORT int gst_media_audio_player_play(void *p, int hi, int a, int b)

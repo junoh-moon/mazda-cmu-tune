@@ -147,7 +147,10 @@ until the next session begins.
   media into it for 12.8 s, (b) fires (one strike, PCM for this boot; a healthy session clears it). Not seen in
   the car logs so far.
 - `pcm`: a media buffer longer than any AAC-LC unit (> 2048 bytes; a stereo AAC-LC unit is at most 1536) at the AAC
-  player is PCM sent into the AAC sink: played through the rescue player (`rescued`). The daemon settles on
+  player is PCM sent into the AAC sink: played through the rescue player (`rescued`). While the rescue player is not
+  activated it is handed at most 50 of them per Start, as on the own path; the rest is discarded, answered 0 (taken:
+  the receiver does not retry it) and counted in `own_skip` (its bytes in 4096-byte units); `pcm_bytes` counts every
+  buffer that arrived (gate case W31). The daemon settles on
   stock (`why=phone-pcm`) only after two wireless sessions in a row in which NO AAC unit came (`own_units=0`,
   `wrapped=adts=0`): `rescued` also counts the PCM the own decoder produced. Not authorised by the negotiated
   setup codec: the preload never sees the Setup.
@@ -231,7 +234,7 @@ Scope of every key (as `aacfix.c` keeps them; a session's values stay until the 
 
 `own_first_ms` is the session's first pipeline only; `win_units win_out` belong to the session in which the verdict
 fell (later sessions of the process show 0 with the process's `verdict`); `sess` is the preload's count of sessions.
-Gate: `waa/tests/aacfix` W0..W30, SC, SW; `waa/tests/receiver` media cases. Fault builds for the gates only: `make
+Gate: `waa/tests/aacfix` W0..W31, SC, SW; `waa/tests/receiver` media cases. Fault builds for the gates only: `make
 OWN_CHAIN="<elements>"` (a chain that cannot be built, one that never outputs, a slow one, a bus error after 5, 100
 or 1500 buffers), `make COLD_MS=<ms>` (the streaming thread stalls at its first buffer), `make STALL_AFTER=<n>`
 (every pipeline gives no PCM after n buffers), `make FAIL_FIRST=<n>` (the first n pipelines give none), `make

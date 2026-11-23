@@ -2395,6 +2395,21 @@ static void setup_late(void)
     CHECK(has_row_count("stream_setup media=1 guidance=1 cov=ok session=wireless\n", 3) && !strcmp(mode_text(), "aac\n"),
           "media in a later batch: %s", mode_text());
     stream_session_end(1, 1, "wireless");
+    /* (11) hy4 G1-R2: guidance alone, read moments before the first minute and nothing after it: no row at
+     * that minute, the row and the lowering at the next one (the hold delays a minute decision once) */
+    setenv("WAA_SETUP_HOLD_MS", "300", 1);
+    setup_session("");
+    oem_append(SETUP_LINE("00:01:58.000", "GUIDANCE"));
+    tick();
+    stream_minute_row("wireless");
+    CHECK(has_row_count("stream_setup ", 3) && !strcmp(mode_text(), "aac\n"), "decided on a young guidance line");
+    usleep(400000);
+    tick();
+    stream_minute_row("wireless");
+    CHECK(has_row_count("stream_setup media=none guidance=1 cov=ok session=wireless\n", 1) && lowered(),
+          "a guidance line young at the first minute was never decided: %s", mode_text());
+    stream_session_end(1, 1, "wireless");
+    unsetenv("WAA_SETUP_HOLD_MS");
     printf("ok G1: late lines, a segment sealed after the read, and the 5 s hold\n");
 }
 /* the shapes that lower, and the ones whose coverage is not proven */

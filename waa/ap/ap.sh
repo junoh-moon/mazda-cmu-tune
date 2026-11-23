@@ -304,7 +304,10 @@ chsw_probe() {
     now && chsw_start=$now_ms || return 0
     chsw_end=$((chsw_start + chsw_budget))
     chsw_sta=$(count_stations)
-    case $chsw_sta in 0) return 0;; ''|*[!0-9]*) chsw_na stations; return 0;; esac
+    # H11: an orderly stop with no station never tries the probe; say so on
+    # flash instead of returning in silence (the next drive's power cut would
+    # otherwise leave no answer to "was the switch probe tried?").
+    case $chsw_sta in 0) chsw_na no-station; return 0;; ''|*[!0-9]*) chsw_na stations; return 0;; esac
     # What is left of "down"'s wait since the stop request (one deadline, read after the
     # count) must hold the probe at its cap and the teardown after it; otherwise "down" (and
     # the daemon after it) gives up mid-stop.

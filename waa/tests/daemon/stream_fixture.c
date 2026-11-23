@@ -1873,6 +1873,28 @@ static void h4(void)
     printf("ok H4: finished Starts are read at the poll even after this boot's strike\n");
 }
 
+/* H5: the verdict row carries the device/activation evidence and the result
+ * of the strike + mode write; a boot that finishes a carried n=2 writes one. */
+static void h5(void)
+{
+    char aac[512], shim[512], mode[512];
+    snprintf(shim, sizeof shim, "%s/state", getenv("WAA_DIR"));
+    snprintf(aac, sizeof aac, "%s/state", getenv("WAA_AAC_DIR"));
+    snprintf(mode, sizeof mode, "%s", getenv("WAA_STREAM_MODE"));
+    put(shim, "gen=x seq=1 ready=1 xml=derived stream=aac xml_why=ok\n");
+    unlink(strike_path()); unlink(flag_path());
+    put(mode, "aac\n");
+    put(aac, "aacfix=1 pid=42 gen=4242 sess=1 advert=aac path=none verdict=-\n");
+    stream_offer_start();
+    put(aac, "aacfix=1 pid=42 gen=4242 sess=1 advert=aac path=none verdict=aac-dead verdict_why=own-noout "
+             "verdict_ms=55555 win_units=235 win_out=0 own_nz=5 own_nz0=140 dev_nz=0 act_ms=7\n");
+    stream_verdict_check("wireless");
+    CHECK(has_row("stream_verdict why=own-noout first_why=- strike=1 at=55555 session=wireless "
+                  "win_units=235 win_out=0 own_nz=5 own_nz0=140 dev_nz=0 act_ms=7 gen=4242 sess=1 commit=ok"),
+          "the verdict row lacks the device/activation evidence or the write result");
+    printf("ok H5: the verdict row names its evidence and its write result\n");
+}
+
 int main(int argc, char **argv)
 {
     struct record r;
@@ -1927,6 +1949,8 @@ int main(int argc, char **argv)
         h23();
     else if (argc > 1 && !strcmp(argv[1], "h4"))
         h4();
+    else if (argc > 1 && !strcmp(argv[1], "h5"))
+        h5();
     else if (argc > 1 && !strcmp(argv[1], "selftest-race")) {
         /* A child that prints pass and exits a moment later: the old parent read the line, killed the
          * process group and called the resulting signal 9 a timeout. */

@@ -1225,7 +1225,7 @@ class Storage(unittest.TestCase):
         "hz": 4, "playing": 1, "key": 1, "context": 151, "advert": 5, "path": 5, "session": 8,
         "stream_selftest": 64, "stream_selftest_result": 4, "gen": 5, "sess": 8, "switch_why": 12,
         "own_sched": 15, "own_aff": 10, "boot": 36, "n": 1, "u7": 7, "l10": 10,
-        "own_fail": 9, "strike_boot": 5, "xml_why": 15, "strike_why": 23,
+        "own_fail": 9, "strike_boot": 5, "xml_why": 15, "strike_why": 23, "commit": 4,
     }
     FIELD = {  # field name -> width class, per conversion of that field in order
         "aac_frames": "counter", "aac_starts": "counter", "gap200": "counter", "gap1000": "counter",
@@ -1246,7 +1246,7 @@ class Storage(unittest.TestCase):
         "strike": "n", "own_rebuild": "u7", "stop_ms_max": "l10", "dev_nz": "l10", "own_nz": "u7",
         "own_skip": "u7", "own_fail": "own_fail", "strike_boot": "strike_boot", "pcm": "n", "first_why": "why",
         "stops": "u7", "rx": "u7", "act_ms": "l10", "act_max": "l10",
-        "dur": "l10", "stop_ms": "l10", "units": "u7", "pi": "n", "pcm_vote": "n",
+        "dur": "l10", "stop_ms": "l10", "units": "u7", "commit": "commit", "pi": "n", "pcm_vote": "n",
         "dur": "l10", "stop_ms": "l10", "units": "u7",
     }
     # The preload saturates every numeric state key (U7/L10 in aacfix.c:publish_locked), so the stream rows

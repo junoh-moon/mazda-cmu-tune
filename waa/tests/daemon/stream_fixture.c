@@ -1877,6 +1877,49 @@ static void prev_end(void)
     printf("ok F3: the end row of a later session marks the latched verdict prev\n");
 }
 
+/* C5 (adv17 codex F7): (a) a healthy clear whose unlink fails is not announced as a clear; (b) after
+ * this boot's strike the 1 s poll does not re-read the durable strike file every second to see whether
+ * a lowering is pending: once it found none, only a new strike write makes it look again. */
+static void clear_and_poll(void)
+{
+    char aac[512], shim[512], dir[512], strike[600];
+    const char *mode = getenv("WAA_STREAM_MODE");
+    snprintf(aac, sizeof aac, "%s/state", getenv("WAA_AAC_DIR"));
+    snprintf(shim, sizeof shim, "%s/state", getenv("WAA_DIR"));
+    snprintf(dir, sizeof dir, "%s/strike", getenv("WAA_STATE"));
+    mkdir(dir, 0700);
+    snprintf(strike, sizeof strike, "%s/aac-strike", dir);
+    setenv("WAA_AAC_STRIKE", strike, 1);
+    put(shim, "gen=x seq=1 ready=1 xml=derived stream=aac xml_why=ok\n");
+    unlink(flag_path());
+    put_strike("n=1 boot=boot-0 pcm=0 why=own-noout\n");
+    stream_set_boot("boot-1");
+    put(mode, "aac\n");
+    put(aac, "aacfix=1 gen=4242 sess=1 advert=aac path=none verdict=-\n");
+    stream_offer_start();
+    put(aac, HEALTHY_OWN "\n");
+    chmod(dir, 0500);
+    stream_session_check("wireless");
+    chmod(dir, 0700);
+    CHECK(!has_row("stream_strike cleared") && strstr(strike_text(), "n=1"),
+          "a failed clear was announced: %s", strike_text());
+    /* (b) this boot's strike, then polls: one look, no more */
+    unlink(strike_path()); unlink(flag_path());
+    put(aac, "aacfix=1 gen=4242 sess=2 advert=aac path=none verdict=-\n");
+    stream_offer_start();
+    put(aac, VERDICT_LINE "\n");
+    put(aac, "aacfix=1 gen=4242 sess=2 offer=aac advert=pcm path=none own_units=235 verdict=aac-dead "
+             "verdict_why=own-noout win_units=235 win_out=0 verdict_ms=55556\n");
+    stream_verdict_check("wireless");
+    CHECK(strstr(strike_text(), "n=1"), "no strike: %s", strike_text());
+    stream_verdict_check("wireless");
+    put_strike("garbage\n"); /* a read of the file from now on would show as an unreadable-reset row */
+    for (int i = 0; i < 5; i++)
+        stream_verdict_check("wireless");
+    CHECK(!has_row("stream_strike unreadable"), "the poll re-read the strike file every second");
+    printf("ok C5: a failed clear is not announced; the poll does not re-read the strike each second\n");
+}
+
 /* C3 (adv17 codex F3c): AAC that arrived (own_rx > 0) but was never fed (the first build failed,
  * own_units = 0) still shows the phone chose AAC: it breaks the phone-pcm run like fed units do. */
 static void rx_breaks_pcm(void)
@@ -2197,6 +2240,8 @@ int main(int argc, char **argv)
         h6();
     else if (argc > 1 && !strcmp(argv[1], "h7"))
         h7();
+    else if (argc > 1 && !strcmp(argv[1], "clearpoll"))
+        clear_and_poll();
     else if (argc > 1 && !strcmp(argv[1], "rxbreakspcm"))
         rx_breaks_pcm();
     else if (argc > 1 && !strcmp(argv[1], "endstrikefail"))

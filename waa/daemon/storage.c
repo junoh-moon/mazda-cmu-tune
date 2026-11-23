@@ -359,6 +359,23 @@ int mode_read(const char *path, char mode[8], unsigned *misses)
     }
     return 0;
 }
+/* C5: a rename or unlink reaches flash only with its directory's fsync. 0, or -1 when the directory
+   could not be opened or synced. */
+int sync_parent(const char *path)
+{
+    char dir[512];
+    if (snprintf(dir, sizeof dir, "%s", path) >= (int)sizeof dir)
+        return -1;
+    char *slash = strrchr(dir, '/');
+    if (slash)
+        *slash = 0;
+    int fd = open(slash ? dir : ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (fd < 0)
+        return -1;
+    int rc = fsync(fd);
+    close(fd);
+    return rc ? -1 : 0;
+}
 /* Replaces a mode file (never creates the directory): "stock" with its why= line, another mode with a
    misses= line when misses is not 0. 0, or -1 with the file unchanged. */
 int mode_write(const char *path, const char *mode, unsigned misses, const char *why)
@@ -385,6 +402,7 @@ int mode_write(const char *path, const char *mode, unsigned misses, const char *
         unlink(tmp);
         return -1;
     }
+    sync_parent(path); /* the new file is in place either way; this makes the rename durable */
     return 0;
 }
 

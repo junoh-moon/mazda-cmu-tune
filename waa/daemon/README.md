@@ -247,11 +247,12 @@ process cannot undo a fresh INSTALL. The poll (once a second) and the session en
   Both the per-boot flag and the "lowered" mark are set only after their write succeeded; a failed
   strike or mode write is retried with a growing backoff (2 s, 4 s … 60 s), never once a second. A
   durable `n=2` with the mode still `aac` (a cut between the two writes) is completed at the next
-  daemon start with one `stream_selftest_repair mode=stock why=aac-dead n=2` row, without a self-test.
+  daemon start (the strike and mode replacements fsync the file and, after the rename, its directory;
+  the 1 s poll reads the strike file again only after it changed, not every second) with one `stream_selftest_repair mode=stock why=aac-dead n=2` row, without a self-test.
 - `n=1` keeps mode `aac`: this boot's later sessions still get PCM-only from the preload, but a reboot
   gets another chance. Only `n=2` **on a different boot** writes `stock why=aac-dead`.
 - A healthy AAC session clears the strikes at the MINUTE sample as well as at the session end (file
-  removed with a directory fsync, one `stream_strike cleared` row, never one per minute). A drive
+  removed with a directory fsync, one `stream_strike cleared` row only once both succeeded, never one per minute). A drive
   normally ends with the unit losing power, so no session end ever runs; without the minute clear any
   two verdicts on two boots would keep the feature off for good. Health under v3 is ALL of: `path=own`,
   no verdict, `first_write_ms ≥ 0` (sound reached the media device), `own_units ≥ 141`, `resc_ok > 0`,
@@ -386,7 +387,8 @@ Other events:
   `stock why=selftest-timeout` (a cut between the marker and mode writes) is completed from the marker
   without another self-test, and only when both derived AAC XMLs are present. `mode=stock why=aac-dead
   n=2` is the same row for a durable second strike completed at startup.
-- `stream_strike cleared|unreadable reset=0` — the strike file was cleared by health or rewritten
+- `stream_strike cleared|clear=failed|unreadable reset=0` — the strike file was cleared by health (`clear=failed`: its
+  unlink, directory fsync or wired rewrite failed, nothing was cleared; tried again at the next sample) or rewritten
   after damage.
 - `stream_mode_write_failed why=<reason>` — at most one attempted mode write and one row a second;
   the mode file's temporary name is unique to the writing process, so the coordinator and the re-run

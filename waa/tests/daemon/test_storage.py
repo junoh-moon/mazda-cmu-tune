@@ -1389,6 +1389,19 @@ class Storage(unittest.TestCase):
         self.assertNotIn("idle=", lines[0], "the first sample is the average since boot")
         self.assertIn(" idle=50/50]", lines[1])
 
+    def test_durable_renames_sync_their_directory(self):
+        """C5 (adv17 codex F7): the strike and mode files are replaced by a rename after the file's fsync;
+        the rename itself reaches flash only with the directory's fsync, which must follow it (as the
+        strike file's removal already does)."""
+        daemon = Path(__file__).resolve().parents[2] / "daemon"
+        for file, fn in (("stream.c", "strike_write"), ("storage.c", "mode_write")):
+            text = (daemon / file).read_text()
+            body = re.search(r"\nstatic int " + fn + r"\([^)]*\)\s*\{(.*?)\n\}|\nint " + fn +
+                             r"\([^)]*\)\s*\{(.*?)\n\}", text, re.S)
+            self.assertIsNotNone(body, fn)
+            body = body.group(1) or body.group(2)
+            self.assertIn("sync_parent(", body[body.index("rename("):], f"{fn}: no directory fsync after the rename")
+
     def test_no_row_can_be_cut(self):
         """storage.c cuts a row at 383 bytes on flash (char line[384] with the newline): a cut row mis-parses,
         worse than a missing field. Each row kind at its widest must fit (hy4 item 2, adv14b2 codex Row

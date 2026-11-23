@@ -365,6 +365,7 @@ static int fresh_verdict(const char *gen, long long sess)
     }
     return pid == live_producer_pid() && sess > 0 && sess >= g_watch_sess;
 }
+static int g_lower_checked; /* C5: finish_lowering found nothing to finish in the current record */
 /* One durable line: n=<1|2> boot=<boot id> pcm=<0..2> why=<reason of the latest strike>. The phone-pcm
  * count and the reason share the file so that the two decisions cannot disagree after an interrupted write. */
 static int strike_write(int n, const char *boot, int pcm, const char *why)
@@ -387,6 +388,8 @@ static int strike_write(int n, const char *boot, int pcm, const char *why)
         unlink(tmp);
         return -1;
     }
+    sync_parent(strike_path()); /* C5: the rename durable too */
+    g_lower_checked = 0; /* a new record: finish_lowering looks again */
     return 0;
 }
 /* B10: a failed write is retried with a growing backoff, never once a second. The fixture may shorten
@@ -494,21 +497,12 @@ static void strike_flag_set(void)
 }
 /* D9: unlink alone can be lost on this unit's flash. A drive normally ends with the CMU losing power, so
  * the clear must be durable before the next boot reads the strike file. */
-static void strike_remove(void)
+static int strike_remove(void)
 {
-    char path[256], *slash;
-    snprintf(path, sizeof path, "%s", strike_path());
-    if (unlink(path))
-        return;
-    slash = strrchr(path, '/');
-    if (!slash)
-        return;
-    *slash = 0;
-    int fd = open(path, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-    if (fd >= 0) {
-        fsync(fd);
-        close(fd);
-    }
+    if (unlink(strike_path()))
+        return errno == ENOENT ? 0 : -1;
+    g_lower_checked = 0;
+    return sync_parent(strike_path()); /* C5: a clear not on flash is not a clear */
 }
 /* D1: the same health rule at the minute sample and at the session end. Once the file is gone strike_read
  * gives n=0, so there is one `stream_strike cleared` row however many minute samples follow. */
@@ -522,11 +516,16 @@ static int strike_clear_healthy(const struct stream_in *in, int *n, int *pcm)
          * count back instead of removing the file. */
         if (!*n)
             return 0;
+        if (strike_write(0, g_boot, *pcm, "-")) {
+            note("stream_strike clear=failed");
+            return 0;
+        }
         *n = 0;
-        if (strike_write(0, g_boot, *pcm, "-"))
-            note("stream_strike unreadable write=failed");
     } else {
-        strike_remove();
+        if (strike_remove()) {
+            note("stream_strike clear=failed"); /* C5: the record may still be there next boot */
+            return 0;
+        }
         *n = 0;
         *pcm = 0;
     }
@@ -564,8 +563,12 @@ static void finish_lowering(void)
 {
     int n, pcm;
     char boot[48], why[24];
-    if (g_lowered || strike_read(&n, boot, &pcm, why) || (n < 2 && pcm < 2) || !mode_aac())
+    if (g_lowered || g_lower_checked)
         return;
+    if (strike_read(&n, boot, &pcm, why) || (n < 2 && pcm < 2) || !mode_aac()) {
+        g_lower_checked = 1; /* C5: nothing pending until the record changes: no read each second */
+        return;
+    }
     const char *lower = n >= 2 ? "aac-dead" : "phone-pcm";
     if (mode_write_backed("stock", 0, lower))
         return;

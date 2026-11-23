@@ -2656,6 +2656,61 @@ static void setup_minutes(void)
     unsetenv("WAA_SETUP_HOLD_MS");
     printf("ok H11: the minute samples keep following until a Setup line, up to the third\n");
 }
+/* H3 (adv17c codex C1): the media veto from the freshest state wherever a no-media-setup lowering is
+ * retried or kept: a pending write is dropped when media arrived, and the END revokes a lowering of this
+ * boot when the end state shows AAC-advert media. One failed read of the mode file does not disarm. */
+static void setup_veto(void)
+{
+    char dir[512];
+    snprintf(dir, sizeof dir, "%s", getenv("WAA_STREAM_MODE"));
+    *strrchr(dir, '/') = 0;
+    setenv("WAA_SETUP_HOLD_MS", "0", 1);
+    setenv("WAA_WRITE_BACKOFF_MS", "1", 1);
+    stream_set_boot("boot-1");
+    /* (1) the lowering's mode write is denied; three AAC units arrive; polls; the end */
+    setup_session("");
+    oem_append(SETUP_LINE("00:01:08.233", "GUIDANCE"));
+    tick();
+    chmod(dir, 0500);
+    stream_minute_row("wireless");
+    chmod(dir, 0700);
+    CHECK(!strcmp(mode_text(), "aac\n"), "the fixture's write did not fail: %s", mode_text());
+    put(aac_state(), "aacfix=1 gen=4242 sess=1 advert=aac path=own own_rx=3 own_units=3 verdict=-\n");
+    usleep(5000);
+    tick();
+    tick();
+    stream_session_end(1, 1, "wireless");
+    CHECK(!strcmp(mode_text(), "aac\n") && !has_row("why=no-media-setup session=wireless\n") &&
+          !has_row("next=stock why=no-media-setup"), "a pending lowering survived AAC units: %s", mode_text());
+    /* (2) lowered; three AAC units after the last poll; the end */
+    setup_session("");
+    oem_append(SETUP_LINE("00:01:08.233", "GUIDANCE"));
+    tick();
+    stream_minute_row("wireless");
+    CHECK(lowered(), "not lowered: %s", mode_text());
+    put(aac_state(), "aacfix=1 gen=4242 sess=2 advert=aac path=own own_rx=3 own_units=3 verdict=-\n");
+    stream_session_end(1, 1, "wireless");
+    CHECK(!strcmp(mode_text(), "aac\n") && has_row_count("stream_setup_revoked session=wireless", 1) &&
+          !has_row("next=stock why=no-media-setup") && has_row("next=aac why=-"),
+          "AAC units at the end kept the lowering: %s", mode_text());
+    /* (3) lowered; one read of the mode file fails while media arrives; the next poll revokes */
+    setup_session("");
+    oem_append(SETUP_LINE("00:01:08.233", "GUIDANCE"));
+    tick();
+    stream_minute_row("wireless");
+    CHECK(lowered(), "not lowered: %s", mode_text());
+    put(aac_state(), "aacfix=1 gen=4242 sess=3 advert=aac path=own own_rx=3 own_units=0 verdict=-\n");
+    chmod(getenv("WAA_STREAM_MODE"), 0);
+    tick();
+    chmod(getenv("WAA_STREAM_MODE"), 0600);
+    tick();
+    CHECK(!strcmp(mode_text(), "aac\n") && has_row_count("stream_setup_revoked session=wireless", 2),
+          "one failed read disarmed the revocation: %s", mode_text());
+    stream_session_end(1, 1, "wireless");
+    unsetenv("WAA_WRITE_BACKOFF_MS");
+    unsetenv("WAA_SETUP_HOLD_MS");
+    printf("ok H3: the media veto from the freshest state at a retry and at the end; a failed read keeps it armed\n");
+}
 /* H1 (adv17c opus R1/S8, codex C7): only media arriving under an AAC-only advert revokes a no-media-setup
  * lowering; PCM played under the stock advert of a later session proves nothing about AAC media. */
 static void revoke_advert(void)
@@ -3155,6 +3210,8 @@ int main(int argc, char **argv)
         setup_accept();
     else if (argc > 1 && !strcmp(argv[1], "setupminutes"))
         setup_minutes();
+    else if (argc > 1 && !strcmp(argv[1], "setupveto"))
+        setup_veto();
     else if (argc > 1 && !strcmp(argv[1], "revokeadvert"))
         revoke_advert();
     else if (argc > 1 && !strcmp(argv[1], "dirsyncsetup"))

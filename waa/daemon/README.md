@@ -438,12 +438,16 @@ Other events:
   (`own_rx`, `pcm_bytes`, AAC or PCM Starts, units, pushes all zero: any media arrival vetoes), advert and
   mode file `aac` → `stock why=no-media-setup` (one `stream_lowered why=no-media-setup` row), from the next
   start and sticky until INSTALL like `phone-pcm`; "no music played" cannot produce it. A failed mode write
-  keeps the confirmed lowering pending and is retried at the following samples until it succeeds.
+  keeps the confirmed lowering pending and is retried at the following samples until it succeeds; each
+  retry, and the session's end, first applies the media veto to the freshest state (media arrived: the
+  pending lowering is dropped).
   Revocation: a phone may set media up lazily. When a wireless session of the SAME boot later shows media
   arriving (own_rx, PCM bytes, a media player Start, read by the 1 s poll, which stays armed for this)
-  while its state says `advert=aac` (PCM under a stock advert proves nothing about AAC media),
+  while its state says `advert=aac` (PCM under a stock advert proves nothing about AAC media), or the
+  session's end state shows it (media after the last poll, before the end row is written),
   the mode goes back to `aac` with one synced key row `stream_setup_revoked session=wireless`. The memory
-  of "lowered by no-media-setup in this boot" is the daemon's only: after a daemon restart within the boot,
+  of "lowered by no-media-setup in this boot" (a failed read of the mode file keeps it, the next poll
+  tries again) is the daemon's only: after a daemon restart within the boot,
   or on a later boot, the lowering stays until INSTALL. Media set
   up with any codec, `cov=lost` or `n/a` changes nothing. If the receiver's INFO logging were off, or the
   line's format differed, both samples read `n/a why=absent` and the rule cannot rescue a guidance-only

@@ -373,6 +373,7 @@ static int g_setup_pending; /* G1: a confirmed no-media-setup lowering whose mod
 static int g_follow_accept; /* H2: this offer's follower starts again at the session's TCP accept */
 static int g_setup_minutes; /* H11: the minute samples that looked for this session's Setup lines */
 static void setup_revoke(const char *buf, const char *session);
+static int setup_revoke_write(const char *session);
 static void follow_start(void), follow_close(void), follow_tick(void); /* G1: the stock log follower below */
 static int fresh_verdict(const char *gen, long long sess)
 {
@@ -1202,12 +1203,20 @@ static void follow_tick(void)
         return;
     F.behind = F.at < fs.st_size;
 }
-/* the lowering is retried at every later sample until the mode write succeeds (Codex D8) */
-static void setup_lower(const char *session)
+/* the rule's veto: anything of media arrived at the preload in this session (any arrival or a Start of a
+ * media player) */
+static int media_arrival(const struct stream_in *in)
+{
+    return in->rx || in->pcm_bytes || in->starts || in->pcm_starts || in->own_units || in->wrapped || in->adts ||
+           in->pcm_media_pushes || in->rescued || in->aac_bytes;
+}
+/* the lowering is retried at every later sample until the mode write succeeds (Codex D8); H3: each retry
+ * applies the media veto to the freshest state first */
+static void setup_lower(const struct stream_in *in, const char *session)
 {
     if (!g_setup_pending)
         return;
-    if (g_lowered || !mode_aac()) {
+    if (g_lowered || media_arrival(in) || !mode_aac()) {
         g_setup_pending = 0;
         return;
     }
@@ -1225,7 +1234,7 @@ static void setup_lower(const char *session)
 static void setup_revoke(const char *buf, const char *session)
 {
     long long rx = 0, pcm = 0, starts = 0, pstarts = 0;
-    char mode[64], advert[8];
+    char advert[8];
     /* H1: only media under an AAC-only advert says the phone sets AAC media up; PCM played under the stock
      * advert of a later session proves nothing about it (silent sessions would alternate) */
     if (!g_setup_revocable || strcmp(session, "wireless") || word(buf, "advert", advert, sizeof advert) ||
@@ -1235,20 +1244,30 @@ static void setup_revoke(const char *buf, const char *session)
     field(buf, "pcm_bytes", &pcm);
     field(buf, "starts", &starts);
     field(buf, "pcm_starts", &pstarts);
-    if (!(rx > 0 || pcm > base[11] || starts > base[1] || pstarts > base[17]))
-        return;
-    if (read_text(mode_path(), mode, sizeof mode) <= 0 || strcmp(mode, "stock\nwhy=no-media-setup\n")) {
-        g_setup_revocable = 0; /* something else wrote the mode since */
-        return;
+    if (rx > 0 || pcm > base[11] || starts > base[1] || pstarts > base[17])
+        setup_revoke_write(session);
+}
+/* 1 when the mode went back to aac. H3: a failed read keeps the revocation armed (the next poll or the end
+ * tries again); a mode file that is gone or says anything else was written by someone else since. */
+static int setup_revoke_write(const char *session)
+{
+    char mode[64];
+    ssize_t n = read_text(mode_path(), mode, sizeof mode);
+    if (n <= 0 && !(n < 0 && errno == ENOENT))
+        return 0;
+    if (n <= 0 || strcmp(mode, "stock\nwhy=no-media-setup\n")) {
+        g_setup_revocable = 0;
+        return 0;
     }
     if (mode_write_backed("aac", 0, "-"))
-        return;
+        return 0;
     g_setup_revocable = 0;
     if (g_lowered && !strcmp(g_lowered, "no-media-setup"))
         g_lowered = 0;
     note("stream_setup_revoked session=%s", session);
     if (log_sync())
         note("setup_log_sync_failed errno=%d", errno);
+    return 1;
 }
 /* H2: an offer can wait minutes for the phone while the stock log rotates every 17-64 s (and the 1 s tick
  * runs only from the activation): followed from the offer, two rotations before the first tick lose the
@@ -1270,7 +1289,7 @@ void stream_setup_joined(void)
 static void stream_setup_check(const struct stream_in *in, const char *session, int minute)
 {
     if (g_setup_state == 2) {
-        setup_lower(session);
+        setup_lower(in, session);
         return;
     }
     if (strcmp(in->advert, "aac")) {
@@ -1307,14 +1326,12 @@ static void stream_setup_check(const struct stream_in *in, const char *session, 
     note("stream_setup media=%s guidance=%s cov=%s session=%s", m, g, F.lost ? "lost" : "ok", session);
     /* the rule: guidance set up, media not, in a range followed from the offer, and nothing of media
      * arrived at the preload (any arrival or a Start of a media player vetoes) */
-    int arrival = in->rx || in->pcm_bytes || in->starts || in->pcm_starts || in->own_units || in->wrapped ||
-                  in->adts || in->pcm_media_pushes || in->rescued || in->aac_bytes;
     /* Fable N1-C: only a wireless session (a wired one may be another phone on the cable) */
-    if (F.lost || F.guidance < 0 || F.media >= 0 || arrival || strcmp(session, "wireless") || g_lowered ||
+    if (F.lost || F.guidance < 0 || F.media >= 0 || media_arrival(in) || strcmp(session, "wireless") || g_lowered ||
         !mode_aac())
         return;
     g_setup_pending = 1;
-    setup_lower(session);
+    setup_lower(in, session);
 }
 
 /* H2: one early sample per session, 20 s after activation (main.c's timer),
@@ -1413,7 +1430,14 @@ void stream_session_end(int accepted, int connected, const char *session)
     if (in.gap_at <= base_gap_at) in.gap_at = in.gap_max = 0;
     else base_gap_at = in.gap_at;
     int was_lowered = g_lowered != 0;
-    setup_lower(session); /* G1: a confirmed no-media-setup lowering still pending */
+    setup_lower(&in, session); /* G1: a confirmed no-media-setup lowering still pending (H3: unless media came) */
+    /* H3: media under the AAC-only advert in the end state (after the last poll) revokes this boot's
+     * no-media-setup lowering before the end row is formatted */
+    if (g_setup_revocable && in.wireless && !strcmp(in.advert, "aac") && media_arrival(&in) &&
+        setup_revoke_write(session)) {
+        snprintf(in.file_mode, sizeof in.file_mode, "aac");
+        in.misses = 0;
+    }
     stream_decide(&in, &out);
     /* B10: the canonical aac-dead write already happened in record_verdict/finish_lowering. Do not
      * write the mode a second time with the specific verdict_why: that detail belongs in the verdict

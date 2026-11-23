@@ -1166,7 +1166,8 @@ static void selftest_child_run(void)
     }
     char marker[320];
     snprintf(marker, sizeof marker, "%s build=%s\n", line, build_id());
-    if (!atomic_marker(selftest_path(), marker))
+    int marked = !atomic_marker(selftest_path(), marker);
+    if (marked)
         /* the new marker's measured ms/bytes belong in the same-boot result row too (Codex B09) */
         note("stream_selftest_result %s why=%s ms=%s bytes=%s%s", pass ? "pass" : "fail", pass ? "-" : why,
              *ms ? ms : "0", pass ? bytes : "0", pass && g_selftest_repair ? " next=aac" : "");
@@ -1174,8 +1175,10 @@ static void selftest_child_run(void)
         char reason[48];
         snprintf(reason, sizeof reason, "selftest-%s", why);
         mode_write_backed("stock", 0, reason);
-    } else if (g_selftest_repair) {
-        /* SPEC2 Additions: a pass in the repair run writes aac for the NEXT start (this start is stock) */
+    } else if (g_selftest_repair && marked) {
+        /* SPEC2 Additions: a pass in the repair run writes aac for the NEXT start (this start is stock).
+         * C1: only over its own pass marker: aac beside a non-pass marker makes the shim choose the
+         * derived files while the preload opens stock. */
         if (!mode_write_backed("aac", 0, "-"))
             note("stream_selftest_repair mode=aac next=start");
     }
@@ -1353,8 +1356,10 @@ void stream_selftest_start(void)
         g_selftest_repair = 1;
     } else {
         word(line, "build", want, sizeof want);
-        if (!strcmp(want, build_id()))
+        if (!strcmp(want, build_id()) && !strncmp(line, "pass ms=", 8))
             return; /* a fresh marker from this build's INSTALL */
+        /* C1: mode aac beside this build's non-pass marker (a cut or a failed marker write between
+         * the pair) is re-tested like a stale marker: a pass writes the marker, a fail writes stock */
     }
     pid_t p = fork();
     if (p < 0)

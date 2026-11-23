@@ -1872,6 +1872,42 @@ static void prev_end(void)
     printf("ok F3: the end row of a later session marks the latched verdict prev\n");
 }
 
+/* C1 (adv17 codex F2): the repair pair can fail the other way round. (a) The re-run passes but its
+ * marker write fails: the old timeout marker stays, so the mode must stay stock (an aac mode with a
+ * non-pass marker makes the shim choose derived while the preload opens stock). (b) That mismatch
+ * (mode aac, this build's non-pass marker) found at a start is reconciled by a re-test, not skipped. */
+static void repair_pair(void)
+{
+    char script[512], dir[512], marker[600], line[256], got[256] = "";
+    const char *mode = getenv("WAA_STREAM_MODE");
+    snprintf(dir, sizeof dir, "%s/marker", getenv("WAA_STATE"));
+    mkdir(dir, 0700);
+    snprintf(marker, sizeof marker, "%s/aac-selftest", dir);
+    setenv("WAA_SELFTEST", marker, 1);
+    snprintf(script, sizeof script, "%s/aac-selftest.sh", getenv("WAA_PAYLOAD_DIR"));
+    /* the marker's directory turns read-only while the test runs: the marker write fails */
+    put(script, "#!/bin/sh\nchmod 0500 \"${WAA_SELFTEST%/*}\"\necho 'pass ms=1530 bytes=581632'\nexit 0\n");
+    snprintf(line, sizeof line, "fail why=timeout ms=17000 build=%s\n", build_id());
+    put(marker, line);
+    put(mode, "stock\nwhy=selftest-timeout\n");
+    stream_selftest_start();
+    stream_selftest_reap(1);
+    chmod(dir, 0700);
+    read_text(marker, got, sizeof got);
+    CHECK(!strcmp(got, line), "the marker changed: %s", got);
+    CHECK(!strcmp(mode_text(), "stock\nwhy=selftest-timeout\n") && !has_row("stream_selftest_repair mode=aac"),
+          "a repair without its pass marker wrote aac: %s", mode_text());
+    /* (b) the mismatched pair at the next start: a re-test settles it */
+    put(script, "#!/bin/sh\necho 'pass ms=1530 bytes=581632'\nexit 0\n");
+    put(mode, "aac\n");
+    stream_selftest_start();
+    stream_selftest_reap(1);
+    read_text(marker, got, sizeof got);
+    CHECK(!strncmp(got, "pass ms=1530 bytes=581632", 25) && !strcmp(mode_text(), "aac\n"),
+          "mode aac with this build's timeout marker was not re-tested: %s / %s", got, mode_text());
+    printf("ok C1: no aac without its pass marker; an aac mode with a non-pass marker is re-tested\n");
+}
+
 /* F1 (adv17 P): wireless PCM drives that each end with a power cut (the normal end of a drive). The
  * second one's minute sample makes the run durable at pcm=2: it must also lower the mode there, as the
  * orderly end would, or no later boot ever settles it. */
@@ -2091,6 +2127,8 @@ int main(int argc, char **argv)
         h6();
     else if (argc > 1 && !strcmp(argv[1], "h7"))
         h7();
+    else if (argc > 1 && !strcmp(argv[1], "repairpair"))
+        repair_pair();
     else if (argc > 1 && !strcmp(argv[1], "strikefailrows"))
         strike_fail_rows();
     else if (argc > 1 && !strcmp(argv[1], "prevend"))

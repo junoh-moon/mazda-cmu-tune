@@ -376,7 +376,9 @@ Other events:
   published result, including the new marker's measured ms/bytes in the same boot.
 - `stream_selftest_repair mode=aac next=start` — with mode `stock why=selftest-timeout` and this
   build's `fail why=timeout` marker, the daemon re-runs the test once per boot; a pass writes `aac`
-  for the NEXT start (the current start remains stock). A current-build **pass** marker together with
+  for the NEXT start (the current start remains stock), and only after its own pass marker was
+  written (a failed marker write leaves the mode stock and announces nothing). The opposite pair, mode
+  `aac` beside this build's non-pass marker, is re-tested like a stale marker. A current-build **pass** marker together with
   `stock why=selftest-timeout` (a cut between the marker and mode writes) is completed from the marker
   without another self-test, and only when both derived AAC XMLs are present. `mode=stock why=aac-dead
   n=2` is the same row for a durable second strike completed at startup.

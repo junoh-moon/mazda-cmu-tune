@@ -33,14 +33,26 @@ LINE = ('       <serialPort id="16" name="AA Wireless" noOfInstances="1" critica
         'uuidServer="4DE17A0052CB11E6BDF40800200C9A66" uuidClient="2AC15DBD01BE4334A0F46B0ED3456B43" writeDelay="3" '
         'securityLevel="LEVEL3"/>\n')
 # A stand-in for the other track's on-car decoder self-test: MX5DR_FIXTURE_SELFTEST selects pass,
-# fail:<reason> or hang. It prints the marker line without build= and follows the script's exit contract.
+# fail:<reason>, hang or the two-attempt sequences timeout-then-pass / timeout-then-error. It prints
+# the marker line without build= and follows the script's exit contract. MX5DR_FIXTURE_SELFTEST_STATE,
+# when set, is a counter file: each invocation increments it, so a test can count attempts and make
+# the first and second answers differ.
 FAKE_SELFTEST = (b'#!/bin/sh\n'
+                 b'n_file=${MX5DR_FIXTURE_SELFTEST_STATE:-}\n'
+                 b'n=0\n'
+                 b'[ -n "$n_file" ] && [ -f "$n_file" ] && n=$(cat "$n_file")\n'
+                 b'n=$((n + 1))\n'
+                 b'[ -n "$n_file" ] && echo "$n" > "$n_file"\n'
                  b'case "${MX5DR_FIXTURE_SELFTEST:-pass}" in\n'
                  b'  pass) echo "pass ms=1899 bytes=534376"; exit 0;;\n'
                  b'  fail:*) why=${MX5DR_FIXTURE_SELFTEST#fail:}; echo "fail why=$why ms=1900"; exit 1;;\n'
                  b'  fail) echo "fail why=error ms=1900"; exit 1;;\n'
                  b'  hang) sleep 60;;\n'
                  b'  garbage) echo "not a marker line"; exit 0;;\n'
+                 b'  timeout-then-pass) [ "$n" = 1 ] && { echo "fail why=timeout ms=1900"; exit 1; }\n'
+                 b'    echo "pass ms=1899 bytes=534376"; exit 0;;\n'
+                 b'  timeout-then-error) [ "$n" = 1 ] && { echo "fail why=timeout ms=1900"; exit 1; }\n'
+                 b'    echo "fail why=error ms=1900"; exit 1;;\n'
                  b'  *) echo "pass ms=1899 bytes=534376"; exit 0;;\n'
                  b'esac\n')
 PAYLOAD = [('libwaa-jciaapa.so', b'placeholder shim (not an ELF)'), ('waa-daemon', b'placeholder daemon'),

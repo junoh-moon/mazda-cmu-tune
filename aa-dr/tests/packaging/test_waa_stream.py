@@ -18,6 +18,12 @@ video-window (waa/aacfix/README.md "Video window": the stock receiver's video ma
 follows the same rules: every INSTALL that leaves wireless on writes 8, also over a "stock" the daemon
 wrote after a session without video; TURN ON and a rebaseline keep a valid value (stock or 4..12) and
 write 8 only over an absent or invalid entry; TURN OFF keeps it; REMOVE leaves none.
+
+A08/SPEC2: the current build's passing self-test marker is KEPT when INSTALL finishes with wireless
+off (a later TURN ON then derives the aac files from it); REMOVE and an INSTALL with no wireless
+payload still delete it. INSTALL also clears the daemon's strike file and per-boot flag. S3/Fable:
+a `timeout` first result is tried once more, with an explicit screen line for each attempt;
+`error`/`short`/`eos`/`missing` (and a pass) are final.
 """
 import hashlib
 import os
@@ -62,6 +68,12 @@ class Stream(w.WithGuard):
 
     def selftest_install(self, outcome, **kw):
         with patch.dict(os.environ, {'MX5DR_FIXTURE_SELFTEST': outcome}):
+            return self.i.install(**kw)
+
+    def selftest_sequence_install(self, outcome, state, **kw):
+        """A self-test stand-in whose answer changes between attempts; `state` counts invocations."""
+        with patch.dict(os.environ, {'MX5DR_FIXTURE_SELFTEST': outcome,
+                                     'MX5DR_FIXTURE_SELFTEST_STATE': str(state)}):
             return self.i.install(**kw)
 
     def marker(self):
@@ -276,12 +288,54 @@ class Stream(w.WithGuard):
 
     def test_selftest_hang_is_bounded_and_install_goes_on(self):
         t0 = time.monotonic()
-        r = self.selftest_install('hang', target=True)  # the fixture's hard bound is 1 s (MX5DR_FIXTURE_SELFTEST_LIMIT)
-        self.assertLess(time.monotonic() - t0, 8)
-        self.assertIn('Compressed audio: off (selftest-timeout)', r.stdout)
+        state = self.root.parent / 'hang-attempts'
+        r = self.selftest_sequence_install('hang', state, target=True)  # hard bound: 1 s per attempt
+        elapsed = time.monotonic() - t0
+        self.assertLess(elapsed, 8)
+        self.assertEqual(state.read_text(), '2\n')  # the killed attempt is retried once
+        lines = r.stdout.splitlines()
+        self.assertIn('Compressed audio: self-test running (first attempt)…', lines)
+        self.assertIn('Compressed audio: self-test running (second attempt)…', lines)
+        self.assertIn('Compressed audio: off (selftest-timeout)', lines)
+        self.assertLess(lines.index('Compressed audio: self-test running (second attempt)…'),
+                        lines.index('Compressed audio: off (selftest-timeout)'))
         self.assertIn('Wireless AA (optional) prepared', r.stdout)
         self.assertEqual((self.files(), self.mode()), (STOCK, 'stock\nwhy=selftest-timeout\n'))
         self.assertEqual(self.marker(), 'fail why=timeout ms=1000 build=' + self.marker_build() + '\n')
+
+    def test_selftest_timeout_then_pass_wins_and_shows_both_attempts(self):
+        """S3: a timeout from the script is retried once; a pass on the second attempt decides
+        this INSTALL. Each attempt announces itself on the INSTALL screen before it starts."""
+        state = self.root.parent / 'selftest-attempts'
+        r = self.selftest_sequence_install('timeout-then-pass', state, target=True)
+        self.assertEqual(state.read_text(), '2\n')
+        lines = r.stdout.splitlines()
+        first = lines.index('Compressed audio: self-test running (first attempt)…')
+        second = lines.index('Compressed audio: self-test running (second attempt)…')
+        self.assertLess(first, second)
+        self.assertLess(second, lines.index('Compressed audio: on'))
+        self.assertEqual(self.marker(), 'pass ms=1899 bytes=534376 build=' + self.marker_build() + '\n')
+        self.assertEqual((self.files(), self.mode()), (AAC, 'aac\n'))
+
+    def test_selftest_timeout_then_error_is_final(self):
+        state = self.root.parent / 'selftest-attempts'
+        r = self.selftest_sequence_install('timeout-then-error', state, target=True)
+        self.assertEqual(state.read_text(), '2\n')
+        self.assertIn('Compressed audio: self-test running (second attempt)…', r.stdout.splitlines())
+        self.assertIn('Compressed audio: off (selftest-error)', r.stdout.splitlines())
+        self.assertEqual(self.marker(), 'fail why=error ms=1900 build=' + self.marker_build() + '\n')
+        self.assertEqual((self.files(), self.mode()), (STOCK, 'stock\nwhy=selftest-error\n'))
+
+    def test_selftest_final_reasons_and_a_pass_run_once(self):
+        """error / short / eos / missing and a pass are final: no second attempt, no second line."""
+        for outcome in ('pass', 'fail:error', 'fail:short', 'fail:eos', 'fail:missing'):
+            with self.subTest(outcome=outcome):
+                state = self.root.parent / ('attempts-' + outcome.replace(':', '-'))
+                r = self.selftest_sequence_install(outcome, state, target=True)
+                self.assertEqual(state.read_text(), '1\n')
+                lines = r.stdout.splitlines()
+                self.assertIn('Compressed audio: self-test running (first attempt)…', lines)
+                self.assertNotIn('Compressed audio: self-test running (second attempt)…', lines)
 
     def test_update_from_v163_follows_the_selftest(self):
         """The v1.6.3 car: aac with derived files, then an update. The new self-test decides the result."""
@@ -304,12 +358,80 @@ class Stream(w.WithGuard):
         self.i.fx.run_script('uninstall.sh')
         self.assertFalse((self.base / 'waa/aac-selftest').exists())
 
+    def test_install_off_then_turn_on_starts_in_aac(self):
+        """A08 walk: the owner has wireless off, INSTALL still tests the new build, and a later
+        TURN ON must derive aac from the marker that install kept."""
+        self.menu1()
+        self.turn_off()
+        r = self.selftest_install('pass', target=True)   # stays off (owner's choice)
+        self.assertIn('it stays off (turned off on the touch screen', r.stdout)
+        self.assertIn('Compressed audio: on', r.stdout)
+        self.assertEqual(self.files(), [])               # no mode/window/derived files while off
+        marker = self.marker()
+        self.assertEqual(marker, 'pass ms=1899 bytes=534376 build=' + self.marker_build() + '\n')
+        self.pass_probation()
+        self.turn_on()
+        self.assertEqual((self.files(), self.mode()), (AAC, 'aac\n'))
+        self.check_derived()
+
+    def test_install_on_then_off_then_on_stays_in_aac(self):
+        """A08 walk: a second INSTALL that finishes with wireless off must not throw away the
+        marker written by that same INSTALL (and a TURN OFF before it must not either)."""
+        self.menu1()
+        self.selftest_install('pass', target=True)
+        self.assertEqual((self.files(), self.mode()), (AAC, 'aac\n'))
+        marker = self.marker()
+        self.turn_off()
+        self.assertEqual((self.files(), self.mode()), (STOCK, 'aac\n'))
+        self.assertEqual(self.marker(), marker)
+        self.selftest_install('pass', target=True)       # off again
+        self.assertEqual(self.files(), [])
+        self.assertEqual(self.marker(), marker)
+        self.pass_probation()
+        self.turn_on()
+        self.assertEqual((self.files(), self.mode()), (AAC, 'aac\n'))
+
+    def test_upgrade_from_v163_without_a_marker_runs_the_selftest(self):
+        """A v1.6.3 car has mode aac but no marker. INSTALL runs the decoder test for its own build
+        and keeps that marker even when it finishes with wireless off; the next TURN ON then has a
+        current pass to go by instead of deriving stock from a missing marker."""
+        self.menu1()
+        (self.base / 'waa/stream-mode').write_text('aac\n')
+        self.rebaseline()
+        self.assertEqual(len(self.files()), 4)
+        (self.base / 'waa/aac-selftest').unlink()        # v1.6.3 wrote no marker
+        self.turn_off()
+        r = self.selftest_install('pass', target=True)
+        self.assertIn('Compressed audio: self-test running (first attempt)…', r.stdout)
+        self.assertIn('Compressed audio: on', r.stdout)
+        self.assertEqual(self.marker(), 'pass ms=1899 bytes=534376 build=' + self.marker_build() + '\n')
+        self.pass_probation()
+        self.turn_on()
+        self.assertEqual((self.files(), self.mode()), (AAC, 'aac\n'))
+
+    def test_install_clears_the_strike_file_and_the_boot_flag(self):
+        """SPEC2: a verdict debt from the previous build does not survive INSTALL. The paths are the
+        daemon's own seams (WAA_AAC_STRIKE, WAA_AAC_DIR) so the host fixture never writes /tmp/waa-aac."""
+        flagdir = self.root / 'tmp/waa-aac'
+        flagdir.mkdir(parents=True, exist_ok=True)
+        strike = self.root / 'aac-strike/aac-strike'
+        strike.parent.mkdir(parents=True, exist_ok=True)
+        strike.write_text('n=2 boot=old\n')
+        flag = flagdir / 'strike-recorded'
+        flag.write_text('')
+        with patch.dict(os.environ, {'WAA_AAC_STRIKE': str(strike), 'WAA_AAC_DIR': str(flagdir)}):
+            r = self.selftest_install('pass', target=True)
+        self.assertIn('Compressed audio: on', r.stdout)
+        self.assertFalse(strike.exists())
+        self.assertFalse(flag.exists())
+
     def test_install_without_wireless_leaves_nothing(self):
         self.menu1()
         self.assertNotEqual(self.files(), [])
         (self.bundle / 'waa/payload.sha256').write_text('broken\n')  # this stick prepares no wireless
         self.i.install()
         self.assertEqual(self.files(), [])
+        self.assertFalse((self.base / 'waa/aac-selftest').exists())  # removing the payload deletes it
 
 
     def test_video_window_install_writes_8_and_the_daemons_stock_survives_until_the_next_install(self):
@@ -448,7 +570,8 @@ class Stream(w.WithGuard):
         """INSTALL's end (adv14b2 I1: no second reset) leaves the selection the self-test decided for
         every cell: wireless on or off, stream-mode absent, stock, aac or invalid, video-window absent,
         8, the daemon's stock or invalid. On: aac with its derived files and window 8 (the stand-in's
-        self-test passed); off: none, and TURN ON afterwards has no marker to go by."""
+        self-test passed); off: none of the stream files, but the current build's passing marker is
+        kept so a later TURN ON starts in aac (A08)."""
         self.menu1()
         modes = {'absent': None, 'stock': 'stock\nwhy=aac-error\n', 'aac': 'aac\n', 'invalid': 'mp3\n'}
         wins = {'absent': None, '8': '8\n', 'stock': 'stock\nwhy=vwin-no-video\n', 'invalid': '13\n'}
@@ -471,11 +594,11 @@ class Stream(w.WithGuard):
                                              (AAC, 'aac\n', '8\n'))
                         else:
                             self.assertEqual(self.files(), [])
-                            self.assertFalse((self.base / 'waa/aac-selftest').exists())
                             self.pass_probation()
                             self.turn_on()
-                            self.assertEqual((self.files(), self.mode()),
-                                             (STOCK, 'stock\nwhy=selftest-missing\n'))
+                            self.assertEqual(self.marker(),
+                                             'pass ms=1899 bytes=534376 build=' + self.marker_build() + '\n')
+                            self.assertEqual((self.files(), self.mode()), (AAC, 'aac\n'))
 
     def test_a_refused_rename_keeps_the_old_file(self):
         """A mode file is replaced by a new file renamed over it, never removed first: a rename that

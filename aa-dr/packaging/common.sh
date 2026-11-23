@@ -816,6 +816,16 @@ WAA_PLAYER_SHA256=9890b470d345ca6c2dc684b49d638fd4e65b902c8ec13f4847403b8855f543
 # a fixture-only shortening; MX5DR_FIXTURE_SELFTEST selects the stand-in's pass/fail/hang output.
 WAA_SELFTEST_LIMIT=${MX5DR_FIXTURE_SELFTEST_LIMIT:-17}
 WAA_SELFTEST_BUILD=''
+# SPEC2 "Daemon rules"/"Installer rules": the strike file and the per-boot tmpfs flag belong to the
+# daemon, but a new build must not inherit a verdict debt from the old one, so INSTALL clears both.
+# The names mirror waa/daemon/stream.c's setting() seams; the host fixture overrides them so it never
+# writes the car's /tmp/waa-aac.
+WAA_AAC_STRIKE=${WAA_AAC_STRIKE:-$BASE/waa/aac-strike}
+WAA_AAC_DIR=${WAA_AAC_DIR:-/tmp/waa-aac}
+waa_aac_strike_clear() {
+    remove_entry "$WAA_AAC_STRIKE" || return 1
+    remove_entry "$WAA_AAC_DIR/strike-recorded"
+}
 waa_selftest_build() {
     waa_b_digest=$(hash "$1") || return 1
     printf '%s\n' "${waa_b_digest%${waa_b_digest#????????????}}"
@@ -872,8 +882,11 @@ waa_selftest_default() {
     esac
     return 0
 }
-# Run the self-test ONCE, with the wireless daemon already stopped (install.sh), then publish the result
-# and the default. Returns 1 only when the test cannot be run or its marker cannot be written.
+# Run the self-test, with the wireless daemon already stopped (install.sh), then publish the result
+# and the default. A `timeout` first result gets ONE more attempt (Fable S3 / SPEC2 additions: a
+# stall may be a busy car, unlike error/short/eos/missing). Each attempt is bounded by
+# WAA_SELFTEST_LIMIT, so the two together are at most twice that (34 s on the car). Returns 1 only
+# when the test cannot be run or its marker cannot be written.
 waa_selftest_run() {
     waa_st_script=$HERE/waa/aac-selftest.sh
     waa_st_clip=$HERE/waa/aac-selftest.aac
@@ -885,18 +898,33 @@ waa_selftest_run() {
         [ -n "$ROOT" ] || chown 0 "$BASE/waa" || return 1
     fi
     waa_st_tmp=$(mktemp -d /tmp/waa-selftest.XXXXXX) || return 1
-    waa_st_rc=0
-    waa_st_out=$(waa_selftest_timeout "$WAA_SELFTEST_LIMIT" sh "$waa_st_script" "$waa_st_clip" "$waa_st_tmp" 2>/dev/null) ||
-        waa_st_rc=$?
+    waa_st_attempt=0
+    while :; do
+        waa_st_attempt=$((waa_st_attempt + 1))
+        if [ "$waa_st_attempt" = 1 ]; then
+            echo 'Compressed audio: self-test running (first attempt)…'
+        else
+            echo 'Compressed audio: self-test running (second attempt)…'
+        fi
+        waa_st_rc=0
+        waa_st_out=
+        waa_st_out=$(waa_selftest_timeout "$WAA_SELFTEST_LIMIT" sh "$waa_st_script" "$waa_st_clip" "$waa_st_tmp" 2>/dev/null) ||
+            waa_st_rc=$?
+        waa_st_line=$(printf '%s\n' "$waa_st_out" | sed -n '1p') || waa_st_line=
+        case "$waa_st_rc" in
+            0) printf '%s\n' "$waa_st_line" | grep -Eq '^pass ms=[0-9]+ bytes=[0-9]+$' ||
+               waa_st_line='fail why=missing ms=0';;
+            1) printf '%s\n' "$waa_st_line" | grep -Eq '^fail why=(eos|error|short|timeout|missing) ms=[0-9]+$' ||
+               waa_st_line='fail why=missing ms=0';;
+            *) waa_st_line="fail why=timeout ms=$((WAA_SELFTEST_LIMIT * 1000))";;
+        esac
+        case "$waa_st_line" in
+            'fail why=timeout ms='*)
+                if [ "$waa_st_attempt" -ge 2 ]; then break; fi;;
+            *) break;;
+        esac
+    done
     rm -rf "$waa_st_tmp" || :
-    waa_st_line=$(printf '%s\n' "$waa_st_out" | sed -n '1p') || waa_st_line=
-    case "$waa_st_rc" in
-        0) printf '%s\n' "$waa_st_line" | grep -Eq '^pass ms=[0-9]+ bytes=[0-9]+$' ||
-           waa_st_line='fail why=missing ms=0';;
-        1) printf '%s\n' "$waa_st_line" | grep -Eq '^fail why=(eos|error|short|timeout|missing) ms=[0-9]+$' ||
-           waa_st_line='fail why=missing ms=0';;
-        *) waa_st_line="fail why=timeout ms=$((WAA_SELFTEST_LIMIT * 1000))";;
-    esac
     waa_selftest_write "$waa_st_line build=$WAA_SELFTEST_BUILD" || return 1
     waa_selftest_default
     case "$WAA_STREAM_DEFAULT" in
@@ -1002,14 +1030,19 @@ waa_stream_reset() {
 }
 # REMOVE and every install that does not prepare wireless delete the marker too; with keep-mode
 # (TURN OFF, a rebaseline while off) the marker, mode and window stay, only the derived files go.
+# With keep-marker (INSTALL that finishes with wireless off, A08) the mode and window go but this
+# build's self-test marker stays, so a later TURN ON derives the aac files instead of falling back
+# to stock on a missing marker.
 waa_stream_remove() {
     [ -d "$BASE/waa" ] && [ ! -L "$BASE/waa" ] || return 0
     for waa_s in $WAA_STREAM_FILES; do
         remove_entry "$BASE/waa/$waa_s" || return 1
     done
     if [ "${1:-}" = keep-mode ]; then return 0; fi
-    remove_entry "$BASE/waa/stream-mode" && remove_entry "$BASE/waa/video-window" &&
-        remove_entry "$BASE/waa/aac-selftest"
+    remove_entry "$BASE/waa/stream-mode" || return 1
+    remove_entry "$BASE/waa/video-window" || return 1
+    if [ "${1:-}" = keep-marker ]; then return 0; fi
+    remove_entry "$BASE/waa/aac-selftest"
 }
 # A current base stick has the two recovery digests, without the optional
 # scripts. Only use installed code of the revision this stick understands.

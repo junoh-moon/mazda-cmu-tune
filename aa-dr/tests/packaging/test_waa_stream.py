@@ -19,10 +19,12 @@ follows the same rules: every INSTALL that leaves wireless on writes 8, also ove
 wrote after a session without video; TURN ON and a rebaseline keep a valid value (stock or 4..12) and
 write 8 only over an absent or invalid entry; TURN OFF keeps it; REMOVE leaves none.
 """
+import hashlib
 import os
 import re
 import shutil
 import subprocess
+import time
 import unittest
 from unittest.mock import patch
 
@@ -30,6 +32,8 @@ import test_packaging
 import test_waa_install as w
 
 STREAM = ('aap-ucp.aac.xml', 'aap-plain.aac.xml')
+AAC = ['aap-plain.aac.xml', 'aap-ucp.aac.xml', 'stream-mode', 'video-window']
+STOCK = ['stream-mode', 'video-window']
 LIVE = {'aap-ucp.aac.xml': 'etc/aap_system_attributes_UCP.xml', 'aap-plain.aac.xml': 'etc/aap_system_attributes.xml'}
 PLAYER = 'usr/lib/libaap_adplayer.so'  # the stock media player library the slot repair is built for
 
@@ -55,6 +59,19 @@ class Stream(w.WithGuard):
 
     def mode(self):
         return (self.base / 'waa/stream-mode').read_text()
+
+    def selftest_install(self, outcome, **kw):
+        with patch.dict(os.environ, {'MX5DR_FIXTURE_SELFTEST': outcome}):
+            return self.i.install(**kw)
+
+    def marker(self):
+        p = self.base / 'waa/aac-selftest'
+        self.assertTrue(p.is_file() and not p.is_symlink(), p)
+        self.assertEqual(oct(p.stat().st_mode & 0o777), oct(0o600))
+        return p.read_text()
+
+    def marker_build(self):
+        return hashlib.sha256((self.base / 'waa/waa-daemon').read_bytes()).hexdigest()[:12]
 
     def vwin(self):
         p = self.base / 'waa/video-window'
@@ -95,7 +112,7 @@ class Stream(w.WithGuard):
         aac = ['aap-plain.aac.xml', 'aap-ucp.aac.xml', 'stream-mode', 'video-window']
         self.menu1()
         # the first INSTALL turns wireless on with the stock media sink: no derived file
-        self.assertEqual((self.files(), self.mode()), (stock, 'stock\n'))
+        self.assertEqual((self.files(), self.mode()), (stock, 'stock\nwhy=selftest-error\n'))
         # an aac written by hand (a later build): a rebaseline with wireless on derives the files and keeps it
         (self.base / 'waa/stream-mode').write_text('aac\n')
         self.rebaseline()
@@ -119,7 +136,7 @@ class Stream(w.WithGuard):
         self.turn_off()
         (self.base / 'waa/stream-mode').unlink()
         self.turn_on()
-        self.assertEqual((self.files(), self.mode()), (stock, 'stock\n'))
+        self.assertEqual((self.files(), self.mode()), (stock, 'stock\nwhy=selftest-error\n'))
         # REMOVE (menu 4)
         r = self.i.fx.run_script('uninstall.sh')
         self.assertEqual(self.files(), [], r.stdout)
@@ -135,7 +152,7 @@ class Stream(w.WithGuard):
                 self.assertEqual(len(self.files()), 4)
                 (self.base / 'waa/stream-mode').write_text(before)
                 self.menu1()
-                self.assertEqual((self.files(), self.mode()), (['stream-mode', 'video-window'], 'stock\n'))
+                self.assertEqual((self.files(), self.mode()), (['stream-mode', 'video-window'], 'stock\nwhy=selftest-error\n'))
 
     def test_rebaseline_while_off_keeps_a_lowered_mode(self):
         """TURN OFF keeps a lowered mode; a rebaseline that rebuilds the candidate while wireless is off
@@ -202,14 +219,14 @@ class Stream(w.WithGuard):
         self.assertEqual(self.files(), [])
         # turned on by this INSTALL (the guard's waa-on)
         self.menu1()
-        self.assertEqual((self.files(), self.mode()), (stock, 'stock\n'))
+        self.assertEqual((self.files(), self.mode()), (stock, 'stock\nwhy=selftest-error\n'))
         # already on (an update without the target guard: no enable, no waa-on): stock again
         (self.base / 'waa/stream-mode').write_text('aac\n')
         self.rebaseline()
         self.assertEqual(len(self.files()), 4)
         r = self.i.install()
         self.assertIn('it stays on (TURN OFF on the touch screen', r.stdout)
-        self.assertEqual((self.files(), self.mode()), (stock, 'stock\n'))
+        self.assertEqual((self.files(), self.mode()), (stock, 'stock\nwhy=selftest-error\n'))
         # turned off by the owner: an INSTALL keeps it off and leaves none
         self.turn_off()
         r = self.i.install(target=True)
@@ -225,12 +242,67 @@ class Stream(w.WithGuard):
         self.assertIn('not prepared: guard_candidate_mismatch', r.stdout)
         self.assertEqual(self.files(), [])
 
-    def test_no_installer_path_writes_aac(self):
-        """aac stays a mode the shim and the daemon read: the one mode the installer writes
-        (WAA_STREAM_DEFAULT in common.sh, the only value its mode writer takes) is stock. The
-        behaviour tests above show INSTALL, TURN ON and a rebaseline writing it."""
+    def test_the_default_follows_the_marker(self):
+        """The static default is stock; the on-car self-test's marker overrides it for INSTALL, TURN ON
+        and a rebaseline. A pass marker makes even a later TURN ON derive the aac files."""
         found = re.findall(r'^WAA_STREAM_DEFAULT=(.*)$', (test_packaging.PACK / 'common.sh').read_text(), re.M)
         self.assertEqual(found, ['stock'])
+        self.menu1()
+        self.selftest_install('pass', target=True)
+        self.assertEqual((self.files(), self.mode()), (AAC, 'aac\n'))
+        self.rebaseline()
+        self.assertEqual((self.files(), self.mode()), (AAC, 'aac\n'))
+        self.turn_off()
+        self.assertEqual((self.files(), self.mode()), (STOCK, 'aac\n'))
+        self.turn_on()
+        self.assertEqual((self.files(), self.mode()), (AAC, 'aac\n'))
+
+    def test_selftest_pass_enables_aac_and_writes_the_marker(self):
+        r = self.selftest_install('pass', target=True)
+        self.assertIn('Compressed audio: on', r.stdout)
+        self.assertEqual((self.files(), self.mode()), (AAC, 'aac\n'))
+        self.check_derived()
+        self.assertEqual(self.marker(), 'pass ms=1899 bytes=534376 build=' + self.marker_build() + '\n')
+
+    def test_selftest_fail_keeps_stock_without_derived_files(self):
+        for why in ('eos', 'error', 'short', 'timeout', 'missing'):
+            with self.subTest(why=why):
+                r = self.selftest_install('fail:' + why, target=True)
+                self.assertIn('Compressed audio: off (selftest-' + why + ')', r.stdout)
+                self.assertEqual((self.files(), self.mode()),
+                                 (STOCK, 'stock\nwhy=selftest-' + why + '\n'))
+                self.assertEqual(self.marker(), 'fail why=' + why + ' ms=1900 build=' + self.marker_build() + '\n')
+                self.assert_no_aac_advert()
+
+    def test_selftest_hang_is_bounded_and_install_goes_on(self):
+        t0 = time.monotonic()
+        r = self.selftest_install('hang', target=True)  # the fixture's hard bound is 1 s (MX5DR_FIXTURE_SELFTEST_LIMIT)
+        self.assertLess(time.monotonic() - t0, 8)
+        self.assertIn('Compressed audio: off (selftest-timeout)', r.stdout)
+        self.assertIn('Wireless AA (optional) prepared', r.stdout)
+        self.assertEqual((self.files(), self.mode()), (STOCK, 'stock\nwhy=selftest-timeout\n'))
+        self.assertEqual(self.marker(), 'fail why=timeout ms=1000 build=' + self.marker_build() + '\n')
+
+    def test_update_from_v163_follows_the_selftest(self):
+        """The v1.6.3 car: aac with derived files, then an update. The new self-test decides the result."""
+        for outcome, want in (('pass', (AAC, 'aac\n')), ('fail:error', (STOCK, 'stock\nwhy=selftest-error\n'))):
+            with self.subTest(outcome=outcome):
+                self.menu1()
+                (self.base / 'waa/stream-mode').write_text('aac\n')
+                self.rebaseline()
+                self.assertEqual(len(self.files()), 4)
+                self.selftest_install(outcome, target=True)
+                self.assertEqual((self.files(), self.mode()), want)
+
+    def test_remove_deletes_the_marker_but_on_off_and_rebaseline_keep_it(self):
+        self.selftest_install('pass', target=True)
+        marker = self.marker()
+        self.rebaseline()
+        self.turn_off()
+        self.turn_on()
+        self.assertEqual(self.marker(), marker)
+        self.i.fx.run_script('uninstall.sh')
+        self.assertFalse((self.base / 'waa/aac-selftest').exists())
 
     def test_install_without_wireless_leaves_nothing(self):
         self.menu1()
@@ -339,7 +411,7 @@ class Stream(w.WithGuard):
         self.aac_install()
         self.cut_install(after)
         self.assert_no_aac_advert()
-        self.assertEqual((self.files(), self.mode()), (['stream-mode', 'video-window'], 'stock\n'))
+        self.assertEqual((self.files(), self.mode()), (['stream-mode', 'video-window'], 'stock\nwhy=selftest-error\n'))
 
     def test_update_cut_after_the_new_candidate_leaves_no_aac_advert(self):
         self.cut_leaves_stock('guard/normal.waa.trial')
@@ -370,13 +442,13 @@ class Stream(w.WithGuard):
         with self.failing_mv('waa/video-window', nth=2):
             r = self.i.install(target=True)
         self.assertIn('Wireless AA (optional) prepared', r.stdout)
-        self.assertEqual((self.files(), self.mode(), self.vwin()), (['stream-mode', 'video-window'], 'stock\n', '8\n'))
+        self.assertEqual((self.files(), self.mode(), self.vwin()), (['stream-mode', 'video-window'], 'stock\nwhy=selftest-error\n', '8\n'))
 
     def test_install_end_state_for_every_earlier_selection(self):
-        """INSTALL's end (adv14b2 I1: the keeping preparation, no second reset) leaves the same as
-        the old forced second reset for every cell: wireless on or off, stream-mode absent, stock,
-        aac or invalid, video-window absent, 8, the daemon's stock or invalid. On: stock and 8, no
-        derived file; off: none."""
+        """INSTALL's end (adv14b2 I1: no second reset) leaves the selection the self-test decided for
+        every cell: wireless on or off, stream-mode absent, stock, aac or invalid, video-window absent,
+        8, the daemon's stock or invalid. On: aac with its derived files and window 8 (the stand-in's
+        self-test passed); off: none, and TURN ON afterwards has no marker to go by."""
         self.menu1()
         modes = {'absent': None, 'stock': 'stock\nwhy=aac-error\n', 'aac': 'aac\n', 'invalid': 'mp3\n'}
         wins = {'absent': None, '8': '8\n', 'stock': 'stock\nwhy=vwin-no-video\n', 'invalid': '13\n'}
@@ -393,15 +465,17 @@ class Stream(w.WithGuard):
                                 f.write_text(text)
                         if mname == 'aac':
                             self.rebaseline() if on else None
-                        self.i.install(target=True)
+                        self.selftest_install('pass', target=True)
                         if on:
                             self.assertEqual((self.files(), self.mode(), self.vwin()),
-                                             (['stream-mode', 'video-window'], 'stock\n', '8\n'))
+                                             (AAC, 'aac\n', '8\n'))
                         else:
                             self.assertEqual(self.files(), [])
+                            self.assertFalse((self.base / 'waa/aac-selftest').exists())
                             self.pass_probation()
                             self.turn_on()
-                        self.assert_no_aac_advert()
+                            self.assertEqual((self.files(), self.mode()),
+                                             (STOCK, 'stock\nwhy=selftest-missing\n'))
 
     def test_a_refused_rename_keeps_the_old_file(self):
         """A mode file is replaced by a new file renamed over it, never removed first: a rename that
@@ -423,7 +497,7 @@ class Stream(w.WithGuard):
         (self.base / 'waa/stream-mode').mkdir()
         self.turn_on()
         self.assertTrue((self.base / 'waa/stream-mode').is_file())
-        self.assertEqual(self.mode(), 'stock\n')
+        self.assertEqual(self.mode(), 'stock\nwhy=selftest-error\n')
 
     def test_a_non_empty_directory_at_a_derived_path_keeps_wireless(self):
         """adv14b2 codex I2 (hy4 F7, opus O7): a leftover directory with content at a derived file's
@@ -439,7 +513,7 @@ class Stream(w.WithGuard):
         r = self.i.install(target=True)
         self.assertIn('Wireless AA (optional) prepared', r.stdout)
         self.assertTrue(os.path.lexists(self.base / 'guard/normal.waa.trial'))
-        self.assertEqual(self.mode(), 'stock\n')
+        self.assertEqual(self.mode(), 'stock\nwhy=selftest-error\n')
         self.assert_no_aac_advert()
 
     def test_an_empty_directory_at_a_derived_path_is_removed(self):
@@ -465,7 +539,7 @@ class Stream(w.WithGuard):
         self.assertEqual(self.vwin(), lowered)
         self.assertIn('Wireless AA video window: not set to 8', r.stdout)
         self.assertIn('Wireless AA (optional) prepared', r.stdout)
-        self.assertEqual(self.mode(), 'stock\n')
+        self.assertEqual(self.mode(), 'stock\nwhy=selftest-error\n')
 
     def test_unprovable_audio_fails_before_the_old_install_changes(self):
         """Only an audio selection that cannot be proved stock fails, and INSTALL stops before its point
@@ -478,7 +552,7 @@ class Stream(w.WithGuard):
         with self.failing_mv('waa/stream-mode'):
             r = self.i.install(target=True, ok=False)
         self.assertNotEqual(r.returncode, 0)
-        self.assertIn('old compressed-audio selection cannot be set back to stock', r.stdout + r.stderr)
+        self.assertIn('compressed-audio selection decided by this INSTALL cannot be written and verified', r.stdout + r.stderr)
         self.assertEqual({n: (self.base / n).read_bytes() for n in keep}, keep)
         self.assertEqual(sorted(n for n in ('guard/arm', 'guard/persist') if (self.base / n).exists()), armed)
         self.assertFalse((self.base / 'pending').exists())

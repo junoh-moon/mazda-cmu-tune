@@ -42,7 +42,7 @@ static struct {
     size_t start_left, frame_left;
     int writing_credentials, connect_status_seen;
     uint32_t prior_rx[WPP_TYPE_COUNT];
-    int64_t held, offered_at, no_accept_until, retry_arm, next_wireless, next_wired;
+    int64_t held, offered_at, no_accept_until, retry_arm, next_wireless, next_wired, next_aac;
     unsigned device, freq;
     unsigned long cmd_seq, ended;
     int64_t seen, end_warn, first_deadline, arm_until, starting, next_lapse;
@@ -403,7 +403,8 @@ static void finish(const char *reason, int failed)
         resource_sample("wireless", SAMPLE_END);
     if (offered) {
         unlink(d.session);
-        stream_session_end(d.starting || d.connected_at, d.connected_at != 0); /* stream.c: row, next start */
+        stream_session_end(d.starting || d.connected_at, d.connected_at != 0, "wireless"); /* stream.c: row, next start */
+        d.next_aac = 0;
         /* vwin.c: row, next start, from this session's video (video.c: the record since CONNECTED; the end
          * sample above already read the state when the session was active) */
         struct video_count v;
@@ -1176,7 +1177,8 @@ static void session_tick(int revents, int check_shim)
                 d.frame_left = 0;
                 if (d.held)
                     note("offer_after_hold_ms=%lld", (long long)(written - d.held));
-                stream_offer_start(); /* stream.c: this session's counts start here */
+                if (stream_offer_start()) /* stream.c: this session's counts start here; arm the 1 s verdict poll */
+                    d.next_aac = now + 1000;
                 d.phase = OFFERED;
                 int fd = open(d.session, O_WRONLY | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600);
                 if (fd >= 0)
@@ -1269,6 +1271,8 @@ static void observe_idle_shim(int worker)
         stop_offers("pin-failed");
     if (d.wired && (!s.wired || strcmp(d.wired_gen, s.gen))) {
         resource_sample("wired", SAMPLE_END);
+        stream_session_end(s.aap_session > 0, s.activated > 0, "wired"); /* same judgement as a wireless session */
+        d.next_aac = 0;
         d.wired = 0;
     }
     if (s.wired && d.phase == WAIT_AP) {
@@ -1280,8 +1284,18 @@ static void observe_idle_shim(int worker)
         strcpy(d.wired_gen, s.gen);
         resource_sample("wired", SAMPLE_ACTIVE);
         d.next_wired = wpp_now_ms() + SAMPLE_MS;
+        if (stream_offer_start()) /* a wired session in a wireless-enabled aac start is judged too */
+            d.next_aac = wpp_now_ms() + 1000;
         d.wired = d.wired_seen = 1;
     }
+}
+
+/* The new adapter's verdict must not wait for the minute sample: while a session runs in an aac start,
+ * poll its state once a second. stream.c decides from a mode cached at the offer, so this reads one small
+ * file and is never armed in a stock start or outside a session. It never ends the session. */
+static void poll_aac_verdict(const char *session)
+{
+    stream_verdict_check(session);
 }
 
 /* The main poll already waits for the earliest active deadline. */
@@ -1292,10 +1306,10 @@ static void minute_sample(const char *transport, int64_t *next, int64_t *until)
         resource_sample(transport, SAMPLE_MINUTE);
         if (log_sync()) /* storage.c: timed for the resources row's logw= */
             note("minute_log_sync_failed errno=%d", errno);
-        if (!strcmp(transport, "wireless")) {
+        if (!strcmp(transport, "wireless"))
             radio_probe_start(); /* its rows reach flash with the next sync */
-            stream_session_check(); /* stream.c: a broken AAC session lowers the next start's mode now */
-        }
+        stream_session_check(transport); /* stream.c: a broken AAC session lowers the next start's mode now,
+                                          * judged for a wired session too, with its own row label */
         *next = now + SAMPLE_MS;
     }
     if (*next < *until)
@@ -1321,6 +1335,7 @@ static void keep_reap(int block)
 {
     int status;
     pid_t done;
+    stream_selftest_reap(0); /* a self-test re-run child, never waited for in the main loop */
     if (keeper <= 0)
         return;
     while ((done = waitpid(keeper, &status, block ? 0 : WNOHANG)) < 0 && errno == EINTR) {}
@@ -1436,6 +1451,7 @@ static int run(void)
        Fence both before starting a new AP, while the parent services BCA. */
     struct receiver initial;
     stream_offer_start(); /* stream.c: the adapter's counts before this daemon's first session */
+    stream_selftest_start(); /* stream.c: row for the marker, one child re-run if it is missing or stale */
     if (!shim_state(&initial)) {
         if (generation_ended(&initial))
             return ap_down();
@@ -1703,6 +1719,16 @@ static int run(void)
             minute_sample("wired", &d.next_wired, &until);
         if (d.active)
             minute_sample("wireless", &d.next_wireless, &until);
+        /* The verdict poll runs only while a session is up in an aac start (next_aac is armed at the offer).
+         * It costs one small file read a second; in a stock start or while idle it is absent from the deadlines. */
+        if (d.next_aac && (d.active || d.wired)) {
+            if (now >= d.next_aac) {
+                poll_aac_verdict(d.wired && !d.active ? "wired" : "wireless");
+                d.next_aac = now + 1000;
+            }
+            if (d.next_aac < until)
+                until = d.next_aac;
+        }
         if (d.phase != IDLE && now >= next_snapshot)
             snapshot("live");
         else if (d.deferred[0] && now >= d.next_deferred)

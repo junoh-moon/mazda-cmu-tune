@@ -30,11 +30,13 @@ mkdir -p "$dest"
 cp "$HERE/waa-recovery.sha256" "$dest/"
 if [ "$WIRELESS" = 1 ]; then
   mkdir -p "$dest/waa/ap"
-  cp "$build_dir/waa/libwaa-jciaapa.so" "$build_dir/waa/waa-daemon" "$build_dir/waa/libwaa-aacfix.so" "$dest/waa/"
+  cp "$build_dir/waa/libwaa-jciaapa.so" "$build_dir/waa/waa-daemon" "$build_dir/waa/libwaa-aacfix.so" \
+     "$build_dir/waa/aac-selftest.sh" "$build_dir/waa/aac-selftest.aac" "$dest/waa/"
   cp "$HERE/../../waa/ap/ap.sh" "$HERE/../../waa/ap/lib.sh" "$dest/waa/ap/"
   for file in waa_arm.sh start_waa.sh stop_waa.sh waa_export.sh waa_space.sh; do cp "$HERE/$file" "$dest/$file"; done
   chmod 0755 "$dest/waa/waa-daemon" "$dest/waa/ap/ap.sh"
-  (cd "$dest/waa" && sha256sum libwaa-jciaapa.so waa-daemon ap/ap.sh ap/lib.sh libwaa-aacfix.so > payload.sha256)
+  (cd "$dest/waa" && sha256sum libwaa-jciaapa.so waa-daemon ap/ap.sh ap/lib.sh libwaa-aacfix.so \
+     aac-selftest.sh aac-selftest.aac > payload.sha256)
 fi
 printf '%s\n' "$DEFAULT_MODE" > "$dest/bundle-default-mode"
 for file in trial install.sh rebaseline.sh prune_logs.sh bundle-version uninstall.sh purge.sh export_logs.sh common.sh edit_service.awk edit_autostart.awk edit_bds.awk bt.sha256 arm.sh start_collector.sh stop_collector.sh finish_capture.sh trial_status.sh trial_status.awk startup_diagnostics.sh reboot_cmu.sh firmware.sha256 mx5dr.conf; do cp "$HERE/$file" "$dest/$file"; done

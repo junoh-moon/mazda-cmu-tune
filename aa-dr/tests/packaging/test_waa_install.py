@@ -32,9 +32,21 @@ BASE_LOGS = 'data_persist/mx5-aa-dr/logs'
 LINE = ('       <serialPort id="16" name="AA Wireless" noOfInstances="1" critical="false" enabled="true" '
         'uuidServer="4DE17A0052CB11E6BDF40800200C9A66" uuidClient="2AC15DBD01BE4334A0F46B0ED3456B43" writeDelay="3" '
         'securityLevel="LEVEL3"/>\n')
+# A stand-in for the other track's on-car decoder self-test: MX5DR_FIXTURE_SELFTEST selects pass,
+# fail:<reason> or hang. It prints the marker line without build= and follows the script's exit contract.
+FAKE_SELFTEST = (b'#!/bin/sh\n'
+                 b'case "${MX5DR_FIXTURE_SELFTEST:-pass}" in\n'
+                 b'  pass) echo "pass ms=1899 bytes=534376"; exit 0;;\n'
+                 b'  fail:*) why=${MX5DR_FIXTURE_SELFTEST#fail:}; echo "fail why=$why ms=1900"; exit 1;;\n'
+                 b'  fail) echo "fail why=error ms=1900"; exit 1;;\n'
+                 b'  hang) sleep 60;;\n'
+                 b'  garbage) echo "not a marker line"; exit 0;;\n'
+                 b'  *) echo "pass ms=1899 bytes=534376"; exit 0;;\n'
+                 b'esac\n')
 PAYLOAD = [('libwaa-jciaapa.so', b'placeholder shim (not an ELF)'), ('waa-daemon', b'placeholder daemon'),
            ('ap/ap.sh', b'#!/bin/sh\n# placeholder\n'), ('ap/lib.sh', b'# placeholder\n'),
-           ('libwaa-aacfix.so', b'placeholder AAC adapter (not an ELF)')]
+           ('libwaa-aacfix.so', b'placeholder AAC adapter (not an ELF)'),
+           ('aac-selftest.sh', FAKE_SELFTEST), ('aac-selftest.aac', b'placeholder AAC clip')]
 # The packaging before this unit (last change of aa-dr/packaging); env override.
 REFERENCE = os.environ.get('MX5DR_PACKAGING_REFERENCE', 'cf5d9257d3c99b3ff1ae9f11e677e60151e054eb')
 
@@ -117,6 +129,13 @@ AAP_SERVICE = ('        <service type="process" name="aap_service" path="/usr/bi
 class Installer(imu.Installer):
     def setUp(self):
         super().setUp()
+        # The stand-in's default is a failed self-test: most packaging fixtures carry no stock player or
+        # attribute files, so they cannot derive a valid aac selection. The stream tests set `pass` (and a
+        # short timeout for the hanging case) explicitly where that is what they check.
+        env = patch.dict(os.environ, {'MX5DR_FIXTURE_SELFTEST': os.environ.get('MX5DR_FIXTURE_SELFTEST', 'fail:error'),
+                                      'MX5DR_FIXTURE_SELFTEST_LIMIT': os.environ.get('MX5DR_FIXTURE_SELFTEST_LIMIT', '1')})
+        env.start()
+        self.addCleanup(env.stop)
         self.guard_dir = self.base / 'guard'
         for name in ('sm.conf', 'sm_WCP.conf'):
             path = self.root / 'jci/sm' / name

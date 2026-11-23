@@ -589,7 +589,7 @@ remove_bt_config() {
 # fails or changes the aa-dr installation; WAA_REASON says why not prepared.
 # The guard selects the candidate only while the owner has turned wireless on
 # (guard/waa-on, waa_arm.sh); then on every later boot until it is turned off.
-WAA_FILES='libwaa-jciaapa.so:2097152 waa-daemon:2097152 ap/ap.sh:262144 ap/lib.sh:262144 libwaa-aacfix.so:262144'
+WAA_FILES='libwaa-jciaapa.so:2097152 waa-daemon:2097152 ap/ap.sh:262144 ap/lib.sh:262144 libwaa-aacfix.so:262144 aac-selftest.sh:16384 aac-selftest.aac:1048576'
 WAA_REASON=''
 waa_bundle_ok() {
     WAA_REASON=payload_absent
@@ -809,14 +809,97 @@ waa_stream_sync() {
 # advert can be silent, so no derived file on any other library. aap_service
 # checks the same at run time (the adapter opens the live file when unarmed).
 WAA_PLAYER_SHA256=9890b470d345ca6c2dc684b49d638fd4e65b902c8ec13f4847403b8855f54360
-# The stream mode every INSTALL writes (and TURN ON or a rebaseline over an
-# absent or invalid one). Nothing in this release writes aac: the shim and the
-# daemon still honour an aac written by hand. The daemon's judgement of a broken
-# AAC within the session is merged; before a release may offer aac here: a wired
-# session in an aac start is still handed the derived file and nobody judges it,
-# a broken AAC has no recovery within the same start, and the path has never
-# decoded on the car.
+# The on-car decoder self-test (SPEC.md "The design" 1 and "Interface"). The payload script prints one
+# marker line WITHOUT build= and exits 0 (pass) or 1 (fail); we append this bundle's build id, the first
+# 12 hex of the daemon's own digest (resources.c build_id()). The script bounds itself at 15 s; our hard
+# bound WAA_SELFTEST_LIMIT (17 s) uses the car's BusyBox 1.19.2 syntax. MX5DR_FIXTURE_SELFTEST_LIMIT is
+# a fixture-only shortening; MX5DR_FIXTURE_SELFTEST selects the stand-in's pass/fail/hang output.
+WAA_SELFTEST_LIMIT=${MX5DR_FIXTURE_SELFTEST_LIMIT:-17}
+WAA_SELFTEST_BUILD=''
+waa_selftest_build() {
+    waa_b_digest=$(hash "$1") || return 1
+    printf '%s\n' "${waa_b_digest%${waa_b_digest#????????????}}"
+}
+waa_selftest_timeout() {
+    waa_st_secs=$1; shift
+    if busybox timeout -t 0 true >/dev/null 2>&1; then
+        busybox timeout -t "$waa_st_secs" -s KILL "$@"
+    else
+        timeout -s KILL "$waa_st_secs" "$@"
+    fi
+}
+waa_selftest_write() { # one marker line, replaced atomically, 0600 and root-owned
+    waa_st_new=$BASE/waa/aac-selftest.new.$$
+    if [ -L "$BASE/waa/aac-selftest" ]; then rm -f "$BASE/waa/aac-selftest" || return 1
+    elif [ -d "$BASE/waa/aac-selftest" ]; then rmdir "$BASE/waa/aac-selftest" || return 1; fi
+    if printf '%s\n' "$1" > "$waa_st_new" && chmod 0600 "$waa_st_new" &&
+        { [ -n "$ROOT" ] || chown 0 "$waa_st_new"; } &&
+        mv -f "$waa_st_new" "$BASE/waa/aac-selftest"; then return 0; fi
+    rm -f "$waa_st_new"
+    return 1
+}
+# Derive the stream default from the marker: pass -> aac, anything else -> stock with why=selftest-<reason>.
+# A marker of another build (or a damaged one) is as absent. The caller in INSTALL sets WAA_SELFTEST_BUILD
+# before the new daemon is staged; TURN ON and a rebaseline hash the installed one instead.
+waa_selftest_default() {
+    WAA_STREAM_DEFAULT=stock
+    WAA_STREAM_WHY=selftest-missing
+    waa_st_marker=$BASE/waa/aac-selftest
+    [ -f "$waa_st_marker" ] && [ ! -L "$waa_st_marker" ] || return 0
+    [ "$(wc -l < "$waa_st_marker")" -eq 1 ] || return 0
+    waa_st_line=$(sed -n '1p' "$waa_st_marker" 2>/dev/null) || return 0
+    if [ -n "$WAA_SELFTEST_BUILD" ]; then waa_st_build=$WAA_SELFTEST_BUILD
+    else waa_st_build=$(waa_selftest_build "$BASE/waa/waa-daemon") || return 0; fi
+    case "$waa_st_line" in
+        "pass ms="*" bytes="*" build=$waa_st_build")
+            printf '%s\n' "$waa_st_line" | grep -Eq '^pass ms=[0-9]+ bytes=[0-9]+ build=[0-9a-f]+$' || return 0
+            WAA_STREAM_DEFAULT=aac; WAA_STREAM_WHY=; return 0;;
+        "fail why="*" ms="*" build=$waa_st_build")
+            waa_st_why=$(printf '%s\n' "$waa_st_line" | sed -n 's/^fail why=\([a-z-]*\) ms=[0-9][0-9]* build=[0-9a-f][0-9a-f]*$/\1/p')
+            case "$waa_st_why" in
+                eos|error|short|timeout|missing) WAA_STREAM_WHY=selftest-$waa_st_why; return 0;;
+            esac;;
+    esac
+    return 0
+}
+# Run the self-test ONCE, with the wireless daemon already stopped (install.sh), then publish the result
+# and the default. Returns 1 only when the test cannot be run or its marker cannot be written.
+waa_selftest_run() {
+    waa_st_script=$HERE/waa/aac-selftest.sh
+    waa_st_clip=$HERE/waa/aac-selftest.aac
+    [ -f "$waa_st_script" ] && [ ! -L "$waa_st_script" ] &&
+        [ -f "$waa_st_clip" ] && [ ! -L "$waa_st_clip" ] || return 1
+    WAA_SELFTEST_BUILD=$(waa_selftest_build "$HERE/waa/waa-daemon") || return 1
+    if [ ! -d "$BASE/waa" ] || [ -L "$BASE/waa" ]; then
+        mkdir -p "$BASE/waa" && chmod 0700 "$BASE/waa" || return 1
+        [ -n "$ROOT" ] || chown 0 "$BASE/waa" || return 1
+    fi
+    waa_st_tmp=$(mktemp -d /tmp/waa-selftest.XXXXXX) || return 1
+    waa_st_rc=0
+    waa_st_out=$(waa_selftest_timeout "$WAA_SELFTEST_LIMIT" sh "$waa_st_script" "$waa_st_clip" "$waa_st_tmp" 2>/dev/null) ||
+        waa_st_rc=$?
+    rm -rf "$waa_st_tmp" || :
+    waa_st_line=$(printf '%s\n' "$waa_st_out" | sed -n '1p') || waa_st_line=
+    case "$waa_st_rc" in
+        0) printf '%s\n' "$waa_st_line" | grep -Eq '^pass ms=[0-9]+ bytes=[0-9]+$' ||
+           waa_st_line='fail why=missing ms=0';;
+        1) printf '%s\n' "$waa_st_line" | grep -Eq '^fail why=(eos|error|short|timeout|missing) ms=[0-9]+$' ||
+           waa_st_line='fail why=missing ms=0';;
+        *) waa_st_line="fail why=timeout ms=$((WAA_SELFTEST_LIMIT * 1000))";;
+    esac
+    waa_selftest_write "$waa_st_line build=$WAA_SELFTEST_BUILD" || return 1
+    waa_selftest_default
+    case "$WAA_STREAM_DEFAULT" in
+        aac) echo 'Compressed audio: on';;
+        *) echo "Compressed audio: off ($WAA_STREAM_WHY)";;
+    esac
+    return 0
+}
+# The stream mode every INSTALL writes (and TURN ON or a rebaseline over an absent or invalid one).
+# It is not a constant: the on-car self-test decides it for this INSTALL, and the marker keeps it for
+# later TURN ON/rebaseline. A unit that settled on stock stays there until the next INSTALL.
 WAA_STREAM_DEFAULT=stock
+WAA_STREAM_WHY=''
 # The video window every INSTALL writes (waa/aacfix/README.md "Video window": the stock
 # receiver's video max_unacked); the preload takes 4..12 (VWIN_MIN, VWIN_MAX in
 # waa/aacfix/vwin.c) or stock, which the daemon writes after a session without video.
@@ -827,28 +910,28 @@ WAA_VWIN_DEFAULT=8
 # a failed write leaves the old file and returns 1. Only a link or an empty directory in
 # its place goes first (mv -f would write through the one, into the other).
 waa_mode_file() {
-    waa_m=$BASE/waa/$1; waa_s_line=$2; waa_m_reset=$3; shift 3
+    waa_m_name=$1; waa_m=$BASE/waa/$1; waa_s_line=$2; waa_m_reset=$3; shift 3
     if [ "$waa_m_reset" != 1 ] && [ -f "$waa_m" ] && [ ! -L "$waa_m" ]; then
         waa_m_now=$(sed -n '1p' "$waa_m" 2>/dev/null) || waa_m_now=
         for waa_m_ok do [ "$waa_m_now" != "$waa_m_ok" ] || { waa_s_line=$waa_m_now; return 0; }; done
     fi
     if [ -L "$waa_m" ]; then rm -f "$waa_m" || return 1
     elif [ -d "$waa_m" ]; then rmdir "$waa_m" || return 1; fi
-    if printf '%s\n' "$waa_s_line" > "$waa_m.new.$$" &&
+    # stock carries the reason the self-test gave (the daemon writes its own why= on a lowered file)
+    waa_m_text=$waa_s_line
+    if [ "$waa_m_name" = stream-mode ] && [ "$waa_s_line" = stock ] && [ -n "${WAA_STREAM_WHY:-}" ]; then
+        waa_m_text="stock
+why=$WAA_STREAM_WHY"
+    fi
+    if printf '%s\n' "$waa_m_text" > "$waa_m.new.$$" &&
         chmod 0600 "$waa_m.new.$$" && { [ -n "$ROOT" ] || chown 0 "$waa_m.new.$$"; } &&
         mv -f "$waa_m.new.$$" "$waa_m"; then return 0; fi
     rm -f "$waa_m.new.$$"
     return 1
 }
-# stream-mode WAA_STREAM_DEFAULT and video-window WAA_VWIN_DEFAULT (RESET=1, or when absent
-# or invalid; TURN ON and rebaseline keep a valid one, also the daemon's stock), then the
-# derived files only while stream-mode says aac, none otherwise.
-waa_stream_prepare() {
-    [ -d "$BASE/waa" ] && [ ! -L "$BASE/waa" ] || return 1
-    waa_mode_file stream-mode "$WAA_STREAM_DEFAULT" "$1" stock aac || return 1
-    waa_s_now=$waa_s_line
-    waa_mode_file video-window "$WAA_VWIN_DEFAULT" "$1" stock 4 5 6 7 8 9 10 11 12 || return 1
-    [ "$waa_s_now" = aac ] || { waa_stream_remove keep-mode; return; }
+# The derived attribute files exist only while stream-mode says aac and only on the pinned player
+# library (the slot repair is built for that one). Used by TURN ON/rebaseline and by INSTALL's reset.
+waa_stream_derive() {
     waa_s_player=$ROOT/usr/lib/libaap_adplayer.so
     waa_s_pinned=0
     if [ -f "$waa_s_player" ] && [ ! -L "$waa_s_player" ] &&
@@ -861,19 +944,26 @@ waa_stream_prepare() {
         fi
     done
 }
-# INSTALL, before its point of no return (install.sh: the disarm; adv14 D02, adv14b2
-# I2): the stream selection reset (RESET=1) and checked, so no start of the new code,
-# and no power cut in between, can read an AAC advert left by an older install (v1.6.3:
-# stream-mode aac with its derived files). Returns 1 only when the audio cannot be proved
-# stock as the shim reads it (waa/shim create_choose: stream-mode absent or its first line
-# stock, and no derived file a regular file, the only kind it opens); the caller then
-# stops while the previous installation is intact. A video-window not at the default
-# (waa_vwin_ok=no) leaves the old file or none: the start runs that or the stock window,
-# with wireless prepared.
+# stream-mode and video-window (RESET=1, or keep a valid one at TURN ON/rebaseline), then the derived
+# files only while the mode says aac. The default follows the self-test marker for this build.
+waa_stream_prepare() {
+    [ -d "$BASE/waa" ] && [ ! -L "$BASE/waa" ] || return 1
+    waa_selftest_default
+    waa_mode_file stream-mode "$WAA_STREAM_DEFAULT" "$1" stock aac || return 1
+    waa_s_now=$waa_s_line
+    waa_mode_file video-window "$WAA_VWIN_DEFAULT" "$1" stock 4 5 6 7 8 9 10 11 12 || return 1
+    [ "$waa_s_now" = aac ] || { waa_stream_remove keep-mode; return; }
+    waa_stream_derive
+}
+# INSTALL, before its point of no return (install.sh: the disarm): the selection this INSTALL decided
+# (stream-mode from the self-test, video-window default, derived files for aac) is reset and VERIFIED.
+# The old rule "audio provably stock" becomes "the selection is exactly what this INSTALL decided":
+# mode and derived files must agree, or the caller stops while the previous installation is intact.
 waa_stream_reset() {
     waa_vwin_ok=yes
     [ -e "$BASE/waa" ] || [ -L "$BASE/waa" ] || return 0   # nothing installed: nothing to select
     [ -d "$BASE/waa" ] && [ ! -L "$BASE/waa" ] || return 1
+    waa_selftest_default
     waa_mode_file stream-mode "$WAA_STREAM_DEFAULT" 1 || :
     waa_mode_file video-window "$WAA_VWIN_DEFAULT" 1 || :
     for waa_s in $WAA_STREAM_FILES; do
@@ -881,25 +971,35 @@ waa_stream_reset() {
         # an empty directory placeholder goes too (one with content stays: the shim opens none)
         [ ! -d "$BASE/waa/$waa_s" ] || [ -L "$BASE/waa/$waa_s" ] || rmdir "$BASE/waa/$waa_s" 2>/dev/null || :
     done
+    if [ "$WAA_STREAM_DEFAULT" = aac ]; then waa_stream_derive || return 1; fi
     sync
     waa_s_file=$BASE/waa/video-window
     [ -f "$waa_s_file" ] && [ ! -L "$waa_s_file" ] &&
         [ "$(cat "$waa_s_file" 2>/dev/null)" = "$WAA_VWIN_DEFAULT" ] || waa_vwin_ok=no
-    for waa_s in $WAA_STREAM_FILES; do
-        [ ! -f "$BASE/waa/$waa_s" ] || [ -L "$BASE/waa/$waa_s" ] || return 1
-    done
     waa_s_file=$BASE/waa/stream-mode
-    [ -e "$waa_s_file" ] || [ -L "$waa_s_file" ] || return 0
-    [ -f "$waa_s_file" ] && [ ! -L "$waa_s_file" ] && [ "$(sed -n '1p' "$waa_s_file" 2>/dev/null)" = stock ]
+    [ -f "$waa_s_file" ] && [ ! -L "$waa_s_file" ] &&
+        [ "$(sed -n '1p' "$waa_s_file" 2>/dev/null)" = "$WAA_STREAM_DEFAULT" ] || return 1
+    if [ "$WAA_STREAM_DEFAULT" = stock ]; then
+        for waa_s in $WAA_STREAM_FILES; do
+            [ ! -f "$BASE/waa/$waa_s" ] || [ -L "$BASE/waa/$waa_s" ] || return 1
+        done
+    else
+        for waa_s in $WAA_STREAM_FILES; do
+            [ -f "$BASE/waa/$waa_s" ] && [ ! -L "$BASE/waa/$waa_s" ] || return 1
+        done
+    fi
+    return 0
 }
-# REMOVE and every install that does not prepare wireless; with keep-mode (TURN OFF, a rebaseline while off) the derived files only
-# (stream-mode and video-window stay).
+# REMOVE and every install that does not prepare wireless delete the marker too; with keep-mode
+# (TURN OFF, a rebaseline while off) the marker, mode and window stay, only the derived files go.
 waa_stream_remove() {
     [ -d "$BASE/waa" ] && [ ! -L "$BASE/waa" ] || return 0
     for waa_s in $WAA_STREAM_FILES; do
         remove_entry "$BASE/waa/$waa_s" || return 1
     done
-    [ "${1:-}" = keep-mode ] || { remove_entry "$BASE/waa/stream-mode" && remove_entry "$BASE/waa/video-window"; }
+    if [ "${1:-}" = keep-mode ]; then return 0; fi
+    remove_entry "$BASE/waa/stream-mode" && remove_entry "$BASE/waa/video-window" &&
+        remove_entry "$BASE/waa/aac-selftest"
 }
 # A current base stick has the two recovery digests, without the optional
 # scripts. Only use installed code of the revision this stick understands.

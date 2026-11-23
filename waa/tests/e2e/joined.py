@@ -1,5 +1,6 @@
 """Joined product-path gate. Only the daemon writes shim commands."""
 import argparse
+import hashlib
 import os
 from pathlib import Path
 import re
@@ -687,13 +688,26 @@ def activation(r, phone, mark, dm, connected, attempt_ms):
 
 def exercise(r, args, product, scenario):
     cold = scenario == "E3"
-    r.stream = scenario == "E2-aac"
+    r.variant = scenario
+    r.stream = scenario.startswith("E2-aac")  # aac-only advert; the state file stands in for the preload
     if r.stream:
         scenario = "E2"
     r.setup(args, product, cold or r.fault == "early-offer")
-    if r.stream:  # the daemon's stream-mode file and the adapter's counters (none: no AAC is played here)
-        r.env["WAA_STREAM_MODE"] = str(r.rig.dp / "mx5-aa-dr/waa/stream-mode")
-        r.env["WAA_AAC_DIR"] = str(r.rig.tmp / "waa-aac")
+    if r.stream:
+        # Until the preload track is merged the adapter's state is driven by hand. The mode file and a
+        # marker of this build keep the daemon's start-time self-test re-run off.
+        d = r.rig.dp / "mx5-aa-dr/waa"
+        d.mkdir(parents=True, exist_ok=True)
+        mode = d / "stream-mode"
+        build = hashlib.sha256((product / "arm/waa-daemon").read_bytes()).hexdigest()[:12]
+        (d / "aac-selftest").write_text(f"pass ms=1 bytes=1 build={build}\n")
+        (d / "aac-selftest").chmod(0o600)
+        a = r.rig.tmp / "waa-aac"
+        a.mkdir(exist_ok=True)
+        (a / "state").write_text("advert=aac path=none verdict=- verdict_ms=0\n")
+        r.env["WAA_STREAM_MODE"] = str(mode)
+        r.env["WAA_SELFTEST"] = str(d / "aac-selftest")
+        r.env["WAA_AAC_DIR"] = str(a)
     if not cold:
         r.stock(args, scenario == "E5a")
     r.start_daemon()
@@ -711,6 +725,21 @@ def exercise(r, args, product, scenario):
         r.bca_state("hold 1 250 450")
     if r.hf_plan in ("late", "never"):  # BCA's Handsfree row before the attempt: failed (BDS status 104)
         r.bca_state("state 1 6 0 104 -")
+    if r.variant == "E2-aac-wired":
+        # A wired Android Auto session in a wireless-enabled aac start is judged by the same rules.
+        a = r.rig.tmp / "waa-aac"
+        r.peer("usb-aa-attach")
+        r.wait_state(lambda s: s.get("wired_busy") == "1", "wired session up", 10)
+        r.logged("transport=wired sample=active")
+        (a / "state").write_text("advert=aac path=pcm rescued=300 verdict=- verdict_ms=0\n")
+        r.peer("usb-aa-detach")
+        r.wait_state(lambda s: s.get("wired_busy") == "0", "wired session ended", 10)
+        mode = r.rig.dp / "mx5-aa-dr/waa/stream-mode"
+        wait_for(lambda: mode.read_text() == "stock\nwhy=phone-pcm\n", 5)
+        require("stream-aac advert=aac path=pcm own_units=0 own_pcm=0 own_first_ms=-1 rescued=300 switch=0 "
+                "session=wired" in r.logs_only(), "no wired stream-aac row:\n" + r.logs_only()[-1500:])
+        print("STREAM E2-aac-wired: rescued PCM judged, mode stock, session=wired row", flush=True)
+        return
     actor = Actor(r)
     if cold:
         check_hold(actor.recv(7, "hold"))
@@ -743,12 +772,27 @@ def exercise(r, args, product, scenario):
     else:
         drop = actor.session()
     if scenario == "E2":
+        mode = r.rig.dp / "mx5-aa-dr/waa/stream-mode"
+        if r.variant == "E2-aac-verdict":
+            # The adapter publishes a verdict mid-session; the daemon writes stock within 2 s WITHOUT
+            # ending the session (SPEC.md "The design" 5).
+            (r.rig.tmp / "waa-aac/state").write_text("advert=aac path=none verdict=aac-dead verdict_ms=12345\n")
+            wait_for(lambda: mode.read_text() == "stock\nwhy=aac-dead\n", 2)
+            require(re.search(r"stream_verdict why=aac-dead at=12345 session=wireless", r.logs_only()[actor.dm:]),
+                    "no stream_verdict row:\n" + r.logs_only()[actor.dm:][-1500:])
+            require("shim_ended" not in r.logs_only()[actor.dm:], "the verdict ended the session")
+            print("STREAM E2-aac-verdict: mode stock within 2 s, session still up", flush=True)
         drop()
         r.logged(r"shim_ended reason=disconnected", actor.dm)
         r.logged("transport=wireless sample=end", actor.dm)
         r.wait_state(lambda s: s["ready"] == "1", "cleanup confirmed")
         actor.quiet(0.5)
         actor.close()
+        if r.variant == "E2-aac-verdict":
+            require(mode.read_text() == "stock\nwhy=aac-dead\n", "the session's end lifted the verdict")
+            require("stream-aac advert=aac path=none own_units=0 own_pcm=0 own_first_ms=-1 rescued=0 switch=0 "
+                    "session=wireless" in r.logs_only(), "no wireless stream-aac row:\n" + r.logs_only()[-1500:])
+            return
         second = Actor(r)
         second.session()
         require(second.arm_gen == actor.arm_gen, "BLM generation changed between E2 sessions")
@@ -759,7 +803,10 @@ def exercise(r, args, product, scenario):
             row = r.logged(r"^\d+ stream mode=aac xml=derived media=none aac_frames=0 aac_err=0 aac_starts=0 "
                            r"playing=0 next=aac why=- misses=0 aac_bytes=0 pcm_bytes=0 audio_ms=0 gap200=0 "
                            r"gap1000=0 gap_max=0 gap_at=- push_wait=0 wait_run=0$", actor.dm)
-            require((r.rig.dp / "mx5-aa-dr/waa/stream-mode").read_text() == "aac\n", "stream-mode changed")
+            # the single AAC advert: all seven new keys are on their own row (the stream row is near 384 bytes)
+            require("stream-aac advert=aac path=none own_units=0 own_pcm=0 own_first_ms=-1 rescued=0 switch=0 "
+                    "session=wireless" in r.logs_only(), "no single-AAC-advert row:\n" + r.logs_only()[-1500:])
+            require(mode.read_text() == "aac\n", "stream-mode changed")
             print(f"STREAM E2-aac: shim xml=derived stream=aac; daemon row: {row[0].split(' ', 1)[1]}", flush=True)
     if scenario == "E3":
         require(actor.link.received == [9, 1, 3], "unexpected held-link frame sequence")
@@ -872,8 +919,9 @@ def main():
         parser.add_argument("--" + name, required=True, type=Path)
     for name in ("qemu", "proot", "cross"):
         parser.add_argument("--" + name, required=True)
-    scenarios = ["E1", "E2", "E2-aac", "E3", "E4", "E5a", "E5b", "E5c", "E6-armed", "E6", "E7-late-hf", "E7-no-hf",
-                 "E8-late-video", "E8-slow-bca", "E9-daemon-pause", "E10-hf-withdrawn", "E10-hf-recovers"]
+    scenarios = ["E1", "E2", "E2-aac", "E2-aac-verdict", "E2-aac-wired", "E3", "E4", "E5a", "E5b", "E5c",
+                 "E6-armed", "E6", "E7-late-hf", "E7-no-hf", "E8-late-video", "E8-slow-bca", "E9-daemon-pause",
+                 "E10-hf-withdrawn", "E10-hf-recovers"]
     parser.add_argument("--scenarios", nargs="+", choices=scenarios, default=scenarios)
     parser.add_argument("--output", type=Path)
     parser.add_argument("--negative-controls", action="store_true")

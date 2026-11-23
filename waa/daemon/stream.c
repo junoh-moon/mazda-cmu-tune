@@ -556,18 +556,24 @@ static int mode_write_backed(const char *mode, unsigned misses, const char *why)
 }
 /* One writer of the canonical verdict reason. A durable n=2 with mode still aac is a transition that a
  * power cut left half done: finish it (now, or at the next start) without another self-test, and only
- * announce it when marker/debt/mode agree — here the durable strike and the successful mode write. */
+ * announce it when marker/debt/mode agree — here the durable strike and the successful mode write.
+ * F1: a durable phone-pcm run of 2 is finished the same way (a drive normally ends in a power cut, so
+ * the orderly end that used to lower it is rarely reached). */
 static void finish_lowering(void)
 {
     int n, pcm;
     char boot[48], why[24];
-    if (g_lowered || strike_read(&n, boot, &pcm, why) || n < 2 || !mode_aac())
+    if (g_lowered || strike_read(&n, boot, &pcm, why) || (n < 2 && pcm < 2) || !mode_aac())
         return;
-    if (mode_write_backed("stock", 0, "aac-dead"))
+    const char *lower = n >= 2 ? "aac-dead" : "phone-pcm";
+    if (mode_write_backed("stock", 0, lower))
         return;
-    snprintf(g_lowered_buf, sizeof g_lowered_buf, "aac-dead");
+    snprintf(g_lowered_buf, sizeof g_lowered_buf, "%s", lower);
     g_lowered = g_lowered_buf;
-    note("stream_selftest_repair mode=stock why=aac-dead n=2");
+    if (n >= 2)
+        note("stream_selftest_repair mode=stock why=aac-dead n=2");
+    else
+        note("stream_selftest_repair mode=stock why=phone-pcm pcm=2");
 }
 /* Record one strike for a verdict of the live producer. Called by the 1 s poll and by the end path with
  * the same freshness rule; the flag makes the two calls idempotent for this boot. */
@@ -915,14 +921,18 @@ void stream_session_check(const char *session)
          * only at an orderly end (a drive ends with a power cut). pcm_run is
          * the saved count + 1, so after this write the file already holds it:
          * the next minute of the same session writes nothing. */
-        if (in.wireless && in.pcm_run > pcm) {
-            if (strike_write_backed(n, boot, in.pcm_run, why)) {
-                note("stream_pcm_vote write=failed n=%d pcm=%d", n, in.pcm_run);
+        int vote = in.pcm_run > 2 ? 2 : in.pcm_run; /* F1: the record holds 0..2, as at the end */
+        if (in.wireless && vote > pcm) {
+            if (strike_write_backed(n, boot, vote, why)) {
+                note("stream_pcm_vote write=failed n=%d pcm=%d", n, vote);
             } else {
                 snprintf(g_pcm_voted_key, sizeof g_pcm_voted_key, "%s/%lld", in.gen, in.sess);
             }
         }
     }
+    /* F1: a durable run of 2 (this minute's vote, or one a cut left with mode aac) lowers now */
+    finish_lowering();
+    if (g_lowered) return;
     const char *bad = broken(&in);
     if (!bad) return;
     if (mode_write_backed("stock", 0, bad)) {

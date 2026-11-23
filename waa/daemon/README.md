@@ -278,7 +278,10 @@ AAC unit. `pcm_bytes` is a process counter read as this session's delta; the pre
 it builds the rescue player, so a session whose rescue player could not start (and whose `rescued`
 stays 0) still votes. The summary row calls such a session `media=pcm`. The count lives in the same
 strike file's `pcm=` field. One session is not evidence of the phone's choice; wired sessions never
-count. The second one writes `stock why=phone-pcm`. A later wireless session with AAC units
+count. The second one writes `stock why=phone-pcm`, at that session's first minute sample (the
+run is capped at 2 there as at the end; a drive normally ends in a power cut, so no end runs), and a
+durable `pcm=2` that a cut left with the mode still `aac` is finished at the next minute sample or
+daemon start with one `stream_selftest_repair mode=stock why=phone-pcm pcm=2` row. A later wireless session with AAC units
 (`own_units > 0`, no PCM in the AAC sink) breaks the run and sets `pcm=0`, even when that session was
 not healthy enough to clear a strike. Connection misses (`derived-no-connect`) are also wireless-only
 in every branch, including when the adapter's state file is unavailable.

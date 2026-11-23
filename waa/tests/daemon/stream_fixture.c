@@ -1810,6 +1810,81 @@ static void h7(void)
     printf("ok H7: the phone-pcm run is durable at the first minute sample, once per session\n");
 }
 
+/* F1 (adv17 P): wireless PCM drives that each end with a power cut (the normal end of a drive). The
+ * second one's minute sample makes the run durable at pcm=2: it must also lower the mode there, as the
+ * orderly end would, or no later boot ever settles it. */
+static void pcm_cut(void)
+{
+    char aac[512], shim[512], mode[512];
+    snprintf(shim, sizeof shim, "%s/state", getenv("WAA_DIR"));
+    snprintf(aac, sizeof aac, "%s/state", getenv("WAA_AAC_DIR"));
+    snprintf(mode, sizeof mode, "%s", getenv("WAA_STREAM_MODE"));
+    put(shim, "gen=x seq=1 ready=1 xml=derived stream=aac xml_why=ok\n");
+    unlink(strike_path()); unlink(flag_path());
+    put(mode, "aac\n");
+    stream_set_boot("boot-1");
+    put(aac, "aacfix=1 gen=4242 sess=1 advert=aac path=none pcm_bytes=0 rescued=0 verdict=-\n");
+    stream_offer_start();
+    put(aac, "aacfix=1 gen=4242 sess=1 advert=aac path=pcm pcm_bytes=2457600 rescued=300 verdict=-\n");
+    stream_session_check("wireless"); /* the drive ends here with a power cut */
+    CHECK(strstr(strike_text(), "pcm=1") && !strcmp(mode_text(), "aac\n"),
+          "first PCM drive: %s / %s", strike_text(), mode_text());
+    stream_set_boot("boot-2");
+    put(aac, "aacfix=1 gen=4242 sess=2 advert=aac path=none pcm_bytes=2457600 rescued=300 verdict=-\n");
+    stream_offer_start();
+    put(aac, "aacfix=1 gen=4242 sess=2 advert=aac path=pcm pcm_bytes=4915200 rescued=600 verdict=-\n");
+    stream_session_check("wireless");
+    CHECK(strstr(strike_text(), "pcm=2") && !strcmp(mode_text(), "stock\nwhy=phone-pcm\n"),
+          "the second cut PCM drive left pcm=2 with mode aac: %s / %s", strike_text(), mode_text());
+    printf("ok F1: the second cut PCM drive lowers to phone-pcm at its minute sample\n");
+}
+
+/* F1 (adv17 P3): a durable pcm=2 with mode aac (a cut between the strike and the mode write, or an
+ * older build). The minute vote of a third PCM session must not write pcm=3, which the reader treats
+ * as damaged and resets, wiping the decoder strike of another boot with it. It finishes the lowering. */
+static void pcm_three(void)
+{
+    char aac[512], shim[512], mode[512];
+    snprintf(shim, sizeof shim, "%s/state", getenv("WAA_DIR"));
+    snprintf(aac, sizeof aac, "%s/state", getenv("WAA_AAC_DIR"));
+    snprintf(mode, sizeof mode, "%s", getenv("WAA_STREAM_MODE"));
+    put(shim, "gen=x seq=1 ready=1 xml=derived stream=aac xml_why=ok\n");
+    unlink(flag_path());
+    put_strike("n=1 boot=boot-0 pcm=2 why=own-noout\n");
+    put(mode, "aac\n");
+    stream_set_boot("boot-3");
+    put(aac, "aacfix=1 gen=4242 sess=3 advert=aac path=none pcm_bytes=0 rescued=0 verdict=-\n");
+    stream_offer_start();
+    put(aac, "aacfix=1 gen=4242 sess=3 advert=aac path=pcm pcm_bytes=2457600 rescued=300 verdict=-\n");
+    stream_session_check("wireless");
+    stream_session_check("wireless");
+    CHECK(!has_row("stream_strike unreadable") && !strcmp(strike_text(), "n=1 boot=boot-0 pcm=2 why=own-noout\n"),
+          "the minute vote overflowed the pcm run: %s", strike_text());
+    CHECK(!strcmp(mode_text(), "stock\nwhy=phone-pcm\n") &&
+          has_row_count("stream_selftest_repair mode=stock why=phone-pcm pcm=2", 1),
+          "a durable pcm=2 with mode aac was not finished at the minute: %s", mode_text());
+    printf("ok F1: a durable pcm=2 is never raised to 3 and is finished at the minute sample\n");
+}
+
+/* F1: the same durable pcm=2 with mode aac is finished at daemon start, like a durable n=2. */
+static void pcm_start(void)
+{
+    char script[512];
+    const char *mode = getenv("WAA_STREAM_MODE");
+    snprintf(script, sizeof script, "%s/aac-selftest.sh", getenv("WAA_PAYLOAD_DIR"));
+    put(script, "#!/bin/sh\necho 'pass ms=1530 bytes=581632'\nexit 0\n");
+    put_strike("n=0 boot=boot-0 pcm=2 why=-\n");
+    unlink(flag_path());
+    stream_set_boot("boot-1");
+    put(mode, "aac\n");
+    stream_selftest_start();
+    stream_selftest_reap(1);
+    CHECK(!strcmp(mode_text(), "stock\nwhy=phone-pcm\n") &&
+          has_row_count("stream_selftest_repair mode=stock why=phone-pcm pcm=2", 1),
+          "a durable pcm=2 was not completed at startup: %s", mode_text());
+    printf("ok F1: a durable pcm=2 with mode aac is completed once at daemon start\n");
+}
+
 /* H2/H3: one early sample per session writes the two AAC rows, the new third
  * row with the arrival evidence that used to be end-only, and the repair row
  * once. All three carry sample=early and reach flash before the extra sync. */
@@ -1954,6 +2029,12 @@ int main(int argc, char **argv)
         h6();
     else if (argc > 1 && !strcmp(argv[1], "h7"))
         h7();
+    else if (argc > 1 && !strcmp(argv[1], "pcmcut"))
+        pcm_cut();
+    else if (argc > 1 && !strcmp(argv[1], "pcm3"))
+        pcm_three();
+    else if (argc > 1 && !strcmp(argv[1], "pcmstart"))
+        pcm_start();
     else if (argc > 1 && !strcmp(argv[1], "h23"))
         h23();
     else if (argc > 1 && !strcmp(argv[1], "h4"))

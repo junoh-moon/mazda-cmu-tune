@@ -192,7 +192,12 @@ waa_stage() {
             {line=tolower($0)}
             key!="" && index(line,tolower(key)){next}
             ssid!="" && index(line,tolower(ssid)){next}
-            line !~ /passphrase|psk|credential|ssid=/{print}
+            line !~ /passphrase|psk|credential|ssid=/{
+                # H14: mask the peer MAC (hostapd) and the leased IP (udhcpd)
+                gsub(/[0-9a-fA-F][0-9a-fA-F]?:[0-9a-fA-F][0-9a-fA-F]?:[0-9a-fA-F][0-9a-fA-F]?:[0-9a-fA-F][0-9a-fA-F]?:[0-9a-fA-F][0-9a-fA-F]?:[0-9a-fA-F][0-9a-fA-F]/, "xx:xx:xx:xx:xx:xx")
+                gsub(/[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+/, "x.x.x.x")
+                print
+            }
         ' > "$wireless/$member" || return 1
     done
 }

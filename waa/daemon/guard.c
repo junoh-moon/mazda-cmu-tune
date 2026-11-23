@@ -308,7 +308,8 @@ static void arp_sample(const char *ip)
     while (!arp_seen && fgets(line, sizeof line, f))
         if (sscanf(line, "%15s %*s %x", addr, &flags) == 2 && !strncmp(addr, prefix, strlen(prefix)) &&
             strcmp(addr, ip) && (flags & 2) && strstr(line, " wlan0")) {
-            fprintf(stderr, "waa-ap: arp_first ip=%s flags=0x%x\n", addr, flags);
+            /* H14: the peer's address is identifying data; a neighbour seen is enough. */
+            fprintf(stderr, "waa-ap: arp_first seen=1 flags=0x%x\n", flags);
             arp_seen = 1;
         }
     fclose(f);

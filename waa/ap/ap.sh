@@ -13,7 +13,17 @@ diag=
 die() { error "$*"; [ -z "$diag" ] || "$diag"; exit 1; }
 log() { printf 'waa-ap: %s\n' "$*" >&2; }
 # One row per command; the AP's SSID never reaches the log (iw shows it in AP mode).
-oneline() { awk '!/ssid/ {gsub(/[[:space:]]+/, " "); sub(/^ /, ""); sub(/ $/, "")
+# H14: the peer's MAC and the phone's leased IP are identifying data. The
+# stock awk has no {n,m} intervals, so the MAC octets use '?'. Every command
+# echo and kernel line on a failure path passes through one of these screens
+# before log() forwards it to daemon.log (ap.c read_logs).
+MASK_AWK='
+function mask_id() {
+    gsub(/[0-9a-fA-F][0-9a-fA-F]?:[0-9a-fA-F][0-9a-fA-F]?:[0-9a-fA-F][0-9a-fA-F]?:[0-9a-fA-F][0-9a-fA-F]?:[0-9a-fA-F][0-9a-fA-F]?:[0-9a-fA-F][0-9a-fA-F]/, "xx:xx:xx:xx:xx:xx")
+    gsub(/[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+/, "x.x.x.x")
+}'
+oneline() { awk "$MASK_AWK"'!/ssid/ {gsub(/[[:space:]]+/, " "); sub(/^ /, ""); sub(/ $/, "")
+    mask_id()
     if ($0 != "") { printf "%s%s", sep, $0; sep = " " } }'; }
 uptime_s() { awk '{print $1}' /proc/uptime; }
 # durable FILE TEXT: FILE holds the line TEXT on flash when this returns 0. Flushed alone: dd
@@ -659,7 +669,7 @@ start_evidence() {
     # (never a line that names the network: of the rows with "ssid" only the driver's fixed
     # ERROR rows stay, which carry no value and can be the reason itself; "bssid" rows stay)
     dmesg 2>/dev/null | grep -E 'wl1271|wl12xx|wlcore|cfg80211|mac80211|wlan0:|phy0:' |
-        awk 'tolower($0) !~ /(^|[^b])ssid/ || / ERROR /' | tail -n 5 |
+        awk "$MASK_AWK"'tolower($0) !~ /(^|[^b])ssid/ || / ERROR / {mask_id(); print}' | tail -n 5 |
         while IFS= read -r line; do log "kernel $line"; done
 }
 

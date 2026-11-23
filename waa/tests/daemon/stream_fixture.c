@@ -1877,6 +1877,95 @@ static void prev_end(void)
     printf("ok F3: the end row of a later session marks the latched verdict prev\n");
 }
 
+/* N1: the stock receiver logs, at session start, which audio streams the phone set up: two adjacent Std
+ * lines (evidence: the shape of the owner's car logs, q9bt/oem/all.log lines 11272-11273 and
+ * q9bt/fable/oem-f7c4/all.log 12213-12214, private; the values here are invented). Guidance set up with no
+ * media setup beside it means the phone opened no media stream under the AAC-only advert. */
+#define SETUP_LINE(t, type) t " Std[] Info (: ) INF::ADSINK_CB::208::Setup callback for StreamType=AAP_AUDIO_STREAM_" \
+                            type ". CodecType=1\n"
+#define OTHER_LINE(t) t " Std[] Info (: ) INF::AC_PH_CB::289::Phone status callback called\n"
+static void setup_session(const char *oem_text, size_t pad_before)
+{
+    char aac[512], shim[512], oem[512];
+    snprintf(aac, sizeof aac, "%s/state", getenv("WAA_AAC_DIR"));
+    snprintf(shim, sizeof shim, "%s/state", getenv("WAA_DIR"));
+    snprintf(oem, sizeof oem, "%s/oem-log", getenv("WAA_STATE"));
+    setenv("WAA_OEM_LOG", oem, 1);
+    FILE *f = fopen(oem, "w");
+    for (size_t i = 0; f && i < pad_before; i += 64) /* filler lines of exactly 64 bytes */
+        fputs("00:00:01.000 Std[] Info (: ) INF::AC_PH_CB::53::Phone status ok\n", f);
+    if (f) { fputs(oem_text, f); fclose(f); }
+    put(shim, "gen=x seq=1 ready=1 xml=derived stream=aac xml_why=ok\n");
+    unlink(strike_path()); unlink(flag_path());
+    put(getenv("WAA_STREAM_MODE"), "aac\n");
+    put(aac, "aacfix=1 gen=4242 sess=1 advert=aac path=none verdict=-\n");
+    stream_offer_start();
+    put(aac, "aacfix=1 gen=4242 sess=1 advert=aac path=none own_units=0 verdict=-\n");
+}
+static void setup_rows(void)
+{
+    /* (1) media and guidance set up: nothing changes */
+    setup_session(OTHER_LINE("00:01:08.200") SETUP_LINE("00:01:08.233", "MEDIA") SETUP_LINE("00:01:08.233", "GUIDANCE")
+                  OTHER_LINE("00:01:08.300"), 0);
+    stream_early_sample("wireless");
+    CHECK(has_row_count("stream_setup media=1 guidance=1\n", 1) && !strcmp(mode_text(), "aac\n"),
+          "media+guidance: %s", mode_text());
+    stream_session_end(1, 1, "wireless");
+    /* (2) guidance only: the next start is stock why=no-media-setup */
+    setup_session(SETUP_LINE("00:02:00.100", "GUIDANCE") OTHER_LINE("00:02:00.200"), 0);
+    stream_early_sample("wireless");
+    CHECK(has_row_count("stream_setup media=none guidance=1\n", 1) &&
+          !strcmp(mode_text(), "stock\nwhy=no-media-setup\n") && has_row("stream_lowered why=no-media-setup"),
+          "guidance only: %s", mode_text());
+    stream_session_end(1, 1, "wireless");
+    CHECK(!strcmp(mode_text(), "stock\nwhy=no-media-setup\n") && has_row("next=stock why=no-media-setup"),
+          "the end changed the no-media-setup mode: %s", mode_text());
+    /* (3) neither in the scanned part: n/a, tried once more at the first minute, then no more */
+    setup_session(OTHER_LINE("00:03:00.000"), 0);
+    stream_early_sample("wireless");
+    stream_minute_row("wireless");
+    stream_minute_row("wireless");
+    CHECK(has_row_count("stream_setup n/a why=absent\n", 2) && !strcmp(mode_text(), "aac\n"),
+          "neither: retried other than once, or the mode changed: %s", mode_text());
+    stream_session_end(1, 1, "wireless");
+    /* (4) an older session's pair, then a newer session with guidance only: the newest decides */
+    setup_session(SETUP_LINE("00:04:00.100", "MEDIA") SETUP_LINE("00:04:00.100", "GUIDANCE")
+                  OTHER_LINE("00:09:00.000") SETUP_LINE("00:09:30.500", "GUIDANCE"), 0);
+    stream_early_sample("wireless");
+    CHECK(has_row_count("stream_setup media=none guidance=1\n", 2) &&
+          !strcmp(mode_text(), "stock\nwhy=no-media-setup\n"), "the older pair decided: %s", mode_text());
+    stream_session_end(1, 1, "wireless");
+    /* (5) the 1 MiB boundary: a guidance-only line cut by it is not read; one that starts exactly at it is */
+    const char *g = SETUP_LINE("00:05:00.100", "GUIDANCE");
+    size_t keep = 40; /* the boundary falls 40 bytes before the end of that line */
+    /* the guidance line, then filler lines, the file 1 MiB + (len - keep) long */
+    size_t len = strlen(g), want = (1u << 20) + len - keep;
+    char *body = malloc(want + 1);
+    memcpy(body, g, len);
+    for (size_t i = len; i < want; i++)
+        body[i] = (i + 1 - len) % 64 == 0 ? '\n' : 'x';
+    body[want - 1] = '\n';
+    body[want] = 0;
+    setup_session(body, 0);
+    stream_early_sample("wireless");
+    CHECK(has_row_count("stream_setup n/a why=absent\n", 3) && !strcmp(mode_text(), "aac\n"),
+          "a line cut by the 1 MiB boundary was read: %s", mode_text());
+    stream_session_end(1, 1, "wireless");
+    /* the line starts exactly at the boundary: it is whole and decides */
+    want = 1u << 20;
+    memcpy(body, g, len);
+    for (size_t i = len; i < want; i++)
+        body[i] = (i + 1 - len) % 64 == 0 ? '\n' : 'x';
+    body[want - 1] = '\n';
+    body[want] = 0;
+    setup_session(body, 64); /* 64 bytes of filler before it: the scan starts exactly at the line */
+    free(body);
+    stream_early_sample("wireless");
+    CHECK(has_row_count("stream_setup media=none guidance=1\n", 3) &&
+          !strcmp(mode_text(), "stock\nwhy=no-media-setup\n"), "the line at the boundary was dropped: %s", mode_text());
+    printf("ok N1: stream_setup rows and the no-media-setup rule\n");
+}
+
 /* C5 (adv17 codex F7): (a) a healthy clear whose unlink fails is not announced as a clear; (b) after
  * this boot's strike the 1 s poll does not re-read the durable strike file every second to see whether
  * a lowering is pending: once it found none, only a new strike write makes it look again. */
@@ -2240,6 +2329,8 @@ int main(int argc, char **argv)
         h6();
     else if (argc > 1 && !strcmp(argv[1], "h7"))
         h7();
+    else if (argc > 1 && !strcmp(argv[1], "setup"))
+        setup_rows();
     else if (argc > 1 && !strcmp(argv[1], "clearpoll"))
         clear_and_poll();
     else if (argc > 1 && !strcmp(argv[1], "rxbreakspcm"))

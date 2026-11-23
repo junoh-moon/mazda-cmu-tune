@@ -274,7 +274,8 @@ why=selftest-<reason>` (`aa-dr/packaging/common.sh` `waa_selftest_run`/`waa_self
 1 s verdict poll write the same marker and mode rules. A derived session the adapter judged healthy keeps `aac`: `path=own` with `own_pcm>0`, or
 `path=stock` with wrapped/ADTS frames after the switch. `path=pcm` with rescued PCM and no AAC unit settles on
 `stock why=phone-pcm` at the session's end; a verdict (`aac-dead`, `aac-he`, `aac-unknown-player`) writes `stock`
-at once, in the running session. Nothing lifts `stock`: TURN ON and a rebaseline keep it until the next INSTALL.
+at once, in the running session; a session whose stock log shows a guidance Setup and no media Setup
+writes `stock why=no-media-setup` (daemon README, `stream_setup`). Nothing lifts `stock`: TURN ON and a rebaseline keep it until the next INSTALL.
 The daemon rows are `stream` (whose `media=`/`aac_frames=` tell the truth: `aac_frames=own_units` on the own path),
 `stream-aac advert= path= own_units= own_pcm= own_first_ms= rescued= switch= offer_why= own_wait= session=`,
 `stream-repair`, `stream_verdict why= at= session=` and `stream_selftest <marker line>` at start.

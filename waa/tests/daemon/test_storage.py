@@ -650,7 +650,7 @@ class Storage(unittest.TestCase):
         # stream-aac3 (F6, adv17): its early and end forms are the only copy of rx/act_max/pi, as stream-aac
         # and stream-aac2 are of theirs
         for kind in ("stream_lowered", "memory_end", "shim_end_fallback", "clock", "vwin", "video_gap", "finish",
-                     "no_dial_archives", "stream-aac3"):
+                     "no_dial_archives", "stream-aac3", "stream_setup"):
             self.assertEqual(cls[kind], "key", kind)
 
     def test_session_end_and_exit_leave_the_outcome_and_the_loss_counts(self):
@@ -1239,6 +1239,7 @@ class Storage(unittest.TestCase):
         "stream_selftest": 64, "stream_selftest_result": 4, "gen": 5, "sess": 8, "switch_why": 12,
         "own_sched": 15, "own_aff": 10, "boot": 36, "n": 1, "u7": 7, "l10": 10,
         "own_fail": 9, "strike_boot": 5, "xml_why": 15, "strike_why": 23, "commit": 4,
+        "guidance": 4,  # stream_setup: a codec number 0..999 or none (stream.c setup_line)
     }
     FIELD = {  # field name -> width class, per conversion of that field in order
         "aac_frames": "counter", "aac_starts": "counter", "gap200": "counter", "gap1000": "counter",
@@ -1431,7 +1432,7 @@ class Storage(unittest.TestCase):
                            ("stream.c", "stream-aac2"), ("stream.c", "stream-aac3"), ("stream.c", "stream_stop"), ("video.c", "video_worst"), ("stream.c", "stream_verdict"), ("stream.c", "stream_verdict_stale"), ("stream.c", "stream_strike"),
                            ("stream.c", "stream_mode_write_failed"), ("stream.c", "stream_selftest"),
                            ("stream.c", "stream_selftest_result"), ("stream.c", "stream_selftest_repair"),
-                           ("stream.c", "stream_lowered"), ("vwin.c", "vwin"),
+                           ("stream.c", "stream_lowered"), ("stream.c", "stream_setup"), ("vwin.c", "vwin"),
                            ("resources.c", "resources"), ("video.c", "video_session"), ("video.c", "video_gap")):
             text = (daemon / file).read_text()
             fmts = ["".join(re.findall(r'"((?:[^"\\]|\\.)*)"', m[1])) for m in

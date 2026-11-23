@@ -211,7 +211,7 @@ When the state file `/tmp/waa-aac/state` carries `path=` (not `-`) **or any `own
 preload judged that session. The daemon's older counter rules — `aac-error`, `aac-oversize`,
 `aac-no-config`, `aac-bad-config`, `aac-not-playing`, `aac-push-wait`, `aac-unknown-player`, the minute
 check and the `derived-no-connect` misses — **do not apply**. Only the preload's `verdict=` (through
-the strike rule below) and the `phone-pcm` rule can lower the mode. `aac-dead`, `aac-he` and
+the strike rule below), the `phone-pcm` rule and the `no-media-setup` rule (below) can lower the mode. `aac-dead`, `aac-he` and
 `aac-unknown-player` are verdicts, each recorded as one strike under its own `verdict_why`; the
 `aac-unknown-player` counter rule above remains only for a state with no path. Priming is allowed: 3
 good units with zero PCM and six seconds elapsed keep `aac`. The older rules remain only for an
@@ -387,6 +387,18 @@ Other events:
   `stock why=selftest-timeout` (a cut between the marker and mode writes) is completed from the marker
   without another self-test, and only when both derived AAC XMLs are present. `mode=stock why=aac-dead
   n=2` is the same row for a durable second strike completed at startup.
+- `stream_setup media=<codec|none> guidance=<codec|none>` or `stream_setup n/a why=<open|read|absent>` — a
+  key row, once per session of an AAC-only advert (`advert=aac`), at the early sample: the stock
+  receiver's two Setup lines (`::ADSINK_CB::` `Setup callback for StreamType=AAP_AUDIO_STREAM_MEDIA.
+  CodecType=<n>` and the same for `GUIDANCE`, logged together at session start, long before any music)
+  read from one bounded read of at most the last 1 MiB of the live stock log (`WAA_OEM_LOG`; a line cut
+  by the start of that part is not read). The LAST guidance Setup and the media Setup of the same second
+  decide. `n/a` (the log rotated past them, or not flushed yet) is tried once more at the first minute
+  sample, then given up for the session. Guidance set up with no media setup beside it means the phone
+  opened no media stream under this advert (music would be silent in every session): the mode becomes
+  `stock why=no-media-setup` at once (one `stream_lowered why=no-media-setup` row), from the next start and
+  sticky until INSTALL like `phone-pcm`; one occurrence is enough, because "no music played" cannot
+  produce it. Media set up with any codec, or `n/a`, changes nothing.
 - `stream_strike cleared|clear=failed|unreadable reset=0` — the strike file was cleared by health (`clear=failed`: its
   unlink, directory fsync or wired rewrite failed, nothing was cleared; tried again at the next sample) or rewritten
   after damage.

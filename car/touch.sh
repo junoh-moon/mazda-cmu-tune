@@ -55,6 +55,7 @@ ask_two() {   # left returns 0 (safe), right returns 1
     ST_KEEP=no; ! no_screen "$1" || return 0
     dismiss; answer=0; shown=$(uptime_s)
     "$DIALOG" --confirm --title="$TITLE" --text="$1" --ok-label="$2" --cancel-label="$3" >/dev/null 2>&1 || answer=$?
+    case "$answer" in 0|1) ;; *) answer=9;; esac   # two buttons: any other code is no press (adv14c E4)
     answered=$(uptime_s)
     screen_row "$1" "$2" "$3"
     screen_ok
@@ -93,9 +94,14 @@ screen_ok() {
         0) [ $(( ${answered:-0} - ${shown:-0} )) -ge 2 ] || return 0;;
         *) return 0;;
     esac
-    confirmed=yes
-    [ -f "$BASE/probation" ] || return 0
+    [ -f "$BASE/probation" ] || { confirmed=yes; return 0; }
     run_menu 7 || :
+    # confirmed once menu 7 removed the mark; a mark it could have removed (1, 2) and did not is
+    # tried again at the next press (0 and 3+ it never removes: adv14c E4)
+    case "$(cat "$BASE/probation" 2>/dev/null)" in
+        1|2) log_line 'confirm: the probation mark is still there; tried again at the next press';;
+        *) confirmed=yes;;
+    esac
 }
 
 run_menu() {  # no argument: the menu's status page; else those menu choices, without status pages
@@ -194,15 +200,17 @@ mx5dr_align() {
     REG_WHY=$reg_res
     return 1
 }
+# a machine word on a screen line, cut to $2 columns (the touch log has it whole)
+scr_word() { printf '%s' "$1" | cut -c1-"$2"; }
 reg_msg() {
     case "$REG_WHY" in
         legacy) printf '%s' 'AA DR on this car is too old to\nfollow the change and stays off.\nUse MORE, TOOLS, REINSTALL.';;
         update_failed) printf '%s' 'AA DR could not be updated.';;
-        tripped:*) printf '%s' "AA DR had stopped itself\n(${REG_WHY#tripped:}). It stays off until\nMORE, TOOLS, REINSTALL.";;
-        partial:*) printf '%s' "AA DR update stopped half way\n(${REG_WHY#partial:}). It stays off until\nMORE, TOOLS, REINSTALL.";;
+        tripped:*) printf '%s' 'AA DR had stopped itself. It\nstays off until MORE, TOOLS,\nREINSTALL.';;
+        partial:*) printf '%s' 'AA DR update stopped half way.\nIt stays off until MORE, TOOLS,\nREINSTALL.';;
         *:runtime_disabled) printf '%s' 'AA DR is set to stay off at the\nnext start. MORE, TOOLS, REINSTALL\nturns it on.';;
         precheck_failed:locked) printf '%s' 'Another installer was busy, so\nAA DR was not updated.';;
-        *) printf '%s' "AA DR could not be updated\n(${REG_WHY:-unknown}).";;
+        *) printf '%s' 'AA DR could not be updated.';;   # the touch log has its result word
     esac
 }
 
@@ -313,6 +321,17 @@ archive_rollbacks() {
     log_line 'rollback: records not saved to the USB; they stay on the car'
     return 1
 }
+# The automatic rollback finished: one of its records says so (car/boot.sh writes result=restored
+# only when every file is original again; an unfinished one is retried at every boot and leaves
+# result=incomplete). Such a record only waits to be saved, it never asks for FIX (adv14c E1).
+rollback_done() { grep -q '^result=restored$' "$BASE"/logs/rollback-*.txt 2>/dev/null; }
+# A working install superseded the finished rollback: its records go to logs/seen, where SAVE LOGS
+# (menu 5) still copies them and deletes them once the USB copy is verified.
+retire_rollbacks() {
+    ls "$BASE"/logs/rollback-*.txt >/dev/null 2>&1 || return 0
+    mkdir -p "$BASE/logs/seen" 2>/dev/null && mv "$BASE"/logs/rollback-*.txt "$BASE/logs/seen/" 2>/dev/null ||
+        log_line 'rollback: records not moved aside after the install; they stay'
+}
 
 # ---------------------------------------------------------------- unified INSTALL (v1.1.0)
 # One button brings every part to this stick (UNIFIED_RELEASE_KO.md section 5):
@@ -352,9 +371,9 @@ plan() {
         unknown)   # a stop cannot be ruled out: only REINSTALL, which saves its logs before arming it
             DR_DO=block; dr="$(car_version) stopped"
             if mx5dr_present && ! usb_older; then
-                BLOCK="AA DR is not running normally\n($DRH_WHY). Use MORE, TOOLS,\nREINSTALL (it saves AA DR logs first)."
+                BLOCK="AA DR is not running normally\n($(scr_word "$DRH_WHY" 33)).\nUse MORE, TOOLS, REINSTALL\n(it saves AA DR logs first)."
                 [ -z "$force" ] || { DR_DO=repair; dr="$(car_version) again"; BLOCK=; }
-            else BLOCK="AA DR is not running normally\n($DRH_WHY), and this USB has no\nAA DR $(car_version) or newer to repair it."; fi;;
+            else BLOCK="AA DR is not running normally\n($(scr_word "$DRH_WHY" 33)).\nThis USB has no AA DR $(car_version)\nor newer to repair it."; fi;;
         *)   # match, mismatch: replaced by a newer copy, or registered again
             case "$DRH" in mismatch) DR_DO=register; dr="$(car_version) off";; *) DR_DO=none; dr=$(car_version);; esac
             # (a registration needs no copy on the stick: its row keeps "off" only)
@@ -506,8 +525,11 @@ compare_to_start() {
     DR_NOTE=$(awk -F'|' 'NR == FNR {was[$1] = $2; next}
         $1 == "AA_DR" && was[$1] != $2 && $2 != "none" && $2 !~ / follows$/ {
             print "AA DR is off: use TOOLS, REINSTALL." }' "$OUT.snap0" "$OUT.snap1")
+    # (a second line when "Changed: " and the names would pass 36 columns)
     PARTS=$(awk -F'|' 'NR == FNR {was[$1] = $2; next}
-        $1 != "sm" && was[$1] != $2 {k = $1; gsub(/_/, " ", k); s = s sep k; sep = ", "} END {print s}' \
+        $1 != "sm" && was[$1] != $2 {k = $1; gsub(/_/, " ", k)
+            if (s == "") l = k; else if (length(l) + 2 + length(k) > 27) { s = s ",\\n"; l = k } else { s = s ", "; l = l ", " k }
+            s = s k} END {print s}' \
         "$OUT.snap0" "$OUT.snap1")
 }
 
@@ -535,15 +557,15 @@ step_fail() {
     log_block 'install: compared with the start' "$OUT.snap1"
     [ -z "$CHANGED" ] || log_line "install: changed from the start: $(printf '%b' "$CHANGED" | tr '\n' ';')"
     if [ -z "$PARTS" ]; then what='Nothing was changed.'; else what="Changed: $PARTS"; fi
-    # at most two notes, the most urgent first
-    notes=0
+    # five lines at most: the notes that fit below, the most urgent first
+    fl=$(printf '%s' "$what" | awk '{n += gsub(/\\n/, "")} END {print n + 1}'); fl=$((fl + 2))   # lines so far
     for n in "$([ "$mixed" = no ] || echo 'CMU TUNE files mixed: use FIX.')" "$DR_NOTE" \
              "$([ "${DR_EXPORTED:-no}" != yes ] || ! mx5dr_installed || echo 'AA DR paused until a restart.')"; do
-        [ -n "$n" ] && [ "$notes" -lt 2 ] || continue
-        what="$what\n$n"; notes=$((notes + 1))
+        [ -n "$n" ] && [ "$fl" -lt 5 ] || continue
+        what="$what\n$n"; fl=$((fl + 1))
     done
     answer=0
-    ask_two "Stopped at: $(lbl "$1") ($2).\n$what\nNot restarted. cmutune-touch-log.txt" CLOSE 'SAVE LOGS' || answer=$?
+    ask_two "Stopped: $(lbl "$1"). Not restarted.\nWhy: $(scr_word "$2" 31)\n$what" CLOSE 'SAVE LOGS' || answer=$?
     [ "$answer" = 1 ] && do_save_all
     [ "$mixed" = no ] || do_fix
 }
@@ -638,6 +660,7 @@ do_all() {   # $1 = reinstall (TOOLS) or empty (INSTALL)
         step_begin CMU_TUNE
         CT_RAN=yes
         if ! ct_apply; then step_fail CMU_TUNE failed; return 0; fi
+        ! rollback_done || retire_rollbacks
         step_done CMU_TUNE;;
     esac
     step_begin AA_DR
@@ -757,7 +780,7 @@ do_remove() {
 # refuse while anything of theirs is installed, in use or still running, and then delete nothing.
 # A part that is installed (it stayed, or was installed again since) keeps its files. No restart.
 finish_remove() {
-    show_progress 'Saving logs to the USB, then\ndeleting the files left on the car...'
+    show_progress 'Saving logs to the USB, then\ndeleting what is left on the car...'
     fr_ct=none; fr_dr=none; fr_dir=
     fr_usb=no   # a save failed at the USB (no folder, or menu 5 could not write): said as such
     if ct_left; then
@@ -853,7 +876,7 @@ finish_pending_remove() {
         trial_rc=1; ! mx5dr_present || run_trial 6 6 || :
         if [ "$trial_rc" != 0 ] || ! grep -q 'Nothing to delete: the package' "$OUT"; then
             log_line 'remove: absence not confirmed; mark kept'
-            note 'AA DR removal could not be\nconfirmed. It is checked again\nnext time. Log: cmutune-touch-log.txt'; return 0
+            note 'AA DR removal could not be\nconfirmed. It is checked again\nnext time.\nLog: cmutune-touch-log.txt'; return 0
         fi
         log_line 'remove: trial 6 confirms nothing of AA DR is left'
         head -n 1 "$REMOVE_MARK" > "$REMOVE_MARK.new" 2>/dev/null && mv -f "$REMOVE_MARK.new" "$REMOVE_MARK" 2>/dev/null
@@ -913,6 +936,29 @@ boot_logged() {   # this boot's profiler file is published
 # The profiler of this boot is still writing its record (published about 180 s after power-on).
 # Only a running profiler counts, so a profiler turned on this boot never makes anyone wait.
 boot_log_pending() { ls "$ROOT"/tmp/cmutune-profile.* >/dev/null 2>&1 && ! boot_logged; }
+# $2 holds the start of $1 (the profiler may still add lines to its record) and is not empty
+same_start() { ss_n=$(wc -c < "$2" 2>/dev/null) || return 1; ss_n=$((ss_n)); [ "$ss_n" -gt 0 ] && head -c "$ss_n" "$1" 2>/dev/null | cmp -s - "$2"; }
+# This start's profiler record in the save folder $1 (adv14c E2): saved when its published file is
+# there (menu 5's copy, or copied here when the profiler published it while menu 5 copied), partial
+# when only a copy so far of the record still in RAM could be made (a restart now would lose the
+# rest: adv14 D04), failed otherwise. Every copy is read back. A second look: the record can be
+# published while it is copied.
+this_record() {
+    b=$(cut -c1-8 "$ROOT/proc/sys/kernel/random/boot_id" 2>/dev/null)
+    for tr_try in 1 2; do
+        for tr_f in "$BASE"/logs/boot-*-"$b".txt; do
+            [ -f "$tr_f" ] || continue
+            tr_d=$1/${tr_f##*/}
+            { [ -f "$tr_d" ] || cp "$tr_f" "$tr_d"; } 2>/dev/null && same_start "$tr_f" "$tr_d" && { echo saved; return 0; }
+        done
+        for tr_f in "$ROOT"/tmp/cmutune-profile.*; do
+            [ -f "$tr_f" ] || continue
+            tr_d=$1/partial-${tr_f##*/}.txt
+            cp "$tr_f" "$tr_d" 2>/dev/null && same_start "$tr_f" "$tr_d" && { echo partial; return 0; }
+        done
+    done
+    echo failed
+}
 
 # stdin lines that are not lines of $1 (what a save made: the names after minus those before)
 not_in() { awk -v b="$1" 'BEGIN { n = split(b, a, "\n"); for (i = 1; i <= n; i++) seen[a[i]] = 1 } !($0 in seen)'; }
@@ -961,16 +1007,23 @@ do_save_all() {
     # saved as it is, labelled partial (below).
     if boot_log_pending; then
         printf '' > "$ROOT/tmp/cmutune-snap-now" 2>/dev/null   # (": >" failing would end this shell)
-        show_progress 'Saving logs...'
-        n=0; while boot_log_pending && [ "$n" -lt "${CMUTUNE_SNAP_WAIT:-30}" ]; do sleep 2; n=$((n + 1)); done
-        if boot_log_pending && [ "$(uptime_s)" -lt 400 ]; then
-            left=$((185 - $(uptime_s))); [ "$left" -ge 10 ] || left=10
-            show_progress "Saving logs...\n\nAbout $left s."
-            while boot_log_pending && [ "$(uptime_s)" -lt 400 ] && [ "$n" -lt 200 ]; do sleep 2; n=$((n + 1)); done
-        fi
+        # the window says what is waited for and the most it can still take (the deadline of this
+        # loop, 2 s past it at most), renewed every 10 s (adv14c E5)
+        sw=${CMUTUNE_SNAP_WAIT:-30}; n=0
+        while boot_log_pending; do
+            u=$(uptime_s)
+            [ "$n" -lt "$sw" ] || { [ "$u" -lt 400 ] && [ "$n" -lt 200 ]; } || break
+            if [ $((n % 5)) = 0 ]; then
+                left=$((402 - u)); [ "$left" -ge $((2 * (sw - n))) ] || left=$((2 * (sw - n)))
+                show_progress "Saving logs...\n\nWaiting for this start's log.\nUp to $left s."
+            fi
+            sleep 2; n=$((n + 1))
+        done
         if boot_logged; then log_line "save: this boot's profiler record came after about $((n * 2)) s"
         else log_line "save: this boot's profiler record did not come in $((n * 2)) s; it is in the next save"; fi
     fi
+    # a record of this start is expected when its profiler runs or has published it
+    rec_exp=no; { ls "$ROOT"/tmp/cmutune-profile.* || boot_logged; } >/dev/null 2>&1 && rec_exp=yes
     # an incomplete wireless save goes back to the first screen (WAA_HELD), where SAVE LOGS is one
     # press away again: the stick stays in
     dir=$(logs_dir) || { note 'Saving logs did not finish:\nthe USB is not writable.'; [ "$WAA_EV" = no ] || WAA_HELD=yes; return 0; }
@@ -982,11 +1035,13 @@ do_save_all() {
         new=$(ls -d "$USB"/cmutune-logs/save-* 2>/dev/null | not_in "$before")
         if [ -n "$new" ] && [ "$(echo "$new" | wc -l)" = 1 ] && mv "$new" "$dir/cmu-tune"; then ct=saved; fi
     fi
-    # this start's record is still only in RAM: a copy of it so far, and the screen says partial
-    # (a restart now would lose the rest of it: adv14 D04)
-    if [ "$ct" = saved ] && boot_log_pending; then
-        for f in "$ROOT"/tmp/cmutune-profile.*; do [ ! -f "$f" ] || cp "$f" "$dir/cmu-tune/partial-${f##*/}.txt" 2>/dev/null || :; done
-        ct=partial; log_line "save: this boot's profiler record is not published yet; a partial copy saved"
+    # saved only with this start's record on the USB (partial: a copy so far of it)
+    if [ "$ct" = saved ] && [ "$rec_exp" = yes ]; then
+        ct=$(this_record "$dir/cmu-tune")
+        case "$ct" in
+            partial) log_line "save: this boot's profiler record is not published yet; a partial copy saved";;
+            failed) log_line "save: this boot's profiler record is not on the USB";;
+        esac
     fi
     if mx5dr_installed && mx5dr_present; then
         show_progress "Saving logs...\n\nCMU TUNE  $ct\nAA DR     saving"
@@ -1191,6 +1246,11 @@ waa_read() {
     # the owner turned it off (TURN OFF; kept over updates, aa-dr common.sh waa_owner_off_write)
     W_OWNER=no; ! there "$WG/waa-owner-off" || W_OWNER=off
     W_INPUTS=$(waa_field waa_inputs); W_STATE=$(waa_field waa_state); W_THIS=$(waa_field waa_this_boot)
+    # a board that never starts wireless (it runs sm_WCP.conf, a wireless CarPlay unit: guard
+    # waa_select "wcp"): this start's refusal, or the guard's last record of an earlier start (it
+    # stays after TURN OFF; the board does not change), adv14c E3
+    W_WCP=no
+    if [ "$W_THIS" = no:wcp ] || [ "$(sed -n 5p "$WG/waa-last" 2>/dev/null)" = reason=wcp ]; then W_WCP=yes; fi
     W_IMU=on; there "$MX5/bt-off" && W_IMU=off
     # why the wireless stop marker was written (its first word): only a reset in a wireless start
     # is cleared by SAVE LOGS; the others stay until REMOVE + INSTALL
@@ -1289,7 +1349,7 @@ waa_read() {
        { [ "$W_LOCK" = held ] && [ "$W_DAEMON" = yes ]; }; then W_LIVE=yes; fi
     W_UP=$(uptime_s)
     W_B2=$(boot_id)
-    WS=unknown; WT=normal; WN=normal; WR=; W_GEN=current; W_NONE=no
+    WS=unknown; WT=normal; WN=normal; WR=; W_GEN=current; W_NONE=no; W_BAD=no
     if [ "$WAA_LATCH" = yes ]; then WR=unresolved
     elif [ -z "$W_B1" ] || [ "$W_B1" != "$W_B2" ]; then WR=boot_changed
     elif [ "$W_G" != ok ]; then WR=guard_status
@@ -1302,6 +1362,7 @@ waa_read() {
         # needs this version installed first (it could only grant one start).
         case "$(waa_field waa_on):$W_ARM" in
             yes:*) WN=on;; no:*) ;;
+            invalid:*) WN=on; W_BAD=yes;;   # the setting is there but damaged (guard waa_on_read)
             :pending) WN=on; W_GEN=old;; :absent|:consumed) W_GEN=old;;
             *) WR=request_record;;
         esac
@@ -1348,7 +1409,10 @@ waa_read() {
             # reasons first, then a latch of an earlier start (its text never promises what one
             # of them would refuse) and the phone motion option. With wireless on
             # the stick's parts do not matter (they are only needed to turn it on or off).
-            if [ "$WN" != on ] && ! waa_on_stick; then WR=no_payload
+            # the board, then the setting as it is now (not an older start's refusal of it)
+            if [ "$W_WCP" = yes ]; then WR=wcp
+            elif [ "$W_BAD" = yes ]; then WR=on_invalid
+            elif [ "$WN" != on ] && ! waa_on_stick; then WR=no_payload
             elif [ "$WN" != on ] && [ "$W_GEN" = old ]; then WR=needs_install
             elif [ "$W_FW" != ok ]; then WR=firmware
             elif [ "$W_PRODUCT" != ok ]; then WR=$W_PRODUCT
@@ -1365,7 +1429,7 @@ waa_read() {
                 # own words, never "it starts with the next start" (adv14 D06); the other refusal
                 # words are one start's (turned on in it, a write that failed) or read above
                 elif [ "$WN" = on ] && [ "$WT" = refused ]; then
-                    case "${W_THIS#no:}" in wcp) WR=wcp;; on_invalid) WR=on_invalid;; imu_not_off) WR=bt_files;; esac
+                    case "${W_THIS#no:}" in imu_not_off) WR=bt_files;; esac
                 fi
             fi
             if [ "$WN" = on ]; then WS=on
@@ -1558,6 +1622,9 @@ waa_paused() {
     case "$WS:$WR" in on:) return 1;; on:*) return 0;; esac
     [ "$WS" = this ] && case "$WT" in running|no_dial|no_bt|waiting|starting|no_wifi|unconfirmed) false;; *) true;; esac
 }
+# a restart makes the next start wireless: what the status screen offers RESTART for (on, nothing
+# that keeps the next start from being wireless)
+waa_restart_ok() { [ "$WS" = on ] && [ -z "$WR" ]; }
 waa_withdraw() { show_progress 'Turning wireless Android Auto off...'; waa_call --cancel; }
 # TURN OFF from a status screen, at once (owner 2026-11-22: no question; the button says what
 # happens). In a start with positive evidence that wireless runs (W_LIVE: this start's committed
@@ -1617,6 +1684,9 @@ waa_turn_on() {
         log_line "wireless: after turning on the car reads $WS $WN"
         note "$WAA_UNSURE\nNothing was restarted."; return 0
     fi
+    # on, but the next start cannot be wireless: no restart offered; the status screen that
+    # follows says why (adv14c E3)
+    if ! waa_restart_ok; then log_line "wireless: on, but the car reads $WS ${WR:-}; no restart offered"; return 0; fi
     waa_ask 'Wireless Android Auto is on.\nIt starts with the next start.\nRestart now to use it?' LATER RESTART
     if [ "$answer" = 9 ]; then
         # the answer was never shown for sure: turn it off while this screen still works
@@ -1626,9 +1696,10 @@ waa_turn_on() {
     [ "$answer" = 1 ] || return 0
     # checked again at the press: only a car that still reads "on" restarts
     waa_read "$W_FW"
-    if [ "$WN" = on ] && [ "$WS" != unknown ]; then do_restart; [ "$RESTARTED" = 0 ] || return 1; return 0; fi
-    log_line "wireless: at RESTART the car reads $WS; no restart"
-    note "$WAA_UNSURE\nNothing was restarted."
+    if waa_restart_ok; then do_restart; [ "$RESTARTED" = 0 ] || return 1; return 0; fi
+    log_line "wireless: at RESTART the car reads $WS ${WR:-}; no restart"
+    if [ "$WS" = unknown ]; then note "$WAA_UNSURE\nNothing was restarted."
+    else note 'The car changed meanwhile, so\nnothing was restarted.'; fi
     return 0
 }
 # RESTART on a status screen: the car is read again at the press, and only a car that still
@@ -1703,9 +1774,13 @@ main_menu() {
         *) waa_residue_first "$fw" || return 0; cannot 'Another tool changed the files\nCMU TUNE needs.'; return 0;;
     esac
     if ls "$BASE"/logs/rollback-*.txt >/dev/null 2>&1; then
-        if [ "$p1" != off ]; then do_fix; return 0; fi
-        waa_residue_first "$fw" || return 0
-        after_rollback && return 0   # records stay on the car: the usual screens follow
+        if [ "$p1" = off ]; then
+            waa_residue_first "$fw" || return 0
+            after_rollback && return 0   # records stay on the car: the usual screens follow
+        # installed again since a finished rollback (an install of an earlier version kept its
+        # records): they only wait for SAVE LOGS
+        elif rollback_done; then retire_rollbacks
+        else do_fix; return 0; fi
     fi
     rounds=0
     # BACK from a wireless screen, a held step and BACK from MORE return here; bounded in case a

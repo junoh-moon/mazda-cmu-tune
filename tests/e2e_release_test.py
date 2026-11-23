@@ -325,7 +325,7 @@ AT_CONF = md5(oa / 'libpatch.conf')
 check('MORE, CLOSE changes nothing', md5(F / 'jci/sm/sm.conf') == SM_OLD and not rb.strip())
 
 r, d, rb = run_touch('@INSTALL', label=f'v{NEW}-install')
-check('INSTALL: no failure screen', 'Stopped at' not in d and 'Cannot install' not in d, d)
+check('INSTALL: no failure screen', 'Stopped at' not in d and 'Stopped: ' not in d and 'Cannot install' not in d, d)
 check(f'INSTALL: CMU TUNE {NEW}', ct_version() == NEW, ct_version())
 check('INSTALL: exactly one SafeReboot request', rb.count('SafeReboot') == 1, rb)
 pins = {r: [l.split()[1:] for l in (USB / 'cmutune/recipes' / r).read_text().splitlines() if l.startswith('md5 ')][0] for r in BINS}
@@ -447,7 +447,7 @@ if WIRELESS:
 else:
     r, d, rb = run_touch('@MORE', '@TOOLS', '@REINSTALL', 1, label=f'v{NEW}-reinstall')
 check("REINSTALL: not held for an unreadable guard", "Can't tell" not in d, d)
-check('REINSTALL: no failure screen', 'Stopped at' not in d and 'Cannot install' not in d, d)
+check('REINSTALL: no failure screen', 'Stopped at' not in d and 'Stopped: ' not in d and 'Cannot install' not in d, d)
 check('REINSTALL: one SafeReboot request', rb.count('SafeReboot') == 1, rb)
 boot(enable=False)
 rc, res = rebaseline_check()
@@ -518,7 +518,7 @@ check('clean car: both shown as not installed, and the screen leaves no file on 
       'CMU TUNE     not installed' in d and 'AA DR        not installed' in d and not CT_DIR.exists() and not DR_DIR.exists(), d)
 
 r, d, rb = run_touch('@INSTALL', label=f'v{NEW}-install-after-remove')
-check('INSTALL after REMOVE: no failure screen', 'Stopped at' not in d and 'Cannot install' not in d, d)
+check('INSTALL after REMOVE: no failure screen', 'Stopped at' not in d and 'Stopped: ' not in d and 'Cannot install' not in d, d)
 check(f'INSTALL after REMOVE: CMU TUNE {NEW} and AA DR {DR_NEW}', ct_version() == NEW and f'version={DR_NEW}' in installed())
 if WIRELESS:
     check('INSTALL after REMOVE: the first screen showed WIRELESS AA off > on ADD', 'WIRELESS AA  off > on' in d, d)

@@ -262,6 +262,14 @@ rw_words() { { sed -n 's/.*w=\([A-Z][A-Z]*\).*/\1/p' "$U/cmutune/touch.sh"; grep
     printf 'row "%s" "%s" "%s"\n' "$n" "$t" "$w"; done; done; done; } > "$F/rows.sh"
 $SHELL_BIN "$F/rows.sh" > "$F/rows.out" 2>&1
 checkv 'first screen: every row variant fits 36 columns (all names, texts and action words)' '[ "$(wc -l < "$F/rows.out")" -ge 300 ] && awk "length(\$0) > 36 {bad = 1} END {exit bad}" "$F/rows.out" && grep -q "^DRIVE TOUCH  changed by tool CHECK$" "$F/rows.out" && grep -q "^AA DR        failed > 1.0.14 INSTALL$" "$F/rows.out"' 'echo "$(wc -l < "$F/rows.out") rows"; awk "length(\$0) > 36" "$F/rows.out" | sort -u | head -n 20; rw_words | tr "\n" " "; echo; rw_names | tr "\n" "|"'
+# every line of every screen text fits 36 columns (adv14c E6): tests/touch_screen_width.py reads
+# the texts from touch.sh itself; the list of changed parts of a failure screen comes from the real
+# compare_to_start with all four parts changed (its longest value)
+printf 'CMU_TUNE|a\nAA_DR|a\nAA_TOUCH|a\nDRIVE_TOUCH|a\nsm|a\n' > "$F/cw.snap0"
+{ printf 'OUT=%s/cw\n' "$F"; tfn compare_to_start
+  echo 'snap() { printf "CMU_TUNE|b\nAA_DR|b\nAA_TOUCH|b\nDRIVE_TOUCH|b\nsm|b\n"; }; compare_to_start; printf "%s" "$PARTS"'; } > "$F/cw.sh"
+CW_PARTS=$($SHELL_BIN "$F/cw.sh" 2>&1)
+checkv 'every screen text: each line within 36 columns (all dialog texts, longest values)' 'python3 -I "$REPO/tests/touch_screen_width.py" "$U/cmutune/touch.sh" "PARTS=$CW_PARTS" > "$F/cw.out" 2>&1' 'echo "PARTS=$CW_PARTS"; cat "$F/cw.out"'
 touch_run
 check 'dialog closed: nothing changed' 'sm_is "$CAR_SUM" && grep -q NO_ANSWER "$DLOG"'
 check 'touch log: a dialog without an answer says so' 'grep -q "^screen: CMU TUNE .* button=none(9)$" "$LOG_U"'
@@ -328,6 +336,68 @@ CMUTUNE_SNAP_WAIT=1 touch_run 1 0
 LD=$(ls -d "$U"/logs-* 2>/dev/null | tail -n 1)
 checkv 'save, this start record never published: a partial copy, the screen says partial, not saved' 'grep -q "CMU TUNE  partial" "$DLOG" && ! grep -q "CMU TUNE  saved" "$DLOG" && cmp -s "$LD/cmu-tune/partial-cmutune-profile.4242.txt" "$F/tmp/cmutune-profile.4242" && grep -q "AA DR paused until a restart" "$DLOG"' 'ls "$LD/cmu-tune"; grep "^save" "$LOG_U"; cat "$DLOG"'
 rm -rf "$U"/logs-* "$F/tmp/cmutune-profile.4242" "$F/tmp/cmutune-snap-now"; echo "123.45 100.00" > "$F/proc/uptime"; reset
+# 3d. this start's record must be on the USB before the screen says saved (adv14c E2): the real
+# SAVE LOGS functions with menu 5 replaced by a copy helper that copies what it listed (an earlier
+# boot's record) while the profiler publishes this start's record before the copy returns (the
+# review's reproduction); and a partial copy that cannot be written is not called partial
+D2=$F/d02
+d02() {   # $1 = race | partfail; prints the screens, then the files on the USB
+    rm -rf "$D2"; mkdir -p "$D2/proc/sys/kernel/random" "$D2/base/logs" "$D2/tmp" "$D2/usb"
+    echo "401.00 1.00" > "$D2/proc/uptime"; echo 0123456789abcdef > "$D2/proc/sys/kernel/random/boot_id"; echo 7 > "$D2/base/bootcount"
+    printf 'schema=1\nprofiler_start=3.10\n' > "$D2/tmp/cmutune-profile.4242"
+    printf 'schema=1\nboot=6\n' > "$D2/base/logs/boot-0006-89abcdef.txt"
+    { printf 'ROOT=%s; BASE=%s/base; USB=%s/usb; OUT=%s/out; LOG=%s/log; MODE=%s; CMUTUNE_SNAP_WAIT=0\n' "$D2" "$D2" "$D2" "$D2" "$D2" "$1"
+      echo 'log_line() { printf "%s\n" "$1" >> "$LOG"; }; show_progress() { echo "progress: $1"; }; note() { echo "note: $1"; }'
+      echo 'waa_latch_word() { :; }; waa_evidence() { return 1; }; mx5dr_installed() { return 1; }; mx5dr_present() { return 1; }'
+      echo 'run_menu() { d=$USB/cmutune-logs/save-001; mkdir -p "$d"; cp "$BASE/logs/boot-0006-89abcdef.txt" "$d/"'
+      echo '    if [ "$MODE" = race ]; then mv "$ROOT/tmp/cmutune-profile.4242" "$BASE/logs/boot-0007-01234567.txt"; echo snapshot_uptime=180.00 >> "$BASE/logs/boot-0007-01234567.txt"; fi'
+      echo '    echo "Copied 1 logs to USB." > "$OUT"; }'
+      for f in uptime_s boot_logged boot_log_pending not_in logs_dir this_record same_start do_save_all; do tfn "$f"; done
+      echo 'do_save_all; echo "--"; cd "$USB" && find . -type f | sort'
+    } > "$D2/t.sh"
+    [ "$1" != partfail ] || chmod 000 "$D2/tmp/cmutune-profile.4242"
+    $SHELL_BIN "$D2/t.sh" 2>&1
+}
+checkv 'save: this start record published while menu 5 copied: copied after it, then saved' \
+    'o=$(d02 race); echo "$o" | grep -q "CMU TUNE  saved" && echo "$o" | grep -q "^./logs-b0007-01234567/cmu-tune/boot-0007-01234567.txt$" && cmp -s "$D2/base/logs/boot-0007-01234567.txt" "$D2/usb/logs-b0007-01234567/cmu-tune/boot-0007-01234567.txt" && ! echo "$o" | grep -q "not found"' 'd02 race'
+checkv 'save: a partial copy that cannot be made: not saved, never "partial"' \
+    'o=$(d02 partfail); echo "$o" | grep -q "CMU TUNE  failed" && ! echo "$o" | grep -q "partial" && ! echo "$o" | grep -q "not found"' 'd02 partfail'
+chmod 644 "$D2/tmp/cmutune-profile.4242" 2>/dev/null; rm -rf "$D2"
+# 3e. the wait for this start's record says what it waits for and for how long at most (adv14c E5,
+# hy4 E1): an earlier profiler (the start right after an update) ignores the request and publishes
+# about 180-220 s after power-on, so the wait may last until 400 s. Every window shown during the
+# wait names it, and its "Up to N s." is never less than what is still waited; each line fits 36.
+# The real functions; sleep moves the clock; the profiler publishes at $2 s (never: 0).
+d05() {   # $1 = uptime at the press, $2 = publication time; prints "<uptime> progress: <text>" and "<uptime> end"
+    rm -rf "$D2"; mkdir -p "$D2/proc/sys/kernel/random" "$D2/base/logs" "$D2/tmp" "$D2/usb"
+    echo "$1.00 1.00" > "$D2/proc/uptime"; echo 0123456789abcdef > "$D2/proc/sys/kernel/random/boot_id"; echo 7 > "$D2/base/bootcount"
+    printf 'schema=1\n' > "$D2/tmp/cmutune-profile.4242"
+    { printf 'ROOT=%s; BASE=%s/base; USB=%s/usb; OUT=%s/out; LOG=%s/log; PUB=%s\n' "$D2" "$D2" "$D2" "$D2" "$D2" "$2"
+      echo 'log_line() { :; }; note() { :; }; waa_latch_word() { :; }; waa_evidence() { return 1; }; mx5dr_installed() { return 1; }; mx5dr_present() { return 1; }'
+      echo 'show_progress() { printf "%s progress: %s\n" "$(uptime_s)" "$1"; }'
+      echo 'sleep() { read -r u x < "$ROOT/proc/uptime"; u=${u%%.*}; u=$((u + $1)); echo "$u.00 1.00" > "$ROOT/proc/uptime"'
+      echo '    if [ "$PUB" != 0 ] && [ "$u" -ge "$PUB" ] && [ -f "$ROOT/tmp/cmutune-profile.4242" ]; then mv "$ROOT/tmp/cmutune-profile.4242" "$BASE/logs/boot-0007-01234567.txt"; fi; }'
+      echo 'logs_dir() { echo "$(uptime_s) end" >&2; return 1; }'   # the wait is over: stop here
+      for f in uptime_s boot_logged boot_log_pending do_save_all; do tfn "$f"; done
+      echo 'do_save_all 2>&1'
+    } > "$D2/t.sh"
+    $SHELL_BIN "$D2/t.sh" 2>&1
+}
+# each window during the wait: names this start's log, gives a bound that covers the rest of the wait
+wait_ok() { awk '/ end$/ {end = $1} / progress: / {t[++n] = $1; x[n] = $0} END {
+        if (end == "" || n == 0) { print "  no wait or no end"; exit 1 }
+        for (i = 1; i <= n; i++) { s = x[i]
+            if (!index(s, "Waiting for this start" "\047" "s log.")) { print "  does not say what: " s; bad = 1; continue }
+            if (!match(s, /Up to [0-9]+ s\./)) { print "  no bound: " s; bad = 1; continue }
+            b = substr(s, RSTART + 6, RLENGTH - 9) + 0
+            if (t[i] + b < end) { print "  bound " b " s at " t[i] " s, the wait ended at " end " s"; bad = 1 } }
+        exit bad }'; }
+for c in '175 0' '20 0' '20 215' '380 0'; do
+    checkv "save, an earlier profiler (press at ${c% *} s, record at ${c#* } s): the window says what it waits for and for how long" \
+        'o=$(d05 $c); printf "%s\n" "$o" | wait_ok && ! printf "%s\n" "$o" | grep -q -e "About" -e "not found" && printf "%s\n" "$o" | sed "s/^[0-9]* progress: //" | awk "{n = split(\$0, l, /\\\\n/); for (i = 1; i <= n; i++) if (length(l[i]) > 36) bad = 1} END {exit bad}"' \
+        'o=$(d05 $c); printf "%s\n" "$o"; printf "%s\n" "$o" | wait_ok'
+done
+rm -rf "$D2"
 
 # 4. AA DR update from the stick (USB newer): trial 1, no TouchTune (already set), our restart
 echo 1.0.6 > "$U/bundle-version"
@@ -399,7 +469,7 @@ reset
 ct_stock_on; mv "$AP/libpatch-svcjcinavi.so" "$F/svcjcinavi.away"
 touch_run 1 0
 mv "$F/svcjcinavi.away" "$AP/libpatch-svcjcinavi.so"
-check 'incomplete aa touch package: planned as cannot be added, not a failure' 'grep -qE "AA TOUCH +cannot be added +CHECK" "$DLOG" && ! grep -q "Stopped at" "$DLOG" && ! restarted'
+check 'incomplete aa touch package: planned as cannot be added, not a failure' 'grep -qE "AA TOUCH +cannot be added +CHECK" "$DLOG" && ! grep -q "Stopped: " "$DLOG" && ! restarted'
 check 'aa touch fails: CMU TUNE back on over the same files, AA DR follows' 'sm_is "$CT_STOCK" && prof_on && [ ! -d "$OA" ] && pin_ok'
 reset
 
@@ -408,13 +478,13 @@ printf '4\n2\n0\n' | sh "$U/cmutune/menu" >/dev/null 2>&1; cp "$CAR_SM/sm.conf" 
 chmod 555 "$F/jci/gui/framework/js"
 touch_run 1 0
 chmod 755 "$F/jci/gui/framework/js"
-check 'cmu tune fails: told, original files, not restarted' 'grep -q "Stopped at: CMU TUNE" "$DLOG" && sm_is "$CAR_SUM" && ! prof_on && ! restarted && pin_ok'
+check 'cmu tune fails: told, original files, not restarted' 'grep -q "Stopped: CMU TUNE. Not restarted." "$DLOG" && sm_is "$CAR_SUM" && ! prof_on && ! restarted && pin_ok'
 reset
 
 # 11. DRIVE TOUCH fails (TouchTune refuses): CMU TUNE and AA DR stay done, no restart
 dt_off; : > "$F/tt.fail"
 touch_run 1 0
-check 'drive touch fails: told, earlier parts done, not restarted' 'grep -q "Stopped at: DRIVE TOUCH" "$DLOG" && ct_on && pin_ok && tt_ran && ! dt_is_on && ! restarted'
+check 'drive touch fails: told, earlier parts done, not restarted' 'grep -q "Stopped: DRIVE TOUCH. Not restarted." "$DLOG" && ct_on && pin_ok && tt_ran && ! dt_is_on && ! restarted'
 reset; dt_on
 
 # 12. cannot install: firmware or files changed by another tool -> screen C, nothing changes
@@ -452,7 +522,7 @@ reset
 # 16d. AA DR cannot register after CMU TUNE went on: CMU TUNE taken back, AA DR matches again
 ct_off_car; echo '1 precheck_failed:locked' > "$F/reb.mode"
 touch_run 1 0
-check 'aa dr fails after cmu tune: stopped, CMU TUNE back to original, AA DR matches, no restart' 'grep -q "Stopped at: AA DR" "$DLOG" && grep -q "Nothing was changed" "$DLOG" && sm_is "$CAR_SUM" && ! prof_on && pin_ok && ! restarted'
+check 'aa dr fails after cmu tune: stopped, CMU TUNE back to original, AA DR matches, no restart' 'grep -q "Stopped: AA DR. Not restarted." "$DLOG" && grep -q "Nothing was changed" "$DLOG" && sm_is "$CAR_SUM" && ! prof_on && pin_ok && ! restarted'
 reset
 # 16e. same after AA TOUCH and CMU TUNE (CMU TUNE was on): everything back as before INSTALL
 ct_stock_on; CT_STOCK=$(m5 "$F/jci/sm/sm.conf"); echo '1 precheck_failed:locked' > "$F/reb.mode"
@@ -490,7 +560,7 @@ check 'no packages on the stick: DRIVE TOUCH not on this USB, OK' 'grep -qE "DRI
 mv "$F/tp.away" "$U/third_party"; reset
 # 16k. TouchTune patched but could not request the restart: done, and we restart
 : > "$F/tt.norestart"; touch_run 1
-check 'touchtune without its restart: drive touch on, our restart' 'dt_is_on && restarted && ! grep -q "Stopped at" "$DLOG"'
+check 'touchtune without its restart: drive touch on, our restart' 'dt_is_on && restarted && ! grep -q "Stopped: " "$DLOG"'
 reset
 
 # 17. findings of review round 2 (codex)
@@ -529,7 +599,7 @@ touch_run 1; reset   # AA TOUCH added for the next checks
 # 17e. TouchTune changes a key and cannot put it back: not called undone
 dt_off; : > "$F/tt.failkey"
 touch_run 1 0
-check 'touchtune leaves a key changed: the screen shows the changed key' 'grep -q "Stopped at: DRIVE TOUCH" "$DLOG" && grep -q "Changed: DRIVE TOUCH" "$DLOG" && grep -q "DRIVE TOUCH: off Common.js=stock bus=enable" "$LOG_U"'
+check 'touchtune leaves a key changed: the screen shows the changed key' 'grep -q "Stopped: DRIVE TOUCH. Not restarted." "$DLOG" && grep -q "Changed: DRIVE TOUCH" "$DLOG" && grep -q "DRIVE TOUCH: off Common.js=stock bus=enable" "$LOG_U"'
 reset; dt_on
 
 # 18. findings of review round 2 (code-review)
@@ -543,7 +613,7 @@ mv "$F/trial.away" "$U/trial"; echo "$(car_v)" > "$U/bundle-version"; reset
 # 18b. AA DR not on the car, its install fails after CMU TUNE went on: all back, said so truthfully
 ct_off_car; rm -f "$MX/installed.txt"; rm -rf "$MX/tools"; : > "$F/trial.fail"
 touch_run 1 0
-check 'aa dr install fails, none on the car: CMU TUNE back to original, nothing changed' 'grep -q "Stopped at: AA DR" "$DLOG" && grep -q "Nothing was changed" "$DLOG" && sm_is "$CAR_SUM" && ! prof_on && ! restarted'
+check 'aa dr install fails, none on the car: CMU TUNE back to original, nothing changed' 'grep -q "Stopped: AA DR. Not restarted." "$DLOG" && grep -q "Nothing was changed" "$DLOG" && sm_is "$CAR_SUM" && ! prof_on && ! restarted'
 install_mx5dr "$(cat "$U/bundle-version")"; reset
 # 18c. AA DR update fails after AA TOUCH + CMU TUNE: files back as before, said so (not "could not")
 ct_stock_on; CT_STOCK=$(m5 "$F/jci/sm/sm.conf"); echo 9.9.9 > "$U/bundle-version"; : > "$F/trial.fail"
@@ -558,7 +628,7 @@ cp "$ROOTFS/etc/aap_system_attributes.xml" "$ROOTFS/etc/aap_system_attributes_UC
 chmod 555 "$F/jci/gui/framework/js"; echo '1 precheck_failed:locked' > "$F/reb.mode"
 touch_run 1 0
 chmod 755 "$F/jci/gui/framework/js"
-check 'aa touch in, cmu tune fails, aa dr locked: AA TOUCH and CMU TUNE taken back, AA DR still matches, nothing changed' 'grep -q "Stopped at: CMU TUNE" "$DLOG" && grep -q "Nothing was changed" "$DLOG" && [ ! -f "$OA/libpatch-blmjciaapa.so" ] && pin_ok && ! restarted'
+check 'aa touch in, cmu tune fails, aa dr locked: AA TOUCH and CMU TUNE taken back, AA DR still matches, nothing changed' 'grep -q "Stopped: CMU TUNE. Not restarted." "$DLOG" && grep -q "Nothing was changed" "$DLOG" && [ ! -f "$OA/libpatch-blmjciaapa.so" ] && pin_ok && ! restarted'
 rm -f "$F/reb.mode"; repin; reset
 
 # 18e. REMOVE with no AA DR on the stick: CMU TUNE removed, AA DR said to stay
@@ -615,6 +685,29 @@ for k in two three waa; do
 done
 checkv 'a dialog answered after 2 s, then a slow log write: first boot confirmed' \
     'o=$(d01 2 two); echo "$o" | grep -q "^confirmed=yes$" && echo "$o" | grep -q "^menu 7$" && echo "$o" | grep -q "shown=100 answered=102 button=LEFT"' 'd01 2 two'
+# adv14c E4: a two-button dialog has no answer 2 (it is not a press: never a confirmation), and the
+# first-boot confirmation counts only once menu 7 removed the probation mark (a removal that did
+# not happen is tried again at the next press). The real dialog functions; the dialog answers from
+# $D1/codes (one per screen, each kept on screen 3 s); menu 7 fails to remove the mark once with
+# $D1/fail7.
+d04() {   # $1 = answer codes, $2 = fail7 or empty; prints the log rows, "confirmed=", the menu calls and the mark
+    echo "100.00 1.00" > "$D1/proc/uptime"; echo 1 > "$D1/base/probation"; rm -f "$D1/menu.calls" "$D1/log" "$D1/fail7"
+    printf '%s\n' $1 > "$D1/codes"; [ -z "${2:-}" ] || : > "$D1/fail7"
+    printf '#!/bin/sh\nread -r u x < "%s/proc/uptime"; u=${u%%%%.*}; echo "$((u + 3)).00 1.00" > "%s/proc/uptime"\nc=$(head -n 1 "%s/codes"); sed -i 1d "%s/codes"; exit "$c"\n' "$D1" "$D1" "$D1" "$D1" > "$D1/dlg"
+    chmod +x "$D1/dlg"
+    { printf 'ROOT=%s; BASE=%s/base; DIALOG=%s/dlg; TITLE=t; NO_DIALOG=0; ST_KEEP=no; confirmed=no; answer=0\n' "$D1" "$D1" "$D1"
+      echo 'log_line() { printf "%s\n" "$1" >> "$ROOT/log"; }; dismiss() { :; }'
+      echo 'run_menu() { echo "menu $*" >> "$ROOT/menu.calls"; [ "$1" = 7 ] || return 0; if [ -f "$ROOT/fail7" ]; then rm -f "$ROOT/fail7"; else rm -f "$BASE/probation"; fi; }'
+      for f in uptime_s no_screen ask_two ask_three screen_row screen_ok; do tfn "$f"; done
+      for c in $1; do echo 'ask_two "Body" LEFT RIGHT || :'; done
+      echo 'cat "$ROOT/log"; echo "confirmed=$confirmed"; cat "$ROOT/menu.calls" 2>/dev/null; [ -f "$BASE/probation" ] && echo mark=kept || echo mark=gone'
+    } > "$D1/t.sh"
+    $SHELL_BIN "$D1/t.sh" 2>&1
+}
+checkv 'a two-button dialog that returns 2: no press, not a first-boot confirmation' \
+    'o=$(d04 2); echo "$o" | grep -q "^confirmed=no$" && ! echo "$o" | grep -q "^menu 7" && echo "$o" | grep -q "^mark=kept$" && echo "$o" | grep -q "button=none("' 'd04 2'
+checkv 'menu 7 did not remove the probation mark: the next press tries again and confirms' \
+    'o=$(d04 "1 1" fail7); [ "$(echo "$o" | grep -c "^menu 7$")" = 2 ] && echo "$o" | grep -q "^confirmed=yes$" && echo "$o" | grep -q "^mark=gone$"' 'd04 "1 1" fail7'
 reset
 # read-only not restored and no restart follows: told at the end (helper wording, then real mount state)
 printf '#!/bin/sh\n[ "$2" != remount,ro ]\n' > "$F/fakemount"; chmod +x "$F/fakemount"
@@ -629,7 +722,7 @@ printf 'rootfs / rootfs ro 0 0\n' > "$F/proc/mounts"
 echo "printf 'rootfs / rootfs rw 0 0\\n' > '$F/proc/mounts'" > "$F/tt.hook"   # TouchTune leaves / rw, says so only in its log
 dt_off; : > "$F/tt.fail"
 touch_run 1 0 1
-check 'root still rw after a failure (no helper said so): told at the end, RESTART restarts' 'grep -q "Stopped at: DRIVE TOUCH" "$DLOG" && grep -q "One last step did not finish" "$DLOG" && grep -q "^--confirm|LATER|RESTART||1$" "$F/dpress" && restarted'
+check 'root still rw after a failure (no helper said so): told at the end, RESTART restarts' 'grep -q "Stopped: DRIVE TOUCH. Not restarted." "$DLOG" && grep -q "One last step did not finish" "$DLOG" && grep -q "^--confirm|LATER|RESTART||1$" "$F/dpress" && restarted'
 rm -f "$F/proc/mounts" "$F/tt.hook"; reset; dt_on
 # finished automatic rollback: tidied up behind one notice
 printf '4\n0\n' | $SHELL_BIN "$U/cmutune/menu" >/dev/null 2>&1; echo reason=test > "$RB/rollback-6.txt"
@@ -655,6 +748,22 @@ touch_run 1; reset; echo result=incomplete > "$RB/rollback-7.txt"
 touch_run 1
 check 'unfinished rollback: FIX restores, AA DR follows, restarted' 'sm_is "$ORIG_SM" && ! prof_on && pin_ok && grep -q "Fixed. Restarting" "$DLOG" && restarted && [ ! -f "$RB/rollback-7.txt" ]'
 rm -rf "$U/cmutune-logs"; reset
+# 20b. a finished rollback (its record says result=restored, car/boot.sh) whose record could not be
+# saved, then a successful INSTALL (adv14c E1): the next entry is the usual first screen, never FIX
+# (FIX would undo the working install), and SAVE LOGS still takes the record to the USB
+printf '4\n0\n' | $SHELL_BIN "$U/cmutune/menu" >/dev/null 2>&1   # what the rollback leaves: phase 1 off, profiler on
+printf 'result=restored\nreason=two boots without UI confirmation\n' > "$RB/rollback-8.txt"
+rm -rf "$U/cmutune-logs"; : > "$U/cmutune-logs"   # the USB cannot take the save
+touch_run 0 1   # the notice: CLOSE; the first screen: INSTALL
+checkv 'finished rollback, record not saved, INSTALL: CMU TUNE on again, restarted' 'grep -q "not start twice); logs stay on car\." "$DLOG" && ct_on && restarted' 'grep -e "^screen" -e "^rollback" -e "^restart" "$LOG_U"'
+touch_run 0 0   # the next entry after the restart: MORE, CLOSE
+checkv 'finished rollback, then a working install: the next entry is the usual first screen, no FIX' '! grep -q "did not" "$DLOG" && grep -q "^screen: CMU TUNE .* button=MORE$" "$LOG_U" && grep -q "Everything is up to date" "$DLOG" && ct_on && ! restarted && left' 'grep "^screen" "$LOG_U"'
+rm -f "$U/cmutune-logs"; touch_run 1 0   # a USB that can be written: SAVE LOGS, LATER
+checkv 'finished rollback, then a working install: SAVE LOGS takes the record to the USB' 'ls "$U"/logs-*/cmu-tune/rollback-8.txt "$U"/logs-*/cmu-tune/seen/rollback-8.txt 2>/dev/null | grep -q . && grep -q "CMU TUNE  saved" "$DLOG" && ct_on' 'ls -R "$U"/logs-* | head -n 20; grep "^screen" "$LOG_U"'
+# the same record left in place by the install of an earlier version: it waits for SAVE LOGS in seen/
+printf 'result=restored\nreason=two boots without UI confirmation\n' > "$RB/rollback-9.txt"; touch_run 0 0
+check 'a finished rollback record an earlier install left: usual first screen, the record waits in seen/' '! grep -q "did not" "$DLOG" && [ -f "$RB/seen/rollback-9.txt" ] && [ ! -f "$RB/rollback-9.txt" ] && ct_on && ! restarted'
+printf '4\n2\n0\n' | $SHELL_BIN "$U/cmutune/menu" >/dev/null 2>&1; rm -rf "$U/cmutune-logs" "$U"/logs-* "$U"/mx5dr-logs-* "$RB/seen"; reset; repin
 # half-finished files: LATER changes nothing; FIX restores and restarts
 mkdir -p "$BK"; cp -p "$F/jci/sm/sm.conf" "$BK/jci__sm__sm.conf.orig"
 cp -p "$ORACLE/sm.conf" "$F/jci/sm/sm.conf"; echo stale > "$F/pin"
@@ -669,7 +778,7 @@ reset; repin
 touch_run 1; reset   # everything current first, so AA DR is the only step
 echo stale > "$F/pin"; echo '1 precheck_failed:locked' > "$F/reb.mode"
 touch_run 1 0
-check 'only AA DR, fails: nothing changed, the reason in the title, one registration try' 'grep -q "Stopped at: AA DR (precheck_failed:locked)" "$DLOG" && grep -q "Nothing was changed" "$DLOG" && [ "$(regs)" = 1 ] && ! restarted'
+check 'only AA DR, fails: nothing changed, the reason on the screen, one registration try' 'grep -q "Stopped: AA DR. Not restarted." "$DLOG" && grep -q "Why: precheck_failed:locked" "$DLOG" && grep -q "Nothing was changed" "$DLOG" && [ "$(regs)" = 1 ] && ! restarted'
 reset; repin
 # 21b. AA DR fails after a CMU TUNE UPDATE: CMU TUNE comes back at the stick's version, said so
 echo 0.0.1 > "$F/data_persist/cmu-tune/installed-version"; echo 9.9.9 > "$U/bundle-version"; : > "$F/trial.fail"
@@ -715,7 +824,7 @@ echo "$(car_v)" > "$U/bundle-version"; reset; touch_run 1; reset
 # 23d. AA DR not ready and this stick cannot repair it: the screen says what is needed (no loop)
 echo notenabled > "$F/reb.mode"; echo 0.0.1 > "$U/bundle-version"
 touch_run 0 0
-check 'not ready, older stick: screen C names the USB it needs' 'grep -q "this USB has no" "$DLOG" && [ ! -f "$F/trial.calls" ]'
+check 'not ready, older stick: screen C names the USB it needs' 'grep -q "This USB has no AA DR" "$DLOG" && [ ! -f "$F/trial.calls" ]'
 echo "$(car_v)" > "$U/bundle-version"; reset
 
 # 24. review round 4 (codex): TouchTune leaves Common.js patched but both keys as before
@@ -724,7 +833,7 @@ cp "$F/Common.patched.js" "$F/jci/gui/common/js/Common.js"
 EOF
 : > "$F/tt.fail"
 touch_run 1 0
-check 'touchtune leaves Common.js patched, keys restored: the screen shows Common.js changed' 'grep -q "Stopped at: DRIVE TOUCH" "$DLOG" && grep -q "Changed: DRIVE TOUCH" "$DLOG" && grep "changed from the start" "$LOG_U" | grep -q "Common.js=stock.*Common.js=patched"'
+check 'touchtune leaves Common.js patched, keys restored: the screen shows Common.js changed' 'grep -q "Stopped: DRIVE TOUCH. Not restarted." "$DLOG" && grep -q "Changed: DRIVE TOUCH" "$DLOG" && grep "changed from the start" "$LOG_U" | grep -q "Common.js=stock.*Common.js=patched"'
 rm -f "$F/tt.hook"; reset; dt_on
 
 # 25. review round 5 (codex)
@@ -774,7 +883,7 @@ export CMUTUNE_AATOUCH_KNOWN=$F/aaknown
 touch_run 0 0
 check 'aa touch of an earlier release: UPDATE offered with both versions' 'grep -qE "AA TOUCH +0\.9\.1 > 0\.10\.0 +UPDATE" "$DLOG"'
 touch_run 1
-check 'aa touch update: libraries replaced, libpatch.conf kept, one restart' 'grep -q "AA touch updated (0.9.1 -> 0.10.0)" "$LOG_U" && [ "$(cat "$OA/libpatch-blmjciaapa.so")" = libpatch-blmjciaapa.so ] && [ "$(md5sum "$OA/libpatch.conf" | cut -d" " -f1)" = "$AACONF" ] && restarted && ! grep -q "Stopped at" "$DLOG"'
+check 'aa touch update: libraries replaced, libpatch.conf kept, one restart' 'grep -q "AA touch updated (0.9.1 -> 0.10.0)" "$LOG_U" && [ "$(cat "$OA/libpatch-blmjciaapa.so")" = libpatch-blmjciaapa.so ] && [ "$(md5sum "$OA/libpatch.conf" | cut -d" " -f1)" = "$AACONF" ] && restarted && ! grep -q "Stopped: " "$DLOG"'
 unset CMUTUNE_AATOUCH_KNOWN; ct_off_car; reset
 # 26c. installed AA DR stopped and cut off mid-update (its check says "pending" first, as the real one):
 #      INSTALL refuses; REINSTALL saves its logs first, then recovers (menu 4) and installs (menu 1)
@@ -903,7 +1012,7 @@ check 'remove stopped aa dr: logs saved, then removed' '[ "$(kinds)" = "3 |4 |" 
 rm -rf "$U"/logs-* "$U"/mx5dr-logs-*; reset; touch_run 1; reset; repin
 # 31e. same-version REINSTALL whose trial 1 fails before writing: reported as failed, not done
 : > "$F/trial.fail"; touch_run 0 2 1 1
-check 'same-version reinstall, trial 1 fails: Stopped at AA DR, not Done' 'grep -q "Stopped at: AA DR" "$DLOG" && ! grep -q "^Done" "$DLOG"'
+check 'same-version reinstall, trial 1 fails: Stopped: AA DR, not Done' 'grep -q "Stopped: AA DR. Not restarted." "$DLOG" && ! grep -q "^Done" "$DLOG"'
 reset; touch_run 1; reset; repin
 # 31f. REINSTALL with nothing on the stick to reinstall (car has newer CMU TUNE and AA DR): told, no restart
 v_car=$(car_v); sed -i "s/^version=.*/version=9.9.9/" "$MX/installed.txt"; echo 9.9.9 > "$F/data_persist/cmu-tune/installed-version"
@@ -1409,7 +1518,10 @@ off, AA DR's install start (probation): the plain off text~gs PROB=yes~Wireless 
 on, a run of unconfirmed starts: no pause any more~: > "\$G/waa-on"; gs THIS=no:unconfirmed_starts~It starts with the next start.~2 minutes
 on, this start refused because it was turned on in it: the next start (adv14 D06)~: > "\$G/waa-on"; gs THIS=no:turned_on_this_boot~Wireless Android Auto is on. It starts with the next start.~can.t start
 on, this start refused: a wireless CarPlay unit, which a restart does not change (adv14 D06)~: > "\$G/waa-on"; gs THIS=no:wcp~${ON}this CMU model is not supported (wireless CarPlay unit).~next start
-on, this start refused: its setting is damaged (adv14 D06)~: > "\$G/waa-on"; gs THIS=no:on_invalid~${ON}its setting is damaged. Press TURN OFF, then TURN ON.~next start
+on, the standing setting damaged (the guard reads waa_on=invalid): the damaged-setting screen (adv14c E3)~: > "\$G/waa-on"; gs ON=invalid ARM=invalid~${ON}its setting is damaged. Press TURN OFF, then TURN ON.~Can.t tell
+on, this start refused a damaged setting that is valid now: it starts with the next start (adv14c E3)~: > "\$G/waa-on"; gs THIS=no:on_invalid~Wireless Android Auto is on. It starts with the next start.~damaged
+off in the start a wireless CarPlay unit refused: the refusal stays, no TURN ON (adv14c E3)~gs THIS=no:wcp~${NO}this CMU model is not supported (wireless CarPlay unit).~Turn it on
+off, a later start: the guard's last record is a wireless CarPlay unit's refusal (adv14c E3)~printf 'mx5dr-waa-v1\nboot_id=earlier-boot\nrequested=yes\ncommitted=no\nreason=wcp\ntrial=none\n' > "\$G/waa-last"~${NO}this CMU model is not supported (wireless CarPlay unit).~Turn it on
 on, this start refused: a Bluetooth file check (adv14 D06)~: > "\$G/waa-on"; gs THIS=no:imu_not_off~${ON}a Bluetooth file check failed. Use MORE, TOOLS, REINSTALL.~next start
 this start, the phone not on Bluetooth, the owner's car 2026-11-22 (Hands-free status 6, no dial)~this_start; daemon_up 0; phone_log "bca service=1 status=3 device=1 result=100 source=signal" "bca service=1 status=6 device=1 result=103 source=signal" "bca service=1 status=6 device=0 result=103 source=signal" "no_dial_archives after_ms=120001 bca16_tried=0 last16=6 handsfree=6/0 wired=0"~Wireless Android Auto is on, but the phone is not connected by Bluetooth. Turn Bluetooth on, or pair the phone with the car again.~waiting
 this start, not on Bluetooth at the no-dial row, Hands-free connected since: the dial hint~this_start; daemon_up 0; phone_log "no_dial_archives after_ms=120001 bca16_tried=0 last16=6 handsfree=6/0 wired=0" "bca service=1 status=3 device=1 result=100 source=signal"~Wireless Android Auto is on, but the phone has not connected.~not connected by
@@ -1473,6 +1585,14 @@ wreset; waa_stick; prepared; : > "$G/waa-on"; gs THIS=no:wcp; touch_run 1 1 0
 check 'on, refused for a reason a restart does not change: BACK | REFRESH | TURN OFF, no RESTART' '[ "$(grep -c "^--3-button-dialog|BACK|REFRESH|TURN OFF|" "$F/dpress")" = 2 ] && ! grep -q "RESTART" "$F/dpress" && ! restarted'
 wreset; waa_stick; prepared; : > "$G/waa-on"; gs THIS=no:turned_on_this_boot; touch_run 1 0
 check 'on, refused only because it was turned on in this start: BACK | TURN OFF | RESTART' 'grep -q "^--3-button-dialog|BACK|TURN OFF|RESTART|0$" "$F/dpress"'
+# adv14c E3: after TURN ON, and again at the RESTART press, the restart is offered and done only
+# where the status screen would offer it (on, nothing that keeps the next start from being wireless)
+wreset; waa_stick; prepared; echo "printf 'INPUTS=bad\\n' > '$F/gs'" > "$F/waa.hook"; touch_run 1 2 0 0 0
+checkv 'TURN ON, then the car reads on but unable to start: no restart question, the status screen says why' '[ "$(wcalls)" = "arm|" ] && ! seen "Restart now to use it?" && flat | grep -q "Wireless Android Auto is on, but it can.t start: car files changed." && ! grep -q "|RESTART|" "$F/dpress" && ! restarted' 'cat "$F/dpress"; flat'
+wreset; waa_stick; prepared; echo "printf 'INPUTS=bad\\n' > '$F/gs'" > "$F/dialog.hook.next"
+echo "mv '$F/dialog.hook.next' '$F/dialog.hook'" > "$F/waa.hook"; touch_run 1 2 1 0 0 0
+checkv 'TURN ON, RESTART pressed while the car came to read unable to start: no restart' '[ "$(wcalls)" = "arm|" ] && seen "Restart now to use it?" && ! restarted && seen "nothing was restarted"' 'cat "$F/dpress"; flat; grep "^wireless: at RESTART" "$LOG_U"'
+rm -f "$F/dialog.hook.next" "$F/dialog.hook"
 # a RESTART that the CMU refused (the reboot itself failed) is not a restart: the failure is said
 # and the status screen comes back (the real functions; the reboot and the car reading are stubs)
 D6=$F/d06; rm -rf "$D6"; mkdir -p "$D6"
@@ -1481,7 +1601,7 @@ d06() {   # $1 = waa_restart | waa_turn_off | waa_turn_on; prints the notes, the
       echo 'log_line() { :; }; log_block() { :; }; note_ro() { :; }; show_progress() { :; }; ensure_registered() { :; }'
       echo 'note() { echo "note: $1"; }; waa_ask() { answer=1; }; safe_reboot() { return 1; }'
       echo 'waa_status_text() { W_TEXT=same; }; waa_withdraw() { W_RES=canceled; }; waa_call() { W_RES=armed; }'
-      for f in uptime_s do_restart waa_restart waa_turn_off waa_turn_on; do tfn "$f"; done
+      for f in uptime_s do_restart waa_restart_ok waa_restart waa_turn_off waa_turn_on; do tfn "$f"; done
       # waa_turn_on reads the car three times: ready before, then on (twice)
       echo 'n=0; waa_read() { n=$((n + 1)); if [ "$n" = 1 ]; then WS=ready; else WS=on; fi; WN=on; }'
       echo "$1; echo \"rc=\$? RESTARTED=\$RESTARTED\""

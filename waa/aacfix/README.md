@@ -241,7 +241,7 @@ Scope of every key (as `aacfix.c` keeps them; a session's values stay until the 
 
 `own_first_ms` is the session's first pipeline only; `win_units win_out` belong to the session in which the verdict
 fell (later sessions of the process show 0 with the process's `verdict`); `sess` is the preload's count of sessions.
-Gate: `waa/tests/aacfix` W0..W35, SC, SW; `waa/tests/receiver` media cases. Fault builds for the gates only: `make
+Gate: `waa/tests/aacfix` W0..W36, SC, SW; `waa/tests/receiver` media cases. Fault builds for the gates only: `make
 OWN_CHAIN="<elements>"` (a chain that cannot be built, one that never outputs, a slow one, a bus error after 5, 100
 or 1500 buffers), `make COLD_MS=<ms>` (the streaming thread stalls at its first buffer), `make STALL_AFTER=<n>`
 (every pipeline gives no PCM after n buffers), `make FAIL_FIRST=<n>` (the first n pipelines give none), `make

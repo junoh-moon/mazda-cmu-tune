@@ -1125,6 +1125,18 @@ def main():
               lambda sec, hz, st, cap: st.get("path") == "own" and clean(st) and num(st, "own_rebuild") == 2
               and st.get("own_fail") == "own-error"
               and heard(cap, 30.0))
+        # a long healthy track (76 s, the unmodified library): what must hold on the car. In units, whatever the emulation's
+        # speed: every unit fed, at most one dropped (the last, still undecoded when the Stop destroys the pipeline: W1 shows
+        # the same), nothing skipped, no rebuild, no refusal;
+        # in the capture: the 0.1 s blocks that are not the tone stay within what the 24 junctions of the repeated 3 s
+        # clip explain (its encoder priming at each junction: at most two blocks each, 0.2 s). With the driver paced by the
+        # clock the server shows 2.3 s, one block per junction; a feed 4 % slower than the device (the old sleep per push)
+        # showed 20 s here: 10 ms of the sink's silence about every 0.3 s.
+        wcase("W36_long_healthy", [("u", raw * 25)], "libwaa-aacfix.so",
+              "76 s of the tone, healthy: no skip, no drop but the last unit, no rebuild; 'o' within the clip junctions",
+              lambda sec, hz, st, cap: own_ok(st) and num(st, "own_units") == 25 * len(raw)
+              and num(st, "own_rx") == 25 * len(raw) and num(st, "own_drop") <= 1 and num(st, "own_skip") == 0
+              and num(st, "resc_wait") == 0 and cap.get("o", 99) <= 0.2 * 25 and heard(cap, 70.0))
         wcase("W24_transient", [("u", raw * 7), ("u", raw_b * 2)], "libwaa-aacfix-transient.so",
               "the first two pipelines never output, then the decoder works: verdict own-noout at the 2nd failure, "
               "and the music returns in the same Start",
@@ -1300,7 +1312,7 @@ def main():
         if fails:
             print(f"FAIL aacfix gate: {len(fails)} case(s)", flush=True)
             return 1
-        print("PASS aacfix gate: T SC SW S VH PH O O2 O3 O4 A B K B2 B3 B4 C D E E2 E3 F P P2 M K2 M2 M3 M4 L M5 G H Q W0-W35 V LQ", flush=True)
+        print("PASS aacfix gate: T SC SW S VH PH O O2 O3 O4 A B K B2 B3 B4 C D E E2 E3 F P P2 M K2 M2 M3 M4 L M5 G H Q W0-W36 V LQ", flush=True)
         return 0
 
 

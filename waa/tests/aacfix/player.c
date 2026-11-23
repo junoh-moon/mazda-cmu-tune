@@ -6,8 +6,9 @@
  * audio manager's D-Bus call once its path is open) follows the play request.
  *
  *   player <frames> <device> <codec> [<stream> [shared|shared-before|alone] [late] [offer] [noactive]]
- *     frames: repeated [u32le size][bytes] records, pushed in order, 21.333 ms apart (1024 samples
- *     at 48 kHz); a record of size 0xffffffff (no bytes) is a media Stop followed by a Start, as a
+ *     frames: repeated [u32le size][bytes] records, pushed in order, one every 21.333 ms of wall time (1024 samples
+ *     at 48 kHz; paced by the clock: a sleep of 21.333 ms after each push fed 22.3 ms per unit under qemu, 4 % slower
+ *     than the device consumed, and the rescue player's sink underran every 0.3 s); a record of size 0xffffffff (no bytes) is a media Stop followed by a Start, as a
  *     pause and resume on the phone gives; 0xfffffffe is the same without the audio manager's
  *     AudioActive, which then comes with a 0xfffffffd record (data can arrive before it); 0xfffffffc
  *     followed by a u32le n: the pause after the next push is n ms instead of the usual one (a known
@@ -204,8 +205,13 @@ int main(int argc, char **argv)
         memset(buf, 0x5a, size); /* the caller's buffer is reused at once, as aap_service frees its work item */
         if (rc) fails++;
         n++;
-        if (burst) burst--;
-        else usleep(pause_ms ? pause_ms * 1000 : n == 1 ? 200000 : 21333);
+        static long long due; /* when the next push is due (0: from now) */
+        if (burst) burst--, due = 0;
+        else {
+            long long now = mono_us();
+            due = pause_ms || n == 1 || !due ? now + (pause_ms ? pause_ms * 1000 : n == 1 ? 200000 : 21333) : due + 21333;
+            if (due > now) usleep((useconds_t)(due - now));
+        }
         pause_ms = 0;
     }
     fclose(f);

@@ -216,10 +216,13 @@ the strike rule below) and the `phone-pcm` rule can lower the mode. `aac-dead`, 
 `aac-unknown-player` counter rule above remains only for a state with no path. Priming is allowed: 3
 good units with zero PCM and six seconds elapsed keep `aac`. The older rules remain only for an
 adapter that reports no path. Wired sessions are judged for verdicts like wireless ones, but are never
-connection misses and never `phone-pcm` votes. The daemon reads the whole state line into 2048 bytes
-(a v3 line is at most 2040), and copies every word at its longest v3 width: `verdict=aac-unknown-player`
-is 18 characters, `own_sched=2/16>other>fail` 15 and `own_aff=0xffffffff` 10. A word that did not fit
-would otherwise read as another verdict, or as no verdict at all.
+connection misses and never `phone-pcm` votes, and a wired HEALTHY end does not erase the wireless
+`pcm=` run either (it writes the surviving count back). The daemon reads the whole state line into 2048
+bytes (c242069's line is at most 1293 with every counter at U7/L10 width, checked by a maximum-width
+fixture), and copies every word at its longest width: `verdict=aac-unknown-player` is 18 characters,
+`own_sched=2/16>other>fail` 15 and `own_aff=0xffffffff` 10. A word that did not fit would otherwise read
+as another verdict, or as no verdict at all. A stale verdict of a dead producer gets one
+`stream_verdict_stale gen=<pid> sess=<n>` row per session instead of silence.
 
 ### The strike rule in plain words
 
@@ -236,31 +239,49 @@ process cannot undo a fresh INSTALL. The poll (once a second) and the session en
   that starts with the flag already there adds nothing.
 - On a fresh verdict: if the stored boot differs from this boot, increment `n` (up to 2); on the same
   boot keep `n`. Write the file and the flag, and log
-  `stream_verdict why=<verdict_why> first_why=<reason stored for the previous strike> strike=<n> at=<verdict_ms> session=<wireless|wired> win_units=<n> win_out=<n> gen=<pid> sess=<n>`.
+  `stream_verdict why=<verdict_why> first_why=<reason stored for the previous strike> strike=<n> at=<verdict_ms> session=<wireless|wired> win_units=<n> win_out=<n> own_nz=<n> own_nz0=<n> gen=<pid> sess=<n>`.
+  `own_nz` is the non-zero PCM the rescue player accepted since its activation in this Start;
+  `own_nz0` is the non-zero PCM decoded in this Start. Together they tell the two `not-routed` cases
+  apart (activated versus never activated). They are on this row rather than on `stream-aac2`: a
+  16-byte `own_nz0=` there would make that row 385 bytes and cut `sample=minute`.
+  Both the per-boot flag and the "lowered" mark are set only after their write succeeded; a failed
+  strike or mode write is retried with a growing backoff (2 s, 4 s … 60 s), never once a second. A
+  durable `n=2` with the mode still `aac` (a cut between the two writes) is completed at the next
+  daemon start with one `stream_selftest_repair mode=stock why=aac-dead n=2` row, without a self-test.
 - `n=1` keeps mode `aac`: this boot's later sessions still get PCM-only from the preload, but a reboot
   gets another chance. Only `n=2` **on a different boot** writes `stock why=aac-dead`.
 - A healthy AAC session clears the strikes at the MINUTE sample as well as at the session end (file
   removed with a directory fsync, one `stream_strike cleared` row, never one per minute). A drive
   normally ends with the unit losing power, so no session end ever runs; without the minute clear any
-  two verdicts on two boots would keep the feature off for good. Health under v3 is `path=own`, no
-  verdict, `first_write_ms ≥ 0` (sound reached the media device), `own_units ≥ 141`, `resc_ok > 0`,
-  and decoded PCM at least half of what the DECODED-ELIGIBLE units stand for:
-  `own_pcm ≥ (own_units − own_drop) × 4096 / 2`. Units dropped to bound the queue (`own_drop`) owe no
-  PCM, so a catch-up burst is not judged as silence. The preload's `C.own_pcm += n` counts EVERY decoded
-  buffer, including units later discarded to keep the newest audio (`own_skip`): skipped units still
-  count as PCM here and owe no separate deduction. Health is recent, not lifetime: the preload
-  re-checks every window of 141 fed units.
-- INSTALL clears the strike file and the tmpfs flag; REMOVE removes the marker and the strike file.
+  two verdicts on two boots would keep the feature off for good. Health under v3 is ALL of: `path=own`,
+  no verdict, `first_write_ms ≥ 0` (sound reached the media device), `own_units ≥ 141`, `resc_ok > 0`,
+  and `own_pcm ≥ 141 × 4096 / 2` = 288768 bytes in ABSOLUTE terms. The old ratio term
+  `(own_units − own_drop)` is gone: the preload's drop counter mixes units that were and were not
+  counted as fed, so the difference can reach zero and let one decoded buffer clear a routing debt.
+  A decoder that keeps producing a small fraction over a long session is the preload's "four
+  short-lived pipelines" verdict, not the daemon's business. The preload's `C.own_pcm += n` counts
+  EVERY decoded buffer, including units later discarded to keep the newest audio (`own_skip`).
+- INSTALL clears the strike file and the tmpfs flag; REMOVE removes the marker, the strike file and
+  the flag. INSTALL's failed clear stays a warning: failing the whole install for one stale tmpfs flag
+  would leave the owner without the update, and the file holds evidence of a real decoder failure. The
+  residual risk is stated plainly: if an old `n=1` survives a failed clear, the first fresh verdict of
+  the next boot counts as strike 2 and lowers the mode.
 - A verdict whose `gen` is not the live producer, or a second verdict in the same boot, records
-  nothing. An unreadable or garbled strike file is treated as zero strikes and rewritten
-  (`stream_strike unreadable reset=0` or `write=failed`). That is the safe side: a false zero can cost
-  one more session of fallback, while a false strike would turn compressed audio off for good.
+  nothing. The strike line is parsed into temporaries and the WHOLE single line is validated (count
+  0..2, boot-id token, `pcm` 0..2, optional `why` token, no second line) before anything is published;
+  any malformed record reads as zero strikes and is rewritten (`stream_strike unreadable reset=0` or
+  `write=failed`). That is the safe side: a false zero can cost one more session of fallback, while a
+  false strike would turn compressed audio off for good.
 
-`phone-pcm` needs TWO wireless sessions in a row with rescued PCM and zero AAC units; the count lives
-in the same strike file's `pcm=` field. One session is not evidence of the phone's choice; wired
-sessions never count. The second one writes `stock why=phone-pcm`. A later wireless session with AAC
-units (`own_units > 0`, no PCM in the AAC sink) breaks the run and sets `pcm=0`, even when that session
-was not healthy enough to clear a strike.
+`phone-pcm` needs TWO wireless sessions in a row with fresh PCM **bytes at the AAC-only sink** and no
+AAC unit. `pcm_bytes` is a process counter read as this session's delta; the preload adds to it before
+it builds the rescue player, so a session whose rescue player could not start (and whose `rescued`
+stays 0) still votes. The summary row calls such a session `media=pcm`. The count lives in the same
+strike file's `pcm=` field. One session is not evidence of the phone's choice; wired sessions never
+count. The second one writes `stock why=phone-pcm`. A later wireless session with AAC units
+(`own_units > 0`, no PCM in the AAC sink) breaks the run and sets `pcm=0`, even when that session was
+not healthy enough to clear a strike. Connection misses (`derived-no-connect`) are also wireless-only
+in every branch, including when the adapter's state file is unavailable.
 
 Two cost/correctness details of the 1 s verdict poll: the per-boot flag is checked BEFORE the
 `fresh_verdict()` `/proc` lookup, so after a strike no `/proc` walk happens for the rest of the boot
@@ -290,9 +311,10 @@ answers and `wait_run` the run at the end.
 
 The full path evidence is written at each minute sample (a drive that ends with the CMU going down has
 no finish row, and the state is on tmpfs) and at the session end. Two rows are used because one would pass the writer's 383-byte cut. At the preload's real saturated
-widths (U7/L10; `test_no_row_can_be_cut`) the maxima are `stream` 374, `stream-aac` 383 and
-`stream-aac2` 369 bytes. `own_skip` is on the FIRST evidence row and `own_fail` on the `stream` row:
-on `stream-aac2` another key would pass the cut and lose `sample=minute`.
+widths (U7/L10; `test_no_row_can_be_cut`) the maxima are `stream` 374, `stream-aac` 383,
+`stream-aac2` 369 and `stream_verdict` 211 bytes. `own_skip` is on the FIRST evidence row and
+`own_fail` on the `stream` row: on `stream-aac2` another key would pass the cut and lose
+`sample=minute`, so `own_nz0` shares the verdict row with `own_nz` instead.
 
 `stream-aac gen=<pid> sess=<n> advert=<aac|pcm|stock|-> path=<none|own|pcm|-> own_units=<n> own_pcm=<n> own_skip=<n> own_first_ms=<ms|-1> own_err=<n> own_wait=<n> rescued=<n> resc_ok=<n> resc_wait=<n> switch=<0> switch_why=<-> verdict=<-|aac-dead|aac-he|aac-unknown-player> verdict_why=<-|own-build|own-error|own-noout|own-stall|not-routed|he-aac|unknown-player> offer_why=<-|slot-unarmed|selftest|advert> session=<wireless|wired> [sample=minute]`
 
@@ -308,9 +330,10 @@ write errors, `own_q_max` the largest undecoded-unit backlog, `own_sched`/`own_a
 thread's policy/priority and affinity as observed inside the task. SPEC3 adds `own_rebuild` (pipeline
 rebuilds in this session), `stop_ms_max` (longest synchronous Stop this process, in ms), `dev_nz`
 (non-zero frames at the media device this Start) and `own_nz` (units' worth of non-zero PCM **accepted
-by the rescue player** in this Start, after aac5p; with `dev_nz` this is the `not-routed` evidence;
-the preload's `own_nz0` counts decoded non-zero units before acceptance and is not read here).
-`sample=minute` marks the minute snapshot.
+by the rescue player** since its activation in this Start, after c242069). The Start-scoped
+`own_nz0` (non-zero PCM decoded in this Start, whether accepted or skipped) is read as an absolute
+and logged next to `own_nz` on the `stream_verdict` row: activated versus never activated are the two
+`not-routed` cases. `sample=minute` marks the minute snapshot.
 `own_skip` is decoded PCM units discarded to keep the newest audio (per session); `own_fail` is the
 reason of the latest pipeline failure (per session, `-` when none).
 
@@ -321,7 +344,8 @@ class shows zero or a stale difference in session 2 of one process.
 
 | Lifetime `C.*` — read as deltas | Per session `S.*` — read absolute |
 | --- | --- |
-| `starts`, `wrapped`, `errors`, `push_fail`, `oversize`, `no_config`, `bad_config`, `pcm_media_players`, `pcm_media_pushes`, `aac_bytes`, `pcm_bytes`, `audio_ms`, `gap200`, `gap1000`, `adts`, `push_wait`, `pcm_starts`, `slot_moved`, `reactivated`, `defaulted`, `unknown_media_pushes`, `unplayed`, `own_units`, `own_pcm`, `own_err`, `rescued`, `own_wait`, `verdict_ms` | `sess`, `gen` (string), `resc_ok`, `resc_wait`, `own_drop`, `own_cpu_ms`, `first_write_ms`, `win_units`, `win_out`, `xrun`, `own_rebuild`, `dev_nz`, `own_nz` (`S.nz / UNIT_PCM`), `own_q_max`, `stop_ms_max`, `own_first_ms` (latency), `own_skip`, `own_fail` (string) |
+| `starts`, `wrapped`, `errors`, `push_fail`, `oversize`, `no_config`, `bad_config`, `pcm_media_players`, `pcm_media_pushes`, `aac_bytes`, `pcm_bytes`, `audio_ms`, `gap200`, `gap1000`, `adts`, `push_wait`, `pcm_starts`, `slot_moved`, `reactivated`, `defaulted`, `unknown_media_pushes`, `unplayed`, `own_units`, `own_pcm`, `own_err`, `rescued`, `own_wait`, `verdict_ms` | `sess`, `gen` (string), `resc_ok`, `resc_wait`, `own_drop`, `own_cpu_ms`, `first_write_ms`, `win_units`, `win_out`, `xrun`, `own_rebuild`, `own_q_max`, `stop_ms_max`, `own_first_ms` (latency), `own_skip`, `own_fail` (string) |
+| **Start-scoped — absolute, reset at each AAC Start** | `dev_nz` (non-zero device frames), `own_nz` (`S.nz_act / UNIT_PCM`, accepted since activation), `own_nz0` (`S.nz0 / UNIT_PCM`, decoded in this Start) |
 
 `pid` detects an `aap_service` restart (the base is cleared). Stamps and word values
 (`verdict`, `verdict_why`, `offer_why`, `own_sched`, `own_aff`, `asc`, `advert`, `path`, `switch_why`)
@@ -333,19 +357,26 @@ When the adapter took part in an AAC offer a third row follows:
 
 Other events:
 
-- `stream_selftest <the marker line> strike=<n> pcm=<n> strike_boot=<same|other|none> why=<reason>`
-  — one row at every daemon start (`(absent)` when there is no marker). The last four fields are the
-  strike record as read at startup: `none` when there is no file, `same`/`other` when its boot equals
-  or differs from this boot, and the reason of the latest strike. A count carried from an earlier boot
-  is now visible in one row. A stale/missing marker in an aac start makes ONE low-priority child re-run the real script
+- `stream_selftest <the marker line> mode=<aac|stock|-> why=<mode reason> strike=<n> pcm=<n> strike_boot=<same|other|none> strike_why=<reason>`
+  — one row at every daemon start (`(absent)` when there is no marker). `mode=`/`why=` are the saved
+  stream mode and its reason, so a later stock-only drive can still explain a lowering whose deciding
+  row rotated away. The strike record follows: `none` when there is no file, `same`/`other` when its
+  boot equals or differs from this boot, and `strike_why=` the reason of the latest strike. A count
+  carried from an earlier boot is now visible in one row. The daemon makes and validates the private
+  0700 `/tmp/waa-aac` itself before claiming the repair token (the car starts it before `aap_service`)
+  and removes leftover `*.new.<pid>.<n>` mode/strike temps at startup. A stale/missing marker in an aac start makes ONE low-priority child re-run the real script
   (at least 30 s after boot, with the execution budget armed only after that wait); it waits for the
   child's own exit until the absolute deadline and kills the process group only at expiry. A pass line
   plus a normal exit is a pass — reading `pass ms=1530 bytes=581632` is NOT a reason to kill the child.
   The script self-bounds at ~15.3 s; the hard bound is 20 s.
-- `stream_selftest_result <pass|fail> why=<reason|-> [next=aac]` — the child's published result.
+- `stream_selftest_result <pass|fail> why=<reason|-> ms=<n> bytes=<n> [next=aac]` — the child's
+  published result, including the new marker's measured ms/bytes in the same boot.
 - `stream_selftest_repair mode=aac next=start` — with mode `stock why=selftest-timeout` and this
   build's `fail why=timeout` marker, the daemon re-runs the test once per boot; a pass writes `aac`
-  for the NEXT start (the current start remains stock).
+  for the NEXT start (the current start remains stock). A current-build **pass** marker together with
+  `stock why=selftest-timeout` (a cut between the marker and mode writes) is completed from the marker
+  without another self-test, and only when both derived AAC XMLs are present. `mode=stock why=aac-dead
+  n=2` is the same row for a durable second strike completed at startup.
 - `stream_strike cleared|unreadable reset=0` — the strike file was cleared by health or rewritten
   after damage.
 - `stream_mode_write_failed why=<reason>` — at most one attempted mode write and one row a second;
@@ -356,14 +387,15 @@ Other events:
 
 **Reading a session.** Start at `stream mode=` for what the shim chose and what the next start will
 run (`next=`). Then read `stream-aac`/`stream-aac2`: `path=own verdict=- own_units≥141 resc_ok>0
-own_pcm≥(own_units−own_drop)×4096/2 switch=0 switch_why=-` with a minute row and an end row is the
+first_write_ms≥0 own_pcm≥288768 switch=0 switch_why=-` with a minute row and an end row is the
 healthy compressed session (its `rescued` includes the own PCM; `stream` says
-`media=aac aac_frames=<own_units>`). `own_rebuild=1` says the pipeline was rebuilt once in this
+`media=aac aac_frames=<own_units>`). `own_drop` is not part of that test. `own_rebuild=1` says the pipeline was rebuilt once in this
 session; `own_rebuild` above 1 with a verdict means it failed again. `path=pcm rescued=<n>` with no AAC
 unit in TWO wireless sessions means the phone sends PCM: the mode then says `stock why=phone-pcm`.
 `verdict=aac-dead verdict_why=own-noout|own-stall|own-build|own-error|not-routed` is a strike with its
-evidence in `win_units`/`win_out`, `dev_nz` and `own_nz`; the second strike on another boot writes
-`stock why=aac-dead`. A `stream_verdict` row names the reason, the strike count and the evidence; the
+evidence in `win_units`/`win_out`, `dev_nz`, `own_nz` and `own_nz0`; the second strike on another boot
+writes `stock why=aac-dead`. A `stream_verdict` row names the reason, the strike count and the evidence;
+the mode file keeps the canonical reason `aac-dead` while that row keeps the specific verdict_why. The
 time is the same monotonic clock as the row's leading number. The daemon never creates `stream-mode`
 (absent = stock).
 Gates: `make -C waa test-stream test-storage`, the packaging modules for INSTALL/TURN ON, the ARM

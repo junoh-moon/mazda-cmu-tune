@@ -890,6 +890,57 @@ static void pcm_arrival(void)
     printf("ok PCM at the AAC-only sink is a PCM session even when the rescue player never started\n");
 }
 
+/* B11 / Fable B3(1): on the car the daemon starts BEFORE aap_service, so /tmp/waa-aac does not exist
+ * when the repair token is claimed. The daemon must create and validate the private 0700 directory
+ * itself, then run the re-test, and must remove leftover *.new.<pid>.<n> write temps at startup. */
+static void private_dir(void)
+{
+    char aac[512], shim[512], inst[512], script[512], marker[256] = "";
+    const char *mode = getenv("WAA_STREAM_MODE");
+    snprintf(aac, sizeof aac, "%s", getenv("WAA_AAC_DIR"));
+    snprintf(shim, sizeof shim, "%s/state", getenv("WAA_DIR"));
+    snprintf(inst, sizeof inst, "%s", mode);
+    char *slash = strrchr(inst, '/');
+    if (slash) *slash = 0;
+    snprintf(script, sizeof script, "%s/aac-selftest.sh", getenv("WAA_PAYLOAD_DIR"));
+    put(script, "#!/bin/sh\necho 'pass ms=1530 bytes=581632'\nexit 0\n");
+    char line[256];
+    snprintf(line, sizeof line, "fail why=timeout ms=17000 build=%s\n", build_id());
+    put(getenv("WAA_SELFTEST"), line);
+    put(mode, "stock\nwhy=selftest-timeout\n");
+    put(shim, "gen=x seq=1 ready=1 xml=stock stream=stock xml_why=mode-stock\n");
+    /* leftover temps of an interrupted mode/strike write, plus one file that must survive */
+    char t[1024];
+    snprintf(t, sizeof t, "%s/stream-mode.new.123.1", inst); put(t, "x");
+    snprintf(t, sizeof t, "%s/aac-strike.new.123.2", inst); put(t, "x");
+    snprintf(t, sizeof t, "%s/keep.txt", inst); put(t, "keep");
+    DIR *d = opendir(aac);
+    struct dirent *e;
+    while (d && (e = readdir(d))) {
+        if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
+        snprintf(t, sizeof t, "%s/%s", aac, e->d_name);
+        unlink(t);
+    }
+    if (d) closedir(d);
+    CHECK(!rmdir(aac), "the fixture's private directory could not be removed");
+    stream_selftest_start();
+    stream_selftest_reap(1);
+    struct stat st;
+    CHECK(!lstat(aac, &st) && S_ISDIR(st.st_mode) && st.st_uid == geteuid() && !(st.st_mode & 077),
+          "the daemon did not create a private 0700 per-boot directory");
+    read_text(getenv("WAA_SELFTEST"), marker, sizeof marker);
+    CHECK(!strncmp(marker, "pass ms=1530 bytes=581632", 25) && !strcmp(mode_text(), "aac\n") &&
+          has_row("stream_selftest_repair mode=aac next=start"),
+          "the repair did not run with the directory absent: %s / %s", marker, mode_text());
+    snprintf(t, sizeof t, "%s/stream-mode.new.123.1", inst);
+    CHECK(access(t, F_OK), "leftover mode temp was not removed");
+    snprintf(t, sizeof t, "%s/aac-strike.new.123.2", inst);
+    CHECK(access(t, F_OK), "leftover strike temp was not removed");
+    snprintf(t, sizeof t, "%s/keep.txt", inst);
+    CHECK(!access(t, F_OK), "an unrelated file was removed");
+    printf("ok the daemon makes its private directory, re-tests with it absent, and cleans write temps\n");
+}
+
 /* B10: the end-only path (no 1 s poll) records the second strike and lowers the mode. The canonical
  * reason is aac-dead; the specific verdict_why stays in the verdict row, not in the mode file. */
 static void end_only_reason(void)
@@ -1544,6 +1595,8 @@ int main(int argc, char **argv)
         startup_n2();
     else if (argc > 1 && !strcmp(argv[1], "strikefail"))
         strike_write_retry();
+    else if (argc > 1 && !strcmp(argv[1], "privatedir"))
+        private_dir();
     else if (argc > 1 && !strcmp(argv[1], "selftest-race")) {
         /* A child that prints pass and exits a moment later: the old parent read the line, killed the
          * process group and called the resulting signal 9 a timeout. */

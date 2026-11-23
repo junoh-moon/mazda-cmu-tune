@@ -58,6 +58,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/prctl.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -1003,9 +1004,60 @@ void stream_selftest_reap(int block)
     selftest_child = 0;
 }
 
+/* B11: on the car the daemon starts before aap_service, so the preload has not made /tmp/waa-aac yet.
+ * Make and validate the same private directory (0700, this uid, no group/other bits, never a symlink)
+ * the preload expects in state.c before claiming the once-per-boot repair token. */
+static int aac_dir_ready(void)
+{
+    const char *dir = setting("WAA_AAC_DIR", "/tmp/waa-aac");
+    struct stat st;
+    if (mkdir(dir, 0700) && errno != EEXIST)
+        return 0;
+    return !lstat(dir, &st) && S_ISDIR(st.st_mode) && st.st_uid == geteuid() && !(st.st_mode & 077);
+}
+/* Fable B10: a cut between the temp write and the rename of a mode/strike file leaves
+ * <name>.new.<pid>.<n>. Those are ours, unlike any other file in the installer directory. */
+static void cleanup_write_temps(const char *dir)
+{
+    DIR *d = opendir(dir);
+    struct dirent *e;
+    if (!d)
+        return;
+    while ((e = readdir(d))) {
+        char *p = strstr(e->d_name, ".new.");
+        if (!p)
+            continue;
+        const char *q = p + 5;
+        if (!isdigit((unsigned char)*q))
+            continue;
+        while (isdigit((unsigned char)*q)) q++;
+        if (*q++ != '.' || !isdigit((unsigned char)*q))
+            continue;
+        while (isdigit((unsigned char)*q)) q++;
+        if (*q)
+            continue;
+        char path[512];
+        if (snprintf(path, sizeof path, "%s/%s", dir, e->d_name) < (int)sizeof path)
+            unlink(path);
+    }
+    closedir(d);
+}
+static void cleanup_own_temps(const char *path)
+{
+    char dir[512];
+    if (snprintf(dir, sizeof dir, "%s", path) >= (int)sizeof dir)
+        return;
+    char *slash = strrchr(dir, '/');
+    if (slash)
+        *slash = 0;
+    cleanup_write_temps(dir);
+}
 void stream_selftest_start(void)
 {
     char path[256], buf[512], line[256] = "(absent)", want[16] = "-", mode[512] = "";
+    int dir_ok = aac_dir_ready();
+    cleanup_own_temps(mode_path());
+    cleanup_own_temps(strike_path());
     snprintf(path, sizeof path, "%s", selftest_path());
     if (read_text(path, buf, sizeof buf) > 0) {
         size_t k = strcspn(buf, "\n");
@@ -1026,6 +1078,10 @@ void stream_selftest_start(void)
     /* B10: a power cut between the durable second strike and the mode replacement is finished here,
      * before any session, with one row and no self-test re-run. */
     finish_lowering();
+    if (!dir_ok) {
+        note("stream_selftest private_dir=failed");
+        return;
+    }
     int aac = mode_aac();
     if (!aac) {
         /* SPEC2 Additions: one repair re-run per boot when INSTALL settled on stock because the test

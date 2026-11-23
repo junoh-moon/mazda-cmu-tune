@@ -2588,6 +2588,36 @@ static void setup_revoke(void)
     printf("ok G1: a no-media-setup lowering is revoked by media arrival in the same boot\n");
 }
 
+/* H1 (adv17c opus R1/S8, codex C7): only media arriving under an AAC-only advert revokes a no-media-setup
+ * lowering; PCM played under the stock advert of a later session proves nothing about AAC media. */
+static void revoke_advert(void)
+{
+    setenv("WAA_SETUP_HOLD_MS", "0", 1);
+    stream_set_boot("boot-1");
+    setup_session("");
+    oem_append(SETUP_LINE("00:01:08.233", "GUIDANCE"));
+    tick();
+    stream_minute_row("wireless");
+    CHECK(lowered(), "not lowered: %s", mode_text());
+    stream_session_end(1, 1, "wireless");
+    /* the next session of the boot is a stock start: the receiver advertises PCM and the phone plays it */
+    put(aac_state(), "aacfix=1 gen=4242 sess=2 advert=stock path=none pcm_bytes=0 verdict=-\n");
+    stream_offer_start();
+    put(aac_state(), "aacfix=1 gen=4242 sess=2 advert=stock path=pcm pcm_bytes=81920 rescued=10 pcm_starts=1 verdict=-\n");
+    tick();
+    stream_session_end(1, 1, "wireless");
+    CHECK(lowered() && !has_row("stream_setup_revoked"), "PCM under a stock advert revoked the lowering: %s", mode_text());
+    /* control: the same boot, an AAC-only advert, AAC arrives: revoked */
+    put(aac_state(), "aacfix=1 gen=4242 sess=3 advert=aac path=none verdict=-\n");
+    stream_offer_start();
+    put(aac_state(), "aacfix=1 gen=4242 sess=3 advert=aac path=own own_rx=3 own_units=3 verdict=-\n");
+    tick();
+    CHECK(!strcmp(mode_text(), "aac\n") && has_row_count("stream_setup_revoked session=wireless", 1),
+          "AAC under the aac advert did not revoke: %s", mode_text());
+    unsetenv("WAA_SETUP_HOLD_MS");
+    printf("ok H1: only media under an AAC-only advert revokes a no-media-setup lowering\n");
+}
+
 /* H4 (adv17c codex C5, opus N1): a no-media-setup mode rename whose directory fsync fails is the lowering:
  * its stream_lowered row, g_lowered and the revocation all follow, and a later AAC arrival revokes it. */
 static void dir_sync_setup(void)
@@ -3053,6 +3083,8 @@ int main(int argc, char **argv)
         clear_end_then_verdict();
     else if (argc > 1 && !strcmp(argv[1], "dirsync"))
         dir_sync_fail();
+    else if (argc > 1 && !strcmp(argv[1], "revokeadvert"))
+        revoke_advert();
     else if (argc > 1 && !strcmp(argv[1], "dirsyncsetup"))
         dir_sync_setup();
     else if (argc > 1 && !strcmp(argv[1], "endpcm"))

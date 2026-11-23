@@ -438,7 +438,8 @@ Other events:
   start and sticky until INSTALL like `phone-pcm`; "no music played" cannot produce it. A failed mode write
   keeps the confirmed lowering pending and is retried at the following samples until it succeeds.
   Revocation: a phone may set media up lazily. When a wireless session of the SAME boot later shows media
-  arriving (own_rx, PCM bytes, a media player Start, read by the 1 s poll, which stays armed for this),
+  arriving (own_rx, PCM bytes, a media player Start, read by the 1 s poll, which stays armed for this)
+  while its state says `advert=aac` (PCM under a stock advert proves nothing about AAC media),
   the mode goes back to `aac` with one synced key row `stream_setup_revoked session=wireless`. The memory
   of "lowered by no-media-setup in this boot" is the daemon's only: after a daemon restart within the boot,
   or on a later boot, the lowering stays until INSTALL. Media set

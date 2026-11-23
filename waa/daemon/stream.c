@@ -1216,13 +1216,16 @@ static void setup_lower(const char *session)
 }
 /* G1(g) (Fable): a phone may set media up lazily. A no-media-setup lowering written in THIS boot is
  * undone when a wireless session of this boot then shows media arriving at the preload (own_rx, PCM
- * bytes, a Start of a media player) in the state the 1 s poll reads anyway. Kept in memory only: a
+ * bytes, a Start of a media player) under the AAC-only advert (H1) in the state the 1 s poll reads anyway. Kept in memory only: a
  * daemon restarted within the boot leaves the lowering in place. */
 static void setup_revoke(const char *buf, const char *session)
 {
     long long rx = 0, pcm = 0, starts = 0, pstarts = 0;
-    char mode[64];
-    if (!g_setup_revocable || strcmp(session, "wireless"))
+    char mode[64], advert[8];
+    /* H1: only media under an AAC-only advert says the phone sets AAC media up; PCM played under the stock
+     * advert of a later session proves nothing about it (silent sessions would alternate) */
+    if (!g_setup_revocable || strcmp(session, "wireless") || word(buf, "advert", advert, sizeof advert) ||
+        strcmp(advert, "aac"))
         return;
     field(buf, "own_rx", &rx);
     field(buf, "pcm_bytes", &pcm);

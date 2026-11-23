@@ -101,6 +101,28 @@ static void s1(struct stream_in *in)
     strcpy(in->advert, "aac"); strcpy(in->path, "own"); in->own_units = 3; in->own_pcm = 0;
     in->starts = 1; in->wrapped = 3; in->start_ms = 1000; in->unit_ms = 1000; in->playing = 0;
 }
+/* Fable F11: the idle stock AAC player is never fed on the own path. On the car it publishes old
+ * EOS/parser errors (1 at first, 9 after eight pauses in a long session) and unplayed=1 with
+ * playing=0. These are not decoder faults: no old counter rule may lower the mode or vote for any
+ * path-bearing state; only verdict (through strikes) and phone-pcm may. */
+static void f11_idle_aac(struct stream_in *in)
+{
+    strcpy(in->advert, "aac"); strcpy(in->path, "own");
+    in->own_units = 3; in->own_pcm = 0; in->own_first_ms = -1;
+    in->starts = 1; in->wrapped = 3; in->start_ms = 1000; in->unit_ms = 94000; in->now_ms = 100000;
+    in->playing = 0; in->unplayed = 1; in->errors = 1;
+}
+static void f11_idle_pauses(struct stream_in *in) { f11_idle_aac(in); in->errors = 9; }
+static void f11_idle_pcm(struct stream_in *in)
+{
+    strcpy(in->advert, "aac"); strcpy(in->path, "pcm"); in->pcm_bytes = 2457600; in->rescued = 0;
+    in->starts = 1; in->playing = 0; in->unplayed = 1; in->errors = 9;
+}
+static void f11_idle_none(struct stream_in *in)
+{
+    strcpy(in->advert, "aac"); strcpy(in->path, "none"); in->own_units = 3; in->own_pcm = 0;
+    in->starts = 1; in->playing = 0; in->unplayed = 1; in->errors = 9;
+}
 static void r0(struct stream_in *in) { in->starts = 1; in->wrapped = 500; in->start_ms = 1000; in->playing_ms = 1500; in->playing = 1; }
 static void r1(struct stream_in *in) { in->pcm_media_players = 1; }
 static void r2(struct stream_in *in) { (void)in; }
@@ -219,6 +241,11 @@ static void table(void)
         /* SPEC2 principle 6: a path-bearing state is judged only by the preload, never by the old counters */
         {"Codex A01: 3 own units, zero PCM, six seconds, path=own", a01, "aac", "-", "aac", 0},
         {"Fable S1: own path, no PCM yet, a Start and no PLAYING", s1, "aac", "-", "aac", 0},
+        /* Fable F11: the stock player's idle errors, unplayed and no PLAYING are not decoder faults */
+        {"F11: idle stock player errors=1, unplayed=1 on the own path", f11_idle_aac, "aac", "-", "aac", 0},
+        {"F11: errors=9 after eight pauses on the own path", f11_idle_pauses, "aac", "-", "aac", 0},
+        {"F11: the same idle counters on a path=pcm session", f11_idle_pcm, "aac", "-", "pcm", 0},
+        {"F11: the same idle counters on a path=none session", f11_idle_none, "aac", "-", "aac", 0},
     };
     for (unsigned i = 0; i < sizeof rows / sizeof *rows; i++) {
         struct stream_in in = base();

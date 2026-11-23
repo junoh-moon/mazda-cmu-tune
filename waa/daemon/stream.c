@@ -561,11 +561,11 @@ static void finish_lowering(void)
 /* Record one strike for a verdict of the live producer. Called by the 1 s poll and by the end path with
  * the same freshness rule; the flag makes the two calls idempotent for this boot. */
 static int record_verdict(const char *why, long long at, const char *session, const char *gen, long long sess,
-                          long long win_units, long long win_out)
+                          long long win_units, long long win_out, int already_fresh)
 {
     /* D7: the per-boot flag is checked FIRST: fresh_verdict() walks /proc for the live producer, and after a
      * strike is recorded no further verdict can count this boot, so the 1 s poll must not pay that cost. */
-    if (g_flag_at_start || !access(flag_path(), F_OK) || !fresh_verdict(gen, sess))
+    if (g_flag_at_start || !access(flag_path(), F_OK) || (!already_fresh && !fresh_verdict(gen, sess)))
         return 0;
     int n, pcm;
     char boot[48], first_why[24];
@@ -691,6 +691,7 @@ void stream_verdict_check(const char *session)
         finish_lowering();
         return;
     }
+    static char stale_key[64]; /* one row per (gen,sess), not one per second */
     char path[256], buf[2048], why[24] = "-", gen[16] = "-", verdict_why[24] = "-";
     long long ms = 0, sess = 0, units = 0, out = 0;
     snprintf(path, sizeof path, "%s/state", setting("WAA_AAC_DIR", "/tmp/waa-aac"));
@@ -706,7 +707,16 @@ void stream_verdict_check(const char *session)
     field(buf, "win_out", &out);
     word(buf, "gen", gen, sizeof gen);
     word(buf, "verdict_why", verdict_why, sizeof verdict_why);
-    record_verdict(strcmp(verdict_why, "-") ? verdict_why : why, ms, session, gen, sess, units, out);
+    char key[64];
+    snprintf(key, sizeof key, "%s/%lld", gen, sess);
+    if (!strcmp(key, stale_key))
+        return; /* the same stale verdict was already announced for this session */
+    if (!fresh_verdict(gen, sess)) {
+        snprintf(stale_key, sizeof stale_key, "%s", key);
+        note("stream_verdict_stale gen=%s sess=%lld verdict=%s session=%s", gen, sess, why, session);
+        return;
+    }
+    record_verdict(strcmp(verdict_why, "-") ? verdict_why : why, ms, session, gen, sess, units, out, 1);
 }
 
 /* The full path evidence in two key rows (one row would pass the writer's 384-byte cut): the same keys at
@@ -751,7 +761,7 @@ void stream_session_check(const char *session)
     if (g_lowered || g_check_failed || !gather(&in, v, 1, 1, session)) return;
     if (strcmp(in.verdict, "-") && in.verdict_fresh)
         record_verdict(strcmp(in.verdict_why, "-") ? in.verdict_why : in.verdict, in.verdict_ms, session,
-                       in.gen, in.sess, in.win_units, in.win_out);
+                       in.gen, in.sess, in.win_units, in.win_out, 1);
     if (g_lowered) return;
     {
         int n, pcm;
@@ -778,7 +788,7 @@ void stream_session_end(int accepted, int connected, const char *session)
     /* the end path uses exactly the poll's freshness rule: an old verdict cannot undo a fresh INSTALL */
     if (strcmp(in.verdict, "-") && in.verdict_fresh) {
         int n = record_verdict(strcmp(in.verdict_why, "-") ? in.verdict_why : in.verdict, in.verdict_ms, session,
-                               in.gen, in.sess, in.win_units, in.win_out);
+                               in.gen, in.sess, in.win_units, in.win_out, 1);
         in.strike_n = n;
     }
     /* the adapter keeps the longest gap per player: it is this session's only if it ended after the last row's */
@@ -978,8 +988,9 @@ static void selftest_child_run(void)
     char marker[320];
     snprintf(marker, sizeof marker, "%s build=%s\n", line, build_id());
     if (!atomic_marker(selftest_path(), marker))
-        note("stream_selftest_result %s why=%s%s", pass ? "pass" : "fail", pass ? "-" : why,
-             pass && g_selftest_repair ? " next=aac" : "");
+        /* the new marker's measured ms/bytes belong in the same-boot result row too (Codex B09) */
+        note("stream_selftest_result %s why=%s ms=%s bytes=%s%s", pass ? "pass" : "fail", pass ? "-" : why,
+             *ms ? ms : "0", pass ? bytes : "0", pass && g_selftest_repair ? " next=aac" : "");
     if (!pass) {
         char reason[48];
         snprintf(reason, sizeof reason, "selftest-%s", why);
@@ -1093,7 +1104,27 @@ void stream_selftest_start(void)
         strike_read(&strike_n, sboot, &strike_pcm, swhy);
         snprintf(s_boot, sizeof s_boot, "%s", strcmp(sboot, g_boot) ? "other" : "same");
     }
-    note("stream_selftest %s strike=%d pcm=%d strike_boot=%s why=%s", line, strike_n, strike_pcm, s_boot, swhy);
+    /* Fable B5: one startup row also says which mode (and why) this start saved, so a later stock-only
+     * drive can still explain a lowering whose deciding row has rotated away. */
+    char smode[8] = "-", smode_why[24] = "-", mbuf[128];
+    if (read_text(mode_path(), mbuf, sizeof mbuf) > 0) {
+        size_t k = strcspn(mbuf, "\n");
+        if (k && k < sizeof smode) {
+            memcpy(smode, mbuf, k);
+            smode[k] = 0;
+        }
+        const char *w = strstr(mbuf, "\nwhy=");
+        if (w) {
+            w += 5;
+            k = strcspn(w, " \n");
+            if (k && k < sizeof smode_why) {
+                memcpy(smode_why, w, k);
+                smode_why[k] = 0;
+            }
+        }
+    }
+    note("stream_selftest %s mode=%s why=%s strike=%d pcm=%d strike_boot=%s strike_why=%s", line, smode,
+         smode_why, strike_n, strike_pcm, s_boot, swhy);
     /* B10: a power cut between the durable second strike and the mode replacement is finished here,
      * before any session, with one row and no self-test re-run. */
     finish_lowering();

@@ -1575,26 +1575,63 @@ static void gen_change(void)
 static void startup_row(void)
 {
     const char *mode = getenv("WAA_STREAM_MODE");
+    char pass[256];
+    snprintf(pass, sizeof pass, "pass ms=1 bytes=1 build=%s\n", build_id());
     unlink(strike_path()); unlink(flag_path());
     put(mode, "aac\n");
+    put(getenv("WAA_SELFTEST"), pass); /* a current-build marker: no child re-run in this row test */
     put_strike("n=1 boot=boot-0 pcm=2 why=own-stall\n");
     stream_set_boot("boot-1");
     stream_selftest_start();
     stream_selftest_reap(1);
-    CHECK(has_row(" strike=1 pcm=2 strike_boot=other why=own-stall"),
-          "the startup row did not show the strike carried from another boot");
+    CHECK(has_row(" mode=aac why=- strike=1 pcm=2 strike_boot=other strike_why=own-stall"),
+          "the startup row did not show the saved mode and the strike carried from another boot");
     /* a file written before why= existed stays valid, and an absent file is a clean zero */
     put_strike("n=1 boot=boot-1 pcm=0\n");
+    put(mode, "aac\n"); put(getenv("WAA_SELFTEST"), pass);
     stream_selftest_start();
     stream_selftest_reap(1);
-    CHECK(has_row(" strike=1 pcm=0 strike_boot=same why=-"),
+    CHECK(has_row(" mode=aac why=- strike=1 pcm=0 strike_boot=same strike_why=-"),
           "an old strike file without why= was rejected");
     unlink(strike_path());
+    put(mode, "aac\n"); put(getenv("WAA_SELFTEST"), pass);
     stream_selftest_start();
     stream_selftest_reap(1);
-    CHECK(has_row(" strike=0 pcm=0 strike_boot=none why=-"),
+    CHECK(has_row(" mode=aac why=- strike=0 pcm=0 strike_boot=none strike_why=-"),
           "an absent strike file was not shown as zero");
-    printf("ok the startup row carries the strike record (n, pcm, boot, reason)\n");
+    put(mode, "stock\nwhy=selftest-error\n");
+    stream_selftest_start();
+    stream_selftest_reap(1);
+    CHECK(has_row(" mode=stock why=selftest-error strike=0 pcm=0 strike_boot=none strike_why=-"),
+          "the saved mode reason was not on the startup row");
+    printf("ok the startup row carries the saved mode and reason and the strike record\n");
+}
+
+/* Fable B5: a verdict ignored as stale used to be silent: one row per session says why nothing was
+ * recorded, then the same verdict of the live generation is recorded normally. */
+static void stale_row(void)
+{
+    char aac[512], shim[512];
+    const char *mode = getenv("WAA_STREAM_MODE");
+    snprintf(aac, sizeof aac, "%s/state", getenv("WAA_AAC_DIR"));
+    snprintf(shim, sizeof shim, "%s/state", getenv("WAA_DIR"));
+    put(shim, "gen=x seq=1 ready=1 xml=derived stream=aac xml_why=ok\n");
+    unlink(strike_path()); unlink(flag_path());
+    stream_set_boot("boot-1");
+    put(mode, "aac\n");
+    put(aac, "aacfix=1 gen=999 sess=7 advert=aac path=none verdict=-\n");
+    stream_offer_start();
+    put(aac, "aacfix=1 gen=999 sess=7 advert=pcm path=none verdict=aac-dead verdict_why=own-noout "
+             "win_units=235 win_out=0 verdict_ms=55555 switch=0\n");
+    stream_verdict_check("wireless");
+    stream_verdict_check("wireless");
+    CHECK(has_row_count("stream_verdict_stale gen=999 sess=7", 1) && !has_row("stream_verdict why=own-noout"),
+          "a stale verdict was silent or repeated: %s", strike_text());
+    put(aac, VERDICT_LINE "\n");
+    stream_verdict_check("wireless");
+    CHECK(strstr(strike_text(), "n=1") && has_row("stream_verdict why=own-noout first_why=- strike=1"),
+          "the live verdict after the stale one was lost: %s", strike_text());
+    printf("ok a stale verdict gets one row per session, then the live verdict is recorded\n");
 }
 
 int main(int argc, char **argv)
@@ -1637,6 +1674,8 @@ int main(int argc, char **argv)
         private_dir();
     else if (argc > 1 && !strcmp(argv[1], "passrepair"))
         pass_marker_repair();
+    else if (argc > 1 && !strcmp(argv[1], "stalerow"))
+        stale_row();
     else if (argc > 1 && !strcmp(argv[1], "selftest-race")) {
         /* A child that prints pass and exits a moment later: the old parent read the line, killed the
          * process group and called the resulting signal 9 a timeout. */
@@ -1653,6 +1692,10 @@ int main(int argc, char **argv)
         printf("marker=%s", marker);
         if (strncmp(marker, "pass ms=10 bytes=100", 20)) {
             printf("FAIL selftest-race: a passing child was killed: %s\n", marker);
+            fails++;
+        }
+        if (!has_row("stream_selftest_result pass why=- ms=10 bytes=100")) {
+            printf("FAIL selftest-race: the result row omitted the new marker's ms/bytes\n");
             fails++;
         }
     }

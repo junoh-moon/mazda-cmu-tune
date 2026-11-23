@@ -162,14 +162,15 @@ int main(int argc, char **argv)
     const char *mode = argv[2];
     /* derived: the installer's derived file at its car path, which the AAC adapter in aap_service recognises */
     const char *xml = !strcmp(mode, "stock") ? "/etc/aap_system_attributes.xml"
-                    : !strcmp(mode, "derived") ? "/data_persist/mx5-aa-dr/waa/aap-ucp.aac.xml" : "/tmp/fixture.xml";
+                    : !strncmp(mode, "derived", 7) ? "/data_persist/mx5-aa-dr/waa/aap-ucp.aac.xml" : "/tmp/fixture.xml";
     if (sem_init(&connected, 0, 0) || sem_init(&disconnected, 0, 0) || sem_init(&stopped, 0, 0))
         return 1;
     wifi.port = strtoul(argv[1], NULL, 10);
     if (!wifi.port || wifi.port > 65535)
         return 1;
-    alarm(30);
-    g_grant = !strcmp(mode, "derived");
+    int two = !strcmp(mode, "derived2"); /* media.py: two sessions in one receiver (the phone drops, jciAAPA restarts) */
+    alarm(two ? 300 : 30);
+    g_grant = !strncmp(mode, "derived", 7);
     int rc = aap_create_session(xml, &wifi, &callbacks, &session);
     printf("create %#x\n", rc);
     if (rc || !session)
@@ -203,7 +204,7 @@ int main(int argc, char **argv)
     if (rc)
         return 1;
     wait_event(&stopped);
-    if (!strcmp(mode, "reconnect")) {
+    if (!strcmp(mode, "reconnect") || two) {
         wait_event(&connected);
         rc = aap_start_session(&session, &start);
         printf("restart transport 2 result %#x\n", rc);

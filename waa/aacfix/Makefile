@@ -8,8 +8,14 @@ READELF := $(CROSS_COMPILE)readelf
 ARM_FLAGS = -march=armv7-a -mtune=cortex-a9 -mfpu=neon -mfloat-abi=softfp -marm
 CFLAGS = -std=gnu99 -Os -Wall -Wextra -Werror -fPIC -fvisibility=hidden -fno-omit-frame-pointer $(ARM_FLAGS)
 OUT ?= $(CURDIR)/build
-EXPORTS = fopen gst_bus_add_watch gst_element_factory_make gst_media_audio_player_play gst_media_audio_player_push_buffer \
-	gst_media_video_player_appsrc_push_buffer gst_media_video_player_deinit gst_media_video_player_play
+# the gates' fault builds only: the own decode path's element chain (aacfix.c WAA_OWN_CHAIN)
+OWN_CHAIN ?=
+ifneq ($(OWN_CHAIN),)
+CFLAGS += -DWAA_OWN_CHAIN='"$(OWN_CHAIN)"'
+endif
+EXPORTS = fopen gst_bus_add_watch gst_element_factory_make gst_media_audio_player_deinit gst_media_audio_player_play \
+	gst_media_audio_player_push_buffer gst_media_audio_player_stop gst_media_video_player_appsrc_push_buffer \
+	gst_media_video_player_deinit gst_media_video_player_play snd_pcm_writei
 
 all: $(OUT)/libwaa-aacfix.so
 

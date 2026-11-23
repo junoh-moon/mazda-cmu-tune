@@ -281,7 +281,7 @@ static void offer_guard(void)
     size_t n = f ? fread(buf, 1, sizeof buf - 1, f) : 0;
     if (f) fclose(f);
     buf[n] = 0;
-    CHECK(strstr(buf, " offer=stock first=-") != 0, "the state does not say offer=stock: %s", buf);
+    CHECK(strstr(buf, " offer=stock first=-") != 0 && strstr(buf, " offer_why=slot-unarmed") != 0, "the state does not say offer=stock offer_why=slot-unarmed: %s", buf);
     f = fopen(live_xml, "r");
     CHECK(f && fgets(line, sizeof line, f) && !strcmp(line, "LIVE\n"), "the live file itself");
     fclose(f);

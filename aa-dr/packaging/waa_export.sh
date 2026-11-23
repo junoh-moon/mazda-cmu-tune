@@ -1,8 +1,11 @@
 # Sourced after common.sh. Keep the private sibling out of recursive tar.
-# H13: the durable decision state is exported with the logs. None of these
-# files holds a credential (all are fixed words, counts or hashes); each is
-# screened by waa_public_file() like every other member.
-waa_members='daemon.log daemon.log.1 state state.bad bt-fail disable-next-start volatile.snap volatile.snap.1 volatile.first volatile.first.1 daemon.died launch.log launch.log.1 stream-mode video-window aac-selftest aac-strike payload.sha256'
+waa_members='daemon.log daemon.log.1 state state.bad bt-fail disable-next-start volatile.snap volatile.snap.1 volatile.first volatile.first.1 daemon.died launch.log launch.log.1'
+# H13: the durable decision state is exported with the logs. It lives in the
+# installer directory $BASE/waa (stream.c, vwin.c, common.sh), not in the
+# daemon's log directory, and is not part of the pruning receipt. None of
+# these files holds a credential (all are fixed words, counts or hashes); each
+# is screened by waa_public_file() like every other member.
+waa_durable='stream-mode video-window aac-selftest aac-strike payload.sha256'
 # Before the stop (adv2 E6): was the daemon running, and if not, its last
 # own row and any guard record of its death in this boot. Our rows carry no
 # credential; the daemon's row is still screened against the SSID and key.
@@ -138,6 +141,13 @@ waa_stage() {
         size=$(stat -c %s "$file") || return 1
         capture_bytes=$((capture_bytes + size))
     done
+    for member in $waa_durable; do
+        file=$BASE/waa/$member
+        [ ! -e "$file" ] && [ ! -L "$file" ] && continue
+        [ ! -L "$BASE" ] && [ ! -L "$BASE/waa" ] && [ -f "$file" ] && [ ! -L "$file" ] || return 1
+        size=$(stat -c %s "$file") || return 1
+        capture_bytes=$((capture_bytes + size))
+    done
     # The stock log segments the daemon kept on flash (at most 32 MiB): every
     # one whole, raw like the ring (never screened or parsed; owner
     # 2026-11-20). Final names only: a copy in progress has a dot name.
@@ -158,6 +168,12 @@ waa_stage() {
         file=$source_state/$member
         [ -e "$file" ] || [ -L "$file" ] || continue
         [ -f "$file" ] && [ ! -L "$file" ] && waa_public_file "$file" && cp "$file" "$wireless/$member" || return 1
+    done
+    for member in $waa_durable; do
+        file=$BASE/waa/$member
+        [ -e "$file" ] || [ -L "$file" ] || continue
+        [ ! -L "$BASE" ] && [ ! -L "$BASE/waa" ] && [ -f "$file" ] && [ ! -L "$file" ] &&
+            waa_public_file "$file" && cp "$file" "$wireless/$member" || return 1
     done
     oem_bytes=0
     for file in "$keep"/[0-9]*.tar.gz; do

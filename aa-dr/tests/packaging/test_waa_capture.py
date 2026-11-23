@@ -37,6 +37,11 @@ class WirelessEvidence(unittest.TestCase):
         # H13: the five state files that decide what a session actually did
         # must be exported at SAVE LOGS. None holds a credential (checked by
         # waa_public_file below); their formats are fixed by the daemon.
+        # They live in the installer directory $BASE/waa, where the daemon
+        # (stream.c, vwin.c) and the installer (common.sh) write them, not in
+        # the daemon's log directory.
+        installed = f.base / 'waa'
+        installed.mkdir()
         state_rows = {
             'stream-mode': 'aac\nwhy=-\n',
             'video-window': '8\n',
@@ -45,9 +50,9 @@ class WirelessEvidence(unittest.TestCase):
             'payload.sha256': 'a' * 32 + '  waa-daemon\n',
         }
         for name, text in state_rows.items():
-            (private / name).write_text(text)
-        for directory in (f.base / 'backups' / 'old', f.base / 'waa'):
-            directory.mkdir()
+            (installed / name).write_text(text)
+        (f.base / 'backups' / 'old').mkdir()
+        for directory in (f.base / 'backups' / 'old', installed):
             (directory / 'credentials').write_bytes(secret)
         (f.base / 'backups/old/autostart.before').write_bytes(secret)
         shim = f.root / 'tmp/waa'

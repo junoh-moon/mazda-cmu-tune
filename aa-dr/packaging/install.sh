@@ -180,13 +180,12 @@ if [ "$waa_ab" = 0 ]; then
 fi
 prepare_collector_storage
 [ ! -e "$BASE/pending" ] || fail 'Incomplete transaction (an earlier install was interrupted): choose 4, then 1 again'
-# The old stream selection (adv14 D02, adv14b2 I2): reset and checked before the point of no
-# return, the disarm below (until there the previous installation is intact and armed, and a
-# stock selection is safe for it too), so no new payload, candidate or install record is
-# published over an AAC advert. Only audio that cannot be proved stock stops the INSTALL; a
-# video window that cannot be written is reported and leaves wireless prepared.
+# The on-car decoder self-test runs ONCE here: the wireless daemon was stopped above, and this is
+# before the point of no return (the disarm below). Its result decides this INSTALL's stream mode.
+# Then the selection this INSTALL decided is reset and verified before anything new is published.
 if [ "$WAA" = 1 ]; then
-    waa_stream_reset || fail 'Wireless AA: the old compressed-audio selection cannot be set back to stock (waa/stream-mode or a derived file cannot be replaced). Nothing else changed: the installed version stays as it was. Restart the CMU (menu 5), then menu 1 again.'
+    waa_selftest_run || fail 'Wireless AA: the decoder self-test could not run or its result could not be saved. Nothing else changed: the installed version stays as it was. Restart the CMU (menu 5), then menu 1 again.'
+    waa_stream_reset || fail 'Wireless AA: the compressed-audio selection decided by this INSTALL cannot be written and verified (waa/stream-mode or a derived file cannot be replaced). Nothing else changed: the installed version stays as it was. Restart the CMU (menu 5), then menu 1 again.'
     [ "$waa_vwin_ok" = yes ] ||
         echo "Wireless AA video window: not set to $WAA_VWIN_DEFAULT (waa/video-window cannot be replaced); this install runs the window the file already holds, or the stock one."
 fi
@@ -505,9 +504,9 @@ if [ "$WAA" = 1 ] && [ "$WAA_CHECK" = ok ]; then
     fi
 fi
 # The stream files follow guard/waa-on as this INSTALL leaves it; a WAA dropped to 0
-# removed them above. On: the selection reset and checked before publishing stays (adv14b2
-# I1: no second reset; the keeping preparation writes only what is absent, as after a fresh
-# install, and no derived file for stock). Off: none.
+# removed them above. On: the selection the self-test decided and that was verified before
+# publishing stays (adv14b2 I1: no second reset; the keeping preparation writes only what is
+# absent, and no derived file for stock). Off: none.
 if [ "$WAA" = 1 ]; then
     if [ -f "$BASE/guard/waa-on" ] && [ ! -L "$BASE/guard/waa-on" ]; then
         waa_stream_prepare 0 ||

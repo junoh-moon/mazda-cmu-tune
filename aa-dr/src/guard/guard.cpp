@@ -517,8 +517,8 @@ const char*const WAA_TOKEN="/data_persist/mx5-aa-dr/waa/libwaa-jciaapa.so";
 const char*const WAA_XML="/data_persist/mx5-aa-dr/waa/BdsConfiguration.xml";
 const char*const WAA_DIR="/data_persist/mx5-aa-dr/waa/";
 const char*const WAA_CANDIDATE="/data_persist/mx5-aa-dr/guard/normal.waa.trial";
-const char*const waa_payload[]={"libwaa-jciaapa.so","waa-daemon","ap/ap.sh","ap/lib.sh","libwaa-aacfix.so"};
-const size_t waa_payload_cap[]={2*1024*1024,2*1024*1024,256*1024,256*1024,256*1024};
+const char*const waa_payload[]={"libwaa-jciaapa.so","waa-daemon","ap/ap.sh","ap/lib.sh","libwaa-aacfix.so","aac-selftest.sh","aac-selftest.aac"};
+const size_t waa_payload_cap[]={2*1024*1024,2*1024*1024,256*1024,256*1024,256*1024,16*1024,1024*1024};
 const unsigned waa_payload_n=sizeof waa_payload/sizeof*waa_payload;
 const char*const WAA_AAC_TOKEN="/data_persist/mx5-aa-dr/waa/libwaa-aacfix.so";
 // guard/waa-on: the boot in which wireless was turned on (it applies from the next one).
@@ -569,7 +569,7 @@ bool waa_transform(const std::string&c,std::string&out){
  out.replace(out.find(args),args.size()," args=\"-interface dbus -configFilePath "+std::string(WAA_XML)+"\"");
  return waa_transform_aac(out);
 }
-// Exactly five "<sha256>  <name>\n" lines in the fixed order, each file
+// Exactly seven "<sha256>  <name>\n" lines in the fixed order, each file
 // within its byte cap and matching; the daemon and the AP helper executable
 // by their owner. Bounded reads, no helper processes.
 bool waa_payload_ok(const std::string&m){

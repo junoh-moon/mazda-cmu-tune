@@ -1,7 +1,7 @@
 /* Test only (host): own_sched.c's rule for the own decode thread (waa/aacfix/aacfix.c own_probe, at its first buffer):
  * whatever policy and CPUs it carries (the stock audio code's SCHED_RR 16 on CPU 0, the media work thread's SCHED_FIFO
- * 15), it takes SCHED_OTHER priority 0 and every online CPU, and reports what it observes afterwards; a refused call
- * is reported. The pthread and sched calls are this program's own (interposed: an unprivileged test can neither hold
+ * 15), it takes SCHED_OTHER priority 0 and every online CPU, and reports what it carried before and observes
+ * afterwards ("<before>><after>"); a refused call is reported (">fail"); the value is at most 22 characters. The pthread and sched calls are this program's own (interposed: an unprivileged test can neither hold
  * a real-time policy nor see the car's two CPUs). Run by gate.py (case SC):
  *   host_sched
  * Prints "ok ..." per check and "SCHED PASS". */
@@ -57,19 +57,22 @@ static int fails;
 int main(void)
 {
     struct { int pol, prio; unsigned mask; int rp, ra; const char *want; unsigned want_aff; int calls; } cases[] = {
-        {SCHED_OTHER, 0, 0x1, 0, 0, "other/0", 0x3, 0},          /* a normal thread pinned to CPU 0 */
-        {SCHED_RR, 16, 0x1, 0, 0, "other/0", 0x3, 1},            /* the stock audio code's policy, CPU 0 */
-        {SCHED_FIFO, 15, 0x1, 0, 0, "other/0", 0x3, 1},          /* the media work thread's */
-        {SCHED_RR, 16, 0x1, 1, 0, "rr/16>fail", 0x3, 1},         /* the policy call refused */
-        {SCHED_OTHER, 0, 0x1, 0, 1, "other/0>fail", 0x1, 0},     /* the affinity call refused */
+        {SCHED_OTHER, 0, 0x1, 0, 0, "other/0>other/0", 0x3, 0},          /* a normal thread pinned to CPU 0 */
+        {SCHED_RR, 16, 0x1, 0, 0, "rr/16>other/0", 0x3, 1},              /* the stock audio code's policy, CPU 0 */
+        {SCHED_FIFO, 15, 0x1, 0, 0, "fifo/15>other/0", 0x3, 1},          /* the media work thread's */
+        {SCHED_RR, 16, 0x1, 1, 0, "rr/16>rr/16>fail", 0x3, 1},           /* the policy call refused */
+        {SCHED_OTHER, 0, 0x1, 0, 1, "other/0>other/0>fail", 0x1, 0},     /* the affinity call refused */
+        /* the widest value (the daemon rejects 24 characters or more; gate.py STATE_STR own_sched = 22): the longest
+         * policy name, a priority shown at most as 99, and a refused call */
+        {SCHED_OTHER, 12345, 0x1, 1, 0, "other/99>other/99>fail", 0x3, 1},
     };
     for (unsigned k = 0; k < sizeof cases / sizeof *cases; k++) {
-        char out[16];
+        char out[24];
         unsigned aff = 0;
         pol_now = cases[k].pol, prio_now = cases[k].prio, mask_now = cases[k].mask;
         refuse_pol = cases[k].rp, refuse_aff = cases[k].ra, set_calls = 0;
         int r = waa_own_sched(out, sizeof out, &aff);
-        REPORT(!strcmp(out, cases[k].want) && aff == cases[k].want_aff && set_calls == cases[k].calls &&
+        REPORT(!strcmp(out, cases[k].want) && strlen(out) <= 22 && aff == cases[k].want_aff && set_calls == cases[k].calls &&
                r == (cases[k].rp || cases[k].ra) && pol_now != SCHED_FIFO && (pol_now != SCHED_RR || cases[k].rp),
                "from policy %d/%d on 0x%x: \"%s\" on 0x%x, %d policy call(s), returned %d", cases[k].pol,
                cases[k].prio, cases[k].mask, out, aff, set_calls, r);

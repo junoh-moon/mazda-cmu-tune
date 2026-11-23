@@ -1432,8 +1432,23 @@ void stream_session_end(int accepted, int connected, const char *session)
             if (in.pcm_run)
                 pcm = in.pcm_run > 2 ? 2 : in.pcm_run;
         }
+        int vote = -1;
         if (!broke && in.wireless && (pcm || n))
-            strike_write_backed(n, boot, pcm, why);
+            vote = strike_write_backed(n, boot, pcm, why);
+        if (!verdict_lowered && !strcmp(out.why, "phone-pcm")) {
+            /* G6: as at the minute, the vote is committed first and finish_lowering (the one phone-pcm
+             * mode writer) lowers from the durable pcm=2; a denied vote lowers nothing */
+            if (!vote)
+                finish_lowering();
+            if (g_lowered) {
+                verdict_lowered = 1;
+                g_lowered = 0;
+            } else {
+                out.why = "-";
+                snprintf(out.next, sizeof out.next, "%s", in.file_mode);
+                out.misses = in.misses;
+            }
+        }
     }
     int changed = !verdict_lowered && have && (strcmp(out.next, in.file_mode) || out.misses != in.misses);
     int wrote = changed && !mode_write_backed(out.next, out.misses, out.why);

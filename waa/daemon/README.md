@@ -295,7 +295,9 @@ it builds the rescue player, so a session whose rescue player could not start (a
 stays 0) still votes. The summary row calls such a session `media=pcm`. The count lives in the same
 strike file's `pcm=` field. One session is not evidence of the phone's choice; wired sessions never
 count. The second one writes `stock why=phone-pcm`, at that session's first minute sample (the
-run is capped at 2 there as at the end; a drive normally ends in a power cut, so no end runs), and a
+run is capped at 2 there as at the end; a drive normally ends in a power cut, so no end runs). At the
+minute and at the end alike the vote is written first and the mode only from the durable `pcm=2`
+(one writer: a denied vote leaves `pcm=1` and `aac`), and a
 durable `pcm=2` that a cut left with the mode still `aac` is finished at the next minute sample or
 daemon start with one `stream_selftest_repair mode=stock why=phone-pcm pcm=2` row. A later wireless session with AAC units
 (`own_units > 0`, or AAC received but never fed, `own_rx > 0`; no PCM in the AAC sink) breaks the run and sets `pcm=0`

@@ -2022,6 +2022,44 @@ static void dir_sync_fail(void)
     printf("ok G5: a failed directory fsync is not a commit; the retry counts nothing twice\n");
 }
 
+/* G6 (adv17b codex D5): the END path's phone-pcm lowering follows the committed vote, as at the minute:
+ * a denied second vote leaves pcm=1 AND mode aac, never pcm=1 beside stock why=phone-pcm. */
+static void end_pcm_commit(void)
+{
+    char aac[512], shim[512], dir[512], strike[600];
+    const char *mode = getenv("WAA_STREAM_MODE");
+    snprintf(aac, sizeof aac, "%s/state", getenv("WAA_AAC_DIR"));
+    snprintf(shim, sizeof shim, "%s/state", getenv("WAA_DIR"));
+    snprintf(dir, sizeof dir, "%s/strike", getenv("WAA_STATE"));
+    mkdir(dir, 0700);
+    snprintf(strike, sizeof strike, "%s/aac-strike", dir);
+    setenv("WAA_AAC_STRIKE", strike, 1);
+    put(shim, "gen=x seq=1 ready=1 xml=derived stream=aac xml_why=ok\n");
+    unlink(strike_path()); unlink(flag_path());
+    put(mode, "aac\n");
+    put(aac, "aacfix=1 gen=4242 sess=1 advert=aac path=none pcm_bytes=0 verdict=-\n");
+    stream_offer_start();
+    put(aac, "aacfix=1 gen=4242 sess=1 advert=aac path=pcm pcm_bytes=81920 rescued=10 verdict=-\n");
+    stream_session_end(1, 1, "wireless");
+    CHECK(strstr(strike_text(), "pcm=1"), "no first vote: %s", strike_text());
+    stream_offer_start();
+    put(aac, "aacfix=1 gen=4242 sess=2 advert=aac path=pcm pcm_bytes=163840 rescued=20 verdict=-\n");
+    setenv("WAA_WRITE_BACKOFF_MS", "1", 1);
+    chmod(dir, 0500);
+    stream_session_end(1, 1, "wireless");
+    chmod(dir, 0700);
+    CHECK(strstr(strike_text(), "pcm=1") && !strcmp(mode_text(), "aac\n") && !has_row("why=phone-pcm"),
+          "a denied second vote lowered: %s / %s", strike_text(), mode_text());
+    usleep(5000);
+    stream_offer_start();
+    put(aac, "aacfix=1 gen=4242 sess=3 advert=aac path=pcm pcm_bytes=245760 rescued=30 verdict=-\n");
+    stream_session_end(1, 1, "wireless");
+    CHECK(strstr(strike_text(), "pcm=2") && !strcmp(mode_text(), "stock\nwhy=phone-pcm\n") &&
+          has_row("next=stock why=phone-pcm"), "the committed vote: %s / %s", strike_text(), mode_text());
+    unsetenv("WAA_WRITE_BACKOFF_MS");
+    printf("ok G6: the end lowers for phone-pcm only from the committed vote\n");
+}
+
 /* C10 (adv17 fable F4): the verdict row carries numbers found on no other row and the 1 s poll writes it
  * between minute syncs: one sync of daemon.log follows it, so a power cut before the minute keeps it. */
 static void verdict_sync(void)
@@ -2857,6 +2895,8 @@ int main(int argc, char **argv)
         clear_end_then_verdict();
     else if (argc > 1 && !strcmp(argv[1], "dirsync"))
         dir_sync_fail();
+    else if (argc > 1 && !strcmp(argv[1], "endpcm"))
+        end_pcm_commit();
     else if (argc > 1 && !strcmp(argv[1], "verdictsync"))
         verdict_sync();
     else if (argc > 1 && !strcmp(argv[1], "misspublished"))

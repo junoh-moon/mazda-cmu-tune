@@ -1749,9 +1749,10 @@ static int run(void)
             minute_sample("wireless", &d.next_wireless, &until);
         /* The verdict poll runs only while a session is up in an aac start (next_aac is armed at the offer).
          * It costs one small file read a second; in a stock start or while idle it is absent from the deadlines. */
+        const char *session = d.wired && !d.active ? "wired" : "wireless";
         if (d.next_aac && (d.active || d.wired)) {
             if (now >= d.next_aac) {
-                poll_aac_verdict(d.wired && !d.active ? "wired" : "wireless");
+                poll_aac_verdict(session);
                 d.next_aac = now + 1000;
             }
             if (d.next_aac < until)
@@ -1761,8 +1762,8 @@ static int run(void)
          * activation/wired detection). One extra log sync, timed into logw. */
         if (d.next_early && (d.active || d.wired)) {
             if (now >= d.next_early) {
-                stream_early_sample(d.wired && !d.active ? "wired" : "wireless");
-                video_early(d.wired && !d.active ? "wired" : "wireless"); /* G10: the first picture's stamp */
+                stream_early_sample(session);
+                video_early(session); /* G10: the first picture's stamp */
                 if (log_sync())
                     note("early_log_sync_failed errno=%d", errno);
                 d.next_early = 0;

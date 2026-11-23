@@ -387,13 +387,13 @@ static void task_sample(struct snapshot *snap)
             comm = "jciAAPA"; /* G8: any other launcher is an ordinary process, ranked for top= */
         int watched = pid == getpid() || !strcmp(comm, "jciAAPA") || !strcmp(comm, "aap_service") ||
                       !strcmp(comm, "hostapd") || !strcmp(comm, "udhcpd") || !strcmp(comm, "waa-guard");
+        ticks f[3] = {0}; /* utime, stime, starttime (fields 14, 15, 22) */
+        char *save = NULL, *token = strtok_r(end + 1, " ", &save);
+        int field = 3;
+        for (; token && field <= 22; field++, token = strtok_r(NULL, " ", &save))
+            if (field == 14 || field == 15 || field == 22)
+                f[field == 14 ? 0 : field == 15 ? 1 : 2] = strtoull(token, NULL, 10);
         if (!watched && !strstr(comm, "wl12") && !strstr(comm, "sdio") && strncmp(comm, "ksoftirqd/", 10)) {
-            ticks f[3] = {0}; /* utime, stime, starttime (fields 14, 15, 22) */
-            char *save = NULL, *token = strtok_r(end + 1, " ", &save);
-            int field = 3;
-            for (; token && field <= 22; field++, token = strtok_r(NULL, " ", &save))
-                if (field == 14 || field == 15 || field == 22)
-                    f[field == 14 ? 0 : field == 15 ? 1 : 2] = strtoull(token, NULL, 10);
             if (field > 22 && snap->others < sizeof snap->other / sizeof snap->other[0]) {
                 __typeof__(snap->other[0]) *o = &snap->other[snap->others++];
                 o->pid = pid;
@@ -408,18 +408,12 @@ static void task_sample(struct snapshot *snap)
         t->pid = pid;
         if (watched)
             task_memory(t);
-        char *save = NULL, *token = strtok_r(end + 1, " ", &save);
-        for (int field = 3; token && field <= 22; field++, token = strtok_r(NULL, " ", &save)) {
-            if (field == 14)
-                t->user = strtoull(token, NULL, 10);
-            if (field == 15)
-                t->system = strtoull(token, NULL, 10);
-            if (field == 22) {
-                t->born = strtoull(token, NULL, 10);
-                t->pid = pid;
-                snprintf(t->comm, sizeof t->comm, "%.31s", comm);
-                snap->tasks++;
-            }
+        if (field > 22) {
+            t->user = f[0];
+            t->system = f[1];
+            t->born = f[2];
+            snprintf(t->comm, sizeof t->comm, "%.31s", comm);
+            snap->tasks++;
         }
     }
     closedir(dir);
@@ -1056,11 +1050,11 @@ static void link_minute(void)
     long long now[NTCPX];
     tcpx_read(now);
     for (unsigned i = 0; i < NTCPX; i++) {
-        if (now[i] >= 0 && wl.tcpx[i] >= 0 && now[i] >= wl.tcpx[i] && at < (int)sizeof row)
+        if (now[i] >= 0 && wl.tcpx[i] >= 0 && now[i] >= wl.tcpx[i])
             LPRINT(" %s=%lld", tcpx_name[i], now[i] - wl.tcpx[i]);
         wl.tcpx[i] = now[i];
     }
-    for (unsigned i = 0; i < sizeof bca_ids / sizeof *bca_ids && at < (int)sizeof row; i++)
+    for (unsigned i = 0; i < sizeof bca_ids / sizeof *bca_ids; i++)
         if (bca_status[i] < 0)
             LPRINT("%s%u.-", i ? "," : " bca=", bca_ids[i]);
         else
@@ -1081,8 +1075,7 @@ static void link_minute(void)
     if (!getrusage(RUSAGE_SELF, &self)) {
         long long ms = (long long)(self.ru_utime.tv_sec + self.ru_stime.tv_sec) * 1000 +
                        (self.ru_utime.tv_usec + self.ru_stime.tv_usec) / 1000;
-        if (at < (int)sizeof row)
-            LPRINT(" cpu_ms=%lld", ms - wl.cpu_ms);
+        LPRINT(" cpu_ms=%lld", ms - wl.cpu_ms);
         wl.cpu_ms = ms;
     }
     note("%s", row);

@@ -309,9 +309,9 @@ static void minute_row(int end)
      * stamp at every minute, including on a drive that ends with a power cut. */
     static long long base_g[3], base_keys, base_rec[2] = {-1, -1};
     long long first_new = 0;
-    long long g100 = num("gap100", -1), g250 = num("gap250", -1), g500 = num("gap500", -1);
+    long long g[3] = {num("gap100", -1), num("gap250", -1), num("gap500", -1)};
     long long keys = num("keys", -1), first_ms = num("first_ms", -1);
-    if (g100 >= 0 && g250 >= 0 && g500 >= 0 && keys >= 0) {
+    if (g[0] >= 0 && g[1] >= 0 && g[2] >= 0 && keys >= 0) {
         /* a new record (the next session's sid, a new aap_service's pid) counts from zero */
         long long rec[2] = {num("pid", -1), num("sid", -1)};
         if (memcmp(rec, base_rec, sizeof rec)) {
@@ -319,7 +319,7 @@ static void minute_row(int end)
             base_keys = 0;
             memcpy(base_rec, rec, sizeof rec);
         }
-        long long d[3] = {g100 - base_g[0], g250 - base_g[1], g500 - base_g[2]};
+        long long d[3] = {g[0] - base_g[0], g[1] - base_g[1], g[2] - base_g[2]};
         for (unsigned i = 0; i < 3; i++)
             if (d[i] < 0) d[i] = 0;
         long long dk = keys - base_keys;
@@ -332,7 +332,7 @@ static void minute_row(int end)
             at += snprintf(row + at, sizeof row - at, " first=%lld", first_ms);
             first_new = first_ms; /* G10: shown once the row is admitted */
         }
-        memcpy(base_g, (long long[]){g100, g250, g500}, sizeof base_g);
+        memcpy(base_g, g, sizeof base_g);
         base_keys = keys;
     }
     if (!end && !strcmp(vd.transport, "wireless")) {

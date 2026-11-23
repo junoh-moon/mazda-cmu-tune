@@ -21,7 +21,7 @@
  *   - the older counter rules remain for an adapter that reports no path (aac-error, aac-oversize,
  *     aac-bad-config, aac-no-config, aac-not-playing, aac-push-wait, aac-unknown-player); push_fail is no
  *     rule (the pinned stock push returns 0 or -2). Nothing lifts a lowered file.
- *   - N1: in a session of an AAC-only advert, the stock log (followed from the offer, G1) shows the phone's audio Setups at session
+ *   - N1: in a session of an AAC-only advert, the stock log (followed from the TCP accept, G1/H2) shows the phone's audio Setups at session
  *     start: guidance set up and no media setup in the followed range, nothing of media at the preload ->
  *     stock, why=no-media-setup (decided at the early sample or the first minute); one occurrence suffices.
  *   - A derived WIRELESS session accepted (TCP) but never CONNECTED counts a miss; two in a row -> stock,
@@ -137,6 +137,12 @@ static int reports_path(const struct stream_in *in)
 {
     return (*in->path && strcmp(in->path, "-")) || in->has_own_units;
 }
+/* PCM bytes at the AAC-only sink of a wireless session the phone reached, no AAC unit, no verdict */
+static int phone_pcm_session(const struct stream_in *in)
+{
+    return in->wireless && in->accepted && !strcmp(in->path, "pcm") && (in->pcm_bytes > 0 || in->rescued > 0) &&
+           !in->own_units && !in->wrapped && !in->adts && !strcmp(in->verdict, "-");
+}
 /* SPEC3: one playback path (own decode -> rescue PCM), so there is no stock health. B02: a healthy own
  * session has 141 fed units, a rescue accept, at least half of those 141 units' PCM in ABSOLUTE terms,
  * and a first write to the media device. own_drop is not a denominator: the preload mixes units that
@@ -220,8 +226,7 @@ void stream_decide(const struct stream_in *in, struct stream_out *out)
      * delta) with no AAC unit, not on `rescued`: a rescue player that cannot init/start leaves every
      * buffer before that count and the drive silent without any vote. Two sessions in a row are needed;
      * wired sessions never count. */
-    if (!verdict && in->accepted && in->wireless && !strcmp(in->path, "pcm") &&
-        (in->pcm_bytes > 0 || in->rescued > 0) && !in->own_units && !frames && in->pcm_run >= 2) {
+    if (phone_pcm_session(in) && in->pcm_run >= 2) {
         bad = "phone-pcm";
         out->misses = 0;
     }
@@ -376,7 +381,6 @@ static long long live_producer_pid(void)
 /* The in-session lowered mark and the reason it carries (SPEC2). Declared here so the transition
  * helpers below can set it only AFTER the canonical mode write succeeded. */
 static const char *g_lowered;
-static char g_lowered_buf[24]; /* a verdict string read from the state file must outlive the call */
 static char g_watch_gen[16] = "-";
 static char g_pcm_voted_key[64]; /* H7: gen/sess whose phone-pcm run was already written at a minute */
 static int g_setup_state; /* N1: 0 not decided in this session, 2 decided */
@@ -426,24 +430,36 @@ static int strike_write(int n, const char *boot, int pcm, const char *why)
     sync_parent_after(strike_path(), "strike"); /* C5/H4: visible = written; durable with its directory */
     return 0;
 }
-static long long g_strike_fail_at;
-static unsigned g_strike_backoff;
+/* B10: one growing backoff (doubling to 60 s) per writer */
+struct backoff { long long fail_at; unsigned ms; };
+static int backoff_wait(const struct backoff *b, long long now)
+{
+    return b->fail_at && now - b->fail_at < b->ms;
+}
+/* 0 after a success; -1 after a failure, with the next wait grown */
+static int backoff_done(struct backoff *b, long long now, int rc)
+{
+    if (!rc) {
+        b->fail_at = 0;
+        b->ms = 0;
+        return 0;
+    }
+    b->fail_at = now;
+    if (!b->ms)
+        b->ms = (unsigned)write_backoff_ms();
+    else if (b->ms < 60000)
+        b->ms *= 2;
+    return -1;
+}
+static struct backoff g_strike_bo, g_mode_bo;
 /* -1 a failed attempt, -2 no attempt (inside the backoff: F4, the caller writes no row for it) */
 static int strike_write_backed(int n, const char *boot, int pcm, const char *why)
 {
     long long now = wpp_now_ms();
-    if (g_strike_fail_at && now - g_strike_fail_at < g_strike_backoff)
+    if (backoff_wait(&g_strike_bo, now))
         return -2;
-    if (!strike_write(n, boot, pcm, why)) {
-        g_strike_fail_at = 0;
-        g_strike_backoff = 0;
+    if (!backoff_done(&g_strike_bo, now, strike_write(n, boot, pcm, why)))
         return 0;
-    }
-    g_strike_fail_at = now;
-    if (!g_strike_backoff)
-        g_strike_backoff = (unsigned)write_backoff_ms();
-    else if (g_strike_backoff < 60000)
-        g_strike_backoff *= 2;
     note("stream_strike write=failed why=%s", why);
     return -1;
 }
@@ -535,57 +551,35 @@ static int strike_remove(void)
  * gives n=0, so there is one `stream_strike cleared` row however many minute samples follow. */
 static int strike_clear_healthy(const struct stream_in *in, int *n, int *pcm, const char *boot)
 {
-    if (!healthy_aac(in) || !in->accepted || strcmp(in->verdict, "-") || (!*n && !*pcm))
+    /* healthy_aac() already requires verdict=- */
+    if (!healthy_aac(in) || !in->accepted || (!*n && !*pcm) || (!in->wireless && !*n))
         return 0;
-    if (!in->wireless) {
-        /* B06: a wired healthy end settles only the decoder strike. The wireless phone-pcm run lives in
-         * the same file: unlinking it here would erase an earlier wireless vote. Write the surviving pcm
-         * count back instead of removing the file. */
-        if (!*n)
-            return 0;
-        if (strike_write(0, g_boot, *pcm, "-")) {
-            note("stream_strike clear=failed");
-            return 0;
-        }
+    /* B06: a wired healthy end settles only the decoder strike: the wireless phone-pcm run lives in the
+     * same file, so its surviving pcm count is written back instead of removing the file */
+    if (in->wireless ? strike_remove() : strike_write(0, g_boot, *pcm, "-")) {
+        note("stream_strike clear=failed"); /* C5: the record may still be there next boot */
+        return 0;
+    }
+    if (*n) {
         g_cleared_n = *n;
         snprintf(g_cleared_boot, sizeof g_cleared_boot, "%s", boot);
         snprintf(g_cleared_key, sizeof g_cleared_key, "%s/%lld", in->gen, in->sess);
-        *n = 0;
-    } else {
-        if (strike_remove()) {
-            note("stream_strike clear=failed"); /* C5: the record may still be there next boot */
-            return 0;
-        }
-        if (*n) {
-            g_cleared_n = *n;
-            snprintf(g_cleared_boot, sizeof g_cleared_boot, "%s", boot);
-            snprintf(g_cleared_key, sizeof g_cleared_key, "%s/%lld", in->gen, in->sess);
-        }
-        *n = 0;
-        *pcm = 0;
     }
+    *n = 0;
+    if (in->wireless)
+        *pcm = 0;
     note("stream_strike cleared");
     return 1;
 }
 /* One mode writer for the parent and the re-run child, at most one attempted write and one row a second
  * (Fable N5, Codex A10). Unique temp names keep the two writers from sharing a pathname. */
-static long long g_write_fail_at;
-static unsigned g_write_backoff;
 static int mode_write_backed(const char *mode, unsigned misses, const char *why)
 {
     long long now = wpp_now_ms();
-    if (g_write_fail_at && now - g_write_fail_at < g_write_backoff)
+    if (backoff_wait(&g_mode_bo, now))
         return -1;
-    if (!mode_write_boot(mode_path(), mode, misses, g_boot, why)) {
-        g_write_fail_at = 0;
-        g_write_backoff = 0;
+    if (!backoff_done(&g_mode_bo, now, mode_write_boot(mode_path(), mode, misses, g_boot, why)))
         return 0;
-    }
-    g_write_fail_at = now;
-    if (!g_write_backoff)
-        g_write_backoff = (unsigned)write_backoff_ms();
-    else if (g_write_backoff < 60000)
-        g_write_backoff *= 2;
     note("stream_mode_write_failed why=%s", why);
     return -1;
 }
@@ -657,22 +651,18 @@ static void finish_lowering(void)
     const char *lower = n >= 2 ? "aac-dead" : "phone-pcm";
     if (mode_write_backed("stock", 0, lower))
         return;
-    snprintf(g_lowered_buf, sizeof g_lowered_buf, "%s", lower);
-    g_lowered = g_lowered_buf;
-    if (n >= 2)
-        note("stream_selftest_repair mode=stock why=aac-dead n=2");
-    else
-        note("stream_selftest_repair mode=stock why=phone-pcm pcm=2");
+    g_lowered = lower;
+    note("stream_selftest_repair mode=stock why=%s %s", lower, n >= 2 ? "n=2" : "pcm=2");
 }
 /* Record one strike for a verdict of the live producer. Called by the 1 s poll and by the end path with
  * the same freshness rule; the flag makes the two calls idempotent for this boot. */
 static int record_verdict(const char *why, long long at, const char *session, const char *gen, long long sess,
                           long long win_units, long long win_out, long long own_nz, long long own_nz0,
-                           long long dev_nz, long long act_ms, int already_fresh)
+                           long long dev_nz, long long act_ms)
 {
-    /* D7: the per-boot flag is checked FIRST: fresh_verdict() walks /proc for the live producer, and after a
-     * strike is recorded no further verdict can count this boot, so the 1 s poll must not pay that cost. */
-    if (g_flag_at_start || !access(flag_path(), F_OK) || (!already_fresh && !fresh_verdict(gen, sess)))
+    /* D7: every caller has checked the verdict's freshness; after a strike is recorded no further verdict
+     * can count this boot */
+    if (g_flag_at_start || !access(flag_path(), F_OK))
         return 0;
     int n, pcm;
     char boot[48], first_why[24];
@@ -687,7 +677,6 @@ static int record_verdict(const char *why, long long at, const char *session, co
     int was = n; /* C2: what stays durable when this write fails */
     if (strcmp(boot, g_boot)) {
         n = n >= 2 ? 2 : n + 1;
-        if (n > 2) n = 2;
     } else if (n < 1)
         n = 1;
     int rc = strike_write_backed(n, g_boot, pcm, why), ok = !rc;
@@ -716,6 +705,12 @@ static int record_verdict(const char *why, long long at, const char *session, co
     if (rc != -2 && log_sync())
         note("verdict_log_sync_failed errno=%d", errno);
     return ok ? n : was; /* C2: the committed count, never the proposed one */
+}
+/* record_verdict for the verdict of a gathered state */
+static int record_in(const struct stream_in *in, const char *session)
+{
+    return record_verdict(strcmp(in->verdict_why, "-") ? in->verdict_why : in->verdict, in->verdict_ms, session,
+                          in->gen, in->sess, in->win_units, in->win_out, in->own_nz, in->own_nz0, in->dev_nz, in->act_ms);
 }
 
 /* C3/G3: AAC from the phone in this wireless session (fed units, or AAC that arrived unfed: own_rx) with no
@@ -759,7 +754,7 @@ int stream_offer_start(void)
      * Starts are not this offer's (the phone reconnecting in one boot) */
     g_last_ls_n = 0;
     field(g_state_line, "ls_n", &g_last_ls_n);
-    snprintf(g_ls_key, sizeof g_ls_key, "%s/%lld", g_words[8], base[K_SESS]);
+    snprintf(g_ls_key, sizeof g_ls_key, "%s/%lld", g_words[W_GEN], base[K_SESS]);
     return g_poll_aac || g_setup_revocable; /* G1(g): the poll also watches a revocable lowering */
 }
 
@@ -843,10 +838,7 @@ static int gather(struct stream_in *in_, long long v[NKEYS], int accepted, int c
     char boot[48], why[24];
     strike_read(&n, boot, &pcm, why);
     in.strike_n = n;
-    long long frames = in.wrapped + in.adts;
-    int pcm_session = in.wireless && in.accepted && !strcmp(in.path, "pcm") &&
-                      (in.pcm_bytes > 0 || in.rescued > 0) && !in.own_units && !frames && !strcmp(in.verdict, "-");
-    in.pcm_run = pcm_session ? pcm + 1 : 0;
+    in.pcm_run = phone_pcm_session(&in) ? pcm + 1 : 0;
     if (in.pcm_run) {
         char key[64];
         snprintf(key, sizeof key, "%s/%lld", in.gen, in.sess);
@@ -924,8 +916,6 @@ void stream_verdict_check(const char *session)
         return;
     field(buf, "verdict_ms", &ms);
     field(buf, "sess", &sess);
-    field(buf, "gen", &out); /* the gen key is a string; keep its numeric form only for the row */
-    out = 0;
     field(buf, "win_units", &units);
     field(buf, "win_out", &out);
     field(buf, "own_nz", &nz); /* Start-scoped: unlike the lifetime counters, read as absolute */
@@ -944,7 +934,7 @@ void stream_verdict_check(const char *session)
         return;
     }
     record_verdict(strcmp(verdict_why, "-") ? verdict_why : why, ms, session, gen, sess, units, out, nz, nz0,
-                   devnz, act, 1);
+                   devnz, act);
 }
 
 /* The full path evidence in two key rows (one row would pass the writer's 384-byte cut): the same keys at
@@ -1038,7 +1028,7 @@ static void stream_repair_row(const struct stream_in *in, const char *when)
  *   <hh:mm:ss.mmm> Std[] Info (: ) INF::ADSINK_CB::208::Setup callback for StreamType=AAP_AUDIO_STREAM_MEDIA. CodecType=<n>
  * and the same for AAP_AUDIO_STREAM_GUIDANCE. Under the AAC-only advert, guidance set up with no media
  * setup means the phone opened no media stream: music would be silent in every session.
- * The live log is FOLLOWED from the offer: a one-time scan at the sample missed lines already sealed into
+ * The live log is FOLLOWED from the TCP accept (H2; the offer for a wired session): a one-time scan at the sample missed lines already sealed into
  * an archive (q9BT: 0.6 s after the Setups) and paired lines of other sessions. The stock logger
  * (/jci/tools/process-log under syslog-ng) appends in chunks of up to 1 KiB; past 512 KiB it archives
  * `log` into log_NNNN.tar.gz, advances count.bin (on success) and REMOVES `log`, and the next chunk
@@ -1165,7 +1155,8 @@ static int follow_read(off_t end, size_t *budget)
     }
     return 0;
 }
-static int follow_open(void)
+/* -1, or 0 with the opened file's size in *size */
+static int follow_open(off_t *size)
 {
     F.fd = open(oem_log(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
     struct stat st;
@@ -1176,6 +1167,7 @@ static int follow_open(void)
     F.dev = st.st_dev;
     F.ino = st.st_ino;
     F.at = 0;
+    *size = st.st_size;
     return 0;
 }
 /* at the offer of an aac start: this file from its current end on */
@@ -1191,14 +1183,11 @@ static void follow_start(void)
     struct stat st;
     if (lstat(oem_log(), &st) && errno == ENOENT)
         return; /* removed and not created again yet: all of the next file is this session's */
-    if (follow_open())
+    off_t size;
+    if (follow_open(&size))
         return;
-    if (fstat(F.fd, &st)) {
-        follow_lost("open");
-        return;
-    }
     char last = '\n';
-    F.at = st.st_size;
+    F.at = size;
     if (F.at && pread(F.fd, &last, 1, F.at - 1) != 1)
         last = 0;
     F.skip = last != '\n'; /* the rest of a line begun before the offer */
@@ -1252,12 +1241,10 @@ static void follow_tick(void)
         follow_lost(S_ISREG(ps.st_mode) ? "lost" : "open");
         return;
     }
-    if (follow_open())
+    off_t size;
+    if (follow_open(&size) || follow_read(size, &budget))
         return;
-    struct stat fs;
-    if (fstat(F.fd, &fs) || follow_read(fs.st_size, &budget))
-        return;
-    F.behind = F.at < fs.st_size;
+    F.behind = F.at < size;
 }
 /* the rule's veto: anything of media arrived at the preload in this session (any arrival or a Start of a
  * media player) */
@@ -1380,7 +1367,7 @@ static void stream_setup_check(const struct stream_in *in, const char *session, 
     if (F.media >= 0) snprintf(m, sizeof m, "%d", F.media);
     if (F.guidance >= 0) snprintf(g, sizeof g, "%d", F.guidance);
     note("stream_setup media=%s guidance=%s cov=%s session=%s", m, g, F.lost ? "lost" : "ok", session);
-    /* the rule: guidance set up, media not, in a range followed from the offer, and nothing of media
+    /* the rule: guidance set up, media not, in a range followed from the accept, and nothing of media
      * arrived at the preload (any arrival or a Start of a media player vetoes) */
     /* Fable N1-C: only a wireless session (a wired one may be another phone on the cable) */
     if (F.lost || F.guidance < 0 || F.media >= 0 || media_arrival(in) || strcmp(session, "wireless") || g_lowered ||
@@ -1430,8 +1417,7 @@ void stream_session_check(const char *session)
     miss_clear(0); /* H5: a CONNECTED clear that failed, retried while its miss is still saved */
     if (g_lowered || g_check_failed || !gather(&in, v, 1, 1, session)) return;
     if (strcmp(in.verdict, "-") && in.verdict_fresh)
-        record_verdict(strcmp(in.verdict_why, "-") ? in.verdict_why : in.verdict, in.verdict_ms, session,
-                       in.gen, in.sess, in.win_units, in.win_out, in.own_nz, in.own_nz0, in.dev_nz, in.act_ms, 1);
+        record_in(&in, session);
     if (g_lowered) return;
     {
         int n, pcm;
@@ -1474,9 +1460,7 @@ void stream_session_end(int accepted, int connected, const char *session)
     int have = gather(&in, v, accepted, connected, session);
     /* the end path uses exactly the poll's freshness rule: an old verdict cannot undo a fresh INSTALL */
     if (strcmp(in.verdict, "-") && in.verdict_fresh) {
-        int n = record_verdict(strcmp(in.verdict_why, "-") ? in.verdict_why : in.verdict, in.verdict_ms, session,
-                               in.gen, in.sess, in.win_units, in.win_out, in.own_nz, in.own_nz0, in.dev_nz, in.act_ms, 1);
-        in.strike_n = n;
+        in.strike_n = record_in(&in, session);
     }
     /* C2: the canonical verdict mode write is finish_lowering's (aac-dead, from the durable record),
      * never stream_decide's detailed reason: finish a committed n=2 here and judge without it */
@@ -1863,15 +1847,7 @@ void stream_selftest_start(void)
             memcpy(smode, mbuf, k);
             smode[k] = 0;
         }
-        const char *w = strstr(mbuf, "\nwhy=");
-        if (w) {
-            w += 5;
-            k = strcspn(w, " \n");
-            if (k && k < sizeof smode_why) {
-                memcpy(smode_why, w, k);
-                smode_why[k] = 0;
-            }
-        }
+        word(mbuf, "why", smode_why, sizeof smode_why);
     }
     note("stream_selftest %s mode=%s why=%s strike=%d pcm=%d strike_boot=%s strike_why=%s", line, smode,
          smode_why, strike_n, strike_pcm, s_boot, swhy);

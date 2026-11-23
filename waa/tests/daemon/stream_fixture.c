@@ -1254,6 +1254,33 @@ static void proc_cost(void)
     printf("ok the verdict poll stops walking /proc after this boot's strike (50 polls: %d walks)\n", g_proc_walks);
 }
 
+/* D10: aap_service restarts while the daemon keeps running. Its session numbers start again, so a verdict in
+ * the new process's session 1 must not be compared with the old process's watched session 10. */
+static void gen_change(void)
+{
+    char aac[512], shim[512];
+    const char *mode = getenv("WAA_STREAM_MODE");
+    snprintf(aac, sizeof aac, "%s/state", getenv("WAA_AAC_DIR"));
+    snprintf(shim, sizeof shim, "%s/state", getenv("WAA_DIR"));
+    put(shim, "gen=x seq=1 ready=1 xml=derived stream=aac xml_why=ok\n");
+    unlink(strike_path()); unlink(flag_path());
+    stream_set_boot("boot-1");
+    put(mode, "aac\n");
+    /* the old process reached session 10: the daemon watches sess >= 10 */
+    put(aac, "aacfix=1 gen=4242 sess=10 advert=aac path=none verdict=-\n");
+    setenv("WAA_AAP_PID", "4242", 1);
+    stream_offer_start();
+    /* a new aap_service (new pid and gen) starts at session 1 and delivers a verdict there */
+    put(aac, "aacfix=1 gen=5252 sess=1 advert=pcm path=none verdict=aac-dead verdict_why=own-noout "
+             "win_units=235 win_out=0 verdict_ms=55555\n");
+    setenv("WAA_AAP_PID", "5252", 1);
+    stream_verdict_check("wireless");
+    CHECK(strstr(strike_text(), "n=1") && !strcmp(mode_text(), "aac\n") &&
+          has_row("stream_verdict why=own-noout strike=1 at=55555 session=wireless"),
+          "the new process's session 1 was taken for a stale verdict: %s / %s", strike_text(), mode_text());
+    printf("ok a new aap_service generation restarts the watched session number\n");
+}
+
 int main(int argc, char **argv)
 {
     struct record r;
@@ -1305,6 +1332,8 @@ int main(int argc, char **argv)
         pcm_reset();
     else if (argc > 1 && !strcmp(argv[1], "proccost"))
         proc_cost();
+    else if (argc > 1 && !strcmp(argv[1], "genchange"))
+        gen_change();
     else if (argc > 1 && !strcmp(argv[1], "pcm"))
         pcm_and_wired();
     else if (argc > 1 && !strcmp(argv[1], "selftest-live")) {

@@ -327,10 +327,19 @@ static long long live_producer_pid(void)
     closedir(d);
     return pid;
 }
+static char g_watch_gen[16] = "-";
 static int fresh_verdict(const char *gen, long long sess)
 {
     long long pid = strtoll(gen, NULL, 10);
-    return pid > 0 && pid == live_producer_pid() && sess > 0 && sess >= g_watch_sess;
+    if (pid <= 0)
+        return 0;
+    /* D10: aap_service can restart while the daemon keeps running. Session numbers start again at 1, so
+     * watching the old process's session 10 would reject every verdict of the new process's first sessions. */
+    if (strcmp(gen, g_watch_gen)) {
+        snprintf(g_watch_gen, sizeof g_watch_gen, "%.15s", gen);
+        g_watch_sess = 1;
+    }
+    return pid == live_producer_pid() && sess > 0 && sess >= g_watch_sess;
 }
 /* One durable line: n=<1|2> boot=<boot id> pcm=<0..2>. The phone-pcm count shares the file so that the
  * two decisions cannot disagree after an interrupted write. */

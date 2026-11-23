@@ -2,6 +2,7 @@
 temporary directories. Usage: test_stream.py <stream_fixture executable>"""
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -20,10 +21,13 @@ with tempfile.TemporaryDirectory(prefix="waa-stream-") as name:
     env.update(WAA_PAYLOAD_DIR=str(root / "payload"), WAA_SELFTEST=str(root / "inst/aac-selftest"),
                WAA_SELFTEST_BOOT_MS="0")
     for part in ([], ["repair"], ["session"], ["real"], ["strike"], ["minute"], ["v3"], ["healthy"], ["pcm"], ["writefail"],
-                 ["selftest-race"], ["session2"], ["minclear"], ["damaged"], ["pcmreset"], ["proccost"]):
+                 ["selftest-race"], ["session2"], ["minclear"], ["damaged"], ["pcmreset"], ["proccost"], ["genchange"]):
         for d in ("state", "shim", "aac", "inst"):
             for f in (root / d).iterdir():
-                f.unlink()
+                if f.is_dir():
+                    shutil.rmtree(f)  # the D7 case leaves a private /proc tree under WAA_STATE
+                else:
+                    f.unlink()
         r = subprocess.run([sys.argv[1], *part], env=env, capture_output=True, text=True, timeout=60)
         print(r.stdout + r.stderr, end="")
         ok = ok and r.returncode == 0 and "STREAM PASS" in r.stdout

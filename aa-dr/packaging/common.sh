@@ -989,8 +989,14 @@ waa_stream_prepare() {
     waa_selftest_default
     waa_mode_file stream-mode "$WAA_STREAM_DEFAULT" "$1" stock aac || return 1
     waa_s_now=$waa_s_line
+    # A kept "stock\nwhy=selftest-timeout" must keep its derived files too: the daemon's once-per-boot
+    # repair can pass at the next start and the shim then needs the files (D3). Read the reason from the
+    # file in place; WAA_STREAM_WHY is the marker's reason and may not match a lowered stock file.
+    waa_s_why=$(sed -n 's/^why=//p' "$BASE/waa/stream-mode" 2>/dev/null) || waa_s_why=
     waa_mode_file video-window "$WAA_VWIN_DEFAULT" "$1" stock 4 5 6 7 8 9 10 11 12 || return 1
-    [ "$waa_s_now" = aac ] || { waa_stream_remove keep-mode; return; }
+    if [ "$waa_s_now" != aac ] && [ "$waa_s_why" != selftest-timeout ]; then
+        waa_stream_remove keep-mode; return
+    fi
     waa_stream_derive
 }
 # INSTALL, before its point of no return (install.sh: the disarm): the selection this INSTALL decided
@@ -1002,6 +1008,11 @@ waa_stream_reset() {
     [ -e "$BASE/waa" ] || [ -L "$BASE/waa" ] || return 0   # nothing installed: nothing to select
     [ -d "$BASE/waa" ] && [ ! -L "$BASE/waa" ] || return 1
     waa_selftest_default
+    # D3: "stock why=selftest-timeout" is the ONE stock state that keeps the derived files. The daemon
+    # re-runs the self-test at the next boot; a pass writes mode aac, and without the files the shim
+    # would serve the stock attribute file (derived-absent) with a log that says the repair worked.
+    waa_s_keep=no
+    if [ "$WAA_STREAM_DEFAULT" = aac ] || [ "$WAA_STREAM_WHY" = selftest-timeout ]; then waa_s_keep=yes; fi
     waa_mode_file stream-mode "$WAA_STREAM_DEFAULT" 1 || :
     waa_mode_file video-window "$WAA_VWIN_DEFAULT" 1 || :
     for waa_s in $WAA_STREAM_FILES; do
@@ -1009,7 +1020,7 @@ waa_stream_reset() {
         # an empty directory placeholder goes too (one with content stays: the shim opens none)
         [ ! -d "$BASE/waa/$waa_s" ] || [ -L "$BASE/waa/$waa_s" ] || rmdir "$BASE/waa/$waa_s" 2>/dev/null || :
     done
-    if [ "$WAA_STREAM_DEFAULT" = aac ]; then waa_stream_derive || return 1; fi
+    if [ "$waa_s_keep" = yes ]; then waa_stream_derive || return 1; fi
     sync
     waa_s_file=$BASE/waa/video-window
     [ -f "$waa_s_file" ] && [ ! -L "$waa_s_file" ] &&
@@ -1017,13 +1028,13 @@ waa_stream_reset() {
     waa_s_file=$BASE/waa/stream-mode
     [ -f "$waa_s_file" ] && [ ! -L "$waa_s_file" ] &&
         [ "$(sed -n '1p' "$waa_s_file" 2>/dev/null)" = "$WAA_STREAM_DEFAULT" ] || return 1
-    if [ "$WAA_STREAM_DEFAULT" = stock ]; then
+    if [ "$waa_s_keep" = yes ]; then
         for waa_s in $WAA_STREAM_FILES; do
-            [ ! -f "$BASE/waa/$waa_s" ] || [ -L "$BASE/waa/$waa_s" ] || return 1
+            [ -f "$BASE/waa/$waa_s" ] && [ ! -L "$BASE/waa/$waa_s" ] || return 1
         done
     else
         for waa_s in $WAA_STREAM_FILES; do
-            [ -f "$BASE/waa/$waa_s" ] && [ ! -L "$BASE/waa/$waa_s" ] || return 1
+            [ ! -f "$BASE/waa/$waa_s" ] || [ -L "$BASE/waa/$waa_s" ] || return 1
         done
     fi
     return 0

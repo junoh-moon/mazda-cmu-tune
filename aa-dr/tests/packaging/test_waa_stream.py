@@ -277,7 +277,9 @@ class Stream(w.WithGuard):
         self.assertEqual(self.marker(), 'pass ms=1899 bytes=534376 build=' + self.marker_build() + '\n')
 
     def test_selftest_fail_keeps_stock_without_derived_files(self):
-        for why in ('eos', 'error', 'short', 'timeout', 'missing'):
+        # `timeout` is the one stock reason that KEEPS the derived files: the daemon's once-per-boot
+        # repair can pass later and needs the files at the next start (test_selftest_timeout_repair_files).
+        for why in ('eos', 'error', 'short', 'missing'):
             with self.subTest(why=why):
                 r = self.selftest_install('fail:' + why, target=True)
                 self.assertIn('Compressed audio: off (selftest-' + why + ')', r.stdout)
@@ -300,8 +302,21 @@ class Stream(w.WithGuard):
         self.assertLess(lines.index('Compressed audio: self-test running (second attempt)…'),
                         lines.index('Compressed audio: off (selftest-timeout)'))
         self.assertIn('Wireless AA (optional) prepared', r.stdout)
-        self.assertEqual((self.files(), self.mode()), (STOCK, 'stock\nwhy=selftest-timeout\n'))
+        # The mode stays stock, but the derived files stay too: without them the daemon's repair re-run
+        # would write mode aac and the shim would still serve the stock attribute file (derived-absent).
+        self.assertEqual((self.files(), self.mode()), (AAC, 'stock\nwhy=selftest-timeout\n'))
+        self.check_derived()
         self.assertEqual(self.marker(), 'fail why=timeout ms=1000 build=' + self.marker_build() + '\n')
+
+    def test_selftest_timeout_repair_files_survive_rebaseline(self):
+        """D3: only `stock why=selftest-timeout` keeps derived files; a later TURN ON/rebaseline must
+        not drop them (the repair happens at the next boot, not at INSTALL)."""
+        r = self.selftest_install('fail:timeout', target=True)
+        self.assertEqual((self.files(), self.mode()), (AAC, 'stock\nwhy=selftest-timeout\n'))
+        self.check_derived()
+        self.rebaseline()
+        self.assertEqual((self.files(), self.mode()), (AAC, 'stock\nwhy=selftest-timeout\n'))
+        self.check_derived()
 
     def test_selftest_timeout_then_pass_wins_and_shows_both_attempts(self):
         """S3: a timeout from the script is retried once; a pass on the second attempt decides

@@ -177,7 +177,8 @@ class Trial(chain.Run):
             if not fx.read_bytes().endswith(b"\n"):
                 fx.write_bytes(fx.read_bytes() + b"\n")
             derive(fx, "aac", d / "aap-ucp.aac.xml")
-            (d / "stream-mode").write_text("aac\n")
+            (d / "stream-mode").write_text(
+                "stock\nwhy=selftest-timeout\n" if getattr(self, "repair", False) else "aac\n")
             (d / "stream-mode").chmod(0o600)
         if getattr(self, "real_preload", False):
             # the ACTUAL adapter from the ARM build, first in aap_service's LD_PRELOAD as INSTALL writes it
@@ -719,6 +720,7 @@ def exercise(r, args, product, scenario):
     cold = scenario == "E3"
     r.variant = scenario
     r.selftest_fail = scenario == "E2-aac-fail"
+    r.repair = scenario == "E2-aac-repair"  # INSTALL settled on timeout; the daemon's boot re-run repairs it
     r.stream = scenario.startswith("E2-aac") and not r.selftest_fail  # aac-only advert with the REAL preload
     if r.stream or r.selftest_fail:
         require(args.aacfix.is_file(), "MX5DR_ARM_BUILD/waa/libwaa-aacfix.so is missing")
@@ -764,6 +766,12 @@ def exercise(r, args, product, scenario):
         r.env["WAA_STREAM_MODE"] = str(mode)
         r.env["WAA_SELFTEST"] = str(d / "aac-selftest")
         r.env["WAA_AAC_DIR"] = str(a)
+        if r.repair:
+            # INSTALL's timeout decision: stock mode, a timeout marker of this build, but the derived
+            # files are kept (D3). The daemon re-runs the test at boot and writes mode aac for NEXT start.
+            (d / "aac-selftest").write_text(f"fail why=timeout ms=17000 build={build}\n")
+            (d / "aac-selftest").chmod(0o600)
+            r.env["WAA_SELFTEST_BOOT_MS"] = "0"
     if not cold:
         r.stock(args, scenario == "E5a")
     r.start_daemon()
@@ -797,7 +805,7 @@ def exercise(r, args, product, scenario):
         time.sleep(1.5)
         # SPEC2: one wired session is neither a wireless connection miss nor a phone-pcm vote.
         require(mode.read_text() == "aac\n", "a wired session lowered the mode: " + mode.read_text())
-        require("stream-aac gen=30 sess=1 advert=aac path=pcm own_units=0 own_pcm=0 own_first_ms=-1 "
+        require("stream-aac gen=30 sess=1 advert=aac path=pcm own_units=0 own_pcm=0 own_skip=0 own_first_ms=-1 "
                 "own_err=0 own_wait=0 rescued=71 resc_ok=71 resc_wait=0 switch=0 switch_why=- verdict=- "
                 "verdict_why=- offer_why=- session=wired" in r.logs_only(),
                 "no wired stream-aac row:\n" + r.logs_only()[-1500:])
@@ -836,6 +844,17 @@ def exercise(r, args, product, scenario):
         drop = actor.session()
     if scenario == "E2":
         mode = r.rig.dp / "mx5-aa-dr/waa/stream-mode"
+        if r.repair:
+            # Walk the repair end to end: INSTALL settled on timeout (mode stock, derived files kept),
+            # the boot re-run passes and only then writes mode aac for the NEXT start. This start was
+            # decided stock by the shim before the daemon ran; check the mode and the log here, and the
+            # shim's offer at the next session below.
+            r.logged(r"stream_selftest_result pass .* next=aac", seconds=15)
+            require(mode.read_text() == "aac\n", "the repair pass did not write mode aac: " + mode.read_text())
+            st = r.state()
+            require((st.get("xml"), st.get("stream")) == ("stock", "stock"),
+                    f"the running start changed with the repair: {st}")
+            print("STREAM E2-aac-repair: boot re-run passed, mode aac for next start", flush=True)
         if r.variant == "E2-aac-fail":
             _, sinks = stream.services(actor.discovery)
             media = [(ch, c) for ch, c, s, a, _ in sinks if s == "MEDIA"]
@@ -851,7 +870,7 @@ def exercise(r, args, product, scenario):
             st = state_file.read_text() if state_file.exists() else "(no state)"
             require(mode.read_text() == "stock\nwhy=selftest-error\n", "the self-test decision was lifted")
             print(f"STREAM E2-aac-fail: PCM advert, preload {st.strip()}", flush=True)
-        if r.stream:
+        if r.stream and not r.repair:
             # The fake phone received the preload's real AAC-only discovery (ONE media sink, AAC-LC).
             _, sinks = stream.services(actor.discovery)
             media = [(ch, c) for ch, c, s, a, _ in sinks if s == "MEDIA"]
@@ -864,9 +883,9 @@ def exercise(r, args, product, scenario):
             # drop-probability=1.0") rebuilds once, then fails before any PCM. The daemon records one
             # strike within 2 s and leaves this session up; mode stays aac.
             (r.rig.tmp / "waa-aac/state").write_text(V3_NOOUT)
-            wait_for(lambda: "stream_verdict why=own-noout strike=1 at=12345" in r.logs_only()[actor.dm:], 2)
+            wait_for(lambda: "stream_verdict why=own-noout first_why=- strike=1 at=12345" in r.logs_only()[actor.dm:], 2)
             require(mode.read_text() == "aac\n", "the first strike lowered the mode: " + mode.read_text())
-            require(re.search(r"stream_verdict why=own-noout strike=1 at=12345 session=wireless", r.logs_only()[actor.dm:]),
+            require(re.search(r"stream_verdict why=own-noout first_why=- strike=1 at=12345 session=wireless", r.logs_only()[actor.dm:]),
                     "no stream_verdict row:\n" + r.logs_only()[actor.dm:][-1500:])
             require("shim_ended" not in r.logs_only()[actor.dm:], "the verdict ended the session")
             print("STREAM E2-aac-noout: one rebuild, own-noout, strike 1, mode aac, session still up", flush=True)
@@ -891,10 +910,10 @@ def exercise(r, args, product, scenario):
         if r.variant == "E2-aac-noout":
             require(mode.read_text() == "aac\n", "the session's end changed the first-strike mode")
             verdict_rows = [line for line in r.logs_only().splitlines() if "stream_verdict" in line]
-            require("stream_verdict why=own-noout strike=1 at=12345 session=wireless win_units=235 win_out=0" in r.logs_only(),
+            require("stream_verdict why=own-noout first_why=- strike=1 at=12345 session=wireless win_units=235 win_out=0" in r.logs_only(),
                     "no wireless verdict row (found {}):\n{}".format(
                         verdict_rows, "\n".join(verdict_rows) + r.logs_only()[-800:]))
-            require("stream-aac gen=30 sess=1 advert=pcm path=own own_units=235 own_pcm=0 own_first_ms=-1 "
+            require("stream-aac gen=30 sess=1 advert=pcm path=own own_units=235 own_pcm=0 own_skip=0 own_first_ms=-1 "
                     "own_err=1 own_wait=0 rescued=0 resc_ok=0 resc_wait=0 switch=0 switch_why=- "
                     "verdict=aac-dead verdict_why=own-noout offer_why=- session=wireless" in r.logs_only(),
                     "no wireless verdict stream-aac row:\n" + r.logs_only()[-1500:])
@@ -909,11 +928,19 @@ def exercise(r, args, product, scenario):
             st = r.state()
             require((st.get("xml"), st.get("stream"), st.get("xml_why")) == ("derived", "aac", "ok"),
                     f"stream mode not applied: {st}")
+            if r.repair:
+                # The mode row alone is not the repair: assert what the SHIM offers the next start.
+                _, sinks = stream.services(second.discovery)
+                media = [(ch, c) for ch, c, s, a, _ in sinks if s == "MEDIA"]
+                require(media == [(4, "AAC_LC")], f"the repaired next start did not offer AAC: {media}")
+                require((r.rig.dp / "mx5-aa-dr/waa/aap-ucp.aac.xml").is_file(),
+                        "the derived file was removed before the next start")
+                print(f"STREAM E2-aac-repair: next start xml=derived stream=aac, media sink {media}", flush=True)
             if r.variant == "E2-aac":
                 row = r.logged(r"^\d+ stream mode=aac xml=derived media=aac aac_frames=142 aac_err=0 aac_starts=0 "
-                               r"playing=0 next=aac why=- misses=0 aac_bytes=0 pcm_bytes=0 audio_ms=0 gap200=0 "
+                               r"playing=0 next=aac why=- own_fail=- misses=0 aac_bytes=0 pcm_bytes=0 audio_ms=0 gap200=0 "
                                r"gap1000=0 gap_max=0 gap_at=- push_wait=0 wait_run=0$", actor.dm)
-                require("stream-aac gen=30 sess=1 advert=aac path=own own_units=142 own_pcm=573440 "
+                require("stream-aac gen=30 sess=1 advert=aac path=own own_units=142 own_pcm=573440 own_skip=0 "
                         "own_first_ms=122 own_err=0 own_wait=0 rescued=140 resc_ok=140 resc_wait=0 switch=0 "
                         "switch_why=- verdict=- verdict_why=- offer_why=- session=wireless" in r.logs_only(),
                         "no real own-path stream-aac row:\n" + r.logs_only()[-1500:])
@@ -930,7 +957,7 @@ def exercise(r, args, product, scenario):
                 (r.rig.tmp / "waa-aac/state").write_text(
                     V3_NOOUT.replace("sess=1", "sess=2").replace("verdict_ms=12345", "verdict_ms=12346"))
                 wait_for(lambda: mode.read_text() == "stock\nwhy=aac-dead\n", 3)
-                require("stream_verdict why=own-noout strike=2 at=12346 session=wireless" in r.logs_only()[second.dm:],
+                require("stream_verdict why=own-noout first_why=own-noout strike=2 at=12346 session=wireless" in r.logs_only()[second.dm:],
                         "the second boot did not lower the mode:\n" + r.logs_only()[second.dm:][-1500:])
                 print("STREAM E2-aac-noout: second boot, strike 2 -> stock why=aac-dead", flush=True)
             if r.variant == "E2-aac-pcm":
@@ -1061,7 +1088,7 @@ def main():
         parser.add_argument("--" + name, required=True, type=Path)
     for name in ("qemu", "proot", "cross"):
         parser.add_argument("--" + name, required=True)
-    scenarios = ["E1", "E2", "E2-aac", "E2-aac-noout", "E2-aac-pcm", "E2-aac-wired", "E2-aac-fail", "E3", "E4", "E5a", "E5b", "E5c",
+    scenarios = ["E1", "E2", "E2-aac", "E2-aac-noout", "E2-aac-pcm", "E2-aac-wired", "E2-aac-fail", "E2-aac-repair", "E3", "E4", "E5a", "E5b", "E5c",
                  "E6-armed", "E6", "E7-late-hf", "E7-no-hf", "E8-late-video", "E8-slow-bca", "E9-daemon-pause",
                  "E10-hf-withdrawn", "E10-hf-recovers"]
     parser.add_argument("--scenarios", nargs="+", choices=scenarios, default=scenarios)

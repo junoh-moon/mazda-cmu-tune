@@ -31,19 +31,33 @@ long snd_pcm_writei(void *pcm, const void *buf, unsigned long frames)
         name = (nfn)dlsym(RTLD_DEFAULT, "snd_pcm_name");
         bytes = (bfn)dlsym(RTLD_DEFAULT, "snd_pcm_frames_to_bytes");
     }
-    struct timespec t = {(time_t)(frames / 48000), (long)(frames % 48000) * 20833L};
-    nanosleep(&t, 0);
+    /* paced by the clock, per handle: the write of frame f is due at the handle's first write + f / 48000 s (a sleep
+     * per write would drift: under qemu the write itself takes time, the device would run slow and a player's queue
+     * would grow without end) */
+    static struct { void *pcm; long long t0, frames; } h[8];
+    int k = 0;
+    while (k < 8 && h[k].pcm && h[k].pcm != pcm) k++;
+    if (k == 8) k = 0;
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    long long ns = (long long)now.tv_sec * 1000000000LL + now.tv_nsec;
+    if (h[k].pcm != pcm || ns - (h[k].t0 + h[k].frames * 1000000000LL / 48000) > 200000000LL)
+        h[k].pcm = pcm, h[k].t0 = ns, h[k].frames = 0; /* a new handle, or idle (an underrun): the clock again */
+    h[k].frames += (long long)frames;
+    long long due = h[k].t0 + h[k].frames * 1000000000LL / 48000;
+    if (due > ns) {
+        struct timespec t = {(time_t)((due - ns) / 1000000000LL), (long)((due - ns) % 1000000000LL)};
+        nanosleep(&t, 0);
+    }
+    /* one zeroed buffer, never written and never freed: two sink threads (the rescue and the AAC player) write to the
+     * media device at once (a buffer reallocated per call was freed under the other thread: heap corruption) */
+    static const char z[1 << 18];
     static int zero = -1;
-    static char *z;
-    static size_t zn;
     if (zero < 0) zero = getenv("WAA_ZERO_MEDIA") != 0;
     if (zero && buf && name && bytes) {
         const char *nm = name(pcm);
         long b = bytes(pcm, (long)frames);
-        if (nm && !strcmp(nm, "androidautoMainAudio") && b > 0) {
-            if ((size_t)b > zn) { free(z); z = calloc(1, (size_t)b); zn = z ? (size_t)b : 0; }
-            if (z) buf = z;
-        }
+        if (nm && !strcmp(nm, "androidautoMainAudio") && b > 0 && (size_t)b <= sizeof z) buf = z;
     }
     long r = next(pcm, buf, frames);
     if (fd >= 0 && r > 0 && name && bytes && buf) {

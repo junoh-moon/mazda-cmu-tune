@@ -115,6 +115,10 @@
 #define NOT_PLAYING_MS 5000 /* a Start's audio not PLAYING by then: the daemon's aac-not-playing (daemon/stream.c) */
 
 static pthread_mutex_t g_mx = PTHREAD_MUTEX_INITIALIZER;
+/* held only across the stock stop calls of stream 0xa03 (the rescue player, then the AAC player), never together with
+ * g_mx: the stock players of the stream share one retry list, and the session-end stop (session thread: exe 0x35c68
+ * -> 0x4571c -> 0x45740) and the phone's Stop (media work thread) must not run them at once (Opus F4) */
+static pthread_mutex_t g_stop_mx = PTHREAD_MUTEX_INITIALIZER;
 static struct {
     unsigned aac_players, pcm_media_players, pcm_media_pushes, starts, configs, bad_config, no_config, wrapped, adts,
         oversize, push_fail, errors, playing, gap_short, gap_long, defaulted,
@@ -194,16 +198,22 @@ static struct {
     long long own_first_ms;          /* first unit -> first decoded PCM, -1 none */
     long long first_write_ms;        /* first unit -> first non-zero write to the media device, -1 none */
     unsigned resc_ok, resc_wait;     /* rescue pushes taken / refused (-2) */
-    unsigned start_ok;               /* ... taken in the latest Start */
+    int act;                         /* the latest Start: the rescue player's activation byte was seen set */
+    unsigned long long nz_act;       /* the latest Start: non-zero PCM handed over since the activation (own_nz) */
+    unsigned long long nz0;          /* ... non-zero PCM decoded (own_nz0) */
+    unsigned handed;                 /* ... buffers handed to the rescue player */
+    unsigned start_pushes;           /* ... pushes to it (the gates' WAA_REFUSE_AFTER) */
+    unsigned long long skip_bytes;   /* decoded PCM discarded to keep the newest (own_skip, in units) */
     unsigned own_drop;               /* units never decoded: over the bound, no pipeline, or left in one at its end */
     unsigned own_q_max;              /* largest units fed minus units decoded */
     unsigned own_rebuild;            /* pipelines rebuilt after a failure */
+    const char *own_fail;            /* the reason of the session's latest pipeline failure, "-" none */
     unsigned xrun;                   /* writes to the media device answered -EPIPE */
     unsigned long long cpu_us;       /* the own streaming threads' CPU (deltas) + the feeding of appsrc */
     unsigned long long stop_ms_max;  /* the longest Stop of the AAC player (both stock stops, rescue first) */
     unsigned win_units;              /* what decided the verdict: units */
     unsigned long long win_out;      /* ... and the output (PCM bytes; not-routed: device frames) */
-    unsigned long long nz, dev_nz;   /* the latest Start: non-zero decoded PCM bytes; non-zero media device frames */
+    unsigned long long dev_nz;       /* the latest Start: non-zero frames at the media device */
     unsigned own_aff;                /* the own streaming thread's CPU mask */
     char own_sched[16];              /* its policy/priority as it began (README "Scheduling") */
 } S;
@@ -221,8 +231,12 @@ static struct {
     unsigned o_fed, o_since;
     unsigned long long o_out;
     long long o_since_ms;
-    int o_retry, o_off;        /* this Start: a rebuild was made (no PCM since); no pipeline until the next Start */
+    int o_off;                 /* a Stop came: no pipeline until the next Start */
+    int rebuild;               /* a failure wants a rebuild: 1 at once, 2 once WIN units came since the previous one */
+    unsigned streak;           /* failures in a row this session (a pipeline that gave HEALTHY units' worth ends it) */
+    unsigned rx, rb_rx;        /* units received this session; at the latest rebuild */
     int task_seen;             /* the pipeline's streaming thread was seen (own_probe) */
+    long long cb_ms;           /* the previous decoded buffer (own_buffer) */
     long long cpu_at;          /* its CPU clock at the last sample */
 } M;
 static volatile int g_rescue_building; /* g_mx: the rescue player's stock init runs on g_rescue_thread */
@@ -311,6 +325,13 @@ __attribute__((constructor)) static void resolve(void)
     void *h = dlopen(PLAYER_LIB, RTLD_NOW | RTLD_NOLOAD);
     l_init = h ? (init_fn)dlsym(h, "gst_media_audio_player_init") : 0;
     if (h) dlclose(h);
+    /* priority inheritance: real-time stock threads (the media work thread's push hook, SCHED_FIFO 15 on the car) take
+     * g_mx too, and a normal-policy thread (the decode thread) may hold it across the state file write (Fable F3) */
+    pthread_mutexattr_t ma;
+    if (!pthread_mutexattr_init(&ma)) {
+        if (!pthread_mutexattr_setprotocol(&ma, PTHREAD_PRIO_INHERIT)) pthread_mutex_init(&g_mx, &ma);
+        pthread_mutexattr_destroy(&ma);
+    }
     C.verdict = C.verdict_why = "-";
     S.own_first_ms = S.first_write_ms = -1;
     strcpy(S.own_sched, "-");
@@ -326,7 +347,7 @@ static void publish_locked(void)
 {
     g_published = mono_ms();
     /* The daemon reads the whole state line into 2048 bytes (SPEC3). With every count saturated at 7 digits (U7) and
-     * every 64-bit value at 10 (L10) the line is at most 1241 bytes (gate.py state_width). switch=0 switch_why=- are
+     * every 64-bit value at 10 (L10) the line is at most 1293 bytes (gate.py state_width). switch=0 switch_why=- are
      * constants: v3 has no second path (they stay for the daemon's parser). */
     char b[2048];
 #define U7(x) ((unsigned)(x) > 9999999u ? 9999999u : (unsigned)(x))
@@ -340,8 +361,8 @@ static void publish_locked(void)
         "unknown_media_pushes=%u unplayed=%u own_units=%u own_pcm=%lld own_err=%u own_first_ms=%lld rescued=%u "
         "switch=0 verdict_ms=%lld start_ms=%lld playing_ms=%lld gap_max=%lld gap_at=%lld unit_ms=%lld wait_run=%u "
         "armed=%d offer=%s first=%s asc=%s advert=%s path=%s verdict=%s playing=%u resc_ok=%u resc_wait=%u "
-        "own_drop=%u own_cpu_ms=%u first_write_ms=%lld switch_why=- verdict_why=%s win_units=%u win_out=%lld "
-        "advert_req=%s own_rebuild=%u stop_ms_max=%lld dev_nz=%lld own_nz=%u own_q_max=%u xrun=%u resolved=%d "
+        "own_drop=%u own_skip=%u own_cpu_ms=%u first_write_ms=%lld switch_why=- verdict_why=%s win_units=%u win_out=%lld "
+        "advert_req=%s own_rebuild=%u own_fail=%s stop_ms_max=%lld dev_nz=%lld own_nz=%u own_nz0=%u own_q_max=%u xrun=%u resolved=%d "
         "aac_players=%u configs=%u offer_why=%s own_wait=%u own_aff=0x%x own_sched=%s\n",
         pid, pid, U7(S.sess), U7(C.starts), U7(C.wrapped), U7(C.errors), U7(C.push_fail), U7(C.oversize),
         U7(C.no_config), U7(C.bad_config), U7(C.pcm_media_players), U7(C.pcm_media_pushes), L10(C.aac_bytes),
@@ -351,10 +372,10 @@ static void publish_locked(void)
         L10(C.verdict_ms), L10(C.start_ms), L10(C.playing_ms), L10(C.gap_max), L10(C.gap_at),
         L10(C.unit_ms), U7(C.wait_run), g_slot.player != 0, g_offer == 1 ? "aac" : g_offer == 2 ? "stock" : "-",
         g_offer != 1 ? "-" : g_first ? "aac" : "pcm", C.asc[0] ? C.asc : "-", g_advert_name[g_advert],
-        g_path_name[path], C.verdict, U7(C.playing), U7(S.resc_ok), U7(S.resc_wait), U7(S.own_drop), U7(cpu),
+        g_path_name[path], C.verdict, U7(C.playing), U7(S.resc_ok), U7(S.resc_wait), U7(S.own_drop), U7(S.skip_bytes / UNIT_PCM), U7(cpu),
         L10(S.first_write_ms), C.verdict_why, U7(S.win_units), L10(S.win_out),
-        g_advert_req == g_advert ? "-" : g_advert_name[g_advert_req], U7(S.own_rebuild), L10(S.stop_ms_max),
-        L10(S.dev_nz), U7(S.nz / UNIT_PCM), U7(S.own_q_max), U7(S.xrun), n_push && n_play && n_watch && n_parse,
+        g_advert_req == g_advert ? "-" : g_advert_name[g_advert_req], U7(S.own_rebuild), S.own_fail ? S.own_fail : "-", L10(S.stop_ms_max),
+        L10(S.dev_nz), U7(S.nz_act / UNIT_PCM), U7(S.nz0 / UNIT_PCM), U7(S.own_q_max), U7(S.xrun), n_push && n_play && n_watch && n_parse,
         U7(C.aac_players), U7(C.configs), g_offer_why, U7(C.own_wait), S.own_aff, S.own_sched);
 #undef U7
 #undef L10
@@ -465,22 +486,37 @@ static int slot_take(void *p)
  * the rescue PCM player; the stock AAC player is never fed. A fresh pipeline at the first unit after every Start.
  * Failure of a pipeline, judged only on what we observe and only when a unit arrives: a bus ERROR of our pipeline;
  * before its first PCM, 141 units offered and 8 s since its first unit; after it, 141 units offered and 3 s since the
- * last PCM; it cannot be built. A failure rebuilds the pipeline at once; a rebuilt pipeline that fails before any PCM
- * gives the verdict (and no pipeline until the next Start). Not routed: in one Start, non-zero decoded PCM while the
- * media device got no non-zero frame: 235 units' worth when the rescue player took buffers (or was activated), 470
- * when it refused every push: the verdict. Over 141 undecoded units a unit is dropped.
+ * last PCM; it cannot be built. Every failure rebuilds (the first of a streak at once, then at most one per 141 units);
+ * the verdict at a streak of 2 when the failing pipeline gave no PCM, or of 4 (own_fail). Not routed (the media device
+ * got no non-zero frame in the Start): 235 units' worth of non-zero PCM handed to the rescue player since its activation,
+ * or, never activated, 600 units' worth decoded. Over 141 undecoded units a unit is dropped; over 47, and beyond 50
+ * buffers per Start while the rescue player is not activated, the decoded PCM is discarded (the newest is kept).
  * PCM sent into the AAC sink (a buffer no AAC-LC unit can be) goes to the rescue player (path pcm). */
 #ifndef WAA_OWN_CHAIN /* only the gates' fault builds change it (Makefile OWN_CHAIN) */
 #define WAA_OWN_CHAIN "aacparse ! beepdec ! audioresample"
 #endif
-#ifndef WAA_COLD_MS /* only the gates' fault build: the streaming thread stalls this long at its first buffer */
+#ifndef WAA_COLD_MS /* the gates' fault builds only: the streaming thread stalls this long at its first buffer; */
 #define WAA_COLD_MS 0
 #endif
+#ifndef WAA_STALL_AFTER /* every pipeline stops giving PCM after this many buffers; */
+#define WAA_STALL_AFTER 0
+#endif
+#ifndef WAA_FAIL_FIRST /* the first this many pipelines of the process never give PCM; */
+#define WAA_FAIL_FIRST 0
+#endif
+#ifndef WAA_REFUSE_AFTER /* the rescue push refuses from the n-th push of a Start on */
+#define WAA_REFUSE_AFTER 0
+#endif
+static unsigned g_pipes; /* g_mx: pipelines built in this process (the gates' WAA_FAIL_FIRST) */
 #define OWN_CAPS "audio/x-raw-int,rate=48000,width=16,depth=16,channels=2,signed=true,endianness=1234"
-#define WIN 141          /* units: about 3 s of media (the evidence window, and the undecoded bound) */
+#define WIN 141          /* units: about 3 s of media (the evidence window, the undecoded bound, the rebuild pace) */
+#define SKIP 47          /* undecoded units above which decoded PCM is discarded, not pushed (1 s) */
+#define HEALTHY 1410     /* units' worth of PCM (30 s) from one pipeline that ends a failure streak */
 #define FIRST_MS 8000    /* before the first PCM: wall time a cold decoder gets (a codec library read from flash) */
 #define STALL_MS 3000    /* after it: wall time since the last PCM */
-#define ROUTED 235       /* units' worth of non-zero decoded PCM (about 5 s; 10 s when every push was refused) */
+#define ROUTED 235       /* units' worth of non-zero PCM handed over since the activation (about 5 s) */
+#define UNROUTED 600     /* units' worth of non-zero PCM decoded without any activation (12.8 s; README "Not routed") */
+#define HOLD 50          /* buffers handed to a rescue player that is not activated, per Start */
 #define PCM_MIN 2048     /* a raw AAC-LC stereo unit is at most 2 x 6144 bits = 1536 bytes: anything longer is PCM */
 #define GST_STATE_NULL 1
 #define GST_STATE_PLAYING_ 4
@@ -557,18 +593,26 @@ static int rescue_live(void)
 /* PCM bytes into the rescue player. The stock push answers 0 (taken) or -2: not taken now, kept with the newest 50
  * buffers of the stream for later, after sleeping 200 ms (the first time) or 40 ms on the calling thread
  * (libaap_adplayer.so push_buffer 0x3e18). Taken and refused are only counted: a refusal is no fault by itself. */
-static int rescue_push(const uint8_t *d, size_t n)
+static int rescue_push(const uint8_t *d, size_t n, int sound)
 {
     pthread_mutex_lock(&g_mx);
     void *pcm = M.pcm[0];
     int hp = (int)(intptr_t)M.pcm[1];
     pthread_mutex_unlock(&g_mx);
     if (!pcm) return -2;
+#if WAA_REFUSE_AFTER /* the gates' fault build: from the n-th push of a Start on, refused as by the stock push */
+    pthread_mutex_lock(&g_mx);
+    int refuse = ++S.start_pushes > WAA_REFUSE_AFTER;
+    pthread_mutex_unlock(&g_mx);
+    int r = refuse ? (usleep(40000), -2) : n_push(pcm, hp, d, n, 0, 0);
+#else
     int r = n_push(pcm, hp, d, n, 0, 0);
+#endif
     int e = errno;
     pthread_mutex_lock(&g_mx);
     if (r) S.resc_wait++, C.own_wait++;
-    else S.resc_ok++, S.start_ok++;
+    else S.resc_ok++;
+    (void)sound;
     count_locked(&C.rescued, 0); /* published at most ~1/s */
     pthread_mutex_unlock(&g_mx);
     errno = e;
@@ -589,9 +633,12 @@ static int own_probe(void *pad, void *buf, void *user)
 {
     (void)pad; (void)buf; (void)user;
     pthread_mutex_lock(&g_mx);
-    int first = !M.task_seen;
-    M.task_seen = 1;
+    int first = !M.task_seen, seen = ++M.task_seen;
+    unsigned pipes = g_pipes;
     pthread_mutex_unlock(&g_mx);
+    (void)seen; (void)pipes;
+    if (WAA_STALL_AFTER && seen > WAA_STALL_AFTER) return 0; /* the gates' stalling decoder: buffers dropped */
+    if (WAA_FAIL_FIRST && pipes <= WAA_FAIL_FIRST) return 0;  /* the gates' decoder that fails its first pipelines */
     if (!first) return 1;
     char sched[16];
     unsigned aff = 0;
@@ -621,11 +668,29 @@ static int own_buffer(void *sink, void *user)
     if (S.own_first_ms < 0 && M.first_ms) { S.own_first_ms = now - M.first_ms; g_dirty = 1; }
     C.own_pcm += n;
     M.o_out += n;
-    if (n) M.o_since = 0, M.o_since_ms = 0, M.o_retry = 0; /* progress: a fresh stall window; a rebuild that works */
-    if (i < n) S.nz += n;                               /* decoded sound (not silence) this Start */
+    if (n) M.o_since = 0, M.o_since_ms = 0; /* progress: a fresh stall window */
+    if (M.o_out >= (unsigned long long)HEALTHY * UNIT_PCM) M.streak = 0;
+    /* keep the newest: while more than SKIP units wait undecoded (a cold decoder, a burst, refusals), the decoded PCM
+     * is discarded here, not pushed (no refusal sleep either): the decoder catches up and the rescue player gets the
+     * freshest second */
+    unsigned dec = (unsigned)(M.o_out / UNIT_PCM);
+    int act = M.pcm[0] && ((const volatile uint8_t *)M.pcm[0])[ACTIVATED]; /* the audio manager's activation */
+    if (act) S.act = 1;
+    /* ... and while the rescue player is not activated, at most HOLD buffers per Start: on a session's first Start
+     * the stock push accepts and keeps everything before the activation (no bound), on a later one it refuses and
+     * keeps the newest 50 (Fable F2) */
+    /* catching up only: a decoder that delivers faster than twice real time (a cold start, a burst); a decoder that is
+     * slower than the stream keeps everything it decodes (the feed-side bound drops then) */
+    int fast = M.cb_ms && now - M.cb_ms < 10;
+    M.cb_ms = now;
+    int skip = (M.o_fed > dec + SKIP && fast) || (!act && S.handed >= HOLD);
+    if (skip) S.skip_bytes += n;
+    else S.handed++;
+    if (i < n) S.nz0 += n;                               /* decoded sound this Start (rule b) */
+    if (i < n && !skip && S.act) S.nz_act += n;          /* ... handed over since the activation (rule a) */
     cpu_locked();
     pthread_mutex_unlock(&g_mx);
-    if (n) rescue_push(d, n);
+    if (n && !skip) rescue_push(d, n, i < n);
     G.mini_unref(buf);
     return 0; /* GST_FLOW_OK */
 }
@@ -648,7 +713,7 @@ static void own_destroy(void)
     S.own_drop += M.o_fed > dec ? M.o_fed - dec : 0;
     M.o_fed = M.o_since = M.task_seen = 0;
     M.o_out = 0;
-    M.o_since_ms = M.cpu_at = 0;
+    M.o_since_ms = M.cpu_at = M.cb_ms = 0;
     pthread_mutex_unlock(&g_mx);
 }
 /* g_mx NOT held. 0 the pipeline runs, -1 it could not be built */
@@ -680,6 +745,7 @@ static int own_create(void)
     void *bus = G.get_bus(pipe);
     pthread_mutex_lock(&g_mx);
     M.pipe = pipe; M.src = src; M.sink = sink; M.bus = bus;
+    g_pipes++;
     pthread_mutex_unlock(&g_mx);
     if (G.set_state(pipe, GST_STATE_PLAYING_) == 0) { /* GST_STATE_CHANGE_FAILURE */
         own_destroy();
@@ -698,30 +764,40 @@ static int own_error(void)
     if (m) G.mini_unref(m);
     return m != 0;
 }
-/* A pipeline for this Start: built (why 0), or after a failure (why) rebuilt once. A rebuilt pipeline that failed
- * before any PCM, or a rebuild that cannot be built, gives the verdict, and no pipeline runs until the next Start. */
-static void own_ensure(const char *why, unsigned wu, unsigned long long wo, long long now)
+/* g_mx NOT held. The running pipeline failed (why): it goes; the session's failure streak grows (a pipeline that gave
+ * HEALTHY units' worth of PCM ended it); the verdict at a streak of 2 when the failing pipeline gave no PCM at all, or
+ * at 4 (pipelines that play a little and die again and again). The first rebuild of a streak comes at once, the
+ * next ones at most one per 141 units received since the previous rebuild (the units between are dropped). */
+static void own_fail(const char *why, unsigned wu, unsigned long long wo, long long now)
 {
-    for (;;) {
-        if (why) {
-            own_destroy();
-            pthread_mutex_lock(&g_mx);
-            int retry = !M.o_retry && C.verdict[0] == '-'; /* after a verdict: no counting, no pipeline this Start */
-            if (retry) S.own_rebuild++, M.o_retry = 1;
-            else {
-                if (M.o_retry) verdict_locked("aac-dead", why, wu, wo, now);
-                M.o_off = 1;
-            }
-            g_dirty = 1;
-            pthread_mutex_unlock(&g_mx);
-            if (!retry) return;
-        }
-        if (!rescue_live() && !own_create()) return;
-        pthread_mutex_lock(&g_mx);
-        C.own_err++;
-        pthread_mutex_unlock(&g_mx);
-        why = "own-build", wu = 0, wo = 0;
-    }
+    pthread_mutex_lock(&g_mx);
+    int none = !M.o_out;
+    pthread_mutex_unlock(&g_mx);
+    own_destroy();
+    pthread_mutex_lock(&g_mx);
+    S.own_fail = why;
+    M.streak++;
+    if ((M.streak >= 2 && none) || M.streak >= 4) verdict_locked("aac-dead", why, wu, wo, now);
+    M.rebuild = M.streak > 1 ? 2 : 1; /* 1: at once; 2: once WIN units have come since the previous rebuild */
+    g_dirty = 1;
+    pthread_mutex_unlock(&g_mx);
+}
+/* g_mx NOT held. A pipeline now: the first of a Start, or a rebuild after a failure (own_rebuild) */
+static void own_build(long long now)
+{
+    pthread_mutex_lock(&g_mx);
+    if (M.rebuild) S.own_rebuild++, M.rb_rx = M.rx, M.rebuild = 0;
+    pthread_mutex_unlock(&g_mx);
+    if (!rescue_live() && !own_create()) return;
+    pthread_mutex_lock(&g_mx);
+    C.own_err++;
+    pthread_mutex_unlock(&g_mx);
+    own_fail("own-build", 0, 0, now);
+}
+/* g_mx held: a pipeline may be built at this unit (none runs, no Stop since the Start, any rebuild allowed) */
+static int build_due_locked(void)
+{
+    return !M.src && !M.o_off && (M.rebuild != 2 || M.rx - M.rb_rx >= WIN);
 }
 /* One ADTS frame of the AAC player p (an AAC offer): into the own pipeline, or dropped; aap_service gets 0 (taken). */
 static void deliver(void *p, const uint8_t *f, size_t n, long long now)
@@ -735,9 +811,10 @@ static void deliver(void *p, const uint8_t *f, size_t n, long long now)
         M.path = S.path = PATH_OWN;
         publish_locked();
     }
-    int build = !M.src && !M.o_off;
+    M.rx++;
+    int build = build_due_locked();
     pthread_mutex_unlock(&g_mx);
-    if (build) own_ensure(0, 0, 0, now);
+    if (build) own_build(now);
     int bad = own_error();
     pthread_mutex_lock(&g_mx);
     const char *why = 0;
@@ -752,14 +829,23 @@ static void deliver(void *p, const uint8_t *f, size_t n, long long now)
     if (bad) C.own_err++;
     unsigned wu = M.o_since;
     unsigned long long wo = M.o_out;
-    /* not routed: sound decoded, none at the media device; the player took buffers (or was activated): 235 units'
-     * worth; it refused every push of this Start: 470 (the phone streams audible media only after the head unit
-     * granted it focus, and a withdrawn focus reaches the players as the phone's Stop) */
-    int taken = S.start_ok || (M.pcm[0] && ((const volatile uint8_t *)M.pcm[0])[ACTIVATED]);
-    if (C.verdict[0] == '-' && !S.dev_nz && S.nz >= (unsigned long long)(taken ? ROUTED : 2 * ROUTED) * UNIT_PCM)
-        verdict_locked("aac-dead", "not-routed", (unsigned)(S.nz / UNIT_PCM), S.dev_nz, now);
+    /* not routed, keyed on the rescue player's activation byte (0x69; acceptance proves nothing: on a session's first
+     * Start the stock push accepts everything before the activation), while the media device got no non-zero frame in
+     * this Start: (a) activated: ROUTED units' worth of non-zero PCM handed to it since the byte was first seen set;
+     * (b) never activated in this Start: UNROUTED units' worth of non-zero PCM decoded (handed over, refused or
+     * skipped). The phone streams audible media only after the head unit granted it focus, and a withdrawn focus
+     * reaches the players as the phone's Stop. */
+    unsigned long long nz = S.act ? S.nz_act : S.nz0, dev = __sync_fetch_and_add(&S.dev_nz, 0);
+    if (C.verdict[0] == '-' && !dev && nz >= (unsigned long long)(S.act ? ROUTED : UNROUTED) * UNIT_PCM)
+        verdict_locked("aac-dead", "not-routed", (unsigned)(nz / UNIT_PCM), dev, now);
     pthread_mutex_unlock(&g_mx);
-    if (why) own_ensure(why, wu, wo, now);
+    if (why) {
+        own_fail(why, wu, wo, now);
+        pthread_mutex_lock(&g_mx);
+        build = build_due_locked();
+        pthread_mutex_unlock(&g_mx);
+        if (build) own_build(now);
+    }
     pthread_mutex_lock(&g_mx);
     unsigned dec = (unsigned)(M.o_out / UNIT_PCM), queued = M.o_fed > dec ? M.o_fed - dec : 0;
     void *src = queued < WIN ? M.src : 0; /* the bound: a unit that would exceed it is dropped */
@@ -801,13 +887,13 @@ static int pcm_into_aac(void *p, const uint8_t *d, size_t n, long long now)
         publish_locked();
         pthread_mutex_unlock(&g_mx);
     }
-    return rescue_push(d, n);
+    return rescue_push(d, n, 0);
 }
 
 EXPORT int gst_media_audio_player_play(void *p, int hi, int a, int b)
 {
     if (!n_play) return -2;
-    int e = errno;
+    int e = errno, stale = 0;
     int activate = slot_take(p);
     pthread_mutex_lock(&g_mx);
     int k = find_locked(p);
@@ -821,11 +907,14 @@ EXPORT int gst_media_audio_player_play(void *p, int hi, int a, int b)
         g_p[k].dflt = 0;
         C.start_ms = now;
         C.unit_ms = 0;
-        M.o_retry = M.o_off = 0; /* a fresh pipeline at this Start's first unit, with its own rebuild */
-        S.nz = S.dev_nz = 0;     /* the routing evidence of this Start */
-        S.start_ok = 0;
+        M.o_off = 0;             /* a fresh pipeline at this Start's first unit */
+        stale = M.pipe != 0;     /* a Start without a Stop before it: the live pipeline goes first */
+        if (M.rebuild == 2) M.rebuild = 1;
+        S.dev_nz = S.nz_act = S.nz0 = 0; /* the routing evidence of this Start */
+        S.act = 0, S.handed = 0, S.start_pushes = 0;
     }
     pthread_mutex_unlock(&g_mx);
+    if (stale) own_destroy(); /* fresh evidence for this Start: the next unit builds a new pipeline */
     errno = e;
     int r = n_play(p, hi, a, b);
     if (aac && !r) { /* counted only when the stock play took it (it refuses a null handle or a player without a
@@ -988,7 +1077,9 @@ static void session_retire(void)
     int hp = (int)(intptr_t)M.pcm[1];
     pthread_mutex_unlock(&g_mx);
     if (pcm) {
+        pthread_mutex_lock(&g_stop_mx);
         n_stop(pcm, hp);
+        pthread_mutex_unlock(&g_stop_mx);
         n_deinit(pcm, hp);
     }
     pthread_mutex_lock(&g_mx);
@@ -1082,14 +1173,16 @@ EXPORT long snd_pcm_writei(void *pcm, const void *buf, unsigned long frames)
             long b = r > 0 ? n_f2b(pcm, r) : 0, i = 0;
             const uint8_t *d = buf;
             while (i < b && !d[i]) i++;
-            if (r == -EPIPE || i < b) {
-                pthread_mutex_lock(&g_mx);
-                if (r == -EPIPE) S.xrun++;
-                else {
-                    S.dev_nz += (unsigned long long)r;
+            /* on the stock audio sink thread (real time on the car): atomic counts, the adapter's lock only for the
+             * session's one first-write stamp (Fable F3) */
+            if (r == -EPIPE) __sync_fetch_and_add(&S.xrun, 1);
+            else if (i < b) {
+                __sync_fetch_and_add(&S.dev_nz, (unsigned long long)r);
+                if (S.first_write_ms < 0) {
+                    pthread_mutex_lock(&g_mx);
                     if (S.first_write_ms < 0 && M.first_ms) S.first_write_ms = mono_ms() - M.first_ms;
+                    pthread_mutex_unlock(&g_mx);
                 }
-                pthread_mutex_unlock(&g_mx);
             }
         }
     }
@@ -1098,8 +1191,8 @@ EXPORT long snd_pcm_writei(void *pcm, const void *buf, unsigned long frames)
 }
 
 /* ---- Stop and deinit of the session's AAC player: the own pipeline and the rescue player follow --------------- */
-/* Stop (the phone's pause; a mute press on this car): the own pipeline goes (a fresh one at the next unit); the
- * rescue player is stopped first, then the AAC player, on this one thread: the stock players of stream 0xa03 share one
+/* Stop (the phone's pause; a mute press on this car): the own pipeline goes (a fresh one at the next Start's first
+ * unit); the rescue player is stopped first, then the AAC player, on this one thread, under g_stop_mx: the stock players of stream 0xa03 share one
  * retry list (libaap_adplayer.so listGstBufMedia, drained by a stop and a push), so no two stock operations on it may
  * run at once (Codex R01). The path, the counts and the verdict stay for the session. */
 EXPORT int gst_media_audio_player_stop(void *p, int hi)
@@ -1111,13 +1204,17 @@ EXPORT int gst_media_audio_player_stop(void *p, int hi)
     int mine = p && p == M.aac;
     void *pcm = mine && M.live ? M.pcm[0] : 0;
     int hp = (int)(intptr_t)M.pcm[1];
-    if (mine) M.live = 0;
+    if (mine) M.live = 0, M.o_off = 1; /* no pipeline until the next Start (a unit queued behind the Stop) */
     pthread_mutex_unlock(&g_mx);
     if (mine) own_destroy();
+    const uint32_t *c = player_cfg(p);
+    int media = c && c[4] == MEDIA;
+    if (media) pthread_mutex_lock(&g_stop_mx); /* the session-end stop (session thread) and the phone's (work thread) */
     if (pcm) n_stop(pcm, hp);
     errno = e;
     int r = n_stop(p, hi);
     e = errno;
+    if (media) pthread_mutex_unlock(&g_stop_mx);
     if (mine) {
         long long ms = mono_ms() - t0;
         pthread_mutex_lock(&g_mx);

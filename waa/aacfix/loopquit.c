@@ -14,8 +14,9 @@
  * returns to its is_running check and leaves. For every caller in the process: the race is GLib's, not the player's,
  * and a spare wake-up is harmless to any loop (the callback does nothing and removes the source).
  *
- * Lifetime: the caller holds the loop, and the loop holds a reference to its context, during the call, so the context
- * is alive at the attach. Afterwards the source belongs to the context: when the context's last reference goes,
+ * Lifetime: the context is taken from the loop BEFORE the real quit and held by a reference of ours across the quit and
+ * the attach (Fable N3): the loop is never read after the quit, so a caller that let the loop go as soon as its thread
+ * left could not make us touch a freed loop or context (today's callers keep the loop until after their join). Afterwards the source belongs to the context: when the context's last reference goes,
  * GLib destroys its sources with it (no callback after that); a context that is never iterated again just keeps one
  * small source. The callback lives in this library, which is preloaded and never unloaded.
  * GLib is resolved from the global scope at the first quit (no NEEDED of ours); when any symbol is missing, only the
@@ -35,6 +36,8 @@ static struct {
     void (*set_callback)(void *src, int (*fn)(void *), void *data, void (*notify)(void *));
     unsigned (*attach)(void *src, void *ctx);
     void (*unref)(void *src);
+    void *(*ctx_ref)(void *ctx);
+    void (*ctx_unref)(void *ctx);
 } L;
 
 static int wake_once(void *data)
@@ -52,7 +55,9 @@ static void resolve(void)
                                                                                          "g_source_set_callback");
     L.attach = (unsigned (*)(void *, void *))dlsym(RTLD_DEFAULT, "g_source_attach");
     L.unref = (void (*)(void *))dlsym(RTLD_DEFAULT, "g_source_unref");
-    L.ok = L.get_context && L.timeout_new && L.set_callback && L.attach && L.unref;
+    L.ctx_ref = (void *(*)(void *))dlsym(RTLD_DEFAULT, "g_main_context_ref");
+    L.ctx_unref = (void (*)(void *))dlsym(RTLD_DEFAULT, "g_main_context_unref");
+    L.ok = L.get_context && L.timeout_new && L.set_callback && L.attach && L.unref && L.ctx_ref && L.ctx_unref;
 }
 
 EXPORT void g_main_loop_quit(void *loop)
@@ -60,12 +65,15 @@ EXPORT void g_main_loop_quit(void *loop)
     static pthread_once_t once = PTHREAD_ONCE_INIT;
     pthread_once(&once, resolve);
     if (!L.quit) return; /* no GLib in the process: nothing can have made a loop */
+    void *ctx = L.ok && loop ? L.get_context(loop) : 0; /* before the quit, with a reference of ours */
+    if (ctx) L.ctx_ref(ctx);
     L.quit(loop);
-    if (!L.ok || !loop) return;
-    void *ctx = L.get_context(loop);
-    void *src = ctx ? L.timeout_new(WAKE_MS) : 0;
-    if (!src) return;
-    L.set_callback(src, wake_once, 0, 0);
-    L.attach(src, ctx);
-    L.unref(src);
+    if (!ctx) return;
+    void *src = L.timeout_new(WAKE_MS);
+    if (src) {
+        L.set_callback(src, wake_once, 0, 0);
+        L.attach(src, ctx);
+        L.unref(src);
+    }
+    L.ctx_unref(ctx);
 }

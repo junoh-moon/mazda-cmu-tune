@@ -179,6 +179,12 @@ def script(path, ops):
             out.append(struct.pack("<I", 0xFFFFFFFE))
         elif op[0] == "activate":  # the audio manager's AudioActive now (after a restart-withheld)
             out.append(struct.pack("<I", 0xFFFFFFFD))
+        elif op[0] == "stop":  # a Stop with no Start after it
+            out.append(struct.pack("<I", 0xFFFFFFFA))
+        elif op[0] == "race-restart":  # two Stops at once (session thread and work thread), then a Start (activated)
+            out.append(struct.pack("<I", 0xFFFFFFF9))
+        elif op[0] == "race-session-end":  # two Stops at once, the deinit, a new session's player (played, activated)
+            out.append(struct.pack("<I", 0xFFFFFFF7))
     path.write_bytes(b"".join(out))
     return path
 
@@ -691,7 +697,7 @@ def main():
                         "-ldl"], check=True)
         lib = args.stock / "usr/lib"
         subprocess.run([cc, *ARM, "-o", str(work / "player"), str(HERE / "player.c"), f"-L{lib}",
-                        f"-L{args.stock}/jci/lib", "-Wl,--no-as-needed", "-laap_adplayer",
+                        f"-L{args.stock}/jci/lib", "-Wl,--no-as-needed", "-laap_adplayer", "-lpthread",
                         # the libraries aap_service links for the player (its NEEDED list)
                         *[str(lib / n) for n in ("libgstreamer-0.10.so.0", "libgstbase-0.10.so.0",
                                                  "libgstapp-0.10.so.0", "libgobject-2.0.so.0", "libglib-2.0.so.0",
@@ -849,7 +855,9 @@ def main():
              f"B4 music, Stop, then a Start with no audio: no first audio for the latest Start: {st}")
         out, st, _ = run_case(args, work, report, "C_adts_stock", f_adts, 1, False)
         sec, hz = tone(out)
-        need(sec > 1.5 and 900 < hz < 1150, f"C ADTS frames, stock player: the tone ({sec:.2f} s at {hz:.0f} Hz)")
+        # the whole 3 s clip at the stock decoder's 44.1 kHz is 2.76 s of 48 kHz-counted samples: with the device paced at
+        # its own rate (alsa_pace.c) all of it plays (2.74 s); paced at 48 kHz the device ran 8.8 % fast and 1.7-2.1 s did
+        need(sec > 2.5 and 900 < hz < 1150, f"C ADTS frames, stock player: the whole tone ({sec:.2f} s at {hz:.0f} Hz)")
         out, st, _ = run_case(args, work, report, "D_adts_aacfix", f_adts, 1, True)
         sec, hz = tone(out)
         need(sec > 1.5 and 900 < hz < 1150 and st.get("adts") == str(n) and st.get("wrapped") == "0"
@@ -898,6 +906,16 @@ def main():
              f"nothing counted but the PCM media player, its pushes and their {p_bytes} bytes, and its non-zero frames "
              f"at the media device from its first push on (dev_nz, first_write_ms); the slot repair armed and idle "
              f"(one media player): {st1}")
+        # P2 (Codex F9): the stock PCM media player resumed (Stop, Start) and sent silence: dev_nz belongs to the latest
+        # Start (reset at its play), so the earlier tone's device frames are not credited to it
+        f_pres = work / "pcm_resume.frames"
+        f_pres.write_bytes(records(work / "pres1.frames", [pcm[i:i + 4096] for i in range(0, 48000 * 4 * 3 // 2, 4096)])
+                           .read_bytes() + struct.pack("<I", 0xFFFFFFFF)
+                           + records(work / "pres2.frames", [bytes(4096)] * 70).read_bytes())
+        _, st, _ = run_case(args, work, report, "P2_pcm_resume_aacfix", f_pres, 3, True)
+        need(st.get("pcm_starts") == "2" and st.get("dev_nz") == "0" and int(st.get("first_write_ms", -1)) >= 0,
+             f"P2 PCM tone, Stop, Start, then silence on the stock PCM media player: dev_nz=0 for the latest Start, the "
+             f"session's first write kept: {st}")
         # M: the phone's PCM media in an aac-mode start (two media players on one configuration block)
         pcm8 = [pcm[i:i + 8192] for i in range(0, len(pcm), 8192)]
         f_pcm8 = records(work / "pcm8.frames", pcm8)
@@ -1042,7 +1060,7 @@ def main():
               and st.get("pi") == "1" and 0 <= num(st, "act_ms") < 3000 and num(st, "act_max") == num(st, "act_ms")
               and num(st, "own_rx") == len(raw) and latched(st) and num(st, "ls_n") == 1
               and num(st, "ls_units") == len(raw) and num(st, "ls_nz") == num(st, "own_nz")
-              and num(st, "ls_nz0") == num(st, "own_nz0") and 0 < num(st, "ls_dev") <= num(st, "dev_nz")
+              and num(st, "ls_nz0") == num(st, "own_nz0") and 0 < num(st, "ls_dev") == num(st, "dev_nz")
               and num(st, "ls_wait") == 0)
         wcase("W2_config", [("u", [asc] + raw)], "libwaa-aacfix.so", "configuration + units: the own path",
               lambda sec, hz, st, cap: own_ok(st) and heard(cap, 2.5) and st.get("configs") == "1"
@@ -1107,6 +1125,18 @@ def main():
               lambda sec, hz, st, cap: st.get("path") == "own" and clean(st) and num(st, "own_rebuild") == 2
               and st.get("own_fail") == "own-error"
               and heard(cap, 30.0))
+        # a long healthy track (76 s, the unmodified library): what must hold on the car. In units, whatever the emulation's
+        # speed: every unit fed, at most one dropped (the last, still undecoded when the Stop destroys the pipeline: W1 shows
+        # the same), nothing skipped, no rebuild, no refusal;
+        # in the capture: the 0.1 s blocks that are not the tone stay within what the 24 junctions of the repeated 3 s
+        # clip explain (its encoder priming at each junction: at most two blocks each, 0.2 s). With the driver paced by the
+        # clock the server shows 2.3 s, one block per junction; a feed 4 % slower than the device (the old sleep per push)
+        # showed 20 s here: 10 ms of the sink's silence about every 0.3 s.
+        wcase("W36_long_healthy", [("u", raw * 25)], "libwaa-aacfix.so",
+              "76 s of the tone, healthy: no skip, no drop but the last unit, no rebuild; 'o' within the clip junctions",
+              lambda sec, hz, st, cap: own_ok(st) and num(st, "own_units") == 25 * len(raw)
+              and num(st, "own_rx") == 25 * len(raw) and num(st, "own_drop") <= 1 and num(st, "own_skip") == 0
+              and num(st, "resc_wait") == 0 and cap.get("o", 99) <= 0.2 * 25 and heard(cap, 70.0))
         wcase("W24_transient", [("u", raw * 7), ("u", raw_b * 2)], "libwaa-aacfix-transient.so",
               "the first two pipelines never output, then the decoder works: verdict own-noout at the 2nd failure, "
               "and the music returns in the same Start",
@@ -1208,7 +1238,67 @@ def main():
               "8192-byte PCM pushed to the AAC player: played through the rescue PCM player (path=pcm)",
               lambda sec, hz, st, cap: heard(cap, 1.5) and st.get("path") == "pcm" and num(st, "rescued") > 30
               and st.get("wrapped") == "0" and clean(st) and 0 <= num(st, "act_ms") < 3000
-              and num(st, "dev_nz") > 0 and num(st, "first_write_ms") >= 0 and st.get("own_rx") == "0")
+              and num(st, "dev_nz") > 0 and num(st, "first_write_ms") >= 0 and st.get("own_rx") == "0"
+              # Codex F9: the activation is seen inside the first push, after the rescue player's construction and play
+              # (the AAC player was activated before it): its stamp is in the later half of that push, not at its entry
+              and sum(pushes(work)[0][0][:2]) / 2000 <= num(st, "start_ms") + num(st, "act_ms") + 1)
+        # Codex F4: PCM into the AAC sink on a session's first Start that is not activated (the stock push accepts and
+        # keeps everything before the activation): at most 50 buffers handed to the rescue player before it, the rest
+        # discarded (own_skip, 4096-byte units) and answered taken; every buffer still in pcm_bytes
+        sine = lambda hz, s: array.array("h", [int(8000 * math.sin(2 * math.pi * hz * i / 48000)) for i in range(48000 * s)
+                                               for _ in (0, 1)]).tobytes()
+        pa = [x[i:i + 8192] for x in (sine(1000, 7),) for i in range(0, len(x), 8192)][:150]
+        pb = [x[i:i + 8192] for x in (sine(1500, 6),) for i in range(0, len(x), 8192)]
+        wcase("W31_pcm_hold", [("u", pa), ("activate",), ("u", pb)], "libwaa-aacfix.so",
+              f"{len(pa)} PCM buffers (1 kHz) into the AAC sink before the activation, then {len(pb)} (1.5 kHz) after "
+              "it: the rescue player is handed 50 before it (the rest own_skip, answered 0), the new tone heard after it",
+              lambda sec, hz, st, cap: st.get("path") == "pcm" and clean(st) and num(st, "rescued") == 50 + len(pb)
+              and num(st, "own_skip") == (len(pa) - 50) * 2 and num(st, "pcm_bytes") == sum(map(len, pa + pb))
+              and cap.get("b", 0) >= 1.5 and cap.get("a", 0) <= 2.6 and num(st, "act_ms") >= 0,
+              extra=("noactive",))
+        # Codex F5: a Stop of the session's AAC player before its first unit, then units (or PCM) queued behind it with no
+        # Start: the Stop is recognised as the session's (its AAC player is known from its play), so nothing is built for
+        # the stopped player (no pipeline, no rescue player): the units are dropped (own_drop), not fed
+        wcase("W32_stop_before_unit", [("stop",), ("u", raw)], "libwaa-aacfix.so",
+              "an empty Start, a Stop, then a track queued behind the Stop: no pipeline, no rescue player",
+              lambda sec, hz, st, cap: st.get("path") == "own" and clean(st) and num(st, "own_units") == 0
+              and num(st, "own_drop") == len(raw) and num(st, "own_rx") == len(raw) and num(st, "rescued") == 0
+              and num(st, "own_rebuild") == 0 and num(st, "stops") == 2 and num(st, "ls_n") == 1, pipelines=False)
+        # ... and PCM into the AAC sink after a Stop: nothing handed to the rescue player until the next Start (own_skip)
+        wcase("W33_pcm_after_stop", [("u", pa[:20]), ("stop",), ("u", pb[:40])], "libwaa-aacfix.so",
+              "20 PCM buffers, a Stop, 40 more queued behind it: the 40 never reach the rescue player",
+              lambda sec, hz, st, cap: st.get("path") == "pcm" and clean(st) and num(st, "rescued") == 20
+              and num(st, "own_skip") == 40 * 2 and num(st, "pcm_bytes") == sum(map(len, pa[:20] + pb[:40]))
+              and cap.get("b", 0) == 0 and num(st, "stops") == 2 and num(st, "ls_n") == 1)
+        # Fable N1 on the real stock library: buffers refused and listed by the stock push (a later Start not activated),
+        # then two Stops at once (the session-end stop inside the phone's Stop), a Start, music; s5 also with units pushed
+        # from another thread through the last Stop and the deinit. Before the fix the second Stop could stop the AAC
+        # player before the rescue player: the listed PCM went into the AAC player's appsrc and its next activation
+        # crashed (5 of 6 runs). s6, the control: the same race at a session end (deinit, a new session's player).
+        # Every run must finish, nothing may enter the AAC player's pipeline, and the music after the race is heard.
+        s5 = [("u", raw[:16]), ("activate",), ("u", raw[16:96]), ("restart-withheld",), ("u", raw[:40]),
+              ("race-restart",), ("u", raw_b[:100]), ("race-restart",), ("u", raw_b[:60])]
+        s6 = [("u", raw[:16]), ("activate",), ("u", raw[16:96]), ("restart-withheld",), ("u", raw[:40]),
+              ("race-session-end",), ("u", raw_b[:150])]
+        for label, ops, extra, runs, least in (("W34_two_stops", s5, ("noactive", "deinitrace"), 6, 3.0),
+                                               ("W35_two_stops_session_end", s6, ("noactive",), 3, 2.5)):
+            frames = script(work / f"{label}.frames", ops)
+            bad = []
+            for i in range(runs):
+                try:
+                    _, st, text = run_case(args, work, report, f"{label}_{i}", frames, 1, True, offer + extra)
+                except RuntimeError as x:
+                    bad.append(f"run {i}: {str(x).splitlines()[0]}")
+                    continue
+                cap = bands((work / "capture.raw").read_bytes()) if (work / "capture.raw").exists() else {}
+                pipe = re.findall(r"TEST aac pipeline=(\S+)", text)  # the latest AAC player's (s6: session 2's)
+                log = (work / "appsrc.log").read_text().split() if (work / "appsrc.log").exists() else []
+                fed = sum(1 for j in range(0, len(log) - 1, 2) if pipe and log[j] == pipe[-1])
+                if not ("TEST deinit rc=0" in text and not fed and cap.get("b", 0) >= least and clean(st)):
+                    bad.append(f"run {i}: fed {fed}, capture {cap}, verdict {st.get('verdict')}, "
+                               f"{' '.join(x for x in text.splitlines() if 'race stop' in x)}")
+            need(not bad, f"{label} two Stops at once after refused buffers ({runs} runs, Fable N1): every run ends, "
+                          f"nothing enters the AAC player's pipeline, at least {least} s of the music after the race: {bad}")
         # the stock AAC player fed by the adapter (no offer: the plain adapter of a stock-advert start): the pipeline
         # pointer the cases above compare with is the one its buffers enter (player.c "TEST aac pipeline")
         out, st, text = run_case(args, work, report, "W0_pointer_check", records(work / "w0.frames", raw), 1, True,
@@ -1222,7 +1312,7 @@ def main():
         if fails:
             print(f"FAIL aacfix gate: {len(fails)} case(s)", flush=True)
             return 1
-        print("PASS aacfix gate: T SC SW S VH PH O O2 O3 O4 A B K B2 B3 B4 C D E E2 E3 F P M K2 M2 M3 M4 L M5 G H Q W0-W30 V LQ", flush=True)
+        print("PASS aacfix gate: T SC SW S VH PH O O2 O3 O4 A B K B2 B3 B4 C D E E2 E3 F P P2 M K2 M2 M3 M4 L M5 G H Q W0-W36 V LQ", flush=True)
         return 0
 
 

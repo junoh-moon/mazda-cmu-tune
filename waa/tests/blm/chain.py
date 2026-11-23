@@ -163,7 +163,9 @@ def start_stack(r, args, names, binds=()):
     base = r.rig.cmd(list(binds))
     tag = r.rig.root.name
     r.logs["service"] = r.report / f"{tag}-aap_service.log"
-    env = r.guest_env(gateprofile.service_preloads("/data_persist/host_stubs.so"), WAA_REQUEST_Q=q1, WAA_EVENT_Q=q2)
+    env = r.guest_env(gateprofile.service_preloads("/data_persist/host_stubs.so",
+                                                  getattr(r, "service_preload_extra", "")),
+                      WAA_REQUEST_Q=q1, WAA_EVENT_Q=q2)
     service = st.enter_context(child(base + ["/usr/bin/aap_service", "disable_hm"], env, r.logs["service"]))
     r.wait("service", "waiting for thread exit")
     r.logs["blm"] = r.report / f"{tag}-blm.log"

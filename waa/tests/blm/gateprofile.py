@@ -51,8 +51,9 @@ def install(data_persist):
         shutil.copy(car_dir() / f, d / f)
 
 
-def service_preloads(base):
-    return base + (":" + AAP_SERVICE_PATCH if car() else "")
+def service_preloads(base, extra=""):
+    """`extra` is prepended, as on the car: libwaa-aacfix.so comes first in aap_service's LD_PRELOAD."""
+    return (extra + ":" if extra else "") + base + (":" + AAP_SERVICE_PATCH if car() else "")
 
 
 # ---- the phone model ------------------------------------------------------------------------

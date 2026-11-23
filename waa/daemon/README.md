@@ -265,7 +265,9 @@ player — the mode should then be `stock why=phone-pcm`. `offer_why=selftest` s
 because the marker was not `pass`; the self-test rows name the marker and its result. A `stream_verdict` row names the reason and the time (the same clock as the row's
 leading number); a verdict session's music may be silent for that one session, the next one is PCM. The
 daemon never creates `stream-mode` (absent = stock). Gate: `make -C waa test-stream test-storage`; the
-e2e cases `E2-aac`, `E2-aac-verdict` and `E2-aac-wired` drive the same rows through the stock receiver.
+e2e cases `E2-aac`, `E2-aac-switch`, `E2-aac-verdict`, `E2-aac-wired` and `E2-aac-fail` drive the same rows
+through the stock receiver with the real preload (the e2e harness has no real player: the receiver gate
+proves the audio path).
 
 ## Thin-stream TCP during a wireless session
 

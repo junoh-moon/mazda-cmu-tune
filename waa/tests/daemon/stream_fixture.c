@@ -1872,6 +1872,34 @@ static void prev_end(void)
     printf("ok F3: the end row of a later session marks the latched verdict prev\n");
 }
 
+/* C3 (adv17 codex F3c): AAC that arrived (own_rx > 0) but was never fed (the first build failed,
+ * own_units = 0) still shows the phone chose AAC: it breaks the phone-pcm run like fed units do. */
+static void rx_breaks_pcm(void)
+{
+    char aac[512], shim[512];
+    const char *mode = getenv("WAA_STREAM_MODE");
+    snprintf(aac, sizeof aac, "%s/state", getenv("WAA_AAC_DIR"));
+    snprintf(shim, sizeof shim, "%s/state", getenv("WAA_DIR"));
+    put(shim, "gen=x seq=1 ready=1 xml=derived stream=aac xml_why=ok\n");
+    unlink(strike_path()); unlink(flag_path());
+    put(mode, "aac\n");
+    put(aac, "aacfix=1 gen=4242 sess=1 advert=aac path=none pcm_bytes=0 verdict=-\n");
+    stream_offer_start();
+    put(aac, "aacfix=1 gen=4242 sess=1 advert=aac path=pcm pcm_bytes=2457600 rescued=300 verdict=-\n");
+    stream_session_end(1, 1, "wireless");
+    CHECK(strstr(strike_text(), "pcm=1"), "no first vote: %s", strike_text());
+    stream_offer_start();
+    put(aac, "aacfix=1 gen=4242 sess=2 advert=aac path=own own_rx=1 own_units=0 own_fail=build "
+             "pcm_bytes=2457600 rescued=300 verdict=-\n");
+    stream_session_end(1, 1, "wireless");
+    CHECK(!strstr(strike_text(), "pcm=1"), "AAC arrival did not break the PCM run: %s", strike_text());
+    stream_offer_start();
+    put(aac, "aacfix=1 gen=4242 sess=3 advert=aac path=pcm pcm_bytes=4915200 rescued=600 verdict=-\n");
+    stream_session_end(1, 1, "wireless");
+    CHECK(!strcmp(mode_text(), "aac\n"), "two PCM sessions apart were joined: %s", mode_text());
+    printf("ok C3: AAC arrival without a fed unit breaks the phone-pcm run\n");
+}
+
 /* C2 (adv17 codex F3b): at a session end only the second strike's write fails. The durable record still
  * says n=1, so nothing may lower the mode from the proposed count (it used to write `stock why=own-noout`,
  * the detailed reason, beside n=1). The one canonical verdict mode write is finish_lowering's aac-dead. */
@@ -2164,6 +2192,8 @@ int main(int argc, char **argv)
         h6();
     else if (argc > 1 && !strcmp(argv[1], "h7"))
         h7();
+    else if (argc > 1 && !strcmp(argv[1], "rxbreakspcm"))
+        rx_breaks_pcm();
     else if (argc > 1 && !strcmp(argv[1], "endstrikefail"))
         end_strike_fail();
     else if (argc > 1 && !strcmp(argv[1], "repairpair"))

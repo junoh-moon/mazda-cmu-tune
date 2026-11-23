@@ -983,9 +983,9 @@ void stream_session_end(int accepted, int connected, const char *session)
         char boot[48], why[24];
         strike_read(&n, boot, &pcm, why);
         if (!strike_clear_healthy(&in, &n, &pcm)) {
-            /* D6: two WIRELESS PCM sessions in a row. AAC units in this session (and no PCM sent into the
-             * AAC-only sink) break the run: the phone used AAC here, so an earlier PCM session is stale. */
-            if (in.wireless && in.accepted && in.own_units > 0 && !in.pcm_run && pcm) {
+            /* D6: two WIRELESS PCM sessions in a row. AAC units in this session, or AAC that arrived
+             * unfed (own_rx, C3), with no PCM sent into the AAC-only sink, break the run: the phone used AAC here, so an earlier PCM session is stale. */
+            if (in.wireless && in.accepted && (in.own_units > 0 || in.rx > 0) && !in.pcm_run && pcm) {
                 pcm = 0;
                 cleared_pcm = 1;
             }

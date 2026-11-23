@@ -707,6 +707,11 @@ def exercise(r, args, product, scenario):
         # A later daemon rule reads the live aap_service pid; this harness runs it under qemu, so the
         # fixture state publishes pid=30 and the same value is injected after setup creates r.env.
         r.env["WAA_AAP_PID"] = "30"
+        # the strike file lives in the installer directory on the car; the stock rootfs is read-only
+        # here, so point the daemon at the writable dynamic-persist fixture directory instead.
+        d = r.rig.dp / "mx5-aa-dr/waa"
+        d.mkdir(parents=True, exist_ok=True)
+        r.env["WAA_AAC_STRIKE"] = str(d / "aac-strike")
     if r.selftest_fail:
         # the installer's self-test failed on this unit: marker of this build, mode stock, live adverts
         d = r.rig.dp / "mx5-aa-dr/waa"
@@ -846,7 +851,7 @@ def exercise(r, args, product, scenario):
             require(re.search(r"stream_verdict why=stock-noout strike=1 at=12345 session=wireless", r.logs_only()[actor.dm:]),
                     "no stream_verdict row:\n" + r.logs_only()[actor.dm:][-1500:])
             require("shim_ended" not in r.logs_only()[actor.dm:], "the verdict ended the session")
-            print("STREAM E2-aac-verdict: mode stock within 2 s, session still up", flush=True)
+            print("STREAM E2-aac-verdict: first strike recorded within 2 s, mode aac, session still up", flush=True)
         drop()
         if r.variant in ("E2-aac", "E2-aac-switch"):
             # The preload's REAL state lines (support/REPORT-3-preload.md). Publish after the phone's
@@ -870,8 +875,10 @@ def exercise(r, args, product, scenario):
         actor.close()
         if r.variant == "E2-aac-verdict":
             require(mode.read_text() == "aac\n", "the session's end changed the first-strike mode")
+            verdict_rows = [line for line in r.logs_only().splitlines() if "stream_verdict" in line]
             require("stream_verdict why=stock-noout strike=1 at=12345 session=wireless win_units=235 win_out=0" in r.logs_only(),
-                    "no wireless verdict row:\n" + r.logs_only()[-1500:])
+                    "no wireless verdict row (found {}):\n{}".format(
+                        verdict_rows, "\n".join(verdict_rows) + r.logs_only()[-800:]))
             require("stream-aac gen=30 sess=1 advert=pcm path=stock own_units=235 own_pcm=0 own_first_ms=-1 "
                     "own_err=1 own_wait=0 rescued=0 resc_ok=0 resc_wait=0 switch=1 switch_why=stock-noout "
                     "verdict=aac-dead verdict_why=stock-noout offer_why=- session=wireless" in r.logs_only(),

@@ -17,6 +17,17 @@ endif
 ifneq ($(COLD_MS),)
 CFLAGS += -DWAA_COLD_MS=$(COLD_MS)
 endif
+# ... a decoder that stalls after this many buffers of every pipeline; one whose first this many pipelines give nothing
+ifneq ($(STALL_AFTER),)
+CFLAGS += -DWAA_STALL_AFTER=$(STALL_AFTER)
+endif
+ifneq ($(FAIL_FIRST),)
+CFLAGS += -DWAA_FAIL_FIRST=$(FAIL_FIRST)
+endif
+# ... and a rescue player that refuses every push from the n-th of a Start on
+ifneq ($(REFUSE_AFTER),)
+CFLAGS += -DWAA_REFUSE_AFTER=$(REFUSE_AFTER)
+endif
 EXPORTS = fopen gst_bus_add_watch gst_element_factory_make gst_media_audio_player_deinit gst_media_audio_player_play \
 	gst_media_audio_player_push_buffer gst_media_audio_player_stop gst_media_video_player_appsrc_push_buffer \
 	gst_media_video_player_deinit gst_media_video_player_play snd_pcm_writei

@@ -176,6 +176,8 @@ def script(path, ops):
             out.append(struct.pack("<I", 0xFFFFFFFF))
         elif op[0] == "restart-withheld":  # Stop and Start, the activation withheld until the next restart
             out.append(struct.pack("<I", 0xFFFFFFFE))
+        elif op[0] == "activate":  # the audio manager's AudioActive now (after a restart-withheld)
+            out.append(struct.pack("<I", 0xFFFFFFFD))
     path.write_bytes(b"".join(out))
     return path
 
@@ -193,12 +195,12 @@ def host_sched(work, report):
 
 # the longest each string value can be (aacfix.c): verdict aac-unknown-player, offer_why slot-unarmed, asc 5 bytes hex
 STATE_STR = {"offer": 5, "first": 3, "asc": 10, "advert": 5, "path": 5, "verdict": 18, "switch_why": 9,
-             "verdict_why": 14, "advert_req": 5, "offer_why": 12, "own_sched": 15}
+             "verdict_why": 14, "advert_req": 5, "offer_why": 12, "own_sched": 15, "own_fail": 9}
 # what the daemon reads besides waa/daemon/stream.c keys[] (its fields and words), and SPEC2's keys for it
 STATE_DAEMON = ["start_ms", "playing_ms", "gap_max", "gap_at", "unit_ms", "wait_run", "armed", "offer", "first", "asc",
                 "advert", "path", "verdict", "playing", "gen", "sess", "resc_ok", "resc_wait", "own_drop", "own_cpu_ms",
                 "first_write_ms", "switch_why", "verdict_why", "win_units", "win_out", "advert_req", "own_rebuild",
-                "stop_ms_max", "dev_nz", "own_nz", "own_q_max", "xrun"]
+                "stop_ms_max", "dev_nz", "own_nz", "own_nz0", "own_q_max", "xrun", "own_skip", "own_fail"]
 
 
 def state_width():
@@ -412,6 +414,20 @@ def host_video(work, report):
     return ok, text
 
 
+def run_group(cmd, timeout):
+    """cmd in its own session; at the timeout its WHOLE process group is killed (proot and the qemu player under it)
+    and the output so far is returned with returncode "timeout"."""
+    p = subprocess.Popen(cmd, env={"PATH": "/usr/bin:/bin"}, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                         start_new_session=True)
+    try:
+        out, err = p.communicate(timeout=timeout)
+        return subprocess.CompletedProcess(cmd, p.returncode, out, err)
+    except subprocess.TimeoutExpired:
+        os.killpg(p.pid, 9)
+        out, err = p.communicate()
+        return subprocess.CompletedProcess(cmd, "timeout", out, err)
+
+
 def run_case(args, work, report, name, frames, codec, adapter, extra=(), oem=False, lib="libwaa-aacfix.so", env=""):
     for p in (work / "out.raw", work / "waa-aac/state", work / "pushes.txt", work / "capture.raw", work / "appsrc.log"):
         if p.exists():
@@ -424,9 +440,11 @@ def run_case(args, work, report, name, frames, codec, adapter, extra=(), oem=Fal
            "-b", f"{work}/waa:/data_persist/mx5-aa-dr/waa",
            "-b", "/dev/null", "-b", "/dev/urandom", "-q", args.qemu, "/bin/sh", "/tmp/env.sh", "/tmp/player",
            f"/tmp/{frames.name}", "androidautoMainAudio", str(codec), *extra]
-    r = subprocess.run(cmd, env={"PATH": "/usr/bin:/bin"}, capture_output=True, text=True, timeout=300,
-                       start_new_session=True)
+    r = run_group(cmd, 300)
     (report / f"{name}.log").write_text(r.stdout + r.stderr)
+    if r.returncode == "timeout":
+        raise RuntimeError(f"{name}: the player HUNG (no exit within 300 s; its whole process group killed)\n"
+                           f"{r.stdout[-1500:]}")
     if "TEST stop" not in r.stdout:
         raise RuntimeError(f"{name}: the player did not finish (rc={r.returncode})\n{r.stdout[-1500:]}")
     out = (work / "out.raw").read_bytes() if (work / "out.raw").exists() else b""
@@ -476,8 +494,7 @@ def video_case(args, work, report, need):
         cmd = [args.proot, "-r", str(args.stock), "-w", "/tmp", "-b", f"{work}:/tmp", "-b", "/dev/null",
                "-b", "/dev/urandom", "-b", "/proc", "-q", args.qemu, "/bin/sh", "/tmp/env.sh", "/tmp/vplayer",
                "/tmp/video.records", "/tmp/video.out", "/tmp/video.sid1"]
-        r = subprocess.run(cmd, env={"PATH": "/usr/bin:/bin"}, capture_output=True, text=True, timeout=300,
-                           start_new_session=True)
+        r = run_group(cmd, 300)
         (report / f"{name}.log").write_text(r.stdout + r.stderr)
         if "TEST stop" not in r.stdout:
             raise RuntimeError(f"{name}: the driver did not finish (rc={r.returncode})\n{r.stdout[-1500:]}")
@@ -579,6 +596,10 @@ def main():
                           ("noout", "OWN_CHAIN=aacparse ! beepdec ! audioresample ! identity drop-probability=1.0"),
                           ("slow", "OWN_CHAIN=aacparse ! beepdec ! identity sleep-time=30000 ! audioresample"),
                           ("buserr", "OWN_CHAIN=aacparse ! beepdec ! identity error-after=100 ! audioresample"),
+                          ("buserr5", "OWN_CHAIN=aacparse ! beepdec ! identity error-after=5 ! audioresample"),
+                          ("buserr1500", "OWN_CHAIN=aacparse ! beepdec ! identity error-after=1500 ! audioresample"),
+                          ("stallcycle", "STALL_AFTER=100"), ("transient", "FAIL_FIRST=2"),
+                          ("refuse100", "REFUSE_AFTER=100"),
                           ("cold", "COLD_MS=5000")):
             subprocess.run(["make", "-s", "-C", str(AACFIX), f"OUT={work / name}", f"CROSS_COMPILE={args.cross}",
                             var], check=True)
@@ -920,6 +941,7 @@ def main():
               and num(st, "own_units") == len(raw) and num(st, "own_pcm") > 400000 and 0 <= num(st, "own_first_ms") < 3000
               and st.get("defaulted") == "1" and st.get("sess") == "1" and st.get("gen") == st.get("pid")
               and num(st, "resc_ok") > 100 and 0 <= num(st, "first_write_ms") < 3000 and num(st, "own_cpu_ms") > 0
+              and st.get("own_skip") == "0" and st.get("own_fail") == "-"
               and num(st, "own_nz") >= 100 and num(st, "dev_nz") > 0 and st.get("own_sched", "-").startswith("other/0")
               and st.get("own_aff") not in (None, "0x0"))
         wcase("W2_config", [("u", [asc] + raw)], "libwaa-aacfix.so", "configuration + units: the own path",
@@ -942,30 +964,68 @@ def main():
               and st.get("starts") == "4")
         wcase("W7_gap_then_burst", [("u", raw[:20]), ("gap", 4000), ("burst", 188), ("u", (raw * 2)[20:208]),
                                     ("u", raw)], "libwaa-aacfix.so",
-              "a 4 s gap, then 188 units at once: no failure, what exceeds 141 undecoded units dropped, sound resumes",
-              lambda sec, hz, st, cap: own_ok(st) and heard(cap, 3.0) and num(st, "own_q_max") <= 141)
-        wcase("W8_cold_decoder", [("u", raw * 3)], "libwaa-aacfix-cold.so",
-              "a cold decoder (no PCM for 5 s, 235 units offered), then it decodes: no failure, no verdict",
-              lambda sec, hz, st, cap: own_ok(st) and num(st, "own_first_ms") >= 5000 and heard(cap, 2.0)
-              and num(st, "own_drop") > 0 and num(st, "own_q_max") <= 141)
-        wcase("W9_never_outputs", [("u", raw * 6)], "libwaa-aacfix-noout.so",
-              "a decoder that never outputs: rebuilt once, then verdict own-noout (PCM only for later sessions)",
+              "a 4 s gap, then 188 units at once: no failure, the newest second kept (own_skip), sound resumes",
+              lambda sec, hz, st, cap: own_ok(st) and heard(cap, 2.0) and num(st, "own_q_max") <= 141
+              and num(st, "own_skip") > 0)
+        wcase("W8_cold_decoder", [("u", raw), ("u", raw_b * 2)], "libwaa-aacfix-cold.so",
+              "a cold decoder (no PCM for 5 s while 3 s of 1 kHz then 1.5 kHz arrive), then it decodes: no failure, "
+              "and what is heard after its first PCM is the newest second (at most about 1.5 s of the stale 1 kHz)",
+              lambda sec, hz, st, cap: own_ok(st) and num(st, "own_first_ms") >= 5000 and cap.get("a", 0) <= 1.5
+              and cap.get("b", 0) >= 2.0 and num(st, "own_skip") > 0 and num(st, "own_q_max") <= 141)
+        wcase("W9_never_outputs", [("u", raw * 8)], "libwaa-aacfix-noout.so",
+              "a decoder that never outputs: rebuilt at once, verdict own-noout at the 2nd failure (PCM only for later "
+              "sessions); rebuilds go on, at most one per 141 units",
               lambda sec, hz, st, cap: st.get("path") == "own" and st.get("verdict") == "aac-dead"
-              and st.get("verdict_why") == "own-noout" and st.get("own_rebuild") == "1" and num(st, "win_units") >= 141
-              and st.get("switch") == "0")
-        wcase("W10_cannot_build", [("u", raw)], "libwaa-aacfix-nochain.so",
-              "a pipeline that cannot be built: tried again once, then verdict own-build",
+              and st.get("verdict_why") == "own-noout" and 2 <= num(st, "own_rebuild") <= 1 + 8 * 142 // 141
+              and num(st, "win_units") >= 141 and st.get("switch") == "0")
+        wcase("W10_cannot_build", [("u", raw * 2)], "libwaa-aacfix-nochain.so",
+              "a pipeline that cannot be built: tried again at once, verdict own-build at the 2nd failure, then again "
+              "at most once per 141 units",
               lambda sec, hz, st, cap: st.get("verdict") == "aac-dead" and st.get("verdict_why") == "own-build"
-              and st.get("own_rebuild") == "1" and st.get("switch") == "0", pipelines=False)
-        wcase("W11_bus_error", [("u", raw * 3)], "libwaa-aacfix-buserr.so",
-              "a bus error after 100 buffers of every pipeline: rebuilt, music goes on, no verdict (each rebuilt "
-              "pipeline gave PCM before its error)",
-              lambda sec, hz, st, cap: st.get("path") == "own" and clean(st) and num(st, "own_rebuild") >= 1
-              and heard(cap, 4.0))
+              and 1 <= num(st, "own_rebuild") <= 1 + 2 * 142 // 141 and st.get("switch") == "0", pipelines=False)
+        wcase("W11_bus_error", [("u", raw * 5)], "libwaa-aacfix-buserr.so",
+              "a bus error after 100 buffers of every pipeline: rebuilt, the music keeps coming back; verdict own-error "
+              "at the 4th failure (short-lived pipelines)",
+              lambda sec, hz, st, cap: st.get("path") == "own" and st.get("verdict") == "aac-dead"
+              and st.get("verdict_why") == "own-error" and num(st, "own_rebuild") >= 3 and heard(cap, 4.0)
+              and st.get("own_fail") == "own-error")
+        wcase("W21_buserr5", [("u", raw * 20)], "libwaa-aacfix-buserr5.so",
+              "an error every 5 buffers for 60 s: verdict own-error at the 4th failure, rebuilds bounded (at most "
+              "1 + 2840 / 141)",
+              lambda sec, hz, st, cap: st.get("verdict") == "aac-dead" and st.get("verdict_why") == "own-error"
+              and 4 <= num(st, "own_rebuild") <= 1 + 20 * 142 // 141 and num(st, "own_drop") > 0)
+        wcase("W22_stallcycle", [("u", raw * 12)], "libwaa-aacfix-stallcycle.so",
+              "every pipeline plays 100 units, then stalls: rebuilt each time, verdict own-stall at the 4th failure",
+              lambda sec, hz, st, cap: st.get("verdict") == "aac-dead" and st.get("verdict_why") == "own-stall"
+              and 3 <= num(st, "own_rebuild") <= 1 + 12 * 142 // 141 and heard(cap, 4.0))
+        wcase("W23_rare_errors", [("u", raw * 25)], "libwaa-aacfix-buserr1500.so",
+              "a bus error after 1500 buffers of every pipeline (over 30 s of healthy output each): two rebuilds about "
+              "32 s apart, the streak starts again each time: no verdict",
+              lambda sec, hz, st, cap: st.get("path") == "own" and clean(st) and num(st, "own_rebuild") == 2
+              and st.get("own_fail") == "own-error"
+              and heard(cap, 30.0))
+        wcase("W24_transient", [("u", raw * 7), ("u", raw_b * 2)], "libwaa-aacfix-transient.so",
+              "the first two pipelines never output, then the decoder works: verdict own-noout at the 2nd failure, "
+              "and the music returns in the same Start",
+              lambda sec, hz, st, cap: st.get("verdict") == "aac-dead" and st.get("verdict_why") == "own-noout"
+              and cap.get("b", 0) >= 2.0 and num(st, "own_rebuild") >= 2)
+        wcase("W25_late_activation", [("u", raw[:20]), ("restart-withheld",), ("u", raw * 4), ("activate",),
+                                      ("u", raw_b * 2)], "libwaa-aacfix.so",
+              "Opus F1 (late12): after a Stop the activation comes 12 s late (568 units refused): no verdict, the music "
+              "after the activation is heard and it is the newest (little of the stale 1 kHz)",
+              lambda sec, hz, st, cap: own_ok(st) and cap.get("b", 0) >= 4.0 and cap.get("a", 0) <= 2.8
+              and num(st, "dev_nz") > 0)
+        wcase("W26_late_activation_silent", [("u", raw[:20]), ("restart-withheld",), ("u", raw * 2), ("activate",),
+                                             ("u", raw_b * 3)], "libwaa-aacfix.so",
+              "its control: a late activation (6 s of refusals, under the 470-unit rule), then the media device gets "
+              "only zeros: not-routed, judged on the sound pushed since the activation (235 units)",
+              lambda sec, hz, st, cap: st.get("verdict") == "aac-dead" and st.get("verdict_why") == "not-routed"
+              and num(st, "dev_nz") == 0 and num(st, "win_units") >= 235, env="WAA_ZERO_MEDIA=1")
         wcase("W12_slow_decoder", [("u", raw * 4)], "libwaa-aacfix-slow.so",
-              "a decoder slower than the stream: the queue is bounded by dropping (141), PCM goes on: no failure",
+              "a decoder slower than the stream (71 %): the queue is bounded by dropping (141), all it decodes is played "
+              "(no skip: it is not catching up; the device underruns between its buffers): no failure",
               lambda sec, hz, st, cap: own_ok(st) and num(st, "own_drop") > 0 and num(st, "own_q_max") <= 141
-              and heard(cap, 4.0))
+              and num(st, "own_skip") == 0 and num(st, "dev_nz") >= 4 * 48000)
         wcase("W13_quiet", [("u", quiet)], "libwaa-aacfix.so",
               "6 s of music at -95 dBFS (decoded to zero): no verdict of any kind",
               lambda sec, hz, st, cap: own_ok(st) and num(st, "own_pcm") > 800000)
@@ -978,8 +1038,10 @@ def main():
               env="WAA_ZERO_MEDIA=1")
         wcase("W16_refused_silent", [("u", sil[:20]), ("restart-withheld",), ("u", sil * 10)], "libwaa-aacfix.so",
               "after a Stop the stream is not activated again for 30 s while the phone sends silence: the stock push "
-              "refuses the rescue player's buffers (-2, held for later), nothing judged",
-              lambda sec, hz, st, cap: own_ok(st) and num(st, "resc_wait") > 100)
+              "refuses the rescue player's buffers (-2, held for later); it is handed 50 at most while not activated "
+              "(own_skip): nothing judged",
+              lambda sec, hz, st, cap: own_ok(st) and 0 < num(st, "resc_wait") <= 50 and num(st, "rescued") <= 50
+              and num(st, "own_skip") > 1000)
         wcase("W17_refused_stop_start", [("u", raw[:40]), ("restart-withheld",), ("u", raw[40:100]), ("restart",),
                                          ("u", raw_b)], "libwaa-aacfix.so",
               "R01: after a Stop the stream is not activated again, so the REAL stock push refuses the rescue player's "
@@ -989,10 +1051,29 @@ def main():
               and cap.get("b", 0) >= 2.0 and st.get("starts") == "3")
         wcase("W19_refused_music", [("u", raw[:20]), ("restart-withheld",), ("u", raw * 8)], "libwaa-aacfix.so",
               "after a Stop the stream is not activated again while the phone sends 24 s of music: every push of the "
-              "Start refused (each refusal sleeps 40 ms in the stock push, so the decoder gives about 25 units a "
-              "second), 470 units' worth of decoded sound and none at the device: verdict not-routed",
+              "Start refused, never activated: 600 units' worth of decoded sound and none at the device: not-routed",
               lambda sec, hz, st, cap: st.get("verdict") == "aac-dead" and st.get("verdict_why") == "not-routed"
-              and num(st, "win_units") >= 470 and num(st, "dev_nz") == 0 and st.get("own_rebuild") == "0")
+              and num(st, "win_units") >= 600 and num(st, "dev_nz") == 0 and st.get("own_rebuild") == "0")
+        wcase("W27_accepted_then_refused", [("u", raw * 8)], "libwaa-aacfix-refuse100.so",
+              "hy4 A1: 100 pushes accepted, then every push refused (as the stock push: 40 ms each) for 20 s of audible "
+              "music in the same Start, the device having played the first ones: no verdict",
+              lambda sec, hz, st, cap: own_ok(st) and num(st, "resc_ok") == 100 and num(st, "resc_wait") > 200)
+        wcase("W28_first_start_late_activation", [("u", raw * 3 + raw[:94]), ("activate",), ("u", raw_b + raw_b[:58])],
+              "libwaa-aacfix.so",
+              "Fable e2: a session's first Start, the activation withheld for 520 units (the stock push accepts and keeps "
+              "everything; the adapter hands it 50 at most): no verdict, and after the activation the heard audio is the "
+              "new one (at most about 1 s of the old)",
+              lambda sec, hz, st, cap: own_ok(st) and cap.get("b", 0) >= 2.5 and cap.get("a", 0) <= 1.6
+              and num(st, "own_skip") > 0, extra=("noactive",))
+        wcase("W29_first_start_activation_4s", [("u", raw + raw[:46]), ("activate",), ("u", raw_b + raw_b[:58])],
+              "libwaa-aacfix.so", "Fable e2b: the activation withheld for 188 units: no verdict, the music heard",
+              lambda sec, hz, st, cap: own_ok(st) and cap.get("b", 0) >= 2.5, extra=("noactive",))
+        wcase("W30_first_start_never_activated", [("u", raw * 20)], "libwaa-aacfix.so",
+              "a session's first Start never activated, 60 s of tone: not-routed (rule b, 600 units' worth decoded), and "
+              "the rescue player is handed 50 buffers at most (the rest discarded: own_skip)",
+              lambda sec, hz, st, cap: st.get("verdict") == "aac-dead" and st.get("verdict_why") == "not-routed"
+              and num(st, "win_units") >= 600 and num(st, "rescued") <= 50 and num(st, "own_skip") > 2000,
+              extra=("noactive",))
         race = [("u", raw[:60])]
         for _ in range(8):
             race += [("restart-withheld",), ("u", raw[:30]), ("restart",), ("u", raw[:60])]
@@ -1020,7 +1101,7 @@ def main():
         if fails:
             print(f"FAIL aacfix gate: {len(fails)} case(s)", flush=True)
             return 1
-        print("PASS aacfix gate: T SC SW S VH PH O O2 O3 O4 A B K B2 B3 B4 C D E E2 E3 F P M K2 M2 M3 M4 L M5 G H Q W0-W20 V", flush=True)
+        print("PASS aacfix gate: T SC SW S VH PH O O2 O3 O4 A B K B2 B3 B4 C D E E2 E3 F P M K2 M2 M3 M4 L M5 G H Q W0-W30 V", flush=True)
         return 0
 
 

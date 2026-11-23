@@ -223,22 +223,26 @@ CASES = [
          "a phone that sets up PCM on the AAC-only sink: played through the rescue PCM player")]),
     ("cannot-build", "nochain", PASS, [
         ([(4, "AAC_LC")], "aac-raw", lambda sec, hz, st, sw, cap: st.get("offer") == "aac" and sw[:1] == ["pcm-only"]
-         and st.get("advert") == "pcm" and st.get("verdict") == "aac-dead" and st.get("verdict_why") == "own-build" and st.get("own_rebuild") == "1" and st.get("switch") == "0",
-         "the own pipeline cannot be built: tried again once, then verdict own-build (the stock AAC player is never fed)")]),
+         and st.get("advert") == "pcm" and st.get("verdict") == "aac-dead" and st.get("verdict_why") == "own-build"
+         and int(st.get("own_rebuild", 0)) >= 1 and st.get("switch") == "0",
+         "the own pipeline cannot be built: tried again at once, verdict own-build at the 2nd failure (the stock AAC "
+         "player is never fed)")]),
     ("verdict", "noout", PASS, [
         ([(4, "AAC_LC")], "aac-raw6", lambda sec, hz, st, sw, cap: st.get("verdict") == "aac-dead"
-         and st.get("verdict_why") == "own-noout" and st.get("own_rebuild") == "1" and st.get("advert") == "pcm"
+         and st.get("verdict_why") == "own-noout" and int(st.get("own_rebuild", 0)) >= 1 and st.get("advert") == "pcm"
          and sw[:1] == ["pcm-only"] and st.get("sess") == "1",
-         "a decoder that never outputs: rebuilt once, then verdict own-noout, PCM only for later sessions"),
+         "a decoder that never outputs: rebuilt, verdict own-noout at the 2nd failure, PCM only for later sessions"),
         ([(4, "PCM")], "pcm", lambda sec, hz, st, sw, cap: sec > 1.0 and 900 < hz < 1150 and st.get("advert") == "pcm"
          and st.get("sess") == "2" and st.get("path") == "none" and st.get("own_first_ms") == "-1"
          and st.get("verdict") == "aac-dead",
          "the next session of the same process lists PCM only (channel 4) and PCM plays; nothing of session 1's path "
          "is shown for it, the verdict stays for the process")]),
     ("bus-error", "buserr", PASS, [
-        ([(4, "AAC_LC")], "aac-raw3", lambda sec, hz, st, sw, cap: st.get("path") == "own" and st.get("verdict") == "-"
-         and int(st.get("own_rebuild", 0)) >= 1 and cap.get("a", 0) >= 4.0,
-         "a bus error after 100 buffers of every own pipeline: rebuilt, music goes on, no verdict")]),
+        ([(4, "AAC_LC")], "aac-raw6", lambda sec, hz, st, sw, cap: st.get("path") == "own"
+         and st.get("verdict") == "aac-dead" and st.get("verdict_why") == "own-error"
+         and int(st.get("own_rebuild", 0)) >= 3 and cap.get("a", 0) >= 4.0,
+         "a bus error after 100 buffers of every own pipeline: rebuilt, the music keeps coming back; verdict own-error "
+         "at the 4th failure")]),
     ("not-routed", "zero", PASS, [
         ([(4, "AAC_LC")], "aac-raw3", lambda sec, hz, st, sw, cap: st.get("verdict") == "aac-dead"
          and st.get("verdict_why") == "not-routed" and st.get("dev_nz") == "0" and st.get("own_rebuild") == "0",
@@ -442,7 +446,7 @@ def run(args, work, output):
                         "rescued", "switch", "verdict", "wrapped", "defaulted", "oversize", "playing", "slot_moved",
                         "gen", "sess", "switch_why", "verdict_why", "win_units", "win_out", "resc_ok", "resc_wait",
                         "own_drop", "own_cpu_ms", "first_write_ms", "own_aff", "own_rebuild", "own_nz", "dev_nz",
-                        "own_q_max", "stop_ms_max", "own_sched")
+                        "own_q_max", "stop_ms_max", "own_sched", "own_skip")
                 summary = " ".join(f"{k}={st.get(k)}" for k in keys if k in st)
                 if not check(sec, hz, st, sw, cap):
                     raise RuntimeError(f"{label}/{n}: {what}: NOT met: media {media}, {sec:.2f} s at {hz:.0f} Hz, capture {cap}, "

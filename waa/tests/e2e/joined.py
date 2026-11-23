@@ -772,7 +772,7 @@ def exercise(r, args, product, scenario):
         require(mode.read_text() == "aac\n", "a wired session lowered the mode: " + mode.read_text())
         require("stream-aac gen=30 sess=1 advert=aac path=pcm own_units=0 own_pcm=0 own_first_ms=-1 "
                 "own_err=0 own_wait=0 rescued=71 resc_ok=71 resc_wait=0 switch=0 switch_why=- verdict=- "
-                "verdict_why=- verdict_ms=0 session=wired" in r.logs_only(),
+                "verdict_why=- offer_why=- session=wired" in r.logs_only(),
                 "no wired stream-aac row:\n" + r.logs_only()[-1500:])
         print("STREAM E2-aac-wired: rescued PCM on a wired session judged, mode aac, session=wired row", flush=True)
         return
@@ -874,7 +874,7 @@ def exercise(r, args, product, scenario):
                     "no wireless verdict row:\n" + r.logs_only()[-1500:])
             require("stream-aac gen=30 sess=1 advert=pcm path=stock own_units=235 own_pcm=0 own_first_ms=-1 "
                     "own_err=1 own_wait=0 rescued=0 resc_ok=0 resc_wait=0 switch=1 switch_why=stock-noout "
-                    "verdict=aac-dead verdict_why=stock-noout verdict_ms=12345 session=wireless" in r.logs_only(),
+                    "verdict=aac-dead verdict_why=stock-noout offer_why=- session=wireless" in r.logs_only(),
                     "no wireless verdict stream-aac row:\n" + r.logs_only()[-1500:])
             return
         second = Actor(r)
@@ -890,9 +890,9 @@ def exercise(r, args, product, scenario):
                                r"gap1000=0 gap_max=0 gap_at=- push_wait=0 wait_run=0$", actor.dm)
                 require("stream-aac gen=30 sess=1 advert=aac path=own own_units=142 own_pcm=573440 "
                         "own_first_ms=122 own_err=0 own_wait=0 rescued=140 resc_ok=140 resc_wait=0 switch=0 "
-                        "switch_why=- verdict=- verdict_why=- verdict_ms=0 session=wireless" in r.logs_only(),
+                        "switch_why=- verdict=- verdict_why=- offer_why=- session=wireless" in r.logs_only(),
                         "no real own-path stream-aac row:\n" + r.logs_only()[-1500:])
-                require("stream-aac2 gen=30 sess=1 own_drop=0 own_cpu_ms=1234 first_write_ms=150 win_units=0 "
+                require("stream-aac2 gen=30 sess=1 verdict_ms=0 own_drop=0 own_cpu_ms=1234 first_write_ms=150 win_units=0 "
                         "win_out=0 xrun=0 own_q_max=2 own_sched=1/0 own_aff=2 idle_err=0 session=wireless" in r.logs_only(),
                         "no real own-path measurement row:\n" + r.logs_only()[-1500:])
             else:  # E2-aac-switch
@@ -901,7 +901,7 @@ def exercise(r, args, product, scenario):
                                r"gap1000=0 gap_max=0 gap_at=- push_wait=0 wait_run=0$", actor.dm)
                 require("stream-aac gen=30 sess=1 advert=aac path=stock own_units=4 own_pcm=0 own_first_ms=-1 "
                         "own_err=1 own_wait=0 rescued=0 resc_ok=0 resc_wait=0 switch=1 switch_why=- verdict=- "
-                        "verdict_why=- verdict_ms=0 session=wireless" in r.logs_only(),
+                        "verdict_why=- offer_why=- session=wireless" in r.logs_only(),
                         "no real switch stream-aac row:\n" + r.logs_only()[-1500:])
             require(mode.read_text() == "aac\n", "stream-mode changed")
             print(f"STREAM E2-aac: real preload advert + own-path line; daemon row: {row[0].split(' ', 1)[1]}", flush=True)

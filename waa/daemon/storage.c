@@ -380,11 +380,17 @@ int sync_parent(const char *path)
    misses= line when misses is not 0. 0, or -1 with the file unchanged. */
 int mode_write(const char *path, const char *mode, unsigned misses, const char *why)
 {
-    char tmp[256], text[96];
+    return mode_write_boot(path, mode, misses, NULL, why);
+}
+/* G2: the misses= line carries the boot of the latest miss (" boot=<id>") when boot is given */
+int mode_write_boot(const char *path, const char *mode, unsigned misses, const char *boot, const char *why)
+{
+    char tmp[256], text[128];
     /* The coordinator and the self-test re-run child can both write a mode file (Codex A10): a shared
      * .new name lets one unlink the other's staging file. Unique names with O_EXCL cannot cross. */
     static unsigned seq;
     int n = !strcmp(mode, "stock") ? snprintf(text, sizeof text, "stock\nwhy=%s\n", why)
+          : misses && boot && *boot ? snprintf(text, sizeof text, "%s\nmisses=%u boot=%.47s\n", mode, misses, boot)
           : misses ? snprintf(text, sizeof text, "%s\nmisses=%u\n", mode, misses) : snprintf(text, sizeof text, "%s\n", mode);
     int fd = -1;
     for (unsigned i = 0; i < 8; i++) {

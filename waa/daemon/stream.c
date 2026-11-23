@@ -231,8 +231,12 @@ void stream_decide(const struct stream_in *in, struct stream_out *out)
                  !in->pcm_bytes;
     /* B08: connection misses are a WIRELESS rule in every branch, also when the state file is
      * unavailable: a wired end leaves the saved miss count untouched. */
+    /* G2: a miss counts at most once per boot (the saved miss names its boot): lowering needs an
+     * accepted-never-CONNECTED session on two different boots with no CONNECTED wireless session between
+     * them (stream_connected clears the count the moment CONNECTED is seen) */
     if (in->wireless && in->connected) out->misses = 0;
-    else if ((!path || unused) && in->wireless && in->accepted) out->misses++;
+    else if ((!path || unused) && in->wireless && in->accepted && (!in->misses || strcmp(in->miss_boot, in->boot)))
+        out->misses++;
     if (!path && !bad) /* the older counter rules stay only for a preload that reports no path (F11) */
         bad = broken(in);
     if (!bad && (!path || unused) && in->wireless && out->misses >= 2) bad = "derived-no-connect";
@@ -559,7 +563,7 @@ static int mode_write_backed(const char *mode, unsigned misses, const char *why)
     long long now = wpp_now_ms();
     if (g_write_fail_at && now - g_write_fail_at < g_write_backoff)
         return -1;
-    if (!mode_write(mode_path(), mode, misses, why)) {
+    if (!mode_write_boot(mode_path(), mode, misses, g_boot, why)) {
         g_write_fail_at = 0;
         g_write_backoff = 0;
         return 0;
@@ -571,6 +575,13 @@ static int mode_write_backed(const char *mode, unsigned misses, const char *why)
         g_write_backoff *= 2;
     note("stream_mode_write_failed why=%s", why);
     return -1;
+}
+void stream_connected(void)
+{
+    char m[8];
+    unsigned misses = 0;
+    if (!mode_read(mode_path(), m, &misses) && !strcmp(m, "aac") && misses)
+        mode_write_backed("aac", 0, "-"); /* durable: mode_write fsyncs the file and its directory */
 }
 /* One writer of the canonical verdict reason. A durable n=2 with mode still aac is a transition that a
  * power cut left half done: finish it (now, or at the next start) without another self-test, and only
@@ -694,6 +705,12 @@ static int gather(struct stream_in *in_, long long v[NKEYS], int accepted, int c
     }
     int have = !mode_read(mode_path(), in.file_mode, &in.misses);
     if (!have) snprintf(in.file_mode, sizeof in.file_mode, "-");
+    snprintf(in.boot, sizeof in.boot, "%s", g_boot);
+    if (have && in.misses) {
+        char mbuf[128];
+        if (read_text(mode_path(), mbuf, sizeof mbuf) > 0)
+            word(mbuf, "boot", in.miss_boot, sizeof in.miss_boot);
+    }
     counters(v, &in.start_ms, &in.playing_ms, &in.gap_max, &in.gap_at, &in.unit_ms, &in.wait_run);
     /* H2/H3: preload keys P1/P2/P4 absent from an older adapter read 0 (or -1 for a latency). */
     in.act_ms = in.act_max = -1;

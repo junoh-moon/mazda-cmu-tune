@@ -212,7 +212,11 @@ preload judged that session. The daemon's older counter rules — `aac-error`, `
 `aac-no-config`, `aac-bad-config`, `aac-not-playing`, `aac-push-wait`, `aac-unknown-player` and the minute
 check — **do not apply**. The `derived-no-connect` misses still count while no path is in use (`path`
 none or `-`, no `own_units`, no PCM bytes): the preload publishes `path=none` at every offer, so a session
-the phone never CONNECTED looks like that (adv17 C9); any CONNECTED wireless session clears the count. Only the preload's `verdict=` (through
+the phone never CONNECTED looks like that (adv17 C9). A miss counts at most once per boot: the
+mode file's second line names the boot of the latest miss (`misses=<n> boot=<id>`), so lowering needs
+an accepted-never-CONNECTED wireless session on two DIFFERENT boots. A wireless session clears the
+saved count the moment CONNECTED is seen (a durable mode write then, not at the session's end, which a
+power cut never reaches). Only the preload's `verdict=` (through
 the strike rule below), the `phone-pcm` rule and the `no-media-setup` rule (below) can lower the mode. `aac-dead`, `aac-he` and
 `aac-unknown-player` are verdicts, each recorded as one strike under its own `verdict_why`; the
 `aac-unknown-player` counter rule above remains only for a state with no path. Priming is allowed: 3

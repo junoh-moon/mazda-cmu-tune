@@ -9,6 +9,7 @@ struct stream_in {
     char xml_why[24];        /* the shim's xml_why (why a stock attribute file was served), "-" when unknown */
     char file_mode[8];       /* stream-mode's first line now ("-" absent) */
     unsigned misses;         /* derived sessions in a row accepted but never CONNECTED */
+    char miss_boot[48], boot[48]; /* G2: the boot of the saved miss ("" none/older file), this boot */
     int accepted, connected; /* this session: TCP accepted / receiver CONNECTED */
     long long starts, wrapped, errors, push_fail /* always 0 on this firmware: row only */, oversize, no_config, bad_config,
         pcm_media_players, pcm_media_pushes, adts; /* the adapter's counts during this session */
@@ -61,6 +62,8 @@ int stream_offer_start(void);
 /* G1: the daemon joined a session already under way (its own start, a wired session already active): the
  * stock log's Setup lines of this session cannot be proven covered, so they never lower the mode */
 void stream_setup_joined(void);
+/* G2: a wireless session reached CONNECTED: the saved miss count is cleared now, durably */
+void stream_connected(void);
 void stream_session_end(int accepted, int connected, const char *session);
 void stream_session_check(const char *session);
 /* the same path evidence at each minute sample, for a drive that ends without a finish row */

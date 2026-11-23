@@ -169,7 +169,9 @@ static void r37(struct stream_in *in) { r21(in); in->unplayed = 1; }
 static void r23(struct stream_in *in) { in->starts = 1; in->wrapped = 200; in->start_ms = 50000; in->unit_ms = 100000 - AAC_PLAY_MS + 100; }
 static void r10(struct stream_in *in) { in->accepted = 1; in->connected = 1; }
 static void r11(struct stream_in *in) { in->connected = 0; }
-static void r12(struct stream_in *in) { in->connected = 0; in->misses = 1; }
+static void r12(struct stream_in *in) { in->connected = 0; in->misses = 1; strcpy(in->miss_boot, "boot-0"); strcpy(in->boot, "boot-1"); }
+/* G2: a miss counts at most once per boot */
+static void r12b(struct stream_in *in) { r12(in); strcpy(in->miss_boot, "boot-1"); }
 static void r13(struct stream_in *in) { in->misses = 1; }
 static void r14(struct stream_in *in) { in->accepted = 0; in->connected = 0; in->misses = 1; }
 static void r15(struct stream_in *in) { strcpy(in->xml, "stock"); strcpy(in->mode, "stock"); in->connected = 0; in->misses = 1; in->errors = 3; }
@@ -226,7 +228,8 @@ static void table(void)
         {"an earlier Start unmet PLAYING, a quiet Start after it: aac-not-playing", r37, "stock", "aac-not-playing", "aac", 0},
         {"no AAC start at all (the owner played no music): nothing to judge", r10, "aac", "-", "none", 0},
         {"accepted, never CONNECTED: one miss", r11, "aac", "-", "none", 1},
-        {"the second miss in a row: stock", r12, "stock", "derived-no-connect", "none", 2},
+        {"the second miss in a row, on another boot: stock", r12, "stock", "derived-no-connect", "none", 2},
+        {"a second miss in the same boot: still one", r12b, "aac", "-", "none", 1},
         {"CONNECTED clears the misses", r13, "aac", "-", "none", 0},
         {"not accepted (no phone): no miss", r14, "aac", "-", "none", 1},
         {"a stock start (shim xml=stock): never judged", r15, "aac", "-", "none", 1},
@@ -403,8 +406,10 @@ static void files(void)
     CHECK(access(mode, F_OK) && has_row("next=- why=-"), "the daemon created stream-mode");
     /* misses persist across starts in the file and clear */
     put(mode, "aac\n");
+    stream_set_boot("boot-1");
     stream_session_end(1, 0, "wireless");
-    CHECK(!strcmp(mode_text(), "aac\nmisses=1\n"), "one miss: %s", mode_text());
+    CHECK(!strcmp(mode_text(), "aac\nmisses=1 boot=boot-1\n"), "one miss: %s", mode_text());
+    stream_set_boot("boot-2");
     stream_session_end(1, 0, "wireless");
     CHECK(!strcmp(mode_text(), "stock\nwhy=derived-no-connect\n"), "two misses: %s", mode_text());
     put(mode, "aac\nmisses=1\n");
@@ -1960,21 +1965,62 @@ static void miss_published(void)
     unlink(strike_path()); unlink(flag_path());
     put(mode, "aac\n");
     put(aac, "aacfix=1 gen=4242 sess=1 offer=aac advert=aac path=none own_units=0 verdict=-\n");
+    stream_set_boot("boot-1");
     stream_offer_start();
     stream_session_end(1, 0, "wireless");
-    CHECK(!strcmp(mode_text(), "aac\nmisses=1\n"), "the first miss was not counted: %s", mode_text());
+    CHECK(!strcmp(mode_text(), "aac\nmisses=1 boot=boot-1\n"), "the first miss was not counted: %s", mode_text());
     stream_offer_start();
     stream_session_end(1, 1, "wireless"); /* CONNECTED: clears */
     CHECK(!strcmp(mode_text(), "aac\n"), "a connected session did not clear the misses: %s", mode_text());
     stream_offer_start();
     stream_session_end(1, 0, "wireless");
     stream_session_end(1, 0, "wired");
-    CHECK(!strcmp(mode_text(), "aac\nmisses=1\n"), "a wired end changed the miss count: %s", mode_text());
+    CHECK(!strcmp(mode_text(), "aac\nmisses=1 boot=boot-1\n"), "a wired end changed the miss count: %s", mode_text());
+    stream_set_boot("boot-2");
     stream_offer_start();
     stream_session_end(1, 0, "wireless");
     CHECK(!strcmp(mode_text(), "stock\nwhy=derived-no-connect\n") && has_row("next=stock why=derived-no-connect"),
           "two accepted-never-connected sessions did not lower: %s", mode_text());
     printf("ok C9: connection misses count under a published path=none state\n");
+}
+
+/* G2 (adv17b codex D1, hy4 N-C9): ordinary losses must not lower. A miss counts at most once per boot,
+ * and a CONNECTED wireless session clears the saved count when CONNECTED is seen, not at its end (a drive
+ * ends with a power cut). */
+static void miss_boots(void)
+{
+    char aac[512], shim[512];
+    const char *mode = getenv("WAA_STREAM_MODE");
+    snprintf(aac, sizeof aac, "%s/state", getenv("WAA_AAC_DIR"));
+    snprintf(shim, sizeof shim, "%s/state", getenv("WAA_DIR"));
+    put(shim, "gen=x seq=1 ready=1 xml=derived stream=aac xml_why=ok\n");
+    unlink(strike_path()); unlink(flag_path());
+    put(mode, "aac\n");
+    put(aac, "aacfix=1 gen=4242 sess=1 offer=aac advert=aac path=none own_units=0 verdict=-\n");
+    /* two links lost right after the accept, in one boot */
+    stream_set_boot("boot-1");
+    stream_offer_start();
+    stream_session_end(1, 0, "wireless");
+    stream_offer_start();
+    stream_session_end(1, 0, "wireless");
+    CHECK(!strcmp(mode_text(), "aac\nmisses=1 boot=boot-1\n"), "two losses in one boot: %s", mode_text());
+    /* a good drive on the next boot, ended by a power cut (no session end) */
+    stream_set_boot("boot-2");
+    stream_offer_start();
+    stream_connected();
+    CHECK(!strcmp(mode_text(), "aac\n"), "CONNECTED did not clear the miss at once: %s", mode_text());
+    /* one loss on the boot after it */
+    stream_set_boot("boot-3");
+    stream_offer_start();
+    stream_session_end(1, 0, "wireless");
+    stream_session_end(1, 0, "wired");
+    CHECK(!strcmp(mode_text(), "aac\nmisses=1 boot=boot-3\n"), "loss, good drive, loss: %s", mode_text());
+    /* every attempt of the next boot fails too: two boots in a row without CONNECTED */
+    stream_set_boot("boot-4");
+    stream_offer_start();
+    stream_session_end(1, 0, "wireless");
+    CHECK(!strcmp(mode_text(), "stock\nwhy=derived-no-connect\n"), "two failed boots did not lower: %s", mode_text());
+    printf("ok G2: a miss counts once per boot; CONNECTED clears it at once\n");
 }
 
 /* C7: a stream_stop row the writer refused (no credit) is not published: the count does not advance and
@@ -2582,6 +2628,8 @@ int main(int argc, char **argv)
         verdict_sync();
     else if (argc > 1 && !strcmp(argv[1], "misspublished"))
         miss_published();
+    else if (argc > 1 && !strcmp(argv[1], "missboots"))
+        miss_boots();
     else if (argc > 1 && !strcmp(argv[1], "stoprefused"))
         stop_refused();
     else if (argc > 1 && !strcmp(argv[1], "setup"))

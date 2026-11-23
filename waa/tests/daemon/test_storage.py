@@ -1414,7 +1414,7 @@ class Storage(unittest.TestCase):
         the rename itself reaches flash only with the directory's fsync, which must follow it (as the
         strike file's removal already does)."""
         daemon = Path(__file__).resolve().parents[2] / "daemon"
-        for file, fn in (("stream.c", "strike_write"), ("storage.c", "mode_write")):
+        for file, fn in (("stream.c", "strike_write"), ("storage.c", "mode_write_boot")):
             text = (daemon / file).read_text()
             body = re.search(r"\nstatic int " + fn + r"\([^)]*\)\s*\{(.*?)\n\}|\nint " + fn +
                              r"\([^)]*\)\s*\{(.*?)\n\}", text, re.S)

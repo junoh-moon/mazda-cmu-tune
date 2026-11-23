@@ -774,6 +774,7 @@ static void observe_activation(const struct receiver *s)
     int64_t now = wpp_now_ms();
     if (!d.connected_at) {
         d.connected_at = now;
+        stream_connected(); /* G2: a CONNECTED wireless session clears the saved misses now, not at its end */
         video_session_begin(); /* video.c: the record before this session, for vwin.c */
         d.btstart_seen = 0;
         d.cutoff_query_used = 0;

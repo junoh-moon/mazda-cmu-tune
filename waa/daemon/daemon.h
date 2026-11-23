@@ -46,6 +46,7 @@ int atomic_file(const char *name, const char *data);
 /* The installer directory's mode files (stream-mode, video-window): storage.c */
 int mode_read(const char *path, char mode[8], unsigned *misses);
 int mode_write(const char *path, const char *mode, unsigned misses, const char *why);
+int mode_write_boot(const char *path, const char *mode, unsigned misses, const char *boot, const char *why);
 int sync_parent(const char *path);
 int mark_disabled(const struct record *r, const char *reason);
 void remember_decision(const char *line, const char *message);

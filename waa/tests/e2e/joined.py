@@ -697,6 +697,7 @@ def exercise(r, args, product, scenario):
         # Until the preload track is merged the adapter's state is driven by hand. The mode file and a
         # marker of this build keep the daemon's start-time self-test re-run off.
         d = r.rig.dp / "mx5-aa-dr/waa"
+        d.mkdir(parents=True, exist_ok=True)
         mode = d / "stream-mode"
         build = hashlib.sha256((product / "arm/waa-daemon").read_bytes()).hexdigest()[:12]
         (d / "aac-selftest").write_text(f"pass ms=1 bytes=1 build={build}\n")

@@ -378,6 +378,10 @@ static int strike_read(int *n, char boot[48], int *pcm)
         *pcm = atoi(w) > 2 ? 0 : atoi(w);
     return 0;
 rewrite:
+    /* The rewrite already wrote a clean zero: never hand the damaged parse back to the caller. run2 had
+     * n=1 with a 45-character boot field; the caller counted it on another boot and wrote stock at once. */
+    *n = 0; *pcm = 0;
+    snprintf(boot, 48, "%s", g_boot);
     if (strike_write(0, g_boot, 0))
         note("stream_strike unreadable write=failed");
     else

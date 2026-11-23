@@ -20,7 +20,7 @@ with tempfile.TemporaryDirectory(prefix="waa-stream-") as name:
     env.update(WAA_PAYLOAD_DIR=str(root / "payload"), WAA_SELFTEST=str(root / "inst/aac-selftest"),
                WAA_SELFTEST_BOOT_MS="0")
     for part in ([], ["repair"], ["session"], ["real"], ["strike"], ["minute"], ["v3"], ["healthy"], ["pcm"], ["writefail"],
-                 ["selftest-race"], ["session2"], ["minclear"]):
+                 ["selftest-race"], ["session2"], ["minclear"], ["damaged"]):
         for d in ("state", "shim", "aac", "inst"):
             for f in (root / d).iterdir():
                 f.unlink()

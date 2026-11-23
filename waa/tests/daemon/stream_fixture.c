@@ -1151,6 +1151,29 @@ static void minclear(void)
     printf("ok the minute sample clears a healthy session's strike once, durably\n");
 }
 
+/* adv16 opus-b exp/drv/run2: a n=1 file whose boot field is over 40 characters is rewritten to zero, but the
+ * caller used to keep the parsed n=1 and the long boot, so ONE verdict became strike 2 and wrote stock. */
+static void damaged_strike(void)
+{
+    char aac[512], shim[512];
+    const char *mode = getenv("WAA_STREAM_MODE");
+    snprintf(aac, sizeof aac, "%s/state", getenv("WAA_AAC_DIR"));
+    snprintf(shim, sizeof shim, "%s/state", getenv("WAA_DIR"));
+    put(shim, "gen=x seq=1 ready=1 xml=derived stream=aac xml_why=ok\n");
+    unlink(flag_path());
+    put(mode, "aac\n");
+    put_strike("n=1 boot=0123456789012345678901234567890123456789abcde pcm=0\n");
+    stream_set_boot("bootX");
+    put(aac, "aacfix=1 gen=4242 sess=1 advert=aac path=none verdict=-\n");
+    stream_offer_start();
+    put(aac, VERDICT_LINE "\n");
+    stream_verdict_check("wireless");
+    CHECK(!strcmp(mode_text(), "aac\n") && strstr(strike_text(), "n=1") &&
+          strstr(strike_text(), "boot=bootX") && !strstr(strike_text(), "abcde"),
+          "the damaged boot field was kept as a strike: %s / %s", mode_text(), strike_text());
+    printf("ok a damaged strike file starts at zero with this boot's id\n");
+}
+
 int main(int argc, char **argv)
 {
     struct record r;
@@ -1196,6 +1219,8 @@ int main(int argc, char **argv)
         session2();
     else if (argc > 1 && !strcmp(argv[1], "minclear"))
         minclear();
+    else if (argc > 1 && !strcmp(argv[1], "damaged"))
+        damaged_strike();
     else if (argc > 1 && !strcmp(argv[1], "pcm"))
         pcm_and_wired();
     else if (argc > 1 && !strcmp(argv[1], "selftest-live")) {

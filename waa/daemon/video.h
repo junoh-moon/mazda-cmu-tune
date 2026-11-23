@@ -4,6 +4,8 @@
 /* Video continuity rows from the aap_service preload's state (video.c, waa/aacfix/vidmon.c): called
    from resource_sample for each transport's session start, minute and end. */
 void video_sample(const char *transport, enum sample_point point);
+/* G10: at the 20 s early sample (main.c): the first picture's stamp once, when the record has it already */
+void video_early(const char *transport);
 /* Extra fields for a `video_gap` row at time at_ms ("" for none): resources.c, from its per-second ring. */
 const char *video_gap_context(long long at_ms);
 /* The session's video for the video window's judgement (vwin.c): video_session_begin when the session

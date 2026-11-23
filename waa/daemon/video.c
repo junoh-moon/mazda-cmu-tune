@@ -302,6 +302,7 @@ static void minute_row(int end)
      * cumulative in the preload; publish their deltas and the first frame's
      * stamp at every minute, including on a drive that ends with a power cut. */
     static long long base_g[3], base_keys, base_rec[2] = {-1, -1};
+    long long first_new = 0;
     long long g100 = num("gap100", -1), g250 = num("gap250", -1), g500 = num("gap500", -1);
     long long keys = num("keys", -1), first_ms = num("first_ms", -1);
     if (g100 >= 0 && g250 >= 0 && g500 >= 0 && keys >= 0) {
@@ -323,7 +324,7 @@ static void minute_row(int end)
          * reaches): once, on the first minute row that has it; the ordinary minute stays as is */
         if (first_ms > 0 && first_ms != vd.first_shown && at < (int)sizeof row - 20) {
             at += snprintf(row + at, sizeof row - at, " first=%lld", first_ms);
-            vd.first_shown = first_ms;
+            first_new = first_ms; /* G10: shown once the row is admitted */
         }
         memcpy(base_g, (long long[]){g100, g250, g500}, sizeof base_g);
         base_keys = keys;
@@ -366,7 +367,8 @@ static void minute_row(int end)
             vd.worst_at = at;
         }
     }
-    note("%s", row);
+    if (note("%s", row) && first_new)
+        vd.first_shown = first_new;
     gap_rows(end);
 }
 
@@ -502,6 +504,17 @@ static void session_rows(void)
          num("probe", -1));
 }
 
+/* G10: the first picture's stamp at the 20 s early sample, when the record has it already: a session
+ * that ends by a power cut between 20 and 60 s keeps it. Marked shown only when the row was admitted. */
+void video_early(const char *transport)
+{
+    if (!vd.on || strcmp(vd.transport, transport) || read_state())
+        return;
+    long long first_ms = num("first_ms", -1);
+    if (first_ms > 0 && first_ms != vd.first_shown &&
+        note("video_first transport=%s sid=%lld first_ms=%lld", vd.transport, num("sid", -1), first_ms))
+        vd.first_shown = first_ms;
+}
 void video_sample(const char *transport, enum sample_point point)
 {
     if (point == SAMPLE_ACTIVE) {

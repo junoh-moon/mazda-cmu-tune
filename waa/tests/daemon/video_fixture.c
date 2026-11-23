@@ -8,6 +8,8 @@
  *   s <transport> <active|minute|end>  video_sample, as resource_sample calls it
  *   b                              video_session_begin (main.c: the session reached CONNECTED)
  *   c                              video_session_count, printed as "count <rc> <pid> <frames> <starts>"
+ *   e <transport>                  video_early (main.c: the 20 s early sample)
+ *   fill                           spend the writer's key-row credit (key rows until one is refused)
  * Run by test_video.py in a temporary directory. */
 #define _GNU_SOURCE
 #include "daemon.h"
@@ -54,7 +56,12 @@ int main(void)
             struct video_count v = {-9, -9, -9};
             int rc = video_session_count(&v);
             printf("count %d %lld %lld %lld\n", rc, v.pid, v.frames, v.starts);
-        } else if (sscanf(line, "s %15s %15s", a, b) == 2)
+        } else if (!strcmp(line, "fill")) {
+            while (note("video fill xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"))
+                ;
+        } else if (sscanf(line, "e %15s", a) == 1)
+            video_early(a);
+        else if (sscanf(line, "s %15s %15s", a, b) == 2)
             video_sample(a, !strcmp(b, "active") ? SAMPLE_ACTIVE : !strcmp(b, "end") ? SAMPLE_END : SAMPLE_MINUTE);
         else
             return 2;

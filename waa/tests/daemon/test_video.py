@@ -113,6 +113,33 @@ class VideoRows(unittest.TestCase):
         self.assertTrue(minutes[0].endswith(" first=100500"), minutes[0])
         self.assertNotIn(" first=", minutes[1])
 
+    def test_first_picture_at_the_early_sample(self):
+        """G10 (adv17b codex D9): the first picture's stamp is written at the 20 s early sample when the
+        record has it then (a 20-60 s session ended by a power cut keeps it); the minute row does not repeat
+        it."""
+        ones = {s: 30 for s in range(100, 160)}
+        a = state(120, ones, ones, ones, ones, first_ms=100500)
+        b = state(160, ones, ones, ones, ones, first_ms=100500)
+        rows = self.run_script(["t 100000", "s wireless active", f"w {a}", "t 121000", "e wireless",
+                                f"w {b}", "t 161500", "s wireless minute"])
+        self.assertIn(["121000", "video_first transport=wireless sid=1 first_ms=100500"], rows)
+        minutes = [r[1] for r in rows if r[1].startswith("video transport=wireless n=")]
+        self.assertEqual(len(minutes), 1, rows)
+        self.assertNotIn(" first=", minutes[0])
+
+    def test_first_picture_kept_when_its_row_is_refused(self):
+        """G10: the stamp is marked shown only when the writer admitted its row: a refused first minute row
+        leaves it for the next admitted one."""
+        ones = {s: 30 for s in range(100, 160)}
+        a = state(160, ones, ones, ones, ones, first_ms=100500)
+        later = {s: 30 for s in range(160, 220)}
+        b = state(220, later, later, later, later, first_ms=100500)
+        rows = self.run_script(["t 100000", "s wireless active", f"w {a}", "t 161500", "fill", "fill", "s wireless minute",
+                                f"w {b}", "t 400000", "s wireless minute"])
+        minutes = [r[1] for r in rows if r[1].startswith("video transport=wireless n=")]
+        self.assertEqual(len(minutes), 1, rows)
+        self.assertTrue(minutes[0].endswith(" first=100500"), minutes[0])
+
     def test_gap_deltas_restart_with_a_new_record(self):
         """H8 note (adv17): g= and keys= are deltas of the preload record's cumulative counts. A new record
         (the next session's sid, or a new aap_service's pid) counts from zero: its first minute must not be

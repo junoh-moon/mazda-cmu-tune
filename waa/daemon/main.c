@@ -1759,6 +1759,7 @@ static int run(void)
         if (d.next_early && (d.active || d.wired)) {
             if (now >= d.next_early) {
                 stream_early_sample(d.wired && !d.active ? "wired" : "wireless");
+                video_early(d.wired && !d.active ? "wired" : "wireless"); /* G10: the first picture's stamp */
                 if (log_sync())
                     note("early_log_sync_failed errno=%d", errno);
                 d.next_early = 0;

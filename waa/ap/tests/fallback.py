@@ -168,6 +168,33 @@ with tempfile.TemporaryDirectory(prefix="waa-ap-fallback-") as tmp:
     # ... and the scan, which the mark would have covered, is not run without it (adv14b2 codex A2).
     assert "waa-ap: radio_scan n/a why=no-mark ms=-\n" in rows, rows
     (d / TRY).rmdir()
+    # adv14c O1: the write fails but leaves a file behind (an fsync error after the text was
+    # written; ENOSPC after the truncation). The start is plain (no-try-record) and removes what
+    # it left, so a leftover 2 cannot keep every later start plain without a scan until INSTALL.
+    hook = d / "bin/dd"
+    for entry, leaves in (("1 retry\n", '/bin/dd "$@"'), ("", 'for a do case $a in of=*) : > "${a#of=}";; esac; done')):
+        if entry:
+            (d / TRY).write_text(entry)
+        hook.write_text(f'#!/bin/sh\n{leaves}\nexit 1\n')
+        hook.chmod(0o755)
+        rows, config = session(d, env)
+        assert config == plain, config
+        assert config_rows(rows) == ["hostapd_config try=cleared reason=write-failed",
+                                     "hostapd_config profile=plain reason=no-try-record"], rows
+        assert "waa-ap: radio_scan n/a why=no-mark ms=-\n" in rows, rows
+        assert not (d / TRY).exists(), rows
+        hook.unlink()
+        rows, config = session(d, env)
+        assert config_rows(rows) == ["hostapd_config profile=tuned reason=first-choice"], rows
+    # ... and when that removal fails too (here the directory turns read-only), the row says so.
+    hook.write_text('#!/bin/sh\n/bin/dd "$@"\nchmod 500 "$WAA_STATE"\nexit 1\n')
+    hook.chmod(0o755)
+    rows, config = session(d, env)
+    (d / "state").chmod(0o700)
+    assert config_rows(rows) == ["hostapd_config try=left reason=write-failed",
+                                 "hostapd_config profile=plain reason=no-try-record"], rows
+    hook.unlink()
+    (d / TRY).unlink()
 
     # hostapd exits with the tuned lines: the same start runs the plain file,
     # byte for byte, and the unit remembers it.

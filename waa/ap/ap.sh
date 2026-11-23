@@ -863,6 +863,13 @@ if [ "$profile" = tuned ]; then
     now; mark_to=$now_ms
     [ -z "$mark_from" ] || [ -z "$mark_to" ] || mark_ms=$((mark_to - mark_from))
     if [ "$mark_rc" != 0 ]; then
+        # A failed write can leave the file (ENOSPC after the truncation, an fsync error after
+        # the text): not a mark of this start; a leftover 2 would keep later starts plain (adv14c O1).
+        made_try=no
+        if [ -f "$tried" ]; then
+            if rm -f "$tried" 2>/dev/null; then log 'hostapd_config try=cleared reason=write-failed'
+            else log 'hostapd_config try=left reason=write-failed'; fi
+        fi
         plain_config || die 'cannot write private AP configuration'   # no durable mark, no tuned try
         profile=plain; reason=no-try-record
     fi

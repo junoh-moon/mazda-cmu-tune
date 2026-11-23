@@ -293,6 +293,10 @@ static void counters(long long v[NKEYS], long long *start_ms, long long *playing
 
 /* ---- the strike rule (SPEC2 principle 5) ------------------------------------------------------ */
 static char g_boot[48];
+/* C11: the decoder strike a healthy sample cleared in this boot, kept in memory: a fault that appears
+ * later in the session must not start again from zero on every boot */
+static int g_cleared_n;
+static char g_cleared_boot[48];
 static int g_flag_at_start; /* a daemon that starts with the flag never records another strike this boot */
 static long long g_watch_sess = 1; /* the session the daemon is watching, from the offer's state line */
 static unsigned g_unique;
@@ -312,6 +316,7 @@ void stream_set_boot(const char *boot)
     const char *b = boot && *boot ? boot : setting("WAA_BOOT_ID", "");
     snprintf(g_boot, sizeof g_boot, "%.47s", b);
     g_flag_at_start = !access(flag_path(), F_OK);
+    g_cleared_n = 0; /* C11: the memory of a clear is for one boot */
 }
 /* The running aap_service pid. The fixture injects it; the daemon reads /proc, never the state file's own
  * claim: a verdict of a dead producer must not outlive a fresh INSTALL (Codex A07). */
@@ -511,7 +516,7 @@ static int strike_remove(void)
 }
 /* D1: the same health rule at the minute sample and at the session end. Once the file is gone strike_read
  * gives n=0, so there is one `stream_strike cleared` row however many minute samples follow. */
-static int strike_clear_healthy(const struct stream_in *in, int *n, int *pcm)
+static int strike_clear_healthy(const struct stream_in *in, int *n, int *pcm, const char *boot)
 {
     if (!healthy_aac(in) || !in->accepted || strcmp(in->verdict, "-") || (!*n && !*pcm))
         return 0;
@@ -525,11 +530,17 @@ static int strike_clear_healthy(const struct stream_in *in, int *n, int *pcm)
             note("stream_strike clear=failed");
             return 0;
         }
+        g_cleared_n = *n;
+        snprintf(g_cleared_boot, sizeof g_cleared_boot, "%s", boot);
         *n = 0;
     } else {
         if (strike_remove()) {
             note("stream_strike clear=failed"); /* C5: the record may still be there next boot */
             return 0;
+        }
+        if (*n) {
+            g_cleared_n = *n;
+            snprintf(g_cleared_boot, sizeof g_cleared_boot, "%s", boot);
         }
         *n = 0;
         *pcm = 0;
@@ -597,6 +608,10 @@ static int record_verdict(const char *why, long long at, const char *session, co
     int n, pcm;
     char boot[48], first_why[24];
     strike_read(&n, boot, &pcm, first_why);
+    if (!n && g_cleared_n) { /* C11: this boot cleared a strike before the fault appeared: count from it */
+        n = g_cleared_n;
+        snprintf(boot, sizeof boot, "%s", g_cleared_boot);
+    }
     int was = n; /* C2: what stays durable when this write fails */
     if (strcmp(boot, g_boot)) {
         n = n >= 2 ? 2 : n + 1;
@@ -611,8 +626,10 @@ static int record_verdict(const char *why, long long at, const char *session, co
         if (ok)
             commit = g_lowered ? "ok" : "fail";
     }
-    if (ok)
+    if (ok) {
         strike_flag_set();
+        g_cleared_n = 0; /* the durable record holds it now */
+    }
     if (rc != -2) /* F4: inside the backoff nothing was attempted, so no row each second */
         /* C7: one row format for both results (commit=fail when the strike write failed).
          * c242069/H5: own_nz = non-zero PCM accepted since the rescue player's activation,
@@ -1096,7 +1113,7 @@ void stream_session_check(const char *session)
         int n, pcm;
         char boot[48], why[24];
         strike_read(&n, boot, &pcm, why);
-        strike_clear_healthy(&in, &n, &pcm);
+        strike_clear_healthy(&in, &n, &pcm, boot);
         /* H7: a phone-pcm vote reaches flash at the first minute sample, not
          * only at an orderly end (a drive ends with a power cut). pcm_run is
          * the saved count + 1, so after this write the file already holds it:
@@ -1161,7 +1178,7 @@ void stream_session_end(int accepted, int connected, const char *session)
         int n, pcm, cleared_pcm = 0;
         char boot[48], why[24];
         strike_read(&n, boot, &pcm, why);
-        if (!strike_clear_healthy(&in, &n, &pcm)) {
+        if (!strike_clear_healthy(&in, &n, &pcm, boot)) {
             /* D6: two WIRELESS PCM sessions in a row. AAC units in this session, or AAC that arrived
              * unfed (own_rx, C3), with no PCM sent into the AAC-only sink, break the run: the phone used AAC here, so an earlier PCM session is stale. */
             if (in.wireless && in.accepted && (in.own_units > 0 || in.rx > 0) && !in.pcm_run && pcm) {

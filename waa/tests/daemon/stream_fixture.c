@@ -805,7 +805,8 @@ static void strike_table(void)
     stream_session_end(1, 1, "wireless");
     CHECK(access(strike_path(), F_OK) && has_row("stream_strike cleared") && !strcmp(mode_text(), "aac\n"),
           "a healthy session did not clear the strike: %s", strike_text());
-    /* boot 2 verdict on a fresh strike (the healthy session removed the file): one strike, mode aac */
+    /* boot 2 verdict after that clear (C11, adv17 fable N5): the boot's cleared n=1 of boot 1 counts, so
+     * this is strike 2 of another boot (a fault that appears later in every session reaches 2) */
     unlink(flag_path());
     put(mode, "aac\n");
     put(aac, "aacfix=1 gen=4242 sess=1 offer=aac advert=aac path=none verdict=-\n");
@@ -813,8 +814,9 @@ static void strike_table(void)
     put(aac, VERDICT_LINE "\n");
     stream_verdict_check("wireless");
     stream_session_end(1, 1, "wireless");
-    CHECK(!strcmp(mode_text(), "aac\n") && strstr(strike_text(), "boot=boot-2"),
-          "the stored boot was not renewed: %s", strike_text());
+    CHECK(!strcmp(mode_text(), "stock\nwhy=aac-dead\n") && strstr(strike_text(), "n=2") &&
+          strstr(strike_text(), "boot=boot-2"), "the cleared strike of this boot did not count: %s", strike_text());
+    put_strike("n=1 boot=boot-2 pcm=0 why=own-noout\n"); /* the third boot below starts from one strike */
     /* a verdict on a THIRD boot: two strikes on different boots -> stock for the next start */
     stream_set_boot("boot-3");
     unlink(flag_path()); stream_set_boot("boot-3");
@@ -1892,6 +1894,36 @@ static void prev_end(void)
     printf("ok F3: the end row of a later session marks the latched verdict prev\n");
 }
 
+/* C11 (adv17 fable N5): a healthy minute clears the strike (D1), so a fault that appears LATER in each
+ * session would give strike 1 on every boot and never 2. A verdict after a clear of the same boot counts
+ * from the cleared record; a boot without a verdict leaves it cleared. */
+static void clear_then_verdict(void)
+{
+    char aac[512], shim[512];
+    const char *mode = getenv("WAA_STREAM_MODE");
+    snprintf(aac, sizeof aac, "%s/state", getenv("WAA_AAC_DIR"));
+    snprintf(shim, sizeof shim, "%s/state", getenv("WAA_DIR"));
+    put(shim, "gen=x seq=1 ready=1 xml=derived stream=aac xml_why=ok\n");
+    unlink(flag_path());
+    put_strike("n=1 boot=boot-0 pcm=0 why=own-noout\n"); /* boot A's verdict */
+    stream_set_boot("boot-1");
+    put(mode, "aac\n");
+    put(aac, "aacfix=1 gen=4242 sess=1 advert=aac path=none verdict=-\n");
+    stream_offer_start();
+    put(aac, HEALTHY_OWN "\n");
+    stream_session_check("wireless"); /* a healthy minute: cleared */
+    CHECK(access(strike_path(), F_OK) && has_row("stream_strike cleared"), "no clear: %s", strike_text());
+    /* the control half first: with no verdict the record stays cleared */
+    stream_session_check("wireless");
+    CHECK(access(strike_path(), F_OK), "a healthy minute brought the record back: %s", strike_text());
+    /* later in the session the fault appears: strike 2 of another boot */
+    put(aac, VERDICT_LINE "\n");
+    stream_verdict_check("wireless");
+    CHECK(strstr(strike_text(), "n=2") && !strcmp(mode_text(), "stock\nwhy=aac-dead\n"),
+          "a verdict after this boot's clear counted from zero: %s / %s", strike_text(), mode_text());
+    printf("ok C11: a verdict after a same-boot clear counts from the cleared record\n");
+}
+
 /* C10 (adv17 fable F4): the verdict row carries numbers found on no other row and the 1 s poll writes it
  * between minute syncs: one sync of daemon.log follows it, so a power cut before the minute keeps it. */
 static void verdict_sync(void)
@@ -2454,6 +2486,8 @@ int main(int argc, char **argv)
         h6();
     else if (argc > 1 && !strcmp(argv[1], "h7"))
         h7();
+    else if (argc > 1 && !strcmp(argv[1], "clearverdict"))
+        clear_then_verdict();
     else if (argc > 1 && !strcmp(argv[1], "verdictsync"))
         verdict_sync();
     else if (argc > 1 && !strcmp(argv[1], "misspublished"))

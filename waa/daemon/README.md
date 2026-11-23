@@ -261,7 +261,10 @@ process cannot undo a fresh INSTALL. The poll (once a second) and the session en
 - A healthy AAC session clears the strikes at the MINUTE sample as well as at the session end (file
   removed with a directory fsync, one `stream_strike cleared` row only once both succeeded, never one per minute). A drive
   normally ends with the unit losing power, so no session end ever runs; without the minute clear any
-  two verdicts on two boots would keep the feature off for good. Health under v3 is ALL of: `path=own`,
+  two verdicts on two boots would keep the feature off for good. The cleared count is kept in memory for
+  the rest of the boot: a verdict after a clear of the same boot counts from it (a fault that appears
+  later in every session would otherwise be strike 1 on every boot and never 2; adv17 C11). A boot
+  without a verdict leaves it cleared. Health under v3 is ALL of: `path=own`,
   no verdict, `first_write_ms ≥ 0` (sound reached the media device), `own_units ≥ 141`, `resc_ok > 0`,
   and `own_pcm ≥ 141 × 4096 / 2` = 288768 bytes in ABSOLUTE terms. The old ratio term
   `(own_units − own_drop)` is gone: the preload's drop counter mixes units that were and were not

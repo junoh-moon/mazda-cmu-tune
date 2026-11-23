@@ -435,7 +435,7 @@ int mode_write_boot(const char *path, const char *mode, unsigned misses, const c
      * .new name lets one unlink the other's staging file. Unique names with O_EXCL cannot cross. */
     static unsigned seq;
     int n = !strcmp(mode, "stock") ? snprintf(text, sizeof text, "stock\nwhy=%s\n", why)
-          : misses && boot && *boot ? snprintf(text, sizeof text, "%s\nmisses=%u boot=%.47s\n", mode, misses, boot)
+          : misses && boot && *boot ? snprintf(text, sizeof text, "%s\nmisses=%u boot=%.*s\n", mode, misses, MODE_BOOT_MAX, boot)
           : misses ? snprintf(text, sizeof text, "%s\nmisses=%u\n", mode, misses) : snprintf(text, sizeof text, "%s\n", mode);
     int fd = -1;
     for (unsigned i = 0; i < 8; i++) {

@@ -2287,6 +2287,32 @@ static void miss_clear_retry(void)
     printf("ok H5: a failed CONNECTED clear is retried at the samples while the miss matches\n");
 }
 
+/* H14 (Fable N7): the shim refuses a mode file over 64 bytes (waa_shim.c, st_size > 64). The widest file
+ * the daemon writes (two-digit misses and the longest boot id it keeps) must stay within it, and a boot id
+ * longer than the printed one must still match itself (one miss per boot). */
+static void mode_width(void)
+{
+    char aac[512], shim[512];
+    const char *mode = getenv("WAA_STREAM_MODE");
+    const char *longest = "0123456789abcdef0123456789abcdef0123456789abcde"; /* 47: g_boot's own limit */
+    snprintf(aac, sizeof aac, "%s/state", getenv("WAA_AAC_DIR"));
+    snprintf(shim, sizeof shim, "%s/state", getenv("WAA_DIR"));
+    struct stat st;
+    mode_write_boot(mode, "aac", 99, longest, "-");
+    CHECK(!stat(mode, &st) && st.st_size <= 64, "the widest mode file has %lld bytes", (long long)st.st_size);
+    put(shim, "gen=x seq=1 ready=1 xml=derived stream=aac xml_why=ok\n");
+    unlink(strike_path()); unlink(flag_path());
+    put(mode, "aac\n");
+    put(aac, "aacfix=1 gen=4242 sess=1 offer=aac advert=aac path=none own_units=0 verdict=-\n");
+    stream_set_boot(longest);
+    stream_offer_start();
+    stream_session_end(1, 0, "wireless");
+    stream_offer_start();
+    stream_session_end(1, 0, "wireless");
+    CHECK(!strncmp(mode_text(), "aac\nmisses=1 boot=", 18), "two losses in one boot with a long id: %s", mode_text());
+    printf("ok H14: the widest mode file fits the shim's 64 bytes\n");
+}
+
 /* C7: a stream_stop row the writer refused (no credit) is not published: the count does not advance and
  * the minute's credit of six is not spent, so a later poll writes it. */
 static void stop_refused(void)
@@ -3300,6 +3326,8 @@ int main(int argc, char **argv)
         verdict_sync();
     else if (argc > 1 && !strcmp(argv[1], "misspublished"))
         miss_published();
+    else if (argc > 1 && !strcmp(argv[1], "modewidth"))
+        mode_width();
     else if (argc > 1 && !strcmp(argv[1], "missclear"))
         miss_clear_retry();
     else if (argc > 1 && !strcmp(argv[1], "missboots"))

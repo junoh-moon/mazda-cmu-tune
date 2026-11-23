@@ -239,7 +239,8 @@ void stream_decide(const struct stream_in *in, struct stream_out *out)
     if (in->wireless && in->connected) out->misses = 0;
     else if ((!path || unused) && in->wireless && in->accepted && in->misses && !*in->miss_boot)
         out->misses = 1, out->stamp = 1;
-    else if ((!path || unused) && in->wireless && in->accepted && (!in->misses || strcmp(in->miss_boot, in->boot)))
+    else if ((!path || unused) && in->wireless && in->accepted &&
+             (!in->misses || strncmp(in->miss_boot, in->boot, MODE_BOOT_MAX)))
         out->misses++;
     if (!path && !bad) /* the older counter rules stay only for a preload that reports no path (F11) */
         bad = broken(in);

@@ -215,7 +215,10 @@ on the line when the power goes does not exist afterwards):
 - `act_ms=` the latest AAC Start: its play to the first time the rescue player's activation byte (+0x69, the audio
   manager's `AudioActive`) is seen set, `-1` not seen. Read where PCM is handed to the rescue player (each decoded
   buffer of the own path, each PCM buffer sent into the AAC sink, there after the rescue player's construction and
-  play), so it is an upper bound: the byte is seen at the next buffer after it was set. `act_max=` the session's longest, `-1` none.
+  play), so it is an upper bound: the byte is seen at the next buffer after it was set. On the own path that is the
+  next DECODED buffer, so on a healthy Start `act_ms` is the later of the activation and the first PCM (gate W1: about
+  650 ms for an activation 100 ms after the play); `ls_wait`/`resc_wait` (rescue pushes refused before it) is the
+  closer figure for the activation delay. `act_max=` the session's longest, `-1` none.
 - `own_rx=` units received by the own path this session, fed or not (`own_units` counts only those fed; the rest are
   in `own_drop`).
 - The finished Start, latched by the Stop hook once its own pipeline is gone (nothing more is handed over; the next

@@ -223,7 +223,7 @@ int log_key_row(const char *message)
                                         "rfcomm", "hold_write_ms=", "first_frame_ms=", "offer_after_hold_ms=",
                                         "arm_pending", "wpp=", "credential_request", "credential_written",
                                         "tcp_accepted", "activation_fallback", "projection_activated",
-                                        "stream", "stream-repair", "stream-aac", "stream_verdict", "stream_selftest",
+                                        "stream", "stream-repair", "stream-aac", "stream_verdict", "stream_selftest", "stream_selftest_result",
                                          "vwin", "video_session", "video_gap",
                                         "tcp_tune", "exit", "startup", "rfcomm_down", "offers_suspended",
                                         "offers_stopped", "memory_block", "ap", "ap_cmd", "ap_down",

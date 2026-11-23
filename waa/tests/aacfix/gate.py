@@ -20,8 +20,9 @@ Cases (the decoded audio goes to the ALSA stand-in, a raw file; a tone near 1 kH
      wrapped (the first ones with the advertised default, defaulted=1): no AAC-LC access unit begins with the
      five bits of object type 2, 5 or 29 (Fable F3)
   P  PCM, with and without the adapter     -> the same bytes as far as both played; the adapter counts nothing
-     but the PCM media player, its pushes and their bytes. This is a stock-mode start (wireless on, the
-     adapter preloaded, one PCM media player): the adapter must be transparent there
+     but the PCM media player, its pushes and their bytes, and the non-zero frames its sink writes to the media
+     device (dev_nz, first_write_ms: the device evidence of a PCM session). This is a stock-mode start (wireless on,
+     the adapter preloaded, one PCM media player): the adapter must be transparent there
   G  raw access units with two known arrival gaps (about 0.7 s and 1.3 s), adapter -> both measured
   H  raw access units, a Stop/Start pause, adapter -> the pause is not an arrival gap
   Q  PCM with a known arrival gap (about 1.1 s), adapter -> measured on the PCM media player
@@ -194,8 +195,12 @@ def host_sched(work, report):
 
 
 # the longest each string value can be (aacfix.c): verdict aac-unknown-player, offer_why slot-unarmed, asc 5 bytes hex
+# own_sched "<before>><after>[>fail]": other/99>other/99>fail (own_sched.c shows a priority as 0..99; host case SC)
 STATE_STR = {"offer": 5, "first": 3, "asc": 10, "advert": 5, "path": 5, "verdict": 18, "switch_why": 9,
-             "verdict_why": 14, "advert_req": 5, "offer_why": 12, "own_sched": 15, "own_fail": 9}
+             "verdict_why": 14, "advert_req": 5, "offer_why": 12, "own_sched": 22, "own_fail": 9}
+# the measurement keys appended last (meas17 P1-P4), in this order: existing fixtures compare the line's prefix
+STATE_TAIL = ["pi", "stops", "act_ms", "act_max", "own_rx", "ls_n", "ls_dur", "ls_act", "ls_stop", "ls_units", "ls_nz0",
+              "ls_nz", "ls_dev", "ls_wait"]
 # what the daemon reads besides waa/daemon/stream.c keys[] (its fields and words), and SPEC2's keys for it
 STATE_DAEMON = ["start_ms", "playing_ms", "gap_max", "gap_at", "unit_ms", "wait_run", "armed", "offer", "first", "asc",
                 "advert", "path", "verdict", "playing", "gen", "sess", "resc_ok", "resc_wait", "own_drop", "own_cpu_ms",
@@ -204,24 +209,27 @@ STATE_DAEMON = ["start_ms", "playing_ms", "gap_max", "gap_at", "unit_ms", "wait_
 
 
 def state_width():
-    """(longest line, longest daemon part, missing daemon keys) of aacfix.c's state line with every value at its widest:
-    counts saturate at 7 digits (U7), 64-bit values at 10 (L10), pids have at most 7 digits (pid_max 4194304)."""
+    """(longest line, longest daemon part, missing daemon keys, longest value, its key, the line's last keys) of
+    aacfix.c's state line with every value at its widest: counts saturate at 7 digits (U7), 64-bit values at 10 (L10,
+    -1 at least), pids have at most 7 digits (pid_max 4194304)."""
     src = (AACFIX / "aacfix.c").read_text()
     a = src.index('"aacfix=1 pid=%d')
     fmt = "".join(re.findall(r'"((?:[^"\\]|\\.)*)"', src[a:src.index('\\n",', a) + 4])).replace("\\n", "")
     daemon_src = (HERE.parent.parent / "daemon/stream.c").read_text()
     keys = re.findall(r'"([a-z_0-9]+)"', daemon_src[daemon_src.index("keys[] = {"):daemon_src.index("};", daemon_src.index("keys[] = {"))])
     want = set(keys) | set(STATE_DAEMON)
-    total, part, seen = 0, 0, set()
+    total, part, seen, widest, order = 0, 0, set(), (0, ""), []
     for tok in fmt.split():
         k, v = tok.split("=", 1)
         w = (STATE_STR[k] if v == "%s" else 7 if k in ("pid", "gen") else 1 if v == "%d" else 7 if v == "%u"
              else 10 if v in ("%lld", "0x%x") else len(v))
         total += len(k) + 2 + w
+        widest = max(widest, (w, k))
         seen.add(k)
+        order.append(k)
         if want <= seen and not part:
             part = total
-    return total, part or total, sorted(want - seen)
+    return total, part or total, sorted(want - seen), widest[0], widest[1], order[-len(STATE_TAIL):]
 
 
 def state(work):
@@ -730,10 +738,11 @@ def main():
         selftest(args, work, report, need)
         ok, text = host_sched(work, report)
         need(ok, "SC the own decode thread's scheduling (host, interposed pthread calls):\n" + text.strip())
-        longest, daemon_part, missing = state_width()
-        need(longest <= 2040 and not missing,
+        longest, daemon_part, missing, value, value_key, tail = state_width()
+        need(longest <= 2040 and not missing and value <= 23 and tail == STATE_TAIL,
              f"SW the state line at its widest: {longest} bytes (SPEC3: at most 2040, the daemon reads 2048); every "
-             f"key the daemon reads present (within the first {daemon_part} bytes); missing {missing}")
+             f"key the daemon reads present (within the first {daemon_part} bytes); missing {missing}; the longest "
+             f"value {value} characters ({value_key}; the daemon rejects 24 or more); the line ends with {tail}")
         installer_selftest(args, work, report, need)
         ok, text = host_patch(work, report)
         need(ok, "PH the patch sequence of chswap.c and vwin.c on the host (mprotect failing on request):\n"
@@ -880,11 +889,14 @@ def main():
              and st1.get("wrapped", "0") == "0" and st1.get("aac_players", "0") == "0"
              and st1.get("pcm_media_players", "1") == "1" and int(st1.get("pcm_media_pushes", 0)) > 0
              and st1.get("pcm_bytes") == str(p_bytes) and st1.get("aac_bytes") == "0"
-             and st1.get("armed") == "1" and st1.get("slot_moved") == "0" and st1.get("pcm_starts") == "1",
+             and st1.get("armed") == "1" and st1.get("slot_moved") == "0" and st1.get("pcm_starts") == "1"
+             and int(st1.get("dev_nz", -1)) > 0 and 0 <= int(st1.get("first_write_ms", -1)) < 3000
+             and int(st1.get("xrun", -1)) >= 0 and st1.get("stops") == "0" and st1.get("ls_n") == "0",
              f"P PCM: every byte played with and without aacfix is the same ({len(plain)} and {len(fixed)} bytes, "
              f"first difference at {next((k for k, (x, y) in enumerate(zip(plain, fixed)) if x != y), -1)}), "
-             f"nothing counted but the PCM media player, its pushes and their {p_bytes} bytes; the slot repair armed "
-             f"and idle (one media player): {st1}")
+             f"nothing counted but the PCM media player, its pushes and their {p_bytes} bytes, and its non-zero frames "
+             f"at the media device from its first push on (dev_nz, first_write_ms); the slot repair armed and idle "
+             f"(one media player): {st1}")
         # M: the phone's PCM media in an aac-mode start (two media players on one configuration block)
         pcm8 = [pcm[i:i + 8192] for i in range(0, len(pcm), 8192)]
         f_pcm8 = records(work / "pcm8.frames", pcm8)
@@ -901,9 +913,11 @@ def main():
              and st.get("pcm_media_players") == "1" and st.get("starts") == "0" and st.get("wrapped") == "0"
              and st.get("configs") == "0" and st.get("no_config") == "0" and st.get("bad_config") == "0"
              and st.get("adts") == "0" and st.get("armed") == "1" and st.get("slot_moved") == "1"
-             and st.get("pcm_starts") == "1" and st.get("reactivated") == "0",
+             and st.get("pcm_starts") == "1" and st.get("reactivated") == "0" and int(st.get("dev_nz", -1)) > 0
+             and int(st.get("first_write_ms", -1)) >= 0,
              f"M PCM media in an aac-mode start (two players, one block) with the adapter: the tone ({sec:.2f} s at "
-             f"{hz:.0f} Hz), nothing taken or wrapped, counted as PCM media, the slot moved once: {st}")
+             f"{hz:.0f} Hz), nothing taken or wrapped, counted as PCM media, the slot moved once, its frames at the "
+             f"media device counted: {st}")
 
         fixed, st, _ = run_case(args, work, report, "K2_shared_aacfix_oem", f_pcm8, 3, True, ("0xa03", "shared"), oem=True)
         sec, hz = tone(fixed)
@@ -998,7 +1012,7 @@ def main():
             keys = ("path", "own_units", "own_pcm", "own_first_ms", "own_err", "rescued", "switch", "verdict",
                     "verdict_why", "win_units", "win_out", "own_rebuild", "own_drop", "own_q_max", "resc_ok",
                     "resc_wait", "own_nz", "dev_nz", "first_write_ms", "stop_ms_max", "own_cpu_ms", "own_sched",
-                    "own_aff", "sess", "starts", "wrapped", "advert")
+                    "own_aff", "sess", "starts", "wrapped", "advert", *STATE_TAIL)
             summary = " ".join(f"{k}={st.get(k)}" for k in keys)
             stops = re.findall(r"stop rc=\d+ ms=(\d+)", text)
             need(check(sec, hz, st, cap) and "TEST deinit rc=0" in text and not fed and (others > 0) == pipelines,
@@ -1010,6 +1024,10 @@ def main():
         clean = lambda st: st.get("verdict") == "-" and st.get("verdict_why") == "-" and st.get("switch") == "0"
         own_ok = lambda st: st.get("path") == "own" and clean(st) and st.get("own_rebuild") == "0"
         heard = lambda cap, s: cap.get("a", 0) >= s
+        # the finished Start latched at the Stop (meas17 P3); every case ends with the driver's Stop, then its deinit:
+        # the deinit adds no Start (ls_n == starts)
+        latched = lambda st: num(st, "ls_n") == num(st, "starts") == num(st, "stops") and num(st, "ls_dur") > 0 \
+            and num(st, "ls_stop") > 0 and num(st, "ls_act") == num(st, "act_ms")
         wcase("W1_healthy", [("u", raw)], "libwaa-aacfix.so",
               "a healthy track: decoded by the own path at 48 kHz into the rescue PCM player",
               lambda sec, hz, st, cap: own_ok(st) and 900 < hz < 1060 and heard(cap, 2.5)
@@ -1017,8 +1035,14 @@ def main():
               and st.get("defaulted") == "1" and st.get("sess") == "1" and st.get("gen") == st.get("pid")
               and num(st, "resc_ok") > 100 and 0 <= num(st, "first_write_ms") < 3000 and num(st, "own_cpu_ms") > 0
               and st.get("own_skip") == "0" and st.get("own_fail") == "-"
-              and num(st, "own_nz") >= 100 and num(st, "dev_nz") > 0 and st.get("own_sched", "-").startswith("other/0")
-              and st.get("own_aff") not in (None, "0x0"))
+              and num(st, "own_nz") >= 100 and num(st, "dev_nz") > 0
+              and re.fullmatch(r"(fifo|rr|other|x)/\d+>other/0", st.get("own_sched", "")) is not None
+              and st.get("own_aff") not in (None, "0x0")
+              and st.get("pi") == "1" and 0 <= num(st, "act_ms") < 3000 and num(st, "act_max") == num(st, "act_ms")
+              and num(st, "own_rx") == len(raw) and latched(st) and num(st, "ls_n") == 1
+              and num(st, "ls_units") == len(raw) and num(st, "ls_nz") == num(st, "own_nz")
+              and num(st, "ls_nz0") == num(st, "own_nz0") and 0 < num(st, "ls_dev") <= num(st, "dev_nz")
+              and num(st, "ls_wait") == 0)
         wcase("W2_config", [("u", [asc] + raw)], "libwaa-aacfix.so", "configuration + units: the own path",
               lambda sec, hz, st, cap: own_ok(st) and heard(cap, 2.5) and st.get("configs") == "1"
               and st.get("defaulted") == "0")
@@ -1031,12 +1055,15 @@ def main():
         wcase("W5_pause_early", [("u", raw[:47]), ("restart",), ("u", raw_b)], "libwaa-aacfix.so",
               "a pause 1 s after the start, 1 kHz before and 1.5 kHz after: both heard",
               lambda sec, hz, st, cap: own_ok(st) and cap.get("a", 0) >= 0.5 and cap.get("b", 0) >= 2.0
-              and num(st, "stop_ms_max") > 0)
+              and num(st, "stop_ms_max") > 0 and latched(st) and num(st, "ls_n") == 2 and num(st, "act_ms") >= 0
+              and num(st, "act_max") >= num(st, "act_ms") and num(st, "ls_units") == len(raw_b)
+              and num(st, "own_rx") == 47 + len(raw_b) and num(st, "ls_dev") > 0 and num(st, "ls_nz") > 0
+              and num(st, "stop_ms_max") >= num(st, "ls_stop"))
         wcase("W6_mute_x3", [("u", raw[:40]), ("restart",), ("u", raw_b[:40]), ("restart",), ("u", raw[40:80]),
                              ("restart",), ("u", raw_b[40:])], "libwaa-aacfix.so",
               "mute three times within 10 s (Stop/Start), the tones alternating: every part heard",
               lambda sec, hz, st, cap: own_ok(st) and cap.get("a", 0) >= 1.0 and cap.get("b", 0) >= 1.5
-              and st.get("starts") == "4")
+              and st.get("starts") == "4" and latched(st) and num(st, "ls_units") == len(raw_b) - 40)
         wcase("W7_gap_then_burst", [("u", raw[:20]), ("gap", 4000), ("burst", 188), ("u", (raw * 2)[20:208]),
                                     ("u", raw)], "libwaa-aacfix.so",
               "a 4 s gap, then 188 units at once: no failure, the newest second kept (own_skip), sound resumes",
@@ -1084,12 +1111,21 @@ def main():
               "and the music returns in the same Start",
               lambda sec, hz, st, cap: st.get("verdict") == "aac-dead" and st.get("verdict_why") == "own-noout"
               and cap.get("b", 0) >= 2.0 and num(st, "own_rebuild") >= 2)
+        def late_act(st, before):
+            """act_ms of the latest Start against the driver's clock: the play comes 100 ms before the segment's first
+            push, the activation after its push number `before` (a 21 ms sleep); the byte is seen at the next decoded
+            buffer, so act_ms is an upper bound: at least the pushes' span, at most 1.5 s more"""
+            seg = pushes(work)[-1]
+            lo = (seg[before - 1][1] - seg[0][0]) / 1000
+            return lo <= num(st, "act_ms") <= lo + 1500 and num(st, "ls_act") == num(st, "act_ms") \
+                and num(st, "act_max") == num(st, "act_ms")
+
         wcase("W25_late_activation", [("u", raw[:20]), ("restart-withheld",), ("u", raw * 4), ("activate",),
                                       ("u", raw_b * 2)], "libwaa-aacfix.so",
               "Opus F1 (late12): after a Stop the activation comes 12 s late (568 units refused): no verdict, the music "
               "after the activation is heard and it is the newest (little of the stale 1 kHz)",
               lambda sec, hz, st, cap: own_ok(st) and cap.get("b", 0) >= 4.0 and cap.get("a", 0) <= 2.8
-              and num(st, "dev_nz") > 0)
+              and num(st, "dev_nz") > 0 and late_act(st, 4 * len(raw)) and latched(st))
         wcase("W26_late_activation_silent", [("u", raw[:20]), ("restart-withheld",), ("u", raw * 2), ("activate",),
                                              ("u", raw_b * 3)], "libwaa-aacfix.so",
               "its control: a late activation (6 s of refusals, under the 470-unit rule), then the media device gets "
@@ -1098,9 +1134,11 @@ def main():
               and num(st, "dev_nz") == 0 and num(st, "win_units") >= 235, env="WAA_ZERO_MEDIA=1")
         wcase("W12_slow_decoder", [("u", raw * 4)], "libwaa-aacfix-slow.so",
               "a decoder slower than the stream (71 %): the queue is bounded by dropping (141), all it decodes is played "
-              "(no skip: it is not catching up; the device underruns between its buffers): no failure",
+              "(no skip: it is not catching up; the device underruns between its buffers): no failure; every unit "
+              "received is in own_rx, fed or not",
               lambda sec, hz, st, cap: own_ok(st) and num(st, "own_drop") > 0 and num(st, "own_q_max") <= 141
-              and num(st, "own_skip") == 0 and num(st, "dev_nz") >= 4 * 48000)
+              and num(st, "own_skip") == 0 and num(st, "dev_nz") >= 4 * 48000
+              and num(st, "own_rx") == 4 * len(raw) > num(st, "own_units"))
         wcase("W13_quiet", [("u", quiet)], "libwaa-aacfix.so",
               "6 s of music at -95 dBFS (decoded to zero): no verdict of any kind",
               lambda sec, hz, st, cap: own_ok(st) and num(st, "own_pcm") > 800000)
@@ -1116,30 +1154,34 @@ def main():
               "refuses the rescue player's buffers (-2, held for later); it is handed 50 at most while not activated "
               "(own_skip): nothing judged",
               lambda sec, hz, st, cap: own_ok(st) and 0 < num(st, "resc_wait") <= 50 and num(st, "rescued") <= 50
-              and num(st, "own_skip") > 1000)
+              and num(st, "own_skip") > 1000 and num(st, "act_ms") == -1 and num(st, "ls_act") == -1
+              and num(st, "ls_wait") == num(st, "resc_wait") and latched(st))
         wcase("W17_refused_stop_start", [("u", raw[:40]), ("restart-withheld",), ("u", raw[40:100]), ("restart",),
                                          ("u", raw_b)], "libwaa-aacfix.so",
               "R01: after a Stop the stream is not activated again, so the REAL stock push refuses the rescue player's "
               "buffers and holds them on its retry list; then Stop (rescue first, then the AAC player, on one thread) "
               "and Start with activation: the 1.5 kHz part is heard and no buffer ever enters the AAC player's pipeline",
               lambda sec, hz, st, cap: own_ok(st) and num(st, "resc_wait") > 0 and cap.get("a", 0) >= 0.5
-              and cap.get("b", 0) >= 2.0 and st.get("starts") == "3")
+              and cap.get("b", 0) >= 2.0 and st.get("starts") == "3" and latched(st) and num(st, "ls_units") == len(raw_b))
         wcase("W19_refused_music", [("u", raw[:20]), ("restart-withheld",), ("u", raw * 8)], "libwaa-aacfix.so",
               "after a Stop the stream is not activated again while the phone sends 24 s of music: every push of the "
               "Start refused, never activated: 600 units' worth of decoded sound and none at the device: not-routed",
               lambda sec, hz, st, cap: st.get("verdict") == "aac-dead" and st.get("verdict_why") == "not-routed"
-              and num(st, "win_units") >= 600 and num(st, "dev_nz") == 0 and st.get("own_rebuild") == "0")
+              and num(st, "win_units") >= 600 and num(st, "dev_nz") == 0 and st.get("own_rebuild") == "0"
+              and num(st, "act_ms") == -1 and num(st, "act_max") >= 0 and latched(st) and num(st, "ls_dev") == 0
+              and num(st, "ls_nz0") >= 600)
         wcase("W27_accepted_then_refused", [("u", raw * 8)], "libwaa-aacfix-refuse100.so",
               "hy4 A1: 100 pushes accepted, then every push refused (as the stock push: 40 ms each) for 20 s of audible "
               "music in the same Start, the device having played the first ones: no verdict",
-              lambda sec, hz, st, cap: own_ok(st) and num(st, "resc_ok") == 100 and num(st, "resc_wait") > 200)
+              lambda sec, hz, st, cap: own_ok(st) and num(st, "resc_ok") == 100 and num(st, "resc_wait") > 200
+              and latched(st) and num(st, "ls_wait") == num(st, "resc_wait"))
         wcase("W28_first_start_late_activation", [("u", raw * 3 + raw[:94]), ("activate",), ("u", raw_b + raw_b[:58])],
               "libwaa-aacfix.so",
               "Fable e2: a session's first Start, the activation withheld for 520 units (the stock push accepts and keeps "
               "everything; the adapter hands it 50 at most): no verdict, and after the activation the heard audio is the "
               "new one (at most about 1 s of the old)",
               lambda sec, hz, st, cap: own_ok(st) and cap.get("b", 0) >= 2.5 and cap.get("a", 0) <= 1.6
-              and num(st, "own_skip") > 0, extra=("noactive",))
+              and num(st, "own_skip") > 0 and late_act(st, 3 * len(raw) + 94), extra=("noactive",))
         wcase("W29_first_start_activation_4s", [("u", raw + raw[:46]), ("activate",), ("u", raw_b + raw_b[:58])],
               "libwaa-aacfix.so", "Fable e2b: the activation withheld for 188 units: no verdict, the music heard",
               lambda sec, hz, st, cap: own_ok(st) and cap.get("b", 0) >= 2.5, extra=("noactive",))
@@ -1147,7 +1189,8 @@ def main():
               "a session's first Start never activated, 60 s of tone: not-routed (rule b, 600 units' worth decoded), and "
               "the rescue player is handed 50 buffers at most (the rest discarded: own_skip)",
               lambda sec, hz, st, cap: st.get("verdict") == "aac-dead" and st.get("verdict_why") == "not-routed"
-              and num(st, "win_units") >= 600 and num(st, "rescued") <= 50 and num(st, "own_skip") > 2000,
+              and num(st, "win_units") >= 600 and num(st, "rescued") <= 50 and num(st, "own_skip") > 2000
+              and num(st, "act_ms") == -1 and num(st, "act_max") == -1 and latched(st) and num(st, "ls_n") == 1,
               extra=("noactive",))
         race = [("u", raw[:60])]
         for _ in range(8):
@@ -1157,13 +1200,14 @@ def main():
               "and listed by the stock push, Stop, Start with activation, 60 units): the rescue player stops first, "
               "then the AAC player, on one thread; no crash, the music of every activated Start heard",
               lambda sec, hz, st, cap: own_ok(st) and st.get("starts") == "17" and num(st, "resc_wait") > 0
-              and heard(cap, 8.0))
+              and heard(cap, 8.0) and latched(st))
         pcm48 = array.array("h", [int(8000 * math.sin(2 * math.pi * 1000 * i / 48000)) for i in range(48000 * 3)
                                   for _ in (0, 1)]).tobytes()
         wcase("W18_pcm_into_aac", [("u", [pcm48[i:i + 8192] for i in range(0, len(pcm48), 8192)])], "libwaa-aacfix.so",
               "8192-byte PCM pushed to the AAC player: played through the rescue PCM player (path=pcm)",
               lambda sec, hz, st, cap: heard(cap, 1.5) and st.get("path") == "pcm" and num(st, "rescued") > 30
-              and st.get("wrapped") == "0" and clean(st))
+              and st.get("wrapped") == "0" and clean(st) and 0 <= num(st, "act_ms") < 3000
+              and num(st, "dev_nz") > 0 and num(st, "first_write_ms") >= 0 and st.get("own_rx") == "0")
         # the stock AAC player fed by the adapter (no offer: the plain adapter of a stock-advert start): the pipeline
         # pointer the cases above compare with is the one its buffers enter (player.c "TEST aac pipeline")
         out, st, text = run_case(args, work, report, "W0_pointer_check", records(work / "w0.frames", raw), 1, True,
@@ -1173,11 +1217,38 @@ def main():
         fed = sum(1 for i in range(0, len(log) - 1, 2) if pipe and log[i] == pipe.group(1))
         need(fed >= 100, f"W0 the AAC player's pipeline pointer is where its buffers go: {fed} of {len(log) // 2} pushes")
         video_case(args, work, report, need)
+        loopquit_case(args, work, report, need)
         if fails:
             print(f"FAIL aacfix gate: {len(fails)} case(s)", flush=True)
             return 1
-        print("PASS aacfix gate: T SC SW S VH PH O O2 O3 O4 A B K B2 B3 B4 C D E E2 E3 F P M K2 M2 M3 M4 L M5 G H Q W0-W30 V", flush=True)
+        print("PASS aacfix gate: T SC SW S VH PH O O2 O3 O4 A B K B2 B3 B4 C D E E2 E3 F P M K2 M2 M3 M4 L M5 G H Q W0-W30 V LQ", flush=True)
         return 0
+
+
+def loopquit_case(args, work, report, need):
+    """LQ (hang26): GLib 2.22.1's g_main_loop_quit is lost when it lands between the loop thread's is_running check and
+    its prepare, and the stock player's deinit then waits for good in pthread_join (gst_media_audio_player_stop_quit).
+    loopquit_race.c puts the quit into that gap on purpose with the STOCK GLib under qemu: without the adapter quits
+    are lost (the case can see the bug: at a loss rate of 1/2 per round, 0 of 20 by chance is below 1e-6; hang26
+    measured 39 of 40); with libwaa-aacfix.so preloaded (loopquit.c) none of twice as many is lost."""
+    lib = args.stock / "usr/lib"
+    subprocess.run([args.cross + "gcc", *ARM, "-o", str(work / "loopquit_race"), str(HERE / "loopquit_race.c"),
+                    f"-L{lib}", str(lib / "libglib-2.0.so.0"), str(lib / "libgthread-2.0.so.0"), "-lpthread",
+                    "-Wl,--allow-shlib-undefined", f"-Wl,-rpath-link,{lib}:{args.stock}/lib"], check=True)
+    got = {}
+    for label, pre, rounds in (("LQ_stock", "", 20), ("LQ_aacfix", "/tmp/libwaa-aacfix.so", 40)):
+        (work / "lq.sh").write_text(f"export LD_LIBRARY_PATH=/usr/lib:/lib LD_PRELOAD={pre}\n"
+                                    f"exec /tmp/loopquit_race {rounds}\n")
+        r = run_group([args.proot, "-r", str(args.stock), "-w", "/tmp", "-b", f"{work}:/tmp", "-q", args.qemu,
+                       "/bin/sh", "/tmp/lq.sh"], 120)
+        (report / f"{label}.log").write_text(r.stdout + r.stderr)
+        m = re.search(r"rounds=(\d+) lost_quits=(\d+)", r.stdout)
+        got[label] = (int(m.group(1)), int(m.group(2))) if m else None
+    s, a = got["LQ_stock"], got["LQ_aacfix"]
+    need(s is not None and s[0] == 20 and s[1] > 0,
+         f"LQ the stock GLib loses a quit put between the loop's is_running check and its prepare: {s} (rounds, lost)")
+    need(a is not None and a[0] == 40 and a[1] == 0,
+         f"LQ with the adapter (loopquit.c: a 20 ms timeout source after the quit) no quit is lost: {a} (rounds, lost)")
 
 
 if __name__ == "__main__":

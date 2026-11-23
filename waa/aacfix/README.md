@@ -135,9 +135,17 @@ until the next session begins.
   of media, on a first Start and on a later one alike). Silence in, no evidence.
   Volume and mute are mixer controls below the hook (`etc/asound.conf.LHD`: `androidautoMainAudio` is a plug into
   the softvol `AndroidAutoVol`, control `aautoMuxAAutoIn`, into `telephony_asymed`), so they do not change what it
-  sees. A refusal (-2) is never a fault by itself (it is counted): on this car the
-  audio manager withdraws the media stream only after the phone's Stop (car logs: the activation false and the focus
-  loss follow the media Stop; guidance takes focus as "Mix" without a Stop).
+  sees. A refusal (-2) is never a fault by itself (it is counted): the stock push
+  refuses every buffer between a Start and its activation (car log 2026-11-23: 0.3 to 0.5 s, up to 14 pushes).
+  What the car does with the stream (same log, parked): the assistant and guidance take focus as "Mix", the media
+  stream stays granted and the phone stops media by itself (165 ms after the microphone opened); at a call the
+  audio manager takes the stream away (mute, amplifier source to the telephone) 3.1 s BEFORE the phone's Stop and
+  does not tell the players: the activation byte stays set until the stock stop. (a) needs a Start whose device
+  count is still zero, so it cannot fire in a Start that already reached the device, and no interval in that log
+  comes near (b). A phone's Stop alone changes nothing at the audio manager.
+  Known limit: a media Start made while a call holds the cabin is never activated; if the phone streams audible
+  media into it for 12.8 s, (b) fires (one strike, PCM for this boot; a healthy session clears it). Not seen in
+  the car logs so far.
 - `pcm`: a media buffer longer than any AAC-LC unit (> 2048 bytes; a stereo AAC-LC unit is at most 1536) at the AAC
   player is PCM sent into the AAC sink: played through the rescue player (`rescued`). The daemon settles on
   stock (`why=phone-pcm`) only after two wireless sessions in a row in which NO AAC unit came (`own_units=0`,
@@ -154,12 +162,14 @@ the AAC player, both on this thread: the stock players of stream 0xa03 share one
 `listGstBufMedia`, drained by a stop and by a push), so no two stock operations on it may run at once (Codex R01).
 Both stop calls run under one mutex held only across them (never with the adapter's own lock), so the session-end
 stop (session thread: exe 0x35c68 -> 0x4571c -> 0x45740) and a queued phone Stop (media work thread) cannot run them
-at once. `stop_ms_max`: the longest; under qemu 0.48-0.71 s in the gates' order (the activation before the first
+at once. `stop_ms_max`: the session's longest; under qemu 0.48-0.71 s in the gates' order (the activation before the first
 unit), about 0.88 s in the car's order (the first unit before the activation: the idle AAC player's stock stop then
 waits its full 550 ms; 1.12-1.18 s inside the activation delay), about 1.1 s with refused buffers held. It runs on the
 media sink's own work thread; only the next media Start waits behind it. Expect 860-880 ms on the car.
 The adapter's own lock `g_mx` inherits priority (PTHREAD_PRIO_INHERIT): the media work thread (SCHED_FIFO 15 on the
-car) takes it in the push hook while the decode thread (SCHED_OTHER) may hold it across the state file write. The
+car) takes it in the push hook while the decode thread (SCHED_OTHER) may hold it across the state file write. `pi=1`
+only when both `pthread_mutexattr_setprotocol` and `pthread_mutex_init` answered 0; `pi=0` is the static normal mutex
+(qemu gate: `pi=1`; host case S refuses the protocol call: `pi=0`). The
 `snd_pcm_writei` hook on the stock audio sink thread counts with atomic adds and takes the lock only for the
 session's one `first_write_ms` stamp. deinit: the pipeline and the
 rescue player go before the stock AAC player. A new AAC player's construction begins a new session (`sess=`); a
@@ -171,16 +181,56 @@ stream-status handler lib+0x2420) and its run thread at SCHED_RR 10. CPU 0 was t
 (idle 132 of 9417 ticks against 4533 of 9458 on CPU 1). Our streaming thread comes from GLib's shared pool and inherits
 either; at its first buffer, inside the task before any element works on it (appsrc's src pad probe), it takes
 SCHED_OTHER priority 0 and every online CPU (0x3 on the car), never a real-time policy; no stock thread is touched.
-`own_sched=<policy>/<prio>` and `own_aff=<mask>` are what the task observes after those calls (`>fail` when one was
-refused; host case SC with interposed calls: under qemu as non-root the real-time policies cannot be held, so the car
+`own_sched=<inherited>><after>` (each `<policy>/<prio>`, policy `fifo|rr|other|x`, priority shown as 0..99) is what
+the task carried when it came and what it observes after those calls, `>fail` appended when one was refused (e.g.
+`fifo/15>other/0`, `rr/16>rr/16>fail`; at most 22 characters, `other/99>other/99>fail`); `own_aff=<mask>` the CPUs
+after them (host case SC with interposed calls: under qemu as non-root the real-time policies cannot be held, so the car
 is where these two keys tell). `own_cpu_ms`: the streaming threads' CPU as deltas of their thread clock from their
 first buffer, plus the feeding of the appsrc on the media work thread; not the rescue player's own threads.
-Per session (reset when it begins): `path own_first_ms first_write_ms resc_ok resc_wait own_drop own_skip own_q_max
-own_rebuild own_fail own_cpu_ms xrun stop_ms_max win_units win_out own_aff own_sched`; per Start: `own_nz own_nz0 dev_nz` (`own_nz`: non-zero units handed over since the activation; `own_nz0`: non-zero
-units decoded).
+Device evidence (`dev_nz first_write_ms xrun`): the `snd_pcm_writei` hook counts writes to the media device (the AAC
+or PCM media player's ALSA device, else `androidautoMainAudio`) from the session's first media push to its end, through
+any media player: the own path, PCM into the AAC sink, and the stock PCM media player (a stock-mode start, a PCM-only
+advert after a verdict, the phone's PCM in an aac-mode start; gate cases P and M). The adapter is in aap_service's
+preload in every wireless start, stock mode or aac (`aa-dr/packaging/common.sh stage_waa_candidate`: the candidate
+configuration always carries it; the stream mode only chooses the attribute file); a start with wireless off never
+loads it, so a wired session has no state line. Per write: the device name and the zero scan, as before; the lock
+only for the one stamp. `dev_nz`: non-zero frames (reset at each AAC Start; in a session without one, the whole
+session); `first_write_ms`: the session's first media push to the first non-zero write; `xrun`: writes answered -EPIPE.
 `own_fail`: the reason of the session's latest pipeline failure (`-` none), also when no verdict followed.
-`switch=0` and `switch_why=-` are constants (v3 has no second path; kept for the daemon's parser). `xrun`: media device
-writes answered -EPIPE; `first_write_ms`: first unit to the first non-zero write to the media device.
+`switch=0` and `switch_why=-` are constants (v3 has no second path; kept for the daemon's parser).
+
+Measurement keys (the daemon samples the line during a session: a drive ends with a power cut, so a value that is not
+on the line when the power goes does not exist afterwards):
+- `pi=<0|1>` as above.
+- `stops=` Stops of the session's AAC player (every one, also a second Stop of a paused player at the session's end).
+- `act_ms=` the latest AAC Start: its play to the first time the rescue player's activation byte (+0x69, the audio
+  manager's `AudioActive`) is seen set, `-1` not seen. Read where PCM is handed to the rescue player (each decoded
+  buffer of the own path, each PCM buffer sent into the AAC sink), so it is an upper bound: the byte is seen at the
+  next buffer after it was set. `act_max=` the session's longest, `-1` none.
+- `own_rx=` units received by the own path this session, fed or not (`own_units` counts only those fed; the rest are
+  in `own_drop`).
+- The finished Start, latched by the Stop hook once its own pipeline is gone (nothing more is handed over; the next
+  play resets them), published once the stock stops returned (one state write per Stop): `ls_n` Starts finished by a Stop this session (a Start ended by a session
+  end or by the next play without a Stop is not latched); `ls_dur` ms from its play to the Stop; `ls_act` its
+  `act_ms`; `ls_stop` ms the Stop took (own pipeline, rescue stop, AAC stop; as `stop_ms_max`); `ls_units` units
+  received in it; `ls_nz0`, `ls_nz` its `own_nz0`, `own_nz`; `ls_dev` its `dev_nz`; `ls_wait` rescue pushes refused in
+  it.
+`own_nz`: units' worth of non-zero PCM handed to the rescue player since its activation byte was first seen set in
+this Start, accepted or refused; `own_nz0`: units' worth of non-zero PCM decoded in this Start.
+
+Scope of every key (as `aacfix.c` keeps them; a session's values stay until the next session begins):
+
+| Scope | Reset | Keys |
+|---|---|---|
+| process | never | `pid gen sess starts wrapped errors push_fail oversize no_config bad_config pcm_media_players pcm_media_pushes aac_bytes pcm_bytes audio_ms gap200 gap1000 adts push_wait wait_run pcm_starts slot_moved reactivated defaulted unknown_media_pushes unplayed own_units own_pcm own_err rescued playing aac_players configs own_wait asc` |
+| process, set once | the verdict / the offer / the constructor | `verdict verdict_why verdict_ms`; `offer first offer_why advert advert_req armed`; `resolved pi`; constants `switch switch_why` |
+| process, latest AAC Start | its play | `start_ms unit_ms playing_ms` |
+| process, newest media player | its construction | `gap_max gap_at` |
+| session | its first media player's construction | `path own_first_ms first_write_ms resc_ok resc_wait own_drop own_skip own_q_max own_rebuild own_fail own_cpu_ms xrun stop_ms_max win_units win_out own_aff own_sched stops act_max own_rx ls_n` and the finished Start `ls_dur ls_act ls_stop ls_units ls_nz0 ls_nz ls_dev ls_wait` (replaced at each Stop that finishes a Start) |
+| latest AAC Start | its play | `own_nz own_nz0 dev_nz act_ms` |
+
+`own_first_ms` is the session's first pipeline only; `win_units win_out` belong to the session in which the verdict
+fell (later sessions of the process show 0 with the process's `verdict`); `sess` is the preload's count of sessions.
 Gate: `waa/tests/aacfix` W0..W30, SC, SW; `waa/tests/receiver` media cases. Fault builds for the gates only: `make
 OWN_CHAIN="<elements>"` (a chain that cannot be built, one that never outputs, a slow one, a bus error after 5, 100
 or 1500 buffers), `make COLD_MS=<ms>` (the streaming thread stalls at its first buffer), `make STALL_AFTER=<n>`
@@ -202,8 +252,10 @@ pcm_media_players pcm_media_pushes aac_bytes pcm_bytes audio_ms gap200 gap1000 a
 reactivated defaulted unknown_media_pushes unplayed own_units own_pcm own_err own_first_ms rescued switch verdict_ms
 start_ms playing_ms gap_max gap_at unit_ms wait_run armed offer first asc advert path verdict playing resc_ok resc_wait
 own_drop own_skip own_cpu_ms first_write_ms switch_why verdict_why win_units win_out advert_req own_rebuild own_fail stop_ms_max dev_nz
-own_nz own_nz0 own_q_max xrun resolved aac_players configs offer_why own_wait own_aff own_sched`; at its widest (counts
-saturated at 7 digits, 64-bit values at 10) at most 1293 bytes, read whole by the daemon (2048; gate case SW); `advert`: `aac` (AAC only), `pcm` (PCM only after a
+own_nz own_nz0 own_q_max xrun resolved aac_players configs offer_why own_wait own_aff own_sched pi stops act_ms act_max
+own_rx ls_n ls_dur ls_act ls_stop ls_units ls_nz0 ls_nz ls_dev ls_wait`; at its widest (counts saturated at 7 digits,
+64-bit values at 10) at most 1519 bytes, every value at most 22 characters, read whole by the daemon (2048; gate case
+SW); `advert`: `aac` (AAC only), `pcm` (PCM only after a
 verdict) or `stock` (unpatched); `offer_why`: why the live file was opened (`-` none);
 `pcm_starts`: plays of the PCM media player; `offer`/`first`: `-` until the derived file was opened;
 `unknown_media_pushes`: in an AAC offer, pushes to a media-stream (0xa03) player whose construction the adapter did

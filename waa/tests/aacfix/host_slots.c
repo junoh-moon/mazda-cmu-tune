@@ -47,6 +47,14 @@ int mkdir(const char *path, mode_t mode) /* exported (-rdynamic): the adapter's 
     }
     return (int)syscall(SYS_mkdirat, AT_FDCWD, path, mode); /* arm64 hosts have no SYS_mkdir */
 }
+/* exported (-rdynamic): the adapter's constructor asks for a priority-inheritance mutex here and is refused (ENOTSUP,
+ * as a C library or kernel without PI futexes answers): it keeps the static normal mutex and says pi=0 (the qemu gate
+ * shows pi=1, where the call succeeds) */
+int pthread_mutexattr_setprotocol(pthread_mutexattr_t *a, int protocol)
+{
+    (void)a; (void)protocol;
+    return 95; /* ENOTSUP */
+}
 static const uint8_t asc[2] = {0x11, 0x90}; /* AAC-LC 48 kHz stereo */
 static uint8_t unit[100];
 static int fails;
@@ -55,7 +63,7 @@ static int fails;
 /* key=<n> of the adapter's state, -1 when absent */
 static long long state(const char *key)
 {
-    char path[512], buf[1024], pat[64];
+    char path[512], buf[2048], pat[64];
     snprintf(path, sizeof path, "%s/state", dir);
     FILE *f = fopen(path, "r");
     if (!f) return -1;
@@ -257,11 +265,12 @@ static void shared_block(void)
     CHECK(state("starts") == starts + 1 && state("pcm_media_pushes") == pushes + 3 && state("no_config") == raw,
           "the PCM player counted as AAC: starts %lld -> %lld (one AAC Start), pcm_media_pushes %lld -> %lld, "
           "no_config %lld -> %lld", starts, state("starts"), pushes, state("pcm_media_pushes"), raw, state("no_config"));
+    CHECK(state("pi") == 0, "the priority-inheritance protocol was refused, yet pi=%lld", state("pi"));
     CHECK(state("armed") == 0 && state("slot_moved") == 0,
           "the slot repair is armed on a library that is not the pinned one: armed=%lld slot_moved=%lld",
           state("armed"), state("slot_moved"));
     printf("ok two media players on one configuration block: the PCM player's buffers untouched and counted as PCM; "
-           "the slot repair stays unarmed on the stand-in library\n");
+           "the slot repair stays unarmed on the stand-in library; the refused PI protocol shows as pi=0\n");
 }
 
 /* the offer guard on a library that is not the pinned one (the slot repair unarmed): opening the derived

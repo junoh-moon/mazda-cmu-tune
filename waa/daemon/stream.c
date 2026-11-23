@@ -345,6 +345,7 @@ static long long live_producer_pid(void)
 static const char *g_lowered;
 static char g_lowered_buf[24]; /* a verdict string read from the state file must outlive the call */
 static char g_watch_gen[16] = "-";
+static char g_pcm_voted_key[64]; /* H7: gen/sess whose phone-pcm run was already written at a minute */
 static int fresh_verdict(const char *gen, long long sess)
 {
     long long pid = strtoll(gen, NULL, 10);
@@ -681,6 +682,12 @@ static int gather(struct stream_in *in_, long long v[NKEYS], int accepted, int c
     int pcm_session = in.wireless && in.accepted && !strcmp(in.path, "pcm") &&
                       (in.pcm_bytes > 0 || in.rescued > 0) && !in.own_units && !frames && !strcmp(in.verdict, "-");
     in.pcm_run = pcm_session ? pcm + 1 : 0;
+    if (in.pcm_run) {
+        char key[64];
+        snprintf(key, sizeof key, "%s/%lld", in.gen, in.sess);
+        if (!strcmp(key, g_pcm_voted_key))
+            in.pcm_run = pcm; /* already written by a minute sample of this session */
+    }
     *in_ = in;
     return have;
 }
@@ -788,6 +795,17 @@ void stream_session_check(const char *session)
         char boot[48], why[24];
         strike_read(&n, boot, &pcm, why);
         strike_clear_healthy(&in, &n, &pcm);
+        /* H7: a phone-pcm vote reaches flash at the first minute sample, not
+         * only at an orderly end (a drive ends with a power cut). pcm_run is
+         * the saved count + 1, so after this write the file already holds it:
+         * the next minute of the same session writes nothing. */
+        if (in.wireless && in.pcm_run > pcm) {
+            if (strike_write_backed(n, boot, in.pcm_run, why)) {
+                note("stream_pcm_vote write=failed n=%d pcm=%d", n, in.pcm_run);
+            } else {
+                snprintf(g_pcm_voted_key, sizeof g_pcm_voted_key, "%s/%lld", in.gen, in.sess);
+            }
+        }
     }
     const char *bad = broken(&in);
     if (!bad) return;
@@ -822,6 +840,7 @@ void stream_session_end(int accepted, int connected, const char *session)
     if (g_lowered) out.why = g_lowered; /* lowered during the session: the file already says it */
     g_lowered = 0;
     g_check_failed = 0;
+    g_pcm_voted_key[0] = 0; /* the end closes this session: its next vote (if any) is another one */
     {
         int n, pcm, cleared_pcm = 0;
         char boot[48], why[24];

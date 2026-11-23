@@ -1787,6 +1787,28 @@ static void h6(void)
     printf("ok H6: stale verdict=prev, own path hides stock counters, 0 ms stays 0\n");
 }
 
+/* H7: a phone-pcm session is voted at the FIRST minute sample, not only at an
+ * orderly end. A drive that ends with a power cut must still leave the run count. */
+static void h7(void)
+{
+    char aac[512], shim[512], mode[512];
+    snprintf(shim, sizeof shim, "%s/state", getenv("WAA_DIR"));
+    snprintf(aac, sizeof aac, "%s/state", getenv("WAA_AAC_DIR"));
+    snprintf(mode, sizeof mode, "%s", getenv("WAA_STREAM_MODE"));
+    put(shim, "gen=x seq=1 ready=1 xml=derived stream=aac xml_why=ok\n");
+    unlink(strike_path()); unlink(flag_path());
+    put(mode, "aac\n");
+    put(aac, "aacfix=1 gen=4242 sess=1 advert=aac path=pcm pcm_bytes=0 rescued=0 verdict=-\n");
+    stream_offer_start();
+    put(aac, "aacfix=1 gen=4242 sess=1 advert=aac path=pcm pcm_bytes=2457600 rescued=300 verdict=-\n");
+    stream_session_check("wireless");
+    CHECK(strstr(strike_text(), "pcm=1"), "phone-pcm not counted at the minute: %s", strike_text());
+    stream_session_check("wireless");
+    CHECK(strstr(strike_text(), "pcm=1") && !strstr(strike_text(), "pcm=2"),
+          "the same session was counted twice at two minutes: %s", strike_text());
+    printf("ok H7: the phone-pcm run is durable at the first minute sample, once per session\n");
+}
+
 int main(int argc, char **argv)
 {
     struct record r;
@@ -1835,6 +1857,8 @@ int main(int argc, char **argv)
         idle_minute();
     else if (argc > 1 && !strcmp(argv[1], "h6"))
         h6();
+    else if (argc > 1 && !strcmp(argv[1], "h7"))
+        h7();
     else if (argc > 1 && !strcmp(argv[1], "selftest-race")) {
         /* A child that prints pass and exits a moment later: the old parent read the line, killed the
          * process group and called the resulting signal 9 a timeout. */

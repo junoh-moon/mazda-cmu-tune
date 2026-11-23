@@ -934,7 +934,7 @@ static int pcm_into_aac(void *p, const uint8_t *d, size_t n, long long now)
     /* as own_buffer: while the rescue player is not activated, at most HOLD buffers per Start (on a session's first
      * Start the stock push accepts and keeps everything before the activation); the rest is discarded (own_skip, in
      * 4096-byte units) and answered taken, so the receiver does not retry it (Codex F4) */
-    int skip = !act_locked(now) && S.handed >= HOLD;
+    int skip = !act_locked(mono_ms()) && S.handed >= HOLD; /* seen now, after the rescue player's construction and play */
     if (skip) S.skip_bytes += n, g_dirty = 1;
     else S.handed++;
     if (first) publish_locked(); /* published at the change of path */
@@ -950,7 +950,11 @@ EXPORT int gst_media_audio_player_play(void *p, int hi, int a, int b)
     pthread_mutex_lock(&g_mx);
     int k = find_locked(p);
     if (k >= 0) g_p[k].last = 0; /* a media player's arrivals are measured from its next push */
-    if (k >= 0 && g_p[k].kind == KIND_PCM_MEDIA) count_locked(&C.pcm_starts, 0);
+    if (k >= 0 && g_p[k].kind == KIND_PCM_MEDIA) {
+        if (p != M.pcm[0]) S.dev_nz = 0; /* a Start of the stock PCM media player (not our rescue player's internal
+                                          * play): the device evidence of this Start, as at an AAC Start (Codex F9) */
+        count_locked(&C.pcm_starts, 0);
+    }
     int aac = k >= 0 && g_p[k].kind == KIND_AAC;
     if (aac) { /* the phone starts an AAC stream (set before the play: PLAYING may follow it at once) */
         long long now = mono_ms();
@@ -1297,6 +1301,9 @@ EXPORT int gst_media_audio_player_stop(void *p, int hi)
         g_dirty = 1;
         if (open && S.sess == sess) { /* published now: a drive ends with a power cut, maybe in this pause */
             ls.stop = ms;
+            /* its device frames once the stock stops returned (their drain included; Codex F9); a Start that began
+             * meanwhile (another thread) reset them: then those taken before the stock stops */
+            if (!S.st.play_ms) ls.dev = __sync_fetch_and_add(&S.dev_nz, 0);
             S.ls = ls;
             S.ls_n++;
             publish_locked();

@@ -900,6 +900,16 @@ def main():
              f"nothing counted but the PCM media player, its pushes and their {p_bytes} bytes, and its non-zero frames "
              f"at the media device from its first push on (dev_nz, first_write_ms); the slot repair armed and idle "
              f"(one media player): {st1}")
+        # P2 (Codex F9): the stock PCM media player resumed (Stop, Start) and sent silence: dev_nz belongs to the latest
+        # Start (reset at its play), so the earlier tone's device frames are not credited to it
+        f_pres = work / "pcm_resume.frames"
+        f_pres.write_bytes(records(work / "pres1.frames", [pcm[i:i + 4096] for i in range(0, 48000 * 4 * 3 // 2, 4096)])
+                           .read_bytes() + struct.pack("<I", 0xFFFFFFFF)
+                           + records(work / "pres2.frames", [bytes(4096)] * 70).read_bytes())
+        _, st, _ = run_case(args, work, report, "P2_pcm_resume_aacfix", f_pres, 3, True)
+        need(st.get("pcm_starts") == "2" and st.get("dev_nz") == "0" and int(st.get("first_write_ms", -1)) >= 0,
+             f"P2 PCM tone, Stop, Start, then silence on the stock PCM media player: dev_nz=0 for the latest Start, the "
+             f"session's first write kept: {st}")
         # M: the phone's PCM media in an aac-mode start (two media players on one configuration block)
         pcm8 = [pcm[i:i + 8192] for i in range(0, len(pcm), 8192)]
         f_pcm8 = records(work / "pcm8.frames", pcm8)
@@ -1044,7 +1054,7 @@ def main():
               and st.get("pi") == "1" and 0 <= num(st, "act_ms") < 3000 and num(st, "act_max") == num(st, "act_ms")
               and num(st, "own_rx") == len(raw) and latched(st) and num(st, "ls_n") == 1
               and num(st, "ls_units") == len(raw) and num(st, "ls_nz") == num(st, "own_nz")
-              and num(st, "ls_nz0") == num(st, "own_nz0") and 0 < num(st, "ls_dev") <= num(st, "dev_nz")
+              and num(st, "ls_nz0") == num(st, "own_nz0") and 0 < num(st, "ls_dev") == num(st, "dev_nz")
               and num(st, "ls_wait") == 0)
         wcase("W2_config", [("u", [asc] + raw)], "libwaa-aacfix.so", "configuration + units: the own path",
               lambda sec, hz, st, cap: own_ok(st) and heard(cap, 2.5) and st.get("configs") == "1"
@@ -1210,7 +1220,10 @@ def main():
               "8192-byte PCM pushed to the AAC player: played through the rescue PCM player (path=pcm)",
               lambda sec, hz, st, cap: heard(cap, 1.5) and st.get("path") == "pcm" and num(st, "rescued") > 30
               and st.get("wrapped") == "0" and clean(st) and 0 <= num(st, "act_ms") < 3000
-              and num(st, "dev_nz") > 0 and num(st, "first_write_ms") >= 0 and st.get("own_rx") == "0")
+              and num(st, "dev_nz") > 0 and num(st, "first_write_ms") >= 0 and st.get("own_rx") == "0"
+              # Codex F9: the activation is seen inside the first push, after the rescue player's construction and play
+              # (the AAC player was activated before it): its stamp is in the later half of that push, not at its entry
+              and sum(pushes(work)[0][0][:2]) / 2000 <= num(st, "start_ms") + num(st, "act_ms") + 1)
         # Codex F4: PCM into the AAC sink on a session's first Start that is not activated (the stock push accepts and
         # keeps everything before the activation): at most 50 buffers handed to the rescue player before it, the rest
         # discarded (own_skip, 4096-byte units) and answered taken; every buffer still in pcm_bytes
@@ -1252,7 +1265,7 @@ def main():
         if fails:
             print(f"FAIL aacfix gate: {len(fails)} case(s)", flush=True)
             return 1
-        print("PASS aacfix gate: T SC SW S VH PH O O2 O3 O4 A B K B2 B3 B4 C D E E2 E3 F P M K2 M2 M3 M4 L M5 G H Q W0-W33 V LQ", flush=True)
+        print("PASS aacfix gate: T SC SW S VH PH O O2 O3 O4 A B K B2 B3 B4 C D E E2 E3 F P P2 M K2 M2 M3 M4 L M5 G H Q W0-W33 V LQ", flush=True)
         return 0
 
 

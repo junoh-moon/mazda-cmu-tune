@@ -717,7 +717,7 @@ static int has_row_count(const char *want, int n)
                      "win_units=235 win_out=0 verdict_ms=55555 switch=0 start_ms=1 playing=1 playing_ms=2 armed=1 offer=aac"
 #define HEALTHY_OWN "aacfix=1 gen=4242 sess=1 offer=aac advert=aac path=own own_units=142 own_pcm=573440 " \
                     "own_first_ms=122 own_err=0 resc_ok=140 resc_wait=0 verdict=- verdict_ms=0 switch=0 " \
-                    "starts=1 wrapped=142 start_ms=1 playing=0 playing_ms=0 armed=1 offer=aac"
+                    "starts=1 wrapped=142 start_ms=1 playing=0 playing_ms=0 first_write_ms=150 armed=1 offer=aac"
 
 static void strike_table(void)
 {
@@ -1027,15 +1027,17 @@ static void healthy_v3(void)
         {"141 units, PCM one byte short", "aacfix=1 gen=4242 sess=1 advert=aac path=own verdict=- own_units=141 "
                       "own_pcm=288767 own_drop=0 resc_ok=140\n", 0},
         {"141 units, PCM exactly half", "aacfix=1 gen=4242 sess=1 advert=aac path=own verdict=- own_units=141 "
-                      "own_pcm=288768 own_drop=0 resc_ok=140\n", 1},
+                      "own_pcm=288768 own_drop=0 resc_ok=140 first_write_ms=150\n", 1},
+        {"no first write to the media device", "aacfix=1 gen=4242 sess=1 advert=aac path=own verdict=- own_units=141 "
+                      "own_pcm=288768 own_drop=0 resc_ok=140\n", 0},
         {"no rescue accept", "aacfix=1 gen=4242 sess=1 advert=aac path=own verdict=- own_units=141 "
-                      "own_pcm=288768 own_drop=0 resc_ok=0\n", 0},
+                      "own_pcm=288768 own_drop=0 resc_ok=0 first_write_ms=150\n", 0},
         {"a verdict is never health", "aacfix=1 gen=4242 sess=1 advert=aac path=own verdict=aac-dead "
                       "verdict_why=own-noout own_units=141 own_pcm=288768 own_drop=0 resc_ok=140\n", 0},
         {"path=pcm is not the own path", "aacfix=1 gen=4242 sess=1 advert=aac path=pcm verdict=- "
                       "own_units=141 own_pcm=288768 own_drop=0 resc_ok=140\n", 0},
         {"100 dropped units, PCM exactly half of the 42 eligible", "aacfix=1 gen=4242 sess=1 advert=aac path=own "
-                      "verdict=- own_units=142 own_pcm=86016 own_drop=100 resc_ok=140\n", 1},
+                      "verdict=- own_units=142 own_pcm=86016 own_drop=100 resc_ok=140 first_write_ms=150\n", 1},
         {"100 dropped units, PCM one byte short", "aacfix=1 gen=4242 sess=1 advert=aac path=own verdict=- "
                       "own_units=142 own_pcm=86015 own_drop=100 resc_ok=140\n", 0},
     };
@@ -1051,6 +1053,102 @@ static void healthy_v3(void)
               cases[i].clears ? "cleared" : "kept", strike_text());
     }
     printf("ok v3 health: 141 units, half the eligible PCM, a rescue accept, no verdict, path=own\n");
+}
+
+/* adv16 opus-b exp/drv/run1: a full v3 line with C.* (lifetime) and S.* (per-session) keys. */
+static void full_session_line(const char *path, unsigned sess, unsigned units, unsigned long long pcm,
+                              unsigned rescued, unsigned resc_ok, unsigned cpu, unsigned long long dev_nz,
+                              unsigned own_nz)
+{
+    char b[1600];
+    snprintf(b, sizeof b,
+        "aacfix=1 pid=4242 gen=4242 sess=%u starts=3 wrapped=0 errors=0 push_fail=0 oversize=0 no_config=0 "
+        "bad_config=0 pcm_media_players=1 pcm_media_pushes=0 aac_bytes=0 pcm_bytes=0 audio_ms=0 gap200=0 "
+        "gap1000=0 adts=0 push_wait=0 pcm_starts=0 slot_moved=0 reactivated=0 defaulted=1 "
+        "unknown_media_pushes=0 unplayed=0 own_units=%u own_pcm=%llu own_err=0 own_first_ms=120 rescued=%u "
+        "switch=0 verdict_ms=0 start_ms=900 playing_ms=0 gap_max=0 gap_at=0 unit_ms=901 wait_run=0 "
+        "armed=1 offer=aac first=aac asc=1190 advert=aac path=own verdict=- playing=0 resc_ok=%u resc_wait=0 "
+        "own_drop=0 own_cpu_ms=%u first_write_ms=150 switch_why=- verdict_why=- win_units=0 win_out=0 "
+        "advert_req=- own_rebuild=0 stop_ms_max=600 dev_nz=%llu own_nz=%u own_q_max=3 xrun=0 resolved=1 "
+        "aac_players=1 configs=1 offer_why=- own_wait=0 own_aff=0x3 own_sched=0/0\n",
+        sess, units, pcm, rescued, resc_ok, cpu, dev_nz, own_nz);
+    put(path, b);
+}
+
+static void session2(void)
+{
+    char aac[512], shim[512];
+    const char *mode = getenv("WAA_STREAM_MODE");
+    snprintf(aac, sizeof aac, "%s/state", getenv("WAA_AAC_DIR"));
+    snprintf(shim, sizeof shim, "%s/state", getenv("WAA_DIR"));
+    put(shim, "gen=x seq=1 ready=1 xml=derived stream=aac xml_why=ok\n");
+    stream_set_boot("bootB");
+    unlink(strike_path()); unlink(flag_path());
+    put_strike("n=1 boot=bootA pcm=0\n");
+    put(mode, "aac\n");
+    full_session_line(aac, 0, 0, 0, 0, 0, 0, 0, 0);
+    stream_offer_start();
+    full_session_line(aac, 1, 3000, 3000ULL * 4096, 2900, 2900, 10, 5000, 100);
+    stream_session_end(1, 1, "wireless");
+    CHECK(has_row("stream-aac gen=4242 sess=1 advert=aac path=own own_units=3000 own_pcm=12288000 own_first_ms=120 "
+                  "own_err=0 own_wait=0 rescued=2900 resc_ok=2900 resc_wait=0"), "session 1's keys");
+    /* the same aap_service: the preload reset S.* but kept growing C.*. The daemon used to subtract the
+     * previous session's S.* values, so session 2 showed resc_ok=0, own_cpu_ms=0, dev_nz=0, own_nz=0. */
+    put_strike("n=1 boot=bootA pcm=0\n");
+    stream_offer_start();
+    full_session_line(aac, 2, 3600, 3600ULL * 4096, 3490, 590, 20, 4000, 100);
+    stream_session_end(1, 1, "wireless");
+    CHECK(has_row("stream-aac gen=4242 sess=2 advert=aac path=own own_units=600 own_pcm=2457600 own_first_ms=120 "
+                  "own_err=0 own_wait=0 rescued=590 resc_ok=590 resc_wait=0") &&
+          has_row("stream-aac2 gen=4242 sess=2 verdict_ms=0 own_drop=0 own_cpu_ms=20 first_write_ms=150 win_units=0 "
+                  "win_out=0 xrun=0 own_q_max=3 own_rebuild=0 stop_ms_max=600 dev_nz=4000 own_nz=100"),
+          "session 2 was read as a delta of the previous session's per-session keys");
+    printf("ok session 2: per-session keys are absolute, lifetime C.* keys remain deltas\n");
+}
+
+/* D1: a drive normally ends with the CMU losing power: no session end runs. A healthy session must clear the
+ * strike at the minute sample too, once, so a verdict on the next boot is only strike 1. */
+static void minclear(void)
+{
+    char aac[512], shim[512];
+    const char *mode = getenv("WAA_STREAM_MODE");
+    snprintf(aac, sizeof aac, "%s/state", getenv("WAA_AAC_DIR"));
+    snprintf(shim, sizeof shim, "%s/state", getenv("WAA_DIR"));
+    put(shim, "gen=x seq=1 ready=1 xml=derived stream=aac xml_why=ok\n");
+    unlink(strike_path()); unlink(flag_path());
+    put(mode, "aac\n");
+    /* boot 1: a verdict, no session end */
+    stream_set_boot("boot-one");
+    put(aac, "aacfix=1 gen=4242 sess=1 advert=aac path=none verdict=-\n");
+    stream_offer_start();
+    put(aac, VERDICT_LINE "\n");
+    stream_verdict_check("wireless");
+    CHECK(strstr(strike_text(), "n=1") && strstr(strike_text(), "boot=boot-one"),
+          "boot 1 did not record one strike: %s", strike_text());
+    /* boot 2: a healthy session with only minute samples, then the daemon is killed (no end) */
+    unlink(flag_path()); stream_set_boot("boot-two");
+    put(mode, "aac\n");
+    put(aac, "aacfix=1 gen=4242 sess=1 advert=aac path=none verdict=-\n");
+    stream_offer_start();
+    put(aac, HEALTHY_OWN "\n");
+    stream_session_check("wireless");
+    stream_minute_row("wireless");
+    CHECK(access(strike_path(), F_OK) && has_row_count("stream_strike cleared", 1),
+          "the minute sample did not clear the strike: %s", strike_text());
+    stream_session_check("wireless");
+    stream_minute_row("wireless");
+    CHECK(has_row_count("stream_strike cleared", 1), "more than one clear row for one strike");
+    /* boot 3: the verdict is strike 1, not 2; the mode stays aac */
+    unlink(flag_path()); stream_set_boot("boot-three");
+    put(mode, "aac\n");
+    put(aac, "aacfix=1 gen=4242 sess=1 advert=aac path=none verdict=-\n");
+    stream_offer_start();
+    put(aac, VERDICT_LINE "\n");
+    stream_verdict_check("wireless");
+    CHECK(!strcmp(mode_text(), "aac\n") && strstr(strike_text(), "n=1") &&
+          strstr(strike_text(), "boot=boot-three"), "the minute-clear was not durable: %s / %s",
+          mode_text(), strike_text());
+    printf("ok the minute sample clears a healthy session's strike once, durably\n");
 }
 
 int main(int argc, char **argv)
@@ -1094,6 +1192,10 @@ int main(int argc, char **argv)
             fails++;
         }
     }
+    else if (argc > 1 && !strcmp(argv[1], "session2"))
+        session2();
+    else if (argc > 1 && !strcmp(argv[1], "minclear"))
+        minclear();
     else if (argc > 1 && !strcmp(argv[1], "pcm"))
         pcm_and_wired();
     else if (argc > 1 && !strcmp(argv[1], "selftest-live")) {

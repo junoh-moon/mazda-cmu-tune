@@ -79,8 +79,14 @@ static long long base_start; /* start_ms already judged */
 static long long base_gap_at; /* the longest gap already reported (its stamp) */
 static int absolute_key(unsigned i)
 {
+    /* The preload zeroes the S.* struct at every session_open (aacfix.c:1019): resc_ok, resc_wait, own_drop,
+     * own_cpu_ms, first_write_ms, win_units, win_out, xrun, own_rebuild, dev_nz, own_nz, own_q_max and
+     * stop_ms_max are THIS session's values, not lifetime counts. Subtracting the previous session's value
+     * shows zero for a healthy session 2 (adv16 opus-b run1). The C.* keys (own_units, own_pcm, own_err,
+     * rescued, own_wait and the v1 counters) keep growing, so those stay deltas. */
     return i == K_GEN || i == K_SESS || i == K_FIRST_WRITE || i == K_WIN_UNITS || i == K_WIN_OUT || i == K_OWN_Q_MAX ||
-           i == K_STOP_MS_MAX; /* the longest Stop this process, not a per-session delta */
+           i == K_STOP_MS_MAX || i == K_RESC_OK || i == K_RESC_WAIT || i == K_OWN_DROP || i == K_OWN_CPU ||
+           i == K_XRUN || i == K_OWN_REBUILD || i == K_DEV_NZ || i == K_OWN_NZ;
 }
 
 static void putword(char *dst, size_t cap, const char *src)
@@ -131,7 +137,8 @@ static int healthy_aac(const struct stream_in *in)
     owed = in->own_units - in->own_drop;
     if (owed < 0)
         owed = 0;
-    return in->own_units >= 141 && in->resc_ok > 0 && in->own_pcm >= owed * 4096 / 2;
+    return in->own_units >= 141 && in->resc_ok > 0 && in->first_write_ms >= 0 &&
+           in->own_pcm >= owed * 4096 / 2; /* D5: decoded PCM is not enough: sound must reach the device */
 }
 /* An aac start (the derived file parsed, the file still aac) whose AAC is seen broken in a session the phone reached:
  * the reason, else 0. Judged at each minute sample of an active session (stream_session_check) and at its end. */
@@ -383,6 +390,36 @@ static void strike_flag_set(void)
     if (fd >= 0)
         close(fd);
 }
+/* D9: unlink alone can be lost on this unit's flash. A drive normally ends with the CMU losing power, so
+ * the clear must be durable before the next boot reads the strike file. */
+static void strike_remove(void)
+{
+    char path[256], *slash;
+    snprintf(path, sizeof path, "%s", strike_path());
+    if (unlink(path))
+        return;
+    slash = strrchr(path, '/');
+    if (!slash)
+        return;
+    *slash = 0;
+    int fd = open(path, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (fd >= 0) {
+        fsync(fd);
+        close(fd);
+    }
+}
+/* D1: the same health rule at the minute sample and at the session end. Once the file is gone strike_read
+ * gives n=0, so there is one `stream_strike cleared` row however many minute samples follow. */
+static int strike_clear_healthy(const struct stream_in *in, int *n, int *pcm)
+{
+    if (!healthy_aac(in) || !in->accepted || strcmp(in->verdict, "-") || (!*n && !*pcm))
+        return 0;
+    strike_remove();
+    note("stream_strike cleared");
+    *n = 0;
+    *pcm = 0;
+    return 1;
+}
 /* One mode writer for the parent and the re-run child, at most one attempted write and one row a second
  * (Fable N5, Codex A10). Unique temp names keep the two writers from sharing a pathname. */
 static long long g_write_fail_at;
@@ -582,6 +619,12 @@ void stream_session_check(const char *session)
         record_verdict(strcmp(in.verdict_why, "-") ? in.verdict_why : in.verdict, in.verdict_ms, session,
                        in.gen, in.sess, in.win_units, in.win_out);
     if (g_lowered) return;
+    {
+        int n, pcm;
+        char boot[48];
+        strike_read(&n, boot, &pcm);
+        strike_clear_healthy(&in, &n, &pcm);
+    }
     const char *bad = broken(&in);
     if (!bad) return;
     if (mode_write_backed("stock", 0, bad)) {
@@ -615,11 +658,7 @@ void stream_session_end(int accepted, int connected, const char *session)
         int n, pcm;
         char boot[48];
         strike_read(&n, boot, &pcm);
-        if (healthy_aac(&in) && in.accepted && !strcmp(in.verdict, "-") && (n || pcm)) {
-            unlink(strike_path());
-            note("stream_strike cleared");
-            pcm = 0; n = 0;
-        } else if (in.pcm_run) {
+        if (!strike_clear_healthy(&in, &n, &pcm) && in.pcm_run) {
             pcm = in.pcm_run > 2 ? 2 : in.pcm_run;
         }
         if (in.wireless && (pcm || n))

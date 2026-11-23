@@ -2694,6 +2694,35 @@ static void setup_minutes(void)
     unsetenv("WAA_SETUP_HOLD_MS");
     printf("ok H11: the minute samples keep following until a Setup line, up to the third\n");
 }
+/* H7 (adv17c codex C10): the log absent at the follower's start AND count.bin unreadable: the first file
+ * found cannot be proven the first since the start (a file with the media line may have come and gone):
+ * coverage lost. Opus S4: absent but the count readable still follows the new file. */
+static void setup_unknown(void)
+{
+    char count[600];
+    snprintf(count, sizeof count, "%s/count.bin", getenv("WAA_STATE"));
+    setenv("WAA_SETUP_HOLD_MS", "0", 1);
+    stream_set_boot("boot-1");
+    for (int readable = 0; readable < 2; readable++) {
+        setup_session("");
+        unlink(g_oem);
+        if (!readable)
+            unlink(count);
+        stream_offer_start();
+        oem_append(SETUP_LINE("00:01:08.233", "GUIDANCE"));
+        tick();
+        stream_minute_row("wireless");
+        if (!readable)
+            CHECK(has_row_count("stream_setup n/a why=lost session=wireless\n", 1) && !strcmp(mode_text(), "aac\n"),
+                  "an unproven first file decided: %s", mode_text());
+        else
+            CHECK(has_row_count("stream_setup media=none guidance=1 cov=ok session=wireless\n", 1) && lowered(),
+                  "the log absent at the offer, the count readable: %s", mode_text());
+        stream_session_end(1, 1, "wireless");
+    }
+    unsetenv("WAA_SETUP_HOLD_MS");
+    printf("ok H7: unknown log and count at the follower's start fail closed\n");
+}
 /* H3 (adv17c codex C1): the media veto from the freshest state wherever a no-media-setup lowering is
  * retried or kept: a pending write is dropped when media arrived, and the END revokes a lowering of this
  * boot when the end state shows AAC-advert media. One failed read of the mode file does not disarm. */
@@ -3248,6 +3277,8 @@ int main(int argc, char **argv)
         setup_accept();
     else if (argc > 1 && !strcmp(argv[1], "setupminutes"))
         setup_minutes();
+    else if (argc > 1 && !strcmp(argv[1], "setupunknown"))
+        setup_unknown();
     else if (argc > 1 && !strcmp(argv[1], "setupveto"))
         setup_veto();
     else if (argc > 1 && !strcmp(argv[1], "revokeadvert"))

@@ -1211,7 +1211,9 @@ static void follow_tick(void)
     }
     if (!have)
         return; /* the next file is not created yet */
-    if (!S_ISREG(ps.st_mode) || oem_count() != F.count) {
+    /* H7: a file found with the count unknown since the start (the log absent and count.bin unreadable
+     * then) cannot be proven the first one since: an earlier file may have come and gone */
+    if (!S_ISREG(ps.st_mode) || F.count < 0 || oem_count() != F.count) {
         follow_lost(S_ISREG(ps.st_mode) ? "lost" : "open");
         return;
     }

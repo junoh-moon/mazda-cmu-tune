@@ -425,8 +425,9 @@ Other events:
   descriptor still reads the old file to its end, and the follower then reads the new file from its start
   (the line split across the two files is joined). Coverage is `lost` when continuity cannot be proven: the
   file truncated in place, `count.bin` not exactly one step on at a rotation (a file never read), an open
-  or read error, the tick unable to reach the end by the deciding sample, or no offer of this session
-  seen (the daemon started mid-session). Nothing is paired by time: within the followed range of THIS
+  or read error, the tick unable to reach the end by the deciding sample, no offer of this session
+  seen (the daemon started mid-session), or the log absent at the follower's start with `count.bin`
+  unreadable (the first file found cannot be proven the first since then). Nothing is paired by time: within the followed range of THIS
   session, was a media Setup seen (before or after the guidance line), was a guidance Setup seen, with
   which codec. The receiver's stdout reaches the log in flushed batches (in the owner's four archived
   sessions 0.5, 4.7, 11.4 and 51.5 s after `projection_activated`), so "guidance without media" is never

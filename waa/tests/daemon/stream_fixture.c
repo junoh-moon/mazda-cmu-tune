@@ -888,6 +888,28 @@ static void pcm_arrival(void)
     printf("ok PCM at the AAC-only sink is a PCM session even when the rescue player never started\n");
 }
 
+/* B08: a wired end must never add a derived-no-connect miss, even when the preload's state file is
+ * unavailable (then the state reports no path and the old counter rules are active). The wireless
+ * control with the same mode and no state must still count its second miss. */
+static void miss_wired(void)
+{
+    char aac[512], shim[512];
+    const char *mode = getenv("WAA_STREAM_MODE");
+    snprintf(aac, sizeof aac, "%s/state", getenv("WAA_AAC_DIR"));
+    snprintf(shim, sizeof shim, "%s/state", getenv("WAA_DIR"));
+    put(shim, "gen=x seq=1 ready=1 xml=derived stream=aac xml_why=ok\n");
+    unlink(strike_path()); unlink(flag_path()); unlink(aac);
+    put(mode, "aac\nmisses=1\n");
+    stream_session_end(1, 0, "wired");
+    CHECK(!strcmp(mode_text(), "aac\nmisses=1\n") && !has_row("derived-no-connect"),
+          "a wired end with no adapter state counted a miss: %s", mode_text());
+    put(mode, "aac\nmisses=1\n");
+    stream_session_end(1, 0, "wireless");
+    CHECK(!strcmp(mode_text(), "stock\nwhy=derived-no-connect\n"),
+          "a wireless end with no adapter state did not count its miss: %s", mode_text());
+    printf("ok connection misses count wireless ends only, even with no adapter state\n");
+}
+
 /* B06: the phone-pcm run belongs to wireless sessions only. A wired healthy end used to unlink the
  * shared strike file (clearing both n and pcm) and a wired PCM end could add to or clear the run. */
 static void wired_streak(void)
@@ -1398,6 +1420,8 @@ int main(int argc, char **argv)
         pcm_arrival();
     else if (argc > 1 && !strcmp(argv[1], "wiredstreak"))
         wired_streak();
+    else if (argc > 1 && !strcmp(argv[1], "misswired"))
+        miss_wired();
     else if (argc > 1 && !strcmp(argv[1], "selftest-race")) {
         /* A child that prints pass and exits a moment later: the old parent read the line, killed the
          * process group and called the resulting signal 9 a timeout. */

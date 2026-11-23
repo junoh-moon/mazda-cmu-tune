@@ -21,8 +21,8 @@
  *   - the older counter rules remain for an adapter that reports no path (aac-error, aac-oversize,
  *     aac-bad-config, aac-no-config, aac-not-playing, aac-push-wait, aac-unknown-player); push_fail is no
  *     rule (the pinned stock push returns 0 or -2). Nothing lifts a lowered file.
- *   - A derived session accepted (TCP) but never CONNECTED counts a miss; two in a row -> stock,
- *     why=derived-no-connect; a CONNECTED session clears it.
+ *   - A derived WIRELESS session accepted (TCP) but never CONNECTED counts a miss; two in a row -> stock,
+ *     why=derived-no-connect; a CONNECTED wireless session clears it. Wired ends never touch the count.
  *   - The adapter kept the stock file although the shim handed on the derived one (offer=stock): a stock
  *     start; why=slot-unarmed on the row, the file is not changed.
  * The aac rules are also judged during an active session, at each minute sample (stream_session_check) for
@@ -217,11 +217,13 @@ void stream_decide(const struct stream_in *in, struct stream_out *out)
         out->misses = 0;
     }
     if (!path) { /* the older counter rules stay only for a preload that reports no path */
-        if (in->accepted && !in->connected) out->misses++;
-        if (in->connected) out->misses = 0;
+        /* B08: connection misses are a WIRELESS rule in every branch, also when the state file is
+         * unavailable (no path -> this branch): a wired end leaves the saved miss count untouched. */
+        if (in->wireless && in->accepted && !in->connected) out->misses++;
+        if (in->wireless && in->connected) out->misses = 0;
         if (!bad) {
             bad = broken(in);
-            if (!bad && out->misses >= 2) bad = "derived-no-connect";
+            if (!bad && in->wireless && out->misses >= 2) bad = "derived-no-connect";
         }
     }
     if (!bad) return;

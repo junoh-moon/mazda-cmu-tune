@@ -899,6 +899,7 @@ waa_selftest_run() {
     fi
     waa_st_tmp=$(mktemp -d /tmp/waa-selftest.XXXXXX) || return 1
     waa_st_attempt=0
+    waa_st_first=
     while :; do
         waa_st_attempt=$((waa_st_attempt + 1))
         if [ "$waa_st_attempt" = 1 ]; then
@@ -918,6 +919,9 @@ waa_selftest_run() {
                waa_st_line='fail why=missing ms=0';;
             *) waa_st_line="fail why=timeout ms=$((WAA_SELFTEST_LIMIT * 1000))";;
         esac
+        # H12: keep the first attempt's result (without build=) for installed.txt;
+        # the marker file's format is unchanged (the daemon reads it).
+        [ "$waa_st_attempt" != 1 ] || waa_st_first=$waa_st_line
         case "$waa_st_line" in
             'fail why=timeout ms='*)
                 if [ "$waa_st_attempt" -ge 2 ]; then break; fi;;
@@ -925,6 +929,8 @@ waa_selftest_run() {
         esac
     done
     rm -rf "$waa_st_tmp" || :
+    WAA_SELFTEST_ATTEMPTS=$waa_st_attempt
+    WAA_SELFTEST_FIRST=$waa_st_first
     waa_selftest_write "$waa_st_line build=$WAA_SELFTEST_BUILD" || return 1
     waa_selftest_default
     case "$WAA_STREAM_DEFAULT" in

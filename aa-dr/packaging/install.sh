@@ -464,6 +464,12 @@ printf 'mode=%s\npolicy=%s\nbackup=%s\npayload_sha256=%s\ntap_sha256=%s\nlds_tap
 # Installed release (docs/INTEROP_KO.md): other tools compare it with a USB
 # bundle-version before offering an update. Absent for development bundles.
 if [ -n "$VERSION" ]; then printf 'version=%s\n' "$VERSION" >> "$BASE/installed.txt.new.$$"; fi
+# H12: the on-car decoder self-test ran above (WAA=1). Record how many attempts
+# it took and what the first one answered; the marker format is unchanged.
+if [ "$WAA" = 1 ] && [ -n "${WAA_SELFTEST_ATTEMPTS:-}" ]; then
+    printf 'waa_selftest_attempts=%s\nwaa_selftest_first=%s\n' \
+        "$WAA_SELFTEST_ATTEMPTS" "$WAA_SELFTEST_FIRST" >> "$BASE/installed.txt.new.$$"
+fi
 mv -f "$BASE/installed.txt.new.$$" "$BASE/installed.txt"
 rm -f "$BASE/pending"
 sync

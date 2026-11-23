@@ -356,7 +356,9 @@ void stream_session_end(int accepted, int connected, const char *session)
 /* The daemon's re-run of the on-car self-test (SPEC.md "The design" 1): the installer normally wrote the
  * marker, but a mode file that says aac with no marker (or one of another build) must not reach a session.
  * The work is in one child, at least SELFTEST_BOOT_MS after boot, never in the main loop: file I/O here
- * stalls for seconds on this unit's flash. Its own hard bound is 20 s (the script self-bounds at 15 s). */
+ * stalls for seconds on this unit's flash. The script self-bounds at about 15.3 s; our hard bound is 20 s
+ * (4.7 s of margin on a car that may be slower than qemu). If the hard bound cuts the script, the marker
+ * must read `fail why=timeout` and the whole process group is killed, so no decoder child survives. */
 enum { SELFTEST_BOOT_MS = 30000, SELFTEST_LIMIT_MS = 20000 };
 static pid_t selftest_child;
 

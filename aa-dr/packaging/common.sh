@@ -821,12 +821,22 @@ waa_selftest_build() {
     printf '%s\n' "${waa_b_digest%${waa_b_digest#????????????}}"
 }
 waa_selftest_timeout() {
+    # The script self-bounds at 15 s (wall about 15.3 s). Our hard bound is 17 s on the car: 1.7 s of
+    # margin. Put the script in its OWN session so the bound kills the shell AND the decoder child it
+    # started; killing only the shell leaves a gst-launch child playing after INSTALL gave up.
     waa_st_secs=$1; shift
-    if busybox timeout -t 0 true >/dev/null 2>&1; then
-        busybox timeout -t "$waa_st_secs" -s KILL "$@"
-    else
-        timeout -s KILL "$waa_st_secs" "$@"
-    fi
+    setsid "$@" &
+    waa_st_pid=$!
+    (
+        sleep "$waa_st_secs"
+        kill -KILL -"$waa_st_pid" 2>/dev/null || :
+    ) &
+    waa_st_watch=$!
+    wait "$waa_st_pid"
+    waa_st_rc=$?
+    kill "$waa_st_watch" 2>/dev/null || :
+    wait "$waa_st_watch" 2>/dev/null || :
+    return "$waa_st_rc"
 }
 waa_selftest_write() { # one marker line, replaced atomically, 0600 and root-owned
     waa_st_new=$BASE/waa/aac-selftest.new.$$

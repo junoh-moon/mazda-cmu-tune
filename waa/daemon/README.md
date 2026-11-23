@@ -218,8 +218,8 @@ good units with zero PCM and six seconds elapsed keep `aac`. The older rules rem
 adapter that reports no path. Wired sessions are judged for verdicts like wireless ones, but are never
 connection misses and never `phone-pcm` votes, and a wired HEALTHY end does not erase the wireless
 `pcm=` run either (it writes the surviving count back). The daemon reads the whole state line into 2048
-bytes (c242069's line is at most 1293 with every counter at U7/L10 width, checked by a maximum-width
-fixture), and copies every word at its longest width: `verdict=aac-unknown-player` is 18 characters,
+bytes (the preload's line is at most 1,519 bytes with every counter at U7/L10 width, gate case SW, and
+a maximum-width fixture here), and copies every word at its longest width: `verdict=aac-unknown-player` is 18 characters,
 `own_sched=2/16>other>fail` 15 and `own_aff=0xffffffff` 10. A word that did not fit would otherwise read
 as another verdict, or as no verdict at all. A stale verdict of a dead producer gets one
 `stream_verdict_stale gen=<pid> sess=<n>` row per session instead of silence.
@@ -239,8 +239,10 @@ process cannot undo a fresh INSTALL. The poll (once a second) and the session en
   that starts with the flag already there adds nothing.
 - On a fresh verdict: if the stored boot differs from this boot, increment `n` (up to 2); on the same
   boot keep `n`. Write the file and the flag, and log
-  `stream_verdict why=<verdict_why> first_why=<reason stored for the previous strike> strike=<n> at=<verdict_ms> session=<wireless|wired> win_units=<n> win_out=<n> own_nz=<n> own_nz0=<n> gen=<pid> sess=<n>`.
-  `own_nz` is the non-zero PCM the rescue player accepted since its activation in this Start;
+  `stream_verdict why=<verdict_why> first_why=<reason stored for the previous strike> strike=<n> at=<verdict_ms> session=<wireless|wired> win_units=<n> win_out=<n> own_nz=<n> own_nz0=<n> dev_nz=<n> act_ms=<ms> gen=<pid> sess=<n> commit=<ok|fail>`
+  (one format: `commit=fail` when the strike write failed; no row while a failed write is backed off).
+  `own_nz` is the non-zero PCM handed over to the rescue player after its activation in this Start
+  (accepted or refused by the stock push);
   `own_nz0` is the non-zero PCM decoded in this Start. Together they tell the two `not-routed` cases
   apart (activated versus never activated). They are on this row rather than on `stream-aac2`: a
   16-byte `own_nz0=` there would make that row 385 bytes and cut `sample=minute`.
@@ -337,8 +339,8 @@ buffer handed to it (own-path buffers included), `own_drop` units dropped to bou
 write errors, `own_q_max` the largest undecoded-unit backlog, `own_sched`/`own_aff` the decode
 thread's policy/priority and affinity as observed inside the task. SPEC3 adds `own_rebuild` (pipeline
 rebuilds in this session), `stop_ms_max` (longest synchronous Stop this process, in ms), `dev_nz`
-(non-zero frames at the media device this Start) and `own_nz` (units' worth of non-zero PCM **accepted
-by the rescue player** since its activation in this Start, after c242069). The Start-scoped
+(non-zero frames at the media device this Start) and `own_nz` (units' worth of non-zero PCM **handed over
+to the rescue player** after its activation in this Start, accepted or refused, after c242069). The Start-scoped
 `own_nz0` (non-zero PCM decoded in this Start, whether accepted or skipped) is read as an absolute
 and logged next to `own_nz` on the `stream_verdict` row: activated versus never activated are the two
 `not-routed` cases. `sample=minute` marks the minute snapshot.
@@ -353,7 +355,7 @@ class shows zero or a stale difference in session 2 of one process.
 | Lifetime `C.*` — read as deltas | Per session `S.*` — read absolute |
 | --- | --- |
 | `starts`, `wrapped`, `errors`, `push_fail`, `oversize`, `no_config`, `bad_config`, `pcm_media_players`, `pcm_media_pushes`, `aac_bytes`, `pcm_bytes`, `audio_ms`, `gap200`, `gap1000`, `adts`, `push_wait`, `pcm_starts`, `slot_moved`, `reactivated`, `defaulted`, `unknown_media_pushes`, `unplayed`, `own_units`, `own_pcm`, `own_err`, `rescued`, `own_wait`, `verdict_ms` | `sess`, `gen` (string), `resc_ok`, `resc_wait`, `own_drop`, `own_cpu_ms`, `first_write_ms`, `win_units`, `win_out`, `xrun`, `own_rebuild`, `own_q_max`, `stop_ms_max`, `own_first_ms` (latency), `own_skip`, `own_fail` (string) |
-| **Start-scoped — absolute, reset at each AAC Start** | `dev_nz` (non-zero device frames), `own_nz` (`S.nz_act / UNIT_PCM`, accepted since activation), `own_nz0` (`S.nz0 / UNIT_PCM`, decoded in this Start) |
+| **Start-scoped — absolute, reset at each AAC Start** | `dev_nz` (non-zero device frames), `own_nz` (`S.nz_act / UNIT_PCM`, handed over after activation, accepted or refused), `own_nz0` (`S.nz0 / UNIT_PCM`, decoded in this Start) |
 
 `pid` detects an `aap_service` restart (the base is cleared). Stamps and word values
 (`verdict`, `verdict_why`, `offer_why`, `own_sched`, `own_aff`, `asc`, `advert`, `path`, `switch_why`)
@@ -510,7 +512,7 @@ after a power cut). Every value is under 24 characters; every row fits the 383-b
 | `stream-aac`, `stream-aac2` | the two path-evidence rows below; `sample=early\|minute` added | session | early, each minute, end | the current unsynced minute; an early sample keeps the first 20 s |
 | `stream-aac3 gen sess starts stops rx aac_bytes pcm_bytes audio_ms gap200 gap1000 gap_max gap_at act_ms act_max own_fail own_nz0 pi pcm_vote sample session` | arrival bytes, gaps, activation delay, PI, phone-pcm vote shadow | session | early, end; each minute too, with every changing field (only `gen sess pi` are left to early/end) | nothing after the last synced sample; before phase 8 all of it was end-only |
 | `stream-repair ... [sample=early]` | slot repair, ASC, armed/offer/first, idle stock errors | session | early and end | the end copy only |
-| `stream_stop gen sess n dur act_ms stop_ms units own_nz0 own_nz dev_nz resc_wait session` | a finished Start (a jump of `n` folds several) | Start | 1 s poll when `ls_n` grows, ≤6/minute | a Start unfinished at the cut; earlier finished Starts already on flash |
+| `stream_stop gen sess n dur act_ms stop_ms units own_nz0 own_nz dev_nz resc_wait session` | a finished Start (a jump of `n` folds several) | Start | 1 s poll when `ls_n` grows, ≤6/minute (a row the writer refused is tried again at the next poll and spends none of the six) | a Start unfinished at the cut, and finished Starts after the last early/minute sync: an ordinary row, on flash only with the next early/minute sync |
 | `stream_verdict ... dev_nz act_ms commit=<ok\|fail>` | verdict evidence and strike/mode write result | process/session | 1 s poll, end | none once the row was synced; `commit` tells whether strike 2's mode write landed |
 | `stream selftest ... / stream_selftest ...` | boot's saved mode and why, strike+PCM state, `strike_boot=same\|other` | boot | daemon start | nothing (durable files); the boot of the mode write is not known (no boot stamp in `stream-mode`) |
 | `video ... g=<over100>/<250>/<500> keys=<n>` | arrival-gap deltas and key frames since the previous minute of the same preload record (a new sid or pid counts from zero) | session | each minute | the current minute |

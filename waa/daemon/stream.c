@@ -605,20 +605,16 @@ static int record_verdict(const char *why, long long at, const char *session, co
     int rc = strike_write_backed(n, g_boot, pcm, why), ok = !rc;
     /* H5: one row says whether the strike AND (at n=2) the mode write committed. */
     const char *commit = ok ? "ok" : "fail";
-    if (n >= 2) {
-        if (!mode_aac())
-            commit = ok ? "ok" : "fail"; /* a power cut had already finished the lowering */
-        else {
-            finish_lowering();
+    if (n >= 2 && mode_aac()) { /* (mode stock: a power cut had already finished the lowering) */
+        finish_lowering(); /* acts on the DURABLE record only (C2) */
+        if (ok)
             commit = g_lowered ? "ok" : "fail";
-        }
     }
     if (ok)
         strike_flag_set();
-    if (rc == -1) /* a real attempt failed (F4: none inside the backoff, so no row each second) */
-        note("stream_verdict why=%s strike=%d at=%lld session=%s write=failed", why, n, at, session);
-    else if (ok)
-        /* c242069/H5: own_nz = non-zero PCM accepted since the rescue player's activation,
+    if (rc != -2) /* F4: inside the backoff nothing was attempted, so no row each second */
+        /* C7: one row format for both results (commit=fail when the strike write failed).
+         * c242069/H5: own_nz = non-zero PCM accepted since the rescue player's activation,
          * own_nz0 = non-zero PCM decoded in this Start, dev_nz = device frames in the window,
          * act_ms = the activation delay. All Start-scoped absolutes. */
         note("stream_verdict why=%s first_why=%s strike=%d at=%lld session=%s win_units=%lld win_out=%lld "
@@ -765,9 +761,10 @@ static void stream_stop_rows(const char *buf, const char *session)
     field(buf, "ls_nz", &nz);
     field(buf, "ls_dev", &dev);
     field(buf, "ls_wait", &wait);
-    note("stream_stop gen=%s sess=%lld n=%lld dur=%lld act_ms=%lld stop_ms=%lld units=%lld "
-         "own_nz0=%lld own_nz=%lld dev_nz=%lld resc_wait=%lld session=%s",
-         gen, sess, n, dur, act, stop, units, nz0, nz, dev, wait, session);
+    if (!note("stream_stop gen=%s sess=%lld n=%lld dur=%lld act_ms=%lld stop_ms=%lld units=%lld "
+              "own_nz0=%lld own_nz=%lld dev_nz=%lld resc_wait=%lld session=%s",
+              gen, sess, n, dur, act, stop, units, nz0, nz, dev, wait, session))
+        return; /* C7: refused by the writer: the next poll tries again, the credit of six is not spent */
     g_last_ls_n = n;
     g_stop_rows++;
 }

@@ -1147,8 +1147,11 @@ static void strike_fail_rows(void)
         stream_verdict_check("wireless");
     chmod(inst, 0700);
     unsetenv("WAA_WRITE_BACKOFF_MS");
-    CHECK(has_row_count("write=failed", 2) && has_row_count("stream_strike write=failed", 1),
-          "20 polls inside the backoff wrote more than one attempt's rows");
+    /* C7: the failed attempt's verdict row is the full row with commit=fail (one row format) */
+    CHECK(has_row_count("stream_strike write=failed", 1) && has_row_count(" stream_verdict ", 1) &&
+          has_row("stream_verdict why=own-noout first_why=- strike=1 at=55555 session=wireless win_units=235 "
+                  "win_out=0 own_nz=0 own_nz0=0 dev_nz=0 act_ms=0 gen=4242 sess=1 commit=fail"),
+          "20 polls inside the backoff wrote more than one attempt's rows, or the failed row lacks its evidence");
     printf("ok F4: a backed-off strike write writes no row per poll\n");
 }
 
@@ -1877,6 +1880,31 @@ static void prev_end(void)
     printf("ok F3: the end row of a later session marks the latched verdict prev\n");
 }
 
+/* C7: a stream_stop row the writer refused (no credit) is not published: the count does not advance and
+ * the minute's credit of six is not spent, so a later poll writes it. */
+static void stop_refused(void)
+{
+    char aac[512], shim[512];
+    snprintf(aac, sizeof aac, "%s/state", getenv("WAA_AAC_DIR"));
+    snprintf(shim, sizeof shim, "%s/state", getenv("WAA_DIR"));
+    put(shim, "gen=x seq=1 ready=1 xml=derived stream=aac xml_why=ok\n");
+    unlink(strike_path()); unlink(flag_path());
+    put(getenv("WAA_STREAM_MODE"), "aac\n");
+    put(aac, "aacfix=1 pid=42 gen=4242 sess=1 advert=aac path=own verdict=-\n");
+    stream_offer_start();
+    put_strike("n=1 boot=boot-1 pcm=0 why=own-noout\n"); put(flag_path(), "1\n"); /* no /proc walk */
+    while (note("bca fill=xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"))
+        ; /* the ordinary credit is spent */
+    put(aac, "aacfix=1 pid=42 gen=4242 sess=1 advert=aac path=own verdict=- ls_n=1 ls_dur=1800 ls_act=7 "
+             "ls_stop=12 ls_units=141 ls_nz0=5 ls_nz=140 ls_dev=2 ls_wait=3\n");
+    stream_verdict_check("wireless");
+    CHECK(!has_row("stream_stop gen=4242"), "the fixture did not exhaust the credit");
+    sleep(7); /* 56 B/s: room for one ordinary row again */
+    stream_verdict_check("wireless");
+    CHECK(has_row_count("stream_stop gen=4242 sess=1 n=1 dur=1800", 1), "a refused stop row was never written");
+    printf("ok C7: a refused stream_stop row is written at a later poll\n");
+}
+
 /* N1: the stock receiver logs, at session start, which audio streams the phone set up: two adjacent Std
  * lines (evidence: the shape of the owner's car logs, q9bt/oem/all.log lines 11272-11273 and
  * q9bt/fable/oem-f7c4/all.log 12213-12214, private; the values here are invented). Guidance set up with no
@@ -2329,6 +2357,8 @@ int main(int argc, char **argv)
         h6();
     else if (argc > 1 && !strcmp(argv[1], "h7"))
         h7();
+    else if (argc > 1 && !strcmp(argv[1], "stoprefused"))
+        stop_refused();
     else if (argc > 1 && !strcmp(argv[1], "setup"))
         setup_rows();
     else if (argc > 1 && !strcmp(argv[1], "clearpoll"))

@@ -115,9 +115,10 @@ until the next session begins.
 - Not routed (the v1.6.3 symptom): in one Start, non-zero decoded PCM (`own_nz`, in units' worth) while the media
   device got no non-zero frame (`dev_nz`, counted by the adapter's `snd_pcm_writei` hook on the AAC player's device)
   gives the verdict `not-routed`: after 235 units' worth (about 5 s) when the rescue player took buffers in this
-  Start or was activated; after 470 (10 s) when it refused every push of this Start. Silence in, no evidence. Volume and mute are mixer controls
-  below the hook (`etc/asound.conf.LHD`: `androidautoMainAudio` is plug -> softvol `AndroidAutoVol` -> route ->
-  dmix), so they do not change what it sees. A refusal (-2) is never a fault by itself (it is counted): on this car the
+  Start or was activated; after 470 (10 s) when it refused every push of this Start. Silence in, no evidence.
+  Volume and mute are mixer controls below the hook (`etc/asound.conf.LHD`: `androidautoMainAudio` is a plug into
+  the softvol `AndroidAutoVol`, control `aautoMuxAAutoIn`, into `telephony_asymed`), so they do not change what it
+  sees. A refusal (-2) is never a fault by itself (it is counted): on this car the
   audio manager withdraws the media stream only after the phone's Stop (car logs: the activation false and the focus
   loss follow the media Stop; guidance takes focus as "Mix" without a Stop).
 - `pcm`: a media buffer longer than any AAC-LC unit (> 2048 bytes; a stereo AAC-LC unit is at most 1536) at the AAC

@@ -314,10 +314,6 @@ elif name == "hostapd":
                     f"num_sta[0]={stations}\nstate=ENABLED\nfreq=2437\nchannel=6\nbssid[0]=02:10:20:30:40:50\n".encode(),
                     peer,
                 )
-elif name == "ping" and args[:5] == ["-q", "-c", "1", "-w", "1"]:
-    # ap.sh's channel-switch probe: one echo, one second; only the exit code is read.
-    assert len(args) == 6 and args[5].startswith("192.168.53."), args
-    sys.exit(1 if (d / "phone-silent").exists() else 0)
 elif name == "ping":
     # Three pings a minute (hy4, fps-20261123): ten woke a dozing phone for ten seconds at every
     # minute boundary and took air from the video; three keep min/avg/max and the loss.

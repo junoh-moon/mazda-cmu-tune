@@ -77,29 +77,44 @@ with tempfile.TemporaryDirectory(prefix="waa-ash-") as tmp:
     assert (d / "kind").read_text() == "managed"
     assert not list((d / "ap").glob("*.child"))
 
-    # An owner's stop with the phone joined under the car's ash: no bare channel switch request
-    # (README "Channel switch probe"), the same teardown.
+    # The channel-switch probe ("ap.sh chsw") under the car's ash (its parsing, eval, arithmetic and
+    # the car's timeout killing a hung sender), beside the supervisor, then the stop as before.
     (d / "bin/waa-daemon").symlink_to(Path(__file__).with_name("fake-daemon.py"))
     (d / "chsw-state").mkdir(mode=0o700)
     (d / "chsw-state/daemon.stop").touch()
+    (d / "net/arp").write_text("IP address       HW type     Flags       HW address            Mask     Device\n"
+                               "192.168.53.100   0x1         0x2         7a:11:22:33:44:55     *        wlan0\n")
     owner = dict(env, WAA_GUARD=str(d / "bin/waa-daemon"), WAA_STATE=str(d / "chsw-state"))
-    with subprocess.Popen(ap + ["up", "6", "5288"], stdin=subprocess.PIPE, env=owner, text=True,
-                          stderr=subprocess.PIPE) as worker:
-        worker.stdin.write(creds)
-        worker.stdin.close()
-        deadline = time.monotonic() + 25
-        while not (d / "ap/ready").exists():
-            assert worker.poll() is None and time.monotonic() < deadline, worker.stderr.read()
-            time.sleep(0.05)
-        (d / "station-list").write_text("7a:11:22:33:44:55\n")
-        r = subprocess.run(ap + ["down"], env=owner, text=True, capture_output=True, timeout=40)
-        assert r.returncode == 0, r
-        rows = worker.stderr.read()
-        worker.wait(25)
-    assert worker.returncode == 0, rows
-    assert "chsw_probe" not in rows and "--ch-switch-probe" not in (d / "calls").read_text(), rows
-    assert "teardown stations_before=1 deauth=ok stations_after=0 deleted=0 drain_ms=" in rows, rows
-    assert "session resources released" in rows and "7a:11" not in rows, rows
+    for step, want in (("follows", ("chsw_probe set=1 update=1 req=0 req_ms=40 event=1 event_ms=620 from=2437 to=2412 "
+                                    "count=5 event_freq=2412 clear=1 ht=1 hostapd_freq=2412 sta_before=1 sta_after=1 "
+                                    "inactive_ms=304 signal=-45 sta_events=0/0 ms=",
+                                    "chsw_link ping_gap_ms=180 ping_lost=0/131 tcp0=1/0/0/12/0 tcp1=1/0/0/40/0\n")),
+                       ("hang", ("chsw_probe n/a why=timeout ms=",))):
+        (d / "chsw").write_text(step)
+        for name in ("ap/chsw.done", "ap/chsw.freq", "freq"):
+            (d / name).unlink(missing_ok=True)
+        with subprocess.Popen(ap + ["up", "6", "5288"], stdin=subprocess.PIPE, env=owner, text=True,
+                              stderr=subprocess.PIPE) as worker:
+            worker.stdin.write(creds)
+            worker.stdin.close()
+            deadline = time.monotonic() + 25
+            while not (d / "ap/ready").exists():
+                assert worker.poll() is None and time.monotonic() < deadline, worker.stderr.read()
+                time.sleep(0.05)
+            (d / "station-list").write_text("7a:11:22:33:44:55\n")
+            probe = subprocess.run(ap + ["chsw"], env=owner, text=True, capture_output=True, timeout=40)
+            r = subprocess.run(ap + ["down"], env=owner, text=True, capture_output=True, timeout=40)
+            assert r.returncode == 0, r
+            rows = worker.stderr.read()
+            worker.wait(25)
+        assert worker.returncode == 0 and probe.returncode == 0, (rows, probe)
+        for part in want:
+            assert "waa-ap: " + part in probe.stderr, (step, probe.stderr)
+        assert "7a:11" not in probe.stderr and "53.100" not in probe.stderr, probe.stderr
+        assert "teardown stations_before=1 deauth=ok stations_after=0 deleted=0 drain_ms=" in rows, rows
+        assert "session resources released" in rows and "7a:11" not in rows, rows
+    for name in ("chsw", "freq", "net/arp", "ap/chsw.done", "ap/chsw.freq"):
+        (d / name).unlink(missing_ok=True)
 
     guard = d / "bin/guard"
     guard.write_text(

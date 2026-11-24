@@ -43,6 +43,7 @@ static struct {
     int writing_credentials, connect_status_seen;
     uint32_t prior_rx[WPP_TYPE_COUNT];
     int64_t held, offered_at, no_accept_until, retry_arm, next_wireless, next_wired, next_aac, next_early;
+    int64_t next_reread; /* stream.c: the one re-read of the adapter's state after a session's end */
     unsigned device, freq;
     unsigned long cmd_seq, ended;
     int64_t seen, end_warn, first_deadline, arm_until, starting, next_lapse;
@@ -406,6 +407,7 @@ static void finish(const char *reason, int failed)
     if (offered) {
         unlink(d.session);
         stream_session_end(d.starting || d.connected_at, d.connected_at != 0, "wireless"); /* stream.c: row, next start */
+        d.next_reread = wpp_now_ms() + STREAM_REREAD_MS; /* a gap that ended after the end read */
         d.next_aac = 0;
         d.next_early = 0;
         /* vwin.c: row, next start, from this session's video (video.c: the record since CONNECTED; the end
@@ -1306,6 +1308,7 @@ static void observe_idle_shim(int worker)
     if (d.wired && (!s.wired || strcmp(d.wired_gen, s.gen))) {
         resource_sample("wired", SAMPLE_END);
         stream_session_end(s.aap_session > 0, s.activated > 0, "wired"); /* same judgement as a wireless session */
+        d.next_reread = wpp_now_ms() + STREAM_REREAD_MS;
         d.next_aac = 0;
         d.next_early = 0;
         d.wired = 0;
@@ -1786,6 +1789,13 @@ static int run(void)
             }
             if (d.next_early && d.next_early < until)
                 until = d.next_early;
+        }
+        if (d.next_reread) {
+            if (now >= d.next_reread) {
+                stream_end_reread();
+                d.next_reread = 0;
+            } else if (d.next_reread < until)
+                until = d.next_reread;
         }
         if (d.phase != IDLE && now >= next_snapshot)
             snapshot("live");

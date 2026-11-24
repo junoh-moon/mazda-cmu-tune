@@ -315,6 +315,15 @@ static int has_row(const char *want)
     snprintf(path, sizeof path, "%s/daemon.log", getenv("WAA_STATE"));
     return read_text(path, buf, sizeof buf) > 0 && strstr(buf, want);
 }
+static int count_rows(const char *want)
+{
+    char path[512], buf[65536];
+    int n = 0;
+    snprintf(path, sizeof path, "%s/daemon.log", getenv("WAA_STATE"));
+    if (read_text(path, buf, sizeof buf) > 0)
+        for (const char *at = buf; (at = strstr(at, want)); at++) n++;
+    return n;
+}
 /* the newest row ends with want */
 static int last_row_any(const char *want)
 {
@@ -3256,6 +3265,60 @@ static void h23(void)
     printf("ok H2/H3: the early sample carries all three rows with sample=early\n");
 }
 
+/* The first drive's fatal audio gap (cmu-20261124): it ended at a media push 341 ms after shim_ended, 207 ms
+ * after the end read of the state, so session 1's end rows missed it and session 2's early row showed it as its
+ * own (gap_max=4062 gap_at=2300655). One re-read about 2.5 s after the end (main.c) names it for the ENDED
+ * session and moves the base, also when the next offer has already started. */
+static void late_gap(void)
+{
+    char aac[512], shim[512], mode[512], line[1024], want[256];
+    snprintf(shim, sizeof shim, "%s/state", getenv("WAA_DIR"));
+    snprintf(aac, sizeof aac, "%s/state", getenv("WAA_AAC_DIR"));
+    snprintf(mode, sizeof mode, "%s", getenv("WAA_STREAM_MODE"));
+    put(shim, "gen=x seq=1 ready=1 xml=derived stream=aac xml_why=ok\n");
+    unlink(strike_path()); unlink(flag_path());
+    put(mode, "aac\n");
+    const char *own = "aacfix=1 pid=42 gen=4242 advert=aac path=own own_units=142 own_pcm=573440 start_ms=1000 "
+                      "starts=1 own_rx=142 offer=aac armed=1 first=aac own_fail=- verdict=-";
+    long long old_at = (long long)wpp_now_ms() - 50000;
+    snprintf(line, sizeof line, "%s sess=1 gap_max=1748 gap_at=%lld\n", own, old_at);
+    put(aac, line);
+    stream_offer_start();
+    /* an end with nothing after its read: no late row */
+    stream_session_end(1, 1, "wireless");
+    usleep(2000);
+    stream_end_reread();
+    CHECK(!has_row("stream_late_gap"), "a late row without a later gap");
+    /* the next offer starts, then the ended session's gap ends after its end read */
+    stream_offer_start();
+    stream_session_end(1, 1, "wireless");
+    stream_offer_start(); /* the next session's offer before the re-read (a quick redial) */
+    usleep(2000);
+    long long late_at = (long long)wpp_now_ms();
+    snprintf(line, sizeof line, "%s sess=1 gap_max=4062 gap_at=%lld\n", own, late_at);
+    put(aac, line);
+    stream_end_reread();
+    snprintf(want, sizeof want, "stream_late_gap gen=4242 sess=1 gap_max=4062 gap_at=%lld after_ms=", late_at);
+    CHECK(has_row(want) && has_row(" session=wireless\n"), "no late row for the ended session's gap");
+    stream_end_reread(); /* one re-read per end */
+    CHECK(count_rows("stream_late_gap") == 1, "a second late row");
+    /* the next session (the preload keeps the gap until its next media player) does not show it as its own */
+    snprintf(line, sizeof line, "%s sess=2 gap_max=4062 gap_at=%lld\n", own, late_at);
+    put(aac, line);
+    stream_early_sample("wireless");
+    CHECK(has_row("stream-aac3 gen=4242 sess=2 starts=0 stops=0 rx=142 aac_bytes=0 pcm_bytes=0 audio_ms=0 gap200=0 "
+                  "gap1000=0 gap_max=0 gap_at=0 "), "the next session's early row showed the late gap as its own");
+    /* a re-read that finds another session's state names nothing */
+    stream_session_end(1, 1, "wireless");
+    usleep(2000);
+    snprintf(line, sizeof line, "%s sess=3 gap_max=900 gap_at=%lld\n", own, (long long)wpp_now_ms());
+    put(aac, line);
+    stream_end_reread();
+    CHECK(!has_row("stream_late_gap gen=4242 sess=3"), "a late row from the next session's state");
+    printf("ok the late gap: one re-read after the end names the ended session's gap that ended after the end read; "
+           "the next session does not show it\n");
+}
+
 /* H4: finished Starts are published by the 1 s poll even after this boot's
  * strike; the poll stops walking /proc then, but keeps reading the state. */
 static void h4(void)
@@ -3448,6 +3511,8 @@ int main(int argc, char **argv)
         h4();
     else if (argc > 1 && !strcmp(argv[1], "h5"))
         h5();
+    else if (argc > 1 && !strcmp(argv[1], "lategap"))
+        late_gap();
     else if (argc > 1 && !strcmp(argv[1], "selftest-race")) {
         /* A child that prints pass and exits a moment later: the old parent read the line, killed the
          * process group and called the resulting signal 9 a timeout. */

@@ -88,6 +88,14 @@ static int g_present[NKEYS];    /* H6: the key was in this state line, so a meas
 static int g_has_own_units;  /* the state carried own_units= (a path is reported even when it is zero) */
 static long long base_start; /* start_ms already judged */
 static long long base_gap_at; /* the longest gap already reported (its stamp) */
+/* The end read's view for the one re-read after it (stream_end_reread): the preload stamps a gap when the push
+ * that ends it arrives, so a gap that ends a session (the phone silent, then the link dropped) can end after the
+ * end read: on the first drive 207 ms after it (cmu-20261124, gap_max=4062). */
+static struct {
+    int armed;
+    long long end_ms, gap_at, sess;
+    char gen[16], session[12];
+} g_late;
 static int absolute_key(unsigned i)
 {
     /* The preload zeroes the S.* struct at every session_open (aacfix.c:1019): resc_ok, resc_wait, own_drop,
@@ -787,6 +795,9 @@ static int gather(struct stream_in *in_, long long v[NKEYS], int accepted, int c
             word(mbuf, "boot", in.miss_boot, sizeof in.miss_boot);
     }
     counters(v, &in.start_ms, &in.playing_ms, &in.gap_max, &in.gap_at, &in.unit_ms, &in.wait_run);
+    /* the adapter keeps the longest gap per media player: one already reported (an earlier session's end or late
+     * row) is not this session's on its early and minute rows either */
+    if (in.gap_at <= base_gap_at) in.gap_at = in.gap_max = 0;
     /* H2/H3: preload keys P1/P2/P4 absent from an older adapter read 0 (or -1 for a latency). */
     in.act_ms = in.act_max = -1;
     field(g_state_line, "stops", &in.stops);
@@ -1602,9 +1613,34 @@ void stream_session_end(int accepted, int connected, const char *session)
         stream_repair_row(&in, "end");
     /* F3: the rows above compare against the previous session's base (verdict=prev) */
     memcpy(base, v, sizeof base);
+    g_late.armed = g_present[K_SESS];
+    g_late.end_ms = in.now_ms;
+    g_late.gap_at = base_gap_at;
+    g_late.sess = in.sess;
+    snprintf(g_late.gen, sizeof g_late.gen, "%s", in.gen);
+    snprintf(g_late.session, sizeof g_late.session, "%s", session);
     if (in.start_ms) base_start = in.start_ms;
     if (end_lowered && log_sync())
         note("end_log_sync_failed errno=%d", errno);
+}
+
+void stream_end_reread(void)
+{
+    long long v[NKEYS], s, p, g, at, u, w;
+    if (!g_late.armed)
+        return;
+    g_late.armed = 0;
+    counters(v, &s, &p, &g, &at, &u, &w);
+    long long now = wpp_now_ms();
+    /* the ended session's player only (the preload's sess moves at the next session's open), a gap that
+     * ended after the end read and before now */
+    if (v[K_SESS] != g_late.sess || strcmp(g_words[W_GEN], g_late.gen) || at <= g_late.gap_at ||
+        at <= g_late.end_ms || at > now)
+        return;
+    note("stream_late_gap gen=%s sess=%lld gap_max=%lld gap_at=%lld after_ms=%lld session=%s", g_late.gen,
+         g_late.sess, g, at, at - g_late.end_ms, g_late.session);
+    if (at > base_gap_at)
+        base_gap_at = at; /* the next session's rows: not theirs */
 }
 
 /* The daemon's re-run of the on-car self-test (SPEC.md "The design" 1): the installer normally wrote the

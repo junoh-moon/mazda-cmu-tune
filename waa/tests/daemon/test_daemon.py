@@ -631,6 +631,27 @@ class Trial(unittest.TestCase):
         print("aac verdict: strike 1 in 2 s keeps aac; strike 2 lowers, session still up", flush=True)
         tcp.close()
 
+    def test_aac_gap_after_the_end_read_gets_a_late_row(self):
+        """The first drive's fatal audio gap ended 207 ms after the end read of the adapter's state (cmu-20261124):
+        the daemon reads the state once more 2.5 s after a session's end and names that gap for the ended session
+        (stream.c stream_end_reread; the stream fixture's lategap case has the rules)."""
+        mode, state = self.aac_state(state="gen=4242 sess=1 advert=aac path=own own_units=1 own_pcm=1 verdict=- "
+                                           "verdict_ms=0 gap_max=1748 gap_at=1\n")
+        self.start()
+        master, link = self.connect()
+        self.addCleanup(os.close, master)
+        tcp = self.happy(link)
+        self.logged("shim=active")
+        tcp.close()
+        self.logged(" stream mode=")
+        end = int(re.search(r"\n(\d+) stream mode=", "\n" + self.log())[1])
+        state.write_text("gen=4242 sess=1 advert=aac path=own own_units=1 own_pcm=1 verdict=- verdict_ms=0 "
+                         f"gap_max=4062 gap_at={end + 50}\n")
+        self.logged(f"stream_late_gap gen=4242 sess=1 gap_max=4062 gap_at={end + 50} after_ms=")
+        late = int(re.search(r"\n(\d+) stream_late_gap ", "\n" + self.log())[1])
+        self.assertTrue(2000 <= late - end <= 3500, (end, late))
+        self.assertEqual(self.log().count("stream_late_gap"), 1)
+
     def test_aac_wired_session_is_judged(self):
         """A wired Android Auto session in a wireless-enabled aac start gets the same judgement and its own
         row label (SPEC.md "The design" 5)."""

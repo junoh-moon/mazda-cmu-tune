@@ -227,7 +227,7 @@ int log_key_row(const char *message)
                                         "rfcomm", "hold_write_ms=", "first_frame_ms=", "offer_after_hold_ms=",
                                         "arm_pending", "wpp=", "credential_request", "credential_written",
                                         "tcp_accepted", "activation_fallback", "projection_activated",
-                                        "stream", "stream-repair", "stream-aac", "stream-aac2", "stream-aac3", "stream-cush", "stream_setup", "stream_setup_revoked", "stream_connect_revoked", "stream_verdict", "stream_verdict_stale", "stream_strike",
+                                        "stream", "stream-repair", "stream-aac", "stream-aac2", "stream-aac3", "stream-cush", "stream_late_gap", "stream_setup", "stream_setup_revoked", "stream_connect_revoked", "stream_verdict", "stream_verdict_stale", "stream_strike",
                                         "stream_mode_write_failed", "stream_dirsync", "stream_selftest", "stream_selftest_result", "stream_selftest_repair",
                                          "vwin", "video_session", "video_gap", "video_first",
                                         "tcp_tune", "exit", "startup", "rfcomm_down", "offers_suspended",

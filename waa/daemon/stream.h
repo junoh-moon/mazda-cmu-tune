@@ -69,6 +69,10 @@ void stream_accepted(void);
 /* G2: a wireless session reached CONNECTED: the saved miss count is cleared now, durably */
 void stream_connected(void);
 void stream_session_end(int accepted, int connected, const char *session);
+/* one re-read of the adapter's state STREAM_REREAD_MS after a session's end (main.c's timer): a longest gap of the
+   ended session that ended after the end read gets one late row and is not the next session's */
+enum { STREAM_REREAD_MS = 2500 };
+void stream_end_reread(void);
 void stream_session_check(const char *session);
 /* the same path evidence at each minute sample, for a drive that ends without a finish row */
 void stream_minute_row(const char *session);

@@ -24,7 +24,7 @@ with tempfile.TemporaryDirectory(prefix="waa-stream-") as name:
                  ["selftest-race"], ["session2"], ["minclear"], ["damaged"], ["pcmreset"], ["proccost"], ["genchange"],
                  ["startuprow"], ["pcmarrival"], ["wiredstreak"], ["misswired"], ["malformed"],
                  ["endonly"], ["startupn2"], ["strikefail"], ["privatedir"], ["passrepair"], ["stalerow"],
-                 ["widthmax"], ["idleminute"], ["h6"], ["h7"], ["clearverdict"], ["clearend"], ["dirsync"], ["dirsyncsetup"], ["revokeadvert"], ["setupveto"], ["setupunknown"], ["setupaccept"], ["setupminutes"], ["endpcm"], ["lowersync"], ["verdictsync"], ["misspublished"], ["missboots"], ["missclear"], ["modewidth"], ["connectrevoke"], ["absentstate"], ["stoprefused"], ["setup"], ["setuplower"], ["setuprevoke"], ["setuplate"], ["clearpoll"], ["rxbreakspcm"], ["rxcut"], ["endstrikefail"], ["repairpair"], ["repairmode"], ["strikefailrows"], ["prevend"], ["pcmcut"], ["pcm3"], ["pcmstart"], ["h23"], ["h4"], ["h5"]):
+                 ["widthmax"], ["idleminute"], ["h6"], ["h7"], ["clearverdict"], ["clearend"], ["dirsync"], ["dirsyncsetup"], ["revokeadvert"], ["setupveto"], ["setupunknown"], ["setupaccept"], ["setupminutes"], ["endpcm"], ["lowersync"], ["verdictsync"], ["misspublished"], ["missboots"], ["missclear"], ["modewidth"], ["connectrevoke"], ["absentstate"], ["stoprefused"], ["setup"], ["setuplower"], ["setuprevoke"], ["setuplate"], ["clearpoll"], ["rxbreakspcm"], ["rxcut"], ["endstrikefail"], ["repairpair"], ["repairmode"], ["strikefailrows"], ["prevend"], ["pcmcut"], ["pcm3"], ["pcmstart"], ["h23"], ["h4"], ["h5"], ["lategap"]):
         for d in ("state", "shim", "aac", "inst"):
             for f in (root / d).iterdir():
                 if f.is_dir():

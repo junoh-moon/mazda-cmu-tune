@@ -28,6 +28,10 @@ endif
 ifneq ($(REFUSE_AFTER),)
 CFLAGS += -DWAA_REFUSE_AFTER=$(REFUSE_AFTER)
 endif
+# ... and no playout cushion: the feeder never starts, every Start pushes directly as before it (its fallback 2)
+ifneq ($(NO_CUSHION),)
+CFLAGS += -DWAA_NO_CUSHION
+endif
 EXPORTS = fopen g_main_loop_quit gst_bus_add_watch gst_element_factory_make gst_media_audio_player_deinit gst_media_audio_player_play \
 	gst_media_audio_player_push_buffer gst_media_audio_player_stop gst_media_video_player_appsrc_push_buffer \
 	gst_media_video_player_deinit gst_media_video_player_play snd_pcm_writei

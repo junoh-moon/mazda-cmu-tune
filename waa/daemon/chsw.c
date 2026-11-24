@@ -420,6 +420,12 @@ void chsw_run(const struct chsw_io *io, const struct chsw_plan *plan, struct chs
         /* Command 88 for wlan0: mac80211 has committed the channel and woken the queues; the
            firmware took the element out of its template at the last count. Out of hostapd's
            beacon too, or its next rebuild announces the switch again. */
+        /* hostapd reads command 88 from its own socket and takes the channel from it (its STATUS
+           then names the new frequency); a beacon rebuilt before that would keep the old DS and HT
+           channel. */
+        int64_t until = io->now(io->ctx) + 500;
+        while (status_field(io, "freq") != (long)r->event_freq && io->now(io->ctx) < until)
+            io->idle(io->ctx, 20);
         clear_element(io, ht_start, r);
         long freq = status_field(io, "freq");
         r->hostapd_freq = freq > 0 ? (unsigned)freq : 0;

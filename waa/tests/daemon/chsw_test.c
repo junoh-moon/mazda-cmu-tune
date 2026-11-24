@@ -42,6 +42,7 @@ struct fake {
     int ht_start, ht_after_event; /* ieee80211n in STATUS before and after hostapd took command 88 */
     unsigned freq_after_event;
     int took_event, ht_set;
+    int lag; /* STATUS answers before hostapd has taken command 88 itself (its own socket) */
 };
 
 static void note(struct fake *f, const char *what)
@@ -103,8 +104,11 @@ static int f_ctl(void *ctx, const char *cmd, char *reply, size_t cap, int timeou
     struct fake *f = ctx;
     char line[96];
     if (!strcmp(cmd, "STATUS")) {
-        int ht = f->took_event && !f->ht_set ? f->ht_after_event : f->ht_start;
-        unsigned freq = f->took_event ? f->freq_after_event : 2437;
+        int took = f->took_event && f->lag <= 0;
+        if (f->took_event && f->lag > 0)
+            f->lag--;
+        int ht = took && !f->ht_set ? f->ht_after_event : f->ht_start;
+        unsigned freq = took ? f->freq_after_event : 2437;
         f->clock += 2;
         return snprintf(reply, cap, "state=ENABLED\nphy=phy0\nfreq=%u\nchannel=6\nieee80211n=%d\nnum_sta[0]=1\n",
                         freq, ht);
@@ -423,6 +427,27 @@ int main(void)
     push(&f, 500, b, notify(b, 88, IFINDEX, 2412));
     run(&f, &r, line, sizeof line);
     CHECK(r.event == 1 && r.clear == 0);
+
+    /* 8b. hostapd reads command 88 from its own socket: the beacon is rebuilt only once it has
+       taken it (STATUS names the new frequency), or its DS and HT channel stay the old ones. It is
+       waited for, 20 ms at a time, at most 500 ms; then the element goes out anyway. */
+    fresh(&f);
+    f.lag = 3;
+    push(&f, 3, b, family_answer(b, 1, 1));
+    push(&f, 5, b, error_msg(b, 2, 0));
+    push(&f, 500, b, notify(b, 88, IFINDEX, 2412));
+    run(&f, &r, line, sizeof line);
+    CHECK(!strcmp(f.journal, "getfamily|idle 500|" SET_CSA "|UPDATE_BEACON|103@515|idle 20|idle 20|idle 20|" CLEAR
+                             "|UPDATE_BEACON|idle 2000"));
+    CHECK(r.clear == 1 && r.hostapd_freq == 2412);
+    fresh(&f);
+    f.lag = 1000;
+    push(&f, 3, b, family_answer(b, 1, 1));
+    push(&f, 5, b, error_msg(b, 2, 0));
+    push(&f, 500, b, notify(b, 88, IFINDEX, 2412));
+    run(&f, &r, line, sizeof line);
+    CHECK(r.clear == 1 && r.hostapd_freq == 2437 && r.ht == 1);
+    CHECK(f.clock <= 515 + 505 + 500 + 30 * 2 + 3 * 5 + 2 * 2 + 2000 + 40);
 
     /* 9. Never anything that could not be observed or undone: no nl80211 family, no mlme group,
        the group cannot be joined, no answer: no beacon change, no request. */

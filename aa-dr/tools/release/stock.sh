@@ -4,7 +4,7 @@
 # proofs of the in-memory changes to the stock aap_service (waa/tests:
 # aacfix = adapter, slot repair, video measurement; receiver = stock
 # aap_service with the fake phone, AAC first, either sink, oem-aa-mod
-# alongside; vwin = the video window; ping = the ping timeout; vpudec = the
+# alongside; vwin = the video window; ping = the ping and receive timeouts; vpudec = the
 # decoder's display drop). Each gate writes
 # WORK/evidence/stock-NAME.txt; WORK/evidence/stock-summary.txt lists every
 # gate with its exit code. A skip (exit 77) fails the stage unless the gate

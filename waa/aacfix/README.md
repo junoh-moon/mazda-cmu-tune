@@ -516,7 +516,8 @@ fixture phone; cases in `gate.py`).
 ## Ping timeout (`ping.c`)
 
 What it changes: how long the stock receiver waits for the phone's PingResponses before it ends the session (status
-detail 0x10f, the daemon's `detail=0x10f`). Stock: 3000 ms; patched: 10000 ms. The receiver's ping thread
+detail 0x10f, the daemon's `detail=0x10f`). Stock: 3000 ms; patched: 10000 ms. And the Wi-Fi socket's receive timeout
+(detail 0x118): stock 5000 ms, patched 12000 ms (below). The receiver's ping thread
 (CoreController::run 0x361bc) sends a PingRequest every 700 ms and ends the session when timeout/700+1 requests are
 unanswered (stock 5, about 3.5 s; patched 15, about 10.5 s); an answer resets that count, and
 CoreController::ping_resp_from_md (0x36998) ends the session when an answer is older than the timeout. Why: the first
@@ -540,7 +541,24 @@ after a takeover, and the value is stored per session from one load, so telling 
 the receiver's code. In a wired session the longer wait changes only how late a phone that stops answering while its
 connection stays up is noticed.
 
-State: `/tmp/waa-aac/ping`, one line: `timeout=10000 pid=..` | `mismatch at=0x3c6b4 pid=..` |
-`error why=<mprotect|restore> pid=..`. The daemon prints it on the activation row (`ping=10000`, else the state word,
-`-` none). Gate: `waa/tests/ping/run.sh` (stock aap_service under qemu-user, fixture phone that holds its answers;
-cases in `gate.py`); the patch sequence on the host: `waa/tests/aacfix` case PH.
+Receive timeout (the same constructor, independently of the ping site): the Wi-Fi transport has a second liveness
+rule. WiFiAccessory::prepare_device (0x32608) sets the session socket's receive timeout (SO_RCVTIMEO, through
+ales_osal_socket_set_receive_timeout 0x5d2e4, whose only caller it is) to 5000 ms, and any failed read, that timeout
+included, ends the session (detail 0x118). So a link that stalled completely ended the session after 5 s even with the
+ping patch. The patch raises it to 12000 ms, a backstop behind the ping check: a silent link ends by the ping check
+about 10.5 s after its first unanswered request, at most about 11.2 s after its last message, before the 12 s. Where:
+`ldr r1,[pc,#68]` at 0x32614 loads 5000 from the literal at 0x32660 (no other instruction loads it; every PC-relative
+load within reach was checked). Fingerprint: the 8 words at 0x32608 (file 0x2a608) `e52de004 e5900064 e24dd00c
+e59f1044 eb00ab31 e3500000 03a00c05 1a000002` and the literal 0x00001388 at 0x32660; the word at 0x32614 becomes
+`e3021ee0` (`movw r1,#12000`). The page (0x32000) is no other patch's. The use site, not an interposed `setsockopt`:
+`setsockopt` is called from seven places in the receiver's socket layer, and a filter on the value 5 s would also
+catch any other socket given 5 s. The wired (USB) transport does not use this function or value: its reads poll
+libusb with 500 ms and keep their own 5000 ms budget for I/O errors (USBAccessory::read_from_transport), so a wired
+session is unchanged by this patch. A phone that left without closing its connection is noticed by the ping check as
+before; only a link that delivers nothing at all for 5..10.5 s now survives.
+
+State: `/tmp/waa-aac/ping`, one line, the ping site then the receive site:
+`<timeout=10000 | mismatch at=0x3c6b4 | error why=<mprotect|restore>> recv=<12000 | mismatch | error-<mprotect|restore>>
+pid=..`. The daemon prints it on the activation row (`ping=10000/12000`; else the state word and the `recv=` value,
+`-` none). Gate: `waa/tests/ping/run.sh` (stock aap_service under qemu-user, fixture phone that holds its answers or
+goes silent; cases in `gate.py`); the patch sequence on the host: `waa/tests/aacfix` case PH.

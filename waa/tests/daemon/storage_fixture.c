@@ -175,7 +175,7 @@ static void video_state(int last)
         return;
     long long sec = now / 1000;
     int at = snprintf(text, sizeof text,
-        "vidmon=1 pid=3733 resolved=1 pub=thread probe=1 sid=1 ended=%d starts=1 frames=%lld out=%lld bytes=%lld keys=%lld "
+        "vidmon=1 pid=3733 resolved=1 pub=thread probe=1 vdrop=off sid=1 ended=%d starts=1 frames=%lld out=%lld bytes=%lld keys=%lld "
         "fails=0 frame_max=98765 gap100=123 gap250=45 gap500=6 gap_max=1234 gap_at=1000123456 out_gap100=234 "
         "out_gap250=56 out_gap500=7 out_max=2345 out_at=1000234567 first_ms=1000000500 last_ms=%lld sec=%lld",
         last, sec * 30, sec * 30, sec * 300000, sec / 2, (long long)now, sec);
@@ -210,7 +210,7 @@ static void car_video_state(int minute, int last)
     const char *dir = getenv("WAA_AAC_DIR");
     long long sec = now / 1000;
     int at = snprintf(text, sizeof text,
-        "vidmon=1 pid=3733 resolved=1 pub=thread probe=1 sid=1 ended=%d starts=1 frames=%lld out=%lld bytes=%lld keys=%lld "
+        "vidmon=1 pid=3733 resolved=1 pub=thread probe=1 vdrop=off sid=1 ended=%d starts=1 frames=%lld out=%lld bytes=%lld keys=%lld "
         "fails=0 frame_max=131072 gap100=%d gap250=%d gap500=%d gap_max=1734 gap_at=%lld out_gap100=%d "
         "out_gap250=%d out_gap500=%d out_max=1802 out_at=%lld first_ms=1000001500 last_ms=%lld sec=%lld",
         last, sec * 25, sec * 25 - 40, sec * 250000, sec / 2, 9 * minute, 3 * minute, minute, (long long)now - 9000,
@@ -487,7 +487,7 @@ int main(int argc, char **argv)
             link_tick(&until);
         }
         static char text[4096];
-        int at = snprintf(text, sizeof text, "vidmon=1 pid=3733 pub=thread probe=1 sid=1 ended=0 starts=1 frames=1 "
+        int at = snprintf(text, sizeof text, "vidmon=1 pid=3733 pub=thread probe=1 vdrop=off sid=1 ended=0 starts=1 frames=1 "
                           "out=1 bytes=1 keys=1 fails=0 frame_max=1 gap100=1 gap250=1 gap500=1 gap_max=1 gap_at=1 "
                           "out_gap100=0 out_gap250=0 out_gap500=0 out_max=0 out_at=0 first_ms=1 last_ms=1 sec=%lld",
                           (long long)now / 1000);
@@ -528,7 +528,7 @@ int main(int argc, char **argv)
             long long t = strtoll(g, &rest, 10);
             at += snprintf(worst + at, sizeof worst - at, "%s%lld%s", at ? "," : "", start + t, rest);
         }
-        at = snprintf(text, sizeof text, "vidmon=1 pid=3733 pub=thread probe=1 sid=%d ended=0 starts=1 frames=1 out=1 bytes=1 "
+        at = snprintf(text, sizeof text, "vidmon=1 pid=3733 pub=thread probe=1 vdrop=off sid=%d ended=0 starts=1 frames=1 out=1 bytes=1 "
                       "keys=1 fails=0 frame_max=1 gap100=1 gap250=1 gap500=1 gap_max=1 gap_at=1 out_gap100=0 "
                       "out_gap250=0 out_gap500=0 out_max=0 out_at=0 first_ms=1 last_ms=1 sec=%lld",
                       max ? 99999 : 1, (long long)now / 1000);

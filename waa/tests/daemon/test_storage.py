@@ -1241,6 +1241,7 @@ class Storage(unittest.TestCase):
         "own_fail": 9, "strike_boot": 5, "xml_why": 15, "strike_why": 23, "commit": 4,
         "guidance": 4,  # stream_setup: a codec number 0..999 or none (stream.c setup_line)
         "cov": 4,  # stream_setup: ok or lost
+        "vdrop": 5,  # video_session, video_first: the preload's word (off, miss, error, -), at most 5 (video.c vdrop)
     }
     FIELD = {  # field name -> width class, per conversion of that field in order
         "aac_frames": "counter", "aac_starts": "counter", "gap200": "counter", "gap1000": "counter",

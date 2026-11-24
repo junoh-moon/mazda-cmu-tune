@@ -834,7 +834,7 @@ class Trial(unittest.TestCase):
         def video(sid, ended, starts, frames):
             lists = " ".join(f"{k}=" + ",".join(["0"] * 64) for k in ("fin", "fout", "kib", "fmax"))
             (aac / "video.t").write_text(
-                f"vidmon=1 pid=4242 resolved=1 pub=thread probe=1 sid={sid} ended={ended} starts={starts} frames={frames} "
+                f"vidmon=1 pid=4242 resolved=1 pub=thread probe=1 vdrop=off sid={sid} ended={ended} starts={starts} frames={frames} "
                 f"out={frames} bytes=0 keys=0 fails=0 frame_max=0 gap100=0 gap250=0 gap500=0 gap_max=0 gap_at=0 "
                 "out_gap100=0 out_gap250=0 out_gap500=0 out_max=0 out_at=0 first_ms=0 last_ms=0 sec=10 "
                 f"{lists} worst=- oworst=- burst=0/0/0/0/0/0,0/0/0/0/0/0\n")

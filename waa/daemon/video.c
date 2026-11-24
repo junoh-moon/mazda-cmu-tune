@@ -15,7 +15,7 @@
  *         fmax_kib=<kib> [b500=<frames>/<kib>@<ms> span=<arrival ms>]   (each minute and at the end)
  *   video_gap sid= at= ms= size= before= after= key= quiet= [context]   one per long arrival gap
  *   video_out_gaps sid= at=<ms>/<gap>,...
- *   video_session transport= sid= ... (at the end)
+ *   video_session transport= sid= ... vdrop= (at the end)
  * video_session_begin/count: the frames and plays of this session for vwin.c (see video_session_count). */
 #define _GNU_SOURCE
 #include "video.h"
@@ -33,7 +33,7 @@ enum { SECS = 64, WINDOW = 128, IDLE_RUN = 5, WORST = 10, MINUTE_GAPS = 3 };
    rows call a second without publication quiet, with 2 s more for a publisher thread the CPU delays. */
 enum { PLAY_FRAME_MS = 5000 };
 /* Every key read here: the aacfix gate checks that the real preload writes each of them. */
-static const char *const video_keys[] = {"vidmon", "pid", "pub", "probe", "sid", "ended", "starts", "frames", "out",
+static const char *const video_keys[] = {"vidmon", "pid", "pub", "probe", "vdrop", "sid", "ended", "starts", "frames", "out",
                                          "bytes", "keys", "fails", "frame_max", "gap100", "gap250", "gap500",
                                          "gap_max", "gap_at", "out_gap100", "out_gap250", "out_gap500", "out_max",
                                          "out_at", "first_ms", "last_ms", "sec", "fin", "fout", "kib", "fmax",
@@ -73,6 +73,19 @@ static long long num(const char *key, long long fallback)
     errno = 0;
     long long x = strtoll(v, &end, 10);
     return errno || end == v || (*end && *end != ' ' && *end != '\n') ? fallback : x;
+}
+/* the decoder's display drop of the record (waa/aacfix/README.md "Decoder display drop"): its word, "?" when longer
+   than a word of the preload's */
+static const char *vdrop(void)
+{
+    static char w[6];
+    const char *v = value("vdrop");
+    size_t k = v ? strcspn(v, " \n") : 0;
+    if (!k || k >= sizeof w)
+        return "?";
+    memcpy(w, v, k);
+    w[k] = 0;
+    return w;
 }
 /* a list of SECS numbers, oldest second first */
 static int list(const char *key, unsigned out[SECS])
@@ -502,12 +515,12 @@ static void session_rows(void)
     memcpy(vd.rep, id, sizeof id);
     note("video_session transport=%s sid=%lld ended=%lld starts=%lld frames=%lld/%lld bytes=%lld keys=%lld "
          "fails=%lld frame_max=%lld in_gaps=%lld/%lld/%lld in_max=%lld@%lld out_gaps=%lld/%lld/%lld "
-         "out_max=%lld@%lld first_ms=%lld last_ms=%lld probe=%lld",
+         "out_max=%lld@%lld first_ms=%lld last_ms=%lld probe=%lld vdrop=%s",
          vd.transport, id[1], num("ended", -1), num("starts", -1), id[2], id[3], num("bytes", -1), num("keys", -1),
          num("fails", -1), num("frame_max", -1), num("gap100", -1), num("gap250", -1), num("gap500", -1),
          num("gap_max", -1), num("gap_at", -1), num("out_gap100", -1), num("out_gap250", -1),
          num("out_gap500", -1), num("out_max", -1), num("out_at", -1), num("first_ms", -1), num("last_ms", -1),
-         num("probe", -1));
+         num("probe", -1), vdrop());
 }
 
 /* G10: the first picture's stamp at the 20 s early sample, when the record has it already: a session
@@ -518,7 +531,8 @@ void video_early(const char *transport)
         return;
     long long first_ms = num("first_ms", -1);
     if (first_ms > 0 && first_ms != vd.first_shown && own_record() &&
-        note("video_first transport=%s sid=%lld first_ms=%lld", vd.transport, num("sid", -1), first_ms))
+        note("video_first transport=%s sid=%lld first_ms=%lld vdrop=%s", vd.transport, num("sid", -1), first_ms,
+             vdrop()))
         vd.first_shown = first_ms;
 }
 void video_sample(const char *transport, enum sample_point point)

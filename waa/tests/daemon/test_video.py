@@ -20,7 +20,7 @@ def state(newest, fin, fout, kib, fmax, **extra):
     """A preload state line: per-second lists for the 64 seconds ending at `newest` (dicts second -> value,
     absent seconds 0) and the session counters."""
     first = newest - SECS + 1
-    row = dict(vidmon=1, pid=4242, resolved=1, pub="thread", probe=1, sid=1, ended=0, starts=1, frames=0, out=0, bytes=0,
+    row = dict(vidmon=1, pid=4242, resolved=1, pub="thread", probe=1, vdrop="-", sid=1, ended=0, starts=1, frames=0, out=0, bytes=0,
                keys=0, fails=0, frame_max=0, gap100=0, gap250=0, gap500=0, gap_max=0, gap_at=0, out_gap100=0,
                out_gap250=0, out_gap500=0, out_max=0, out_at=0, first_ms=0, last_ms=0, sec=newest)
     row.update(extra)
@@ -39,7 +39,7 @@ def play_only(pid=4242, sid=1, starts=1, fields=10, pub="thread", ended=0):
     could not be created; ended=1: the deinit's publication of the same record."""
     zeros = ",".join(["0"] * SECS)
     burst = ",".join(["/".join(["0"] * (6 if fields == 10 else 5))] * 2)
-    return (f"vidmon=1 pid={pid} resolved=1 pub={pub} probe=0 sid={sid} ended={ended} starts={starts} frames=0 "
+    return (f"vidmon=1 pid={pid} resolved=1 pub={pub} probe=0 vdrop=- sid={sid} ended={ended} starts={starts} frames=0 "
             "out=0 bytes=0 "
             "keys=0 fails=0 frame_max=0 gap100=0 gap250=0 gap500=0 gap_max=0 gap_at=0 out_gap100=0 "
             "out_gap250=0 out_gap500=0 out_max=0 out_at=0 first_ms=0 last_ms=0 sec=-1 "
@@ -122,7 +122,7 @@ class VideoRows(unittest.TestCase):
         b = state(160, ones, ones, ones, ones, first_ms=100500)
         rows = self.run_script(["t 100000", "s wireless active", f"w {a}", "t 121000", "e wireless",
                                 f"w {b}", "t 161500", "s wireless minute"])
-        self.assertIn(["121000", "video_first transport=wireless sid=1 first_ms=100500"], rows)
+        self.assertIn(["121000", "video_first transport=wireless sid=1 first_ms=100500 vdrop=-"], rows)
         minutes = [r[1] for r in rows if r[1].startswith("video transport=wireless n=")]
         self.assertEqual(len(minutes), 1, rows)
         self.assertNotIn(" first=", minutes[0])
@@ -137,10 +137,10 @@ class VideoRows(unittest.TestCase):
                                 "t 160000", "s wireless minute"])
         self.assertFalse([r for r in rows if r[1].startswith("video_first ") or " first=" in r[1]], rows)
         new = {s: 30 for s in range(130, 190)}
-        b = state(189, new, new, new, new, sid=2, first_ms=130500)
+        b = state(189, new, new, new, new, sid=2, first_ms=130500, vdrop="off")
         rows = self.run_script(["t 99000", f"w {old}", "t 100000", "s wireless active", f"w {b}", "t 190000",
                                 "e wireless"])
-        self.assertIn(["190000", "video_first transport=wireless sid=2 first_ms=130500"], rows)
+        self.assertIn(["190000", "video_first transport=wireless sid=2 first_ms=130500 vdrop=off"], rows)
 
     def test_first_picture_kept_when_its_row_is_refused(self):
         """G10: the stamp is marked shown only when the writer admitted its row: a refused first minute row
@@ -192,7 +192,7 @@ class VideoRows(unittest.TestCase):
         a = state(160, fin, fout, kib, fmax, burst="2/130200/25/600/480/800,1/0/0/0/0/0")
         late = state(400, {s: 30 for s in range(337, 401)}, {s: 30 for s in range(337, 401)},
                      {s: 50 for s in range(337, 401)}, {s: 10 for s in range(337, 401)},
-                     sid=3, ended=1, starts=2, frames=2000, out=1990, bytes=20000000, keys=12, frame_max=98765,
+                     sid=3, vdrop="off", ended=1, starts=2, frames=2000, out=1990, bytes=20000000, keys=12, frame_max=98765,
                      gap100=5, gap250=2, gap500=1, gap_max=612, gap_at=350000, out_gap100=6, out_gap250=3,
                      out_gap500=1, out_max=700, out_at=350100, first_ms=100500, last_ms=400900,
                      # longest first; the 612 ms gap is a quiet screen (the phone's own step 600 ms), the
@@ -242,7 +242,7 @@ class VideoRows(unittest.TestCase):
             ["402500", "video_gap sid=3 at=399500 ms=120 size=3000 before=30/80 after=2/6 key=0 quiet=-1"],
             ["402500", "video_session transport=wireless sid=3 ended=1 starts=2 frames=2000/1990 bytes=20000000 "
                        "keys=12 fails=0 frame_max=98765 in_gaps=5/2/1 in_max=612@350000 out_gaps=6/3/1 "
-                       "out_max=700@350100 first_ms=100500 last_ms=400900 probe=1"],
+                       "out_max=700@350100 first_ms=100500 last_ms=400900 probe=1 vdrop=off"],
             ["501000", "video transport=wireless n=0 idle=0 lost=0 g=0/0/0 keys=0"],
             ["501000", "video_session transport=wireless none"],
         ])

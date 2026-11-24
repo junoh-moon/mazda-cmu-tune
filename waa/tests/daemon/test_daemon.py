@@ -3193,7 +3193,7 @@ class Trial(unittest.TestCase):
             "     CPU0 CPU1\n 45: 110 43 GIC 78 wl12xx\n 33: 2400 0 GIC  VPU_CODEC_IRQ\n")
         self.advance(57)
         # cpu_ms: the daemon's own user+system CPU in the minute (getrusage), so its cost is never unseen.
-        self.logged("link kbps=3000/2000/1000 rxq=768/384 ps=2/2 txq=3/3 bt=1/2 sig=-83/-61/-40/2 n=4 ofo=3 dack=60 "
+        self.logged("link kbps=3000/2000/1000 rxq=768/384 ps=2/2 txq=3/3 bt=1/2 sig=-83/-61/-40/2 n=4 stall=0/0/0 ofo=3 dack=60 "
                     "to=0 fr=1 prune=0 "
                     "bca=1.3,2.3,4.0,6.3,16.3 sta=60/3/3/0/2 cpu_ms=")
         self.assertRegex(self.log(), r"\n\d+ link kbps=3000/\S+ .* bca=\S+ sta=\S+ cpu_ms=\d+\n")
@@ -3236,6 +3236,10 @@ class Trial(unittest.TestCase):
             self.assertNotIn(secret, log)
         tcp.close()
         self.logged("finish reason=disconnected")
+        # who ended it, as the receiver's connection saw it at the end (this fixture's kernel answers no
+        # TCP_INFO: the time since the last data is unknown); the end's last 15 s of the per-second ring
+        self.assertRegex(self.log(), r"\n\d+ shim_ended reason=disconnected detail=\S+ quiet_ms=-1 tcp=est\n")
+        self.assertRegex(self.log(), r"\n\d+ tcp_end why=disconnected at=\d+ secs=\d+ backoff=-+ ")
 
     def test_wireless_debugfs_mounted_for_the_session(self):
         mounts = self.root / "mount-calls"
@@ -3265,9 +3269,11 @@ class Trial(unittest.TestCase):
 
     def test_four_reconnects_in_a_minute_keep_every_session_row(self):
         """Reconnects are common in a car: four wireless sessions within a minute (one every 14 s), each with
-        its dial, start and end rows, overrun the writer's credit (6 KiB burst + 56 B/s). The rows a session is
-        read for (projection_activated, tcp_accepted, the stream and vwin rows, shim_ended, finish) are never
-        the ones dropped; detail rows that were left out are counted on a later row."""
+        its dial, start and end rows. With the 6 KiB burst of v1.6.4 they overran the writer's credit and the
+        detail rows yielded (counted on a later row); the first drive (cmu-20261124) lost 70 of them after
+        three sessions in two minutes. The 32 KiB burst (the sustained 56 B/s unchanged) keeps every row of
+        four. The rows a session is read for (projection_activated, tcp_accepted, the stream and vwin rows,
+        shim_ended, finish) are never the ones dropped."""
         self.use_clock(stepped=True)
         self.radio_session_fixture()
         self.start()
@@ -3298,7 +3304,8 @@ class Trial(unittest.TestCase):
         written = sum(r.split()[0] in ("wlan", "tcp", "irq", "memory", "cpu", "task") for r in rows)
         print(f"four reconnects: {len(log)} bytes, detail rows written {written}, counted as dropped {counted}",
               file=sys.stderr)
-        self.assertGreater(counted, 0)  # the detail yielded, and the count says so
+        self.assertEqual(counted, 0)  # nothing yielded (test_storage's priority tests cover the yielding)
+        self.assertNotIn(" log_rate_limited ", log)
 
     def test_wireless_debugfs_mount_failure(self):
         # A mount that fails: n/a once, no umount, the session goes on.

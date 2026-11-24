@@ -81,12 +81,23 @@ void bca_state(unsigned service, unsigned status);
 /* The receiver's connection, found once in /proc/net/tcp; its receive queue by inet_diag (-1 none). */
 int receiver_find(void);
 long receiver_rxq(void);
-/* The TCP_INFO of the latest receiver_rxq answer (valid 0: none; rtt, rttvar and rto in microseconds). */
+/* The TCP_INFO of the latest receiver_rxq answer (valid 0: none; rtt, rttvar and rto in microseconds;
+   last_data_recv and last_ack_recv: ms since the last data segment and the last ACK from the phone). */
 struct tcp_now {
     int valid;
     unsigned retransmits, rto_us, unacked, lost, retrans, rtt_us, rttvar_us, cwnd, total_retrans;
+    unsigned backoff, options, last_data_recv, last_ack_recv;
 };
 const struct tcp_now *receiver_tcp(void);
+/* A wireless session's end as the receiver connection saw it, for the shim_ended row: one lookup now,
+   " quiet_ms=<since the last inbound data byte> tcp=<the connection's state>" ("" without a session). */
+void link_end_fields(char *out, size_t cap);
+/* The reason of the wireless session end that the next SAMPLE_END closes (main.c finish): an end that is
+   not an orderly stop gets the last 15 s of the per-second ring as one tcp_end row. */
+void link_end_reason(const char *reason);
+/* storage.c: 1 while the detail rows written are a session's only end sample (no minute sample came):
+   they may borrow like key rows. */
+void log_detail_key(int on);
 void radio_probe_stop(void);
 const char *build_id(void);
 void startup_rows(void);

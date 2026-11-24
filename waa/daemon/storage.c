@@ -41,11 +41,14 @@ int read_text(const char *path, char *buf, size_t cap)
 /* Two segments bound the log on flash. At capacity the oldest goes, so the
    newest rows always stay; a verified export may release it earlier. */
 /* 56 B/s (48 before the wireless link rows, about 280 B a minute). One
-   segment alone, what is left just after a rotation, holds 10.1 h at the
-   limit (the owner requires 10 h at all times; 1.25 MiB held 6.5 h); both
+   segment alone, what is left just after a rotation, holds 10.0 h at the
+   limit after the 32 KiB burst and the 8 KiB borrow (the owner requires 10 h
+   at all times; 1.25 MiB held 6.5 h). The burst was 6 KiB until 2026-11-25:
+   the first drive's fatal end and two reconnects within two minutes spent it
+   and its bad minutes never gave it back (70 detail rows refused); both
    20.8 h, a car session's ~1.3 KB a minute 26 h to 53 h (the 2.7 KB of the
    rows before 2026-11-23: 12.9 h to 25.9 h). */
-enum { LOG_SEGMENT = 2048 * 1024, BURST_BYTES = 6144, BYTES_PER_SEC = 56 };
+enum { LOG_SEGMENT = 2048 * 1024, BURST_BYTES = 32768, BYTES_PER_SEC = 56 };
 /* The credit the bulk rows (note_detail: the per-minute cpu, task, memory,
    irq, wlan and tcp detail) leave to event rows: when the budget runs short
    the detail goes first, never a gap, stream, session or error row first. */
@@ -67,6 +70,7 @@ enum { COUNT_ALONE_MS = 60000 };
    only a few bounded lines from its forked copy. No idle timer or flash I/O. */
 static int64_t credit = BURST_BYTES * 1000;
 static unsigned dropped, dropped_bulk; /* rows not written since the last written row */
+static int detail_key;                 /* log_detail_key */
 /* floor: the credit (bytes) that must remain after the row; negative: debt */
 static int spend(size_t bytes, int64_t floor)
 {
@@ -234,7 +238,7 @@ int log_key_row(const char *message)
                                         "shim_end_ack", "shim_end_fallback", "shim_end_reconciled",
                                         "hmi_disconnected", "recovered", "ap_retry", "clock", "limits",
                                         "credentials_generated", "bds_config_missing", "ap_cleanup_wait",
-                                        "no_dial_archives"};
+                                        "no_dial_archives", "stall", "tcp_end"};
     char kind[40];
     size_t len = strcspn(message, " \n");
     if (len >= sizeof kind)
@@ -256,7 +260,7 @@ static int vnote(int kind, const char *fmt, va_list ap)
     vsnprintf(line + n, sizeof line - (size_t)n - 1, fmt, ap);
     strcat(line, "\n");
     remember_decision(line, line + n);
-    if (kind == ROW_EVENT && log_key_row(line + n))
+    if ((kind == ROW_EVENT && log_key_row(line + n)) || (kind == ROW_BULK && detail_key))
         kind = ROW_KEY;
     /* The rows dropped since the last written one, counted before the next written row (bulk: the
        detail rows the event reserve kept out, which leave no marker of their own); a receipt carries it
@@ -687,4 +691,11 @@ int bds_find(struct record *r)
 int bds_same(const struct record *r)
 {
     return r->born && identity(r->pid) == r->born;
+}
+
+/* A session that ended before its first minute sample: its end sample is its only one of the minute's
+   detail rows (the first drive's 58 s session had none), so they borrow like key rows. */
+void log_detail_key(int on)
+{
+    detail_key = on;
 }

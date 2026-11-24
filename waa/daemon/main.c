@@ -399,8 +399,10 @@ static void finish(const char *reason, int failed)
 {
     int offered = d.phase == OFFERED, charged = failed && offered && !d.active;
     tune_session_end(reason); /* tune.c: no-op unless this session set them */
-    if (d.active)
+    if (d.active) {
+        link_end_reason(reason); /* resources.c: an end that is not an orderly stop gets its last 15 s */
         resource_sample("wireless", SAMPLE_END);
+    }
     if (offered) {
         unlink(d.session);
         stream_session_end(d.starting || d.connected_at, d.connected_at != 0, "wireless"); /* stream.c: row, next start */
@@ -942,7 +944,10 @@ static void receiver_tick(void)
     }
     if (s.ended != d.ended || !strcmp(s.state, "idle")) {
         d.owned = !terminal(&s) && !strcmp(s.serial, d.serial);
-        note("shim_ended reason=%s detail=%s", s.last_end, s.detail);
+        char who[80] = ""; /* resources.c: the time since the phone's last data and the connection's state */
+        if (d.active)
+            link_end_fields(who, sizeof who);
+        note("shim_ended reason=%s detail=%s%s", s.last_end, s.detail, who);
         if (!d.active && strcmp(s.last_end, "usb-aa-attach"))
             fail_handoff(s.last_end);
         else

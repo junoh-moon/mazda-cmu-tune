@@ -96,6 +96,20 @@ ssize_t __real_sendto(int fd, const void *buf, size_t n, int flags, const struct
 ssize_t __real_recv(int fd, void *buf, size_t n, int flags);
 static unsigned char diag_reply[16 + 72 + 4 + 104];
 static size_t diag_pending;
+/* fx (the tcpstall and car modes set it per moment): the connection's TCP_INFO and state instead of the
+   clock's pattern; diag_queries counts the sampler's lookups, fw_reads its driver_state reads */
+static struct {
+    int on;
+    unsigned state, retransmits, backoff, options, unacked, dr, ar, total;
+} fx;
+static unsigned diag_queries, fw_reads;
+int __real_read_text(const char *path, char *buf, size_t cap);
+int __wrap_read_text(const char *path, char *buf, size_t cap)
+{
+    if (strstr(path, "/driver_state"))
+        fw_reads++;
+    return __real_read_text(path, buf, cap);
+}
 ssize_t __wrap_sendto(int fd, const void *buf, size_t n, int flags, const struct sockaddr *to, socklen_t len)
 {
     const char *mode = getenv("FIXTURE_DIAG");
@@ -103,6 +117,7 @@ ssize_t __wrap_sendto(int fd, const void *buf, size_t n, int flags, const struct
     uint16_t type;
     if (!mode || n != 76 || (memcpy(&type, q + 4, 2), type != 18))
         return __real_sendto(fd, buf, n, flags, to, len);
+    diag_queries++;
     /* FIXTURE_DIAG_PEER: the one connection the kernel knows (the peer word as /proc/net/tcp prints it);
        FIXTURE_DIAG_FAIL: it is gone. Either way a miss is NLMSG_ERROR -ENOENT. */
     const char *peer = getenv("FIXTURE_DIAG_PEER");
@@ -120,7 +135,7 @@ ssize_t __wrap_sendto(int fd, const void *buf, size_t n, int flags, const struct
         diag_pending = len;
         return (ssize_t)n;
     }
-    int max = !strcmp(mode, "max");
+    int max = !strcmp(mode, "max"), car = !strcmp(mode, "car");
     uint32_t sec = (uint32_t)(now / 1000), info[26] = {0};
     uint32_t total = q[19] & 2 ? sizeof diag_reply : 16 + 72, rq = max ? 9999999 : sec % 1000 * 10;
     memset(diag_reply, 0, sizeof diag_reply);
@@ -147,6 +162,23 @@ ssize_t __wrap_sendto(int fd, const void *buf, size_t n, int flags, const struct
     info[6] = max ? 9999 : sec % 4;                        /* tcpi_unacked */
     info[17] = max ? 120000000 : 30000 + sec % 3 * 1000;   /* tcpi_rtt, us */
     info[25] = max ? sec * 999 : sec / 3;                  /* tcpi_total_retrans */
+    if (car) { /* a bad car minute: two stalls, the phone silent in its seconds 10-11 (a hold) and three
+                  timeouts in its seconds 40-41 (a loss); otherwise data within the second */
+        unsigned s = sec % 60, retx = s == 40 || s == 41 ? s - 38 : 0;
+        info[0] = 1 | retx << 16;
+        info[1] = retx;
+        info[13] = info[14] = s == 10 || s == 11 ? (s - 9) * 1000 : 0;
+        info[25] = sec / 60 * 5 + (s > 41 ? 3 : s > 40 ? 2 : s > 39 ? 1 : 0);
+    }
+    if (fx.on) { /* struct tcp_info of 3.0: state, ca_state, retransmits, probes, backoff, options, ... */
+        diag_reply[17] = (unsigned char)fx.state;
+        info[0] = fx.state | fx.retransmits << 16;
+        info[1] = fx.backoff | fx.options << 8;
+        info[6] = fx.unacked;
+        info[13] = fx.dr;
+        info[14] = fx.ar;
+        info[25] = fx.total;
+    }
     memcpy(diag_reply + 92, info, sizeof info);
     diag_pending = total;
     return (ssize_t)n;
@@ -275,6 +307,134 @@ static void car_rx(long long bytes)
         fclose(f);
     }
 }
+/* The tcpstall mode's radio at moment t (ms since the session's start): a HELD stall 10.2-12.0 s (the
+   firmware holds the phone in power save: its bit set, frames inside the firmware, no retransmission, no
+   failed frame), a LOST one 20.4-23.5 s (retransmissions with backoff, frames failed after all retries, no
+   power save), a silence 40-60 s (longer than the 15 s cap, Bluetooth sensed) and, with stopped, a silence
+   from 66 s to the end. The car's files: wl12xx's driver_state (its format strings in the stock wl12xx.ko:
+   "tx_allocated_pkts[%d] = %d", "tx_queue_count[%d] = %d", "flags = 0x%lx", "ap_fw_ps_map = 0x%x") and the
+   station's mac80211 counters (debugfs_sta.c of 3.0: tx_retry_count, tx_retry_failed, inactive_ms). */
+static void tcp_scenario(int64_t t, int stopped)
+{
+    const char *dbg = getenv("FIXTURE_DBG");
+    int held = t >= 10200 && t < 12000, lost = t >= 20400 && t < 23500, quiet = t >= 40000 && t < 60000;
+    int tail = stopped && t >= 66000;
+    unsigned ps = 0, alloc = 0, hq = 0, flags = 0, retry = 1000, failed = 50, inactive = 30;
+    fx.dr = fx.ar = 0;
+    fx.unacked = 1;
+    fx.retransmits = fx.backoff = 0;
+    fx.total = t >= 23500 ? 103 : 100;
+    if (held) {
+        fx.dr = fx.ar = (unsigned)(t - 10200);
+        fx.unacked = 2;
+        ps = 8, alloc = 3, hq = 2, inactive = (unsigned)(t - 10200), retry = t >= 11500 ? 1001 : 1000;
+    } else if (lost) {
+        fx.dr = fx.ar = (unsigned)(t - 20400);
+        fx.unacked = 4;
+        fx.retransmits = fx.backoff = t >= 21800 ? 3 : t >= 21000 ? 2 : t >= 20600 ? 1 : 0;
+        fx.total = 100 + fx.retransmits;
+        hq = 5, inactive = 40, retry = 1000 + (unsigned)(t - 20400) / 155, failed = 50 + (unsigned)(t - 20400) / 517;
+    } else if (quiet || tail) {
+        fx.dr = fx.ar = (unsigned)(t - (tail ? 66000 : 40000));
+        ps = 8, alloc = 1, flags = 0x800, inactive = fx.dr;
+    }
+    if (t >= 23500)
+        retry = 1020, failed = 56;
+    char path[600];
+    snprintf(path, sizeof path, "%s/ieee80211/phy0/wl12xx/driver_state", dbg);
+    FILE *f = fopen(path, "w");
+    if (f) {
+        fprintf(f, "tx_blocks_available = 100\ntx_allocated_blocks = 0\n");
+        for (int i = 0; i < 4; i++)
+            fprintf(f, "tx_allocated_pkts[%d] = %u\n", i, i == 1 ? alloc : 0);
+        for (int i = 0; i < 4; i++)
+            fprintf(f, "tx_queue_count[%d] = %u\n", i, i == (lost ? 0 : 1) ? hq : 0);
+        fprintf(f, "flags = 0x%x\nap_fw_ps_map = 0x%x\nap_ps_map = 0x0\nssid = FIXTURE-NETWORK-NAME\n", flags, ps);
+        fclose(f);
+    }
+    const char *names[] = {"tx_retry_count", "tx_retry_failed", "inactive_ms"};
+    unsigned values[] = {retry, failed, inactive};
+    for (int i = 0; i < 3; i++) {
+        snprintf(path, sizeof path, "%s/ieee80211/phy0/netdev:wlan0/stations/7a:11:22:33:44:55/%s", dbg, names[i]);
+        if ((f = fopen(path, "w"))) {
+            fprintf(f, "%u\n", values[i]);
+            fclose(f);
+        }
+    }
+}
+/* The coordinator's loop as main.c runs it: link_tick at each deadline it asks for, the scenario first. */
+static void tcp_run(int64_t start, int64_t end, int stopped)
+{
+    while (now < start + end) {
+        tcp_scenario(now - start, stopped);
+        int64_t until = INT64_MAX;
+        link_tick(&until);
+        if (until <= now)
+            until = now + 1;
+        now = until < start + end ? until : start + end;
+    }
+}
+/* A wireless reconnect as the first drive wrote it (cmu-20261124 daemon.log, the newest boot: dial to
+   activation at their lengths), its early stream sample 20 s later, `seconds` of the session with its minute
+   samples, and its end without the AP's teardown (the AP stays up between reconnects). */
+static void car_second(long long *rx)
+{
+    int64_t until = INT64_MAX;
+    now += 1000;
+    *rx += 400000;
+    car_rx(*rx);
+    link_tick(&until);
+}
+static void car_reconnect(int m, int seconds, long long *rx)
+{
+    static const struct { const char *kind; int length; } start[] = {
+        {"bca", 63}, {"rfcomm", 95}, {"ap_cmd", 38}, {"ap_ready", 90}, {"arm_pending", 40}, {"shim=armed", 35},
+        {"ap_cmd", 38}, {"first_frame_ms=1", 90}, {"wpp=WAITING_FOR_AP", 55}, {"wpp=START_SENT", 55},
+        {"bca", 63}, {"bca", 63}, {"bca", 63}, {"bca", 63}, {"bca", 63}, {"credential_request", 45},
+        {"credential_written", 45}, {"wpp=CREDENTIALS_SENT", 55}, {"wpp=PHONE_STATUS", 55},
+        {"wpp=PHONE_STATUS", 55}, {"shim=starting", 35}, {"tcp_accepted", 37}, {"shim=active", 35},
+        {"tcp_accepted", 58}, {"activation_fallback", 100}, {"projection_activated", 45}, {"tcp_tune", 30}};
+    for (unsigned i = 0; i < sizeof start / sizeof *start; i++)
+        car_row(start[i].kind, start[i].length);
+    car_proc(m);
+    resource_sample("wireless", SAMPLE_ACTIVE);
+    for (int second = 1; second <= seconds; second++) {
+        car_second(rx);
+        if (second == 20) { /* the early stream sample (main.c stream_early_sample) */
+            car_row("stream-aac", 330);
+            car_row("stream-aac2", 300);
+            car_row("stream-aac3", 280);
+            car_row("stream-repair", 120);
+            car_row("stream_setup", 60);
+            car_row("video_first", 60);
+        }
+        if (second % 60 == 0) {
+            car_video_state(m, 0);
+            car_proc(++m);
+            resource_sample("wireless", SAMPLE_MINUTE);
+            car_row("stream-aac", 319);
+            car_row("stream-aac2", 331);
+            car_row("stream-aac3", 308);
+            note("radio sta=1 sig=-83 txr=72.2 ina=40 mcs=7 sgi=1 noise=-92 rtt=3.835/29.013/92.478 rx=3/3");
+        }
+    }
+    car_row("shim=idle", 35);
+    car_row("shim_ended", 78);
+    car_row("tcp_tune", 40);
+    car_video_state(m, 1);
+    car_proc(m + 1);
+    link_end_reason("disconnected");
+    resource_sample("wireless", SAMPLE_END);
+    car_row("stream", 300);
+    car_row("stream-aac", 330);
+    car_row("stream-aac2", 340);
+    car_row("stream-aac3", 300);
+    car_row("stream-repair", 120);
+    car_row("vwin", 90);
+    car_row("finish", 182);
+    car_row("bca", 63);
+    car_row("rfcomm_down", 95);
+}
 static const char *fixture_boot(void)
 {
     const char *boot = getenv("FIXTURE_BOOT");
@@ -367,9 +527,10 @@ int main(int argc, char **argv)
         }
         car_row("ap", 51);
         car_row("shim=idle", 35);
-        car_row("shim_ended", 48);
+        car_row("shim_ended", 78); /* with this build's quiet_ms= tcp= */
         car_video_state(minutes, 1);
         car_proc(minutes + 1);
+        link_end_reason("disconnected"); /* main.c finish */
         resource_sample("wireless", SAMPLE_END);
         note("stream mode=stock xml=derived media=pcm aac_frames=0 aac_err=0 aac_starts=0 playing=0 next=stock "
              "why=stock-start misses=0 aac_bytes=0 pcm_bytes=47185920 audio_ms=1795000 gap200=12 gap1000=1 "
@@ -392,6 +553,16 @@ int main(int argc, char **argv)
         car_row("ap", 36);
         car_row("ap_worker_exit", 30);
         car_row("rfcomm_down", 95);
+        if (getenv("FIXTURE_RECONNECT")) {
+            /* the first drive's reconnects (cmu-20261124: an end, a session of 58 s 8 s later, another 8 s
+               after it): two ends and two starts within two minutes after a long session */
+            for (int second = 0; second < 8; second++)
+                car_second(&rx);
+            car_reconnect(minutes + 2, 58, &rx);
+            for (int second = 0; second < 8; second++)
+                car_second(&rx);
+            car_reconnect(minutes + 4, 190, &rx);
+        }
         note("last_session_row");
         return 0;
     }
@@ -603,6 +774,38 @@ int main(int argc, char **argv)
         }
         return 0;
     }
+    if (!strcmp(argv[1], "tcpstall")) {
+        /* A wireless session of 70 s through tcp_scenario (argv[2]: "disconnected" or "stopped": the end's
+           reason, and the stopped one in a silence), the sampler's lookups and driver_state reads printed
+           at moments around each stall, the end's fields, then the minute and end rows in daemon.log. */
+        int stopped = !strcmp(argv[2], "stopped");
+        int64_t start = now;
+        fx.on = 1;
+        fx.state = 1;
+        tcp_scenario(0, stopped);
+        resource_sample("wireless", SAMPLE_ACTIVE);
+        static const int64_t marks[] = {500, 9500, 10500, 12500, 20500, 23999, 40500, 56500, 59500};
+        for (unsigned i = 0; i < sizeof marks / sizeof *marks; i++) {
+            tcp_run(start, marks[i], stopped);
+            printf("t=%lld q=%u fw=%u\n", (long long)marks[i], diag_queries, fw_reads);
+        }
+        tcp_run(start, 61000, stopped);
+        resource_sample("wireless", SAMPLE_MINUTE);
+        tcp_run(start, 69900, stopped);
+        now = start + 70000;
+        tcp_scenario(70000, stopped);
+        if (!stopped) { /* the phone's FIN: the car's side in CLOSE_WAIT, 1.5 s after the last data */
+            fx.state = 8;
+            fx.dr = 1500;
+        }
+        char who[128];
+        link_end_fields(who, sizeof who);
+        printf("who=[%s]\n", who);
+        link_end_reason(stopped ? "session-stopped" : "disconnected");
+        resource_sample("wireless", SAMPLE_END);
+        printf("t=70000 q=%u fw=%u\n", diag_queries, fw_reads);
+        return 0;
+    }
     if (!strcmp(argv[1], "diag")) {
         /* The sampler's receive queue from this host's real kernel: a loopback
            connection on the receiver port with 1234 bytes the server has not read,
@@ -676,7 +879,7 @@ int main(int argc, char **argv)
     if (!strcmp(argv[1], "priority")) {
         /* At one instant: a minute's detail rows more than the credit holds, then the event rows of a
            session end (a gap, the stream row); then a quiet minute and one more row. */
-        for (int i = 0; i < 60; i++)
+        for (int i = 0; i < 400; i++) /* about 40 KB: more than the 32 KiB burst */
             note_detail("task transport=wireless n=10 ticks=aap_service:180/106,jciAAPA:73/107,row:%d", i);
         note("video_gap sid=1 at=999998500 ms=1734 size=48213 before=27/1176 after=25/1390 key=1 "
              "quiet=15000 kbps=5933/120/4200 rxq=0/0/2900");
@@ -722,7 +925,7 @@ int main(int argc, char **argv)
         return 0;
     }
     if (!strcmp(argv[1], "burst-keep")) { /* the credit spent at one instant, then a look */
-        for (int i = 0; i < 200; i++)
+        for (int i = 0; i < 1000; i++) /* rfcomm is a key row: past the 32 KiB burst and the 8 KiB borrow */
             note("rfcomm source=signal device=7 status=0 redial_interval_ms=%d", i);
         return keep_oem_archives(argv[2], fixture_boot());
     }

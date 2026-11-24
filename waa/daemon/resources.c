@@ -98,6 +98,7 @@ long available_kib(void)
     return free_kib + buffers + cached - shmem;
 }
 
+static void tcp_options(char *out, size_t cap);
 static void host_sample(const char *transport, const char *point, struct snapshot *snap)
 {
     char line[256], load[3][24] = {"?", "?", "?"};
@@ -133,6 +134,8 @@ static void host_sample(const char *transport, const char *point, struct snapsho
             snprintf(temp, sizeof temp, " temp_c=%ld temp_ms=%lld", v >= 1000 || v <= -1000 ? v / 1000 : v,
                      (long long)(wpp_now_ms() - asked));
     }
+    if (!strcmp(point, "active") && !strcmp(transport, "wireless"))
+        tcp_options(temp, sizeof temp);
     note("resources transport=%s sample=%s load=%s,%s,%s free_buf_cache_kib=%ld "
          "hz=%ld self_ms=%lld logw=%u/%lld%s",
          transport, point, load[0], load[1], load[2], available_kib(),
@@ -439,9 +442,13 @@ static void task_sample(struct snapshot *snap)
    own CPU, so this cost cannot go unseen again. */
 enum { LINK_SECONDS = 64, PROBE_LIMIT_S = 50, DIAG_MISSES = 3 };
 enum { PROBE_STA = 1, PROBE_RTT = 2, PROBE_NOISE = 4 };
+/* TCPSpuriousRTOs (a timeout F-RTO found spurious), TCPDSACKRecv (the phone reported a duplicate: a
+   retransmission that was not needed), TCPLossUndo (a loss recovery undone by timestamps or DSACK): the car's
+   3.0.35 has all three (its kernel image's MIB names); a kernel without one leaves its field out. */
 static const char *const tcpx_key[] = {"TCPOFOQueue", "DelayedACKs", "TCPTimeouts",
-                                       "TCPFastRetrans", "PruneCalled", "TCPBacklogDrop"};
-static const char *const tcpx_name[] = {"ofo", "dack", "to", "fr", "prune", "bldrop"};
+                                       "TCPFastRetrans", "PruneCalled", "TCPBacklogDrop",
+                                       "TCPSpuriousRTOs", "TCPDSACKRecv", "TCPLossUndo"};
+static const char *const tcpx_name[] = {"ofo", "dack", "to", "fr", "prune", "bldrop", "srto", "dsack", "lundo"};
 enum { NTCPX = sizeof tcpx_key / sizeof *tcpx_key };
 static struct {
     int on, mounted;
@@ -460,6 +467,8 @@ static struct {
     char debugfs[256], phy[32], sta[64]; /* sta: the station's directory name, memory only */
     long long stac[5];                    /* its mac80211 counters at the last link row (-1 unread) */
     char assoc[320];                      /* the last radio_assoc row */
+    int opt;                              /* tcpi_options at the session's first lookup (-1 none) */
+    int64_t data_at;                      /* when the phone's last data arrived, from the newest answer (0 none) */
     int64_t next_state;                   /* the next driver_state read (every 10 s) */
     int ps_now, bt_now;                   /* that read's power-save and Bluetooth bits (-1 none yet) */
     int64_t state_at;                     /* its time */
@@ -480,6 +489,7 @@ static struct second {
 } ring[RING];
 static unsigned ring_n, ring_head;
 static struct tcp_now tcp_last;
+static int wl_state; /* the TCP state of the latest receiver_rxq answer (diag_query) */
 static pid_t probe;
 static int probe_fd = -1;
 static unsigned probe_off;
@@ -642,40 +652,62 @@ static void debugfs_start(void)
    sensed (stock wl12xx.ko: wl1271_event_handle .text 0xbd2c-0xbd5c sets/clears
    bit 11 of wl+0x50; driver_state_read prints wl+0x50 as "flags = 0x%lx"). A
    share of samples, not of airtime. */
-static void driver_state(void)
+/* One read: ps the power-save bit (-1 no such line), bt bit 11 (-1 no flags line), txq the host's queues
+   (tx_queue_count[0..3]) and alloc the frames inside the firmware (tx_allocated_pkts[0..3], the driver's
+   count of packets it handed to the firmware and the firmware has not completed; the stock wl12xx.ko's
+   format strings name both arrays). 0: no file. */
+struct fw {
+    int ps, bt;
+    unsigned txq, alloc;
+};
+static int fw_read(struct fw *f)
 {
     char path[PATH_MAX], text[4096];
+    f->ps = f->bt = -1;
+    f->txq = f->alloc = 0;
     if (!*wl.debugfs)
-        return;
+        return 0;
     snprintf(path, sizeof path, "%s/ieee80211/%s/wl12xx/driver_state", wl.debugfs, wl.phy);
     if (read_text(path, text, sizeof text) <= 0)
-        return;
-    int ps = -1, bt = -1;
-    unsigned txq = 0;
+        return 0;
     for (char *save, *l = strtok_r(text, "\n", &save); l; l = strtok_r(NULL, "\n", &save)) {
         char *v = strstr(l, " = ");
         if (!v)
             continue;
         if (!strncmp(l, "ap_fw_ps_map ", 13))
-            ps = strtoull(v + 3, NULL, 0) != 0;
+            f->ps = strtoull(v + 3, NULL, 0) != 0;
         else if (!strncmp(l, "tx_queue_count", 14))
-            txq += (unsigned)strtoul(v + 3, NULL, 0);
-        else if (!strncmp(l, "flags ", 6)) {
-            bt = (int)(strtoul(v + 3, NULL, 0) >> 11 & 1);
-            wl.bt_set += (unsigned)bt;
-            wl.bt_n++;
-        }
+            f->txq += (unsigned)strtoul(v + 3, NULL, 0);
+        else if (!strncmp(l, "tx_allocated_pkts", 17))
+            f->alloc += (unsigned)strtoul(v + 3, NULL, 0);
+        else if (!strncmp(l, "flags ", 6))
+            f->bt = (int)(strtoul(v + 3, NULL, 0) >> 11 & 1);
     }
-    if (ps < 0)
+    return 1;
+}
+/* The 10 s read's share of the minute's samples (a stall's read serves it while a stall runs). */
+static void fw_minute(const struct fw *f, int64_t now)
+{
+    if (f->bt >= 0) {
+        wl.bt_set += (unsigned)f->bt;
+        wl.bt_n++;
+    }
+    if (f->ps < 0)
         return;
-    wl.ps_now = ps;
-    wl.bt_now = bt;
-    wl.state_at = wl.last_ms; /* link_second's time of this read */
-    wl.ps_set += (unsigned)ps;
+    wl.ps_now = f->ps;
+    wl.bt_now = f->bt;
+    wl.state_at = now;
+    wl.ps_set += (unsigned)f->ps;
     wl.ps_n++;
-    wl.txq_sum += txq;
-    if (txq > wl.txq_max)
-        wl.txq_max = txq;
+    wl.txq_sum += f->txq;
+    if (f->txq > wl.txq_max)
+        wl.txq_max = f->txq;
+}
+static void driver_state(int64_t now)
+{
+    struct fw f;
+    if (fw_read(&f))
+        fw_minute(&f, now);
 }
 
 /* The station's last_signal (mac80211 debugfs_sta.c of 3.0, "%d\n" dBm: the last received frame's
@@ -747,9 +779,14 @@ const struct tcp_now *receiver_tcp(void)
 {
     return &tcp_last;
 }
-static void tcp_info_parse(const unsigned char *a, const unsigned char *end)
+/* struct tcp_info of 3.0 (include/linux/tcp.h): the bytes state, ca_state, retransmits, probes, backoff,
+   options, the window scales, then 32-bit words from offset 8: rto (v[2]), ato, snd_mss, rcv_mss,
+   unacked (v[6]), sacked, lost, retrans, fackets, last_data_sent, last_ack_sent, last_data_recv (v[13]),
+   last_ack_recv (v[14]), pmtu, rcv_ssthresh, rtt (v[17]), rttvar, snd_ssthresh, snd_cwnd (v[20]), advmss,
+   reordering, rcv_rtt, rcv_space, total_retrans (v[25]). */
+static void tcp_info_parse(struct tcp_now *n, const unsigned char *a, const unsigned char *end)
 {
-    tcp_last.valid = 0;
+    n->valid = 0;
     while (a + 4 <= end) { /* struct rtattr: len, type; 4-byte aligned */
         uint16_t len, type;
         memcpy(&len, a, 2);
@@ -760,22 +797,36 @@ static void tcp_info_parse(const unsigned char *a, const unsigned char *end)
             const unsigned char *t = a + 4;
             uint32_t v[26];
             memcpy(v, t, sizeof v);
-            tcp_last.retransmits = t[2];
-            tcp_last.rto_us = v[2];
-            tcp_last.unacked = v[6];
-            tcp_last.lost = v[8];
-            tcp_last.retrans = v[9];
-            tcp_last.rtt_us = v[17];
-            tcp_last.rttvar_us = v[18];
-            tcp_last.cwnd = v[20];
-            tcp_last.total_retrans = v[25];
-            tcp_last.valid = 1;
+            n->retransmits = t[2];
+            n->backoff = t[4];
+            n->options = t[5];
+            n->rto_us = v[2];
+            n->unacked = v[6];
+            n->lost = v[8];
+            n->retrans = v[9];
+            n->last_data_recv = v[13];
+            n->last_ack_recv = v[14];
+            n->rtt_us = v[17];
+            n->rttvar_us = v[18];
+            n->cwnd = v[20];
+            n->total_retrans = v[25];
+            n->valid = 1;
             return;
         }
         a += (len + 3u) & ~3u;
     }
 }
+/* One exact lookup of the receiver's connection: its receive queue (-1 when the answer is not that
+   established connection), its TCP_INFO in *n and in *state the TCP state the answer gives the requested
+   four-tuple (0: no answer for it: gone, or the listener answered). A connection the phone closed first is
+   still answered (CLOSE_WAIT 8, LAST_ACK 9, with TCP_INFO), one the car closed first too (FIN_WAIT 4/5,
+   TIME_WAIT 6 without it). */
+static long diag_query(struct tcp_now *info, int *state);
 long receiver_rxq(void)
+{
+    return diag_query(&tcp_last, &wl_state);
+}
+static long diag_query(struct tcp_now *info, int *state)
 {
     struct {
         struct nlmsghdr h;
@@ -783,6 +834,8 @@ long receiver_rxq(void)
         uint16_t sport, dport;
         uint32_t src[4], dst[4], ifindex, cookie[2], states, dbs;
     } q;
+    info->valid = 0;
+    *state = 0;
     if (!wl.lport)
         return -1;
     if (!wl.diag) {
@@ -811,7 +864,6 @@ long receiver_rxq(void)
         struct nlmsghdr h;
         unsigned char b[1024];
     } r;
-    tcp_last.valid = 0;
     /* The kernel answers inside sendto: the reply is queued already. Older
        replies (a lost earlier answer) are skipped by their sequence number. */
     for (int tries = 0; tries < 4; tries++) {
@@ -829,12 +881,15 @@ long receiver_rxq(void)
         uint32_t src, dst;
         memcpy(&src, m + 8, 4);
         memcpy(&dst, m + 24, 4);
-        if (m[0] != AF_INET || m[1] != 1 /* TCP_ESTABLISHED */ || memcmp(m + 4, &q.sport, 2) ||
-            memcmp(m + 6, &q.dport, 2) || src != wl.local || dst != wl.phone)
+        if (m[0] != AF_INET || memcmp(m + 4, &q.sport, 2) || memcmp(m + 6, &q.dport, 2) || src != wl.local ||
+            dst != wl.phone)
+            return -1;
+        *state = m[1];
+        tcp_info_parse(info, r.b + NLMSG_HDRLEN + 72, r.b + r.h.nlmsg_len);
+        if (m[1] != 1 /* TCP_ESTABLISHED */)
             return -1;
         uint32_t rq;
         memcpy(&rq, r.b + NLMSG_HDRLEN + 56, sizeof rq); /* inet_diag_msg.idiag_rqueue */
-        tcp_info_parse(r.b + NLMSG_HDRLEN + 72, r.b + r.h.nlmsg_len);
         return rq;
     }
     return -1;
@@ -873,6 +928,288 @@ static void stat_idle(int out[2])
     g_stat_have = 1;
 }
 
+/* Stalls of the receiver connection (the first drive, 2026-11-24: the phone's video stopped arriving for
+   0.2-1.7 s many times and once for 4 s, which ended the session). Was the radio firmware HOLDING the car's
+   frames for a phone it believed asleep (the phone's bit in ap_fw_ps_map, frames inside the firmware, no
+   failed frame; the firmware gives each frame 8.19 s) or were frames LOST and TCP's backoff stretched the
+   outage (tcpi_backoff and tcpi_retransmits climbing, frames failed after all retries)? The per-second
+   lookup decides when one is in progress: no data from the phone for STALL_QUIET_MS or more
+   (tcpi_last_data_recv), or a retransmission timeout running (tcpi_retransmits). Then, for the stall only,
+   the same lookup every STALL_POLL_MS, driver_state every STALL_FW_MS (at most STALL_FW_READS: it takes
+   the driver mutex wl12xx's receive thread needs; the 10 s read falls on one of these, none extra) and the
+   station's mac80211 counters at its start and end; sampling ends with the data, the connection, the
+   session, or after STALL_CAP_MS (then no new stall until data flows). Outside a stall nothing more is
+   read than before. Each stall is counted on the minute's link row (stall=n/ms/longest); the
+   STALL_KEEP longest of the minute (300 ms or more) get a stall row with it. */
+enum { STALL_QUIET_MS = 300, STALL_POLL_MS = 100, STALL_CAP_MS = 15000, STALL_FW_MS = 500, STALL_FW_READS = 20,
+       STALL_KEEP = 3, FW_MAX = 99999 };
+struct stall {
+    long long at, ms;        /* the silence's start (or the detection when data still flowed), its length */
+    const char *end;         /* data, cap, gone (the connection), session */
+    unsigned bo, rtm, rtx, dr[2], ar[2], una[2], reads, bt;
+    int fw[2], hq;           /* frames inside the firmware max/min, host queue max; -1 no read */
+    long long sr, sf, ina[2]; /* retries and failures in the stall, inactive_ms at start/end; -1 unread */
+    char ps[STALL_FW_READS + 1];
+};
+static struct {
+    int on, hold, fw_due;
+    int64_t begin, next, next_fw;
+    unsigned total0, total;
+    long long sta0[3];
+    struct stall s, kept[STALL_KEEP];
+    unsigned nkept, count;
+    long long sum_ms, max_ms;
+} st;
+static char end_reason[32];
+
+/* tx_retry_count, tx_retry_failed and inactive_ms of the station (mac80211 debugfs_sta.c of 3.0, the stock
+   mac80211.ko's names; the link row's sta= reads the first two too) */
+static void sta_read(long long out[3])
+{
+    static const char *const leaf[] = {"tx_retry_count", "tx_retry_failed", "inactive_ms"};
+    char dir[PATH_MAX], text[32];
+    for (unsigned i = 0; i < 3; i++)
+        out[i] = -1;
+    if (!*wl.debugfs || !*wl.sta ||
+        snprintf(dir, sizeof dir, "%s/ieee80211/%s/netdev:wlan0/stations/%s", wl.debugfs, wl.phy, wl.sta) >=
+            (int)sizeof dir)
+        return;
+    for (unsigned i = 0; i < 3; i++)
+        if (read_small(dir, leaf[i], text, sizeof text) > 0)
+            out[i] = strtoll(text, NULL, 0);
+}
+
+static void stall_track(const struct tcp_now *t)
+{
+    struct stall *s = &st.s;
+    if (t->backoff > s->bo)
+        s->bo = t->backoff;
+    if (t->retransmits > s->rtm)
+        s->rtm = t->retransmits;
+    st.total = t->total_retrans;
+    s->dr[1] = t->last_data_recv;
+    s->ar[1] = t->last_ack_recv;
+    s->una[1] = t->unacked;
+}
+
+static void stall_begin(int64_t now, const struct tcp_now *t)
+{
+    memset(&st.s, 0, sizeof st.s);
+    st.on = 1;
+    st.begin = now;
+    st.next = now + STALL_POLL_MS;
+    st.next_fw = now;
+    st.s.at = now - (t->last_data_recv >= STALL_QUIET_MS ? t->last_data_recv : 0);
+    st.s.dr[0] = t->last_data_recv;
+    st.s.ar[0] = t->last_ack_recv;
+    st.s.una[0] = t->unacked;
+    st.s.fw[0] = st.s.fw[1] = st.s.hq = -1;
+    /* the retransmissions since the second before (the ring's previous sample): those before the detection */
+    st.total0 = t->total_retrans;
+    const struct second *prev = ring_n >= 2 ? &ring[(ring_head + 2 * RING - 2) % RING] : NULL;
+    if (prev && prev->tcp.valid && prev->tcp.total_retrans <= t->total_retrans)
+        st.total0 = prev->tcp.total_retrans;
+    sta_read(st.sta0);
+    stall_track(t);
+}
+
+static void stall_end(int64_t now, const char *why, const struct tcp_now *t)
+{
+    struct stall *s = &st.s;
+    st.on = st.fw_due = 0;
+    long long end = t && !strcmp(why, "data") ? now - t->last_data_recv : now;
+    s->ms = end > s->at ? end - s->at : 0;
+    s->end = why;
+    s->rtx = st.total >= st.total0 ? st.total - st.total0 : 0;
+    long long sta[3];
+    sta_read(sta);
+    s->sr = sta[0] >= 0 && st.sta0[0] >= 0 && sta[0] >= st.sta0[0] ? sta[0] - st.sta0[0] : -1;
+    s->sf = sta[1] >= 0 && st.sta0[1] >= 0 && sta[1] >= st.sta0[1] ? sta[1] - st.sta0[1] : -1;
+    s->ina[0] = st.sta0[2];
+    s->ina[1] = sta[2];
+    st.count++;
+    st.sum_ms += s->ms;
+    if (s->ms > st.max_ms)
+        st.max_ms = s->ms;
+    if (s->ms < STALL_QUIET_MS)
+        return; /* counted on the link row only */
+    unsigned k = st.nkept;
+    if (k == STALL_KEEP)
+        for (unsigned i = k = 0; i < STALL_KEEP; i++)
+            if (st.kept[i].ms < st.kept[k].ms)
+                k = i;
+    if (k < st.nkept && st.kept[k].ms >= s->ms)
+        return;
+    st.kept[k] = *s;
+    if (k == st.nkept)
+        st.nkept++;
+}
+
+/* A sample of the connection (each second's lookup, and every STALL_POLL_MS in a stall). t->valid: the
+   established connection answered with TCP_INFO. */
+static void stall_sample(int64_t now, const struct tcp_now *t)
+{
+    int quiet = t->valid && (t->last_data_recv >= STALL_QUIET_MS || t->retransmits > 0);
+    if (t->valid)
+        wl.data_at = now - t->last_data_recv;
+    if (!st.on) {
+        if (!quiet)
+            st.hold = 0;
+        else if (!st.hold)
+            stall_begin(now, t);
+        return;
+    }
+    if (!t->valid) {
+        stall_end(now, "gone", NULL);
+        return;
+    }
+    stall_track(t);
+    if (!quiet)
+        stall_end(now, "data", t);
+    else if (now - st.begin >= STALL_CAP_MS) {
+        st.hold = 1;
+        stall_end(now, "cap", t);
+    }
+}
+
+/* A stall's driver_state read (STALL_FW_MS apart, at most STALL_FW_READS); one due for the minute's
+   10 s samples takes its figures from it. */
+static void stall_fw(int64_t now)
+{
+    struct stall *s = &st.s;
+    st.next_fw = now + STALL_FW_MS;
+    if (s->reads >= STALL_FW_READS) {
+        st.fw_due = 0;
+        return;
+    }
+    struct fw f;
+    int ok = fw_read(&f);
+    if (ok && st.fw_due)
+        fw_minute(&f, now);
+    st.fw_due = 0;
+    s->ps[s->reads++] = !ok || f.ps < 0 ? '-' : f.ps ? '1' : '0';
+    if (!ok)
+        return;
+    int alloc = f.alloc > FW_MAX ? FW_MAX : (int)f.alloc, txq = f.txq > FW_MAX ? FW_MAX : (int)f.txq;
+    if (s->fw[0] < 0 || alloc > s->fw[0])
+        s->fw[0] = alloc;
+    if (s->fw[1] < 0 || alloc < s->fw[1])
+        s->fw[1] = alloc;
+    if (txq > s->hq)
+        s->hq = txq;
+    s->bt += f.bt > 0;
+}
+
+/* Every STALL_POLL_MS while a stall runs (link_tick): the lookup alone; the second's own lookup serves as
+   its sample in that second. */
+static void stall_poll(int64_t now)
+{
+    struct tcp_now t;
+    int state;
+    if (diag_query(&t, &state) < 0)
+        t.valid = 0;
+    st.next = now + STALL_POLL_MS;
+    stall_sample(now, &t);
+    if (st.on && now >= st.next_fw)
+        stall_fw(now);
+}
+
+/* The minute's kept stalls, oldest first: what decides HELD (ps mostly 1, frames inside the firmware, no
+   retransmission, no failed frame) from LOST (backoff and timeouts climbing, retransmissions and failed
+   frames, ps 0). tcp=<max tcpi_backoff>/<max tcpi_retransmits>/<retransmissions>, fw=<frames inside the
+   firmware max>/<min>/<host queues max>, sta=<the station's retries>/<its frames failed after all retries>. */
+static void stall_rows(void)
+{
+    for (unsigned i = 1; i < st.nkept; i++)
+        for (unsigned j = i; j > 0 && st.kept[j].at < st.kept[j - 1].at; j--) {
+            struct stall x = st.kept[j];
+            st.kept[j] = st.kept[j - 1];
+            st.kept[j - 1] = x;
+        }
+    for (unsigned i = 0; i < st.nkept; i++) {
+        const struct stall *s = &st.kept[i];
+        note("stall at=%lld ms=%lld end=%s tcp=%u/%u/%u dr=%u/%u ar=%u/%u una=%u/%u ps=%s fw=%d/%d/%d bt=%u/%u "
+             "sta=%lld/%lld ina=%lld/%lld",
+             s->at, s->ms, s->end, s->bo, s->rtm, s->rtx, s->dr[0], s->dr[1], s->ar[0], s->ar[1], s->una[0],
+             s->una[1], *s->ps ? s->ps : "-", s->fw[0], s->fw[1], s->hq, s->bt, s->reads, s->sr, s->sf,
+             s->ina[0], s->ina[1]);
+    }
+    st.nkept = 0;
+}
+
+/* An end that is not an orderly stop (the receiver's status 0, our own end, a USB or wired session taking
+   over): the per-second ring's last 15 s (the first drive's fatal stall had only one driver_state read
+   and no TCP figure of its last seconds). Oldest first, one character a second for tcpi_backoff (backoff),
+   tcpi_retransmits (tmo) and the retransmissions in that second (retx: 0-9, a-f, + above 15), comma lists
+   of tcpi_last_data_recv and tcpi_last_ack_recv in tenths of a second (data_ds, ack_ds; 999 at most) and
+   tcpi_unacked (unacked; 999 at most); "-" a second without a sample. */
+enum { RING_END = 15 };
+static void tcp_end_row(void)
+{
+    static const char *const orderly[] = {"session-stopped", "control", "usb-aa-attach", "wired-session"};
+    if (!*end_reason)
+        return;
+    for (unsigned i = 0; i < sizeof orderly / sizeof *orderly; i++)
+        if (!strcmp(end_reason, orderly[i]))
+            return;
+    unsigned n = ring_n < RING_END ? ring_n : RING_END;
+    if (!n)
+        return;
+    char bo[RING_END + 1], tmo[RING_END + 1], retx[RING_END + 1], dr[64] = "", ar[64] = "", una[64] = "";
+    const struct second *newest = &ring[(ring_head + RING - 1) % RING];
+    for (unsigned k = 0; k < n; k++) {
+        unsigned idx = (ring_head + RING - n + k) % RING;
+        const struct second *e = &ring[idx], *prev = k || ring_n > n ? &ring[(idx + RING - 1) % RING] : NULL;
+        const struct tcp_now *t = e->tcp.valid ? &e->tcp : NULL;
+        static const char hex[] = "0123456789abcdef";
+        bo[k] = t ? t->backoff < 16 ? hex[t->backoff] : '+' : '-';
+        tmo[k] = t ? t->retransmits < 16 ? hex[t->retransmits] : '+' : '-';
+        unsigned step = t && prev && prev->tcp.valid && t->total_retrans >= prev->tcp.total_retrans
+                            ? t->total_retrans - prev->tcp.total_retrans : 99;
+        retx[k] = step == 99 ? '-' : step < 16 ? hex[step] : '+';
+        const char *sep = k ? "," : "";
+        if (t) {
+            unsigned d = t->last_data_recv / 100, a = t->last_ack_recv / 100;
+            snprintf(dr + strlen(dr), sizeof dr - strlen(dr), "%s%u", sep, d > 999 ? 999 : d);
+            snprintf(ar + strlen(ar), sizeof ar - strlen(ar), "%s%u", sep, a > 999 ? 999 : a);
+            snprintf(una + strlen(una), sizeof una - strlen(una), "%s%u", sep, t->unacked > 999 ? 999 : t->unacked);
+        } else {
+            snprintf(dr + strlen(dr), sizeof dr - strlen(dr), "%s-", sep);
+            snprintf(ar + strlen(ar), sizeof ar - strlen(ar), "%s-", sep);
+            snprintf(una + strlen(una), sizeof una - strlen(una), "%s-", sep);
+        }
+    }
+    bo[n] = tmo[n] = retx[n] = 0;
+    note("tcp_end why=%s at=%lld secs=%u backoff=%s tmo=%s retx=%s data_ds=%s ack_ds=%s unacked=%s", end_reason,
+         (long long)newest->at, n, bo, tmo, retx, dr, ar, una);
+}
+
+static const char *tcp_state_name(int state)
+{
+    static const char *const name[] = {"gone", "est", "syn_sent", "syn_recv", "fin_wait1", "fin_wait2",
+                                       "time_wait", "close", "close_wait", "last_ack", "gone", "closing"};
+    return state >= 0 && state < (int)(sizeof name / sizeof *name) ? name[state] : "other";
+}
+
+void link_end_fields(char *out, size_t cap)
+{
+    if (!cap)
+        return;
+    *out = 0;
+    if (!wl.on)
+        return;
+    struct tcp_now t;
+    int state;
+    (void)diag_query(&t, &state);
+    long long quiet = t.valid ? (long long)t.last_data_recv : wl.data_at ? (long long)(wpp_now_ms() - wl.data_at) : -1;
+    snprintf(out, cap, " quiet_ms=%lld tcp=%s", quiet, tcp_state_name(state));
+}
+
+void link_end_reason(const char *reason)
+{
+    snprintf(end_reason, sizeof end_reason, "%s", reason ? reason : "");
+}
+
 static void link_second(int64_t now)
 {
     long long rx = wlan_counter("rx_bytes");
@@ -899,14 +1236,26 @@ static void link_second(int64_t now)
         wl.misses = 0;
     } else if (wl.lport && ++wl.misses >= DIAG_MISSES)
         wl.lport = 0; /* gone: looked for again at the next minute row, not before */
+    /* a stall begins or ends with this second's answer (an answer that is not the established connection
+       is no sample) */
+    struct tcp_now t = tcp_last;
+    if (q < 0)
+        t.valid = 0;
+    stall_sample(now, &t);
     /* driver_state takes the driver's mutex, which wl12xx's receive thread also
-       needs: every 10 s, not every second; the station listing with it. */
+       needs: every 10 s, not every second; the station listing with it. In a
+       stall the stall's next read serves it. */
     if (now >= wl.next_state) {
         wl.next_state = now + 10000;
-        driver_state();
+        if (st.on)
+            st.fw_due = 1;
+        else
+            driver_state(now);
         station_rows(0);
         signal_sample();
     }
+    if (st.on && now >= st.next_fw)
+        stall_fw(now);
     /* stat_idle() filled r->idle before this assignment; keep it. */
     r->at = now; r->kbps = kbps; r->rxq = q; r->tcp = tcp_last;
     r->ps = wl.ps_now; r->bt = wl.bt_now; r->state_at = wl.state_at;
@@ -1046,7 +1395,7 @@ static void link_minute(void)
     if (wl.sig_n)
         LPRINT(" sig=%d/%d/%d/%u", wl.sig_min, wl.sig_sum / (int)wl.sig_n,
                        wl.sig_max, wl.sig_n);
-    LPRINT(" n=%u", wl.n);
+    LPRINT(" n=%u stall=%u/%lld/%lld", wl.n, st.count, st.sum_ms, st.max_ms);
     long long now[NTCPX];
     tcpx_read(now);
     for (unsigned i = 0; i < NTCPX; i++) {
@@ -1080,6 +1429,9 @@ static void link_minute(void)
     }
     note("%s", row);
 #undef LPRINT
+    stall_rows();
+    st.count = 0;
+    st.sum_ms = st.max_ms = 0;
     if (wl.on && !wl.lport)
         receiver_find();
     if (wl.on)
@@ -1095,6 +1447,8 @@ static void link_start(void)
     if (wl.diag)
         close(wl.diag - 1);
     memset(&wl, 0, sizeof wl);
+    memset(&st, 0, sizeof st);
+    *end_reason = 0;
     ring_n = ring_head = 0;
     g_stat_have = 0;
     wl.ps_now = wl.bt_now = -1;
@@ -1108,15 +1462,36 @@ static void link_start(void)
     if (!getrusage(RUSAGE_SELF, &self))
         wl.cpu_ms = (long long)(self.ru_utime.tv_sec + self.ru_stime.tv_sec) * 1000 +
                     (self.ru_utime.tv_usec + self.ru_stime.tv_usec) / 1000;
-    receiver_find();
+    /* the connection's TCP options once a session (tcpi_options: timestamps, SACK, window scaling, ECN) */
+    struct tcp_now t;
+    int state;
+    wl.opt = -1;
+    if (receiver_find() && diag_query(&t, &state) >= 0 && t.valid)
+        wl.opt = (int)t.options;
     probe_off = 0;
     debugfs_start();
     station_rows(0);
 }
 
+/* tcpopt: the receiver connection's tcpi_options at a wireless session's start, on its active resources
+   row (ts timestamps, sack, ws window scaling, ecn; - none of them, ? no answer): a spurious timeout is
+   told by timestamps (TCPSpuriousRTOs), a needless retransmission by SACK's DSACK (TCPDSACKRecv). */
+static void tcp_options(char *out, size_t cap)
+{
+    static const char *const name[] = {"ts", "sack", "ws", "ecn"};
+    int at = snprintf(out, cap, " tcpopt=%s", wl.opt < 0 ? "?" : wl.opt & 15 ? "" : "-");
+    for (unsigned i = 0; wl.opt > 0 && i < 4 && at > 0 && (size_t)at < cap; i++)
+        if (wl.opt >> i & 1)
+            at += snprintf(out + at, cap - (size_t)at, "%s%s", out[at - 1] == '=' ? "" : ",", name[i]);
+}
+
 static void link_end(void)
 {
+    if (st.on)
+        stall_end(wpp_now_ms(), "session", NULL);
     link_minute();
+    tcp_end_row();
+    *end_reason = 0;
     ring_n = ring_head = 0; /* the end sample's gap rows were written before (resource_sample): none later */
     radio_probe_stop();
     if (wl.diag)
@@ -1295,9 +1670,14 @@ void link_tick(int64_t *until)
     if (now >= wl.next) {
         link_second(now);
         wl.next = now + 1000;
-    }
+        if (st.on && st.next <= now)
+            st.next = now + STALL_POLL_MS; /* the second's lookup was this poll */
+    } else if (st.on && now >= st.next)
+        stall_poll(now);
     if (wl.next < *until)
         *until = wl.next;
+    if (st.on && st.next < *until)
+        *until = st.next; /* every STALL_POLL_MS only while a stall runs */
 }
 
 /* Each CPU line's delta since the previous sample, one row: name=user,nice,system,idle,iowait,irq,
@@ -1426,6 +1806,14 @@ void resource_sample(const char *transport, enum sample_point point)
     /* An end within 10 s of the previous sample (a minute just written, or a session of a few seconds:
        reconnects come in bursts) writes no counter detail again, only memory with its high-water marks. */
     int brief = point == SAMPLE_END && now.time - start->time < 10000;
+    /* a session shorter than a minute: its end sample is its only one of the minute rows (log_detail_key) */
+    static unsigned minutes[2];
+    unsigned *had = &minutes[start == &wired];
+    if (point == SAMPLE_ACTIVE)
+        *had = 0;
+    else if (point == SAMPLE_MINUTE)
+        (*had)++;
+    log_detail_key(point == SAMPLE_END && !*had);
     if (!brief) {
         network_sample(transport);
         irq_sample(transport, &now, point == SAMPLE_ACTIVE ? NULL : start);
@@ -1444,6 +1832,7 @@ void resource_sample(const char *transport, enum sample_point point)
         cpu_row(transport, &now, start);
         task_row(transport, &now, start);
     }
+    log_detail_key(0);
     *start = now;
 }
 

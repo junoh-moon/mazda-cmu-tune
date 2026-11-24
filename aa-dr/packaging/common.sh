@@ -837,14 +837,15 @@ waa_selftest_timeout() {
     waa_st_secs=$1; shift
     setsid "$@" &
     waa_st_pid=$!
-    (
-        sleep "$waa_st_secs"
-        kill -KILL -"$waa_st_pid" 2>/dev/null || :
-    ) >/dev/null 2>&1 &  # do not hold the $( ) stdout pipe: a fast pass must return at once (D4)
+    # The watcher in its own session too: after a pass its whole group is killed, the `sleep`
+    # with it. A `sleep` left behind kept every inherited descriptor for the whole limit, among
+    # them the stick screen's lock (fd 8 of car/touch.sh): its next start was ignored.
+    setsid sh -c 'sleep "$1"; kill -KILL -"$2" 2>/dev/null || :' sh "$waa_st_secs" "$waa_st_pid" \
+        >/dev/null 2>&1 &  # do not hold the $( ) stdout pipe: a fast pass must return at once (D4)
     waa_st_watch=$!
     wait "$waa_st_pid"
     waa_st_rc=$?
-    kill "$waa_st_watch" 2>/dev/null || :
+    kill -KILL -"$waa_st_watch" 2>/dev/null || :
     wait "$waa_st_watch" 2>/dev/null || :
     return "$waa_st_rc"
 }

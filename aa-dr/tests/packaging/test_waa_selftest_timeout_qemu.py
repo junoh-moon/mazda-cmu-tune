@@ -85,6 +85,30 @@ class SelftestTimeoutQemu(unittest.TestCase):
         self.assertLess(wall, 8, 'host wall time also waited for the watcher: ' + out)
         print(f'selftest timeout (stock ash): pass returned in {m[3]} s, limit 6 s', flush=True)
 
+    def test_pass_leaves_no_process_holding_an_inherited_lock(self):
+        """The stick's screen holds a lock on fd 8 (car/touch.sh) and INSTALL runs below it. After a
+        pass the killed watcher's `sleep` lived on for the whole limit with that descriptor, so a
+        second start of the stick's screen inside the limit was ignored as 'already running'."""
+        import fcntl
+        lock = self.work / 'screen.lock'
+        script = self.work / 'lock-case.sh'
+        script.write_text(
+            self.function +
+            f'\nexec 8> {lock}\nflock -n 8 || {{ echo busy-at-start; exit 1; }}\n'
+            "out=$(waa_selftest_timeout 12 sh -c 'echo pass; exit 0' 2>/dev/null) || rc=$?\n"
+            'echo "rc=${rc:-0} out=[$out]"\n')
+        r = subprocess.run(['/bin/sh', str(script)], env=dict(os.environ, PATH=str(self.work / 'bin') + ':' + os.environ['PATH']),
+                           capture_output=True, text=True, timeout=40)
+        self.assertEqual((r.returncode, r.stdout.strip()), (0, 'rc=0 out=[pass]'), r.stdout + r.stderr)
+        time.sleep(1)   # the killed watcher's group is gone well inside a second
+        with open(lock, 'w') as again:
+            try:
+                fcntl.flock(again, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                self.fail('a process of the finished self-test still holds the inherited lock '
+                          '(the next start of the stick screen would be ignored)')
+        print('selftest timeout (stock ash): nothing holds the inherited lock after a pass', flush=True)
+
     def test_hanging_child_is_killed_at_the_limit(self):
         pidfile = self.work / 'child.pid'
         out, wall = self.run_case(

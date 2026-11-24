@@ -102,12 +102,14 @@ until the next session begins.
   max-buffers=8` (GStreamer 0.10 and libgstapp from aap_service's global scope: no NEEDED of ours). Every unit,
   ADTS-framed as above, goes into the appsrc (`own_units`); each decoded buffer into the rescue player's stock push
   (`own_pcm` bytes, `rescued` pushes, taken `resc_ok`, refused `resc_wait`). The units are answered 0 at once.
-- The newest audio: while more than 47 units (1 s) wait undecoded (a cold decoder, a burst, refusals), the decoded
-  PCM is discarded at our appsink, not pushed (`own_skip`, in units): the decoder still decodes every unit in order
-  and catches up, and the rescue player gets the freshest second (also no 40/200 ms refusal sleep throttles the
-  decoder while it is behind). While the rescue player is not activated it is handed at most 50 buffers per Start
-  (the stock push keeps everything it accepts before the activation on a session's first Start: 192 kB/s), the rest
-  is discarded the same way; after a late activation at most about 1 s of old audio plays. Feed-side bound: a unit that would leave more than 141 units fed and not decoded is
+- The newest audio: the decoded PCM goes into the playout cushion (below), whose cap keeps the newest second (units
+  dropped there are in `own_skip`): the decoder still decodes every unit in order and catches up, and no refusal sleep
+  throttles it. Nothing is handed to the rescue player before its activation; after a late activation at most about
+  1 s of old audio plays. Only when the cushion falls back for a Start (`cu_fb`) does the PCM go straight to the rescue
+  player as before the cushion: decoded PCM discarded while more than 47 units wait undecoded and the decoder
+  delivers faster than twice real time, and at most 50 buffers handed per Start while the rescue player is not
+  activated (the stock push keeps everything it accepts before the activation on a session's first Start: 192 kB/s).
+  Feed-side bound: a unit that would leave more than 141 units fed and not decoded is
   dropped (`own_drop`, also the units a pipeline held when it went, and the units that arrive while no pipeline may
   be built; `own_q_max`). A catch-up burst is not a failure. Below the decoder the rescue player's stock queue keeps
   the newest 50 buffers, as for the PCM path.
@@ -156,6 +158,72 @@ until the next session begins.
   stock (`why=phone-pcm`) only after two wireless sessions in a row in which NO AAC unit came (`own_units=0`,
   `wrapped=adts=0`): `rescued` also counts the PCM the own decoder produced. Not authorised by the negotiated
   setup codec: the preload never sees the Setup.
+Playout cushion (`aacfix.c` "the playout cushion"; own path only, PCM into the AAC sink is pushed as before):
+- Why: the first drive (2026-11-24) had 758 media arrival gaps of 200 ms or more (longest 1748 ms); the phone sends
+  late and then its backlog, complete. A gap is heard for the part that exceeds the sound queued at that moment.
+  Before the cushion each decoded unit went straight into the stock PCM player (`appsrc ! queue ! ... ! alsasink`:
+  appsrc `block=false max-bytes=200000` and a 1 s queue keep everything, the alsasink ring is 200 ms), so what was
+  queued was whatever the start and the earlier silences had left there: the gate measured 242 ms after a start in
+  real time (a 300 ms gap: 58 ms of silence), and the backlog after a silence raises it by that silence, without a
+  bound. The cushion holds that reserve itself, from the start, bounded, and keeps the stock chain short.
+- Place: a FIFO of whole decoded units (1024 frames, 4096 bytes) between the own pipeline's appsink and the rescue
+  player, preallocated for 96 units (2.05 s, 384 KiB), and one feeder thread (`SCHED_OTHER`, every signal blocked,
+  started at the first AAC Start of an AAC offer) that makes every hand-off to the rescue player.
+- Clock: the `snd_pcm_writei` hook adds every frame the media device accepted (zero or not, short writes as
+  accepted, -EPIPE nothing; `xrun` as before) to an atomic count; nothing else happens on the device thread. The
+  stock sink writes silence periods of its own while its ring is empty (GStreamer 0.10 ring buffer; gate: zero
+  writes at the device through every gap), so the count runs at the device's rate whether there is sound or not.
+  The feeder keeps an estimate of what the stock chain still holds: + the frames it hands, - the frames the device
+  took, never below 0 (frames taken while it is 0 are silence). It hands a unit whenever the estimate is at most 5
+  units, so the stock chain holds 5..6 units (`CU_D0`, 128 ms) and the reserve waits in the FIFO. The stock sink
+  starts writing only once its 200 ms ring is full (gate: 6 units handed and no write for 1.5 s), so until the device
+  took its first frame of the Start up to 12 units (256 ms) are handed (`CU_PRIME`); the gate's device then starts
+  about 190 ms after the first hand-off.
+- Start: the units of a Start collect (before the activation the newest 47 are kept). Feeding begins when the rescue
+  player's activation byte is set and 24 units wait, or 300 ms after the activation was seen (`cu_pre`: the
+  activation to the first hand-off). The cap: above 47 units (1 s) the oldest whole units are dropped (`cu_drop`,
+  also in `own_skip`), and while the device plays, the next unit handed is crossfaded over 256 frames from the start
+  of the first unit dropped (the sound the last one led into). After a gap of G the phone's backlog raises the level
+  by G when the reserve ran out, so the reserve follows the gaps actually met, up to 1 s.
+- Empty: the FIFO empty and the stock chain's estimate at 0: the device plays silence; it is fed again when 12 units
+  wait or 150 ms after the first new one, so one long gap is one cut. Silence that ended with sound is counted
+  (`cu_sil` runs, `cu_sil_ms` from the device's frames); silence before a Stop is the end of the stream, not counted.
+- Drift: a phone faster than the device is trimmed at the cap. Slower: while 2 units or fewer wait and a unit came in
+  the last 50 ms, the last unit handed is handed again, faded in over 256 frames from what it led into, at most once a
+  second (`cu_rep`). This keeps the level off zero; it does not hold a larger reserve (a slow phone drains it to about
+  2 units, and the next gap raises it again).
+- Stop, pause, focus loss, call, session end: the Stop and deinit hooks (and a retired session) empty the FIFO first,
+  under the stop mutex, before the stock stops: only what the stock chain holds (128 ms) is left, and the stock stop
+  discards it. A Start empties it too, so nothing of an earlier Start is handed after a new one. The feeder holds its
+  own mutex across each hand-off and the emptying takes it, so no hand-off runs beside it.
+- Fallback (`cu_fb`): 1 when the device took no frame within 1 s of the first hand-off (no clock), 2 when the feeder
+  thread could not start: for the rest of that Start the FIFO is handed on in order and then every unit goes
+  straight to the rescue player as before the cushion. The cap is not applied before the device's first frame, so
+  that second is handed on whole (the FIFO's 96 units hold it): a Start without a clock plays everything, about 1 s
+  late after a silence of that second (gate W43). The strikes, the PCM fallback and the not-routed rule are
+  unchanged (`own_nz` counts the sound at its hand-off).
+- Keys (the latest Start, reset at its play; the finished one latched at its Stop as `ls_c*`): `cu_max cu_min` the
+  FIFO's level while fed (`0`/`-1` not fed; the minimum includes the end of the Start's stream, where it drains),
+  `cu_drop cu_rep cu_sil cu_sil_ms cu_pre cu_fb`; the session's media arrival
+  gaps `ag200 ag300 ag500 ag700 ag1000 ag2000` (200..299 ms, 300..499, 500..699, 700..999, 1000..1999, 2000 and
+  more; between pushes to the same media player, as `gap200`) and the media device's runs of all-zero writes
+  `zr200`..`zr2000` in the same classes (a run is classed when a write with sound ends it; one open at a Start is
+  dropped). The daemon prints them on `stream-cush` (the early sample and the session's end) and, for each finished
+  Start, on `stream_stop` (`cu=max/min/drop/rep/sil/sil_ms/pre/fb ag=... zr=...`, the histograms so far). No minute
+  row: the daemon's log budget has no room for one (`waa/tests/daemon/test_storage.py`
+  `test_car_session_fits_the_writer_budget`: the ordinary car minute is at 2331 of its 2352 bytes), so a drive cut by
+  the power keeps the histograms up to its last pause.
+- Cost: the feeder wakes once per unit (at most about 47 times a second) while units wait, and sleeps otherwise; per
+  wake three short mutex sections, two thread-clock reads and one 4 KiB copy out of the FIFO (one in, on the decode
+  thread); the stock push it makes is the one the decode thread made before. Its CPU is in `own_cpu_ms`.
+- Gate: `waa/tests/aacfix` W37..W43 (a pink-noise fixture, so the device capture is matched sample for sample with a
+  reference decode of the same units). Measured there: a full cushion covers gaps of 300 and 700 ms without a silent
+  frame (W37; so does today's push, which keeps the phone's backlog in the stock chain too); a 1.2 s gap with 957 ms
+  queued gives 285 ms of silence (W38); after a 4 s gap the delay settles at 1107..1118 ms (cap + D0 = 1131 ms, W39); on
+  a start in real time the 700 ms gap leaves 91..191 ms of silence with the cushion and 393..401 ms with today's push,
+  the 300 ms gap none with it and 0..88 ms without (W40, four runs); a Stop is silent within 350 ms (W41); +/-1.5 % phone clock: 1..3
+  drops, 11..12 repeats, no silence in 95 s (W42).
+
 Verdict (`verdict=aac-dead`, `verdict_why=` `own-error|own-noout|own-stall|own-build|not-routed`, `verdict_ms=`
 CLOCK_MONOTONIC, `win_units`/`win_out`: units offered and PCM bytes of the failing pipeline, or units of sound and
 device frames; also `aac-he` (`he-aac`) and `aac-unknown-player` (`unknown-player`)): for the process. The adapter
@@ -244,6 +312,8 @@ Scope of every key (as `aacfix.c` keeps them; a session's values stay until the 
 | process, newest media player | its construction | `gap_max gap_at` |
 | session | its first media player's construction | `path own_first_ms first_write_ms resc_ok resc_wait own_drop own_skip own_q_max own_rebuild own_fail own_cpu_ms xrun stop_ms_max win_units win_out own_aff own_sched stops act_max own_rx ls_n` and the finished Start `ls_dur ls_act ls_stop ls_units ls_nz0 ls_nz ls_dev ls_wait` (replaced at each Stop that finishes a Start; `ls_dev` taken when the stock stops returned, the rest once the own pipeline is gone) |
 | latest AAC Start | its play | `own_nz own_nz0 act_ms`; `dev_nz` also at each play of the stock PCM media player |
+| latest AAC Start (the cushion) | its play | `cu_max cu_min cu_drop cu_rep cu_sil cu_sil_ms cu_pre cu_fb`; the finished one `ls_c*` (at its Stop) |
+| session (the cushion) | its first media player's construction | `ag200`..`ag2000`, `zr200`..`zr2000`; `own_skip` includes the units dropped at the cap |
 
 `own_first_ms` is the session's first pipeline only; `win_units win_out` belong to the session in which the verdict
 fell (later sessions of the process show 0 with the process's `verdict`); `sess` is the preload's count of sessions.
@@ -269,8 +339,10 @@ reactivated defaulted unknown_media_pushes unplayed own_units own_pcm own_err ow
 start_ms playing_ms gap_max gap_at unit_ms wait_run armed offer first asc advert path verdict playing resc_ok resc_wait
 own_drop own_skip own_cpu_ms first_write_ms switch_why verdict_why win_units win_out advert_req own_rebuild own_fail stop_ms_max dev_nz
 own_nz own_nz0 own_q_max xrun resolved aac_players configs offer_why own_wait own_aff own_sched pi stops act_ms act_max
-own_rx ls_n ls_dur ls_act ls_stop ls_units ls_nz0 ls_nz ls_dev ls_wait`; at its widest (counts saturated at 7 digits,
-64-bit values at 10) at most 1519 bytes, every value at most 22 characters, read whole by the daemon (2048; gate case
+own_rx ls_n ls_dur ls_act ls_stop ls_units ls_nz0 ls_nz ls_dev ls_wait cu_max cu_min cu_drop cu_rep cu_sil cu_sil_ms
+cu_pre cu_fb ls_cmax ls_cmin ls_cdrop ls_crep ls_csil ls_csil_ms ls_cpre ls_cfb ag200 ag300 ag500 ag700 ag1000 ag2000 zr200
+zr300 zr500 zr700 zr1000 zr2000`; at its widest (counts saturated at 7 digits,
+64-bit values at 10) at most 1969 bytes, every value at most 22 characters, read whole by the daemon (2048; gate case
 SW); `advert`: `aac` (AAC only), `pcm` (PCM only after a
 verdict) or `stock` (unpatched); `offer_why`: why the live file was opened (`-` none);
 `pcm_starts`: plays of the PCM media player; `offer`/`first`: `-` until the derived file was opened;

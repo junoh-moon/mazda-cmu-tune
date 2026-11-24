@@ -5,7 +5,10 @@
  * each open of the device, so it keeps only the last player's audio (a pause, a switch). With WAA_ZERO_MEDIA set the
  * media device gets zeros instead of the audio (a route that loses the sound below the adapter's hook: the adapter's
  * snd_pcm_writei sees the zeros). With WAA_APPSRC_LOG set, every gst_app_src_push_buffer (the stock players' and the
- * adapter's own) appends "<parent pipeline> <bytes>" to that file. */
+ * adapter's own) appends "<parent pipeline> <bytes>" to that file. With WAA_WRITES_LOG set, every write to the media
+ * device appends "<CLOCK_MONOTONIC us after it> <frames it accepted> <1 when any of them is non-zero, else 0>" (the
+ * device's timeline: the capture holds the samples, this file when they were written). With WAA_NO_CLOCK set, the
+ * writes go straight to libasound, past the adapter's snd_pcm_writei hook (a device the adapter cannot see). */
 #define _GNU_SOURCE
 #include <dlfcn.h>
 #include <stdio.h>
@@ -44,6 +47,11 @@ long snd_pcm_writei(void *pcm, const void *buf, unsigned long frames)
     static nfn name;
     static bfn bytes;
     static int fd = -2;
+    static int wlog = -2;
+    if (!next && getenv("WAA_NO_CLOCK")) { /* libasound's own: the adapter's hook never sees a write */
+        void *h = dlopen("libasound.so.2", RTLD_NOW | RTLD_NOLOAD);
+        if (h) next = (wfn)dlsym(h, "snd_pcm_writei");
+    }
     if (!next) next = (wfn)dlsym(RTLD_NEXT, "snd_pcm_writei");
     if (!next) { void *h = dlopen("libasound.so.2", RTLD_NOW | RTLD_NOLOAD); if (h) next = (wfn)dlsym(h, "snd_pcm_writei"); }
     if (!next) return -1;
@@ -89,6 +97,23 @@ long snd_pcm_writei(void *pcm, const void *buf, unsigned long frames)
         const char *nm = name(pcm);
         long b = bytes(pcm, r);
         if (nm && !strcmp(nm, "androidautoMainAudio") && b > 0 && write(fd, buf, (size_t)b) < 0) { /* best effort */ }
+    }
+    if (wlog == -2) {
+        const char *c = getenv("WAA_WRITES_LOG");
+        wlog = c && *c ? open(c, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0600) : -1;
+    }
+    if (wlog >= 0 && r > 0 && name && bytes && buf) {
+        const char *nm = name(pcm);
+        long b = bytes(pcm, r), i = 0;
+        const char *d = buf;
+        while (i < b && !d[i]) i++;
+        if (nm && !strcmp(nm, "androidautoMainAudio")) {
+            clock_gettime(CLOCK_MONOTONIC, &now);
+            char line[64];
+            int n = snprintf(line, sizeof line, "%lld %ld %d\n",
+                             (long long)now.tv_sec * 1000000LL + now.tv_nsec / 1000, r, i < b);
+            if (write(wlog, line, (size_t)n) < 0) { /* best effort */ }
+        }
     }
     return r;
 }

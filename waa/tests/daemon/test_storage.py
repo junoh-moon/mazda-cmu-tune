@@ -1862,7 +1862,7 @@ class Storage(unittest.TestCase):
 
     def test_car_session_fits_the_writer_budget(self):
         """The car's v1.6.3 session wrote 3.0-4.7 KB a wall minute before this build's rows; the writer
-        allows 3,360 B a minute (and a 6 KiB burst). A 30-minute car session with every row of this build
+        allows 3,360 B a minute (and a 32 KiB burst). A 30-minute car session with every row of this build
         and three long video gaps every minute must lose no row; its ordinary minute (no gap, no
         Bluetooth change) stays within 70 % of the budget, so the gap rows and a session end still fit."""
         log, rows = self.car_session(30)

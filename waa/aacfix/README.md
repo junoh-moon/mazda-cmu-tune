@@ -211,7 +211,7 @@ Playout cushion (`aacfix.c` "the playout cushion"; own path only, PCM into the A
   dropped). The daemon prints them on `stream-cush` (the early sample and the session's end) and, for each finished
   Start, on `stream_stop` (`cu=max/min/drop/rep/sil/sil_ms/pre/fb ag=... zr=...`, the histograms so far). No minute
   row: the daemon's log budget has no room for one (`waa/tests/daemon/test_storage.py`
-  `test_car_session_fits_the_writer_budget`: the ordinary car minute is at 2331 of its 2352 bytes), so a drive cut by
+  `test_car_session_fits_the_writer_budget`: the ordinary car minute is at 2349 of its 2352 bytes), so a drive cut by
   the power keeps the histograms up to its last pause.
 - Cost: the feeder wakes once per unit (at most about 47 times a second) while units wait, and sleeps otherwise; per
   wake three short mutex sections, two thread-clock reads and one 4 KiB copy out of the FIFO (one in, on the decode

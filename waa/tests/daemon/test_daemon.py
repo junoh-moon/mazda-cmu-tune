@@ -1017,17 +1017,19 @@ class Trial(unittest.TestCase):
         self.logged("activation_fallback sent=1 connected_ms=14805 ")
         self.shim.activated = 1
         self.shim.save()
-        self.logged("projection_activated connected_ms=14805 vwin=-")
+        self.logged("projection_activated connected_ms=14805 vwin=- ping=-\n")
         self.advance(.195)
         self.assertEqual(self.log().count("activation_fallback sent="), 1)
 
     def test_activation_row_names_the_video_window_value(self):
         """C13 (adv17 fable F13): the preload's vwin state is "window=<n>"; the activation row prints the
-        value (vwin=8), not a doubled key (vwin=window=8)."""
+        value (vwin=8), not a doubled key (vwin=window=8). The ping timeout (waa/aacfix/ping.c) the same way:
+        "timeout=10000" prints as ping=10000."""
         aac = Path(tempfile.mkdtemp(prefix="waa-vwin-"))
         self.addCleanup(shutil.rmtree, aac, True)
         aac.chmod(0o700)
         (aac / "vwin").write_text("window=8 pid=4242\n")
+        (aac / "ping").write_text("timeout=10000 pid=4242\n")
         self.env["WAA_AAC_DIR"] = str(aac)
         self.negative_handsfree_queries([2] + [1.067] * 12)
         self.advance(.001)
@@ -1037,7 +1039,24 @@ class Trial(unittest.TestCase):
         self.assertEqual(self.bca.stdout.readline().strip(), "pairing 1")
         self.shim.activated = 1
         self.shim.save()
-        self.logged("projection_activated connected_ms=14805 vwin=8\n")
+        self.logged("projection_activated connected_ms=14805 vwin=8 ping=10000\n")
+
+    def test_activation_row_names_a_ping_mismatch(self):
+        """ping.c's states other than timeout=<ms> (mismatch, error) print as their first word."""
+        aac = Path(tempfile.mkdtemp(prefix="waa-ping-"))
+        self.addCleanup(shutil.rmtree, aac, True)
+        aac.chmod(0o700)
+        (aac / "ping").write_text("mismatch at=0x3c6b4 pid=4242\n")
+        self.env["WAA_AAC_DIR"] = str(aac)
+        self.negative_handsfree_queries([2] + [1.067] * 12)
+        self.advance(.001)
+        self.bca_cmd("state 1 3 7 100 -")
+        self.bca_cmd("signal 1 3 7 100 -")
+        self.assertTrue(select.select([self.bca.stdout], [], [], 2)[0], "missed pre-cutoff result")
+        self.assertEqual(self.bca.stdout.readline().strip(), "pairing 1")
+        self.shim.activated = 1
+        self.shim.save()
+        self.logged("projection_activated connected_ms=14805 vwin=- ping=mismatch\n")
 
     def test_handsfree_signal_at_cutoff_only_once(self):
         self.negative_handsfree_queries([2, 12.800])

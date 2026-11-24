@@ -799,7 +799,16 @@ static void observe_activation(const struct receiver *s)
                 size_t k = strcspn(v, " \n");
                 if (k && k < sizeof vwin) { memcpy(vwin, v, k); vwin[k] = 0; }
             }
-            note("projection_activated connected_ms=%lld vwin=%s", (long long)(now - d.connected_at), vwin);
+            /* the ping timeout (waa/aacfix/ping.c) the same way: "timeout=<ms>" prints as ping=<ms> */
+            char ping[24] = "-";
+            snprintf(vpath, sizeof vpath, "%s/ping", setting("WAA_AAC_DIR", "/tmp/waa-aac"));
+            if (read_text(vpath, vbuf, sizeof vbuf) > 0) {
+                const char *v = strncmp(vbuf, "timeout=", 8) ? vbuf : vbuf + 8;
+                size_t k = strcspn(v, " \n");
+                if (k && k < sizeof ping) { memcpy(ping, v, k); ping[k] = 0; }
+            }
+            note("projection_activated connected_ms=%lld vwin=%s ping=%s", (long long)(now - d.connected_at), vwin,
+                 ping);
         }
         d.active = 1;
         tune_session_start(); /* tune.c: thin-stream TCP for this session */

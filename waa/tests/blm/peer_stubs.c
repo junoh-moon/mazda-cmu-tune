@@ -375,9 +375,13 @@ EXPORT int msgsnd(int id, const void *msg, size_t size, int flags)
 
 /* ---- log tap ---------------------------------------------------------------------------- */
 /* "on-log <pattern> <command>": run <command> once, synchronously on the logging thread, when the
- * BLM logs a line containing <pattern> (drives a hook-side event into a chosen window). */
+ * BLM logs a line containing <pattern> (drives a hook-side event into a chosen window). Up to four are
+ * armed at once, each for its own pattern (a new one for the same pattern replaces it); a line fires
+ * every armed entry it matches, in the order they were armed. */
 static void command(char *l);
-static char onlog_pat[64], onlog_cmd[64];
+enum { ONLOG_SLOTS = 4 };
+static char onlog_pat[ONLOG_SLOTS][64], onlog_cmd[ONLOG_SLOTS][64];
+static unsigned onlog_seq[ONLOG_SLOTS], onlog_next;
 static pthread_mutex_t onlog_mx = PTHREAD_MUTEX_INITIALIZER;
 EXPORT int COMMON_Log_Acceptable(int level) { return level <= 6; }
 /* Two call shapes occur in the BLM: (lvl, mask, module, file, func, line, fmt, ...) and
@@ -396,16 +400,21 @@ EXPORT int COMMON_Log_Write(int level, int mask, const void *module, const char 
     va_end(ap);
     b[strcspn(b, "\n")] = 0;
     printf("LOG %d %s: %s  @%ld\n", level, func ? func : "", b, now_ms());
-    char run[64] = "";
+    char run[ONLOG_SLOTS][64];
+    int n = 0;
     pthread_mutex_lock(&onlog_mx);
-    if (onlog_pat[0] && strstr(b, onlog_pat)) {
-        snprintf(run, sizeof run, "%s", onlog_cmd);
-        onlog_pat[0] = 0;
+    for (;;) { /* the matching entries, oldest first */
+        int at = -1;
+        for (int i = 0; i < ONLOG_SLOTS; i++)
+            if (onlog_pat[i][0] && strstr(b, onlog_pat[i]) && (at < 0 || onlog_seq[i] < onlog_seq[at])) at = i;
+        if (at < 0) break;
+        snprintf(run[n++], sizeof run[0], "%s", onlog_cmd[at]);
+        onlog_pat[at][0] = 0;
     }
     pthread_mutex_unlock(&onlog_mx);
-    if (run[0]) {
-        printf("PEER on-log fired in %s: %s\n", func ? func : "", run);
-        command(run);
+    for (int i = 0; i < n; i++) {
+        printf("PEER on-log fired in %s: %s\n", func ? func : "", run[i]);
+        command(run[i]);
     }
     return 0;
 }
@@ -578,8 +587,9 @@ static void command(char *l)
     }
     else if (!strcmp(l, "stop")) { printf("PEER stop requested  @%ld\n", now_ms()); running = 0; r = 0; }
     else if (sscanf(l, "sleep %u", &type) == 1) { /* use from on-log */
-        printf("PEER sleep %u ms begin\n", type);
+        printf("PEER sleep %u ms begin  @%ld\n", type, now_ms());
         for (unsigned k = 0; k < type / 100; k++) usleep(100000);
+        printf("PEER sleep %u ms end  @%ld\n", type, now_ms());
         r = 0;
     }
 #ifdef WAA_BLOCKTRACE
@@ -605,10 +615,19 @@ static void command(char *l)
         char pat[64], c[64];
         if (sscanf(l + 7, "%63s %63[^\n]", pat, c) == 2) {
             pthread_mutex_lock(&onlog_mx);
-            snprintf(onlog_cmd, sizeof onlog_cmd, "%s", c);
-            snprintf(onlog_pat, sizeof onlog_pat, "%s", pat);
+            int at = -1;
+            for (int i = 0; i < ONLOG_SLOTS && at < 0; i++)
+                if (!strcmp(onlog_pat[i], pat)) at = i; /* the same pattern: replaced */
+            for (int i = 0; i < ONLOG_SLOTS && at < 0; i++)
+                if (!onlog_pat[i][0]) at = i;
+            if (at >= 0) {
+                snprintf(onlog_cmd[at], sizeof onlog_cmd[at], "%s", c);
+                snprintf(onlog_pat[at], sizeof onlog_pat[at], "%s", pat);
+                onlog_seq[at] = ++onlog_next;
+                r = 0;
+            } else
+                r = -3; /* all slots armed */
             pthread_mutex_unlock(&onlog_mx);
-            r = 0;
         }
     }
     else if (!strcmp(l, "ping-mark")) {
@@ -672,8 +691,9 @@ __attribute__((constructor)) static void peer_init(void)
 #ifdef WAA_BLOCKTRACE
     const char *ol = getenv("WAA_PEER_ONLOG"); /* experiments: "<pattern>|<command>" armed from the start */
     if (ol && strchr(ol, '|')) {
-        snprintf(onlog_pat, sizeof onlog_pat, "%.*s", (int)(strchr(ol, '|') - ol), ol);
-        snprintf(onlog_cmd, sizeof onlog_cmd, "%s", strchr(ol, '|') + 1);
+        snprintf(onlog_pat[0], sizeof onlog_pat[0], "%.*s", (int)(strchr(ol, '|') - ol), ol);
+        snprintf(onlog_cmd[0], sizeof onlog_cmd[0], "%s", strchr(ol, '|') + 1);
+        onlog_seq[0] = ++onlog_next;
     }
 #endif
     const char *seed = getenv("WAA_SETTINGS_SEED");

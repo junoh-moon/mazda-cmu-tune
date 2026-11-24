@@ -198,33 +198,75 @@ def level4_inside(r, ok, peer, port):
     ping_ack(r)
     ok("L4", "e: AA phone attached and removed while held -> neither event reaches the BLM")
 
-    # h (R2): a USB AA attach lands between the shim's accept decision (0x303) and its fake attach:
-    # the peer fires it synchronously from inside the BLM's own status callback for 0x303
+    # h (R2): a USB AA attach and the TCP accept (0x303) race; both orders happen on the car and the USB
+    # attach wins either way (CONTROL.md "A USB AA attach always wins"). The shim queues its fake attach
+    # under its lock before the stock status callback runs, and its dispatcher can deliver it at once, so
+    # the gate fixes each order itself instead of leaving it to the scheduler.
+    # h1: the attach lands between the accept decision and the fake attach's delivery. The delivery slot is
+    # held by an MTP attach whose BLM callback sleeps 3 s; the USB attach is fired from inside the BLM's own
+    # 0x303 status callback, inside that hold. Nothing of the attempt may reach the BLM.
     _ready(r)
     st = r.ctl(f"arm 02:00:00:00:00:0a 127.0.0.1 {port} Fixture phone")
     if st["last_cmd"] != "arm-ok":
-        raise Fail(f"L4h: arm refused {st}")
+        raise Fail(f"L4h1: arm refused {st}")
     mark = len(r.text("blm"))
-    r.peer("on-log eCurStatus=UNKNOWN, usb-aa-attach")
-    # the peer's FIFO reader arms it asynchronously: wait for its acknowledgement before the phone connects
-    r.wait("blm", r"^PEER ctl 'on-log eCurStatus=UNKNOWN, usb-aa-attach' -> 0", 5, mark)
+    for cmd in ("on-log eCurStatus=UNKNOWN, usb-aa-attach", "on-log DevMgrEnabledCapCb sleep 3000"):
+        r.peer(cmd)
+        # the peer's FIFO reader arms it asynchronously: wait for its acknowledgement
+        r.wait("blm", rf"^PEER ctl '{re.escape(cmd)}' -> 0", 5, mark)
+    r.peer("usb-mtp-attach")  # delivered at once (nothing held while armed); its BLM callback holds the slot
+    r.wait("blm", r"^PEER sleep 3000 ms begin", 10, mark)
     peer = connect(port, 5)  # the TCP accept (0x303) is enough; the receiver never answers this phone
     r.wait("blm", r"PEER on-log fired in SessionStatusCb: usb-aa-attach", 15, mark)
+    r.wait("blm", r"^PEER sleep 3000 ms end", 10, mark)
+    t = _after(r, mark)
+    if t.find("PEER on-log fired in SessionStatusCb: usb-aa-attach") > t.find("PEER sleep 3000 ms end"):
+        raise Fail("L4h1: the accept came after the MTP delivery released the slot (order not established)\n"
+                   + t[-3000:])
     _idle(r, "usb-aa-attach")
     r.wait("blm", r"StartSession: AAP session start : .*Serial=USBAOA0001", 20, mark)
     r.wait("blm", r"IPC devinfo transport=1 serial=USBAOA0001", 10, mark)
     time.sleep(1.5)
     t = _after(r, mark)
     if re.search(r"Serial=WAA-|^IPC devinfo transport=2|DeviceType=0x0b01f.*57414101", t, re.M):
-        raise Fail("L4h: the fake device reached the BLM after the USB attach won\n" + t[-3000:])
+        raise Fail("L4h1: the fake device reached the BLM after the USB attach won\n" + t[-3000:])
     if r.state()["teardown"] != "0":
-        raise Fail(f"L4h: a teardown is owed for an attempt that never reached the BLM: {r.state()}")
+        raise Fail(f"L4h1: a teardown is owed for an attempt that never reached the BLM: {r.state()}")
+    peer.close()
+    r.peer("usb-aa-detach")
+    r.peer("usb-mtp-detach")
+    _ready(r)
+    ping_ack(r)
+    ok("L4", "h1: USB AA attach inside the BLM's 0x303 status callback while the fake attach waits for the "
+       "delivery slot (held 3 s by an MTP attach's BLM callback) -> no fake device reaches the BLM, no teardown "
+       "owed, USB start (IPC transport 1)")
+
+    # h2: the other order: the fake attach is delivered first and the USB attach arrives from inside the BLM's
+    # callback for it. The attempt reached the BLM: it ends as a cable pull, the old session's ClearDeviceInfo
+    # precedes the USB store, and the USB start follows (as d, but before the receiver's CONNECTED).
+    _ready(r)
+    st = r.ctl(f"arm 02:00:00:00:00:0a 127.0.0.1 {port} Fixture phone")
+    if st["last_cmd"] != "arm-ok":
+        raise Fail(f"L4h2: arm refused {st}")
+    mark = len(r.text("blm"))
+    r.peer("on-log DevMgrEnabledCapCb usb-aa-attach")
+    r.wait("blm", r"^PEER ctl 'on-log DevMgrEnabledCapCb usb-aa-attach' -> 0", 5, mark)
+    peer = connect(port, 5)
+    version_request(peer)
+    r.wait("blm", r"PEER on-log fired in DevMgrEnabledCapCb: usb-aa-attach", 15, mark)
+    _idle(r, "usb-aa-attach")
+    r.wait("blm", r"StartSession: AAP session start : .*Serial=USBAOA0001", 25, mark)
+    r.wait("blm", r"IPC devinfo transport=1 serial=USBAOA0001", 10, mark)
+    _order(r, r"Store the connected DeviceInfo: .*Serial=WAA-", r"Store the connected DeviceInfo: .*Serial=USBAOA0001",
+           mark, "h2")
+    _order(r, r"Clear the connected DeviceInfo", r"Store the connected DeviceInfo: .*Serial=USBAOA0001", mark, "h2")
     peer.close()
     r.peer("usb-aa-detach")
     _ready(r)
     ping_ack(r)
-    ok("L4", "h: USB AA attach inside the BLM's 0x303 status callback (between the accept decision and the "
-       "fake attach) -> no fake device reaches the BLM, no teardown owed, USB start (IPC transport 1)")
+    ok("L4", "h2: fake attach delivered first, USB AA attach from inside the BLM's callback for it -> wireless "
+       "ended (usb-aa-attach), the old session's ClearDeviceInfo precedes the USB store, USB start (IPC "
+       "transport 1)")
 
     # i (T2): the fake attach is delivered by the dispatcher; a 3 s delay between the receiver's TCP
     # accept and the start (the BLM's own callback for the fake attach sleeps) must still start
@@ -298,8 +340,8 @@ def level4_inside(r, ok, peer, port):
     if bad:
         raise Fail(f"L4: a wireless stop failed in the BLM: {bad}")
     st = r.state()
-    if int(st["ended"]) - ended0 != 10 or st["overflow"] != "0" or st["retired"] != "0":
-        raise Fail(f"L4: expected 8 ended wireless attempts, no hold overflow, not retired, state {st}")
+    if int(st["ended"]) - ended0 != 11 or st["overflow"] != "0" or st["retired"] != "0":
+        raise Fail(f"L4: expected 11 ended wireless attempts, no hold overflow, not retired, state {st}")
     recs = settings_records(all_)
     if not recs or len(recs) != 10:
         raise Fail(f"L4: SerialID_AA no longer has ten records: {recs}")
@@ -314,5 +356,5 @@ def level4_inside(r, ok, peer, port):
     lat = dispatch_latency(all_)
     ok("L4", f"T1: {accepts} TCP accepts on one receiver listener created by the single update-info IPC of this "
        f"chain; T2: 0x303 -> fake attach in the BLM {lat}")
-    ok("L4", "no CDRP call or devmgr lookup with the pseudo identity, every wireless stop accepted, 10 wireless "
+    ok("L4", "no CDRP call or devmgr lookup with the pseudo identity, every wireless stop accepted, 11 wireless "
        "attempts ended, SerialID_AA still ten records")

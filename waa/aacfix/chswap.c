@@ -1,5 +1,5 @@
 /* chswap: the media advert of the stock aap_service (NA 74.00.324A only), part of libwaa-aacfix.so: AAC only, or PCM
- * only after a verdict (README.md "AAC-only advert", waa_advert below), and the patch helpers vwin.c shares.
+ * only after a verdict (README.md "AAC-only advert", waa_advert below), and the patch helpers vwin.c and ping.c share.
  *
  * Channel words (CCAudioSink::cc_audiosink_init 0x45b14 registers a media sink on a channel fixed by its codec):
  *   0x46238  e3a0600f  mov r6,#15   AAC_LC_48KHZ_2 (6)  -> channel 15
@@ -37,7 +37,7 @@ static const struct { uint32_t at, w[4]; } FP[2] = {
 void waa_state_line(const char *name, const char *text); /* state.c */
 static void chswap_publish(const char *line) { waa_state_line("chswap", line); }
 
-/* ---- shared with vwin.c (hidden: -fvisibility=hidden): the pinned build and the patch of its code ---------- */
+/* ---- shared with vwin.c and ping.c (hidden: -fvisibility=hidden): the pinned build and the patch of its code ---------- */
 /* 1 when this process is /usr/bin/aap_service (/proc/self/exe) */
 int waa_aap_exe(void)
 {

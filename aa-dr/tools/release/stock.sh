@@ -4,7 +4,7 @@
 # proofs of the in-memory changes to the stock aap_service (waa/tests:
 # aacfix = adapter, slot repair, video measurement; receiver = stock
 # aap_service with the fake phone, AAC first, either sink, oem-aa-mod
-# alongside; vwin = the video window). Each gate writes
+# alongside; vwin = the video window; ping = the ping timeout). Each gate writes
 # WORK/evidence/stock-NAME.txt; WORK/evidence/stock-summary.txt lists every
 # gate with its exit code. A skip (exit 77) fails the stage unless the gate
 # is named in REL_ALLOW_SKIP (space separated), e.g. when the private vehicle
@@ -87,6 +87,8 @@ waa_gate waa-receiver env WAA_STOCK="$MX5DR_STOCK_ROOT" WAA_PROOT="$pr" CROSS_CO
     WAA_OEM_XML="$oem/resources/aap_system_attributes_UCP.xml" bash "$waa"/receiver/run.sh
 waa_gate waa-vwin env MX5DR_STOCK_ROOT="$MX5DR_STOCK_ROOT" MX5DR_PROOT="$pr" CROSS_COMPILE="$cross" \
     sh "$waa"/vwin/run.sh
+waa_gate waa-ping env MX5DR_STOCK_ROOT="$MX5DR_STOCK_ROOT" MX5DR_PROOT="$pr" CROSS_COMPILE="$cross" \
+    sh "$waa"/ping/run.sh
 cat "$summary"
 evidence stock-summary.txt
 exit $rc

@@ -52,7 +52,7 @@ Cases (the decoded audio goes to the ALSA stand-in, a raw file; a tone near 1 kH
   S  host_slots.c: the adapter built for the host in front of standin.c, a player object at a fixed address
      (a replacement player at the same address, which the qemu allocator does not reproduce), the offer
      guard unarmed, and a thread cancelled inside the state write (no lock left behind: Fable F5)
-  PH host_patch.c: waa_patch (chswap.c), the patch sequence chswap.c and vwin.c share, on a page of the test's own:
+  PH host_patch.c: waa_patch (chswap.c), the patch sequence chswap.c, vwin.c and ping.c share, on a page of the test's own:
      RWX refused -> nothing changed; R+X refused -> the stock words back; patched -> R+X again; words in two
      pages -> nothing done (the failure paths the qemu gates cannot reach)
   VH host_video.c: vidmon.c (with state.c, the state writer) built for the host (AddressSanitizer) in front of vstandin.c, the arrival hook and the
@@ -472,7 +472,7 @@ def host_pace(work, report):
 
 
 def host_patch(work, report):
-    """host_patch.c: the patch sequence chswap.c and vwin.c share, with mprotect failing on request."""
+    """host_patch.c: the patch sequence chswap.c, vwin.c and ping.c share, with mprotect failing on request."""
     host = work / "hostp"
     host.mkdir(parents=True, exist_ok=True)
     subprocess.run(["cc", "-std=gnu99", "-O1", "-Wall", "-Wextra", "-Werror", "-fsanitize=address", "-o",
@@ -769,7 +769,7 @@ def main():
              f"value {value} characters ({value_key}; the daemon rejects 24 or more); the line ends with {tail}")
         installer_selftest(args, work, report, need)
         ok, text = host_patch(work, report)
-        need(ok, "PH the patch sequence of chswap.c and vwin.c on the host (mprotect failing on request):\n"
+        need(ok, "PH the patch sequence of chswap.c, vwin.c and ping.c on the host (mprotect failing on request):\n"
              + text.strip())
         ok, text = host_pace(work, report)
         need(ok, "AP the test device paces a reused handle address at its new rate (host):\n" + text.strip())

@@ -1,4 +1,4 @@
-/* Test only (host): the patch sequence chswap.c and vwin.c share (waa_patch in waa/aacfix/chswap.c, compiled into
+/* Test only (host): the patch sequence chswap.c, vwin.c and ping.c share (waa_patch in waa/aacfix/chswap.c, compiled into
  * this program) on a page of this program's own, with mprotect made to fail on request: the failure paths the qemu
  * gates cannot reach (the stock aap_service's mprotect never fails there). Run by gate.py (case VH):
  *   host_patch
@@ -80,6 +80,22 @@ int main(void)
         REPORT(r == want && page[9] == w[0] && page[12] == w[1],
                "codec list AAC-only, mprotect call %d refused: rc %d (want %d), words %08x %08x", fail, r, want,
                page[9], page[12]);
+    }
+    /* the ping timeout (ping.c: the load of the 3000 ms literal at 0x3c6b4 becomes movw r2,#10000) */
+    const uint32_t pstock = 0xe59f212cu, pnow = 0xe3022710u;
+    const unsigned rd = (pnow >> 12) & 15, imm = ((pnow >> 4) & 0xf000) | (pnow & 0xfff);
+    REPORT((pnow & 0x0ff00000u) == 0x03000000u && pnow >> 28 == 14 && rd == 2 && imm == 10000 && imm / 700 + 1 == 15,
+           "ping word %08x is movw r%u,#%u (always): %u unanswered requests end a session", pnow, rd, imm, imm / 700 + 1);
+    const uintptr_t pat = (uintptr_t)&page[7];
+    for (int fail = 0; fail <= 2; fail++) {
+        syscall(SYS_mprotect, page, (size_t)pg, PROT_READ | PROT_WRITE);
+        page[7] = pstock;
+        syscall(SYS_mprotect, page, (size_t)pg, PROT_READ | PROT_EXEC);
+        calls = 0, fail_at = fail;
+        int want = fail == 1 ? WAA_PATCH_MPROTECT : fail == 2 ? WAA_PATCH_RESTORE : WAA_PATCHED;
+        int r = waa_patch(&pat, &pnow, &pstock, 1);
+        REPORT(r == want && page[7] == (fail ? pstock : pnow),
+               "ping timeout, mprotect call %d refused: rc %d (want %d), word %08x", fail, r, want, page[7]);
     }
     const uintptr_t split[2] = {(uintptr_t)&page[2], (uintptr_t)((char *)page + pg)};
     calls = 0, fail_at = 0;

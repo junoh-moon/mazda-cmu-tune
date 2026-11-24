@@ -169,7 +169,7 @@ int main(int argc, char **argv)
     if (!wifi.port || wifi.port > 65535)
         return 1;
     int two = !strcmp(mode, "derived2"); /* media.py: two sessions in one receiver (the phone drops, jciAAPA restarts) */
-    alarm(two ? 300 : 30);
+    alarm(two || !strcmp(mode, "ping") ? 300 : 30); /* ping: waa/tests/ping, one session of about 30 s */
     g_grant = !strncmp(mode, "derived", 7);
     int rc = aap_create_session(xml, &wifi, &callbacks, &session);
     printf("create %#x\n", rc);

@@ -3,7 +3,7 @@
 `libwaa-aacfix.so` is preloaded into the stock `aap_service` only by the wireless candidate configuration
 (`aa-dr/packaging/common.sh stage_waa_candidate`: first in aap_service's `LD_PRELOAD`, in front of
 oem-aa-mod's `libpatch-aap_service.so` on the owner's car). A start with wireless off never loads it.
-Its four state files (`/tmp/waa-aac/state`, `video`, `chswap`, `vwin`) have one writer, `state.c`
+Its five state files (`/tmp/waa-aac/state`, `video`, `chswap`, `vwin`, `ping`) have one writer, `state.c`
 (`waa_state_write`: a private 0700 directory of this uid, `<name>.tmp` opened `O_NOFOLLOW` 0600 and truncated, renamed
 over `<name>`, removed on failure; cancellation off for the write).
 
@@ -459,3 +459,35 @@ phone exceeding an announced 12) shows only on the car: the vidmon gap rows of a
 Fallback: `waa/daemon/vwin.c` (`waa/daemon/README.md` "Video window") writes `stock` for the next start when a
 patched CONNECTED session got no video frame. Gate: `waa/tests/vwin/run.sh` (stock aap_service under qemu-user,
 fixture phone; cases in `gate.py`).
+
+## Ping timeout (`ping.c`)
+
+What it changes: how long the stock receiver waits for the phone's PingResponses before it ends the session (status
+detail 0x10f, the daemon's `detail=0x10f`). Stock: 3000 ms; patched: 10000 ms. The receiver's ping thread
+(CoreController::run 0x361bc) sends a PingRequest every 700 ms and ends the session when timeout/700+1 requests are
+unanswered (stock 5, about 3.5 s; patched 15, about 10.5 s); an answer resets that count, and
+CoreController::ping_resp_from_md (0x36998) ends the session when an answer is older than the timeout. Why: the first
+drive with wireless AA (2026-11-24) lost two sessions to this check while the phone was alive (its answers arrived
+right after the stop): over Wi-Fi the check crosses a radio leg that stalled for about 4 s. A phone that really left
+is noticed about 7 s later than stock.
+
+Where: the timeout (64 bits at the CoreController +0x1f8) is stored once per session in
+ControllerCallbacks::serviceDiscoveryRequestCallback (0x3c664, A32 code), only when the controller's stop flag (+0x2bc,
+set by cc_stop_session, cleared by the constructor) is 0: `ldr r2,[pc,#300]` at 0x3c6b4 loads 3000 from the literal at
+0x3c7e8, `mov r3,#0; str r2,[r5,#504]; str r3,[r5,#508]`. No other instruction loads that literal (every PC-relative
+load within reach of it was checked). The fingerprint is the 8 words at 0x3c6a4 (file 0x346a4)
+`e5945008 e5d532bc e3530000 1a00000a e59f212c e3a03000 e58521f8 e58531fc` and the literal 0x00000bb8 at 0x3c7e8. The
+word at 0x3c6b4 becomes `e3022710` (`movw r2,#10000`); the literal stays. The page (0x3c000) is neither chswap's,
+vwin's nor oem-aa-mod's (0x173000, 0x1f7000).
+
+How: the constructor, as vwin's, with no mode file: not `/usr/bin/aap_service` -> nothing, no state; the pinned
+mapping (chswap.c `waa_pinned_text`) and the fingerprint must match -> else nothing; then `waa_patch` (one word).
+Every session of the process uses it, a wired one included: a wireless start's aap_service also serves a USB session
+after a takeover, and the value is stored per session from one load, so telling the two apart would need a hook in
+the receiver's code. In a wired session the longer wait changes only how late a phone that stops answering while its
+connection stays up is noticed.
+
+State: `/tmp/waa-aac/ping`, one line: `timeout=10000 pid=..` | `mismatch at=0x3c6b4 pid=..` |
+`error why=<mprotect|restore> pid=..`. The daemon prints it on the activation row (`ping=10000`, else the state word,
+`-` none). Gate: `waa/tests/ping/run.sh` (stock aap_service under qemu-user, fixture phone that holds its answers;
+cases in `gate.py`); the patch sequence on the host: `waa/tests/aacfix` case PH.

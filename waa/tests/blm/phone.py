@@ -31,7 +31,10 @@ def pb(*fields):
 
 
 class Phone:
-    """A reader thread answers the head unit's pings (as a phone does) and queues everything else."""
+    """A reader thread answers the head unit's pings (as a phone does) and queues everything else.
+    hold > 0 keeps that many next PingRequests unanswered (bodies in held, for the caller to answer or not);
+    pings lists (monotonic time, held) of every PingRequest received; sent is the monotonic time of the last message
+    sent (waa/tests/ping)."""
 
     def __init__(self, sock, tls, incoming, outgoing):
         self.sock, self.tls, self.incoming, self.outgoing = sock, tls, incoming, outgoing
@@ -39,6 +42,7 @@ class Phone:
         self.lock = threading.Lock()
         self.q = queue.Queue()
         self.stop = False
+        self.hold, self.held, self.pings, self.sent = 0, [], [], None
         self.t = threading.Thread(target=self._reader, daemon=True)
         self.t.start()
 
@@ -50,7 +54,13 @@ class Phone:
                 self.q.put(e)
                 return
             if c == 0 and m == 0x000b:  # PingRequest -> PingResponse
-                self.send(0, 0x000c, body)
+                held = self.hold > 0
+                self.pings.append((time.monotonic(), held))
+                if held:
+                    self.hold -= 1
+                    self.held.append(body)
+                else:
+                    self.send(0, 0x000c, body)
                 continue
             self.q.put((c, m, body))
 
@@ -60,6 +70,7 @@ class Phone:
             record = self.outgoing.read()
             flags = 8 | 3 | (4 if control else 0)
             self.sock.sendall(struct.pack(">BBH", channel, flags, len(record)) + record)
+            self.sent = time.monotonic()
 
     def recv(self):
         channel, flags, length = struct.unpack(">BBH", read_exact(self.sock, 4))

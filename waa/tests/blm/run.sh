@@ -21,6 +21,9 @@ while read -r _ file; do
 done < "$here/stock.sha256"
 (cd "$stock" && sha256sum --check --status "$here/stock.sha256") || { echo "FAIL firmware fingerprint" >&2; exit 1; }
 [ -r "$libpatch" ] || skip "missing oem-aa-mod libpatch 0.10.0 ($libpatch)"
+# the car's oem-aa-mod configuration (block_headunit_media_play = true) for the L4 chain recover-product
+export WAA_LIBPATCH_CONF=${WAA_LIBPATCH_CONF:-"$main/aa-dr/private-data/vehicle-logs/cmu-20261124-EQA7/extract/b0073/tmp/mnt/sda1/mx5dr-diagnostics-na6CCx/oem-aa-mod/libpatch.conf.txt"}
+[ -r "$WAA_LIBPATCH_CONF" ] || skip "missing the car's oem-aa-mod libpatch.conf ($WAA_LIBPATCH_CONF)"
 [ -n "$mx5dr" ] && [ -r "$mx5dr/libmx5dr.so" ] || skip "set MX5DR_ARM_BUILD to an aa-dr ARM build (aa-dr/tools/build_arm.py)"
 python3 -c 'import cryptography' || skip 'Python cryptography is required for fixture identities'
 export PYTHONDONTWRITEBYTECODE=1

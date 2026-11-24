@@ -3,6 +3,7 @@ from contextlib import ExitStack
 import os
 from pathlib import Path
 import re
+import shutil
 import socket
 import subprocess
 import time
@@ -175,7 +176,13 @@ def start_stack(r, args, names, binds=()):
             extra[k] = os.environ[k]
     env = r.guest_env(r.preload(names + ["peers", "msgq"]), WAA_REQUEST_Q=q1, WAA_EVENT_Q=q2, WAA_PEERS=1, **extra,
                       JCI_SERVICE_BUS=svc_bus, JCI_HMI_BUS=hmi_bus, MALLOC_CHECK_=3, MALLOC_PERTURB_=165)
-    blm = st.enter_context(child(base + ["/data_persist/blm_host", "run"], env, r.logs["blm"]))
+    # oem-aa-mod's libpatch initialises (reads libpatch.conf, its hooks' state) only in a process whose argv[0]
+    # basename is sm_svclauncher (libpatch-blmjciaapa.so 0x2df0..0x2e84); chains that need its filter run the
+    # launcher stand-in under that name
+    host = "/data_persist/sm_svclauncher" if getattr(r, "as_launcher", False) else "/data_persist/blm_host"
+    if host != "/data_persist/blm_host":
+        shutil.copy(r.rig.dp / "blm_host", r.rig.dp / "sm_svclauncher")
+    blm = st.enter_context(child(base + [host, "run"], env, r.logs["blm"]))
     return svc_bus, hmi_bus, service, blm
 
 
@@ -835,7 +842,7 @@ def run_chain(args, work, b, shim, report, levels, Rig, preload, guest_env, Fail
     only = os.environ.get("WAA_ONLY_CHAIN")  # debugging aid: run one named chain
     if only:
         names = {"shutdown-stock": [], "shutdown-stock-product": ["mx5dr", "libpatch"], "pin-fail": ["waa"],
-                 "product": ["waa", "mx5dr", "libpatch"]}.get(only, ["waa"])
+                 "product": ["waa", "mx5dr", "libpatch"], "recover-product": ["waa", "mx5dr", "libpatch"]}.get(only, ["waa"])
         return run_one(args, work, b, shim, report, levels, Rig, preload, guest_env, Fail, ok, only, names)
     if gateprofile.car():  # adv1 A9: the product chain in the owner's car configuration
         print("== chain product (car profile): LD_PRELOAD waa : mx5dr : libpatch : peer stubs : msgq stubs", flush=True)
@@ -865,6 +872,11 @@ def run_chain(args, work, b, shim, report, levels, Rig, preload, guest_env, Fail
                     "shutdown-" + variant, ["waa"])
         print("== chain collide: the shim's receiver request next to the BLM's own (A1)", flush=True)
         run_one(args, work, b, shim, report, levels, Rig, preload, guest_env, Fail, ok, "collide", ["waa"])
+        print("== chain recover: recovery after the ping watchdog's end (CONTROL.md v3.7), shim only", flush=True)
+        run_one(args, work, b, shim, report, levels, Rig, preload, guest_env, Fail, ok, "recover", ["waa"])
+        print("== chain recover-product: the same with oem-aa-mod's PLAY filter on (the car's libpatch.conf)", flush=True)
+        run_one(args, work, b, shim, report, levels, Rig, preload, guest_env, Fail, ok, "recover-product",
+                CHAINS["product"])
     if "L6" in levels:
         from hazard import level6
         try:
@@ -918,6 +930,10 @@ def _run_one(args, work, b, shim, report, levels, Rig, preload, guest_env, Fail,
             altered.write_bytes((args.stock / "usr/lib/libaap_interface.so").read_bytes() + b"\0")
             binds.append((altered, "/usr/lib/libaap_interface.so"))
         r.settings_fail = label == "shutdown-noinit"
+        if label == "recover-product":  # libpatch reads its conf when it is loaded
+            from recover import install_block_conf
+            install_block_conf(r)
+            r.as_launcher = True
         r.svc_bus, r.hmi_bus, r.service, r.blm = start_stack(r, args, names, binds)
         if label == "shutdown-noinit":
             return stop_without_init(r, ok)
@@ -938,6 +954,9 @@ def _run_one(args, work, b, shim, report, levels, Rig, preload, guest_env, Fail,
         if label == "collide":
             from collide import collide
             return collide(r, ok)
+        if label.startswith("recover"):
+            from recover import recover
+            return recover(r, ok, product=label == "recover-product")
         if label == "pin-fail":
             return
         if label == "stream":

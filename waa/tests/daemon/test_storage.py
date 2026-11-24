@@ -1278,6 +1278,9 @@ class Storage(unittest.TestCase):
         "win_units": "u7", "win_out": "l10", "xrun": "u7", "own_q_max": "u7", "own_rebuild": "u7",
         "stop_ms_max": "l10", "dev_nz": "l10", "own_nz": "u7", "own_nz0": "u7", "own_skip": "u7",
         "stops": "u7", "rx": "u7", "act_ms": "l10", "act_max": "l10",
+        # the playout cushion (stream-cush, stream_stop cu=): levels and times L10, counts U7 (aacfix.c publish_locked)
+        "max": "l10", "min": "l10", "drop": "u7", "rep": "u7", "sil": "u7", "sil_ms": "l10", "pre": "l10", "fb": "u7",
+        "ag": "u7", "zr": "u7", "cu": ("l10", "l10", "u7", "u7", "u7", "l10", "l10", "u7"),
     }
     TAILS = {  # the optional %s fields at a row's end: their longest text
         # a stock start never rewrites the mode, so xml_why and write=failed cannot both be on this row
@@ -1433,7 +1436,8 @@ class Storage(unittest.TestCase):
         daemon = Path(__file__).resolve().parents[2] / "daemon"
         widest = {}
         for file, kind in (("stream.c", "stream"), ("stream.c", "stream-repair"), ("stream.c", "stream-aac"),
-                           ("stream.c", "stream-aac2"), ("stream.c", "stream-aac3"), ("stream.c", "stream_stop"), ("video.c", "video_worst"), ("stream.c", "stream_verdict"), ("stream.c", "stream_verdict_stale"), ("stream.c", "stream_strike"),
+                           ("stream.c", "stream-aac2"), ("stream.c", "stream-aac3"), ("stream.c", "stream-cush"),
+                           ("stream.c", "stream_stop"), ("video.c", "video_worst"), ("stream.c", "stream_verdict"), ("stream.c", "stream_verdict_stale"), ("stream.c", "stream_strike"),
                            ("stream.c", "stream_mode_write_failed"), ("stream.c", "stream_selftest"),
                            ("stream.c", "stream_selftest_result"), ("stream.c", "stream_selftest_repair"),
                            ("stream.c", "stream_lowered"), ("stream.c", "stream_setup"), ("vwin.c", "vwin"),

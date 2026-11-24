@@ -22,6 +22,7 @@ static const struct slot slots[] = {
     {"aap_create_session", 0xf8988}, {"aap_destroy_session", 0xf7f6c},
     {"aap_send_vehicle_data", 0xf88bc}, {"CDRP_SetConfirmationDialogResult", 0xf7ea4},
     {"RM_CONS_UnsubscribeFromEvent", 0xf8448}, {"SM_SVC_IsRunning", 0xf7e78},
+    {"aap_send_key_input", 0xf7c6c},
 };
 /* Service entry points (local symbols) used only to identify the interface table entries. */
 enum { SERVICE_INIT = 0x61834, SERVICE_RUN = 0x61a38, SERVICE_TERM = 0x61c88, PING_HANDLER = 0x61dbc };

@@ -28,6 +28,8 @@ requests with their DeviceInfo transport and serial). The shim's own log is neve
 | L5 | Ping jobs: post time taken when ServiceRun's `JCIDBUS_conn_poll` returns (ServiceRun's thread only), completion in `SM_SVC_HandlePing`, FIFO-correlated; an independent watchdog reports outstanding pings. Every teardown is followed by an acknowledged ping; ≥ 20 samples; worst completion and worst outstanding age ≤ 2000 ms (SM timeout 30 s). |
 | L6 | opt-in measurements of how long a session stop can block the worker (`hazard.py` docstring): Wi-Fi silent socket, silent mid-TLS, phone not reading/answering, phone flooding pings while reading nothing (large receiver send queue; on loopback the autotuned send buffer is not filled before the receiver's own ping timeout, so that state is reported, not asserted), receiver frozen 20 s (Wi-Fi and wired baseline). Bounds: Wi-Fi-only stops ≤ 1.5 s with result 0 and every worker ping < 2 s; frozen cases ≤ freeze + 2 s and Wi-Fi ≤ wired + 2 s. Unmeasured quantities are reported as `None`. |
 
+| L4 recover | (chains `recover`: shim only; `recover-product`: shim : aa-dr : libpatch with the car's libpatch.conf, `block_headunit_media_play = true`, private input `WAA_LIBPATCH_CONF`, default the 2026-11-24 car export; the launcher stand-in runs as `sm_svclauncher`, the only process name in which libpatch initialises and reads its conf) recovery after an unexpected end (CONTROL.md v3.7): the phone holds the receiver's pings -> 0x300/0x10f -> the same phone redials. Asserted from the BLM log and the IPC boundary (`IPC key code=126 down=<0|1>`, and the receiver's own `Sending normal key event 126` per edge): picture + playing media -> one projection request toward the HMI and the stock's PLAY pair through the shim's window; the stock's retry pair reaches the receiver without the mod and is swallowed with it, as is a later HMI play key; paused media or no media focus -> projection only; neither -> nothing; the phone's own close (0x118), another phone, a hands-free call (NotifyBTHFCallStatus), a redial after 46 s, a USB AA phone's wired start -> nothing. Stand-ins (peer_stubs.c, on the BLM worker): the receiver's AAP_PROJECTION_ON (no video is rendered: the BLM's own ReceiveProjectionStatus(0x401) after the phone's real video focus request and the HMI's real VideoProjectionEventToMD(3)), and the audio manager's media focus plus the phone's playing state (no AM service, no media stream: the two AudioManager fields the stock writes). Not here: an ACC (ignition) change (no SYSTEM ACC source in the rig; L0 RX5), a changed BLM word (the pin hashes the file; L0 RX6). |
+
 L2–L5 run in two preload sets: shim only, and the product order shim : aa-dr : libpatch. The L4
 shutdown checks add chains with the shim armed and active, and two no-shim baselines (plain and
 aa-dr : libpatch).
@@ -72,6 +74,10 @@ aa-dr : libpatch).
 | 33 cancellation by a serial-less identity | L0 R5-3 |
 | 34 full publication table ignored | L0 R5-3 |
 | 35 stop before activation forgotten | L0 R5-4 |
+| 52 recovery: the PLAY window stays open after its pair | L0 RX1, RX2 |
+| 53 recovery: any DISCONNECTED end latches | L0 RX4 |
+| 54 recovery: the resume ignores the phone's identity | L0 RX5 |
+| 55 recovery: the resume call is not made | L0 RX1-RX3 |
 
 Each control is a list of exact text replacements in `mutations/mutations.py`, applied to a copy of
 the source in the gate's temporary directory (a pattern that no longer matches exactly once is

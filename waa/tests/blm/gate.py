@@ -61,7 +61,8 @@ def generate_noops(lib, out, implemented):
 
 PRODUCT_EXPORTS = {"aap_create_session", "CDRP_ConnectedDeviceSignal_enable", "CDRP_SetConfirmationDialogResult", "CDRP_SetDeviceSettings",
                    "RM_CONS_UnsubscribeFromEvent", "SM_SVC_IsRunning", "aap_device_connection_status", "aap_start_session",
-                   "eDevMgrGetDeviceSettings", "eDevMgrRegisterProcess", "JCIDBUS_signal_create", "SM_SVC_HandlePing"}
+                   "eDevMgrGetDeviceSettings", "eDevMgrRegisterProcess", "JCIDBUS_signal_create", "SM_SVC_HandlePing",
+                   "aap_send_key_input"}
 FORBIDDEN_IMPORTS = {"time", "sleep", "usleep", "nanosleep", "gettimeofday", "alarm"}
 
 
@@ -237,7 +238,7 @@ def level1(args, work, b, shim, report):
     hooks = ["eDevMgrRegisterProcess", "eDevMgrGetDeviceSettings", "aap_start_session",
              "aap_device_connection_status", "CDRP_SetDeviceSettings", "CDRP_ConnectedDeviceSignal_enable",
              "CDRP_SetConfirmationDialogResult", "RM_CONS_UnsubscribeFromEvent", "SM_SVC_IsRunning",
-             "aap_create_session"]
+             "aap_create_session", "aap_send_key_input"]
     baseline = {}
     for case, names in PRELOADS.items():
         rig = Rig(args, work, "l1-" + case, b, shim)
@@ -254,7 +255,8 @@ def level1(args, work, b, shim, report):
             want = "libwaa-jciaapa.so" if has_shim else None
             # H12: libpatch exports aap_create_session too; preloaded before the shim (not the product
             # order) it binds first and the stock path is used (H12 never runs: fail-safe)
-            if h == "aap_create_session" and has_shim and "libpatch" in names and \
+            # H13 (recovery PLAY) likewise: the shim must precede libpatch's key filter (the installer prepends it)
+            if h in ("aap_create_session", "aap_send_key_input") and has_shim and "libpatch" in names and \
                     names.index("libpatch") < names.index("waa"):
                 want = "libpatch-blmjciaapa.so"
             if has_shim and s[h][0] != want:

@@ -12,6 +12,31 @@ takes about 10–20 ms and precedes the first phone dial by seconds. This is the
 jciAAPA's own synchronous requests on that worker during a stop. **v3.3 (review round 5):** an activation
 that follows a stop the BLM's service loop already saw comes up `retired`.
 
+**Changes in v3.7 (recovery after an unexpected end)** — no new command or state field; three log rows:
+1. When the receiver's ping watchdog ends the current wireless session (status 0x300, detail 0x10f) after jciAAPA
+   activated it, and jciAAPA's ACC state is not 1 (with 1 the stock keeps its own resume info), the shim reads
+   jciAAPA's own getters before the end reaches it: V = the projection had the screen, A = Android Auto media had
+   the focus and was playing. The stock end then erases the phone's resume info (lastVideo = lastAudio = 0). Other
+   ends (0x118: the phone's close or the receive timeout; a stop; `end`; USB) latch nothing.
+2. When the same phone (same `arm` key, and the same device name the phone reported, if both are known) is
+   activated again within 45 s, the shim calls jciAAPA's own `ResumeLastMode(V, A)` on jciAAPA's worker at its next
+   service ping, once. V: the stock requests the projection from the HMI. A: the stock sends MEDIA_PLAY now or later
+   (a timer, the phone's media status); for 15 s ONE PLAY pair (down, up) from jciAAPA goes straight to
+   libaap_interface, past a key filter preloaded after the shim (oem-aa-mod's `block_headunit_media_play`). Every
+   other key event, always, goes to the next definition. The shim must precede that filter in jciAAPA's LD_PRELOAD
+   (the installer prepends it; with the filter first, the PLAY stays blocked and only the projection is resumed).
+3. Cancelled by another phone, a wired session, an ACC change, a hands-free call, the daemon's `end`, the 45 s bound;
+   the PLAY window closes by the same, the resumed session's end, or its 15 s bound (never between down and up). A
+   source the owner selects meanwhile is not seen (no signal the shim or daemon has); the stock's own automatic FM
+   fallback after the end is not a cancel.
+4. Rows (log, printed by the daemon's snapshot): `recover on|off (fingerprint)` once per start; `recover-latch end=ping
+   v=<0|1> a=<0|1> media_focus=<0|1> playing=<0|1> acc=<n> -> resume owed|nothing to resume`; `recover-resume called
+   v= a= after_ms= phone=same play_window=open|none` or `recover-resume cancelled why=<other-phone|wired|ignition|call|
+   end|timeout|superseded|retired> after_ms= phone=same|other|-`; `recover-play closed=<pair|timeout|end|wired|ignition|
+   call|...> passed=<pair|down-only|none> down_rc= up_rc=`. No phone address, key or name in any row.
+   `recover off (fingerprint)`: an instruction word at one of the BLM offsets the feature uses differs: the feature
+   does nothing (pin=failed turns everything off as before).
+
 **Changes in v3.6 (stream mode)** — three new fields, nothing else changes:
 1. Hook H12 `aap_create_session`. jciAAPA (RaceAap::Init) hands aap_service one of two constant attribute files
    once per jciAAPA lifetime; aap_service parses it once, so a mode applies to a whole **CMU start** (every

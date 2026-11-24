@@ -8,11 +8,13 @@
  *     from a peer thread with success, the way the D-Bus client libraries call back;
  *   - a control FIFO (/tmp/peer.ctl) to inject devmgr and CDRP events into the replacement
  *     peer libraries (peer_devmgr.c, peer_cdrp.c).
- * Nothing here touches the shim, libaap_interface, aap_service or the BLM's own state. */
+ * Nothing here touches the shim, libaap_interface or aap_service. The BLM's own state is touched only by
+ * the recovery chain's stand-ins on the BLM worker (`blm-state`, `blm-media`, see below). */
 #define _GNU_SOURCE
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <link.h>
 #include <pthread.h>
 #include <stdarg.h>
 #include <stdint.h>
@@ -203,9 +205,51 @@ static void *hang_holder(void *a)
     return 0;
 }
 #endif
+/* ---- recovery chain (CONTROL.md v3.7): the BLM's focus state, on its worker ---------------------------
+ * Offsets of the pinned BLM (waa/shim/waa_abi.h): Singleton<AapProc>::GetInstance 0x62670; AapProc +0x98
+ * AapConnectionManager, +0x364 AudioManager, +0x424 VideoManager, +0x198 Bluetooth.
+ * `blm-state`: prints what the stock getters read (VideoManager +4 == 4, AudioManager +0x14 / +0x18) and the
+ *   manager's resume inputs (+0x14 audio manager enabled, +0xe deferred PLAY, +0xf media status seen, +0xfc ACC).
+ * `blm-media <focus> <playing>`: stands in for the audio manager service and the phone's media stream, which
+ *   this rig does not have (README "Not covered"): AudioManager +0x14 (media focus, written by
+ *   NotifyAudioFocusStatus on the AM's grant) and +0x18 (playing, written by ReceiveAudioState). Both are
+ *   applied by the next ping job, i.e. on the BLM worker, the thread that writes them on the car.
+ * `blm-projection-on`: stands in for the receiver's AAP_PROJECTION_ON (0x401: its video player showed the first
+ *   picture; this rig renders no video): the BLM's own VideoManager::ReceiveProjectionStatus (0xb4978), on the
+ *   worker as its WVideoManagerReceiveProjectionStatus job runs it (0xb5670). From state 3 (the phone's video
+ *   focus request, then the HMI's VideoProjectionEventToMD(3)) the stock moves to 4 (IsAAVideoInFocus). */
+static volatile int blm_req; /* bits: 1 state, 2 media, 4 projection on (each request runs once) */
+static volatile int blm_focus, blm_playing;
+static int blm_find(struct dl_phdr_info *i, size_t n, void *d)
+{
+    (void)n;
+    const char *s = i->dlpi_name ? strrchr(i->dlpi_name, '/') : 0;
+    if (s && !strcmp(s + 1, "blmjciaapa.so")) { *(uintptr_t *)d = i->dlpi_addr; return 1; }
+    return 0;
+}
+static void blm_worker(void)
+{
+    int req = __sync_lock_test_and_set(&blm_req, 0);
+    if (!req) return;
+    uintptr_t base = 0;
+    dl_iterate_phdr(blm_find, &base);
+    if (!base) { printf("PEER blm-state no-blm\n"); return; }
+    uint8_t *p = ((uint8_t *(*)(void))(base + 0x62670))();
+    uint8_t *cm = p + 0x98, *am = p + 0x364, *vm = p + 0x424, *bt = p + 0x198;
+    if (req & 4) ((void (*)(void *, unsigned))(base + 0xb4978))(vm, 0x401);
+    if (req & 2) {
+        *(volatile uint32_t *)(am + 0x14) = (uint32_t)blm_focus;
+        *(volatile uint32_t *)(am + 0x18) = (uint32_t)blm_playing;
+    }
+    printf("PEER blm-state video=%u media_focus=%u playing=%u am_enable=%u deferred=%u media_status=%u acc=%u call=%u\n",
+           *(volatile uint32_t *)(vm + 4), *(volatile uint32_t *)(am + 0x14), *(volatile uint32_t *)(am + 0x18),
+           *(volatile uint32_t *)(cm + 0x14), cm[0xe], cm[0xf], *(volatile uint32_t *)(cm + 0xfc),
+           *(volatile uint32_t *)(bt + 0xc));
+}
 EXPORT int SM_SVC_HandlePing(void *ctx)
 {
     (void)ctx;
+    blm_worker();
 #ifdef WAA_BLOCKTRACE
     if (!bt_worker_tid) bt_worker_tid = syscall(SYS_gettid); /* pings run on the BLM worker */
     unsigned h = __sync_lock_test_and_set(&hang_ms, 0);
@@ -279,6 +323,19 @@ static void scan_update_info(const uint8_t *b, size_t n)
         return;
     }
 }
+/* aap_send_key_input's request carries the BLM's AAP_KeyEvent (waa/shim/waa_abi.h): u32 type 0xe00, u32 key
+ * code, u8 down; printed once per request (recovery chain: what reaches the receiver) */
+static void scan_key(const uint8_t *b, size_t n)
+{
+    for (size_t i = 16; i + 9 <= n; i += 4) {
+        uint32_t type, code;
+        memcpy(&type, b + i, 4);
+        memcpy(&code, b + i + 4, 4);
+        if (type != 0xe00 || !code || code > 0x20000 || b[i + 8] > 1) continue;
+        printf("IPC key code=%u down=%u\n", code, b[i + 8]);
+        return;
+    }
+}
 static void scan_devinfo(const uint8_t *b, size_t n)
 {
     static const char *const marks[] = {"WAA-", "USBAOA"};
@@ -310,6 +367,7 @@ EXPORT int msgsnd(int id, const void *msg, size_t size, int flags)
         memcpy(&len, b + 4, 4);
         size_t used = len && 16 + (size_t)len < size ? 16 + (size_t)len : size;
         scan_devinfo(b, used);
+        scan_key(b, used);
         if (used >= 0x2c8) scan_update_info(b, used);
     }
     return real(id, msg, size, flags);
@@ -499,6 +557,7 @@ static void *lock_holder(void *m)
     return 0;
 }
 #endif
+static unsigned blm_scan;
 static void command(char *l)
 {
     int (*dev)(int) = (int (*)(int))peer_fn("libdevmgr_interface.so", "peer_devmgr_inject");
@@ -512,6 +571,11 @@ static void command(char *l)
     else if (!strcmp(l, "usb-mtp-detach") && dev) r = dev(4);
     else if (sscanf(l, "cdrp %u %63s", &type, serial) == 2 && cdrp) r = cdrp(type, serial);
     else if (sscanf(l, "clock-jump %u", &type) == 1) { clock_offset += (long)type; r = 0; }
+    else if (!strcmp(l, "blm-state")) { __sync_fetch_and_or(&blm_req, 1); r = 0; }
+    else if (!strcmp(l, "blm-projection-on")) { __sync_fetch_and_or(&blm_req, 4); r = 0; }
+    else if (sscanf(l, "blm-media %u %u", &type, &blm_scan) == 2) {
+        blm_focus = (int)type; blm_playing = (int)blm_scan; __sync_fetch_and_or(&blm_req, 2); r = 0;
+    }
     else if (!strcmp(l, "stop")) { printf("PEER stop requested  @%ld\n", now_ms()); running = 0; r = 0; }
     else if (sscanf(l, "sleep %u", &type) == 1) { /* use from on-log */
         printf("PEER sleep %u ms begin\n", type);
@@ -561,9 +625,13 @@ static void *ctl_thread(void *u)
     char b[256];
     (void)u;
     mkfifo("/tmp/peer.ctl", 0600);
+    /* Opened read-write: the FIFO always has a writer (this one), so the reader never sees EOF and never closes
+     * between two gate writes. Reopening at each EOF let a gate write that opened just before the close fail with
+     * EPIPE (seen once with the recovery chain's frequent `blm-state` polls). */
     for (;;) {
-        FILE *f = fopen("/tmp/peer.ctl", "r");
-        if (!f) { sleep(1); continue; }
+        int fd = open("/tmp/peer.ctl", O_RDWR);
+        FILE *f = fd >= 0 ? fdopen(fd, "r") : 0;
+        if (!f) { if (fd >= 0) close(fd); sleep(1); continue; }
         while (fgets(b, sizeof b, f)) {
             b[strcspn(b, "\n")] = 0;
             command(b);

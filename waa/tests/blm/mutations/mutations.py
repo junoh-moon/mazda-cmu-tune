@@ -143,6 +143,15 @@ MUTATIONS = {
         ("O.activated = O.pairreq = O.btstart = 0;", "O.activated = O.pairreq = 0;")]),
     51: ("adv6: the listener request carries a channel count (the stock receiver would go on to log credentials)",
          ["L3"], [("    info.recv_window = 262144;", "    info.recv_window = 262144;\n    info.channel_count = 1;")]),
+    52: ("recovery: the PLAY window stays open after its pair (every later stock PLAY passes the filter)",
+         ["L0"], [("        else if (R.win == W_DOWN && !down) { R.win = W_CLOSED; pass = 2; }",
+                         "        else if (R.win == W_DOWN && !down) { R.win = W_OPEN; pass = 2; }")]),
+    53: ("recovery: any DISCONNECTED end latches (0x118 is also the phone's own close)", ["L0"], [
+        ("st == WAA_ST_DISCONNECTED && detail == END_PING_TIMEOUT;", "st == WAA_ST_DISCONNECTED;")]),
+    54: ("recovery: the resume ignores the phone's identity", ["L0"], [
+        ("    return !strcmp(R.serial, O.serial) && (", "    return 1 || (")]),
+    55: ("recovery: the resume call is not made", ["L0"], [
+        ("    g_rx.resume(acm, (unsigned)v, (unsigned)a, 0);\n", "    if (0) g_rx.resume(acm, (unsigned)v, (unsigned)a, 0);\n")]),
     # caught by the joined gate (car profile, --negative-controls), not by this gate's levels
     48: ("R5: the shim drops its activation evidence row", ["joined"], [
         ("            push(EV_ACTIVATED, (uint32_t)mine, 0);\n", "")]),

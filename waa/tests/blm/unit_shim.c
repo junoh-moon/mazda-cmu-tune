@@ -105,9 +105,19 @@ static uint8_t *volatile g_session_word;
 /* The control thread's dispatcher while a status callback runs (the status thread never dispatches). */
 static volatile int helper_run;
 static void *helper_dispatcher(void *u) { (void)u; while (helper_run) { dispatch_all(); usleep(200); } return 0; }
+/* AAP_SessionInfo as provide_callback_to_application hands it on: status, detail, the phone's name */
+static uint32_t g_info[WAA_SESSINFO_SIZE / 4];
+static const char *dispatch_name = "Fixture phone";
+static void *session_info(uint32_t st, uint32_t detail)
+{
+    memset(g_info, 0, sizeof g_info);
+    g_info[0] = st; g_info[1] = detail;
+    snprintf((char *)g_info + WAA_SESSINFO_NAME, 64, "%s", dispatch_name);
+    return g_info;
+}
 static void dispatch(uint32_t st, uint32_t detail) /* as provide_callback_to_application does */
 {
-    uint32_t info[2] = {st, detail};
+    void *info = session_info(st, detail);
     waa_status_cb cb = *(waa_status_cb *)(sess + WAA_SESS_STATUS_CB);
     pthread_t t;
     helper_run = 1;
@@ -144,7 +154,7 @@ static const char *cmd(const char *l)
     dispatch_all();
     return g_last_cmd;
 }
-static uint8_t fake_acm_obj[64] = {[WAA_ACM_INITIALISED] = 1}; /* the BLM's AapConnectionManager */
+static uint8_t fake_acm_obj[0x200] __attribute__((aligned(4))) = {[WAA_ACM_INITIALISED] = 1}; /* the BLM's AapConnectionManager */
 static void *const fake_acm = fake_acm_obj;
 static void noop(void) {}
 
@@ -622,7 +632,7 @@ static void t1_listener_once(void)
 }
 static void raw_status(uint32_t st) /* the receiver's status, without the control thread running */
 {
-    uint32_t info[2] = {st, 0};
+    void *info = session_info(st, 0);
     (*(waa_status_cb *)(sess + WAA_SESS_STATUS_CB))(0, info);
 }
 static void t2_revalidate(void)
@@ -1177,6 +1187,305 @@ static void j2_blm_range(void)
     ok("J2 the worker hook accepts only calls from the BLM's cached segment range");
 }
 
+/* ---- R: recovery after an unexpected end (CONTROL.md v3.7) --------------------------------------
+ * The BLM's objects and getters are fakes with the stock semantics (waa_abi.h); the real ones run in the
+ * BLM chain (chain `recover`). The next aap_send_key_input is the oem stand-in (as libpatch on the car);
+ * libaap_interface's is f_key. */
+extern char standin_keys[512];
+static uint8_t rx_proc_obj[16], rx_vm_obj[16], rx_am_obj[32], rx_bt_obj[32] __attribute__((aligned(4)));
+static int rx_vfocus, rx_mfocus, rx_playing;
+static void *rx_f_proc(void) { note("PROC"); return rx_proc_obj; }
+static void *rx_f_video(void *p) { return p == rx_proc_obj ? rx_vm_obj : 0; }
+static void *rx_f_audio(void *p) { return p == rx_proc_obj ? rx_am_obj : 0; }
+static void *rx_f_bt(void *p) { return p == rx_proc_obj ? rx_bt_obj : 0; }
+static unsigned rx_f_vfocus(void *o) { return o == rx_vm_obj && rx_vfocus; }
+static unsigned rx_f_mfocus(void *o) { return o == rx_am_obj && rx_mfocus; }
+static unsigned rx_f_playing(void *o) { return o == rx_am_obj && rx_playing; }
+static void rx_key(int code, int down)
+{
+    uint32_t ev[3] = {WAA_KEY_TYPE, (uint32_t)code, 0};
+    ((uint8_t *)ev)[WAA_KEY_DOWN] = (uint8_t)down;
+    aap_send_key_input(0, ev);
+}
+static int rx_play_now; /* the stock's immediate PLAY inside ResumeLastMode (+0x14 == 1, +0xf set) */
+static void rx_f_resume(void *cm, unsigned v, unsigned a, int b)
+{
+    note("RES:%u:%u:%d:%s", v, a, b, cm == fake_acm ? "acm" : "?");
+    if (a && rx_play_now) { rx_key(WAA_KEY_MEDIA_PLAY, 1); rx_key(WAA_KEY_MEDIA_PLAY, 0); }
+}
+static int f_key(void **s, void *ev)
+{
+    (void)s;
+    note("K:%u:%u", ((uint32_t *)ev)[1], ((uint8_t *)ev)[WAA_KEY_DOWN]);
+    return 0;
+}
+static void rx_acc(int v) { *(int *)(fake_acm_obj + WAA_ACM_ACC) = v; }
+static int rx_count(const char *t)
+{
+    int n = 0;
+    for (const char *p = rec; (p = strstr(p, t)); p++) n++;
+    return n;
+}
+static void rx_on(int vfocus, int mfocus, int playing)
+{
+    reset();
+    g_real[R_SIGNAL] = (void *)f_signal;
+    g_real[R_KEY] = (void *)f_key;
+    g_rx.proc = rx_f_proc; g_rx.video = rx_f_video; g_rx.audio = rx_f_audio; g_rx.bt = rx_f_bt;
+    g_rx.video_focus = rx_f_vfocus; g_rx.media_focus = rx_f_mfocus; g_rx.media_playing = rx_f_playing;
+    g_rx.resume = rx_f_resume;
+    memset(&R, 0, sizeof R);
+    memset(rx_bt_obj, 0, sizeof rx_bt_obj);
+    rx_vfocus = vfocus; rx_mfocus = mfocus; rx_playing = playing;
+    rx_play_now = 1;
+    rx_acc(2); /* ACC on (the constructor's 2; 1 keeps the stock resume info) */
+    dispatch_name = "Fixture phone";
+    standin_keys[0] = 0;
+}
+/* one wireless session of `key` up to the BLM's activation (H11), then the worker's next ping (H10) */
+static int rx_session(const char *key, int activate)
+{
+    char l[96];
+    snprintf(l, sizeof l, "arm %s 127.0.0.1 5288 Phone", key);
+    if (strcmp(cmd(l), "arm-ok")) return 0;
+    dispatch(WAA_ST_TCP_ACCEPTED, 0);
+    snprintf((char *)si_wifi + WAA_STARTINFO_DEVINFO + WAA_DEVINFO_SERIAL, WAA_DEVINFO_FIELD, "%s", O.serial);
+    H3(si_wifi);
+    dispatch(WAA_ST_CONNECTING, 0);
+    dispatch(WAA_ST_CONNECTED, 0);
+    if (activate) JCIDBUS_signal_create("/com/jci/aapa", "com.jci.aapa", "NotifyBTConnectionComplete");
+    worker_service();
+    return O.state == ST_ACTIVE && O.activated == activate;
+}
+static void rx_end(uint32_t st, uint32_t detail) /* the receiver ends the session, then its terminal status */
+{
+    dispatch(st, detail);
+    if (st) dispatch(WAA_ST_INVALID, 0);
+}
+static void rx_resume_and_one_play_pair(void)
+{
+    rx_on(1, 1, 1);
+    CHECK(rx_session("02:00:00:00:00:0a", 1), "%s", rec);
+    rx_end(WAA_ST_DISCONNECTED, 0x10f);
+    CHECK(R.latched && R.v == 1 && R.a == 1 && !strcmp(why(), "ready"), "latch %d v %d a %d why %s", R.latched, R.v, R.a, why());
+    CHECK(!has("RES:"), "resumed at the end: %s", rec);
+    rec[0] = 0;
+    CHECK(rx_session("02:00:00:00:00:0a", 1), "%s", rec);
+    worker_service(); /* later pings: once per latch */
+    CHECK(count_tok("RES:1:1:0:acm") == 1 && !R.latched, "resume calls: %s", rec);
+    CHECK(count_tok("K:126:1") == 1 && count_tok("K:126:0") == 1 && !standin_keys[0] && R.win == W_CLOSED,
+          "the stock's immediate PLAY pair must reach libaap_interface once: %s | next: %s", rec, standin_keys);
+    rx_key(WAA_KEY_MEDIA_PLAY, 1); rx_key(WAA_KEY_MEDIA_PLAY, 0); /* a later stock PLAY (retry timer) */
+    rx_key(3, 1); rx_key(3, 0);                                   /* HOME */
+    CHECK(count_tok("K:126:1") == 1 && !strcmp(standin_keys, "126:1 126:0 3:1 3:0 "),
+          "after the pair every key event goes to the next definition: %s | next: %s", rec, standin_keys);
+    /* the rows: no phone identity, the latched V/A, the call and the pair */
+    char p[200];
+    snprintf(p, sizeof p, "%s/rows.log", g_dir);
+    unlink(p);
+    g_log = open(p, O_WRONLY | O_CREAT | O_APPEND, 0600);
+    R.row_latch = 1; /* the latch's row was drained above with the others: write all three */
+    R.row_resume = 1; R.row_play = 1;
+    log_recovery();
+    close(g_log); g_log = -1;
+    char rows[1024] = "";
+    int fd = open(p, O_RDONLY);
+    ssize_t n = fd >= 0 ? read(fd, rows, sizeof rows - 1) : -1;
+    if (fd >= 0) close(fd);
+    rows[n > 0 ? n : 0] = 0;
+    CHECK(strstr(rows, "recover-latch end=ping v=1 a=1 media_focus=1 playing=1 acc=2 -> resume owed") &&
+          strstr(rows, "recover-resume called v=1 a=1 after_ms=") && strstr(rows, "phone=same play_window=open") &&
+          strstr(rows, "recover-play closed=pair passed=pair down_rc=0 up_rc=0") && !strstr(rows, "02:00") &&
+          !strstr(rows, "WAA-") && !strstr(rows, "Fixture"), "rows: %s", rows);
+    ok("RX1 an activated wireless session ended by the ping watchdog (0x10f) with the picture and playing media: "
+       "the same phone's next activation gets ResumeLastMode(manager, 1, 1, false) on the worker once; exactly one "
+       "PLAY pair reaches libaap_interface, every later key event the next definition; rows without the phone's identity");
+}
+static void rx_deferred_play(void)
+{
+    rx_on(1, 1, 1);
+    rx_play_now = 0; /* the stock defers the PLAY (+0x14 != 1 or +0xf == 0) */
+    CHECK(rx_session("02:00:00:00:00:0a", 1), "%s", rec);
+    rx_end(WAA_ST_DISCONNECTED, 0x10f);
+    CHECK(rx_session("02:00:00:00:00:0a", 1) && count_tok("RES:1:1:0:acm") == 1 && R.win == W_OPEN, "%s", rec);
+    rx_key(3, 1); rx_key(3, 0);               /* another key first: not the PLAY */
+    rx_key(WAA_KEY_MEDIA_PLAY, 0);            /* an up edge alone never opens anything */
+    rx_key(WAA_KEY_MEDIA_PLAY, 1); rx_key(WAA_KEY_MEDIA_PLAY, 0); /* the deferred PLAY (timer / media status) */
+    rx_key(WAA_KEY_MEDIA_PLAY, 1); rx_key(WAA_KEY_MEDIA_PLAY, 0);
+    CHECK(count_tok("K:126:1") == 1 && count_tok("K:126:0") == 1 && !strcmp(standin_keys, "3:1 3:0 126:0 126:1 126:0 "),
+          "%s | next: %s", rec, standin_keys);
+    /* a PLAY from outside the BLM never uses the window */
+    rx_on(1, 1, 1);
+    rx_play_now = 0;
+    rx_session("02:00:00:00:00:0a", 1);
+    rx_end(WAA_ST_DISCONNECTED, 0x10f);
+    rx_session("02:00:00:00:00:0a", 1);
+    Dl_info self;
+    dladdr((void *)rx_deferred_play, &self);
+    g_blm_lo = (uintptr_t)self.dli_fbase + 0x100000; g_blm_hi = g_blm_lo + 0x1000;
+    rx_key(WAA_KEY_MEDIA_PLAY, 1); rx_key(WAA_KEY_MEDIA_PLAY, 0);
+    g_blm_lo = g_blm_hi = 0;
+    CHECK(!has("K:126") && !strcmp(standin_keys, "126:1 126:0 ") && R.win == W_OPEN, "%s | next: %s", rec, standin_keys);
+    /* the window's 15 s bound */
+    R.win_until = mono_ms() - 1;
+    rx_key(WAA_KEY_MEDIA_PLAY, 1); rx_key(WAA_KEY_MEDIA_PLAY, 0);
+    CHECK(!has("K:126"), "a PLAY after the window's bound passed: %s", rec);
+    LOCK(); rx_tick_locked(mono_ms()); UNLOCK();
+    CHECK(R.win == W_CLOSED && !strcmp(R.play_why, "timeout"), "the window did not close at its bound");
+    ok("RX2 a deferred PLAY (timer or the phone's media status, any later key event first) passes once inside the "
+       "window; a PLAY not from the BLM, or after the window's 15 s, goes to the next definition");
+}
+static void rx_no_play_without_media(void)
+{
+    const int cases[][3] = {{1, 1, 0}, {1, 0, 1}, {0, 1, 1}, {0, 0, 0}};
+    const char *want[] = {"RES:1:0:0:acm", "RES:1:0:0:acm", "RES:0:1:0:acm", 0};
+    for (int i = 0; i < 4; i++) {
+        rx_on(cases[i][0], cases[i][1], cases[i][2]);
+        CHECK(rx_session("02:00:00:00:00:0a", 1), "%s", rec);
+        rx_end(WAA_ST_DISCONNECTED, 0x10f);
+        rec[0] = 0;
+        rx_session("02:00:00:00:00:0a", 1);
+        rx_key(WAA_KEY_MEDIA_PLAY, 1); rx_key(WAA_KEY_MEDIA_PLAY, 0);
+        if (want[i])
+            CHECK(count_tok(want[i]) == 1 && rx_count("RES:") == 1, "case %d: %s", i, rec);
+        else
+            CHECK(!has("RES:") && !R.latched && R.row_latch, "case %d: V=0 A=0 must resume nothing: %s", i, rec);
+        if (i < 2) CHECK(!has("K:126") && !strcmp(standin_keys, "126:1 126:0 ") && R.win == W_CLOSED,
+                         "case %d: a PLAY without A passed: %s | %s", i, rec, standin_keys);
+    }
+    ok("RX3 paused media or no media focus: the projection only (ResumeLastMode(1, 0)), no PLAY window; the media alone: "
+       "(0, 1); neither: no call");
+}
+static void rx_only_the_ping_end(void)
+{
+    struct { uint32_t st, detail; int acc, activated; const char *what; } c[] = {
+        {WAA_ST_DISCONNECTED, 0x118, 2, 1, "socket lost (the phone's close or the receive timeout)"},
+        {WAA_ST_DISCONNECTED, 0x3, 2, 1, "before authentication"},
+        {WAA_ST_INVALID, 0, 2, 1, "session stopped"},
+        {WAA_ST_DISCONNECTED, 0x10f, 1, 1, "ACC state 1 (the stock keeps its own resume info)"},
+        {WAA_ST_DISCONNECTED, 0x10f, 2, 0, "never activated"}};
+    for (unsigned i = 0; i < sizeof c / sizeof *c; i++) {
+        rx_on(1, 1, 1);
+        CHECK(rx_session("02:00:00:00:00:0a", c[i].activated), "%s", rec);
+        rx_acc(c[i].acc);
+        rec[0] = 0;
+        rx_end(c[i].st, c[i].detail);
+        rx_acc(2);
+        rx_session("02:00:00:00:00:0a", 1);
+        /* the getters are read only at a ping end (before the lock: the shim's own state decides afterwards) */
+        CHECK(!R.latched && !has("RES:") && (c[i].detail == 0x10f || !has("PROC")), "%s: %s", c[i].what, rec);
+    }
+    /* the daemon's `end` (and a USB AA phone) ends the attempt first: its later 0x10f is not the attempt's */
+    rx_on(1, 1, 1);
+    rx_session("02:00:00:00:00:0a", 1);
+    cmd("end");
+    rx_end(WAA_ST_DISCONNECTED, 0x10f);
+    rec[0] = 0;
+    rx_session("02:00:00:00:00:0a", 1);
+    CHECK(!has("RES:"), "a controlled end latched: %s", rec);
+    ok("RX4 only the ping watchdog's end (0x300/0x10f) of an activated wireless session with ACC state != 1 latches; "
+       "0x118, 0x3, a stop, a daemon end, an unactivated session: nothing");
+}
+static void rx_cancels(void)
+{
+    /* another phone (another BCA slot), and the same slot reporting another device name */
+    rx_on(1, 1, 1);
+    rx_session("bca:1", 1);
+    rx_end(WAA_ST_DISCONNECTED, 0x10f);
+    rec[0] = 0;
+    rx_session("bca:2", 1);
+    CHECK(!has("RES:") && !R.latched && R.row_resume && !strcmp(R.resume_why, "other-phone") && !R.same, "%s", rec);
+    rx_on(1, 1, 1);
+    rx_session("bca:1", 1);
+    rx_end(WAA_ST_DISCONNECTED, 0x10f);
+    dispatch_name = "Other phone";
+    rec[0] = 0;
+    rx_session("bca:1", 1);
+    CHECK(!has("RES:") && !strcmp(R.resume_why, "other-phone"), "%s", rec);
+    /* a wired session */
+    rx_on(1, 1, 1);
+    rx_session("02:00:00:00:00:0a", 1);
+    rx_end(WAA_ST_DISCONNECTED, 0x10f);
+    attach(&dev_usb_aa); H3(si_usb);
+    CHECK(!R.latched && !strcmp(R.resume_why, "wired"), "a wired start did not cancel");
+    /* the ignition (ACC) changes after the end: seen by the control thread, and at the resume */
+    rx_on(1, 1, 1);
+    rx_session("02:00:00:00:00:0a", 1);
+    rx_end(WAA_ST_DISCONNECTED, 0x10f);
+    rx_acc(3);
+    LOCK(); rx_tick_locked(mono_ms()); UNLOCK();
+    CHECK(!R.latched && !strcmp(R.resume_why, "ignition"), "tick: %s", R.resume_why ? R.resume_why : "-");
+    rx_on(1, 1, 1);
+    rx_session("02:00:00:00:00:0a", 1);
+    rx_end(WAA_ST_DISCONNECTED, 0x10f);
+    rx_acc(3);
+    rx_session("02:00:00:00:00:0a", 1);
+    CHECK(!has("RES:") && !strcmp(R.resume_why, "ignition"), "resume: %s", rec);
+    /* an active hands-free call */
+    rx_on(1, 1, 1);
+    rx_session("02:00:00:00:00:0a", 1);
+    rx_end(WAA_ST_DISCONNECTED, 0x10f);
+    *(uint32_t *)(rx_bt_obj + WAA_BT_HF_CALL) = 1;
+    rx_session("02:00:00:00:00:0a", 1);
+    CHECK(!has("RES:") && !strcmp(R.resume_why, "call"), "%s", rec);
+    /* the 45 s bound, at the resume and on the control thread */
+    rx_on(1, 1, 1);
+    rx_session("02:00:00:00:00:0a", 1);
+    rx_end(WAA_ST_DISCONNECTED, 0x10f);
+    R.t -= RESUME_MS + 1;
+    rx_session("02:00:00:00:00:0a", 1);
+    CHECK(!has("RES:") && !strcmp(R.resume_why, "timeout"), "%s", rec);
+    rx_on(1, 1, 1);
+    rx_session("02:00:00:00:00:0a", 1);
+    rx_end(WAA_ST_DISCONNECTED, 0x10f);
+    R.t -= RESUME_MS + 1;
+    LOCK(); rx_tick_locked(mono_ms()); UNLOCK();
+    CHECK(!R.latched && !strcmp(R.resume_why, "timeout"), "tick timeout");
+    /* the window: closed by the resumed session's end, a wired start or the daemon's end before any PLAY; a down
+     * edge that passed keeps it for its up edge */
+    rx_on(1, 1, 1);
+    rx_play_now = 0;
+    rx_session("02:00:00:00:00:0a", 1);
+    rx_end(WAA_ST_DISCONNECTED, 0x10f);
+    rx_session("02:00:00:00:00:0a", 1);
+    cmd("end");
+    rx_key(WAA_KEY_MEDIA_PLAY, 1); rx_key(WAA_KEY_MEDIA_PLAY, 0);
+    CHECK(!has("K:126") && R.win == W_CLOSED && !strcmp(R.play_why, "end"), "%s", rec);
+    rx_on(1, 1, 1);
+    rx_play_now = 0;
+    rx_session("02:00:00:00:00:0a", 1);
+    rx_end(WAA_ST_DISCONNECTED, 0x10f);
+    rx_session("02:00:00:00:00:0a", 1);
+    rx_key(WAA_KEY_MEDIA_PLAY, 1);
+    cmd("end");
+    rx_key(WAA_KEY_MEDIA_PLAY, 0);
+    CHECK(count_tok("K:126:1") == 1 && count_tok("K:126:0") == 1, "the up edge of a passed down edge: %s", rec);
+    ok("RX5 cancelled: another BCA slot or device name (phone=other), a wired start, an ACC change (control thread or "
+       "resume), a hands-free call, more than 45 s; the window closes before its PLAY on the session's end, a daemon end "
+       "or a wired start, never between the down and the up edge");
+}
+static void rx_fingerprint(void)
+{
+    static uint32_t image[0xc0000 / 4];
+    for (unsigned i = 0; i < sizeof g_rx_pins / sizeof *g_rx_pins; i++) image[g_rx_pins[i].at / 4] = g_rx_pins[i].word;
+    rx_on(1, 1, 1);
+    memset(&g_rx, 0, sizeof g_rx);
+    rx_resolve((uintptr_t)image);
+    CHECK(g_rx.resume == (void *)((uintptr_t)image + WAA_BLM_RESUME) && !g_rx_off, "the pinned words did not resolve");
+    image[0x79570 / 4] ^= 1;
+    memset(&g_rx, 0, sizeof g_rx);
+    rx_resolve((uintptr_t)image);
+    CHECK(!g_rx.resume && !g_rx.proc && g_rx_off && !strcmp(g_rx_off, "fingerprint"), "a changed word left the feature on");
+    rx_session("02:00:00:00:00:0a", 1);
+    rx_end(WAA_ST_DISCONNECTED, 0x10f);
+    rx_session("02:00:00:00:00:0a", 1);
+    rx_key(WAA_KEY_MEDIA_PLAY, 1); rx_key(WAA_KEY_MEDIA_PLAY, 0);
+    CHECK(!R.latched && !has("RES:") && !has("PROC") && !has("K:126") && !strcmp(standin_keys, "126:1 126:0 "),
+          "feature off: %s | %s", rec, standin_keys);
+    ok("RX6 any changed instruction word at the offsets the recovery uses: the feature is off (no getter, no resume, "
+       "every key event to the next definition)");
+}
+
 /* ---- H12: the stream-mode decision table (CONTROL.md v3.6) ------------------------------------
  * dir: a fixture made by the gate with the REAL installer derivation (waa/tests/stream_derive.py):
  * live.xml (the stock UCP attribute file) and aap-ucp.aac.xml derived from it. */
@@ -1466,6 +1775,14 @@ int main(int argc, char **argv)
     a7_log_rotation(argv[1]);
     a8_activation();
     j2_blm_range();
+    rx_resume_and_one_play_pair();
+    rx_deferred_play();
+    rx_no_play_without_media();
+    rx_only_the_ping_end();
+    rx_cancels();
+    rx_fingerprint();
+    memset(&g_rx, 0, sizeof g_rx); /* the cases below run with the feature off */
+    memset(&R, 0, sizeof R);
     h12_create_session(argv[2]);
 
     /* R4 with the real control thread on a private directory */

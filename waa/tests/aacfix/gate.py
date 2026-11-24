@@ -64,7 +64,8 @@ Cases (the decoded audio goes to the ALSA stand-in, a raw file; a tone near 1 kH
      forked during a stalled write runs the hooks without waiting; without the thread the frames publish nothing
      (pub=edges, Codex P1) and a thread cancelled in a publication leaves no lock (Fable F5); a play without a
      frame is published with every daemon key and its deinit keeps starts=1 (Codex V1); a refused play is no start;
-     the probe count is the session's own sink's; ten long gaps (9 fields each, the push's timestamp unread):
+     the probe count is the session's own sink's; framedrop FALSE on the factory "vpudec" only, a decoder without
+     the property untouched, the outcome on the session's record (vdrop=off, miss, -); ten long gaps (9 fields each, the push's timestamp unread):
      written whole with the car's 4096-byte line, and nothing written (no cut line, no write past the buffer) when
      built with a smaller line buffer
 Arrival gaps are checked against the driver's own clock, not against the planned sleeps: the driver records
@@ -621,10 +622,11 @@ def video_case(args, work, report, need):
     need(s1.get("vidmon") == "1" and s1.get("resolved") == "1" and s1.get("pub") == "thread" and num(s1, "sid") == 1 and num(s1, "ended") == 1
          and num(s1, "frames") == len(first) and num(s1, "bytes") == sum(map(len, first))
          and num(s1, "keys") == 2 and num(s1, "frame_max") == 50000 and num(s1, "starts") == 0
-         and num(s1, "fails") == 0 and num(s1, "probe") == 1 and num(s1, "out") == len(first),
+         and num(s1, "fails") == 0 and num(s1, "probe") == 1 and num(s1, "out") == len(first)
+         and s1.get("vdrop") == "-",
          f"V session 1 at its deinit: {len(first)} frames in and at the display sink, {sum(map(len, first))} "
          f"bytes, 2 key frames, largest 50000, no start (the driver's play has no player: the stock play refuses "
-         f"it, rc=1; a play the stock takes counts, host case VH), no failed push: {s1}")
+         f"it, rc=1; a play the stock takes counts, host case VH), no failed push, no decoder made (vdrop=-: the stand-in pipeline has none; the real one is waa/tests/vpudec): {s1}")
     oworst = [list(map(int, w.split("/"))) for w in s1.get("oworst", "-").split(",") if w != "-"]
     need(num(s1, "out_max") >= 450 and oworst and oworst[0][1] == num(s1, "out_max") and len(oworst) <= 10
          and num(s1, "out_gap500") <= num(s1, "out_gap250") <= num(s1, "out_gap100") and num(s1, "out_gap100") >= 1,

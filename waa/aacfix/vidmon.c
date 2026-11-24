@@ -1,8 +1,9 @@
-/* vidmon: read-only measurement of the stock VIDEO path in aap_service (NA 74.00.324A), part of
- * libwaa-aacfix.so (aacfix.c is the audio adapter). Contract: README.md "Video measurement".
+/* vidmon: measurement of the stock VIDEO path in aap_service (NA 74.00.324A), part of libwaa-aacfix.so
+ * (aacfix.c is the audio adapter), and the decoder's display drop switched off. Contract: README.md "Video
+ * measurement", "Decoder display drop".
  *
- * Nothing here changes what the stock player gets: every hook calls the next definition with the same
- * arguments and returns its value; a missing next definition returns the stock function's own failure
+ * Apart from the decoder's framedrop property, nothing here changes what the stock player gets: every hook calls the
+ * next definition with the same arguments and returns its value; a missing next definition returns the stock function's own failure
  * code. The stock video path (libaap_vdplayer.so, checked in its disassembly):
  *   aap_service -> aap_plat_vplayer_process_data(handle, data, size, u64 ts) -> (its PLT)
  *   gst_media_video_player_appsrc_push_buffer(player, hi, data, size, u64 ts): copies the bytes into a
@@ -16,7 +17,9 @@
  *       stock receiver puts its own dequeue time there, not the phone's (and the stock push does not use it)
  *   gst_element_factory_make                   for the factory "mfw_v4lsink" only: a buffer probe on the
  *       new sink's "sink" pad that takes the time of each decoded frame reaching the display sink and
- *       returns TRUE (the buffer passes untouched); any other factory: untouched
+ *       returns TRUE (the buffer passes untouched); for the factory "vpudec" (the i.MX decoder) only: its
+ *       property framedrop set FALSE (README "Decoder display drop": the one change this file makes); any other
+ *       factory: untouched
  *   gst_media_video_player_play                a (re)start: the next frame closes no gap
  *   gst_media_video_player_deinit              the session's end: ended=1, the record kept aside for the
  *       publisher (E); the next frame or play starts a new record (sid+1)
@@ -46,6 +49,7 @@
 #define EXPORT __attribute__((visibility("default")))
 #define VD_LIB "libaap_vdplayer.so"
 #define GST_LIB "libgstreamer-0.10.so.0"
+#define GOBJ_LIB "libgobject-2.0.so.0"
 enum { SECS = 64, RECENT = 128, WORST = 10, BIG = 32768 };
 #ifndef VIDMON_LINE /* the state line's buffer; only the host test (waa/tests/aacfix/host_video.c) makes it smaller */
 #define VIDMON_LINE 4096
@@ -57,13 +61,22 @@ typedef void *(*make_fn)(const char *, const char *);
 typedef void *(*pad_fn)(void *, const char *);
 typedef unsigned long (*probe_fn)(void *, void *, void *);
 typedef void (*unref_fn)(void *);
+typedef void *(*findprop_fn)(void *, const char *);
+typedef void (*gobj_fn)(void *, const char *, ...);
 static vpush_fn n_push;
 static vcall_fn n_play, n_deinit;
 static make_fn n_make;
 static pad_fn n_pad;
 static probe_fn n_probe;
 static unref_fn n_unref;
+static findprop_fn n_find;
+static gobj_fn n_set, n_get;
 static unsigned g_probes; /* display probes installed since the last deinit: this session's sink (v_mx) */
+/* the decoder's display drop since the last deinit (v_mx): no decoder made, framedrop set FALSE, no such property,
+ * not done (a GObject call missing or the property still TRUE) */
+enum { VD_NONE, VD_OFF, VD_MISS, VD_ERROR };
+static const char *const vdrop_word[] = {"-", "off", "miss", "error"};
+static unsigned g_vdrop;
 
 struct gap { long long at, quiet; unsigned gap, size, bf, bb, af, ab, key; };
 struct side { unsigned frames, g100, g250, g500, max, n; long long at, prev; struct gap w[WORST]; };
@@ -96,7 +109,7 @@ static int q_want;
 static pthread_once_t q_once = PTHREAD_ONCE_INIT;
 static int q_running; /* the publisher thread exists (set once, before the first wake-up) */
 static struct vstate S, E;
-static unsigned s_probes, e_probes;
+static unsigned s_probes, e_probes, s_vdrop, e_vdrop;
 int waa_state_write(const char *name, const char *buf, size_t n); /* state.c */
 static int e_pending, v_force; /* v_mx: E waits for its publication; a play asked for one */
 
@@ -126,6 +139,9 @@ __attribute__((constructor)) static void vresolve(void)
     n_pad = (pad_fn)next_of(GST_LIB, "gst_element_get_static_pad");
     n_probe = (probe_fn)next_of(GST_LIB, "gst_pad_add_buffer_probe");
     n_unref = (unref_fn)next_of(GST_LIB, "gst_object_unref");
+    n_find = (findprop_fn)next_of(GOBJ_LIB, "g_object_class_find_property");
+    n_set = (gobj_fn)next_of(GOBJ_LIB, "g_object_set");
+    n_get = (gobj_fn)next_of(GOBJ_LIB, "g_object_get");
     V.sec = V.pub_sec = -1;
     errno = e;
 }
@@ -204,7 +220,7 @@ static int list(char *b, size_t cap, const unsigned *v, unsigned div)
 static void snap_locked(void)
 {
     memcpy(&S, &V, offsetof(struct vstate, recent));
-    s_probes = g_probes;
+    s_probes = g_probes, s_vdrop = g_vdrop;
     V.pub_sec = V.sec;
 }
 /* p_mx held, v_mx not: S as the state line. Errors are ignored: the measurement never stands in the video's way. */
@@ -219,11 +235,11 @@ static void write_snap(void)
 #define ADD(x) do { at += (x); if (at >= (int)sizeof b - 1) return; } while (0)
     int at = 0;
     ADD(snprintf(b, sizeof b,
-        "vidmon=1 pid=%d resolved=%d pub=%s probe=%u sid=%u ended=%u starts=%u frames=%u out=%u bytes=%llu keys=%u "
+        "vidmon=1 pid=%d resolved=%d pub=%s probe=%u vdrop=%s sid=%u ended=%u starts=%u frames=%u out=%u bytes=%llu keys=%u "
         "fails=%u frame_max=%u gap100=%u gap250=%u gap500=%u gap_max=%u gap_at=%lld out_gap100=%u out_gap250=%u "
         "out_gap500=%u out_max=%u out_at=%lld first_ms=%lld last_ms=%lld sec=%lld fin=",
         (int)getpid(), n_push && n_play && n_deinit && n_make && n_pad && n_probe && n_unref,
-        q_running ? "thread" : "edges", s_probes, S.sid, S.ended,
+        q_running ? "thread" : "edges", s_probes, vdrop_word[s_vdrop], S.sid, S.ended,
         S.starts, S.in.frames, S.out.frames, S.bytes, S.keys, S.fails, S.frame_max, S.in.g100, S.in.g250,
         S.in.g500, S.in.max, S.in.at, S.out.g100, S.out.g250, S.out.g500, S.out.max, S.out.at, S.first_ms,
         S.last_ms, S.sec));
@@ -266,7 +282,7 @@ static void publish_due(void)
         int due = 1;
         if (e_pending) {
             memcpy(&S, &E, offsetof(struct vstate, recent));
-            s_probes = e_probes;
+            s_probes = e_probes, s_vdrop = e_vdrop;
             e_pending = 0;
         } else if (V.sid && (V.sec != V.pub_sec || v_force)) {
             snap_locked();
@@ -441,11 +457,11 @@ EXPORT int gst_media_video_player_deinit(void *p, int hi, int a, int b)
     if (due) { /* this record, before a next frame can start the next one; published by the publisher */
         V.ended = 1;
         memcpy(&E, &V, offsetof(struct vstate, recent));
-        e_probes = g_probes;
+        e_probes = g_probes, e_vdrop = g_vdrop;
         e_pending = 1;
         V.pub_sec = V.sec, v_force = 0; /* E is this record's last publication */
     }
-    g_probes = 0; /* the next session's pipeline makes its own sink */
+    g_probes = 0, g_vdrop = VD_NONE; /* the next session's pipeline makes its own sink and decoder */
     pthread_mutex_unlock(&v_mx);
     if (due) publish_ask(1);
     errno = e;
@@ -471,10 +487,35 @@ static int shown(void *pad, void *buf, void *user)
     errno = e;
     return 1; /* TRUE: the buffer passes */
 }
+/* The decoder (vpudec, gst-fsl-plugins 3.0.5): framedrop FALSE. Its QoS handler then only passes the event upstream:
+ * it no longer picks a drop policy from the sink's lateness, so its output step pushes every decoded picture (with
+ * the stock TRUE and the lateness 0 a sync=FALSE sink reports, every 8th picture was never shown) and the VPU's skip
+ * mode stays off. Only a writable boolean "framedrop" is set; anything else is left alone. A new element, not yet in a
+ * pipeline: no other thread sees it. */
+static unsigned drop_off(void *el)
+{
+    if (!n_find || !n_set || !n_get) return VD_ERROR;
+    /* GParamSpec's head: its instance's class, name, flags, value type; the element's first word is its class */
+    const struct { void *cls; const char *name; int flags; unsigned long type; } *ps = n_find(*(void **)el, "framedrop");
+    if (!ps || ps->type != 5ul << 2 /* G_TYPE_BOOLEAN */ || (ps->flags & 0xa) != 0x2 /* WRITABLE, not CONSTRUCT_ONLY */)
+        return VD_MISS;
+    int on = 1;
+    n_set(el, "framedrop", 0, (void *)0);
+    n_get(el, "framedrop", &on, (void *)0);
+    return on ? VD_ERROR : VD_OFF;
+}
 EXPORT void *gst_element_factory_make(const char *factory, const char *name)
 {
     if (!n_make) return 0;
     void *el = n_make(factory, name);
+    if (el && factory && !strcmp(factory, "vpudec")) {
+        int e = errno;
+        unsigned st = drop_off(el);
+        pthread_mutex_lock(&v_mx);
+        g_vdrop = st;
+        pthread_mutex_unlock(&v_mx);
+        errno = e;
+    }
     if (el && factory && !strcmp(factory, "mfw_v4lsink") && n_pad && n_probe && n_unref) {
         int e = errno;
         void *pad = n_pad(el, "sink"); /* a new reference: the probe stays with the pad, the element owns it */

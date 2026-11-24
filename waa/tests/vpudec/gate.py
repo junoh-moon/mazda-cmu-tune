@@ -1,0 +1,103 @@
+"""vpudec gate: the stock i.MX decoder element's periodic display drop, and the preload's cure (waa/aacfix/vidmon.c,
+README "Decoder display drop"), on the REAL stock plugin (usr/lib/gstreamer-0.10/libmfw_vpu.so, pinned by
+stock.sha256) under qemu-user. fixture.c says what runs and what is substituted (no VPU, no decode: the output step
+of each decoded picture is called directly; the QoS event and every picture go through the element's own src pad).
+
+The stock player's sink (mfw_v4lsink, sync=FALSE) answers every rendered buffer with a QoS event of lateness 0
+(GStreamer 0.10 basesink; the analysis behind this gate: private research deep-20261124). Each case sends one QoS
+event, then N pictures; the pictures are numbered over the whole run.
+
+  D  no preload: the element as the stock makes it: framedrop TRUE, framedrop-level-mask 0x3ff
+     D0  lateness 0: N - N/8 pictures out; every 8th (8, 16, ...) goes the drop path; the decoder's skip mode is not
+         set (no VPU_DecConfig)
+     D1  lateness 2.5 s (over 2 s): every 4th picture dropped, and the decoder set to skip mode 2 (skip B pictures)
+     D2  lateness 0.3 s (over 0.2 s): no picture dropped, skip mode 2 kept (no new call)
+     D3  lateness -11 ms (early): no picture dropped, skip mode back to 0 (one call)
+  P  the preload (the real libwaa-aacfix.so, built by its Makefile) in front of the same process: the element made by
+     gst_element_factory_make("vpudec") comes out with framedrop FALSE (the mask left at 0x3ff); the same four
+     events: every picture out, and the decoder's skip mode never touched
+"""
+import argparse
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+
+HERE = Path(__file__).resolve().parent
+AACFIX = HERE.parent.parent / "aacfix"
+ARM = ["-std=gnu99", "-O1", "-Wall", "-Wextra", "-Werror", "-march=armv7-a", "-mfpu=neon", "-mfloat-abi=softfp",
+       "-marm"]
+N = 80
+LATE = (0, 2500000, 300000, -11000)  # us
+
+
+def run(args, work, preload):
+    (work / "env.sh").write_text(
+        "export HOME=/tmp LD_LIBRARY_PATH=/jci/lib:/usr/lib:/lib GST_REGISTRY=/tmp/fixture.registry "
+        f"GST_PLUGIN_SYSTEM_PATH= GST_PLUGIN_PATH= LD_PRELOAD={'/tmp/libwaa-aacfix.so' if preload else ''}\n"
+        'exec "$@"\n')
+    cmd = [args.proot, "-r", str(args.stock), "-w", "/tmp", "-b", f"{work}:/tmp", "-b", "/dev/null", "-b", "/proc",
+           "-q", args.qemu, "/bin/sh", "/tmp/env.sh", "/tmp/fixture", str(N), *map(str, LATE)]
+    r = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+    out = [x for x in r.stdout.splitlines() if x.startswith("TEST ")]
+    if "TEST end" not in out:
+        raise RuntimeError(f"the fixture did not finish (rc={r.returncode}):\n{r.stdout[-1500:]}{r.stderr[-1500:]}")
+    made = dict(kv.split("=") for kv in out[0].split()[2:])
+    rows = [dict(kv.split("=", 1) for kv in x.split()[2:]) for x in out if x.startswith("TEST qos ")]
+    return made, rows, "\n".join(out)
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    for n in ("stock", "qemu", "proot", "cross"):
+        ap.add_argument("--" + n, required=True)
+    args = ap.parse_args()
+    args.stock = Path(args.stock).resolve()
+    fails = []
+
+    def need(cond, what):
+        print(("PASS " if cond else "FAIL ") + what, flush=True)
+        if not cond:
+            fails.append(what.split()[0])
+
+    with tempfile.TemporaryDirectory(prefix="waa-vpudec-") as name:
+        work = Path(name)
+        lib = args.stock / "usr/lib"
+        subprocess.run([args.cross + "gcc", *ARM, "-rdynamic", "-o", str(work / "fixture"), str(HERE / "fixture.c"),
+                        "-Wl,--no-as-needed",
+                        *[str(lib / n) for n in ("libgstreamer-0.10.so.0", "libgobject-2.0.so.0", "libglib-2.0.so.0")],
+                        "-ldl", "-Wl,--allow-shlib-undefined",
+                        f"-Wl,-rpath-link,{lib}:{args.stock}/lib:{args.stock}/jci/lib"], check=True)
+        subprocess.run(["make", "-s", "-C", str(AACFIX), f"OUT={work}", f"CROSS_COMPILE={args.cross}"], check=True)
+
+        made, rows, text = run(args, work, False)
+        print(text, flush=True)
+        num = lambda row, k: int(row.get(k, -1))
+        every = lambda step, first, n: ",".join(str(x) for x in range(first, first + n) if x % step == 0)
+        need(made == {"framedrop": "1", "mask": "0x3ff"} and len(rows) == 4,
+             f"D the stock element: framedrop TRUE, framedrop-level-mask 0x3ff: {made}")
+        d0, d1, d2, d3 = rows + [{}] * (4 - len(rows))
+        need(num(d0, "pushed") == N - N // 8 and num(d0, "dropped") == N // 8 and d0.get("at") == every(8, 1, N)
+             and num(d0, "config") == 0,
+             f"D0 lateness 0: {N - N // 8} of {N} pictures out, every 8th dropped, no skip mode set: {d0}")
+        need(num(d1, "pushed") == N - N // 4 and d1.get("at") == every(4, N + 1, N) and num(d1, "config") == 1
+             and num(d1, "mode") == 2,
+             f"D1 lateness 2.5 s: every 4th picture dropped, the decoder set to skip mode 2: {d1}")
+        need(num(d2, "pushed") == N and num(d2, "dropped") == 0 and num(d2, "config") == 0,
+             f"D2 lateness 0.3 s: no picture dropped, skip mode 2 kept: {d2}")
+        need(num(d3, "pushed") == N and num(d3, "dropped") == 0 and num(d3, "config") == 1 and num(d3, "mode") == 0,
+             f"D3 lateness -11 ms: no picture dropped, skip mode back to 0: {d3}")
+
+        made, rows, text = run(args, work, True)
+        print(text, flush=True)
+        need(made == {"framedrop": "0", "mask": "0x3ff"} and len(rows) == 4,
+             f"P with the preload: the element made with framedrop FALSE, the mask untouched: {made}")
+        need(all(num(x, "pushed") == N and num(x, "dropped") == 0 and num(x, "config") == 0 for x in rows),
+             f"P every picture out at lateness {', '.join(f'{x} us' for x in LATE)}, the skip mode never set: "
+             f"{[(x.get('pushed'), x.get('config')) for x in rows]}")
+    print(("VPUDEC FAIL " + " ".join(fails)) if fails else "VPUDEC PASS", flush=True)
+    return 1 if fails else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -349,7 +349,8 @@ record and its second word, the push also the data, size and a 64-bit timestamp 
   the stock receiver puts its own dequeue time there, not the phone's, and the stock push does not use it.
 - `gst_element_factory_make`: for the factory `mfw_v4lsink` only (the stock display sink, `sync=FALSE`) a buffer
   probe on the new sink's `sink` pad that takes the time of each decoded frame reaching it and returns TRUE (the
-  buffer passes untouched); every other element is made untouched.
+  buffer passes untouched); for the factory `vpudec` only (the decoder) its `framedrop` property set FALSE ("Decoder
+  display drop" below: the one change of this file); every other element is made untouched.
 - `gst_media_video_player_play`: a (re)start, the next frame closes no gap. `gst_media_video_player_deinit`: the
   record ends (`ended=1`) and is kept apart for its publication; the next frame or play starts a new record
   (`sid`+1). Frames still reaching the display after a deinit belong to no record.
@@ -389,9 +390,9 @@ try-lock; `v_mx` and `q_mx` are held only for a copy or a flag (VH forks during 
 and deinit in the child); no `pthread_atfork`. A process that exits during a write leaves `video.tmp`: the next
 start's first publication truncates and replaces it (`O_CREAT|O_TRUNC|O_NOFOLLOW`; VH).
 `starts` counts the plays the stock play took; `probe` counts the display probes installed since the last deinit
-(the session's own sink). The line holds the
+(the session's own sink); `vdrop` is the decoder's display drop of the session ("Decoder display drop"). The line holds the
 session counts (`frames out bytes keys fails frame_max gap100 gap250 gap500 gap_max gap_at out_gap100 out_gap250
-out_gap500 out_max out_at first_ms last_ms starts sid ended probe`), the per-second lists of the latest 64 seconds
+out_gap500 out_max out_at first_ms last_ms starts sid ended probe vdrop`), the per-second lists of the latest 64 seconds
 ending at `sec` (`fin fout kib fmax`: frames in, frames shown, KiB, largest message in KiB) and the ten longest gaps
 (`worst=at/gap/size/before_frames/before_kib/after_frames/after_kib/key/quiet,...`, `oworst=at/gap,...`), and the
 busiest 500 ms of the current and the previous clock minute by bytes (`burst=minute/at/frames/bytes_kib/arrival_ms,...`:
@@ -404,10 +405,62 @@ a deinit, up to a second of them waits for it.
 
 Gate: case V of `waa/tests/aacfix/run.sh` drives the stock push under qemu-user (the stock init needs the i.MX
 decoder and sink, so the driver's appsrc feeds a filesink registered under the name `mfw_v4lsink`); case VH runs
-`vidmon.c` on the host with the two hooks on two threads and a stalled state directory. Not covered:
-the real `vpudec` and `mfw_v4lsink` (whether the probe sits on the car's sink pad shows as `probe=1` and `out` > 0
+`vidmon.c` on the host with the two hooks on two threads and a stalled state directory. Not covered here:
+the real `vpudec` (its drop and the hook's setting on it: `waa/tests/vpudec`, "Decoder display drop") and `mfw_v4lsink` (whether the probe sits on the car's sink pad shows as `probe=1` and `out` > 0
 in the car's rows), the phone's real messages (whether they start with an Annex B start code: `keys` > 0), and the
 cost on the i.MX6.
+
+## Decoder display drop (`vidmon.c`)
+
+What it changes: one property of the stock decoder element, `framedrop` of `vpudec` (gst-fsl-plugins 3.0.5,
+`usr/lib/gstreamer-0.10/libmfw_vpu.so`): stock TRUE, set FALSE. Why: on the first drive (2026-11-24) the display sink
+got exactly 7 of every 8 arriving frames, every minute (`video` rows `frames=45815/40082`). The stock pipeline
+(`libaap_vdplayer.so` `gst_media_video_player_init` 0x1f30: `appsrc ! queue ! capsfilter ! vpudec ! mfw_v4lsink`,
+the decoder with `frame-plus=2 low-latency=TRUE`, the sink with `sync=FALSE`) never sets the two drop properties
+(`framedrop` TRUE, `framedrop-level-mask` 0x3ff by the plugin's own defaults; the car's rootfs has no
+`/usr/share/gst-fsl-plugins.conf` that the element's init would read them from). The decoder's upstream event handler
+(0x3b28) takes the sink's QoS events: at 0x3b78 it reads `framedrop` (element +0x188) and, when FALSE, only passes the
+event upstream and returns. When TRUE it turns the lateness (µs) into a policy at +0x21c: below -9,999 µs 0, up to
+200,000 µs 7, above 0x200, above 2,000,000 µs 0x203; it masks the policy with `framedrop-level-mask` (+0x190, read
+only there) and sets the VPU's skip mode from bits 0x100/0x200 (`VPU_DecConfig`, mode 1/2; the handler never produces
+0x100, so mode 2, skip B pictures, above 200 ms). The output step of each decoded picture (0x3524) counts the pictures
+(64 bits) and, when the policy's low byte is nonzero and `count & low byte` is 0, returns without `gst_pad_push`
+(0x39bc): with 7 every 8th picture is never shown, with 3 (above 2 s) every 4th. A `sync=FALSE` sink in GStreamer
+0.10 sends a QoS event with lateness 0 for every rendered buffer, so the policy is 7 from the first frame for the
+whole pipeline, whatever the stream, the window or the transport (private research deep-20261124: the rootfs's
+gst-launch under qemu, `gst_base_sink_send_qos ... diff 0` per buffer; the stock sink object reports `sync=0 qos=1`).
+
+Why `framedrop` and not the mask's low byte: FALSE stops the handler at its first test, so neither the display drop
+nor the VPU skip mode can be chosen, whatever lateness arrives; clearing the low byte (0x300) would stop the display
+drop but leave the handler setting skip mode 2 above 200 ms (harmless for the Baseline stream the receiver asks for,
+which has no B pictures, but a decoder reconfiguration from a lateness that `sync=FALSE` does not measure). The two
+properties are plain option fields (gst-fsl's `gstsutils_options_set_option` stores the value at element+0x174+offset
+and does nothing else; its get reads them back); nothing else in the decoder's code reads +0x188 or +0x190. The policy and skip mode start at 0 and
+are reset to 0 by the element's state change (0x75f0), and set nowhere but in that handler, so the element made with
+FALSE never drops a picture for QoS. Not changed: the separate frame-rate guard in the output step (0x3558, +0x210
+against +0x180), which the QoS path does not set.
+
+How: in the `gst_element_factory_make` hook, after the stock call, for the factory `vpudec` only: when the new
+element's class has a writable, not construct-only, boolean `framedrop` (`g_object_class_find_property`), `g_object_set`
+it FALSE and read it back; a missing property changes nothing. The element is new, not yet in a pipeline. The GObject
+calls are resolved like the others (the next definition, else the loaded `libgobject-2.0.so.0`). Every video session
+of the process gets it, a wired one included: a wireless start's aap_service also serves a USB session after a
+takeover and makes a new pipeline per session through the same call; telling the two apart would need the transport
+in the player, which the call does not have. In a wired session it removes the same drop.
+
+Cost: one picture more in eight reaches the display: at the phone's 60 frames a second up to 60 instead of 52.5
+decoded pictures a second go to `mfw_v4lsink` (V4L2 queue and IPU), at 30 instead of 26.25. The decode work is the
+same (the dropped pictures were decoded too). Not measured on the i.MX6: the minute `cpu` row and `out` per second
+will show it.
+
+State: `vdrop=` on the video state line, per session (reset at the deinit like `probe`): `off` (set FALSE and read
+back FALSE), `miss` (no such property: nothing done), `error` (a GObject call missing, or still TRUE after the
+set), `-` (the session made no decoder yet). The daemon prints it on `video_first` and `video_session`. With it,
+`out`/`in` per minute (`frames=<in>/<out>`) should be about 1.0 (up to a second in flight); before it, 0.875.
+Gates: `waa/tests/vpudec/run.sh` (the real plugin under qemu-user: the stock element drops every 8th picture at
+lateness 0, every 4th above 2 s with skip mode 2, none when early; made through the preload: FALSE, every picture,
+skip mode never set; `gate.py` and `fixture.c` say what is substituted: no VPU, no decode); the hook on the host:
+`waa/tests/aacfix` case VH (only `vpudec`, the missing property, the state words).
 
 ## Video window (`vwin.c`)
 

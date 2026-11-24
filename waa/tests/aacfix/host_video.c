@@ -30,6 +30,9 @@ extern int gst_media_video_player_play(void *p, int hi, int a, int b);
 extern void vstandin_play_ret(int r);
 extern void *gst_element_factory_make(const char *factory, const char *name);
 extern void *vstandin_probe(void);
+extern void vstandin_drop_prop(int has);
+extern unsigned vstandin_sets(void);
+extern void *vstandin_set_on(void);
 typedef int (*probe_cb)(void *pad, void *buf, void *user);
 
 static const char *dir;
@@ -275,6 +278,45 @@ static void play_and_probe(probe_cb shown)
     printf("ok a refused play is no start; the probe count is the session's own sink's\n");
 }
 
+/* the decoder's display drop (README "Decoder display drop"): the factory "vpudec" gets framedrop=FALSE, set once on
+ * that element, and no other element is touched; a decoder whose class has no such property is left alone; the
+ * session's record names the outcome (vdrop=off, miss; "-" when the session made no decoder) */
+static const char *line(void);
+static void decoder_drop(void)
+{
+    long long sid = next_sid++;
+    unsigned before = vstandin_sets();
+    gst_element_factory_make("appsrc", "src"), gst_element_factory_make("queue", "q");
+    gst_element_factory_make("capsfilter", "caps");
+    unsigned others = vstandin_sets() - before;
+    struct { void *cls; int framedrop; } *dec = gst_element_factory_make("vpudec", "dec");
+    push(0);
+    gst_media_video_player_deinit((void *)1, 0, 0, 0);
+    ended(sid);
+    CHECK(others == 0 && vstandin_sets() - before == 1 && vstandin_set_on() == (void *)dec && dec->framedrop == 0,
+          "framedrop not set FALSE on vpudec only: %u sets on other elements, %u in all, framedrop=%d", others,
+          vstandin_sets() - before, dec->framedrop);
+    CHECK(strstr(line(), " vdrop=off "), "the session's record does not say vdrop=off: %s", line());
+    sid = next_sid++;
+    vstandin_drop_prop(0);
+    before = vstandin_sets();
+    dec = gst_element_factory_make("vpudec", "dec");
+    push(0);
+    gst_media_video_player_deinit((void *)1, 0, 0, 0);
+    ended(sid);
+    vstandin_drop_prop(1);
+    CHECK(vstandin_sets() == before && dec->framedrop == 1, "a decoder without the property was touched: %u sets",
+          vstandin_sets() - before);
+    CHECK(strstr(line(), " vdrop=miss "), "the session's record does not say vdrop=miss: %s", line());
+    sid = next_sid++;
+    push(0);
+    gst_media_video_player_deinit((void *)1, 0, 0, 0);
+    ended(sid);
+    CHECK(strstr(line(), " vdrop=- "), "a session without a decoder of its own: %s", line());
+    printf("ok framedrop=FALSE on vpudec only (vdrop=off); a decoder without the property untouched (vdrop=miss); a "
+           "session without a decoder says vdrop=-\n");
+}
+
 /* the frames of the publisher's stack stay in its pages (detect_stack_use_after_return would move them to the heap) */
 const char *__asan_default_options(void);
 const char *__asan_default_options(void) { return "detect_stack_use_after_return=0"; }
@@ -454,6 +496,7 @@ int main(int argc, char **argv)
     play_deinit_not_held();
     forked_child();
     play_and_probe(shown);
+    decoder_drop();
     play_only();
     extreme(argc > 2 && !strcmp(argv[2], "small"));
     stack_margin();

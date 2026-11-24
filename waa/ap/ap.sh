@@ -971,7 +971,13 @@ printf '%s %s %s\n' "$owner" "$$" "$born" > "$s/ready.tmp" && mv "$s/ready.tmp" 
 now; ready_to=$now_ms
 start_ms=-; [ -z "$radio_from" ] || [ -z "$ready_to" ] || start_ms=$((ready_to - radio_from))
 be=0; [ "$profile" != tuned ] || be=$txop_be   # the phone's best-effort TXOP this AP advertises
-log "ready at uptime $now_up, bssid=$bssid ip=$ip channel=$actual_chan start_ms=$start_ms mark_ms=$mark_ms txop_be=$be"
+# hostapd's low-ack rule: on the driver's report of a station after 100 failed frames hostapd may
+# disassociate it ("disconnected due to excessive missing ACKs"), a liveness rule inside the receiver's
+# tolerance. The stock hostapd 2.6 accepts disassoc_low_ack and its default is 0 (off): its BSS defaults
+# leave the field of the zero-allocated configuration alone, and the low-ack handler tests that field
+# before it disassociates. Neither file sets it; the row names the value in force.
+low_ack=$(sed -n 's/^disassoc_low_ack=//p' "$s/hostapd.conf" 2>/dev/null); [ -n "$low_ack" ] || low_ack=0
+log "ready at uptime $now_up, bssid=$bssid ip=$ip channel=$actual_chan start_ms=$start_ms mark_ms=$mark_ms txop_be=$be low_ack=$low_ack"
 if [ -n "${WAA_GUARD:-}" ]; then
     # In daemon mode this single long-lived native guard performs no periodic forks.
     read -r dhcp_pid unused < "$s/dhcp.child" || die 'missing DHCP identity'

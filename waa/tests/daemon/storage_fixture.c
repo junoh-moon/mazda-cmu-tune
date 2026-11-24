@@ -519,7 +519,8 @@ int main(int argc, char **argv)
             note("radio sta=1 sig=-83 txr=72.2 ina=40 mcs=7 sgi=1 noise=-92 rtt=3.835/29.013/92.478 rx=3/3");
         }
         /* The end as the car wrote it (daemon.log lines 854-903 of that session, at their lengths), with
-           this build's stream rows and the channel-switch probe at teardown; 42 s after the last minute. */
+           this build's stream rows and the channel-switch probe's two rows (and its ap_cmd row: it takes
+           more than a second) before the session's end; 42 s after the last minute. */
         for (int second = 0; second < 42; second++) {
             int64_t until = INT64_MAX;
             now += 1000;
@@ -541,12 +542,14 @@ int main(int argc, char **argv)
         car_row("stream-aac", 202);
         car_row("stream_verdict", 95);
         car_row("stream_lowered", 80);
+        car_row("ap chsw_probe", 228);
+        car_row("ap chsw_link", 82);
+        car_row("ap_cmd", 38);
         car_row("finish", 182);
         for (int i = 0; i < 7; i++)
             car_row("bca", 63);
         car_row("ap_cmd", 38);
         car_row("ap", 44);
-        car_row("ap chsw_probe", 120);
         car_row("ap sta_summary", 128);
         car_row("ap teardown", 112);
         car_row("ap teardown_kernel", 60);

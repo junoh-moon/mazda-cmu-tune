@@ -43,7 +43,7 @@ static pid_t launch(const char *action, int out)
     if (!p) {
         if (setpgid(0, 0))
             _exit(126);
-        int up = !strcmp(action, "up");
+        int up = !strcmp(action, "up"), chsw = !strcmp(action, "chsw");
         /* Also cover the interval before ap.sh starts the native guard.
            Its TERM trap requests release and its EXIT trap unwinds the journal. */
         if (up) {
@@ -56,7 +56,8 @@ static pid_t launch(const char *action, int out)
             _exit(126);
         close(input);
         close(out);
-        if (up) {
+        if (up || chsw) {
+            /* the native guard (up) and the channel-switch sender (chsw) are this executable */
             char self[1024];
             ssize_t n = readlink("/proc/self/exe", self, sizeof self - 1);
             if (n <= 0 || n >= (ssize_t)sizeof self - 1)
@@ -64,7 +65,10 @@ static pid_t launch(const char *action, int out)
             self[n] = 0;
             if (setenv("WAA_GUARD", self, 1))
                 _exit(126);
-            execl(script, script, "up", "6", "5288", (char *)NULL);
+            if (up)
+                execl(script, script, "up", "6", "5288", (char *)NULL);
+            else
+                execl(script, script, action, (char *)NULL);
         } else
             execl(script, script, action, (char *)NULL);
         _exit(127);
@@ -258,10 +262,8 @@ int ap_worker_alive(void)
 int ap_release_journal(void)
 {
     char output[512];
-    /* ap.sh "down" waits 35 s for the supervisor's teardown (waa/ap/README.md: the probe only
-       while what is left of that wait holds it at its 8 s cap and the teardown after it, counted
-       from what the session owns: with the phone, both rules and the address 23 bounded calls and
-       30 s in all); 5 s more for its start and its own cleanup. A teardown whose utilities hang
+    /* ap.sh "down" waits 35 s for the supervisor's teardown (with the phone, both rules and the
+       address about 23 bounded calls and 22 s); 5 s more for its start and its own cleanup. A teardown whose utilities hang
        outlasts that wait: "down" fails and ap_down waits for the cleanup while it holds its lock
        (AP_CLEANUP_WAIT_MS) before retiring it. stop_waa.sh waits 100 s for the stop entry and 120 s
        for the daemon; ap_down's worst case fits the first with a second to spare (adv14 B-2, adv14c
@@ -271,6 +273,24 @@ int ap_release_journal(void)
     if (rc)
         note("ap_down_failed rc=%d", rc);
     return rc;
+}
+
+/* The channel-switch probe (waa/ap/README.md "Channel switch probe"): ap.sh decides whether it runs
+   (an owner's stop of a ready AP with one phone, once per CMU start) and bounds it at 8 s, plus 1 s
+   for the car's timeout watcher. Before the session ends and before "down"; its rows go to the log. */
+enum { AP_CHSW_MS = 9000 };
+void ap_chsw(void)
+{
+    char output[1024];
+    command("chsw", AP_CHSW_MS, output, sizeof output);
+    for (char *line = output, *end; *line; line = end) {
+        end = line + strcspn(line, "\n");
+        if (*end)
+            *end++ = 0;
+        /* only the helper's own rows, as read_logs */
+        if (!strncmp(line, "waa-ap: ", 8))
+            note("ap %s", line + 8);
+    }
 }
 
 /* At a cold boot the AP's private run directory does not exist (/var is /tmp/var, a RAM disk on

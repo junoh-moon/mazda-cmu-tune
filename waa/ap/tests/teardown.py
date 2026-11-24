@@ -107,218 +107,168 @@ with tempfile.TemporaryDirectory(prefix="waa-ap-teardown-") as tmp:
     assert (t["stations_before"], t["deauth"], t["stations_after"]) == ("unknown", "ok", "unknown"), t
     assert took < 20, took
 
-    # ---- The channel-switch probe (README "Channel switch probe") ----------
-    # An owner's stop (stop_waa.sh's daemon.stop: SAVE LOGS, TURN OFF, INSTALL,
-    # REMOVE) of a ready AP with the phone joined tries TI's AP channel switch
-    # once per CMU start, before the drain, and writes one row.
+    # ---- No bare channel switch (README "Channel switch probe") -------------
+    # v1.6.4 sent TI's AP switch (nl80211 command 103) here, at an owner's stop (stop_waa.sh's
+    # daemon.stop) with the phone joined, without the switch announcement in the beacon: the
+    # firmware stays armed and never moves, and mac80211 keeps the host's transmit queues stopped
+    # for the rest of the boot (deep-20261124/ch). The stop now sends no switch request and writes
+    # no probe row; the teardown is the same.
     (d / "bin/waa-daemon").symlink_to(Path(__file__).with_name("fake-daemon.py"))
     (d / "state").mkdir(mode=0o700)
     owner = dict(env, WAA_GUARD=str(d / "bin/waa-daemon"), WAA_STATE=str(d / "state"))
-    stop = ("state/daemon.stop", "")
     arp = ("net/arp", "IP address       HW type     Flags       HW address            Mask     Device\n"
            f"{PHONE_IP}   0x1         0x2         {PHONE}     *        wlan0\n")
-    mark = d / "ap/chsw.done"
-
-    def probe(rows):
-        found = [line for line in rows.splitlines() if line.startswith("waa-ap: chsw_probe ")]
-        assert len(found) == 1, rows
-        return dict(word.partition("=")[::2] for word in found[0].split()[2:])
-
-    def no_probe(rows, since):
+    for phone in (True, False):
+        since = len((d / "calls").read_text())
+        rows, _ = session(d, owner, [("state/daemon.stop", ""), arp], phone=phone)
         assert "chsw_probe" not in rows, rows
-        assert "--ch-switch-probe" not in (d / "calls").read_text()[since:], since
+        assert "--ch-switch-probe" not in (d / "calls").read_text()[since:]
+        assert not (d / "ap/chsw.done").exists()
+        if phone:
+            t = row(rows, "teardown")
+            assert (t["stations_before"], t["deauth"], t["stations_after"], t["deleted"]) == ("1", "ok", "0", "0"), t
+            assert row(rows, "teardown_kernel") == {"remove_peer_failed": "0", "hw_recovery": "0"}, rows
 
-    def calls_since():
-        return len((d / "calls").read_text())
+    # ---- The channel-switch probe: "ap.sh chsw" (README "Channel switch probe") ----
+    # The daemon runs it at an owner's stop before it ends the projection: beside the supervisor,
+    # hostapd and the guard, before "down". Once per CMU start; two rows, numbers only.
+    stop = ("state/daemon.stop", "")
+    mark, told = d / "ap/chsw.done", d / "ap/chsw.freq"
+    got = {}
 
-    def unchanged(rows, deleted="0"):
-        """The teardown after the probe: the same release, rows and order as without it."""
-        t = row(rows, "teardown")
-        assert (t["stations_before"], t["deauth"], t["stations_after"], t["deleted"]) == ("1", "ok", "0", deleted), t
-        assert row(rows, "teardown_kernel") == {"remove_peer_failed": "0", "hw_recovery": "0"}, rows
+    def chsw(e=owner):
+        def hook(p):
+            since = len((d / "calls").read_text())
+            began = time.monotonic()
+            r = subprocess.run([ap, "chsw"], env=e, capture_output=True, text=True, timeout=30)
+            got.update(rc=r.returncode, rows=r.stderr, took=time.monotonic() - began,
+                       calls=(d / "calls").read_text()[since:])
+        return hook
 
-    def ordered(since):
-        calls = (d / "calls").read_text()[since:]
-        assert (calls.index("--ch-switch-probe") < calls.index("deauthenticate ff:ff:ff:ff:ff:ff")
-                < calls.index("iw dev wlan0 set type managed")), calls
+    def probe_rows():
+        found = [line for line in got["rows"].splitlines() if line.startswith("waa-ap: chsw_")]
+        for line in found:
+            assert len(line) <= 255 - 1, line  # daemon/ap.c read_logs keeps 255 bytes a line
+        return {line.split()[1]: dict(w.partition("=")[::2] for w in line.split()[2:]) for line in found}
 
     def reset():
-        mark.unlink(missing_ok=True)
-        for name in ("freq", "chsw", "phone-silent", "chsw-unknown"):
-            (d / name).unlink(missing_ok=True)
+        for f in (mark, told, d / "freq", d / "chsw"):
+            f.unlink(missing_ok=True)
 
     # The switch completes and the phone answers on the new channel.
     reset()
-    since = calls_since()
-    rows, base = session(d, owner, [stop, arp])
-    c = probe(rows)
-    ms = c.pop("ms")
-    assert c == {"req": "0", "event": "1", "event_ms": "530", "from": "2437", "to": "2412", "event_freq": "2412",
-                 "hostapd_freq": "2412", "sta_before": "1", "sta_after": "1", "inactive_ms": "304",
-                 "signal": "-45", "ping": "ok"}, c
-    assert 0 <= int(ms) < 4500, ms
-    assert "waa-daemon --ch-switch-probe wlan0 2412 5 1500" in (d / "calls").read_text()[since:]
-    ordered(since)
-    unchanged(rows)
-    assert mark.exists()
+    since = len((d / "calls").read_text())
+    rows, _ = session(d, owner, [stop, arp], before_down=chsw())
+    assert got["rc"] == 0, got
+    c = probe_rows()
+    ms = c["chsw_probe"].pop("ms")
+    assert c["chsw_probe"] == {"set": "1", "update": "1", "req": "0", "req_ms": "40", "event": "1", "event_ms": "620",
+                               "from": "2437", "to": "2412", "count": "5", "event_freq": "2412", "clear": "1",
+                               "ht": "1", "hostapd_freq": "2412", "sta_before": "1", "sta_after": "1",
+                               "inactive_ms": "304", "signal": "-45", "sta_events": "0/0"}, c
+    assert 0 <= int(ms) < 8000, ms
+    assert c["chsw_link"] == {"ping_gap_ms": "180", "ping_lost": "0/131", "tcp0": "1/0/0/12/0",
+                              "tcp1": "1/0/0/40/0"}, c
+    assert (f"waa-daemon --ch-switch-probe wlan0 2412 5 {d}/ap/control/wlan0 {PHONE_IP} 192.168.53.1:5288"
+            in got["calls"]), got["calls"]
+    assert mark.exists() and told.read_text() == "2412\n"
+    for secret in (PHONE, PHONE_IP, "FIXTURE-NETWORK-NAME"):
+        assert secret not in got["rows"], got["rows"]
+    # the teardown after it is unchanged and sends nothing more
+    t = row(rows, "teardown")
+    assert (t["stations_before"], t["deauth"], t["stations_after"], t["deleted"]) == ("1", "ok", "0", "0"), t
+    assert len([line for line in (d / "calls").read_text()[since:].splitlines()
+                if line.startswith("waa-daemon --ch-switch-probe")]) == 1, got["calls"]
 
-    # A second teardown in the same CMU start: no probe.
+    # A second owner's stop in the same CMU start: no probe, no row.
     (d / "freq").unlink()
-    since = calls_since()
-    rows, _ = session(d, owner, [stop, arp])
-    no_probe(rows, since)
-    unchanged(rows)
+    rows, _ = session(d, owner, [stop, arp], before_down=chsw())
+    assert got["rc"] == 0 and "chsw_" not in got["rows"] and "--ch-switch-probe" not in got["calls"], got
 
-    # No station at the stop: no probe, and the one try is kept for later,
-    # but the skip is now a row on flash (H11) instead of a silent return.
+    # No station: one n/a row, the try kept for a later stop; two stations: the same.
+    for phones, why in ((False, "why=no-station"), (True, "why=stations sta=2")):
+        reset()
+
+        def two(p, hook=chsw()):
+            (d / "station-list").write_text(PHONE + "\n" + "7a:11:22:33:44:66\n")
+            hook(p)
+        rows, _ = session(d, owner, [stop, arp], phone=phones, before_down=two if phones else chsw())
+        assert f"waa-ap: chsw_probe n/a {why} ms=" in got["rows"], got
+        assert "--ch-switch-probe" not in got["calls"] and not mark.exists(), got
+
+    # Not an owner's stop (no daemon.stop: a shutdown, the daemon's own release): nothing at all.
     reset()
-    since = calls_since()
-    rows, _ = session(d, owner, [stop, arp], phone=False)
-    assert "waa-ap: chsw_probe n/a why=no-station" in rows, rows
-    assert "--ch-switch-probe" not in (d / "calls").read_text()[since:], since
-    assert not mark.exists()
+    rows, _ = session(d, owner, [arp], before_down=chsw())
+    assert got["rc"] == 0 and not got["rows"] and "--ch-switch-probe" not in got["calls"], got
 
-    # Not an owner's stop (no daemon.stop: the shutdown's SIGTERM, the
-    # daemon's own release, its death): no probe.
-    since = calls_since()
-    rows, _ = session(d, owner, [arp])
-    no_probe(rows, since)
-    unchanged(rows)
-
-    # A fault: the guard releases the AP (supervisor exit 1), with daemon.stop present.
-    since = calls_since()
-
-    def release(p):
-        (d / "guard-release").touch()
-        wait_worker_exit(p)
-
-    rows, _ = session(d, owner, [stop, arp], before_down=release, worker_rc=1)
-    (d / "guard-release").unlink()
-    no_probe(rows, since)
-    assert "guard releasing AP" in rows, rows
-
-    # A fault: hostapd is gone before the stop: no probe (and no drain).
-    since = calls_since()
-
-    def kill_hostapd(p):
-        pid = int((d / "ap/hostapd.child").read_text().split()[0])
-        os.kill(pid, 9)
-        while Path(f"/proc/{pid}").exists() and Path(f"/proc/{pid}/stat").read_text().split()[2] != "Z":
-            time.sleep(0.02)
-
-    rows, _ = session(d, owner, [stop, arp], before_down=kill_hostapd)
-    no_probe(rows, since)
-
-    # The phone does not answer on the new channel.
+    # A stop already under way (the stop request written): nothing.
+    def stopping(p):
+        (d / "ap/stop").write_text("0\n")
+        chsw()(p)
     reset()
-    (d / "chsw").write_text("drops")
-    rows, _ = session(d, owner, [stop, arp])
-    c = probe(rows)
-    assert (c["event"], c["sta_after"], c["ping"]) == ("1", "1", "no"), c
-    unchanged(rows)
+    rows, _ = session(d, owner, [stop, arp], before_down=stopping)
+    assert not got["rows"] and "--ch-switch-probe" not in got["calls"], got
 
-    # The firmware never reports completion: the row says so, no ping, the teardown goes on.
+    # Outside a ready session ("down" done, or never up): nothing.
     reset()
-    (d / "chsw").write_text("no-event")
-    since = calls_since()
-    rows, _ = session(d, owner, [stop, arp])
-    c = probe(rows)
-    assert (c["req"], c["event"], c["event_ms"], c["event_freq"], c["hostapd_freq"], c["ping"]) == \
-        ("0", "0", "-1", "0", "2437", "n/a"), c
-    ordered(since)
-    unchanged(rows)
+    (d / "state/daemon.stop").touch()
+    r = subprocess.run([ap, "chsw"], env=owner, capture_output=True, text=True, timeout=30)
+    (d / "state/daemon.stop").unlink()
+    assert r.returncode == 0 and not r.stderr, r
 
-    # A completion for wlan0 that names another frequency is no completion of this switch:
-    # event=2 in the row, and no ping (the queues may still be stopped).
-    reset()
-    (d / "chsw").write_text("other-freq")
-    rows, _ = session(d, owner, [stop, arp])
-    c = probe(rows)
-    assert (c["event"], c["event_freq"], c["ping"]) == ("2", "2462", "n/a"), c
-    unchanged(rows)
+    # The other outcomes, each one row with the same fields, the teardown as before.
+    for step, want in (("drops", {"event": "1", "sta_events": "1/0"}),
+                       ("no-event", {"event": "0", "clear": "-2", "hostapd_freq": "0"}),
+                       ("refused", {"req": "16", "event": "0", "clear": "1"}),
+                       ("set-fails", {"set": "0", "update": "-2", "req": "-1", "clear": "1"}),
+                       ("no-session", {"event": "1"})):
+        reset()
+        (d / "chsw").write_text(step)
+        rows, _ = session(d, owner, [stop, arp], before_down=chsw())
+        c = probe_rows()
+        assert {k: c["chsw_probe"][k] for k in want} == want, (step, c)
+        assert set(c["chsw_probe"]) == {"set", "update", "req", "req_ms", "event", "event_ms", "from", "to", "count",
+                                        "event_freq", "clear", "ht", "hostapd_freq", "sta_before", "sta_after",
+                                        "inactive_ms", "signal", "sta_events", "ms"}, (step, c)
+        assert set(c["chsw_link"]) == {"ping_gap_ms", "ping_lost", "tcp0", "tcp1"}, (step, c)
+        if step == "no-session":
+            assert c["chsw_link"] == {"ping_gap_ms": "-", "ping_lost": "-", "tcp0": "-", "tcp1": "-"}, c
+        t = row(rows, "teardown")
+        assert (t["stations_before"], t["deauth"], t["stations_after"]) == ("1", "ok", "0"), (step, t)
 
-    # A kernel without the command answers EOPNOTSUPP (95).
-    reset()
-    (d / "chsw").write_text("refused")
-    rows, _ = session(d, owner, [stop, arp])
-    c = probe(rows)
-    assert (c["req"], c["event"], c["hostapd_freq"], c["sta_after"], c["ping"]) == ("95", "0", "2437", "1", "n/a"), c
-    unchanged(rows)
-
-    # Whatever fails leaves one n/a row and the teardown as it was: no
-    # sender (standalone), a build without the mode, unreadable output, a
-    # request never sent, a sender that hangs past its bound.
+    # Whatever fails leaves one n/a row and the stop as it was: no sender (standalone), a build
+    # without the mode, unreadable or short output, nothing sent, a sender that hangs past its bound.
     for step, e, why in (("no-sender", dict(env, WAA_STATE=str(d / "state")), "no-sender"),
-                         ("unknown", owner, "sender"), ("garbage", owner, "output"),
+                         ("unknown", owner, "sender"), ("garbage", owner, "output"), ("short", owner, "output"),
                          ("not-sent", owner, "not-sent"), ("hang", owner, "timeout")):
         reset()
         if step == "unknown":
             (d / "chsw-unknown").touch()
         elif step != "no-sender":
             (d / "chsw").write_text(step)
-        rows, took = session(d, e, [stop, arp])
-        c = probe(rows)
-        assert c.get("n/a") == "" and c.get("why") == why and set(c) <= {"n/a", "why", "req", "ms"}, (step, c)
-        assert c.get("req", "2") == "2" and 0 <= int(c["ms"]) < 4500, (step, c)
-        unchanged(rows)
-        if step == "hang":  # killed at its 2 s bound
-            assert took < base + 3, (took, base)
+        rows, _ = session(d, e, [stop, arp], before_down=chsw(e))
+        (d / "chsw-unknown").unlink(missing_ok=True)
+        c = probe_rows()
+        assert set(c) == {"chsw_probe"} and c["chsw_probe"].get("n/a") == "" and c["chsw_probe"]["why"] == why, (step, c)
+        assert 0 <= int(c["chsw_probe"]["ms"]) < 8000, (step, c)
+        if step == "hang":  # killed at its 6 s bound, inside the daemon's 9 s
+            assert 6 <= got["took"] < 9, got
+        if step == "not-sent":
+            assert c["chsw_probe"]["req"] == "2", c
+        t = row(rows, "teardown")
+        assert (t["stations_before"], t["deauth"], t["stations_after"]) == ("1", "ok", "0"), (step, t)
 
     # ---- The time "down" waits for the supervisor (adv14 B-2) ----------------
-    # The worst the fixture can make of an owner's stop: the sender held in the kernel past its
-    # bound (2 s + about 3 s while the driver flushes and sends the firmware command), a phone
-    # that stays after the deauthentication (the 4 s drain, then deleted by address), a DHCP
-    # daemon and a hostapd that need almost their whole stop waits (3 s, 8 s). Before, "down"
-    # gave up after 20 s and the daemon killed the worker's group mid-stop: no teardown rows.
-    reset()
-    (d / "chsw").write_text("kernel-hang")
-    rows, took = session(d, owner, [stop, arp, ("phone-stays", ""), ("dhcp-exit-delay", "2.8"),
-                                    ("hostapd-exit-delay", "7.8")], down_timeout=60)
-    c = probe(rows)
-    assert c.get("why") == "timeout" and int(c["ms"]) >= 4500, c
-    unchanged(rows, deleted="1")
-    assert int(row(rows, "teardown")["hostapd_stop_ms"]) >= 7000, rows
+    # The slowest teardown the fixture can make of a stop: a phone that stays after the
+    # deauthentication (the 4 s drain, then deleted by address), a DHCP daemon and a hostapd that
+    # need almost their whole stop waits (3 s, 8 s). It ends inside "down"'s wait.
+    rows, took = session(d, env, [("phone-stays", ""), ("dhcp-exit-delay", "2.8"), ("hostapd-exit-delay", "7.8")],
+                         down_timeout=60)
+    t = row(rows, "teardown")
+    assert (t["stations_before"], t["deauth"], t["stations_after"], t["deleted"]) == ("1", "ok", "0", "1"), t
+    assert int(t["hostapd_stop_ms"]) >= 7000, rows
     down_wait = int(re.search(r"^down_wait=(\d+)$", ap.read_text(), re.M)[1])
-    assert 20 < took < down_wait, (took, down_wait)
-
-    # The stop request came long ago (its time is in the stop file; here 0, as if the supervisor
-    # saw it only now): what is left of "down"'s wait cannot hold the probe at its cap and the
-    # teardown after it, so no probe, one row, and the one try is kept for a later stop.
-    reset()
-
-    def stale_stop(p):
-        (d / "ap/stop").write_text("0\n")
-        wait_worker_exit(p)
-
-    since = calls_since()
-    rows, _ = session(d, owner, [stop, arp], before_down=stale_stop)
-    c = probe(rows)
-    assert c.get("why") == "budget" and int(c["left_ms"]) < 27000, c
-    assert "--ch-switch-probe" not in (d / "calls").read_text()[since:]
-    assert not mark.exists()
-    unchanged(rows)
-
-    # adv14b2 opus O6, codex A1: the probe's cap is its 4 s budget, the timeout watcher's extra
-    # second after its last bounded call and about 3 s the kernel can hold the request (8 s); the
-    # teardown after it is its waits (the drain's 4 s, DHCP 3 s, hostapd 8 s) plus about 300 ms for
-    # each bounded call still to come, counted from what this session owns (here one phone, both
-    # rules, the address: 23 calls, about 22 s). The old sum (7 s + 20 s = 27 s) left out two calls
-    # and the watcher: a stop the supervisor sees about 6 s late leaves 27-30 s, too little now.
-    reset()
-
-    def late_stop(p):
-        up = float(Path("/proc/uptime").read_text().split()[0])
-        (d / "ap/stop").write_text("%d\n" % (up * 1000 - 6000))
-        wait_worker_exit(p)
-
-    since = calls_since()
-    rows, _ = session(d, owner, [stop, arp], before_down=late_stop)
-    c = probe(rows)
-    assert c.get("why") == "budget" and 27000 <= int(c["left_ms"]) < int(c["need_ms"]), c
-    assert int(c["need_ms"]) == 8000 + 15000 + 23 * 300, c
-    assert "--ch-switch-probe" not in (d / "calls").read_text()[since:]
-    assert not mark.exists()
-    unchanged(rows)
+    assert 12 < took < down_wait, (took, down_wait)
 
 # The three layers that wait for a stop stay ordered, inner < middle < outer: "down"'s wait for
 # the supervisor (plus about 3 s for its own start and cleanup) < the daemon's bound on "down"
@@ -338,7 +288,12 @@ limit = int(re.search(r"^limit=(\d+)$", stop_waa, re.M)[1])
 assert down_wait * 1000 + 3000 <= daemon_ms, (down_wait, daemon_ms)
 assert down_wait + 3 <= lone, (down_wait, lone)
 assert 2 * daemon_ms + cleanup_wait_ms + 1000 <= entry * 1000, (daemon_ms, cleanup_wait_ms, entry)
-assert 2 * daemon_ms + cleanup_wait_ms + 1000 + 14000 <= limit * 1000, (daemon_ms, cleanup_wait_ms, limit)
+# The channel-switch probe runs before the daemon's "down" at an owner's stop, bounded by the daemon:
+# it fits in front of the rest of the daemon's stop inside stop_waa.sh's wait for the daemon.
+chsw_ms = int(re.search(r"AP_CHSW_MS = (\d+)", ap_c)[1])
+budget = int(re.search(r"^chsw_budget=(\d+)$", ap.read_text(), re.M)[1])
+assert budget + 1000 <= chsw_ms, (budget, chsw_ms)
+assert chsw_ms + 2 * daemon_ms + cleanup_wait_ms + 1000 + 14000 <= limit * 1000, (chsw_ms, daemon_ms, limit)
 print("PASS teardown releases the phone while the AP runs, waits for hostapd, logs and counts kernel faults;"
-      " the channel-switch probe runs once at an owner's stop with the phone joined, bounded, never at a fault"
-      " or when the stop's budget is spent; down waits for the slowest teardown; stop bounds ordered")
+      " an owner's stop sends no bare channel switch; the probe (ap.sh chsw) runs once at an owner's stop of a"
+      " ready AP with one phone, bounded, never otherwise; down waits for the slowest teardown; stop bounds ordered")

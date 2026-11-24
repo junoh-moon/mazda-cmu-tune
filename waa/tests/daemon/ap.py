@@ -42,6 +42,13 @@ if action == "up":
             os.close(1)
             os.close(2)
             time.sleep(.35)  # journal released, supervisor still exiting
+elif action == "chsw":
+    # ap.sh's channel-switch probe: one row on stderr; what the session was when it ran.
+    # (the daemon's session marker, which finish() removes: the projection is still up)
+    (run / "chsw-saw").write_text("session-up" if (run / "session").exists() else "session-ended")
+    if (run / "chsw-row").exists():
+        print("waa-ap: " + (run / "chsw-row").read_text().strip(), file=sys.stderr, flush=True)
+    assert os.environ.get("WAA_GUARD"), "the sender's path (the daemon itself) is passed to chsw"
 elif action == "down":
     if (run / "down-fails").exists():  # ap.sh "down": "timed out waiting for supervisor" (once)
         (run / "down-fails").unlink()

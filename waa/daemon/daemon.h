@@ -140,6 +140,7 @@ int ap_start(void);
 int ap_status(char ip[16], char mac[18], unsigned *freq, int timeout);
 int ap_down(void);
 int ap_down_needed(void);
+void ap_chsw(void);
 void ap_log_sync(void);
 int ap_release_journal(void);
 int ap_worker_alive(void);

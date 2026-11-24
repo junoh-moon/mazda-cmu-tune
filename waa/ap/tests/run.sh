@@ -15,7 +15,8 @@ main=$(dirname "$common")
 stock=${WAA_STOCK:-$main/private/firmware/na-74.00.324A/rootfs}
 qemu=${QEMU_ARM:-$main/private/tools/qemu/bin/qemu-arm}
 proot=${WAA_PROOT:-$main/private/tools/qemu/root/usr/bin/proot}
-for file in "$stock/bin/busybox" "$qemu" "$proot"; do
+cc=${ARM_CC:-$main/aa-dr/tools/m3-toolchain/bin/arm-cortexa9_neon-linux-gnueabi-gcc}
+for file in "$stock/bin/busybox" "$qemu" "$proot" "$cc"; do
     [ -x "$file" ] || { echo "SKIP missing private input $file" >&2; exit 77; }
 done
 tmp=$(mktemp -d)
@@ -37,3 +38,4 @@ case $nopath in *'PASS stock ash resolves'*) ;; *) exit 1;; esac
 echo 'PASS stock ARM BusyBox shell'
 python3 "$tests/stock.py" "$qemu" "$stock"
 python3 "$tests/hostapd_parse.py" "$qemu" "$stock"
+python3 "$tests/hostapd_csa.py" "$qemu" "$stock" "$cc"

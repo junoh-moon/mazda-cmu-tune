@@ -119,6 +119,34 @@ typedef void (*waa_cdrp_device_cb)(void *conn, uint32_t type, const char *serial
  * and unsubscribes from RM (the shim's retirement boundary). */
 enum { WAA_ACM_INITIALISED = 4 };
 
+/* ---- Recovery after an unexpected end (CONTROL.md v3.7) ---------------------------------------
+ * AapConnectionManager::DeactivateAapSession (0x790f4) sets resume-save mode 2 unless the ACC
+ * (ignition) state at +0xfc is 1 (0x792c0..0x792e0; GetACCState 0xafdbc returns +0xfc); in mode 2
+ * SaveResumeInfo (0x7ec58) stores lastVideo = lastAudio = 0, so the next ActivateAapSession (0x78db4)
+ * calls ResumeLastMode(this, 0, 0, false) at 0x78f70 and resumes nothing. ResumeLastMode (0x79470):
+ * video == 1 -> VideoManager::RequestProjection (6 with audio, else 0, at 0x79510); audio == 1 -> waiting
+ * flag +0xd, then HMIEventHandler::InputKey(14) + StartAudioResumePlayTimer when +0x14 == 1 and
+ * +0xf != 0 (0x79530..0x79578), else the deferred flag +0xe (0x79588) for NotifyAmEnable 0x7d1cc /
+ * NotifyMediaPlaybackStatus 0x7d4fc / the timers 0x7a4b8, 0x7a6f4. InputKey(14) (0xb86c0) sends
+ * Android key 126 MEDIA_PLAY unless IsAAMediaInPlaying, as an AAP_KeyEvent {+0 u32 type 0xe00, +4 u32
+ * key code, +8 u8 down} through RaceAap::SendKeyInput (0x8e534) -> aap_send_key_input, down then up,
+ * synchronously on the calling thread (0xb88b4, 0xb8978, 0xb8a80, 0xb8b3c).
+ * The objects: Singleton<AapProc>::GetInstance 0x62670 (a static instance, guard-initialised at
+ * ServiceInit), AapProc::GetVideoManager 0x7f664 (+0x424), GetAudioManager 0x7f63c (+0x364),
+ * GetBluetooth 0x7f5ec (+0x198). Getters, plain field reads without a lock: VideoManager::
+ * IsAAVideoInFocus 0xb3af4 (state +4 == 4), AudioManager::IsAAMediaInFocus 0xac3b0 (+0x14 == 1),
+ * IsAAMediaInPlaying 0xac3f8 (+0x18 == 1, written by ReceiveAudioState). Bluetooth +0xc: the
+ * hands-free call status (Bluetooth::ReceiveBTHFCallStatus stores it at 0x897e4; 1 = in a call).
+ * Every offset is also checked against the instruction word the shim's table names before use. */
+enum { WAA_BLM_GET_PROC = 0x62670, WAA_BLM_GET_VIDEO = 0x7f664, WAA_BLM_GET_AUDIO = 0x7f63c,
+       WAA_BLM_GET_BT = 0x7f5ec, WAA_BLM_VIDEO_FOCUS = 0xb3af4, WAA_BLM_MEDIA_FOCUS = 0xac3b0,
+       WAA_BLM_MEDIA_PLAYING = 0xac3f8, WAA_BLM_RESUME = 0x79470,
+       WAA_ACM_ACC = 0xfc, WAA_ACC_KEEPS_RESUME = 1, WAA_BT_HF_CALL = 0xc,
+       WAA_KEY_TYPE = 0xe00, WAA_KEY_MEDIA_PLAY = 126, WAA_KEY_DOWN = 8 };
+/* AAP_SessionInfo +0x910: the phone's device name at CONNECTED (ReceiveSessionStatus 0x7bf58 hands it
+ * to AAPA_SendSessionInfo). */
+enum { WAA_SESSINFO_NAME = 0x910, WAA_SESSINFO_SIZE = 0xa10 };
+
 /* Exact pinned files (whole-file SHA-256). */
 #define WAA_BLM_PATH "/jci/aapa/blmjciaapa.so"
 #define WAA_BLM_SHA256 "10e7235bfce075b44c1a8ffc99bbc9b63af85d9262df868ca1874ec36d8d3b71"

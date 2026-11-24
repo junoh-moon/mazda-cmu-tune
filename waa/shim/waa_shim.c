@@ -28,6 +28,8 @@
  *                                        activated the session (`activated`)
  *   H12 aap_create_session               stream mode: the installer's derived attribute XML (AAC-LC
  *                                        media advertised) instead of the stock path, when safe
+ *   H13 aap_send_key_input               recovery (R, CONTROL.md v3.7): one MEDIA_PLAY pair past a later
+ *                                        preloaded key filter after the shim's ResumeLastMode call (H10)
  *
  * Ownership: one mutex (g_mx) protects the ownership record (attempt state and token, receiver
  * session owner, teardown, held-event ring, identity, readiness inputs). Critical sections only
@@ -148,15 +150,16 @@ static void push(uint32_t code, uint32_t a, uint32_t b)
 
 /* ---- real functions --------------------------------------------------------------------- */
 enum { R_REGISTER, R_SETTINGS, R_START, R_DEVCONN, R_CDRP_SET, R_CDRP_CONFIRM, R_CDRP_ENABLE,
-       R_RM_UNSUB, R_UPDATE, R_SIGNAL, R_CREATE, R_COUNT };
+       R_RM_UNSUB, R_UPDATE, R_SIGNAL, R_CREATE, R_KEY, R_COUNT };
 static void *volatile g_real[R_COUNT];
 static const char *const r_lib[R_COUNT] = {"libdevmgr_interface.so", "libdevmgr_interface.so",
     "libaap_interface.so", "libaap_interface.so", "libjcicdrp_client.so", "libjcicdrp_client.so",
-    "libjcicdrp_client.so", "libjcirm_consumer.so", "libaap_interface.so", "libjcidbus.so", "libaap_interface.so"};
+    "libjcicdrp_client.so", "libjcirm_consumer.so", "libaap_interface.so", "libjcidbus.so", "libaap_interface.so",
+    "libaap_interface.so"};
 static const char *const r_name[R_COUNT] = {"eDevMgrRegisterProcess", "eDevMgrGetDeviceSettings",
     "aap_start_session", "aap_device_connection_status", "CDRP_SetDeviceSettings",
     "CDRP_SetConfirmationDialogResult", "CDRP_ConnectedDeviceSignal_enable", "RM_CONS_UnsubscribeFromEvent",
-    "aap_update_info", "JCIDBUS_signal_create", "aap_create_session"};
+    "aap_update_info", "JCIDBUS_signal_create", "aap_create_session", "aap_send_key_input"};
 static void *real(int i) /* errno-preserving; resolved during activation */
 {
     void *p = g_real[i];
@@ -450,6 +453,8 @@ static void enqueue_fake_locked(int kind, unsigned token)
     if (!append_locked(&h)) { O.overflow = 1; O.seq++; push(EV_OVERFLOW, kind, token); }
 }
 
+static void rx_cancel_locked(const char *why); /* R (recovery), below */
+
 /* End the current attempt as a cable pull (the fake detach is queued, never posted here). */
 static void end_locked(int reason, uint32_t detail)
 {
@@ -736,6 +741,7 @@ EXPORT int aap_start_session(void **session, uint8_t *start_info)
                 O.owner_attempt = 0;
                 O.wired_progress = O.wired_down = 0;
                 if (O.state != ST_IDLE) end_locked(END_WIRED, 0);
+                rx_cancel_locked("wired");
             }
             O.seq++;
             install = session && *session && *session != O.obs_session;
@@ -919,6 +925,7 @@ static void retire(void)
         O.detach_pending = 0;
         O.obs_session = 0; /* a new session at a recycled address must be re-observed */
         g_acm = 0;         /* the BLM's manager is being torn down: never read it again */
+        rx_cancel_locked("retired");
         for (unsigned i = g_hold_r; i != g_hold_w; i++) kill_locked(&g_hold[i % HOLD_SLOTS]); /* backlog dropped */
         O.seq++;
     }
@@ -999,6 +1006,200 @@ EXPORT int SM_SVC_IsRunning(void *ctx)
     return r;
 }
 
+/* ---- R: recovery after an unexpected end (CONTROL.md v3.7, waa_abi.h) ----------------------
+ * The stock BLM erases the resume info (lastVideo = lastAudio = 0) at every end while the ignition is
+ * on, so a phone that redials after the receiver's ping watchdog ended its session (status 0x300,
+ * detail 0x10f) comes back without its picture or music. The shim notes at that end what the stock
+ * would have kept (V: the projection had the screen, A: Android Auto media had the focus and played)
+ * and, when the same phone's next session is activated within RESUME_MS, makes on jciAAPA's worker
+ * the stock call the activation made with 0/0: ResumeLastMode(manager, V, A, false). With A it opens
+ * a process-wide window that lets ONE MEDIA_PLAY pair from the BLM reach libaap_interface directly,
+ * past a filter preloaded after the shim (oem-aa-mod's block_headunit_media_play); every other key
+ * event goes to the next definition, as without the shim. Off unless every word of g_rx_pins matches.
+ * Only the ping end is taken: 0x118 is also the phone's own close and the receive timeout. */
+#define RESUME_MS 45000          /* end -> the same phone's next activation (observed redials 7.5/8.1 s) */
+#define PLAY_WINDOW_MS 15000     /* resume call -> the PLAY pair (the stock may defer it to a timer) */
+#define END_PING_TIMEOUT 0x10f   /* aap_service CoreController: unanswered pings */
+static int current_wireless_locked(void);
+static const struct { uint32_t at, word; } g_rx_pins[] = {
+    {WAA_BLM_GET_PROC, 0xe92d4830}, {0x7f678, 0xe2833e42}, {0x7f650, 0xe2833fd9}, {0x7f600, 0xe2833f66},
+    {0xb3b18, 0xe5933004}, {0xb3b1c, 0xe3530004}, {0xac3c4, 0xe5933014}, {0xac40c, 0xe5933018},
+    {WAA_BLM_RESUME, 0xe92d4800}, {0x79570, 0xeb00fa1c}, {0x78f70, 0xeb00013e}, {0xb88bc, 0xe3a03c0e},
+    {0xb8700, 0xe3a0307e}, {0x792c4, 0xe59330fc}, {0x897e4, 0xe583200c}};
+typedef void *(*rx_obj_fn)(void *);
+typedef unsigned (*rx_get_fn)(void *);
+static struct {
+    void *(*proc)(void);
+    rx_obj_fn video, audio, bt;
+    rx_get_fn video_focus, media_focus, media_playing;
+    void (*resume)(void *, unsigned, unsigned, int);
+} g_rx; /* all set or all zero (the feature is off) */
+static const char *g_rx_off = "pending";
+static void rx_resolve(uintptr_t base)
+{
+    for (unsigned i = 0; i < sizeof g_rx_pins / sizeof *g_rx_pins; i++)
+        if (*(const uint32_t *)(base + g_rx_pins[i].at) != g_rx_pins[i].word) { g_rx_off = "fingerprint"; return; }
+    g_rx.proc = (void *(*)(void))(base + WAA_BLM_GET_PROC);
+    g_rx.video = (rx_obj_fn)(base + WAA_BLM_GET_VIDEO);
+    g_rx.audio = (rx_obj_fn)(base + WAA_BLM_GET_AUDIO);
+    g_rx.bt = (rx_obj_fn)(base + WAA_BLM_GET_BT);
+    g_rx.video_focus = (rx_get_fn)(base + WAA_BLM_VIDEO_FOCUS);
+    g_rx.media_focus = (rx_get_fn)(base + WAA_BLM_MEDIA_FOCUS);
+    g_rx.media_playing = (rx_get_fn)(base + WAA_BLM_MEDIA_PLAYING);
+    g_rx.resume = (void (*)(void *, unsigned, unsigned, int))(base + WAA_BLM_RESUME);
+    g_rx_off = 0;
+}
+enum { W_CLOSED, W_OPEN, W_DOWN };
+static struct {               /* g_mx */
+    int latched;              /* a resume is owed to the attempt below's phone */
+    int v, a, focus, playing, acc;
+    unsigned attempt;
+    long long t;              /* monotonic ms of the end */
+    char serial[WAA_DEVINFO_FIELD], name[64];
+    char cur_name[64];        /* the phone's device name at CONNECTED of attempt cur_attempt */
+    unsigned cur_attempt;
+    uint8_t *bt;              /* the BLM's Bluetooth object (call status) */
+    volatile int win;         /* W_*: the PLAY window */
+    long long win_until;
+    int passed, rc[2];
+    /* rows for the control thread: latch, resume (called or why not), play (window closed) */
+    int row_latch, row_resume, row_play;
+    const char *resume_why, *play_why;
+    long long after;
+    int same, res_v, res_a;
+} R;
+static int same_phone_locked(void)
+{
+    return !strcmp(R.serial, O.serial) && (!R.name[0] || !R.cur_name[0] || R.cur_attempt != O.attempt ||
+                                           !strcmp(R.name, R.cur_name));
+}
+static void rx_close_locked(const char *why)
+{
+    if (R.win != W_OPEN) return; /* a passed down edge keeps the window for its up edge */
+    R.win = W_CLOSED;
+    R.play_why = why;
+    R.row_play = 1;
+    O.seq++;
+}
+/* Cancel what is owed (g_mx): the latch, and an open window that no PLAY has used yet. */
+static void rx_cancel_locked(const char *why)
+{
+    if (R.latched) {
+        R.latched = 0;
+        R.resume_why = why;
+        R.after = mono_ms() - R.t;
+        R.same = -1;
+        R.row_resume = 1;
+        O.seq++;
+    }
+    rx_close_locked(why);
+}
+static int call_active(uint8_t *bt) { return bt && *(volatile uint32_t *)(bt + WAA_BT_HF_CALL) == 1; }
+/* A ping end (status observer, before the lock, so before this end's fake detach is queued and before the BLM
+ * sees the status): the stock getters' values now. Plain field reads (waa_abi.h) on this thread; the BLM's own
+ * Deactivate and focus release run later on its worker. */
+struct rx_snap { int v, focus, playing; uint8_t *bt; };
+static void rx_snapshot(struct rx_snap *n)
+{
+    void *p = g_rx.proc();
+    void *vm = g_rx.video(p), *am = g_rx.audio(p);
+    n->v = (g_rx.video_focus(vm) & 0xff) != 0;
+    n->focus = (g_rx.media_focus(am) & 0xff) != 0;
+    n->playing = (g_rx.media_playing(am) & 0xff) != 0;
+    n->bt = g_rx.bt(p);
+}
+/* g_mx: the current wireless attempt's session ended by the ping watchdog (decided by the observer) */
+static void rx_latch_locked(const struct rx_snap *n, int acc)
+{
+    rx_cancel_locked("superseded");
+    R.v = n->v; R.focus = n->focus; R.playing = n->playing; R.a = n->focus && n->playing; R.acc = acc;
+    R.attempt = O.attempt;
+    R.t = mono_ms();
+    R.bt = n->bt;
+    snprintf(R.serial, sizeof R.serial, "%s", O.serial);
+    snprintf(R.name, sizeof R.name, "%s", R.cur_attempt == O.attempt ? R.cur_name : "");
+    R.latched = R.v || R.a;
+    R.row_latch = 1;
+    O.seq++;
+}
+/* jciAAPA's worker (H10, after the service manager's ping): the resume, once per latch, after the stock
+ * activation's own ResumeLastMode(0, 0, false). */
+static void rx_worker(void)
+{
+    LOCK();
+    if (!R.latched || !g_rx.resume || !current_wireless_locked() || !O.activated || O.attempt == R.attempt ||
+        !g_acm) { UNLOCK(); return; }
+    int same = same_phone_locked();
+    long long after = mono_ms() - R.t;
+    int acc = *(volatile int *)(g_acm + WAA_ACM_ACC);
+    const char *why = !same ? "other-phone" : after > RESUME_MS ? "timeout" : acc != R.acc ? "ignition"
+                    : call_active(R.bt) ? "call" : 0;
+    if (why) { rx_cancel_locked(why); R.same = same; UNLOCK(); wake(); return; }
+    void *acm = g_acm;
+    int v = R.v, a = R.a;
+    R.latched = 0;
+    R.resume_why = 0;
+    R.after = after;
+    R.same = 1;
+    R.res_v = v; R.res_a = a;
+    R.row_resume = 1;
+    if (a) { R.win = W_OPEN; R.win_until = mono_ms() + PLAY_WINDOW_MS; R.passed = 0; R.rc[0] = R.rc[1] = -1; }
+    O.seq++;
+    UNLOCK();
+    g_rx.resume(acm, (unsigned)v, (unsigned)a, 0);
+    wake();
+}
+/* Control thread, g_mx held: the bounds and the cancels it can observe. */
+static void rx_tick_locked(long long now)
+{
+    if (R.latched) {
+        if (now - R.t > RESUME_MS) rx_cancel_locked("timeout");
+        else if (g_acm && *(volatile int *)(g_acm + WAA_ACM_ACC) != R.acc) rx_cancel_locked("ignition");
+        else if (call_active(R.bt)) rx_cancel_locked("call");
+    }
+    if (R.win == W_OPEN) {
+        if (now >= R.win_until) rx_close_locked("timeout");
+        else if (g_acm && *(volatile int *)(g_acm + WAA_ACM_ACC) != R.acc) rx_close_locked("ignition");
+        else if (call_active(R.bt)) rx_close_locked("call");
+    }
+}
+/* H13: aap_send_key_input. Inside the window ONE MEDIA_PLAY pair (down, then up) from the pinned BLM goes to
+ * libaap_interface itself; everything else, always, to the next definition (oem-aa-mod's filter when it is
+ * preloaded after the shim, else libaap_interface). */
+typedef int (*waa_key_fn)(void **, void *);
+EXPORT int aap_send_key_input(void **session, void *event)
+{
+    static waa_key_fn next;
+    if (!next) {
+        int e = errno;
+        next = (waa_key_fn)dlsym(RTLD_NEXT, "aap_send_key_input");
+        errno = e;
+        if (!next) next = (waa_key_fn)real(R_KEY);
+    }
+    int pass = 0;
+    const uint32_t *ev = event;
+    if (R.win != W_CLOSED && g_pin == PIN_OK && ev && ev[0] == WAA_KEY_TYPE && ev[1] == WAA_KEY_MEDIA_PLAY &&
+        from_blm(__builtin_return_address(0))) {
+        int down = ((const uint8_t *)ev)[WAA_KEY_DOWN] != 0;
+        LOCK();
+        if (R.win == W_OPEN && down && mono_ms() < R.win_until) { R.win = W_DOWN; pass = 1; }
+        else if (R.win == W_DOWN && !down) { R.win = W_CLOSED; pass = 2; }
+        UNLOCK();
+    }
+    waa_key_fn f = pass ? (waa_key_fn)real(R_KEY) : next;
+    int r = f ? f(session, event) : -1;
+    if (pass) {
+        LOCK();
+        R.passed = pass;
+        R.rc[pass - 1] = r;
+        if (pass == 2) { R.play_why = "pair"; R.row_play = 1; }
+        O.seq++;
+        UNLOCK();
+        wake();
+    }
+    return r;
+}
+
 /* ---- H4 observer (libaap_interface callback thread) ------------------------------------ */
 /* Attribution: a status belongs to the session the receiver currently runs, i.e. to O.owner and,
  * for a wireless session, to attempt O.owner_attempt. Before the attempt's start reached H3 the
@@ -1009,11 +1210,24 @@ static int status_observer(void *user, void *info)
     uint32_t detail = info ? ((uint32_t *)info)[1] : 0;
     int pre = 0, terminal_wireless = 0;
     int down_status = st == WAA_ST_DISCONNECTED || st == WAA_ST_INVALID;
+    struct rx_snap snap = {0, 0, 0, 0};
+    int snapped = g_rx.resume && g_pin == PIN_OK && !O.retired && st == WAA_ST_DISCONNECTED && detail == END_PING_TIMEOUT;
+    if (snapped) rx_snapshot(&snap); /* R: before this end's detach can reach the BLM */
     push(EV_STATUS, st, detail);
     LOCK();
     if (!O.retired) {
         int cur = O.owner == OWN_WIRELESS ? O.owner_attempt == O.attempt
                 : O.owner == OWN_NONE && O.state >= ST_STARTING; /* current attempt's session */
+        /* R: the phone's name at CONNECTED; at the session's end the latch (before the BLM sees the end) */
+        if (cur && O.owner == OWN_WIRELESS && st == WAA_ST_CONNECTED && info) {
+            snprintf(R.cur_name, sizeof R.cur_name, "%.63s", (const char *)info + WAA_SESSINFO_NAME);
+            R.cur_attempt = O.attempt;
+        }
+        if (cur && O.owner == OWN_WIRELESS && down_status && O.state >= ST_STARTING) {
+            rx_close_locked("end"); /* the resumed session ended */
+            int acc = g_acm ? *(volatile int *)(g_acm + WAA_ACM_ACC) : WAA_ACC_KEEPS_RESUME;
+            if (snapped && O.state == ST_ACTIVE && O.activated && acc != WAA_ACC_KEEPS_RESUME) rx_latch_locked(&snap, acc);
+        }
         if (O.detach_pending && cur && st != WAA_ST_TCP_ACCEPTED && O.owner == OWN_WIRELESS) {
             O.detach_pending = 0; /* the receiver answered the attempt's start */
             enqueue_fake_locked(K_FAKE_DETACH, O.attempt);
@@ -1197,6 +1411,7 @@ static void worker_service(void)
         push(EV_REQUEST, (uint32_t)rc, (uint32_t)(mono_ms() - t0));
     }
     if (go || changed) wake();
+    rx_worker();
 }
 EXPORT int SM_SVC_HandlePing(void *ctx)
 {
@@ -1688,6 +1903,7 @@ static void handle_line(char *l)
     else if (!strcmp(l, "end")) {
         LOCK();
         end_locked(END_CONTROL, 0);
+        rx_cancel_locked("end");
         UNLOCK();
         g_last_cmd = "end";
     } else if (!strcmp(l, "status")) g_last_cmd = "status";
@@ -1735,6 +1951,27 @@ static void log_create_session(void)
     lg("create-session xml=%s mode=%s why=%s\n", g_cs.use == g_xml_derived ? "derived" : "stock", g_cs.mode, g_cs.why);
     LOCK(); O.seq++; UNLOCK(); /* publish xml/stream */
 }
+/* R's rows, from the control thread (no phone address: `phone=same|other`) */
+static void log_recovery(void)
+{
+    LOCK();
+    int l = R.row_latch, r = R.row_resume, p = R.row_play;
+    __typeof__(R) c = R;
+    R.row_latch = R.row_resume = R.row_play = 0;
+    UNLOCK();
+    if (l)
+        lg("recover-latch end=ping v=%d a=%d media_focus=%d playing=%d acc=%d -> %s\n", c.v, c.a, c.focus, c.playing,
+           c.acc, c.v || c.a ? "resume owed" : "nothing to resume");
+    if (r && !c.resume_why)
+        lg("recover-resume called v=%d a=%d after_ms=%lld phone=same play_window=%s\n", c.res_v, c.res_a, c.after,
+           c.res_a ? "open" : "none");
+    else if (r)
+        lg("recover-resume cancelled why=%s after_ms=%lld phone=%s\n", c.resume_why, c.after,
+           c.same < 0 ? "-" : c.same ? "same" : "other");
+    if (p)
+        lg("recover-play closed=%s passed=%s down_rc=%d up_rc=%d\n", c.play_why,
+           c.passed == 2 ? "pair" : c.passed == 1 ? "down-only" : "none", c.rc[0], c.rc[1]);
+}
 static void *control_thread(void *arg)
 {
     int fd = (int)(intptr_t)arg;
@@ -1747,6 +1984,7 @@ static void *control_thread(void *arg)
         /* work first, then sleep: every hook-side change writes a wake byte after it is visible */
         drain_ring();
         log_create_session();
+        log_recovery();
         LOCK();
         int s = O.state;
         tick_locked(mono_ms());
@@ -1754,8 +1992,9 @@ static void *control_thread(void *arg)
         static int acm_seen;
         int acm_ok = !O.retired && g_acm && g_acm[WAA_ACM_INITIALISED] == 1; /* never after retirement */
         if (acm_ok != acm_seen) { acm_seen = acm_ok; O.seq++; }
+        rx_tick_locked(mono_ms());
         int busy = O.wired_down || O.state != ST_IDLE || O.teardown || O.detach_pending || live_locked() ||
-                   (!O.retired && g_acm && !acm_ok) || g_cmd.kind != CMD_NONE;
+                   (!O.retired && g_acm && !acm_ok) || g_cmd.kind != CMD_NONE || R.latched || R.win == W_OPEN;
         UNLOCK();
         /* a command waiting for the worker's receiver request; afterwards lines already read go on */
         if (poll_command()) lines_left = 1;
@@ -1820,6 +2059,7 @@ static void activate_once(void)
         why = "libaap_interface.so mapping mismatch";
     g_hash_ms = mono_ms() - t0;
     for (int i = 0; i < R_COUNT; i++) real(i); /* hooks never resolve later */
+    if (!why) rx_resolve(bb); /* R: the pinned BLM's words at every offset the recovery calls */
     g_iface_bias = ib;
     g_blm_base = bb;
     g_blm_lo = blo;
@@ -1877,5 +2117,6 @@ static void activate_once(void)
     }
     lg("pinned blm bias=%#lx iface bias=%#lx (hashing %lld ms, activation %lld ms)\n", (unsigned long)bb,
        (unsigned long)ib, g_hash_ms, g_act_ms);
+    lg("recover %s\n", g_rx_off ? "off (fingerprint)" : "on");
     publish_pin_ok(); /* the control thread publishes the first state */
 }

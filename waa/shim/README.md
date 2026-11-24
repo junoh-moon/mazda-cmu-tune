@@ -8,7 +8,7 @@ Gate: `waa/tests/blm/run.sh` (and `--mutations`, whose controls patch a temporar
 
 Build: `make -C waa/shim [OUT=dir] [CROSS_COMPILE=...]` with the pinned m3 GCC 4.9 toolchain and
 aa-dr's ARM flags. The Makefile rejects TEXTREL, any NEEDED beyond libc/libdl/libpthread and any
-export beyond the eleven hook symbols, and any import of `time`/`sleep`-family functions; only
+export beyond the hook symbols (`EXPORTS`), and any import of `time`/`sleep`-family functions; only
 `GLIBC_2.4` symbol versions are required. No build variable changes behaviour.
 
 | Hook | Kind | Wireless action |
@@ -21,8 +21,10 @@ export beyond the eleven hook symbols, and any import of `time`/`sleep`-family f
 | `CDRP_ConnectedDeviceSignal_enable` | export | pin ok: wraps the CDRP device callback (events held during a wireless session) |
 | `RM_CONS_UnsubscribeFromEvent` | export | lifecycle boundary: retires the shim (see below), then forwards |
 | `SM_SVC_IsRunning` | export | the BLM's service loop sees the stop: retires the shim (sticky if it comes before activation) |
-| `SM_SVC_HandlePing` | export | runs as a job on jciAAPA's single worker: executes the shim's receiver (listener) request there, so it is never a second requester next to the BLM's own synchronous `aap_*` requests (v3.4); samples `aap_session` |
+| `SM_SVC_HandlePing` | export | runs as a job on jciAAPA's single worker: executes the shim's receiver (listener) request there, so it is never a second requester next to the BLM's own synchronous `aap_*` requests (v3.4); samples `aap_session`; makes the recovery's `ResumeLastMode` call (v3.7) |
 | `JCIDBUS_signal_create` | export | the BLM's `NotifyBTConnectionComplete` signal (built only in `ActivateAapSession`) sets `activated`; its `StartBtConnection` sets `btstart` (v3.5); both `BTPairingRequest`/`StartBtConnection` are logged (`bt-signal`) |
+| `aap_create_session` | export | stream mode (CONTROL.md v3.6) |
+| `aap_send_key_input` | export | recovery (CONTROL.md v3.7): inside the 15 s window after the shim's resume call, ONE MEDIA_PLAY pair from the pinned BLM goes to libaap_interface itself; everything else to the next definition (oem-aa-mod's filter when preloaded after the shim) |
 | libaap_interface session status word (+0x24) | data, chained | installed only from `aap_start_session` or `arm` (session known live); never touched on a timer |
 | libaap_interface pairing-request word (+0x34) | data, chained | installed with the status word; the phone's in-session Bluetooth pairing request sets `pairreq` |
 

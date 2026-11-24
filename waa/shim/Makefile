@@ -11,7 +11,7 @@ OUT ?= $(CURDIR)/build
 # No build variable selects behaviour: the gate's negative controls patch a disposable copy of
 # the source (waa/tests/blm/mutations/).
 EXPORTS = CDRP_ConnectedDeviceSignal_enable CDRP_SetConfirmationDialogResult CDRP_SetDeviceSettings JCIDBUS_signal_create RM_CONS_UnsubscribeFromEvent SM_SVC_HandlePing SM_SVC_IsRunning \
-          aap_create_session aap_device_connection_status aap_start_session eDevMgrGetDeviceSettings eDevMgrRegisterProcess
+          aap_create_session aap_device_connection_status aap_send_key_input aap_start_session eDevMgrGetDeviceSettings eDevMgrRegisterProcess
 FORBIDDEN_IMPORTS = alarm gettimeofday nanosleep sleep time usleep
 
 all: $(OUT)/libwaa-jciaapa.so

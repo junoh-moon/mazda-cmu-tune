@@ -629,6 +629,18 @@ check 'rollback: meters link removed' '[ ! -L "$F/jci/gui/apps/_cmumeters" ] && 
 o=$(menu)
 check 'rollback: menu shows it' 'echo "$o" | grep -q "ROLLBACK happened"'
 rm -f "$F"/data_persist/cmu-tune/logs/rollback-*.txt
+# Codex review B: another tool changes only check-config.sh; the radio item reads foreign, but start_wifi.sh
+# is still ours and would keep asking the selector: phase 1 off and the rollback put ours back anyway
+CC=$F/jci/scripts/check-config.sh
+o=$(menu 3); echo '# another tool' >> "$CC"; cp -p "$CC" "$F.cc"
+check 'radio, check-config.sh changed by another tool: the status says ours is still there (mixed)' 'menu | grep -q "^radio     : mixed"'
+o=$(menu 4)
+check 'radio foreign, phase 1 off: start_wifi.sh stock again, the record gone, the other tool'"'"'s check-config.sh as it left it' 'same jci/scripts/start_wifi.sh && [ ! -e "$RD/state" ] && cmp -s "$CC" "$F.cc" && echo "$o" | grep -q "^Phase 1 off" && menu | grep -q "^radio     : foreign"' 'echo "$o"; ls -la "$RD"'
+cp -p "$ORIG/jci/scripts/check-config.sh" "$CC"; o=$(menu 4)
+o=$(menu 3); echo '# another tool' >> "$CC"; cp -p "$CC" "$F.cc"
+boot; boot; boot
+check 'radio foreign, rollback: start_wifi.sh stock again, the record gone, the rollback finished, the other file kept' 'same jci/scripts/start_wifi.sh && [ ! -e "$RD/state" ] && cmp -s "$CC" "$F.cc" && grep -q "^result=restored" "$F"/data_persist/cmu-tune/logs/rollback-*.txt' 'cat "$F"/data_persist/cmu-tune/logs/rollback-*.txt'
+cp -p "$ORIG/jci/scripts/check-config.sh" "$CC"; rm -f "$F.cc" "$F"/data_persist/cmu-tune/logs/rollback-*.txt; o=$(menu 4)
 
 # rollback where an optional file cannot be restored (directory read-only): services back,
 # probation kept so the next boot retries the optional file

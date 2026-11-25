@@ -559,6 +559,41 @@ radio_on() {
     fi
     "$RADIO/pick" install $rm_pins || echo 'WARN: radio: admission record not written (every boot stays stock)'
 }
+# Another tool may change one radio target (check-config.sh) and leave start_wifi.sh ours: the item reads
+# "foreign", but the selector would still be asked at every boot. So for radio, foreign is no reason to leave
+# anything of ours: the record goes (disarmed), then each file still ours is put back on its own; the other
+# tool's file stays as it is. radio_left: something of ours remains (a file, the record).
+radio_left() {
+    [ ! -e "$RADIO/state" ] && [ ! -L "$RADIO/state" ] || return 0
+    manifest_lines radio > "$ROOT/tmp/cmutune.rl.$$"
+    rl=1
+    while read -r _ path kind recipe; do
+        file_state_set "$path"; [ "$fs" != on ] || rl=0
+    done < "$ROOT/tmp/cmutune.rl.$$"
+    rm -f "$ROOT/tmp/cmutune.rl.$$"
+    return $rl
+}
+radio_owned_off() {
+    ro_rc=0
+    manifest_lines radio > "$ROOT/tmp/cmutune.ro.$$"
+    while read -r _ path kind recipe; do
+        file_state_set "$path"; [ "$fs" = on ] || continue
+        b=$(backup_name "$path")
+        [ -f "$b" ] && [ "$(md5 "$b")" = "$r_orig" ] || { err "backup missing or changed: $path"; ro_rc=1; continue; }
+        root_rw
+        if put_file "$path" "$b" "$r_orig" "$r_new"; then rm -f "$(rec_name "$path")" "$b"; say "off: $path"
+        else ro_rc=1; fi
+    done < "$ROOT/tmp/cmutune.ro.$$"
+    rm -f "$ROOT/tmp/cmutune.ro.$$"
+    return $ro_rc
+}
+# The state an item's callers act on (menu optional_off/optional_left, boot.sh rollback): item_state, but radio
+# with something of ours left behind a foreign file reads "mixed" (item_off puts ours back).
+opt_state() {
+    os_s=$(item_state "$1")
+    [ "$1" = radio ] && [ "$os_s" = foreign ] && radio_left && os_s=mixed
+    echo "$os_s"
+}
 radio_clean() {
     [ -d "$RADIO" ] && [ "$(item_state radio)" = off ] || return 0
     rm -rf "$RADIO"; sync
@@ -651,7 +686,10 @@ item_on() {
 # restored from its backup; a failing file does not stop the others. Returns 1 unless all are
 # original.
 item_off() {
-    [ "$1" != radio ] || radio_disarm   # first, whatever else happens: every later boot is stock
+    if [ "$1" = radio ]; then   # first, whatever else happens, under the shared lock: every later boot is stock
+        lock_mounts; radio_disarm
+        if [ "$(item_state radio)" = foreign ]; then radio_owned_off; return; fi
+    fi
     item_precheck "$1" off || return 1
     # no early return when already off: records and backups left by an interrupted run are
     # cleared too, so a later change by another tool is not mistaken for ours

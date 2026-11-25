@@ -37,30 +37,53 @@ Usage: usbmgr_bounded_recovery.py <in svcjciusbmgr.so> <out svcjciusbmgr.so>
 """
 import hashlib, os, struct, subprocess, sys, tempfile
 
-EDITS = [  # (file offset = address, old bytes, new bytes); ascending, at most 16 bytes each (car/lib.sh bin_edit)
-    (0x9ec88, 'c60200eb8c204be294329fe503308fe0', 'd00200eb000050e38700001a90401be5'),
-    (0x9ec98, '0300a0e10210a0e1aa3401eb0030a0e1', '7c0084e2c10200eb7c0084e2c90200eb'),
-    (0x9ecaa, '53e30030a0130130a003ff3003e20000', '50e38000000afd38ffeb8734ffeb8c32'),
-    (0x9ecba, '53e32400000a0600a0e39ee6feeb0030', 'd0e5000053e30900000a10001be50fd5'),
-    (0x9ecca, 'a0e1000053e30030a0030130a013ff30', 'ffeb010050e30500000a940084e2bc02'),
-    (0x9ecda, '03e2000053e31b00000a90301be57c30', '00eb000050e30700001a940084e2ae02'),
-    (0x9ecea, '83e20300a0e1c20200eb0030a0e10340', '00eb94301be50120a0e3002083e57c00'),
-    (0x9ecfa, 'a0e110001be5dbc7ffeb0030a0e10320', '84e26f0200eb210000ea0500a0e38de6'),
-    (0x9ed0a, 'a0e11c329fe503308fe000308de5b93f', 'feeb000050e36700000a10001be5d5c7'),
-    (0x9ed1a, 'a0e304308de50c329fe503308fe00830', 'ffeb0c008de5a03094e510308de50032'),
-    (0x9ed2a, '8de50c408de510208de50600a0e3dc11', '9fe503308fe000308de5b93fa0e30430'),
-    (0x9ed3a, '9fe5f4', '8de5f0'),
+EDITS = [  # (file offset = address, old bytes, new bytes); ascending, only bytes that change, at most 16 a row (car/lib.sh bin_edit)
+    (0x9ec88, 'c6', 'd0'),
+    (0x9ec8c, '8c204be294329fe503308fe003', '000050e38700001a90401be57c'),
+    (0x9ec9a, 'a0e10210a0e1aa3401eb0030a0e1', '84e2c10200eb7c0084e2c90200eb'),
+    (0x9ecaa, '53', '50'),
+    (0x9ecac, '0030a0130130a003ff3003e2000053e3', '8000000afd38ffeb8734ffeb8c32d0e5'),
+    (0x9ecbc, '24', '00'),
+    (0x9ecbe, '000a06', '53e309'),
+    (0x9ecc2, 'a0e39ee6feeb0030a0e100', '000a10001be50fd5ffeb01'),
+    (0x9ecce, '53', '50'),
+    (0x9ecd0, '0030a0030130a013ff3003e2', '0500000a940084e2bc0200eb'),
+    (0x9ecde, '53', '50'),
+    (0x9ece0, '1b', '07'),
+    (0x9ece3, '0a90301be57c3083e20300a0e1c20200', '1a940084e2ae0200eb94301be50120a0'),
+    (0x9ecf3, 'eb', 'e3'),
+    (0x9ecf5, '30a0e10340a0e110001be5dbc7ffeb00', '2083e57c0084e26f0200eb210000ea05'),
+    (0x9ed05, '30', '00'),
+    (0x9ed07, 'e10320a0e11c329fe503308fe000308d', 'e38de6feeb000050e36700000a10001b'),
+    (0x9ed18, 'b93fa0e30430', 'd5c7ffeb0c00'),
+    (0x9ed20, '0c329f', 'a03094'),
+    (0x9ed24, '03', '10'),
+    (0x9ed26, '8fe008308d', '8de500329f'),
+    (0x9ed2c, '0c408de51020', '03308fe00030'),
+    (0x9ed34, '0600', 'b93f'),
+    (0x9ed38, 'dc119f', '04308d'),
+    (0x9ed3c, 'f4', 'f0'),
     (0x9ed44, '0320a0e1ec319fe503308fe0d2e6feeb', '08308de50500a0e3c8119fe5e0219fe5'),
-    (0x9ed54, '90301be57c3083e20300a0e19a0200', '02208fe0dc319fe503308fe0cee6fe'),
-    (0x9ed64, '0030a0e1000053e35000000a94301be5', '520000ea020050e12400001a940084e2'),
-    (0x9ed74, '0120a0e3002083e590301be50300a0e1', 'a10200eba02094e5020050e11f00001a'),
-    (0x9ed84, '0510a0e3', '400000ea'),
-    (0x9edf4, '510200eb0030a0e1000053e32100000a', '810200eb90401be5882094e5d8ffffea'),   # healthy path -> dirty
-    (0x9ef30, 'c05e0500705c0500d8550500d8', 'a45e0500545c0500c4550500c8'),               # log call literals
-    (0xf499c, '5b25645d2025732068617320696e636f', '2573207374696c6c20686173206e6f20'),   # the format string
-    (0xf49ac, '6e73697374656e74206368696c647265', '68756220616674657220256420747269'),
-    (0xf49bc, '6e2c207265636f76657279206973206e', '65732c207265636f766572792073746f'),
-    (0xf49cc, '6565646564202e2e2e', '70706564202e2e2e00'),
+    (0x9ed54, '90301be57c3083e2', '02208fe0dc319fe5'),
+    (0x9ed5d, '00a0e19a0200', '308fe0cee6fe'),
+    (0x9ed64, '0030a0e100', '520000ea02'),
+    (0x9ed6a, '53e350', '50e124'),
+    (0x9ed6f, '0a', '1a'),
+    (0x9ed71, '301be50120a0e300', '0084e2a10200eba0'),
+    (0x9ed7a, '83', '94'),
+    (0x9ed7c, '90301be503', '020050e11f'),
+    (0x9ed82, 'a0e10510a0e3', '001a400000ea'),
+    (0x9edf4, '51', '81'),   # healthy path -> dirty
+    (0x9edf8, '0030a0e1000053e32100000a', '90401be5882094e5d8ffffea'),
+    (0x9ef30, 'c0', 'a4'),   # log call literals
+    (0x9ef34, '70', '54'),
+    (0x9ef38, 'd8', 'c4'),
+    (0x9ef3c, 'd8', 'c8'),
+    (0xf499c, '5b25645d202573206861732069', '2573207374696c6c2068617320'),   # the format string
+    (0xf49aa, '636f6e73697374656e74206368696c64', '6f206875622061667465722025642074'),
+    (0xf49bb, '656e2c207265636f766572792069', '6965732c207265636f7665727920'),
+    (0xf49ca, '206e656564656420', '746f70706564202e'),
+    (0xf49d4, '2e', '00'),
 ]
 STOCK_MD5 = '413a2569b6528d11a00eb8773a60de80'   # NA 74.00.324A
 NEW_MD5 = 'a698ff92d3643f2eb1a689d1a0bd3539'

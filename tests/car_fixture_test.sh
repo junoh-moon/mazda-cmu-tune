@@ -172,10 +172,10 @@ printf '\377' | dd of="$UM" bs=1 seek=650376 count=1 conv=notrunc 2>/dev/null; c
 o=$(menu 3)
 check 'usbquiet on another library: phase 1 on anyway, the file untouched, warned, nothing kept' 'echo "$o" | grep -q "^Phase 1 on" && echo "$o" | grep -q "WARN: usbquiet left as it was (off)" && cmp -s "$UM" "$F.um" && [ ! -e "$F/data_persist/cmu-tune/backup/jci__usbmgr__svcjciusbmgr.so.orig" ] && ! ls "$F/jci/usbmgr" | grep -q cmutune'
 o=$(menu 4); cp -p "$UMO" "$UM"; rm -f "$F.um"
-# the edited USB manager without its record and backup (an older stick's REMOVE): all 23 places reversed
+# the edited USB manager without its record and backup (an older stick's REMOVE): all 46 rows reversed
 o=$(menu 3); rm -f "$F/data_persist/cmu-tune/backup/jci__usbmgr__svcjciusbmgr.so.orig" "$F/data_persist/cmu-tune/applied/jci__usbmgr__svcjciusbmgr.so.rec"
 o=$(menu 4)
-check 'usbquiet without a record: adopted (23 places reversed), the stock library is back, nothing kept' 'echo "$o" | grep -q "^Phase 1 off" && cmp -s "$UM" "$UMO" && [ ! -e "$F/data_persist/cmu-tune/backup/jci__usbmgr__svcjciusbmgr.so.orig" ] && [ ! -e "$F/data_persist/cmu-tune/applied/jci__usbmgr__svcjciusbmgr.so.rec" ]'
+check 'usbquiet without a record: adopted (46 rows reversed), the stock library is back, nothing kept' 'echo "$o" | grep -q "^Phase 1 off" && cmp -s "$UM" "$UMO" && [ ! -e "$F/data_persist/cmu-tune/backup/jci__usbmgr__svcjciusbmgr.so.orig" ] && [ ! -e "$F/data_persist/cmu-tune/applied/jci__usbmgr__svcjciusbmgr.so.rec" ]'
 # an update from 1.2.10 or older (phase 1 on, the item unknown to it: the stock library, no record):
 # off while phase 1 is on, turned on by the next install, and off again with phase 1
 o=$(menu 3); cp -p "$UMO" "$UM"; rm -f "$F/data_persist/cmu-tune/backup/jci__usbmgr__svcjciusbmgr.so.orig" "$F/data_persist/cmu-tune/applied/jci__usbmgr__svcjciusbmgr.so.rec"

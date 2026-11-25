@@ -321,7 +321,11 @@ Gate: `waa/tests/aacfix` W0..W36, SC, SW; `waa/tests/receiver` media cases. Faul
 OWN_CHAIN="<elements>"` (a chain that cannot be built, one that never outputs, a slow one, a bus error after 5, 100
 or 1500 buffers), `make COLD_MS=<ms>` (the streaming thread stalls at its first buffer), `make STALL_AFTER=<n>`
 (every pipeline gives no PCM after n buffers), `make FAIL_FIRST=<n>` (the first n pipelines give none), `make
-REFUSE_AFTER=<n>` (the rescue push refuses from the n-th push of a Start on, sleeping 40 ms as the stock one does).
+REFUSE_AFTER=<n>` (the rescue push refuses from the n-th push of a Start on, sleeping 40 ms as the stock one does),
+`make CU_TRACE=1` (the playout cushion appends each tick, hand-off and put to the file `$WAA_CU_TRACE`; the product
+build has none of it). Investigation runs: `sh waa/tests/aacfix/run.sh --only W40,W42 --repeat <n> [--trace]` runs
+only those cushion cases (W37..W43), prints each repetition's numbers (`CU ...`, the merged timeline around a
+failure) and `SUMMARY <case> <passed>/<n>`.
 
 Self-test (`aac-selftest.sh`, `aac-selftest.aac`: payload files next to `libwaa-aacfix.so`; SPEC.md "Interface"):
 `sh aac-selftest.sh <clip> <private tmpfs dir>` decodes the 3 s clip (the gate's 1 kHz AAC-LC 48 kHz stereo tone,

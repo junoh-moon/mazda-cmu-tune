@@ -744,6 +744,24 @@ static struct {
     unsigned drops;                 /* the session's units dropped at the cap (own_skip) */
     struct cu_stat st;              /* this Start's */
 } CU;
+#ifdef WAA_CU_TRACE /* the gates' trace build only (make CU_TRACE=1): one line per tick, hand-off and put, appended to
+                     * the file $WAA_CU_TRACE (g_cu_mx held: one write each, in order) */
+static void cu_trace(char kind, long long now, long long a, long long b, long long c, long long d, long long e)
+{
+    static int fd = -2;
+    if (fd == -2) {
+        const char *p = getenv("WAA_CU_TRACE");
+        fd = p && *p ? open(p, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0600) : -1;
+    }
+    if (fd < 0) return;
+    char l[160];
+    int n = snprintf(l, sizeof l, "%c %lld %lld %lld %lld %lld %lld\n", kind, now, a, b, c, d, e);
+    if (n > 0 && write(fd, l, (size_t)n) < 0) { /* best effort */ }
+}
+#define CU_TRACE(...) cu_trace(__VA_ARGS__)
+#else
+#define CU_TRACE(...) do { } while (0)
+#endif
 
 /* g_mx held (g_cu_mx is taken inside it only): the latest Start's cushion and the session's drops at the cap */
 static void cu_snapshot(struct cu_stat *st, unsigned *drops)
@@ -883,10 +901,12 @@ static void cu_tick(uint8_t *buf)
     if (CU.state == CU_COLLECT && CU.act_ms == 0 && act) CU.act_ms = now;
     if (CU.state == CU_COLLECT) CU.dev_last = CU.dev0 = dev;
     cu_account_locked(dev, now);
+    CU_TRACE('T', now, (long long)dev, CU.state, CU.n, CU.down, (long long)CU.sil_run);
     for (;;) {
         int nz = 0;
         unsigned len = cu_next_locked(buf, now, act, &nz);
         if (!len) break;
+        CU_TRACE('H', now, len, CU.state, CU.n, CU.st.rep, CU.act_ms);
         pthread_mutex_unlock(&g_cu_mx);
         cu_hand(buf, len, nz);
         pthread_mutex_lock(&g_cu_mx);
@@ -1006,6 +1026,7 @@ static int cu_put(const uint8_t *d, uint32_t n, long long now)
         cu_level_locked();
     }
     CU.last_in = now;
+    CU_TRACE('P', now, n, state, CU.n, CU.st.drop, 0);
     if (state == CU_COLLECT) cu_trim_locked(CU_CAP); /* before the activation: the newest second waits */
     if (CU.waiting && CU.n) pthread_cond_signal(&g_cu_cv);
     pthread_mutex_unlock(&g_cu_mx);

@@ -792,7 +792,14 @@ def main():
     for n in ("stock", "qemu", "proot", "cross", "oem"):
         ap.add_argument("--" + n, required=True)
     ap.add_argument("--output", type=Path)
+    # an investigation run: only these cushion cases (W37..W43), --repeat times, each repetition's numbers on stdout
+    # (and the merged timeline around a failure); --trace: the cushion case runs the trace build (make CU_TRACE=1)
+    ap.add_argument("--only", type=lambda s: [c for c in s.split(",") if c])
+    ap.add_argument("--repeat", type=int, default=1)
+    ap.add_argument("--trace", action="store_true")
     args = ap.parse_args()
+    if args.only and not set(args.only) <= {f"W{i}" for i in range(37, 44)}:
+        ap.error(f"--only selects among the cushion cases W37..W43: {args.only}")
     args.stock = Path(args.stock).resolve()
     with tempfile.TemporaryDirectory(prefix="waa-aacfix-") as name:
         work = Path(name)
@@ -864,6 +871,9 @@ def main():
             print(("PASS " if cond else "FAIL ") + what, flush=True)
             if not cond:
                 fails.append(what)
+
+        if args.only:
+            return cushion_only(args, work, report)
 
         ok, text = host_slots(work, report)
         need(ok, "S the adapter's player slots on the host (standin.c, fixed player address):\n" + text.strip())
@@ -1458,7 +1468,66 @@ CU_KEYS = ("cu_max", "cu_min", "cu_drop", "cu_rep", "cu_sil_ms", "cu_sil", "cu_p
 HIST = (200, 300, 500, 700, 1000, 2000)
 
 
-def cushion_cases(args, work, report, need, lib, direct, only=None):
+def cushion_only(args, work, report):
+    """--only: the selected cushion cases --repeat times (the trace build with --trace); per repetition each case's
+    verdict and numbers on stdout (cushion_cases with rep), then the pass count of each case. Exit 0 when all passed."""
+    lib = "libwaa-aacfix.so"
+    if args.trace:
+        subprocess.run(["make", "-s", "-C", str(AACFIX), f"OUT={work / 'trace'}", f"CROSS_COMPILE={args.cross}",
+                        "CU_TRACE=1"], check=True)
+        shutil.copy(work / "trace/libwaa-aacfix.so", work / "libwaa-aacfix-trace.so")
+        lib = "libwaa-aacfix-trace.so"
+    passed = {c: 0 for c in args.only}
+    for i in range(args.repeat):
+        rep_report = report / f"rep{i:02d}"
+        rep_report.mkdir(parents=True, exist_ok=True)
+        got = {}
+
+        def need(cond, what):
+            print(("PASS " if cond else "FAIL ") + what, flush=True)
+            got[what.split()[0]] = got.get(what.split()[0], True) and bool(cond)
+        t = time.time()
+        try:
+            cushion_cases(args, work, rep_report, need, lib, "libwaa-aacfix-nocushion.so", only=set(args.only),
+                          rep=i, trace=args.trace)
+        except RuntimeError as x:
+            print(f"ERROR rep {i}: {x}", flush=True)
+        for c in args.only:
+            passed[c] += bool(got.get(c))
+        print(f"REP {i} " + " ".join(f"{c}={'PASS' if got.get(c) else 'FAIL'}" for c in args.only)
+              + f" {time.time() - t:.0f}s", flush=True)
+    print("SUMMARY " + " ".join(f"{c} {passed[c]}/{args.repeat}" for c in args.only), flush=True)
+    return 0 if all(v == args.repeat for v in passed.values()) else 1
+
+
+def cu_snap(work):
+    """a run's timeline sources: the driver's pushes (before, after us), the device's writes (device_times), the
+    cushion's trace (make CU_TRACE=1: T tick, H hand-off, P put; ms) when it was written"""
+    p = [(int(w[1]), int(w[2])) for w in (l.split() for l in (work / "pushes.txt").read_text().splitlines())
+         if w[0] == "p"] if (work / "pushes.txt").exists() else []
+    tr = [(w[0], *map(int, w[1:])) for w in (l.split() for l in (work / "cu.trace").read_text().splitlines())
+          if len(w) == 7] if (work / "cu.trace").exists() else []
+    return {"p": p, "tr": tr, "dev": device_times(work), "t0": p[0][0] / 1000 if p else 0}
+
+
+def cu_timeline(sn, a, b, limit=400):
+    """the merged timeline from a to b (ms after the first push): pushes, device writes, cushion trace"""
+    t0, ev = sn["t0"], []
+    for i, (x, y) in enumerate(sn["p"]):
+        ev.append((y / 1000 - t0, f"push u{i} ({(y - x) / 1000:.1f} ms in the push)"))
+    for f, n, t, z in sn["dev"]:
+        ev.append((t / 1000 - t0, f"dev write {n} frames nz={z} (frames before {f})"))
+    names = {"T": "tick dev={} state={} n={} down={} sil_run={}", "H": "hand len={} state={} n={} rep={} act_ms={}",
+             "P": "put bytes={} state={} n={} drops={} {}"}
+    for k, t, *v in sn["tr"]:
+        ev.append((t - t0, names[k].format(*v)))
+    ev.sort(key=lambda e: e[0])
+    sel = [f"  {t:9.1f} {e}" for t, e in ev if a <= t <= b]
+    return f"TIMELINE {a:.0f}..{b:.0f} ms ({len(sel)} events{', first ' + str(limit) if len(sel) > limit else ''}):\n" \
+        + "\n".join(sel[:limit])
+
+
+def cushion_cases(args, work, report, need, lib, direct, only=None, rep=None, trace=False):
     """W37..W43: the playout cushion (README "Playout cushion"). The fixture is pink noise (our own, ffmpeg 6.1.1:
     ffmpeg -filter_complex "anoisesrc=d=8:c=pink:r=48000:a=0.25:seed=11[a];anoisesrc=d=8:c=pink:r=48000:a=0.25:seed=29[b];
     [a][b]amerge=inputs=2" -c:a aac -profile:a aac_low -aac_pns 0 -aac_is 0 -b:a 96k -f adts noise-48k-stereo.aac;
@@ -1476,8 +1545,14 @@ def cushion_cases(args, work, report, need, lib, direct, only=None):
     hist = lambda st, pre: [num(st, f"{pre}{b}") for b in HIST]
     offer = ("0xa03", "alone", "offer")
 
+    snaps = {}
+
     def run(label, ops, extra=(), env="", use=lib):
         frames = script(work / f"{label}.frames", ops)
+        if (work / "cu.trace").exists():
+            (work / "cu.trace").unlink()
+        if trace and use == lib:
+            env = (env + " WAA_CU_TRACE=/tmp/cu.trace").strip()
         out, st, text = run_case(args, work, report, label, frames, 1, True, offer + tuple(extra), lib=use, env=env)
         cap = (work / "capture.raw").read_bytes() if (work / "capture.raw").exists() else b""
         segs = content(cap, ref)
@@ -1491,7 +1566,23 @@ def cushion_cases(args, work, report, need, lib, direct, only=None):
         (report / f"{label}.view").write_text(f"{view}\nall runs {segs}\nall holes {hs}\n")
         if (work / "writes.log").exists():
             shutil.copy(work / "writes.log", report / f"{label}.writes")
+        snaps[label] = cu_snap(work)
         return st, text, cap, segs, hs, dev, view
+
+    def dev_ms(sn, segs, f):
+        """ms after the first push at which the device took reference frame f (None: not played)"""
+        for q, p, n in segs:
+            if p <= f < p + n:
+                return frame_time(sn["dev"], q + f - p) / 1000 - sn["t0"]
+        return None
+
+    def at(sn, kind, before_ms, field):
+        """the field of the last trace record of this kind before that time (ms after the first push), or None"""
+        r = [x for x in sn["tr"] if x[0] == kind and x[1] - sn["t0"] < before_ms]
+        return r[-1][field] if r else None
+
+    def fmt(v):
+        return "-" if v is None else f"{v:.1f}" if isinstance(v, float) else str(v)
 
     if not only or "W37" in only:
         # (1) the cushion full (36 units collected before the activation, the car's order, and those that come while
@@ -1581,9 +1672,37 @@ def cushion_cases(args, work, report, need, lib, direct, only=None):
             ends = [(p0 + n0) // U for q0, p0, n0 in segs[:-1]]
             hole = lambda unit: sum(z for (z, _, _), e in zip(hs, ends) if abs(e - unit) <= 2) / 48
             res[name] = (hole(100), hole(240), all(k == 0 and o == 0 for _, o, k in hs), st, view)
-        (h300a, h700a, cleana, sta, viewa), (h300b, h700b, cleanb, stb, viewb) = res["W40_no_cushion"], res["W40_cushion"]
-        need(h300b == 0 and h700a >= 250 and h700b <= h700a - 150 and cleana and cleanb and num(sta, "cu_fb") == 2
-             and num(stb, "cu_fb") == 0,
+            if rep is not None:
+                sn, t0 = snaps[name], snaps[name]["t0"]
+                t = [y / 1000 - t0 for _, y in sn["p"]]   # just after each push
+                tb = [x / 1000 - t0 for x, _ in sn["p"]]  # just before it
+                gap = {u: t[u] for u in (99, 239) if len(t) > u + 1}
+                hand = [x[1] - t0 for x in sn["tr"] if x[0] == "H"]
+                sound = [d[2] / 1000 - t0 for d in sn["dev"] if d[3]]
+                nums = {"h300": hole(100), "h700": hole(240)}
+                for u, g in gap.items():  # what was queued when the phone went quiet: the device played unit u then
+                    d = dev_ms(sn, segs, (u + 1) * U - 1)
+                    nums[f"reserve{300 if u == 99 else 700}"] = None if d is None else d - g
+                    nums[f"level{300 if u == 99 else 700}"] = at(sn, "P", tb[u + 1], 4)  # the FIFO as the gap began
+                    nums[f"down{300 if u == 99 else 700}"] = at(sn, "T", tb[u + 1], 5)
+                nums.update(first_hand=hand[0] if hand else None, first_write=sn["dev"][0][2] / 1000 - t0
+                            if sn["dev"] else None, first_sound=sound[0] if sound else None)
+                print(f"CU W40 rep={rep} {name} " + " ".join(f"{k}={fmt(v)}" for k, v in nums.items()) + " "
+                      + " ".join(f"{k}={st.get(k)}" for k in CU_KEYS), flush=True)
+                res[name] += (nums,)
+        (h300a, h700a, cleana, sta, viewa), (h300b, h700b, cleanb, stb, viewb) = \
+            res["W40_no_cushion"][:5], res["W40_cushion"][:5]
+        ok40 = h300b == 0 and h700a >= 250 and h700b <= h700a - 150 and cleana and cleanb and num(sta, "cu_fb") == 2 \
+            and num(stb, "cu_fb") == 0
+        if rep is not None and not ok40:  # the start (where the reserve is set) and the 700 ms gap, both builds
+            for name in ("W40_no_cushion", "W40_cushion"):
+                sn, nums = snaps[name], res[name][5]
+                end = max([v for v in (nums.get("first_sound"),) if v is not None] + [600.0])
+                print(f"CU W40 rep={rep} {name} start " + cu_timeline(sn, -50, end + 150), flush=True)
+                t = [y / 1000 - sn["t0"] for _, y in sn["p"]]
+                if len(t) > 241:
+                    print(f"CU W40 rep={rep} {name} gap700 " + cu_timeline(sn, t[239] - 50, t[240] + 300), flush=True)
+        need(ok40,
              f"W40 a start in real time, gaps of 300 and 700 ms: without the cushion (today's push) the 300 ms gap is "
              f"{h300a:.1f} ms of silence and the 700 ms one {h700a:.1f}; with it {h300b:.1f} and {h700b:.1f}; nothing "
              f"lost or reordered in either: without: {viewa}; with: {viewb}")
@@ -1613,12 +1732,26 @@ def cushion_cases(args, work, report, need, lib, direct, only=None):
             ("u", long[746:])], extra=("noactive",))
         junction = [h for h in hs if h[2] < -100000]           # the clip starts again (12 repeats of 8 s)
         drop = sum((k - o) // U for _, o, k in hs if k - o > 0)  # junctions skip backwards
-        rep = sum(1 for _, o, k in hs if k - o == -U)
-        need(num(st, "cu_sil") == 0 and num(st, "cu_max") <= CU_CAP + 3 and num(st, "cu_min") >= 0
-             and 1 <= num(st, "cu_drop") <= 30 and 1 <= num(st, "cu_rep") <= 20 and num(st, "cu_fb") == 0
-             and abs(drop - num(st, "cu_drop")) <= 2 and abs(rep - num(st, "cu_rep")) <= 1,
+        reps = sum(1 for _, o, k in hs if k - o == -U)
+        ok42 = num(st, "cu_sil") == 0 and num(st, "cu_max") <= CU_CAP + 3 and num(st, "cu_min") >= 0 \
+            and 1 <= num(st, "cu_drop") <= 30 and 1 <= num(st, "cu_rep") <= 20 and num(st, "cu_fb") == 0 \
+            and abs(drop - num(st, "cu_drop")) <= 2 and abs(reps - num(st, "cu_rep")) <= 1
+        if rep is not None:
+            sn = snaps["W42_cushion_drift"]
+            zh = [(round(frame_time(sn["dev"], q0 + n0) / 1000 - sn["t0"], 1), round(z / 48, 1))
+                  for (q0, p0, n0), (z, _, _) in zip(segs, hs) if z]
+            sil = [x[1] - sn["t0"] for x in sn["tr"] if x[0] == "T" and x[6] > 0]
+            print(f"CU W42 rep={rep} {'PASS' if ok42 else 'FAIL'} cu_sil={st.get('cu_sil')} cu_sil_ms={st.get('cu_sil_ms')} "
+                  f"cu_rep={st.get('cu_rep')} (stream {reps}) cu_drop={st.get('cu_drop')} (stream {drop}) "
+                  f"cu_max={st.get('cu_max')} cu_min={st.get('cu_min')} cu_fb={st.get('cu_fb')} "
+                  f"zero holes in the capture (device ms, silence ms) {zh} trace ticks with a silent run "
+                  f"{len(sil)} first at {fmt(sil[0] if sil else None)}", flush=True)
+            if not ok42:
+                for c in ([sil[0]] if sil else []) + [h for h, _ in zh[:3]]:
+                    print(f"CU W42 rep={rep} around {c:.0f} " + cu_timeline(sn, c - 400, c + 300), flush=True)
+        need(ok42,
              f"W42 phone clock +1.5 % for 15 s then -1.5 % for 80 s: no silence, the level within 0..cap, "
-             f"drops {num(st, 'cu_drop')} (in the stream {drop}) and repeats {num(st, 'cu_rep')} (in the stream {rep}) "
+             f"drops {num(st, 'cu_drop')} (in the stream {drop}) and repeats {num(st, 'cu_rep')} (in the stream {reps}) "
              f"counted, {len(junction)} clip junctions: {view}")
     if not only or "W43" in only:
         # (7) a media device the adapter cannot see (no clock): after 1 s of feeding without a frame taken, the Start

@@ -11,6 +11,7 @@
 #include "../../daemon/chsw.h"
 #include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -171,6 +172,28 @@ ssize_t recvfrom(int fd, void *buf, size_t n, int flags, struct sockaddr *from, 
     return got;
 }
 ssize_t recv(int fd, void *buf, size_t n, int flags) { return recvfrom(fd, buf, n, flags, NULL, NULL); }
+/* the workers forked, and a worker that does not die at once: SIGKILL reaches a process waiting in the kernel
+   for the driver's mutex (mutex_lock: uninterruptible) only when the kernel returns, so waitpid keeps
+   answering 0 while held is set */
+static int forks, held;
+pid_t fork(void)
+{
+    static pid_t (*real)(void);
+    if (!real)
+        real = dlsym(RTLD_NEXT, "fork");
+    pid_t p = real();
+    forks += p > 0;
+    return p;
+}
+pid_t waitpid(pid_t pid, int *status, int options)
+{
+    static pid_t (*real)(pid_t, int *, int);
+    if (!real)
+        real = dlsym(RTLD_NEXT, "waitpid");
+    if (held && pid > 0 && options == WNOHANG)
+        return 0;
+    return real(pid, status, options);
+}
 static const char *klog = "";
 int klogctl(int type, char *buf, int len)
 {
@@ -433,10 +456,49 @@ int main(int argc, char **argv)
     CHECK("an image that is not the pinned one: no fixed read at all (and no gate time fields without a set gate)",
           r && strstr(r, "n=0/0 set=0 clear_ms=") && strstr(r, "ready=0"));
     fwr_session_end();
+    {   /* the worker holds nothing of the daemon's: a descriptor the daemon closes (a listener, the PTY, a pipe) is
+           closed for good, even while a worker waits in the kernel */
+        int pipe_fd[2];
+        if (pipe(pipe_fd))
+            abort();
+        node(0x103, 5, 10);
+        session("ok");
+        close(pipe_fd[1]);
+        struct pollfd p = {pipe_fd[0], POLLIN, 0};
+        char c;
+        CHECK("the worker closes the descriptors it inherited", poll(&p, 1, 2000) == 1 && read(pipe_fd[0], &c, 1) == 0);
+        close(pipe_fd[0]);
+        fwr_session_end();
+    }
+    {   /* a reconnect while the previous worker is killed but not yet gone: no second worker until it is reaped,
+           then the replacement starts by itself and reads */
+        held = 1;
+        session("ok");
+        int before = forks; /* this session's worker, or none while the one before it is still unreaped */
+        fwr_session_end();
+        session("ok");
+        CHECK("a reconnect while the killed worker is not reaped: no second worker", forks == before);
+        fwr_session_end();
+        session("ok");
+        held = 0;
+        run_for(3000);
+        fwr_minute_rows();
+        r = row_with("fwgate ");
+        int n_ok = 0;
+        if (r)
+            sscanf(strstr(r, "n="), "n=%d", &n_ok);
+        CHECK("once it is reaped the replacement starts and reads", forks == before + 1 && n_ok >= 4);
+        fwr_session_end();
+    }
     node(0x103, 5, 10);
     session("silent");
     run_for(1500);
     CHECK("no answer in 1 s: a breach row, once a minute from then on", count_rows("fwread breach=timeout mode=1min") == 1);
+    {
+        int64_t until = now_ms + 1000;
+        fwr_tick(now_ms, &until);
+        CHECK("a read without an answer does not wake the loop every 20 ms", until == now_ms + 1000);
+    }
     fwr_minute_rows();
     r = row_with("fwgate ");
     CHECK("the timeout counted, one outstanding request at a time", r && strstr(r, "to=1") && strstr(r, "mode=1min"));
@@ -454,6 +516,24 @@ int main(int argc, char **argv)
     r = row_with("fwgate ");
     CHECK("a new session keeps the boot's breaker: nothing asked", r && strstr(r, "n=0/0") && strstr(r, "mode=off"));
     fwr_session_end();
+    {   /* every worker ever started is reaped: none is left behind as a zombie */
+        int none = 0, leaked = 0;
+        for (int i = 0; i < 100 && !none && !leaked; i++) {
+            usleep(10000);
+            fwr_minute_rows(); /* the daemon's next minute reaps a killed worker */
+            siginfo_t si = {0};
+            if (waitid(P_ALL, 0, &si, WEXITED | WNOHANG | WNOWAIT) < 0) {
+                none = errno == ECHILD;
+                break;
+            }
+            if (!si.si_pid)
+                continue; /* still exiting */
+            fwr_minute_rows(); /* one that died just after the reap above: reaped now if fwread still knows it */
+            siginfo_t again = {0};
+            leaked = !waitid(P_PID, (id_t)si.si_pid, &again, WEXITED | WNOHANG | WNOWAIT) && again.si_pid == si.si_pid;
+        }
+        CHECK("no worker left unreaped", none && !leaked);
+    }
 
     printf("%d passed, %d failed\n", passed, failed);
     char rm[300];

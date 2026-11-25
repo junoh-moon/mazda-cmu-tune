@@ -38,6 +38,9 @@ int fwr_peer_parse(const char *log, size_t len, struct fwr_peer *p);
    to one read a minute, a second breach stops reading for the boot. */
 enum { FWR_FAST, FWR_SLOW, FWR_OFF };
 enum { FWR_P99_US = 2000, FWR_MAX_US = 5000, FWR_TIMEOUT_MS = 1000, FWR_KEEP = 128 };
+/* how long the loop waits on the worker's socket for an answer it has just asked for; a later answer is taken
+   at a later pass */
+enum { FWR_WAIT_MS = 50 };
 struct fwr_cost {
     int mode, breaches;
     char why[24];        /* the latest breach: slow, p99, timeout */

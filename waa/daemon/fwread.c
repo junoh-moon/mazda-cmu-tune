@@ -24,6 +24,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <poll.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -223,7 +224,7 @@ struct rep {
 };
 enum { RING_N = 64, TXQ_MINUTES = 5 }; /* the txq row covers 5 minutes (the writer budget) */
 static struct {
-    int on, fd, stuck, ready;
+    int on, fd, stuck, ready, want; /* want: a worker is due (it waits for the previous one to be reaped) */
     pid_t pid;
     uint32_t phy;
     char node[PATH_MAX];
@@ -248,7 +249,9 @@ static struct {
     int serial0_set;
 } fr = {.fd = -1, .gate = {.last = -1}};
 static int pick_done, confirmed;
-static pid_t unreaped; /* a worker killed while it waited in the kernel: reaped once it has gone */
+/* the previous worker, killed: it waited in the kernel (mutex_lock is uninterruptible, so SIGKILL takes effect
+   only when the driver lets it go). No new worker until it is reaped: one worker at a time, one PID to keep. */
+static pid_t unreaped;
 
 static void reap(void)
 {
@@ -324,6 +327,45 @@ static void ring_put(long long at, char c)
         fr.rn++;
 }
 
+/* Nothing of the daemon's stays open in the worker (a listener, the PTY, a pipe): a descriptor the daemon closes
+   is closed for good even while the worker waits in the kernel. */
+static void close_inherited(int keep)
+{
+    long max = sysconf(_SC_OPEN_MAX);
+    if (max < 0 || max > 4096)
+        max = 4096;
+    for (int fd = 0; fd < max; fd++)
+        if (fd != keep)
+            close(fd);
+}
+
+static void worker_start(void)
+{
+    reap();
+    if (unreaped)
+        return; /* fwr_tick tries again at each pass */
+    fr.want = 0;
+    int sv[2];
+    if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv))
+        return;
+    pid_t parent = getpid();
+    pid_t p = fork();
+    if (!p) {
+        close_inherited(sv[1]);
+        if (prctl(PR_SET_PDEATHSIG, SIGKILL) || getppid() != parent)
+            _exit(1);
+        worker(sv[1], fr.phy);
+    }
+    close(sv[1]);
+    if (p < 0) {
+        close(sv[0]);
+        return;
+    }
+    fcntl(sv[0], F_SETFL, O_NONBLOCK);
+    fr.pid = p;
+    fr.fd = sv[0];
+}
+
 void fwr_session_start(const char *debugfs, const char *phy)
 {
     fwr_session_end();
@@ -338,25 +380,8 @@ void fwr_session_start(const char *debugfs, const char *phy)
     if (read_text(path, text, sizeof text) <= 0)
         return;
     fr.phy = (uint32_t)strtoul(text, NULL, 10);
-    int sv[2];
-    if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv))
-        return;
-    pid_t parent = getpid();
-    pid_t p = fork();
-    if (!p) {
-        close(sv[0]);
-        if (prctl(PR_SET_PDEATHSIG, SIGKILL) || getppid() != parent)
-            _exit(1);
-        worker(sv[1], fr.phy);
-    }
-    close(sv[1]);
-    if (p < 0) {
-        close(sv[0]);
-        return;
-    }
-    fcntl(sv[0], F_SETFL, O_NONBLOCK);
-    fr.pid = p;
-    fr.fd = sv[0];
+    fr.want = 1;
+    worker_start();
     fr.on = 1;
     fr.next_gate = fr.next_streak = 0;
     fr.queue = 1u << FWR_CLOCK | 1u << FWR_CLEAR | 1u << FWR_ARM;
@@ -373,8 +398,9 @@ void fwr_session_end(void)
     reap();
     if (fr.pid > 0) {
         kill(fr.pid, SIGKILL);
-        /* never wait here: a worker blocked on the driver's mutex dies only when the kernel returns */
-        if (waitpid(fr.pid, NULL, WNOHANG) == 0 && !unreaped)
+        /* never wait here: a worker blocked on the driver's mutex dies only when the kernel returns; no worker
+           starts while one is unreaped, so this one is the only one */
+        if (waitpid(fr.pid, NULL, WNOHANG) == 0)
             unreaped = fr.pid;
     }
     struct fwr_cost keep = fr.cost; /* the breaker holds for the boot */
@@ -416,12 +442,20 @@ static void ask(long long now, unsigned field)
     fr.out_field = field;
     fr.sent_at = now;
     fr.asked++;
+    /* the answer is usually there within a millisecond: wait for it on the socket, at most FWR_WAIT_MS; a later
+       one is taken at a later pass (no extra wake for it) */
+    struct pollfd p = {fr.fd, POLLIN, 0};
+    struct rep r;
+    if (poll(&p, 1, FWR_WAIT_MS) == 1 && recv(fr.fd, &r, sizeof r, 0) == sizeof r)
+        answer(now, &r);
 }
 
 void fwr_tick(int64_t now, int64_t *until)
 {
     if (!fr.on)
         return;
+    if (fr.want)
+        worker_start();
     struct rep r;
     while (fr.out && recv(fr.fd, &r, sizeof r, 0) == sizeof r)
         answer(now, &r);
@@ -438,8 +472,6 @@ void fwr_tick(int64_t now, int64_t *until)
     if (fr.out) {
         if (!fr.stuck && until && fr.sent_at + FWR_TIMEOUT_MS < *until)
             *until = fr.sent_at + FWR_TIMEOUT_MS;
-        if (until && now + 20 < *until)
-            *until = now + 20; /* the answer is usually there within milliseconds */
         return;
     }
     if (!fr.ready || fr.cost.mode == FWR_OFF)

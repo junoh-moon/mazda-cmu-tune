@@ -103,6 +103,13 @@ int open(const char *path, int flags, ...)
         va_end(args);
     }
     note_open(path);
+    /* WAA_TEST_BLOCKING: a debugfs file whose read the driver holds. wl12xx's driver_state_read and the
+       fw-statistics readers take wl->mutex with mutex_lock (uninterruptible: O_NONBLOCK does not bound it), and
+       a recovery holds that mutex for seconds. That path is a FIFO nobody writes to, opened here without
+       O_NONBLOCK: the open waits, in whichever process makes it. */
+    const char *blocking = getenv("WAA_TEST_BLOCKING");
+    if (blocking && !strcmp(path, blocking))
+        flags &= ~O_NONBLOCK;
     const char *first = getenv("WAA_TEST_FIRST_PTY");
     if (first && !strncmp(path, "/dev/pts/", 9)) {
         int fd = real_open(first, flags, mode);

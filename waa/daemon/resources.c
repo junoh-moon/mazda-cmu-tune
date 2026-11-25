@@ -695,8 +695,8 @@ static int fw_read(struct fw *f)
     if (!*wl.debugfs)
         return 0;
     snprintf(path, sizeof path, "%s/ieee80211/%s/wl12xx/driver_state", wl.debugfs, wl.phy);
-    if (read_text(path, text, sizeof text) <= 0)
-        return 0;
+    if (fwr_read_file(path, text, sizeof text) <= 0)
+        return 0; /* also a read the driver holds (a recovery): this sample is missing */
     for (char *save, *l = strtok_r(text, "\n", &save); l; l = strtok_r(NULL, "\n", &save)) {
         char *v = strstr(l, " = ");
         if (!v)
@@ -788,7 +788,7 @@ static int fws_read(int64_t now, int stall)
     for (unsigned i = 0; i < FWS_N; i++) {
         fws.v[i] = -1;
         if (snprintf(path, sizeof path, "%s/ieee80211/%s/wl12xx/%s", wl.debugfs, wl.phy, fws_file[i]) <
-                (int)sizeof path && read_text(path, text, sizeof text) > 0)
+                (int)sizeof path && fwr_read_file(path, text, sizeof text) > 0)
             fws.v[i] = strtoll(text, NULL, 10), any = 1;
     }
     if (!any)

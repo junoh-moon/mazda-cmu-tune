@@ -103,13 +103,15 @@ static struct {
     unsigned state, retransmits, backoff, options, unacked, dr, ar, total;
 } fx;
 static unsigned diag_queries, fw_reads;
-int __real_read_text(const char *path, char *buf, size_t cap);
-int __wrap_read_text(const char *path, char *buf, size_t cap)
+/* the sampler's driver_state reads, counted where the coordinator asks for them (its worker makes the read) */
+int __real_fwr_read_file(const char *path, char *buf, size_t cap);
+int __wrap_fwr_read_file(const char *path, char *buf, size_t cap)
 {
     if (strstr(path, "/driver_state"))
         fw_reads++;
-    return __real_read_text(path, buf, cap);
+    return __real_fwr_read_file(path, buf, cap);
 }
+static int diag_fd = -1; /* the sampler's inet_diag socket: only its answers are this fixture's */
 ssize_t __wrap_sendto(int fd, const void *buf, size_t n, int flags, const struct sockaddr *to, socklen_t len)
 {
     const char *mode = getenv("FIXTURE_DIAG");
@@ -118,6 +120,7 @@ ssize_t __wrap_sendto(int fd, const void *buf, size_t n, int flags, const struct
     if (!mode || n != 76 || (memcpy(&type, q + 4, 2), type != 18))
         return __real_sendto(fd, buf, n, flags, to, len);
     diag_queries++;
+    diag_fd = fd;
     /* FIXTURE_DIAG_PEER: the one connection the kernel knows (the peer word as /proc/net/tcp prints it);
        FIXTURE_DIAG_FAIL: it is gone. Either way a miss is NLMSG_ERROR -ENOENT. */
     const char *peer = getenv("FIXTURE_DIAG_PEER");
@@ -185,7 +188,7 @@ ssize_t __wrap_sendto(int fd, const void *buf, size_t n, int flags, const struct
 }
 ssize_t __wrap_recv(int fd, void *buf, size_t n, int flags)
 {
-    if (!getenv("FIXTURE_DIAG"))
+    if (!getenv("FIXTURE_DIAG") || fd != diag_fd)
         return __real_recv(fd, buf, n, flags);
     if (!diag_pending || n < diag_pending) {
         errno = EAGAIN;

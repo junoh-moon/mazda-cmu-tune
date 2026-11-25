@@ -67,6 +67,12 @@ void fwr_session_start(const char *debugfs, const char *phy);
 void fwr_session_end(void);
 void fwr_tick(int64_t now, int64_t *until);
 void fwr_diag_sample(long long now);        /* every 10 s with driver_state */
+/* A debugfs file the driver serves under its mutex (driver_state, txdiag_v2, fw-statistics), read by the session's
+   worker as read_text reads (at most cap-1 bytes, NUL-terminated; its length or -1). -1 also without a worker, while
+   the worker still waits for an earlier read, or when no answer came within FWR_WAIT_MS: that sample is missing
+   (its late answer is dropped). The loop never waits longer for the driver. */
+enum { FWR_FILE_MAX = 4096 };
+int fwr_read_file(const char *path, char *buf, size_t cap);
 void fwr_minute_rows(void);
 void fwr_peer_row(void);                     /* a new association */
 int fwr_stall_gate(char *out, size_t cap, long long from, long long to);

@@ -3369,10 +3369,11 @@ class Trial(unittest.TestCase):
         for service, status in ((2, 3), (4, 0), (6, 3)):
             self.bca_cmd(f"signal {service} {status} 7 100 -")
         self.logged("bca service=6 status=3")
-        # What the sampler opens: wlan0's rx_bytes each second, driver_state and the interrupt counts at
-        # each 500 ms tick (one a step of this stepped clock; the power-save map at 2 Hz, its freshness
-        # beside it), last_signal every 10 s, nothing else (no
-        # /proc/net/tcp); the session opened /proc/net/tcp once, to find the connection.
+        # What the sampler opens: wlan0's rx_bytes each second, the interrupt counts at each 500 ms tick (one
+        # a step of this stepped clock; the power-save map at 2 Hz, its freshness beside it), last_signal
+        # every 10 s, nothing else (no /proc/net/tcp); the session opened /proc/net/tcp once, to find the
+        # connection. driver_state is not among them: the session's worker reads it (fwread.c: a read the
+        # driver holds under its mutex never stops the loop), its samples are the ps2= below.
         opens = self.root / "opens"
         sources = (str(self.proc.parent), str(self.root / "wlan0"), str(self.root / "debug"))
         sampled = lambda: [p for p in opens.read_text().splitlines() if p.startswith(sources)]
@@ -3391,7 +3392,7 @@ class Trial(unittest.TestCase):
             self.assertNotIn("link kbps=", self.log(), "per-second values written before the minute")
         per_second = sampled()[before:]
         self.assertEqual(sorted(p.rsplit("/", 1)[1] for p in per_second),
-                         ["driver_state"] * 3 + ["interrupts"] * 3 + ["last_signal"] + ["rx_bytes"] * 3 + ["stat"] * 3,
+                         ["interrupts"] * 3 + ["last_signal"] + ["rx_bytes"] * 3 + ["stat"] * 3,
                          per_second)  # H9: one /proc/stat read per active second
         # The receive aggregation agreement can start after the association row
         # (car, 2026-11-23: rxba=0 read 11 s before the first video frame): it is
@@ -3462,6 +3463,31 @@ class Trial(unittest.TestCase):
         # TCP_INFO: the time since the last data is unknown); the end's last 15 s of the per-second ring
         self.assertRegex(self.log(), r"\n\d+ shim_ended reason=disconnected detail=\S+ quiet_ms=-1 tcp=est\n")
         self.assertRegex(self.log(), r"\n\d+ tcp_end why=disconnected at=\d+ secs=\d+ backoff=-+ ")
+
+    def test_a_driver_holding_its_mutex_never_blocks_the_loop(self):
+        # wl12xx's driver_state read (2 Hz) takes the driver's mutex, which a recovery holds for seconds; the loop
+        # must still run its timers and process the session's end. The fixture's driver_state is a FIFO nobody
+        # writes to, opened without O_NONBLOCK (kernel_fixture.c WAA_TEST_BLOCKING): the read waits as long as
+        # the test lets it. Its samples are missing, nothing else is.
+        self.use_clock(stepped=True)
+        self.radio_session_fixture()
+        state = self.root / "debug/ieee80211/phy0/wl12xx/driver_state"
+        state.unlink()
+        os.mkfifo(state, 0o600)
+        self.env["WAA_TEST_BLOCKING"] = str(state)
+        self.start()
+        master, link = self.connect()
+        self.addCleanup(os.close, master)
+        tcp = self.happy(link)
+        self.logged("transport=wireless sample=active")
+        self.advance(60)
+        self.logged("link kbps=")
+        row = next(r for r in self.log().splitlines() if " link kbps=" in r)
+        self.assertNotIn(" ps=", row)   # no driver_state sample arrived
+        self.assertNotIn(" ps2=", row)
+        self.assertIn(" n=", row)       # the per-second samples went on
+        tcp.close()
+        self.logged("finish reason=disconnected")
 
     def test_wireless_debugfs_mounted_for_the_session(self):
         mounts = self.root / "mount-calls"

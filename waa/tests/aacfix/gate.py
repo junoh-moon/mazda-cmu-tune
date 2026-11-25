@@ -581,8 +581,9 @@ def host_patch(work, report):
     """host_patch.c: the patch sequence chswap.c, vwin.c and ping.c share, with mprotect failing on request."""
     host = work / "hostp"
     host.mkdir(parents=True, exist_ok=True)
-    subprocess.run(["cc", "-std=gnu99", "-O1", "-Wall", "-Wextra", "-Werror", "-fsanitize=address", "-o",
-                    str(host / "host_patch"), str(HERE / "host_patch.c"), str(AACFIX / "chswap.c"), str(AACFIX / "state.c"), "-ldl",
+    recv = re.search(r"\b(0x[0-9a-f]{8})u /\* movw r1,", (AACFIX / "ping.c").read_text())  # the receive timeout word
+    subprocess.run(["cc", "-std=gnu99", "-O1", "-Wall", "-Wextra", "-Werror", "-fsanitize=address",
+                    f"-DWAA_RECV_WORD={recv[1] if recv else 'missing'}u", "-o", str(host / "host_patch"), str(HERE / "host_patch.c"), str(AACFIX / "chswap.c"), str(AACFIX / "state.c"), "-ldl",
                     "-lpthread"], check=True)
     r = subprocess.run([str(host / "host_patch")], capture_output=True, text=True, timeout=60,
                        env={"PATH": "/usr/bin:/bin", "ASAN_OPTIONS": "detect_leaks=0"})

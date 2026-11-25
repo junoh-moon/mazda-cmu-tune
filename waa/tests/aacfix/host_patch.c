@@ -12,6 +12,9 @@
 #include <unistd.h>
 
 int waa_patch(const uintptr_t *at, const uint32_t *now, const uint32_t *old, unsigned n);
+#ifndef WAA_RECV_WORD
+#error "WAA_RECV_WORD: gate.py passes the receive timeout word of waa/aacfix/ping.c"
+#endif
 enum { WAA_PATCHED, WAA_PATCH_PAGE, WAA_PATCH_MPROTECT, WAA_PATCH_RESTORE }; /* as in chswap.c */
 
 static int calls, fail_at; /* mprotect calls; the call (1-based) that fails, 0 none */
@@ -86,6 +89,15 @@ int main(void)
     const unsigned rd = (pnow >> 12) & 15, imm = ((pnow >> 4) & 0xf000) | (pnow & 0xfff);
     REPORT((pnow & 0x0ff00000u) == 0x03000000u && pnow >> 28 == 14 && rd == 2 && imm == 10000 && imm / 700 + 1 == 15,
            "ping word %08x is movw r%u,#%u (always): %u unanswered requests end a session", pnow, rd, imm, imm / 700 + 1);
+    /* the receive timeout (ping.c: the load of the 5000 ms literal at 0x32614 becomes movw r1,#14000): at least 1 s
+     * behind the ping check's latest end of a silent link (11.5 s after its first unanswered request, up to 0.7 s
+     * after the phone's last message; waa/tests/ping/gate.py Q2); gate.py passes ping.c's own word */
+    const uint32_t rnow = WAA_RECV_WORD;
+    const unsigned rrd = (rnow >> 12) & 15, rimm = ((rnow >> 4) & 0xf000) | (rnow & 0xfff);
+    REPORT((rnow & 0x0ff00000u) == 0x03000000u && rnow >> 28 == 14 && rrd == 1 &&
+           11500 + 700 + 1000 <= rimm,
+           "receive word %08x is movw r%u,#%u (always): %d ms after the ping check's latest end", rnow, rrd, rimm,
+           (int)rimm - 11500 - 700);
     const uintptr_t pat = (uintptr_t)&page[7];
     for (int fail = 0; fail <= 2; fail++) {
         syscall(SYS_mprotect, page, (size_t)pg, PROT_READ | PROT_WRITE);

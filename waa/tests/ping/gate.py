@@ -6,13 +6,13 @@ them; waa/tests/vwin/gate.py: the command line, the environment and the mode dir
 The stock receiver sends a PingRequest every 700 ms from service discovery on and ends the session with status
 detail 0x10f when timeout/700+1 requests are unanswered or when one answer is older than the timeout (3000 ms stock;
 10000 ms patched). Its Wi-Fi transport also ends the session (detail 0x118) when nothing at all arrives for 5 s (the
-socket's receive timeout, WiFiAccessory::prepare_device; 12000 ms patched, a backstop behind the ping check). The end
+socket's receive timeout, WiFiAccessory::prepare_device; 14000 ms patched, a backstop behind the ping check). The end
 is read from the ARM client's status callback (`status 0x300 detail <..>`).
 
   U1  no preload, every answer held 4.2 s then all sent at once: ends 0x10f after 5 unanswered requests, before the
       4.2 s are over
   U2  no preload, one answer sent 3.5 s late (all others at once): ends 0x10f when that answer arrives
-  P   preload: state "timeout=10000 recv=12000"; then on ONE session, in order
+  P   preload: state "timeout=10000 recv=14000"; then on ONE session, in order
       P1  as U1: the session continues (no end 2 s after the answers)
       P2  as U2: the session continues
       P3  no answer from then on, while the phone keeps the link busy (its own PingRequest each second): ends 0x10f
@@ -21,17 +21,20 @@ is read from the ARM client's status callback (`status 0x300 detail <..>`).
       Q1  nothing at all from the phone (answers held) for 6 s, then the held answers: the session continues (no end
           2 s after them; the stock 5 s receive timeout would have ended it with 0x118)
       Q2  then nothing for good: ends 0x10f (the ping check, not the receive timeout), 9.8..11.5 s after the first
-          unanswered request and less than 12 s after the phone's last message; no 0x118
+          unanswered request and less than 14 s after the phone's last message; no 0x118. The receive timeout must
+          leave at least 1 s behind the ping check's latest end allowed here: 11.5 s after the first unanswered
+          request plus up to 0.7 s between the phone's last message and that request (12.2 s)
   R   preload, aap_service copy whose receive timeout literal says 5001 instead of 5000 (another build): the ping
       timeout patched, the receive timeout not, state "timeout=10000 recv=mismatch"; nothing at all from the phone:
       ends 0x118, 4.8..6.0 s after the phone's last message (as a build with only the ping patch)
   M   preload, aap_service copy whose timeout literal says 3001 instead of 3000 (another build): the ping timeout
-      not patched, the receive timeout patched, state "mismatch at=0x3c6b4 recv=12000"; as U1: ends 0x10f after 5
+      not patched, the receive timeout patched, state "mismatch at=0x3c6b4 recv=14000"; as U1: ends 0x10f after 5
       unanswered requests
 """
 import argparse
 from contextlib import ExitStack
 import importlib.util
+import re
 from pathlib import Path
 import shutil
 import signal
@@ -244,7 +247,7 @@ def main():
                     end = ended(log, min(time.monotonic() + 1, t0 + 14))
                 out["P3"] = (None if end is None else end - t0, len(phone.held))
             got = session(args, work, output, "P", True, steps)
-            check("P state", (got["state"] or "").split()[:2] == ["timeout=10000", "recv=12000"], f"{got['state']!r}")
+            check("P state", (got["state"] or "").split()[:2] == ["timeout=10000", "recv=14000"], f"{got['state']!r}")
             end, held = got["P1"]
             check("P1", end is None and held >= 6, f"answers held 4.2 s ({held} requests), then sent at once: "
                   f"{'no end within 2 s' if end is None else 'ended'}")
@@ -286,21 +289,25 @@ def main():
                 first = len(phone.pings)
                 wait_ping(phone, first)
                 t0 = phone.pings[first][0]
-                end = ended(log, last + 14, ANY_END)
+                end = ended(log, last + 16, ANY_END)
                 out["Q2"] = (None if end is None else end - t0, None if end is None else end - last,
                              len(phone.held), detail(log))
             got = session(args, work, output, "Q", True, stall)
-            check("Q state", (got["state"] or "").split()[:2] == ["timeout=10000", "recv=12000"], f"{got['state']!r}")
+            check("Q state", (got["state"] or "").split()[:2] == ["timeout=10000", "recv=14000"], f"{got['state']!r}")
             after, held, ends = got["Q1"]
             check("Q1", after is None and held >= 7,
                   f"nothing from the phone for 6 s ({held} requests held), then the held answers: "
                   f"{'no end within 2 s' if after is None else f'ended {ends} {secs(after)} after its last message'}")
             if "Q2" in got:
                 after, quiet_for, held, ends = got["Q2"]
-                check("Q2", after is not None and 9.8 <= after <= 11.5 and quiet_for < 12 and ends == ["0x10f"],
+                check("Q2", after is not None and 9.8 <= after <= 11.5 and quiet_for < 14 and ends == ["0x10f"],
                       f"then nothing for good: ended {ends} {secs(after)} after the first unanswered request (want "
                       f"0x10f, the ping check, 9.8..11.5), {secs(quiet_for)} after the phone's last message (want "
-                      f"< 12, before the receive timeout), {held} unanswered")
+                      f"< 14, before the receive timeout), {held} unanswered")
+            recv = re.search(r"\brecv=(\d+)\b", got["state"] or "")
+            check("Q margin", recv is not None and 11.5 + 0.7 + 1.0 <= int(recv[1]) / 1000,
+                  f"receive timeout {recv[1] if recv else None} ms: the ping check's latest end here (11.5 s after the "
+                  f"first unanswered request, up to 0.7 s after the last message) plus 1 s must come before it")
         if "R" in cases:
             copy = other_build("recv-other-build", RECV_LITERAL_AT, 5000, 5001)
 
@@ -319,7 +326,7 @@ def main():
             got = session(args, work, output, "M", True, burst, binary=copy)
             after, held = got["burst"]
             check("M", after is not None and held == 5
-                  and (got["state"] or "").split()[:3] == ["mismatch", "at=0x3c6b4", "recv=12000"],
+                  and (got["state"] or "").split()[:3] == ["mismatch", "at=0x3c6b4", "recv=14000"],
                   f"literal 3000 -> 3001, answers held 4.2 s: {PING_END} {secs(after)} after the first held "
                   f"request, {held} held; state {got['state']!r}")
     if failures:

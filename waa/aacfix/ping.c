@@ -11,9 +11,10 @@
  * Receive: WiFiAccessory::prepare_device (0x32608) sets the session socket's receive timeout (SO_RCVTIMEO through
  * ales_osal_socket_set_receive_timeout 0x5d2e4, its only caller): `ldr r1,[pc,#68]` at 0x32614 loads 5000 from the
  * literal at 0x32660 (no other instruction reads it). Any failed read, that timeout included, ends the session (detail
- * 0x118), so a link silent for 5 s ended it before the ping check could. That load becomes `movw r1,#12000`: a backstop
- * behind the ping check (which ends a silent link at most about 11.2 s after its last message). The USB transport
- * does not use it (its reads poll libusb with 500 ms and their own 5000 ms error budget).
+ * 0x118), so a link silent for 5 s ended it before the ping check could. That load becomes `movw r1,#14000`: a backstop
+ * behind the ping check, which ends a silent link about 11.2 s after its last message, at worst about 12.2 s (11.5 s
+ * after its first unanswered request plus up to 0.7 s before it; 12 s left that case to this timeout's 0x118). The
+ * USB transport does not use it (its reads poll libusb with 500 ms and their own 5000 ms error budget).
  *
  * The constructor (before main, single-threaded) does it once per process, as vwin.c; each site on its own:
  *   1. not aap_service (/proc/self/exe) -> nothing at all, no state;
@@ -22,7 +23,7 @@
  *   3. the site's word becomes movw (waa_patch: mprotect RWX, one aligned store, R+X, __clear_cache); a failed
  *      mprotect -> "error" with nothing changed; a failed restore -> the old word back, "error" too.
  * State: /tmp/waa-aac/ping, one line, replaced by rename:
- *   "<timeout=10000|mismatch at=0x3c6b4|error why=<mprotect|restore>> recv=<12000|mismatch|error-<why>> pid=<pid>" */
+ *   "<timeout=10000|mismatch at=0x3c6b4|error why=<mprotect|restore>> recv=<14000|mismatch|error-<why>> pid=<pid>" */
 #define _GNU_SOURCE
 #include <errno.h>
 #include <stdint.h>
@@ -55,7 +56,7 @@ static const struct site PING = {
 };
 
 static const struct site RECV = {
-    0x32608u, 0x32614u, 0x32660u, 5000u, 0xe3021ee0u /* movw r1,#12000 (imm4 2, imm12 0xee0) */, 3,
+    0x32608u, 0x32614u, 0x32660u, 5000u, 0xe30316b0u /* movw r1,#14000 (imm4 3, imm12 0x6b0) */, 3,
     {0xe52de004,  /* push {lr}            WiFiAccessory::prepare_device */
      0xe5900064,  /* ldr r0,[r0,#100]     r0 = the session socket */
      0xe24dd00c,  /* sub sp,sp,#12 */
@@ -87,7 +88,7 @@ __attribute__((constructor)) static void ping(void)
     if (!waa_aap_exe()) goto out;
     static const char *const ping_word[] = {"timeout=10000", "mismatch at=0x3c6b4", "error why=mprotect",
                                             "error why=restore"};
-    static const char *const recv_word[] = {"12000", "mismatch", "error-mprotect", "error-restore"};
+    static const char *const recv_word[] = {"14000", "mismatch", "error-mprotect", "error-restore"};
     int p = patch(&PING), r = patch(&RECV);
     char line[64];
     snprintf(line, sizeof line, "%s recv=%s", ping_word[p], recv_word[r]);

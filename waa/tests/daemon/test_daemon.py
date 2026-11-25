@@ -1045,12 +1045,12 @@ class Trial(unittest.TestCase):
     def test_activation_row_names_the_video_window_value(self):
         """C13 (adv17 fable F13): the preload's vwin state is "window=<n>"; the activation row prints the
         value (vwin=8), not a doubled key (vwin=window=8). The ping and receive timeouts (waa/aacfix/ping.c) the same
-        way: "timeout=10000 recv=12000" prints as ping=10000/12000."""
+        way: "timeout=10000 recv=14000" prints as ping=10000/14000."""
         aac = Path(tempfile.mkdtemp(prefix="waa-vwin-"))
         self.addCleanup(shutil.rmtree, aac, True)
         aac.chmod(0o700)
         (aac / "vwin").write_text("window=8 pid=4242\n")
-        (aac / "ping").write_text("timeout=10000 recv=12000 pid=4242\n")
+        (aac / "ping").write_text("timeout=10000 recv=14000 pid=4242\n")
         self.env["WAA_AAC_DIR"] = str(aac)
         self.negative_handsfree_queries([2] + [1.067] * 12)
         self.advance(.001)
@@ -1060,7 +1060,7 @@ class Trial(unittest.TestCase):
         self.assertEqual(self.bca.stdout.readline().strip(), "pairing 1")
         self.shim.activated = 1
         self.shim.save()
-        self.logged("projection_activated connected_ms=14805 vwin=8 ping=10000/12000\n")
+        self.logged("projection_activated connected_ms=14805 vwin=8 ping=10000/14000\n")
 
     def ping_row(self, line):
         """the activation row of a session whose preload wrote `line` to its ping state"""
@@ -1081,8 +1081,8 @@ class Trial(unittest.TestCase):
     def test_activation_row_names_a_ping_mismatch(self):
         """ping.c's ping states other than timeout=<ms> (mismatch, error) print as their first word, the receive
         timeout after a slash."""
-        self.ping_row("mismatch at=0x3c6b4 recv=12000 pid=4242\n")
-        self.logged("projection_activated connected_ms=14805 vwin=- ping=mismatch/12000\n")
+        self.ping_row("mismatch at=0x3c6b4 recv=14000 pid=4242\n")
+        self.logged("projection_activated connected_ms=14805 vwin=- ping=mismatch/14000\n")
 
     def test_activation_row_names_a_receive_timeout_mismatch(self):
         """the receive timeout's states other than its value (mismatch, error-<why>) print as they are, at their

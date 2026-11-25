@@ -182,12 +182,17 @@ check('start_wifi.sh ran to its end (exit 0)', 'START_WIFI rc=0' in log)
 check('no card in the VM: no wiphy, no debugfs node (not provable here)', 'DEBUGFS ' in log)
 check('a second selector run in the same boot: nothing done (module loaded)', 'driver=existing reason=loaded' in log
       and 'PICK_AGAIN rc=1' in log)
-check('no kernel oops or panic', 'Oops' not in log and 'Kernel panic' not in log and 'Unable to handle' not in log)
+# an oops from the guest init on (the module loads); the kernel's own boot under QEMU sometimes oopses in the
+# display driver's ipu_task_thread at about 0.9 s, before any module (vm3 stock control, 2026-11-25): not ours
+def clean(text):
+    t = text[text.find('BOOT_ID='):] if 'BOOT_ID=' in text else text
+    return 'Oops' not in t and 'Kernel panic' not in t and 'Unable to handle' not in t
+check('no kernel oops or panic from the guest init on', clean(log))
 smods = stock_log[stock_log.find('MODULES_BEGIN'):stock_log.find('MODULES_END')]
 sw = re.search(r'^wl12xx (\d+) \d+ \S+ Live', smods, re.M)
 check('stock control (selector absent): the stock module through the literal line (Live), no selector line, start_wifi rc 0',
       bool(sw) and 'PICK_LINE \n' in stock_log + '\n' and 'radio_pick driver=' not in stock_log
-      and 'START_WIFI rc=0' in stock_log and 'Oops' not in stock_log and 'Kernel panic' not in stock_log)
+      and 'START_WIFI rc=0' in stock_log and clean(stock_log))
 print(f'(stock control: wl12xx core size {sw[1] if sw else "?"}; console: {os.path.join(OUT, "console-stock.log")})')
 print(f'(wl12xx core size {wl[1] if wl else "?"}; console: {os.path.join(OUT, "console.log")}; docker rc {r.returncode})')
 print(f'{passed} passed, {failed} failed')

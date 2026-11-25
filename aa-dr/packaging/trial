@@ -223,8 +223,9 @@ startup_verdict() {
         v=field("bt_fail=")
         if (v!="" && v!="absent") print substr("BT fallback " v ": menu 1",1,40)
         for (i=1;i<=NR;i++) if (index(line[i],"BETA NO_FIX: ")==1) print substr(line[i],1,40)
-        # The owner-facing BETA count line, folded to the small screen.
-        for (i=1;i<=NR;i++) if (index(line[i],"BETA: ")==1) fold40(line[i])
+        # The owner-facing BETA count line, folded to the small screen
+        # ("BETA so far ...": counted while the capture still runs).
+        for (i=1;i<=NR;i++) if (index(line[i],"BETA: ")==1 || index(line[i],"BETA so far ")==1) fold40(line[i])
         if (tripped) {
             # Automatic fallback: stock runs on every boot until menu 1.
             print "NO-GO: tripped, stock runs, BETA off."

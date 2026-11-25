@@ -122,8 +122,10 @@ BETA는 SHADOW 기록을 그대로 하면서 순정 위치를 송신 시점에 �
    ok   BETA  armed
    ok   HOOK  installed
    ok   FENCE declined
-   BETA: engaged 0 times, replaced 0 sends,
-    speed overlay sends 0, nonzero 0,
+   BETA so far (capture still running):
+    engaged 0 times,
+    replaced 0 sends (rc!=0: 0),
+    speed overlay sends 0 (rc!=0: 0),
     hold 0, last state ARMED (enabled),
     scope current_boot
    GO
@@ -164,17 +166,19 @@ BETA는 SHADOW 기록을 그대로 하면서 순정 위치를 송신 시점에 �
 2. **먼저 `2`와 Enter.** 판정 블록 아래쪽의 BETA 줄이 이번 주행의 요약입니다. 사진을 남기십시오. 예(합성 기록의 호스트 출력):
 
    ```
-   BETA: engaged 2 times,
-    replaced 31 sends,
-    speed overlay sends 523, nonzero 0,
+   BETA so far (capture still running):
+    engaged 2 times,
+    replaced 31 sends (rc!=0: 0),
+    speed overlay sends 523 (rc!=0: 0),
     hold 0,
     last state ARMED (gps_returned),
     scope current_boot
    ```
 
    - `engaged N times`: BETA가 켜진 GPS 끊김(mode 0) 구간 수. 지하·터널 진입 횟수와 비슷해야 합니다. 0이면 단절 중에도 켜지지 않은 것입니다(원인은 기록에 남습니다). 예산은 끊긴 시점이 아니라 마지막으로 **받아들인 앵커**부터 흐르므로, 느린 주차장 진입에서는 0이 나올 수 있습니다.
-   - `replaced M sends`: 위치까지 바꿔 보낸 LOCATION 수(choice 3, GPS 끊김 구간만). 단절 1초마다 대략 1건입니다.
-   - `speed overlay sends S, nonzero Z`: 시동 직후 fix가 없는(NO_FIX) 동안 속도만 바꿔 보낸 LOCATION 수(choice 4)와 그중 하위 송신 결과가 0이 아닌 수. fix 없이 달린 1초마다 대략 1건이고, 서 있거나 이미 같은 속도면 덮어쓰지 않습니다. Z는 0이 기대값입니다.
+   - `BETA so far (capture still running)`: 메뉴 2와 메뉴 3의 상태는 캡처가 아직 도는 동안 찍히므로 지금까지의 수입니다(2026-11-24 기록: 상태 156, 끝난 기록 168). 캡처가 끝난 기록(`capture_end`)이나 이전 부팅이면 `BETA:`로 시작하고 `beta_counts=journal_end`입니다.
+   - `replaced M sends (rc!=0: R)`: 위치까지 바꿔 보낸 LOCATION 수(choice 3, GPS 끊김 구간만)와 그중 하위 송신 결과(반환값)가 0이 아닌 수. 단절 1초마다 대략 1건입니다. R은 속도가 아니라 반환값이며 0이 기대값입니다.
+   - `speed overlay sends S (rc!=0: Z)`: 시동 직후 fix가 없는(NO_FIX) 동안 속도만 바꿔 보낸 LOCATION 수(choice 4)와 그중 하위 송신 결과가 0이 아닌 수. fix 없이 달린 1초마다 대략 1건이고, 서 있거나 이미 같은 속도면 덮어쓰지 않습니다. Z는 0이 기대값입니다.
    - `hold K`: 바꾼 송신(위치 또는 속도)이 실패해 BETA가 물러난 횟수. 0이 기대값입니다.
    - `last state`: 마지막 상태와 이유. 지상에서 회수하면 보통 `ARMED (gps_returned)`입니다. `NO_FIX`나 `SPEED_ENGAGED`이면 회수 때까지 첫 fix가 없었던 것입니다(2026-10-05 주행에서는 첫 fix가 주차 뒤 727초에 나왔습니다).
    - `scope previous_boot`가 나오면 시험 부팅이 이미 끝난 뒤(시동을 껐거나 CMU가 재부팅됨)라는 뜻입니다. 숫자는 그 부팅의 기록입니다.

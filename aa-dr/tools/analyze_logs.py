@@ -2986,14 +2986,18 @@ class Auditor:
         elif kind == "beta_summary":
             if finite_number(row.get("accuracy_honest_m")) and row["accuracy_honest_m"] >= 0:
                 beta["honest_m"] = row["accuracy_honest_m"]
-            if self.validate(row, source, ("replaced_sends", "replaced_nonzero", "publications", "withdrawals"),
+            # replaced_result_nonzero / speed_overlay_result_nonzero / overlay_speed_mps
+            # (2026-11-25) are the older replaced_nonzero / speed_overlay_nonzero / speed_mps:
+            # nonzero send results and the last speed-only publication. Both are read.
+            nonzero = "replaced_result_nonzero" if "replaced_result_nonzero" in row else "replaced_nonzero"
+            if self.validate(row, source, ("replaced_sends", nonzero, "publications", "withdrawals"),
                              ("state", "reason")):
                 self.beta_last_summary = {k: row[k] for k in (
                     "mono_ns", "state", "reason", "publications", "publish_skipped", "last_skip",
-                    "withdrawals", "replaced_sends", "replaced_nonzero", "original_mode0_sends",
-                    "transitions", "bridge", "accuracy_m", "position_class", "payload",
+                    "withdrawals", "replaced_sends", "replaced_nonzero", "replaced_result_nonzero",
+                    "original_mode0_sends", "transitions", "bridge", "accuracy_m", "position_class", "payload",
                     "speed_publications", "speed_overlay_sends", "speed_overlay_nonzero",
-                    "original_nofix_sends") if k in row}
+                    "speed_overlay_result_nonzero", "original_nofix_sends") if k in row}
         elif kind == "beta_hold":
             if not self.validate(row, source, ("count",), ("event",)):
                 return

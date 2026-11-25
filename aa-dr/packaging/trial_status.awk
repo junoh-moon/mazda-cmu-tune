@@ -317,10 +317,15 @@ END {
         last_reason=beta_last_reason; if (last_reason=="") last_reason="none"
         printf "beta_boot_enabled=%s beta_boot_reason=%s beta_hook=%s beta_install=%s beta_session_fence=%s beta_session_hooks=%s\n", enabled, reason, hook, beta_install, fence, beta_session_hooks
         printf "beta_enable=%s beta_last_state=%s beta_last_reason=%s\n", enable, last_state, last_reason
-        printf "beta_engaged=%d beta_replaced_sends=%d beta_replaced_nonzero=%d beta_hold_set=%d beta_withdrawals=%d beta_last_withdraw_reason=%s\n", beta_engaged, beta_replaced, beta_replaced_nonzero, beta_hold, beta_withdrawals, beta_withdraw_reason
-        printf "beta_speed_engaged=%d beta_speed_overlay_sends=%d beta_speed_overlay_nonzero=%d\n", beta_speed_engaged, beta_overlay, beta_overlay_nonzero
+        # *_result_nonzero: sends whose stock send returned nonzero (not speeds).
+        printf "beta_engaged=%d beta_replaced_sends=%d beta_replaced_result_nonzero=%d beta_hold_set=%d beta_withdrawals=%d beta_last_withdraw_reason=%s\n", beta_engaged, beta_replaced, beta_replaced_nonzero, beta_hold, beta_withdrawals, beta_withdraw_reason
+        printf "beta_speed_engaged=%d beta_speed_overlay_sends=%d beta_speed_overlay_result_nonzero=%d\n", beta_speed_engaged, beta_overlay, beta_overlay_nonzero
+        # Menu 3 runs this before it finishes the capture: for the current boot
+        # without a capture end the counts are the journal so far, not totals.
+        so_far=(beta_scope=="current_boot" && !retained_end)
+        printf "beta_counts=%s capture_end_record=%s\n", (so_far ? "so_far" : "journal_end"), (retained_end ? "observed" : "not_observed")
         if (beta_class_seen) printf "BETA NO_FIX: %d state rows\n", beta_no_fix
-        printf "BETA: engaged %d times, replaced %d sends, speed overlay sends %d, nonzero %d, hold %d, last state %s (%s), scope %s\n", beta_engaged, beta_replaced, beta_overlay, beta_overlay_nonzero, beta_hold, last_state, last_reason, beta_scope
+        printf "BETA%s: engaged %d times, replaced %d sends (rc!=0: %d), speed overlay sends %d (rc!=0: %d), hold %d, last state %s (%s), scope %s\n", (so_far ? " so far (capture still running)" : ""), beta_engaged, beta_replaced, beta_replaced_nonzero, beta_overlay, beta_overlay_nonzero, beta_hold, last_state, last_reason, beta_scope
     }
     if (bad) print "Collection evidence incomplete. Keep/export existing logs; missing/rotated boot markers cannot be reconstructed by this check."
     else print "Capture startup evidence only. Inspect MODEL status and reasons; this is not a completed navigation trial."

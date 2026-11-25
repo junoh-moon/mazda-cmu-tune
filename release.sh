@@ -16,7 +16,7 @@
 # shellcheck disable=SC1091,SC2015
 set -u
 # The caller's environment must not weaken or parallelise a run, nor replace the configured D-Bus flags.
-unset SOAK_HOST SOAK_SECONDS SOAK_BOOTS MAKEFLAGS MFLAGS HOST_DBUS_FLAGS HOST_DBUS_LIBS
+unset SOAK_HOST SOAK_SECONDS SOAK_BOOTS MAKEFLAGS MFLAGS HOST_DBUS_FLAGS HOST_DBUS_LIBS G11_BASE_ARGS G11_CAND_ARGS
 ROOT=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd) || exit 1
 cd "$ROOT" || exit 1
 OUT=$ROOT/out
@@ -217,6 +217,8 @@ cmd_check() {
         if [ "$(fact prev_commit)" = "$G11_BASE_COMMIT" ]; then ok "G11_BASE_COMMIT is the previous ZIP's commit"
         else bad "G11_BASE_COMMIT $G11_BASE_COMMIT is not the previous ZIP's commit $(fact prev_commit)"; fi
     fi
+    # G11 replay arguments (aa-dr/tests/gates/g11_replay.sh; unset = the gate's defaults)
+    echo "G11 replay: G11_BASE_ARGS='${G11_BASE_ARGS:-}' G11_CAND_ARGS='${G11_CAND_ARGS:-}'"
 
     if [ -n "$v" ]; then
         echo "== unified v$v"
@@ -262,7 +264,7 @@ SF=
 FAILED=0
 begin_summary() {  # begin_summary FILE HEADER-LINE...
     f=$1; shift
-    if [ "$DRY" = 1 ]; then echo "would write the summary $f"; return 0; fi
+    if [ "$DRY" = 1 ]; then echo "would write the summary $f:"; printf '%s\n' "$@"; return 0; fi
     SF=$f
     printf '%s\n' "$@" 'result: incomplete' > "$SF" || die "cannot write $SF"
 }
@@ -338,12 +340,14 @@ cmd_aadr() {
     env_file="TAG='v$version'
 COMMIT='$commit'
 REPO='$AADR_GITHUB_REPO'
-NAME='mazda-aa-dr-v$version'"
+NAME='mazda-aa-dr-v$version'
+G11_BASE_ARGS='${G11_BASE_ARGS:-}'
+G11_CAND_ARGS='${G11_CAND_ARGS:-}'"
     if [ "$DRY" = 1 ]; then printf 'would write %s:\n%s\n' "$W/release.env" "$env_file"
     else printf '%s\n' "$env_file" > "$W/release.env" || die "cannot write $W/release.env"; fi
     begin_summary "$W/SUMMARY.txt" "AA DR $version gate run ${W##*/}" "commit $commit" \
         "settings: REL_SOAK=$REL_SOAK REL_G9_STRIDE=$REL_G9_STRIDE REL_GATE_FLAGS='$REL_GATE_FLAGS' REL_WIRELESS=${REL_WIRELESS:-}" \
-        "  G11_BASE_COMMIT=$G11_BASE_COMMIT G11_CAND_ARGS='$G11_CAND_ARGS' previous=$REL_PREVIOUS_TAG" \
+        "  G11_BASE_COMMIT=$G11_BASE_COMMIT G11_BASE_ARGS='${G11_BASE_ARGS:-}' G11_CAND_ARGS='${G11_CAND_ARGS:-}' previous=$REL_PREVIOUS_TAG" \
         "shortened:${shortened:- no}"
 
     dbus_env
@@ -356,7 +360,7 @@ NAME='mazda-aa-dr-v$version'"
     MX5DR_ARM_GUEST_LIBDIR=$W/guestlib
     exports='REL_WORK REL_POINTER MX5DR_STOCK_ROOT MX5DR_AA_STOCK MX5DR_LDS_STOCK MX5DR_LIBPATCH
         MX5DR_LIBPATCH_091 MX5DR_LIBPATCH_DIR MX5DR_VEHICLE_EXPORT MX5DR_REPLAY_CHAIN REL_PREVIOUS_TAG
-        REL_PREVIOUS_SHA256 G11_BASE_COMMIT G11_CAND_ARGS PKG_CONFIG_PATH PKG_CONFIG_SYSROOT_DIR QEMU_ARM
+        REL_PREVIOUS_SHA256 G11_BASE_COMMIT G11_BASE_ARGS G11_CAND_ARGS PKG_CONFIG_PATH PKG_CONFIG_SYSROOT_DIR QEMU_ARM
         MX5DR_PROOT MX5_TOOLCHAIN REL_SOAK REL_G9_STRIDE REL_GATE_FLAGS HOST_DBUS_FLAGS HOST_DBUS_LIBS
         MX5DR_ARM_GUEST_LIBDIR REL_WIRELESS'
     # shellcheck disable=SC2086,SC2163 # export the variables the list names
@@ -558,6 +562,7 @@ cmd_unified() {
     SM=$CAR_SM
     t release_zip python3 -I tests/release_zip_test.py
     t release_build python3 -I tests/release_build_test.py
+    t release_sh python3 -I tests/release_sh_test.py
     t meters_gui node tests/meters_gui_test.js
     # meters_daemon has one timing-sensitive case: one retry, both attempts kept
     retry_next=1

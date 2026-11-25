@@ -9,6 +9,9 @@ rel_work "${1:-}"
 stage_begin replay
 need MX5DR_REPLAY_CHAIN; need G11_BASE_COMMIT
 cd "$SRC" || exit 1
+# The release's G11 arguments (release.sh writes them to release.env; a stage re-run alone reads
+# them from there): unset or empty = the gate's defaults.
+export G11_BASE_ARGS G11_CAND_ARGS
 G11_CAND_SRC=$SRC G11_MAX_LOAD=$REL_MAX_LOAD sh "$GATES/g11_replay.sh" "$WORK/gates/replay"
 e=$?
 # Only the counts and names leave the private work dir.

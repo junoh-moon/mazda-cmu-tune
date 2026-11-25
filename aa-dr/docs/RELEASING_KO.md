@@ -10,7 +10,7 @@
 ./release.sh pin     # 그 ZIP과 .sha256을 out/에 두고 tools/release_build.py의 AA_DR_PUBLISHED에 넣어 그 파일만 커밋
 ```
 
-- 입력 경로와 게이트 설정(직전 태그와 sha256, `G11_BASE_COMMIT`, `G11_CAND_ARGS`, `REL_GATE_FLAGS`, `REL_SOAK`, `REL_G9_STRIDE`)은 저장소 루트의 `release.conf`에 있습니다. 새 판을 게이트하기 전에 직전 판의 값으로 바꾸십시오. 맞지 않으면 `check`가 알려 줍니다.
+- 입력 경로와 게이트 설정(직전 태그와 sha256, `G11_BASE_COMMIT`, `G11_BASE_ARGS`, `G11_CAND_ARGS`, `REL_GATE_FLAGS`, `REL_SOAK`, `REL_G9_STRIDE`)은 저장소 루트의 `release.conf`에 있습니다. 새 판을 게이트하기 전에 직전 판의 값으로 바꾸십시오. 맞지 않으면 `check`가 알려 줍니다.
 - 결과는 `SUMMARY.txt` 한 파일입니다(단계별 결과·시간·메모, 커밋, ZIP 해시, 실패한 검사 줄). 단계 로그는 `jobs/`, 증거는 `evidence/`에 남습니다. 있는 실행 폴더는 다시 쓰지 않습니다. `--stages "host pack"`(build와 zip은 항상 실행)이나 설정보다 큰 `--g9-stride N`은 단축 실행으로 요약에 남고 종료 코드 3을 냅니다.
 - ARM 단계는 추적된 `tests/run_arm_all.sh`를 그대로 씁니다. 게스트 zlib은 `MX5DR_ARM_GUEST_LIBDIR`(순정 루트의 `libz.so.1.2.5` 사본)로 넣습니다.
 - 알려진 실패 목록은 없습니다. 게이트가 하나라도 실패하면 `aadr`는 FAILED이고, 그 상태로는 릴리즈하지 않습니다. 제품을 바꿔 게이트가 깨지면 같은 변경에서 제품이나 기대값을 고쳐 통과시킵니다.

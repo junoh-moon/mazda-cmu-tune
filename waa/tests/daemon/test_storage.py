@@ -1627,10 +1627,11 @@ class Storage(unittest.TestCase):
         # radio_pick: CMU TUNE's line (car/radio-pick: driver, reason, out) and the record's retirement
         widest["fwgate"] = 12 + len(
             f"fwgate n=999/999 set=999 set_ms={d7}9999 edges=999 bits=3 err=999 to=999 clear_ms={'9' * 10}"
-            f" arm_ms={'9' * 10} bfs=255/999 cost_us={'9' * 10}/{'9' * 10} mode=1min ready=0 breach=p99") + 1
+            f" arm_ms={'9' * 10} bfs=255 cost_us={'9' * 10}/{'9' * 10} mode=1min ready=0 breach=p99") + 1
+        # txq: five minutes (completions 8 digits), every status bucket present
         widest["txq"] = 12 + len(
-            f"txq n={'9' * 10} res_ms={'9' * 10}/{'9' * 10} old_ms={'9' * 10} st=" + ",".join([d7] * 10) +
-            f" inv={d7} acks={d7} ps=ffffffff/{'9' * 10}/{'9' * 10} reads=9/9") + 1
+            f"txq min=5 n={'9' * 10} res_ms={'9' * 10}/{'9' * 10} old_ms={'9' * 10} st=" +
+            ",".join(f"{i}:{'9' * 8}" for i in range(10)) + f" ps=ffffffff/{'9' * 10}/{'9' * 10}") + 1
         widest["radio_pick"] = 12 + len("radio_pick driver=existing reason=retired-two-unconfirmed out=- "
                                         "retired=two-unconfirmed") + 1
         print("row maxima (bytes on flash):", dict(sorted(widest.items())), file=sys.stderr)
@@ -1937,6 +1938,19 @@ class Storage(unittest.TestCase):
         self.assertTrue(rows[-1].endswith(b" last_session_row\n"))
         self.assertEqual(sum(row.count(b" video_gap ") for row in rows), 90)
         self.assertLessEqual(sum(ordinary.values()), self.BUDGET_PER_MINUTE * 70 // 100)
+        # with the diagnostic wl12xx.ko (CMU TUNE item radio): the rows fwread.c writes in a car-like 10-minute
+        # session (waa/tests/daemon/fwread_test.c "rows": the real worker and formatting against its fake
+        # nl80211 peer), each with this writer's timestamp, a space and the newline, added per minute
+        diag = subprocess.run([str(FIXTURE.with_name("test_fwread")), "rows"], capture_output=True, text=True,
+                              timeout=120)
+        self.assertEqual(diag.returncode, 0, diag.stderr)
+        diag_rows = [r for r in diag.stdout.splitlines() if r]
+        self.assertTrue(any(r.startswith("fwgate ") for r in diag_rows) and any(r.startswith("txq ") for r in diag_rows),
+                        diag.stdout)
+        diag_minute = sum(len(r) + len(rows[-1].split()[0]) + 2 for r in diag_rows) // 10
+        print(f"with the diagnostic driver: +{diag_minute} B a minute ({len(diag_rows)} rows in 10 minutes), "
+              f"ordinary {sum(ordinary.values()) + diag_minute}", flush=True)
+        self.assertLessEqual(sum(ordinary.values()) + diag_minute, self.BUDGET_PER_MINUTE * 70 // 100)
         self.assertLessEqual(gap_minute, self.BUDGET_PER_MINUTE)
         # the bad minute's two stalls are rows of their own (the held one and the lost one); such a minute may
         # write more than the sustained rate: the burst carries an hour of them before the detail rows yield

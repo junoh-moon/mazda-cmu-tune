@@ -72,6 +72,7 @@ enum { FAMILY = 0x1c, MLME = 3 };
 static int nl_fd = -1, nl_peer = -1;
 static const char *mode = "ok"; /* set before fwr_session_start: the forked worker keeps it */
 static unsigned value = 0x1800;
+static const unsigned *field_values; /* "rows": a car-like value per field instead of one value */
 static void p16(uint8_t *p, unsigned v) { p[0] = v & 255; p[1] = v >> 8; }
 static void p32(uint8_t *p, uint32_t v) { p16(p, v & 0xffff); p16(p + 2, v >> 16); }
 static unsigned g16(const uint8_t *p) { return p[0] | p[1] << 8; }
@@ -136,7 +137,7 @@ static size_t answer(const uint8_t *q, size_t n, uint8_t *out)
     p16(out + 24, 4 + 576), p16(out + 26, 3);
     uint8_t *d = out + 28;
     p16(d, 10), p16(d + 2, 1), p32(d + 4, fwr_addr[sel < 7 ? sel : 0] + !strcmp(mode, "echo")), p32(d + 8, fwr_width[sel < 7 ? sel : 0]);
-    p32(d + 12, value);
+    p32(d + 12, field_values ? field_values[sel < 7 ? sel : 0] : value);
     if (!strcmp(mode, "short"))
         return 40;
     return len;
@@ -211,6 +212,45 @@ static void run_for(long long ms)
         usleep(1000); /* 10 ms of the test's clock per real ms: the worker answers within microseconds */
     }
 }
+/* "rows": the rows a car-like 10-minute session writes with the diagnostic copy (every gate read answered, the
+   gate clear, a 4-byte device clock in microseconds, a beacon failure streak of 2, about 300 completions per
+   10 s), one a line, for test_storage's writer budget (test_car_session_fits_the_writer_budget). */
+static void session(const char *m);
+static int rows_mode(void)
+{
+    static const unsigned car[7] = {0, 3000000000u, 2900000000u, 0, 2, 0x18400000, 0x10000000};
+    snprintf(root, sizeof root, "/tmp/fwread-rows-%d", getpid());
+    char sys[300];
+    snprintf(sys, sizeof sys, "%s/sys", root);
+    setenv("WAA_IEEE80211_SYS", sys, 1);
+    setenv("WAA_RADIO_PICK", "/nonexistent", 1);
+    put_file("sys/phy0/index", "0\n", 2);
+    field_values = car;
+    now_ms = 100000;
+    for (int i = 0; i < 1; i++) {
+        uint8_t b[132] = {0};
+        memcpy(b, "WTR2", 4);
+        p32(b + 4, 0), p32(b + 8, 1000), p32(b + 12, 0x103), p32(b + 16, 12345), p32(b + 20, 990);
+        p32(b + 28, 300), p32(b + 56, 297), p32(b + 92, 3); /* n; status 0 and "other" */
+        p32(b + 96, 300 * 4), p32(b + 104, 25), p32(b + 112, 6);
+        put_file("debug/ieee80211/phy0/wl12xx/txdiag_v2", b, sizeof b);
+    }
+    session("ok");
+    for (int minute = 0; minute < 10; minute++) {
+        for (int k = 0; k < 6; k++) {
+            run_for(10000);
+            fwr_diag_sample(now_ms);
+        }
+        fwr_minute_rows();
+    }
+    fwr_session_end();
+    for (int i = 0; i < nrows; i++)
+        printf("%s\n", rows[i]);
+    char rm[300];
+    snprintf(rm, sizeof rm, "rm -rf '%s'", root);
+    if (system(rm)) {}
+    return 0;
+}
 static int count_rows(const char *prefix)
 {
     int n = 0;
@@ -227,8 +267,11 @@ static void session(const char *m)
     fwr_session_start(dbg, "phy0");
 }
 
-int main(void)
+static int rows_mode(void);
+int main(int argc, char **argv)
 {
+    if (argc > 1 && !strcmp(argv[1], "rows"))
+        return rows_mode();
     uint8_t buf[2048];
     uint32_t v = 0;
     /* ---- the request and the answer, byte for byte */
@@ -351,15 +394,14 @@ int main(void)
     fwr_minute_rows();
     const char *r = row_with("fwgate ");
     CHECK("2 Hz gate reads for a minute: about 120 answered, all set, cost measured", r && strstr(r, " set=") &&
-          strstr(r, "mode=2hz") && strstr(r, "to=0") && strstr(r, "err=0"));
+          strstr(r, "mode=2hz") && !strstr(r, " to=") && !strstr(r, " err=") && strstr(r, " bfs=0 cost_us="));
     if (r) printf("     %s\n", r);
     int answered = 0;
     if (r)
         sscanf(strstr(r, "n="), "n=%d", &answered);
     CHECK("2 Hz: 110-125 gate samples in a minute", answered >= 110 && answered <= 125);
     r = row_with("txq ");
-    CHECK("node every 10 s read into the minute's txq row (witness 0x103 allows reads)", r && strstr(r, "txq n=") && strstr(r, "old_ms=40"));
-    if (r) printf("     %s\n", r);
+    CHECK("txq: one row per 5 minutes, none after the first", !r);
     {
         long long a[2] = {100, 100}, b2[2] = {200, 100}, c2[2] = {300, 200};
         char confirm[300], text[80] = "";
@@ -379,12 +421,17 @@ int main(void)
     char gate[64];
     CHECK("stall: the gate samples of its seconds", fwr_stall_gate(gate, sizeof gate, now_ms - 3000, now_ms) >= 5 && strchr(gate, '1'));
     fwr_session_end();
+    r = row_with("txq ");
+    CHECK("txq at the session end: its minutes, the node read (witness 0x103), only the statuses that occurred",
+          r && !strcmp(r, "txq min=1 n=10 res_ms=30/70 old_ms=40 st=0:10 ps=1/0/100"));
+    if (r) printf("     %s\n", r);
     node(0x003, 5, 10); /* another image cached */
     session("ok");
     run_for(5000);
     fwr_minute_rows();
     r = row_with("fwgate ");
-    CHECK("an image that is not the pinned one: no fixed read at all", r && strstr(r, "n=0/0") && strstr(r, "ready=0"));
+    CHECK("an image that is not the pinned one: no fixed read at all (and no gate time fields without a set gate)",
+          r && strstr(r, "n=0/0 set=0 clear_ms=") && strstr(r, "ready=0"));
     fwr_session_end();
     node(0x103, 5, 10);
     session("silent");

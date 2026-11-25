@@ -78,7 +78,7 @@ $(BUILD)/test_storage: tests/daemon/storage_fixture.c shim/sha256.c daemon/stora
 	@mkdir -p $(@D)
 	$(CC) $(DAEMON_FLAGS) $(DBUS_CFLAGS) $(filter %.c,$^) -Wl,--wrap=write,--wrap=fsync,--wrap=rename,--wrap=statvfs,--wrap=sendto,--wrap=recv,--wrap=read_text -o $@
 .PHONY: test-storage
-test-storage: $(BUILD)/test_storage
+test-storage: $(BUILD)/test_storage $(BUILD)/test_fwread
 	$(PYTHON) tests/daemon/test_storage.py $(abspath $(BUILD))/test_storage
 test: test-storage
 

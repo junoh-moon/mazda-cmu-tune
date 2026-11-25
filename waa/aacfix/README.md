@@ -221,8 +221,10 @@ Playout cushion (`aacfix.c` "the playout cushion"; own path only, PCM into the A
   under the stop mutex, before the stock stops: only what the stock chain holds (128 ms) is left, and the stock stop
   discards it. A Start empties it too, so nothing of an earlier Start is handed after a new one. The feeder holds its
   own mutex across each hand-off and the emptying takes it, so no hand-off runs beside it.
-- Fallback (`cu_fb`): 1 when the device took no frame within 1 s of the first hand-off (no clock), 2 when the feeder
-  thread could not start: for the rest of that Start the FIFO is handed on in order and then every unit goes
+- Fallback (`cu_fb`): 1 when the device took no frame within 1 s of the first hand-off (no clock), 3 when it took
+  frames and then none for 1 s while units wait (its clock lost in mid-Start: a stock sink that stopped and starts
+  again only on a full ring would otherwise wait for good; host case CU), 2 when the feeder thread could not start:
+  for the rest of that Start the FIFO is handed on in order and then every unit goes
   straight to the rescue player as before the cushion. The cap is not applied before the device's first frame, so
   that second is handed on whole (the FIFO's 96 units hold it): a Start without a clock plays everything, about 1 s
   late after a silence of that second (gate W43). The strikes, the PCM fallback and the not-routed rule are

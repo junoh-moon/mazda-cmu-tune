@@ -757,6 +757,7 @@ static struct {
     unsigned head, n;
     int state, waiting, kick;       /* waiting: the feeder sleeps until a unit comes; kick: wake it now */
     long long act_ms, feed_ms, last_in, rep_ms; /* activation seen, first hand-off, newest unit, last repeat */
+    long long dev_ms;               /* the device's counter last advanced (from the first hand-off) */
     unsigned long long dev0, dev_last, sil_run; /* device frames at the first hand-off / last tick; silent ones */
     long long down;                 /* frames handed and not yet taken by the device (estimate, never below 0) */
     int xf;                         /* the next unit handed is crossfaded from xf_buf (what the last one led into) */
@@ -849,8 +850,8 @@ static unsigned cu_next_locked(uint8_t *out, long long now, int act, int *nz)
         if (act && !CU.act_ms) CU.act_ms = now;
         if (!CU.act_ms || (CU.n < CU_START && now - CU.act_ms < CU_START_MS)) return 0;
         CU.state = CU_RUN;
-        CU.feed_ms = CU.rep_ms = now; /* no repeat in the start's first CU_REP_MS: the stock chain's prime, not a slow
-                                       * phone, empties the FIFO then */
+        CU.feed_ms = CU.rep_ms = CU.dev_ms = now; /* no repeat in the start's first CU_REP_MS: the stock chain's
+                                                   * prime, not a slow phone, empties the FIFO then */
         CU.st.pre = now - CU.act_ms;
         CU.st.lvl = CU.n; /* at least CU_START: the count began the feeding; fewer: CU_START_MS did (README "Start") */
         if (!CU.st.mode && CU.n > CU_TIGHT) { /* the pile that waited for the activation: the newest CU_TIGHT stay */
@@ -907,9 +908,12 @@ static void cu_account_locked(unsigned long long dev, long long now)
         CU.dev_last = dev;
         if ((long long)c > CU.down) CU.sil_run += c - (unsigned long long)CU.down, CU.down = 0;
         else CU.down -= (long long)c;
-        if (dev == CU.dev0 && now - CU.feed_ms >= CU_NOCLOCK_MS) { /* fed, and the device took nothing: no clock */
+        if (c) CU.dev_ms = now;
+        /* no clock: fed and the device took nothing for CU_NOCLOCK_MS (1); or it took frames and then stopped while
+         * units wait (3: a sink that stopped and starts again only on a full ring would wait for good) */
+        if (now - CU.dev_ms >= CU_NOCLOCK_MS && (dev == CU.dev0 || CU.n)) {
             CU.state = CU_DIRECT;
-            CU.st.fb = 1;
+            CU.st.fb = dev == CU.dev0 ? 1 : 3;
             return;
         }
         if (CU.state == CU_RUN && !CU.down && CU.sil_run) CU.state = CU_EMPTY, CU.xf = 0, cu_gap_locked(now); /* dry */

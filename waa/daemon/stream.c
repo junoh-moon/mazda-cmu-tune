@@ -1013,7 +1013,8 @@ static void stream_aac_rows(const struct stream_in *in, const char *when, const 
 }
 
 /* The preload's playout cushion (waa/aacfix/README.md "Playout cushion") beside the third row, early and at the end: the latest Start's FIFO levels, units dropped at the cap and repeated, silences that ended with sound
- * (count, ms), the activation to the first hand-off (ms), the fallback (0 none, 1 no device clock, 2 no feeder), the
+ * (count, ms), the activation to the first hand-off (ms), the fallback (0 none, 1 no device clock, 2 no feeder, 3 the
+ * clock lost in mid-Start), the
  * FIFO's level at the first hand-off (lvl: 8 or more the count began the feeding, fewer the 150 ms; -1 not fed), the
  * link-adaptive mode (mode 0 TIGHT, 1 WIDE, 2 shrinking; wide: entries into WIDE, wide_s: seconds in it; sdrop: units
  * dropped at the Start, kdrop: by shrinking; dly: the mean delay of the FIFO and the stock chain while fed, ms), and the

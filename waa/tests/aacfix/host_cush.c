@@ -507,6 +507,20 @@ static void decoder_bursts(const char *const dev[2], char *line, size_t size)
         }
 }
 
+/* W38's sink can start late, adding reserve before the planned gap. That reserve is healthy audio. */
+static void w38_before_gap(void)
+{
+    const op_t ops[] = {{'u', 36}, {'a', 0}, {'u', 104}, {'g', 1200}, {'b', 56}, {'u', 236}};
+    model_t m = {0, 300000000, 0, 0, 0, 0, 0, 0};
+    result_t r = run(m, ops, N(ops), 0, 139, -1, -1, 0);
+    int missing = 0;
+    for (unsigned u = r.sdrop; u <= 139; u++) missing += D.unit_end_ns[u] == 0;
+    char line[185];
+    snprintf(line, sizeof line, "W38 before the planned gap: missing %d after Start, reserve %lld ms, silence %.1f ms",
+             missing, r.reserve_ms[0], r.sil_ms10 / 10.);
+    check(missing == 0 && r.sil_n == 1 && r.reserve_ms[0] >= CU_TIGHT * 1024 / 48, line);
+}
+
 static void bursts_after_wide(void)
 {
     op_t ops[400] = {{'u', 34}, {'a', 0}, {'u', 166}, {'g', 240}, {'b', 11}, {'u', 6000}};
@@ -736,6 +750,7 @@ int main(int argc, char **argv)
     adaptive(dev, line, sizeof line);
     decoder_bursts(dev, line, sizeof line);
     bursts_after_wide();
+    w38_before_gap();
     /* the media device's counter freezes in mid-Start (the sink stopped: a lost clock, an xrun it does not recover from
      * by itself) for 4 s, and the sink starts again only once its ring is full, as at a Start: the units waiting must
      * not stay in the FIFO for good (Codex on wireless-aa-165-int: "with the counter frozen for four seconds the

@@ -1722,7 +1722,8 @@ def cushion_cases(args, work, report, need, lib, direct, only=None, rep=None, tr
         t = unit_push_us(work)
         gap = (t[140] - t[139]) / 1000 if len(t) > 140 else -1
         i, z = silent_hole(segs, hs)
-        ok = i >= 0 and len(t) > 140 and drops_exact(st, hs) and segs[-1][1] + segs[-1][2] >= len(ref) // 4 - 2 * U
+        ok = i >= 0 and len(t) > 140 and all(k == 0 for _, _, k in hs[:i]) and drops_exact(st, hs) \
+            and segs[-1][1] + segs[-1][2] >= len(ref) // 4 - 2 * U
         if ok:
             (q0, p0, n0), (q1, p1, n1) = segs[i], segs[i + 1]
             ran_out = frame_time(dev, q0 + n0 - 1)

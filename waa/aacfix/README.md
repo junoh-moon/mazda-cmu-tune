@@ -220,15 +220,21 @@ Playout cushion (`aacfix.c` "the playout cushion"; own path only, PCM into the A
   reference decode of the same units). Measured there: a full cushion covers gaps of 300 and 700 ms without a silent
   frame (W37; so does today's push, which keeps the phone's backlog in the stock chain too); a 1.2 s gap with 957 ms
   queued gives 285 ms of silence (W38); after a 4 s gap the delay settles at 1107..1118 ms (cap + D0 = 1131 ms, W39); on
-  a start in real time the 700 ms gap leaves 91..191 ms of silence with the cushion and 393..401 ms with today's push,
-  the 300 ms gap none with it and 0..88 ms without (W40, four runs); a Stop is silent within 350 ms (W41); +/-1.5 % phone clock: 1..3
-  drops, 11..12 repeats, no silence in 95 s (W42). Host case CU (`host_cush.c`): the state machine itself on a
-  simulated clock, in front of a model of the stock chain and of the gate's device (no ring) or the car's dmix
-  (128 ms / 32 ms). W42's drift is silent on both; the lowest reserve late in the slow part is 143 ms (chain + FIFO;
-  79 ms in the chain) on the gate's device and 309 ms (235) on the dmix, so a stall of the pusher must be longer than
-  that to be heard. On W40's start (200 ms after the first unit, then real time) the cushion holds the same reserve
-  as the direct push at the same sink start latency: the improvement the qemu case measures comes from when the
-  stock sink starts after its first buffer, which the cushion delays by 320 ms.
+  a start in real time the cushion is never worse than today's push and, under qemu, better by 92..393 ms at the
+  700 ms gap (W40: the qemu decoder's cold start delays the start rule's 300 ms; on the car's own_first_ms of 54..85
+  ms the gain is about nil, see the host case); a Stop is silent within 350 ms (W41); +/-1.5 % phone clock with 42
+  units before the activation: drops and repeats counted, no silence in 95 s (W42). The cushion cases stop the
+  test device's and the driver's clocks while the whole qemu process is paused (`WAA_PAUSE_MS=25`, reported as
+  `TEST device|pusher pause`): such pauses of 47..152 ms caused every W42 silence measured (the test device caught up
+  at once and took the stock chain's 5..6 units), and a real device does not catch up. Host case CU (`host_cush.c`):
+  the state machine itself on a simulated clock, in front of a model of the stock chain and of the gate's device (no
+  ring) or the car's dmix (128 ms / 32 ms). W42's drift is silent on both; the lowest reserve late in the slow part is
+  143 ms (chain + FIFO; 79 ms in the chain) on the gate's device and 309 ms (235) on the dmix, so a stall of the
+  pusher must be longer than that to be heard. A pause of the whole process is heard from about 95 ms on the dmix
+  with the cushion and 105 ms with today's push (the dmix runs dry either way). On W40's start (200 ms after the first
+  unit, then real time) the cushion holds the same reserve as the direct push at the same sink start latency: the
+  start rule hands the first units when only 300 ms of arrivals wait and CU_PRIME hands the rest until the device
+  starts.
 
 Verdict (`verdict=aac-dead`, `verdict_why=` `own-error|own-noout|own-stall|own-build|not-routed`, `verdict_ms=`
 CLOCK_MONOTONIC, `win_units`/`win_out`: units offered and PCM bytes of the failing pipeline, or units of sound and

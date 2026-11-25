@@ -43,6 +43,8 @@ typedef struct {
     long long start_ns;  /* the sink's start latency after its ring first held RING frames */
     int direct;          /* 1 no cushion: every unit into the chain at its arrival */
     long long first_ns;  /* ... and at the earliest this long after the first buffer reached it */
+    long long freeze_at, freeze_ns; /* the whole process paused (ns after the first unit; 0 none): no arrival, tick or
+                                     * sink write runs; the dmix hardware plays on, alsa_pace.c catches up after it */
 } model_t;
 static struct {
     model_t m;
@@ -120,6 +122,17 @@ static void margin(int coming)
     if (D.chain + ahead + fifo < D.min_total) D.min_total = D.chain + ahead + fifo;
 }
 
+/* dmix: the sink writes a segment whenever one fits; frames written now play when the buffer ahead of them has */
+static void dmix_fill_up(long long t)
+{
+    while (D.dmix_fill + SEG <= DMIX_BUF) {
+        play_segment(t + D.dmix_fill * 1000000000LL / 48000, D.writes * SEG);
+        D.writes++;
+        D.dmix_fill += SEG;
+        __sync_fetch_and_add(&g_dev_frames, SEG);
+    }
+}
+
 /* ---- the arrivals: player.c's schedule ---- */
 typedef struct { int kind; long long v; } op_t; /* kind 'u' units (v count), 'g' gap ms, 'b' burst, 'a' activate, 'p' period us */
 static long long g_arr_ns[MAXU];
@@ -192,15 +205,25 @@ static result_t run(model_t m, const op_t *ops, int nops, int act_first, int gap
     int next_u = 0;
     long long next_write = -1;
     long long end_ns = g_arr_ns[g_units - 1] + 3000000000LL;
+    long long fz0 = t0 + m.freeze_at, fz1 = fz0 + m.freeze_ns;
+    int pending = 0;
     while (1) {
         /* the next event: an arrival, a tick, a device write or period */
         long long ta = next_u < g_units ? t0 + g_arr_ns[next_u] : 1LL << 62;
         long long tw = D.start_ns < 0 ? 1LL << 62 : m.dmix ? (next_write < 0 ? D.start_ns : D.dmix_next_ns) :
                        (next_write < 0 ? D.start_ns : next_write);
         long long tt = tick_ns < 0 ? 1LL << 62 : tick_ns;
+        long long tf = pending ? fz1 : 1LL << 62;
         long long t = ta < tw ? (ta < tt ? ta : tt) : (tw < tt ? tw : tt);
+        if (tf < t) t = tf;
         if (t > t0 + end_ns) break;
-        g_now_ns = t;
+        int frozen = m.freeze_ns && t >= fz0 && t < fz1;
+        g_now_ns = frozen ? fz1 : t; /* software waits for the pause's end, in its order */
+        if (t == tf && !(t == ta || t == tw || t == tt)) { /* the sink after the pause: fills the dmix at once */
+            pending = 0;
+            dmix_fill_up(t);
+            continue;
+        }
         if (t == ta) { /* a unit decoded at its arrival (the activation, when it comes, just before it) */
             if (g_act_at[next_u]) act_obj[ACTIVATED] = 1;
             memset(unit, 0x11, sizeof unit);
@@ -209,7 +232,7 @@ static result_t run(model_t m, const op_t *ops, int nops, int act_first, int gap
             if (m.direct) chain_add(UNIT_PCM / 4, next_u);
             else {
                 cu_put(unit, UNIT_PCM, mono_ms());
-                if (tick_ns < 0) tick_ns = t; /* cu_main: a new unit wakes it, a tick now */
+                if (tick_ns < 0) tick_ns = g_now_ns; /* cu_main: a new unit wakes it, a tick now */
             }
             next_u++;
             continue;
@@ -226,22 +249,20 @@ static result_t run(model_t m, const op_t *ops, int nops, int act_first, int gap
                 if (next_write < 0) next_write = 0, D.dmix_next_ns = D.start_ns;
                 if (t == D.dmix_next_ns && D.writes) {
                     D.dmix_fill -= DMIX_PERIOD;
-                    if (D.dmix_fill < 0) D.dmix_fill = 0;
-                }
-                while (D.dmix_fill + SEG <= DMIX_BUF) {
-                    /* frames written now play when the buffer ahead of them has played */
-                    play_segment(t + D.dmix_fill * 1000000000LL / 48000, D.writes * SEG);
-                    D.writes++;
-                    D.dmix_fill += SEG;
-                    __sync_fetch_and_add(&g_dev_frames, SEG);
+                    if (D.dmix_fill < 0) { /* the hardware ran dry: it played silence */
+                        if (D.data_seen) D.zero_open += -D.dmix_fill;
+                        D.dmix_fill = 0;
+                    }
                 }
                 D.dmix_next_ns = t + DMIX_PERIOD * 1000000000LL / 48000;
+                if (frozen) pending = 1; /* the sink thread is paused too */
+                else dmix_fill_up(t);
             }
             continue;
         }
         /* the feeder's tick (cu_main): cu_tick, then on while units wait, else asleep */
         cu_tick(buf);
-        tick_ns = CU.state == CU_IDLE || !CU.n ? -1 : t + CU_TICK_US * 1000LL;
+        tick_ns = CU.state == CU_IDLE || !CU.n ? -1 : g_now_ns + CU_TICK_US * 1000LL;
     }
     struct cu_stat st;
     unsigned drops;
@@ -264,8 +285,10 @@ static result_t run(model_t m, const op_t *ops, int nops, int act_first, int gap
 
 /* W40: a start in real time (the activation before the first unit), gaps of 300 and 700 ms with the backlog after */
 static const op_t W40[] = {{'u', 100}, {'g', 300}, {'b', 14}, {'u', 140}, {'g', 700}, {'b', 33}, {'u', 135}};
-/* W42: 36 units before the activation, then the phone's clock 1.5 % fast for 710 units, 1.5 % slow for the rest */
-static const op_t W42[] = {{'u', 36}, {'a', 0}, {'p', 21013}, {'u', 710}, {'p', 21653}, {'u', 3700}};
+/* W42: 42 units before the activation, then the phone's clock 1.5 % fast up to unit 746, 1.5 % slow for the rest */
+static const op_t W42[] = {{'u', 42}, {'a', 0}, {'p', 21013}, {'u', 704}, {'p', 21653}, {'u', 3700}};
+/* a steady stream, the cushion full first (as W37): 36 units before the activation, then 1000 in real time */
+static const op_t STEADY[] = {{'u', 36}, {'a', 0}, {'u', 1000}};
 #define N(a) (int)(sizeof a / sizeof *a)
 
 static int fails;
@@ -282,7 +305,7 @@ int main(int argc, char **argv)
     char line[512];
     /* W42: clock drift, no stall: silences and the steady part's margins */
     for (int k = 0; k < 2; k++) {
-        model_t m = {k, 100000000, 0, 0};
+        model_t m = {k, 100000000, 0, 0, 0, 0};
         result_t r = run(m, W42, N(W42), 0, -1, -1, -1, 0);
         snprintf(line, sizeof line, "W42 drift, %s: device silences %lld (%lld.%lld ms), cu_sil %u cu_rep %u cu_drop %u "
                  "cu_max %lld cu_min %lld; steady margins: chain %lld.%lld ms, chain + FIFO %lld.%lld ms",
@@ -301,6 +324,33 @@ int main(int argc, char **argv)
                  r.cu_sil_frames / 48);
         check(r.sil_n == 1 && r.cu_sil == 1 && llabs((long long)r.cu_sil_frames * 10 / 48 - r.sil_ms10) <= 110, line);
     }
+    /* W42's bounds for any start of the stock sink the gate meets (0..300 ms after its ring is full): the fast part
+     * reaches the cap (with 36 units before the activation it did not at 0 ms), the level stays within the cap + 3 */
+    for (long long L = 0; L <= 300; L += 50) {
+        model_t m = {0, L * 1000000, 0, 0, 0, 0};
+        result_t r = run(m, W42, N(W42), 0, -1, -1, -1, 0);
+        snprintf(line, sizeof line, "W42 on the gate's device, the sink's start %lld ms after its ring is full: silences "
+                 "%lld, cu_drop %u cu_rep %u cu_max %lld", L, r.sil_n, r.cu_drop, r.cu_rep, r.cu_max);
+        check(r.sil_n == 0 && r.cu_drop >= 1 && r.cu_drop <= 30 && r.cu_rep >= 1 && r.cu_rep <= 20
+              && r.cu_max <= CU_CAP + 3, line);
+    }
+    /* a pause of the whole process (qemu-user stops every thread; on the car a starved aap_service), 10 s into a
+     * steady stream: on the car's dmix the shortest pause that is heard is about the same with the cushion as with the
+     * direct push (its buffer runs dry either way); on the gate's device, which catches up after a pause, the direct
+     * push is never heard (its chain holds the whole reserve) and the cushion from about 100 ms: why the cushion cases
+     * stop the device's clock during such pauses (alsa_pace.c WAA_PAUSE_MS) */
+    for (int k = 0; k < 2; k++) {
+        long long sc = -1, sd = -1;
+        for (long long S = 0; S <= 400 && (sc < 0 || sd < 0); S += 5) {
+            model_t mc = {k, 100000000, 0, 0, 10000000000LL, S * 1000000};
+            model_t md = {k, 100000000, 1, 0, 10000000000LL, S * 1000000};
+            if (sc < 0 && run(mc, STEADY, N(STEADY), 0, -1, -1, -1, 0).sil_n) sc = S;
+            if (sd < 0 && run(md, STEADY, N(STEADY), 0, -1, -1, -1, 0).sil_n) sd = S;
+        }
+        snprintf(line, sizeof line, "a pause of the whole process, %s: heard from %lld ms with the cushion, from %lld ms "
+                 "with the direct push (-1: not up to 400 ms)", dev[k], sc, sd);
+        check(k ? sc >= 80 && sd >= 80 && llabs(sc - sd) <= 20 : sc >= 80 && sd < 0, line);
+    }
     /* W40 (a start in real time: the activation, the first unit, 200 ms, then units in real time; gaps of 300 and
      * 700 ms with the backlog after each): at the SAME sink start latency the cushion holds the same reserve as the
      * direct push when each gap begins. Its start rule (24 units or 300 ms after the activation) hands the first units
@@ -311,7 +361,7 @@ int main(int argc, char **argv)
      * cushion's first buffer comes 320 ms later), not the cushion's reserve. */
     for (int k = 0; k < 2; k++)
         for (long long L = 0; L <= 300; L += 50) {
-            model_t mc = {k, L * 1000000, 0, 0}, md = {k, L * 1000000, 1, 0};
+            model_t mc = {k, L * 1000000, 0, 0, 0, 0}, md = {k, L * 1000000, 1, 0, 0, 0};
             result_t c = run(mc, W40, N(W40), 1, 99, 239, -1, 0), d = run(md, W40, N(W40), 1, 99, 239, -1, 0);
             snprintf(line, sizeof line, "W40 %s, the sink's start %lld ms after its ring is full: reserve at the 300 ms "
                      "gap cushion %lld direct %lld, at the 700 ms gap cushion %lld direct %lld; cu_pre %lld",
@@ -326,7 +376,7 @@ int main(int argc, char **argv)
             for (long long at = 1500; at <= 4400; at += 450) {
                 long long s;
                 for (s = 0; s <= 400; s += 5) {
-                    model_t m = {k, 100000000, 0, 0};
+                    model_t m = {k, 100000000, 0, 0, 0, 0};
                     if (run(m, W42, N(W42), 0, -1, -1, at, s * 1000000).sil_n) break;
                 }
                 printf("explore W42 %s: a pusher stall before unit %lld is heard from %lld ms\n", dev[k], at, s);
@@ -334,7 +384,7 @@ int main(int argc, char **argv)
         /* W40 against the sink's start latency after its ring is full */
         for (int k = 0; k < 2; k++)
             for (long long L = 0; L <= 300; L += 25) {
-                model_t mc = {k, L * 1000000, 0, 0}, md = {k, L * 1000000, 1, 0};
+                model_t mc = {k, L * 1000000, 0, 0, 0, 0}, md = {k, L * 1000000, 1, 0, 0, 0};
                 result_t c = run(mc, W40, N(W40), 1, 99, 239, -1, 0), d = run(md, W40, N(W40), 1, 99, 239, -1, 0);
                 printf("explore W40 %s start latency %3lld ms: reserve at 300/700 cushion %lld/%lld direct %lld/%lld "
                        "(sink start %lld/%lld ms, cu_pre %lld), silence cushion %lld.%lld direct %lld.%lld ms\n",
@@ -345,13 +395,31 @@ int main(int argc, char **argv)
          * full): the cushion's first buffer comes 300 ms after the activation, the direct push's at the first unit */
         for (int k = 0; k < 2; k++)
             for (long long X = 0; X <= 600; X += 50) {
-                model_t mc = {k, 0, 0, X * 1000000}, md = {k, 0, 1, X * 1000000};
+                model_t mc = {k, 0, 0, X * 1000000, 0, 0}, md = {k, 0, 1, X * 1000000, 0, 0};
                 result_t c = run(mc, W40, N(W40), 1, 99, 239, -1, 0), d = run(md, W40, N(W40), 1, 99, 239, -1, 0);
                 printf("explore W40 %s latency after the first buffer %3lld ms: reserve at 300/700 cushion %lld/%lld "
                        "direct %lld/%lld (sink start %lld/%lld ms), silence cushion %lld.%lld direct %lld.%lld ms\n",
                        dev[k], X, c.reserve_ms[0], c.reserve_ms[1], d.reserve_ms[0], d.reserve_ms[1], c.start_ms,
                        d.start_ms, c.sil_ms10 / 10, c.sil_ms10 % 10, d.sil_ms10 / 10, d.sil_ms10 % 10);
             }
+        /* the whole process paused once (qemu-user pauses every thread; on the car a CPU-starved aap_service): the
+         * shortest pause that is heard, per device: W42 with the cushion early in the fast part (the FIFO near the cap)
+         * and late in the slow part; a steady stream 10 s in with the cushion and with the direct push */
+        for (int k = 0; k < 2; k++) {
+            long long s42[2] = {-1, -1}, sc = -1, sd = -1;
+            for (long long S = 0; S <= 600; S += 5) {
+                for (int w = 0; w < 2; w++) {
+                    model_t m = {k, 100000000, 0, 0, w ? 90000000000LL : 10000000000LL, S * 1000000};
+                    if (s42[w] < 0 && run(m, W42, N(W42), 0, -1, -1, -1, 0).sil_n) s42[w] = S;
+                }
+                model_t mc = {k, 100000000, 0, 0, 10000000000LL, S * 1000000};
+                model_t md = {k, 100000000, 1, 0, 10000000000LL, S * 1000000};
+                if (sc < 0 && run(mc, STEADY, N(STEADY), 0, -1, -1, -1, 0).sil_n) sc = S;
+                if (sd < 0 && run(md, STEADY, N(STEADY), 0, -1, -1, -1, 0).sil_n) sd = S;
+            }
+            printf("explore pause %s: W42 heard from %lld ms (10 s, fast part) and %lld ms (90 s, slow part); a steady "
+                   "stream from %lld ms with the cushion, %lld ms with the direct push\n", dev[k], s42[0], s42[1], sc, sd);
+        }
         return 0;
     }
     printf(fails ? "CUSH FAIL\n" : "CUSH PASS\n");

@@ -32,6 +32,9 @@
  *     at create session (the adapter's offer guard: an AAC offer when the self-test marker says pass), and at the end
  *     deinits the data player as the stock receiver does at a session's end. deinitrace: the last unit keeps being
  *     pushed from another thread every 2 ms through the final Stop and the deinit.
+ * With WAA_PAUSE_MS=<ms> set (the cushion cases, as alsa_pace.c), a push made more than that after it was due is taken
+ * as a pause of the whole process: the schedule goes on from the push instead of catching up with a burst (the
+ * phone did not pause; "TEST pusher pause us=<late>").
  * Prints "TEST ..." lines; the decoded audio goes to the ALSA stand-in (asound.conf). Writes
  * pushes.txt in the working directory: "p <before> <after> <size>" per push (CLOCK_MONOTONIC us just
  * before and after the call, the clock the adapter reads inside it) and "r" at each Stop/Start (after a Stop and a
@@ -154,6 +157,8 @@ int main(int argc, char **argv)
     if (!f || !log) return 1;
     uint32_t size, n = 0, fails = 0, pause_ms = 0, burst = 0, period = 21333;
     static uint8_t buf[65536];
+    const char *pz = getenv("WAA_PAUSE_MS");
+    long long pause_us = pz ? atoll(pz) * 1000 : 0;
     while (fread(&size, 4, 1, f) == 1) {
         if (size == 0xfffffffdu) { AudioActive(stream, 1); continue; }
         if (size == 0xfffffffcu) { if (fread(&pause_ms, 4, 1, f) != 1) break; continue; }
@@ -210,6 +215,10 @@ int main(int argc, char **argv)
         if (rc) fails++;
         n++;
         static long long due; /* when the next push is due (0: from now) */
+        if (pause_us && due && before - due > pause_us) { /* the process paused: on from here, no catch-up burst */
+            printf("TEST pusher pause us=%lld\n", before - due);
+            due = before;
+        }
         if (burst) burst--, due = 0;
         else {
             long long now = mono_us();

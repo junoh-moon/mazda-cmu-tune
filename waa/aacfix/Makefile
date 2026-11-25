@@ -32,6 +32,10 @@ endif
 ifneq ($(NO_CUSHION),)
 CFLAGS += -DWAA_NO_CUSHION
 endif
+# ... and a playout cushion that appends its ticks, hand-offs and puts to the file $WAA_CU_TRACE (gate --trace)
+ifneq ($(CU_TRACE),)
+CFLAGS += -DWAA_CU_TRACE
+endif
 EXPORTS = fopen g_main_loop_quit gst_bus_add_watch gst_element_factory_make gst_media_audio_player_deinit gst_media_audio_player_play \
 	gst_media_audio_player_push_buffer gst_media_audio_player_stop gst_media_video_player_appsrc_push_buffer \
 	gst_media_video_player_deinit gst_media_video_player_play snd_pcm_writei

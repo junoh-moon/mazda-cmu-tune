@@ -198,7 +198,7 @@ static const char *const g_path_name[] = {"none", "own", "pcm"};
 /* the playout cushion of one Start (README "Playout cushion"): FIFO levels while feeding (units; min -1 before), units
  * dropped at the cap and repeated, silence at the device that ended with sound (runs, frames), activation to the first
  * hand-off (ms, -1 none), the fallback (0 none, 1 no device clock, 2 no feeder thread) */
-struct cu_stat { long long max, min, pre; unsigned drop, rep, sil; unsigned long long sil_frames; unsigned fb; };
+struct cu_stat { long long max, min, pre, lvl; unsigned drop, rep, sil; unsigned long long sil_frames; unsigned fb; };
 /* one Start of the session's AAC player (g_mx): the latest (S.st, reset at its play) and the finished one, latched at
  * its Stop (S.ls; README "Measurement keys") */
 struct start_rec {
@@ -402,7 +402,7 @@ static void publish_locked(void)
         "ls_wait=%u cu_max=%lld cu_min=%lld cu_drop=%u cu_rep=%u cu_sil=%u cu_sil_ms=%lld cu_pre=%lld cu_fb=%u "
         "ls_cmax=%lld ls_cmin=%lld ls_cdrop=%u ls_crep=%u ls_csil=%u ls_csil_ms=%lld ls_cpre=%lld ls_cfb=%u "
         "ag200=%u ag300=%u ag500=%u ag700=%u ag1000=%u ag2000=%u zr200=%u zr300=%u zr500=%u zr700=%u zr1000=%u "
-        "zr2000=%u\n",
+        "zr2000=%u cu_lvl=%lld ls_clvl=%lld\n",
         pid, pid, U7(S.sess), U7(C.starts), U7(C.wrapped), U7(C.errors), U7(C.push_fail), U7(C.oversize),
         U7(C.no_config), U7(C.bad_config), U7(C.pcm_media_players), U7(C.pcm_media_pushes), L10(C.aac_bytes),
         L10(C.pcm_bytes), L10(C.audio_ms), U7(C.gap_short), U7(C.gap_long), U7(C.adts), U7(C.push_wait),
@@ -421,7 +421,7 @@ static void publish_locked(void)
         U7(cu.drop), U7(cu.rep), U7(cu.sil), L10(cu.sil_frames / 48), L10(cu.pre), U7(cu.fb), L10(S.ls.cu.max),
         L10(S.ls.cu.min), U7(S.ls.cu.drop), U7(S.ls.cu.rep), U7(S.ls.cu.sil), L10(S.ls.cu.sil_frames / 48),
         L10(S.ls.cu.pre), U7(S.ls.cu.fb), U7(S.ag[0]), U7(S.ag[1]), U7(S.ag[2]), U7(S.ag[3]), U7(S.ag[4]), U7(S.ag[5]),
-        U7(S.zr[0]), U7(S.zr[1]), U7(S.zr[2]), U7(S.zr[3]), U7(S.zr[4]), U7(S.zr[5]));
+        U7(S.zr[0]), U7(S.zr[1]), U7(S.zr[2]), U7(S.zr[3]), U7(S.zr[4]), U7(S.zr[5]), L10(cu.lvl), L10(S.ls.cu.lvl));
 #undef U7
 #undef L10
     if (n < 0 || n >= (int)sizeof b) return; /* never a cut line */
@@ -813,6 +813,24 @@ static struct {
     unsigned drops;                 /* the session's units dropped at the cap (own_skip) */
     struct cu_stat st;              /* this Start's */
 } CU;
+#ifdef WAA_CU_TRACE /* the gates' trace build only (make CU_TRACE=1): one line per tick, hand-off and put, appended to
+                     * the file $WAA_CU_TRACE (g_cu_mx held: one write each, in order) */
+static void cu_trace(char kind, long long now, long long a, long long b, long long c, long long d, long long e)
+{
+    static int fd = -2;
+    if (fd == -2) {
+        const char *p = getenv("WAA_CU_TRACE");
+        fd = p && *p ? open(p, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0600) : -1;
+    }
+    if (fd < 0) return;
+    char l[160];
+    int n = snprintf(l, sizeof l, "%c %lld %lld %lld %lld %lld %lld\n", kind, now, a, b, c, d, e);
+    if (n > 0 && write(fd, l, (size_t)n) < 0) { /* best effort */ }
+}
+#define CU_TRACE(...) cu_trace(__VA_ARGS__)
+#else
+#define CU_TRACE(...) do { } while (0)
+#endif
 
 /* g_mx held (g_cu_mx is taken inside it only): the latest Start's cushion and the session's drops at the cap */
 static void cu_snapshot(struct cu_stat *st, unsigned *drops)
@@ -869,6 +887,7 @@ static unsigned cu_next_locked(uint8_t *out, long long now, int act, int *nz)
         CU.state = CU_RUN;
         CU.feed_ms = now;
         CU.st.pre = now - CU.act_ms;
+        CU.st.lvl = CU.n; /* at least CU_START: the count began the feeding; fewer: CU_START_MS did (README "Start") */
         cu_level_locked();
     }
     if (CU.state == CU_EMPTY) {
@@ -952,10 +971,12 @@ static void cu_tick(uint8_t *buf)
     if (CU.state == CU_COLLECT && CU.act_ms == 0 && act) CU.act_ms = now;
     if (CU.state == CU_COLLECT) CU.dev_last = CU.dev0 = dev;
     cu_account_locked(dev, now);
+    CU_TRACE('T', now, (long long)dev, CU.state, CU.n, CU.down, (long long)CU.sil_run);
     for (;;) {
         int nz = 0;
         unsigned len = cu_next_locked(buf, now, act, &nz);
         if (!len) break;
+        CU_TRACE('H', now, len, CU.state, CU.n, CU.st.rep, CU.act_ms);
         pthread_mutex_unlock(&g_cu_mx);
         cu_hand(buf, len, nz);
         pthread_mutex_lock(&g_cu_mx);
@@ -1047,7 +1068,7 @@ static void cu_flush(int state)
     CU.state = state;
     if (state == CU_COLLECT) {
         memset(&CU.st, 0, sizeof CU.st);
-        CU.st.max = 0, CU.st.min = CU.st.pre = -1;
+        CU.st.max = 0, CU.st.min = CU.st.pre = CU.st.lvl = -1;
         if (cu_thread_locked()) CU.state = CU_DIRECT, CU.st.fb = 2; /* no feeder: today's direct push */
     }
     CU.kick = 1;
@@ -1075,6 +1096,7 @@ static int cu_put(const uint8_t *d, uint32_t n, long long now)
         cu_level_locked();
     }
     CU.last_in = now;
+    CU_TRACE('P', now, n, state, CU.n, CU.st.drop, 0);
     if (state == CU_COLLECT) cu_trim_locked(CU_CAP); /* before the activation: the newest second waits */
     if (CU.waiting && CU.n) pthread_cond_signal(&g_cu_cv);
     pthread_mutex_unlock(&g_cu_mx);
@@ -1611,11 +1633,11 @@ static void session_open(void *user, int kind)
         S.open = 1;
         S.own_first_ms = S.first_write_ms = -1;
         S.st.act_ms = S.ls.act_ms = S.act_max = -1;
-        S.ls.cu.min = S.ls.cu.pre = -1;
+        S.ls.cu.min = S.ls.cu.pre = S.ls.cu.lvl = -1;
         strcpy(S.own_sched, "-");
         pthread_mutex_lock(&g_cu_mx);
         CU.drops = 0;
-        CU.st.max = 0, CU.st.min = CU.st.pre = -1, CU.st.drop = CU.st.rep = CU.st.sil = CU.st.fb = 0;
+        CU.st.max = 0, CU.st.min = CU.st.pre = CU.st.lvl = -1, CU.st.drop = CU.st.rep = CU.st.sil = CU.st.fb = 0;
         CU.st.sil_frames = 0;
         pthread_mutex_unlock(&g_cu_mx);
         publish_locked();

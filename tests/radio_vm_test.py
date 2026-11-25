@@ -119,7 +119,7 @@ put('data_persist/cmu-tune/radio/state', record(), 0o600)
 put('data_persist/mx5-aa-dr/guard/waa-on', b'', 0o644)
 put('config-mfg/wl1271-nvs.bin', b'nvs', 0o644)
 def write_initrd(name, files):
-    dirs = {'proc', 'sys', 'dev', 'tmp', 'var', 'usr/bin', 'usr/sbin', 'sbin'}
+    dirs = {'proc', 'sys', 'dev', 'tmp', 'var', 'usr', 'usr/bin', 'usr/sbin', 'sbin'}
     for n in files:
         p = os.path.dirname(n)
         while p:
@@ -158,6 +158,7 @@ r = boot('initrd.gz', 'console.log')
 log = console_of('console.log')
 r2 = boot('initrd-stock.gz', 'console-stock.log')
 stock_log = console_of('console-stock.log')
+stock_wl = re.search(r'^wl12xx (\d+) \d+ \S+ Live', stock_log[stock_log.find('MODULES_BEGIN'):stock_log.find('MODULES_END')], re.M)
 passed = failed = 0
 def check(name, cond):
     global passed, failed
@@ -175,8 +176,8 @@ wl = re.search(r'^wl12xx (\d+) \d+ \S+ Live', mods, re.M)
 check('the kernel loaded the copy: wl12xx Live', bool(wl))
 check('wl12xx_sdio, mac80211 and cfg80211 loaded with it (mac80211 used by wl12xx)',
       bool(re.search(r'^wl12xx_sdio \d+ \d+ .* Live', mods, re.M)) and bool(re.search(r'^mac80211 \d+ \d+ wl12xx,', mods, re.M)))
-check('the module in the kernel is the copy (core size above the stock 192048 of the same kernel)',
-      bool(wl) and int(wl[1]) > 192048)
+check('the module in the kernel is the copy (core size above the stock control boot\'s)',
+      bool(wl) and bool(stock_wl) and int(wl[1]) > int(stock_wl[1]))
 check('start_wifi.sh ran to its end (exit 0)', 'START_WIFI rc=0' in log)
 check('no card in the VM: no wiphy, no debugfs node (not provable here)', 'DEBUGFS ' in log)
 check('a second selector run in the same boot: nothing done (module loaded)', 'driver=existing reason=loaded' in log
@@ -184,8 +185,8 @@ check('a second selector run in the same boot: nothing done (module loaded)', 'd
 check('no kernel oops or panic', 'Oops' not in log and 'Kernel panic' not in log and 'Unable to handle' not in log)
 smods = stock_log[stock_log.find('MODULES_BEGIN'):stock_log.find('MODULES_END')]
 sw = re.search(r'^wl12xx (\d+) \d+ \S+ Live', smods, re.M)
-check('stock control (selector absent): the stock module through the literal line (Live, the stock size), no selector line, start_wifi rc 0',
-      bool(sw) and int(sw[1]) == 192048 and 'PICK_LINE \n' in stock_log + '\n' and 'radio_pick driver=' not in stock_log
+check('stock control (selector absent): the stock module through the literal line (Live), no selector line, start_wifi rc 0',
+      bool(sw) and 'PICK_LINE \n' in stock_log + '\n' and 'radio_pick driver=' not in stock_log
       and 'START_WIFI rc=0' in stock_log and 'Oops' not in stock_log and 'Kernel panic' not in stock_log)
 print(f'(stock control: wl12xx core size {sw[1] if sw else "?"}; console: {os.path.join(OUT, "console-stock.log")})')
 print(f'(wl12xx core size {wl[1] if wl else "?"}; console: {os.path.join(OUT, "console.log")}; docker rc {r.returncode})')

@@ -899,7 +899,7 @@ static void stream_stop_rows(const char *buf, const char *session)
     for (unsigned i = 0; i < 21; i++)
         if (field(buf, ck[i], &cu[i])) cu[i] = -1;
     /* the row's 383 bytes: the activation to the first hand-off at most 7 digits, the FIFO's level at it 2 (the FIFO
-     * holds 96 units) */
+     * holds at most 47 units in this preload) */
     cu[6] = cu[6] > 9999999 ? 9999999 : cu[6] < -1 ? -1 : cu[6];
     cu[20] = cu[20] > 99 ? 99 : cu[20] < -1 ? -1 : cu[20];
     if (!note("stream_stop gen=%s sess=%lld n=%lld dur=%lld act_ms=%lld stop_ms=%lld units=%lld "

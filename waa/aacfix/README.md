@@ -166,9 +166,9 @@ Playout cushion (`aacfix.c` "the playout cushion"; own path only, PCM into the A
   queued was whatever the start and the earlier silences had left there: the gate measured 242 ms after a start in
   real time (a 300 ms gap: 58 ms of silence), and the backlog after a silence raises it by that silence, without a
   bound. The cushion holds that reserve itself, from the start, bounded, and keeps the stock chain short.
-- Place: a FIFO of whole decoded units (1024 frames, 4096 bytes) between the own pipeline's appsink and the rescue
-  player, preallocated for 96 units (2.05 s, 384 KiB), and one feeder thread (`SCHED_OTHER`, every signal blocked,
-  started at the first AAC Start of an AAC offer) that makes every hand-off to the rescue player.
+- Place: a FIFO of whole decoded units (1024 frames, 21.33 ms at 48 kHz, 4096 bytes) between the own pipeline's
+  appsink and the rescue player, preallocated for 47 units (1.003 s, 188 KiB), and one feeder thread
+  (`SCHED_OTHER`, every signal blocked, started at the first AAC Start of an AAC offer).
 - Clock: the `snd_pcm_writei` hook adds every frame the media device accepted (zero or not, short writes as
   accepted, -EPIPE nothing; `xrun` as before) to an atomic count; nothing else happens on the device thread. The
   stock sink writes silence periods of its own while its ring is empty (GStreamer 0.10 ring buffer; gate: zero
@@ -179,21 +179,19 @@ Playout cushion (`aacfix.c` "the playout cushion"; own path only, PCM into the A
   starts writing only once its 200 ms ring is full (gate: 6 units handed and no write for 1.5 s), so until the device
   took its first frame of the Start up to 12 units (256 ms) are handed (`CU_PRIME`); the gate's device then starts
   about 190 ms after the first hand-off.
-- Modes (link-adaptive; the lead's decision 2026-11-25 after the owner's lip-sync report: video through the
-  projection plays ahead of its sound, and the owner plays video for the passenger while driving, so nothing here
-  depends on the car moving). TIGHT at every Start: audio at most about 0.3..0.4 s behind its arrival (the FIFO's 12
-  units, 256 ms, and the stock chain's 5..6; on the car the dmix's buffer adds up to 128 ms: host case CU 348 ms on the
-  gate's device, 370..391 ms on the car's). WIDE around real gaps: an arrival gap of 200 ms or more while the device
-  plays, or the device running dry, makes it WIDE: the cap is 47 units (1 s) and the phone's backlog after the next
-  gaps stays, so the reserve rebuilt by one silence bridges the following gaps (the delay then up to about 1 s; in a
-  bad stretch the picture stutters too). Back to TIGHT after 120 s without either: one whole unit dropped (crossfaded)
-  every 2 s down to 12 units (47 units in about 70 s), then TIGHT; a gap while shrinking returns to plain WIDE (no new
-  entry). The numbers are the lead's from the first drive (758 arrival gaps of 200 ms or more in an hour, clustered at
-  places; clean stretches of minutes between them; jitter of up to 150 ms is ordinary and stays TIGHT: host case CU,
-  300 s with every unit up to 150 ms late: no WIDE, no silence); the rows below carry what is needed to revisit them.
-  What the owner will notice (in two lines): the first few hundred ms of a song or a video's sound at a Start are not
-  heard; on a clean link the sound is about 0.35..0.4 s behind the picture, after a stretch with gaps up to about 1 s
-  behind for about two minutes, with one very short skip every 2 s while it comes back.
+- Modes: TIGHT at every Start targets 12 units in the FIFO (256 ms) plus 5..6 units in the stock chain. The
+  car's dmix can add up to 128 ms. The feeder allows 4 s after activation for the stock ring to settle. It then
+  removes one unit only after the FIFO's minimum stays above 12 for 2 s. Any level of 12 or less restarts that
+  window, including the low level that can call for a repeat. Short decoder catch-up bursts can use the space above 12.
+  An AAC ingress gap of at least 200 ms during clocked playback or a device underrun enters WIDE. The 47-unit
+  ceiling applies in both modes. The arrival-gap histogram and the mode use the same AAC ingress timing.
+  WIDE keeps the backlog from later gaps within the ceiling. After 120 s clean, the same window rule reduces
+  the reserve. Removing 35 units takes at least 70 s. At 12 or below the mode returns to TIGHT. A gap while
+  shrinking returns to WIDE and restarts the clean time.
+  A Start with audio waiting for activation can skip its first few hundred ms. With a clean link, the real-time
+  burst models measured mean delay of 302..371 ms on the gate device and 371..398 ms on dmix, with zero lost units
+  or silence. After a bad stretch the extra reserve can hold up to about a second in the FIFO. While it shrinks,
+  each trim skips 21.33 ms with a 256-frame crossfade.
   In detail: the units that waited for the activation above TIGHT's 12 are dropped and faded in (`cu_sdrop`; before:
   played, 0.4..0.8 s late); the first gap longer than TIGHT's reserve is heard once (host case CU: a 500 ms gap after
   TIGHT, 138..183 ms of silence), the later ones within the rebuilt reserve are not.
@@ -206,29 +204,26 @@ Playout cushion (`aacfix.c` "the playout cushion"; own path only, PCM into the A
   flowing from the play on and the activation 342..723 ms later (the first sound 405..785 ms after the first push,
   62..139 ms after the activation): about 16..34 units waited at the activation, now 4..22 of them are dropped (gate
   W44). A Start whose activation comes before its units (gate W40) starts as without the cushion (the device starts
-  when the stock ring is full; host case CU). The cap: above it (TIGHT 12, WIDE 47) the oldest whole units are
-  dropped (`cu_drop`, also in `own_skip`, which counts every unit dropped), and while the device plays, the next unit
-  handed is crossfaded over 256 frames from the start of the first unit dropped (the sound the last one led into).
-- Empty: the FIFO empty and the stock chain's estimate at 0: the device plays silence; it is fed again when 12 units
-  wait or 150 ms after the first new one, so one long gap is one cut. Silence that ended with sound is counted
-  (`cu_sil` runs, `cu_sil_ms` from the device's frames); silence before a Stop is the end of the stream, not counted.
-- Drift: a phone faster than the device is trimmed at the cap (TIGHT's 12 or WIDE's 47). Slower: while 2 units or
-  fewer wait and a unit came in the last 50 ms, the last unit handed is handed again, faded in over 256 frames from
-  what it led into, at most once a second (`cu_rep`). This keeps the level off zero; it does not hold a larger reserve
-  (a slow phone drains it to about 2 units, and the next gap raises it again). In TIGHT the slow phone reaches the
-  repeat rule soon (host case CU: 48..50 repeats in W42's 80 s at -1.5 %; at the real +/-500 ppm about one a minute).
-- Stop, pause, focus loss, call, session end: the Stop and deinit hooks (and a retired session) empty the FIFO first,
-  under the stop mutex, before the stock stops: only what the stock chain holds (128 ms) is left, and the stock stop
-  discards it. A Start empties it too, so nothing of an earlier Start is handed after a new one. The feeder holds its
-  own mutex across each hand-off and the emptying takes it, so no hand-off runs beside it.
-- Fallback (`cu_fb`): 1 when the device took no frame within 1 s of the first hand-off (no clock), 3 when it took
-  frames and then none for 1 s while units wait (its clock lost in mid-Start: a stock sink that stopped and starts
-  again only on a full ring would otherwise wait for good; host case CU), 2 when the feeder thread could not start:
-  for the rest of that Start the FIFO is handed on in order and then every unit goes
-  straight to the rescue player as before the cushion. The cap is not applied before the device's first frame, so
-  that second is handed on whole (the FIFO's 96 units hold it): a Start without a clock plays everything, about 1 s
-  late after a silence of that second (gate W43). The strikes, the PCM fallback and the not-routed rule are
-  unchanged (`own_nz` counts the sound at its hand-off).
+  when the stock ring is full; host case CU). The 47-unit ceiling drops the oldest whole units
+  (`cu_drop`, also in `own_skip`). While the device plays, the next hand-off is crossfaded over 256 frames from
+  the start of the first unit dropped.
+- Empty: the FIFO and the stock chain's estimate are zero. Feeding resumes when 12 units wait or 150 ms
+  after the first new one, with a 256-frame fade-in. `cu_sil` counts silence that ended with sound, and
+  `cu_sil_ms` measures it in device frames.
+- Drift: a faster phone eventually raises the low point of the FIFO. In TIGHT the two-second window trims that
+  sustained excess. In WIDE the 47-unit ceiling bounds growth until shrinking. While 2 units or fewer wait
+  and a unit came in the last 50 ms, the last unit handed is repeated at most once a second (`cu_rep`).
+  Its first 256 frames are crossfaded. Host case CU measured 43..45 repeats during W42's 80 s at -1.5 %
+  with 100 ms sink startup latency.
+- Stop, pause, focus loss, call, session end: the Stop and deinit hooks (and a retired session) empty the FIFO
+  before calling stock Stop. They mark the cushion idle, discard the FIFO, then wait for the in-flight stock
+  hand-off, including during fallback. Stock Stop discards its own queued sound. A Start flushes the old FIFO too.
+- Fallback (`cu_fb`): 1 when the device took no frame within 1 s of the first hand-off, 3 when frames stopped
+  for 1 s while units waited, and 2 when the feeder thread could not start. The queued units go to the rescue
+  player in order and new units go directly. For `cu_fb=3`, the preload keeps accounting for those hand-offs.
+  When the clock advances, the feeder paces the same Start again. The stock queue drains into the device and
+  the window rule trims the new reserve. The Start retains its `cu_fb=3` diagnostic.
+  An unclocked real-time Start plays in order after about a second (gate W43).
 - Keys (the latest Start, reset at its play; the finished one latched at its Stop as `ls_c*`): `cu_max cu_min` the
   FIFO's level while fed (`0`/`-1` not fed; the minimum includes the end of the Start's stream, where it drains),
   `cu_drop cu_rep cu_sil cu_sil_ms cu_pre cu_fb cu_lvl`, and last on the line (after `zr2000`, `ls_clvl`) the
@@ -250,24 +245,25 @@ Playout cushion (`aacfix.c` "the playout cushion"; own path only, PCM into the A
 - Cost: the feeder wakes once per unit (at most about 47 times a second) while units wait, and sleeps otherwise; per
   wake three short mutex sections, two thread-clock reads and one 4 KiB copy out of the FIFO (one in, on the decode
   thread); the stock push it makes is the one the decode thread made before. Its CPU is in `own_cpu_ms`.
-- Gate: `waa/tests/aacfix` W37..W46 (a pink-noise fixture, so the device capture is matched sample for sample with a
+- Gate: `waa/tests/aacfix` W37..W47 (a pink-noise fixture, so the device capture is matched sample for sample with a
   reference decode of the same units): W44 a TIGHT Start (34 units waiting: the oldest dropped, faded in, then every
   unit in order, at most 12 + 6 + 1 units late), W45 TIGHT to WIDE at a 600 ms gap (the backlog kept), W46 back to
   TIGHT with a build that shortens 120 s and 2 s to 8 s and 0.4 s (and a gap while shrinking), W37 WIDE with the
   cushion full after a 1.2 s gap covering gaps of 300 and 700 ms; W38 a 1.2 s gap in TIGHT (one silence of the gap
   minus TIGHT's reserve), W39 a 4 s gap (the newest second, drops counted exactly), W40 a start in real time against
-  today's push (never worse), W41 a Stop (silent within 350 ms), W42 +/-1.5 % phone clock (no silence; drops and
-  repeats counted), W43 no device clock (the fallback). The qemu numbers of the earlier rule (24 units or 300 ms,
+  the direct push at a real-time Start, W41 a Stop (silent within 350 ms), W42 +/-1.5 % phone clock (no silence; drops and
+  repeats counted), W43 no device clock (the fallback),
+  W47 76 s of clean audio matched through the final streamed unit in TIGHT. The qemu numbers of the earlier rule (24 units or 300 ms,
   cap 47) no longer apply and are in git history only (3fc35c3..133fc11). The cushion cases stop the
   test device's and the driver's clocks while the whole qemu process is paused (`WAA_PAUSE_MS=25`, reported as
   `TEST device pause`; the driver moves by the device's stopped time): such pauses of 47..152 ms caused every W42 silence measured (the test device caught up
   at once and took the stock chain's 5..6 units), and a real device does not catch up. Host case CU (`host_cush.c`):
   the state machine itself on a simulated clock, in front of a model of the stock chain and of the gate's device (no
   ring) or the car's dmix (128 ms / 32 ms). W42's drift is silent on both; the lowest reserve late in the slow part is
-  143 ms (chain + FIFO; 79 ms in the chain) on the gate's device and 309 ms (235) on the dmix, so a stall of the
+  about 137 ms (chain + FIFO; 93 ms in the chain) on the gate's device and 299 ms (235 ms in the chain) on dmix, so a stall of the
   pusher must be longer than that to be heard. A pause of the whole process is heard from about 95 ms on the dmix
   with the cushion and 105 ms with today's push (the dmix runs dry either way). The link-adaptive cases: a clean
-  Start of 16..34 waiting units drops 5..23 of them and plays 348 ms (gate) / 370 ms (car) behind; a start in real
+  Start of 16..34 waiting units drops 5..23 of them and plays about 369 ms behind in both models; a start in real
   time plays as today's push (313 ms); 300 s with every unit up to 150 ms late stays TIGHT without silence; a source
   at 0.9 x real time (no interval near 200 ms) runs the FIFO dry and enters WIDE through that underrun alone; WIDE
   shrinks back 120 s after its last gap, at most one unit per 2 s, and a gap while shrinking returns to WIDE.
@@ -372,7 +368,7 @@ or 1500 buffers), `make COLD_MS=<ms>` (the streaming thread stalls at its first 
 REFUSE_AFTER=<n>` (the rescue push refuses from the n-th push of a Start on, sleeping 40 ms as the stock one does),
 `make CU_TRACE=1` (the playout cushion appends each tick, hand-off and put to the file `$WAA_CU_TRACE`; the product
 build has none of it). Investigation runs: `sh waa/tests/aacfix/run.sh --only W40,W42 --repeat <n> [--trace]` runs
-only those cushion cases (W37..W46), prints each repetition's numbers (`CU ...`, the merged timeline around a
+only those cushion cases (W37..W47), prints each repetition's numbers (`CU ...`, the merged timeline around a
 failure) and `SUMMARY <case> <passed>/<n>`.
 
 Self-test (`aac-selftest.sh`, `aac-selftest.aac`: payload files next to `libwaa-aacfix.so`; SPEC.md "Interface"):

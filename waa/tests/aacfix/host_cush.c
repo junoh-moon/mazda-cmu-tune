@@ -61,6 +61,8 @@ static struct {
     long long played;            /* frames the device played (dmix: consumed) */
     /* what the device played: per unit the time its last frame played; silences */
     long long unit_end_ns[MAXU];
+    unsigned unit_plays[MAXU];
+    int resume_sample;
     int data_seen;
     long long zero_open;         /* zero frames since the last data frame (a silence when data follows) */
     long long sil_n, sil_frames, sil_max;
@@ -91,6 +93,11 @@ static int test_push(void *p, int hp, const uint8_t *d, size_t n, uint32_t lo, u
     (void)p, (void)hp, (void)lo, (void)hi;
     int32_t u;
     memcpy(&u, d + n - 4, 4); /* the unit's index + 1 in its last sample (a fade touches only the first 256 frames) */
+    if (D.zero_open && u > 0 && D.resume_sample < 0) {
+        int16_t sample;
+        memcpy(&sample, d, sizeof sample);
+        D.resume_sample = sample;
+    }
     if (D.not_before && g_now_ns < D.not_before) D.lost_hands++;
     chain_add((long long)n / 4, u - 1);
     return 0;
@@ -116,7 +123,11 @@ static void play_segment(long long at_ns, long long frame0)
                 if (D.zero_open > D.sil_max) D.sil_max = D.zero_open;
             }
             D.zero_open = 0, D.data_seen = 1;
-            if (!D.run_n[i] && D.run_u[i] < MAXU) D.unit_end_ns[D.run_u[i]] = at_ns + f * 1000000000LL / 48000 - frame0 * 1000000000LL / 48000;
+            if (!D.run_n[i] && D.run_u[i] < MAXU) {
+                int u = D.run_u[i];
+                D.unit_end_ns[u] = at_ns + f * 1000000000LL / 48000 - frame0 * 1000000000LL / 48000;
+                D.unit_plays[u]++;
+            }
         }
         if (!D.run_n[i]) D.rh++;
     }
@@ -230,11 +241,13 @@ static result_t run(model_t m, const op_t *ops, int nops, int act_first, int gap
     memset(&r, 0, sizeof r);
     memset(&D, 0, sizeof D);
     D.m = m;
+    D.resume_sample = -1;
     D.first_ns = D.full_ns = D.start_ns = -1;
     D.min_chain = D.min_total = 1LL << 60;
     schedule(ops, nops, act_first, stall_at, stall_ns);
     long long t0 = 1000LL * 1000000000LL;
     g_now_ns = t0;
+    g_p[0].last = 0;
     memset(act_obj, 0, sizeof act_obj);
     M.pcm[0] = act_obj, M.pcm[1] = 0;
     n_push = test_push;
@@ -278,6 +291,7 @@ static result_t run(model_t m, const op_t *ops, int nops, int act_first, int gap
             memcpy(unit + UNIT_PCM - 4, &id, 4);
             if (m.direct) chain_add(UNIT_PCM / 4, next_u);
             else {
+                if (arrival_locked(0, mono_ms()) >= CU_GAP_MS) cu_arrival_gap(mono_ms());
                 if (!cu_put(unit, UNIT_PCM, mono_ms())) cu_push_direct(unit, UNIT_PCM);
                 else if (tick_ns < 0) tick_ns = g_now_ns; /* cu_main: a new unit wakes it, a tick now */
             }
@@ -336,6 +350,16 @@ static result_t run(model_t m, const op_t *ops, int nops, int act_first, int gap
 }
 
 /* W40: a start in real time (the activation before the first unit), gaps of 300 and 700 ms with the backlog after */
+static void count_units(int first, int *missing, unsigned *repeated)
+{
+    *missing = 0;
+    *repeated = 0;
+    for (int u = first; u < g_units; u++) {
+        if (!D.unit_plays[u]) (*missing)++;
+        else *repeated += D.unit_plays[u] - 1;
+    }
+}
+
 static const op_t W40[] = {{'u', 100}, {'g', 300}, {'b', 14}, {'u', 140}, {'g', 700}, {'b', 33}, {'u', 135}};
 /* W42: 42 units before the activation, then the phone's clock 1.5 % fast up to unit 746, 1.5 % slow for the rest */
 static const op_t W42[] = {{'u', 42}, {'a', 0}, {'p', 21013}, {'u', 704}, {'p', 21653}, {'u', 3700}};
@@ -422,6 +446,85 @@ static void stop_during_fallback(void)
         printf("Stop with %u fallback units: %d stock hand-offs\n", n, stop_hands);
         check(stop_hands == 1 && CU.n == 0 && CU.state == CU_IDLE, "Stop waits for only the in-flight hand-off");
     }
+}
+
+/* A queued decoder can keep producing PCM during a quiet link, and can stall on a clean link. */
+static void separate_arrival_from_decode(void)
+{
+    static uint8_t aac_player[0x80], unit[UNIT_PCM];
+    static const uint8_t adts[] = {0xff, 0xf1, 0x4c, 0x80, 0x01, 0x1f, 0xfc, 0};
+    g_offer = 1;
+    M.o_off = 1; /* the decoder is modeled; exercise the real media-push ingress only */
+    M.path = PATH_OWN;
+    construct_locked(aac_player, KIND_AAC);
+    for (int wire_gap = 0; wire_gap <= 1; wire_gap++) {
+        cu_flush(CU_COLLECT);
+        CU.state = CU_RUN;
+        CU.dev0 = 0;
+        CU.dev_last = SEG;
+        unsigned ag = S.ag[0];
+        g_p[find_locked(aac_player)].last = 0;
+        for (int i = 0; i <= 11; i++) {
+            g_now_ns += 20000000;
+            if (!wire_gap || i == 0 || i == 11)
+                gst_media_audio_player_push_buffer(aac_player, 0, adts, sizeof adts, 0, 0);
+            if (wire_gap || i == 0 || i == 11) cu_put(unit, sizeof unit, mono_ms());
+        }
+        char line[128];
+        snprintf(line, sizeof line, "%s 220 ms gap: arrival histogram +%u, WIDE entries %u",
+                 wire_gap ? "AAC ingress" : "PCM callback only", S.ag[0] - ag, CU.st.wide);
+        check(S.ag[0] - ag == (unsigned)wire_gap && CU.st.wide == (unsigned)wire_gap, line);
+    }
+    cu_flush(CU_IDLE);
+    g_offer = 0;
+}
+
+/* Real-time average with a decoder that alternates between falling behind and catching up.
+ * 24/8500 is the independent review's 29.833/12.833 ms schedule. */
+static void decoder_bursts(const char *const dev[2], char *line, size_t size)
+{
+    /* Repeats measured with 133fc11 on the same schedules and device models. */
+    static const struct { int half, step_us; unsigned old_repeats[2]; } cases[] = {
+        {12, 7000, {1, 1}}, {24, 8500, {1, 4}}, {36, 5000, {1, 4}}, {48, 5500, {2, 7}}
+    };
+    for (int k = 0; k < 2; k++)
+        for (int j = 0; j < N(cases); j++) {
+            op_t ops[600] = {{'u', 200}};
+            int used = 1, half = cases[j].half, step = cases[j].step_us;
+            for (int left = 3400, slow = 1; left > 0; left -= half, slow = !slow) {
+                ops[used++] = (op_t){'p', 21333 + (slow ? step : -step)};
+                ops[used++] = (op_t){'u', left < half ? left : half};
+            }
+            model_t m = {k, 200000000, 0, 0, 0, 0, 0, 0};
+            result_t r = run(m, ops, used, 1, -1, -1, -1, 0);
+            int missing;
+            unsigned repeated;
+            count_units(0, &missing, &repeated);
+            snprintf(line, size, "decoder burst %s %d x +/- %d us: missing %d, repeats %u, silence %lld, mean %lld ms, "
+                     "cu_drop %u, cu_max %lld", dev[k], half, step, missing, repeated, r.sil_n,
+                     delay_ms(200, 3400, 1), r.cu_drop, r.cu_max);
+            check(missing == 0 && repeated <= cases[j].old_repeats[k] && r.sil_n == 0 && r.wide == 0, line);
+        }
+}
+
+static void bursts_after_wide(void)
+{
+    op_t ops[400] = {{'u', 34}, {'a', 0}, {'u', 166}, {'g', 240}, {'b', 11}, {'u', 6000}};
+    int used = 6;
+    for (int j = 0; j < 70; j++) {
+        ops[used++] = (op_t){'p', j % 2 ? 12833 : 29833};
+        ops[used++] = (op_t){'u', 24};
+    }
+    model_t m = {1, 200000000, 0, 0, 0, 0, 0, 0};
+    result_t r = run(m, ops, used, 0, -1, -1, -1, 0);
+    int missing;
+    unsigned repeated;
+    count_units(6200, &missing, &repeated);
+    char line[220];
+    snprintf(line, sizeof line, "decoder bursts after WIDE: missing %d, repeats %u, silence %lld, "
+             "mean %lld ms, mode %d, WIDE entries %u", missing, repeated, r.sil_n,
+             delay_ms(6200, 7800, 1), r.mode, r.wide);
+    check(missing == 0 && repeated <= 4 && r.sil_n == 0 && r.mode == 0 && r.wide == 1, line);
 }
 
 /* the link-adaptive cushion (README "Playout cushion": TIGHT at a Start, WIDE around real gaps, back after
@@ -555,7 +658,7 @@ static void adaptive(const char *const dev[2], char *line, size_t size)
             snprintf(line, size, "(7) %s, 300 s with every unit up to 150 ms late: WIDE entries %u, silences %lld, the "
                      "delay mean %lld max %lld ms, cu_drop %u cu_rep %u", dev[k], r.wide, r.sil_n, delay_ms(200, 14000, 1),
                      delay_ms(200, 14000, 0), r.cu_drop, r.cu_rep);
-            check(r.wide == 0 && r.sil_n == 0, line);
+            check(r.wide == 0 && r.sil_n == 0 && r.cu_drop == 0, line);
         }
     }
 }
@@ -572,10 +675,9 @@ int main(int argc, char **argv)
                  "cu_max %lld cu_min %lld; steady margins: chain %lld.%lld ms, chain + FIFO %lld.%lld ms",
                  dev[k], r.sil_n, r.sil_ms10 / 10, r.sil_ms10 % 10, r.cu_sil, r.cu_rep, r.cu_drop, r.cu_max, r.cu_min,
                  r.min_chain_ms10 / 10, r.min_chain_ms10 % 10, r.min_total_ms10 / 10, r.min_total_ms10 % 10);
-        /* TIGHT all along (no gap): drops at its cap while fast, repeats while slow (the slow part starts from TIGHT's
-         * 12 units, not from 47: about one repeat a second for most of it, each faded in) */
+        /* TIGHT all along: trim a sustained excess while fast; the slow part eventually reaches the repeat rule. */
         check(r.sil_n == 0 && r.cu_sil == 0 && r.mode == 0 && r.cu_rep >= 1 && r.cu_rep <= 60
-              && r.cu_max <= CU_TIGHT + 5 && r.cu_drop >= 1 && r.cu_drop <= 30
+              && r.cu_max <= CU_CAP && r.cu_drop >= 1 && r.cu_drop <= 30
               && r.min_total_ms10 >= (k ? 2500 : 1300) && r.min_chain_ms10 >= (k ? 2000 : 700), line);
         /* a stall of the pusher longer than that margin late in the slow part: one silence, and the adapter's own
          * count (cu_sil, cu_sil_ms from the device's frames) says so, within a device write */
@@ -585,8 +687,7 @@ int main(int argc, char **argv)
                  r.cu_sil_frames / 48);
         check(r.sil_n == 1 && r.cu_sil == 1 && llabs((long long)r.cu_sil_frames * 10 / 48 - r.sil_ms10) <= 110, line);
     }
-    /* W42's bounds for any start of the stock sink the gate meets (0..300 ms after its ring is full): the fast part
-     * reaches TIGHT's cap, the level stays within it + 5 (the units that come while the sink starts) */
+    /* W42 across the stock sink's startup latency. Trim the sustained excess and keep the hard ceiling. */
     for (long long L = 0; L <= 300; L += 50) {
         model_t m = {0, L * 1000000, 0, 0, 0, 0, 0, 0};
         result_t r = run(m, W42, N(W42), 0, -1, -1, -1, 0);
@@ -594,7 +695,7 @@ int main(int argc, char **argv)
                  "%lld, cu_drop %u cu_rep %u cu_max %lld; the level at the first hand-off %lld (the count began it: "
                  "42 units before the activation)", L, r.sil_n, r.cu_drop, r.cu_rep, r.cu_max, r.cu_lvl);
         check(r.sil_n == 0 && r.cu_drop >= 1 && r.cu_drop <= 30 && r.cu_rep >= 1 && r.cu_rep <= 60
-              && r.cu_max <= CU_TIGHT + 5 && r.cu_lvl >= CU_START && r.cu_lvl <= CU_CAP && r.sdrop >= 1, line);
+              && r.cu_max <= CU_CAP && r.cu_lvl >= CU_START && r.cu_lvl <= CU_CAP && r.sdrop >= 1, line);
     }
     /* a pause of the whole process (qemu-user stops every thread; on the car a starved aap_service), 10 s into a
      * steady stream: on the car's dmix the shortest pause that is heard is about the same with the cushion as with the
@@ -633,6 +734,8 @@ int main(int argc, char **argv)
                   && c.cu_lvl < CU_START && c.reserve_ms[0] >= lo[0] && c.reserve_ms[1] >= lo[1], line);
         }
     adaptive(dev, line, sizeof line);
+    decoder_bursts(dev, line, sizeof line);
+    bursts_after_wide();
     /* the media device's counter freezes in mid-Start (the sink stopped: a lost clock, an xrun it does not recover from
      * by itself) for 4 s, and the sink starts again only once its ring is full, as at a Start: the units waiting must
      * not stay in the FIFO for good (Codex on wireless-aa-165-int: "with the counter frozen for four seconds the
@@ -648,6 +751,13 @@ int main(int argc, char **argv)
                  before, resumed, settled);
         check(r.cu_fb == 3 && r.lost_hands >= 12 && r.data_after_ms >= 3000
               && resumed > 0 && resumed <= 1240 && settled > 0 && settled <= before + 45 && r.mode == 0, line);
+    }
+    {
+        op_t ops[] = {{'u', 34}, {'a', 0}, {'u', 100}, {'g', 600}, {'b', 28}, {'u', 180}};
+        model_t m = {0, 100000000, 0, 0, 0, 0, 0, 0};
+        result_t r = run(m, ops, N(ops), 0, -1, -1, -1, 0);
+        snprintf(line, sizeof line, "EMPTY resume after %lld silence: first sample %d", r.sil_n, D.resume_sample);
+        check(r.sil_n == 1 && D.resume_sample == 0, line);
     }
     if (explore)
         for (int k = 0; k < 2; k++)
@@ -710,6 +820,7 @@ int main(int argc, char **argv)
         }
         return 0;
     }
+    separate_arrival_from_decode();
     stop_during_fallback();
     printf(fails ? "CUSH FAIL\n" : "CUSH PASS\n");
     return fails != 0;

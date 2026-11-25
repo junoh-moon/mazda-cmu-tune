@@ -610,9 +610,10 @@ class Storage(unittest.TestCase):
     RECEIPT = {"oem_keep", "oem_keep_dir", "oem_keep_floor", "oem_keep_pruned", "oem_keep_stopped"}
     # note("%s", row) sites: the kinds their rows start with (checked against the sources' literals below)
     DYNAMIC = {("resources.c", ""): (4, ["radio_assoc", "link", "radio", "radio_ap", "radio_phy", "radio_coex",
-                                        "clock"]),
+                                        "radio_sta", "clock"]),
                ("resources.c", "_detail"): (4, ["irq", "memory", "cpu", "task"]),
-               ("video.c", ""): (1, ["video"])}
+               ("video.c", ""): (1, ["video"]),
+               ("stream.c", ""): (1, ["stream-aac", "stream-aac2"])}  # their minute forms (changed fields only)
 
     def test_every_row_kind_the_daemon_writes_is_classified(self):
         """hy4 F2: stream_lowered (the mid-session mode decision) was an ordinary, droppable row. The kinds are
@@ -1177,7 +1178,7 @@ class Storage(unittest.TestCase):
         self.assertEqual(missing, [])
         self.assertEqual(sorted(int(re.search(r" ms=(\d+)", r)[1]) for r in rows)[-10:], list(range(7091, 7101)))
 
-    def tcp_stall_session(self, variant):
+    def tcp_stall_session(self, variant, extra=None):
         """storage_fixture.c tcpstall: 70 s of a wireless session through its scenario (a held stall, a lost
         one, a silence longer than the cap), main.c's loop honouring link_tick's deadlines; returns the
         printed lookups/reads per moment, the end's fields and the session's daemon.log rows."""
@@ -1197,7 +1198,7 @@ class Storage(unittest.TestCase):
         (self.root / "wlan/statistics").mkdir(parents=True)
         (self.root / "aac").mkdir(mode=0o700)
         r = subprocess.run([FIXTURE, "tcpstall", variant], cwd=self.root, capture_output=True, text=True,
-                           env=dict(self.env, FIXTURE_DIAG="1", FIXTURE_DBG=str(dbg)), timeout=120)
+                           env=dict(self.env, FIXTURE_DIAG="1", FIXTURE_DBG=str(dbg), **(extra or {})), timeout=120)
         self.assertEqual(r.returncode, 0, r.stderr)
         marks = {int(m[1]): (int(m[2]), int(m[3])) for m in re.finditer(r"t=(\d+) q=(\d+) fw=(\d+)", r.stdout)}
         who = re.search(r"who=\[(.*)\]", r.stdout)[1]
@@ -1219,35 +1220,56 @@ class Storage(unittest.TestCase):
         # inside the firmware, two in the host queue, no retransmission, no failed frame
         self.assertEqual({k: held[k] for k in ("ms", "end", "tcp", "ps", "fw", "bt")},
                          dict(ms="1800", end="data", tcp="0/0/0", ps="11", fw="3/3/2", bt="0/2"), stalls[0])
+        # beside each read: did wl12xx interrupt since the read before (the driver refreshes the cached map only
+        # then)? None in the held stall: both reads stale. The host's own map (ap_ps_map) was clear. The chip's
+        # statistics: read at the start, not again 1 s later (the driver's 1 s cache would answer): fx=-
+        self.assertEqual((held["psi"], held["aps"], held["fx"]), ("00", "0", "-"), stalls[0])
         self.assertEqual(held["sta"].split("/")[1], "0")
         self.assertEqual((held["dr"], held["una"]), ("800/0", "2/1"))
         # lost: silence 20.4-23.5 s, three timeouts with backoff, frames failed after all their retries, the
         # phone never in power save, nothing held in the firmware
         self.assertEqual({k: lost[k] for k in ("ms", "end", "tcp", "ps", "fw")},
                          dict(ms="3100", end="data", tcp="3/3/3", ps="00000", fw="0/0/5"), stalls[1])
+        # fresh reads; the statistics from the stall's start to its end: no exchange expiry, 7 FCS errors (the
+        # end read's answer: the chip clears it at each read), no stuck event, 17 retries, 5 excessive ones
+        self.assertEqual((lost["psi"], lost["aps"], lost["fx"]), ("11111", "0", "0/7/0/17/5"), stalls[1])
         retried, failed = map(int, lost["sta"].split("/"))
         self.assertGreaterEqual(failed, 4)
         self.assertGreater(retried, int(held["sta"].split("/")[0]))
         # the silence longer than the cap: 15 s of sampling, then nothing until data flows again
         self.assertEqual((capped["end"], capped["ms"], len(capped["ps"])), ("cap", "16000", 20), stalls[2])
         self.assertEqual(capped["bt"], "20/20")
+        self.assertEqual((capped["aps"], capped["fx"]), ("20", "0/7/0/0/0"), stalls[2])
         for row in stalls:
             self.assertNotIn("7a:11", row)
             self.assertNotIn("FIXTURE-NETWORK-NAME", row)
         lookups = lambda a, b: marks[b][0] - marks[a][0]
         reads = lambda a, b: marks[b][1] - marks[a][1]
-        # outside a stall: one lookup a second and driver_state only every 10 s (the steady cost unchanged)
-        self.assertEqual((lookups(500, 9500), reads(500, 9500)), (9, 1))
-        self.assertEqual((lookups(56500, 59500), reads(56500, 59500)), (3, 0))
-        # in a stall: every 100 ms; driver_state twice a second, which also serves the 10 s read
-        self.assertEqual((lookups(10500, 12500), reads(10500, 12500)), (2 + 9, 2))
-        self.assertEqual((lookups(20500, 23999), reads(20500, 23999)), (3 + 9 + 9 + 5, 5))
-        self.assertEqual(reads(40500, 56500), 20)
+        # outside a stall: one lookup a second; driver_state twice a second (the power-save map at 2 Hz, which
+        # also serves the 10 s figures of the link row)
+        self.assertEqual((lookups(500, 9500), reads(500, 9500)), (9, 18))
+        self.assertEqual((lookups(56500, 59500), reads(56500, 59500)), (3, 6))
+        # in a stall: every 100 ms; driver_state still twice a second (the stall's reads are the 2 Hz ones)
+        self.assertEqual((lookups(10500, 12500), reads(10500, 12500)), (2 + 9, 4))
+        self.assertEqual((lookups(20500, 23999), reads(20500, 23999)), (3 + 9 + 9 + 5, 7))
+        self.assertEqual(reads(40500, 56500), 32)
         self.assertLessEqual(lookups(40500, 56500), 15 * 10 + 1)
         # the minute's link row counts every stall (n/sum ms/longest ms) and the TcpExt counters of a lost
         # head: spurious timeouts, DSACKs received, undone losses (present on the car's 3.0.35)
         link = next(r for r in rows if r.startswith("link "))
         self.assertIn(" stall=3/20900/16000 ", link)
+        # the 2 Hz power-save map: samples at 1 / samples / 0->1 edges (the held stall, the long silence) /
+        # samples with a wl12xx interrupt since the one before / samples with the host's map set
+        ones, n, edges, fresh, host = map(int, re.search(r" ps2=(\d+)/(\d+)/(\d+)/(\d+)/(\d+) ", link).groups())
+        self.assertEqual(edges, 2, link)
+        self.assertTrue(110 <= n <= 124 and 40 <= ones <= 48 and n - 6 <= fresh + 4 <= n and 36 <= host <= 42, link)
+        # the chip's statistics per minute: 3 exchange expiries (in the held stall), the FCS errors of every fresh
+        # read summed, the driver's retries; rd=<fw-statistics reads>/<the longest, ms>
+        wlfw = next(r for r in rows if r.startswith("wlfw "))
+        fx = re.fullmatch(r"wlfw fx=(\d+)/(\d+)/(\d+)/(\d+)/(\d+) rd=(\d+)/(\d+)", wlfw)
+        self.assertTrue(fx, wlfw)
+        self.assertEqual((fx[1], fx[3], fx[4], fx[5]), ("3", "0", "20", "6"), link)
+        self.assertEqual(int(fx[2]) % 7, 0)
         self.assertRegex(link, r" srto=\d+ dsack=\d+ lundo=\d+ ")
         # the end as the connection saw it: the phone's FIN (CLOSE_WAIT) 1.5 s after its last data
         self.assertEqual(who, " quiet_ms=1500 tcp=close_wait")
@@ -1260,6 +1282,13 @@ class Storage(unittest.TestCase):
         # once a session the connection's TCP options on the active resources row
         self.assertRegex(next(r for r in rows if r.startswith("resources transport=wireless sample=active")),
                          r" tcpopt=\S+$")
+
+    def test_chip_statistics_missing(self):
+        """A driver without fw-statistics: n/a, the stall rows as before."""
+        marks, who, rows = self.tcp_stall_session("disconnected", {"FIXTURE_NO_FWSTATS": "1"})
+        self.assertEqual(sum(r.startswith("stall ") for r in rows), 3)
+        self.assertIn("wlfw fx=-/-/-/-/- rd=0/0", rows)
+        self.assertTrue(all(" fx=-" in r for r in rows if r.startswith("stall ")))
 
     def test_stall_at_an_orderly_stop(self):
         """A stall still running at the session's end gets its row (end=session); an orderly stop
@@ -1342,7 +1371,7 @@ class Storage(unittest.TestCase):
         "vdrop": 5,  # video_session, video_first: the preload's word (off, miss, error, -), at most 5 (video.c vdrop)
         # stall (resources.c stall_row): a byte of tcp_info 3 digits; driver_state reads of a stall at most 20
         # (one character each); frames and queue sums clamped to 5 digits; Bluetooth reads 2 digits
-        "u3": 3, "psbits": 20, "fw": 5, "n2": 2, "stall_end": 7,
+        "u3": 3, "psbits": 20, "fw": 5, "n2": 2, "stall_end": 7, "fx": 29,
         # tcp_end (resources.c tcp_end_row): 15 seconds, one character each, or a number of at most 3 digits
         # and its comma
         "s15": 15, "s59": 59,
@@ -1371,7 +1400,7 @@ class Storage(unittest.TestCase):
         "dur": "l10", "stop_ms": "l10", "units": "u7",
         "end": "stall_end", "tcp": ("u3", "u3", "l10"), "dr": ("l10", "l10"), "ar": ("l10", "l10"),
         "una": ("l10", "l10"), "ps": "psbits", "fw": ("fw", "fw", "fw"), "bt": ("n2", "n2"), "sta": ("ms", "ms"),
-        "ina": ("l10", "l10"),
+        "ina": ("l10", "l10"), "psi": "psbits", "aps": "n2", "fx": "fx",
         "secs": "n2", "backoff": "s15", "tmo": "s15", "retx": "s15", "data_ds": "s59", "ack_ds": "s59",
         "unacked": "s59",
     }
@@ -1583,7 +1612,7 @@ class Storage(unittest.TestCase):
             f"link kbps=99999/99999/99999 rxq={d7}/{d7} ps=6/6 txq=999/999 bt=6/6 sig=-100/-100/-100/6 n=64"
             f" stall=99/999999/99999 ofo={d7} dack={d7} to={d7} fr={d7} prune={d7} bldrop={d7} srto={d7}"
             f" dsack={d7} lundo={d7} bca=1.99,2.99,4.99,6.99,16.99"
-            f" sta={d7}/{d7}/{d7}/{d7}/{d7} cpu_ms=99999") + 1
+            f" ps2=999/999/999/999/999 sta={d7}/{d7}/{d7}/{d7}/{d7} cpu_ms=99999") + 1
         print("row maxima (bytes on flash):", dict(sorted(widest.items())), file=sys.stderr)
         for kind, n in widest.items():
             self.assertLessEqual(n, 383, f"{kind} can reach {n} bytes")

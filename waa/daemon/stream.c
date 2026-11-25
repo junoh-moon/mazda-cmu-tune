@@ -977,21 +977,57 @@ static void stream_aac_rows(const struct stream_in *in, const char *when, const 
         in->sess > base[K_SESS])
         verdict = "prev";
     long long idle_err = !strcmp(in->path, "own") ? in->errors : 0;
+    /* the minute form prints only the fields that changed since this session's previous stream-aac/aac2 row (the
+     * early row, a minute row or the first minute row, which prints them all): the unchanged ones are on the row
+     * before, so a drive ended by a power cut keeps every value to its last minute; the constants (switch,
+     * own_wait) and own_sched/own_aff stay on the early and end rows. Room for the agap row in the writer's
+     * budget (test_car_session_fits_the_writer_budget). */
+    enum { NA = 13, NB = 13 };
+    char tok[NA + NB][48], key[64];
+    static char base_key[64], base[NA + NB][48];
+    snprintf(key, sizeof key, "%s/%lld", in->gen, in->sess);
+    snprintf(tok[0], 48, "advert=%s", in->advert);
+    snprintf(tok[1], 48, "path=%s", in->path);
+    snprintf(tok[2], 48, "own_units=%lld", in->own_units);
+    snprintf(tok[3], 48, "own_pcm=%lld", in->own_pcm);
+    snprintf(tok[4], 48, "own_skip=%lld", in->own_skip);
+    snprintf(tok[5], 48, "own_first_ms=%lld", in->own_first_ms);
+    snprintf(tok[6], 48, "own_err=%lld", in->own_err);
+    snprintf(tok[7], 48, "rescued=%lld", in->rescued);
+    snprintf(tok[8], 48, "resc_ok=%lld", in->resc_ok);
+    snprintf(tok[9], 48, "resc_wait=%lld", in->resc_wait);
+    snprintf(tok[10], 48, "verdict=%s", verdict);
+    snprintf(tok[11], 48, "verdict_why=%s", in->verdict_why);
+    snprintf(tok[12], 48, "offer_why=%s", in->offer_why);
+    snprintf(tok[13], 48, "verdict_ms=%lld", in->verdict_ms);
+    snprintf(tok[14], 48, "own_drop=%lld", in->own_drop);
+    snprintf(tok[15], 48, "own_cpu_ms=%lld", in->own_cpu_ms);
+    snprintf(tok[16], 48, "first_write_ms=%lld", in->first_write_ms);
+    snprintf(tok[17], 48, "win_units=%lld", in->win_units);
+    snprintf(tok[18], 48, "win_out=%lld", in->win_out);
+    snprintf(tok[19], 48, "xrun=%lld", in->xrun);
+    snprintf(tok[20], 48, "own_q_max=%lld", in->own_q_max);
+    snprintf(tok[21], 48, "own_rebuild=%lld", in->own_rebuild);
+    snprintf(tok[22], 48, "stop_ms_max=%lld", in->stop_ms_max);
+    snprintf(tok[23], 48, "dev_nz=%lld", in->dev_nz);
+    snprintf(tok[24], 48, "own_nz=%lld", in->own_nz);
+    snprintf(tok[25], 48, "idle_err=%lld", idle_err);
+    int same = !strcmp(key, base_key);
+    snprintf(base_key, sizeof base_key, "%s", key);
     if (!strcmp(when, "minute")) {
-        /* C4 (DECISIONS-MEAS H3): the minute form leaves out the constants (switch=0 switch_why=-,
-         * own_wait) and the session's own_sched/own_aff (early and end rows), which pays for the changing
-         * fields on the minute stream-aac3 */
-        note("stream-aac gen=%s sess=%lld advert=%s path=%s own_units=%lld own_pcm=%lld own_skip=%lld "
-             "own_first_ms=%lld own_err=%lld rescued=%lld resc_ok=%lld resc_wait=%lld "
-             "verdict=%s verdict_why=%s offer_why=%s session=%s%s", in->gen, in->sess, in->advert,
-             in->path, in->own_units, in->own_pcm, in->own_skip, in->own_first_ms, in->own_err,
-             in->rescued, in->resc_ok, in->resc_wait, verdict, in->verdict_why, in->offer_why, session, tail);
-        note("stream-aac2 gen=%s sess=%lld verdict_ms=%lld own_drop=%lld own_cpu_ms=%lld first_write_ms=%lld "
-             "win_units=%lld win_out=%lld xrun=%lld own_q_max=%lld own_rebuild=%lld stop_ms_max=%lld dev_nz=%lld "
-             "own_nz=%lld idle_err=%lld session=%s%s",
-             in->gen, in->sess, in->verdict_ms, in->own_drop, in->own_cpu_ms, in->first_write_ms, in->win_units,
-             in->win_out, in->xrun, in->own_q_max, in->own_rebuild, in->stop_ms_max, in->dev_nz, in->own_nz,
-             idle_err, session, tail);
+        for (int r = 0; r < 2; r++) {
+            char row[384];
+            int at = snprintf(row, sizeof row, "%s gen=%s sess=%lld", r ? "stream-aac2" : "stream-aac", in->gen,
+                              in->sess), any = 0;
+            for (int i = r ? NA : 0; i < (r ? NA + NB : NA); i++)
+                if (!same || strcmp(tok[i], base[i])) {
+                    at += snprintf(row + at, sizeof row - (size_t)at, " %s", tok[i]);
+                    any = 1;
+                }
+            if (any)
+                note("%s session=%s%s", row, session, tail);
+        }
+        memcpy(base, tok, sizeof base);
         return;
     }
     note("stream-aac gen=%s sess=%lld advert=%s path=%s own_units=%lld own_pcm=%lld own_skip=%lld "
@@ -1006,6 +1042,9 @@ static void stream_aac_rows(const struct stream_in *in, const char *when, const 
          in->gen, in->sess, in->verdict_ms, in->own_drop, in->own_cpu_ms, in->first_write_ms, in->win_units,
          in->win_out, in->xrun, in->own_q_max, in->own_rebuild, in->stop_ms_max, in->dev_nz, in->own_nz,
          in->own_sched, in->own_aff, idle_err, session, tail);
+    memcpy(base, tok, sizeof base);
+    if (!*when)
+        *base_key = 0; /* a session's end: the next session's first minute row prints every field */
 }
 
 /* The preload's playout cushion (waa/aacfix/README.md "Playout cushion") beside the third row, early and at the end: the latest Start's FIFO levels, units dropped at the cap and repeated, silences that ended with sound
@@ -1022,9 +1061,9 @@ static void stream_cush_row(const struct stream_in *in, const char *when, const 
         if (field(g_state_line, k[i], &v[i])) v[i] = -1;
     if (v[0] == -1 || (strcmp(in->path, "own") && strcmp(in->path, "pcm")))
         return;
-    if (!strcmp(when, "minute")) /* the writer's budget (storage.c BYTES_PER_SEC) has no room for it each minute (the
-                                  * car fixture's ordinary minute is at 2349 of its 70 % cap of 2352 bytes): the finished
-                                  * Starts' stream_stop rows carry the histograms between the early and the end row */
+    if (!strcmp(when, "minute")) /* the writer's budget (storage.c BYTES_PER_SEC) keeps its room for the minute's agap
+                                  * row (test_car_session_fits_the_writer_budget): the finished Starts' stream_stop rows
+                                  * carry the histograms between the early and the end row */
         return;
     note("stream-cush gen=%s sess=%lld max=%lld min=%lld drop=%lld rep=%lld sil=%lld sil_ms=%lld pre=%lld fb=%lld "
          "ag=%lld/%lld/%lld/%lld/%lld/%lld zr=%lld/%lld/%lld/%lld/%lld/%lld sample=%s session=%s",
@@ -1042,12 +1081,13 @@ static void stream_aac3_row(const struct stream_in *in, const char *when, const 
     if (!strcmp(when, "minute")) {
         /* H3/C4: only the session constants (gen, sess, pi) go in the early and end rows; every changing
          * field is here, so a drive ended by a power cut keeps them to its last minute */
-        note("stream-aac3 starts=%lld stops=%lld rx=%lld aac_bytes=%lld pcm_bytes=%lld audio_ms=%lld gap200=%lld "
-             "gap1000=%lld gap_max=%lld gap_at=%lld act_ms=%lld act_max=%lld own_fail=%s own_nz0=%lld "
-             "pcm_vote=%d sample=%s session=%s",
-             in->starts, in->stops, in->rx, in->aac_bytes, in->pcm_bytes, in->audio_ms, in->gap200, in->gap1000,
-             in->gap_max, in->gap_at, in->act_ms, in->act_max, in->own_fail, in->own_nz0, in->pcm_run, when,
-             session);
+        /* the arrival gaps (audio_ms gap200 gap1000 gap_max gap_at) are not repeated here: the minute's agap
+         * row carries the playing time, the counts and every gap of 100 ms or more with its time
+         * (stream_gap_rows); the early and end rows keep them */
+        note("stream-aac3 starts=%lld stops=%lld rx=%lld aac_bytes=%lld pcm_bytes=%lld act_ms=%lld act_max=%lld "
+             "own_fail=%s own_nz0=%lld pcm_vote=%d sample=%s session=%s",
+             in->starts, in->stops, in->rx, in->aac_bytes, in->pcm_bytes, in->act_ms, in->act_max, in->own_fail,
+             in->own_nz0, in->pcm_run, when, session);
         return;
     }
     note("stream-aac3 gen=%s sess=%lld starts=%lld stops=%lld rx=%lld aac_bytes=%lld pcm_bytes=%lld "
@@ -1447,6 +1487,7 @@ void stream_minute_row(const char *session)
     struct stream_in in;
     long long v[NKEYS];
     g_stop_rows = 0; /* H4: a fresh credit of six stop rows each minute */
+    stream_gap_rows();
     if (!gather(&in, v, 1, 1, session))
         return;
     stream_aac_rows(&in, "minute", session);
@@ -1504,6 +1545,7 @@ void stream_session_end(int accepted, int connected, const char *session)
     struct stream_in in;
     struct stream_out out;
     long long v[NKEYS];
+    stream_gap_rows();
     int have = gather(&in, v, accepted, connected, session);
     /* the end path uses exactly the poll's freshness rule: an old verdict cannot undo a fresh INSTALL */
     if (strcmp(in.verdict, "-") && in.verdict_fresh) {
@@ -1630,6 +1672,7 @@ void stream_end_reread(void)
     if (!g_late.armed)
         return;
     g_late.armed = 0;
+    stream_gap_rows(); /* the record the deinit finished (the preload's gap thread wakes at the deinit) */
     counters(v, &s, &p, &g, &at, &u, &w);
     long long now = wpp_now_ms();
     /* the ended session's player only (the preload's sess moves at the next session's open), a gap that
@@ -1976,4 +2019,44 @@ void stream_selftest_start(void)
         _exit(0);
     }
     selftest_child = p;
+}
+
+/* The preload's arrival-gap records (waa/aacfix/README.md "Every arrival gap"; gaps.c writes <WAA_AAC_DIR>/gaps: a
+ * header "gaps=1 pid=<pid> rseq=<newest>" and the newest GAP_KEEP finished records, one a line). Each record not
+ * printed yet (by its rseq within the preload's pid) becomes one agap row and, for a long list, continuation rows
+ * agap r=<rseq>.<i> (at most 240 characters of the list on the first, 330 on each next: every row under the writer's
+ * 383); lost= the records the file no longer held when it was read. Memory only: a restarted daemon prints the
+ * file's records again (the reader drops a record seen twice). */
+static struct { int pid; unsigned long long rseq; } g_gap;
+void stream_gap_rows(void)
+{
+    static char text[16384];
+    char path[512];
+    snprintf(path, sizeof path, "%s/gaps", setting("WAA_AAC_DIR", "/tmp/waa-aac"));
+    if (read_text(path, text, sizeof text) <= 0)
+        return;
+    int pid = 0;
+    char *save, *l = strtok_r(text, "\n", &save);
+    if (!l || sscanf(l, "gaps=1 pid=%d", &pid) != 1)
+        return;
+    if (pid != g_gap.pid)
+        g_gap.pid = pid, g_gap.rseq = 0; /* another aap_service: its records count from 1 */
+    while ((l = strtok_r(NULL, "\n", &save))) {
+        unsigned long long r, ov;
+        long long from, to, ms;
+        unsigned n1, n2, n3, thr, g0, crc;
+        char list[1024];
+        if (sscanf(l, "%llu %lld %lld %lld %u %u %u %u %llu %u %x %1023s", &r, &from, &to, &ms, &n1, &n2, &n3, &thr,
+                   &ov, &g0, &crc, list) != 12 || r <= g_gap.rseq)
+            continue;
+        size_t len = strcmp(list, "-") ? strlen(list) : 0, first = len < 240 ? len : 240;
+        unsigned k = 1 + (unsigned)((len - first + 329) / 330);
+        note("agap r=%llu t=%lld/%lld ms=%lld n=%u/%u/%u l=%u ov=%llu lost=%llu g=%u k=%u c=%08x d=%.*s", r, from, to,
+             ms, n1, n2, n3, thr, ov, r - g_gap.rseq - 1, g0, k, crc, len ? (int)first : 1, len ? list : "-");
+        for (unsigned i = 2; i <= k; i++) {
+            size_t at = first + (size_t)(i - 2) * 330;
+            note("agap r=%llu.%u d=%.*s", r, i, (int)(len - at < 330 ? len - at : 330), list + at);
+        }
+        g_gap.rseq = r;
+    }
 }

@@ -3263,8 +3263,9 @@ class Trial(unittest.TestCase):
         for service, status in ((2, 3), (4, 0), (6, 3)):
             self.bca_cmd(f"signal {service} {status} 7 100 -")
         self.logged("bca service=6 status=3")
-        # What the sampler opens: wlan0's rx_bytes each second, driver_state every
-        # 10 s (it takes the driver mutex the receive thread needs), nothing else (no
+        # What the sampler opens: wlan0's rx_bytes each second, driver_state and the interrupt counts at
+        # each 500 ms tick (one a step of this stepped clock; the power-save map at 2 Hz, its freshness
+        # beside it), last_signal every 10 s, nothing else (no
         # /proc/net/tcp); the session opened /proc/net/tcp once, to find the connection.
         opens = self.root / "opens"
         sources = (str(self.proc.parent), str(self.root / "wlan0"), str(self.root / "debug"))
@@ -3284,7 +3285,8 @@ class Trial(unittest.TestCase):
             self.assertNotIn("link kbps=", self.log(), "per-second values written before the minute")
         per_second = sampled()[before:]
         self.assertEqual(sorted(p.rsplit("/", 1)[1] for p in per_second),
-                         ["driver_state", "last_signal"] + ["rx_bytes"] * 3 + ["stat"] * 3, per_second)  # H9: one /proc/stat read per active second
+                         ["driver_state"] * 3 + ["interrupts"] * 3 + ["last_signal"] + ["rx_bytes"] * 3 + ["stat"] * 3,
+                         per_second)  # H9: one /proc/stat read per active second
         # The receive aggregation agreement can start after the association row
         # (car, 2026-11-23: rxba=0 read 11 s before the first video frame): it is
         # read again once a minute and written when it changed.
@@ -3300,10 +3302,14 @@ class Trial(unittest.TestCase):
             "     CPU0 CPU1\n 45: 110 43 GIC 78 wl12xx\n 33: 2400 0 GIC  VPU_CODEC_IRQ\n")
         self.advance(57)
         # cpu_ms: the daemon's own user+system CPU in the minute (getrusage), so its cost is never unseen.
-        self.logged("link kbps=3000/2000/1000 rxq=768/384 ps=2/2 txq=3/3 bt=1/2 sig=-83/-61/-40/2 n=4 stall=0/0/0 ofo=3 dack=60 "
+        # ps2: the 2 Hz map (one sample a step here): 4 of 5 at 1, one 0->1 edge, no interrupt count seen yet
+        self.logged("link kbps=3000/2000/1000 rxq=768/384 ps=2/2 txq=3/3 bt=1/2 sig=-83/-61/-40/2 n=4 stall=0/0/0 "
+                    "ps2=4/5/1/0/0 ofo=3 dack=60 "
                     "to=0 fr=1 prune=0 "
                     "bca=1.3,2.3,4.0,6.3,16.3 sta=60/3/3/0/2 cpu_ms=")
         self.assertRegex(self.log(), r"\n\d+ link kbps=3000/\S+ .* bca=\S+ sta=\S+ cpu_ms=\d+\n")
+        # this driver has no fw-statistics files: the chip statistics row says so, the session goes on
+        self.logged("wlfw fx=-/-/-/-/- rd=0/0\n")
         self.assertEqual(sum(p.endswith("/net/tcp") for p in sampled()), 1, sampled())
         self.assertIn("irq transport=wireless irq=33 count=600 name=GIC  VPU_CODEC_IRQ\n", self.log())
         self.logged("irq transport=wireless d=33:1800\n")
@@ -3321,6 +3327,9 @@ class Trial(unittest.TestCase):
                     "beacon_int=100 dtim_period=2 num_sta=1\n")
         self.logged("radio_phy bands=1 htcap=0x130 gf=1 sgi20=1 stbc=1 ampdu=8191 mcs=0-7 chans=14/14\n")
         self.logged("radio_coex bt_coex_state=1\n")
+        # Once per association, from hostapd's STA answer: the listen interval, the capability word, the AID and
+        # the flags (U-APSD/QoS needs WMM); never the address, the rates or the counters
+        self.logged("radio_sta li=10 cap=0x431 aid=1 flags=AUTH,ASSOC,AUTHORIZED,SHORT_PREAMBLE,WMM\n")
         # A command that fails says n/a once and is not run again this session.
         (self.root / "station-dump-fails").touch()
         (self.root / "survey-fails").touch()
@@ -3336,7 +3345,7 @@ class Trial(unittest.TestCase):
         self.assertNotIn("survey dump", later)
         self.assertNotIn("ping", later)
         log = self.log()
-        for once in ("radio_ap ", "radio_phy ", "radio_coex "):
+        for once in ("radio_ap ", "radio_phy ", "radio_coex ", "radio_sta "):
             self.assertEqual(log.count(once), 1, once)
         self.assertEqual(log.count("radio_assoc "), 2)  # the association, then the one change
         for secret in ("7a:11", "FIXTURE-NETWORK-NAME", "192.168.53.100"):

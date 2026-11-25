@@ -349,7 +349,35 @@ static void tcp_scenario(int64_t t, int stopped)
             fprintf(f, "tx_allocated_pkts[%d] = %u\n", i, i == 1 ? alloc : 0);
         for (int i = 0; i < 4; i++)
             fprintf(f, "tx_queue_count[%d] = %u\n", i, i == (lost ? 0 : 1) ? hq : 0);
-        fprintf(f, "flags = 0x%x\nap_fw_ps_map = 0x%x\nap_ps_map = 0x0\nssid = FIXTURE-NETWORK-NAME\n", flags, ps);
+        fprintf(f, "flags = 0x%x\nap_fw_ps_map = 0x%x\nap_ps_map = 0x%x\nssid = FIXTURE-NETWORK-NAME\n", flags, ps,
+                quiet ? 8u : 0u);
+        fclose(f);
+    }
+    /* the chip's statistics (stock wl12xx.ko: DEBUGFS_FWSTATS_FILE "%u\n" under fw-statistics/, the driver's own
+       retry_count and excessive_retries "%u\n" beside driver_state): exchange expiries (isr_pci_pm) grow 2 a second
+       in the held stall's seconds (beacons that missed their budget), rx_fcs_err answers 7 at every read (the chip
+       clears it), the driver's retries follow the station's */
+    if (!getenv("FIXTURE_NO_FWSTATS")) {
+        snprintf(path, sizeof path, "%s/ieee80211/phy0/wl12xx/fw-statistics", dbg);
+        mkdir(path, 0700);
+        long long held_ms = t < 10200 ? 0 : t < 12000 ? t - 10200 : 1800;
+        const char *fs[] = {"fw-statistics/isr_pci_pm", "fw-statistics/rx_fcs_err", "fw-statistics/event_tx_stuck",
+                            "retry_count", "excessive_retries"};
+        long long fv[] = {40 + held_ms / 500, 7, 0, retry, failed};
+        for (int i = 0; i < 5; i++) {
+            snprintf(path, sizeof path, "%s/ieee80211/phy0/wl12xx/%s", dbg, fs[i]);
+            if ((f = fopen(path, "w"))) {
+                fprintf(f, "%lld\n", fv[i]);
+                fclose(f);
+            }
+        }
+    }
+    /* wl12xx's interrupt line: 50 a second, none in the held stall (the cached power-save map goes stale there) */
+    long long irqs = 7279 + 50 * (t < 10200 ? t : t < 12000 ? 10200 : t - 1800) / 1000;
+    snprintf(path, sizeof path, "%s/interrupts", getenv("WAA_PROC"));
+    if ((f = fopen(path, "w"))) {
+        fprintf(f, "           CPU0       CPU1       \n 55:     113503          0       GIC  mmc0\n"
+                   "378:   %8lld          0      GPIO  wl12xx\n", irqs);
         fclose(f);
     }
     const char *names[] = {"tx_retry_count", "tx_retry_failed", "inactive_ms"};
@@ -412,9 +440,16 @@ static void car_reconnect(int m, int seconds, long long *rx)
             car_video_state(m, 0);
             car_proc(++m);
             resource_sample("wireless", SAMPLE_MINUTE);
-            car_row("stream-aac", 319);
-            car_row("stream-aac2", 331);
-            car_row("stream-aac3", 308);
+            /* the minute forms print the fields that changed since the previous row (stream.c stream_aac_rows): in
+             * a playing minute own_units own_pcm rescued resc_ok, and own_cpu_ms own_q_max dev_nz own_nz, at their
+             * widest (319/331 bytes with every field before the agap row) */
+            car_row("stream-aac", 145);
+            car_row("stream-aac2", 146);
+            car_row("stream-aac3", 221); /* 87 bytes of arrival-gap fields less: they are on the agap row */
+            /* the minute's arrival-gap record (stream.c stream_gap_rows): a drive minute of the first drive's
+             * ordinary sessions, 12 gaps of 200 ms or more a playing minute and about 30 of 100 ms or more
+             * (6 list characters a gap): one row of about 280 bytes (a session-2 minute: two rows, ~640) */
+            car_row("agap", 280);
             note("radio sta=1 sig=-83 txr=72.2 ina=40 mcs=7 sgi=1 noise=-92 rtt=3.835/29.013/92.478 rx=3/3");
         }
     }
@@ -512,9 +547,16 @@ int main(int argc, char **argv)
             /* C4 (adv17): the minute forms without switch/switch_why/own_wait and own_sched/own_aff
              * (50 and 45 bytes less at the widest) and the third row with its changing fields
              * (stops rx pcm_bytes act_max own_fail pcm_vote: 95 bytes more; constants only at early/end) */
-            car_row("stream-aac", 319);
-            car_row("stream-aac2", 331);
-            car_row("stream-aac3", 308);
+            /* the minute forms print the fields that changed since the previous row (stream.c stream_aac_rows): in
+             * a playing minute own_units own_pcm rescued resc_ok, and own_cpu_ms own_q_max dev_nz own_nz, at their
+             * widest (319/331 bytes with every field before the agap row) */
+            car_row("stream-aac", 145);
+            car_row("stream-aac2", 146);
+            car_row("stream-aac3", 221); /* 87 bytes of arrival-gap fields less: they are on the agap row */
+            /* the minute's arrival-gap record (stream.c stream_gap_rows): a drive minute of the first drive's
+             * ordinary sessions, 12 gaps of 200 ms or more a playing minute and about 30 of 100 ms or more
+             * (6 list characters a gap): one row of about 280 bytes (a session-2 minute: two rows, ~640) */
+            car_row("agap", 280);
             /* The probe's row at the car's length with tonight's noise field. */
             note("radio sta=1 sig=-83 txr=72.2 ina=40 mcs=7 sgi=1 noise=-92 rtt=3.835/29.013/92.478 rx=3/3");
         }

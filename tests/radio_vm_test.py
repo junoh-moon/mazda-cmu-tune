@@ -76,16 +76,17 @@ poweroff -f
 '''
 BOOT = '''import sys, pathlib, subprocess, time
 sys.path.insert(0, '/pack')
+initrd, console = sys.argv[1], sys.argv[2]
 from oem_system_emulation import select_cmu_machine
 p = subprocess.Popen(['qemu-system-arm', '-machine', 'sabrelite', '-smp', '1', '-m', '640', '-display', 'none',
-                      '-monitor', 'none', '-no-reboot', '-nic', 'none', '-serial', 'null', '-serial', 'file:/out/console.log',
-                      '-S', '-gdb', 'unix:/tmp/cmu.gdb,server=on,wait=off', '-kernel', '/zImage', '-initrd', '/out/initrd.gz',
+                      '-monitor', 'none', '-no-reboot', '-nic', 'none', '-serial', 'null', '-serial', 'file:' + console,
+                      '-S', '-gdb', 'unix:/tmp/cmu.gdb,server=on,wait=off', '-kernel', '/zImage', '-initrd', initrd,
                       '-append', 'console=ttymxc1,115200 lpj=8495104 ldb=sin0 usbcore.authorized_default=0 panic=0 rdinit=/init nohlt'])
 try:
     select_cmu_machine('/tmp/cmu.gdb', p, time.monotonic() + 45, {})
     deadline = time.monotonic() + 150
     while time.monotonic() < deadline and p.poll() is None:
-        s = pathlib.Path('/out/console.log').read_text(errors='replace')
+        s = pathlib.Path(console).read_text(errors='replace') if pathlib.Path(console).exists() else ''
         if 'VM_END_RC=' in s or 'Kernel panic' in s:
             time.sleep(2)
             break
@@ -117,35 +118,46 @@ put('data_persist/cmu-tune/radio/wl12xx-diag.ko', copy, 0o644)
 put('data_persist/cmu-tune/radio/state', record(), 0o600)
 put('data_persist/mx5-aa-dr/guard/waa-on', b'', 0o644)
 put('config-mfg/wl1271-nvs.bin', b'nvs', 0o644)
-dirs = {'proc', 'sys', 'dev', 'tmp', 'var', 'usr/bin', 'usr/sbin', 'sbin'}
-for n in files:
-    p = os.path.dirname(n)
-    while p:
-        dirs.add(p)
-        p = os.path.dirname(p)
-with gzip.open(os.path.join(OUT, 'initrd.gz'), 'wb', compresslevel=1) as f:
-    ino = [1]
-    def emit(n, mode, data=b'', major=0, minor=0):
-        h = '070701' + ''.join('%08x' % x for x in [ino[0], mode, 0, 0, 1, 0, len(data), 0, 0, major, minor, len(n) + 1, 0])
-        x = h.encode() + n.encode() + b'\0'
-        f.write(x + bytes(-len(x) % 4) + data + bytes(-len(data) % 4))
-        ino[0] += 1
-    for n in sorted(dirs):
-        emit(n, stat.S_IFDIR | 0o755)
-    for n, (mode, data) in sorted(files.items()):
-        emit(n, mode, data)
-    emit('bin/sh', stat.S_IFLNK | 0o777, b'busybox')
-    emit('dev/console', stat.S_IFCHR | 0o600, major=5, minor=1)
-    emit('dev/null', stat.S_IFCHR | 0o666, major=1, minor=3)
-    emit('TRAILER!!!', 0)
+def write_initrd(name, files):
+    dirs = {'proc', 'sys', 'dev', 'tmp', 'var', 'usr/bin', 'usr/sbin', 'sbin'}
+    for n in files:
+        p = os.path.dirname(n)
+        while p:
+            dirs.add(p)
+            p = os.path.dirname(p)
+    with gzip.open(os.path.join(OUT, name), 'wb', compresslevel=1) as f:
+        ino = [1]
+        def emit(n, mode, data=b'', major=0, minor=0):
+            h = '070701' + ''.join('%08x' % x for x in [ino[0], mode, 0, 0, 1, 0, len(data), 0, 0, major, minor, len(n) + 1, 0])
+            x = h.encode() + n.encode() + b'\0'
+            f.write(x + bytes(-len(x) % 4) + data + bytes(-len(data) % 4))
+            ino[0] += 1
+        for n in sorted(dirs):
+            emit(n, stat.S_IFDIR | 0o755)
+        for n, (mode, data) in sorted(files.items()):
+            emit(n, mode, data)
+        emit('bin/sh', stat.S_IFLNK | 0o777, b'busybox')
+        emit('dev/console', stat.S_IFCHR | 0o600, major=5, minor=1)
+        emit('dev/null', stat.S_IFCHR | 0o666, major=1, minor=3)
+        emit('TRAILER!!!', 0)
+write_initrd('initrd.gz', files)
+# the stock control: the same initrd without the selector (an INSTALL interrupted, or REMOVE's first step)
+write_initrd('initrd-stock.gz', {k: v for k, v in files.items() if k != 'data_persist/cmu-tune/radio/pick'})
 open(os.path.join(OUT, 'boot.py'), 'w').write(BOOT)
 pack = os.path.join(REPO, 'aa-dr/tests/packaging')
-r = subprocess.run(['docker', 'run', '--rm', '--network', 'none', '--memory', '890m', '--cpus', '1',
-                    '--user', f'{os.getuid()}:{os.getgid()}', '-v', f'{OUT}:/out', '-v', f'{pack}:/pack:ro',
-                    '-v', f'{KERNEL}:/zImage:ro', '--env', 'PYTHONDONTWRITEBYTECODE=1', 'cmutune-qemu:7.2.22',
-                    'python3', '/out/boot.py'], capture_output=True, text=True, timeout=400)
-log = open(os.path.join(OUT, 'console.log'), errors='replace').read().replace('\r', '') if os.path.exists(
-    os.path.join(OUT, 'console.log')) else ''
+def boot(initrd, console):
+    return subprocess.run(['docker', 'run', '--rm', '--network', 'none', '--memory', '890m', '--cpus', '1',
+                           '--user', f'{os.getuid()}:{os.getgid()}', '-v', f'{OUT}:/out', '-v', f'{pack}:/pack:ro',
+                           '-v', f'{KERNEL}:/zImage:ro', '--env', 'PYTHONDONTWRITEBYTECODE=1', 'cmutune-qemu:7.2.22',
+                           'python3', '/out/boot.py', '/out/' + initrd, '/out/' + console], capture_output=True, text=True,
+                          timeout=400)
+def console_of(name):
+    p = os.path.join(OUT, name)
+    return open(p, errors='replace').read().replace('\r', '') if os.path.exists(p) else ''
+r = boot('initrd.gz', 'console.log')
+log = console_of('console.log')
+r2 = boot('initrd-stock.gz', 'console-stock.log')
+stock_log = console_of('console-stock.log')
 passed = failed = 0
 def check(name, cond):
     global passed, failed
@@ -170,6 +182,12 @@ check('no card in the VM: no wiphy, no debugfs node (not provable here)', 'DEBUG
 check('a second selector run in the same boot: nothing done (module loaded)', 'driver=existing reason=loaded' in log
       and 'PICK_AGAIN rc=1' in log)
 check('no kernel oops or panic', 'Oops' not in log and 'Kernel panic' not in log and 'Unable to handle' not in log)
+smods = stock_log[stock_log.find('MODULES_BEGIN'):stock_log.find('MODULES_END')]
+sw = re.search(r'^wl12xx (\d+) \d+ \S+ Live', smods, re.M)
+check('stock control (selector absent): the stock module through the literal line (Live, the stock size), no selector line, start_wifi rc 0',
+      bool(sw) and int(sw[1]) == 192048 and 'PICK_LINE \n' in stock_log + '\n' and 'radio_pick driver=' not in stock_log
+      and 'START_WIFI rc=0' in stock_log and 'Oops' not in stock_log and 'Kernel panic' not in stock_log)
+print(f'(stock control: wl12xx core size {sw[1] if sw else "?"}; console: {os.path.join(OUT, "console-stock.log")})')
 print(f'(wl12xx core size {wl[1] if wl else "?"}; console: {os.path.join(OUT, "console.log")}; docker rc {r.returncode})')
 print(f'{passed} passed, {failed} failed')
 sys.exit(1 if failed else 0)

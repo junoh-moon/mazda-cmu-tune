@@ -5,7 +5,6 @@
  * alternating until both sides have 10 playing minutes; OLD's minutes are pooled for good. The first challenger
  * that is not worse stays for good; one that loses or trips the guard is dropped and the next one comes. */
 #include <stddef.h>
-enum { N1, N2, N3, N4, ARM_LIST };       /* ARM_LIST: the list is exhausted (OLD for good) */
 enum { SIDE_OLD, SIDE_CHAL, SIDE_NONE }; /* SIDE_NONE: a loaded image this boot must not count */
 #define PART_U 1u   /* the U-APSD line (ap.sh) */
 #define PART_C1 2u  /* channel 1 (ap.sh) */
@@ -15,8 +14,12 @@ enum { SIDE_OLD, SIDE_CHAL, SIDE_NONE }; /* SIDE_NONE: a loaded image this boot 
 #define PART_AP (PART_U | PART_C1)
 enum { ARM_HIST = 65, /* the OLD minutes' 200 ms gap rate, a minute: 0..63 each, 64 = 64 or more */
        ARM_GEN = 3 }; /* the generation: a record or a drop of an older one is void (INSTALL of a new list) */
-extern const unsigned arm_parts[ARM_LIST];
-extern const char *const arm_name[ARM_LIST + 1]; /* "n1".."n4", "old" */
+/* The list: one row a challenger, in order (arm.c arm_list). Removing a row is a one-line change: the record and
+   the drops name challengers, so a removed one only voids what named it. */
+struct arm_set { const char *name; unsigned parts; };
+extern const struct arm_set arm_list[];
+extern const unsigned arm_count; /* rows in the list; as a position: the list is exhausted (OLD for good) */
+enum { ARM_MAX = 8 };              /* rows at most (the masks of dropped challengers) */
 #define ARM_MIN_PLAY_MS 600000LL   /* a decision needs 10 playing minutes on each side */
 #define ARM_MINUTE_MS 30000LL      /* a record with this much playing time is a playing minute */
 #define ARM_STALL_RETIRE_MS 5000LL
@@ -28,8 +31,8 @@ extern const char *const arm_name[ARM_LIST + 1]; /* "n1".."n4", "old" */
 struct arm_stat { unsigned boots; long long play, g200, g1000, smax; };
 struct arm_trial {
     char boot[40];
-    unsigned c;      /* the challenger's list position (N1..N4; ARM_LIST exhausted) */
-    int dec;         /* -1 trying; else the challenger in force for good, or ARM_LIST: OLD for good */
+    unsigned c;      /* the challenger's list position (arm_count: exhausted) */
+    int dec;         /* -1 trying; else the challenger in force for good, or arm_count: OLD for good */
     unsigned ask;    /* the side this boot asked for (SIDE_OLD, SIDE_CHAL) */
     unsigned side;   /* the side this boot really runs (SIDE_*) */
     unsigned last;   /* the side of the trial's last eligible boot (SIDE_NONE: none yet) */

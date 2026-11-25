@@ -2921,7 +2921,7 @@ class Trial(unittest.TestCase):
         self.assertEqual((self.arms(), self.channels()), (["a"], ["6"]))
         boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
         record = (self.state / "radio-arm").read_text()
-        self.assertTrue(record.startswith(f"gen=3 boot={boot} c=0 dec=-1 ask=c side=o "), record)
+        self.assertTrue(record.startswith(f"gen=3 boot={boot} c=n1 dec=- ask=c side=o "), record)
         log = self.log()
         self.assertLess(log.index("radio_arm arm=old pos=1 side=old reason=trial fw=stock ch=6 want=psi"),
                         log.index("ap_start bds="), log)

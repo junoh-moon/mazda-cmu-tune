@@ -33,8 +33,27 @@
 #include <unistd.h>
 
 static const char ARM_FILE[] = "radio-arm", RETIRED_FILE[] = "radio-arm-retired";
-const unsigned arm_parts[ARM_LIST] = {PART_PSI | PART_C1, PART_PSI, PART_TIM | PART_U, PART_U};
-const char *const arm_name[ARM_LIST + 1] = {"n1", "n2", "n3", "n4", "old"};
+/* The challengers, in order: name, firmware image (CMU TUNE's selector), channel 1, the U-APSD line. */
+const struct arm_set arm_list[] = {
+#ifndef ARM_WITHOUT_PSI /* the psi challengers: whether they ship is the owner's decision (delete this line pair) */
+    {"n1", PART_PSI | PART_C1}, {"n2", PART_PSI},
+#endif
+    {"n3", PART_TIM | PART_U}, {"n4", PART_U}};
+const unsigned arm_count = sizeof arm_list / sizeof *arm_list;
+#define ARM_LIST arm_count
+
+/* a list position's name; past the list: "old" */
+static const char *arm_nm(unsigned i)
+{
+    return i < arm_count ? arm_list[i].name : "old";
+}
+static int arm_find(const char *name)
+{
+    for (unsigned i = 0; i < arm_count; i++)
+        if (!strcmp(name, arm_list[i].name))
+            return (int)i;
+    return -1;
+}
 static const char side_name[] = "ocx"; /* SIDE_OLD, SIDE_CHAL, SIDE_NONE in the record */
 
 static int side_of(char c)
@@ -48,12 +67,19 @@ int arm_parse(const char *text, struct arm_trial *t)
     memset(t, 0, sizeof *t);
     int at = 0, n = 0;
     unsigned gen;
-    char ask, side, last;
-    if (sscanf(text, "gen=%u boot=%39s c=%u dec=%d ask=%c side=%c last=%c pend=%u rd=%u ready=%u ub=%u na=%u "
+    char ask, side, last, cn[16], dn[16];
+    if (sscanf(text, "gen=%u boot=%39s c=%15s dec=%15s ask=%c side=%c last=%c pend=%u rd=%u ready=%u ub=%u na=%u "
                      "gp=%lld gr=%llu s=%n",
-               &gen, t->boot, &t->c, &t->dec, &ask, &side, &last, &t->pend, &t->rd, &t->ready, &t->ub, &t->na, &t->gp,
+               &gen, t->boot, cn, dn, &ask, &side, &last, &t->pend, &t->rd, &t->ready, &t->ub, &t->na, &t->gp,
                &t->gr, &at) != 14 || !at || gen != ARM_GEN)
         return -1;
+    /* the challengers by name: a name the list no longer has makes the record void (a list changed by a release) */
+    int ci = !strcmp(cn, "-") ? (int)arm_count : arm_find(cn), di = !strcmp(dn, "-") ? -1 : !strcmp(dn, "old") ?
+                                                                         (int)arm_count : arm_find(dn);
+    if (ci < 0 || (di < 0 && strcmp(dn, "-")))
+        return -1;
+    t->c = (unsigned)ci;
+    t->dec = di;
     for (unsigned k = 0; k < 2; k++) {
         struct arm_stat *s = &t->s[k];
         if (sscanf(text + at, k ? ",%u/%lld/%lld/%lld/%lld%n" : "%u/%lld/%lld/%lld/%lld%n", &s->boots, &s->play,
@@ -72,8 +98,7 @@ int arm_parse(const char *text, struct arm_trial *t)
         at += n;
     }
     int a = side_of(ask), s = side_of(side), l = side_of(last);
-    if (strcmp(text + at, " end\n") || strlen(t->boot) != 36 || t->c > ARM_LIST || t->dec < -1 ||
-        t->dec > ARM_LIST || a < 0 || a > SIDE_CHAL || s < 0 || l < 0 || t->pend > 1 || t->rd > 1 || t->ready > 1)
+    if (strcmp(text + at, " end\n") || strlen(t->boot) != 36 || a < 0 || a > SIDE_CHAL || s < 0 || l < 0 || t->pend > 1 || t->rd > 1 || t->ready > 1)
         return -1;
     t->ask = (unsigned)a, t->side = (unsigned)s, t->last = (unsigned)l;
     return 0;
@@ -82,9 +107,10 @@ int arm_parse(const char *text, struct arm_trial *t)
 void arm_format(const struct arm_trial *t, char *out, size_t cap)
 {
     size_t n = (size_t)snprintf(out, cap,
-                                "gen=%u boot=%s c=%u dec=%d ask=%c side=%c last=%c pend=%u rd=%u ready=%u ub=%u na=%u "
+                                "gen=%u boot=%s c=%s dec=%s ask=%c side=%c last=%c pend=%u rd=%u ready=%u ub=%u na=%u "
                                 "gp=%lld gr=%llu s=",
-                                ARM_GEN, t->boot, t->c, t->dec, side_name[t->ask], side_name[t->side],
+                                ARM_GEN, t->boot, t->c < ARM_LIST ? arm_nm(t->c) : "-",
+                                t->dec < 0 ? "-" : arm_nm((unsigned)t->dec), side_name[t->ask], side_name[t->side],
                                 side_name[t->last], t->pend, t->rd, t->ready, t->ub, t->na, t->gp, t->gr);
     for (unsigned k = 0; k < 2 && n < cap; k++) {
         const struct arm_stat *s = &t->s[k];
@@ -128,11 +154,11 @@ unsigned arm_plan(struct arm_trial *t, unsigned *dropped)
 {
     for (;;) {
         if (t->dec >= 0)
-            return t->dec < ARM_LIST && !(*dropped & (1u << t->dec)) ? SIDE_CHAL : SIDE_OLD;
+            return (unsigned)t->dec < ARM_LIST && !(*dropped & (1u << t->dec)) ? SIDE_CHAL : SIDE_OLD;
         while (t->c < ARM_LIST && (*dropped & (1u << t->c)))
             next_challenger(t);
         if (t->c >= ARM_LIST) {
-            t->dec = ARM_LIST; /* the list is exhausted: OLD for good */
+            t->dec = (int)ARM_LIST; /* the list is exhausted: OLD for good */
             return SIDE_OLD;
         }
         int cp = t->s[SIDE_CHAL].play >= ARM_MIN_PLAY_MS, op = t->s[SIDE_OLD].play >= ARM_MIN_PLAY_MS;
@@ -185,7 +211,7 @@ int arm_orderly(const char *reason)
 static struct arm_trial g;
 static int g_ok;              /* the boot's record is on flash: a challenger may run */
 static unsigned g_dropped;    /* dropped challengers (mask) */
-static char g_why[ARM_LIST][24];
+static char g_why[ARM_MAX][24];
 static unsigned g_force;      /* the challenger's AP-start parts in the AP start in force */
 static int g_running = -1;    /* the side whose totals this boot's data feed; -1 none */
 static int g_restart, g_wireless, g_streak, g_dirty;
@@ -202,7 +228,17 @@ static const char *fw_name(unsigned parts)
 /* the challenger this boot's CHAL side means */
 static unsigned current(const struct arm_trial *t)
 {
-    return t->dec >= 0 && t->dec < ARM_LIST ? (unsigned)t->dec : t->c;
+    return t->dec >= 0 && (unsigned)t->dec < ARM_LIST ? (unsigned)t->dec : t->c;
+}
+
+/* the challengers with a firmware image */
+static unsigned image_mask(void)
+{
+    unsigned m = 0;
+    for (unsigned i = 0; i < arm_count; i++)
+        if (arm_list[i].parts & PART_FW)
+            m |= 1u << i;
+    return m;
 }
 
 static int save(void)
@@ -228,7 +264,7 @@ static void running(void)
     g_running = -1;
     if (g.side == SIDE_OLD && !g_force)
         g_running = SIDE_OLD;
-    else if (chal_in_force() && g_force == (arm_parts[current(&g)] & PART_AP))
+    else if (chal_in_force() && g_force == (arm_list[current(&g)].parts & PART_AP))
         g_running = SIDE_CHAL;
 }
 
@@ -241,7 +277,7 @@ static unsigned next_fw(void)
     if (g.ready)
         t.last = g.side;
     unsigned side = arm_plan(&t, &d);
-    return side == SIDE_CHAL && current(&t) < ARM_LIST ? arm_parts[current(&t)] & PART_FW : 0;
+    return side == SIDE_CHAL && current(&t) < ARM_LIST ? arm_list[current(&t)].parts & PART_FW : 0;
 }
 
 /* want (CMU TUNE's radio directory): one line, written whole (tmp, fsync, rename, directory fsync) and only when
@@ -299,12 +335,10 @@ static void retired_read(void)
         }
         if (gen < ARM_GEN)
             continue;
-        while (k < ARM_LIST && strcmp(a, arm_name[k]))
-            k++;
-        if (k == ARM_LIST) {
-            bad = 1;
-            break;
-        }
+        int f = arm_find(a);
+        if (f < 0)
+            continue; /* a challenger the list no longer has */
+        k = (unsigned)f;
         g_dropped |= 1u << k;
         snprintf(g_why[k], sizeof g_why[k], "%s", why);
     }
@@ -329,22 +363,22 @@ static void drop(unsigned mask, const char *why, const char *detail, int restart
     for (unsigned k = 0; k < ARM_LIST; k++)
         if (mask & (1u << k))
             snprintf(g_why[k], sizeof g_why[k], "%s", why);
-    if (g.dec >= 0 && g.dec < ARM_LIST && (mask & (1u << g.dec)))
-        g.dec = ARM_LIST, g_dirty = 1; /* the decided challenger dropped: OLD for good */
+    if (g.dec >= 0 && (unsigned)g.dec < ARM_LIST && (mask & (1u << g.dec)))
+        g.dec = (int)ARM_LIST, g_dirty = 1; /* the decided challenger dropped: OLD for good */
     want_write();
     char text[512];
     size_t n = 0;
     text[0] = 0;
     for (unsigned k = 0; k < ARM_LIST; k++)
         if (g_dropped & (1u << k))
-            n += (size_t)snprintf(text + n, sizeof text - n, "gen=%u arm=%s why=%s\n", ARM_GEN, arm_name[k], g_why[k]);
+            n += (size_t)snprintf(text + n, sizeof text - n, "gen=%u arm=%s why=%s\n", ARM_GEN, arm_nm(k), g_why[k]);
     int failed = atomic_file(RETIRED_FILE, text) != 0;
     int ap = restart && was && g_force;
     if (ap)
         g_restart = 1;
     for (unsigned k = 0; k < ARM_LIST; k++)
         if (mask & (1u << k))
-            note("radio_arm_retired arm=%s why=%s pos=%u%s restart=%s want=%s%s", arm_name[k], why, k + 1, detail,
+            note("radio_arm_retired arm=%s why=%s pos=%u%s restart=%s want=%s%s", arm_nm(k), why, k + 1, detail,
                  ap && k == cur ? "yes" : "no", g_want, failed ? " write=failed" : "");
     if (was) /* a loaded image stays loaded: nothing more of this boot counts; without one the restart runs OLD */
         g.side = g_fw ? SIDE_NONE : SIDE_OLD, g_dirty = 1;
@@ -361,10 +395,10 @@ static void trial_rows(void)
         snprintf(med, sizeof med, "%u", m);
     for (unsigned i = 0; i < ARM_LIST; i++)
         if (g_dropped & (1u << i))
-            k += (unsigned)snprintf(ret + k, sizeof ret - k, "%s%s:%s", k ? "," : "", arm_name[i], g_why[i]);
-    const char *dec = g.dec < 0 ? "-" : arm_name[g.dec];
+            k += (unsigned)snprintf(ret + k, sizeof ret - k, "%s%s:%s", k ? "," : "", arm_nm(i), g_why[i]);
+    const char *dec = g.dec < 0 ? "-" : arm_nm((unsigned)g.dec);
     note("radio_trial pos=%u chal=%s side=%s fw=%s want=%s dropped=%s decided=%s", g.c < ARM_LIST ? g.c + 1 : 0,
-         g.c < ARM_LIST ? arm_name[g.c] : "-", g.side == SIDE_OLD ? "old" : g.side == SIDE_CHAL ? "chal" : "none",
+         g.c < ARM_LIST ? arm_nm(g.c) : "-", g.side == SIDE_OLD ? "old" : g.side == SIDE_CHAL ? "chal" : "none",
          fw_name(g_fw), g_want, ret, dec);
     const struct arm_stat *o = &g.s[SIDE_OLD], *c = &g.s[SIDE_CHAL];
     note("radio_trial old=%u/%lld/%lld/%lld/%lld chal=%u/%lld/%lld/%lld/%lld median_old=%s/%u", o->boots, o->play,
@@ -436,13 +470,13 @@ void arm_boot(const char *boot)
     g.ask = arm_plan(&g, &d);
     if (d & ~g_dropped)
         drop(d & ~g_dropped, "lost", "", 0);
-    unsigned want_fw = g.ask == SIDE_CHAL ? arm_parts[current(&g)] & PART_FW : 0;
+    unsigned want_fw = g.ask == SIDE_CHAL ? arm_list[current(&g)].parts & PART_FW : 0;
     int asked_missing = 0;
     if (g_fw == want_fw)
         g.side = g.ask;
     else if (!g_fw)
         g.side = SIDE_OLD, asked_missing = g_asked == want_fw; /* image not loaded: an OLD boot; counted when asked */
-    else if (g.dec < 0 && current(&g) < ARM_LIST && g_fw == (arm_parts[current(&g)] & PART_FW) &&
+    else if (g.dec < 0 && current(&g) < ARM_LIST && g_fw == (arm_list[current(&g)].parts & PART_FW) &&
              !(g_dropped & (1u << current(&g))))
         g.side = SIDE_CHAL; /* the challenger's image loaded although OLD was asked (want of an older state) */
     else
@@ -455,7 +489,7 @@ void arm_boot(const char *boot)
         g.na++;
     g_ok = !save();
     if (g_ok && asked_missing && g.na >= ARM_UNAVAILABLE)
-        drop((1u << N1) | (1u << N2) | (1u << N3), "unavailable", "", 0);
+        drop(image_mask(), "unavailable", "", 0);
     running();
     want_write();
     trial_rows();
@@ -463,8 +497,8 @@ void arm_boot(const char *boot)
 
 const char *arm_start(void)
 {
-    const char *reason = !g_ok ? "no-record" : g.dec == ARM_LIST ? "old-for-good" : g.dec >= 0 ? "decided" : "trial";
-    g_force = g_ok && chal_in_force() ? arm_parts[current(&g)] & PART_AP : 0;
+    const char *reason = !g_ok ? "no-record" : g.dec == (int)ARM_LIST ? "old-for-good" : g.dec >= 0 ? "decided" : "trial";
+    g_force = g_ok && chal_in_force() ? arm_list[current(&g)].parts & PART_AP : 0;
     if (g_force && !g.pend) {
         /* on flash just before the launch: an unfinished boot is one whose challenger parts really started */
         g.pend = 1;
@@ -479,7 +513,7 @@ const char *arm_start(void)
     running();
     /* arm: what really runs (a loaded image with its challenger dropped or its parts off: none) */
     note("radio_arm arm=%s pos=%u side=%s reason=%s fw=%s ch=%u want=%s",
-         g_running == SIDE_CHAL ? arm_name[current(&g)] : g_running == SIDE_OLD ? "old" : "none",
+         g_running == SIDE_CHAL ? arm_nm(current(&g)) : g_running == SIDE_OLD ? "old" : "none",
          current(&g) < ARM_LIST ? current(&g) + 1 : 0,
          g.side == SIDE_OLD ? "old" : g.side == SIDE_CHAL ? "chal" : "none", reason, fw_name(g_fw), arm_channel(),
          g_want);
@@ -519,7 +553,7 @@ void arm_ready(void)
     if (!g_ok || g.rd)
         return;
     /* eligible: ready with what this side asked for, its parts all in force */
-    unsigned expect = g.side == SIDE_CHAL ? arm_parts[current(&g)] & PART_AP : 0;
+    unsigned expect = g.side == SIDE_CHAL ? arm_list[current(&g)].parts & PART_AP : 0;
     int eligible = g.side != SIDE_NONE && g_force == expect && (g.side == SIDE_CHAL ? chal_in_force() : 1);
     if (g_running >= 0)
         g.s[g_running].boots++;

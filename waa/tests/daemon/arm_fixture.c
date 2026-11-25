@@ -525,18 +525,74 @@ static void decision(void)
     t.s[SIDE_OLD] = st(12 * M, 0, 0, 0);
     CHECK(arm_plan(&t, &d) == SIDE_CHAL, "OLD has 10: not the challenger");
     t.s[SIDE_CHAL] = st(12 * M, 0, 0, 0);
-    CHECK(arm_plan(&t, &d) == SIDE_CHAL && t.dec == N1, "not decided N1");
+    CHECK(arm_plan(&t, &d) == SIDE_CHAL && t.dec == 0, "not decided the first");
     memset(&t, 0, sizeof t);
     t.dec = -1, t.last = SIDE_OLD, t.s[SIDE_OLD] = st(5 * M, 0, 0, 0), t.s[SIDE_CHAL] = st(12 * M, 0, 0, 0);
     CHECK(arm_plan(&t, &d) == SIDE_OLD, "challenger has 10, OLD not: not OLD");
     t.s[SIDE_OLD] = st(12 * M, 10, 0, 0), t.s[SIDE_CHAL] = st(12 * M, 900, 0, 0);
-    CHECK(arm_plan(&t, &d) == SIDE_CHAL && t.c == N2 && (d & (1u << N1)) && t.s[SIDE_CHAL].play == 0 &&
-              t.dec == -1, "a lost N1 does not give way to N2");
-    d = (1u << N1) | (1u << N2) | (1u << N3) | (1u << N4);
-    CHECK(arm_plan(&t, &d) == SIDE_OLD && t.dec == ARM_LIST, "exhausted list not OLD for good");
+    CHECK(arm_plan(&t, &d) == SIDE_CHAL && t.c == 1 && (d & 1u) && t.s[SIDE_CHAL].play == 0 &&
+              t.dec == -1, "a lost first challenger does not give way to the second");
+    d = (1u << arm_count) - 1;
+    CHECK(arm_plan(&t, &d) == SIDE_OLD && t.dec == (int)arm_count, "exhausted list not OLD for good");
     cases++;
     printf("ok the decision: %u cases of the rule, 7 of the plan\n", (unsigned)(sizeof c / sizeof *c));
 }
+
+#ifdef ARM_WITHOUT_PSI
+/* The list without the psi challengers (N3 first): one line of arm.c's table less, nothing else changes */
+static void n3_list(void)
+{
+    CHECK(arm_count == 2 && !strcmp(arm_list[0].name, "n3"), "the list does not start at N3");
+    wipe();
+    RUNS(boot(0, 12, 20, 1), "old");
+    CHECK(!strcmp(want_fw(), "tim"), "want after the OLD boot: %s", want_fw());
+    RUNS(boot(0, 12, 10, 0), "n3");
+    CHECK(row_since("radio_arm arm=n3 pos=1 side=chal reason=trial fw=tim ch=6"), "N3's row:\n%s", rows());
+    RUNS(boot(0, 1, 10, 0), "n3");
+    CHECK(row_since("reason=decided") && row_since("decided=n3"), "rows:\n%s", rows());
+    /* exhausted: OLD, N3, N4, then OLD for good */
+    wipe();
+    g_side_rates = 1;
+    RUNS(boot(0, 12, 0, 0), "old");
+    RUNS(boot(0, 12, 0, 0), "n3");
+    RUNS(boot(0, 12, 0, 0), "n4");
+    RUNS(boot(0, 12, 0, 0), "old");
+    g_side_rates = 0;
+    CHECK(row_since("reason=old-for-good") && !strcmp(want_fw(), "stock"), "rows:\n%s", rows());
+    /* tim asked twice and not loaded: N3 unavailable, N4 */
+    wipe();
+    g_selector_works = 0;
+    RUNS(boot(0, 3, 20, 1), "old");
+    RUNS(boot(0, 3, 20, 1), "old");
+    RUNS(boot(0, 3, 20, 1), "old");
+    g_selector_works = 1;
+    CHECK(strstr(slurp("radio-arm-retired"), "arm=n3 why=unavailable") && !dropped("n4"), "%s", slurp("radio-arm-retired"));
+    RUNS(boot(0, 3, 20, 1), "n4");
+    /* what the full list left behind: a drop of N1 is void; a record naming N1 starts the list again */
+    wipe();
+    put("radio-arm-retired", "gen=3 arm=n1 why=stall\n");
+    RUNS(boot(0, 3, 20, 1), "old");
+    RUNS(boot(0, 3, 20, 1), "n3");
+    char text[1024];
+    snprintf(text, sizeof text, "%s", slurp("radio-arm"));
+    char *c = strstr(text, " c=n3 ");
+    CHECK(c, "record: %s", text);
+    memcpy(c, " c=n1 ", 6);
+    put("radio-arm", text);
+    size_t before = strlen(slurp("daemon.log"));
+    boot(0, 3, 20, 1);
+    CHECK(strstr(slurp("daemon.log") + before, "radio_arm_invalid"), "a record naming N1 was taken");
+    /* the guard on N3: its U-APSD line restarts the AP on OLD; tim stays loaded, want turns stock */
+    into_boot("arm=n3 ");
+    mark();
+    arm_session_end("disconnected", 0, 1);
+    CHECK(row_since("radio_arm_retired arm=n3 why=end pos=1 end=disconnected restart=yes want=stock"), "rows:\n%s", rows());
+    CHECK(arm_restart_due() && !strcmp(want_fw(), "stock"), "no restart or want %s", want_fw());
+    cases++;
+    printf("ok the list without psi (N3 first): first trips, exhaustion, tim unavailable, the full list's leftovers void, "
+           "N3's guard\n");
+}
+#endif
 
 int main(void)
 {
@@ -545,6 +601,14 @@ int main(void)
     snprintf(want_path, sizeof want_path, "%s/want", getenv("WAA_RADIO_DIR"));
     snprintf(pick_path, sizeof pick_path, "%s", getenv("WAA_RADIO_PICK"));
     if (storage_open(&r)) { printf("FAIL storage_open\n"); return 1; }
+#ifdef ARM_WITHOUT_PSI
+    n3_list();
+    power_cuts();
+    decision();
+    if (fails) return 1;
+    printf("ARM PASS (%d cases, the list without psi)\n", cases);
+    return 0;
+#endif
     first_trips();
     alternation();
     exhausted();

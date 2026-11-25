@@ -339,7 +339,9 @@ jciVBS의 모듈들이 같은 값을 D-Bus 신호로도 내보냅니다. 각 모
 - `fuel stall …`: 같은 형식. 움직이는 중 연료 카운트가 1.5초 넘게 멈췄지만 CUT 조건(회전수·차속)이 안 된 구간. 재분사 회전수를 기록에서 찾기 위한 줄입니다.
 - 둘을 합쳐 2분에 30줄까지, 넘으면 `dropped`로만 셉니다.
 - `fuel total raw=N via smdb|dbus`: TOTAL AVG 원시 값이 바뀔 때(2분에 20줄까지).
-- `hook tap n=N app=A active=0|1`: Applications에서 Meters 항목을 누른 때(`N` = 이번 시동에서 몇 번째, `A` = 그때 화면에 있던 앱, `active` = 항목 코드가 Meters 화면이 떠 있다고 알고 있었는가).
+- `hook tap n=N app=A active=0|1 top=T`: Applications에서 Meters 항목을 누른 때(`N` = 이번 시동에서 몇 번째, `A` = 그때 화면에 있던 앱, `active` = MMUI의 포커스 목록에 대리 앱(`vdt`)이 우리 것으로 들어 있는가: 화면이 떠 있다는 뜻이 아니며, Android Auto가 끊긴 뒤 Meters로 돌아오는 길이 이 값을 씁니다. `T` = MMUI가 마지막으로 보낸 포커스 목록의 첫 앱(우리 이름으로 바꾸기 전), 없으면 `-`. `top=`은 v1.6.5부터).
+- `hook back ms=M`(v1.6.5부터): Meters 화면이 떠 있을 때 Back 키가 왔습니다. `M` = 그 화면을 연 화면 전환부터 ms. Back은 그대로 순정 처리로 갑니다.
+- `first_frame ms=M ws_ms=W`(v1.6.5부터): 화면이 열린 뒤 첫 데이터 프레임이 그려지기까지 `M` ms, 소켓이 열리기까지 `W` ms(−1 = 아직). 그 전까지 화면은 줄표 대신 `connecting…`을 씁니다. 페이지 연결의 핸드셰이크 한도는 10초(v1.6.4까지 3초: 2026-11-22 70번 시동의 첫 열기가 이 한도에 걸림), 항목 진단(`/hook`) 연결은 3초 그대로입니다.
 - `hook open ms=M app=A seen=…`: MMUI의 화면 전환(`vdt`)이 누른 뒤 `M` ms에 왔습니다. `A`는 그 3초 뒤 화면에 있는 앱입니다(`_cmumeters`가 아니면 전환은 왔는데 화면이 뜨지 못한 것).
 - `hook timeout app=A seen=… held=H seq=R/W`: 10초 안에 화면 전환이 오지 않았습니다.
 - `hook again ms=M app=A seen=… held=H seq=R/W`: 결과가 나오기 전에 `M` ms 만에 다시 눌렀습니다.

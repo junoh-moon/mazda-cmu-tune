@@ -1660,6 +1660,34 @@ def hook_note_test(exe, tmp):
         t0 = time.time(); op, data = n.frame(timeout=5)
         check(op in (8, None) and time.time() - t0 < 4.5, f'hook note: a silent connection is closed within 3 s ({time.time() - t0:.1f} s)')
         n.s.close()
+        # a page's handshake may take up to 10 s (a loaded browser, car log 2026-11-22 boot 70: the 3 s limit closed
+        # a first open); a note stays at 3 s (above)
+        raw = socket.create_connection(('127.0.0.1', port), timeout=3)
+        time.sleep(4.0)
+        raw.sendall(b'GET / HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n'
+                    b'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n')
+        try:
+            head = raw.recv(1024)
+        except OSError:
+            head = b''
+        check(b'101 Switching Protocols' in head and 'handshake timeout' not in text(),
+              f'a page handshake that arrives after 4 s is still answered ({head[:40]!r})')
+        raw.close(); time.sleep(0.3)
+        raw = socket.create_connection(('127.0.0.1', port), timeout=12)
+        t0 = time.time()
+        try:
+            gone = raw.recv(16) == b''
+        except OSError:
+            gone = True
+        check(gone and 9.0 <= time.time() - t0 <= 12.0 and 'client closed (handshake timeout)' in text(),
+              f'a silent page connection is closed after 10 s ({time.time() - t0:.1f} s)')
+        raw.close()
+        # the page's first painted frame: one log line with its times (ms from the screen's start, socket open)
+        ws = Ws(port, key='FFFFFFFFFFFFFFFFFFFFFF==')
+        ws.send_text('{"first_frame":2140,"ws_ms":1870}'); time.sleep(0.3)
+        check(re.search(r'^\d+ first_frame ms=2140 ws_ms=1870$', text(), re.M) is not None and 'page {"first_frame"' not in text(),
+              'first_frame from the page: its own log line, not taken for the page report')
+        ws.s.close()
         # the log budget: at most 10 notes per 2 min reach the (flash) log
         before = len(re.findall(r'^\d+ hook ', text(), re.M))
         for k in range(40):
@@ -2050,7 +2078,7 @@ def main():
         late = Ws(port, key='FFFFFFFFFFFFFFFFFFFFFF==')
         check(b'101 Switching Protocols' in late.head, 'a dashboard gets a slot despite idle sockets')
         late.s.close()
-        time.sleep(3.3)
+        time.sleep(10.3)   # a page's handshake may take 10 s (3 s until v1.6.4)
         closed = 0
         for sk in idle:
             try:

@@ -2580,7 +2580,8 @@ static int ds_replay(const char *path)
 
 /* ---------- WebSocket server (RFC 6455, text frames, one direction of data) ---------- */
 
-#define HANDSHAKE_MS 3000
+#define HANDSHAKE_MS 10000        /* a page (3000 until v1.6.4: a loaded browser missed it on a first open, boot 70) */
+#define NOTE_MS 3000              /* a note: closed this long after the accept whatever it did */
 
 #define NOTE_MAX 10            /* "hook" lines of at most 400 bytes per NOTE_WINDOW_MS: at most 120 KB/h,
                                 * so meters.txt keeps its 10 h in the worst case (PHASE2_KO.md) */
@@ -2591,7 +2592,7 @@ typedef struct {
     int open;                  /* handshake done */
     int note;                  /* GET /hook: the Applications entry's diagnostics (cmumetersHook.js), not a
                                 * page: no history, no frames, no bus; one text frame = one "hook" log
-                                * line, then closed; closed anyway HANDSHAKE_MS after the accept */
+                                * line, then closed; closed anyway NOTE_MS after the accept */
     uint64_t since;            /* accept time; a handshake must finish within HANDSHAKE_MS */
     unsigned char rx[RX_MAX];
     size_t rxn;
@@ -2666,6 +2667,15 @@ static void handle_text(const char *s, size_t n)
         if (json_int(s, n, "\"win\":", &v) && win_ok(v)) g_win = (int)v;
         save_state_when_allowed();
         logf_("shift %d on %d beep %d scale %d win %d", g_shift_rpm, g_shift_on, g_beep_on, g_scale, g_win);
+        return;
+    }
+    /* the page's first painted frame: {"first_frame":ms,"ws_ms":ms} (from the screen's start), logged at once */
+    if (n >= 15 && !memcmp(s, "{\"first_frame\":", 15)) {
+        long w = -1;
+        if (json_int(s, n, "\"first_frame\":", &v)) {
+            if (!json_int(s, n, "\"ws_ms\":", &w)) w = -1;
+            logf_("first_frame ms=%ld ws_ms=%ld", v, w);
+        }
         return;
     }
     /* the page reports its drawing rate every 10 s ({"fps":x,"page":"DRIVE",...}; fields it does not
@@ -2990,9 +3000,10 @@ int main(int argc, char **argv)
         }
         t = now_ms();
         for (i = 0; i < MAX_CLIENTS; i++) {   /* handshake deadlines also bound the wait */
+            uint64_t lim = g_cl[i].note ? NOTE_MS : HANDSHAKE_MS;
             if (g_cl[i].fd < 0 || (g_cl[i].open && !g_cl[i].note)) continue;
-            if (t >= g_cl[i].since + HANDSHAKE_MS) timeout = 0;
-            else if (timeout < 0 || (int)(g_cl[i].since + HANDSHAKE_MS - t) < timeout) timeout = (int)(g_cl[i].since + HANDSHAKE_MS - t);
+            if (t >= g_cl[i].since + lim) timeout = 0;
+            else if (timeout < 0 || (int)(g_cl[i].since + lim - t) < timeout) timeout = (int)(g_cl[i].since + lim - t);
         }
         /* voltage: connect while a page is open (retry every 5 s); ask again every 5 s */
         if (any_open && g_db_fd < 0 && t >= g_db_next_try) db_connect();
@@ -3089,7 +3100,7 @@ int main(int argc, char **argv)
         }
         t = now_ms();
         for (i = 0; i < MAX_CLIENTS; i++)
-            if (g_cl[i].fd >= 0 && (!g_cl[i].open || g_cl[i].note) && t >= g_cl[i].since + HANDSHAKE_MS)
+            if (g_cl[i].fd >= 0 && (!g_cl[i].open || g_cl[i].note) && t >= g_cl[i].since + (g_cl[i].note ? NOTE_MS : HANDSHAKE_MS))
                 cl_close(&g_cl[i], g_cl[i].note ? "note timeout" : "handshake timeout");
         if (sampling && next_tick && t >= next_tick) {
             char frame[512 + DS_MAX * 48];

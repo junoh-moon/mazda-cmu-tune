@@ -1356,8 +1356,9 @@ static void minute_rows(void)
           has_row("stream-aac2 gen=4242 sess=1 verdict_ms=0 own_drop=0 own_cpu_ms=1234 first_write_ms=150 win_units=0 win_out=0 "
                   "xrun=0 own_q_max=2 own_rebuild=0 stop_ms_max=0 dev_nz=0 own_nz=0 "
                    "idle_err=0 session=wireless sample=minute") &&
-          has_row("stream-aac3 starts=0 stops=0 rx=0 aac_bytes=0 pcm_bytes=0 audio_ms=0 gap200=0 gap1000=0 gap_max=0 "
-                  "gap_at=0 act_ms=-1 act_max=-1 own_fail=- own_nz0=0 pcm_vote=0 sample=minute session=wireless"),
+          /* the arrival gaps are on the minute's agap row, not repeated on the minute stream-aac3 */
+          has_row("stream-aac3 starts=0 stops=0 rx=0 aac_bytes=0 pcm_bytes=0 act_ms=-1 act_max=-1 own_fail=- "
+                  "own_nz0=0 pcm_vote=0 sample=minute session=wireless"),
           "no minute stream-aac row with every SPEC2 key");
     stream_session_end(1, 1, "wireless");
     CHECK(!strcmp(mode_text(), "aac\n"), "the minute row changed the mode: %s", mode_text());
@@ -1875,8 +1876,9 @@ static void h6(void)
     put(aac, "aacfix=1 gen=4242 sess=2 advert=aac path=own own_units=142 own_pcm=573440 "
              "first_write_ms=0 own_first_ms=0 verdict=-\n");
     stream_minute_row("wireless");
-    CHECK(has_row("own_cpu_ms=0 first_write_ms=0"), "a measured 0 ms first write became -1");
-    CHECK(has_row("own_first_ms=0 own_err"), "a measured 0 ms first unit became -1");
+    /* (the minute form prints the fields that changed since the session's previous row) */
+    CHECK(has_row(" first_write_ms=0 "), "a measured 0 ms first write became -1");
+    CHECK(has_row(" own_first_ms=0 "), "a measured 0 ms first unit became -1");
     printf("ok H6: stale verdict=prev, own path hides stock counters, 0 ms stays 0\n");
 }
 

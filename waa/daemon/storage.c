@@ -238,7 +238,7 @@ int log_key_row(const char *message)
                                         "shim_end_ack", "shim_end_fallback", "shim_end_reconciled",
                                         "hmi_disconnected", "recovered", "ap_retry", "clock", "limits",
                                         "credentials_generated", "bds_config_missing", "ap_cleanup_wait",
-                                        "no_dial_archives", "stall", "tcp_end", "agap"};
+                                        "no_dial_archives", "stall", "tcp_end", "agap", "wlfw"};
     char kind[40];
     size_t len = strcspn(message, " \n");
     if (len >= sizeof kind)

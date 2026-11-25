@@ -1,4 +1,5 @@
 #define _GNU_SOURCE
+#include <time.h>
 #include "daemon.h"
 #include "service.h"
 #include <ctype.h>
@@ -474,7 +475,29 @@ static struct {
     int64_t state_at;                     /* its time */
     int sig_min, sig_max, sig_sum;        /* last_signal at those reads, dBm; sig_n samples */
     unsigned sig_n;
+    /* the power-save map at 2 Hz (ps_tick): samples, at 1, 0->1 edges, with a wl12xx interrupt since the sample
+       before (the driver refreshes its cached copy only on an interrupt), with the host's ap_ps_map set */
+    int64_t next_ps;
+    int ps_last, minute_due;              /* the previous sample's bit (-1 none); the 10 s figures are due */
+    long long irq_last;                   /* wl12xx's interrupt count at the previous sample (-1 none) */
+    unsigned p2_n, p2_one, p2_edge, p2_fresh, p2_host;
 } wl;
+/* The chip's and the driver's statistics (wl12xx debugfs; README "Reading a parked trial"): fw-statistics/
+   isr_pci_pm (in this firmware the aggregate count of transmit exchanges that EXPIRED, beacons that missed their
+   20 ms budget among them: the stock name is misleading), fw-statistics/rx_fcs_err (the chip clears it at each
+   read: the answer is the delta), fw-statistics/event_tx_stuck, and the driver's retry_count and
+   excessive_retries. A fw-statistics read makes the driver send one command to the chip under its mutex
+   (wl1271_debugfs_update_stats), and it answers from its copy for 1 s after that: read once a minute and at a
+   stall's start and end, never twice within FWS_FRESH_MS (a read sooner would be its copy). */
+enum { FWS_N = 5, FWS_FRESH_MS = 1050, FWS_STALL_READS = 10 };
+static const char *const fws_file[FWS_N] = {"fw-statistics/isr_pci_pm", "fw-statistics/rx_fcs_err",
+                                            "fw-statistics/event_tx_stuck", "retry_count", "excessive_retries"};
+static struct {
+    long long v[FWS_N], base[FWS_N]; /* the latest fresh read (-1 unread); at the last minute row */
+    long long fcs;                   /* rx_fcs_err summed over the minute's fresh reads (-1 none) */
+    int64_t at;                      /* the latest fresh read (0 none) */
+    unsigned reads, max_ms, stall_reads;
+} fws;
 /* The per-second samples of the latest RING seconds, for the context of a video gap (video_gap_context):
    what link_second already has, kept instead of dropped. A gap row is written at the minute sample,
    3 to 63 s after the gap: the ring reaches back 72 s. */
@@ -657,13 +680,13 @@ static void debugfs_start(void)
    count of packets it handed to the firmware and the firmware has not completed; the stock wl12xx.ko's
    format strings name both arrays). 0: no file. */
 struct fw {
-    int ps, bt;
+    int ps, bt, hps; /* hps: the host's ap_ps_map (-1 no such line) */
     unsigned txq, alloc;
 };
 static int fw_read(struct fw *f)
 {
     char path[PATH_MAX], text[4096];
-    f->ps = f->bt = -1;
+    f->ps = f->bt = f->hps = -1;
     f->txq = f->alloc = 0;
     if (!*wl.debugfs)
         return 0;
@@ -676,6 +699,8 @@ static int fw_read(struct fw *f)
             continue;
         if (!strncmp(l, "ap_fw_ps_map ", 13))
             f->ps = strtoull(v + 3, NULL, 0) != 0;
+        else if (!strncmp(l, "ap_ps_map ", 10))
+            f->hps = strtoull(v + 3, NULL, 0) != 0;
         else if (!strncmp(l, "tx_queue_count", 14))
             f->txq += (unsigned)strtoul(v + 3, NULL, 0);
         else if (!strncmp(l, "tx_allocated_pkts", 17))
@@ -703,11 +728,76 @@ static void fw_minute(const struct fw *f, int64_t now)
     if (f->txq > wl.txq_max)
         wl.txq_max = f->txq;
 }
-static void driver_state(int64_t now)
+/* wl12xx's interrupt count, the "wl12xx" line of /proc/interrupts summed over the CPUs (-1 none) */
+static long long wl_irq(void)
 {
-    struct fw f;
-    if (fw_read(&f))
-        fw_minute(&f, now);
+    FILE *fp = proc_file("interrupts");
+    char line[512];
+    long long n = -1;
+    while (fp && fgets(line, sizeof line, fp)) {
+        if (!strstr(line, "wl12xx") || !strchr(line, ':'))
+            continue;
+        char *p = strchr(line, ':') + 1, *end;
+        for (n = 0;; p = end) {
+            long long v = strtoll(p, &end, 10);
+            if (end == p)
+                break;
+            n += v;
+        }
+        break;
+    }
+    if (fp)
+        fclose(fp);
+    return n;
+}
+/* One 2 Hz sample's accounting (ps_tick, or a stall's read); *fresh: '1' wl12xx interrupted since the previous
+   sample, '0' not, '-' unknown */
+static void ps_account(const struct fw *f, char *fresh)
+{
+    long long irq = wl_irq();
+    *fresh = irq < 0 || wl.irq_last < 0 ? '-' : irq != wl.irq_last ? '1' : '0';
+    if (irq >= 0)
+        wl.irq_last = irq;
+    if (f->ps < 0)
+        return;
+    wl.p2_n++;
+    wl.p2_one += (unsigned)f->ps;
+    wl.p2_edge += f->ps && wl.ps_last == 0;
+    wl.p2_fresh += *fresh == '1';
+    wl.p2_host += f->hps > 0;
+    wl.ps_last = f->ps;
+}
+static int64_t real_ms(void)
+{
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (int64_t)t.tv_sec * 1000 + t.tv_nsec / 1000000;
+}
+/* the statistics now, when FWS_FRESH_MS have passed since the last fresh read (stall: within its cap); 1 read */
+static int fws_read(int64_t now, int stall)
+{
+    if (!*wl.debugfs || (fws.at && now - fws.at < FWS_FRESH_MS) || (stall && fws.stall_reads >= FWS_STALL_READS))
+        return 0;
+    char path[PATH_MAX], text[32];
+    int64_t t0 = real_ms();
+    int any = 0;
+    for (unsigned i = 0; i < FWS_N; i++) {
+        fws.v[i] = -1;
+        if (snprintf(path, sizeof path, "%s/ieee80211/%s/wl12xx/%s", wl.debugfs, wl.phy, fws_file[i]) <
+                (int)sizeof path && read_text(path, text, sizeof text) > 0)
+            fws.v[i] = strtoll(text, NULL, 10), any = 1;
+    }
+    if (!any)
+        return 0; /* no such files: n/a, never retried faster than the minute */
+    unsigned ms = (unsigned)(real_ms() - t0);
+    fws.at = now;
+    fws.reads++;
+    fws.stall_reads += stall != 0;
+    if (ms > fws.max_ms)
+        fws.max_ms = ms;
+    if (fws.v[1] >= 0)
+        fws.fcs = (fws.fcs < 0 ? 0 : fws.fcs) + fws.v[1];
+    return 1;
 }
 
 /* The station's last_signal (mac80211 debugfs_sta.c of 3.0, "%d\n" dBm: the last received frame's
@@ -950,6 +1040,10 @@ struct stall {
     int fw[2], hq;           /* frames inside the firmware max/min, host queue max; -1 no read */
     long long sr, sf, ina[2]; /* retries and failures in the stall, inactive_ms at start/end; -1 unread */
     char ps[STALL_FW_READS + 1];
+    char psi[STALL_FW_READS + 1]; /* beside each read: wl12xx interrupted since the sample before (1/0/-) */
+    unsigned aps;                 /* reads with the host's ap_ps_map set */
+    long long fx0[FWS_N];         /* the chip's statistics at the start (-1 unread) */
+    char fx[64];                  /* end minus start, "-" when no fresh read at the end */
 };
 static struct {
     int on, hold, fw_due;
@@ -1011,6 +1105,8 @@ static void stall_begin(int64_t now, const struct tcp_now *t)
         st.total0 = prev->tcp.total_retrans;
     sta_read(st.sta0);
     stall_track(t);
+    fws_read(now, 1); /* at the start (or the latest fresh read within the driver's 1 s copy) */
+    memcpy(st.s.fx0, fws.v, sizeof fws.v);
 }
 
 static void stall_end(int64_t now, const char *why, const struct tcp_now *t)
@@ -1027,6 +1123,15 @@ static void stall_end(int64_t now, const char *why, const struct tcp_now *t)
     s->sf = sta[1] >= 0 && st.sta0[1] >= 0 && sta[1] >= st.sta0[1] ? sta[1] - st.sta0[1] : -1;
     s->ina[0] = st.sta0[2];
     s->ina[1] = sta[2];
+    strcpy(s->fx, "-");
+    if (s->ms >= STALL_QUIET_MS && fws_read(now, 1)) {
+        char *o = s->fx;
+        for (unsigned i = 0; i < FWS_N; i++) {
+            /* rx_fcs_err: what the end read answered (cleared at the read before) */
+            long long d = i == 1 ? fws.v[1] : fws.v[i] >= 0 && s->fx0[i] >= 0 ? fws.v[i] - s->fx0[i] : -1;
+            o += d < 0 ? sprintf(o, "%s-", i ? "/" : "") : sprintf(o, "%s%lld", i ? "/" : "", d);
+        }
+    }
     st.count++;
     st.sum_ms += s->ms;
     if (s->ms > st.max_ms)
@@ -1087,9 +1192,14 @@ static void stall_fw(int64_t now)
     if (ok && st.fw_due)
         fw_minute(&f, now);
     st.fw_due = 0;
+    wl.next_ps = now + 500; /* this read is the 2 Hz sample */
+    s->psi[s->reads] = '-';
+    if (ok)
+        ps_account(&f, &s->psi[s->reads]);
     s->ps[s->reads++] = !ok || f.ps < 0 ? '-' : f.ps ? '1' : '0';
     if (!ok)
         return;
+    s->aps += f.hps > 0;
     int alloc = f.alloc > FW_MAX ? FW_MAX : (int)f.alloc, txq = f.txq > FW_MAX ? FW_MAX : (int)f.txq;
     if (s->fw[0] < 0 || alloc > s->fw[0])
         s->fw[0] = alloc;
@@ -1129,10 +1239,10 @@ static void stall_rows(void)
     for (unsigned i = 0; i < st.nkept; i++) {
         const struct stall *s = &st.kept[i];
         note("stall at=%lld ms=%lld end=%s tcp=%u/%u/%u dr=%u/%u ar=%u/%u una=%u/%u ps=%s fw=%d/%d/%d bt=%u/%u "
-             "sta=%lld/%lld ina=%lld/%lld",
+             "sta=%lld/%lld ina=%lld/%lld psi=%s aps=%u fx=%s",
              s->at, s->ms, s->end, s->bo, s->rtm, s->rtx, s->dr[0], s->dr[1], s->ar[0], s->ar[1], s->una[0],
              s->una[1], *s->ps ? s->ps : "-", s->fw[0], s->fw[1], s->hq, s->bt, s->reads, s->sr, s->sf,
-             s->ina[0], s->ina[1]);
+             s->ina[0], s->ina[1], *s->psi ? s->psi : "-", s->aps, s->fx);
     }
     st.nkept = 0;
 }
@@ -1250,7 +1360,7 @@ static void link_second(int64_t now)
         if (st.on)
             st.fw_due = 1;
         else
-            driver_state(now);
+            wl.minute_due = 1; /* this pass's 2 Hz sample serves it (ps_tick) */
         station_rows(0);
         signal_sample();
     }
@@ -1366,6 +1476,26 @@ static int by_value(const void *a, const void *b)
     return x < y ? -1 : x > y;
 }
 
+/* The minute's chip statistics, one row: wlfw fx=<exchange expiries>/<FCS errors>/<tx stuck events>/<driver
+   retries>/<excessive retries> since the previous minute row (FCS: the fresh reads' answers summed; - unreadable)
+   rd=<fw-statistics reads in the minute>/<the longest, ms>. */
+static void fws_minute(void)
+{
+    fws_read(wpp_now_ms(), 0);
+    char fx[80];
+    int at = 0;
+    for (unsigned i = 0; i < FWS_N; i++) {
+        long long d = i == 1 ? fws.fcs : fws.v[i] >= 0 && fws.base[i] >= 0 && fws.v[i] >= fws.base[i]
+                                             ? fws.v[i] - fws.base[i] : -1;
+        at += d < 0 ? snprintf(fx + at, sizeof fx - (size_t)at, "%s-", i ? "/" : "")
+                    : snprintf(fx + at, sizeof fx - (size_t)at, "%s%lld", i ? "/" : "", d);
+    }
+    note("wlfw fx=%s rd=%u/%u", fx, fws.reads, fws.max_ms);
+    memcpy(fws.base, fws.v, sizeof fws.v);
+    fws.fcs = -1;
+    fws.reads = fws.max_ms = fws.stall_reads = 0;
+}
+
 static void link_minute(void)
 {
     /* H15: the writer's row cap is 383, not 320. snprintf returns the would-be
@@ -1396,6 +1526,9 @@ static void link_minute(void)
         LPRINT(" sig=%d/%d/%d/%u", wl.sig_min, wl.sig_sum / (int)wl.sig_n,
                        wl.sig_max, wl.sig_n);
     LPRINT(" n=%u stall=%u/%lld/%lld", wl.n, st.count, st.sum_ms, st.max_ms);
+    if (wl.p2_n)
+        LPRINT(" ps2=%u/%u/%u/%u/%u", wl.p2_one, wl.p2_n, wl.p2_edge, wl.p2_fresh, wl.p2_host);
+
     long long now[NTCPX];
     tcpx_read(now);
     for (unsigned i = 0; i < NTCPX; i++) {
@@ -1430,6 +1563,7 @@ static void link_minute(void)
     note("%s", row);
 #undef LPRINT
     stall_rows();
+    fws_minute();
     st.count = 0;
     st.sum_ms = st.max_ms = 0;
     if (wl.on && !wl.lport)
@@ -1437,6 +1571,7 @@ static void link_minute(void)
     if (wl.on)
         station_rows(1);
     wl.n = wl.rxq_n = wl.rxq_max = wl.ps_set = wl.ps_n = wl.txq_max = wl.bt_set = wl.bt_n = wl.sig_n = 0;
+    wl.p2_n = wl.p2_one = wl.p2_edge = wl.p2_fresh = wl.p2_host = 0;
     wl.sig_sum = 0;
     wl.rxq_sum = wl.txq_sum = 0;
 }
@@ -1452,6 +1587,12 @@ static void link_start(void)
     ring_n = ring_head = 0;
     g_stat_have = 0;
     wl.ps_now = wl.bt_now = -1;
+    wl.ps_last = -1;
+    wl.irq_last = -1;
+    memset(&fws, 0, sizeof fws);
+    for (unsigned i = 0; i < FWS_N; i++)
+        fws.v[i] = fws.base[i] = -1;
+    fws.fcs = -1;
     wl.on = 1;
     wl.last_ms = wpp_now_ms();
     wl.last_rx = wlan_counter("rx_bytes");
@@ -1471,6 +1612,11 @@ static void link_start(void)
     probe_off = 0;
     debugfs_start();
     station_rows(0);
+    fws_read(wl.last_ms, 0); /* the session's baseline (its rx_fcs_err clears what came before) */
+    memcpy(fws.base, fws.v, sizeof fws.v);
+    fws.fcs = -1;
+    fws.reads = fws.max_ms = 0;
+    wl.next_ps = wl.last_ms;
 }
 
 /* tcpopt: the receiver connection's tcpi_options at a wireless session's start, on its active resources
@@ -1660,6 +1806,28 @@ void radio_probe_stop(void)
     probe_used = 0;
 }
 
+/* The power-save map at 2 Hz while a wireless session runs (README "Reading a parked trial": the driver's copy is
+   refreshed only when the chip interrupts, so each sample carries whether wl12xx interrupted since the one before).
+   driver_state takes the driver's mutex, no chip access. A stall's own reads (stall_fw, 500 ms apart) are these
+   samples while it reads; the 10 s figures of the link row take the sample of their pass. */
+enum { PS_TICK_MS = 500 }; /* 2 Hz; the cost estimate is in README "Reading a parked trial" (1000 for 1 Hz) */
+static void ps_tick(int64_t now)
+{
+    if (now < wl.next_ps)
+        return;
+    wl.next_ps = now + PS_TICK_MS;
+    if (st.on && st.s.reads < STALL_FW_READS)
+        return; /* stall_fw reads at this rate itself */
+    struct fw f;
+    char fresh;
+    if (!fw_read(&f))
+        return;
+    ps_account(&f, &fresh);
+    if (wl.minute_due)
+        fw_minute(&f, now);
+    wl.minute_due = 0;
+}
+
 /* Every loop pass (main.c). until: NULL outside a wireless session. */
 void link_tick(int64_t *until)
 {
@@ -1674,8 +1842,11 @@ void link_tick(int64_t *until)
             st.next = now + STALL_POLL_MS; /* the second's lookup was this poll */
     } else if (st.on && now >= st.next)
         stall_poll(now);
+    ps_tick(now);
     if (wl.next < *until)
         *until = wl.next;
+    if (wl.next_ps < *until)
+        *until = wl.next_ps;
     if (st.on && st.next < *until)
         *until = st.next; /* every STALL_POLL_MS only while a stall runs */
 }

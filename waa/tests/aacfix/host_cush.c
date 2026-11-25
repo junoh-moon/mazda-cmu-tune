@@ -179,7 +179,7 @@ typedef struct {
     long long min_chain_ms10, min_total_ms10; /* the steady part's lowest chain data and chain + FIFO */
     unsigned cu_sil, cu_rep, cu_drop, cu_fb;
     unsigned long long cu_sil_frames;
-    long long cu_pre, cu_max, cu_min, start_ms;
+    long long cu_pre, cu_max, cu_min, cu_lvl, start_ms;
 } result_t;
 
 static result_t run(model_t m, const op_t *ops, int nops, int act_first, int gap_unit0, int gap_unit1,
@@ -277,7 +277,7 @@ static result_t run(model_t m, const op_t *ops, int nops, int act_first, int gap
     r.min_chain_ms10 = D.min_chain * 10 / 48, r.min_total_ms10 = D.min_total * 10 / 48;
     r.cu_sil_frames = st.sil_frames;
     r.cu_sil = st.sil, r.cu_rep = st.rep, r.cu_drop = st.drop, r.cu_fb = st.fb;
-    r.cu_pre = st.pre, r.cu_max = st.max, r.cu_min = st.min;
+    r.cu_pre = st.pre, r.cu_max = st.max, r.cu_min = st.min, r.cu_lvl = st.lvl;
     r.start_ms = D.start_ns < 0 ? -1 : (D.start_ns - t0) / 1000000;
     cu_flush(CU_IDLE);
     return r;
@@ -330,9 +330,10 @@ int main(int argc, char **argv)
         model_t m = {0, L * 1000000, 0, 0, 0, 0};
         result_t r = run(m, W42, N(W42), 0, -1, -1, -1, 0);
         snprintf(line, sizeof line, "W42 on the gate's device, the sink's start %lld ms after its ring is full: silences "
-                 "%lld, cu_drop %u cu_rep %u cu_max %lld", L, r.sil_n, r.cu_drop, r.cu_rep, r.cu_max);
+                 "%lld, cu_drop %u cu_rep %u cu_max %lld; the level at the first hand-off %lld (the count began it: "
+                 "42 units before the activation)", L, r.sil_n, r.cu_drop, r.cu_rep, r.cu_max, r.cu_lvl);
         check(r.sil_n == 0 && r.cu_drop >= 1 && r.cu_drop <= 30 && r.cu_rep >= 1 && r.cu_rep <= 20
-              && r.cu_max <= CU_CAP + 3, line);
+              && r.cu_max <= CU_CAP + 3 && r.cu_lvl >= CU_START && r.cu_lvl <= CU_CAP, line);
     }
     /* a pause of the whole process (qemu-user stops every thread; on the car a starved aap_service), 10 s into a
      * steady stream: on the car's dmix the shortest pause that is heard is about the same with the cushion as with the
@@ -364,9 +365,11 @@ int main(int argc, char **argv)
             model_t mc = {k, L * 1000000, 0, 0, 0, 0}, md = {k, L * 1000000, 1, 0, 0, 0};
             result_t c = run(mc, W40, N(W40), 1, 99, 239, -1, 0), d = run(md, W40, N(W40), 1, 99, 239, -1, 0);
             snprintf(line, sizeof line, "W40 %s, the sink's start %lld ms after its ring is full: reserve at the 300 ms "
-                     "gap cushion %lld direct %lld, at the 700 ms gap cushion %lld direct %lld; cu_pre %lld",
-                     dev[k], L, c.reserve_ms[0], d.reserve_ms[0], c.reserve_ms[1], d.reserve_ms[1], c.cu_pre);
-            check(c.cu_pre >= CU_START_MS && c.cu_pre <= CU_START_MS + 22 && c.cu_fb == 0
+                     "gap cushion %lld direct %lld, at the 700 ms gap cushion %lld direct %lld; cu_pre %lld, the level at "
+                     "the first hand-off %lld (the time began it: under %d units)", dev[k], L, c.reserve_ms[0],
+                     d.reserve_ms[0], c.reserve_ms[1], d.reserve_ms[1], c.cu_pre, c.cu_lvl, CU_START);
+            check(c.cu_pre >= CU_START_MS && c.cu_pre <= CU_START_MS + 22 && c.cu_fb == 0 && c.cu_lvl >= 1
+                  && c.cu_lvl < CU_START
                   && llabs(c.reserve_ms[0] - d.reserve_ms[0]) <= 50 && llabs(c.reserve_ms[1] - d.reserve_ms[1]) <= 30,
                   line);
         }

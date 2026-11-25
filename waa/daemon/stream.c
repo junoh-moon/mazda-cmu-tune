@@ -892,17 +892,21 @@ static void stream_stop_rows(const char *buf, const char *session)
     field(buf, "ls_wait", &wait);
     /* the finished Start's playout cushion (README "Playout cushion"; -1: a preload without it) */
     /* ... and the session's arrival gaps and device zero runs so far (no minute row has room for them) */
-    long long cu[20];
+    long long cu[21];
     static const char *const ck[] = {"ls_cmax", "ls_cmin", "ls_cdrop", "ls_crep", "ls_csil", "ls_csil_ms", "ls_cpre",
                                      "ls_cfb", "ag200", "ag300", "ag500", "ag700", "ag1000", "ag2000",
-                                     "zr200", "zr300", "zr500", "zr700", "zr1000", "zr2000"};
-    for (unsigned i = 0; i < 20; i++)
+                                     "zr200", "zr300", "zr500", "zr700", "zr1000", "zr2000", "ls_clvl"};
+    for (unsigned i = 0; i < 21; i++)
         if (field(buf, ck[i], &cu[i])) cu[i] = -1;
+    /* the row's 383 bytes: the activation to the first hand-off at most 7 digits, the FIFO's level at it 2 (the FIFO
+     * holds 96 units) */
+    cu[6] = cu[6] > 9999999 ? 9999999 : cu[6] < -1 ? -1 : cu[6];
+    cu[20] = cu[20] > 99 ? 99 : cu[20] < -1 ? -1 : cu[20];
     if (!note("stream_stop gen=%s sess=%lld n=%lld dur=%lld act_ms=%lld stop_ms=%lld units=%lld "
-              "own_nz0=%lld own_nz=%lld dev_nz=%lld resc_wait=%lld cu=%lld/%lld/%lld/%lld/%lld/%lld/%lld/%lld "
+              "own_nz0=%lld own_nz=%lld dev_nz=%lld resc_wait=%lld cu=%lld/%lld/%lld/%lld/%lld/%lld/%lld/%lld/%lld "
               "ag=%lld/%lld/%lld/%lld/%lld/%lld zr=%lld/%lld/%lld/%lld/%lld/%lld session=%s",
               gen, sess, n, dur, act, stop, units, nz0, nz, dev, wait, cu[0], cu[1], cu[2], cu[3], cu[4], cu[5], cu[6],
-              cu[7], cu[8], cu[9], cu[10], cu[11], cu[12], cu[13], cu[14], cu[15], cu[16], cu[17], cu[18], cu[19],
+              cu[7], cu[20], cu[8], cu[9], cu[10], cu[11], cu[12], cu[13], cu[14], cu[15], cu[16], cu[17], cu[18], cu[19],
               session))
         return; /* C7: refused by the writer: the next poll tries again, the credit of six is not spent */
     g_last_ls_n = n;
@@ -1009,26 +1013,28 @@ static void stream_aac_rows(const struct stream_in *in, const char *when, const 
 }
 
 /* The preload's playout cushion (waa/aacfix/README.md "Playout cushion") beside the third row, early and at the end: the latest Start's FIFO levels, units dropped at the cap and repeated, silences that ended with sound
- * (count, ms), the activation to the first hand-off (ms), the fallback (0 none, 1 no device clock, 2 no feeder), and the
+ * (count, ms), the activation to the first hand-off (ms), the fallback (0 none, 1 no device clock, 2 no feeder), the
+ * FIFO's level at the first hand-off (lvl: 24 or more the count began the feeding, fewer the 300 ms; -1 not fed), and the
  * session's media arrival gaps and the media device's zero runs in the classes 200/300/500/700/1000/2000+ ms. Only for
  * a state with the cushion's keys and a media path. */
 static void stream_cush_row(const struct stream_in *in, const char *when, const char *session)
 {
     static const char *const k[] = {"cu_max", "cu_min", "cu_drop", "cu_rep", "cu_sil", "cu_sil_ms", "cu_pre", "cu_fb",
                                     "ag200", "ag300", "ag500", "ag700", "ag1000", "ag2000",
-                                    "zr200", "zr300", "zr500", "zr700", "zr1000", "zr2000"};
+                                    "zr200", "zr300", "zr500", "zr700", "zr1000", "zr2000", "cu_lvl"};
     long long v[sizeof k / sizeof *k];
     for (unsigned i = 0; i < sizeof k / sizeof *k; i++)
         if (field(g_state_line, k[i], &v[i])) v[i] = -1;
     if (v[0] == -1 || (strcmp(in->path, "own") && strcmp(in->path, "pcm")))
         return;
+    v[20] = v[20] > 99 ? 99 : v[20] < -1 ? -1 : v[20]; /* the FIFO holds 96 units */
     if (!strcmp(when, "minute")) /* the writer's budget (storage.c BYTES_PER_SEC) has no room for it each minute (the
                                   * car fixture's ordinary minute is at 2349 of its 70 % cap of 2352 bytes): the finished
                                   * Starts' stream_stop rows carry the histograms between the early and the end row */
         return;
     note("stream-cush gen=%s sess=%lld max=%lld min=%lld drop=%lld rep=%lld sil=%lld sil_ms=%lld pre=%lld fb=%lld "
-         "ag=%lld/%lld/%lld/%lld/%lld/%lld zr=%lld/%lld/%lld/%lld/%lld/%lld sample=%s session=%s",
-         in->gen, in->sess, v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[8], v[9], v[10], v[11], v[12], v[13],
+         "lvl=%lld ag=%lld/%lld/%lld/%lld/%lld/%lld zr=%lld/%lld/%lld/%lld/%lld/%lld sample=%s session=%s",
+         in->gen, in->sess, v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[20], v[8], v[9], v[10], v[11], v[12], v[13],
          v[14], v[15], v[16], v[17], v[18], v[19], when, session);
 }
 

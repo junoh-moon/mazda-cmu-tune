@@ -312,7 +312,7 @@ STATE_TAIL = ["pi", "stops", "act_ms", "act_max", "own_rx", "ls_n", "ls_dur", "l
               "ls_nz", "ls_dev", "ls_wait", "cu_max", "cu_min", "cu_drop", "cu_rep", "cu_sil", "cu_sil_ms", "cu_pre",
               "cu_fb", "ls_cmax", "ls_cmin", "ls_cdrop", "ls_crep", "ls_csil", "ls_csil_ms", "ls_cpre", "ls_cfb",
               "ag200", "ag300", "ag500", "ag700", "ag1000", "ag2000", "zr200", "zr300", "zr500", "zr700", "zr1000",
-              "zr2000"]
+              "zr2000", "cu_lvl", "ls_clvl"]
 # what the daemon reads besides waa/daemon/stream.c keys[] (its fields and words), and SPEC2's keys for it
 STATE_DAEMON = ["start_ms", "playing_ms", "gap_max", "gap_at", "unit_ms", "wait_run", "armed", "offer", "first", "asc",
                 "advert", "path", "verdict", "playing", "gen", "sess", "resc_ok", "resc_wait", "own_drop", "own_cpu_ms",
@@ -1482,7 +1482,7 @@ def main():
 
 
 CU_CAP, CU_D0, CU_RESUME_MS = 47, 6, 150  # aacfix.c
-CU_KEYS = ("cu_max", "cu_min", "cu_drop", "cu_rep", "cu_sil_ms", "cu_sil", "cu_pre", "cu_fb")
+CU_KEYS = ("cu_max", "cu_min", "cu_drop", "cu_rep", "cu_sil_ms", "cu_sil", "cu_pre", "cu_fb", "cu_lvl")
 HIST = (200, 300, 500, 700, 1000, 2000)
 
 
@@ -1701,7 +1701,9 @@ def cushion_cases(args, work, report, need, lib, direct, only=None, rep=None, tr
         # own decoder's cold start; the car's own_first_ms is 54..85), so more units wait and the device starts later:
         # measured (40eb303, MacBook, 21 runs with both builds) without the cushion 58..88 ms at the 300 ms gap and
         # 373..443 at the 700 ms one, with it 0 and 0..291, the improvement 92..393 ms (12 of 21 below 150; the server:
-        # 70..240). A real reserve from the start is a change of the start rule, not of this case. (A 700 ms gap after
+        # 70..240). A real reserve from the start would be a change of the start rule, not of this case; it is not made:
+        # the first drive's three Starts were all of W37's kind, units before the activation (README "Start"), and
+        # cu_lvl on the rows shows whether a W40-kind Start ever happens on the car. (A 700 ms gap after
         # a full cushion is no hole either way: W37's stream plays without a silent frame on today's push too, because
         # the stock chain keeps the phone's backlog as well.)
         ops = [("u", nz[:100]), ("gap", 300), ("burst", 14), ("u", nz[100:240]), ("gap", 700), ("burst", 33),
@@ -1777,7 +1779,7 @@ def cushion_cases(args, work, report, need, lib, direct, only=None, rep=None, tr
         junction = [h for h in hs if h[2] < -100000]           # the clip starts again (12 repeats of 8 s)
         drop = sum((k - o) // U for _, o, k in hs if k - o > 0)  # junctions skip backwards
         reps = sum(1 for _, o, k in hs if k - o == -U)
-        ok42 = num(st, "cu_sil") == 0 and num(st, "cu_max") <= CU_CAP + 3 and num(st, "cu_min") >= 0 \
+        ok42 = num(st, "cu_sil") == 0 and num(st, "cu_lvl") >= 24 and num(st, "cu_max") <= CU_CAP + 3 and num(st, "cu_min") >= 0 \
             and 1 <= num(st, "cu_drop") <= 30 and 1 <= num(st, "cu_rep") <= 20 and num(st, "cu_fb") == 0 \
             and abs(drop - num(st, "cu_drop")) <= 2 and abs(reps - num(st, "cu_rep")) <= 1
         if rep is not None:

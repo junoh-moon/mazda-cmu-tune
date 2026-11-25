@@ -3258,9 +3258,9 @@ static void h23(void)
     put(aac, "aacfix=1 pid=42 gen=4242 sess=1 advert=aac path=own own_units=142 own_pcm=573440 "
              "start_ms=1000 starts=1 stops=0 own_rx=142 act_ms=7 act_max=7 pi=1 own_nz0=5 offer=aac armed=1 first=aac "
              "own_fail=- verdict=- cu_max=40 cu_min=2 cu_drop=3 cu_rep=1 cu_sil=1 cu_sil_ms=230 cu_pre=21 cu_fb=0 "
-             "ag200=5 ag300=4 ag500=3 ag700=2 ag1000=1 ag2000=0 zr200=1 zr300=0 zr500=0 zr700=0 zr1000=0 zr2000=7\n");
+             "cu_lvl=31 ag200=5 ag300=4 ag500=3 ag700=2 ag1000=1 ag2000=0 zr200=1 zr300=0 zr500=0 zr700=0 zr1000=0 zr2000=7\n");
     stream_early_sample("wireless");
-    CHECK(has_row("stream-cush gen=4242 sess=1 max=40 min=2 drop=3 rep=1 sil=1 sil_ms=230 pre=21 fb=0 "
+    CHECK(has_row("stream-cush gen=4242 sess=1 max=40 min=2 drop=3 rep=1 sil=1 sil_ms=230 pre=21 fb=0 lvl=31 "
                   "ag=5/4/3/2/1/0 zr=1/0/0/0/0/7 sample=early session=wireless"), "no early cushion row");
     printf("ok H2/H3: the early sample carries all three rows with sample=early\n");
 }
@@ -3338,7 +3338,7 @@ static void h4(void)
              "ls_stop=12 ls_units=141 ls_nz0=5 ls_nz=140 ls_dev=2 ls_wait=3\n");
     stream_verdict_check("wireless");
     CHECK(has_row("stream_stop gen=4242 sess=1 n=2 dur=1800 act_ms=7 stop_ms=12 units=141 "
-                  "own_nz0=5 own_nz=140 dev_nz=2 resc_wait=3 cu=-1/-1/-1/-1/-1/-1/-1/-1 ag=-1/-1/-1/-1/-1/-1 "
+                  "own_nz0=5 own_nz=140 dev_nz=2 resc_wait=3 cu=-1/-1/-1/-1/-1/-1/-1/-1/-1 ag=-1/-1/-1/-1/-1/-1 "
                   "zr=-1/-1/-1/-1/-1/-1 session=wireless"),
           "no stop row after the strike (a preload without the cushion: cu=-1/...)");
     /* the same count at the next poll writes nothing; a jump writes one row with the new n */
@@ -3346,12 +3346,12 @@ static void h4(void)
     CHECK(has_row_count("stream_stop gen=4242 sess=1", 1), "a finished Start was reported twice");
     put(aac, "aacfix=1 pid=42 gen=4242 sess=1 advert=aac path=own verdict=- ls_n=4 ls_dur=1900 ls_act=8 "
              "ls_stop=13 ls_units=142 ls_nz0=6 ls_nz=141 ls_dev=3 ls_wait=4 ls_cmax=47 ls_cmin=0 ls_cdrop=12 "
-             "ls_crep=2 ls_csil=1 ls_csil_ms=310 ls_cpre=-1 ls_cfb=1 ag200=9 ag300=8 ag500=7 ag700=6 ag1000=5 ag2000=4 "
+             "ls_crep=2 ls_csil=1 ls_csil_ms=310 ls_cpre=-1 ls_cfb=1 ls_clvl=-1 ag200=9 ag300=8 ag500=7 ag700=6 ag1000=5 ag2000=4 "
              "zr200=3 zr300=2 zr500=1 zr700=0 zr1000=0 zr2000=1\n");
     stream_verdict_check("wireless");
     CHECK(has_row_count("stream_stop gen=4242 sess=1", 2) && has_row("stream_stop gen=4242 sess=1 n=4"),
           "a jump in finished Starts did not advance the row");
-    CHECK(has_row("resc_wait=4 cu=47/0/12/2/1/310/-1/1 ag=9/8/7/6/5/4 zr=3/2/1/0/0/1 session=wireless"),
+    CHECK(has_row("resc_wait=4 cu=47/0/12/2/1/310/-1/1/-1 ag=9/8/7/6/5/4 zr=3/2/1/0/0/1 session=wireless"),
           "the finished Start's cushion and the session's histograms are not on its stop row");
     /* the phone reconnects in the same boot: the state still shows the earlier session until the next
      * one opens. Its last Start is not reported again, and the next session counts from nothing. */

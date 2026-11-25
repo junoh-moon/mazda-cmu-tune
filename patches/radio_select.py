@@ -10,8 +10,8 @@ cannot order it). Two exact text edits, made on the car by car/textedit.awk from
 1. start_wifi.sh: exactly the stock line that inserts wl12xx.ko becomes two lines. The first runs
    the selector (car/radio-pick, installed as /data_persist/cmu-tune/radio/pick) when it is there,
    bounded by the stock BusyBox timeout; the second is the stock insertion, run whenever wl12xx is
-   not loaded after it. A missing, failing, killed or lying selector therefore always ends in the
-   literal stock insertion; a loaded module is never unloaded. compat, cfg80211 and mac80211 before
+   not loaded after it. If the selector left an image bind behind, the stock path detaches it
+   before the literal stock insertion. A loaded module is never unloaded. compat, cfg80211 and mac80211 before
    it and wl12xx_sdio and "ifconfig wlan0 up" after it are untouched.
 2. check-config.sh: before its calibration test, one line leaves a witness of the boot's FIRST
    check in tmpfs: the directory /tmp/cmutune-radio-cfg, with a file "nvs" in it when the
@@ -28,7 +28,9 @@ PICK = '/data_persist/cmu-tune/radio/pick'
 MODULE = '/lib/modules/3.0.35/kernel/drivers/net/wireless/wl12xx/wl12xx.ko'
 WIFI_OLD = 'insmod ' + MODULE
 WIFI_NEW = (f'[ ! -x {PICK} ] || /usr/bin/timeout -t 20 -s KILL {PICK}   # cmu-tune: radio module choice\n'
-            f'[ -d /sys/module/wl12xx ] || insmod {MODULE}')
+            'if [ ! -d /sys/module/wl12xx ]; then '
+            '[ ! -f /tmp/cmutune-radio-bind ] || { umount -l /lib/firmware/updates 2>/dev/null && rm -f /tmp/cmutune-radio-bind; }; '
+            f'insmod {MODULE}; fi')
 WITNESS = '/tmp/cmutune-radio-cfg'
 CFG_OLD = 'if [ ! -f "$WLAN_CAL" ]; then'
 CFG_NEW = (f'mkdir {WITNESS} 2>/dev/null && {{ [ ! -f "$WLAN_CAL" ] || : > {WITNESS}/nvs; }}   '

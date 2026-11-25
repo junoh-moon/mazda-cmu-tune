@@ -76,7 +76,7 @@ SH
 printf '#!/bin/sh\necho "ifconfig $*" >> "$CMUTUNE_ROOT/trace"\n' > "$M/ifconfig"
 # the kernel's bind mount: "mount -o bind SRC DST" shows SRC's files at DST until umount (or the next boot)
 printf '#!/bin/sh\n[ "$1 $2" = "-o bind" ] || exit 1\necho "mount ${3##*/} ${4##*/}" >> "$CMUTUNE_ROOT/trace"\n[ ! -f "$CMUTUNE_ROOT/fail-mount" ] || exit 1\n/bin/cp -r "$3/." "$4/"\n' > "$M/mount"
-printf '#!/bin/sh\necho "umount ${1##*/}" >> "$CMUTUNE_ROOT/trace"\n/usr/bin/find "$1" -mindepth 1 -maxdepth 1 -exec /bin/rm -rf {} +\n' > "$M/umount"
+printf '#!/bin/sh\n[ "$#" = 2 ] && [ "$1" = -l ] || exit 99\nshift\necho "umount ${1##*/}" >> "$CMUTUNE_ROOT/trace"\n/usr/bin/find "$1" -mindepth 1 -maxdepth 1 -exec /bin/rm -rf {} +\n' > "$M/umount"
 chmod +x "$M/mount" "$M/umount"
 chmod +x "$M/insmod" "$M/ifconfig"
 
@@ -94,6 +94,8 @@ W=$T/start_wifi.sh
 map "$W" /data_persist/cmu-tune/radio/pick "$F/data_persist/cmu-tune/radio/pick" 1
 map "$W" /usr/bin/timeout "$TIMEOUT" 1
 map "$W" /sys/module/wl12xx "$F/sys/module/wl12xx" 1
+map "$W" /tmp/cmutune-radio-bind "$F/tmp/cmutune-radio-bind" 1
+map "$W" /lib/firmware/updates "$F/lib/firmware/updates" 1
 map "$W" 'insmod /lib/modules/' "insmod $F/lib/modules/" 6   # five, and the stock comment's rfkill
 map "$W" /proc/sys/net/ipv6/conf/wlan0/disable_ipv6 "$F/proc/sys/net/ipv6/conf/wlan0/disable_ipv6" 1
 map "$W" /var/run/start_wifi_ready "$F/var/run/start_wifi_ready" 1
@@ -123,7 +125,7 @@ boot() {   # a new boot: new boot id, tmpfs, loaded modules and binds gone
     printf '%08d-0000-4000-8000-%012d\n' "$1" "$1" > "$F/proc/sys/kernel/random/boot_id"
     : > "$F/trace"
 }
-wifi() { PATH=$M:$PATH CMUTUNE_ROOT=$F "$SH_RUN" "$W" > "$T/out" 2>&1; echo $? > "$T/rc"; }
+wifi() { PATH=$M:$PATH CMUTUNE_ROOT=$F CMUTUNE_RADIO_CUT=${CUT:-} "$SH_RUN" "$W" > "$T/out" 2>&1; echo $? > "$T/rc"; }
 pick() { CMUTUNE_ROOT=$F CMUTUNE_PATH=$M CMUTUNE_RADIO_CUT=${CUT:-} "$SH_DIRECT" "$F/data_persist/cmu-tune/radio/pick" > "$T/out" 2>&1; }
 trace() { awk '{n = $NF; sub(/^.*\//, "", n); print ($1 == "insmod" ? n : $0)}' "$F/trace" | tr '\n' ' '; }
 said() { cat "$F/tmp/cmutune-radio" 2>/dev/null; }
@@ -240,6 +242,10 @@ for w in psi tim; do
     boot 2; rm -f "$WANT"; echo "boot=$(cat "$F/data_persist/cmu-tune/radio/../radio/state" | sed -n 2p | cut -d= -f2)" > "$F/data_persist/cmu-tune/radio/confirm"; pick
     check "want $w, confirmed, then a boot without want: the stock image again (the bind did not outlive its boot)" 'grep -q "fw=stock$" "$T/out" && [ -z "$(loaded)" ] && [ "$(rec out)" = 1 ]' 'cat "$T/out" "$ST"'
 done
+fresh; arm; echo 'fw=psi gen=1 seq=1' > "$WANT"; wifi; wifi
+check 'rerunning Wi-Fi start keeps the loaded diagnostic image and its admission witness' '[ "$(loaded)" = image-psi ] && said | grep -q "driver=diag reason=armed out=1 fw=psi$" && [ "$(rec out)" = 1 ]' 'trace; said'
+fresh; arm; echo 'fw=tim gen=1 seq=1' > "$WANT"; CUT=7; wifi; CUT=
+check 'selector cut after binding an image: stock insertion uses stock firmware' '[ -z "$(loaded)" ] && ready && [ "$(trace)" = "compat.ko cfg80211.ko mac80211.ko mount fwroot updates umount updates wl12xx.ko wl12xx_sdio.ko ifconfig wlan0 up " ]' 'trace; said'
 fresh; arm; chmod 000 "$WANT" 2>/dev/null; echo x > "$WANT"; chmod 000 "$WANT"; pick; chmod 644 "$WANT"
 check 'want unreadable: the stock image' 'grep -q "fw=stock fwwhy=want-unreadable$" "$T/out" && [ -z "$(loaded)" ]' 'cat "$T/out"'
 for w in 'fw=fast gen=1 seq=1' 'fw=psi' 'fw=psi gen=x seq=1' 'garbage'; do

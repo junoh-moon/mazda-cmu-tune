@@ -17,8 +17,8 @@
 #   calibration file itself), the admission record readable and not retired, not this boot's second
 #   run, the shared installer mount lock free, the stock module and the copy each with the md5 pinned
 #   in the record.
-# Admission record $D/state (7 lines, the last the md5 of the first six): the boot of the last
-# attempt, the attempts not yet confirmed (out), retired (- or why), the two md5s. Each attempt is
+# Admission record $D/state: the boot of the last attempt, the attempts not yet confirmed (out),
+# retirement, the two module pins, the attempt's firmware and failed images, then the record md5. Each attempt is
 # written there, fsynced and renamed with its directory fsynced BEFORE the copy is inserted. The
 # wireless daemon writes $D/confirm (boot=<boot id>) once, in that boot, the access point is enabled,
 # the module's identity witness matches and the phone has exchanged traffic both ways; the next boot
@@ -33,6 +33,7 @@ STATE=$D/state
 MODULE=$ROOT/lib/modules/3.0.35/kernel/drivers/net/wireless/wl12xx/wl12xx.ko
 CAND=$D/wl12xx-diag.ko
 UPDATES=$ROOT/lib/firmware/updates   # the stock firmware helper's first search folder (before /lib/firmware)
+BOUND=$ROOT/tmp/cmutune-radio-bind   # the outer stock-start fallback can detach our bind even if this process dies
 LOCK=$ROOT/tmp/.mx5dr-mount.lock   # car/lib.sh MOUNT_LOCK
 
 # Test-only power cut: a fixture names the boundary at which the process stops (never on the car).
@@ -116,11 +117,15 @@ fw_bind() {   # w_why says which step failed
     rm -rf "$D/fwroot" && mkdir -p "$D/fwroot/ti-connectivity" &&
         cp "$D/fw-$w_fw.bin" "$D/fwroot/ti-connectivity/wl128x-fw-4-sr.bin" || return 1
     w_why=bind-mount
-    mount -o bind "$D/fwroot" "$UPDATES" || return 1
+    : > "$BOUND" || return 1
+    mount -o bind "$D/fwroot" "$UPDATES" || { rm -f "$BOUND"; return 1; }
     w_why=bind-md5
     [ "$(md5sum "$UPDATES/ti-connectivity/wl128x-fw-4-sr.bin" 2>/dev/null | cut -c1-32)" = "$w_pin" ] && { w_why=-; return 0; }
-    umount "$UPDATES" 2>/dev/null
+    fw_unbind
     return 1
+}
+fw_unbind() {
+    umount -l "$UPDATES" 2>/dev/null && rm -f "$BOUND"
 }
 
 # One line for this boot (stdout and /tmp/cmutune-radio, which the wireless daemon reports)
@@ -132,7 +137,10 @@ said() {
 }
 
 pick() {
-    [ ! -d "$ROOT/sys/module/wl12xx" ] || { said existing loaded; return 1; }
+    if [ -d "$ROOT/sys/module/wl12xx" ]; then
+        [ -s "$ROOT/tmp/cmutune-radio" ] || said existing loaded
+        return 1
+    fi
     [ -f "$ROOT/data_persist/mx5-aa-dr/guard/waa-on" ] || { said stock wireless-off; return 1; }
     if [ -d "$ROOT/tmp/cmutune-radio-cfg" ]; then
         [ -f "$ROOT/tmp/cmutune-radio-cfg/nvs" ] || { said stock calibration; return 1; }
@@ -170,7 +178,7 @@ pick() {
     if [ "$w_fw" != stock ] && ! fw_bind; then w_fw=stock; fi
     cut_here 7
     if ! insmod "$CAND"; then
-        [ "$w_fw" = stock ] || umount "$UPDATES" 2>/dev/null   # never the stock module with a patched image
+        [ "$w_fw" = stock ] || fw_unbind   # never the stock module with a patched image
         said stock insert-failed; return 1
     fi
     said diag armed "$w_fw" "$w_why"

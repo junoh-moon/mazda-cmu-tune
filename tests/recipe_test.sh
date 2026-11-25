@@ -34,6 +34,11 @@ for A in "$@"; do
     te "$A" "$T/rec/systemapp.txt" "$ROOTFS/jci/gui/apps/system/js/systemApp.js" "$T/out" || bad "[$tag] systemapp rc"; same "$T/out" "$PAY/systemApp.js" "[$tag] systemApp.js identical"
     te "$A" "$T/rec/opera.txt" "$ROOTFS/jci/opera/opera_home/opera.ini" "$T/out" || bad "[$tag] opera rc"; same "$T/out" "$PAY/opera.ini" "[$tag] opera.ini identical"
     te "$A" "$T/rec/stage1.txt" "$ROOTFS/jci/scripts/stage_1.sh" "$T/out" || bad "[$tag] stage1 rc"; same "$T/out" "$PAY/stage_1.sh" "[$tag] stage_1.sh identical"
+    te "$A" "$T/rec/rules.txt" "$ROOTFS/etc/syslog-ng/rules/rules.xml" "$T/out" || bad "[$tag] rules rc"; same "$T/out" "$PAY/rules.xml" "[$tag] rules.xml identical"
+    sed 's#^        </rules>#        </rules><!-- -->#' "$ROOTFS/etc/syslog-ng/rules/rules.xml" > "$T/r.xml"
+    te "$A" "$T/rec/rules.txt" "$T/r.xml" "$T/out"; refused $? 'found 0 times' "[$tag] rules.xml of another shape refused"
+    te "$A" "$T/rec/guilog.txt" "$ROOTFS/jci/gui/framework/js/Log.js" "$T/out" || bad "[$tag] guilog rc"; same "$T/out" "$PAY/Log.js" "[$tag] Log.js identical"
+    te "$A" "$T/rec/logdefaults.txt" "$ROOTFS/jci/gui/common/js/logDefaults.js" "$T/out" || bad "[$tag] logdefaults rc"; same "$T/out" "$PAY/logDefaults.js" "[$tag] logDefaults.js identical"
 
     # another baseline: the stock rootfs sm.conf (no touch mod) against sm_optimize.py on it
     python3 -I "$REPO/tools/sm_optimize.py" "$ROOTFS/jci/sm/sm.conf" "$REPO/profiles/phase1.json" "$T/oracle" >/dev/null 2>&1

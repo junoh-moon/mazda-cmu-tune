@@ -33,6 +33,10 @@ cp "$ROOTFS/jci/gui/framework/js/Websockets.js" "$F/jci/gui/framework/js/"
 cp "$ROOTFS/jci/gui/apps/system/js/systemApp.js" "$F/jci/gui/apps/system/js/"
 cp "$ROOTFS/jci/opera/opera_home/opera.ini" "$F/jci/opera/opera_home/"
 cp "$ROOTFS/jci/scripts/stage_1.sh" "$F/jci/scripts/"
+mkdir -p "$F/etc/syslog-ng/rules"   # the stock log pattern database (item logquiet adds rules)
+cp -p "$ROOTFS/etc/syslog-ng/rules/rules.xml" "$F/etc/syslog-ng/rules/"
+mkdir -p "$F/jci/gui/common/js"   # the GUI logger's levels (item logquiet)
+cp -p "$ROOTFS/jci/gui/framework/js/Log.js" "$F/jci/gui/framework/js/"; cp -p "$ROOTFS/jci/gui/common/js/logDefaults.js" "$F/jci/gui/common/js/"
 mkdir -p "$F/jci/carplay"   # the CarPlay service library (item cpidle edits two instructions)
 cp -p "$ROOTFS/jci/carplay/blmjcicarplay.so" "$F/jci/carplay/"
 mkdir -p "$F/jci/mmui/uia"   # the MMUI system library (item noradio edits one instruction)
@@ -64,6 +68,8 @@ kind=\$1; text=''; l1=''; l2=''; l3=''
 for a in "\$@"; do case "\$a" in --text=*) text=\${a#--text=};; --ok-label=*) l1=\${a#--ok-label=};;
     --cancel-label=*) l2=\${a#--cancel-label=};; --button3-label=*) l3=\${a#--button3-label=};; esac; done
 echo "\$kind|\$text" >> "$DLOG"; echo "\$kind|\$text" >> "$F/alldialogs"
+# dialog.infofail: a progress window that cannot show and ends at once with an error
+[ "\$kind" = --info ] && [ -f "$F/dialog.infofail" ] && exit 3
 if [ "\$kind" = --info ]; then [ ! -f "$F/dialog.linger" ] || { sleep 5 & wait \$!; }; exit 0; fi
 # dialog.hook: something changes on the car while this screen is open (runs once)
 if [ -f "$F/dialog.hook" ]; then sh "$F/dialog.hook"; rm -f "$F/dialog.hook"; fi
@@ -82,6 +88,7 @@ sum() { cat "$F/jci/sm/sm.conf" "$F/jci/sm/sm_WCP.conf" | md5sum | cut -d' ' -f1
 mode=\$(cat "$F/reb.mode" 2>/dev/null)
 if [ "\${1:-}" = --check ]; then
   echo C >> "$F/reb.calls"
+  [ ! -f "$F/reb.hook" ] || sh "$F/reb.hook"   # something changes on the car during this check
   # as the real rebaseline.sh: a pending transaction is reported before any stop state
   [ -e "$F/data_persist/mx5-aa-dr/pending" ] && { echo result=unknown:pending; exit 1; }
   # reb.tripct: AA DR stops itself once the sm files differ from its pins (during this INSTALL)
@@ -139,7 +146,9 @@ case "\$args" in
   '3 ') n=\$(ls "$U"/mx5dr-logs-*.sha256 2>/dev/null | wc -l)
        if [ -f "$F/trial.savefail" ]; then : > "$U/mx5dr-logs-x\$n.tar.gz.partial"; echo 'FAIL: export'; exit 0; fi
        : > "$U/mx5dr-logs-x\$n.tar.gz"; echo x > "$U/mx5dr-logs-x\$n.tar.gz.sha256"; echo 'Saved'
-       [ ! -f "$F/trial3.extra" ] || cat "$F/trial3.extra";;   # trial 3's result fields (wireless)
+       # trial 3's result fields: as every real run prints them (aa-dr/packaging/trial,
+       # finish_and_export), or a test's own (wireless, failures)
+       if [ -f "$F/trial3.extra" ]; then cat "$F/trial3.extra"; else printf 'finish_exit=0\nexport_exit=0\nprune_exit=0\n'; fi;;
   '4 ') [ -f "$F/trial.rmfail" ] || rm -f "$MX/installed.txt" "$MX/pending"; [ -f "$F/trial4.hook" ] && sh "$F/trial4.hook"; echo 'Removed';;
   '6 6 ') if [ ! -e "$MX" ] && [ ! -e "$F/data_persist/waa" ]; then echo 'Nothing to delete: the package'; exit 0; fi
           if [ -f "$F/purge.noreport" ]; then rm -rf "$F/data_persist/waa" "$MX"; echo 'Cannot write the final purge-result.txt'; exit 1; fi
@@ -278,6 +287,11 @@ check 'touch log: a dialog without an answer says so' 'grep -q "^screen: CMU TUN
 # upload cmu-20261122-slhx, boots 67 and 68)
 status_runs() { grep -c '^== menu  exit=' "$LOG_U"; }
 checkv 'first screen: one status run of the menu before it' '[ "$(status_runs)" = 1 ]' 'grep "^== menu" "$LOG_U"'
+# a window at once, before the readings of the first screen (10-21 s at boot on the car, touch log
+# of upload cmu-20261124-EQA7); it says nothing changes before a press
+checkv 'first screen: a progress window comes first, before the readings' 'head -n 1 "$DLOG" | grep -q "^--info|Checking the car\.\.\." && awk "{gsub(/\\\\n/, \" \"); printf \"%s \", \$0}" "$DLOG" | grep -q "^--info|Checking the car\.\.\.  Nothing changes until you press a button\. --"' 'head -n 3 "$DLOG"'
+# the stock update scanner starts the script on core 0 only: it and its children may use both cores
+checkv 'touch: runs on both cores (core 0 alone is busy at boot)' 'grep -q "^touch: env .* cpus=0-1$" "$LOG_U"' 'grep "^touch: env" "$LOG_U"'
 reset
 
 # 2. INSTALL: CMU TUNE on, AA DR registered, TouchTune last; its SafeReboot is the only restart
@@ -289,6 +303,10 @@ checkv 'install: one status run before the first screen, one for the INSTALL pre
 # a menu choice (turn on, export, ...) runs that choice only: no status page around it
 checkv 'install: menu choices print no status page (one per status run only)' '[ "$(grep -c "^firmware  :" "$LOG_U")" = "$(status_runs)" ] && grep -q "^== menu 3 " "$LOG_U"' 'grep -e "^== menu" -e "^firmware  :" "$LOG_U"'
 check 'install: no question after INSTALL, progress shown' 'grep -q "Installing 1 of 3" "$DLOG" && grep -q "Installing 3 of 3" "$DLOG" && left'
+# a window at the press itself, before the wireless check and the plan (19 s without one on the car)
+checkv 'install: a progress window at once on the press, before the plan' '[ "$(grep -n -e "^--info|Checking the car before" -e "^--info|Installing 1 of" -e "^--3-button-dialog|" -e "^--confirm|" "$DLOG" | cut -d"|" -f1 | cut -d: -f2 | tr "\n" " ")" = "--confirm --info --info " ]' 'cat "$DLOG"'
+# the plan's reading of AA DR (rebaseline.sh --check) serves the start snapshot: nothing changed
+checkv 'install: AA DR read once at the press (the start snapshot reuses the plan'"'"'s reading)' '[ "$(grep -c "^press: AA DR reading reused (match)$" "$LOG_U")" = 1 ] && [ "$(awk "/^plan: / {p++} p >= 1 && /^== mx5dr rebaseline --check exit/ {n++} /^== install: start/ {exit} END {print n + 0}" "$LOG_U")" = 1 ]' 'grep -e "^plan" -e "^== mx5dr rebaseline" -e "^== install" "$LOG_U"'
 check 'install: CMU TUNE on, AA DR follows the new files' 'ct_on && [ "$(regs)" -ge 1 ] && pin_ok'
 check 'install: the two XM voice plugins are renamed' 'xm_hidden'
 check 'install: the no-radio and CarPlay idle-wait edits are in their libraries' 'nr_on'
@@ -299,8 +317,22 @@ checkv 'install: TouchTune'"'"'s restart is watched' 'grep -q "^touchtune: it re
 check 'install: watcher fires if the unit is still up' 'grep -q "still up 1 s after SafeReboot" "$LOG_U"'
 reset
 
+# 2b. AA DR changes while the press is planned (a file of its guard, during the plan's check): the
+# start snapshot reads it again
+printf '4\n2\n0\n' | sh "$U/cmutune/menu" >/dev/null 2>&1; cp "$CAR_SM/sm.conf" "$CAR_SM/sm_WCP.conf" "$F/jci/sm/"; aa_on; dt_on; repin
+rm -f "$F/reb.calls"
+printf 'n=$(grep -c C "%s/reb.calls"); [ "$n" != 2 ] || { mkdir -p "%s/guard"; echo x >> "%s/guard/changed"; }\n' "$F" "$MX" "$MX" > "$F/reb.hook"
+: > "$F/dialog.linger"; touch_run 1; rm -f "$F/dialog.linger" "$F/reb.hook" "$MX/guard/changed"
+checkv 'install, AA DR changed during the plan: the start snapshot reads it again' '! grep -q "^press: AA DR reading reused" "$LOG_U" && [ "$(awk "/^plan: / {p++} p >= 1 && /^== mx5dr rebaseline --check exit/ {n++} /^== install: start/ {exit} END {print n + 0}" "$LOG_U")" = 2 ]' 'grep -e "^plan" -e "^== mx5dr rebaseline" -e "^== install" "$LOG_U"'
+reset
+
 # 3. screen B: everything current; SAVE LOGS puts both tools' logs in one folder, LATER keeps running
+# (8 MB kept by AA DR: about 72 s at 9 s per MB, said as about 2 min)
+mkdir -p "$MX/logs"; dd if=/dev/zero of="$MX/logs/journal.test" bs=1024 count=8192 2>/dev/null
 touch_run 1 0
+rm -f "$MX/logs/journal.test"
+dflat() { awk '{gsub(/\\n/, " "); printf "%s ", $0}' "$DLOG"; }
+checkv 'save: the window names each step and the time from what AA DR keeps (8 MB: about 2 min)' 'dflat | grep -q "Saving logs. About 2 min. Keep the USB in.  CMU TUNE  saving AA DR     waiting" && dflat | grep -q "Saving logs. About 2 min. Keep the USB in.  CMU TUNE  saved AA DR     saving"' 'dflat'
 check 'screen B: up to date, SAVE LOGS offered' 'grep -q "Everything is up to date" "$DLOG" && grep -qE "DRIVE TOUCH +set +OK" "$DLOG"'
 LD=$(ls -d "$U"/logs-* 2>/dev/null | tail -n 1)
 check 'save: one folder with cmu-tune and aa-dr' '[ -n "$LD" ] && [ -d "$LD/cmu-tune" ] && [ -f "$LD/aa-dr/mx5dr-logs-x0.tar.gz" ] && [ -f "$LD/aa-dr/mx5dr-logs-x0.tar.gz.sha256" ]'
@@ -547,7 +579,29 @@ mkdir -p "$U/cmutune-logs/save-002"; : > "$U/cmutune-logs/save-002/OLD"; : > "$U
 LD=$(ls -d "$U"/logs-* 2>/dev/null | tail -n 1)
 check 'save: the new cmu-tune folder moved, the old save-002 left' '[ -d "$LD/cmu-tune" ] && [ ! -f "$LD/cmu-tune/OLD" ] && [ -f "$U/cmutune-logs/save-002/OLD" ]'
 check 'save: a failed AA DR export is not filed or called saved' '! ls "$LD"/aa-dr/* >/dev/null 2>&1 && grep -qE "AA DR +failed" "$DLOG"'
+# (codex 2026-11-25: the screen said "Saved to" and "AA DR paused" after this)
+checkv 'save, AA DR export failed: "Incomplete", and its pause not claimed' 'dflat | grep -q "Incomplete: logs-" && ! grep -q "Saved to" "$DLOG" && dflat | grep -q "AA DR pause not confirmed. Restart now to be sure." && ! grep -q "AA DR paused until" "$DLOG"' 'dflat'
 rm -rf "$U"/logs-* "$U"/mx5dr-logs-* "$U/cmutune-logs/save-002" "$U/trial.savefail.dummy"; reset
+# 16h2. each outcome of AA DR's export on the screen: an archive whose capture stop failed (finish_exit=1)
+printf 'finish_exit=1\nexport_exit=0\nprune_exit=skipped\n' > "$F/trial3.extra"; touch_run 1 0
+checkv 'save, archive saved but the capture stop failed: saved, the pause not claimed, RESTART offered' 'dflat | grep -q "Saved to logs-.* AA DR     saved AA DR pause not confirmed." && ! grep -q "AA DR paused until" "$DLOG" && grep -q "^--confirm|LATER|RESTART|" "$F/dpress" && grep -q "^save: aa-dr finish=1 export=0 prune=skipped$" "$LOG_U"' 'dflat; grep "^save" "$LOG_U"'
+rm -rf "$U"/logs-* "$U"/mx5dr-logs-*; reset
+# an archive came, but the export did not say it finished
+printf 'finish_exit=0\nexport_exit=1\nprune_exit=skipped\n' > "$F/trial3.extra"; touch_run 1 0
+checkv 'save, archive without a finished export: unchecked, "Incomplete"' 'dflat | grep -q "Incomplete: logs-.* AA DR     unchecked AA DR paused until a restart" && ! grep -q "Saved to" "$DLOG"' 'dflat'
+rm -rf "$U"/logs-* "$U"/mx5dr-logs-* "$F/trial3.extra"; reset
+# 16h3. the progress window is closed by its own PID: another dialog of the same name stays (the
+# window before was closed by name); a window that ends by itself with an error is logged
+: > "$F/dialog.linger"; "$DLG" --info --text=FOREIGN >/dev/null 2>&1 & FPID=$!
+touch_run 1 0
+check 'progress window: closed by its PID, another dialog of the same name left open' 'grep -q "^killed|Saving logs" "$DLOG" && ! grep -q "^killed|FOREIGN" "$DLOG"'
+wait "$FPID" 2>/dev/null; rm -f "$F/dialog.linger"; rm -rf "$U"/logs-* "$U"/mx5dr-logs-*; reset
+# (the stub window's own "sleep 5" outlives a closed window and holds touch.sh's lock until it ends:
+# the next start would be "already running")
+n=0; while ! flock -n "$F/tmp/cmutune-touch.lock" true 2>/dev/null && [ "$n" -lt 100 ]; do sleep 0.1; n=$((n + 1)); done
+: > "$F/dialog.infofail"; touch_run 0 0; rm -f "$F/dialog.infofail"
+checkv 'progress window that ends by itself with an error: logged' 'grep -q "^progress: window ended by itself (exit 3): Checking the car..." "$LOG_U"' 'grep "^progress" "$LOG_U"'
+reset
 # 16i. REINSTALL never installs an older CMU TUNE than the car has
 echo 9.9.9 > "$F/data_persist/cmu-tune/installed-version"
 touch_run 0 2 1 1
@@ -1102,7 +1156,9 @@ wcalls() { cat "$F/waa.calls" 2>/dev/null | tr '\n' '|'; }
 seen() { grep -q -- "$1" "$DLOG"; }
 # the stub dialog log holds each screen as its kind|text; a shell whose echo expands \n (dash) spreads
 # the text over several lines, BusyBox ash keeps the two characters: both read as one spaced line
-screen() { awk -v n="$1" '/^--[a-z0-9-]*\|/ {k++} k == n {gsub(/\\n/, " "); printf "%s ", $0}' "$DLOG"; }
+# (the window shown at once before the first screen and on an INSTALL press is not counted: the
+# screens keep their numbers)
+screen() { awk -v n="$1" '/^--[a-z0-9-]*\|/ {skip = index($0, "--info|Checking the car") == 1; if (!skip) k++} !skip && k == n {gsub(/\\n/, " "); printf "%s ", $0}' "$DLOG"; }
 flat() { awk '{gsub(/\\n/, " "); printf "%s ", $0}' "$DLOG"; }
 lines_with() {   # the line count of this run's dialog whose text contains $1
     awk -v t="$1" 'function done() { if (hit) print n } /^--[a-z0-9-]*\|/ { done(); n = 0; hit = 0 }
@@ -1150,11 +1206,13 @@ cp "$U/cmutune/touch.sh" "$F/touch.new"
 # (a status page: from the dashed line to "choice: "; a menu choice's own lines follow that prompt
 # in the old flow, and stand alone in the new one)
 # (also without the rows that came later: the screen rows, the environment row, step times)
-no_status() { awk '/^== menu  exit=/ || /^screen: / || /^touch: env / {next} $0 == "----------------------------------------" {skip = 1; next}
+no_status() { awk '/^== menu  exit=/ || /^screen: / || /^touch: env / || /^save: aa-dr / {next} $0 == "----------------------------------------" {skip = 1; next}
     skip && /^choice: / {skip = 0; sub(/^choice: /, ""); if ($0 == "") next} /^== / {sub(/ uptime=[0-9]*-[0-9]*$/, "")} !skip'; }
 ab_run() {   # $1 = touch.sh to use, the rest = answers; prints dialogs and log (start line dropped)
     t=$1; shift; cp "$t" "$U/cmutune/touch.sh"; rm -rf "$U"/logs-* "$U"/mx5dr-logs-* "$U"/cmutune-logs; reset
-    touch_run "$@"; cat "$DLOG"; grep -v '^touch: started' "$LOG_U" | no_status
+    # (without the progress windows: the ones at once before the first screen and the renewed SAVE
+    # LOGS windows came later, as wireless had nothing to do with them)
+    touch_run "$@"; awk '/^--[a-z0-9-]*\|/ {skip = index($0, "--info|") == 1} !skip' "$DLOG"; grep -v '^touch: started' "$LOG_U" | no_status
 }
 # (a first run settles one-time state, e.g. the first press confirming an install, before comparing)
 same_flow() { [ -s "$F/touch.ref" ] && ab_run "$F/touch.ref" "$@" > /dev/null &&

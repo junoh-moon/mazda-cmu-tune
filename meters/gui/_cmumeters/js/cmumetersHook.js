@@ -11,7 +11,11 @@
  * Diagnostics (2026-11: one boot in which the entry beeped but the screen never opened, and nothing
  * was recorded): every selection of the entry leaves lines in the daemon log (meters.txt, "hook ..."),
  * each through its own short WebSocket to cmumetersd's /hook path:
- *   tap n=N app=A active=0|1          the entry was selected (A = the app shown then)
+ *   tap n=N app=A active=0|1 top=T    the entry was selected (A = the app shown then; active = the proxy app
+ *                                     is in MMUI's focus stack as ours, which the routing below uses; T = the
+ *                                     first entry of MMUI's last focus stack as MMUI sent it, "-" = none yet)
+ *   back ms=M                         a Back key while our screen is current, M ms after the context change
+ *                                     that opened it (the Back still goes to the stock handling)
  *   open ms=M app=A seen=...          MMUI's proxy context change came after M ms; A = the app shown 3 s later
  *   timeout app=A seen=... held=H seq=R/W   no proxy context change within 10 s
  *   again ms=M app=A seen=... held=H seq=R/W   selected again M ms after a selection with no result yet
@@ -35,7 +39,8 @@
     var SHOWN_MS = 3000;                    // the app shown this long after the context change is reported
     var SEEN_MAX = 8;
 
-    var state = { pending: 0, active: false };
+    var state = { pending: 0, active: false, openedAt: 0 };
+    var lastTop = '-';                      // diagnostics: the top of MMUI's last focus stack (before our rename)
     var taps = 0;
     var watch = null;                       // diagnostics of the newest selection
 
@@ -82,7 +87,7 @@
         var w = { t0: now, seen: [], more: 0, done: false, opened: false };
         if (watch && !watch.opened) { report(watch, 'again ms=' + (now - watch.t0), true); }
         taps += 1;
-        note('tap n=' + taps + ' app=' + shownApp() + ' active=' + (state.active ? 1 : 0));
+        note('tap n=' + taps + ' app=' + shownApp() + ' active=' + (state.active ? 1 : 0) + ' top=' + lastTop);
         watch = w;
         setTimeout(function () { if (!w.opened) { report(w, 'timeout', true); } }, PENDING_MS);
     }
@@ -105,6 +110,7 @@
                 m.ctxtId = START_CTXT;
                 state.active = true;
                 state.pending = 0;
+                state.openedAt = now;
                 try { watchOpened(now); } catch (e1) { /* diagnostics only */ }
             }
             break;
@@ -112,6 +118,7 @@
             var ours = false, i;
             var claim = state.active || (state.pending && now - state.pending < PENDING_MS);
             if (m.appIdList && m.appIdList.length) {
+                lastTop = word(m.appIdList[0] ? m.appIdList[0].id : '-');
                 for (i = 0; i < m.appIdList.length; i++) {
                     var e = m.appIdList[i];
                     if (!e) { continue; }
@@ -199,6 +206,9 @@
         if (framework.common && typeof framework.common.handleControllerEvent === 'function') {
             var origCtrl = framework.common.handleControllerEvent;
             framework.common.handleControllerEvent = function (eventId, firstEvent) {
+                if (eventId === 'goBack' && framework.getCurrentApp && framework.getCurrentApp() === NAME) {
+                    try { note('back ms=' + (new Date().getTime() - state.openedAt)); } catch (e0) { /* diagnostics only */ }
+                }
                 if (eventId === 'goBack' && !firstEvent && framework.getCurrentApp && framework.getCurrentApp() === NAME &&
                         typeof CMUMETERS === 'object' && CMUMETERS && typeof CMUMETERS.interceptBack === 'function' &&
                         CMUMETERS.interceptBack()) {

@@ -599,6 +599,22 @@ def downshift_test(exe, tmp):
     d = ls[0] if len(ls) == 1 else {}
     check(d.get('grade') == 'ok' and d.get('rule') == 'none' and d.get('shown') == '1' and int(d.get('near', 999)) <= 150 and
           r.stdout.strip().endswith(',4,3,3]]'), f'blip that ends at the need at take-up: OK, grade 3 ({d}, {r.stdout.strip()})')
+    lg = open(os.path.join(tmp, 'dslog_match')).read()
+    check(re.search(r' downshift summary shown=1 ok=1 over=0 under=0 unknown=0 car_slow=0 est=0 rej_idle=0 rej_stop=0 rej_nodata=0\n', lg) is not None,
+          'the report period\'s summary: shown (by grade), the car\'s too slow to show, estimated, rejected (by reason)')
+    # the idling engine (800 rpm, clutch out) while the car coasts from 35 to 12 km/h: the estimate walks down the
+    # ratios with the need at the idle speed (all 47 "ok" of the 2026-11-24 drive): rejected as idle, never graded
+    vc = lambda t: 35 - 23 * t / 8000
+    r, ls, rec = ds_run(exe, tmp, 'idlecoast', ds_scenario(8000, vc, lambda t: 800, []))
+    lg = open(os.path.join(tmp, 'dslog_idlecoast')).read()
+    m = re.search(r' downshift summary shown=0 ok=0 over=0 under=0 unknown=0 car_slow=0 est=0 rej_idle=(\d+) rej_stop=0 rej_nodata=0\n', lg)
+    check(len(ls) >= 2 and all(x.get('rej') == 'idle' and x.get('grade') == 'unknown' and float(x['need']) < 1000 for x in ls) and
+          m is not None and int(m.group(1)) == len(ls), f'idle coast-down through the ratios: every candidate rej=idle, counted as such ({[(x["ab"], x.get("need"), x.get("rej")) for x in ls]})')
+    # the car's gear does the same (it is ratio-derived on this car): 4 -> 3 at 18 km/h, rpm at the need (919), no take-up
+    v18 = lambda t: 18.0
+    r, ls, rec = ds_run(exe, tmp, 'idlecar', ds_scenario(2500, v18, lambda t: need(18, 4) if t < 800 else need(18, 3), [(0, 4), (810, 0), (1550, 3)]))
+    d = ls[0] if len(ls) == 1 else {}
+    check(d.get('rej') == 'idle' and d.get('shown') == '0' and r.stdout.strip() == 'shown []', f'car gear 4 -> 3 needing 919 rpm, no take-up: idle, not shown ({d})')
     # the same at 100 km/h at take-up (need above 5,000 rpm): still OK
     vh = lambda t: v(t) + 55
     mh = lambda t: need(vh(t), 4) if t < 1000 else (need(100, 3) if t < 2200 else need(vh(t), 3))
@@ -695,7 +711,8 @@ def downshift_test(exe, tmp):
     v12 = lambda t: 12.0
     r2, ls2, _ = ds_run(exe, tmp, 'slow32', ds_scenario(2500, v12, lambda t: need(12, 3) if t < 800 else (950 if t < 1400 else need(12, 2)),
                                                          [(0, 3), (810, 0), (1550, 2)]))
-    check(len(ls1) == 1 and ls1[0].get('shown') == '0' and len(ls2) == 1 and ls2[0].get('shown') == '0' and 'rej' not in ls2[0] and
+    # (3 -> 2 at 12 km/h needs 901 rpm, no take-up: the idle coast-down rule)
+    check(len(ls1) == 1 and ls1[0].get('shown') == '0' and len(ls2) == 1 and ls2[0].get('shown') == '0' and ls2[0].get('rej') == 'idle' and
           r1.stdout.strip() == 'shown []' and r2.stdout.strip() == 'shown []', f'slow downshifts logged, not shown ({ls1}, {ls2})')
     # many shifts in one replay: the line quota follows the replay's clock like the 2-minute report
     lines = []
@@ -985,18 +1002,44 @@ def fuel_test(exe, tmp):
         check(m is not None and int(m.group(4)) >= 1500, f'the CUT episode is logged with its ends ({m and m.group(0)})')
         f2 = fuel_msg(ws)
         check(f2 is not None and f2['cutpct'] is not None and 1.0 < f2['cutpct'] < 20.0, f'CUT %: distance in the cut / all distance ({f2 and f2["cutpct"]})')
-        # a stall that does not qualify (1100 rpm): logged as a stall, no CUT
+        # the cut needs more than 900 rpm (1,200 until v1.6.4: on the 2026-11-24 drive the counter stayed silent in gear
+        # down to 750-794 rpm, and stalls starting at 1,160-1,198 rpm were left out of CUT)
+        def silent(raw, n):
+            seen = False
+            for _ in range(n):
+                step(0, 8, rpm=raw)
+                j = ws.latest()
+                seen = seen or bool(j and j.get('cut') == 1)
+            return seen
         for _ in range(5):
-            step(1, 8, rpm=550)
-        got_cut = False
-        for _ in range(22):
-            step(0, 8, rpm=550)
-            j = ws.latest()
-            got_cut = got_cut or (j and j.get('cut') == 1)
-        step(1, 8, rpm=550); step(1, 8, rpm=550)
+            step(1, 8, rpm=585)
+        got_cut = silent(585, 22)
+        step(1, 8, rpm=585); step(1, 8, rpm=585)
         lg = open(log).read()
-        check(not got_cut and re.search(r'fuel stall t=\d+-\d+ dur=\d+ nofuel=\d+ rpm=1100->1100 v=60\.0->60\.0 .* end=fuel', lg) is not None,
-              'no CUT at 1100 rpm; the stall is logged (the resume rpm for later)')
+        check(got_cut and re.search(r'fuel cut t=\d+-\d+ dur=\d+ nofuel=\d+ rpm=1170->1170 v=60\.0->60\.0 .* end=fuel', lg) is not None,
+              'a CUT at 1170 rpm (a stall before v1.6.5)')
+        # below 900 rpm: a stall, logged, no CUT
+        for _ in range(5):
+            step(1, 8, rpm=430)
+        got_cut = silent(430, 22)
+        step(1, 8, rpm=430); step(1, 8, rpm=430)
+        lg = open(log).read()
+        check(not got_cut and re.search(r'fuel stall t=\d+-\d+ dur=\d+ nofuel=\d+ rpm=860->860 v=60\.0->60\.0 .* end=fuel', lg) is not None,
+              'no CUT at 860 rpm; the stall is logged')
+        # a cut that our rpm limit ends while the counter stays silent: the tail is logged when the fuel comes back,
+        # with the rpm it came back at (the car's own resume rpm)
+        for _ in range(5):
+            step(1, 8, rpm=1000)
+        got_cut = silent(1000, 20)
+        silent(440, 5); silent(400, 5)
+        step(1, 8, rpm=395); step(1, 8, rpm=395)
+        lg = open(log).read()
+        # (the two lines need not be next to each other: a report every 3 s can come between; the tail's ms grows
+        # with the host's load, ten 100 ms steps at the least)
+        c = re.search(r'fuel cut t=\d+-\d+ dur=\d+ nofuel=\d+ rpm=2000->880 .* end=rpm\n', lg)
+        m = re.search(r'\d+ fuel cut_tail ms=(\d+) rpm=790 end=fuel\n', lg[c.end():]) if c else None
+        check(got_cut and m is not None and 800 <= int(m.group(1)) <= 5000,
+              f'a cut ended at the rpm limit, counter still silent: its tail logged with the resume rpm ({m and m.group(0)})')
         # a jump the counters cannot make in one read: a new start, not counted
         before = fuel_msg(ws)['used']
         step(100, 8)
@@ -1281,6 +1324,113 @@ def slip_rows_cap_test(exe, tmp):
     check(len(rows) == 360 and m and int(m.group(1)) == 400 and int(m.group(2)) == 40,
           f'slip: an endless event writes 360 rows in 2 min, the other 40 are counted ({len(rows)} rows, {m and m.group(0)})')
 
+
+def slip_turn_test(exe, tmp):
+    """spin in a tight turn: the front axle runs the longer arc, sqrt(rear^2 + (yaw x wheelbase)^2) (ND: 2.31 m).
+    Synthetic rows of the garage-ramp case (the study's replay of the 2026-11-24 drive: rows below -5 % fell from 187
+    to 2 with this term): 60 deg/s, rears 22 km/h, fronts on the longer arc (23.66) read about -7 % without the
+    term and 0 with it; a real rear spin in the same corner (rears 26) still makes a spin event."""
+    import math, shutil
+    if not shutil.which('dbus-daemon'):
+        print('skip slip turn test (no dbus-daemon)')
+        return
+    bus = os.path.join(tmp, 'bus_turn'); addr = 'unix:path=' + bus
+    bd = subprocess.Popen(['dbus-daemon', '--session', '--nofork', '--address=' + addr], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    for _ in range(50):
+        if os.path.exists(bus):
+            break
+        time.sleep(0.05)
+    yaw = 60.0
+    wl = yaw * math.pi / 180 * 2.31 * 3.6                        # km/h: yaw x wheelbase
+    front = math.sqrt(22.0 ** 2 + wl ** 2)                       # 23.66
+    shm = os.path.join(tmp, 'smdb_turn'); log = os.path.join(tmp, 'log_turn')
+    db = Smdb(shm)
+    db.vals.update({'VehicleSpeed': 2300, 'EngineSpeed': 1000, 'YawRate': 2047 + int(yaw * 26.5), 'AccelPedalPosition': 100,
+                    'BrakePressure': 152, 'LongitudinalAccelerometer_Qf': 1, 'LateralAccelaration_Qf': 1})
+    db.write()
+    s = socket.socket(); s.bind(('127.0.0.1', 0)); port = s.getsockname()[1]; s.close()
+    d = subprocess.Popen([exe, '--shm', shm, '--port', str(port), '--log', log, '--state', os.path.join(tmp, 'st_turn'),
+                          '--pid', os.path.join(tmp, 'pid_turn'), '--dbus', bus])
+    try:
+        time.sleep(0.3)
+        ws = Ws(port)
+        wait_for(ws, lambda j: True, 2)
+        end = time.time() + 5
+        while time.time() < end and 'dbus connected' not in (open(log).read() if os.path.exists(log) else ''):
+            time.sleep(0.1)
+        fv = FakeVbs(bus, 56)
+        time.sleep(0.3)
+
+        def rows(ws4, n):
+            for _ in range(n):
+                fv.send(4, '/com/jci/vbs/bcm', 'com.jci.vbs.bcm', 'WheelSpeedNotification', None, '(qqqqqqt)',
+                        struct.pack('<6H4xQ', 1, 0, *[10000 + int(round(x * 100)) for x in ws4], 0))
+                time.sleep(0.03)
+        rows((front, front, 22.0, 22.0), 20)          # the tight ramp: no slip, only geometry
+        rows((front, front, 26.0, 26.0), 3)           # the rears spinning in the same corner
+        time.sleep(0.3)
+        ws.s.close()   # the last page closes: the event ends, the report is written
+        end = time.time() + 3
+        while time.time() < end and 'slip rows=' not in open(log).read():
+            time.sleep(0.1)
+        fv.close()
+    finally:
+        d.terminate()
+        try:
+            d.wait(3)
+        except subprocess.TimeoutExpired:
+            d.kill()
+        bd.terminate(); bd.wait(3)
+    text = open(log).read()
+    sl = open(log + '.slip').read() if os.path.exists(log + '.slip') else ''
+    m = re.search(r'slip noise spin n=(\d+) avg=(-?[\d.]+) sd=[\d.]+ ext=(-?[\d.]+) ', text)
+    check(m is not None and int(m.group(1)) == 20 and abs(float(m.group(2))) < 0.3 and abs(float(m.group(3))) < 0.3,
+          f'spin on a 60 deg/s ramp without slip: about 0 % with the yaw x wheelbase term, not -7 % ({m and m.group(0)})')
+    sp = [float(x) for x in re.findall(r'^\d+ ev 1 [-+]\d+ .* spin=(-?[\d.]+) .*\*spin', sl, re.M)]
+    check(re.search(r'ev 1 start why=spin ', sl) is not None and len(sp) == 3 and all(15.0 < x < 17.0 for x in sp),
+          f'a real rear spin in the same corner (rears 26 km/h): a spin event at about +16 % ({sp})')
+
+def candidates_test(exe, tmp):
+    """Signals no stock log of this car has shown (DR_ClutchSW, DR_NeutralSW, SteeringWheel, DR_Slope, EngineLoad,
+    FuelGaugePosition, TransmissionGearPosition): read like the other fields, min / max / changes in each report;
+    a name the database does not have reads "-" and changes nothing else."""
+    shm = os.path.join(tmp, 'smdb_cand'); log = os.path.join(tmp, 'log_cand')
+    db = Smdb(shm, FIELDS + ['DR_ClutchSW', 'SteeringWheel'])
+    db.vals.update({'VehicleSpeed': 3000, 'EngineSpeed': 1000, 'YawRate': 2047, 'DR_ClutchSW': 0, 'SteeringWheel': -30})
+    db.write()
+    s = socket.socket(); s.bind(('127.0.0.1', 0)); port = s.getsockname()[1]; s.close()
+    d = subprocess.Popen([exe, '--shm', shm, '--port', str(port), '--log', log, '--state', os.path.join(tmp, 'st_cand'),
+                          '--pid', os.path.join(tmp, 'pid_cand'), '--dbus', os.path.join(tmp, 'nobus'),
+                          '--idle-after-ms', '0', '--report-ms', '1500'])
+    try:
+        end = time.time() + 6
+        while time.time() < end and 'smdb ready' not in (open(log).read() if os.path.exists(log) else ''):
+            poke(shm, 'EngineSpeed', 1000 + int(time.time() * 10) % 2); time.sleep(0.1)
+        for k in range(30):   # 3 s: the clutch switch toggles twice, the wheel turns from -30 to 40 and back to 10
+            poke(shm, 'EngineSpeed', 1000 + k % 2)
+            poke(shm, 'DR_ClutchSW', 1 if 10 <= k < 20 else 0)
+            poke(shm, 'SteeringWheel', -30 if k < 10 else 40 if k < 20 else 10)
+            time.sleep(0.1)
+        time.sleep(1.8)
+    finally:
+        d.terminate()
+        try:
+            d.wait(3)
+        except subprocess.TimeoutExpired:
+            d.kill()
+    text = open(log).read()
+    rows = re.findall(r'^\d+ candidates .*$', text, re.M)
+    form = re.compile(r'candidates DR_ClutchSW=(-?\d+)/(-?\d+)/(\d+) DR_NeutralSW=- SteeringWheel=(-?\d+)/(-?\d+)/(\d+) DR_Slope=- '
+                      r'EngineLoad=- FuelGaugePosition=- TransmissionGearPosition=-$')
+    ms = [form.search(r) for r in rows]
+    ok = rows and all(ms) and sum(int(m.group(3)) for m in ms) == 2 and sum(int(m.group(6)) for m in ms) == 2 and \
+        min(int(m.group(1)) for m in ms) == 0 and max(int(m.group(2)) for m in ms) == 1 and \
+        min(int(m.group(4)) for m in ms) == -30 and max(int(m.group(5)) for m in ms) == 40
+    check(ok, f'candidate signals: min/max/changes per report (clutch 0..1 twice, wheel -30..40 twice), absent names "-" ({rows})')
+    check(re.search(r'smdb mapped size=\d+ entries=\d+ speed@\d+', text) is not None and d.returncode == 0,
+          'candidate signals: the main fields are mapped as before, a clean exit')
+
+
 def log_files_test(exe, tmp):
     """Logs: numbered segments, gzipped by a child (tested, compared, synced, renamed), oldest first
     within a budget; the 0.7.6 .1 files and a cut-off gzip are taken over; SAVE LOGS' mark pauses all
@@ -1450,6 +1600,12 @@ def boot_marker_test(exe, tmp):
             d.terminate(); d.wait(5)
     starts = re.findall(r'^\d+ start .*$', open(log).read(), re.M)
     check(len(starts) == 2, f'boot marker: meters.txt has a start line per daemon start ({starts})')
+    # its own niceness, the core it last ran on and the cores it may use (car/boot.sh starts it on core 1;
+    # it sets its priority back to normal from the nice 19 it inherits from stage_1.sh)
+    me_nice = os.getpriority(os.PRIO_PROCESS, 0)
+    check(all(re.search(r' nice=%d cpu=\d+ cpus=[0-9,]+(?: |$)' % me_nice, x) for x in starts) if me_nice == 0 else
+          all(re.search(r' nice=-?\d+ cpu=\d+ cpus=[0-9,]+(?: |$)', x) for x in starts),
+          f'boot marker: the start line says the niceness, last core and allowed cores ({starts[:1]})')
     for ext in ('.slip', '.ds'):
         text = open(log + ext).read() if os.path.exists(log + ext) else ''
         got = re.findall(r'^\d+ start .*$', text, re.M)
@@ -1548,6 +1704,34 @@ def hook_note_test(exe, tmp):
         t0 = time.time(); op, data = n.frame(timeout=5)
         check(op in (8, None) and time.time() - t0 < 4.5, f'hook note: a silent connection is closed within 3 s ({time.time() - t0:.1f} s)')
         n.s.close()
+        # a page's handshake may take up to 10 s (a loaded browser, car log 2026-11-22 boot 70: the 3 s limit closed
+        # a first open); a note stays at 3 s (above)
+        raw = socket.create_connection(('127.0.0.1', port), timeout=3)
+        time.sleep(4.0)
+        raw.sendall(b'GET / HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n'
+                    b'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n')
+        try:
+            head = raw.recv(1024)
+        except OSError:
+            head = b''
+        check(b'101 Switching Protocols' in head and 'handshake timeout' not in text(),
+              f'a page handshake that arrives after 4 s is still answered ({head[:40]!r})')
+        raw.close(); time.sleep(0.3)
+        raw = socket.create_connection(('127.0.0.1', port), timeout=12)
+        t0 = time.time()
+        try:
+            gone = raw.recv(16) == b''
+        except OSError:
+            gone = True
+        check(gone and 9.0 <= time.time() - t0 <= 12.0 and 'client closed (handshake timeout)' in text(),
+              f'a silent page connection is closed after 10 s ({time.time() - t0:.1f} s)')
+        raw.close()
+        # the page's first painted frame: one log line with its times (ms from the screen's start, socket open)
+        ws = Ws(port, key='FFFFFFFFFFFFFFFFFFFFFF==')
+        ws.send_text('{"first_frame":2140,"ws_ms":1870}'); time.sleep(0.3)
+        check(re.search(r'^\d+ first_frame ms=2140 ws_ms=1870$', text(), re.M) is not None and 'page {"first_frame"' not in text(),
+              'first_frame from the page: its own log line, not taken for the page report')
+        ws.s.close()
         # the log budget: at most 10 notes per 2 min reach the (flash) log
         before = len(re.findall(r'^\d+ hook ', text(), re.M))
         for k in range(40):
@@ -1938,7 +2122,7 @@ def main():
         late = Ws(port, key='FFFFFFFFFFFFFFFFFFFFFF==')
         check(b'101 Switching Protocols' in late.head, 'a dashboard gets a slot despite idle sockets')
         late.s.close()
-        time.sleep(3.3)
+        time.sleep(10.3)   # a page's handshake may take 10 s (3 s until v1.6.4)
         closed = 0
         for sk in idle:
             try:
@@ -2035,6 +2219,8 @@ def main():
     log_files_test(exe, tmp)
     boot_marker_test(exe, tmp)
     slip_rows_cap_test(exe, tmp)
+    slip_turn_test(exe, tmp)
+    candidates_test(exe, tmp)
     hook_note_test(exe, tmp)
     browser_and_report_test(exe, tmp)
     print(f'{fails} failed')

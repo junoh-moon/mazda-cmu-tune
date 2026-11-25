@@ -438,6 +438,8 @@ function CmuMetersTmplt(uiaId, parentDiv, templateID, controlProperties)
     this._news = false;          // a message or an input came since the last paint
     this._paintedAt = 0;
     this.fpsSince = new Date().getTime();
+    this._openedAt = this.fpsSince;   // the first painted frame is reported once (first_frame, ms from here)
+    this._wsAt = 0; this._ffSent = false;
     this._down = null;
     this._downHandler = this._onDown.bind(this);
     this._upHandler = this._onUp.bind(this);
@@ -482,7 +484,7 @@ CmuMetersTmplt.prototype._connect = function ()
         this._reconnectTimer = setTimeout(function () { self._connect(); }, 2000);
         return;
     }
-    this.ws.onopen = function () { self._onScreen = null; self._flush(); };
+    this.ws.onopen = function () { if (!self._wsAt) { self._wsAt = new Date().getTime(); } self._onScreen = null; self._flush(); };
     this.ws.onmessage = function (ev) {
         self._news = true;
         self._flush();
@@ -521,6 +523,10 @@ CmuMetersTmplt.prototype._loop = function ()
     this.frames += 1;
     this.drawMs += t1 - t0;
     if (painted) { this.paints += 1; this.paintMs += t1 - t0; }
+    if (painted && !this._ffSent && this.model.data !== null && this.ws && this.ws.readyState === 1) {
+        this._ffSent = true;
+        try { this.ws.send('{"first_frame":' + (t1 - this._openedAt) + ',"ws_ms":' + (this._wsAt ? this._wsAt - this._openedAt : -1) + '}'); } catch (e0) { /* diagnostics only */ }
+    }
     // every 10 s: fps = loop turns a second (how often the page looks at the data) and draw_ms = time
     // per turn, as ever; paints = the turns that painted, paint_ms = time per painting turn
     if (t1 - this.fpsSince >= CMUMETERS.FPS_REPORT_MS) {
@@ -662,7 +668,8 @@ CmuMetersTmplt.prototype._onUp = function (ev)
     this._down = null;
     if (this._holdTimer) { clearTimeout(this._holdTimer); this._holdTimer = null; }
     if (this.drag) {
-        var moved = this.drag.moved, rpm = this._xRpm(p.x);   // still on the drag's scale
+        // (a release 8 px or more away is a drag too when no move came between: codex 2026-11-25)
+        var moved = this.drag.moved || (!!d && Math.abs(p.x - d.x) > 8), rpm = this._xRpm(p.x);   // still on the drag's scale
         this.drag = null;
         if (moved) { this._setShift(rpm, true); }
         else { this.panel = true; }        // a tap on the mark opens the panel
@@ -717,7 +724,7 @@ CmuMetersTmplt.prototype._onTap = function (x, y)
         if (w >= 0 && w < CMUMETERS.TRACE_WINDOWS.length) { this._setWin(CMUMETERS.TRACE_WINDOWS[w]); }
         return;
     }
-    if (y > 430) {   // page dots: a target of 20 px around each
+    if (y > 430 && CMUMETERS.PAGES[CMUMETERS.page] !== "QUIET") {   // page dots (QUIET draws none): a target of 20 px around each
         var i = Math.round((x - cmuDotX(0)) / 20);
         if (i >= 0 && i < CMUMETERS.PAGES.length && Math.abs(x - cmuDotX(i)) <= 10) { this._setPage(i); }
     }
@@ -1510,21 +1517,32 @@ function cmuErrName(e)   // an exception's name, log-safe
     return n || "x";
 }
 
-/* when the screen opens: the canvases of the off-screen path and the check of what it uses */
+/* when the screen opens: the check of what the off-screen path uses. Its canvases are made when a page
+ * first needs them (_gfxNeed): FUEL, VITALS, ENGINE and QUIET never use them (3.2 MB of 4-byte pixels) */
 CmuMetersTmplt.prototype._gfxOpen = function ()
 {
-    var K = CMUMETERS, G = K.gfx, L = CMU_TRL, why;
+    var G = CMUMETERS.gfx, why;
     this._trL = null; this._tl = null; this._tlKey = null; this._wholeN = 0;
     this._bg = null; this._bgKey = null; this._dvLow = false;
     if (G.TRACE && G.DRIVE) { return; }
-    this._bg = cmuCanvas(K.W, K.H);   // the static background of DRIVE or TRACE (one page at a time)
-    if (!this._bg) { this._gfxFail("DRIVE", "create"); this._gfxFail("TRACE", "create"); return; }
-    if (!G.TRACE) {
+    why = this._gfxTest();
+    if (why) { this._gfxFail("DRIVE", why); this._gfxFail("TRACE", why); }
+};
+
+/* the canvases page needs, made the first time it is drawn on this screen: the static background (DRIVE
+ * or TRACE, one page at a time) and the two plot layers (TRACE) */
+CmuMetersTmplt.prototype._gfxNeed = function (page)
+{
+    var K = CMUMETERS, G = K.gfx, L = CMU_TRL;
+    if ((page !== "DRIVE" && page !== "TRACE") || G[page]) { return; }
+    if (!this._bg) {
+        this._bg = cmuCanvas(K.W, K.H);
+        if (!this._bg) { this._gfxFail("DRIVE", "create"); this._gfxFail("TRACE", "create"); return; }
+    }
+    if (page === "TRACE" && !this._trL) {
         this._trL = [cmuCanvas(L.w, L.h), cmuCanvas(L.w, L.h)];
         if (!this._trL[0] || !this._trL[1]) { this._gfxFail("TRACE", "create"); }
     }
-    why = this._gfxTest();
-    if (why) { this._gfxFail("DRIVE", why); this._gfxFail("TRACE", why); }
 };
 
 /* a tiny copy with each operation of the path: null when it worked (or ran without exceptions where the
@@ -1572,6 +1590,7 @@ CmuMetersTmplt.prototype._gfxFail = function (page, why)
 CmuMetersTmplt.prototype._gfxOn = function (page)
 {
     var G = CMUMETERS.gfx;
+    this._gfxNeed(page);
     if (page === "TRACE") { return !G.TRACE && !!this._trL && !!this._bg; }
     return page === "DRIVE" && !G.DRIVE && !!this._bg;
 };
@@ -1634,7 +1653,10 @@ CmuMetersTmplt.prototype._drawPage = function (page, lay)
     if (this._bgPage !== page) { this._bgKey = null; this._bgPage = page; }   // drawn again each time the page is shown
     if (bg) { this._bgShow(page); }
     else { this._rect(0, 0, CMUMETERS.W, CMUMETERS.H, page === "QUIET" ? "#000000" : CMUMETERS.C.bg); }
-    if (page === "DRIVE") { this._drawDrive(lay ? 2 : 0); }
+    if (this.model.data === null) {   // no frame yet (a first open took 2 s on the car): said, not dashes
+        this._text(400, 250, "connecting\u2026", 28, CMUMETERS.C.dim, "center");
+    }
+    else if (page === "DRIVE") { this._drawDrive(lay ? 2 : 0); }
     else if (page === "ENGINE") { this._drawEngine(); }
     else if (page === "TRACE") { this._drawTrace(lay); }
     else if (page === "VITALS") { this._drawVitals(); }
@@ -1683,7 +1705,7 @@ CmuMetersTmplt.prototype._sig = function ()
     // every page: the panel and its settings, the toast, the coolant chip and band
     a = [page, this.panel ? 1 : 0, m.cfg.shift, m.shiftOn() ? 1 : 0, m.cfg.scale,
          this.toast && m.now() <= this.toast.until ? this.toast.text : "",
-         st, st === "HIGH" || st === "HOT" ? cmuFmt(m.val("ct"), 0) : ""];
+         st, st === "HIGH" || st === "HOT" ? cmuFmt(m.val("ct"), 0) : "", m.data === null ? "connecting" : ""];
     this._sigHead = a.join("|");
     if (page === "DRIVE") {
         for (i = 0; i < m.gmax.length; i++) { g += (m.gmax[i] > 0 ? Math.round(Math.min(m.gmax[i], 1.2) * CMU_G_R) : "") + ","; }

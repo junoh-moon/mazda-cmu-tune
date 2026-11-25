@@ -42,6 +42,8 @@
 | G1-1b | 꺼진 서비스의 메뉴 숨기기, 시동 경고 창 대기 없애기 | **구현**(v0.3.0, 선택 항목): `systemApp.js` `_buildEntertainmentDataList` 필터. 경고 창 타이머 3500→0 ms(재시도 3500→1000 ms, 0이면 재전송 루프). 1.2.4부터 경고 창 자리에 로고 화면을 띄움(아래 "시동 경고 화면"). 실차 미검증 | `patches/systemapp_hide_sources.py`, `tests/systemapp_hide_sources_test.js` |
 | G1-1d | 폰을 기다리는 동안 라디오 자동 재생 끄기 | **구현**(1.2.4, 선택 항목 `noradio`): `libjciuiasystem.so`의 명령어 하나(1바이트)로 Android Auto를 60초 재연결 타이머 대상에서 뺌. 실차 미검증 | §4 "라디오 자동 재생", `patches/uiasystem_no_radio.py`, `car/lib.sh` `bin_edit` |
 | G1-9b | CarPlay 서비스의 빈 대기 줄이기 | **구현**(1.2.4, 선택 항목 `cpidle`): `blmjcicarplay.so`의 명령어 두 개(3바이트)로 1 ms마다 깨어나던 것을 약 10 ms마다로. CarPlay는 끄지 않음. 실차 미검증 | §4 "CarPlay 서비스의 빈 대기", `patches/carplay_idle_wait.py` |
+| G1-12 | 쓸모없는 오류 두 줄을 플래시 오류 기록에서 빼기 | **구현**(1.2.10, 선택 항목 `logquiet`): 순정 패턴 DB(`/etc/syslog-ng/rules/rules.xml`) 끝에 규칙 둘(`hub 2-0:1.0: hub_events state 7 …`, CarPlay `Invalid UTCtime`)을 더해 순정 `useless_errors` 태그로 플래시 오류 기록에서 뺌(2026-11-24 주행의 남은 오류 기록 1189줄 중 791줄, 73 %). RAM 기록에는 남음. 차의 syslog-ng 3.3.5를 qemu로 돌려 확인 | `patches/syslog_rules.py`, `tests/syslog_rules_test.py` |
+| G1-13 | 정비 알림 사슬의 로그 줄이기 | **구현**(1.2.10, 차주 승인 2026-11-25, 선택 항목 `logquiet`와 `console`): GUI는 `Log.js`가 차에서도 앱별 수준을 보고 `logDefaults.js`의 `schedmaint`만 warn(다른 앱의 Info는 그대로); 네이티브는 패턴 DB 규칙이 사슬의 반복 Info 줄(VWM, VBS_BUS_VWM, MMUI_SCHEDMAINT, MMUI_COMMON StatusUpdateSchedMaint, MMUI_EMNAVI EndStateSbn_NextTurn, MMUI_SYSTEM 776의 같은 문맥 줄)에 `cmutune_quiet` 태그를 달고 RAM 기록 경로가 순정 사용자 필터 `f_user`로 그 줄을 뺌. Warn/Error, PASCD, AAPA 세션 상태, ACC ON은 남음(시험). 2026-11-24 순정 기록에서 줄 67.7 %, 바이트 64.2 % | `patches/gui_log_quiet.py`, `tests/gui_log_quiet_test.js`, `car/lib.sh` console |
 | G1-6 | 메시지 순서 버그 | **오프라인 구현과 테스트 통과**, 실차 미검증 | `patches/websockets_isstack.py`, `tests/websockets_isstack_test.js` |
 | G1-1c | SiriusXM을 끈 상태에서 음성 서비스 시작 지연 없애기 | **구현**(1.2.4, 선택 항목 `xmvoice`): 위성 라디오 음성 플러그인 두 개의 이름을 바꿔 로더가 읽지 않게 함. 실차 미검증 | §4 "음성 서비스 시작 지연", `car/lib.sh` `hide_state` |
 | G1-7 | 부팅 단축 | 측정 도구 미구현 | §7 |
@@ -218,6 +220,14 @@
   - 원본이 없거나 읽을 수 없으면 `unavailable`/`not_found`를 적고 계속합니다. 기기 이름, 주소, 일련번호는 적지 않습니다(픽스처에 가짜 값을 심어 확인).
 - **쓰임**: Android Auto 연결에서 차와 동글 중 어느 쪽이 병목인지(§10의 블루투스 사슬 건, `private/research/tuning-bt-chain-20261114`), 플러그인 목록 스캔이 Android Auto 시작과 겹치는지(`private/research/tuning-gst-registry-20261114`), 코어 배치를 부팅마다 판단합니다. 두 건 모두 이번에는 변경을 넣지 않았습니다(저장된 1단계 부팅에서 기대 이득이 평균 1초 미만).
 - **차에서 볼 것**: `self_cpu` 실제 값, running 로그 읽기의 비용(추정 0.5~1초), `clock_minus_uptime`이 약 0인지.
+
+### 우리 프로그램의 코어와 우선순위 (2026-11-25, 1.6.5)
+
+- **이전**: `stage_1.sh`가 코어 0에 묶인 순정 서비스 안에서 `nice -n 19`로 `boot.sh`를 띄우고, `boot.sh`가 Meters 데몬을 `nice -n 5`로 띄웠습니다. BusyBox `nice`는 더하므로 데몬도 19(최대)였고(차의 BusyBox 1.19.2를 qemu로 돌려 확인: 19 + 5 → 19, 코어 0), 기록기와 함께 부팅 내내 거의 꽉 찬 코어 0(11~67초 1.5 % 유휴; 코어 1은 38 % 유휴 + 11 % iowait, 2026-11-24 73번 시동)에 있었습니다.
+- **이제**: `boot.sh`가 확인·복구 뒤 자기 자신을 `taskset -p 0x02`로 코어 1에 옮깁니다(데몬과 기록기가 물려받음; 실패하면 그대로). 기록기는 nice 19 그대로, 데몬은 시작할 때 스스로 우선순위를 보통(0)으로 되돌립니다(차에서는 root). `stage_1.sh`(설치 레시피)는 바꾸지 않았습니다: 이미 설치된 차는 프로파일러 항목이 켜져 있으면 업데이트 때 그 레시피를 다시 쓰지 않으므로, 바꾸면 새 설치에만 닿습니다. `boot.sh`와 데몬은 설치·업데이트마다 복사됩니다.
+- **새 줄**: 데몬의 `start …` 줄 끝 `nice= cpu= cpus=`(우선순위, 마지막으로 돈 코어, 허용 코어). 부팅 기록의 `profiler_sched nice= cpu= cpus=`. 60초 읽기의 `ticks_mid_at=`와 `ticks_mid <pid> <comm> <utime> <stime>`(프로세스마다 그때까지의 CPU: 부팅 중 코어 0을 누가 썼는지), 스냅숏의 `--- interrupts`(`/proc/interrupts`, 코어별 열)와 `--- smp_affinity irq mask`.
+- **터치 화면**(`car/touch.sh`): 순정 업데이트 스캐너가 코어 0에서 띄우므로 시작할 때 두 코어(`taskset -p 0x03`)로 넓힙니다(코어 1만이 아니라 둘: 화면을 그리는 브라우저와 Android Auto가 코어 1에 있고, 사람이 기다리는 일이라 비는 코어로 커널이 옮기게 둠). 터치 기록의 `touch: env … cpus=`.
+- **차에서 볼 것**: `start` 줄의 `nice=0 cpu=1 cpus=1`, `profiler_sched … cpus=1`, 첫 Meters 열기(`first_frame ms=`)와 기록기 폴링 간격.
 
 ## 8. Miatafy 주장에 대한 독립 검증
 

@@ -598,7 +598,29 @@ item_off() {
 # syslog-ng serial console output (G1-4). The car's /data/log/syslog-ng.conf is not shipped, so
 # this edit is computed on the car: exactly one "destination(d_console);" line becomes
 # "destination(d_dummy);" (d_dummy is the stock /dev/null file destination).
+# With it, the RAM log leaves out the lines the CMU TUNE pattern rules tag "cmutune_quiet" (item
+# logquiet, patches/syslog_rules.py: the maintenance chain's repeated Info lines): the stock user
+# filter f_user, used nowhere, gets that test in place of its '"" != ""', and the RAM log path uses
+# it. Two more exact lines; when the file does not have them as the stock one does, that part is
+# left out (said once) and the console line goes on alone.
 SYSLOG=$ROOT/data/log/syslog-ng.conf
+SL_U_OLD='        "" != ""'; SL_U_NEW='        not tags("cmutune_quiet")   # cmu-tune (was "" != "")'
+SL_R_OLD='        destination(d_ram_log);'; SL_R_NEW='        filter(f_user); destination(d_ram_log);   # cmu-tune'
+# $1 = file: both RAM-filter lines as CMU TUNE writes them (quiet), both stock (stock), else other
+syslog_quiet_state() {
+    # (whole lines: awk; BusyBox 1.19 grep has no -x)
+    awk -v uo="$SL_U_OLD" -v un="$SL_U_NEW" -v ro="$SL_R_OLD" -v rn="$SL_R_NEW" '
+        $0 == un {q1++} $0 == rn {q2++} $0 == uo {s1++} $0 == ro {s2++}
+        END {k = (q1 + 0) ":" (q2 + 0) ":" (s1 + 0) ":" (s2 + 0)
+             print (k == "1:1:0:0") ? "quiet" : (k == "0:0:1:1") ? "stock" : "other"}' "$1" 2>/dev/null || echo other
+}
+# the two RAM-filter lines into $1 (stock -> quiet) or back (quiet -> stock): awk, exact whole lines
+syslog_quiet_edit() {   # in out quiet|stock
+    awk -v uo="$SL_U_OLD" -v un="$SL_U_NEW" -v ro="$SL_R_OLD" -v rn="$SL_R_NEW" -v to="$3" '
+        to == "quiet" && $0 == uo {print un; next}  to == "quiet" && $0 == ro {print rn; next}
+        to == "stock" && $0 == un {print uo; next}  to == "stock" && $0 == rn {print ro; next}
+        {print}' "$1" > "$2"
+}
 console_state() {
     a=$(grep -c '^[[:space:]]*destination(d_console);[[:space:]]*$' "$SYSLOG" 2>/dev/null)
     d=$(grep -c '^[[:space:]]*destination(d_dummy);[[:space:]]*$' "$SYSLOG" 2>/dev/null)
@@ -615,13 +637,24 @@ console_precheck_on() {
 }
 console_on() {
     console_precheck_on || return 1
-    [ "$st" != on ] || { say "console: already off (quiet)"; return 0; }
+    if [ "$st" = on ]; then   # an earlier version turned it on: the RAM filter may still be missing
+        say "console: already off (quiet)"
+        [ "$(syslog_quiet_state "$SYSLOG")" = stock ] || return 0
+        lock_mounts
+        { cp -p "$SYSLOG" "$SYSLOG.cmutune-new" && syslog_quiet_edit "$SYSLOG" "$SYSLOG.cmutune-new" quiet &&
+          [ "$(syslog_quiet_state "$SYSLOG.cmutune-new")" = quiet ] && mv -f "$SYSLOG.cmutune-new" "$SYSLOG" && sync; } 2>/dev/null ||
+            { rm -f "$SYSLOG.cmutune-new"; echo 'WARN: RAM log filter not added'; }
+        return 0
+    fi
     lock_mounts
     mkdir -p "$BASE/backup" && cp -p "$SYSLOG" "$BASE/backup/syslog-ng.conf.orig" || { err 'backup failed: syslog-ng.conf'; return 1; }
     { cp -p "$SYSLOG" "$SYSLOG.cmutune-new" &&
       sed 's/^\([[:space:]]*\)destination(d_console);\([[:space:]]*\)$/\1destination(d_dummy);\2/' \
         "$SYSLOG" > "$SYSLOG.cmutune-new"; } 2>/dev/null || { rm -f "$SYSLOG.cmutune-new"; err 'edit failed'; return 1; }
     [ "$(grep -c 'destination(d_console);' "$SYSLOG.cmutune-new")" = 0 ] || { rm -f "$SYSLOG.cmutune-new"; err 'edit incomplete'; return 1; }
+    if [ "$(syslog_quiet_state "$SYSLOG.cmutune-new")" = stock ] && syslog_quiet_edit "$SYSLOG.cmutune-new" "$SYSLOG.cmutune-q" quiet 2>/dev/null &&
+       [ "$(syslog_quiet_state "$SYSLOG.cmutune-q")" = quiet ]; then mv -f "$SYSLOG.cmutune-q" "$SYSLOG.cmutune-new"
+    else rm -f "$SYSLOG.cmutune-q"; echo 'WARN: RAM log filter left out (syslog-ng.conf not in the stock shape)'; fi
     { mv -f "$SYSLOG.cmutune-new" "$SYSLOG" && sync; } 2>/dev/null || { rm -f "$SYSLOG.cmutune-new"; err 'cannot replace syslog-ng.conf'; return 1; }
     say 'on : syslog console output -> /dev/null'
 }
@@ -630,10 +663,12 @@ console_off() {
     [ "$st" != off ] || { say 'console: already stock'; return 0; }
     [ "$st" = on ] || { err 'syslog-ng.conf has an unexpected shape; console line left as is'; return 1; }
     lock_mounts
-    # Reverse only the one line this tool changed; other edits made since are kept.
+    # Reverse only the lines this tool changed; other edits made since are kept.
     { cp -p "$SYSLOG" "$SYSLOG.cmutune-new" &&
       sed 's/^\([[:space:]]*\)destination(d_dummy);\([[:space:]]*\)$/\1destination(d_console);\2/' \
-        "$SYSLOG" > "$SYSLOG.cmutune-new"; } 2>/dev/null || { rm -f "$SYSLOG.cmutune-new"; err 'edit failed'; return 1; }
+        "$SYSLOG" > "$SYSLOG.cmutune-q" && syslog_quiet_edit "$SYSLOG.cmutune-q" "$SYSLOG.cmutune-new" stock; } 2>/dev/null ||
+        { rm -f "$SYSLOG.cmutune-new" "$SYSLOG.cmutune-q"; err 'edit failed'; return 1; }
+    rm -f "$SYSLOG.cmutune-q"
     [ "$(grep -c '^[[:space:]]*destination(d_console);[[:space:]]*$' "$SYSLOG.cmutune-new")" = 1 ] || { rm -f "$SYSLOG.cmutune-new"; err 'restore incomplete'; return 1; }
     { mv -f "$SYSLOG.cmutune-new" "$SYSLOG" && sync; } 2>/dev/null || { rm -f "$SYSLOG.cmutune-new"; err 'cannot replace syslog-ng.conf'; return 1; }
     say 'off: syslog console output restored'

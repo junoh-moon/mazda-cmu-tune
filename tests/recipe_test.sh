@@ -89,5 +89,30 @@ for A in "$@"; do
     sed 's/^\[Cache\]$/; [Cache]/' "$ROOTFS/jci/opera/opera_home/opera.ini" > "$T/c.ini"
     te "$A" "$T/rec/opera.txt" "$T/c.ini" "$T/out"; refused $? 'region start found 0 times' "[$tag] commented [Cache] header refused"
 done
+
+# byte edits of stock libraries (recipe kind bin) through the installer's own car/lib.sh: bin_edit gives
+# the oracle's result; bin_adopt (an edited file without its record) rebuilds the stock file from it by
+# reversing every row; a wrong input is refused with its reason and writes nothing
+for b in noradio.bin:jci/mmui/uia/libjciuiasystem.so:libjciuiasystem.so cpidle.bin:jci/carplay/blmjcicarplay.so:blmjcicarplay.so \
+         usbquiet.bin:jci/usbmgr/svcjciusbmgr.so:svcjciusbmgr.so; do
+    r=${b%%:*}; t=${b#*:}; o=${t#*:}; t=${t%:*}
+    rm -rf "$T/bin"; mkdir -p "$T/bin"
+    be() { sh -c '. "$1" && bin_edit "$2" "$3" "$4"' sh "$REPO/car/lib.sh" "$@" > "$T/err" 2>&1; }
+    if be "$T/rec/$r" "$ROOTFS/$t" "$T/bin/out"; then same "$T/bin/out" "$PAY/$o" "[bin] $r: bin_edit gives the oracle's $o"
+    else bad "[bin] $r: bin_edit failed ($(head -c 200 "$T/err"))"; fi
+    # bin_adopt on a fixture root that holds the edited file and no record
+    mkdir -p "$T/bin/root/$(dirname "$t")" "$T/bin/root/tmp" "$T/bin/root/data_persist/cmu-tune"; cp "$T/bin/out" "$T/bin/root/$t"
+    CMUTUNE_ROOT=$T/bin/root sh -c '. "$1" && bin_adopt "$2" "$3"' sh "$REPO/car/lib.sh" "/$t" "$T/rec/$r" > "$T/err" 2>&1
+    bk=$T/bin/root/data_persist/cmu-tune/backup/$(echo "$t" | sed 's#/#__#g').orig
+    if [ -f "$bk" ]; then same "$bk" "$ROOTFS/$t" "[bin] $r: reversed by bin_adopt, the stock file again"; else bad "[bin] $r: bin_adopt kept no original ($(head -c 200 "$T/err"))"; fi
+    # wrong inputs: another file, an old byte that differs (with the stock md5 pinned), a result that differs
+    cp "$ROOTFS/$t" "$T/bin/other"; echo x >> "$T/bin/other"
+    be "$T/rec/$r" "$T/bin/other" "$T/bin/o1"; refused $? 'not the pinned stock file' "[bin] $r: another library refused"
+    awk '!d && /^[0-9]/ {$2 = substr($2, 1, length($2) - 2) (substr($2, length($2) - 1) == "00" ? "01" : "00"); d = 1} {print}' "$T/rec/$r" > "$T/bin/r2"
+    be "$T/bin/r2" "$ROOTFS/$t" "$T/bin/o2"; refused $? 'bytes at .* are' "[bin] $r: a place without its old bytes refused"
+    awk '!d && /^[0-9]/ {$3 = substr($3, 1, length($3) - 2) (substr($3, length($3) - 1) == "00" ? "01" : "00"); d = 1} {print}' "$T/rec/$r" > "$T/bin/r3"
+    be "$T/bin/r3" "$ROOTFS/$t" "$T/bin/o3"; refused $? 'result differs from the pinned md5' "[bin] $r: a result other than the pinned one refused"
+    if [ -e "$T/bin/o1" ] || [ -e "$T/bin/o2" ] || [ -e "$T/bin/o3" ]; then bad "[bin] $r: a refused edit left a file"; else ok "[bin] $r: refused edits write nothing"; fi
+done
 echo "$pass passed, $failn failed"
 [ "$failn" = 0 ]

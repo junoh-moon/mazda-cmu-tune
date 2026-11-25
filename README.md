@@ -46,6 +46,7 @@ v0.4.0부터 USB 묶음에도 순정 파일에서 만든 결과물이 들어가�
 python3 tools/build_package.py --car-sm <차량에서 받은 /jci/sm 폴더> --rootfs <펌웨어 rootfs> --out out/cmutune
 sh tests/recipe_test.sh <차량 /jci/sm 폴더> <펌웨어 rootfs>     # AWKS="awk|busybox awk|<차 BusyBox> awk"
 sh tests/car_fixture_test.sh <차량 /jci/sm 폴더> <펌웨어 rootfs>
+python3 -I tests/usbquiet_test.py <펌웨어 rootfs> <qemu-arm> <m3 툴체인 gcc>   # 항목 usbquiet: 순정과 수정본의 USB 관리자 코드
 sh tests/touch_fixture_test.sh <차량 /jci/sm 폴더> <펌웨어 rootfs>
 python3 tests/meters_daemon_test.py      # METERS_CFLAGS="-g -fsanitize=address,undefined" 로도
 node tests/meters_gui_test.js

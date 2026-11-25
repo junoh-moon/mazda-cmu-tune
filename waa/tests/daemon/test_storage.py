@@ -611,6 +611,7 @@ class Storage(unittest.TestCase):
     # note("%s", row) sites: the kinds their rows start with (checked against the sources' literals below)
     DYNAMIC = {("resources.c", ""): (4, ["radio_assoc", "link", "radio", "radio_ap", "radio_phy", "radio_coex",
                                         "clock"]),
+               ("fwread.c", ""): (3, ["fwgate", "txq", "radio_pick"]),
                ("resources.c", "_detail"): (4, ["irq", "memory", "cpu", "task"]),
                ("video.c", ""): (1, ["video"])}
 
@@ -1343,6 +1344,10 @@ class Storage(unittest.TestCase):
         # stall (resources.c stall_row): a byte of tcp_info 3 digits; driver_state reads of a stall at most 20
         # (one character each); frames and queue sums clamped to 5 digits; Bluetooth reads 2 digits
         "u3": 3, "psbits": 20, "fw": 5, "n2": 2, "stall_end": 7,
+        # stall gate= (fwread.c fwr_stall_gate): one character per 2 Hz gate sample, at most 33
+        "gatebits": 33,
+        # peer (fwread.c): bytes of the add-peer command; radio_confirm: the witness bits; fwread: its why
+        "u8": 3, "witness": 3, "breach": 7, "fwmode": 4,
         # tcp_end (resources.c tcp_end_row): 15 seconds, one character each, or a number of at most 3 digits
         # and its comma
         "s15": 15, "s59": 59,
@@ -1371,7 +1376,9 @@ class Storage(unittest.TestCase):
         "dur": "l10", "stop_ms": "l10", "units": "u7",
         "end": "stall_end", "tcp": ("u3", "u3", "l10"), "dr": ("l10", "l10"), "ar": ("l10", "l10"),
         "una": ("l10", "l10"), "ps": "psbits", "fw": ("fw", "fw", "fw"), "bt": ("n2", "n2"), "sta": ("ms", "ms"),
-        "ina": ("l10", "l10"),
+        "ina": ("l10", "l10"), "gate": "gatebits",
+        "hlid": "u8", "aid": "u8", "ac": ("u8", "u8", "u8", "u8"), "sp": "u8", "wmm": "u8", "errno": "u3",
+        "read_us": "l10", "radio_confirm": "witness",
         "secs": "n2", "backoff": "s15", "tmo": "s15", "retx": "s15", "data_ds": "s59", "ack_ds": "s59",
         "unacked": "s59",
     }
@@ -1551,7 +1558,8 @@ class Storage(unittest.TestCase):
                            ("stream.c", "stream_selftest_result"), ("stream.c", "stream_selftest_repair"),
                            ("stream.c", "stream_lowered"), ("stream.c", "stream_setup"), ("vwin.c", "vwin"),
                            ("resources.c", "resources"), ("video.c", "video_session"), ("video.c", "video_gap"),
-                           ("resources.c", "stall"), ("resources.c", "tcp_end")):
+                           ("resources.c", "stall"), ("resources.c", "tcp_end"), ("fwread.c", "peer"),
+                           ("fwread.c", "fwread"), ("fwread.c", "radio_confirm")):
             text = (daemon / file).read_text()
             fmts = ["".join(re.findall(r'"((?:[^"\\]|\\.)*)"', m[1])) for m in
                     re.finditer(r'\bnote\(\s*((?:"(?:[^"\\]|\\.)*"\s*)+)', text)]
@@ -1584,6 +1592,17 @@ class Storage(unittest.TestCase):
             f" stall=99/999999/99999 ofo={d7} dack={d7} to={d7} fr={d7} prune={d7} bldrop={d7} srto={d7}"
             f" dsack={d7} lundo={d7} bca=1.99,2.99,4.99,6.99,16.99"
             f" sta={d7}/{d7}/{d7}/{d7}/{d7} cpu_ms=99999") + 1
+        # fwgate, txq, radio_pick (fwread.c, built piece by piece): counts of a minute 3 digits (2 Hz), ms and
+        # firmware microsecond ages 10, the streak byte 3, read cost 10; completions a minute 7, 10 buckets;
+        # radio_pick: CMU TUNE's line (car/radio-pick: driver, reason, out) and the record's retirement
+        widest["fwgate"] = 12 + len(
+            f"fwgate n=999/999 set=999 set_ms={d7}9999 edges=999 bits=3 err=999 to=999 clear_ms={'9' * 10}"
+            f" arm_ms={'9' * 10} bfs=255/999 cost_us={'9' * 10}/{'9' * 10} mode=1min ready=0 breach=p99") + 1
+        widest["txq"] = 12 + len(
+            f"txq n={'9' * 10} res_ms={'9' * 10}/{'9' * 10} old_ms={'9' * 10} st=" + ",".join([d7] * 10) +
+            f" inv={d7} acks={d7} ps=ffffffff/{'9' * 10}/{'9' * 10} reads=9/9") + 1
+        widest["radio_pick"] = 12 + len("radio_pick driver=existing reason=retired-two-unconfirmed out=- "
+                                        "retired=two-unconfirmed") + 1
         print("row maxima (bytes on flash):", dict(sorted(widest.items())), file=sys.stderr)
         for kind, n in widest.items():
             self.assertLessEqual(n, 383, f"{kind} can reach {n} bytes")

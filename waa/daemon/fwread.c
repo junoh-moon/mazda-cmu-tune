@@ -1,0 +1,650 @@
+/* What the diagnostic copy of wl12xx.ko adds (CMU TUNE item radio; patches/wl12xx_diag.s), read and
+   reported by the daemon. Nothing here runs without that copy: the read-only debugfs node
+   ieee80211/<phy>/wl12xx/txdiag_v2 exists only with it.
+
+   - The coexistence gate (firmware word 0x2000991c, bits 11-12): nl80211 testmode (command 45) asks the
+     driver for one fixed field; the driver reads it with CMD_READ_MEMORY under its mutex (at least five
+     bus operations). A forked worker per wireless session does the netlink exchange, so a driver that
+     holds its mutex (a recovery, a wedged chip) can stall only the worker, never this loop. One request
+     at a time. 2 Hz for the gate word while a session streams; the beacon failure streak every 10 s;
+     the device clock, last clear and arm once a minute. Each read is timed (send to answer); a read
+     over 5 ms, one without an answer in 1 s, or a minute whose p99 is over 2 ms drops the reads to once
+     a minute, a second breach ends them for the boot (row "fwread breach=..."). Reads only while the
+     latest node record says the driver has the pinned stock image cached (witness 0x103): no firmware,
+     another role or image, no read.
+   - The node (every 10 s with driver_state): host residence of frames, the oldest outstanding frame's
+     age, completions by outcome, the power-save bitmap with its status serial.
+   - What the phone negotiated (one kernel line per successful add-peer), once per association.
+   Rows (numbers only): fwgate and txq once a minute, peer once per association, the gate samples
+   inside each stall row, radio_pick once, radio_confirm once a boot. */
+#define _GNU_SOURCE
+#include "daemon.h"
+#include "chsw.h"
+#include "fwread.h"
+#include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/klog.h>
+#include <sys/prctl.h>
+#include <sys/socket.h>
+#include <linux/netlink.h> /* after sys/socket.h: the CMU toolchain's 3.0 headers need sa_family_t */
+#include <sys/time.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
+
+const uint32_t fwr_addr[FWR_FIELDS] = {0x2000991c, 0x80305560, 0x200079a0, 0x20009d14, 0x20007f4c, 0x20007980, 0x20009904};
+const unsigned fwr_width[FWR_FIELDS] = {4, 4, 4, 4, 1, 4, 4};
+
+static unsigned g16(const uint8_t *p) { return p[0] | p[1] << 8; }
+static uint32_t g32(const uint8_t *p) { return p[0] | p[1] << 8 | p[2] << 16 | (uint32_t)p[3] << 24; }
+static void p16(uint8_t *p, unsigned v) { p[0] = v & 255; p[1] = v >> 8 & 255; }
+static void p32(uint8_t *p, uint32_t v) { p16(p, v & 0xffff); p16(p + 2, v >> 16); }
+
+size_t fwr_request(uint8_t *buf, size_t cap, uint16_t family, uint32_t seq, uint32_t phy, unsigned field)
+{
+    if (field >= FWR_FIELDS || cap < 48)
+        return 0;
+    memset(buf, 0, 48);
+    p32(buf, 48);
+    p16(buf + 4, family);
+    p16(buf + 6, 1); /* NLM_F_REQUEST */
+    p32(buf + 8, seq);
+    buf[16] = FWR_TESTMODE;
+    p16(buf + 20, 8), p16(buf + 22, 1), p32(buf + 24, phy);       /* NL80211_ATTR_WIPHY */
+    p16(buf + 28, 20), p16(buf + 30, 69 | 0x8000);                 /* NL80211_ATTR_TESTDATA, nested */
+    p16(buf + 32, 8), p16(buf + 34, 1), p32(buf + 36, 2);          /* WL1271_TM_ATTR_CMD_ID: interrogate */
+    p16(buf + 40, 8), p16(buf + 42, 4), p32(buf + 44, FWR_SEL0 + field); /* WL1271_TM_ATTR_IE_ID */
+    return 48;
+}
+
+/* the one attribute of type want in [p, p+len): its payload; NULL when absent, repeated or malformed */
+static const uint8_t *attr(const uint8_t *p, size_t len, unsigned want, size_t *n)
+{
+    const uint8_t *hit = NULL;
+    size_t at = 0;
+    while (at < len) {
+        if (len - at < 4)
+            return NULL;
+        size_t a = g16(p + at);
+        if (a < 4 || a > len - at)
+            return NULL;
+        if ((g16(p + at + 2) & 0x3fff) == want) {
+            if (hit)
+                return NULL;
+            hit = p + at + 4;
+            *n = a - 4;
+        }
+        at += (a + 3) & ~(size_t)3;
+    }
+    return hit;
+}
+
+int fwr_reply(const uint8_t *buf, size_t len, uint16_t family, uint32_t seq, unsigned field, uint32_t *value)
+{
+    if (field >= FWR_FIELDS || len < 20)
+        return 1;
+    size_t mlen = g32(buf);
+    if (mlen < 16 || mlen > len || g32(buf + 8) != seq)
+        return 1;
+    if (g16(buf + 4) == 2) { /* NLMSG_ERROR */
+        if (mlen < 20)
+            return 1;
+        int err = (int)g32(buf + 16);
+        return err < 0 ? err : 1;
+    }
+    if (g16(buf + 4) != family || mlen < 20 || buf[16] != FWR_TESTMODE)
+        return 1;
+    size_t n, m;
+    const uint8_t *td = attr(buf + 20, mlen - 20, 69, &n);
+    const uint8_t *d = td ? attr(td, n, 3, &m) : NULL;
+    if (!d || m != FWR_DATA_LEN || g16(d) != 10 || g16(d + 2) != 1 || g32(d + 4) != fwr_addr[field] ||
+        g32(d + 8) != fwr_width[field])
+        return 1;
+    *value = fwr_width[field] == 1 ? d[12] : g32(d + 12);
+    return 0;
+}
+
+int fwr_diag_parse(const uint8_t *b, size_t len, struct fwr_diag *d)
+{
+    if (len != FWR_DIAG_LEN || memcmp(b, "WTR2", 4))
+        return -1;
+    uint32_t w[33];
+    for (unsigned i = 0; i < 33; i++)
+        w[i] = g32(b + 4 * i);
+    d->ps = w[1], d->now = w[2], d->feat = w[3], d->serial = w[4], d->serial_at = w[5], d->epoch = w[6];
+    d->n = w[7], d->sum_lo = w[8], d->sum_hi = w[9], d->max = w[10], d->invalid = w[11], d->acks = w[12];
+    d->worst = w[13];
+    memcpy(d->bucket, w + 14, sizeof d->bucket);
+    d->res_lo = w[24], d->res_hi = w[25], d->res_max = w[26], d->res_worst = w[27], d->oldest = w[28];
+    d->air_lo = w[29], d->air_hi = w[30], d->air_max = w[31], d->rate = w[32];
+    return 0;
+}
+
+int fwr_peer_parse(const char *log, size_t len, struct fwr_peer *p)
+{
+    static const char key[] = "waa_peer hlid=";
+    const char *last = NULL;
+    for (size_t i = 0; i + sizeof key - 1 <= len; i++)
+        if (!memcmp(log + i, key, sizeof key - 1))
+            last = log + i;
+    if (!last)
+        return -1;
+    char line[96];
+    size_t n = (size_t)(log + len - last) < sizeof line - 1 ? (size_t)(log + len - last) : sizeof line - 1;
+    memcpy(line, last, n);
+    line[n] = 0;
+    unsigned ac, hlid, aid, sp, wmm;
+    if (sscanf(line, "waa_peer hlid=%u aid=%u ac_bytes=%8x sp=%u wmm=%u", &hlid, &aid, &ac, &sp, &wmm) != 5 ||
+        hlid > 255 || aid > 255 || sp > 255 || wmm > 255)
+        return -1;
+    p->hlid = hlid, p->aid = aid, p->sp = sp, p->wmm = wmm;
+    for (unsigned i = 0; i < 4; i++)
+        p->ac[i] = ac >> (8 * i) & 255;
+    return 0;
+}
+
+static int breach(struct fwr_cost *c, const char *why)
+{
+    c->breaches++;
+    c->mode = c->breaches >= 2 ? FWR_OFF : FWR_SLOW;
+    c->minute_breach = 1;
+    snprintf(c->why, sizeof c->why, "%s", why);
+    return 1;
+}
+
+int fwr_cost_read(struct fwr_cost *c, long us)
+{
+    if (c->mode == FWR_OFF)
+        return 0;
+    if (us < 0)
+        return breach(c, "timeout");
+    if (c->n < FWR_KEEP)
+        c->us[c->n] = (unsigned)us;
+    c->n++;
+    if ((unsigned long)us > c->max_us)
+        c->max_us = (unsigned)us;
+    return us > FWR_MAX_US ? breach(c, "slow") : 0;
+}
+
+static int by_us(const void *a, const void *b)
+{
+    unsigned x = *(const unsigned *)a, y = *(const unsigned *)b;
+    return x < y ? -1 : x > y;
+}
+
+int fwr_cost_minute(struct fwr_cost *c, unsigned *p99, unsigned *max)
+{
+    unsigned k = c->n < FWR_KEEP ? c->n : FWR_KEEP;
+    *p99 = 0;
+    *max = c->max_us;
+    if (k) {
+        qsort(c->us, k, sizeof *c->us, by_us);
+        *p99 = c->us[(k * 99 + 99) / 100 - 1];
+    }
+    int b = c->mode != FWR_OFF && *p99 > FWR_P99_US && !c->minute_breach ? breach(c, "p99") : 0;
+    c->n = c->max_us = 0;
+    c->minute_breach = 0;
+    return b;
+}
+
+void fwr_gate_sample(struct fwr_gate *g, long long at, int ok, uint32_t word)
+{
+    if (!ok) {
+        g->err++;
+        g->last = -1; /* the time until the next answer is unknown */
+        return;
+    }
+    int s = word >> 11 & 3;
+    g->n++;
+    g->bits |= (unsigned)s;
+    g->set += s != 0;
+    if (g->last >= 0) {
+        if (g->last)
+            g->set_ms += at - g->last_at;
+        g->edges += !s != !g->last;
+    }
+    g->last = s;
+    g->last_at = at;
+}
+
+/* ---------------------------------------------------------------- the daemon side */
+struct req {
+    uint32_t field;
+};
+struct rep {
+    uint32_t field;
+    int32_t rc;
+    uint32_t value, us;
+};
+enum { RING_N = 64 };
+static struct {
+    int on, fd, stuck, ready;
+    pid_t pid;
+    uint32_t phy;
+    char node[PATH_MAX];
+    int out;            /* a request without an answer yet */
+    unsigned out_field;
+    long long sent_at, next_gate, next_streak;
+    unsigned queue;     /* bit per field due once (the minute's set) */
+    struct fwr_cost cost;
+    struct fwr_gate gate;
+    unsigned asked, timeouts, streak_max, streak_n;
+    long long field_at[FWR_FIELDS];
+    uint32_t field_v[FWR_FIELDS];
+    int field_ok[FWR_FIELDS];
+    struct { long long at; char c; } ring[RING_N];
+    unsigned rh, rn;
+    /* node: the minute's records */
+    unsigned means[8], nmeans, n, invalid, acks, buckets[10], res_max, old_max, reads, bad;
+    struct fwr_diag last;
+    int have_last;
+    long long last_at;
+    uint32_t serial0;
+    int serial0_set;
+} fr = {.fd = -1, .gate = {.last = -1}};
+static int pick_done, confirmed;
+static pid_t unreaped; /* a worker killed while it waited in the kernel: reaped once it has gone */
+
+static void reap(void)
+{
+    if (unreaped > 0 && waitpid(unreaped, NULL, WNOHANG) != 0)
+        unreaped = 0;
+}
+static char pick_driver[16];
+
+static long long mono_us(void)
+{
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (long long)t.tv_sec * 1000000 + t.tv_nsec / 1000;
+}
+
+/* The worker: the only process that waits in the kernel for the driver. */
+static void worker(int fd, uint32_t phy)
+{
+    int nl = socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, 16 /* NETLINK_GENERIC */);
+    struct sockaddr_nl me = {.nl_family = AF_NETLINK}, kernel = {.nl_family = AF_NETLINK};
+    struct timeval limit = {.tv_sec = FWR_TIMEOUT_MS / 1000, .tv_usec = FWR_TIMEOUT_MS % 1000 * 1000};
+    uint8_t buf[2048];
+    uint16_t family = 0;
+    uint32_t seq = 1, mlme;
+    if (nl >= 0 && !bind(nl, (struct sockaddr *)&me, sizeof me) &&
+        !setsockopt(nl, SOL_SOCKET, SO_RCVTIMEO, &limit, sizeof limit)) {
+        size_t n = chsw_family_request(buf, sizeof buf, seq);
+        if (n && sendto(nl, buf, n, 0, (struct sockaddr *)&kernel, sizeof kernel) == (ssize_t)n) {
+            ssize_t got = recv(nl, buf, sizeof buf, 0);
+            if (got <= 0 || chsw_family_answer(buf, (size_t)got, seq, &family, &mlme))
+                family = 0;
+        }
+    }
+    struct req q;
+    while (read(fd, &q, sizeof q) == sizeof q) {
+        struct rep r = {q.field, -ENOENT, 0, 0};
+        if (family) {
+            size_t n = fwr_request(buf, sizeof buf, family, ++seq, phy, q.field);
+            long long t0 = mono_us();
+            r.rc = -EIO;
+            if (n && sendto(nl, buf, n, 0, (struct sockaddr *)&kernel, sizeof kernel) == (ssize_t)n)
+                for (int tries = 0; tries < 4; tries++) {
+                    struct sockaddr_nl from;
+                    socklen_t fl = sizeof from;
+                    ssize_t got = recvfrom(nl, buf, sizeof buf, 0, (struct sockaddr *)&from, &fl);
+                    if (got < 0) {
+                        r.rc = errno == EAGAIN || errno == EWOULDBLOCK ? -ETIMEDOUT : -errno;
+                        break;
+                    }
+                    if (fl < sizeof from || from.nl_pid != 0)
+                        continue; /* not the kernel */
+                    int rc = fwr_reply(buf, (size_t)got, family, seq, q.field, &r.value);
+                    if (rc != 1) {
+                        r.rc = rc;
+                        break;
+                    }
+                }
+            long long dt = mono_us() - t0;
+            r.us = dt > 0 ? (uint32_t)dt : 0;
+        }
+        if (write(fd, &r, sizeof r) != sizeof r)
+            break;
+    }
+    _exit(0);
+}
+
+static void ring_put(long long at, char c)
+{
+    fr.ring[fr.rh].at = at;
+    fr.ring[fr.rh].c = c;
+    fr.rh = (fr.rh + 1) % RING_N;
+    if (fr.rn < RING_N)
+        fr.rn++;
+}
+
+void fwr_session_start(const char *debugfs, const char *phy)
+{
+    fwr_session_end();
+    fwr_pick_row();
+    if (!debugfs || !*debugfs || !phy)
+        return;
+    snprintf(fr.node, sizeof fr.node, "%s/ieee80211/%s/wl12xx/txdiag_v2", debugfs, phy);
+    if (access(fr.node, R_OK))
+        return; /* the stock driver */
+    char path[PATH_MAX], text[32];
+    snprintf(path, sizeof path, "%s/%s/index", setting("WAA_IEEE80211_SYS", "/sys/class/ieee80211"), phy);
+    if (read_text(path, text, sizeof text) <= 0)
+        return;
+    fr.phy = (uint32_t)strtoul(text, NULL, 10);
+    int sv[2];
+    if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv))
+        return;
+    pid_t parent = getpid();
+    pid_t p = fork();
+    if (!p) {
+        close(sv[0]);
+        if (prctl(PR_SET_PDEATHSIG, SIGKILL) || getppid() != parent)
+            _exit(1);
+        worker(sv[1], fr.phy);
+    }
+    close(sv[1]);
+    if (p < 0) {
+        close(sv[0]);
+        return;
+    }
+    fcntl(sv[0], F_SETFL, O_NONBLOCK);
+    fr.pid = p;
+    fr.fd = sv[0];
+    fr.on = 1;
+    fr.next_gate = fr.next_streak = 0;
+    fr.queue = 1u << FWR_CLOCK | 1u << FWR_CLEAR | 1u << FWR_ARM;
+    fwr_diag_sample(wpp_now_ms());
+}
+
+void fwr_session_end(void)
+{
+    if (fr.fd >= 0)
+        close(fr.fd); /* the worker reads EOF and ends (or is killed with us if it waits in the kernel) */
+    reap();
+    if (fr.pid > 0) {
+        kill(fr.pid, SIGKILL);
+        /* never wait here: a worker blocked on the driver's mutex dies only when the kernel returns */
+        if (waitpid(fr.pid, NULL, WNOHANG) == 0 && !unreaped)
+            unreaped = fr.pid;
+    }
+    struct fwr_cost keep = fr.cost; /* the breaker holds for the boot */
+    memset(&fr, 0, sizeof fr);
+    fr.cost = keep;
+    fr.fd = -1;
+    fr.gate.last = -1;
+}
+
+static void answer(long long now, const struct rep *r)
+{
+    fr.out = 0;
+    if (fr.stuck) { /* the late answer to a read already counted as a timeout */
+        fr.stuck = 0;
+        return;
+    }
+    if (fwr_cost_read(&fr.cost, (long)r->us))
+        note("fwread breach=%s read_us=%u mode=%s", fr.cost.why, r->us, fr.cost.mode == FWR_OFF ? "off" : "1min");
+    unsigned f = r->field < FWR_FIELDS ? r->field : FWR_GATE;
+    fr.field_ok[f] = !r->rc;
+    fr.field_v[f] = r->value;
+    fr.field_at[f] = now;
+    if (f == FWR_GATE) {
+        fwr_gate_sample(&fr.gate, now, !r->rc, r->value);
+        ring_put(now, r->rc ? '-' : '0' + (char)(r->value >> 11 & 3));
+    } else if (f == FWR_STREAK && !r->rc) {
+        fr.streak_n++;
+        if (r->value > fr.streak_max)
+            fr.streak_max = r->value;
+    }
+}
+
+static void ask(long long now, unsigned field)
+{
+    struct req q = {field};
+    if (send(fr.fd, &q, sizeof q, MSG_NOSIGNAL) != sizeof q)
+        return;
+    fr.out = 1;
+    fr.out_field = field;
+    fr.sent_at = now;
+    fr.asked++;
+}
+
+void fwr_tick(int64_t now, int64_t *until)
+{
+    if (!fr.on)
+        return;
+    struct rep r;
+    while (fr.out && recv(fr.fd, &r, sizeof r, 0) == sizeof r)
+        answer(now, &r);
+    if (fr.out && !fr.stuck && now - fr.sent_at >= FWR_TIMEOUT_MS) {
+        fr.stuck = 1; /* still one outstanding: no new request until it answers */
+        fr.timeouts++;
+        if (fr.out_field == FWR_GATE) {
+            fwr_gate_sample(&fr.gate, now, 0, 0);
+            ring_put(now, '-');
+        }
+        if (fwr_cost_read(&fr.cost, -1))
+            note("fwread breach=%s mode=%s", fr.cost.why, fr.cost.mode == FWR_OFF ? "off" : "1min");
+    }
+    if (fr.out) {
+        if (!fr.stuck && until && fr.sent_at + FWR_TIMEOUT_MS < *until)
+            *until = fr.sent_at + FWR_TIMEOUT_MS;
+        if (until && now + 20 < *until)
+            *until = now + 20; /* the answer is usually there within milliseconds */
+        return;
+    }
+    if (!fr.ready || fr.cost.mode == FWR_OFF)
+        return;
+    unsigned f = FWR_FIELDS;
+    for (unsigned i = 0; i < FWR_FIELDS && f == FWR_FIELDS; i++)
+        if (fr.queue & 1u << i)
+            f = i;
+    if (f < FWR_FIELDS)
+        fr.queue &= ~(1u << f);
+    else if (fr.cost.mode == FWR_FAST && now >= fr.next_streak) {
+        f = FWR_STREAK;
+        fr.next_streak = now + 10000;
+    } else if (fr.cost.mode == FWR_FAST && now >= fr.next_gate) {
+        f = FWR_GATE;
+        fr.next_gate = now + 500;
+    }
+    if (f < FWR_FIELDS)
+        ask(now, f);
+    if (until && fr.cost.mode == FWR_FAST && fr.next_gate < *until)
+        *until = fr.next_gate;
+}
+
+void fwr_diag_sample(long long now)
+{
+    if (!fr.on)
+        return;
+    uint8_t b[FWR_DIAG_LEN + 1];
+    struct fwr_diag d;
+    int fd = open(fr.node, O_RDONLY | O_CLOEXEC);
+    ssize_t n = fd < 0 ? -1 : read(fd, b, sizeof b);
+    if (fd >= 0)
+        close(fd);
+    if (n != FWR_DIAG_LEN || fwr_diag_parse(b, (size_t)n, &d)) {
+        fr.bad++;
+        fr.ready = 0;
+        return;
+    }
+    fr.reads++;
+    fr.ready = (d.feat & 0x300) == 0x100; /* the pinned stock image cached: fixed reads allowed */
+    if (!fr.serial0_set) {
+        fr.serial0 = d.serial;
+        fr.serial0_set = 1;
+    }
+    if (d.n && fr.nmeans < 8)
+        fr.means[fr.nmeans++] = (unsigned)(((unsigned long long)d.res_hi << 32 | d.res_lo) / d.n);
+    fr.n += d.n;
+    fr.invalid += d.invalid;
+    fr.acks += d.acks;
+    for (unsigned i = 0; i < 10; i++)
+        fr.buckets[i] += d.bucket[i];
+    if (d.res_max > fr.res_max)
+        fr.res_max = d.res_max;
+    if (d.oldest > fr.old_max)
+        fr.old_max = d.oldest;
+    fr.last = d;
+    fr.have_last = 1;
+    fr.last_at = now;
+}
+
+/* jiffies -> ms: CONFIG_HZ=100 on this kernel (the stock 3.0.35 in the system VM: 135 ticks in 1.35 s) */
+static unsigned ms_of(unsigned jiffies) { return jiffies > 42949672 ? 4294967295u : jiffies * 10; }
+
+void fwr_minute_rows(void)
+{
+    reap();
+    if (!fr.on)
+        return;
+    char row[384];
+    if (fr.reads) {
+        unsigned p50 = 0;
+        if (fr.nmeans) {
+            qsort(fr.means, fr.nmeans, sizeof *fr.means, by_us);
+            p50 = fr.means[(fr.nmeans - 1) / 2];
+        }
+        int at = snprintf(row, sizeof row, "txq n=%u res_ms=%u/%u old_ms=%u st=", fr.n, ms_of(p50), ms_of(fr.res_max),
+                          ms_of(fr.old_max));
+        for (unsigned i = 0; i < 10 && at < (int)sizeof row - 16; i++)
+            at += snprintf(row + at, sizeof row - (size_t)at, "%s%u", i ? "," : "", fr.buckets[i]);
+        if (fr.have_last && at < (int)sizeof row - 64)
+            snprintf(row + at, sizeof row - (size_t)at, " inv=%u acks=%u ps=%x/%u/%u reads=%u/%u", fr.invalid, fr.acks,
+                     fr.last.ps, fr.last.serial - fr.serial0, ms_of(fr.last.now - fr.last.serial_at), fr.reads,
+                     fr.reads + fr.bad);
+        note("%s", row);
+    } else if (fr.bad)
+        note("txq reads=0/%u", fr.bad);
+    fr.serial0 = fr.have_last ? fr.last.serial : fr.serial0;
+    fr.nmeans = fr.n = fr.invalid = fr.acks = fr.res_max = fr.old_max = fr.reads = fr.bad = 0;
+    memset(fr.buckets, 0, sizeof fr.buckets);
+    unsigned p99, max;
+    int b = fwr_cost_minute(&fr.cost, &p99, &max);
+    const struct fwr_gate *g = &fr.gate;
+    int at = snprintf(row, sizeof row, "fwgate n=%u/%u set=%u set_ms=%lld edges=%u bits=%u err=%u to=%u", g->n, fr.asked,
+                      g->set, g->set_ms, g->edges, g->bits, g->err, fr.timeouts);
+    uint32_t clock = fr.field_v[FWR_CLOCK];
+    if (fr.field_ok[FWR_CLOCK] && fr.field_ok[FWR_CLEAR])
+        at += snprintf(row + at, sizeof row - (size_t)at, " clear_ms=%u", (clock - fr.field_v[FWR_CLEAR]) / 1000);
+    else
+        at += snprintf(row + at, sizeof row - (size_t)at, " clear_ms=-");
+    if (fr.field_ok[FWR_CLOCK] && fr.field_ok[FWR_ARM] && fr.field_v[FWR_ARM])
+        at += snprintf(row + at, sizeof row - (size_t)at, " arm_ms=%u", (clock - fr.field_v[FWR_ARM]) / 1000);
+    else
+        at += snprintf(row + at, sizeof row - (size_t)at, " arm_ms=%s", fr.field_ok[FWR_ARM] ? "0" : "-");
+    snprintf(row + at, sizeof row - (size_t)at, " bfs=%u/%u cost_us=%u/%u mode=%s%s%s", fr.streak_max, fr.streak_n,
+             p99, max, fr.cost.mode == FWR_FAST ? "2hz" : fr.cost.mode == FWR_SLOW ? "1min" : "off",
+             fr.ready ? "" : " ready=0", b ? " breach=p99" : "");
+    note("%s", row);
+    fr.gate.n = fr.gate.set = fr.gate.edges = fr.gate.bits = fr.gate.err = 0;
+    fr.gate.set_ms = 0;
+    fr.asked = fr.timeouts = fr.streak_max = fr.streak_n = 0;
+    memset(fr.field_ok, 0, sizeof fr.field_ok);
+    /* the next minute's set; in SLOW mode also its one gate read */
+    if (fr.cost.mode != FWR_OFF)
+        fr.queue |= 1u << FWR_CLOCK | 1u << FWR_CLEAR | 1u << FWR_ARM |
+                    (fr.cost.mode == FWR_SLOW ? 1u << FWR_GATE | 1u << FWR_STREAK : 0);
+}
+
+int fwr_stall_gate(char *out, size_t cap, long long from, long long to)
+{
+    size_t k = 0;
+    if (!cap)
+        return 0;
+    for (unsigned i = 0; i < fr.rn && k + 1 < cap; i++) {
+        unsigned j = (fr.rh + RING_N - fr.rn + i) % RING_N;
+        if (fr.ring[j].at >= from && fr.ring[j].at <= to)
+            out[k++] = fr.ring[j].c;
+    }
+    out[k] = 0;
+    return (int)k;
+}
+
+void fwr_peer_row(void)
+{
+    if (!fr.on)
+        return;
+    static char log[16384];
+    int n = klogctl(3 /* SYSLOG_ACTION_READ_ALL: the newest bytes, nothing consumed */, log, sizeof log);
+    struct fwr_peer p;
+    if (n > 0 && !fwr_peer_parse(log, (size_t)n, &p))
+        note("peer hlid=%u aid=%u ac=%u/%u/%u/%u sp=%u wmm=%u", p.hlid, p.aid, p.ac[0], p.ac[1], p.ac[2], p.ac[3], p.sp,
+             p.wmm);
+    else
+        note("peer none");
+}
+
+void fwr_pick_row(void)
+{
+    if (pick_done)
+        return;
+    pick_done = 1;
+    char line[160], state[512] = "", path[PATH_MAX];
+    if (read_text(setting("WAA_RADIO_PICK", "/tmp/cmutune-radio"), line, sizeof line) <= 0)
+        return; /* CMU TUNE item radio not on */
+    line[strcspn(line, "\n")] = 0;
+    if (strncmp(line, "radio_pick driver=", 18) || strspn(line, "abcdefghijklmnopqrstuvwxyz0123456789_=- ") != strlen(line))
+        return;
+    sscanf(line + 18, "%15[a-z]", pick_driver);
+    snprintf(path, sizeof path, "%s/state", setting("WAA_RADIO_DIR", "/data_persist/cmu-tune/radio"));
+    const char *retired = "-";
+    if (read_text(path, state, sizeof state) > 0) {
+        char *r = strstr(state, "\nretired=");
+        if (r && !strncmp(r + 9, "two-unconfirmed\n", 16))
+            retired = "two-unconfirmed";
+    }
+    note("%s retired=%s", line, retired);
+}
+
+int fwr_confirm_due(void)
+{
+    return !confirmed && fr.on && !strcmp(pick_driver, "diag");
+}
+
+void fwr_confirm(const char *station, const long long rxtx[2])
+{
+    static char sta[64];
+    static long long prev[2] = {-1, -1};
+    if (confirmed || !fr.on || strcmp(pick_driver, "diag") || !station || !*station)
+        return;
+    int same = !strcmp(sta, station);
+    long long was[2] = {prev[0], prev[1]};
+    snprintf(sta, sizeof sta, "%s", station);
+    prev[0] = rxtx[0], prev[1] = rxtx[1];
+    if (!same || was[0] < 0 || was[1] < 0 || rxtx[0] <= was[0] || rxtx[1] <= was[1] || !fr.have_last ||
+        (fr.last.feat & 0x300) != 0x100)
+        return;
+    char boot[64], text[80], dir[PATH_MAX - 16], tmp[PATH_MAX], dst[PATH_MAX];
+    if (read_text(setting("WAA_BOOT_ID", "/proc/sys/kernel/random/boot_id"), boot, sizeof boot) <= 0)
+        return;
+    boot[strcspn(boot, "\n")] = 0;
+    snprintf(dir, sizeof dir, "%s", setting("WAA_RADIO_DIR", "/data_persist/cmu-tune/radio"));
+    snprintf(tmp, sizeof tmp, "%s/.confirm.new", dir);
+    snprintf(dst, sizeof dst, "%s/confirm", dir);
+    snprintf(text, sizeof text, "boot=%.40s\n", boot);
+    int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, 0600);
+    if (fd < 0)
+        return;
+    size_t len = strlen(text);
+    int bad = write(fd, text, len) != (ssize_t)len || fsync(fd);
+    if (close(fd) || bad || rename(tmp, dst)) {
+        unlink(tmp);
+        note("radio_confirm failed errno=%d", errno);
+        return;
+    }
+    fd = open(dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (fd >= 0) {
+        if (fsync(fd)) {}
+        close(fd);
+    }
+    confirmed = 1;
+    note("radio_confirm witness=%x", fr.last.feat & 0x300);
+}

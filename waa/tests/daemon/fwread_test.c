@@ -1,0 +1,416 @@
+/* The daemon's reader of the diagnostic wl12xx.ko (daemon/fwread.c) against a fake nl80211 peer and a
+   fake debugfs tree, the kernel fixture's way (kernel_fixture.c): socket/bind/sendto/recvfrom/klogctl of
+   the daemon's code land here. The peer answers like the stock 3.0.35 nl80211 + the copy's testmode
+   (family "nl80211" with its "mlme" group; command 45 answered by nested TESTDATA child 3 of 576 bytes:
+   command 10, status 1, address, width, value), or misbehaves as a case asks: a netlink error, another
+   sequence, another family, a short message, a wrong echo, a duplicated attribute, no answer, a slow
+   answer. The worker is the real one (forked by fwr_session_start); the clock is the test's.
+   Build: cc -std=c99 -I../../daemon -I../../wpp fwread_test.c ../../daemon/fwread.c ../../daemon/chsw.c */
+#define _GNU_SOURCE
+#include "../../daemon/fwread.h"
+#include "../../daemon/chsw.h"
+#include <errno.h>
+#include <fcntl.h>
+#include <stdarg.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <linux/netlink.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
+#include <dlfcn.h>
+
+static int passed, failed;
+#define CHECK(name, cond) do { if (cond) { passed++; printf("ok   %s\n", name); } \
+    else { failed++; printf("FAIL %s (line %d)\n", name, __LINE__); } } while (0)
+
+/* ---- the daemon's services fwread.c uses (storage.c, daemon.c, wpp) */
+static char rows[64][400];
+static int nrows;
+int note(const char *fmt, ...)
+{
+    va_list ap;
+    va_start(ap, fmt);
+    if (nrows < 64)
+        vsnprintf(rows[nrows++], sizeof rows[0], fmt, ap);
+    va_end(ap);
+    return 1;
+}
+const char *setting(const char *name, const char *fallback)
+{
+    const char *v = getenv(name);
+    return v && *v ? v : fallback;
+}
+int read_text(const char *path, char *buf, size_t cap)
+{
+    int fd = open(path, O_RDONLY);
+    if (fd < 0)
+        return -1;
+    ssize_t n = read(fd, buf, cap - 1);
+    close(fd);
+    if (n < 0)
+        return -1;
+    buf[n] = 0;
+    return (int)n;
+}
+static long long now_ms;
+int64_t wpp_now_ms(void) { return now_ms; }
+static const char *row_with(const char *prefix)
+{
+    for (int i = nrows - 1; i >= 0; i--)
+        if (!strncmp(rows[i], prefix, strlen(prefix)))
+            return rows[i];
+    return NULL;
+}
+
+/* ---- the fake nl80211 peer: one socketpair stands for the worker's netlink socket */
+enum { FAMILY = 0x1c, MLME = 3 };
+static int nl_fd = -1, nl_peer = -1;
+static const char *mode = "ok"; /* set before fwr_session_start: the forked worker keeps it */
+static unsigned value = 0x1800;
+static void p16(uint8_t *p, unsigned v) { p[0] = v & 255; p[1] = v >> 8; }
+static void p32(uint8_t *p, uint32_t v) { p16(p, v & 0xffff); p16(p + 2, v >> 16); }
+static unsigned g16(const uint8_t *p) { return p[0] | p[1] << 8; }
+static uint32_t g32(const uint8_t *p) { return p[0] | p[1] << 8 | p[2] << 16 | (uint32_t)p[3] << 24; }
+
+int socket(int family, int type, int protocol)
+{
+    static int (*real)(int, int, int);
+    if (!real)
+        real = dlsym(RTLD_NEXT, "socket");
+    if (family == AF_NETLINK && protocol == 16) {
+        int sv[2];
+        if (socketpair(AF_UNIX, SOCK_DGRAM | (type & SOCK_CLOEXEC), 0, sv))
+            return -1;
+        nl_fd = sv[0];
+        nl_peer = sv[1];
+        return sv[0];
+    }
+    return real(family, type, protocol);
+}
+int bind(int fd, const struct sockaddr *a, socklen_t n)
+{
+    static int (*real)(int, const struct sockaddr *, socklen_t);
+    if (!real)
+        real = dlsym(RTLD_NEXT, "bind");
+    return fd == nl_fd ? 0 : real(fd, a, n);
+}
+/* an answer for the request in q (the kernel's: synchronous, before sendto returns) */
+static size_t answer(const uint8_t *q, size_t n, uint8_t *out)
+{
+    uint32_t seq = g32(q + 8);
+    if (g16(q + 4) == 0x10) { /* CTRL_CMD_GETFAMILY */
+        memset(out, 0, 64);
+        p16(out + 4, 0x10), p32(out + 8, seq), out[16] = 1 /* NEWFAMILY */, out[17] = 2;
+        p16(out + 20, 6), p16(out + 22, 1), p16(out + 24, FAMILY);              /* CTRL_ATTR_FAMILY_ID */
+        p16(out + 28, 28), p16(out + 30, 7 | 0x8000);                           /* CTRL_ATTR_MCAST_GROUPS */
+        p16(out + 32, 24), p16(out + 34, 1);                                    /* group 1 */
+        p16(out + 36, 9), p16(out + 38, 1), memcpy(out + 40, "mlme", 5);        /* its name */
+        p16(out + 48, 8), p16(out + 50, 2), p32(out + 52, MLME);                /* its id */
+        p32(out, 56);
+        return 56;
+    }
+    if (n != 48 || g16(q + 4) != FAMILY || q[16] != 45 || g32(q + 24) != 0 /* phy0 */ || g32(q + 36) != 2)
+        return 0;
+    unsigned sel = g32(q + 44) - 0xf0;
+    if (!strcmp(mode, "error")) {
+        memset(out, 0, 36);
+        p32(out, 36), p16(out + 4, 2), p32(out + 8, seq), p32(out + 16, (uint32_t)-ENODEV);
+        memcpy(out + 20, q, 16);
+        return 36;
+    }
+    if (!strcmp(mode, "silent"))
+        return 0;
+    if (!strncmp(mode, "slow", 4))
+        usleep(6000);
+    size_t len = 20 + 4 + 4 + 576;
+    memset(out, 0, len + 8);
+    p32(out, (uint32_t)len), p16(out + 4, !strcmp(mode, "family") ? FAMILY + 1 : FAMILY);
+    p32(out + 8, !strcmp(mode, "seq") ? seq + 1 : seq);
+    out[16] = 45;
+    p16(out + 20, 4 + 4 + 576), p16(out + 22, 69 | 0x8000);
+    p16(out + 24, 4 + 576), p16(out + 26, 3);
+    uint8_t *d = out + 28;
+    p16(d, 10), p16(d + 2, 1), p32(d + 4, fwr_addr[sel < 7 ? sel : 0] + !strcmp(mode, "echo")), p32(d + 8, fwr_width[sel < 7 ? sel : 0]);
+    p32(d + 12, value);
+    if (!strcmp(mode, "short"))
+        return 40;
+    return len;
+}
+ssize_t sendto(int fd, const void *buf, size_t n, int flags, const struct sockaddr *to, socklen_t tl)
+{
+    static ssize_t (*real)(int, const void *, size_t, int, const struct sockaddr *, socklen_t);
+    if (!real)
+        real = dlsym(RTLD_NEXT, "sendto");
+    if (fd != nl_fd)
+        return real(fd, buf, n, flags, to, tl);
+    uint8_t out[1024];
+    size_t m = answer(buf, n, out);
+    if (m && write(nl_peer, out, m) != (ssize_t)m)
+        return -1;
+    return (ssize_t)n;
+}
+ssize_t recvfrom(int fd, void *buf, size_t n, int flags, struct sockaddr *from, socklen_t *fl)
+{
+    static ssize_t (*real)(int, void *, size_t, int, struct sockaddr *, socklen_t *);
+    if (!real)
+        real = dlsym(RTLD_NEXT, "recvfrom");
+    if (fd != nl_fd)
+        return real(fd, buf, n, flags, from, fl);
+    ssize_t got = real(fd, buf, n, flags, NULL, NULL);
+    if (from && fl && *fl >= sizeof(struct sockaddr_nl)) {
+        struct sockaddr_nl k = {.nl_family = AF_NETLINK, .nl_pid = !strcmp(mode, "sender") ? 4242 : 0};
+        memcpy(from, &k, sizeof k);
+        *fl = sizeof k;
+    }
+    return got;
+}
+ssize_t recv(int fd, void *buf, size_t n, int flags) { return recvfrom(fd, buf, n, flags, NULL, NULL); }
+static const char *klog = "";
+int klogctl(int type, char *buf, int len)
+{
+    if (type != 3)
+        return -1;
+    int n = (int)strlen(klog) < len ? (int)strlen(klog) : len;
+    memcpy(buf, klog, (size_t)n);
+    return n;
+}
+
+/* ---- the fake debugfs and sysfs */
+static char root[256];
+static void put_file(const char *rel, const void *data, size_t n)
+{
+    char path[512], dir[600];
+    snprintf(path, sizeof path, "%s/%s", root, rel);
+    snprintf(dir, sizeof dir, "mkdir -p \"$(dirname '%s')\"", path);
+    if (system(dir)) {}
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0 || write(fd, data, n) != (ssize_t)n)
+        abort();
+    close(fd);
+}
+static void node(uint32_t feat, uint32_t serial, uint32_t n_done)
+{
+    uint8_t b[132] = {0};
+    memcpy(b, "WTR2", 4);
+    p32(b + 4, 1), p32(b + 8, 1000), p32(b + 12, feat), p32(b + 16, serial), p32(b + 20, 990);
+    p32(b + 28, n_done), p32(b + 56, n_done); /* n; bucket 0 (success) */
+    p32(b + 96, 3 * n_done), p32(b + 104, 7), p32(b + 112, 4); /* residence sum, max; oldest age */
+    put_file("debug/ieee80211/phy0/wl12xx/txdiag_v2", b, sizeof b);
+}
+
+static void run_for(long long ms)
+{
+    for (long long end = now_ms + ms; now_ms < end; now_ms += 10) {
+        int64_t until = now_ms + 1000;
+        fwr_tick(now_ms, &until);
+        usleep(1000); /* 10 ms of the test's clock per real ms: the worker answers within microseconds */
+    }
+}
+static int count_rows(const char *prefix)
+{
+    int n = 0;
+    for (int i = 0; i < nrows; i++)
+        n += !strncmp(rows[i], prefix, strlen(prefix));
+    return n;
+}
+static void session(const char *m)
+{
+    static char dbg[300];
+    snprintf(dbg, sizeof dbg, "%s/debug", root);
+    mode = m;
+    nrows = 0;
+    fwr_session_start(dbg, "phy0");
+}
+
+int main(void)
+{
+    uint8_t buf[2048];
+    uint32_t v = 0;
+    /* ---- the request and the answer, byte for byte */
+    size_t n = fwr_request(buf, sizeof buf, 41, 7, 2, FWR_GATE);
+    static const uint8_t want[48] = {0x30, 0, 0, 0, 0x29, 0, 1, 0, 7, 0, 0, 0, 0, 0, 0, 0, 0x2d, 0, 0, 0, 8, 0, 1, 0,
+                                     2, 0, 0, 0, 0x14, 0, 0x45, 0x80, 8, 0, 1, 0, 2, 0, 0, 0, 8, 0, 4, 0, 0xf0, 0, 0, 0};
+    CHECK("request: 48 bytes, command 45, WIPHY, nested TESTDATA (interrogate, selector 0xf0)", n == 48 && !memcmp(buf, want, 48));
+    CHECK("request: an unknown field is refused", fwr_request(buf, sizeof buf, 41, 7, 2, 7) == 0);
+    uint8_t q[48], a[700];
+    fwr_request(q, sizeof q, FAMILY, 9, 0, FWR_GATE); /* phy0 */
+    mode = "ok", value = 0x1800;
+    size_t m = answer(q, 48, a);
+    CHECK("answer: the field's value", !fwr_reply(a, m, FAMILY, 9, FWR_GATE, &v) && v == 0x1800);
+    const char *bad[] = {"seq", "family", "short", "echo"};
+    for (unsigned i = 0; i < 4; i++) {
+        mode = bad[i];
+        m = answer(q, 48, a);
+        char name[96];
+        snprintf(name, sizeof name, "answer refused: %s", bad[i]);
+        CHECK(name, fwr_reply(a, m, FAMILY, 9, FWR_GATE, &v) == 1);
+    }
+    mode = "error", m = answer(q, 48, a);
+    CHECK("answer: the kernel's netlink error comes back as its errno", fwr_reply(a, m, FAMILY, 9, FWR_GATE, &v) == -ENODEV);
+    mode = "ok", m = answer(q, 48, a);
+    uint8_t c[700];
+    memcpy(c, a, m);
+    p16(c + 28 + 2, 1); /* status 0 instead of 1: the command failed */
+    c[28 + 2] = 0;
+    CHECK("answer refused: command status not success", fwr_reply(c, m, FAMILY, 9, FWR_GATE, &v) == 1);
+    memcpy(c, a, m);
+    p16(c + 24, 4 + 575);
+    CHECK("answer refused: data not 576 bytes", fwr_reply(c, m, FAMILY, 9, FWR_GATE, &v) == 1);
+    memcpy(c, a, m);
+    p32(c, (uint32_t)m + 4);
+    CHECK("answer refused: length beyond the datagram", fwr_reply(c, m, FAMILY, 9, FWR_GATE, &v) == 1);
+    memcpy(c, a, m);
+    c[16] = 46;
+    CHECK("answer refused: another command", fwr_reply(c, m, FAMILY, 9, FWR_GATE, &v) == 1);
+    memcpy(c, a, m);
+    p16(c + 24, 0xffff);
+    CHECK("answer refused: an attribute longer than its nest", fwr_reply(c, m, FAMILY, 9, FWR_GATE, &v) == 1);
+    {   /* two TESTDATA attributes */
+        uint8_t d[1400];
+        memcpy(d, a, m);
+        memcpy(d + m, a + 20, m - 20);
+        p32(d, (uint32_t)(m + m - 20));
+        CHECK("answer refused: a repeated attribute", fwr_reply(d, m + m - 20, FAMILY, 9, FWR_GATE, &v) == 1);
+    }
+    fwr_request(q, sizeof q, FAMILY, 9, 0, FWR_STREAK);
+    mode = "ok", value = 0x1207;
+    m = answer(q, 48, a);
+    CHECK("answer: the one-byte streak", !fwr_reply(a, m, FAMILY, 9, FWR_STREAK, &v) && v == 7);
+    CHECK("answer refused: the echo of another field", fwr_reply(a, m, FAMILY, 9, FWR_GATE, &v) == 1);
+
+    /* ---- the node record, the kernel line */
+    struct fwr_diag d;
+    uint8_t rec[132] = {0};
+    memcpy(rec, "WTR2", 4);
+    p32(rec + 12, 0x103), p32(rec + 112, 135);
+    CHECK("node: a record parsed (witness, oldest age)", !fwr_diag_parse(rec, 132, &d) && d.feat == 0x103 && d.oldest == 135);
+    CHECK("node: short or not ours refused", fwr_diag_parse(rec, 131, &d) && (rec[0] = 'X', fwr_diag_parse(rec, 132, &d)));
+    struct fwr_peer p;
+    const char *log = "<6>wl12xx: x\n<4>waa_peer hlid=1 aid=1 ac_bytes=00000000 sp=0 wmm=1\n<4>waa_peer hlid=2 aid=3 ac_bytes=01010000 sp=2 wmm=1\n<6>y\n";
+    CHECK("peer: the newest line (BE BK VI VO bytes, max SP, WME)", !fwr_peer_parse(log, strlen(log), &p) && p.hlid == 2 &&
+          p.aid == 3 && p.ac[0] == 0 && p.ac[1] == 0 && p.ac[2] == 1 && p.ac[3] == 1 && p.sp == 2 && p.wmm == 1);
+    CHECK("peer: none, or a broken line", fwr_peer_parse("abc", 3, &p) && fwr_peer_parse("waa_peer hlid=x", 15, &p));
+
+    /* ---- the cost breaker */
+    struct fwr_cost k = {0};
+    unsigned p99, max;
+    int b = 0;
+    for (int i = 0; i < 120; i++)
+        b |= fwr_cost_read(&k, 800 + i);
+    CHECK("cost: 120 reads under 2 ms: no breach, 2 Hz", !b && !fwr_cost_minute(&k, &p99, &max) && k.mode == FWR_FAST && p99 == 918 && max == 919);
+    b = fwr_cost_read(&k, 5200);
+    CHECK("cost: one read over 5 ms: once a minute", b && k.mode == FWR_SLOW && !strcmp(k.why, "slow"));
+    CHECK("cost: that minute's p99 is not a second breach", !fwr_cost_minute(&k, &p99, &max) && k.mode == FWR_SLOW && p99 == 5200);
+    fwr_cost_read(&k, 2500);
+    CHECK("cost: a minute whose p99 is over 2 ms: the second breach stops the reads", fwr_cost_minute(&k, &p99, &max) && k.mode == FWR_OFF);
+    struct fwr_cost t = {0};
+    CHECK("cost: a read without an answer breaches", fwr_cost_read(&t, -1) && t.mode == FWR_SLOW && !strcmp(t.why, "timeout"));
+
+    /* ---- the gate's minute */
+    struct fwr_gate g = {.last = -1};
+    uint32_t words[] = {0, 0x800, 0x1800, 0, 0x1000};
+    for (unsigned i = 0; i < 5; i++)
+        fwr_gate_sample(&g, 500 * i, 1, words[i]);
+    fwr_gate_sample(&g, 2500, 0, 0);
+    fwr_gate_sample(&g, 3000, 1, 0);
+    CHECK("gate: set 3 of 5, 1000 ms set, 3 edges, bits 11 and 12, one error (its interval unknown)",
+          g.n == 6 && g.set == 3 && g.set_ms == 1000 && g.edges == 3 && g.bits == 3 && g.err == 1);
+
+    /* ---- sessions through the real worker against the fake peer and node */
+    snprintf(root, sizeof root, "/tmp/fwread-test-%d", getpid());
+    char sys[300], radio[300];
+    snprintf(sys, sizeof sys, "%s/sys", root);
+    snprintf(radio, sizeof radio, "%s/radio", root);
+    setenv("WAA_IEEE80211_SYS", sys, 1);
+    setenv("WAA_RADIO_DIR", radio, 1);
+    put_file("sys/phy0/index", "0\n", 2);
+    char pickf[300], bootf[300];
+    snprintf(pickf, sizeof pickf, "%s/cmutune-radio", root);
+    snprintf(bootf, sizeof bootf, "%s/boot_id", root);
+    setenv("WAA_RADIO_PICK", pickf, 1);
+    setenv("WAA_BOOT_ID", bootf, 1);
+    put_file("cmutune-radio", "radio_pick driver=diag reason=armed out=1\n", 41);
+    put_file("boot_id", "0123abcd-0000-4000-8000-000000000001\n", 37);
+    const char *st = "cmutune-radio 1\nboot=0123abcd-0000-4000-8000-000000000001\nout=1\nretired=-\n";
+    put_file("radio/state", st, strlen(st));
+    now_ms = 100000;
+    session("ok");
+    CHECK("radio_pick: the selector's line and the record's retirement, once", count_rows("radio_pick ") == 1 &&
+          !strcmp(row_with("radio_pick "), "radio_pick driver=diag reason=armed out=1 retired=-"));
+    CHECK("stock driver (no node): no worker, no rows", !count_rows("fwgate") && (fwr_minute_rows(), !count_rows("fwgate")));
+    fwr_session_end();
+    node(0x103, 5, 10);
+    value = 0x800;
+    session("ok");
+    run_for(60000);
+    fwr_minute_rows();
+    const char *r = row_with("fwgate ");
+    CHECK("2 Hz gate reads for a minute: about 120 answered, all set, cost measured", r && strstr(r, " set=") &&
+          strstr(r, "mode=2hz") && strstr(r, "to=0") && strstr(r, "err=0"));
+    if (r) printf("     %s\n", r);
+    int answered = 0;
+    if (r)
+        sscanf(strstr(r, "n="), "n=%d", &answered);
+    CHECK("2 Hz: 110-125 gate samples in a minute", answered >= 110 && answered <= 125);
+    r = row_with("txq ");
+    CHECK("node every 10 s read into the minute's txq row (witness 0x103 allows reads)", r && strstr(r, "txq n=") && strstr(r, "old_ms=40"));
+    if (r) printf("     %s\n", r);
+    {
+        long long a[2] = {100, 100}, b2[2] = {200, 100}, c2[2] = {300, 200};
+        char confirm[300], text[80] = "";
+        snprintf(confirm, sizeof confirm, "%s/radio/confirm", root);
+        CHECK("confirm due: the copy runs, nothing confirmed yet", fwr_confirm_due());
+        fwr_confirm("sta1", a);
+        fwr_confirm("sta2", b2);
+        fwr_confirm("sta2", b2);
+        CHECK("confirm: not on a new station, not without traffic both ways", access(confirm, F_OK) && !count_rows("radio_confirm"));
+        fwr_confirm("sta2", c2);
+        CHECK("confirm: rx and tx risen on the same station with the witness 0x103: boot= written, one row",
+              read_text(confirm, text, sizeof text) > 0 && !strcmp(text, "boot=0123abcd-0000-4000-8000-000000000001\n") &&
+              count_rows("radio_confirm witness=100") == 1 && !fwr_confirm_due());
+        fwr_confirm("sta2", (long long[2]){400, 300});
+        CHECK("confirm: once a boot", count_rows("radio_confirm") == 1);
+    }
+    char gate[64];
+    CHECK("stall: the gate samples of its seconds", fwr_stall_gate(gate, sizeof gate, now_ms - 3000, now_ms) >= 5 && strchr(gate, '1'));
+    fwr_session_end();
+    node(0x003, 5, 10); /* another image cached */
+    session("ok");
+    run_for(5000);
+    fwr_minute_rows();
+    r = row_with("fwgate ");
+    CHECK("an image that is not the pinned one: no fixed read at all", r && strstr(r, "n=0/0") && strstr(r, "ready=0"));
+    fwr_session_end();
+    node(0x103, 5, 10);
+    session("silent");
+    run_for(1500);
+    CHECK("no answer in 1 s: a breach row, once a minute from then on", count_rows("fwread breach=timeout mode=1min") == 1);
+    fwr_minute_rows();
+    r = row_with("fwgate ");
+    CHECK("the timeout counted, one outstanding request at a time", r && strstr(r, "to=1") && strstr(r, "mode=1min"));
+    fwr_session_end();
+    session("slow");
+    run_for(70000);
+    CHECK("a read over 5 ms: the second breach ends the reads for the boot", count_rows("fwread breach=slow") == 1);
+    fwr_minute_rows();
+    r = row_with("fwgate ");
+    CHECK("reads off for the boot", r && strstr(r, "mode=off"));
+    fwr_session_end();
+    session("ok");
+    run_for(5000);
+    fwr_minute_rows();
+    r = row_with("fwgate ");
+    CHECK("a new session keeps the boot's breaker: nothing asked", r && strstr(r, "n=0/0") && strstr(r, "mode=off"));
+    fwr_session_end();
+
+    printf("%d passed, %d failed\n", passed, failed);
+    char rm[300];
+    snprintf(rm, sizeof rm, "rm -rf '%s'", root);
+    if (system(rm)) {}
+    return failed != 0;
+}

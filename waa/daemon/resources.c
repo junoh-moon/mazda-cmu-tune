@@ -695,8 +695,8 @@ static int fw_read(struct fw *f)
     if (!*wl.debugfs)
         return 0;
     snprintf(path, sizeof path, "%s/ieee80211/%s/wl12xx/driver_state", wl.debugfs, wl.phy);
-    if (read_text(path, text, sizeof text) <= 0)
-        return 0;
+    if (fwr_read_file(path, text, sizeof text) <= 0)
+        return 0; /* also a read the driver holds (a recovery): this sample is missing */
     for (char *save, *l = strtok_r(text, "\n", &save); l; l = strtok_r(NULL, "\n", &save)) {
         char *v = strstr(l, " = ");
         if (!v)
@@ -788,7 +788,7 @@ static int fws_read(int64_t now, int stall)
     for (unsigned i = 0; i < FWS_N; i++) {
         fws.v[i] = -1;
         if (snprintf(path, sizeof path, "%s/ieee80211/%s/wl12xx/%s", wl.debugfs, wl.phy, fws_file[i]) <
-                (int)sizeof path && read_text(path, text, sizeof text) > 0)
+                (int)sizeof path && fwr_read_file(path, text, sizeof text) > 0)
             fws.v[i] = strtoll(text, NULL, 10), any = 1;
     }
     if (!any)
@@ -1067,6 +1067,10 @@ struct stall {
     unsigned aps;                 /* reads with the host's ap_ps_map set */
     long long fx0[FWS_N];         /* the chip's statistics at the start (-1 unread) */
     char fx[64];                  /* end minus start, "-" when no fresh read at the end */
+    /* the gate word's samples from 1 s before the stall to its end (diagnostic driver; fwread.c), taken when it
+       ends: the ring holds about 32 s and the row is written at the minute's end. 2 Hz: a capped stall's 16 s and
+       the second before it. */
+    char gate[34];
 };
 static struct {
     int on, hold, fw_due;
@@ -1148,6 +1152,8 @@ static void stall_end(int64_t now, const char *why, const struct tcp_now *t)
     s->ina[0] = st.sta0[2];
     s->ina[1] = sta[2];
     strcpy(s->fx, "-");
+    if (fwr_stall_gate(s->gate, sizeof s->gate, s->at - 1000, s->at + s->ms) <= 0)
+        strcpy(s->gate, "-");
     if (s->ms >= STALL_QUIET_MS && fws_read(now, 1)) {
         char *o = s->fx;
         for (unsigned i = 0; i < FWS_N; i++) {
@@ -1264,15 +1270,11 @@ static void stall_rows(void)
         }
     for (unsigned i = 0; i < st.nkept; i++) {
         const struct stall *s = &st.kept[i];
-        /* the gate word's samples from 1 s before the stall to its end (diagnostic driver; fwread.c) */
-        char gate[34]; /* 2 Hz: a capped stall's 16 s and the second before it */
-        if (fwr_stall_gate(gate, sizeof gate, s->at - 1000, s->at + s->ms) <= 0)
-            strcpy(gate, "-");
         note("stall at=%lld ms=%lld end=%s tcp=%u/%u/%u dr=%u/%u ar=%u/%u una=%u/%u ps=%s fw=%d/%d/%d bt=%u/%u "
              "sta=%lld/%lld ina=%lld/%lld psi=%s aps=%u fx=%s gate=%s",
              s->at, s->ms, s->end, s->bo, s->rtm, s->rtx, s->dr[0], s->dr[1], s->ar[0], s->ar[1], s->una[0],
              s->una[1], *s->ps ? s->ps : "-", s->fw[0], s->fw[1], s->hq, s->bt, s->reads, s->sr, s->sf,
-             s->ina[0], s->ina[1], *s->psi ? s->psi : "-", s->aps, s->fx, gate);
+             s->ina[0], s->ina[1], *s->psi ? s->psi : "-", s->aps, s->fx, s->gate);
     }
     st.nkept = 0;
 }

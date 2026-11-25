@@ -1191,7 +1191,7 @@ class Storage(unittest.TestCase):
         (proc / "net/netstat").write_text(
             "TcpExt: TCPTimeouts TCPSpuriousRTOs TCPDSACKRecv TCPLossUndo\nTcpExt: 10 1 2 3\n")
         dbg = self.root / "debug"
-        (dbg / "ieee80211/phy0/wl12xx").mkdir(parents=True)
+        (dbg / "ieee80211/phy0/wl12xx").mkdir(parents=True, exist_ok=True)
         sta = dbg / "ieee80211/phy0/netdev:wlan0/stations/7a:11:22:33:44:55"
         sta.mkdir(parents=True)
         (sta / "flags").write_text("AUTH\nASSOC\nAUTHORIZED\nWME\n")
@@ -1283,6 +1283,30 @@ class Storage(unittest.TestCase):
         # once a session the connection's TCP options on the active resources row
         self.assertRegex(next(r for r in rows if r.startswith("resources transport=wireless sample=active")),
                          r" tcpopt=\S+$")
+
+    def test_an_early_stall_keeps_its_gate_samples(self):
+        """With the diagnostic driver every stall row ends with the coexistence gate's 2 Hz samples from 1 s before
+        the stall to its end (fwread.c). The ring holds 64 samples, about 32 s, and the rows are written at the
+        minute's end: a stall in the minute's first half found its samples gone (gate=-). The samples are kept
+        with the stall when it ends. storage_fixture.c FIXTURE_NL80211 answers every gate read (word clear)."""
+        node = bytearray(132)
+        node[0:4] = b"WTR2"
+        node[12:16] = (0x103).to_bytes(4, "little")  # the pinned stock image cached: the reads are allowed
+        (self.root / "debug/ieee80211/phy0/wl12xx").mkdir(parents=True)
+        (self.root / "debug/ieee80211/phy0/wl12xx/txdiag_v2").write_bytes(node)
+        (self.root / "sys/phy0").mkdir(parents=True)
+        (self.root / "sys/phy0/index").write_text("0\n")
+        marks, who, rows = self.tcp_stall_session("disconnected", {
+            "FIXTURE_NL80211": "1", "WAA_IEEE80211_SYS": str(self.root / "sys"), "WAA_RADIO_PICK": "/nonexistent"})
+        self.assertTrue(any(r.startswith("fwgate n=") for r in rows), rows)
+        stalls = [r for r in rows if r.startswith("stall ")]
+        self.assertEqual(len(stalls), 3, rows)
+        gates = [r.rsplit(" gate=", 1)[1] for r in stalls]
+        # held 10.2-12.0 s and lost 20.4-23.5 s: more than 32 s before the minute's rows; the capped one 40-56 s
+        held, lost, capped = gates
+        self.assertTrue(4 <= len(held) <= 6 and set(held) == {"0"}, stalls[0])
+        self.assertTrue(7 <= len(lost) <= 10 and set(lost) == {"0"}, stalls[1])
+        self.assertTrue(30 <= len(capped) <= 33 and set(capped) == {"0"}, stalls[2])
 
     def test_chip_statistics_missing(self):
         """A driver without fw-statistics: n/a, the stall rows as before."""

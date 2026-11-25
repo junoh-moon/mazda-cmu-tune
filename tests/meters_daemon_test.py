@@ -892,9 +892,20 @@ def background_test(exe, tmp):
             check(not os.path.exists(os.path.join(tmp, 'st_' + name)), f'{name}: stopped during the boot delay: no state-file write')
 
 
+def fuel_chart_test(exe):
+    """Use the daemon's real minute length without coupling the writer to WebSocket reads."""
+    r = subprocess.run([exe], capture_output=True, text=True, check=True)
+    before, after = (json.loads(line) for line in r.stdout.splitlines())
+    minutes = list(range(6, 35))
+    check(before['bars'] == minutes + [None] and after['bars'] == minutes + [35],
+          f'30 one-minute bars in order, with a 900 ms writer pause and a new current minute ({after["bars"]})')
+    check(before['coarse'] == after['coarse'] == [None] * 4 + [0.0, 3.5],
+          f'coarse history includes five idle minutes and the last partial five-minute block ({after["coarse"]})')
+
+
 def fuel_test(exe, tmp):
-    """FUEL: the counters from the SMDB, the values and the minute chart, the fuel cut, TOTAL AVG from the
-    stock EEM copy and the calibration log. Minutes are 500 ms here (--minute-ms), reports every 3 s."""
+    """FUEL: the counters from the SMDB, the values, the fuel cut, TOTAL AVG from the stock EEM copy,
+    and the calibration log. Reports every 3 s."""
     shm = os.path.join(tmp, 'smdb_fuel'); hshm = os.path.join(tmp, 'smdb_fuel_hist'); vshm = os.path.join(tmp, 'smdb_fuel_vdm')
     log = os.path.join(tmp, 'log_fuel')
     db = Smdb(shm)
@@ -907,7 +918,7 @@ def fuel_test(exe, tmp):
     s = socket.socket(); s.bind(('127.0.0.1', 0)); port = s.getsockname()[1]; s.close()
     d = subprocess.Popen([exe, '--shm', shm, '--shm-history', hshm, '--shm-vdm', vshm, '--port', str(port), '--log', log,
                           '--state', os.path.join(tmp, 'st_fuel'), '--pid', os.path.join(tmp, 'pid_fuel'),
-                          '--dbus', os.path.join(tmp, 'nobus'), '--idle-after-ms', '0', '--minute-ms', '500', '--report-ms', '3000'])
+                          '--dbus', os.path.join(tmp, 'nobus'), '--idle-after-ms', '0', '--report-ms', '3000'])
     ctr = {'f': 0, 'o': 0, 'k': 0}   # the ECU's rolling counters: 0..254, then 0 (the stock trip code wraps at 255)
     shown = {'f': 0, 'o': 0}         # what VDM wrote
 
@@ -974,12 +985,6 @@ def fuel_test(exe, tmp):
               f'DRIVE AVG = all distance / all fuel, the idle included ({f1 and f1["avg"]})')
         check(f1 is not None and f1['inst'] is not None and abs(f1['inst'] - want) < 0.5, f'INSTANT over the last seconds ({f1 and f1["inst"]} vs {want:.2f})')
         check(f1 is not None and f1['cutpct'] == 0.0, f'CUT 0 % without a cut ({f1 and f1["cutpct"]})')
-        bars = f1['bars'] if f1 else []
-        check(len(bars) == 30 and all(b is not None and 5.5 < b < 10.5 for b in bars[:29]) and (bars[29] is None or 5.5 < bars[29] < 10.5),
-              f'30 one-minute bars, each distance / fuel of its minute; the current one may have just begun ({bars})')
-        cs = f1['coarse'] if f1 else []
-        check(len(cs) == 6 and cs[0] is None and cs[5] is not None and 5.5 < cs[5] < 10.5 and all(c is None or 0 <= c < 10.5 for c in cs),
-              f'five-minute blocks before them; the idle minutes pull theirs down ({cs})')
         # fuel cut: no fuel count for 1.5 s while moving above 1200 rpm and 15 km/h, the Odocount advancing
         ws.latest()
         cut_seen, k, t_last = False, 0, time.time()   # the last fuel count was the step before
@@ -1851,6 +1856,9 @@ def main():
     tmp = tempfile.mkdtemp(prefix='cmumeters-test-')
     exe = os.path.join(tmp, 'cmumetersd')
     extra = os.environ.get('METERS_CFLAGS', '').split()   # e.g. -g -fsanitize=address,undefined
+    cc = ['gcc', '-std=gnu99', '-O2', '-Wall', '-Wextra', '-Werror'] + extra
+    chart_exe = os.path.join(tmp, 'fuel_chart')
+    subprocess.check_call(cc + ['-o', chart_exe, os.path.join(REPO, 'tests', 'meters_fuel_chart_test.c'), '-lm'])
     if os.environ.get('METERS_EXE'):
         # a prebuilt binary, e.g. the ARM release build run by qemu on the firmware's libraries:
         #   METERS_EXE=out/cmutune/meters/cmumetersd METERS_RUN="qemu-arm-static -L <rootfs>"
@@ -1861,7 +1869,7 @@ def main():
             w.write('#!/bin/sh\nexec ' + shlex.join(run + [os.path.abspath(os.environ['METERS_EXE'])]) + ' "$@"\n')
         os.chmod(wrapper, 0o755)
     else:
-        subprocess.check_call(['gcc', '-std=gnu99', '-O2', '-Wall', '-Wextra', '-Werror'] + extra + ['-o', exe,
+        subprocess.check_call(cc + ['-o', exe,
                                os.path.join(REPO, 'meters/daemon/cmumetersd.c'), '-lm'])
     shm = os.path.join(tmp, 'smdb')
     log = os.path.join(tmp, 'logs', 'meters.txt'); state = os.path.join(tmp, 'meters', 'state.txt')   # folders not created here
@@ -2212,6 +2220,7 @@ def main():
     background_test(exe, tmp)
     downshift_test(exe, tmp)
     downshift_replay_test(exe, tmp)
+    fuel_chart_test(chart_exe)
     fuel_test(exe, tmp)
     fuel_no_odo_test(exe, tmp)
     fuel_gap_test(exe, tmp)

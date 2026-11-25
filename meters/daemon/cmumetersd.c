@@ -2912,8 +2912,12 @@ int main(int argc, char **argv)
     g_period_ms = period;
     started = now_ms();
     g_flash_after = started + (uint64_t)(idle_after > 0 ? idle_after : 0);
-    logf_("start port=%d period=%dms idle_after=%ldms report=%ldms shm=%s%s", port, period, idle_after, report_ms, g_cur.path,
-          tries ? " (after a busy port)" : "");
+    {   /* the start line marks the boot in all three logs (their times are ms since boot) */
+        char sline[700];
+        snprintf(sline, sizeof sline, "start port=%d period=%dms idle_after=%ldms report=%ldms shm=%s%s", port, period, idle_after,
+                 report_ms, g_cur.path, tries ? " (after a busy port)" : "");
+        logf_("%s", sline); slipf_("%s", sline); dsf_("%s", sline);
+    }
 
     while (!g_stop) {
         struct pollfd pf[3 + MAX_CLIENTS];

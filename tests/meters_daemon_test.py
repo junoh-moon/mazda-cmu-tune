@@ -1431,6 +1431,34 @@ def log_files_test(exe, tmp):
           f'logs: below the free-space floor only the pause line is written ({lines[:3]})')
 
 
+def boot_marker_test(exe, tmp):
+    """meters.txt.slip and meters.txt.ds get the start line meters.txt gets (same time, same text) at every
+    daemon start, so their events can be told apart by boot (car log 2026-11-24: slip/ds events at uptime
+    5101 s and 6156 s inside a 3681 s boot, with nothing to say they were earlier boots')."""
+    d0 = os.path.join(tmp, 'bm'); os.makedirs(d0)
+    log = os.path.join(d0, 'meters.txt')
+    for n in range(2):   # two boots (daemon starts)
+        s = socket.socket(); s.bind(('127.0.0.1', 0)); port = s.getsockname()[1]; s.close()
+        d = subprocess.Popen([exe, '--shm', os.path.join(tmp, 'smdb_bm'), '--port', str(port), '--log', log,
+                              '--state', os.path.join(tmp, 'st_bm'), '--pid', os.path.join(tmp, 'pid_bm'),
+                              '--dbus', os.path.join(tmp, 'nobus'), '--idle-after-ms', '0'])
+        try:
+            end = time.time() + 5
+            while time.time() < end and len(re.findall(r'^\d+ start ', open(log).read() if os.path.exists(log) else '', re.M)) <= n:
+                time.sleep(0.05)
+        finally:
+            d.terminate(); d.wait(5)
+    starts = re.findall(r'^\d+ start .*$', open(log).read(), re.M)
+    check(len(starts) == 2, f'boot marker: meters.txt has a start line per daemon start ({starts})')
+    for ext in ('.slip', '.ds'):
+        text = open(log + ext).read() if os.path.exists(log + ext) else ''
+        got = re.findall(r'^\d+ start .*$', text, re.M)
+        same = len(got) == len(starts) and all(a.split(' ', 1)[1] == b.split(' ', 1)[1] and
+                                                abs(int(a.split(' ', 1)[0]) - int(b.split(' ', 1)[0])) <= 50
+                                                for a, b in zip(got, starts))
+        check(same, f'boot marker: meters.txt{ext} has the same start lines at the same time ({text[:200]!r})')
+
+
 def busy_port_test(exe, tmp):
     """A port someone else holds at start: the daemon waits (logging who holds it), then serves."""
     log = os.path.join(tmp, 'log_busy'); shm = os.path.join(tmp, 'smdb_busy')
@@ -2005,6 +2033,7 @@ def main():
     fuel_gap_test(exe, tmp)
     busy_port_test(exe, tmp)
     log_files_test(exe, tmp)
+    boot_marker_test(exe, tmp)
     slip_rows_cap_test(exe, tmp)
     hook_note_test(exe, tmp)
     browser_and_report_test(exe, tmp)

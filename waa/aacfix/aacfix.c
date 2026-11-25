@@ -1038,13 +1038,17 @@ static int cu_thread_locked(void)
     return r ? -1 : 0;
 }
 /* The FIFO emptied and the cushion set to `state` (IDLE at a Stop, a deinit, a retired session; COLLECT at a Start:
- * its statistics begin). Takes g_feed_mx: a hand-off in progress ends first, none starts until the next tick sees the
- * new state, so nothing of an earlier Start is handed after it. g_mx NOT held. */
+ * its statistics begin). Mark IDLE and discard the queue before waiting on g_feed_mx, so only a hand-off already
+ * in progress can delay the flush. g_mx NOT held. */
 static void cu_flush(int state)
 {
+    pthread_mutex_lock(&g_cu_mx);
+    CU.state = CU_IDLE;
+    CU.head = CU.n = 0;
+    pthread_mutex_unlock(&g_cu_mx);
+
     pthread_mutex_lock(&g_feed_mx);
     pthread_mutex_lock(&g_cu_mx);
-    CU.head = CU.n = 0;
     CU.xf = 0, CU.last_len = 0, CU.down = 0, CU.sil_run = 0;
     CU.act_ms = CU.feed_ms = CU.last_in = CU.rep_ms = 0;
     if (CU.st.mode && CU.wide_at) CU.st.wide_ms += mono_ms() - CU.wide_at; /* a Stop closes the stretch in WIDE */

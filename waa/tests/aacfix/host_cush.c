@@ -350,6 +350,79 @@ static void check(int ok, const char *what)
     fails += !ok;
 }
 
+/* The stock player can spend 40 ms refusing a push. Hold its first hand-off until Stop has had
+ * a chance to discard the queue, then count how many pushes the feeder actually made. */
+static pthread_mutex_t stop_mx = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t stop_cv = PTHREAD_COND_INITIALIZER;
+static int stop_hands, stop_release, stop_started;
+
+static int stop_push(void *p, int hp, const uint8_t *d, size_t n, uint32_t lo, uint32_t hi)
+{
+    (void)p; (void)hp; (void)d; (void)n; (void)lo; (void)hi;
+    pthread_mutex_lock(&stop_mx);
+    stop_hands++;
+    pthread_cond_broadcast(&stop_cv);
+    while (!stop_release) pthread_cond_wait(&stop_cv, &stop_mx);
+    pthread_mutex_unlock(&stop_mx);
+    return -2;
+}
+
+static void *stop_feeder(void *arg)
+{
+    cu_tick(arg);
+    return 0;
+}
+
+static void *stop_flush(void *arg)
+{
+    (void)arg;
+    pthread_mutex_lock(&stop_mx);
+    stop_started = 1;
+    pthread_cond_broadcast(&stop_cv);
+    pthread_mutex_unlock(&stop_mx);
+    cu_flush(CU_IDLE);
+    return 0;
+}
+
+static void stop_during_fallback(void)
+{
+    static uint8_t pcm[0x80], unit[UNIT_PCM], out[UNIT_PCM];
+    M.pcm[0] = pcm;
+    n_push = stop_push;
+    g_cu_thread = 1;
+    for (unsigned n = 12; n <= 47; n += 35) {
+        stop_hands = stop_release = stop_started = 0;
+        cu_flush(CU_COLLECT);
+        for (unsigned i = 0; i < n; i++) cu_put(unit, sizeof unit, mono_ms());
+        CU.state = CU_DIRECT;
+        CU.st.fb = 3;
+        pthread_t feeder, stop;
+        if (pthread_create(&feeder, 0, stop_feeder, out)) abort();
+        pthread_mutex_lock(&stop_mx);
+        while (!stop_hands) pthread_cond_wait(&stop_cv, &stop_mx);
+        pthread_mutex_unlock(&stop_mx);
+        if (pthread_create(&stop, 0, stop_flush, 0)) abort();
+        pthread_mutex_lock(&stop_mx);
+        while (!stop_started) pthread_cond_wait(&stop_cv, &stop_mx);
+        pthread_mutex_unlock(&stop_mx);
+        for (int i = 0; i < 200; i++) {
+            pthread_mutex_lock(&g_cu_mx);
+            int stopped = CU.state == CU_IDLE;
+            pthread_mutex_unlock(&g_cu_mx);
+            if (stopped) break;
+            usleep(1000);
+        }
+        pthread_mutex_lock(&stop_mx);
+        stop_release = 1;
+        pthread_cond_broadcast(&stop_cv);
+        pthread_mutex_unlock(&stop_mx);
+        pthread_join(feeder, 0);
+        pthread_join(stop, 0);
+        printf("Stop with %u fallback units: %d stock hand-offs\n", n, stop_hands);
+        check(stop_hands == 1 && CU.n == 0 && CU.state == CU_IDLE, "Stop waits for only the in-flight hand-off");
+    }
+}
+
 /* the link-adaptive cushion (README "Playout cushion": TIGHT at a Start, WIDE around real gaps, back after
  * CU_CLEAN_MS) */
 static void adaptive(const char *const dev[2], char *line, size_t size)
@@ -634,6 +707,7 @@ int main(int argc, char **argv)
         }
         return 0;
     }
+    stop_during_fallback();
     printf(fails ? "CUSH FAIL\n" : "CUSH PASS\n");
     return fails != 0;
 }

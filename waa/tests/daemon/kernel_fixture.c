@@ -258,8 +258,10 @@ static const char *fixture_file(const char *name, const char *sub)
    is the one established connection the kernel knows; an exact TCPDIAG_GETSOCK
    (18) request for exactly that pair (legacy struct inet_diag_req, as the car's
    3.0 kernel takes it; cookie "none") is answered with an inet_diag_msg whose
-   idiag_rqueue is rxq, anything else with NLMSG_ERROR -ENOENT. The reply goes
-   through a Unix datagram pair standing for the netlink socket. */
+   idiag_rqueue is rxq, anything else with NLMSG_ERROR -ENOENT. An optional sixth
+   field, ms since the phone's last data, adds INET_DIAG_INFO (3.0's 104-byte
+   struct tcp_info, only tcpi_last_data_recv set) so the daemon can see a stall.
+   The reply goes through a Unix datagram pair standing for the netlink socket. */
 static int diag_fd = -1, diag_peer = -1;
 
 ssize_t sendto(int fd, const void *buf, size_t n, int flags, const struct sockaddr *to, socklen_t len)
@@ -270,11 +272,12 @@ ssize_t sendto(int fd, const void *buf, size_t n, int flags, const struct sockad
     if (fd < 0 || fd != diag_fd)
         return real(fd, buf, n, flags, to, len);
     const unsigned char *q = buf;
-    uint32_t want_l = 0, want_r = 0, rxq = 0;
+    uint32_t want_l = 0, want_r = 0, rxq = 0, quiet = 0;
     unsigned lport = 0, rport = 0;
     char l[32], r[32];
     FILE *f = __real_fopen(getenv("WAA_TEST_DIAG"), "r");
-    int have = f && fscanf(f, "%31s %u %31s %u %u", l, &lport, r, &rport, &rxq) == 5;
+    int fields = f ? fscanf(f, "%31s %u %31s %u %u %u", l, &lport, r, &rport, &rxq, &quiet) : 0;
+    int have = fields >= 5, info = fields == 6;
     if (f)
         fclose(f);
     if (have) {
@@ -294,8 +297,8 @@ ssize_t sendto(int fd, const void *buf, size_t n, int flags, const struct sockad
     memcpy(&c1, q + 64, 4);
     int match = have && n == 76 && type == 18 && nflags == 1 && q[16] == AF_INET && src == want_l &&
                 dst == want_r && sport == htons(lport) && dport == htons(rport) && c0 == ~0u && c1 == ~0u;
-    unsigned char out[16 + 72] = {0};
-    uint32_t total = match ? 16 + 72 : 16 + 20;
+    unsigned char out[16 + 72 + 4 + 104] = {0};
+    uint32_t total = match ? 16 + 72 + (info ? 4 + 104 : 0) : 16 + 20;
     uint16_t rtype = match ? 18 : 2;
     memcpy(out, &total, 4);
     memcpy(out + 4, &rtype, 2);
@@ -305,6 +308,12 @@ ssize_t sendto(int fd, const void *buf, size_t n, int flags, const struct sockad
         out[17] = 1; /* TCP_ESTABLISHED */
         memcpy(out + 20, q + 20, 48); /* the socket's id, as the kernel answers it (resources.c checks it) */
         memcpy(out + 16 + 56, &rxq, 4);
+        if (info) { /* struct rtattr {len, type 2 INET_DIAG_INFO}, then tcp_info: last_data_recv is word 13 */
+            uint16_t alen = 4 + 104, atype = 2;
+            memcpy(out + 16 + 72, &alen, 2);
+            memcpy(out + 16 + 74, &atype, 2);
+            memcpy(out + 16 + 76 + 13 * 4, &quiet, 4);
+        }
     } else {
         int32_t err = -ENOENT;
         memcpy(out + 16, &err, 4);

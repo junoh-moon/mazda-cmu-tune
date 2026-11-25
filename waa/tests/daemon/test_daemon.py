@@ -2970,6 +2970,33 @@ class Trial(unittest.TestCase):
         self.logged("radio_arm_retired why=no-media seq=1 end=tcp-timeout")
         wait_for(lambda: self.arms() == ["b", "a"], 20)
 
+    def test_radio_arm_b_stall_restarts_the_ap_on_a(self):
+        # B runs; the receiver connection goes quiet for 6 s (TCP_INFO's last_data_recv through the preload's
+        # inet_diag, then data again): resources.c's stall of 5 s or more retires B and the AP starts on A.
+        self.arm_b_boot()
+        self.radio_session_fixture()
+        self.start()
+        self.assertEqual(self.arms(), ["b"])
+        master, link = self.connect()
+        self.addCleanup(os.close, master)
+        self.happy(link)
+        self.logged("transport=wireless sample=active")
+        diag = self.root / "diag"
+        quiet = lambda ms: diag.write_text(f"192.168.53.1 5288 192.168.53.100 50000 0 {ms}\n")
+        quiet(0)
+        time.sleep(1.5)
+        self.assertNotIn("radio_arm_retired", self.log())  # data flows: no stall
+        quiet(6000)
+        time.sleep(1.5)
+        quiet(0)
+        self.logged("radio_arm_retired why=stall seq=1 ms=", timeout=10)
+        ms = int(re.search(r"radio_arm_retired why=stall seq=1 ms=(\d+)", self.log()).group(1))
+        self.assertGreaterEqual(ms, 6000)
+        self.logged("ap_restart why=radio-arm")
+        self.logged("finish reason=radio-arm")
+        wait_for(lambda: self.arms() == ["b", "a"], 20)
+        self.logged("radio_arm arm=a seq=1 reason=retired why=stall")
+
     def test_active_resets_and_quiet_link_stays_serviced(self):
         self.start()
         master, link = self.connect()

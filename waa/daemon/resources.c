@@ -1056,6 +1056,7 @@ static struct {
     long long sum_ms, max_ms;
 } st;
 static char end_reason[32];
+void (*stall_hook)(long long ms);
 
 /* tx_retry_count, tx_retry_failed and inactive_ms of the station (mac80211 debugfs_sta.c of 3.0, the stock
    mac80211.ko's names; the link row's sta= reads the first two too) */
@@ -1135,6 +1136,8 @@ static void stall_end(int64_t now, const char *why, const struct tcp_now *t)
     }
     st.count++;
     st.sum_ms += s->ms;
+    if (stall_hook)
+        stall_hook(s->ms);
     if (s->ms > st.max_ms)
         st.max_ms = s->ms;
     if (s->ms < STALL_QUIET_MS)

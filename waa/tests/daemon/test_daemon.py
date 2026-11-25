@@ -2891,6 +2891,85 @@ class Trial(unittest.TestCase):
         self.assertEqual(self.log().count("rfcomm source=query"), 2)
         self.assertEqual(sum(l.startswith("arm ") for l in self.shim.lines), 2)
 
+    def arm_b_boot(self):
+        """The U-APSD arm (daemon/arm.c): an earlier boot was the passive one and its AP became ready, so this
+        boot is position 1, B."""
+        self.state.mkdir(mode=0o700, exist_ok=True)
+        hist = ",".join(["0"] * 65)
+        (self.state / "ap-arm").write_text(
+            "v=1 boot=00000000-0000-4000-8000-000000000001 seq=0 arm=a pend=0 ready=1 ub=0 ba=1 bb=0 pa=0 pb=0 "
+            f"ga=0 gb=0 la=0 lb=0 sa=0 sb=0 dec=- gp=0 gr=0 h={hist} end\n")
+        (self.state / "ap-arm").chmod(0o600)
+
+    def arms(self):
+        p = self.ap / "arms"
+        return p.read_text().split() if p.exists() else []
+
+    def test_radio_arm_passive_boot_is_on_flash_before_the_ap_starts(self):
+        self.start()
+        self.assertEqual(self.arms(), ["a"])
+        boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+        record = (self.state / "ap-arm").read_text()
+        self.assertTrue(record.startswith(f"v=1 boot={boot} seq=0 arm=a pend=0 "), record)
+        log = self.log()
+        self.assertLess(log.index("radio_arm arm=a seq=0 reason=passive"), log.index("ap_start bds="), log)
+        self.logged("radio_trial arm=a seq=0 boots_a=0 ")
+        wait_for(lambda: " ready=1 " in (self.state / "ap-arm").read_text())
+
+    def test_radio_arm_b_end_restarts_the_ap_on_a_in_the_same_boot(self):
+        # B runs; a session that ends in a way nobody asked for (the phone's connection goes) retires B for
+        # good and the AP starts again on A at once: the phone's next dial is served by A.
+        self.arm_b_boot()
+        self.start()
+        self.assertEqual(self.arms(), ["b"])
+        self.logged("radio_arm arm=b seq=1 reason=sequence")
+        master, link = self.connect()
+        self.addCleanup(os.close, master)
+        tcp = self.happy(link)
+        tcp.close()
+        self.logged("finish reason=disconnected")
+        self.logged("radio_arm_retired why=end seq=1 end=disconnected")
+        self.logged("ap_restart why=radio-arm")
+        wait_for(lambda: self.arms() == ["b", "a"], 20)
+        self.logged("radio_arm arm=a seq=1 reason=retired why=end")
+        self.assertIn("gen=1 why=end seq=1", (self.state / "radio-arm-retired").read_text())
+        self.assertNotIn("offers_stopped", self.log())
+        self.assertNotIn("ap_retry remaining=0", self.log())  # the retry budget is not spent
+        (self.ap / "ready").touch()  # the A start becomes ready
+        m2, l2 = self.connect()
+        self.addCleanup(os.close, m2)
+        self.happy(l2)
+        # never again in this boot, nor after a relaunch of the daemon
+        self.stop_daemon()
+        self.start(bus=False)
+        wait_for(lambda: self.arms()[-1:] == ["a"] and len(self.arms()) == 3, 20)
+
+    def test_radio_arm_b_start_fallback_retires_without_a_restart(self):
+        # ap.sh's own B fallback already runs A within the start: retired, no second start.
+        self.arm_b_boot()
+        (self.ap / "abandon-b").touch()
+        self.start()
+        self.logged("ap radio_arm abandoned=b why=exited")
+        self.logged("radio_arm_retired why=b-exited seq=1")
+        time.sleep(1.5)
+        self.assertEqual(self.arms(), ["b"])
+        self.assertNotIn("ap_restart", self.log())
+
+    def test_radio_arm_b_no_media_after_credentials_retires(self):
+        # the phone got the credentials and never connected (TCP deadline): B is retired, the AP restarts on A
+        self.arm_b_boot()
+        self.use_clock()
+        self.start()
+        master, link = self.connect()
+        self.addCleanup(os.close, master)
+        link.expect(1, 4)
+        link.send(phone.frame(2))  # the phone asks for the credentials (test_pre_active_limit)
+        link.expect(3, 2)
+        self.advance(81)
+        self.logged("finish reason=tcp-timeout")
+        self.logged("radio_arm_retired why=no-media seq=1 end=tcp-timeout")
+        wait_for(lambda: self.arms() == ["b", "a"], 20)
+
     def test_active_resets_and_quiet_link_stays_serviced(self):
         self.start()
         master, link = self.connect()

@@ -126,7 +126,14 @@ check 'phase1 on twice: idempotent' 'echo "$o" | grep -q "phase1: already on"'
 o=$(menu 2)
 check 'profiler off refused while phase1 on' 'echo "$o" | grep -q "turn phase1 off first" && [ "$(m5 "$F/jci/scripts/stage_1.sh")" = "$(want /jci/scripts/stage_1.sh)" ]'
 
+# an image bound this boot whose unbind then fails (the host's umount, not root here, fails for real): the bound
+# view stands in as links into the radio folder, as a bind shows its files
+mkdir -p "$RD/fwroot/ti-connectivity"; cp "$RD/fw-psi.bin" "$RD/fwroot/ti-connectivity/wl128x-fw-4-sr.bin"
+ln -s "$RD/fwroot/ti-connectivity" "$F/lib/firmware/updates/ti-connectivity"
+printf '/dev/x %s none rw,bind 0 0\n' "$F/lib/firmware/updates" > "$F/proc/mounts"
 o=$(menu 4)
+check 'phase1 off with a live bind that does not unmount: no patched byte reachable where the helper looks, said so' '[ ! -e "$F/lib/firmware/updates/ti-connectivity/wl128x-fw-4-sr.bin" ] && echo "$o" | grep -q "WARN: radio"' 'echo "$o"; ls -lR "$F/lib/firmware"'
+rm -rf "$F/lib/firmware/updates" "$F/proc/mounts"
 for p in jci/sm/sm.conf jci/sm/sm_WCP.conf jci/gui/framework/js/Websockets.js data/log/syslog-ng.conf jci/gui/apps/system/js/systemApp.js jci/opera/opera_home/opera.ini jci/mmui/uia/libjciuiasystem.so jci/carplay/blmjcicarplay.so jci/usbmgr/svcjciusbmgr.so etc/syslog-ng/rules/rules.xml jci/gui/framework/js/Log.js jci/gui/common/js/logDefaults.js jci/scripts/start_wifi.sh jci/scripts/check-config.sh; do
     check "phase1 off: $p byte-identical" "same $p"
 done

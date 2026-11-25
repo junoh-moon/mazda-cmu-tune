@@ -625,7 +625,9 @@ opt_state() {
 radio_clean() {
     [ -d "$RADIO" ] && [ "$(item_state radio)" = off ] || return 0
     if [ -f "$RADIO/updates-ours" ] && [ -d "$ROOT$RADIO_UPDATES" ] && [ ! -L "$ROOT$RADIO_UPDATES" ]; then
-        # an image bound this boot: unbound (the driver keeps what it read), then the empty folder of ours goes
+        # an image bound this boot: its file first (out of the helper's reach even if the unmount fails), then
+        # the bind (the driver keeps what it read), then the empty folder of ours
+        rm -rf "$RADIO/fwroot"
         ! awk -v d="$ROOT$RADIO_UPDATES" '$2 == d {f=1} END {exit !f}' "$ROOT/proc/mounts" 2>/dev/null ||
             umount "$ROOT$RADIO_UPDATES" 2>/dev/null
         root_rw

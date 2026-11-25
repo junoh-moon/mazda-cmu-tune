@@ -119,8 +119,14 @@ fw_bind() {   # w_why says which step failed
     mount -o bind "$D/fwroot" "$UPDATES" || return 1
     w_why=bind-md5
     [ "$(md5sum "$UPDATES/ti-connectivity/wl128x-fw-4-sr.bin" 2>/dev/null | cut -c1-32)" = "$w_pin" ] && { w_why=-; return 0; }
-    umount "$UPDATES" 2>/dev/null
     return 1
+}
+# Out of the helper's reach whatever umount does: first the file inside the bound folder (the helper then finds
+# nothing there and takes the stock image), then the bind. 1: something still answers at that path.
+fw_unbind() {
+    rm -f "$D/fwroot/ti-connectivity/wl128x-fw-4-sr.bin"
+    umount "$UPDATES" 2>/dev/null
+    [ ! -e "$UPDATES/ti-connectivity/wl128x-fw-4-sr.bin" ]
 }
 
 # One line for this boot (stdout and /tmp/cmutune-radio, which the wireless daemon reports)
@@ -165,13 +171,23 @@ pick() {
     want_fw
     j_out=$((j_out + 1))
     j_write "$bid" "$j_out" - "$j_stock" "$j_cand" "$w_fw" "$j_bad" || { said stock state-unwritable; return 1; }
-    exec 9>&-
     cut_here 6
-    if [ "$w_fw" != stock ] && ! fw_bind; then w_fw=stock; fi
+    # a bind that failed here never reached the chip: unbound, and the record says stock again so the image is not
+    # charged (a power cut before this rewrite still charges it: an attempt is an attempt). If the unbind fails
+    # too, other bytes may load: kept charged and said.
+    if [ "$w_fw" != stock ] && ! fw_bind; then
+        if fw_unbind; then
+            w_fw=stock
+            j_write "$bid" "$j_out" - "$j_stock" "$j_cand" stock "$j_bad" || :
+        else w_why=$w_why-unbind-failed
+        fi
+    fi
+    exec 9>&-
     cut_here 7
     if ! insmod "$CAND"; then
-        [ "$w_fw" = stock ] || umount "$UPDATES" 2>/dev/null   # never the stock module with a patched image
-        said stock insert-failed; return 1
+        # start_wifi.sh then inserts the stock module: never with a patched image
+        [ "$w_fw" = stock ] || if fw_unbind; then w_fw=stock w_why=-; else w_why=unbind-failed; fi
+        said stock insert-failed "$w_fw" "$w_why"; return 1
     fi
     said diag armed "$w_fw" "$w_why"
 }

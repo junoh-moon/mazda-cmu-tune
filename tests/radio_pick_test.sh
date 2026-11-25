@@ -75,8 +75,17 @@ echo "insmod $b" >> "$CMUTUNE_ROOT/trace"
 SH
 printf '#!/bin/sh\necho "ifconfig $*" >> "$CMUTUNE_ROOT/trace"\n' > "$M/ifconfig"
 # the kernel's bind mount: "mount -o bind SRC DST" shows SRC's files at DST until umount (or the next boot)
-printf '#!/bin/sh\n[ "$1 $2" = "-o bind" ] || exit 1\necho "mount ${3##*/} ${4##*/}" >> "$CMUTUNE_ROOT/trace"\n[ ! -f "$CMUTUNE_ROOT/fail-mount" ] || exit 1\n/bin/cp -r "$3/." "$4/"\n' > "$M/mount"
-printf '#!/bin/sh\necho "umount ${1##*/}" >> "$CMUTUNE_ROOT/trace"\n/usr/bin/find "$1" -mindepth 1 -maxdepth 1 -exec /bin/rm -rf {} +\n' > "$M/umount"
+# (links into SRC, so a file removed in SRC is gone at DST too; fail-umount: the unmount fails, DST stays;
+# corrupt-mount: DST shows other bytes than SRC holds)
+cat > "$M/mount" <<'SH'
+#!/bin/sh
+[ "$1 $2" = "-o bind" ] || exit 1
+echo "mount ${3##*/} ${4##*/}" >> "$CMUTUNE_ROOT/trace"
+[ ! -f "$CMUTUNE_ROOT/fail-mount" ] || exit 1
+if [ -f "$CMUTUNE_ROOT/corrupt-mount" ]; then /bin/cp -r "$3/." "$4/"; /usr/bin/find "$4" -type f -exec sh -c 'echo x >> "$1"' sh {} \;
+else for e in "$3"/*; do /bin/ln -s "$e" "$4/"; done; fi
+SH
+printf '#!/bin/sh\necho "umount ${1##*/}" >> "$CMUTUNE_ROOT/trace"\n[ ! -f "$CMUTUNE_ROOT/fail-umount" ] || exit 1\n/usr/bin/find "$1" -mindepth 1 -maxdepth 1 -exec /bin/rm -rf {} +\n' > "$M/umount"
 chmod +x "$M/mount" "$M/umount"
 chmod +x "$M/insmod" "$M/ifconfig"
 
@@ -260,6 +269,18 @@ fresh; arm; : > "$F/fail-mount"; echo 'fw=psi gen=1 seq=1' > "$WANT"; pick
 check 'want psi, the bind failing: the copy with the stock image, said so' 'grep -q "driver=diag.*fw=stock fwwhy=bind-mount$" "$T/out" && [ -d "$F/sys/module/wl12xx" ]' 'cat "$T/out"'
 fresh; arm; : > "$F/fail-wl12xx-diag.ko"; echo 'fw=tim gen=1 seq=1' > "$WANT"; pick
 check 'want tim, the copy failing to insert: the image unbound again (never the stock module with a patched image)' 'grep -q "driver=stock reason=insert-failed" "$T/out" && [ -z "$(loaded)" ] && grep -q "^umount updates$" "$F/trace"' 'cat "$T/out" "$F/trace"'
+fresh; arm; : > "$F/fail-wl12xx-diag.ko"; : > "$F/fail-umount"; echo 'fw=tim gen=1 seq=1' > "$WANT"; pick
+check 'want tim, the copy failing to insert and the unmount failing too: the image out of reach all the same (the stock module loads the stock image), said fw=stock' 'grep -q "driver=stock reason=insert-failed out=1 fw=stock$" "$T/out" && [ ! -e "$UPD" ]' 'cat "$T/out" "$F/trace"; ls -lR "$F/lib/firmware"'
+fresh; arm; : > "$F/corrupt-mount"; echo 'fw=psi gen=1 seq=1' > "$WANT"; pick
+check 'want psi, the bound bytes not the pin: unbound, the copy with the stock image, said so' 'grep -q "driver=diag.*fw=stock fwwhy=bind-md5$" "$T/out" && [ ! -e "$UPD" ]' 'cat "$T/out" "$F/trace"'
+fresh; arm; : > "$F/corrupt-mount"; : > "$F/fail-umount"; echo 'fw=psi gen=1 seq=1' > "$WANT"; pick
+check 'want psi, other bytes bound and the unmount failing: said what may load (fw=psi, unbind failed), the attempt charged to psi' 'grep -q "driver=diag.*fw=psi fwwhy=bind-md5-unbind-failed$" "$T/out" && [ "$(rec fw)" = psi ]' 'cat "$T/out" "$ST"'
+# a bind that failed before the insertion: the image never reached the chip, so it is not charged
+for f in fail-mount corrupt-mount; do
+    fresh; arm; : > "$F/$f"; echo 'fw=psi gen=1 seq=1' > "$WANT"; pick
+    r1=$(rec fw); rm -f "$F/$f"; boot 2; pick
+    check "want psi, $f: recorded as a stock attempt; next boot (unconfirmed) psi still allowed" '[ "$r1" = stock ] && grep -q "out=2 fw=psi$" "$T/out" && [ "$(rec bad)" = - ]' 'echo "first record fw=$r1"; cat "$T/out" "$ST"'
+done
 # an image that did not come up once is not tried again (its debt): one Wi-Fi start, not two
 fresh; arm; echo 'fw=psi gen=1 seq=1' > "$WANT"; pick
 boot 2; pick

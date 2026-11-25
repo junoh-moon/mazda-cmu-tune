@@ -1287,6 +1287,7 @@ static void tr_put(uint64_t t, int have_thr, double thr, int have_brk, double br
 #define DS_OK_FROM_MS 200         /* ... from this long before b */
 #define DS_OK_PEDAL_MS 400        /* ... and the pedal closed from this long before b */
 #define DS_IDLE_RPM 1300.0        /* below this the idle control holds a free engine up */
+#define DS_IDLE_NEED_RPM 1000.0   /* a need below this is the idling engine coasting down through the ratios, not a shift */
 #define DS_RING 320               /* samples: 1 s + DS_GAP_MS + 1 s + the result delay at the shortest period (20 ms) */
 #define DS_REC_PRE_MS 1000
 #define DS_REC_POST_MS 1000
@@ -1297,6 +1298,7 @@ static void tr_put(uint64_t t, int have_thr, double thr, int have_brk, double br
 enum { DS_UNKNOWN = 0, DS_OVER = 1, DS_UNDER = 2, DS_OK = 3 };   /* the grade, as sent to the page */
 typedef struct { uint64_t slot; int from, to, grade; } ds_t;
 static ds_t g_ds[DS_MAX];
+static int g_dss[10];   /* candidates of the report period: [grade] shown, 5 car below DS_SHOW_KMH, 6 estimated, 7-9 rejected idle/stop/nodata */
 static int g_ds_n, g_ds_i, g_ds_unsent;   /* ring of the newest shown; g_ds_unsent: the newest not yet in a frame */
 typedef struct {
     uint64_t t;
@@ -1512,6 +1514,11 @@ static void ds_finish(void)
     else if (vmin < DS_MIN_KMH) rej = "stop";
     if (T <= 0) need = v_arr * g_k_rpm_per_kmh * GEAR_RATIO[g_ds_to - 1];
     v_need = need / (g_k_rpm_per_kmh * GEAR_RATIO[g_ds_to - 1]);
+    /* no take-up and b would turn the engine below 1,000 rpm: the idling engine coasting down while the gear (the
+     * estimate, and the car's ratio-derived gear) walks down the ratios, not a shift (all 47 "ok" of the 2026-11-24
+     * drive). A take-up found is a shift whatever the need (2026-11-07: a 6->5 OVER at need 947 and a 5->4 at 904,
+     * page open, tests/meters_ds_14.txt) */
+    if (!rej && T <= 0 && need < DS_IDLE_NEED_RPM) rej = "idle";
     if (rej) grade = DS_UNKNOWN;
     ht = brk_max >= DS_HT_BAR && thr0 >= 0 && thr_peak - thr0 >= DS_HT_THR_RISE;
     if (!rej && g_ds_src == 1 && v_arr >= DS_SHOW_KMH) {
@@ -1522,6 +1529,10 @@ static void ds_finish(void)
         if (g_ds_n < DS_MAX) g_ds_n++;
         if (g_ds_unsent < DS_MAX) g_ds_unsent++;
     }
+    /* the report's summary: shown (by grade), the car's below DS_SHOW_KMH, estimated, rejected (by reason) */
+    if (rej) g_dss[!strcmp(rej, "idle") ? 7 : !strcmp(rej, "stop") ? 8 : 9]++;
+    else if (shown) g_dss[grade]++;
+    else g_dss[g_ds_src == 1 ? 5 : 6]++;
     g_ds_id++;
     snprintf(spk, sizeof spk, peak >= 0 ? "%.0f" : "-", peak);
     snprintf(sb, sizeof sb, brk_max >= 0 ? "%.0f" : "-", brk_max);
@@ -1609,9 +1620,15 @@ static void ds_step(uint64_t t, int have_rpm, double rpm, int have_kmh, double k
     ds_rec_flush(t, 0);
 }
 
-/* every report: what did not fit */
+/* every report: the candidates of the period, then what did not fit */
 static void ds_report(void)
 {
+    int k, any = 0;
+    for (k = 0; k < 10; k++) any |= g_dss[k];
+    if (any)
+        logf_("downshift summary shown=%d ok=%d over=%d under=%d unknown=%d car_slow=%d est=%d rej_idle=%d rej_stop=%d rej_nodata=%d",
+              g_dss[0] + g_dss[1] + g_dss[2] + g_dss[3], g_dss[3], g_dss[1], g_dss[2], g_dss[0], g_dss[5], g_dss[6], g_dss[7], g_dss[8], g_dss[9]);
+    memset(g_dss, 0, sizeof g_dss);
     if (g_ds_dropped || g_ds_rec_dropped) logf_("downshift dropped lines=%d records=%d", g_ds_dropped, g_ds_rec_dropped);
     g_ds_lines = 0; g_ds_dropped = 0; g_ds_rec_dropped = 0;
 }
@@ -2541,6 +2558,7 @@ static int ds_replay(const char *path)
     }
     fclose(f);
     if (g_ds_pending) ds_finish();
+    ds_report();   /* the last period's summary */
     ds_rec_flush(0, 1);
     ds_list(b, sizeof b, -2);
     printf("shown [%s]\n", b);

@@ -599,6 +599,22 @@ def downshift_test(exe, tmp):
     d = ls[0] if len(ls) == 1 else {}
     check(d.get('grade') == 'ok' and d.get('rule') == 'none' and d.get('shown') == '1' and int(d.get('near', 999)) <= 150 and
           r.stdout.strip().endswith(',4,3,3]]'), f'blip that ends at the need at take-up: OK, grade 3 ({d}, {r.stdout.strip()})')
+    lg = open(os.path.join(tmp, 'dslog_match')).read()
+    check(re.search(r' downshift summary shown=1 ok=1 over=0 under=0 unknown=0 car_slow=0 est=0 rej_idle=0 rej_stop=0 rej_nodata=0\n', lg) is not None,
+          'the report period\'s summary: shown (by grade), the car\'s too slow to show, estimated, rejected (by reason)')
+    # the idling engine (800 rpm, clutch out) while the car coasts from 35 to 12 km/h: the estimate walks down the
+    # ratios with the need at the idle speed (all 47 "ok" of the 2026-11-24 drive): rejected as idle, never graded
+    vc = lambda t: 35 - 23 * t / 8000
+    r, ls, rec = ds_run(exe, tmp, 'idlecoast', ds_scenario(8000, vc, lambda t: 800, []))
+    lg = open(os.path.join(tmp, 'dslog_idlecoast')).read()
+    m = re.search(r' downshift summary shown=0 ok=0 over=0 under=0 unknown=0 car_slow=0 est=0 rej_idle=(\d+) rej_stop=0 rej_nodata=0\n', lg)
+    check(len(ls) >= 2 and all(x.get('rej') == 'idle' and x.get('grade') == 'unknown' and float(x['need']) < 1000 for x in ls) and
+          m is not None and int(m.group(1)) == len(ls), f'idle coast-down through the ratios: every candidate rej=idle, counted as such ({[(x["ab"], x.get("need"), x.get("rej")) for x in ls]})')
+    # the car's gear does the same (it is ratio-derived on this car): 4 -> 3 at 18 km/h, rpm at the need (919), no take-up
+    v18 = lambda t: 18.0
+    r, ls, rec = ds_run(exe, tmp, 'idlecar', ds_scenario(2500, v18, lambda t: need(18, 4) if t < 800 else need(18, 3), [(0, 4), (810, 0), (1550, 3)]))
+    d = ls[0] if len(ls) == 1 else {}
+    check(d.get('rej') == 'idle' and d.get('shown') == '0' and r.stdout.strip() == 'shown []', f'car gear 4 -> 3 needing 919 rpm, no take-up: idle, not shown ({d})')
     # the same at 100 km/h at take-up (need above 5,000 rpm): still OK
     vh = lambda t: v(t) + 55
     mh = lambda t: need(vh(t), 4) if t < 1000 else (need(100, 3) if t < 2200 else need(vh(t), 3))
@@ -695,7 +711,8 @@ def downshift_test(exe, tmp):
     v12 = lambda t: 12.0
     r2, ls2, _ = ds_run(exe, tmp, 'slow32', ds_scenario(2500, v12, lambda t: need(12, 3) if t < 800 else (950 if t < 1400 else need(12, 2)),
                                                          [(0, 3), (810, 0), (1550, 2)]))
-    check(len(ls1) == 1 and ls1[0].get('shown') == '0' and len(ls2) == 1 and ls2[0].get('shown') == '0' and 'rej' not in ls2[0] and
+    # (3 -> 2 at 12 km/h needs 901 rpm, no take-up: the idle coast-down rule)
+    check(len(ls1) == 1 and ls1[0].get('shown') == '0' and len(ls2) == 1 and ls2[0].get('shown') == '0' and ls2[0].get('rej') == 'idle' and
           r1.stdout.strip() == 'shown []' and r2.stdout.strip() == 'shown []', f'slow downshifts logged, not shown ({ls1}, {ls2})')
     # many shifts in one replay: the line quota follows the replay's clock like the 2-minute report
     lines = []

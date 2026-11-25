@@ -8,6 +8,8 @@
 #   pick                       at boot: insert the diagnostic copy, or nothing (exit 0: ours is loaded)
 #   pick install STOCK CAND    at INSTALL, under the installer's mount lock (car/lib.sh radio_on): write
 #                              the admission record, or update its two pinned md5s keeping the rest
+#   pick seed                  at INSTALL: publish the first request only if absent
+#   pick unbind                before stock fallback or on REMOVE: hide any image bind we own
 #
 # The diagnostic copy ($D/wl12xx-diag.ko, made on the car at INSTALL from the car's own stock module)
 # is chosen only when everything below holds; otherwise this boot is stock and unscored (nothing
@@ -33,7 +35,8 @@ STATE=$D/state
 MODULE=$ROOT/lib/modules/3.0.35/kernel/drivers/net/wireless/wl12xx/wl12xx.ko
 CAND=$D/wl12xx-diag.ko
 UPDATES=$ROOT/lib/firmware/updates   # the stock firmware helper's first search folder (before /lib/firmware)
-BOUND=$ROOT/tmp/cmutune-radio-bind   # the outer stock-start fallback can detach our bind even if this process dies
+FW_FILE=ti-connectivity/wl128x-fw-4-sr.bin
+BOUND=$ROOT/tmp/cmutune-radio-bind   # ask the stock fallback to check for our bind if this process dies
 LOCK=$ROOT/tmp/.mx5dr-mount.lock   # car/lib.sh MOUNT_LOCK
 
 # Test-only power cut: a fixture names the boundary at which the process stops (never on the car).
@@ -88,6 +91,42 @@ j_write() {
     cut_here 5
 }
 
+seed_want() {
+    [ ! -e "$D/want" ] && [ ! -L "$D/want" ] || return 0
+    ws_tmp=$D/want.seed
+    rm -f "$ws_tmp"
+    if ! { printf 'fw=psi gen=0 seq=0\n' > "$ws_tmp" && jsync "$ws_tmp"; }; then
+        rm -f "$ws_tmp"
+        return 1
+    fi
+    # Link the complete record into place without replacing a request published by the daemon.
+    if ln "$ws_tmp" "$D/want" 2>/dev/null; then
+        rm -f "$ws_tmp"
+        jsync "$D"
+    else
+        rm -f "$ws_tmp"
+        [ -e "$D/want" ] || [ -L "$D/want" ]
+    fi
+}
+
+fw_mounted() {
+    awk -v path="$UPDATES" '$2 == path {mounted=1} END {exit !mounted}' "$ROOT/proc/mounts" 2>/dev/null
+}
+
+# Bind mounts show the same device and directory inode at both paths. Include the source
+# used by older installs during REMOVE.
+fw_source() {
+    fs_target=$(stat -c '%d:%i' "$UPDATES" 2>/dev/null) || return 1
+    for fs_dir in "$D/fw-psi" "$D/fw-tim" "$D/fwroot"; do
+        [ -d "$fs_dir" ] && [ ! -L "$fs_dir" ] || continue
+        if [ "$(stat -c '%d:%i' "$fs_dir" 2>/dev/null)" = "$fs_target" ]; then
+            printf '%s\n' "$fs_dir"
+            return 0
+        fi
+    done
+    return 1
+}
+
 # The firmware image the daemon asks for (radio/want, one line "fw=stock|psi|tim gen=<n> seq=<n>"): stock unless
 # the line is exactly that, the image is there with the md5 INSTALL pinned (radio/fw.pins), it never failed to
 # come up (bad) and the helper's first search folder is ours and empty. Sets w_fw and w_why.
@@ -95,40 +134,43 @@ want_fw() {
     w_fw=stock; w_why=-
     [ -f "$D/want" ] && [ ! -L "$D/want" ] || return 0
     IFS= read -r wl < "$D/want" 2>/dev/null || { w_why=want-unreadable; return 0; }
+    # read strips the newline and can discard NUL bytes. Check the byte count of the entire file.
+    want_len=$(wc -c < "$D/want" 2>/dev/null) || { w_why=want-unreadable; return 0; }
+    [ "$want_len" -eq "$((${#wl} + 1))" ] || { w_why=want-unknown; return 0; }
     case "$wl" in fw=*\ gen=*\ seq=*) ;; *) w_why=want-unknown; return 0;; esac
     wn=${wl#fw=}; wn=${wn%% *}; wr=${wl#* gen=}
-    case "$wn" in ''|*[!a-z]*) w_why=want-unknown; return 0;; esac
-    [ "$wn" != stock ] || return 0
-    # an image is one INSTALL made: listed in fw.pins (the recipes fw-<name>.bin of the package)
-    awk -v n="$wn" '$1 == n {f=1} END {exit !f}' "$D/fw.pins" 2>/dev/null || { w_why=want-unknown; return 0; }
-    case "${wr%% seq=*}${wr#* seq=}" in ''|*[!0-9]*) w_why=want-unknown; return 0;; esac
+    case "${wr%% seq=*}" in ''|*[!0-9]*) w_why=want-unknown; return 0;; esac
+    case "${wr#* seq=}" in ''|*[!0-9]*) w_why=want-unknown; return 0;; esac
+    case "$wn" in stock) return 0;; psi|tim) ;; *) w_why=want-unknown; return 0;; esac
     case ",$j_bad," in *",$wn,"*) w_why=$wn-failed-once; return 0;; esac
     wp=$(awk -v n="$wn" '$1 == n {print $2}' "$D/fw.pins" 2>/dev/null)
-    [ -f "$D/fw-$wn.bin" ] && [ "${#wp}" = 32 ] || { w_why=$wn-missing; return 0; }
-    [ "$(md5sum "$D/fw-$wn.bin" 2>/dev/null | cut -c1-32)" = "$wp" ] || { w_why=$wn-md5; return 0; }
-    [ -f "$D/updates-ours" ] && [ -d "$UPDATES" ] && [ ! -L "$UPDATES" ] && [ -z "$(ls -A "$UPDATES" 2>/dev/null)" ] ||
-        { w_why=updates-not-ours; return 0; }
+    wi=$D/fw-$wn/$FW_FILE
+    [ -f "$wi" ] && [ "${#wp}" = 32 ] || { w_why=$wn-missing; return 0; }
+    [ "$(md5sum "$wi" 2>/dev/null | cut -c1-32)" = "$wp" ] || { w_why=$wn-md5; return 0; }
+    [ -f "$D/updates-ours" ] && [ -d "$UPDATES" ] && [ ! -L "$UPDATES" ] && ! fw_mounted &&
+        [ -z "$(ls -A "$UPDATES" 2>/dev/null)" ] || { w_why=updates-not-ours; return 0; }
     w_fw=$wn; w_pin=$wp
 }
-# This boot only: the image in a folder of ours bound onto the helper's first search folder (a bind does not
-# outlive the boot: after a power cut the next boot loads the stock image unless it binds again). 1: not bound.
-fw_bind() {   # w_why says which step failed
-    w_why=bind-copy
-    rm -rf "$D/fwroot" && mkdir -p "$D/fwroot/ti-connectivity" &&
-        cp "$D/fw-$w_fw.bin" "$D/fwroot/ti-connectivity/wl128x-fw-4-sr.bin" || return 1
+
+# INSTALL prepared the whole source tree. Publish only the mount and the tmpfs fallback marker.
+fw_bind() {
     w_why=bind-mount
-    : > "$BOUND" || return 1
-    mount -o bind "$D/fwroot" "$UPDATES" || { rm -f "$BOUND"; return 1; }
+    : > "$BOUND" && mount -o bind "$D/fw-$w_fw" "$UPDATES" || return 1
     w_why=bind-md5
-    [ "$(md5sum "$UPDATES/ti-connectivity/wl128x-fw-4-sr.bin" 2>/dev/null | cut -c1-32)" = "$w_pin" ] && { w_why=-; return 0; }
-    return 1
+    [ "$(fw_source)" = "$D/fw-$w_fw" ] &&
+        [ "$(md5sum "$UPDATES/$FW_FILE" 2>/dev/null | cut -c1-32)" = "$w_pin" ] || return 1
+    w_why=-
 }
-# Out of the helper's reach whatever umount does: first the file inside the bound folder (the helper then finds
-# nothing there and takes the stock image), then the bind. 1: something still answers at that path.
+
 fw_unbind() {
-    rm -f "$D/fwroot/ti-connectivity/wl128x-fw-4-sr.bin"
-    umount -l "$UPDATES" 2>/dev/null && rm -f "$BOUND"
-    [ ! -e "$UPDATES/ti-connectivity/wl128x-fw-4-sr.bin" ]
+    if fw_mounted && src=$(fw_source); then
+        # Detach first so the prepared image can be used again. If the kernel refuses,
+        # take the verified source file out of the helper's reach inside the live bind.
+        umount -l "$UPDATES" 2>/dev/null ||
+            { rm -f "$src/$FW_FILE" && [ ! -e "$UPDATES/$FW_FILE" ] && [ ! -L "$UPDATES/$FW_FILE" ]; } ||
+            return 1
+    fi
+    rm -f "$BOUND"
 }
 
 # One line for this boot (stdout and /tmp/cmutune-radio, which the wireless daemon reports)
@@ -184,10 +226,11 @@ pick() {
         if fw_unbind; then
             w_fw=stock
             j_write "$bid" "$j_out" - "$j_stock" "$j_cand" stock "$j_bad" || :
-        else w_why=$w_why-unbind-failed
+        else
+            said stock bind-unresolved "$w_fw" "$w_why-unbind-failed"
+            return 1
         fi
     fi
-    exec 9>&-
     cut_here 7
     if ! insmod "$CAND"; then
         # start_wifi.sh then inserts the stock module: never with a patched image
@@ -199,6 +242,8 @@ pick() {
 
 case "${1:-}" in
     '') pick;;
+    unbind) fw_unbind;;
+    seed) seed_want;;
     install)
         case "${2:-}${3:-}" in *[!0-9a-f]*) echo 'radio: bad md5'; exit 1;; esac
         [ "${#2}" = 32 ] && [ "${#3}" = 32 ] || { echo 'radio: bad md5'; exit 1; }
@@ -208,5 +253,5 @@ case "${1:-}" in
                 { echo 'radio: cannot update the admission record'; exit 1; }
         else echo 'radio: admission record unreadable: kept (stock until REMOVE)'; exit 1
         fi;;
-    *) echo 'usage: pick [install STOCK_MD5 CANDIDATE_MD5]'; exit 2;;
+    *) echo 'usage: pick [install STOCK_MD5 CANDIDATE_MD5 | seed | unbind]'; exit 2;;
 esac

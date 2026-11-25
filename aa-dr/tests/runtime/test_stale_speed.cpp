@@ -176,9 +176,9 @@ void band_and_release() {
     // The summary counts: no change yet, candidates published.
     c.run(t + 1100 * MS); t += 1100 * MS;
     const std::string sum = c.last("\"kind\":\"beta_summary\"");
-    if (sum.find("\"speed_check\":[0,0,0,0,0,") == std::string::npos) fprintf(stderr, "%s\n", sum.c_str());
-    // Candidates published, nothing replaced yet, no skip reason.
-    assert(sum.find("\"speed_check\":[0,0,0,0,0,") != std::string::npos && sum.find("check_skip") == std::string::npos);
+    if (sum.find("check_skip") != std::string::npos) fprintf(stderr, "%s\n", sum.c_str());
+    // Nothing replaced yet (no counters) and no skip reason: a candidate was published.
+    assert(sum.find("speed_check") == std::string::npos && sum.find("check_skip") == std::string::npos);
     // A stock speed that agrees with the wheels within the margin is never touched.
     t += S; c.run(t); assert(c.fix(1, 50.0 + 4.4) == A::ORIGINAL);   // 3 + 1.5 = 4.5 km/h margin
     t += S; c.run(t); assert(c.fix(1, 50.0 - 4.4) == A::ORIGINAL);
@@ -195,7 +195,7 @@ void band_and_release() {
     // The send row values: the observation carries the band and the wheel speed.
     t += S; c.run(t); assert(c.fix(1, 5.0) == A::BETA_STALE_SPEED);
     c.run(t + 1100 * MS);
-    assert(c.has("\"speed_check\":[3,0,0,0,0,") && !c.j.failed);
+    assert(c.has("\"speed_check\":[3,0,0,0,0]") && !c.j.failed);
     printf("PASS band_and_release\n");
 }
 
@@ -318,7 +318,7 @@ void loss_first() {
     assert(c.fix(0, 40.0) == A::ORIGINAL);
     c.wheels_on = true; c.run(t + 6 * S); t += 6 * S;
     assert(c.last("\"kind\":\"beta_loss\"").find("\"first\":[0,") != std::string::npos);
-    assert(c.has(",1,0,1,") && c.last("\"kind\":\"beta_summary\"").find("\"speed_check\":[") != std::string::npos);
+    assert(c.last("\"kind\":\"beta_summary\"").find("\"speed_check\":[0,0,1,0,1]") != std::string::npos);
     assert(!c.j.failed);
     printf("PASS loss_first\n");
 }

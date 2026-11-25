@@ -945,20 +945,21 @@ private:
     // Stale speed check counters (validation/STALE_SPEED_2026-11-25.md), only
     // once one is nonzero: ",\"speed_check\":[FIX sends replaced (choice 7),
     // their non-zero results, first mode-0 sends replaced (choice 8), their
-    // non-zero results, first mode-0 sends left as stock, candidates
-    // published]"; and while ARMED the reason no candidate was published at
-    // the last tick, when there was one. Rows stay byte-identical otherwise.
+    // non-zero results, first mode-0 sends left as stock]"; and while ARMED
+    // the reason no candidate was published at the last tick, when there was
+    // one other than an open G3 window (its own rows say so). Rows stay
+    // byte-identical otherwise, also with the G3 send on or off.
     void speed_check_field(char out[200]) const {
         out[0]=0;
         const Counters& c=counters_;
         int n=0;
-        if(c.stale_speed_sends || c.loss_speed_sends || c.loss_first_stock || c.check_publications)
-            n=snprintf(out,200,",\"speed_check\":[%llu,%llu,%llu,%llu,%llu,%llu]",
+        if(c.stale_speed_sends || c.loss_speed_sends || c.loss_first_stock)
+            n=snprintf(out,200,",\"speed_check\":[%llu,%llu,%llu,%llu,%llu]",
                        (unsigned long long)c.stale_speed_sends,(unsigned long long)c.stale_speed_nonzero,
                        (unsigned long long)c.loss_speed_sends,(unsigned long long)c.loss_speed_nonzero,
-                       (unsigned long long)c.loss_first_stock,(unsigned long long)c.check_publications);
+                       (unsigned long long)c.loss_first_stock);
         if(n<0 || n>=200) { out[0]=0;n=0; }
-        if(state_==BETA_ARMED && strcmp(check_skip_,"none"))
+        if(state_==BETA_ARMED && strcmp(check_skip_,"none") && strcmp(check_skip_,"g3_window"))
             snprintf(out+n,200-size_t(n),",\"check_skip\":\"%s\"",check_skip_);
     }
     static void number_or_null(double v,char out[48]) {

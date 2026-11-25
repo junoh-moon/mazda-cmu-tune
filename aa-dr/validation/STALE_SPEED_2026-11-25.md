@@ -35,7 +35,7 @@
 - 송신 행: 낡다고 판정한 FIX 송신(결과 2)에 `"sc":[2, 순정 mm/s, 범위 아래, 범위 위, 바퀴 mm/s]`. 모든 fix의 범위와 바퀴 속도는 `fix1` 행에 있습니다(바뀌지 않은 FIX 송신 행에도 붙이면 원시 행이 초당 약 35 B 늘어 persistent 예산을 넘었습니다). 상실 첫 LOCATION에는 `"loss_first":true`. 다른 행은 바이트 그대로입니다.
 - persistent 프로파일: choice 7·8 행은 바뀐 송신이라 언제나 씁니다. 첫 송신이 순정 그대로 나가도 `loss_first` 행은 씁니다(상실당 1행).
 - `beta_loss`(새 행, 상실당 1행): `first`=[첫 송신의 choice, reason](8 바퀴 속도, 0 순정, 3 DR), `stock_kmh`(직전 순정 FIX 속도), `wheel_kmh`(보낸 바퀴 속도), `anchor_age_s`(마지막으로 받아들인 BETA 앵커 나이, 링 32행 안), `bearing`(첫 DR 공표 방위). 첫 공표, 상태 이탈, 5 s 중 먼저 오는 때 씁니다.
-- `beta_summary`: 하나라도 0이 아니면 `"speed_check":[choice 7 송신, 그중 결과 0 아님, choice 8 송신, 그중 결과 0 아님, 첫 송신이 순정 그대로 나간 상실, 공표한 후보]`, ARMED에서 마지막 틱에 후보를 내지 못했으면 `"check_skip":"이유"`. choice 4는 기존 `speed_overlay_sends`. 세 덮어쓰기를 따로 셉니다.
+- `beta_summary`: 하나라도 0이 아니면 `"speed_check":[choice 7 송신, 그중 결과 0 아님, choice 8 송신, 그중 결과 0 아님, 첫 송신이 순정 그대로 나간 상실]`, ARMED에서 마지막 틱에 후보를 내지 못했으면(G3 창 때문인 경우는 빼고) `"check_skip":"이유"`. choice 4는 기존 `speed_overlay_sends`. 세 덮어쓰기를 따로 셉니다.
 - `fix1`: 끝에 `band_lo`, `band_hi`, `wheel_now`(km/h × 10, 없으면 −1, 최대 9999). 최대 행 길이 172 → 187 B.
 - 비용(시간당, 바이트는 실제 송신 행 평균 약 2.2 KB 기준): choice 7 행은 GPS 정상 주행에서 시간당 약 48건 + 진입마다 몇 건 → 약 110~140 KB/h. 상실 첫 송신 행(choice 8 또는 `loss_first`)은 상실당 1행(약 2.2 KB) + `beta_loss` 약 0.25 KB → 터널 6개/h면 약 15 KB/h. `fix1` 세 값: 1 Hz 주행 행당 최대 15 B → 최대 54 KB/h(사전 상한 `worst_case_bytes_per_hour` 741 → 795 KB/h, 단위 시험 `test_drive_rows` 794,846 B/h). `beta_summary`의 `speed_check`: 행당 약 45 B, ARMED에서 10 s마다(약 16 KB/h), 단절 중 1 s마다. 합계 대략 200~230 KB/h, 실측 trace 평소 속도 약 6.2 MB/h(LOG_RETENTION_10H_2026-11-13)의 약 4 %입니다. persistent 합성 주행 예산 시험 결과는 6절.
 
@@ -109,7 +109,7 @@
 - `tests/runtime/test_drive_rows.cpp`: fix1 18칸, 최악 상한 795 KB/h(794,846 B/h). 옛 코드: 컴파일 실패. 새 코드: PASS.
 - `tests/tools/test_analyze_beta.py` `test_stale_and_loss_speed_sends`, `test_analyze_drive.py` `test_stale_speed_fix1`. 옛 분석기: FAIL. 새: 45/6 OK.
 - `tests/runtime/test_worker_beta.cpp`: 속도만 바뀐 mode-0 송신을 choice 8로 분류하고 행 수와 맞추며, `main`에서 1건 이상이어야 합니다. 옛 코드: `main` `Assertion loss_total>=1` 실패. 새 코드로 첫 실행도 같은 자리에서 실패했고, 원인은 시험의 바퀴 50 Hz에서 범위 고리 64개(1.28 s)가 2.25 s 창을 못 덮은 것이었습니다(차는 10 Hz). 고리를 256개로 늘렸습니다. 전체 시나리오 재실행은 아직 하지 않았습니다(작업 노트 참조).
-- `tests/journal/test_log_profile.py`: 합성 주행에서 choice 8이 있어야 하고, `loss_first` 행과 `beta_loss`가 두 프로파일에서 같아야 합니다. 옛 코드: FAIL("the first mode-0 send must carry the wheel speed"). 새 코드 첫 실행: 4개 실패(그중 하나는 persistent 예산: 2,007 B/s > 1,986 B/s). 원인으로 보고 `sc`를 낡은 송신에만, 요약 필드를 0이 아닐 때만 붙이도록 줄였습니다. 재실행 결과는 작업 노트 참조.
+- `tests/journal/test_log_profile.py`: 합성 주행에서 choice 8이 있어야 하고, `loss_first` 행과 `beta_loss`가 두 프로파일에서 같아야 합니다. 옛 코드: FAIL("the first mode-0 send must carry the wheel speed"). 새 코드 첫 실행: 4개 실패(그중 하나는 persistent 예산: 2,007 B/s > 1,986 B/s). 원인으로 보고 `sc`를 낡은 송신에만, 요약 필드를 0이 아닐 때만 붙이도록 줄였습니다. 재실행: 18개 중 17개 통과(합성 주행 persistent 1,982.5 B/s, 한도 1,986.6), 남은 1개는 G3 송신 켬/끔 비교에서 요약의 `check_skip:g3_window`와 공표 수가 달라서였고, 둘 다 요약에서 뺐습니다.
 - 재생: 4절. ARM: 고정 도구체인(GCC 4.9.1, `-Werror`) `make arm` 통과.
 
 

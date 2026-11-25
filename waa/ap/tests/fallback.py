@@ -48,16 +48,17 @@ def stopped_start(d, env):
     return r.stderr
 
 
-def session(d, env):
+def session(d, env, channel="6"):
     """One "up" to ready, then "down"; returns the worker's rows and the config in force."""
     (d / "hostapd-configs").unlink(missing_ok=True)
-    with subprocess.Popen([ap, "up", "6", "5288"], env=env, stdin=subprocess.PIPE,
+    with subprocess.Popen([ap, "up", channel, "5288"], env=env, stdin=subprocess.PIPE,
                           stderr=subprocess.PIPE, text=True) as p:
         p.stdin.write(CREDS)
         p.stdin.close()
         wait_worker(p, (d / "ap/ready").exists, "AP ready", timeout=60)
         status = subprocess.run([ap, "status"], env=env, capture_output=True, text=True, timeout=25)
         assert status.returncode == 0 and "ready=yes" in status.stdout, status
+        session.status = status.stdout
         config = (d / "ap/hostapd.conf").read_text()
         r = subprocess.run([ap, "down"], env=env, capture_output=True, text=True, timeout=30)
         rows = p.stderr.read()
@@ -402,4 +403,39 @@ with tempfile.TemporaryDirectory(prefix="waa-ap-fallback-") as tmp:
     (d / "refuse-uapsd").unlink()
     (d / "refuse-tuned").unlink()
     (d / MARK).unlink()
-print("PASS tuned AP configuration, same-start fallback to the plain one, remembered refusal, stops around the tuned try, the U-APSD arm and its same-start fallback to A")
+
+    # Challenger N1's channel part (README "Challenger parts in the AP start"): "up 1" with c in WAA_AP_ARM starts
+    # on channel 1; "status" says so.
+    cenv = dict(env, WAA_AP_ARM="c")
+    rows, config = session(d, cenv, "1")
+    assert "\nchannel=1\n" in config and "radio_arm" not in rows, (config, rows)
+    assert "channel=1\nfrequency_mhz=2412\n" in session.status, session.status
+    assert (d / "hostapd-configs").read_text() == "tuned+ch1\n"
+    # refused on channel 1: the same start runs channel 6 (and the request journal follows); one row
+    for refusal, why in (("exit", "exited"), ("HT_SCAN", "not-enabled state=HT_SCAN")):
+        (d / "refuse-ch1").write_text(refusal)
+        rows, config = session(d, cenv, "1")
+        assert (d / "hostapd-configs").read_text() == "tuned+ch1\ntuned\n", rows
+        assert "\nchannel=6\n" in config and f"waa-ap: radio_arm abandoned=c why={why}\n" in rows, (config, rows)
+        assert "channel=6\nfrequency_mhz=2437\n" in session.status, session.status
+        assert config_rows(rows) == ["hostapd_config profile=tuned reason=first-choice"], rows
+        assert not (d / MARK).exists(), rows
+    (d / "refuse-ch1").unlink()
+    # without c, channel 1 is the owner's own request: no fallback, the old failure path
+    (d / "refuse-ch1").write_text("exit")
+    r = subprocess.run([ap, "up", "1", "5288"], env=env, input=CREDS, text=True, capture_output=True, timeout=90)
+    assert r.returncode and "radio_arm" not in r.stderr, r.stderr
+    (d / "refuse-ch1").unlink()
+    (d / MARK).unlink(missing_ok=True)
+    (d / TRY).unlink(missing_ok=True)   # (that failed tuned try keeps its mark: the next start would be a recovery)
+    # both parts (b and c) fall back together: abandoned=bc
+    (d / "refuse-ch1").write_text("exit")
+    rows, config = session(d, dict(env, WAA_AP_ARM="bc"), "1")
+    assert "waa-ap: radio_arm abandoned=bc why=exited\n" in rows and uapsd not in config and "\nchannel=6\n" in config, rows
+    (d / "refuse-ch1").unlink()
+    # a recovery start runs OLD: channel 6, no line
+    (d / TRY).write_text("")
+    rows, config = session(d, cenv, "1")
+    assert "\nchannel=6\n" in config and "waa-ap: radio_arm applied=a why=recovery\n" in rows, (config, rows)
+    (d / TRY).unlink(missing_ok=True)
+print("PASS tuned AP configuration, same-start fallback to the plain one, remembered refusal, stops around the tuned try, the U-APSD and channel-1 parts and their same-start fallback to OLD")

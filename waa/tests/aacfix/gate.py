@@ -79,10 +79,11 @@ the tone pins that the stock push copies the bytes before it returns (the adapte
 Fixture: tone-1khz-48k-stereo.aac, our own 1 kHz sine (ffmpeg 6.1.1:
   ffmpeg -f lavfi -i sine=frequency=1000:sample_rate=48000:duration=3 -ac 2 -c:a aac -profile:a aac_low
          -b:a 128k -f adts tone-1khz-48k-stereo.aac).
-  W37..W43 the playout cushion (cushion_cases; README "Playout cushion"): the device capture matched sample for sample
+  W37..W47 the playout cushion (cushion_cases; README "Playout cushion"): the device capture matched sample for sample
      against a reference decode of a pink-noise fixture: gaps covered by a full cushion, a gap longer than the reserve
      (one silence), a 4 s gap (the newest second, drops counted exactly, bounded delay), today's direct push against
-     the cushion on a start in real time, a Stop, phone clock drift, no device clock (the fallback)
+     the cushion on a start in real time, a Stop, phone clock drift, no device clock (the fallback), a TIGHT Start
+     (the oldest units dropped, faded in), TIGHT to WIDE at a gap, WIDE back to TIGHT (and a gap while shrinking)
   V  H.264 messages through the STOCK video push (libaap_vdplayer.so: aap_plat_vplayer_process_data ->
      its PLT call of gst_media_video_player_appsrc_push_buffer -> appsrc), with and without the adapter
      (vplayer.c: the stock init needs the i.MX decoder and sink, so its appsrc feeds a filesink registered
@@ -312,7 +313,7 @@ STATE_TAIL = ["pi", "stops", "act_ms", "act_max", "own_rx", "ls_n", "ls_dur", "l
               "ls_nz", "ls_dev", "ls_wait", "cu_max", "cu_min", "cu_drop", "cu_rep", "cu_sil", "cu_sil_ms", "cu_pre",
               "cu_fb", "ls_cmax", "ls_cmin", "ls_cdrop", "ls_crep", "ls_csil", "ls_csil_ms", "ls_cpre", "ls_cfb",
               "ag200", "ag300", "ag500", "ag700", "ag1000", "ag2000", "zr200", "zr300", "zr500", "zr700", "zr1000",
-              "zr2000", "cu_lvl", "ls_clvl"]
+              "zr2000", "cu_lvl", "ls_clvl", "cu_mode", "cu_wide", "cu_wide_ms", "cu_sdrop", "cu_kdrop", "cu_dly"]
 # what the daemon reads besides waa/daemon/stream.c keys[] (its fields and words), and SPEC2's keys for it
 STATE_DAEMON = ["start_ms", "playing_ms", "gap_max", "gap_at", "unit_ms", "wait_run", "armed", "offer", "first", "asc",
                 "advert", "path", "verdict", "playing", "gen", "sess", "resc_ok", "resc_wait", "own_drop", "own_cpu_ms",
@@ -583,7 +584,7 @@ def host_pace(work, report):
     subprocess.run(["cc", *flags, "-o", str(host / "host_pace"), str(HERE / "host_pace.c"), f"-L{host}", "-lasound",
                     f"-Wl,-rpath,{host}"], check=True)
     subprocess.run(["cc", "-std=gnu99", "-O1", "-fPIC", "-shared", "-o", str(host / "alsa_pace.so"),
-                    str(HERE / "alsa_pace.c"), "-ldl"], check=True)
+                    str(HERE / "alsa_pace.c"), "-ldl", "-lpthread"], check=True)
     r = subprocess.run([str(host / "host_pace")], capture_output=True, text=True, timeout=60,
                        env={"PATH": "/usr/bin:/bin", "LD_PRELOAD": str(host / "alsa_pace.so")})
     (report / "AP_host_pace.log").write_text(r.stdout + r.stderr)
@@ -821,14 +822,14 @@ def main():
     for n in ("stock", "qemu", "proot", "cross", "oem"):
         ap.add_argument("--" + n, required=True)
     ap.add_argument("--output", type=Path)
-    # an investigation run: only these cushion cases (W37..W43), --repeat times, each repetition's numbers on stdout
+    # an investigation run: only these cushion cases (W37..W47), --repeat times, each repetition's numbers on stdout
     # (and the merged timeline around a failure); --trace: the cushion case runs the trace build (make CU_TRACE=1)
     ap.add_argument("--only", type=lambda s: [c for c in s.split(",") if c])
     ap.add_argument("--repeat", type=int, default=1)
     ap.add_argument("--trace", action="store_true")
     args = ap.parse_args()
-    if args.only and not set(args.only) <= {f"W{i}" for i in range(37, 44)}:
-        ap.error(f"--only selects among the cushion cases W37..W43: {args.only}")
+    if args.only and not set(args.only) <= {f"W{i}" for i in range(37, 48)}:
+        ap.error(f"--only selects among the cushion cases W37..W47: {args.only}")
     args.stock = Path(args.stock).resolve()
     with tempfile.TemporaryDirectory(prefix="waa-aacfix-") as name:
         work = Path(name)
@@ -852,15 +853,16 @@ def main():
                           ("buserr1500", "OWN_CHAIN=aacparse ! beepdec ! identity error-after=1500 ! audioresample"),
                           ("stallcycle", "STALL_AFTER=100"), ("transient", "FAIL_FIRST=2"),
                           ("refuse100", "REFUSE_AFTER=100"), ("nocushion", "NO_CUSHION=1"),
+                          ("shortclean", ["CLEAN_MS=8000", "SHRINK_MS=400"]),
                           ("cold", "COLD_MS=5000")):
             subprocess.run(["make", "-s", "-C", str(AACFIX), f"OUT={work / name}", f"CROSS_COMPILE={args.cross}",
-                            var], check=True)
+                            *(var if isinstance(var, list) else [var])], check=True)
             shutil.copy(work / name / "libwaa-aacfix.so", work / f"libwaa-aacfix-{name}.so")
         subprocess.run([cc, *ARM, "-fPIC", "-shared", "-o", str(work / "alsa_pace.so"), str(HERE / "alsa_pace.c"),
-                        "-ldl"], check=True)
+                        "-ldl", "-lpthread"], check=True)
         lib = args.stock / "usr/lib"
         subprocess.run([cc, *ARM, "-o", str(work / "player"), str(HERE / "player.c"), f"-L{lib}",
-                        f"-L{args.stock}/jci/lib", "-Wl,--no-as-needed", "-laap_adplayer", "-lpthread",
+                        f"-L{args.stock}/jci/lib", "-Wl,--no-as-needed", "-laap_adplayer", "-lpthread", "-ldl",
                         # the libraries aap_service links for the player (its NEEDED list)
                         *[str(lib / n) for n in ("libgstreamer-0.10.so.0", "libgstbase-0.10.so.0",
                                                  "libgstapp-0.10.so.0", "libgobject-2.0.so.0", "libglib-2.0.so.0",
@@ -912,14 +914,15 @@ def main():
         ok, text = host_sched(work, report)
         need(ok, "SC the own decode thread's scheduling (host, interposed pthread calls):\n" + text.strip())
         longest, daemon_part, missing, value, value_key, tail = state_width()
-        need(longest <= 2040 and not missing and value <= 23 and tail == STATE_TAIL,
-             f"SW the state line at its widest: {longest} bytes (SPEC3: at most 2040, the daemon reads 2048); every "
+        need(longest <= 4088 and not missing and value <= 23 and tail == STATE_TAIL,
+             f"SW the state line at its widest: {longest} bytes (SPEC3: at most 4088, the daemon reads 4096); every "
              f"key the daemon reads present (within the first {daemon_part} bytes); missing {missing}; the longest "
              f"value {value} characters ({value_key}; the daemon rejects 24 or more); the line ends with {tail}")
         installer_selftest(args, work, report, need)
         ok, text = host_patch(work, report)
         need(ok, "PH the patch sequence of chswap.c, vwin.c and ping.c on the host (mprotect failing on request):\n"
              + text.strip())
+        cushion_checks(need)
         ok, text = host_pace(work, report)
         need(ok, "AP the test device paces a reused handle address at its new rate (host):\n" + text.strip())
         ok, text = host_cush(work, report)
@@ -1503,14 +1506,107 @@ def main():
         if fails:
             print(f"FAIL aacfix gate: {len(fails)} case(s)", flush=True)
             return 1
-        print("PASS aacfix gate: T SC SW S VH PH AP CU O O2 O3 O4 A B K B2 B3 B4 C D E E2 E3 F P P2 M K2 M2 M3 M4 L M5 G H Q W0-W43 V LQ", flush=True)
+        print("PASS aacfix gate: T SC SW S VH PH CT AP CU O O2 O3 O4 A B K B2 B3 B4 C D E E2 E3 F P P2 M K2 M2 M3 M4 L M5 G H Q W0-W47 V LQ", flush=True)
         return 0
 
 
 
-CU_CAP, CU_D0, CU_RESUME_MS = 47, 6, 150  # aacfix.c
-CU_KEYS = ("cu_max", "cu_min", "cu_drop", "cu_rep", "cu_sil_ms", "cu_sil", "cu_pre", "cu_fb", "cu_lvl")
+CU_CAP, CU_D0, CU_RESUME_MS, CU_TIGHT, CU_START, CU_XF, CU_FRAMES = 47, 6, 150, 12, 8, 256, 1024  # aacfix.c
+CU_KEYS = ("cu_max", "cu_min", "cu_drop", "cu_rep", "cu_sil_ms", "cu_sil", "cu_pre", "cu_fb", "cu_lvl", "cu_mode",
+           "cu_wide", "cu_wide_ms", "cu_sdrop", "cu_kdrop", "cu_dly")
 HIST = (200, 300, 500, 700, 1000, 2000)
+
+
+def clean_capture(st, segs, hs, clip_frames, expected_end):
+    """W47 must match every expected unit, in order, through the last streamed unit."""
+    keys = ("cu_drop", "cu_sdrop", "cu_sil", "cu_fb", "cu_mode", "cu_wide", "cu_rep")
+    if not segs or segs[0][1] > CU_FRAMES or any(int(st.get(k, -9)) != 0 for k in keys):
+        return False
+    # The stock reference begins with one AAC preroll unit of silence.
+    base = 0
+    for zero, other, jump in hs:
+        if jump < -clip_frames // 2:
+            # The repeated clip begins with the previous clip's AAC overlap. Its changed PCM
+            # must occupy the same number of frames as the unmatched reference, with no lost unit.
+            if jump + clip_frames != zero + other or zero + other > 2 * 1024:
+                return False
+            base += clip_frames
+        elif zero or other or jump:
+            return False
+    _, ref_start, frames = segs[-1]
+    return base + ref_start + frames >= expected_end
+
+
+def dropped_at_joints(segs, hs):
+    """Whole units removed between matched runs. The EMPTY fade can begin with a few zero frames."""
+    total = 0
+    for (_, ref_start, _), (zero, other, jump) in zip(segs[1:], hs):
+        units, fade_zeros = divmod(jump - other, CU_FRAMES)
+        if units < 0 or (fade_zeros and not (fade_zeros <= zero and other + fade_zeros <= CU_XF + 2
+                                            and abs(ref_start % CU_FRAMES - CU_XF) <= 2)):
+            return -1
+        total += units
+    return total
+
+
+def drift_joints(hs, clip_frames):
+    # Unwrap the reference at each clip reset. Advancing one audio frame advances both the capture
+    # and the reference, including frames changed by a fade or by AAC overlap at the reset. A trim
+    # advances only the reference by a unit, and a repeat advances only the capture by a unit.
+    drops = repeats = junctions = 0
+    for zero, other, jump in hs:
+        if jump < -clip_frames // 2:
+            junctions += 1
+            jump += clip_frames
+        units, partial = divmod(jump - zero - other, CU_FRAMES)
+        if partial:
+            return None
+        drops += max(0, units)
+        repeats += max(0, -units)
+    return drops, repeats, junctions
+
+
+def media_pauses(text):
+    return [(int(end) - int(duration), int(end)) for duration, end in
+            re.findall(r"^TEST device pause us=(\d+) end_us=(\d+)", text, re.M)]
+
+
+def device_elapsed(start, end, pauses):
+    """Elapsed device time in microseconds."""
+    return end - start - sum(max(0, min(end, b) - max(start, a)) for a, b in pauses)
+
+
+def cushion_checks(need):
+    """Capture and timing controls independent of qemu scheduling."""
+    tight = {k: "0" for k in ("cu_drop", "cu_sdrop", "cu_sil", "cu_fb", "cu_mode", "cu_wide", "cu_rep")}
+    clip = 376 * 1024
+    seam = 950
+    whole = [(CU_FRAMES, CU_FRAMES, clip - CU_FRAMES), (clip + seam, seam, 8 * CU_FRAMES - seam)]
+    joint = [(0, seam, seam - clip)]
+    end = clip + 8 * 1024
+    need(clean_capture(tight, whole, joint, clip, end), "CT W47 accepts a complete capture across a clip junction")
+    need(not clean_capture(tight, [], [], clip, end), "CT W47 rejects an empty capture")
+    missing_head = [(CU_FRAMES, 2 * CU_FRAMES, clip - 2 * CU_FRAMES), whole[1]]
+    need(not clean_capture(tight, missing_head, joint, clip, end), "CT W47 rejects a missing first sound unit")
+    need(not clean_capture(tight, whole[:1], [], clip, end), "CT W47 rejects a missing final clip")
+    need(not clean_capture(tight, whole, [(0, seam, seam - clip + 1024)], clip, end),
+         "CT W47 rejects a unit missing at a clip junction")
+    need(not clean_capture(dict(tight, cu_mode="1", cu_wide="1"), whole, joint, clip, end),
+         "CT W47 rejects WIDE")
+    resumed = [(0, 0, CU_FRAMES), (CU_FRAMES + 4800 + CU_XF, (1 + 9) * CU_FRAMES + CU_XF, 768)]
+    need(dropped_at_joints(resumed, [(4801, 255, 9 * CU_FRAMES + CU_XF)]) == 9,
+         "CT W39 counts nine missing units across an EMPTY fade with a zero sample")
+    need(dropped_at_joints(resumed, [(4801, 255, 9 * CU_FRAMES + CU_XF + 10)]) == -1,
+         "CT W39 rejects an unexplained partial-unit skip")
+    reset = seam - clip
+    joints = [(0, seam, reset), (0, seam + CU_FRAMES, reset), (2, seam + CU_FRAMES - 2, reset),
+              (0, seam, reset + CU_FRAMES), (0, CU_XF, CU_XF - CU_FRAMES)]
+    counts = drift_joints(joints, clip)
+    need(counts == (1, 3, 4), f"CT W42 counts drops and repeats across clip resets: {counts} (want (1, 3, 4))")
+    need(drift_joints([(0, seam, reset + 1)], clip) is None, "CT W42 rejects an unexplained partial-unit splice")
+    pauses = [(100, 250), (400, 500), (700, 1000)]
+    elapsed = device_elapsed(200, 600, pauses)
+    need(elapsed == 250, f"CT W38/W39 overlapping pause credit: {elapsed} us of device time (want 250)")
 
 
 def cushion_only(args, work, report):
@@ -1580,7 +1676,7 @@ def cu_timeline(sn, a, b, limit=400):
 
 
 def cushion_cases(args, work, report, need, lib, direct, only=None, rep=None, trace=False):
-    """W37..W43: the playout cushion (README "Playout cushion"). The fixture is pink noise (our own, ffmpeg 6.1.1:
+    """W37..W47: the playout cushion (README "Playout cushion"). The fixture is pink noise (our own, ffmpeg 6.1.1:
     ffmpeg -filter_complex "anoisesrc=d=8:c=pink:r=48000:a=0.25:seed=11[a];anoisesrc=d=8:c=pink:r=48000:a=0.25:seed=29[b];
     [a][b]amerge=inputs=2" -c:a aac -profile:a aac_low -aac_pns 0 -aac_is 0 -b:a 96k -f adts noise-48k-stereo.aac;
     without perceptual noise substitution, whose random state in the decoder depends on how many units it decoded:
@@ -1592,7 +1688,7 @@ def cushion_cases(args, work, report, need, lib, direct, only=None, rep=None, tr
     _, raw, _ = adts_frames((HERE / "tone-1khz-48k-stereo.aac").read_bytes())
     _, raw_b, _ = adts_frames((HERE / "tone-1500hz-48k-stereo.aac").read_bytes())
     ref = ref_decode(args, work, nz, "noise")
-    U = 1024
+    U = CU_FRAMES
     num = lambda st, k: int(st.get(k, -9))
     hist = lambda st, pre: [num(st, f"{pre}{b}") for b in HIST]
     offer = ("0xa03", "alone", "offer")
@@ -1615,8 +1711,9 @@ def cushion_cases(args, work, report, need, lib, direct, only=None, rep=None, tr
         segs = content(cap, ref)
         hs = holes(cap, segs)
         dev = device_times(work)
-        paused = [int(x) // 1000 for x in re.findall(r"^TEST (?:device|pusher) pause us=(\d+)", text, re.M)]
-        view = (f"pauses of the process (ms) {paused}; "
+        paused = [(b - a) // 1000 for a, b in media_pauses(text)]
+        follower = next((line for line in text.splitlines() if line.startswith("TEST pusher followed")), "-")
+        view = (f"media pauses (ms) {paused}; {follower}; "
                 f"runs {[(q, p, n) for q, p, n in segs][:8]}{'...' if len(segs) > 8 else ''} ({len(segs)}); "
                 f"between them (zero, other, ref skipped) {hs[:8]}; "
                 + " ".join(f"{k}={st.get(k)}" for k in CU_KEYS) + f" ag={hist(st, 'ag')} zr={hist(st, 'zr')} "
@@ -1643,19 +1740,6 @@ def cushion_cases(args, work, report, need, lib, direct, only=None, rep=None, tr
     def fmt(v):
         return "-" if v is None else f"{v:.1f}" if isinstance(v, float) else str(v)
 
-    if not only or "W37" in only:
-        # (1) the cushion full (36 units collected before the activation, the car's order, and those that come while
-        # the device starts), then gaps of 300 and 700
-        # ms, each followed by the phone's backlog: no silence at the device, every unit in order
-        st, text, cap, segs, hs, dev, view = run("W37_cushion_gaps", [
-            ("u", nz[:36]), ("activate",), ("u", nz[36:140]), ("gap", 300), ("burst", 14), ("u", nz[140:240]),
-            ("gap", 700), ("burst", 33), ("u", nz[240:])], extra=("noactive",))
-        need(len(segs) == 1 and segs[0][1] <= U and segs[0][1] + segs[0][2] >= len(ref) // 4 - 2 * U
-             and num(st, "cu_sil") == 0 and num(st, "cu_sil_ms") == 0 and num(st, "cu_drop") == 0
-             and num(st, "cu_fb") == 0 and num(st, "cu_rep") == 0 and hist(st, "ag")[1] >= 1 and hist(st, "ag")[3] >= 1,
-             f"W37 cushion full, gaps of 300 and 700 ms with the backlog after each: the device plays every unit once, "
-             f"in order, without a silent frame: {view}")
-
     def unit_push_us(work):
         """the driver's time just after each push (unit order: the offer cases push no configuration)"""
         return [b for seg in pushes(work) for _, b, _ in seg]
@@ -1665,33 +1749,64 @@ def cushion_cases(args, work, report, need, lib, direct, only=None, rep=None, tr
         big = [(i, z) for i, (z, _, _) in enumerate(hs) if z >= 48 * 20]
         return big[0] if len(big) == 1 else (-1, 0)
 
-    def drops_exact(st, hs):
-        """every other joint is a whole number of dropped units (plus its crossfade), and they add up to cu_drop"""
-        return all(k - o >= 0 and (k - o) % U == 0 for _, o, k in hs) and \
-            sum(k - o for _, o, k in hs) == num(st, "cu_drop") * U
+    def drops_exact(st, segs, hs):
+        # The Start's cu_sdrop units are before the first run.
+        return dropped_at_joints(segs, hs) == num(st, "cu_drop") + max(0, num(st, "cu_kdrop"))
+
+    def start_drop(st, segs, pile):
+        """a TIGHT Start with `pile` units pushed before the activation: the oldest above CU_TIGHT go (cu_sdrop: two fewer
+        when the decoder still had units in hand, up to three more that came while the activation was being seen), and
+        the first unit kept (decoded unit cu_sdrop) fades in: the device's first run of reference sound begins CU_XF
+        frames into it (the fade differs from the reference)"""
+        sd = num(st, "cu_sdrop")
+        return pile - 2 - CU_TIGHT <= sd <= pile + 3 - CU_TIGHT and bool(segs) and segs[0][1] // U == sd and \
+            CU_XF - 2 <= segs[0][1] % U <= CU_XF + 2
+
+    if not only or "W37" in only:
+        # (1) WIDE with the cushion full: a TIGHT Start (36 units waiting for the activation: the oldest 24 or so go),
+        # then a 1.2 s gap (WIDE: one silence, the phone's backlog of 56 units fills the cushion to its cap), then gaps
+        # of 300 and 700 ms, each followed by the backlog: no silence at either, every later unit in order (host_cush:
+        # the only silence at the 1.2 s gap, about 850 ms of it)
+        st, text, cap, segs, hs, dev, view = run("W37_cushion_gaps", [
+            ("u", nz[:36]), ("activate",), ("u", nz[36:120]), ("gap", 1200), ("burst", 56), ("u", nz[120:220]),
+            ("gap", 300), ("burst", 14), ("u", nz[220:300]), ("gap", 700), ("burst", 33), ("u", nz[300:])],
+            extra=("noactive",))
+        i, z = silent_hole(segs, hs)
+        need(i >= 0 and (segs[i][1] + segs[i][2]) // U <= 121 and start_drop(st, segs, 36) and drops_exact(st, segs, hs)
+             and segs[-1][1] + segs[-1][2] >= len(ref) // 4 - 2 * U and num(st, "cu_sil") == 1
+             and num(st, "cu_wide") == 1 and num(st, "cu_mode") == 1 and num(st, "cu_fb") == 0
+             and hist(st, "ag")[1] >= 1 and hist(st, "ag")[3] >= 1,
+             f"W37 WIDE with the cushion full (after a 1.2 s gap): gaps of 300 and 700 ms with the backlog after each "
+             f"play without a silent frame; the only silence is the 1.2 s gap's; the Start's oldest units dropped "
+             f"(cu_sdrop), the first kept faded in: {view}")
 
     if not only or "W38" in only:
-        # (2) a 1.2 s gap with the cushion full: one silence of the gap minus the reserve (plus the resume rule), then
-        # everything in order; the backlog of 1.2 s brings the level over the cap, so the oldest units above it go
+        # (2) a 1.2 s gap in TIGHT (36 units waited for the Start: the newest 12 kept): one silence of the gap minus the
+        # reserve (TIGHT's: its 12 units and the stock chain's, host_cush 348..362 ms; plus the resume rule), then
+        # everything in order; WIDE from the gap, its backlog over the cap: the oldest units above it go
         st, text, cap, segs, hs, dev, view = run("W38_cushion_gap_1200", [
             ("u", nz[:36]), ("activate",), ("u", nz[36:140]), ("gap", 1200), ("burst", 56), ("u", nz[140:])],
             extra=("noactive",))
         t = unit_push_us(work)
         gap = (t[140] - t[139]) / 1000 if len(t) > 140 else -1
         i, z = silent_hole(segs, hs)
-        ok = i >= 0 and drops_exact(st, hs) and segs[-1][1] + segs[-1][2] >= len(ref) // 4 - 2 * U
+        ok = i >= 0 and len(t) > 140 and all(k == 0 for _, _, k in hs[:i]) and drops_exact(st, segs, hs) \
+            and segs[-1][1] + segs[-1][2] >= len(ref) // 4 - 2 * U
         if ok:
             (q0, p0, n0), (q1, p1, n1) = segs[i], segs[i + 1]
-            ran_out = frame_time(dev, q0 + n0 - 1) / 1000   # the device played the last unit before the gap
-            back = frame_time(dev, q1) / 1000                # ... and the first after it
-            reserve = ran_out - t[139] / 1000                # what was queued when the phone went quiet
+            ran_out = frame_time(dev, q0 + n0 - 1)
+            back = frame_time(dev, q1)
+            pauses = media_pauses(text)
+            reserve = device_elapsed(t[139], ran_out, pauses) / 1000
+            device_gap = device_elapsed(t[139], t[140], pauses) / 1000
             silence = z / 48
-            ok = (p0 + n0) // U >= 139 and reserve >= 36 * 21.33 and -64 <= silence - (gap - reserve) <= CU_RESUME_MS + 64 \
+            ok = (p0 + n0) // U >= 139 and reserve >= CU_TIGHT * U / 48 \
+                and -64 <= silence - (device_gap - reserve) <= CU_RESUME_MS + 64 and num(st, "cu_wide") == 1 \
                 and abs(num(st, "cu_sil_ms") - silence) <= 32 and num(st, "cu_sil") == 1 and num(st, "cu_fb") == 0 \
-                and abs(back - ran_out - silence) <= 60
-            view = (f"gap {gap:.0f} ms, reserve {reserve:.0f} ms, silence {silence:.1f} ms (gap - reserve "
-                    f"{gap - reserve:.0f}); " + view)
-        need(ok, f"W38 a 1.2 s gap with the cushion full: one silence of the gap minus the reserve (at most the resume "
+                and abs(device_elapsed(ran_out, back, pauses) / 1000 - silence) <= 60
+            view = (f"gap {gap:.0f} ms wall, {device_gap:.0f} ms device, reserve {reserve:.0f} ms, silence {silence:.1f} ms "
+                    f"(device gap - reserve {device_gap - reserve:.0f}); " + view)
+        need(ok, f"W38 a 1.2 s gap in TIGHT: one silence of the gap minus the reserve (at most the resume "
                  f"rule's {CU_RESUME_MS} ms and a period more), measured alike by the adapter (cu_sil_ms); then every unit "
                  f"in order but those dropped at the cap, counted exactly: {view}")
     if not only or "W39" in only:
@@ -1702,37 +1817,26 @@ def cushion_cases(args, work, report, need, lib, direct, only=None, rep=None, tr
             extra=("noactive",))
         t = unit_push_us(work)
         i, z = silent_hole(segs, hs)
-        late = []  # the units after the burst (pushed in real time again): device time - push time
+        late = []  # the units after the burst, in device time, from push to the unit's final frame
+        pauses = media_pauses(text)
         for q1, p1, n1 in segs[i + 1:] if i >= 0 else []:
-            for u in range(max(p1 // U + 1, 100 + 188 + 10), min((p1 + n1) // U, len(t))):
-                late.append(frame_time(dev, q1 + u * U - p1) / 1000 - t[u] / 1000)
+            for u in range(max(p1 // U + 1, 100 + 188 + 10), min((p1 + n1) // U + 1, len(t))):
+                played = frame_time(dev, q1 + u * U - p1 - 1)
+                late.append(device_elapsed(t[u], played, pauses) / 1000)
         # units of the burst beyond the decoder's 141-unit upstream bound never reach it (own_drop): they are missing too
-        missing = sum(k - o for _, o, k in hs)
-        ok = i >= 0 and num(st, "cu_drop") > 100 and all(k - o >= 0 and (k - o) % U == 0 for _, o, k in hs) \
-            and num(st, "cu_drop") * U <= missing <= (num(st, "cu_drop") + num(st, "own_drop")) * U and len(late) >= 40 \
-            and max(late) <= (CU_CAP + CU_D0) * 21.34 + 100 and num(st, "cu_sil") == 1 and num(st, "cu_fb") == 0 \
+        missing = dropped_at_joints(segs, hs)
+        ok = i >= 0 and num(st, "cu_drop") > 100 \
+            and num(st, "cu_drop") <= missing <= num(st, "cu_drop") + num(st, "own_drop") and len(late) >= 40 \
+            and max(late) <= (CU_CAP + CU_D0) * U / 48 + 100 and num(st, "cu_sil") == 1 and num(st, "cu_fb") == 0 \
             and num(st, "own_skip") >= num(st, "cu_drop") and num(st, "zr2000") == 1
         need(ok, f"W39 a 4 s gap, then 188 units at once: one silence (a zero run of 2 s or more), then the newest: the "
                  f"oldest units dropped whole and counted (cu_drop x 1024 frames missing from the device's stream, and "
                  f"at most the units the upstream bound dropped, own_drop), the delay of {len(late)} later units {min(late or [0]):.0f}..{max(late or [0]):.0f} ms (at "
                  f"most cap + D0 = {(CU_CAP + CU_D0) * 21.33:.0f} ms and 100 ms): {view}")
     if not only or "W40" in only:
-        # (4) the same stream with today's direct push (the build without the cushion: every Start falls back, cu_fb=2)
-        # and with the cushion: a start in real time (the activation before the first unit), then gaps of 300 and 700
-        # ms with the backlog after each. Both lose nothing and reorder nothing, and the cushion is never worse than
-        # the direct push (within 30 ms: a feeder tick and a device write). It was required to be 150 ms better at
-        # the 700 ms gap; that is not a property of the cushion: host_cush (case CU) shows the same reserve for both
-        # builds at the same sink start latency, because the start rule (24 units or 300 ms after the activation is
-        # seen) hands the first units when only those of 300 ms wait and CU_PRIME hands every later one until the device
-        # starts. Under qemu the activation is seen with the first DECODED unit, 290..410 ms after the first push (the
-        # own decoder's cold start; the car's own_first_ms is 54..85), so more units wait and the device starts later:
-        # measured (40eb303, MacBook, 21 runs with both builds) without the cushion 58..88 ms at the 300 ms gap and
-        # 373..443 at the 700 ms one, with it 0 and 0..291, the improvement 92..393 ms (12 of 21 below 150; the server:
-        # 70..240). A real reserve from the start would be a change of the start rule, not of this case; it is not made:
-        # the first drive's three Starts were all of W37's kind, units before the activation (README "Start"), and
-        # cu_lvl on the rows shows whether a W40-kind Start ever happens on the car. (A 700 ms gap after
-        # a full cushion is no hole either way: W37's stream plays without a silent frame on today's push too, because
-        # the stock chain keeps the phone's backlog as well.)
+        # (4) The phone streams in real time from activation. Start pacing keeps the initial
+        # reserve through stock-ring priming. It covers the full 300 ms gap and shortens the
+        # 700 ms gap. The catch-up arrivals must still play in order, without a drop or repeat.
         ops = [("u", nz[:100]), ("gap", 300), ("burst", 14), ("u", nz[100:240]), ("gap", 700), ("burst", 33),
                ("u", nz[240:])]
         res = {}
@@ -1740,7 +1844,11 @@ def cushion_cases(args, work, report, need, lib, direct, only=None, rep=None, tr
             st, text, cap, segs, hs, dev, view = run(name, ops, use=use)
             ends = [(p0 + n0) // U for q0, p0, n0 in segs[:-1]]
             hole = lambda unit: sum(z for (z, _, _), e in zip(hs, ends) if abs(e - unit) <= 2) / 48
-            res[name] = (hole(100), hole(240), all(k == 0 and o == 0 for _, o, k in hs), st, view)
+            clean = (segs and segs[-1][1] + segs[-1][2] >= len(ref) // 4 - 2 * U
+                     and dropped_at_joints(segs, hs) == 0
+                     and all(z <= 2 or any(abs(e - u) <= 2 for u in (100, 240)) for (z, _, _), e in zip(hs, ends))
+                     and (use != direct or all(k == 0 and o == 0 for _, o, k in hs)))
+            res[name] = (hole(100), hole(240), clean, st, view)
             if rep is not None:
                 sn, t0 = snaps[name], snaps[name]["t0"]
                 t = [y / 1000 - t0 for _, y in sn["p"]]   # just after each push
@@ -1761,7 +1869,7 @@ def cushion_cases(args, work, report, need, lib, direct, only=None, rep=None, tr
                 res[name] += (nums,)
         (h300a, h700a, cleana, sta, viewa), (h300b, h700b, cleanb, stb, viewb) = \
             res["W40_no_cushion"][:5], res["W40_cushion"][:5]
-        ok40 = h700a >= 250 and h300b <= h300a + 30 and h700b <= h700a + 30 and cleana and cleanb \
+        ok40 = h700a >= 250 and h300b == 0 and h700b < h700a and cleana and cleanb \
             and num(sta, "cu_fb") == 2 and num(stb, "cu_fb") == 0
         if rep is not None and not ok40:  # the start (where the reserve is set) and the 700 ms gap, both builds
             for name in ("W40_no_cushion", "W40_cushion"):
@@ -1773,9 +1881,9 @@ def cushion_cases(args, work, report, need, lib, direct, only=None, rep=None, tr
                     print(f"CU W40 rep={rep} {name} gap700 " + cu_timeline(sn, t[239] - 50, t[240] + 300), flush=True)
         need(ok40,
              f"W40 a start in real time, gaps of 300 and 700 ms: without the cushion (today's push) the 300 ms gap is "
-             f"{h300a:.1f} ms of silence and the 700 ms one {h700a:.1f}; with it {h300b:.1f} and {h700b:.1f} (never "
-             f"30 ms worse; better by {h700a - h700b:.1f} at 700 ms); nothing "
-             f"lost or reordered in either: without: {viewa}; with: {viewb}")
+             f"{h300a:.1f} ms of silence and the 700 ms one {h700a:.1f}; with it {h300b:.1f} and {h700b:.1f} "
+             f"(target 0 ms at 300 ms and an improvement at 700 ms); ordered and complete captures: "
+             f"without: {viewa}; with: {viewb}")
     if not only or "W41" in only:
         # (5) Stop in mid-stream with the cushion full of the old Start: the device is silent within 350 ms of the Stop,
         # and nothing of the old Start comes after the new one's sound
@@ -1796,19 +1904,17 @@ def cushion_cases(args, work, report, need, lib, direct, only=None, rep=None, tr
         # (6) a phone clock 1.5 % fast for 15 s, then 1.5 % slow for 80 s (0.22 s and 1.2 s of drift: 30 minutes at
         # +/- 500 ppm in compressed time; the slow part drains the full cushion to the repeat rule's 2 units): the
         # level stays within its bounds, units dropped at the cap and repeated are counted and rare, no silence.
-        # 42 units before the activation: with 36 the fast part reached the cap only when the stock sink started late
-        # (host_cush: 0 drops at a start latency of 0, 2..9 at 150..300 ms; 40eb303 on the MacBook: 0 in 14 of 21
-        # runs); with 42 the model drops 3..17 for any start latency of 0..300 ms, the level at most 48
+        # 42 units before the activation (the Start keeps TIGHT's 12): the fast part grows the reserve until its
+        # window minimum permits trims, and the slow part eventually reaches the low-level repeat rule.
         long = (nz * 12)[:4446]
         st, text, cap, segs, hs, dev, view = run("W42_cushion_drift", [
             ("u", long[:42]), ("activate",), ("period", 21013), ("u", long[42:746]), ("period", 21653),
             ("u", long[746:])], extra=("noactive",))
-        junction = [h for h in hs if h[2] < -100000]           # the clip starts again (12 repeats of 8 s)
-        drop = sum((k - o) // U for _, o, k in hs if k - o > 0)  # junctions skip backwards
-        reps = sum(1 for _, o, k in hs if k - o == -U)
-        ok42 = num(st, "cu_sil") == 0 and num(st, "cu_lvl") >= 24 and num(st, "cu_max") <= CU_CAP + 3 and num(st, "cu_min") >= 0 \
-            and 1 <= num(st, "cu_drop") <= 30 and 1 <= num(st, "cu_rep") <= 20 and num(st, "cu_fb") == 0 \
-            and abs(drop - num(st, "cu_drop")) <= 2 and abs(reps - num(st, "cu_rep")) <= 1
+        drift = drift_joints(hs, len(nz) * U)
+        drop, reps, junctions = drift if drift is not None else (-1, -1, -1)
+        ok42 = num(st, "cu_sil") == 0 and num(st, "cu_lvl") >= CU_START and num(st, "cu_max") <= CU_CAP and num(st, "cu_min") >= 0 \
+            and 1 <= num(st, "cu_drop") <= 30 and 1 <= num(st, "cu_rep") <= 60 and num(st, "cu_fb") == 0 \
+            and drop == num(st, "cu_drop") and reps == num(st, "cu_rep") and junctions == (len(long) - 1) // len(nz)
         if rep is not None:
             sn = snaps["W42_cushion_drift"]
             zh = [(round(frame_time(sn["dev"], q0 + n0) / 1000 - sn["t0"], 1), round(z / 48, 1))
@@ -1825,7 +1931,7 @@ def cushion_cases(args, work, report, need, lib, direct, only=None, rep=None, tr
         need(ok42,
              f"W42 phone clock +1.5 % for 15 s then -1.5 % for 80 s: no silence, the level within 0..cap, "
              f"drops {num(st, 'cu_drop')} (in the stream {drop}) and repeats {num(st, 'cu_rep')} (in the stream {reps}) "
-             f"counted, {len(junction)} clip junctions: {view}")
+             f"counted, {junctions} clip junctions: {view}")
     if not only or "W43" in only:
         # (7) a media device the adapter cannot see (no clock): after 1 s of feeding without a frame taken, the Start
         # falls back to the direct push: the sound plays (after that second), complete and in order, and the state says
@@ -1835,6 +1941,70 @@ def cushion_cases(args, work, report, need, lib, direct, only=None, rep=None, tr
              and sum(z for z, _, _ in hs) <= 48 * 1000 and num(st, "cu_fb") == 1 and num(st, "cu_drop") == 0
              and st.get("verdict") == "-" and num(st, "own_drop") <= 1,
              f"W43 no device clock: the direct push after 1 s (cu_fb=1), every unit played once in order: {view}")
+    if not only or "W44" in only:
+        # (8) a clean Start of the first drive's kind (34 units waited for the activation): TIGHT keeps the newest 12,
+        # the first kept unit fades in, the device then plays every unit in order without a silent frame, at most
+        # TIGHT's cap + the stock chain + one unit late (host_cush (1): 348 ms on the gate's device), TIGHT at the end
+        st, text, cap, segs, hs, dev, view = run("W44_tight_start", [("u", nz[:34]), ("activate",), ("u", nz[34:])],
+                                                 extra=("noactive",))
+        t = unit_push_us(work)
+        late = [frame_time(dev, q + u * U - p) / 1000 - t[u] / 1000
+                for q, p, n in segs for u in range(p // U + 1, (p + n) // U) if 60 <= u < len(t)]
+        need(start_drop(st, segs, 34) and drops_exact(st, segs, hs) and all(z < 48 * 20 for z, _, _ in hs)
+             and segs[-1][1] + segs[-1][2] >= len(ref) // 4 - 2 * U and len(late) >= 200
+             and max(late) <= (CU_TIGHT + CU_D0 + 1) * 21.34 + 60 and num(st, "cu_mode") == 0
+             and num(st, "cu_wide") == 0 and num(st, "cu_sil") == 0 and num(st, "cu_fb") == 0,
+             f"W44 a TIGHT Start with 34 units waiting: {num(st, 'cu_sdrop')} of the oldest dropped, the first kept faded "
+             f"in, then every unit in order without a silent frame, {min(late or [0]):.0f}..{max(late or [0]):.0f} ms "
+             f"late (at most {(CU_TIGHT + CU_D0 + 1) * 21.34 + 60:.0f}), TIGHT throughout: {view}")
+    if not only or "W45" in only:
+        # (9) TIGHT to WIDE: a 600 ms gap (an arrival gap of 200 ms or more) in TIGHT: one silence of the gap minus
+        # TIGHT's reserve, and the backlog after it is KEPT (WIDE's cap) instead of trimmed to 12: the later units
+        # come at least the gap's 600 ms late (host_cush: 622 ms; in TIGHT they would be about 350)
+        st, text, cap, segs, hs, dev, view = run("W45_tight_to_wide", [
+            ("u", nz[:34]), ("activate",), ("u", nz[34:200]), ("gap", 600), ("burst", 28), ("u", nz[200:])],
+            extra=("noactive",))
+        t = unit_push_us(work)
+        i, z = silent_hole(segs, hs)
+        late = [frame_time(dev, q + u * U - p) / 1000 - t[u] / 1000
+                for q, p, n in segs for u in range(p // U + 1, (p + n) // U) if 240 <= u < len(t)]
+        need(i >= 0 and (segs[i][1] + segs[i][2]) // U >= 199 and num(st, "cu_wide") == 1 and num(st, "cu_mode") == 1
+             and num(st, "cu_sil") == 1 and drops_exact(st, segs, hs) and len(late) >= 60 and min(late) >= 520,
+             f"W45 TIGHT to WIDE at a 600 ms gap: one silence, then the backlog kept: later units "
+             f"{min(late or [0]):.0f}..{max(late or [0]):.0f} ms late (at least 520), cu_wide=1 cu_mode=1: {view}")
+    if not only or "W47" in only:
+        # (11) a long clean stream started in real time (the activation 100 ms after the play, before the first unit),
+        # as W36's 76 s healthy track but on the noise fixture: TIGHT throughout, no unit dropped, no silence
+        # (da09494's W36: own_skip 60, cu_drop 60 with the level at most 24)
+        long = (nz * 10)[:3600]
+        st, text, cap, segs, hs, dev, view = run("W47_long_clean", [("u", long)])
+        need(clean_capture(st, segs, hs, len(nz) * U, (len(long) - 1) * U),
+             f"W47 76 s clean in real time, TIGHT throughout and every expected unit matched: cu_drop={st.get('cu_drop')} "
+             f"cu_sdrop={st.get('cu_sdrop')} cu_mode={st.get('cu_mode')}: {view}")
+    if not only or "W46" in only:
+        # (10) WIDE back to TIGHT, with the build that shortens CU_CLEAN_MS to 8 s and CU_SHRINK_MS to 0.4 s
+        # (CLEAN_MS=8000 SHRINK_MS=400; the real 120 s and 2 s are host_cush (4)): after a 900 ms gap (WIDE, the
+        # cushion near its cap) 8 s clean shrink it a unit at a time to 12, then TIGHT; the same with a 300 ms gap
+        # during the shrink: back to WIDE (no new entry), the shrink again 8 s later, so it stays WIDE about 8 s longer
+        # (host_cush: TIGHT at 21 s, and at 29 s with the gap at 13.4 s; 26 units shrunk either way)
+        long = (nz * 6)[:1900]
+        res46 = {}
+        for name, ops in (("W46_wide_to_tight", [("u", long[:34]), ("activate",), ("u", long[34:100]), ("gap", 900),
+                                                 ("burst", 42), ("u", long[100:1200])]),
+                          ("W46_gap_in_shrink", [("u", long[:34]), ("activate",), ("u", long[34:100]), ("gap", 900),
+                                                 ("burst", 42), ("u", long[100:700]), ("gap", 300), ("burst", 14),
+                                                 ("u", long[700:])])):
+            st, text, cap, segs, hs, dev, view = run(name, ops, extra=("noactive",), use="libwaa-aacfix-shortclean.so")
+            kd = sum((k - o) // U for _, o, k in hs if 0 < k - o < 100000)  # junctions of the clip skip backwards
+            res46[name] = (st, kd, view)
+        (sa, kda, va), (sb, kdb, vb) = res46["W46_wide_to_tight"], res46["W46_gap_in_shrink"]
+        need(all(num(x, "cu_mode") == 0 and num(x, "cu_wide") == 1 and num(x, "cu_kdrop") >= 15
+                 and num(x, "cu_sil") == 1 and abs(kd - num(x, "cu_drop") - num(x, "cu_kdrop")) <= 2
+                 for x, kd in ((sa, kda), (sb, kdb)))
+             and num(sb, "cu_wide_ms") >= num(sa, "cu_wide_ms") + 4000,
+             f"W46 WIDE back to TIGHT after 8 s clean (the short build): cu_kdrop {num(sa, 'cu_kdrop')} units shrunk, "
+             f"TIGHT at the end, {num(sa, 'cu_wide_ms')} ms in WIDE; with a 300 ms gap during the shrink "
+             f"{num(sb, 'cu_wide_ms')} ms in WIDE (at least 4 s more), one entry: {va}; {vb}")
 
 def loopquit_case(args, work, report, need):
     """LQ (hang26): GLib 2.22.1's g_main_loop_quit is lost when it lands between the loop thread's is_running check and

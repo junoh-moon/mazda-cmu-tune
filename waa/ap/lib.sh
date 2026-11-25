@@ -59,13 +59,13 @@ tuned_config() {
         "wmm_ac_be_txop_limit=$txop_be"
 }
 
-# The U-APSD arm B (README "U-APSD arm"; the daemon picks the boot's arm, daemon/arm.c): the AP advertises
+# The U-APSD line, a radio challenger's part (README "Challenger parts in the AP start"; daemon/arm.c): the AP advertises
 # U-APSD, so a dozing phone's own QoS frames release what the firmware holds for it even while its beacons
 # carry an empty TIM. One line; the stock hostapd 2.6 reads it (tests/hostapd_parse.py).
 uapsd_config() { printf '%s\n' uapsd_advertisement_enabled=1; }
 
-# $1 plain: the configuration every car session ran up to c69c81f, byte for
-# byte; tuned: the same with tuned_config's lines at the end. $arm b: one line more at the very end.
+# Plain pins the stock hostapd station-liveness defaults on both profiles.
+# Tuned adds tuned_config's lines at the end. $arm b appends the U-APSD line.
 write_configs() {
     case ${1:-} in tuned|plain) ;; *) return 1;; esac
     cat > "$s/hostapd.conf" <<CONFIG || return 1
@@ -79,6 +79,9 @@ auth_algs=1
 ignore_broadcast_ssid=0
 ieee80211n=1
 wmm_enabled=1
+disassoc_low_ack=0
+ap_max_inactivity=300
+skip_inactivity_poll=0
 ht_capab=[SHORT-GI-20]
 wpa=2
 wpa_key_mgmt=WPA-PSK
@@ -109,6 +112,11 @@ drop_config() {
 # The plain file from the tuned one; arm A from B.
 plain_config() { tuned_config | drop_config; }
 arm_off() { uapsd_config | drop_config; }
+# The start channel in force becomes $1 (a channel arm's fallback to 6)
+chan_config() {
+    awk -v c="$1" '/^channel=/ {$0 = "channel=" c} {print}' "$s/hostapd.conf" > "$s/hostapd.plain" &&
+        mv "$s/hostapd.plain" "$s/hostapd.conf"
+}
 
 tcp_rule() {
     iptables "$1" INPUT -i wlan0 -s "$subnet" -d "$ap_ip" -p tcp --dport "$port" -m state --state NEW -j ACCEPT

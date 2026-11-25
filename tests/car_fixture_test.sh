@@ -27,6 +27,8 @@ cp "$ROOTFS/jci/scripts/stage_1.sh" "$F/jci/scripts/"
 cp -p "$ROOTFS/jci/scripts/start_wifi.sh" "$ROOTFS/jci/scripts/check-config.sh" "$F/jci/scripts/"   # item radio edits both
 WLKO=lib/modules/3.0.35/kernel/drivers/net/wireless/wl12xx/wl12xx.ko   # item radio makes its copy from it
 mkdir -p "$F/$(dirname "$WLKO")"; cp -p "$ROOTFS/$WLKO" "$F/$WLKO"
+WLFW=lib/firmware/ti-connectivity/wl128x-fw-4-sr.bin   # item radio makes its two firmware images from it
+mkdir -p "$F/$(dirname "$WLFW")"; cp -p "$ROOTFS/$WLFW" "$F/$WLFW"
 mkdir -p "$F/etc/syslog-ng/rules"   # the stock log pattern database (item logquiet adds rules)
 cp -p "$ROOTFS/etc/syslog-ng/rules/rules.xml" "$F/etc/syslog-ng/rules/"
 mkdir -p "$F/jci/gui/common/js"   # the GUI logger's levels (item logquiet: the maintenance app at warn)
@@ -107,11 +109,20 @@ check 'package: the diagnostic module recipe is there (built with --arm-cc, as t
 RPIN=$(awk '$1 == "md5" {print $3}' "$PKG/recipes/wl12xx-diag.grow" 2>/dev/null)
 check 'phase1 on: the diagnostic module made from the car'"'"'s stock module (pinned md5), the stock module untouched' '[ -n "$RPIN" ] && [ "$(m5 "$RD/wl12xx-diag.ko")" = "$RPIN" ] && cmp -s "$F/$WLKO" "$ROOTFS/$WLKO" && [ ! -e "$RD/wl12xx-diag.ko.new" ] && [ ! -e "$RD/wl12xx-diag.ko.new.tmp" ]'
 check 'phase1 on: the admission record armed (out 0, not retired, both pins)' '[ "$(sed -n 3p "$RD/state")" = out=0 ] && [ "$(sed -n 4p "$RD/state")" = retired=- ] && [ "$(sed -n 5p "$RD/state")" = "stock=$(m5 "$F/$WLKO")" ] && [ "$(sed -n 6p "$RD/state")" = "cand=$RPIN" ]'
+for n in tim psi; do
+    FPIN=$(awk '$1 == "md5" {print $3}' "$PKG/recipes/fw-$n.bin")
+    check "phase1 on: the firmware image $n made from the car's stock image (pinned md5), its pin for the selector" '[ -n "$FPIN" ] && [ "$(m5 "$RD/fw-'"$n"'/ti-connectivity/wl128x-fw-4-sr.bin")" = "$FPIN" ] && grep -qx "'"$n"' $FPIN" "$RD/fw.pins"'
+done
+check 'phase1 on: the stock image untouched; the helper'"'"'s first search folder made, empty, ours' 'cmp -s "$F/$WLFW" "$ROOTFS/$WLFW" && [ -d "$F/lib/firmware/updates" ] && [ -z "$(ls -A "$F/lib/firmware/updates")" ] && [ -f "$RD/updates-ours" ]'
+printf 'fw=psi gen=0 seq=0\n' > "$F.seed"
+check 'fresh INSTALL seeds exactly one psi request' 'cmp -s "$F.seed" "$RD/want"'
+printf 'fw=tim gen=5 seq=7\n' > "$F.seed"; cp "$F.seed" "$RD/want"
 printf 'cmutune-radio 1\nboot=00000001-0000-4000-8000-000000000001\nout=2\nretired=two-unconfirmed\nstock=%s\ncand=%s\n' "$(m5 "$F/$WLKO")" "$RPIN" > "$RD/state"
 printf 'sum=%s\n' "$(md5sum < "$RD/state" | cut -c1-32)" >> "$RD/state"; cp "$RD/state" "$F.rs"
 o=$(menu 3)
 check 'phase1 on again (an update): the record keeps its debts and its retirement' 'cmp -s "$RD/state" "$F.rs"'
-rm -f "$F.rs"
+check 'INSTALL update leaves the existing want file untouched' 'cmp -s "$F.seed" "$RD/want"'
+rm -f "$F.rs" "$F.seed"
 check 'phase1 on: Wi-Fi start asks the radio selector (pinned results, modes kept, originals kept, selector installed)' '[ "$(m5 "$F/jci/scripts/start_wifi.sh")" = "$(want /jci/scripts/start_wifi.sh)" ] && [ "$(m5 "$F/jci/scripts/check-config.sh")" = "$(want /jci/scripts/check-config.sh)" ] && [ "$(stat -c %a "$F/jci/scripts/start_wifi.sh")" = "$(stat -c %a "$ORIG/jci/scripts/start_wifi.sh")" ] && cmp -s "$F/data_persist/cmu-tune/backup/jci__scripts__start_wifi.sh.orig" "$ORIG/jci/scripts/start_wifi.sh" && cmp -s "$RD/pick" "$PKG/radio-pick" && [ -x "$RD/pick" ] && menu | grep -q "^radio     : on"'
 o=$(menu 3)
 check 'phase1 on twice: idempotent' 'echo "$o" | grep -q "phase1: already on"'
@@ -119,11 +130,44 @@ check 'phase1 on twice: idempotent' 'echo "$o" | grep -q "phase1: already on"'
 o=$(menu 2)
 check 'profiler off refused while phase1 on' 'echo "$o" | grep -q "turn phase1 off first" && [ "$(m5 "$F/jci/scripts/stage_1.sh")" = "$(want /jci/scripts/stage_1.sh)" ]'
 
-o=$(menu 4)
+# Model the updates bind: both paths share the source inode and file view.
+mkdir "$F/radio-tools"
+cat > "$F/radio-tools/stat" <<'SH'
+#!/bin/sh
+if [ "$1 $2 $3" = "-c %d:%i $CMUTUNE_ROOT/lib/firmware/updates" ]; then
+    set -- "$1" "$2" "$(cat "$CMUTUNE_ROOT/mount-source")"
+fi
+exec /usr/bin/stat "$@"
+SH
+cat > "$F/radio-tools/umount" <<'SH'
+#!/bin/sh
+echo "$*" >> "$CMUTUNE_ROOT/unmounts"
+exit 1
+SH
+chmod +x "$F/radio-tools/stat" "$F/radio-tools/umount"
+mount_view() {
+    echo "$1" > "$F/mount-source"
+    ln -s "$1/ti-connectivity" "$F/lib/firmware/updates/ti-connectivity"
+    printf '/dev/x %s none rw,bind 0 0\n' "$F/lib/firmware/updates" > "$F/proc/mounts"
+}
+radio_menu() { CMUTUNE_PATH=$F/radio-tools PATH=$F/radio-tools:$PATH menu "$@"; }
+# Also cover an older selector's bind still live during REMOVE.
+mkdir -p "$RD/fwroot/ti-connectivity"; echo patched > "$RD/fwroot/ti-connectivity/wl128x-fw-4-sr.bin"
+mount_view "$RD/fwroot"
+o=$(radio_menu 4)
+check 'phase1 off with a live bind that does not unmount: tried detaching ours, no patched byte reachable' '[ -s "$F/unmounts" ] && [ ! -e "$F/lib/firmware/updates/ti-connectivity/wl128x-fw-4-sr.bin" ]'
+rm -rf "$F/lib/firmware/updates" "$F/proc/mounts" "$F/unmounts"
 for p in jci/sm/sm.conf jci/sm/sm_WCP.conf jci/gui/framework/js/Websockets.js data/log/syslog-ng.conf jci/gui/apps/system/js/systemApp.js jci/opera/opera_home/opera.ini jci/mmui/uia/libjciuiasystem.so jci/carplay/blmjcicarplay.so jci/usbmgr/svcjciusbmgr.so etc/syslog-ng/rules/rules.xml jci/gui/framework/js/Log.js jci/gui/common/js/logDefaults.js jci/scripts/start_wifi.sh jci/scripts/check-config.sh; do
     check "phase1 off: $p byte-identical" "same $p"
 done
 check 'phase1 off: the radio folder (selector, record) is gone with the item' '[ ! -e "$RD" ] && menu | grep -q "^radio     : off"'
+check 'phase1 off: the images, want and the search folder gone; the stock image as it was' '[ ! -e "$F/lib/firmware/updates" ] && cmp -s "$F/$WLFW" "$ROOTFS/$WLFW" && [ "$(ls "$F/lib/firmware")" = ti-connectivity ]'
+o=$(menu 3)
+mkdir -p "$F/foreign/ti-connectivity"; printf 'foreign firmware\n' > "$F/foreign/ti-connectivity/wl128x-fw-4-sr.bin"
+mount_view "$F/foreign"
+o=$(radio_menu 4)
+check 'phase1 off leaves a foreign firmware mount and its bytes alone, removes our payload' '[ ! -e "$F/unmounts" ] && [ ! -e "$RD" ] && grep -q "^foreign firmware$" "$F/lib/firmware/updates/ti-connectivity/wl128x-fw-4-sr.bin"'
+rm -rf "$F/radio-tools" "$F/foreign" "$F/lib/firmware/updates" "$F/proc/mounts" "$F/unmounts" "$F/mount-source"
 # a stock module that is not the pinned one (another firmware): no copy, no record, the item still on
 echo x >> "$F/$WLKO"
 o=$(menu 3)
@@ -621,7 +665,7 @@ for p in jci/sm/sm.conf jci/sm/sm_WCP.conf jci/gui/framework/js/Websockets.js da
     check "rollback: $p byte-identical" "same $p"
 done
 check 'rollback: XM voice plugins back under their names' 'xm_stock'
-check 'rollback: the radio record and folder gone (every later boot stock)' '[ ! -e "$RD" ]'
+check 'rollback: the radio record and folder gone (every later boot stock), the search folder too' '[ ! -e "$RD" ] && [ ! -e "$F/lib/firmware/updates" ]'
 check 'rollback: label stock, probation cleared' '[ "$(cat "$F/data_persist/cmu-tune/state")" = stock ] && [ ! -f "$F/data_persist/cmu-tune/probation" ]'
 check 'rollback: record written' '[ -n "$(ls "$F"/data_persist/cmu-tune/logs/rollback-*.txt 2>/dev/null)" ]'
 check 'rollback: profiler hook kept' '[ "$(m5 "$F/jci/scripts/stage_1.sh")" = "$(want /jci/scripts/stage_1.sh)" ]'
@@ -629,6 +673,18 @@ check 'rollback: meters link removed' '[ ! -L "$F/jci/gui/apps/_cmumeters" ] && 
 o=$(menu)
 check 'rollback: menu shows it' 'echo "$o" | grep -q "ROLLBACK happened"'
 rm -f "$F"/data_persist/cmu-tune/logs/rollback-*.txt
+# Codex review B: another tool changes only check-config.sh; the radio item reads foreign, but start_wifi.sh
+# is still ours and would keep asking the selector: phase 1 off and the rollback put ours back anyway
+CC=$F/jci/scripts/check-config.sh
+o=$(menu 3); echo '# another tool' >> "$CC"; cp -p "$CC" "$F.cc"
+check 'radio, check-config.sh changed by another tool: the status says ours is still there (mixed)' 'menu | grep -q "^radio     : mixed"'
+o=$(menu 4)
+check 'radio foreign, phase 1 off: start_wifi.sh stock again, the payload and search folder gone, the other tool'"'"'s check-config.sh as it left it' 'same jci/scripts/start_wifi.sh && [ ! -e "$RD" ] && [ ! -e "$F/lib/firmware/updates" ] && cmp -s "$CC" "$F.cc" && echo "$o" | grep -q "^Phase 1 off" && menu | grep -q "^radio     : foreign"' 'echo "$o"; ls -la "$RD"'
+cp -p "$ORIG/jci/scripts/check-config.sh" "$CC"; o=$(menu 4)
+o=$(menu 3); echo '# another tool' >> "$CC"; cp -p "$CC" "$F.cc"
+boot; boot; boot
+check 'radio foreign, rollback: start_wifi.sh stock again, the payload and search folder gone, the rollback finished, the other file kept' 'same jci/scripts/start_wifi.sh && [ ! -e "$RD" ] && [ ! -e "$F/lib/firmware/updates" ] && cmp -s "$CC" "$F.cc" && grep -q "^result=restored" "$F"/data_persist/cmu-tune/logs/rollback-*.txt' 'cat "$F"/data_persist/cmu-tune/logs/rollback-*.txt'
+cp -p "$ORIG/jci/scripts/check-config.sh" "$CC"; rm -f "$F.cc" "$F"/data_persist/cmu-tune/logs/rollback-*.txt; o=$(menu 4)
 
 # rollback where an optional file cannot be restored (directory read-only): services back,
 # probation kept so the next boot retries the optional file
@@ -946,7 +1002,10 @@ o=$(menu 8)
 check 'delete all again: nothing to delete, and the menu creates nothing' 'echo "$o" | grep -q "Nothing to delete" && echo "$o" | grep -q "^phase1    : off" && [ ! -e "$B" ]'
 o=$(menu 1 3)
 check 'after delete all: a new install works from nothing' 'echo "$o" | grep -q "^Phase 1 on" && [ -f "$B/boot.sh" ] && [ "$(m5 "$F/jci/sm/sm.conf")" = "$(want /jci/sm/sm.conf)" ]'
-o=$(menu 4 2)
+echo '# another tool through final REMOVE' >> "$CC"; cp -p "$CC" "$F.cc"
+o=$(menu 4 2); o=$(menu 8)
+checkv 'final REMOVE finishes while foreign check-config.sh stays, with its backup and record on USB' '[ ! -e "$B" ] && cmp -s "$CC" "$F.cc" && cmp -s "$F/usb/radio-backup-1/jci__scripts__check-config.sh.orig" "$ORIG/jci/scripts/check-config.sh" && [ -s "$F/usb/radio-backup-1/jci__scripts__check-config.sh.rec" ]' 'echo "$o"'
+cp -p "$ORIG/jci/scripts/check-config.sh" "$CC"; rm -f "$F.cc"
 
 echo "$pass passed, $failn failed"
 [ "$failn" = 0 ]

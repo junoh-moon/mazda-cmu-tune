@@ -3,10 +3,12 @@
 #define _GNU_SOURCE
 #include "../../daemon/daemon.h"
 #include "../../daemon/video.h"
+#include "../../daemon/fwread.h"
 #include <arpa/inet.h>
 #include <errno.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
+#include <linux/netlink.h>
 #include <fcntl.h>
 #include <signal.h>
 #include <stdio.h>
@@ -103,21 +105,93 @@ static struct {
     unsigned state, retransmits, backoff, options, unacked, dr, ar, total;
 } fx;
 static unsigned diag_queries, fw_reads;
-int __real_read_text(const char *path, char *buf, size_t cap);
-int __wrap_read_text(const char *path, char *buf, size_t cap)
+static int direct_fw_files;
+/* the sampler's driver_state reads, counted where the coordinator asks for them (its worker makes the read) */
+int __real_fwr_read_file(const char *path, char *buf, size_t cap);
+int __wrap_fwr_read_file(const char *path, char *buf, size_t cap)
 {
     if (strstr(path, "/driver_state"))
         fw_reads++;
-    return __real_read_text(path, buf, cap);
+    if (direct_fw_files)
+        return read_text(path, buf, cap);
+    return __real_fwr_read_file(path, buf, cap);
+}
+static int diag_fd = -1; /* the sampler's inet_diag socket: only its answers are this fixture's */
+/* FIXTURE_NL80211: the stock 3.0.35 nl80211 with the diagnostic wl12xx.ko's testmode, as fwread_test.c's peer
+   answers it when every read succeeds (its comment names the formats): the family "nl80211" (id 0x1c) with its
+   "mlme" group, and command 45 answered by nested TESTDATA child 3 of 576 bytes (command 10, status 1, the field's
+   address and width) with the gate word clear. One socketpair stands for the worker's netlink socket. */
+static int nl_fd = -1, nl_peer = -1;
+int __real_socket(int family, int type, int protocol);
+int __wrap_socket(int family, int type, int protocol)
+{
+    int sv[2];
+    if (family != AF_NETLINK || protocol != 16 || !getenv("FIXTURE_NL80211"))
+        return __real_socket(family, type, protocol);
+    if (socketpair(AF_UNIX, SOCK_DGRAM | (type & SOCK_CLOEXEC), 0, sv))
+        return -1;
+    nl_fd = sv[0];
+    nl_peer = sv[1];
+    return sv[0];
+}
+int __real_bind(int fd, const struct sockaddr *a, socklen_t n);
+int __wrap_bind(int fd, const struct sockaddr *a, socklen_t n)
+{
+    return nl_fd >= 0 && fd == nl_fd ? 0 : __real_bind(fd, a, n);
+}
+ssize_t __real_recvfrom(int fd, void *buf, size_t n, int flags, struct sockaddr *from, socklen_t *fl);
+ssize_t __wrap_recvfrom(int fd, void *buf, size_t n, int flags, struct sockaddr *from, socklen_t *fl)
+{
+    if (nl_fd < 0 || fd != nl_fd)
+        return __real_recvfrom(fd, buf, n, flags, from, fl);
+    ssize_t got = __real_recvfrom(fd, buf, n, flags, NULL, NULL);
+    if (from && fl && *fl >= sizeof(struct sockaddr_nl)) {
+        struct sockaddr_nl k = {.nl_family = AF_NETLINK}; /* nl_pid 0: the kernel */
+        memcpy(from, &k, sizeof k);
+        *fl = sizeof k;
+    }
+    return got;
+}
+static void nl_p16(unsigned char *p, unsigned v) { p[0] = v & 255; p[1] = v >> 8 & 255; }
+static void nl_p32(unsigned char *p, uint32_t v) { nl_p16(p, v & 0xffff); nl_p16(p + 2, v >> 16); }
+static uint32_t nl_g32(const unsigned char *p) { return p[0] | p[1] << 8 | p[2] << 16 | (uint32_t)p[3] << 24; }
+static ssize_t nl80211(const unsigned char *q, size_t n)
+{
+    unsigned char out[640] = {0};
+    size_t len = 0;
+    uint32_t seq = nl_g32(q + 8);
+    if (n >= 20 && (q[4] | q[5] << 8) == 0x10) { /* CTRL_CMD_GETFAMILY */
+        nl_p16(out + 4, 0x10), nl_p32(out + 8, seq), out[16] = 1 /* NEWFAMILY */, out[17] = 2;
+        nl_p16(out + 20, 6), nl_p16(out + 22, 1), nl_p16(out + 24, 0x1c);   /* CTRL_ATTR_FAMILY_ID */
+        nl_p16(out + 28, 28), nl_p16(out + 30, 7 | 0x8000);                 /* CTRL_ATTR_MCAST_GROUPS */
+        nl_p16(out + 32, 24), nl_p16(out + 34, 1);                          /* group 1 */
+        nl_p16(out + 36, 9), nl_p16(out + 38, 1), memcpy(out + 40, "mlme", 5);
+        nl_p16(out + 48, 8), nl_p16(out + 50, 2), nl_p32(out + 52, 3);
+        len = 56;
+    } else if (n == 48 && q[16] == 45) {
+        unsigned sel = nl_g32(q + 44) - 0xf0;
+        len = 20 + 4 + 4 + 576;
+        nl_p16(out + 4, 0x1c), nl_p32(out + 8, seq), out[16] = 45;
+        nl_p16(out + 20, 4 + 4 + 576), nl_p16(out + 22, 69 | 0x8000);
+        nl_p16(out + 24, 4 + 576), nl_p16(out + 26, 3);
+        nl_p16(out + 28, 10), nl_p16(out + 30, 1);
+        nl_p32(out + 32, sel < FWR_FIELDS ? fwr_addr[sel] : 0), nl_p32(out + 36, sel < FWR_FIELDS ? fwr_width[sel] : 0);
+    } else
+        return (ssize_t)n; /* no answer */
+    nl_p32(out, (uint32_t)len);
+    return write(nl_peer, out, len) == (ssize_t)len ? (ssize_t)n : -1;
 }
 ssize_t __wrap_sendto(int fd, const void *buf, size_t n, int flags, const struct sockaddr *to, socklen_t len)
 {
+    if (nl_fd >= 0 && fd == nl_fd)
+        return nl80211(buf, n);
     const char *mode = getenv("FIXTURE_DIAG");
     const unsigned char *q = buf;
     uint16_t type;
     if (!mode || n != 76 || (memcpy(&type, q + 4, 2), type != 18))
         return __real_sendto(fd, buf, n, flags, to, len);
     diag_queries++;
+    diag_fd = fd;
     /* FIXTURE_DIAG_PEER: the one connection the kernel knows (the peer word as /proc/net/tcp prints it);
        FIXTURE_DIAG_FAIL: it is gone. Either way a miss is NLMSG_ERROR -ENOENT. */
     const char *peer = getenv("FIXTURE_DIAG_PEER");
@@ -185,7 +259,7 @@ ssize_t __wrap_sendto(int fd, const void *buf, size_t n, int flags, const struct
 }
 ssize_t __wrap_recv(int fd, void *buf, size_t n, int flags)
 {
-    if (!getenv("FIXTURE_DIAG"))
+    if (!getenv("FIXTURE_DIAG") || fd != diag_fd)
         return __real_recv(fd, buf, n, flags);
     if (!diag_pending || n < diag_pending) {
         errno = EAGAIN;
@@ -390,13 +464,21 @@ static void tcp_scenario(int64_t t, int stopped)
         }
     }
 }
+/* The simulated clock advances faster than the worker's real clock. Give
+   each pass the same fresh worker budget the coordinator would use. */
+static void fixture_link_tick(int64_t *until)
+{
+    fwr_begin_pass(0);
+    link_tick(until);
+}
+
 /* The coordinator's loop as main.c runs it: link_tick at each deadline it asks for, the scenario first. */
 static void tcp_run(int64_t start, int64_t end, int stopped)
 {
     while (now < start + end) {
         tcp_scenario(now - start, stopped);
         int64_t until = INT64_MAX;
-        link_tick(&until);
+        fixture_link_tick(&until);
         if (until <= now)
             until = now + 1;
         now = until < start + end ? until : start + end;
@@ -411,7 +493,7 @@ static void car_second(long long *rx)
     now += 1000;
     *rx += 400000;
     car_rx(*rx);
-    link_tick(&until);
+    fixture_link_tick(&until);
 }
 static void car_reconnect(int m, int seconds, long long *rx)
 {
@@ -480,6 +562,9 @@ int main(int argc, char **argv)
     if (argc != 3)
         return 2;
     if (!strcmp(argv[1], "retention")) {
+        /* The accelerated ten-hour writer test supplies readable files on
+           every simulated pass. Worker delays have their own fwread tests. */
+        direct_fw_files = 1;
         note("first_session_row");
         /* The stock Bluetooth manager's services as a car session has them (bus.c passes them on). */
         bca_state(1, 3);
@@ -492,7 +577,7 @@ int main(int argc, char **argv)
             for (int second = 0; second < 60; second++) {
                 int64_t until = INT64_MAX;
                 now += 1000;
-                link_tick(&until);
+                fixture_link_tick(&until);
             }
             video_state(0);
             resource_sample("wireless", SAMPLE_MINUTE);
@@ -530,7 +615,7 @@ int main(int argc, char **argv)
                 now += 1000;
                 rx += 400000 + (second % 9) * 70000;
                 car_rx(rx);
-                link_tick(&until);
+                fixture_link_tick(&until);
                 if (second == 20 || second == 50) /* the stock segments' keeper: receipt rows */
                     note_receipt("oem_keep why=tick kept=log_0003.tar.gz:46463 skipped=none kept_bytes=46463 "
                                  "total_bytes=580221 files=8");
@@ -566,7 +651,7 @@ int main(int argc, char **argv)
         for (int second = 0; second < 42; second++) {
             int64_t until = INT64_MAX;
             now += 1000;
-            link_tick(&until);
+            fixture_link_tick(&until);
         }
         car_row("ap", 51);
         car_row("shim=idle", 35);
@@ -623,7 +708,7 @@ int main(int argc, char **argv)
                 setenv("FIXTURE_DIAG_STATE", !strcmp(plan[i], "tw") ? "6" : "10", 1);
             int64_t until = INT64_MAX;
             now += 1000;
-            link_tick(&until);
+            fixture_link_tick(&until);
             const char *c = strstr(video_gap_context(now), " rxq=");
             printf("%s %s\n", plan[i], c ? strrchr(c, '/') + 1 : "none");
         }
@@ -656,7 +741,7 @@ int main(int argc, char **argv)
                 unsetenv("FIXTURE_DIAG_FAIL");
             int64_t until = INT64_MAX;
             now += 1000;
-            link_tick(&until);
+            fixture_link_tick(&until);
             const char *c = strstr(video_gap_context(now), " rxq=");
             printf("%s %s\n", plan[i], c ? strrchr(c, '/') + 1 : "none");
         }
@@ -676,7 +761,7 @@ int main(int argc, char **argv)
             fclose(f);
             int64_t until = INT64_MAX;
             now += 1000;
-            link_tick(&until);
+            fixture_link_tick(&until);
             printf("[%s]\n", video_gap_context(now));
         }
         return 0;
@@ -700,7 +785,7 @@ int main(int argc, char **argv)
             now += 1000;
             rx += k * 100LL * 125;
             car_rx(rx);
-            link_tick(&until);
+            fixture_link_tick(&until);
         }
         static char text[4096];
         int at = snprintf(text, sizeof text, "vidmon=1 pid=3733 pub=thread probe=1 vdrop=off sid=1 ended=0 starts=1 frames=1 "
@@ -735,7 +820,7 @@ int main(int argc, char **argv)
             now += 1000;
             rx += max ? 99999LL * 125 : k * 100LL * 125;
             car_rx(rx);
-            link_tick(&until);
+            fixture_link_tick(&until);
         }
         static char worst[2048], text[4096];
         int at = 0;
@@ -769,7 +854,7 @@ int main(int argc, char **argv)
                 now += 1000;
                 rx += 12500;
                 car_rx(rx);
-                link_tick(&until);
+                fixture_link_tick(&until);
             }
             for (int i = 0; i < 300; i++)
                 note("radio fill=%d", i);
@@ -786,7 +871,7 @@ int main(int argc, char **argv)
                     now += 1000;
                     rx += 12500;
                     car_rx(rx);
-                    link_tick(&until);
+                    fixture_link_tick(&until);
                 }
                 char *w = strstr(text, " worst=");
                 if (!w)

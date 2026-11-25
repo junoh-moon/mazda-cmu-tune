@@ -29,6 +29,8 @@ struct receiver {
 const char *setting(const char *name, const char *fallback);
 /* note, note_detail: 1 when the row was written, 0 when the log budget refused it */
 int note(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+/* note with the time of the act it reports, taken before the act (another process reacts to it) */
+int note_at(int64_t at, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
 void note_receipt(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 int note_detail(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 /* After a session's finish row or the daemon's exit row (written: that row's note result) */
@@ -43,6 +45,7 @@ int read_text(const char *path, char *buf, size_t cap);
 void reclaim_exported_log(void);
 int storage_open(struct record *r);
 int atomic_file(const char *name, const char *data);
+int atomic_file_staged(const char *stage, const char *name, const char *data);
 /* The installer directory's mode files (stream-mode, video-window): storage.c */
 int mode_read(const char *path, char mode[8], unsigned *misses);
 int mode_write(const char *path, const char *mode, unsigned misses, const char *why);
@@ -99,7 +102,7 @@ void link_end_reason(const char *reason);
    they may borrow like key rows. */
 void log_detail_key(int on);
 void radio_probe_stop(void);
-/* The U-APSD arm's observers (daemon/arm.c; NULL in the fixtures): every stall's length (resources.c), every
+/* The radio challenger's observers (daemon/arm.c; NULL in the fixtures): every stall's length (resources.c), every
    finished arrival-gap record (stream.c: the preload's pid, the record's number, playing ms, gaps of 200 ms and
    of 1 s or more) */
 extern void (*stall_hook)(long long ms);
@@ -108,8 +111,12 @@ const char *build_id(void);
 void startup_rows(void);
 int bds_find(struct record *r);
 int bds_same(const struct record *r);
-int address_watch(void);
-void address_changed(int *fd);
+void address_health(void);
+int address_watch_fd(void);
+int address_sync_fd(void);
+void address_update(int watch_ready, int sync_ready);
+void address_stop(void);
+void close_inherited(int keep);
 void listen_dial(int present);
 void listen_address(int worker);
 void listen_observe(const struct receiver *s, int admit);

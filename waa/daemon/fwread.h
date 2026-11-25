@@ -6,8 +6,9 @@
 #include <stddef.h>
 #include <stdint.h>
 
-enum { FWR_FIELDS = 7, FWR_SEL0 = 0xf0, FWR_DIAG_LEN = 132, FWR_TESTMODE = 45, FWR_DATA_LEN = 576 };
-enum { FWR_GATE, FWR_CLOCK, FWR_CLEAR, FWR_ARM, FWR_STREAK, FWR_INPUT, FWR_REQUEST };
+enum { FWR_SEL0 = 0xf0, FWR_DIAG_LEN = 132, FWR_TESTMODE = 45, FWR_DATA_LEN = 576 };
+enum { FWR_GATE, FWR_CLOCK, FWR_CLEAR, FWR_ARM, FWR_STREAK, FWR_INPUT, FWR_REQUEST,
+       FWR_ID_PSI, FWR_ID_TIM, FWR_FIELDS };
 extern const uint32_t fwr_addr[FWR_FIELDS];
 extern const unsigned fwr_width[FWR_FIELDS];
 
@@ -38,6 +39,9 @@ int fwr_peer_parse(const char *log, size_t len, struct fwr_peer *p);
    to one read a minute, a second breach stops reading for the boot. */
 enum { FWR_FAST, FWR_SLOW, FWR_OFF };
 enum { FWR_P99_US = 2000, FWR_MAX_US = 5000, FWR_TIMEOUT_MS = 1000, FWR_KEEP = 128 };
+/* how long the loop waits on the worker's socket for an answer it has just asked for; a later answer is taken
+   at a later pass */
+enum { FWR_WAIT_MS = 50 };
 struct fwr_cost {
     int mode, breaches;
     char why[24];        /* the latest breach: slow, p99, timeout */
@@ -60,15 +64,20 @@ struct fwr_gate {
 void fwr_gate_sample(struct fwr_gate *g, long long at, int ok, uint32_t word);
 
 /* resources.c hooks (no-ops without the diagnostic module) */
+void fwr_begin_pass(int health);
 void fwr_session_start(const char *debugfs, const char *phy);
 void fwr_session_end(void);
 void fwr_tick(int64_t now, int64_t *until);
 void fwr_diag_sample(long long now);        /* every 10 s with driver_state */
+/* A debugfs file the driver serves under its mutex (driver_state, txdiag_v2, fw-statistics), read by the session's
+   worker as read_text reads (at most cap-1 bytes, NUL-terminated; its length or -1). -1 also without a worker, while
+   the worker still waits for an earlier read, or when no answer came within FWR_WAIT_MS: that sample is missing
+   (its late answer is dropped). The loop never waits longer for the driver. */
+enum { FWR_FILE_MAX = 4096 };
+int fwr_read_file(const char *path, char *buf, size_t cap);
 void fwr_minute_rows(void);
 void fwr_peer_row(void);                     /* a new association */
 int fwr_stall_gate(char *out, size_t cap, long long from, long long to);
-/* the selector's line for this boot (CMU TUNE /tmp/cmutune-radio) and its record's retirement, once */
-void fwr_pick_row(void);
 /* the confirmation the selector waits for (CMU TUNE radio/confirm), once a boot: rx and tx of the
    station both rose since its previous call for the same station (rxtx: its counters, -1 unread) */
 void fwr_confirm(const char *station, const long long rxtx[2]);

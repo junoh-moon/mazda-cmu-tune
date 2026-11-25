@@ -8,6 +8,8 @@
 #   pick                       at boot: insert the diagnostic copy, or nothing (exit 0: ours is loaded)
 #   pick install STOCK CAND    at INSTALL, under the installer's mount lock (car/lib.sh radio_on): write
 #                              the admission record, or update its two pinned md5s keeping the rest
+#   pick seed                  at INSTALL: publish the first request only if absent
+#   pick unbind                before stock fallback or on REMOVE: hide any image bind we own
 #
 # The diagnostic copy ($D/wl12xx-diag.ko, made on the car at INSTALL from the car's own stock module)
 # is chosen only when everything below holds; otherwise this boot is stock and unscored (nothing
@@ -17,8 +19,8 @@
 #   calibration file itself), the admission record readable and not retired, not this boot's second
 #   run, the shared installer mount lock free, the stock module and the copy each with the md5 pinned
 #   in the record.
-# Admission record $D/state (7 lines, the last the md5 of the first six): the boot of the last
-# attempt, the attempts not yet confirmed (out), retired (- or why), the two md5s. Each attempt is
+# Admission record $D/state: the boot of the last attempt, the attempts not yet confirmed (out),
+# retirement, the two module pins, the attempt's firmware and failed images, then the record md5. Each attempt is
 # written there, fsynced and renamed with its directory fsynced BEFORE the copy is inserted. The
 # wireless daemon writes $D/confirm (boot=<boot id>) once, in that boot, the access point is enabled,
 # the module's identity witness matches and the phone has exchanged traffic both ways; the next boot
@@ -32,60 +34,158 @@ D=$ROOT/data_persist/cmu-tune/radio
 STATE=$D/state
 MODULE=$ROOT/lib/modules/3.0.35/kernel/drivers/net/wireless/wl12xx/wl12xx.ko
 CAND=$D/wl12xx-diag.ko
+UPDATES=$ROOT/lib/firmware/updates   # the stock firmware helper's first search folder (before /lib/firmware)
+FW_FILE=ti-connectivity/wl128x-fw-4-sr.bin
+BOUND=$ROOT/tmp/cmutune-radio-bind   # ask the stock fallback to check for our bind if this process dies
 LOCK=$ROOT/tmp/.mx5dr-mount.lock   # car/lib.sh MOUNT_LOCK
 
 # Test-only power cut: a fixture names the boundary at which the process stops (never on the car).
 cut_here() { [ -z "$ROOT" ] || [ "${CMUTUNE_RADIO_CUT:-}" != "$1" ] || exit 70; }
-# fsync of the named files/directories (stock BusyBox applet); a shell without it: a global sync
-jsync() { fsync "$@" 2>/dev/null || sync; }
+# fsync of the named files/directories (the stock BusyBox applet: its failure is a failure); only a shell
+# without the applet at all falls back to a global sync
+jsync() {
+    if command -v fsync > /dev/null 2>&1; then fsync "$@" 2>/dev/null; else sync; fi
+}
 
-# Sets j_boot j_out j_ret j_stock j_cand; 1 when the record is missing, torn or not ours.
+# Sets j_boot j_out j_ret j_stock j_cand j_fw j_bad; 1 when the record is missing, torn or not ours. Version 2
+# adds the firmware image of the last attempt (fw) and the images that once did not come up (bad); a version 1
+# record (before the images) reads as fw=stock bad=-.
 j_read() {
     [ -f "$STATE" ] && [ ! -L "$STATE" ] || return 1
-    jn=0; j_sum=
+    jn=0; j_sum=; j_v=; j_fw=stock; j_bad=-
     while IFS= read -r jl; do
         jn=$((jn + 1))
-        case "$jn:$jl" in
-            '1:cmutune-radio 1') ;;
-            2:boot=-|2:boot=????????-????-????-????-????????????) j_boot=${jl#boot=};;
-            3:out=0|3:out=1|3:out=2) j_out=${jl#out=};;
-            4:retired=-|4:retired=two-unconfirmed) j_ret=${jl#retired=};;
-            5:stock=*) j_stock=${jl#stock=};;
-            6:cand=*) j_cand=${jl#cand=};;
-            7:sum=*) j_sum=${jl#sum=};;
+        case "$jn:$j_v:$jl" in
+            '1::cmutune-radio 1') j_v=1;;
+            '1::cmutune-radio 2') j_v=2;;
+            2:?:boot=-|2:?:boot=????????-????-????-????-????????????) j_boot=${jl#boot=};;
+            3:?:out=0|3:?:out=1|3:?:out=2) j_out=${jl#out=};;
+            4:?:retired=-|4:?:retired=two-unconfirmed) j_ret=${jl#retired=};;
+            5:?:stock=*) j_stock=${jl#stock=};;
+            6:?:cand=*) j_cand=${jl#cand=};;
+            7:2:fw=*) j_fw=${jl#fw=}; case "$j_fw" in ''|*[!a-z]*) return 1;; esac;;
+            8:2:bad=*) j_bad=${jl#bad=}; [ "$j_bad" = - ] || case "$j_bad" in ''|,*|*,|*,,*|*[!a-z,]*) return 1;; esac;;
+            7:1:sum=*|9:2:sum=*) j_sum=${jl#sum=};;
             *) return 1;;
         esac
     done < "$STATE"
-    [ "$jn" = 7 ] && [ "${#j_stock}" = 32 ] && [ "${#j_cand}" = 32 ] &&
-        [ "$(head -n 6 "$STATE" | md5sum | cut -c1-32)" = "$j_sum" ]
+    [ "$jn" = $((j_v * 2 + 5)) ] && [ "${#j_stock}" = 32 ] && [ "${#j_cand}" = 32 ] &&
+        [ "$(head -n $((jn - 1)) "$STATE" | md5sum | cut -c1-32)" = "$j_sum" ]
 }
-# boot out retired stock cand: the next record, durable before this returns 0
+# boot out retired stock cand fw bad: the next record (version 2), durable before this returns 0
 j_write() {
     jt=$D/state.new
     cut_here 1
     rm -f "$jt"
-    printf 'cmutune-radio 1\nboot=%s\nout=%s\nretired=%s\nstock=%s\ncand=%s\n' "$@" > "$jt" 2>/dev/null || { rm -f "$jt"; return 1; }
+    printf 'cmutune-radio 2\nboot=%s\nout=%s\nretired=%s\nstock=%s\ncand=%s\nfw=%s\nbad=%s\n' "$@" > "$jt" 2>/dev/null ||
+        { rm -f "$jt"; return 1; }
     cut_here 2
     js=$(md5sum < "$jt" | cut -c1-32)
     case "$js" in *[!0-9a-f]*|'') rm -f "$jt"; return 1;; esac
     [ "${#js}" = 32 ] && printf 'sum=%s\n' "$js" >> "$jt" 2>/dev/null || { rm -f "$jt"; return 1; }
-    jsync "$jt"
+    jsync "$jt" || { rm -f "$jt"; return 1; }
     cut_here 3
     mv -f "$jt" "$STATE" || { rm -f "$jt"; return 1; }
     cut_here 4
-    jsync "$D"
+    jsync "$D" || return 1   # renamed but maybe not durable: no insertion on it (an attempt spent, not tried)
     cut_here 5
+}
+
+seed_want() {
+    [ ! -e "$D/want" ] && [ ! -L "$D/want" ] || return 0
+    ws_tmp=$D/want.seed
+    rm -f "$ws_tmp"
+    if ! { printf 'fw=psi gen=0 seq=0\n' > "$ws_tmp" && jsync "$ws_tmp"; }; then
+        rm -f "$ws_tmp"
+        return 1
+    fi
+    # Link the complete record into place without replacing a request published by the daemon.
+    if ln "$ws_tmp" "$D/want" 2>/dev/null; then
+        rm -f "$ws_tmp"
+        jsync "$D"
+    else
+        rm -f "$ws_tmp"
+        [ -e "$D/want" ] || [ -L "$D/want" ]
+    fi
+}
+
+fw_mounted() {
+    awk -v path="$UPDATES" '$2 == path {mounted=1} END {exit !mounted}' "$ROOT/proc/mounts" 2>/dev/null
+}
+
+# Bind mounts show the same device and directory inode at both paths. Include the source
+# used by older installs during REMOVE.
+fw_source() {
+    fs_target=$(stat -c '%d:%i' "$UPDATES" 2>/dev/null) || return 1
+    for fs_dir in "$D/fw-psi" "$D/fw-tim" "$D/fwroot"; do
+        [ -d "$fs_dir" ] && [ ! -L "$fs_dir" ] || continue
+        if [ "$(stat -c '%d:%i' "$fs_dir" 2>/dev/null)" = "$fs_target" ]; then
+            printf '%s\n' "$fs_dir"
+            return 0
+        fi
+    done
+    return 1
+}
+
+# The firmware image the daemon asks for (radio/want, one line "fw=stock|psi|tim gen=<n> seq=<n>"): stock unless
+# the line is exactly that, the image is there with the md5 INSTALL pinned (radio/fw.pins), it never failed to
+# come up (bad) and the helper's first search folder is ours and empty. Sets w_fw and w_why.
+want_fw() {
+    w_fw=stock; w_why=-
+    [ -f "$D/want" ] && [ ! -L "$D/want" ] || return 0
+    IFS= read -r wl < "$D/want" 2>/dev/null || { w_why=want-unreadable; return 0; }
+    # read strips the newline and can discard NUL bytes. Check the byte count of the entire file.
+    want_len=$(wc -c < "$D/want" 2>/dev/null) || { w_why=want-unreadable; return 0; }
+    [ "$want_len" -eq "$((${#wl} + 1))" ] || { w_why=want-unknown; return 0; }
+    case "$wl" in fw=*\ gen=*\ seq=*) ;; *) w_why=want-unknown; return 0;; esac
+    wn=${wl#fw=}; wn=${wn%% *}; wr=${wl#* gen=}
+    case "${wr%% seq=*}" in ''|*[!0-9]*) w_why=want-unknown; return 0;; esac
+    case "${wr#* seq=}" in ''|*[!0-9]*) w_why=want-unknown; return 0;; esac
+    case "$wn" in stock) return 0;; psi|tim) ;; *) w_why=want-unknown; return 0;; esac
+    case ",$j_bad," in *",$wn,"*) w_why=$wn-failed-once; return 0;; esac
+    wp=$(awk -v n="$wn" '$1 == n {print $2}' "$D/fw.pins" 2>/dev/null)
+    wi=$D/fw-$wn/$FW_FILE
+    [ -f "$wi" ] && [ "${#wp}" = 32 ] || { w_why=$wn-missing; return 0; }
+    [ "$(md5sum "$wi" 2>/dev/null | cut -c1-32)" = "$wp" ] || { w_why=$wn-md5; return 0; }
+    [ -f "$D/updates-ours" ] && [ -d "$UPDATES" ] && [ ! -L "$UPDATES" ] && ! fw_mounted &&
+        [ -z "$(ls -A "$UPDATES" 2>/dev/null)" ] || { w_why=updates-not-ours; return 0; }
+    w_fw=$wn; w_pin=$wp
+}
+
+# INSTALL prepared the whole source tree. Publish only the mount and the tmpfs fallback marker.
+fw_bind() {
+    w_why=bind-mount
+    : > "$BOUND" && mount -o bind "$D/fw-$w_fw" "$UPDATES" || return 1
+    w_why=bind-md5
+    [ "$(fw_source)" = "$D/fw-$w_fw" ] &&
+        [ "$(md5sum "$UPDATES/$FW_FILE" 2>/dev/null | cut -c1-32)" = "$w_pin" ] || return 1
+    w_why=-
+}
+
+fw_unbind() {
+    if fw_mounted && src=$(fw_source); then
+        # Detach first so the prepared image can be used again. If the kernel refuses,
+        # take the verified source file out of the helper's reach inside the live bind.
+        umount -l "$UPDATES" 2>/dev/null ||
+            { rm -f "$src/$FW_FILE" && [ ! -e "$UPDATES/$FW_FILE" ] && [ ! -L "$UPDATES/$FW_FILE" ]; } ||
+            return 1
+    fi
+    rm -f "$BOUND"
 }
 
 # One line for this boot (stdout and /tmp/cmutune-radio, which the wireless daemon reports)
 said() {
-    sl="radio_pick driver=$1 reason=$2 out=${j_out:--}"
+    sl="radio_pick driver=$1 reason=$2 out=${j_out:--} fw=${3:-stock}"
+    [ "${4:--}" = - ] || sl="$sl fwwhy=$4"   # why the image asked for (radio/want) is not the one loaded
     echo "$sl"
     { echo "$sl" > "$ROOT/tmp/cmutune-radio.new" && mv -f "$ROOT/tmp/cmutune-radio.new" "$ROOT/tmp/cmutune-radio"; } 2>/dev/null
 }
 
 pick() {
-    [ ! -d "$ROOT/sys/module/wl12xx" ] || { said existing loaded; return 1; }
+    if [ -d "$ROOT/sys/module/wl12xx" ]; then
+        [ -s "$ROOT/tmp/cmutune-radio" ] || said existing loaded
+        return 1
+    fi
     [ -f "$ROOT/data_persist/mx5-aa-dr/guard/waa-on" ] || { said stock wireless-off; return 1; }
     if [ -d "$ROOT/tmp/cmutune-radio-cfg" ]; then
         [ -f "$ROOT/tmp/cmutune-radio-cfg/nvs" ] || { said stock calibration; return 1; }
@@ -104,31 +204,54 @@ pick() {
         IFS= read -r jc < "$D/confirm" 2>/dev/null || jc=
         [ "$jc" != "boot=$j_boot" ] || j_out=0
     fi
+    # the last attempt's image did not come up (no confirmation): never that image again
+    if [ "$j_out" != 0 ] && [ "$j_fw" != stock ]; then
+        case ",$j_bad," in *",$j_fw,"*) ;; *) if [ "$j_bad" = - ]; then j_bad=$j_fw; else j_bad=$j_bad,$j_fw; fi;; esac
+    fi
     if [ "$j_out" -ge 2 ]; then
-        j_write "$j_boot" "$j_out" two-unconfirmed "$j_stock" "$j_cand" || { said stock state-unwritable; return 1; }
+        j_write "$j_boot" "$j_out" two-unconfirmed "$j_stock" "$j_cand" "$j_fw" "$j_bad" || { said stock state-unwritable; return 1; }
         said stock retired-two-unconfirmed; return 1
     fi
     [ -f "$CAND" ] || { said stock no-candidate; return 1; }
     [ "$(md5sum "$MODULE" 2>/dev/null | cut -c1-32)" = "$j_stock" ] || { said stock stock-mismatch; return 1; }
     [ "$(md5sum "$CAND" 2>/dev/null | cut -c1-32)" = "$j_cand" ] || { said stock candidate-mismatch; return 1; }
+    want_fw
     j_out=$((j_out + 1))
-    j_write "$bid" "$j_out" - "$j_stock" "$j_cand" || { said stock state-unwritable; return 1; }
-    exec 9>&-
+    j_write "$bid" "$j_out" - "$j_stock" "$j_cand" "$w_fw" "$j_bad" || { said stock state-unwritable; return 1; }
     cut_here 6
-    insmod "$CAND" || { said stock insert-failed; return 1; }
-    said diag armed
+    # a bind that failed here never reached the chip: unbound, and the record says stock again so the image is not
+    # charged (a power cut before this rewrite still charges it: an attempt is an attempt). If the unbind fails
+    # too, other bytes may load: kept charged and said.
+    if [ "$w_fw" != stock ] && ! fw_bind; then
+        if fw_unbind; then
+            w_fw=stock
+            j_write "$bid" "$j_out" - "$j_stock" "$j_cand" stock "$j_bad" || :
+        else
+            said stock bind-unresolved "$w_fw" "$w_why-unbind-failed"
+            return 1
+        fi
+    fi
+    cut_here 7
+    if ! insmod "$CAND"; then
+        # start_wifi.sh then inserts the stock module: never with a patched image
+        [ "$w_fw" = stock ] || if fw_unbind; then w_fw=stock w_why=-; else w_why=unbind-failed; fi
+        said stock insert-failed "$w_fw" "$w_why"; return 1
+    fi
+    said diag armed "$w_fw" "$w_why"
 }
 
 case "${1:-}" in
     '') pick;;
+    unbind) fw_unbind;;
+    seed) seed_want;;
     install)
         case "${2:-}${3:-}" in *[!0-9a-f]*) echo 'radio: bad md5'; exit 1;; esac
         [ "${#2}" = 32 ] && [ "${#3}" = 32 ] || { echo 'radio: bad md5'; exit 1; }
-        if [ ! -e "$STATE" ] && [ ! -L "$STATE" ]; then j_write - 0 - "$2" "$3" || { echo 'radio: cannot write the admission record'; exit 1; }
+        if [ ! -e "$STATE" ] && [ ! -L "$STATE" ]; then j_write - 0 - "$2" "$3" stock - || { echo 'radio: cannot write the admission record'; exit 1; }
         elif j_read; then
-            [ "$j_stock $j_cand" = "$2 $3" ] || j_write "$j_boot" "$j_out" "$j_ret" "$2" "$3" ||
+            [ "$j_stock $j_cand" = "$2 $3" ] || j_write "$j_boot" "$j_out" "$j_ret" "$2" "$3" "$j_fw" "$j_bad" ||
                 { echo 'radio: cannot update the admission record'; exit 1; }
         else echo 'radio: admission record unreadable: kept (stock until REMOVE)'; exit 1
         fi;;
-    *) echo 'usage: pick [install STOCK_MD5 CANDIDATE_MD5]'; exit 2;;
+    *) echo 'usage: pick [install STOCK_MD5 CANDIDATE_MD5 | seed | unbind]'; exit 2;;
 esac

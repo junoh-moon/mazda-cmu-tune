@@ -52,10 +52,16 @@ def uapsd():
     return conf.exists() and "uapsd_advertisement_enabled=1" in conf.read_text().splitlines()
 
 
+def channel1():
+    """The configuration in force starts on channel 1 (challenger N1)."""
+    conf = d / "ap/hostapd.conf"
+    return conf.exists() and "channel=1" in conf.read_text().splitlines()
+
+
 def refused():
-    """What a radio that refuses the tuned lines (refuse-tuned) or the U-APSD line (refuse-uapsd) does:
-    "exit", or the state it stays in."""
-    for name, has in (("refuse-uapsd", uapsd), ("refuse-tuned", tuned)):
+    """What a radio that refuses the tuned lines (refuse-tuned), the U-APSD line (refuse-uapsd) or channel 1
+    (refuse-ch1) does: "exit", or the state it stays in."""
+    for name, has in (("refuse-uapsd", uapsd), ("refuse-ch1", channel1), ("refuse-tuned", tuned)):
         p = d / name
         if p.exists() and has():
             return p.read_text().strip()
@@ -265,7 +271,10 @@ elif name == "hostapd_cli":
     state = refused() or state
     # After a channel switch hostapd 2.6 takes the frequency of the kernel's
     # CH_SWITCH_NOTIFY (hostapd_event_ch_switch): the fixture's "freq" file.
-    freq = int((d / "freq").read_text()) if (d / "freq").exists() else 2437
+    # (else the channel of the configuration in force, as hostapd 2.6 reports it)
+    conf = d / "ap/hostapd.conf"
+    chan = next((int(l[8:]) for l in conf.read_text().splitlines() if l.startswith("channel=")), 6) if conf.exists() else 6
+    freq = int((d / "freq").read_text()) if (d / "freq").exists() else 2407 + 5 * chan
     bssid = (d / "bssid").read_text().strip() if (d / "bssid").exists() else "02:10:20:30:40:50"
     # hostapd 2.6's STATUS fields in its own order (format strings of the car's
     # /usr/sbin/hostapd); the ssid line is there so a test sees it never logged.
@@ -284,7 +293,8 @@ elif name == "hostapd":
     assert args == [str(d / "ap/hostapd.conf")]
     (d / "hostapd-stdin").write_text(os.readlink("/proc/self/fd/0"))
     with (d / "hostapd-configs").open("a") as out:
-        print(("tuned" if tuned() else "plain") + ("+uapsd" if uapsd() else ""), file=out)
+        print(("tuned" if tuned() else "plain") + ("+uapsd" if uapsd() else "") + ("+ch1" if channel1() else ""),
+              file=out)
     if refused() == "exit":
         # The car's /usr/sbin/hostapd (2.6) under qemu-user, 2026-11-22: a start
         # that fails after the configuration is read exits 1 and prints nothing.

@@ -620,7 +620,8 @@ class Storage(unittest.TestCase):
         """hy4 F2: stream_lowered (the mid-session mode decision) was an ordinary, droppable row. The kinds are
         generated from the note()/note_detail()/note_receipt() format strings of every daemon source."""
         daemon = Path(__file__).resolve().parents[2] / "daemon"
-        call = re.compile(r'\bnote(_detail|_receipt)?\(\s*"((?:[^"\\]|\\.)*)"')
+        # note_at(<time>, "...") is an event row stamped with the act's time
+        call = re.compile(r'\bnote(_detail|_receipt|_at)?\(\s*(?:\w+,\s*)?"((?:[^"\\]|\\.)*)"')
         source = {f.name: f.read_text() for f in sorted(daemon.glob("*.c"))}
         found = {"": set(), "_detail": set(), "_receipt": set()}
         sites = collections.Counter()
@@ -628,9 +629,9 @@ class Storage(unittest.TestCase):
             for m in call.finditer(text):
                 kind = re.split(r"[ \\]", m[2], 1)[0]
                 if kind.startswith("%s"):
-                    sites[name, m[1] or ""] += 1
+                    sites[name, "" if m[1] == "_at" else m[1] or ""] += 1
                     continue
-                found[m[1] or ""].add(re.sub(r"%[a-z]+", "x", kind))
+                found["" if m[1] == "_at" else m[1] or ""].add(re.sub(r"%[a-z]+", "x", kind))
         everything = "\n".join(source.values())
         for (name, how), (count, kinds) in self.DYNAMIC.items():
             self.assertEqual(sites[name, how], count, f"note{how}(\"%s\", ...) sites in {name}: classify the new one")
@@ -1191,7 +1192,7 @@ class Storage(unittest.TestCase):
         (proc / "net/netstat").write_text(
             "TcpExt: TCPTimeouts TCPSpuriousRTOs TCPDSACKRecv TCPLossUndo\nTcpExt: 10 1 2 3\n")
         dbg = self.root / "debug"
-        (dbg / "ieee80211/phy0/wl12xx").mkdir(parents=True)
+        (dbg / "ieee80211/phy0/wl12xx").mkdir(parents=True, exist_ok=True)
         sta = dbg / "ieee80211/phy0/netdev:wlan0/stations/7a:11:22:33:44:55"
         sta.mkdir(parents=True)
         (sta / "flags").write_text("AUTH\nASSOC\nAUTHORIZED\nWME\n")
@@ -1214,6 +1215,13 @@ class Storage(unittest.TestCase):
         duration (at most 15 s), driver_state twice a second (at most 20 reads), and ends in ONE row: held
         and lost give different rows."""
         marks, who, rows = self.tcp_stall_session("disconnected")
+        lookups = lambda a, b: marks[b][0] - marks[a][0]
+        reads = lambda a, b: marks[b][1] - marks[a][1]
+        # Outside a stall, the map shares the one-second lookup. The
+        # fixture's observation at each first mark can serve one extra read.
+        self.assertEqual((lookups(500, 9500), lookups(56500, 59500)), (9, 3))
+        self.assertIn(reads(500, 9500), (9, 10), "a separate power-save wake between link samples")
+        self.assertIn(reads(56500, 59500), (3, 4), "a separate power-save wake after the stall")
         stalls = [r for r in rows if r.startswith("stall ")]
         self.assertEqual(len(stalls), 3, rows)
         held, lost, capped = (dict(f.split("=", 1) for f in r.split()[1:]) for r in stalls)
@@ -1244,12 +1252,6 @@ class Storage(unittest.TestCase):
         for row in stalls:
             self.assertNotIn("7a:11", row)
             self.assertNotIn("FIXTURE-NETWORK-NAME", row)
-        lookups = lambda a, b: marks[b][0] - marks[a][0]
-        reads = lambda a, b: marks[b][1] - marks[a][1]
-        # outside a stall: one lookup a second; driver_state twice a second (the power-save map at 2 Hz, which
-        # also serves the 10 s figures of the link row)
-        self.assertEqual((lookups(500, 9500), reads(500, 9500)), (9, 18))
-        self.assertEqual((lookups(56500, 59500), reads(56500, 59500)), (3, 6))
         # in a stall: every 100 ms; driver_state still twice a second (the stall's reads are the 2 Hz ones)
         self.assertEqual((lookups(10500, 12500), reads(10500, 12500)), (2 + 9, 4))
         self.assertEqual((lookups(20500, 23999), reads(20500, 23999)), (3 + 9 + 9 + 5, 7))
@@ -1259,11 +1261,11 @@ class Storage(unittest.TestCase):
         # head: spurious timeouts, DSACKs received, undone losses (present on the car's 3.0.35)
         link = next(r for r in rows if r.startswith("link "))
         self.assertIn(" stall=3/20900/16000 ", link)
-        # the 2 Hz power-save map: samples at 1 / samples / 0->1 edges (the held stall, the long silence) /
+        # the power-save map: samples at 1 / samples / 0->1 edges (the held stall, the long silence) /
         # samples with a wl12xx interrupt since the one before / samples with the host's map set
         ones, n, edges, fresh, host = map(int, re.search(r" ps2=(\d+)/(\d+)/(\d+)/(\d+)/(\d+) ", link).groups())
         self.assertEqual(edges, 2, link)
-        self.assertTrue(110 <= n <= 124 and 40 <= ones <= 48 and n - 6 <= fresh + 4 <= n and 36 <= host <= 42, link)
+        self.assertTrue(72 <= n <= 92 and 25 <= ones <= 43 and n - 6 <= fresh + 4 <= n and 24 <= host <= 38, link)
         # the chip's statistics per minute: 3 exchange expiries (in the held stall), the FCS errors of every fresh
         # read summed, the driver's retries; rd=<fw-statistics reads>/<the longest, ms>
         wlfw = next(r for r in rows if r.startswith("wlfw "))
@@ -1283,6 +1285,30 @@ class Storage(unittest.TestCase):
         # once a session the connection's TCP options on the active resources row
         self.assertRegex(next(r for r in rows if r.startswith("resources transport=wireless sample=active")),
                          r" tcpopt=\S+$")
+
+    def test_an_early_stall_keeps_its_gate_samples(self):
+        """With the diagnostic driver every stall row ends with the coexistence gate's 2 Hz samples from 1 s before
+        the stall to its end (fwread.c). The ring holds 64 samples, about 32 s, and the rows are written at the
+        minute's end: a stall in the minute's first half found its samples gone (gate=-). The samples are kept
+        with the stall when it ends. storage_fixture.c FIXTURE_NL80211 answers every gate read (word clear)."""
+        node = bytearray(132)
+        node[0:4] = b"WTR2"
+        node[12:16] = (0x103).to_bytes(4, "little")  # the pinned stock image cached: the reads are allowed
+        (self.root / "debug/ieee80211/phy0/wl12xx").mkdir(parents=True)
+        (self.root / "debug/ieee80211/phy0/wl12xx/txdiag_v2").write_bytes(node)
+        (self.root / "sys/phy0").mkdir(parents=True)
+        (self.root / "sys/phy0/index").write_text("0\n")
+        marks, who, rows = self.tcp_stall_session("disconnected", {
+            "FIXTURE_NL80211": "1", "WAA_IEEE80211_SYS": str(self.root / "sys"), "WAA_RADIO_PICK": "/nonexistent"})
+        self.assertTrue(any(r.startswith("fwgate n=") for r in rows), rows)
+        stalls = [r for r in rows if r.startswith("stall ")]
+        self.assertEqual(len(stalls), 3, rows)
+        gates = [r.rsplit(" gate=", 1)[1] for r in stalls]
+        # held 10.2-12.0 s and lost 20.4-23.5 s: more than 32 s before the minute's rows; the capped one 40-56 s
+        held, lost, capped = gates
+        self.assertTrue(4 <= len(held) <= 6 and set(held) == {"0"}, stalls[0])
+        self.assertTrue(7 <= len(lost) <= 10 and set(lost) == {"0"}, stalls[1])
+        self.assertTrue(30 <= len(capped) <= 33 and set(capped) == {"0"}, stalls[2])
 
     def test_chip_statistics_missing(self):
         """A driver without fw-statistics: n/a, the stall rows as before."""
@@ -1365,7 +1391,7 @@ class Storage(unittest.TestCase):
         "first": 3, "asc": 11, "state": 15, "file": 5, "transport": 8, "sample": 6, "load": 6, "kib": 7,
         "hz": 4, "playing": 1, "key": 1, "context": 151, "advert": 5, "path": 5, "session": 8,
         "stream_selftest": 64, "stream_selftest_result": 4, "gen": 5, "sess": 8, "switch_why": 12,
-        "own_sched": 15, "own_aff": 10, "boot": 36, "n": 1, "u2": 2, "u7": 7, "l10": 10,
+        "own_sched": 15, "own_aff": 10, "boot": 36, "n": 1, "u1": 1, "u2": 2, "u3": 3, "u4": 4, "u7": 7, "u8": 8, "l10": 10,
         "own_fail": 9, "strike_boot": 5, "xml_why": 15, "strike_why": 23, "commit": 4,
         "guidance": 4,  # stream_setup: a codec number 0..999 or none (stream.c setup_line)
         "cov": 4,  # stream_setup: ok or lost
@@ -1426,6 +1452,9 @@ class Storage(unittest.TestCase):
         # the playout cushion (stream-cush, stream_stop cu=): levels and times L10, counts U7 (aacfix.c publish_locked)
         "max": "l10", "min": "l10", "drop": "u7", "rep": "u7", "sil": "u7", "sil_ms": "l10", "pre": "l10", "fb": "u7",
         # lvl (the FIFO's level at the first hand-off) and stream_stop's pre: clamped by stream.c itself to 2 and 7 digits
+        # the link-adaptive mode on stream-cush, clamped by stream.c: mode 1 digit, entries 3, WIDE seconds 8, drops 4,
+        # the mean delay 4 (ms)
+        "mode": "u1", "wide": "u3", "wide_s": "u8", "sdrop": "u4", "kdrop": "u4", "dly": "u4",
         "lvl": "u2", "ag": "u7", "zr": "u7", "cu": ("l10", "l10", "u7", "u7", "u7", "l10", "u7", "u7", "u2"),
     }
     TAILS = {  # the optional %s fields at a row's end: their longest text
@@ -1632,8 +1661,7 @@ class Storage(unittest.TestCase):
         widest["txq"] = 12 + len(
             f"txq min=5 n={'9' * 10} res_ms={'9' * 10}/{'9' * 10} old_ms={'9' * 10} st=" +
             ",".join(f"{i}:{'9' * 8}" for i in range(10)) + f" ps=ffffffff/{'9' * 10}/{'9' * 10}") + 1
-        widest["radio_pick"] = 12 + len("radio_pick driver=existing reason=retired-two-unconfirmed out=- "
-                                        "retired=two-unconfirmed") + 1
+        widest["radio_pick"] = 12 + 159 + len(" retired=two-unconfirmed fwid=01234567/89abcdef") + 1
         print("row maxima (bytes on flash):", dict(sorted(widest.items())), file=sys.stderr)
         for kind, n in widest.items():
             self.assertLessEqual(n, 383, f"{kind} can reach {n} bytes")

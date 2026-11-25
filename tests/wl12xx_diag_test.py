@@ -143,6 +143,7 @@ def tx_run(e, ours):
         elif n == '__gnu_mcount_nc':
             reg(UC_ARM_REG_SP, rd(UC_ARM_REG_SP) + 4)
         elif n == 'simple_read_from_buffer':
+            calls.append(n)
             a, c, o, b = (rd(x) for x in (UC_ARM_REG_R0, UC_ARM_REG_R1, UC_ARM_REG_R2, UC_ARM_REG_R3))
             size = get(u, rd(UC_ARM_REG_SP))
             assert size == 132 and c >= size and get(u, o) == 0
@@ -205,9 +206,13 @@ def tx_run(e, ours):
         return call(LOC['reader'], FIL, USER, size, POS)
     out['short'] = read(131) == 0xffffffa6
     ok_read[0] = False
+    calls.clear()
     out['fault'] = read() == 0xfffffff2
+    out['fault_calls'] = calls.copy()
+    calls.clear()
     ok_read[0] = True
     out['once'] = read() == 132 and read() == 0
+    out['read_calls'] = calls.copy()
     words = struct.unpack('<33I', u.mem_read(USER, 132))
     out['words'] = words
     put(u, POS, 0)
@@ -232,6 +237,10 @@ copy_obs, r = tx_run(C, True)
 check('TX path: the same stock private data, skbs, calls and bus traffic (264-byte read, 4-byte ACK), wrapped',
       stock_obs == copy_obs)
 check('node: read-only file registered with our reader and the stock open; stock init still succeeds', r['ops'] and r['register'])
+check('node: copy to userspace runs outside the mutex, with a second lock only after success',
+      r['fault_calls'] == ['mutex_lock', 'mutex_unlock', 'simple_read_from_buffer']
+      and r['read_calls'] == ['mutex_lock', 'mutex_unlock', 'simple_read_from_buffer', 'mutex_lock', 'mutex_unlock'],
+      (r['fault_calls'], r['read_calls']))
 w = r['words']
 check('node: short buffer -EMSGSIZE, fault -EFAULT (interval kept), one record per open', r['short'] and r['fault'] and r['once'])
 check('node: header: magic, power-save bitmap, now, features (no witness without a cached image), serial, its time',
@@ -261,11 +270,21 @@ def go(u, start, end):
     assert u.reg_read(UC_ARM_REG_PC) == end, hex(u.reg_read(UC_ARM_REG_PC))
 
 
-def field(u, sel, stop):
+def field(u, sel, stop, routes=()):
     for k, v in ((UC_ARM_REG_SP, 0x98000), (UC_ARM_REG_R5, 0x80000), (UC_ARM_REG_R8, sel), (UC_ARM_REG_R6, 0x90000)):
         u.reg_write(k, v)
     u.mem_write(0x90000, b'\xa5' * 576)
-    go(u, 0x1bc0c, stop)
+    if routes:
+        def route(u, pc, size, _):
+            if pc in routes:
+                u.emu_stop()
+        h = u.hook_add(UC_HOOK_CODE, route)
+        try:
+            u.emu_start(0x1bc0c, stop, count=10000)
+        finally:
+            u.hook_del(h)
+    else:
+        go(u, 0x1bc0c, stop)
     return tuple(u.reg_read(x) for x in (UC_ARM_REG_R0, UC_ARM_REG_R1, UC_ARM_REG_R2, UC_ARM_REG_R3))
 
 
@@ -273,6 +292,16 @@ su, se = field_machine(S)
 cu, ce = field_machine(C)
 INTERROGATE, SEND = 0x91a0, 0x7830
 check('fields: an ordinary ACX id (7) reaches the stock interrogate exactly as stock', field(su, 7, INTERROGATE) == field(cu, 7, INTERROGATE))
+def routed_to(u, selector, target):
+    registers = field(u, selector, 0x1bc20, (INTERROGATE, SEND))
+    return u.reg_read(UC_ARM_REG_PC) == target, registers
+
+
+for lo, hi in ((0x48, 0xef), (0xf9, 0xff)):
+    check(f'fields: ordinary ACX ids {lo:#04x}..{hi:#04x} follow stock',
+          all((copy := routed_to(cu, sel, INTERROGATE))[0] and copy == routed_to(su, sel, INTERROGATE)
+              for sel in range(lo, hi + 1)))
+
 FIELDS = [0x2000991c, 0x80305560, 0x200079a0, 0x20009d14, 0x20007f4c, 0x20007980, 0x20009904]
 good = True
 for i, addr in enumerate(FIELDS):
@@ -285,7 +314,11 @@ for i, addr in enumerate(FIELDS):
     go(cu, cu.reg_read(UC_ARM_REG_LR), 0x1bc20)
     good &= cu.reg_read(UC_ARM_REG_R0) == 0 and bytes(cu.mem_read(0x9000c, 564)) == b'*' + bytes(563)
 check('fields: 0xf0-0xf6 send CMD_READ_MEMORY (10, 12 bytes) for the seven pinned addresses/widths; the value comes back', good)
-check('fields: an unknown selector (0xf7) -EOPNOTSUPP', field(cu, 0xf7, 0x1bc20)[0] == 0xffffffa1)
+for sel, addr in ((0xf7, 0xde5c), (0xf8, 0x19318)):
+    reached, args = routed_to(cu, sel, SEND)
+    check(f'fields: selector {sel:#04x} reads the first code word at {addr:#06x}',
+          reached and args == (0x80000, 10, 0x90000, 12)
+          and bytes(cu.mem_read(0x90004, 8)) == struct.pack('<II', addr, 4))
 
 
 def refused_before_bus():
@@ -300,12 +333,16 @@ def refused_before_bus():
 
 
 cu.mem_write(0x80030, struct.pack('<I', 2))
-role = refused_before_bus()
-cu.mem_write(0x80030, struct.pack('<I', 1)); cu.mem_write(0xb0000 + 0x19324, b'x' * 8)
+check('fields: pinned image can be read with two started interfaces',
+      routed_to(cu, 0xf0, SEND)[0])
+put(cu, 0x80030, 1)
+cu.mem_write(0xb0000 + 0x19324, b'x' * 8)
 image = refused_before_bus()
 cu.mem_write(0xb0000 + 0x19324, COMPARATOR)
-check('fields: another role or an unknown image refused before any bus access; the comparator image admitted',
-      role and image and field(cu, 0xf0, SEND)[1] == 10)
+check('fields: unknown content refused before any bus access; the comparator image admitted',
+      image and field(cu, 0xf0, SEND)[1] == 10)
+put(cu, 0x800b8, os.path.getsize(FW) - 4)
+check('fields: wrong firmware length refused before any bus access', refused_before_bus())
 
 # ---- add-peer
 same = reported = True

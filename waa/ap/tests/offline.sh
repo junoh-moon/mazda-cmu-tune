@@ -18,10 +18,11 @@ done
     has_line 'start 127.0.0.100' "$s/dhcp.conf" && has_line 'end 127.0.0.105' "$s/dhcp.conf")
 if (write_configs); then exit 1; fi
 if (write_configs other); then exit 1; fi
-# "plain" is the configuration every car session so far ran (c69c81f, the
-# owner's upload of 2026-11-22), byte for byte; "tuned" is it plus four lines.
+# "plain" is the car configuration (c69c81f) with the three stock hostapd
+# liveness defaults spelled out. "tuned" is it plus four lines.
 printf '%s\n' interface=wlan0 driver=nl80211 "ctrl_interface=$s/control" "ssid=$ssid" hw_mode=g channel=6 \
-    auth_algs=1 ignore_broadcast_ssid=0 ieee80211n=1 wmm_enabled=1 'ht_capab=[SHORT-GI-20]' wpa=2 \
+    auth_algs=1 ignore_broadcast_ssid=0 ieee80211n=1 wmm_enabled=1 disassoc_low_ack=0 ap_max_inactivity=300 \
+    skip_inactivity_poll=0 'ht_capab=[SHORT-GI-20]' wpa=2 \
     wpa_key_mgmt=WPA-PSK rsn_pairwise=CCMP wpa_pairwise=CCMP "wpa_passphrase=$key" > "$s/plain.expected"
 { cat "$s/plain.expected"
   printf '%s\n' dtim_period=1 'supported_rates=60 90 120 180 240 360 480 540' 'basic_rates=60 120 240' \

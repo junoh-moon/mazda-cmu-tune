@@ -26,7 +26,7 @@ status() {
     echo "cpidle    : $(item_state cpidle)"
     echo "logquiet  : $(item_state logquiet)"
     echo "usbquiet  : $(item_state usbquiet)"
-    echo "radio     : $(item_state radio)"
+    echo "radio     : $(opt_state radio)"
     p=confirmed; [ -f "$BASE/probation" ] && p="pending ($(cat "$BASE/probation") boots)"
     [ "$st_p1" = on ] || p=-
     echo "label     : $(cat "$BASE/state" 2>/dev/null || echo none)  ui: $p"
@@ -124,7 +124,7 @@ optional_on() {
 optional_off() {
     oo_rc=0
     for it in $OPTIONAL; do
-        case "$(item_state "$it")" in   # off too: clears records an interrupted run left
+        case "$(opt_state "$it")" in   # off too: clears records an interrupted run left
             on|mixed|off) item_off "$it" >/dev/null || { echo "WARN: $it not all original ($(item_state "$it"))"; oo_rc=1; };;
         esac
     done
@@ -134,7 +134,7 @@ optional_off() {
 # CMU-owned optional files not yet original (a file another tool changed is not ours)
 optional_left() {
     for it in $OPTIONAL; do
-        case "$(item_state "$it")" in on|mixed) printf '%s ' "$it";; esac
+        case "$(opt_state "$it")" in on|mixed) printf '%s ' "$it";; esac
     done
 }
 
@@ -352,11 +352,34 @@ export_copy() {
     return 0
 }
 
+# A foreign radio script stays on the car. Archive any matching backup and ownership
+# record before deleting the installer state.
+archive_radio_backups() {
+    ar_dest=
+    for ar_path in $(manifest_lines radio | awk '{print $2}'); do
+        file_state_set "$ar_path"
+        [ "$fs" = foreign ] || continue
+        for ar_src in "$(backup_name "$ar_path")" "$(rec_name "$ar_path")"; do
+            [ -f "$ar_src" ] || continue
+            if [ -z "$ar_dest" ]; then
+                ar_top=$(dirname "$HERE"); ar_n=1
+                while [ -e "$ar_top/radio-backup-$ar_n" ] || [ -L "$ar_top/radio-backup-$ar_n" ]; do ar_n=$((ar_n + 1)); done
+                ar_dest=$ar_top/radio-backup-$ar_n
+                mkdir "$ar_dest" || return 1
+            fi
+            ar_file=$ar_dest/${ar_src##*/}
+            cp -p "$ar_src" "$ar_file" && sync && cmp -s "$ar_src" "$ar_file" || return 1
+        done
+    done
+    [ -z "$ar_dest" ] || echo "Radio backups copied to USB: ${ar_dest##*/}"
+}
+
 # 8 (REMOVE on the touch screen, after its restart): delete everything CMU TUNE keeps on the CMU,
 # the whole $BASE (logs, settings and learned values, the Meters copy, the runtime scripts), so
 # the car is as if CMU TUNE had never been installed. Only when nothing can need the folder:
 #   - the profiler, phase 1, every optional item and the console line are original. A file
-#     another tool changed keeps its backup and record there, so "foreign" refuses too.
+#     another tool changed keeps its backup and record there. An inactive radio item
+#     can archive those records to the USB before purge.
 #   - no rollback is pending, and nothing of the folder runs (ours_running, lib.sh): boot.sh, the
 #     profiler and the Meters daemon of the boot that turned them off would write it again (a
 #     restart ends them).
@@ -364,14 +387,24 @@ export_copy() {
 purge_all() {
     if [ ! -e "$BASE" ] && [ ! -L "$BASE" ]; then echo 'Nothing to delete.'; return 0; fi
     [ -d "$BASE" ] && [ ! -L "$BASE" ] || fail 'the CMU TUNE folder is not a folder; nothing deleted'
+    lock_mounts
+    purge_radio_foreign=no
     for it in profiler phase1 $OPTIONAL; do
         ps=$(item_state "$it")
-        [ "$ps" = off ] || fail "$it is $ps; nothing deleted"
+        case "$it:$ps" in
+            *:off) ;;
+            radio:foreign) ! radio_left || fail 'radio still has CMU TUNE files; use 4 first'; purge_radio_foreign=yes;;
+            *) fail "$it is $ps; nothing deleted";;
+        esac
     done
     [ "$(console_state)" = off ] || fail "console line is $(console_state); nothing deleted"
     [ ! -f "$BASE/probation" ] || fail 'a rollback is pending; nothing deleted'
     ! ours_running || fail 'CMU TUNE still runs in this boot: restart first; nothing deleted'
-    lock_mounts
+    if [ "$purge_radio_foreign" = yes ]; then
+        archive_radio_backups || fail 'cannot copy the radio backups to the USB; nothing deleted'
+    elif [ -d "$RADIO" ]; then
+        radio_clean || fail 'cannot clean up the radio payload; nothing deleted'
+    fi
     if [ -d "$BASE/aatouch-backup" ]; then
         top=$(dirname "$HERE"); n=1
         while [ -e "$top/aatouch-backup-$n" ]; do n=$((n + 1)); done

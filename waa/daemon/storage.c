@@ -255,10 +255,12 @@ int log_key_row(const char *message)
     return strstr(kind, "fail") || strstr(kind, "timeout") || strstr(kind, "unknown") ||
            strstr(kind, "unavailable") || strstr(kind, "invalid") || strstr(kind, "incident");
 }
+static int64_t row_at; /* note_at: the row's own time instead of now (0 none) */
 static int vnote(int kind, const char *fmt, va_list ap)
 {
     char line[384];
-    int n = snprintf(line, sizeof line, "%lld ", (long long)wpp_now_ms());
+    int n = snprintf(line, sizeof line, "%lld ", (long long)(row_at ? row_at : wpp_now_ms()));
+    row_at = 0;
     vsnprintf(line + n, sizeof line - (size_t)n - 1, fmt, ap);
     strcat(line, "\n");
     remember_decision(line, line + n);
@@ -292,6 +294,19 @@ static int vnote(int kind, const char *fmt, va_list ap)
 }
 
 /* 1 when the row was written (admitted), 0 when the budget refused it */
+/* A row stamped with the time of the act it reports, taken just before the act (credentials written,
+   activation sent): another process that reacts to the act stamps its reaction later than that, never earlier
+   (joined.py shim_evidence orders the two logs by these times). */
+int note_at(int64_t at, const char *fmt, ...)
+{
+    va_list ap;
+    va_start(ap, fmt);
+    row_at = at;
+    int written = vnote(ROW_EVENT, fmt, ap);
+    va_end(ap);
+    return written;
+}
+
 int note(const char *fmt, ...)
 {
     va_list ap;
@@ -463,14 +478,14 @@ int mode_write_boot(const char *path, const char *mode, unsigned misses, const c
     return 0;
 }
 
-int atomic_file(const char *name, const char *data)
+int atomic_file_staged(const char *stage, const char *name, const char *data)
 {
-    int fd = open(".new", O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, 0600);
+    int fd = open(stage, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, 0600);
     if (fd < 0)
         return -1;
     size_t len = strlen(data);
     int bad = write(fd, data, len) != (ssize_t)len || fsync(fd);
-    if (close(fd) || bad || rename(".new", name))
+    if (close(fd) || bad || rename(stage, name))
         return -1;
     fd = open(".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (fd < 0)
@@ -478,6 +493,11 @@ int atomic_file(const char *name, const char *data)
     bad = fsync(fd);
     close(fd);
     return bad;
+}
+
+int atomic_file(const char *name, const char *data)
+{
+    return atomic_file_staged(".new", name, data);
 }
 
 int save_record(const struct record *r)

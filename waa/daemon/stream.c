@@ -79,7 +79,7 @@ static const char *const keys[] = {"pid", "starts", "wrapped", "errors", "push_f
 enum { NKEYS = sizeof keys / sizeof *keys, K_OWN_FIRST = 26, K_VERDICT_MS = 29, K_OLD = 31,
        K_GEN = 31, K_SESS, K_RESC_OK, K_RESC_WAIT, K_OWN_DROP, K_OWN_CPU, K_FIRST_WRITE, K_WIN_UNITS, K_WIN_OUT,
        K_XRUN, K_OWN_Q_MAX, K_OWN_REBUILD, K_STOP_MS_MAX, K_DEV_NZ, K_OWN_NZ, K_OWN_SKIP, K_OWN_NZ0 };
-static char g_state_line[2048]; /* H2/H3: this session's state line, for the additive preload keys */
+static char g_state_line[4096]; /* H2/H3: this session's state line, for the additive preload keys */
 static long long g_last_ls_n;      /* H4: the last finished-Start count published by the poll ... */
 static char g_ls_key[40];          /* ... of this preload session (gen/sess): a new one counts from nothing */
 static unsigned g_stop_rows;       /* H4: at most six stop rows a minute (reset by the minute sample) */
@@ -282,7 +282,7 @@ static int mode_aac(void)
 static void counters(long long v[NKEYS], long long *start_ms, long long *playing_ms, long long *gap_max,
                      long long *gap_at, long long *unit_ms, long long *wait_run)
 {
-    char buf[2048], path[256]; /* SPEC3: a full state line is up to 2040 bytes; read_text rejects a short read whole */
+    char buf[4096], path[256]; /* SPEC3: a full state line is up to 4088 bytes; read_text rejects a short read whole */
     static const char *const words[15] = {"armed", "offer", "first", "asc", "advert", "path", "verdict", "offer_why",
                                           "gen", "sess", "switch_why", "verdict_why", "own_sched", "own_aff", "own_fail"};
     for (unsigned i = 0; i < 15; i++) strcpy(g_words[i], "-");
@@ -899,7 +899,7 @@ static void stream_stop_rows(const char *buf, const char *session)
     for (unsigned i = 0; i < 21; i++)
         if (field(buf, ck[i], &cu[i])) cu[i] = -1;
     /* the row's 383 bytes: the activation to the first hand-off at most 7 digits, the FIFO's level at it 2 (the FIFO
-     * holds 96 units) */
+     * holds at most 47 units in this preload) */
     cu[6] = cu[6] > 9999999 ? 9999999 : cu[6] < -1 ? -1 : cu[6];
     cu[20] = cu[20] > 99 ? 99 : cu[20] < -1 ? -1 : cu[20];
     if (!note("stream_stop gen=%s sess=%lld n=%lld dur=%lld act_ms=%lld stop_ms=%lld units=%lld "
@@ -918,7 +918,7 @@ static void stream_stop_rows(const char *buf, const char *session)
 void stream_verdict_check(const char *session)
 {
     static char stale_key[64]; /* one row per (gen,sess), not one per second */
-    char path[256], buf[2048], why[24] = "-", gen[16] = "-", verdict_why[24] = "-";
+    char path[256], buf[4096], why[24] = "-", gen[16] = "-", verdict_why[24] = "-";
     long long ms = 0, sess = 0, units = 0, out = 0, nz = 0, nz0 = 0, devnz = 0, act = 0;
     follow_tick(); /* G1: the stock log's new lines while the Setups are awaited */
     sync_due_retry(); /* H4: a rename whose directory fsync failed, with the write backoff */
@@ -1052,28 +1052,36 @@ static void stream_aac_rows(const struct stream_in *in, const char *when, const 
 }
 
 /* The preload's playout cushion (waa/aacfix/README.md "Playout cushion") beside the third row, early and at the end: the latest Start's FIFO levels, units dropped at the cap and repeated, silences that ended with sound
- * (count, ms), the activation to the first hand-off (ms), the fallback (0 none, 1 no device clock, 2 no feeder), the
- * FIFO's level at the first hand-off (lvl: 24 or more the count began the feeding, fewer the 300 ms; -1 not fed), and the
+ * (count, ms), the activation to the first hand-off (ms), the fallback (0 none, 1 no device clock, 2 no feeder, 3 the
+ * clock lost in mid-Start), the
+ * FIFO's level at the first hand-off (lvl: 8 or more the count began the feeding, fewer the 150 ms; -1 not fed), the
+ * link-adaptive mode (mode 0 TIGHT, 1 WIDE, 2 shrinking; wide: entries into WIDE, wide_s: seconds in it; sdrop: units
+ * dropped at the Start, kdrop: by shrinking; dly: the mean delay of the FIFO and the stock chain while fed, ms), and the
  * session's media arrival gaps and the media device's zero runs in the classes 200/300/500/700/1000/2000+ ms. Only for
  * a state with the cushion's keys and a media path. */
 static void stream_cush_row(const struct stream_in *in, const char *when, const char *session)
 {
     static const char *const k[] = {"cu_max", "cu_min", "cu_drop", "cu_rep", "cu_sil", "cu_sil_ms", "cu_pre", "cu_fb",
                                     "ag200", "ag300", "ag500", "ag700", "ag1000", "ag2000",
-                                    "zr200", "zr300", "zr500", "zr700", "zr1000", "zr2000", "cu_lvl"};
+                                    "zr200", "zr300", "zr500", "zr700", "zr1000", "zr2000", "cu_lvl", "cu_mode",
+                                    "cu_wide", "cu_wide_ms", "cu_sdrop", "cu_kdrop", "cu_dly"};
     long long v[sizeof k / sizeof *k];
     for (unsigned i = 0; i < sizeof k / sizeof *k; i++)
         if (field(g_state_line, k[i], &v[i])) v[i] = -1;
     if (v[0] == -1 || (strcmp(in->path, "own") && strcmp(in->path, "pcm")))
         return;
-    v[20] = v[20] > 99 ? 99 : v[20] < -1 ? -1 : v[20]; /* the FIFO holds 96 units */
-    if (!strcmp(when, "minute")) /* the writer's budget (storage.c BYTES_PER_SEC) keeps its room for the minute's agap
-                                  * row (test_car_session_fits_the_writer_budget): the finished Starts' stream_stop rows
-                                  * carry the histograms between the early and the end row */
+    /* The row's 383 bytes bound the width of each new field. */
+    static const long long top[] = {99, 9, 999, 99999999, 9999, 9999, 9999};
+    v[23] /= v[23] > 0 ? 1000 : 1; /* WIDE in seconds */
+    for (unsigned i = 20; i < 27; i++)
+        v[i] = v[i] > top[i - 20] ? top[i - 20] : v[i] < -1 ? -1 : v[i];
+    if (!strcmp(when, "minute")) /* Leave room for agap. Finished Starts carry the histograms in stream_stop. */
         return;
     note("stream-cush gen=%s sess=%lld max=%lld min=%lld drop=%lld rep=%lld sil=%lld sil_ms=%lld pre=%lld fb=%lld "
-         "lvl=%lld ag=%lld/%lld/%lld/%lld/%lld/%lld zr=%lld/%lld/%lld/%lld/%lld/%lld sample=%s session=%s",
-         in->gen, in->sess, v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[20], v[8], v[9], v[10], v[11], v[12], v[13],
+         "lvl=%lld mode=%lld wide=%lld wide_s=%lld sdrop=%lld kdrop=%lld dly=%lld "
+         "ag=%lld/%lld/%lld/%lld/%lld/%lld zr=%lld/%lld/%lld/%lld/%lld/%lld sample=%s session=%s",
+         in->gen, in->sess, v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[20], v[21], v[22], v[23], v[24], v[25],
+         v[26], v[8], v[9], v[10], v[11], v[12], v[13],
          v[14], v[15], v[16], v[17], v[18], v[19], when, session);
 }
 
@@ -1546,6 +1554,12 @@ void stream_session_check(const char *session)
     note("stream_lowered why=%s session=%s", bad, session);
 }
 
+static int end_requested_playback;
+int stream_end_requested_playback(void)
+{
+    return end_requested_playback;
+}
+
 void stream_session_end(int accepted, int connected, const char *session)
 {
     struct stream_in in;
@@ -1553,6 +1567,8 @@ void stream_session_end(int accepted, int connected, const char *session)
     long long v[NKEYS];
     stream_gap_rows();
     int have = gather(&in, v, accepted, connected, session);
+    end_requested_playback = in.wireless && connected && !in.audio_ms &&
+                             (in.starts || in.pcm_starts || in.rx || in.own_units || in.pcm_media_pushes);
     /* the end path uses exactly the poll's freshness rule: an old verdict cannot undo a fresh INSTALL */
     if (strcmp(in.verdict, "-") && in.verdict_fresh) {
         in.strike_n = record_in(&in, session);

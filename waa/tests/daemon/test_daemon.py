@@ -262,7 +262,11 @@ class Trial(unittest.TestCase):
             WAA_AP_RUN=str(self.ap),
             # Never the host's debugfs: a session mounts one here if none is listed.
             WAA_DEBUGFS=str(self.root / "no-debugfs"),
+            # Never the host's CMU TUNE radio files: the selector's result and the radio directory (want) are here
+            WAA_RADIO_PICK=str(self.root / "cmutune-radio"),
+            WAA_RADIO_DIR=str(self.root / "radio"),
         )
+        (self.root / "radio").mkdir(mode=0o700)
         self.env.update(WAA_VAR_RUN=str(self.ap), WAA_BLM_BOOT=str(self.ap / "blm"))
         (self.ap / "blm").touch()  # the car keeps only the BLM's boot file (radio_fixture.py)
         self.hmi_options = []
@@ -347,19 +351,24 @@ class Trial(unittest.TestCase):
         self.assertTrue(select.select([self.bca.stdout], [], [], 6)[0])
         self.assertEqual(self.bca.stdout.readline().strip(), "barrier")
 
-    def start(self, bus=True, ready=True, trace=None):
-        if ready:
-            (self.ap / "ready-on-up").touch()
-        if bus:
-            self.bus()
+    def launch_daemon(self, trace=None):
         fixture = str(Path(DAEMON[-1]).with_name("radio-fixture.so"))
-        self.env["WAA_FIXTURE_ADDR"] = str(self.root / "address" if "FIXTURE" in self.env else self.ap / "address")
+        address = self.root / "address" if "FIXTURE" in self.env else self.ap / "address"
+        self.env["WAA_FIXTURE_ADDR"] = str(address)
+        self.env["WAA_TEST_ROUTE_ADDR"] = str(address.resolve())
         preload = "LD_PRELOAD=" + fixture
         cmd = [*DAEMON[:-1], "-E", preload] if len(DAEMON) > 1 else ["env", preload]
         if trace is not None:  # syscalls of this daemon, to measure the 1 s aac poll's file reads
             cmd = ["strace", "-f", "-e", "trace=openat", "-o", str(trace), *cmd]
         self.daemon = subprocess.Popen([*cmd, DAEMON[-1]], env=self.env)
         self.addCleanup(self.stop_daemon)
+
+    def start(self, bus=True, ready=True, trace=None):
+        if ready:
+            (self.ap / "ready-on-up").touch()
+        if bus:
+            self.bus()
+        self.launch_daemon(trace)
         if bus:
             self.logged("bca_ready")
             if ready:
@@ -453,17 +462,23 @@ class Trial(unittest.TestCase):
         not the daemon working)."""
         def count():
             status = Path(f"/proc/{self.daemon.pid}/status").read_text()
+            switches = dict(re.findall(r"^((?:non)?voluntary)_ctxt_switches:[ \t]+(\d+)$", status, re.M))
             try:
                 ran = int(Path(f"/proc/{self.daemon.pid}/schedstat").read_text().split()[0])
             except (OSError, ValueError, IndexError):
                 ran = None
-            return (sum(int(v) for v in re.findall(r"voluntary_ctxt_switches:\s+(\d+)", status)), ran)
+            return int(switches["voluntary"]), int(switches["nonvoluntary"]), ran
         before = count()
+        started = time.monotonic()
         time.sleep(seconds)
         after = count()
-        exact = None not in (before[1], after[1]) and len(DAEMON) == 1
-        self.cpu_ms = (after[1] - before[1]) / 1e6 / seconds if exact else None
-        return (after[0] - before[0]) / seconds
+        elapsed = time.monotonic() - started
+        # Preemption is scheduling pressure on the test process, not a
+        # coordinator wakeup. Keep it visible without charging it to the cap.
+        self.preemptions = (after[1] - before[1]) / elapsed
+        exact = None not in (before[2], after[2]) and len(DAEMON) == 1
+        self.cpu_ms = (after[2] - before[2]) / 1e6 / elapsed if exact else None
+        return (after[0] - before[0]) / elapsed
 
     def assert_cpu(self, cpu_ms, what):
         # Measured on the 4-core server while other jobs ran (two runs): idle
@@ -484,7 +499,7 @@ class Trial(unittest.TestCase):
         self.start()
         time.sleep(1)
         rate = self.wakeups(4)
-        print(f"idle wakeups/s {rate:.1f} cpu_ms/s {self.cpu_ms}", flush=True)
+        print(f"idle wakeups/s {rate:.1f} preemptions/s {self.preemptions:.1f} cpu_ms/s {self.cpu_ms}", flush=True)
         self.assertLessEqual(rate, 3, f"idle daemon woke {rate:.1f} times a second")
         self.assert_cpu(self.cpu_ms, "idle")
 
@@ -498,13 +513,13 @@ class Trial(unittest.TestCase):
         time.sleep(1)
         held = self.wakeups(3)
         held_cpu = self.cpu_ms
-        print(f"held wakeups/s {held:.1f} cpu_ms/s {self.cpu_ms}", flush=True)
+        print(f"held wakeups/s {held:.1f} preemptions/s {self.preemptions:.1f} cpu_ms/s {self.cpu_ms}", flush=True)
         (self.ap / "ready").touch()
         tcp = self.happy(link)
         self.logged("shim=active")
         time.sleep(1)
         active = self.wakeups(3)
-        print(f"active wakeups/s {active:.1f} cpu_ms/s {self.cpu_ms}", flush=True)
+        print(f"active wakeups/s {active:.1f} preemptions/s {self.preemptions:.1f} cpu_ms/s {self.cpu_ms}", flush=True)
         # (a held dial polls at 180 ms for the AP by design: about 5.5 a second)
         self.assertLessEqual(held, 7, f"held dial: {held:.1f} wakeups a second")
         self.assertLessEqual(active, 3, f"active session: {active:.1f} wakeups a second")
@@ -627,7 +642,10 @@ class Trial(unittest.TestCase):
         state.write_text("gen=4242 sess=2 advert=aac path=none own_pcm=0 verdict=aac-dead "
                          "verdict_why=own-noout win_units=235 win_out=0 verdict_ms=4321\n")
         wait_for(lambda: mode.read_text() == "stock\nwhy=aac-dead\n", 3)
-        self.assertRegex(self.log()[mark:], r"stream_verdict why=own-noout first_why=own-noout strike=2 at=4321 session=wireless")
+        # stream.c strike_record writes the mode (finish_lowering) BEFORE its stream_verdict row: the row may come a
+        # moment after the mode is seen (the ARM gate under qemu-user, 133fc11: the log held only strike=1 then)
+        wait_for(lambda: "stream_verdict why=own-noout first_why=own-noout strike=2 at=4321 session=wireless"
+                 in self.log()[mark:], 3)
         print("aac verdict: strike 1 in 2 s keeps aac; strike 2 lowers, session still up", flush=True)
         tcp.close()
 
@@ -672,6 +690,33 @@ class Trial(unittest.TestCase):
                       "verdict_why=- offer_why=- session=wired", self.log())
         print("aac wired: rescued PCM judged as wired, mode stays aac, session=wired row", flush=True)
 
+    def test_early_dial_gets_a_hold_during_slow_radio_boot_writes(self):
+        syncs = self.root / "trial-syncs"
+        self.env["WAA_TEST_ARM_START_DELAY"] = str(syncs)
+        (self.root / "cmutune-radio").write_text("radio_pick driver=diag reason=armed out=1 fw=stock\n")
+        (self.ap / "ready-on-up").touch()
+        self.bus()
+        master, link = self.connect(query=True)
+        self.addCleanup(os.close, master)
+        self.bca_barrier()  # the dial is pending for the first BCA query
+        since = time.monotonic()
+        self.launch_daemon(trace=self.root / "trial-trace")
+        kind, payload = link.recv(7, "first frame")
+        first = time.monotonic() - since
+        if kind == 9:
+            self.assertEqual(payload, b"")
+            link.expect(1, 8)
+        offer = time.monotonic() - since
+        self.logged("ap_start bds=")
+        lines = syncs.read_text().splitlines()
+        print(f"slow radio boot: {lines}; first type={kind} +{first:.3f} s; offer +{offer:.3f} s", flush=True)
+        self.assertEqual([line.rsplit(" ", 1)[0] for line in lines],
+                         ["record begin", "record end", "want begin", "want end"])
+        self.assertLess(first, 2.5, f"first frame waited {first:.3f} s for radio boot writes")
+        self.assertEqual(kind, 9, "a pending boot must hold the early dial")
+        started = int(re.search(r"^(\d+) ap_start ", self.log(), re.M)[1])
+        self.assertLessEqual(int(lines[-1].rsplit(" ", 1)[1]), started)
+
     def test_aac_poll_reads_one_file_a_second_and_only_in_an_aac_session(self):
         """Measured with strace: the poll adds one openat of the adapter's state per second while an aac
         session runs, none while idle and none in a stock start."""
@@ -683,7 +728,10 @@ class Trial(unittest.TestCase):
         idle = count()
         master, link = self.connect()
         self.addCleanup(os.close, master)
-        tcp = self.happy(link)
+        try:
+            tcp = self.happy(link)
+        except phone.Fail as exc:
+            self.fail(f"{exc}\n{self.log()}")
         self.logged("shim=active")
         mark = count()
         time.sleep(3)
@@ -697,7 +745,10 @@ class Trial(unittest.TestCase):
         mode.write_text("stock\nwhy=selftest-error\n")
         m, l = self.connect()
         self.addCleanup(os.close, m)
-        t2 = self.happy(l)
+        try:
+            t2 = self.happy(l)
+        except phone.Fail as exc:
+            self.fail(f"{exc}\n{self.log()}")
         self.logged("shim=active")
         mark = count()
         time.sleep(3)
@@ -1687,6 +1738,36 @@ class Trial(unittest.TestCase):
         self.shim.save()
         self.logged("projection_activated")
         self.assertNotIn("end", self.shim.lines)
+
+    def test_rtnl_held_does_not_block_the_coordinator(self):
+        lock = self.root / "rtnl-held"
+        self.env["WAA_TEST_RTNL_HELD"] = str(lock)
+        self.start()
+        master, link = self.connect()
+        self.addCleanup(os.close, master)
+        tcp = self.happy(link)
+        lock.touch()
+        try:
+            self.shim.save("idle", "session-stopped")
+            self.logged("finish reason=session-stopped", timeout=3)
+        finally:
+            lock.unlink()
+            tcp.close()
+
+    def test_address_snapshot_recovers_a_missed_notification(self):
+        assigned = self.root / "snapshot-address"
+        self.env["WAA_TEST_SNAPSHOT_ADDR"] = str(assigned)
+        assigned.touch()
+        self.start(ready=False)
+        self.logged("reply=listen-ok")
+        # The snapshot's file is outside the simulated route socket's watch.
+        # The only observable event for this deletion is ENOBUFS.
+        assigned.unlink()
+        (self.ap / ".address-loss").touch()
+        self.logged("listen_address present=0", timeout=2)
+        assigned.touch()
+        (self.ap / ".address-loss").unlink()
+        wait_for(lambda: self.log().count("listen_address present=1") == 2, timeout=2)
 
     def test_boot_listen_address_then_ready_and_new_gen(self):
         self.shim.registered = False
@@ -2891,73 +2972,191 @@ class Trial(unittest.TestCase):
         self.assertEqual(self.log().count("rfcomm source=query"), 2)
         self.assertEqual(sum(l.startswith("arm ") for l in self.shim.lines), 2)
 
-    def arm_b_boot(self):
-        """The U-APSD arm (daemon/arm.c): an earlier boot was the passive one and its AP became ready, so this
-        boot is position 1, B."""
+    def challenger(self, name):
+        """The radio challenger (daemon/arm.c) in force at this boot: the drops of the ones before it, the image
+        CMU TUNE's selector loaded at the Wi-Fi start (/tmp/cmutune-radio fw=) and the want that asked for it."""
         self.state.mkdir(mode=0o700, exist_ok=True)
-        hist = ",".join(["0"] * 65)
-        (self.state / "ap-arm").write_text(
-            "v=1 boot=00000000-0000-4000-8000-000000000001 seq=0 arm=a pend=0 ready=1 ub=0 ba=1 bb=0 pa=0 pb=0 "
-            f"ga=0 gb=0 la=0 lb=0 sa=0 sb=0 dec=- gp=0 gr=0 h={hist} end\n")
-        (self.state / "ap-arm").chmod(0o600)
+        before = {"n1": [], "n3": ["n1", "n2"], "n4": ["n1", "n2", "n3"]}[name]
+        if before:
+            (self.state / "radio-arm-retired").write_text("".join(f"gen=3 arm={b} why=lost\n" for b in before))
+            (self.state / "radio-arm-retired").chmod(0o600)
+        fw = {"n1": "psi", "n3": "tim", "n4": "stock"}[name]
+        pos = int(name[1]) - 1
+        (self.root / "radio/want").write_text(f"fw={fw} gen=3 seq={pos}\n")
+        (self.root / "cmutune-radio").write_text(f"radio_pick driver=diag reason=armed out=1 fw={fw}\n")
 
     def arms(self):
         p = self.ap / "arms"
         return p.read_text().split() if p.exists() else []
 
-    def test_radio_arm_passive_boot_is_on_flash_before_the_ap_starts(self):
-        self.start()
-        self.assertEqual(self.arms(), ["a"])
-        boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
-        record = (self.state / "ap-arm").read_text()
-        self.assertTrue(record.startswith(f"v=1 boot={boot} seq=0 arm=a pend=0 "), record)
-        log = self.log()
-        self.assertLess(log.index("radio_arm arm=a seq=0 reason=passive"), log.index("ap_start bds="), log)
-        self.logged("radio_trial arm=a seq=0 boots_a=0 ")
-        wait_for(lambda: " ready=1 " in (self.state / "ap-arm").read_text())
+    def channels(self):
+        p = self.ap / "channels"
+        return p.read_text().split() if p.exists() else []
 
-    def test_radio_arm_b_end_restarts_the_ap_on_a_in_the_same_boot(self):
-        # B runs; a session that ends in a way nobody asked for (the phone's connection goes) retires B for
-        # good and the AP starts again on A at once: the phone's next dial is served by A.
-        self.arm_b_boot()
+    def test_radio_install_seed_through_the_packaged_selector(self):
+        # tools/build_package.py copies car/radio-pick verbatim into the package.
+        # Run the same script with its fixture root and fake hardware only.
+        root = self.root / "selector"
+        repo = HERE.parents[2]
+        packaged = repo / "out/cmutune/radio-pick"
+        selector = packaged if packaged.is_file() else repo / "car/radio-pick"
+        radio = root / "data_persist/cmu-tune/radio"
+        radio.mkdir(parents=True)
+        pick = root / "tmp/cmutune-radio"
+        pick.parent.mkdir()
+        boot = root / "proc/sys/kernel/random/boot_id"
+        first, second = [f"00000000-0000-4000-8000-{n:012d}\n" for n in (1, 2)]
+        self.env.update(WAA_RADIO_DIR=str(radio), WAA_RADIO_PICK=str(pick), WAA_TEST_BOOT_ID=str(boot))
+        image = "fixture image\n"
+        for name, content in {
+            "data_persist/mx5-aa-dr/guard/waa-on": "",
+            "config-mfg/wl1271-nvs.bin": "",
+            str(boot.relative_to(root)): first,
+            "lib/modules/3.0.35/kernel/drivers/net/wireless/wl12xx/wl12xx.ko": "stock\n",
+            "data_persist/cmu-tune/radio/wl12xx-diag.ko": "copy\n",
+            "data_persist/cmu-tune/radio/fw-psi.bin": image,
+            "data_persist/cmu-tune/radio/updates-ours": "",
+        }.items():
+            path = root / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(content)
+        (root / "lib/firmware/updates").mkdir(parents=True)
+        (radio / "fw.pins").write_text(f"psi {hashlib.md5(image.encode()).hexdigest()}\n")
+        (radio / "want").write_text("fw=psi gen=0 seq=0\n")
+        standins = root / "bin"
+        standins.mkdir()
+        for name, body in {
+            "mount": '[ "$#" = 4 ] && [ "$1 $2" = "-o bind" ] && exec cp -R "$3/." "$4/"',
+            "umount": '[ "$#" = 2 ] && [ "$1" = -l ] && exec rm -r "$2/ti-connectivity"',
+            "insmod": '[ "$#" = 1 ] && [ "$1" = "$CMUTUNE_ROOT/data_persist/cmu-tune/radio/wl12xx-diag.ko" ]',
+        }.items():
+            path = standins / name
+            path.write_text("#!/bin/sh\n" + body + "\n")
+            path.chmod(0o700)
+        env = dict(os.environ, CMUTUNE_ROOT=str(root), CMUTUNE_PATH=str(standins))
+        pins = [hashlib.md5(data).hexdigest() for data in (b"stock\n", b"copy\n")]
+        subprocess.run(["sh", str(selector), "install", *pins], env=env, check=True, timeout=10)
+        subprocess.run(["sh", str(selector)], env=env, check=True, timeout=10)
+        self.start()
+        self.logged("radio_arm arm=n1 pos=1 side=chal reason=trial fw=psi ch=1")
+        wait_for(lambda: (radio / "want").read_text() == "fw=stock gen=3 seq=0\n")
+        self.assertEqual((self.arms(), self.channels()), (["c"], ["1"]))
+
+        self.stop_daemon()
+        boot.write_text(second)
+        # A new boot loses the mount. Exercise the selector after the first
+        # session's separate firmware-confirmation contract has succeeded.
+        shutil.rmtree(root / "lib/firmware/updates/ti-connectivity")
+        (radio / "confirm").write_text("boot=" + first)
+        subprocess.run(["sh", str(selector)], env=env, check=True, timeout=10)
+        self.shim.restart("fixture-2")
+        self.start(bus=False)
+        self.logged("radio_arm arm=old pos=1 side=old reason=trial fw=stock ch=6")
+        wait_for(lambda: self.arms() == ["c", "a"] and self.channels() == ["1", "6"])
+
+    def test_radio_unknown_boot_requests_stock_without_scoring(self):
+        self.start()
+        self.assertEqual((self.arms(), self.channels()), (["a"], ["6"]))
+        self.logged("radio_arm arm=none pos=1 side=none reason=trial fw=unknown ch=6 want=stock")
+        record = self.state / "radio-arm"
+        wait_for(lambda: " rd=1 " in record.read_text())
+        self.assertIn(" ready=0 ", record.read_text())
+        self.assertEqual((self.root / "radio/want").read_text(), "fw=stock gen=3 seq=0\n")
+
+    def test_radio_final_gap_is_checkpointed_before_finish(self):
+        self.challenger("n4")
+        _, state = self.aac_state()
+        self.start()
+        master, link = self.connect()
+        self.addCleanup(os.close, master)
+        tcp = self.happy(link)
+        self.addCleanup(tcp.close)
+        self.logged("shim=active")
+        (state.parent / "gaps").write_text("gaps=1 pid=4242 rseq=1\n"
+                                            "1 100 101 1000 0 0 0 100 0 1 0 -\n")
+        # Stock reports the phone's orderly SessionStopped via the receiver state.
+        self.shim.save("idle", "session-stopped")
+        self.logged("finish reason=session-stopped")
+        self.assertIn(",1/1000/", (self.state / "radio-arm").read_text())
+
+    def test_radio_silent_session_does_not_strike_but_unplayed_requests_do(self):
+        self.challenger("n4")
+        _, state = self.aac_state()
+        self.start()
+        for starts in (0, 1, 2):
+            mark = len(self.log())
+            master, link = self.connect()
+            self.addCleanup(os.close, master)
+            tcp = self.happy(link)
+            self.addCleanup(tcp.close)
+            state.write_text(f"pid=4242 gen=4242 sess={starts + 1} advert=aac path=own "
+                             f"starts={starts} start_ms={starts * 1000} verdict=-\n")
+            self.shim.save("idle", "session-stopped")
+            wait_for(lambda: "finish reason=session-stopped" in self.log()[mark:])
+            tcp.close()
+            if starts < 2:
+                self.assertNotIn("why=no-play", self.log())
+        self.logged("radio_arm_retired arm=n4 why=no-play")
+
+    def test_radio_n1_runs_psi_on_channel_1(self):
+        # N1: the selector loaded psi as want asked; the AP starts on channel 1 and the phone's session runs there.
+        self.challenger("n1")
+        self.start()
+        self.assertEqual((self.arms(), self.channels()), (["c"], ["1"]))
+        self.logged("radio_arm arm=n1 pos=1 side=chal reason=trial fw=psi ch=1 want=psi")
+        master, link = self.connect()
+        self.addCleanup(os.close, master)
+        self.happy(link)
+        self.logged("ap_ready ip=192.168.53.1 bssid=02:11:22:33:44:55 frequency=2412 dhcp=up")
+        wait_for(lambda: " ready=1 " in (self.state / "radio-arm").read_text())
+        # after N1's eligible boot it is OLD's turn: want asks for the stock image
+        wait_for(lambda: (self.root / "radio/want").read_text() == "fw=stock gen=3 seq=0\n")
+
+    def test_radio_n3_guard_trip_restarts_the_ap_on_old_in_the_same_boot(self):
+        # N3 (tim + the U-APSD line) runs; a session that ends in a way nobody asked for drops N3 for good: the
+        # AP starts again at once without the line (the image stays loaded: nothing more of the boot counts),
+        # want stops asking for tim; the phone's next dial is served.
+        self.challenger("n3")
         self.start()
         self.assertEqual(self.arms(), ["b"])
-        self.logged("radio_arm arm=b seq=1 reason=sequence")
+        self.logged("radio_arm arm=n3 pos=3 side=chal reason=trial fw=tim ch=6 want=tim")
         master, link = self.connect()
         self.addCleanup(os.close, master)
         tcp = self.happy(link)
         tcp.close()
         self.logged("finish reason=disconnected")
-        self.logged("radio_arm_retired why=end seq=1 end=disconnected")
+        self.logged("radio_arm_retired arm=n3 why=end pos=3 end=disconnected restart=yes want=stock")
         self.logged("ap_restart why=radio-arm")
         wait_for(lambda: self.arms() == ["b", "a"], 20)
-        self.logged("radio_arm arm=a seq=1 reason=retired why=end")
-        self.assertIn("gen=1 why=end seq=1", (self.state / "radio-arm-retired").read_text())
+        self.logged("radio_arm arm=none pos=3 side=none reason=trial fw=tim ch=6 want=stock")
+        self.assertIn("gen=3 arm=n3 why=end\n", (self.state / "radio-arm-retired").read_text())
+        self.assertEqual((self.root / "radio/want").read_text(), "fw=stock gen=3 seq=2\n")
         self.assertNotIn("offers_stopped", self.log())
         self.assertNotIn("ap_retry remaining=0", self.log())  # the retry budget is not spent
-        (self.ap / "ready").touch()  # the A start becomes ready
+        (self.ap / "ready").touch()  # the OLD start becomes ready
         m2, l2 = self.connect()
         self.addCleanup(os.close, m2)
         self.happy(l2)
         # never again in this boot, nor after a relaunch of the daemon
         self.stop_daemon()
         self.start(bus=False)
-        wait_for(lambda: self.arms()[-1:] == ["a"] and len(self.arms()) == 3, 20)
+        wait_for(lambda: len(self.arms()) == 3, 20)
+        self.assertEqual(self.arms()[-1], "a")
 
-    def test_radio_arm_b_start_fallback_retires_without_a_restart(self):
-        # ap.sh's own B fallback already runs A within the start: retired, no second start.
-        self.arm_b_boot()
-        (self.ap / "abandon-b").touch()
+    def test_radio_n4_start_fallback_drops_without_a_restart(self):
+        # ap.sh's own fallback already runs OLD's parts within the start: dropped, no second start.
+        self.challenger("n4")
+        (self.ap / "abandon").touch()
         self.start()
         self.logged("ap radio_arm abandoned=b why=exited")
-        self.logged("radio_arm_retired why=b-exited seq=1")
+        self.logged("radio_arm_retired arm=n4 why=start-exited pos=4 restart=no")
         time.sleep(1.5)
         self.assertEqual(self.arms(), ["b"])
         self.assertNotIn("ap_restart", self.log())
 
-    def test_radio_arm_b_no_media_after_credentials_retires(self):
-        # the phone got the credentials and never connected (TCP deadline): B is retired, the AP restarts on A
-        self.arm_b_boot()
+    def test_radio_n4_no_media_after_credentials_drops(self):
+        # the phone got the credentials and never connected (TCP deadline): N4 dropped, the AP restarts on OLD
+        self.challenger("n4")
         self.use_clock()
         self.start()
         master, link = self.connect()
@@ -2967,13 +3166,13 @@ class Trial(unittest.TestCase):
         link.expect(3, 2)
         self.advance(81)
         self.logged("finish reason=tcp-timeout")
-        self.logged("radio_arm_retired why=no-media seq=1 end=tcp-timeout")
+        self.logged("radio_arm_retired arm=n4 why=no-media pos=4 end=tcp-timeout restart=yes")
         wait_for(lambda: self.arms() == ["b", "a"], 20)
 
-    def test_radio_arm_b_stall_restarts_the_ap_on_a(self):
-        # B runs; the receiver connection goes quiet for 6 s (TCP_INFO's last_data_recv through the preload's
-        # inet_diag, then data again): resources.c's stall of 5 s or more retires B and the AP starts on A.
-        self.arm_b_boot()
+    def test_radio_n4_stall_restarts_the_ap_on_old(self):
+        # N4 runs; the receiver connection goes quiet for 6 s (TCP_INFO's last_data_recv through the preload's
+        # inet_diag, then data again): resources.c's stall of 5 s or more drops N4 and the AP starts on OLD.
+        self.challenger("n4")
         self.radio_session_fixture()
         self.start()
         self.assertEqual(self.arms(), ["b"])
@@ -2989,13 +3188,13 @@ class Trial(unittest.TestCase):
         quiet(6000)
         time.sleep(1.5)
         quiet(0)
-        self.logged("radio_arm_retired why=stall seq=1 ms=", timeout=10)
-        ms = int(re.search(r"radio_arm_retired why=stall seq=1 ms=(\d+)", self.log()).group(1))
+        self.logged("radio_arm_retired arm=n4 why=stall pos=4 ms=", timeout=10)
+        ms = int(re.search(r"radio_arm_retired arm=n4 why=stall pos=4 ms=(\d+)", self.log()).group(1))
         self.assertGreaterEqual(ms, 6000)
         self.logged("ap_restart why=radio-arm")
         self.logged("finish reason=radio-arm")
         wait_for(lambda: self.arms() == ["b", "a"], 20)
-        self.logged("radio_arm arm=a seq=1 reason=retired why=stall")
+        self.logged("radio_arm arm=old pos=4 side=old reason=trial fw=stock ch=6")
 
     def test_active_resets_and_quiet_link_stays_serviced(self):
         self.start()
@@ -3369,10 +3568,11 @@ class Trial(unittest.TestCase):
         for service, status in ((2, 3), (4, 0), (6, 3)):
             self.bca_cmd(f"signal {service} {status} 7 100 -")
         self.logged("bca service=6 status=3")
-        # What the sampler opens: wlan0's rx_bytes each second, driver_state and the interrupt counts at
-        # each 500 ms tick (one a step of this stepped clock; the power-save map at 2 Hz, its freshness
-        # beside it), last_signal every 10 s, nothing else (no
-        # /proc/net/tcp); the session opened /proc/net/tcp once, to find the connection.
+        # What the sampler opens: wlan0's rx_bytes each second, the interrupt counts at each power-save
+        # sample (one a step of this stepped clock; the map and its freshness), last_signal
+        # every 10 s, nothing else (no /proc/net/tcp); the session opened /proc/net/tcp once, to find the
+        # connection. driver_state is not among them: the session's worker reads it (fwread.c: a read the
+        # driver holds under its mutex never stops the loop), its samples are the ps2= below.
         opens = self.root / "opens"
         sources = (str(self.proc.parent), str(self.root / "wlan0"), str(self.root / "debug"))
         sampled = lambda: [p for p in opens.read_text().splitlines() if p.startswith(sources)]
@@ -3391,7 +3591,7 @@ class Trial(unittest.TestCase):
             self.assertNotIn("link kbps=", self.log(), "per-second values written before the minute")
         per_second = sampled()[before:]
         self.assertEqual(sorted(p.rsplit("/", 1)[1] for p in per_second),
-                         ["driver_state"] * 3 + ["interrupts"] * 3 + ["last_signal"] + ["rx_bytes"] * 3 + ["stat"] * 3,
+                         ["interrupts"] * 3 + ["last_signal"] + ["rx_bytes"] * 3 + ["stat"] * 3,
                          per_second)  # H9: one /proc/stat read per active second
         # The receive aggregation agreement can start after the association row
         # (car, 2026-11-23: rxba=0 read 11 s before the first video frame): it is
@@ -3408,7 +3608,7 @@ class Trial(unittest.TestCase):
             "     CPU0 CPU1\n 45: 110 43 GIC 78 wl12xx\n 33: 2400 0 GIC  VPU_CODEC_IRQ\n")
         self.advance(57)
         # cpu_ms: the daemon's own user+system CPU in the minute (getrusage), so its cost is never unseen.
-        # ps2: the 2 Hz map (one sample a step here): 4 of 5 at 1, one 0->1 edge, no interrupt count seen yet
+        # ps2: the map (one sample a step here): 4 of 5 at 1, one 0->1 edge, no interrupt count seen yet
         self.logged("link kbps=3000/2000/1000 rxq=768/384 ps=2/2 txq=3/3 bt=1/2 sig=-83/-61/-40/2 n=4 stall=0/0/0 "
                     "ps2=4/5/1/0/0 ofo=3 dack=60 "
                     "to=0 fr=1 prune=0 "
@@ -3462,6 +3662,31 @@ class Trial(unittest.TestCase):
         # TCP_INFO: the time since the last data is unknown); the end's last 15 s of the per-second ring
         self.assertRegex(self.log(), r"\n\d+ shim_ended reason=disconnected detail=\S+ quiet_ms=-1 tcp=est\n")
         self.assertRegex(self.log(), r"\n\d+ tcp_end why=disconnected at=\d+ secs=\d+ backoff=-+ ")
+
+    def test_a_driver_holding_its_mutex_never_blocks_the_loop(self):
+        # wl12xx's driver_state read (2 Hz) takes the driver's mutex, which a recovery holds for seconds; the loop
+        # must still run its timers and process the session's end. The fixture's driver_state is a FIFO nobody
+        # writes to, opened without O_NONBLOCK (kernel_fixture.c WAA_TEST_BLOCKING): the read waits as long as
+        # the test lets it. Its samples are missing, nothing else is.
+        self.use_clock(stepped=True)
+        self.radio_session_fixture()
+        state = self.root / "debug/ieee80211/phy0/wl12xx/driver_state"
+        state.unlink()
+        os.mkfifo(state, 0o600)
+        self.env["WAA_TEST_BLOCKING"] = str(state)
+        self.start()
+        master, link = self.connect()
+        self.addCleanup(os.close, master)
+        tcp = self.happy(link)
+        self.logged("transport=wireless sample=active")
+        self.advance(60)
+        self.logged("link kbps=")
+        row = next(r for r in self.log().splitlines() if " link kbps=" in r)
+        self.assertNotIn(" ps=", row)   # no driver_state sample arrived
+        self.assertNotIn(" ps2=", row)
+        self.assertIn(" n=", row)       # the per-second samples went on
+        tcp.close()
+        self.logged("finish reason=disconnected")
 
     def test_wireless_debugfs_mounted_for_the_session(self):
         mounts = self.root / "mount-calls"

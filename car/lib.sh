@@ -532,10 +532,12 @@ item_precheck() {
 # selector the edited start_wifi.sh runs (car/radio-pick, as $RADIO/pick), the diagnostic module made
 # on the car and the admission record. item_on and item_off call these, so every caller (menu,
 # rollback in boot.sh) keeps the order: the record goes first (disarmed: every later boot is stock),
-# the folder only once both scripts are original again. The record survives an update (its debts
+# the payload is then removed independently of any foreign script. The record survives an update (its debts
 # and a retirement stay); only REMOVE ends it.
 RADIO=$BASE/radio
 RADIO_STOCK=/lib/modules/3.0.35/kernel/drivers/net/wireless/wl12xx/wl12xx.ko
+RADIO_FW=/lib/firmware/ti-connectivity/wl128x-fw-4-sr.bin
+RADIO_UPDATES=/lib/firmware/updates
 radio_disarm() {
     [ -e "$RADIO/state" ] || [ -L "$RADIO/state" ] || [ -e "$RADIO/state.new" ] || return 0
     rm -f "$RADIO/state" "$RADIO/state.new"; sync
@@ -544,6 +546,7 @@ radio_on() {
     { mkdir -p "$RADIO" && chmod 0700 "$RADIO" && cp "$HERE/radio-pick" "$RADIO/pick.new" &&
       chmod 0755 "$RADIO/pick.new" && mv -f "$RADIO/pick.new" "$RADIO/pick" && sync; } 2>/dev/null ||
         { rm -f "$RADIO/pick.new"; echo 'WARN: radio: selector not installed (every boot stays stock)'; return 0; }
+    "$RADIO/pick" seed || echo 'WARN: radio: first firmware request not saved'
     # the diagnostic module, made here from this car's own stock module; then the admission record
     # (new, or its two pins updated: debts and a retirement stay). Failing: every boot stays stock.
     rm_rec=$HERE/recipes/wl12xx-diag.grow
@@ -558,10 +561,88 @@ radio_on() {
             { rm -f "$RADIO/wl12xx-diag.ko.new"; echo 'WARN: radio: diagnostic module not stored (every boot stays stock)'; return 0; }
     fi
     "$RADIO/pick" install $rm_pins || echo 'WARN: radio: admission record not written (every boot stays stock)'
+    # the Wi-Fi firmware images (patches/wl128x_fw.py), made from this car's own stock image; their pins for the
+    # selector (fw.pins); the folder the stock firmware helper searches first, empty, which the selector binds
+    # an image onto for one boot (the marker first: a folder without it is not ours and never used or removed)
+    rf_pins=
+    for rf_rec in "$HERE"/recipes/fw-*.bin; do   # each image is one recipe of the package (patches/wl128x_fw.py)
+        [ -f "$rf_rec" ] || continue
+        rf_n=${rf_rec##*/fw-}; rf_n=${rf_n%.bin}
+        case "$rf_n" in ''|stock|*[!a-z]*) continue;; esac
+        rf_want=$(awk '$1 == "md5" {print $3}' "$rf_rec")
+        rf_file=$RADIO/fw-$rf_n/${RADIO_FW#/lib/firmware/}
+        if [ "$(md5 "$rf_file")" != "$rf_want" ]; then
+            mkdir -p "${rf_file%/*}" || { echo "WARN: radio: cannot prepare image folder $rf_n"; continue; }
+            rm -f "$rf_file.new"
+            rf_why=$(bin_edit "$rf_rec" "$ROOT$RADIO_FW" "$rf_file.new" 2>&1) ||
+                { rm -f "$rf_file.new"; echo "WARN: radio: firmware image $rf_n not made ($rf_why)"; continue; }
+            { sync && mv -f "$rf_file.new" "$rf_file" && sync; } 2>/dev/null ||
+                { rm -f "$rf_file.new"; echo "WARN: radio: firmware image $rf_n not stored"; continue; }
+        fi
+        rm -f "$RADIO/fw-$rf_n.bin"   # the unused flat copy from an older install
+        rf_pins="$rf_pins$rf_n $rf_want
+"
+    done
+    { printf '%s' "$rf_pins" > "$RADIO/fw.pins.new" && sync && mv -f "$RADIO/fw.pins.new" "$RADIO/fw.pins" && sync; } 2>/dev/null ||
+        { rm -f "$RADIO/fw.pins.new"; echo 'WARN: radio: firmware pins not written (every boot loads the stock image)'; }
+    if [ ! -e "$ROOT$RADIO_UPDATES" ] && [ ! -L "$ROOT$RADIO_UPDATES" ]; then
+        root_rw
+        { : > "$RADIO/updates-ours" && sync && mkdir "$ROOT$RADIO_UPDATES" && sync; } 2>/dev/null ||
+            echo 'WARN: radio: no firmware search folder (every boot loads the stock image)'
+    fi
+}
+# Another tool may change one radio target (check-config.sh) and leave start_wifi.sh ours: the item reads
+# "foreign", but the selector would still be asked at every boot. So for radio, foreign is no reason to leave
+# anything of ours: the record goes (disarmed), then each file still ours is put back on its own; the other
+# tool's file stays as it is. radio_left means a script or the payload is still ours.
+radio_left() {
+    [ ! -e "$RADIO" ] && [ ! -L "$RADIO" ] || return 0
+    manifest_lines radio > "$ROOT/tmp/cmutune.rl.$$"
+    rl=1
+    while read -r _ path kind recipe; do
+        file_state_set "$path"; [ "$fs" != on ] || rl=0
+    done < "$ROOT/tmp/cmutune.rl.$$"
+    rm -f "$ROOT/tmp/cmutune.rl.$$"
+    return $rl
+}
+radio_owned_off() {
+    ro_rc=0
+    manifest_lines radio > "$ROOT/tmp/cmutune.ro.$$"
+    while read -r _ path kind recipe; do
+        file_state_set "$path"; [ "$fs" = on ] || continue
+        b=$(backup_name "$path")
+        [ -f "$b" ] && [ "$(md5 "$b")" = "$r_orig" ] || { err "backup missing or changed: $path"; ro_rc=1; continue; }
+        root_rw
+        if put_file "$path" "$b" "$r_orig" "$r_new"; then rm -f "$(rec_name "$path")" "$b"; say "off: $path"
+        else ro_rc=1; fi
+    done < "$ROOT/tmp/cmutune.ro.$$"
+    rm -f "$ROOT/tmp/cmutune.ro.$$"
+    return $ro_rc
+}
+# The state an item's callers act on (menu optional_off/optional_left, boot.sh rollback): item_state, but radio
+# with something of ours left behind a foreign file reads "mixed" (item_off puts ours back).
+opt_state() {
+    os_s=$(item_state "$1")
+    [ "$1" = radio ] && [ "$os_s" = foreign ] && radio_left && os_s=mixed
+    echo "$os_s"
+}
+radio_updates_mounted() {
+    awk -v d="$ROOT$RADIO_UPDATES" '$2 == d {found=1} END {exit !found}' "$ROOT/proc/mounts" 2>/dev/null
 }
 radio_clean() {
-    [ -d "$RADIO" ] && [ "$(item_state radio)" = off ] || return 0
-    rm -rf "$RADIO"; sync
+    [ -d "$RADIO" ] && [ ! -L "$RADIO" ] || return 0
+    if [ -f "$RADIO/updates-ours" ] && [ -d "$ROOT$RADIO_UPDATES" ] && [ ! -L "$ROOT$RADIO_UPDATES" ]; then
+        if radio_updates_mounted; then
+            rc_pick=$HERE/radio-pick
+            [ -f "$rc_pick" ] || rc_pick=$RADIO/pick
+            sh "$rc_pick" unbind || { err 'radio: could not hide the firmware image'; return 1; }
+        fi
+        if ! radio_updates_mounted; then
+            root_rw
+            rmdir "$ROOT$RADIO_UPDATES" 2>/dev/null || echo 'WARN: radio: the firmware search folder is not empty: kept'
+        fi
+    fi
+    rm -rf "$RADIO" && sync
 }
 
 # All or nothing: after the precheck, every file is backed up (first install) and replaced by the
@@ -651,7 +732,14 @@ item_on() {
 # restored from its backup; a failing file does not stop the others. Returns 1 unless all are
 # original.
 item_off() {
-    [ "$1" != radio ] || radio_disarm   # first, whatever else happens: every later boot is stock
+    if [ "$1" = radio ]; then   # first, whatever else happens, under the shared lock: every later boot is stock
+        lock_mounts; radio_disarm
+        if [ "$(item_state radio)" = foreign ]; then
+            radio_owned_off; ro_status=$?
+            radio_clean || return 1
+            return "$ro_status"
+        fi
+    fi
     item_precheck "$1" off || return 1
     # no early return when already off: records and backups left by an interrupted run are
     # cleared too, so a later change by another tool is not mistaken for ours

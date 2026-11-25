@@ -295,7 +295,7 @@ def run(args, work, output):
     subprocess.run(flags + ["-shared", "-fPIC", "-DWAA_REAL_PLAYER", str(HERE / "host_stubs.c"),
                             "-o", str(work / "host_stubs_player.so"), "-ldl", "-lpthread"], check=True)
     subprocess.run(flags + ["-shared", "-fPIC", str(HERE.parent / "aacfix/alsa_pace.c"),
-                            "-o", str(work / "alsa_pace.so"), "-ldl"], check=True)
+                            "-o", str(work / "alsa_pace.so"), "-ldl", "-lpthread"], check=True)
     (work / "data").mkdir(exist_ok=True)
     (work / "data/asound.conf").write_text(ASOUND)
     waa = work / "waa"

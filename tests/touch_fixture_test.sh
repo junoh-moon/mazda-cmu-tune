@@ -211,7 +211,9 @@ LOG_U=$U/cmutune-touch-log.txt
 # background) and, after an accepted SafeReboot, the detached restart watcher (1 s here). Both
 # write after touch.sh returned; settle waits until none of this fixture's runs, so a check reads
 # what they wrote and the next run's truncation of the logs does not race them.
-settle() { n=0; while pgrep -x "${DLG##*/}" >/dev/null || pgrep -f "cmutune-reboot-watch [0-9]+ [^ ]+ $F\$" >/dev/null; do
+# A pod's PID 1 may leave a completed background dialog as a zombie. It cannot write.
+dialog_running() { ps -eo stat=,comm= | awk -v dlg="${DLG##*/}" '$2 == dlg && $1 !~ /^Z/ {live=1} END {exit !live}'; }
+settle() { n=0; while dialog_running || pgrep -f "cmutune-reboot-watch [0-9]+ [^ ]+ $F\$" >/dev/null; do
     [ "$n" -lt 300 ] || { bad 'settle: a window or restart watcher still runs after 30 s'; return 0; }; sleep 0.1; n=$((n + 1)); done; }
 touch_run() { : > "$DLOG"; : > "$LOG_U"; : > "$F/dpress"; printf '%s\n' "$@" > "$ANS"; $SHELL_BIN "$U/cmutune/touch.sh" >/dev/null 2>&1; settle; }
 m5() { md5sum "$1" | cut -d' ' -f1; }
@@ -1056,9 +1058,15 @@ echo broken > "$F/reb.mode"; touch_run 0 2 1 1
 check 'broken rebaseline, REINSTALL: logs, trial 1, no stopped_meanwhile' '[ "$(kinds)" = "3 |1 0 |" ] && ! grep -q stopped_meanwhile "$DLOG" && restarted'
 rm -rf "$U"/logs-* "$U"/mx5dr-logs-*; reset; repin
 # 31c. REMOVE with CMU TUNE off and AA DR not on this stick: nothing changes, no restart
+CC=$F/jci/scripts/check-config.sh
+cp -p "$ROOTFS/jci/scripts/start_wifi.sh" "$ROOTFS/jci/scripts/check-config.sh" "$F/jci/scripts/"
+r31c=$(printf '3\n0\n' | "$SHELL_BIN" "$U/cmutune/menu" 2>&1)
+checkv 'remove setup: radio edits installed and tracked' '[ -s "$CT/applied/jci__scripts__check-config.sh.rec" ]' 'echo "$r31c"'
+echo '# other tool during removal' >> "$CC"; cp -p "$CC" "$F/check-config.foreign"
 printf '4\n2\n0\n' | $SHELL_BIN "$U/cmutune/menu" >/dev/null 2>&1; repin; mv "$U/bundle-version" "$F/bv.away"
 touch_run 0 2 2 1 0
-check 'remove, CMU TUNE off, AA DR not on stick: the CMU TUNE files go, AA DR untouched, no restart' 'grep -q "CMU TUNE: nothing left on the car" "$DLOG" && grep -q "AA DR is installed: files stay" "$DLOG" && [ ! -e "$CT" ] && [ -f "$MX/installed.txt" ] && [ ! -f "$F/trial.calls" ] && ! restarted'
+check 'remove, CMU TUNE off, AA DR not on stick: the CMU TUNE files go, foreign radio script and AA DR untouched, no restart' 'grep -q "CMU TUNE: nothing left on the car" "$DLOG" && grep -q "AA DR is installed: files stay" "$DLOG" && [ ! -e "$CT" ] && cmp -s "$CC" "$F/check-config.foreign" && cmp -s "$U/radio-backup-1/jci__scripts__check-config.sh.orig" "$ROOTFS/jci/scripts/check-config.sh" && [ -f "$MX/installed.txt" ] && [ ! -f "$F/trial.calls" ] && ! restarted'
+rm -f "$CC" "$F/jci/scripts/start_wifi.sh" "$F/check-config.foreign"
 mv "$F/bv.away" "$U/bundle-version"; reset
 # 31d. REMOVE of a stopped AA DR saves its logs first; a failed save removes nothing
 echo tripped > "$F/reb.mode"; : > "$F/trial.savefail"; touch_run 0 2 2 1

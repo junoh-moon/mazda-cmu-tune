@@ -740,7 +740,7 @@ static void cpu_locked(void)
  * at once and the cap bounds the delay. States of a Start: COLLECT (units collect until the rescue player is activated
  * and CU_START units wait, or CU_START_MS after the activation), RUN (fed), EMPTY (the device ran dry: fed again at
  * CU_RESUME units or CU_RESUME_MS after the first new one), DIRECT (no device clock, or no feeder thread: today's direct
- * push for the rest of the Start, the FIFO handed over first, in order). IDLE between a Stop and the next Start.
+ * push, the FIFO handed over first, in order; a clock that returns can pace the same Start again). IDLE between Starts.
  * Locks, in this order only: g_stop_mx, g_feed_mx (held by the feeder across a hand-off, by a flush to exclude it),
  * g_mx, g_cu_mx (the FIFO and the cushion's state: a leaf, nothing is taken while it is held). */
 enum { CU_IDLE, CU_COLLECT, CU_RUN, CU_EMPTY, CU_DIRECT };
@@ -897,12 +897,18 @@ static unsigned cu_next_locked(uint8_t *out, long long now, int act, int *nz)
         if (CU.sil_run) CU.st.sil++, CU.st.sil_frames += CU.sil_run; /* silence that ended with sound */
         CU.sil_run = 0;
     }
+    if (CU.state == CU_DIRECT && CU.st.fb == 3) CU.down += len / 4;
     return len;
 }
 /* g_cu_mx held: one tick's bookkeeping before any hand-off: what the device took since the last tick, the no-clock
  * fallback, the cap */
 static void cu_account_locked(unsigned long long dev, long long now)
 {
+    if (CU.state == CU_DIRECT && CU.st.fb == 3 && dev != CU.dev_last) {
+        CU.state = CU_RUN;
+        CU.last_len = 0; /* direct pushes were newer than the feeder's last repeat candidate */
+        CU.rep_ms = now;
+    }
     if (CU.state == CU_RUN || CU.state == CU_EMPTY) {
         unsigned long long c = dev - CU.dev_last;
         CU.dev_last = dev;
@@ -947,9 +953,9 @@ static void cu_tick(uint8_t *buf)
     pthread_mutex_lock(&g_mx);
     int act = M.pcm[0] && ((const volatile uint8_t *)M.pcm[0])[ACTIVATED];
     pthread_mutex_unlock(&g_mx);
-    unsigned long long dev = __sync_fetch_and_add(&g_dev_frames, 0);
     long long now = mono_ms();
     pthread_mutex_lock(&g_cu_mx);
+    unsigned long long dev = __sync_fetch_and_add(&g_dev_frames, 0);
     if (CU.state == CU_COLLECT && CU.act_ms == 0 && act) CU.act_ms = now;
     if (CU.state == CU_COLLECT) CU.dev_last = CU.dev0 = dev;
     cu_account_locked(dev, now);
@@ -962,6 +968,10 @@ static void cu_tick(uint8_t *buf)
         pthread_mutex_unlock(&g_cu_mx);
         cu_hand(buf, len, nz);
         pthread_mutex_lock(&g_cu_mx);
+        if (CU.state == CU_DIRECT && CU.st.fb == 3) {
+            dev = __sync_fetch_and_add(&g_dev_frames, 0);
+            if (dev != CU.dev_last) cu_account_locked(dev, mono_ms());
+        }
     }
     pthread_mutex_unlock(&g_cu_mx);
     long long c1 = waa_thread_cpu_us();
@@ -1069,6 +1079,8 @@ static void cu_flush(int state)
 static int cu_put(const uint8_t *d, uint32_t n, long long now)
 {
     pthread_mutex_lock(&g_cu_mx);
+    if (CU.state == CU_DIRECT && CU.st.fb == 3 && !CU.n)
+        cu_account_locked(__sync_fetch_and_add(&g_dev_frames, 0), mono_ms());
     int state = CU.state;
     if (state == CU_DIRECT && !CU.n) { pthread_mutex_unlock(&g_cu_mx); return 0; }
     if ((state == CU_RUN || state == CU_EMPTY) && CU.dev_last != CU.dev0 && CU.last_in && now - CU.last_in >= CU_GAP_MS)
@@ -1091,6 +1103,14 @@ static int cu_put(const uint8_t *d, uint32_t n, long long now)
     if (CU.waiting && CU.n) pthread_cond_signal(&g_cu_cv);
     pthread_mutex_unlock(&g_cu_mx);
     return 1;
+}
+/* g_feed_mx held: while the clock is lost, keep counting offered frames so a returning clock can drain the chain. */
+static int cu_push_direct(const uint8_t *d, size_t n)
+{
+    pthread_mutex_lock(&g_cu_mx);
+    if (CU.state == CU_DIRECT && CU.st.fb == 3) CU.down += (long long)(n / 4);
+    pthread_mutex_unlock(&g_cu_mx);
+    return rescue_push(d, n);
 }
 /* appsrc's src pad: on the pipeline's streaming thread, before any element works on the buffer (the task waits for its
  * first buffer before anything decodes). The first buffer of a pipeline: SCHED_OTHER and every online CPU for the
@@ -1170,7 +1190,7 @@ static int own_buffer(void *sink, void *user)
     else S.handed++;
     if (i < n && !skip && S.act) S.nz_act += n; /* handed over since the activation (rule a) */
     pthread_mutex_unlock(&g_mx);
-    if (!skip) rescue_push(d, n);
+    if (!skip) cu_push_direct(d, n);
     pthread_mutex_unlock(&g_feed_mx);
     G.mini_unref(buf);
     return 0; /* GST_FLOW_OK */

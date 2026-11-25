@@ -278,7 +278,7 @@ static result_t run(model_t m, const op_t *ops, int nops, int act_first, int gap
             memcpy(unit + UNIT_PCM - 4, &id, 4);
             if (m.direct) chain_add(UNIT_PCM / 4, next_u);
             else {
-                if (!cu_put(unit, UNIT_PCM, mono_ms())) chain_add(UNIT_PCM / 4, next_u); /* own_buffer: DIRECT */
+                if (!cu_put(unit, UNIT_PCM, mono_ms())) cu_push_direct(unit, UNIT_PCM);
                 else if (tick_ns < 0) tick_ns = g_now_ns; /* cu_main: a new unit wakes it, a tick now */
             }
             next_u++;
@@ -396,6 +396,7 @@ static void stop_during_fallback(void)
         for (unsigned i = 0; i < n; i++) cu_put(unit, sizeof unit, mono_ms());
         CU.state = CU_DIRECT;
         CU.st.fb = 3;
+        CU.dev_last = __sync_fetch_and_add(&g_dev_frames, 0);
         pthread_t feeder, stop;
         if (pthread_create(&feeder, 0, stop_feeder, out)) abort();
         pthread_mutex_lock(&stop_mx);
@@ -638,13 +639,15 @@ int main(int argc, char **argv)
      * product code handed off zero of twelve queued units"). The cushion falls back to the direct push 1 s after the
      * counter stopped while units wait (cu_fb 3), hands the FIFO on and the sink plays again. */
     {
-        op_t ops[] = {{'u', 34}, {'a', 0}, {'u', 600}};
+        op_t ops[] = {{'u', 34}, {'a', 0}, {'u', 10300}};
         model_t m = {0, 100000000, 0, 0, 0, 0, 5000000000LL, 4000000000LL};
         result_t r = run(m, ops, N(ops), 0, -1, -1, -1, 0);
-        snprintf(line, sizeof line, "the device's counter frozen for 4 s in mid-Start (the sink waits for a full ring): "
-                 "units handed meanwhile %lld, cu_fb %u, sound after it %lld ms", r.lost_hands, r.cu_fb,
-                 r.data_after_ms);
-        check(r.cu_fb == 3 && r.lost_hands >= 12 && r.data_after_ms >= 3000, line);
+        long long before = delay_ms(100, 200, 1), resumed = delay_ms(2600, 3050, 1), settled = delay_ms(9600, 10100, 1);
+        snprintf(line, sizeof line, "clock frozen for 4 s: hands while frozen %lld, cu_fb %u, sound after it %lld ms, "
+                 "delay before/resumed/settled %lld/%lld/%lld ms", r.lost_hands, r.cu_fb, r.data_after_ms,
+                 before, resumed, settled);
+        check(r.cu_fb == 3 && r.lost_hands >= 12 && r.data_after_ms >= 3000
+              && resumed > 0 && resumed <= 1240 && settled > 0 && settled <= before + 45 && r.mode == 0, line);
     }
     if (explore)
         for (int k = 0; k < 2; k++)

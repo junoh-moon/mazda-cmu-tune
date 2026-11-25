@@ -601,7 +601,7 @@ static unsigned g_pipes; /* g_mx: pipelines built in this process (the gates' WA
 #define CU_CLEAN_MS 120000 /* WIDE this long without either: shrink back to TIGHT ... */
 #endif
 #ifndef CU_SHRINK_MS
-#define CU_SHRINK_MS 2000  /* trim one unit after this long with the FIFO always above CU_TIGHT */
+#define CU_SHRINK_MS 2000  /* trim one unit after this long with the FIFO always above its target */
 #endif
 #define CU_RESUME 12     /* after the device ran dry (WIDE): resume at this level (256 ms) ... */
 #define CU_RESUME_MS 150 /* ... or this long after the first new unit */
@@ -765,7 +765,7 @@ static struct {
     uint8_t last[UNIT_PCM];         /* the last unit handed (a repeat hands it again) */
     unsigned last_len;
     unsigned drops;                 /* the session's units dropped (own_skip) */
-    long long clean_ms, wide_at, above_ms; /* last gap or underrun; WIDE entered; FIFO last began staying above CU_TIGHT */
+    long long clean_ms, wide_at, above_ms; /* last gap or underrun; WIDE entered; FIFO last began staying above its target */
     struct cu_stat st;              /* this Start's */
 } CU;
 #ifdef WAA_CU_TRACE /* the gates' trace build only (make CU_TRACE=1): one line per tick, hand-off and put, appended to
@@ -815,11 +815,18 @@ static void cu_arrival_gap(long long now)
         cu_gap_locked(now);
     pthread_mutex_unlock(&g_cu_mx);
 }
+/* A paced Start can leave CU_START - 1 in the FIFO while CU_PRIME go to the stock chain.
+ * When the clock settles with CU_D0 - 1 downstream, that reserve can occupy 14 FIFO units.
+ * Keep it in TIGHT. WIDE still shrinks to the usual target. */
+static unsigned cu_trim_target_locked(void)
+{
+    return !CU.st.mode && CU.st.lvl <= CU_TIGHT ? CU_PRIME + CU_START - CU_D0 : CU_TIGHT;
+}
 /* g_cu_mx held: the level statistics after a change of the level while feeding */
 static void cu_level_locked(void)
 {
     if (CU.state != CU_RUN && CU.state != CU_EMPTY) return;
-    if (CU.n <= CU_TIGHT) CU.above_ms = 0;
+    if (CU.n <= cu_trim_target_locked()) CU.above_ms = 0;
     if ((long long)CU.n > CU.st.max) CU.st.max = CU.n;
     if (CU.st.min < 0 || (long long)CU.n < CU.st.min) CU.st.min = CU.n;
 }
@@ -948,14 +955,15 @@ static void cu_account_locked(unsigned long long dev, long long now)
         if (now - CU.clean_ms < CU_CLEAN_MS) return;
         CU.st.mode = 2;
     }
-    if (CU.n <= CU_TIGHT) {
+    unsigned target = cu_trim_target_locked();
+    if (CU.n <= target) {
         if (CU.st.mode == 2) CU.st.wide_ms += now - CU.wide_at, CU.st.mode = 0;
     } else if (!CU.above_ms) {
         CU.above_ms = now;
     } else if (now - CU.above_ms >= CU_SHRINK_MS) {
-        /* Every level change at or below CU_TIGHT resets the window, including the last hand-off before sleep. */
+        /* Every level change at or below target resets the window, including the last hand-off before sleep. */
         cu_trim_locked(CU.n - 1, CU.st.mode ? &CU.st.kdrop : &CU.st.drop);
-        CU.above_ms = CU.n > CU_TIGHT ? now : 0;
+        CU.above_ms = CU.n > target ? now : 0;
     }
 }
 /* the feeder's hand-off of one unit (g_feed_mx held, nothing else) */

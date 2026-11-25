@@ -536,6 +536,22 @@ static void realtime_start_reserve(void)
           && !missing && !repeated && !c.cu_fb && !c.sdrop, line);
 }
 
+/* W47's steady stream, with a 45 ms lag between filling the stock ring and its first
+ * device write. A steady decoded stream must keep its startup reserve without trims. */
+static void realtime_start_steady(void)
+{
+    const op_t ops[] = {{'i', 21333}, {'u', 3600}};
+    const model_t m = {.start_ns = 45000000};
+    result_t r = run(m, ops, N(ops), 1, -1, -1, -1, 0);
+    int missing;
+    unsigned repeated;
+    count_units(0, &missing, &repeated);
+    char line[200];
+    snprintf(line, sizeof line, "late clock on a paced Start: missing %d, repeats %u, silence %lld, cu_drop %u, "
+             "maximum FIFO %lld", missing, repeated, r.sil_n, r.cu_drop, r.cu_max);
+    check(!missing && !repeated && !r.sil_n && !r.cu_drop && !r.mode, line);
+}
+
 static void trim_fades_from_played_tail(void)
 {
     int16_t played[UNIT_PCM / 2], dropped[UNIT_PCM / 2], next[UNIT_PCM / 2], out[UNIT_PCM / 2];
@@ -802,6 +818,7 @@ int main(int argc, char **argv)
                   && c.cu_lvl < CU_START && c.reserve_ms[0] >= lo[0] && c.reserve_ms[1] >= lo[1], line);
         }
     realtime_start_reserve();
+    realtime_start_steady();
     trim_fades_from_played_tail();
     adaptive(dev, line, sizeof line);
     decoder_bursts(dev, line, sizeof line);

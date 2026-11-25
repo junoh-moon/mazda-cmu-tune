@@ -179,10 +179,12 @@ Playout cushion (`aacfix.c` "the playout cushion"; own path only, PCM into the A
   starts writing only once its 200 ms ring is full (gate: 6 units handed and no write for 1.5 s), so until the device
   took its first frame of the Start up to 12 units (256 ms) are handed (`CU_PRIME`); the gate's device then starts
   about 190 ms after the first hand-off.
-- Modes: TIGHT at every Start targets 12 units in the FIFO (256 ms) plus 5..6 units in the stock chain. The
+- Modes: every Start begins in TIGHT, which normally targets 12 units in the FIFO (256 ms) plus 5..6 units in the stock chain. The
   car's dmix can add up to 128 ms. The feeder allows 4 s after activation for the stock ring to settle. It then
-  removes one unit only after the FIFO's minimum stays above 12 for 2 s. Any level of 12 or less restarts that
-  window, including the low level that can call for a repeat. Short decoder catch-up bursts can use the space above 12.
+  removes one unit only after the FIFO's minimum stays above its target for 2 s. Reaching the target or less
+  restarts that window, including the low level that can call for a repeat. For a paced Start the TIGHT target is
+  14: the 7 units left at the first hand-off plus the 12-unit stock prime, less the 5 units that can remain in the
+  stock chain once clocked. Short decoder catch-up bursts can use the space above the target.
   An AAC ingress gap of at least 200 ms during clocked playback or a device underrun enters WIDE. The 47-unit
   ceiling applies in both modes. The arrival-gap histogram and the mode use the same AAC ingress timing.
   WIDE keeps the backlog from later gaps within the ceiling. After 120 s clean, the same window rule reduces

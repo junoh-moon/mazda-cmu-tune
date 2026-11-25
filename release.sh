@@ -60,7 +60,7 @@ load_conf() {
     if [ -f "$ROOT/release.local.conf" ]; then . "$ROOT/release.local.conf"; fi
     for n in MX5DR_STOCK_ROOT MX5_TOOLCHAIN QEMU_ARM MX5DR_PROOT MX5DR_LIBPATCH MX5DR_LIBPATCH_091 \
              MX5DR_LIBPATCH_DIR MX5DR_VEHICLE_EXPORT MX5DR_REPLAY_CHAIN TUNNEL_DB_DIR DBUS_DEV_ROOT \
-             DBUS_LIB_DIR HEAVY_LOCK; do
+             DBUS_LIB_DIR HEAVY_LOCK WAA_CAR_PROFILE WAA_LIBPATCH_CONF; do
         eval "$n=\$(abs \"\$$n\")"
         eval "case \$$n in *[[:space:]]*) ws=\"\${ws:-} $n\" ;; esac"
     done
@@ -152,6 +152,11 @@ cmd_check() {
     for f in libpatch-aap_service.so resources/libpatch.conf resources/aap_system_attributes_UCP.xml; do
         need -f "oem-aa-mod 0.10.0 $f (waa gates)" "$(dirname "$MX5DR_LIBPATCH")/$f"
     done
+    need -d WAA_CAR_PROFILE "$WAA_CAR_PROFILE"
+    for f in libpatch.conf libpatch-aap_service.so aap_system_attributes_UCP.xml; do
+        need -f "WAA_CAR_PROFILE/$f" "$WAA_CAR_PROFILE/$f"
+    done
+    need -f WAA_LIBPATCH_CONF "$WAA_LIBPATCH_CONF"
     need -d MX5DR_VEHICLE_EXPORT "$MX5DR_VEHICLE_EXPORT"
     need -f 'car sm.conf' "$CAR_SM/sm.conf"
     need -f 'car version.ini' "$CAR_SM/../version.ini"
@@ -362,7 +367,7 @@ G11_CAND_ARGS='${G11_CAND_ARGS:-}'"
         MX5DR_LIBPATCH_091 MX5DR_LIBPATCH_DIR MX5DR_VEHICLE_EXPORT MX5DR_REPLAY_CHAIN REL_PREVIOUS_TAG
         REL_PREVIOUS_SHA256 G11_BASE_COMMIT G11_BASE_ARGS G11_CAND_ARGS PKG_CONFIG_PATH PKG_CONFIG_SYSROOT_DIR QEMU_ARM
         MX5DR_PROOT MX5_TOOLCHAIN REL_SOAK REL_G9_STRIDE REL_GATE_FLAGS HOST_DBUS_FLAGS HOST_DBUS_LIBS
-        MX5DR_ARM_GUEST_LIBDIR REL_WIRELESS'
+        MX5DR_ARM_GUEST_LIBDIR REL_WIRELESS WAA_CAR_PROFILE WAA_LIBPATCH_CONF'
     # shellcheck disable=SC2086,SC2163 # export the variables the list names
     export $exports
     PATH=$W/qbin:$PATH; export PATH

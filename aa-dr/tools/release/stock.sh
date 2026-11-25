@@ -8,10 +8,7 @@
 # decoder's display drop), the shim in the real BLM (blm), the joined daemon + BLM + receiver
 # chain (e2e) and the ARM daemon under qemu-user (daemon-arm). Each gate writes
 # WORK/evidence/stock-NAME.txt; WORK/evidence/stock-summary.txt lists every
-# gate with its exit code. A skip (exit 77) fails the stage unless the gate
-# is named in REL_ALLOW_SKIP (space separated), e.g. when the private vehicle
-# export is not on this machine; a waa gate's skip always fails (a missing
-# prerequisite of those proofs is a failure here).
+# gate with its exit code. A skipped gate (exit 77) fails the stage.
 #   sh tools/release/stock.sh [WORK]
 # Inputs: MX5DR_STOCK_ROOT, MX5DR_PROOT, QEMU_ARM, MX5DR_LIBPATCH_DIR
 # (oem-aa-mod 0.9.1 folder), MX5DR_VEHICLE_EXPORT (private, touch/menu-6 gates),
@@ -21,10 +18,13 @@
 # MX5DR_GATE_TOGGLES (G7 menu list of the candidate). The waa gates also use
 # the pinned toolchain (build stage), MX5DR_LIBPATCH's folder (oem-aa-mod
 # 0.10.0: libpatch-aap_service.so, resources/) and Python cryptography.
+# WAA_CAR_PROFILE supplies the car profile to BLM and e2e, and WAA_LIBPATCH_CONF
+# supplies the car's libpatch configuration to BLM's recovery cases.
 . "$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)/common.sh"
 rel_work "${1:-}"
 stage_begin stock
 need MX5DR_STOCK_ROOT; need REL_PREVIOUS_TAG; need REL_PREVIOUS_SHA256; need MX5DR_LIBPATCH
+need WAA_CAR_PROFILE; need WAA_LIBPATCH_CONF
 qemu_env
 # the waa gates' cross compiler: the pinned toolchain the build stage put into the source tree
 cross=$SRC/tools/m3-toolchain/bin/arm-cortexa9_neon-linux-gnueabi-
@@ -49,9 +49,7 @@ gate() {  # gate NAME CMD...
     e=$?
     echo "$name exit=$e $(grep -E '^SUMMARY|^G[0-9]+:|PASS|^SKIP' "$WORK/evidence/stock-$name.txt" | tail -1)" | tee -a "$summary"
     evidence "stock-$name.txt"
-    if [ "$e" = 77 ]; then
-        case " ${REL_ALLOW_SKIP:-} " in *" $name "*) ;; *) rc=1;; esac
-    elif [ "$e" != 0 ]; then rc=1; fi
+    [ "$e" = 0 ] || rc=1
 }
 gate g7-cmu-emulation python3 "$GATES"/g7_cmu_emulation.py --bundle "$cand"
 gate g7-multiboot python3 "$GATES"/g7_multiboot.py --bundle "$cand"
@@ -64,7 +62,7 @@ if [ -n "${MX5DR_VEHICLE_EXPORT:-}" ] && [ -n "${MX5DR_LIBPATCH_DIR:-}" ]; then
         --vehicle "$MX5DR_VEHICLE_EXPORT" --libpatch "$MX5DR_LIBPATCH_DIR"
 else
     echo 'g7-menu6-replica exit=77 SKIP: MX5DR_VEHICLE_EXPORT/MX5DR_LIBPATCH_DIR unset' | tee -a "$summary"
-    case " ${REL_ALLOW_SKIP:-} " in *" g7-menu6-replica "*) ;; *) rc=1;; esac
+    rc=1
 fi
 # shellcheck disable=SC2086
 gate g8-upgrade python3 "$GATES"/g8_upgrade.py --previous "$prev" --previous-sha256 "$REL_PREVIOUS_SHA256" \
@@ -74,24 +72,22 @@ gate g16-rollback python3 "$GATES"/g16_rollback.py --candidate "$cand" --previou
 gate g9-powerloss python3 "$GATES"/g9_powerloss.py --candidate "$cand" --stride "${REL_G9_STRIDE:-1}"
 # The wireless AA proofs (about 6 min together on the 4-core server, RELEASING_KO.md): built from this
 # commit's waa/ sources against the stock root, so they run whether or not REL_WIRELESS packs the payload.
-waa_gate() {  # waa_gate NAME CMD...: gate, and a skip (77) fails whatever REL_ALLOW_SKIP says
-    gate "$@"
-    [ "$e" != 77 ] || rc=1
-}
+# Both the stock and car profiles are required in release verification.
+unset WAA_PROFILE WAA_PROFILES
 oem=$(dirname "$MX5DR_LIBPATCH")
 # WORK/source is a link to mono/aa-dr: a path through "source/.." only works physically (this
 # server's sh resolves a script's own `cd "$(dirname "$0")"` textually and cannot enter it).
 waa=$(cd -P -- "$SRC/.." && pwd -P)/waa/tests || die 'cannot resolve the waa tests beside the source'
 pr=${MX5DR_PROOT:-$(command -v proot || echo proot)}
-waa_gate waa-aacfix env MX5DR_STOCK_ROOT="$MX5DR_STOCK_ROOT" MX5DR_PROOT="$pr" CROSS_COMPILE="$cross" \
+gate waa-aacfix env MX5DR_STOCK_ROOT="$MX5DR_STOCK_ROOT" MX5DR_PROOT="$pr" CROSS_COMPILE="$cross" \
     WAA_OEM_DIR="$oem" sh "$waa"/aacfix/run.sh
-waa_gate waa-receiver env WAA_STOCK="$MX5DR_STOCK_ROOT" WAA_PROOT="$pr" CROSS_COMPILE="$cross" \
+gate waa-receiver env WAA_STOCK="$MX5DR_STOCK_ROOT" WAA_PROOT="$pr" CROSS_COMPILE="$cross" \
     WAA_OEM_XML="$oem/resources/aap_system_attributes_UCP.xml" bash "$waa"/receiver/run.sh
-waa_gate waa-vwin env MX5DR_STOCK_ROOT="$MX5DR_STOCK_ROOT" MX5DR_PROOT="$pr" CROSS_COMPILE="$cross" \
+gate waa-vwin env MX5DR_STOCK_ROOT="$MX5DR_STOCK_ROOT" MX5DR_PROOT="$pr" CROSS_COMPILE="$cross" \
     sh "$waa"/vwin/run.sh
-waa_gate waa-ping env MX5DR_STOCK_ROOT="$MX5DR_STOCK_ROOT" MX5DR_PROOT="$pr" CROSS_COMPILE="$cross" \
+gate waa-ping env MX5DR_STOCK_ROOT="$MX5DR_STOCK_ROOT" MX5DR_PROOT="$pr" CROSS_COMPILE="$cross" \
     sh "$waa"/ping/run.sh
-waa_gate waa-vpudec env MX5DR_STOCK_ROOT="$MX5DR_STOCK_ROOT" MX5DR_PROOT="$pr" CROSS_COMPILE="$cross" \
+gate waa-vpudec env MX5DR_STOCK_ROOT="$MX5DR_STOCK_ROOT" MX5DR_PROOT="$pr" CROSS_COMPILE="$cross" \
     sh "$waa"/vpudec/run.sh
 # The shim, the joined chain and the ARM daemon (until 2026-11-25 in no release stage: the BLM gate's
 # L4h failed in most full runs for three releases unseen). blm and e2e need an aa-dr ARM build with the
@@ -101,11 +97,13 @@ warm=$WORK/gates/waa-arm
 rm -rf "$warm"
 nice -n "${REL_NICE:-10}" python3 tools/build_arm.py --toolchain "$SRC/tools/m3-toolchain" --build-dir "$warm" --wireless \
     > "$WORK/evidence/stock-waa-arm-build.txt" 2>&1 || { echo 'waa-arm-build exit=1' | tee -a "$summary"; rc=1; }
-waa_gate waa-blm env WAA_STOCK="$MX5DR_STOCK_ROOT" WAA_PROOT="$pr" QEMU_ARM="$QEMU_ARM" CROSS_COMPILE="$cross" \
-    WAA_LIBPATCH="$MX5DR_LIBPATCH" MX5DR_ARM_BUILD="$warm" bash "$waa"/blm/run.sh
-waa_gate waa-e2e env WAA_STOCK="$MX5DR_STOCK_ROOT" WAA_PROOT="$pr" QEMU_ARM="$QEMU_ARM" CROSS_COMPILE="$cross" \
-    WAA_LIBPATCH="$MX5DR_LIBPATCH" MX5DR_ARM_BUILD="$warm" sh "$waa"/e2e/run.sh
-waa_gate waa-daemon-arm env QEMU_ARM="$QEMU_ARM" QEMU_ROOTFS="$MX5DR_STOCK_ROOT" ARM_TOOLCHAIN="$SRC/tools/m3-toolchain" \
+gate waa-blm env WAA_STOCK="$MX5DR_STOCK_ROOT" WAA_PROOT="$pr" QEMU_ARM="$QEMU_ARM" CROSS_COMPILE="$cross" \
+    WAA_LIBPATCH="$MX5DR_LIBPATCH" MX5DR_ARM_BUILD="$warm" WAA_CAR_PROFILE="$WAA_CAR_PROFILE" \
+    WAA_LIBPATCH_CONF="$WAA_LIBPATCH_CONF" bash "$waa"/blm/run.sh
+gate waa-e2e env WAA_STOCK="$MX5DR_STOCK_ROOT" WAA_PROOT="$pr" QEMU_ARM="$QEMU_ARM" CROSS_COMPILE="$cross" \
+    WAA_LIBPATCH="$MX5DR_LIBPATCH" MX5DR_ARM_BUILD="$warm" WAA_CAR_PROFILE="$WAA_CAR_PROFILE" \
+    sh "$waa"/e2e/run.sh
+gate waa-daemon-arm env QEMU_ARM="$QEMU_ARM" QEMU_ROOTFS="$MX5DR_STOCK_ROOT" ARM_TOOLCHAIN="$SRC/tools/m3-toolchain" \
     sh "$waa"/daemon/run_arm.sh
 cat "$summary"
 evidence stock-summary.txt

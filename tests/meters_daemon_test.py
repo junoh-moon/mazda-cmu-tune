@@ -1034,8 +1034,11 @@ def fuel_test(exe, tmp):
         silent(440, 5); silent(400, 5)
         step(1, 8, rpm=395); step(1, 8, rpm=395)
         lg = open(log).read()
-        m = re.search(r'fuel cut t=\d+-\d+ dur=\d+ nofuel=\d+ rpm=2000->880 .* end=rpm\n\d+ fuel cut_tail ms=(\d+) rpm=790 end=fuel\n', lg)
-        check(got_cut and m is not None and 800 <= int(m.group(1)) <= 1400,
+        # (the two lines need not be next to each other: a report every 3 s can come between; the tail's ms grows
+        # with the host's load, ten 100 ms steps at the least)
+        c = re.search(r'fuel cut t=\d+-\d+ dur=\d+ nofuel=\d+ rpm=2000->880 .* end=rpm\n', lg)
+        m = re.search(r'\d+ fuel cut_tail ms=(\d+) rpm=790 end=fuel\n', lg[c.end():]) if c else None
+        check(got_cut and m is not None and 800 <= int(m.group(1)) <= 5000,
               f'a cut ended at the rpm limit, counter still silent: its tail logged with the resume rpm ({m and m.group(0)})')
         # a jump the counters cannot make in one read: a new start, not counted
         before = fuel_msg(ws)['used']

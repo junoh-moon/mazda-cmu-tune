@@ -179,7 +179,9 @@ check('wl12xx_sdio, mac80211 and cfg80211 loaded with it (mac80211 used by wl12x
 check('the module in the kernel is the copy (core size above the stock control boot\'s)',
       bool(wl) and bool(stock_wl) and int(wl[1]) > int(stock_wl[1]))
 check('start_wifi.sh ran to its end (exit 0)', 'START_WIFI rc=0' in log)
-check('no card in the VM: no wiphy, no debugfs node (not provable here)', 'DEBUGFS ' in log)
+# no SDIO card: the driver never probes, so the ieee80211 debugfs directory exists and is EMPTY (no wiphy, so no
+# txdiag_v2 node either: that node and the fixed reads are checked by wl12xx_diag_test.py and fwread_test)
+check('no card in the VM: the ieee80211 debugfs directory is empty (no wiphy)', bool(re.search(r'^DEBUGFS $', log, re.M)))
 check('a second selector run in the same boot: nothing done (module loaded)', 'driver=existing reason=loaded' in log
       and 'PICK_AGAIN rc=1' in log)
 # an oops from the guest init on (the module loads); the kernel's own boot under QEMU sometimes oopses in the

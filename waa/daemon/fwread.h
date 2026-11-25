@@ -1,0 +1,76 @@
+#ifndef WAA_FWREAD_H
+#define WAA_FWREAD_H
+/* The diagnostic copy of wl12xx.ko (CMU TUNE item radio, patches/wl12xx_diag.s): what the daemon reads
+   from it and what it reports (fwread.c). The pure parts below are what waa/tests/daemon/fwread_test.c
+   drives; resources.c calls the fwr_session_* / fwr_* hooks. */
+#include <stddef.h>
+#include <stdint.h>
+
+enum { FWR_FIELDS = 7, FWR_SEL0 = 0xf0, FWR_DIAG_LEN = 132, FWR_TESTMODE = 45, FWR_DATA_LEN = 576 };
+enum { FWR_GATE, FWR_CLOCK, FWR_CLEAR, FWR_ARM, FWR_STREAK, FWR_INPUT, FWR_REQUEST };
+extern const uint32_t fwr_addr[FWR_FIELDS];
+extern const unsigned fwr_width[FWR_FIELDS];
+
+/* NL80211_CMD_TESTMODE (45): WIPHY (1, u32) + nested TESTDATA (69): TI command 2 (interrogate, child 1)
+   and the selector (child 4). 48 bytes; 0 when cap is too small or the field unknown. */
+size_t fwr_request(uint8_t *buf, size_t cap, uint16_t family, uint32_t seq, uint32_t phy, unsigned field);
+/* The answer to that request: 0 and *value (the field, little-endian, its width) when it is the
+   kernel's answer to seq in family with nested TESTDATA holding child 3 of exactly 576 bytes that
+   echoes command 10, status 1, the field's address and width; a negative errno for the kernel's
+   netlink error to seq; 1 for anything else (another sequence, a short or malformed message). */
+int fwr_reply(const uint8_t *buf, size_t len, uint16_t family, uint32_t seq, unsigned field, uint32_t *value);
+
+/* One complete txdiag_v2 record (patches/wl12xx_diag.s reader); 0 ok, -1 short or not ours. */
+struct fwr_diag {
+    uint32_t ps, now, feat, serial, serial_at, epoch, n, sum_lo, sum_hi, max, invalid, acks, worst;
+    uint32_t bucket[10], res_lo, res_hi, res_max, res_worst, oldest, air_lo, air_hi, air_max, rate;
+};
+int fwr_diag_parse(const uint8_t *b, size_t len, struct fwr_diag *d);
+
+/* The newest "waa_peer hlid=%u aid=%u ac_bytes=%08x sp=%u wmm=%u" line in a kernel log buffer. */
+struct fwr_peer {
+    unsigned hlid, aid, ac[4], sp, wmm; /* ac: BE, BK, VI, VO (the command's byte order) */
+};
+int fwr_peer_parse(const char *log, size_t len, struct fwr_peer *p);
+
+/* The read cost breaker: 2 Hz (the gate word) while a session streams; a breach (any read over
+   FWR_MAX_US, a read without an answer in FWR_TIMEOUT_MS, the minute's p99 over FWR_P99_US) drops
+   to one read a minute, a second breach stops reading for the boot. */
+enum { FWR_FAST, FWR_SLOW, FWR_OFF };
+enum { FWR_P99_US = 2000, FWR_MAX_US = 5000, FWR_TIMEOUT_MS = 1000, FWR_KEEP = 128 };
+struct fwr_cost {
+    int mode, breaches;
+    char why[24];        /* the latest breach: slow, p99, timeout */
+    unsigned n;          /* the minute's reads with an answer */
+    unsigned us[FWR_KEEP];
+    unsigned max_us;
+    int minute_breach;   /* a breach in this minute already (its p99 then does not count again) */
+};
+/* one read's answer (us: its time) or a timeout (us < 0); 1 when this read breached */
+int fwr_cost_read(struct fwr_cost *c, long us);
+/* the minute's end: p99 and max into p99 and max (us; 0 none), the p99 breach applied; 1 on a breach */
+int fwr_cost_minute(struct fwr_cost *c, unsigned *p99, unsigned *max);
+
+/* The gate word's minute (bits 11-12: the coexistence gate). */
+struct fwr_gate {
+    unsigned n, set, edges, bits, err;
+    long long set_ms, last_at;
+    int last; /* -1 none yet */
+};
+void fwr_gate_sample(struct fwr_gate *g, long long at, int ok, uint32_t word);
+
+/* resources.c hooks (no-ops without the diagnostic module) */
+void fwr_session_start(const char *debugfs, const char *phy);
+void fwr_session_end(void);
+void fwr_tick(int64_t now, int64_t *until);
+void fwr_diag_sample(long long now);        /* every 10 s with driver_state */
+void fwr_minute_rows(void);
+void fwr_peer_row(void);                     /* a new association */
+int fwr_stall_gate(char *out, size_t cap, long long from, long long to);
+/* the selector's line for this boot (CMU TUNE /tmp/cmutune-radio) and its record's retirement, once */
+void fwr_pick_row(void);
+/* the confirmation the selector waits for (CMU TUNE radio/confirm), once a boot: rx and tx of the
+   station both rose since its previous call for the same station (rxtx: its counters, -1 unread) */
+void fwr_confirm(const char *station, const long long rxtx[2]);
+int fwr_confirm_due(void); /* 1 while the copy runs this boot and nothing confirmed it yet */
+#endif

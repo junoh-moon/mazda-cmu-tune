@@ -13,6 +13,10 @@ import systemapp_hide_sources as sa  # noqa: E402
 import opera_cache as oc            # noqa: E402
 import uiasystem_no_radio as nr     # noqa: E402
 import carplay_idle_wait as cp      # noqa: E402
+import usbmgr_bounded_recovery as ub  # noqa: E402
+import syslog_rules as sr           # noqa: E402
+import gui_log_quiet as gl          # noqa: E402
+import radio_select as rs           # noqa: E402
 
 
 def esc(s):
@@ -64,6 +68,20 @@ def stage1_recipe():
             + row('file', '-', '-', '#!/bin/sh\n', ours[:-1]))
 
 
+def rules_recipe():
+    return ('# item logquiet: CMU TUNE rules at the end of the stock log pattern database (car/textedit.awk)\n'
+            + ''.join(row('line', '-', '-', o, n) for o, n in sr.EDITS))
+
+
+def guilog_recipe(name):
+    return lambda: (f'# item logquiet: {name}, the maintenance app\'s Info lines (car/textedit.awk)\n'
+                    + ''.join(row('line', '-', '-', o, n) for o, n in gl.EDITS[name]))
+
+
+def radio_recipe(name, old, new):
+    return lambda: (f'# item radio: {name} (car/textedit.awk; patches/radio_select.py)\n' + row('line', '-', '-', old, new))
+
+
 def bin_recipe(title, edits, stock_md5, new_md5):
     """car/lib.sh bin_edit: one "<offset> <old hex> <new hex>" line per place, then the two md5s."""
     return (f'# {title} (car/lib.sh bin_edit)\n# offset, old bytes, new bytes; then md5 of the stock file and of the result\n'
@@ -79,9 +97,18 @@ def cpidle_recipe():
     return bin_recipe('CarPlay idle wait: two instructions of blmjcicarplay.so', cp.EDITS, cp.STOCK_MD5, cp.NEW_MD5)
 
 
+def usbquiet_recipe():
+    return bin_recipe('bounded root-hub recovery: three tries, then one line, in svcjciusbmgr.so', ub.EDITS, ub.STOCK_MD5, ub.NEW_MD5)
+
+
 RECIPES = {'phase1.sm': sm_recipe, 'websockets.txt': websockets_recipe, 'systemapp.txt': systemapp_recipe,
            'opera.txt': opera_recipe, 'stage1.txt': stage1_recipe, 'noradio.bin': noradio_recipe,
-           'cpidle.bin': cpidle_recipe}
+           'cpidle.bin': cpidle_recipe, 'usbquiet.bin': usbquiet_recipe, 'rules.txt': rules_recipe,
+           'guilog.txt': guilog_recipe('Log.js'), 'logdefaults.txt': guilog_recipe('logDefaults.js'),
+           'startwifi.txt': radio_recipe('start_wifi.sh asks the selector before the stock wl12xx insertion',
+                                         rs.WIFI_OLD, rs.WIFI_NEW),
+           'checkconfig.txt': radio_recipe("check-config.sh leaves the witness of the boot's first calibration check",
+                                           rs.CFG_OLD, rs.CFG_NEW)}
 
 if __name__ == '__main__':
     out = sys.argv[1]

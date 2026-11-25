@@ -118,6 +118,16 @@ class DriveRows(unittest.TestCase):
         for row in (dict(f, d=f["d"][:14]), dict(e, wheel_steps=None), dict(e, gyro_dbrg="x")):
             self.assertIn("malformed_drive_row", codes(consume([boot(), row])), row)
 
+    def test_stale_speed_fix1(self):
+        # Stale speed check (validation/STALE_SPEED_2026-11-25.md): fix1 adds
+        # band low/high and the wheel speed of the check (km/h x 10, -1 none).
+        f = dict(fix1(100000), d=fix1(100000)["d"] + [60, -40, 350, 370, 360])
+        g = dict(fix1(101000), d=fix1(101000)["d"] + [60, -40, -1, -1, -1])
+        report = consume([boot(), f, g])
+        self.assertNotIn("malformed_drive_row", codes(report))
+        for row in (dict(f, d=f["d"][:16]), dict(f, d=f["d"][:15] + [-2, 0, 0]), dict(f, d=f["d"][:15] + [0, 0, 10000])):
+            self.assertIn("malformed_drive_row", codes(consume([boot(), row])), row)
+
     def test_tunnel_map_keys(self):
         # Tunnel centreline steering (validation/TUNNEL_MAP_STEER_2026-11-14.md):
         # optional keys on schema 2 exit_jump rows of a locked outage.

@@ -568,6 +568,10 @@ cmd_unified() {
     fi
     retry_next=0
     t recipe env "AWKS=awk|busybox awk|$QEMU_ARM -L $RF $RF/bin/busybox awk" sh tests/recipe_test.sh "$SM" "$RF"
+    # the log pattern database with CMU TUNE's rules through the car's own syslog-ng (qemu-arm)
+    t syslog_rules python3 -I tests/syslog_rules_test.py "$RF" "$QEMU_ARM" "$OUT/cmutune-oracle/rules.xml"
+    # item usbquiet: the stock and the patched USB manager's real ping and recovery code side by side (qemu-arm)
+    t usbquiet python3 -I tests/usbquiet_test.py "$RF" "$QEMU_ARM" "$ARM_CC"
     for f in car_fixture touch_fixture; do
         t "$f-sh" sh "tests/${f}_test.sh" "$SM" "$RF"
         t "$f-bb" env "TEST_SHELL=$L/bin/bbsh" sh "tests/${f}_test.sh" "$SM" "$RF"
@@ -575,6 +579,12 @@ cmd_unified() {
     done
     # the wireless touch entry with the CMU's own BusyBox utilities (PRoot + qemu-arm over the stock root)
     t touch_wireless_stock env "QEMU_ARM=$QEMU_ARM" "MX5DR_PROOT=$MX5DR_PROOT" sh tests/touch_wireless_stock.sh "$SM" "$RF"
+    # item radio at boot: the stock start_wifi.sh with its recipe, the selector and its admission record
+    # (the CMU's own BusyBox through PRoot + qemu-arm, and the host shell)
+    t radio_pick-car env "QEMU_ARM=$QEMU_ARM" "MX5DR_PROOT=$MX5DR_PROOT" sh tests/radio_pick_test.sh "$RF"
+    t radio_pick-sh env TEST_SHELL=sh sh tests/radio_pick_test.sh "$RF"
+    # item radio's diagnostic wl12xx.ko against the stock module, side by side on ARM (unicorn), made at test time
+    t wl12xx_diag python3 tests/wl12xx_diag_test.py "$RF"   # unicorn: a user site package
     A=$U/third_party/oem-aa-mod
     t aatouch-sh sh tests/aatouch_test.sh "$SM" "$RF" "$A"
     t aatouch-bb env "TEST_SHELL=$L/bin/bbsh" sh tests/aatouch_test.sh "$SM" "$RF" "$A"

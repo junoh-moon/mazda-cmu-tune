@@ -206,6 +206,8 @@ def main():
                         '--car-sm', a.car_sm, '--rootfs', a.rootfs, '--out', pkg, '--arm-cc', a.arm_cc], check=True)
         if not os.access(os.path.join(pkg, 'meters/cmumetersd'), os.X_OK):
             raise SystemExit('package has no Meters daemon: not releasable')
+        if not os.path.isfile(os.path.join(pkg, 'recipes/wl12xx-diag.grow')):
+            raise SystemExit('package has no diagnostic Wi-Fi module recipe: not releasable')
         for root, dirs, fs in os.walk(pkg):
             for f in fs:
                 p = os.path.join(root, f)

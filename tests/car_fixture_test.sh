@@ -24,8 +24,17 @@ cp "$ROOTFS/jci/gui/framework/js/Websockets.js" "$F/jci/gui/framework/js/"
 cp "$ROOTFS/jci/gui/apps/system/js/systemApp.js" "$F/jci/gui/apps/system/js/"
 cp "$ROOTFS/jci/opera/opera_home/opera.ini" "$F/jci/opera/opera_home/"
 cp "$ROOTFS/jci/scripts/stage_1.sh" "$F/jci/scripts/"
+cp -p "$ROOTFS/jci/scripts/start_wifi.sh" "$ROOTFS/jci/scripts/check-config.sh" "$F/jci/scripts/"   # item radio edits both
+WLKO=lib/modules/3.0.35/kernel/drivers/net/wireless/wl12xx/wl12xx.ko   # item radio makes its copy from it
+mkdir -p "$F/$(dirname "$WLKO")"; cp -p "$ROOTFS/$WLKO" "$F/$WLKO"
+mkdir -p "$F/etc/syslog-ng/rules"   # the stock log pattern database (item logquiet adds rules)
+cp -p "$ROOTFS/etc/syslog-ng/rules/rules.xml" "$F/etc/syslog-ng/rules/"
+mkdir -p "$F/jci/gui/common/js"   # the GUI logger's levels (item logquiet: the maintenance app at warn)
+cp -p "$ROOTFS/jci/gui/framework/js/Log.js" "$F/jci/gui/framework/js/"; cp -p "$ROOTFS/jci/gui/common/js/logDefaults.js" "$F/jci/gui/common/js/"
 mkdir -p "$F/jci/carplay"   # the CarPlay service library (item cpidle edits two instructions)
 cp -p "$ROOTFS/jci/carplay/blmjcicarplay.so" "$F/jci/carplay/"
+mkdir -p "$F/jci/usbmgr"   # the USB manager library (item usbquiet: bounded root-hub recovery)
+cp -p "$ROOTFS/jci/usbmgr/svcjciusbmgr.so" "$F/jci/usbmgr/"
 mkdir -p "$F/jci/mmui/uia"   # the MMUI system library (item noradio edits one instruction)
 cp -p "$ROOTFS/jci/mmui/uia/libjciuiasystem.so" "$F/jci/mmui/uia/"
 mkdir -p "$F/jci/vui/plugins"   # the two XM voice plugins (item xmvoice renames them)
@@ -38,7 +47,7 @@ head -8 /proc/meminfo > "$F/proc/meminfo"
 ORIG=$F.orig; mkdir -p "$ORIG"; trap 'rm -rf "$F" "$ORIG"' EXIT
 # private copy of the package: failure tests break recipes, never the shared out/cmutune
 mkdir -p "$F/usb"; cp -r "$PKG" "$F/usb/cmutune"; PKG=$F/usb/cmutune
-for p in jci/sm/sm.conf jci/sm/sm_WCP.conf jci/gui/framework/js/Websockets.js jci/scripts/stage_1.sh data/log/syslog-ng.conf jci/gui/apps/system/js/systemApp.js jci/opera/opera_home/opera.ini jci/mmui/uia/libjciuiasystem.so jci/carplay/blmjcicarplay.so; do
+for p in jci/sm/sm.conf jci/sm/sm_WCP.conf jci/gui/framework/js/Websockets.js jci/scripts/stage_1.sh data/log/syslog-ng.conf jci/gui/apps/system/js/systemApp.js jci/opera/opera_home/opera.ini jci/mmui/uia/libjciuiasystem.so jci/carplay/blmjcicarplay.so jci/usbmgr/svcjciusbmgr.so etc/syslog-ng/rules/rules.xml jci/gui/framework/js/Log.js jci/gui/common/js/logDefaults.js jci/scripts/start_wifi.sh jci/scripts/check-config.sh; do
     mkdir -p "$ORIG/$(dirname "$p")"; cp -p "$F/$p" "$ORIG/$p"
 done
 export CMUTUNE_ROOT=$F
@@ -82,10 +91,28 @@ NR=$F/jci/mmui/uia/libjciuiasystem.so
 check 'phase1 on: no-radio edit in the MMUI library (pinned result, one byte differs, mode kept, original kept)' '[ "$(m5 "$NR")" = "$(want /jci/mmui/uia/libjciuiasystem.so)" ] && [ "$(cmp -l "$ORIG/jci/mmui/uia/libjciuiasystem.so" "$NR" | wc -l)" = 1 ] && [ "$(stat -c %a "$NR")" = "$(stat -c %a "$ORIG/jci/mmui/uia/libjciuiasystem.so")" ] && cmp -s "$F/data_persist/cmu-tune/backup/jci__mmui__uia__libjciuiasystem.so.orig" "$ORIG/jci/mmui/uia/libjciuiasystem.so" && menu | grep -q "^noradio   : on"'
 CPL=$F/jci/carplay/blmjcicarplay.so
 check 'phase1 on: CarPlay idle-wait edit (pinned result, three bytes in two places differ, mode kept, original kept)' '[ "$(m5 "$CPL")" = "$(want /jci/carplay/blmjcicarplay.so)" ] && [ "$(cmp -l "$ORIG/jci/carplay/blmjcicarplay.so" "$CPL" | wc -l)" = 3 ] && [ "$(stat -c %a "$CPL")" = "$(stat -c %a "$ORIG/jci/carplay/blmjcicarplay.so")" ] && cmp -s "$F/data_persist/cmu-tune/backup/jci__carplay__blmjcicarplay.so.orig" "$ORIG/jci/carplay/blmjcicarplay.so" && menu | grep -q "^cpidle    : on"'
+UM=$F/jci/usbmgr/svcjciusbmgr.so; UMO=$ORIG/jci/usbmgr/svcjciusbmgr.so
+check 'phase1 on: bounded root-hub recovery in the USB manager (pinned result, 280 bytes differ, mode kept, original kept)' '[ "$(m5 "$UM")" = "$(want /jci/usbmgr/svcjciusbmgr.so)" ] && [ "$(cmp -l "$UMO" "$UM" | wc -l)" = 280 ] && [ "$(stat -c %a "$UM")" = "$(stat -c %a "$UMO")" ] && cmp -s "$F/data_persist/cmu-tune/backup/jci__usbmgr__svcjciusbmgr.so.orig" "$UMO" && menu | grep -q "^usbquiet  : on"'
+RX=$F/etc/syslog-ng/rules/rules.xml
+check 'phase1 on: CMU TUNE rules in the log pattern database (pinned result, mode kept, original kept)' '[ "$(m5 "$RX")" = "$(want /etc/syslog-ng/rules/rules.xml)" ] && grep -q "cmutune-useless-hub2" "$RX" && [ "$(stat -c %a "$RX")" = "$(stat -c %a "$ORIG/etc/syslog-ng/rules/rules.xml")" ] && cmp -s "$F/data_persist/cmu-tune/backup/etc__syslog-ng__rules__rules.xml.orig" "$ORIG/etc/syslog-ng/rules/rules.xml" && menu | grep -q "^logquiet  : on"'
 check 'phase1 on: XM voice plugins renamed, same bytes, no ".so" name left for the loader' 'xm_hidden && ! ls "$XP" | grep -q "\.so" && menu | grep -q "^xmvoice   : on"'
 check 'phase1 on: meters daemon copied executable (when built)' '[ ! -f "$PKG/meters/cmumetersd" ] || [ -x "$F/data_persist/cmu-tune/meters/cmumetersd" ]'
-check 'phase1 on: only one syslog line differs' '[ "$(awk "NR==FNR {a[FNR]=\$0; next} a[FNR]!=\$0 {c++} END {print c+0}" "$ORIG/data/log/syslog-ng.conf" "$F/data/log/syslog-ng.conf")" = 1 ]'
+# the console line, and the RAM log through the stock user filter f_user with the CMU TUNE pattern
+# rules' "cmutune_quiet" tag (item logquiet; tests/syslog_rules_test.py runs the result in the car's syslog-ng)
+check 'phase1 on: three syslog lines differ (the console, the user filter, the RAM log path)' '[ "$(awk "NR==FNR {a[FNR]=\$0; next} a[FNR]!=\$0 {c++} END {print c+0}" "$ORIG/data/log/syslog-ng.conf" "$F/data/log/syslog-ng.conf")" = 3 ] && grep -qxF "        filter(f_user); destination(d_ram_log);   # cmu-tune" "$F/data/log/syslog-ng.conf" && grep -qF "        not tags(\"cmutune_quiet\")" "$F/data/log/syslog-ng.conf"'
+check 'phase1 on: the GUI logger checks per-app levels on the car, the maintenance app at warn' '[ "$(m5 "$F/jci/gui/framework/js/Log.js")" = "$(want /jci/gui/framework/js/Log.js)" ] && [ "$(m5 "$F/jci/gui/common/js/logDefaults.js")" = "$(want /jci/gui/common/js/logDefaults.js)" ] && grep -q "\"schedmaint\" : \"warn\"" "$F/jci/gui/common/js/logDefaults.js"'
 
+RD=$F/data_persist/cmu-tune/radio
+check 'package: the diagnostic module recipe is there (built with --arm-cc, as the release is)' '[ -f "$PKG/recipes/wl12xx-diag.grow" ] && [ -f "$PKG/recipes/wl12xx-diag.ours" ]'
+RPIN=$(awk '$1 == "md5" {print $3}' "$PKG/recipes/wl12xx-diag.grow" 2>/dev/null)
+check 'phase1 on: the diagnostic module made from the car'"'"'s stock module (pinned md5), the stock module untouched' '[ -n "$RPIN" ] && [ "$(m5 "$RD/wl12xx-diag.ko")" = "$RPIN" ] && cmp -s "$F/$WLKO" "$ROOTFS/$WLKO" && [ ! -e "$RD/wl12xx-diag.ko.new" ] && [ ! -e "$RD/wl12xx-diag.ko.new.tmp" ]'
+check 'phase1 on: the admission record armed (out 0, not retired, both pins)' '[ "$(sed -n 3p "$RD/state")" = out=0 ] && [ "$(sed -n 4p "$RD/state")" = retired=- ] && [ "$(sed -n 5p "$RD/state")" = "stock=$(m5 "$F/$WLKO")" ] && [ "$(sed -n 6p "$RD/state")" = "cand=$RPIN" ]'
+printf 'cmutune-radio 1\nboot=00000001-0000-4000-8000-000000000001\nout=2\nretired=two-unconfirmed\nstock=%s\ncand=%s\n' "$(m5 "$F/$WLKO")" "$RPIN" > "$RD/state"
+printf 'sum=%s\n' "$(md5sum < "$RD/state" | cut -c1-32)" >> "$RD/state"; cp "$RD/state" "$F.rs"
+o=$(menu 3)
+check 'phase1 on again (an update): the record keeps its debts and its retirement' 'cmp -s "$RD/state" "$F.rs"'
+rm -f "$F.rs"
+check 'phase1 on: Wi-Fi start asks the radio selector (pinned results, modes kept, originals kept, selector installed)' '[ "$(m5 "$F/jci/scripts/start_wifi.sh")" = "$(want /jci/scripts/start_wifi.sh)" ] && [ "$(m5 "$F/jci/scripts/check-config.sh")" = "$(want /jci/scripts/check-config.sh)" ] && [ "$(stat -c %a "$F/jci/scripts/start_wifi.sh")" = "$(stat -c %a "$ORIG/jci/scripts/start_wifi.sh")" ] && cmp -s "$F/data_persist/cmu-tune/backup/jci__scripts__start_wifi.sh.orig" "$ORIG/jci/scripts/start_wifi.sh" && cmp -s "$RD/pick" "$PKG/radio-pick" && [ -x "$RD/pick" ] && menu | grep -q "^radio     : on"'
 o=$(menu 3)
 check 'phase1 on twice: idempotent' 'echo "$o" | grep -q "phase1: already on"'
 
@@ -93,9 +120,15 @@ o=$(menu 2)
 check 'profiler off refused while phase1 on' 'echo "$o" | grep -q "turn phase1 off first" && [ "$(m5 "$F/jci/scripts/stage_1.sh")" = "$(want /jci/scripts/stage_1.sh)" ]'
 
 o=$(menu 4)
-for p in jci/sm/sm.conf jci/sm/sm_WCP.conf jci/gui/framework/js/Websockets.js data/log/syslog-ng.conf jci/gui/apps/system/js/systemApp.js jci/opera/opera_home/opera.ini jci/mmui/uia/libjciuiasystem.so jci/carplay/blmjcicarplay.so; do
+for p in jci/sm/sm.conf jci/sm/sm_WCP.conf jci/gui/framework/js/Websockets.js data/log/syslog-ng.conf jci/gui/apps/system/js/systemApp.js jci/opera/opera_home/opera.ini jci/mmui/uia/libjciuiasystem.so jci/carplay/blmjcicarplay.so jci/usbmgr/svcjciusbmgr.so etc/syslog-ng/rules/rules.xml jci/gui/framework/js/Log.js jci/gui/common/js/logDefaults.js jci/scripts/start_wifi.sh jci/scripts/check-config.sh; do
     check "phase1 off: $p byte-identical" "same $p"
 done
+check 'phase1 off: the radio folder (selector, record) is gone with the item' '[ ! -e "$RD" ] && menu | grep -q "^radio     : off"'
+# a stock module that is not the pinned one (another firmware): no copy, no record, the item still on
+echo x >> "$F/$WLKO"
+o=$(menu 3)
+check 'radio on another stock module: no copy made, no record (every boot stock), warned, scripts still edited' 'echo "$o" | grep -q "WARN: radio: diagnostic module not made (not the pinned stock file" && [ ! -e "$RD/wl12xx-diag.ko" ] && [ ! -e "$RD/state" ] && [ -x "$RD/pick" ] && menu | grep -q "^radio     : on"'
+o=$(menu 4); cp -p "$ROOTFS/$WLKO" "$F/$WLKO"
 check 'phase1 off: XM voice plugins back under their names' 'xm_stock && menu | grep -q "^xmvoice   : off"'
 check 'phase1 off: meters link removed' '[ ! -e "$ML" ] && [ ! -L "$ML" ] && menu | grep -q "^meters    : off"'
 
@@ -133,6 +166,24 @@ o=$(menu 4); cp -p "$ORIG/jci/carplay/blmjcicarplay.so" "$CPL"
 o=$(menu 3); mv "$F/data_persist/cmu-tune/backup/jci__carplay__blmjcicarplay.so.orig" "$F.cp.orig"; mv "$F/data_persist/cmu-tune/applied/jci__carplay__blmjcicarplay.so.rec" "$F.cp.rec"
 o=$(menu 4)
 check 'cpidle without a record: adopted (two places reversed), the stock library is back' 'echo "$o" | grep -q "^Phase 1 off" && cmp -s "$CPL" "$ORIG/jci/carplay/blmjcicarplay.so" && [ ! -e "$F/data_persist/cmu-tune/backup/jci__carplay__blmjcicarplay.so.orig" ]'
+# a USB manager library of another firmware or tool (one byte inside the replaced function): refused before
+# anything is written, phase 1 still on
+printf '\377' | dd of="$UM" bs=1 seek=650376 count=1 conv=notrunc 2>/dev/null; cp -p "$UM" "$F.um"
+o=$(menu 3)
+check 'usbquiet on another library: phase 1 on anyway, the file untouched, warned, nothing kept' 'echo "$o" | grep -q "^Phase 1 on" && echo "$o" | grep -q "WARN: usbquiet left as it was (off)" && cmp -s "$UM" "$F.um" && [ ! -e "$F/data_persist/cmu-tune/backup/jci__usbmgr__svcjciusbmgr.so.orig" ] && ! ls "$F/jci/usbmgr" | grep -q cmutune'
+o=$(menu 4); cp -p "$UMO" "$UM"; rm -f "$F.um"
+# the edited USB manager without its record and backup (an older stick's REMOVE): all 23 places reversed
+o=$(menu 3); rm -f "$F/data_persist/cmu-tune/backup/jci__usbmgr__svcjciusbmgr.so.orig" "$F/data_persist/cmu-tune/applied/jci__usbmgr__svcjciusbmgr.so.rec"
+o=$(menu 4)
+check 'usbquiet without a record: adopted (23 places reversed), the stock library is back, nothing kept' 'echo "$o" | grep -q "^Phase 1 off" && cmp -s "$UM" "$UMO" && [ ! -e "$F/data_persist/cmu-tune/backup/jci__usbmgr__svcjciusbmgr.so.orig" ] && [ ! -e "$F/data_persist/cmu-tune/applied/jci__usbmgr__svcjciusbmgr.so.rec" ]'
+# an update from 1.2.10 or older (phase 1 on, the item unknown to it: the stock library, no record):
+# off while phase 1 is on, turned on by the next install, and off again with phase 1
+o=$(menu 3); cp -p "$UMO" "$UM"; rm -f "$F/data_persist/cmu-tune/backup/jci__usbmgr__svcjciusbmgr.so.orig" "$F/data_persist/cmu-tune/applied/jci__usbmgr__svcjciusbmgr.so.rec"
+check 'usbquiet update: off while phase 1 is on' 'menu | grep -q "^usbquiet  : off" && menu | grep -q "^phase1    : on"'
+o=$(menu 3)
+check 'usbquiet update: turned on by the next install' '[ "$(m5 "$UM")" = "$(want /jci/usbmgr/svcjciusbmgr.so)" ] && menu | grep -q "^usbquiet  : on" && ! echo "$o" | grep -q "WARN: usbquiet"'
+o=$(menu 4)
+check 'usbquiet update: off with phase 1' 'cmp -s "$UM" "$UMO" && menu | grep -q "^usbquiet  : off"'
 # the edited library without its record and backup (an older stick's REMOVE deleted them and left the
 # file): the original is rebuilt from the file, so off puts the stock library back
 o=$(menu 3); rm -f "$F/data_persist/cmu-tune/backup/jci__mmui__uia__libjciuiasystem.so.orig" "$F/data_persist/cmu-tune/applied/jci__mmui__uia__libjciuiasystem.so.rec"
@@ -355,7 +406,7 @@ CMUTUNE_POLL_END=0 CMUTUNE_SNAP_AT=0 "$SHELL_BIN" "$F/data_persist/cmu-tune/prof
 log=$(ls "$F"/data_persist/cmu-tune/logs/boot-*.txt 2>/dev/null | head -1)
 check 'profiler: wrote a boot log' '[ -n "$log" ] && grep -q "^schema=1" "$log" && grep -q "^state=stock" "$log" && grep -q "^snapshot_uptime=123.45" "$log"'
 # the earlier lines keep their places and formats; the new ones only add lines
-check 'profiler: header lines and sections as before' '[ "$(head -n 5 "$log" | tr "\n" " ")" = "schema=1 boot=11 boot_id=01234567 state=stock profiler_start=123.45 " ] && [ "$(grep "^--- " "$log" | tr "\n" "|")" = "--- meminfo|--- free|--- rss_kb pid name|--- cpu_ticks pid comm utime stime|--- ps|--- top|--- smctl|--- smevents|" ] && [ "$(grep -n -e "^snapshot_uptime=" -e "^loadavg=" -e "^--- meminfo" "$log" | cut -d: -f2 | cut -c1-8 | tr "\n" " ")" = "snapshot loadavg= --- memi " ]'
+check 'profiler: header lines and sections as before' '[ "$(head -n 5 "$log" | tr "\n" " ")" = "schema=1 boot=11 boot_id=01234567 state=stock profiler_start=123.45 " ] && [ "$(grep "^--- " "$log" | tr "\n" "|")" = "--- meminfo|--- free|--- rss_kb pid name|--- cpu_ticks pid comm utime stime|--- interrupts|--- smp_affinity irq mask|--- ps|--- top|--- smctl|--- smevents|" ] && [ "$(grep -n -e "^snapshot_uptime=" -e "^loadavg=" -e "^--- meminfo" "$log" | cut -d: -f2 | cut -c1-8 | tr "\n" " ")" = "snapshot loadavg= --- memi " ]'
 check 'profiler: no polled milestones, one line says where they are' '! grep -q "^milestone " "$log" && [ "$(grep -c "^milestones=smevents$" "$log")" = 1 ]'
 # no /proc/stat and no stock logs in this fixture: said so, nothing else breaks
 check 'profiler: per-core CPU unavailable is said three times' '[ "$(grep -Ec "^cpu_stat (start|mid|snapshot) 123.45 unavailable$" "$log")" = 3 ]'
@@ -561,12 +612,16 @@ check 'probation: 2, still phase 1' '[ "$(cat "$F/data_persist/cmu-tune/probatio
 check 'probation: meters link there before the rollback' '[ -L "$F/jci/gui/apps/_cmumeters" ]'
 check 'probation: no-radio edit in place before the rollback' '[ "$(m5 "$NR")" = "$(want /jci/mmui/uia/libjciuiasystem.so)" ]'
 check 'probation: XM voice plugins renamed before the rollback' 'xm_hidden'
+printf 'x\n' > "$RD/state"   # an admission record (its content does not matter here)
+check 'probation: radio selector asked by the Wi-Fi start before the rollback' '[ "$(m5 "$F/jci/scripts/start_wifi.sh")" = "$(want /jci/scripts/start_wifi.sh)" ] && [ -x "$RD/pick" ]'
+check 'probation: bounded root-hub recovery in place before the rollback' '[ "$(m5 "$UM")" = "$(want /jci/usbmgr/svcjciusbmgr.so)" ]'
 check 'probation: menus hidden before the rollback' '[ "$(m5 "$F/jci/gui/apps/system/js/systemApp.js")" = "$(want /jci/gui/apps/system/js/systemApp.js)" ]'
 boot
-for p in jci/sm/sm.conf jci/sm/sm_WCP.conf jci/gui/framework/js/Websockets.js data/log/syslog-ng.conf jci/gui/apps/system/js/systemApp.js jci/opera/opera_home/opera.ini jci/mmui/uia/libjciuiasystem.so jci/carplay/blmjcicarplay.so; do
+for p in jci/sm/sm.conf jci/sm/sm_WCP.conf jci/gui/framework/js/Websockets.js data/log/syslog-ng.conf jci/gui/apps/system/js/systemApp.js jci/opera/opera_home/opera.ini jci/mmui/uia/libjciuiasystem.so jci/carplay/blmjcicarplay.so jci/usbmgr/svcjciusbmgr.so jci/scripts/start_wifi.sh jci/scripts/check-config.sh; do
     check "rollback: $p byte-identical" "same $p"
 done
 check 'rollback: XM voice plugins back under their names' 'xm_stock'
+check 'rollback: the radio record and folder gone (every later boot stock)' '[ ! -e "$RD" ]'
 check 'rollback: label stock, probation cleared' '[ "$(cat "$F/data_persist/cmu-tune/state")" = stock ] && [ ! -f "$F/data_persist/cmu-tune/probation" ]'
 check 'rollback: record written' '[ -n "$(ls "$F"/data_persist/cmu-tune/logs/rollback-*.txt 2>/dev/null)" ]'
 check 'rollback: profiler hook kept' '[ "$(m5 "$F/jci/scripts/stage_1.sh")" = "$(want /jci/scripts/stage_1.sh)" ]'
@@ -653,10 +708,22 @@ check 'confirm: no polled milestones (SM events have them)' '! grep -q "^milesto
 check 'confirm: label phase1 in log' 'grep -q "^state=phase1" "$log"'
 
 # stable UI: confirmed after HOLD seconds, past POLL_END if needed
+# (a process, the interrupts and an IRQ mask in the fixture's /proc for the middle read and the snapshot)
+mkdir -p "$F/proc/4242" "$F/proc/irq/62"; echo '4242 (L_jci VBS) S 1 1 1 0 -1 0 0 0 0 0 1004 37 0 0 20 0 1 0 900' > "$F/proc/4242/stat"
+printf '           CPU0       CPU1\n 62:         10         20       GIC  uart\n' > "$F/proc/interrupts"; echo 2 > "$F/proc/irq/62/smp_affinity"
 echo 0 > "$PROB"; : > "$STUB/ps.calls"
 uiboot 1300
 check 'stable UI: confirmed after the hold' 'grep -q "^confirmed 125.00 hold=5 pids=1200 1300" "$log" && [ ! -f "$PROB" ]'
 check 'stable UI: polled once a second until confirmed, then no more' '[ "$(wc -l < "$STUB/ps.calls")" = 7 ]'
+# the middle read: every process's CPU so far (one pass over /proc/*/stat), and in the snapshot the
+# interrupts per CPU and each IRQ's allowed cores (shapes of the car's /proc: kernel 3.0 stat, interrupts)
+checkv 'profiler: per-process ticks at the middle read' 'grep -qx "ticks_mid 4242 L_jci_VBS 1004 37" "$log" && grep -q "^ticks_mid_at=" "$log" && [ "$(grep -n -e "^cpu_stat mid" -e "^ticks_mid 4242" "$log" | cut -d: -f2 | cut -d" " -f1 | tr "\n" " ")" = "cpu_stat ticks_mid " ]' 'grep -e "^cpu_stat" -e "^ticks_mid" "$log"'
+checkv 'profiler: interrupts per CPU and the IRQ masks in the snapshot' 'grep -q "^ 62: *10 *20 *GIC *uart$" "$log" && grep -qx "62 2" "$log"' 'sed -n "/^--- interrupts/,/^--- ps/p" "$log"'
+# boot.sh moves itself (the profiler, the Meters daemon) off the stock service's core 0 to core 1
+# (BusyBox 1.19.2 taskset -p, run under qemu: the child keeps nice 19 and gets core 1); the record
+# says the profiler's niceness, last core and allowed cores
+checkv 'boot.sh: the profiler runs on core 1, its niceness and cores in the record' \
+    'grep -Eq "^profiler_sched nice=-?[0-9]+ cpu=1 cpus=1$" "$log"' 'grep "^profiler_sched" "$log"'
 
 # screen confirmed by a button press (menu 7, used by the touch screen)
 echo 1 > "$PROB"; o=$(menu 7)
@@ -754,10 +821,10 @@ else
     check 'unreadable inputs: kernel log and GStreamer sources not found' 'grep -qx "kernel_log=not_found" "$log" && ! grep -q "^usb_" "$log" && grep -qx "root_home=not_found" "$log" && grep -qx "gst_registry=not_found" "$log" && grep -qx "gst_child_cpu carplayd not_found" "$log" && grep -qx "gst_child_cpu aap_service not_found" "$log"'
 fi
 chmod 644 "$F/proc/stat" "$RL"/log_000[01].tar.gz "$RL/log" "$F/etc/passwd"
-rm -rf "$F/var" "$F/proc/stat" "$F/etc" "$F/home" "$F/proc/600" "$F/proc/601" "$STUB/dmesg" "$STUB/dmesg.txt"
+rm -rf "$F/var" "$F/proc/stat" "$F/etc/passwd" "$F/home" "$F/proc/600" "$F/proc/601" "$STUB/dmesg" "$STUB/dmesg.txt"
 
 o=$(menu 4 2)
-for p in jci/sm/sm.conf jci/sm/sm_WCP.conf jci/gui/framework/js/Websockets.js data/log/syslog-ng.conf jci/scripts/stage_1.sh jci/mmui/uia/libjciuiasystem.so jci/carplay/blmjcicarplay.so; do
+for p in jci/sm/sm.conf jci/sm/sm_WCP.conf jci/gui/framework/js/Websockets.js data/log/syslog-ng.conf jci/scripts/stage_1.sh jci/mmui/uia/libjciuiasystem.so jci/carplay/blmjcicarplay.so jci/usbmgr/svcjciusbmgr.so; do
     check "final off: $p byte-identical" "same $p"
 done
 
@@ -848,7 +915,7 @@ rm -rf "$F/proc/mounts" "$F/proc/4242" "$F/proc/4243" "$F/proc/4244" "$F/fakemou
 
 # ---- 8: delete everything CMU TUNE keeps on the CMU (the second half of REMOVE, car/touch.sh)
 B=$F/data_persist/cmu-tune
-all_same() { for p in jci/sm/sm.conf jci/sm/sm_WCP.conf jci/gui/framework/js/Websockets.js jci/scripts/stage_1.sh data/log/syslog-ng.conf jci/gui/apps/system/js/systemApp.js jci/opera/opera_home/opera.ini jci/mmui/uia/libjciuiasystem.so jci/carplay/blmjcicarplay.so; do same "$p" || return 1; done; xm_stock; }
+all_same() { for p in jci/sm/sm.conf jci/sm/sm_WCP.conf jci/gui/framework/js/Websockets.js jci/scripts/stage_1.sh data/log/syslog-ng.conf jci/gui/apps/system/js/systemApp.js jci/opera/opera_home/opera.ini jci/mmui/uia/libjciuiasystem.so jci/carplay/blmjcicarplay.so jci/usbmgr/svcjciusbmgr.so; do same "$p" || return 1; done; xm_stock; }
 o=$(menu 1 3)
 o=$(menu 8)
 check 'delete all: refused while installed, nothing deleted' 'echo "$o" | grep -q "FAIL: profiler is on; nothing deleted" && [ -f "$B/boot.sh" ] && [ -f "$B/installed-version" ]'

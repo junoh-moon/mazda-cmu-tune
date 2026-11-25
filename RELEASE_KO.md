@@ -55,6 +55,7 @@ ZIP의 레시피에 순정 코드 몇 줄이 들어 있으므로, 공개 여부�
    - `python3 -I tests/release_zip_test.py`, `python3 -I tests/release_build_test.py`
    - `AWKS="awk|busybox awk|<차 BusyBox 1.19.2> awk" sh tests/recipe_test.sh <차량 /jci/sm 폴더> <펌웨어 rootfs>`: 차의 awk는 펌웨어의 `/bin/busybox`를 qemu-arm으로 돌립니다(`qemu-arm-static -L <rootfs> <rootfs>/bin/busybox`)
    - `sh tests/car_fixture_test.sh <차량 /jci/sm 폴더> <펌웨어 rootfs>`
+   - `python3 -I tests/usbquiet_test.py <펌웨어 rootfs> <qemu-arm> <m3 툴체인 gcc>`: 항목 `usbquiet`의 순정·수정 USB 관리자를 qemu-user로 나란히 돌림(`release.sh unified`의 `usbquiet`)
    - `sh tests/touch_fixture_test.sh <같은 인자>`
    - `sh tests/aatouch_test.sh <같은 인자> <third_party/oem-aa-mod 폴더>`
    - `python3 tests/meters_daemon_test.py`, `node tests/meters_gui_test.js`

@@ -30,6 +30,12 @@ OUT=$ROOT/tmp/cmutune-touch.$$.out
 answer=0
 
 [ -n "$ROOT" ] || mount -o rw,remount "$USB" 2>/dev/null || :
+# Both cores for this script and everything it starts (the menu, AA DR's export, the dialogs): the
+# stock update scanner starts it on core 0 only, which the boot and a drive keep 84-100 % busy
+# (core 1: 38-87 % idle; SAVE LOGS of 2026-11-24 ran 113 s on core 0). Both cores rather than core 1
+# alone: the owner waits for these screens, and core 1 also draws the screen (the browser) and runs
+# Android Auto; the kernel moves the work to whichever core is free. A failure changes nothing.
+taskset -p 0x03 $$ >/dev/null 2>&1 || :
 log_line() { printf '%s\n' "$1" >> "$LOG" 2>/dev/null || :; }
 log_block() { { printf '== %s\n' "$1"; awk 1 "$2"; } >> "$LOG" 2>/dev/null || :; }   # awk 1: end with a newline
 
@@ -45,11 +51,24 @@ NO_DIALOG=0; [ ! -f "$USB/CMUTUNE-RESTORE" ] || NO_DIALOG=1
 
 # Without dialogs (NO_DIALOG=1) a screen is only logged and every question gets the safe answer.
 no_screen() { [ "$NO_DIALOG" = 1 ] || return 1; log_line "screen not shown: $1"; answer=0; }
-dismiss() { [ "$NO_DIALOG" = 1 ] || killall -q "${DIALOG##*/}" 2>/dev/null || :; }
+# The progress window is this script's own child: closed and reaped by its PID (a close by name
+# could close another tool's dialog). One that had already ended by itself with an error did not
+# show: logged. (kill also "succeeds" on a child that ended and is not reaped yet: its exit status
+# tells, 143 = closed here by TERM.)
+PROG_PID=; PROG_TEXT=
+dismiss() {
+    [ -n "$PROG_PID" ] || return 0
+    kill "$PROG_PID" 2>/dev/null
+    wait "$PROG_PID" 2>/dev/null; pg_rc=$?
+    pg_b='\'   # its first line: up to the first backslash (BusyBox 1.19 ash needs it quoted in the pattern)
+    case "$pg_rc" in 0|143) ;; *) log_line "progress: window ended by itself (exit $pg_rc): ${PROG_TEXT%%"$pg_b"*}";; esac
+    PROG_PID=
+}
 show_progress() {
     ST_KEEP=no; ! no_screen "$1" || return 0
     dismiss
     "$DIALOG" --info --title="$TITLE" --text="$1" --no-cancel >/dev/null 2>&1 &
+    PROG_PID=$!; PROG_TEXT=$1
 }
 ask_two() {   # left returns 0 (safe), right returns 1
     ST_KEEP=no; ! no_screen "$1" || return 0
@@ -464,7 +483,26 @@ waa_rows() {
 #   mismatch     installed and healthy, registered for other sm files
 #   unknown      installed, and a stop cannot be ruled out (stopped, cut off, not ready, too old to
 #                report, one-boot); DRH_WHY says which
+# What AA DR's check (rebaseline.sh --check, its guard) reads, as inode, size and time of each file
+# (any writer's change shows), with the two pinned sm files and the boot. Read before the check.
+dr_fp() {
+    { sm_sum; boot_id; stat -c '%i %s %Y %n' "$MX5" "$MX5"/* "$MX5"/guard/* "$MX5"/tools/* "$MX5/logs/bt-fail" \
+        "$ROOT"/tmp/mx5dr* "$ROOT/data_persist/.mx5dr-install-lock" "$WAA_DIR" "$WAA_DIR"/* 2>/dev/null; } | md5sum | cut -d' ' -f1
+}
+# At the INSTALL press the plan and the start snapshot (and a REINSTALL's log save) read AA DR's
+# state within seconds of each other (2-3 checks of 1-2 s each on the car, touch log of
+# 2026-11-24). From the plan until the first step changes anything (DRH_REUSE=yes) a later reading
+# uses the plan's when nothing it reads changed meanwhile.
+DRH_REUSE=no; DRH_FP=
 dr_health() {
+    if [ "$DRH_REUSE" = yes ] && [ -n "$DRH_FP" ] && [ "$(dr_fp)" = "$DRH_FP" ]; then
+        DRH=$DRH_KEPT; DRH_WHY=$DRH_WHY_KEPT; log_line "press: AA DR reading reused ($DRH)"; return 0
+    fi
+    DRH_FP=; [ "$DRH_REUSE" != yes ] || DRH_FP=$(dr_fp)
+    dr_health_read
+    DRH_KEPT=$DRH; DRH_WHY_KEPT=$DRH_WHY
+}
+dr_health_read() {
     DRH_WHY=
     if ! mx5dr_installed; then
         if mx5dr_pending; then DRH=interrupted; else DRH=absent; fi; return 0
@@ -560,7 +598,7 @@ step_fail() {
     # five lines at most: the notes that fit below, the most urgent first
     fl=$(printf '%s' "$what" | awk '{n += gsub(/\\n/, "")} END {print n + 1}'); fl=$((fl + 2))   # lines so far
     for n in "$([ "$mixed" = no ] || echo 'CMU TUNE files mixed: use FIX.')" "$DR_NOTE" \
-             "$([ "${DR_EXPORTED:-no}" != yes ] || ! mx5dr_installed || echo 'AA DR paused until a restart.')"; do
+             "$([ "${DR_EXPORTED:-no}" != yes ] || ! mx5dr_installed || { if [ "${DR_FIN:-}" = 0 ]; then echo 'AA DR paused until a restart.'; else echo 'AA DR pause not confirmed.'; fi; })"; do
         [ -n "$n" ] && [ "$fl" -lt 5 ] || continue
         what="$what\n$n"; fl=$((fl + 1))
     done
@@ -622,14 +660,18 @@ dr_apply() {
 aa_ok() { note_ro; menu_said "$1"; }   # the AA TOUCH script's last run ($OUT) finished
 
 do_all() {   # $1 = reinstall (TOOLS) or empty (INSTALL)
+    # at once on the press: the checks below take 10-20 s at boot (nothing changes before the plan)
+    show_progress 'Checking the car before\ninstalling...'
     ! waa_hold || return 0   # these steps can restart the CMU (TouchTune's own restart too)
+    DRH_REUSE=yes; DRH_FP=
     # the car may have changed while the screen was open (AA DR can stop itself at any time):
     # plan again from the car as it is now, and refuse what the new plan refuses; the start
     # snapshot below uses the same reading of the menu's status page
     ST_KEEP=no; plan "${1:-}"; ST_KEEP=yes
-    if [ -n "$BLOCK" ]; then cannot "$BLOCK"; return 0; fi
+    if [ -n "$BLOCK" ]; then DRH_REUSE=no; cannot "$BLOCK"; return 0; fi
     # what the screen offered was done meanwhile: no step and no restart (adv14 D1)
     if [ "$TODO" = 0 ]; then
+        DRH_REUSE=no
         log_line 'install: nothing left to do at the press'
         note 'Nothing to install.\nEverything is up to date.\nNothing was changed.'; return 0
     fi
@@ -637,7 +679,8 @@ do_all() {   # $1 = reinstall (TOOLS) or empty (INSTALL)
     ct_was=$p1   # to_original below sets p1; this keeps what the car had when INSTALL was pressed
     snap > "$OUT.snap0"; ST_KEEP=no; log_block 'install: start' "$OUT.snap0"   # what every failure is compared with
     # REINSTALL of an AA DR that is not running normally: its logs first, before anything changes
-    case "$DR_DO" in update|repair) dr_save_first || { step_fail AA_DR logs_not_saved; return 0; };; esac
+    case "$DR_DO" in update|repair) dr_save_first || { DRH_REUSE=no; step_fail AA_DR logs_not_saved; return 0; };; esac
+    DRH_REUSE=no; DRH_FP=   # the steps below change the car: every later reading is a new one
     STEPS=
     [ "$AT_DO" = add ] && STEPS="$STEPS AA_TOUCH"
     case "$CT_DO" in add|update) STEPS="$STEPS CMU_TUNE";; *) [ "$AT_DO" = add ] && [ "$ct_was" = on ] && STEPS="$STEPS CMU_TUNE";; esac
@@ -965,9 +1008,15 @@ not_in() { awk -v b="$1" 'BEGIN { n = split(b, a, "\n"); for (i = 1; i <= n; i++
 
 # AA DR's own export (trial 3) into $1/aa-dr; 0 only when this run left a finished archive with its
 # .sha256 (its menu 3 ends with exit 0 whatever happened, so the archive is the proof).
+# Its separate outcomes (each its line's value when the line is there exactly once, else empty):
+# DR_FIN (finish_exit: 0 = the capture stopped, AA DR paused until a restart), DR_EXP (export_exit),
+# DR_PRUNE (prune_exit: 0 = the exported journals left the CMU; otherwise they stay there).
+dr_field() { awk -v k="$1=" 'index($0, k) == 1 {n++; v = substr($0, length(k) + 1)} END {if (n == 1) print v}' "$OUT"; }
 mx5dr_export() {
     before=$(ls "$USB"/mx5dr-logs-* 2>/dev/null)
     run_trial 3 || :
+    DR_FIN=$(dr_field finish_exit); DR_EXP=$(dr_field export_exit); DR_PRUNE=$(dr_field prune_exit)
+    log_line "save: aa-dr finish=${DR_FIN:-none} export=${DR_EXP:-none} prune=${DR_PRUNE:-none}"
     # a wireless save is complete only when trial 3 reports all three (stop joined, exported, verified)
     if [ "${WAA_EV:-no}" = yes ]; then
         WAA_SAVE=incomplete
@@ -989,6 +1038,13 @@ logs_dir() {
     mkdir -p "$d" && echo "$d"
 }
 
+# How long AA DR's export takes, from what it keeps on the CMU now (its logs and the wireless
+# folder): about 9 s per MB (SAVE LOGS of 2026-11-24: 113 s for 12.2 MB). Prints the screen words.
+save_eta() {
+    se_kb=$(du -sk "$MX5/logs" "$WAA_DIR" 2>/dev/null | awk '{s += $1} END {print s + 0}')
+    se_s=$((se_kb * 9 / 1024))
+    if [ "$se_s" -lt 60 ]; then echo 'Under a minute.'; else echo "About $(((se_s + 59) / 60)) min."; fi
+}
 # SAVE LOGS: CMU TUNE (menu 5) and AA DR (trial 3) into one folder logs-<date>/ on the USB.
 # AA DR's export stops it for this drive (its own rule), so a RESTART is offered after.
 do_save_all() {
@@ -1028,7 +1084,10 @@ do_save_all() {
     # press away again: the stick stays in
     dir=$(logs_dir) || { note 'Saving logs did not finish:\nthe USB is not writable.'; [ "$WAA_EV" = no ] || WAA_HELD=yes; return 0; }
     ct=failed; dr=skipped; dr_ran=0
-    show_progress 'Saving logs...\n\nCMU TUNE  saving\nAA DR     waiting'
+    # the window names the step under way and an honest time, renewed as the steps finish
+    dr_todo=no; ! { mx5dr_installed && mx5dr_present; } || dr_todo=yes
+    if [ "$dr_todo" = yes ]; then eta=$(save_eta); dw=waiting; else eta='Under a minute.'; dw=skipped; fi
+    show_progress "Saving logs. $eta\nKeep the USB in.\n\nCMU TUNE  saving\nAA DR     $dw"
     before=$(ls -d "$USB"/cmutune-logs/save-* 2>/dev/null)
     if run_menu 5 && grep -q 'Copied [0-9]* logs to USB' "$OUT"; then
         # the one folder this save made (menu 5 takes the first free number, not the highest)
@@ -1044,12 +1103,20 @@ do_save_all() {
         esac
     fi
     if mx5dr_installed && mx5dr_present; then
-        show_progress "Saving logs...\n\nCMU TUNE  $ct\nAA DR     saving"
-        dr_ran=1; dr=failed; mx5dr_export "$dir" && dr=saved
+        eta=$(save_eta)
+        show_progress "Saving logs. $eta\nKeep the USB in.\n\nCMU TUNE  $ct\nAA DR     saving"
+        # saved: its archive is here and its export said it finished; unchecked: an archive came,
+        # but the export did not say it finished
+        dr_ran=1; dr=failed; DR_FIN=
+        if mx5dr_export "$dir"; then if [ "$DR_EXP" = 0 ]; then dr=saved; else dr=unchecked; fi; fi
     fi
     sync
     log_line "save: $dir cmu-tune=$ct aa-dr=$dr"
-    msg="Saved to $(basename "$dir")\nCMU TUNE  $ct\nAA DR     $dr"
+    case "$ct:$dr" in
+        failed:*|*:failed|*:unchecked) msg="Incomplete: $(basename "$dir")";;
+        *) msg="Saved to $(basename "$dir")";;
+    esac
+    msg="$msg\nCMU TUNE  $ct\nAA DR     $dr"
     if [ "$WAA_EV" = yes ]; then
         log_line "save: wireless=${WAA_SAVE:-incomplete}"
         # a skipped or failed AA DR save never verified the wireless stop: no restart offer
@@ -1065,8 +1132,11 @@ do_save_all() {
         ask_two "$msg\nWireless logs saved.\nAA DR paused until a restart." LATER RESTART || answer=$?
         [ "$answer" = 1 ] && do_restart
     elif [ "$dr_ran" = 1 ]; then
+        # paused only when its capture stopped (finish_exit=0); otherwise not said as done
         answer=0
-        ask_two "$msg\nAA DR paused until a restart (one\nthat had stopped needs REINSTALL)." LATER RESTART || answer=$?
+        if [ "$DR_FIN" = 0 ]; then w_text='AA DR paused until a restart (one\nthat had stopped needs REINSTALL).'
+        else w_text='AA DR pause not confirmed. Restart\nnow to be sure.'; fi
+        ask_two "$msg\n$w_text" LATER RESTART || answer=$?
         [ "$answer" = 1 ] && do_restart
     else note "$msg"; fi
 }
@@ -1105,7 +1175,7 @@ do_tools() {   # return 1 = BACK to More
 }
 
 optional_left_screen() {
-    for k in 'menus     :' 'cache     :' 'meters    :' 'xmvoice   :' 'noradio   :' 'cpidle    :'; do
+    for k in 'menus     :' 'cache     :' 'meters    :' 'xmvoice   :' 'noradio   :' 'cpidle    :' 'logquiet  :' 'usbquiet  :' 'radio     :'; do
         case "$(state "$k")" in on|mixed) return 0;; esac
     done
     return 1
@@ -1118,7 +1188,7 @@ optional_left_screen() {
 # when something changed and everything is back (as FIX).
 restore_snapshot() {   # what the menu reports for every item, and the two pinned sm files
     run_menu > /dev/null 2>&1
-    awk '/^(profiler|phase1|console|menus|cache|meters|xmvoice|noradio|cpidle) *:/ {sub(/ *\(.*$/, ""); printf "%s;", $0}' "$OUT"
+    awk '/^(profiler|phase1|console|menus|cache|meters|xmvoice|noradio|cpidle|logquiet|usbquiet|radio) *:/ {sub(/ *\(.*$/, ""); printf "%s;", $0}' "$OUT"
     sm_sum
 }
 no_dialog_restore() {
@@ -1756,6 +1826,8 @@ waa_residue_first() {
 }
 
 main_menu() {
+    # a window at once: the readings below take 10-20 s at boot; they only read
+    show_progress 'Checking the car...\n\nNothing changes until you press a\nbutton.'
     # one reading of the car for everything up to the first screen (the first plan too)
     ST_KEEP=no; fw=$(state 'firmware  :'); ST_KEEP=yes
     p1=$(state 'phase1    :')
@@ -1845,7 +1917,7 @@ log_line "touch: started $(date 2>/dev/null) uptime=$(uptime_s)"
 # the environment the stock scanner starts us in (names only; a few values), for starting these
 # screens from a daemon of our own later
 { read -r t_pc < "/proc/$PPID/comm"; } 2>/dev/null
-log_line "touch: env names=$(env | awk -F= '/^[A-Za-z_][A-Za-z0-9_]*=/ {printf "%s%s", s, $1; s = " "}') XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR-unset} WAYLAND_DISPLAY=${WAYLAND_DISPLAY-unset} HOME=${HOME-unset} PATH=${PATH-unset} cwd=$(pwd) parent=${t_pc:-?}"
+log_line "touch: env names=$(env | awk -F= '/^[A-Za-z_][A-Za-z0-9_]*=/ {printf "%s%s", s, $1; s = " "}') XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR-unset} WAYLAND_DISPLAY=${WAYLAND_DISPLAY-unset} HOME=${HOME-unset} PATH=${PATH-unset} cwd=$(pwd) parent=${t_pc:-?} cpus=$(awk '$1 == "Cpus_allowed_list:" {print $2}' /proc/$$/status 2>/dev/null)"
 START_SUM=$(sm_sum)
 ROOT_RW_AT_START=no; root_is_rw && ROOT_RW_AT_START=yes
 if [ "$NO_DIALOG" = 1 ]; then no_dialog_restore

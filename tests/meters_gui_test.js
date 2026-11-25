@@ -169,7 +169,7 @@ function makeFramework() {
 
   // opened: the tap at once, the result 3 s after MMUI's context change
   tap(); advance(0);
-  check(notes.length === 1 && notes[0][0] === 'ws://127.0.0.1:52764/hook' && notes[0][1] === 'tap n=1 app=system active=0',
+  check(notes.length === 1 && notes[0][0] === 'ws://127.0.0.1:52764/hook' && notes[0][1] === 'tap n=1 app=system active=0 top=-',
     `diagnostics: the tap is reported at once (${JSON.stringify(notes)})`);
   notes.length = 0;
   advance(300);
@@ -186,6 +186,11 @@ function makeFramework() {
     `diagnostics: opened, with what MMUI sent and the app shown (${t})`);
   advance(10000);
   check(texts().length === 0, 'diagnostics: no timeout line after an opened selection');
+  // a Back while our screen is current: when it came, from the context change that opened it
+  env.fw.common.handleControllerEvent('goBack', false); advance(0);
+  t = texts();
+  check(t.length === 1 && t[0] === 'back ms=13000', `diagnostics: a Back on our screen is reported with its time (${t})`);
+  check(env.sent.ctrl.pop() === 'goBack', 'diagnostics: and the Back goes on to the stock handling as before');
 
   // MMUI does not answer: timeout after 10 s, with whatever else arrived
   env.setCurrent('system');
@@ -196,7 +201,7 @@ function makeFramework() {
   env.fw.routeMmuiMsg({ msgType: 'msg', uiaId: 'vdt', msgId: 'Bad "id"\n' });    // the proxy app's are, made log-safe
   advance(8999);
   t = texts();
-  check(t.length === 1 && t[0] === 'tap n=2 app=system active=0', `diagnostics: second tap counted (${t})`);
+  check(t.length === 1 && t[0] === 'tap n=2 app=system active=0 top=system', `diagnostics: second tap counted (${t})`);
   advance(1);
   t = texts();
   check(t.length === 1 && t[0] === 'timeout app=system seen=1000:c:system.Applications,1000:m:Bad??id?? held=- seq=-/-',
@@ -208,8 +213,8 @@ function makeFramework() {
   // a second tap before the first one resolved closes the first report
   tap(); advance(2000); tap(); advance(0);
   t = texts();
-  check(t.length === 3 && t[0] === 'tap n=3 app=system active=0' && t[1] === 'again ms=2000 app=system seen=- held=- seq=-/-' &&
-    t[2] === 'tap n=4 app=system active=0', `diagnostics: a repeated tap ends the earlier report (${t})`);
+  check(t.length === 3 && t[0] === 'tap n=3 app=system active=0 top=system' && t[1] === 'again ms=2000 app=system seen=- held=- seq=-/-' &&
+    t[2] === 'tap n=4 app=system active=0 top=system', `diagnostics: a repeated tap ends the earlier report (${t})`);
   // many messages: 8 are listed, the rest counted
   for (let k = 0; k < 15; k++) env.fw.routeMmuiMsg({ msgType: 'ctxtChg', uiaId: 'system', ctxtId: 'C' + k });
   advance(10000);
@@ -304,10 +309,19 @@ function el() {
   }
   function redraw() { t._onScreen = null; }   // the next frame paints anyway (to read a screen that did not change)
   advance(100);
-  check(calls.fillText.indexOf('--') >= 0, 'no data yet -> "--"');
+  // until the first frame the page says it is connecting, not dashes (a first open took 2 s on the car)
+  check(calls.fillText.indexOf('connecting\u2026') >= 0 && calls.fillText.indexOf('--') < 0, 'no data yet -> "connecting\u2026", no dashes');
   function feed(d) { ws.onmessage({ data: JSON.stringify(d) }); }
   const full = { t: 1, smdb: 1, live: 1, v: 64.21, rpm: 7250, gear: 4, ay: 0.48, ax: -0.3, thr: 94, brk: 12, ct: 92, it: 30, ot: 21, volt: null, scale: 1 };
+  ws.onopen(); advance(100);
+  calls.fillText.length = 0; feed(full); advance(300);
+  check(calls.fillText.indexOf('connecting\u2026') < 0, 'the first frame replaces "connecting\u2026"');
+  // the first painted frame is reported once: ms from the screen's start, and to the socket opening
+  const ff = ws.sent.filter((x) => /^\{"first_frame":/.test(x));
+  check(ff.length === 1 && /^\{"first_frame":\d+,"ws_ms":100\}$/.test(ff[0]) && JSON.parse(ff[0]).first_frame >= 200,
+        `first_frame reported once with the socket's time (${ff})`);
   feed(full); advance(300);
+  check(ws.sent.filter((x) => /^\{"first_frame":/.test(x)).length === 1, 'first_frame: once per screen');
   calls.fillText.length = 0; redraw(); feed(full); advance(40);
   check(calls.fillText.indexOf('64') >= 0 && calls.fillText.indexOf('0.48') >= 0, 'DRIVE shows speed 64 and LAT 0.48');
   check(calls.fillText.indexOf('−0.30') >= 0, 'LONG -0.30 shown with a minus sign');
@@ -640,6 +654,14 @@ function el() {
   calls.fillText.length = 0; advance(40);
   check(calls.fillText.indexOf('RPM') >= 0 && calls.fillText.indexOf('SHIFT BEEP') < 0, 'released: the rpm readout is back');
   check(vm.runInContext('CMUMETERS.page', ctx) === 1, 'dragging the mark does not swipe the page');
+  // a drag whose moves never arrived (press on the mark, release 200 px away): still a drag, saved, no
+  // panel (codex 2026-11-25: the panel opened and nothing was saved)
+  const mx3 = 24 + 3000 / 8000 * 752, x5 = 24 + 5000 / 8000 * 752;
+  L.mousedown({ clientX: mx3, clientY: 90 }); L.mouseup({ clientX: x5, clientY: 90 });
+  check(t.panel === false && ws.sent[ws.sent.length - 1] === '{"set":1,"shift":5000}' && t.model.cfg.shift === 5000,
+        `drag without move events: saved at the release (${ws.sent[ws.sent.length - 1]}), no panel (${t.panel})`);
+  L.mousedown({ clientX: x5, clientY: 90 }); L.mouseup({ clientX: mx3, clientY: 90 });
+  check(t.model.cfg.shift === 3000 && t.panel === false, 'and back to 3,000 the same way');
   live(1000, { shift: 7000 }); advance(50);
   check(t.model.cfg.shift === 3000, 'the local change wins over an old echo for a while');
   // plan A: tap the mark -> panel; + and the knob change it; BEEP toggles; outside closes
@@ -809,6 +831,15 @@ function el() {
     check(vm.runInContext('CMUMETERS.page', ctx) === 5, 'FUEL -> QUIET');
     t.handleControllerEvent('ccw'); t.handleControllerEvent('ccw');
     check(vm.runInContext('CMUMETERS.page', ctx) === 3, 'FUEL <- VITALS');
+    // QUIET draws no page dots: their places do nothing there (codex 2026-11-25: invisible targets);
+    // swipe, knob and BACK still work
+    vm.runInContext('CMUMETERS.page = 5', ctx);
+    touch(350, 462, 350, 462); touch(370, 462, 370, 462);   // where DRIVE's and ENGINE's dots are on the other pages
+    check(vm.runInContext('CMUMETERS.page', ctx) === 5, 'QUIET: taps where the page dots are elsewhere do not change the page');
+    goBack.length = 0; touch(50, 460, 52, 458);
+    check(goBack.length === 1, 'QUIET: BACK still works');
+    touch(300, 240, 520, 230, 200);
+    check(vm.runInContext('CMUMETERS.page', ctx) === 4, 'QUIET: a swipe still changes the page');
     vm.runInContext('CMUMETERS.page = 0', ctx);
     void dim;
   }
@@ -1055,6 +1086,7 @@ function el() {
 // 8 x 8 corner (enough for the check at opening: fillRect, translate, clip, drawImage, getImageData) and
 // failures injected per call. pixels: 'ok' (read back right), 'none' (not readable, as the mock above),
 // 'wrong' (a copy with a negative offset draws nothing).
+function K_page(e, page) { e.K.page = e.K.PAGES.indexOf(page); }   // the page switched while the screen is open
 function meters(opts) {
   opts = opts || {};
   let clock = 9000000;
@@ -1204,8 +1236,15 @@ function meters(opts) {
   let e = meters({ pixels: 'ok' }); e.open('DRIVE');
   check(e.K.gfx.TRACE === null && e.K.gfx.DRIVE === null && e.K.gfx.checked === true && e.t._gfxName('TRACE') === 'layer',
         `opening check: the copy read back right -> off-screen path ("layer") (${JSON.stringify(e.K.gfx)})`);
+  // made when a page first needs them (codex 2026-11-25: 3.2 MB made and unused on the other pages)
+  check(e.live().length === 1 && e.bytes() === KB(800, 480),
+        `off-screen canvases on DRIVE: one 800 x 480 background (${e.bytes()} bytes); the check's three 4 x 2 canvases freed`);
+  e.frame(); K_page(e, 'TRACE'); e.advance(50);
   check(e.live().length === 3 && e.bytes() === KB(800, 480) + 2 * KB(622, 344),
-        `off-screen canvases while open: one 800 x 480 background and two 622 x 344 plot layers = ${e.bytes()} bytes (before: one 800 x 480 cache = ${KB(800, 480)}); the check's three 4 x 2 canvases freed`);
+        `off-screen canvases once TRACE is shown: the background and two 622 x 344 plot layers = ${e.bytes()} bytes`);
+  e = meters({ pixels: 'ok' }); e.open('FUEL'); e.frame(); e.advance(500);
+  check(e.live().length === 0 && e.K.gfx.checked === true, `FUEL: the check runs, no off-screen canvas is made (${e.live().length})`);
+  e = meters({ pixels: 'ok' }); e.open('DRIVE');
   e = meters({ pixels: 'none' }); e.open('DRIVE');
   check(e.K.gfx.TRACE === null && e.K.gfx.DRIVE === null && e.K.gfx.checked === false && e.t._gfxName('TRACE') === 'layer/unchecked',
         'opening check: pixels not readable -> off-screen path on exceptions only ("layer/unchecked")');
@@ -1344,11 +1383,11 @@ function meters(opts) {
   let ok = true;
   for (let k = 0; k < 20; k++) {
     e.open(k % 2 ? 'TRACE' : 'DRIVE', 60); e.hist(); e.drive(300);
-    if (e.live().length !== 3) ok = false;
+    if (e.live().length !== (k % 2 ? 3 : 1)) ok = false;
     e.t.cleanUp();
     if (e.live().length !== 0) ok = false;
   }
-  check(ok && e.canvases.filter((c) => !c.screen).length === 20 * 6, `20 opens and closes: 3 off-screen canvases while open, none left after each close (${e.canvases.length} made, ${e.live().length} alive)`);
+  check(ok && e.canvases.filter((c) => !c.screen).length === 10 * 6 + 10 * 4, `20 opens and closes: 3 off-screen canvases while TRACE is open, 1 on DRIVE, none left after each close (${e.canvases.length} made, ${e.live().length} alive)`);
 }
 {
   // (f) the off-screen path against the direct drawing, same input: the same paints and, at each, the same texts

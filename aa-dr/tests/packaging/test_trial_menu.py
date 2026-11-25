@@ -486,6 +486,8 @@ class TrialMenuTests(unittest.TestCase):
         # Lazy previous-product-boot token (fourth fix): an idle boot no
         # longer swaps it, so an installation (possibly after days without
         # the package) removes it; the next boot refuses every older record.
+        # Here the token names the installing boot itself (not a standing
+        # chain, see the next test), and menu 1 installs OBSERVE.
         # The stored record itself stays; the worker-boot file stays on menu
         # 1 (a running worker may use it) and is removed by menu 4.
         self.fixture.run_script('install.sh')
@@ -514,6 +516,108 @@ class TrialMenuTests(unittest.TestCase):
         result = self.menu('1\n0\n')
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertTrue(token.is_dir())
+
+    def test_upgrade_install_keeps_the_token_of_a_standing_garage_chain(self):
+        # validation/G3_INSTALL_KEEP_2026-11-25.md (car log 2026-11-24, boot 72):
+        # a BETA upgrade INSTALL keeps logs/g3-last-start only when this boot's
+        # own garage-on worker started (g3-worker-boot names this boot), the
+        # token still names an earlier boot (this boot did not move 2 m, was
+        # not blind and wrote no record of its own) and the record on disk is
+        # that boot's parked S with a heading and the departure flag (no
+        # departure mark since) in the record format this bundle reads.
+        # Every other case removes it, as before.
+        now = BOOT.strip()
+        prev = '00000000-0000-4000-8000-0000000000a1'
+        other = '00000000-0000-4000-8000-0000000000a2'
+        token, record = self.logs / 'g3-last-start', self.logs / 'g3-heading.v1'
+        worker = self.logs / 'g3-worker-boot'
+        (self.usb / 'bundle-default-mode').write_text('BETA\n')
+        self.fixture.run_script('install.sh', '--mode=BETA')
+
+        def record_line(boot=prev, state='S', flags='7', version='1'):
+            return 'mx5g3 %s 553 %s %s %s 25740 3730 0 0 0 0 0 41000 none 0badc0de\n' % (
+                version, boot, state, flags)
+
+        standing = dict(token='mx5g3start 1 %s\n' % prev, worker='mx5g3worker 1 %s\n' % now,
+                        record=record_line(), installed=True, mode='BETA')
+        cases = {
+            'standing chain': ({}, True),
+            'token names this boot (moved, blind or own record)': (dict(token='mx5g3start 1 %s\n' % now), False),
+            'no worker of this boot (product did not run)': (dict(worker='mx5g3worker 1 %s\n' % other), False),
+            'no worker-boot file': (dict(worker=None), False),
+            'departure mark since the record (moved)': (dict(record=record_line(state='M', flags='4')), False),
+            'record of another boot': (dict(record=record_line(boot=other)), False),
+            'token of another boot': (dict(token='mx5g3start 1 %s\n' % other), False),
+            'record without the departure flag': (dict(record=record_line(flags='3')), False),
+            'record without a heading': (dict(record=record_line(flags='6')), False),
+            'record format change': (dict(record=record_line(version='2')), False),
+            'observation-end token': (dict(token='mx5g3end 1 %s capture_stop\n' % prev), False),
+            'no record': (dict(record=None), False),
+            'first install': (dict(installed=False), False),
+            'not BETA': (dict(mode='SHADOW'), False),
+        }
+        for name, (change, kept) in cases.items():
+            with self.subTest(case=name):
+                state = dict(standing, **change)
+                for path, key in ((token, 'token'), (worker, 'worker'), (record, 'record')):
+                    if path.exists():
+                        path.unlink()
+                    if state[key] is not None:
+                        path.write_text(state[key])
+                installed = self.base / 'installed.txt'
+                saved = installed.read_text()
+                if not state['installed']:
+                    installed.unlink()
+                (self.usb / 'bundle-default-mode').write_text(state['mode'] + '\n')
+                result = self.menu('1\n0\n')
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual(token.exists(), kept)
+                if kept:
+                    self.assertEqual(token.read_text(), standing['token'])
+                    self.assertIn('Kept the garage heading chain', result.stdout)
+                else:
+                    self.assertNotIn('Kept the garage heading chain', result.stdout)
+                self.assertEqual(record.exists(), state['record'] is not None)
+                if not installed.exists():
+                    installed.write_text(saved)
+        # The shell's record format and file heads are the runtime's
+        # (src/runtime/g3_heading.h): a format change there must change both.
+        source =(Path(__file__).resolve().parents[2] / 'src/runtime/g3_heading.h').read_text()
+        common = (self.usb / 'common.sh').read_text()
+        version = [l for l in source.splitlines() if 'unsigned G3_STORE_VERSION=' in l]
+        self.assertEqual(len(version), 1)
+        self.assertIn("G3_RECORD_VERSION=%s\n" % version[0].split('=')[1].rstrip(';').strip(), common)
+        for head in ('mx5g3start 1 ', 'mx5g3worker 1 ', '"mx5g3 %u '):
+            self.assertIn(head, source)
+
+    def test_install_leaves_a_record_with_its_uptimes_and_what_it_applied(self):
+        # Survey 2026-11-25 ("rows still missing"): the boot in which INSTALL ran
+        # restarts before any boot record. logs/install.log keeps, per INSTALL,
+        # the uptime at its start and end and what it applied; bounded (4 KiB).
+        (self.usb / 'bundle-default-mode').write_text('BETA\n')
+        (self.usb / 'bundle-version').write_text('1.0.16\n')
+        record = self.logs / 'install.log'
+        result = self.menu('1\n0\n')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        lines = record.read_text().splitlines()
+        self.assertEqual(len(lines), 2, lines)
+        self.assertEqual(lines[0], '100.00 install_start boot=12345678 bundle=1.0.16 mode=BETA policy=persistent '
+                                   'previous=none')
+        self.assertRegex(lines[1], r'^100\.00 install_end boot=12345678 result=ok waa=no:\S+ g3_token=removed '
+                                   r'bt=[01]$')
+        self.assertIn(lines[1], result.stdout)
+        # The stock side's source/resume lines at the INSTALL stop (common.sh
+        # stock_resume_rows, covered in test_debug_export) go to the INSTALL output.
+        self.assertIn('stock_resume.uptime=100.00\nstock_resume.status=no_log\n', result.stdout)
+        # A second INSTALL names the installed version; the file stays bounded.
+        record.write_text('x' * 5000 + '\n' + record.read_text())
+        (self.root / 'proc/uptime').write_text('200.50 1.00\n')
+        self.assertEqual(self.menu('1\n0\n').returncode, 0)
+        text = record.read_text()
+        self.assertLessEqual(len(text), 4096)
+        self.assertTrue(text.endswith('\n') and text.splitlines()[-2].startswith(
+            '200.50 install_start boot=12345678 bundle=1.0.16 mode=BETA policy=persistent previous=1.0.16'), text[-400:])
+        self.assertTrue(text.splitlines()[-1].startswith('200.50 install_end '))
 
     def test_install_uses_bundle_mode_without_more_typed_commands(self):
         (self.usb / 'bundle-default-mode').write_text('SHADOW\n')
@@ -619,22 +723,25 @@ class TrialMenuTests(unittest.TestCase):
         for expect in ('ok   MODE  BETA', 'ok   BETA  armed', 'ok   HOOK  installed', 'ok   FENCE declined'):
             self.assertIn(expect, go)
         self.assertEqual(sum(l.startswith('ok   ') for l in go), 13)
-        self.assertIn('BETA: engaged 0 times, replaced 0 sends,', go)
-        self.assertIn(' speed overlay sends 0, nonzero 0,', go)
+        # Counted while the capture still runs (menu 2, and menu 3 before its finish).
+        self.assertIn('BETA so far (capture still running):', go)
+        self.assertIn(' engaged 0 times,', go)
+        self.assertIn(' replaced 0 sends (rc!=0: 0),', go)
+        self.assertIn(' speed overlay sends 0 (rc!=0: 0),', go)
         for line in go:
             self.assertLessEqual(len(line), 40, line)
         after = self.BETA_GO.replace('beta_engaged=0', 'beta_engaged=12').replace(
-            'BETA: engaged 0 times, replaced 0 sends, speed overlay sends 0, nonzero 0, hold 0, '
-            'last state ARMED (enabled), scope current_boot',
-            'BETA: engaged 12 times, replaced 3456 sends, speed overlay sends 52345, nonzero 1, hold 1, '
-            'last state WITHDRAWN (budget_limit), scope previous_boot').replace(
+            'BETA so far (capture still running): engaged 0 times, replaced 0 sends (rc!=0: 0), '
+            'speed overlay sends 0 (rc!=0: 0), hold 0, last state ARMED (enabled), scope current_boot',
+            'BETA: engaged 12 times, replaced 3456 sends (rc!=0: 0), speed overlay sends 52345 '
+            '(rc!=0: 1), hold 1, last state WITHDRAWN (budget_limit), scope previous_boot').replace(
             'beta_scope=current_boot', 'beta_scope=previous_boot')
         lines = self.verdict(after, 'BETA').splitlines()
         text = ' '.join(l.strip() for l in lines)
-        self.assertIn('BETA: engaged 12 times, replaced 3456 sends, speed overlay sends 52345, nonzero 1, '
-                      'hold 1, last state WITHDRAWN (budget_limit), scope previous_boot', text)
+        self.assertIn('BETA: engaged 12 times, replaced 3456 sends (rc!=0: 0), speed overlay sends 52345 '
+                      '(rc!=0: 1), hold 1, last state WITHDRAWN (budget_limit), scope previous_boot', text)
         # The speed overlay count is its own folded line; nothing is cut.
-        self.assertIn(' speed overlay sends 52345, nonzero 1,', lines)
+        self.assertIn(' speed overlay sends 52345 (rc!=0: 1),', lines)
         long_state = after.replace('WITHDRAWN (budget_limit)', 'SPEED_ENGAGED (speed_published)')
         lines = self.verdict(long_state, 'BETA').splitlines()
         self.assertIn(' last state SPEED_ENGAGED', ' '.join(lines))
@@ -720,11 +827,12 @@ class TrialMenuTests(unittest.TestCase):
                'beta_boot_enabled=true beta_boot_reason=adapter_opt_in beta_hook=installed beta_install=ok '
                'beta_session_fence=declined beta_session_hooks=declined_third_party_interposer\n'
                'beta_enable=armed beta_last_state=ARMED beta_last_reason=enabled\n'
-               'beta_engaged=0 beta_replaced_sends=0 beta_replaced_nonzero=0 beta_hold_set=0 '
+               'beta_engaged=0 beta_replaced_sends=0 beta_replaced_result_nonzero=0 beta_hold_set=0 '
                'beta_withdrawals=0 beta_last_withdraw_reason=none\n'
-               'beta_speed_engaged=0 beta_speed_overlay_sends=0 beta_speed_overlay_nonzero=0\n'
-               'BETA: engaged 0 times, replaced 0 sends, speed overlay sends 0, nonzero 0, hold 0, '
-               'last state ARMED (enabled), scope current_boot\n')
+               'beta_speed_engaged=0 beta_speed_overlay_sends=0 beta_speed_overlay_result_nonzero=0\n'
+               'beta_counts=so_far capture_end_record=not_observed\n'
+               'BETA so far (capture still running): engaged 0 times, replaced 0 sends (rc!=0: 0), '
+               'speed overlay sends 0 (rc!=0: 0), hold 0, last state ARMED (enabled), scope current_boot\n')
 
     def test_verdict_go_wait_and_no_go(self):
         go = self.verdict(self.GO).splitlines()
@@ -936,6 +1044,18 @@ class TrialMenuTests(unittest.TestCase):
         self.assertIn('diagnostics_scope=current_recovery_boot', report)
         self.assertIn('diagnostic_schema=1', report)
         self.assertIn('diagnostics_exit=', report)
+
+    def test_finish_reports_step_uptimes(self):
+        # SAVE LOGS of 2026-11-24 took 113 s in this menu; the split per step was read from file
+        # times. Each step's start uptime (and the end) is now one line of the menu's output.
+        self.prepare_logs()
+        (self.root / 'proc').mkdir(exist_ok=True)
+        (self.root / 'proc/uptime').write_text('3679.42 100.00\n')
+        result = self.menu('3\n')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertRegex(result.stdout, r'(?m)^step_uptimes diagnostics=3679\.42 status=3679\.42 finish=3679\.42 '
+                                        r'export=3679\.42 prune=3679\.42 end=3679\.42$')
+        self.assertEqual(result.stdout.count('step_uptimes '), 1)
 
     def test_diagnostic_failure_preserves_partial_facts_and_raw_export(self):
         self.prepare_logs()

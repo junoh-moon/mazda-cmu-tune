@@ -22,6 +22,7 @@
 #include <unistd.h>
 #include "../shim/sha256.h"
 #include "video.h"
+#include "fwread.h"
 
 /* The CMU has two cores; bound output on
    development hosts. Linux's aggregate row still includes every online CPU. */
@@ -603,8 +604,10 @@ static void station_rows(int recheck)
     if (fresh)
         wl.assoc[0] = 0;
     strcpy(wl.sta, name);
-    if (fresh)
+    if (fresh) {
         station_counters(wl.stac), wl.assoc_due = 1; /* a new station: its counters' baseline, its STA facts */
+        fwr_peer_row(); /* what it negotiated (the diagnostic driver only) */
+    }
     if (read_small(dir, "flags", text, sizeof text) > 0)
         for (char *save, *f = strtok_r(text, "\n", &save); f; f = strtok_r(NULL, "\n", &save))
             if (strspn(f, "ABCDEFGHIJKLMNOPQRSTUVWXYZ_0123456789") == strlen(f) &&
@@ -825,6 +828,25 @@ static void signal_sample(void)
         wl.sig_max = dbm;
     wl.sig_sum += dbm;
     wl.sig_n++;
+}
+
+/* Every 10 s of a wireless session: the diagnostic driver's node (fwread.c) and, while CMU TUNE's selector
+   waits for it, the station's traffic both ways (its confirmation). Nothing without the diagnostic driver. */
+static void radio_ten_seconds(int64_t now)
+{
+    fwr_diag_sample(now);
+    if (!*wl.sta || !fwr_confirm_due())
+        return;
+    char dir[PATH_MAX], text[32];
+    long long rxtx[2] = {-1, -1};
+    if (snprintf(dir, sizeof dir, "%s/ieee80211/%s/netdev:wlan0/stations/%s", wl.debugfs, wl.phy, wl.sta) <
+        (int)sizeof dir) {
+        if (read_small(dir, "rx_bytes", text, sizeof text) > 0)
+            rxtx[0] = strtoll(text, NULL, 0);
+        if (read_small(dir, "tx_bytes", text, sizeof text) > 0)
+            rxtx[1] = strtoll(text, NULL, 0);
+    }
+    fwr_confirm(wl.sta, rxtx);
 }
 
 /* The receiver's established connection in /proc/net/tcp (one walk of the
@@ -1242,11 +1264,15 @@ static void stall_rows(void)
         }
     for (unsigned i = 0; i < st.nkept; i++) {
         const struct stall *s = &st.kept[i];
+        /* the gate word's samples from 1 s before the stall to its end (diagnostic driver; fwread.c) */
+        char gate[34]; /* 2 Hz: a capped stall's 16 s and the second before it */
+        if (fwr_stall_gate(gate, sizeof gate, s->at - 1000, s->at + s->ms) <= 0)
+            strcpy(gate, "-");
         note("stall at=%lld ms=%lld end=%s tcp=%u/%u/%u dr=%u/%u ar=%u/%u una=%u/%u ps=%s fw=%d/%d/%d bt=%u/%u "
-             "sta=%lld/%lld ina=%lld/%lld psi=%s aps=%u fx=%s",
+             "sta=%lld/%lld ina=%lld/%lld psi=%s aps=%u fx=%s gate=%s",
              s->at, s->ms, s->end, s->bo, s->rtm, s->rtx, s->dr[0], s->dr[1], s->ar[0], s->ar[1], s->una[0],
              s->una[1], *s->ps ? s->ps : "-", s->fw[0], s->fw[1], s->hq, s->bt, s->reads, s->sr, s->sf,
-             s->ina[0], s->ina[1], *s->psi ? s->psi : "-", s->aps, s->fx);
+             s->ina[0], s->ina[1], *s->psi ? s->psi : "-", s->aps, s->fx, gate);
     }
     st.nkept = 0;
 }
@@ -1367,6 +1393,7 @@ static void link_second(int64_t now)
             wl.minute_due = 1; /* this pass's 2 Hz sample serves it (ps_tick) */
         station_rows(0);
         signal_sample();
+        radio_ten_seconds(now);
     }
     if (st.on && now >= st.next_fw)
         stall_fw(now);
@@ -1570,10 +1597,12 @@ static void link_minute(void)
     fws_minute();
     st.count = 0;
     st.sum_ms = st.max_ms = 0;
+    fwr_minute_rows();
     if (wl.on && !wl.lport)
         receiver_find();
     if (wl.on)
         station_rows(1);
+
     wl.n = wl.rxq_n = wl.rxq_max = wl.ps_set = wl.ps_n = wl.txq_max = wl.bt_set = wl.bt_n = wl.sig_n = 0;
     wl.p2_n = wl.p2_one = wl.p2_edge = wl.p2_fresh = wl.p2_host = 0;
     wl.sig_sum = 0;
@@ -1615,6 +1644,7 @@ static void link_start(void)
         wl.opt = (int)t.options;
     probe_off = 0;
     debugfs_start();
+    fwr_session_start(wl.debugfs, wl.phy); /* before station_rows: its first association's peer row */
     station_rows(0);
     fws_read(wl.last_ms, 0); /* the session's baseline (its rx_fcs_err clears what came before) */
     memcpy(fws.base, fws.v, sizeof fws.v);
@@ -1644,6 +1674,7 @@ static void link_end(void)
     *end_reason = 0;
     ring_n = ring_head = 0; /* the end sample's gap rows were written before (resource_sample): none later */
     radio_probe_stop();
+    fwr_session_end();
     if (wl.diag)
         close(wl.diag - 1);
     wl.diag = 0;
@@ -1849,6 +1880,7 @@ void link_tick(int64_t *until)
     if (!wl.on || !until)
         return;
     int64_t now = wpp_now_ms();
+    fwr_tick(now, until);
     if (now >= wl.next) {
         link_second(now);
         wl.next = now + 1000;

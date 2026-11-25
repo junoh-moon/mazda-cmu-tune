@@ -34,6 +34,16 @@ for A in "$@"; do
     te "$A" "$T/rec/systemapp.txt" "$ROOTFS/jci/gui/apps/system/js/systemApp.js" "$T/out" || bad "[$tag] systemapp rc"; same "$T/out" "$PAY/systemApp.js" "[$tag] systemApp.js identical"
     te "$A" "$T/rec/opera.txt" "$ROOTFS/jci/opera/opera_home/opera.ini" "$T/out" || bad "[$tag] opera rc"; same "$T/out" "$PAY/opera.ini" "[$tag] opera.ini identical"
     te "$A" "$T/rec/stage1.txt" "$ROOTFS/jci/scripts/stage_1.sh" "$T/out" || bad "[$tag] stage1 rc"; same "$T/out" "$PAY/stage_1.sh" "[$tag] stage_1.sh identical"
+    te "$A" "$T/rec/rules.txt" "$ROOTFS/etc/syslog-ng/rules/rules.xml" "$T/out" || bad "[$tag] rules rc"; same "$T/out" "$PAY/rules.xml" "[$tag] rules.xml identical"
+    sed 's#^        </rules>#        </rules><!-- -->#' "$ROOTFS/etc/syslog-ng/rules/rules.xml" > "$T/r.xml"
+    te "$A" "$T/rec/rules.txt" "$T/r.xml" "$T/out"; refused $? 'found 0 times' "[$tag] rules.xml of another shape refused"
+    te "$A" "$T/rec/guilog.txt" "$ROOTFS/jci/gui/framework/js/Log.js" "$T/out" || bad "[$tag] guilog rc"; same "$T/out" "$PAY/Log.js" "[$tag] Log.js identical"
+    te "$A" "$T/rec/logdefaults.txt" "$ROOTFS/jci/gui/common/js/logDefaults.js" "$T/out" || bad "[$tag] logdefaults rc"; same "$T/out" "$PAY/logDefaults.js" "[$tag] logDefaults.js identical"
+    te "$A" "$T/rec/startwifi.txt" "$ROOTFS/jci/scripts/start_wifi.sh" "$T/out" || bad "[$tag] startwifi rc"; same "$T/out" "$PAY/start_wifi.sh" "[$tag] start_wifi.sh identical"
+    te "$A" "$T/rec/checkconfig.txt" "$ROOTFS/jci/scripts/check-config.sh" "$T/out" || bad "[$tag] checkconfig rc"; same "$T/out" "$PAY/check-config.sh" "[$tag] check-config.sh identical"
+    te "$A" "$T/rec/startwifi.txt" "$PAY/start_wifi.sh" "$T/out"; refused $? 'found 0 times' "[$tag] start_wifi.sh already edited refused"
+    awk '{print} /^insmod .*\/wl12xx\.ko$/ {print}' "$ROOTFS/jci/scripts/start_wifi.sh" > "$T/w2.sh"
+    te "$A" "$T/rec/startwifi.txt" "$T/w2.sh" "$T/out"; refused $? 'found 2 times' "[$tag] start_wifi.sh with two wl12xx insertions refused"
 
     # another baseline: the stock rootfs sm.conf (no touch mod) against sm_optimize.py on it
     python3 -I "$REPO/tools/sm_optimize.py" "$ROOTFS/jci/sm/sm.conf" "$REPO/profiles/phase1.json" "$T/oracle" >/dev/null 2>&1
@@ -83,6 +93,31 @@ for A in "$@"; do
     $A -v MODE=check -v RECIPE="$T/rec/phase1.sm" -f "$REPO/car/smedit.awk" "$T/undef.conf" 2> "$T/err"; refused $? 'dependency on undefined' "[$tag] check catches an undefined dependency"
     sed 's/^\[Cache\]$/; [Cache]/' "$ROOTFS/jci/opera/opera_home/opera.ini" > "$T/c.ini"
     te "$A" "$T/rec/opera.txt" "$T/c.ini" "$T/out"; refused $? 'region start found 0 times' "[$tag] commented [Cache] header refused"
+done
+
+# byte edits of stock libraries (recipe kind bin) through the installer's own car/lib.sh: bin_edit gives
+# the oracle's result; bin_adopt (an edited file without its record) rebuilds the stock file from it by
+# reversing every row; a wrong input is refused with its reason and writes nothing
+for b in noradio.bin:jci/mmui/uia/libjciuiasystem.so:libjciuiasystem.so cpidle.bin:jci/carplay/blmjcicarplay.so:blmjcicarplay.so \
+         usbquiet.bin:jci/usbmgr/svcjciusbmgr.so:svcjciusbmgr.so; do
+    r=${b%%:*}; t=${b#*:}; o=${t#*:}; t=${t%:*}
+    rm -rf "$T/bin"; mkdir -p "$T/bin"
+    be() { sh -c '. "$1" && bin_edit "$2" "$3" "$4"' sh "$REPO/car/lib.sh" "$@" > "$T/err" 2>&1; }
+    if be "$T/rec/$r" "$ROOTFS/$t" "$T/bin/out"; then same "$T/bin/out" "$PAY/$o" "[bin] $r: bin_edit gives the oracle's $o"
+    else bad "[bin] $r: bin_edit failed ($(head -c 200 "$T/err"))"; fi
+    # bin_adopt on a fixture root that holds the edited file and no record
+    mkdir -p "$T/bin/root/$(dirname "$t")" "$T/bin/root/tmp" "$T/bin/root/data_persist/cmu-tune"; cp "$T/bin/out" "$T/bin/root/$t"
+    CMUTUNE_ROOT=$T/bin/root sh -c '. "$1" && bin_adopt "$2" "$3"' sh "$REPO/car/lib.sh" "/$t" "$T/rec/$r" > "$T/err" 2>&1
+    bk=$T/bin/root/data_persist/cmu-tune/backup/$(echo "$t" | sed 's#/#__#g').orig
+    if [ -f "$bk" ]; then same "$bk" "$ROOTFS/$t" "[bin] $r: reversed by bin_adopt, the stock file again"; else bad "[bin] $r: bin_adopt kept no original ($(head -c 200 "$T/err"))"; fi
+    # wrong inputs: another file, an old byte that differs (with the stock md5 pinned), a result that differs
+    cp "$ROOTFS/$t" "$T/bin/other"; echo x >> "$T/bin/other"
+    be "$T/rec/$r" "$T/bin/other" "$T/bin/o1"; refused $? 'not the pinned stock file' "[bin] $r: another library refused"
+    awk '!d && /^[0-9]/ {$2 = substr($2, 1, length($2) - 2) (substr($2, length($2) - 1) == "00" ? "01" : "00"); d = 1} {print}' "$T/rec/$r" > "$T/bin/r2"
+    be "$T/bin/r2" "$ROOTFS/$t" "$T/bin/o2"; refused $? 'bytes at .* are' "[bin] $r: a place without its old bytes refused"
+    awk '!d && /^[0-9]/ {$3 = substr($3, 1, length($3) - 2) (substr($3, length($3) - 1) == "00" ? "01" : "00"); d = 1} {print}' "$T/rec/$r" > "$T/bin/r3"
+    be "$T/bin/r3" "$ROOTFS/$t" "$T/bin/o3"; refused $? 'result differs from the pinned md5' "[bin] $r: a result other than the pinned one refused"
+    if [ -e "$T/bin/o1" ] || [ -e "$T/bin/o2" ] || [ -e "$T/bin/o3" ]; then bad "[bin] $r: a refused edit left a file"; else ok "[bin] $r: refused edits write nothing"; fi
 done
 echo "$pass passed, $failn failed"
 [ "$failn" = 0 ]

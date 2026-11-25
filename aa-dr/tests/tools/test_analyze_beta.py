@@ -211,6 +211,21 @@ class BetaAnalyzeTests(unittest.TestCase):
     def codes(self, report, severity=None):
         return {i["code"] for i in report["issues"] if severity in (None, i["severity"])}
 
+    def test_summary_counter_names_old_and_new_are_both_read(self):
+        # Car log 2026-11-24: replaced_nonzero counted nonzero send results, read as nonzero
+        # speeds; the runtime now writes replaced_result_nonzero (and overlay_speed_mps for the
+        # last speed-only publication). Older journals keep the old names.
+        for new in (False, True):
+            with self.subTest(new_names=new):
+                rows = drive()
+                for r in rows:
+                    if new and r["kind"] == "beta_summary":
+                        r["replaced_result_nonzero"] = r.pop("replaced_nonzero")
+                report = self.audit(rows)
+                self.assertEqual(report["status"], "local_checks_pass", report["issues"])
+                last = report["beta"]["last_summary"]
+                self.assertEqual(last["replaced_result_nonzero" if new else "replaced_nonzero"], 0)
+
     def test_clean_beta_drive_reports_engagement_and_gps_return_distance(self):
         report = self.audit(drive())
         self.assertEqual(report["status"], "local_checks_pass", report["issues"])
@@ -640,6 +655,49 @@ class BetaAnalyzeTests(unittest.TestCase):
             self.assertEqual(beta["anchor_gates"], {"BAD_FIX": 1})
             # The stored NO_FIX position is not a GPS-return reference.
             self.assertEqual(beta["gps_return_checks_total"], 0)
+
+    def stale_drive(self, sc=None, loss_first=True, extra_byte=False):
+        """drive() with the stale speed check (validation/STALE_SPEED_2026-11-25.md):
+        the FIX send of call 1 carries a held 54 km/h stock speed while the
+        wheels did 34-38 km/h (choice 7), the first mode-0 send (call 2) the
+        wheel speed (choice 8), and one beta_loss row."""
+        rows = drive()
+        fix = bytearray(original_payload()); fix[32] = 1; put32(fix, 36, 15000)
+        fix_out = bytearray(fix); put32(fix_out, 36, 10000)
+        if extra_byte:
+            fix_out[40] = 1
+        lost = bytearray(original_payload()); lost[32] = 1; put32(lost, 36, 15000)
+        lost_out = bytearray(lost); put32(lost_out, 36, 10000)
+        for row in rows:
+            if row["kind"] == "send" and row["call"] == 1:
+                row.update(choice=7, original_hex=bytes(fix).hex(), outgoing_hex=bytes(fix_out).hex(),
+                           sc=sc or [2, 15000, 9500, 10500, 10000], **{"class": 2})
+            if row["kind"] == "send" and row["call"] == 2:
+                row.update(choice=8, original_hex=bytes(lost).hex(), outgoing_hex=bytes(lost_out).hex(),
+                           **{"class": 3})
+                if loss_first:
+                    row["loss_first"] = True
+        rows.insert(-1, dict(kind="beta_loss", mono_ns=2_600_000_000, domain="beta", send_ns=2_000_000_100,
+                             first=[8, 0], stock_kmh=54.0, wheel_kmh=36.0, anchor_age_s=1.0, bearing=0.5,
+                             state="ENGAGED"))
+        return rows
+
+    def test_stale_and_loss_speed_sends(self):
+        report = self.audit(self.stale_drive())
+        self.assertEqual(report["status"], "local_checks_pass", report["issues"])
+        beta = report["beta"]
+        self.assertEqual((beta["stale_speed_sends"], beta["loss_speed_sends"]), (1, 1))
+        self.assertEqual(beta["loss_first_sends"], {"speed": 1})
+        self.assertEqual(beta["speed_check_outcomes"], {"stale": 1})
+        self.assertEqual(report["send_choices"]["BETA_STALE_SPEED"], 1)
+        self.assertEqual(report["send_choices"]["BETA_LOSS_SPEED"], 1)
+        # A stock speed inside the band, a choice 8 that is not the first
+        # mode-0 send, another changed byte: violations.
+        self.assertIn("stale_speed_inconsistent",
+                      self.codes(self.audit(self.stale_drive(sc=[2, 15000, 14000, 15000, 10000])), "violation"))
+        self.assertIn("loss_speed_wrong_send", self.codes(self.audit(self.stale_drive(loss_first=False)), "violation"))
+        self.assertIn("speed_check_payload_mismatch",
+                      self.codes(self.audit(self.stale_drive(extra_byte=True)), "violation"))
 
     def test_overlay_text_report(self):
         self.path.write_text("".join(json.dumps(row) + "\n" for row in nofix_drive()))

@@ -365,6 +365,70 @@ bin_edit() {   # recipe in out
     [ "$(md5 "$be_out")" = "$be_r" ] || { rm -f "$be_out"; echo 'result differs from the pinned md5'; return 1; }
 }
 
+# Grown copy (item radio's module; patches/wl12xx_diag.py). Recipe lines (comments, empty lines aside):
+#   md5 <md5 of the stock file> <md5 of the result>     size <stock size> <result size>
+#   blob <md5 of our bytes file> <its size>
+#   stock <offset> <length> | ours <offset> <length> | zero <n>     appended to the result in order
+#   put <offset> <old hex> <new hex>     then 1 to 16 bytes of the result replaced, old bytes checked
+# $3 (the stock file) and $2 (our bytes) are only read; $4 (must not exist) stays only when both
+# have their pinned md5, every place held its old bytes and the result has the pinned md5 and size.
+grow_edit() {   # recipe ours in out
+    ge_r=$1; ge_b=$2; ge_in=$3; ge_out=$4; ge_t=$4.tmp
+    [ ! -e "$ge_out" ] && [ ! -L "$ge_out" ] || { echo "output exists: $ge_out"; return 1; }
+    ge_p=$(awk '$1 == "md5" || $1 == "size" || $1 == "blob" {printf "%s %s ", $2, $3}' "$ge_r" 2>/dev/null)
+    set -- $ge_p
+    [ "$#" = 6 ] || { echo 'bad grow recipe'; return 1; }
+    case "$1$2$5" in *[!0-9a-f]*) echo 'bad grow recipe'; return 1;; esac
+    case "$3$4$6" in *[!0-9]*) echo 'bad grow recipe'; return 1;; esac
+    [ "$(md5 "$ge_in")" = "$1" ] && [ "$(($(wc -c < "$ge_in")))" = "$3" ] || { echo 'not the pinned stock file'; return 1; }
+    [ "$(md5 "$ge_b")" = "$5" ] && [ "$(($(wc -c < "$ge_b")))" = "$6" ] || { echo 'not the pinned bytes of ours'; return 1; }
+    ge_md5=$2; ge_size=$4
+    rm -f "$ge_t"; : > "$ge_t" || { echo 'cannot write'; return 1; }
+    while read -r ge_a ge_x ge_y ge_z; do
+        case "$ge_a" in
+            stock|ours)
+                case "$ge_x$ge_y" in ''|*[!0-9]*) rm -f "$ge_t"; echo 'bad grow recipe'; return 1;; esac
+                [ -n "$ge_y" ] && [ -z "$ge_z" ] || { rm -f "$ge_t"; echo 'bad grow recipe'; return 1; }
+                if [ "$ge_a" = stock ]; then ge_s=$ge_in; else ge_s=$ge_b; fi
+                # dd with the largest block (up to 4 KiB) that divides both: BusyBox 1.19's "tail -c +N"
+                # reads from the wrong place in a file this size (stock wl12xx.ko at 167961: other bytes)
+                ge_bs=4096
+                while [ "$((ge_x % ge_bs))" != 0 ] || [ "$((ge_y % ge_bs))" != 0 ]; do ge_bs=$((ge_bs / 2)); done
+                dd if="$ge_s" bs="$ge_bs" skip="$((ge_x / ge_bs))" count="$((ge_y / ge_bs))" 2>/dev/null >> "$ge_t" ||
+                    { rm -f "$ge_t"; echo 'write failed'; return 1; };;
+            zero)
+                case "$ge_x" in ''|*[!0-9]*) rm -f "$ge_t"; echo 'bad grow recipe'; return 1;; esac
+                head -c "$ge_x" /dev/zero >> "$ge_t" || { rm -f "$ge_t"; echo 'write failed'; return 1; };;
+            put|md5|size|blob|''|'#'*) ;;
+            *) rm -f "$ge_t"; echo 'bad grow recipe'; return 1;;
+        esac
+    done < "$ge_r"
+    [ "$(($(wc -c < "$ge_t")))" = "$ge_size" ] || { rm -f "$ge_t"; echo 'result is not the pinned size'; return 1; }
+    while read -r ge_a ge_x ge_y ge_z ge_w; do   # every place first, nothing written yet
+        [ "$ge_a" = put ] || continue
+        case "$ge_x" in ''|*[!0-9]*) rm -f "$ge_t"; echo 'bad offset'; return 1;; esac
+        case "$ge_y$ge_z" in ''|*[!0-9a-f]*) rm -f "$ge_t"; echo 'bad bytes'; return 1;; esac
+        ge_l=$((${#ge_y} / 2))
+        [ -z "$ge_w" ] && [ "$ge_l" -ge 1 ] && [ "$ge_l" -le 16 ] && [ "${#ge_y}" = "$((ge_l * 2))" ] && [ "${#ge_z}" = "${#ge_y}" ] ||
+            { rm -f "$ge_t"; echo 'bad bytes'; return 1; }
+        ge_have=$(dd if="$ge_t" bs=1 skip="$ge_x" count="$ge_l" 2>/dev/null | od -An -tx1 | tr -d ' \n')
+        [ "$ge_have" = "$ge_y" ] || { rm -f "$ge_t"; echo "bytes at $ge_x are $ge_have, not $ge_y"; return 1; }
+    done < "$ge_r"
+    while read -r ge_a ge_x ge_y ge_z; do
+        [ "$ge_a" = put ] || continue
+        ge_esc=''; ge_h=$ge_z
+        while [ -n "$ge_h" ]; do   # two hex digits at a time -> \ooo for printf
+            ge_c=${ge_h%"${ge_h#??}"}; ge_h=${ge_h#??}
+            ge_esc="$ge_esc\\$(printf '%03o' "$((0x$ge_c))")"
+        done
+        # shellcheck disable=SC2059
+        printf "$ge_esc" | dd of="$ge_t" bs=1 seek="$ge_x" count="$((${#ge_z} / 2))" conv=notrunc 2>/dev/null ||
+            { rm -f "$ge_t"; echo 'write failed'; return 1; }
+    done < "$ge_r"
+    [ "$(md5 "$ge_t")" = "$ge_md5" ] || { rm -f "$ge_t"; echo 'result differs from the pinned md5'; return 1; }
+    mv -f "$ge_t" "$ge_out" || { rm -f "$ge_t"; echo 'write failed'; return 1; }
+}
+
 # A bin target that carries exactly our edit but has no record: an older stick's REMOVE deleted
 # the records and backups under $BASE and left the file as it was (that release did not know
 # the item). The original is rebuilt from the file by the reverse edit (both md5s are pinned in
@@ -464,6 +528,42 @@ item_precheck() {
     return $pc_rc
 }
 
+# Item radio (patches/radio_select.py): besides its two script edits, CMU TUNE keeps in $RADIO the
+# selector the edited start_wifi.sh runs (car/radio-pick, as $RADIO/pick), the diagnostic module made
+# on the car and the admission record. item_on and item_off call these, so every caller (menu,
+# rollback in boot.sh) keeps the order: the record goes first (disarmed: every later boot is stock),
+# the folder only once both scripts are original again. The record survives an update (its debts
+# and a retirement stay); only REMOVE ends it.
+RADIO=$BASE/radio
+RADIO_STOCK=/lib/modules/3.0.35/kernel/drivers/net/wireless/wl12xx/wl12xx.ko
+radio_disarm() {
+    [ -e "$RADIO/state" ] || [ -L "$RADIO/state" ] || [ -e "$RADIO/state.new" ] || return 0
+    rm -f "$RADIO/state" "$RADIO/state.new"; sync
+}
+radio_on() {
+    { mkdir -p "$RADIO" && chmod 0700 "$RADIO" && cp "$HERE/radio-pick" "$RADIO/pick.new" &&
+      chmod 0755 "$RADIO/pick.new" && mv -f "$RADIO/pick.new" "$RADIO/pick" && sync; } 2>/dev/null ||
+        { rm -f "$RADIO/pick.new"; echo 'WARN: radio: selector not installed (every boot stays stock)'; return 0; }
+    # the diagnostic module, made here from this car's own stock module; then the admission record
+    # (new, or its two pins updated: debts and a retirement stay). Failing: every boot stays stock.
+    rm_rec=$HERE/recipes/wl12xx-diag.grow
+    [ -f "$rm_rec" ] || { echo 'WARN: radio: no module recipe in this package (every boot stays stock)'; return 0; }
+    rm_pins=$(awk '$1 == "md5" {print $2, $3}' "$rm_rec")
+    rm_want=${rm_pins#* }
+    if [ "$(md5 "$RADIO/wl12xx-diag.ko")" != "$rm_want" ]; then
+        rm -f "$RADIO/wl12xx-diag.ko.new" "$RADIO/wl12xx-diag.ko.new.tmp"
+        rm_why=$(grow_edit "$rm_rec" "$HERE/recipes/wl12xx-diag.ours" "$ROOT$RADIO_STOCK" "$RADIO/wl12xx-diag.ko.new" 2>&1) ||
+            { rm -f "$RADIO/wl12xx-diag.ko.new"; echo "WARN: radio: diagnostic module not made ($rm_why; every boot stays stock)"; return 0; }
+        { chmod 0644 "$RADIO/wl12xx-diag.ko.new" && sync && mv -f "$RADIO/wl12xx-diag.ko.new" "$RADIO/wl12xx-diag.ko" && sync; } 2>/dev/null ||
+            { rm -f "$RADIO/wl12xx-diag.ko.new"; echo 'WARN: radio: diagnostic module not stored (every boot stays stock)'; return 0; }
+    fi
+    "$RADIO/pick" install $rm_pins || echo 'WARN: radio: admission record not written (every boot stays stock)'
+}
+radio_clean() {
+    [ -d "$RADIO" ] && [ "$(item_state radio)" = off ] || return 0
+    rm -rf "$RADIO"; sync
+}
+
 # All or nothing: after the precheck, every file is backed up (first install) and replaced by the
 # recipe's result; an update re-applies the new recipe to the original. If any step fails, every
 # file holding our content is put back from its backup. Callers read item_state after.
@@ -544,12 +644,14 @@ item_on() {
         return 1
     fi
     [ "$did" = 1 ] || say "$1: already on"
+    [ "$1" != radio ] || radio_on
 }
 
 # Towards the original files, the safe direction: after the precheck every file of ours is
 # restored from its backup; a failing file does not stop the others. Returns 1 unless all are
 # original.
 item_off() {
+    [ "$1" != radio ] || radio_disarm   # first, whatever else happens: every later boot is stock
     item_precheck "$1" off || return 1
     # no early return when already off: records and backups left by an interrupted run are
     # cleared too, so a later change by another tool is not mistaken for ours
@@ -593,12 +695,35 @@ item_off() {
     rm -f "$ROOT/tmp/cmutune.m.$$"
     [ "$off_rc" = 0 ] || { err "$1: not every file is original yet (state $(item_state "$1"))"; return 1; }
     [ "$restored" = 1 ] || say "$1: already off"
+    [ "$1" != radio ] || radio_clean
 }
 
 # syslog-ng serial console output (G1-4). The car's /data/log/syslog-ng.conf is not shipped, so
 # this edit is computed on the car: exactly one "destination(d_console);" line becomes
 # "destination(d_dummy);" (d_dummy is the stock /dev/null file destination).
+# With it, the RAM log leaves out the lines the CMU TUNE pattern rules tag "cmutune_quiet" (item
+# logquiet, patches/syslog_rules.py: the maintenance chain's repeated Info lines): the stock user
+# filter f_user, used nowhere, gets that test in place of its '"" != ""', and the RAM log path uses
+# it. Two more exact lines; when the file does not have them as the stock one does, that part is
+# left out (said once) and the console line goes on alone.
 SYSLOG=$ROOT/data/log/syslog-ng.conf
+SL_U_OLD='        "" != ""'; SL_U_NEW='        not tags("cmutune_quiet")   # cmu-tune (was "" != "")'
+SL_R_OLD='        destination(d_ram_log);'; SL_R_NEW='        filter(f_user); destination(d_ram_log);   # cmu-tune'
+# $1 = file: both RAM-filter lines as CMU TUNE writes them (quiet), both stock (stock), else other
+syslog_quiet_state() {
+    # (whole lines: awk; BusyBox 1.19 grep has no -x)
+    awk -v uo="$SL_U_OLD" -v un="$SL_U_NEW" -v ro="$SL_R_OLD" -v rn="$SL_R_NEW" '
+        $0 == un {q1++} $0 == rn {q2++} $0 == uo {s1++} $0 == ro {s2++}
+        END {k = (q1 + 0) ":" (q2 + 0) ":" (s1 + 0) ":" (s2 + 0)
+             print (k == "1:1:0:0") ? "quiet" : (k == "0:0:1:1") ? "stock" : "other"}' "$1" 2>/dev/null || echo other
+}
+# the two RAM-filter lines into $1 (stock -> quiet) or back (quiet -> stock): awk, exact whole lines
+syslog_quiet_edit() {   # in out quiet|stock
+    awk -v uo="$SL_U_OLD" -v un="$SL_U_NEW" -v ro="$SL_R_OLD" -v rn="$SL_R_NEW" -v to="$3" '
+        to == "quiet" && $0 == uo {print un; next}  to == "quiet" && $0 == ro {print rn; next}
+        to == "stock" && $0 == un {print uo; next}  to == "stock" && $0 == rn {print ro; next}
+        {print}' "$1" > "$2"
+}
 console_state() {
     a=$(grep -c '^[[:space:]]*destination(d_console);[[:space:]]*$' "$SYSLOG" 2>/dev/null)
     d=$(grep -c '^[[:space:]]*destination(d_dummy);[[:space:]]*$' "$SYSLOG" 2>/dev/null)
@@ -615,13 +740,24 @@ console_precheck_on() {
 }
 console_on() {
     console_precheck_on || return 1
-    [ "$st" != on ] || { say "console: already off (quiet)"; return 0; }
+    if [ "$st" = on ]; then   # an earlier version turned it on: the RAM filter may still be missing
+        say "console: already off (quiet)"
+        [ "$(syslog_quiet_state "$SYSLOG")" = stock ] || return 0
+        lock_mounts
+        { cp -p "$SYSLOG" "$SYSLOG.cmutune-new" && syslog_quiet_edit "$SYSLOG" "$SYSLOG.cmutune-new" quiet &&
+          [ "$(syslog_quiet_state "$SYSLOG.cmutune-new")" = quiet ] && mv -f "$SYSLOG.cmutune-new" "$SYSLOG" && sync; } 2>/dev/null ||
+            { rm -f "$SYSLOG.cmutune-new"; echo 'WARN: RAM log filter not added'; }
+        return 0
+    fi
     lock_mounts
     mkdir -p "$BASE/backup" && cp -p "$SYSLOG" "$BASE/backup/syslog-ng.conf.orig" || { err 'backup failed: syslog-ng.conf'; return 1; }
     { cp -p "$SYSLOG" "$SYSLOG.cmutune-new" &&
       sed 's/^\([[:space:]]*\)destination(d_console);\([[:space:]]*\)$/\1destination(d_dummy);\2/' \
         "$SYSLOG" > "$SYSLOG.cmutune-new"; } 2>/dev/null || { rm -f "$SYSLOG.cmutune-new"; err 'edit failed'; return 1; }
     [ "$(grep -c 'destination(d_console);' "$SYSLOG.cmutune-new")" = 0 ] || { rm -f "$SYSLOG.cmutune-new"; err 'edit incomplete'; return 1; }
+    if [ "$(syslog_quiet_state "$SYSLOG.cmutune-new")" = stock ] && syslog_quiet_edit "$SYSLOG.cmutune-new" "$SYSLOG.cmutune-q" quiet 2>/dev/null &&
+       [ "$(syslog_quiet_state "$SYSLOG.cmutune-q")" = quiet ]; then mv -f "$SYSLOG.cmutune-q" "$SYSLOG.cmutune-new"
+    else rm -f "$SYSLOG.cmutune-q"; echo 'WARN: RAM log filter left out (syslog-ng.conf not in the stock shape)'; fi
     { mv -f "$SYSLOG.cmutune-new" "$SYSLOG" && sync; } 2>/dev/null || { rm -f "$SYSLOG.cmutune-new"; err 'cannot replace syslog-ng.conf'; return 1; }
     say 'on : syslog console output -> /dev/null'
 }
@@ -630,10 +766,12 @@ console_off() {
     [ "$st" != off ] || { say 'console: already stock'; return 0; }
     [ "$st" = on ] || { err 'syslog-ng.conf has an unexpected shape; console line left as is'; return 1; }
     lock_mounts
-    # Reverse only the one line this tool changed; other edits made since are kept.
+    # Reverse only the lines this tool changed; other edits made since are kept.
     { cp -p "$SYSLOG" "$SYSLOG.cmutune-new" &&
       sed 's/^\([[:space:]]*\)destination(d_dummy);\([[:space:]]*\)$/\1destination(d_console);\2/' \
-        "$SYSLOG" > "$SYSLOG.cmutune-new"; } 2>/dev/null || { rm -f "$SYSLOG.cmutune-new"; err 'edit failed'; return 1; }
+        "$SYSLOG" > "$SYSLOG.cmutune-q" && syslog_quiet_edit "$SYSLOG.cmutune-q" "$SYSLOG.cmutune-new" stock; } 2>/dev/null ||
+        { rm -f "$SYSLOG.cmutune-new" "$SYSLOG.cmutune-q"; err 'edit failed'; return 1; }
+    rm -f "$SYSLOG.cmutune-q"
     [ "$(grep -c '^[[:space:]]*destination(d_console);[[:space:]]*$' "$SYSLOG.cmutune-new")" = 1 ] || { rm -f "$SYSLOG.cmutune-new"; err 'restore incomplete'; return 1; }
     { mv -f "$SYSLOG.cmutune-new" "$SYSLOG" && sync; } 2>/dev/null || { rm -f "$SYSLOG.cmutune-new"; err 'cannot replace syslog-ng.conf'; return 1; }
     say 'off: syslog console output restored'

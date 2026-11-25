@@ -42,6 +42,9 @@
 | G1-1b | 꺼진 서비스의 메뉴 숨기기, 시동 경고 창 대기 없애기 | **구현**(v0.3.0, 선택 항목): `systemApp.js` `_buildEntertainmentDataList` 필터. 경고 창 타이머 3500→0 ms(재시도 3500→1000 ms, 0이면 재전송 루프). 1.2.4부터 경고 창 자리에 로고 화면을 띄움(아래 "시동 경고 화면"). 실차 미검증 | `patches/systemapp_hide_sources.py`, `tests/systemapp_hide_sources_test.js` |
 | G1-1d | 폰을 기다리는 동안 라디오 자동 재생 끄기 | **구현**(1.2.4, 선택 항목 `noradio`): `libjciuiasystem.so`의 명령어 하나(1바이트)로 Android Auto를 60초 재연결 타이머 대상에서 뺌. 실차 미검증 | §4 "라디오 자동 재생", `patches/uiasystem_no_radio.py`, `car/lib.sh` `bin_edit` |
 | G1-9b | CarPlay 서비스의 빈 대기 줄이기 | **구현**(1.2.4, 선택 항목 `cpidle`): `blmjcicarplay.so`의 명령어 두 개(3바이트)로 1 ms마다 깨어나던 것을 약 10 ms마다로. CarPlay는 끄지 않음. 실차 미검증 | §4 "CarPlay 서비스의 빈 대기", `patches/carplay_idle_wait.py` |
+| G1-12 | 쓸모없는 오류 두 줄을 플래시 오류 기록에서 빼기 | **구현**(1.2.10, 선택 항목 `logquiet`): 순정 패턴 DB(`/etc/syslog-ng/rules/rules.xml`) 끝에 규칙 둘(`hub 2-0:1.0: hub_events state 7 …`, CarPlay `Invalid UTCtime`)을 더해 순정 `useless_errors` 태그로 플래시 오류 기록에서 뺌(2026-11-24 주행의 남은 오류 기록 1189줄 중 791줄, 73 %). RAM 기록에는 남음. 차의 syslog-ng 3.3.5를 qemu로 돌려 확인 | `patches/syslog_rules.py`, `tests/syslog_rules_test.py` |
+| G1-13 | 정비 알림 사슬의 로그 줄이기 | **구현**(1.2.10, 차주 승인 2026-11-25, 선택 항목 `logquiet`와 `console`): GUI는 `Log.js`가 차에서도 앱별 수준을 보고 `logDefaults.js`의 `schedmaint`만 warn(다른 앱의 Info는 그대로); 네이티브는 패턴 DB 규칙이 사슬의 반복 Info 줄(VWM, VBS_BUS_VWM, MMUI_SCHEDMAINT, MMUI_COMMON StatusUpdateSchedMaint, MMUI_EMNAVI EndStateSbn_NextTurn, MMUI_SYSTEM 776의 같은 문맥 줄)에 `cmutune_quiet` 태그를 달고 RAM 기록 경로가 순정 사용자 필터 `f_user`로 그 줄을 뺌. Warn/Error, PASCD, AAPA 세션 상태, ACC ON은 남음(시험). 2026-11-24 순정 기록에서 줄 67.7 %, 바이트 64.2 % | `patches/gui_log_quiet.py`, `tests/gui_log_quiet_test.js`, `car/lib.sh` console |
+| G1-14 | 빈 두 번째 USB 버스의 끝없는 복구 멈추기 | **구현**(1.2.10, 차주 결정 2026-11-25, 선택 항목 `usbquiet`): `svcjciusbmgr.so`의 `CUsbMgrUSBLogicalDeviceHubRoot::Ping` 안(280바이트, 23곳). 허브가 없는 버스 1 외의 루트 허브는 순정 복구를 세 번 받고, 네 번째에 한 줄을 남긴 뒤 허브가 생기거나 ACC가 꺼지거나 다음 부팅까지 그대로 둠. 버스 1은 셈하지 않음. 실차 미검증 | §4 "빈 두 번째 USB 버스", `patches/usbmgr_bounded_recovery.py`, `tests/usbquiet_test.py` |
 | G1-6 | 메시지 순서 버그 | **오프라인 구현과 테스트 통과**, 실차 미검증 | `patches/websockets_isstack.py`, `tests/websockets_isstack_test.js` |
 | G1-1c | SiriusXM을 끈 상태에서 음성 서비스 시작 지연 없애기 | **구현**(1.2.4, 선택 항목 `xmvoice`): 위성 라디오 음성 플러그인 두 개의 이름을 바꿔 로더가 읽지 않게 함. 실차 미검증 | §4 "음성 서비스 시작 지연", `car/lib.sh` `hide_state` |
 | G1-7 | 부팅 단축 | 측정 도구 미구현 | §7 |
@@ -133,6 +136,31 @@
 - **기대(추정)**: 한 코어의 5.8 % → 약 0.6 %. 3분 시점의 jciCARPLAY CPU가 9.2초에서 약 1.5~2초로 줄면 맞은 것이고, 5초 넘게 남으면 원인 추정이 틀린 것입니다.
 - **설치기**: `bin` 레시피가 한 파일의 여러 곳을 고칩니다(곳마다 `오프셋 원래바이트 새바이트` 한 줄, 마지막에 `md5 원본 결과`). 모든 곳의 원래 바이트를 확인한 뒤에야 사본에 씁니다. 자동 복구는 시작 직후 죽는 경우만 잡습니다(확인 전인 약 40~45초에 재시작). 나중에 생기는 이상은 `REMOVE`로 되돌립니다.
 
+### 빈 두 번째 USB 버스의 끝없는 복구 (2026-11-25, 항목 `usbquiet`)
+
+- **현상**: 순정 USB 관리자(`/jci/usbmgr/svcjciusbmgr.so`, 서비스 jciUSBMGR)는 핑(약 1.1초)마다 아래에 허브가 없는 루트 허브를 셉니다. 다섯 번째마다 그 루트 허브를 "복구"합니다(unbind, 세 주기 대기, bind). 그리고 처음부터 다시 셉니다, 끝없이. 이 차의 두 번째 버스(usb2)에는 아무것도 없으므로 5.5초마다 unbind·bind가 되풀이됩니다. 한 시간에 약 670번이고, 2026-11-24 주행에서 남은 커널 로그의 74 %, 플래시 오류 기록의 56 %가 이것이었습니다.
+- **차주 결정**: 영구히 끄지 않습니다. "처음 몇 번 해 보고 멈춤". 장치를 바꾼 차(버스 2에 허브가 있는 차)는 그대로 정상 동작해야 하고, 부팅을 넘어 기억하는 것은 없어야 합니다.
+- **수정**: 버스 1 외의 루트 허브가 허브 없이 카운트다운을 다 쓰면 순정 복구를 받되 시도 횟수를 하나 씁니다. 세 번을 다 쓴 뒤 네 번째로 카운트다운이 끝나면 USB 관리자가 한 줄을 쓰고 그 루트 허브를 그대로 둡니다. 순정의 `[%d] %s has inconsistent children, recovery is needed ...` 자리에 같은 태그(`CPP_USBMGR`)·출처 줄(`UsbMgrUSBDeviceHub.cpp`, `Ping 740`)로, Info 수준으로 씁니다.
+  `{DeviceHubRoot} <0x02000001 <Freescale On-Chip EHCI Host Controller>> still has no hub after 3 tries, recovery stopped ...`
+  상태는 루트 허브 객체가 이미 가진 두 카운터뿐입니다(파일·새 저장소 없음). 새 코드는 `patches/usbmgr_bounded_recovery.S`이고 함수가 쓰던 자리에 들어갑니다.
+- **왜 세 번**: 순정 허브가 이미 가진 재시도 상수가 3입니다(루트 허브마다 있는 두 번째 카운터. 순정은 채우기만 하고 읽지 않음). 설계안 넷(hy4, fable, opus, codex)이 모두 3을 골랐습니다. 처음 세 번은 순정과 같으므로, 버스 2에 허브가 늦게 붙는 장치도 순정이 주던 기회를 그대로 받습니다.
+- **스스로 되돌아오는 경우**: 그 버스에 허브가 나타나면(정상 핑) 두 카운터가 다시 차고 순정 동작으로 돌아갑니다. 허브가 다시 사라지면 다시 세 번입니다. ACC를 끄면(PingStop) 다시 차고, 다음 부팅은 처음부터입니다. 복구 모드가 꺼져 있는 동안(`USBSetRcvrMode`)은 순정도 아무것도 하지 않으므로 세지 않습니다. 버스 1(USB 단자)은 세지 않고 순정대로 끝없이 복구합니다.
+- **로그에서 보이는 것**: 부팅마다(ACC 켤 때마다) 커널의 usb2 unbind·bind 묶음이 세 번 나오고, 그 뒤 USB 관리자의 위 한 줄이 한 번 나옵니다. 그 뒤로는 usb2 줄이 없습니다. 이 줄은 순정 로거(`libjcicommon.so`의 `COMMON_Log_Write`)가 syslog로 보냅니다. 시험에서 순정 로거가 그린 모양은 `[…], CPP_USBMGR, <pid>, <프로세스>, <tid>, Info, UsbMgrUSBDeviceHub.cpp, Ping 740, {DeviceHubRoot} <0x02000001 …> still has no hub after 3 tries, recovery stopped ...`입니다. Info 줄이므로 RAM 기록(`running_log`)에 남고 플래시 오류 기록에는 가지 않습니다(순정 `f_errors`는 오류 수준만 받음).
+- **검증**(`tests/usbquiet_test.py`, qemu-user): 순정과 수정본의 실제 코드를 나란히 돌립니다. 장치 트리 핑, 루트 허브의 Ping·PingStop, 연결 상태 관리자(`AddRecoveryCycle`, `DoRecoveryCycle`, `SetRecoveryMode`), unbind 전략입니다. 29개 장면(이 차처럼 70핑 동안 빈 버스 2, 늦게 붙는 허브, 나중에 망가지는 허브, ACC 끄기, 복구 모드 끄기, 디버그 파일, 버스 1 실패, 버스 체계 0·1, 무작위 12개)에서 매 핑이 순정·수정 상태 기계 모형과 같고, 버스 1은 두 사본이 같고, 수정본은 제 두 줄 외에 아무 활동도 더하지 않습니다. 이 차의 장면에서 순정은 70핑에 13번 unbind, 수정본은 3번 뒤 한 줄, 그 뒤 50핑 동안 버스 2에 아무 일도 없습니다. 수정본은 SM처럼 `dlopen`(RTLD_NOW, 순정 라이브러리들)으로 올라오고, 레시피는 `.S`를 m3 도구로 조립한 결과와 바이트까지 같습니다.
+- **확인하지 못한 것**: 실제 USB 하드웨어와 커널의 unbind/bind(시험에서는 기록만 함), D-Bus 쪽 알림(`OnErrorStatusNotify` 등은 기록만), 실차의 한 시간 동안의 감소량. 다음 주행 기록에서 usb2 줄이 부팅마다 세 묶음 뒤 멈추고 위 한 줄이 한 번 보이면 맞은 것입니다.
+- **잘못됐을 때**: jciUSBMGR는 `reset_board="yes"`이므로 이 서비스가 죽으면 기기가 재시작합니다. 그래서 이 항목은 다른 선택 항목처럼 `car/boot.sh`의 자동 복구 목록에 있습니다. 확인 없이 두 번 부팅하면 세 번째 부팅이 이 라이브러리도 순정으로 되돌립니다. `REMOVE`도 되돌리고, 기록 없이 수정만 남은 파일은 23곳을 거꾸로 적용해 원본을 다시 만듭니다(`bin_adopt`).
+- **설치기**: 다른 `bin` 항목과 같습니다. 원본 md5, 23곳의 원래 바이트, 결과 md5가 모두 맞을 때만 사본을 만들어 교체합니다. 기본 설치에서 켜집니다(메뉴 선택 없음). 1.2.10 이하에서 올리는 차는 다음 `INSTALL`에서 켜지고, 실행 중인 USB 관리자는 다음 부팅부터 새 파일을 씁니다.
+
+### Wi-Fi 드라이버 선택기 (2026-11-25, 항목 `radio`)
+
+- **왜**: 차의 Wi-Fi 펌웨어는 블루투스 공존 상태에서 폰 몫의 프레임을 쥔 채 비콘의 트래픽 표시를 비워 보낼 수 있습니다(순정 펌웨어를 실행해 확인). 도로에서 실제로 그러는지는 그 상태 값이 펌웨어 메모리에만 있어 아직 모릅니다. 다음 주행에서 보려면 무선 데몬이 드라이버를 통해 펌웨어 값 몇 개를 읽어야 하고, 그러려면 부팅 때 순정 드라이버 대신 진단 사본을 올려야 합니다. 이 항목은 그 선택과, 스스로 순정으로 돌아오는 안전장치입니다.
+- **선택 지점**: CMU TUNE의 부팅 훅(`stage_1.sh` → `boot.sh`)은 뒤에서 돌아 무선 드라이버 적재 순서를 정할 수 없습니다. 그래서 순정 `/jci/scripts/start_wifi.sh`에서 `wl12xx.ko`를 넣는 한 줄만 두 줄로 바꿉니다(`patches/radio_select.py`, 레시피 `startwifi.txt`): 선택기(`/data_persist/cmu-tune/radio/pick`, 원본 `car/radio-pick`)가 있으면 순정 BusyBox `timeout`으로 20초 안에서 돌리고, 그 뒤 `wl12xx`가 아직 없으면 순정 줄 그대로 순정 모듈을 넣습니다. 선택기가 없거나, 실패하거나, 거짓말하거나, 멈춰도 순정 모듈이 들어가고, 이미 들어간 모듈은 절대 내리지 않습니다. 앞의 `compat`·`cfg80211`·`mac80211`과 뒤의 `wl12xx_sdio`·`ifconfig wlan0 up`은 그대로입니다.
+- **보정 부팅**: 순정 `check-config.sh`의 보정 분기는 `wl12xx`를 스스로 올립니다. 그 앞에 한 줄(레시피 `checkconfig.txt`)이 이 부팅의 **첫** 확인 때 보정 파일이 있었는지를 `/tmp/cmutune-radio-cfg`에 남기고, 선택기는 첫 확인에서 파일이 없던 부팅을 끝까지 순정으로 둡니다. 이 펌웨어의 스크립트·`sm.conf`·차 로그에서 `check-config.sh`를 부르는 곳을 찾지 못했으므로, 흔적이 없는 부팅은 선택기가 보정 파일(`/config-mfg/wl1271-nvs.bin`)을 직접 확인합니다(Codex 설계는 흔적이 없으면 무조건 순정이었는데, 그러면 이 기능이 영영 꺼질 수 있어 바꿨습니다).
+- **입장 기록**(`/data_persist/cmu-tune/radio/state`, 7줄, 마지막 줄이 앞 6줄의 md5): 마지막 시도의 부팅 ID, 확인되지 않은 시도 수, 은퇴 여부, 순정 모듈과 사본의 md5. 시도마다 기록을 쓰고 fsync·이름 바꾸기·디렉터리 fsync를 마친 **뒤에야** 사본을 넣습니다. 무선 데몬이 AP가 켜지고, 모듈의 정체 확인 값이 맞고, 폰과 양방향으로 데이터가 오간 것을 본 그 부팅에 `radio/confirm`(`boot=<부팅 ID>`)을 쓰면 다음 부팅이 빚을 지웁니다. 확인 없는 시도가 두 번이면 그 뒤로 계속 순정(`retired=two-unconfirmed`)이고 `REMOVE`만 기록을 지웁니다. 읽을 수 없는 기록, 순정 모듈이나 사본의 md5 불일치, 사본 삽입 실패, 이미 올라간 모듈, 무선 Android Auto가 꺼진 부팅, 설치기 마운트 잠금이 잡힌 부팅, 같은 부팅의 두 번째 실행은 모두 순정이고 점수에 넣지 않습니다. 폰 없이 끝난 부팅도 시도로 셉니다(가용성 우선).
+- **설치기**: `INSTALL`은 두 스크립트를 고치고 선택기를 넣습니다. 업데이트는 기록의 빚과 은퇴를 그대로 둡니다. `REMOVE`와 자동 복구(`boot.sh`)는 기록부터 지우고(그 뒤 모든 부팅이 순정), 두 스크립트를 원본으로 되돌린 뒤 `radio` 폴더를 지웁니다.
+- **진단 사본**(`patches/wl12xx_diag.s`, `patches/wl12xx_diag.py`): 순정 `wl12xx.ko`는 싣지 않습니다. `INSTALL`이 차의 순정 모듈(md5 고정)에서 `car/lib.sh grow_edit`로 `radio/wl12xx-diag.ko`를 만듭니다. 레시피 `recipes/wl12xx-diag.grow`에는 오프셋·길이·md5와 작은 바이트 수정(원래 바이트 확인)만, `recipes/wl12xx-diag.ours`에는 우리 코드(고정 툴체인으로 어셈블)와 재배치 레코드만 있습니다. 사본 = 순정 파일 + 끝에 붙인 새 `.text`(순정 `.text` 뒤에 우리 코드)와 새 `.rel.text`(순정 레코드 하나를 뺀 것 + 우리 것), 섹션 헤더가 새 둘을 가리키고, 순정 명령어 여섯 곳이 우리 코드로 분기하며, `.devinit.text` 명령어 둘이 드라이버 내부 메모리를 176바이트 더 잡습니다. 더하는 것: (a) testmode 선택자 0xf0-0xf6이 펌웨어의 고정 칸 하나씩을 `CMD_READ_MEMORY`로 읽음(공존 게이트, 장치 시계, 마지막 해제, 무장, 비콘 실패 연속, 필터 전 입력, 로컬 요청; 주소와 폭은 고정, 호출자가 주소를 줄 수 없음, 캐시된 펌웨어가 고정 이미지가 아니면 버스 접근 전에 거절), (b) 호스트가 잰 프레임 체류 시간, 가장 오래 기다리는 프레임의 나이, 완료 결과별 개수, (c) 절전 비트맵과 상태 일련번호·시각 — (b)(c)는 읽기 전용 debugfs `ieee80211/<phy>/wl12xx/txdiag_v2`(열 때마다 132바이트), 캐시된 펌웨어 이미지 확인 값(0x103 순정) 포함, (d) add-peer 명령이 성공할 때마다 폰이 협상한 값(HLID, AID, AC 네 바이트, 최대 SP, WME)을 커널 로그 한 줄로. 순정 경로의 상태·호출·버스 통신은 그대로입니다(`tests/wl12xx_diag_test.py`가 순정과 사본의 루틴을 ARM 에뮬레이터에서 같은 입력으로 나란히 실행). `tests/radio_vm_test.py`는 시스템 VM(순정 3.0.35 커널, QEMU sabrelite)에서 레시피를 적용한 순정 `start_wifi.sh`가 선택기를 거쳐 사본을 올리는지(Live, 시도가 먼저 기록됨, 스크립트가 끝까지 감) 봅니다. 카드가 없어 장치 탐색·debugfs 노드·실제 버스 시간·드라이버 뮤텍스 점유 시간은 VM으로 확인할 수 없습니다. **나중에**: 고친 펌웨어 이미지(8바이트 비교기)와 그 자동 비교는 이 항목에 없습니다. 선택기는 나중에 두 번째 파일을 실을 수 있게 기록에 핀을 따로 둡니다.
+- **검증**: `tests/radio_pick_test.sh`가 차의 BusyBox 1.19.2(PRoot + qemu-arm)로 순정 스크립트에 레시피를 적용해 선택기 없음/실패/거짓/20초 멈춤/모듈 이미 있음/보정 부팅/무선 꺼짐/사본 선택/사본 삽입 실패를 돌리고, 기록의 중복 실행·확인·두 번 미확인·손상·md5 불일치·잠금·쓰기 경계 여섯 곳의 프로세스 중단 뒤 부팅들을 확인합니다. `tests/car_fixture_test.sh`가 설치·제거·자동 복구 뒤 두 스크립트가 바이트까지 원본인지 봅니다. 실제 eMMC 전원 차단과 차의 실제 부팅은 검증하지 못했습니다.
+
 ### Miatafy 기준선과 비교
 - Miatafy가 밝힌 절감량은 테스트 장비 기준입니다.
   - SiriusXM 46.0 MB, Aha 6.9 MB, Pandora 6.3 MB, Stitcher 5.8 MB, DAB 5.5 MB
@@ -218,6 +246,14 @@
   - 원본이 없거나 읽을 수 없으면 `unavailable`/`not_found`를 적고 계속합니다. 기기 이름, 주소, 일련번호는 적지 않습니다(픽스처에 가짜 값을 심어 확인).
 - **쓰임**: Android Auto 연결에서 차와 동글 중 어느 쪽이 병목인지(§10의 블루투스 사슬 건, `private/research/tuning-bt-chain-20261114`), 플러그인 목록 스캔이 Android Auto 시작과 겹치는지(`private/research/tuning-gst-registry-20261114`), 코어 배치를 부팅마다 판단합니다. 두 건 모두 이번에는 변경을 넣지 않았습니다(저장된 1단계 부팅에서 기대 이득이 평균 1초 미만).
 - **차에서 볼 것**: `self_cpu` 실제 값, running 로그 읽기의 비용(추정 0.5~1초), `clock_minus_uptime`이 약 0인지.
+
+### 우리 프로그램의 코어와 우선순위 (2026-11-25, 1.6.5)
+
+- **이전**: `stage_1.sh`가 코어 0에 묶인 순정 서비스 안에서 `nice -n 19`로 `boot.sh`를 띄우고, `boot.sh`가 Meters 데몬을 `nice -n 5`로 띄웠습니다. BusyBox `nice`는 더하므로 데몬도 19(최대)였고(차의 BusyBox 1.19.2를 qemu로 돌려 확인: 19 + 5 → 19, 코어 0), 기록기와 함께 부팅 내내 거의 꽉 찬 코어 0(11~67초 1.5 % 유휴; 코어 1은 38 % 유휴 + 11 % iowait, 2026-11-24 73번 시동)에 있었습니다.
+- **이제**: `boot.sh`가 확인·복구 뒤 자기 자신을 `taskset -p 0x02`로 코어 1에 옮깁니다(데몬과 기록기가 물려받음; 실패하면 그대로). 기록기는 nice 19 그대로, 데몬은 시작할 때 스스로 우선순위를 보통(0)으로 되돌립니다(차에서는 root). `stage_1.sh`(설치 레시피)는 바꾸지 않았습니다: 이미 설치된 차는 프로파일러 항목이 켜져 있으면 업데이트 때 그 레시피를 다시 쓰지 않으므로, 바꾸면 새 설치에만 닿습니다. `boot.sh`와 데몬은 설치·업데이트마다 복사됩니다.
+- **새 줄**: 데몬의 `start …` 줄 끝 `nice= cpu= cpus=`(우선순위, 마지막으로 돈 코어, 허용 코어). 부팅 기록의 `profiler_sched nice= cpu= cpus=`. 60초 읽기의 `ticks_mid_at=`와 `ticks_mid <pid> <comm> <utime> <stime>`(프로세스마다 그때까지의 CPU: 부팅 중 코어 0을 누가 썼는지), 스냅숏의 `--- interrupts`(`/proc/interrupts`, 코어별 열)와 `--- smp_affinity irq mask`.
+- **터치 화면**(`car/touch.sh`): 순정 업데이트 스캐너가 코어 0에서 띄우므로 시작할 때 두 코어(`taskset -p 0x03`)로 넓힙니다(코어 1만이 아니라 둘: 화면을 그리는 브라우저와 Android Auto가 코어 1에 있고, 사람이 기다리는 일이라 비는 코어로 커널이 옮기게 둠). 터치 기록의 `touch: env … cpus=`.
+- **차에서 볼 것**: `start` 줄의 `nice=0 cpu=1 cpus=1`, `profiler_sched … cpus=1`, 첫 Meters 열기(`first_frame ms=`)와 기록기 폴링 간격.
 
 ## 8. Miatafy 주장에 대한 독립 검증
 

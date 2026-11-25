@@ -44,6 +44,7 @@
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <poll.h>
+#include <sched.h>
 #include <setjmp.h>
 #include <signal.h>
 #include <sys/file.h>
@@ -557,6 +558,29 @@ static smdb_t g_cur = { "/dev/shm/smdb_vdm_vdt_current_data", "current", FIELD_N
 static smdb_t g_hist = { "/dev/shm/smdb_vdm_history_data", "history", HIST_NAMES, H_COUNT, 1, NULL,
                          NULL, 0, 0, {0}, 0, 0 };
 static smdb_t g_vdm = { "/dev/shm/smdb_vdm", "vdm", VDM_NAMES, V_COUNT, 1, NULL, NULL, 0, 0, {0}, 0, 0 };
+/* candidate signals for later pages, in the current database by name in the stock tables but never seen in
+ * a stock log of this car: only watched, their min / max / change count in the 2-minute report. A name the
+ * database does not have (or not as a 4-byte int) reads "-"; nothing else depends on them */
+enum { C_COUNT = 7 };
+static const char *const CAND_NAMES[C_COUNT] = { "DR_ClutchSW", "DR_NeutralSW", "SteeringWheel", "DR_Slope", "EngineLoad",
+                                                 "FuelGaugePosition", "TransmissionGearPosition" };
+static smdb_t g_cand = { "/dev/shm/smdb_vdm_vdt_current_data", "candidates", CAND_NAMES, C_COUNT, 0, NULL, NULL, 0, 0, {0}, 0, 0 };
+static struct { int32_t min, max, last; int n, chg, seen; } g_cv[C_COUNT];
+
+static int smdb_read(smdb_t *db, int f, int32_t *v);
+/* every sampling tick */
+static void cand_step(void)
+{
+    int k;
+    int32_t v;
+    for (k = 0; k < C_COUNT; k++) {
+        if (!smdb_read(&g_cand, k, &v)) continue;
+        if (!g_cv[k].n || v < g_cv[k].min) g_cv[k].min = v;
+        if (!g_cv[k].n || v > g_cv[k].max) g_cv[k].max = v;
+        if (g_cv[k].seen && v != g_cv[k].last) g_cv[k].chg++;
+        g_cv[k].last = v; g_cv[k].seen = 1; g_cv[k].n++;
+    }
+}
 
 /* A mapping whose file shrank faults with SIGBUS on access: reads run under this guard and a
  * fault drops the mapping instead of ending the daemon. */
@@ -1286,6 +1310,7 @@ static void tr_put(uint64_t t, int have_thr, double thr, int have_brk, double br
 #define DS_OK_FROM_MS 200         /* ... from this long before b */
 #define DS_OK_PEDAL_MS 400        /* ... and the pedal closed from this long before b */
 #define DS_IDLE_RPM 1300.0        /* below this the idle control holds a free engine up */
+#define DS_IDLE_NEED_RPM 1000.0   /* a need below this is the idling engine coasting down through the ratios, not a shift */
 #define DS_RING 320               /* samples: 1 s + DS_GAP_MS + 1 s + the result delay at the shortest period (20 ms) */
 #define DS_REC_PRE_MS 1000
 #define DS_REC_POST_MS 1000
@@ -1296,6 +1321,7 @@ static void tr_put(uint64_t t, int have_thr, double thr, int have_brk, double br
 enum { DS_UNKNOWN = 0, DS_OVER = 1, DS_UNDER = 2, DS_OK = 3 };   /* the grade, as sent to the page */
 typedef struct { uint64_t slot; int from, to, grade; } ds_t;
 static ds_t g_ds[DS_MAX];
+static int g_dss[10];   /* candidates of the report period: [grade] shown, 5 car below DS_SHOW_KMH, 6 estimated, 7-9 rejected idle/stop/nodata */
 static int g_ds_n, g_ds_i, g_ds_unsent;   /* ring of the newest shown; g_ds_unsent: the newest not yet in a frame */
 typedef struct {
     uint64_t t;
@@ -1511,6 +1537,11 @@ static void ds_finish(void)
     else if (vmin < DS_MIN_KMH) rej = "stop";
     if (T <= 0) need = v_arr * g_k_rpm_per_kmh * GEAR_RATIO[g_ds_to - 1];
     v_need = need / (g_k_rpm_per_kmh * GEAR_RATIO[g_ds_to - 1]);
+    /* no take-up and b would turn the engine below 1,000 rpm: the idling engine coasting down while the gear (the
+     * estimate, and the car's ratio-derived gear) walks down the ratios, not a shift (all 47 "ok" of the 2026-11-24
+     * drive). A take-up found is a shift whatever the need (2026-11-07: a 6->5 OVER at need 947 and a 5->4 at 904,
+     * page open, tests/meters_ds_14.txt) */
+    if (!rej && T <= 0 && need < DS_IDLE_NEED_RPM) rej = "idle";
     if (rej) grade = DS_UNKNOWN;
     ht = brk_max >= DS_HT_BAR && thr0 >= 0 && thr_peak - thr0 >= DS_HT_THR_RISE;
     if (!rej && g_ds_src == 1 && v_arr >= DS_SHOW_KMH) {
@@ -1521,6 +1552,10 @@ static void ds_finish(void)
         if (g_ds_n < DS_MAX) g_ds_n++;
         if (g_ds_unsent < DS_MAX) g_ds_unsent++;
     }
+    /* the report's summary: shown (by grade), the car's below DS_SHOW_KMH, estimated, rejected (by reason) */
+    if (rej) g_dss[!strcmp(rej, "idle") ? 7 : !strcmp(rej, "stop") ? 8 : 9]++;
+    else if (shown) g_dss[grade]++;
+    else g_dss[g_ds_src == 1 ? 5 : 6]++;
     g_ds_id++;
     snprintf(spk, sizeof spk, peak >= 0 ? "%.0f" : "-", peak);
     snprintf(sb, sizeof sb, brk_max >= 0 ? "%.0f" : "-", brk_max);
@@ -1608,9 +1643,15 @@ static void ds_step(uint64_t t, int have_rpm, double rpm, int have_kmh, double k
     ds_rec_flush(t, 0);
 }
 
-/* every report: what did not fit */
+/* every report: the candidates of the period, then what did not fit */
 static void ds_report(void)
 {
+    int k, any = 0;
+    for (k = 0; k < 10; k++) any |= g_dss[k];
+    if (any)
+        logf_("downshift summary shown=%d ok=%d over=%d under=%d unknown=%d car_slow=%d est=%d rej_idle=%d rej_stop=%d rej_nodata=%d",
+              g_dss[0] + g_dss[1] + g_dss[2] + g_dss[3], g_dss[3], g_dss[1], g_dss[2], g_dss[0], g_dss[5], g_dss[6], g_dss[7], g_dss[8], g_dss[9]);
+    memset(g_dss, 0, sizeof g_dss);
     if (g_ds_dropped || g_ds_rec_dropped) logf_("downshift dropped lines=%d records=%d", g_ds_dropped, g_ds_rec_dropped);
     g_ds_lines = 0; g_ds_dropped = 0; g_ds_rec_dropped = 0;
 }
@@ -1674,7 +1715,8 @@ static double cpu_ms(void)
  *   com.jci.vbs.vwm DrvSlipCtlLamp_D_Rq (y): slip-control lamp request (CAN 0x415 via VIM 0x104),
  *     expected to flash while TCS/DSC intervenes (not seen yet: TC was off on the 0.7.2 drive)
  * Each wheel message makes a row: the wheels with the latest SMDB values. A row starts an event when
- *   spin: the rears run ahead of the fronts by more than SLIP_SPIN_PCT,
+ *   spin: the rears run ahead of the fronts by more than SLIP_SPIN_PCT (the rear axle taken onto the front
+ *         axle's longer arc in a turn: sqrt(rear^2 + (yaw x wheelbase)^2) while yaw is known),
  *   lr:   under throttle the rear wheels differ by more than the turn explains (yaw x track):
  *         one inside wheel spinning (open differential) vs both together (limited slip),
  *   lock: under braking one wheel falls behind the four-wheel average by more than SLIP_LOCK_PCT,
@@ -1684,6 +1726,7 @@ static double cpu_ms(void)
 #define YAW_CENTRE 2047.0
 #define YAW_COUNTS_PER_DPS 26.5
 #define TRACK_REAR_M 1.505
+#define WHEELBASE_M 2.31          /* ND: 2,310 mm */
 #define SLIP_PRE 10
 #define SLIP_POST 10
 #define SLIP_MAX_ROWS 60
@@ -1826,7 +1869,11 @@ static void slip_wheels(const int raw[4])
     minw = r.w[0];
     for (k = 1; k < 4; k++) if (r.w[k] < minw) minw = r.w[k];
     r.ok_spin = front > 10;
-    r.spin = (rear - front) / (front > 5 ? front : 5) * 100;
+    {   /* in a turn the front axle runs the longer arc: the rear axle's speed on it is sqrt(rear^2 + (yaw x wheelbase)^2)
+         * (the 2026-11-24 drive's garage ramp read down to -12 % without this term) */
+        double wl = r.yaw * M_PI / 180.0 * WHEELBASE_M * 3.6, ra = r.has_yaw && rear > 0 ? sqrt(rear * rear + wl * wl) : rear;
+        r.spin = (ra - front) / (front > 5 ? front : 5) * 100;
+    }
     r.ok_lr = r.ok_spin && r.has_yaw;
     exp_lr = r.yaw * M_PI / 180.0 * TRACK_REAR_M * 3.6;   /* turning left: the right wheel is outside */
     r.lr = ((r.w[3] - r.w[2]) - exp_lr) / (rear > 5 ? rear : 5) * 100;
@@ -1921,7 +1968,9 @@ static void slip_report(int end)
  * chart = per-minute buckets (minutes of uptime), each bar the distance over the fuel of its period.
  * Fuel cut (simple rule, logged for a better one): moving faster than CUT_MIN_KMH above CUT_MIN_RPM,
  * the Odocount still advancing, and no FuelPulse change for CUT_STALL_MS; it ends at the next fuel
- * count or when rpm or speed drop to the limits. */
+ * count or when rpm or speed drop to the limits. A cut ended by the rpm limit while the counter stays silent
+ * logs that tail when the counter resumes (or the car stops): "fuel cut_tail ms= rpm= end=", the rpm the fuel
+ * came back at, so a drive gives the car's own resume rpm. */
 #define FUEL_COUNTS_PER_L 5000.0     /* the stock trip average's ratio (see above) */
 #define ODO_M_PER_COUNT 0.2
 #define CTR_MOD 255                 /* the counters run 0..254 */
@@ -1929,7 +1978,8 @@ static void slip_report(int end)
 #define ODO_STEP_MAX 160            /* per read; 250 km/h is about 35 counts per 100 ms */
 #define CTR_GAP_MS 1000
 #define CUT_MIN_KMH 15.0
-#define CUT_MIN_RPM 1200.0
+#define CUT_MIN_RPM 900.0           /* 1,200 until v1.6.4: 34 of 123 cuts of the 2026-11-24 drive ended at it with the
+                                     * counter still silent, which ran on to 750-794 rpm in gear (4 of 4 seen) */
 #define CUT_STALL_MS 1500
 #define ODO_ADVANCE_MS 600          /* "advancing": the Odocount changed this recently */
 #define INST_MIN_S 3
@@ -1970,6 +2020,8 @@ static int g_cut;                   /* in a fuel cut now */
 static uint64_t g_cut_odo;          /* odo counts driven in a cut */
 typedef struct { int on; uint64_t t0, since; double rpm, v, thr; int has_rpm, has_v, has_thr, gear; uint64_t cut_ms; } fev_t;
 static fev_t g_fc, g_fs;            /* the cut and the stall (no fuel count while moving) being watched */
+static int g_tail_on;               /* a cut ended at CUT_MIN_RPM and the counter is still silent */
+static uint64_t g_tail_t0;
 static int g_total_raw = -1, g_total_logged = -1, g_total_lines;   /* -1: no value */
 static int32_t g_trip_fuel = -1;    /* the car's per-drive fuel total last read (PID_Drv1AmntFuel_curr) */
 static uint64_t g_drive_t0;         /* when this drive began: the daemon's start, or the car's new drive */
@@ -2123,7 +2175,7 @@ static void fuel_tick(uint64_t t, int have_kmh, double kmh, int have_rpm, double
     }
     if (!counting) {   /* no cut without both counters */
         if (g_fc.on) { g_r_cut++; fev_end(&g_fc, "cut", t, have_rpm, rpm, have_kmh, kmh, have_thr, thr, "gap"); }
-        g_fs.on = 0;
+        g_fs.on = 0; g_tail_on = 0;
         g_cut = 0;
         return;
     }
@@ -2136,6 +2188,14 @@ static void fuel_tick(uint64_t t, int have_kmh, double kmh, int have_rpm, double
         if (g_fs.on) g_fs.cut_ms += t - g_fc.t0;
         g_r_cut++;
         fev_end(&g_fc, "cut", t, have_rpm, rpm, have_kmh, kmh, have_thr, thr, why);
+        if (!strcmp(why, "rpm") && g_fs.on) { g_tail_on = 1; g_tail_t0 = t; }
+    }
+    if ((g_tail_on && (!g_fs.on || !(stalled && moving))) || (g_tail_on && cutc)) {   /* the tail ends: fuel, a stop or a new cut */
+        char r1[16];
+        g_tail_on = 0;
+        snprintf(r1, sizeof r1, have_rpm ? "%.0f" : "-", rpm);
+        if (g_r_lines >= FUEL_EV_LINES) g_r_dropped++;
+        else { g_r_lines++; logf_("fuel cut_tail ms=%llu rpm=%s end=%s", (unsigned long long)(t - g_tail_t0), r1, cutc ? "cut" : why); }
     }
     if (g_fs.on && !(stalled && moving)) {
         if (g_fs.cut_ms == 0) { g_r_stall++; fev_end(&g_fs, "stall", t, have_rpm, rpm, have_kmh, kmh, have_thr, thr, why); }
@@ -2349,6 +2409,21 @@ static void br_cpu(uint64_t t, double *ms)
     if (!g_br.pid) next_look = t + 60000;
 }
 
+/* every report: the candidate signals since the last one, name=min/max/changes ("-": not read) */
+static void cand_report(void)
+{
+    char b[512];
+    size_t n;
+    int k;
+    n = (size_t)snprintf(b, sizeof b, "candidates");
+    for (k = 0; k < C_COUNT && n < sizeof b; k++) {
+        if (g_cv[k].n) n += (size_t)snprintf(b + n, sizeof b - n, " %s=%d/%d/%d", CAND_NAMES[k], g_cv[k].min, g_cv[k].max, g_cv[k].chg);
+        else n += (size_t)snprintf(b + n, sizeof b - n, " %s=-", CAND_NAMES[k]);
+        g_cv[k].n = 0; g_cv[k].chg = 0;
+    }
+    logf_("%s", b);
+}
+
 /* every 2 min (power-off sends no signal): maxima, G sensor use, slip study, own CPU use and the browser's;
  * the state file only when it changed, and not during the boot (g_flash_after). Without a page only
  * intervals in which the car was live are logged. */
@@ -2375,6 +2450,7 @@ static void stats_tick(uint64_t t, int page)
         slip_report(0);
         ds_report();
         fuel_report();
+        cand_report();
         save_state_when_allowed();
     }
     g_last_stats_log = t; cpu0 = c; any_live = 0;
@@ -2399,6 +2475,7 @@ static int build_frame(char *buf, size_t cap, uint64_t t)
         }
     }
     slip_tick(t);
+    cand_step();
     /* motion values are live while any fast field keeps changing (they jitter even at a standstill
      * with the engine running); frozen values, e.g. engine off, show as no value */
     live = 0;
@@ -2534,6 +2611,7 @@ static int ds_replay(const char *path)
     }
     fclose(f);
     if (g_ds_pending) ds_finish();
+    ds_report();   /* the last period's summary */
     ds_rec_flush(0, 1);
     ds_list(b, sizeof b, -2);
     printf("shown [%s]\n", b);
@@ -2542,7 +2620,8 @@ static int ds_replay(const char *path)
 
 /* ---------- WebSocket server (RFC 6455, text frames, one direction of data) ---------- */
 
-#define HANDSHAKE_MS 3000
+#define HANDSHAKE_MS 10000        /* a page (3000 until v1.6.4: a loaded browser missed it on a first open, boot 70) */
+#define NOTE_MS 3000              /* a note: closed this long after the accept whatever it did */
 
 #define NOTE_MAX 10            /* "hook" lines of at most 400 bytes per NOTE_WINDOW_MS: at most 120 KB/h,
                                 * so meters.txt keeps its 10 h in the worst case (PHASE2_KO.md) */
@@ -2553,7 +2632,7 @@ typedef struct {
     int open;                  /* handshake done */
     int note;                  /* GET /hook: the Applications entry's diagnostics (cmumetersHook.js), not a
                                 * page: no history, no frames, no bus; one text frame = one "hook" log
-                                * line, then closed; closed anyway HANDSHAKE_MS after the accept */
+                                * line, then closed; closed anyway NOTE_MS after the accept */
     uint64_t since;            /* accept time; a handshake must finish within HANDSHAKE_MS */
     unsigned char rx[RX_MAX];
     size_t rxn;
@@ -2628,6 +2707,15 @@ static void handle_text(const char *s, size_t n)
         if (json_int(s, n, "\"win\":", &v) && win_ok(v)) g_win = (int)v;
         save_state_when_allowed();
         logf_("shift %d on %d beep %d scale %d win %d", g_shift_rpm, g_shift_on, g_beep_on, g_scale, g_win);
+        return;
+    }
+    /* the page's first painted frame: {"first_frame":ms,"ws_ms":ms} (from the screen's start), logged at once */
+    if (n >= 15 && !memcmp(s, "{\"first_frame\":", 15)) {
+        long w = -1;
+        if (json_int(s, n, "\"first_frame\":", &v)) {
+            if (!json_int(s, n, "\"ws_ms\":", &w)) w = -1;
+            logf_("first_frame ms=%ld ws_ms=%ld", v, w);
+        }
         return;
     }
     /* the page reports its drawing rate every 10 s ({"fps":x,"page":"DRIVE",...}; fields it does not
@@ -2844,6 +2932,9 @@ int main(int argc, char **argv)
         else if (!strcmp(argv[i], "--proc")) g_proc = argv[i + 1];   /* tests: where the browser is looked for */
         else { fprintf(stderr, "unknown argument %s\n", argv[i]); return 2; }
     }
+    /* normal priority: car/boot.sh starts us inside the nice 19 of stage_1.sh (root on the car may lower it;
+     * elsewhere this does nothing). The core comes from boot.sh (core 1, beside the browser, our only client) */
+    if (!replay && setpriority(PRIO_PROCESS, 0, 0) != 0) errno = 0;
     log_init(g_log_path);   /* meters.txt, .slip and .ds (exported together by car/menu) */
     for (i = 0; i < LG_N; i++) {
         if (log_seg > 0) g_lg[i].seg = log_seg;
@@ -2857,6 +2948,7 @@ int main(int argc, char **argv)
     }
     g_period_ms = period;
     g_report_ms = (uint64_t)report_ms; g_minute_ms = (uint64_t)minute_ms;
+    g_cand.path = g_cur.path;   /* the same database (--shm) */
     if (replay) { load_state(); return ds_replay(replay); }   /* the calibration the car would use */
     if (pipe2(g_wake, O_NONBLOCK | O_CLOEXEC) != 0) { fprintf(stderr, "pipe failed\n"); return 1; }
     mkdir_parent(g_log_path);
@@ -2912,8 +3004,26 @@ int main(int argc, char **argv)
     g_period_ms = period;
     started = now_ms();
     g_flash_after = started + (uint64_t)(idle_after > 0 ? idle_after : 0);
-    logf_("start port=%d period=%dms idle_after=%ldms report=%ldms shm=%s%s", port, period, idle_after, report_ms, g_cur.path,
-          tries ? " (after a busy port)" : "");
+    {   /* the start line marks the boot in all three logs (their times are ms since boot), with where it runs:
+         * niceness, the core it last ran on (field 39 of its stat) and the cores it may use */
+        char sline[800], cpus[64] = "", st[1024], *b;
+        int cpu = -1, k, fd, n;
+        cpu_set_t cs;
+        if (sched_getaffinity(0, sizeof cs, &cs) == 0)
+            for (k = 0; k < 32; k++) if (CPU_ISSET(k, &cs)) snprintf(cpus + strlen(cpus), sizeof cpus - strlen(cpus), "%s%d", cpus[0] ? "," : "", k);
+        if ((fd = open("/proc/self/stat", O_RDONLY | O_CLOEXEC)) >= 0) {
+            n = (int)read(fd, st, sizeof st - 1); close(fd);
+            if (n > 0) {
+                st[n] = 0; b = strrchr(st, ')');
+                for (k = 2; b && k < 39; k++) { b = strchr(b + 1, ' '); }   /* field k + 1 follows the k-th space after ")" */
+                if (b) cpu = atoi(b + 1);
+            }
+        }
+        errno = 0; k = getpriority(PRIO_PROCESS, 0);
+        snprintf(sline, sizeof sline, "start port=%d period=%dms idle_after=%ldms report=%ldms shm=%s nice=%d cpu=%d cpus=%s%s", port, period,
+                 idle_after, report_ms, g_cur.path, k, cpu, cpus[0] ? cpus : "-", tries ? " (after a busy port)" : "");
+        logf_("%s", sline); slipf_("%s", sline); dsf_("%s", sline);
+    }
 
     while (!g_stop) {
         struct pollfd pf[3 + MAX_CLIENTS];
@@ -2931,9 +3041,10 @@ int main(int argc, char **argv)
         }
         t = now_ms();
         for (i = 0; i < MAX_CLIENTS; i++) {   /* handshake deadlines also bound the wait */
+            uint64_t lim = g_cl[i].note ? NOTE_MS : HANDSHAKE_MS;
             if (g_cl[i].fd < 0 || (g_cl[i].open && !g_cl[i].note)) continue;
-            if (t >= g_cl[i].since + HANDSHAKE_MS) timeout = 0;
-            else if (timeout < 0 || (int)(g_cl[i].since + HANDSHAKE_MS - t) < timeout) timeout = (int)(g_cl[i].since + HANDSHAKE_MS - t);
+            if (t >= g_cl[i].since + lim) timeout = 0;
+            else if (timeout < 0 || (int)(g_cl[i].since + lim - t) < timeout) timeout = (int)(g_cl[i].since + lim - t);
         }
         /* voltage: connect while a page is open (retry every 5 s); ask again every 5 s */
         if (any_open && g_db_fd < 0 && t >= g_db_next_try) db_connect();
@@ -3030,7 +3141,7 @@ int main(int argc, char **argv)
         }
         t = now_ms();
         for (i = 0; i < MAX_CLIENTS; i++)
-            if (g_cl[i].fd >= 0 && (!g_cl[i].open || g_cl[i].note) && t >= g_cl[i].since + HANDSHAKE_MS)
+            if (g_cl[i].fd >= 0 && (!g_cl[i].open || g_cl[i].note) && t >= g_cl[i].since + (g_cl[i].note ? NOTE_MS : HANDSHAKE_MS))
                 cl_close(&g_cl[i], g_cl[i].note ? "note timeout" : "handshake timeout");
         if (sampling && next_tick && t >= next_tick) {
             char frame[512 + DS_MAX * 48];

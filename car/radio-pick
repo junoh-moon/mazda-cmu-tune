@@ -1,0 +1,134 @@
+#!/bin/sh
+# CMU TUNE item radio: which wl12xx module this boot loads (BusyBox 1.19.2 ash on the CMU).
+# Installed as /data_persist/cmu-tune/radio/pick. The stock /jci/scripts/start_wifi.sh, edited by the
+# item (patches/radio_select.py), runs it in place of its wl12xx insertion and then inserts the stock
+# module itself whenever wl12xx is still not loaded: whatever happens here (missing, failing, killed
+# by the 20 s bound), the boot ends with the stock module or with ours, never with none we could load.
+#
+#   pick                       at boot: insert the diagnostic copy, or nothing (exit 0: ours is loaded)
+#   pick install STOCK CAND    at INSTALL, under the installer's mount lock (car/lib.sh radio_on): write
+#                              the admission record, or update its two pinned md5s keeping the rest
+#
+# The diagnostic copy ($D/wl12xx-diag.ko, made on the car at INSTALL from the car's own stock module)
+# is chosen only when everything below holds; otherwise this boot is stock and unscored (nothing
+# written but the line for this boot, /tmp/cmutune-radio):
+#   wl12xx not loaded yet (never unloaded), wireless Android Auto on (AA DR's guard/waa-on: only its
+#   daemon can confirm), not a calibration boot (check-config.sh's first-check witness, else the
+#   calibration file itself), the admission record readable and not retired, not this boot's second
+#   run, the shared installer mount lock free, the stock module and the copy each with the md5 pinned
+#   in the record.
+# Admission record $D/state (7 lines, the last the md5 of the first six): the boot of the last
+# attempt, the attempts not yet confirmed (out), retired (- or why), the two md5s. Each attempt is
+# written there, fsynced and renamed with its directory fsynced BEFORE the copy is inserted. The
+# wireless daemon writes $D/confirm (boot=<boot id>) once, in that boot, the access point is enabled,
+# the module's identity witness matches and the phone has exchanged traffic both ways; the next boot
+# then clears the debt. Two attempts without confirmation: stock from then on (retired=two-unconfirmed),
+# until REMOVE deletes the record. A record that cannot be read: stock, until REMOVE.
+PATH=/bin:/sbin:/usr/bin:/usr/sbin
+ROOT=${CMUTUNE_ROOT:-}
+[ -z "$ROOT" ] || PATH=${CMUTUNE_PATH:+$CMUTUNE_PATH:}$PATH   # host fixture: its stand-ins first
+export PATH
+D=$ROOT/data_persist/cmu-tune/radio
+STATE=$D/state
+MODULE=$ROOT/lib/modules/3.0.35/kernel/drivers/net/wireless/wl12xx/wl12xx.ko
+CAND=$D/wl12xx-diag.ko
+LOCK=$ROOT/tmp/.mx5dr-mount.lock   # car/lib.sh MOUNT_LOCK
+
+# Test-only power cut: a fixture names the boundary at which the process stops (never on the car).
+cut_here() { [ -z "$ROOT" ] || [ "${CMUTUNE_RADIO_CUT:-}" != "$1" ] || exit 70; }
+# fsync of the named files/directories (stock BusyBox applet); a shell without it: a global sync
+jsync() { fsync "$@" 2>/dev/null || sync; }
+
+# Sets j_boot j_out j_ret j_stock j_cand; 1 when the record is missing, torn or not ours.
+j_read() {
+    [ -f "$STATE" ] && [ ! -L "$STATE" ] || return 1
+    jn=0; j_sum=
+    while IFS= read -r jl; do
+        jn=$((jn + 1))
+        case "$jn:$jl" in
+            '1:cmutune-radio 1') ;;
+            2:boot=-|2:boot=????????-????-????-????-????????????) j_boot=${jl#boot=};;
+            3:out=0|3:out=1|3:out=2) j_out=${jl#out=};;
+            4:retired=-|4:retired=two-unconfirmed) j_ret=${jl#retired=};;
+            5:stock=*) j_stock=${jl#stock=};;
+            6:cand=*) j_cand=${jl#cand=};;
+            7:sum=*) j_sum=${jl#sum=};;
+            *) return 1;;
+        esac
+    done < "$STATE"
+    [ "$jn" = 7 ] && [ "${#j_stock}" = 32 ] && [ "${#j_cand}" = 32 ] &&
+        [ "$(head -n 6 "$STATE" | md5sum | cut -c1-32)" = "$j_sum" ]
+}
+# boot out retired stock cand: the next record, durable before this returns 0
+j_write() {
+    jt=$D/state.new
+    cut_here 1
+    rm -f "$jt"
+    printf 'cmutune-radio 1\nboot=%s\nout=%s\nretired=%s\nstock=%s\ncand=%s\n' "$@" > "$jt" 2>/dev/null || { rm -f "$jt"; return 1; }
+    cut_here 2
+    js=$(md5sum < "$jt" | cut -c1-32)
+    case "$js" in *[!0-9a-f]*|'') rm -f "$jt"; return 1;; esac
+    [ "${#js}" = 32 ] && printf 'sum=%s\n' "$js" >> "$jt" 2>/dev/null || { rm -f "$jt"; return 1; }
+    jsync "$jt"
+    cut_here 3
+    mv -f "$jt" "$STATE" || { rm -f "$jt"; return 1; }
+    cut_here 4
+    jsync "$D"
+    cut_here 5
+}
+
+# One line for this boot (stdout and /tmp/cmutune-radio, which the wireless daemon reports)
+said() {
+    sl="radio_pick driver=$1 reason=$2 out=${j_out:--}"
+    echo "$sl"
+    { echo "$sl" > "$ROOT/tmp/cmutune-radio.new" && mv -f "$ROOT/tmp/cmutune-radio.new" "$ROOT/tmp/cmutune-radio"; } 2>/dev/null
+}
+
+pick() {
+    [ ! -d "$ROOT/sys/module/wl12xx" ] || { said existing loaded; return 1; }
+    [ -f "$ROOT/data_persist/mx5-aa-dr/guard/waa-on" ] || { said stock wireless-off; return 1; }
+    if [ -d "$ROOT/tmp/cmutune-radio-cfg" ]; then
+        [ -f "$ROOT/tmp/cmutune-radio-cfg/nvs" ] || { said stock calibration; return 1; }
+    elif [ ! -f "$ROOT/config-mfg/wl1271-nvs.bin" ]; then said stock calibration; return 1
+    fi
+    [ -e "$STATE" ] || [ -L "$STATE" ] || { said stock not-armed; return 1; }
+    bid=$(cat "$ROOT/proc/sys/kernel/random/boot_id" 2>/dev/null)
+    case "$bid" in ????????-????-????-????-????????????) ;; *) said stock boot-id; return 1;; esac
+    case "$bid" in *[!0-9a-f-]*) said stock boot-id; return 1;; esac
+    if [ ! -e "$LOCK" ]; then (umask 077; : > "$LOCK") 2>/dev/null || :; fi
+    { [ -f "$LOCK" ] && [ ! -L "$LOCK" ] && exec 9<> "$LOCK" && flock -n 9; } 2>/dev/null || { said stock busy; return 1; }
+    j_read || { said stock state-unreadable; return 1; }
+    [ "$j_ret" = - ] || { said stock "retired-$j_ret"; return 1; }
+    [ "$j_boot" != "$bid" ] || { said stock repeat; return 1; }
+    if [ "$j_out" != 0 ] && [ -f "$D/confirm" ] && [ ! -L "$D/confirm" ]; then
+        IFS= read -r jc < "$D/confirm" 2>/dev/null || jc=
+        [ "$jc" != "boot=$j_boot" ] || j_out=0
+    fi
+    if [ "$j_out" -ge 2 ]; then
+        j_write "$j_boot" "$j_out" two-unconfirmed "$j_stock" "$j_cand" || { said stock state-unwritable; return 1; }
+        said stock retired-two-unconfirmed; return 1
+    fi
+    [ -f "$CAND" ] || { said stock no-candidate; return 1; }
+    [ "$(md5sum "$MODULE" 2>/dev/null | cut -c1-32)" = "$j_stock" ] || { said stock stock-mismatch; return 1; }
+    [ "$(md5sum "$CAND" 2>/dev/null | cut -c1-32)" = "$j_cand" ] || { said stock candidate-mismatch; return 1; }
+    j_out=$((j_out + 1))
+    j_write "$bid" "$j_out" - "$j_stock" "$j_cand" || { said stock state-unwritable; return 1; }
+    exec 9>&-
+    cut_here 6
+    insmod "$CAND" || { said stock insert-failed; return 1; }
+    said diag armed
+}
+
+case "${1:-}" in
+    '') pick;;
+    install)
+        case "${2:-}${3:-}" in *[!0-9a-f]*) echo 'radio: bad md5'; exit 1;; esac
+        [ "${#2}" = 32 ] && [ "${#3}" = 32 ] || { echo 'radio: bad md5'; exit 1; }
+        if [ ! -e "$STATE" ] && [ ! -L "$STATE" ]; then j_write - 0 - "$2" "$3" || { echo 'radio: cannot write the admission record'; exit 1; }
+        elif j_read; then
+            [ "$j_stock $j_cand" = "$2 $3" ] || j_write "$j_boot" "$j_out" "$j_ret" "$2" "$3" ||
+                { echo 'radio: cannot update the admission record'; exit 1; }
+        else echo 'radio: admission record unreadable: kept (stock until REMOVE)'; exit 1
+        fi;;
+    *) echo 'usage: pick [install STOCK_MD5 CANDIDATE_MD5]'; exit 2;;
+esac

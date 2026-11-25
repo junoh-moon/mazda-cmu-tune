@@ -1484,7 +1484,7 @@ def main():
 
 
 
-CU_CAP, CU_D0, CU_RESUME_MS, CU_TIGHT, CU_START, CU_XF = 47, 6, 150, 12, 8, 256  # aacfix.c
+CU_CAP, CU_D0, CU_RESUME_MS, CU_TIGHT, CU_START, CU_XF, CU_FRAMES = 47, 6, 150, 12, 8, 256, 1024  # aacfix.c
 CU_KEYS = ("cu_max", "cu_min", "cu_drop", "cu_rep", "cu_sil_ms", "cu_sil", "cu_pre", "cu_fb", "cu_lvl", "cu_mode",
            "cu_wide", "cu_wide_ms", "cu_sdrop", "cu_kdrop", "cu_dly")
 HIST = (200, 300, 500, 700, 1000, 2000)
@@ -1493,8 +1493,9 @@ HIST = (200, 300, 500, 700, 1000, 2000)
 def clean_capture(st, segs, hs, clip_frames, expected_end):
     """W47 must match every expected unit, in order, through the last streamed unit."""
     keys = ("cu_drop", "cu_sdrop", "cu_sil", "cu_fb", "cu_mode", "cu_wide", "cu_rep")
-    if not segs or segs[0][1] >= 1024 or any(int(st.get(k, -9)) != 0 for k in keys):
+    if not segs or segs[0][1] > CU_FRAMES or any(int(st.get(k, -9)) != 0 for k in keys):
         return False
+    # The stock reference begins with one AAC preroll unit of silence.
     base = 0
     for zero, other, jump in hs:
         if jump < -clip_frames // 2:
@@ -1507,6 +1508,18 @@ def clean_capture(st, segs, hs, clip_frames, expected_end):
             return False
     _, ref_start, frames = segs[-1]
     return base + ref_start + frames >= expected_end
+
+
+def dropped_at_joints(segs, hs):
+    """Whole units removed between matched runs. The EMPTY fade can begin with a few zero frames."""
+    total = 0
+    for (_, ref_start, _), (zero, other, jump) in zip(segs[1:], hs):
+        units, fade_zeros = divmod(jump - other, CU_FRAMES)
+        if units < 0 or (fade_zeros and not (fade_zeros <= zero and other + fade_zeros <= CU_XF + 2
+                                            and abs(ref_start % CU_FRAMES - CU_XF) <= 2)):
+            return -1
+        total += units
+    return total
 
 
 def media_pauses(text):
@@ -1524,16 +1537,23 @@ def cushion_checks(need):
     tight = {k: "0" for k in ("cu_drop", "cu_sdrop", "cu_sil", "cu_fb", "cu_mode", "cu_wide", "cu_rep")}
     clip = 376 * 1024
     seam = 950
-    whole = [(0, 0, clip), (clip + seam, seam, 8 * 1024 - seam)]
+    whole = [(CU_FRAMES, CU_FRAMES, clip - CU_FRAMES), (clip + seam, seam, 8 * CU_FRAMES - seam)]
     joint = [(0, seam, seam - clip)]
     end = clip + 8 * 1024
     need(clean_capture(tight, whole, joint, clip, end), "CT W47 accepts a complete capture across a clip junction")
     need(not clean_capture(tight, [], [], clip, end), "CT W47 rejects an empty capture")
+    missing_head = [(CU_FRAMES, 2 * CU_FRAMES, clip - 2 * CU_FRAMES), whole[1]]
+    need(not clean_capture(tight, missing_head, joint, clip, end), "CT W47 rejects a missing first sound unit")
     need(not clean_capture(tight, whole[:1], [], clip, end), "CT W47 rejects a missing final clip")
     need(not clean_capture(tight, whole, [(0, seam, seam - clip + 1024)], clip, end),
          "CT W47 rejects a unit missing at a clip junction")
     need(not clean_capture(dict(tight, cu_mode="1", cu_wide="1"), whole, joint, clip, end),
          "CT W47 rejects WIDE")
+    resumed = [(0, 0, CU_FRAMES), (CU_FRAMES + 4800 + CU_XF, (1 + 9) * CU_FRAMES + CU_XF, 768)]
+    need(dropped_at_joints(resumed, [(4801, 255, 9 * CU_FRAMES + CU_XF)]) == 9,
+         "CT W39 counts nine missing units across an EMPTY fade with a zero sample")
+    need(dropped_at_joints(resumed, [(4801, 255, 9 * CU_FRAMES + CU_XF + 10)]) == -1,
+         "CT W39 rejects an unexplained partial-unit skip")
     pauses = [(100, 250), (400, 500), (700, 1000)]
     elapsed = device_elapsed(200, 600, pauses)
     need(elapsed == 250, f"CT W38/W39 overlapping pause credit: {elapsed} us of device time (want 250)")
@@ -1618,7 +1638,7 @@ def cushion_cases(args, work, report, need, lib, direct, only=None, rep=None, tr
     _, raw, _ = adts_frames((HERE / "tone-1khz-48k-stereo.aac").read_bytes())
     _, raw_b, _ = adts_frames((HERE / "tone-1500hz-48k-stereo.aac").read_bytes())
     ref = ref_decode(args, work, nz, "noise")
-    U = 1024
+    U = CU_FRAMES
     num = lambda st, k: int(st.get(k, -9))
     hist = lambda st, pre: [num(st, f"{pre}{b}") for b in HIST]
     offer = ("0xa03", "alone", "offer")
@@ -1679,11 +1699,9 @@ def cushion_cases(args, work, report, need, lib, direct, only=None, rep=None, tr
         big = [(i, z) for i, (z, _, _) in enumerate(hs) if z >= 48 * 20]
         return big[0] if len(big) == 1 else (-1, 0)
 
-    def drops_exact(st, hs):
-        """every other joint is a whole number of dropped units (plus its crossfade), and they add up to the units dropped
-        at the cap and by shrinking (cu_drop + cu_kdrop; those of the Start, cu_sdrop, are before the first run)"""
-        return all(k - o >= 0 and (k - o) % U == 0 for _, o, k in hs) and \
-            sum(k - o for _, o, k in hs) == (num(st, "cu_drop") + max(0, num(st, "cu_kdrop"))) * U
+    def drops_exact(st, segs, hs):
+        # The Start's cu_sdrop units are before the first run.
+        return dropped_at_joints(segs, hs) == num(st, "cu_drop") + max(0, num(st, "cu_kdrop"))
 
     def start_drop(st, segs, pile):
         """a TIGHT Start with `pile` units pushed before the activation: the oldest above CU_TIGHT go (cu_sdrop: two fewer
@@ -1704,7 +1722,7 @@ def cushion_cases(args, work, report, need, lib, direct, only=None, rep=None, tr
             ("gap", 300), ("burst", 14), ("u", nz[220:300]), ("gap", 700), ("burst", 33), ("u", nz[300:])],
             extra=("noactive",))
         i, z = silent_hole(segs, hs)
-        need(i >= 0 and (segs[i][1] + segs[i][2]) // U <= 121 and start_drop(st, segs, 36) and drops_exact(st, hs)
+        need(i >= 0 and (segs[i][1] + segs[i][2]) // U <= 121 and start_drop(st, segs, 36) and drops_exact(st, segs, hs)
              and segs[-1][1] + segs[-1][2] >= len(ref) // 4 - 2 * U and num(st, "cu_sil") == 1
              and num(st, "cu_wide") == 1 and num(st, "cu_mode") == 1 and num(st, "cu_fb") == 0
              and hist(st, "ag")[1] >= 1 and hist(st, "ag")[3] >= 1,
@@ -1722,7 +1740,7 @@ def cushion_cases(args, work, report, need, lib, direct, only=None, rep=None, tr
         t = unit_push_us(work)
         gap = (t[140] - t[139]) / 1000 if len(t) > 140 else -1
         i, z = silent_hole(segs, hs)
-        ok = i >= 0 and len(t) > 140 and all(k == 0 for _, _, k in hs[:i]) and drops_exact(st, hs) \
+        ok = i >= 0 and len(t) > 140 and all(k == 0 for _, _, k in hs[:i]) and drops_exact(st, segs, hs) \
             and segs[-1][1] + segs[-1][2] >= len(ref) // 4 - 2 * U
         if ok:
             (q0, p0, n0), (q1, p1, n1) = segs[i], segs[i + 1]
@@ -1756,9 +1774,9 @@ def cushion_cases(args, work, report, need, lib, direct, only=None, rep=None, tr
                 played = frame_time(dev, q1 + u * U - p1 - 1)
                 late.append(device_elapsed(t[u], played, pauses) / 1000)
         # units of the burst beyond the decoder's 141-unit upstream bound never reach it (own_drop): they are missing too
-        missing = sum(k - o for _, o, k in hs)
-        ok = i >= 0 and num(st, "cu_drop") > 100 and all(k - o >= 0 and (k - o) % U == 0 for _, o, k in hs) \
-            and num(st, "cu_drop") * U <= missing <= (num(st, "cu_drop") + num(st, "own_drop")) * U and len(late) >= 40 \
+        missing = dropped_at_joints(segs, hs)
+        ok = i >= 0 and num(st, "cu_drop") > 100 \
+            and num(st, "cu_drop") <= missing <= num(st, "cu_drop") + num(st, "own_drop") and len(late) >= 40 \
             and max(late) <= (CU_CAP + CU_D0) * U / 48 + 100 and num(st, "cu_sil") == 1 and num(st, "cu_fb") == 0 \
             and num(st, "own_skip") >= num(st, "cu_drop") and num(st, "zr2000") == 1
         need(ok, f"W39 a 4 s gap, then 188 units at once: one silence (a zero run of 2 s or more), then the newest: the "
@@ -1784,7 +1802,10 @@ def cushion_cases(args, work, report, need, lib, direct, only=None, rep=None, tr
             st, text, cap, segs, hs, dev, view = run(name, ops, use=use)
             ends = [(p0 + n0) // U for q0, p0, n0 in segs[:-1]]
             hole = lambda unit: sum(z for (z, _, _), e in zip(hs, ends) if abs(e - unit) <= 2) / 48
-            res[name] = (hole(100), hole(240), all(k == 0 and o == 0 for _, o, k in hs), st, view)
+            clean = (segs and segs[-1][1] + segs[-1][2] >= len(ref) // 4 - 2 * U
+                     and dropped_at_joints(segs, hs) == 0
+                     and (use != direct or all(k == 0 and o == 0 for _, o, k in hs)))
+            res[name] = (hole(100), hole(240), clean, st, view)
             if rep is not None:
                 sn, t0 = snaps[name], snaps[name]["t0"]
                 t = [y / 1000 - t0 for _, y in sn["p"]]   # just after each push
@@ -1887,7 +1908,7 @@ def cushion_cases(args, work, report, need, lib, direct, only=None, rep=None, tr
         t = unit_push_us(work)
         late = [frame_time(dev, q + u * U - p) / 1000 - t[u] / 1000
                 for q, p, n in segs for u in range(p // U + 1, (p + n) // U) if 60 <= u < len(t)]
-        need(start_drop(st, segs, 34) and drops_exact(st, hs) and all(z < 48 * 20 for z, _, _ in hs)
+        need(start_drop(st, segs, 34) and drops_exact(st, segs, hs) and all(z < 48 * 20 for z, _, _ in hs)
              and segs[-1][1] + segs[-1][2] >= len(ref) // 4 - 2 * U and len(late) >= 200
              and max(late) <= (CU_TIGHT + CU_D0 + 1) * 21.34 + 60 and num(st, "cu_mode") == 0
              and num(st, "cu_wide") == 0 and num(st, "cu_sil") == 0 and num(st, "cu_fb") == 0,
@@ -1906,7 +1927,7 @@ def cushion_cases(args, work, report, need, lib, direct, only=None, rep=None, tr
         late = [frame_time(dev, q + u * U - p) / 1000 - t[u] / 1000
                 for q, p, n in segs for u in range(p // U + 1, (p + n) // U) if 240 <= u < len(t)]
         need(i >= 0 and (segs[i][1] + segs[i][2]) // U >= 199 and num(st, "cu_wide") == 1 and num(st, "cu_mode") == 1
-             and num(st, "cu_sil") == 1 and drops_exact(st, hs) and len(late) >= 60 and min(late) >= 520,
+             and num(st, "cu_sil") == 1 and drops_exact(st, segs, hs) and len(late) >= 60 and min(late) >= 520,
              f"W45 TIGHT to WIDE at a 600 ms gap: one silence, then the backlog kept: later units "
              f"{min(late or [0]):.0f}..{max(late or [0]):.0f} ms late (at least 520), cu_wide=1 cu_mode=1: {view}")
     if not only or "W47" in only:

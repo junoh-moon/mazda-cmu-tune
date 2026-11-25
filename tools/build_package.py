@@ -50,6 +50,9 @@ TARGETS = [  # item, target, recipe kind, recipe, oracle (host patcher) output n
     ('cpidle', '/jci/carplay/blmjcicarplay.so', 'bin', 'cpidle.bin', 'blmjcicarplay.so'),
     # rules at the end of the stock log pattern database (patches/syslog_rules.py)
     ('logquiet', '/etc/syslog-ng/rules/rules.xml', 'text', 'rules.txt', 'rules.xml'),
+    # the GUI logger: per-app levels on the car too, the maintenance app at warn (patches/gui_log_quiet.py)
+    ('logquiet', '/jci/gui/framework/js/Log.js', 'text', 'guilog.txt', 'Log.js'),
+    ('logquiet', '/jci/gui/common/js/logDefaults.js', 'text', 'logdefaults.txt', 'logDefaults.js'),
 ]
 
 
@@ -78,7 +81,9 @@ def main():
            'stage_1.sh': os.path.join(a.rootfs, 'jci/scripts/stage_1.sh'),
            'libjciuiasystem.so': os.path.join(a.rootfs, 'jci/mmui/uia/libjciuiasystem.so'),
            'blmjcicarplay.so': os.path.join(a.rootfs, 'jci/carplay/blmjcicarplay.so'),
-           'rules.xml': os.path.join(a.rootfs, 'etc/syslog-ng/rules/rules.xml')}
+           'rules.xml': os.path.join(a.rootfs, 'etc/syslog-ng/rules/rules.xml'),
+           'Log.js': os.path.join(a.rootfs, 'jci/gui/framework/js/Log.js'),
+           'logDefaults.js': os.path.join(a.rootfs, 'jci/gui/common/js/logDefaults.js')}
     for name in ('sm.conf', 'sm_WCP.conf'):
         run(py + [os.path.join(REPO, 'tools/sm_optimize.py'), src[name], os.path.join(REPO, 'profiles/phase1.json'),
                   os.path.join(oracle, name)])
@@ -91,6 +96,10 @@ def main():
     run(py + [os.path.join(REPO, 'patches/uiasystem_no_radio.py'), src['libjciuiasystem.so'], os.path.join(oracle, 'libjciuiasystem.so')])
     run(py + [os.path.join(REPO, 'patches/carplay_idle_wait.py'), src['blmjcicarplay.so'], os.path.join(oracle, 'blmjcicarplay.so')])
     run(py + [os.path.join(REPO, 'patches/syslog_rules.py'), src['rules.xml'], os.path.join(oracle, 'rules.xml')])
+    for name in ('Log.js', 'logDefaults.js'):
+        run(py + [os.path.join(REPO, 'patches/gui_log_quiet.py'), name, src[name], os.path.join(oracle, name)])
+    run(['node', os.path.join(REPO, 'tests/gui_log_quiet_test.js'), src['Log.js'], src['logDefaults.js'],
+         os.path.join(oracle, 'Log.js'), os.path.join(oracle, 'logDefaults.js')])
 
     # the car-side editors must reproduce the oracle byte for byte (also: tests/recipe_test.sh)
     for f in ('menu', 'lib.sh', 'profiler.sh', 'boot.sh', 'touch.sh', 'aatouch.sh', 'drivetouch.sh', 'smedit.awk', 'textedit.awk', 'legacy.txt'):

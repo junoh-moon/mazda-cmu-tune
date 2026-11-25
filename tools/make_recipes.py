@@ -14,6 +14,7 @@ import opera_cache as oc            # noqa: E402
 import uiasystem_no_radio as nr     # noqa: E402
 import carplay_idle_wait as cp      # noqa: E402
 import syslog_rules as sr           # noqa: E402
+import gui_log_quiet as gl          # noqa: E402
 
 
 def esc(s):
@@ -70,6 +71,11 @@ def rules_recipe():
             + ''.join(row('line', '-', '-', o, n) for o, n in sr.EDITS))
 
 
+def guilog_recipe(name):
+    return lambda: (f'# item logquiet: {name}, the maintenance app\'s Info lines (car/textedit.awk)\n'
+                    + ''.join(row('line', '-', '-', o, n) for o, n in gl.EDITS[name]))
+
+
 def bin_recipe(title, edits, stock_md5, new_md5):
     """car/lib.sh bin_edit: one "<offset> <old hex> <new hex>" line per place, then the two md5s."""
     return (f'# {title} (car/lib.sh bin_edit)\n# offset, old bytes, new bytes; then md5 of the stock file and of the result\n'
@@ -87,7 +93,8 @@ def cpidle_recipe():
 
 RECIPES = {'phase1.sm': sm_recipe, 'websockets.txt': websockets_recipe, 'systemapp.txt': systemapp_recipe,
            'opera.txt': opera_recipe, 'stage1.txt': stage1_recipe, 'noradio.bin': noradio_recipe,
-           'cpidle.bin': cpidle_recipe, 'rules.txt': rules_recipe}
+           'cpidle.bin': cpidle_recipe, 'rules.txt': rules_recipe,
+           'guilog.txt': guilog_recipe('Log.js'), 'logdefaults.txt': guilog_recipe('logDefaults.js')}
 
 if __name__ == '__main__':
     out = sys.argv[1]

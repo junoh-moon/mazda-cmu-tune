@@ -97,7 +97,9 @@ profiler_off() {
 # while the unit waits for wired Android Auto) and cpidle (two instructions of blmjcicarplay.so:
 # the CarPlay service, kept running but unused on this car, wakes every 10 ms instead of every 1 ms)
 # and logquiet (rules at the end of the stock log pattern database: two repeated error lines no longer
-# reach the flash error log; they stay in the RAM log).
+# reach the flash error log, they stay in the RAM log; the maintenance chain's repeated Info lines are
+# tagged for the RAM log's filter (console item); and the GUI logger checks per-app levels on the car,
+# with the maintenance app at warn).
 # A file another tool changed is left alone and never blocks
 # phase 1; a failed change is put back. Only a warning either way.
 OPTIONAL='menus cache meters xmvoice noradio cpidle logquiet'

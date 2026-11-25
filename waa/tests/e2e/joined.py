@@ -258,28 +258,27 @@ def build_product(args, work, fault):
                      "        memcpy(fields, previous, sizeof previous);\n"
                      "    else {\n        d.handsfree = handsfree_peer(fields);\n"
                      "        memcpy(previous, fields, sizeof previous);\n    }")
-            (product / "daemon.h").symlink_to(original.with_name("daemon.h"))
         elif fault == "no-wake-on-start":  # adv6 codex-a: the owned start waits for the ordinary poll
             original = WAA / "daemon/main.c"
             before = "        activation_edge(d.connected_at + 2000);"
             after = "        /* no wake on the owned start */"
-            (product / "daemon.h").symlink_to(original.with_name("daemon.h"))
         elif fault == "cached-handsfree":
             original = WAA / "daemon/main.c"
             before = "    d.handsfree = handsfree_peer(fields);\n    bca_handsfree_row(fields, 1, 0);"
             after = ("    if (strcmp(d.handsfree, \"qualified\")) {\n        d.handsfree = handsfree_peer(fields);\n"
                      "        bca_handsfree_row(fields, 1, 0);\n    }")
-            (product / "daemon.h").symlink_to(original.with_name("daemon.h"))
         elif fault == "missing-hold":
             # Preserve the daemon's successful-write log, suppress only the four PTY bytes.
             original = WAA / "daemon/main.c"
             before = "ssize_t n = write(d.pty, out, len);\n    if (n > 0)"
             after = "ssize_t n = (ssize_t)len;\n    if (n > 0)"
-            (product / "daemon.h").symlink_to(original.with_name("daemon.h"))
         else:
             original = WAA / "wpp/wpp_hu.c"
             before = "m.port = h->port;\n    m.has_port"
             after = "m.port = (uint16_t)(h->port + 1);\n    m.has_port"
+        if original.parent == WAA / "daemon":  # the variant includes the daemon's own headers by name
+            for header in (WAA / "daemon").glob("*.h"):
+                (product / header.name).symlink_to(header)
         source = original.read_text()
         require(source.count(before) == 1, "control patch no longer matches " + str(original))
         variant = product / original.name

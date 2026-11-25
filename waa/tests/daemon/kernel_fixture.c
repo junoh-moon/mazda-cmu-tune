@@ -103,6 +103,9 @@ int open(const char *path, int flags, ...)
         va_end(args);
     }
     note_open(path);
+    const char *boot = getenv("WAA_TEST_BOOT_ID");
+    if (boot && !strcmp(path, "/proc/sys/kernel/random/boot_id"))
+        return real_open(boot, flags, mode);
     /* WAA_TEST_BLOCKING: a debugfs file whose read the driver holds. wl12xx's driver_state_read and the
        fw-statistics readers take wl->mutex with mutex_lock (uninterruptible: O_NONBLOCK does not bound it), and
        a recovery holds that mutex for seconds. That path is a FIFO nobody writes to, opened here without

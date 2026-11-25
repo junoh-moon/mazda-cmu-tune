@@ -25,7 +25,7 @@ int64_t __wrap_wpp_now_ms(void) { return g_clock; }
 
 /* power cuts: the n-th rename (1-based) of the controller's files is the cut; before: it does not land; after:
  * it lands. From the cut on nothing more of that boot lands (dead). */
-static int g_renames, g_cut_at, g_cut_after, g_dead;
+static int g_renames, g_cut_at, g_cut_after, g_dead, g_fail_checkpoint;
 static int ours(const char *b)
 {
     size_t n = strlen(b);
@@ -35,6 +35,7 @@ int __real_rename(const char *a, const char *b);
 int __wrap_rename(const char *a, const char *b);
 int __wrap_rename(const char *a, const char *b)
 {
+    if (g_fail_checkpoint && !strcmp(b, "radio-arm")) { errno = EIO; return -1; }
     if (ours(b) && !g_dead && ++g_renames == g_cut_at) {
         g_dead = 1;
         if (g_cut_after) return __real_rename(a, b);
@@ -77,9 +78,10 @@ static void wipe(void)
 {
     unlink("radio-arm");
     unlink("radio-arm-retired");
+    unlink("ap-tuned-try");
     unlink(want_path);
     unlink(pick_path);
-    g_renames = g_cut_at = g_cut_after = g_dead = 0;
+    g_renames = g_cut_at = g_cut_after = g_dead = g_fail_checkpoint = 0;
 }
 /* CMU TUNE's selector at the Wi-Fi start: loads what want asks for (works), else stock */
 static int g_selector_works = 1;
@@ -141,23 +143,60 @@ static const char *boot(int no_ready, unsigned minutes, unsigned n200, unsigned 
 }
 #define RUNS(w, ...) do { const char *want_[] = {__VA_ARGS__}; for (unsigned i_ = 0; i_ < sizeof want_ / sizeof *want_; i_++) { const char *got_ = w; CHECK(!strcmp(got_, want_[i_]), "boot %u ran %s, want %s\n%s", i_, got_, want_[i_], rows()); } } while (0)
 
-/* The owner's first trips: the boot after INSTALL is OLD (want did not exist at its Wi-Fi start, so no image was
- * asked), then N1 (psi, channel 1); a better N1 stays for good after one OLD and one N1 boot of 12 minutes each. */
+/* Fresh INSTALL seeds psi before the selector runs. */
 static void first_trips(void)
 {
     wipe();
-    CHECK(!strcmp(boot(0, 12, 20, 1), "old"), "first boot not OLD:\n%s", rows());
-    CHECK(!strcmp(want_fw(), "psi"), "want after the OLD boot: %s", want_fw());
-    CHECK(!strcmp(boot(0, 12, 10, 0), "n1"), "second boot not N1:\n%s", rows());
+    put(want_path, "fw=psi gen=0 seq=0\n");
+    RUNS(boot(0, 12, 10, 0), "n1");
     CHECK(row_since("radio_arm arm=n1 pos=1 side=chal reason=trial fw=psi ch=1"), "N1's row:\n%s", rows());
+    CHECK(strstr(slurp("radio-arm"), ",1/720000/"), "seeded N1 play not checkpointed: %s", slurp("radio-arm"));
+    CHECK(!strcmp(want_fw(), "stock"), "want after the first drive: %s", want_fw());
+    RUNS(boot(0, 12, 20, 1), "old");
     CHECK(!strcmp(want_fw(), "psi"), "want after N1 won: %s", want_fw());
     for (unsigned i = 0; i < 3; i++) {
-        CHECK(!strcmp(boot(0, 5, 10, 0), "n1"), "N1 not kept:\n%s", rows());
+        RUNS(boot(0, 5, 10, 0), "n1");
         CHECK(row_since("reason=decided") && row_since("decided=n1"), "rows:\n%s", rows());
     }
     CHECK(!dropped("n1") && !*slurp("radio-arm-retired"), "something dropped: %s", slurp("radio-arm-retired"));
     cases++;
-    printf("ok first trips: OLD (nothing asked yet), N1 (psi, channel 1), N1 not worse: N1 for good, want psi\n");
+    printf("ok first trips: INSTALL seed -> N1 with a checkpoint, OLD, then the winner N1\n");
+}
+
+static void failed_checkpoint(void)
+{
+    wipe();
+    g_fail_checkpoint = 1;
+    RUNS(boot(0, 0, 0, 0), "old");
+    CHECK(!strcmp(want_fw(), "stock"), "failed checkpoint still requested %s", want_fw());
+    g_fail_checkpoint = 0;
+    cases++;
+    printf("ok failed checkpoint requests stock\n");
+}
+
+static void unknown_image(void)
+{
+    for (int no_field = 0; no_field <= 1; no_field++) {
+        wipe();
+        RUNS(boot(0, 3, 20, 1), "old");
+        if (no_field)
+            put(pick_path, "radio_pick driver=diag reason=armed out=1\n");
+        else
+            unlink(pick_path);
+        arm_boot(boot_id(++g_boots));
+        mark();
+        arm_start();
+        arm_ready();
+        arm_transport(1);
+        arm_gaps(5, 1, 60000, 10, 0);
+        arm_exit();
+        CHECK(row_since("arm=none ") && row_since("fw=unknown"), "unknown firmware was scored:\n%s", rows());
+        CHECK(!strcmp(want_fw(), "stock"), "unknown firmware requested %s", want_fw());
+        CHECK(strstr(slurp("radio-arm"), " na=0 ") && strstr(slurp("radio-arm"), " s=1/180000/"),
+              "unknown firmware changed OLD's pool: %s", slurp("radio-arm"));
+    }
+    cases++;
+    printf("ok missing selector and legacy report are unscored and request stock\n");
 }
 
 /* Alternation until both sides have 10 minutes: short trips alternate challenger/OLD; OLD's minutes stay pooled,
@@ -205,32 +244,22 @@ static void exhausted(void)
     printf("ok exhausted: OLD, N1, N2, N3, N4 each lose (OLD 12 minutes, each 12 minutes worse): OLD for good, want stock\n");
 }
 
-/* Asked for an image, got stock: an OLD boot (its minutes pool); twice: the image challengers go, N4 comes */
+/* Two refusals of psi say nothing about tim. */
 static void unavailable(void)
 {
     wipe();
     RUNS(boot(0, 3, 20, 1), "old");
     g_selector_works = 0;
-    RUNS(boot(0, 3, 20, 1), "old");                   /* asked psi, got stock */
-    CHECK(!dropped("n1"), "one missing image dropped N1");
-    CHECK(strstr(slurp("radio-arm"), "na=1 "), "not counted: %s", slurp("radio-arm"));
-    RUNS(boot(0, 3, 20, 1), "old");                   /* twice */
-    CHECK(dropped("n1") && dropped("n2") && dropped("n3") && strstr(slurp("radio-arm-retired"), "why=unavailable"),
-          "image challengers not dropped: %s", slurp("radio-arm-retired"));
-    CHECK(!strcmp(want_fw(), "stock"), "want: %s", want_fw());
-    RUNS(boot(0, 3, 20, 1), "n4");
-    CHECK(row_since("arm=n4") && row_since("fw=stock ch=6"), "N4's row:\n%s", rows());
+    RUNS(boot(0, 3, 20, 1), "old");
+    CHECK(!dropped("n1") && strstr(slurp("radio-arm"), "na=1 "), "first miss: %s", slurp("radio-arm"));
+    RUNS(boot(0, 3, 20, 1), "old");
     g_selector_works = 1;
-    CHECK(strstr(slurp("radio-arm"), " s=3/540000/") , "OLD boots and minutes not pooled: %s", slurp("radio-arm"));
-    g_selector_works = 1;
-    /* the selector retired the images itself: the same path */
-    wipe();
-    g_selector_works = 0;
-    for (unsigned i = 0; i < 3; i++) boot(0, 3, 20, 1);
-    CHECK(!strcmp(boot(0, 3, 20, 1), "n4"), "not N4: %s", g_word);
-    g_selector_works = 1;
+    CHECK(dropped("n1") && dropped("n2") && !dropped("n3"), "psi misses retired tim: %s", slurp("radio-arm-retired"));
+    CHECK(!strcmp(want_fw(), "tim"), "want: %s", want_fw());
+    CHECK(strstr(slurp("radio-arm"), " s=3/540000/"), "OLD boots and minutes not pooled: %s", slurp("radio-arm"));
+    RUNS(boot(0, 3, 20, 1), "n3");
     cases++;
-    printf("ok asked but not loaded: an OLD boot that pools its minutes; the second time N1-N3 go (unavailable), N4 runs\n");
+    printf("ok two psi refusals retire just psi, tim runs with its own refusal count\n");
 }
 
 static void no_radio_item(void)
@@ -298,7 +327,14 @@ static void guard(void)
         case 2: arm_session_end("tcp-timeout", 1, 0); break;
         case 3: arm_ap_row("radio_arm abandoned=c why=exited"); break;
         case 4: arm_ap_lost(); break;
-        case 5: arm_gaps(5, 1, 60000, 70, 0); arm_gaps(5, 2, 60000, 70, 0); break;
+        case 5:
+            wipe();
+            RUNS(boot(0, 5, 10, 0), "old");
+            RUNS(boot(0, 0, 0, 0), "n1");
+            mark();
+            arm_gaps(5, 1, 60000, 70, 0);
+            arm_gaps(5, 2, 60000, 70, 0);
+            break;
         }
         if (c[i].k == 5) CHECK(row_since("radio_arm_retired arm=n1 why=gaps pos=1 rate=70"), "gaps:\n%s", rows());
         else CHECK(row_since(c[i].row), "case %u: rows:\n%s", i, rows());
@@ -334,15 +370,15 @@ static void guard(void)
     arm_session_end("disconnected", 0, 1);
     arm_ap_lost();
     CHECK(!*slurp("radio-arm-retired") && !arm_restart_due(), "a fault on OLD dropped something");
-    /* a decided challenger the guard drops: OLD for good (the list does not go on) */
+    /* a decided challenger the guard drops gives way to the next one. */
     wipe();
     boot(0, 12, 20, 1);
     boot(0, 12, 10, 0);
     RUNS(boot(0, 1, 10, 0), "n1");
     arm_stall(7000);
-    CHECK(dropped("n1") && !strcmp(want_fw(), "stock"), "decided N1 not dropped: %s", want_fw());
-    RUNS(boot(0, 1, 10, 0), "old");
-    CHECK(row_since("reason=old-for-good") && row_since("decided=old"), "rows:\n%s", rows());
+    CHECK(dropped("n1"), "decided N1 not dropped");
+    RUNS(boot(0, 1, 10, 0), "n2");
+    CHECK(strstr(slurp("radio-arm"), " s=1/720000/"), "OLD totals lost: %s", slurp("radio-arm"));
     /* the gaps rule compares with OLD's minutes: 45 a minute is above 30 but under twice OLD's 25 */
     wipe();
     RUNS(boot(0, 10, 25, 1), "old");
@@ -361,6 +397,124 @@ static void guard(void)
     printf("ok the guard: 9 drops (parts restart on OLD, an image stays loaded and want stops asking for it), 8 non-drops\n");
 }
 
+static void guard_excuses(void)
+{
+    into_boot("arm=n1 ");
+    arm_session_end("hmi-disconnect", 1, 0);
+    CHECK(!dropped("n1"), "pre-activation HMI loss retired N1");
+    cases++;
+    printf("ok pre-activation HMI loss is excused\n");
+}
+
+static void wait_for_old_sample(void)
+{
+    wipe();
+    RUNS(boot(0, 3, 87, 0), "old");
+    RUNS(boot(0, 0, 0, 0), "n1");
+    arm_gaps(7, 1, 60000, 87, 0);
+    arm_gaps(7, 2, 60000, 87, 0);
+    CHECK(!dropped("n1"), "gap guard ran before OLD's five-minute sample");
+    cases++;
+    printf("ok gaps guard waits for OLD's sample\n");
+}
+
+static void short_drives(void)
+{
+    wipe();
+    put(want_path, "fw=psi gen=0 seq=0\n");
+    for (unsigned d = 0; d < 10; d++) {
+        selector();
+        arm_boot(boot_id(++g_boots));
+        arm_start();
+        arm_ready();
+        arm_transport(1);
+        for (unsigned m = 1; m <= 4; m++) {
+            g_clock += 60000;
+            arm_gaps(100 + (int)g_boots, m, 60000, 10, 0);
+            arm_checkpoint();
+        }
+        /* Power cut: neither session end nor arm_exit runs. */
+    }
+    struct arm_trial saved;
+    CHECK(!arm_parse(slurp("radio-arm"), &saved), "record did not survive");
+    CHECK(saved.s[SIDE_OLD].play + saved.s[SIDE_CHAL].play == 2400000,
+          "ten 4-minute drives saved %lld ms", saved.s[SIDE_OLD].play + saved.s[SIDE_CHAL].play);
+    cases++;
+    printf("ok ten 4-minute drives saved 40 minutes without an orderly end\n");
+}
+
+static void old_no_checkpoints(void)
+{
+    wipe();
+    put("radio-arm-retired", "gen=3 arm=n1 why=lost\ngen=3 arm=n2 why=lost\n"
+                            "gen=3 arm=n3 why=lost\ngen=3 arm=n4 why=lost\n");
+    RUNS(boot(0, 0, 0, 0), "old");
+    int before = g_renames;
+    for (unsigned m = 1; m <= 6; m++) {
+        g_clock += 60000;
+        arm_gaps(5, m, 60000, 10, 0);
+        arm_checkpoint();
+    }
+    arm_session_end("session-stopped", 0, 1);
+    CHECK(g_renames == before, "permanent OLD wrote %d additional trial checkpoints", g_renames - before);
+    cases++;
+    printf("ok permanent OLD has no periodic trial writes\n");
+}
+
+static void guard_power_cut(void)
+{
+    wipe();
+    RUNS(boot(0, 12, 20, 1), "old");
+    RUNS(boot(0, 12, 10, 0), "n1");
+    RUNS(boot(0, 1, 10, 0), "n1");
+    g_cut_at = g_renames + 1;
+    g_cut_after = 1;  /* Only the guard's first rename lands. */
+    arm_stall(6000);
+    CHECK(strstr(slurp(want_path), "arm=n1 why=stall"), "first rename did not preserve the guard retirement (want=%s)", want_fw());
+    CHECK(!strcmp(want_fw(), "stock"), "selector can still load retired N1");
+    g_cut_at = g_dead = 0;
+    RUNS(boot(0, 0, 0, 0), "old"); /* selector reads the transaction's first line */
+    CHECK(dropped("n1"), "recovery did not consolidate the retirement");
+    RUNS(boot(0, 0, 0, 0), "n2");
+    cases++;
+    printf("ok guard power cut preserves retirement and selects stock until recovery\n");
+}
+
+static void n2_unfinished(void)
+{
+    wipe();
+    put("radio-arm-retired", "gen=3 arm=n1 why=stall\n");
+    RUNS(boot(0, 12, 20, 1), "old");
+    RUNS(boot(1, 0, 0, 0), "n2");
+    RUNS(boot(1, 0, 0, 0), "n2");
+    boot(0, 0, 0, 0);
+    CHECK(strstr(slurp("radio-arm-retired"), "arm=n2 why=unfinished"), "two launched N2 starts left no pending debt");
+    cases++;
+    printf("ok launched N2 starts have a pending mark\n");
+}
+
+static void recovery_stock(void)
+{
+    wipe();
+    put("radio-arm-retired", "gen=3 arm=n1 why=lost\ngen=3 arm=n2 why=lost\ngen=3 arm=n3 why=lost\n");
+    selector();
+    arm_boot(boot_id(++g_boots));
+    arm_start();
+    put("ap-tuned-try", "2\n");
+    arm_ap_row("radio_arm applied=a why=recovery");
+    arm_ready();
+    arm_transport(1);
+    arm_gaps(5, 1, 60000, 10, 0);
+    arm_stall(5000);
+    arm_exit();
+    CHECK(!dropped("n4"), "a stock AP retired N4: %s", slurp("radio-arm-retired"));
+    CHECK(strstr(slurp("radio-arm"), " s=1/60000/"), "stock AP retained no OLD play: %s", slurp("radio-arm"));
+    RUNS(boot(0, 0, 0, 0), "old");
+    CHECK(row_since("reason=old-for-good"), "persistent recovery did not advance the plan");
+    cases++;
+    printf("ok recovery with stock firmware feeds OLD and skips an unavailable AP challenger\n");
+}
+
 /* The review's sequence: one ready OLD boot, then two boots that end before AP admission (the AP never started):
  * no drop. Two boots whose N1 start was launched and never ready: N1 dropped (unfinished). */
 static void unfinished(void)
@@ -376,9 +530,9 @@ static void unfinished(void)
     RUNS(boot(1, 0, 0, 0), "n1"); /* launched, never ready */
     CHECK(!dropped("n1"), "one unfinished start dropped N1");
     RUNS(boot(1, 0, 0, 0), "n1");
-    mark();
-    RUNS(boot(0, 0, 0, 0), "n2");
+    RUNS(boot(0, 0, 0, 0), "none"); /* this power-on still loaded N1's request */
     CHECK(dropped("n1") && strstr(slurp("radio-arm-retired"), "arm=n1 why=unfinished"), "not dropped: %s", slurp("radio-arm-retired"));
+    RUNS(boot(0, 0, 0, 0), "n2");
     /* the pending mark's write fails: the start runs OLD */
     wipe();
     RUNS(boot(0, 3, 20, 1), "old");
@@ -416,7 +570,7 @@ static void eligibility(void)
     mark();
     arm_start();
     CHECK(row_since("radio_arm arm=n1 "), "not N1:\n%s", rows());
-    arm_ap_row("radio_arm applied=a why=recovery");
+    arm_ap_row("radio_arm applied=a why=no-try-record");
     arm_ready();
     arm_exit();
     CHECK(strstr(slurp("radio-arm"), " ready=0 "), "a recovery start counted as eligible: %s", slurp("radio-arm"));
@@ -627,6 +781,15 @@ int main(void)
     return 0;
 #endif
     first_trips();
+    failed_checkpoint();
+    unknown_image();
+    guard_power_cut();
+    guard_excuses();
+    wait_for_old_sample();
+    short_drives();
+    old_no_checkpoints();
+    n2_unfinished();
+    recovery_stock();
     alternation();
     exhausted();
     unavailable();

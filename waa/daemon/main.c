@@ -20,6 +20,9 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+void fwr_begin_pass(int health);
+int stream_end_requested_playback(void);
+
 enum phase { IDLE, WAIT_AP, WAIT_ARM, WRITE_START, OFFERED };
 enum { QUERY_MS = 5000, SAMPLE_MS = 60000, HOLD_AFTER_MS = 1000, FIRST_BUDGET_MS = WPP_PHONE_FIRST_MSG_TIMEOUT_MS - 1000 };
 enum { HANDSFREE_SIGNAL_MS = 200 };
@@ -407,8 +410,6 @@ static void finish(const char *reason, int failed)
 {
     int offered = d.phase == OFFERED, charged = failed && offered && !d.active;
     tune_session_end(reason); /* tune.c: no-op unless this session set them */
-    /* arm.c: on B, no media after the phone got the credentials, or an end nobody asked for, retires B */
-    arm_session_end(reason, charged && (d.joined || d.creds_written), d.active);
     if (d.active) {
         link_end_reason(reason); /* resources.c: an end that is not an orderly stop gets its last 15 s */
         resource_sample("wireless", SAMPLE_END);
@@ -426,6 +427,9 @@ static void finish(const char *reason, int failed)
         vwin_session_end(d.connected_at != 0, d.connected_at ? (long long)(wpp_now_ms() - d.connected_at) : 0,
                          known ? &v : NULL, reason);
     }
+    if (offered && stream_end_requested_playback())
+        arm_playback_request();
+    arm_session_end(reason, charged && (d.joined || d.creds_written), d.active);
     if (charged) {
         d.record.failures++;
         snprintf(d.record.reason, sizeof d.record.reason, "%s", reason);
@@ -1372,6 +1376,8 @@ static void minute_sample(const char *transport, int64_t *next, int64_t *until)
         stream_session_check(transport); /* stream.c: a broken AAC session lowers the next start's mode now,
                                           * judged for a wired session too, with its own row label */
         stream_minute_row(transport); /* Fable S4: the path evidence of a drive that never reaches its finish */
+        if (!strcmp(transport, "wireless"))
+            arm_checkpoint();
         /* H1: one sync for the whole minute, AFTER every row. Before this the
          * stream rows were written after the sync and a cut in that minute
          * lost them; their logw= is timed by log_sync into the next row. */
@@ -1578,6 +1584,7 @@ static int run(void)
             }
         }
         int health = now >= next_bds;
+        fwr_begin_pass(health);
         if (health) {
             ap_reap_pending();
             if (stop_requested())
@@ -1720,6 +1727,7 @@ static int run(void)
                 static int first_ready = 1;
                 if (first_ready) { /* idle AP cost and one durable checkpoint (opus-b F2/F10) */
                     first_ready = 0;
+                    ap_logs(); /* fallback and recovery rows precede readiness */
                     arm_ready(); /* arm.c: an eligible boot */
                     resource_point("ap-ready");
                     snapshot("ap-ready");
@@ -1848,6 +1856,7 @@ static int run(void)
         if (d.next_reread) {
             if (now >= d.next_reread) {
                 stream_end_reread();
+                arm_checkpoint();
                 d.next_reread = 0;
             } else if (d.next_reread < until)
                 until = d.next_reread;

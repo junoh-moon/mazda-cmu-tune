@@ -3257,10 +3257,16 @@ static void h23(void)
     CHECK(!has_row("stream-cush"), "a cushion row for a state without the cushion's keys");
     /* the preload's playout cushion (waa/aacfix/README.md "Playout cushion"): its row beside the third one, with the
      * session constants early and at the end, without them each minute */
-    put(aac, "aacfix=1 pid=42 gen=4242 sess=1 advert=aac path=own own_units=142 own_pcm=573440 "
+    char wide[2200];
+    int n = snprintf(wide, sizeof wide, "aacfix=1 pid=42 gen=4242 sess=1 advert=aac path=own own_units=142 own_pcm=573440 "
              "start_ms=1000 starts=1 stops=0 own_rx=142 act_ms=7 act_max=7 pi=1 own_nz0=5 offer=aac armed=1 first=aac "
              "own_fail=- verdict=- cu_max=40 cu_min=2 cu_drop=3 cu_rep=1 cu_sil=1 cu_sil_ms=230 cu_pre=21 cu_fb=0 "
-             "cu_lvl=31 cu_mode=1 cu_wide=2 cu_wide_ms=61234 cu_sdrop=22 cu_kdrop=3 cu_dly=345 ag200=5 ag300=4 ag500=3 ag700=2 ag1000=1 ag2000=0 zr200=1 zr300=0 zr500=0 zr700=0 zr1000=0 zr2000=7\n");
+             "cu_lvl=31 cu_mode=1 cu_wide=2 cu_wide_ms=61234 cu_sdrop=22 cu_kdrop=3 cu_dly=345 ag200=5 ag300=4 ag500=3 ag700=2 ag1000=1 ag2000=0 zr200=1 zr300=0 zr500=0 zr700=0 zr1000=0 zr2000=7");
+    /* aacfix.c's producer can publish over 2048 bytes; unlike the shim file
+     * this is WAA_AAC_DIR/state. The end, minute and early readers share it. */
+    memset(wide + n, ' ', 2104 - n);
+    strcpy(wide + 2104, "\n");
+    put(aac, wide);
     stream_early_sample("wireless");
     CHECK(has_row("stream-cush gen=4242 sess=1 max=40 min=2 drop=3 rep=1 sil=1 sil_ms=230 pre=21 fb=0 lvl=31 mode=1 wide=2 "
                   "wide_s=61 sdrop=22 kdrop=3 dly=345 "

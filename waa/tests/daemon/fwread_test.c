@@ -26,6 +26,8 @@
 #include <unistd.h>
 #include <dlfcn.h>
 
+void fwr_begin_pass(int health);
+
 static int passed, failed;
 #define CHECK(name, cond) do { if (cond) { passed++; printf("ok   %s\n", name); } \
     else { failed++; printf("FAIL %s (line %d)\n", name, __LINE__); } } while (0)
@@ -74,6 +76,34 @@ enum { FAMILY = 0x1c, MLME = 3 };
 static int nl_fd = -1, nl_peer = -1;
 static const char *mode = "ok"; /* set before fwr_session_start: the forked worker keeps it */
 static unsigned value = 0x1800;
+static pid_t fixture_pid, worker_pid;
+static long long read_cost_us;
+static int wait_budget_ms;
+
+/* Only the forked reader's measured netlink cost is synthetic. The parent's
+ * watchdog still runs against the real monotonic clock. */
+int clock_gettime(clockid_t clock, struct timespec *ts)
+{
+    static int (*real)(clockid_t, struct timespec *);
+    if (clock == CLOCK_MONOTONIC && fixture_pid && getpid() != fixture_pid) {
+        ts->tv_sec = read_cost_us / 1000000;
+        ts->tv_nsec = read_cost_us % 1000000 * 1000;
+        return 0;
+    }
+    if (!real)
+        real = dlsym(RTLD_NEXT, "clock_gettime");
+    return real(clock, ts);
+}
+
+int poll(struct pollfd *fds, nfds_t count, int ms)
+{
+    static int (*real)(struct pollfd *, nfds_t, int);
+    if (!real)
+        real = dlsym(RTLD_NEXT, "poll");
+    if (count == 1 && ms > 0 && ms <= FWR_WAIT_MS)
+        wait_budget_ms += ms;
+    return real(fds, count, ms);
+}
 static const unsigned *field_values; /* "rows": a car-like value per field instead of one value */
 static void p16(uint8_t *p, unsigned v) { p[0] = v & 255; p[1] = v >> 8; }
 static void p32(uint8_t *p, uint32_t v) { p16(p, v & 0xffff); p16(p + 2, v >> 16); }
@@ -128,8 +158,11 @@ static size_t answer(const uint8_t *q, size_t n, uint8_t *out)
     }
     if (!strcmp(mode, "silent"))
         return 0;
-    if (!strncmp(mode, "slow", 4))
-        usleep(6000);
+    read_cost_us += !strcmp(mode, "slow") ? 6000 : 100;
+    if (!strcmp(mode, "hold-field")) {
+        usleep(300000);
+        return 0;
+    }
     size_t len = 20 + 4 + 4 + 576;
     memset(out, 0, len + 8);
     p32(out, (uint32_t)len), p16(out + 4, !strcmp(mode, "family") ? FAMILY + 1 : FAMILY);
@@ -183,7 +216,10 @@ pid_t fork(void)
     if (!real)
         real = dlsym(RTLD_NEXT, "fork");
     pid_t p = real();
-    forks += p > 0;
+    if (p > 0) {
+        forks++;
+        worker_pid = p;
+    }
     return p;
 }
 pid_t waitpid(pid_t pid, int *status, int options)
@@ -232,6 +268,7 @@ static void run_for(long long ms)
 {
     for (long long end = now_ms + ms; now_ms < end; now_ms += 10) {
         int64_t until = now_ms + 1000;
+        fwr_begin_pass(0);
         fwr_tick(now_ms, &until);
         usleep(1000); /* 10 ms of the test's clock per real ms: the worker answers within microseconds */
     }
@@ -299,6 +336,7 @@ static void session(const char *m)
     snprintf(dbg, sizeof dbg, "%s/debug", root);
     mode = m;
     nrows = 0;
+    fwr_begin_pass(0);
     fwr_session_start(dbg, "phy0");
 }
 
@@ -312,6 +350,7 @@ static void blocked(int sig)
 }
 int main(int argc, char **argv)
 {
+    fixture_pid = getpid();
     signal(SIGALRM, blocked);
     if (argc > 1 && !strcmp(argv[1], "rows"))
         return rows_mode();
@@ -539,6 +578,28 @@ int main(int argc, char **argv)
         fwr_session_end();
     }
     node(0x103, 5, 10);
+    settle();
+    session("hold-field");
+    int64_t until = now_ms + 500;
+    wait_budget_ms = 0;
+    fwr_begin_pass(0);
+    fwr_tick(now_ms, &until);
+    fwr_diag_sample(now_ms);
+    CHECK("one pass budgets at most 50 ms across field and node reads", wait_budget_ms <= FWR_WAIT_MS);
+    fwr_session_end();
+    settle();
+    session("ok");
+    int before_exit = forks;
+    if (kill(worker_pid, SIGKILL))
+        abort();
+    siginfo_t died = {0};
+    if (waitid(P_PID, worker_pid, &died, WEXITED | WNOWAIT))
+        abort();
+    fwr_diag_sample(now_ms);
+    run_for(500);
+    CHECK("a worker that hits EOF is replaced on the next tick", forks == before_exit + 1);
+    fwr_session_end();
+    settle();
     session("silent");
     run_for(1500);
     CHECK("no answer in 1 s: a breach row, once a minute from then on", count_rows("fwread breach=timeout mode=1min") == 1);
@@ -596,7 +657,7 @@ int main(int argc, char **argv)
         int none = 0, leaked = 0;
         for (int i = 0; i < 100 && !none && !leaked; i++) {
             usleep(10000);
-            fwr_minute_rows(); /* the daemon's next minute reaps a killed worker */
+            fwr_begin_pass(1); /* health pass with no session and no minute rows */
             siginfo_t si = {0};
             if (waitid(P_ALL, 0, &si, WEXITED | WNOHANG | WNOWAIT) < 0) {
                 none = errno == ECHILD;
@@ -604,7 +665,7 @@ int main(int argc, char **argv)
             }
             if (!si.si_pid)
                 continue; /* still exiting */
-            fwr_minute_rows(); /* one that died just after the reap above: reaped now if fwread still knows it */
+            fwr_begin_pass(1); /* one that died just after the pass above */
             siginfo_t again = {0};
             leaked = !waitid(P_PID, (id_t)si.si_pid, &again, WEXITED | WNOHANG | WNOWAIT) && again.si_pid == si.si_pid;
         }

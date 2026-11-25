@@ -261,10 +261,14 @@ static int pick_done, confirmed;
 /* the previous worker, killed: it waited in the kernel (mutex_lock is uninterruptible, so SIGKILL takes effect
    only when the driver lets it go). No new worker until it is reaped: one worker at a time, one PID to keep. */
 static pid_t unreaped;
+static long long pass_deadline;
 
 static void reap(void)
 {
-    if (unreaped > 0 && waitpid(unreaped, NULL, WNOHANG) != 0)
+    if (unreaped <= 0)
+        return;
+    pid_t p = waitpid(unreaped, NULL, WNOHANG);
+    if (p > 0 || (p < 0 && errno == ECHILD))
         unreaped = 0;
 }
 static unsigned pick_witness;
@@ -277,6 +281,15 @@ static long long mono_us(void)
 }
 
 /* The worker: the only process that waits in the kernel for the driver. netlink: the copy's testmode reads too. */
+/* The coordinator starts a fresh budget at each loop pass and reaps even
+   when it has no session. The separate worker clock measures driver cost. */
+void fwr_begin_pass(int health)
+{
+    pass_deadline = 0;
+    if (health)
+        reap();
+}
+
 static void worker(int fd, uint32_t phy, int netlink)
 {
     int nl = netlink ? socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, 16 /* NETLINK_GENERIC */) : -1;
@@ -424,8 +437,8 @@ void fwr_session_end(void)
         kill(fr.pid, SIGKILL);
         /* never wait here: a worker blocked on the driver's mutex dies only when the kernel returns; no worker
            starts while one is unreaped, so this one is the only one */
-        if (waitpid(fr.pid, NULL, WNOHANG) == 0)
-            unreaped = fr.pid;
+        unreaped = fr.pid;
+        reap();
     }
     struct fwr_cost keep = fr.cost; /* the breaker holds for the boot */
     memset(&fr, 0, sizeof fr);
@@ -466,14 +479,29 @@ static int take(long long now, int wait_ms)
 {
     static char msg[sizeof(struct rep) + FWR_FILE_MAX];
     struct pollfd p = {fr.fd, POLLIN, 0};
-    if (fr.fd < 0 || (wait_ms > 0 && poll(&p, 1, wait_ms) != 1))
-        return fr.fd < 0 ? -1 : 0;
-    ssize_t n = recv(fr.fd, msg, sizeof msg, 0);
+    if (fr.fd < 0)
+        return -1;
+    if (wait_ms > 0) {
+        long long now_us = mono_us();
+        if (!pass_deadline)
+            pass_deadline = now_us + FWR_WAIT_MS * 1000;
+        wait_ms = (int)((pass_deadline - now_us) / 1000);
+        if (wait_ms > 0 && poll(&p, 1, wait_ms) != 1)
+            return 0;
+    }
+    ssize_t n = recv(fr.fd, msg, sizeof msg, MSG_DONTWAIT);
     if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR))
         return 0;
-    if (n < (ssize_t)sizeof(struct rep)) { /* EOF: the worker is gone (it is reaped at the session's end) */
+    if (n < (ssize_t)sizeof(struct rep)) {
         close(fr.fd);
         fr.fd = -1;
+        unreaped = fr.pid;
+        fr.pid = 0;
+        fr.want = 1;
+        if (fr.out)
+            fr.queue |= 1u << fr.out_field;
+        fr.out = fr.stuck = 0;
+        fr.late = fr.file_seq = 0;
         return -1;
     }
     struct rep r;
@@ -499,7 +527,7 @@ int fwr_read_file(const char *path, char *buf, size_t cap)
     while ((fr.out || fr.late) && take(now, 0) > 0) {
     }
     size_t len = strlen(path) + 1;
-    if (fr.fd < 0 || fr.late || fr.stuck || cap < 2 || len > PATH_MAX)
+    if (fr.fd < 0 || fr.late || fr.out || cap < 2 || len > PATH_MAX)
         return -1; /* no worker, or it still waits in the kernel for a read the driver holds */
     static union {
         struct req q;
@@ -513,9 +541,7 @@ int fwr_read_file(const char *path, char *buf, size_t cap)
     fr.file_n = -2;
     fr.file_buf = buf;
     fr.file_cap = cap;
-    /* a netlink answer may come first (its request was ahead of this one) */
-    for (int i = 0; i < 2 && fr.file_n == -2 && take(now, FWR_WAIT_MS) > 0; i++) {
-    }
+    take(now, FWR_WAIT_MS);
     if (fr.file_n == -2)
         fr.late = fr.file_seq; /* missing: the worker is busy until its answer comes, and that is dropped */
     fr.file_seq = 0;
@@ -539,12 +565,12 @@ static void ask(long long now, unsigned field)
 
 void fwr_tick(int64_t now, int64_t *until)
 {
+    while (fr.fd >= 0 && take(now, 0) > 0) {
+    }
     if (fr.want) {
         worker_start();
         if (fr.on && fr.fd >= 0)
             fwr_diag_sample(now); /* the session's first node read was missing: no worker yet */
-    }
-    while ((fr.out || fr.late) && take(now, 0) > 0) {
     }
     if (!fr.on)
         return;
@@ -748,6 +774,9 @@ void fwr_pick_row(void)
         if (r && !strncmp(r + 9, "two-unconfirmed\n", 16))
             retired = "two-unconfirmed";
     }
+    /* fwid hook: when the module supplies the two fixed selectors for the
+     * patched code words, add the resulting image identity to this same
+     * boot row. It is evidence only and must not affect confirmation. */
     note("%s retired=%s", line, retired);
 }
 

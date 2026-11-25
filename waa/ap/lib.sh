@@ -64,8 +64,8 @@ tuned_config() {
 # carry an empty TIM. One line; the stock hostapd 2.6 reads it (tests/hostapd_parse.py).
 uapsd_config() { printf '%s\n' uapsd_advertisement_enabled=1; }
 
-# $1 plain: the configuration every car session ran up to c69c81f, byte for
-# byte; tuned: the same with tuned_config's lines at the end. $arm b: one line more at the very end.
+# Plain pins the stock hostapd station-liveness defaults on both profiles.
+# Tuned adds tuned_config's lines at the end. $arm b appends the U-APSD line.
 write_configs() {
     case ${1:-} in tuned|plain) ;; *) return 1;; esac
     cat > "$s/hostapd.conf" <<CONFIG || return 1
@@ -79,6 +79,9 @@ auth_algs=1
 ignore_broadcast_ssid=0
 ieee80211n=1
 wmm_enabled=1
+disassoc_low_ack=0
+ap_max_inactivity=300
+skip_inactivity_poll=0
 ht_capab=[SHORT-GI-20]
 wpa=2
 wpa_key_mgmt=WPA-PSK

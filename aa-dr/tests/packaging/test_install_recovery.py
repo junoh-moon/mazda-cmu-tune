@@ -160,6 +160,29 @@ class InstallRecoveryTests(unittest.TestCase):
                     self.assertEqual(self.script('install.sh', '--mode=BETA', shell=shell).returncode, 0, context)
             self.assertGreater(stages, 15, shell)
 
+    def test_remove_clears_radio_trial_before_installed_marker(self):
+        self.assertEqual(self.script('install.sh', '--mode=BETA').returncode, 0)
+        persist = self.root / 'data_persist'
+        record = persist / 'waa/radio-arm'
+        retired = persist / 'waa/radio-arm-retired'
+        want = persist / 'cmu-tune/radio/want'
+        boot = self.root / 'proc/sys/kernel/random/boot_id'
+        boot.parent.mkdir(parents=True, exist_ok=True)
+        boot.write_text('0123abcd-0000-4000-8000-000000000001\n')
+        for path in (record, retired, want):
+            path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            path.write_text('trial evidence\n')
+        # Lose power on entry to the first durability boundary after unlinking installed.txt.
+        lines = self.uninstall_text.splitlines()
+        marker = next(i for i, line in enumerate(lines) if line == 'rm -f "$BASE/pending" "$BASE/installed.txt"')
+        cut = next(i for i in range(marker + 1, len(lines)) if lines[i] == 'sync')
+        self.assertTrue(self.killed_copy('uninstall.sh', self.uninstall_text, cut + 1))
+        removed = self.script('uninstall.sh')
+        self.assertEqual(removed.returncode, -9, removed.stderr)
+        self.assertFalse((self.base / 'installed.txt').exists())
+        for path in (record, retired, want):
+            self.assertFalse(path.exists(), f'{path.name} survived the removal commit')
+
     def leave_lock(self, pid=True):
         self.lock.mkdir()
         if pid:

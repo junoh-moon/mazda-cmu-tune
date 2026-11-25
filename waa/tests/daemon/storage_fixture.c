@@ -3,10 +3,12 @@
 #define _GNU_SOURCE
 #include "../../daemon/daemon.h"
 #include "../../daemon/video.h"
+#include "../../daemon/fwread.h"
 #include <arpa/inet.h>
 #include <errno.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
+#include <linux/netlink.h>
 #include <fcntl.h>
 #include <signal.h>
 #include <stdio.h>
@@ -112,8 +114,74 @@ int __wrap_fwr_read_file(const char *path, char *buf, size_t cap)
     return __real_fwr_read_file(path, buf, cap);
 }
 static int diag_fd = -1; /* the sampler's inet_diag socket: only its answers are this fixture's */
+/* FIXTURE_NL80211: the stock 3.0.35 nl80211 with the diagnostic wl12xx.ko's testmode, as fwread_test.c's peer
+   answers it when every read succeeds (its comment names the formats): the family "nl80211" (id 0x1c) with its
+   "mlme" group, and command 45 answered by nested TESTDATA child 3 of 576 bytes (command 10, status 1, the field's
+   address and width) with the gate word clear. One socketpair stands for the worker's netlink socket. */
+static int nl_fd = -1, nl_peer = -1;
+int __real_socket(int family, int type, int protocol);
+int __wrap_socket(int family, int type, int protocol)
+{
+    int sv[2];
+    if (family != AF_NETLINK || protocol != 16 || !getenv("FIXTURE_NL80211"))
+        return __real_socket(family, type, protocol);
+    if (socketpair(AF_UNIX, SOCK_DGRAM | (type & SOCK_CLOEXEC), 0, sv))
+        return -1;
+    nl_fd = sv[0];
+    nl_peer = sv[1];
+    return sv[0];
+}
+int __real_bind(int fd, const struct sockaddr *a, socklen_t n);
+int __wrap_bind(int fd, const struct sockaddr *a, socklen_t n)
+{
+    return nl_fd >= 0 && fd == nl_fd ? 0 : __real_bind(fd, a, n);
+}
+ssize_t __real_recvfrom(int fd, void *buf, size_t n, int flags, struct sockaddr *from, socklen_t *fl);
+ssize_t __wrap_recvfrom(int fd, void *buf, size_t n, int flags, struct sockaddr *from, socklen_t *fl)
+{
+    if (nl_fd < 0 || fd != nl_fd)
+        return __real_recvfrom(fd, buf, n, flags, from, fl);
+    ssize_t got = __real_recvfrom(fd, buf, n, flags, NULL, NULL);
+    if (from && fl && *fl >= sizeof(struct sockaddr_nl)) {
+        struct sockaddr_nl k = {.nl_family = AF_NETLINK}; /* nl_pid 0: the kernel */
+        memcpy(from, &k, sizeof k);
+        *fl = sizeof k;
+    }
+    return got;
+}
+static void nl_p16(unsigned char *p, unsigned v) { p[0] = v & 255; p[1] = v >> 8 & 255; }
+static void nl_p32(unsigned char *p, uint32_t v) { nl_p16(p, v & 0xffff); nl_p16(p + 2, v >> 16); }
+static uint32_t nl_g32(const unsigned char *p) { return p[0] | p[1] << 8 | p[2] << 16 | (uint32_t)p[3] << 24; }
+static ssize_t nl80211(const unsigned char *q, size_t n)
+{
+    unsigned char out[640] = {0};
+    size_t len = 0;
+    uint32_t seq = nl_g32(q + 8);
+    if (n >= 20 && (q[4] | q[5] << 8) == 0x10) { /* CTRL_CMD_GETFAMILY */
+        nl_p16(out + 4, 0x10), nl_p32(out + 8, seq), out[16] = 1 /* NEWFAMILY */, out[17] = 2;
+        nl_p16(out + 20, 6), nl_p16(out + 22, 1), nl_p16(out + 24, 0x1c);   /* CTRL_ATTR_FAMILY_ID */
+        nl_p16(out + 28, 28), nl_p16(out + 30, 7 | 0x8000);                 /* CTRL_ATTR_MCAST_GROUPS */
+        nl_p16(out + 32, 24), nl_p16(out + 34, 1);                          /* group 1 */
+        nl_p16(out + 36, 9), nl_p16(out + 38, 1), memcpy(out + 40, "mlme", 5);
+        nl_p16(out + 48, 8), nl_p16(out + 50, 2), nl_p32(out + 52, 3);
+        len = 56;
+    } else if (n == 48 && q[16] == 45) {
+        unsigned sel = nl_g32(q + 44) - 0xf0;
+        len = 20 + 4 + 4 + 576;
+        nl_p16(out + 4, 0x1c), nl_p32(out + 8, seq), out[16] = 45;
+        nl_p16(out + 20, 4 + 4 + 576), nl_p16(out + 22, 69 | 0x8000);
+        nl_p16(out + 24, 4 + 576), nl_p16(out + 26, 3);
+        nl_p16(out + 28, 10), nl_p16(out + 30, 1);
+        nl_p32(out + 32, sel < FWR_FIELDS ? fwr_addr[sel] : 0), nl_p32(out + 36, sel < FWR_FIELDS ? fwr_width[sel] : 0);
+    } else
+        return (ssize_t)n; /* no answer */
+    nl_p32(out, (uint32_t)len);
+    return write(nl_peer, out, len) == (ssize_t)len ? (ssize_t)n : -1;
+}
 ssize_t __wrap_sendto(int fd, const void *buf, size_t n, int flags, const struct sockaddr *to, socklen_t len)
 {
+    if (nl_fd >= 0 && fd == nl_fd)
+        return nl80211(buf, n);
     const char *mode = getenv("FIXTURE_DIAG");
     const unsigned char *q = buf;
     uint16_t type;

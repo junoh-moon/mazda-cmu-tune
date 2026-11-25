@@ -76,7 +76,7 @@ $(ARM_BUILD)/radio-fixture.so: tests/daemon/kernel_fixture.c
 
 $(BUILD)/test_storage: tests/daemon/storage_fixture.c shim/sha256.c daemon/storage.c daemon/snapshot.c daemon/resources.c daemon/fwread.c daemon/chsw.c daemon/video.c $(DAEMON_HEADERS)
 	@mkdir -p $(@D)
-	$(CC) $(DAEMON_FLAGS) $(DBUS_CFLAGS) $(filter %.c,$^) -Wl,--wrap=write,--wrap=fsync,--wrap=rename,--wrap=statvfs,--wrap=sendto,--wrap=recv,--wrap=fwr_read_file -o $@
+	$(CC) $(DAEMON_FLAGS) $(DBUS_CFLAGS) $(filter %.c,$^) -Wl,--wrap=write,--wrap=fsync,--wrap=rename,--wrap=statvfs,--wrap=sendto,--wrap=recv,--wrap=fwr_read_file,--wrap=socket,--wrap=bind,--wrap=recvfrom -o $@
 .PHONY: test-storage
 test-storage: $(BUILD)/test_storage $(BUILD)/test_fwread
 	$(PYTHON) tests/daemon/test_storage.py $(abspath $(BUILD))/test_storage

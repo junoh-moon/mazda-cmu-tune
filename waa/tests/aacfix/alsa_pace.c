@@ -8,7 +8,11 @@
  * adapter's own) appends "<parent pipeline> <bytes>" to that file. With WAA_WRITES_LOG set, every write to the media
  * device appends "<CLOCK_MONOTONIC us after it> <frames it accepted> <1 when any of them is non-zero, else 0>" (the
  * device's timeline: the capture holds the samples, this file when they were written). With WAA_NO_CLOCK set, the
- * writes go straight to libasound, past the adapter's snd_pcm_writei hook (a device the adapter cannot see). */
+ * writes go straight to libasound, past the adapter's snd_pcm_writei hook (a device the adapter cannot see). With
+ * WAA_PAUSE_MS=<ms> set (the cushion cases), a write called more than that late is taken as a pause of the whole
+ * process (qemu-user stops every thread at times: 50..150 ms measured on the cushion cases, 2026-11-25): the device's
+ * clock stops for it instead of catching up, so a pause that a real device would not see (its own buffer plays
+ * on) is not turned into 150 ms of audio taken at once; each such pause prints "TEST device pause us=<late>". */
 #define _GNU_SOURCE
 #include <dlfcn.h>
 #include <stdio.h>
@@ -73,8 +77,19 @@ long snd_pcm_writei(void *pcm, const void *buf, unsigned long frames)
     long long ns = (long long)now.tv_sec * 1000000000LL + now.tv_nsec;
     /* the rate is read at every write: an address can be reused by a new handle with another rate (adv17b P2) */
     long long rate = rate_of(pcm);
-    if (h[k].pcm != pcm || rate != h[k].rate || ns - (h[k].t0 + h[k].frames * 1000000000LL / h[k].rate) > 200000000LL)
+    long long late = h[k].pcm == pcm ? ns - (h[k].t0 + h[k].frames * 1000000000LL / h[k].rate) : 0;
+    if (h[k].pcm != pcm || rate != h[k].rate || late > 200000000LL)
         h[k].pcm = pcm, h[k].t0 = ns, h[k].frames = 0, h[k].rate = rate; /* a new handle or rate, or idle: the clock again */
+    else {
+        const char *pz = getenv("WAA_PAUSE_MS");
+        long long pause = pz ? atoll(pz) * 1000000LL : 0;
+        if (pause > 0 && late > pause) { /* a pause of the process: the device's clock stops for it */
+            h[k].t0 += late;
+            char line[48];
+            int n = snprintf(line, sizeof line, "TEST device pause us=%lld\n", late / 1000);
+            if (write(1, line, (size_t)n) < 0) { /* best effort */ }
+        }
+    }
     h[k].frames += (long long)frames;
     long long due = h[k].t0 + h[k].frames * 1000000000LL / h[k].rate;
     if (due > ns) {

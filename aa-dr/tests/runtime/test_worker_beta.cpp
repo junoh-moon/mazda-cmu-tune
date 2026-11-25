@@ -63,7 +63,10 @@ static void putd(uint8_t* p,double v) { uint64_t b;memcpy(&b,&v,8);put64(p,b); }
 static uint32_t get32(const uint8_t* p) { return p[0]|(p[1]<<8)|(p[2]<<16)|(uint32_t(p[3])<<24); }
 
 struct Call { unsigned ms;int mode;bool replaced,overlay;int32_t result;uint32_t accuracy_e3,speed_e3;bool bearing;uint32_t bearing_e6;
-              uint64_t sent_ns;uint8_t sent_bytes[48]; };
+              uint64_t sent_ns;uint8_t sent_bytes[48];
+              // Stale speed check (validation/STALE_SPEED_2026-11-25.md): a
+              // speed-only send of a mode-0 (choice 8) or FIX (choice 7) call.
+              bool loss_speed,stale_speed; };
 static std::vector<Call> calls;
 static int manager;
 static double kmh=36;
@@ -164,16 +167,24 @@ static bool oem_call(unsigned ms,int mode,bool stored=false) {
     const int32_t result=A::send_vehicle_data(storage,&data);
     A::position_leave();
     assert(sent_type==1);
-    const bool replaced=memcmp(sent,original,48)!=0;
+    bool replaced=memcmp(sent,original,48)!=0;
     const bool overlay=replaced && stored;
+    // Only hasSpeed (32) and speed (36..39) changed on a non-stored call: the
+    // first mode-0 speed (choice 8) or the stale FIX speed (choice 7).
+    bool speed_only=replaced && !stored;
+    for(unsigned i=0;i<48 && speed_only;++i)if(i!=32 && !(i>=36 && i<40) && sent[i]!=original[i])speed_only=false;
+    if(speed_only)assert(sent[32]==1);
+    const bool loss_speed=speed_only && mode==0, stale_speed=speed_only && mode!=0;
+    if(speed_only)replaced=false;
     // G3 bearing overlay: a FIX send with only hasBearing (40) and bearing (44..47) changed.
     bool bearing=replaced && !stored && mode!=0;
     for(unsigned i=0;i<48 && bearing;++i)if(i!=40 && !(i>=44 && i<48) && sent[i]!=original[i])bearing=false;
     if(replaced && !stored && mode!=0)assert(bearing && sent[40]==1);
     Call c={ms,mode,replaced && !overlay && !bearing,overlay,result,get32(sent+20),get32(sent+36),bearing,get32(sent+44),
-            clock_ns(0),{0}};
+            clock_ns(0),{0},loss_speed,stale_speed};
     memcpy(c.sent_bytes,sent,48);
     calls.push_back(c);
+    if(speed_only)return false;   // not a DR replacement (counted through calls[].loss_speed)
     if(bearing)return true;
     if(overlay)assert(replaced_overlay(original));
     else if(replaced) {
@@ -200,6 +211,7 @@ struct Rows {
     std::vector<std::string> transitions; // "FROM>TO:reason"
     unsigned hold_set,hold_cleared,storage_rows,summaries,boot_beta_ok,replaced_rows,replaced_bad_mode;
     unsigned overlay_rows,overlay_summary;
+    unsigned loss_rows,loss_first_rows;   // choice-8 send rows; send rows with "loss_first"
 };
 static std::string field(const std::string& line,const char* name) {
     const std::string key=std::string("\"")+name+"\":\"";
@@ -226,6 +238,10 @@ static Rows read_rows(const std::string& logs) {
         }
         if(line.find("\"kind\":\"send\"")!=std::string::npos && line.find("\"choice\":4,")!=std::string::npos)
             ++r.overlay_rows;
+        if(line.find("\"kind\":\"send\"")!=std::string::npos && line.find("\"choice\":8,")!=std::string::npos)
+            ++r.loss_rows;
+        if(line.find("\"kind\":\"send\"")!=std::string::npos && line.find("\"loss_first\":true")!=std::string::npos)
+            ++r.loss_first_rows;
         if(line.find("\"kind\":\"boot\"")!=std::string::npos &&
            line.find("\"beta\":{\"mode\":\"BETA\",\"enabled\":true,\"reason\":\"adapter_opt_in\","
                      "\"session_fence\":\"declined_send_storage_counter\"}")!=std::string::npos &&
@@ -1015,6 +1031,19 @@ int main(int argc,char** argv) {
         if(scenario=="g3_cancel")assert(calls[i].speed_e3==0);
         else assert(fabs(double(calls[i].speed_e3)/1000.0-kmh/3.6)<0.05*kmh/3.6);
     }
+    // The first mode-0 send of each loss after a FIX carries the wheel speed
+    // (choice 8, validation/STALE_SPEED_2026-11-25.md); never a later one.
+    unsigned loss_total=0;
+    for(size_t i=0;i<calls.size();++i)if(calls[i].loss_speed) {
+        ++loss_total;assert(calls[i].mode==0 && i>0 && calls[i-1].mode!=0);
+        assert(calls[i].speed_e3==0 || fabs(double(calls[i].speed_e3)/1000.0-kmh/3.6)<0.05*kmh/3.6);
+    }
+    for(size_t i=0;i<calls.size();++i)assert(!calls[i].stale_speed);   // the fixture's stock speed is negative: no claim
+    assert(rows.loss_rows==loss_total && rows.loss_first_rows>=loss_total);
+    // The main drive's outages follow a fix with fresh wheels: each first
+    // mode-0 send carries the wheel speed.
+    if(scenario=="main")assert(loss_total>=1);
+    printf("%s: loss_speed=%u loss_first_rows=%u\n",scenario.c_str(),loss_total,rows.loss_first_rows);
     printf("%s: calls=%zu replaced=%u rows_replaced=%u transitions=%zu hold=%u/%u storage_rows=%u summaries=%u last_replaced_ms=%u\n",
            scenario.c_str(),calls.size(),replaced_total,rows.replaced_rows,rows.transitions.size(),
            rows.hold_set,rows.hold_cleared,rows.storage_rows,rows.summaries,last_replaced_ms);

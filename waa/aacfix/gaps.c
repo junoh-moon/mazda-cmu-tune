@@ -1,0 +1,170 @@
+/* gaps: the arrival-gap ring and its minute records (gaps.h; README "Every arrival gap"). Pure code: no lock, no
+ * I/O; the caller holds the adapter's lock for gap_close and gap_copy. */
+#include "gaps.h"
+#include <stdio.h>
+#include <string.h>
+
+void gap_close(struct gap_ring *r, long long from, long long until, unsigned gen, int lb)
+{
+    long long len = until - from, b = until / 60000;
+    if (len < 0) return;
+    if (b != r->play.cur_b) {
+        r->play.prev_b = r->play.cur_b, r->play.prev_ms = r->play.cur_ms;
+        r->play.cur_b = b, r->play.cur_ms = 0;
+    }
+    r->play.cur_ms += (unsigned long long)len;
+    if (len < GAP_MIN_MS) return;
+    struct gap_ev *e = &r->ev[r->written % GAP_RING];
+    e->from = from, e->until = until, e->gen = gen, e->lb = lb;
+    r->written++;
+}
+
+long long gap_push(struct gap_ring *r, long long *last, long long now, unsigned gen)
+{
+    long long gap = *last ? now - *last : -1;
+    if (gap >= 0) gap_close(r, *last, now, gen, 0);
+    *last = now;
+    return gap;
+}
+
+void gap_end(struct gap_ring *r, long long *last, long long now, unsigned gen)
+{
+    if (*last) gap_close(r, *last, now, gen, 1);
+    *last = 0;
+}
+
+unsigned gap_copy(const struct gap_ring *r, unsigned long long *cursor, struct gap_ev *out, unsigned cap,
+                  unsigned long long *lost)
+{
+    unsigned long long oldest = r->written > GAP_RING ? r->written - GAP_RING : 0;
+    *lost = 0;
+    if (*cursor > r->written) *cursor = r->written;
+    if (*cursor < oldest) *lost = oldest - *cursor, *cursor = oldest;
+    unsigned n = 0;
+    while (*cursor < r->written && n < cap) out[n++] = r->ev[(*cursor)++ % GAP_RING];
+    return n;
+}
+
+static const char A64[] = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz-_";
+/* a value as 5-bit groups, least significant first; every group but the last + 32 */
+static int put(char *out, size_t cap, size_t *at, unsigned long long v)
+{
+    do {
+        if (*at + 1 >= cap) return -1;
+        unsigned g = (unsigned)(v & 31);
+        v >>= 5;
+        out[(*at)++] = A64[g | (v ? 32u : 0u)];
+    } while (v);
+    return 0;
+}
+static unsigned long long zig(long long v) { return v < 0 ? ((unsigned long long)(-(v + 1)) << 1) | 1 : (unsigned long long)v << 1; }
+
+int gap_encode(const struct gap_ev *e, unsigned n, long long from, unsigned g0, unsigned thr, char *out, size_t cap)
+{
+    size_t at = 0;
+    long long prev = from;
+    unsigned gen = g0;
+    int first = 1;
+    for (unsigned i = 0; i < n; i++) {
+        long long len = e[i].until - e[i].from;
+        if (len < thr) continue;
+        if (put(out, cap, &at, first ? zig(e[i].from - prev) : (unsigned long long)(e[i].from - prev)) ||
+            put(out, cap, &at, (unsigned long long)(len - GAP_MIN_MS) << 1 | (e[i].lb ? 1u : 0u)) ||
+            put(out, cap, &at, zig((long long)e[i].gen - (long long)gen)))
+            return -1;
+        first = 0, prev = e[i].from, gen = e[i].gen;
+    }
+    out[at] = 0;
+    return (int)at;
+}
+
+unsigned gap_crc32(const char *s, size_t n)
+{
+    unsigned c = 0xffffffffu;
+    while (n--) {
+        c ^= (unsigned char)*s++;
+        for (int k = 0; k < 8; k++) c = c >> 1 ^ (0xedb88320u & (0u - (c & 1u)));
+    }
+    return ~c;
+}
+
+static void finish(struct gap_pub *p, long long to, const struct gap_play *play)
+{
+    /* by onset (insertion: a record is at most GAP_REC_MAX, mostly in order already) */
+    for (unsigned i = 1; i < p->n; i++)
+        for (unsigned j = i; j && p->ev[j].from < p->ev[j - 1].from; j--) {
+            struct gap_ev x = p->ev[j];
+            p->ev[j] = p->ev[j - 1], p->ev[j - 1] = x;
+        }
+    unsigned cnt[3] = {0, 0, 0};
+    for (unsigned i = 0; i < p->n; i++) {
+        long long len = p->ev[i].until - p->ev[i].from;
+        if (p->ev[i].lb) continue; /* a silence a Stop or the deinit ended: in the list (flagged), not counted */
+        cnt[0]++, cnt[1] += len >= 200, cnt[2] += len >= 1000;
+    }
+    long long ms = -1;
+    if (play->cur_b == p->bucket) ms = (long long)play->cur_ms;
+    else if (play->prev_b == p->bucket) ms = (long long)play->prev_ms;
+    long long ms_rec = ms < 0 ? -1 : ms - (p->rep_b == p->bucket ? (long long)p->rep_ms : 0);
+    if (ms >= 0) p->rep_b = p->bucket, p->rep_ms = (unsigned long long)ms;
+    static const unsigned ladder[] = {100, 200, 500, 1000, 2000, 5000};
+    char list[GAP_TEXT_MAX + 1];
+    unsigned g0 = p->n ? p->ev[0].gen : 0, thr = 0;
+    int len = -1;
+    for (unsigned i = 0; i < sizeof ladder / sizeof *ladder && len < 0; i++)
+        len = gap_encode(p->ev, p->n, p->from, g0, thr = ladder[i], list, sizeof list);
+    if (len < 0) len = 0, list[0] = 0; /* not even the 5 s gaps fit: the counts only */
+    if (p->keep_n == GAP_KEEP) {
+        memmove(p->keep[0], p->keep[1], sizeof p->keep[0] * (GAP_KEEP - 1));
+        p->keep_n--;
+    }
+    snprintf(p->keep[p->keep_n++], GAP_LINE, "%llu %lld %lld %lld %u %u %u %u %llu %u %08x %s", ++p->rseq, p->from, to,
+             ms_rec, cnt[0], cnt[1], cnt[2], thr, p->ov, g0, gap_crc32(list, (size_t)len), len ? list : "-");
+    p->open = 0, p->n = 0, p->ov = 0;
+}
+
+static void begin(struct gap_pub *p, long long b)
+{
+    p->open = 1, p->bucket = b, p->n = 0, p->ov = 0;
+    p->from = p->cut_at > b * 60000 ? p->cut_at : b * 60000;
+}
+
+int gap_fold(struct gap_pub *p, const struct gap_ev *e, unsigned n, unsigned long long lost,
+             const struct gap_play *play, long long now, long long cut)
+{
+    unsigned long long done = p->rseq;
+    /* the minute before the newest closed playing time too (the publisher wakes after a minute's end) */
+    if (!p->open && play->prev_b < play->cur_b && play->prev_b >= p->rep_b &&
+        play->prev_ms > (p->rep_b == play->prev_b ? p->rep_ms : 0))
+        begin(p, play->prev_b);
+    for (unsigned i = 0; i < n; i++) {
+        long long b = e[i].until / 60000;
+        if (p->open && b > p->bucket) finish(p, (p->bucket + 1) * 60000, play);
+        if (!p->open) begin(p, b);
+        if (p->n < GAP_REC_MAX) p->ev[p->n++] = e[i];
+        else p->ov++;
+    }
+    if (lost) {
+        if (!p->open) begin(p, now / 60000);
+        p->ov += lost;
+    }
+    if (p->open && play->cur_b > p->bucket) finish(p, (p->bucket + 1) * 60000, play);
+    /* a playing minute without a gap is a record too */
+    unsigned long long reported = p->rep_b == play->cur_b ? p->rep_ms : 0;
+    if (!p->open && play->cur_b >= p->rep_b && play->cur_ms > reported) begin(p, play->cur_b);
+    if (p->open && (cut || now >= (p->bucket + 1) * 60000 + GAP_GRACE_MS))
+        finish(p, cut && cut < (p->bucket + 1) * 60000 ? cut : (p->bucket + 1) * 60000, play);
+    if (cut) p->cut_at = cut;
+    return p->rseq != done;
+}
+
+int gap_text(const struct gap_pub *p, char *buf, size_t cap)
+{
+    size_t at = 0;
+    for (unsigned i = 0; i < p->keep_n; i++) {
+        int w = snprintf(buf + at, cap - at, "%s\n", p->keep[i]);
+        if (w < 0 || (size_t)w >= cap - at) return -1;
+        at += (size_t)w;
+    }
+    return (int)at;
+}

@@ -13,6 +13,7 @@ import systemapp_hide_sources as sa  # noqa: E402
 import opera_cache as oc            # noqa: E402
 import uiasystem_no_radio as nr     # noqa: E402
 import carplay_idle_wait as cp      # noqa: E402
+import usbmgr_bounded_recovery as ub  # noqa: E402
 import syslog_rules as sr           # noqa: E402
 import gui_log_quiet as gl          # noqa: E402
 import radio_select as rs           # noqa: E402
@@ -96,9 +97,13 @@ def cpidle_recipe():
     return bin_recipe('CarPlay idle wait: two instructions of blmjcicarplay.so', cp.EDITS, cp.STOCK_MD5, cp.NEW_MD5)
 
 
+def usbquiet_recipe():
+    return bin_recipe('bounded root-hub recovery: three tries, then one line, in svcjciusbmgr.so', ub.EDITS, ub.STOCK_MD5, ub.NEW_MD5)
+
+
 RECIPES = {'phase1.sm': sm_recipe, 'websockets.txt': websockets_recipe, 'systemapp.txt': systemapp_recipe,
            'opera.txt': opera_recipe, 'stage1.txt': stage1_recipe, 'noradio.bin': noradio_recipe,
-           'cpidle.bin': cpidle_recipe, 'rules.txt': rules_recipe,
+           'cpidle.bin': cpidle_recipe, 'usbquiet.bin': usbquiet_recipe, 'rules.txt': rules_recipe,
            'guilog.txt': guilog_recipe('Log.js'), 'logdefaults.txt': guilog_recipe('logDefaults.js'),
            'startwifi.txt': radio_recipe('start_wifi.sh asks the selector before the stock wl12xx insertion',
                                          rs.WIFI_OLD, rs.WIFI_NEW),

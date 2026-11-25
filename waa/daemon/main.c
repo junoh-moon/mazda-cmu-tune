@@ -22,6 +22,12 @@
 enum phase { IDLE, WAIT_AP, WAIT_ARM, WRITE_START, OFFERED };
 enum { QUERY_MS = 5000, SAMPLE_MS = 60000, HOLD_AFTER_MS = 1000, FIRST_BUDGET_MS = WPP_PHONE_FIRST_MSG_TIMEOUT_MS - 1000 };
 enum { HANDSFREE_SIGNAL_MS = 200 };
+/* prepare_start reads the AP's facts again only when the arm's own reading is older than this. A local arm (the
+   listener exists: every arm after the boot listen) is answered by the shim's control thread, normally within 0.2 s
+   (waa/shim/CONTROL.md); one that set the listener up waits for jciAAPA's worker (up to 1-2 s) and the receiver's
+   reply (up to 6 s), which is the window the second reading exists for. A second reading takes about this long
+   itself (969 ms on the first drive), so below it it would not leave the facts any younger at the offer. */
+enum { AP_FACTS_FRESH_MS = 1000 };
 /* VM report R1/R3: wired minimum 429 MiB, wireless estimate +4–6 MiB.
    Leave room for stock services before admission and during projection. */
 enum { END_KIB = 100 * 1024, NO_ACCEPT_MS = 68000, CREDENTIAL_ACCEPT_MS = 80000, TCP_CONNECT_MS = 40000 };
@@ -35,7 +41,7 @@ static struct {
     unsigned event_rows, suppressed, signals, lapses;
     int from_signal, writing_hold, start_started, joined, hold_only;
     int btstart_seen, cutoff_query_used, wired_seen;
-    int64_t fallback_due, signal_query_after;
+    int64_t fallback_due, signal_query_after, ap_facts_at;
     unsigned offer_device, dial_id, offer_dial;
     unsigned long long offer_pre_bytes;
     int64_t connected_at, activation_due;
@@ -682,6 +688,7 @@ static void arm(void)
         defer_admission("ap-facts");
         return;
     }
+    d.ap_facts_at = wpp_now_ms();
     d.blocked = NULL;
     if (!arm_memory_ok())
         return;
@@ -717,16 +724,20 @@ static const char *handsfree_status(const dbus_int32_t fields[4])
     return (unsigned)fields[2] == d.offer_device ? "qualified" : "other-handle";
 }
 
-/* An event may bring the next check forward to its earliest eligible time.
-   A zero due time means the stock exchange owns the answer or we already sent. */
+/* An event may bring the next check forward to its earliest eligible time: the stock start (btstart) with a
+   Handsfree answer that qualified or none yet (the check asks), or Handsfree qualifying after the start.
+   There is no grace after CONNECTED for the phone's own pairing request: a bonded phone at GAL >= 1.6 skips it,
+   and a request the phone does send is answered by the BLM itself (an already-paired phone's request) in any
+   mode, its result changes nothing once activated (blm L3 "d late"), and one seen first owns the answer
+   (pairreq). A zero due time means the stock exchange owns the answer or we already sent. */
 static void activation_edge(int64_t earliest)
 {
-    if (!d.fallback_due || !d.btstart_seen || strcmp(d.handsfree, "qualified"))
+    if (!d.fallback_due || !d.btstart_seen || (strcmp(d.handsfree, "qualified") && strcmp(d.handsfree, "unchecked")))
         return;
     /* Signal spacing would miss the cutoff. Keep one last query available. */
     if (earliest >= d.activation_due && !d.cutoff_query_used) {
         d.cutoff_query_used = 1;
-        earliest = d.connected_at + 2000;
+        earliest = d.connected_at;
     }
     if (earliest < d.fallback_due)
         d.fallback_due = earliest;
@@ -785,7 +796,8 @@ static void observe_activation(const struct receiver *s)
         d.btstart_seen = 0;
         d.cutoff_query_used = 0;
         d.handsfree = "unchecked";
-        d.signal_query_after = d.fallback_due = now + 2000;
+        d.signal_query_after = now;
+        d.fallback_due = now + 2000; /* the first check without the stock start: skipped=btstart, then each second */
         d.activation_due = now + 15000;
         note("tcp_accepted source=active starting_to_active_ms=%lld",
              d.starting ? (long long)(now - d.starting) : -1LL);
@@ -836,7 +848,7 @@ static void observe_activation(const struct receiver *s)
     }
     if (s->btstart == 1 && !d.btstart_seen) {
         d.btstart_seen = 1;
-        activation_edge(d.connected_at + 2000);
+        activation_edge(d.connected_at); /* at once: the owned start is what the result answers */
     }
     if (!d.fallback_due)
         return;
@@ -971,10 +983,13 @@ static int prepare_start(void)
         return 0;
     struct receiver s;
     const uint8_t *out;
-    /* The AP can go away during the shim's synchronous listener setup. */
+    /* The AP can go away during the shim's synchronous listener setup: read its facts again unless the arm's
+       own reading is younger than AP_FACTS_FRESH_MS (a local arm). */
     char ip[16], mac[18];
     unsigned freq;
-    if (ap_status(ip, mac, &freq, AP_STATUS_DIAL_MS) || strcmp(ip, d.ip) || strcmp(mac, d.mac) || freq != d.freq ||
+    int recheck = wpp_now_ms() - d.ap_facts_at > AP_FACTS_FRESH_MS;
+    if ((recheck && (ap_status(ip, mac, &freq, AP_STATUS_DIAL_MS) || strcmp(ip, d.ip) || strcmp(mac, d.mac) ||
+                     freq != d.freq)) ||
         access(d.ready, F_OK)) {
         defer_admission("ap-lost-before-offer");
         return 0;

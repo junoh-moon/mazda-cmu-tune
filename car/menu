@@ -25,6 +25,7 @@ status() {
     echo "noradio   : $(item_state noradio)"
     echo "cpidle    : $(item_state cpidle)"
     echo "logquiet  : $(item_state logquiet)"
+    echo "usbquiet  : $(item_state usbquiet)"
     echo "radio     : $(item_state radio)"
     p=confirmed; [ -f "$BASE/probation" ] && p="pending ($(cat "$BASE/probation") boots)"
     [ "$st_p1" = on ] || p=-
@@ -100,11 +101,14 @@ profiler_off() {
 # and logquiet (rules at the end of the stock log pattern database: two repeated error lines no longer
 # reach the flash error log, they stay in the RAM log; the maintenance chain's repeated Info lines are
 # tagged for the RAM log's filter (console item); and the GUI logger checks per-app levels on the car,
-# with the maintenance app at warn) and radio (the stock Wi-Fi start asks CMU TUNE's selector which
-# wl12xx module to load: lib.sh radio_on, car/radio-pick).
+# with the maintenance app at warn) and usbquiet (the USB manager svcjciusbmgr.so: a root hub other than
+# bus 1 with no hub under it gets the stock unbind/bind recovery three times, then one line and no more until
+# a hub appears, ACC goes off or the next boot; stock repeats it every 5.5 s for ever on this car's empty bus 2).
+# and radio (the stock Wi-Fi start asks CMU TUNE's selector which wl12xx module to load:
+# lib.sh radio_on, car/radio-pick).
 # A file another tool changed is left alone and never blocks
 # phase 1; a failed change is put back. Only a warning either way.
-OPTIONAL='menus cache meters xmvoice noradio cpidle logquiet radio'
+OPTIONAL='menus cache meters xmvoice noradio cpidle logquiet usbquiet radio'
 optional_on() {
     for it in $OPTIONAL; do
         ms=$(item_state "$it")

@@ -1356,8 +1356,9 @@ static void minute_rows(void)
           has_row("stream-aac2 gen=4242 sess=1 verdict_ms=0 own_drop=0 own_cpu_ms=1234 first_write_ms=150 win_units=0 win_out=0 "
                   "xrun=0 own_q_max=2 own_rebuild=0 stop_ms_max=0 dev_nz=0 own_nz=0 "
                    "idle_err=0 session=wireless sample=minute") &&
-          has_row("stream-aac3 starts=0 stops=0 rx=0 aac_bytes=0 pcm_bytes=0 audio_ms=0 gap200=0 gap1000=0 gap_max=0 "
-                  "gap_at=0 act_ms=-1 act_max=-1 own_fail=- own_nz0=0 pcm_vote=0 sample=minute session=wireless"),
+          /* the arrival gaps are on the minute's agap row, not repeated on the minute stream-aac3 */
+          has_row("stream-aac3 starts=0 stops=0 rx=0 aac_bytes=0 pcm_bytes=0 act_ms=-1 act_max=-1 own_fail=- "
+                  "own_nz0=0 pcm_vote=0 sample=minute session=wireless"),
           "no minute stream-aac row with every SPEC2 key");
     stream_session_end(1, 1, "wireless");
     CHECK(!strcmp(mode_text(), "aac\n"), "the minute row changed the mode: %s", mode_text());
@@ -1875,8 +1876,9 @@ static void h6(void)
     put(aac, "aacfix=1 gen=4242 sess=2 advert=aac path=own own_units=142 own_pcm=573440 "
              "first_write_ms=0 own_first_ms=0 verdict=-\n");
     stream_minute_row("wireless");
-    CHECK(has_row("own_cpu_ms=0 first_write_ms=0"), "a measured 0 ms first write became -1");
-    CHECK(has_row("own_first_ms=0 own_err"), "a measured 0 ms first unit became -1");
+    /* (the minute form prints the fields that changed since the session's previous row) */
+    CHECK(has_row(" first_write_ms=0 "), "a measured 0 ms first write became -1");
+    CHECK(has_row(" own_first_ms=0 "), "a measured 0 ms first unit became -1");
     printf("ok H6: stale verdict=prev, own path hides stock counters, 0 ms stays 0\n");
 }
 
@@ -3258,9 +3260,9 @@ static void h23(void)
     put(aac, "aacfix=1 pid=42 gen=4242 sess=1 advert=aac path=own own_units=142 own_pcm=573440 "
              "start_ms=1000 starts=1 stops=0 own_rx=142 act_ms=7 act_max=7 pi=1 own_nz0=5 offer=aac armed=1 first=aac "
              "own_fail=- verdict=- cu_max=40 cu_min=2 cu_drop=3 cu_rep=1 cu_sil=1 cu_sil_ms=230 cu_pre=21 cu_fb=0 "
-             "ag200=5 ag300=4 ag500=3 ag700=2 ag1000=1 ag2000=0 zr200=1 zr300=0 zr500=0 zr700=0 zr1000=0 zr2000=7\n");
+             "cu_lvl=31 ag200=5 ag300=4 ag500=3 ag700=2 ag1000=1 ag2000=0 zr200=1 zr300=0 zr500=0 zr700=0 zr1000=0 zr2000=7\n");
     stream_early_sample("wireless");
-    CHECK(has_row("stream-cush gen=4242 sess=1 max=40 min=2 drop=3 rep=1 sil=1 sil_ms=230 pre=21 fb=0 "
+    CHECK(has_row("stream-cush gen=4242 sess=1 max=40 min=2 drop=3 rep=1 sil=1 sil_ms=230 pre=21 fb=0 lvl=31 "
                   "ag=5/4/3/2/1/0 zr=1/0/0/0/0/7 sample=early session=wireless"), "no early cushion row");
     printf("ok H2/H3: the early sample carries all three rows with sample=early\n");
 }
@@ -3269,6 +3271,37 @@ static void h23(void)
  * after the end read of the state, so session 1's end rows missed it and session 2's early row showed it as its
  * own (gap_max=4062 gap_at=2300655). One re-read about 2.5 s after the end (main.c) names it for the ENDED
  * session and moves the base, also when the next offer has already started. */
+/* test_agap.py: the preload's gap file (gap_test's) read by the daemon twice (the second read prints nothing new);
+ * lost: only its first record, then only its third, then the first of another process */
+static void agap_case(const char *file, int lost)
+{
+    char path[512], text[16384], *line[16];
+    unsigned n = 0;
+    snprintf(path, sizeof path, "%s/gaps", getenv("WAA_AAC_DIR"));
+    if (read_text(file, text, sizeof text) <= 0) { printf("FAIL agap: no %s\n", file); fails++; return; }
+    if (!lost) {
+        put(path, text);
+        stream_gap_rows();
+        int before = count_rows(" agap ");
+        stream_gap_rows();
+        CHECK(count_rows(" agap ") == before, "agap: a second read printed records again");
+        return;
+    }
+    for (char *save, *l = strtok_r(text, "\n", &save); l && n < 16; l = strtok_r(NULL, "\n", &save)) line[n++] = l;
+    CHECK(n >= 4, "agap lost: %u lines", n);
+    if (n < 4) return;
+    char out[4096];
+    snprintf(out, sizeof out, "gaps=1 pid=4242 rseq=1\n%s\n", line[1]);
+    put(path, out);
+    stream_gap_rows();
+    snprintf(out, sizeof out, "gaps=1 pid=4242 rseq=3\n%s\n", line[3]);
+    put(path, out);
+    stream_gap_rows();
+    snprintf(out, sizeof out, "gaps=1 pid=4243 rseq=1\n%s\n", line[1]);
+    put(path, out);
+    stream_gap_rows();
+}
+
 static void late_gap(void)
 {
     char aac[512], shim[512], mode[512], line[1024], want[256];
@@ -3338,7 +3371,7 @@ static void h4(void)
              "ls_stop=12 ls_units=141 ls_nz0=5 ls_nz=140 ls_dev=2 ls_wait=3\n");
     stream_verdict_check("wireless");
     CHECK(has_row("stream_stop gen=4242 sess=1 n=2 dur=1800 act_ms=7 stop_ms=12 units=141 "
-                  "own_nz0=5 own_nz=140 dev_nz=2 resc_wait=3 cu=-1/-1/-1/-1/-1/-1/-1/-1 ag=-1/-1/-1/-1/-1/-1 "
+                  "own_nz0=5 own_nz=140 dev_nz=2 resc_wait=3 cu=-1/-1/-1/-1/-1/-1/-1/-1/-1 ag=-1/-1/-1/-1/-1/-1 "
                   "zr=-1/-1/-1/-1/-1/-1 session=wireless"),
           "no stop row after the strike (a preload without the cushion: cu=-1/...)");
     /* the same count at the next poll writes nothing; a jump writes one row with the new n */
@@ -3346,12 +3379,12 @@ static void h4(void)
     CHECK(has_row_count("stream_stop gen=4242 sess=1", 1), "a finished Start was reported twice");
     put(aac, "aacfix=1 pid=42 gen=4242 sess=1 advert=aac path=own verdict=- ls_n=4 ls_dur=1900 ls_act=8 "
              "ls_stop=13 ls_units=142 ls_nz0=6 ls_nz=141 ls_dev=3 ls_wait=4 ls_cmax=47 ls_cmin=0 ls_cdrop=12 "
-             "ls_crep=2 ls_csil=1 ls_csil_ms=310 ls_cpre=-1 ls_cfb=1 ag200=9 ag300=8 ag500=7 ag700=6 ag1000=5 ag2000=4 "
+             "ls_crep=2 ls_csil=1 ls_csil_ms=310 ls_cpre=-1 ls_cfb=1 ls_clvl=-1 ag200=9 ag300=8 ag500=7 ag700=6 ag1000=5 ag2000=4 "
              "zr200=3 zr300=2 zr500=1 zr700=0 zr1000=0 zr2000=1\n");
     stream_verdict_check("wireless");
     CHECK(has_row_count("stream_stop gen=4242 sess=1", 2) && has_row("stream_stop gen=4242 sess=1 n=4"),
           "a jump in finished Starts did not advance the row");
-    CHECK(has_row("resc_wait=4 cu=47/0/12/2/1/310/-1/1 ag=9/8/7/6/5/4 zr=3/2/1/0/0/1 session=wireless"),
+    CHECK(has_row("resc_wait=4 cu=47/0/12/2/1/310/-1/1/-1 ag=9/8/7/6/5/4 zr=3/2/1/0/0/1 session=wireless"),
           "the finished Start's cushion and the session's histograms are not on its stop row");
     /* the phone reconnects in the same boot: the state still shows the earlier session until the next
      * one opens. Its last Start is not reported again, and the next session counts from nothing. */
@@ -3511,6 +3544,8 @@ int main(int argc, char **argv)
         h4();
     else if (argc > 1 && !strcmp(argv[1], "h5"))
         h5();
+    else if (argc > 2 && !strcmp(argv[1], "agap"))
+        agap_case(argv[2], argc > 3 && !strcmp(argv[3], "lost"));
     else if (argc > 1 && !strcmp(argv[1], "lategap"))
         late_gap();
     else if (argc > 1 && !strcmp(argv[1], "selftest-race")) {

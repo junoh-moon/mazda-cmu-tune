@@ -5,7 +5,8 @@
 # aacfix = adapter, slot repair, video measurement; receiver = stock
 # aap_service with the fake phone, AAC first, either sink, oem-aa-mod
 # alongside; vwin = the video window; ping = the ping and receive timeouts; vpudec = the
-# decoder's display drop). Each gate writes
+# decoder's display drop), the shim in the real BLM (blm), the joined daemon + BLM + receiver
+# chain (e2e) and the ARM daemon under qemu-user (daemon-arm). Each gate writes
 # WORK/evidence/stock-NAME.txt; WORK/evidence/stock-summary.txt lists every
 # gate with its exit code. A skip (exit 77) fails the stage unless the gate
 # is named in REL_ALLOW_SKIP (space separated), e.g. when the private vehicle
@@ -92,6 +93,20 @@ waa_gate waa-ping env MX5DR_STOCK_ROOT="$MX5DR_STOCK_ROOT" MX5DR_PROOT="$pr" CRO
     sh "$waa"/ping/run.sh
 waa_gate waa-vpudec env MX5DR_STOCK_ROOT="$MX5DR_STOCK_ROOT" MX5DR_PROOT="$pr" CROSS_COMPILE="$cross" \
     sh "$waa"/vpudec/run.sh
+# The shim, the joined chain and the ARM daemon (until 2026-11-25 in no release stage: the BLM gate's
+# L4h failed in most full runs for three releases unseen). blm and e2e need an aa-dr ARM build with the
+# wireless payload (e2e preloads its libwaa-aacfix.so); the build stage makes one only with
+# REL_WIRELESS, so this stage builds its own (about 25 s) from the same source and toolchain.
+warm=$WORK/gates/waa-arm
+rm -rf "$warm"
+nice -n "${REL_NICE:-10}" python3 tools/build_arm.py --toolchain "$SRC/tools/m3-toolchain" --build-dir "$warm" --wireless \
+    > "$WORK/evidence/stock-waa-arm-build.txt" 2>&1 || { echo 'waa-arm-build exit=1' | tee -a "$summary"; rc=1; }
+waa_gate waa-blm env WAA_STOCK="$MX5DR_STOCK_ROOT" WAA_PROOT="$pr" QEMU_ARM="$QEMU_ARM" CROSS_COMPILE="$cross" \
+    WAA_LIBPATCH="$MX5DR_LIBPATCH" MX5DR_ARM_BUILD="$warm" bash "$waa"/blm/run.sh
+waa_gate waa-e2e env WAA_STOCK="$MX5DR_STOCK_ROOT" WAA_PROOT="$pr" QEMU_ARM="$QEMU_ARM" CROSS_COMPILE="$cross" \
+    WAA_LIBPATCH="$MX5DR_LIBPATCH" MX5DR_ARM_BUILD="$warm" sh "$waa"/e2e/run.sh
+waa_gate waa-daemon-arm env QEMU_ARM="$QEMU_ARM" QEMU_ROOTFS="$MX5DR_STOCK_ROOT" ARM_TOOLCHAIN="$SRC/tools/m3-toolchain" \
+    sh "$waa"/daemon/run_arm.sh
 cat "$summary"
 evidence stock-summary.txt
 exit $rc

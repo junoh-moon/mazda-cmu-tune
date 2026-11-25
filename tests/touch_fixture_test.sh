@@ -39,6 +39,8 @@ mkdir -p "$F/jci/gui/common/js"   # the GUI logger's levels (item logquiet)
 cp -p "$ROOTFS/jci/gui/framework/js/Log.js" "$F/jci/gui/framework/js/"; cp -p "$ROOTFS/jci/gui/common/js/logDefaults.js" "$F/jci/gui/common/js/"
 mkdir -p "$F/jci/carplay"   # the CarPlay service library (item cpidle edits two instructions)
 cp -p "$ROOTFS/jci/carplay/blmjcicarplay.so" "$F/jci/carplay/"
+mkdir -p "$F/jci/usbmgr"   # the USB manager library (item usbquiet: bounded root-hub recovery)
+cp -p "$ROOTFS/jci/usbmgr/svcjciusbmgr.so" "$F/jci/usbmgr/"
 mkdir -p "$F/jci/mmui/uia"   # the MMUI system library (item noradio edits one instruction)
 cp -p "$ROOTFS/jci/mmui/uia/libjciuiasystem.so" "$F/jci/mmui/uia/"
 mkdir -p "$F/jci/vui/plugins"   # the two XM voice plugins (item xmvoice renames them)
@@ -237,8 +239,9 @@ XP=$F/jci/vui/plugins; XR=$ROOTFS/jci/vui/plugins
 xm_stock() { for n in satradio xmaudio; do cmp -s "$XP/vui_plugin_$n.so" "$XR/vui_plugin_$n.so" && [ ! -e "$XP/vui_plugin_$n.cmutune-off" ] || return 1; done; }
 NR=$F/jci/mmui/uia/libjciuiasystem.so; NR0=$ROOTFS/jci/mmui/uia/libjciuiasystem.so
 CPL=$F/jci/carplay/blmjcicarplay.so   # CMU TUNE item cpidle
-nr_stock() { cmp -s "$NR" "$NR0" && cmp -s "$CPL" "$ROOTFS/jci/carplay/blmjcicarplay.so"; }
-nr_on() { [ "$(m5 "$NR")" = "$(want /jci/mmui/uia/libjciuiasystem.so)" ] && [ "$(m5 "$CPL")" = "$(want /jci/carplay/blmjcicarplay.so)" ]; }
+UM=$F/jci/usbmgr/svcjciusbmgr.so   # CMU TUNE item usbquiet
+nr_stock() { cmp -s "$NR" "$NR0" && cmp -s "$CPL" "$ROOTFS/jci/carplay/blmjcicarplay.so" && cmp -s "$UM" "$ROOTFS/jci/usbmgr/svcjciusbmgr.so"; }
+nr_on() { [ "$(m5 "$NR")" = "$(want /jci/mmui/uia/libjciuiasystem.so)" ] && [ "$(m5 "$CPL")" = "$(want /jci/carplay/blmjcicarplay.so)" ] && [ "$(m5 "$UM")" = "$(want /jci/usbmgr/svcjciusbmgr.so)" ]; }
 xm_hidden() { for n in satradio xmaudio; do cmp -s "$XP/vui_plugin_$n.cmutune-off" "$XR/vui_plugin_$n.so" && [ ! -e "$XP/vui_plugin_$n.so" ] || return 1; done; }
 dt_is_on() { cmp -s "$F/jci/gui/common/js/Common.js" "$F/Common.patched.js"; }
 tt_ran() { grep -q '^touch-while-driving$' "$F/tt.calls" 2>/dev/null; }
@@ -309,7 +312,7 @@ checkv 'install: a progress window at once on the press, before the plan' '[ "$(
 checkv 'install: AA DR read once at the press (the start snapshot reuses the plan'"'"'s reading)' '[ "$(grep -c "^press: AA DR reading reused (match)$" "$LOG_U")" = 1 ] && [ "$(awk "/^plan: / {p++} p >= 1 && /^== mx5dr rebaseline --check exit/ {n++} /^== install: start/ {exit} END {print n + 0}" "$LOG_U")" = 1 ]' 'grep -e "^plan" -e "^== mx5dr rebaseline" -e "^== install" "$LOG_U"'
 check 'install: CMU TUNE on, AA DR follows the new files' 'ct_on && [ "$(regs)" -ge 1 ] && pin_ok'
 check 'install: the two XM voice plugins are renamed' 'xm_hidden'
-check 'install: the no-radio and CarPlay idle-wait edits are in their libraries' 'nr_on'
+check 'install: the no-radio, CarPlay idle-wait and bounded root-hub recovery edits are in their libraries' 'nr_on'
 check 'install: TouchTune ran last from a /tmp copy with its entry restored, and set drive touch' 'tt_ran && grep -q "^staged-entry$" "$F/tt.calls" && dt_is_on'
 checkv 'install: no second restart after TouchTune' '! restarted' 'tails "$LOG_U"'
 checkv 'install: the progress window says it restarts, and stays until the restart' 'grep -q "^--info|Done. Restarting" "$DLOG" && ! grep -q "^killed|Done. Restarting" "$DLOG"' 'tails "$DLOG"'
@@ -450,7 +453,7 @@ check 'remove: CANCEL changes nothing' 'ct_on && [ -f "$MX/installed.txt" ] && !
 touch_run 0 2 2 1
 check 'remove: CMU TUNE off, AA DR removed, AA TOUCH and DRIVE TOUCH stay, restarted' 'sm_is "$CAR_SUM" && ! prof_on && [ ! -f "$MX/installed.txt" ] && [ -f "$OA/libpatch-blmjciaapa.so" ] && dt_is_on && restarted'
 check 'remove: the two XM voice plugins are back under their names' 'xm_stock'
-check 'remove: the MMUI and CarPlay libraries are the stock files again' 'nr_stock'
+check 'remove: the MMUI, CarPlay and USB manager libraries are the stock files again' 'nr_stock'
 # 6a. the first half: AA DR uninstalled, a mark left; logs and files wait for the restart
 CT=$F/data_persist/cmu-tune; MARK=$U/cmutune-remove-pending.txt
 check 'remove: a mark with this boot is left on the USB; the files on the car wait for the restart' '[ "$(kinds)" = "4 |" ] && [ "$(cat "$MARK")" = "$(cat "$F/proc/sys/kernel/random/boot_id")" ] && [ -d "$CT/logs" ] && [ -d "$MX" ]'

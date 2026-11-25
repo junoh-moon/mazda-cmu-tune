@@ -113,6 +113,49 @@ class DebugExportTests(unittest.TestCase):
             self.assertTrue(self.member(tar, 'mx5-aa-dr/fifo').isfifo())
             self.assertFalse(any(m.name.endswith('/outside-secret') for m in tar))
 
+    def test_stock_last_source_and_resume_lines_are_kept_without_identifiers(self):
+        # Survey 2026-11-25 ("rows still missing"): after a SAVE LOGS stop the next
+        # boot begins on FM; the stock side's source and resume lines around our
+        # stop were not kept. stock-resume.txt: the uptime and the last 12 such
+        # lines of the live running log (read only), serial IDs and MACs removed.
+        # Line shapes from the stock running log of the 2026-11-24 upload.
+        log = self.root / 'var/log/running_log/log'
+        log.parent.mkdir(parents=True)
+        lines = ['00:00:35.007 BCA[2691] Info (bca_persist_interface.c:1449 bcaSetAllSerialIdInfo) SetAllSerialIdInfo '
+                 'SerialID_BufGet count=[%d], SerialId=[], lastVideo=[0], lastAudio=[0]' % n for n in range(14)]
+        lines += ['00:00:40.000 OTHER[1] Info (x.c:1 f) unrelated line %d' % n for n in range(50)]
+        lines += ['00:01:08.490 BLM_AAPA[3266] Info (AapConnectionManager.cpp:833 FindConnectedDeviceSettings) found '
+                  'registered device: Device[0]:serialId=PHONE-SERIAL-1, strSize=8, connectMode=1, lastVideo=1, lastAudio=1',
+                  '00:01:24.692 MMUI_COMMON[1454] Info (uia_common_lookup_tables.c:753 UIA_COMMON_SetCurrentAudioSource) '
+                  'Current Audio Source is =43',
+                  '00:01:24.692 MMUI_AUDIOAGGREGATOR[1454] Info (uia_audioaggregator.c:413 '
+                  'AUDIOAGGREGATOR_ConvertAppNameToAudioSourceType) Application name: androidauto',
+                  '01:01:09.100 BLM_AAPA[3266] Info (AapConnectionManager.cpp:900 DeactivateAapSession) '
+                  'SaveResumeInfo=2, WaitingAAVideoInFocus=0 peer 0A:1B:2C:3D:4E:5F',
+                  '01:01:09.200 MMUI_SYSTEM[1454] Info (uia_system_audio_source_manager.c:547 '
+                  'UIA_SYSTEM_AudioSourceManager_setLastModeStack) fmradio, NONE, fmradio']
+        log.write_text('\n'.join(lines) + '\n')
+        with self.archive(self.run_export()) as tar:
+            text = tar.extractfile(self.member(tar, 'stock-resume.txt')).read().decode()
+        rows = text.splitlines()
+        self.assertEqual(rows[0], 'stock_resume.uptime=123.45')
+        self.assertEqual(rows[1], 'stock_resume.status=read lines=5')
+        self.assertEqual(rows[2:], [
+            'stock_resume.line=00:01:08.490 BLM_AAPA found registered device: Device[0]:serialId=-, strSize=8, '
+            'connectMode=1, lastVideo=1, lastAudio=1',
+            'stock_resume.line=00:01:24.692 MMUI_COMMON Current Audio Source is =43',
+            'stock_resume.line=00:01:24.692 MMUI_AUDIOAGGREGATOR Application name: androidauto',
+            'stock_resume.line=01:01:09.100 BLM_AAPA SaveResumeInfo=2, WaitingAAVideoInFocus=0 peer MAC',
+            'stock_resume.line=01:01:09.200 MMUI_SYSTEM fmradio, NONE, fmradio'])
+        self.assertNotIn('PHONE-SERIAL', text)
+        # No running log: said so.
+        log.unlink()
+        self.dest = self.dest.parent / 'usb2'
+        self.dest.mkdir()
+        with self.archive(self.run_export()) as tar:
+            text = tar.extractfile(self.member(tar, 'stock-resume.txt')).read().decode()
+        self.assertEqual(text, 'stock_resume.uptime=123.45\nstock_resume.status=no_log\n')
+
     def test_proc_capture_is_bounded_and_reports_truncation(self):
         (self.root / 'proc/meminfo').write_bytes(b'x' * (256 * 1024))
         with self.archive(self.run_export()) as tar:

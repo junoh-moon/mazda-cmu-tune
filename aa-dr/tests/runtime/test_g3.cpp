@@ -2203,6 +2203,15 @@ static void moved_before_session() {
       CHECK(t.state()==G3_CARRIED && g.active() && adapter::bearing_overlay() && !j.count("moved_before_session") &&
             has(j.last("\"kind\":\"g3_first\""),"\"m_b\":0.0,\"m_pre\":1.9,\"v\""));
       adapter::set_bearing_overlay(false); }
+    // The t30 row journals m_pre too (car log 2026-11-24: the start row had it,
+    // the row 30 s later did not, so the survey could not grade the veto there).
+    { G3Tracker t=started_garage(depart_record());Rows j;
+      t.send(location(1*S,true,0,0));
+      G3Sample s=garage_sample(1*S,0,false,0);s.pre_watch=true;s.pre_m=1.2;t.tick(j,s,0,0);
+      t.send(location(32*S,true,0,0));
+      s=garage_sample(32*S,0,false,0);s.pre_watch=true;s.pre_m=1.4;t.tick(j,s,0,0);
+      CHECK(has(j.last("\"event\":\"t30\""),"\"m_b\":0.0,\"m_pre\":1.4,\"v\""));
+      adapter::set_bearing_overlay(false); }
     // No watch (pre_watch false, e.g. the g3-garage-off marker): no rule, no field.
     { G3Tracker t=started_garage(depart_record());Rows j;t.send(location(1*S,true,0,0));
       G3Sample s=garage_sample(1*S,0,false,0);s.pre_m=100;t.tick(j,s,0,0);

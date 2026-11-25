@@ -32,15 +32,19 @@ endif
 ifneq ($(NO_CUSHION),)
 CFLAGS += -DWAA_NO_CUSHION
 endif
+# ... and a playout cushion that appends its ticks, hand-offs and puts to the file $WAA_CU_TRACE (gate --trace)
+ifneq ($(CU_TRACE),)
+CFLAGS += -DWAA_CU_TRACE
+endif
 EXPORTS = fopen g_main_loop_quit gst_bus_add_watch gst_element_factory_make gst_media_audio_player_deinit gst_media_audio_player_play \
 	gst_media_audio_player_push_buffer gst_media_audio_player_stop gst_media_video_player_appsrc_push_buffer \
 	gst_media_video_player_deinit gst_media_video_player_play snd_pcm_writei
 
 all: $(OUT)/libwaa-aacfix.so
 
-$(OUT)/libwaa-aacfix.so: aacfix.c chswap.c loopquit.c own_sched.c ping.c state.c vidmon.c vwin.c Makefile
+$(OUT)/libwaa-aacfix.so: aacfix.c chswap.c gaps.c gaps.h loopquit.c own_sched.c ping.c state.c vidmon.c vwin.c Makefile
 	mkdir -p $(OUT)
-	$(CC) $(CFLAGS) -shared -Wl,-z,defs -Wl,-soname,libwaa-aacfix.so -o $@ aacfix.c chswap.c loopquit.c own_sched.c ping.c state.c vidmon.c vwin.c -ldl -lpthread
+	$(CC) $(CFLAGS) -shared -Wl,-z,defs -Wl,-soname,libwaa-aacfix.so -o $@ aacfix.c chswap.c gaps.c loopquit.c own_sched.c ping.c state.c vidmon.c vwin.c -ldl -lpthread
 	@! $(READELF) -d $@ | grep -q TEXTREL || { echo 'TEXTREL in $@'; rm -f $@; exit 1; }
 	@needed=$$($(READELF) -d $@ | sed -n 's/.*Shared library: \[\(.*\)\]/\1/p' | sort | tr '\n' ' '); \
 	  [ "$$needed" = "libc.so.6 libdl.so.2 libpthread.so.0 " ] || { echo "unexpected NEEDED: $$needed"; rm -f $@; exit 1; }

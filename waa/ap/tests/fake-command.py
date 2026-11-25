@@ -238,6 +238,15 @@ elif name == "hostapd_cli" and args[4:] == ["deauthenticate", "ff:ff:ff:ff:ff:ff
     if not (d / "phone-stays").exists():
         set_stations([])
     print("OK")
+elif name == "hostapd_cli" and args[4:] == ["all_sta"]:
+    assert args[:4] == ["-p", str(d / "ap/control"), "-i", "wlan0"], args
+    # hostapd 2.6's STA answer per station (format strings of the car's /usr/sbin/hostapd: the address line, then
+    # "flags=" with [AUTH][ASSOC][AUTHORIZED][SHORT_PREAMBLE][WMM], "aid=%d", "capability=0x%x", "listen_interval=%d",
+    # "supported_rates=", "timeout_next=%s", the counters)
+    for mac in stations():
+        print(f"{mac}\nflags=[AUTH][ASSOC][AUTHORIZED][SHORT_PREAMBLE][WMM]\naid=1\ncapability=0x431\n"
+              "listen_interval=10\nsupported_rates=82 84 8b 96 0c 12 18 24 30 48 60 6c\ntimeout_next=NULLFUNC POLL\n"
+              "rx_packets=1200\ntx_packets=900\nrx_bytes=40000\ntx_bytes=80000\ninactive_msec=40\nconnected_time=12")
 elif name == "hostapd_cli":
     assert args == ["-p", str(d / "ap/control"), "-i", "wlan0", "status"]
     if (d / "no-beacon").exists():

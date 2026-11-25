@@ -64,6 +64,11 @@ if [ -n "$export_helper" ]; then
     [ "$wireless_complete" = yes ] || diagnostic_partial=1
     printf 'wireless_complete=%s\n' "$wireless_complete" >> "$report"
 fi
+# The stock side's source and resume lines around our stop (common.sh
+# stock_resume_rows; read only). After a wireless stop the stock log gets a
+# second to write its session-end lines.
+if [ -n "$export_helper" ] && [ -z "$ROOT" ]; then sleep 1; fi
+stock_resume_rows > "$stage/stock-resume.txt" 2>/dev/null || :
 
 # bounded_file KEY SOURCE [tail]: at most 128 KiB, the first bytes, or with
 # "tail" the last ones (a log whose newest end matters); the report says which

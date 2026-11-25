@@ -68,6 +68,7 @@ Pipeline::Pipeline() : size_(0), watermark_(0), raw_epoch_(0),
     std::memset(raw_seq_,0,sizeof raw_seq_); std::memset(raw_time_,0,sizeof raw_time_);
     for (unsigned i=0;i<4;++i) raw_transport_[i]=-1;
     clear_history();
+    band_size_=band_next_=0;
     profile_=research_model_profile();
 }
 Pipeline::~Pipeline() {
@@ -243,6 +244,7 @@ void Pipeline::reset_state(mx5_dr_context x) {
     qualified_anchor_call_sequence_=last_qualified_position_call_sequence_=0;
     qualified_anchor_paired_=false;
     wheel_conflict_since_=0;clear_history();
+    band_size_=band_next_=0;
     have_fix_=false; status_.have_speed=status_.have_yaw=status_.have_reverse=false;
     status_.result=PIPELINE_WAITING; status_.core_result=MX5_DR_E_NO_SEED;
 }
@@ -376,6 +378,7 @@ PipelineResult Pipeline::enqueue_raw_event(const RawEvent& r) {
         }
         e.wheel_spread=high-low;e.wheel_max=high;
         e.front_diff=wheels[0]-wheels[1];e.front_low=wheels[0]<wheels[1]?wheels[0]:wheels[1];
+        e.front_mean=(wheels[0]+wheels[1])*0.5;e.rear_mean=(wheels[2]+wheels[3])*0.5;
         unsigned stopped=0;
         double moving_low=std::numeric_limits<double>::max(),moving_high=0,moving_sum=0;
         for(unsigned j=0;j<4;++j) {
@@ -1878,6 +1881,12 @@ PipelineResult Pipeline::drain(uint64_t watermark) {
             speed_=e; status_.have_speed=true;
             if(beta_enabled_)wheel_eps_.wheel(e.time,e.front_diff,e.value);
             if(model_)remember(wheel_history_,e);
+            if(beta_enabled_) {
+                BandRecord& b=band_[band_next_];
+                b.time=e.time;b.mean=e.value;b.front=e.front_mean;b.rear=e.rear_mean;
+                band_next_=(band_next_+1)%BAND_CAPACITY;
+                if(band_size_<BAND_CAPACITY)++band_size_;
+            }
             gps_wheel_.wheels(e.time,e.received,e.value,e.wheel_spread); break;
         case REVERSE_EVENT:
             reverse_=e; status_.have_reverse=true;
@@ -2060,6 +2069,35 @@ SpeedPublication Pipeline::speed_publication(uint64_t now) const {
     out.stopped=e.wheel_max<=0.05;
     out.speed_mps=out.stopped?0.0:e.value;
     out.measured_ns=e.time; out.received_ns=e.received; out.ok=true;
+    return out;
+}
+SpeedBand Pipeline::speed_band(uint64_t from,uint64_t to) const {
+    SpeedBand out;
+    std::memset(&out,0,sizeof out);
+    if (!configured_||!model_||!beta_enabled_||!band_size_||from>to) return out;
+    // Newest first; events are drained in time order.
+    uint64_t later=0,newest=0,earliest=0;
+    bool gap=false,reached=false;
+    for (size_t j=0;j<band_size_;++j) {
+        const BandRecord& b=band_[(band_next_+BAND_CAPACITY-1-j)%BAND_CAPACITY];
+        if (!j) newest=b.time;
+        // A hole between two events that touches the window.
+        if (j&&later>=from&&later-b.time>SPEED_BAND_MAX_GAP_NS) gap=true;
+        later=b.time;
+        if (b.time<from) { reached=true; break; }
+        if (!finite(b.mean)||!finite(b.front)||!finite(b.rear)) return out;
+        const double slip=std::fabs(b.rear-b.front);
+        if (slip>out.slip_mps) out.slip_mps=slip;
+        earliest=b.time;
+        if (b.time>to) continue;
+        if (!out.events||b.mean<out.lo_mps) out.lo_mps=b.mean;
+        if (!out.events||b.mean>out.hi_mps) out.hi_mps=b.mean;
+        ++out.events;
+    }
+    // The events must reach back to from and forward to to.
+    if (!reached&&(!earliest||earliest-from>SPEED_BAND_MAX_GAP_NS)) gap=true;
+    if (newest<to&&to-newest>SPEED_BAND_MAX_GAP_NS) gap=true;
+    out.ok=!gap&&out.events>=SPEED_BAND_MIN_EVENTS;
     return out;
 }
 const char* beta_anchor_gate_name(BetaAnchorGate gate) {

@@ -92,6 +92,16 @@ test-stream: $(BUILD)/stream_fixture
 	$(PYTHON) tests/daemon/test_stream.py $(abspath $(BUILD))/stream_fixture
 test: test-stream
 
+# The arrival-gap ring and its records (aacfix/gaps.c) on the host: the detection table, then gaps.c -> the
+# daemon's agap rows -> the reader (tests/daemon/agap.py)
+$(BUILD)/gap_test: aacfix/gaps.c aacfix/gaps.h tests/aacfix/gap_test.c
+	@mkdir -p $(@D)
+	$(CC) -O2 -std=c99 -Wall -Wextra -Wconversion -Werror aacfix/gaps.c tests/aacfix/gap_test.c -o $@
+.PHONY: test-agap
+test-agap: $(BUILD)/gap_test $(BUILD)/stream_fixture
+	$(PYTHON) tests/daemon/test_agap.py $(abspath $(BUILD))/gap_test $(abspath $(BUILD))/stream_fixture
+test: test-agap
+
 $(BUILD)/video_fixture: tests/daemon/video_fixture.c daemon/video.c daemon/storage.c daemon/snapshot.c daemon/resources.c daemon/fwread.c daemon/chsw.c shim/sha256.c $(DAEMON_HEADERS)
 	@mkdir -p $(@D)
 	$(CC) $(DAEMON_FLAGS) -Idaemon $(DBUS_CFLAGS) $(filter %.c,$^) -o $@

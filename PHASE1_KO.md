@@ -44,6 +44,7 @@
 | G1-9b | CarPlay 서비스의 빈 대기 줄이기 | **구현**(1.2.4, 선택 항목 `cpidle`): `blmjcicarplay.so`의 명령어 두 개(3바이트)로 1 ms마다 깨어나던 것을 약 10 ms마다로. CarPlay는 끄지 않음. 실차 미검증 | §4 "CarPlay 서비스의 빈 대기", `patches/carplay_idle_wait.py` |
 | G1-12 | 쓸모없는 오류 두 줄을 플래시 오류 기록에서 빼기 | **구현**(1.2.10, 선택 항목 `logquiet`): 순정 패턴 DB(`/etc/syslog-ng/rules/rules.xml`) 끝에 규칙 둘(`hub 2-0:1.0: hub_events state 7 …`, CarPlay `Invalid UTCtime`)을 더해 순정 `useless_errors` 태그로 플래시 오류 기록에서 뺌(2026-11-24 주행의 남은 오류 기록 1189줄 중 791줄, 73 %). RAM 기록에는 남음. 차의 syslog-ng 3.3.5를 qemu로 돌려 확인 | `patches/syslog_rules.py`, `tests/syslog_rules_test.py` |
 | G1-13 | 정비 알림 사슬의 로그 줄이기 | **구현**(1.2.10, 차주 승인 2026-11-25, 선택 항목 `logquiet`와 `console`): GUI는 `Log.js`가 차에서도 앱별 수준을 보고 `logDefaults.js`의 `schedmaint`만 warn(다른 앱의 Info는 그대로); 네이티브는 패턴 DB 규칙이 사슬의 반복 Info 줄(VWM, VBS_BUS_VWM, MMUI_SCHEDMAINT, MMUI_COMMON StatusUpdateSchedMaint, MMUI_EMNAVI EndStateSbn_NextTurn, MMUI_SYSTEM 776의 같은 문맥 줄)에 `cmutune_quiet` 태그를 달고 RAM 기록 경로가 순정 사용자 필터 `f_user`로 그 줄을 뺌. Warn/Error, PASCD, AAPA 세션 상태, ACC ON은 남음(시험). 2026-11-24 순정 기록에서 줄 67.7 %, 바이트 64.2 % | `patches/gui_log_quiet.py`, `tests/gui_log_quiet_test.js`, `car/lib.sh` console |
+| G1-14 | 빈 두 번째 USB 버스의 끝없는 복구 멈추기 | **구현**(1.2.10, 차주 결정 2026-11-25, 선택 항목 `usbquiet`): `svcjciusbmgr.so`의 `CUsbMgrUSBLogicalDeviceHubRoot::Ping` 안(280바이트, 23곳). 허브가 없는 버스 1 외의 루트 허브는 순정 복구를 세 번 받고, 네 번째에 한 줄을 남긴 뒤 허브가 생기거나 ACC가 꺼지거나 다음 부팅까지 그대로 둠. 버스 1은 셈하지 않음. 실차 미검증 | §4 "빈 두 번째 USB 버스", `patches/usbmgr_bounded_recovery.py`, `tests/usbquiet_test.py` |
 | G1-6 | 메시지 순서 버그 | **오프라인 구현과 테스트 통과**, 실차 미검증 | `patches/websockets_isstack.py`, `tests/websockets_isstack_test.js` |
 | G1-1c | SiriusXM을 끈 상태에서 음성 서비스 시작 지연 없애기 | **구현**(1.2.4, 선택 항목 `xmvoice`): 위성 라디오 음성 플러그인 두 개의 이름을 바꿔 로더가 읽지 않게 함. 실차 미검증 | §4 "음성 서비스 시작 지연", `car/lib.sh` `hide_state` |
 | G1-7 | 부팅 단축 | 측정 도구 미구현 | §7 |
@@ -134,6 +135,21 @@
 - **검증**: Codex와 별도 에이전트가 각각 순정 파일에서 두 위치와 인코딩, `run()`의 논리, `begin()` 호출 아홉 곳과 각 시간 제한을 다시 확인했습니다. CarPlay를 실제로 연결한 동작은 시험하지 못했습니다.
 - **기대(추정)**: 한 코어의 5.8 % → 약 0.6 %. 3분 시점의 jciCARPLAY CPU가 9.2초에서 약 1.5~2초로 줄면 맞은 것이고, 5초 넘게 남으면 원인 추정이 틀린 것입니다.
 - **설치기**: `bin` 레시피가 한 파일의 여러 곳을 고칩니다(곳마다 `오프셋 원래바이트 새바이트` 한 줄, 마지막에 `md5 원본 결과`). 모든 곳의 원래 바이트를 확인한 뒤에야 사본에 씁니다. 자동 복구는 시작 직후 죽는 경우만 잡습니다(확인 전인 약 40~45초에 재시작). 나중에 생기는 이상은 `REMOVE`로 되돌립니다.
+
+### 빈 두 번째 USB 버스의 끝없는 복구 (2026-11-25, 항목 `usbquiet`)
+
+- **현상**: 순정 USB 관리자(`/jci/usbmgr/svcjciusbmgr.so`, 서비스 jciUSBMGR)는 핑(약 1.1초)마다 아래에 허브가 없는 루트 허브를 셉니다. 다섯 번째마다 그 루트 허브를 "복구"합니다(unbind, 세 주기 대기, bind). 그리고 처음부터 다시 셉니다, 끝없이. 이 차의 두 번째 버스(usb2)에는 아무것도 없으므로 5.5초마다 unbind·bind가 되풀이됩니다. 한 시간에 약 670번이고, 2026-11-24 주행에서 남은 커널 로그의 74 %, 플래시 오류 기록의 56 %가 이것이었습니다.
+- **차주 결정**: 영구히 끄지 않습니다. "처음 몇 번 해 보고 멈춤". 장치를 바꾼 차(버스 2에 허브가 있는 차)는 그대로 정상 동작해야 하고, 부팅을 넘어 기억하는 것은 없어야 합니다.
+- **수정**: 버스 1 외의 루트 허브가 허브 없이 카운트다운을 다 쓰면 순정 복구를 받되 시도 횟수를 하나 씁니다. 세 번을 다 쓴 뒤 네 번째로 카운트다운이 끝나면 USB 관리자가 한 줄을 쓰고 그 루트 허브를 그대로 둡니다. 순정의 `[%d] %s has inconsistent children, recovery is needed ...` 자리에 같은 태그(`CPP_USBMGR`)·출처 줄(`UsbMgrUSBDeviceHub.cpp`, `Ping 740`)로, Info 수준으로 씁니다.
+  `{DeviceHubRoot} <0x02000001 <Freescale On-Chip EHCI Host Controller>> still has no hub after 3 tries, recovery stopped ...`
+  상태는 루트 허브 객체가 이미 가진 두 카운터뿐입니다(파일·새 저장소 없음). 새 코드는 `patches/usbmgr_bounded_recovery.S`이고 함수가 쓰던 자리에 들어갑니다.
+- **왜 세 번**: 순정 허브가 이미 가진 재시도 상수가 3입니다(루트 허브마다 있는 두 번째 카운터. 순정은 채우기만 하고 읽지 않음). 설계안 넷(hy4, fable, opus, codex)이 모두 3을 골랐습니다. 처음 세 번은 순정과 같으므로, 버스 2에 허브가 늦게 붙는 장치도 순정이 주던 기회를 그대로 받습니다.
+- **스스로 되돌아오는 경우**: 그 버스에 허브가 나타나면(정상 핑) 두 카운터가 다시 차고 순정 동작으로 돌아갑니다. 허브가 다시 사라지면 다시 세 번입니다. ACC를 끄면(PingStop) 다시 차고, 다음 부팅은 처음부터입니다. 복구 모드가 꺼져 있는 동안(`USBSetRcvrMode`)은 순정도 아무것도 하지 않으므로 세지 않습니다. 버스 1(USB 단자)은 세지 않고 순정대로 끝없이 복구합니다.
+- **로그에서 보이는 것**: 부팅마다(ACC 켤 때마다) 커널의 usb2 unbind·bind 묶음이 세 번 나오고, 그 뒤 USB 관리자의 위 한 줄이 한 번 나옵니다. 그 뒤로는 usb2 줄이 없습니다. 이 줄은 순정 로거(`libjcicommon.so`의 `COMMON_Log_Write`)가 syslog로 보냅니다. 시험에서 순정 로거가 그린 모양은 `[…], CPP_USBMGR, <pid>, <프로세스>, <tid>, Info, UsbMgrUSBDeviceHub.cpp, Ping 740, {DeviceHubRoot} <0x02000001 …> still has no hub after 3 tries, recovery stopped ...`입니다. Info 줄이므로 RAM 기록(`running_log`)에 남고 플래시 오류 기록에는 가지 않습니다(순정 `f_errors`는 오류 수준만 받음).
+- **검증**(`tests/usbquiet_test.py`, qemu-user): 순정과 수정본의 실제 코드를 나란히 돌립니다. 장치 트리 핑, 루트 허브의 Ping·PingStop, 연결 상태 관리자(`AddRecoveryCycle`, `DoRecoveryCycle`, `SetRecoveryMode`), unbind 전략입니다. 29개 장면(이 차처럼 70핑 동안 빈 버스 2, 늦게 붙는 허브, 나중에 망가지는 허브, ACC 끄기, 복구 모드 끄기, 디버그 파일, 버스 1 실패, 버스 체계 0·1, 무작위 12개)에서 매 핑이 순정·수정 상태 기계 모형과 같고, 버스 1은 두 사본이 같고, 수정본은 제 두 줄 외에 아무 활동도 더하지 않습니다. 이 차의 장면에서 순정은 70핑에 13번 unbind, 수정본은 3번 뒤 한 줄, 그 뒤 50핑 동안 버스 2에 아무 일도 없습니다. 수정본은 SM처럼 `dlopen`(RTLD_NOW, 순정 라이브러리들)으로 올라오고, 레시피는 `.S`를 m3 도구로 조립한 결과와 바이트까지 같습니다.
+- **확인하지 못한 것**: 실제 USB 하드웨어와 커널의 unbind/bind(시험에서는 기록만 함), D-Bus 쪽 알림(`OnErrorStatusNotify` 등은 기록만), 실차의 한 시간 동안의 감소량. 다음 주행 기록에서 usb2 줄이 부팅마다 세 묶음 뒤 멈추고 위 한 줄이 한 번 보이면 맞은 것입니다.
+- **잘못됐을 때**: jciUSBMGR는 `reset_board="yes"`이므로 이 서비스가 죽으면 기기가 재시작합니다. 그래서 이 항목은 다른 선택 항목처럼 `car/boot.sh`의 자동 복구 목록에 있습니다. 확인 없이 두 번 부팅하면 세 번째 부팅이 이 라이브러리도 순정으로 되돌립니다. `REMOVE`도 되돌리고, 기록 없이 수정만 남은 파일은 23곳을 거꾸로 적용해 원본을 다시 만듭니다(`bin_adopt`).
+- **설치기**: 다른 `bin` 항목과 같습니다. 원본 md5, 23곳의 원래 바이트, 결과 md5가 모두 맞을 때만 사본을 만들어 교체합니다. 기본 설치에서 켜집니다(메뉴 선택 없음). 1.2.10 이하에서 올리는 차는 다음 `INSTALL`에서 켜지고, 실행 중인 USB 관리자는 다음 부팅부터 새 파일을 씁니다.
 
 ### Wi-Fi 드라이버 선택기 (2026-11-25, 항목 `radio`)
 

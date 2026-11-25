@@ -787,6 +787,38 @@ class PersistentRuleOff(Fixture):
         self.product_boot(n + 3, expect=False)
         self.assertEqual(self.decision(), {'boot_id': BOOTS[n + 3], 'reason': 'tripped:reset_reports'})
 
+    def timing(self):
+        lines = (self.root / BASE / 'guard/timing').read_text().splitlines()
+        self.assertEqual(lines[0], 'mx5dr-guard-timing-v1')
+        return dict(line.split('=', 1) for line in lines[1:])
+
+    def test_select_records_when_it_ran_and_how_long_each_step_took(self):
+        # Car log 2026-11-24 (survey "rows still missing"): nothing said when the
+        # guard ran before the Service Manager or how long its steps took.
+        # guard/timing: this boot, the result, the uptime at entry and the
+        # milliseconds of each step (lock, wireless claim, input digests,
+        # selection); best effort, no fsync, select only.
+        self.enable()
+        self.assertFalse((self.root / BASE / 'guard/timing').exists())
+        self.product_boot(1)
+        t = self.timing()
+        self.assertEqual(list(t), ['boot_id', 'command', 'result', 'entry_uptime_ms', 'lock_ms', 'claim_ms',
+                                   'inputs_ms', 'select_ms', 'total_ms'])
+        self.assertEqual((t['boot_id'], t['command'], t['result']), (BOOTS[1], 'select', '0'))
+        steps = [int(t[k]) for k in ('lock_ms', 'claim_ms', 'inputs_ms', 'select_ms')]
+        self.assertTrue(all(v >= 0 for v in steps) and int(t['entry_uptime_ms']) > 0, t)
+        self.assertGreaterEqual(int(t['total_ms']), sum(steps))
+        self.assertLessEqual(int(t['total_ms']), sum(steps) + 1000)
+        # A declined selection (same boot) is timed too; other commands never write it.
+        before = (self.root / BASE / 'guard/timing').read_text()
+        self.assertNotEqual(self.select().returncode, 0)
+        self.assertEqual(self.timing()['result'], '2')
+        self.call('status')
+        self.call('confirm')
+        self.assertEqual(self.timing()['result'], '2')
+        self.assertNotEqual((self.root / BASE / 'guard/timing').read_text(), before)
+        self.assertFalse([p for p in (self.root / BASE / 'guard').iterdir() if p.name.startswith('.timing')])
+
     def test_verify_is_read_only_and_needs_no_lock(self):
         self.enable()
         self.product_boot(1)

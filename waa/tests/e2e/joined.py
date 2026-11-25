@@ -258,28 +258,27 @@ def build_product(args, work, fault):
                      "        memcpy(fields, previous, sizeof previous);\n"
                      "    else {\n        d.handsfree = handsfree_peer(fields);\n"
                      "        memcpy(previous, fields, sizeof previous);\n    }")
-            (product / "daemon.h").symlink_to(original.with_name("daemon.h"))
         elif fault == "no-wake-on-start":  # adv6 codex-a: the owned start waits for the ordinary poll
             original = WAA / "daemon/main.c"
-            before = "        activation_edge(d.connected_at + 2000);"
-            after = "        /* no wake on the owned start */"
-            (product / "daemon.h").symlink_to(original.with_name("daemon.h"))
+            before = "        d.btstart_seen = 1;\n        activation_edge(d.connected_at);"
+            after = "        d.btstart_seen = 1; /* no wake on the owned start */"
         elif fault == "cached-handsfree":
             original = WAA / "daemon/main.c"
             before = "    d.handsfree = handsfree_peer(fields);\n    bca_handsfree_row(fields, 1, 0);"
             after = ("    if (strcmp(d.handsfree, \"qualified\")) {\n        d.handsfree = handsfree_peer(fields);\n"
                      "        bca_handsfree_row(fields, 1, 0);\n    }")
-            (product / "daemon.h").symlink_to(original.with_name("daemon.h"))
         elif fault == "missing-hold":
             # Preserve the daemon's successful-write log, suppress only the four PTY bytes.
             original = WAA / "daemon/main.c"
             before = "ssize_t n = write(d.pty, out, len);\n    if (n > 0)"
             after = "ssize_t n = (ssize_t)len;\n    if (n > 0)"
-            (product / "daemon.h").symlink_to(original.with_name("daemon.h"))
         else:
             original = WAA / "wpp/wpp_hu.c"
             before = "m.port = h->port;\n    m.has_port"
             after = "m.port = (uint16_t)(h->port + 1);\n    m.has_port"
+        if original.parent == WAA / "daemon":  # the variant includes the daemon's own headers by name
+            for header in (WAA / "daemon").glob("*.h"):
+                (product / header.name).symlink_to(header)
         source = original.read_text()
         require(source.count(before) == 1, "control patch no longer matches " + str(original))
         variant = product / original.name
@@ -397,6 +396,16 @@ class Actor(wpp.AppPhone):
                 r.bca_state("state 1 6 0 104 -")
                 wait_for(lambda: any(x[0] == 1 and x[2] == 6 for x in r.bca_states[n:]), "BCA row withdrawn", 5)
             time.sleep(max(0, (poll + VIDEO_AFTER_POLL_MS) / 1000 - time.monotonic()))
+        # A phone that sends its in-session pairing request (the stock profile, GAL 1.5): the daemon checks on
+        # the BLM's StartBtConnection itself, so for this order (the phone's request seen before the daemon's
+        # check: the stock exchange owns the answer) the daemon is held from before the video setup until the
+        # request reached the shim (pairreq=1, activation()). The other order (the daemon's fallback first,
+        # then the request) is the car profile's late request after the fallback.
+        if not paused and not gateprofile.phone_skips_pairing():
+            os.kill(r.daemon.pid, signal.SIGSTOP)
+            r.daemon_held = True
+            pid = r.daemon.pid
+            r.stack.callback(lambda: getattr(r, "daemon_held", False) and os.kill(pid, signal.SIGCONT))
         if not paused:
             phone.open_channel(1)
             phone.video_setup(1)
@@ -419,7 +428,7 @@ FALLBACK_WAIT_S = 20  # the daemon's activation fallback (adv1 B11) must arrive 
 
 
 # Daemon numbers this gate depends on (codex23 REPORT "Log contract for the joined gate"; adjust after a change):
-FIRST_CHECK_MS = 2000       # first eligible Handsfree check / fallback: CONNECTED + 2 s
+FIRST_CHECK_MS = 2000       # the first check without the BLM's StartBtConnection: CONNECTED + 2 s (upper bound)
 RECHECK_MS = 1000           # later checks every second while the peer is unconfirmed
 ACTIVATION_DEADLINE_MS = 15000  # CONNECTED + 15 s: activation-timeout
 SLACK_MS = 600              # scheduling slack under qemu for the daemon's 100 ms tick
@@ -519,9 +528,9 @@ def shim_evidence(r, dm):
 def activation(r, phone, mark, dm, connected, attempt_ms):
     """adv1 A8/B11. The phone sends the in-session pairing request (GAL 1.5) or skips it (GAL 1.6, bonded
     car: the car profile). BTPairingResult calls are counted at the BLM (`AAPA_BTPairingResult_svc: called`).
-    With a request only BCA (stand-in: this gate) answers and the daemon must not send its fallback; without
-    one the gate never answers, and the daemon's fallback must come no earlier than its first-check delay,
-    after a Handsfree-peer query and before activation, exactly once. Either way activation must be seen on both sides: the shim's
+    With a request seen before the daemon's check only BCA (stand-in: this gate) answers and the daemon must not
+    send its fallback; without one the gate never answers, and the daemon's fallback must come on the BLM's
+    StartBtConnection (no grace after CONNECTED), after a Handsfree-peer query and before activation, exactly once. Either way activation must be seen on both sides: the shim's
     activated=1 and the daemon's projection_activated row followed by its `resources ... sample=active`."""
     calls = lambda: len(re.findall(r"AAPA_BTPairingResult_svc: called", r.text("blm")[mark:]))
     daemon = lambda: r.logs_only()[dm:]
@@ -537,6 +546,9 @@ def activation(r, phone, mark, dm, connected, attempt_ms):
     if phone.bt_pairing_request(9, chain.PHONE_MAC):
         r.wait("blm", "RequestBTPairing: Requesting BTPairing", 10, mark)
         r.wait_state(lambda s: s.get("pairreq") == "1", "pairreq=1", 5)
+        if getattr(r, "daemon_held", False):  # the request is seen: the daemon's check may run now
+            r.daemon_held = False
+            os.kill(r.daemon.pid, signal.SIGCONT)
         require(r.dbus(r.hmi_bus, "BTPairingResult", "boolean:true").returncode == 0, "BCA pairing answer")
         r.wait("blm", "ActivateAapSession: Notify BT Connection Complete", 10, mark)
         r.wait_state(lambda s: s.get("activated") == "1" and s.get("pairreq") == "1", "activated=1 pairreq=1", 5)
@@ -550,7 +562,7 @@ def activation(r, phone, mark, dm, connected, attempt_ms):
               f"activated=1 pairreq=1, projection_activated connected_ms={act[2]}, no daemon fallback", flush=True)
         return
     # The Handsfree peer as BCA reports it to the daemon's checks (r.hf_plan, set by the scenario):
-    #   None   connected to the offered device from the start: sent at the first check (CONNECTED + 2 s)
+    #   None   connected to the offered device from the start: sent on the BLM's StartBtConnection
     #   late   not connected at the first check, connected 1.2 s after the first skip: sent on a recheck
     #   never  not connected, later connected to another device: skips with both reasons, activation-timeout
     plan = getattr(r, "hf_plan", None)
@@ -619,7 +631,7 @@ def activation(r, phone, mark, dm, connected, attempt_ms):
     skips = [m for m in rows(fallback_rx) if m[1] == "skipped"]
     # adv5/adv6 codex-a: the deciding Handsfree answer is judged from the BCA stand-in's own record, not the
     # daemon's row. It is the last service-1 REPLY before the send: qualifying (service 1, connected 3, the
-    # offered device 7, BDS 100), after CONNECTED + 2 s and after the last skip, and at most REPLY_SEND_MS
+    # offered device 7, BDS 100), after CONNECTED and after the last skip, and at most REPLY_SEND_MS
     # before the sent row. The daemon sends in the same pass as that reply (log row, final shim reread, send):
     # measured 1-10 ms under qemu, so 150 ms leaves a wide margin for scheduling under load while staying
     # well below the 200 ms anchor after an ordinary poll, which a cached answer cannot beat. The query may
@@ -630,13 +642,24 @@ def activation(r, phone, mark, dm, connected, attempt_ms):
     deciding = replies[-1] if replies else None
     hf = [deciding[1]] if deciding else []
     if not (len(sent) == 1 and deciding and deciding[2] == (1, 3, 7, 100) and fb[4:] == ("1", "3", "7", "100") and
-            deciding[0] >= max(connected + FIRST_CHECK_MS, last_skip) and sent_at - deciding[0] <= REPLY_SEND_MS):
+            deciding[0] >= max(connected, last_skip) and sent_at - deciding[0] <= REPLY_SEND_MS):
         print(f"deciding reply {deciding}, sent row {fb}, {len(sent)} sent rows, last skip @{last_skip}, "
               f"queries {r.bca_queries}", flush=True)
         raise AssertionError("fallback without a qualifying Handsfree reply immediately before the send")
-    if plan in (None, "daemon-pause"):  # the first eligible check sends (btstart already set)
-        require(not skips and FIRST_CHECK_MS <= sent_ms <= FIRST_CHECK_MS + SLACK_MS,
-                f"fallback at CONNECTED+{sent_ms} ms (first check +{FIRST_CHECK_MS} ms), skips {skips}")
+    shim_log = lambda: "".join((r.rig.tmp / "waa" / f).read_text(errors="replace") for f in ("log.1", "log")
+                               if (r.rig.tmp / "waa" / f).is_file())
+    if plan is None:  # the video setup's StartBtConnection, before CONNECTED + 2 s: sent on it, no grace
+        owned = [int(t) for t in re.findall(r"^\d+ ev @(\d+) bt-signal a=0x2 b=0x1\b", shim_log(), re.M)
+                 if int(t) >= (connected & 0xffffffff)]
+        lag = (sent_at & 0xffffffff) - owned[0] if owned else None
+        require(not skips and lag is not None and 0 <= lag <= SLACK_MS and sent_ms < FIRST_CHECK_MS,
+                f"fallback at CONNECTED+{sent_ms} ms, {lag} ms after the owned StartBtConnection (want at most "
+                f"{SLACK_MS}, before the +{FIRST_CHECK_MS} ms upper bound), skips {skips}")
+        print(f"FALLBACK on the stock start: CONNECTED+{sent_ms} ms, {lag} ms after StartBtConnection", flush=True)
+    elif plan == "daemon-pause":  # the start predates the daemon's CONNECTED: its first look sends
+        require(not skips and sent_ms <= SLACK_MS,
+                f"fallback at CONNECTED+{sent_ms} ms (the start was already set: want at most {SLACK_MS}), "
+                f"skips {skips}")
     elif plan == "hf-recovers":
         require(skips and sent_ms < ACTIVATION_DEADLINE_MS,
                 f"Handsfree recovery: sent at CONNECTED+{sent_ms} ms, skips {skips}")
@@ -654,7 +677,7 @@ def activation(r, phone, mark, dm, connected, attempt_ms):
     else:  # late: at least one not-connected skip, then a one-second recheck sends
         first_skip = int(skips[0][3]) if skips else -1
         require(skips and all(m[2] == "not-connected" for m in skips) and
-                FIRST_CHECK_MS <= first_skip <= FIRST_CHECK_MS + SLACK_MS and
+                0 <= first_skip <= FIRST_CHECK_MS + SLACK_MS and
                 sent_ms >= first_skip + RECHECK_MS and sent_ms < ACTIVATION_DEADLINE_MS,
                 f"late Handsfree: skips {skips}, sent at CONNECTED+{sent_ms} ms")
     r.wait("blm", "ActivateAapSession: Notify BT Connection Complete", 10, mark)

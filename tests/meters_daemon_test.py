@@ -1516,6 +1516,12 @@ def boot_marker_test(exe, tmp):
             d.terminate(); d.wait(5)
     starts = re.findall(r'^\d+ start .*$', open(log).read(), re.M)
     check(len(starts) == 2, f'boot marker: meters.txt has a start line per daemon start ({starts})')
+    # its own niceness, the core it last ran on and the cores it may use (car/boot.sh starts it on core 1;
+    # it sets its priority back to normal from the nice 19 it inherits from stage_1.sh)
+    me_nice = os.getpriority(os.PRIO_PROCESS, 0)
+    check(all(re.search(r' nice=%d cpu=\d+ cpus=[0-9,]+(?: |$)' % me_nice, x) for x in starts) if me_nice == 0 else
+          all(re.search(r' nice=-?\d+ cpu=\d+ cpus=[0-9,]+(?: |$)', x) for x in starts),
+          f'boot marker: the start line says the niceness, last core and allowed cores ({starts[:1]})')
     for ext in ('.slip', '.ds'):
         text = open(log + ext).read() if os.path.exists(log + ext) else ''
         got = re.findall(r'^\d+ start .*$', text, re.M)

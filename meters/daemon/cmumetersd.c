@@ -44,6 +44,7 @@
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <poll.h>
+#include <sched.h>
 #include <setjmp.h>
 #include <signal.h>
 #include <sys/file.h>
@@ -2850,6 +2851,9 @@ int main(int argc, char **argv)
         else if (!strcmp(argv[i], "--proc")) g_proc = argv[i + 1];   /* tests: where the browser is looked for */
         else { fprintf(stderr, "unknown argument %s\n", argv[i]); return 2; }
     }
+    /* normal priority: car/boot.sh starts us inside the nice 19 of stage_1.sh (root on the car may lower it;
+     * elsewhere this does nothing). The core comes from boot.sh (core 1, beside the browser, our only client) */
+    if (!replay && setpriority(PRIO_PROCESS, 0, 0) != 0) errno = 0;
     log_init(g_log_path);   /* meters.txt, .slip and .ds (exported together by car/menu) */
     for (i = 0; i < LG_N; i++) {
         if (log_seg > 0) g_lg[i].seg = log_seg;
@@ -2918,10 +2922,24 @@ int main(int argc, char **argv)
     g_period_ms = period;
     started = now_ms();
     g_flash_after = started + (uint64_t)(idle_after > 0 ? idle_after : 0);
-    {   /* the start line marks the boot in all three logs (their times are ms since boot) */
-        char sline[700];
-        snprintf(sline, sizeof sline, "start port=%d period=%dms idle_after=%ldms report=%ldms shm=%s%s", port, period, idle_after,
-                 report_ms, g_cur.path, tries ? " (after a busy port)" : "");
+    {   /* the start line marks the boot in all three logs (their times are ms since boot), with where it runs:
+         * niceness, the core it last ran on (field 39 of its stat) and the cores it may use */
+        char sline[800], cpus[64] = "", st[1024], *b;
+        int cpu = -1, k, fd, n;
+        cpu_set_t cs;
+        if (sched_getaffinity(0, sizeof cs, &cs) == 0)
+            for (k = 0; k < 32; k++) if (CPU_ISSET(k, &cs)) snprintf(cpus + strlen(cpus), sizeof cpus - strlen(cpus), "%s%d", cpus[0] ? "," : "", k);
+        if ((fd = open("/proc/self/stat", O_RDONLY | O_CLOEXEC)) >= 0) {
+            n = (int)read(fd, st, sizeof st - 1); close(fd);
+            if (n > 0) {
+                st[n] = 0; b = strrchr(st, ')');
+                for (k = 2; b && k < 39; k++) { b = strchr(b + 1, ' '); }   /* field k + 1 follows the k-th space after ")" */
+                if (b) cpu = atoi(b + 1);
+            }
+        }
+        errno = 0; k = getpriority(PRIO_PROCESS, 0);
+        snprintf(sline, sizeof sline, "start port=%d period=%dms idle_after=%ldms report=%ldms shm=%s nice=%d cpu=%d cpus=%s%s", port, period,
+                 idle_after, report_ms, g_cur.path, k, cpu, cpus[0] ? cpus : "-", tries ? " (after a busy port)" : "");
         logf_("%s", sline); slipf_("%s", sline); dsf_("%s", sline);
     }
 

@@ -45,6 +45,9 @@ out=$LOGDIR/boot-$(printf '%04d' "$n")-$bootid.txt
     echo "profiler_start=$(up)"
     echo "milestones=smevents"
 } > "$tmp"
+# where this profiler runs (car/boot.sh moves it to core 1): niceness and last core (fields 19 and 39
+# of its stat) and the cores it may use
+echo "profiler_sched $(awk '{sub(/.*\) /, ""); print "nice=" $17, "cpu=" $37}' "${CMUTUNE_SELF_STAT:-/proc/$$/stat}" 2>/dev/null) cpus=$(awk '$1 == "Cpus_allowed_list:" {print $2}' /proc/$$/status 2>/dev/null)" >> "$tmp"
 
 # Light measurements, each a single read (never in a loop):
 # cpu0/cpu1 lines of /proc/stat (USER_HZ ticks since power-on: user nice system idle iowait irq

@@ -7,6 +7,7 @@
 #    If the rollback cannot restore every service file, probation stays and the next boot
 #    tries again.
 # 2) Then the profiler runs (confirmation while a probation is armed, snapshot); the Meters daemon starts first.
+#    Both on core 1 (below).
 ROOT=${CMUTUNE_ROOT:-}
 BASE=$ROOT/data_persist/cmu-tune
 HERE=$BASE
@@ -50,10 +51,17 @@ fi
 
 mkdir -p "$BASE/logs" 2>/dev/null; meters_recover >> "$BASE/logs/meters.txt" 2>&1
 
+# From here on core 1 (CPU 1 only): stage_1.sh starts us at nice 19 inside a stock service that runs
+# on core 0, which the boot keeps almost fully busy (1.5 % idle from 11 to 67 s in the drive of
+# 2026-11-24; core 1 38 % idle). The profiler below keeps nice 19; the Meters daemon sets its own
+# priority back to normal. Its only client, the browser, runs on core 1 too (stock sm.conf). A
+# failure leaves everything where it was.
+taskset -p 0x02 $$ >/dev/null 2>&1 || :
+
 # 3) Meters data daemon (only while its Applications link is ours; car only). It sleeps until the
 #    dashboard page connects; a second copy cannot bind the port and ends at once.
 if [ -z "$ROOT" ] && [ -x "$BASE/meters/cmumetersd" ] && [ "$(item_state meters)" = on ]; then
-    nice -n 5 "$BASE/meters/cmumetersd" </dev/null >/dev/null 2>&1 &
+    "$BASE/meters/cmumetersd" </dev/null >/dev/null 2>&1 &
 fi
 
 exec "$BASE/profiler.sh"

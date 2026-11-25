@@ -657,6 +657,11 @@ echo 0 > "$PROB"; : > "$STUB/ps.calls"
 uiboot 1300
 check 'stable UI: confirmed after the hold' 'grep -q "^confirmed 125.00 hold=5 pids=1200 1300" "$log" && [ ! -f "$PROB" ]'
 check 'stable UI: polled once a second until confirmed, then no more' '[ "$(wc -l < "$STUB/ps.calls")" = 7 ]'
+# boot.sh moves itself (the profiler, the Meters daemon) off the stock service's core 0 to core 1
+# (BusyBox 1.19.2 taskset -p, run under qemu: the child keeps nice 19 and gets core 1); the record
+# says the profiler's niceness, last core and allowed cores
+checkv 'boot.sh: the profiler runs on core 1, its niceness and cores in the record' \
+    'grep -Eq "^profiler_sched nice=-?[0-9]+ cpu=1 cpus=1$" "$log"' 'grep "^profiler_sched" "$log"'
 
 # screen confirmed by a button press (menu 7, used by the touch screen)
 echo 1 > "$PROB"; o=$(menu 7)

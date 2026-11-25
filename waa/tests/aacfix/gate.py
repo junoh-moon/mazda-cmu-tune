@@ -1490,6 +1490,11 @@ def cushion_only(args, work, report):
     """--only: the selected cushion cases --repeat times (the trace build with --trace); per repetition each case's
     verdict and numbers on stdout (cushion_cases with rep), then the pass count of each case. Exit 0 when all passed."""
     lib = "libwaa-aacfix.so"
+    # what the full gate's O and W setup leaves for the cushion cases: the installer's derived attribute file and this
+    # unit's passed self-test, so player.c's "offer" makes an AAC offer (without them nothing reaches the device)
+    (work / "waa").mkdir(exist_ok=True)
+    (work / "waa/aap-ucp.aac.xml").write_text("DERIVED\n")
+    (work / "waa/aac-selftest").write_text("pass ms=1900 bytes=576000 build=gate\n")
     if args.trace:
         subprocess.run(["make", "-s", "-C", str(AACFIX), f"OUT={work / 'trace'}", f"CROSS_COMPILE={args.cross}",
                         "CU_TRACE=1"], check=True)

@@ -278,12 +278,12 @@ finish() {  # finish RESULT: replace the result line
     echo "summary: $SF"
     echo "result: $1"
 }
-# record RESULT NAME SECONDS NOTE: one summary line; anything but PASS/RETRIED fails the run
+# record RESULT NAME SECONDS NOTE: one summary line; anything but PASS fails the run
 record() {
     line=$(printf '%-7s %-22s %8s  %s' "$1" "$2" "$(dur "$3")" "$4")
     echo "$line"
     put "$line"
-    case $1 in PASS | RETRIED) ;; *) FAILED=1 ;; esac
+    [ "$1" = PASS ] || FAILED=1
 }
 
 # ---------------------------------------------------------------- aadr
@@ -484,8 +484,7 @@ t() {
     elif [ -n "$sk" ]; then last=SKIPPED; note=$sk
     else last=PASS; fi
     [ "$nsk" = 0 ] || note="skips=$nsk; $note"
-    if [ "$last" = FAIL ] && [ "${retry_next:-0}" = 1 ]; then record RETRIED "$tn" "$took" "first attempt: $note"
-    else record "$last" "$tn" "$took" "$note"; fi
+    record "$last" "$tn" "$took" "$note"
     [ "$last" = PASS ]
 }
 
@@ -564,14 +563,7 @@ cmd_unified() {
     t release_build python3 -I tests/release_build_test.py
     t release_sh python3 -I tests/release_sh_test.py
     t meters_gui node tests/meters_gui_test.js
-    # meters_daemon has one timing-sensitive case: one retry, both attempts kept
-    retry_next=1
-    if ! t meters_daemon python3 tests/meters_daemon_test.py && [ "$last" = FAIL ]; then
-        retry_next=0; t meters_daemon-retry python3 tests/meters_daemon_test.py
-    elif [ "$DRY" = 1 ]; then
-        echo "  (only when the first attempt fails:) [$ROOT] $(q nice -n 10 python3 tests/meters_daemon_test.py) > $L/meters_daemon-retry.log 2>&1"
-    fi
-    retry_next=0
+    t meters_daemon python3 tests/meters_daemon_test.py
     t recipe env "AWKS=awk|busybox awk|$QEMU_ARM -L $RF $RF/bin/busybox awk" sh tests/recipe_test.sh "$SM" "$RF"
     # the log pattern database with CMU TUNE's rules through the car's own syslog-ng (qemu-arm)
     t syslog_rules python3 -I tests/syslog_rules_test.py "$RF" "$QEMU_ARM" "$OUT/cmutune-oracle/rules.xml"

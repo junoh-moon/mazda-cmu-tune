@@ -60,6 +60,11 @@ def main():
     r = subprocess.run(['./release.sh', 'check'], cwd=ROOT, env=env, capture_output=True, text=True, timeout=300)
     check("G11_BASE_ARGS='%s'" % base in r.stdout and "G11_CAND_ARGS='%s'" % cand in r.stdout,
           'check prints both G11 argument sets')
+    r = subprocess.run(['./release.sh', 'unified', '1.6.5'], cwd=ROOT, env=env,
+                       capture_output=True, text=True, timeout=300)
+    meters = [line for line in r.stdout.splitlines() if 'python3 tests/meters_daemon_test.py' in line]
+    check(r.returncode == 0 and len(meters) == 1,
+          f'the unified release schedules the Meters daemon test once ({len(meters)} attempts)')
     print('%d failed' % fails)
     return 1 if fails else 0
 

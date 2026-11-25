@@ -365,6 +365,70 @@ bin_edit() {   # recipe in out
     [ "$(md5 "$be_out")" = "$be_r" ] || { rm -f "$be_out"; echo 'result differs from the pinned md5'; return 1; }
 }
 
+# Grown copy (item radio's module; patches/wl12xx_diag.py). Recipe lines (comments, empty lines aside):
+#   md5 <md5 of the stock file> <md5 of the result>     size <stock size> <result size>
+#   blob <md5 of our bytes file> <its size>
+#   stock <offset> <length> | ours <offset> <length> | zero <n>     appended to the result in order
+#   put <offset> <old hex> <new hex>     then 1 to 16 bytes of the result replaced, old bytes checked
+# $3 (the stock file) and $2 (our bytes) are only read; $4 (must not exist) stays only when both
+# have their pinned md5, every place held its old bytes and the result has the pinned md5 and size.
+grow_edit() {   # recipe ours in out
+    ge_r=$1; ge_b=$2; ge_in=$3; ge_out=$4; ge_t=$4.tmp
+    [ ! -e "$ge_out" ] && [ ! -L "$ge_out" ] || { echo "output exists: $ge_out"; return 1; }
+    ge_p=$(awk '$1 == "md5" || $1 == "size" || $1 == "blob" {printf "%s %s ", $2, $3}' "$ge_r" 2>/dev/null)
+    set -- $ge_p
+    [ "$#" = 6 ] || { echo 'bad grow recipe'; return 1; }
+    case "$1$2$5" in *[!0-9a-f]*) echo 'bad grow recipe'; return 1;; esac
+    case "$3$4$6" in *[!0-9]*) echo 'bad grow recipe'; return 1;; esac
+    [ "$(md5 "$ge_in")" = "$1" ] && [ "$(($(wc -c < "$ge_in")))" = "$3" ] || { echo 'not the pinned stock file'; return 1; }
+    [ "$(md5 "$ge_b")" = "$5" ] && [ "$(($(wc -c < "$ge_b")))" = "$6" ] || { echo 'not the pinned bytes of ours'; return 1; }
+    ge_md5=$2; ge_size=$4
+    rm -f "$ge_t"; : > "$ge_t" || { echo 'cannot write'; return 1; }
+    while read -r ge_a ge_x ge_y ge_z; do
+        case "$ge_a" in
+            stock|ours)
+                case "$ge_x$ge_y" in ''|*[!0-9]*) rm -f "$ge_t"; echo 'bad grow recipe'; return 1;; esac
+                [ -n "$ge_y" ] && [ -z "$ge_z" ] || { rm -f "$ge_t"; echo 'bad grow recipe'; return 1; }
+                if [ "$ge_a" = stock ]; then ge_s=$ge_in; else ge_s=$ge_b; fi
+                # dd with the largest block (up to 4 KiB) that divides both: BusyBox 1.19's "tail -c +N"
+                # reads from the wrong place in a file this size (stock wl12xx.ko at 167961: other bytes)
+                ge_bs=4096
+                while [ "$((ge_x % ge_bs))" != 0 ] || [ "$((ge_y % ge_bs))" != 0 ]; do ge_bs=$((ge_bs / 2)); done
+                dd if="$ge_s" bs="$ge_bs" skip="$((ge_x / ge_bs))" count="$((ge_y / ge_bs))" 2>/dev/null >> "$ge_t" ||
+                    { rm -f "$ge_t"; echo 'write failed'; return 1; };;
+            zero)
+                case "$ge_x" in ''|*[!0-9]*) rm -f "$ge_t"; echo 'bad grow recipe'; return 1;; esac
+                head -c "$ge_x" /dev/zero >> "$ge_t" || { rm -f "$ge_t"; echo 'write failed'; return 1; };;
+            put|md5|size|blob|''|'#'*) ;;
+            *) rm -f "$ge_t"; echo 'bad grow recipe'; return 1;;
+        esac
+    done < "$ge_r"
+    [ "$(($(wc -c < "$ge_t")))" = "$ge_size" ] || { rm -f "$ge_t"; echo 'result is not the pinned size'; return 1; }
+    while read -r ge_a ge_x ge_y ge_z ge_w; do   # every place first, nothing written yet
+        [ "$ge_a" = put ] || continue
+        case "$ge_x" in ''|*[!0-9]*) rm -f "$ge_t"; echo 'bad offset'; return 1;; esac
+        case "$ge_y$ge_z" in ''|*[!0-9a-f]*) rm -f "$ge_t"; echo 'bad bytes'; return 1;; esac
+        ge_l=$((${#ge_y} / 2))
+        [ -z "$ge_w" ] && [ "$ge_l" -ge 1 ] && [ "$ge_l" -le 16 ] && [ "${#ge_y}" = "$((ge_l * 2))" ] && [ "${#ge_z}" = "${#ge_y}" ] ||
+            { rm -f "$ge_t"; echo 'bad bytes'; return 1; }
+        ge_have=$(dd if="$ge_t" bs=1 skip="$ge_x" count="$ge_l" 2>/dev/null | od -An -tx1 | tr -d ' \n')
+        [ "$ge_have" = "$ge_y" ] || { rm -f "$ge_t"; echo "bytes at $ge_x are $ge_have, not $ge_y"; return 1; }
+    done < "$ge_r"
+    while read -r ge_a ge_x ge_y ge_z; do
+        [ "$ge_a" = put ] || continue
+        ge_esc=''; ge_h=$ge_z
+        while [ -n "$ge_h" ]; do   # two hex digits at a time -> \ooo for printf
+            ge_c=${ge_h%"${ge_h#??}"}; ge_h=${ge_h#??}
+            ge_esc="$ge_esc\\$(printf '%03o' "$((0x$ge_c))")"
+        done
+        # shellcheck disable=SC2059
+        printf "$ge_esc" | dd of="$ge_t" bs=1 seek="$ge_x" count="$((${#ge_z} / 2))" conv=notrunc 2>/dev/null ||
+            { rm -f "$ge_t"; echo 'write failed'; return 1; }
+    done < "$ge_r"
+    [ "$(md5 "$ge_t")" = "$ge_md5" ] || { rm -f "$ge_t"; echo 'result differs from the pinned md5'; return 1; }
+    mv -f "$ge_t" "$ge_out" || { rm -f "$ge_t"; echo 'write failed'; return 1; }
+}
+
 # A bin target that carries exactly our edit but has no record: an older stick's REMOVE deleted
 # the records and backups under $BASE and left the file as it was (that release did not know
 # the item). The original is rebuilt from the file by the reverse edit (both md5s are pinned in
@@ -471,6 +535,7 @@ item_precheck() {
 # the folder only once both scripts are original again. The record survives an update (its debts
 # and a retirement stay); only REMOVE ends it.
 RADIO=$BASE/radio
+RADIO_STOCK=/lib/modules/3.0.35/kernel/drivers/net/wireless/wl12xx/wl12xx.ko
 radio_disarm() {
     [ -e "$RADIO/state" ] || [ -L "$RADIO/state" ] || [ -e "$RADIO/state.new" ] || return 0
     rm -f "$RADIO/state" "$RADIO/state.new"; sync
@@ -479,6 +544,20 @@ radio_on() {
     { mkdir -p "$RADIO" && chmod 0700 "$RADIO" && cp "$HERE/radio-pick" "$RADIO/pick.new" &&
       chmod 0755 "$RADIO/pick.new" && mv -f "$RADIO/pick.new" "$RADIO/pick" && sync; } 2>/dev/null ||
         { rm -f "$RADIO/pick.new"; echo 'WARN: radio: selector not installed (every boot stays stock)'; return 0; }
+    # the diagnostic module, made here from this car's own stock module; then the admission record
+    # (new, or its two pins updated: debts and a retirement stay). Failing: every boot stays stock.
+    rm_rec=$HERE/recipes/wl12xx-diag.grow
+    [ -f "$rm_rec" ] || { echo 'WARN: radio: no module recipe in this package (every boot stays stock)'; return 0; }
+    rm_pins=$(awk '$1 == "md5" {print $2, $3}' "$rm_rec")
+    rm_want=${rm_pins#* }
+    if [ "$(md5 "$RADIO/wl12xx-diag.ko")" != "$rm_want" ]; then
+        rm -f "$RADIO/wl12xx-diag.ko.new" "$RADIO/wl12xx-diag.ko.new.tmp"
+        rm_why=$(grow_edit "$rm_rec" "$HERE/recipes/wl12xx-diag.ours" "$ROOT$RADIO_STOCK" "$RADIO/wl12xx-diag.ko.new" 2>&1) ||
+            { rm -f "$RADIO/wl12xx-diag.ko.new"; echo "WARN: radio: diagnostic module not made ($rm_why; every boot stays stock)"; return 0; }
+        { chmod 0644 "$RADIO/wl12xx-diag.ko.new" && sync && mv -f "$RADIO/wl12xx-diag.ko.new" "$RADIO/wl12xx-diag.ko" && sync; } 2>/dev/null ||
+            { rm -f "$RADIO/wl12xx-diag.ko.new"; echo 'WARN: radio: diagnostic module not stored (every boot stays stock)'; return 0; }
+    fi
+    "$RADIO/pick" install $rm_pins || echo 'WARN: radio: admission record not written (every boot stays stock)'
 }
 radio_clean() {
     [ -d "$RADIO" ] && [ "$(item_state radio)" = off ] || return 0

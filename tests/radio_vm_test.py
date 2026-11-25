@@ -1,0 +1,175 @@
+#!/usr/bin/env python3
+"""Item radio on the car's own kernel: the stock NA 74.00.324A zImage (3.0.35) in the system VM (QEMU 7.2.22
+sabrelite, image cmutune-qemu:7.2.22 from vm/Dockerfile, CMU machine id via aa-dr's oem_system_emulation).
+Everything the guest runs is made at test time from the stock root and this repository, nothing kept:
+  - the diagnostic wl12xx.ko made by car/lib.sh grow_edit from the stock module and the package's recipe
+    (the car's own path at INSTALL), its md5 the pinned one;
+  - /jci/scripts/start_wifi.sh = the stock script with the item's recipe (car/textedit.awk);
+  - the selector car/radio-pick with an armed admission record, AA DR's wireless setting, a calibration file;
+  - the stock BusyBox, its libraries and the stock modules at their stock paths.
+The guest's PID 1 mounts proc/sys/tmpfs/debugfs, loads mmc_core and rfkill (on the car loaded before),
+runs the edited start_wifi.sh as the Service Manager would, then reports. Checked: the selector chose the
+copy and recorded the attempt before inserting it, the kernel loaded it (Live, mac80211 and cfg80211 used by
+it, wl12xx_sdio after it), the script went on to its end, a second selector run in the same boot does nothing.
+Not provable without the chip: no SDIO card is present, so the driver never probes, no wiphy, no wlan0
+and no debugfs node (the node and the fixed reads are checked by tests/wl12xx_diag_test.py and
+waa/tests/daemon/fwread_test.c instead).
+Usage: python3 tests/radio_vm_test.py <stock rootfs> <out dir (new)>   (after tools/build_package.py --arm-cc)
+  RADIO_VM_KERNEL: the stock zImage (default <main>/private/research/wireless-aa-20261118/vm/fw/zImage)
+  One VM at a time: run it under the heavy lock (release.conf HEAVY_LOCK).
+"""
+import gzip, hashlib, os, re, stat, subprocess, sys
+
+REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+MAIN = os.path.dirname(subprocess.run(['git', '-C', REPO, 'rev-parse', '--path-format=absolute', '--git-common-dir'],
+                                      capture_output=True, text=True, check=True).stdout.strip())
+sys.path.insert(0, os.path.join(REPO, 'patches'))
+import wl12xx_diag  # noqa: E402
+
+ROOTFS, OUT = sys.argv[1], os.path.abspath(sys.argv[2])
+KERNEL = os.environ.get('RADIO_VM_KERNEL', os.path.join(MAIN, 'private/research/wireless-aa-20261118/vm/fw/zImage'))
+PKG = os.path.join(REPO, 'out/cmutune')
+MOD = 'lib/modules/3.0.35/kernel/'
+WL = MOD + 'drivers/net/wireless/wl12xx/wl12xx.ko'
+os.makedirs(OUT)
+
+def md5(b):
+    return hashlib.md5(b).hexdigest()
+
+# the copy, as the car makes it at INSTALL
+made = os.path.join(OUT, 'wl12xx-diag.ko')
+r = subprocess.run(['sh', '-c', '. "$1" && grow_edit "$2" "$3" "$4" "$5"', 'grow', os.path.join(PKG, 'lib.sh'),
+                    os.path.join(PKG, 'recipes/wl12xx-diag.grow'), os.path.join(PKG, 'recipes/wl12xx-diag.ours'),
+                    os.path.join(ROOTFS, WL), made], capture_output=True, text=True)
+copy = open(made, 'rb').read() if os.path.exists(made) else b''
+os.unlink(made) if os.path.exists(made) else None
+if r.returncode or md5(copy) != wl12xx_diag.RESULT_MD5:
+    raise SystemExit(f'FAIL the copy was not made: {r.stdout} {r.stderr}')
+script = subprocess.run(['awk', '-v', 'RECIPE=' + os.path.join(PKG, 'recipes/startwifi.txt'), '-f',
+                         os.path.join(REPO, 'car/textedit.awk'), os.path.join(ROOTFS, 'jci/scripts/start_wifi.sh')],
+                        capture_output=True, check=True).stdout
+stock = open(os.path.join(ROOTFS, WL), 'rb').read()
+def record():
+    head = (f'cmutune-radio 1\nboot=-\nout=0\nretired=-\nstock={md5(stock)}\ncand={md5(copy)}\n').encode()
+    return head + f'sum={md5(head)}\n'.encode()
+
+INIT = '''#!/bin/sh
+export PATH=/bin:/sbin:/usr/bin:/usr/sbin
+/bin/busybox --install -s
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t tmpfs tmpfs /tmp
+mount -t debugfs none /sys/kernel/debug
+mkdir -p /var/run
+echo "BOOT_ID=$(cat /proc/sys/kernel/random/boot_id)"
+for m in drivers/mmc/core/mmc_core net/rfkill/rfkill; do insmod /lib/modules/3.0.35/kernel/$m.ko; echo "PREREQ ${m##*/} rc=$?"; done
+/jci/scripts/start_wifi.sh
+echo "START_WIFI rc=$?"
+echo "PICK_LINE $(cat /tmp/cmutune-radio)"
+echo MODULES_BEGIN; cat /proc/modules; echo MODULES_END
+echo "STATE $(tr '\\n' ' ' < /data_persist/cmu-tune/radio/state)"
+echo "DEBUGFS $(ls /sys/kernel/debug/ieee80211 2>&1 | tr '\\n' ' ')"
+/data_persist/cmu-tune/radio/pick; echo "PICK_AGAIN rc=$?"
+echo "VM_END_RC=0"
+sync
+poweroff -f
+'''
+BOOT = '''import sys, pathlib, subprocess, time
+sys.path.insert(0, '/pack')
+from oem_system_emulation import select_cmu_machine
+p = subprocess.Popen(['qemu-system-arm', '-machine', 'sabrelite', '-smp', '1', '-m', '640', '-display', 'none',
+                      '-monitor', 'none', '-no-reboot', '-nic', 'none', '-serial', 'null', '-serial', 'file:/out/console.log',
+                      '-S', '-gdb', 'unix:/tmp/cmu.gdb,server=on,wait=off', '-kernel', '/zImage', '-initrd', '/out/initrd.gz',
+                      '-append', 'console=ttymxc1,115200 lpj=8495104 ldb=sin0 usbcore.authorized_default=0 panic=0 rdinit=/init nohlt'])
+try:
+    select_cmu_machine('/tmp/cmu.gdb', p, time.monotonic() + 45, {})
+    deadline = time.monotonic() + 150
+    while time.monotonic() < deadline and p.poll() is None:
+        s = pathlib.Path('/out/console.log').read_text(errors='replace')
+        if 'VM_END_RC=' in s or 'Kernel panic' in s:
+            time.sleep(2)
+            break
+        time.sleep(0.5)
+finally:
+    p.terminate()
+    try:
+        p.wait(timeout=4)
+    except subprocess.TimeoutExpired:
+        p.kill()
+        p.wait()
+'''
+files = {}
+def put(name, data, mode=0o755):
+    files[name] = (stat.S_IFREG | mode, data)
+def stock_file(name, mode=0o755):
+    put(name, open(os.path.join(ROOTFS, name), 'rb').read(), mode)
+put('init', INIT.encode())
+stock_file('bin/busybox')
+for lib in ('ld-linux.so.3', 'libc.so.6', 'libm.so.6'):
+    put('lib/' + lib, open(os.path.realpath(os.path.join(ROOTFS, 'lib', lib)), 'rb').read())
+for m in ('compat/compat.ko', 'net/wireless/cfg80211.ko', 'net/mac80211/mac80211.ko', 'net/rfkill/rfkill.ko',
+          'drivers/mmc/core/mmc_core.ko', 'drivers/net/wireless/wl12xx/wl12xx.ko',
+          'drivers/net/wireless/wl12xx/wl12xx_sdio.ko'):
+    stock_file(MOD + m, 0o644)
+put('jci/scripts/start_wifi.sh', script)
+put('data_persist/cmu-tune/radio/pick', open(os.path.join(PKG, 'radio-pick'), 'rb').read())
+put('data_persist/cmu-tune/radio/wl12xx-diag.ko', copy, 0o644)
+put('data_persist/cmu-tune/radio/state', record(), 0o600)
+put('data_persist/mx5-aa-dr/guard/waa-on', b'', 0o644)
+put('config-mfg/wl1271-nvs.bin', b'nvs', 0o644)
+dirs = {'proc', 'sys', 'dev', 'tmp', 'var', 'usr/bin', 'usr/sbin', 'sbin'}
+for n in files:
+    p = os.path.dirname(n)
+    while p:
+        dirs.add(p)
+        p = os.path.dirname(p)
+with gzip.open(os.path.join(OUT, 'initrd.gz'), 'wb', compresslevel=1) as f:
+    ino = [1]
+    def emit(n, mode, data=b'', major=0, minor=0):
+        h = '070701' + ''.join('%08x' % x for x in [ino[0], mode, 0, 0, 1, 0, len(data), 0, 0, major, minor, len(n) + 1, 0])
+        x = h.encode() + n.encode() + b'\0'
+        f.write(x + bytes(-len(x) % 4) + data + bytes(-len(data) % 4))
+        ino[0] += 1
+    for n in sorted(dirs):
+        emit(n, stat.S_IFDIR | 0o755)
+    for n, (mode, data) in sorted(files.items()):
+        emit(n, mode, data)
+    emit('bin/sh', stat.S_IFLNK | 0o777, b'busybox')
+    emit('dev/console', stat.S_IFCHR | 0o600, major=5, minor=1)
+    emit('dev/null', stat.S_IFCHR | 0o666, major=1, minor=3)
+    emit('TRAILER!!!', 0)
+open(os.path.join(OUT, 'boot.py'), 'w').write(BOOT)
+pack = os.path.join(REPO, 'aa-dr/tests/packaging')
+r = subprocess.run(['docker', 'run', '--rm', '--network', 'none', '--memory', '890m', '--cpus', '1',
+                    '--user', f'{os.getuid()}:{os.getgid()}', '-v', f'{OUT}:/out', '-v', f'{pack}:/pack:ro',
+                    '-v', f'{KERNEL}:/zImage:ro', '--env', 'PYTHONDONTWRITEBYTECODE=1', 'cmutune-qemu:7.2.22',
+                    'python3', '/out/boot.py'], capture_output=True, text=True, timeout=400)
+log = open(os.path.join(OUT, 'console.log'), errors='replace').read().replace('\r', '') if os.path.exists(
+    os.path.join(OUT, 'console.log')) else ''
+passed = failed = 0
+def check(name, cond):
+    global passed, failed
+    print(('ok   ' if cond else 'FAIL ') + name)
+    passed, failed = passed + bool(cond), failed + (not cond)
+boot = (re.search(r'BOOT_ID=(\S+)', log) or [None, '?'])[1]
+check('the stock kernel reached the guest init (Linux version 3.0.35)', 'Linux version 3.0.35' in log and 'BOOT_ID=' in log)
+check('prerequisites loaded (mmc_core, rfkill)', 'PREREQ mmc_core rc=0' in log and 'PREREQ rfkill rc=0' in log)
+check('the selector chose the copy (PICK_LINE driver=diag reason=armed out=1)',
+      'PICK_LINE radio_pick driver=diag reason=armed out=1' in log)
+check('the attempt recorded with this boot before the insertion (state boot, out=1)',
+      f'STATE cmutune-radio 1 boot={boot} out=1 retired=-' in log)
+mods = log[log.find('MODULES_BEGIN'):log.find('MODULES_END')]
+wl = re.search(r'^wl12xx (\d+) \d+ \S+ Live', mods, re.M)
+check('the kernel loaded the copy: wl12xx Live', bool(wl))
+check('wl12xx_sdio, mac80211 and cfg80211 loaded with it (mac80211 used by wl12xx)',
+      bool(re.search(r'^wl12xx_sdio \d+ \d+ .* Live', mods, re.M)) and bool(re.search(r'^mac80211 \d+ \d+ wl12xx,', mods, re.M)))
+check('the module in the kernel is the copy (core size above the stock 192048 of the same kernel)',
+      bool(wl) and int(wl[1]) > 192048)
+check('start_wifi.sh ran to its end (exit 0)', 'START_WIFI rc=0' in log)
+check('no card in the VM: no wiphy, no debugfs node (not provable here)', 'DEBUGFS ' in log)
+check('a second selector run in the same boot: nothing done (module loaded)', 'driver=existing reason=loaded' in log
+      and 'PICK_AGAIN rc=1' in log)
+check('no kernel oops or panic', 'Oops' not in log and 'Kernel panic' not in log and 'Unable to handle' not in log)
+print(f'(wl12xx core size {wl[1] if wl else "?"}; console: {os.path.join(OUT, "console.log")}; docker rc {r.returncode})')
+print(f'{passed} passed, {failed} failed')
+sys.exit(1 if failed else 0)

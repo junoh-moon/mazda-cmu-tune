@@ -33,10 +33,17 @@ PROOT_NO_SECCOMP=1 exec "$MX5DR_PROOT" -q "$QEMU_ARM" -r "$ROOTFS" -b /tmp -b /d
     /usr/bin/env PATH=$M:/bin:/usr/bin:/sbin:/usr/sbin /bin/sh "\$@"
 SH
     chmod +x "$T/carsh"; SH_RUN=$T/carsh; TIMEOUT=/usr/bin/timeout
+    # The record and the module run many applets: there the plain qemu-user shell (BusyBox runs its applets
+    # in its own process, as tests/car_fixture_test.sh's carsh does). Measured 2026-11-25: under PRoot +
+    # qemu-arm, od, tr or md5sum fail now and then with EFAULT ("Bad address"), 2 of 8 module builds;
+    # plain qemu-user 10 of 10. PRoot stays where the stock root must be the root: start_wifi.sh runs
+    # /usr/bin/timeout and the selector by its #!/bin/sh.
+    printf '#!/bin/sh\nexec "%s" -L "%s" "%s/bin/busybox" sh "$@"\n' "$QEMU_ARM" "$ROOTFS" "$ROOTFS" > "$T/carsh-direct"
+    chmod +x "$T/carsh-direct"; SH_DIRECT=$T/carsh-direct
     "$SH_RUN" -c 'grep -x a /dev/null' 2>&1 | grep -q 'invalid option' || { echo 'FAIL the shell does not use the stock grep'; exit 1; }
     echo 'ok   stock BusyBox 1.19.2 applets in use (grep has no -x)'
 else
-    SH_RUN=$TEST_SHELL; TIMEOUT=$M/timeout
+    SH_RUN=$TEST_SHELL; SH_DIRECT=$TEST_SHELL; TIMEOUT=$M/timeout
     # BusyBox's "timeout -t SECS -s SIG PROG ARGS" on the host's coreutils timeout
     printf '#!/bin/sh\n[ "$1" = -t ] && [ "$3" = -s ] || exit 99\ns=$2; g=$4; shift 4\nexec /usr/bin/timeout -s "$g" "$s" "$@"\n' > "$M/timeout"
     chmod +x "$M/timeout"
@@ -83,14 +90,14 @@ fresh() {   # a car between boots: stock module, our copy, wireless on, calibrat
     boot 1
 }
 SMD5=$(echo stock-module | md5sum | cut -c1-32); CMD5=$(echo our-copy | md5sum | cut -c1-32)
-arm() { CMUTUNE_ROOT=$F "$SH_RUN" "$F/data_persist/cmu-tune/radio/pick" install "$SMD5" "$CMD5"; }
+arm() { CMUTUNE_ROOT=$F "$SH_DIRECT" "$F/data_persist/cmu-tune/radio/pick" install "$SMD5" "$CMD5"; }
 boot() {   # a new boot: new boot id, tmpfs and loaded modules gone
     rm -rf "$F/sys/module" "$F/tmp" "$F/var/run" "$F/trace"; mkdir -p "$F/sys/module" "$F/tmp" "$F/var/run"
     printf '%08d-0000-4000-8000-%012d\n' "$1" "$1" > "$F/proc/sys/kernel/random/boot_id"
     : > "$F/trace"
 }
 wifi() { PATH=$M:$PATH CMUTUNE_ROOT=$F "$SH_RUN" "$W" > "$T/out" 2>&1; echo $? > "$T/rc"; }
-pick() { CMUTUNE_ROOT=$F CMUTUNE_PATH=$M CMUTUNE_RADIO_CUT=${CUT:-} "$SH_RUN" "$F/data_persist/cmu-tune/radio/pick" > "$T/out" 2>&1; }
+pick() { CMUTUNE_ROOT=$F CMUTUNE_PATH=$M CMUTUNE_RADIO_CUT=${CUT:-} "$SH_DIRECT" "$F/data_persist/cmu-tune/radio/pick" > "$T/out" 2>&1; }
 trace() { awk '{n = $NF; sub(/^.*\//, "", n); print ($1 == "insmod" ? n : $0)}' "$F/trace" | tr '\n' ' '; }
 said() { cat "$F/tmp/cmutune-radio" 2>/dev/null; }
 rec() { sed -n "s/^$1=//p" "$ST"; }
@@ -186,6 +193,33 @@ for c in 1 2 3 4 5 6; do
                *) want='diag,retired-two-unconfirmed,retired-two-unconfirmed,retired-two-unconfirmed,';; esac
     check "cut $c of the first attempt (exit $rc, no copy inserted): later boots $seq" '[ "$rc" = 70 ] && [ "$seq" = "$want" ]' 'echo "want=$want"; cat "$T/cutlog" "$ST"'
 done
+
+# ---- 4. the diagnostic module as INSTALL makes it: car/lib.sh grow_edit in this shell, from the stock module
+# (the package copied under /tmp: the only host folder the stock shell sees besides /dev and /proc)
+mkdir -p "$T/pkg"; cp "$PKG/lib.sh" "$T/pkg/"; cp "$PKG"/recipes/wl12xx-diag.* "$T/pkg/" 2>/dev/null
+GR=$T/pkg/wl12xx-diag.grow; GO=$T/pkg/wl12xx-diag.ours
+WLKO=$ROOTFS/lib/modules/3.0.35/kernel/drivers/net/wireless/wl12xx/wl12xx.ko
+WLKO_IN=$WLKO
+grow() { "$SH_DIRECT" -c '. "$1"; grow_edit "$2" "$3" "$4" "$5"' grow "$T/pkg/lib.sh" "$@" > "$T/out" 2>&1; }
+if [ ! -f "$GR" ]; then bad 'package without the module recipe (build it with --arm-cc, as the release does)'
+else
+    grow "$GR" "$GO" "$WLKO_IN" "$T/diag.ko"
+    check 'grow_edit: the copy made from the stock module has the pinned md5, the oracle'"'"'s bytes' '[ "$(md5sum < "$T/diag.ko" | cut -c1-32)" = "$(awk '"'"'$1 == "md5" {print $3}'"'"' "$GR")" ] && cmp -s "$T/diag.ko" "$REPO/out/cmutune-oracle/wl12xx-diag.ko"' 'cat "$T/out"'
+    grow "$GR" "$GO" "$WLKO_IN" "$T/diag.ko"
+    check 'grow_edit: an existing output is refused, left as it was' 'grep -q "output exists" "$T/out" && cmp -s "$T/diag.ko" "$REPO/out/cmutune-oracle/wl12xx-diag.ko"' 'cat "$T/out"'
+    cp "$WLKO" "$T/other.ko"; printf '\001' | dd of="$T/other.ko" bs=1 seek=100000 count=1 conv=notrunc 2>/dev/null
+    grow "$GR" "$GO" "$T/other.ko" "$T/x.ko"
+    check 'grow_edit: another stock module refused, nothing written' 'grep -q "not the pinned stock file" "$T/out" && [ ! -e "$T/x.ko" ] && [ ! -e "$T/x.ko.tmp" ]' 'cat "$T/out"'
+    cp "$GO" "$T/ours"; printf '\001' >> "$T/ours"
+    grow "$GR" "$T/ours" "$WLKO_IN" "$T/x.ko"
+    check 'grow_edit: other bytes of ours refused' 'grep -q "not the pinned bytes of ours" "$T/out" && [ ! -e "$T/x.ko" ]' 'cat "$T/out"'
+    awk '$1 == "put" && !d {$3 = "00000000"; d = 1} {print}' "$GR" > "$T/r.grow"
+    grow "$T/r.grow" "$GO" "$WLKO_IN" "$T/x.ko"
+    check 'grow_edit: a place without its old bytes refused, nothing left' 'grep -q "bytes at .* are" "$T/out" && [ ! -e "$T/x.ko" ] && [ ! -e "$T/x.ko.tmp" ]' 'cat "$T/out"'
+    sed 's/^stock 52 /stock 56 /' "$GR" > "$T/r.grow"
+    grow "$T/r.grow" "$GO" "$WLKO_IN" "$T/x.ko"
+    check 'grow_edit: a recipe whose result is not the pinned one refused' 'grep -q "bytes at\|differs from the pinned md5" "$T/out" && [ ! -e "$T/x.ko" ] && [ ! -e "$T/x.ko.tmp" ]' 'cat "$T/out"'
+fi
 
 echo "$pass passed, $failn failed"
 [ "$failn" = 0 ]

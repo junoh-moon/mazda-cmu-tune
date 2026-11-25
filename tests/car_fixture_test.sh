@@ -25,6 +25,8 @@ cp "$ROOTFS/jci/gui/apps/system/js/systemApp.js" "$F/jci/gui/apps/system/js/"
 cp "$ROOTFS/jci/opera/opera_home/opera.ini" "$F/jci/opera/opera_home/"
 cp "$ROOTFS/jci/scripts/stage_1.sh" "$F/jci/scripts/"
 cp -p "$ROOTFS/jci/scripts/start_wifi.sh" "$ROOTFS/jci/scripts/check-config.sh" "$F/jci/scripts/"   # item radio edits both
+WLKO=lib/modules/3.0.35/kernel/drivers/net/wireless/wl12xx/wl12xx.ko   # item radio makes its copy from it
+mkdir -p "$F/$(dirname "$WLKO")"; cp -p "$ROOTFS/$WLKO" "$F/$WLKO"
 mkdir -p "$F/etc/syslog-ng/rules"   # the stock log pattern database (item logquiet adds rules)
 cp -p "$ROOTFS/etc/syslog-ng/rules/rules.xml" "$F/etc/syslog-ng/rules/"
 mkdir -p "$F/jci/gui/common/js"   # the GUI logger's levels (item logquiet: the maintenance app at warn)
@@ -97,6 +99,15 @@ check 'phase1 on: three syslog lines differ (the console, the user filter, the R
 check 'phase1 on: the GUI logger checks per-app levels on the car, the maintenance app at warn' '[ "$(m5 "$F/jci/gui/framework/js/Log.js")" = "$(want /jci/gui/framework/js/Log.js)" ] && [ "$(m5 "$F/jci/gui/common/js/logDefaults.js")" = "$(want /jci/gui/common/js/logDefaults.js)" ] && grep -q "\"schedmaint\" : \"warn\"" "$F/jci/gui/common/js/logDefaults.js"'
 
 RD=$F/data_persist/cmu-tune/radio
+check 'package: the diagnostic module recipe is there (built with --arm-cc, as the release is)' '[ -f "$PKG/recipes/wl12xx-diag.grow" ] && [ -f "$PKG/recipes/wl12xx-diag.ours" ]'
+RPIN=$(awk '$1 == "md5" {print $3}' "$PKG/recipes/wl12xx-diag.grow" 2>/dev/null)
+check 'phase1 on: the diagnostic module made from the car'"'"'s stock module (pinned md5), the stock module untouched' '[ -n "$RPIN" ] && [ "$(m5 "$RD/wl12xx-diag.ko")" = "$RPIN" ] && cmp -s "$F/$WLKO" "$ROOTFS/$WLKO" && [ ! -e "$RD/wl12xx-diag.ko.new" ] && [ ! -e "$RD/wl12xx-diag.ko.new.tmp" ]'
+check 'phase1 on: the admission record armed (out 0, not retired, both pins)' '[ "$(sed -n 3p "$RD/state")" = out=0 ] && [ "$(sed -n 4p "$RD/state")" = retired=- ] && [ "$(sed -n 5p "$RD/state")" = "stock=$(m5 "$F/$WLKO")" ] && [ "$(sed -n 6p "$RD/state")" = "cand=$RPIN" ]'
+printf 'cmutune-radio 1\nboot=00000001-0000-4000-8000-000000000001\nout=2\nretired=two-unconfirmed\nstock=%s\ncand=%s\n' "$(m5 "$F/$WLKO")" "$RPIN" > "$RD/state"
+printf 'sum=%s\n' "$(md5sum < "$RD/state" | cut -c1-32)" >> "$RD/state"; cp "$RD/state" "$F.rs"
+o=$(menu 3)
+check 'phase1 on again (an update): the record keeps its debts and its retirement' 'cmp -s "$RD/state" "$F.rs"'
+rm -f "$F.rs"
 check 'phase1 on: Wi-Fi start asks the radio selector (pinned results, modes kept, originals kept, selector installed)' '[ "$(m5 "$F/jci/scripts/start_wifi.sh")" = "$(want /jci/scripts/start_wifi.sh)" ] && [ "$(m5 "$F/jci/scripts/check-config.sh")" = "$(want /jci/scripts/check-config.sh)" ] && [ "$(stat -c %a "$F/jci/scripts/start_wifi.sh")" = "$(stat -c %a "$ORIG/jci/scripts/start_wifi.sh")" ] && cmp -s "$F/data_persist/cmu-tune/backup/jci__scripts__start_wifi.sh.orig" "$ORIG/jci/scripts/start_wifi.sh" && cmp -s "$RD/pick" "$PKG/radio-pick" && [ -x "$RD/pick" ] && menu | grep -q "^radio     : on"'
 o=$(menu 3)
 check 'phase1 on twice: idempotent' 'echo "$o" | grep -q "phase1: already on"'
@@ -109,6 +120,11 @@ for p in jci/sm/sm.conf jci/sm/sm_WCP.conf jci/gui/framework/js/Websockets.js da
     check "phase1 off: $p byte-identical" "same $p"
 done
 check 'phase1 off: the radio folder (selector, record) is gone with the item' '[ ! -e "$RD" ] && menu | grep -q "^radio     : off"'
+# a stock module that is not the pinned one (another firmware): no copy, no record, the item still on
+echo x >> "$F/$WLKO"
+o=$(menu 3)
+check 'radio on another stock module: no copy made, no record (every boot stock), warned, scripts still edited' 'echo "$o" | grep -q "WARN: radio: diagnostic module not made (not the pinned stock file" && [ ! -e "$RD/wl12xx-diag.ko" ] && [ ! -e "$RD/state" ] && [ -x "$RD/pick" ] && menu | grep -q "^radio     : on"'
+o=$(menu 4); cp -p "$ROOTFS/$WLKO" "$F/$WLKO"
 check 'phase1 off: XM voice plugins back under their names' 'xm_stock && menu | grep -q "^xmvoice   : off"'
 check 'phase1 off: meters link removed' '[ ! -e "$ML" ] && [ ! -L "$ML" ] && menu | grep -q "^meters    : off"'
 

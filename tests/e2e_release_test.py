@@ -289,6 +289,9 @@ XM0 = {n: md5(VP / f'{n}.so') for n in ('vui_plugin_satradio', 'vui_plugin_xmaud
 # CMU TUNE items noradio and cpidle edit a few bytes of these two stock libraries (recipe kind bin)
 BINS = {'noradio.bin': F / 'jci/mmui/uia/libjciuiasystem.so', 'cpidle.bin': F / 'jci/carplay/blmjcicarplay.so'}
 BIN0 = {r: md5(p) for r, p in BINS.items()}
+# CMU TUNE item radio edits the Wi-Fi start scripts and makes the diagnostic wl12xx.ko from the stock module
+RADIO_SCRIPTS = [F / 'jci/scripts/start_wifi.sh', F / 'jci/scripts/check-config.sh']
+RADIO0 = [md5(p) for p in RADIO_SCRIPTS]
 check('start: car has AA DR without version= (the 2026-10-25 export)', 'version=' not in installed())
 boot(enable=False)
 
@@ -333,6 +336,11 @@ check('INSTALL: the MMUI and CarPlay libraries carry their byte edits (each reci
       all(BIN0[r] == pins[r][0] and md5(p) == pins[r][1] for r, p in BINS.items()), {r: md5(p) for r, p in BINS.items()})
 check('INSTALL: the two XM voice plugins are renamed (same bytes, no .so name left for the voice service)',
       all(not (VP / f'{n}.so').exists() and md5(VP / f'{n}.cmutune-off') == h for n, h in XM0.items()), sorted(x.name for x in VP.glob('*radio*')))
+RD = F / 'data_persist/cmu-tune/radio'
+check('INSTALL: the Wi-Fi start asks the radio selector; the diagnostic module made from the stock one (pinned md5), the record armed',
+      all(md5(p) != m for p, m in zip(RADIO_SCRIPTS, RADIO0)) and (RD / 'pick').exists() and
+      md5(RD / 'wl12xx-diag.ko') == [l.split()[2] for l in (USB / 'cmutune/recipes/wl12xx-diag.grow').read_text().splitlines() if l.startswith('md5 ')][0] and
+      (RD / 'state').read_text().splitlines()[2:4] == ['out=0', 'retired=-'], sorted(x.name for x in RD.glob('*')))
 rc, res = rebaseline_check()
 check('INSTALL: AA DR follows the new files (check = match)', (rc, res) == (0, 'result=match'), f'{rc} {res}')
 check('INSTALL: AA TOUCH lines still in sm.conf', (F / 'jci/sm/sm.conf').read_text().count('/data_persist/oem-aa-mod/') == 3)
@@ -471,6 +479,8 @@ check('REMOVE: no failure screen', 'did not finish' not in d and 'could not' not
 check('REMOVE: CMU TUNE off (sm.conf back to the files before CMU TUNE)', md5(F / 'jci/sm/sm.conf') == SM0,
       f'{md5(F / "jci/sm/sm.conf")} vs {SM0}')
 check('REMOVE: the MMUI and CarPlay libraries are the stock files again', all(md5(p) == BIN0[r] for r, p in BINS.items()))
+check('REMOVE: the two Wi-Fi start scripts are the stock files again, the radio record gone',
+      [md5(p) for p in RADIO_SCRIPTS] == RADIO0 and not (F / 'data_persist/cmu-tune/radio/state').exists())
 check('REMOVE: the two XM voice plugins are back under their names',
       all(md5(VP / f'{n}.so') == h and not (VP / f'{n}.cmutune-off').exists() for n, h in XM0.items()))
 check('REMOVE: AA DR uninstalled', not (F / 'data_persist/mx5-aa-dr/installed.txt').exists())

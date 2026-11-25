@@ -581,6 +581,8 @@ cmd_unified() {
     # (the CMU's own BusyBox through PRoot + qemu-arm, and the host shell)
     t radio_pick-car env "QEMU_ARM=$QEMU_ARM" "MX5DR_PROOT=$MX5DR_PROOT" sh tests/radio_pick_test.sh "$RF"
     t radio_pick-sh env TEST_SHELL=sh sh tests/radio_pick_test.sh "$RF"
+    # item radio's diagnostic wl12xx.ko against the stock module, side by side on ARM (unicorn), made at test time
+    t wl12xx_diag python3 tests/wl12xx_diag_test.py "$RF"   # unicorn: a user site package
     A=$U/third_party/oem-aa-mod
     t aatouch-sh sh tests/aatouch_test.sh "$SM" "$RF" "$A"
     t aatouch-bb env "TEST_SHELL=$L/bin/bbsh" sh tests/aatouch_test.sh "$SM" "$RF" "$A"

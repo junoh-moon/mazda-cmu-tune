@@ -145,6 +145,33 @@ def main():
                 raise SystemExit(f'bad hidden name {new!r}: the plugin loader would still take it')
             m.write(f'{item} {target} hide {new}:{md5(os.path.join(a.rootfs, target.lstrip("/")))}\n')
 
+    # item radio: the diagnostic wl12xx.ko as a recipe the car runs on its own stock module
+    # (patches/wl12xx_diag.py); our code assembled with the pinned toolchain. The copy itself goes
+    # only to the oracle (tests); the car-side grow_edit must make the same bytes.
+    if a.arm_cc:
+        sys.path.insert(0, os.path.join(REPO, 'patches'))
+        import wl12xx_diag
+        obj = os.path.join(oracle, 'wl12xx_diag.o')
+        run([a.arm_cc, '-c', os.path.join(REPO, 'patches/wl12xx_diag.s'), '-o', obj])
+        mod = os.path.join(a.rootfs, 'lib/modules/3.0.35/kernel/drivers/net/wireless/wl12xx/wl12xx.ko')
+        ops, blob, result = wl12xx_diag.build(open(mod, 'rb').read(), open(obj, 'rb').read())
+        stock = open(mod, 'rb').read()
+        with open(os.path.join(out, 'recipes/wl12xx-diag.grow'), 'w') as f:
+            f.write(wl12xx_diag.recipe(ops, stock, blob, result))
+        with open(os.path.join(out, 'recipes/wl12xx-diag.ours'), 'wb') as f:
+            f.write(blob)
+        with open(os.path.join(oracle, 'wl12xx-diag.ko'), 'wb') as f:
+            f.write(result)
+        res = os.path.join(oracle, 'wl12xx-diag.recipe-result')
+        r = subprocess.run(['sh', '-c', '. "$1" && grow_edit "$2" "$3" "$4" "$5" >&2', 'grow_edit', os.path.join(out, 'lib.sh'),
+                            os.path.join(out, 'recipes/wl12xx-diag.grow'), os.path.join(out, 'recipes/wl12xx-diag.ours'),
+                            mod, res], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        if r.returncode or md5(res) != hashlib.md5(result).hexdigest():
+            raise SystemExit(f'grow_edit does not reproduce the diagnostic module: {r.stderr.decode()[:300]}')
+        os.unlink(res)
+    else:
+        print('WARNING: no --arm-cc: package without the diagnostic Wi-Fi module recipe (not releasable)')
+
     # Meters: GUI files as they are, the daemon built for the CMU (glibc 2.11, ARMv7 softfp)
     shutil.copytree(os.path.join(REPO, 'meters/gui'), os.path.join(out, 'meters/gui'))
     if a.arm_cc:

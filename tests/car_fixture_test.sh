@@ -24,6 +24,8 @@ cp "$ROOTFS/jci/gui/framework/js/Websockets.js" "$F/jci/gui/framework/js/"
 cp "$ROOTFS/jci/gui/apps/system/js/systemApp.js" "$F/jci/gui/apps/system/js/"
 cp "$ROOTFS/jci/opera/opera_home/opera.ini" "$F/jci/opera/opera_home/"
 cp "$ROOTFS/jci/scripts/stage_1.sh" "$F/jci/scripts/"
+mkdir -p "$F/etc/syslog-ng/rules"   # the stock log pattern database (item logquiet adds rules)
+cp -p "$ROOTFS/etc/syslog-ng/rules/rules.xml" "$F/etc/syslog-ng/rules/"
 mkdir -p "$F/jci/carplay"   # the CarPlay service library (item cpidle edits two instructions)
 cp -p "$ROOTFS/jci/carplay/blmjcicarplay.so" "$F/jci/carplay/"
 mkdir -p "$F/jci/mmui/uia"   # the MMUI system library (item noradio edits one instruction)
@@ -38,7 +40,7 @@ head -8 /proc/meminfo > "$F/proc/meminfo"
 ORIG=$F.orig; mkdir -p "$ORIG"; trap 'rm -rf "$F" "$ORIG"' EXIT
 # private copy of the package: failure tests break recipes, never the shared out/cmutune
 mkdir -p "$F/usb"; cp -r "$PKG" "$F/usb/cmutune"; PKG=$F/usb/cmutune
-for p in jci/sm/sm.conf jci/sm/sm_WCP.conf jci/gui/framework/js/Websockets.js jci/scripts/stage_1.sh data/log/syslog-ng.conf jci/gui/apps/system/js/systemApp.js jci/opera/opera_home/opera.ini jci/mmui/uia/libjciuiasystem.so jci/carplay/blmjcicarplay.so; do
+for p in jci/sm/sm.conf jci/sm/sm_WCP.conf jci/gui/framework/js/Websockets.js jci/scripts/stage_1.sh data/log/syslog-ng.conf jci/gui/apps/system/js/systemApp.js jci/opera/opera_home/opera.ini jci/mmui/uia/libjciuiasystem.so jci/carplay/blmjcicarplay.so etc/syslog-ng/rules/rules.xml; do
     mkdir -p "$ORIG/$(dirname "$p")"; cp -p "$F/$p" "$ORIG/$p"
 done
 export CMUTUNE_ROOT=$F
@@ -82,6 +84,8 @@ NR=$F/jci/mmui/uia/libjciuiasystem.so
 check 'phase1 on: no-radio edit in the MMUI library (pinned result, one byte differs, mode kept, original kept)' '[ "$(m5 "$NR")" = "$(want /jci/mmui/uia/libjciuiasystem.so)" ] && [ "$(cmp -l "$ORIG/jci/mmui/uia/libjciuiasystem.so" "$NR" | wc -l)" = 1 ] && [ "$(stat -c %a "$NR")" = "$(stat -c %a "$ORIG/jci/mmui/uia/libjciuiasystem.so")" ] && cmp -s "$F/data_persist/cmu-tune/backup/jci__mmui__uia__libjciuiasystem.so.orig" "$ORIG/jci/mmui/uia/libjciuiasystem.so" && menu | grep -q "^noradio   : on"'
 CPL=$F/jci/carplay/blmjcicarplay.so
 check 'phase1 on: CarPlay idle-wait edit (pinned result, three bytes in two places differ, mode kept, original kept)' '[ "$(m5 "$CPL")" = "$(want /jci/carplay/blmjcicarplay.so)" ] && [ "$(cmp -l "$ORIG/jci/carplay/blmjcicarplay.so" "$CPL" | wc -l)" = 3 ] && [ "$(stat -c %a "$CPL")" = "$(stat -c %a "$ORIG/jci/carplay/blmjcicarplay.so")" ] && cmp -s "$F/data_persist/cmu-tune/backup/jci__carplay__blmjcicarplay.so.orig" "$ORIG/jci/carplay/blmjcicarplay.so" && menu | grep -q "^cpidle    : on"'
+RX=$F/etc/syslog-ng/rules/rules.xml
+check 'phase1 on: CMU TUNE rules in the log pattern database (pinned result, mode kept, original kept)' '[ "$(m5 "$RX")" = "$(want /etc/syslog-ng/rules/rules.xml)" ] && grep -q "cmutune-useless-hub2" "$RX" && [ "$(stat -c %a "$RX")" = "$(stat -c %a "$ORIG/etc/syslog-ng/rules/rules.xml")" ] && cmp -s "$F/data_persist/cmu-tune/backup/etc__syslog-ng__rules__rules.xml.orig" "$ORIG/etc/syslog-ng/rules/rules.xml" && menu | grep -q "^logquiet  : on"'
 check 'phase1 on: XM voice plugins renamed, same bytes, no ".so" name left for the loader' 'xm_hidden && ! ls "$XP" | grep -q "\.so" && menu | grep -q "^xmvoice   : on"'
 check 'phase1 on: meters daemon copied executable (when built)' '[ ! -f "$PKG/meters/cmumetersd" ] || [ -x "$F/data_persist/cmu-tune/meters/cmumetersd" ]'
 check 'phase1 on: only one syslog line differs' '[ "$(awk "NR==FNR {a[FNR]=\$0; next} a[FNR]!=\$0 {c++} END {print c+0}" "$ORIG/data/log/syslog-ng.conf" "$F/data/log/syslog-ng.conf")" = 1 ]'
@@ -93,7 +97,7 @@ o=$(menu 2)
 check 'profiler off refused while phase1 on' 'echo "$o" | grep -q "turn phase1 off first" && [ "$(m5 "$F/jci/scripts/stage_1.sh")" = "$(want /jci/scripts/stage_1.sh)" ]'
 
 o=$(menu 4)
-for p in jci/sm/sm.conf jci/sm/sm_WCP.conf jci/gui/framework/js/Websockets.js data/log/syslog-ng.conf jci/gui/apps/system/js/systemApp.js jci/opera/opera_home/opera.ini jci/mmui/uia/libjciuiasystem.so jci/carplay/blmjcicarplay.so; do
+for p in jci/sm/sm.conf jci/sm/sm_WCP.conf jci/gui/framework/js/Websockets.js data/log/syslog-ng.conf jci/gui/apps/system/js/systemApp.js jci/opera/opera_home/opera.ini jci/mmui/uia/libjciuiasystem.so jci/carplay/blmjcicarplay.so etc/syslog-ng/rules/rules.xml; do
     check "phase1 off: $p byte-identical" "same $p"
 done
 check 'phase1 off: XM voice plugins back under their names' 'xm_stock && menu | grep -q "^xmvoice   : off"'
@@ -766,7 +770,7 @@ else
     check 'unreadable inputs: kernel log and GStreamer sources not found' 'grep -qx "kernel_log=not_found" "$log" && ! grep -q "^usb_" "$log" && grep -qx "root_home=not_found" "$log" && grep -qx "gst_registry=not_found" "$log" && grep -qx "gst_child_cpu carplayd not_found" "$log" && grep -qx "gst_child_cpu aap_service not_found" "$log"'
 fi
 chmod 644 "$F/proc/stat" "$RL"/log_000[01].tar.gz "$RL/log" "$F/etc/passwd"
-rm -rf "$F/var" "$F/proc/stat" "$F/etc" "$F/home" "$F/proc/600" "$F/proc/601" "$STUB/dmesg" "$STUB/dmesg.txt"
+rm -rf "$F/var" "$F/proc/stat" "$F/etc/passwd" "$F/home" "$F/proc/600" "$F/proc/601" "$STUB/dmesg" "$STUB/dmesg.txt"
 
 o=$(menu 4 2)
 for p in jci/sm/sm.conf jci/sm/sm_WCP.conf jci/gui/framework/js/Websockets.js data/log/syslog-ng.conf jci/scripts/stage_1.sh jci/mmui/uia/libjciuiasystem.so jci/carplay/blmjcicarplay.so; do

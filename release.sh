@@ -568,6 +568,8 @@ cmd_unified() {
     fi
     retry_next=0
     t recipe env "AWKS=awk|busybox awk|$QEMU_ARM -L $RF $RF/bin/busybox awk" sh tests/recipe_test.sh "$SM" "$RF"
+    # the log pattern database with CMU TUNE's rules through the car's own syslog-ng (qemu-arm)
+    t syslog_rules python3 -I tests/syslog_rules_test.py "$RF" "$QEMU_ARM" "$OUT/cmutune-oracle/rules.xml"
     for f in car_fixture touch_fixture; do
         t "$f-sh" sh "tests/${f}_test.sh" "$SM" "$RF"
         t "$f-bb" env "TEST_SHELL=$L/bin/bbsh" sh "tests/${f}_test.sh" "$SM" "$RF"

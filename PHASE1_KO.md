@@ -42,6 +42,7 @@
 | G1-1b | 꺼진 서비스의 메뉴 숨기기, 시동 경고 창 대기 없애기 | **구현**(v0.3.0, 선택 항목): `systemApp.js` `_buildEntertainmentDataList` 필터. 경고 창 타이머 3500→0 ms(재시도 3500→1000 ms, 0이면 재전송 루프). 1.2.4부터 경고 창 자리에 로고 화면을 띄움(아래 "시동 경고 화면"). 실차 미검증 | `patches/systemapp_hide_sources.py`, `tests/systemapp_hide_sources_test.js` |
 | G1-1d | 폰을 기다리는 동안 라디오 자동 재생 끄기 | **구현**(1.2.4, 선택 항목 `noradio`): `libjciuiasystem.so`의 명령어 하나(1바이트)로 Android Auto를 60초 재연결 타이머 대상에서 뺌. 실차 미검증 | §4 "라디오 자동 재생", `patches/uiasystem_no_radio.py`, `car/lib.sh` `bin_edit` |
 | G1-9b | CarPlay 서비스의 빈 대기 줄이기 | **구현**(1.2.4, 선택 항목 `cpidle`): `blmjcicarplay.so`의 명령어 두 개(3바이트)로 1 ms마다 깨어나던 것을 약 10 ms마다로. CarPlay는 끄지 않음. 실차 미검증 | §4 "CarPlay 서비스의 빈 대기", `patches/carplay_idle_wait.py` |
+| G1-12 | 쓸모없는 오류 두 줄을 플래시 오류 기록에서 빼기 | **구현**(1.2.10, 선택 항목 `logquiet`): 순정 패턴 DB(`/etc/syslog-ng/rules/rules.xml`) 끝에 규칙 둘(`hub 2-0:1.0: hub_events state 7 …`, CarPlay `Invalid UTCtime`)을 더해 순정 `useless_errors` 태그로 플래시 오류 기록에서 뺌(2026-11-24 주행의 남은 오류 기록 1189줄 중 791줄, 73 %). RAM 기록에는 남음. 차의 syslog-ng 3.3.5를 qemu로 돌려 확인 | `patches/syslog_rules.py`, `tests/syslog_rules_test.py` |
 | G1-6 | 메시지 순서 버그 | **오프라인 구현과 테스트 통과**, 실차 미검증 | `patches/websockets_isstack.py`, `tests/websockets_isstack_test.js` |
 | G1-1c | SiriusXM을 끈 상태에서 음성 서비스 시작 지연 없애기 | **구현**(1.2.4, 선택 항목 `xmvoice`): 위성 라디오 음성 플러그인 두 개의 이름을 바꿔 로더가 읽지 않게 함. 실차 미검증 | §4 "음성 서비스 시작 지연", `car/lib.sh` `hide_state` |
 | G1-7 | 부팅 단축 | 측정 도구 미구현 | §7 |

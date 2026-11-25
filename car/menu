@@ -24,6 +24,7 @@ status() {
     echo "xmvoice   : $(item_state xmvoice)"
     echo "noradio   : $(item_state noradio)"
     echo "cpidle    : $(item_state cpidle)"
+    echo "logquiet  : $(item_state logquiet)"
     p=confirmed; [ -f "$BASE/probation" ] && p="pending ($(cat "$BASE/probation") boots)"
     [ "$st_p1" = on ] || p=-
     echo "label     : $(cat "$BASE/state" 2>/dev/null || echo none)  ui: $p"
@@ -94,10 +95,12 @@ profiler_off() {
 # each polls for them 20 times, 1 s apart, inside the voice service's 45 s start limit) and
 # noradio (one instruction of libjciuiasystem.so: no 60 s timer and no fall-back to the radio
 # while the unit waits for wired Android Auto) and cpidle (two instructions of blmjcicarplay.so:
-# the CarPlay service, kept running but unused on this car, wakes every 10 ms instead of every 1 ms).
+# the CarPlay service, kept running but unused on this car, wakes every 10 ms instead of every 1 ms)
+# and logquiet (rules at the end of the stock log pattern database: two repeated error lines no longer
+# reach the flash error log; they stay in the RAM log).
 # A file another tool changed is left alone and never blocks
 # phase 1; a failed change is put back. Only a warning either way.
-OPTIONAL='menus cache meters xmvoice noradio cpidle'
+OPTIONAL='menus cache meters xmvoice noradio cpidle logquiet'
 optional_on() {
     for it in $OPTIONAL; do
         ms=$(item_state "$it")

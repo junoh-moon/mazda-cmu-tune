@@ -481,6 +481,7 @@ static struct {
     int ps_last, minute_due;              /* the previous sample's bit (-1 none); the 10 s figures are due */
     long long irq_last;                   /* wl12xx's interrupt count at the previous sample (-1 none) */
     unsigned p2_n, p2_one, p2_edge, p2_fresh, p2_host;
+    int assoc_due;                        /* a new station: the next probe asks hostapd for its STA facts */
 } wl;
 /* The chip's and the driver's statistics (wl12xx debugfs; README "Reading a parked trial"): fw-statistics/
    isr_pci_pm (in this firmware the aggregate count of transmit exchanges that EXPIRED, beacons that missed their
@@ -603,7 +604,7 @@ static void station_rows(int recheck)
         wl.assoc[0] = 0;
     strcpy(wl.sta, name);
     if (fresh)
-        station_counters(wl.stac); /* a new station: its counters' baseline */
+        station_counters(wl.stac), wl.assoc_due = 1; /* a new station: its counters' baseline, its STA facts */
     if (read_small(dir, "flags", text, sizeof text) > 0)
         for (char *save, *f = strtok_r(text, "\n", &save); f; f = strtok_r(NULL, "\n", &save))
             if (strspn(f, "ABCDEFGHIJKLMNOPQRSTUVWXYZ_0123456789") == strlen(f) &&
@@ -1671,7 +1672,7 @@ static void probe_rows(void)
 
 /* Kept with the daemon's source: BusyBox 1.19.2 ash on the car, any POSIX sh
    in the tests. $1 probes to skip, $2 the phone's IPv4 or -, $3 1 once per
-   AP start, $4 hostapd's control directory, $5 wlan0's sysfs directory. Each
+   AP start, $4 hostapd's control directory, $5 wlan0's sysfs directory, $6 1 once per association. Each
    command is bounded by the car's timeout applet (about 60 ms a spawn). Three
    pings, about 2 s (ten kept a dozing phone awake for ten seconds at each
    minute boundary and took air from its video: fps-20261123); -w 4 ends the
@@ -1702,6 +1703,14 @@ static const char probe_script[] =
     "    END {if (!ok) printf \"rtt=n/a\"; else printf \"rtt=%s rx=%s/%s\", r == \"\" ? \"-\" : r, got, sent}')\"\n"
     "fi;; esac\n"
     "echo \"$row\"\n"
+    /* once per association ($6 = 1): hostapd 2.6's STA answer of the first station, numbers and flag names only
+       (the address line, the rates and the counters never pass) */
+    "if [ \"$6\" = 1 ]; then if out=$(b 2 hostapd_cli -p \"$4\" -i wlan0 all_sta); then printf '%s\\n' \"$out\" | awk -F= '\n"
+    "  $1 == \"flags\" && fl == \"\" {fl=$2; gsub(/\\]\\[/, \",\", fl); gsub(/[][]/, \"\", fl)}\n"
+    "  $1 == \"aid\" && aid == \"\" {aid=$2} $1 == \"capability\" && cap == \"\" {cap=$2}\n"
+    "  $1 == \"listen_interval\" && li == \"\" {li=$2}\n"
+    "  END {if (li == \"\") print \"radio_sta n/a\"; else printf \"radio_sta li=%s cap=%s aid=%s flags=%s\\n\", li, cap, aid, fl == \"\" ? \"-\" : fl}'\n"
+    "else echo 'radio_sta n/a'; fi; fi\n"
     "[ \"$3\" = 1 ] || exit 0\n"
     "if out=$(b 2 hostapd_cli -p \"$4\" -i wlan0 status); then printf '%s\\n' \"$out\" | awk -F= '\n"
     "  BEGIN {row=\"radio_ap\"} $1 ~ /^(state|olbc|num_sta_ht_no_gf|num_sta_no_ht|num_sta_ht_20_mhz|olbc_ht|"
@@ -1742,6 +1751,8 @@ void radio_probe_start(void)
     int f[2];
     if (pipe2(f, O_CLOEXEC | O_NONBLOCK))
         return;
+    int assoc = wl.assoc_due;
+    wl.assoc_due = 0;
     pid_t parent = getpid();
     pid_t p = fork();
     if (!p) {
@@ -1756,7 +1767,7 @@ void radio_probe_start(void)
         if (nice(19) < 0) {}
         alarm(PROBE_LIMIT_S);
         execl("/bin/sh", "sh", "-c", probe_script, "radio", skip, phone, once ? "1" : "0", ctrl,
-              setting("WAA_WLAN_SYS", "/sys/class/net/wlan0"), (char *)NULL);
+              setting("WAA_WLAN_SYS", "/sys/class/net/wlan0"), assoc ? "1" : "0", (char *)NULL);
         _exit(127);
     }
     close(f[1]);

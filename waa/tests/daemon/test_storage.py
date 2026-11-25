@@ -610,7 +610,7 @@ class Storage(unittest.TestCase):
     RECEIPT = {"oem_keep", "oem_keep_dir", "oem_keep_floor", "oem_keep_pruned", "oem_keep_stopped"}
     # note("%s", row) sites: the kinds their rows start with (checked against the sources' literals below)
     DYNAMIC = {("resources.c", ""): (4, ["radio_assoc", "link", "radio", "radio_ap", "radio_phy", "radio_coex",
-                                        "clock"]),
+                                        "radio_sta", "clock"]),
                ("resources.c", "_detail"): (4, ["irq", "memory", "cpu", "task"]),
                ("video.c", ""): (1, ["video"]),
                ("stream.c", ""): (1, ["stream-aac", "stream-aac2"])}  # their minute forms (changed fields only)

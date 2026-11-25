@@ -267,7 +267,7 @@ static void reap(void)
     if (unreaped > 0 && waitpid(unreaped, NULL, WNOHANG) != 0)
         unreaped = 0;
 }
-static char pick_driver[16];
+static unsigned pick_witness;
 
 static long long mono_us(void)
 {
@@ -728,7 +728,19 @@ void fwr_pick_row(void)
     line[strcspn(line, "\n")] = 0;
     if (strncmp(line, "radio_pick driver=", 18) || strspn(line, "abcdefghijklmnopqrstuvwxyz0123456789_=- ") != strlen(line))
         return;
-    sscanf(line + 18, "%15[a-z]", pick_driver);
+    if (!strncmp(line + 18, "diag ", 5)) {
+        const char *fw = strstr(line, " fw=");
+        if (!fw) {
+            pick_witness = 0x100; /* a selector from before the per-boot image field */
+        } else {
+            fw += 4;
+            size_t n = strcspn(fw, " ");
+            if (n == 3 && !strncmp(fw, "tim", n))
+                pick_witness = 0x200;
+            else if ((n == 5 && !strncmp(fw, "stock", n)) || (n == 3 && !strncmp(fw, "psi", n)))
+                pick_witness = 0x100; /* the diagnostic module cannot distinguish stock from psi */
+        }
+    }
     snprintf(path, sizeof path, "%s/state", setting("WAA_RADIO_DIR", "/data_persist/cmu-tune/radio"));
     const char *retired = "-";
     if (read_text(path, state, sizeof state) > 0) {
@@ -741,21 +753,21 @@ void fwr_pick_row(void)
 
 int fwr_confirm_due(void)
 {
-    return !confirmed && fr.on && !strcmp(pick_driver, "diag");
+    return !confirmed && fr.on && pick_witness;
 }
 
 void fwr_confirm(const char *station, const long long rxtx[2])
 {
     static char sta[64];
     static long long prev[2] = {-1, -1};
-    if (confirmed || !fr.on || strcmp(pick_driver, "diag") || !station || !*station)
+    if (!fwr_confirm_due() || !station || !*station)
         return;
     int same = !strcmp(sta, station);
     long long was[2] = {prev[0], prev[1]};
     snprintf(sta, sizeof sta, "%s", station);
     prev[0] = rxtx[0], prev[1] = rxtx[1];
-    if (!same || was[0] < 0 || was[1] < 0 || rxtx[0] <= was[0] || rxtx[1] <= was[1] || !fr.have_last ||
-        ((fr.last.feat & 0x300) != 0x100 && (fr.last.feat & 0x300) != 0x200))
+    if (!same || was[0] < 0 || was[1] < 0 || rxtx[0] <= was[0] || rxtx[1] <= was[1] || !fr.ready ||
+        (fr.last.feat & 0x300) != pick_witness)
         return;
     char boot[64], text[80], dir[PATH_MAX - 16], tmp[PATH_MAX], dst[PATH_MAX];
     if (read_text(setting("WAA_BOOT_ID", "/proc/sys/kernel/random/boot_id"), boot, sizeof boot) <= 0)

@@ -420,14 +420,15 @@ int main(int argc, char **argv)
     snprintf(bootf, sizeof bootf, "%s/boot_id", root);
     setenv("WAA_RADIO_PICK", pickf, 1);
     setenv("WAA_BOOT_ID", bootf, 1);
-    put_file("cmutune-radio", "radio_pick driver=diag reason=armed out=1\n", 41);
+    const char *pick_line = "radio_pick driver=diag reason=armed out=1 fw=tim\n";
+    put_file("cmutune-radio", pick_line, strlen(pick_line));
     put_file("boot_id", "0123abcd-0000-4000-8000-000000000001\n", 37);
     const char *st = "cmutune-radio 1\nboot=0123abcd-0000-4000-8000-000000000001\nout=1\nretired=-\n";
     put_file("radio/state", st, strlen(st));
     now_ms = 100000;
     session("ok");
     CHECK("radio_pick: the selector's line and the record's retirement, once", count_rows("radio_pick ") == 1 &&
-          !strcmp(row_with("radio_pick "), "radio_pick driver=diag reason=armed out=1 retired=-"));
+          !strcmp(row_with("radio_pick "), "radio_pick driver=diag reason=armed out=1 fw=tim retired=-"));
     CHECK("stock driver (no node): no rows", !count_rows("fwgate") && (fwr_minute_rows(), !count_rows("fwgate")));
     {   /* the driver's own files (driver_state, fw-statistics) are read by the worker with any driver */
         char text[64];
@@ -463,10 +464,22 @@ int main(int argc, char **argv)
         fwr_confirm("sta2", b2);
         CHECK("confirm: not on a new station, not without traffic both ways", access(confirm, F_OK) && !count_rows("radio_confirm"));
         fwr_confirm("sta2", c2);
-        CHECK("confirm: rx and tx risen on the same station with the witness 0x103: boot= written, one row",
-              read_text(confirm, text, sizeof text) > 0 && !strcmp(text, "boot=0123abcd-0000-4000-8000-000000000001\n") &&
-              count_rows("radio_confirm witness=100") == 1 && !fwr_confirm_due());
+        CHECK("confirm: a stock witness cannot confirm the selector's TIM image",
+              access(confirm, F_OK) && !count_rows("radio_confirm"));
+        node(0x203, 5, 0);
+        fwr_diag_sample(now_ms);
+        put_file("debug/ieee80211/phy0/wl12xx/txdiag_v2", "short", 5);
+        fwr_diag_sample(now_ms);
         fwr_confirm("sta2", (long long[2]){400, 300});
+        CHECK("confirm: an unreadable node cannot reuse an earlier witness",
+              access(confirm, F_OK) && !count_rows("radio_confirm"));
+        node(0x203, 5, 0);
+        fwr_diag_sample(now_ms);
+        fwr_confirm("sta2", (long long[2]){500, 400});
+        CHECK("confirm: rx and tx risen with the selector's TIM witness: boot= written, one row",
+              read_text(confirm, text, sizeof text) > 0 && !strcmp(text, "boot=0123abcd-0000-4000-8000-000000000001\n") &&
+              count_rows("radio_confirm witness=200") == 1 && !fwr_confirm_due());
+        fwr_confirm("sta2", (long long[2]){600, 500});
         CHECK("confirm: once a boot", count_rows("radio_confirm") == 1);
     }
     char gate[64];

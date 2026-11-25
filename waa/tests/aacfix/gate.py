@@ -1678,10 +1678,16 @@ def cushion_cases(args, work, report, need, lib, direct, only=None, rep=None, tr
             back = frame_time(dev, q1) / 1000                # ... and the first after it
             reserve = ran_out - t[139] / 1000                # what was queued when the phone went quiet
             silence = z / 48
-            ok = (p0 + n0) // U >= 139 and reserve >= (CU_TIGHT + CU_D0 - 2) * 21.33 \
-                and -64 <= silence - (gap - reserve) <= CU_RESUME_MS + 64 and num(st, "cu_wide") == 1 \
+            # TIGHT's reserve: at least the 12 units a Start keeps (host_cush W38's stream: 269 ms when the stock sink
+            # starts at once, 334..352 when it starts 75..400 ms later; cush4, 24 MacBook runs: 309..511). The
+            # silence is device time: a pause of the qemu process (the device's clock stopped, the driver moved with
+            # it) lies inside the wall-clock gap without being silence, so the reported pauses may shorten it
+            # (cush4: one run 121 ms short with 685 ms of pauses; the others 32..44 ms over gap - reserve)
+            paused = sum(int(x) // 1000 for x in re.findall(r"^TEST device pause us=(\d+)", text, re.M))
+            ok = (p0 + n0) // U >= 139 and reserve >= CU_TIGHT * 21.33 \
+                and -64 - paused <= silence - (gap - reserve) <= CU_RESUME_MS + 64 and num(st, "cu_wide") == 1 \
                 and abs(num(st, "cu_sil_ms") - silence) <= 32 and num(st, "cu_sil") == 1 and num(st, "cu_fb") == 0 \
-                and abs(back - ran_out - silence) <= 60
+                and -60 <= back - ran_out - silence <= 60 + paused
             view = (f"gap {gap:.0f} ms, reserve {reserve:.0f} ms, silence {silence:.1f} ms (gap - reserve "
                     f"{gap - reserve:.0f}); " + view)
         need(ok, f"W38 a 1.2 s gap in TIGHT: one silence of the gap minus the reserve (at most the resume "
@@ -1701,9 +1707,12 @@ def cushion_cases(args, work, report, need, lib, direct, only=None, rep=None, tr
                 late.append(frame_time(dev, q1 + u * U - p1) / 1000 - t[u] / 1000)
         # units of the burst beyond the decoder's 141-unit upstream bound never reach it (own_drop): they are missing too
         missing = sum(k - o for _, o, k in hs)
+        # a pause of the qemu process stops the device's clock with the units in the FIFO: they play that much later
+        # (cush4: one of 24 runs 1390 ms late with 698 ms of pauses)
+        paused = sum(int(x) // 1000 for x in re.findall(r"^TEST device pause us=(\d+)", text, re.M))
         ok = i >= 0 and num(st, "cu_drop") > 100 and all(k - o >= 0 and (k - o) % U == 0 for _, o, k in hs) \
             and num(st, "cu_drop") * U <= missing <= (num(st, "cu_drop") + num(st, "own_drop")) * U and len(late) >= 40 \
-            and max(late) <= (CU_CAP + CU_D0) * 21.34 + 100 and num(st, "cu_sil") == 1 and num(st, "cu_fb") == 0 \
+            and max(late) <= (CU_CAP + CU_D0) * 21.34 + 100 + paused and num(st, "cu_sil") == 1 and num(st, "cu_fb") == 0 \
             and num(st, "own_skip") >= num(st, "cu_drop") and num(st, "zr2000") == 1
         need(ok, f"W39 a 4 s gap, then 188 units at once: one silence (a zero run of 2 s or more), then the newest: the "
                  f"oldest units dropped whole and counted (cu_drop x 1024 frames missing from the device's stream, and "

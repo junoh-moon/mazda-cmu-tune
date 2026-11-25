@@ -1002,18 +1002,41 @@ def fuel_test(exe, tmp):
         check(m is not None and int(m.group(4)) >= 1500, f'the CUT episode is logged with its ends ({m and m.group(0)})')
         f2 = fuel_msg(ws)
         check(f2 is not None and f2['cutpct'] is not None and 1.0 < f2['cutpct'] < 20.0, f'CUT %: distance in the cut / all distance ({f2 and f2["cutpct"]})')
-        # a stall that does not qualify (1100 rpm): logged as a stall, no CUT
+        # the cut needs more than 900 rpm (1,200 until v1.6.4: on the 2026-11-24 drive the counter stayed silent in gear
+        # down to 750-794 rpm, and stalls starting at 1,160-1,198 rpm were left out of CUT)
+        def silent(raw, n):
+            seen = False
+            for _ in range(n):
+                step(0, 8, rpm=raw)
+                j = ws.latest()
+                seen = seen or bool(j and j.get('cut') == 1)
+            return seen
         for _ in range(5):
-            step(1, 8, rpm=550)
-        got_cut = False
-        for _ in range(22):
-            step(0, 8, rpm=550)
-            j = ws.latest()
-            got_cut = got_cut or (j and j.get('cut') == 1)
-        step(1, 8, rpm=550); step(1, 8, rpm=550)
+            step(1, 8, rpm=585)
+        got_cut = silent(585, 22)
+        step(1, 8, rpm=585); step(1, 8, rpm=585)
         lg = open(log).read()
-        check(not got_cut and re.search(r'fuel stall t=\d+-\d+ dur=\d+ nofuel=\d+ rpm=1100->1100 v=60\.0->60\.0 .* end=fuel', lg) is not None,
-              'no CUT at 1100 rpm; the stall is logged (the resume rpm for later)')
+        check(got_cut and re.search(r'fuel cut t=\d+-\d+ dur=\d+ nofuel=\d+ rpm=1170->1170 v=60\.0->60\.0 .* end=fuel', lg) is not None,
+              'a CUT at 1170 rpm (a stall before v1.6.5)')
+        # below 900 rpm: a stall, logged, no CUT
+        for _ in range(5):
+            step(1, 8, rpm=430)
+        got_cut = silent(430, 22)
+        step(1, 8, rpm=430); step(1, 8, rpm=430)
+        lg = open(log).read()
+        check(not got_cut and re.search(r'fuel stall t=\d+-\d+ dur=\d+ nofuel=\d+ rpm=860->860 v=60\.0->60\.0 .* end=fuel', lg) is not None,
+              'no CUT at 860 rpm; the stall is logged')
+        # a cut that our rpm limit ends while the counter stays silent: the tail is logged when the fuel comes back,
+        # with the rpm it came back at (the car's own resume rpm)
+        for _ in range(5):
+            step(1, 8, rpm=1000)
+        got_cut = silent(1000, 20)
+        silent(440, 5); silent(400, 5)
+        step(1, 8, rpm=395); step(1, 8, rpm=395)
+        lg = open(log).read()
+        m = re.search(r'fuel cut t=\d+-\d+ dur=\d+ nofuel=\d+ rpm=2000->880 .* end=rpm\n\d+ fuel cut_tail ms=(\d+) rpm=790 end=fuel\n', lg)
+        check(got_cut and m is not None and 800 <= int(m.group(1)) <= 1400,
+              f'a cut ended at the rpm limit, counter still silent: its tail logged with the resume rpm ({m and m.group(0)})')
         # a jump the counters cannot make in one read: a new start, not counted
         before = fuel_msg(ws)['used']
         step(100, 8)

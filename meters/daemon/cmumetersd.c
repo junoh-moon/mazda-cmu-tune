@@ -1945,7 +1945,9 @@ static void slip_report(int end)
  * chart = per-minute buckets (minutes of uptime), each bar the distance over the fuel of its period.
  * Fuel cut (simple rule, logged for a better one): moving faster than CUT_MIN_KMH above CUT_MIN_RPM,
  * the Odocount still advancing, and no FuelPulse change for CUT_STALL_MS; it ends at the next fuel
- * count or when rpm or speed drop to the limits. */
+ * count or when rpm or speed drop to the limits. A cut ended by the rpm limit while the counter stays silent
+ * logs that tail when the counter resumes (or the car stops): "fuel cut_tail ms= rpm= end=", the rpm the fuel
+ * came back at, so a drive gives the car's own resume rpm. */
 #define FUEL_COUNTS_PER_L 5000.0     /* the stock trip average's ratio (see above) */
 #define ODO_M_PER_COUNT 0.2
 #define CTR_MOD 255                 /* the counters run 0..254 */
@@ -1953,7 +1955,8 @@ static void slip_report(int end)
 #define ODO_STEP_MAX 160            /* per read; 250 km/h is about 35 counts per 100 ms */
 #define CTR_GAP_MS 1000
 #define CUT_MIN_KMH 15.0
-#define CUT_MIN_RPM 1200.0
+#define CUT_MIN_RPM 900.0           /* 1,200 until v1.6.4: 34 of 123 cuts of the 2026-11-24 drive ended at it with the
+                                     * counter still silent, which ran on to 750-794 rpm in gear (4 of 4 seen) */
 #define CUT_STALL_MS 1500
 #define ODO_ADVANCE_MS 600          /* "advancing": the Odocount changed this recently */
 #define INST_MIN_S 3
@@ -1994,6 +1997,8 @@ static int g_cut;                   /* in a fuel cut now */
 static uint64_t g_cut_odo;          /* odo counts driven in a cut */
 typedef struct { int on; uint64_t t0, since; double rpm, v, thr; int has_rpm, has_v, has_thr, gear; uint64_t cut_ms; } fev_t;
 static fev_t g_fc, g_fs;            /* the cut and the stall (no fuel count while moving) being watched */
+static int g_tail_on;               /* a cut ended at CUT_MIN_RPM and the counter is still silent */
+static uint64_t g_tail_t0;
 static int g_total_raw = -1, g_total_logged = -1, g_total_lines;   /* -1: no value */
 static int32_t g_trip_fuel = -1;    /* the car's per-drive fuel total last read (PID_Drv1AmntFuel_curr) */
 static uint64_t g_drive_t0;         /* when this drive began: the daemon's start, or the car's new drive */
@@ -2147,7 +2152,7 @@ static void fuel_tick(uint64_t t, int have_kmh, double kmh, int have_rpm, double
     }
     if (!counting) {   /* no cut without both counters */
         if (g_fc.on) { g_r_cut++; fev_end(&g_fc, "cut", t, have_rpm, rpm, have_kmh, kmh, have_thr, thr, "gap"); }
-        g_fs.on = 0;
+        g_fs.on = 0; g_tail_on = 0;
         g_cut = 0;
         return;
     }
@@ -2160,6 +2165,14 @@ static void fuel_tick(uint64_t t, int have_kmh, double kmh, int have_rpm, double
         if (g_fs.on) g_fs.cut_ms += t - g_fc.t0;
         g_r_cut++;
         fev_end(&g_fc, "cut", t, have_rpm, rpm, have_kmh, kmh, have_thr, thr, why);
+        if (!strcmp(why, "rpm") && g_fs.on) { g_tail_on = 1; g_tail_t0 = t; }
+    }
+    if ((g_tail_on && (!g_fs.on || !(stalled && moving))) || (g_tail_on && cutc)) {   /* the tail ends: fuel, a stop or a new cut */
+        char r1[16];
+        g_tail_on = 0;
+        snprintf(r1, sizeof r1, have_rpm ? "%.0f" : "-", rpm);
+        if (g_r_lines >= FUEL_EV_LINES) g_r_dropped++;
+        else { g_r_lines++; logf_("fuel cut_tail ms=%llu rpm=%s end=%s", (unsigned long long)(t - g_tail_t0), r1, cutc ? "cut" : why); }
     }
     if (g_fs.on && !(stalled && moving)) {
         if (g_fs.cut_ms == 0) { g_r_stall++; fev_end(&g_fs, "stall", t, have_rpm, rpm, have_kmh, kmh, have_thr, thr, why); }

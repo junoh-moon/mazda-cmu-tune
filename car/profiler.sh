@@ -60,6 +60,16 @@ cpu_stat() {
         echo "cpu_stat $1 $(up) unavailable"
     fi
 }
+# At the middle read also every process's CPU so far (utime stime, USER_HZ ticks): who used core 0 in the
+# boot (the snapshot's ticks at 180 s are cumulative). One pass over /proc/*/stat, on core 1 (car/boot.sh).
+# Rows "ticks_mid <pid> <comm> <utime> <stime>" (spaces in comm as "_").
+proc_ticks_mid() {
+    for d in "$ROOT"/proc/[0-9]*; do
+        awk '{n = $0; sub(/^[0-9]+ \(/, "", n); sub(/\) [^)]*$/, "", n); gsub(/ /, "_", n)
+              r = $0; sub(/.*\) /, "", r); split(r, f, " "); print "ticks_mid", $1, n, f[12], f[13]}' "$d/stat" 2>/dev/null
+    done
+}
+cpu_mid() { cpu_stat mid; echo "ticks_mid_at=$(up)"; proc_ticks_mid; }
 cpu_mid=0
 cpu_stat start >> "$tmp"
 # The profiler's own CPU (its process is always in the real /proc): utime stime of the shell, and
@@ -178,6 +188,12 @@ snapshot() {
         for d in "$ROOT"/proc/[0-9]*; do
             awk '{print $1, $2, $14, $15}' "$d/stat" 2>/dev/null
         done
+        # interrupts per CPU (which core serves which device) and each IRQ's allowed cores
+        echo "--- interrupts"; head -c 16384 "$ROOT/proc/interrupts" 2>/dev/null
+        echo "--- smp_affinity irq mask"
+        for f in "$ROOT"/proc/irq/[0-9]*/smp_affinity; do
+            [ -r "$f" ] || continue; i=${f%/smp_affinity}; echo "${i##*/} $(cat "$f" 2>/dev/null)"
+        done
         echo "--- ps"; ps 2>/dev/null
         echo "--- top"; top -b -n 1 2>/dev/null | head -40
         echo "--- smctl"; timeout -t 10 /jci/sm/smctl -g 2>&1 | head -200
@@ -210,7 +226,7 @@ while armed_booted && [ "$polls" -le "$CONFIRM_END" ]; do   # count bounds it if
     u=$(upi)
     [ "$u" -lt "$CONFIRM_END" ] || break
     listing=$(ps 2>/dev/null)
-    [ "$cpu_mid" = 1 ] || [ "$u" -lt "$CPU_AT" ] || { cpu_stat mid >> "$tmp"; cpu_mid=1; }
+    [ "$cpu_mid" = 1 ] || [ "$u" -lt "$CPU_AT" ] || { cpu_mid >> "$tmp"; cpu_mid=1; }
     [ "$snapped" = 1 ] || { [ "$u" -lt "$SNAP_AT" ] && [ ! -e "$REQ" ]; } || snapshot
     if armed_booted; then
         pm=$(pid_of L_jciMMUI); po=$(pid_of /jci/opera/opera)
@@ -232,7 +248,7 @@ done
 # sleeps in 5 s steps (one sleep process each, no polling of anything else) until uptime $1 or a
 # SAVE LOGS request
 wait_until() { upi_r; while [ "${u_r:-0}" -lt "$1" ] && [ ! -e "$REQ" ]; do sleep 5; upi_r; done; }
-[ "$cpu_mid" = 1 ] || [ "$snapped" = 1 ] || { wait_until "$CPU_AT"; cpu_stat mid >> "$tmp"; cpu_mid=1; }
+[ "$cpu_mid" = 1 ] || [ "$snapped" = 1 ] || { wait_until "$CPU_AT"; cpu_mid >> "$tmp"; cpu_mid=1; }
 [ "$snapped" = 1 ] || { wait_until "$SNAP_AT"; snapshot; }
 # Earlier boot files are gzipped (this boot's stays plain: lines may still be added) with the
 # meters daemon's steps: a temp file, tested, read back and compared, synced, renamed, synced;

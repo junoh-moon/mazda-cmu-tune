@@ -1390,6 +1390,47 @@ def slip_turn_test(exe, tmp):
     check(re.search(r'ev 1 start why=spin ', sl) is not None and len(sp) == 3 and all(15.0 < x < 17.0 for x in sp),
           f'a real rear spin in the same corner (rears 26 km/h): a spin event at about +16 % ({sp})')
 
+def candidates_test(exe, tmp):
+    """Signals no stock log of this car has shown (DR_ClutchSW, DR_NeutralSW, SteeringWheel, DR_Slope, EngineLoad,
+    FuelGaugePosition, TransmissionGearPosition): read like the other fields, min / max / changes in each report;
+    a name the database does not have reads "-" and changes nothing else."""
+    shm = os.path.join(tmp, 'smdb_cand'); log = os.path.join(tmp, 'log_cand')
+    db = Smdb(shm, FIELDS + ['DR_ClutchSW', 'SteeringWheel'])
+    db.vals.update({'VehicleSpeed': 3000, 'EngineSpeed': 1000, 'YawRate': 2047, 'DR_ClutchSW': 0, 'SteeringWheel': -30})
+    db.write()
+    s = socket.socket(); s.bind(('127.0.0.1', 0)); port = s.getsockname()[1]; s.close()
+    d = subprocess.Popen([exe, '--shm', shm, '--port', str(port), '--log', log, '--state', os.path.join(tmp, 'st_cand'),
+                          '--pid', os.path.join(tmp, 'pid_cand'), '--dbus', os.path.join(tmp, 'nobus'),
+                          '--idle-after-ms', '0', '--report-ms', '1500'])
+    try:
+        end = time.time() + 6
+        while time.time() < end and 'smdb ready' not in (open(log).read() if os.path.exists(log) else ''):
+            poke(shm, 'EngineSpeed', 1000 + int(time.time() * 10) % 2); time.sleep(0.1)
+        for k in range(30):   # 3 s: the clutch switch toggles twice, the wheel turns from -30 to 40 and back to 10
+            poke(shm, 'EngineSpeed', 1000 + k % 2)
+            poke(shm, 'DR_ClutchSW', 1 if 10 <= k < 20 else 0)
+            poke(shm, 'SteeringWheel', -30 if k < 10 else 40 if k < 20 else 10)
+            time.sleep(0.1)
+        time.sleep(1.8)
+    finally:
+        d.terminate()
+        try:
+            d.wait(3)
+        except subprocess.TimeoutExpired:
+            d.kill()
+    text = open(log).read()
+    rows = re.findall(r'^\d+ candidates .*$', text, re.M)
+    form = re.compile(r'candidates DR_ClutchSW=(-?\d+)/(-?\d+)/(\d+) DR_NeutralSW=- SteeringWheel=(-?\d+)/(-?\d+)/(\d+) DR_Slope=- '
+                      r'EngineLoad=- FuelGaugePosition=- TransmissionGearPosition=-$')
+    ms = [form.search(r) for r in rows]
+    ok = rows and all(ms) and sum(int(m.group(3)) for m in ms) == 2 and sum(int(m.group(6)) for m in ms) == 2 and \
+        min(int(m.group(1)) for m in ms) == 0 and max(int(m.group(2)) for m in ms) == 1 and \
+        min(int(m.group(4)) for m in ms) == -30 and max(int(m.group(5)) for m in ms) == 40
+    check(ok, f'candidate signals: min/max/changes per report (clutch 0..1 twice, wheel -30..40 twice), absent names "-" ({rows})')
+    check(re.search(r'smdb mapped size=\d+ entries=\d+ speed@\d+', text) is not None and d.returncode == 0,
+          'candidate signals: the main fields are mapped as before, a clean exit')
+
+
 def log_files_test(exe, tmp):
     """Logs: numbered segments, gzipped by a child (tested, compared, synced, renamed), oldest first
     within a budget; the 0.7.6 .1 files and a cut-off gzip are taken over; SAVE LOGS' mark pauses all
@@ -2179,6 +2220,7 @@ def main():
     boot_marker_test(exe, tmp)
     slip_rows_cap_test(exe, tmp)
     slip_turn_test(exe, tmp)
+    candidates_test(exe, tmp)
     hook_note_test(exe, tmp)
     browser_and_report_test(exe, tmp)
     print(f'{fails} failed')

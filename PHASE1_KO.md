@@ -219,6 +219,14 @@
 - **쓰임**: Android Auto 연결에서 차와 동글 중 어느 쪽이 병목인지(§10의 블루투스 사슬 건, `private/research/tuning-bt-chain-20261114`), 플러그인 목록 스캔이 Android Auto 시작과 겹치는지(`private/research/tuning-gst-registry-20261114`), 코어 배치를 부팅마다 판단합니다. 두 건 모두 이번에는 변경을 넣지 않았습니다(저장된 1단계 부팅에서 기대 이득이 평균 1초 미만).
 - **차에서 볼 것**: `self_cpu` 실제 값, running 로그 읽기의 비용(추정 0.5~1초), `clock_minus_uptime`이 약 0인지.
 
+### 우리 프로그램의 코어와 우선순위 (2026-11-25, 1.6.5)
+
+- **이전**: `stage_1.sh`가 코어 0에 묶인 순정 서비스 안에서 `nice -n 19`로 `boot.sh`를 띄우고, `boot.sh`가 Meters 데몬을 `nice -n 5`로 띄웠습니다. BusyBox `nice`는 더하므로 데몬도 19(최대)였고(차의 BusyBox 1.19.2를 qemu로 돌려 확인: 19 + 5 → 19, 코어 0), 기록기와 함께 부팅 내내 거의 꽉 찬 코어 0(11~67초 1.5 % 유휴; 코어 1은 38 % 유휴 + 11 % iowait, 2026-11-24 73번 시동)에 있었습니다.
+- **이제**: `boot.sh`가 확인·복구 뒤 자기 자신을 `taskset -p 0x02`로 코어 1에 옮깁니다(데몬과 기록기가 물려받음; 실패하면 그대로). 기록기는 nice 19 그대로, 데몬은 시작할 때 스스로 우선순위를 보통(0)으로 되돌립니다(차에서는 root). `stage_1.sh`(설치 레시피)는 바꾸지 않았습니다: 이미 설치된 차는 프로파일러 항목이 켜져 있으면 업데이트 때 그 레시피를 다시 쓰지 않으므로, 바꾸면 새 설치에만 닿습니다. `boot.sh`와 데몬은 설치·업데이트마다 복사됩니다.
+- **새 줄**: 데몬의 `start …` 줄 끝 `nice= cpu= cpus=`(우선순위, 마지막으로 돈 코어, 허용 코어). 부팅 기록의 `profiler_sched nice= cpu= cpus=`. 60초 읽기의 `ticks_mid_at=`와 `ticks_mid <pid> <comm> <utime> <stime>`(프로세스마다 그때까지의 CPU: 부팅 중 코어 0을 누가 썼는지), 스냅숏의 `--- interrupts`(`/proc/interrupts`, 코어별 열)와 `--- smp_affinity irq mask`.
+- **터치 화면**(`car/touch.sh`): 순정 업데이트 스캐너가 코어 0에서 띄우므로 시작할 때 두 코어(`taskset -p 0x03`)로 넓힙니다(코어 1만이 아니라 둘: 화면을 그리는 브라우저와 Android Auto가 코어 1에 있고, 사람이 기다리는 일이라 비는 코어로 커널이 옮기게 둠). 터치 기록의 `touch: env … cpus=`.
+- **차에서 볼 것**: `start` 줄의 `nice=0 cpu=1 cpus=1`, `profiler_sched … cpus=1`, 첫 Meters 열기(`first_frame ms=`)와 기록기 폴링 간격.
+
 ## 8. Miatafy 주장에 대한 독립 검증
 
 - **G1-6**: Miatafy는 "대기 중인 전환이 이제 전달된다"고 설명합니다. 하지만 순정 코드의 `_isStack`은 대기열 항목의 메시지 본문 전체를 `"focusStack"`, `"transition"`이라는 문자열과 비교합니다. 그래서 프로토타입에 붙이더라도 일치하는 항목이 없습니다.

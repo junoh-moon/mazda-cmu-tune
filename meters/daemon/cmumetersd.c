@@ -558,6 +558,29 @@ static smdb_t g_cur = { "/dev/shm/smdb_vdm_vdt_current_data", "current", FIELD_N
 static smdb_t g_hist = { "/dev/shm/smdb_vdm_history_data", "history", HIST_NAMES, H_COUNT, 1, NULL,
                          NULL, 0, 0, {0}, 0, 0 };
 static smdb_t g_vdm = { "/dev/shm/smdb_vdm", "vdm", VDM_NAMES, V_COUNT, 1, NULL, NULL, 0, 0, {0}, 0, 0 };
+/* candidate signals for later pages, in the current database by name in the stock tables but never seen in
+ * a stock log of this car: only watched, their min / max / change count in the 2-minute report. A name the
+ * database does not have (or not as a 4-byte int) reads "-"; nothing else depends on them */
+enum { C_COUNT = 7 };
+static const char *const CAND_NAMES[C_COUNT] = { "DR_ClutchSW", "DR_NeutralSW", "SteeringWheel", "DR_Slope", "EngineLoad",
+                                                 "FuelGaugePosition", "TransmissionGearPosition" };
+static smdb_t g_cand = { "/dev/shm/smdb_vdm_vdt_current_data", "candidates", CAND_NAMES, C_COUNT, 0, NULL, NULL, 0, 0, {0}, 0, 0 };
+static struct { int32_t min, max, last; int n, chg, seen; } g_cv[C_COUNT];
+
+static int smdb_read(smdb_t *db, int f, int32_t *v);
+/* every sampling tick */
+static void cand_step(void)
+{
+    int k;
+    int32_t v;
+    for (k = 0; k < C_COUNT; k++) {
+        if (!smdb_read(&g_cand, k, &v)) continue;
+        if (!g_cv[k].n || v < g_cv[k].min) g_cv[k].min = v;
+        if (!g_cv[k].n || v > g_cv[k].max) g_cv[k].max = v;
+        if (g_cv[k].seen && v != g_cv[k].last) g_cv[k].chg++;
+        g_cv[k].last = v; g_cv[k].seen = 1; g_cv[k].n++;
+    }
+}
 
 /* A mapping whose file shrank faults with SIGBUS on access: reads run under this guard and a
  * fault drops the mapping instead of ending the daemon. */
@@ -2386,6 +2409,21 @@ static void br_cpu(uint64_t t, double *ms)
     if (!g_br.pid) next_look = t + 60000;
 }
 
+/* every report: the candidate signals since the last one, name=min/max/changes ("-": not read) */
+static void cand_report(void)
+{
+    char b[512];
+    size_t n;
+    int k;
+    n = (size_t)snprintf(b, sizeof b, "candidates");
+    for (k = 0; k < C_COUNT && n < sizeof b; k++) {
+        if (g_cv[k].n) n += (size_t)snprintf(b + n, sizeof b - n, " %s=%d/%d/%d", CAND_NAMES[k], g_cv[k].min, g_cv[k].max, g_cv[k].chg);
+        else n += (size_t)snprintf(b + n, sizeof b - n, " %s=-", CAND_NAMES[k]);
+        g_cv[k].n = 0; g_cv[k].chg = 0;
+    }
+    logf_("%s", b);
+}
+
 /* every 2 min (power-off sends no signal): maxima, G sensor use, slip study, own CPU use and the browser's;
  * the state file only when it changed, and not during the boot (g_flash_after). Without a page only
  * intervals in which the car was live are logged. */
@@ -2412,6 +2450,7 @@ static void stats_tick(uint64_t t, int page)
         slip_report(0);
         ds_report();
         fuel_report();
+        cand_report();
         save_state_when_allowed();
     }
     g_last_stats_log = t; cpu0 = c; any_live = 0;
@@ -2436,6 +2475,7 @@ static int build_frame(char *buf, size_t cap, uint64_t t)
         }
     }
     slip_tick(t);
+    cand_step();
     /* motion values are live while any fast field keeps changing (they jitter even at a standstill
      * with the engine running); frozen values, e.g. engine off, show as no value */
     live = 0;
@@ -2908,6 +2948,7 @@ int main(int argc, char **argv)
     }
     g_period_ms = period;
     g_report_ms = (uint64_t)report_ms; g_minute_ms = (uint64_t)minute_ms;
+    g_cand.path = g_cur.path;   /* the same database (--shm) */
     if (replay) { load_state(); return ds_replay(replay); }   /* the calibration the car would use */
     if (pipe2(g_wake, O_NONBLOCK | O_CLOEXEC) != 0) { fprintf(stderr, "pipe failed\n"); return 1; }
     mkdir_parent(g_log_path);

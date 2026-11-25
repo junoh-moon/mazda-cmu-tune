@@ -159,6 +159,9 @@ class Trial(chain.Run):
                         WAA_HMI_BUS=self.hmi_bus, WAA_SERVICE_BUS=self.svc_bus,
                         WAA_DIR=str(self.rig.tmp / "waa"))
         self.env["WAA_FIXTURE_ADDR"] = str(self.radio / "address")
+        # the daemon held up 40 ms right after each act the shim reacts to (credentials written, activation sent;
+        # radio-fixture.so): shim_evidence's order holds only if the daemon stamps such a row before the act
+        self.env["WAA_TEST_EVIDENCE_DELAY_MS"] = "40"
         self.daemon_cmd = [args.qemu, "-L", args.stock, "-E",
                            "LD_PRELOAD=" + str(product / "arm/radio-fixture.so"), product / "arm/waa-daemon"]
 

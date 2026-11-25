@@ -168,7 +168,41 @@ ssize_t write(int fd, const void *buf, size_t n)
         if (len > 5 && !memcmp(path + len - 5, ".part", 5))
             poll(NULL, 0, atoi(stall));
     }
-    return real_write(fd, buf, n);
+    ssize_t rc = real_write(fd, buf, n);
+    /* WAA_TEST_EVIDENCE_DELAY_MS: the daemon held up right after an act another process reacts to (here a
+       whole WPP credential frame, type WPP_INFO_RESPONSE 3, written to the phone's PTY): a row stamped after
+       the act then lands later than the other side's reaction (joined.py shim_evidence) */
+    const char *late = getenv("WAA_TEST_EVIDENCE_DELAY_MS");
+    const unsigned char *b = buf;
+    if (late && rc == (ssize_t)n && n >= 4 && !b[2] && b[3] == 3 && ((size_t)b[0] << 8 | b[1]) + 4 == n)
+        poll(NULL, 0, atoi(late));
+    return rc;
+}
+
+/* The same for the activation the daemon sends on the system bus (BTPairingResult): the delay follows the
+   flush that puts it on the wire (dbus_connection_read_write after the send). */
+static int pairing_sent;
+dbus_bool_t dbus_connection_send(DBusConnection *c, DBusMessage *m, dbus_uint32_t *serial)
+{
+    static dbus_bool_t (*real)(DBusConnection *, DBusMessage *, dbus_uint32_t *);
+    if (!real)
+        real = dlsym(RTLD_NEXT, "dbus_connection_send");
+    const char *member = dbus_message_get_member(m);
+    if (getenv("WAA_TEST_EVIDENCE_DELAY_MS") && member && !strcmp(member, "BTPairingResult"))
+        pairing_sent = 1;
+    return real(c, m, serial);
+}
+dbus_bool_t dbus_connection_read_write(DBusConnection *c, int timeout)
+{
+    static dbus_bool_t (*real)(DBusConnection *, int);
+    if (!real)
+        real = dlsym(RTLD_NEXT, "dbus_connection_read_write");
+    dbus_bool_t rc = real(c, timeout);
+    if (pairing_sent) {
+        pairing_sent = 0;
+        poll(NULL, 0, atoi(getenv("WAA_TEST_EVIDENCE_DELAY_MS")));
+    }
+    return rc;
 }
 
 /* debugfs for a wireless session without privileges: WAA_TEST_MOUNT names a

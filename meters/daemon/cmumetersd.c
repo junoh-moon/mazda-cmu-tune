@@ -1674,7 +1674,8 @@ static double cpu_ms(void)
  *   com.jci.vbs.vwm DrvSlipCtlLamp_D_Rq (y): slip-control lamp request (CAN 0x415 via VIM 0x104),
  *     expected to flash while TCS/DSC intervenes (not seen yet: TC was off on the 0.7.2 drive)
  * Each wheel message makes a row: the wheels with the latest SMDB values. A row starts an event when
- *   spin: the rears run ahead of the fronts by more than SLIP_SPIN_PCT,
+ *   spin: the rears run ahead of the fronts by more than SLIP_SPIN_PCT (the rear axle taken onto the front
+ *         axle's longer arc in a turn: sqrt(rear^2 + (yaw x wheelbase)^2) while yaw is known),
  *   lr:   under throttle the rear wheels differ by more than the turn explains (yaw x track):
  *         one inside wheel spinning (open differential) vs both together (limited slip),
  *   lock: under braking one wheel falls behind the four-wheel average by more than SLIP_LOCK_PCT,
@@ -1684,6 +1685,7 @@ static double cpu_ms(void)
 #define YAW_CENTRE 2047.0
 #define YAW_COUNTS_PER_DPS 26.5
 #define TRACK_REAR_M 1.505
+#define WHEELBASE_M 2.31          /* ND: 2,310 mm */
 #define SLIP_PRE 10
 #define SLIP_POST 10
 #define SLIP_MAX_ROWS 60
@@ -1826,7 +1828,11 @@ static void slip_wheels(const int raw[4])
     minw = r.w[0];
     for (k = 1; k < 4; k++) if (r.w[k] < minw) minw = r.w[k];
     r.ok_spin = front > 10;
-    r.spin = (rear - front) / (front > 5 ? front : 5) * 100;
+    {   /* in a turn the front axle runs the longer arc: the rear axle's speed on it is sqrt(rear^2 + (yaw x wheelbase)^2)
+         * (the 2026-11-24 drive's garage ramp read down to -12 % without this term) */
+        double wl = r.yaw * M_PI / 180.0 * WHEELBASE_M * 3.6, ra = r.has_yaw && rear > 0 ? sqrt(rear * rear + wl * wl) : rear;
+        r.spin = (ra - front) / (front > 5 ? front : 5) * 100;
+    }
     r.ok_lr = r.ok_spin && r.has_yaw;
     exp_lr = r.yaw * M_PI / 180.0 * TRACK_REAR_M * 3.6;   /* turning left: the right wheel is outside */
     r.lr = ((r.w[3] - r.w[2]) - exp_lr) / (rear > 5 ? rear : 5) * 100;

@@ -1281,6 +1281,72 @@ def slip_rows_cap_test(exe, tmp):
     check(len(rows) == 360 and m and int(m.group(1)) == 400 and int(m.group(2)) == 40,
           f'slip: an endless event writes 360 rows in 2 min, the other 40 are counted ({len(rows)} rows, {m and m.group(0)})')
 
+
+def slip_turn_test(exe, tmp):
+    """spin in a tight turn: the front axle runs the longer arc, sqrt(rear^2 + (yaw x wheelbase)^2) (ND: 2.31 m).
+    Synthetic rows of the garage-ramp case (the study's replay of the 2026-11-24 drive: rows below -5 % fell from 187
+    to 2 with this term): 60 deg/s, rears 22 km/h, fronts on the longer arc (23.66) read about -7 % without the
+    term and 0 with it; a real rear spin in the same corner (rears 26) still makes a spin event."""
+    import math, shutil
+    if not shutil.which('dbus-daemon'):
+        print('skip slip turn test (no dbus-daemon)')
+        return
+    bus = os.path.join(tmp, 'bus_turn'); addr = 'unix:path=' + bus
+    bd = subprocess.Popen(['dbus-daemon', '--session', '--nofork', '--address=' + addr], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    for _ in range(50):
+        if os.path.exists(bus):
+            break
+        time.sleep(0.05)
+    yaw = 60.0
+    wl = yaw * math.pi / 180 * 2.31 * 3.6                        # km/h: yaw x wheelbase
+    front = math.sqrt(22.0 ** 2 + wl ** 2)                       # 23.66
+    shm = os.path.join(tmp, 'smdb_turn'); log = os.path.join(tmp, 'log_turn')
+    db = Smdb(shm)
+    db.vals.update({'VehicleSpeed': 2300, 'EngineSpeed': 1000, 'YawRate': 2047 + int(yaw * 26.5), 'AccelPedalPosition': 100,
+                    'BrakePressure': 152, 'LongitudinalAccelerometer_Qf': 1, 'LateralAccelaration_Qf': 1})
+    db.write()
+    s = socket.socket(); s.bind(('127.0.0.1', 0)); port = s.getsockname()[1]; s.close()
+    d = subprocess.Popen([exe, '--shm', shm, '--port', str(port), '--log', log, '--state', os.path.join(tmp, 'st_turn'),
+                          '--pid', os.path.join(tmp, 'pid_turn'), '--dbus', bus])
+    try:
+        time.sleep(0.3)
+        ws = Ws(port)
+        wait_for(ws, lambda j: True, 2)
+        end = time.time() + 5
+        while time.time() < end and 'dbus connected' not in (open(log).read() if os.path.exists(log) else ''):
+            time.sleep(0.1)
+        fv = FakeVbs(bus, 56)
+        time.sleep(0.3)
+
+        def rows(ws4, n):
+            for _ in range(n):
+                fv.send(4, '/com/jci/vbs/bcm', 'com.jci.vbs.bcm', 'WheelSpeedNotification', None, '(qqqqqqt)',
+                        struct.pack('<6H4xQ', 1, 0, *[10000 + int(round(x * 100)) for x in ws4], 0))
+                time.sleep(0.03)
+        rows((front, front, 22.0, 22.0), 20)          # the tight ramp: no slip, only geometry
+        rows((front, front, 26.0, 26.0), 3)           # the rears spinning in the same corner
+        time.sleep(0.3)
+        ws.s.close()   # the last page closes: the event ends, the report is written
+        end = time.time() + 3
+        while time.time() < end and 'slip rows=' not in open(log).read():
+            time.sleep(0.1)
+        fv.close()
+    finally:
+        d.terminate()
+        try:
+            d.wait(3)
+        except subprocess.TimeoutExpired:
+            d.kill()
+        bd.terminate(); bd.wait(3)
+    text = open(log).read()
+    sl = open(log + '.slip').read() if os.path.exists(log + '.slip') else ''
+    m = re.search(r'slip noise spin n=(\d+) avg=(-?[\d.]+) sd=[\d.]+ ext=(-?[\d.]+) ', text)
+    check(m is not None and int(m.group(1)) == 20 and abs(float(m.group(2))) < 0.3 and abs(float(m.group(3))) < 0.3,
+          f'spin on a 60 deg/s ramp without slip: about 0 % with the yaw x wheelbase term, not -7 % ({m and m.group(0)})')
+    sp = [float(x) for x in re.findall(r'^\d+ ev 1 [-+]\d+ .* spin=(-?[\d.]+) .*\*spin', sl, re.M)]
+    check(re.search(r'ev 1 start why=spin ', sl) is not None and len(sp) == 3 and all(15.0 < x < 17.0 for x in sp),
+          f'a real rear spin in the same corner (rears 26 km/h): a spin event at about +16 % ({sp})')
+
 def log_files_test(exe, tmp):
     """Logs: numbered segments, gzipped by a child (tested, compared, synced, renamed), oldest first
     within a budget; the 0.7.6 .1 files and a cut-off gzip are taken over; SAVE LOGS' mark pauses all
@@ -2035,6 +2101,7 @@ def main():
     log_files_test(exe, tmp)
     boot_marker_test(exe, tmp)
     slip_rows_cap_test(exe, tmp)
+    slip_turn_test(exe, tmp)
     hook_note_test(exe, tmp)
     browser_and_report_test(exe, tmp)
     print(f'{fails} failed')
